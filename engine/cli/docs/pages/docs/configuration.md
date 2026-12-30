@@ -257,7 +257,7 @@ allow_untyped_params: true
 
 ## `allow_nested_arrays`
 
-By default, Postgres arrays are typed as one-dimensional, because Postgres doesn't track array dimensions. To allow nested arrays in columns, parameters, and JSON your query builds, set this to `true`. Arrays are then typed as `NestedArray<T>`, at any depth. JSON arrays stay `Json[]`:
+By default, Postgres arrays are typed as one-dimensional, because Postgres doesn't track array dimensions. To allow nested arrays in columns, parameters, and JSON your query builds, set this to `true`. Arrays are then typed as `NestedArray<T>`, or `Vec<Nested<T>>` in Rust, at any depth. JSON arrays stay `Json[]` or `Vec<Value>`:
 
 `.reylo.yaml`:
 
