@@ -37,6 +37,7 @@ const NOT_TEMP: &str = "n.nspname operator(pg_catalog.!~) '^pg_(toast|temp)'::pg
 const USER: &str = "'16384'::pg_catalog.oid";
 const PG_CLASS: &str = "'pg_catalog.pg_class'::pg_catalog.regclass::pg_catalog.oid";
 const PG_PROC: &str = "'pg_catalog.pg_proc'::pg_catalog.regclass::pg_catalog.oid";
+const PG_OPERATOR: &str = "'pg_catalog.pg_operator'::pg_catalog.regclass::pg_catalog.oid";
 const PG_EXTENSION: &str = "'pg_catalog.pg_extension'::pg_catalog.regclass::pg_catalog.oid";
 
 /// Whether the object `oid`, in the schema `n`, is a user's or an extension's: outside the server's
@@ -277,13 +278,13 @@ fn query() -> String {
             eq("d.classoid", PG_CLASS),
             user("c.oid")
         ),
-        // Extensions, the server's own plpgsql among them, and the relations and functions each
-        // owns: the tables an extension's code may read, and whether a CHECK's function is the JSON
-        // Schema validator it is typed by.
+        // Extensions, the server's own plpgsql among them, and the relations, functions and operators
+        // each owns: the tables an extension's code may read, whether a CHECK's function is the JSON
+        // Schema validator it is typed by, and whether a comparison is one the extension defines.
         format!("select {} from pg_catalog.pg_extension e", line("n", &[txt("e.extname"), txt("e.extversion"), named("regnamespace", "e.extnamespace")])),
         format!(
-            "select {} from pg_catalog.pg_depend d join pg_catalog.pg_extension e on {} where {} and {} and d.classid operator(pg_catalog.=) any (array[{PG_CLASS}, {PG_PROC}])",
-            line("y", &[txt("e.extname"), format!("case when {} then {} else {} end", eq("d.classid", PG_CLASS), relation("d.objid"), named("regprocedure", "d.objid"))]),
+            "select {} from pg_catalog.pg_depend d join pg_catalog.pg_extension e on {} where {} and {} and d.classid operator(pg_catalog.=) any (array[{PG_CLASS}, {PG_PROC}, {PG_OPERATOR}])",
+            line("y", &[txt("e.extname"), format!("case when {} then {} when {} then {} else {} end", eq("d.classid", PG_CLASS), relation("d.objid"), eq("d.classid", PG_OPERATOR), named("regoperator", "d.objid"), named("regprocedure", "d.objid"))]),
             eq("e.oid", "d.refobjid"),
             eq("d.refclassid", PG_EXTENSION),
             eq("d.deptype", "'e'::pg_catalog.\"char\"")

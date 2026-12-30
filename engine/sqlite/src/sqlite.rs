@@ -2905,9 +2905,9 @@ impl Analyzer<'_> {
             "=" | "!=" | "<" | "<=" | ">" | ">=" | "and" | "or" | "in" | "between" | "&" | "|" | "<<" | ">>" => {
                 let (l, r) = (arg(&n.left), arg(&n.right));
                 // `x IN (SELECT …)` is NULL only for a NULL `x` or beside a NULL the subquery returns, and
-                // false over no rows.
+                // false over no rows. A subquery of several columns compares row values, whose every column counts.
                 let right_non_null = match n.select.as_deref() {
-                    Some(sub) => self.select_column(sub, 0, scope).non_null,
+                    Some(sub) => sub.columns.len() == 1 && self.select_column(sub, 0, scope).non_null,
                     None if n.right.is_some() => r.non_null,
                     None => n.list.iter().all(|x| self.type_of(x, scope).non_null),
                 };
@@ -2937,10 +2937,12 @@ impl Analyzer<'_> {
             "select" => {
                 // A scalar subquery: its first column, NULL when it finds no row, unless it always
                 // finds exactly one (an ungrouped aggregate: `(SELECT count(*) FROM t)`). Its
-                // column is then its own answer, so `(SELECT max(x) FROM t)` stays nullable.
+                // column is then its own answer, so `(SELECT max(x) FROM t)` stays nullable. One of
+                // several columns is a row value, which only a comparison reads, and a NULL in any of
+                // them may make it NULL.
                 let Some(sub) = n.select.as_deref() else { return Fact::unknown() };
                 let inner = self.select_column(sub, 0, scope);
-                Fact { ty: inner.ty, non_null: inner.non_null && self.exactly_one(sub).is_ok() }
+                Fact { ty: inner.ty, non_null: inner.non_null && sub.columns.len() == 1 && self.exactly_one(sub).is_ok() }
             }
             _ => Fact::unknown(),
         }

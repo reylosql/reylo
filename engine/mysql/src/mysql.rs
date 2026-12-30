@@ -1294,6 +1294,8 @@ fn branch_flags(q: &Query, definitions: &crate::mysql_nulls::Views, host: &Host)
 /// SELECTs, which the values they leave don't show.
 fn compared_flags(q: &Query, count: Option<usize>, views: &Views, host: &Host, dialect: &SessionDialect, depth: usize) -> Lazy<Vec<usize>> {
     const ARM: &str = "reylo_arm";
+    // The subquery's column beside the statement's own, whose bare names still read theirs.
+    const VALUE: &str = "reylo_value";
     fn compared(e: &Expr) -> Option<(&Expr, ast::BinaryOperator, &Query)> {
         match e {
             Expr::Nested(e) | Expr::UnaryOp { op: ast::UnaryOperator::Not, expr: e } => compared(e),
@@ -1322,11 +1324,11 @@ fn compared_flags(q: &Query, count: Option<usize>, views: &Views, host: &Host, d
     let mut found = Vec::new();
     for (item, place) in select.projection.iter().zip(places) {
         let Some((x, op, subquery)) = item_expr(item).and_then(compared).filter(|(x, _, subquery)| crate::mysql_branches::reads_one_row(x) && united(&subquery.body)) else { continue };
-        let value = Expr::CompoundIdentifier(vec![ast::Ident::new(ARM), ast::Ident::new("value")]);
+        let value = Expr::CompoundIdentifier(vec![ast::Ident::new(ARM), ast::Ident::new(VALUE)]);
         let comparison = Expr::BinaryOp { left: Box::new(Expr::Nested(Box::new(x.clone()))), op, right: Box::new(value) };
         let mut probe = crate::mysql_branches::reading(q, [&comparison], &[]);
         let SetExpr::Select(select) = probe.body.as_mut() else { continue };
-        let alias = ast::TableAlias { explicit: true, name: ast::Ident::new(ARM), columns: vec![ast::TableAliasColumnDef::from_name("value")], at: None };
+        let alias = ast::TableAlias { explicit: true, name: ast::Ident::new(ARM), columns: vec![ast::TableAliasColumnDef::from_name(VALUE)], at: None };
         let relation = TableFactor::Derived { lateral: true, subquery: Box::new(subquery.clone()), alias: Some(alias), sample: None };
         select.from.push(TableWithJoins { relation, joins: Vec::new() });
         match prove(&probe, None, views, host, dialect, depth + 1) {

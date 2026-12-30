@@ -26,7 +26,7 @@ type JSONValuesQuery struct {
 // JSONValuesRow is one row of JSONValuesQuery.
 type JSONValuesRow struct {
 	Doc   JSONValuesDoc   `json:"doc"`
-	Name  json.RawMessage `json:"name"`
+	Name  string          `json:"name"`
 	Label json.RawMessage `json:"label"`
 }
 
@@ -70,7 +70,7 @@ func (q JSONValuesQuery) Queue(b *pgx.Batch) *Queued[*JSONValuesRow] {
 }
 
 func scanJSONValuesRow(row pgx.CollectableRow) (r JSONValuesRow, err error) {
-	if err = row.Scan(reyloScanInto(&r.Doc, reyloParseJSON[JSONValuesDoc]), &r.Name, &r.Label); err != nil {
+	if err = row.Scan(reyloScanInto(&r.Doc, reyloParseJSON[JSONValuesDoc]), reyloScanInto(&r.Name, reyloParseJSON[string]), &r.Label); err != nil {
 		err = fmt.Errorf("json_values.sql: %w", err)
 	}
 	return

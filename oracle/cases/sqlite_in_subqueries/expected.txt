@@ -7,6 +7,7 @@ null_values.sql: many () -> { a: boolean?, b: boolean?, c: boolean, d: boolean? 
 outer_joined.sql: many () -> { id: INTEGER, a: boolean?, b: boolean? }
 param.sql: many (1: string(UTF-8, ill-formed)) -> { a: boolean }
 plain.sql: many () -> { a: boolean, b: boolean, c: boolean, e: boolean }
+row_values.sql: many () -> { a: boolean?, b: boolean?, c: boolean?, d: boolean?, e: boolean? }
 tested.sql: many () -> { a: boolean }
 unions.sql: many () -> { a: boolean, b: boolean? }
 with_query.sql: many () -> { a: boolean, b: boolean? }

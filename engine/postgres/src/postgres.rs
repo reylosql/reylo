@@ -2421,7 +2421,7 @@ impl<'a> Engine<'a> {
             });
         }
         let mut outcomes: Vec<Option<jsonshape::Outcome>> = Vec::with_capacity(plan.probes.len());
-        for ((((text, one), present), given), unsure) in described.into_iter().zip(present).zip(given).zip(&plan.unsure) {
+        for ((((text, one), present), given), (unsure, written)) in described.into_iter().zip(present).zip(given).zip(plan.unsure.iter().zip(&plan.written)) {
             let Some(Some(mut d)) = one else {
                 outcomes.push(None);
                 continue;
@@ -2435,13 +2435,21 @@ impl<'a> Engine<'a> {
             // The probe described, which may be the wider one: its FROMs around hold the outer joins
             // that can null a row the narrow one reads.
             let outer_join = analyze::analyze(text).map(|a| a.has_outer_join).unwrap_or(true);
-            let built = match self.built(text, &d.columns, trust, columns, params, depth) {
+            let mut built = match self.built(text, &d.columns, trust, columns, params, depth) {
                 Some(built) => built,
                 None => {
                     pending = true;
                     Vec::new()
                 }
             };
+            for &at in written {
+                let registry = self.registry.borrow();
+                let array = |c: &&mut DescribedColumn| registry.get(registry.resolve_domain(c.type_oid)).is_some_and(|t| t.kind == crate::pgtypes::TypeKind::Array);
+                if let Some(column) = d.columns.get_mut(at).filter(array) {
+                    (column.type_oid, column.nullable_items) = (crate::pgtypes::oid::JSON, None);
+                    built.get_mut(at).into_iter().for_each(|built| *built = None);
+                }
+            }
             let read = |tested: bool| self.values(text, trust, columns, tested).map(|(values, _)| values).filter(|v| v.len() == d.columns.len()).unwrap_or_default();
             let mut values = read(false);
             if given {

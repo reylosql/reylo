@@ -101,6 +101,10 @@ pub struct Plan {
     /// an array it builds: a grouping set's (`ARRAY[a]` under `ROLLUP (a)`), a row's the statement may not
     /// have, or a set's that ran out.
     pub unsure: Vec<Vec<usize>>,
+    /// Per probe, the columns `to_json` or `to_jsonb` writes, one of which stays JSON of no shape where it
+    /// is a Postgres array: an array's type says nothing of how many dimensions it has, and either
+    /// function is how a statement reads one of several.
+    pub written: Vec<Vec<usize>>,
 }
 
 impl Plan {
@@ -369,7 +373,7 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, edit
         // A target read as one value is left to the statement's own describe, which reads it already.
         let mark = builder.mark();
         match builder.walk(val) {
-            shape if one_value(&shape) && !(reads_value(&shape) && writes_value(val, trust)) => builder.rewind(mark),
+            shape if one_value(&shape) && !(value_read(&shape).is_some() && writes_value(val, trust)) => builder.rewind(mark),
             shape => columns.push((place, shape)),
         }
     }
@@ -410,8 +414,8 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, edit
         .collect();
     let held = builder.drafts.iter().map(|d| d.held).collect();
     let plain = builder.drafts.iter().map(|d| Some(probe(&Draft { filter: d.plain.clone()?, ..d.clone() }))).collect();
-    let unsure = builder.drafts.into_iter().map(|d| d.unsure).collect();
-    Plan { columns, probes, present, held, plain, unsure }
+    let (unsure, written) = builder.drafts.into_iter().map(|d| (d.unsure, d.written)).unzip();
+    Plan { columns, probes, present, held, plain, unsure, written }
 }
 
 /// Turn one shape plus its probes' describes into the column's type.
@@ -764,6 +768,8 @@ struct Draft {
     held: bool,
     /// The places in `items` of [`Plan::unsure`].
     unsure: Vec<usize>,
+    /// The places in `items` of [`Plan::written`].
+    written: Vec<usize>,
     /// For values whose windows read what their calls alone do not, the probe the calls alone belong
     /// in, which they are read apart from ([`Builder::leaf`]).
     home: Option<Box<Draft>>,
@@ -882,8 +888,7 @@ impl Builder<'_> {
                     match f.args.first() {
                         Some(arg) if f.args.len() == 1 => match star_alias(arg).or_else(|| bare_alias(arg).filter(|alias| self.no_column(alias))) {
                             Some(alias) => self.whole(&alias),
-                            // Any other value is written as a field of an object is, and NULL gives NULL.
-                            None if name != "row_to_json" => self.walk(arg),
+                            None if name != "row_to_json" => self.written(arg),
                             None => Shape::Unknown,
                         },
                         _ => Shape::Unknown,
@@ -1045,19 +1050,7 @@ impl Builder<'_> {
                 let Some(items) = s.subselect.as_deref().and_then(as_select).and_then(|select| self.query_target(select)) else { return Shape::Unknown };
                 Shape::Array { items: Box::new(items), non_null: true, distinct: false, skips_nulls: false }
             }
-            // EXISTS is true or false whatever its subquery reads, a parameter included, and `x IN (SELECT …)`
-            // is so or NULL.
-            Some(NodeEnum::SubLink(s)) if s.sub_link_type != protobuf::SubLinkType::ExprSublink as i32 => {
-                let exists = s.sub_link_type == protobuf::SubLinkType::ExistsSublink as i32;
-                let compared = [protobuf::SubLinkType::AnySublink as i32, protobuf::SubLinkType::AllSublink as i32].contains(&s.sub_link_type);
-                if exists || (compared && contains_param(expr)) {
-                    let nothing = Node { node: Some(NodeEnum::SelectStmt(Box::default())) };
-                    let bare = protobuf::SubLink { sub_link_type: protobuf::SubLinkType::ExistsSublink as i32, subselect: Some(Box::new(nothing)), location: -1, ..Default::default() };
-                    let truth = self.leaf(&Node { node: Some(NodeEnum::SubLink(Box::new(bare))) });
-                    return if exists { truth } else { force_nullable(truth) };
-                }
-                self.leaf(expr)
-            }
+            Some(NodeEnum::SubLink(s)) if s.sub_link_type != protobuf::SubLinkType::ExprSublink as i32 => self.leaf(expr),
             Some(NodeEnum::SubLink(s)) => {
                 let Some(select) = s.subselect.as_deref().and_then(as_select) else { return Shape::Unknown };
                 // A probe carries the statement's WITH, so a subquery's own WITH, whose queries
@@ -1104,6 +1097,7 @@ impl Builder<'_> {
         for (draft, items) in self.drafts.iter_mut().zip(mark.items) {
             draft.items.truncate(items);
             draft.unsure.retain(|&at| at < items);
+            draft.written.retain(|&at| at < items);
         }
     }
 
@@ -1246,9 +1240,9 @@ impl Builder<'_> {
     }
 
     /// `array_to_json(ARRAY(SELECT x …))`, an array of the values of `x`, never NULL, and
-    /// `array_to_json(array_agg(x))`, as `json_agg(x)` is. Any other array is written as a field of an
-    /// object is. Its form with `pretty`, which is NULL for a NULL `pretty`, is a value the build does not
-    /// read.
+    /// `array_to_json(array_agg(x))`, as `json_agg(x)` is. `array_to_json` of any other array, and
+    /// its form with `pretty`, which is NULL for a NULL `pretty`, are values the build reads as
+    /// they are.
     fn array_to_json(&mut self, f: &protobuf::FuncCall) -> Shape {
         let [arg] = f.args.as_slice() else { return Shape::Unknown };
         match arg.node.as_ref() {
@@ -1260,8 +1254,21 @@ impl Builder<'_> {
                 let (items, non_null) = self.collect(&Aggregation::of_call(inner));
                 Shape::Array { items: Box::new(items), non_null, distinct: inner.agg_distinct, skips_nulls: false }
             }
-            _ => self.walk(arg),
+            _ => self.leaf(&Node { node: Some(NodeEnum::FuncCall(Box::new(f.clone()))) }),
         }
+    }
+
+    /// What `to_json(x)` or `to_jsonb(x)` writes of an `x` that is no whole row: what a field of an object
+    /// holds of it, and NULL for a NULL, but for a Postgres array ([`Plan::written`]).
+    fn written(&mut self, arg: &Node) -> Shape {
+        if matches!(arg.node.as_ref(), Some(NodeEnum::SubLink(s)) if s.sub_link_type == protobuf::SubLinkType::ArraySublink as i32) {
+            return Shape::Unknown;
+        }
+        let shape = self.walk(arg);
+        if let Some((probe, index)) = value_read(&shape) {
+            self.drafts[probe].written.push(index);
+        }
+        shape
     }
 
     /// What an aggregate call collects ([`Builder::aggregated`]), and whether it is never NULL: it
@@ -1540,10 +1547,14 @@ impl Builder<'_> {
         let depth = self.stack.len() - 1;
         let inline = crate::infer::windows_inline(expr, &self.stack[depth].windows);
         let (named, expr) = (expr, inline.as_ref().unwrap_or(expr));
+        // EXISTS is true or false whatever its subquery reads, a placeholder included.
+        let told = contains_param(expr).then(|| without_exists(expr));
+        let expr = told.as_ref().unwrap_or(expr);
         // A probe binds nothing, so an expression reading a placeholder cannot go in one, nor can one
-        // that calls a function over a window in a place none is written in.
+        // that calls a function over a window in a place none is written in. `x IN (SELECT …)` is true or
+        // false like EXISTS, or NULL.
         if contains_param(expr) || (!self.stack[depth].windows.is_empty() && names_window(expr)) {
-            return Shape::Unknown;
+            return if tests_subquery(expr) { force_nullable(self.leaf(&exists_nothing())) } else { Shape::Unknown };
         }
         // An expression of a query's own outside its aggregates' arguments may aggregate, so it
         // goes in the probe that carries the query's GROUP BY. A bare column is valid without it,
@@ -1555,8 +1566,9 @@ impl Builder<'_> {
             let mut draft = Draft { grouped, aggregates, held, ..self.drafted(&read_over, None, given) };
             // A bare name the probe over this FROM alone would read as something else is read over
             // this FROM and every one around it, as one: a column there is a column before an item's
-            // row, as in the statement.
-            if self.renamed_in_probe(expr, depth) {
+            // row, as in the statement. So is a value that names an item of one around, apart from
+            // those read over this FROM alone, whose bare names two items may show there.
+            if self.renamed_in_probe(expr, depth) || (draft.wider.is_some() && self.reads_around(expr, depth)) {
                 draft.from = draft.wider.take()?;
                 draft.widened = true;
             }
@@ -1572,7 +1584,7 @@ impl Builder<'_> {
         // may read the FROMs around its query too ([`Draft::wider`]), whose names the GROUP BY may then
         // read otherwise, or which the value may read a column of. There it has a probe of its own, so
         // that it costs no other value its type; anywhere else its probe carries the GROUP BY.
-        if wanted.aggregates && !grouped && self.reads_beside_aggregates(expr) && (wanted.wider.is_some() || !self.groups.contains_key(self.opened.get(&wanted.ctx).unwrap_or(&wanted.ctx))) {
+        if wanted.aggregates && !grouped && self.reads_beside_aggregates(expr) && (wanted.wider.is_some() || wanted.widened || !self.groups.contains_key(self.opened.get(&wanted.ctx).unwrap_or(&wanted.ctx))) {
             wanted.ctx = self.apart(wanted.ctx);
         }
         // A RETURNING's old and new rows are no relation a probe can select from: the expression
@@ -1687,6 +1699,20 @@ impl Builder<'_> {
         // An aggregate's FILTER reads the same FROM again, which is no FROM around it.
         let around: Vec<Level> = self.stack[..at].iter().zip(&self.withs).filter(|(f, _)| f.from != *from).map(|(f, withs)| Level::of(&f.from, withs, self.columns)).collect();
         names.iter().any(|n| !here.shows(n) && around.iter().any(|l| !l.lacks(n)))
+    }
+
+    /// Whether `expr` qualifies a name by an item of a FROM around the one at `at`, and by none of that
+    /// FROM's own (`p.id` in a subquery over `posts`), which a probe over that FROM alone cannot read.
+    fn reads_around(&self, expr: &Node, at: usize) -> bool {
+        if at == 0 || self.stack[at].from.is_empty() {
+            return false;
+        }
+        let names = qualifiers(expr);
+        let level = |at: usize| Level::of(&self.stack[at].from, &self.withs[at], self.columns);
+        !names.is_empty() && {
+            let (here, around): (Level, Vec<Level>) = (level(at), (0..at).map(level).collect());
+            names.iter().any(|name| here.names(name) == Some(false) && around.iter().any(|l| l.names(name) == Some(true)))
+        }
     }
 
     /// Whether `expr` is a bare name that is no column but the whole row of an item whose row is of
@@ -1899,7 +1925,7 @@ impl Builder<'_> {
         let (from, wider) = if from.is_empty() && !wider.is_empty() { (wider, None) } else { (from, Some(wider)) };
         let wider = wider.filter(|w| w.len() != from.len());
         let inner = inner.filter(|_| wider.is_some());
-        Draft { ctx, row, from, filter, plain, wider, inner, grouped: false, aggregates: false, held: false, home: None, widened: false, items: Vec::new(), unsure: Vec::new() }
+        Draft { ctx, row, from, filter, plain, wider, inner, grouped: false, aggregates: false, held: false, home: None, widened: false, items: Vec::new(), unsure: Vec::new(), written: Vec::new() }
     }
 
     /// A probe to describe. A statement has as many as the contexts and the whole rows it writes, so
@@ -2010,11 +2036,11 @@ fn stripped_arg(f: &protobuf::FuncCall) -> Option<&Node> {
     }
 }
 
-/// Whether an expression is the built-in `to_json(x)`, `to_jsonb(x)` or `array_to_json(x)`, whose shape is
-/// that of `x` as JSON holds it, where a value of `x`'s own type is one the describe reads.
+/// Whether an expression is the built-in `to_json(x)` or `to_jsonb(x)`, whose shape is that of `x` as JSON
+/// holds it, where a value of `x`'s own type is one the describe reads.
 fn writes_value(expr: &Node, trust: &Trust) -> bool {
     let Some(NodeEnum::FuncCall(f)) = expr.node.as_ref() else { return false };
-    f.args.len() == 1 && crate::infer::builtin_name(&f.funcname).is_some_and(|name| ["to_json", "to_jsonb", ARRAY_TO_JSON].contains(&name.as_str()) && trust.builtin(&name))
+    f.args.len() == 1 && crate::infer::builtin_name(&f.funcname).is_some_and(|name| ["to_json", "to_jsonb"].contains(&name.as_str()) && trust.builtin(&name))
 }
 
 /// An operator jsonb edits an object by ([`edits`]).
@@ -2312,12 +2338,12 @@ fn one_value(shape: &Shape) -> bool {
     }
 }
 
-/// Whether a shape is one value a probe reads, NULL or not.
-fn reads_value(shape: &Shape) -> bool {
+/// The probe and the place in it of the one value a shape is, NULL or not.
+fn value_read(shape: &Shape) -> Option<(usize, usize)> {
     match shape {
-        Shape::Column { .. } => true,
-        Shape::Nullable(inner) | Shape::NullWith { shape: inner, .. } => reads_value(inner),
-        _ => false,
+        Shape::Column { probe, index } => Some((*probe, *index)),
+        Shape::Nullable(inner) | Shape::NullWith { shape: inner, .. } => value_read(inner),
+        _ => None,
     }
 }
 
@@ -3281,6 +3307,51 @@ fn contains_param<T: serde::Serialize>(node: &T) -> bool {
     serde_json::to_value(node).is_ok_and(|v| hunt(&v))
 }
 
+/// `EXISTS (SELECT)`, true or false and reading nothing.
+fn exists_nothing() -> Node {
+    let nothing = Node { node: Some(NodeEnum::SelectStmt(Box::default())) };
+    Node { node: Some(NodeEnum::SubLink(Box::new(protobuf::SubLink { sub_link_type: protobuf::SubLinkType::ExistsSublink as i32, subselect: Some(Box::new(nothing)), location: -1, ..Default::default() }))) }
+}
+
+/// `expr` with each EXISTS that reads a placeholder reading nothing.
+fn without_exists(expr: &Node) -> Node {
+    let mut out = expr.clone();
+    crate::returning::visit(&mut out, &mut |node| {
+        if matches!(node, NodeEnum::SubLink(s) if s.sub_link_type == protobuf::SubLinkType::ExistsSublink as i32 && contains_param(s)) {
+            *node = exists_nothing().node.expect("a subquery");
+        }
+    });
+    out
+}
+
+/// Whether an expression is `x IN (SELECT …)`, or `x op ANY` or `ALL (SELECT …)`, under a NOT or not.
+fn tests_subquery(expr: &Node) -> bool {
+    match expr.node.as_ref() {
+        Some(NodeEnum::BoolExpr(b)) => b.boolop == protobuf::BoolExprType::NotExpr as i32 && b.args.iter().all(tests_subquery),
+        Some(NodeEnum::SubLink(s)) => crate::infer::quantified(s),
+        _ => false,
+    }
+}
+
+/// The first name of each qualified one in an expression, its subqueries' included.
+fn qualifiers(expr: &Node) -> Vec<String> {
+    fn walk(v: &Value, out: &mut Vec<String>) {
+        match v {
+            Value::Object(map) => map.iter().for_each(|(key, child)| match child.get("fields").and_then(Value::as_array) {
+                Some(fields) if key == "ColumnRef" => out.extend(fields.first().filter(|_| fields.len() > 1).and_then(|f| f.pointer("/node/String/sval")?.as_str()).map(String::from)),
+                _ => walk(child, out),
+            }),
+            Value::Array(items) => items.iter().for_each(|i| walk(i, out)),
+            _ => {}
+        }
+    }
+    let mut out = Vec::new();
+    if let Ok(tree) = serde_json::to_value(expr) {
+        walk(&tree, &mut out);
+    }
+    out
+}
+
 /// Whether an expression calls a function over a window by a name, outside its subqueries, whose
 /// windows are their own.
 fn names_window(expr: &Node) -> bool {
@@ -3520,7 +3591,15 @@ mod tests {
         // In a subquery it may read a column of the query around, which the subquery's GROUP BY does not
         // hold, so it has a probe of its own there too.
         let p = shapes("SELECT (SELECT jsonb_build_object('n', count(*), 'sums', jsonb_agg(max(c.id) + p.id) OVER (), 'top', jsonb_agg(max(c.id)) OVER ()) FROM comments c GROUP BY c.post_id LIMIT 1) AS o FROM posts p");
-        assert_eq!(p.probes.iter().map(|q| q.sql.as_str()).collect::<Vec<_>>(), ["SELECT count(*) AS a0 FROM comments c GROUP BY c.post_id", "SELECT max(c.id) + p.id AS a0 FROM comments c GROUP BY c.post_id", "SELECT max(c.id) AS a0 FROM comments c"]);
+        assert_eq!(p.probes.iter().map(|q| q.sql.as_str()).collect::<Vec<_>>(), ["SELECT count(*) AS a0 FROM comments c GROUP BY c.post_id", "SELECT max(c.id) + p.id AS a0 FROM posts p, comments c GROUP BY c.post_id", "SELECT max(c.id) AS a0 FROM comments c"]);
+    }
+
+    /// A value that names an item of a FROM around its query is read over both, apart from the query's own
+    /// values: beside them a bare name both FROMs show, as `id`, would be refused, and cost each its type.
+    #[test]
+    fn a_value_of_a_from_around_is_probed_apart() {
+        let p = shapes("SELECT (SELECT jsonb_agg(jsonb_build_object('id', id, 'team', p.name, 'in', p.id IN (SELECT author_id FROM posts), 'title', c.title)) FROM comments c) AS j FROM people p");
+        assert_eq!(p.probes.iter().map(|q| q.sql.as_str()).collect::<Vec<_>>(), ["SELECT id AS a0, c.title AS a1 FROM comments c", "SELECT p.name AS a0, p.id IN (SELECT author_id FROM posts) AS a1 FROM people p, comments c"]);
     }
 
     #[test]
@@ -3541,7 +3620,7 @@ mod tests {
         // grouped by its GROUP BY, and in a probe apart from the subquery's bare column.
         assert_eq!(
             probes("SELECT (SELECT jsonb_build_object('title', p.title, 'name', max(u.name)) FROM posts p GROUP BY p.title LIMIT 1) AS j FROM users u"),
-            vec!["SELECT p.title AS a0 FROM posts p", "SELECT max(u.name) AS a0 FROM posts p"]
+            vec!["SELECT p.title AS a0 FROM posts p", "SELECT max(u.name) AS a0 FROM users u, posts p"]
         );
         // Inside a subquery that groups, every group has a row.
         let p = shapes("SELECT (SELECT jsonb_build_object('titles', jsonb_agg(p.title)) FROM users u JOIN posts p ON p.author_id = u.id GROUP BY u.id LIMIT 1) AS j");
@@ -3785,7 +3864,7 @@ mod tests {
             "SELECT to_jsonb(u) AS author FROM unlisted u",
             "SELECT to_jsonb(ctid) AS author FROM users ctid",
         ] {
-            assert!(shapes(sql).columns.iter().all(|(_, shape)| reads_value(shape)), "{sql}");
+            assert!(shapes(sql).columns.iter().all(|(_, shape)| value_read(shape).is_some()), "{sql}");
         }
         assert_eq!(probes_ahead("SELECT to_jsonb(u) AS author FROM unlisted u")[0].sql, "SELECT u.* FROM unlisted u");
         // A bare name of an item whose row is of no type the catalog has, a derived table's or a
