@@ -85,6 +85,7 @@ mod postgres {
         use super::super::Exact;
         use super::*;
         use crate::pg_binary::PgBinary;
+        #[cfg(any(feature = "chrono", feature = "_time"))]
         use crate::sqlx::postgres::types::PgTimeTz;
         use crate::sqlx::postgres::{PgHasArrayType, PgTypeInfo, PgValueFormat, PgValueRef, Postgres};
         use crate::sqlx::{Decode, Type};
