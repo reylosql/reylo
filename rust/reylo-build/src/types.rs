@@ -1643,17 +1643,18 @@ impl Types {
             Kind::Duration(t) => &t.tick,
             _ => return None,
         };
-        // An interval's minutes or hours alone (a tick of 60 or 3600 seconds), Postgres cuts to itself.
         let digits = match tick.as_deref()?.split_once('/') {
             Some((_, of)) => of.len() as u32 - 1,
             None if tick.as_deref() == Some("1") => 0,
-            None => return None,
+            // An interval's minutes or hours alone (a tick of 60 or 3600 seconds), which Postgres cuts it to, but
+            // from the microsecond it rounds the text to first.
+            None => 6,
         };
         (self.dialect != Dialect::Sqlite && digits < written).then(|| quote!(::reylo::__private::Limit::Fraction(#digits)))
     }
 
     /// [`Types::limit`] of a member of a crate's own row type, whose composites reylo doesn't write and whose
-    /// times may have a clock's nine digits. A range is text there, its bounds' decimals among them.
+    /// times may have a clock's nine digits.
     fn own_limit(&self, t: &Type) -> Option<TokenStream2> {
         match &t.kind {
             Kind::Array(a) => self.own_limit(&a.element.ty),
@@ -1661,7 +1662,6 @@ impl Types {
                 let fields: Vec<_> = s.fields.iter().filter_map(|f| self.own_limit(&f.ty).map(|limit| (&f.name, limit))).map(|(name, limit)| quote!((#name, #limit))).collect();
                 (!fields.is_empty()).then(|| quote!(::reylo::__private::Limit::Fields(&[#(#fields),*])))
             }
-            Kind::Range(r) | Kind::Multirange(r) if matches!(r.subtype.kind, Kind::Decimal(_)) => None,
             _ => self.limit_under(t, 9),
         }
     }

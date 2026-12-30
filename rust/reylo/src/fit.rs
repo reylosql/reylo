@@ -293,6 +293,8 @@ pub(crate) fn fit_json(text: &str, limit: Limit) -> Result<Cow<'_, str>, String>
             }
             Ok(if cut { format!("{{{}}}", members.join(",")).into() } else { text.into() })
         }
+        // The database's own text for a composite, whose fields can't be told apart here.
+        (Some(b'"'), Limit::Fields(_)) => Err("is a composite written as text, whose fields can't be checked: write it as a JSON object".to_string()),
         (Some(b'"'), Limit::Fraction(kept)) => {
             let written: String = serde_json::from_str(text).map_err(read)?;
             Ok(match cut_text(&written, kept as usize)? {
@@ -396,6 +398,7 @@ mod tests {
         }
         let line = Limit::Fields(&[("at", Limit::Fraction(0)), ("price", Limit::Digits { precision: 4, scale: 1 })]);
         assert_eq!(sent(r#"{"at":"00:00:01.5","n":1.55,"price":2.5}"#, line).unwrap(), r#"{"at":"00:00:01","n":1.55,"price":"2.5"}"#);
+        assert!(sent(r#""(1.55,\"2026-12-31 23:59:59.9\")""#, line).unwrap_err().starts_with("is a composite written as text"));
         assert_eq!(sent(r#"{"price":2.55}"#, line).unwrap_err(), "holds a price that keeps 1 digit after the point, so 2.55 would be rounded");
     }
 
