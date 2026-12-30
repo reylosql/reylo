@@ -23,7 +23,7 @@ isnull_empty.sql: many () -> { id: int, posts: json ({ id: int32 })[] }
 isnull_object.sql: one (id: int) -> { o: json { id?: int32 } }
 json_query_path.sql: many () -> { c: json any?, whole: json { id: int32 } }
 json_query_promoted.sql: one () -> { doc: json ({ id: int32, first?: { title: string } })[]? }
-nested.sql: many () -> { id: int, posts: json ({ id: int32, title: string, body?: string, score: number(decimal), at: string, tag?: string(/^[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}$/) })[]? }
+nested.sql: many () -> { id: int, posts: json ({ id: int32, title: string, body?: string, score: number(decimal), at: date-time-local, tag?: string(/^[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}$/) })[]? }
 nested_coalesce.sql: one () -> { doc: json ({ id: int32, posts?: string })[]? }
 nested_isnull.sql: one () -> { doc: json ({ id: int32, posts: ({ id: int32 })[] })[]? }
 nested_isnull_constructors.sql: many () -> { doc: json { tuple: [number(decimal)], object: { id: int32 }, part: any, text: string? } }
