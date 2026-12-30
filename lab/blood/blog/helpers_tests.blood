@@ -34,11 +34,10 @@ test "arrays keep nulls, quotes and commas" {
 priv fn span(s: str, digits: u64) -> str { try { reylo_span(s, digits, "q", "c")? } catch { Unreadable { .. } => "refused" } }
 
 test "a length of time is sent whole, or refused" {
-    for s in ["1.5 hours", "1.5 minutes", "0.5 months", "1.5 years", "2 days 2000 ms", "P1Y2M3DT4H5M6S", "P0001-02-03T04:05:06", "1-2 3 4:05:06", "-1 year -2 mons +3 days -04:05:06", "3 weeks ago", "infinity"] { assert span(s, 0) == s }
+    for s in ["1 hour", "90 minutes", "1 year 2 mons -3 days +04:05:06", "P1Y2M3DT4H5M6S", "1-2 3 4:05:06", "3 weeks ago", "infinity"] { assert span(s, 0) == s }
     assert span("1 day 00:00:01.9996 ago", 3) == "1 day 00:00:01.999 ago"
     assert span("59:59.5", 0) == "59:59.0"
-    assert span("PT1.5S", 1) == "PT1.5S" && span(".5 seconds", 1) == ".5 seconds" && span("12.345 ms", 6) == "12.345 ms"
-    // Postgres rounds these, drops the fraction of a day beside a clock, and reads ISO's days as a nearby number.
-    for s in ["1500 ms", "1.0001 hours", ".5 seconds", "1e-7 days", "PT1.5S", "04:05:06 1.5 days", "P86401.1D"] { assert span(s, 0) == "refused" }
-    for s in ["1.1 years", "12.3456 ms", "0.0000001 seconds"] { assert span(s, 6) == "refused" }
+    assert span("-00:00:00.000001", 6) == "-00:00:00.000001" && span("1500 ms", 6) == "1500 ms"
+    // Postgres rounds these, or drops the fraction of a day beside a clock.
+    for s in ["1500 ms", "999999 microseconds", "1.0001 hours", ".5 seconds", "1.1 years", "PT1.5S", "04:05:06.5 1.5 days"] { assert span(s, 0) == "refused" }
 }

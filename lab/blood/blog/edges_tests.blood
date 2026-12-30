@@ -320,9 +320,9 @@ test "a length of time, money and a range's bounds are never rounded" {
             assert kept.span == .Some(.Span { lower: .Included("00:00:00"), upper: .Excluded("00:00:00.999999") })
             // The struct read is the one sent.
             assert kept.gear == fits.gear
-            assert lapped(.{ id: 2, lap: "1.5 hours", gear: kept.gear, ..fits.clone() }) == "sent"
-            for lap in ["1500 ms", "1.0001 hours", "0.9 seconds"] { assert lapped(.{ id: 3, lap: lap.clone(), ..fits.clone() }) == "lap can't hold $lap exactly, with 0 digits of a second: write it as 1 day 02:03:04" }
-            for lap in ["1.5 minutes", "PT90S", "2 days 90000 ms"] {
+            assert lapped(.{ id: 2, lap: "90 minutes", gear: kept.gear, ..fits.clone() }) == "sent"
+            for lap in ["1500 ms", "1.0001 hours", "0.9 seconds"] { assert lapped(.{ id: 3, lap: lap.clone(), ..fits.clone() }) == "lap can't hold $lap: write it as 1 day 02:03:04.5" }
+            for lap in ["90 seconds", "PT90S", "2 days 00:01:30"] {
                 assert lapped(.{ id: 3, lap: lap.clone(), ..fits.clone() }) == "sent"
                 let .Some(whole) = blog.queries.get_lap(id: 3)? else { assert false; return }
                 assert whole.lap % 86400 == 90
@@ -354,7 +354,7 @@ test "a row's member is refused or cut where its type would round it" {
             assert refusal(.{ part: .Some(blog.queries.Priced { amount: .Some(decimal.Decimal.parse_exact("1.235")?), at: .None, fee: .None }), ..fits.clone() }) == "part.amount $past"
             assert refusal(.{ part: .Some(blog.queries.Priced { amount: .None, at: .None, fee: .Some(decimal.Decimal.parse_exact("1.235")?) }), ..fits.clone() }) == "part.fee $past"
             assert refusal(.{ amount: decimal.Decimal.parse_exact("1000")?, ..fits.clone() }) == "amount can't hold 1000: its type has a precision of 5 and a scale of 2"
-            assert refusal(.{ span: "1.9996 seconds", ..fits.clone() }) == "span can't hold 1.9996 seconds exactly, with 3 digits of a second: write it as 1 day 02:03:04"
+            assert refusal(.{ span: "1.9996 seconds", ..fits.clone() }) == "span can't hold 1.9996 seconds: write it as 1 day 02:03:04.5"
         }
     }
 }

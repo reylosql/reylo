@@ -615,71 +615,19 @@ priv fn reylo_finer(b: [u8], point: u64, digits: u64) -> bool {
     false
 }
 
-/// A length of time an app writes as text. A clock's fraction, as in `04:05:06.5`, is cut. Any other number goes where it
-/// and its unit are a whole count of what the type holds, and is refused where Postgres would round it. Beside a clock
-/// Postgres drops a fraction, and in ISO 8601's form it takes one of a longer unit than a second for a nearby number.
+/// A length of time an app writes as text. A clock's fraction of a second, as in `1 day 02:03:04.5`, is cut. Any other
+/// fraction is refused, and so is a unit under the type's step, since Postgres would round either.
 priv fn reylo_span(s: str, digits: u64, query: str, column: str) -> str fails { Unreadable } {
     let b: [u8] = s
     let n = b.len()
-    let step: u64 = 1
-    for _ in digits..6 { step *= 10 }
-    // ISO 8601's units are a letter each, whose `M` is a month before the `T` and a minute after it.
-    let iso = s.trim().starts_with("P")
-    let clock = !iso
-    let out = s.clone()
-    let i: u64 = 0
-    while i < n {
-        if b[i] == 'T' { clock = true }
-        if (b[i] < '0' || b[i] > '9') && b[i] != '.' { i += 1; continue }
-        let count: u64 = 0
-        let colon = false
-        while i < n && (b[i] == ':' || b[i] >= '0' && b[i] <= '9') {
-            if b[i] == ':' { colon = true } else { count = (count * 10 + (b[i] - '0').to_u64()) % 1000000 }
-            i += 1
-        }
-        let point = i
-        let part: u64 = 0
-        let scale: u64 = 1
-        if i < n && b[i] == '.' {
-            i += 1
-            while i < n && b[i] >= '0' && b[i] <= '9' {
-                if i <= point + 6 {
-                    part = part * 10 + (b[i] - '0').to_u64()
-                    scale *= 10
-                }
-                i += 1
-            }
-        }
-        if colon {
-            if reylo_finer(b, point, digits) { out = "${s[0..point]}.${if digits == 0 { "0" } else { s[point + 1..point + 1 + digits].clone() }}${s[i..n]}" }
-            continue
-        }
-        let from = i
-        while !iso && from < n && b[from] == ' ' { from += 1 }
-        let to = from
-        while to < n && (b[to] >= 'a' && b[to] <= 'z' || b[to] >= 'A' && b[to] <= 'Z') && !(iso && (to > from || b[to] == 'T')) { to += 1 }
-        // Microseconds in one, where a month's fraction counts as 30 days and a year's in months.
-        let size: Option<u64> = match s[from..to].clone().lower() {
-            "us" | "usec" | "usecs" | "microsecond" | "microseconds" => .Some(1),
-            "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" => .Some(1000),
-            "" | "s" | "sec" | "secs" | "second" | "seconds" => .Some(1000000),
-            "m" if clock => .Some(60000000),
-            "min" | "mins" | "minute" | "minutes" => .Some(60000000),
-            "h" | "hr" | "hrs" | "hour" | "hours" => .Some(3600000000),
-            "d" | "day" | "days" => .Some(86400000000),
-            "w" | "week" | "weeks" => .Some(604800000000),
-            "m" | "mon" | "mons" | "month" | "months" => .Some(2592000000000),
-            "y" | "yr" | "yrs" | "year" | "years" if part * 12 % scale == 0 => .Some(0),
-            "decade" | "decades" | "century" | "centuries" | "millennium" | "millennia" if part == 0 => .Some(0),
-            _ => .None,
-        }
-        let alone = part == 0 || !s.contains(":") && (!iso || size == .Some(1000000))
-        let whole = if size is .Some(one) { alone && count * one % step == 0 && part * one % (scale * step) == 0 } else { false }
-        if !whole || reylo_finer(b, point, 6) {
-            fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold $s exactly, with $digits digits of a second: write it as 1 day 02:03:04" }
-        }
-    }
-    out
+    let point = s.find(".") ?? n
+    let end = point + 1
+    while end < n && b[end] >= '0' && b[end] <= '9' { end += 1 }
+    let held = point == n || point > 2 && b[point - 3] == ':' && !s[end..n].contains(".")
+    if digits < 6 { for unit in ["ms", "us", "milli", "micro"] { if s.lower().contains(unit) { held = false } } }
+    if !held { fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold $s: write it as 1 day 02:03:04.5" } }
+    // One cut to whole seconds keeps its point: `59:59.0` is minutes and seconds, and `59:59` hours and minutes.
+    if end <= point + 1 + digits { s.clone() } else { "${s[0..point]}.${if digits == 0 { "0" } else { s[point + 1..point + 1 + digits].clone() }}${s[end..n]}" }
 }
 
 /// An amount of `money` an app writes as text. Postgres reads it as the server's locale writes one, and rounds what is past
