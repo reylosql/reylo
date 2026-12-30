@@ -191,6 +191,54 @@ func (t *Type) flatten() {
 	}
 }
 
+// integer is the narrowest integer type that holds each value of a union of integers, or nil for another type, or where
+// none of 64 bits does.
+func (t *Type) integer() *Type {
+	if t.Kind != "union" || len(t.Members) == 0 {
+		return nil
+	}
+	var signed, unsigned int // the widest of each
+	for _, one := range t.Members {
+		if one = valueKind(one); one == nil || one.Kind != "integer" || one.Bits < 1 || one.Bits > 64 {
+			return nil
+		}
+		if one.Unsigned {
+			unsigned = max(unsigned, one.Bits)
+		} else {
+			signed = max(signed, one.Bits)
+		}
+	}
+	switch {
+	case signed == 0:
+		return &Type{Kind: "integer", Bits: unsigned, Unsigned: true}
+	case 2*unsigned <= 64:
+		// A signed type of twice an unsigned one's width holds it.
+		return &Type{Kind: "integer", Bits: max(signed, 2*unsigned)}
+	}
+	return nil
+}
+
+// widen makes each union of integers in t the integer type that holds them. MySQL sends max(id) of an INT as an INT or
+// as a BIGINT, by how it runs the statement.
+func (t *Type) widen() {
+	if t == nil {
+		return
+	}
+	if one := t.integer(); one != nil && t.Label == "" && !t.declared {
+		*t = *one
+		return
+	}
+	if t.Element != nil {
+		t.Element.Type.widen()
+	}
+	if t.Value != nil {
+		t.Value.Type.widen()
+	}
+	for _, f := range t.Fields {
+		f.Type.widen()
+	}
+}
+
 // Size is how many elements, characters or bytes a value holds: exactly Exact, or at most Max, where known.
 type Size struct {
 	Exact *int64 `json:"exact"`
