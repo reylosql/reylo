@@ -324,41 +324,36 @@ func (b JSONBytes) MarshalJSON() ([]byte, error) {
 	return json.Marshal("\\x" + hex.EncodeToString(b))
 }
 
-// JSONFloat is a float inside a JSON document: a number, which may be past float64's range where
-// SQLite writes an infinity, or the text "NaN", "Infinity" or "-Infinity", as Postgres writes them.
+// JSONFloat is a float inside a JSON document: a number, or the text "NaN", "Infinity" or "-Infinity", as
+// Postgres writes them.
 type JSONFloat float64
 
 func (f *JSONFloat) UnmarshalJSON(b []byte) error {
 	var s string
-	if json.Unmarshal(b, &s) == nil {
-		switch s {
-		case "NaN":
-			*f = JSONFloat(math.NaN())
-		case "Infinity":
-			*f = JSONFloat(math.Inf(1))
-		case "-Infinity":
-			*f = JSONFloat(math.Inf(-1))
-		default:
-			return fmt.Errorf("reylo: %q is no float", s)
-		}
-		return nil
+	if json.Unmarshal(b, &s) != nil {
+		return json.Unmarshal(b, (*float64)(f))
 	}
-	v, err := strconv.ParseFloat(string(b), 64)
-	if err != nil && !errors.Is(err, strconv.ErrRange) {
-		return err
+	switch s {
+	case "NaN":
+		*f = JSONFloat(math.NaN())
+	case "Infinity":
+		*f = JSONFloat(math.Inf(1))
+	case "-Infinity":
+		*f = JSONFloat(math.Inf(-1))
+	default:
+		return fmt.Errorf("reylo: %q is no float", s)
 	}
-	*f = JSONFloat(v)
 	return nil
 }
 
 func (f JSONFloat) MarshalJSON() ([]byte, error) {
 	switch v := float64(f); {
 	case math.IsNaN(v):
-		return []byte(`"NaN"`), nil
+		return json.Marshal("NaN")
 	case math.IsInf(v, 1):
-		return []byte(`"Infinity"`), nil
+		return json.Marshal("Infinity")
 	case math.IsInf(v, -1):
-		return []byte(`"-Infinity"`), nil
+		return json.Marshal("-Infinity")
 	}
 	return json.Marshal(float64(f))
 }
