@@ -1,7 +1,8 @@
 // Installs reylo as a project does, from the packages a run built, on the platform it runs on, and
 // checks that the engine installed for that platform types and runs a query: the nine packages
-// published to a registry of the check's own (Verdaccio, holding nothing else), `npm install reylo`
-// in a fresh project, which must bring this platform's engine package alone, `reylo analyze` on a
+// published to a registry of the check's own (Verdaccio, which asks npm's for every other package, as
+// the drivers reylo depends on), `npm install reylo` in a fresh project, which must bring this
+// platform's engine package alone, `reylo analyze` on a
 // SQLite query through the `reylo` command npm installed, a program run under the reylo/register
 // preload, and Postgres statements nested to the engine's bound, analyzed by the installed binary
 // as tests/depth.test.ts analyzes them.
@@ -12,7 +13,7 @@
 // <platform> is the npm/platforms.json platform this machine is, whose package must be the one
 // installed. Plain Node runs it, on every platform and inside the Linux images binaries.yml names.
 import { spawn, spawnSync, type SpawnSyncOptions } from "node:child_process";
-import { existsSync, mkdirSync, mkdtempSync, readdirSync, rmSync, writeFileSync } from "node:fs";
+import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join, resolve } from "node:path";
 import { DatabaseSync } from "node:sqlite";
@@ -48,10 +49,19 @@ writeFileSync(join(registryDir, "config.yaml"), [
   "  htpasswd:",
   "    file: ./htpasswd",
   "    max_users: 1",
+  "uplinks:",
+  "  npmjs:",
+  "    url: https://registry.npmjs.org/",
   "packages:",
-  "  '**':",
+  "  reylo:",
   "    access: $all",
   "    publish: $authenticated",
+  "  '@reylosql/*':",
+  "    access: $all",
+  "    publish: $authenticated",
+  "  '**':",
+  "    access: $all",
+  "    proxy: npmjs",
   "log: { type: stdout, format: pretty, level: warn }",
   "max_body_size: 100mb",
   "",
@@ -123,6 +133,22 @@ try {
   const ran = run(process.execPath, ["--import", "reylo/register", "main.ts"], { cwd: project, env }).trim();
   console.log(ran);
   if (ran !== `{"id":1,"name":"ada"}`) throw new Error(`the preload's run printed ${ran}`);
+  // Reylo's own clients, and the drivers npm brought for them: a client connects at its first query.
+  writeFileSync(join(project, "clients.ts"), `import { Database as Mysql } from "reylo/mysql";\nimport { Database as Postgres } from "reylo/postgres";\nimport { sql } from "reylo/sqlite";\nimport user from "./user.sql";\nconsole.log(JSON.stringify([sql.run(user, { id: 1 }), typeof new Postgres("postgres://localhost/app").run, typeof new Mysql("mysql://localhost/app").run]));\n`);
+  const clients = run(process.execPath, ["--import", "reylo/register", "clients.ts"], { cwd: project, env }).trim();
+  console.log(clients);
+  if (clients !== `[{"id":1,"name":"ada"},"function","function"]`) throw new Error(`the clients' run printed ${clients}`);
+  // Each client keeps its types in a project that names none of Node's and whose `lib` has no `Disposable`, where a type joined with an unknown one would be `any` and take everything.
+  if (platform === "linux-x64" || platform === "darwin-arm64") {
+    run("npm", ["install", "--userconfig", npmrc, "--no-audit", "--no-fund", "--no-save", `typescript@${JSON.parse(readFileSync(join(import.meta.dirname, "..", "..", "package.json"), "utf8")).devDependencies.typescript}`], { cwd: project });
+    for (const name of ["postgres", "mysql", "sqlite"]) {
+      const lines = [`import { sql } from "reylo/${name}";`, "// @ts-expect-error", "sql.nope;", "const tx = await sql.transaction();", "// @ts-expect-error", "tx.nope;", ...(name === "sqlite" ? [] : ["const held = await sql.reserve();", "// @ts-expect-error", "held.nope;"])];
+      writeFileSync(join(project, `types-${name}.ts`), `${lines.join("\n")}\n`);
+      writeFileSync(join(project, `tsconfig.${name}.json`), JSON.stringify({ compilerOptions: { module: "nodenext", target: "es2022", lib: ["es2022"], strict: true, noEmit: true, skipLibCheck: true, types: [] }, files: [`types-${name}.ts`] }));
+      run(process.execPath, [join(project, "node_modules", "typescript", "bin", "tsc"), "-p", `tsconfig.${name}.json`], { cwd: project });
+    }
+    console.log("each client is typed");
+  }
   // A CommonJS program, beside the kind of hook tsx registers: on Node 24.0.0 (with-node.sh) it loads only because src/register.ts keeps it with Node's CommonJS loader.
   writeFileSync(join(project, "hooks.mjs"), `import { register } from "node:module";\nregister("data:text/javascript,export const load = (url, context, next) => next(url, context)");\n`);
   writeFileSync(join(project, "main.cjs"), `const { inspect } = require("node:util");\nconsole.log(inspect(require.cache[__filename] === module), typeof require("./user.sql").default);\n`);

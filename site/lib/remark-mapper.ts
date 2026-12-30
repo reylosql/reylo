@@ -21,7 +21,7 @@ export { pageFiles };
 // scratch databases, and writes the module the mapper returns for each into lib/sql-modules.json.
 // This plugin reads that file: each `ts twoslash` block that imports `./<name>.sql` gets, above its
 // `// ---cut---`, the module for the block it imports (`<name>.d.sql.ts`, which the import resolves
-// to under allowArbitraryExtensions) and `db` declared as that dialect's client. A block written
+// to under allowArbitraryExtensions) and `sql` and `db` declared as that dialect's client. A block written
 // once under an example's SQL tabs becomes one copy per dialect, in <DialectTabs follow>. The
 // build never needs a database, and fails when a block's module was not captured.
 //
@@ -57,7 +57,7 @@ export { pageFiles };
 // - A `sql` block whose meta says `errors` is an error example, a statement that fails, shown with
 //   the errors the content mapper gives it, captured into lib/sql-errors.json (lib/sql-errors.ts); it
 //   is no statement an import resolves to.
-// - `db` is declared unless the block declares or imports it; a block that names `Bun.` or imports
+// - `sql` and `db` are declared unless the block declares or imports them; a block that names `Bun.` or imports
 //   `bun` or `bun:sqlite` gets Bun's types, and one that names `D1Database` without importing it
 //   gets Cloudflare's Workers types.
 //
@@ -92,11 +92,11 @@ export const DIALECT_NAME: Record<Dialect, DialectName> = { postgres: 'Postgres'
  * dialect's, and a card that reads alike on each of these speaks for every dialect a card can.
  */
 export const SHARED: readonly Dialect[] = ['postgres', 'mysql', 'sqlite', 'sqlserver'];
-/** What an example calls `db`: `reylo()` on the client Basic usage builds in each dialect. */
+/** What an example calls `sql`, or `db` on the pages of the databases that take an adapter: the client Basic usage has in each dialect. */
 const CLIENT: Record<Dialect, string> = {
-  postgres: 'import("reylo/adapters/postgres").Reylo',
-  mysql: 'import("reylo/adapters/mysql2").Reylo',
-  sqlite: 'import("reylo/adapters/better-sqlite3").Reylo',
+  postgres: 'import("reylo/postgres").Database',
+  mysql: 'import("reylo/mysql").Database',
+  sqlite: 'import("reylo/sqlite").DatabaseSync',
   sqlserver: 'import("reylo/adapters/mssql").Reylo',
   clickhouse: 'import("reylo/adapters/clickhouse").Reylo',
 };
@@ -358,10 +358,10 @@ export function plan(blocks: Block[], targets?: Set<Block>): Plan[] {
 /** lib/sql-modules.json: dialect, then file name, then the hash of the block's text, then the module. */
 export type Modules = Partial<Record<Dialect, Record<string, Record<string, string>>>>;
 
-/** Whether the block's own code declares or imports `db`. */
-const declaresDb = (code: string) =>
-  /\b(?:const|let|var|using|function|class)\s+(?:db\b|\{[^}]*\bdb\b[^}]*\}|\[[^\]]*\bdb\b[^\]]*\])/.test(code) ||
-  /\bimport\s+(?:type\s+)?(?:db\b|\*\s+as\s+db\b|[^;]*\{[^}]*\bdb\b[^}]*\})/.test(code);
+/** Whether the block's own code declares or imports `name`. */
+const declares = (code: string, name: string): boolean =>
+  new RegExp(String.raw`\b(?:const|let|var|using|function|class)\s+(?:${name}\b|\{[^}]*\b${name}\b[^}]*\}|\[[^\]]*\b${name}\b[^\]]*\])`).test(code) ||
+  new RegExp(String.raw`\bimport\s+(?:type\s+)?(?:${name}\b|\*\s+as\s+${name}\b|[^;]*\{[^}]*\b${name}\b[^}]*\})`).test(code);
 
 /** The block's code with its hidden setup above `// ---cut---`, for one dialect. */
 export function withSetup(block: Block, variant: Variant, modules: Modules, file = 'the page'): string {
@@ -377,7 +377,7 @@ export function withSetup(block: Block, variant: Variant, modules: Modules, file
   const globals: string[] = [];
   if (/\bBun\.|\bfrom\s+["']bun(?::sqlite)?["']/.test(code)) globals.push('/// <reference types="bun" />');
   if (/\bD1Database\b/.test(code) && !/@cloudflare\/workers-types/.test(code)) globals.push('/// <reference types="@cloudflare/workers-types" />');
-  if (variant.needs.length && !declaresDb(code)) globals.push(`declare const db: ${CLIENT[variant.dialect]};`);
+  if (variant.needs.length) for (const name of ['sql', 'db'] as const) if (!declares(code, name)) globals.push(`declare const ${name}: ${CLIENT[variant.dialect]};`);
   // The examples read `process.env.DATABASE_URL` with no `!`, as a project that declares it on
   // `process.env` does.
   if (/\bprocess\.env\.DATABASE_URL\b/.test(code)) globals.push('declare namespace NodeJS { interface ProcessEnv { DATABASE_URL: string } }');

@@ -171,6 +171,8 @@ async fn module(inputs: &[String], base: &Path, url: Option<String>, namespace: 
                 }
             }
             module.codecs = project.config.blood.codecs;
+            module.commented = project.config.sqlcommenter.unwrap_or(true);
+            module.nested = project.config.allow_nested_arrays.unwrap_or(false);
             let about = leading_comment(&sql, dialect).prose;
             module.query(dialect, name, &relative_posix(&project.root, file), &about, &analysis).map_err(|why| vec![format!("{shown}: {why}")])
         })
@@ -199,6 +201,12 @@ struct Module {
     source: String,
     /// Whether the type being written is a parameter's.
     sending: bool,
+    /// Whether that type is a member's of a `::row(…)`, which is sent as JSON.
+    member: bool,
+    /// Whether a Postgres array can hold arrays, `allow_nested_arrays` in the project file.
+    nested: bool,
+    /// Whether each statement ends with a comment naming its file, `sqlcommenter` in the project file.
+    commented: bool,
     /// The JSON Schema the cast of the parameter being written gives it.
     written: Option<Value>,
     /// Whether the JSON being written holds an `f64`, whose NaN and infinities JSON has no form for.
@@ -280,7 +288,8 @@ impl Module {
         }
         out.push_str(&format!("/// `{source}`\npub fn {name}({takes}) -> {returns} needs {{ sql.Db }} fails {{ {} }} {{\n", if read.is_some() || sent.iter().any(|bind| bind.contains(")?")) { "sql.Error, Unreadable" } else { "sql.Error" }));
         // The statement as Reylo analyzed it, without the whitespace after it.
-        let sql = literal(text.trim_end());
+        let text = text.trim_end_matches(SPACE);
+        let sql = literal(&if self.commented { commented(text, source, dialect) } else { text.to_string() });
         let values = sent.join(", ");
         let values = if values.len() <= 100 { values } else { format!("\n        {},\n    ", sent.join(",\n        ")) };
         out.push_str(&match read {
@@ -341,12 +350,13 @@ fn helpers(body: &str) -> (String, String) {
         .split("\n\n")
         .map(|text| {
             let named = |kind: &str| text.find(kind).map(|at| &text[at + kind.len()..]);
-            let rest = ["priv fn ", "priv trait ", "priv struct ", "pub struct ", "impl std.Show for "].into_iter().find_map(named).expect("each helper is one of these");
+            let rest = ["priv fn ", "priv trait ", "priv struct ", "pub struct ", "pub enum ", "impl std.Show for "].into_iter().find_map(named).expect("each helper is one of these");
             (rest.split(['(', '<', ' ']).next().unwrap_or_default(), text)
         })
         .collect();
     let calls = |text: &str, name: &str| {
-        text.match_indices(name).any(|(at, _)| !text[at + name.len()..].starts_with(|c: char| c == '_' || c.is_ascii_alphanumeric()))
+        let word = |c: char| c == '_' || c.is_ascii_alphanumeric();
+        text.match_indices(name).any(|(at, _)| !text[at + name.len()..].starts_with(word) && !text[..at].ends_with(word))
     };
     let mut used: BTreeSet<usize> = (0..all.len()).filter(|&i| calls(body, all[i].0)).collect();
     loop {
@@ -356,7 +366,7 @@ fn helpers(body: &str) -> (String, String) {
         }
         used.extend(more);
     }
-    let written = |public: bool| used.iter().filter(|&&i| (all[i].0 == "Unreadable") == public).map(|&i| format!("{}\n\n", all[i].1)).collect();
+    let written = |public: bool| used.iter().filter(|&&i| (all[i].1.contains("\npub ") || all[i].0 == "Unreadable") == public).map(|&i| format!("{}\n\n", all[i].1)).collect();
     (written(true), written(false))
 }
 
@@ -370,7 +380,7 @@ const KEYWORDS: &[&str] = &[
 ];
 
 /// The types a module names bare, which one of its own would hide.
-const RESERVED_TYPES: &[&str] = &["Eq", "Map", "Option", "Result", "ReyloRow", "Self", "Show", "String", "Substring", "Unreadable", "Vec"];
+const RESERVED_TYPES: &[&str] = &["Bound", "Eq", "Map", "Nested", "Option", "Range", "Result", "ReyloMisread", "ReyloRow", "Self", "Show", "String", "Substring", "Unreadable", "Vec"];
 
 fn identifier(name: &str) -> bool {
     name.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic()) && name != "_" && name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
@@ -415,6 +425,33 @@ fn snake(stem: &str) -> Option<String> {
     Some(if KEYWORDS.contains(&name.as_str()) { format!("r#{name}") } else { name })
 }
 
+/// The whitespace of a statement: a name can end in any other, as a no-break space.
+const SPACE: [char; 6] = [' ', '\t', '\n', '\r', '\x0c', '\x0b'];
+
+/// The statement with a sqlcommenter comment naming its file, as every language's has it
+/// (`src/sqlcommenter.ts`, all held to `tests/sqlcommenter-cases.json`): at its end, or on SQLite, which names a column
+/// after its text, and ClickHouse at its start.
+fn commented(text: &str, source: &str, dialect: Dialect) -> String {
+    let mut file = String::new();
+    for b in source.bytes() {
+        match b {
+            b'\'' => file.push_str("\\'"),
+            b'-' | b'_' | b'.' | b'!' | b'~' | b'*' | b'(' | b')' => file.push(b as char),
+            b if b.is_ascii_alphanumeric() => file.push(b as char),
+            b => file.push_str(&format!("%{b:02X}")),
+        }
+    }
+    let tag = format!("/*file='{file}'*/");
+    if matches!(dialect, Dialect::Sqlite | Dialect::Clickhouse) {
+        return format!("{tag} {text}");
+    }
+    let body = text.trim_end_matches(|c| c == ';' || SPACE.contains(&c));
+    let semicolon = if text[body.len()..].contains(';') { ";" } else { "" };
+    // A line comment on the last line would take the tag in.
+    let line = if body.lines().last().is_some_and(|last| last.contains("--") || last.contains('#')) { "\n" } else { " " };
+    format!("{body}{line}{tag}{semicolon}")
+}
+
 /// A string literal: SQL over several lines as a raw string, which reads as the file does.
 fn literal(text: &str) -> String {
     let plain = text.chars().all(|c| c == '\n' || c == '\t' || !c.is_control());
@@ -422,6 +459,11 @@ fn literal(text: &str) -> String {
         let marks = (1..).map(|n| "#".repeat(n)).find(|m| !text.contains(&format!("\"{m}"))).expect("a run of # longer than any in the text");
         return format!("r{marks}\"{text}\"{marks}");
     }
+    quoted(text)
+}
+
+/// A string literal on one line, which text can be interpolated into.
+fn quoted(text: &str) -> String {
     let mut out = String::from("\"");
     for c in text.chars() {
         match c {
@@ -477,6 +519,16 @@ mod tests {
         assert_eq!(named("type").as_deref(), Some("r#type"));
         assert_eq!(named("日本"), None);
         assert_eq!((titled("_1").as_str(), titled("two_words").as_str()), ("_1", "TwoWords"));
+    }
+
+    #[test]
+    fn a_statement_names_its_file_as_every_language_s_does() {
+        let cases = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/sqlcommenter-cases.json")).unwrap();
+        for case in items(&serde_json::from_str::<Value>(&cases).unwrap()["cases"]) {
+            let text = |key: &str| case[key].as_str().unwrap_or_default();
+            let dialect = [Dialect::Mysql, Dialect::Sqlite, Dialect::Sqlserver, Dialect::Clickhouse].into_iter().find(|d| d.name() == text("dialect")).unwrap_or(Dialect::Postgres);
+            assert_eq!(commented(text("sql"), text("file"), dialect), text("sent"), "{}", text("why"));
+        }
     }
 
     #[test]

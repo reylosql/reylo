@@ -1,0 +1,1 @@
+select u.id, c.doc from users u left join lateral (select p.title as called, json_object('title', p.title, 'total', sum(p.score)) as doc from posts p where p.user_id = u.id group by p.title with rollup) c on true

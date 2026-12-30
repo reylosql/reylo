@@ -26,10 +26,10 @@ distinct_whole.sql: at_most_one (id: int) -> { id: int }
 fixed_fixed.sql: at_most_one (id: int) -> { id: int, k: int }
 fixed_raw.sql: at_most_one (id: int) -> { id: int, k: int }
 grouped.sql: at_most_one (id: int) -> { id: int, n: bigint }
-grouped_data.sql: at_most_one (id: int) -> { id: int, ns: json? }
+grouped_data.sql: at_most_one (id: int) -> { id: int, ns: json int[] }
 grouped_key.sql: at_most_one (id: int) -> { id: int, n: bigint }
-grouped_padded.sql: many (id: int) -> { id: int, ns: json? }
-grouped_whole.sql: at_most_one (id: int) -> { id: int, ns: json? }
+grouped_padded.sql: many (id: int) -> { id: int, ns: json int[] }
+grouped_whole.sql: at_most_one (id: int) -> { id: int, ns: json int[] }
 half.sql: many (id: int) -> { id: int, role: varchar(≤10) }
 label.sql: many (id: int) -> { id: int, k: int }
 latin_ci.sql: many (id: int) -> { id: int, k: int }

@@ -1,0 +1,1 @@
+select u.id, c.doc from users u left join lateral (select json_object('post', p.id, 'label', a.label) as doc from posts p left join labels a on a.id = p.id + 1 where p.user_id = u.id order by p.id desc limit 1) c on true
