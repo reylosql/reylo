@@ -171,7 +171,7 @@ codecs! {
         bytes: "binary data is always a `[]byte` in Go, so it takes no codec",
         set: "a SET is always a slice of its labels in Go, so it takes no codec",
         vector: "a vector is always a `[]float32` in Go, so it takes no codec",
-        geometry: "a geometry has no Go type yet: cast it to text in the statement",
+        geometry: "a geometry is always its database's own bytes in Go, a `[]byte`, so it takes no codec",
     }
 }
 
