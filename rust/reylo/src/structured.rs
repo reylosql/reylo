@@ -170,50 +170,43 @@ pub fn sqlite_wire<T: Wire<SqliteWire>, S: Serializer>(value: &T, serializer: S)
     value.serialize_wire(serializer)
 }
 
-/// Serializes a Postgres `json[]` / `jsonb[]` field inside a `::row(…)` / `::rows(…)` struct,
-/// refusing any element whose serialized JSON is an array (Postgres's `json_to_recordset` reads a
-/// JSON array inside an array member as another dimension of the SQL array).
+/// A Postgres `json[]` or `jsonb[]` member of a `::row(…)` or `::rows(…)` struct, as the text of a Postgres
+/// array of its documents. As a JSON array, a document that is an array would be read as another dimension of
+/// the SQL array, and JSON's own null as SQL NULL.
 #[doc(hidden)]
 pub trait PgJsonArray {
-    fn serialize_pg_json_array<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error>;
+    fn array_text(&self) -> serde_json::Result<Option<String>>;
 }
 
-struct PgJsonArrayElem<'a, T: Serialize>(&'a T);
-
-impl<T: Serialize> Serialize for PgJsonArrayElem<'_, T> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let text = serde_json::to_string(self.0).map_err(serde::ser::Error::custom)?;
-        if text.starts_with('[') {
-            return Err(serde::ser::Error::custom(
-                "a JSON array cannot be an element of a Postgres json[]/jsonb[] structured parameter member: Postgres reads it as another array dimension; wrap it in an object or pass a jsonb column",
-            ));
+impl<T: Serialize> PgJsonArray for Vec<Option<T>> {
+    fn array_text(&self) -> serde_json::Result<Option<String>> {
+        let mut out = String::from("{");
+        for (i, document) in self.iter().enumerate() {
+            out.push_str(if i > 0 { "," } else { "" });
+            match document {
+                Some(document) => {
+                    let text = serde_json::to_string(document)?;
+                    out.push('"');
+                    out.push_str(&text.replace('\\', "\\\\").replace('"', "\\\""));
+                    out.push('"');
+                }
+                None => out.push_str("NULL"),
+            }
         }
-        serialize_raw(&text, serializer)
-    }
-}
-
-impl<T: Serialize> PgJsonArray for Vec<T> {
-    fn serialize_pg_json_array<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut seq = serializer.serialize_seq(Some(self.len()))?;
-        for item in self {
-            seq.serialize_element(&PgJsonArrayElem(item))?;
-        }
-        seq.end()
+        out.push('}');
+        Ok(Some(out))
     }
 }
 
 impl<T: PgJsonArray> PgJsonArray for Option<T> {
-    fn serialize_pg_json_array<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Some(v) => v.serialize_pg_json_array(serializer),
-            None => serializer.serialize_none(),
-        }
+    fn array_text(&self) -> serde_json::Result<Option<String>> {
+        self.as_ref().map_or(Ok(None), PgJsonArray::array_text)
     }
 }
 
 #[doc(hidden)]
 pub fn pg_json_array_wire<T: PgJsonArray, S: Serializer>(value: &T, serializer: S) -> Result<S::Ok, S::Error> {
-    value.serialize_pg_json_array(serializer)
+    value.array_text().map_err(serde::ser::Error::custom)?.serialize(serializer)
 }
 
 fn hex_bytes(bytes: &[u8], prefix: &str) -> String {
@@ -1286,18 +1279,16 @@ mod tests {
     }
 
     #[test]
-    fn pg_json_array_wire_refuses_nested_json_arrays() {
+    fn a_list_of_json_documents_keeps_each_one_that_is_a_list_or_a_null() {
         #[derive(Serialize)]
         struct Docs {
             #[serde(serialize_with = "pg_json_array_wire")]
             items: Option<Vec<Option<serde_json::Value>>>,
         }
-        assert_eq!(
-            serde_json::to_string(&Docs { items: Some(vec![Some(serde_json::json!({"a": 1})), None, Some(serde_json::json!("x"))]) }).unwrap(),
-            r#"{"items":[{"a":1},null,"x"]}"#
-        );
-        assert_eq!(serde_json::to_string(&Docs { items: None }).unwrap(), r#"{"items":null}"#);
-        assert!(serde_json::to_string(&Docs { items: Some(vec![Some(serde_json::json!([1, 2]))]) }).is_err());
+        let sent = |items| serde_json::to_value(Docs { items }).unwrap()["items"].clone();
+        let documents = [Some(serde_json::json!({ "a": "\"\\" })), None, Some(serde_json::json!([1, 2])), Some(serde_json::Value::Null)];
+        assert_eq!(sent(Some(documents.to_vec())), r#"{"{\"a\":\"\\\"\\\\\"}",NULL,"[1,2]","null"}"#);
+        assert_eq!((sent(Some(vec![])), sent(None)), ("{}".into(), serde_json::Value::Null));
     }
 
     #[test]

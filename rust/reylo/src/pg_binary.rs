@@ -80,86 +80,6 @@ mod on_sqlx {
         }
     }
 
-    /// Encodes `T` under a specific Postgres OID inside a binary composite record (`PgRecordEncoder`),
-    /// where Postgres verifies each attribute's wire OID matches the composite's attribute type (such
-    /// as `varchar` 1043 vs `text` 25, `cidr` 650 vs `inet` 869, `varbit` 1562 vs `bit` 1560).
-    #[doc(hidden)]
-    pub struct PgOidEncode<const OID: u32, const ARR_OID: u32, T>(pub T);
-
-    impl<const OID: u32, const ARR_OID: u32, T> Type<Postgres> for PgOidEncode<OID, ARR_OID, T> {
-        fn type_info() -> PgTypeInfo {
-            PgTypeInfo::with_oid(Oid(OID))
-        }
-    }
-
-    impl<const OID: u32, const ARR_OID: u32, T> PgHasArrayType for PgOidEncode<OID, ARR_OID, T> {
-        fn array_type_info() -> PgTypeInfo {
-            PgTypeInfo::with_oid(Oid(ARR_OID))
-        }
-    }
-
-    impl<'q, const OID: u32, const ARR_OID: u32, T: Encode<'q, Postgres>> Encode<'q, Postgres> for PgOidEncode<OID, ARR_OID, T> {
-        fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
-            self.0.encode_by_ref(buf)
-        }
-
-        fn size_hint(&self) -> usize {
-            self.0.size_hint()
-        }
-    }
-
-    /// Encodes any `serde::Serialize` value as Postgres `json` (OID 114, raw UTF-8 without `jsonb`'s
-    /// `0x01` version prefix) inside a binary composite record.
-    #[doc(hidden)]
-    pub struct PgJsonRaw<T>(pub T);
-
-    impl<T> Type<Postgres> for PgJsonRaw<T> {
-        fn type_info() -> PgTypeInfo {
-            PgTypeInfo::with_oid(Oid(114))
-        }
-    }
-
-    impl<T> PgHasArrayType for PgJsonRaw<T> {
-        fn array_type_info() -> PgTypeInfo {
-            PgTypeInfo::with_oid(Oid(199))
-        }
-    }
-
-    impl<T: serde::Serialize> Encode<'_, Postgres> for PgJsonRaw<T> {
-        fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
-            serde_json::to_writer(&mut **buf, &self.0)?;
-            Ok(IsNull::No)
-        }
-    }
-
-    /// Encodes `value` declaring a named Postgres type (such as a domain) via `Encode::produces`,
-    /// used for domain attributes inside a binary composite record.
-    #[doc(hidden)]
-    pub struct PgNamedEncode<T> {
-        pub value: T,
-        pub name: &'static str,
-    }
-
-    impl<T: Type<Postgres>> Type<Postgres> for PgNamedEncode<T> {
-        fn type_info() -> PgTypeInfo {
-            T::type_info()
-        }
-    }
-
-    impl<'q, T: Encode<'q, Postgres> + Type<Postgres>> Encode<'q, Postgres> for PgNamedEncode<T> {
-        fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
-            self.value.encode_by_ref(buf)
-        }
-
-        fn produces(&self) -> Option<PgTypeInfo> {
-            Some(PgTypeInfo::with_name(self.name))
-        }
-
-        fn size_hint(&self) -> usize {
-            self.value.size_hint()
-        }
-    }
-
     impl PgBinary for PgHstore {
         fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
             Ok(PgHstore(read_hstore(bytes)?))
@@ -282,7 +202,7 @@ mod on_sqlx {
     }
 }
 #[cfg(feature = "_sqlx")]
-pub use on_sqlx::{encode_pg_len_prefixed, encode_pg_range, unwrap_domain, PgDomainWrap, PgJsonRaw, PgNamedEncode, PgOidEncode, PgRangeCodec};
+pub use on_sqlx::{encode_pg_len_prefixed, encode_pg_range, unwrap_domain, PgDomainWrap, PgRangeCodec};
 
 /// Decodes a Postgres value directly from its binary wire payload: a column on tokio-postgres, and on
 /// either driver what stands inside a composite record, a range, a multirange or an array.
@@ -1406,22 +1326,6 @@ impl<'a> PgBinaryRecord<'a> {
             Some(bytes) => Ok(Some(T::decode_pg_binary(bytes, oid)?)),
             None => Ok(None),
         }
-    }
-}
-
-/// Writes a row value: how many fields it has, then each after its type's id.
-#[doc(hidden)]
-pub struct PgRecordWriter<'a>(&'a mut Vec<u8>);
-
-impl<'a> PgRecordWriter<'a> {
-    pub fn new(fields: usize, out: &'a mut Vec<u8>) -> Self {
-        out.extend_from_slice(&(fields as u32).to_be_bytes());
-        PgRecordWriter(out)
-    }
-
-    pub fn field(&mut self, value: impl PgWrite, ty: PgType) -> Result<(), BoxDynError> {
-        self.0.extend_from_slice(&ty.id.to_be_bytes());
-        write_with_len(&value, ty, self.0)
     }
 }
 

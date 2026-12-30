@@ -278,7 +278,7 @@ async fn enum_rows() -> Result<(), Failure> {
 #[sql("select c as entry, array_agg(c) over () as entries from contacts c")]
 mod contact_rows {}
 
-#[sql("select to_jsonb(:contact::contacts) as doc, to_jsonb(:contacts::contacts[]) as docs, :contact::contacts as contact")]
+#[sql("select to_jsonb(input.contact) as doc, to_jsonb(input.contacts) as docs, input.contact from :input::row(contact contacts not null, contacts contacts[] not null) as input")]
 mod echo_contacts {}
 
 /// A database that has a table's columns, and so its row values' fields, in another order than the one
@@ -294,19 +294,15 @@ async fn row_values() -> Result<(), Failure> {
         let row = contact_rows::Query.run(&tx).await?.remove(0);
         assert_eq!((row.entry.id, &*row.entry.given, &*row.entry.family), (1, "Ada", "Lovelace"));
         assert_eq!(row.entries.len(), 1);
-        let row = echo_contacts::Query { contact: ada(), contacts: vec![ada()] }.run(&tx).await?;
+        let row = echo_contacts::Query { input: echo_contacts::Input { contact: ada(), contacts: vec![Some(ada())] } }.run(&tx).await?;
         assert_eq!((serde_json::to_value(&row.doc)?, serde_json::to_value(&row.docs)?), (doc.clone(), serde_json::json!([doc])));
-        assert_eq!(row.contact, ada());
-        // On a statement the caller prepared, the same.
-        let statement = tx.prepare(echo_contacts::SQL).await?;
-        let row = echo_contacts::Query { contact: ada(), contacts: vec![] }.run(&reylo::tokio_postgres::Prepared::new(&tx, &statement)).await?;
         assert_eq!(row.contact, ada());
     }
     let mut client = connect(&url()).await?;
     let tx = client.transaction().await?;
     tx.batch_execute("alter table contacts rename column given to nickname").await?;
-    let refused = echo_contacts::Query { contact: ada(), contacts: vec![] }.run(&tx).await.unwrap_err();
-    assert!(refused.to_string().contains("the fields of contacts were (id, given, family) when the query was typed, and are (id, nickname, family) on this database"), "{refused:?}");
+    let gone = contact_rows::Query.run(&tx).await.unwrap_err().to_string();
+    assert!(gone.contains("the fields of contacts were (id, given, family) when the query was typed, and are (id, nickname, family) on this database"), "{gone}");
     drop(tx);
     // On a connection of its own, since the driver keeps a type it has looked up.
     let mut client = connect(&url()).await?;
@@ -315,7 +311,7 @@ async fn row_values() -> Result<(), Failure> {
     tx.batch_execute("alter table contacts alter column id type float4").await?;
     let retyped = contact_rows::Query.run(&tx).await.unwrap_err().to_string();
     assert!(retyped.contains("the field id of contacts has another type than when the query was typed"), "{retyped}");
-    println!("row values: read and written by their fields' names, and refused where one is gone or of another type");
+    println!("row values: read by their fields' names, and refused where one is gone or of another type");
     Ok(())
 }
 
@@ -324,7 +320,7 @@ async fn spawned() -> Result<(), Failure> {
     let client = std::sync::Arc::new(connect(&url()).await?);
     let (one, many, streamed) = (client.clone(), client.clone(), client);
     let ada = echo_contacts::Contacts { id: Some(1), given: Some("Ada".into()), family: Some("Lovelace".into()) };
-    let echoed = tokio::spawn(async move { echo_contacts::Query { contact: ada, contacts: vec![] }.run(&*one).await });
+    let echoed = tokio::spawn(async move { echo_contacts::Query { input: echo_contacts::Input { contact: ada, contacts: vec![] } }.run(&*one).await });
     let listed = tokio::spawn(async move { list_things::Query.run(&*many).await });
     let read = tokio::spawn(async move { list_things::Query.stream(&*streamed).try_collect::<Vec<_>>().await });
     assert_eq!(echoed.await??.contact.id, Some(1));

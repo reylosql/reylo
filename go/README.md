@@ -24,7 +24,7 @@ The database is `--url`, else the project file's `direct_url`, else `DATABASE_UR
 
 | Generator | Databases | Runs on |
 | --- | --- | --- |
-| `go-pgx` | Postgres | pgx v5: a `*pgxpool.Pool`, a `*pgx.Conn` or a `pgx.Tx` |
+| `go-pgx` | Postgres | pgx v5.7 or later: a `*pgxpool.Pool`, a `*pgx.Conn` or a `pgx.Tx` |
 | `go-sql` | MySQL, SQLite, SQL Server | `database/sql`: a `*sql.DB`, a `*sql.Tx` or a `*sql.Conn` |
 
 ## What it writes
@@ -65,7 +65,7 @@ A package is written whole, so a path to one `.sql` file writes its whole direct
 
 ## Types
 
-A value that may be null is a pointer; a slice or raw JSON is nil for null, and a nil slice given for a parameter that takes no null binds as an empty one. A type with no Go mapping yet stops the run and says to cast it in the statement, as `during::text`. In `go-pgx` those are a bit string, a range, a geometric type, a full-text type, `money`, and a table's whole row, which `to_jsonb(u)` gives as a struct.
+A value that may be null is a pointer; a slice or raw JSON is nil for null, and a nil slice given for a parameter that takes no null binds as an empty one. A type with no Go mapping yet stops the run and says to cast it in the statement, as `during::text`. In `go-pgx` those are a bit string, a range, a geometric type, a full-text type, `money`, and a row of no declared type, as `row(1, 'a')` gives.
 
 | Database type | Go |
 | --- | --- |
@@ -77,7 +77,9 @@ A value that may be null is a pointer; a slice or raw JSON is nil for null, and 
 | binary | `[]byte` |
 | `uuid`, `uniqueidentifier` | `uuid.UUID` (github.com/google/uuid) |
 | a timestamp with a zone | `time.Time`; Postgres's `infinity` is an error when the row is read |
-| a date, a timestamp with no zone | `time.Time`, its wall clock in UTC, read and bound as such whatever zone a driver uses |
+| a date | `time.Time` at midnight UTC, bound as the value's own day whatever its zone |
+| a timestamp with no zone (Postgres, SQL Server) | `time.Time`, its wall clock in UTC, bound as the value's own wall clock whatever its zone |
+| `datetime`, `timestamp` (MySQL) | `time.Time` in the zone the driver's DSN names, `loc`, which is UTC by default |
 | `numeric`, `decimal`, `money` (SQL Server) | `pgtype.Numeric` on pgx, the exact text as a `string` on `database/sql` |
 | `interval` (Postgres) | `pgtype.Interval` |
 | `time` (MySQL) | `time.Duration` |
@@ -86,9 +88,9 @@ A value that may be null is a pointer; a slice or raw JSON is nil for null, and 
 | `inet`, `cidr` (Postgres) | `netip.Prefix` |
 | `macaddr`, `macaddr8` (Postgres) | `net.HardwareAddr` |
 | an enum, a `CHECK` that lists values | a `string` type with a constant per value: a Postgres enum type's is declared once per package, a column's or JSON field's beside its statement |
-| `set` (MySQL) | a slice of a `string` type with a constant per member |
+| `enum`, `set` (MySQL) | a `string` type with a constant per label, and a slice of one. A label the column doesn't have is an error before the statement runs, since MySQL reads one that is a number as the label at that place |
 | an array (Postgres) | a slice, `[]UserRole` for an enum's; a column's elements are pointers where they may be null |
-| a composite type (Postgres) | a struct named after it, once per package, whose fields are nil where they're null |
+| a composite type, a table's whole row (Postgres) | a struct named after it, once per package, whose fields are nil where they're null |
 | `vector` (pgvector, MySQL), `halfvec` | `[]float32` |
 | JSON the statement builds, a JSON column with a JSON Schema `CHECK`, or a parameter for one | the Go type of its schema, read with `encoding/json`: a struct per object, with any keys its schema allows but doesn't name in an `AdditionalProperties` map |
 | JSON with no schema | `json.RawMessage` |
@@ -96,7 +98,7 @@ A value that may be null is a pointer; a slice or raw JSON is nil for null, and 
 An array of an enum type, a composite type and a vector need no `LoadTypes` or `RegisterType` from the program, and read the same where it does register them, pgvector-go's types included.
 
 - **`select *`** is read by each column's name, so a table with its columns in another order, or with one more, reads the same.
-- **A composite's fields** are read by position, the way Postgres sends them, so keep them in one order on every database. One with another number of fields than the generated struct is an error.
+- **A composite's fields** are read and written by name, so a type or a table with its fields in another order works the same. Postgres sends them by position, so each connection is asked for their order once, before the first statement that uses one. A type that has lost or renamed a field is an error, and so is a parameter for one that has gained a field. Open new connections after a migration that changes one, with `pool.Reset()`: an open connection keeps the order it was told.
 - **A Postgres array of two or more dimensions** is an error when the row is read. Use `to_jsonb(tags)` to read one as JSON.
 
 Outside a `STRICT` table, a SQLite column is read as the type it's declared:
@@ -142,7 +144,7 @@ go:
 | `duration` | `pgtype.Interval` | `time.Duration` |
 | `inet` | `net/netip.Prefix` | `net/netip.Addr` |
 
-A value the type can't hold is an error that names its column: a `NaN` in a `decimal.Decimal`, an interval of a month or a day in a `time.Duration`, an address with a network's prefix length in a `netip.Addr`, a SQLite time at an offset in a `civil.DateTime`. The `pgtype` types hold `infinity`, and only `go-pgx` takes them. An array's elements and a composite's fields take the type too. Inside JSON, only decimals and UUIDs do, where a `string` decimal is a `JSONDecimal`, a string type that reads Postgres's `"NaN"` as well as a number. On SQLite, a date column that isn't in a `STRICT` table and a `UUID` one take theirs.
+A value the type can't hold is an error that names its column: a `NaN` in a `decimal.Decimal`, an interval of a month or a day in a `time.Duration`, an address with a network's prefix length in a `netip.Addr`, a SQLite time at an offset in a `civil.DateTime`. A `cidr` is a `netip.Prefix` whatever `inet` is, since an address alone can't say a network. The `pgtype` types hold `infinity`, and only `go-pgx` takes them. An array's elements, a composite's fields and a row parameter's members take the type too. Inside JSON, only decimals and UUIDs do, where a `string` decimal is a `JSONDecimal`, a string type that reads Postgres's `"NaN"` as well as a number. On SQLite, a date column that isn't in a `STRICT` table and a `UUID` one take theirs.
 
 ### Inside JSON
 
@@ -157,19 +159,27 @@ Inside a JSON document, a value uses the JSON representation its database writes
 - **A JSON Schema's `integer`** uses `JSONInt`, an `int64` that also reads `1.0`, and its `number` uses `JSONFloat`, a `float64`, which rounds one of more than about 16 digits.
 - **Floats that may be NaN or infinite** use `JSONFloat`, which reads and writes Postgres's `"NaN"` and `"Infinity"`.
 - **Postgres `bytea`** uses `JSONBytes`, which reads and writes its `\x` hex.
-- **Binary members of `::row(…)` and `::rows(…)`** on MySQL and SQLite use `JSONBytes` too. A `[]byte` can be assigned to one directly.
-- **A MySQL `set` member** of `::row(…)` and `::rows(…)` uses `JSONSet`, a slice of the column's labels. A label the column doesn't have is an error before the statement runs.
 - **A key that may be absent** is nil, and is left out again when it's written back.
 - **A key that may be absent or null** uses `JSONOptional`. Its zero value leaves the key out, `Null: true` writes a null, and `Value` points to anything else, so a partial update can keep a column or clear it.
 - **Enums**, including Postgres enum columns, use a `string` type declared beside the statement. Each type is named after its key, such as `UserWithPostsRole`.
 
-Both `::row(…)` and `::rows(…)` parameters bind as JSON with these types. A nil value sends NULL when nullable, or omits a `?` key for its default. On MySQL, `go-sql` stops at those keys since omitting them needs per-call SQL.
+### Row parameters
+
+A member of a `::row(…)` or `::rows(…)` parameter has the type a parameter of its own has, the project's `go.codecs` included, so what a statement reads goes into another's rows as it is.
+
+- **A member that may be null** is nil for NULL, and one with a `?` is left out for its column's default.
+- **A nil slice** for a member that takes no null is an empty one. Any other null there, such as an unset `pgtype.Numeric` or a JSON document that is `null`, is an error that names the row and the member, and so is text that isn't valid UTF-8. A JSON `null` is one for a member that may be null too, since the database reads it there as NULL: give nil for that.
+- **A MySQL `datetime` or `timestamp` member** is a `string`, since only the driver knows the zone its DSN names. Set `datetime: cloud.google.com/go/civil.DateTime` to use a `civil.DateTime`.
+- **A Postgres member of a type with no Go type**, such as a range, is its text.
+
+On MySQL, `go-sql` stops at a `?` member, since leaving a key out needs per-call SQL.
 
 ## Drivers
 
 `go-sql`'s code is checked on go-sql-driver/mysql (with and without `parseTime`), modernc.org/sqlite, mattn/go-sqlite3, ncruces/go-sqlite3 and microsoft/go-mssqldb; `go-pgx`'s on pgx v5.
 
-- MySQL's `TIMESTAMP` comes back in the session's time zone, and go-sql-driver/mysql reads a time in its `loc`: set both to UTC (`loc=UTC&time_zone=%27%2B00%3A00%27` in the DSN; `loc` is UTC by default) for the `time.Time` to be the instant the column holds.
+- MySQL's `TIMESTAMP` comes back in the session's time zone, and go-sql-driver/mysql reads and writes a time in its `loc`: set both to UTC (`loc=UTC&time_zone=%27%2B00%3A00%27` in the DSN; `loc` is UTC by default) for the `time.Time` to be the instant the column holds.
+- With another `loc`, set `parseTime=true` too, or a `datetime` is read as UTC and written in `loc`. The driver still reads a `datetime` in the hour that daylight saving skips there, or repeats, as another instant, which UTC has none of.
 - MySQL writes a `FLOAT` with six significant digits on its text protocol, which go-sql-driver/mysql uses for a statement with no parameters.
 - For a SQLite date column that holds numbers, use `cast(placed_on as integer)`. mattn/go-sqlite3 and ncruces/go-sqlite3 otherwise read any number as a time, so a year or a compact date such as `20260102` comes back as a wrong date.
 - Leave mattn/go-sqlite3's `_loc` and modernc.org/sqlite's `_timezone` unset, so that a SQLite date with no offset is read in UTC.

@@ -6,8 +6,8 @@ use reylo::tokio_postgres::types::{BitVec, PgBox, PgCircle, PgCube, PgInterval, 
 use std::ops::Bound::{Excluded, Included, Unbounded};
 use tokio_postgres::Client;
 
-#[sql("select :clock::timetz as clock, :gap::interval as gap, :cash::money as cash, :span::int4range as span, :spans::int4multirange as spans, :days::daterange as days, :fr::floatrange as fr, :frs::floatmultirange as frs, :places::mailing_address[] as places,
-    row(:clock::timetz, :gap::interval, :cash::money, :span::int4range, :spans::int4multirange, :days::daterange, :fr::floatrange, :frs::floatmultirange, :places::mailing_address[])::text as read")]
+#[sql("select :clock::timetz as clock, :gap::interval as gap, :cash::money as cash, :span::int4range as span, :spans::int4multirange as spans, :days::daterange as days, :fr::floatrange as fr, :frs::floatmultirange as frs, input.places,
+    row(:clock::timetz, :gap::interval, :cash::money, :span::int4range, :spans::int4multirange, :days::daterange, :fr::floatrange, :frs::floatmultirange, input.places)::text as read from :input::row(places mailing_address[] not null) as input")]
 mod own {}
 
 #[sql("select :pin::point as pin, :axis::line as axis, :edge::lseg as edge, :area::box as area, :route::path as route, :outline::polygon as outline, :reach::circle as reach, :corners::cube as corners, :pins::point[] as pins,
@@ -25,7 +25,7 @@ mod plain {}
 #[sql("select r.at, r.gap, r.span, r.spans, r.pin, r.attrs, r.id, r.home from :rows::rows(at timestamptz not null, gap interval not null, span int4range not null, spans int4multirange not null, pin point not null, attrs hstore not null, id oid not null, home mailing_address not null) as r")]
 mod members {}
 
-#[sql("select null::interval as gap, null::mailing_address as home, null::int4range as span, :home::mailing_address as sent, :gap::interval as sent_gap")]
+#[sql("select null::interval as gap, null::mailing_address as home, null::int4range as span, input.home as sent, :gap::interval as sent_gap from :input::row(home mailing_address not null) as input")]
 mod nulls {}
 
 fn parsed<T: std::str::FromStr<Err: std::fmt::Debug>>(text: &str) -> T {
@@ -73,7 +73,7 @@ pub async fn run(client: &Client) -> Result<(), super::Failure> {
         days: PgRange { start: Included(parsed("2026-01-01")), end: Unbounded },
         fr: PgRange { start: Excluded(1.5), end: Included(3.25) },
         frs: vec![PgRange { start: Included(-0.0), end: Excluded(1.5) }],
-        places: vec![home("123 Main St")],
+        input: own::Input { places: vec![Some(home("123 Main St"))] },
     };
     let row = sent.run(client).await?;
     same!(row, sent; clock, gap, cash, span, spans, days, fr, frs);
@@ -166,7 +166,7 @@ pub async fn run(client: &Client) -> Result<(), super::Failure> {
     let row = members::Query { rows: vec![member.clone()] }.run(client).await?.remove(0);
     assert_eq!((row.at, row.gap, row.span, row.spans, row.pin, row.attrs, row.id, row.home), (member.at, member.gap, member.span, member.spans, member.pin, member.attrs, member.id, member.home));
 
-    let none = nulls::Query { home: nulls::MailingAddress { street: None, zip: None, meta: None, mood: None, tags: None }, gap: PgInterval::default() }.run(client).await?;
+    let none = nulls::Query { input: nulls::Input { home: nulls::MailingAddress { street: None, zip: None, meta: None, mood: None, tags: None } }, gap: PgInterval::default() }.run(client).await?;
     assert!(none.gap.is_none() && none.home.is_none() && none.span.is_none());
     is(&none.sent, &nulls::MailingAddress { street: None, zip: None, meta: None, mood: None, tags: None });
     is(&none.sent_gap, &PgInterval::default());

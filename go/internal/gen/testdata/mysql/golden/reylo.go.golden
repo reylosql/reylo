@@ -3,6 +3,7 @@
 package db
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"database/sql/driver"
@@ -11,10 +12,12 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // DBTX is what this package's statements run on: *sql.DB, *sql.Tx and *sql.Conn all have these
@@ -102,23 +105,6 @@ func reyloEach[T any](ctx context.Context, db DBTX, query string, args []any, sc
 	}
 }
 
-// JSONBytes is the bytes of a ::row(…) or ::rows(…) member: their hex, which the statement decodes.
-type JSONBytes []byte
-
-func (b *JSONBytes) UnmarshalJSON(data []byte) error {
-	var s string
-	if err := json.Unmarshal(data, &s); err != nil {
-		return err
-	}
-	v, err := hex.DecodeString(s)
-	*b = v
-	return err
-}
-
-func (b JSONBytes) MarshalJSON() ([]byte, error) {
-	return json.Marshal(hex.EncodeToString(b))
-}
-
 // JSONInt is an integer inside a JSON document that a JSON Schema calls one, which may be written 1.0 or
 // 1e3. One past 64 bits is an error.
 type JSONInt int64
@@ -170,38 +156,6 @@ func (o *JSONOptional[T]) UnmarshalJSON(b []byte) error {
 
 func (o JSONOptional[T]) MarshalJSON() ([]byte, error) { return json.Marshal(o.Value) }
 
-// JSONSet is a MySQL SET in a ::row(…) or ::rows(…) member: its labels, which MySQL reads joined by commas.
-// One the SET doesn't have is an error.
-type JSONSet[E interface {
-	~string
-	known() bool
-}] []E
-
-func (s *JSONSet[E]) UnmarshalJSON(data []byte) error {
-	var joined string
-	if err := json.Unmarshal(data, &joined); err != nil {
-		return err
-	}
-	*s = JSONSet[E]{}
-	for _, label := range strings.Split(joined, ",") {
-		if label != "" {
-			*s = append(*s, E(label))
-		}
-	}
-	return nil
-}
-
-func (s JSONSet[E]) MarshalJSON() ([]byte, error) {
-	labels := make([]string, len(s))
-	for i, label := range s {
-		if !label.known() {
-			return nil, fmt.Errorf("reylo: the SET has no label %q", label)
-		}
-		labels[i] = string(label)
-	}
-	return json.Marshal(strings.Join(labels, ","))
-}
-
 // reyloByName puts each name's target where its column is, and skip where a column is none of theirs. A
 // statement that selects * returns its table's columns in the table's order, which can be another on
 // another database, beside any added since this code was generated.
@@ -227,19 +181,212 @@ func reyloByName(columns, names []string, targets []any, skip any) ([]any, error
 	return placed, nil
 }
 
+// reyloDayText binds a date as the text of the value's own day, or nil for a nil pointer.
+func reyloDayText[T time.Time | *time.Time](v T) any {
+	switch v := any(v).(type) {
+	case time.Time:
+		return v.Format(time.DateOnly)
+	case *time.Time:
+		if v != nil {
+			return v.Format(time.DateOnly)
+		}
+	}
+	return nil
+}
+
 // reyloDiscard is the destination of a column with nothing to read.
 type reyloDiscard struct{}
 
 func (reyloDiscard) Scan(any) error { return nil }
 
-// reyloJSONArg binds a value as its JSON text, nil as JSON's null.
-func reyloJSONArg(v any) driver.Valuer { return reyloJSONValue{v} }
+// reyloMember is a member of a row, or a field of a composite in one, its value as JSON writes it.
+type reyloMember struct {
+	name   string
+	value  any
+	null   bool // whether it may be null
+	absent bool // whether the row leaves it out, for its column's default
+}
 
-type reyloJSONValue struct{ v any }
+// reyloObject is a composite in a row, and reyloObjects an array of them. A statement reads one from JSON by
+// its fields' names, whatever order the database has them in.
+type (
+	reyloObject  []reyloMember
+	reyloObjects []any
+)
 
-func (j reyloJSONValue) Value() (driver.Value, error) {
-	b, err := json.Marshal(j.v)
-	return string(b), err
+// reyloDocument is a ::row(…) or ::rows(…) parameter, which the statement reads from JSON.
+type reyloDocument struct {
+	bytes.Buffer
+	enc  *json.Encoder
+	keys map[string]string // each name as JSON has it
+}
+
+func reyloNewDocument() *reyloDocument {
+	d := &reyloDocument{keys: map[string]string{}}
+	d.enc = json.NewEncoder(d)
+	d.enc.SetEscapeHTML(false)
+	return d
+}
+
+func reyloRowsArg[T interface{ reyloMembers() []reyloMember }](parameter string, rows []T, nullable bool) any {
+	if nullable && rows == nil {
+		return nil
+	}
+	d := reyloNewDocument()
+	d.WriteByte('[')
+	for i, row := range rows {
+		if i > 0 {
+			d.WriteByte(',')
+		}
+		if err := d.object(row.reyloMembers()); err != nil {
+			return reyloUnwritten{fmt.Errorf("%s: row %d: %w", parameter, i+1, err)}
+		}
+	}
+	d.WriteByte(']')
+	return d.String()
+}
+
+func reyloRowArg[T interface{ reyloMembers() []reyloMember }](parameter string, row *T) any {
+	if row == nil {
+		return nil
+	}
+	d := reyloNewDocument()
+	if err := d.object((*row).reyloMembers()); err != nil {
+		return reyloUnwritten{fmt.Errorf("%s: %w", parameter, err)}
+	}
+	return d.String()
+}
+
+// object writes members as one object. A null where a member takes none is an error: the statement would pass
+// over the whole row.
+func (d *reyloDocument) object(members []reyloMember) error {
+	d.WriteByte('{')
+	first := true
+	for _, m := range members {
+		if m.absent {
+			continue
+		}
+		if !first {
+			d.WriteByte(',')
+		}
+		first = false
+		key, ok := d.keys[m.name]
+		if !ok {
+			b, err := json.Marshal(m.name)
+			if err != nil {
+				return err
+			}
+			key = string(b) + ":"
+			d.keys[m.name] = key
+		}
+		d.WriteString(key)
+		start := d.Len()
+		err := d.value(m.value)
+		if err == nil && string(bytes.TrimSpace(d.Bytes()[start:])) == "null" {
+			if !m.null {
+				err = errors.New("null, which it takes none of")
+			} else if !reyloIsNil(m.value) {
+				err = errors.New("a JSON null, which the database reads as NULL here: give nil for NULL")
+			}
+		}
+		if err != nil {
+			return fmt.Errorf("member %s: %w", m.name, err)
+		}
+	}
+	d.WriteByte('}')
+	return nil
+}
+
+func (d *reyloDocument) value(v any) error {
+	start := d.Len()
+	switch v := v.(type) {
+	case reyloUnwritten:
+		return v.err
+	case reyloObject:
+		return d.object(v)
+	case reyloObjects:
+		d.WriteByte('[')
+		for i, element := range v {
+			if i > 0 {
+				d.WriteByte(',')
+			}
+			if err := d.value(element); err != nil {
+				return fmt.Errorf("element %d: %w", i+1, err)
+			}
+		}
+		d.WriteByte(']')
+		return nil
+	}
+	if err := d.enc.Encode(v); err != nil {
+		return err
+	}
+	return reyloReplaced(d.Bytes()[start:], v)
+}
+
+// reyloHex is a member's bytes in hexadecimal, which the statement decodes, or nil for a null.
+func reyloHex[T []byte | *[]byte](v T) any {
+	switch v := any(v).(type) {
+	case []byte:
+		if v != nil {
+			return hex.EncodeToString(v)
+		}
+	case *[]byte:
+		if v != nil {
+			return hex.EncodeToString(*v)
+		}
+	}
+	return nil
+}
+
+// reyloIsNil says whether v is a nil pointer, slice or map, or nothing at all.
+func reyloIsNil(v any) bool {
+	rv := reflect.ValueOf(v)
+	return !rv.IsValid() || (rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Slice || rv.Kind() == reflect.Map) && rv.IsNil()
+}
+
+// reyloLabel is an ENUM's label. MySQL reads a number that is no label as the label at its place, so one the
+// ENUM doesn't have is an error.
+func reyloLabel[E interface {
+	~string
+	known() bool
+}](label E) any {
+	if !label.known() {
+		return reyloUnwritten{fmt.Errorf("the ENUM has no label %q", label)}
+	}
+	return string(label)
+}
+
+// reyloLabels is a SET's labels, joined by commas, or nil for a null. MySQL reads a number as the labels its
+// bits pick, so one the SET doesn't have is an error.
+func reyloLabels[E interface {
+	~string
+	known() bool
+}](labels []E) any {
+	if labels == nil {
+		return nil
+	}
+	parts := make([]string, len(labels))
+	for i, label := range labels {
+		if !label.known() {
+			return reyloUnwritten{fmt.Errorf("the SET has no label %q", label)}
+		}
+		parts[i] = string(label)
+	}
+	return strings.Join(parts, ",")
+}
+
+// reyloMicros cuts a time to the microsecond, the finest MySQL holds, which rounds a finer one:
+// 23:59:59.999999999 up to the next day. The driver writes it in the zone its DSN names, UTC by default.
+func reyloMicros[T time.Time | *time.Time](v T) any {
+	switch v := any(v).(type) {
+	case time.Time:
+		return v.Truncate(time.Microsecond)
+	case *time.Time:
+		if v != nil {
+			return v.Truncate(time.Microsecond)
+		}
+	}
+	return nil
 }
 
 // reyloOrEmpty is s, or an empty slice for nil, which a parameter that takes no null binds as empty.
@@ -248,6 +395,13 @@ func reyloOrEmpty[S ~[]E, E any](s S) S {
 		return S{}
 	}
 	return s
+}
+
+// reyloParseDate reads a date, at midnight in UTC. The driver may give it at midnight in another zone, or an
+// hour to either side of it where daylight saving skips that midnight.
+func reyloParseDate(src any) (time.Time, error) {
+	t, err := reyloParseTime(src)
+	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour()+12, 0, 0, 0, time.UTC).Truncate(24 * time.Hour), err
 }
 
 // reyloParseJSON reads a JSON document into the type the statement's analysis gave it.
@@ -330,16 +484,6 @@ func reyloParseTime(src any) (time.Time, error) {
 	return time.Time{}, fmt.Errorf("reylo: can't read %q as a time", s)
 }
 
-// reyloParseWallClock reads a date or a time with no zone as its wall clock in UTC, whatever zone the
-// driver gives it in.
-func reyloParseWallClock(src any) (time.Time, error) {
-	t, err := reyloParseTime(src)
-	if err != nil {
-		return t, err
-	}
-	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.UTC), nil
-}
-
 // reyloRawArg binds a JSON document that takes no SQL NULL as its text: JSON's null for nil.
 func reyloRawArg(v json.RawMessage) any {
 	if v == nil {
@@ -370,6 +514,43 @@ func reyloReadObject[V any](b []byte, rest *map[string]V, fields map[string]any)
 	}
 	*rest = others
 	return nil
+}
+
+// reyloReplaced says whether the JSON of v has another text than v: encoding/json writes U+FFFD in place of
+// each byte that isn't UTF-8.
+func reyloReplaced(b []byte, v any) error {
+	if !bytes.Contains(b, []byte("\ufffd")) && !bytes.Contains(b, []byte("\\ufffd")) || !reyloInvalid(reflect.ValueOf(v)) {
+		return nil
+	}
+	return errors.New("text that isn't valid UTF-8")
+}
+
+func reyloInvalid(v reflect.Value) bool {
+	switch v.Kind() {
+	case reflect.String:
+		return !utf8.ValidString(v.String())
+	case reflect.Pointer, reflect.Interface:
+		return !v.IsNil() && reyloInvalid(v.Elem())
+	case reflect.Struct:
+		for i := range v.NumField() {
+			if reyloInvalid(v.Field(i)) {
+				return true
+			}
+		}
+	case reflect.Slice:
+		for i := range v.Len() {
+			if reyloInvalid(v.Index(i)) {
+				return true
+			}
+		}
+	case reflect.Map:
+		for _, key := range v.MapKeys() {
+			if reyloInvalid(key) || reyloInvalid(v.MapIndex(key)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // reyloScanFunc is a column's destination in a row's Scan that reads the driver's value itself.
@@ -449,19 +630,10 @@ func reyloText(src any) (string, error) {
 	return "", fmt.Errorf("reylo: the driver gave %T where text was expected", src)
 }
 
-// reyloWallClockText binds a date or a time with no zone as the text of the value's own wall clock, in
-// layout, which MySQL's driver writes as it is, whatever zone its DSN names, or nil for a nil pointer.
-func reyloWallClockText[T time.Time | *time.Time](v T, layout string) any {
-	switch v := any(v).(type) {
-	case time.Time:
-		return v.Format(layout)
-	case *time.Time:
-		if v != nil {
-			return v.Format(layout)
-		}
-	}
-	return nil
-}
+// reyloUnwritten is a parameter that couldn't be written, or a member of one, which fails the statement.
+type reyloUnwritten struct{ err error }
+
+func (u reyloUnwritten) Value() (driver.Value, error) { return nil, u.err }
 
 // reyloWriteObject writes a struct's fields and the keys of rest as one JSON object.
 func reyloWriteObject[V any](fields any, rest map[string]V) ([]byte, error) {
@@ -484,6 +656,14 @@ func reyloWriteObject[V any](fields any, rest map[string]V) ([]byte, error) {
 		object[key] = value
 	}
 	return json.Marshal(object)
+}
+
+func (label GetUserRole) known() bool {
+	switch label {
+	case "admin", "member":
+		return true
+	}
+	return false
 }
 
 func (label GetUserTag) known() bool {

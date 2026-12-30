@@ -3,11 +3,10 @@
 //!
 //! A query sends its statement, its parameters' types and their values in one message, the first time its
 //! future is polled, and prepares nothing: so queries polled together (`tokio::join!`) reach the server in
-//! the order they are first polled, in one round trip. Two kinds are prepared first, a round trip more,
-//! since the driver must look a type up. One returns a column of a type only its database knows, as an enum:
-//! the driver looks it up once the rows are on their way, and never returns where they outgrow its buffers
-//! (rust-postgres/rust-postgres#1420). The other binds a row value, whose fields go in the order the type
-//! has them on that database.
+//! the order they are first polled, in one round trip. One that returns a column of a type only its
+//! database knows, as an enum, is prepared first, a round trip more: the driver looks the type up once the
+//! rows are on their way, and never returns where they outgrow its buffers
+//! (rust-postgres/rust-postgres#1420).
 
 use crate::pg_binary::{PgBinary, PgType, PgWrite};
 use crate::row_order::{same_form, Live, PgFields};
@@ -83,9 +82,9 @@ pub struct Sent<'a> {
 }
 
 impl Sent<'_> {
-    /// Whether the driver has a type to look up before the values go.
+    /// Whether the driver has a type to look up before the rows come.
     fn looks_up(&self) -> bool {
-        self.args.iter().any(|arg| arg.row.is_some()) || self.columns.iter().any(|column| Type::from_oid(column.ty.id).is_none())
+        self.columns.iter().any(|column| Type::from_oid(column.ty.id).is_none())
     }
 
     fn types(&self) -> Vec<Type> {
@@ -158,17 +157,11 @@ pub struct Arg<'a> {
     name: &'static str,
     ty: PgType,
     value: &'a (dyn PgWrite + Sync),
-    row: Option<&'static PgFields>,
 }
 
 impl<'a> Arg<'a> {
     pub fn new(name: &'static str, ty: PgType, value: &'a (dyn PgWrite + Sync)) -> Self {
-        Arg { name, ty, value, row: None }
-    }
-
-    /// One that holds a row value of these fields.
-    pub fn row_of(self, fields: &'static PgFields) -> Self {
-        Arg { row: Some(fields), ..self }
+        Arg { name, ty, value }
     }
 
     /// The type the statement declares it as: none for one only its database knows, which the server infers.
@@ -178,10 +171,6 @@ impl<'a> Arg<'a> {
 
     fn write(&self, found: &Type) -> std::result::Result<Vec<u8>, BoxError> {
         let mut bytes = Vec::new();
-        if let Some(typed) = self.row {
-            self.value.write_pg(self.ty, &mut bytes)?;
-            return crate::row_order::write_row(&Live::of_tokio(found), found.name(), typed, &bytes);
-        }
         // A statement the caller prepared may be another's, or typed on another schema.
         if self.ty.id != 0 && !same_form(base(found).oid(), self.ty.id) {
             return Err(format!("the statement takes a {found}, and the query was typed with another type: prepare it from the query's own SQL").into());

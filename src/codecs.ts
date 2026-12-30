@@ -33,7 +33,7 @@ import { arrayWriter, writeDate, writeInterval } from "./postgres-values.ts";
 import type { Write } from "./statement.ts";
 import { columnKind, DecodeError, describe, elementKind, isoYear, ParameterError, sameDecimal, vectorText, type Dialect } from "./values.ts";
 
-/** The `js.codecs` section as the engine parses it (engine/core/src/config.rs). */
+/** The `js.codecs` section as the engine parses it (engine/core/src/codecs.rs). */
 export type Codecs = {
   readonly decimal?: "string" | "number" | DecimalLibrary;
   readonly bytes?: "Uint8Array" | "string";
@@ -41,11 +41,12 @@ export type Codecs = {
   readonly time?: "string" | "Temporal.PlainTime";
   readonly datetime?: "string" | "Temporal.PlainDateTime";
   readonly instant?: "string" | "Temporal.Instant";
+  readonly zoned_datetime?: "string" | "Temporal.ZonedDateTime";
   readonly duration?: "string" | "Temporal.Duration";
   readonly set?: "Set" | "Array";
-  readonly vector?: "TypedArray";
+  readonly vector?: "Array" | "TypedArray";
   readonly geometry?: "GeoJSON";
-  readonly inet?: "ip-address";
+  readonly inet?: "string" | "ip-address";
 };
 
 type Family = keyof Codecs;
@@ -64,7 +65,7 @@ export const DECIMAL_LIBRARIES: Readonly<Record<DecimalLibrary, { readonly type:
 };
 
 /** A codec at one position: its family, and the type it gives where the family has more than one besides its default. */
-export type Codec = "decimal:number" | `decimal:${DecimalLibrary}` | "bytes:string" | "date" | "time" | "datetime" | "instant" | "duration" | "set:array" | "vector:float32" | "vector:float16" | "geometry" | "inet:ip-address";
+export type Codec = "decimal:number" | `decimal:${DecimalLibrary}` | "bytes:string" | "date" | "time" | "datetime" | "instant" | "zoned_datetime" | "duration" | "set:array" | "vector:float32" | "vector:float16" | "geometry" | "inet:ip-address";
 
 /**
  * Where a value's codecs stand: a codec for the value itself, or the parts that hold one, an
@@ -103,6 +104,7 @@ export const CODEC_TYPE: Readonly<Record<Codec, string>> = {
   time: "Temporal.PlainTime",
   datetime: "Temporal.PlainDateTime",
   instant: "Temporal.Instant",
+  zoned_datetime: "Temporal.ZonedDateTime",
   duration: "Temporal.Duration",
   "set:array": "string[]",
   "vector:float32": "Float32Array",
@@ -112,10 +114,10 @@ export const CODEC_TYPE: Readonly<Record<Codec, string>> = {
   "inet:ip-address": `import("ip-address").Address4 | import("ip-address").Address6`,
 };
 
-type TemporalName = "PlainDate" | "PlainTime" | "PlainDateTime" | "Instant" | "Duration";
+type TemporalName = "PlainDate" | "PlainTime" | "PlainDateTime" | "Instant" | "ZonedDateTime" | "Duration";
 
 /** The Temporal class of each codec that gives one, as `Object.prototype.toString` names its values. */
-const TEMPORAL: Partial<Readonly<Record<Codec, TemporalName>>> = { date: "PlainDate", time: "PlainTime", datetime: "PlainDateTime", instant: "Instant", duration: "Duration" };
+const TEMPORAL: Partial<Readonly<Record<Codec, TemporalName>>> = { date: "PlainDate", time: "PlainTime", datetime: "PlainDateTime", instant: "Instant", zoned_datetime: "ZonedDateTime", duration: "Duration" };
 
 /** The family each codec belongs to, which its setting is named by. */
 const FAMILY: Readonly<Record<Codec, Family>> = {
@@ -128,6 +130,7 @@ const FAMILY: Readonly<Record<Codec, Family>> = {
   time: "time",
   datetime: "datetime",
   instant: "instant",
+  zoned_datetime: "zoned_datetime",
   duration: "duration",
   "set:array": "set",
   "vector:float32": "vector",
@@ -136,19 +139,25 @@ const FAMILY: Readonly<Record<Codec, Family>> = {
   "inet:ip-address": "inet",
 };
 
+const isAddress = (t: EngineType): boolean => (t.kind === "union" ? t.members.every(isAddress) : t.kind === "string" && (t.format === "ipv4" || t.format === "ipv6"));
+
 /**
  * The family of a value of type `t` that is no array, struct, map or tagged union, from the value
  * it is decoded to (src/values.ts, `columnKind`) and, where that does not say, its descriptor: a
  * duration (MySQL's `TIME` among them) and a time of day with no zone (a `timetz` is none). An
- * instant that keeps an offset or a region per value is none, since a `Temporal.Instant` keeps the
- * moment alone. SQLite has no date or time type, and enforces no declared type that names one
+ * instant that keeps an offset per value is of a family of its own, since a `Temporal.Instant`
+ * keeps the moment alone. SQLite has no date or time type, and enforces no declared type that names one
  * outside a STRICT table, which can declare none, so no SQLite value is of a date's family: a
  * column declared `DATETIME` may hold Unix time as well as text.
  */
 function family(t: EngineType, dialect: Dialect): Family | undefined {
   if (t.kind === "duration") return "duration";
+  // SQL Server's datetimeoffset.
+  if (t.kind === "zoned_datetime") return "zoned_datetime";
   // pgvector's vectors and MySQL's VECTOR, each a one-dimensional array of non-null floats.
   if (t.kind === "array" && (dialect === "postgres" ? ["vector", "halfvec"] : dialect === "mysql" ? ["vector"] : []).includes(bareName(t))) return "vector";
+  // ClickHouse's IPv4 and IPv6, each an address alone, and a Variant of the two.
+  if (dialect === "clickhouse" && isAddress(t)) return "inet";
   // Postgres's network addresses, each an address and its prefix.
   if (dialect === "postgres" && t.kind === "union" && (bareName(t) === "inet" || bareName(t) === "cidr")) return "inet";
   // PostGIS's geometry and geography, and MySQL's GEOMETRY.
@@ -165,7 +174,7 @@ function family(t: EngineType, dialect: Dialect): Family | undefined {
     case "timestamp":
       return "datetime";
     case "timestamptz":
-      return t.kind === "zoned_datetime" ? undefined : "instant";
+      return "instant";
     case "text":
       return t.kind === "time" && !t.offset ? "time" : undefined;
     case "set":
@@ -380,6 +389,7 @@ const SHAPE: Partial<Record<Codec, RegExp>> = /* @__PURE__ */ (() => {
     date: new RegExp(`^${day}$`),
     time: new RegExp(`^${clock}$`),
     datetime: new RegExp(`^${day}[T ]${clock}$`),
+    zoned_datetime: new RegExp(`^${day}[T ]${clock}(?:Z|[+-]\\d\\d:\\d\\d)$`),
     instant: new RegExp(`^${day}[T ]${clock}(?:Z|[+-]\\d\\d(?::?\\d\\d)?)$`, "i"),
   };
 })();
@@ -430,6 +440,8 @@ export function decodeCodec(codec: Codec, v: unknown, column: string, libraries?
       const text = codec === "duration" ? isoDuration(v) : codec === "time" ? v : isoDate(v);
       if (SHAPE[codec]?.test(text) === false) throw refuse(JSON.stringify(v));
       try {
+        // The offset the value was written with is its time zone.
+        if (codec === "zoned_datetime") return temporal.from(`${text}[${text.endsWith("Z") ? "+00:00" : text.slice(-6)}]`);
         return temporal.from(text);
       } catch (e) {
         if (e instanceof RangeError) throw refuse(JSON.stringify(v));
@@ -575,6 +587,12 @@ export function encodeCodec(codec: Codec, v: unknown, name: string, dialect: Dia
       if (dialect === "sqlserver" && finerThan(codec, v, 100)) {
         throw new ParameterError(`Parameter "${name}" holds ${String(v)}, a Temporal.${cls} past 100 nanoseconds, which SQL Server would cut. Round it first: .round({ smallestUnit: "microsecond" }).`);
       }
+      if (codec === "zoned_datetime") {
+        const z = v as { calendarId: string; timeZoneId: string; offset: string; toString(options: object): string };
+        if (z.calendarId !== "iso8601") throw new ParameterError(`Parameter "${name}" is in the calendar ${z.calendarId}, which its database keeps nothing of: pass .withCalendar("iso8601").`);
+        if (!/^(?:[+-]|UTC$)/.test(z.timeZoneId)) throw new ParameterError(`Parameter "${name}" is in the time zone ${z.timeZoneId}, and its database keeps the offset alone: pass .withTimeZone(value.offset) to keep ${z.offset}.`);
+        return z.toString({ timeZoneName: "never" });
+      }
       if (codec === "duration" && dialect === "mysql") return mysqlTime(v as Parameters<typeof mysqlTime>[0], () => refuse("a Temporal.Duration a MySQL TIME holds, of days and less and within ±838:59:59"));
       const text = String(v);
       return dialect === "sqlite" && codec === "datetime" ? text.replace("T", " ") : text;
@@ -632,7 +650,7 @@ function encodeGeometry(plan: { geometry: GeometryFormat; srid: number }, v: unk
 function finerThan(codec: Codec, v: unknown, tick: number): boolean {
   const t = v as { epochNanoseconds?: bigint; nanosecond?: number; nanoseconds?: number };
   if (codec === "instant") return t.epochNanoseconds! % BigInt(tick) !== BigInt(0);
-  if (codec === "datetime" || codec === "time") return t.nanosecond! % tick !== 0;
+  if (codec === "datetime" || codec === "zoned_datetime" || codec === "time") return t.nanosecond! % tick !== 0;
   return codec === "duration" && t.nanoseconds! % tick !== 0;
 }
 
@@ -659,7 +677,7 @@ export const codecRuntime = { bindingOf, writerOf };
  * and the type a parameter of each has on each database where a column takes the codec: what a
  * clause (src/clauses.ts) binds such a value as, through the path a parameter of a statement
  * takes. tests/codecs.test.ts holds each to `leafCodec`. SQLite has no column of these types, and
- * MySQL keeps no instant (its TIMESTAMP is the session's wall-clock time), no time of day (its
+ * MySQL keeps no instant (its TIMESTAMP is the session's wall-clock time), no offset, no time of day (its
  * TIME is a duration) and no network address.
  */
 export const CLASS_TYPES: Readonly<Partial<Record<Codec, Readonly<Partial<Record<Dialect, EngineType>>>>>> = /* @__PURE__ */ (() => ({
@@ -667,6 +685,7 @@ export const CLASS_TYPES: Readonly<Partial<Record<Codec, Readonly<Partial<Record
   time: { postgres: { kind: "time", label: "time" } },
   datetime: { postgres: { kind: "datetime", label: "timestamp" }, mysql: { kind: "datetime", label: "datetime" } },
   instant: { postgres: { kind: "instant", label: "timestamptz" } },
+  zoned_datetime: {},
   duration: { postgres: { kind: "duration", label: "interval" }, mysql: { kind: "duration", label: "time" } },
   ...Object.fromEntries((["decimal.js", "bignumber.js", "big.js"] as const).map((library) => [`decimal:${library}`, { postgres: { kind: "decimal", label: "numeric" }, mysql: { kind: "decimal", label: "decimal" } }])),
   "vector:float32": {

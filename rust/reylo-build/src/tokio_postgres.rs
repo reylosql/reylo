@@ -122,8 +122,8 @@ impl Types {
         }
     }
 
-    /// `reylo::__private::PgType` of `t`, which a parameter of it is declared and written as, and a row
-    /// value's field: a domain is a type of its own, which only its database knows.
+    /// `reylo::__private::PgType` of `t`, which a parameter of it is declared and written as: a domain is a
+    /// type of its own, which only its database knows.
     pub(crate) fn pg_type(&self, t: &Type) -> syn::Result<TokenStream2> {
         if t.label.is_none() && (matches!(&t.kind, Kind::Struct(_)) || matches!(&t.kind, Kind::Array(a) if matches!(a.element.ty.kind, Kind::Struct(_)) && a.element.ty.label.is_none())) {
             return Ok(quote!(::reylo::__private::PgType::of(25)));
@@ -161,7 +161,7 @@ impl Types {
         syn::Error::new(self.span(), format!("a value of {} has no type a query on tokio-postgres names: cast it in the statement to the one it holds", t.short()))
     }
 
-    /// The writer of a JSON parameter or field of `t`, or of its elements: `jsonb`'s form has a version first.
+    /// The writer of a JSON parameter of `t`, or of its elements: `jsonb`'s form has a version first.
     pub(crate) fn json_writer(&self, t: &Type) -> TokenStream2 {
         let based = self.based(t);
         match &based.kind {
@@ -231,7 +231,7 @@ impl Shape {
     }
 
     fn written_as_is(&self) -> bool {
-        self.enumeration().is_none() && matches!(self.innermost().1, Leaf::Plain | Leaf::Exact | Leaf::Composite | Leaf::Declared(_))
+        self.enumeration().is_none() && matches!(self.innermost().1, Leaf::Plain | Leaf::Exact | Leaf::Declared(_))
     }
 }
 

@@ -16,6 +16,8 @@ const GEOJSON_TYPES: Readonly<Record<string, string>> = { point: "Point", linest
 /** The type a codec gives a value of `t`: its own, for a SET's array an array of its members' type, by `member`, and for a geometry GeoJSON's of its subtype, whose `srid` a parameter (`input`) may leave out. */
 function codecType(codec: Codec, t: EngineType, member: (t: EngineType) => string, input = false): string {
   if (codec === "geometry") return `import("geojson").${(t.kind === "geometry" && t.subtype !== undefined && GEOJSON_TYPES[t.subtype]) || "Geometry"} & { srid${input ? "?" : ""}: number }`;
+  // A ClickHouse IPv4 or IPv6 is the one or the other.
+  if (codec === "inet:ip-address" && t.kind === "string") return `import("ip-address").Address${t.format === "ipv4" ? 4 : 6}`;
   if (codec === "set:array" && t.kind === "array" && isMysqlSet(t)) {
     const element = member(t.element.type);
     return /[|&]/.test(element) ? `(${element})[]` : `${element}[]`;

@@ -1,8 +1,7 @@
 //! The order of a Postgres row value's fields (a composite type's, or a table's). Its binary form gives
 //! each field's type and never its name, so Postgres and sqlx pair them by position, and the database a
 //! query runs on may order them otherwise than the one it was typed with: two fields of one type would
-//! trade places, and nothing fails. So a value is read by the names the row's own type gives its fields,
-//! and written in the order the database says the parameter's type has them.
+//! trade places, and nothing fails. So a value is read by the names the row's own type gives its fields.
 
 use crate::pg_binary::PgBinary;
 use crate::BoxError as BoxDynError;
@@ -46,8 +45,7 @@ fn list<'a>(f: &mut std::fmt::Formatter<'_>, fields: impl Iterator<Item = (&'a s
 pub(crate) enum Live {
     /// Each field's name, its type's id, and that type.
     Row(Vec<(String, u32, Live)>),
-    /// The element's id, and its type.
-    Array(u32, Box<Live>),
+    Array(Box<Live>),
     Other,
 }
 
@@ -55,7 +53,7 @@ impl std::fmt::Display for Live {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
             Live::Row(fields) => list(f, fields.iter().map(|(name, _, of)| (name.as_str(), of.row().map(|of| of as &dyn std::fmt::Display)))),
-            Live::Array(_, of) => of.fmt(f),
+            Live::Array(of) => of.fmt(f),
             Live::Other => f.write_str("no row value"),
         }
     }
@@ -67,7 +65,7 @@ impl Live {
         use ::tokio_postgres::types::Kind;
         match ty.kind() {
             Kind::Domain(base) => Live::of_tokio(base),
-            Kind::Array(element) => Live::Array(element.oid(), Box::new(Live::of_tokio(element))),
+            Kind::Array(element) => Live::Array(Box::new(Live::of_tokio(element))),
             Kind::Composite(fields) => Live::Row(fields.iter().map(|field| (field.name().to_owned(), field.type_().oid(), Live::of_tokio(field.type_()))).collect()),
             _ => Live::Other,
         }
@@ -77,35 +75,27 @@ impl Live {
     fn row(&self) -> Option<&Live> {
         match self {
             Live::Row(_) => Some(self),
-            Live::Array(_, of) => of.row(),
+            Live::Array(of) => of.row(),
             Live::Other => None,
         }
     }
 
     /// How to read a value of it in `typed`'s order, or none where it lacks one of those fields. One added
     /// since is passed over.
-    pub(crate) fn read_as(&self, typed: &PgFields) -> Option<Order> {
-        self.arrange(|fields| {
-            let field = |(name, typed, of): &(&str, u32, Option<&PgFields>)| {
-                let at = fields.iter().position(|(here, _, _)| here == name)?;
-                let (_, id, ty) = &fields[at];
-                held(*id, *typed).then_some(())?;
-                Some((at, *id, of.map_or(Some(Order::Same), |of| ty.read_as(of))?))
-            };
-            typed.0.iter().map(field).collect()
-        })
-    }
-
-    /// How to write a value in `typed`'s order as one of it, or none where the two have other fields.
-    pub(crate) fn write_from(&self, typed: &PgFields) -> Option<Order> {
-        self.arrange(|fields| {
-            let field = |(here, id, ty): &(String, u32, Live)| {
-                let at = typed.0.iter().position(|(name, _, _)| here == name)?;
-                held(*id, typed.0[at].1).then_some(())?;
-                Some((at, *id, typed.0[at].2.map_or(Some(Order::Same), |of| ty.write_from(of))?))
-            };
-            (fields.len() == typed.0.len()).then(|| fields.iter().map(field).collect())?
-        })
+    fn read_as(&self, typed: &PgFields) -> Option<Order> {
+        match self {
+            Live::Row(fields) => {
+                let field = |(name, typed, of): &(&str, u32, Option<&PgFields>)| {
+                    let at = fields.iter().position(|(here, _, _)| here == name)?;
+                    let (_, id, ty) = &fields[at];
+                    held(*id, *typed).then_some(())?;
+                    Some((at, of.map_or(Some(Order::Same), |of| ty.read_as(of))?))
+                };
+                typed.0.iter().map(field).collect::<Option<_>>().map(Order::Fields)
+            }
+            Live::Array(of) => Some(Order::Each(Box::new(of.read_as(typed)?))),
+            Live::Other => None,
+        }
     }
 
     /// The first field of `typed`'s that is there as another built-in type.
@@ -116,23 +106,15 @@ impl Live {
             if held(*id, *typed) { of.and_then(|of| ty.retyped(of)) } else { Some(*name) }
         })
     }
-
-    fn arrange(&self, row: impl Fn(&[(String, u32, Live)]) -> Option<Vec<(usize, u32, Order)>> + Copy) -> Option<Order> {
-        match self {
-            Live::Row(fields) => row(fields).map(Order::Fields),
-            Live::Array(id, of) => Some(Order::Each(*id, Box::new(of.arrange(row)?))),
-            Live::Other => None,
-        }
-    }
 }
 
 /// How to write a value again with its row values' fields in another order.
-pub enum Order {
+enum Order {
     Same,
-    /// Each element of an array, whose type has this id.
-    Each(u32, Box<Order>),
-    /// For each field written, its place in the value read, its type's id, and its own value's order.
-    Fields(Vec<(usize, u32, Order)>),
+    /// Each element of an array.
+    Each(Box<Order>),
+    /// For each field written, its place in the value read, and its own value's order.
+    Fields(Vec<(usize, Order)>),
 }
 
 /// The next `n` bytes of `rest`.
@@ -149,31 +131,28 @@ fn value<'b>(rest: &mut &'b [u8]) -> Result<Option<&'b [u8]>, BoxDynError> {
 }
 
 impl Order {
-    fn write(&self, mut value_: &[u8], out: &mut Vec<u8>) -> Result<(), BoxDynError> {
-        // The type a value says it has, which Postgres holds a built-in one to. sqlx writes 0 for one it has
-        // yet to look up by its name.
-        let id = |said: &[u8], id: u32| if said == [0; 4] { id.to_be_bytes() } else { [said[0], said[1], said[2], said[3]] };
-        let bytes = &mut value_;
+    fn write(&self, mut bytes: &[u8], out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+        let bytes = &mut bytes;
         match self {
             Order::Same => out.extend_from_slice(bytes),
-            Order::Each(element, order) => {
+            Order::Each(order) => {
                 // How many dimensions, whether an element is NULL, the elements' type, and each dimension's length and first index.
                 let head = take(bytes, 12)?;
                 let dimensions = u32::from_be_bytes(head[..4].try_into()?) as usize;
-                out.extend_from_slice(&head[..8]);
-                out.extend_from_slice(&id(&head[8..], *element));
+                out.extend_from_slice(head);
                 out.extend_from_slice(take(bytes, dimensions * 8)?);
                 while !bytes.is_empty() {
                     order.write_with_len(value(bytes)?, out)?;
                 }
             }
             Order::Fields(fields) => {
+                // Each field is its type's id, and its value.
                 let count = u32::from_be_bytes(take(bytes, 4)?.try_into()?);
                 let read = (0..count).map(|_| Ok((take(bytes, 4)?, value(bytes)?))).collect::<Result<Vec<_>, BoxDynError>>()?;
                 out.extend_from_slice(&u32::try_from(fields.len())?.to_be_bytes());
-                for (at, ty, order) in fields {
-                    let (said, value) = read.get(*at).ok_or("a row value with fewer fields than its type")?;
-                    out.extend_from_slice(&id(said, *ty));
+                for (at, order) in fields {
+                    let (id, value) = read.get(*at).ok_or("a row value with fewer fields than its type")?;
+                    out.extend_from_slice(id);
                     order.write_with_len(*value, out)?;
                 }
             }
@@ -205,15 +184,6 @@ pub(crate) fn read_row_as<T: PgBinary>(live: &Live, name: &str, typed: &PgFields
     T::decode_pg_binary(&read, 0)
 }
 
-/// `bytes`, a value with `typed`'s fields, in the order of the type `live`.
-#[cfg(feature = "tokio_postgres_0_7")]
-pub(crate) fn write_row(live: &Live, name: &str, typed: &PgFields, bytes: &[u8]) -> Result<Vec<u8>, BoxDynError> {
-    let order = live.write_from(typed).ok_or_else(|| other_fields(name, typed, live))?;
-    let mut written = Vec::with_capacity(bytes.len());
-    order.write(bytes, &mut written)?;
-    Ok(written)
-}
-
 fn other_fields(name: &str, typed: &PgFields, live: &Live) -> String {
     if let Some(field) = live.retyped(typed) {
         return format!("the field {field} of {name} has another type than when the query was typed: build again on this database's schema");
@@ -221,22 +191,18 @@ fn other_fields(name: &str, typed: &PgFields, live: &Live) -> String {
     format!("the fields of {name} were {typed} when the query was typed, and are {live} on this database: build again on this database's schema")
 }
 
-/// On sqlx, which reads a type's fields with the connection, before the statement that binds a value of it.
+/// On sqlx, whose `PgTypeInfo` holds a type's fields.
 #[cfg(feature = "_sqlx")]
 mod on_sqlx {
     use super::*;
-    use crate::sqlx::encode::IsNull;
-    use crate::sqlx::postgres::types::Oid;
-    use crate::sqlx::postgres::{PgArgumentBuffer, PgConnection, PgPool, PgTypeInfo, PgTypeKind, Postgres};
-    use crate::sqlx::{self, Column, Encode, Executor, Statement, Type};
-    use futures_util::future::BoxFuture;
-    use std::collections::HashMap;
+    use crate::sqlx::postgres::{PgTypeInfo, PgTypeKind};
+    use crate::sqlx::TypeInfo;
 
     fn live_of(ty: &PgTypeInfo) -> Live {
         let id = |ty: &PgTypeInfo| ty.oid().map_or(0, |oid| oid.0);
         match ty.kind() {
             PgTypeKind::Domain(base) => live_of(base),
-            PgTypeKind::Array(element) => Live::Array(id(element), Box::new(live_of(element))),
+            PgTypeKind::Array(element) => Live::Array(Box::new(live_of(element))),
             PgTypeKind::Composite(fields) => Live::Row(fields.iter().map(|(name, ty)| (name.to_string(), id(ty), live_of(ty))).collect()),
             _ => Live::Other,
         }
@@ -259,124 +225,11 @@ mod on_sqlx {
         if in_order(ty, typed) {
             return T::decode_pg_binary(bytes, 0);
         }
-        read_row_as(&live_of(ty), sqlx::TypeInfo::name(ty), typed, bytes)
-    }
-
-    /// What a query that binds a row value runs on: a `&PgPool` or a `&mut PgConnection`, as every query does.
-    /// It first asks the database in which order the value's type has its fields, once for as long as a
-    /// connection is open, so it needs the connection twice, which an [`sqlx::Executor`] alone doesn't give.
-    #[diagnostic::on_unimplemented(
-        message = "a query that binds a row value doesn't run on `{Self}`",
-        note = "pass a `&PgPool` or a `&mut PgConnection`, as `&mut *tx` is; a function generic over what it runs on takes an `impl reylo::PgSession<'_>`"
-    )]
-    pub trait PgSession<'c>: Executor<'c, Database = Postgres> {
-        /// The same pool or connection, for one statement before the query's own.
-        #[doc(hidden)]
-        fn lend(&mut self) -> impl Executor<'_, Database = Postgres>;
-    }
-
-    impl<'c> PgSession<'c> for &'c PgPool {
-        fn lend(&mut self) -> impl Executor<'_, Database = Postgres> {
-            *self
-        }
-    }
-
-    impl<'c> PgSession<'c> for &'c mut PgConnection {
-        fn lend(&mut self) -> impl Executor<'_, Database = Postgres> {
-            &mut **self
-        }
-    }
-
-    /// The order the parameter `param` is written in, a value of the type `name`, on the database `db` is on.
-    /// `null` is a statement that returns a NULL of the type. Boxed, so that a spawned query's future, which
-    /// holds this one, is `Send` whatever `C`'s lifetime.
-    pub fn row_order<'a, 'c: 'a, C: PgSession<'c> + 'a>(db: &'a mut C, null: &'static str, name: &'static str, typed: &'static PgFields, param: &'static str) -> BoxFuture<'a, sqlx::Result<Order>> {
-        Box::pin(async move {
-            #[cfg(feature = "sqlx_0_9")]
-            let null = sqlx::SqlSafeStr::into_sql_str(null);
-            // sqlx keeps a statement it has prepared, and the types in it, for as long as the connection is open.
-            let statement = db.lend().prepare(null).await?;
-            let kept = statement.columns().first().map_or(Live::Other, |column| live_of(column.type_info()));
-            if let Some(order) = kept.write_from(typed) {
-                return Ok(order);
-            }
-            // One it can't be written as may have been put right since, so the catalog says what it is now.
-            let live = in_catalog(db.lend(), name).await?;
-            live.write_from(typed).ok_or_else(|| sqlx::Error::Encode(format!("the parameter {param} can't be written: {}", other_fields(name.trim_end_matches("[]"), typed, &live)).into()))
-        })
-    }
-
-    /// The type `name` as the catalog has it now.
-    async fn in_catalog(db: impl Executor<'_, Database = Postgres>, name: &str) -> sqlx::Result<Live> {
-        const SQL: &str = "with recursive t(oid) as (
-      select $1::regtype::oid
-      union
-      select n.oid from t join pg_catalog.pg_type p on p.oid = t.oid cross join lateral (
-        select a.atttypid from pg_catalog.pg_attribute a where p.typrelid <> 0 and a.attrelid = p.typrelid and a.attnum > 0 and not a.attisdropped
-        union all select p.typbasetype
-        union all select p.typelem
-      ) n(oid) where n.oid >= 10000
-    )
-    select p.oid, p.typbasetype, p.typelem, a.names, a.types from t join pg_catalog.pg_type p on p.oid = t.oid cross join lateral (
-      select coalesce(array_agg(a.attname::text order by a.attnum), '{}') as names, coalesce(array_agg(a.atttypid order by a.attnum), '{}') as types
-      from pg_catalog.pg_attribute a where p.typrelid <> 0 and a.attrelid = p.typrelid and a.attnum > 0 and not a.attisdropped
-    ) a
-    order by p.oid = $1::regtype desc";
-        type Known = (Oid, Oid, Oid, Vec<String>, Vec<Oid>);
-        let rows: Vec<Known> = sqlx::query_as(SQL).bind(name).fetch_all(db).await?;
-        fn live(types: &HashMap<u32, &Known>, id: u32) -> Live {
-            match types.get(&id) {
-                Some((_, base, _, _, _)) if base.0 != 0 => live(types, base.0),
-                Some((_, _, _, names, fields)) if !names.is_empty() => Live::Row(names.iter().zip(fields).map(|(name, ty)| (name.clone(), ty.0, live(types, ty.0))).collect()),
-                Some((_, _, element, _, _)) if element.0 != 0 => Live::Array(element.0, Box::new(live(types, element.0))),
-                _ => Live::Other,
-            }
-        }
-        let types = rows.iter().map(|row| (row.0 .0, row)).collect();
-        // The type itself is the first.
-        Ok(rows.first().map_or(Live::Other, |first| live(&types, first.0 .0)))
-    }
-
-    /// A row value, or an array of them, as the parameter it is written for.
-    pub struct PgRowValue {
-        ty: PgTypeInfo,
-        bytes: Option<Vec<u8>>,
-    }
-
-    /// `value` with its row values' fields in `order` ([`row_order`]).
-    pub fn row_value<'q, T: Encode<'q, Postgres> + Type<Postgres>>(value: T, order: &Order) -> sqlx::Result<PgRowValue> {
-        let mut typed = PgArgumentBuffer::default();
-        let written = value.encode_by_ref(&mut typed).and_then(|null| match null {
-            IsNull::Yes => Ok(None),
-            IsNull::No => {
-                let mut bytes = Vec::with_capacity(typed.len());
-                order.write(&typed, &mut bytes).map(|()| Some(bytes))
-            }
-        });
-        Ok(PgRowValue { ty: value.produces().unwrap_or_else(T::type_info), bytes: written.map_err(sqlx::Error::Encode)? })
-    }
-
-    impl Type<Postgres> for PgRowValue {
-        /// Never declared: each value says its own ([`Encode::produces`]).
-        fn type_info() -> PgTypeInfo {
-            PgTypeInfo::with_oid(Oid(2249))
-        }
-    }
-
-    impl Encode<'_, Postgres> for PgRowValue {
-        fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
-            let Some(bytes) = &self.bytes else { return Ok(IsNull::Yes) };
-            buf.extend_from_slice(bytes);
-            Ok(IsNull::No)
-        }
-
-        fn produces(&self) -> Option<PgTypeInfo> {
-            Some(self.ty.clone())
-        }
+        read_row_as(&live_of(ty), ty.name(), typed, bytes)
     }
 }
 #[cfg(feature = "_sqlx")]
-pub use on_sqlx::{read_row, row_order, row_value, PgSession};
+pub use on_sqlx::read_row;
 
 #[cfg(test)]
 mod tests {
@@ -408,48 +261,45 @@ mod tests {
         out
     }
 
-    fn written(order: Order, value: &[u8]) -> Vec<u8> {
+    fn read(live: &Live, typed: &PgFields, value: &[u8]) -> Vec<u8> {
         let mut out = Vec::new();
-        order.write(value, &mut out).unwrap();
+        live.read_as(typed).unwrap().write(value, &mut out).unwrap();
         out
     }
 
     #[test]
-    fn a_row_value_is_written_and_read_by_its_fields_names_at_any_depth() {
+    fn a_row_value_is_read_by_its_fields_names_at_any_depth() {
         let name = || row(vec![("family", 25, Live::Other), ("given", 25, Live::Other)]);
-        let live = row(vec![("n", 23, Live::Other), ("others", 20001, Live::Array(20000, Box::new(name()))), ("main", 20000, name())]);
+        let live = row(vec![("n", 23, Live::Other), ("others", 20001, Live::Array(Box::new(name()))), ("main", 20000, name())]);
         let text = |s: &str| (25, Some(s.as_bytes().to_vec()));
         let (ada, mary) = ([text("Ada"), text("Lovelace")], [text("Mary"), (25, None)]);
         let turned = |[given, family]: [(u32, Option<Vec<u8>>); 2]| record(&[family, given]);
-        // As sqlx writes it: each type named, whose id it has yet to look up, a 0, and any other by its id.
-        let typed = record(&[(0, Some(record(&ada))), (23, Some(vec![0, 0, 0, 1])), (0, Some(array(0, &[Some(record(&mary)), None])))]);
         let here = record(&[(23, Some(vec![0, 0, 0, 1])), (20001, Some(array(20000, &[Some(turned(mary.clone())), None]))), (20000, Some(turned(ada.clone())))]);
-        assert_eq!(written(live.write_from(&CARD).unwrap(), &typed), here);
-        let back = record(&[(20000, Some(record(&ada))), (23, Some(vec![0, 0, 0, 1])), (20001, Some(array(20000, &[Some(record(&mary)), None])))]);
-        assert_eq!(written(live.read_as(&CARD).unwrap(), &here), back);
+        let typed = record(&[(20000, Some(record(&ada))), (23, Some(vec![0, 0, 0, 1])), (20001, Some(array(20000, &[Some(record(&mary)), None])))]);
+        assert_eq!(read(&live, &CARD, &here), typed);
         // An array of them, and an empty one.
-        let each = Live::Array(20000, Box::new(name()));
-        assert_eq!(written(each.write_from(&NAME).unwrap(), &array(0, &[Some(record(&ada))])), array(20000, &[Some(turned(ada))]));
-        assert_eq!(written(each.write_from(&NAME).unwrap(), &[0; 12]), [&[0; 8][..], &20000u32.to_be_bytes()].concat());
+        let each = Live::Array(Box::new(name()));
+        assert_eq!(read(&each, &NAME, &array(20000, &[Some(turned(ada.clone()))])), array(20000, &[Some(record(&ada))]));
+        assert_eq!(read(&each, &NAME, &[0; 12]), [0; 12]);
     }
 
     #[test]
     fn a_field_of_another_type_is_refused_by_its_name() {
         // An int4's four bytes, which a float4 would read as another number.
-        let card = |n| row(vec![("main", 20000, row(vec![("family", 1043, Live::Other), ("given", 25, Live::Other)])), ("n", n, Live::Other), ("others", 20001, Live::Array(20000, Box::new(row(vec![("family", 25, Live::Other), ("given", 25, Live::Other)]))))]);
-        assert!(card(23).read_as(&CARD).is_some() && card(23).write_from(&CARD).is_some() && card(20002).read_as(&CARD).is_some());
-        assert!(card(700).read_as(&CARD).is_none() && card(700).write_from(&CARD).is_none());
+        let card = |n| row(vec![("main", 20000, row(vec![("family", 1043, Live::Other), ("given", 25, Live::Other)])), ("n", n, Live::Other), ("others", 20001, Live::Array(Box::new(row(vec![("family", 25, Live::Other), ("given", 25, Live::Other)]))))]);
+        assert!(card(23).read_as(&CARD).is_some() && card(20002).read_as(&CARD).is_some());
+        assert!(card(700).read_as(&CARD).is_none());
         assert_eq!(other_fields("card", &CARD, &card(700)), "the field n of card has another type than when the query was typed: build again on this database's schema");
     }
 
     #[test]
-    fn a_type_with_other_fields_is_read_where_it_has_each_and_never_written() {
+    fn a_type_with_other_fields_is_read_where_it_has_each() {
         let more = row(vec![("id", 23, Live::Other), ("family", 25, Live::Other), ("given", 25, Live::Other)]);
-        assert!(more.read_as(&NAME).is_some() && more.write_from(&NAME).is_none());
+        assert!(more.read_as(&NAME).is_some());
         let other = row(vec![("family", 25, Live::Other), ("nickname", 25, Live::Other)]);
-        assert!(other.read_as(&NAME).is_none() && other.write_from(&NAME).is_none() && Live::Other.write_from(&NAME).is_none());
-        let card = row(vec![("main", 20000, other), ("n", 23, Live::Other), ("others", 20001, Live::Array(20000, Box::new(more)))]);
-        assert!(card.write_from(&CARD).is_none());
+        assert!(other.read_as(&NAME).is_none() && Live::Other.read_as(&NAME).is_none());
+        let card = row(vec![("main", 20000, other), ("n", 23, Live::Other), ("others", 20001, Live::Array(Box::new(more)))]);
+        assert!(card.read_as(&CARD).is_none());
         assert_eq!(
             other_fields("public.card", &CARD, &card),
             "the fields of public.card were (main (given, family), n, others (given, family)) when the query was typed, and are (main (family, nickname), n, others (id, family, given)) on this database: build again on this database's schema"

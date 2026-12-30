@@ -169,9 +169,6 @@ func Generate(t target, codecs Codecs, pkgName string, files []string, descs []D
 			continue
 		}
 		queries = append(queries, q)
-		for _, table := range d.Capabilities.Tables {
-			p.tables[table] = true
-		}
 	}
 	for _, q := range queries {
 		p.reserveNames(q.desc.Params)

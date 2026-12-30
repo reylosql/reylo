@@ -27,11 +27,15 @@ import (
 func ptr[T any](v T) *T { return &v }
 
 // customers runs a check on a connection that knows none of the sample's own types, whose values arrive
-// as text, and on one the program registered them with, whose values arrive in binary.
+// as text, and on one the program registered them with, whose values arrive in binary, each on the database
+// the code was generated on and on one that has the fields of each type in another order.
 func customers(t *testing.T, check func(t *testing.T, conn *pgx.Conn)) {
-	for _, registered := range []bool{false, true} {
-		t.Run(map[bool]string{false: "as text", true: "in binary"}[registered], func(t *testing.T) {
-			conn, err := pgx.Connect(t.Context(), os.Getenv("PG_URL"))
+	for _, on := range []struct {
+		name, url  string
+		registered bool
+	}{{"as text", "PG_URL", false}, {"in binary", "PG_URL", true}, {"moved, as text", "PG_MOVED_URL", false}, {"moved, in binary", "PG_MOVED_URL", true}} {
+		t.Run(on.name, func(t *testing.T) {
+			conn, err := pgx.Connect(t.Context(), os.Getenv(on.url))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -39,7 +43,7 @@ func customers(t *testing.T, check func(t *testing.T, conn *pgx.Conn)) {
 			if _, err := conn.Exec(t.Context(), "truncate customers"); err != nil {
 				t.Fatal(err)
 			}
-			if registered {
+			if on.registered {
 				types, err := conn.LoadTypes(t.Context(), []string{"mood", "_mood", "geo", "address", "_address"})
 				if err != nil {
 					t.Fatal(err)
@@ -75,7 +79,7 @@ func TestCustomers(t *testing.T) {
 		at := time.Date(2026, 12, 29, 10, 11, 12, 345678000, time.UTC)
 		full := pgdb.Address{
 			Street: ptr(`1 "Main", \St`), Zip: ptr("(1)"), Moods: []*pgdb.Mood{ptr(pgdb.MoodOkFine), nil, ptr(pgdb.MoodNull)}, At: &pgdb.Geo{Lat: ptr(-0.1), Lng: nil},
-			Seen: &at, Since: ptr(at.Truncate(24 * time.Hour)), Balance: numeric("-1234567890123456789.120"), Photo: []byte{0, '\\', '"', 0xff}, Meta: json.RawMessage(`{"a": "b\"\\,)"}`),
+			Seen: &at, Since: ptr(at.Truncate(24 * time.Hour)), Balance: numeric("-1234567890123456789.120"), Photo: []byte{0, '\\', '"', 0xff}, Meta: json.RawMessage(`{"a": "b\"\\,)"}`), Notes: []json.RawMessage{json.RawMessage("[1, 2]"), json.RawMessage(`["}", null]`), json.RawMessage("null"), nil},
 			Ref: ptr(guuid.New()), Stay: &pgtype.Interval{Months: 1, Days: -2, Microseconds: 3, Valid: true}, IP: ptr(netip.MustParsePrefix("10.1.2.3/8")), Visits: []*int32{ptr(int32(-1)), nil}, Mac: ptr(net.HardwareAddr{8, 0, 0x2b, 1, 2, 3}),
 		}
 		q := pgdb.InsertCustomerQuery{
@@ -126,6 +130,21 @@ func TestCustomers(t *testing.T) {
 			*two.Home.Seen = two.Home.Seen.UTC()
 		}
 		same("home again", two.Home, q.Home)
+		// The same rows through a rows parameter, whose members take the same types.
+		rows := pgdb.InsertCustomersQuery{Customers: []pgdb.InsertCustomersCustomer{
+			{ID: 4, Home: q.Home, Other: q.Other, Past: q.Past, Moods: q.Moods, Wishes: q.Wishes, Embedding: q.Embedding, Half: q.Half, Stays: q.Stays, Mac: q.Mac, Macs: q.Macs, Emails: q.Emails},
+			{ID: 5, Home: q.Home, Embedding: q.Embedding},
+		}}
+		if n, err := rows.Run(ctx, conn); err != nil || n != 2 {
+			t.Fatalf("insert %d rows %v", n, err)
+		}
+		var stored int
+		if err := conn.QueryRow(ctx, "select count(*) from customers a join customers b on b.id = a.id + 3 where a.id in (1, 2) and (a.home, a.other, a.past, a.wishes, a.embedding, a.half, a.stays, a.mac, a.macs, a.emails)::text = (b.home, b.other, b.past, b.wishes, b.embedding, b.half, b.stays, b.mac, b.macs, b.emails)::text").Scan(&stored); err != nil || stored != 2 {
+			t.Fatalf("%d of 2 rows were stored alike %v", stored, err)
+		}
+		if _, err := conn.Exec(ctx, "delete from customers where id in (4, 5)"); err != nil {
+			t.Fatal(err)
+		}
 		// Each awkward text survives as a field, inside an array of composites, and in the server's eyes.
 		for i, s := range awkward {
 			one := pgdb.InsertCustomerQuery{ID: int64(10 + i), Home: pgdb.Address{Street: &s}, Past: []pgdb.Address{{Street: &s, At: &pgdb.Geo{}}}, Moods: []pgdb.Mood{}, Embedding: []float32{0, 0, 1}}
@@ -217,7 +236,8 @@ func TestCustomerCodecs(t *testing.T) {
 	})
 }
 
-// TestChangedComposite reads a composite type that has gained a field since the code was generated.
+// TestChangedComposite reads a composite type that gains a field and then loses one while the connection is
+// open: one it has gained is passed over, once the connection has been asked again.
 func TestChangedComposite(t *testing.T) {
 	customers(t, func(t *testing.T, conn *pgx.Conn) {
 		ctx := t.Context()
@@ -232,8 +252,20 @@ func TestChangedComposite(t *testing.T) {
 		if _, err := tx.Exec(ctx, "alter type geo add attribute alt double precision cascade; update customers set home.at = row(1, 2, 3)"); err != nil {
 			t.Fatal(err)
 		}
-		if r, err := (pgdb.GetCustomerQuery{ID: 1}).Run(ctx, tx); err == nil || !strings.Contains(err.Error(), "run reylo generate again") {
+		get := pgdb.GetCustomerQuery{ID: 1}
+		if r, err := get.Run(ctx, tx); err == nil || !strings.Contains(err.Error(), "public.geo has changed since this connection was told its fields: run the statement again") {
 			t.Errorf("read %+v, error %v", r, err)
+		}
+		if r, err := get.Run(ctx, tx); err != nil || *r.Home.At.Lat+*r.Home.At.Lng != 3 {
+			t.Errorf("read %+v, error %v", r, err)
+		}
+		if _, err := tx.Exec(ctx, "alter type geo drop attribute alt cascade; alter type geo drop attribute lat cascade; alter type geo add attribute latitude double precision cascade; discard plans"); err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{"", "a value of public.geo has the fields (lng, latitude) here, where (lat, lng) were expected: run reylo generate again"} {
+			if r, err := get.Run(ctx, tx); err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("read %+v, error %v", r, err)
+			}
 		}
 	})
 }

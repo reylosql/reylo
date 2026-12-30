@@ -561,9 +561,6 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
     let mut declared = Vec::new();
     let mut declared_count = 0;
     let mut encodes = std::collections::HashMap::new();
-    // Each parameter that holds a Postgres row value, with the statement's question of its fields' order.
-    let mut orders: std::collections::BTreeMap<String, (Ident, TokenStream)> = std::collections::BTreeMap::new();
-    let mut row_fields = std::collections::HashMap::new();
     let mut param_types = std::collections::HashMap::new();
     let mut borrows = false;
     let order: Vec<String> = analysis["rewritten"]["order"].as_array().cloned().unwrap_or_default().iter().filter_map(|v| v.as_str().map(String::from)).collect();
@@ -586,7 +583,10 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
             })?
         };
         let (shape, borrowed) = types.param(&param.ty, param.nullable, &param.name)?;
-        if expression && matches!(shape.innermost().1, types::Leaf::Structured { .. } | types::Leaf::Composite) {
+        if matches!(shape.innermost().1, types::Leaf::Composite) {
+            return Err(syn::Error::new(span, types.whole_row(&param.ty, &param.name)));
+        }
+        if expression && matches!(shape.innermost().1, types::Leaf::Structured { .. }) {
             return Err(syn::Error::new(span, format!("use `#[reylo::sqlx::sql]` for the structured parameter `{}` so its input type has a name", param.name)));
         }
         let own = params_partial.and_then(|p| p.fields.iter().find(|f| f.name == param.name));
@@ -653,41 +653,25 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
             None => (Vec::new(), syn::parse_quote!(pub)),
         };
         param_fields.push(quote!(#(#attrs)* #vis #field: #ty));
-        if let (Dialect::Postgres, (row, types::Leaf::Composite), Some(sql)) = (dialect, shape.innermost(), types.row_type(&param.ty)) {
-            let (order, name, null) = (format_ident!("__reylo_order_{}", i), &param.name, format!("select null::{sql}"));
-            row_fields.insert(param.name.clone(), quote!(<#row>::__REYLO_FIELDS));
-            let ask = quote!(let #order = ::reylo::__private::row_order(&mut db, #null, #sql, &<#row>::__REYLO_FIELDS, #name).await?;);
-            orders.insert(param.name.clone(), (order, ask));
-        }
         if on_tokio {
             param_types.insert(param.name.clone(), types.pg_type(&param.ty)?);
         }
         encodes.insert(param.name.clone(), encode);
     }
-    // Bound in the order the rewritten statement numbers them, a parameter written twice bound twice. A
-    // stream asks for a row value's order once it is read, so its values are made before.
+    // Bound in the order the rewritten statement numbers them, a parameter written twice bound twice.
     let mut binds = Vec::new();
-    let (mut made, mut binds_made) = (Vec::new(), Vec::new());
     for name in &order {
         let encode = encodes.get(name).cloned().unwrap_or_else(|| {
             let field = field_ident(name, span).map(|f| quote!(#f)).unwrap_or_default();
             quote!(::core::clone::Clone::clone(&self.#field))
         });
         if on_tokio {
-            let (value, ty, fields) = (format_ident!("__reylo_bind_{}", made.len()), &param_types[name], row_fields.get(name));
-            let fields = fields.map(|fields| quote!(.row_of(&#fields)));
+            let (value, ty) = (format_ident!("__reylo_bind_{}", made.len()), &param_types[name]);
             made.push(quote!(let #value = #encode;));
-            binds.push(quote!(::reylo::__private::tokio::Arg::new(#name, #ty, &#value)#fields));
+            binds.push(quote!(::reylo::__private::tokio::Arg::new(#name, #ty, &#value)));
             continue;
         }
-        let bound = |value: TokenStream| match orders.get(name) {
-            Some((order, _)) => quote!(.bind(::reylo::__private::row_value(#value, &#order)?)),
-            None => quote!(.bind(#value)),
-        };
-        let value = format_ident!("__reylo_bind_{}", made.len());
-        binds_made.push(bound(quote!(#value)));
-        binds.push(bound(encode.clone()));
-        made.push(quote!(let #value = #encode;));
+        binds.push(quote!(.bind(#encode)));
     }
 
     let text = analysis["rewritten"]["sql"].as_str().unwrap_or_default().to_string();
@@ -700,8 +684,6 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         // than the text it was given.
         let outlives = (borrows && (!expression || options.sqlx_0_8)).then(|| quote!('a: 'e,));
         let receiver = if expression { quote!(self) } else { quote!(&self) };
-        let asks: Vec<_> = orders.values().map(|(_, ask)| ask).collect();
-        let runs_on = |life: TokenStream| if asks.is_empty() { quote!(::reylo::sqlx::Executor<#life, Database = #db>) } else { quote!(::reylo::PgSession<#life>) };
         let (out, run, stream) = if columns.is_empty() {
             (quote!(u64), quote!(::core::result::Result::Ok(#query.execute(db).await?.rows_affected())), quote!())
         } else {
@@ -715,36 +697,19 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
                     }),
                     quote!(),
                 ),
-                _ => {
-                    let rows = if asks.is_empty() {
-                        quote!(::reylo::__private::rows(#query.fetch(db), __reylo_decode))
-                    } else {
-                        quote! {
-                            #(#made)*
-                            ::reylo::__private::rows_after(async move {
-                                let mut db = db;
-                                #(#asks)*
-                                ::core::result::Result::Ok(::reylo::__private::rows(::reylo::sqlx::query::<#db>(SQL) #(#binds_made)*.fetch(db), __reylo_decode))
-                            })
-                        }
-                    };
-                    let runs_on = runs_on(quote!('c));
-                    (quote!(::std::vec::Vec<Row>), quote!(#query.fetch_all(db).await?.iter().map(__reylo_decode).collect()), quote! {
-                        /// Runs the statement and hands its rows on one at a time, as they arrive.
-                        #[allow(dead_code)]
-                        pub fn stream<'e, 'c: 'e, E>(#receiver, db: E) -> ::reylo::__private::BoxStream<'e, ::reylo::sqlx::Result<Row>>
-                        where
-                            #outlives
-                            E: 'e + #runs_on,
-                        {
-                            #rows
-                        }
-                    })
-                }
+                _ => (quote!(::std::vec::Vec<Row>), quote!(#query.fetch_all(db).await?.iter().map(__reylo_decode).collect()), quote! {
+                    /// Runs the statement and hands its rows on one at a time, as they arrive.
+                    #[allow(dead_code)]
+                    pub fn stream<'e, 'c: 'e, E>(#receiver, db: E) -> ::reylo::__private::BoxStream<'e, ::reylo::sqlx::Result<Row>>
+                    where
+                        #outlives
+                        E: 'e + ::reylo::sqlx::Executor<'c, Database = #db>,
+                    {
+                        ::reylo::__private::rows(#query.fetch(db), __reylo_decode)
+                    }
+                }),
             }
         };
-        let asked = (!asks.is_empty()).then(|| quote!(let mut db = db; #(#asks)*));
-        let runs_on = runs_on(quote!('e));
         let decode = (!columns.is_empty()).then(|| {
             let names = columns.iter().map(|c| &c.name);
             // sqlx names a column it can't read by its place in the row.
@@ -764,9 +729,8 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
             /// Runs the statement on a pool, a connection or a transaction.
             pub async fn run<'e, E>(#receiver, db: E) -> ::reylo::sqlx::Result<#out>
             where
-                E: #runs_on,
+                E: ::reylo::sqlx::Executor<'e, Database = #db>,
             {
-                #asked
                 #run
             }
             #stream

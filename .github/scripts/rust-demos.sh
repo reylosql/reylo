@@ -240,6 +240,7 @@ fn inline_errors(id: i64) {
     let _ = reylo::query!("select name from users where id = $1 or id = $3", 1, 2, 3);
     let _ = reylo::query!("select name from users where id = $1 or id = $2", 1, other = 2);
     let _ = reylo::query!("update extras set addrs = :addrs where id = 1");
+    let _ = reylo::query!("select r.id from :ids::rows(id int) as r");
     let _ = reylo::query!("select name from users where id = :user.id");
 }
 #[reylo::sql("select name from users where id = :user.id")]
@@ -255,7 +256,8 @@ jq -es '
   [.[] | select(.reason == "compiler-message") | .message | select(.level == "error")] as $errors |
   any($errors[]; .message | contains("Named and positional parameters cannot be mixed")) and
   any($errors[]; .message | contains("could not determine data type of parameter $2")) and
-  any($errors[]; .message | contains("use `#[reylo::sqlx::sql]` for the structured parameter `addrs`")) and
+  any($errors[]; .message | contains("use `#[reylo::sqlx::sql]` for the structured parameter `ids`")) and
+  any($errors[]; .message | contains("the parameter `addrs` is a row value of public.mailing_address, which Postgres reads by position") and contains("`from :input::row(addrs public.mailing_address[]) as input`")) and
   any($errors[]; .message | contains("use a simple placeholder such as `:id` and pass `id = user.id`")) and
   any($errors[]; .message | contains("use a simple placeholder such as `:id` and set `id: user.id` in `Query`")) and
   ([$errors[] | select(.code.code == "E0308" or (.message | contains("column \"nme\" does not exist (42703)") or contains("omit the argument") or contains("without a name"))) |
