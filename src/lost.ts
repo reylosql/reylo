@@ -40,7 +40,7 @@ export function steady<M extends { run: any; try: any }>(methods: M): M {
 }
 
 /** As the module loads: a test that puts its own clock in place later stops no connection. */
-export const later = setTimeout;
+const later = setTimeout;
 /** Has a pool of mysql2's wait for a server that is full, as postgres.js does, for as long as it waits for one to answer. mysql2 fails the statement at once. Gives those still waiting for a connection, which closing the pool has to wait for: mysql2 has not heard of them. */
 export function patient(pool: AnyClient): Set<Promise<unknown>> {
   const core = pool["pool"], ask = core.getConnection.bind(core), limit = core.config.connectionConfig.connectTimeout;

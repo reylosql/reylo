@@ -116,16 +116,54 @@ for (const { name, skip, open } of databases) {
     }
   });
 
-  on("closing waits for what is choosing between the primary and a replica", async (_, url) => {
+  on("closing waits for what is choosing between the primary and a replica", async (sql, url) => {
     const all: any = defineQuery({ dialect: name, source: "all.sql", sql: "select 1 as one union all select 2", params: [], marks: [], columns: [["one", "int"]], readOnly: true } as never);
+    const others = async () => (pg ? await sql`select 1 from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid()` : await sql`select 1 from information_schema.processlist where db = database() and id <> connection_id()`).length, before = await others();
     const asks: ((sql: any) => Promise<number>)[] = [async (sql) => (await sql.run(all)).length, async (sql) => (await sql.try(all)).value.length, async (sql) => { let rows = 0; for await (const _ of sql.stream(all)) rows++; return rows; }, async (sql) => (await sql.transaction({ readOnly: true }, (tx: any) => tx.run(all))).length];
     await Promise.all([false, true].flatMap((staleReads) => [false, true].flatMap((warm) => ["end", "close"].flatMap((how) => asks.map(async (ask, i) => {
-      const options = { replicas: [url], staleReads }, sql: any = pg ? new Postgres(url, options) : new Mysql(url, options);
-      if (warm) await sql.run(all);
-      const asked = ask(sql), closed = sql[how]();
-      assert.equal(await asked.catch((error: Error) => error.message), 2, `${how}, ${warm ? "warm" : "cold"}, ${staleReads ? "stale" : "checked"}, ${i}`);
+      const options = { replicas: [url], staleReads }, own: any = pg ? new Postgres(url, options) : new Mysql(url, options);
+      if (warm) await own.run(all);
+      const asked = ask(own), closed = own[how]();
+      let done = false;
+      const answer = asked.catch((error: Error) => error.message).finally(() => (done = true));
       await closed;
+      await sleep(1);
+      assert.equal(done, true);
+      assert.equal(await answer, 2, `${how}, ${warm ? "warm" : "cold"}, ${staleReads ? "stale" : "checked"}, ${i}`);
     })))));
+    // Nothing is left open on either server.
+    await sleep(100);
+    assert.equal(await others(), before);
+  });
+
+  on("a client with a replica that ends takes nothing new, and sees through what it took", async (_, url) => {
+    const all: any = defineQuery({ dialect: name, source: "all.sql", sql: "select 1 as one union all select 2", params: [], marks: [], columns: [["one", "int"]], readOnly: true } as never), at = new URL(url);
+    // A server that takes a connection and says nothing.
+    const mute = createServer(() => {}).listen(0, "127.0.0.1");
+    await new Promise((done) => mute.once("listening", done));
+    at.port = String((mute.address() as AddressInfo).port);
+    const silent = { replicas: [at.href], ...(pg ? { connect_timeout: 1 } : { connectTimeout: 1000 }) };
+    try {
+      for (const staleReads of [false, true]) {
+        const sql: any = pg ? new Postgres(url, { ...silent, staleReads }) : new Mysql(url, { ...silent, staleReads }), asked = sql.run(all), ended = sql.end();
+        // postgres.js hears of an end a moment after it is asked for.
+        await sleep(5);
+        const asks: (() => unknown)[] = [() => sql`select 1`, () => sql.run(all), () => sql.try(all), () => sql.transaction(async () => {}), () => sql.transaction({ readOnly: true }, async () => {}), () => sql.stream(all)[Symbol.asyncIterator]().next(), ...(pg ? [() => sql.reserve()] : [() => sql.query("select 1"), () => sql.execute("select 1"), () => sql.getConnection()])];
+        const late = await Promise.allSettled(asks.map(async (ask) => await ask()));
+        assert.deepEqual(late.map((one) => one.status), late.map(() => "rejected"));
+        assert.equal((await asked).length, 2);
+        await ended;
+      }
+      if (!pg) return;
+      // One deadline, whatever is still choosing.
+      const sql: any = new Postgres(url, { max: 1, replicas: [url] }), slow = sql`select pg_sleep(3)`.execute(), asked = sql.run(all);
+      await sleep(50);
+      const from = performance.now();
+      await Promise.all([sql.end({ timeout: 0.5 }), assert.rejects(slow), assert.rejects(asked)]);
+      assert.ok(performance.now() - from < 900);
+    } finally {
+      mute.close();
+    }
   });
 
   on("a reserved connection is itself after a transaction on it", async (sql) => {

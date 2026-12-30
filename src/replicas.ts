@@ -11,7 +11,7 @@
 // drops both questions.
 import { checkedOut } from "./cancel.ts";
 import type { AbortSignal, AnyClient } from "./definition.ts";
-import { codeOf, later, unreachable } from "./lost.ts";
+import { codeOf, unreachable } from "./lost.ts";
 
 type Methods = Record<string, any>;
 /** A connection to a replica, taken for as long as what runs on it does. */
@@ -67,14 +67,22 @@ function shared<T>(ask: () => Promise<T>): () => Promise<T> {
 /** Whether a replica was last found to answer nothing, so that nobody waits for it to close. */
 export const silent = (r: { skipUntil?: number }): boolean => (r.skipUntil ?? 0) > performance.now();
 
-/** `primary`'s methods, with each query that only reads run on a replica, in turn. `choosing` holds each call that has no server yet, which closing the client has to wait for: neither pool has heard of it. */
-export function replicated(client: AnyClient, primary: Methods, replicas: readonly Standby[], progress: Progress, stale: boolean, choosing = new Set<Promise<void>>()): Methods {
-  /** Notes a call that is choosing, and gives what notes that it has chosen, which counts once the call has had the time to ask that server. */
-  const choose = (): (() => void) => {
+/** The calls that have yet to find their server, which neither the primary's pool nor a replica's has heard of. A client that ends takes no more of them, and sees these through. */
+export class Choosing {
+  readonly calls = new Set<Promise<void>>();
+  ended = false;
+  /** The primary's last connection, where its pool takes nothing new once it is ending: what these calls send the primary runs on it. */
+  last: Promise<Lease> | undefined;
+  /** Notes a call, and gives what notes that it is done choosing. */
+  enter(): () => void {
     const { promise, resolve } = Promise.withResolvers<void>();
-    choosing.add(promise);
-    return () => void later(() => (choosing.delete(promise), resolve()), 0);
-  };
+    this.calls.add(promise);
+    return () => void (this.calls.delete(promise), resolve());
+  }
+}
+
+/** `primary`'s methods, with each query that only reads run on a replica, in turn. */
+export function replicated(client: AnyClient, primary: Methods, replicas: readonly Standby[], progress: Progress, stale: boolean, choosing = new Choosing()): Methods {
   let turn = 0;
   const pick = (): Standby | undefined => {
     const now = performance.now();
@@ -84,35 +92,33 @@ export function replicated(client: AnyClient, primary: Methods, replicas: readon
     }
     return undefined;
   };
-  const position = shared(() => progress.position(client).catch(() => undefined));
+  /** Calls the primary, at once where its pool still takes it. */
+  const main = <T>(f: (methods: Methods, client: AnyClient) => T): T | Promise<T> => (choosing.last ? choosing.last.then((own) => f(own.methods, own.client)) : f(primary, client));
+  const position = shared(async () => await main((_, client) => progress.position(client)).catch(() => undefined));
   const known = async (signal?: AbortSignal): Promise<string | undefined> => {
     const at = await checkedOut(position(), signal, () => {});
-    if (at === undefined) warn("The primary does not say how far it has written, so Reylo can't tell whether a replica holds every committed row, and every read runs on the primary. Pass staleReads: true to read replicas that may trail it.");
+    if (at === undefined && !choosing.ended) warn("The primary does not say how far it has written, so Reylo can't tell whether a replica holds every committed row, and every read runs on the primary. Pass staleReads: true to read replicas that may trail it.");
     return at;
   };
   /** Notes what an error says of a replica, or throws one that is the statement's own. */
   const missed = (r: Standby, error: unknown): void => {
     const lost = unreachable(error);
     if (!lost && !REFUSED.has(codeOf(error))) throw error;
-    if (lost) r.skipUntil = performance.now() + SKIP_MS;
+    if (lost && !choosing.ended) r.skipUntil = performance.now() + SKIP_MS;
   };
-  const on = (method: "run" | "try") => async (query: any, params?: unknown, options?: { signal?: AbortSignal }) => {
-    const here = () => primary[method](query, params, options);
-    const read = async (methods: Methods) => {
+  /** Whether a call goes to a replica where one can take it. One already aborted asks no server anything. */
+  const reads = (readOnly: unknown, signal?: AbortSignal): boolean => readOnly === true && !signal?.aborted && !choosing.ended;
+  const read = async (method: "run" | "try", query: unknown, params?: unknown, options?: { signal?: AbortSignal }) => {
+    const on = async (methods: Methods) => {
       const result = await methods[method](query, params, options);
       // try() hands an error back, one of the replica's own too.
       if (method === "try" && REFUSED.has(codeOf(result.error))) throw result.error;
       return result;
     };
-    // One already aborted asks no server anything.
-    const r = query?.readOnly === true && !options?.signal?.aborted ? pick() : undefined;
+    const here = () => main((methods) => methods[method](query, params, options)), r = pick();
     if (!r) return here();
-    const chosen = choose();
     try {
-      if (stale) {
-        chosen();
-        return await read(r.methods);
-      }
+      if (stale) return await on(r.methods);
       const at = await known(options?.signal);
       if (at === undefined) return here();
       // One URL may name several servers, so the connection asked is the one that is read on.
@@ -120,12 +126,9 @@ export function replicated(client: AnyClient, primary: Methods, replicas: readon
       let lost = false;
       try {
         // Sent together: the statement runs once the wait before it has ended.
-        const there = progress.reached(c.client, at), answer = read(c.methods);
+        const there = progress.reached(c.client, at), answer = on(c.methods);
         answer.catch(() => {});
-        if (await heard(there)) {
-          chosen();
-          return await answer;
-        }
+        if (await heard(there)) return await answer;
       } catch (error) {
         lost = unreachable(error);
         throw error;
@@ -136,62 +139,83 @@ export function replicated(client: AnyClient, primary: Methods, replicas: readon
     } catch (error) {
       if (options?.signal?.aborted) throw error;
       missed(r, error);
-    } finally {
-      chosen();
     }
     return here();
   };
+  const seenThrough = async <T>(f: () => Promise<T>): Promise<T> => {
+    const done = choosing.enter();
+    try {
+      return await f();
+    } finally {
+      done();
+    }
+  };
+  const one = (method: "run" | "try") => async (query: any, params?: unknown, options?: { signal?: AbortSignal }) =>
+    reads(query?.readOnly, options?.signal) ? seenThrough(() => read(method, query, params, options)) : primary[method](query, params, options);
   /** A connection of a replica's that holds every committed row, or undefined where none does. */
   const ready = async (signal?: AbortSignal): Promise<Lease | undefined> => {
-    const chosen = choose();
-    let r: Standby | undefined, c: Lease | undefined;
+    const r = pick(), at = r && !stale ? await known(signal) : undefined;
+    if (!r || (!stale && at === undefined)) return undefined;
+    let c: Lease | undefined;
     try {
-      r = pick();
-      const at = r && !stale ? await known(signal) : undefined;
-      if (!r || (!stale && at === undefined)) return undefined;
       c = await heard(r.lease(), (c) => c.release());
       if (stale || (await heard(progress.reached(c.client, at!)))) return c;
       r.skipUntil = performance.now() + BEHIND_MS;
       c.release();
     } catch (error) {
       c?.release(true);
-      if (!r || signal?.aborted) throw error;
       missed(r, error);
-    } finally {
-      chosen();
     }
     return undefined;
   };
-  /** One that only reads runs whole on a replica. Its callback runs once: nothing it did is done again on the primary. */
-  const transaction = async (f: (tx: any) => unknown, start?: { readOnly?: boolean; signal?: AbortSignal }) => {
-    const c = start?.readOnly ? await ready(start.signal) : undefined;
-    if (!c) return primary["transaction"](f, start);
-    let begun = false, lost = false;
-    try {
-      return await c.methods["transaction"]((tx: any) => ((begun = true), f(tx)), start);
-    } catch (error) {
-      lost = unreachable(error);
-      if (begun || !(lost || REFUSED.has(codeOf(error)))) throw error;
-    } finally {
-      c.release(lost);
+  type Body = (tx: any) => unknown;
+  type How = { readOnly?: boolean; signal?: AbortSignal };
+  const readTransaction = async (f: Body, start: How) => {
+    const c = await ready(start.signal);
+    if (c) {
+      let begun = false, lost = false;
+      try {
+        return await c.methods["transaction"]((tx: any) => ((begun = true), f(tx)), start);
+      } catch (error) {
+        lost = unreachable(error);
+        if (begun || !(lost || REFUSED.has(codeOf(error)))) throw error;
+      } finally {
+        c.release(lost);
+      }
     }
-    return primary["transaction"](f, start);
+    return main((methods) => methods["transaction"](f, start));
   };
+  /** One that only reads runs whole on a replica. Its callback runs once: nothing it did is done again on the primary. */
+  const transaction = async (f: Body, start?: How) => (reads(start?.readOnly, start?.signal) ? seenThrough(() => readTransaction(f, start!)) : primary["transaction"](f, start));
   /** A statement written in place says nothing of whether it writes, so its rows come from the primary. */
   const stream = async function* (query: any, ...rest: unknown[]) {
-    const signal = (rest[1] as { signal?: AbortSignal } | undefined)?.signal, c = query?.readOnly === true && !signal?.aborted ? await ready(signal) : undefined;
-    let done = false, given = false;
-    const give = (broken: boolean) => void (given || ((given = true), c?.release(broken)));
+    const signal = (rest[1] as { signal?: AbortSignal } | undefined)?.signal;
+    if (!reads(query?.readOnly, signal)) return yield* primary["stream"](query, ...rest);
+    const done = choosing.enter();
+    let c: Lease | undefined, given = false, whole = false;
+    const give = (broken: boolean) => void (given || ((given = true), c?.release(broken), done()));
     // The loop may be between two rows, and never ask for the next. The stream hears of it first, and stops what runs.
     const abort = () => queueMicrotask(() => give(true));
-    signal?.addEventListener("abort", abort, { once: true });
     try {
-      yield* (c ? c.methods : primary)["stream"](query, ...rest);
-      done = true;
+      c = await ready(signal);
+      const last = c ? undefined : choosing.last, rows = (c ?? (await last))?.methods["stream"](query, ...rest) ?? primary["stream"](query, ...rest);
+      signal?.addEventListener("abort", abort, { once: true });
+      // Asked for before anything else happens, so that its server has heard of it.
+      let next = rows.next();
+      if (!last) done();
+      try {
+        for (let row = await next; !row.done; row = await next) {
+          yield row.value;
+          next = rows.next();
+        }
+        whole = true;
+      } finally {
+        if (!whole) await rows.return(undefined);
+      }
     } finally {
       signal?.removeEventListener("abort", abort);
-      give(!done);
+      give(!whole);
     }
   };
-  return { ...primary, run: on("run"), try: on("try"), transaction, ...(primary["stream"] && { stream }) };
+  return { ...primary, run: one("run"), try: one("try"), transaction, ...(primary["stream"] && { stream }) };
 }

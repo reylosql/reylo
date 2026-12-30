@@ -15,7 +15,7 @@ import { checkedOut } from "./cancel.ts";
 import { givingBack, lendTurn, Scope, scopeOf, type Call, type Lend } from "./scope.ts";
 import { mysql2Kind } from "./mysql-kind.ts";
 import { mysql2Text, onMysql2Text, placeholders, WRITTEN } from "./mysql-text.ts";
-import { replicated, WAIT_MS, type Progress } from "./replicas.ts";
+import { Choosing, replicated, WAIT_MS, type Progress } from "./replicas.ts";
 import { loggerOf, type Log, type Logger } from "./log.ts";
 import { streamMysql } from "./stream-mysql.ts";
 import type { RunsStandard } from "./standard-query.ts";
@@ -199,9 +199,9 @@ const tagOn = (call: Call, server: Server, watch?: Watch) => (first: any, ...res
 /** What opens or ends a transaction, or locks a table, on the connection it runs on. */
 const OF_A_CONNECTION = /^\s*(?:begin|start\s+transaction|commit|rollback|savepoint|release\s+savepoint|(?:un)?lock\s+tables?)\b/i;
 /** The tag of the client itself, whose statements each run on any connection of the pool. */
-const tagOfPool = (pool: AnyClient, server: Server, during: <T>(work: Promise<T>) => Promise<T>) => {
+const tagOfPool = (pool: AnyClient, server: Server, during: <T>(work: Promise<T>) => Promise<T>, taken: <T>(f: () => Promise<T>) => Promise<T>) => {
   // One that a signal may stop runs in more than one step, which end() waits for.
-  const tag = tagOn((f, _, signal) => (signal ? during(f(pool)) : f(pool)), server);
+  const tag = tagOn((f, _, signal) => taken(() => (signal ? during(f(pool)) : f(pool))), server);
   return (first: any, ...rest: any[]) => {
     if (isTemplate(first) && OF_A_CONNECTION.test(first[0]!)) throw new TypeError("This would run on any one of the client's connections, and be left open there for whoever has it next. Open a transaction with sql.transaction(), or take a connection with sql.reserve().");
     return tag(first, ...rest);
@@ -237,6 +237,8 @@ function listenTo(pool: AnyClient, log: Logger): void {
 const halt: Halt = { ready: idOf, stop: kill };
 /** The methods of a mysql2 connection that send it something, and those that end a transaction on it. */
 const SENDS = /* @__PURE__ */ new Set<PropertyKey>(["query", "execute", "prepare", "ping", "beginTransaction", "commit", "rollback", "changeUser", "reset"]);
+/** The methods of a pool that take a connection. */
+const TAKES = /* @__PURE__ */ new Set<PropertyKey>(["query", "execute", "getConnection"]);
 const ENDS = /* @__PURE__ */ new Set<PropertyKey>(["beginTransaction", "commit", "rollback", "changeUser", "reset", "release", "end"]);
 const OPTIONS = ["isolationLevel", "readOnly", "retries", "signal"];
 const base = /* @__PURE__ */ mysql2Kind(driver);
@@ -442,16 +444,18 @@ function open(...args: any[]): Database {
     return client(at);
   });
   let ending: Promise<void> | undefined;
-  const choosing = new Set<Promise<void>>();
+  const choosing = new Choosing();
   const open = () => {
     if (ending) throw new Error("Pool is closed.");
   };
+  /** Work of the app's own, which is refused once the client is closing, though what it took before may have a while to run. */
+  const taken = async <T>(f: () => Promise<T>): Promise<T> => (open(), f());
   // As mysql2's, whose second end() says nothing of how the first went.
   const end = (): Promise<void> =>
     ending?.catch(() => {}) ??
     (ending = held(() => [
       (async () => {
-        const busy = () => [...under, ...choosing, ...asking, ...standbys.flatMap((r) => [...r.asking])];
+        const busy = () => [...under, ...choosing.calls, ...asking, ...standbys.flatMap((r) => [...r.asking])];
         for (let all = busy(); all.length; all = busy()) await Promise.all(all);
         await Promise.all([pool["end"](), ...standbys.map((r) => r.client["end"]())]);
       })(),
@@ -473,7 +477,7 @@ function open(...args: any[]): Database {
     return own;
   };
   const root = transactions(standbys.length ? replicated(pool, primary, standbys, progress, staleReads, choosing) : primary, false, OPTIONS, halt, new Scope(false));
-  return callable(pool as object, tagOfPool(pool, server, during), {
+  return callable(pool as object, tagOfPool(pool, server, during, taken), {
     ...root,
     transaction: async (...args: any[]) => {
       open();
@@ -483,9 +487,8 @@ function open(...args: any[]): Database {
       return handed;
     },
     ...Object.fromEntries((["run", "try"] as const).map((name) => [name, (query: unknown, params?: unknown, options?: RunOptions) => {
-      const work = root[name](query, params, options);
       // One of a single step mysql2's own end() waits for.
-      return standbys.length || options?.signal ? during(work) : work;
+      return taken(() => (options?.signal ? during(root[name](query, params, options)) : root[name](query, params, options)));
     }])),
     stream: (...args: any[]) => {
       open();
@@ -495,7 +498,7 @@ function open(...args: any[]): Database {
     end,
     close: end,
     ...(Symbol.asyncDispose && { [Symbol.asyncDispose]: end }),
-  });
+  }, (key, method) => (TAKES.has(key) ? (...args) => taken(() => method(...args)) : method));
 }
 
 type Open = {

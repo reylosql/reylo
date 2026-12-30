@@ -13,7 +13,7 @@ import { logQueries } from "./log-postgres.ts";
 import { steady } from "./lost.ts";
 import { ownMethods } from "./own-methods.ts";
 import { postgresJsKind } from "./postgres-js-kind.ts";
-import { replicated, silent, WAIT_MS, type Progress, type Standby } from "./replicas.ts";
+import { Choosing, replicated, silent, WAIT_MS, type Lease, type Progress, type Standby } from "./replicas.ts";
 import type { RunsStandard } from "./standard-query.ts";
 import type { StreamOptions, Streams } from "./stream.ts";
 import { givingBack, Scope, scopeOf, type Call } from "./scope.ts";
@@ -222,6 +222,15 @@ function natives(): void {
   asked = true;
 }
 
+/** Takes a connection of a client's own for as long as what runs on it does. */
+const leasing = (client: AnyClient): (() => Promise<Lease>) => {
+  const reserve = client["reserve"].bind(client);
+  return async () => {
+    const own = await reserve();
+    return { client: own, methods: adapt(kind, own), release: () => own.release() };
+  };
+};
+
 function open(...args: any[]): Database {
   natives();
   const [url, options] = openedWith(args);
@@ -241,23 +250,23 @@ function open(...args: any[]): Database {
   const primary = { ...steady(adapt(kind, c)), stream: streamed(c) };
   const standbys = (replicas ?? []).map((at): Standby => {
     if (!at) throw new TypeError("new Database() was given a replica with no URL. Is its environment variable set?");
-    const client = connect(at) as AnyClient, reserve = client["reserve"].bind(client);
-    const lease = async () => {
-      const own = await reserve();
-      return { client: own, methods: adapt(kind, own), release: () => own.release() };
-    };
-    return { client, lease, methods: { ...steady(adapt(kind, client)), stream: streamed(client) } };
+    const client = connect(at) as AnyClient;
+    return { client, lease: leasing(client), methods: { ...steady(adapt(kind, client)), stream: streamed(client) } };
   });
-  const { end, close } = c, choosing = new Set<Promise<void>>();
-  /** Once every call that is choosing a server has one, or `timeout` seconds are up. */
-  const settled = async (timeout?: number): Promise<void> => {
-    const { promise: late, resolve } = Promise.withResolvers<void>(), timer = timeout === undefined ? undefined : setTimeout(resolve, timeout * 1000);
-    await Promise.race([Promise.all(choosing), late]);
-    clearTimeout(timer);
+  const { end, close } = c, choosing = new Choosing(), last = leasing(c), pools = [{ client: c, end, close }, ...standbys.map(({ client }) => ({ client, end: client["end"], close: client["close"] }))];
+  c.end = (o?: unknown) => {
+    choosing.ended = true;
+    // postgres.js takes nothing new from here on, but for what a connection it has already lent runs.
+    if (choosing.calls.size && !choosing.last) {
+      choosing.last = last();
+      // Past its deadline, an end leaves it none.
+      choosing.last.catch(() => {});
+      void Promise.all(choosing.calls).then(() => choosing.last).then((own) => own!.release()).catch(() => {});
+    }
+    return held(() => pools.map(({ client, end }, i) => end.call(client, i && silent(standbys[i - 1]!) ? { timeout: 0 } : o))).finally(() => quiet.forEach((stop) => stop()));
   };
-  const after = <T>(f: () => T, timeout?: number) => (choosing.size ? settled(timeout).then(f) : f());
-  c.end = (o?: { timeout?: number }) => held(() => [after(() => end.call(c, o), o?.timeout), ...standbys.map((r) => after(() => r.client["end"](silent(r) ? { timeout: 0 } : o), o?.timeout))]).finally(() => quiet.forEach((stop) => stop()));
-  c.close = () => held(() => [after(() => close.call(c)), ...standbys.map((r) => after(() => r.client["close"]()))]);
+  // It ends no pool: a connection opened after it stays open.
+  c.close = () => held(() => [Promise.all(choosing.calls).then(() => Promise.all(pools.map(({ client, close }) => close.call(client))))]);
   if (Symbol.asyncDispose) Reflect.set(c, Symbol.asyncDispose, () => c.end());
   for (const { client } of standbys) beginning(client);
   return dress(c, standbys.length ? replicated(c, primary, standbys, progress, staleReads, choosing) : primary);
