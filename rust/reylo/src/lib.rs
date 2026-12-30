@@ -29,6 +29,7 @@ mod pg_binary;
 mod pg_codecs;
 #[cfg(feature = "postgres")]
 mod row_order;
+mod json_schema;
 #[cfg(feature = "mysql")]
 mod mysql_types;
 #[cfg(all(feature = "postgres", feature = "pgvector"))]
@@ -77,7 +78,8 @@ pub mod __private {
 
     pub use futures_core::stream::BoxStream;
     pub use crate::fit::{fit_member, fit_param, Fit, Fitted, Limit};
-    pub use crate::structured::{json_member, json_text, mysql_wire, own_rows, Insert, pg_f32_vector, pg_json_array_wire, pg_wire, set_of_labels, sqlite_wire, JsonText, MysqlWire, PgJsonArray, PgWire, Rule, SetText, SqliteWire, Wire};
+    pub use crate::json_schema::{checked, Checked, JsonSchema};
+    pub use crate::structured::{held_rows, json_float, json_member, json_text, mysql_wire, Insert, pg_f32_vector, pg_json_array_wire, pg_wire, set_of_labels, sqlite_wire, JsonFloats, JsonText, MysqlWire, PgJsonArray, PgWire, Rule, SetText, SqliteWire, Wire};
     #[cfg(feature = "postgres")]
     pub use crate::structured::{
         pg_hex_wire, pg_int2vector_wire, pg_multirange_wire, pg_oidvector_wire, PgHexWire, PgInt2VectorWire, PgMultirangeWire, PgOidVectorWire, PgRangeText,

@@ -24,7 +24,7 @@ use std::marker::PhantomData;
 
 /// JSON text bound to a parameter the statement reads as JSON (`::row(…)` and `::rows(…)`).
 #[doc(hidden)]
-pub struct JsonText(Result<String, String>);
+pub struct JsonText(pub(crate) Result<String, String>);
 
 /// Serializes `value` into [`JsonText`] for binding as one JSON parameter.
 #[doc(hidden)]
@@ -118,6 +118,56 @@ fn rows_of(text: &str, many: bool) -> serde_json::Result<Vec<BTreeMap<String, &R
     }
 }
 
+/// A float inside a JSON value, or a list or map of them.
+#[doc(hidden)]
+pub trait JsonFloat {
+    /// One JSON has no number for, which serde_json would write as null.
+    fn unwritable(&self) -> Option<f64>;
+}
+
+impl JsonFloat for f64 {
+    fn unwritable(&self) -> Option<f64> {
+        (!self.is_finite()).then_some(*self)
+    }
+}
+
+impl<T: JsonFloat> JsonFloat for Option<T> {
+    fn unwritable(&self) -> Option<f64> {
+        self.as_ref()?.unwritable()
+    }
+}
+
+impl<T: JsonFloat> JsonFloat for Vec<T> {
+    fn unwritable(&self) -> Option<f64> {
+        self.iter().find_map(T::unwritable)
+    }
+}
+
+impl<T: JsonFloat> JsonFloat for std::collections::BTreeMap<String, T> {
+    fn unwritable(&self) -> Option<f64> {
+        self.values().find_map(T::unwritable)
+    }
+}
+
+/// Writes the floats of a JSON value, and refuses one JSON has no number for.
+#[doc(hidden)]
+pub fn json_float<T: JsonFloat + Serialize, S: Serializer>(value: &T, serializer: S) -> Result<S::Ok, S::Error> {
+    match value.unwritable() {
+        Some(v) => Err(serde::ser::Error::custom(format!("JSON has no number for {v}"))),
+        None => value.serialize(serializer),
+    }
+}
+
+/// [`json_float`] of a whole value.
+#[doc(hidden)]
+pub struct JsonFloats<T>(pub T);
+
+impl<T: JsonFloat + Serialize> Serialize for JsonFloats<T> {
+    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+        json_float(&self.0, serializer)
+    }
+}
+
 /// Writes the JSON member `name`, none for NULL, and refuses JSON's own null, which the database would read as
 /// SQL NULL.
 #[doc(hidden)]
@@ -130,7 +180,7 @@ pub fn json_member<T: Serialize, S: Serializer>(name: &str, value: Option<&T>, s
     serialize_raw(&text, serializer)
 }
 
-/// What a crate's own row type is held to, which the generated one is by its fields' types.
+/// What a structured parameter's member is held to as it is written, where its type doesn't hold it by itself.
 #[doc(hidden)]
 pub enum Rule {
     /// Declared `not null`, and whether a row may leave it out, for its column's default. The statement passes
@@ -140,16 +190,20 @@ pub enum Rule {
     Set(&'static [&'static str]),
     /// What the type its column list writes for it holds, past which the database rounds.
     Fits(Limit),
+    /// The JSON Schema its column list writes.
+    Schema(&'static crate::json_schema::JsonSchema),
 }
 
-/// The structured parameter `name` as [`json_text`] writes it, of the crate's own type, each of `members` held
-/// to its rule in every row: `many` for `::rows(…)`, a list of them, and one alone for `::row(…)`.
+/// The structured parameter `name` as [`json_text`] writes it, each of `members` held to its rule in every row:
+/// `many` for `::rows(…)`, a list of them, and one alone for `::row(…)`.
 #[doc(hidden)]
-pub fn own_rows<T: Serialize + ?Sized>(name: &str, many: bool, members: &[(&str, Rule)], value: &T) -> JsonText {
+pub fn held_rows<T: Serialize + ?Sized>(name: &str, many: bool, members: &[(&str, Rule)], value: &T) -> JsonText {
+    let json = |e: serde_json::Error| e.to_string();
     let check = || {
-        let text = serde_json::to_string(value).map_err(|e| e.to_string())?;
-        let mut cut: Vec<(usize, &str, Box<RawValue>)> = Vec::new();
-        let mut rows = rows_of(&text, many).map_err(|e| e.to_string())?;
+        let text = serde_json::to_string(value).map_err(json)?;
+        // Every other member goes as it was written, digit for digit.
+        let mut changed: Vec<(usize, &str, Box<RawValue>)> = Vec::new();
+        let mut rows = rows_of(&text, many).map_err(json)?;
         for (i, row) in rows.iter().enumerate() {
             for (member, rule) in members {
                 let value = row.get(*member).map(|value| value.get());
@@ -157,26 +211,34 @@ pub fn own_rows<T: Serialize + ?Sized>(name: &str, many: bool, members: &[(&str,
                     Rule::NotNull { optional } if value == Some("null") || value.is_none() && !optional => {
                         return Err(format!("row {} has no {member}, which is declared `not null`", i + 1));
                     }
+                    Rule::NotNull { .. } => {}
                     Rule::Set(labels) => {
                         let text: Option<String> = value.and_then(|value| serde_json::from_str(value).ok());
-                        set_of_labels(member, labels, &text, serde_json::value::Serializer).map_err(|e| e.to_string())?;
+                        set_of_labels(member, labels, &text, serde_json::value::Serializer).map_err(json)?;
+                    }
+                    Rule::Schema(schema) => {
+                        // One that is null is SQL's NULL.
+                        let Some(value) = value.filter(|value| *value != "null") else { continue };
+                        let mut value = serde_json::from_str(value).map_err(json)?;
+                        if schema.check(&mut value).map_err(|why| if many { format!("{member} of row {} {why}", i + 1) } else { format!("{member} {why}") })? {
+                            changed.push((i, member, serde_json::value::to_raw_value(&value).map_err(json)?));
+                        }
                     }
                     Rule::Fits(limit) => {
                         if let Cow::Owned(value) = fit_json(value.unwrap_or("null"), *limit).map_err(|why| format!("the member {member} {why}"))? {
-                            cut.push((i, member, RawValue::from_string(value).map_err(|e| e.to_string())?));
+                            changed.push((i, member, RawValue::from_string(value).map_err(json)?));
                         }
                     }
-                    Rule::NotNull { .. } => {}
                 }
             }
         }
-        if cut.is_empty() {
+        if changed.is_empty() {
             return Ok(text);
         }
-        for (i, member, value) in &cut {
+        for (i, member, value) in &changed {
             rows[*i].insert(member.to_string(), value);
         }
-        if many { serde_json::to_string(&rows) } else { serde_json::to_string(&rows[0]) }.map_err(|e| e.to_string())
+        if many { serde_json::to_string(&rows) } else { serde_json::to_string(&rows[0]) }.map_err(json)
     };
     JsonText(check().map_err(|why: String| format!("the parameter {name}: {why}")))
 }
@@ -1336,12 +1398,12 @@ mod tests {
     #[test]
     fn a_crates_own_rows_are_held_to_what_their_column_list_writes() {
         let rules = [("price", Rule::Fits(Limit::Digits { precision: 6, scale: 2 })), ("at", Rule::NotNull { optional: false }), ("at", Rule::Fits(Limit::Fraction(3)))];
-        let sent = |rows: serde_json::Value| own_rows("orders", true, &rules, &rows).0;
+        let sent = |rows: serde_json::Value| held_rows("orders", true, &rules, &rows).0;
         let row = |price: &str, at: &str| serde_json::json!({ "price": price, "at": at });
         assert_eq!(sent(serde_json::json!([row("1.50", "23:59:59.999")])).unwrap(), r#"[{"price":"1.50","at":"23:59:59.999"}]"#);
         assert_eq!(sent(serde_json::json!([row("1.50", "00:00"), row("2", "23:59:59.9996")])).unwrap(), r#"[{"at":"00:00","price":"1.50"},{"at":"23:59:59.999","price":"2"}]"#);
         assert_eq!(sent(serde_json::json!([row("1.505", "00:00")])).unwrap_err(), "the parameter orders: the member price keeps 2 digits after the point, so 1.505 would be rounded");
-        let one = own_rows("order", false, &rules, &row("1", "23:59:59.9996")).0;
+        let one = held_rows("order", false, &rules, &row("1", "23:59:59.9996")).0;
         assert_eq!(one.unwrap(), r#"{"at":"23:59:59.999","price":"1"}"#);
     }
 

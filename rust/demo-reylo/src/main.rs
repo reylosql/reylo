@@ -1,6 +1,7 @@
 //! The demo's statements, run. Each `let` names the type the macro gave, so building this crate is
 //! the check; running it shows the rows.
 
+mod json;
 mod queries;
 
 use futures_util::TryStreamExt;
@@ -122,6 +123,7 @@ async fn main() -> Result<(), sqlx::Error> {
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL names the demo database");
     let pool = sqlx::PgPool::connect(&url).await?;
     inline(&pool).await?;
+    json::held(&pool).await;
 
     let rows = names_and_titles::Query.run(&pool).await?;
     let title: &Option<String> = &rows[rows.len() - 1].title;

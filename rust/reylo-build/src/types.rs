@@ -322,8 +322,65 @@ fn encode_leaf_default(leaf: &Leaf, ty: &TokenStream2, v: TokenStream2) -> Token
         Leaf::Declared(wrapper) => quote!(#wrapper(::core::clone::Clone::clone(#v))),
         Leaf::Codec { ctor, .. } => quote!(#ctor(::core::clone::Clone::clone(#v))),
         Leaf::Structured { .. } => quote!(::reylo::__private::json_text(#v)),
+        Leaf::Json(Some(inner)) if holds_float(inner) => quote!(::reylo::sqlx::types::Json(::reylo::__private::JsonFloats(::core::clone::Clone::clone(&(#v).0)))),
         _ => quote!(::core::clone::Clone::clone(#v)),
     }
+}
+
+/// Whether a JSON value's type is an `f64`, or a list or map of them.
+pub(crate) fn holds_float(ty: &TokenStream2) -> bool {
+    ty.to_string().trim_end_matches([' ', '>']).ends_with("f64")
+}
+
+/// How a parameter's JSON is checked as it is written, where its type doesn't hold what the statement says of it.
+pub(crate) struct JsonCheck {
+    name: String,
+    of: Checks,
+}
+
+enum Checks {
+    /// Against the parameter's own JSON Schema, by the item that holds it.
+    Schema(Ident),
+    /// Each member by its `reylo::__private::Rule`, of one row or `many`.
+    Members { many: bool, rules: Vec<TokenStream2> },
+}
+
+impl JsonCheck {
+    /// What is bound for `v`, a reference to the parameter's value.
+    pub fn value(&self, v: TokenStream2) -> TokenStream2 {
+        let name = &self.name;
+        match &self.of {
+            Checks::Schema(schema) => quote!(::reylo::sqlx::types::Json(::reylo::__private::checked(#name, &#schema, #v))),
+            Checks::Members { many, rules } => quote!(::reylo::__private::held_rows(#name, #many, &[#(#rules),*], #v)),
+        }
+    }
+}
+
+/// Whether the Rust type generated for a value of `schema` holds each of its rules by itself.
+fn holds(schema: &serde_json::Value) -> bool {
+    let serde_json::Value::Object(m) = schema else { return *schema == serde_json::Value::Bool(true) };
+    let kinds: Vec<&str> = match m.get("type") {
+        Some(serde_json::Value::Array(kinds)) => kinds.iter().filter_map(|k| k.as_str()).filter(|k| *k != "null").collect(),
+        kind => kind.and_then(|k| k.as_str()).into_iter().collect(),
+    };
+    let named = m.get("properties").and_then(|p| p.as_object()).filter(|p| !p.is_empty());
+    m.iter().all(|(key, rule)| match key.as_str() {
+        "$schema" | "$comment" | "title" | "description" | "examples" | "deprecated" | "readOnly" | "writeOnly" => true,
+        "type" => kinds.len() == 1,
+        "format" => kinds == ["integer"] && matches!(rule.as_str(), Some("int8" | "uint8" | "int16" | "uint16" | "int32" | "uint32" | "int64" | "uint64")),
+        // A key that is no Rust name, or two that read as one, leave the object any JSON.
+        "properties" if kinds == ["object"] => {
+            let mut idents = BTreeSet::new();
+            named.into_iter().flatten().all(|(key, of)| holds(of) && json_key_ident(key).is_some_and(|ident| idents.insert(ident.to_string())))
+        }
+        "required" => named.is_some() && kinds == ["object"],
+        "items" => kinds == ["array"] && holds(rule),
+        "additionalProperties" if kinds == ["object"] => match rule {
+            serde_json::Value::Bool(allowed) => *allowed || named.is_some(),
+            of => named.is_none() && holds(of),
+        },
+        _ => false,
+    })
 }
 
 /// `X` in `written` as `Outer<X>`, or the error that says how to write it.
@@ -1674,33 +1731,6 @@ impl Types {
         (self.dialect == Dialect::Mysql && t.label.as_deref() == Some("set")).then(|| of.values.iter().map(|label| label.value.clone()).collect())
     }
 
-    /// `reylo::__private::Rule` of each member of the structured parameter of `t`, for a row type of the
-    /// crate's own.
-    pub(crate) fn rules(&self, t: &Type) -> Vec<TokenStream2> {
-        let fields = match &t.kind {
-            Kind::Struct(s) => &s.fields,
-            Kind::Array(a) => match &a.element.ty.kind {
-                Kind::Struct(s) => &s.fields,
-                _ => return Vec::new(),
-            },
-            _ => return Vec::new(),
-        };
-        let mut rules = Vec::new();
-        for f in fields {
-            let (key, optional) = (&f.name, f.optional);
-            if !f.nullable {
-                rules.push(quote!((#key, ::reylo::__private::Rule::NotNull { optional: #optional })));
-            }
-            if let Some(labels) = self.set_labels(&f.ty) {
-                rules.push(quote!((#key, ::reylo::__private::Rule::Set(&[#(#labels),*]))));
-            }
-            if let Some(limit) = self.own_limit(&f.ty) {
-                rules.push(quote!((#key, ::reylo::__private::Rule::Fits(#limit))));
-            }
-        }
-        rules
-    }
-
     fn wire_field(&mut self, t: &Type, key: &str, field: &Ident, ty: &TokenStream2, nullable: bool, omit: bool) -> TokenStream2 {
         let mut attrs = vec![quote!(rename = #key)];
         if omit {
@@ -1834,6 +1864,50 @@ impl Types {
         })
     }
 
+    /// How the value of `param` is checked: against a JSON Schema its statement writes, where it has a rule its
+    /// type doesn't hold, and in a row type `own` to the crate, each member against its declaration.
+    pub(crate) fn json_check(&mut self, param: &reylo_engine_core::api::Param, own: bool) -> Option<JsonCheck> {
+        let name = param.name.clone();
+        if let Some(schema) = &param.schema {
+            return self.json_schema(schema, own).map(|schema| JsonCheck { name, of: Checks::Schema(schema) });
+        }
+        let (many, row) = match &param.ty.kind {
+            Kind::Array(rows) if param.ty.label.is_none() => (true, &rows.element.ty),
+            _ => (false, &param.ty),
+        };
+        let Kind::Struct(row) = (if row.label.is_none() { &row.kind } else { return None }) else { return None };
+        let mut rules = Vec::new();
+        for (i, f) in row.fields.iter().enumerate() {
+            let (key, optional) = (&f.name, f.optional);
+            if own && !f.nullable {
+                rules.push(quote!((#key, ::reylo::__private::Rule::NotNull { optional: #optional })));
+            }
+            if let Some(labels) = self.set_labels(&f.ty).filter(|_| own) {
+                rules.push(quote!((#key, ::reylo::__private::Rule::Set(&[#(#labels),*]))));
+            }
+            if let Some(limit) = self.own_limit(&f.ty).filter(|_| own) {
+                rules.push(quote!((#key, ::reylo::__private::Rule::Fits(#limit))));
+            }
+            if let Some(schema) = param.members.get(i).and_then(|member| member.schema.as_ref()).and_then(|schema| self.json_schema(schema, own)) {
+                rules.push(quote!((#key, ::reylo::__private::Rule::Schema(&#schema))));
+            }
+        }
+        (own || !rules.is_empty()).then_some(JsonCheck { name, of: Checks::Members { many, rules } })
+    }
+
+    /// The item that holds `schema`, where the type a value of it is sent from doesn't hold it: one `own` to the
+    /// crate may hold anything.
+    fn json_schema(&mut self, schema: &serde_json::Value, own: bool) -> Option<Ident> {
+        let any = matches!(schema, serde_json::Value::Bool(true)) || schema.as_object().is_some_and(|m| m.is_empty());
+        if any || !own && holds(schema) {
+            return None;
+        }
+        let ident = format_ident!("__REYLO_SCHEMA_{}", self.items.len());
+        let text = schema.to_string();
+        self.items.push(quote!(static #ident: ::reylo::__private::JsonSchema = ::reylo::__private::JsonSchema::new(#text);));
+        Some(ident)
+    }
+
     /// The Rust type of the values a canonical JSON Schema admits (the vocabulary
     /// `schema_type::type_schema` writes), as serde reads them, `Option` where one may be null:
     /// `None` where only `serde_json::Value` holds them all, as a union of several kinds or a
@@ -1938,12 +2012,13 @@ impl Types {
             }
             let (inner, null) = self.schema_parts(property, &label.inside(key))?.unwrap_or_else(|| (quote!(::reylo::serde_json::Value), false));
             let docs = names::docs(property.get("description").and_then(|d| d.as_str()));
+            let float = holds_float(&inner).then(|| quote!(, serialize_with = "::reylo::__private::json_float"));
             fields.push(if required.contains(key.as_str()) {
                 let ty = if null { quote!(::core::option::Option<#inner>) } else { inner };
-                quote!(#docs #[serde(rename = #key)] pub #field: #ty)
+                quote!(#docs #[serde(rename = #key #float)] pub #field: #ty)
             } else {
                 // A key the object may leave out reads as None, and None leaves it out.
-                quote!(#docs #[serde(rename = #key, default, skip_serializing_if = "::core::option::Option::is_none")] pub #field: ::core::option::Option<#inner>)
+                quote!(#docs #[serde(rename = #key, default, skip_serializing_if = "::core::option::Option::is_none" #float)] pub #field: ::core::option::Option<#inner>)
             });
         }
         if !closed {
@@ -3435,5 +3510,43 @@ mod tests {
         let on_08 = Options { sqlx_0_8: true, ..on };
         let err = column_with(Dialect::Mysql, on_08, &mysql_vec).unwrap_err();
         assert!(err.contains("sqlx 0.9") && err.contains("0xf2"), "{err}");
+    }
+
+    /// A schema whose every rule the generated type holds needs no check as its value is sent.
+    #[test]
+    fn a_json_schema_is_checked_where_its_rust_type_does_not_hold_it() {
+        use serde_json::json;
+        for schema in [
+            json!(true),
+            json!({}),
+            json!({ "type": "integer" }),
+            json!({ "type": ["integer", "null"], "format": "int32", "description": "a count" }),
+            json!({ "type": "array", "items": { "type": "string" } }),
+            json!({ "type": "object", "properties": { "n": { "type": "number" } }, "required": ["n"], "additionalProperties": false }),
+            json!({ "type": "object", "additionalProperties": { "type": "boolean" } }),
+        ] {
+            assert!(holds(&schema), "{schema}");
+        }
+        for schema in [
+            json!(false),
+            json!({ "type": "integer", "minimum": 1 }),
+            json!({ "type": ["integer", "string"] }),
+            json!({ "type": "string", "format": "date" }),
+            json!({ "type": "string", "enum": ["a", "b"] }),
+            json!({ "type": "array", "items": { "type": "string", "pattern": "^a" } }),
+            json!({ "type": "object", "properties": { "role": { "type": "string", "default": "member" } } }),
+            json!({ "type": "object", "properties": { "a-b": {}, "a_b": {} } }),
+            json!({ "type": "object", "properties": { "a": {} }, "additionalProperties": { "type": "string" } }),
+            json!({ "properties": { "a": {} } }),
+        ] {
+            assert!(!holds(&schema), "{schema}");
+        }
+        let check = |schema, own| {
+            let param = reylo_engine_core::api::Param { schema: Some(schema), ..reylo_engine_core::api::Param::new("p", Type::json().named("jsonb")) };
+            Types::new(Dialect::Postgres, Options::default(), BTreeMap::new(), Span::call_site(), false).json_check(&param, own).is_some()
+        };
+        assert!(!check(json!({ "type": "integer" }), false) && check(json!({ "type": "integer", "minimum": 1 }), false));
+        // A type of the crate's own may hold anything.
+        assert!(check(json!({ "type": "integer" }), true) && !check(json!({}), true));
     }
 }
