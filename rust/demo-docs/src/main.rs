@@ -6,6 +6,8 @@ use futures_util::TryStreamExt;
 use reylo::Enum;
 use sqlx::PgPool;
 
+mod arrays;
+
 // The intro (index.mdx).
 #[reylo::sqlx::sql("
     select u.id, u.name, count(p.id)::int as post_count
@@ -211,6 +213,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let rows = published::Query.run(&pool).await?;
     let _: Option<jiff::Timestamp> = rows[0].published_at;
     println!("dates       {rows:?}");
+
+    arrays::grids(&pool).await?;
 
     // Migrations (rust.mdx), on a database of their own, whose `reylo/migrations` are the demo's.
     let pool = PgPool::connect(&std::env::var("MIGRATE_URL")?).await?;

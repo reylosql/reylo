@@ -38,8 +38,10 @@ mod network;
 #[cfg(feature = "jiff")]
 mod jiff_codec;
 mod fit;
+mod nested;
 pub use enums::{Covers, Enum, EnumId, HasLabel, HasLabels, Label, Labels, UnexpectedRow};
 pub use exact::Exact;
+pub use nested::Nested;
 
 #[cfg(all(feature = "sqlx_0_9", feature = "sqlx_0_8"))]
 compile_error!("reylo's sqlx_0_9 and sqlx_0_8 features are both on: turn on the one of the sqlx the crate runs on, with `default-features = false` for sqlx_0_8");
@@ -77,6 +79,7 @@ pub mod __private {
 
     pub use futures_core::stream::BoxStream;
     pub use crate::fit::{fit_member, fit_param, Fit, Fitted, Limit};
+    pub use crate::nested::{nest, nest_ref, pg_nested_wire, EMPTY};
     pub use crate::structured::{json_member, json_text, mysql_wire, own_rows, Insert, pg_f32_vector, pg_json_array_wire, pg_wire, set_of_labels, sqlite_wire, JsonText, MysqlWire, PgJsonArray, PgWire, Rule, SetText, SqliteWire, Wire};
     #[cfg(feature = "postgres")]
     pub use crate::structured::{
@@ -94,6 +97,8 @@ pub mod __private {
     };
     #[cfg(feature = "postgres")]
     pub use crate::row_order::{read_row, PgFields};
+    #[cfg(feature = "postgres")]
+    pub use crate::nested::{BindNested, PgNested, PgOptNested};
     #[cfg(feature = "mysql")]
     pub use crate::mysql_types::{MySqlGeometry, MySqlVector, MySqlVectorCodec, Sqlx09Only};
     #[cfg(all(feature = "postgres", feature = "pgvector"))]

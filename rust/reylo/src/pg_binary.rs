@@ -2,6 +2,7 @@
 //! records (including domains, custom types, and anonymous `ROW(…)` values) on both sqlx 0.8
 //! and sqlx 0.9.
 
+use crate::row_order::PgFields;
 use crate::sqlx::encode::IsNull;
 use crate::sqlx::error::BoxDynError;
 use crate::sqlx::postgres::types::{Oid, PgBox, PgCircle, PgCube, PgHstore, PgInterval, PgLQuery, PgLSeg, PgLTree, PgLine, PgMoney, PgPath, PgPoint, PgPolygon, PgRange};
@@ -104,6 +105,10 @@ impl<'q, T: Encode<'q, Postgres>> Encode<'q, Postgres> for PgDomainWrap<T> {
 /// construct a `PgValueRef`), used inside composite records, ranges, multiranges and arrays.
 #[doc(hidden)]
 pub trait PgBinary: Sized {
+    /// A row value's fields, or those of the one an array holds, which are read by name where the value's type
+    /// is known (`crate::row_order`).
+    const FIELDS: Option<&'static PgFields> = None;
+
     fn decode_pg_binary(bytes: &[u8], oid: u32) -> Result<Self, BoxDynError>;
 }
 
@@ -625,28 +630,26 @@ pub struct PgBinaryArray<T>(pub Vec<T>);
 #[doc(hidden)]
 pub struct PgBinaryOptArray<T>(pub Vec<Option<T>>);
 
-fn decode_pg_array_elems<T: PgBinary>(bytes: &[u8]) -> Result<Vec<Option<T>>, BoxDynError> {
+/// A Postgres binary array's elements in order, and the length of each of its dimensions, none for an empty one.
+pub(crate) fn decode_pg_array<T: PgBinary>(bytes: &[u8]) -> Result<(Vec<usize>, Vec<Option<T>>), BoxDynError> {
     if bytes.len() < 12 {
         return Err("Postgres binary array shorter than header".into());
     }
-    let ndim = i32::from_be_bytes(bytes[0..4].try_into()?);
-    let _has_null = i32::from_be_bytes(bytes[4..8].try_into()?);
+    let ndim = usize::try_from(i32::from_be_bytes(bytes[0..4].try_into()?))?;
     let elem_oid = u32::from_be_bytes(bytes[8..12].try_into()?);
-    if ndim == 0 {
-        return Ok(Vec::new());
+    let mut pos = 12;
+    let mut dimensions = Vec::new();
+    let mut total = usize::from(ndim > 0);
+    for _ in 0..ndim {
+        let header = bytes.get(pos..pos + 8).ok_or("truncated Postgres binary array header")?;
+        pos += 8;
+        let lbound = i32::from_be_bytes(header[4..8].try_into()?);
+        if lbound != 1 {
+            return Err(format!("this array is numbered from {lbound}, which a Rust `Vec` has no place for: read it as text (`x::text`) to keep it").into());
+        }
+        dimensions.push(usize::try_from(i32::from_be_bytes(header[0..4].try_into()?))?);
+        total = total.checked_mul(dimensions[dimensions.len() - 1]).ok_or("a Postgres binary array of too many elements")?;
     }
-    if ndim != 1 {
-        return Err(format!("expected 1D Postgres array inside composite, got {ndim}D").into());
-    }
-    if bytes.len() < 20 {
-        return Err("truncated Postgres binary array header".into());
-    }
-    let total = usize::try_from(i32::from_be_bytes(bytes[12..16].try_into()?))?;
-    let lbound = i32::from_be_bytes(bytes[16..20].try_into()?);
-    if lbound != 1 {
-        return Err(format!("expected 1-based Postgres array inside composite, got lower bound {lbound}").into());
-    }
-    let mut pos = 20;
     let mut out = Vec::with_capacity(total.min((bytes.len() - pos) / 4));
     for _ in 0..total {
         let len = i32::from_be_bytes(bytes.get(pos..pos + 4).ok_or("truncated array element length")?.try_into()?);
@@ -660,7 +663,15 @@ fn decode_pg_array_elems<T: PgBinary>(bytes: &[u8]) -> Result<Vec<Option<T>>, Bo
             out.push(Some(T::decode_pg_binary(slice, elem_oid)?));
         }
     }
-    Ok(out)
+    Ok((dimensions, out))
+}
+
+fn decode_pg_array_elems<T: PgBinary>(bytes: &[u8]) -> Result<Vec<Option<T>>, BoxDynError> {
+    let (dimensions, elements) = decode_pg_array(bytes)?;
+    if dimensions.len() > 1 {
+        return Err(format!("this array has {} dimensions, and is typed with one: set `allow_nested_arrays: true` in .reylo.yaml to read it", dimensions.len()).into());
+    }
+    Ok(elements)
 }
 
 impl<T: PgBinary> PgBinary for PgBinaryArray<T> {

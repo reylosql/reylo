@@ -96,6 +96,8 @@ pub enum Shape {
     Leaf { ty: TokenStream2, leaf: Leaf, enumeration: Option<EnumRef> },
     Option(Box<Shape>),
     Vec(Box<Shape>),
+    /// An array of any number of dimensions, of what it holds at the innermost: a `Vec` of `reylo::Nested`.
+    Nested(Box<Shape>),
 }
 
 impl Shape {
@@ -123,6 +125,10 @@ impl Shape {
                 let t = s.ty();
                 quote!(::std::vec::Vec<#t>)
             }
+            Shape::Nested(s) => {
+                let t = s.ty();
+                quote!(::std::vec::Vec<::reylo::Nested<#t>>)
+            }
         }
     }
 
@@ -142,6 +148,7 @@ impl Shape {
                 let t = s.decode_ty();
                 quote!(::std::vec::Vec<#t>)
             }
+            Shape::Nested(_) => self.pg_binary(quote!(v)).0,
         }
     }
 
@@ -149,7 +156,7 @@ impl Shape {
     pub fn innermost(&self) -> (&TokenStream2, &Leaf) {
         match self {
             Shape::Leaf { ty, leaf, .. } => (ty, leaf),
-            Shape::Option(s) | Shape::Vec(s) => s.innermost(),
+            Shape::Option(s) | Shape::Vec(s) | Shape::Nested(s) => s.innermost(),
         }
     }
 
@@ -159,7 +166,17 @@ impl Shape {
         match self {
             Shape::Vec(element) => Some(element.decode_ty()),
             Shape::Option(s) => s.element_decode_ty(),
-            Shape::Leaf { .. } => None,
+            // Its decode type checks its element itself.
+            Shape::Leaf { .. } | Shape::Nested(_) => None,
+        }
+    }
+
+    /// Whether the value is, or may be, an array of any number of dimensions.
+    pub fn nests(&self) -> bool {
+        match self {
+            Shape::Leaf { .. } => false,
+            Shape::Option(s) | Shape::Vec(s) => s.nests(),
+            Shape::Nested(_) => true,
         }
     }
 
@@ -167,7 +184,7 @@ impl Shape {
     pub fn enumeration(&self) -> Option<&EnumRef> {
         match self {
             Shape::Leaf { enumeration, .. } => enumeration.as_ref(),
-            Shape::Option(s) | Shape::Vec(s) => s.enumeration(),
+            Shape::Option(s) | Shape::Vec(s) | Shape::Nested(s) => s.enumeration(),
         }
     }
 
@@ -176,7 +193,7 @@ impl Shape {
         match self {
             Shape::Leaf { leaf: Leaf::Via(codec), .. } => Some(*codec),
             Shape::Leaf { .. } => None,
-            Shape::Option(s) | Shape::Vec(s) => s.bound_via(),
+            Shape::Option(s) | Shape::Vec(s) | Shape::Nested(s) => s.bound_via(),
         }
     }
 
@@ -184,7 +201,7 @@ impl Shape {
     pub fn declared(&self) -> bool {
         match self {
             Shape::Leaf { leaf, .. } => matches!(leaf, Leaf::Declared(_)),
-            Shape::Option(s) | Shape::Vec(s) => s.declared(),
+            Shape::Option(s) | Shape::Vec(s) | Shape::Nested(s) => s.declared(),
         }
     }
 
@@ -193,6 +210,7 @@ impl Shape {
         match self {
             Shape::Leaf { leaf, .. } => matches!(leaf, Leaf::Plain | Leaf::Composite | Leaf::Json(_) | Leaf::Declared(_)),
             Shape::Option(s) | Shape::Vec(s) => s.decoded_as_is(),
+            Shape::Nested(_) => false,
         }
     }
 
@@ -216,6 +234,7 @@ impl Shape {
                 let inner = s.decode(quote!(v), column);
                 quote!({ let mut out = ::std::vec::Vec::new(); for v in #v { out.push(#inner); } out })
             }
+            Shape::Nested(_) => self.pg_binary(v).1,
         }
     }
 
@@ -238,6 +257,10 @@ impl Shape {
                 let inner = s.encode_leaves(quote!(v), f);
                 quote!((#v).iter().map(|v| #inner).collect::<::std::vec::Vec<_>>())
             }
+            Shape::Nested(s) => {
+                let inner = s.encode_leaves(quote!(v), f);
+                quote!(::reylo::__private::BindNested(::reylo::__private::nest_ref(#v, &mut |v| #inner)))
+            }
         }
     }
 
@@ -252,6 +275,10 @@ impl Shape {
             Shape::Vec(s) => {
                 let inner = s.map_leaves(quote!(v), f);
                 quote!(#v.into_iter().map(|v| #inner).collect::<::std::vec::Vec<_>>())
+            }
+            Shape::Nested(s) => {
+                let inner = s.map_leaves(quote!(v), f);
+                quote!(::reylo::__private::nest(#v, &mut |v| #inner))
             }
         }
     }
@@ -288,6 +315,20 @@ impl Shape {
                     (quote!(::reylo::__private::PgBinaryArray<#el_ty>), mapped)
                 }
             },
+            Shape::Nested(inner) => {
+                let (element, codec) = match inner.as_ref() {
+                    Shape::Option(element) => (element.as_ref(), quote!(PgOptNested)),
+                    element => (element, quote!(PgNested)),
+                };
+                let (ty, unwrapped) = element.pg_binary(quote!(e));
+                let mapped = match (inner.as_ref(), unwrapped.to_string() == "e") {
+                    (_, true) => quote!(#v.0),
+                    (Shape::Option(_), false) => quote!(::reylo::__private::nest(#v.0, &mut |e: ::core::option::Option<#ty>| e.map(|e| #unwrapped))),
+                    (_, false) => quote!(::reylo::__private::nest(#v.0, &mut |e: #ty| #unwrapped)),
+                };
+                let known = element.decode_ty();
+                (quote!(::reylo::__private::#codec<#ty, #known>), mapped)
+            }
             Shape::Option(inner) => {
                 let (inner_ty, inner_unwrap) = inner.pg_binary(quote!(o));
                 let mapped = if inner_unwrap.to_string() == "o" {
@@ -307,8 +348,23 @@ impl Shape {
             Shape::Leaf { .. } => Ok(written.clone()),
             Shape::Option(s) => s.leaf_of(&generic_arg(written, "Option", name, "may be null: write its type as `Option<…>`")?, name),
             Shape::Vec(s) => s.leaf_of(&generic_arg(written, "Vec", name, "is an array: write its type as `Vec<…>`")?, name),
+            Shape::Nested(s) => {
+                let hint = "is an array of any number of dimensions: write its type as `Vec<reylo::Nested<…>>`";
+                s.leaf_of(&generic_arg(&generic_arg(written, "Vec", name, hint)?, "Nested", name, hint)?, name)
+            }
         }
     }
+}
+
+/// Whether a JSON Schema admits an array, as `admitsArray` in `src/engine-type.ts` says it.
+fn admits_array(schema: &serde_json::Value) -> bool {
+    let serde_json::Value::Object(m) = schema else { return *schema != serde_json::Value::Bool(false) };
+    let any = |key: &str, of: fn(&serde_json::Value) -> bool| m.get(key).and_then(|list| list.as_array()).map(|list| list.iter().any(of));
+    any("anyOf", admits_array).or_else(|| any("enum", serde_json::Value::is_array)).unwrap_or_else(|| match m.get("type") {
+        Some(serde_json::Value::Array(kinds)) => kinds.iter().any(|kind| kind == "array"),
+        Some(kind) => kind == "array",
+        None => true,
+    })
 }
 
 /// Default encoding for a leaf value `v` (a reference to the field's value).
@@ -456,6 +512,10 @@ pub struct Types {
     jiff_durations: bool,
     /// The crates the project file asks for, for the error where one's feature is off.
     codecs: RustCodecs,
+    /// Whether a Postgres array is typed with any number of dimensions.
+    nested_arrays: bool,
+    /// Whether an array inside a JSON document is typed so too: one a statement reads, never one it is given.
+    nested_json: bool,
     /// Each domain the statement's types are named by, with its base type's name.
     domains: BTreeMap<String, String>,
     span: Span,
@@ -484,8 +544,9 @@ impl Types {
     }
 
     pub(crate) fn with_features(dialect: Dialect, features: Features, domains: BTreeMap<String, String>, span: Span, shared: bool) -> Types {
-        let Features { options, jiff, sqlx_durations, codecs } = features;
-        Types { dialect, options, jiff, jiff_durations: jiff && !sqlx_durations, codecs, domains, span, shared, items: Vec::new(), shared_enums: Vec::new(), enums: HashMap::new(), composites: HashMap::new(), codec_wrappers: HashMap::new(), named: Vec::new(), serialize: true, compares: true, vector_wire: false, halfvec_wire: false }
+        let Features { options, jiff, sqlx_durations, codecs, nested_arrays } = features;
+        let nested_arrays = nested_arrays && dialect == Dialect::Postgres;
+        Types { dialect, options, jiff, jiff_durations: jiff && !sqlx_durations, codecs, nested_arrays, nested_json: nested_arrays, domains, span, shared, items: Vec::new(), shared_enums: Vec::new(), enums: HashMap::new(), composites: HashMap::new(), codec_wrappers: HashMap::new(), named: Vec::new(), serialize: true, compares: true, vector_wire: false, halfvec_wire: false }
     }
 
     /// The items, each named: a name another item, `Row`, `Params`, `Query` or one of `taken` (the
@@ -534,12 +595,13 @@ impl Types {
     pub fn param(&mut self, t: &Type, nullable: bool, label: &str) -> syn::Result<(Shape, bool)> {
         // Whether the row derives `Serialize` turns on its columns alone.
         let (serialize, compares) = (self.serialize, self.compares);
+        let nested_json = std::mem::replace(&mut self.nested_json, false);
         let (shape, borrowed) = if self.is_string(t) {
             (Shape::Leaf { ty: quote!(&'a str), leaf: Leaf::Plain, enumeration: None }, true)
         } else {
             (self.param_value(t, label)?, false)
         };
-        (self.serialize, self.compares) = (serialize, compares);
+        (self.serialize, self.compares, self.nested_json) = (serialize, compares, nested_json);
         Ok((if nullable { Shape::Option(Box::new(shape)) } else { shape }, borrowed))
     }
 
@@ -619,13 +681,19 @@ impl Types {
         }
         if let Kind::Array(a) = &t.kind {
             if self.plain_array(t) {
+                // A level the statement builds over an array (`array_agg(tags)`) is another dimension of it.
+                let holds = self.based(&a.element.ty);
+                if self.nested_arrays && t.label.is_some() && holds.label == t.label && matches!(holds.kind, Kind::Array(_)) {
+                    return self.value(&holds, label, at);
+                }
                 let element = self.value(&a.element.ty, &label.element(), at)?;
                 // A standalone array parameter's elements are never NULL, as TypeScript's are not:
                 // a NULL element in `<> all(…)` or `not in (…)` matches no row. Inside a
                 // `::row`/`::rows` struct (`Use::StructField`), the member models a column value
                 // whose array may hold NULL elements.
                 let nullable = a.element.nullable && at != Use::Param;
-                return Ok(Shape::Vec(Box::new(if nullable { Shape::Option(Box::new(element)) } else { element })));
+                let element = Box::new(if nullable { Shape::Option(Box::new(element)) } else { element });
+                return Ok(if self.nests(t) { Shape::Nested(element) } else { Shape::Vec(element) });
             }
         }
         // Inside a `::row`/`::rows` struct, a JSON member is already serialized as JSON: its inner
@@ -696,6 +764,13 @@ impl Types {
             Kind::Union(_) => self.dialect == Dialect::Sqlite && self.is_string(base),
             _ => false,
         }
+    }
+
+    /// Whether a plain array has any number of dimensions. One of JSON has one, whatever the project says: a
+    /// document that is an array can't be told from another.
+    fn nests(&self, t: &Type) -> bool {
+        let Kind::Array(a) = &t.kind else { return false };
+        self.nested_arrays && t.label.is_some() && !matches!(self.based(&a.element.ty).kind, Kind::Json(_))
     }
 
     /// An array sqlx decodes as a `Vec` of its elements: one the statement builds, or a Postgres
@@ -1296,6 +1371,7 @@ impl Types {
             }
             #type_impls
             impl ::reylo::__private::PgBinary for #ident {
+                const FIELDS: ::core::option::Option<&'static ::reylo::__private::PgFields> = ::core::option::Option::Some(&Self::__REYLO_FIELDS);
                 #[allow(unused_mut, unused_variables)]
                 fn decode_pg_binary(bytes: &[u8], _oid: u32) -> ::core::result::Result<Self, ::reylo::sqlx::error::BoxDynError> {
                     let mut rec = ::reylo::__private::PgBinaryRecord::new(bytes, #field_count)?;
@@ -1746,7 +1822,8 @@ impl Types {
                 if self.dialect == Dialect::Postgres && matches!(elem.kind, Kind::Json(_)) {
                     return Some("::reylo::__private::pg_json_array_wire");
                 }
-                return self.field_wire(&a.element.ty);
+                let nested = self.nests(t).then_some("::reylo::__private::pg_nested_wire");
+                return self.field_wire(&a.element.ty).or(nested);
             }
         }
         if let Some(e) = t.list() {
@@ -1887,7 +1964,9 @@ impl Types {
                     None => None,
                 };
                 let element = element.unwrap_or_else(|| quote!(::reylo::serde_json::Value));
-                Some(quote!(::std::vec::Vec<#element>))
+                // The schema can't tell a Postgres array's items from a dimension of it.
+                let nests = self.nested_json && m.get("items").is_some_and(|items| *items != serde_json::Value::Bool(false) && !admits_array(items));
+                Some(if nests { quote!(::std::vec::Vec<::reylo::Nested<#element>>) } else { quote!(::std::vec::Vec<#element>) })
             }
             [SchemaMember::Kind("object", m)] => self.schema_object(m, label)?,
             // Any value, or one of several kinds.
@@ -2826,6 +2905,27 @@ mod tests {
         assert_eq!(addr.encode(quote!(&self.addr)).to_string().replace(' ', ""), "::core::clone::Clone::clone(&self.addr)");
         // A cidr column is read as it is.
         assert!(!types.column(&cidr, false, "net").unwrap().declared());
+    }
+
+    #[test]
+    fn a_postgres_array_nests_where_the_project_says() {
+        use reylo_engine_core::types::Slot;
+        let list = |of: Type, name: &str| Type::array(Slot::nullable(of)).named(name);
+        let ints = || list(Type::integer(32).named("int4"), "_int4");
+        let on = Features { nested_arrays: true, ..Options::default().into() };
+        let shown = |t: &Type| column_with(Dialect::Postgres, on, t).unwrap().0.replace("::std::vec::", "").replace("::core::option::", "").replace("::reylo::", "");
+        assert_eq!(shown(&ints()), "Vec<Nested<Option<i32>>>");
+        // A dimension the statement adds bears the array's own name, and a domain over an array another's.
+        assert_eq!(shown(&list(ints(), "_int4")), "Vec<Nested<Option<i32>>>");
+        assert_eq!(shown(&list(ints(), "public._ints")), "Vec<Nested<Option<Vec<Nested<Option<i32>>>>>>");
+        assert_eq!(shown(&list(Type::json().named("jsonb"), "_jsonb")), "Vec<Option<serde_json::Value>>");
+        // One inside a document it reads, whose schema says a list alone, and never in one it is given.
+        let schema = serde_json::json!({ "type": "array", "items": { "type": "integer" } });
+        let document = Type { kind: Kind::Json(JsonType { content: None, schema: Some(schema) }), label: Some("jsonb".into()), comment: None, title: None, ext: None };
+        assert_eq!(shown(&document), "sqlx::types::Json<Vec<Nested<i64>>>");
+        let mut types = Types::with_features(Dialect::Postgres, on, BTreeMap::new(), Span::call_site(), false);
+        let mut param = |t: &Type| types.param(t, false, "p").unwrap().0.ty().to_string().replace(' ', "").replace("::std::vec::", "").replace("::reylo::", "");
+        assert_eq!([param(&ints()), param(&document)], ["Vec<Nested<i32>>", "sqlx::types::Json<Vec<i64>>"]);
     }
 
     /// Each type picked by its name, behind a domain, as a column, a parameter and an array's
