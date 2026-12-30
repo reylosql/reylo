@@ -361,8 +361,9 @@ Some codecs need extra setup:
 - **Decimals.** Install the library beside the `.sql` file, and use its package name. For big.js, also install `@types/big.js`. In decimal.js, arithmetic rounds to 20 significant digits unless you raise its `precision`.
 - **Temporal.** Needs a runtime with a global `Temporal`, and TypeScript's `esnext` lib.
 - **Vectors.** Typed as `Float32Array`, or `Float16Array` for a `halfvec`. A `halfvec` needs a runtime with a global `Float16Array`, and TypeScript's `es2025` lib.
-- **Geometries.** Install `@types/geojson`. The SRID is in `srid`. If a parameter has no `srid`, it takes the SRID of the table column it's written to or compared with.
+- **Geometries.** Install `@types/geojson`. The SRID is in `srid`. If a parameter has no `srid`, it takes the SRID of the table column it's written to or compared with. In `::rows(…)`, set it on each value.
 - **Network addresses.** Install ip-address. Typed as its `Address4` or `Address6`.
+- **Base64.** A [filter](/docs/typescript/dynamic-queries#filters) binds it as plain text. Decode it there: `decode(${hash}, 'base64')` on Postgres, `from_base64(${hash})` on MySQL.
 
 Typed arrays and addresses turn into objects in JSON. To send one, spread the array, or use the address's `.address`.
 
