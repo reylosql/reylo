@@ -83,7 +83,7 @@ func TestSuite(t *testing.T) {
 			}
 			s := reyloSchemaOf(string(g.Schema), patterns, formats)()
 			for _, c := range g.Tests {
-				_, err := s.checked(string(c.Data))
+				_, err := s.checked(string(c.Data), false)
 				if (err == nil) != c.Valid {
 					t.Errorf("%s: %s: %s: got %v, valid is %t", filepath.Base(f), g.Description, c.Description, err, c.Valid)
 					continue

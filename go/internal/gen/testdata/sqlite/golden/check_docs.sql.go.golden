@@ -44,8 +44,8 @@ type CheckDocsDoc struct {
 func (r CheckDocsDoc) reyloMembers() []reyloMember {
 	return []reyloMember{
 		{name: "id", value: r.ID},
-		{name: "doc", value: reyloHeldMember(checkDocsDocsDocSchema, r.Doc)},
-		{name: "note", value: reyloHeldMember(checkDocsDocsNoteSchema, r.Note), null: true},
+		{name: "doc", value: reyloHeldMember(checkDocsDocsDocSchema, true, r.Doc)},
+		{name: "note", value: reyloHeldMember(checkDocsDocsNoteSchema, true, r.Note), null: true},
 	}
 }
 

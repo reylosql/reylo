@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"fmt"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -50,6 +51,14 @@ func checks(t *testing.T, ctx context.Context, db *sql.DB) {
 			t.Errorf("%+v ran with %v, want %s", docs, err, want)
 		}
 	}
+	// A nil list or map is an empty one, and a parameter left out has its schema's default.
+	r, err := sqlitedb.CheckListsQuery{}.Run(ctx, db)
+	if err != nil || !sameJSON(asText(r.Lists), `{"tags":[],"meta":{}}`) || asText(r.Mode) != `"all"` {
+		t.Errorf("read %s %s %v", r.Lists, r.Mode, err)
+	}
+	if r, err := (sqlitedb.CheckListsQuery{Mode: ptr("one"), Lists: sqlitedb.CheckListsLists{Tags: []string{"a"}}}).Run(ctx, db); err != nil || !sameJSON(asText(r.Lists), `{"tags":["a"],"meta":{}}`) || asText(r.Mode) != `"one"` {
+		t.Errorf("read %s %s %v", r.Lists, r.Mode, err)
+	}
 	long := sqlitedb.CheckDocsDoc{ID: 1, Doc: sqlitedb.CheckDocsDoc2{Tag: "a"}, Note: ptr("long")}
 	if _, err := (sqlitedb.CheckDocsQuery{Docs: []sqlitedb.CheckDocsDoc{long}}).Run(ctx, db); err == nil || !strings.Contains(err.Error(), "row 1: member note: ") {
 		t.Errorf("a long note ran with %v", err)
@@ -61,10 +70,5 @@ func sameJSON(a, b string) bool {
 	if json.Unmarshal([]byte(a), &x) != nil || json.Unmarshal([]byte(b), &y) != nil || len(x) != len(y) {
 		return false
 	}
-	for k := range x {
-		if x[k] != y[k] {
-			return false
-		}
-	}
-	return true
+	return reflect.DeepEqual(x, y)
 }

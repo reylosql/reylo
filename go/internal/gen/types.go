@@ -242,8 +242,8 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 	case "boolean":
 		return "bool", nil
 	case "integer":
-		if t.Label == "tinyint(1)" && !at.inJSON && m.pkg.dialect == "mysql" {
-			// What MySQL calls a BOOLEAN. The driver refuses a number that is neither 1 nor 0.
+		if t.Label == "tinyint(1)" && !t.Unsigned && !at.inJSON && m.pkg.dialect == "mysql" {
+			// What MySQL calls a BOOLEAN, which is signed. The driver refuses a number that is neither 1 nor 0.
 			return "bool", nil
 		}
 		bits := t.Bits

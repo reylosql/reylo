@@ -38,7 +38,7 @@ type InsertEventsEvent struct {
 
 func (r InsertEventsEvent) reyloMembers() []reyloMember {
 	return []reyloMember{
-		{name: "payload", value: reyloHeldMember(insertEventsEventsPayloadSchema, r.Payload)},
+		{name: "payload", value: reyloHeldMember(insertEventsEventsPayloadSchema, true, r.Payload)},
 	}
 }
 

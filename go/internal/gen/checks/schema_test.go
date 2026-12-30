@@ -1,6 +1,7 @@
 package checks
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 
@@ -13,7 +14,7 @@ func checked(t *testing.T, schema, value string) (string, error) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return reyloSchemaOf(schema, patterns, formats)().checked(value)
+	return reyloSchemaOf(schema, patterns, formats)().checked(value, false)
 }
 
 // TestDefaults fills in what a document leaves out, as TypeScript's run time does, and keeps the rest as written.
@@ -38,8 +39,48 @@ func TestDefaults(t *testing.T) {
 	// One schema serves many calls, and none leaves its values in it.
 	s := reyloSchemaOf(`{"properties": {"a": {"default": {"n": []}, "properties": {"b": {"default": 1}}}}}`, nil, nil)()
 	for range 2 {
-		if got, err := s.checked(`{}`); err != nil || got != `{"a":{"n":[],"b":1}}` {
+		if got, err := s.checked(`{}`, false); err != nil || got != `{"a":{"n":[],"b":1}}` {
 			t.Errorf("%s %v", got, err)
+		}
+	}
+}
+
+// TestNil gives a nil list or map of a Go type, which encoding/json writes as null, as an empty one, where the schema
+// takes no null. Raw JSON's own null is one.
+func TestNil(t *testing.T) {
+	const schema = `{"properties": {"tags": {"type": "array"}, "meta": {"type": "object", "properties": {"a": {"default": 1}}}, "or": {"type": ["array", "null"]}}}`
+	s := reyloSchemaOf(schema, nil, nil)()
+	if got, err := s.checked(`{"tags":null,"meta":null,"or":null}`, true); err != nil || got != `{"tags":[],"meta":{"a":1},"or":null}` {
+		t.Errorf("%s %v", got, err)
+	}
+	if _, err := s.checked(`{"tags":null}`, false); err == nil || err.Error() != "/tags must be array, and is null" {
+		t.Error(err)
+	}
+}
+
+// TestNumbers compares numbers by their exact values, whatever their exponents, in no more room than their text.
+func TestNumbers(t *testing.T) {
+	long := strings.Repeat("7", 200000)
+	for _, c := range []struct {
+		a, b string
+		want int
+	}{
+		{"1", "1.0", 0}, {"-0", "0e9", 0}, {"100", "1e2", 0}, {"1e-2", "0.0100", 0}, {"12", "123", -1}, {"-12", "-123", 1}, {"0.12", "0.123", -1}, {"9", "10", -1},
+		{"1e1000000000", "2e999999999", 1}, {"-1e99999999999999999999", "-5", -1}, {"1e-99999999999999999999", "0", 1}, {long, long + "e1", -1}, {"0.00001e5", "1", 0},
+	} {
+		if got := reyloCompare(json.Number(c.a), json.Number(c.b)); got != c.want {
+			t.Errorf("%.20s and %.20s: %d, not %d", c.a, c.b, got, c.want)
+		}
+	}
+	for _, c := range []struct {
+		n, by string
+		want  bool
+	}{
+		{"0.3", "0.1", true}, {"0.35", "0.1", false}, {"1e1000000000", "0.3", false}, {"3e1000000000", "0.3", true}, {"0", "7", true}, {"-14", "7", true}, {"1", "3", false}, {"5", "0", false},
+		{"1e-3", "5e-4", true}, {"12", "1e1", false}, {"1.5", "1e-1000000000", true}, {"1e-1000000000", "1", false}, {long, "7", true}, {long, "13", false}, {"64", "128", false}, {"6.4e2", "128", true},
+	} {
+		if got := reyloDecimalOf(json.Number(c.n)).multipleOf(reyloDecimalOf(json.Number(c.by))); got != c.want {
+			t.Errorf("%.20s is a multiple of %s: %t", c.n, c.by, got)
 		}
 	}
 }
@@ -59,7 +100,15 @@ func TestErrors(t *testing.T) {
 		{`{"format": "uuid"}`, `"x"`, "must be a uuid"},
 		{`{"uniqueItems": true}`, `[1, 2, 1.0]`, "must have no two equal items, and items 1 and 3 are"},
 		{`{"anyOf": [{"type": "string"}, {"type": "null"}]}`, `1`, "must be one of the 2 its anyOf allows"},
-		{`{"multipleOf": 0.1}`, `1e1000000000`, "has too many digits to check"},
+		{`{"multipleOf": 0.3}`, `1e1000000000`, "must be a multiple of 0.3"},
+		{`{"maximum": 1e400}`, `1e99999999999999999999`, "must be at most 1e400"},
+		{`{"enum": [1e2, 0.5, -1e-9, 1e30]}`, `1`, "must be 100 or 0.5 or -0.1e-8 or 0.1e31"},
+		{`{"maxLength": 1e30, "minLength": 1.0}`, `""`, "must be at least 1 characters long"},
+		{`{}`, `{"a": 1} {"b": 2}`, "isn't JSON"},
+		{`{}`, ` `, "is empty, where JSON was expected"},
+		{`{}`, "\"\xff\"", "is text that isn't valid UTF-8"},
+		{`{}`, strings.Repeat("[", 20000) + strings.Repeat("]", 20000), "isn't JSON"},
+		{`{"properties": {"a": {"default": 1}}}`, `{"b": "x\ud800\u0041"}`, "half of a surrogate pair can't be written again beside a default: give the document its defaults"},
 	} {
 		if _, err := checked(t, c.schema, c.value); err == nil || err.Error() != c.want || strings.Contains(err.Error(), "secret") {
 			t.Errorf("%s of %s: %v, want %s", c.value, c.schema, err, c.want)

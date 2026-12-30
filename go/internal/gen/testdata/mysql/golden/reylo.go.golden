@@ -4,6 +4,7 @@ package db
 
 import (
 	"bytes"
+	"cmp"
 	"context"
 	"database/sql"
 	"database/sql/driver"
@@ -13,6 +14,7 @@ import (
 	"fmt"
 	"iter"
 	"maps"
+	"math"
 	"math/big"
 	"reflect"
 	"regexp"
@@ -166,6 +168,7 @@ type reyloSchema struct {
 	root     any
 	patterns map[string]*regexp.Regexp // each pattern as Go reads it
 	formats  map[string]func(string) bool
+	typed    bool // whether the value is one of Go's types, whose nil list or map is an empty one, and no text
 }
 
 // reyloSchemaOf reads a schema once, the first time its statement runs.
@@ -181,8 +184,9 @@ func reyloSchemaOf(text string, patterns map[string]string, formats map[string]f
 }
 
 // checked is a document's text with the defaults its schema gives the keys it leaves out, or why the schema
-// doesn't take it.
-func (s *reyloSchema) checked(text string) (string, error) {
+// doesn't take it. typed says whether it was written from one of Go's types.
+func (s *reyloSchema) checked(text string, typed bool) (string, error) {
+	s = &reyloSchema{s.root, s.patterns, s.formats, typed}
 	tree, err := reyloTreeOf(text)
 	if err != nil {
 		return "", err
@@ -195,9 +199,53 @@ func (s *reyloSchema) checked(text string) (string, error) {
 	if !filled {
 		return text, nil
 	}
+	if reyloHalf(text) {
+		return "", errors.New("half of a surrogate pair can't be written again beside a default: give the document its defaults")
+	}
 	var b strings.Builder
 	reyloWriteTree(&b, tree)
 	return b.String(), nil
+}
+
+// given is the text of the default a schema gives the whole value, and whether it gives one.
+func (s *reyloSchema) given() (string, bool) {
+	of, _ := s.root.(*reyloKeys)
+	if of == nil {
+		return "", false
+	}
+	v, ok := of.at["default"]
+	var b strings.Builder
+	reyloWriteTree(&b, v)
+	return b.String(), ok
+}
+
+// reyloHalf says whether JSON's text writes one half of a surrogate pair alone, as \ud800, which is no character.
+func reyloHalf(text string) bool {
+	unit := func(at int) (uint64, bool) {
+		if at+6 > len(text) || text[at] != '\\' || text[at+1] != 'u' {
+			return 0, false
+		}
+		v, err := strconv.ParseUint(text[at+2:at+6], 16, 16)
+		return v, err == nil
+	}
+	for i := 0; i < len(text); i++ {
+		if text[i] != '\\' {
+			continue
+		}
+		first, ok := unit(i)
+		if !ok {
+			i++
+			continue
+		}
+		if i += 5; first < 0xd800 || first > 0xdfff {
+			continue
+		}
+		if second, ok := unit(i + 1); first > 0xdbff || !ok || second < 0xdc00 || second > 0xdfff {
+			return true
+		}
+		i += 6
+	}
+	return false
 }
 
 // reyloKeys is an object inside a document, its keys in the order they are written.
@@ -215,6 +263,15 @@ func (o *reyloKeys) put(name string, v any) {
 
 // reyloTreeOf reads a document: nil, a bool, a json.Number, a string, an []any or a *reyloKeys.
 func reyloTreeOf(text string) (any, error) {
+	switch {
+	case strings.TrimSpace(text) == "":
+		return nil, errors.New("is empty, where JSON was expected")
+	case !utf8.ValidString(text):
+		return nil, errors.New("is text that isn't valid UTF-8")
+	case !json.Valid([]byte(text)):
+		// More than 10,000 levels too, which encoding/json reads none of.
+		return nil, errors.New("isn't JSON")
+	}
 	d := json.NewDecoder(strings.NewReader(text))
 	d.UseNumber()
 	return reyloReadTree(d)
@@ -286,11 +343,19 @@ func reyloWriteTree(b *strings.Builder, v any) {
 
 // fill gives each key the schema names and an object leaves out its default, and each item prefixItems names
 // past an array's end. What anyOf, oneOf, not, contains and propertyNames say isn't known until they are checked,
-// and fills nothing.
+// and fills nothing. A null where the schema takes a list or an object alone is Go's nil one, which is empty.
 func (s *reyloSchema) fill(schema, v any, filled *bool) any {
 	of, ok := schema.(*reyloKeys)
 	if !ok {
 		return v
+	}
+	if s.typed && v == nil {
+		switch of.at["type"] {
+		case "array":
+			v, *filled = []any{}, true
+		case "object":
+			v, *filled = &reyloKeys{at: map[string]any{}}, true
+		}
 	}
 	switch value := v.(type) {
 	case *reyloKeys:
@@ -347,7 +412,7 @@ func (s *reyloSchema) fill(schema, v any, filled *bool) any {
 	}
 	if when, ok := of.at["if"]; ok {
 		branch := "then"
-		if _, err := s.check(when, v, "", false); err != nil {
+		if _, err := s.check(when, v, reyloQuiet, false); err != nil {
 			branch = "else"
 		}
 		v = s.fill(of.at[branch], v, filled)
@@ -375,10 +440,29 @@ func (s *reyloSchema) schemasOf(of *reyloKeys, name string) (schemas []any) {
 	return schemas
 }
 
+// reyloQuiet is the path of a check whose reason nobody reads, as each of an anyOf's is, and errReyloQuiet its error.
+const reyloQuiet = "\x00"
+
+var errReyloQuiet = errors.New("a value the schema doesn't take")
+
+// reyloPointer writes a key as a JSON pointer has it.
+var reyloPointer = strings.NewReplacer("~", "~0", "/", "~1")
+
+// reyloIn is the path of a key or an item at path.
+func reyloIn(path, name string) string {
+	if path == reyloQuiet {
+		return path
+	}
+	return path + "/" + reyloPointer.Replace(name)
+}
+
 // check is why a schema doesn't take a value, with its place in the document, or nil and the keys of the value the
 // schema evaluated, gathered where an unevaluatedProperties around it reads them.
 func (s *reyloSchema) check(schema, v any, path string, gather bool) (map[string]bool, error) {
 	fail := func(format string, args ...any) (map[string]bool, error) {
+		if path == reyloQuiet {
+			return nil, errReyloQuiet
+		}
 		if path != "" {
 			format = strings.ReplaceAll(path, "%", "%%") + " " + format
 		}
@@ -397,6 +481,9 @@ func (s *reyloSchema) check(schema, v any, path string, gather bool) (map[string
 			list = []any{types}
 		}
 		if !slices.ContainsFunc(list, func(t any) bool { return reyloIsA(t.(string), v) }) {
+			if path == reyloQuiet {
+				return nil, errReyloQuiet
+			}
 			names := make([]string, len(list))
 			for i, t := range list {
 				names[i] = t.(string)
@@ -405,6 +492,9 @@ func (s *reyloSchema) check(schema, v any, path string, gather bool) (map[string
 		}
 	}
 	if values, ok := of.at["enum"].([]any); ok && !slices.ContainsFunc(values, func(e any) bool { return reyloSame(e, v) }) {
+		if path == reyloQuiet {
+			return nil, errReyloQuiet
+		}
 		texts := make([]string, len(values))
 		for i, e := range values {
 			texts[i] = reyloCanonical(e)
@@ -414,16 +504,24 @@ func (s *reyloSchema) check(schema, v any, path string, gather bool) (map[string
 	if value, ok := of.at["const"]; ok && !reyloSame(value, v) {
 		return fail("must be %s", reyloCanonical(value))
 	}
-	number := func(key string) *big.Rat { n, _ := of.at[key].(json.Number); return reyloRat(n) }
 	count := func(key string) (int, bool) {
-		r := number(key)
-		if r == nil || !r.IsInt() || !r.Num().IsInt64() {
+		n, ok := of.at[key].(json.Number)
+		if !ok {
 			return 0, false
 		}
-		return int(r.Num().Int64()), true
+		most, err := strconv.Atoi(string(n))
+		if d := reyloDecimalOf(n); err != nil && d.point < 19 {
+			most, _ = strconv.Atoi(d.digits + strings.Repeat("0", max(0, d.point-len(d.digits))))
+		} else if err != nil {
+			most = math.MaxInt
+		}
+		return most, true
 	}
-	evaluated := map[string]bool{}
 	gather = gather || of.at["unevaluatedProperties"] == false
+	var evaluated map[string]bool
+	if gather {
+		evaluated = map[string]bool{}
+	}
 	add := func(more map[string]bool) {
 		if gather {
 			maps.Copy(evaluated, more)
@@ -431,24 +529,20 @@ func (s *reyloSchema) check(schema, v any, path string, gather bool) (map[string
 	}
 	switch value := v.(type) {
 	case json.Number:
-		n := reyloRat(value)
-		if n == nil {
-			return fail("has too many digits to check")
+		if by, ok := of.at["multipleOf"].(json.Number); ok && !reyloDecimalOf(value).multipleOf(reyloDecimalOf(by)) {
+			return fail("must be a multiple of %s", by)
 		}
-		if by := number("multipleOf"); by != nil && (by.Sign() == 0 || !new(big.Rat).Quo(n, by).IsInt()) {
-			return fail("must be a multiple of %s", of.at["multipleOf"])
+		if most, ok := of.at["maximum"].(json.Number); ok && reyloCompare(value, most) > 0 {
+			return fail("must be at most %s", most)
 		}
-		if most := number("maximum"); most != nil && n.Cmp(most) > 0 {
-			return fail("must be at most %s", of.at["maximum"])
+		if most, ok := of.at["exclusiveMaximum"].(json.Number); ok && reyloCompare(value, most) >= 0 {
+			return fail("must be less than %s", most)
 		}
-		if most := number("exclusiveMaximum"); most != nil && n.Cmp(most) >= 0 {
-			return fail("must be less than %s", of.at["exclusiveMaximum"])
+		if least, ok := of.at["minimum"].(json.Number); ok && reyloCompare(value, least) < 0 {
+			return fail("must be at least %s", least)
 		}
-		if least := number("minimum"); least != nil && n.Cmp(least) < 0 {
-			return fail("must be at least %s", of.at["minimum"])
-		}
-		if least := number("exclusiveMinimum"); least != nil && n.Cmp(least) <= 0 {
-			return fail("must be more than %s", of.at["exclusiveMinimum"])
+		if least, ok := of.at["exclusiveMinimum"].(json.Number); ok && reyloCompare(value, least) <= 0 {
+			return fail("must be more than %s", least)
 		}
 	case string:
 		if most, ok := count("maxLength"); ok && utf8.RuneCountInString(value) > most {
@@ -488,14 +582,14 @@ func (s *reyloSchema) check(schema, v any, path string, gather bool) (map[string
 			if i < len(prefix) {
 				sub = prefix[i]
 			}
-			if _, err := s.check(sub, item, path+"/"+strconv.Itoa(i), false); err != nil {
+			if _, err := s.check(sub, item, reyloIn(path, strconv.Itoa(i)), false); err != nil {
 				return nil, err
 			}
 		}
 		if sub, ok := of.at["contains"]; ok {
 			matched := 0
 			for _, item := range value {
-				if _, err := s.check(sub, item, "", false); err == nil {
+				if _, err := s.check(sub, item, reyloQuiet, false); err == nil {
 					matched++
 				}
 			}
@@ -536,15 +630,17 @@ func (s *reyloSchema) check(schema, v any, path string, gather bool) (map[string
 			}
 		}
 		for _, name := range value.names {
-			at := path + "/" + strings.NewReplacer("~", "~0", "/", "~1").Replace(name)
+			at := reyloIn(path, name)
 			for _, sub := range s.schemasOf(of, name) {
 				if _, err := s.check(sub, value.at[name], at, false); err != nil {
-					if sub == false {
+					if sub == false && at != reyloQuiet {
 						return nil, fmt.Errorf("%s is a key the schema doesn't allow", at)
 					}
 					return nil, err
 				}
-				add(map[string]bool{name: true})
+				if gather {
+					evaluated[name] = true
+				}
 			}
 			if sub, ok := of.at["propertyNames"]; ok {
 				if _, err := s.check(sub, name, "", false); err != nil {
@@ -578,10 +674,13 @@ func (s *reyloSchema) check(schema, v any, path string, gather bool) (map[string
 		if !ok {
 			continue
 		}
-		matched := 0
+		matched, at := 0, path
+		if len(subs) > 1 {
+			at = reyloQuiet
+		}
 		var why error
 		for _, sub := range subs {
-			more, err := s.check(sub, v, path, gather)
+			more, err := s.check(sub, v, at, gather)
 			if err != nil {
 				why = err
 				continue
@@ -600,12 +699,12 @@ func (s *reyloSchema) check(schema, v any, path string, gather bool) (map[string
 		}
 	}
 	if sub, ok := of.at["not"]; ok {
-		if _, err := s.check(sub, v, path, false); err == nil {
+		if _, err := s.check(sub, v, reyloQuiet, false); err == nil {
 			return fail("must be none its not schema takes")
 		}
 	}
 	if when, ok := of.at["if"]; ok {
-		more, err := s.check(when, v, path, gather)
+		more, err := s.check(when, v, reyloQuiet, gather)
 		branch := "then"
 		if err != nil {
 			branch = "else"
@@ -619,7 +718,10 @@ func (s *reyloSchema) check(schema, v any, path string, gather bool) (map[string
 	if value, ok := v.(*reyloKeys); ok && gather {
 		for _, name := range value.names {
 			if of.at["unevaluatedProperties"] == false && !evaluated[name] {
-				return nil, fmt.Errorf("%s/%s is a key the schema doesn't allow", path, strings.NewReplacer("~", "~0", "/", "~1").Replace(name))
+				if path == reyloQuiet {
+					return nil, errReyloQuiet
+				}
+				return nil, fmt.Errorf("%s is a key the schema doesn't allow", reyloIn(path, name))
 			}
 			if of.at["unevaluatedProperties"] == true {
 				evaluated[name] = true
@@ -643,39 +745,129 @@ func reyloIsA(typ string, v any) bool {
 		return typ == "object"
 	case json.Number:
 		if typ == "integer" {
-			n := reyloRat(v)
-			return n != nil && n.IsInt()
+			d := reyloDecimalOf(v)
+			return len(d.digits) <= d.point
 		}
 		return typ == "number"
 	}
 	return false
 }
 
-// reyloRat is a number's exact value, or nil for none, and for one whose exponent would take the memory of a
-// million digits.
-func reyloRat(n json.Number) *big.Rat {
-	if n == "" {
-		return nil
-	}
-	if at := strings.IndexAny(string(n), "eE"); at >= 0 {
-		if exponent, err := strconv.Atoi(string(n[at+1:])); err != nil || exponent > 9999 || exponent < -9999 {
-			return nil
+// reyloDecimal is a number's exact value: its digits, with no zero before or after them, and how many of them, or
+// of zeros after them, come before the point. A number of a huge exponent takes no more room than its text.
+type reyloDecimal struct {
+	negative bool
+	digits   string
+	point    int
+}
+
+func reyloDecimalOf(n json.Number) reyloDecimal {
+	text, negative := strings.CutPrefix(string(n), "-")
+	number, exponent := text, 0
+	if at := strings.IndexAny(text, "eE"); at >= 0 {
+		const past = 1 << 30 // any other number's
+		var err error
+		if exponent, err = strconv.Atoi(text[at+1:]); err != nil || exponent > past || exponent < -past {
+			if exponent = past; text[at+1] == '-' {
+				exponent = -past
+			}
 		}
+		number = text[:at]
 	}
-	r, _ := new(big.Rat).SetString(string(n))
-	return r
+	whole, fraction, _ := strings.Cut(number, ".")
+	digits := whole + fraction
+	significant := strings.TrimLeft(digits, "0")
+	d := reyloDecimal{negative, strings.TrimRight(significant, "0"), len(whole) - (len(digits) - len(significant)) + exponent}
+	if d.digits == "" {
+		return reyloDecimal{}
+	}
+	return d
+}
+
+// reyloCompare is less than, equal to or more than 0, as a is of b.
+func reyloCompare(a, b json.Number) int {
+	x, y := reyloDecimalOf(a), reyloDecimalOf(b)
+	sign := func(d reyloDecimal) int {
+		switch {
+		case d.digits == "":
+			return 0
+		case d.negative:
+			return -1
+		}
+		return 1
+	}
+	if by := cmp.Compare(sign(x), sign(y)); by != 0 || sign(x) == 0 {
+		return by
+	}
+	return sign(x) * cmp.Or(cmp.Compare(x.point, y.point), strings.Compare(x.digits, y.digits))
+}
+
+// multipleOf says whether d is by times an integer.
+func (d reyloDecimal) multipleOf(by reyloDecimal) bool {
+	if d.digits == "" || by.digits == "" {
+		return d.digits == "" && by.digits != ""
+	}
+	// As integers, of which d is 10^zeros times as many as by. d's has no zero at its end, so it's no multiple of 10.
+	zeros := (d.point - len(d.digits)) - (by.point - len(by.digits))
+	if zeros < 0 {
+		return false
+	}
+	m, _ := new(big.Int).SetString(by.digits, 10)
+	left := new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(zeros)), m)
+	n := new(big.Int)
+	if len(by.digits) < 19 {
+		// A digit at a time, since a number may have millions.
+		rest := uint64(0)
+		for _, digit := range []byte(d.digits) {
+			rest = (rest*10 + uint64(digit-'0')) % m.Uint64()
+		}
+		n.SetUint64(rest)
+	} else {
+		n.SetString(d.digits, 10)
+	}
+	return left.Mul(left, n).Rem(left, m).Sign() == 0
 }
 
 // reyloSame says whether two values are equal as JSON's are: 1 and 1.0, and objects whatever their keys' order.
-func reyloSame(a, b any) bool { return reyloCanonical(a) == reyloCanonical(b) }
+func reyloSame(a, b any) bool {
+	switch a := a.(type) {
+	case json.Number:
+		b, ok := b.(json.Number)
+		return ok && (a == b || reyloDecimalOf(a) == reyloDecimalOf(b))
+	case []any:
+		b, ok := b.([]any)
+		return ok && slices.EqualFunc(a, b, reyloSame)
+	case *reyloKeys:
+		b, ok := b.(*reyloKeys)
+		return ok && maps.EqualFunc(a.at, b.at, reyloSame)
+	}
+	switch b.(type) {
+	case []any, *reyloKeys:
+		return false
+	}
+	return a == b
+}
 
+// reyloCanonical is a value's text, the same for two that are equal.
 func reyloCanonical(v any) string {
 	switch v := v.(type) {
 	case json.Number:
-		if n := reyloRat(v); n != nil {
-			return n.RatString()
+		d := reyloDecimalOf(v)
+		sign := ""
+		if d.negative {
+			sign = "-"
 		}
-		return string(v)
+		switch {
+		case d.digits == "":
+			return "0"
+		case d.point >= len(d.digits) && d.point <= 21:
+			return sign + d.digits + strings.Repeat("0", d.point-len(d.digits))
+		case d.point > 0 && d.point < len(d.digits):
+			return sign + d.digits[:d.point] + "." + d.digits[d.point:]
+		case d.point <= 0 && d.point > -6:
+			return sign + "0." + strings.Repeat("0", -d.point) + d.digits
+		}
+		return fmt.Sprintf("%s0.%se%d", sign, d.digits, d.point)
 	case []any:
 		texts := make([]string, len(v))
 		for i, item := range v {
@@ -847,8 +1039,19 @@ func (d *reyloDocument) value(v any) error {
 	return reyloReplaced(d.Bytes()[start:], v)
 }
 
+// reyloGiven is a JSON parameter's text, or the default its cast's schema gives it where it's nil.
+func reyloGiven(schema func() *reyloSchema, arg any) any {
+	if arg == nil {
+		if text, ok := schema().given(); ok {
+			return text
+		}
+	}
+	return arg
+}
+
 // reyloHeld is a JSON parameter's text once its cast's schema takes it, or why it doesn't. A null stays one.
-func reyloHeld(schema func() *reyloSchema, arg any) any {
+// typed says whether it was written from one of Go's types.
+func reyloHeld(schema func() *reyloSchema, typed bool, arg any) any {
 	text, ok := arg.(string)
 	if raw, is := arg.(json.RawMessage); is {
 		text, ok = string(raw), true
@@ -856,7 +1059,7 @@ func reyloHeld(schema func() *reyloSchema, arg any) any {
 	if !ok {
 		return arg
 	}
-	text, err := schema().checked(text)
+	text, err := schema().checked(text, typed)
 	if err != nil {
 		return reyloUnwritten{err}
 	}
@@ -864,7 +1067,7 @@ func reyloHeld(schema func() *reyloSchema, arg any) any {
 }
 
 // reyloHeldMember is a row's JSON member once its cast's schema takes it, or why it doesn't.
-func reyloHeldMember(schema func() *reyloSchema, v any) any {
+func reyloHeldMember(schema func() *reyloSchema, typed bool, v any) any {
 	if _, unwritten := v.(reyloUnwritten); unwritten || reyloIsNil(v) {
 		return v
 	}
@@ -873,7 +1076,7 @@ func reyloHeldMember(schema func() *reyloSchema, v any) any {
 	if !ok {
 		return arg
 	}
-	text, err := schema().checked(text)
+	text, err := schema().checked(text, typed)
 	if err != nil {
 		return reyloUnwritten{err}
 	}
@@ -911,6 +1114,15 @@ func reyloJSONArg(v any) any {
 		return reyloUnwritten{err}
 	}
 	return string(b)
+}
+
+// reyloJSONOrNull binds a value as its JSON text, or SQL NULL for a nil pointer, slice or map: an
+// untyped nil, which every driver binds as NULL.
+func reyloJSONOrNull(v any) any {
+	if reyloIsNil(v) {
+		return nil
+	}
+	return reyloJSONArg(v)
 }
 
 // reyloLabel is an ENUM's label. MySQL reads a number that is no label as the label at its place, so one the

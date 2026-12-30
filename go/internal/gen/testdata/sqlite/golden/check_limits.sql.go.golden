@@ -31,7 +31,7 @@ type CheckLimitsLimits struct {
 
 // Run runs the statement and returns its one row.
 func (q CheckLimitsQuery) Run(ctx context.Context, db DBTX) (CheckLimitsRow, error) {
-	rows, err := db.QueryContext(ctx, checkLimitsSQL, reyloNamed("check_limits.sql: parameter :limits", reyloHeld(checkLimitsLimitsSchema, reyloJSONArg(q.Limits))))
+	rows, err := db.QueryContext(ctx, checkLimitsSQL, reyloNamed("check_limits.sql: parameter :limits", reyloHeld(checkLimitsLimitsSchema, true, reyloJSONArg(q.Limits))))
 	if err != nil {
 		return CheckLimitsRow{}, err
 	}

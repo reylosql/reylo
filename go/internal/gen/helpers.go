@@ -495,7 +495,8 @@ func reyloJSONOrNull(v any) any {
 }
 `},
 	"reyloHeld": {imports: []string{"encoding/json"}, needs: []string{"checks/schema", "reyloUnwritten"}, src: `// reyloHeld is a JSON parameter's text once its cast's schema takes it, or why it doesn't. A null stays one.
-func reyloHeld(schema func() *reyloSchema, arg any) any {
+// typed says whether it was written from one of Go's types.
+func reyloHeld(schema func() *reyloSchema, typed bool, arg any) any {
 	text, ok := arg.(string)
 	if raw, is := arg.(json.RawMessage); is {
 		text, ok = string(raw), true
@@ -503,15 +504,25 @@ func reyloHeld(schema func() *reyloSchema, arg any) any {
 	if !ok {
 		return arg
 	}
-	text, err := schema().checked(text)
+	text, err := schema().checked(text, typed)
 	if err != nil {
 		return reyloUnwritten{err}
 	}
 	return text
 }
 `},
+	"reyloGiven": {needs: []string{"checks/schema"}, src: `// reyloGiven is a JSON parameter's text, or the default its cast's schema gives it where it's nil.
+func reyloGiven(schema func() *reyloSchema, arg any) any {
+	if arg == nil {
+		if text, ok := schema().given(); ok {
+			return text
+		}
+	}
+	return arg
+}
+`},
 	"reyloHeldMember": {imports: []string{"encoding/json"}, needs: []string{"checks/schema", "reyloUnwritten", "reyloJSONArg", "reyloIsNil"}, src: `// reyloHeldMember is a row's JSON member once its cast's schema takes it, or why it doesn't.
-func reyloHeldMember(schema func() *reyloSchema, v any) any {
+func reyloHeldMember(schema func() *reyloSchema, typed bool, v any) any {
 	if _, unwritten := v.(reyloUnwritten); unwritten || reyloIsNil(v) {
 		return v
 	}
@@ -520,7 +531,7 @@ func reyloHeldMember(schema func() *reyloSchema, v any) any {
 	if !ok {
 		return arg
 	}
-	text, err := schema().checked(text)
+	text, err := schema().checked(text, typed)
 	if err != nil {
 		return reyloUnwritten{err}
 	}

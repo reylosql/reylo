@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -48,6 +49,14 @@ func TestChecks(t *testing.T) {
 					t.Errorf("%+v ran with %v, want %s", docs, err, want)
 				}
 			}
+			// A nil list or map is an empty one, and a parameter left out has its schema's default.
+			r, err := mysqldb.CheckListsQuery{}.Run(ctx, conn)
+			if err != nil || !sameJSON(string(r.Lists), `{"tags":[],"meta":{}}`) || string(r.Mode) != `"all"` {
+				t.Errorf("read %s %s %v", r.Lists, r.Mode, err)
+			}
+			if r, err := (mysqldb.CheckListsQuery{Mode: ptr("one"), Lists: mysqldb.CheckListsLists{Tags: []string{"a"}}}).Run(ctx, conn); err != nil || !sameJSON(string(r.Lists), `{"tags":["a"],"meta":{}}`) || string(r.Mode) != `"one"` {
+				t.Errorf("read %s %s %v", r.Lists, r.Mode, err)
+			}
 			long := mysqldb.CheckDocsDoc{ID: 1, Doc: mysqldb.CheckDocsDoc2{Tag: "a"}, Note: ptr("long")}
 			if _, err := (mysqldb.CheckDocsQuery{Docs: []mysqldb.CheckDocsDoc{long}}).Run(ctx, conn); err == nil || !strings.Contains(err.Error(), "row 1: member note: ") {
 				t.Errorf("a long note ran with %v", err)
@@ -61,10 +70,5 @@ func sameJSON(a, b string) bool {
 	if json.Unmarshal([]byte(a), &x) != nil || json.Unmarshal([]byte(b), &y) != nil || len(x) != len(y) {
 		return false
 	}
-	for k := range x {
-		if x[k] != y[k] {
-			return false
-		}
-	}
-	return true
+	return reflect.DeepEqual(x, y)
 }

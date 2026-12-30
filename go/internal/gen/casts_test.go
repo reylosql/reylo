@@ -1,51 +1,77 @@
 package gen
 
 import (
+	"encoding/json"
 	"strings"
 	"testing"
 )
 
-// TestCasts holds a JSON parameter, and each JSON member of a row, to the schemas their casts write, where those
-// say more than the Go type does.
-func TestCasts(t *testing.T) {
-	integer := &Type{Kind: "json", Label: "jsonb", Schema: []byte(`{"type":"integer"}`)}
-	rows := &Type{Kind: "array", Element: &Slot{Type: &Type{Kind: "struct", Fields: []Slot{{Name: "id", Type: &Type{Kind: "integer", Bits: 32, Label: "int4"}}, {Name: "doc", Type: integer, Nullable: true}}}}}
-	cast := func(member string, schemas ...string) (casts []JSONCast) {
-		for _, s := range schemas {
-			casts = append(casts, JSONCast{Member: member, Schema: []byte(s)})
-		}
-		return casts
-	}
-	generate := func(prm Slot) (string, error) {
-		outs, err := Generate(pgx, Codecs{}, "db", []string{"least.sql"}, []Descriptor{{Dialect: Dialect{Name: "postgres"}, SQL: "select 1", Kind: "select", Params: []Slot{prm}}})
-		return string(outs["least.sql.go"]) + string(outs["reylo.go"]), err
-	}
-	for _, c := range []struct {
-		prm  Slot
-		want []string
-	}{
-		{Slot{Name: "p", Type: integer, JSONCasts: cast("", `{"type":"integer","minimum":1}`)}, []string{"var leastPSchema = reyloSchemaOf(`{\"type\":\"integer\",\"minimum\":1}`, nil, nil)\n", `reyloNamed("least.sql: parameter :p", reyloHeld(leastPSchema, reyloJSONArg(q.P)))`, "func reyloSchemaOf("}},
-		{Slot{Name: "p", Type: integer, JSONCasts: cast("", `{"maximum":9}`, `false`)}, []string{`reyloHeld(leastPSchema2, reyloHeld(leastPSchema, `}},
-		{Slot{Name: "p", Type: integer, Nullable: true, JSONCasts: cast("", "{\"pattern\":\"^`\\\\s\",\"format\":\"email\"}")}, []string{"var leastPSchema = reyloSchemaOf(\"", `map[string]func(string) bool{"email": reyloIsEmail}`, "reyloJSONOrNull(q.P)", "func reyloIsEmail(", "func reyloIsIPv6("}},
-		{Slot{Name: "r", Type: rows, JSONCasts: cast("doc", `{"type":"integer","multipleOf":2}`)}, []string{"var leastRDocSchema = ", `{name: "doc", value: reyloHeldMember(leastRDocSchema, r.Doc), null: true}`, `{name: "id", value: r.ID}`}},
+// TestHoldsNoMore leaves a value unchecked only where its Go type holds every one to the schema: never where a nil
+// list or map inside it is written as a null, nor where its type is any JSON.
+func TestHoldsNoMore(t *testing.T) {
+	for schema, want := range map[string]bool{
+		`{"type": "string", "title": "a name"}`:           true,
+		`{"type": "array", "items": {"type": "integer"}}`: true,
+		`{"type": "object", "properties": {"a": {"type": "string"}, "b": {"type": "object", "properties": {"c": {"type": "number"}}}}, "required": ["a"], "additionalProperties": false}`: true,
+		`{}`: true,
+		`{"type": "array", "items": {"type": "object", "properties": {"a": {"type": "boolean"}}}}`: true,
+		`{"type": "object"}`: false,
+		`{"type": "array", "items": {"type": "array", "items": {"type": "string"}}}`:              false,
+		`{"type": "array", "items": {"type": "object"}}`:                                          false,
+		`{"type": "object", "properties": {"tags": {"type": "array"}}, "required": ["tags"]}`:     false,
+		`{"type": "object", "properties": {"a_b": {"type": "string"}, "aB": {"type": "string"}}}`: false,
+		`{"type": "object", "properties": {"MarshalJSON": {"type": "string"}}}`:                   false,
+		`{"type": "object", "properties": {"a": {"type": "string"}}, "required": ["b"]}`:          false,
+		`{"type": "null"}`:                   false,
+		`{"type": ["string", "null"]}`:       false,
+		`{"type": "string", "maxLength": 3}`: false,
+		`{"type": "object", "properties": {"a": {"type": "string", "default": "x"}}}`: false,
+		`{"required": ["a"]}`: false,
+		`false`:               false,
 	} {
-		got, err := generate(c.prm)
-		if err != nil {
-			t.Error(err)
-		}
-		for _, want := range c.want {
-			if !strings.Contains(got, want) {
-				t.Errorf("%s: no %s in\n%s", c.prm.JSONCasts, want, got[:min(len(got), 3000)])
-			}
+		if got := holdsNoMore(json.RawMessage(schema)); got != want {
+			t.Errorf("%s: %t", schema, got)
 		}
 	}
-	// One that says only what the Go type does is not checked again.
-	if got, err := generate(Slot{Name: "p", Type: integer, JSONCasts: cast("", `{"$schema":"x","title":"n","type":"integer"}`)}); err != nil || strings.Contains(got, "reyloSchema") {
-		t.Errorf("%v\n%s", err, got)
-	}
-	for schema, want := range map[string]string{`{"pattern":"^(?!a)"}`: "parameter :p: the pattern ^(?!a) has a lookahead, which Go's regexp doesn't read: check it before calling the query", `{"format":"regex"}`: "parameter :p: Go can't check the format regex"} {
-		if _, err := generate(Slot{Name: "p", Type: integer, JSONCasts: cast("", schema)}); err == nil || !strings.Contains(err.Error(), want) {
-			t.Errorf("%s: %v", schema, err)
+}
+
+// TestWellFormed refuses a schema whose check would mean nothing, by the place of what is wrong.
+func TestWellFormed(t *testing.T) {
+	for schema, want := range map[string]string{
+		`{"properties": [1]}`:                               "the schema's /properties must be an object",
+		`{"type": 5}`:                                       "the schema's /type must be one of null",
+		`{"items": {"type": ["string", 5]}}`:                "the schema's /items/type must be one of null",
+		`{"anyOf": [true, {"required": [1]}]}`:              "the schema's /anyOf/1/required must be a list of names",
+		`{"dependentRequired": {"a": "b"}}`:                 "the schema's /dependentRequired/a must be a list of names",
+		`{"maxLength": 2.5}`:                                "the schema's /maxLength must be a whole number",
+		`{"properties": {"a": 1}}`:                          "the schema's /properties/a must be an object, true or false",
+		`{"minItems": 1e30, "maxLength": 2.0, "x-note": 5}`: "",
+		`{"enum": [{"type": 5}], "default": {"items": 1}}`:  "",
+	} {
+		if err := wellFormed(json.RawMessage(schema)); (err == nil) != (want == "") || err != nil && !strings.HasPrefix(err.Error(), want) {
+			t.Errorf("%s: %v, not %s", schema, err, want)
 		}
+	}
+}
+
+// TestCastSchemas names each cast's schema apart, and gives a parameter left out the default its schema has.
+func TestCastSchemas(t *testing.T) {
+	p := newPkg("db", pgx)
+	p.dialect = "postgres"
+	m := &mapper{pkg: p, file: newFile("q.sql"), query: "Q"}
+	long := json.RawMessage(`{"type": "string", "maxLength": 3}`)
+	docs, err := m.castSchemas(Slot{Name: "doc", JSONCasts: []JSONCast{{Member: "a", Schema: long}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	whole := Slot{Name: "doc_a", Type: &Type{Kind: "json", Schema: long}, Optional: true, JSONCasts: []JSONCast{{Schema: long}, {Schema: long}}}
+	if m.casts, err = m.castSchemas(whole); err != nil {
+		t.Fatal(err)
+	}
+	if a, b := docs["a"][0], m.casts[""]; a != "qDocASchema" || len(b) != 2 || b[0] != "qDocASchema2" || b[1] != "qDocASchema3" {
+		t.Errorf("the schemas are %s and %v", a, b)
+	}
+	if got, want := m.written(whole, "*string", "q.DocA"), "reyloHeld(qDocASchema3, true, reyloHeld(qDocASchema2, true, reyloGiven(qDocASchema2, reyloJSONOrNull(q.DocA))))"; got != want {
+		t.Errorf("sent as\n%s\nnot\n%s", got, want)
 	}
 }

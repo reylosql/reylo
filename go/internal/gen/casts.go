@@ -1,14 +1,17 @@
 package gen
 
 import (
+	"bytes"
+	"cmp"
 	"embed"
 	"encoding/json"
 	"fmt"
 	"go/ast"
 	"go/parser"
 	"go/token"
+	"maps"
+	"math/big"
 	"path"
-	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -78,12 +81,15 @@ func init() {
 func (m *mapper) castSchemas(s Slot) (map[string][]string, error) {
 	named := map[string][]string{}
 	for _, c := range s.JSONCasts {
-		if holdsNoMore(c.Schema) {
+		if holdsNoMore(c.Schema) && !given(s, c) {
 			continue
 		}
 		where := "parameter :" + s.Name
 		if c.Member != "" {
 			where += "'s member " + c.Member
+		}
+		if err := wellFormed(c.Schema); err != nil {
+			return nil, fmt.Errorf("%s: %w", where, err)
 		}
 		patterns, err := pattern.In(c.Schema)
 		if err != nil {
@@ -104,10 +110,8 @@ func (m *mapper) castSchemas(s Slot) (map[string][]string, error) {
 			name += exported(c.Member)
 		}
 		name += "Schema"
-		if n := len(named[c.Member]); n > 0 {
-			name += strconv.Itoa(n + 1)
-		}
-		if err := m.pkg.declare(name, m.file.source); err != nil {
+		name, err = m.fresh(name, where)
+		if err != nil {
 			return nil, err
 		}
 		read := "nil"
@@ -134,7 +138,8 @@ func (m *mapper) castSchemas(s Slot) (map[string][]string, error) {
 	return named, nil
 }
 
-var goKey = regexp.MustCompile("^[A-Za-z][A-Za-z0-9_]*$")
+// given says whether a parameter left out has a default that its cast's schema gives it.
+func given(s Slot, c JSONCast) bool { return c.Member == "" && s.Optional && !s.Nullable }
 
 // holdsNoMore says whether a schema says nothing its Go type doesn't hold every value to already: the kinds of its
 // values, its keys, and notes.
@@ -143,41 +148,151 @@ func holdsNoMore(schema json.RawMessage) bool {
 	if json.Unmarshal(schema, &tree) != nil {
 		return false
 	}
-	var plain func(any) bool
-	plain = func(schema any) bool {
-		s, ok := schema.(map[string]any)
-		if !ok {
-			return schema != false
-		}
-		for key, sub := range s {
-			switch key {
-			case "$schema", "$comment", "title", "description", "examples", "deprecated", "readOnly", "writeOnly", "required":
-			case "type":
-				if _, one := sub.(string); !one {
-					return false
-				}
-			case "items":
-				if !plain(sub) {
-					return false
-				}
-			case "additionalProperties":
-				if _, whole := sub.(bool); !whole {
-					return false
-				}
-			case "properties":
-				for name, sub := range sub.(map[string]any) {
-					// An object that takes other keys is raw JSON where Go can't name one.
-					if !plain(sub) || s["additionalProperties"] != false && !goKey.MatchString(name) {
-						return false
-					}
-				}
-			default:
+	return plain(tree, true)
+}
+
+// plain is holdsNoMore of a schema's tree. A nil list or map inside a value is written as a null, which the check
+// makes an empty one, and a parameter's own list never is.
+func plain(schema any, whole bool) bool {
+	s, ok := schema.(map[string]any)
+	if !ok {
+		return schema != false
+	}
+	properties, _ := s["properties"].(map[string]any)
+	for key, sub := range s {
+		switch key {
+		case "$schema", "$comment", "title", "description", "examples", "deprecated", "readOnly", "writeOnly", "type":
+		case "items":
+			if !plain(sub, false) {
 				return false
 			}
+		case "additionalProperties":
+			if _, all := sub.(bool); !all {
+				return false
+			}
+		case "required":
+			names, _ := sub.([]any)
+			if slices.ContainsFunc(names, func(name any) bool { _, ok := properties[fmt.Sprint(name)]; return !ok }) {
+				return false
+			}
+		case "properties":
+			for _, sub := range properties {
+				if !plain(sub, false) {
+					return false
+				}
+			}
+			if s["additionalProperties"] != false && !fieldPerKey(slices.Collect(maps.Keys(properties))) {
+				// Raw JSON.
+				return false
+			}
+		default:
+			return false
 		}
-		// A value of any kind is raw JSON.
-		_, typed := s["type"]
-		return typed || len(s) == 0
 	}
-	return plain(tree)
+	switch s["type"] {
+	case "string", "boolean", "number", "integer":
+		return true
+	case "array":
+		return whole
+	case "object":
+		return len(properties) > 0
+	case nil:
+		// Any value at all, where nothing else is said.
+		return s["items"] == nil && s["properties"] == nil && s["required"] == nil && s["additionalProperties"] == nil
+	}
+	return false
+}
+
+// wellFormed is what JSON Schema doesn't take of a schema, whose check would otherwise mean nothing.
+func wellFormed(schema json.RawMessage) error {
+	var tree any
+	d := json.NewDecoder(bytes.NewReader(schema))
+	d.UseNumber()
+	if err := d.Decode(&tree); err != nil {
+		return err
+	}
+	return formed(tree, "")
+}
+
+func formed(schema any, at string) error {
+	if _, ok := schema.(bool); ok {
+		return nil
+	}
+	s, ok := schema.(map[string]any)
+	wrong := func(key, what string) error { return fmt.Errorf("the schema's %s/%s must be %s", at, key, what) }
+	if !ok {
+		return fmt.Errorf("the schema's %s must be an object, true or false", cmp.Or(at, "text"))
+	}
+	names := func(v any) bool {
+		list, ok := v.([]any)
+		return ok && !slices.ContainsFunc(list, func(one any) bool { _, ok := one.(string); return !ok })
+	}
+	kinds := []string{"null", "boolean", "integer", "number", "string", "array", "object"}
+	for _, key := range slices.Sorted(maps.Keys(s)) {
+		v := s[key]
+		switch key {
+		case "type":
+			list, ok := v.([]any)
+			if !ok {
+				list = []any{v}
+			}
+			if len(list) == 0 || slices.ContainsFunc(list, func(one any) bool { return !slices.Contains(kinds, fmt.Sprint(one)) }) {
+				return wrong(key, "one of "+strings.Join(kinds, ", ")+", or a list of them")
+			}
+		case "enum":
+			if _, ok := v.([]any); !ok {
+				return wrong(key, "a list")
+			}
+		case "required":
+			if !names(v) {
+				return wrong(key, "a list of names")
+			}
+		case "pattern", "format":
+			if _, ok := v.(string); !ok {
+				return wrong(key, "a string")
+			}
+		case "uniqueItems":
+			if _, ok := v.(bool); !ok {
+				return wrong(key, "true or false")
+			}
+		case "multipleOf", "maximum", "exclusiveMaximum", "minimum", "exclusiveMinimum":
+			if _, ok := v.(json.Number); !ok {
+				return wrong(key, "a number")
+			}
+		case "maxLength", "minLength", "maxItems", "minItems", "maxContains", "minContains", "maxProperties", "minProperties":
+			n, _ := v.(json.Number)
+			if r, ok := new(big.Rat).SetString(string(n)); !ok || !r.IsInt() || r.Sign() < 0 {
+				return wrong(key, "a whole number")
+			}
+		case "properties", "patternProperties", "dependentSchemas", "dependentRequired":
+			named, ok := v.(map[string]any)
+			if !ok {
+				return wrong(key, "an object")
+			}
+			for _, name := range slices.Sorted(maps.Keys(named)) {
+				if key == "dependentRequired" {
+					if !names(named[name]) {
+						return wrong(key+"/"+name, "a list of names")
+					}
+				} else if err := formed(named[name], at+"/"+key+"/"+name); err != nil {
+					return err
+				}
+			}
+		case "allOf", "anyOf", "oneOf", "prefixItems":
+			list, ok := v.([]any)
+			if !ok {
+				return wrong(key, "a list of schemas")
+			}
+			for i, sub := range list {
+				if err := formed(sub, fmt.Sprintf("%s/%s/%d", at, key, i)); err != nil {
+					return err
+				}
+			}
+		case "items", "additionalProperties", "contains", "propertyNames", "not", "if", "then", "else", "unevaluatedProperties":
+			if err := formed(v, at+"/"+key); err != nil {
+				return err
+			}
+		}
+	}
+	return nil
 }
