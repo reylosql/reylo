@@ -1111,10 +1111,15 @@ func reyloKeptTime(typ string, digits int, v any) reyloParam {
 		case "smalldatetime":
 			v = t.Truncate(time.Minute)
 		case "datetime":
-			// Its ticks are 1/300 of a second, to the millisecond: .000, .003 and .007.
-			t = t.Truncate(time.Millisecond)
-			past := [10]time.Duration{0, 1, 2, 0, 1, 2, 3, 0, 1, 2}[t.Nanosecond()/1e6%10]
-			v = t.Add(-past * time.Millisecond)
+			// Its ticks are 1/300 of a second: .000, .003 and .007 to the millisecond, and .0066667 is the last too.
+			past, tick := time.Duration(t.Nanosecond()%1e7), time.Duration(0)
+			switch {
+			case past >= 6666700:
+				tick = 7 * time.Millisecond
+			case past >= 3*time.Millisecond:
+				tick = 3 * time.Millisecond
+			}
+			v = t.Add(tick - past)
 		default:
 			v = t.Truncate(time.Duration(math.Pow10(9 - digits)))
 		}

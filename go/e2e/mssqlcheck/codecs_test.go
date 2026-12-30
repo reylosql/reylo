@@ -144,6 +144,13 @@ func TestCastLimits(t *testing.T) {
 	if want := `{"total":"9999.99","at":"2026-12-31T23:59:59.999Z","legacy":"2026-12-31T23:59:59.997Z","minute":"2026-12-31T23:59:00Z","opens":"23:59:59"}`; string(b) != want {
 		t.Errorf("read %s, not %s", b, want)
 	}
+	// A datetime's ticks are 1/300 of a second, .0033333 and .0066667, which are .003 and .007 to the millisecond.
+	for given, want := range map[int]int{2999999: 0, 3e6: 3e6, 3333300: 3e6, 6e6: 3e6, 6666600: 3e6, 6666700: 7e6, 7e6: 7e6, 999999999: 997e6} {
+		q.Legacy = time.Date(2026, 12, 31, 23, 59, 59, given, time.UTC)
+		if r, err := q.Run(ctx, db); err != nil || !r.Legacy.Equal(time.Date(2026, 12, 31, 23, 59, 59, want, time.UTC)) {
+			t.Errorf("a datetime of %d nanoseconds: %+v %v", given, r, err)
+		}
+	}
 	for total, want := range map[string]string{"1.235": "it has 3 digits after the point, and its type keeps 2", "-1e4": "it has 5 digits before the point, and its type takes 4"} {
 		q.Total = total
 		if _, err := q.Run(ctx, db); err == nil || !strings.Contains(err.Error(), "cast_limits.sql: parameter :total: "+want) {
