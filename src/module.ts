@@ -48,14 +48,14 @@ export {
   readTruth as mysqlReadTruth,
   readWrittenBit as mysqlReadWrittenBit,
   readWrittenBytes as mysqlReadWrittenBytes,
+  readWrittenTime as mysqlReadWrittenTime,
+  readWrittenTimestamp as mysqlReadWrittenTimestamp,
   setWriter as mysqlSetWriter,
   writeAny as mysqlWriteAny,
   writeDocument as mysqlWriteDocument,
   writeInteger as mysqlWriteInteger,
   writeValue as mysqlWriteValue,
   writeVector as mysqlWriteVector,
-  writtenTimeReader as mysqlWrittenTimeReader,
-  writtenTimestampReader as mysqlWrittenTimestampReader,
 } from "./mysql-values.ts";
 
 // SQLite.
@@ -78,10 +78,10 @@ export {
   readDecimal as mssqlReadDecimal,
   readDocument as mssqlReadDocument,
   readWrittenBytes as mssqlReadWrittenBytes,
+  readWrittenTime as mssqlReadWrittenTime,
   writeDocument as mssqlWriteDocument,
   writeNumber as mssqlWriteNumber,
   writeWhole as mssqlWriteWhole,
-  writtenTimeReader as mssqlWrittenTimeReader,
 } from "./sqlserver-values.ts";
 
 /** A module or a file another version of reylo wrote, which this one would run wrong. */

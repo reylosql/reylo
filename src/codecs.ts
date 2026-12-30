@@ -28,7 +28,7 @@
 // This module runs in every generated module's process, so it names no Node type, and it reaches
 // Temporal through `globalThis`, where a runtime that has none (Cloudflare Workers) is told so.
 import { bareName, namedFields, type EngineType } from "./engine-type.ts";
-import { fromHex, fromWkb, toHex, toWkb, type Geometry } from "./geojson.ts";
+import { fromGeoJson, fromHex, fromWkb, toHex, toWkb, type Geometry } from "./geojson.ts";
 import { arrayWriter, writeDate, writeInterval } from "./postgres-values.ts";
 import type { Write } from "./statement.ts";
 import { bytesOf, columnKind, DecodeError, describe, duration, elementKind, isoYear, ParameterError, sameDecimal, vectorText, type Dialect, type JsonText } from "./values.ts";
@@ -501,7 +501,7 @@ function vectorClass(codec: Codec, name: string, what: "Column" | "Parameter"): 
 export function decodePlan(plan: Plan, v: unknown, column: string, libraries?: Libraries, inside?: string): unknown {
   if (v === null || v === undefined) return v;
   if (typeof plan === "string") return decodeCodec(plan, v, column, libraries, inside);
-  if ("geometry" in plan) return decodeGeometry(plan, v, column);
+  if ("geometry" in plan) return decodeGeometry(plan, v, column, inside);
   if ("array" in plan) {
     // An element may be an array itself, in a Postgres array of any depth.
     const element = (e: unknown): unknown => (Array.isArray(e) && !nestsArray(plan.array) ? e.map(element) : decodePlan(plan.array, e, column, libraries, inside));
@@ -626,10 +626,11 @@ export function encodeCodec(codec: Codec, v: unknown, name: string, dialect: Dia
 
 /**
  * A geometry as GeoJSON with its SRID, from what its database wrote: PostGIS's hex EWKB, or MySQL's
- * SRID and WKB.
+ * SRID and WKB, or the GeoJSON either writes `inside` a JSON value.
  */
-function decodeGeometry(plan: { geometry: GeometryFormat; srid: number }, v: unknown, column: string): unknown {
-  const refuse = (why: string) => new DecodeError(`Column "${column}" holds ${why} (js.codecs.geometry is GeoJSON in the project file). Cast it to text in the statement (ST_AsText(${column})) to read it as it is.`);
+function decodeGeometry(plan: { geometry: GeometryFormat; srid: number }, v: unknown, column: string, inside?: string): unknown {
+  const refuse = (why: string) =>
+    new DecodeError(`Column "${column}" holds${inside === undefined ? "" : `, inside its JSON${inside},`} ${why} (js.codecs.geometry is GeoJSON in the project file). ${inside === undefined ? `Cast it to text in the statement (ST_AsText(${column}))` : "Write it into the document as text (ST_AsText)"} to read it as it is.`);
   let bytes: Uint8Array;
   let srid = plan.srid;
   if (typeof v === "string") bytes = fromHex(v, refuse);
@@ -640,7 +641,7 @@ function decodeGeometry(plan: { geometry: GeometryFormat; srid: number }, v: unk
       srid = new DataView(v.buffer, v.byteOffset, 4).getUint32(0, true);
       bytes = v.subarray(4);
     }
-  } else return v;
+  } else return inside === undefined || v === null || typeof v !== "object" ? v : fromGeoJson(v, srid, refuse);
   const read = fromWkb(bytes, srid, refuse);
   return { ...read.geometry, srid: read.srid };
 }

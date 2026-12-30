@@ -727,7 +727,7 @@ Values inside JSON documents follow the JSON each database writes:
 | Value inside JSON | Go type |
 | --- | --- |
 | Postgres `timestamptz` | `JSONTime` (in `reylo.go`, embeds `time.Time` and writes the instant back in UTC) |
-| SQL Server `datetimeoffset`, or a JSON Schema `date-time` | `time.Time` |
+| SQL Server `datetimeoffset` | `time.Time` |
 | Date, time, timestamp without a time zone, interval, range, `money`, or network address | `string` |
 | `uuid` | `uuid.UUID` |
 | `numeric` or `decimal` | `pgtype.Numeric` on `go-pgx`; `json.Number` on `go-sql` |

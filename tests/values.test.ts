@@ -4,13 +4,14 @@ import { DatabaseSync } from "node:sqlite";
 import { execute, type QueryModule } from "./run.ts";
 import { renderParamType, renderType } from "../src/render.ts";
 import * as pieces from "../src/module.ts";
-import { writtenTimeReader, writtenTimestampReader } from "../src/mysql-values.ts";
-import { writtenTimeReader as mssqlTimeReader } from "../src/sqlserver-values.ts";
+import { readWrittenBit, readWrittenTime, readWrittenTimestamp } from "../src/mysql-values.ts";
+import { readWrittenTime as mssqlWrittenTime } from "../src/sqlserver-values.ts";
+import { columnNumbersReader } from "../src/pieces.ts";
 import { textOf } from "../src/postgres-values.ts";
 import { columnKind, DecodeError, duration, hstore, hstoreText, instant, kindType, money, numbersInJson, parseRow, postgresInterval, postgresLiteral, postgresYear, RawJson, scalarKind, textDecoder, withinDimensions, utf8, writeJson } from "../src/values.ts";
 import { withBases, type EngineType } from "../src/engine-type.ts";
 import { array, field, lite, my, oneOf, pg, record } from "./descriptors.ts";
-import type { Columns } from "../src/values.ts";
+import type { Columns, JsonNumbers } from "../src/values.ts";
 import { bunSql, mariadbPool, mysql2Pool, pgPool } from "./stand-ins.ts";
 
 /** A definition without its columns, as one written by hand may leave them. */
@@ -1080,16 +1081,42 @@ test("bytes as text keep a leading U+FEFF, as the server's text has it, with a B
 });
 
 test("MySQL: a date and time inside a document has the digits its type has, and its T, as a column of it has", () => {
-  const [whole, millis, micros] = [0, 3, 6].map(writtenTimestampReader);
-  const at = "2026-10-20 10:00:00.120000";
-  assert.deepEqual([whole!(at, "at"), millis!(at, "at"), micros!(at, "at")], ["2026-10-20T10:00:00", "2026-10-20T10:00:00.120", "2026-10-20T10:00:00.120000"]);
-  assert.deepEqual([0, 2, 6].map((digits) => writtenTimeReader(digits)("-838:59:59.250000", "took")), ["-838:59:59", "-838:59:59.25", "-838:59:59.250000"]);
-  // Read once more, as a document read again is, a value is itself.
-  for (const read of [whole!, millis!]) assert.equal(read(read(at, "at"), "at"), read(at, "at"));
+  const plan: JsonNumbers = { keys: [["whole", { column: "timestamp" }], ["millis", { column: "timestamp", digits: 3 }], ["micros", { column: "timestamp", digits: 6 }], ["took", { column: "time" }], ["cents", { column: "time", digits: 2 }], ["exact", { column: "time", digits: 6 }]] };
+  const read = columnNumbersReader((v) => JSON.parse(v), plan, { timestamp: readWrittenTimestamp, time: readWrittenTime });
+  const at = "2026-10-20 10:00:00.120000", time = "-838:59:59.250000";
+  assert.deepEqual(read(JSON.stringify({ whole: at, millis: at, micros: at, took: time, cents: time, exact: time }), "doc"), {
+    whole: "2026-10-20T10:00:00",
+    millis: "2026-10-20T10:00:00.120",
+    micros: "2026-10-20T10:00:00.120000",
+    took: "-838:59:59",
+    cents: "-838:59:59.25",
+    exact: "-838:59:59.250000",
+  });
+});
+
+test("MySQL: a truth value inside a document is a boolean, a BIT(1)'s bytes and a comparison written as 1 alike", () => {
+  const plan: JsonNumbers = { items: { either: [{ column: "bool" }, { column: "bool", of: "number" }] } };
+  const read = columnNumbersReader((v) => JSON.parse(v), plan, { bool: readWrittenBit });
+  assert.deepEqual(read('["base64:type16:AQ==", "base64:type16:AA==", 1, 0, true, false, null]', "doc"), [true, false, true, false, true, false, null]);
 });
 
 test("SQL Server: a date and time inside a document has the digits its type has, and a zero offset's, as a column of it has", () => {
-  const read = (digits: number, text: string) => mssqlTimeReader(digits)(text, "at");
+  const read = (digits: number, text: string) => mssqlWrittenTime(text, "at", digits);
   assert.deepEqual([read(7, "10:00:00"), read(3, "10:00:00.120"), read(0, "10:00:00")], ["10:00:00.0000000", "10:00:00.120", "10:00:00"]);
   assert.deepEqual([read(3, "2026-10-20T10:00:00"), read(3, "2026-10-20T10:00:00Z"), read(0, "2026-10-20T10:00:00Z"), read(3, "2026-10-20T10:00:00.5-07:00")], ["2026-10-20T10:00:00.000", "2026-10-20T10:00:00.000+00:00", "2026-10-20T10:00:00+00:00", "2026-10-20T10:00:00.5-07:00"]);
+});
+
+test("a geometry inside a document is GeoJSON with its SRID, as a column of it is, and what stands in its place is left as it is", () => {
+  const geometry = (dialect: "postgres" | "mysql", srid = 0): JsonNumbers => ({ column: "geometry", codec: { geometry: dialect, srid }, of: "object" });
+  const read = (plan: JsonNumbers, doc: unknown) => columnNumbersReader((v) => JSON.parse(v), plan, {})(JSON.stringify(doc), "doc");
+  const point = { type: "Point", coordinates: [1, 2] }, crs = (name: string) => ({ type: "name", properties: { name } });
+  assert.deepEqual(read(geometry("postgres"), { type: "Point", crs: crs("EPSG:3857"), coordinates: [1, 2] }), { ...point, srid: 3857 });
+  assert.deepEqual(read(geometry("postgres"), point), { ...point, srid: 0 });
+  assert.deepEqual(read({ items: geometry("mysql", 4326) }, [point, null, { type: "GeometryCollection", geometries: [point] }]), [{ ...point, srid: 4326 }, null, { type: "GeometryCollection", geometries: [point], srid: 4326 }]);
+  // Beside an object of the statement's own, each is read as itself.
+  const either: JsonNumbers = { keys: [["at", { either: [geometry("postgres"), { keys: [["id", "bigint"]] }] }]] };
+  assert.deepEqual([read(either, { at: { id: 1 } }), read(either, { at: point }), read(either, { at: [1] })], [{ at: { id: 1n } }, { at: { ...point, srid: 0 } }, { at: [1] }]);
+  // An authority's code is no SRID but where PostGIS ships its rows, or the column declares the SRID.
+  assert.throws(() => read({ keys: [["at", geometry("postgres")]] }, { at: { ...point, crs: crs("sr-org:7483") } }), (e: Error) => e instanceof DecodeError && e.message === `Column "doc" holds, inside its JSON at /at, a geometry in "sr-org:7483", whose SRID its GeoJSON doesn't say (js.codecs.geometry is GeoJSON in the project file). Write it into the document as text (ST_AsText) to read it as it is.`);
+  assert.deepEqual(read(geometry("postgres", 97483), { ...point, crs: crs("sr-org:7483") }), { ...point, srid: 97483 });
 });

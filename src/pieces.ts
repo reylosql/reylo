@@ -24,7 +24,9 @@ const planned = (read: Read, plan: JsonNumbers, matches: Matches | undefined, re
     const doc = read(v, column, exact), text = typeof v === "string" ? v : undefined;
     let held = doc;
     if (needs !== undefined && text !== undefined && typeof doc === "object" && doc !== null) {
-      if (!needs([doc], 0, doc, column)) return doc;
+      // A document that is a geometry is itself read as another value.
+      const root: unknown[] = [doc];
+      if (!needs(root, 0, doc, column)) return root[0];
       held = (exactly(text) ?? [read(v, column, exact)])[0];
     }
     return numbersInJson(held, plan, column, readerOf && ((at, written, where) => readerOf(at)(written, column, where)), matches, text);
@@ -36,12 +38,14 @@ export const numbersReader = (read: Read, plan: JsonNumbers, matches?: Matches):
 export const codedNumbersReader = (read: Read, plan: JsonNumbers, libraries?: Libraries, matches?: Matches): Read => planned(read, plan, matches, coded(libraries));
 /** The reader of a value a codec reads by itself. */
 const coded = (libraries: Libraries | undefined) => (codec: JsonLeaf): LeafReader => (written, column, where = "") => decodeCodec(codec as Codec, written, column, libraries, where);
+/** A reader of a kind's values as a document holds them. `digits` are those of a second's fraction the column's type has, 0 where the plan names none (`JsonColumn`). */
+export type WrittenRead = (written: any, column: string, digits?: any) => unknown;
 /** The same, and a value whose column gives another than the JSON as the column's is read: by the one of `readers` of its kind, none where the JSON is the value a codec takes, and then by its codecs. */
-export const columnNumbersReader = (read: Read, plan: JsonNumbers, readers: Readonly<Record<Kind, Read | undefined>>, libraries?: Libraries, matches?: Matches): Read =>
+export const columnNumbersReader = (read: Read, plan: JsonNumbers, readers: Readonly<Record<Kind, WrittenRead | undefined>>, libraries?: Libraries, matches?: Matches): Read =>
   planned(read, plan, matches, (at) => {
     if (typeof at === "string") return coded(libraries)(at);
-    const own = readers[at.column] ?? ((v) => v), codec = at.codec;
-    return codec === undefined ? (written, column) => own(written, column) : (written, column, where = "") => decodePlan(codec, own(written, column), column, libraries, where);
+    const own = readers[at.column] ?? ((v) => v), { codec, digits } = at;
+    return codec === undefined ? (written, column) => own(written, column, digits) : (written, column, where = "") => decodePlan(codec, own(written, column, digits), column, libraries, where);
   });
 
 /** A column's value as `js.codecs` gives its family. */
