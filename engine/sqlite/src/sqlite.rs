@@ -1388,7 +1388,7 @@ fn one_integer(types: &[&Ty]) -> Option<Ty> {
     if !types.iter().all(|t| is_integral(t) || matches!(scalar_name(t), Some(LAX | TRUTH))) {
         return None;
     }
-    if any("int8") { of("int8") } else if any(LAX) { of(LAX) } else { of(WIDE) }
+    if any("int8") { of("int8") } else if any(LAX) { of(LAX) } else { of(if any(WIDE) { WIDE } else { "integer" }) }
 }
 
 /// The one type several are where they differ only in their constants, in that one holds an INTEGER
@@ -9189,7 +9189,7 @@ mod tests {
         }
         // Two types at one place are what their storage classes are.
         let r = analyze_ddl("select case when n > 0 then json_object('v', id > 1) else json_object('v', n) end as truth, case when n > 0 then json_object('v', day) else json_object('v', key) end as names from t", &ddl, &Extras::default());
-        assert_eq!(shown(&r.analysis), "truth: { v: number | null }; names: unknown");
+        assert_eq!(shown(&r.analysis), "truth: { v: number | null }; names: { v: number | string | null }");
     }
 
     #[test]
