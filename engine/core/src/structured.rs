@@ -2701,37 +2701,49 @@ fn read_left_out(f: &Found, sql: &str, columns: &[TableColumn], dialect: Dialect
         return Vec::new();
     }
     let Ok(lexed) = read_as(sql, dialect, text) else { return Vec::new() };
-    // What follows the rows, past its comments and strings.
+    // What follows the rows, past its comments and strings. A double quote opens a name under ANSI_QUOTES, and a
+    // string that no name could be without it.
     let mut rest = Text::new();
     let mut i = f.region.1;
     while let Some(c) = sql[i..].chars().next() {
-        if let Some(&(_, end)) = lexed.opaque.iter().find(|&&(s, _)| s == i && c != '`') {
-            rest.push((' ', i, end));
-            i = end;
-        } else {
-            rest.push((c, i, i + c.len_utf8()));
-            i += c.len_utf8();
+        match lexed.opaque.iter().find(|&&(s, _)| s == i) {
+            Some(&(_, end)) if c != '`' && (c != '"' || sql[i..end].contains('\\')) => {
+                rest.push((' ', i, end));
+                i = end;
+            }
+            _ => {
+                rest.push((c, i, i + c.len_utf8()));
+                i += c.len_utf8();
+            }
         }
     }
     let Ok(toks) = tokens(&rest, (f.region.1, sql.len())) else { return Vec::new() };
     let name = |t: &Token| match &t.tok {
-        Tok::Word(name) | Tok::Name(name) => Some(name.clone()),
+        Tok::Word(name) | Tok::Name(name) => Some(name.to_lowercase()),
         _ => None,
     };
     let alias = alias_of(f, dialect);
-    let rows = alias.strip_prefix('`').and_then(|a| a.strip_suffix('`')).map_or(alias.clone(), |a| a.replace("``", "`"));
+    let rows = alias.trim_matches(['`', '"']).to_lowercase();
     let mut out = Vec::new();
-    for (k, w) in toks.windows(3).enumerate() {
-        let qualified = k > 0 && toks[k - 1].tok == Tok::Punct('.');
-        if qualified || w[1].tok != Tok::Punct('.') || !name(&w[0]).is_some_and(|n| n.eq_ignore_ascii_case(&rows)) {
+    // How deep a parenthesis inside a subquery is, whose names may be its own tables'.
+    let mut inside = 0;
+    for (k, t) in toks.iter().enumerate() {
+        match t.tok {
+            Tok::Punct('(') if inside > 0 || toks.get(k + 1).and_then(name).is_some_and(|word| word == "select" || word == "with") => inside += 1,
+            Tok::Punct(')') if inside > 0 => inside -= 1,
+            _ => {}
+        }
+        let [Some(dot), Some(column)] = [toks.get(k + 1), toks.get(k + 2)] else { continue };
+        // `t.n.role` is another table's, and `:n.role` a parameter.
+        let qualified = k > 0 && matches!(toks[k - 1].tok, Tok::Punct('.' | ':' | '@'));
+        if inside > 0 || qualified || dot.tok != Tok::Punct('.') || name(t).is_none_or(|n| n != rows) {
             continue;
         }
-        let Some(m) = name(&w[2]).and_then(|n| left_out.iter().find(|m| m.name.eq_ignore_ascii_case(&n))) else { continue };
-        let read = &sql[w[0].start..w[2].end];
+        let Some(m) = name(column).and_then(|n| left_out.iter().find(|m| m.name.to_lowercase() == n)) else { continue };
         out.push(Diagnostic {
-            message: format!("A row may leave the key `{}` out, and `{read}` is NULL then, not the column's default: write `values({})`, which is the value the insert would store.", m.name, &sql[w[2].start..w[2].end]),
-            start: w[0].start,
-            length: w[2].end - w[0].start,
+            message: format!("A row may leave the key `{}` out, and `{}` is NULL then, not the column's default. Write values({}), which is the value the insert would store.", m.name, &sql[t.start..column.end], quote(&m.name, dialect)),
+            start: t.start,
+            length: column.end - t.start,
             code: TABLE_CODE,
             server_code: None,
         });
@@ -3257,22 +3269,27 @@ mod tests {
     #[test]
     fn a_mysql_upsert_reads_no_member_that_a_row_may_leave_out() {
         let column = |name: &str, has_default: bool| TableColumn { name: name.into(), base: "varchar".into(), written: "varchar(9)".into(), not_null: false, has_default, generated: false, always: false, default: None, inherited: false, collation: None };
-        let columns = [column("id", false), column("role", true), column("Bio", true), column("note", false)];
+        let columns = [column("id", false), column("role", true), column("Bio", true), column("note", false), column("état", true)];
         let read = |sql: &str| {
             let f = one(sql, Dialect::Mysql);
             read_left_out(&f, sql, &columns, Dialect::Mysql, lex::MysqlText::default()).iter().map(|d| sql[d.start..d.start + d.length].to_string()).collect::<Vec<_>>()
         };
-        let list = "::rows(id int not null, role? varchar(9) not null, bio varchar(9), note varchar(9))";
+        let list = "::rows(id int not null, role? varchar(9) not null, bio varchar(9), note varchar(9), état varchar(9))";
         let upsert = |after: &str| format!("insert into t :p{list} {after}");
         assert_eq!(read(&upsert("on duplicate key update role = p.role, bio = `P` . `bio`, note = p.note, id = p.id")), ["p.role", "`P` . `bio`"]);
         assert_eq!(read(&upsert("as `n w` on duplicate key update role = concat(`n w`.role, 'p.role', \"n.role\") -- n.role isn't")), ["`n w`.role"]);
+        // A name as MySQL compares names, and as it quotes them under ANSI_QUOTES.
+        assert_eq!(read(&upsert("on duplicate key update état = P.ÉTAT, role = p.\"role\", bio = \"p\".bio")), ["P.ÉTAT", "p.\"role\"", "\"p\".bio"]);
+        // A parameter whose name has a dot, and a table of the update's own.
+        assert!(read(&upsert("on duplicate key update role = :p.role, bio = (select max(p.bio) from (select 1) q join t as p)")).is_empty());
+        assert_eq!(read(&upsert("on duplicate key update role = if((select 1), p.role, 'x')")), ["p.role"]);
         assert!(read(&upsert("on duplicate key update role = values(role), bio = t.bio, note = x.p.role /* p.role */")).is_empty());
         assert!(read(&upsert("as n on duplicate key update role = p.role")).is_empty());
         // A member that every row gives has its value there.
         assert!(read("insert into t :p::rows(id int not null, role varchar(9) not null) on duplicate key update role = p.role").is_empty());
         let sql = upsert("on duplicate key update role = p.role");
         let d = read_left_out(&one(&sql, Dialect::Mysql), &sql, &columns, Dialect::Mysql, lex::MysqlText::default());
-        assert_eq!(d[0].message, "A row may leave the key `role` out, and `p.role` is NULL then, not the column's default: write `values(role)`, which is the value the insert would store.");
+        assert_eq!(d[0].message, "A row may leave the key `role` out, and `p.role` is NULL then, not the column's default. Write values(`role`), which is the value the insert would store.");
     }
 
     #[test]

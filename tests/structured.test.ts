@@ -1219,7 +1219,7 @@ test("MySQL: an upsert reads a key that its rows may leave out by values(), and 
     const upsert = await built(root, my.url, "upsert", `insert into people ${list} on duplicate key update role = values(role), bio = values(bio), at = values(at)`);
     await on(my.db).run(upsert, { p: [{ email: "a" }, { email: "b" }] });
     assert.deepEqual(await my.rows("select email, role, bio, at > '2001-01-01' as now from people order by email"), [{ email: "a", role: "member", bio: "none", now: 1 }, { email: "b", role: "member", bio: "none", now: 1 }]);
-    await assert.rejects(built(root, my.url, "read", `insert into people ${list} as n on duplicate key update role = n.role`), /A row may leave the key `role` out, and `n\.role` is NULL then, not the column's default: write `values\(role\)`/);
+    await assert.rejects(built(root, my.url, "read", `insert into people ${list} as n on duplicate key update role = n.role`), /A row may leave the key `role` out, and `n\.role` is NULL then, not the column's default\. Write values\(`role`\)/);
   } finally {
     await closeSessions();
     await my.drop();
