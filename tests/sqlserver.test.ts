@@ -402,10 +402,11 @@ test("SQL Server: a time finer than the column it is compared with is compared a
   try {
     const root = project(db.url);
     const held = { at: "12:00:00.123", stamp: "2026-01-02T12:00:00.123", zoned: "2026-01-02T12:00:00.123+02:00", legacy: "2026-01-02T12:00:00.123", minute: "2026-01-02T12:00:00" };
-    const finer = { at: "12:00:00.1234", stamp: "2026-01-02T12:00:00.1234", zoned: "2026-01-02T12:00:00.1234+02:00", legacy: "2026-01-02T12:00:00.1239", minute: "2026-01-02T12:00:45" };
+    const finer = { at: "12:00:00.1234", stamp: "2026-01-02T12:00:00.1234", zoned: "2026-01-02T12:00:00.1234+02:00", legacy: "2026-01-02T12:00:00.1234", minute: "2026-01-02T12:00:45" };
     const insert = await built(root, "insert", "insert into times (at, stamp, zoned, legacy, minute) values (:at, :stamp, :zoned, :legacy, :minute)");
     await on(db.pool).run(insert, held);
-    for (const [column, value] of Object.entries(finer) as [keyof typeof finer, string][]) {
+    // A datetime holds no .124 either, whose nearest is the .123 stored.
+    for (const [column, value] of [...Object.entries(finer), ["legacy", "2026-01-02T12:00:00.124"]] as [keyof typeof finer, string][]) {
       const equal = await built(root, `equal_${column}`, `select count(*) as n from times where ${column} = :v`);
       const before = await built(root, `before_${column}`, `select count(*) as n from times where ${column} < :v`);
       const count = async (q: typeof equal, v: string) => ((await on(db.pool).run(q, { v })) as { n: number }).n;

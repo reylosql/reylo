@@ -232,14 +232,15 @@ function widened(d: Declared | undefined, v: unknown): Declared | undefined {
 /**
  * The type `d` of a time widened to hold `v`, where tedious would round or cut it: a column it is
  * compared with is then compared with the value itself, by the same index, and one it is written to
- * rounds it by the server's own rule. A `datetime` read back is its nearest millisecond, which names
- * it again only as a `datetime`, so just a finer value widens one.
+ * rounds it by the server's own rule. A `datetime` holds each 300th of a second and is read as its
+ * nearest millisecond, which ends in 0, 3 or 7 and names it again only as a `datetime`.
  */
 function finer(d: Declared | undefined, v: unknown): Declared | undefined {
-  const [type, keeps = type === "datetime" ? 3 : 0] = d ?? [""];
+  const [type, scale] = d ?? [""];
   if (!type.includes("time") || typeof v !== "string") return undefined;
-  const digits = /:\d\d\.(\d*[1-9])/.exec(v)?.[1]!.length ?? 0;
-  return digits > keeps || (type === "smalldatetime" && /:\d\d:(?!00)/.test(v)) ? [type.replace(/^(small)?datetime$/, "datetime2"), 7] : undefined;
+  const part = /:\d\d\.(\d*[1-9])/.exec(v)?.[1] ?? "";
+  const holds = type === "smalldatetime" ? !part && !/:\d\d:(?!00)/.test(v) : type === "datetime" ? /^(\d\d?|\d\d[37])?$/.test(part) : part.length <= scale!;
+  return holds ? undefined : [type.replace(/^(small)?datetime$/, "datetime2"), 7];
 }
 
 /**
