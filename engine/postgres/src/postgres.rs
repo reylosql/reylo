@@ -656,9 +656,45 @@ fn analyze_here(sql: &str, host: &Host) -> Lazy<Analysis> {
     let typing = crate::uses::Typing::Shared(&analyze::converted_at);
     // Every analysis of this round reads the session from the same answers.
     let session = Session::default();
-    crate::uses::analyze(sql, Dialect::Postgres, host, typing, &|sql| {
+    let mut analysis = crate::uses::analyze(sql, Dialect::Postgres, host, typing, &|sql| {
         crate::structured::analyze(sql, Dialect::Postgres, host, &|sql, marked, _| analyze_plain(sql, host, marked, &session), &|_| None, &|diagnostics| bare_of(sql, Dialect::Postgres, diagnostics))
-    })
+    })?;
+    let refused = row_value_diagnostics(sql, &analysis.params);
+    analysis.diagnostics.extend(refused);
+    Ok(analysis)
+}
+
+/// Each parameter that is a row value. Postgres reads one by its fields' order, which the database a statement
+/// runs on may have otherwise than this one, so no language takes one: a member of a `::row` is read by name.
+/// Inside a range, or an array of arrays, one is read by its order even there.
+fn row_value_diagnostics(sql: &str, params: &[Param]) -> Vec<Diagnostic> {
+    let Ok(lexed) = lex::lex(sql, Dialect::Postgres) else { return Vec::new() };
+    let mut out = Vec::new();
+    for param in params {
+        let Some(at) = lexed.placeholders.iter().find(|p| p.name == param.name) else { continue };
+        let written = &sql[at.start..at.end];
+        let mut refuse = |message: String| out.push(diag(message, at.start, at.end - at.start, crate::structured::CODE));
+        let in_text = |what: String, row: String| format!("{what} is {row}, which holds a row value inside a range or an array of arrays, where Postgres reads it by position. Take it as jsonb, and build the value in the statement.");
+        if let Some(row) = row_value(&param.ty) {
+            let member = if param.name.starts_with(|c: char| c.is_ascii_digit()) { "value" } else { param.name.as_str() };
+            refuse(if read_from_text(&param.ty) {
+                in_text(format!("The parameter {written}"), row)
+            } else {
+                format!("The parameter {written} is a row value of {row}, which Postgres reads by position. Take it in a ::row, which goes by its fields' names, with \"from :input::row({member} {row}) as input\", and write input.{member} in its place.")
+            });
+            continue;
+        }
+        let rows = match &param.ty.kind {
+            TyKind::Array(rows) => &rows.element.ty.kind,
+            row => row,
+        };
+        if let TyKind::Struct(row) = rows {
+            for (f, row) in row.fields.iter().filter(|f| read_from_text(&f.ty)).filter_map(|f| Some((f, row_value(&f.ty)?))) {
+                refuse(in_text(format!("The member {} of {written}", f.name), row));
+            }
+        }
+    }
+    out
 }
 
 /// One engine's whole run of a statement ([`Engine::run`]), and what it found beside the analysis.
@@ -1594,24 +1630,6 @@ impl<'a> Engine<'a> {
                 Param { nullable, comment, delimiter: registry.delimiter(o), compared: compared.remove(&(i as i32 + 1)), ..Param::new(name.clone(), strict_items(facts.apply(with_document(with_values(ty, values.as_deref(), registry.holds_strings(o)), document.as_ref())))) }
             })
             .collect();
-        // Postgres reads a row value by its fields' order, which the database a statement runs on may have
-        // otherwise than this one, so no language takes one: a member of `::row` is read by name.
-        for (param, row) in params.iter().filter_map(|p| Some((p, row_value(&p.ty)?))) {
-            let Some(at) = lexed.placeholders.iter().find(|p| p.name == param.name) else { continue };
-            let written = &sql[at.start..at.end];
-            let member = if param.name.starts_with(|c: char| c.is_ascii_digit()) { "value" } else { param.name.as_str() };
-            diagnostics.push(diag(format!("The parameter {written} is a row value of {row}, which Postgres reads by position. Take it in a ::row, which goes by its fields' names, with \"from :input::row({member} {row}) as input\", and write input.{member} in its place."), at.start, at.end - at.start, crate::structured::CODE));
-        }
-
-        // It reads one by its position even there, where a value goes as its text.
-        for param in params.iter().filter(|p| row_value(&p.ty).is_none()) {
-            let TyKind::Struct(row) = (match &param.ty.kind { TyKind::Array(rows) => &rows.element.ty.kind, kind => kind }) else { continue };
-            for (member, held) in row.fields.iter().filter_map(|f| Some((&f.name, row_value_in_text(&f.ty)?))) {
-                let Some(at) = lexed.placeholders.iter().find(|p| p.name == param.name) else { continue };
-                diagnostics.push(diag(format!("The member {member} of {} holds {held} inside an array of arrays or a range, where Postgres reads a row value by position. Take the member as jsonb, and build its value in the statement.", &sql[at.start..at.end]), at.start, at.end - at.start, crate::structured::CODE));
-            }
-        }
-
         // Row count.
         let (cardinality, reason) = self.cardinality(&rewritten.sql, &lex::first_word(sql, lexed, Dialect::Postgres), parsed.as_ref(), &described, &trust, &catalog);
         let unique = result_keys(&rewritten.sql, parsed.as_ref(), &cardinality, &columns, &trust, &catalog);
@@ -6526,15 +6544,15 @@ fn row_value(ty: &Type) -> Option<String> {
     }
 }
 
-/// The row type a member of a `::row` of type `ty` holds where Postgres reads the value around it from its text,
-/// as a cast names it: in a range, or in an array whose elements are arrays, of a domain over one.
-fn row_value_in_text(ty: &Type) -> Option<String> {
+/// Whether a value of `ty` holds a row value that Postgres reads from its text wherever it is: in a range, or in an
+/// array whose elements are arrays, of a domain over one.
+fn read_from_text(ty: &Type) -> bool {
     match &ty.kind {
-        TyKind::Struct(row) => row.fields.iter().find_map(|f| row_value_in_text(&f.ty)),
-        TyKind::Array(array) if matches!(array.element.ty.kind, TyKind::Array(_)) => row_value(&array.element.ty),
-        TyKind::Array(array) => row_value_in_text(&array.element.ty),
-        TyKind::Range(_) | TyKind::Multirange(_) => row_value(ty),
-        _ => None,
+        TyKind::Struct(row) => row.fields.iter().any(|f| read_from_text(&f.ty)),
+        TyKind::Array(array) if matches!(array.element.ty.kind, TyKind::Array(_)) => row_value(&array.element.ty).is_some(),
+        TyKind::Array(array) => read_from_text(&array.element.ty),
+        TyKind::Range(_) | TyKind::Multirange(_) => row_value(ty).is_some(),
+        _ => false,
     }
 }
 

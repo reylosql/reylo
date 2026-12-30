@@ -244,6 +244,10 @@ func TestChangedComposite(t *testing.T) {
 		if _, err := (pgdb.InsertCustomerQuery{ID: 1, Moods: []pgdb.Mood{}, Embedding: []float32{1, 2, 3}}).Run(ctx, conn); err != nil {
 			t.Fatal(err)
 		}
+		// The connection is told the fields at its first read.
+		if _, err := (pgdb.GetCustomerQuery{ID: 1}).Run(ctx, conn); err != nil {
+			t.Fatal(err)
+		}
 		tx, err := conn.Begin(ctx)
 		if err != nil {
 			t.Fatal(err)

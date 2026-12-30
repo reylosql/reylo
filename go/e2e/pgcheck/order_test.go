@@ -236,8 +236,10 @@ func TestRowOrderMigrated(t *testing.T) {
 	check("insert after a field is added", insert(), "")
 	change("alter type address drop attribute extra cascade")
 	check("insert after it is dropped", insert(), "")
+	// The connection was told of the field, and is told again.
+	check("read after it is dropped", row(), "public.address has changed since this connection was told its fields: run the statement again")
+	check("read again", row(), "")
 	// The same number of fields in another order.
-	check("read", row(), "")
 	change("alter type geo drop attribute lng cascade; alter type geo add attribute lng double precision cascade; truncate customers")
 	other.Close(ctx)
 	conn, other = open(), open()
