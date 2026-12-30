@@ -47,8 +47,8 @@ func TestGolden(t *testing.T) {
 		target target
 		coded  string // the project file whose types it takes, or none
 	}{
-		{"postgres", pgx, ""}, {"mysql", sqlLib, ""}, {"sqlite", sqlLib, ""}, {"sqlserver", sqlLib, ""}, {"postgis", pgx, ""},
-		{"postgres", pgx, "codecs"}, {"postgres", pgx, "exact"}, {"mysql", sqlLib, "codecs"}, {"sqlite", sqlLib, "codecs"}, {"sqlserver", sqlLib, "codecs"},
+		{"postgres", pgx, ""}, {"mysql", sqlLib, ""}, {"sqlite", sqlLib, ""}, {"sqlserver", sqlLib, ""}, {"postgis", pgx, ""}, {"clickhouse", chLib, ""},
+		{"postgres", pgx, "codecs"}, {"postgres", pgx, "exact"}, {"mysql", sqlLib, "codecs"}, {"sqlite", sqlLib, "codecs"}, {"sqlserver", sqlLib, "codecs"}, {"clickhouse", chLib, "codecs"},
 	} {
 		name, codecs := c.dir, Codecs{}
 		if c.coded != "" {
@@ -72,7 +72,7 @@ func TestGolden(t *testing.T) {
 			}
 			sort.Strings(files)
 			var ds []Descriptor
-			if c.coded != "" {
+			if c.coded != "" && c.target != chLib {
 				files = slices.DeleteFunc(files, func(f string) bool {
 					return !slices.ContainsFunc([]string{"invoice", "order", "customer", "cast_limits", "insert_members"}, func(part string) bool { return strings.Contains(f, part) })
 				})

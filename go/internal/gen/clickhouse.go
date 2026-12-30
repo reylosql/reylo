@@ -212,7 +212,8 @@ func (m *mapper) clickhouseReading(t *Type, at place) (r reading, err error) {
 		return same(m.file.named(shopspring))
 	case "uuid":
 		if c := m.pkg.codecs.UUID; c != "" && c != googleUUID+".UUID" {
-			return reading{m.file.named(c), "[16]byte", m.helper("reyloUUIDOf")}, nil
+			typ := m.file.named(c)
+			return reading{typ, "reyloCHUUIDRaw", m.helper("reyloCHUUIDOf") + "[" + typ + "]"}, nil
 		}
 		return same(m.file.named(googleUUID + ".UUID"))
 	case "string":

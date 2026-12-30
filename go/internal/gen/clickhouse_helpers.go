@@ -188,6 +188,11 @@ func reyloCHSpan[S ~[]T, T any](write func(T, bool) (string, error)) func(S, boo
 	return func(v S, top bool) (string, error) { return reyloCHList(write)(v, top) }
 }
 `},
+	"reyloCHUUIDOf": {imports: []string{googleUUID}, src: `// reyloCHUUIDRaw is the UUID clickhouse-go fills.
+type reyloCHUUIDRaw = uuid.UUID
+
+func reyloCHUUIDOf[T ~[16]byte](raw reyloCHUUIDRaw) (T, error) { return T(raw), nil }
+`},
 	"reyloCHParam": {src: `// reyloCHParam is a parameter's text, as write gives it.
 func reyloCHParam[T any](name string, v T, write func(T, bool) (string, error)) reyloCHText {
 	text, err := write(v, true)
