@@ -674,8 +674,7 @@ function valueText(type: Named, v: unknown, name: string, path = ""): string {
       const calendar = local.getUTCFullYear() === Number(year) && local.getUTCMonth() === Number(month) - 1 && local.getUTCDate() === Number(day) && local.getUTCHours() === Number(hour) && local.getUTCMinutes() === Number(minute) && local.getUTCSeconds() === Number(second);
       if (!calendar || Number(offsetHours) > 23 || Number(offsetMinutes) > 59 || Number(offsetSeconds) > 59) fail('which takes an instant of the calendar ("2026-01-02T03:04:05.123Z")');
       const offset = (sign === "-" ? -1 : 1) * (Number(offsetHours) * 3600 + Number(offsetMinutes) * 60 + Number(offsetSeconds));
-      // The digits past the type's own would be dropped, without an error.
-      if (fraction.slice(digits).replace(/0+$/, "") !== "") fail(`which keeps ${digits} digit${digits === 1 ? "" : "s"} after the second`);
+      // The digits past the type's own are dropped, as the server drops them: a clock's are finer.
       const second64 = 10n ** BigInt(digits);
       const ticks = (BigInt(local.getTime() / 1000) - BigInt(offset)) * second64 + BigInt(fraction.slice(0, digits).padEnd(digits, "0") || "0");
       // Its seconds since 1970, which no zone changes, in five digits or more: ClickHouse reads a
