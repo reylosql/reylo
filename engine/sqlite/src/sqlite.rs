@@ -976,6 +976,7 @@ fn content(ty: &Ty) -> Type {
             let ty = content(of);
             narrow_inside(&ty, values).unwrap_or(ty)
         }
+        Ty::Scalar { name } if name == TRUTH => Type::boolean(),
         Ty::Scalar { name } if name == LAX => Type::union(vec![int64(), real()]).named("INTEGER"),
         Ty::Scalar { name } if name == "int8" => Type::union(vec![int64(), real()]).named("BIGINT"),
         other => {
@@ -1176,6 +1177,10 @@ const LAX: &str = "lax_integer";
 /// ([`wide`]): exactly that INTEGER, under `BIGINT`, which the run time reads as a BigInt. Unlike a
 /// 64-bit column's `int8`, it never holds a REAL, and a parameter beside one is an INTEGER's.
 const WIDE: &str = "wide_integer";
+
+/// A value inside a document that a column of it gives as a truth value ([`Analyzer::truth`]), one SQLite
+/// computes or a column declared BOOLEAN holds: SQLite writes it there as 1 or 0.
+const TRUTH: &str = "truth";
 
 /// A value of an INTEGER column outside a STRICT table, or of one of its subqueries' or views', as
 /// [`LAX`]; any other type as it is.
@@ -3360,7 +3365,8 @@ impl Analyzer<'_> {
     fn json_fact_here(&self, n: &Node, scope: &ScopeStack) -> JsonFact {
         let plain = || {
             let f = self.type_of(n, scope);
-            JsonFact { ty: in_json(&f.ty), non_null: f.non_null, carry: Carry::No }
+            let ty = if self.truth(n, scope, true) { Ty::Scalar { name: TRUTH.into() } } else { in_json(&f.ty) };
+            JsonFact { ty, non_null: f.non_null, carry: Carry::No }
         };
         let any = JsonFact { ty: Ty::Unknown, non_null: false, carry: Carry::Maybe };
         // A writer inside a value of any JSON is still refused for the blob it writes: typing the

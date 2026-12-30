@@ -3672,6 +3672,9 @@ fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysq
                 // column), which a document holds as a null, unless the JSON Schema a CHECK holds
                 // it to refuses null; at the top it is the column's value.
                 let non_null = (flagged(c) || found.is_some_and(|f| f.certain)) && !(inside && may_be_json_null(&ty));
+                // A truth value the server writes as its integer, or may, is one by the name a column of
+                // one takes: core's table of JSON writers says a client reads it so.
+                let ty = if plan.truths.contains(&(*probe, *index)) && crate::mysql_types::has_integer(&ty) { ty.named("tinyint(1)") } else { ty };
                 if plan.either.contains(&(*probe, *index)) && crate::mysql_types::has_integer(&ty) {
                     (Type::union(vec![Type::boolean(), ty]), non_null)
                 } else {

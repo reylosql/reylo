@@ -47,6 +47,9 @@ pub struct Plan {
     /// The leaves the document may hold as `true` or `false` or as the server's integer: a truth
     /// value the document's function may read a copy of, and an expression not known to be a number.
     pub either: Vec<(usize, usize)>,
+    /// The leaves whose expression is a truth value, as a column of it is ([`truths`]), whichever the
+    /// document holds of the three: `true`, the integer, or either.
+    pub truths: Vec<(usize, usize)>,
     /// The leaves whose expression calls one of [`crate::mysql::BIT_DIGITS`], which over BITs alone
     /// writes the digits of the BIT's number as a BIT's bytes.
     pub digits: Vec<(usize, usize)>,
@@ -141,7 +144,7 @@ fn planned(q: &Query, columns: &Columns, apart: bool) -> Option<Plan> {
     // aggregate's arguments valid under its GROUP BY, which a probe of them carries ([`group_of`]).
     let groups = group_of(select).into_iter().map(|g| (0, g)).collect();
     let rolled = usize::from(crate::mysql_nulls::rolls_up(&select.group_by));
-    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), booleans: Vec::new(), either: Vec::new(), digits: Vec::new(), aggregates: Vec::new(), follows: Vec::new(), members: Vec::new(), member_items: Vec::new(), sources: Vec::new(), reads: Reads::Itself, has_rows, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), folded: HashSet::new(), rowless: HashSet::new(), aggregated: HashSet::new(), nulled_rows: Vec::new(), branches: crate::mysql_branches::MAX, position: Position::Column, apart, in_tuple: false, in_choice: false, place: 0 };
+    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), booleans: Vec::new(), either: Vec::new(), truths: Vec::new(), digits: Vec::new(), aggregates: Vec::new(), follows: Vec::new(), members: Vec::new(), member_items: Vec::new(), sources: Vec::new(), reads: Reads::Itself, has_rows, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), folded: HashSet::new(), rowless: HashSet::new(), aggregated: HashSet::new(), nulled_rows: Vec::new(), branches: crate::mysql_branches::MAX, position: Position::Column, apart, in_tuple: false, in_choice: false, place: 0 };
     b.over_no_rows(0, q);
     let mut columns = Vec::new();
     for (place, item) in select.projection.iter().enumerate() {
@@ -189,7 +192,7 @@ fn planned(q: &Query, columns: &Columns, apart: bool) -> Option<Plan> {
     b.wanted.sort_unstable();
     b.wanted.dedup();
     let sources = sources.into_iter().map(|(_, tables)| tables).collect();
-    Some(Plan { columns, probes, shared, booleans: b.booleans, either: b.either, digits: b.digits, aggregates: b.aggregates, plain, never_null: HashSet::new(), follows: b.follows, wanted: b.wanted, members: b.members, member_items: b.member_items, sources })
+    Some(Plan { columns, probes, shared, booleans: b.booleans, either: b.either, truths: b.truths, digits: b.digits, aggregates: b.aggregates, plain, never_null: HashSet::new(), follows: b.follows, wanted: b.wanted, members: b.members, member_items: b.member_items, sources })
 }
 
 /// The GROUP BY the probe of a query's own expressions outside an aggregate's arguments carries:
@@ -580,6 +583,7 @@ struct Builder<'a> {
     drafts: Vec<Draft>,
     booleans: Vec<(usize, usize)>,
     either: Vec<(usize, usize)>,
+    truths: Vec<(usize, usize)>,
     digits: Vec<(usize, usize)>,
     aggregates: Vec<((usize, usize), Expr)>,
     follows: Vec<((usize, usize), (usize, usize))>,
@@ -729,7 +733,7 @@ struct Wrap {
 /// entries name a draft's values.
 struct Mark {
     items: Vec<(usize, bool)>,
-    leaves: [usize; 6],
+    leaves: [usize; 7],
 }
 
 impl Builder<'_> {
@@ -1284,7 +1288,7 @@ impl Builder<'_> {
     fn mark(&self) -> Mark {
         Mark {
             items: self.drafts.iter().map(|d| (d.items.len(), d.shared)).collect(),
-            leaves: [self.booleans.len(), self.either.len(), self.digits.len(), self.aggregates.len(), self.follows.len(), self.members.len()],
+            leaves: [self.booleans.len(), self.either.len(), self.truths.len(), self.digits.len(), self.aggregates.len(), self.follows.len(), self.members.len()],
         }
     }
 
@@ -1296,9 +1300,10 @@ impl Builder<'_> {
             draft.items.truncate(items);
             draft.shared = shared;
         }
-        let [booleans, either, digits, aggregates, follows, members] = mark.leaves;
+        let [booleans, either, truths, digits, aggregates, follows, members] = mark.leaves;
         self.booleans.truncate(booleans);
         self.either.truncate(either);
+        self.truths.truncate(truths);
         self.digits.truncate(digits);
         self.aggregates.truncate(aggregates);
         self.follows.truncate(follows);
@@ -1430,6 +1435,9 @@ impl Builder<'_> {
             Written::Truth if itself => self.booleans.push((probe, index)),
             Written::Number => {}
             _ => self.either.push((probe, index)),
+        }
+        if bit(e) == Bit::Truth {
+            self.truths.push((probe, index));
         }
         if crate::mysql::bit_digits(e) {
             self.digits.push((probe, index));

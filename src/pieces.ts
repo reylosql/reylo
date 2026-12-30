@@ -9,7 +9,7 @@ import { cloneJson, validate, withDefaults, type describes, type Format } from "
 import type { Check } from "./checks.ts";
 import { prepareRows, rowsOf, variant, type Members, type Structured } from "./rows.ts";
 import { required, type Read, type Write } from "./statement.ts";
-import { exactJson, needsReading, numbersInJson, ParameterError, type JsonCodec, type JsonNumbers, type Kind } from "./values.ts";
+import { exactJson, exactly, needsReading, numbersInJson, ParameterError, type JsonLeaf, type JsonNumbers, type Kind, type LeafReader } from "./values.ts";
 
 /** A document from its text with its numbers' texts, where it holds a decimal. `parsed` says the driver read it itself. */
 export const readExactJson = (v: any, _?: string, parsed?: boolean, holder?: object, key?: string | number): unknown => (typeof v === "string" && !parsed ? exactJson(v, holder, key) : v);
@@ -17,24 +17,31 @@ export const readExactJson = (v: any, _?: string, parsed?: boolean, holder?: obj
 /** Whether an array is of the JSON a schema describes (src/json-schema.ts, `describes`), which only a plan that lets one nest asks (`JsonNumbers`, `nested`). */
 type Matches = typeof describes;
 
-/** A document read by `read`, and by `plan` where it holds a value that needs it. */
-const planned = (read: Read, plan: JsonNumbers, matches: Matches | undefined, codecOf?: (column: string) => JsonCodec): Read => {
-  const needs = needsReading(plan);
+/** A document read by `read`, and by `plan` where it holds a value that needs it, each value of a codec's or a column's by the reader `readerOf` gives. */
+const planned = (read: Read, plan: JsonNumbers, matches: Matches | undefined, readerOf?: (at: JsonLeaf) => LeafReader): Read => {
+  const needs = needsReading(plan, readerOf);
   return (v, column, exact) => {
-    const held = [read(v, column, exact)], codec = codecOf?.(column);
-    return needs(held, 0, held[0], codec) ? numbersInJson(held[0], plan, column, codec, matches, typeof v === "string" ? v : undefined) : held[0];
+    const doc = read(v, column, exact), text = typeof v === "string" ? v : undefined;
+    let held = doc;
+    if (needs !== undefined && text !== undefined && typeof doc === "object" && doc !== null) {
+      if (!needs([doc], 0, doc, column)) return doc;
+      held = (exactly(text) ?? [read(v, column, exact)])[0];
+    }
+    return numbersInJson(held, plan, column, readerOf && ((at, written, where) => readerOf(at)(written, column, where)), matches, text);
   };
 };
 /** A document read by `read`, with the integers and the decimals `plan` places in it, whose every digit JSON.parse would not keep. */
 export const numbersReader = (read: Read, plan: JsonNumbers, matches?: Matches): Read => planned(read, plan, matches);
 /** The same, each decimal and each date's and time's text as `js.codecs` gives a column's. */
-export const codedNumbersReader = (read: Read, plan: JsonNumbers, libraries?: Libraries, matches?: Matches): Read => planned(read, plan, matches, (column) => (codec, text, where = "") => decodeCodec(codec as Codec, text, column, libraries, where));
-/** The same, and text of a type whose column gives another value as the column's is read: by the one of `readers` of its kind, none where the text is the value a codec takes, and then by its codecs. */
+export const codedNumbersReader = (read: Read, plan: JsonNumbers, libraries?: Libraries, matches?: Matches): Read => planned(read, plan, matches, coded(libraries));
+/** The reader of a value a codec reads by itself. */
+const coded = (libraries: Libraries | undefined) => (codec: JsonLeaf): LeafReader => (written, column, where = "") => decodeCodec(codec as Codec, written, column, libraries, where);
+/** The same, and a value whose column gives another than the JSON as the column's is read: by the one of `readers` of its kind, none where the JSON is the value a codec takes, and then by its codecs. */
 export const columnNumbersReader = (read: Read, plan: JsonNumbers, readers: Readonly<Record<Kind, Read | undefined>>, libraries?: Libraries, matches?: Matches): Read =>
-  planned(read, plan, matches, (column) => (at, text, where = "") => {
-    if (typeof at === "string") return decodeCodec(at as Codec, text, column, libraries, where);
-    const own = readers[at.column], v = own ? own(text, column) : text;
-    return at.codec === undefined ? v : decodePlan(at.codec, v, column, libraries, where);
+  planned(read, plan, matches, (at) => {
+    if (typeof at === "string") return coded(libraries)(at);
+    const own = readers[at.column] ?? ((v) => v), codec = at.codec;
+    return codec === undefined ? (written, column) => own(written, column) : (written, column, where = "") => decodePlan(codec, own(written, column), column, libraries, where);
   });
 
 /** A column's value as `js.codecs` gives its family. */

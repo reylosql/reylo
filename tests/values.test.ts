@@ -321,7 +321,7 @@ test("timestamptz: the instant's ISO 8601 text in UTC, the fraction in six digit
 
 test("timestamptz: the text read by position is the pattern's, for every server text and for text that is not one", () => {
   // The reading by pattern alone, as `instant` was before it read the usual text by position.
-  const TSTZ = /^(\d{4,})-(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d)(\.\d{1,6})?([+-])(\d\d|1\d\d)(?::(\d\d))?(?::(\d\d))?( BC)?$/;
+  const TSTZ = /^(\d{4,})-(\d\d)-(\d\d)[ T](\d\d):(\d\d):(\d\d)(\.\d{1,6})?([+-])(\d\d|1\d\d)(?::(\d\d))?(?::(\d\d))?( BC)?$/;
   const pad = (n: number, width = 2) => String(n).padStart(width, "0");
   const isoYear = (y: number) => (y >= 0 && y <= 9999 ? pad(y, 4) : `${y < 0 ? "-" : "+"}${pad(Math.abs(y), 6)}`);
   const daysFromCivil = (y: number, m: number, d: number) => {
@@ -360,7 +360,8 @@ test("timestamptz: the text read by position is the pattern's, for every server 
   const random = () => ((seed = (Math.imul(seed ^ (seed >>> 15), 0x2c1b3c6d) + 0x6d2b79f5) | 0) >>> 0) / 2 ** 32;
   const int = (lo: number, hi: number) => lo + Math.floor(random() * (hi - lo + 1));
   const pick = <T,>(xs: readonly T[]): T => xs[int(0, xs.length - 1)]!;
-  const DAYS = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  // The days of a month, a leap year's February among them, 1 BC being year 0.
+  const days = (year: number, month: number) => (month === 2 ? (year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0) ? 29 : 28) : [4, 6, 9, 11].includes(month) ? 30 : 31);
   // What the server writes in DateStyle ISO: a year of four digits or more (` BC` before 1 AD), a
   // fraction of up to six digits, an offset in hours, minutes or seconds (a zone's local mean time).
   const serverText = () => {
@@ -370,13 +371,14 @@ test("timestamptz: the text read by position is the pattern's, for every server 
     const fraction = random() < 0.5 ? "" : `.${String(int(0, 999999)).padStart(6, "0").slice(0, int(1, 6))}`;
     const sign = random() < 0.5 ? "+" : "-";
     const zone = random();
-    const offset = `${sign}${pad(int(0, 15))}${zone < 0.6 ? "" : `:${pad(int(0, 59))}${zone < 0.85 ? "" : `:${pad(int(0, 59))}`}`}`;
-    return `${pad(year, 4)}-${pad(month)}-${pad(int(1, DAYS[month - 1]!))} ${pad(int(0, 23))}:${pad(int(0, 59))}:${pad(int(0, 59))}${fraction}${offset}${kind >= 0.9 ? " BC" : ""}`;
+    const offset = zone < 0.1 ? "+00:00" : `${sign}${pad(int(0, 15))}${zone < 0.6 ? "" : `:${pad(int(0, 59))}${zone < 0.85 ? "" : `:${pad(int(0, 59))}`}`}`;
+    // A `T` parts the date and the time inside JSON.
+    return `${pad(year, 4)}-${pad(month)}-${pad(int(1, days(kind < 0.9 ? year : 1 - year, month)))}${random() < 0.7 ? " " : "T"}${pad(int(0, 23))}:${pad(int(0, 59))}:${pad(int(0, 59))}${fraction}${offset}${kind >= 0.9 ? " BC" : ""}`;
   };
   // A server text with one character changed, taken out or put in: text the pattern refuses, or reads otherwise.
   const CHARS = "0123456789-+:. BCTZx";
   const mutated = () => {
-    const t = serverText();
+    const t = serverText().replace("T", " ");
     const at = int(0, t.length - 1);
     const op = random();
     return op < 0.5 ? t.slice(0, at) + pick([...CHARS]) + t.slice(at + 1) : op < 0.75 ? t.slice(0, at) + t.slice(at + 1) : t.slice(0, at) + pick([...CHARS]) + t.slice(at);

@@ -93,11 +93,12 @@ export type JsonDecimal = "decimal" | `decimal:${string}`;
 export type JsonText = "instant" | "zoned_datetime" | "datetime" | "date" | "time" | "duration";
 
 /**
- * Text inside a JSON value that a column of its type gives as another value, read as that column's is:
- * by the reader of the column's kind (src/pieces.ts, `columnNumbersReader`), and then the codecs
- * `js.codecs` gives the column (src/codecs.ts, `textCodec`).
+ * A value inside a JSON value that a column of its type gives as another value than the JSON, read as
+ * that column's is: by the reader of the column's kind (src/pieces.ts, `columnNumbersReader`), and then the
+ * codecs `js.codecs` gives the column (src/codecs.ts, `textCodec`). It is text there, or `of` a number or a
+ * truth value, as MySQL and SQLite write the one for the other.
  */
-export type JsonColumn = { readonly column: Kind; readonly codec?: Plan };
+export type JsonColumn = { readonly column: Kind; readonly codec?: Plan; readonly of?: "number" | "boolean" };
 
 /** The text Postgres writes inside a document for a decimal's NaN and infinities, which a decimal column's text is too. */
 export const NON_FINITE_TEXT: readonly string[] = ["NaN", "Infinity", "-Infinity"];
@@ -116,7 +117,7 @@ export const isDecimal = (at: JsonNumbers | false | null | undefined): at is Jso
 export const isColumn = (at: JsonNumbers | false | null | undefined): at is JsonColumn => typeof at === "object" && at !== null && "column" in at;
 
 /** Whether a plan's reading is of text, by its codec or as a column's. */
-export const isText = (at: JsonNumbers | false | null | undefined): at is JsonText | JsonColumn => isColumn(at) || (typeof at === "string" && at !== "bigint" && at !== "unrounded" && !(at in WIDEST) && !isDecimal(at));
+export const isText = (at: JsonNumbers | false | null | undefined): at is JsonText | JsonColumn => (isColumn(at) && at.of === undefined) || (typeof at === "string" && at !== "bigint" && at !== "unrounded" && !(at in WIDEST) && !isDecimal(at));
 
 /** Whether a plan holds a reading `is` picks. */
 export function holdsLeaf(at: JsonNumbers | false | null | undefined, is: (at: JsonNumbers) => boolean): boolean {
@@ -261,10 +262,10 @@ function keepTexts(v: object, quoted: object): void {
  * why itself once it knows the place.
  */
 class Refused {
-  readonly value: number | string;
+  readonly value: any;
   readonly at: JsonNumbers;
   readonly path: string[] = [];
-  constructor(value: number | string, at: JsonNumbers) {
+  constructor(value: string | number | boolean, at: JsonNumbers) {
     this.value = value;
     this.at = at;
   }
@@ -277,8 +278,12 @@ class Refused {
  */
 const WIDEST = { integer: 9223372036854775808, unsigned: 18446744073709551616, unbounded: Infinity };
 
-/** How a value's text inside a document becomes the value its codec gives it (src/codecs.ts, `decodeCodec`) or its column's reader does, an error naming `where` in the document it stands. */
-export type JsonCodec = (at: JsonDecimal | JsonText | JsonColumn, text: string, where?: string) => unknown;
+/** How a value's text inside a document, or the number or the truth value it is, becomes the value its codec gives it (src/codecs.ts, `decodeCodec`) or its column's reader does, an error naming `where` in the document it stands. */
+export type JsonCodec = (at: JsonLeaf, written: any, where?: string) => unknown;
+/** A reading by a codec or by a column's reader. */
+export type JsonLeaf = JsonDecimal | JsonText | JsonColumn;
+/** `JsonCodec` of one reading, for any column. */
+export type LeafReader = (written: any, column: string, where?: string) => unknown;
 
 /**
  * What a walk of one value reads by, its column, its codecs and, where the plan holds
@@ -318,7 +323,7 @@ export function numbersInJson(v: unknown, at: JsonNumbers, column = "", codec?: 
   } catch (e) {
     if (!(e instanceof Refused)) throw e;
     const where = e.path.length ? ` at /${e.path.reverse().join("/")}` : "";
-    if (isDecimal(e.at) ? typeof e.value === "string" : isText(e.at)) return codec!(e.at as JsonDecimal | JsonText | JsonColumn, String(e.value), where);
+    if (isDecimal(e.at) ? typeof e.value === "string" : isText(e.at) || isColumn(e.at)) return codec!(e.at as JsonLeaf, e.value, where);
     if (typeof e.value === "string") throw new DecodeError(`Column "${column}" holds, inside its JSON${where}, the number ${e.value}, whose digits a JavaScript number wouldn't keep. A decimal may stand there beside a value of another type, so Reylo refuses it rather than return it rounded. Write the decimal into the document as text (a cast to text) to read it exactly.`);
     if (e.at === "bigint" && (!Number.isInteger(e.value) || Math.abs(e.value) > WIDEST.unsigned)) throw new DecodeError(`Column "${column}" holds, inside its JSON${where}, the number ${e.value}, and its type there is a 64-bit integer. Write it into the document as text (a cast to text) to read it as it is.`);
     if (e.at === "bigint" || isDecimal(e.at) || e.at === "unrounded") throw new DecodeError(`Column "${column}" holds, inside its JSON${where}, the ${e.at === "bigint" ? "integer" : "decimal"} ${e.at === "bigint" ? BigInt(e.value) : e.value}, whose digits were read as a JavaScript number before Reylo could read their text (by a driver that parses JSON itself, or a JavaScript runtime whose JSON.parse gives no source text), so it may have been another one. Write it into the document as text (a cast to text) to read it exactly.`);
@@ -332,7 +337,7 @@ export function numbersInJson(v: unknown, at: JsonNumbers, column = "", codec?: 
  * The value `text` holds, read with its numbers' texts as the one item of an array, in which a lone
  * number has a text too; undefined for text that is no JSON, as a Postgres array's and a row value's.
  */
-function exactly(text: string): unknown[] | undefined {
+export function exactly(text: string): unknown[] | undefined {
   try {
     return exactJson(`[${text}]`) as unknown[];
   } catch {
@@ -341,54 +346,58 @@ function exactly(text: string): unknown[] | undefined {
 }
 
 /** One step of a pass over a parsed JSON value (`needsReading`): `v`, which `holder` holds at `key`. */
-type Step = (holder: object, key: string | number, v: unknown, codec?: JsonCodec) => boolean;
+type Step = (holder: object, key: string | number, v: unknown, column: string) => boolean;
 
 /**
- * Whether a parsed JSON value holds one that `numbersInJson` alone reads at `at`: a number past
- * 2^53 - 1 where an integer stands, a number or text where a decimal does, an array in an array a
- * plan holds to its levels, or one it refuses. Few documents do, and asking costs a small part of the
- * walk, so a reader asks first (src/pieces.ts), by a function made for its plan. On its way it reads
- * each 64-bit integer and each date's and time's text, in place, which `numbersInJson` then leaves
- * as it is. It reads none in a document whose schemas are asked which describes it (`nested`), which
- * they are of the JSON the database wrote, nor in one that holds a column's own value (`JsonColumn`),
- * an array or an object that a second pass would take for the document's.
+ * Whether a parsed JSON value holds one that `numbersInJson` alone reads at `at`: an integer past
+ * 2^53 - 1, which only the text it was parsed from holds, an array in an array a plan holds to its levels, or one its
+ * reader refuses, whose error names its place. Few documents do, and asking costs a small part of the walk, so a
+ * reader asks first (src/pieces.ts), by a function made for its plan. On its way it reads each other
+ * value in place, once, so a document it stops in is read again from its text. Undefined where
+ * `numbersInJson` reads every document: a decimal is read from its digits, and the schemas of `nested` are asked
+ * which describes a document of the JSON the database wrote.
  */
-export function needsReading(at: JsonNumbers): Step {
-  return holdsLeaf(at, isColumn) ? () => true : stepOf(at);
+export function needsReading(at: JsonNumbers, readerOf?: (at: JsonLeaf) => LeafReader): Step | undefined {
+  return holdsLeaf(at, (at) => isDecimal(at) || at === "unrounded") || holdsNests(at) ? undefined : stepOf(at, readerOf);
 }
 
-/** `needsReading`, for a plan that holds no column's own value. */
-function stepOf(at: JsonNumbers): Step {
-  if (typeof at === "string") {
-    if (isDecimal(at)) return (_, __, v) => typeof v === "number" || typeof v === "string";
-    return at === "unrounded" ? (_, __, v) => typeof v === "number" : at === "bigint" ? readWhole : isText(at) ? readText(at) : holdsWide;
-  }
-  if ("column" in at) return () => true;
+/** Whether a plan asks its schemas which describes a document. */
+function holdsNests(at: JsonNumbers | false | null | undefined): boolean {
+  if (!at || typeof at === "string" || "column" in at) return false;
+  if ("either" in at) return at.nested !== undefined || at.either.some(holdsNests);
+  return "items" in at ? holdsNests(at.items) || (at.elements ?? []).some(holdsNests) : at.keys.some(([, inner]) => holdsNests(inner)) || holdsNests(at.others);
+}
+
+/** `needsReading`, for the values at one place. */
+function stepOf(at: JsonNumbers, readerOf: ((at: JsonLeaf) => LeafReader) | undefined): Step {
+  if (isColumn(at) || isText(at)) return readerOf === undefined ? () => false : readLeaf(writtenAs(at), readerOf(at));
+  if (typeof at === "string") return at === "bigint" ? readWhole : holdsWide;
   if ("either" in at) {
-    if (at.nested) return () => true;
-    const each = at.either.map((inner) => [inner, stepOf(inner)] as const);
-    // Each that reads a value of its kind, as the database wrote it, reads what the one before it left there.
-    return (holder, key, v, codec) => {
+    const each = at.either.map((inner) => [inner, stepOf(inner, readerOf)] as const);
+    const text = each.find(([inner]) => isText(inner))?.[1];
+    return (holder, key, v, column) => {
+      // All the text at a place is read by one reading, whose value, a number too, is none of the others'.
+      if (typeof v === "string") return text !== undefined && text(holder, key, v, column);
       const kind = kindOf(v);
-      return each.some(([inner, step]) => readsKind(inner, kind) && step(holder, key, (holder as Record<string | number, unknown>)[key], codec));
+      return each.some(([inner, step]) => readsKind(inner, kind) && step(holder, key, (holder as Record<string | number, unknown>)[key], column));
     };
   }
-  const of = (inner: JsonNumbers | false | null | undefined): Step => (inner ? stepOf(inner) : () => false);
+  const of = (inner: JsonNumbers | false | null | undefined): Step => (inner ? stepOf(inner, readerOf) : () => false);
   if ("items" in at) {
     const items = of(at.items), elements = (at.elements ?? []).map(of), first = elements.length;
     const levels = at.flat === true || at.deep === true;
-    return (_, __, v, codec) => {
+    return (_, __, v, column) => {
       if (!Array.isArray(v)) return false;
       if (levels && v.some(Array.isArray)) return true;
       // Most lists hold numbers, whose check an engine runs without a call, here and in an object.
       if (items === holdsWide) for (let i = first; i < v.length; i++) { if (isWide(v[i])) return true; }
       else if (items === readWhole) for (let i = first; i < v.length; i++) { const x: unknown = v[i]; if (typeof x === "number") { if (!Number.isSafeInteger(x)) return true; v[i] = BigInt(x); } }
-      else if (at.items) for (let i = first; i < v.length; i++) if (items(v, i, v[i], codec)) return true;
-      return elements.some((step, i) => step(v, i, v[i], codec));
+      else if (at.items) for (let i = first; i < v.length; i++) if (items(v, i, v[i], column)) return true;
+      return elements.some((step, i) => step(v, i, v[i], column));
     };
   }
   const names = at.keys.map(([key]) => key), named = new Set(names), inner = at.keys.map(([, inner]) => of(inner)), others = of(at.others);
-  return (_, __, v, codec) => {
+  return (_, __, v, column) => {
     // An array in another arm of a union has indexes, not object keys.
     if (v === null || typeof v !== "object" || Array.isArray(v)) return false;
     const o = v as Record<string, unknown>;
@@ -398,9 +407,9 @@ function stepOf(at: JsonNumbers): Step {
         if (typeof x !== "number") continue;
         if (!Number.isSafeInteger(x)) return true;
         o[name] = BigInt(x);
-      } else if (step === holdsWide ? isWide(x) : step(o, name, x, codec)) return true;
+      } else if (step === holdsWide ? isWide(x) : step(o, name, x, column)) return true;
     }
-    return at.others !== undefined && Object.keys(o).some((key) => !named.has(key) && others(o, key, o[key], codec));
+    return at.others !== undefined && Object.keys(o).some((key) => !named.has(key) && others(o, key, o[key], column));
   };
 }
 
@@ -410,11 +419,15 @@ const holdsWide: Step = (_, __, v) => isWide(v);
 /** A 64-bit integer as a BigInt, one past 2^53 - 1 left to the text it was read from. */
 const readWhole: Step = (holder, key, v) => typeof v === "number" && (!Number.isSafeInteger(v) || !put(holder, key, BigInt(v)));
 
-/** Text as its codec gives it, one the codec refuses left to be refused with its place. */
-const readText = (at: JsonText | JsonColumn): Step => (holder, key, v, codec) => {
-  if (typeof v !== "string" || codec === undefined) return false;
+/** The JSON type of the values a reading of text or of a column's reads. */
+const writtenAs = (at: JsonText | JsonColumn) => (typeof at === "string" ? "string" : (at.of ?? "string"));
+
+/** A value of the JSON type `written` as its codec or its column's reader gives it, one that refuses it left to be refused with its place. */
+const readLeaf = (written: string, reader: LeafReader): Step => (holder, key, v, column) => {
+  if (typeof v !== written) return false;
   try {
-    return !put(holder, key, codec(at, v));
+    const value = reader(v, column);
+    return value !== v && !put(holder, key, value);
   } catch {
     return true;
   }
@@ -521,7 +534,7 @@ function read(v: unknown, at: JsonNumbers, walk: Walk, holder: object | undefine
     else return v;
     return at === "decimal" ? text : coded(text, at, walk);
   }
-  if (typeof at === "string" || "column" in at) return typeof v === "string" ? coded(v, at, walk) : v;
+  if (typeof at === "string" || "column" in at) return typeof v === writtenAs(at) ? coded(v as string | number | boolean, at, walk) : v;
   if (v === null || typeof v !== "object") return v;
   if ("items" in at) {
     if (!Array.isArray(v)) return v;
@@ -568,13 +581,13 @@ function read(v: unknown, at: JsonNumbers, walk: Walk, holder: object | undefine
   return v;
 }
 
-/** A value's text as the codec or the column's reader at `at` gives it, refused with its place where that refuses it. */
-function coded(text: string, at: JsonDecimal | JsonText | JsonColumn, walk: Walk): unknown {
-  if (walk.codec === undefined) return text;
+/** A value's text, or the value as the database wrote it, as the codec or the column's reader at `at` gives it, refused with its place where that refuses it. */
+function coded(written: string | number | boolean, at: JsonLeaf, walk: Walk): unknown {
+  if (walk.codec === undefined) return written;
   try {
-    return walk.codec(at, text);
+    return walk.codec(at, written);
   } catch (e) {
-    throw e instanceof DecodeError ? new Refused(text, at) : e;
+    throw e instanceof DecodeError ? new Refused(written, at) : e;
   }
 }
 
@@ -1048,11 +1061,21 @@ export function money(x: string): string {
   throw new DecodeError(`The database wrote a money value as ${JSON.stringify(x)}, which is not the C locale's form ($1,234.56): the connection's lc_monetary names another locale, set on the session, the role or the database. Reylo reads the C locale's alone, so set it there (set lc_monetary = 'C'), or cast the column to numeric in the statement.`);
 }
 
+/** Whether a text is of a year of four digits, `2026-10-…`, and ends in a digit, as one BC doesn't: nearly every date is. */
+const plainYear = (x: string): boolean => x.charCodeAt(4) === 45 && x.charCodeAt(7) === 45 && digits(x, 0, 4) && isDigit(x, x.length - 1);
+
 /** `2026-10-20` as it is; `0002-06-01 BC` → `-000001-06-01` and `12345-01-01` → `+012345-01-01` (`isoDate`). */
-const date: Decoder = (x) => isoDate(isoStyle(x));
+const date: Decoder = (x) => (x.length === 10 && plainYear(x) ? x : isoDate(isoStyle(x)));
 
 /** `2026-10-20 10:00:00.5` → `2026-10-20T10:00:00.500000`, its year as a date's (`isoDate`) and its fraction six digits (`sixDigits`); `infinity` as written. */
-const timestamp: Decoder = (x) => sixDigits(isoDate(isoStyle(x).replace(" ", "T")));
+const timestamp: Decoder = (x) => {
+  // The server's usual text, of 19 characters or a fraction past them.
+  if (x.length >= 19 && x.length <= 26 && plainYear(x) && (x.length === 19 || x.charCodeAt(19) === 46)) {
+    const t = x.charCodeAt(10) === 84 ? x : `${x.slice(0, 10)}T${x.slice(11)}`;
+    return x.length === 26 ? t : x.length === 19 ? `${t}.000000` : t.padEnd(26, "0");
+  }
+  return sixDigits(isoDate(isoStyle(x).replace(" ", "T")));
+};
 
 /**
  * A Postgres `timestamp`'s ISO 8601 text with a fraction of six digits, the microseconds Postgres
@@ -1074,7 +1097,7 @@ const micros = (fraction: string) => (fraction === "" ? ".000000" : fraction.pad
 // (wiki/driver-decoding/spike/postgres.md); and a Date holds milliseconds, not the server's
 // microseconds. So Reylo moves the wall-clock time to UTC itself, in whole seconds on a day count,
 // and keeps the fraction as the server wrote it.
-const TSTZ = /^(\d{4,})-(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d)(\.\d{1,6})?([+-])(\d\d|1\d\d)(?::(\d\d))?(?::(\d\d))?( BC)?$/;
+const TSTZ = /^(\d{4,})-(\d\d)-(\d\d)[ T](\d\d):(\d\d):(\d\d)(\.\d{1,6})?([+-])(\d\d|1\d\d)(?::(\d\d))?(?::(\d\d))?( BC)?$/;
 
 /** Days from 1970-01-01 to a date of the proleptic Gregorian calendar, year 0 being 1 BC (Howard Hinnant's days_from_civil). */
 function daysFromCivil(y: number, m: number, d: number): number {
@@ -1137,7 +1160,10 @@ export function instant(x: string): string {
   // third of the pattern's cost. Any other text (BC, a year outside those, infinity) is the
   // pattern's, and so is an instant in UTC outside those years, so that both give the same text.
   const n = x.length;
-  if (n < 22 || !digits(x, 0, 4) || x.charCodeAt(0) === 48 || x.charCodeAt(4) !== 45 || !digits(x, 5, 7) || x.charCodeAt(7) !== 45 || !digits(x, 8, 10) || x.charCodeAt(10) !== 32) return instantByPattern(x);
+  // Inside JSON, where a `T` parts the date and the time in every DateStyle, a session in UTC writes
+  // the value but for its zone.
+  if (n === 32 && x.charCodeAt(10) === 84 && x.charCodeAt(26) === 43 && x.charCodeAt(19) === 46 && x.charCodeAt(4) === 45 && x.charCodeAt(0) !== 48 && x.endsWith("+00:00")) return `${x.slice(0, 26)}Z`;
+  if (n < 22 || !digits(x, 0, 4) || x.charCodeAt(0) === 48 || x.charCodeAt(4) !== 45 || !digits(x, 5, 7) || x.charCodeAt(7) !== 45 || !digits(x, 8, 10) || (x.charCodeAt(10) !== 32 && x.charCodeAt(10) !== 84)) return instantByPattern(x);
   if (!digits(x, 11, 13) || x.charCodeAt(13) !== 58 || !digits(x, 14, 16) || x.charCodeAt(16) !== 58 || !digits(x, 17, 19)) return instantByPattern(x);
   let i = 19;
   if (x.charCodeAt(19) === 46) {
@@ -1152,7 +1178,16 @@ export function instant(x: string): string {
   if (!digits(x, i + 1, i + 3) || (zone >= 5 && !digits(x, i + 4, i + 6)) || (zone === 8 && !digits(x, i + 7, i + 9))) return instantByPattern(x);
   const fraction = i > 19 ? x.slice(19, i) : "";
   const offset = (sign === 45 ? -1 : 1) * (two(x, i + 1) * 3600 + (zone >= 5 ? two(x, i + 4) * 60 : 0) + (zone === 8 ? two(x, i + 7) : 0));
-  const seconds = daysFromCivil(two(x, 0) * 100 + two(x, 2), two(x, 5), two(x, 8)) * 86400 + two(x, 11) * 3600 + two(x, 14) * 60 + two(x, 17) - offset;
+  const [hour, minute, second] = [two(x, 11), two(x, 14), two(x, 17)];
+  const inDay = hour * 3600 + minute * 60 + second - offset;
+  // An instant of the same day in UTC keeps its date, which every month has up to its 28th, and one a
+  // whole number of hours from UTC its minutes and seconds.
+  const [month, monthDay] = [two(x, 5), two(x, 8)];
+  if (inDay >= 0 && inDay < 86400 && offset % 3600 === 0 && month > 0 && month <= 12 && monthDay > 0 && monthDay <= 28 && minute < 60 && second < 60) {
+    const day = x.charCodeAt(10) === 84 ? x.slice(0, offset === 0 ? i : 11) : `${x.slice(0, 10)}T${offset === 0 ? x.slice(11, i) : ""}`;
+    return `${day}${offset === 0 ? "" : `${TWO[hour - offset / 3600]}${x.slice(13, i)}`}${i === 26 ? "" : i === 19 ? ".000000" : "0".repeat(26 - i)}Z`;
+  }
+  const seconds = daysFromCivil(two(x, 0) * 100 + two(x, 2), two(x, 5), two(x, 8)) * 86400 + inDay;
   const days = Math.floor(seconds / 86400);
   const s = seconds - days * 86400;
   // `civilFromDays`, inline, without its array.

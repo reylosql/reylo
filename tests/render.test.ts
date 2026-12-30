@@ -543,10 +543,10 @@ test("a document needsReading passes over is one numbersInJson leaves as it is, 
   let [passed, read] = [0, 0];
   for (const plan of plans) {
     if (plan === null) continue;
-    const needs = needsReading(plan);
+    const needs = needsReading(plan, (at) => (text) => codec(at, text));
     for (const doc of docs) {
       const held = [JSON.parse(doc)];
-      if (needs(held, 0, held[0], codec)) read++;
+      if (needs === undefined || needs(held, 0, held[0], "doc")) read++;
       else {
         // What it read on its way is as numbersInJson reads it.
         assert.deepEqual(numbersInJson(exactJson(doc), plan, "doc", codec, describes), held[0], `${doc} at ${JSON.stringify(plan)}`);
