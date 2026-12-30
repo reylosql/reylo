@@ -1080,13 +1080,13 @@ mod tests {
     /// type named nowhere may have a cast, so it is any JSON value there, and its text elsewhere.
     #[test]
     fn inside_json_a_type_of_no_known_form_is_any_json() {
-        assert_eq!(Type::opaque("ltree").json_schema(IN_JSON), json!({"type": "string", "$comment": "pg type ltree"}));
-        assert_eq!(Type::opaque("money").json_schema(IN_JSON), json!({"type": "string", "$comment": "pg type money"}));
+        assert_eq!(Type::opaque("ltree").json_schema(IN_JSON), json!({"type": "string", "format": "postgres-ltree"}));
+        assert_eq!(Type::opaque("money").json_schema(IN_JSON), json!({"type": "string", "format": "postgres-money"}));
         assert_eq!(Type::opaque("public.unheard_of").json_schema(IN_JSON), json!({"$comment": "pg type public.unheard_of"}));
         assert_eq!(Type::opaque("public.unheard_of").json_schema(WIRE), json!({"type": "string", "$comment": "pg type public.unheard_of"}));
         // A built-in structure is known by its own label, which a composite of the user's, whose label is qualified, never has.
         let point = |name: &str| Type::structure(vec![field("x", Type::double(), false)]).named(name);
-        assert_eq!(point("point").json_schema(IN_JSON), json!({"type": "string", "$comment": "pg type point"}));
+        assert_eq!(point("point").json_schema(IN_JSON), json!({"type": "string", "format": "postgres-point"}));
         assert_eq!(point("public.point").json_schema(IN_JSON)["type"], json!("object"));
     }
 
@@ -1098,11 +1098,13 @@ mod tests {
         let wall = Type::new(Kind::DateTime(DateTimeType { tick: Some(MICROSECOND.into()), ..DateTimeType::default() })).named("datetime");
         let mysql = SchemaOptions::in_json(Dialect::Mysql);
         // MySQL writes a DATETIME or a TIMESTAMP with a space, which RFC 3339 refuses.
-        for ty in [&instant, &wall] {
-            assert_eq!(ty.json_schema(mysql)["pattern"], json!("^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?$"));
+        for (ty, format) in [(&instant, "mysql-timestamp"), (&wall, "mysql-datetime")] {
+            assert_eq!(ty.json_schema(mysql), json!({"type": "string", "format": format, "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?$"}));
         }
+        // SQL Server writes one as RFC 3339 does without its offset.
+        assert_eq!(wall.json_schema(SchemaOptions::in_json(Dialect::Sqlserver)), json!({"type": "string", "format": "date-time-local"}));
         assert_eq!(instant.json_schema(SchemaOptions::in_json(Dialect::Sqlserver)), json!({"type": "string", "format": "date-time"}));
-        assert_eq!(Type::bytes().named("varbinary").json_schema(mysql)["pattern"], json!("^base64:type[0-9]+:"));
+        assert_eq!(Type::bytes().named("varbinary").json_schema(mysql), json!({"type": "string", "format": "mysql-varbinary", "pattern": "^base64:type[0-9]+:"}));
         let set = Type::new(Kind::Array(ArrayType { distinct: true, ..ArrayType::of(Slot::non_null(Type::string())) })).named("set");
         assert_eq!(set.json_schema(mysql), json!({"type": "string"}));
         // MySQL has no NaN, and SQLite writes an infinity as the number 9e999.
@@ -1182,13 +1184,23 @@ mod tests {
         // SQL Server writes a datetimeoffset as RFC 3339.
         let offset = Type::new(Kind::ZonedDateTime(ZonedDateTimeType { tick: Some("1/10000000".into()), offset_only: true, ..ZonedDateTimeType::default() })).named("datetimeoffset");
         assert_eq!(offset.json_schema(SchemaOptions::in_json(Dialect::Sqlserver)), json!({"type": "string", "format": "date-time"}));
-        // SQLite's INTEGER that may hold a REAL is either number.
-        let either = Type::union(vec![Type::integer(64), Type::double()]);
-        assert_eq!(either.json_schema(SchemaOptions::in_json(Dialect::Sqlite))["anyOf"][1], json!({"type": "number"}));
+        // SQLite's INTEGER that may hold a REAL is either number, and only a column declared a 64-bit
+        // integer is one by its format, whichever it holds.
+        let sqlite = SchemaOptions::in_json(Dialect::Sqlite);
+        let either = |name: &str| Type::union(vec![Type::integer(64), Type::double()]).named(name).json_schema(sqlite);
+        assert_eq!(either("INTEGER"), json!({"anyOf": [{"type": "integer", "format": "sqlite-integer"}, {"type": "number"}]}));
+        assert_eq!(either("unsigned  big int(20)"), json!({"type": "number", "format": "int64"}));
+        assert_eq!(Type::integer(64).json_schema(sqlite), json!({"type": "integer", "format": "sqlite-integer"}));
+        assert_eq!(Type::integer(64).named("BIGINT").json_schema(sqlite), int64());
         // A box and a range are their text.
         let point = Type::structure(vec![field("x", Type::double(), false), field("y", Type::double(), false)]);
         assert_eq!(Type::structure(vec![field("high", point.clone(), false), field("low", point, false)]).named("box").json_schema(IN_JSON)["type"], json!("string"));
-        assert_eq!(Type::new(Kind::Range(crate::types::RangeType { subtype: Box::new(Type::integer(32)) })).named("int4range").json_schema(IN_JSON)["type"], json!("string"));
+        let range = |name: &str| Type::new(Kind::Range(crate::types::RangeType { subtype: Box::new(Type::integer(32)) })).named(name).json_schema(IN_JSON);
+        assert_eq!(range("int4range"), json!({"type": "string", "format": "postgres-int4range"}));
+        // A range a schema defines is its text too, of a name that says nothing to a reader.
+        assert_eq!(range("public.floors"), json!({"type": "string", "$comment": "pg type public.floors"}));
+        assert_eq!(Type::bytes().named("macaddr").json_schema(IN_JSON), json!({"type": "string", "format": "postgres-macaddr"}));
+        assert_eq!(Type::new(Kind::Duration(crate::types::DurationType { max: None, tick: None, infinity: true })).named("interval").json_schema(IN_JSON), json!({"type": "string", "format": "postgres-interval"}));
         // A row whose columns were not read is an object of them; two keys of one name keep the last.
         assert_eq!(Type::opaque("record").json_schema(IN_JSON), json!({"type": "object"}));
         let twice = Type::structure(vec![field("x", Type::string(), false), field("x", Type::integer(32), true)]);
@@ -1203,8 +1215,8 @@ mod tests {
         use crate::types::{DateTimeType, DateType, InstantType, TimeType, MICROSECOND};
         let pattern = |ty: Type| {
             let schema = ty.json_schema(IN_JSON);
-            let text = schema.get("anyOf").map_or(schema.clone(), |a| a[0].clone());
-            let re = regex::Regex::new(text["pattern"].as_str().unwrap()).unwrap();
+            assert!(schema["format"].as_str().unwrap().starts_with("postgres-"), "{schema}");
+            let re = regex::Regex::new(schema["pattern"].as_str().unwrap()).unwrap();
             move |text: &str| re.is_match(text)
         };
         let date = pattern(Type::new(Kind::Date(DateType { infinity: true, ..DateType::default() })));
@@ -1272,6 +1284,8 @@ mod tests {
         assert_eq!(short(&json!({"type": "array", "prefixItems": [{"type": "integer", "minimum": 0, "maximum": 255}, {"type": ["string", "null"]}], "items": false})), "[uint8, string?]");
         assert_eq!(short(&json!({"type": "integer", "minimum": 1, "maximum": 10})), "integer(1..10)");
         assert_eq!(short(&json!({"type": "integer", "format": "uint64", "minimum": 0})), "uint64");
+        // A database's own format is a name by itself, whatever pattern stands beside it.
+        assert_eq!(short(&json!({"type": "string", "format": "mysql-date", "pattern": "^[0-9-]+$"})), "mysql-date");
         assert_eq!((short(&json!(true)), short(&json!({})), short(&json!(false)), short(&json!({"type": "object"}))), ("any".into(), "any".into(), "never".into(), "object".into()));
     }
 

@@ -29,7 +29,7 @@ use crate::dialect::Dialect;
 use crate::host::{Host, Lazy};
 use crate::lex::{Lexed, Style};
 use crate::literal::{narrow, same_values, Literal};
-use crate::types::{ArrayType, IntegerType, Kind, Slot, StringType, Type};
+use crate::types::{ArrayType, IntegerType, JsonType, Kind, Slot, StringType, Type};
 use std::collections::{HashMap, HashSet};
 
 /// The diagnostic code of a use of a parameter whose type no other use's fits inside, nor it in theirs.
@@ -431,7 +431,8 @@ fn same(a: &Type, b: &Type) -> bool {
 
 /// Whether every value of `a` is a value of `b`, taken as it is: the same type, or one whose limits
 /// fall inside the other's, as a `varchar(10)` inside `text`, an `int4` inside an `int8`, an enum's
-/// labels inside text or another enum, or anything inside an untyped use. A pair whose values one
+/// labels inside text or another enum, JSON of a schema's formats inside the same JSON of none, or
+/// anything inside an untyped use. A pair whose values one
 /// converts (an integer read as a decimal, which an integer column rounds back) or that it cannot
 /// tell apart that way is not.
 fn within(a: &Type, b: &Type) -> bool {
@@ -441,6 +442,7 @@ fn within(a: &Type, b: &Type) -> bool {
     }
     match (&a.kind, &b.kind) {
         (Kind::String(a), Kind::String(b)) => text_within(a, b),
+        (Kind::Json(JsonType { content: None, schema: Some(x) }), Kind::Json(JsonType { content: None, schema: Some(y) })) => a.label == b.label && crate::schema_type::declares_more(x, y),
         (Kind::Integer(a), Kind::Integer(b)) => match (integer_ends(a, false), integer_ends(b, true)) {
             (Some((alo, ahi)), Some((blo, bhi))) => {
                 let low = blo.is_none_or(|blo| alo.is_some_and(|alo| alo >= blo));

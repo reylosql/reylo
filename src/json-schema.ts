@@ -37,6 +37,7 @@ function put(o: Record<string, unknown>, key: string, value: unknown): void {
  */
 export const withDefaults = (schema: Schema, value: unknown, formats?: Format): unknown => reading(formats, () => filled(schema, value));
 function filled(schema: Schema, value: unknown): unknown {
+  value = asJson(value);
   if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return value;
   const s = schema as Object_;
   let out = value;
@@ -146,6 +147,7 @@ const none: Evaluated = new Set();
  * one or for the schema's own.
  */
 function check(schema: Schema, value: unknown, path: string, out: Failure[], asserted = true, gather = false): Evaluated | undefined {
+  value = asJson(value);
   if (schema === true) return none;
   if (schema === false) return fail(out, path, "no value is allowed here");
   if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return none;
@@ -349,7 +351,7 @@ function equal(a: unknown, b: unknown): boolean {
   }
   const ka = writtenKeys(a as Object_);
   const kb = writtenKeys(b as Object_);
-  return ka.length === kb.length && ka.every((k) => holds(b as Object_, k) && equal((a as Object_)[k], (b as Object_)[k]));
+  return ka.length === kb.length && ka.every((k) => holds(b as Object_, k) && equal(item((a as Object_)[k]), item((b as Object_)[k])));
 }
 
 // The value is checked as the JSON it is stored as. JSON.stringify leaves out an object's key
@@ -357,7 +359,9 @@ function equal(a: unknown, b: unknown): boolean {
 // too, as null: a key left out that way is no key of the object, and such an item is null.
 const written = (v: unknown) => v !== undefined && typeof v !== "function" && typeof v !== "symbol";
 const holds = (o: Object_, key: string) => Object.prototype.hasOwnProperty.call(o, key) && written(o[key]);
-const item = (v: unknown) => (written(v) ? v : null);
+const item = (v: unknown) => (written(v) ? asJson(v) : null);
+/** A value as JSON.stringify writes it: what its own `toJSON()` gives, as a Temporal value's text under `js.codecs`, and any other as it is. */
+const asJson = (v: unknown): unknown => (v !== null && typeof v === "object" && typeof (v as { toJSON?: unknown }).toJSON === "function" ? (v as { toJSON(): unknown }).toJSON() : v);
 const writtenKeys = (o: Object_, keys = Object.keys(o)) => keys.filter((key) => written(o[key]));
 
 function duplicate(values: unknown[]): [number, number] | undefined {
@@ -464,7 +468,7 @@ function indexedDuplicate(values: unknown[], start: number): [number, number] | 
     for (let i = 0; i < ka.length; i++) {
       const k = ka[i]!;
       if (k !== kb[i]) return k < kb[i]! ? -1 : 1;
-      const order = compare((a as Object_)[k], (b as Object_)[k], depth + 1);
+      const order = compare(item((a as Object_)[k]), item((b as Object_)[k]), depth + 1);
       if (order) return order;
     }
     return 0;
