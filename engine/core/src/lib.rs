@@ -12,6 +12,7 @@
 
 pub mod analysis;
 pub mod api;
+pub mod codecs;
 pub mod comment;
 pub mod config;
 pub mod database;

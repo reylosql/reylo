@@ -41,3 +41,8 @@ create table orders (
   updated_at timestamptz,
   price numeric
 );
+create table files (
+  id integer primary key,
+  body blob not null default x'00',
+  size real not null default 1.5
+) strict;

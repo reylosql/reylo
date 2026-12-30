@@ -126,6 +126,19 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(user.expect("ada").name, same.expect("ada").name);
     assert_eq!(other.expect("bob").name, "bob");
 
+    // The homepage's hero (site/lib/home-examples.ts): author: Option<Row>
+    let author = reylo::query!("
+        select u.id, u.name, count(p.id)::int as post_count
+        from users u
+        left join posts p on p.user_id = u.id
+        where u.id = :id::int
+        group by u.id
+    ", id = 1).run(&pool).await?;
+    let _: &Option<_> = &author;
+    let a = author.expect("ada");
+    let (_, _, _): (i32, String, i32) = (a.id, a.name.clone(), a.post_count);
+    println!("hero        {a:?}");
+
     // user: Option<get_user::Row>
     let user = get_user::Query { id: 1 }.run(&pool).await?;
     let u: get_user::Row = user.expect("ada");

@@ -47,6 +47,7 @@ create type address as (
   balance numeric,
   photo bytea,
   meta jsonb,
+  notes jsonb[],
   ref uuid,
   stay interval,
   ip inet,

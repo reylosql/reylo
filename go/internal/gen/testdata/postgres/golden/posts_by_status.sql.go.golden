@@ -47,7 +47,8 @@ func (q PostsByStatusQuery) All(ctx context.Context, db DBTX) iter.Seq2[PostsByS
 	return reyloEach(ctx, db, postsByStatusSQL, []any{q.Status}, scanPostsByStatusRow)
 }
 
-// Queue adds the statement to a batch. Its result is there once the batch's results are closed.
+// Queue adds the statement to a batch. Its result is there once the batch's results are closed. pgx reads
+// the parameters as it sends the batch, so change nothing they point to before then.
 func (q PostsByStatusQuery) Queue(b *pgx.Batch) *Queued[[]PostsByStatusRow] {
 	r := new(Queued[[]PostsByStatusRow])
 	b.Queue(postsByStatusSQL, q.Status).Query(func(rows pgx.Rows) error {
