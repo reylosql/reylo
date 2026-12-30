@@ -337,7 +337,7 @@ test("postgres: a row value in a ::row or ::rows goes by its fields' names whate
       // A value an instance's getters give is read as one of its own.
       class Person { given = "Ada"; get family() { return "Lovelace"; } }
       assert.deepEqual(await on(db).run(listed, { rows: [{ people: [mary, new Person()] }] }), [{ doc: [mary, ada] }]);
-      await assert.rejects(async () => on(db).run(one, { input: { card: new Map() } }), /"card" is public\.Card, an object of its fields/);
+      await assert.rejects(async () => on(db).run(one, { input: { card: new Map() } }), /"card" is public\."Card", an object of its fields/);
       assert.deepEqual(await on(db).run(add, { cards: [{ id: ++id, card }, { id: ++id, card, note: "x" }] }), [{ id: id - 1, doc, note: "none" }, { id, doc, note: "x" }]);
       assert.deepEqual(await on(db).run(addOne, { input: { id: ++id, card } }), { note: "one" });
     }

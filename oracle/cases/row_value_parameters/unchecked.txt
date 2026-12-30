@@ -3,3 +3,4 @@ column.sql: no seed value for parameter home of type address
 domain.sql: no seed value for parameter home of type known_address
 member_column.sql: cannot call populate_composite on a scalar (22023)
 positional.sql: no seed value for parameter 1 of type contacts
+two.sql: no seed value for parameter homeAddress of type address

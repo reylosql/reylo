@@ -11,7 +11,7 @@ import (
 )
 
 const customersNearSQL = `select c.id, c.home, array_agg(c.home) over () as homes, c.embedding <-> $1 as distance
-from customers c, json_to_record($2::json) AS p("at" geo)
+from customers c, json_to_record(CASE WHEN TRUE THEN $2::json ELSE to_json(ROW(((NULL::geo)."lat"), ((NULL::geo)."lng"))) END) AS p("at" geo)
 where c.moods && $3 and (c.home).at = coalesce(p.at, (c.home).at)
 order by distance`
 
