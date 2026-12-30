@@ -236,9 +236,7 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 			return g, err
 		}
 	}
-	if one := either(t); at.param && !at.member && m.pkg.target == pgx && one != "" {
-		return "", fmt.Errorf("%s is %s, a domain that may be over a %s: cast it to the one it is", at.where, t.Label, one)
-	} else if g := m.pkg.builtIn(t); g != "" {
+	if g := m.pkg.builtIn(t); g != "" {
 		return m.file.named(g), nil
 	}
 	if c := m.pkg.codec(t); c != "" {
@@ -438,13 +436,10 @@ var pgxTypes = map[string]string{
 	"point": "Point", "line": "Line", "lseg": "Lseg", "box": "Box", "path": "Path", "polygon": "Polygon", "circle": "Circle", "bit": "Bits", "varbit": "Bits",
 }
 
-// pgxType is the name pgx knows a type of pgxTypes by, or a domain over a bit string, or "".
+// pgxType is the name pgx knows a type of pgxTypes by, or "".
 func pgxType(t *Type) string {
-	switch {
-	case pgxTypes[t.Label] != "":
+	if pgxTypes[t.Label] != "" {
 		return t.Label
-	case listDomain(t) && t.Element.Type.Kind == "boolean":
-		return "varbit"
 	}
 	return ""
 }

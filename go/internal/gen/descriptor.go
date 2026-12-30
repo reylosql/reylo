@@ -197,33 +197,20 @@ type Size struct {
 	Max   *int64 `json:"max"`
 }
 
-// network is inet or cidr for a network address of Postgres's, inet for a domain over either, which the
-// format tells by its value alone, or "" for another type.
+// network is inet or cidr for a network address of Postgres's, or "" for another type.
 func (t *Type) network() string {
-	switch {
-	case t.Label == "inet" || t.Label == "cidr":
+	if t.Label == "inet" || t.Label == "cidr" {
 		return t.Label
-	case t.Kind != "union" || len(t.Members) != 2:
-		return ""
 	}
-	for _, m := range t.Members {
-		if m.Kind != "struct" || len(m.Fields) != 2 || m.Fields[0].Name != "address" || m.Fields[1].Name != "prefix" {
-			return ""
-		}
-	}
-	return "inet"
+	return ""
 }
 
-// hardware is macaddr or macaddr8 for one of Postgres's, or a domain over it, or "" for another type. No other
-// bytes there are of an exact length.
+// hardware is macaddr or macaddr8 for one of Postgres's, or "" for another type.
 func (t *Type) hardware() string {
-	switch {
-	case t.Label == "macaddr" || t.Label == "macaddr8":
+	if t.Label == "macaddr" || t.Label == "macaddr8" {
 		return t.Label
-	case t.Kind != "bytes" || !strings.Contains(t.Label, ".") || t.Size == nil || t.Size.Exact == nil:
-		return ""
 	}
-	return map[int64]string{6: "macaddr", 8: "macaddr8"}[*t.Size.Exact]
+	return ""
 }
 
 type EnumValue struct {
