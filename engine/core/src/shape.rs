@@ -3,7 +3,7 @@
 //! resolves them over its own tree (`reylo-engine-postgres`'s `jsonshape`, `reylo-engine-mysql`'s
 //! `mysql_shape`).
 
-use crate::types::{EnumType, FloatType, IntegerType, JsonType, Kind, Slot, StructType, Type, UnionType};
+use crate::types::{EnumType, FloatType, IntegerType, Kind, MapType, Slot, Type, UnionType};
 
 /// A value the build recovered from a JSON constructor.
 #[derive(Debug, Clone, PartialEq)]
@@ -68,9 +68,50 @@ pub enum Shape {
 }
 
 /// The type of an object of any keys, each holding a value in the slot `values`, which a
-/// [`Shape::Record`] resolves to: a struct of no fields beside them.
+/// [`Shape::Record`] resolves to: a map from its keys, which JSON writes as text.
 pub fn record(values: Slot) -> Type {
-    Type::new(Kind::Struct(StructType { fields: Vec::new(), patterns: Vec::new(), extra: Some(Box::new(values)) }))
+    Type::new(Kind::Map(MapType { key: Box::new(Slot::non_null(Type::string())), value: Box::new(values), size: None }))
+}
+
+/// A JSON document of `value`, what a shape resolves to inside one: JSON as it is, and anything
+/// else, an object, an array or a SQL value, what the document was written from.
+pub fn document(value: Type) -> Type {
+    if value.is_json() { value } else { Type::json_of(Slot::non_null(value)) }
+}
+
+/// What a document holds, as a value inside another document: what a statement wrote into it, or
+/// JSON as it is (any JSON, or the values a schema admits).
+pub fn content(ty: Type) -> Type {
+    match ty.kind {
+        Kind::JsonEncoded(document) => document.value.ty,
+        kind => Type { kind, ..ty },
+    }
+}
+
+/// A type with each document in it spelled as the format spells one, whichever database's engine
+/// worked it out: a value of no known type is any JSON there, a union with any JSON in it is that,
+/// JSON whose schema admits null stands in a slot that may be null, and a document that is nothing
+/// but JSON is that JSON.
+pub fn settled(ty: Type) -> Type {
+    let Kind::JsonEncoded(document) = &ty.kind else { return ty.map_slots(&|s| Slot { ty: settled(s.ty), ..s }) };
+    let value = settled_inside((*document.value).clone());
+    let kind = match value.ty.schema() {
+        Some(schema) => Type::json_schema_of(if value.nullable { crate::schema::nullable(schema) } else { schema }).kind,
+        None if value.ty.is_any_json() => value.ty.kind,
+        None => Type::json_of(value).kind,
+    };
+    Type { kind, ..ty }
+}
+
+/// A slot inside a document ([`settled`]).
+fn settled_inside(slot: Slot) -> Slot {
+    let ty = match slot.ty.map_slots(&settled_inside) {
+        ty if ty.is_unknown() => Type::json(),
+        Type { kind: Kind::Union(union), label: None, .. } => if union.members.iter().any(Type::is_any_json) { Type::json() } else { Type::union(union.members) },
+        ty => ty,
+    };
+    let null = ty.is_any_json() || ty.schema().is_some_and(|schema| crate::schema_type::admits(&schema, &serde_json::Value::Null));
+    Slot { nullable: slot.nullable || null, ty }
 }
 
 /// The type of an array that never holds an item, as one of NULLs alone is where they are left out.
@@ -144,7 +185,8 @@ fn with_inside(ty: &Type, map: &mut dyn FnMut(&Type) -> Type) -> Type {
         Kind::Array(a) => each(&mut a.element.ty),
         Kind::Tuple(t) => t.elements.iter_mut().chain(&mut t.optional_elements).chain(t.rest.as_deref_mut()).for_each(|s| each(&mut s.ty)),
         Kind::Union(u) => u.members.iter_mut().for_each(each),
-        Kind::Json(JsonType { content: Some(c), .. }) => each(&mut c.ty),
+        Kind::Map(m) => [&mut m.key, &mut m.value].into_iter().for_each(|s| each(&mut s.ty)),
+        Kind::JsonEncoded(j) => each(&mut j.value.ty),
         _ => {}
     }
     ty
@@ -184,7 +226,7 @@ fn listed(a: &Type, b: &Type) -> Option<Type> {
 
 /// Whether a type is one [`record`] makes.
 pub fn is_record(ty: &Type) -> bool {
-    matches!(&ty.kind, Kind::Struct(s) if s.fields.is_empty() && s.patterns.is_empty() && s.extra.is_some())
+    ty.label.is_none() && matches!(&ty.kind, Kind::Map(m) if matches!(m.key.ty.kind, Kind::String(_)))
 }
 
 /// A synthesized statement whose result columns are one constructor's value expressions.
@@ -210,6 +252,32 @@ mod tests {
 
     fn object(fields: &[(&str, Type)]) -> Type {
         Type::structure(fields.iter().map(|(name, ty)| Field::new(*name, ty.clone(), false)).collect())
+    }
+
+    #[test]
+    fn a_document_is_spelled_one_way_whichever_engine_reads_it() {
+        let checked = Type::json_schema_of(serde_json::json!({"type": "string"}));
+        let may_be_null = Type::json_schema_of(serde_json::json!({"type": ["string", "null"]}));
+        let built = |ty: Type| settled(Type::json_of(Slot::non_null(ty)).named("jsonb"));
+        let value = object(&[("lost", Type::unknown()), ("stored", checked.clone()), ("null", may_be_null), ("either", Type::union(vec![Type::integer(32), Type::json()])), ("one", Type::union(vec![Type::integer(32), Type::string()]))]);
+        let document = built(value.clone());
+        document.check().unwrap();
+        let Kind::JsonEncoded(of) = &document.kind else { panic!("{document:?}") };
+        let Kind::Struct(of) = &of.value.ty.kind else { panic!("{document:?}") };
+        let told: Vec<(&str, bool, bool)> = of.fields.iter().map(|f| (f.name.as_str(), f.nullable, f.ty.is_any_json())).collect();
+        assert_eq!(told, [("lost", true, true), ("stored", false, false), ("null", true, false), ("either", true, true), ("one", false, false)]);
+        // Any depth, an array of documents among them, and nothing outside one.
+        assert_eq!(settled(Type::array(Slot::non_null(Type::json_of(Slot::non_null(value))))).inner()[0], &Type { label: None, ..document.clone() });
+        assert_eq!(settled(Type::unknown()), Type::unknown());
+        // A document that is nothing but JSON is that JSON, under the document's own name.
+        assert_eq!(built(Type::unknown()), Type::json().named("jsonb"));
+        assert_eq!(built(checked.clone()), checked.clone().named("jsonb"));
+        assert_eq!(settled(Type::json_of(Slot::nullable(checked))).schema(), Some(serde_json::json!({"type": ["string", "null"]})));
+        // What no engine should give is refused.
+        let twice = Type::json_of(Slot::non_null(object(&[("a", Type::boolean()), ("a", Type::integer(32))])));
+        assert!(twice.check().unwrap_err().contains("names each key once"));
+        assert!(Type::json_of(Slot::non_null(Type::array(Slot::nullable(Type::unknown())))).check().is_err());
+        assert!(Type::json_of(Slot::nullable(Type::json())).check().is_err());
     }
 
     #[test]

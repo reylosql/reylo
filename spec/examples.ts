@@ -149,7 +149,7 @@ export const pgvector_column: Example = {
   },
 };
 
-/** Postgres: the JSON a statement builds, as the JSON Schema of what Postgres writes there, over a NOT NULL `title`. */
+/** Postgres: the JSON a statement builds, as what was written into it, a NOT NULL `title` of the type its column has. */
 export const json_column: Example = {
   database: "postgres",
   setup: "create table users (id int8 primary key); create table posts (id int8 primary key, author_id int8 references users, title text not null)",
@@ -158,7 +158,7 @@ export const json_column: Example = {
     result: {
       kind: "table",
       cardinality: "many",
-      columns: [{ name: "titles", nullable: true, type: { kind: "json", label: "json", schema: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "array", items: { type: "string" } } } }],
+      columns: [{ name: "titles", nullable: true, type: { kind: "json_encoded", label: "json", value: { type: { kind: "array", element: { type: pg_text } } } } }],
     },
   },
 };

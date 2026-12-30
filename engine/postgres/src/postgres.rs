@@ -6549,7 +6549,7 @@ fn named_as(mut ty: Type, type_oid: u32, registry: &TypeRegistry) -> Type {
 /// tells apart may be one value.
 fn identifies(ty: &Type) -> bool {
     match &ty.kind {
-        TyKind::Json(_) | TyKind::Unknown | TyKind::Array(_) => false,
+        TyKind::Json(_) | TyKind::JsonEncoded(_) | TyKind::Unknown | TyKind::Array(_) => false,
         TyKind::Struct(_) => matches!(ty.label.as_deref(), Some("point" | "line" | "lseg" | "box" | "path" | "polygon" | "circle")),
         TyKind::Opaque => ty.label.as_deref() != Some("record"),
         _ => true,

@@ -92,6 +92,8 @@ pub enum Kind {
     Ref(RefType),
     /// The empty type, which holds no value, in a non-nullable slot.
     Never,
+    /// A JSON document a statement builds out of SQL values.
+    JsonEncoded(JsonEncodedType),
 }
 
 /// A named type, by a JSON Pointer from the document's root into its `types`: `#/types/user_role`.
@@ -500,18 +502,22 @@ pub struct TableType {
     pub order: Vec<SortKey>,
 }
 
-/// A JSON value: the JSON itself, which a JSON Schema every value satisfies describes (`schema`),
-/// or any JSON.
+/// A value that is JSON to begin with, a stored column's or a parameter's: JSON a JSON Schema
+/// every value satisfies describes (`schema`), or any JSON.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct JsonType {
-    /// What a statement built, as the engine reads it while it analyzes: each part typed by the
-    /// value it was written from. No part of the format: an analysis carries it as the JSON Schema
-    /// of what its database writes there ([`Type::with_documents_written`]).
-    #[serde(skip)]
-    pub content: Option<Box<Slot>>,
     /// A JSON Schema every value satisfies, whose `$schema` names the draft it is read by.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub schema: Option<Value>,
+}
+
+/// A JSON document a statement builds out of SQL values: `value` is what was written into it, each
+/// part typed by the value it was written from. How its database spells one there is a reader's to
+/// know ([`crate::schema`] has each writer's rules). A document inside a document is its own value,
+/// in place, so none stands inside another.
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+pub struct JsonEncodedType {
+    pub value: Box<Slot>,
 }
 
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
@@ -1232,6 +1238,7 @@ impl Kind {
             Kind::Unknown => 30,
             Kind::Ref(_) => 31,
             Kind::Never => 32,
+            Kind::JsonEncoded(_) => 33,
         }
     }
 
@@ -1271,6 +1278,7 @@ impl Kind {
             Kind::Unknown => "unknown",
             Kind::Ref(_) => "ref",
             Kind::Never => "never",
+            Kind::JsonEncoded(_) => "json_encoded",
         }
     }
 
@@ -1386,38 +1394,9 @@ impl Type {
         Kind::Json(JsonType::default()).into()
     }
 
-    /// JSON the statement built, of `content`.
-    pub fn json_of(content: Slot) -> Type {
-        Kind::Json(JsonType { content: Some(Box::new(content)), schema: None }).into()
-    }
-
-    /// The type with each JSON document a statement built described as the JSON `dialect` writes
-    /// there: its `schema` the JSON Schema of that JSON ([`crate::schema::written`]), which the
-    /// format carries, beside the engine's own reading of it, which the format does not. `bases`
-    /// names the base type of each domain, which a database writes inside a document as its base.
-    pub fn with_documents_written(mut self, dialect: crate::dialect::Dialect, bases: &impl Fn(&str) -> Option<String>) -> Type {
-        let slot = |s: Slot| Slot { ty: s.ty.with_documents_written(dialect, bases), ..s };
-        let field = |f: Field| Field { ty: f.ty.with_documents_written(dialect, bases), ..f };
-        self.kind = match self.kind {
-            Kind::Json(JsonType { content: Some(content), .. }) => {
-                let based = Slot { ty: content.ty.clone().renamed(bases), ..(*content).clone() };
-                let schema = crate::schema::written(&based, dialect);
-                let Kind::Json(JsonType { schema, .. }) = Type::json_schema_of(schema).kind else { unreachable!() };
-                Kind::Json(JsonType { content: Some(content), schema })
-            }
-            Kind::Enum(e) => Kind::Enum(EnumType { ty: Box::new(e.ty.with_documents_written(dialect, bases)), ..e }),
-            Kind::Literal(e) => Kind::Literal(EnumType { ty: Box::new(e.ty.with_documents_written(dialect, bases)), ..e }),
-            Kind::Array(a) => Kind::Array(ArrayType { element: Box::new(slot(*a.element)), ..a }),
-            Kind::Tuple(t) => Kind::Tuple(TupleType { elements: t.elements.into_iter().map(slot).collect(), optional_elements: t.optional_elements.into_iter().map(slot).collect(), rest: t.rest.map(|r| Box::new(slot(*r))) }),
-            Kind::Struct(s) => Kind::Struct(StructType { fields: s.fields.into_iter().map(field).collect(), patterns: s.patterns.into_iter().map(|p| PatternField { ty: slot(Slot::new(p.ty, p.nullable)).ty, ..p }).collect(), extra: s.extra.map(|e| Box::new(slot(*e))) }),
-            Kind::Map(m) => Kind::Map(MapType { key: Box::new(slot(*m.key)), value: Box::new(slot(*m.value)), size: m.size }),
-            Kind::Table(t) => Kind::Table(TableType { columns: t.columns.into_iter().map(field).collect(), ..t }),
-            Kind::Union(u) => Kind::Union(UnionType { members: u.members.into_iter().map(|m| m.with_documents_written(dialect, bases)).collect() }),
-            Kind::Intersection(u) => Kind::Intersection(UnionType { members: u.members.into_iter().map(|m| m.with_documents_written(dialect, bases)).collect() }),
-            Kind::TaggedUnion(t) => Kind::TaggedUnion(TaggedUnionType { alternatives: t.alternatives.into_iter().map(|a| Alternative { ty: a.ty.with_documents_written(dialect, bases), ..a }).collect() }),
-            other => other,
-        };
-        self
+    /// A JSON document the statement builds, which `value` was written into.
+    pub fn json_of(value: Slot) -> Type {
+        Kind::JsonEncoded(JsonEncodedType { value: Box::new(value) }).into()
     }
 
     /// JSON every value of which the engine's canonical JSON Schema `source` admits, carrying
@@ -1431,13 +1410,13 @@ impl Type {
             _ => serde_json::Map::new(),
         };
         keywords.insert("$schema".into(), CANONICAL_SCHEMA.into());
-        Kind::Json(JsonType { content: None, schema: Some(Value::Object(keywords)) }).into()
+        Kind::Json(JsonType { schema: Some(Value::Object(keywords)) }).into()
     }
 
     /// A JSON type's JSON Schema in the engine's canonical form, where it has one: without its
     /// `$schema`, and `true` and `false` as themselves ([`Type::json_schema_of`]).
     pub fn schema(&self) -> Option<Value> {
-        let Kind::Json(JsonType { schema: Some(schema), .. }) = &self.kind else { return None };
+        let Kind::Json(JsonType { schema: Some(schema) }) = &self.kind else { return None };
         let Value::Object(keywords) = schema else { return Some(schema.clone()) };
         let mut keywords = keywords.clone();
         keywords.remove("$schema");
@@ -1450,7 +1429,7 @@ impl Type {
 
     /// Whether the type is JSON: any JSON, JSON a statement built, or JSON a schema holds to.
     pub fn is_json(&self) -> bool {
-        matches!(self.kind, Kind::Json(_))
+        matches!(self.kind, Kind::Json(_) | Kind::JsonEncoded(_))
     }
 
     pub fn opaque(name: impl Into<String>) -> Type {
@@ -1554,8 +1533,8 @@ impl Type {
     }
 
     /// The types directly inside this one, in order: an enum's type, an array's element, a tuple's
-    /// elements, a struct's fields and extra, a map's key and value, a table's columns, JSON
-    /// content, the members of a union or an intersection, a tagged union's alternatives, and a
+    /// elements, a struct's fields and extra, a map's key and value, a table's columns, what
+    /// a document was written from, the members of a union or an intersection, a tagged union's alternatives, and a
     /// range's subtype.
     pub fn inner(&self) -> Vec<&Type> {
         match &self.kind {
@@ -1565,12 +1544,30 @@ impl Type {
             Kind::Struct(s) => s.fields.iter().map(|f| &f.ty).chain(s.patterns.iter().map(|p| &p.ty)).chain(s.extra.as_deref().map(|e| &e.ty)).collect(),
             Kind::Map(m) => vec![&m.key.ty, &m.value.ty],
             Kind::Table(t) => t.columns.iter().map(|c| &c.ty).collect(),
-            Kind::Json(JsonType { content: Some(c), .. }) => vec![&c.ty],
+            Kind::JsonEncoded(j) => vec![&j.value.ty],
             Kind::Union(u) | Kind::Intersection(u) => u.members.iter().collect(),
             Kind::TaggedUnion(t) => t.alternatives.iter().map(|a| &a.ty).collect(),
             Kind::Range(r) | Kind::Multirange(r) => vec![&r.subtype],
             _ => Vec::new(),
         }
+    }
+
+    /// Whether the type is JSON no schema describes, which any JSON value is.
+    pub fn is_any_json(&self) -> bool {
+        matches!(&self.kind, Kind::Json(json) if json.schema.is_none())
+    }
+
+    /// What of the type a document spells otherwise, at any depth, where it is a value inside one
+    /// ([`crate::shape::settled`] gives each the spelling rule 7 holds it to).
+    fn misspelled_in_document(&self) -> Option<&'static str> {
+        match &self.kind {
+            Kind::JsonEncoded(_) => return Some("a document inside a document is its own value, in place"),
+            Kind::Unknown => return Some("inside a document, a value of no known type is a json"),
+            Kind::Union(u) if self.label.is_none() && u.members.iter().any(Type::is_any_json) => return Some("inside a document, a union with a json of no schema is that json"),
+            Kind::Struct(s) if s.fields.iter().enumerate().any(|(i, f)| s.fields[..i].iter().any(|before| before.name == f.name)) => return Some("inside a document, a struct names each key once"),
+            _ => {}
+        }
+        self.inner().into_iter().find_map(Type::misspelled_in_document)
     }
 
     /// The type with each name inside it, its own included, that `rename` answers for replaced
@@ -1579,22 +1576,44 @@ impl Type {
         if let Some(name) = self.label.as_deref().and_then(rename) {
             self.label = Some(name);
         }
-        let slot = |s: Slot| Slot { ty: s.ty.renamed(rename), ..s };
-        let field = |f: Field| Field { ty: f.ty.renamed(rename), ..f };
+        self.map_slots(&|s| Slot { ty: s.ty.renamed(rename), ..s })
+    }
+
+    /// The type with each slot directly inside it one `slot` makes, in the order of [`Type::inner`]: a
+    /// bare type, as a union's member or an enum's type is, stands in a slot that is never null.
+    pub fn map_slots(mut self, slot: &dyn Fn(Slot) -> Slot) -> Type {
+        let bare = |ty: Type| slot(Slot::non_null(ty)).ty;
+        let boxed = |s: Box<Slot>| Box::new(slot(*s));
+        let field = |f: Field| {
+            let Slot { ty, nullable } = slot(Slot::new(f.ty, f.nullable));
+            Field { ty, nullable, ..f }
+        };
         self.kind = match self.kind {
-            Kind::Enum(e) => Kind::Enum(EnumType { ty: Box::new(e.ty.renamed(rename)), ..e }),
-            Kind::Literal(e) => Kind::Literal(EnumType { ty: Box::new(e.ty.renamed(rename)), ..e }),
-            Kind::Array(a) => Kind::Array(ArrayType { element: Box::new(slot(*a.element)), ..a }),
-            Kind::Tuple(t) => Kind::Tuple(TupleType { elements: t.elements.into_iter().map(slot).collect(), optional_elements: t.optional_elements.into_iter().map(slot).collect(), rest: t.rest.map(|r| Box::new(slot(*r))) }),
-            Kind::Struct(s) => Kind::Struct(StructType { fields: s.fields.into_iter().map(field).collect(), patterns: s.patterns.into_iter().map(|p| PatternField { ty: slot(Slot::new(p.ty, p.nullable)).ty, ..p }).collect(), extra: s.extra.map(|e| Box::new(slot(*e))) }),
-            Kind::Map(m) => Kind::Map(MapType { key: Box::new(slot(*m.key)), value: Box::new(slot(*m.value)), size: m.size }),
+            Kind::Enum(e) => Kind::Enum(EnumType { ty: Box::new(bare(*e.ty)), ..e }),
+            Kind::Literal(e) => Kind::Literal(EnumType { ty: Box::new(bare(*e.ty)), ..e }),
+            Kind::Array(a) => Kind::Array(ArrayType { element: boxed(a.element), ..a }),
+            Kind::Tuple(t) => Kind::Tuple(TupleType { elements: t.elements.into_iter().map(slot).collect(), optional_elements: t.optional_elements.into_iter().map(slot).collect(), rest: t.rest.map(boxed) }),
+            Kind::Struct(s) => {
+                let pattern = |p: PatternField| {
+                    let Slot { ty, nullable } = slot(Slot::new(p.ty, p.nullable));
+                    PatternField { ty, nullable, ..p }
+                };
+                Kind::Struct(StructType { fields: s.fields.into_iter().map(field).collect(), patterns: s.patterns.into_iter().map(pattern).collect(), extra: s.extra.map(boxed) })
+            }
+            Kind::Map(m) => Kind::Map(MapType { key: boxed(m.key), value: boxed(m.value), size: m.size }),
             Kind::Table(t) => Kind::Table(TableType { columns: t.columns.into_iter().map(field).collect(), ..t }),
-            Kind::Json(JsonType { content: Some(c), schema }) => Kind::Json(JsonType { content: Some(Box::new(slot(*c))), schema }),
-            Kind::Union(u) => Kind::Union(UnionType { members: u.members.into_iter().map(|m| m.renamed(rename)).collect() }),
-            Kind::Intersection(u) => Kind::Intersection(UnionType { members: u.members.into_iter().map(|m| m.renamed(rename)).collect() }),
-            Kind::TaggedUnion(t) => Kind::TaggedUnion(TaggedUnionType { alternatives: t.alternatives.into_iter().map(|a| Alternative { ty: a.ty.renamed(rename), ..a }).collect() }),
-            Kind::Range(r) => Kind::Range(RangeType { subtype: Box::new(r.subtype.renamed(rename)) }),
-            Kind::Multirange(r) => Kind::Multirange(RangeType { subtype: Box::new(r.subtype.renamed(rename)) }),
+            Kind::JsonEncoded(j) => Kind::JsonEncoded(JsonEncodedType { value: boxed(j.value) }),
+            Kind::Union(u) => Kind::Union(UnionType { members: u.members.into_iter().map(bare).collect() }),
+            Kind::Intersection(u) => Kind::Intersection(UnionType { members: u.members.into_iter().map(bare).collect() }),
+            Kind::TaggedUnion(t) => {
+                let alternative = |a: Alternative| {
+                    let Slot { ty, nullable } = slot(Slot::new(a.ty, a.nullable));
+                    Alternative { ty, nullable, ..a }
+                };
+                Kind::TaggedUnion(TaggedUnionType { alternatives: t.alternatives.into_iter().map(alternative).collect() })
+            }
+            Kind::Range(r) => Kind::Range(RangeType { subtype: Box::new(bare(*r.subtype)) }),
+            Kind::Multirange(r) => Kind::Multirange(RangeType { subtype: Box::new(bare(*r.subtype)) }),
             other => other,
         };
         self
@@ -1717,13 +1736,12 @@ impl Type {
                 format!("{}{{ {} }}", self.label.clone().unwrap_or_default(), fields.join(", "))
             }
             Kind::Table(t) => format!("{}{{ {} }}", t.cardinality.as_str(), t.columns.iter().map(field_short).collect::<Vec<_>>().join(", ")),
-            // A JSON value as its schema describes it, which an analysis writes; else, while the engine
-            // analyzes, its own reading of what a statement built.
-            Kind::Json(j) => match (self.schema(), &j.content) {
-                (Some(schema), _) => format!("{} {}", label(), crate::schema::short(&schema)),
-                (None, Some(content)) => format!("{} {}", label(), slot_short(content)),
-                (None, None) => label(),
+            // A JSON value as its schema describes it, and a document as what was written into it.
+            Kind::Json(_) => match self.schema() {
+                Some(schema) => format!("{} {}", label(), crate::schema::short(&schema)),
+                None => label(),
             },
+            Kind::JsonEncoded(j) => format!("{} {}", self.label.as_deref().unwrap_or("json"), slot_short(&j.value)),
             Kind::Union(u) | Kind::Intersection(u) => {
                 let mark = if matches!(self.kind, Kind::Union(_)) { " | " } else { " & " };
                 let inner = u.members.iter().map(Type::short).collect::<Vec<_>>().join(mark);
@@ -2057,10 +2075,14 @@ impl Type {
                     slot(rest, ".*")?;
                 }
             }
-            Kind::Json(j) => {
-                if let Some(content) = &j.content {
-                    slot(content, "<json>")?;
+            Kind::JsonEncoded(j) => {
+                if matches!(j.value.ty.kind, Kind::Json(_)) {
+                    return fail("a document that is nothing but JSON is that json".into());
                 }
+                if let Some(why) = j.value.ty.misspelled_in_document() {
+                    return fail(why.into());
+                }
+                slot(&j.value, "<json>")?;
             }
             Kind::Date(d) => check_bounds(&d.bounds, |a, b| moment_order(&self.kind, a, b).or_else(|| text_order(a, b))).or_else(fail)?,
             Kind::Time(t) => {
@@ -2987,9 +3009,12 @@ mod tests {
         assert_eq!(round_trip(json!({"kind": "time", "tick": "1/1000000", "offset": true, "label": "timetz"})).short(), "timetz(offset)");
         round_trip(json!({"kind": "zoned_datetime", "tick": "1/10000000", "offset_only": true, "label": "datetimeoffset"}));
         round_trip(json!({"kind": "multirange", "subtype": {"kind": "integer", "bits": 32, "label": "int4"}, "label": "int4multirange"}));
-        // A document a statement built is the JSON Schema of what its database writes there.
-        let nothing = Slot::nullable(Type::null());
-        assert_eq!(serde_json::to_value(Type::json_of(nothing).with_documents_written(crate::dialect::Dialect::Postgres, &|_| None)).unwrap(), json!({"kind": "json", "schema": {"$schema": CANONICAL_SCHEMA, "type": "null"}}));
+        // A document a statement built is what was written into it, and JSON of its own the schema a CHECK holds it to.
+        assert_eq!(round_trip(json!({"kind": "json_encoded", "label": "jsonb", "value": {"nullable": true, "type": {"kind": "struct", "fields": [{"name": "id", "type": {"kind": "integer", "bits": 64, "label": "int8"}}]}}})).short(), "jsonb { id: int8 }?");
+        assert_eq!(serde_json::to_value(Type::json_of(Slot::nullable(Type::null()))).unwrap(), json!({"kind": "json_encoded", "value": {"nullable": true, "type": {"kind": "null"}}}));
+        // None stands inside another, at any depth.
+        let nested = Type::json_of(Slot::non_null(Type::array(Slot::non_null(Type::json_of(Slot::non_null(Type::boolean()))))));
+        assert!(nested.check().unwrap_err().contains("a document inside a document is its own value"));
     }
 
     #[test]

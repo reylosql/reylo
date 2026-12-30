@@ -36,6 +36,9 @@ enum Ty {
     /// `holds` is the one storage class a CHECK keeps the column to ([`class_kept`]), which its
     /// values are then of.
     Declared { name: String, holds: Option<&'static str> },
+    /// A table's column read as it is inside a document: the type it has anywhere, under the type its
+    /// table declares, as a result column's is ([`descriptor`]). `exact` where it holds that alone.
+    Read { of: Box<Ty>, declared: String, exact: bool },
     Object { fields: Vec<TyField> },
     List { of: Box<Ty>, nullable_items: bool },
     /// A JSON array of exactly these values, in this order, each with whether it may be null.
@@ -949,23 +952,22 @@ fn descriptor(ty: &Ty, declared: Option<&str>, computed: bool, exact: bool) -> T
         Ty::Object { .. } | Ty::List { .. } | Ty::Tuple { .. } | Ty::Record { .. } | Ty::Choice { .. } => Type::json_of(crate::types::Slot::non_null(content(ty))),
         Ty::Json { schema: Some(schema) } => Type::json_schema_of(schema.clone()),
         Ty::Json { schema: None } => Type::json(),
-        Ty::Constant { .. } => content(ty),
+        Ty::Constant { .. } | Ty::Read { .. } => content(ty),
         Ty::Unknown => Type::unknown(),
     }
 }
 
 /// A value inside a document SQLite built: an object's fields and an array's items, each the
 /// value SQLite wrote there, a [`LAX`] one and a 64-bit column's an integer or a REAL's number, the
-/// second under `BIGINT`, by which a client reads it as a 64-bit integer. Of what a column that is
-/// not STRICT may keep, the blob is left out, as a value of another kind than its declared type's
-/// is inside a document; core's table of JSON writers writes the rest, and refuses a blob
-/// ([`reylo_engine_core::schema::refused`]).
+/// second under `BIGINT`, by which a client reads it as a 64-bit integer. A column read as it is has
+/// the type it has anywhere, less the blob a column that is not STRICT may keep: a value that is
+/// never anything else is refused ([`reylo_engine_core::schema::refused`]).
 fn content(ty: &Ty) -> Type {
     match ty {
         Ty::Object { fields } => Type::structure(fields.iter().map(|f| Field::new(f.name.clone(), content(&f.ty), f.nullable)).collect()),
         Ty::List { of, nullable_items } => Type::array(crate::types::Slot::new(content(of), *nullable_items)),
         Ty::Tuple { items } => Type::new(Kind::Tuple(TupleType { elements: items.iter().map(|(t, nullable)| crate::types::Slot::new(content(t), *nullable)).collect(), ..TupleType::default() })),
-        // An object of any keys: a struct of no fields beside them.
+        // An object of any keys: a map from them.
         Ty::Record { values } => {
             let ty = reylo_engine_core::shape::one_of(values.iter().map(|(t, _)| content(t)).collect());
             let rest = crate::types::Slot::new(ty, values.iter().any(|(_, nullable)| *nullable));
@@ -973,21 +975,29 @@ fn content(ty: &Ty) -> Type {
         }
         Ty::Choice { options } => reylo_engine_core::shape::one_of(options.iter().map(content).collect()),
         Ty::Constant { of, values } => {
-            let ty = content(of);
+            // A listed value is of its declared type in any table: a CHECK over text lets no blob by.
+            let ty = match of.as_ref() {
+                Ty::Read { of, declared, .. } => content(&Ty::Read { of: of.clone(), declared: declared.clone(), exact: true }),
+                of => content(of),
+            };
             narrow_inside(&ty, values).unwrap_or(ty)
         }
         Ty::Scalar { name } if name == TRUTH => Type::boolean(),
         Ty::Scalar { name } if name == LAX => Type::union(vec![int64(), real()]).named("INTEGER"),
         Ty::Scalar { name } if name == "int8" => Type::union(vec![int64(), real()]).named("BIGINT"),
-        other => {
-            let ty = descriptor(other, None, false, false);
-            match ty.kind {
-                Kind::Union(u) if u.members.iter().any(|m| matches!(m.kind, Kind::Bytes(_))) => {
-                    Type { kind: Type::union(u.members.into_iter().filter(|m| !matches!(m.kind, Kind::Bytes(_))).collect()).kind, ..ty }
-                }
-                kind => Type { kind, ..ty },
-            }
+        Ty::Read { of, declared, exact } if scalar_name(of) != Some("blob") => without_bytes(descriptor(of, Some(declared), false, *exact)),
+        Ty::Read { of, .. } => content(of),
+        other => without_bytes(descriptor(other, None, false, false)),
+    }
+}
+
+/// A type without the blob a column that is not STRICT may keep beside its own type's values.
+fn without_bytes(ty: Type) -> Type {
+    match ty.kind {
+        Kind::Union(u) if u.members.iter().any(|m| matches!(m.kind, Kind::Bytes(_))) => {
+            Type { kind: Type::union(u.members.into_iter().filter(|m| !matches!(m.kind, Kind::Bytes(_))).collect()).kind, ..ty }
         }
+        kind => Type { kind, ..ty },
     }
 }
 
@@ -1142,6 +1152,7 @@ fn scalar_name(t: &Ty) -> Option<&str> {
     match t {
         Ty::Scalar { name } => Some(name.as_str()),
         Ty::Declared { holds, .. } => Some(held_name(*holds)),
+        Ty::Read { of, .. } => scalar_name(of),
         _ => None,
     }
 }
@@ -2462,6 +2473,23 @@ impl Analyzer<'_> {
         true
     }
 
+    /// The type a table declares for the column an expression reads as it is, through subqueries and
+    /// views, a compound's by its first arm, as SQLite gives a result column's.
+    fn declares(&self, n: &Node, scope: &ScopeStack) -> Option<String> {
+        if n.op != "column" {
+            return None;
+        }
+        let from = scope.iter().rev().find_map(|froms| froms.iter().find(|f| f.cursor == n.cursor));
+        let Some(sub) = from.and_then(|f| f.subquery.as_deref()) else { return n.declared.clone().filter(|_| n.table.is_some()) };
+        let mut first = sub;
+        while let Some(prior) = first.prior.as_deref() {
+            first = prior;
+        }
+        let mut inner = scope.clone();
+        inner.push(&first.from);
+        self.declares(&first.columns.get(n.index.max(0) as usize)?.expr, &inner)
+    }
+
     fn exact(&self, n: &Node, scope: &ScopeStack) -> bool {
         if n.op != "column" {
             return false;
@@ -3369,6 +3397,10 @@ impl Analyzer<'_> {
             let f = self.type_of(n, scope);
             let named = |name: &str| Ty::Scalar { name: name.into() };
             let ty = if self.truth(n, scope, false) { named(TRUTH) } else if self.truth(n, scope, true) { named("bool") } else { in_json(&f.ty) };
+            let ty = match self.declares(n, scope) {
+                Some(declared) if !matches!(ty, Ty::Unknown) => Ty::Read { of: Box::new(ty), declared, exact: self.exact(n, scope) },
+                _ => ty,
+            };
             JsonFact { ty, non_null: f.non_null, carry: Carry::No }
         };
         let any = JsonFact { ty: Ty::Unknown, non_null: false, carry: Carry::Maybe };
@@ -9035,19 +9067,16 @@ mod tests {
         let null = |s: String, nullable: bool| if nullable && s != "null" { format!("{s} | null") } else { s };
         let list = |s: String| if s.contains('|') { format!("({s})[]") } else { format!("{s}[]") };
         match &t.kind {
-            Kind::Json(crate::types::JsonType { content: Some(c), .. }) => ts(&c.ty, true),
+            Kind::JsonEncoded(document) => ts(&document.value.ty, true),
             Kind::Null => "null".into(),
-            Kind::Struct(r) if r.fields.is_empty() && r.extra.is_some() => {
-                let rest = r.extra.as_deref().expect("a record's values");
-                format!("{{ [key: string]: {} }}", null(ts(&rest.ty, true), rest.nullable))
-            }
+            Kind::Map(m) => format!("{{ [key: string]: {} }}", null(ts(&m.value.ty, true), m.value.nullable)),
             Kind::Struct(r) => {
                 let fields: Vec<String> = r.fields.iter().map(|f| format!("{}: {}", f.name, null(ts(&f.ty, true), f.nullable))).collect();
                 if fields.is_empty() { "Record<never, never>".into() } else { format!("{{ {} }}", fields.join("; ")) }
             }
             Kind::Tuple(t) => format!("[{}]", t.elements.iter().map(|e| null(ts(&e.ty, true), e.nullable)).collect::<Vec<_>>().join(", ")),
-            // Inside a document, each storage class a value may be, a 64-bit column's the BigInt it is read as.
-            Kind::Union(u) if in_json && !t.label.as_deref().is_some_and(sqlite_int8_declared) => {
+            // Inside a document, each storage class a value may be; a column's is what its declared type is read as.
+            Kind::Union(u) if in_json && t.label.is_none() => {
                 let mut members: Vec<String> = Vec::new();
                 for m in &u.members {
                     let shown = ts(m, true);
@@ -9181,10 +9210,14 @@ mod tests {
                 let r = analyze_ddl(&format!("select {value} as plain, json_object('v', {value}) as doc, json_array({value}) as list from {from}"), &ddl, &Extras::default());
                 assert!(r.analysis.diagnostics.is_empty(), "{value}: {:?}", r.analysis.diagnostics);
                 let [plain, doc, list] = [0, 1, 2].map(|i| &r.analysis.columns[i].ty);
-                let Kind::Json(crate::types::JsonType { content: Some(doc), .. }) = &doc.kind else { panic!("{value}: {doc:?}") };
-                let Kind::Json(crate::types::JsonType { content: Some(list), .. }) = &list.kind else { panic!("{value}: {list:?}") };
-                let (Kind::Struct(object), Kind::Tuple(array)) = (&doc.ty.kind, &list.ty.kind) else { panic!("{value}: {doc:?}, {list:?}") };
+                let (Kind::JsonEncoded(doc), Kind::JsonEncoded(list)) = (&doc.kind, &list.kind) else { panic!("{value}: {doc:?}, {list:?}") };
+                let (Kind::Struct(object), Kind::Tuple(array)) = (&doc.value.ty.kind, &list.value.ty.kind) else { panic!("{value}: {doc:?}, {list:?}") };
                 assert_eq!([told(&object.fields[0].ty), told(&array.elements[0].ty)], [told(plain), told(plain)], "{value} of {from}");
+                assert_eq!(object.fields[0].ty, array.elements[0].ty, "{value} of {from}");
+                // A column read as it is has its own type there, less the blob no document holds.
+                if ["id", "n", "big", "wide", "score", "name", "price", "day", "key", "at", "r"].contains(value) {
+                    assert_eq!(object.fields[0].ty, without_bytes(plain.clone()), "{value} of {from}");
+                }
             }
         }
         // Two types at one place are what their storage classes are.

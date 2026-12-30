@@ -489,22 +489,10 @@ impl Analysis {
         }
     }
 
-    /// Each document the statement builds, in its columns and parameters, as JSON Schema of what
-    /// `dialect`'s database writes there ([`Type::with_documents_written`]): what the format
-    /// carries, where the engine's own reading of it is not. An analysis that leaves this engine
-    /// to be read by another, as Postgres's extension sends its own, is written first.
-    pub fn write_documents(&mut self, dialect: Dialect) {
-        // A domain inside a document is written as its base type, whose name the writers' rules key on.
-        let domains = &self.domains;
-        let bases = |name: &str| domains.get(name).cloned();
-        let written = |ty: &mut Type| *ty = std::mem::replace(ty, Type::unknown()).with_documents_written(dialect, &bases);
-        self.columns.iter_mut().for_each(|c| written(&mut c.ty));
-        self.params.iter_mut().for_each(|p| written(&mut p.ty));
-    }
 }
 
 /// One round of `D`'s analysis of `sql` over `answers`, and the analysis finished ([`finish`]), on
-/// the engine's stack: every walk of an analysis, the writing of the documents it builds as much
+/// the engine's stack: every walk of an analysis, the check of the documents it builds as much
 /// as the passes over the statement's tree, is as deep as the statement nests, so none may run on
 /// the stack of whatever thread the host called from (a Windows main thread has 1 MiB). Every host
 /// takes a round through here: [`call`]'s requests and [`crate::replay`]'s. The file's text is read
@@ -535,12 +523,15 @@ pub(crate) fn round<D: Database>(sql: &str, answers: &Answers<D::Describe>, held
 }
 
 /// What every analysis of `sql` carries beside what its database's engine read: the prose of the
-/// comment above the statement, where the statement writes each column's name, and each JSON
-/// document the statement builds as the JSON Schema of what the database writes there.
+/// comment above the statement, where the statement writes each column's name, why a JSON
+/// document the statement builds can't be written, and each such document spelled as the format
+/// spells one ([`crate::shape::settled`]).
 fn finish(analysis: &mut Analysis, sql: &str, dialect: Dialect) {
     analysis.comment = crate::comment::prose(sql, dialect);
     analysis.refuse_unwritten(sql, dialect);
-    analysis.write_documents(dialect);
+    for ty in analysis.columns.iter_mut().map(|c| &mut c.ty).chain(analysis.params.iter_mut().map(|p| &mut p.ty)) {
+        *ty = crate::shape::settled(std::mem::replace(ty, Type::unknown()));
+    }
     if let Some(outer) = analysis.outer.as_mut() {
         outer.end = crate::lex::body_end(&analysis.rewritten.sql, dialect, analysis.sql_mode);
     }

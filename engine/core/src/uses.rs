@@ -366,7 +366,7 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
 /// that schema with the formats of each: a value is given once, and is the same JSON at every use.
 fn one_document(uses: &mut [(usize, Param)]) {
     let schemas = uses.iter().map(|(_, p)| match &p.ty.kind {
-        Kind::Json(JsonType { content: None, schema: Some(schema) }) => Some(schema),
+        Kind::Json(JsonType { schema: Some(schema) }) => Some(schema),
         _ => None,
     });
     let Some(schema) = schemas.collect::<Option<Vec<_>>>().and_then(crate::schema_type::alike) else { return };

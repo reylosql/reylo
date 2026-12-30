@@ -489,20 +489,7 @@ pub(crate) fn widened(ty: &Type, string: bool) -> Option<Type> {
     (either != *ty).then_some(either)
 }
 
-/// A JSON document of `content`, what a shape resolves to inside one: a document as it is, and
-/// anything else, an object, an array or a SQL value, the content of a document that holds it.
-pub(crate) fn document(content: Type) -> Type {
-    if content.is_json() { content } else { Type::json_of(Slot::non_null(content)) }
-}
-
-/// What a document holds, as a value inside another document: the content a statement built, or
-/// the document itself.
-pub(crate) fn content(ty: Type) -> Type {
-    match ty.kind {
-        Kind::Json(crate::types::JsonType { content: Some(content), .. }) => content.ty,
-        kind => Type { kind, ..ty },
-    }
-}
+pub(crate) use reylo_engine_core::shape::{content, document};
 
 /// Whether a type is a whole number, or a union one of whose members is.
 pub(crate) fn has_integer(ty: &Type) -> bool {

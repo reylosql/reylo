@@ -23,7 +23,7 @@ use crate::types::Described;
 use reylo_engine_core::analysis::ResultTarget;
 use reylo_engine_core::host::as_bool;
 use reylo_engine_core::literal::Held;
-use reylo_engine_core::types::{Cardinality, Slot, StatementKind, Type};
+use reylo_engine_core::types::{Cardinality, StatementKind, Type};
 use serde_json::{json, Value};
 use sqlparser::ast::{Expr, OutputClause, Query, SelectItem, SetExpr, Statement};
 
@@ -242,7 +242,7 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
                 // A document the statement builds: what it holds, and NULL only where the shape may be.
                 Some(shape) => {
                     let (content, _) = crate::json::resolve(&shape, &json_described);
-                    Column::new(c.name.clone(), Type::json_of(Slot::new(content, false)), nullable && shape.nullable())
+                    Column::new(c.name.clone(), reylo_engine_core::shape::document(content), nullable && shape.nullable())
                 }
                 None => {
                     let ty = crate::types::of(&c.ty);

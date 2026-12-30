@@ -157,13 +157,23 @@
             "name": "titles",
             "nullable": true,
             "type": {
-              "kind": "json",
+              "kind": "json_encoded",
               "label": "json",
-              "schema": {
-                "$schema": "https://json-schema.org/draft/2020-12/schema",
-                "type": "array",
-                "items": {
-                  "type": "string"
+              "value": {
+                "type": {
+                  "kind": "array",
+                  "element": {
+                    "type": {
+                      "kind": "string",
+                      "code_points": [
+                        [
+                          1,
+                          1114111
+                        ]
+                      ],
+                      "label": "text"
+                    }
+                  }
                 }
               }
             }
