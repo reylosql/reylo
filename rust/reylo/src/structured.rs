@@ -87,12 +87,6 @@ impl Insert {
         let rows = rows_of(text, self.many).map_err(fail)?;
         let mut sql = sql.to_string();
         let Some(first) = rows.first() else { return Ok(sql) };
-        // A misspelt key would leave its member out, and the column to its default.
-        for (i, row) in rows.iter().enumerate() {
-            if let Some(other) = row.keys().find(|key| !self.members.iter().any(|(member, _)| member == key)) {
-                return Err(fail(format!("row {} has {other:?}, which the column list doesn't name", i + 1)));
-            }
-        }
         for (member, _) in self.members.iter().filter(|(_, optional)| *optional) {
             let given = first.contains_key(*member);
             if let Some(row) = rows.iter().position(|row| row.contains_key(*member) != given) {
@@ -157,10 +151,35 @@ pub enum Rule {
     Schema(&'static crate::json_schema::JsonSchema),
 }
 
-/// The structured parameter `name` as [`json_text`] writes it, each of `members` held to its rule in every row:
-/// `many` for `::rows(…)`, a list of them, and one alone for `::row(…)`.
+/// The keys an object a crate's own type writes may have.
 #[doc(hidden)]
-pub fn held_rows<T: Serialize + ?Sized>(name: &str, many: bool, members: &[(&str, Rule)], value: &T) -> JsonText {
+pub enum Names {
+    /// Any: it is no row value, or its type is one Reylo wrote.
+    Any,
+    /// These alone, a row's members or a row value's fields, each with its own object's. The database passes over
+    /// any other, so that a misspelt one leaves NULL, or the column's default.
+    Fields(&'static [(&'static str, Names)]),
+}
+
+impl Names {
+    /// Refuses a key the object `text` writes, or one inside it, that isn't one of these.
+    fn hold(&self, text: &str) -> Result<(), String> {
+        let Names::Fields(fields) = self else { return Ok(()) };
+        match text.as_bytes().first() {
+            Some(b'[') => serde_json::from_str::<Vec<&RawValue>>(text).map_err(|e| e.to_string())?.into_iter().try_for_each(|item| self.hold(item.get())),
+            Some(b'{') => entries(text)?.into_iter().try_for_each(|(key, value)| match fields.iter().find(|(field, _)| *field == key) {
+                Some((_, inside)) => inside.hold(value.get()).map_err(|why| format!("holds a {key} that {why}")),
+                None => Err(format!("has {key:?}, which its type has no field for")),
+            }),
+            _ => Ok(()),
+        }
+    }
+}
+
+/// The structured parameter `name` as [`json_text`] writes it, its rows' keys held to `names` and each of `members`
+/// to its rule in every row: `many` for `::rows(…)`, a list of them, and one alone for `::row(…)`.
+#[doc(hidden)]
+pub fn held_rows<T: Serialize + ?Sized>(name: &str, many: bool, names: &Names, members: &[(&str, Rule)], value: &T) -> JsonText {
     let json = |e: serde_json::Error| e.to_string();
     let check = || {
         let text = serde_json::to_string(&Held(value)).map_err(json)?;
@@ -168,6 +187,14 @@ pub fn held_rows<T: Serialize + ?Sized>(name: &str, many: bool, members: &[(&str
         let mut changed: Vec<(usize, &str, Box<RawValue>)> = Vec::new();
         let mut rows = rows_of(&text, many)?;
         for (i, row) in rows.iter().enumerate() {
+            if let Names::Fields(fields) = names {
+                for (key, value) in row {
+                    let Some((_, inside)) = fields.iter().find(|(member, _)| member == key) else {
+                        return Err(format!("row {} has {key:?}, which the column list doesn't name", i + 1));
+                    };
+                    inside.hold(value.get()).map_err(|why| format!("the member {key} {why}"))?;
+                }
+            }
             for (member, rule) in members {
                 let value = row.get(*member).map(|value| value.get());
                 match rule {
@@ -1361,13 +1388,23 @@ mod tests {
     #[test]
     fn a_crates_own_rows_are_held_to_what_their_column_list_writes() {
         let rules = [("price", Rule::Fits(Limit::Digits { precision: 6, scale: 2 })), ("at", Rule::NotNull { optional: false }), ("at", Rule::Fits(Limit::Fraction(3)))];
-        let sent = |rows: serde_json::Value| held_rows("orders", true, &rules, &rows).0;
+        let sent = |rows: serde_json::Value| held_rows("orders", true, &Names::Any, &rules, &rows).0;
         let row = |price: &str, at: &str| serde_json::json!({ "price": price, "at": at });
         assert_eq!(sent(serde_json::json!([row("1.50", "23:59:59.999")])).unwrap(), r#"[{"price":"1.50","at":"23:59:59.999"}]"#);
         assert_eq!(sent(serde_json::json!([row("1.50", "00:00"), row("2", "23:59:59.9996")])).unwrap(), r#"[{"at":"00:00","price":"1.50"},{"at":"23:59:59.999","price":"2"}]"#);
         assert_eq!(sent(serde_json::json!([row("1.505", "00:00")])).unwrap_err(), "the parameter orders: the member price keeps 2 digits after the point, so 1.505 would be rounded");
-        let one = held_rows("order", false, &rules, &row("1", "23:59:59.9996")).0;
+        let one = held_rows("order", false, &Names::Any, &rules, &row("1", "23:59:59.9996")).0;
         assert_eq!(one.unwrap(), r#"{"at":"23:59:59.999","price":"1"}"#);
+    }
+
+    #[test]
+    fn a_crates_own_rows_have_no_key_their_column_list_lacks() {
+        const ADDRESS: Names = Names::Fields(&[("city", Names::Any), ("tags", Names::Any)]);
+        let sent = |row: serde_json::Value| held_rows("people", true, &Names::Fields(&[("id", Names::Any), ("home", ADDRESS), ("past", ADDRESS)]), &[], &[row]).0;
+        // What a member of any other type holds is its own, as is a row value written as text.
+        assert!(sent(serde_json::json!({ "id": { "any": 1 }, "home": { "city": "a", "tags": [{ "k": 1 }] }, "past": [null, "(b,)", { "city": "c" }] })).is_ok());
+        assert_eq!(sent(serde_json::json!({ "id": 1, "nmae": "a" })).unwrap_err(), r#"the parameter people: row 1 has "nmae", which the column list doesn't name"#);
+        assert_eq!(sent(serde_json::json!({ "id": 1, "past": [{ "city": "a" }, { "ctiy": "a" }] })).unwrap_err(), r#"the parameter people: the member past has "ctiy", which its type has no field for"#);
     }
 
     #[test]
@@ -1698,8 +1735,6 @@ mod tests {
         assert!(without.starts_with("insert into t (`id`, `note`) select r.`id`, r.`note` from json_table(?,"), "{without}");
         let uneven = sent(serde_json::json!([{ "id": 1 }, { "id": 2, "role": "a" }])).unwrap_err();
         assert!(uneven.contains("the parameter rows: row 2 gives role, which row 1 leaves out."), "{uneven}");
-        let misspelt = sent(serde_json::json!([{ "id": 1 }, { "id": 2, "roel": "a" }])).unwrap_err();
-        assert!(misspelt.contains(r#"the parameter rows: row 2 has "roel", which the column list doesn't name"#), "{misspelt}");
         let bare = Insert { name: "row", many: false, members: &[("role", true)], lists: &[(15, 21, &["`role`"])] };
         let none = bare.sql("insert into t (`role`) select 1", &json_text(&serde_json::json!({}))).unwrap_err().to_string();
         assert!(none.contains("the parameter row: every member is left out"), "{none}");
