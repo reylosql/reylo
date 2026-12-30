@@ -1095,7 +1095,10 @@ pub(crate) fn written(q: &Query, position: usize, views: &Views, host: &Host, di
             }
         }
     }
-    Some(prove(&named, None, views, host, dialect, depth)?.shaped.get(position).cloned().flatten().map(|(ty, _)| ty))
+    let proven = prove(&named, None, views, host, dialect, depth)?;
+    // Not one that reads a row the query may not have, whose values are then NULL.
+    let shaped = proven.never_null(&proven.columns).get(position).and_then(|(_, shaped)| *shaped);
+    Some(shaped.and_then(|at| proven.shaped[at].clone()).map(|(ty, _)| ty))
 }
 
 fn prove_here(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host, dialect: &SessionDialect, depth: usize) -> Lazy<Proven> {

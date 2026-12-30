@@ -14,17 +14,25 @@ guarded_by_object.sql: many () -> { id: int, last: json { kind: varchar('some'),
 guarded_by_stored.sql: many () -> { id: int, posts: json? }
 guarded_by_text.sql: many () -> { id: int, posts: text }
 guarded_inside.sql: many () -> { id: int, doc: json { name: varchar(≤20), posts: ({ id: bigint, score: decimal(20,2) })[], raw: ({ id: bigint, score: decimal(20,2) })[]? } }
+guarded_listed.sql: many () -> { id: int, totals: json map(string => decimal(20,2)), inside: json { totals: map(string => decimal(20,2)) } }
 guarded_map.sql: many () -> { id: int, scores: json map(string => decimal(20,2)) }
-guarded_stored.sql: many () -> { id: int, prefs: json?, same: json? }
+guarded_no_document.sql: many () -> { id: bigint, alone: text, inside: json { note: string }, asked: json { role: text? } }
+guarded_schema.sql: many () -> { id: int, alone: json, inside: json { payload: json? } }
+guarded_stored.sql: many () -> { id: int, prefs: json, same: json }
 guarded_text_after.sql: many () -> { id: int, doc: json { x: string } }
 guarded_text_inside.sql: many () -> { id: int, posts: json? }
+guarded_view.sql: many () -> { id: int, totals: json map(string => decimal(20,2)), inside: json { totals: map(string => decimal(20,2)) } }
 key_twice.sql: many () -> { id: int, doc: json? }
 lateral_beside_best.sql: many () -> { id: int, doc: json { id: bigint }? }
 lateral_beside_count.sql: many () -> { id: int, doc: json { id: bigint }? }
 lateral_beside_total.sql: many () -> { id: int, n: bigint, sample: json { title: varchar? }?, pinned: json { first: varchar(≤20)? }? }
 lateral_beside_total_best.sql: many () -> { id: int, n: bigint, doc: json { title: varchar?, best: decimal? }? }
 lateral_counts.sql: many () -> { id: int, doc: json { id: bigint, siblings: bigint }?, total: decimal? }
+lateral_grouped_by_alias.sql: many () -> { id: int, doc: json { total: decimal? }? }
+lateral_grouped_by_position.sql: many () -> { id: int, doc: json { title: varchar(≤20), total: decimal? }? }
+lateral_grouped_by_rollup.sql: many () -> { id: int | bigint, doc: json? }
 lateral_guarded.sql: many () -> { id: int, posts: json ({ id: bigint, by: enum('admin' | 'member') })[], raw: json ({ id: bigint, by: enum('admin' | 'member') })[]? }
+lateral_having_named_around.sql: many () -> { id: bigint, doc: json { note: varchar(≤20)? }? }
 lateral_joined_around.sql: many () -> { id: int, doc: json { post: bigint, label: varchar? }? }
 lateral_joined_inside.sql: many () -> { id: int, latest: json ({ label: varchar? })[]? }
 lateral_latest.sql: many () -> { id: int, posts: json ({ id: bigint, score: decimal(20,2) })[]? }
@@ -46,6 +54,7 @@ schema_beside_view.sql: many () -> { id: int, doc: json { payload: json { kind: 
 subquery.sql: many () -> { id: int, doc: json? }
 tested.sql: many () -> { id: int, doc: json { n: bigint } }
 total.sql: at_most_one () -> { doc: json { n: bigint, last: datetime? } }
+total_beside_scalar.sql: at_most_one () -> { n: bigint, doc: json? }
 uncorrelated_joined_inside.sql: many () -> { id: int, labels: json varchar?[]? }
 union_feed.sql: many () -> { id: bigint, item: json { kind: varchar('post'), title: varchar(≤20) } | { kind: varchar('user'), name: varchar(≤20), role: enum('admin' | 'member') }? }
 union_stored.sql: many () -> { item: json? }

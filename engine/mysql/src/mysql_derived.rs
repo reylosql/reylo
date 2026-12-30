@@ -73,7 +73,7 @@ pub(crate) fn null_extends_merged(q: &Query, views: &Views) -> bool {
         }
         found.0 |= item.joins.iter().any(|j| !matches!(j.join_operator, JoinOperator::Join(_) | JoinOperator::Inner(_) | JoinOperator::CrossJoin(_) | JoinOperator::StraightJoin(_)));
     }
-    let with = q.to_string().contains("WITH ");
+    let with = with_in(&q.to_string());
     let mut any = false;
     each_block(&mut q.clone(), &mut |select| {
         let mut found = (false, with);
@@ -962,6 +962,15 @@ mod tests {
 
     fn copy(sql: &str) -> Option<String> {
         materialized(&query(sql), &views(&[("app", "recent")])).map(|q| q.to_string())
+    }
+
+    #[test]
+    fn an_outer_join_beside_a_with_may_null_what_is_merged() {
+        let merged = |sql: &str| null_extends_merged(&query(sql), &Views::default());
+        assert!(merged("with c as (select 1 as n) select * from t left join c on c.n = t.id"));
+        assert!(merged("select * from t left join (select 1 as n) c on c.n = t.id"));
+        // Neither a string nor a ROLLUP is a WITH query.
+        assert!(!merged("select 'WITH discount', count(*) from t left join u on u.id = t.id group by t.id with rollup"));
     }
 
     #[test]
