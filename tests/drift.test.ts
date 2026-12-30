@@ -388,7 +388,7 @@ test("postgres: a row value is written in the live type's order of fields, or re
       const calls = [on(fresh).run(one, { c: given }), on(fresh).run(card, { card: { ...cards, main: given } }), on(fresh).run(parcel, { p: { note: "n", data, raw, more: Buffer.from([4]) } })];
       given.given = "Grace";
       raw[0] = 9;
-      assert.deepEqual(await Promise.all(calls), [{ doc: ada }, { doc: cards }, { doc: { raw: "\\x0102", data: 1.5, more: { type: "Buffer", data: [4] }, note: "n" } }]);
+      assert.deepEqual(await Promise.all(calls), [{ doc: ada }, { doc: cards }, { doc: { raw: Buffer.of(1, 2), data: 1.5, more: { type: "Buffer", data: [4] }, note: "n" } }]);
     } finally {
       await fresh.end();
     }

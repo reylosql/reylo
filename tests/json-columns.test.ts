@@ -25,7 +25,7 @@ const shown = (v: any): any => {
   if (v === null || typeof v !== "object") return v;
   if (Array.isArray(v)) return v.map(shown);
   const name = Object.prototype.toString.call(v).slice(8, -1);
-  if (ArrayBuffer.isView(v)) return `${name} ${v}`;
+  if (ArrayBuffer.isView(v)) return `${name} ${Array.from(v as Uint8Array)}`;
   return name.startsWith("Temporal") ? `${name} ${v}` : Object.fromEntries(Object.entries(v).map(([key, x]) => [key, shown(x)]));
 };
 
