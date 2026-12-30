@@ -91,6 +91,11 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 		}
 		params = append(params, line+fmt.Sprintf("\t%s %s\n", field, t))
 		arg := m.bind(prm, t, "q."+field)
+		if t, err := m.leavingOut(q, prm, "q."+field); err != nil {
+			return nil, err
+		} else if t != "" {
+			m.statement = t
+		}
 		if p.dialect == "sqlserver" {
 			if arg, err = m.declare(prm, t, "q."+field, arg); err != nil {
 				return nil, err
@@ -292,6 +297,10 @@ func sqlBody(m *mapper, q query, card, sqlConst string, args []string, cols []co
 	case "none":
 		fmt.Fprintf(&b, "// Run runs the statement and returns the number of rows it changed.\n")
 		fmt.Fprintf(&b, "func (q %s) Run(ctx context.Context, db DBTX) (int64, error) {\n", queryName)
+		if m.statement != "" {
+			fmt.Fprintf(&b, "\tstatement, err := %s\n\tif err != nil {\n\t\treturn 0, err\n\t}\n", m.statement)
+			text = "statement"
+		}
 		fmt.Fprintf(&b, "\tres, err := db.ExecContext(ctx, %s%s)\n\tif err != nil {\n\t\treturn 0, err\n\t}\n\treturn res.RowsAffected()\n}\n\n", text, argList)
 	case "one":
 		fmt.Fprintf(&b, "// Run runs the statement and returns its one row.\n")
@@ -531,6 +540,41 @@ func negated(test string) string {
 	return "!" + test
 }
 
+// leavingOut is the expression of a MySQL insert without the columns that a call's rows leave out for their
+// defaults, or "" for a parameter none of whose members may be.
+func (m *mapper) leavingOut(q query, s Slot, field string) (string, error) {
+	row, many := s.Type, false
+	if row != nil && row.Element != nil {
+		row, many = row.Element.Type, true
+	}
+	if m.pkg.dialect != "mysql" || row == nil || !slices.ContainsFunc(row.Fields, func(f Slot) bool { return f.Optional && !f.Nullable }) {
+		return "", nil
+	}
+	if len(s.Lists) == 0 {
+		return "", fmt.Errorf("the parameter :%s has a member that a row may leave out, and the engine gave no list that names it", s.Name)
+	}
+	// The last first, so that writing one moves none of the others.
+	lists := slices.SortedFunc(slices.Values(s.Lists), func(a, b List) int { return b.Start - a.Start })
+	name, err := m.fresh(unexported(m.query)+exported(s.Name)+"Lists", "the lists of the parameter :"+s.Name)
+	if err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "// %s is where the statement names each member of the parameter :%s.\nvar %[1]s = []reyloList{\n", name, s.Name)
+	for _, l := range lists {
+		if l.Start < 0 || l.End > len(q.desc.SQL) || l.Start > l.End || q.desc.SQL[l.Start:l.End] != strings.Join(l.Entries, ", ") || len(l.Entries) != len(row.Fields) {
+			return "", fmt.Errorf("the engine's list of the parameter :%s isn't the statement's", s.Name)
+		}
+		fmt.Fprintf(&b, "\t{%d, %d, %#v},\n", l.Start, l.End, l.Entries)
+	}
+	m.file.decls = append(m.file.decls, b.String()+"}\n")
+	m.pkg.uses["reyloLeavingOut"] = true
+	if many {
+		field += "..."
+	}
+	return fmt.Sprintf("reyloLeavingOut(%q, %sSQL, %s, %s)", fmt.Sprintf("%s: parameter :%s", m.file.source, s.Name), unexported(m.query), name, field), nil
+}
+
 // orEmpty is a list or a map for a parameter that takes no null: an empty one for nil.
 func (m *mapper) orEmpty(goType, field string) string {
 	name := "reyloOrEmpty"
@@ -690,6 +734,8 @@ func (m *mapper) held(s Slot, arg string) string {
 func (m *mapper) member(s Slot, goType, field string, composite bool) string {
 	given := field
 	switch {
+	case s.Type.Kind == "json" && admitsNull(s.Type.Schema):
+		// A nil one is a JSON null.
 	case !s.Nullable && (isSlice(goType) || isMap(goType)):
 		field = m.orEmpty(goType, field)
 	case strings.HasPrefix(goType, "*"):
@@ -793,7 +839,10 @@ func (m *mapper) sqlMember(t *Type, goType, field string) string {
 	case t.Kind == "bytes" || t.Kind == "geometry":
 		return use("reyloHex")
 	case isSet(t):
-		m.checkLabels(goType, t.Element.Type)
+		m.checkLabels(base, t.Element.Type)
+		if base != goType {
+			field = use("reyloListOf")
+		}
 		return use("reyloLabels")
 	case t.Kind == "duration":
 		return use("reyloMySQLTimeArg")
