@@ -31,7 +31,7 @@ bit_or_outer.sql: many () -> { n: bigint? }
 bit_or_own.sql: many () -> { n: bigint }
 constant.sql: many () -> { n: bigint }
 field_bare_outer_count.sql: many () -> { o: json? }
-field_outer_count.sql: many () -> { o: json { id: bigint, n: json? } }
+field_outer_count.sql: many () -> { o: json { id: bigint, n: bigint? } }
 field_own_count.sql: many () -> { o: json { id: bigint, n: bigint } }
 group_concat_outer.sql: many () -> { n: text? }
 max_own.sql: many () -> { id: bigint, last: bigint? }

@@ -10,4 +10,4 @@ view_beside_unrelated.sql: many () -> { doc: jsonb { id: int4?, tag: text(¬NUL)
 view_columns.sql: many () -> { doc: jsonb { qty: int8?, tag: text(¬NUL)? } }
 view_expression.sql: many () -> { x: int8?, doc: jsonb { q: int8?, qty: int8? } }
 view_row.sql: many () -> { doc: jsonb { id: int4?, tag: text(¬NUL)?, qty: int8? } }
-with_query_write.sql: many () -> { doc: jsonb { qty: int8?, tag: text(¬NUL)? }, row: jsonb record? }
+with_query_write.sql: many () -> { doc: jsonb { qty: int8?, tag: text(¬NUL)? }, row: jsonb map(string => json?)? }

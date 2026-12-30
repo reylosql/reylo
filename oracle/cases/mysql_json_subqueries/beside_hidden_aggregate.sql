@@ -1,0 +1,1 @@
+select json_object('name', u.name, 'posts', (select json_object('t', p.title, 'most', (select max(p.id)), 'none', (select x.big from users x where x.id = p.user_id)) from posts p where p.user_id = u.id group by p.title order by p.title limit 1)) as o from users u

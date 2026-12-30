@@ -610,8 +610,8 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         Some(Statement::Query(q)) => crate::mysql_shape::truths(q, raw.columns.len()),
         _ => Vec::new(),
     };
-    // The labels of the ENUM and SET columns a column reads through derived tables, WITH queries
-    // and UNIONs, which the prepare does not give (`mysql_labels`).
+    // The labels of the ENUM and SET columns, and the shape of the spatial ones, a column reads through derived
+    // tables, WITH queries and UNIONs, which the prepare does not give (`mysql_labels`).
     let traced_labels = match &parsed {
         // A set operation's own columns have no origin, but a side of it may still read a view.
         Some(Statement::Query(q)) => crate::mysql_labels::columns(q, &raw, Views::asked(host, read.as_ref())?.as_ref(), host)?,
@@ -1178,7 +1178,7 @@ fn prove_here(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host
     if read.is_none() {
         pending = true;
     }
-    // The labels of each leaf that is an ENUM or a SET, as a result column's.
+    // The labels of each leaf that is an ENUM or a SET, and the shape of a spatial one, as a result column's.
     let mut labels: Vec<Vec<Option<Type>>> = Vec::with_capacity(texts.len());
     for (sql, outcome) in texts.iter().zip(&outcomes) {
         let probe = outcome.as_ref().zip(parse(dialect, sql).ok().and_then(|mut statements| statements.pop()));
@@ -1994,14 +1994,14 @@ pub(crate) fn reads_row(e: &Expr, columns: &crate::mysql_shape::Columns) -> bool
 
 /// Whether a subquery certainly reads no column of a query around it, so that it is the same
 /// value whatever row it stands in, and where there is none: a plain SELECT over tables it reads
-/// alone, each by its bare name, whose select list and WHERE name only columns qualified with one
+/// alone, each by its bare name, whose select list, WHERE and ORDER BY name only columns qualified with one
 /// of those tables as the subquery names it, or bare ones a table of them has by the catalog
-/// (`columns`), which is the table the server resolves such a name to first. Anything else may
-/// read the outer row.
+/// (`columns`), which is the table the server resolves such a name to first, or, in the ORDER BY, an
+/// alias of the select list. Anything else may read the outer row.
 pub(crate) fn uncorrelated(q: &Query, columns: &crate::mysql_shape::Columns) -> bool {
     let SetExpr::Select(s) = q.body.as_ref() else { return false };
     let grouped = !matches!(&s.group_by, GroupByExpr::Expressions(keys, modifiers) if keys.is_empty() && modifiers.is_empty());
-    if q.with.is_some() || q.order_by.is_some() || s.having.is_some() || grouped {
+    if q.with.is_some() || s.having.is_some() || grouped {
         return false;
     }
     let mut own: Vec<(String, Option<&HashSet<String>>)> = Vec::new();
@@ -2020,7 +2020,14 @@ pub(crate) fn uncorrelated(q: &Query, columns: &crate::mysql_shape::Columns) -> 
             _ => false,
         })
     };
-    s.selection.as_ref().is_none_or(&mut own_only)
+    let aliased = |e: &Expr| matches!(e, Expr::Identifier(name) if s.projection.iter().any(|i| matches!(i, SelectItem::ExprWithAlias { alias, .. } if alias.value.eq_ignore_ascii_case(&name.value))));
+    let ordered = match q.order_by.as_ref().map(|order| &order.kind) {
+        None => true,
+        Some(ast::OrderByKind::Expressions(keys)) => keys.iter().all(|key| aliased(&key.expr) || (!calls_aggregate(&key.expr) && own_only(&key.expr))),
+        Some(_) => false,
+    };
+    ordered
+        && s.selection.as_ref().is_none_or(&mut own_only)
         && s.projection.iter().all(|i| match i {
             SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => own_only(e),
             SelectItem::Wildcard(_) => true,
@@ -2070,7 +2077,7 @@ pub(crate) fn reads_only(e: &Expr, own: &mut dyn FnMut(&[ast::Ident]) -> bool) -
 /// is known not to be a BIT.
 ///
 /// So is any other BIT the statement computes, here or in a view, a derived table or a WITH query
-/// ([`computed_bit`]), but the largest or the smallest of a column ([`extreme`]).
+/// ([`computed_bit`]).
 fn bit_results(q: &Query, raw: &MysqlDescribe, views: Option<&Views>, host: &Host) -> Lazy<Vec<usize>> {
     const BIT: u32 = 16;
     let computed = |i: usize| computed_bit(&raw.columns[i], views);
@@ -2124,7 +2131,7 @@ fn bit_results(q: &Query, raw: &MysqlDescribe, views: Option<&Views>, host: &Hos
             }
             continue;
         };
-        if computed(i) && !extreme(e) {
+        if computed(i) {
             bits.push(i);
             continue;
         }
@@ -2166,23 +2173,14 @@ fn bit_results(q: &Query, raw: &MysqlDescribe, views: Option<&Views>, host: &Hos
 
 /// Whether a result column is a BIT the statement computes, which MySQL gives as the BIT's bytes or as
 /// its number in decimal digits, `65` for `b'01000001'`: the digits where `coalesce` or a window
-/// function makes it, and where the query keeps what any other expression makes (`nullif`, a scalar
-/// subquery) in a temporary table, to sort or group its rows or to compute a window (measured on
+/// function makes it, where the query keeps what any other expression makes (`nullif`, a scalar
+/// subquery) in a temporary table, to sort or group its rows or to compute a window, and where it groups
+/// the `max` or the `min` of a column it reads through a view, a derived table or a WITH query (measured on
 /// 8.4.11). The prepare names no schema for one, where it names the table's for a table's own column,
 /// read through a view, a derived table or a WITH query too. A host that reports no schema says only
 /// whether the column names a table that is no view.
 fn computed_bit(c: &crate::api::MysqlColumn, views: Option<&Views>) -> bool {
     c.r#type == 16 && !c.schema.as_deref().map_or_else(|| table_column(c, views), |schema| !schema.is_empty())
-}
-
-/// Whether `e` is the largest or the smallest of a column's values, which MySQL gives a BIT's bytes for
-/// wherever it stands, as it does for the column.
-pub(crate) fn extreme(e: &Expr) -> bool {
-    match e {
-        Expr::Nested(inner) => extreme(inner),
-        Expr::Function(f) => f.over.is_none() && matches!(builtin(f).as_str(), "max" | "min") && call_args(f).0.first().is_some_and(|e| matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_))),
-        _ => false,
-    }
 }
 
 /// Whether the statement's code, outside its strings, names and comments, calls IF or writes a
@@ -3218,8 +3216,8 @@ fn parse(dialect: &SessionDialect, sql: &str) -> Result<Vec<Statement>, syntax::
     syntax::mysql::parse(sql, dialect.options(), BOUNDS)
 }
 
-/// The statements of `sql` as a session with the default `sql_mode` reads them.
-#[cfg(test)]
+/// The statements of `sql` as a session with the default `sql_mode` reads them, as the server prints a view's
+/// definition.
 pub(crate) fn parse_default(sql: &str) -> Result<Vec<Statement>, syntax::mysql::ParseError> {
     parse(&SessionDialect::default(), sql)
 }
@@ -3672,7 +3670,7 @@ fn resolve(shape: &Shape, leaves: &Leaves, inside: bool) -> (Type, bool) {
         Shape::Column { probe, index } => match outcomes.get(*probe).and_then(|o| o.as_ref()).and_then(|o| o.columns.get(*index)) {
             Some(c) if plan.truths.contains(&(*probe, *index)) => (narrowed(Type::boolean(), *probe, *index), flagged(c)),
             // A BIT's bytes or its digits, written as a BIT's bytes ([`computed_bit`]).
-            Some(c) if computed_bit(c, Some(views)) && !plan.extremes.contains(&(*probe, *index)) => (Type::unknown(), flagged(c)),
+            Some(c) if computed_bit(c, Some(views)) => (Type::unknown(), flagged(c)),
             Some(c) => {
                 let at = |of: &[Vec<Option<Type>>]| of.get(*probe).and_then(|l| l.get(*index)).cloned().flatten();
                 let ty = at(labels).unwrap_or_else(|| unflagged(c, defined_type(c, Some(views), None), Some(views)));
@@ -4117,7 +4115,7 @@ fn catalog(host: &Host, q: &Query) -> Lazy<Keys> {
             let Some(definition) = &view.definition else { continue };
             // A definition the session may not read is empty, and reads as nothing. One the parser
             // does not read keeps its text, which may still name a call.
-            let Ok(mut parsed) = parse(&SessionDialect::default(), definition) else {
+            let Ok(mut parsed) = parse_default(definition) else {
                 keys.unparsed.push(definition.clone());
                 continue;
             };
@@ -5800,6 +5798,21 @@ pub(crate) mod tests {
         }
         let analysis = analyze_text(sql, &Host::new(&answers)).expect("the mode was answered");
         assert_eq!(analysis.diagnostics.iter().map(|d| d.code).collect::<Vec<_>>(), vec![1]);
+    }
+
+    #[test]
+    fn a_subquery_ordered_by_its_own_columns_reads_nothing_of_the_row_it_stands_in() {
+        let columns = crate::mysql_shape::Columns::from([("posts".to_string(), HashSet::from(["id".to_string(), "title".to_string()]))]);
+        let own = |sql: &str| {
+            let Some(Statement::Query(q)) = parse_default(sql).unwrap().pop() else { panic!("{sql}") };
+            uncorrelated(&q, &columns)
+        };
+        for sql in ["select p.title from posts p order by p.id desc limit 1", "select title from posts order by id", "select p.title as t from posts p order by t", "select title from posts order by 1"] {
+            assert!(own(sql), "{sql}");
+        }
+        for sql in ["select p.title from posts p order by u.id", "select title from posts order by name", "select title from posts order by max(id)"] {
+            assert!(!own(sql), "{sql}");
+        }
     }
 
     #[test]

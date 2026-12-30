@@ -11,7 +11,10 @@
 //!   subquery returns at most one row, and `root('r')` wraps the whole in `{"r": …}`. Over no
 //!   rows the subquery is NULL, which `isnull(…, '[]')` turns into an empty array.
 //! - Inside it, a column that is itself a `for json` subquery, a `json_object` or `json_array`, or
-//!   `json_query(…)` of one, is written as the JSON it holds; any other text as a string.
+//!   `json_query(…)` or `json_modify(…)`, is written as the JSON it holds; any other text as a string.
+//!   A column of a view, a derived table or a WITH query that is one of these is JSON as well, by any
+//!   name and through any number of them, and the text of a table's column never is. So a `(max)` text
+//!   the server traces to no table's column is left untyped ([`Json::Value`]).
 //! - `for json auto` is read as `path` where its `FROM` is one table and no name has a dot; with
 //!   joins it nests each joined table's rows, which is left untyped.
 //! - `json_object('k': v, …)` writes a NULL value as `null`, unless `absent on null` leaves its
@@ -38,8 +41,10 @@ pub enum Json {
     Array { items: Box<Json>, nullable: bool, skips_nulls: bool },
     /// `json_array(…)`: these values, in order, a NULL one left out where `skips_nulls`.
     Tuple { items: Vec<Json>, skips_nulls: bool, nullable: bool },
-    /// A SQL value written as JSON: column `index` of probe `probe`.
-    Value { probe: usize, index: usize, outer_sets: bool },
+    /// A SQL value written as JSON: column `index` of probe `probe`, which may be NULL whatever the
+    /// probe says where `nullable`. `column` is the one of the probe whose text it passes on, itself
+    /// where it is a column: a document, where that column is one.
+    Value { probe: usize, index: usize, column: Option<usize>, nullable: bool },
     /// The NULL the statement writes there.
     Null,
     /// JSON nothing types, as `json_query` of a text column.
@@ -186,12 +191,20 @@ impl Builder<'_> {
                 at
             }
         };
-        self.probes[at].1.push(e.clone());
+        let values = &mut self.probes[at].1;
+        values.push(e.clone());
+        let index = values.len() - 1;
+        let inner = innermost(e);
+        let column = is_column(inner).then(|| {
+            if inner != e {
+                values.push(inner.clone());
+            }
+            values.len() - 1
+        });
         // Outer scopes expose their input rows: an aggregate here can belong to
         // any of them. A grouping set can also supply a NULL in place of a column
         // of those rows, so, as in nulls::plan, don't narrow by that probe.
-        let outer_sets = level.outer.iter().any(|s| s.sets);
-        Json::Value { probe: at, index: self.probes[at].1.len() - 1, outer_sets }
+        Json::Value { probe: at, index, column, nullable: level.outer.iter().any(|s| s.sets) }
     }
 
     /// The JSON `e` builds, read at `level`; at the top, `None` where it builds none, or none a
@@ -217,7 +230,11 @@ impl Builder<'_> {
             Expr::Subquery(q) if q.with.is_none() && q.for_clause.is_none() => {
                 let SetExpr::Select(select) = q.body.as_ref() else { return None };
                 let [item] = select.projection.as_slice() else { return None };
-                let shape = self.shape(item_expr(item)?, &mut level.nested(select), top)?;
+                let (item, mut nested) = (item_expr(item)?, level.nested(select));
+                let shape = match self.shape(item, &mut nested, top) {
+                    None if !top && is_column(innermost(item)) => self.value(item, &mut nested),
+                    shape => shape?,
+                };
                 Some(set_nullable_owned(shape, true))
             }
             Expr::Function(f) => {
@@ -267,6 +284,8 @@ impl Builder<'_> {
                             _ => Some(Json::Any { nullable: true }),
                         }
                     }
+                    // The document it leaves, whatever it changed, or NULL.
+                    "json_modify" if !top => Some(Json::Any { nullable: true }),
                     // `isnull(subquery, '[]')`: the empty document in place of the NULL over no
                     // rows. The empty object has none of the keys. Inside a document `coalesce`'s
                     // result is text, written as a value.
@@ -297,9 +316,18 @@ impl Builder<'_> {
         }
     }
 
-    /// A value inside a document: the JSON it holds, or the SQL value written as JSON.
+    /// A value inside a document: the JSON it holds, or the SQL value written as JSON. A document
+    /// something passes on ([`passed_on`]) is JSON or its text, by its type and by what reads it.
     fn embedded(&mut self, e: &Expr, level: &mut Level) -> Json {
-        self.shape(e, level, false).unwrap_or_else(|| self.value(e, level))
+        for (i, inner) in std::iter::successors(Some(e), |e| passed_on(e)).enumerate() {
+            match self.shape(inner, level, false) {
+                Some(shape) if i == 0 => return shape,
+                Some(Json::Text { .. }) => return Json::Text { nullable: true },
+                Some(_) => return Json::Any { nullable: true },
+                None => {}
+            }
+        }
+        self.value(e, level)
     }
 
     /// The value of an aggregate is an input row's, before GROUP BY. Keep it apart even
@@ -366,6 +394,36 @@ fn insert(keys: &mut Vec<Key>, path: &[String], value: Json, absent_on_null: boo
     }
 }
 
+/// The argument whose value an expression is, or may be.
+fn passed_on(e: &Expr) -> Option<&Expr> {
+    match e {
+        Expr::Nested(inner) | Expr::Cast { expr: inner, .. } | Expr::Convert { expr: inner, .. } | Expr::Collate { expr: inner, .. } => Some(inner),
+        Expr::Function(f) if matches!(crate::nulls::name_of(f).as_str(), "isnull" | "nullif" | "first_value" | "last_value" | "lag" | "lead") => match &f.args {
+            FunctionArguments::List(list) => arg(list.args.first()?),
+            _ => None,
+        },
+        _ => None,
+    }
+}
+
+/// What is left of an expression past everything that passes it on.
+fn innermost(e: &Expr) -> &Expr {
+    std::iter::successors(Some(e), |e| passed_on(e)).last().unwrap_or(e)
+}
+
+fn is_column(e: &Expr) -> bool {
+    match e {
+        Expr::Identifier(name) => !crate::reads::variable(name),
+        Expr::CompoundIdentifier(_) => true,
+        _ => false,
+    }
+}
+
+/// Whether a column may be a document: text of any length the server traces to no table's column.
+fn may_be_json(c: &Described1) -> bool {
+    !c.stored && c.ty.max_length == -1 && matches!(crate::types::of(&c.ty).kind, Kind::String(_))
+}
+
 fn is_for_json(q: &Query) -> bool {
     matches!(q.for_clause, Some(ForClause::Json { .. }))
 }
@@ -404,8 +462,8 @@ fn text(e: &Expr) -> Option<String> {
 
 fn set_nullable(s: &mut Json, to: bool) {
     match s {
-        Json::Object { nullable, .. } | Json::Record { nullable, .. } | Json::Tuple { nullable, .. } | Json::Array { nullable, .. } | Json::Any { nullable } | Json::Text { nullable } => *nullable = to,
-        _ => {}
+        Json::Object { nullable, .. } | Json::Record { nullable, .. } | Json::Tuple { nullable, .. } | Json::Array { nullable, .. } | Json::Any { nullable } | Json::Text { nullable } | Json::Value { nullable, .. } => *nullable = to,
+        Json::Null => {}
     }
 }
 
@@ -484,10 +542,11 @@ pub(crate) fn resolve(shape: &Json, probes: &[Probe]) -> (Type, bool) {
             let slots = elements.into_iter().map(|(ty, null)| Slot::new(ty, null && !skips_nulls)).collect();
             (Kind::Tuple(TupleType { elements: slots, optional_elements: Vec::new(), rest: None }).into(), *nullable)
         }
-        Json::Value { probe, index, outer_sets } => match probes.get(*probe).and_then(|probe| Some((probe.columns.as_ref()?.get(*index)?, probe.values.get(*index).and_then(Option::as_deref)))) {
+        Json::Value { probe, column: Some(column), .. } if probes.get(*probe).and_then(|probe| probe.columns.as_ref()?.get(*column)).is_some_and(may_be_json) => (Type::json(), true),
+        Json::Value { probe, index, nullable, .. } => match probes.get(*probe).and_then(|probe| Some((probe.columns.as_ref()?.get(*index)?, probe.values.get(*index).and_then(Option::as_deref)))) {
             Some((c, values)) => {
                 let ty = crate::types::of(&c.ty);
-                (values.and_then(|values| narrow_inside(&ty, values)).unwrap_or(ty), *outer_sets || c.nullable)
+                (values.and_then(|values| narrow_inside(&ty, values)).unwrap_or(ty), *nullable || c.nullable)
             }
             None => (Type::unknown(), true),
         },
@@ -532,6 +591,28 @@ mod tests {
         assert_eq!(planned("select dbo.json_arrayagg(price) from items").columns, [None]);
         let p = planned("select user_id, json_objectagg(title : score) as by_title, json_arrayagg(id order by id) as ids, json_object('n': count(*)) as summary from posts group by user_id");
         assert_eq!(p.probes, ["SELECT score AS [v0], id AS [v1] FROM posts", "SELECT count(*) AS [v0] FROM posts GROUP BY user_id"]);
+    }
+
+    #[test]
+    fn a_text_the_server_traces_to_no_table_may_be_a_document() {
+        let text = |max_length: i64, stored: bool| Described1 { name: String::new(), nullable: false, ty: crate::types::Described { name: "nvarchar".into(), max_length, precision: 0, scale: 0, code_page: 0 }, stored };
+        let typed = |sql: &str, columns: Vec<Described1>| {
+            let p = planned(sql);
+            let Some(Json::Object { keys, .. }) = &p.columns[0] else { panic!("{p:?}") };
+            (p.probes.clone(), resolve(&keys[0].value, &[Probe { columns: Some(columns), values: Vec::new() }]).0.short())
+        };
+        let doc = "select json_object('v': y.doc) as d from y";
+        assert_eq!(typed(doc, vec![text(-1, false)]).1, "json");
+        assert_ne!(typed(doc, vec![text(-1, true)]).1, "json");
+        assert_ne!(typed(doc, vec![text(200, false)]).1, "json");
+        // What passes the column on is asked of beside it, and its own text is no column's.
+        let (probes, ty) = typed("select json_object('v': isnull(cast(y.doc as nvarchar(max)), '[]')) as d from y", vec![text(-1, false), text(-1, false)]);
+        assert_eq!((probes, ty.as_str()), (vec!["SELECT isnull(CAST(y.doc AS NVARCHAR(MAX)), '[]') AS [v0], y.doc AS [v1] FROM y".to_string()], "json"));
+        assert_ne!(typed("select json_object('v': isnull(y.doc, '')) as d from y", vec![text(-1, false), text(-1, true)]).1, "json");
+        assert_ne!(typed("select json_object('v': concat(y.doc, '')) as d from y", vec![text(-1, false)]).1, "json");
+        // A document something else passes on is JSON or its text.
+        assert_eq!(typed("select json_object('v': cast(json_query(y.doc) as nvarchar(max))) as d from y", Vec::new()).1, "json");
+        assert_eq!(typed("select json_object('v': (select z.doc from z where z.id = y.id)) as d from y", vec![text(-1, false)]).1, "json");
     }
 
     #[test]

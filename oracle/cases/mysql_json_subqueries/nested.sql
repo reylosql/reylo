@@ -1,0 +1,1 @@
+select json_object('posts', (select json_arrayagg(json_object('title', p.title, 'big', (select x.big from users x where x.id = p.user_id), 'outer', (select u.score), 'deep', (select (select x.score from users x where x.id = p.user_id)))) from posts p where p.user_id = u.id)) as o from users u

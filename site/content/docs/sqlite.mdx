@@ -532,7 +532,7 @@ What changes inside JSON:
 
 **Values inside a document**
 
-Inside JSON, a value is what its column would be. Only `-0.0` differs, since SQLite writes it as `0.0`:
+Inside JSON, a value is what its column would be. SQLite writes `-0.0` as `0.0`. In a column with no type, an integer past 2^53 is rounded:
 
 <Pairs>
 

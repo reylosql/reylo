@@ -26,7 +26,7 @@ order_by_inner.sql: many () -> { id: int8, doc: jsonb { n: int8, names: text(¬N
 outer_join_cte_rows.sql: many () -> { id: int8, rows: jsonb ({ id: int8, owner_id: int8, tag: text(¬NUL) })[] } key (id)
 outer_join_derived_rows.sql: many () -> { id: int8, rows: jsonb ({ id: int8, owner_id: int8, tag: text(¬NUL) })[], sql_json_rows: json ({ id: int8, owner_id: int8, tag: text(¬NUL) })[] } key (id)
 outer_join_full_rows.sql: one () -> { owners: json (public.owners{ id: int8, name: text(¬NUL) })[]?, holdings: jsonb (public.holdings{ id: int8, owner_id: int8?, tag: text(¬NUL), cost: numeric(12,4)?, doc: jsonb? })[]? }
-outer_join_row_constructor.sql: many () -> { id: int8, rows: jsonb record[], with_nulls: json record[] } key (id)
+outer_join_row_constructor.sql: many () -> { id: int8, rows: jsonb map(string => json?)[], with_nulls: json map(string => json?)[] } key (id)
 outer_join_to_jsonb.sql: many () -> { id: int8, rows: jsonb ({ id: int8, owner_id: int8, tag: text(¬NUL), cost: numeric(12,4)?, doc: jsonb? })[], wrapped: jsonb ({ h: public.holdings{ id: int8, owner_id: int8?, tag: text(¬NUL), cost: numeric(12,4)?, doc: jsonb? }? })[] } key (id)
 owner_local_alias.sql: many () -> { id: int8, doc: jsonb { n: int8, costs: numeric(12,4)[][]? } } key (id)
 owner_local_alias_json_agg.sql: many () -> { id: int8, doc: jsonb { n: int8, costs: numeric(12,4)[]?[]? } } key (id)
@@ -48,7 +48,7 @@ query_outer_join_value.sql: many () -> { id: int8, docs: jsonb ({ tag: text(¬NU
 query_outer_set.sql: many () -> { ids: json int8[]?, n: int4 }
 query_own_outer_join.sql: one () -> { docs: jsonb ({ owner: text(¬NUL), tag: text(¬NUL)? })[]? }
 query_padding.sql: one () -> { docs: json ({ n: int4?, cost: numeric })[]? }
-query_row_constructor.sql: one () -> { rows: json record[]? }
+query_row_constructor.sql: one () -> { rows: json map(string => json?)[]? }
 query_star_function.sql: one () -> { ns: json int4[]? }
 query_star_table.sql: one () -> { vs: json json?[]? }
 query_star_values.sql: one () -> { ns: json json?[]? }

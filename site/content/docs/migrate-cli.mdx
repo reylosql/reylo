@@ -943,7 +943,7 @@ How shadow databases are created depends on your database:
 </Dialect>
 <Dialect value="SQLite">
 
-Shadows run in memory and need no privileges. On [Turso Cloud](/docs/turso#migrations), or with libSQL-only SQL, they run on libSQL's engine. If a local file uses SQL from Turso's own engine, such as a `using fts` index, they run through `@tursodatabase/database`.
+Shadows run in memory and need no privileges. On [Turso Cloud](/docs/turso#migrations), or with libSQL-only SQL, they run on libSQL's engine. If a local file uses SQL from Turso's own engine, such as a `using fts` index, they're temporary files on the Turso version your project uses.
 
 </Dialect>
 <Dialect value="SQL Server">
