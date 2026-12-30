@@ -266,6 +266,12 @@ fn in_document(ty: &Type, dialect: Dialect) -> Inside {
                 let kept = u.members.iter().filter(|m| !narrower.contains(m)).cloned().collect();
                 Written(Type::union(kept).json_schema(SchemaOptions::in_json(dialect)))
             }
+            // An ENUM's label, or the empty string MySQL stores for a value it doesn't list, which a
+            // client refuses as a column's. One label alone is what a test left, which none passes.
+            Kind::Enum(e) if ty.label.as_deref() == Some("enum") => {
+                let labels: std::collections::BTreeSet<&str> = e.texts().chain([""]).collect();
+                Written(json!({"type": "string", "enum": labels}))
+            }
             // A SET is its members joined by commas.
             Kind::Array(a) if a.distinct && ty.label.as_deref() == Some("set") => Written(json!({"type": "string"})),
             // Binary data, a BIT among it, is its protocol type and its base64, `base64:type15:AQI=`.
@@ -1273,6 +1279,10 @@ mod tests {
         let flag = Slot::non_null(Type::structure(vec![field("ok", Type::boolean(), false), field("yes", Type::one_of(Type::boolean(), vec!["true".into()]), false)]));
         assert_eq!(written(&flag, Dialect::Mysql)["properties"], json!({"ok": {"anyOf": [{"type": "boolean"}, {"type": "integer", "minimum": 0, "maximum": 1}]}, "yes": {"enum": [true, 1]}}));
         assert_eq!(written(&flag, Dialect::Sqlite)["properties"]["ok"], json!({"type": "integer", "minimum": 0, "maximum": 1}));
+        // An ENUM may hold the empty string it lists nowhere, but not where a test left it one label.
+        let label = |values: &[&str]| Slot::non_null(Type::string_of(values.iter().map(|v| v.to_string()).collect()).named("enum"));
+        assert_eq!(written(&label(&["b", "a"]), Dialect::Mysql), json!({"type": "string", "enum": ["", "a", "b"]}));
+        assert_eq!(written(&label(&["a"]), Dialect::Mysql)["enum"], json!(["a"]));
         // An object of any keys.
         let any = Slot::non_null(crate::shape::record(Slot::nullable(Type::string())));
         for dialect in [Dialect::Postgres, Dialect::Mysql, Dialect::Sqlite, Dialect::Sqlserver] {
