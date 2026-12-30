@@ -372,13 +372,13 @@ mod tests {
         assert_eq!(narrow(&int4, &[Literal::Boolean(true), Literal::Boolean(false)]).unwrap().short(), "int4(1 | 0)");
         assert_eq!(narrow(&boolean, &[Literal::Boolean(true), Literal::Boolean(false)]), None);
         assert_eq!(narrow(&Type::uuid(), &[Literal::Text("x".into())]), None);
-        // Inside a document a decimal keeps its digits, and a number no double holds is refused.
+        // Inside a document a decimal keeps its digits, and an integer is listed at any size.
         assert_eq!(narrow_inside(&text, &[Literal::Text("user".into())]), narrow(&text, &[Literal::Text("user".into())]));
         assert_eq!(narrow_inside(&int4, &[number("1")]).unwrap().short(), "int4(1)");
         assert_eq!(narrow_inside(&numeric, &[number("1.50")]), None);
         assert!(narrow_inside(&float8, &[number("1e17")]).is_some());
         let int8 = Type::integer(64);
-        assert_eq!((narrow_inside(&int8, &[number("9007199254740991")]).is_some(), narrow_inside(&int8, &[number("-9007199254740992")])), (true, None));
+        assert_eq!(narrow_inside(&int8, &[number("-9007199254740993")]).unwrap().short(), "int64(-9007199254740993)");
         // Nothing but NULL is `null` inside a document, and leaves a column's type as it was.
         assert_eq!((narrow(&text, &[]), narrow_inside(&text, &[])), (None, Some(Type::null())));
         // A number outside the type's bounds is none of its values.

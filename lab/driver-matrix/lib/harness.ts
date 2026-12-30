@@ -567,7 +567,6 @@ const ROUND_TRIP: Record<Dialect, Record<string, unknown>> = {
   postgres: {
     big: T.int8, amount: { kind: "decimal", label: "numeric" }, day: T.date, at: T.timestamp, stamp: T.timestamptz, doc: { ...T.json, label: "json" }, docb: { ...T.json, label: "jsonb" }, raw: T.bytea, flag: T.bool, f8: T.float8,
     tags: array(T.text, "_text"), ints: array(T.int4, "_int4"), moods: array(mood, "driver_matrix._mood"), span: { kind: "duration", label: "interval" }, uid: { kind: "uuid", label: "uuid" },
-    pr: { kind: "struct", label: "driver_matrix.pair", fields: [{ name: "a", type: T.int4, nullable: true }, { name: "b", type: T.text, nullable: true }] },
     pt: { kind: "struct", label: "point", fields: [{ name: "x", type: { kind: "float", exponent_bits: 11, mantissa_bits: 52, label: "float8" } }, { name: "y", type: { kind: "float", exponent_bits: 11, mantissa_bits: 52, label: "float8" } }] },
     seats: { kind: "range", subtype: T.int4, label: "int4range" },
     many: { kind: "multirange", subtype: T.int8, label: "int8multirange" },
@@ -589,7 +588,10 @@ const ROUND_TRIP: Record<Dialect, Record<string, unknown>> = {
 };
 /** The type of each `typed` column a document can hold, as the engine gives it: a parameter's but where the column's says more. SQLite refuses a BLOB there. */
 const INSIDE: Record<Dialect, Record<string, unknown>> = {
-  postgres: { ...ROUND_TRIP.postgres, amount: { kind: "decimal", infinity: true, nan: true, label: "numeric" } },
+  postgres: {
+    ...ROUND_TRIP.postgres, amount: { kind: "decimal", infinity: true, nan: true, label: "numeric" },
+    pr: { kind: "struct", label: "driver_matrix.pair", fields: [{ name: "a", type: T.int4, nullable: true }, { name: "b", type: T.text, nullable: true }] },
+  },
   mysql: { ...ROUND_TRIP.mysql, at: my("datetime", "datetime", { tick: "1/1000" }), bit1: MY_BIT(1), tm: my("duration", "time", { max: "PT838H59M59S", tick: "1" }) },
   sqlite: { n: ROUND_TRIP.sqlite.n, r: ROUND_TRIP.sqlite.r, s: ROUND_TRIP.sqlite.s, flag: ROUND_TRIP.sqlite.flag, x: T.json, inf: ROUND_TRIP.sqlite.inf, wide: { kind: "union", label: "BIGINT", members: [{ kind: "integer", bits: 64 }, { kind: "float", exponent_bits: 11, mantissa_bits: 52, infinity: true }] } },
 };
@@ -608,9 +610,9 @@ const D1_JSON: Record<string, unknown> = { inf: null, zx: 0 };
 const ROUND_TRIP_ARRAYS = new Set(["tags", "ints", "moods"]);
 /** The comparison for each column: Postgres's json has no `=`, and MySQL's JSON column is compared with json_extract of the JSON parameter. */
 const ROUND_TRIP_SQL: Record<Dialect, (c: string) => string> = {
-  // A point has no `=`: `~=` is its "same as". A row value's `=` reads an uncast parameter as an anonymous record, which Postgres takes no input of.
+  // A point has no `=`: `~=` is its "same as". A row value goes in as a member of a `::row` alone, so none is here.
   // -0 equals 0, so its sign is compared as its text.
-  postgres: (c) => (c === "doc" ? `doc::jsonb = :doc::jsonb` : c === "pt" ? `pt ~= :pt` : c === "pr" ? `pr = :pr::driver_matrix.pair` : c === "zero" ? `zero::text = (:zero::float8)::text` : ROUND_TRIP_ARRAYS.has(c) ? `array_remove(${c}, null) = :${c}` : `${c} = :${c}`),
+  postgres: (c) => (c === "doc" ? `doc::jsonb = :doc::jsonb` : c === "pt" ? `pt ~= :pt` : c === "zero" ? `zero::text = (:zero::float8)::text` : ROUND_TRIP_ARRAYS.has(c) ? `array_remove(${c}, null) = :${c}` : `${c} = :${c}`),
   mysql: (c) => (c === "doc" ? `doc = json_extract(:doc, '$')` : c === "zero" ? `cast(zero as char) = cast(:zero as char)` : `${c} = :${c}`),
   sqlite: (c) => `${c} = :${c}`,
 };
@@ -1816,9 +1818,9 @@ export const SCENARIOS: Scenario[] = [
     async run(ctx, client, q) {
       const d = ctx.job.dialect;
       const row = (left: readonly string[] = []) => ({ doc: Object.fromEntries(without(INSIDE[d], left).map(([c]) => [c, c === "wide" ? 9007199254740993n : TYPED[d][c]])) });
-      // Bun.sql parses Postgres's and MySQL's JSON itself, which rounds the numbers whose digits only the text held: those are refused.
-      if (/^Bun\.sql\b/.test(ctx.job.pkg) && d !== "sqlite") {
-        const e = await thrownBy(() => call(ctx, q.insideJson, client), "numbers Bun.sql rounded");
+      // Bun.sql and mysql2 2 parse MySQL's JSON themselves, which rounds the numbers whose digits only the text held: those are refused.
+      if (d === "mysql" && (/^Bun\.sql\b/.test(ctx.job.pkg) || (ctx.job.pkg === "mysql2" && ctx.job.version.startsWith("2.")))) {
+        const e = await thrownBy(() => call(ctx, q.insideJson, client), "numbers the driver rounded");
         if (!(e instanceof TypeError && /^Column "doc" holds, inside its JSON at \/(big|ubig|amount), .* whose digits were read as a JavaScript number before Reylo could read their text/.test(e.message))) throw new Mismatch(`not the refusal of a rounded number: ${describe(e)}`);
         typedEq(await call(ctx, q.insideParsed, client), row(EXACT), "the row inside JSON");
         return;
