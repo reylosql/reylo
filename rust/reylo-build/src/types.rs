@@ -1285,9 +1285,12 @@ impl Types {
             impl<'r> ::reylo::sqlx::Decode<'r, ::reylo::sqlx::Postgres> for #ident {
                 #[allow(unused_mut, unused_variables)]
                 fn decode(value: ::reylo::sqlx::postgres::PgValueRef<'r>) -> ::core::result::Result<Self, ::reylo::sqlx::error::BoxDynError> {
-                    ::reylo::__private::same_fields(&::reylo::sqlx::ValueRef::type_info(&value), &Self::__REYLO_FIELDS)?;
                     match value.format() {
-                        ::reylo::sqlx::postgres::PgValueFormat::Binary => <Self as ::reylo::__private::PgBinary>::decode_pg_binary(value.as_bytes()?, 0),
+                        ::reylo::sqlx::postgres::PgValueFormat::Binary => {
+                            ::reylo::__private::same_fields(&::reylo::sqlx::ValueRef::type_info(&value), &Self::__REYLO_FIELDS)?;
+                            <Self as ::reylo::__private::PgBinary>::decode_pg_binary(value.as_bytes()?, 0)
+                        }
+                        // sqlx gives a value inside a text array or row no type to read the names of.
                         ::reylo::sqlx::postgres::PgValueFormat::Text => {
                             let mut dec = ::reylo::sqlx::postgres::types::PgRecordDecoder::new(value)?;
                             #(#text_reads)*

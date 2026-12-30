@@ -193,41 +193,48 @@ pub mod __private {
         })
     }
 
-    /// Where a row holds the statement's column number `index` of `columns`. A `*` returns its table's
-    /// columns in the table's own order, which can be another on the database the app runs on, with
-    /// others added since.
-    pub fn column_at<R: sqlx::Row>(row: &R, index: usize, columns: &[&str]) -> sqlx::Result<usize> {
-        place(names(row), index, columns).ok_or_else(|| sqlx::Error::ColumnNotFound(columns[index].to_string()))
-    }
+    /// Where a row holds each of its statement's columns: where the statement has them, or where each is.
+    pub struct Places(Option<Vec<usize>>);
 
-    fn names<R: sqlx::Row>(row: &R) -> impl Iterator<Item = &str> + Clone {
-        row.columns().iter().map(sqlx::Column::name)
-    }
-
-    /// Where a row whose columns are named `row` holds column number `index` of `columns`; none where it
-    /// has no such column. A name the statement gives to none of its columns is the driver's own for an
-    /// expression, which is where the statement has it.
-    fn place<'r>(mut row: impl Iterator<Item = &'r str> + Clone, index: usize, columns: &[&str]) -> Option<usize> {
-        let here = row.clone().nth(index);
-        if here == Some(columns[index]) {
-            return Some(index);
+    impl Places {
+        pub fn at(&self, index: usize) -> usize {
+            self.0.as_ref().map_or(index, |places| places[index])
         }
-        row.position(|name| name == columns[index]).or_else(|| here.filter(|name| !columns.contains(name)).map(|_| index))
+    }
+
+    /// Finds each of `columns` in a row by its name. A `*` returns its table's columns in the table's own
+    /// order, which can be another on the database the app runs on, with others added since. A name the row
+    /// has twice, as once a table beside a `*` gains a column of the same name, says nothing of which.
+    pub fn places<R: sqlx::Row>(row: &R, columns: &[&str]) -> sqlx::Result<Places> {
+        find(row.columns().iter().map(sqlx::Column::name), columns).map(Places)
+    }
+
+    fn find<'r>(row: impl Iterator<Item = &'r str> + Clone, columns: &[&str]) -> sqlx::Result<Option<Vec<usize>>> {
+        // No two of a statement's columns share a name.
+        if row.clone().eq(columns.iter().copied()) {
+            return Ok(None);
+        }
+        let place = |column: &&str| {
+            let mut found = row.clone().enumerate().filter(|(_, name)| name == column).map(|(at, _)| at);
+            match (found.next(), found.next()) {
+                (Some(at), None) => Ok(at),
+                (None, _) => Err(sqlx::Error::ColumnNotFound(column.to_string())),
+                _ => Err(sqlx::Error::ColumnDecode { index: column.to_string(), source: "this database returns two columns of this name: list the columns in place of `*`, or give one another name with `as`".into() }),
+            }
+        };
+        columns.iter().map(place).collect::<sqlx::Result<_>>().map(Some)
     }
 
     /// A failed read of the column at a place in the row, under the column's name.
-    pub fn named<R: sqlx::Row>(row: &R, error: sqlx::Error, columns: &[&str]) -> sqlx::Error {
-        under_name(names(row), error, columns)
+    pub fn named<R: sqlx::Row>(row: &R, error: sqlx::Error) -> sqlx::Error {
+        under_name(row.columns().iter().map(sqlx::Column::name), error)
     }
 
-    fn under_name<'r>(mut row: impl Iterator<Item = &'r str>, error: sqlx::Error, columns: &[&str]) -> sqlx::Error {
+    fn under_name<'r>(mut row: impl Iterator<Item = &'r str>, error: sqlx::Error) -> sqlx::Error {
         match error {
             sqlx::Error::ColumnDecode { index, source } => {
-                let name = index.parse::<usize>().ok().and_then(|at| {
-                    let here = row.nth(at)?;
-                    columns.iter().find(|name| **name == here).or(columns.get(at))
-                });
-                sqlx::Error::ColumnDecode { index: name.map_or(index, |name| name.to_string()), source }
+                let name = index.parse::<usize>().ok().and_then(|at| row.nth(at));
+                sqlx::Error::ColumnDecode { index: name.map_or(index, String::from), source }
             }
             error => error,
         }
@@ -383,35 +390,34 @@ pub mod __private {
 
     #[cfg(test)]
     mod tests {
-        use super::{casts_into, label_hash, place, same_text, under_name};
+        use super::{casts_into, find, label_hash, same_text, under_name};
         use crate::sqlx;
 
         #[test]
         fn a_failed_read_names_its_column_and_keeps_its_cause() {
             let failed = |index: &str| sqlx::Error::ColumnDecode { index: index.into(), source: Box::new(std::fmt::Error) };
             let row = ["id", "2"];
-            let index = |error| match under_name(row.into_iter(), error, &["id", "2"]) {
+            let index = |error| match under_name(row.into_iter(), error) {
                 sqlx::Error::ColumnDecode { index, source } if source.is::<std::fmt::Error>() => index,
                 other => panic!("{other}"),
             };
             assert_eq!([index(failed("0")), index(failed("1")), index(failed("7")), index(failed("role"))], ["id", "2", "7", "role"]);
-            assert!(matches!(under_name(row.into_iter(), sqlx::Error::RowNotFound, &["id"]), sqlx::Error::RowNotFound));
-            // The name of the column that was read, where the row has it elsewhere.
-            let moved = under_name(["added", "id"].into_iter(), failed("1"), &["id", "2"]);
-            assert!(matches!(moved, sqlx::Error::ColumnDecode { index, .. } if index == "id"));
+            assert!(matches!(under_name(row.into_iter(), sqlx::Error::RowNotFound), sqlx::Error::RowNotFound));
         }
 
         #[test]
         fn a_column_is_found_by_its_name_wherever_the_row_has_it() {
             let columns = ["id", "given", "family"];
-            let at = |row: &[&str]| [0, 1, 2].map(|index| place(row.iter().copied(), index, &columns));
-            assert_eq!(at(&["id", "given", "family"]), [Some(0), Some(1), Some(2)]);
-            assert_eq!(at(&["family", "added", "given", "id"]), [Some(3), Some(2), Some(0)]);
-            // One the table no longer has is never the column that took its place.
-            assert_eq!(at(&["id", "family"]), [Some(0), None, Some(1)]);
-            // A driver's own name for an expression, and two columns of one name, are read where they stand.
-            assert_eq!(place(["?1 + 1", "id"].into_iter(), 0, &[":n + 1", "id"]), Some(0));
-            assert_eq!([0, 1].map(|index| place(["id", "id"].into_iter(), index, &["id", "id"])), [Some(0), Some(1)]);
+            let at = |row: &[&str]| find(row.iter().copied(), &columns).map_err(|e| e.to_string());
+            assert_eq!(at(&["id", "given", "family"]), Ok(None));
+            assert_eq!(at(&["id", "given", "family", "added"]), Ok(Some(vec![0, 1, 2])));
+            assert_eq!(at(&["family", "added", "given", "id"]), Ok(Some(vec![3, 2, 0])));
+            // One the table no longer has, dropped or renamed, is never the column that took its place.
+            for row in [&["id", "family"][..], &["id", "nickname", "family"]] {
+                assert_eq!(at(row), Err("no column found for name: given".into()));
+            }
+            // `select c.*, o.family`, once the first table has a family too.
+            assert!(at(&["id", "given", "family", "family"]).unwrap_err().contains("column family: this database returns two columns of this name"));
         }
 
         #[test]

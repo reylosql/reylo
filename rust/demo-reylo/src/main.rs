@@ -699,7 +699,7 @@ async fn main() -> Result<(), sqlx::Error> {
         sqlx::raw_sql("alter table contacts add column added text").execute(&mut conn).await?;
         let contact = reylo::query!("select * from contacts where id = 1").run(&mut conn).await?.expect("ada");
         assert_eq!((&*contact.given, &*contact.family), ("Ada", "Lovelace"));
-        sqlx::raw_sql("alter table contacts drop column given").execute(&mut conn).await?;
+        sqlx::raw_sql("alter table contacts rename column given to nickname").execute(&mut conn).await?;
         let error = reylo::query!("select * from contacts limit 1").run(&mut conn).await.unwrap_err().to_string();
         assert_eq!(error, "no column found for name: given");
         println!("36. order       {contact:?}, {error}");
