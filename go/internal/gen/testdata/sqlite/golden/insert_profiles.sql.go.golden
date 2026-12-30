@@ -45,7 +45,7 @@ type InsertProfilesProfile2 struct {
 
 // Run runs the statement and returns every row.
 func (q InsertProfilesQuery) Run(ctx context.Context, db DBTX) ([]InsertProfilesRow, error) {
-	rows, err := db.QueryContext(ctx, insertProfilesSQL, reyloRowsOf("insert_profiles.sql: parameter :profiles", reyloOrEmpty(q.Profiles), false).arg())
+	rows, err := db.QueryContext(ctx, insertProfilesSQL, reyloRowsArg("insert_profiles.sql: parameter :profiles", reyloOrEmpty(q.Profiles), false))
 	if err != nil {
 		return nil, err
 	}
@@ -54,7 +54,7 @@ func (q InsertProfilesQuery) Run(ctx context.Context, db DBTX) ([]InsertProfiles
 
 // All runs the statement and yields its rows as they arrive.
 func (q InsertProfilesQuery) All(ctx context.Context, db DBTX) iter.Seq2[InsertProfilesRow, error] {
-	return reyloEach(ctx, db, insertProfilesSQL, []any{reyloRowsOf("insert_profiles.sql: parameter :profiles", reyloOrEmpty(q.Profiles), false).arg()}, scanInsertProfilesRow)
+	return reyloEach(ctx, db, insertProfilesSQL, []any{reyloRowsArg("insert_profiles.sql: parameter :profiles", reyloOrEmpty(q.Profiles), false)}, scanInsertProfilesRow)
 }
 
 func scanInsertProfilesRow(rows *sql.Rows) (r InsertProfilesRow, err error) {

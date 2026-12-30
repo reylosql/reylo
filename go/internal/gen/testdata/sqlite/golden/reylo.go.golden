@@ -137,111 +137,124 @@ type reyloDiscard struct{}
 
 func (reyloDiscard) Scan(any) error { return nil }
 
-// reyloMember is a member of a row, its value as JSON writes it.
+// reyloMember is a member of a row, or a field of a composite in one, its value as JSON writes it.
 type reyloMember struct {
 	name   string
 	value  any
-	null   bool   // whether it may be null
-	absent bool   // whether the row leaves it out, for its column's default
-	label  string // the composite type whose text the value is
+	null   bool // whether it may be null
+	absent bool // whether the row leaves it out, for its column's default
 }
+
+// reyloObject is a composite in a row, and reyloObjects an array of them. A statement reads one from JSON by
+// its fields' names, whatever order the database has them in.
+type (
+	reyloObject  []reyloMember
+	reyloObjects []any
+)
 
 // reyloDocument is a ::row(…) or ::rows(…) parameter, which the statement reads from JSON.
 type reyloDocument struct {
-	parameter string
-	rows      [][]reyloMember
-	one       bool // a ::row(…), which is an object, where a ::rows(…) is an array
-	null      bool // no document at all
+	bytes.Buffer
+	enc  *json.Encoder
+	keys map[string]string // each name as JSON has it
 }
 
-func reyloRowsOf[T interface{ reyloMembers() []reyloMember }](parameter string, rows []T, nullable bool) reyloDocument {
-	d := reyloDocument{parameter: parameter, null: nullable && rows == nil}
-	for _, row := range rows {
-		d.rows = append(d.rows, row.reyloMembers())
-	}
+func reyloNewDocument() *reyloDocument {
+	d := &reyloDocument{keys: map[string]string{}}
+	d.enc = json.NewEncoder(d)
+	d.enc.SetEscapeHTML(false)
 	return d
 }
 
-func reyloRowOf[T interface{ reyloMembers() []reyloMember }](parameter string, row *T) reyloDocument {
-	if row == nil {
-		return reyloDocument{null: true}
+func reyloRowsArg[T interface{ reyloMembers() []reyloMember }](parameter string, rows []T, nullable bool) any {
+	if nullable && rows == nil {
+		return nil
 	}
-	return reyloDocument{parameter: parameter, rows: [][]reyloMember{(*row).reyloMembers()}, one: true}
-}
-
-// arg is the document as it is bound.
-func (d reyloDocument) arg() any {
-	text, err := d.text(nil)
-	if err != nil {
-		return reyloUnwritten{err}
-	}
-	return text
-}
-
-// text writes the document, with the text of each composite as ordered gives it. A null where a member takes
-// none is an error: the statement would pass over the whole row.
-func (d reyloDocument) text(ordered func(label, text string) (*string, error)) (any, error) {
-	if d.null {
-		return nil, nil
-	}
-	var b bytes.Buffer
-	enc := json.NewEncoder(&b)
-	enc.SetEscapeHTML(false)
-	var keys []string // each member's name as JSON has it, the same in every row
-	b.WriteByte('[')
-	for i, row := range d.rows {
+	d := reyloNewDocument()
+	d.WriteByte('[')
+	for i, row := range rows {
 		if i > 0 {
-			b.WriteByte(',')
+			d.WriteByte(',')
 		}
-		b.WriteByte('{')
-		first := true
-		for j, m := range row {
-			if len(keys) == j {
-				key, err := json.Marshal(m.name)
-				if err != nil {
-					return nil, err
-				}
-				keys = append(keys, string(key)+":")
-			}
-			if m.absent {
-				continue
-			}
-			if text, ok := m.value.(*string); ok && text != nil && m.label != "" && ordered != nil {
-				inOrder, err := ordered(m.label, *text)
-				if err != nil {
-					return nil, err
-				}
-				m.value = inOrder
-			}
-			if !first {
-				b.WriteByte(',')
-			}
-			first = false
-			b.WriteString(keys[j])
-			start := b.Len()
-			var err error
-			if u, ok := m.value.(reyloUnwritten); ok {
-				err = u.err
-			} else {
-				err = enc.Encode(m.value)
-			}
-			if err == nil {
-				err = reyloReplaced(b.Bytes()[start:], m.value)
-			}
-			if err == nil && !m.null && string(bytes.TrimSpace(b.Bytes()[start:])) == "null" {
-				err = errors.New("null, which it takes none of")
-			}
+		if err := d.object(row.reyloMembers()); err != nil {
+			return reyloUnwritten{fmt.Errorf("%s: row %d: %w", parameter, i+1, err)}
+		}
+	}
+	d.WriteByte(']')
+	return d.String()
+}
+
+func reyloRowArg[T interface{ reyloMembers() []reyloMember }](parameter string, row *T) any {
+	if row == nil {
+		return nil
+	}
+	d := reyloNewDocument()
+	if err := d.object((*row).reyloMembers()); err != nil {
+		return reyloUnwritten{fmt.Errorf("%s: %w", parameter, err)}
+	}
+	return d.String()
+}
+
+// object writes members as one object. A null where a member takes none is an error: the statement would pass
+// over the whole row.
+func (d *reyloDocument) object(members []reyloMember) error {
+	d.WriteByte('{')
+	first := true
+	for _, m := range members {
+		if m.absent {
+			continue
+		}
+		if !first {
+			d.WriteByte(',')
+		}
+		first = false
+		key, ok := d.keys[m.name]
+		if !ok {
+			b, err := json.Marshal(m.name)
 			if err != nil {
-				return nil, fmt.Errorf("%s: row %d: member %s: %w", d.parameter, i+1, m.name, err)
+				return err
+			}
+			key = string(b) + ":"
+			d.keys[m.name] = key
+		}
+		d.WriteString(key)
+		start := d.Len()
+		err := d.value(m.value)
+		if err == nil && !m.null && string(bytes.TrimSpace(d.Bytes()[start:])) == "null" {
+			err = errors.New("null, which it takes none of")
+		}
+		if err != nil {
+			return fmt.Errorf("member %s: %w", m.name, err)
+		}
+	}
+	d.WriteByte('}')
+	return nil
+}
+
+func (d *reyloDocument) value(v any) error {
+	start := d.Len()
+	switch v := v.(type) {
+	case reyloUnwritten:
+		return v.err
+	case reyloObject:
+		return d.object(v)
+	case reyloObjects:
+		d.WriteByte('[')
+		for i, element := range v {
+			if i > 0 {
+				d.WriteByte(',')
+			}
+			if err := d.value(element); err != nil {
+				return fmt.Errorf("element %d: %w", i+1, err)
 			}
 		}
-		b.WriteByte('}')
+		d.WriteByte(']')
+		return nil
 	}
-	b.WriteByte(']')
-	if d.one {
-		return string(b.Bytes()[1 : b.Len()-1]), nil
+	if err := d.enc.Encode(v); err != nil {
+		return err
 	}
-	return b.String(), nil
+	return reyloReplaced(d.Bytes()[start:], v)
 }
 
 // reyloFill is a pointer to a list, an empty one where it points to nil, which is no null.
