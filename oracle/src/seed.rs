@@ -2834,7 +2834,7 @@ mod tests {
             {"name": "doc", "type": {"kind": "unknown"}},
             {"name": "tags", "type": {"kind": "array", "element": {"type": utf8}}},
             {"name": "pair", "type": {"kind": "json", "schema": {"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "array", "prefixItems": [{"type": "integer"}, {"type": "string"}], "items": false, "minItems": 2}}},
-        ]}), reylo_engine_core::dialect::Dialect::Sqlite);
+        ]}));
         assert_eq!(built_contradiction(&ty, &text(r#"{"id":1,"r":9.0e+999,"doc":null,"tags":["a"],"pair":[1,"a"]}"#)), None);
         assert_eq!(built_contradiction(&ty, &text(r#"{"id":1,"r":null,"doc":{"a":1},"tags":[],"pair":[1,"a"]}"#)), None);
         for (bad, why) in [
@@ -2927,7 +2927,7 @@ mod tests {
         let int4 = json!({"kind": "integer", "bits": 32, "label": "int4"});
         assert!(holds(&int4, json!(1), postgres) && holds(&int4, json!(-2147483648), postgres));
         for bad in [json!(1.5), json!(1.0), json!("1"), json!(2147483648i64)] {
-            assert!(!holds(&int4, bad.clone()), "{bad}");
+            assert!(!holds(&int4, bad.clone(), postgres), "{bad}");
         }
         assert!(holds(&json!({"kind": "integer", "bits": 32, "label": "oid"}), json!("1"), postgres));
         let cases: [(Value, &[&str], &[&str]); 7] = [
@@ -2945,12 +2945,12 @@ mod tests {
         assert!(!holds(&uuid, json!("3f2b5c1e-8d4a-4b6f-9c2d-1e0f5a6b7c8d"), Dialect::Sqlserver));
         for (t, good, bad) in cases {
             for text in good {
-                assert!(holds(&t, json!(text)), "{t} admits {text}");
+                assert!(holds(&t, json!(text), postgres), "{t} admits {text}");
             }
             for text in bad {
-                assert!(!holds(&t, json!(text)), "{t} refuses {text}");
+                assert!(!holds(&t, json!(text), postgres), "{t} refuses {text}");
             }
-            assert!(!holds(&t, json!(1)), "{t} refuses a number");
+            assert!(!holds(&t, json!(1), postgres), "{t} refuses a number");
         }
     }
 

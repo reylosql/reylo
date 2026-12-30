@@ -13,7 +13,7 @@ import { MODULE } from "../src/query-internals.ts";
 import { jsonNumbers } from "../src/render.ts";
 import type { Bound, Read, Statement, Write } from "../src/statement.ts";
 import { columnKind } from "../src/values.ts";
-import { array, checked, enumOf, field, lite, my, oneOf, pg, record } from "./descriptors.ts";
+import { array, built, checked, enumOf, field, lite, my, oneOf, pg, record } from "./descriptors.ts";
 import { columnsOf, inputOf, type Case, type Column, type Param } from "./emitted.ts";
 import { handWritten, ROOT } from "./helpers.ts";
 
@@ -133,6 +133,21 @@ const POSTGRES = [
   { kind: "unknown" } as EngineType, { kind: "never" } as EngineType, oneOf(pg("int4"), pg("text")), oneOf(pg("int8"), pg("numeric")),
 ];
 const arraysOf = (types: EngineType[]) => types.filter((t) => t.kind !== "unknown" && t.kind !== "union").map((t) => array(t, true, `_${(t as { label?: string }).label ?? "of"}`));
+
+/** A document a statement builds of a value of each type, read alone and beside every other. */
+const documentsOf = (types: EngineType[]) => {
+  const whole = built(record(types.map((type, i) => field(`v${i}`, type))));
+  return [whole, ...types.map((type) => built(type)), built(array(oneOf(...types.slice(0, 2)), false))];
+};
+/** What a database may write in one, by the place each stands at, and alone. */
+const writtenIn = (types: EngineType[]) => [...TEXTS, ...TEXTS.map((text) => JSON.stringify(text)), ...TEXTS.flatMap((text) => [JSON.stringify(Object.fromEntries(types.map((_, i) => [`v${i}`, text])))]), ...["1", "0", "true", "null", "1.50", "9007199254740993"].map((v) => `{${types.map((_, i) => `"v${i}": ${v}`).join(", ")}}`)];
+
+test("a document's values are read alike in both, each by its own type's reader, with codecs and without", async () => {
+  const every = { decimal: "decimal.js", bytes: "string", date: "Temporal.PlainDate", time: "Temporal.PlainTime", datetime: "Temporal.PlainDateTime", instant: "Temporal.Instant", zoned_datetime: "Temporal.ZonedDateTime", duration: "Temporal.Duration", set: "Array", vector: "TypedArray", geometry: "GeoJSON" } as Codecs;
+  for (const [dialect, types] of [["postgres", POSTGRES], ["mysql", MYSQL], ["sqlite", SQLITE], ["sqlserver", SQLSERVER]] as const) {
+    for (const codecs of [{}, every]) await agree({ dialect, columns: columnsOf(documentsOf([...types])), params: [], codecs, ...(dialect === "mysql" && { analysis: { sqlMode: { backslashEscapes: false, ansiQuotes: false } } }) }, writtenIn([...types]));
+  }
+});
 
 test("Postgres: each type's reader and writer are the ones a query defined by hand gets, alone, in an array and in an array of a domain over one", async () => {
   for (const types of [POSTGRES, arraysOf(POSTGRES), arraysOf(arraysOf(POSTGRES))]) {
