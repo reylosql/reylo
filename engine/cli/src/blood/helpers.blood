@@ -1,5 +1,5 @@
 /// A result that isn't what its query was generated for, as after the database changed, or a value a
-/// list of rows can't send. It shows as `queries/invoice.sql: day can't hold infinity`.
+/// parameter can't send. It shows as `queries/invoice.sql: day can't hold infinity`.
 @derive(Eq)
 pub struct Unreadable {
     pub query: str,
@@ -474,10 +474,19 @@ priv fn reylo_json_text(s: str, query: str, column: str) -> str fails { Unreadab
     s.clone()
 }
 
-/// JSON has no infinity, and SQLite reads one from a number past the largest. A NaN would be a null,
-/// which a statement may skip the row for.
-priv fn reylo_real_json(x: f64, query: str, column: str) -> str fails { Unreadable } {
-    if x != x { fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold NaN" } }
+priv fn reylo_real(x: f64, query: str, column: str) -> f64 fails { Unreadable } {
+    if x != x { fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold NaN, which SQLite keeps as NULL" } }
+    x
+}
+
+priv fn reylo_val(move v: sql.Val, query: str, column: str) -> sql.Val fails { Unreadable } {
+    if v is .Real(x) { let _ = reylo_real(x, query, column)? }
+    v
+}
+
+/// JSON has no infinity, and SQLite reads one from a number past the largest.
+priv fn reylo_real_json(given: f64, query: str, column: str) -> str fails { Unreadable } {
+    let x = reylo_real(given, query, column)?
     if x > std.f64.MAX { return "9e999" }
     if x < -std.f64.MAX { return "-9e999" }
     std.json.encode(x)

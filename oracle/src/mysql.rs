@@ -900,6 +900,14 @@ fn bindings(ty: &Value, hint: Option<(u8, bool)>) -> Vec<Bound> {
     out
 }
 
+fn parameter_bindings(param: &Value, hint: Option<(u8, bool)>) -> Vec<Bound> {
+    let mut values = bindings(&param["type"], hint);
+    if let Some(row) = crate::seed::structured_sample(param) {
+        values.insert(0, Bound { value: My::Bytes(row.as_bytes().to_vec()), literal: quote(&row), shown: row });
+    }
+    values
+}
+
 /// A statement's parameters, several assignments: each takes the next value of every pool, and
 /// then, as the seeding lays its rows, each value of one pool stands beside the first value of
 /// every other, so a key of two columns meets every value of each beside a row that holds it.
@@ -1096,7 +1104,7 @@ async fn check(server: &mut Server, state: &mut State<'_>, statements: &[(String
                             .iter()
                             .map(|p| {
                                 let mut pool: Vec<Bound> = Vec::new();
-                                for bound in bindings(&p["type"], None) {
+                                for bound in parameter_bindings(p, None) {
                                     if !pool.iter().any(|b| b.literal == bound.literal) {
                                         pool.push(Bound { shown: bound.literal.clone(), ..bound });
                                     }
@@ -1129,7 +1137,7 @@ async fn check(server: &mut Server, state: &mut State<'_>, statements: &[(String
                         let pools = params
                             .iter()
                             .map(|p| {
-                                let mut pool = bindings(&p["type"], order.iter().position(|n| Some(n.as_str()) == p["name"].as_str()).and_then(|i| hints.get(i).copied()));
+                                let mut pool = parameter_bindings(p, order.iter().position(|n| Some(n.as_str()) == p["name"].as_str()).and_then(|i| hints.get(i).copied()));
                                 if p["nullable"].as_bool().unwrap_or(false) {
                                     pool.push(Bound { value: My::NULL, literal: "NULL".into(), shown: "NULL".into() });
                                 }
@@ -1459,7 +1467,7 @@ async fn written_though_read_only(server: &mut Server, state: &mut State<'_>, st
         };
         // Each parameter bound as mysql2 binds it, by the type the prepare gives its first `?`.
         let hints: Vec<(u8, bool)> = statement.params().iter().map(|p| (p.column_type() as u8, p.flags().contains(mysql_async::consts::ColumnFlags::UNSIGNED_FLAG))).collect();
-        let pools: Vec<Vec<Bound>> = params.iter().map(|p| bindings(&p["type"], order.iter().position(|n| *n == p["name"]).and_then(|i| hints.get(i).copied()))).collect();
+        let pools: Vec<Vec<Bound>> = params.iter().map(|p| parameter_bindings(p, order.iter().position(|n| *n == p["name"]).and_then(|i| hints.get(i).copied()))).collect();
         // The first values it runs with to its end are the ones it is held on.
         let mut ran = false;
         let mut shown = String::new();

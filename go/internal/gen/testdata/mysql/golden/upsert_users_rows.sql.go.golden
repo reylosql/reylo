@@ -30,7 +30,7 @@ func (r UpsertUsersRowsUser) reyloMembers() []reyloMember {
 
 // Run runs the statement and returns the number of rows it changed.
 func (q UpsertUsersRowsQuery) Run(ctx context.Context, db DBTX) (int64, error) {
-	res, err := db.ExecContext(ctx, upsertUsersRowsSQL, reyloRowsArg("upsert_users_rows.sql: parameter :users", reyloOrEmpty(q.Users), false))
+	res, err := db.ExecContext(ctx, upsertUsersRowsSQL, reyloNamed("upsert_users_rows.sql: parameter :users", reyloRowsArg(reyloOrEmpty(q.Users), false)))
 	if err != nil {
 		return 0, err
 	}

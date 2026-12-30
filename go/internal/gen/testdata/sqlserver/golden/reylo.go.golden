@@ -253,6 +253,14 @@ func reyloNVarChar(n int, v *string) reyloParam {
 	return reyloSized("nvarchar", n, length, *v)
 }
 
+// reyloNamed is a parameter's value as it is sent, or an error that names the parameter.
+func reyloNamed(parameter string, v any) any {
+	if u, ok := v.(reyloUnwritten); ok {
+		return reyloUnwritten{fmt.Errorf("%s: %w", parameter, u.err)}
+	}
+	return v
+}
+
 // reyloParseClock reads a time of day as its text: go-mssqldb gives it as a time.Time.
 func reyloParseClock(src any) (string, error) {
 	if t, ok := src.(time.Time); ok {
@@ -433,6 +441,9 @@ func reyloUUIDArg[T uuid.UUID | *uuid.UUID](v T) any {
 type reyloUnwritten struct{ err error }
 
 func (u reyloUnwritten) Value() (driver.Value, error) { return nil, u.err }
+
+// GoString is how pgx names the value beside its error.
+func (u reyloUnwritten) GoString() string { return "a value" }
 
 // reyloVarBinary declares bytes of a column that holds up to n.
 func reyloVarBinary(n int, v []byte) reyloParam { return reyloSized("varbinary", n, len(v), v) }

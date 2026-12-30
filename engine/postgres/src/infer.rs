@@ -5860,6 +5860,26 @@ pub(crate) fn strict_all(node: &Node) -> Vec<Strict> {
         }
     };
     match node.node.as_ref() {
+        // A searched CASE whose only non-NULL result is an explicit TRUE can
+        // pass only under its WHEN. A typed NULL could be converted by a cast.
+        Some(NodeEnum::CaseExpr(c)) if c.arg.is_none() && c.defresult.as_deref().is_none_or(is_null_constant) => {
+            let mut passing = None;
+            for arm in &c.args {
+                let Some(NodeEnum::CaseWhen(w)) = arm.node.as_ref() else { return test_nulls_with(node) };
+                if w.result.as_deref().is_some_and(is_null_constant) {
+                    continue;
+                }
+                if passing.is_some() || !w.result.as_deref().is_some_and(is_true) {
+                    return test_nulls_with(node);
+                }
+                passing = w.expr.as_deref();
+            }
+            let mut found = test_nulls_with(node);
+            if let Some(when) = passing {
+                found.extend(strict_all(when));
+            }
+            found
+        }
         Some(NodeEnum::BoolExpr(b)) if b.boolop == protobuf::BoolExprType::AndExpr as i32 => b.args.iter().flat_map(strict_all).collect(),
         Some(NodeEnum::BoolExpr(b)) if b.boolop == protobuf::BoolExprType::OrExpr as i32 => {
             let mut arms = b.args.iter().map(strict_all);

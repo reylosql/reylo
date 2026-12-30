@@ -20,6 +20,11 @@ func (m *mapper) wired(t *Type) bool {
 	if m.pkg.target != pgx || t == nil {
 		return false
 	}
+	if m.pkg.builtIn(t) != "" || m.pkg.deep(t) || t.hardware() != "" || t.network() != "" && strings.Contains(t.Label, ".") {
+		// pgx takes a net.HardwareAddr for a bytea where it asks for no types, and knows no domain and no
+		// extension's type.
+		return true
+	}
 	if isVector(t) || isComposite(t) || m.civil(t) || m.pkg.money(t) || isRange(t) || t.Kind == "geometry" || t.Kind == "duration" || t.Kind == "time" && m.pkg.codec(t) == "string" {
 		return true
 	}
@@ -31,22 +36,38 @@ func (m *mapper) wired(t *Type) bool {
 	// pgx leaves out, or of JSON. And one that pgx can't write where it asks the server for no types, as a
 	// connection through PgBouncer has it do: of a Go type it doesn't know, or of time.Time for a date or a time
 	// with no zone, which it takes for an instant there and moves to UTC.
-	return strings.Contains(e.Label, ".") || e.Label == "macaddr8" || e.Label == "timetz" || e.Kind == "json" || e.Kind == "uuid" || m.pkg.codec(e) == shopspring || (e.Kind == "date" || e.Kind == "datetime") && m.pkg.codec(e) == "time.Time" || m.wired(e)
+	return strings.Contains(e.Label, ".") || e.Label == "timetz" || e.Kind == "json" || e.Kind == "uuid" || m.pkg.codec(e) == shopspring || (e.Kind == "date" || e.Kind == "datetime") && m.pkg.codec(e) == "time.Time" || m.wired(e)
 }
 
 // civil says whether t is a date or a time read as one of package civil's: a time finer than the database's,
 // or a year before 1, written another way there.
 func (m *mapper) civil(t *Type) bool { return strings.HasPrefix(m.pkg.codec(t), civilPath+".") }
 
-// isRange says whether t is one of Postgres's own ranges or multiranges, which pgx reads itself and can't
-// write from each Go type a bound has.
-func isRange(t *Type) bool {
-	return (t.Kind == "range" || t.Kind == "multirange") && !strings.Contains(t.Label, ".")
+// isRange says whether t is a range or a multirange. pgx reads Postgres's own itself, and can't write one from
+// each Go type a bound has.
+func isRange(t *Type) bool { return t.Kind == "range" || t.Kind == "multirange" }
+
+// ownRange says whether t is a range the database defines, or a domain over one, which pgx doesn't know.
+func ownRange(t *Type) bool { return isRange(t) && strings.Contains(t.Label, ".") }
+
+// joiner is what stands between the elements of an array whose text has no comma there, and quotes none: a
+// box's, or PostGIS's.
+func joiner(t *Type) string {
+	switch {
+	case t.Kind != "array" || t.Element == nil || t.Element.Type == nil || postgresText(t):
+	case t.Element.Type.Kind == "geometry":
+		return ":"
+	case t.Element.Type.Label == "box":
+		return ";"
+	}
+	return ""
 }
 
 // nested says whether t is an array of arrays, whose text or bytes the readers here take for one array's.
 func nested(t *Type) bool {
-	array := func(t *Type) bool { return t != nil && t.Kind == "array" && t.Element != nil && !postgresText(t) }
+	array := func(t *Type) bool {
+		return t != nil && t.Kind == "array" && t.Element != nil && !postgresText(t) && !isVector(t) && pgxType(t) == ""
+	}
 	return array(t) && array(t.Element.Type)
 }
 
@@ -56,10 +77,32 @@ func isVector(t *Type) bool {
 	if t.Kind != "array" {
 		return false
 	}
-	schema := strings.LastIndex(t.Label, ".") + 1
-	bare := t.Label[schema:]
-	domain := schema > 0 && !strings.HasPrefix(bare, "_") && bare != "sparsevec" && t.Element != nil && !t.Element.Nullable && t.Element.Type != nil && t.Element.Type.Kind == "float"
+	bare := unqualified(t.Label)
+	domain := listDomain(t) && bare != "sparsevec" && t.Element.Type.Kind == "float" && t.Element.Type.MantissaBits <= 23
 	return bare == "vector" || bare == "halfvec" || domain
+}
+
+// listDomain says whether t is a domain whose values are lists that hold no null, by its label: an array's own
+// starts with an underscore.
+func listDomain(t *Type) bool {
+	bare := unqualified(t.Label)
+	return t.Kind == "array" && bare != t.Label && !strings.HasPrefix(bare, "_") && t.Element != nil && !t.Element.Nullable && t.Element.Type != nil
+}
+
+// either is what t may be, as a parameter of its own that is a domain over a vector, or a bit string, of no size, or
+// over an array of floats or booleans: a parameter's elements are no null in any, so that the format says the same
+// of the two. "" where it's one.
+func either(t *Type) string {
+	if !listDomain(t) || t.Size != nil || postgresText(t) {
+		return ""
+	}
+	switch e := t.Element.Type; {
+	case e.Kind == "float" && e.MantissaBits <= 23:
+		return "real[] or vector"
+	case e.Kind == "boolean":
+		return "boolean[] or varbit"
+	}
+	return ""
 }
 
 // isComposite says whether t is a composite type, a table's row included, and no struct Postgres itself
@@ -204,7 +247,7 @@ func (m *mapper) compositeType(t *Type, at place) (string, error) {
 	for _, h := range []string{"reyloReadRecord", "reyloField", "reyloRows"} {
 		m.pkg.uses[h] = true
 	}
-	c.decl = fmt.Sprintf("// %s is the composite %s.\ntype %[1]s struct {\n%[3]s}\n\nfunc (v *%[1]s) reyloRead(at reyloAt, format int16, src []byte) error {\n\treturn reyloReadRecord(%[2]q, at, format, src,\n%[4]s\t)\n}\n", goName, t.Label, &fields, &read)
+	c.decl = fmt.Sprintf("// %s is the composite %[5]s.\ntype %[1]s struct {\n%[3]s}\n\nfunc (v *%[1]s) reyloRead(at reyloAt, format int16, src []byte) error {\n\treturn reyloReadRecord(%[2]q, at, format, src,\n%[4]s\t)\n}\n", goName, t.Label, &fields, &read, oneLine(t.Label))
 	m.pkg.composites[goName] = c
 	return goName, nil
 }
@@ -234,14 +277,14 @@ func unchecked(t *Type) *Type {
 // is told comes from at.
 func (m *mapper) readAs(t *Type, typ, at string) string {
 	return m.wire(t, typ, at, "reyloAs", map[string]string{
-		"null": "reyloOrNil", "geometry": "reyloReadGeometry", "colons": "reyloReadColons", "vector": "reyloReadVector", "composite": "reyloReadComposite", "json": "reyloReadJSON", "duration": "reyloReadDuration", "interval": "reyloReadInterval", "clock": "reyloReadClock", "money": "reyloReadMoney", "list": "reyloReadList",
+		"null": "reyloOrNil", "geometry": "reyloReadGeometry", "joined": "reyloReadJoined", "array": "reyloReadArray", "hstore": "reyloReadHstore", "text": "reyloReadText", "range": "reyloReadRange", "multirange": "reyloReadMultirange", "vector": "reyloReadVector", "composite": "reyloReadComposite", "json": "reyloReadJSON", "duration": "reyloReadDuration", "interval": "reyloReadInterval", "clock": "reyloReadClock", "money": "reyloReadMoney", "list": "reyloReadList",
 	})
 }
 
 // writeAs is the writer of a value of t from typ as the text Postgres reads, nil for a null.
 func (m *mapper) writeAs(t *Type, typ string) string {
 	return m.wire(t, typ, "", "reyloTextOf", map[string]string{
-		"null": "reyloOrNull", "geometry": "reyloWriteGeometry", "colons": "reyloWriteColons", "vector": "reyloWriteVector", "json": "reyloWriteJSON", "interval": "reyloWriteInterval", "civil": "reyloWriteCivil", "money": "reyloWriteMoney", "range": "reyloWriteRange", "multirange": "reyloWriteMultirange", "list": "reyloWriteList",
+		"null": "reyloOrNull", "geometry": "reyloWriteGeometry", "joined": "reyloWriteJoined", "array": "reyloWriteArray", "hstore": "reyloWriteHstore", "vector": "reyloWriteVector", "json": "reyloWriteJSON", "interval": "reyloWriteInterval", "civil": "reyloWriteCivil", "money": "reyloWriteMoney", "range": "reyloWriteRange", "multirange": "reyloWriteMultirange", "list": "reyloWriteList",
 	})
 }
 
@@ -257,9 +300,18 @@ func (m *mapper) wire(t *Type, typ, at, known string, kinds map[string]string) s
 	switch {
 	case t.Kind == "geometry":
 		kind = "geometry"
-	case t.Kind == "array" && t.Element.Type.Kind == "geometry":
-		// PostGIS puts a colon between an array's elements.
-		kind = "colons"
+	case joiner(t) != "":
+		kind = "joined"
+	case m.pkg.deep(t):
+		kind = "array"
+	case base == hstore:
+		kind = "hstore"
+	case m.pkg.builtIn(t) == "string":
+		// Written as it is, by the known writer of text.
+		if kinds["text"] != "" {
+			kind = "text"
+		}
+	case pgxType(t) != "":
 	case isVector(t):
 		kind = "vector"
 	case isComposite(t):
@@ -278,7 +330,8 @@ func (m *mapper) wire(t *Type, typ, at, known string, kinds map[string]string) s
 		kind = "clock"
 	case m.pkg.money(t):
 		kind = "money"
-	case isRange(t):
+	case isRange(t) && (ownRange(t) || known == "reyloTextOf"):
+		// pgx reads Postgres's own.
 		kind = t.Kind
 	}
 	if kinds[kind] == "" {
@@ -301,10 +354,18 @@ func (m *mapper) wire(t *Type, typ, at, known string, kinds map[string]string) s
 	case "json":
 		// A nil document is a null.
 		return use("json") + "[" + typ + "]"
-	case "list", "colons":
+	case "list":
 		return use(kind) + "(" + m.wire(t.Element.Type, strings.TrimPrefix(typ, "[]"), at, known, kinds) + ")"
+	case "joined":
+		return fmt.Sprintf("%s(%q, %s)", use(kind), joiner(t), m.wire(t.Element.Type, strings.TrimPrefix(typ, "[]"), at, known, kinds))
 	}
 	value := use(kind)
+	switch kind {
+	case "array":
+		value += "(" + m.wire(t.Element.Type, strings.TrimSuffix(strings.TrimPrefix(base, "pgtype.Array["), "]"), at, known, kinds) + ")"
+	case "text":
+		value += "(" + strconv.Quote(t.Label) + ")"
+	}
 	if kind == "composite" || kind == "civil" {
 		value += "[" + base + "]"
 	}
@@ -312,7 +373,10 @@ func (m *mapper) wire(t *Type, typ, at, known string, kinds map[string]string) s
 		value += "(" + m.wire(&Type{Kind: "decimal", Label: "numeric"}, base, at, known, kinds) + ")"
 	}
 	if isRange(t) {
-		bound := base[strings.LastIndex(base, "Range[")+len("Range[") : strings.Index(base, "]")]
+		bound := strings.TrimSuffix(strings.TrimPrefix(strings.TrimPrefix(base, "pgtype.Multirange["), "pgtype.Range["), "]")
+		if t.Kind == "multirange" {
+			bound = strings.TrimSuffix(bound, "]")
+		}
 		value += "(" + m.wire(t.Subtype, bound, at, known, kinds) + ")"
 	}
 	if kind == "composite" && at != "" {
@@ -329,17 +393,25 @@ func pgxName(t *Type) string {
 	if isRange(t) {
 		return t.Label
 	}
+	if name := pgxType(t); name != "" {
+		return name
+	}
+	if name := t.network() + t.hardware(); name != "" {
+		return name
+	}
 	switch t.Label {
 	case "timetz":
 		return "text"
-	case "inet", "cidr", "oid", "macaddr", "macaddr8":
-		return t.Label
+	case "oid":
+		return "oid"
 	}
 	switch t.Kind {
 	case "boolean":
 		return "bool"
 	case "integer":
 		switch {
+		case t.Unsigned:
+			return "oid"
 		case t.Bits <= 16:
 			return "int2"
 		case t.Bits <= 32:

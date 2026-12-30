@@ -26,7 +26,7 @@ type UserByUIDRow struct {
 
 // Run runs the statement and returns every row.
 func (q UserByUIDQuery) Run(ctx context.Context, db DBTX) ([]UserByUIDRow, error) {
-	rows, err := db.QueryContext(ctx, "exec sp_executesql @statement, @types, @p_1 = @p_1 /* user_by_uid.sql */", reyloDeclared(userByUIDSQL, reyloParam{"uniqueidentifier", reyloUUIDArg(q.UID)})...)
+	rows, err := db.QueryContext(ctx, "exec sp_executesql @statement, @types, @p_1 = @p_1", reyloDeclared(userByUIDSQL, reyloParam{"uniqueidentifier", reyloUUIDArg(q.UID)})...)
 	if err != nil {
 		return nil, err
 	}
@@ -35,7 +35,7 @@ func (q UserByUIDQuery) Run(ctx context.Context, db DBTX) ([]UserByUIDRow, error
 
 // All runs the statement and yields its rows as they arrive.
 func (q UserByUIDQuery) All(ctx context.Context, db DBTX) iter.Seq2[UserByUIDRow, error] {
-	return reyloEach(ctx, db, "exec sp_executesql @statement, @types, @p_1 = @p_1 /* user_by_uid.sql */", reyloDeclared(userByUIDSQL, reyloParam{"uniqueidentifier", reyloUUIDArg(q.UID)}), scanUserByUIDRow)
+	return reyloEach(ctx, db, "exec sp_executesql @statement, @types, @p_1 = @p_1", reyloDeclared(userByUIDSQL, reyloParam{"uniqueidentifier", reyloUUIDArg(q.UID)}), scanUserByUIDRow)
 }
 
 func scanUserByUIDRow(rows *sql.Rows) (r UserByUIDRow, err error) {

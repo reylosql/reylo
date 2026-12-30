@@ -259,8 +259,11 @@ fn in_document(ty: &Type, dialect: Dialect) -> Inside {
             // A SET is its members joined by commas.
             Kind::Array(a) if a.distinct && ty.label.as_deref() == Some("set") => Written(json!({"type": "string"})),
             // Binary data, a BIT among it, is its protocol type and its base64, `base64:type15:AQI=`.
-            Kind::Bytes(_) => Written(own_form(dialect, if ty.label.is_some() { bare_name(ty) } else { "blob" }, MYSQL_BINARY)),
-            Kind::Array(_) if builtin_name(ty) == "bit" => Written(own_form(dialect, "bit", MYSQL_BINARY)),
+            // An argument of another type that `coalesce` picks beside binary ones is written as its
+            // own type is, so no pattern holds of what a binary expression writes.
+            Kind::Bytes(_) => Written(own_text(dialect, if ty.label.is_some() { bare_name(ty) } else { "blob" })),
+            // A BIT(1) is a truth value to a client, as a column of one is, so its format says so.
+            Kind::Array(a) if builtin_name(ty) == "bit" => Written(own_form(dialect, if a.size.as_ref().is_some_and(|s| s.exact == Some(1)) { "bit(1)" } else { "bit" }, MYSQL_BINARY)),
             // A DATETIME or a TIMESTAMP with a space and its fraction, which RFC 3339's `date-time`
             // refuses. A TIMESTAMP is in the session's zone, which its text leaves out.
             Kind::DateTime(_) => Written(own_form(dialect, "datetime", MYSQL_DATETIME)),
@@ -1104,7 +1107,7 @@ mod tests {
         // SQL Server writes one as RFC 3339 does without its offset.
         assert_eq!(wall.json_schema(SchemaOptions::in_json(Dialect::Sqlserver)), json!({"type": "string", "format": "date-time-local"}));
         assert_eq!(instant.json_schema(SchemaOptions::in_json(Dialect::Sqlserver)), json!({"type": "string", "format": "date-time"}));
-        assert_eq!(Type::bytes().named("varbinary").json_schema(mysql), json!({"type": "string", "format": "mysql-varbinary", "pattern": "^base64:type[0-9]+:"}));
+        assert_eq!(Type::bytes().named("varbinary").json_schema(mysql), json!({"type": "string", "format": "mysql-varbinary"}));
         let set = Type::new(Kind::Array(ArrayType { distinct: true, ..ArrayType::of(Slot::non_null(Type::string())) })).named("set");
         assert_eq!(set.json_schema(mysql), json!({"type": "string"}));
         // MySQL has no NaN, and SQLite writes an infinity as the number 9e999.

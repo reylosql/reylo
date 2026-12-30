@@ -23,6 +23,9 @@ function readerOf(q: Module, i: number): Read | undefined {
   return element === kind ? scalar : arrayReader(scalar, delim, q.nestedArrays && element !== "json" ? Infinity : (kind.length - element.length) / 2);
 }
 
+/** The reader of a kind's text inside a document, which is a column's. */
+const inside = (kind: Kind): Read | undefined => (isRareKind(kind) ? kindReader(kind) : (allReaders[kind] as Read | undefined));
+
 /** The writer of a value of `type`, which is no array; none where every driver writes the value as Postgres reads it. */
 function scalarWriter(type: EngineType, kind: Kind): Write | undefined {
   if (type.kind === "json") return writeJsonText;
@@ -74,8 +77,8 @@ export function resolvePostgres(q: Module): Statement<"postgres"> {
   return {
     ...statement,
     // Without a client to ask (a Standard Query), a row value's fields are in the order they were built in.
-    read: columns?.map((_, i) => wrapped(q, i, readerOf(q, i), readExactJson)),
-    live: !columns ? liveColumns : columns.some(([, kind]) => isRowKind(elementKind(kind))) ? liveRows(columns, q.nestedArrays, columns.map((_, i) => (read) => wrapped(q, i, read, readExactJson)!), columns.map(([, kind], i) => readsExactly(kind, q.nonFinite?.[i]))) : undefined,
+    read: columns?.map((_, i) => wrapped(q, i, readerOf(q, i), readExactJson, inside)),
+    live: !columns ? liveColumns : columns.some(([, kind]) => isRowKind(elementKind(kind))) ? liveRows(columns, q.nestedArrays, columns.map((_, i) => (read) => wrapped(q, i, read, readExactJson, inside)!), columns.map(([, kind], i) => readsExactly(kind, q.nonFinite?.[i]))) : undefined,
     before: money === undefined ? undefined : moneyCheck(money),
     // A kind names no one type: any its values are read alike as stands for it.
     oids: columns?.map(([, kind]) => OIDS.get(kind)),

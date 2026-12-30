@@ -1651,7 +1651,7 @@ const BLOCKS: &str = "blocks writes";
 pub(crate) fn blocks_lines<'a>(tables: impl IntoIterator<Item = &'a str>) -> Vec<String> {
     let mut lines = Vec::new();
     for table in tables {
-        let line = crate::lint::stating(BLOCKS, table);
+        let line = crate::sql::stating(BLOCKS, table);
         if !lines.contains(&line) {
             lines.push(line);
         }
@@ -1663,7 +1663,7 @@ pub(crate) fn blocks_lines<'a>(tables: impl IntoIterator<Item = &'a str>) -> Vec
 /// the table the database prints so, else the only one left of that name: which it prints without
 /// turns on its search_path, which another database need not share.
 fn unsaid(sql: &str, blocked: Vec<(&str, Table)>, d: Dialect) -> BTreeSet<String> {
-    let lines: Vec<(&str, Vec<String>)> = crate::lint::stated(sql, BLOCKS, d).into_iter().map(|line| (line, crate::commands::name_parts(line, d))).collect();
+    let lines: Vec<(&str, Vec<String>)> = crate::sql::stated(sql, BLOCKS, d).into_iter().map(|line| (line, crate::commands::name_parts(line, d))).collect();
     let mut left: BTreeMap<&str, Table> = blocked.into_iter().collect();
     // A MySQL database is its own only schema.
     let (bare, whole): (Vec<_>, Vec<_>) = lines.iter().partition(|(_, parts)| parts.len() < 2 || d == Dialect::Mysql);

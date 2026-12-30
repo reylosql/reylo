@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { Decimal } from "decimal.js";
+import * as inet from "ip-address";
 import { planOf, type Codecs } from "../src/codecs.ts";
 import type { Dialect, QueryDefinition } from "../src/definition.ts";
 import { engine } from "../src/engine.ts";
@@ -24,7 +25,7 @@ import { handWritten, ROOT } from "./helpers.ts";
 /** The query of the module the engine writes for `m`, imported, and the module's text. */
 async function imported(m: ModuleInput) {
   const { code } = await (await engine("postgres")).emit(m);
-  const source = code.replace(`"reylo/module"`, JSON.stringify(new URL("src/module.ts", `file://${ROOT}/`).href)).replace(`"decimal.js"`, JSON.stringify(import.meta.resolve("decimal.js")));
+  const source = code.replace(`"reylo/module"`, JSON.stringify(new URL("src/module.ts", `file://${ROOT}/`).href)).replace(/(?<=from )"(decimal\.js|ip-address)"/g, (_, library) => JSON.stringify(import.meta.resolve(library)));
   const module: { readonly raw: string; readonly default: Query<any, any, "many", "sqlite"> & { readonly [MODULE]: Statement } } = await import(`data:text/javascript,${encodeURIComponent(source)}`);
   return { code, module, query: module.default };
 }
@@ -40,7 +41,7 @@ function byHand(m: ModuleInput): Statement {
     dialect, sql: m.raw, text: compiledText(m), order: analysis.rewritten.order, params: m.params, marks: m.marks, source: m.source, sqlcommenter: m.sqlcommenter, nestedArrays: m.allowNestedArrays,
     columns: columns.map((c) => [c.name, columnKind(c.type, dialect), ...(dialect === "clickhouse" ? [c.described] : c.delimiter ? [c.delimiter] : [])]),
     nonFinite: columns.map((c) => jsonNumbers(c.type, dialect, codecs) ?? null),
-    codecs: plans, libraries: { decimal: Decimal },
+    codecs: plans, libraries: { decimal: Decimal, inet },
     inputs: Object.fromEntries(params.map(({ name, nullable, bind_length, ...p }) => [name, { ...p, ...given("bindLength", bind_length), nullable: nullable === true, ...given("codec", planOf(p.type, dialect, codecs, true)) }])),
     cardinality: ({ none: "none", one: "one", at_most_one: "maybeOne", many: "many" } as Record<string, string>)[analysis.cardinality], readOnly: analysis.readOnly,
     ...given("key", analysis.key), ...given("ordered", analysis.ordered), ...given("outer", analysis.outer), ...given("value", analysis.value), ...given("structured", analysis.structured), ...given("sqlMode", analysis.sqlMode),
@@ -223,8 +224,9 @@ test("each union of JSON alternatives is read alike in both, key by key and posi
   type Union = { dialect: Dialect; codecs: Codecs; type: EngineType };
   const unions: Union[] = JSON.parse(readFileSync(new URL("./json-union-plans.json", import.meta.url), "utf8"));
   const alike = Map.groupBy(unions, (u) => `${u.dialect} ${JSON.stringify(u.codecs)}`);
-  // Documents of the keys and the places those unions name, each number one that a wrong reader rounds.
-  const numbers = ["9007199254740993", "1234567890123456.123456789012", "2", `"NaN"`, "null"];
+  // Documents of the keys and the places those unions name, each number one that a wrong reader rounds, and
+  // text a vector and a range each write, and bytes.
+  const numbers = ["9007199254740993", "1234567890123456.123456789012", "2", `"NaN"`, "null", `"[1,2]"`, `"AP8="`];
   const documents = unions.flatMap(({ type }) => {
     const keys = [...new Set([...JSON.stringify(type).matchAll(/"(\w+)":\{(?="|\})/g)].map((m) => m[1]!))].filter((k) => !["schema", "items", "properties", "additionalProperties"].includes(k));
     return numbers.flatMap((n) => [`[${n}, [${n}]]`, `[[[${n}]], ["a"]]`, `{"k": ${n}}`, ...keys.flatMap((k) => [`{"${k}": ${n}}`, `[{"${k}": ${n}}, {"${k}": [${n}]}]`, `[{"${k}": {"${k}": ${n}}}]`, `[{"${k}": 2}, [2, ${n}], ${n}]`, `{"${k}": [[${n}], {"${k}": ${n}}]}`])]);

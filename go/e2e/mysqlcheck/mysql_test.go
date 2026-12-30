@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"cloud.google.com/go/civil"
-	_ "github.com/go-sql-driver/mysql"
+	driver "github.com/go-sql-driver/mysql"
 	"github.com/shopspring/decimal"
 
 	"github.com/reylosql/reylo/go/e2e/dsn"
@@ -223,6 +223,51 @@ func TestMySQLParseTime(t *testing.T) {
 	mysqlRun(t, dsn.MySQL(os.Getenv("MYSQL_URL"), "parseTime=true"))
 }
 
+// Writing the parameters into the statement's text, as a program behind a proxy that prepares nothing does.
+func TestMySQLInterpolated(t *testing.T) {
+	mysqlRun(t, dsn.MySQL(os.Getenv("MYSQL_URL"), "interpolateParams=true"))
+}
+
+// TestErrors is the errors a program tells apart: a row more than a statement can return, the database's own, and
+// a context's.
+func TestErrors(t *testing.T) {
+	ctx := t.Context()
+	db, err := sql.Open("mysql", dsn.MySQL(os.Getenv("MYSQL_URL"), ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := (mysqldb.InsertUserQuery{Email: "e@x", Name: "E", Role: mysqldb.InsertUserRoleAdmin, Balance: "1"}).Run(ctx, conn); err != nil {
+		t.Fatal(err)
+	}
+	defer db.Exec("delete from users where email = 'e@x'")
+	list, err := mysqldb.ListUsersQuery{}.Run(ctx, conn)
+	if err != nil || len(list) == 0 {
+		t.Fatal(list, err)
+	}
+	_, err = mysqldb.InsertUserQuery{Email: "e@x", Name: "E", Role: mysqldb.InsertUserRoleAdmin, Balance: "1"}.Run(ctx, conn)
+	if own := (*driver.MySQLError)(nil); !errors.As(err, &own) || own.Number != 1062 {
+		t.Errorf("an email twice: %v", err)
+	}
+	// A temporary table hides the one of its name, and has no key.
+	if _, err := conn.ExecContext(ctx, "create temporary table users as select u.* from users u, (select 1 union all select 2) twice"); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := (mysqldb.GetUserQuery{ID: list[0].ID}).Run(ctx, conn); !errors.Is(err, mysqldb.ErrTooManyRows) {
+		t.Errorf("two rows read as %+v %v", r, err)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := (mysqldb.CountUsersQuery{}).Run(canceled, conn); !errors.Is(err, context.Canceled) {
+		t.Errorf("canceled: %v", err)
+	}
+}
+
 // TestJSONInt reads each form a JSON document writes an integer in, and refuses a number that is none.
 func TestJSONInt(t *testing.T) {
 	for text, want := range map[string]int64{"0": 0, "-0": 0, "12": 12, "1.0": 1, "-30.000": -30, "1.5e1": 15, "1E+3": 1000, "120e-1": 12, "0.0": 0, "9223372036854775807.0": math.MaxInt64, "-9223372036854775808": math.MinInt64} {
@@ -375,7 +420,7 @@ func TestBits(t *testing.T) {
 				t.Errorf("%+v was stored otherwise as a row's member %v", r, err)
 			}
 		}
-		// Bits the statement computes are of no known number.
+		// The largest of a BIT is a number once the statement makes the column one.
 		if r, err := (mysqldb.SwitchesMostQuery{}).Run(ctx, db); err != nil || *r.Lit != 1 || r.Mask != 0xaaa || *r.Most != 0xaaa {
 			t.Errorf("read %+v %v", r, err)
 		}

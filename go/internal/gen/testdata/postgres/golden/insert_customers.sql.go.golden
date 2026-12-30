@@ -6,6 +6,7 @@ import (
 	"context"
 	"encoding/json"
 	"net"
+	"slices"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -46,17 +47,17 @@ func (r InsertCustomersCustomer) reyloMembers() []reyloMember {
 		{name: "wishes", value: r.Wishes, null: true},
 		{name: "embedding", value: reyloArg(reyloOrEmpty(r.Embedding), reyloWriteVector)},
 		{name: "half", value: reyloArg(r.Half, reyloWriteVector), null: true},
-		{name: "docs", value: reyloArg(reyloOrEmpty(r.Docs), reyloWriteList(reyloWriteJSON[json.RawMessage]))},
-		{name: "stays", value: reyloArg(reyloOrEmpty(r.Stays), reyloWriteList(reyloWriteInterval))},
+		{name: "docs", value: reyloNoNulls(slices.IndexFunc(r.Docs, func(v json.RawMessage) bool { return v == nil }), reyloArg(reyloOrEmpty(r.Docs), reyloWriteList(reyloWriteJSON[json.RawMessage])))},
+		{name: "stays", value: reyloNoNulls(slices.IndexFunc(r.Stays, func(v pgtype.Interval) bool { return !v.Valid }), reyloArg(reyloOrEmpty(r.Stays), reyloWriteList(reyloWriteInterval)))},
 		{name: "mac", value: reyloArg(r.Mac, reyloTextOf[*net.HardwareAddr]("macaddr")), null: true},
-		{name: "macs", value: reyloArg(r.Macs, reyloWriteList(reyloTextOf[net.HardwareAddr]("macaddr8"))), null: true},
+		{name: "macs", value: reyloNoNulls(slices.IndexFunc(r.Macs, func(v net.HardwareAddr) bool { return v == nil }), reyloArg(r.Macs, reyloWriteList(reyloTextOf[net.HardwareAddr]("macaddr8")))), null: true},
 		{name: "emails", value: reyloOrEmpty(r.Emails)},
 	}
 }
 
 // Run runs the statement and returns the number of rows it changed.
 func (q InsertCustomersQuery) Run(ctx context.Context, db DBTX) (int64, error) {
-	tag, err := db.Exec(ctx, insertCustomersSQL, reyloRowsArg("insert_customers.sql: parameter :customers", reyloOrEmpty(q.Customers), false))
+	tag, err := db.Exec(ctx, insertCustomersSQL, reyloNamed("insert_customers.sql: parameter :customers", reyloRowsArg(reyloOrEmpty(q.Customers), false)))
 	if err != nil {
 		return 0, err
 	}
@@ -67,7 +68,7 @@ func (q InsertCustomersQuery) Run(ctx context.Context, db DBTX) (int64, error) {
 // the parameters as it sends the batch, so change nothing they point to before then.
 func (q InsertCustomersQuery) Queue(b *pgx.Batch) *Queued[int64] {
 	r := new(Queued[int64])
-	b.Queue(insertCustomersSQL, reyloRowsArg("insert_customers.sql: parameter :customers", reyloOrEmpty(q.Customers), false)).Exec(func(tag pgconn.CommandTag) error {
+	b.Queue(insertCustomersSQL, reyloNamed("insert_customers.sql: parameter :customers", reyloRowsArg(reyloOrEmpty(q.Customers), false))).Exec(func(tag pgconn.CommandTag) error {
 		r.value, r.done = tag.RowsAffected(), true
 		return nil
 	})

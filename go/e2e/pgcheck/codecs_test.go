@@ -72,6 +72,46 @@ func TestDefaultTypes(t *testing.T) {
 	}
 }
 
+// TestRefused gives a parameter a value that can't be sent, or a null it takes none of, which is an error that names it
+// and sends nothing.
+func TestRefused(t *testing.T) {
+	for name, mode := range modes {
+		t.Run(name, func(t *testing.T) {
+			ctx, conn := t.Context(), connectIn(t, mode)
+			for want, change := range map[string]func(q *pgdb.InsertInvoiceQuery){
+				"insert_invoice.sql: parameter :total: null, which it takes none of":            func(q *pgdb.InsertInvoiceQuery) { q.Total = pgtype.Numeric{} },
+				"insert_invoice.sql: parameter :term: null, which it takes none of":             func(q *pgdb.InsertInvoiceQuery) { q.Term = pgtype.Interval{} },
+				"insert_invoice.sql: parameter :ip: null, which it takes none of":               func(q *pgdb.InsertInvoiceQuery) { q.IP = netip.Prefix{} },
+				"insert_invoice.sql: parameter :parts: element 2: null, which it takes none of": func(q *pgdb.InsertInvoiceQuery) { q.Parts = []pgtype.Numeric{q.Total, {}} },
+			} {
+				q := pgdb.InsertInvoiceQuery{ID: guuid.New(), Total: pgtype.Numeric{Int: big.NewInt(5), Valid: true}, Term: pgtype.Interval{Valid: true}, IP: netip.MustParsePrefix("10.1.2.3/8")}
+				change(&q)
+				if _, err := q.Run(ctx, conn); err == nil || !strings.HasSuffix(err.Error(), want) {
+					t.Errorf("ran with %v, want %s", err, want)
+				}
+				var b pgx.Batch
+				q.Queue(&b)
+				if err := conn.SendBatch(ctx, &b).Close(); err == nil || !strings.HasSuffix(err.Error(), want) {
+					t.Errorf("queued with %v, want %s", err, want)
+				}
+			}
+			booking := pgdb.InsertCustomerBookingsBooking{During: pgtype.Range[time.Time]{LowerType: pgtype.Unbounded, UpperType: pgtype.Unbounded, Valid: true}, Extras: []pgtype.Numeric{}}
+			want := "insert_customer_bookings.sql: parameter :bookings: row 1: member price: null, which it takes none of"
+			if _, err := (pgdb.InsertCustomerBookingsQuery{Bookings: []pgdb.InsertCustomerBookingsBooking{booking}}).Run(ctx, conn); err == nil || !strings.HasSuffix(err.Error(), want) {
+				t.Errorf("ran with %v, want %s", err, want)
+			}
+			want = "patch_user.sql: parameter :patch: text that isn't valid UTF-8"
+			if _, err := (pgdb.PatchUserQuery{Patch: pgdb.PatchUserPatch{Name: ptr("\xff")}}).Run(ctx, conn); err == nil || !strings.HasSuffix(err.Error(), want) {
+				t.Errorf("ran with %v, want %s", err, want)
+			}
+			var n int
+			if err := conn.QueryRow(ctx, "select count(*) from invoices").Scan(&n); err != nil || n != 0 {
+				t.Errorf("%d rows stored %v", n, err)
+			}
+		})
+	}
+}
+
 // TestCodecs writes and reads the same table as the types codecs.yaml names.
 func TestCodecs(t *testing.T) {
 	ctx, conn := t.Context(), connect(t)

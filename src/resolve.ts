@@ -8,10 +8,10 @@ import { rowOf } from "./row.ts";
 import { castCheckFor, checkFor } from "./checks.ts";
 import { formats } from "./json-formats.ts";
 import { describes } from "./json-schema.ts";
-import { castWriter, codedNumbersReader, codedReader, codedWriter, rowsWriter, schemaWriter } from "./pieces.ts";
+import { castWriter, codedReader, columnNumbersReader, codedWriter, rowsWriter, schemaWriter } from "./pieces.ts";
 import { rowsOf } from "./rows.ts";
 import type { Param, Read, Statement, Write } from "./statement.ts";
-import { readsExactly } from "./values.ts";
+import { columnsOf, readsExactly, type Kind } from "./values.ts";
 import { writeNever } from "./writers.ts";
 
 /** How a database binds a parameter: the writer of its type, none where every driver binds the value as it is, of a JSON document, and of a value given no type. */
@@ -29,10 +29,10 @@ function paramOf(q: QueryDefinition, name: string, { writerOf, json, untyped }: 
   return [name, !strict || (type.kind === "unknown" && !members) ? 1 : type.kind === "json" ? 2 : 0, write];
 }
 
-/** A column's reader with what the project's codecs and its document's numbers put around `read`, its kind's own. `exact` reads a document with its numbers' texts. */
-export function wrapped(q: QueryDefinition, i: number, read: Read | undefined, exact: Read): Read | undefined {
+/** A column's reader with what the project's codecs and its document's numbers put around `read`, its kind's own. `exact` reads a document with its numbers' texts, and `inside` gives the reader of a kind's text in one. */
+export function wrapped(q: QueryDefinition, i: number, read: Read | undefined, exact: Read, inside: (kind: Kind) => Read | undefined = () => undefined): Read | undefined {
   const [name, kind] = q.columns![i]!, plan = q.nonFinite?.[i], codec = q.codecs?.[name];
-  if (plan) read = codedNumbersReader(kind === "json" && readsExactly(kind, plan) ? exact : (read ?? ((v) => v)), plan, q.libraries, describes);
+  if (plan) read = columnNumbersReader(kind === "json" && readsExactly(kind, plan) ? exact : (read ?? ((v) => v)), plan, Object.fromEntries(columnsOf(plan).map((kind) => [kind, inside(kind)])), q.libraries, describes);
   return codec ? codedReader(read, codec, q.libraries) : read;
 }
 

@@ -69,7 +69,7 @@ pub(crate) fn compiled_text(analysis: &Value) -> String {
 // Codec plans and libraries (src/codecs.ts, `planOf` and `planLibraries`).
 
 /// Where the codecs of a value of type `t` stand (src/codecs.ts, `planOf`).
-fn plan_of(t: &Value, dialect: Dialect, codecs: &Value, param: bool) -> Option<Value> {
+pub(crate) fn plan_of(t: &Value, dialect: Dialect, codecs: &Value, param: bool) -> Option<Value> {
     if codecs.as_object().is_none_or(Map::is_empty) {
         return None;
     }
@@ -206,12 +206,14 @@ pub(crate) fn schema_numbers(schema: &Value, reads: Reads<'_>) -> Option<Value> 
 }
 
 /// What a value inside a document of `dialect` is read by (src/render.ts, `Reads`): how a decimal is
-/// ([`json_decimal`]), and the codecs that read a date's or a time's text ([`text_codec`]).
+/// ([`json_decimal`]), and the codecs that read a date's or a time's text ([`text_codec`]). A
+/// document a program writes (`input`) holds JSON alone, so its text is never a column's own value.
 #[derive(Clone, Copy)]
 pub(crate) struct Reads<'a> {
     pub(crate) dialect: Dialect,
     pub(crate) decimal: Option<&'a str>,
     pub(crate) codecs: &'a Value,
+    pub(crate) input: bool,
 }
 
 /// What the values at a place are read by (src/render.ts, `Place`), how many places above it are ones
@@ -426,14 +428,14 @@ pub(crate) fn parts_of(at: &Value) -> Vec<&Value> {
     }
 }
 
-/// What the text at one place reads as (src/render.ts, `leafText`): the codec of its format, where
-/// all the text that may stand there is of formats of the one codec. Text of any other is left as it
-/// is, and so is all of it there, since the run time can't tell the two apart.
+/// What the text at one place reads as (src/render.ts, `leafText`): by its format, the codec or the
+/// column's own reader, where all the text that may stand there is of formats read as one. Text of any
+/// other is left as it is, and so is all of it there, since the run time can't tell the two apart.
 fn leaf_text(members: &[Member<'_>], of: Place<'_>) -> Option<Value> {
-    let codec = |m: &Member<'_>| text_codec(m.format(), of.reads.dialect, of.reads.codecs);
-    let text: Vec<&Member<'_>> = members.iter().filter(|m| m.may_be_text()).collect();
-    let first = codec(text.first()?)?;
-    text.iter().all(|m| codec(m) == Some(first)).then(|| first.into())
+    let read = |m: &Member<'_>| text_codec(m.format(), of.reads.dialect, of.reads.codecs);
+    let mut text = members.iter().filter(|m| m.may_be_text());
+    let first = read(text.next()?).filter(|at| !(of.reads.input && at.is_object()))?;
+    text.all(|m| read(m).as_ref() == Some(&first)).then_some(first)
 }
 
 /// What the numbers at one place read as, and the text Postgres writes for a decimal's NaN and
@@ -595,10 +597,11 @@ fn object_plan(keys: Vec<(&str, Option<Value>)>, others: Option<Value>) -> Optio
     Some(Value::Object(obj))
 }
 
-/// The readings a plan holds, each at its place.
-fn plan_leaves<'v>(at: &'v Value, into: &mut Vec<&'v str>) {
+/// The readings a plan holds, each at its place: a string, or a column's own (src/values.ts, `JsonColumn`).
+fn plan_leaves<'v>(at: &'v Value, into: &mut Vec<&'v Value>) {
     match at {
-        Value::String(s) => into.push(s),
+        Value::String(_) => into.push(at),
+        Value::Object(m) if m.contains_key("column") => into.push(at),
         Value::Object(m) => {
             let lists = ["elements", "either"].into_iter().flat_map(|key| items(m.get(key).unwrap_or(&Value::Null)));
             let keys = items(m.get("keys").unwrap_or(&Value::Null)).iter().map(|pair| &pair[1]);
@@ -615,7 +618,25 @@ fn plan_leaves<'v>(at: &'v Value, into: &mut Vec<&'v str>) {
 pub(crate) fn reads_exactly(kind: &str, plan: &Value) -> bool {
     let mut leaves = Vec::new();
     plan_leaves(plan, &mut leaves);
-    leaves.into_iter().any(|at| is_decimal_leaf(at) || at == "unrounded" || (at == "bigint" && kind != "json"))
+    leaves.into_iter().filter_map(Value::as_str).any(|at| is_decimal_leaf(at) || at == "unrounded" || (at == "bigint" && kind != "json"))
+}
+
+/// The kinds of the columns' values a plan reads, each once (src/values.ts, `columnsOf`).
+pub(crate) fn plan_columns(plan: &Value) -> Vec<&str> {
+    let mut leaves = Vec::new();
+    plan_leaves(plan, &mut leaves);
+    let mut kinds: Vec<&str> = Vec::new();
+    for kind in leaves.into_iter().filter_map(|leaf| leaf["column"].as_str()) {
+        if !kinds.contains(&kind) {
+            kinds.push(kind);
+        }
+    }
+    kinds
+}
+
+/// Whether a plan's string names a codec: a decimal's or that of text.
+pub(crate) fn is_codec_leaf(at: &str) -> bool {
+    !matches!(at, "decimal" | "unrounded" | "bigint" | "integer" | "unsigned" | "unbounded")
 }
 
 /// Whether a plan's leaf reads a decimal (src/values.ts, `isDecimal`).
@@ -654,15 +675,15 @@ pub(crate) fn json_numbers(t: &Value, reads: Reads<'_>) -> Option<Value> {
     }
 }
 
-/// The codecs a JSON column's plan gives the decimals (`decimal:<library>`) and the text inside its document.
-pub(crate) fn json_plan_codecs<'v>(at: &'v Value, into: &mut Vec<&'v str>) {
-    let from = into.len();
-    plan_leaves(at, into);
-    let mut place = 0;
-    into.retain(|leaf| {
-        place += 1;
-        place <= from || !matches!(*leaf, "decimal" | "unrounded" | "bigint" | "integer" | "unsigned" | "unbounded")
-    });
+/// The codecs a JSON column's plan gives the decimals (`decimal:<library>`) and the text inside its
+/// document, a column's own as that column's plan.
+pub(crate) fn json_plan_codecs<'v>(at: &'v Value, into: &mut Vec<&'v Value>) {
+    let mut leaves = Vec::new();
+    plan_leaves(at, &mut leaves);
+    into.extend(leaves.into_iter().filter_map(|leaf| match leaf {
+        Value::String(at) => is_codec_leaf(at).then_some(leaf),
+        column => column.get("codec"),
+    }));
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -738,19 +759,19 @@ pub(crate) fn module_libraries(m: &ModuleInput<'_>) -> Vec<String> {
         }
     }
     for codec in json_codecs(m) {
-        plan_libraries(&Value::String(codec), &mut libs);
+        plan_libraries(&codec, &mut libs);
     }
     libs
 }
 
-/// The codecs the decimals inside the module's documents take.
-fn json_codecs(m: &ModuleInput<'_>) -> Vec<String> {
+/// The codecs the values inside the module's documents take.
+fn json_codecs(m: &ModuleInput<'_>) -> Vec<Value> {
     let plans = module_non_finite(m);
     let mut codecs = Vec::new();
     for at in &plans {
         json_plan_codecs(at, &mut codecs);
     }
-    codecs.into_iter().map(String::from).collect()
+    codecs.into_iter().cloned().collect()
 }
 
 pub(crate) fn module_non_finite(m: &ModuleInput<'_>) -> Vec<Value> {
@@ -765,7 +786,7 @@ pub(crate) fn module_non_finite(m: &ModuleInput<'_>) -> Vec<Value> {
         m.analysis
     };
     let decimal = json_decimal(m.dialect, m.codecs);
-    items(&analysis["columns"]).iter().map(|c| json_numbers(&c["type"], Reads { dialect: m.dialect, decimal: decimal.as_deref(), codecs: m.codecs }).unwrap_or(Value::Null)).collect()
+    items(&analysis["columns"]).iter().map(|c| json_numbers(&c["type"], Reads { dialect: m.dialect, decimal: decimal.as_deref(), codecs: m.codecs, input: false }).unwrap_or(Value::Null)).collect()
 }
 
 /// The imports a module makes of the app's own packages: the libraries a codec builds values with.
@@ -978,7 +999,7 @@ mod tests {
             let name = case["name"].as_str().unwrap();
             let dialect: Dialect = serde_json::from_value(case["dialect"].clone()).expect(name);
             let decimal = json_decimal(dialect, &case["codecs"]);
-            assert_eq!(json_numbers(&case["type"], Reads { dialect, decimal: decimal.as_deref(), codecs: &case["codecs"] }).unwrap_or(Value::Null), case["plan"], "{name}");
+            assert_eq!(json_numbers(&case["type"], Reads { dialect, decimal: decimal.as_deref(), codecs: &case["codecs"], input: false }).unwrap_or(Value::Null), case["plan"], "{name}");
             assert_eq!(crate::typescript::render_type(&case["type"], dialect, &case["codecs"]), case["ts"].as_str().unwrap(), "{name}");
         }
     }

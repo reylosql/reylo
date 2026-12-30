@@ -1093,22 +1093,22 @@ test("MySQL: a null a statement writes into JSON is typed as null, and a DECIMAL
   }
 });
 
-test("MySQL: a BIT inside JSON is the text MySQL writes of its bytes at any width, on mysql2 and mariadb", { skip: mysqlLive }, async () => {
+test("MySQL: a BIT inside JSON is its bytes at any width past one, and a BIT(1) its truth value, on mysql2 and mariadb", { skip: mysqlLive }, async () => {
   const own = await mysqlDatabase("reylo_json_bit", "create table flags (id int primary key, b bit(1), b8 bit(8), b16 bit(16)); insert into flags values (1, b'1', 5, 258), (2, b'0', 0, 0), (3, null, null, null)");
   const root = project(own.url, "mysql2");
   const u = new URL(own.url);
   const mariadb = await driver("mariadb").createConnection({ host: u.hostname, port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: u.pathname.slice(1) });
   try {
-    for (const [column, texts] of [["b", ["AQ==", "AA=="]], ["b8", ["BQ==", "AA=="]], ["b16", ["AQI=", "AAA="]]] as const) {
+    for (const [column, values] of [["b", [true, false]], ["b8", [Buffer.of(5), Buffer.of(0)]], ["b16", [Buffer.of(1, 2), Buffer.of(0, 0)]]] as const) {
       const one = await built(root, `one_${column}`, `select json_object('v', ${column}) as doc from flags where id = :id\n`);
       const all = await built(root, `all_${column}`, `select json_arrayagg(${column}) as bits from flags\n`);
       for (const client of [own.db, mariadb]) {
         const docs = [];
-        for (const id of [1, 2, 3]) docs.push(JSON.parse(JSON.stringify(await on(client).run(one, { id }))));
-        assert.deepEqual(docs, [...texts.map((t) => ({ doc: { v: `base64:type16:${t}` } })), { doc: { v: null } }]);
+        for (const id of [1, 2, 3]) docs.push(((await on(client).run(one, { id })) as { doc: { v: unknown } }).doc.v);
+        assert.deepEqual(docs, [...values, null]);
         // json_arrayagg's order is the server's, so the values are compared as a set.
         const { bits } = (await on(client).run(all)) as { bits: unknown[] };
-        assert.deepEqual(new Set(bits), new Set([...texts.map((t) => `base64:type16:${t}`), null]));
+        assert.deepEqual(new Set(bits), new Set([...values, null]));
       }
     }
   } finally {

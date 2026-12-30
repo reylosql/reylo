@@ -9,6 +9,7 @@
 //! rules the change needed to allow.
 
 use crate::catalog;
+use crate::sql::{stated, stating};
 use crate::db::Db;
 use crate::{Dialect, Error};
 use std::collections::BTreeMap;
@@ -269,18 +270,6 @@ pub(crate) fn added(before: Findings, after: Findings, tables: &[(String, String
     }).collect();
     change.step(0, after);
     change.added().map(|(_, f)| f).collect()
-}
-
-/// What a migration's file states in its comments, one `-- <key>: <value>` line each: the rules it
-/// allows, the tables it blocks writes to. Reylo writes each at the file's top, and one is read
-/// wherever it stands, since a `set` a person adds goes above it.
-pub(crate) fn stated<'a>(sql: &'a str, key: &str, d: Dialect) -> Vec<&'a str> {
-    crate::sql::line_comments(sql, d).into_iter().filter_map(|l| l.strip_prefix("-- ")?.strip_prefix(key)?.strip_prefix(':')).map(str::trim).collect()
-}
-
-/// The line that states it.
-pub(crate) fn stating(key: &str, value: &str) -> String {
-    format!("-- {key}: {value}")
 }
 
 /// The rules a migration's file allows.

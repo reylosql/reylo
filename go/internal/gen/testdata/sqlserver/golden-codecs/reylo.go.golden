@@ -147,15 +147,10 @@ func reyloCivilArg[T civil.Date | civil.Time | civil.DateTime](v *T) any {
 		at = v
 	}
 	if !at.IsValid() || at.Date.Year < 1 || at.Date.Year > 9999 {
-		return reyloRefused{fmt.Errorf("reylo: %v is no %T", *v, *v)}
+		return reyloUnwritten{fmt.Errorf("%v is no %T", *v, *v)}
 	}
 	return at.In(time.UTC)
 }
-
-// reyloRefused is a parameter the statement isn't run with.
-type reyloRefused struct{ err error }
-
-func (r reyloRefused) Value() (driver.Value, error) { return nil, r.err }
 
 // reyloDateTime declares a date, a datetime or a smalldatetime, whose value reyloWallClockArg gives: as a
 // datetime2 where the type doesn't hold the value, which SQL Server would otherwise round to one it does,
@@ -254,6 +249,14 @@ func reyloNVarChar(n int, v *string) reyloParam {
 		length += utf16.RuneLen(r)
 	}
 	return reyloSized("nvarchar", n, length, *v)
+}
+
+// reyloNamed is a parameter's value as it is sent, or an error that names the parameter.
+func reyloNamed(parameter string, v any) any {
+	if u, ok := v.(reyloUnwritten); ok {
+		return reyloUnwritten{fmt.Errorf("%s: %w", parameter, u.err)}
+	}
+	return v
 }
 
 // reyloParseCivilDate reads a date.
@@ -453,3 +456,11 @@ func reyloUUIDArg[T uuid.UUID | *uuid.UUID](v T) any {
 	}
 	return nil
 }
+
+// reyloUnwritten is a parameter that couldn't be written, or a member of one, which fails the statement.
+type reyloUnwritten struct{ err error }
+
+func (u reyloUnwritten) Value() (driver.Value, error) { return nil, u.err }
+
+// GoString is how pgx names the value beside its error.
+func (u reyloUnwritten) GoString() string { return "a value" }
