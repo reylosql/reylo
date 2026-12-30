@@ -2707,7 +2707,9 @@ test("Knex: an instance or transaction over better-sqlite3 or sqlite3 runs on it
       await db.raw("create table users (id integer primary key, name text not null)");
       await db("users").insert({ id: 1, name: "Ada" });
       await knexRuns(db, "sqlite");
-      assert.ok(execute(db, lite, { id: 1, name: "ada" }) instanceof Promise);
+      const rows = execute(db, lite, { id: 1, name: "ada" });
+      assert.ok(rows instanceof Promise);
+      assert.deepEqual(plain(await rows), [row]);
     } finally {
       await db.destroy();
     }

@@ -1,4 +1,4 @@
-import { test } from "node:test";
+import { test, type TestContext } from "node:test";
 import assert from "node:assert/strict";
 import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, mkdtempSync, readdirSync, readFileSync, realpathSync, symlinkSync, writeFileSync } from "node:fs";
@@ -84,40 +84,45 @@ const SETUP = "create table t (id integer primary key, name text not null); inse
 const get = defineQuery<{ id: number }, { id: number; name: string }, "maybeOne", "sqlite">({ dialect: "sqlite", ...handWritten("select id, name from t where id = :id", "sqlite", ["id"]), cardinality: "maybeOne" });
 const add = defineQuery<{ id: number; name: string }, { id: number }, "one", "sqlite">({ dialect: "sqlite", ...handWritten("insert into t (id, name) values (:id, :name) returning id", "sqlite", ["id", "name"]), cardinality: "one" });
 
-/** A Drizzle database over each driver, on a database of its own, and whether its transactions are synchronous. */
-async function open(name: (typeof RUN)[number], dir: string): Promise<{ db: any; sync: boolean }> {
-  const file = join(dir, `${name.replace("/", "-")}.db`);
+/** A Drizzle database over each driver, in memory, and whether its transactions are synchronous. */
+async function open(t: TestContext, name: (typeof RUN)[number]): Promise<{ db: any; sync: boolean }> {
+  function own<T extends { close(): void | Promise<void> }>(client: T): T {
+    t.after(() => client.close());
+    return client;
+  }
   if (name === "node-sqlite") {
-    const client = new DatabaseSync(file);
+    const client = own(new DatabaseSync(":memory:"));
     client.exec(SETUP);
     return { db: driver("drizzle-orm/node-sqlite").drizzle({ client }), sync: true };
   }
   if (name === "better-sqlite3") {
-    const client = new (driver("better-sqlite3"))(file);
+    const client = own(new (driver("better-sqlite3"))(":memory:"));
     client.exec(SETUP);
     return { db: driver("drizzle-orm/better-sqlite3").drizzle({ client }), sync: true };
   }
   if (name === "sql-js") {
     const SQL = await driver("sql.js")();
-    const client = new SQL.Database();
+    const client = own(new SQL.Database());
     client.run(SETUP);
     return { db: driver("drizzle-orm/sql-js").drizzle(client), sync: true };
   }
   if (name === "libsql") {
-    const client = driver("@libsql/client").createClient({ url: `file:${file}` });
+    const client = own(driver("@libsql/client").createClient({ url: ":memory:" }));
     await client.executeMultiple(SETUP);
     return { db: driver("drizzle-orm/libsql").drizzle({ client }), sync: false };
   }
-  const client = await driver("@tursodatabase/database").connect(file);
+  const client = own(await driver("@tursodatabase/database").connect(":memory:"));
   await client.exec(SETUP);
   return { db: driver("drizzle-orm/tursodatabase/database").drizzle({ client }), sync: false };
 }
 
 for (const name of RUN) {
-  test(`SQLite: a Drizzle database over ${name} runs a query, inside its transactions too`, { skip }, async () => {
-    const { db, sync } = await open(name, realpathSync(mkdtempSync(join(tmpdir(), "reylo-drizzle-"))));
+  test(`SQLite: a Drizzle database over ${name} runs a query, inside its transactions too`, { skip }, async (t) => {
+    const { db, sync } = await open(t, name);
     const ada = { id: 1, name: "ada" };
-    assert.deepEqual({ ...(await on(db).run(get, { id: 1 })) }, ada);
+    const first = on(db).run(get, { id: 1 });
+    assert.equal(first instanceof Promise, !sync);
+    assert.deepEqual({ ...(await first) }, ada);
     assert.deepEqual({ ...(await on(db.$client).run(get, { id: 1 })) }, ada);
     if (sync) {
       assert.deepEqual({ ...on(db).run(get, { id: 1 })! }, ada);
@@ -128,7 +133,6 @@ for (const name of RUN) {
         assert.throws(() => tx.transaction((sp: any) => (on(sp).run(add, { id: 5, name: "savepoint" }), sp.rollback())));
       });
     } else {
-      assert.ok((on(db).run(get, { id: 1 }) as unknown) instanceof Promise);
       await db.transaction(async (tx: any) => void (await on(tx).run(add, { id: 2, name: "committed" })));
       await assert.rejects(db.transaction(async (tx: any) => (await on(tx).run(add, { id: 3, name: "rolled back" }), tx.rollback())));
       await db.transaction(async (tx: any) => {
