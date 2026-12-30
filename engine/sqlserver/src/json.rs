@@ -749,7 +749,7 @@ mod tests {
     #[test]
     fn a_column_an_expression_passes_on_is_asked_of_the_rows_before_grouping() {
         let p = planned("select (select cast(o.placed_at as date) as day, sum(o.total) as total from orders o group by cast(o.placed_at as date) for json path) as days");
-        assert_eq!(p.probes, ["SELECT CAST(o.placed_at AS DATE) AS [v0], sum(o.total) AS [v1] FROM orders o GROUP BY CAST(o.placed_at AS DATE)", "SELECT o.placed_at AS [v0] FROM orders o"]);
+        assert_eq!(p.probes, ["SELECT CAST(o.placed_at AS DATE) AS [v0], sum(o.total) AS [v1] FROM orders o GROUP BY CAST(o.placed_at AS DATE)", "SELECT o.placed_at AS [v0], o.total AS [v1] FROM orders o"]);
         // Every row is one with no GROUP BY.
         let p = planned("select (select isnull(o.region, 'none') as region, o.total from orders o for json path) as orders");
         assert_eq!(p.probes, ["SELECT isnull(o.region, 'none') AS [v0], o.region AS [v1], o.total AS [v2] FROM orders o"]);
