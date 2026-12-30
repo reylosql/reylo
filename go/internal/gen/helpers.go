@@ -862,6 +862,14 @@ func reyloFill[S ~[]E, E any](s *S) *S {
 	return s
 }
 `},
+	"reyloFillMap": {src: `// reyloFillMap is a pointer to a map, an empty one where it points to nil, which is no null.
+func reyloFillMap[M ~map[K]V, K comparable, V any](m *M) *M {
+	if m != nil && *m == nil {
+		return &M{}
+	}
+	return m
+}
+`},
 	"reyloDayText": {imports: []string{"time"}, src: `// reyloDayText binds a date as the text of the value's own day, or nil for a nil pointer.
 func reyloDayText[T time.Time | *time.Time](v T) any {
 	switch v := any(v).(type) {

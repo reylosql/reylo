@@ -164,7 +164,7 @@ func Analyze(files []string, url string, stderr io.Writer) ([]byte, int, error) 
 		var exit *exec.ExitError
 		if errors.As(err, &exit) {
 			if exit.ExitCode() == 2 && os.Getenv("REYLO_ENGINE_PATH") == "" && !released() {
-				fmt.Fprintf(stderr, "This build of the generator is no release, and ran the engine of v%s, which may not print what it reads.\n  To run the engine of the same commit, build it with cargo build --release -p reylo-cli and name it:\n    REYLO_ENGINE_PATH=<checkout>/target/release/reylo\n", Version)
+				fmt.Fprintf(stderr, "This build of the generator is no release, and ran the engine of v%s, which may not print what it reads.\n  To build the engine of the same commit, in its checkout:\n    engine/build.sh --prepare\n    cargo build --release -p reylo-cli\n  To run it:\n    export REYLO_ENGINE_PATH=<checkout>/target/release/reylo\n", Version)
 			}
 			return out.Bytes(), exit.ExitCode(), nil
 		}

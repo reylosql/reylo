@@ -116,4 +116,9 @@ func TestCastSchemas(t *testing.T) {
 	if got, want := m.written(whole, "*string", "q.DocA"), "reyloHeld(qDocASchema3, reyloHeld(qDocASchema2, reyloGiven(qDocASchema2, reyloJSONOrNull(q.DocA))))"; got != want {
 		t.Errorf("sent as\n%s\nnot\n%s", got, want)
 	}
+	// A pointer to a nil map is an empty object, and a nil pointer NULL.
+	object := Slot{Name: "doc", Type: &Type{Kind: "json", Schema: json.RawMessage(`{"type": "object"}`)}, Nullable: true}
+	if m.casts = nil; m.written(object, "*map[string]json.RawMessage", "q.Doc") != "reyloJSONOrNull(reyloFillMap(q.Doc))" {
+		t.Errorf("sent as %s", m.written(object, "*map[string]json.RawMessage", "q.Doc"))
+	}
 }

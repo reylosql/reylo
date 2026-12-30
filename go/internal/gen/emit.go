@@ -544,6 +544,21 @@ func (m *mapper) orEmpty(goType, field string) string {
 	return name + "(" + field + ")"
 }
 
+// filled is a pointer to a goType, to an empty one where that is a list or a map and the pointer is to a nil one.
+func (m *mapper) filled(goType, field string) string {
+	name := "reyloFill"
+	switch {
+	case goType == hstore:
+		name = "reyloFillHstore"
+	case isMap(goType):
+		name = "reyloFillMap"
+	case !isSlice(goType):
+		return field
+	}
+	m.pkg.uses[name] = true
+	return name + "(" + field + ")"
+}
+
 // valid is the test that v, a value of goType, is no null, or "" for a type that can't say one.
 func valid(goType, v string) string {
 	switch {
@@ -577,6 +592,9 @@ func (m *mapper) written(s Slot, goType, field string) string {
 	}
 	if (isSlice(goType) || isMap(goType)) && !nullable && !(t.Kind == "json" && admitsNull(t.Schema)) {
 		field = m.orEmpty(goType, field)
+	}
+	if list, ok := strings.CutPrefix(goType, "*"); ok && t.Kind == "json" && !admitsNull(t.Schema) {
+		field = m.filled(list, field)
 	}
 	if m.wired(t) {
 		m.pkg.uses["reyloArg"] = true
@@ -674,13 +692,8 @@ func (m *mapper) member(s Slot, goType, field string, composite bool) string {
 	switch {
 	case !s.Nullable && (isSlice(goType) || isMap(goType)):
 		field = m.orEmpty(goType, field)
-	case strings.HasPrefix(goType, "*") && isSlice(goType[1:]):
-		fill := "reyloFill"
-		if goType[1:] == hstore {
-			fill = "reyloFillHstore"
-		}
-		m.pkg.uses[fill] = true
-		field = fill + "(" + field + ")"
+	case strings.HasPrefix(goType, "*"):
+		field = m.filled(goType[1:], field)
 	}
 	value := field
 	if m.pkg.target == pgx {

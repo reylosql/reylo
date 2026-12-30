@@ -188,8 +188,8 @@ func TestRowParameterMembers(t *testing.T) {
 		{"postgres", Codecs{Nested: true}, Slot{Type: &Type{Kind: "array", Label: "public._geo", Element: &Slot{Type: &Type{Kind: "struct", Label: "public.geo", Fields: []Slot{{Name: "lat", Type: &Type{Kind: "float"}, Nullable: true}}}, Nullable: true}}}, `pgtype.Array[Geo] {name: "x", value: reyloObjectsIn(reyloObjectOf[Geo])(r.X)}`},
 		// A nil map is an empty object, but where it's a null or leaves the member out.
 		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "json", Schema: []byte(`{"type": "object"}`)}}, `map[string]json.RawMessage {name: "x", value: reyloOrEmptyMap(r.X)}`},
-		{"mysql", Codecs{}, Slot{Type: &Type{Kind: "json", Schema: []byte(`{"type": "object"}`)}, Nullable: true}, `*map[string]json.RawMessage {name: "x", value: r.X, null: true}`},
-		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "json", Schema: []byte(`{"type": "object"}`)}, Optional: true}, `*map[string]json.RawMessage {name: "x", value: r.X, absent: r.X == nil}`},
+		{"mysql", Codecs{}, Slot{Type: &Type{Kind: "json", Schema: []byte(`{"type": "object"}`)}, Nullable: true}, `*map[string]json.RawMessage {name: "x", value: reyloFillMap(r.X), null: true}`},
+		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "json", Schema: []byte(`{"type": "object"}`)}, Optional: true}, `*map[string]json.RawMessage {name: "x", value: reyloFillMap(r.X), absent: r.X == nil}`},
 		// A type with no Go type of its own goes as its text.
 		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "range", Label: "public.floatrange"}}, `string {name: "x", value: r.X}`},
 	} {
