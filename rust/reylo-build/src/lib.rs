@@ -575,7 +575,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         let check = types.json_check(param, own.is_some());
         let this = quote!(&self.#field);
         // What a cast MySQL makes itself holds, past which it would round the value.
-        let limit = param.cast.as_ref().filter(|_| dialect == Dialect::Mysql).and_then(|_| types.limit(&param.ty));
+        let limit = param.cast.as_ref().filter(|cast| dialect == Dialect::Mysql && types::cuts(&param.ty, cast)).and_then(|_| types.limit(&param.ty));
         let (ty, encode) = match own {
             Some(own) => {
                 let written = &own.ty;

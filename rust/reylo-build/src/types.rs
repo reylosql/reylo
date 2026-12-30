@@ -20,7 +20,7 @@ use crate::{Dates, Decimals, Dialect, Features, Networks, Options};
 use proc_macro2::{Ident, Span, TokenStream as TokenStream2, TokenTree};
 use quote::{format_ident, quote};
 use reylo_engine_core::config::{RustCodecs, RustDates};
-use reylo_engine_core::types::{Kind, Slot, Type};
+use reylo_engine_core::types::{BytesType, Kind, Slot, StringType, Type};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -363,6 +363,12 @@ impl Shape {
             }
         }
     }
+}
+
+/// Whether MySQL cuts a value of `t` to what the cast `written` holds: a text or bytes only where it writes a
+/// length, since one of a `text` is a `char` of any.
+pub(crate) fn cuts(t: &Type, written: &str) -> bool {
+    !matches!(t.kind, Kind::String(_) | Kind::Bytes(_)) || written.contains('(')
 }
 
 /// Default encoding for a leaf value `v` (a reference to the field's value).
@@ -1800,21 +1806,33 @@ impl Types {
         Some(writer.to_string())
     }
 
-    /// The `reylo::__private::Limit` of a value of `t`, or of each element or bound of one: a decimal's digits,
-    /// and a time's where it keeps fewer than the microsecond's six every time is written with. SQLite holds a
-    /// value to neither.
+    /// The `reylo::__private::Limit` of a value of `t`, or of each element or bound of one: a decimal's digits, a
+    /// text's length, and a time's digits where it keeps fewer than the microsecond's six every time is written
+    /// with. SQLite holds a value to none.
     pub(crate) fn limit(&self, t: &Type) -> Option<TokenStream2> {
         self.limit_under(t, 6)
     }
 
     /// [`Types::limit`], a time's where it keeps fewer digits than `written`.
     fn limit_under(&self, t: &Type, written: u32) -> Option<TokenStream2> {
+        let t = &*self.based(t);
         let tick = match &t.kind {
             Kind::Array(a) => return self.limit_under(&a.element.ty, written),
             Kind::Range(r) | Kind::Multirange(r) => return self.limit_under(&r.subtype, written),
             Kind::Decimal(d) if self.dialect != Dialect::Sqlite => {
                 let (precision, scale) = (d.precision?, d.max_scale?);
                 return Some(quote!(::reylo::__private::Limit::Digits { precision: #precision, scale: #scale }));
+            }
+            Kind::String(_) if self.dialect == Dialect::Postgres && t.label.as_deref() == Some("char") => return Some(quote!(::reylo::__private::Limit::Char)),
+            Kind::String(_) if self.dialect == Dialect::Postgres && t.label.as_deref() == Some("name") => return Some(quote!(::reylo::__private::Limit::Length { most: 63, bytes: true })),
+            Kind::String(StringType { size: Some(size), .. }) if self.dialect != Dialect::Sqlite => {
+                let (most, bytes) = (size.exact.or(size.max)?, size.unit.is_some());
+                return Some(quote!(::reylo::__private::Limit::Length { most: #most, bytes: #bytes }));
+            }
+            // MySQL's `binary(16)` and `varbinary(16)`; Postgres's bytes of one size are addresses, each a type of its own.
+            Kind::Bytes(BytesType { size: Some(size), .. }) if self.dialect == Dialect::Mysql => {
+                let (most, exact) = (size.exact.or(size.max)?, size.exact.is_some());
+                return Some(quote!(::reylo::__private::Limit::Bytes { most: #most, exact: #exact }));
             }
             Kind::Time(t) => &t.tick,
             Kind::DateTime(t) => &t.tick,
@@ -1841,6 +1859,9 @@ impl Types {
                 let fields: Vec<_> = s.fields.iter().filter_map(|f| self.own_limit(&f.ty).map(|limit| (&f.name, limit))).map(|(name, limit)| quote!((#name, #limit))).collect();
                 (!fields.is_empty()).then(|| quote!(::reylo::__private::Limit::Fields(&[#(#fields),*])))
             }
+            // The hexadecimal digits a row's bytes are, which MySQL and SQLite read as NULL where they are none.
+            Kind::Bytes(BytesType { size: None, .. }) if self.dialect != Dialect::Postgres => Some(quote!(::reylo::__private::Limit::Bytes { most: ::core::primitive::u64::MAX, exact: false })),
+            Kind::Opaque if self.dialect == Dialect::Postgres && self.based(t).label.as_deref() == Some("money") => Some(quote!(::reylo::__private::Limit::Money)),
             _ => self.limit_under(t, 9),
         }
     }
