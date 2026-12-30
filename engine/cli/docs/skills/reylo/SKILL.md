@@ -80,7 +80,6 @@ On an error the database raised, `.run()` throws the driver's own error and `.tr
 
 ## Writing a query
 
-- In Rust `::row` and `::rows` inputs, Postgres `json[]` and `jsonb[]` fields (including inside composites) reject array-valued elements at serialization because Postgres would read another SQL array dimension. Wrap each array in a JSON object or use one `jsonb` column instead.
 - In Rust, `reylo::sqlx::query!` and `#[reylo::sqlx::sql]` are the query macros. `reylo::query!` and `#[reylo::sql]` are short names for the same two, and the only names in `0.13.0`.
 - In Rust, write one-shot sqlx queries inline with `reylo::sqlx::query!("select name from users where id = :id").run(&pool).await?`. Bind the local `id` or pass `id = expr`. Positional arguments use `$1` on Postgres, `?` on MySQL and SQLite, or `?1` on SQLite. Use a SQL literal, never interpolation, and don't mix named and positional parameters or skip numbers.
 - For a reusable query, named row type or custom types, attach `#[reylo::sqlx::sql("…")]` to a module (named parameters only). Both macros share the same compile-time analysis, `reylo/.cache/` offline cache and result shapes: `Row`, `Option<Row>`, `Vec<Row>` or a `u64` affected count. Multi-row queries also support `.stream(&pool)` ([Rust docs](https://reylo.dev/docs/rust)).
