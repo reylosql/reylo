@@ -59,3 +59,16 @@ func TestUTCTimes(t *testing.T) {
 		}
 	}
 }
+
+// TestVariantOfIntegers keeps the types of a Variant of integers apart, where a MySQL column of two is one that holds both.
+func TestVariantOfIntegers(t *testing.T) {
+	line := `{"file":"v.sql","descriptor":{"dialect":{"name":"clickhouse"},"sql":"select v from t","kind":"select","params":[],"result":{"kind":"table","cardinality":"many","columns":[{"name":"v","type":{"kind":"union","members":[{"kind":"integer","bits":8,"label":"Int8"},{"kind":"integer","bits":64,"label":"Int64"}]},"nullable":true}]}}}`
+	descs, err := parse([]byte(line), []string{"v.sql"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	out, err := Generate(chLib, Codecs{}, "db", []string{"v.sql"}, []Descriptor{descs["v.sql"]})
+	if got := string(out["v.sql.go"]); err != nil || !strings.Contains(got, "Int8  *int8 ") || !strings.Contains(got, "Int64 *int64 ") {
+		t.Errorf("%v\n%s", err, got)
+	}
+}

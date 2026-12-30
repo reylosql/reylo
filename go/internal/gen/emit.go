@@ -57,7 +57,10 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 		slots = q.desc.Result.Columns
 	}
 	for _, s := range slices.Concat(slots, q.desc.Params) {
-		if s.Type.widen(); p.codecs.Nested && p.target == pgx {
+		if p.dialect == "mysql" {
+			s.Type.widen()
+		}
+		if p.codecs.Nested && p.target == pgx {
 			s.Type.flatten()
 		}
 	}

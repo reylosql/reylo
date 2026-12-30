@@ -350,11 +350,11 @@ func reyloCHString(v string, top bool) (string, error) {
 	return "'" + strings.ReplaceAll(v, "'", "\\'") + "'", nil
 }
 `},
-	"reyloCHFixed": {imports: []string{"fmt"}, needs: []string{"reyloCHString"}, src: `// reyloCHFixed writes a FixedString of n bytes. ClickHouse adds zero bytes to a shorter one, which is then another.
+	"reyloCHFixed": {needs: []string{"reyloCHString", "reyloHolds"}, src: `// reyloCHFixed writes a FixedString of n bytes. ClickHouse adds zero bytes to a shorter one, which is then another.
 func reyloCHFixed(n int) func(string, bool) (string, error) {
 	return func(v string, top bool) (string, error) {
-		if len(v) != n {
-			return "", fmt.Errorf("it has %d bytes, and its type takes exactly %d", len(v), n)
+		if err := reyloHolds(n, true, "bytes", v); err != nil {
+			return "", err
 		}
 		return reyloCHString(v, top)
 	}

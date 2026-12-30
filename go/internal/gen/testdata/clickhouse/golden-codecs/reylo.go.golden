@@ -18,6 +18,8 @@ import (
 	"strings"
 	"time"
 	"unicode"
+	"unicode/utf16"
+	"unicode/utf8"
 
 	"cloud.google.com/go/civil"
 	"github.com/ClickHouse/clickhouse-go/v2"
@@ -296,8 +298,8 @@ func reyloCHField[T any](name string, v T, write func(T, bool) (string, error)) 
 // reyloCHFixed writes a FixedString of n bytes. ClickHouse adds zero bytes to a shorter one, which is then another.
 func reyloCHFixed(n int) func(string, bool) (string, error) {
 	return func(v string, top bool) (string, error) {
-		if len(v) != n {
-			return "", fmt.Errorf("it has %d bytes, and its type takes exactly %d", len(v), n)
+		if err := reyloHolds(n, true, "bytes", v); err != nil {
+			return "", err
 		}
 		return reyloCHString(v, top)
 	}
@@ -804,6 +806,31 @@ func reyloCHInto[T, V any](at func(*T) **V, read func(any) (V, error)) func(*T, 
 		*at(to) = &v
 		return err
 	}
+}
+
+// reyloHolds is why a type of n characters, bytes or UTF-16 units, or of exactly n, doesn't hold a value whole. A
+// database cuts spaces past them, and in a cast anything, and reports nothing.
+func reyloHolds(n int, exactly bool, unit, v string) error {
+	count, only := len(v), "at most"
+	switch unit {
+	case "characters":
+		count = utf8.RuneCountInString(v)
+	case "UTF-16 units":
+		count = 0
+		for _, r := range v {
+			count += utf16.RuneLen(r)
+		}
+	}
+	if exactly {
+		only = "exactly"
+	}
+	if count == 1 {
+		unit = strings.TrimSuffix(unit, "s")
+	}
+	if count > n || exactly && count < n {
+		return fmt.Errorf("it has %d %s, and its type takes %s %d", count, unit, only, n)
+	}
+	return nil
 }
 
 // reyloKeeps is why a decimal type with up to whole digits before the point and scale after it doesn't keep a number.
