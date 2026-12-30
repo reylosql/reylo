@@ -1777,7 +1777,10 @@ fn leaf_contradiction(ty: &Type, json: &Value, path: &str, writer: Writer) -> Op
             inside(field.or(object.extra.as_deref().map(|extra| &extra.ty))?, v, format!(".{key}"))
         }),
         (Kind::Map(map), Value::Object(fields)) => fields.iter().find_map(|(key, v)| inside(&map.value.ty, v, format!(".{key}"))),
-        (Kind::Tuple(tuple), Value::Array(items)) => tuple.elements.iter().zip(items).enumerate().find_map(|(i, (slot, v))| inside(&slot.ty, v, format!("[{i}]"))),
+        (Kind::Tuple(tuple), Value::Array(items)) => {
+            let places = tuple.elements.iter().chain(&tuple.optional_elements).map(Some).chain(std::iter::repeat(tuple.rest.as_deref()));
+            items.iter().zip(places).enumerate().find_map(|(i, (v, slot))| inside(&slot?.ty, v, format!("[{i}]")))
+        }
         (Kind::Array(array), Value::Array(items)) => array
             .size
             .as_ref()
@@ -1785,14 +1788,14 @@ fn leaf_contradiction(ty: &Type, json: &Value, path: &str, writer: Writer) -> Op
             .or_else(|| items.iter().enumerate().find_map(|(i, v)| inside(&array.element.ty, v, format!("[{i}]")))),
         // Postgres writes a type of no form the format has as its text, and a client reads it as its column's.
         (Kind::Opaque, _) if writer.dialect == Dialect::Postgres && !json.is_null() && !json.is_string() => Some(at(format!("holds {json}, typed {} as its text is", ty.short()))),
-        (_, Value::String(text)) => scalar_contradiction(ty.base(), text).map(at),
-        (_, Value::Number(number)) => scalar_contradiction(ty.base(), &number.to_string()).map(at),
+        (_, Value::String(text)) => scalar_contradiction(ty.base(), text, writer.dialect).map(at),
+        (_, Value::Number(number)) => scalar_contradiction(ty.base(), &number.to_string(), writer.dialect).map(at),
         _ => None,
     }
 }
 
 /// Why a scalar's text inside a document breaks its type's facts, if it does ([`leaf_contradiction`]).
-fn scalar_contradiction(ty: &Type, text: &str) -> Option<String> {
+fn scalar_contradiction(ty: &Type, text: &str, dialect: Dialect) -> Option<String> {
     let finer = |tick: &Option<String>| {
         let (tick, allowed) = (tick.as_deref()?, tick_digits(tick.as_deref()?)?);
         // MySQL writes six digits whatever the type's own are, those past them zeros.
@@ -1800,9 +1803,23 @@ fn scalar_contradiction(ty: &Type, text: &str) -> Option<String> {
         (digits.trim_end_matches('0').len() > allowed).then(|| format!("ticking by {tick} holds {text}"))
     };
     fact_contradiction(ty, text).or_else(|| match &ty.kind {
-        Kind::String(StringType { size: Some(size), ill_formed: false, .. }) if size.unit.is_none() => {
+        Kind::String(StringType { size: Some(size), .. }) => {
             let size = if ty.label.as_deref() == Some("bpchar") { size.clone() } else { Size { exact: None, ..size.clone() } };
-            length_contradiction(&size, text.chars().count() as u64, "code points")
+            let (n, unit) = crate::mysql::text_length(&size, text);
+            length_contradiction(&size, n, unit)
+        }
+        // Base64, after its protocol type on MySQL, which writes an argument that isn't binary as its own text.
+        Kind::Bytes(BytesType { size: Some(size), .. }) if dialect == Dialect::Sqlserver || text.starts_with("base64:type") => {
+            let digits = text.rsplit(':').next()?.bytes().filter(|b| !b.is_ascii_whitespace() && *b != b'=').count() as u64;
+            length_contradiction(size, digits * 3 / 4, "bytes")
+        }
+        Kind::Duration(duration) if dialect == Dialect::Postgres => interval_contradiction(duration, text),
+        Kind::Duration(duration) => finer(&duration.tick),
+        Kind::ZonedDateTime(zoned) => finer(&zoned.tick),
+        // A whole number no double of the type's width prints is another type's, which a client would round.
+        Kind::Float(float) if text.bytes().all(|b| b.is_ascii_digit() || b == b'-') => {
+            let printed = if float.mantissa_bits < 52 { text.parse::<f32>().ok()?.to_string() } else { text.parse::<f64>().ok()?.to_string() };
+            (printed != text).then(|| format!("a double holds {text} as {printed}"))
         }
         // A JSON number is read here as a double, which keeps 15 of a decimal's digits.
         Kind::Decimal(decimal) if text.chars().filter(char::is_ascii_digit).count() <= 15 => decimal_contradiction(decimal, text),
@@ -2836,8 +2853,10 @@ mod tests {
         assert!(built_contradiction(&ty, &text("not json")).is_some_and(|why| why.contains("which is no JSON")));
         assert_eq!(built_contradiction(&ty, &Integer(1)).as_deref(), Some("typed as built JSON holds Integer(1), which is no text"));
         // A JSON value inside the document may be JSON's null only where it is nullable.
-        let leaf = |nullable: bool| written(json!({"kind": "struct", "fields": [{"name": "k", "type": {"kind": "json"}, "nullable": nullable}]}));
+        let checked = json!({"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "string"});
+        let leaf = |nullable: bool| written(json!({"kind": "struct", "fields": [{"name": "k", "type": {"kind": "json", "schema": checked}, "nullable": nullable}]}));
         assert_eq!(built_contradiction(&leaf(true), &text(r#"{"k":null}"#)), None);
+        assert_eq!(built_contradiction(&leaf(false), &text(r#"{"k":null}"#)).as_deref(), Some("has a null at .k, typed non-null"));
     }
 
     #[test]

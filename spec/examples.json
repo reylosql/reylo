@@ -228,6 +228,169 @@
       }
     }
   },
+  "json_document": {
+    "database": "postgres",
+    "setup": "create table payments (id int primary key, last4 text, iban text not null, amount numeric(10,2) not null)",
+    "statement": "select json_build_object('pair', json_build_array(id, amount), 'tags', json_build_array(), 'amounts', (select json_object_agg(p.id, p.amount) from payments p), 'method', case when last4 is null then json_build_object('kind', 'bank', 'iban', iban) else json_build_object('kind', 'card', 'last4', last4) end) as doc from payments",
+    "descriptor": {
+      "result": {
+        "kind": "table",
+        "cardinality": "many",
+        "columns": [
+          {
+            "name": "doc",
+            "type": {
+              "kind": "json_encoded",
+              "label": "json",
+              "value": {
+                "type": {
+                  "kind": "struct",
+                  "fields": [
+                    {
+                      "name": "pair",
+                      "type": {
+                        "kind": "tuple",
+                        "elements": [
+                          {
+                            "type": {
+                              "kind": "integer",
+                              "bits": 32,
+                              "label": "int4"
+                            }
+                          },
+                          {
+                            "type": {
+                              "kind": "decimal",
+                              "precision": 10,
+                              "min_scale": 2,
+                              "max_scale": 2,
+                              "nan": true,
+                              "label": "numeric"
+                            }
+                          }
+                        ]
+                      }
+                    },
+                    {
+                      "name": "tags",
+                      "type": {
+                        "kind": "array",
+                        "element": {
+                          "type": {
+                            "kind": "never"
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "name": "amounts",
+                      "nullable": true,
+                      "type": {
+                        "kind": "map",
+                        "key": {
+                          "type": {
+                            "kind": "string"
+                          }
+                        },
+                        "value": {
+                          "type": {
+                            "kind": "decimal",
+                            "precision": 10,
+                            "min_scale": 2,
+                            "max_scale": 2,
+                            "nan": true,
+                            "label": "numeric"
+                          }
+                        }
+                      }
+                    },
+                    {
+                      "name": "method",
+                      "type": {
+                        "kind": "union",
+                        "members": [
+                          {
+                            "kind": "struct",
+                            "fields": [
+                              {
+                                "name": "kind",
+                                "type": {
+                                  "kind": "literal",
+                                  "type": {
+                                    "kind": "string",
+                                    "code_points": [
+                                      [
+                                        1,
+                                        1114111
+                                      ]
+                                    ],
+                                    "label": "text"
+                                  },
+                                  "value": "bank"
+                                }
+                              },
+                              {
+                                "name": "iban",
+                                "type": {
+                                  "kind": "string",
+                                  "code_points": [
+                                    [
+                                      1,
+                                      1114111
+                                    ]
+                                  ],
+                                  "label": "text"
+                                }
+                              }
+                            ]
+                          },
+                          {
+                            "kind": "struct",
+                            "fields": [
+                              {
+                                "name": "kind",
+                                "type": {
+                                  "kind": "literal",
+                                  "type": {
+                                    "kind": "string",
+                                    "code_points": [
+                                      [
+                                        1,
+                                        1114111
+                                      ]
+                                    ],
+                                    "label": "text"
+                                  },
+                                  "value": "card"
+                                }
+                              },
+                              {
+                                "name": "last4",
+                                "type": {
+                                  "kind": "string",
+                                  "code_points": [
+                                    [
+                                      1,
+                                      1114111
+                                    ]
+                                  ],
+                                  "label": "text"
+                                }
+                              }
+                            ]
+                          }
+                        ]
+                      }
+                    }
+                  ]
+                }
+              }
+            }
+          }
+        ]
+      }
+    }
+  },
   "literal_columns": {
     "database": "postgres",
     "setup": "create table users (id int8 primary key, banned boolean not null)",

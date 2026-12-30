@@ -1714,7 +1714,7 @@ fn day_of(text: &str) -> Option<(i64, u8, u8)> {
 }
 
 /// A text's length in the unit its size counts, and that unit's name.
-fn text_length(size: &Size, text: &str) -> (u64, &'static str) {
+pub(crate) fn text_length(size: &Size, text: &str) -> (u64, &'static str) {
     match size.unit {
         Some(SizeUnit::Byte) => (text.len() as u64, "bytes"),
         Some(SizeUnit::CodeUnit) => (text.encode_utf16().count() as u64, "UTF-16 units"),
