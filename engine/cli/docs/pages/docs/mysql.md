@@ -405,23 +405,24 @@ What changes inside JSON:
 
 **Values inside a document**
 
-Numbers and dates can differ from a plain column:
+A `BIGINT`, a `DECIMAL`, a date, and a time have the type a column does, with your [codecs](https://reylo.dev/docs/configuration#jscodecs) applied. Other values can differ:
 
-- **`DECIMAL`.** Keeps its exact digits as a string, or uses your [`decimal` codec](https://reylo.dev/docs/configuration#jscodecs). A number that shares a key with one, as in two branches of a `CASE`, is its digits too: `5` is `"5"`.
+- **Numbers that share a key.** In two branches of a `CASE`, a number beside a `DECIMAL` is its digits too: `5` is `"5"`. Beside a `BIGINT`, an integer is a `bigint` too: `5n`.
 - **`DECIMAL` beside untyped JSON.** If it shares a key with untyped JSON, it's a number. The same goes under a `decimal` codec, beside another object's plain text. Where a number wouldn't keep its digits, Reylo throws an error naming the column. Cast it to text.
-- **`BIGINT` past 2^53.** Throws an error naming its column, since `JSON.parse` rounds it. So does an integer in a column a JSON Schema `CHECK` holds. Read its digits with `payload ->> '$.big'`.
+- **Integers a JSON Schema `CHECK` holds.** One past 2^53 throws an error naming its column, since `JSON.parse` rounds it. Give it `"format": "int64"` for a `bigint`, or read its digits with `payload ->> '$.big'`.
 - **Integers beside a `DOUBLE`.** Where a `BIGINT` shares a place with a `DOUBLE`, as in two members of a `oneOf`, magnitudes of 2^53–2^63 throw. For a `BIGINT UNSIGNED` or a schema's integer, it's 2^53–2^64. Cast to text.
 - **Long numbers.** A number with more digits than JavaScript keeps is rounded in untyped JSON, and where a JSON Schema says `"number"`. Cast it to text.
-- **Dates and booleans.** A `DATETIME` is MySQL's text. A boolean may be `true` or `1`.
+- **Dates and times.** With no codec, each is MySQL's own text. One that shares a key with other text is a string, even with a codec.
+- **Booleans.** One may be `true` or `1n`.
 
 What each returns:
 
 - `json_object('n', CAST(1.50 AS DECIMAL(10,2)))` → `{ n: "1.50" }`
-- `json_object('n', CAST(9007199254740993 AS SIGNED))` → `throws TypeError`
+- `json_object('n', CAST(9007199254740993 AS SIGNED))` → `{ n: 9007199254740993n }`
 - `CAST('{"n": 9007199254740993}' AS JSON)` → `{ n: 9007199254740992 }`
 - `json_object('at', CAST('2026-10-20 10:00:00' AS DATETIME))` → `{ at: "2026-10-20 10:00:00.000000" }`
 - `json_object('b', 1 = 1)` → `{ b: true }`
-- `json_object('b', max(1 = 1))` → `{ b: 1 }`
+- `json_object('b', max(1 = 1))` → `{ b: 1n }`
 
 MySQL also changes large `TIME` values, `AVG()` of exact numbers, and spatial SRIDs inside JSON:
 
@@ -533,7 +534,7 @@ where user_id = :user_id
 // Params
 { user_id: Id<number, "users.id"> }
 // Returns
-{ ids: number[] }
+{ ids: bigint[] }
 ```
 
 **Through a `case`, `if`, or `coalesce`**
@@ -581,9 +582,9 @@ void
 {
   report: {
     kind: "daily";
-    version: 2;
+    version: 2n;
     final: true;
-    orders: number;
+    orders: bigint;
   };
 }
 ```
@@ -742,6 +743,8 @@ select id from orders where placed_at > :since
 ```
 
 A `BINARY`, `VARBINARY`, or `BLOB` parameter takes only a `Uint8Array`. It rejects base64 or hex text, which MySQL would store as the text's own bytes. Decode the text into a `Uint8Array` first.
+
+In an upsert with `::rows(…)`, a binary column already holds the bytes. Write `on duplicate key update data = p.data`, without `unhex()`.
 
 - A JSON parameter is sent as JSON, so a string is stored as a JSON string. A `'{"a":1}'` becomes `"{\"a\":1}"`.
 - MySQL reads JSON as a document only when it's written to a column, passed to a JSON function, or cast. Anywhere else, as in `json_set(doc, '$.name', :name)`, it would store the text as a string. There, the query is a type error until you cast the parameter: `:name::json`.
