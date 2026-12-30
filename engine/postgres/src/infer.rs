@@ -5987,34 +5987,58 @@ fn test_nulls_with(node: &Node) -> Vec<Strict> {
     found.into_iter().map(|claim| claim.calling(Kind::Cast, "bool", vec![node.clone()])).collect()
 }
 
+/// The columns a stored expression answers NULL for, where the server says every function it runs is
+/// strict: the column itself, and through any operator, function or cast, every column an operand
+/// answers NULL for, and through a CASE, every column each of its results answers NULL for.
+pub(crate) fn nulls_with(node: &Node) -> Vec<Vec<String>> {
+    answering_with(node, true).into_iter().filter(|s| s.expr.is_none()).map(|s| s.column).collect()
+}
+
 /// The columns an expression answers NULL for: the column itself, and through a built-in strict
 /// operator ([`POSTGRES_STRICT_OPERATORS`]), a strict function ([`POSTGRES_STRICT`]) or a cast to
 /// a built-in type, every column an operand answers NULL for, and through a CASE, every column
-/// each of its results answers NULL for.
-pub(crate) fn nulls_with(node: &Node, trust: &Trust) -> Vec<Strict> {
-    // pg_get_expr prints a generated column's NULL with its resolved type.
-    answering_with(node, &|arm| null_through_casts(arm, trust)).into_iter().filter(|s| s.expr.is_none()).collect()
-}
-
-/// The columns an expression answers NULL for, as [`nulls_with`] reads them, and the expressions
-/// on the way to them, itself among them: each is NULL wherever the expression is not.
+/// each of its results answers NULL for. And the expressions on the way to them, itself among
+/// them: each is NULL wherever the expression is not.
 pub(crate) fn answering(node: &Node) -> Vec<Strict> {
-    // In a query, even a typed NULL can become a value on conversion to the CASE's common type.
-    answering_with(node, &is_null_constant)
+    answering_with(node, false)
 }
 
-fn answering_with(node: &Node, null_arm: &dyn Fn(&Node) -> bool) -> Vec<Strict> {
+/// [`answering`], or with `strict`, where every operator, function and cast of the expression is
+/// strict for certain, so that no claim rests on which one a name reaches ([`nulls_with`]).
+fn answering_with(node: &Node, strict: bool) -> Vec<Strict> {
     let mut out: Vec<Strict> = match node.node.as_ref() {
         Some(NodeEnum::ColumnRef(_) | NodeEnum::AConst(_) | NodeEnum::ParamRef(_)) | None => Vec::new(),
         Some(_) => vec![Strict { column: Vec::new(), expr: Some(node.clone()), calls: Vec::new() }],
     };
-    out.extend(reaching(node, null_arm));
+    out.extend(reaching(node, strict));
     out
 }
 
+/// What an expression casts, or the expression itself where it is no cast.
+fn under_casts(node: &Node) -> &Node {
+    match node.node.as_ref() {
+        Some(NodeEnum::TypeCast(cast)) => cast.arg.as_deref().map_or(node, under_casts),
+        _ => node,
+    }
+}
+
 /// What [`answering`] reads beneath an expression.
-fn reaching(node: &Node, null_arm: &dyn Fn(&Node) -> bool) -> Vec<Strict> {
-    let answering = |arg: &Node| answering_with(arg, null_arm);
+fn reaching(node: &Node, strict: bool) -> Vec<Strict> {
+    let answering = |arg: &Node| answering_with(arg, strict);
+    if strict {
+        // Each argument as the call takes it: a variadic call's, which the server prints as one
+        // `ARRAY[…]`, is an array no NULL in it makes NULL, and the walk ends at it.
+        let given: Vec<&Node> = match node.node.as_ref() {
+            Some(NodeEnum::AExpr(e)) if e.kind == protobuf::AExprKind::AexprOp as i32 => e.lexpr.iter().chain(&e.rexpr).map(|o| &**o).collect(),
+            Some(NodeEnum::FuncCall(f)) => f.args.iter().collect(),
+            Some(NodeEnum::NamedArgExpr(n)) => n.arg.as_deref().into_iter().collect(),
+            Some(NodeEnum::TypeCast(t)) => t.arg.as_deref().into_iter().collect(),
+            _ => Vec::new(),
+        };
+        if !given.is_empty() {
+            return given.into_iter().flat_map(answering).collect();
+        }
+    }
     match node.node.as_ref() {
         Some(NodeEnum::ColumnRef(c)) => {
             let fields: Option<Vec<String>> = c.fields.iter().map(|f| match f.node.as_ref() {
@@ -6045,7 +6069,9 @@ fn reaching(node: &Node, null_arm: &dyn Fn(&Node) -> bool) -> Vec<Strict> {
                 }
             }
             results.extend(c.defresult.as_deref());
-            let each: Vec<Vec<Strict>> = results.into_iter().filter(|r| !null_arm(r)).map(answering).collect();
+            // In a query, even a typed NULL can become a value on conversion to the CASE's common type.
+            let null_result = |r: &Node| is_null_constant(if strict { under_casts(r) } else { r });
+            let each: Vec<Vec<Strict>> = results.into_iter().filter(|r| !null_result(r)).map(answering).collect();
             let Some((first, rest)) = each.split_first() else { return Vec::new() };
             first
                 .iter()
