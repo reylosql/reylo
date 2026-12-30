@@ -160,7 +160,7 @@ impl Types {
         let outer = (self.serialize, self.compares);
         (self.serialize, self.compares) = (true, true);
         let mut variants: Vec<Ident> = Vec::new();
-        let mut types = Vec::new();
+        let (mut types, mut labels) = (Vec::new(), Vec::new());
         for member in &u.members {
             let base = match (member.label.as_deref(), &member.kind) {
                 (Some(label), _) => label.to_string(),
@@ -170,6 +170,7 @@ impl Types {
             let name = (1..).map(|n| if n == 1 { base.clone() } else { format!("{base}{n}") }).find(|name| !variants.iter().any(|v| v == name)).expect("a number no variant has");
             types.push(self.clickhouse_slot(member, false, &place.inside(&names::type_name(&name)), at)?);
             variants.push(format_ident!("{name}"));
+            labels.push(base);
         }
         let ident = self.name_at(place, "Variant");
         let derives = self.derives();
@@ -182,7 +183,7 @@ impl Types {
             pub enum #ident { #(#variants(#types),)* }
             impl #ident {
                 #[doc(hidden)]
-                const __REYLO_MEMBERS: &'static [fn(&#ch::Ty) -> bool] = &[#(<#types as #ch::ChRead>::takes),*];
+                const __REYLO_MEMBERS: &'static [#ch::Field] = &[#((#labels, <#types as #ch::ChRead>::takes)),*];
             }
             impl #ch::ChRead for #ident {
                 fn takes(ty: &#ch::Ty) -> bool {

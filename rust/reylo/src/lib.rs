@@ -581,10 +581,11 @@ pub mod __private {
     #[cfg(test)]
     mod tests {
         use super::{casts_into, label_hash, same_text};
-        use crate::find;
 
+        #[cfg(any(feature = "_sqlx", feature = "tokio_postgres_0_7", feature = "tiberius_0_13"))]
         #[test]
         fn a_column_is_found_by_its_name_wherever_the_row_has_it() {
+            use crate::find;
             let columns = ["id", "given", "family"];
             let at = |row: &[&str]| find(row.iter().copied(), columns.into_iter());
             assert_eq!(at(&["id", "given", "family"]), Ok(None));

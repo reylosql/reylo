@@ -325,6 +325,38 @@ impl Ty {
         let mut parser = Parser { text };
         parser.ty().filter(|_| parser.text.trim().is_empty())
     }
+
+    /// Its name, without what is in its parentheses.
+    fn label(&self) -> &'static str {
+        match self {
+            Ty::Bool => "Bool",
+            Ty::Int { bits: 8, signed } => if *signed { "Int8" } else { "UInt8" },
+            Ty::Int { bits: 16, signed } => if *signed { "Int16" } else { "UInt16" },
+            Ty::Int { bits: 32, signed } => if *signed { "Int32" } else { "UInt32" },
+            Ty::Int { bits: 64, signed } => if *signed { "Int64" } else { "UInt64" },
+            Ty::Int { bits: 128, signed } => if *signed { "Int128" } else { "UInt128" },
+            Ty::Int { signed, .. } => if *signed { "Int256" } else { "UInt256" },
+            Ty::Float(16) => "BFloat16",
+            Ty::Float(32) => "Float32",
+            Ty::Float(_) => "Float64",
+            Ty::Decimal { .. } => "Decimal",
+            Ty::String => "String",
+            Ty::Fixed(_) => "FixedString",
+            Ty::Uuid => "UUID",
+            Ty::Ipv4 => "IPv4",
+            Ty::Ipv6 => "IPv6",
+            Ty::Date { wide } => if *wide { "Date32" } else { "Date" },
+            Ty::Instant { digits, .. } => if digits.is_some() { "DateTime64" } else { "DateTime" },
+            Ty::Enum { wide, .. } => if *wide { "Enum16" } else { "Enum8" },
+            Ty::Nullable(_) => "Nullable",
+            Ty::Array(_) => "Array",
+            Ty::Tuple(_) | Ty::Entry(_) => "Tuple",
+            Ty::Map(_) => "Map",
+            Ty::Variant(_) => "Variant",
+            Ty::Nothing => "Nothing",
+            Ty::Other => "",
+        }
+    }
 }
 
 // --- Rows ---------------------------------------------------------------------------------------------------
@@ -1035,33 +1067,51 @@ pub fn write(ty: &Ty, fields: &[(&str, &dyn ChWrite)], out: &mut Text) -> Checke
     })
 }
 
-/// Which of an enum's variants a value of a Variant is, by the types each is read from, with the value's type.
+/// Which of an enum's variants a value of a Variant is, with the value's type. `members` are the variants, each by
+/// the name of its type and which types it is read from.
 #[doc(hidden)]
-pub fn variant<'t>(ty: &'t Ty, input: &mut Input<'_>, members: &[fn(&Ty) -> bool]) -> Read<(usize, &'t Ty)> {
-    let Ty::Variant(of) = ty else { return only(ty, members).map_or_else(|| mistaken(ty), |at| Ok((at, ty))) };
+pub fn variant<'t>(ty: &'t Ty, input: &mut Input<'_>, members: &[Field]) -> Read<(usize, &'t Ty)> {
+    let Ty::Variant(of) = ty else { return alone(ty, members).map_or_else(|| mistaken(ty), |at| Ok((at, ty))) };
     let which = usize::from(input.byte()?);
-    of.get(which).map_or_else(|| wrong(OTHER_MEMBER), |ty| Ok((which, ty)))
+    let member = if which < of.len() { member(of, which, members) } else { None };
+    member.map_or_else(|| Err(other_member()), |at| Ok((at, &of[which])))
+}
+
+/// The variant read from one of a Variant's types, whose order is the server's own: the one named after it, and of
+/// several of one name, as two Decimals, the next that takes it.
+fn member(of: &[Ty], which: usize, members: &[Field]) -> Option<usize> {
+    let label = of[which].label();
+    let named = |ty: &Ty| members.iter().enumerate().filter(move |(_, (name, takes))| *name == label && takes(ty)).map(|(at, _)| at).collect::<Vec<_>>();
+    let own = named(&of[which]);
+    match own[..] {
+        [] => alone(&of[which], members),
+        [one] => Some(one),
+        _ => {
+            let before = of[..which].iter().filter(|ty| ty.label() == label && named(ty) == own).count();
+            own.get(before).copied()
+        }
+    }
 }
 
 /// The one of `members` that is read from `ty`.
-fn only(ty: &Ty, members: &[fn(&Ty) -> bool]) -> Option<usize> {
-    let mut found = members.iter().enumerate().filter(|(_, takes)| takes(ty)).map(|(at, _)| at);
+fn alone(ty: &Ty, members: &[Field]) -> Option<usize> {
+    let mut found = members.iter().enumerate().filter(|(_, (_, takes))| takes(ty)).map(|(at, _)| at);
     found.next().filter(|_| found.next().is_none())
 }
 
-/// Whether a Variant, or one of its types alone, is read into an enum of `members`, which are in the Variant's
-/// own order.
+/// Whether a Variant, or one of its types alone, is read into an enum of `members`.
 #[doc(hidden)]
-pub fn takes_variant(ty: &Ty, members: &[fn(&Ty) -> bool]) -> bool {
+pub fn takes_variant(ty: &Ty, members: &[Field]) -> bool {
     match ty {
-        Ty::Variant(of) => of.len() == members.len() && of.iter().zip(members).all(|(ty, takes)| takes(ty)),
-        ty => only(ty, members).is_some(),
+        Ty::Variant(of) => of.len() == members.len() && (0..of.len()).all(|which| member(of, which, members).is_some()),
+        ty => alone(ty, members).is_some(),
     }
 }
 
 // --- Dates and times ----------------------------------------------------------------------------------------
 
 /// The seconds from 1970, and the nanoseconds past them, of an instant.
+#[cfg(any(feature = "chrono", feature = "_time"))]
 fn instant(ty: &Ty, input: &mut Input<'_>) -> Read<(i64, u32)> {
     let Ty::Instant { digits, .. } = *ty else { return mistaken(ty) };
     let Some(digits) = digits else { return Ok((u32::from_le_bytes(input.bytes()?).into(), 0)) };
@@ -1070,6 +1120,7 @@ fn instant(ty: &Ty, input: &mut Input<'_>) -> Read<(i64, u32)> {
 }
 
 /// The days from 1970 of a date.
+#[cfg(any(feature = "chrono", feature = "_time"))]
 fn days(ty: &Ty, input: &mut Input<'_>) -> Read<i32> {
     match ty {
         Ty::Date { wide: true } => input.bytes().map(i32::from_le_bytes),
@@ -1080,10 +1131,13 @@ fn days(ty: &Ty, input: &mut Input<'_>) -> Read<i32> {
 
 /// The range of dates and times that every server since 25.11 reads as they are written. A later one holds more
 /// in a `Date32` and a `DateTime64`, and an earlier one would read those as others.
+#[cfg(any(feature = "chrono", feature = "_time"))]
 const EVERY_SERVERS: &str = "from 1900 to 2299, which every ClickHouse since 25.11 reads as written";
+#[cfg(any(feature = "chrono", feature = "_time"))]
 const YEARS: std::ops::RangeInclusive<i64> = -25_567..=120_529;
 
 /// Writes the date `days` from 1970.
+#[cfg(any(feature = "chrono", feature = "_time"))]
 fn write_date(days: i64, text: impl fmt::Display, ty: &Ty, out: &mut Text) -> Checked {
     match ty {
         Ty::Date { wide: false } if !(0..=65_535).contains(&days) => Err(format!("{text} is no Date, which holds 1970-01-01 to 2149-06-06").into()),
@@ -1094,6 +1148,7 @@ fn write_date(days: i64, text: impl fmt::Display, ty: &Ty, out: &mut Text) -> Ch
 }
 
 /// Writes an instant as its seconds from 1970, which no time zone changes, cut to the digits its type keeps.
+#[cfg(any(feature = "chrono", feature = "_time"))]
 fn write_instant((seconds, nanos): (i64, u32), text: impl fmt::Display, ty: &Ty, out: &mut Text) -> Checked {
     let Ty::Instant { digits, utc } = *ty else { return Err(format!("an instant is no value of its type ({ty:?})").into()) };
     // Ten digits, since ClickHouse may read fewer as a date.
@@ -1475,6 +1530,29 @@ mod tests {
     }
 
     #[test]
+    fn a_variants_value_is_of_the_variant_its_type_names() {
+        let members: &[Field] = &[("UInt64", u64::takes), ("UInt8", u8::takes), ("Array", Vec::<u64>::takes), ("Array", Vec::<String>::takes), ("DateTime", takes_time), ("DateTime64", takes_time)];
+        fn takes_time(ty: &Ty) -> bool {
+            matches!(ty, Ty::Instant { .. })
+        }
+        // In the order the server lists them, which is their names'.
+        let ty = Ty::parse("Variant(Array(String), Array(UInt64), DateTime, DateTime64(3), UInt64, UInt8)").unwrap();
+        assert!(takes_variant(&ty, members));
+        let of = |which: u8| variant(&ty, &mut Input(&[which]), members).unwrap().0;
+        assert_eq!([0, 1, 2, 3, 4, 5].map(of), [3, 2, 4, 5, 0, 1]);
+        assert!(variant(&ty, &mut Input(&[6]), members).is_err());
+        // One type of it alone, as a branch that is folded away leaves.
+        assert!(takes_variant(&Ty::parse("Array(String)").unwrap(), members) && !takes_variant(&Ty::String, members));
+        // Two of one name each have a variant of their own.
+        let two: &[Field] = &[("Date", takes_date), ("Date", takes_date)];
+        fn takes_date(ty: &Ty) -> bool {
+            matches!(ty, Ty::Date { .. })
+        }
+        let dates = [Ty::Date { wide: false }, Ty::Date { wide: false }];
+        assert_eq!((member(&dates, 0, two), member(&dates, 1, two)), (Some(0), Some(1)));
+    }
+
+    #[test]
     fn a_parameter_is_the_text_its_type_is_read_from() {
         assert_eq!(text("String", "it's\ta\\b\n"), Ok(r"it's\ta\\b\n".into()));
         assert_eq!(text("Array(String)", &["it's", "a\\b"][..]), Ok(r"['it\'s','a\\b']".into()));
@@ -1487,6 +1565,7 @@ mod tests {
         assert!(text("UInt8", &1u16).is_err() && text("UInt8", &None::<u8>).is_err());
     }
 
+    #[cfg(any(feature = "chrono", feature = "_time"))]
     #[test]
     fn an_instant_is_its_seconds_from_1970_and_never_rounded_up() {
         let at = |ty: &str, seconds: i64, nanos: u32| {
