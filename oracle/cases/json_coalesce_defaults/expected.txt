@@ -8,7 +8,7 @@ nested_object_default.sql: many () -> { j: jsonb { ids: any } }
 object_never_null.sql: many () -> { j: jsonb { id: int64 } }
 param_decimal_default.sql: many (1: int4?) -> { j: jsonb { x: any, id: int64 } }
 param_default.sql: many (1: text(¬NUL)?, 2: int4?) -> { j: jsonb { q: string?, n: int32?, id: int64 } }
-param_wide_default.sql: many (1: int2, 2: int4) -> { j: jsonb { wide: any, fits: int16?, int: int32? }, wide: jsonb }
+param_wide_default.sql: many (1: int2?, 2: int4?) -> { j: jsonb { wide: any, fits: int16?, int: int32? }, wide: jsonb }
 sibling_aggregate.sql: one () -> { j: jsonb { ids: any, titles: string[]? } }
 subquery_object_default.sql: many () -> { j: jsonb }
 unexplained_beside_column.sql: many () -> { j: jsonb { name: string, titles: any } }
