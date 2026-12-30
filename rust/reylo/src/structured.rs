@@ -60,6 +60,86 @@ where
     }
 }
 
+/// Writes the JSON member `name`, none for NULL, and refuses JSON's own null, which the database would read as
+/// SQL NULL.
+#[doc(hidden)]
+pub fn json_member<T: Serialize, S: Serializer>(name: &str, value: Option<&T>, serializer: S) -> Result<S::Ok, S::Error> {
+    let Some(value) = value else { return serializer.serialize_none() };
+    let text = serde_json::to_string(value).map_err(serde::ser::Error::custom)?;
+    if text == "null" {
+        return Err(serde::ser::Error::custom(format!("the member {name} holds JSON's null, which the database reads as NULL inside rows: pass None where it may be NULL, or bind the value as a parameter of its own")));
+    }
+    serialize_raw(&text, serializer)
+}
+
+/// What a crate's own row type is held to, which the generated one is by its fields' types.
+#[doc(hidden)]
+pub enum Rule {
+    /// Declared `not null`, and whether a row may leave it out, for its column's default. The statement passes
+    /// over a row where one is NULL, taking it that none is.
+    NotNull { optional: bool },
+    /// A MySQL SET's labels, any other of which the database leaves out.
+    Set(&'static [&'static str]),
+}
+
+/// The structured parameter `name` as [`json_text`] writes it, of the crate's own type, each of `members` held
+/// to its rule in every row: `many` for `::rows(…)`, a list of them, and one alone for `::row(…)`.
+#[doc(hidden)]
+pub fn own_rows<T: Serialize + ?Sized>(name: &str, many: bool, members: &[(&str, Rule)], value: &T) -> JsonText {
+    type Row<'a> = std::collections::HashMap<String, &'a serde_json::value::RawValue>;
+    let check = || {
+        let text = serde_json::to_string(value).map_err(|e| e.to_string())?;
+        let rows: Vec<Row> = if many { serde_json::from_str(&text) } else { serde_json::from_str(&text).map(|row| vec![row]) }.map_err(|e| e.to_string())?;
+        for (i, row) in rows.iter().enumerate() {
+            for (member, rule) in members {
+                let value = row.get(*member).map(|value| value.get());
+                match rule {
+                    Rule::NotNull { optional } if value == Some("null") || value.is_none() && !optional => {
+                        return Err(format!("row {} has no {member}, which is declared `not null`", i + 1));
+                    }
+                    Rule::Set(labels) => {
+                        let text: Option<String> = value.and_then(|value| serde_json::from_str(value).ok());
+                        set_of_labels(member, labels, &text, serde_json::value::Serializer).map_err(|e| e.to_string())?;
+                    }
+                    Rule::NotNull { .. } => {}
+                }
+            }
+        }
+        Ok(text)
+    };
+    JsonText(check().map_err(|why: String| format!("the parameter {name}: {why}")))
+}
+
+/// A SET's labels joined by commas, as MySQL gives them, none for NULL.
+#[doc(hidden)]
+pub trait SetText {
+    fn set_text(&self) -> Option<&str>;
+}
+
+impl SetText for String {
+    fn set_text(&self) -> Option<&str> {
+        Some(self)
+    }
+}
+
+impl SetText for Option<String> {
+    fn set_text(&self) -> Option<&str> {
+        self.as_deref()
+    }
+}
+
+/// Writes the SET member `name`, and refuses a label its column lacks, which MySQL leaves out inside rows with
+/// no error.
+#[doc(hidden)]
+pub fn set_of_labels<T: SetText, S: Serializer>(name: &str, labels: &[&str], value: &T, serializer: S) -> Result<S::Ok, S::Error> {
+    let text = value.set_text();
+    let other = text.filter(|text| !text.is_empty()).and_then(|text| text.split(',').find(|label| !labels.contains(label)));
+    if let Some(other) = other {
+        return Err(serde::ser::Error::custom(format!("the member {name} is a SET of {}, and holds {other:?}", labels.iter().map(|label| format!("{label:?}")).collect::<Vec<_>>().join(", "))));
+    }
+    text.serialize(serializer)
+}
+
 /// How a field of a `::row(…)` or `::rows(…)` struct is written inside the JSON parameter for a
 /// dialect `M`. Composes automatically over `Option<T>` and `Vec<T>`.
 #[doc(hidden)]
@@ -116,50 +196,43 @@ pub fn sqlite_wire<T: Wire<SqliteWire>, S: Serializer>(value: &T, serializer: S)
     value.serialize_wire(serializer)
 }
 
-/// Serializes a Postgres `json[]` / `jsonb[]` field inside a `::row(…)` / `::rows(…)` struct,
-/// refusing any element whose serialized JSON is an array (Postgres's `json_to_recordset` reads a
-/// JSON array inside an array member as another dimension of the SQL array).
+/// A Postgres `json[]` or `jsonb[]` member of a `::row(…)` or `::rows(…)` struct, as the text of a Postgres
+/// array of its documents. As a JSON array, a document that is an array would be read as another dimension of
+/// the SQL array, and JSON's own null as SQL NULL.
 #[doc(hidden)]
 pub trait PgJsonArray {
-    fn serialize_pg_json_array<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error>;
+    fn array_text(&self) -> serde_json::Result<Option<String>>;
 }
 
-struct PgJsonArrayElem<'a, T: Serialize>(&'a T);
-
-impl<T: Serialize> Serialize for PgJsonArrayElem<'_, T> {
-    fn serialize<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let text = serde_json::to_string(self.0).map_err(serde::ser::Error::custom)?;
-        if text.starts_with('[') {
-            return Err(serde::ser::Error::custom(
-                "a JSON array cannot be an element of a Postgres json[]/jsonb[] structured parameter member: Postgres reads it as another array dimension; wrap it in an object or pass a jsonb column",
-            ));
+impl<T: Serialize> PgJsonArray for Vec<Option<T>> {
+    fn array_text(&self) -> serde_json::Result<Option<String>> {
+        let mut out = String::from("{");
+        for (i, document) in self.iter().enumerate() {
+            out.push_str(if i > 0 { "," } else { "" });
+            match document {
+                Some(document) => {
+                    let text = serde_json::to_string(document)?;
+                    out.push('"');
+                    out.push_str(&text.replace('\\', "\\\\").replace('"', "\\\""));
+                    out.push('"');
+                }
+                None => out.push_str("NULL"),
+            }
         }
-        serialize_raw(&text, serializer)
-    }
-}
-
-impl<T: Serialize> PgJsonArray for Vec<T> {
-    fn serialize_pg_json_array<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        let mut seq = serializer.serialize_seq(Some(self.len()))?;
-        for item in self {
-            seq.serialize_element(&PgJsonArrayElem(item))?;
-        }
-        seq.end()
+        out.push('}');
+        Ok(Some(out))
     }
 }
 
 impl<T: PgJsonArray> PgJsonArray for Option<T> {
-    fn serialize_pg_json_array<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
-        match self {
-            Some(v) => v.serialize_pg_json_array(serializer),
-            None => serializer.serialize_none(),
-        }
+    fn array_text(&self) -> serde_json::Result<Option<String>> {
+        self.as_ref().map_or(Ok(None), PgJsonArray::array_text)
     }
 }
 
 #[doc(hidden)]
 pub fn pg_json_array_wire<T: PgJsonArray, S: Serializer>(value: &T, serializer: S) -> Result<S::Ok, S::Error> {
-    value.serialize_pg_json_array(serializer)
+    value.array_text().map_err(serde::ser::Error::custom)?.serialize(serializer)
 }
 
 fn hex_bytes(bytes: &[u8], prefix: &str) -> String {
@@ -474,6 +547,10 @@ mod pg_types {
 
     impl Wire<PgWire> for PgInterval {
         fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
+            // What Postgres 17 and later hold `-infinity` as, whose parts it doesn't read back.
+            if (self.months, self.days, self.microseconds) == (i32::MIN, i32::MIN, i64::MIN) {
+                return serializer.serialize_str("-infinity");
+            }
             let abs = self.microseconds.unsigned_abs();
             // Explicit signs on every component ensure Postgres parses each part with its own sign
             // under every IntervalStyle (including `sql_standard`).
@@ -1186,18 +1263,16 @@ mod tests {
     }
 
     #[test]
-    fn pg_json_array_wire_refuses_nested_json_arrays() {
+    fn a_list_of_json_documents_keeps_each_one_that_is_a_list_or_a_null() {
         #[derive(Serialize)]
         struct Docs {
             #[serde(serialize_with = "pg_json_array_wire")]
             items: Option<Vec<Option<serde_json::Value>>>,
         }
-        assert_eq!(
-            serde_json::to_string(&Docs { items: Some(vec![Some(serde_json::json!({"a": 1})), None, Some(serde_json::json!("x"))]) }).unwrap(),
-            r#"{"items":[{"a":1},null,"x"]}"#
-        );
-        assert_eq!(serde_json::to_string(&Docs { items: None }).unwrap(), r#"{"items":null}"#);
-        assert!(serde_json::to_string(&Docs { items: Some(vec![Some(serde_json::json!([1, 2]))]) }).is_err());
+        let sent = |items| serde_json::to_value(Docs { items }).unwrap()["items"].clone();
+        let documents = [Some(serde_json::json!({ "a": "\"\\" })), None, Some(serde_json::json!([1, 2])), Some(serde_json::Value::Null)];
+        assert_eq!(sent(Some(documents.to_vec())), r#"{"{\"a\":\"\\\"\\\\\"}",NULL,"[1,2]","null"}"#);
+        assert_eq!((sent(Some(vec![])), sent(None)), ("{}".into(), serde_json::Value::Null));
     }
 
     #[test]
@@ -1221,6 +1296,8 @@ mod tests {
         struct All {
             #[serde(serialize_with = "pg_wire")]
             interval: PgInterval,
+            #[serde(serialize_with = "pg_wire")]
+            before: PgInterval,
             #[serde(serialize_with = "pg_wire")]
             money: PgMoney,
             #[serde(serialize_with = "pg_wire")]
@@ -1248,6 +1325,7 @@ mod tests {
         let hstore = PgHstore([("a\"b".into(), Some("c\\d".into())), ("gone".into(), None)].into_iter().collect());
         let v = All {
             interval: PgInterval { months: 14, days: -2, microseconds: 500 },
+            before: PgInterval { months: i32::MIN, days: i32::MIN, microseconds: i64::MIN },
             money: PgMoney(12345),
             neg_money: PgMoney(-5),
             oid: Oid(42),
@@ -1262,6 +1340,7 @@ mod tests {
         };
         let got: serde_json::Value = serde_json::from_str(&serde_json::to_string(&v).unwrap()).unwrap();
         assert_eq!(got["interval"], "+14 mons -2 days +0:00:00.000500");
+        assert_eq!(got["before"], "-infinity");
         assert_eq!(got["money"], "123.45");
         assert_eq!(got["neg_money"], "-0.05");
         assert_eq!(got["oid"], 42);

@@ -1,0 +1,1 @@
+select id in (select author_id from posts) as a, id not in (select author_id from posts) as b, id = any (select author_id from posts) as c, id > all (select author_id from posts) as d, exists (select from posts) as e from people

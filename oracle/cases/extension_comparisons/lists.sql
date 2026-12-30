@@ -1,0 +1,1 @@
+select email in ('a@x.com', 'b') as e, email not in ('a', nick) as n, id in (1, 2) as i, id not in (1, 2.5) as d, id in (1, id) as v, name in ('ann', note) as t, id between 1 and 3 as b, rate not between 1 and id as r, email between 'a' and 'c' as c, id between symmetric 3 and 1 as y from people
