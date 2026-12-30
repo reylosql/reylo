@@ -2725,20 +2725,40 @@ fn read_left_out(f: &Found, sql: &str, columns: &[TableColumn], dialect: Dialect
     let alias = alias_of(f, dialect);
     let rows = alias.trim_matches(['`', '"']).to_lowercase();
     let mut out = Vec::new();
-    // How deep a parenthesis inside a subquery is, whose names may be its own tables'.
-    let mut inside = 0;
+    let named = |k: usize| toks.get(k).and_then(name).is_some_and(|n| n == rows);
+    let dot = |k: usize| toks.get(k).is_some_and(|t| t.tok == Tok::Punct('.'));
+    // `t.n.role` is another table's, and `:n.role` a parameter.
+    let qualified = |k: usize| k > 0 && matches!(toks[k - 1].tok, Tok::Punct('.' | ':' | '@'));
+    // The parentheses that hold the rows' name standing alone, as a subquery does that gives it to a table of its own.
+    let mut own = vec![false; toks.len()];
+    let mut open = Vec::new();
     for (k, t) in toks.iter().enumerate() {
         match t.tok {
-            Tok::Punct('(') if inside > 0 || toks.get(k + 1).and_then(name).is_some_and(|word| word == "select" || word == "with") => inside += 1,
-            Tok::Punct(')') if inside > 0 => inside -= 1,
+            Tok::Punct('(') => open.push(k),
+            Tok::Punct(')') => {
+                open.pop();
+            }
+            _ if named(k) && !dot(k + 1) && !qualified(k) => {
+                if let Some(&at) = open.last() {
+                    own[at] = true;
+                }
+            }
             _ => {}
         }
-        let [Some(dot), Some(column)] = [toks.get(k + 1), toks.get(k + 2)] else { continue };
-        // `t.n.role` is another table's, and `:n.role` a parameter.
-        let qualified = k > 0 && matches!(toks[k - 1].tok, Tok::Punct('.' | ':' | '@'));
-        if inside > 0 || qualified || dot.tok != Tok::Punct('.') || name(t).is_none_or(|n| n != rows) {
+    }
+    open.clear();
+    for (k, t) in toks.iter().enumerate() {
+        match t.tok {
+            Tok::Punct('(') => open.push(k),
+            Tok::Punct(')') => {
+                open.pop();
+            }
+            _ => {}
+        }
+        if !named(k) || !dot(k + 1) || qualified(k) || open.iter().any(|&at| own[at]) {
             continue;
         }
+        let Some(column) = toks.get(k + 2) else { continue };
         let Some(m) = name(column).and_then(|n| left_out.iter().find(|m| m.name.to_lowercase() == n)) else { continue };
         out.push(Diagnostic {
             message: format!("A row may leave the key `{}` out, and `{}` is NULL then, not the column's default. Write values({}), which is the value the insert would store.", m.name, &sql[t.start..column.end], quote(&m.name, dialect)),
@@ -3282,7 +3302,9 @@ mod tests {
         assert_eq!(read(&upsert("on duplicate key update état = P.ÉTAT, role = p.\"role\", bio = \"p\".bio")), ["P.ÉTAT", "p.\"role\"", "\"p\".bio"]);
         // A parameter whose name has a dot, and a table of the update's own.
         assert!(read(&upsert("on duplicate key update role = :p.role, bio = (select max(p.bio) from (select 1) q join t as p)")).is_empty());
-        assert_eq!(read(&upsert("on duplicate key update role = if((select 1), p.role, 'x')")), ["p.role"]);
+        // A subquery that names no such table reads the rows'.
+        assert_eq!(read(&upsert("on duplicate key update role = (select r.name from roles r where r.code = p.role)")), ["p.role"]);
+        assert_eq!(read(&upsert("on duplicate key update role = if((select max(p.x) from t p) > 1, concat(\"with\", p.role), 'x')")), ["p.role"]);
         assert!(read(&upsert("on duplicate key update role = values(role), bio = t.bio, note = x.p.role /* p.role */")).is_empty());
         assert!(read(&upsert("as n on duplicate key update role = p.role")).is_empty());
         // A member that every row gives has its value there.
