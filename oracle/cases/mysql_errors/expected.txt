@@ -23,7 +23,7 @@ select_2fa.sql: one (n: int32) -> { ok: int | bigint | double | decimal? }
 select_group_concat_view.sql: one () -> { ids: text? }
 select_recursive.sql: many () -> { x: varchar? }
 select_recursive_view.sql: many () -> { echo: varchar? }
-select_taxed.sql: many () -> { id: int | bigint, taxed: int | bigint? }
-select_view.sql: at_most_one (id: int32) -> { id: int | bigint, email: varchar }
+select_taxed.sql: many () -> { id: int, taxed: int | bigint? }
+select_view.sql: at_most_one (id: int32) -> { id: int, email: varchar(≤20) }
 select_window_view.sql: many () -> { rn: bigint }
 upsert_user.sql: none (id: int, email: varchar(≤20), age: int?) -> {  }
