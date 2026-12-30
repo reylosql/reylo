@@ -1,0 +1,27 @@
+<!doctype html>
+<html lang="en">
+  <head>
+    <meta charset="utf-8">
+    <meta name="viewport" content="width=device-width, initial-scale=1">
+    <title>Tasks</title>
+    <style>
+      :root { color-scheme: light dark; font: 16px/1.5 system-ui, sans-serif; }
+      body { margin: 0; }
+      main { max-width: 36rem; margin: 5rem auto; padding: 0 1rem; }
+      h1 { letter-spacing: -0.04em; }
+      nav, li { display: flex; align-items: baseline; gap: 0.5rem; }
+      nav { flex-wrap: wrap; }
+      button { border: none; background: none; color: inherit; padding: 0.5rem 0.75rem; font: inherit; cursor: pointer; border-radius: 0.5rem; }
+      button[aria-pressed="true"] { background: light-dark(#e7eeff, #253659); color: light-dark(#183f98, #c1d4ff); }
+      button:last-child { margin-left: auto; }
+      button:hover { text-decoration: underline; }
+      ul { margin: 1rem 0; padding: 0; }
+      li { justify-content: space-between; border-top: 1px solid light-dark(#ddd, #444); padding: 1rem 0; overflow-wrap: anywhere; }
+      span { color: light-dark(#595959, #bbb); }
+    </style>
+  </head>
+  <body>
+    <div id="root"></div>
+    <script type="module" src="/client.js"></script>
+  </body>
+</html>
