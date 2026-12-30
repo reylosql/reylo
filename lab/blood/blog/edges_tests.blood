@@ -1,0 +1,123 @@
+namespace blog.tests
+
+// What a database holds that the generated types don't: each is refused, never read as another value.
+test "a row is read by its columns' names, whatever order the table has them in" {
+    provide { std.sys.Host } {
+        let base = url()?
+        for (schema, columns, given) in [
+            ("moved", "id integer primary key, family text not null, given text not null", "given"),
+            ("widened", "family text not null, extra text, given text not null, id integer primary key", "given"),
+            ("renamed", "id integer primary key, family text not null, nickname text not null", "nickname"),
+        ] {
+            let at = "${base}?options=-csearch_path%3D${schema}"
+            let pool = sql.pg.Pool.open_url(at)?
+            defer pool.close()
+            provide { sql.pg.Pooled(pool) } {
+                sql.exec_script("drop schema if exists ${schema} cascade; create schema ${schema}; create table people (${columns}); insert into people (id, ${given}, family) values (2, 'C', 'D')")?
+                let read = try { "${blog.queries.list_people()?[0].given}" } catch { blog.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
+                assert read == if schema == "renamed" { "given is not in the result" } else { "C" }
+            }
+        }
+    }
+}
+
+test "a table changed under a prepared statement is read anew, or refused" {
+    provide { std.sys.Host } {
+        let at = "${url()?}?options=-csearch_path%3Dchanged"
+        let pool = sql.pg.Pool.open_url(at)?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.exec_script("drop schema if exists changed cascade; create schema changed; create table people (id integer primary key, given text not null, family text not null); insert into people values (2, 'C', 'D')")?
+            assert blog.queries.list_people()?[0].given == "C"
+            sql.exec_script("alter table people rename given to x; alter table people rename family to given; alter table people rename x to family")?
+            // Postgres refuses the plan it had, once, and the driver prepares the statement again.
+            let stale = try { let _ = blog.queries.list_people()?; "read" } catch { blog.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
+            assert stale == "sql"
+            let after = blog.queries.list_people()?
+            assert after == [.{ id: 2, given: "D", family: "C" }]
+        }
+    }
+}
+
+test "a date or a number the type can't hold is refused" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.exec_script("""
+                delete from invoices where id >= 100;
+                insert into invoices values
+                    (100, 1, null, '9999-12-31'), (101, 1, null, 'infinity'), (102, 1, null, '-infinity'),
+                    (103, 1, null, '12026-01-01'), (104, 1, null, '0044-03-15 BC'), (105, 1, 'NaN', '2026-01-01');
+            """)?
+            let .Some(last) = blog.queries.invoice(id: 100)? else { assert false; return }
+            assert std.time.format_date(last.day) == "9999-12-31"
+            let .Some(late) = blog.queries.invoice(id: 103)? else { assert false; return }
+            assert "${late.day}" == "12026-01-01"
+            for (id, refused) in [(101i64, "day can't hold infinity"), (102i64, "day can't hold -infinity"), (104i64, "day can't hold 0044-03-15 BC"), (105i64, "tax can't hold NaN")] {
+                let read = try { let _ = blog.queries.invoice(id: id)?; "read" } catch { blog.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
+                assert read == refused
+            }
+        }
+    }
+}
+
+test "a label added to an enum since is refused, in a column and in JSON" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.exec_script("alter type user_role add value if not exists 'owner'")?
+            sql.exec_script("delete from users where email = 'owner@example.com'; insert into users (email, name, role) values ('owner@example.com', 'Owner', 'owner')")?
+            let id = sql"select id from users where email = 'owner@example.com'".scalar<i64>()?
+            let flat = try { let _ = blog.queries.get_user(id: id)?; "read" } catch { blog.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
+            assert flat == "role can't hold owner"
+            let nested = try { let _ = blog.queries.user_with_posts(email: "owner@example.com")?; "read" } catch { blog.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
+            assert nested.starts_with("profile can't hold")
+        }
+    }
+}
+
+test "lists of boxes, bytes and JSON, and a time finer than Postgres keeps" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.exec_script("truncate shapes; truncate notes")?
+            // The last microsecond of a day, which Postgres would round up to 24:00:00.
+            let late = std.time.Timestamp { ns: 86399999999999 }
+            let given = blog.queries.AddShapeParams {
+                id: 1, centre: "(1.5,-2)", boxes: ["(3,4),(1,2)", "(1,1),(0,0)"], raws: [[0u8, 255u8], []], docs: [std.json.Value.Null, std.json.Value.parse("[1.10]")?],
+                paid: decimal.Decimal.parse_exact("-1234.50")?, closes: std.time.utc(late).time, seen: late,
+            }
+            assert blog.queries.add_shape(given)? == 1
+            let .Some(kept) = blog.queries.shape_text(id: 1)? else { assert false; return }
+            assert kept.boxes == "{(3,4),(1,2);(1,1),(0,0)}"
+            assert kept.raws == r#"{"\\x00ff","\\x"}"#
+            assert kept.docs == r#"{"null",[1.10]}"#
+            assert kept.paid == "-1234.50"
+            assert kept.closes == "23:59:59.999999"
+            let .Some(row) = blog.queries.get_shape(id: 1)? else { assert false; return }
+            assert row.centre == given.centre
+            assert row.boxes == [.Some("(3,4),(1,2)"), .Some("(1,1),(0,0)")]
+            assert row.raws == [.Some([0u8, 255u8]), .Some([])]
+            assert row.docs == [.Some(std.json.Value.Null), .Some(std.json.Value.parse("[1.10]")?)]
+            assert row.paid == given.paid
+            assert row.seen.ns == 86399999999000
+            // In a row, a list may hold a null, and a whole amount of money is sent with its point.
+            assert blog.queries.add_shapes(shapes: [.{ id: 2, centre: "(0,0)", boxes: [.Some("(3,4),(1,2)"), .None], raws: [.None, .Some([92u8])], paid: decimal.Decimal.parse_exact("-7")?, closes: given.closes, seen: late }])? == 1
+            let .Some(second) = blog.queries.get_shape(id: 2)? else { assert false; return }
+            assert second.boxes == [.Some("(3,4),(1,2)"), .None]
+            assert second.raws == [.None, .Some([92u8])]
+            assert second.paid.to_str() == "-7.00"
+            assert second.seen == row.seen
+            // A document that is JSON's null can't be told from SQL's inside a row, so it is refused.
+            let refused = try { let _ = blog.queries.add_notes(notes: [.{ id: 1, doc: .Some(std.json.Value.Null) }])?; "sent" } catch { blog.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
+            assert refused == "doc can't be JSON's null, which a row would store as NULL"
+            assert blog.queries.add_notes(notes: [.{ id: 1, doc: .None }, .{ id: 2, doc: .Some(std.json.Value.parse("{\"a\": null}")?) }])? == 2
+            // The schema a cast writes is held by the type, as the statement sent leaves it out.
+            assert blog.queries.add_click(id: 3, click: .{ x: 7, at: .Some(0.5), button: .Some(.Right) })? == 1
+            assert sql"select doc::text from notes where id = 3".scalar<str>()? == "{\"x\": 7, \"at\": 0.5, \"button\": \"right\"}"
+        }
+    }
+}

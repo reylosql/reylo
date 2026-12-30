@@ -1,5 +1,5 @@
 {
-  "manifests": ["package.json", "Cargo.toml", "go.mod"],
+  "manifests": ["package.json", "Cargo.toml", "go.mod", "package.blood"],
   "own_config": [".reylo.yaml", ".reylo.yml", "reylo/schema.sql", "reylo/migrations", "reylo/reylo.lock"],
   "cases": [
     {
@@ -11,6 +11,16 @@
       "root": "mod",
       "source": "DATABASE_URL in ../.env",
       "markers": ["mod/db/.reylo.yaml", "mod/db/.reylo.yml", "mod/.reylo.yaml", "mod/.reylo.yml", "mod/reylo/schema.sql", "mod/reylo/migrations", "mod/reylo/reylo.lock", ".reylo.yaml", ".reylo.yml"]
+    },
+    {
+      "case": "a Blood package's root holds its .env, read from a directory below it",
+      "tree": { "app/package.blood": "Package { name: \"app\" }\n", "app/.env": "DATABASE_URL=postgres://h/app\n", "app/db/q.sql": "select 1" },
+      "from": "app/db",
+      "package": "app",
+      "file": null,
+      "root": "app",
+      "source": "DATABASE_URL in ../.env",
+      "markers": ["app/db/.reylo.yaml", "app/db/.reylo.yml", "app/.reylo.yaml", "app/.reylo.yml", "app/reylo/schema.sql", "app/reylo/migrations", "app/reylo/reylo.lock", ".reylo.yaml", ".reylo.yml"]
     },
     {
       "case": "a Go module's project file sits beside go.mod",
