@@ -102,7 +102,7 @@ pub mod get_contact {
 }
 
 // JSON.
-#[reylo::sqlx::sql("select json_build_object('id', u.id, 'name', u.name) as author from users u where u.id = :id::int")]
+#[reylo::sqlx::sql("select json_build_object('id', u.id, 'name', u.name, 'since', u.created_at) as author from users u where u.id = :id::int")]
 pub mod author_json {}
 
 // Dates and times.
@@ -205,7 +205,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let row = author_json::Query { id: 1 }.run(&pool).await?.expect("ada");
     let author: author_json::Author = row.author.0;
-    let (_, _): (i32, String) = (author.id, author.name.clone());
+    let (_, _, _): (i32, String, jiff::Timestamp) = (author.id, author.name.clone(), author.since);
     println!("json        {author:?}");
 
     let rows = published::Query.run(&pool).await?;
