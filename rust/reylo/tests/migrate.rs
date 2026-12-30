@@ -3,8 +3,8 @@
 //! schema each deploy stores), so a database the app migrated is in step for the command line, and
 //! the other way round. Then what the app's runs must do as the command's do (two at once, an edited
 //! migration, a draft), and what they leave on the pool's connection. Postgres's and MySQL's run
-//! against the servers `REYLO_TEST_PG` and `REYLO_TEST_MYSQL` name, and are skipped where the
-//! variable is not set; SQLite's always run.
+//! against the servers `REYLO_TEST_PG` and `REYLO_TEST_MYSQL` name, SQL Server's, on tiberius, against
+//! `REYLO_TEST_SQLSERVER`'s, and each is skipped where its variable is not set; SQLite's always run.
 #![cfg(feature = "migrate")]
 
 use reylo::migrate::{Migrator, State};
@@ -19,6 +19,7 @@ enum Kind {
     Postgres,
     Mysql,
     Sqlite,
+    Sqlserver,
 }
 
 /// A project directory and a database of its own.
@@ -65,6 +66,19 @@ impl Project {
                 admin.close().await;
                 format!("{base}/{name}")
             }
+            #[cfg(feature = "tiberius_0_13")]
+            Kind::Sqlserver => {
+                let Ok(base) = std::env::var("REYLO_TEST_SQLSERVER") else {
+                    eprintln!("skipped: REYLO_TEST_SQLSERVER is not set");
+                    return None;
+                };
+                let mut admin = on_tiberius::connect(&base).await;
+                for sql in [format!("drop database if exists {name}"), format!("create database {name}")] {
+                    admin.simple_query(sql).await.unwrap().into_results().await.unwrap();
+                }
+                let (server, options) = base.split_once('?').unwrap();
+                format!("{}/{name}?{options}", server.rsplit_once('/').unwrap().0)
+            }
             #[allow(unreachable_patterns)]
             _ => return None,
         };
@@ -73,6 +87,7 @@ impl Project {
             Kind::Postgres => ("int", "text"),
             Kind::Mysql => ("int", "varchar(100)"),
             Kind::Sqlite => ("integer", "text"),
+            Kind::Sqlserver => ("int", "nvarchar(100)"),
         };
         p.write(NAMES[0], &format!("create table users (id {int} primary key, name {words} not null);\n"));
         p.write(NAMES[1], &format!("create table posts (id {int} primary key, user_id {int} not null references users (id));\n"));
@@ -419,6 +434,120 @@ mod on_tokio_postgres {
 
     #[allow(dead_code)]
     fn send(m: &'static Migrator, client: &'static mut Client) {
+        fn spawnable<T: Send + 'static>(_: T) {}
+        spawnable(m.run(client));
+    }
+}
+
+/// `reylo::tiberius::migrate!()`'s runs, on a client the app keeps.
+#[cfg(feature = "tiberius_0_13")]
+mod on_tiberius {
+    use super::*;
+    use reylo::tiberius::Migrator;
+    use std::time::Duration;
+    use tiberius::{AuthMethod, Client, Config};
+    use tokio::net::TcpStream;
+    use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};
+
+    type Connected = Client<Compat<TcpStream>>;
+
+    /// The app's own client on `sqlserver://user:password@host:port/database?…`.
+    pub(super) async fn connect(url: &str) -> Connected {
+        let (login, server) = url.split_once("://").unwrap().1.rsplit_once('@').unwrap();
+        let (user, password) = login.split_once(':').unwrap();
+        let (address, database) = server.split_once('/').unwrap();
+        let (host, port) = address.split_once(':').unwrap();
+        let mut config = Config::new();
+        config.host(host);
+        config.port(port.parse().unwrap());
+        config.database(database.split('?').next().unwrap());
+        config.authentication(AuthMethod::sql_server(user, password));
+        config.trust_cert();
+        let stream = TcpStream::connect(config.get_addr()).await.unwrap();
+        stream.set_nodelay(true).unwrap();
+        Client::connect(config, stream.compat_write()).await.unwrap()
+    }
+
+    fn migrator(p: &Project) -> Migrator {
+        let (files, lock) = p.files();
+        Migrator::__new("reylo", files, lock, None, "{}")
+    }
+
+    /// What a run must leave as it found it: the transactions open, the locks held and the session's options.
+    async fn state(client: &mut Connected) -> [Option<i32>; 3] {
+        let sql = "select @@trancount as opened, (select count(*) from sys.dm_tran_locks where resource_type = 'APPLICATION' and request_session_id = @@spid) as held, @@options as options";
+        let row = client.simple_query(sql).await.unwrap().into_row().await.unwrap().unwrap();
+        ["opened", "held", "options"].map(|name| row.get(name))
+    }
+
+    #[tokio::test]
+    async fn a_client() {
+        let Some(p) = Project::new(Kind::Sqlserver).await else { return };
+        let mut client = connect(&p.url).await;
+        let untouched = state(&mut client).await;
+        assert_eq!(untouched[..2], [Some(0), Some(0)]);
+        let m = migrator(&p);
+        assert_eq!(m.status(&mut client).await.unwrap().pending().collect::<Vec<_>>(), NAMES);
+        assert_eq!(m.run(&mut client).await.unwrap(), NAMES);
+        assert_eq!(m.run(&mut client).await.unwrap(), Vec::<String>::new());
+        let status = m.status(&mut client).await.unwrap();
+        assert!(status.is_current() && status.migrations().iter().all(|s| s.applied_at.is_some()), "{status}");
+        assert_eq!(state(&mut client).await, untouched);
+
+        // The command line reads the app's history and the fingerprint its deploy stored, and the app its.
+        for deploy in [false, true] {
+            let (code, out) = p.cli(deploy).await;
+            assert_eq!(code, 0, "{out}");
+        }
+        let other = p.beside().await;
+        let (code, out) = other.cli(true).await;
+        assert_eq!(code, 0, "{out}");
+        let mut client = connect(&other.url).await;
+        let status = migrator(&other).status(&mut client).await.unwrap();
+        assert!(status.is_current(), "{status}");
+        assert_eq!(migrator(&other).run(&mut client).await.unwrap(), Vec::<String>::new());
+
+        // Two instances starting at once run each migration once.
+        let fresh = p.beside().await;
+        let (mut a, mut b) = (connect(&fresh.url).await, connect(&fresh.url).await);
+        let both = tokio::time::timeout(Duration::from_secs(120), async { tokio::join!(m.run(&mut a), m.run(&mut b)) });
+        let (ran_a, ran_b) = both.await.expect("two deploys at once, waiting on each other");
+        let mut ran = [ran_a.unwrap(), ran_b.unwrap()].concat();
+        ran.sort();
+        assert_eq!(ran, NAMES);
+
+        // A change made by hand is refused, with the drift the command line sees.
+        a.simple_query("alter table users add nick nvarchar(20) null").await.unwrap().into_results().await.unwrap();
+        let drifted = m.run(&mut a).await.unwrap_err();
+        let (code, out) = fresh.cli(true).await;
+        assert_ne!(code, 0, "{out}");
+        assert!(drifted.to_string().contains("nick") && out.contains("nick"), "{drifted}\n{out}");
+        a.simple_query("alter table users drop column nick").await.unwrap().into_results().await.unwrap();
+
+        // One that fails gives the server's error, rolls back and leaves the client ready for the next.
+        fresh.write("20260104000000_twice.sql", "create table twice (id int primary key);\ninsert into twice (id) values (1), (1);\n");
+        fresh.lock();
+        let broke = migrator(&fresh).run(&mut a).await.unwrap_err();
+        assert!(broke.to_string().contains("PRIMARY KEY"), "{broke}");
+        assert_eq!(state(&mut a).await, untouched);
+        let made: Option<i32> = a.simple_query("select object_id('twice') as id").await.unwrap().into_row().await.unwrap().unwrap().get("id");
+        assert_eq!(made, None);
+
+        // One whose future is dropped partway holds its lock until its client closes, and is then as if it had never started.
+        let slow = p.beside().await;
+        let mut client = connect(&slow.url).await;
+        assert_eq!(migrator(&slow).run(&mut client).await.unwrap(), NAMES);
+        slow.write("20260104000000_slow.sql", "create table slow (id int primary key);\nwaitfor delay '00:00:01';\n");
+        slow.lock();
+        for ms in [5, 50, 500] {
+            assert!(tokio::time::timeout(Duration::from_millis(ms), migrator(&slow).run(&mut client)).await.is_err());
+            drop(std::mem::replace(&mut client, connect(&slow.url).await));
+        }
+        assert_eq!(migrator(&slow).run(&mut client).await.unwrap(), ["20260104000000_slow.sql"]);
+    }
+
+    #[allow(dead_code)]
+    fn send(m: &'static Migrator, client: &'static mut Connected) {
         fn spawnable<T: Send + 'static>(_: T) {}
         spawnable(m.run(client));
     }

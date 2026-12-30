@@ -11,7 +11,7 @@
 // --bless writes it.
 //
 // The process and the values are in time zones of their own.
-import { execFileSync, spawnSync } from "node:child_process";
+import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
@@ -28,7 +28,7 @@ const cases: Record<string, Case> = {
   bigint: { type: "bigint", values: ["-9223372036854775808", "9223372036854775807", "9007199254740993"] },
   real: { type: "real", text: "convert(varchar(40), v, 3)", values: ["0.1", "3.4028235e38", "1.17549435e-38", "-0e0", "16777217"] },
   float: { type: "float", text: "convert(varchar(40), v, 3)", values: ["0.1", "1.7976931348623157e308", "2.2250738585072014e-308", "-0e0", "0.9073038322028689", "1.2345678901234567e-9"] },
-  decimal: { type: "decimal(38,10)", values: ["0", "-1.5", "9999999999999999999999999999.9999999999", "79228162514264337593543950335"] },
+  decimal: { type: "decimal(38,10)", values: ["0", "-1.5", "9999999999999999999999999999.9999999999", "7922816251426433759354395033.5"] },
   decimal_small: { type: "decimal(38,38)", values: ["0.00000000000000000000000000000000000001", "0.1234567890123456789012345678", "-0.1"] },
   numeric: { type: "numeric(10,2)", values: ["0.10", "-99999999.99"] },
   money: { type: "money", text: "convert(varchar(40), v, 2)", values: ["0", "-0.0001", "12.34", "549755813887.9999", "-549755813887.9999", "549755813888", "922337203685477.5807", "-922337203685477.5808"] },
@@ -77,7 +77,10 @@ for (const dir of ["sql", "src"]) mkdirSync(path.join(app, dir), { recursive: tr
 // The database: a table for each type, with a row for each value, and one its parameters write to.
 const url = process.env.REYLO_TEST_SQLSERVER!.replace(/\/\w+(\?|$)/, "/rust_matrix$1");
 const [sqlcmd, ...sqlcmdArguments] = (process.env.SQLCMD ?? "sqlcmd").split(" ");
-const run = (database: string, statements: string[]) => execFileSync(sqlcmd!, [...sqlcmdArguments, "-d", database, "-I", "-b"], { input: `${statements.join("\nGO\n")}\nGO\n`, stdio: ["pipe", "ignore", "inherit"] });
+function run(database: string, statements: string[]): void {
+  const { status, stdout, stderr } = spawnSync(sqlcmd!, [...sqlcmdArguments, "-d", database, "-I", "-b"], { input: `${statements.join("\nGO\n")}\nGO\n`, encoding: "utf8" });
+  if (status !== 0) throw new Error(`sqlcmd failed on ${database}:\n${stdout.slice(-2000)}${stderr}`);
+}
 run("master", ["if db_id('rust_matrix') is not null alter database rust_matrix set single_user with rollback immediate", "drop database if exists rust_matrix", "create database rust_matrix collate Latin1_General_100_CI_AS"]);
 run("rust_matrix", Object.entries(cases).flatMap(([k, c]) => [
   `create table t_${k} (id int primary key, v ${c.from ?? c.type} not null)`,
@@ -102,7 +105,7 @@ for (const [statement, sql] of statements) writeFileSync(fileOf(statement), `${s
 
 // The crate, whose features pick the Rust types.
 writeFileSync(path.join(app, "src/main.rs"), "fn main() {}\n");
-const features = ["tiberius_0_13", "sqlserver", "uuid", ...(chrono ? ["chrono", "bigdecimal"] : ["jiff", "rust_decimal"])];
+const features = ["tiberius_0_13", "uuid", ...(chrono ? ["chrono", "bigdecimal"] : ["jiff", "rust_decimal"])];
 writeFileSync(
   path.join(app, "Cargo.toml"),
   `[package]

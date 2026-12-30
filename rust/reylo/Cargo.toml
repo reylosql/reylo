@@ -26,8 +26,6 @@ sqlx08 = { package = "sqlx", version = "0.8", default-features = false, features
 tokio-postgres = { version = "0.7.17", default-features = false, optional = true }
 # tiberius, which SQL Server's queries run on, over any stream: the app picks its TLS.
 tiberius = { version = "0.13", default-features = false, features = ["tds73"], optional = true }
-# The channel a migration run's statements reach a borrowed client through.
-tokio = { version = "1", default-features = false, features = ["sync"], optional = true }
 # The clickhouse crate, which ClickHouse's queries run on, over HTTP: the app picks its TLS and compression. 0.15.3
 # is the first that sends a parameter in the request's body, whatever its length.
 clickhouse = { version = "0.15.3", default-features = false, optional = true }
@@ -66,7 +64,10 @@ reylo-migrate = { workspace = true, optional = true }
 [dev-dependencies]
 # The command line's deploy and status, which tests/migrate.rs holds the app's against.
 reylo-migrate = { workspace = true, features = ["cli"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "time"] }
+# The stream tests/migrate.rs connects tiberius over, with the TLS SQL Server's logins need.
+tokio-util = { version = "0.7", features = ["compat"] }
+tiberius = { version = "0.13", default-features = false, features = ["tds73", "rustls"] }
 
 [features]
 default = ["sqlx_0_9", "postgres", "macros", "migrate"]
@@ -76,10 +77,10 @@ sqlx_0_8 = ["dep:sqlx08", "_sqlx", "reylo-macros?/sqlx_0_8"]
 _sqlx = ["reylo-macros?/sqlx"]
 # tokio-postgres 0.7, for Postgres alone: in place of sqlx, or beside it, since its queries are written
 # with macros of its own, `reylo::tokio_postgres::query!` and `#[reylo::tokio_postgres::sql]`.
-tokio_postgres_0_7 = ["dep:tokio-postgres", "dep:tokio", "reylo-macros?/tokio_postgres"]
+tokio_postgres_0_7 = ["dep:tokio-postgres", "reylo-macros?/tokio_postgres"]
 # tiberius 0.13, for SQL Server alone, with macros of its own too: `reylo::tiberius::query!` and
 # `#[reylo::tiberius::sql]`.
-tiberius_0_13 = ["dep:tiberius", "dep:tokio", "reylo-macros?/tiberius"]
+tiberius_0_13 = ["dep:tiberius", "reylo-macros?/tiberius"]
 # The clickhouse crate's 0.15 releases, for ClickHouse alone, with macros of its own too:
 # `reylo::clickhouse::query!` and `#[reylo::clickhouse::sql]`.
 clickhouse_0_15 = ["dep:clickhouse", "reylo-macros?/clickhouse"]
@@ -94,7 +95,6 @@ migrate = ["dep:reylo-migrate", "dep:reylo-macros"]
 postgres = ["sqlx?/postgres", "sqlx08?/postgres", "reylo-macros?/postgres"]
 sqlite = ["sqlx?/sqlite", "reylo-macros?/sqlite"]
 mysql = ["sqlx?/mysql", "sqlx08?/mysql", "reylo-macros?/mysql"]
-sqlserver = ["reylo-macros?/sqlserver"]
 # jiff takes precedence over chrono, and chrono over time, in generated code. Its values go through the
 # codecs of time's, `_time`, which it turns on without telling the macros that the crate asked for time.
 chrono = ["dep:chrono", "sqlx?/chrono", "reylo-macros?/chrono"]

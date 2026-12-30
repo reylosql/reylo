@@ -6,7 +6,9 @@
 //! that it's compared as the value it is. Where the result takes the parameter's own type, or its cast names
 //! one, the type stays: a finer time is cut to it, and a decimal it can't hold is refused.
 
-use crate::moment::{Moment, Parts};
+#[cfg(any(feature = "chrono", feature = "_time"))]
+use crate::moment::Moment;
+use crate::moment::Parts;
 use crate::structured::JsonText;
 use crate::{BoxError, UnexpectedRow};
 use futures_core::stream::BoxStream;
@@ -232,6 +234,7 @@ fn date_of(days: i64) -> (i32, u8, u8) {
 const SECOND: u64 = 10_000_000;
 const DAY: i64 = 86_400 * SECOND as i64;
 /// 1900-01-01, from which a `datetime` counts its days.
+#[cfg(any(feature = "chrono", feature = "_time", feature = "migrate"))]
 const DAY_1900: i64 = 693_595;
 
 fn ticks((hour, minute, second, nanos): (u8, u8, u8, u32)) -> u64 {
@@ -543,6 +546,7 @@ impl<T: crate::Enum> TdsRead for TdsLabel<T> {
 }
 
 /// `value` with its last `scale` digits after the point.
+#[cfg(any(feature = "rust_decimal", feature = "bigdecimal", feature = "migrate"))]
 fn digits_of(value: i128, scale: u32) -> String {
     let (sign, digits) = (if value < 0 { "-" } else { "" }, format!("{:0>1$}", value.unsigned_abs(), scale as usize + 1));
     let (whole, fraction) = digits.split_at(digits.len() - scale as usize);
@@ -551,6 +555,7 @@ fn digits_of(value: i128, scale: u32) -> String {
 
 /// A `decimal`'s digits, or a `money`'s, which the driver gives as a float: exact below 2^39, where no two
 /// amounts are one float.
+#[cfg(any(feature = "rust_decimal", feature = "bigdecimal"))]
 fn exact(ty: ColumnType, data: &ColumnData<'static>) -> Read<Option<String>> {
     match (ty, data) {
         (_, ColumnData::Numeric(value)) => Ok(value.map(|n| digits_of(n.value(), u32::from(n.scale())))),
@@ -579,16 +584,18 @@ impl TdsRead for ::rust_decimal::Decimal {
 #[cfg(feature = "bigdecimal")]
 impl TdsRead for ::bigdecimal::BigDecimal {
     fn read(ty: ColumnType, data: &ColumnData<'static>) -> Read<Option<Self>> {
-        Ok(exact(ty, data)?.map(|digits| digits.parse()).transpose()?)
+        Ok(exact(ty, data)?.map(|digits| digits.parse::<Self>().map_err(|e| e.to_string())).transpose()?)
     }
 }
 
 /// `time` in tenths of a microsecond.
+#[cfg(any(feature = "chrono", feature = "_time", feature = "migrate"))]
 fn seven(time: Time) -> u64 {
     time.increments() * 10u64.pow(7 - u32::from(time.scale().min(7)))
 }
 
 /// A date's, a time's or both, as its parts.
+#[cfg(any(feature = "chrono", feature = "_time", feature = "migrate"))]
 fn parts(ty: ColumnType, data: &ColumnData<'static>) -> Read<Option<Parts>> {
     let date = |days: i64| Some(date_of(days));
     let of = |stamp: DateTime2| (i64::from(stamp.date().days()), seven(stamp.time()));
@@ -612,6 +619,7 @@ fn parts(ty: ColumnType, data: &ColumnData<'static>) -> Read<Option<Parts>> {
     })
 }
 
+#[cfg(any(feature = "chrono", feature = "_time"))]
 fn moment<T: Moment>(ty: ColumnType, data: &ColumnData<'static>) -> Read<Option<T>> {
     let Some(parts) = parts(ty, data)? else { return Ok(None) };
     T::of(parts).map(Some).map_or_else(|| retyped(ty), Ok)
@@ -755,18 +763,18 @@ mod with_jiff {
         }
     }
 
-    impl Moment for Zoned<::jiff::Zoned> {
+    impl Moment for Zoned<::jiff::ZonedDateTime> {
         fn of(parts: Parts) -> Option<Self> {
             let offset = Offset::from_seconds(parts.east?).ok()?;
             let (year, month, day) = parts.date?;
             let (hour, minute, second, nanos) = parts.clock?;
             let civil = ::jiff::civil::DateTime::new(i16::try_from(year).ok()?, month as i8, day as i8, hour as i8, minute as i8, second as i8, nanos as i32).ok()?;
-            civil.to_zoned(TimeZone::fixed(offset)).ok().map(Zoned)
+            civil.to_zoned_datetime(TimeZone::fixed(offset)).ok().map(Zoned)
         }
     }
 
     times! {
-        Zoned<::jiff::Zoned> => |v| Parts {
+        Zoned<::jiff::ZonedDateTime> => |v| Parts {
             date: Some((i32::from(v.0.year()), v.0.month() as u8, v.0.day() as u8)),
             clock: Some((v.0.hour() as u8, v.0.minute() as u8, v.0.second() as u8, v.0.subsec_nanosecond() as u32)),
             east: Some(v.0.offset().seconds()),
@@ -890,7 +898,7 @@ pub fn stream<'e, C: Connection, T: Send + 'e>(db: &'e mut C, sent: Result<Comma
     }))
 }
 
-#[cfg(test)]
+#[cfg(all(test, any(feature = "chrono", feature = "_time")))]
 mod tests {
     use super::*;
 

@@ -2456,7 +2456,7 @@ impl Types {
     fn zoned(&self) -> Option<TokenStream2> {
         let crates = self.crates();
         match self.options.dates {
-            _ if self.jiff => Some(quote!(::reylo::__private::jiff::Zoned)),
+            _ if self.jiff => Some(quote!(::reylo::__private::jiff::ZonedDateTime)),
             Some(Dates::Chrono) => Some(quote!(#crates::chrono::DateTime<#crates::chrono::FixedOffset>)),
             Some(Dates::Time) => Some(quote!(#crates::time::OffsetDateTime)),
             None => None,

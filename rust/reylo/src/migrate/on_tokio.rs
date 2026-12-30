@@ -2,10 +2,10 @@
 
 use super::{deployed, pg_failed, Command, Error, Status};
 use futures_util::{future, FutureExt};
+use reylo_migrate::asked::{self, Ask};
 use reylo_migrate::commands::HostRun;
-use reylo_migrate::db::{Answer, Db, Row, Session};
+use reylo_migrate::db::Row;
 use reylo_migrate::Dialect;
-use tokio::sync::{mpsc, oneshot};
 use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{Client, SimpleQueryMessage};
 
@@ -55,20 +55,20 @@ impl Migrator {
         let who = rows(client, &format!("select current_user as name, current_database() as database, {} as back", reylo_migrate::pg_settings())).await.map_err(|e| Error::of(failed(e)))?;
         let who = who.first().ok_or_else(|| Error::new("reylo::tokio_postgres::migrate!(): the server didn't say which database this is".into()))?;
         let options = self.0.options(format!("postgres://{}@/{}", who.text("name"), who.text("database")));
-        let (asks, mut asked) = mpsc::channel::<Ask>(1);
+        let (db, mut asked) = asked::session(Dialect::Postgres);
         let unfinished = Unfinished(Some((client, who.text("back").into())));
         let run = async {
             // Dropped once the run is done, which ends the loop below.
-            let mut db = Db::Host(Box::new(Asks(asks)));
+            let mut db = db;
             match command {
                 Command::Deploy => reylo_migrate::deploy_on_host(&mut db, &options).await,
                 Command::Status => reylo_migrate::status_on_host(&mut db, &options).await,
             }
         };
         let answers = async {
-            while let Some(ask) = asked.recv().await {
-                let answer = ask.on(client).await.map_err(failed);
-                let _ = ask.answer.send(answer);
+            while let Some(ask) = asked.next().await {
+                let answer = answered(client, &ask).await.map_err(failed);
+                ask.answer(answer);
             }
         };
         let (run, ()) = future::join(run, answers).await;
@@ -99,20 +99,11 @@ impl Drop for Unfinished<'_> {
     }
 }
 
-/// A statement of the run's, with where its answer goes. The engine's session is an owned value, where the
-/// client is borrowed, so its statements reach the client through a channel the same future reads.
-struct Ask {
-    sql: String,
-    params: Option<Vec<String>>,
-    answer: oneshot::Sender<Result<Vec<Row>, reylo_migrate::Error>>,
-}
-
-impl Ask {
-    async fn on(&self, client: &Client) -> Result<Vec<Row>, tokio_postgres::Error> {
-        let Some(params) = &self.params else { return rows(client, &self.sql).await };
-        let params: Vec<(&(dyn ToSql + Sync), Type)> = params.iter().map(|param| (param as &(dyn ToSql + Sync), Type::TEXT)).collect();
-        client.execute_typed(&self.sql, &params).await.map(|_| Vec::new())
-    }
+/// Runs a statement of the run's.
+async fn answered(client: &Client, ask: &Ask) -> Result<Vec<Row>, tokio_postgres::Error> {
+    let Some(params) = &ask.params else { return rows(client, &ask.sql).await };
+    let params: Vec<(&(dyn ToSql + Sync), Type)> = params.iter().map(|param| (param as &(dyn ToSql + Sync), Type::TEXT)).collect();
+    client.execute_typed(&ask.sql, &params).await.map(|_| Vec::new())
 }
 
 /// The rows of the statements in `sql`, each value as the text the simple protocol sends it as.
@@ -134,35 +125,5 @@ fn failed(e: tokio_postgres::Error) -> reylo_migrate::Error {
     match e.as_db_error() {
         Some(d) => pg_failed(d.message(), d.detail(), d.hint(), d.code().code(), [d.constraint(), d.schema(), d.table(), d.column()]),
         None => reylo_migrate::Error { message: e.to_string(), code: None, fields: None },
-    }
-}
-
-/// The run's session, whose every statement is an [`Ask`].
-struct Asks(mpsc::Sender<Ask>);
-
-impl Asks {
-    fn ask(&self, sql: &str, params: Option<&[&str]>) -> Answer<'_, Vec<Row>> {
-        let (answer, answered) = oneshot::channel();
-        let ask = Ask { sql: sql.into(), params: params.map(|params| params.iter().map(|param| param.to_string()).collect()), answer };
-        Box::pin(async move {
-            // What answers is polled beside the run, and outlives it.
-            let _ = self.0.send(ask).await;
-            answered.await.unwrap_or_else(|_| Err(reylo_migrate::Error { message: "the run's connection is gone".into(), code: None, fields: None }))
-        })
-    }
-}
-
-impl Session for Asks {
-    fn dialect(&self) -> Dialect {
-        Dialect::Postgres
-    }
-    fn rows<'a>(&'a mut self, sql: &'a str) -> Answer<'a, Vec<Row>> {
-        self.ask(sql, None)
-    }
-    fn exec<'a>(&'a mut self, sql: &'a str) -> Answer<'a, ()> {
-        Box::pin(self.ask(sql, None).map(|answer| answer.map(drop)))
-    }
-    fn exec_with<'a>(&'a mut self, sql: &'a str, params: &'a [&'a str]) -> Answer<'a, ()> {
-        Box::pin(self.ask(sql, Some(params)).map(|answer| answer.map(drop)))
     }
 }

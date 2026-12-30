@@ -27,7 +27,6 @@ query = ["dep:reylo-build"]
 postgres = ["reylo-build?/postgres"]
 mysql = ["reylo-build?/mysql"]
 sqlite = ["reylo-build?/sqlite"]
-sqlserver = ["reylo-build?/sqlserver"]
 chrono = []
 time = []
 jiff = []
@@ -43,7 +42,8 @@ sqlx_0_8 = []
 # The drivers: `#[reylo::reflect]` writes sqlx's impls where it is on, and each other has macros of its own.
 sqlx = []
 tokio_postgres = []
-tiberius = []
+# SQL Server's, which runs on no other, so it builds the engine and client too.
+tiberius = ["reylo-build?/sqlserver"]
 # The clickhouse crate's, which runs ClickHouse's alone, so it builds the engine and client too.
 clickhouse = ["reylo-build?/clickhouse"]
 

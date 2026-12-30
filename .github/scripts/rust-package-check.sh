@@ -505,7 +505,7 @@ echo '::endgroup::'
 project="$projects/fresh-tiberius"
 mkdir -p "$project/src"
 manifest fresh-tiberius '[dependencies]
-reylo = { version = "='"$version"'", default-features = false, features = ["tiberius_0_13", "sqlserver", "macros", "jiff"] }
+reylo = { version = "='"$version"'", default-features = false, features = ["tiberius_0_13", "macros", "jiff"] }
 tiberius = { version = "0.13", default-features = false, features = ["tds73", "rustls"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tokio-util = { version = "0.7", features = ["compat"] }' > "$project/Cargo.toml"

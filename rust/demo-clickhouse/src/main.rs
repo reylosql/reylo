@@ -138,7 +138,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(ids::Query.run(&client).await?.iter().map(|row| row.id).collect::<Vec<_>>(), [Id(1), Id(2), Id(3)]);
 
     let id = 2;
-    let bob = query!("select name, email from users where id = {id:UInt64} limit 1", id).run(&client).await?.expect("bob");
+    let bob = query!("select name, email from users where id = {id:UInt64} limit 1").run(&client).await?.expect("bob");
     assert_eq!((bob.name.as_str(), bob.email), ("Bob", None));
     println!("clickhouse: {} orders, {name}", orders.len());
     Ok(())
