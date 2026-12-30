@@ -72,18 +72,13 @@ Await a query in a server component. Route handlers and server actions run queri
 
 ```tsx twoslash tab="page.tsx"
 // @jsx: react-jsx
-// @filename: next.d.ts
-declare module "@/lib/db" {
-  import type { Reylo } from "reylo/adapters/postgres";
-  export const db: Reylo;
-}
 // @filename: page.tsx
 // ---cut---
-import { db } from "@/lib/db";
+import { sql } from "reylo/postgres";
 import listPosts from "./list_posts.sql";
 
 export default async function Page() {
-  const posts = await db.run(listPosts);
+  const posts = await sql.run(listPosts);
   //    ^?
   return (
     <ul>
@@ -110,11 +105,6 @@ A client component can't import a query. Run it in a server component, and pass 
 
 ```tsx twoslash tab="page.tsx"
 // @jsx: react-jsx
-// @filename: next.d.ts
-declare module "@/lib/db" {
-  import type { Reylo } from "reylo/adapters/postgres";
-  export const db: Reylo;
-}
 // @filename: post-list.tsx
 import type { Row } from "./list_posts.sql";
 export function PostList({ posts }: { posts: Row[] }) {
@@ -122,12 +112,12 @@ export function PostList({ posts }: { posts: Row[] }) {
 }
 // @filename: page.tsx
 // ---cut---
-import { db } from "@/lib/db";
+import { sql } from "reylo/postgres";
 import listPosts from "./list_posts.sql";
 import { PostList } from "./post-list";
 
 export default async function Page() {
-  return <PostList posts={await db.run(listPosts)} />;
+  return <PostList posts={await sql.run(listPosts)} />;
 }
 ```
 

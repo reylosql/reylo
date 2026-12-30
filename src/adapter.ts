@@ -25,7 +25,9 @@ type Client = AnyClient;
 /** What came of a failed statement: nothing past itself, the end of the level it ran in, or of the whole transaction. */
 export type Lost = 0 | 1 | 2;
 /** Runs `f` on a connection inside a transaction on `c`: kept where `f` resolves, undone where it rejects. `gone` says the database has undone the whole of it already, so undoing it may fail. Where `trying`, `f` sends one statement, which needs no transaction on a connection the app holds in none. */
-export type Around = <T>(c: Client, f: (connection: Client) => Promise<T>, gone: () => boolean, trying?: boolean) => Promise<T>;
+export type Around = <T>(c: Client, f: (connection: Client) => Promise<T>, gone: () => boolean, trying?: boolean, start?: Start) => Promise<T>;
+/** How a transaction of Reylo's own drivers opens (src/transactions.ts). */
+export type Start = { readonly isolationLevel?: string | undefined; readonly readOnly?: boolean | undefined; readonly deferrable?: boolean | undefined; /** Ends its wait for the connection. */ readonly signal?: AbortSignal | undefined };
 
 /** What a driver's adapter is made of. */
 export type Kind = {
@@ -55,7 +57,11 @@ export type Kind = {
   readonly lost?: (c: Client, error: any) => Lost | Promise<Lost>;
   /** Where the error alone says that it undid the whole of any transaction its statement was in, as a deadlock's does, the refusal of the statements that were waiting behind it. */
   readonly undone?: (error: unknown) => TransactionError | undefined;
+  /** What Reylo's own drivers make of the methods (src/own-methods.ts). */
+  readonly own?: (tools: Tools) => any;
 };
+/** A level's methods, and what they are made with. */
+export type Tools = { readonly kind: Kind; readonly level: Level; readonly methods: any; /** Holds a transaction open until a call of its own has ended. */ readonly kept: <T>(call: Promise<T>) => Promise<T> };
 
 type Queue = {
   /** The calls on one connection that have not ended. */
@@ -72,7 +78,7 @@ type Queue = {
   undone?: TransactionError | undefined;
 };
 
-type Level = {
+export type Level = {
   readonly client: Client;
   readonly parent?: Level | undefined;
   /** The transaction whose callback opened it, which may be one on another connection, until it ends. */
@@ -151,6 +157,9 @@ const running = (): Storage | undefined => {
   return storage!;
 };
 
+/** Runs `f` as no part of the transaction whose callback it was asked in. */
+export const outside = <T>(f: () => T): T => (storage ? storage.run(undefined as never, f) : f());
+
 /** Refuses a call on a level that has ended, or that a failed statement ended. */
 export function alive(level: Pick<Level, "ended" | "dead">): void {
   if (level.ended) throw new TransactionError("This transaction has ended: await each call on it inside its callback.");
@@ -171,7 +180,7 @@ const waitsForItself = (own: Level | undefined, queue: Queue): boolean =>
  * rollback() too, follows it; and those that waited for one call begin together as it ends, before
  * the app can act on its end.
  */
-async function inTurn<T>(level: Level, alone: boolean, run: () => Promise<T>, signal?: AbortSignal, after = alone): Promise<T> {
+export async function inTurn<T>(level: Level, alone: boolean, run: () => Promise<T>, signal?: AbortSignal, after = alone): Promise<T> {
   const { queue, within } = level;
   if (!queue) return run();
   if (waitsForItself(storage?.getStore(), queue)) throw new TransactionError(INSIDE);
@@ -281,7 +290,9 @@ export function under(client: any): Client {
 export function adapt(kind: Kind, client: Client, batch?: (queries: any) => Promise<unknown[]>): any {
   check(kind.driver, client);
   const level: Level = { client, busy: new Set(), queue: kind.begin && !kind.pool?.(client) ? queueOf(kind.connection?.(client) ?? client, kind.lent) : undefined, within: kind.within && (() => kind.within!(client)), guard: kind.guard };
-  return { ...methods(kind, level), ...(batch && { batch: (queries: unknown) => inTurn(level, true, () => batch(queries)) }) };
+  const own = methods(kind, level);
+  // One of Reylo's own drivers has none, and is the driver's client itself.
+  return batch ? { ...own, batch: (queries: unknown) => inTurn(level, true, () => batch(queries)) } : own;
 }
 
 function methods(kind: Kind, level: Level): any {
@@ -328,8 +339,8 @@ function methods(kind: Kind, level: Level): any {
         }
       }),
     );
-  const transaction = <T>(f: (tx: any) => Promise<T>, trying?: Options): Promise<T> => kept(inTurn(level, true, () => open(kind, level, f, !!trying), trying?.signal, !trying || !!level.parent));
-  return {
+  const transaction = <T>(f: (tx: any) => Promise<T>, trying?: Options, start?: Start): Promise<T> => kept(inTurn(level, true, () => open(kind, level, f, !!trying, start), (trying ?? start)?.signal, !trying || !!level.parent));
+  const own = {
     // What reylo/better-auth reads: the database, and whether a transaction can stay open.
     "~kind": kind,
     run: (query: unknown, params?: unknown, options?: Options) => run(query, params, options),
@@ -343,12 +354,13 @@ function methods(kind: Kind, level: Level): any {
         return { error: read };
       }
     },
-    ...(kind.begin && { transaction: (f: (tx: any) => Promise<unknown>) => transaction(f) }),
+    ...(kind.begin && { transaction: (f: (tx: any) => Promise<unknown>, start?: Start) => transaction(f, undefined, start) }),
   };
+  return kind.own ? kind.own({ kind, level, methods: own, kept }) : own;
 }
 
 /** Marks what a failed statement ended, so that nothing runs outside the transaction it was meant for: a MySQL deadlock undoes it whole, and what follows would commit by itself. */
-async function fail(kind: Kind, level: Level, error: unknown): Promise<void> {
+export async function fail(kind: Kind, level: Level, error: unknown): Promise<void> {
   const lost = kind.aborts ? 1 : ((await kind.lost?.(level.client, error)) ?? 0);
   if (!lost) return;
   let at = level;
@@ -365,7 +377,7 @@ export function appEnded(client: Client): void {
 }
 
 /** Refuses the calls waiting on the app's connection behind a statement that failed in a transaction, which the app may roll back before their turn comes; and wherever its error undid the whole of any transaction. */
-async function refuseWaiting(kind: Kind, { client, queue, within }: Level, error: unknown, trying: boolean): Promise<void> {
+export async function refuseWaiting(kind: Kind, { client, queue, within }: Level, error: unknown, trying: boolean): Promise<void> {
   if (!queue || queue.calls.size < 2) return;
   const undone = kind.undone?.(error);
   // Asked here, before the app has the error, its rollback can't be ahead of the answer.
@@ -374,7 +386,7 @@ async function refuseWaiting(kind: Kind, { client, queue, within }: Level, error
 }
 
 /** `f` in a transaction on the level's connection; where `trying`, one statement, which needs none on a connection that is in no transaction. */
-async function open<T>(kind: Kind, level: Level, f: (tx: any) => Promise<T>, trying: boolean): Promise<T> {
+async function open<T>(kind: Kind, level: Level, f: (tx: any) => Promise<T>, trying: boolean, start?: Start): Promise<T> {
   let tx: Level | undefined;
   const app = level.parent || trying ? level.app : level.within?.() ? level : undefined;
   const caller = running()?.getStore();
@@ -395,7 +407,7 @@ async function open<T>(kind: Kind, level: Level, f: (tx: any) => Promise<T>, try
     }
   };
   try {
-    return await (level.parent ? kind.nest! : kind.begin!)(level.client, work, () => tx?.dead?.gone === true, trying);
+    return await (level.parent ? kind.nest! : kind.begin!)(level.client, work, () => tx?.dead?.gone === true, trying, start);
   } catch (error) {
     if (level.parent && leftIn.delete(error as object)) level.dead ??= { error, gone: false };
     throw error;
@@ -501,9 +513,14 @@ export type SyncKind = {
   readonly say?: (c: Client, sql: string) => unknown;
   /** The driver's own transaction, for a client that takes none in SQL (a Durable Object's storage). */
   readonly around?: <T>(c: Client, f: () => T) => T;
+  /** What Reylo's own driver makes of the methods (src/own-methods.ts). */
+  readonly own?: (tools: SyncTools) => any;
 };
 
-type SyncLevel = { /** Whether a transaction is open under it. */ open?: boolean; ended?: boolean; dead?: Level["dead"]; readonly parent?: SyncLevel | undefined };
+/** A level's methods, and what they are made with. `ready` refuses a call made beside an open transaction, or after its own has ended. */
+export type SyncTools = { readonly kind: SyncKind; readonly client: Client; readonly level: SyncLevel; readonly methods: any; readonly ready: () => void };
+
+export type SyncLevel = { /** Whether a transaction is open under it. */ open?: boolean; ended?: boolean; dead?: Level["dead"]; readonly parent?: SyncLevel | undefined };
 
 /** The level of each connection, so that two adapters over one share it. */
 const syncLevels = /* @__PURE__ */ new WeakMap<object, SyncLevel>();
@@ -519,7 +536,12 @@ export function adaptSync(kind: SyncKind, client: Client): any {
   return syncMethods(kind, client, syncLevelOf(client));
 }
 
-function syncMethods(kind: SyncKind, client: Client, level: SyncLevel): any {
+/** Marks a transaction that a statement's failure undid whole, with those around it. */
+export function undoneWhole({ say }: SyncKind, client: Client, level: SyncLevel, error: unknown): void {
+  if (level.parent && !(error instanceof TypeError || error instanceof TransactionError) && say && ended((sql) => say(client, sql))) for (let at: SyncLevel | undefined = level; at?.parent; at = at.parent) at.dead ??= { error, gone: true };
+}
+
+export function syncMethods(kind: SyncKind, client: Client, level: SyncLevel): any {
   const { driver, say, around } = kind;
   const ready = () => {
     // It would run inside the transaction open under this level, whose rollback would undo it.
@@ -535,11 +557,11 @@ function syncMethods(kind: SyncKind, client: Client, level: SyncLevel): any {
         bound.trace = trace;
         return materialize(q, driver.sync!(client, q, bound));
       } catch (error) {
-        if (level.parent && !(error instanceof TypeError || error instanceof TransactionError) && say && ended((sql) => say(client, sql))) for (let at: SyncLevel | undefined = level; at?.parent; at = at.parent) at.dead ??= { error, gone: true };
+        undoneWhole(kind, client, level, error);
         throw named(q, error);
       }
     });
-  return {
+  const own = {
     "~kind": kind,
     run,
     try(query: unknown, params?: unknown) {
@@ -551,7 +573,7 @@ function syncMethods(kind: SyncKind, client: Client, level: SyncLevel): any {
         return { error: read };
       }
     },
-    transaction(f: (tx: any) => unknown): unknown {
+    transaction(f: (tx: any) => unknown, start?: Start): unknown {
       ready();
       const tx: SyncLevel = { parent: level };
       const body = () => {
@@ -570,9 +592,9 @@ function syncMethods(kind: SyncKind, client: Client, level: SyncLevel): any {
         }
       };
       if (around) return around(client, body);
-      const outermost = !level.parent && opened((sql) => say!(client, sql));
-      const [start, keep, ...undo] = outermost ? OPEN : savepoint();
-      if (start) say!(client, start);
+      const outermost = !level.parent && opened((sql) => say!(client, sql), start?.readOnly);
+      const [first, keep, ...undo] = outermost ? OPEN : savepoint();
+      if (first) say!(client, first);
       try {
         const result = body();
         say!(client, keep!);
@@ -591,6 +613,7 @@ function syncMethods(kind: SyncKind, client: Client, level: SyncLevel): any {
       }
     },
   };
+  return kind.own ? kind.own({ kind, client, level, methods: own, ready }) : own;
 }
 
 /**
@@ -607,7 +630,9 @@ export const isInside = (error: unknown): boolean => says(error, /within a trans
 export const readsOnly = (error: unknown): boolean => says(error, /readonly/i);
 
 /** Opens a transaction on SQLite, or says the connection is in one already. */
-const opened = (say: (sql: string) => unknown): boolean => {
+export const opened = (say: (sql: string) => unknown, readOnly = false): boolean => {
+  // One that only reads takes no write lock, so it holds up no writer.
+  if (readOnly) return begun(() => say("begin"));
   try {
     say(IMMEDIATE);
     return true;

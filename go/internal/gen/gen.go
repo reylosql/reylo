@@ -437,7 +437,7 @@ func parse(out []byte, files []string) (map[string]Descriptor, error) {
 			if n, ok := l.Lengths[prm.Name]; ok {
 				d.Params[i].Length = &n
 			}
-			_, d.Params[i].Cast = l.Types[prm.Name]
+			d.Params[i].Written, d.Params[i].Cast = l.Types[prm.Name]
 		}
 		if d.File == "" && len(files) == 1 {
 			d.File = files[0]

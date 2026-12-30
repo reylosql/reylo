@@ -100,10 +100,12 @@ const comparisonItems: PageListEntry[] = [
 ];
 
 const typescriptItems: PageListEntry[] = [
+  { title: 'Client', href: '/docs/typescript/client' },
   { title: 'API', href: '/docs/typescript/api' },
   { title: 'Primitives', href: '/docs/typescript/primitives' },
   { title: 'Inference', href: '/docs/typescript/inference' },
   { title: 'Dynamic queries', href: '/docs/typescript/dynamic-queries', badge: 'Preview' },
+  { title: 'Adapters', href: '/docs/typescript/adapters' },
   { title: 'Codegen', href: '/docs/typescript/codegen' },
   { title: 'Observability', href: '/docs/typescript/observability' },
 ];

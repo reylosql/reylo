@@ -62,6 +62,21 @@ function prepare(c: AnyClient, q: Q, text: string, one: unknown): Prepared {
   }];
 }
 
+/** The values of a statement, none of them an object: these drivers read one that comes first as named parameters, and give each value after it the place before its own. */
+export function placedValues(values: readonly unknown[]): readonly unknown[] {
+  const plain = (v: unknown) => typeof v !== "object" || v === null || ArrayBuffer.isView(v);
+  if (values.every(plain)) return values;
+  return values.map((v) => {
+    if (plain(v)) return v;
+    // Node before 26.13 reads one of these so too.
+    if (v instanceof ArrayBuffer) return new Uint8Array(v);
+    throw new TypeError("SQLite takes no object as a value. Pass its text, as JSON.stringify() or toISOString() writes it.");
+  });
+}
+
+/** Whether a kept statement is of the database as it was before the app closed it and opened it again, as node:sqlite's open() does. It ran nothing. A trigger may raise the same words, and its error is SQLite's, whose code is another. */
+export const finalized = (error: any): boolean => error?.code === "ERR_INVALID_STATE" && /\bfinalized\b/.test(error.message);
+
 /** better-sqlite3, node:sqlite, bun:sqlite, and the Database of libsql and of Turso's compat module, which have better-sqlite3's API. */
 export const syncSqlite: Driver<"sqlite"> = {
   dialect: "sqlite",
@@ -71,10 +86,11 @@ export const syncSqlite: Driver<"sqlite"> = {
     // Turso's compat Database: a statement of a transaction's ends with it, so none is kept.
     const turso = typeof c.maxWriteReplicationIndex === "function";
     if (turso && typeof c.sync !== "function") tursoValues(q, bound);
-    const text = sent(q, bound.text);
+    const values = placedValues(bound.values), text = sent(q, bound.text);
     const of = kept[q.bigints ?? 0];
     let statements = of.get(c);
-    let prepared = statements?.get(text);
+    const known = statements?.get(text);
+    let prepared = known;
     if (!prepared) {
       // An object only for a read, which can run again (below), with no column named __proto__, whose value better-sqlite3's objects lose.
       prepared = prepare(c, q, text, !turso && q.count && q.readOnly && q.row && moves(q) && !columnNames(q).includes("__proto__"));
@@ -91,8 +107,8 @@ export const syncSqlite: Driver<"sqlite"> = {
       try {
         reader = st.reader;
       } catch {}
-      if (reader === false) return st.run(...bound.values), [];
-      const all = () => (typeof st.values === "function" ? (st.values(...bound.values) ?? []) : st.all(...bound.values));
+      if (reader === false) return st.run(...values), [];
+      const all = () => (typeof st.values === "function" ? (st.values(...values) ?? []) : st.all(...values));
       let rows: unknown;
       try {
         rows = all();
@@ -104,11 +120,21 @@ export const syncSqlite: Driver<"sqlite"> = {
       const exact = q.bigints === 1 || typeof st.setReadBigInts === "function";
       if (!Array.isArray(rows)) throw new TypeError("This database answers through a promise, and this reylo() takes one that answers at once: import the one for its driver.");
       return read(q, rows, names, exact);
+    } catch (error) {
+      if (!known || !finalized(error)) throw error;
+      statements!.clear();
+      return syncSqlite.sync!(c, q, bound);
     } finally {
       if (turso) st.close?.();
     }
   },
 };
+
+/** The rows of a statement on node:sqlite one at a time, on a statement of their own, since one kept may run again before the loop ends. */
+export function* iterateSqlite(c: AnyClient, q: Q, bound: Bound): Generator<unknown, void, undefined> {
+  const [st, names] = prepare(c, q, sent(q, bound.text), false);
+  for (const row of st.iterate(...placedValues(bound.values))) yield read(q, [row], names, true)[0];
+}
 
 /** A Durable Object's `ctx.storage`, whose `sql` runs its statements. */
 export const durableObject: Driver<"sqlite"> = {

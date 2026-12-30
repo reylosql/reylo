@@ -569,9 +569,10 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
             return Err(syn::Error::new(span, format!("use `#[reylo::sqlx::sql]` for the structured parameter `{}` so its input type has a name", param.name)));
         }
         let own = params_partial.and_then(|p| p.fields.iter().find(|f| f.name == param.name));
+        let check = types.json_check(param, own.is_some());
         let this = quote!(&self.#field);
         // What a cast MySQL makes itself holds, past which it would round the value.
-        let limit = param.cast.as_ref().filter(|_| dialect == Dialect::Mysql).and_then(|_| types.limit(&param.ty));
+        let limit = param.cast.as_ref().filter(|cast| dialect == Dialect::Mysql && types::cuts(&param.ty, cast)).and_then(|_| types.limit(&param.ty));
         let (ty, encode) = match own {
             Some(own) => {
                 let written = &own.ty;
@@ -600,7 +601,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
                         let index = declared_count;
                         declared_count += 1;
                         let text = types.takes_label(&param.ty);
-                        let (item, codec) = declared_param(index, param, &shape, borrowed, text, &types.rules(&param.ty));
+                        let (item, codec) = declared_param(index, param, &shape, borrowed, text, check.as_ref());
                         if let Some(codec) = codec {
                             vector_binds = true;
                             halfvec_binds |= codec == types::Codec::HalfVector;
@@ -617,6 +618,11 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
                 // Repeated placeholders bind once per occurrence. Only sqlx 0.9 can take
                 // a reference to the field without borrowing it for the life of a stream.
                 let encode = match shape.innermost().1 {
+                    _ if check.is_some() => shape.encode_leaves(this, &|_, _, v| check.as_ref().map(|check| check.value(v)).unwrap_or_default()),
+                    types::Leaf::Json(Some(_)) => {
+                        let name = &param.name;
+                        shape.encode_leaves(this, &|_, _, v| quote!(::reylo::sqlx::types::Json(::reylo::__private::written(#name, #v))))
+                    }
                     types::Leaf::Plain | types::Leaf::Json(_) if expression && limit.is_none() => match uses.get(&param.name).copied() {
                         Some(2..) if options.sqlx_0_8 => shape.encode(this),
                         Some(2..) => this,
@@ -1131,7 +1137,7 @@ fn column_refusal(column: &Column, ty: &TokenStream, uuid: Option<&str>) -> Toke
 /// JSON takes any value serde writes, as sqlx's `Json`; a cidr converts into its network type
 /// and is declared a cidr; a vector or a halfvec goes through reylo's codec. With the codec the
 /// parameter's kind takes, for `vector_bind_items`.
-fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: bool, text: bool, rules: &[TokenStream]) -> (TokenStream, Option<types::Codec>) {
+fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: bool, text: bool, check: Option<&types::JsonCheck>) -> (TokenStream, Option<types::Codec>) {
     let ident = format_ident!("__ReyloParam{}", index);
     let (ty, leaf) = shape.innermost();
     let ty = if borrowed { quote!(::std::string::String) } else { ty.clone() };
@@ -1166,16 +1172,28 @@ fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: b
             };
             (accepts, Some(*codec), body)
         }
-        types::Leaf::Json(_) => {
+        types::Leaf::Json(_) if check.is_some() => {
+            let value = check.map(|check| check.value(quote!(self)));
             let body = quote! {
-                impl<T: ::core::clone::Clone + ::reylo::serde::Serialize> #ident for T {
-                    type Bound = ::reylo::sqlx::types::Json<T>;
+                impl<T: ::reylo::serde::Serialize> #ident for T {
+                    type Bound = ::reylo::sqlx::types::Json<::reylo::__private::Checked>;
                     fn bound(&self) -> Self::Bound {
-                        ::reylo::sqlx::types::Json(::core::clone::Clone::clone(self))
+                        #value
                     }
                 }
             };
-            ("a `Clone` value serde writes".to_string(), None, body)
+            ("a value serde writes".to_string(), None, body)
+        }
+        types::Leaf::Json(_) => {
+            let body = quote! {
+                impl<T: ::reylo::serde::Serialize> #ident for T {
+                    type Bound = ::reylo::sqlx::types::Json<::reylo::__private::Checked>;
+                    fn bound(&self) -> Self::Bound {
+                        ::reylo::sqlx::types::Json(::reylo::__private::written(#name, self))
+                    }
+                }
+            };
+            ("a value serde writes".to_string(), None, body)
         }
         types::Leaf::Declared(wrapper) => {
             let body = quote! {
@@ -1200,22 +1218,24 @@ fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: b
             (format!("a `Clone` type that converts into `{shown}`"), None, body)
         }
         types::Leaf::Structured { many: false } => {
+            let text = check.map_or_else(|| quote!(::reylo::__private::json_text(self)), |check| check.value(quote!(self)));
             let body = quote! {
                 impl<T: ::reylo::serde::Serialize> #ident for T {
                     type Bound = ::reylo::__private::JsonText;
                     fn bound(&self) -> Self::Bound {
-                        ::reylo::__private::own_rows(#name, false, &[#(#rules),*], self)
+                        #text
                     }
                 }
             };
             ("a value serde writes".to_string(), None, body)
         }
         types::Leaf::Structured { many: true } => {
+            let text = check.map_or_else(|| quote!(::reylo::__private::json_text(self)), |check| check.value(quote!(self)));
             let body = quote! {
                 impl<T: ::reylo::serde::Serialize> #ident for ::std::vec::Vec<T> {
                     type Bound = ::reylo::__private::JsonText;
                     fn bound(&self) -> Self::Bound {
-                        ::reylo::__private::own_rows(#name, true, &[#(#rules),*], self)
+                        #text
                     }
                 }
             };
@@ -1626,7 +1646,7 @@ mod tests {
         // Each into the Rust type the module writes, text into a `String`, and JSON as sqlx's `Json`.
         assert!(module.contains("trait__ReyloParam0{typeBound;fnbound(&self)->Self::Bound;}"), "{module}");
         assert!(module.contains("impl<T:::core::clone::Clone+::core::convert::Into<i32>>__ReyloParam0forT{typeBound=i32;"), "{module}");
-        assert!(module.contains("impl<T:::core::clone::Clone+::reylo::serde::Serialize>__ReyloParam2forT{typeBound=::reylo::sqlx::types::Json<T>;"), "{module}");
+        assert!(module.contains("impl<T:::reylo::serde::Serialize>__ReyloParam2forT{typeBound=::reylo::sqlx::types::Json<::reylo::__private::Checked>;"), "{module}");
         // An array is bound as one whatever the field's spelling, each element an `Option` or a value.
         assert!(module.contains(".bind(__ReyloArray1_0::items(&self.names).iter().map(|v|(&&__ReyloAt(v)).reylo_at().map(|v|(&&__ReyloText1(v)).reylo_text())).collect::<::std::vec::Vec<_>>())"), "{module}");
         assert!(module.contains(".bind((&&__ReyloText3(&self.title)).reylo_text())"), "{module}");

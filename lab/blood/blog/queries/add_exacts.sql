@@ -1,0 +1,1 @@
+insert into exacts :exacts::rows(id int not null, amount numeric(5, 2) not null, amounts numeric(5, 2)[] not null, at timestamptz(3) not null, clock time(0) not null, span interval(3) not null, part priced)

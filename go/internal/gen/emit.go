@@ -56,8 +56,8 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 		card = q.desc.Result.Cardinality
 		slots = q.desc.Result.Columns
 	}
-	if p.codecs.Nested && p.target == pgx {
-		for _, s := range slices.Concat(slots, q.desc.Params) {
+	for _, s := range slices.Concat(slots, q.desc.Params) {
+		if s.Type.widen(); p.codecs.Nested && p.target == pgx {
 			s.Type.flatten()
 		}
 	}
@@ -737,6 +737,8 @@ func (m *mapper) written(s Slot, goType, field string) string {
 		return use("reyloDayText", field)
 	case (t.Kind == "datetime" || t.Kind == "instant") && m.pkg.dialect == "mysql":
 		return use("reyloTimeArg", cut(field))
+	case m.pkg.dialect == "mysql" && s.Cast && m.holds(t) != "":
+		return m.heldWhole(t, goType, field)
 	case t.Kind == "decimal" && m.pkg.dialect == "mysql" && s.Cast && m.limited(t):
 		return m.keptText(t, m.asText(t, goType, field))
 	case t.Kind == "decimal" && m.pkg.dialect == "mysql" && m.pkg.codec(t) == "string":
@@ -884,6 +886,11 @@ func (m *mapper) sqlMember(t *Type, goType, field string) string {
 			return use("reyloLabelOrNull")
 		}
 		return use("reyloLabel")
+	case m.pkg.dialect == "mysql" && t.Kind == "string" && m.holds(t) != "":
+		return m.heldWhole(t, goType, field)
+	case m.pkg.dialect == "mysql" && t.Kind == "bytes" && m.holds(t) != "":
+		field = m.holds(t) + ", " + field
+		return use("reyloHexHeld")
 	case t.Kind == "decimal" && m.pkg.dialect == "mysql" && m.limited(t):
 		return m.keptText(t, m.asText(t, goType, field))
 	case t.Kind == "decimal" && m.pkg.dialect == "mysql" && base == "string":
@@ -907,6 +914,9 @@ func (m *mapper) sqlMember(t *Type, goType, field string) string {
 	case t.Kind == "float" && m.pkg.dialect == "sqlite":
 		pointer()
 		return use("reyloSQLiteReal")
+	case t.Kind == "float" && m.pkg.dialect == "mysql":
+		pointer()
+		return use("reyloMySQLFloat")
 	case t.number() && m.pkg.dialect == "sqlite":
 		pointer()
 		return use("reyloSQLiteNumberMember")

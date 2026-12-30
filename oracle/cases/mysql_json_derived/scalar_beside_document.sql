@@ -1,0 +1,1 @@
+select u.id, (select json_object('label', a.label, 'd', d.doc) from posts p left join labels a on a.id = p.id + 1 join (select id, json_object('s', score) as doc from posts) d on d.id = p.id where p.user_id = u.id order by p.id desc limit 1) as doc from users u left join events t on t.id = u.id + 5

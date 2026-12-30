@@ -1,0 +1,1 @@
+select u.id, (select json_arrayagg(q.label) from (select p.id, a.label from posts p left join (select id, user_id, coalesce(note, title) as label from posts) a on a.id = p.id + 1) q) as labels from users u

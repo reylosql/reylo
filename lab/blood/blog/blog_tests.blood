@@ -10,7 +10,7 @@ priv struct NoDatabase { say: str }
 
 // Tests run at once, so each keeps to rows of its own.
 test "a row is one, maybe one, or many, as its statement returns" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
         let pool = sql.pg.Pool.open_url(url())?
         defer pool.close()
         provide { sql.pg.Pooled(pool) } {
@@ -50,7 +50,7 @@ test "a row is one, maybe one, or many, as its statement returns" {
 }
 
 test "every type reads back as it was written" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
         let pool = sql.pg.Pool.open_url(url())?
         defer pool.close()
         provide { sql.pg.Pooled(pool) } {
@@ -89,7 +89,7 @@ test "every type reads back as it was written" {
 }
 
 test "a list of rows goes in with one statement" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
         let pool = sql.pg.Pool.open_url(url())?
         defer pool.close()
         provide { sql.pg.Pooled(pool) } {
@@ -124,7 +124,7 @@ test "a list of rows goes in with one statement" {
 }
 
 test "a transaction rolls back what its queries wrote" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
         let pool = sql.pg.Pool.open_url(url())?
         defer pool.close()
         provide { sql.pg.Pooled(pool) } {

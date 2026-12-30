@@ -10,6 +10,13 @@ mod names_and_titles {}
 #[reylo::sql("select count(*) as n from users")]
 mod count_users {}
 
+/// MySQL sends each of these as an INT or a BIGINT, by how it runs the statement.
+#[reylo::sql("select author_id, max(id) as newest from posts group by author_id")]
+mod newest_posts {}
+
+#[reylo::sql("select 1 as place, id from posts union select 2, 9 order by place, id")]
+mod ranked {}
+
 #[reylo::sql("select coalesce(nickname, name) as display from users order by id")]
 mod display_names {}
 
@@ -152,6 +159,9 @@ mod swapped {
 #[reylo::sql("select * from contacts")]
 mod all_contacts {}
 
+#[reylo::sql(r#"select cast(:prefs::json('{"type":"object","properties":{"size":{"type":"integer","minimum":9},"theme":{"type":"string","default":"light"}},"required":["size"],"additionalProperties":false}') as char) as prefs"#)]
+mod echo_size {}
+
 #[tokio::main]
 async fn main() -> Result<(), sqlx::Error> {
     let pool = sqlx::MySqlPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL names the demo database")).await?;
@@ -169,6 +179,11 @@ async fn main() -> Result<(), sqlx::Error> {
 
     let n: i64 = count_users::Query.run(&pool).await?.n;
     println!("2. count(*)     {n}");
+
+    let newest = newest_posts::Query.run(&pool).await?;
+    let ranked: Vec<i64> = ranked::Query.run(&pool).await?.into_iter().map(|row| row.place).collect();
+    let id: i64 = newest[0].newest;
+    assert_eq!((id, ranked), (2, vec![1, 1, 2]));
 
     let rows = display_names::Query.run(&pool).await?;
     let display: &String = &rows[1].display;
@@ -225,6 +240,12 @@ async fn main() -> Result<(), sqlx::Error> {
     let (theme, font_size, tabs): (&String, i64, &Option<Vec<String>>) = (&prefs.theme, prefs.font_size, &prefs.tabs);
     assert_eq!((theme.as_str(), font_size, tabs), ("light", 12, &None));
     println!("10. json schema {:?}", prefs.0);
+
+    // A JSON parameter is held to the schema in its cast before it is sent.
+    let sized = |size| echo_size::Query { prefs: reylo::sqlx::types::Json(echo_size::Prefs { size, theme: None }) };
+    assert_eq!(sized(9).run(&pool).await?.prefs.as_deref(), Some(r#"{"size": 9, "theme": "light"}"#));
+    let refused = sized(8).run(&pool).await.unwrap_err().to_string();
+    assert!(refused.ends_with("the parameter prefs at /size must be at least 9"), "{refused}");
 
     let titles: Vec<String> = author_posts::Query { author: 1 }.run(&pool).await?.into_iter().map(|r| r.title).collect();
     assert_eq!(titles, ["hello", "again"]);

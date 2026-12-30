@@ -25,6 +25,8 @@ sqlx08 = { package = "sqlx", version = "0.8", default-features = false, features
 serde = { version = "1", features = ["derive"] }
 # Without float_roundtrip, a number inside JSON can be read as the `f64` beside its own.
 serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
+# The regular expressions of a JSON Schema's `pattern`, which are ECMAScript's (src/json_schema.rs).
+regress = "0.12"
 # The rows a statement returns, read one at a time: `.run()` stops at a second row its
 # cardinality allows none of, and `.stream()` hands them on as they arrive.
 futures-core = { version = "0.3", default-features = false, features = ["alloc"] }
