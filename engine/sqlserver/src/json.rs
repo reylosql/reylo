@@ -110,8 +110,10 @@ struct Level {
     group_by: String,
     /// Whether each group holds an input row, as a plain one does. A total may have none.
     holds_row: bool,
-    /// The result expressions share a probe, and an aggregate's inputs share an ungrouped one.
+    /// The result expressions share a probe, but for those that may aggregate an outer query's rows, which
+    /// makes that query one total: they share another. An aggregate's inputs share an ungrouped one.
     probe: Option<usize>,
+    totals: Option<usize>,
     inputs: Option<usize>,
     /// The levels around this one, nearest last, whose names a correlated value may read.
     outer: Vec<Scope>,
@@ -175,7 +177,7 @@ fn level(select: &sqlparser::ast::Select, outer: Vec<Scope>) -> Level {
         g => format!(" {g}"),
     };
     let from = from.iter().map(TableWithJoins::to_string).collect::<Vec<_>>().join(", ");
-    Level { scope: Scope { from, names, sets }, group_by, outer, holds_row, probe: None, inputs: None, kept: crate::nulls::filtered_by(select), kept_rows }
+    Level { scope: Scope { from, names, sets }, group_by, outer, holds_row, probe: None, totals: None, inputs: None, kept: crate::nulls::filtered_by(select), kept_rows }
 }
 
 /// Whether an expression calls an aggregate that is not certain to be of the query whose FROM gives `names`
@@ -193,45 +195,36 @@ fn calls_theirs(expr: &Expr, names: &[String]) -> bool {
 /// APPLY exposes the enclosing rows without flattening their names into the inner FROM.
 fn probe_sql(l: &Level, values: &[Expr]) -> String {
     let own = if l.scope.from.is_empty() { String::new() } else { format!(" FROM {}{}", l.scope.from, l.group_by) };
-    let mut outer = l.outer.iter().filter(|s| !s.from.is_empty());
-    let first = outer.next();
-    let between: Vec<&Scope> = outer.rev().collect();
+    let outer = l.outer.iter().rev().filter(|s| !s.from.is_empty());
     // SQL Server refuses an aggregate on the right of APPLY that groups the left's rows (4101). A value that
     // may call one is a scalar subquery of its own, which the server says may be NULL whatever it holds.
-    let apart: Vec<bool> = values.iter().map(|e| first.is_some() && calls_theirs(e, &l.scope.names)).collect();
-    let items: Vec<String> = values.iter().zip(&apart).enumerate().filter(|(_, (_, apart))| !**apart).map(|(i, (e, _))| format!("{e} AS [v{i}]")).collect();
-    let mut sql = format!("SELECT {}{own}", items.join(", "));
-    let applied = |Scope { from, names, .. }: &Scope, sql: &str, list: &dyn Fn(&str) -> String| {
+    let mut scopes = outer.clone();
+    if let Some(first) = scopes.next_back().filter(|_| values.iter().any(|e| calls_theirs(e, &l.scope.names))) {
+        let scalar = |e: &Expr| scopes.clone().fold(format!("(SELECT {e}{own})"), |sql, scope| format!("(SELECT {sql} FROM {})", scope.from));
+        let items = values.iter().map(scalar).collect::<Vec<_>>().join(", ");
+        return format!("SELECT {items} FROM {}", first.from);
+    }
+    let items = values.iter().enumerate().map(|(i, e)| format!("{e} AS [v{i}]")).collect::<Vec<_>>().join(", ");
+    let mut sql = format!("SELECT {items}{own}");
+    for Scope { from, names, .. } in outer {
         let mut alias = String::from("__reylo");
         while names.iter().any(|name| name.eq_ignore_ascii_case(&alias)) {
             alias.push('_');
         }
-        let apply = if items.is_empty() { String::new() } else { format!(" CROSS APPLY ({sql}) AS [{alias}]") };
-        format!("SELECT {} FROM {from}{apply}", list(&alias))
-    };
-    for scope in between.iter().copied() {
-        sql = applied(scope, &sql, &|alias| format!("[{alias}].*"));
+        sql = format!("SELECT [{alias}].* FROM {from} CROSS APPLY ({sql}) AS [{alias}]");
     }
-    let Some(first) = first else { return sql };
-    let scalar = |e: &Expr| between.iter().fold(format!("(SELECT {e}{own})"), |sql, scope| format!("(SELECT {sql} FROM {})", scope.from));
-    applied(first, &sql, &|alias| match apart.contains(&true) {
-        false => format!("[{alias}].*"),
-        true => values.iter().zip(&apart).enumerate().map(|(i, (e, apart))| if *apart { scalar(e) } else { format!("[{alias}].[v{i}]") }).collect::<Vec<_>>().join(", "),
-    })
+    sql
 }
 
 impl Builder<'_> {
     /// Adds `e` to `level`'s probe, which this call makes where the level has none yet.
     fn ask(&mut self, e: &Expr, level: &mut Level) -> Asked {
-        let probe = match level.probe {
-            Some(at) => at,
-            None => {
-                let at = self.probes.len();
-                self.probes.push((level.clone(), Vec::new()));
-                level.probe = Some(at);
-                at
-            }
-        };
+        let theirs = level.outer.iter().any(|s| !s.from.is_empty()) && calls_theirs(e, &level.scope.names);
+        let probe = (if theirs { level.totals } else { level.probe }).unwrap_or_else(|| {
+            self.probes.push((level.clone(), Vec::new()));
+            self.probes.len() - 1
+        });
+        *(if theirs { &mut level.totals } else { &mut level.probe }) = Some(probe);
         let values = &mut self.probes[probe].1;
         let index = values.iter().position(|value| value == e).unwrap_or(values.len());
         if index == values.len() {
@@ -420,7 +413,7 @@ impl Builder<'_> {
 
     /// What `read` reads of `level`'s rows before its GROUP BY, in a probe of theirs.
     fn of_rows<T>(&mut self, level: &mut Level, read: impl FnOnce(&mut Self, &mut Level) -> T) -> T {
-        let mut rows = Level { probe: level.inputs, kept: level.kept_rows.clone(), ..level.clone() };
+        let mut rows = Level { probe: level.inputs, totals: None, kept: level.kept_rows.clone(), ..level.clone() };
         rows.group_by.clear();
         rows.scope.sets = false;
         let value = read(self, &mut rows);
@@ -934,8 +927,9 @@ mod tests {
         assert_eq!(p.probes, ["SELECT [__reylo_].* FROM amounts __reylo CROSS APPLY (SELECT cost AS [v0]) AS [__reylo_]"]);
         let p = planned("select (select sum(amount) as s, max(c.id) as m from orders o for json path) as doc from customers c");
         assert_eq!(p.probes, ["SELECT (SELECT sum(amount) FROM orders o), (SELECT max(c.id) FROM orders o) FROM customers c"]);
-        // One surely the subquery's own stands beside its columns, whose NULLs the server then says.
+        // One surely the subquery's own stands beside its columns, whose NULLs the server then says, and one
+        // that may be the outer query's is asked apart.
         let p = planned("select (select o.status, count(*) as n, sum(amount) as s, max(o.id) as m from orders o where o.customer_id = c.id group by o.status for json path) as doc from customers c");
-        assert_eq!(p.probes[0], "SELECT [__reylo].[v0], [__reylo].[v1], (SELECT sum(amount) FROM orders o GROUP BY o.status), [__reylo].[v3] FROM customers c CROSS APPLY (SELECT o.status AS [v0], count(*) AS [v1], max(o.id) AS [v3] FROM orders o GROUP BY o.status) AS [__reylo]");
+        assert_eq!(p.probes[..2], ["SELECT [__reylo].* FROM customers c CROSS APPLY (SELECT o.status AS [v0], count(*) AS [v1], max(o.id) AS [v2] FROM orders o GROUP BY o.status) AS [__reylo]", "SELECT (SELECT sum(amount) FROM orders o GROUP BY o.status) FROM customers c"]);
     }
 }
