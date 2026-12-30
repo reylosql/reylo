@@ -312,56 +312,26 @@ insert into users :users::rows(name text not null, email text)
 
 ## Structured parameters [#structured-parameters]
 
-Cast a parameter to `::rows(…)` for an array of objects, or `::row(…)` for one object. Put it right after `insert into <table>`, and Reylo generates the column list from the descriptor:
+Cast a parameter to `::rows(…)` for an array of objects, or `::row(…)` for one object. Mark a member with `?`, and a row that leaves it out takes the column's default:
 
-```ts twoslash tab="main.ts (Postgres)" dialect="postgres"
+```ts twoslash tab="main.ts"
 import addUsers from "./add_users.sql";
 
-const created = await addUsers.run(db, {
-  users: [
-    { name: "Ada", email: "ada@example.com", role: "admin" },
-    { name: "Grace" }, // role takes its database default; email stores NULL
-    { name: "Linus", email: null }, // explicit null stores NULL
-  ],
-});
-```
-
-```ts twoslash tab="main.ts (MySQL)" dialect="mysql"
-import addUsers from "./add_users.sql";
-
-// every row passes the same keys; omitting role uses its database default
 await addUsers.run(db, {
-  users: [
-    { name: "Ada", email: "ada@example.com" },
-    { name: "Linus", email: null }, // explicit null stores NULL
-  ],
-});
-```
-
-```ts twoslash tab="main.ts (SQLite)" dialect="sqlite"
-import addUsers from "./add_users.sql";
-
-const created = await addUsers.run(db, {
-  users: [
-    { name: "Ada", email: "ada@example.com", role: "admin" },
-    { name: "Grace" }, // role takes its database default; email stores NULL
-    { name: "Linus", email: null }, // explicit null stores NULL
-  ],
+  users: [{ name: "Ada" }, { name: "Grace" }], // role takes its default
 });
 ```
 
 ```sql tab="add_users.sql (Postgres)" file="add_users.sql" dialect="postgres"
-insert into users :users::rows(name text not null, email text, role? user_role not null)
-returning id, name, email, role
+insert into users :users::rows(name text not null, role? user_role not null)
 ```
 
 ```sql tab="add_users.sql (MySQL)" file="add_users.sql" dialect="mysql"
-insert into users :users::rows(name text not null, email varchar(255), role? enum('admin', 'member') not null)
+insert into users :users::rows(name text not null, role? enum('admin', 'member') not null)
 ```
 
 ```sql tab="add_users.sql (SQLite)" file="add_users.sql" dialect="sqlite"
-insert into users :users::rows(name text not null, email text, role? text not null)
-returning id, name, email, role
+insert into users :users::rows(name text not null, role? text not null)
 ```
 
 Each member writes `name[?] type [not null]`, and can carry a [JSON Schema cast](#json-parameters) like `jsonb('…')`:
