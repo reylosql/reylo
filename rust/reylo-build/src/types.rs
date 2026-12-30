@@ -384,6 +384,13 @@ impl Place {
         Place { path: format!("{}_item", self.path), ..self.element() }
     }
 
+    /// A field of a composite type or a table's row, named after the field, and after its type too where
+    /// another item has that name.
+    fn field(of: &Type, name: &str) -> Place {
+        let of = of.label.as_deref().filter(|of| *of != "record").map(|of| unquoted(qualified(of).1));
+        Place { name: name.into(), path: of.map_or_else(|| name.into(), |of| format!("{of}_{name}")), one: false }
+    }
+
     /// The value of `key` in the object that stands here.
     fn inside(&self, key: &str) -> Place {
         Place { name: format!("{}_{key}", self.name), path: format!("{}_{key}", self.path), one: false }
@@ -399,6 +406,7 @@ impl std::fmt::Display for Place {
 /// An item the module holds, waiting for its name: its stand-in, the name it takes where no other
 /// item wants it, the one it takes where another does, and for one element of a list, the singular
 /// it takes instead where no other item has that name.
+#[derive(Clone)]
 struct Named {
     stand_in: Ident,
     base: String,
@@ -406,6 +414,7 @@ struct Named {
     singular: Option<String>,
 }
 
+#[derive(Clone)]
 struct Composite {
     ident: Ident,
     serialize: bool,
@@ -419,6 +428,7 @@ struct Composite {
 
 /// A Postgres enum type a generated file declares once, in its schema's module, for every query
 /// of the file that reads or binds it.
+#[derive(Clone)]
 pub struct SharedEnum {
     /// The type, as `public.mood`.
     pub qualified: String,
@@ -462,6 +472,7 @@ impl Finished {
 
 /// The Rust types of one statement, and the items they need: an enum per database enum, a struct
 /// per JSON object the statement builds.
+#[derive(Clone)]
 pub struct Types {
     dialect: Dialect,
     options: Options,
@@ -481,6 +492,10 @@ pub struct Types {
     enums: HashMap<String, EnumRef>,
     /// Each Postgres composite already written, keyed by its label and fields.
     composites: HashMap<String, Composite>,
+    /// Each object of a JSON Schema already written, by where it stands and its schema.
+    objects: HashMap<String, Ident>,
+    /// The composites a document holds as a struct of its own.
+    apart: BTreeSet<String>,
     /// Each generated hidden Postgres codec wrapper already written, by key → wrapper ident.
     codec_wrappers: HashMap<String, Ident>,
     named: Vec<Named>,
@@ -499,7 +514,7 @@ impl Types {
 
     pub(crate) fn with_features(dialect: Dialect, features: Features, domains: BTreeMap<String, String>, span: Span, shared: bool) -> Types {
         let Features { options, jiff, sqlx_durations, codecs } = features;
-        Types { dialect, options, jiff, jiff_durations: jiff && !sqlx_durations, codecs, domains, span, shared, items: Vec::new(), shared_enums: Vec::new(), enums: HashMap::new(), composites: HashMap::new(), codec_wrappers: HashMap::new(), named: Vec::new(), serialize: true, compares: true, vector_wire: false, halfvec_wire: false }
+        Types { dialect, options, jiff, jiff_durations: jiff && !sqlx_durations, codecs, domains, span, shared, items: Vec::new(), shared_enums: Vec::new(), enums: HashMap::new(), composites: HashMap::new(), objects: HashMap::new(), apart: BTreeSet::new(), codec_wrappers: HashMap::new(), named: Vec::new(), serialize: true, compares: true, vector_wire: false, halfvec_wire: false }
     }
 
     /// The items, each named: a name another item, `Row`, `Params`, `Query` or one of `taken` (the
@@ -1174,7 +1189,7 @@ impl Types {
             if let Some(other) = seen.insert(field.to_string(), f.name.clone()) {
                 return Err(syn::Error::new(self.span, format!("{label}'s fields {:?} and {:?} are both the Rust field {field}: rename one", other, f.name)));
             }
-            let inner_shape = self.value(&f.ty, &Place::new(&f.name), Use::Column)?;
+            let inner_shape = self.value(&f.ty, &Place::field(t, &f.name), Use::Column)?;
             let shape = if f.nullable { Shape::Option(Box::new(inner_shape)) } else { inner_shape };
             let field_ty = shape.ty();
             let raw_key = &f.name;
@@ -1893,6 +1908,11 @@ impl Types {
             let value = value.unwrap_or_else(|| quote!(::reylo::serde_json::Value));
             return Ok(Some(quote!(::std::collections::BTreeMap<::std::string::String, #value>)));
         }
+        // A table's row may stand at two places of a document, whose columns are of one place.
+        let written = format!("{}\0{}", label.path, serde_json::to_string(m).unwrap_or_default());
+        if let Some(ident) = self.objects.get(&written) {
+            return Ok(Some(quote!(#ident)));
+        }
         let mut idents = BTreeSet::new();
         let mut fields = Vec::new();
         for (key, property) in properties {
@@ -1925,6 +1945,7 @@ impl Types {
             #[serde(crate = "::reylo::serde")]
             pub struct #ident { #(#fields,)* }
         ));
+        self.objects.insert(written, ident.clone());
         Ok(Some(quote!(#ident)))
     }
 

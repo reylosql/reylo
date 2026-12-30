@@ -187,18 +187,8 @@ impl Types {
             return self.any(t, place);
         }
         if t.label.as_deref().is_some_and(|name| name != "record") {
-            let key = Self::composite_key(t, s);
-            if self.pg_composite(t, s, place).is_ok() {
-                let shapes = s.fields.iter().map(|f| self.slot(&f.ty, f.nullable, &Place::new(&f.name))).collect::<syn::Result<Vec<_>>>()?;
-                let composite = self.composites.get_mut(&key).expect("a composite just written");
-                if composite.fields.iter().zip(&shapes).all(|((_, _, column), shape)| column.to_string() == shape.ty().to_string()) {
-                    let ident = composite.ident.clone();
-                    if !std::mem::replace(&mut composite.read, true) {
-                        let read = self.object_impl(&ident, &s.fields, &idents, &shapes);
-                        self.items.push(read);
-                    }
-                    return Ok(built(&ident));
-                }
+            if let Some(shared) = self.composite(t, s, &idents, place)? {
+                return Ok(built(&shared));
             }
         }
         let outer = (self.serialize, self.compares);
@@ -230,6 +220,38 @@ impl Types {
         Ok(built(&ident))
     }
 
+    /// The struct a column of the composite type or the table's row `t` is, where every field is the
+    /// same type inside a document. One that isn't leaves nothing of the attempt in the module.
+    fn composite(&mut self, t: &Type, s: &StructType, idents: &[Ident], place: &Place) -> syn::Result<Option<Ident>> {
+        // Any JSON holds its null itself, where a column's NULL is the row's.
+        let mut s = s.clone();
+        for f in &mut s.fields {
+            f.nullable &= !matches!(&f.ty.kind, Kind::Json(j) if j.schema.is_none());
+        }
+        let key = Self::composite_key(t, &s);
+        if self.apart.contains(&key) {
+            return Ok(None);
+        }
+        let before = self.clone();
+        // A type a column can't have, as a multirange, is one a document may hold.
+        if self.pg_composite(t, &s, place).is_ok() {
+            let shapes = s.fields.iter().map(|f| self.slot(&f.ty, f.nullable, &Place::field(t, &f.name))).collect::<syn::Result<Vec<_>>>()?;
+            let composite = self.composites.get_mut(&key).expect("a composite just written");
+            if composite.fields.iter().zip(&shapes).all(|((_, _, column), shape)| column.to_string() == shape.ty().to_string()) {
+                let ident = composite.ident.clone();
+                if !std::mem::replace(&mut composite.read, true) {
+                    let read = self.object_impl(&ident, &s.fields, idents, &shapes);
+                    self.items.push(read);
+                }
+                return Ok(Some(ident));
+            }
+        }
+        let mut apart = std::mem::take(&mut self.apart);
+        apart.insert(key);
+        *self = Types { apart, ..before };
+        Ok(None)
+    }
+
     /// Reads an object as the struct `ident`, each field by its key.
     fn object_impl(&self, ident: &Ident, fields: &[Field], idents: &[Ident], shapes: &[Shape]) -> TokenStream2 {
         let db = self.database();
@@ -248,7 +270,7 @@ impl Types {
         });
         quote! {
             impl ::reylo::__private::document::Object<#db> for #ident {
-                fn read<'de, A: ::reylo::serde::de::MapAccess<'de>>(mut json: ::reylo::__private::document::Fields<'_, 'de, A>) -> ::core::result::Result<Self, A::Error> {
+                fn read<'de, __Map: ::reylo::serde::de::MapAccess<'de>>(mut json: ::reylo::__private::document::Fields<'_, 'de, __Map>) -> ::core::result::Result<Self, __Map::Error> {
                     #(let mut #locals = ::core::option::Option::None;)*
                     while let ::core::option::Option::Some(key) = json.key()? {
                         match ::core::convert::AsRef::<str>::as_ref(&key) {
@@ -520,6 +542,46 @@ mod tests {
     }
 
     #[test]
+    fn rows_of_two_tables_name_their_columns_types_apart() {
+        let options = Options::default();
+        let schema = serde_json::json!({ "type": "object", "properties": { "theme": { "type": "string" } }, "required": ["theme"], "additionalProperties": false });
+        let json = |schema| Type::new(Kind::Json(reylo_engine_core::types::JsonType { schema }));
+        let listed = |values: &[&str]| Type::string_of(values.iter().map(|v| v.to_string()).collect());
+        let row = |table: &str, values: &[&str], more: &[(&str, Type, bool)]| object(&[&[("status", listed(values), false), ("meta", json(None), true)], more].concat()).named(table);
+        // The same row twice, one of them of a left join, and another table's with columns of the same names.
+        let (users, posts) = (row("public.users", &["new", "gone"], &[]), row("public.posts", &["draft", "live"], &[]));
+        let document = object(&[("a", users.clone(), false), ("b", users, true), ("c", posts, false)]);
+        let (_, _, items) = built(Dialect::Postgres, options, Slot::non_null(document)).unwrap();
+        for item in ["pubenumUsersStatus{", "pubenumPostsStatus{", "pubmeta:serde_json::Value", "puba:Users,", "pubb:Option<Users>,", "pubc:Posts,"] {
+            assert!(items.contains(item), "{item}: {items}");
+        }
+        // A checked JSON column is the value alone inside a document, so its row is a struct of the document's own.
+        let prefs = [("prefs", json(Some(schema.clone())), true)];
+        let (users, posts) = (row("public.users", &["new", "gone"], &prefs), row("public.posts", &["draft", "live"], &prefs));
+        let document = object(&[("a", users.clone(), false), ("b", users.clone(), true), ("c", posts, false)]);
+        let (_, _, items) = built(Dialect::Postgres, options, Slot::non_null(document)).unwrap();
+        for item in ["pubprefs:Option<DocsAPrefs>", "pubprefs:Option<DocsBPrefs>", "pubprefs:Option<DocsCPrefs>"] {
+            assert!(items.contains(item), "{item}: {items}");
+        }
+        assert!(!items.contains("PgBinary"), "{items}");
+        // As two columns, a row that differs in what may be null alone is two structs of one object.
+        let mut left = users.clone();
+        if let Kind::Struct(s) = &mut left.kind {
+            s.fields[0].nullable = true;
+        }
+        let mut types = Types::new(Dialect::Postgres, options, BTreeMap::new(), Span::call_site(), false);
+        types.column(&users, false, "a").unwrap();
+        types.column(&left, true, "b").unwrap();
+        types.finish(&BTreeSet::new()).unwrap();
+        // An object named as the reader's own parameters might be.
+        let mut types = Types::new(Dialect::Sqlite, options, BTreeMap::new(), Span::call_site(), false);
+        types.column(&Type::json_of(Slot::non_null(object(&[("x", Type::integer(64), false)]))), false, "a").unwrap();
+        let items = types.finish(&BTreeSet::new()).unwrap().items.iter().map(|i| i.to_string().replace(' ', "")).collect::<String>();
+        assert!(items.contains("Objectfor") || items.contains("forA{"), "{items}");
+        assert!(!items.contains("<A:") && !items.contains("A:::"), "{items}");
+    }
+
+    #[test]
     fn a_place_of_several_types_is_read_as_the_one_that_holds_them() {
         let of = |types: Vec<Type>| Type::new(Kind::Union(reylo_engine_core::types::UnionType { members: types }));
         let either = |dialect, types: Vec<Type>| value(dialect, of(types));
@@ -535,6 +597,10 @@ mod tests {
         assert_eq!(either(Dialect::Postgres, vec![day(true), day(false)]), pair("chrono::NaiveDate", "Scalar<chrono::NaiveDate>"));
         assert_eq!(either(Dialect::Postgres, vec![Type::string(), day(false)]), pair("String", "Scalar<String>"));
         assert_eq!(either(Dialect::Postgres, vec![Type::string(), int4()]), pair("serde_json::Value", ""));
+        // Beside JSON of no known type, which keeps an integer's digits and rounds a decimal's.
+        let json = || Type::new(Kind::Json(Default::default()));
+        assert_eq!(either(Dialect::Postgres, vec![int8(), json()]), pair("serde_json::Value", ""));
+        assert!(either(Dialect::Postgres, vec![Type::decimal(Default::default()), json()]).unwrap_err().contains("holds a decimal inside JSON"));
         // An INTEGER column may hold a REAL, which its own type refuses; a NUMERIC one has no type of its own.
         let declared = |name: &str| Type::union(vec![int8(), Type::double(), Type::string()]).named(name);
         assert_eq!(value(Dialect::Sqlite, declared("INTEGER")), pair("i64", "Scalar<i64>"));
