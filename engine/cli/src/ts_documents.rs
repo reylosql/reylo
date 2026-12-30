@@ -125,6 +125,8 @@ fn scalar(t: &Value, reads: Reads<'_>) -> Value {
         // PostGIS and MySQL write a geometry as GeoJSON, which only a codec's column is too; a geography is its text.
         "geometry" if dialect != Dialect::Postgres || bare_name(of) == "geometry" => {
             return match plan_of(of, dialect, codecs, false) {
+                // MySQL's GeoJSON names no SRID, so only a column that declares one says it.
+                Some(_) if dialect == Dialect::Mysql && of.get("srid").is_none() => leaf_of(ts.strip_suffix(" & { srid: number }").unwrap_or(&ts), Some("object"), json!({}), None),
                 Some(codec) => leaf("object", json!({ "reads": { "column": column, "codec": codec, "of": "object" } }), None),
                 None => json!({ "type": "object", "properties": { "type": { "type": "string" }, "coordinates": {}, "geometries": {}, "bbox": {}, "crs": {} }, "required": ["type"], "additionalProperties": false }),
             }
@@ -152,15 +154,28 @@ fn text_of(t: &Value, column: &str, Reads { dialect, codecs, .. }: Reads<'_>) ->
     if codec.as_ref().and_then(Value::as_str).is_some_and(|codec| matches!(codec, "date" | "time" | "datetime" | "instant" | "zoned_datetime" | "duration")) {
         return codec;
     }
-    // MySQL writes six digits of a second whatever its type keeps, and SQL Server leaves out a fraction of zeros.
-    let digits = (matches!(dialect, Dialect::Mysql | Dialect::Sqlserver) && is_wordless(kind(t))).then(|| t.get("tick").and_then(Value::as_str)).flatten().map(digits_of);
+    // MySQL always writes six digits of a second, and SQL Server leaves out a fraction of zeros and
+    // writes a zero offset as `Z` (src/render.ts, `MOMENTS`).
+    let moment = match (dialect, kind(t)) {
+        (Dialect::Mysql, "datetime" | "instant") | (Dialect::Sqlserver, "datetime") => Some("timestamp"),
+        (Dialect::Mysql, "duration") | (Dialect::Sqlserver, "time") => Some("time"),
+        (Dialect::Sqlserver, "zoned_datetime") => Some("timestamptz"),
+        _ => None,
+    };
+    if let Some(moment) = moment {
+        let digits = t.get("tick").and_then(Value::as_str).map_or(0, digits_of);
+        return match digits {
+            0 if dialect == Dialect::Sqlserver && kind(t) != "zoned_datetime" => None,
+            0 => Some(json!({ "column": moment })),
+            digits => Some(json!({ "column": moment, "digits": digits })),
+        };
+    }
     // Only Postgres writes a date in a style of its own.
-    if digits.is_none() && codec.is_none() && (column == "text" || (column == "date" && dialect != Dialect::Postgres)) {
+    if codec.is_none() && (column == "text" || (column == "date" && dialect != Dialect::Postgres)) {
         return None;
     }
     let mut at = Map::from_iter([("column".to_string(), Value::from(column))]);
     at.extend(codec.map(|codec| ("codec".to_string(), codec)));
-    at.extend(digits.map(|digits| ("digits".to_string(), digits.into())));
     Some(at.into())
 }
 

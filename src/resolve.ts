@@ -9,7 +9,7 @@ import { rowOf } from "./row.ts";
 import { castCheckFor, checkFor } from "./checks.ts";
 import { formats } from "./json-formats.ts";
 import { describes } from "./json-schema.ts";
-import { castWriter, codedReader, columnNumbersReader, codedWriter, rowsWriter, schemaWriter } from "./pieces.ts";
+import { castWriter, codedReader, columnNumbersReader, codedWriter, rowsWriter, schemaWriter, type WrittenRead } from "./pieces.ts";
 import { rowsOf } from "./rows.ts";
 import type { Param, Read, Statement, Write } from "./statement.ts";
 import { columnsOf, readsExactly, type Kind } from "./values.ts";
@@ -31,7 +31,7 @@ function paramOf(q: QueryDefinition, name: string, { writerOf, json, untyped, or
 }
 
 /** A column's reader with what the project's codecs and its document's numbers put around `read`, its kind's own. `exact` reads a document with its numbers' texts, and `inside` gives the reader of a kind's text in one. */
-export function wrapped(q: QueryDefinition, i: number, read: Read | undefined, exact: Read, inside: (kind: Kind) => Read | undefined = () => undefined): Read | undefined {
+export function wrapped(q: QueryDefinition, i: number, read: Read | undefined, exact: Read, inside: (kind: Kind) => WrittenRead | undefined = () => undefined): Read | undefined {
   const [name, kind] = q.columns![i]!, plan = q.nonFinite?.[i], codec = q.codecs?.[name];
   if (plan) read = columnNumbersReader(kind === "json" && readsExactly(kind, plan) ? exact : (read ?? ((v) => v)), plan, Object.fromEntries(columnsOf(plan).map((kind) => [kind, inside(kind)])), q.libraries, describes);
   return codec ? codedReader(read, codec, q.libraries) : read;

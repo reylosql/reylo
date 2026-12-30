@@ -1418,8 +1418,11 @@ fn widen(a: &Ty, b: &Ty, loosely: bool) -> Option<Ty> {
         let one = |((a, n), (b, m)): (&(Ty, bool), &(Ty, bool))| Some((widen(a, b, loosely)?, nullable(*n, *m)?));
         (x.len() == y.len()).then(|| x.iter().zip(y).map(one).collect::<Option<Vec<_>>>()).flatten()
     };
+    // A column read as it is beside another value is what its declared type's values are.
+    let read = |t: &Ty| if let Ty::Read { of, .. } = t { of.as_ref().clone() } else { t.clone() };
     match (a, b) {
         _ if a == b => Some(a.clone()),
+        (Ty::Read { .. }, _) | (_, Ty::Read { .. }) if !matches!(a, Ty::Constant { .. }) && !matches!(b, Ty::Constant { .. }) => widen(&read(a), &read(b), loosely),
         (Ty::Constant { of: x, values: v }, Ty::Constant { of: y, values: w }) if x == y => {
             let more = w.iter().filter(|l| !v.contains(l));
             Some(Ty::Constant { of: x.clone(), values: v.iter().chain(more).cloned().collect() })
@@ -9476,7 +9479,7 @@ mod tests {
         assert_eq!(json_typed("select json((select json_object('n', name) from users where id = 1)) as u"), "u: { n: string } | null");
         assert_eq!(json_typed("select json_array((select name from users where id = 1)) as a, json_group_array((select name from users where id = 1)) as g, json_group_object((select name from users where id = 1), id) as o from users"), "a: [string | null]; g: (string | null)[]; o: { [key: string]: number }");
         let a = analyze_ddl(profile, &json_ddl(), &Extras::default()).analysis;
-        assert_eq!((a.columns[0].ty.kind.name(), a.cardinality.as_str()), ("json", "at_most_one"));
+        assert_eq!((a.columns[0].ty.kind.name(), a.cardinality.as_str()), ("json_encoded", "at_most_one"));
         // Each value as SQLite writes it there: an INTEGER as a number (which the run time refuses past
         // 2^53 - 1, where JSON.parse rounds it), a BIGINT column's as the BigInt it is outside a
         // document, a REAL, a TEXT, a NUMERIC as either, NULL as null,

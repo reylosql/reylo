@@ -274,7 +274,10 @@ function scalar(t: EngineType, reads: Reads): unknown {
     case "geometry": {
       if (dialect === "postgres" && bareName(of) !== "geometry") break;
       const codec = planOf(of, dialect, codecs);
-      return codec === undefined ? GEOJSON : leaf("object", { reads: { column: kind, codec, of: "object" } });
+      if (codec === undefined) return GEOJSON;
+      // MySQL's GeoJSON names no SRID, so only a column that declares one says it.
+      if (dialect === "mysql" && of.srid === undefined) return { type: "object", [LEAF]: { ts: ts.replace(/ & \{ srid: number \}$/, "") } satisfies Leaf };
+      return leaf("object", { reads: { column: kind, codec, of: "object" } });
     }
   }
   const at = textOf(of, kind, reads);
@@ -288,12 +291,24 @@ const WORDLESS: ReadonlySet<string> = new Set(["uuid", "date", "time", "datetime
 function textOf(t: EngineType, column: string, { dialect, codecs }: Reads): JsonText | JsonColumn | undefined {
   const codec = planOf(t, dialect, codecs);
   if (typeof codec === "string" && TEMPORAL_CODECS.has(codec)) return codec as JsonText;
-  // MySQL writes six digits of a second whatever its type keeps, and SQL Server leaves out a fraction of zeros.
-  const digits = (dialect === "mysql" || dialect === "sqlserver") && "tick" in t && WORDLESS.has(t.kind) ? digitsOf(t.tick) : undefined;
+  const moment = MOMENTS[dialect]?.[t.kind];
+  if (moment !== undefined) {
+    const digits = digitsOf((t as { readonly tick?: string }).tick);
+    return digits === 0 && dialect === "sqlserver" && t.kind !== "zoned_datetime" ? undefined : { column: moment, ...(digits && { digits }) };
+  }
   // Only Postgres writes a date in a style of its own.
-  if (digits === undefined && codec === undefined && (column === "text" || (column === "date" && dialect !== "postgres"))) return undefined;
-  return { column, ...(codec === undefined ? {} : { codec }), ...(digits === undefined ? {} : { digits }) };
+  if (codec === undefined && (column === "text" || (column === "date" && dialect !== "postgres"))) return undefined;
+  return { column, ...(codec === undefined ? {} : { codec }) };
 }
+
+/**
+ * The reader of the text a database writes for a time of each kind, where it isn't the column's: MySQL
+ * always writes six digits of a second, and SQL Server leaves out a fraction of zeros and writes a zero offset as `Z`.
+ */
+const MOMENTS: Partial<Readonly<Record<Dialect, Partial<Readonly<Record<EngineType["kind"], string>>>>>> = {
+  mysql: { datetime: "timestamp", instant: "timestamp", duration: "time" },
+  sqlserver: { datetime: "timestamp", time: "time", zoned_datetime: "timestamptz" },
+};
 
 /** The digits of a second a type keeps, from its tick: 3 of `1/1000` and of SQL Server's `1/300`, none of a second's or a minute's. */
 const digitsOf = (tick: string | undefined): number => (tick === "1/300" ? 3 : (/^1\/1(0+)$/.exec(tick ?? "")?.[1]?.length ?? 0));
@@ -309,12 +324,13 @@ const safe = (n: unknown) => typeof n === "number" && Math.abs(n) <= Number.MAX_
  * number that may be an integer past 2^53 - 1, as every other integer may but those its bounds hold
  * within it, a decimal and a date's or a time's text, which its `format` says, read as `reads` says,
  * and on Postgres an array whose
- * items hold no array, in a document that isn't one another of its alternatives describes.
+ * items hold no array, in a document that isn't one another of its alternatives describes: a plan
+ * carries that schema as the JSON it is.
  */
 function schemaNumbers(schema: unknown, reads: Reads): JsonNumbers | undefined {
   const nests = { found: false };
   const at = placeNumbers([membersOf(schema)], { ...reads, repeated: 0, nests });
-  return at && nests.found ? { either: partsOf(at), nested: [schema as JsonSchema] } : at;
+  return at && nests.found ? { either: partsOf(at), nested: [JSON.parse(JSON.stringify(schema)) as JsonSchema] } : at;
 }
 
 /** What a value inside a document of `dialect` is read by: how a decimal is, and the codecs that read a date's or a time's text. A document a program writes (`input`) holds JSON alone, so its text is never a column's own value. */

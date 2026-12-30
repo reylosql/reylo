@@ -9,10 +9,11 @@
 //! parameter's writer named outright (`ts_pieces.rs`), so that a bundle holds the ones its
 //! statements use and no other.
 
+use crate::ts_documents::{described, plain, LEAF, LEVELS};
 use crate::ts_pieces::{module_statement, FORMAT};
 use crate::typescript::{
     admits_array, analysis_with_nested_arrays, column_kind, is_decimal_schema, is_false_schema, is_true, items, js_entries, js_string, json_decimal, kind, kinds_of,
-    last_of_each_name, leaf_codec, nests_any_deep, is_non_finite_text, schema_nests, schema_of, text_codec, text_family,
+    last_of_each_name, leaf_codec, nests_any_deep, is_non_finite_text, schema_of, text_codec, text_family,
 };
 use reylo_engine_core::api::utf16_offset;
 use reylo_engine_core::dialect::Dialect;
@@ -823,7 +824,7 @@ pub(crate) fn module_non_finite(m: &ModuleInput<'_>) -> Vec<Value> {
         m.analysis
     };
     let decimal = json_decimal(m.dialect, m.codecs);
-    items(&analysis["columns"]).iter().map(|c| json_numbers(&c["type"], Reads { dialect: m.dialect, decimal: decimal.as_deref(), codecs: m.codecs, input: false }).unwrap_or(Value::Null)).collect()
+    items(&analysis["columns"]).iter().map(|c| json_numbers(&c["type"], Reads { dialect: m.dialect, decimal: decimal.as_deref(), codecs: m.codecs }).unwrap_or(Value::Null)).collect()
 }
 
 /// The imports a module makes of the app's own packages: the libraries a codec builds values with.

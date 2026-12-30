@@ -7,6 +7,7 @@
 //! layout, and the cardinality applied). It reads the analysis as JSON, as the content mapper reads
 //! it, and `tests/analyze-typescript.test.ts` holds its output to theirs.
 
+use crate::ts_documents::{described, LEAF, LEVELS};
 use crate::ts_module::{self, is_codec_leaf, is_decimal_leaf, json_numbers, parts_of, schema_numbers, Reads};
 use regex::Regex;
 use reylo_engine_core::config;
@@ -442,7 +443,7 @@ pub(crate) fn column_kind(t: &Value, dialect: Dialect) -> String {
             }
             format!("{}[]", column_kind(&t["element"]["type"], dialect))
         }
-        "json" => "json".into(),
+        "json" | "json_encoded" => "json".into(),
         "date" => "date".into(),
         "datetime" => "timestamp".into(),
         "instant" => if dialect == Dialect::Mysql { "timestamp" } else { "timestamptz" }.into(),

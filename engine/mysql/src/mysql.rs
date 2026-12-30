@@ -3122,7 +3122,7 @@ fn widened(ty: &Type, reached: u8) -> Option<Type> {
         return None;
     }
     match &ty.kind {
-        TyKind::Json(_) | TyKind::Duration(_) => return Some(Type::unknown()),
+        TyKind::Json(_) | TyKind::JsonEncoded(_) | TyKind::Duration(_) => return Some(Type::unknown()),
         TyKind::Unknown => return None,
         _ => {}
     }
@@ -3793,7 +3793,7 @@ fn member_type(ty: Type, found: &Found) -> Type {
 /// Whether a value of the type may be JSON's null: JSON the statement did not build, unless the
 /// JSON Schema a CHECK holds it to refuses null.
 fn may_be_json_null(ty: &Type) -> bool {
-    matches!(&ty.kind, TyKind::Json(crate::types::JsonType { content: None, .. })) && ty.schema().is_none_or(|schema| crate::schema_type::admits(&schema, &Value::Null))
+    matches!(&ty.kind, TyKind::Json(_)) && ty.schema().is_none_or(|schema| crate::schema_type::admits(&schema, &Value::Null))
 }
 
 // ---- the row count ------------------------------------------------------------------------------
