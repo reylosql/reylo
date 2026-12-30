@@ -1,6 +1,10 @@
 package gen
 
-import "testing"
+import (
+	"go/parser"
+	"go/token"
+	"testing"
+)
 
 func TestNames(t *testing.T) {
 	for in, want := range map[string]string{
@@ -27,6 +31,27 @@ func TestNames(t *testing.T) {
 	} {
 		if got := singular(in); got != want {
 			t.Errorf("singular(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// TestHelperNames declares each name in one helper alone, since a package's reylo.go may hold any two of them.
+func TestHelperNames(t *testing.T) {
+	in := map[string]string{}
+	for name, h := range helpers {
+		if name == "sqliteFloat" {
+			// JSONFloat's own text on SQLite, where the other is never written.
+			continue
+		}
+		f, err := parser.ParseFile(token.NewFileSet(), name, "package db\n"+h.src, parser.SkipObjectResolution)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, one := range declared(f) {
+			if other, twice := in[one]; twice {
+				t.Errorf("%s is declared by the helpers %s and %s", one, other, name)
+			}
+			in[one] = name
 		}
 	}
 }

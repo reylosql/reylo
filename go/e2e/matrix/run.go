@@ -199,7 +199,8 @@ func (d *Dialect) check(t *testing.T, conn Conn, mode string, e Entry, r *result
 		}
 		v := row.FieldByName("V")
 		if p.Write == "" {
-			check := func() error { return document(row, d.Name == "mysql") }
+			how := loose{clock: d.Name == "mysql" && mode == "parsed", zeros: c.Kind == "decimal", digits: d.Name == "sqlserver"}
+			check := func() error { return document(row, how) }
 			if strings.HasPrefix(p.Name, "null") {
 				check = func() error { return nulls(row) }
 			}
@@ -472,9 +473,16 @@ func nulls(row reflect.Value) error {
 	return nil
 }
 
+// loose is how a value in a document may differ from its column's, and be the same.
+type loose struct {
+	clock  bool // a time in the zone MySQL's DSN names, where text, which names none, is read in UTC
+	zeros  bool // a decimal, whose trailing zeros pgx's binary form may lose
+	digits bool // a float of which SQL Server writes 16 digits
+}
+
 // document says how a document a statement builds differs from the values it is built of, which the row has beside it
 // as columns: x, y and z, by those keys, or x alone. A value that has its JSON alone there is errJSON.
-func document(row reflect.Value, mysql bool) error {
+func document(row reflect.Value, how loose) error {
 	v, x := reflect.Indirect(row.FieldByName("V")), row.FieldByName("X")
 	if v.IsValid() && v.Kind() == reflect.Slice && v.Len() == 1 && v.Type().Elem().Kind() == reflect.Struct && v.Index(0).FieldByName("X").IsValid() && v.Type() != x.Type() {
 		// The one row of SQL Server's for json.
@@ -482,12 +490,12 @@ func document(row reflect.Value, mysql bool) error {
 	}
 	switch {
 	case !v.IsValid():
-		return alike(v, x, mysql)
+		return alike(v, x, how)
 	case v.Kind() == reflect.Struct && v.FieldByName("X").IsValid() && v.Type() != x.Type():
 		var raw error
 		for _, name := range []string{"X", "Y", "Z"} {
 			if of := row.FieldByName(name); of.IsValid() {
-				if err := alike(v.FieldByName(name), of, mysql); errors.Is(err, errJSON) {
+				if err := alike(v.FieldByName(name), of, how); errors.Is(err, errJSON) {
 					raw = err
 				} else if err != nil {
 					return fmt.Errorf("%s: %w", name, err)
@@ -495,18 +503,18 @@ func document(row reflect.Value, mysql bool) error {
 			}
 		}
 		return raw
-	case v.Kind() == reflect.Slice && v.Len() == 1 && (v.Type() != x.Type() || alike(v.Index(0), x, mysql) == nil):
+	case v.Kind() == reflect.Slice && v.Len() == 1 && (v.Type() != x.Type() || alike(v.Index(0), x, how) == nil):
 		// A list of x alone.
-		return alike(v.Index(0), x, mysql)
+		return alike(v.Index(0), x, how)
 	}
-	return alike(v, x, mysql)
+	return alike(v, x, how)
 }
 
 // errJSON is a value whose Go type in a document is its JSON, where its column has another.
 var errJSON = errors.New("the document has its JSON")
 
 // alike says how two values differ, of one type or of two structs with the same fields.
-func alike(a, b reflect.Value, mysql bool) error {
+func alike(a, b reflect.Value, how loose) error {
 	for a.IsValid() && a.Kind() == reflect.Pointer {
 		a = a.Elem()
 	}
@@ -539,9 +547,8 @@ func alike(a, b reflect.Value, mysql bool) error {
 	if a.Type() == b.Type() {
 		switch x := a.Interface().(type) {
 		case time.Time:
-			// MySQL's driver gives a time in the zone its DSN names, and text has no zone, which is read in UTC.
 			const clock = "2006-01-02 15:04:05.999999999"
-			if y := b.Interface().(time.Time); !x.Equal(y) && !(mysql && x.Format(clock) == y.Format(clock)) {
+			if y := b.Interface().(time.Time); !x.Equal(y) && !(how.clock && x.Format(clock) == y.Format(clock)) {
 				return differ()
 			}
 			return nil
@@ -562,12 +569,11 @@ func alike(a, b reflect.Value, mysql bool) error {
 	case a.Kind() == reflect.String && b.Kind() == reflect.String && a.String() == b.String():
 		// Of a type each, as the labels each statement declares are.
 		return nil
-	case a.Kind() == reflect.String && b.Kind() == reflect.String && trimmed(a.String()) == trimmed(b.String()):
-		// A decimal, whose trailing zeros pgx's binary form may lose.
+	case how.zeros && a.Kind() == reflect.String && b.Kind() == reflect.String && trimmed(a.String()) == trimmed(b.String()):
 		return nil
 	case a.Kind() == reflect.Float32 || a.Kind() == reflect.Float64:
-		// A jsonb has no -0, and SQL Server writes 16 digits of a float.
-		if !b.CanFloat() || a.Float() != b.Float() && !(math.IsNaN(a.Float()) && math.IsNaN(b.Float())) && strconv.FormatFloat(a.Float(), 'e', 15, 64) != strconv.FormatFloat(b.Float(), 'e', 15, 64) {
+		// A jsonb has no -0, which equals 0.
+		if !b.CanFloat() || a.Float() != b.Float() && !(math.IsNaN(a.Float()) && math.IsNaN(b.Float())) && !(how.digits && strconv.FormatFloat(a.Float(), 'e', 15, 64) == strconv.FormatFloat(b.Float(), 'e', 15, 64)) {
 			return differ()
 		}
 		return nil
@@ -576,7 +582,7 @@ func alike(a, b reflect.Value, mysql bool) error {
 			return differ()
 		}
 		for i := range a.Len() {
-			if err := alike(a.Index(i), b.Index(i), mysql); err != nil {
+			if err := alike(a.Index(i), b.Index(i), how); err != nil {
 				return err
 			}
 		}
@@ -588,7 +594,7 @@ func alike(a, b reflect.Value, mysql bool) error {
 			if !of.IsValid() {
 				return differ()
 			}
-			if err := alike(a.Field(i), of, mysql); errors.Is(err, errJSON) {
+			if err := alike(a.Field(i), of, how); errors.Is(err, errJSON) {
 				raw = err
 			} else if err != nil {
 				return fmt.Errorf("%s: %w", a.Type().Field(i).Name, err)

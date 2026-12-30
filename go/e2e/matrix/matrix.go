@@ -305,6 +305,7 @@ var mysql = &Dialect{
 	Name: "mysql", Generator: "go-sql", Finer: map[string]time.Duration{"datetime": time.Millisecond}, Written: "cast(%s as char)", Modes: []string{"text", "parsed", "interpolated"}, Columns: plainColumns, Row: plainRow,
 	Cases: []Case{
 		{"tinyint", "", "tinyint", []string{"-128", "127"}},
+		{"bools", "", "boolean", []string{"1", "0"}},
 		{"ubigint", "", "bigint unsigned", []string{"0", "18446744073709551615"}},
 		{"bigint", "", "bigint", []string{"-9223372036854775808", "9223372036854775807"}},
 		{"double", "", "double", []string{"0.1", "-1.7976931348623157e308", "2.2250738585072014e-308"}},

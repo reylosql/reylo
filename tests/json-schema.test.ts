@@ -52,6 +52,8 @@ test("a failure names its place as a JSON Pointer", () => {
   // A format is asserted.
   assert.deepEqual(validate({ type: "string", format: "date-time" }, "2026-13-01T00:00:00Z"), { path: "", message: "must be a date-time" });
   assert.equal(validate({ type: "string", format: "date-time" }, "2026-10-20T10:00:00.5+02:00"), undefined);
+  // An IPv4 address ends an IPv6 one, and never begins it.
+  assert.deepEqual(["::1.2.3.4", "1:2:3:4:5:6:1.2.3.4", "1.2.3.4::", "1::1.2.3.4::"].map((v) => validate({ format: "ipv6" }, v) === undefined), [true, true, false, false]);
 });
 
 test("unevaluatedProperties: false sees the keys every applicator at its place evaluated where it passed, and no others", () => {
