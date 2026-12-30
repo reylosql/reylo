@@ -628,6 +628,9 @@ async fn bind(client: &Client, sql: &str, analysis: &Value, known: &mut HashMap<
             continue;
         }
         let mut values: Vec<String> = accepted_pool(client, column, Scenario::Edges).await?.into_iter().filter(|v| v != "NULL" || nullable).collect();
+        if let Some(row) = structured_sample(p) {
+            values.insert(0, quote(&row));
+        }
         if let Some(fresh) = fresh_value(column, 900_000) {
             if try_execute(client, &format!("SELECT {fresh}")).await? {
                 values.push(fresh);
@@ -639,6 +642,30 @@ async fn bind(client: &Client, sql: &str, analysis: &Value, known: &mut HashMap<
         pools.push(values);
     }
     Ok(Ok(Bound { casts: types.into_iter().map(|t| t.ty).collect(), pools, described: Some(statement.columns().len()) }))
+}
+
+/// Give a structured parameter a nonempty example with the right keys. A generic
+/// JSON object can miss every required member, and an empty array tests no row.
+pub(crate) fn structured_sample(param: &Value) -> Option<String> {
+    param.get("members")?;
+    let ty: Type = serde_json::from_value(param["type"].clone()).ok()?;
+    let (row, many) = match &ty.kind {
+        Kind::Array(a) => (&a.element.ty.kind, true),
+        kind => (kind, false),
+    };
+    let Kind::Struct(row) = row else { return None };
+    let mut object = serde_json::Map::new();
+    for field in &row.fields {
+        let value = match &field.ty.kind {
+            Kind::String(_) => Value::from("a"),
+            Kind::Boolean(_) => Value::from(true),
+            Kind::Bytes(_) => Value::from("01"),
+            _ => field.ty.list().and_then(|list| list.texts().next()).map(Value::from).unwrap_or_else(|| Value::from(1)),
+        };
+        object.insert(field.name.clone(), value);
+    }
+    let value = Value::Object(object);
+    Some(if many { Value::Array(vec![value]) } else { value }.to_string())
 }
 
 /// The strings a parameter's type lists, the only ones a caller may pass, so that a write a CHECK
@@ -2109,6 +2136,9 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                         let declared = sqlite_declared(&p["type"]);
                         let declared = declared.as_str();
                         let mut values = sqlite_pool(declared, Scenario::Edges, false);
+                        if let Some(row) = structured_sample(p) {
+                            values.insert(0, rusqlite::types::Value::Text(row));
+                        }
                         if declared == "text" {
                             values.extend(vector_texts.iter().cloned());
                         }

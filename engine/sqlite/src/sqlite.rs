@@ -2024,6 +2024,16 @@ fn strict_positions(name: &str, count: usize, second: Option<&str>) -> Vec<usize
 fn strict_all<'n>(n: &'n Node, extras: &Extras) -> Vec<&'n Node> {
     let nulls = |x: &'n Node| answering(x, extras);
     match n.op.as_str() {
+        // A searched CASE whose only non-NULL result is 1 can pass only under
+        // that WHEN. The odd last entry, if any, is its ELSE.
+        "case" if n.left.is_none() && (n.list.len() % 2 == 0 || n.list.last().is_some_and(|x| x.op == "null")) => {
+            let mut arms = n.list.chunks_exact(2).filter(|pair| pair[1].op != "null");
+            let mut found = nulls(n);
+            if let Some(pair) = arms.next().filter(|pair| integer(&pair[1]) == Some(1) && arms.next().is_none()) {
+                found.extend(strict_all(&pair[0], extras));
+            }
+            found
+        }
         "and" => n.left.iter().chain(n.right.iter()).flat_map(|x| strict_all(x, extras)).collect(),
         "or" => {
             let (Some(l), Some(r)) = (n.left.as_deref(), n.right.as_deref()) else { return Vec::new() };

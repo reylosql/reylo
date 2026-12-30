@@ -210,6 +210,102 @@ test("SQLite: elsewhere a rows parameter is a table named by its alias or by the
   }
 });
 
+test("a repeated row or rows parameter must agree on the schema of each member, not just its type", async () => {
+  const root = project();
+  const file = join(root, "app.db");
+  new DatabaseSync(file).close();
+  try {
+    for (const kind of ["row", "rows"]) {
+      const use = (minimum: number) => `:items::${kind}(id int, doc json('{"type":"integer","minimum":${minimum}}'))`;
+      const query = (n: number) => `select a.id from ${use(1)} a cross join ${use(n)} b`;
+      assert.deepEqual((await analysis(root, `file:${file}`, query(1))).diagnostics, []);
+      const sql = query(3);
+      const { diagnostics } = await analysis(root, `file:${file}`, sql);
+      assert.equal(diagnostics.length, 1);
+      assert.match(diagnostics[0]!.message, /another JSON Schema/);
+      assert.equal(diagnostics[0]!.start, sql.lastIndexOf(":items"));
+    }
+  } finally {
+    await closeSessions();
+  }
+});
+
+// Send the carrier directly: a writer can check a value before serialization and still send
+// JSON null. The statement must not silently skip the row, even if it never selects that field.
+async function requiredMembers(url: string, insert: string, run: (sql: string, value: unknown) => Promise<unknown>, failure: RegExp) {
+  const root = project();
+  const good = { id: 1, doc: { n: null }, note: null };
+  for (const kind of ["row", "rows"]) {
+    const a = await analysis(root, url, `${insert} select r.id from :items::${kind}(id int not null, doc json('{}') not null, note text) as r`);
+    assert.deepEqual(a.diagnostics, []);
+    const send = (value: unknown) => run(a.rewritten.sql, value);
+    for (const bad of [{ id: 2, doc: null }, { id: 2 }, { id: null, doc: {} }]) {
+      await assert.rejects(send(kind === "row" ? bad : [good, bad]), failure);
+    }
+    if (kind === "rows") await send([]);
+    await send(kind === "row" ? good : [{ id: 1, doc: good.doc }]);
+  }
+}
+
+test("SQLite: a null for a required member fails the statement instead of losing a row", async () => {
+  const file = join(project(), "app.db");
+  const db = new DatabaseSync(file);
+  try {
+    db.exec("create table kept (id integer)");
+    await requiredMembers(`file:${file}`, "insert into kept", async (sql, value) => db.prepare(sql).run(JSON.stringify(value)), /malformed JSON/);
+    assert.deepEqual(plain(db.prepare("select id from kept").all()), [{ id: 1 }, { id: 1 }]);
+  } finally {
+    db.close();
+    await closeSessions();
+  }
+});
+
+test("Postgres: a null for a required member fails the statement instead of losing a row", { skip: pgLive }, async () => {
+  const pg = await postgresDatabase("reylo_required", "create table kept (id int)");
+  try {
+    await requiredMembers(pg.url, "insert into kept", async (sql, value) => pg.sql.unsafe(sql, [value]), /null for a not null member of :items/);
+    assert.deepEqual(plain(await pg.sql`select id from kept`), [{ id: 1 }, { id: 1 }]);
+  } finally {
+    await closeSessions();
+    await pg.drop();
+  }
+});
+
+test("MySQL: a repeated rows parameter cannot lose a member's byte limit", { skip: mysqlLive }, async () => {
+  const my = await mysqlDatabase("reylo_limits", "create table kept (id int)");
+  const root = project();
+  try {
+    const select = (a: string, b: string) => `select a.d, b.d as d2 from :p::rows(d ${a} not null) a cross join :p::rows(d ${b} not null) b`;
+    for (const [a, b] of [["varbinary(16)", "varbinary(1)"], ["varbinary(1)", "varbinary(16)"]] as const) {
+      const sql = select(a, b);
+      const { diagnostics } = await analysis(root, my.url, sql);
+      assert.equal(diagnostics.length, 1);
+      assert.match(diagnostics[0]!.message, /same limits/);
+      assert.equal(diagnostics[0]!.start, sql.lastIndexOf(":p"));
+    }
+    assert.deepEqual((await analysis(root, my.url, select("varbinary(16)", "VARBINARY(16)"))).diagnostics, []);
+    for (const [a, b] of [["binary", "binary(1)"], ["binary(1)", "binary"]] as const) {
+      const checked = await analysis(root, my.url, select(a, b));
+      assert.deepEqual(checked.diagnostics, []);
+      assert.equal(checked.params[0]!.members![0]!.written, "binary(1)");
+    }
+  } finally {
+    await closeSessions();
+    await my.drop();
+  }
+});
+
+test("MySQL: even INSERT IGNORE refuses a null for a required member of a rows table", { skip: mysqlLive }, async () => {
+  const my = await mysqlDatabase("reylo_required", "create table kept (id int) engine=InnoDB");
+  try {
+    await requiredMembers(my.url, "insert ignore into kept", async (sql, value) => my.db.execute(sql, [JSON.stringify(value)]), /out of range/);
+    assert.deepEqual(await my.rows("select id from kept"), [{ id: 1 }, { id: 1 }]);
+  } finally {
+    await closeSessions();
+    await my.drop();
+  }
+});
+
 test("a column list that does not read is the type check's error at its place, and fails the build", async () => {
   const root = project();
   new DatabaseSync(join(root, "app.db")).close();
@@ -385,6 +481,36 @@ test("Postgres: NaN, the infinities and -0, as `.run()` returns them in a float 
     assert.deepEqual(plain(text), [0, 10, 20, 30, 40].flatMap((at) => want.map((w, i) => ({ id: at + i + 1, ...w }))));
   } finally {
     await client.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+test("Postgres: an omitted numeric scale agrees with zero in a column list and at another use", { skip: pgLive }, async () => {
+  const pg = await postgresDatabase("reylo_scale", "create table prices (amount numeric(12,0))");
+  const root = project();
+  try {
+    for (const sql of [
+      "insert into prices :p::rows(amount numeric(12))",
+      "select a.amount from :p::rows(amount numeric(12)) a cross join :p::rows(amount numeric(12,0)) b",
+    ]) assert.deepEqual((await analysis(root, pg.url, sql)).diagnostics, []);
+  } finally {
+    await closeSessions();
+    await pg.drop();
+  }
+});
+
+test("Postgres: json[] and jsonb[] members take lists of documents, not a schema", { skip: pgLive }, async () => {
+  const own = await postgresDatabase("reylo_docs", "create table archive (docs jsonb[] not null, copies json[])");
+  const root = project("postgres");
+  try {
+    const insert = await built(root, own.url, "insert_docs", "insert into archive :items::rows(docs jsonb[] not null, copies json[])");
+    const docs = [{ a: [1] }, "[2]", null, false];
+    await on(own.sql).run(insert, { items: [{ docs, copies: docs }, { docs: [] }] });
+    await assert.rejects(async () => on(own.sql).run(insert, { items: [{ docs: [[1, 2]] }] }), /element 1 is a JSON array/);
+    const rows = await own.sql`select to_jsonb(docs) as docs, to_jsonb(copies) as copies, docs[3] is null as missing from archive order by cardinality(docs)`;
+    assert.deepEqual(plain(rows), [{ docs: [], copies: null, missing: true }, { docs, copies: docs, missing: true }]);
+  } finally {
     await closeSessions();
     await own.drop();
   }
