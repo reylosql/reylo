@@ -60,6 +60,60 @@ where
     }
 }
 
+/// A MySQL insert of the rows of a structured parameter, some of whose members take their columns'
+/// defaults where a call leaves them out.
+#[doc(hidden)]
+pub struct Insert {
+    /// The parameter, a list of rows (`many`) or one.
+    pub name: &'static str,
+    pub many: bool,
+    /// Each member, and whether a row may leave it out.
+    pub members: &'static [(&'static str, bool)],
+    /// The statement's lists with an entry for each member, the last first: the bytes one takes, and its entries.
+    pub lists: &'static [(usize, usize, &'static [&'static str])],
+}
+
+impl Insert {
+    /// `sql` with the columns `rows` gives, the same ones in every row, since one insert writes them all.
+    pub fn sql(&self, sql: &str, rows: &JsonText) -> Result<String, sqlx::Error> {
+        let fail = |why: String| sqlx::Error::Encode(format!("the parameter {}: {why}", self.name).into());
+        let text = rows.0.as_ref().map_err(|why| sqlx::Error::Encode(why.clone().into()))?;
+        let rows = rows_of(text, self.many).map_err(|why| fail(why.to_string()))?;
+        let mut sql = sql.to_string();
+        let Some(first) = rows.first() else { return Ok(sql) };
+        // A misspelt key would leave its member out, and the column to its default.
+        for (i, row) in rows.iter().enumerate() {
+            if let Some(other) = row.keys().find(|key| !self.members.iter().any(|(member, _)| member == key)) {
+                return Err(fail(format!("row {} has {other:?}, which the column list doesn't name", i + 1)));
+            }
+        }
+        for (member, _) in self.members.iter().filter(|(_, optional)| *optional) {
+            let given = first.contains_key(*member);
+            if let Some(row) = rows.iter().position(|row| row.contains_key(*member) != given) {
+                let (here, there) = if given { ("leaves out", "gives") } else { ("gives", "leaves out") };
+                return Err(fail(format!("row {} {here} {member}, which row 1 {there}. One insert writes every row, and a member left out takes its column's default in all of them: give {member} in every row, or in none", row + 1)));
+            }
+        }
+        for (start, end, entries) in self.lists {
+            let kept: Vec<&str> = entries.iter().zip(self.members).filter(|(_, (member, optional))| !optional || first.contains_key(*member)).map(|(entry, _)| *entry).collect();
+            if kept.is_empty() {
+                return Err(fail("every member is left out, so the insert would name no column: give one at least".to_string()));
+            }
+            sql.replace_range(*start..*end, &kept.join(", "));
+        }
+        Ok(sql)
+    }
+}
+
+/// The rows of a structured parameter's text, each its members' own text.
+fn rows_of(text: &str, many: bool) -> serde_json::Result<Vec<std::collections::HashMap<String, &serde_json::value::RawValue>>> {
+    if many {
+        serde_json::from_str(text)
+    } else {
+        serde_json::from_str(text).map(|row| vec![row])
+    }
+}
+
 /// Writes the JSON member `name`, none for NULL, and refuses JSON's own null, which the database would read as
 /// SQL NULL.
 #[doc(hidden)]
@@ -86,10 +140,9 @@ pub enum Rule {
 /// to its rule in every row: `many` for `::rows(…)`, a list of them, and one alone for `::row(…)`.
 #[doc(hidden)]
 pub fn own_rows<T: Serialize + ?Sized>(name: &str, many: bool, members: &[(&str, Rule)], value: &T) -> JsonText {
-    type Row<'a> = std::collections::HashMap<String, &'a serde_json::value::RawValue>;
     let check = || {
         let text = serde_json::to_string(value).map_err(|e| e.to_string())?;
-        let rows: Vec<Row> = if many { serde_json::from_str(&text) } else { serde_json::from_str(&text).map(|row| vec![row]) }.map_err(|e| e.to_string())?;
+        let rows = rows_of(&text, many).map_err(|e| e.to_string())?;
         for (i, row) in rows.iter().enumerate() {
             for (member, rule) in members {
                 let value = row.get(*member).map(|value| value.get());
@@ -1572,5 +1625,28 @@ mod tests {
         assert_eq!(got["t"], "12:34:56.78");
         assert_eq!(got["ts"], "2026-10-15 12:34:56.78");
         assert_eq!(got["tstz"], "2026-10-15 10:34:56.78+00:00");
+    }
+
+    /// A MySQL insert names the columns its rows give, the same ones in each.
+    #[test]
+    fn an_insert_leaves_out_the_columns_its_rows_do() {
+        let sql = "insert into t (`id`, `role`, `note`) select r.`id`, r.`role`, r.`note` from json_table(?, '$[*]' columns (`id` int path '$.id')) as r";
+        let lists: &[(usize, usize, &[&str])] = &[(44, 70, &["r.`id`", "r.`role`", "r.`note`"]), (15, 35, &["`id`", "`role`", "`note`"])];
+        for (start, end, entries) in lists {
+            assert_eq!(sql[*start..*end], entries.join(", "));
+        }
+        let insert = Insert { name: "rows", many: true, members: &[("id", false), ("role", true), ("note", true)], lists };
+        let sent = |rows: serde_json::Value| insert.sql(sql, &json_text(&rows)).map_err(|e| e.to_string());
+        assert_eq!(sent(serde_json::json!([])).unwrap(), sql);
+        assert_eq!(sent(serde_json::json!([{ "id": 1, "role": "a", "note": null }])).unwrap(), sql);
+        let without = sent(serde_json::json!([{ "id": 1, "note": "x" }, { "note": null, "id": 2 }])).unwrap();
+        assert!(without.starts_with("insert into t (`id`, `note`) select r.`id`, r.`note` from json_table(?,"), "{without}");
+        let uneven = sent(serde_json::json!([{ "id": 1 }, { "id": 2, "role": "a" }])).unwrap_err();
+        assert!(uneven.contains("the parameter rows: row 2 gives role, which row 1 leaves out."), "{uneven}");
+        let misspelt = sent(serde_json::json!([{ "id": 1 }, { "id": 2, "roel": "a" }])).unwrap_err();
+        assert!(misspelt.contains(r#"the parameter rows: row 2 has "roel", which the column list doesn't name"#), "{misspelt}");
+        let bare = Insert { name: "row", many: false, members: &[("role", true)], lists: &[(15, 21, &["`role`"])] };
+        let none = bare.sql("insert into t (`role`) select 1", &json_text(&serde_json::json!({}))).unwrap_err().to_string();
+        assert!(none.contains("the parameter row: every member is left out"), "{none}");
     }
 }

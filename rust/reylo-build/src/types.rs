@@ -929,7 +929,7 @@ impl Types {
             Kind::Bytes(_) => (quote!(::std::vec::Vec<u8>), Leaf::Plain),
             Kind::Json(j) => self.json_column(j, place)?,
             Kind::Union(_) => match t.label.as_deref() {
-                Some(declared) if is_bool(declared) => (quote!(bool), Leaf::Plain),
+                Some(declared) if is_bool(declared) => (quote!(bool), Leaf::Exact),
                 Some(declared) => match affinity(declared) {
                     Affinity::Integer => (quote!(i64), Leaf::Plain),
                     Affinity::Real => (quote!(f64), Leaf::Plain),
@@ -978,8 +978,8 @@ impl Types {
         let name = t.label.as_deref().unwrap_or_default();
         Ok(match &t.kind {
             Kind::Boolean(_) => (quote!(bool), Leaf::Plain),
-            // MySQL's BOOLEAN is a TINYINT(1), which can hold 5 and which every MySQL client reads as a truth value.
-            Kind::Integer(_) if name == "tinyint(1)" => (quote!(bool), Leaf::Plain),
+            // MySQL's BOOLEAN is a TINYINT(1), which can hold 5: read as 0 or 1, or refused.
+            Kind::Integer(_) if name == "tinyint(1)" => (quote!(bool), Leaf::Exact),
             // A YEAR is 0 or 1901 to 2155, which sqlx reads only into an unsigned integer.
             Kind::Integer(_) if name == "year" => (quote!(u16), Leaf::Plain),
             // sqlx reads an UNSIGNED column only into an unsigned integer, and a MEDIUMINT into 32 bits.
@@ -1224,11 +1224,13 @@ impl Types {
         let field_count = s.fields.len();
         let fields_tokens: Vec<TokenStream2> = decl_fields
             .iter()
-            .map(|(key, field, ty)| {
+            .zip(&s.fields)
+            .map(|((key, field, ty), f)| {
+                let docs = names::docs(f.comment.as_deref());
                 if comp_serialize {
-                    quote!(#[serde(rename = #key)] pub #field: #ty)
+                    quote!(#docs #[serde(rename = #key)] pub #field: #ty)
                 } else {
-                    quote!(pub #field: #ty)
+                    quote!(#docs pub #field: #ty)
                 }
             })
             .collect();
@@ -1553,12 +1555,6 @@ impl Types {
                 return Err(syn::Error::new(self.span, format!("{label}'s members {:?} and {:?} are both the Rust field {field}: rename one", other, f.name)));
             }
             let omit = f.optional && !f.nullable;
-            if omit && self.dialect == Dialect::Mysql {
-                return Err(syn::Error::new(
-                    self.span,
-                    format!("{label}'s member {}? takes its column's default where a row leaves it out, which on MySQL needs the statement written again for each call: give every row the key, and write the member without ?", f.name),
-                ));
-            }
             let field_ty = &f.ty;
             let shape = self.value(field_ty, &Place::new(&f.name), Use::StructField)?;
             let ty = if (f.nullable || f.optional) && !matches!(shape, Shape::Option(_)) {
@@ -1568,7 +1564,9 @@ impl Types {
                 shape.ty()
             };
             let key = &f.name;
-            fields.push(self.wire_field(field_ty, key, &field, &ty, f.nullable || f.optional, omit));
+            let docs = names::docs(f.comment.as_deref());
+            let field = self.wire_field(field_ty, key, &field, &ty, f.nullable || f.optional, omit);
+            fields.push(quote!(#docs #field));
         }
         let base = names::type_name(label);
         let ident = self.name(base.clone(), format!("{base}Input"));
@@ -1878,12 +1876,13 @@ impl Types {
                 return Ok(None);
             }
             let (inner, null) = self.schema_parts(property, &label.inside(key))?.unwrap_or_else(|| (quote!(::reylo::serde_json::Value), false));
+            let docs = names::docs(property.get("description").and_then(|d| d.as_str()));
             fields.push(if required.contains(key.as_str()) {
                 let ty = if null { quote!(::core::option::Option<#inner>) } else { inner };
-                quote!(#[serde(rename = #key)] pub #field: #ty)
+                quote!(#docs #[serde(rename = #key)] pub #field: #ty)
             } else {
                 // A key the object may leave out reads as None, and None leaves it out.
-                quote!(#[serde(rename = #key, default, skip_serializing_if = "::core::option::Option::is_none")] pub #field: ::core::option::Option<#inner>)
+                quote!(#docs #[serde(rename = #key, default, skip_serializing_if = "::core::option::Option::is_none")] pub #field: ::core::option::Option<#inner>)
             });
         }
         if !closed {
@@ -3197,8 +3196,9 @@ mod tests {
             Field { optional: true, ..Field::new("status", Type::string().named("varchar"), false) },
         ])));
         let mut types = Types::new(Dialect::Mysql, on, BTreeMap::new(), Span::call_site(), false);
-        let err = types.param(&mysql_opt, false, "users").err().unwrap().to_string();
-        assert!(err.contains("status?") && err.contains("on MySQL") && err.contains("without ?"), "{err}");
+        types.param(&mysql_opt, false, "users").unwrap();
+        let all: String = types.finish(&BTreeSet::new()).unwrap().items.iter().map(|t| normal(t.clone())).collect();
+        assert!(all.contains("#[serde(rename=\"status\",skip_serializing_if=\"::core::option::Option::is_none\")]pubstatus:::core::option::Option<::std::string::String>"), "{all}");
 
         // Colliding field names and unnameable keys are refused.
         let collide = Type::structure(vec![Field::new("a-b", Type::string(), false), Field::new("a_b", Type::string(), false)]);

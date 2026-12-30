@@ -227,7 +227,7 @@ pub mod get_user {
     pub struct Query { pub id: i32 }
     // one row of the result
     pub struct Row { pub id: i32, pub name: String, pub email: Option<String> }
-    // the statement as sqlx sends it, with the database's own placeholders
+    // the statement, with the database's own placeholders
     pub const SQL: &str = "…";
 
     // and an enum for each database enum it reads or binds,
@@ -304,7 +304,7 @@ What `.run()` returns follows the statement's cardinality:
 | Any number | `Vec<Row>` |
 | None: a write with no `returning` | `u64`, the number of rows it changed |
 
-Each column of `Row` has its [Rust type](https://reylo.dev/docs/typescript/primitives), in an `Option` if it may be null. The struct derives `Debug` and `Clone`. It also derives `PartialEq` and serde's `Serialize` if every field's type has them. A second row where the cardinality allows one is an error, `reylo::UnexpectedRow`.
+Each column of `Row` has its [Rust type](https://reylo.dev/docs/typescript/primitives), in an `Option` if it may be null. A column's comment in the database becomes the field's doc comment. The struct derives `Debug` and `Clone`. It also derives `PartialEq` and serde's `Serialize` if every field's type has them. A second row where the cardinality allows one is an error, `reylo::UnexpectedRow`.
 
 To read rows into a struct of your own, name it `Row` in the module. Each field takes its column through `Into`. An enum field uses `.cast()`, so its enum needs `#[reylo::reflect]` ([Enums](https://reylo.dev/docs/rust#enums)):
 
@@ -654,3 +654,25 @@ A statement the database refuses fails the build with Cargo's own error, at its 
 error: app@0.1.0: src/queries/get_user.sql:1:12: column "nme" does not exist (42703)
 error: build script logged errors
 ```
+
+## Limits
+
+What Reylo for Rust can't do yet, and what to do instead:
+
+| Limit | Instead |
+| --- | --- |
+| ClickHouse and SQL Server, and drivers other than sqlx | None |
+| A Postgres multirange column or parameter. sqlx can't prepare one | Cast it with `::text`, or read it as `array(select unnest(col))` |
+| A Postgres array of two or more dimensions. Setting `allow_nested_arrays` doesn't change this | Read it as JSON with `to_jsonb(col)` |
+| A `NULL` inside an array parameter | Take the rows in a `::rows(…)` |
+| A JSON key that's missing and one that's `null` are both `None` | Read the column as text |
+| A JSON parameter isn't checked against the JSON Schema in its cast | Add a `CHECK` to the column |
+| A decimal inside JSON whose shape Reylo infers | Cast it to text inside the JSON |
+
+Some values have no Rust equivalent. Reading one is an error that names the column, and a cast in the statement reads it:
+
+- **Dates and times.** `infinity`, `24:00:00`, and MySQL's `0000-00-00`. Years past 9999 too, except with `chrono`.
+- **Booleans.** Anything but 0 and 1 in a MySQL `TINYINT(1)` or a SQLite `BOOLEAN`.
+- **Decimals.** `NaN` and `Infinity`. With `rust_decimal`, anything past 28 digits too.
+- **Intervals with `jiff`.** One whose parts differ in sign, such as `1 mon -1 day`.
+- **Ranges.** An empty range.
