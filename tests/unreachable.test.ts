@@ -35,7 +35,7 @@ function project(bare = false) {
   writeFileSync(join(root, "package.json"), "{}");
   writeFileSync(join(root, "Cargo.toml"), '[package]\nname = "app"\nversion = "0.0.0"\nedition = "2021"\n');
   writeFileSync(join(root, ".reylo.yaml"), "generators:\n  queries: [reylo, 'generate:typescript', src, --out, src/queries.ts]\n");
-  writeFileSync(join(root, "src", "one.sql"), "select 1 as one;\n");
+  writeFileSync(join(root, "src", "one.sql"), "select 'one' as one;\n");
   if (!bare) {
     mkdirSync(join(root, "reylo", "migrations"), { recursive: true });
     writeFileSync(join(root, "reylo", "schema.sql"), TABLE);
@@ -180,8 +180,8 @@ test("what the database or the files answer stays a 1", async () => {
   }
 });
 
-/** The server at `url` through a proxy that cuts the connection at a statement that holds `at`, before the server sees it. */
-async function cutting(url: string, at = "cut here"): Promise<string> {
+/** The server at `url` through a proxy that cuts the connection at a statement that holds `at`, before the server sees it, while `cuts` says so. */
+async function cutting(url: string, at = "cut here", cuts = () => true): Promise<string> {
   const to = new URL(url);
   const [host, from] = [to.hostname, Number(to.port)];
   const port = await listening((client) => {
@@ -190,7 +190,7 @@ async function cutting(url: string, at = "cut here"): Promise<string> {
     server.on("close", () => client.destroy());
     client.on("close", () => server.destroy());
     server.on("data", (bytes) => client.write(bytes));
-    client.on("data", (bytes) => (bytes.includes(at) ? (client.destroy(), server.destroy()) : server.write(bytes)));
+    client.on("data", (bytes) => (cuts() && bytes.includes(at) ? (client.destroy(), server.destroy()) : server.write(bytes)));
   });
   to.hostname = "127.0.0.1";
   to.port = String(port);
@@ -244,11 +244,25 @@ test("a dry run that loses this database while it reads its rows is a 2, never a
   }
 });
 
-test("a generator that loses the database as it reads the schema is a 2", { skip: pgLive || mysqlLive }, async () => {
+test("a generator that loses the database as it reads the schema is a 2, unless its cache answers", { skip: pgLive || mysqlLive }, async () => {
   const [pg, mysql] = [await postgresDatabase("unreachable_schema"), await mysqlDatabase("unreachable_schema")];
   try {
-    for (const url of [await cutting(pg.url, "pg_class"), await cutting(mysql.url, "information_schema")]) {
-      await unanswered(url, [["generate:typescript", "src", "--out", "src/queries.ts"], ["generate:rust-sqlx", "src", "--out", "src/queries.rs"]]);
+    for (const [url, at] of [[pg.url, "pg_class"], [mysql.url, "information_schema"]] as const) {
+      let down = false;
+      const cut = await cutting(url, at, () => down);
+      for (const generator of [["generate:typescript", "src", "--out", "src/queries.ts"], ["generate:rust-sqlx", "src", "--out", "src/queries.rs"]]) {
+        const root = project();
+        const run = (env: Record<string, string> = {}) => reylo(root, generator, { DATABASE_URL: cut, ...env });
+        down = true;
+        assert.deepEqual([generator[0], (await run()).status], [generator[0], 2]);
+        down = false;
+        const live = await run();
+        assert.equal(live.status, 0, live.out);
+        down = true;
+        const cached = await run();
+        assert.equal(cached.status, 0, cached.out);
+        assert.equal((await run({ REYLO_REQUIRE_LIVE: "1" })).status, 2);
+      }
     }
   } finally {
     await Promise.all([pg.drop(), mysql.drop()]);

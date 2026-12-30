@@ -409,8 +409,12 @@ async fn postgres(located: &Located, queries: &Path, sql: &str, session: &mut Se
 async fn postgres_schema(session: &mut Session<Driven, reylo_engine::clients::tokio_postgres::Describe>) -> Result<Result<Schema, String>, Unanalyzed> {
     let at = SystemTime::now();
     let schema = match postgres_client(&mut session.conn, &session.url).await {
-        Ok(client) => Ok(client.schema_now().await?),
-        // Out of reach: the cache answers.
+        Ok(client) => match client.schema_now().await {
+            Ok(schema) => Ok(schema),
+            // Lost as it was read, or out of reach: the cache answers.
+            Err(e) if e.kind.gone() => Err(e.to_string()),
+            Err(e) => return Err(e.into()),
+        },
         Err(Failure::Unreachable(why)) => Err(why),
         Err(other) => return Err(Unanalyzed::unreachable(other.to_string())),
     };
@@ -499,7 +503,9 @@ async fn mysql_schema(session: &mut Session<Mysql, reylo_engine::clients::mysql_
     }
     let schema = match rows {
         Ok(Ok(schema)) => Ok(schema),
-        Ok(Err(e)) => return Err(Unanalyzed { unreachable: reylo_engine::clients::mysql_async::lost(&e), message: format!("the schema fingerprint failed: {e}") }),
+        // Lost as it was read, or out of reach: the cache answers.
+        Ok(Err(e)) if reylo_engine::clients::mysql_async::lost(&e) => Err(format!("the schema fingerprint failed: {e}")),
+        Ok(Err(e)) => return Err(format!("the schema fingerprint failed: {e}").into()),
         Err(Failure::Unreachable(why)) => Err(why),
         Err(other) => return Err(Unanalyzed::unreachable(other.to_string())),
     };
