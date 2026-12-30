@@ -463,15 +463,8 @@ fn correlated_on(t: &TableWithJoins) -> bool {
     fn qualifiers(e: &Expr, out: &mut Vec<String>) {
         match e {
             Expr::CompoundIdentifier(parts) if parts.len() >= 2 => out.push(parts[parts.len() - 2].value.clone()),
-            Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) | Expr::IsTrue(inner) | Expr::IsFalse(inner) => qualifiers(inner, out),
-            Expr::BinaryOp { left, right, .. } => {
-                qualifiers(left, out);
-                qualifiers(right, out);
-            }
-            Expr::Between { expr, low, high, .. } => [expr, low, high].into_iter().for_each(|x| qualifiers(x, out)),
-            Expr::InList { expr, list, .. } => std::iter::once(&**expr).chain(list).for_each(|x| qualifiers(x, out)),
             Expr::Function(f) => args(f).into_iter().flatten().for_each(|x| qualifiers(x, out)),
-            _ => {}
+            _ => crate::mysql::operands(e).into_iter().flatten().for_each(|x| qualifiers(x, out)),
         }
     }
     let (mut names, mut ons) = (Vec::new(), Vec::new());
@@ -2598,6 +2591,7 @@ mod tests {
             "select (select count(length(name) + length(title)) from posts) as n from users u",
             "select (select coalesce(json_arrayagg(title), json_array()) from posts) as titles from users u",
             "select (select group_concat(title order by name) from posts) as n from users u",
+            "select (select count(case when title is null then 1 end) from posts) as n from users u",
             // A derived table's or a WITH query's columns, by its alias or by the names it gives them.
             "select (select coalesce(json_arrayagg(json_object('id', p.id, 'title', p.title)), json_array()) from (select id, title from posts order by id desc limit 5) p) as recent from users u",
             "select (select ifnull(json_arrayagg(p.id), json_array()) from (select id from posts) p) as ids from users u",
@@ -2636,7 +2630,6 @@ mod tests {
             "with Recent as (select name from posts) select (select count(name) from recent) as n from users u",
             "select (select count(title) from app.posts) as n from users u",
             // A part of the call this does not read.
-            "select (select count(case when title is null then 1 end) from posts) as n from users u",
             "select (select group_concat(name order by title) from posts) as n from users u",
         ] {
             assert!(!kept(sql), "{sql}");

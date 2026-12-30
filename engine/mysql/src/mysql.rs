@@ -1450,19 +1450,7 @@ fn windows_aggregate(s: &Select, aggregates: fn(&Expr) -> bool) -> bool {
                 specs(arg, out);
             }
         }
-        match e {
-            Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) => specs(inner, out),
-            Expr::BinaryOp { left, right, .. } => {
-                specs(left, out);
-                specs(right, out);
-            }
-            Expr::Case { operand, conditions, else_result, .. } => {
-                for part in operand.as_deref().into_iter().chain(conditions.iter().flat_map(|c| [&c.condition, &c.result])).chain(else_result.as_deref()) {
-                    specs(part, out);
-                }
-            }
-            _ => {}
-        }
+        operands(e).into_iter().flatten().for_each(|x| specs(x, out));
     }
     let mut inline = Vec::new();
     for e in s.projection.iter().filter_map(item_expr) {
@@ -1484,17 +1472,7 @@ pub(crate) fn subqueries<'e>(e: &'e Expr, out: &mut Vec<&'e Query>) {
             ast::FunctionArguments::Subquery(q) => out.push(&**q),
             _ => call_args(f).0.into_iter().for_each(|a| subqueries(a, out)),
         },
-        Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) => subqueries(inner, out),
-        Expr::BinaryOp { left, right, .. } => {
-            subqueries(left, out);
-            subqueries(right, out);
-        }
-        Expr::Case { operand, conditions, else_result, .. } => {
-            for part in operand.as_deref().into_iter().chain(conditions.iter().flat_map(|c| [&c.condition, &c.result])).chain(else_result.as_deref()) {
-                subqueries(part, out);
-            }
-        }
-        _ => {}
+        _ => operands(e).into_iter().flatten().for_each(|x| subqueries(x, out)),
     }
 }
 
@@ -1707,51 +1685,19 @@ impl Owners<'_> {
             Expr::CompoundIdentifier(parts) => self.reference(&parts.iter().map(|p| p.value.clone()).collect::<Vec<_>>()),
             Expr::Value(_) | Expr::TypedString { .. } => {}
             Expr::Function(f) => self.function(f),
-            Expr::Nested(inner)
-            | Expr::UnaryOp { expr: inner, .. }
-            | Expr::Cast { expr: inner, .. }
-            | Expr::Collate { expr: inner, .. }
-            | Expr::IsNull(inner)
-            | Expr::IsNotNull(inner)
-            | Expr::IsTrue(inner)
-            | Expr::IsNotTrue(inner)
-            | Expr::IsFalse(inner)
-            | Expr::IsNotFalse(inner)
-            | Expr::IsUnknown(inner)
-            | Expr::IsNotUnknown(inner) => self.expr(inner),
-            Expr::BinaryOp { left, right, .. } | Expr::IsDistinctFrom(left, right) | Expr::IsNotDistinctFrom(left, right) => {
-                self.expr(left);
-                self.expr(right);
-            }
-            Expr::Like { expr, pattern, .. } | Expr::ILike { expr, pattern, .. } | Expr::RLike { expr, pattern, .. } | Expr::SimilarTo { expr, pattern, .. } => {
-                self.expr(expr);
-                self.expr(pattern);
-            }
-            Expr::Between { expr, low, high, .. } => {
-                self.expr(expr);
-                self.expr(low);
-                self.expr(high);
-            }
-            Expr::InList { expr, list, .. } => {
-                self.expr(expr);
-                list.iter().for_each(|x| self.expr(x));
-            }
-            Expr::Case { operand, conditions, else_result, .. } => {
-                for part in operand.as_deref().into_iter().chain(conditions.iter().flat_map(|c| [&c.condition, &c.result])).chain(else_result.as_deref()) {
-                    self.expr(part);
-                }
-            }
-            Expr::Tuple(items) => items.iter().for_each(|x| self.expr(x)),
             Expr::Subquery(q) | Expr::Exists { subquery: q, .. } => self.query(q, None),
             Expr::InSubquery { expr, subquery, .. } => {
                 self.expr(expr);
                 self.query(subquery, None);
             }
-            // A part the walk does not read: a column it reads may bind anywhere, and an aggregate
-            // it names may be the statement's.
-            _ => match &mut self.reading {
-                Some((_, levels)) => levels.push(0),
-                None => self.found |= crate::mysql_shape::aggregates_in(&e.to_string()).0 > 0,
+            _ => match operands(e) {
+                Some(operands) => operands.into_iter().for_each(|x| self.expr(x)),
+                // A part the walk does not read: a column it reads may bind anywhere, and an aggregate
+                // it names may be the statement's.
+                None => match &mut self.reading {
+                    Some((_, levels)) => levels.push(0),
+                    None => self.found |= crate::mysql_shape::aggregates_in(&e.to_string()).0 > 0,
+                },
             },
         }
     }
@@ -1974,14 +1920,9 @@ pub(crate) fn join_on(op: &ast::JoinOperator) -> Option<&Expr> {
 /// Whether an expression holds a subquery; a part the walk does not read counts as one.
 fn holds_subquery(e: &Expr) -> bool {
     match e {
-        Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Value(_) | Expr::TypedString { .. } => false,
         Expr::Function(f) => matches!(&f.args, ast::FunctionArguments::Subquery(_)) || call_args(f).0.into_iter().any(holds_subquery),
-        Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) => holds_subquery(inner),
-        Expr::BinaryOp { left, right, .. } => holds_subquery(left) || holds_subquery(right),
-        Expr::Case { operand, conditions, else_result, .. } => {
-            operand.as_deref().is_some_and(holds_subquery) || conditions.iter().any(|c| holds_subquery(&c.condition) || holds_subquery(&c.result)) || else_result.as_deref().is_some_and(holds_subquery)
-        }
-        _ => true,
+        Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => true,
+        _ => operands(e).is_none_or(|operands| operands.into_iter().any(holds_subquery)),
     }
 }
 
@@ -2000,12 +1941,10 @@ pub(crate) fn reads_row(e: &Expr, columns: &crate::mysql_shape::Columns) -> bool
                 !whole || args.into_iter().any(reads)
             }
         },
-        Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) => reads(inner),
-        Expr::BinaryOp { left, right, .. } => reads(left) || reads(right),
-        Expr::Case { operand, conditions, else_result, .. } => operand.as_deref().is_some_and(reads) || conditions.iter().any(|c| reads(&c.condition) || reads(&c.result)) || else_result.as_deref().is_some_and(reads),
         Expr::Subquery(q) | Expr::Exists { subquery: q, .. } => !uncorrelated(q, columns),
         Expr::InSubquery { expr, subquery, .. } => reads(expr) || !uncorrelated(subquery, columns),
-        _ => true,
+        Expr::Identifier(_) | Expr::CompoundIdentifier(_) => true,
+        _ => operands(e).is_none_or(|operands| operands.into_iter().any(reads)),
     }
 }
 
@@ -2072,15 +2011,8 @@ pub(crate) fn reads_only(e: &Expr, own: &mut dyn FnMut(&[ast::Ident]) -> bool) -
                 _ => false,
             }),
         },
-        Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) => all(inner),
-        Expr::BinaryOp { left, right, .. } => all(left) && all(right),
-        Expr::Case { operand, conditions, else_result, .. } => operand.as_deref().is_none_or(&mut all) && conditions.iter().all(|c| all(&c.condition) && all(&c.result)) && else_result.as_deref().is_none_or(&mut all),
-        Expr::InList { expr, list, .. } => all(expr) && list.iter().all(all),
-        Expr::Between { expr, low, high, .. } => all(expr) && all(low) && all(high),
-        Expr::Like { expr, pattern, escape_char: None, .. } | Expr::RLike { expr, pattern, .. } => all(expr) && all(pattern),
-        Expr::Trim { trim_what, expr, trim_characters: None, .. } => trim_what.as_deref().is_none_or(&mut all) && all(expr),
-        Expr::Substring { expr, substring_from, substring_for, .. } => all(expr) && substring_from.as_deref().is_none_or(&mut all) && substring_for.as_deref().is_none_or(&mut all),
-        _ => false,
+        Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => false,
+        _ => operands(e).is_some_and(|operands| operands.into_iter().all(all)),
     }
 }
 
@@ -4604,8 +4536,6 @@ pub(crate) fn reads_column(e: &Expr) -> bool {
         _ if is_variable(e) => true,
         Expr::Identifier(_) | Expr::CompoundIdentifier(_) => true,
         Expr::Value(_) | Expr::TypedString { .. } => false,
-        Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) => reads_column(inner),
-        Expr::BinaryOp { left, right, .. } => reads_column(left) || reads_column(right),
         Expr::Function(f) => match &f.args {
             ast::FunctionArguments::None => false,
             ast::FunctionArguments::List(list) => list.args.iter().any(|a| match a {
@@ -4614,7 +4544,8 @@ pub(crate) fn reads_column(e: &Expr) -> bool {
             }),
             ast::FunctionArguments::Subquery(_) => true,
         },
-        _ => true,
+        Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => true,
+        _ => operands(e).is_none_or(|operands| operands.into_iter().any(reads_column)),
     }
 }
 
@@ -4674,9 +4605,7 @@ pub(crate) fn aggregate_where(e: &Expr, counts: &mut dyn FnMut(&ast::Function) -
                 _ => false,
             }
         }
-        Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) => aggregate_where(inner, counts),
-        Expr::BinaryOp { left, right, .. } => aggregate_where(left, counts) || aggregate_where(right, counts),
-        _ => false,
+        _ => operands(e).into_iter().flatten().any(|x| aggregate_where(x, counts)),
     }
 }
 
