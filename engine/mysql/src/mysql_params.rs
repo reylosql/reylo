@@ -1458,6 +1458,7 @@ mod tests {
         assert_eq!(param_ids("select id from posts where writer <> :a and id not in (:p, :q) and not (id = :r)"), [p("a", &author), p("p", &post), p("q", &post), p("r", &post)]);
         // Written whole: VALUES by name and by place, past an INVISIBLE column, SET, and ON DUPLICATE KEY UPDATE.
         assert_eq!(param_ids("insert into posts (writer, id) values (:a, :p)"), [p("a", &author), p("p", &post)]);
+        assert_eq!(param_ids("insert into drafts (id, writer) select id, writer from posts where id = :p and writer = :a and note = :x"), [p("p", &post), p("a", &author), p("x", &None)]);
         assert_eq!(param_ids("insert into drafts values (:d, :a)"), [p("d", &Some("drafts.id".into())), p("a", &author)]);
         assert_eq!(param_ids("insert into posts set id = :p on duplicate key update writer = :a"), [p("p", &post), p("a", &author)]);
         assert_eq!(param_ids("update posts set writer = :a where id = :p"), [p("a", &author), p("p", &post)]);
