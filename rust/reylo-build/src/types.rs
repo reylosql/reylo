@@ -20,7 +20,7 @@ use crate::{Dates, Decimals, Dialect, Features, Networks, Options};
 use proc_macro2::{Ident, Span, TokenStream as TokenStream2, TokenTree};
 use quote::{format_ident, quote};
 use reylo_engine_core::config::{RustCodecs, RustDates};
-use reylo_engine_core::types::{BytesType, Kind, Slot, StringType, Type};
+use reylo_engine_core::types::{BytesType, Kind, Slot, StringType, StructType, Type};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -395,8 +395,9 @@ pub(crate) struct JsonCheck {
 enum Checks {
     /// Against the parameter's own JSON Schema, by the item that holds it.
     Schema(Ident),
-    /// Each member by its `reylo::__private::Rule`, of one row or `many`.
-    Members { many: bool, rules: Vec<TokenStream2> },
+    /// Each member by its `reylo::__private::Rule`, and its row's keys by `reylo::__private::Names`, of one row or
+    /// `many`.
+    Members { many: bool, names: TokenStream2, rules: Vec<TokenStream2> },
 }
 
 impl JsonCheck {
@@ -405,7 +406,7 @@ impl JsonCheck {
         let name = &self.name;
         match &self.of {
             Checks::Schema(schema) => quote!(::reylo::sqlx::types::Json(::reylo::__private::checked(#name, &#schema, #v))),
-            Checks::Members { many, rules } => quote!(::reylo::__private::held_rows(#name, #many, &[#(#rules),*], #v)),
+            Checks::Members { many, names, rules } => quote!(::reylo::__private::held_rows(#name, #many, &#names, &[#(#rules),*], #v)),
         }
     }
 }
@@ -1307,13 +1308,13 @@ impl Types {
         reference
     }
 
-    fn composite_key(t: &Type, s: &reylo_engine_core::types::StructType) -> String {
+    fn composite_key(t: &Type, s: &StructType) -> String {
         format!("{:?}\0{}", t.label, serde_json::to_string(s).unwrap_or_default())
     }
 
     /// A Postgres composite type, table row, or anonymous `ROW(…)` record as a generated Rust
     /// struct implementing sqlx's `Type`, `PgHasArrayType`, `Decode`, and `PgBinary`.
-    fn pg_composite(&mut self, t: &Type, s: &reylo_engine_core::types::StructType, label: &Place) -> syn::Result<Ident> {
+    fn pg_composite(&mut self, t: &Type, s: &StructType, label: &Place) -> syn::Result<Ident> {
         let key = Self::composite_key(t, s);
         if let Some(composite) = self.composites.get(&key) {
             self.serialize &= composite.serialize;
@@ -1714,7 +1715,7 @@ impl Types {
     /// A `::row(…)` or `::rows(…)` parameter's struct: one field per member of `s`, with `rename`
     /// keeping the SQL key, `skip_serializing_if` omitting a `?` non-null default when `None`, and
     /// `serialize_with` where the dialect's JSON reader expects a specific wire form.
-    fn row_struct(&mut self, s: &reylo_engine_core::types::StructType, label: &str) -> syn::Result<Ident> {
+    fn row_struct(&mut self, s: &StructType, label: &str) -> syn::Result<Ident> {
         if let Some(p) = s.patterns.first() {
             return Err(syn::Error::new(self.span, format!("{label} has a pattern field {:?}, which no Rust struct field names", p.pattern)));
         }
@@ -1888,7 +1889,7 @@ impl Types {
 
     /// A composite can double as a result column. A remote derive applies the same field
     /// serializers as a top-level row without changing the composite's ordinary JSON.
-    fn pg_composite_wire(&mut self, t: &Type, s: &reylo_engine_core::types::StructType) -> bool {
+    fn pg_composite_wire(&mut self, t: &Type, s: &StructType) -> bool {
         let Some(composite) = self.composites.get_mut(&Self::composite_key(t, s)) else { return false };
         if std::mem::replace(&mut composite.wired, true) {
             return true;
@@ -2041,7 +2042,21 @@ impl Types {
                 rules.push(quote!((#key, ::reylo::__private::Rule::Schema(&#schema))));
             }
         }
-        (own || !rules.is_empty()).then_some(JsonCheck { name, of: Checks::Members { many, rules } })
+        let names = if own { self.names(row) } else { quote!(::reylo::__private::Names::Any) };
+        (own || !rules.is_empty()).then_some(JsonCheck { name, of: Checks::Members { many, names, rules } })
+    }
+
+    /// `reylo::__private::Names` of a row's members or a row value's fields.
+    fn names(&self, row: &StructType) -> TokenStream2 {
+        let fields = row.fields.iter().map(|f| {
+            let (name, mut ty) = (&f.name, self.based(&f.ty));
+            while let Kind::Array(a) = &ty.clone().kind {
+                ty = Cow::Owned(self.based(&a.element.ty).into_owned());
+            }
+            let inside = if let Kind::Struct(s) = &ty.kind { self.names(s) } else { quote!(::reylo::__private::Names::Any) };
+            quote!((#name, #inside))
+        });
+        quote!(::reylo::__private::Names::Fields(&[#(#fields),*]))
     }
 
     /// The item that holds `schema`, where the type a value of it is sent from doesn't hold it: one `own` to the

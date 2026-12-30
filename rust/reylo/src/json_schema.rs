@@ -648,7 +648,7 @@ fn uri(text: &str) -> bool {
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::structured::{held_rows, Rule};
+    use crate::structured::{held_rows, Names, Rule};
     use serde_json::{json, Value};
 
     fn sent(schema: &'static str, value: Value) -> Result<String, String> {
@@ -713,15 +713,15 @@ mod tests {
         struct Row<'a> { price: &'a RawValue, meta: Option<Value> }
         let sent = |value: Vec<Option<Value>>| {
             let rows: Vec<Row> = value.into_iter().map(|meta| Row { price: &price, meta }).collect();
-            held_rows("rows", true, &[("meta", Rule::Schema(&META))], &rows).0
+            held_rows("rows", true, &Names::Any, &[("meta", Rule::Schema(&META))], &rows).0
         };
         let text = sent(vec![Some(json!({ "n": 1 })), None]).unwrap();
         assert_eq!(serde_json::from_str::<Value>(&text).unwrap()[0]["meta"], json!({ "n": 1, "kind": "a" }));
         assert_eq!(text.matches("0.10000000000000000000000001").count(), 2, "{text}");
         assert_eq!(sent(vec![None, Some(json!({ "n": 0 }))]), Err("the parameter rows: meta of row 2 at /n must be at least 1".into()));
         let twice = RawValue::from_string(r#"{"meta":{"n":0},"meta":{"n":1}}"#.into()).unwrap();
-        assert_eq!(held_rows("row", false, &[("meta", Rule::Schema(&META))], &twice).0, Err(r#"the parameter row: has the key "meta" twice in one object"#.into()));
-        assert_eq!(held_rows("row", false, &[("meta", Rule::Schema(&META))], &json!({ "meta": { "n": 0 } })).0, Err("the parameter row: meta at /n must be at least 1".into()));
+        assert_eq!(held_rows("row", false, &Names::Any, &[("meta", Rule::Schema(&META))], &twice).0, Err(r#"the parameter row: has the key "meta" twice in one object"#.into()));
+        assert_eq!(held_rows("row", false, &Names::Any, &[("meta", Rule::Schema(&META))], &json!({ "meta": { "n": 0 } })).0, Err("the parameter row: meta at /n must be at least 1".into()));
     }
 
     /// JSON Schema's own test suite (json-schema-org/JSON-Schema-Test-Suite), where `REYLO_JSON_SCHEMA_SUITE` names a
