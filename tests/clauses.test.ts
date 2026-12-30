@@ -153,6 +153,9 @@ function refusals(q: Posts) {
   if (q.dialect === "postgres") {
     q.extend(where`${points} = any(${[1, 2]}::int[])`);
     q.extend(where`${points} = any(${[[1], [2]]})`);
+    q.extend(where`${points} = any(${[]}::int[])`);
+    // Postgres reads `{{},{}}` as an empty array, so the filter would match other rows.
+    for (const empty of [[[], []], [[[1], []]]]) assert.throws(() => q.extend(where`${points} = any(${empty}::int[])`), /binds an array holding a value it can't bind at its value 2/);
     assert.throws(() => q.extend(where`${points} = any(${[1, undefined]}::int[])`), /binds an array holding a value it can't bind at its value 2/);
   } else assert.throws(() => q.extend(where`${points} in (${[1, 2]})`), /A filter binds an array at its value 2/);
   // -0 rows is 0 rows.

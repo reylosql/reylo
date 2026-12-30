@@ -381,8 +381,8 @@ function unbindable(v: unknown, dialect: "postgres" | "mysql" | "sqlite"): strin
   if (v === null || ["string", "number", "bigint", "boolean"].includes(typeof v)) return undefined;
   if (typeof v !== "object") return typeof v === "undefined" ? "undefined" : `a ${typeof v}`;
   if (Object.prototype.toString.call(v) === "[object Uint8Array]") return undefined;
-  // A Postgres array may nest, for a column of more than one dimension.
-  if (Array.isArray(v)) return dialect !== "postgres" ? "an array" : v.some((e) => unbindable(e, dialect)) ? "an array holding a value it can't bind" : undefined;
+  // A Postgres array may nest, for a column of more than one dimension, but holds no empty one.
+  if (Array.isArray(v)) return dialect !== "postgres" ? "an array" : v.some((e) => (Array.isArray(e) && !e.length) || unbindable(e, dialect)) ? "an array holding a value it can't bind" : undefined;
   if (v instanceof Date) return "a Date";
   const temporal = /^\[object (Temporal\.\w+)\]$/.exec(Object.prototype.toString.call(v));
   return temporal ? `a ${temporal[1]}` : "an object";

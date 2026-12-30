@@ -332,7 +332,7 @@ test("an array member tells its levels from its elements as a parameter does, so
   assert.throws(() => prepareRows("grids", gridsOf.rows, [{ history: [[["x"]]] }], "postgres", true), /"history" element 1 element 1 is halfvec, an array of finite numbers/);
   // An empty array is one, and an array of them none Postgres has: it would store the first's.
   assert.deepEqual(prepareRows("grids", gridsOf.rows, [{ history: [], cells: [] }], "postgres", true).value, [{ history: [], cells: [] }]);
-  assert.throws(() => prepareRows("grids", gridsOf.rows, [{ cells: [[], []] }], "postgres", true), /row 1: "cells" is an array that holds an empty one, which Postgres stores as \{\}: element 1\.$/);
+  assert.throws(() => prepareRows("grids", gridsOf.rows, [{ cells: [[], []] }], "postgres", true), /row 1: "cells" is an array that holds an empty one, which Postgres can't keep: element 1\.$/);
   assert.throws(() => prepareRows("grids", gridsOf.rows, [{ history: [[[]]] }], "postgres", true), /"history" element 1 element 1 is halfvec, /);
   assert.throws(() => prepareRows("grids", gridsOf.rows, [{ segs: [[seg], [[null], []]] }], "postgres", true), /"segs" /);
   assert.throws(() => prepareRows("grids", gridsOf.rows, [{ cells: [[[1], []]] }], "postgres", true), /"cells" element 1 is an array that holds an empty one, .*: element 2\.$/);
