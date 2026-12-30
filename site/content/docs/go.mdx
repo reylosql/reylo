@@ -7,7 +7,7 @@ description: Typed SQL in Go. Generate Go structs and query methods from .sql fi
 
 <Callout title="Preview">
 
-This page is a draft for the next release. In v0.13.0, SQLite needs `STRICT` tables, and some generated types differ.
+This page is a draft for the next release. In v0.13.0, SQLite needs `STRICT` tables, and many of the types below aren't there yet.
 
 </Callout>
 
@@ -320,7 +320,9 @@ func (q ListPostsQuery) Run(ctx context.Context, db DBTX) ([]ListPostsRow, error
 func (q SetRoleQuery) Run(ctx context.Context, db DBTX) (int64, error)
 ```
 
-Every row field gets a `json` tag with its SQL column name. A column's comment becomes a Go doc comment. A single-row query that returns more rows fails with `ErrTooManyRows`. That's pgx's error on `go-pgx`, and the generated package's own on `go-sql`.
+Every row field gets a `json` tag with its SQL column name. A column's comment becomes a Go doc comment.
+
+Columns of a `select *` are matched by name, so their order can differ between databases. A single-row query that returns more rows fails with `ErrTooManyRows`. That's pgx's error on `go-pgx`, and the generated package's own on `go-sql`.
 
 ### Streaming
 
@@ -431,6 +433,41 @@ posts, err := db.PostsByStatusQuery{
 }.Run(ctx, pool)
 ```
 
+### Composite types
+
+A Postgres composite type becomes a struct in `reylo.go`, shared by the whole package:
+
+```sql title="schema.sql"
+create type address as (street text, city text, zip text);
+
+create table customers (
+  id bigint generated always as identity primary key,
+  name text not null,
+  home address not null
+);
+```
+
+Any field of a composite may be null, so each one is a pointer:
+
+```go title="db/reylo.go"
+// Address is the composite public.address.
+type Address struct {
+	Street *string `json:"street"`
+	City   *string `json:"city"`
+	Zip    *string `json:"zip"`
+}
+```
+
+Pass the same struct as a parameter:
+
+```sql title="db/move_customer.sql"
+update customers set home = :home where id = :id
+```
+
+You don't need to register the type with pgx. Arrays of composites and arrays of enums work too.
+
+Postgres sends a composite's fields by position. Keep them in the same order on every database.
+
 ### JSON
 
 JSON built in SQL becomes Go structs, read with `encoding/json`:
@@ -481,14 +518,60 @@ type UserWithPostsPost struct {
 }
 ```
 
-A column with a JSON Schema `CHECK` becomes a struct too, if its schema sets `additionalProperties` to `false`. A schema that names no properties becomes a map.
+A column with a JSON Schema `CHECK` becomes a struct too:
+
+```sql title="schema.sql"
+alter table customers add column settings jsonb not null
+  check (jsonb_matches_schema('{
+    "type": "object",
+    "properties": {
+      "theme": { "enum": ["light", "dark"] },
+      "page_size": { "type": "integer" }
+    },
+    "required": ["theme"]
+  }', settings));
+```
+
+JSON Schema allows extra keys unless you set `additionalProperties` to `false`. The struct keeps them in a map and writes them back:
+
+```go title="db/get_customer.sql.go"
+// GetCustomerSettings is the object in the column settings.
+type GetCustomerSettings struct {
+	Theme    GetCustomerTheme `json:"theme"`
+	PageSize *JSONInt         `json:"page_size,omitzero"`
+	// AdditionalProperties holds the keys the fields above don't name.
+	AdditionalProperties map[string]json.RawMessage `json:"-"`
+}
+```
+
+A parameter for that column takes the same struct.
 
 These stay `json.RawMessage`:
 
-- Untyped JSON
-- JSON parameters
-- Unions
-- Objects with both named and extra keys
+- JSON with no schema
+- Unions of objects or arrays
+- Objects with a key that Go can't name
+
+### Shared types
+
+When two queries use the same type, it's one Go type. What you read from one goes into the other:
+
+```go
+customer, err := db.GetCustomerQuery{ID: 1}.Run(ctx, pool)
+if err != nil || customer == nil {
+	return err
+}
+
+customer.Settings.Theme = db.GetCustomerThemeDark
+_, err = db.SetSettingsQuery{ID: 1, Settings: customer.Settings}.Run(ctx, pool)
+```
+
+Each query still gets its own name for the type, as an alias:
+
+```go title="db/set_settings.sql.go"
+// SetSettingsSettings is the object in the parameter :settings, the same type as GetCustomerSettings.
+type SetSettingsSettings = GetCustomerSettings
+```
 
 ### Errors and cleanup
 
@@ -496,9 +579,10 @@ If any statement fails analysis, the generator prints the database error at its 
 
 ```terminal
 $ go generate ./...
-db/get_user.sql:1:12: column "nme" does not exist (42703)
-  select id, nme from users where id = :id
-             ^^^
+db/get_user.sql:1:12 - error: column "nme" does not exist (42703)
+
+1 select id, nme from users where id = :id
+             ~~~
 reylo generate go-pgx: wrote nothing, since a statement has an error
 ```
 
@@ -529,14 +613,45 @@ Nullable values become pointers like `*string`. Slices, `json.RawMessage`, and `
 | Date or timestamp without time zone | `time.Time`, wall clock in UTC regardless of driver zone |
 | `numeric`, `decimal`, `money` (SQL Server) | `pgtype.Numeric` on `go-pgx`; exact text as `string` on `go-sql` |
 | `interval` (Postgres) | `pgtype.Interval` |
+| `time` (Postgres) | `pgtype.Time` |
 | `time` (MySQL) | `time.Duration` |
+| `time` (SQL Server) | `string` |
 | `inet`, `cidr` (Postgres) | `netip.Prefix` |
+| `macaddr`, `macaddr8` (Postgres) | `net.HardwareAddr` |
 | Enum or `CHECK` value list | Named `string` type with a constant per value |
 | `set` (MySQL) | Slice of a named `string` type with a constant per member |
 | Array (Postgres) | Slice; column elements are pointers where they may be null |
-| Built JSON or JSON Schema `CHECK` column | Generated struct, slice, map, or scalar via `encoding/json` |
-| Untyped JSON and all JSON parameters | `json.RawMessage` |
+| Composite type (Postgres) | Struct named after it |
+| `vector` (pgvector, MySQL), `halfvec` | `[]float32` |
+| Built JSON, or JSON with a JSON Schema `CHECK` | Generated struct, slice, map, or scalar via `encoding/json` |
+| Untyped JSON | `json.RawMessage` |
 | Uninferable column | `any`, or `json.RawMessage` inside JSON |
+
+### Choosing types
+
+Set `go.codecs` in `.reylo.yaml` to use other Go types:
+
+```yaml title=".reylo.yaml"
+go:
+  codecs:
+    decimal: github.com/shopspring/decimal.Decimal
+    date: cloud.google.com/go/civil.Date
+```
+
+Name a type by its import path. These are the choices:
+
+| Codec | Default | Other types |
+| --- | --- | --- |
+| `decimal` | `pgtype.Numeric`, or `string` on `go-sql` | `github.com/shopspring/decimal.Decimal`, `string` |
+| `uuid` | `github.com/google/uuid.UUID` | `uuid.UUID`, from Go 1.27's standard library |
+| `date` | `time.Time` | `cloud.google.com/go/civil.Date`, `github.com/jackc/pgx/v5/pgtype.Date` |
+| `time` | `pgtype.Time`, or `string` on SQL Server | `cloud.google.com/go/civil.Time` |
+| `datetime` | `time.Time` | `cloud.google.com/go/civil.DateTime`, `github.com/jackc/pgx/v5/pgtype.Timestamp` |
+| `instant` | `time.Time` | `github.com/jackc/pgx/v5/pgtype.Timestamptz` |
+| `duration` | `pgtype.Interval` | `time.Duration` |
+| `inet` | `net/netip.Prefix` | `net/netip.Addr` |
+
+A value the type can't hold returns an error that names the column, such as `NaN` for a `decimal.Decimal`. The `pgtype` choices hold Postgres's `infinity`, and work on `go-pgx` only.
 
 ### SQLite columns
 
@@ -572,6 +687,8 @@ Values inside JSON documents follow the JSON each database writes. Because `::ro
 | Date, time, timestamp without a time zone, interval, or network address | `string` |
 | `uuid` | `uuid.UUID` |
 | `numeric` or `decimal` | `pgtype.Numeric` on `go-pgx`; `json.Number` on `go-sql` |
+| JSON Schema `integer` | `JSONInt` (in `reylo.go`, an `int64` that also reads `1.0`) |
+| JSON Schema `number` | `JSONFloat` (in `reylo.go`, a `float64`) |
 | Number that may be an integer or a float, such as a SQLite `BIGINT` column | `json.Number` |
 | Float that may be `NaN` or infinite | `JSONFloat` (in `reylo.go`, handles Postgres `"NaN"` and `"Infinity"`) |
 | Postgres `bytea` | `JSONBytes` (in `reylo.go`, decodes `\x` hex and escape text) |
@@ -581,12 +698,12 @@ Values inside JSON documents follow the JSON each database writes. Because `::ro
 
 ### Unsupported types
 
-Types that drivers cannot decode without manual codec registration fail generation and ask for a SQL cast:
+These fail generation:
 
 | Unsupported type | Instead |
 | --- | --- |
-| Postgres enum arrays, composites, bit strings, geometries, and `money` | Cast to `text` in SQL |
-| Postgres arrays of JSON documents | Aggregate into one document with `json_agg` |
+| Postgres bit strings, ranges, geometries, full-text types, and `money` | Cast to `text` in SQL |
+| A whole Postgres row, as in `select u from users u` | Select its columns, or `to_jsonb(u)` |
 | Non-`SET` array columns on `go-sql` | Cast to text or JSON in SQL |
 | Optional `?` members in `::row(…)` or `::rows(…)` on MySQL | Pass every key and omit `?` |
 
