@@ -5,7 +5,7 @@
 // prepare, so an analysis on it fails as on a server that went away. Each password tried is recorded
 // by its name among the ones a test may try, since the login carries only its scramble.
 import { createHash, randomBytes } from "node:crypto";
-import { createServer, type AddressInfo, type Socket } from "node:net";
+import { connect, createServer, type AddressInfo, type Socket } from "node:net";
 
 export type MysqlStandIn = {
   port: number;
@@ -139,5 +139,43 @@ export async function mysqlStandIn(options: { version: string; accepts?: () => s
       for (const socket of sockets) socket.destroy();
       await new Promise((resolve) => server.close(resolve));
     },
+  };
+}
+
+// A proxy in front of the test MySQL that refuses prepared statements as Cloudflare Hyperdrive does:
+// a client's command is a packet with sequence id 0, and COM_STMT_PREPARE (0x16) gets an error
+// packet with Hyperdrive's message. Clients connect without TLS, so the proxy reads their packets.
+export async function refusingPrepares(url: string): Promise<{ port: number; close(): Promise<void> }> {
+  const u = new URL(url);
+  const sockets = new Set<Socket>();
+  const proxy = createServer((client) => {
+    const upstream = connect(Number(u.port), u.hostname);
+    sockets.add(client).add(upstream);
+    let pending = Buffer.alloc(0);
+    upstream.on("data", (d) => client.write(d));
+    client.on("data", (d: Buffer) => {
+      pending = Buffer.concat([pending, d]);
+      while (pending.length >= 4 && pending.length >= 4 + pending.readUIntLE(0, 3)) {
+        const packet = pending.subarray(0, 4 + pending.readUIntLE(0, 3));
+        pending = pending.subarray(packet.length);
+        if (packet[3] !== 0 || packet[4] !== 0x16) {
+          upstream.write(packet);
+          continue;
+        }
+        const payload = Buffer.concat([Buffer.from([0xff, 0x2b, 0x05]), Buffer.from("#HY000Hyperdrive does not currently support MySQL COM_STMT_PREPARE messages")]);
+        const head = Buffer.alloc(4);
+        head.writeUIntLE(payload.length, 0, 3);
+        head[3] = 1;
+        client.write(Buffer.concat([head, payload]));
+      }
+    });
+    const end = () => (client.destroy(), upstream.destroy());
+    client.on("close", end).on("error", end);
+    upstream.on("close", end).on("error", end);
+  });
+  await new Promise<void>((done) => proxy.listen(0, "127.0.0.1", done));
+  return {
+    port: (proxy.address() as AddressInfo).port,
+    close: () => new Promise<void>((done) => (sockets.forEach((s) => s.destroy()), proxy.close(() => done()))),
   };
 }

@@ -805,9 +805,11 @@ For an error's name in MySQL's own list, read `mysqlErrors[errno]`, imported fro
 
 ## Drivers
 
+Reylo's [client](/docs/typescript/client) for MySQL runs on `mysql2`. To use a client you already have, pass it to its adapter.
+
 Reylo decodes its query results itself. Your client's options don't affect Reylo's queries, or the reverse. The type check reads your schema over its own connection, whatever driver your app uses.
 
-MySQL drivers only check an [`AbortSignal`](/docs/typescript/api#cancellation) before sending. Running queries finish normally.
+An adapter only checks an [`AbortSignal`](/docs/typescript/api#cancellation) before sending. Running queries finish normally. Reylo's client also stops a running query.
 
 Each example below runs this query:
 
