@@ -438,6 +438,20 @@ pub struct Analysis {
     /// editor; none where the reading finds no name that is the column's.
     #[serde(skip_serializing_if = "no_places")]
     pub places: Vec<Option<Place>>,
+    /// The columns an upsert's update reads by a table's name, for [`crate::structured`]: MySQL's alone, and never on
+    /// the wire.
+    #[serde(skip)]
+    pub update_reads: Vec<UpdateRead>,
+}
+
+/// A column an upsert's update reads by a table's name, `n.role`, where no subquery around it gives that name to a
+/// table of its own: so the name is the insert's table's, or its rows'.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct UpdateRead {
+    pub table: String,
+    pub column: String,
+    pub start: usize,
+    pub end: usize,
 }
 
 /// The text of a `.sql` file saved as UTF-8 with a byte order mark, which opens it and is no part of

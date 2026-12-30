@@ -1220,6 +1220,11 @@ test("MySQL: an upsert reads a key that its rows may leave out by values(), and 
     await on(my.db).run(upsert, { p: [{ email: "a" }, { email: "b" }] });
     assert.deepEqual(await my.rows("select email, role, bio, at > '2001-01-01' as now from people order by email"), [{ email: "a", role: "member", bio: "none", now: 1 }, { email: "b", role: "member", bio: "none", now: 1 }]);
     await assert.rejects(built(root, my.url, "read", `insert into people ${list} as n on duplicate key update role = n.role`), /A row may leave the key `role` out, and `n\.role` is NULL then, not the column's default\. Write values\(`role`\)/);
+    // A subquery reads the rows too, but for one with a table of their name, and nothing is read from a string of it.
+    await my.db.query("create table roles (code varchar(9) primary key, name varchar(9) not null)");
+    await assert.rejects(built(root, my.url, "correlated", `insert into people ${list} as n on duplicate key update role = (select r.name from roles r where r.code = n.role)`), /`n\.role` is NULL then/);
+    await assert.rejects(built(root, my.url, "string", `insert into people ${list} as n on duplicate key update role = if(people.bio = "n", n.role, 'member')`), /`n\.role` is NULL then/);
+    await built(root, my.url, "own", `insert into people ${list} as n on duplicate key update bio = (select max(n.name) from roles n)`);
   } finally {
     await closeSessions();
     await my.drop();

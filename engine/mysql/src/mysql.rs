@@ -15,7 +15,7 @@
 //! the plan decides them: such a column is typed as either ([`settle`]).
 
 use crate::analysis::ResultTarget;
-use crate::api::{Analysis, Column, Diagnostic, MysqlDescribe, Param, Scope};
+use crate::api::{Analysis, Column, Diagnostic, MysqlDescribe, Param, Scope, UpdateRead};
 use crate::shape::Shape;
 use crate::dialect::Dialect;
 use crate::host::{as_str, Host, Lazy};
@@ -378,6 +378,10 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         tree if tree.errors.is_empty() => tree,
         _ => syntax::mysql::parse_tree_with(&rewritten.sql, SessionDialect(dialect.0, dialect.1, true).options()),
     };
+    let update_reads = crate::mysql_names::update_reads(&tree)
+        .into_iter()
+        .map(|r| UpdateRead { start: rewritten.to_original(r.start), end: rewritten.to_original(r.end), ..r })
+        .collect();
     let expanded = |at: usize| written.iter().any(|&(start, end)| (start..end).contains(&rewritten.to_original(at)));
     let refused = crate::mysql_json_collation::refusals(&tree, &expanded);
     // A statement the engine's grammar does not read is the server's to judge: its own error, or
@@ -480,6 +484,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
             domains: Default::default(),
             does: None,
             places: Default::default(),
+            update_reads: Vec::new(),
         });
     }
     let parsed = if misread.is_some() { None } else { read.clone() };
@@ -751,6 +756,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         domains: Default::default(),
         does,
         places: Default::default(),
+        update_reads,
     };
     crate::analysis::names(sql, Dialect::Mysql, &mut analysis, targets.as_deref(), &|_| None);
     Some(analysis)

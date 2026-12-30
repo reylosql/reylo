@@ -1694,6 +1694,7 @@ impl<'a> Engine<'a> {
             domains: Default::default(),
             does: None,
             places: Default::default(),
+            update_reads: Vec::new(),
         };
         if !self.identities.borrow().is_empty() {
             self.identify(&mut analysis, &raw, &trust, &catalog.columns, &bare_written, &places);
@@ -1822,6 +1823,7 @@ impl<'a> Engine<'a> {
             domains: Default::default(),
             does: None,
             places: Default::default(),
+            update_reads: Vec::new(),
         })
     }
 

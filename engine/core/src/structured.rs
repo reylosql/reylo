@@ -56,7 +56,7 @@
 //! a NULL through in every dialect, and hands the dialect's analysis the names of such parameters,
 //! which it takes as the ones that may be null in place of any rule of its own.
 
-use crate::api::{Analysis, Describe, Diagnostic, Scope};
+use crate::api::{Analysis, Describe, Diagnostic, Scope, UpdateRead};
 use crate::dialect::Dialect;
 use crate::host::{as_bool, as_str, Host, Lazy};
 use crate::lex;
@@ -2147,6 +2147,9 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
         d.start = start;
         d.length = end.saturating_sub(start).max(1);
     }
+    for r in &mut analysis.update_reads {
+        (r.start, r.end) = (expanded.to_author(r.start).0, expanded.to_author(r.end - 1).1);
+    }
 
     for ((f, (lowered, probe)), table) in expanded.found.iter().zip(&probed).zip(&columns) {
         if f.nullable {
@@ -2236,7 +2239,7 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
         // The column list against the table: only once the database took every type.
         if probe.diagnostics.is_empty() {
             analysis.diagnostics.extend(check_table(f, sql, &fields, table, &probe.domains, dialect));
-            analysis.diagnostics.extend(read_left_out(f, sql, table, dialect, text));
+            analysis.diagnostics.extend(read_left_out(f, sql, table, &analysis.update_reads));
         }
         // The domains the members' types name, with their bases, as a parameter's own are: the run
         // time reads a member by its base (an array of a domain over an array holds whole arrays).
@@ -2695,80 +2698,26 @@ fn check_table(f: &Found, sql: &str, fields: &[Field], columns: &[TableColumn], 
 /// Each place where a MySQL upsert reads, by its rows' name, a member whose key a row may leave out for its
 /// column's default. The insert is written again without the member, and the rows it reads have NULL there, so
 /// `on duplicate key update role = n.role` would store that. VALUES(role) is what the insert would store.
-fn read_left_out(f: &Found, sql: &str, columns: &[TableColumn], dialect: Dialect, text: lex::MysqlText) -> Vec<Diagnostic> {
-    let left_out: Vec<&Member> = f.members.iter().filter(|m| m.omittable() && column_of(columns, &m.name, dialect).is_some_and(|c| c.has_default)).collect();
-    if dialect != Dialect::Mysql || !f.insert || left_out.is_empty() {
-        return Vec::new();
-    }
-    let Ok(lexed) = read_as(sql, dialect, text) else { return Vec::new() };
-    // What follows the rows, past its comments and strings. A double quote opens a name under ANSI_QUOTES, and a
-    // string that no name could be without it.
-    let mut rest = Text::new();
-    let mut i = f.region.1;
-    while let Some(c) = sql[i..].chars().next() {
-        match lexed.opaque.iter().find(|&&(s, _)| s == i) {
-            Some(&(_, end)) if c != '`' && (c != '"' || sql[i..end].contains('\\')) => {
-                rest.push((' ', i, end));
-                i = end;
-            }
-            _ => {
-                rest.push((c, i, i + c.len_utf8()));
-                i += c.len_utf8();
-            }
-        }
-    }
-    let Ok(toks) = tokens(&rest, (f.region.1, sql.len())) else { return Vec::new() };
-    let name = |t: &Token| match &t.tok {
-        Tok::Word(name) | Tok::Name(name) => Some(name.to_lowercase()),
-        _ => None,
-    };
-    let alias = alias_of(f, dialect);
+fn read_left_out(f: &Found, sql: &str, columns: &[TableColumn], reads: &[UpdateRead]) -> Vec<Diagnostic> {
+    let alias = alias_of(f, Dialect::Mysql);
     let rows = alias.trim_matches(['`', '"']).to_lowercase();
-    let mut out = Vec::new();
-    let named = |k: usize| toks.get(k).and_then(name).is_some_and(|n| n == rows);
-    let dot = |k: usize| toks.get(k).is_some_and(|t| t.tok == Tok::Punct('.'));
-    // `t.n.role` is another table's, and `:n.role` a parameter.
-    let qualified = |k: usize| k > 0 && matches!(toks[k - 1].tok, Tok::Punct('.' | ':' | '@'));
-    // The parentheses that hold the rows' name standing alone, as a subquery does that gives it to a table of its own.
-    let mut own = vec![false; toks.len()];
-    let mut open = Vec::new();
-    for (k, t) in toks.iter().enumerate() {
-        match t.tok {
-            Tok::Punct('(') => open.push(k),
-            Tok::Punct(')') => {
-                open.pop();
-            }
-            _ if named(k) && !dot(k + 1) && !qualified(k) => {
-                if let Some(&at) = open.last() {
-                    own[at] = true;
-                }
-            }
-            _ => {}
-        }
-    }
-    open.clear();
-    for (k, t) in toks.iter().enumerate() {
-        match t.tok {
-            Tok::Punct('(') => open.push(k),
-            Tok::Punct(')') => {
-                open.pop();
-            }
-            _ => {}
-        }
-        if !named(k) || !dot(k + 1) || qualified(k) || open.iter().any(|&at| own[at]) {
-            continue;
-        }
-        let Some(column) = toks.get(k + 2) else { continue };
-        let Some(m) = name(column).and_then(|n| left_out.iter().find(|m| m.name.to_lowercase() == n)) else { continue };
-        out.push(Diagnostic {
-            message: format!("A row may leave the key `{}` out, and `{}` is NULL then, not the column's default. Write values({}), which is the value the insert would store.", m.name, &sql[t.start..column.end], quote(&m.name, dialect)),
-            start: t.start,
-            length: column.end - t.start,
-            code: TABLE_CODE,
-            server_code: None,
-        });
-    }
-    out
+    let left_out = |column: &str| {
+        let m = f.members.iter().find(|m| m.omittable() && m.name.to_lowercase() == column.to_lowercase())?;
+        column_of(columns, &m.name, Dialect::Mysql)?.has_default.then_some(m)
+    };
+    let of_rows = reads.iter().filter(|r| f.insert && r.table.to_lowercase() == rows);
+    of_rows
+        .filter_map(|r| {
+            let m = left_out(&r.column)?;
+            Some(Diagnostic {
+                message: format!("A row may leave the key `{}` out, and `{}` is NULL then, not the column's default. Write values({}), which is the value the insert would store.", m.name, &sql[r.start..r.end], quote(&m.name, Dialect::Mysql)),
+                start: r.start,
+                length: r.end - r.start,
+                code: TABLE_CODE,
+                server_code: None,
+            })
+        })
+        .collect()
 }
 
 /// Why a member's type is not its column's, if it is not.
@@ -3290,30 +3239,23 @@ mod tests {
     fn a_mysql_upsert_reads_no_member_that_a_row_may_leave_out() {
         let column = |name: &str, has_default: bool| TableColumn { name: name.into(), base: "varchar".into(), written: "varchar(9)".into(), not_null: false, has_default, generated: false, always: false, default: None, inherited: false, collation: None };
         let columns = [column("id", false), column("role", true), column("Bio", true), column("note", false), column("état", true)];
-        let read = |sql: &str| {
-            let f = one(sql, Dialect::Mysql);
-            read_left_out(&f, sql, &columns, Dialect::Mysql, lex::MysqlText::default()).iter().map(|d| sql[d.start..d.start + d.length].to_string()).collect::<Vec<_>>()
+        let read = |sql: &str, reads: &[&str]| {
+            let at = |read: &&str| {
+                let (table, column) = read.split_once('.').unwrap();
+                let start = sql.rfind(read).unwrap();
+                UpdateRead { table: table.into(), column: column.into(), start, end: start + read.len() }
+            };
+            read_left_out(&one(sql, Dialect::Mysql), sql, &columns, &reads.iter().map(at).collect::<Vec<_>>()).iter().map(|d| sql[d.start..d.start + d.length].to_string()).collect::<Vec<_>>()
         };
         let list = "::rows(id int not null, role? varchar(9) not null, bio varchar(9), note varchar(9), état varchar(9))";
-        let upsert = |after: &str| format!("insert into t :p{list} {after}");
-        assert_eq!(read(&upsert("on duplicate key update role = p.role, bio = `P` . `bio`, note = p.note, id = p.id")), ["p.role", "`P` . `bio`"]);
-        assert_eq!(read(&upsert("as `n w` on duplicate key update role = concat(`n w`.role, 'p.role', \"n.role\") -- n.role isn't")), ["`n w`.role"]);
-        // A name as MySQL compares names, and as it quotes them under ANSI_QUOTES.
-        assert_eq!(read(&upsert("on duplicate key update état = P.ÉTAT, role = p.\"role\", bio = \"p\".bio")), ["P.ÉTAT", "p.\"role\"", "\"p\".bio"]);
-        // A parameter whose name has a dot, and a table of the update's own.
-        assert!(read(&upsert("on duplicate key update role = :p.role, bio = (select max(p.bio) from (select 1) q join t as p)")).is_empty());
-        // A subquery that names no such table reads the rows'.
-        assert_eq!(read(&upsert("on duplicate key update role = (select r.name from roles r where r.code = p.role)")), ["p.role"]);
-        assert_eq!(read(&upsert("on duplicate key update role = if((select max(p.x) from t p) > 1, concat(\"with\", p.role), 'x')")), ["p.role"]);
-        assert!(read(&upsert("on duplicate key update role = values(role), bio = t.bio, note = x.p.role /* p.role */")).is_empty());
-        assert!(read(&upsert("as n on duplicate key update role = p.role")).is_empty());
+        let sql = format!("insert into t :p{list} on duplicate key update role = p.role, bio = P.bio, état = p.ÉTAT, note = p.note, id = p.id");
+        assert_eq!(read(&sql, &["p.role", "P.bio", "p.ÉTAT", "p.note", "p.id"]), ["p.role", "P.bio", "p.ÉTAT"]);
+        // The rows go by the name the author gives them, and the table by its own.
+        let sql = format!("insert into t :p{list} as `n w` on duplicate key update role = n w.role, bio = t.bio, note = p.role");
+        assert_eq!(read(&sql, &["n w.role", "t.bio", "p.role"]), ["n w.role"]);
         // A member that every row gives has its value there.
-        assert!(read("insert into t :p::rows(id int not null, role varchar(9) not null) on duplicate key update role = p.role").is_empty());
-        let sql = upsert("on duplicate key update role = p.role");
-        let d = read_left_out(&one(&sql, Dialect::Mysql), &sql, &columns, Dialect::Mysql, lex::MysqlText::default());
-        assert_eq!(d[0].message, "A row may leave the key `role` out, and `p.role` is NULL then, not the column's default. Write values(`role`), which is the value the insert would store.");
+        assert!(read("insert into t :p::rows(id int not null, role varchar(9) not null) on duplicate key update role = p.role", &["p.role"]).is_empty());
     }
-
     #[test]
     fn a_mysql_insert_takes_the_row_alias_written_after_its_column_list() {
         let sql = "insert into t :p::rows(id bigint not null, x varchar(32) not null) as new on duplicate key update x = new.x";
