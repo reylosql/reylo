@@ -259,6 +259,7 @@ create extension if not exists citext;
 			{"row", read("v"), fmt.Sprintf("insert into nn_%s (id, v) select :id::int, p.v from :p::row(v %s not null) p", n, c.Type), "v", "nn_" + n + ".v", ""},
 			{"rows", fmt.Sprintf("select id, w as v, a from %s where id = :id", in), fmt.Sprintf("insert into out_%s (id, v, a) select p.id, p.v, p.a from :p::rows(id int not null, v %s, a %[2]s[]) p", n, c.Type), "row(w, a)", "out_" + n + ".row(v, a)", ""},
 			{"json", inside("v as x, w as y, a as z", "json_build_object('x', v, 'y', w, 'z', a)"), "", "", "", ""},
+			{"jsondimensions", inside("d as x, a[9:9] as y, array[array[v,null],array[null,v]] as z", "json_build_object('x', d, 'y', a[9:9], 'z', array[array[v,null],array[null,v]])"), "", "", "", "nested"},
 			{"jsonrow", inside("c as x, ca as y", "jsonb_build_object('x', c, 'y', ca)"), "", "", "", ""},
 			{"jsonvalue", inside("v as x", "to_jsonb(v)"), "", "", "", ""},
 			{"jsonlist", inside("v as x", fmt.Sprintf("(select json_agg(i.v) from %s i where i.id = %[1]s.id)", in)), "", "", "", ""},

@@ -51,22 +51,22 @@ library | spans | [1 day,1 mon 2 days) | any array column compared composite com
 library | time | 24:00:00 | any array column compared composite composites json jsonlist jsonrow jsonvalue nullable nulls row rows rowscomposites
 library | timestamp | -infinity | any array column compared composite composites json jsonlist jsonrow jsonvalue nullable nulls row rows rowscomposites
 library | timestamp | infinity | any array column compared composite composites json jsonlist jsonrow jsonvalue nullable nulls row rows rowscomposites
-nested | box | (3,4),(1,2) | built dimensions nulldimensions
-nested | date | -infinity | any array built column compared composite composites dimensions json jsonlist jsonrow jsonvalue nullable nulldimensions nulls row rows rowscomposites
-nested | date | infinity | any array built column compared composite composites dimensions json jsonlist jsonrow jsonvalue nullable nulldimensions nulls row rows rowscomposites
-nested | daterange | [2026-01-01,infinity] | any array built column compared composite composites dimensions json jsonlist jsonrow jsonvalue nullable nulldimensions nulls row rows rowscomposites
+nested | box | (3,4),(1,2) | built dimensions jsondimensions nulldimensions
+nested | date | -infinity | any array built column compared composite composites dimensions json jsondimensions jsonlist jsonrow jsonvalue nullable nulldimensions nulls row rows rowscomposites
+nested | date | infinity | any array built column compared composite composites dimensions json jsondimensions jsonlist jsonrow jsonvalue nullable nulldimensions nulls row rows rowscomposites
+nested | daterange | [2026-01-01,infinity] | any array built column compared composite composites dimensions json jsondimensions jsonlist jsonrow jsonvalue nullable nulldimensions nulls row rows rowscomposites
 nested | geography | * | json(as JSON) jsonlist(as JSON) jsonrow(as JSON) jsonvalue(as JSON)
-nested | geography | SRID=4326;POINT(-180 -90) | built dimensions nulldimensions
-nested | geography | SRID=4326;POINT(1 2) | built dimensions nulldimensions
+nested | geography | SRID=4326;POINT(-180 -90) | built dimensions jsondimensions nulldimensions
+nested | geography | SRID=4326;POINT(1 2) | built dimensions jsondimensions nulldimensions
 nested | geometry | * | json(as JSON) jsonlist(as JSON) jsonrow(as JSON) jsonvalue(as JSON)
-nested | geometry | GEOMETRYCOLLECTION(POINT(1 2),POLYGON((0 0,1 0,1 1,0 0))) | built dimensions nulldimensions
-nested | geometry | LINESTRING M (1 2 3, 4 5 6) | built dimensions nulldimensions
-nested | geometry | POINT EMPTY | built dimensions nulldimensions
-nested | geometry | POINT Z (1 2 3) | built dimensions nulldimensions
-nested | geometry | SRID=4326;POINT(1 2) | built dimensions nulldimensions
-nested | reals | * | any array built column(write) composite composites dimensions empty json jsonrow jsonvalue(as JSON) nullable(write) nulldimensions nulls rows rowscomposites
+nested | geometry | GEOMETRYCOLLECTION(POINT(1 2),POLYGON((0 0,1 0,1 1,0 0))) | built dimensions jsondimensions nulldimensions
+nested | geometry | LINESTRING M (1 2 3, 4 5 6) | built dimensions jsondimensions nulldimensions
+nested | geometry | POINT EMPTY | built dimensions jsondimensions nulldimensions
+nested | geometry | POINT Z (1 2 3) | built dimensions jsondimensions nulldimensions
+nested | geometry | SRID=4326;POINT(1 2) | built dimensions jsondimensions nulldimensions
+nested | reals | * | any array built column(write) composite composites dimensions empty json jsondimensions jsonrow jsonvalue(as JSON) nullable(write) nulldimensions nulls rows rowscomposites
 nested | regclass | pg_class | any(another type) compared(another type)
-nested | timestamp | -infinity | any array built column compared composite composites dimensions json jsonlist jsonrow jsonvalue nullable nulldimensions nulls row rows rowscomposites
-nested | timestamp | infinity | any array built column compared composite composites dimensions json jsonlist jsonrow jsonvalue nullable nulldimensions nulls row rows rowscomposites
-nested | timestamptz | -infinity | any array built column compared composite composites dimensions json jsonlist jsonrow jsonvalue nullable nulldimensions nulls row rows rowscomposites
-nested | timestamptz | infinity | any array built column compared composite composites dimensions json jsonlist jsonrow jsonvalue nullable nulldimensions nulls row rows rowscomposites
+nested | timestamp | -infinity | any array built column compared composite composites dimensions json jsondimensions jsonlist jsonrow jsonvalue nullable nulldimensions nulls row rows rowscomposites
+nested | timestamp | infinity | any array built column compared composite composites dimensions json jsondimensions jsonlist jsonrow jsonvalue nullable nulldimensions nulls row rows rowscomposites
+nested | timestamptz | -infinity | any array built column compared composite composites dimensions json jsondimensions jsonlist jsonrow jsonvalue nullable nulldimensions nulls row rows rowscomposites
+nested | timestamptz | infinity | any array built column compared composite composites dimensions json jsondimensions jsonlist jsonrow jsonvalue nullable nulldimensions nulls row rows rowscomposites
