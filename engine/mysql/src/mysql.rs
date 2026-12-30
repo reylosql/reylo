@@ -1994,14 +1994,14 @@ pub(crate) fn reads_row(e: &Expr, columns: &crate::mysql_shape::Columns) -> bool
 
 /// Whether a subquery certainly reads no column of a query around it, so that it is the same
 /// value whatever row it stands in, and where there is none: a plain SELECT over tables it reads
-/// alone, each by its bare name, whose select list and WHERE name only columns qualified with one
+/// alone, each by its bare name, whose select list, WHERE and ORDER BY name only columns qualified with one
 /// of those tables as the subquery names it, or bare ones a table of them has by the catalog
-/// (`columns`), which is the table the server resolves such a name to first. Anything else may
-/// read the outer row.
+/// (`columns`), which is the table the server resolves such a name to first, or, in the ORDER BY, an
+/// alias of the select list. Anything else may read the outer row.
 pub(crate) fn uncorrelated(q: &Query, columns: &crate::mysql_shape::Columns) -> bool {
     let SetExpr::Select(s) = q.body.as_ref() else { return false };
     let grouped = !matches!(&s.group_by, GroupByExpr::Expressions(keys, modifiers) if keys.is_empty() && modifiers.is_empty());
-    if q.with.is_some() || q.order_by.is_some() || s.having.is_some() || grouped {
+    if q.with.is_some() || s.having.is_some() || grouped {
         return false;
     }
     let mut own: Vec<(String, Option<&HashSet<String>>)> = Vec::new();
@@ -2020,7 +2020,14 @@ pub(crate) fn uncorrelated(q: &Query, columns: &crate::mysql_shape::Columns) -> 
             _ => false,
         })
     };
-    s.selection.as_ref().is_none_or(&mut own_only)
+    let aliased = |e: &Expr| matches!(e, Expr::Identifier(name) if s.projection.iter().any(|i| matches!(i, SelectItem::ExprWithAlias { alias, .. } if alias.value.eq_ignore_ascii_case(&name.value))));
+    let ordered = match q.order_by.as_ref().map(|order| &order.kind) {
+        None => true,
+        Some(ast::OrderByKind::Expressions(keys)) => keys.iter().all(|key| aliased(&key.expr) || (!calls_aggregate(&key.expr) && own_only(&key.expr))),
+        Some(_) => false,
+    };
+    ordered
+        && s.selection.as_ref().is_none_or(&mut own_only)
         && s.projection.iter().all(|i| match i {
             SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => own_only(e),
             SelectItem::Wildcard(_) => true,
@@ -5791,6 +5798,21 @@ pub(crate) mod tests {
         }
         let analysis = analyze_text(sql, &Host::new(&answers)).expect("the mode was answered");
         assert_eq!(analysis.diagnostics.iter().map(|d| d.code).collect::<Vec<_>>(), vec![1]);
+    }
+
+    #[test]
+    fn a_subquery_ordered_by_its_own_columns_reads_nothing_of_the_row_it_stands_in() {
+        let columns = crate::mysql_shape::Columns::from([("posts".to_string(), HashSet::from(["id".to_string(), "title".to_string()]))]);
+        let own = |sql: &str| {
+            let Some(Statement::Query(q)) = parse_default(sql).unwrap().pop() else { panic!("{sql}") };
+            uncorrelated(&q, &columns)
+        };
+        for sql in ["select p.title from posts p order by p.id desc limit 1", "select title from posts order by id", "select p.title as t from posts p order by t", "select title from posts order by 1"] {
+            assert!(own(sql), "{sql}");
+        }
+        for sql in ["select p.title from posts p order by u.id", "select title from posts order by name", "select title from posts order by max(id)"] {
+            assert!(!own(sql), "{sql}");
+        }
     }
 
     #[test]
