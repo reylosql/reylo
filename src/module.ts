@@ -32,7 +32,6 @@ export { codecRuntime } from "./codecs.ts";
 export { readBool, readBytes, readDate, readInt8, readInterval, readJson, readNumber, readTimestamp, readTimestamptz, readVector } from "./values.ts";
 export { arrayReader, arrayWriter, numericWriter, writeDate, writeFloat, writeInterval, writeJsonText, writeTimestamptz } from "./postgres-values.ts";
 export { kindReader, literalWriter, liveRows, moneyCheck, vectorWriter, wholeArrayWriter, writeHstore, writeMoney } from "./postgres-rare.ts";
-export { orderedWriter, rowOrder } from "./row-order.ts";
 
 // MySQL.
 export {

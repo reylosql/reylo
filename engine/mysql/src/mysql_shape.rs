@@ -44,8 +44,6 @@ pub struct Plan {
     /// The leaves (probe, index) whose expression is a truth value ([`truths`]): MySQL types a comparison as
     /// an integer.
     pub truths: Vec<(usize, usize)>,
-    /// The leaves that are the largest or the smallest of a column ([`crate::mysql::extreme`]).
-    pub extremes: Vec<(usize, usize)>,
     /// The leaves that are an aggregate of the statement's own, as NULL as its argument where every
     /// group holds a row ([`crate::mysql_nulls::grouped_aggregate`]), each with the aggregate: the
     /// server flags it nullable all the same ([`Plan::asking`]).
@@ -137,7 +135,7 @@ fn planned(q: &Query, columns: &Columns, apart: bool) -> Option<Plan> {
     // aggregate's arguments valid under its GROUP BY, which a probe of them carries ([`group_of`]).
     let groups = group_of(select).into_iter().map(|g| (0, g)).collect();
     let rolled = usize::from(crate::mysql_nulls::rolls_up(&select.group_by));
-    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), truths: Vec::new(), extremes: Vec::new(), aggregates: Vec::new(), follows: Vec::new(), members: Vec::new(), member_items: Vec::new(), sources: Vec::new(), split: false, has_rows, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), rowless: HashSet::new(), aggregated: HashSet::new(), nulled_rows: Vec::new(), branches: crate::mysql_branches::MAX, position: Position::Column, apart, in_tuple: false, in_choice: false, place: 0 };
+    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), truths: Vec::new(), aggregates: Vec::new(), follows: Vec::new(), members: Vec::new(), member_items: Vec::new(), sources: Vec::new(), split: false, has_rows, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), rowless: HashSet::new(), aggregated: HashSet::new(), nulled_rows: Vec::new(), branches: crate::mysql_branches::MAX, position: Position::Column, apart, in_tuple: false, in_choice: false, place: 0 };
     b.over_no_rows(0, q);
     let mut columns = Vec::new();
     for (place, item) in select.projection.iter().enumerate() {
@@ -185,7 +183,7 @@ fn planned(q: &Query, columns: &Columns, apart: bool) -> Option<Plan> {
     b.wanted.sort_unstable();
     b.wanted.dedup();
     let sources = sources.into_iter().map(|(_, tables)| tables).collect();
-    Some(Plan { columns, probes, shared, truths: b.truths, extremes: b.extremes, aggregates: b.aggregates, plain, never_null: HashSet::new(), follows: b.follows, wanted: b.wanted, members: b.members, member_items: b.member_items, sources })
+    Some(Plan { columns, probes, shared, truths: b.truths, aggregates: b.aggregates, plain, never_null: HashSet::new(), follows: b.follows, wanted: b.wanted, members: b.members, member_items: b.member_items, sources })
 }
 
 /// The GROUP BY the probe of a query's own expressions outside an aggregate's arguments carries:
@@ -575,7 +573,6 @@ struct Builder<'a> {
     next_ctx: usize,
     drafts: Vec<Draft>,
     truths: Vec<(usize, usize)>,
-    extremes: Vec<(usize, usize)>,
     aggregates: Vec<((usize, usize), Expr)>,
     follows: Vec<((usize, usize), (usize, usize))>,
     /// The leaves that read a member of a JSON column, and the select items that are such a read
@@ -692,7 +689,7 @@ struct Wrap {
 /// entries name a draft's values.
 struct Mark {
     items: Vec<(usize, bool)>,
-    leaves: [usize; 5],
+    leaves: [usize; 4],
 }
 
 impl Builder<'_> {
@@ -1244,7 +1241,7 @@ impl Builder<'_> {
     fn mark(&self) -> Mark {
         Mark {
             items: self.drafts.iter().map(|d| (d.items.len(), d.shared)).collect(),
-            leaves: [self.truths.len(), self.extremes.len(), self.aggregates.len(), self.follows.len(), self.members.len()],
+            leaves: [self.truths.len(), self.aggregates.len(), self.follows.len(), self.members.len()],
         }
     }
 
@@ -1256,9 +1253,8 @@ impl Builder<'_> {
             draft.items.truncate(items);
             draft.shared = shared;
         }
-        let [truths, extremes, aggregates, follows, members] = mark.leaves;
+        let [truths, aggregates, follows, members] = mark.leaves;
         self.truths.truncate(truths);
-        self.extremes.truncate(extremes);
         self.aggregates.truncate(aggregates);
         self.follows.truncate(follows);
         self.members.truncate(members);
@@ -1382,9 +1378,6 @@ impl Builder<'_> {
         }
         if bit(e) == Bit::Truth {
             self.truths.push((probe, index));
-        }
-        if crate::mysql::extreme(e) {
-            self.extremes.push((probe, index));
         }
         // An aggregate's argument is read from its query's rows before they are grouped, which its
         // super-aggregate rows null nothing of and which exist wherever it is read. A query around
@@ -2194,15 +2187,6 @@ mod tests {
         assert_eq!(plan.truths, vec![(0, 0), (0, 1), (0, 2), (0, 3)]);
     }
 
-    #[test]
-    fn the_largest_and_the_smallest_of_a_column_are_marked() {
-        let q = query("select json_object('m', max(f.mask), 'l', (min(mask)), 'c', f.mask) as o from flags f group by f.mask");
-        assert_eq!(plan(&q, &Columns::new()).extremes.len(), 2);
-        // Any other expression may be read from a temporary table, which a window call's value always is.
-        for value in ["max(f.mask) over ()", "max(coalesce(f.mask, f.mask))", "nullif(f.mask, 5)", "if(f.id = 1, f.mask, f.mask)", "any_value(f.mask)", "f.mask"] {
-            assert!(plan(&query(&format!("select json_object('v', {value}) as o from flags f")), &Columns::new()).extremes.is_empty(), "{value}");
-        }
-    }
 
     #[test]
     fn a_truth_value_is_marked_wherever_it_stands() {

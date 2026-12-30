@@ -1,2 +1,4 @@
 # The oracle cases of how each database reads a statement's text hold carriage returns and control characters, kept byte for byte.
 oracle/cases/*_lexing/*.sql -text
+# Compiled into the reylo binary, which writes it into the module it generates: the same bytes on every platform.
+engine/cli/src/blood/helpers.blood text eol=lf
