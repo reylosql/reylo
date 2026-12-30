@@ -187,7 +187,7 @@ macro_rules! refuses_null_query { ($enforced:literal) => { concat!(
     tree(root, rel, routed) AS (SELECT r.oid, r.oid, true FROM rels r \
       UNION SELECT t.root, i.inhrelid, t.routed AND p.relkind OPERATOR(pg_catalog.=) 'p'::pg_catalog.\"char\" FROM tree t \
         JOIN pg_catalog.pg_inherits i ON i.inhparent OPERATOR(pg_catalog.=) t.rel JOIN pg_catalog.pg_class p ON p.oid OPERATOR(pg_catalog.=) t.rel), \
-    generated(root, name, not_null, checks, domains, expression, routed) AS MATERIALIZED (SELECT DISTINCT t.root, d.attname::pg_catalog.text, \
+    generated(root, name, not_null, checks, domains, expression, routed, strict) AS MATERIALIZED (SELECT DISTINCT t.root, d.attname::pg_catalog.text, \
         d.attnotnull OR EXISTS (WITH RECURSIVE types(oid) AS (SELECT d.atttypid \
           UNION SELECT b.typbasetype FROM types y JOIN pg_catalog.pg_type b ON b.oid OPERATOR(pg_catalog.=) y.oid AND b.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\") \
           SELECT 1 FROM types y JOIN pg_catalog.pg_type o ON o.oid OPERATOR(pg_catalog.=) y.oid WHERE o.typnotnull), \
@@ -200,7 +200,9 @@ macro_rules! refuses_null_query { ($enforced:literal) => { concat!(
           UNION SELECT b.typbasetype FROM types y JOIN pg_catalog.pg_type b ON b.oid OPERATOR(pg_catalog.=) y.oid AND b.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\") \
           SELECT pg_catalog.pg_get_expr(k.conbin, '0'::pg_catalog.oid, true) FROM types y \
           JOIN pg_catalog.pg_constraint k ON k.contypid OPERATOR(pg_catalog.=) y.oid AND k.contype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\"), \
-        pg_catalog.pg_get_expr(e.adbin, e.adrelid, true), t.routed FROM tree t \
+        pg_catalog.pg_get_expr(e.adbin, e.adrelid, true), t.routed, \
+        NOT EXISTS (SELECT 1 FROM pg_catalog.regexp_matches(e.adbin::pg_catalog.text, ':(?:op)?funcid ([0-9]+)'::pg_catalog.text, 'g'::pg_catalog.text) AS m(found) \
+          JOIN pg_catalog.pg_proc p ON p.oid OPERATOR(pg_catalog.=) (m.found[1])::pg_catalog.oid AND NOT p.proisstrict) FROM tree t \
         JOIN pg_catalog.pg_class f ON f.oid OPERATOR(pg_catalog.=) t.rel AND f.relkind OPERATOR(pg_catalog.<>) ALL ('{f,p}'::pg_catalog.\"char\"[]) \
         JOIN pg_catalog.pg_attribute d ON d.attrelid OPERATOR(pg_catalog.=) t.rel AND d.attnum OPERATOR(pg_catalog.>) 0 AND NOT d.attisdropped \
           AND d.attgenerated OPERATOR(pg_catalog.<>) ''::pg_catalog.\"char\" \
@@ -217,10 +219,10 @@ macro_rules! refuses_null_query { ($enforced:literal) => { concat!(
       ARRAY(SELECT pg_catalog.pg_get_expr(k.conbin, '0'::pg_catalog.oid, true) FROM domains d \
         JOIN pg_catalog.pg_constraint k ON k.contypid OPERATOR(pg_catalog.=) d.oid AND k.contype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\" \
         WHERE d.attrelid OPERATOR(pg_catalog.=) a.attrelid AND d.attnum OPERATOR(pg_catalog.=) a.attnum), \
-      c.relkind OPERATOR(pg_catalog.=) ANY ('{v,m}'::pg_catalog.\"char\"[]), NULL::pg_catalog.text, NULL::pg_catalog.bool \
+      c.relkind OPERATOR(pg_catalog.=) ANY ('{v,m}'::pg_catalog.\"char\"[]), NULL::pg_catalog.text, NULL::pg_catalog.bool, NULL::pg_catalog.bool \
     FROM rels r JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) r.oid \
       JOIN pg_catalog.pg_attribute a ON a.attrelid OPERATOR(pg_catalog.=) c.oid AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped \
-    UNION ALL SELECT r.name, NULL::pg_catalog.int4, g.name, g.not_null, g.checks, g.domains, false, g.expression, g.routed \
+    UNION ALL SELECT r.name, NULL::pg_catalog.int4, g.name, g.not_null, g.checks, g.domains, false, g.expression, g.routed, g.strict \
     FROM rels r JOIN generated g ON g.root OPERATOR(pg_catalog.=) r.oid"
 ) } }
 /// Whether each column of the named relations refuses null, for a parameter written to it
@@ -228,11 +230,12 @@ macro_rules! refuses_null_query { ($enforced:literal) => { concat!(
 /// its type's declared NOT NULL refuses it, or the relation is a view, whose columns say nothing
 /// of what the table or the rule or trigger behind it takes, the enforced CHECKs of the table that
 /// read the column, the CHECKs of every domain of its type, whether the relation is a view, and
-/// none, twice)`; and beside them a row of the same for each generated column of every relation a
-/// write to it may put a row in, with no attnum, never a view, then its expression and whether an
+/// none, three times)`; and beside them a row of the same for each generated column of every relation a
+/// write to it may put a row in, with no attnum, never a view, then its expression, whether an
 /// INSERT can put a row there: the relation itself, and a partition, which an INSERT's rows are
-/// routed to, but not a child of plain inheritance, which only an UPDATE reaches; each CHECK and
-/// expression as the server prints it. A CHECK
+/// routed to, but not a child of plain inheritance, which only an UPDATE reaches; and whether every
+/// function its operators, calls and casts run is strict, by the oids the stored expression holds;
+/// each CHECK and expression as the server prints it. A CHECK
 /// refuses null where it tests the column `IS NOT NULL` among its conjuncts ([`not_null_check`]); a
 /// NOT VALID one still checks every row written. A generated column that refuses null, by any of
 /// these, refuses it in the columns its expression is NULL for wherever they are ([`refused_by_generated`]),
@@ -255,7 +258,7 @@ pub const REFUSES_NULL_QUERY_BEFORE_18: RelationQuery = RelationQuery::new(refus
 macro_rules! part_refusals_query { ($enforced:literal) => { concat!(
     refuses_null_query!($enforced),
     " UNION ALL SELECT DISTINCT r.name, NULL::pg_catalog.int4, a.attname::pg_catalog.text, NULL::pg_catalog.bool, \
-        NULL::pg_catalog.text[], NULL::pg_catalog.text[], false, pg_catalog.pg_get_expr(k.conbin, k.conrelid, true), t.routed \
+        NULL::pg_catalog.text[], NULL::pg_catalog.text[], false, pg_catalog.pg_get_expr(k.conbin, k.conrelid, true), t.routed, NULL::pg_catalog.bool \
       FROM rels r JOIN tree t ON t.root OPERATOR(pg_catalog.=) r.oid AND t.rel OPERATOR(pg_catalog.<>) t.root \
       JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) t.rel AND c.relkind OPERATOR(pg_catalog.<>) 'f'::pg_catalog.\"char\" \
       JOIN pg_catalog.pg_constraint k ON k.conrelid OPERATOR(pg_catalog.=) t.rel AND k.contype OPERATOR(pg_catalog.=) 'c'::pg_catalog.\"char\" \
@@ -2173,10 +2176,11 @@ impl<'a> Engine<'a> {
         // not: a parameter cast to `nullable(…)` is the caller's word that it may be null there.
         let mut views: HashSet<String> = HashSet::new();
         // Per relation, each column's attribute by name, and the expressions of the generated
-        // columns that refuse null of the relation and of each partition and child of it.
+        // columns that refuse null of the relation and of each partition and child of it, each
+        // with whether every function it runs is strict.
         let mut attributes = HashMap::new();
-        let mut generated: HashMap<String, HashSet<String>> = HashMap::new();
-        let mut inherited: HashMap<String, HashSet<String>> = HashMap::new();
+        let mut generated: HashMap<String, HashSet<(String, bool)>> = HashMap::new();
+        let mut inherited: HashMap<String, HashSet<(String, bool)>> = HashMap::new();
         let mut child_checks: HashMap<(&str, &str), Vec<(bool, &str)>> = HashMap::new();
         let rows = refusing.unwrap_or_default();
         for row in &rows {
@@ -2187,7 +2191,7 @@ impl<'a> Engine<'a> {
                 if row.get(3) == Some(&Value::Null) {
                     child_checks.entry((relation, column)).or_default().push((routed, expression));
                 } else if row.get(3).and_then(as_bool).is_some_and(|not_null| refused(column, not_null, row.get(4), row.get(5))) {
-                    (if routed { &mut generated } else { &mut inherited }).entry(relation.to_string()).or_default().insert(expression.to_string());
+                    (if routed { &mut generated } else { &mut inherited }).entry(relation.to_string()).or_default().insert((expression.to_string(), row.get(9).and_then(as_bool) == Some(true)));
                 }
                 continue;
             }
@@ -4938,26 +4942,27 @@ fn nullable_part(registry: &TypeRegistry, mut oid: u32, path: &[analyze::Part]) 
 
 /// The columns generated columns that refuse null refuse it in, of their expressions: those an
 /// expression is NULL for wherever they are NULL ([`infer::nulls_with`]). A column it reads
-/// otherwise, as through `coalesce`, may be NULL, and so may one whose claim rests on a call a
-/// user's operator or function may stand in for ([`Trust::call_checked`]). No generated column
-/// reads another, which the server refuses, so none is followed through one.
-fn refused_by_generated(expressions: &HashSet<String>, trust: &Trust) -> HashSet<String> {
+/// otherwise, as through `coalesce`, may be NULL. Where the server does not say that every function
+/// the expression runs is strict, so may one whose claim rests on a call a user's operator or
+/// function may stand in for ([`Trust::call_checked`]). No generated column reads another, which
+/// the server refuses, so none is followed through one.
+fn refused_by_generated(expressions: &HashSet<(String, bool)>, trust: &Trust) -> HashSet<String> {
     use syntax::postgres::protobuf::node::Node as N;
-    let strict = |expression: &str| -> Vec<String> {
+    let refused = |expression: &str, strict: bool| -> Vec<String> {
         let Ok(parsed) = crate::stack::view(&format!("SELECT {expression}")) else { return Vec::new() };
         let Some(N::SelectStmt(select)) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|s| s.node.as_ref()) else { return Vec::new() };
         let Some(N::ResTarget(target)) = select.target_list.first().and_then(|t| t.node.as_ref()) else { return Vec::new() };
         let Some(value) = target.val.as_deref() else { return Vec::new() };
-        infer::nulls_with(value, trust)
+        infer::nulls_with(value, trust, strict)
             .into_iter()
-            .filter(|s| !s.calls.iter().any(|c| trust.call_checked(c)) && !(trust.null_equals && s.calls.iter().any(infer::StrictCall::null_equality)))
+            .filter(|s| strict || !s.calls.iter().any(|c| trust.call_checked(c)) && !(trust.null_equals && s.calls.iter().any(infer::StrictCall::null_equality)))
             .filter_map(|s| match s.column.as_slice() {
                 [column] => Some(column.clone()),
                 _ => None,
             })
             .collect()
     };
-    expressions.iter().flat_map(|expression| strict(expression)).collect()
+    expressions.iter().flat_map(|(expression, strict)| refused(expression, *strict)).collect()
 }
 
 /// Whether a CHECK on array column `column` (`VALUE` in a domain's) keeps every element non-null:
