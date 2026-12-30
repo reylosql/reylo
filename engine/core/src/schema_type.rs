@@ -453,8 +453,8 @@ impl Clone for Ty {
         if !spend(1 + self.number.steps() + self.string.steps()) {
             return Ty::any();
         }
-        let Ty { null, boolean, number, string, arrays, objects } = self;
-        Ty { null: *null, boolean: boolean.clone(), number: number.clone(), string: string.clone(), arrays: arrays.clone(), objects: objects.clone() }
+        let Ty { null, boolean, number, string, text, arrays, objects } = self;
+        Ty { null: *null, boolean: boolean.clone(), number: number.clone(), string: string.clone(), text: *text, arrays: arrays.clone(), objects: objects.clone() }
     }
 }
 

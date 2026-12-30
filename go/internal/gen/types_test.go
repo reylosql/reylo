@@ -59,7 +59,7 @@ func TestPostgresInstantText(t *testing.T) {
 		return strings.NewReplacer(`\\`, `\`, "{{", "{", "}}", "}").Replace(m[1])
 	}
 	date, clock := rust(`const PG_DATE: &str = "([^"]+)";`), rust(`const PG_TIME: &str = "([^"]+)";`)
-	want := strings.NewReplacer("{PG_DATE}", date, "{PG_TIME}", clock).Replace(rust(`Kind::Instant\(i\) => Written\(beside_infinity\(postgres_text\(&format!\("([^"]+)"\)`))
+	want := "^" + strings.NewReplacer("{PG_DATE}", date, "{PG_TIME}", clock).Replace(rust(`Kind::Instant\(i\) => Written\(own_form\(dialect, "timestamptz", &or_infinity\(&format!\("([^"]+)"\)`)) + "$"
 	if postgresInstantText != want {
 		t.Errorf("postgresInstantText is\n%s\nschema.rs writes\n%s", postgresInstantText, want)
 	}
@@ -235,18 +235,21 @@ func TestSchemaType(t *testing.T) {
 		{sqlLib, `{"type": "number", "format": "double"}`, "float64"},
 		{sqlLib, `{"type": "number"}`, "JSONFloat"},
 		{pgx, `{"anyOf": [{"type": "string"}, {"not": {}}]}`, "string"},
-		{sqlLib, `{"anyOf": [{"type": "integer", "format": "int64"}, {"type": "number"}]}`, "json.Number"},
+		// SQLite's INTEGER, one a REAL may stand in, and a BIGINT column's.
+		{sqlLib, `{"type": "integer", "format": "sqlite-integer"}`, "int64"},
+		{sqlLib, `{"anyOf": [{"type": "integer", "format": "sqlite-integer"}, {"type": "number"}]}`, "json.Number"},
+		{sqlLib, `{"type": "number", "format": "int64"}`, "json.Number"},
 		{sqlLib, `{"type": "integer", "format": "uint64", "minimum": 0}`, "uint64"},
 		{sqlLib, `{"type": "integer", "minimum": -8388608, "maximum": 8388607}`, "int64"},
 		{sqlLib, `{"type": "integer", "minimum": -170141183460469231731687303715884105728, "maximum": 170141183460469231731687303715884105727}`, "json.Number"},
 		{pgx, `{"type": "string", "format": "bytea"}`, "JSONBytes"},
 		{sqlLib, `{"type": "string", "format": "uuid", "pattern": "^[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}$"}`, "uuid.UUID"},
-		{pgx, `{"anyOf": [{"type": "string", "pattern": "^[0-9]{4,}-[0-9]{2}-[0-9]{2}( BC)?$"}, {"enum": ["infinity", "-infinity"]}]}`, "string"},
-		{pgx, `{"anyOf": [{"type": "string", "pattern": "^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?$"}, {"enum": ["infinity", "-infinity"]}]}`, "JSONTime"},
-		{pgx, `{"type": "string", "pattern": "^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?( BC)?$"}`, "string"},
+		{pgx, `{"type": "string", "format": "postgres-date", "pattern": "^([0-9]{4,}-[0-9]{2}-[0-9]{2}( BC)?|-?infinity)$"}`, "string"},
+		{pgx, `{"type": "string", "format": "postgres-timestamptz"}`, "JSONTime"},
+		{pgx, `{"type": "string", "format": "postgres-timestamp"}`, "string"},
 		{sqlLib, `{"type": "string", "format": "date-time"}`, "time.Time"},
 		// A typed text beside other text, as a timestamptz and a text enum in one array: plain text.
-		{pgx, `{"anyOf": [{"type": "string", "pattern": "^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?$"}, {"enum": ["infinity", "-infinity"]}, {"enum": ["draft", "published"]}]}`, "string"},
+		{pgx, `{"anyOf": [{"type": "string", "format": "postgres-timestamptz"}, {"enum": ["draft", "published"]}]}`, "string"},
 		{sqlLib, `{"anyOf": [{"type": "string", "format": "uuid"}, {"enum": ["none"]}]}`, "string"},
 		{sqlLib, `{"type": "string", "format": "date"}`, "string"},
 		{pgx, `{"anyOf": [{"type": "string"}, {"enum": ["auto", 1]}]}`, "json.RawMessage"},

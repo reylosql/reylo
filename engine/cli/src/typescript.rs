@@ -7,7 +7,7 @@
 //! layout, and the cardinality applied). It reads the analysis as JSON, as the content mapper reads
 //! it, and `tests/analyze-typescript.test.ts` holds its output to theirs.
 
-use crate::ts_module::{self, is_decimal_leaf, json_numbers, parts_of};
+use crate::ts_module::{self, is_decimal_leaf, json_numbers, json_plan_codecs, parts_of, schema_numbers, Reads};
 use regex::Regex;
 use reylo_engine_core::config;
 use reylo_engine_core::dialect::Dialect;
@@ -662,6 +662,23 @@ pub(crate) fn leaf_codec(t: &Value, dialect: Dialect, codecs: &Value) -> Option<
     }
 }
 
+/// The codec of text inside a JSON document whose schema gives it `format`, that of a column of the
+/// type the format names (src/codecs.ts, `textCodec`). None where the project leaves the family a
+/// string, or the format names no family.
+pub(crate) fn text_codec(format: Option<&str>, dialect: Dialect, codecs: &Value) -> Option<&'static str> {
+    let family = match format? {
+        // A `date-time` keeps an offset, as SQL Server's datetimeoffset does.
+        "date-time" if dialect == Dialect::Sqlserver => "zoned_datetime",
+        "date-time" | "postgres-timestamptz" => "instant",
+        "date-time-local" | "postgres-timestamp" | "mysql-timestamp" | "mysql-datetime" => "datetime",
+        "date" | "postgres-date" | "mysql-date" => "date",
+        "time-local" | "postgres-time" => "time",
+        "duration" | "postgres-interval" | "mysql-time" => "duration",
+        _ => return None,
+    };
+    codecs.get(family).and_then(Value::as_str).filter(|v| *v != "string").map(|_| family)
+}
+
 fn geojson_type(subtype: &str) -> Option<&'static str> {
     Some(match subtype {
         "point" => "Point",
@@ -818,14 +835,14 @@ pub(crate) fn render_type(t: &Value, dialect: Dialect, codecs: &Value) -> String
             }
         }
         // A JSON value: the JSON its schema describes, what a statement built as its database
-        // writes it or what a CHECK admits, or any JSON; a decimal inside it is the type a decimal
-        // column is (`json_decimal`).
+        // writes it or what a CHECK admits, or any JSON; a value inside it whose format names a
+        // decimal, a 64-bit integer, or a date or a time is the type a column of its type is.
         "json" => {
             return match t.get("schema") {
                 None => JSON_TYPE.into(),
                 Some(_) => {
                     let at = json_decimal(dialect, codecs);
-                    schema_type(&schema_of(t), false, false, json_numbers(t, dialect, at.as_deref()).as_ref())
+                    schema_type(&schema_of(t), false, false, json_numbers(t, Reads { dialect, decimal: at.as_deref(), codecs }).as_ref())
                 }
             };
         }
@@ -888,15 +905,27 @@ pub(crate) fn json_decimal(dialect: Dialect, codecs: &Value) -> Option<String> {
     })
 }
 
-/// A type no `Json` holds, anywhere in one: a BigInt's, a library's class, or the `unknown` of a
-/// signature over either; not a key of such a name (src/render.ts, `BEYOND_JSON`).
-static BEYOND_JSON: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?:^|[ (<\[.])(?:bigint|unknown)(?:$|[ ;,)>\]\[]|\?[,\]])|import\(""#).unwrap());
+/// A type no `Json` holds, anywhere in one: a BigInt's, a Temporal value's, a library's class, or the
+/// `unknown` of a signature over any; not a key of such a name (src/render.ts, `BEYOND_JSON`).
+static BEYOND_JSON: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?:^|[ (<\[.])(?:bigint|unknown|-?[0-9]+n)(?:$|[ ;,)>\]\[]|\?[,\]])|\bTemporal\.|import\(""#).unwrap());
 
 /// The type of a number where a plan reads a decimal: its digits, or what the decimal's codec gives
 /// (src/render.ts, `decimalType`). None where it reads none.
 fn decimal_type(at: Option<&Value>) -> Option<String> {
     let at = parts_of(at?).into_iter().find_map(|at| at.as_str().filter(|at| is_decimal_leaf(at)))?;
     Some(if at == "decimal" { "string" } else { codec_type_of(at) }.into())
+}
+
+/// Whether a plan reads a number as a BigInt (src/render.ts, `readsBigInt`).
+fn reads_big_int(at: Option<&Value>) -> bool {
+    at.is_some_and(|at| parts_of(at).into_iter().any(|at| at == "bigint"))
+}
+
+/// The type of text a plan gives a codec, none where it leaves it as it is (src/render.ts, `textType`).
+fn text_type(at: Option<&Value>) -> Option<String> {
+    let mut codecs = Vec::new();
+    parts_of(at?).into_iter().filter(|at| at.is_string()).for_each(|at| json_plan_codecs(at, &mut codecs));
+    codecs.into_iter().find(|at| !is_decimal_leaf(at)).map(|at| codec_type_of(at).into())
 }
 
 /// What a plan reads at an array's position `i`, or past every one it lists; an array in one that
@@ -945,8 +974,8 @@ pub(crate) fn is_non_finite_text(v: &Value) -> bool {
 
 /// The TypeScript type of a JSON value the engine's canonical JSON Schema describes; as a
 /// parameter's (`input`), an integer takes a BigInt too, which `.run()` writes as its digits. `at`:
-/// what the run time reads at the value's place (`json_numbers`), which types the numbers in it.
-/// Where it reads a decimal, a number is its digits, or what `js.codecs.decimal` gives it, and so is
+/// what the run time reads at the value's place (`json_numbers`), which types the numbers and the text
+/// in it. Where it reads a decimal, a number is its digits, or what `js.codecs.decimal` gives it, and so is
 /// the text Postgres writes for NaN and the infinities, as a decimal column's is (src/render.ts,
 /// `schemaType`).
 fn schema_type(schema: &Value, beside_objects: bool, input: bool, at: Option<&Value>) -> String {
@@ -959,7 +988,7 @@ fn schema_type(schema: &Value, beside_objects: bool, input: bool, at: Option<&Va
         return union(any_of.iter().map(|s| schema_type(s, shared, input, at)).collect());
     }
     if let Some(values) = m.get("enum").and_then(Value::as_array) {
-        return union(values.iter().map(|v| literal_type(v, at)).collect());
+        return union(values.iter().map(|v| literal_type(v, input, at)).collect());
     }
     if m.contains_key("not") {
         return "never".into();
@@ -994,9 +1023,10 @@ fn object_alternatives(schema: &Value) -> usize {
 
 fn schema_kind_type(kind: &str, m: &Map<String, Value>, beside_objects: bool, input: bool, at: Option<&Value>) -> String {
     match kind {
-        "string" => "string".into(),
+        "string" => text_type(at).unwrap_or_else(|| "string".into()),
         "integer" if input => "number | bigint".into(),
-        "integer" | "number" => decimal_type(at).unwrap_or_else(|| "number".into()),
+        "number" if input => "number".into(),
+        "integer" | "number" => decimal_type(at).unwrap_or_else(|| if reads_big_int(at) { "bigint" } else { "number" }.into()),
         "boolean" => "boolean".into(),
         "null" => "null".into(),
         "array" => {
@@ -1059,26 +1089,33 @@ pub(crate) fn js_entries(map: &Map<String, Value>) -> Vec<(&String, &Value)> {
     entries
 }
 
-/// The TypeScript literal type of one JSON value, or where the plan reads a decimal there, that of
-/// one (src/render.ts, `literalType`).
-fn literal_type(v: &Value, at: Option<&Value>) -> String {
+/// The TypeScript literal type of one JSON value, or where the plan reads a decimal there or gives
+/// text a codec, that of one. A parameter (`input`) that is an integer's takes the number too
+/// (src/render.ts, `literalType`).
+fn literal_type(v: &Value, input: bool, at: Option<&Value>) -> String {
     let decimal = || if v.is_number() || is_non_finite_text(v) { decimal_type(at) } else { None };
     match v {
         Value::Null => "null".into(),
-        Value::String(s) => decimal().unwrap_or_else(|| js_string(s)),
+        Value::String(s) => decimal().or_else(|| text_type(at)).unwrap_or_else(|| js_string(s)),
+        Value::Number(n) if decimal_type(at).is_none() && reads_big_int(at) => match n.as_i64().or_else(|| n.as_f64().map(|f| f as i64)).filter(|n| n.unsigned_abs() < 1 << 53) {
+            Some(whole) if input => format!("{} | {whole}n", js_number(n)),
+            Some(whole) => format!("{whole}n"),
+            None => if input { "number | bigint" } else { "bigint" }.into(),
+        },
         Value::Number(n) => decimal().unwrap_or_else(|| js_number(n)),
         Value::Bool(b) => b.to_string(),
-        Value::Array(items) => format!("[{}]", items.iter().enumerate().map(|(i, x)| literal_type(x, item_numbers(at, Some(i)).as_ref())).collect::<Vec<_>>().join(", ")),
+        Value::Array(items) => format!("[{}]", items.iter().enumerate().map(|(i, x)| literal_type(x, input, item_numbers(at, Some(i)).as_ref())).collect::<Vec<_>>().join(", ")),
         Value::Object(map) if map.is_empty() => "Record<never, never>".into(),
-        Value::Object(map) => format!("{{ {} }}", js_entries(map).into_iter().map(|(k, x)| format!("{}: {}", ident(k), literal_type(x, key_numbers(at, Some(k)).as_ref()))).collect::<Vec<_>>().join("; ")),
+        Value::Object(map) => format!("{{ {} }}", js_entries(map).into_iter().map(|(k, x)| format!("{}: {}", ident(k), literal_type(x, input, key_numbers(at, Some(k)).as_ref()))).collect::<Vec<_>>().join("; ")),
     }
 }
 
-/// Whether a type is literals of `primitive` alone: `"a"` of `string`, `1 | 2` of `number`, `true` of `boolean`.
+/// Whether a type is literals of `primitive` alone: `"a"` of `string`, `1 | 2` of `number`, `1n` of `bigint`, `true` of `boolean`.
 fn literal_of(part: &str, primitive: &str) -> bool {
     part.split(" | ").all(|p| match primitive {
         "string" => serde_json::from_str::<String>(p).is_ok(),
-        "number" => serde_json::from_str::<serde_json::Number>(p.strip_suffix('n').unwrap_or(p)).is_ok(),
+        "number" => serde_json::from_str::<serde_json::Number>(p).is_ok(),
+        "bigint" => p.strip_suffix('n').is_some_and(|p| serde_json::from_str::<serde_json::Number>(p).is_ok()),
         "boolean" => p == "true" || p == "false",
         _ => false,
     })
@@ -1100,7 +1137,7 @@ fn union(parts: Vec<String>) -> String {
     if kept.iter().any(|p| p == JSON_TYPE) {
         return JSON_TYPE.into();
     }
-    let primitives: Vec<&str> = ["string", "number", "boolean"].into_iter().filter(|primitive| kept.iter().any(|k| k == primitive)).collect();
+    let primitives: Vec<&str> = ["string", "number", "bigint", "boolean"].into_iter().filter(|primitive| kept.iter().any(|k| k == primitive)).collect();
     let absorbed = |p: &str| primitives.iter().any(|primitive| literal_of(p, primitive));
     let real: Vec<String> = kept.iter().filter(|p| *p != "never" && !absorbed(p)).cloned().collect();
     if real.is_empty() {
@@ -1213,7 +1250,10 @@ fn param_type(t: &Value, dialect: Dialect, in_row: bool, members: Option<&Value>
     if self::kind(t) == "json" {
         return match t.get("schema") {
             None => JSON_INPUT_TYPE.into(),
-            Some(_) => schema_type(&schema_of(t), false, true, None),
+            Some(_) => {
+                let schema = schema_of(t);
+                schema_type(&schema, false, true, schema_numbers(&schema, Reads { dialect, decimal: None, codecs }).as_ref())
+            }
         };
     }
     if members.is_some() {

@@ -16,15 +16,15 @@ export const kindReader = (kind: Kind, delim?: string, exact?: boolean, nested =
   return (x: string, column, parsed) => withinDimensions((decoders[+!!parsed] ??= textDecoder(kind, delim, exact && !parsed))(x), kind, column, undefined, nested);
 };
 
-/** The readers of a statement with a row value among its columns, whose fields are in the order the live database declares them. `wrap` holds what a column puts around its own reader (a codec). */
-export const liveRows = (columns: readonly (readonly [name: string, kind: Kind, delim?: string])[], nested?: boolean, wrap: readonly (((read: Read) => Read) | undefined)[] = []): Live => async (q, key, fields, load) => {
+/** The readers of a statement with a row value among its columns, whose fields are in the order the live database declares them. `wrap` holds what a column puts around its own reader (a codec), and `exact` whether that reads the texts of its documents' numbers. */
+export const liveRows = (columns: readonly (readonly [name: string, kind: Kind, delim?: string])[], nested?: boolean, wrap: readonly (((read: Read) => Read) | undefined)[] = [], exact: readonly boolean[] = []): Live => async (q, key, fields, load) => {
   const oid = new Map(fields.map((f) => [f.name, f.oid]));
   const kinds = await liveKindsOf(columns.map(([, kind]) => kind), key, load, columns.map(([name]) => oid.get(name)));
   return {
     row: q.row!,
     read: columns.map(([, kind, delim], i) => {
       if (!isRowKind(elementKind(kind))) return q.read?.[i];
-      const read = kindReader(kinds[i]!, delim, false, nested);
+      const read = kindReader(kinds[i]!, delim, exact[i], nested);
       return wrap[i] ? wrap[i](read) : read;
     }),
   };
