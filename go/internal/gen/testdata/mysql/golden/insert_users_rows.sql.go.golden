@@ -6,19 +6,30 @@ import (
 	"context"
 )
 
-const insertUsersRowsSQL = "insert into users (`email`, `name`, `bio`, `avatar`) SELECT `users`.`email`, `users`.`name`, `users`.`bio`, UNHEX(`users`.`avatar`) FROM (SELECT `reylo.j`.`reylo.n`, `reylo.j`.`email` COLLATE utf8mb4_0900_ai_ci AS `email`, `reylo.j`.`name` COLLATE utf8mb4_0900_ai_ci AS `name`, `reylo.j`.`bio` COLLATE utf8mb4_0900_ai_ci AS `bio`, `reylo.j`.`avatar` AS `avatar` FROM JSON_TABLE(?, '$[*]' COLUMNS (`reylo.n` FOR ORDINALITY, `email` varchar(255) CHARACTER SET utf8mb4 PATH '$.\"email\"' ERROR ON ERROR, `name` varchar(100) CHARACTER SET utf8mb4 PATH '$.\"name\"' ERROR ON ERROR, `bio` text CHARACTER SET utf8mb4 PATH '$.\"bio\"' ERROR ON ERROR, `avatar` longtext PATH '$.\"avatar\"' ERROR ON ERROR)) AS `reylo.j`) AS `users` ORDER BY `users`.`reylo.n`"
+const insertUsersRowsSQL = "insert into users (`email`, `name`, `bio`, `avatar`, `tags`) SELECT `users`.`email`, `users`.`name`, `users`.`bio`, UNHEX(`users`.`avatar`), `users`.`tags` FROM (SELECT `reylo.j`.`reylo.n`, `reylo.j`.`email` COLLATE utf8mb4_0900_ai_ci AS `email`, `reylo.j`.`name` COLLATE utf8mb4_0900_ai_ci AS `name`, `reylo.j`.`bio` COLLATE utf8mb4_0900_ai_ci AS `bio`, `reylo.j`.`avatar` AS `avatar`, `reylo.j`.`tags` AS `tags` FROM JSON_TABLE(?, '$[*]' COLUMNS (`reylo.n` FOR ORDINALITY, `email` varchar(255) CHARACTER SET utf8mb4 PATH '$.\"email\"' ERROR ON ERROR, `name` varchar(100) CHARACTER SET utf8mb4 PATH '$.\"name\"' ERROR ON ERROR, `bio` text CHARACTER SET utf8mb4 PATH '$.\"bio\"' ERROR ON ERROR, `avatar` longtext PATH '$.\"avatar\"' ERROR ON ERROR, `tags` set('a','b','c') CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci PATH '$.\"tags\"' ERROR ON ERROR)) AS `reylo.j`) AS `users` ORDER BY `users`.`reylo.n`"
 
 // InsertUsersRowsQuery is the statement in insert_users_rows.sql, with its parameters.
 type InsertUsersRowsQuery struct {
 	Users []InsertUsersRowsUser
 }
 
+// InsertUsersRowsTag is one of the values its column allows.
+// It is the same type as GetUserTag.
+type InsertUsersRowsTag = GetUserTag
+
+const (
+	InsertUsersRowsTagA InsertUsersRowsTag = "a"
+	InsertUsersRowsTagB InsertUsersRowsTag = "b"
+	InsertUsersRowsTagC InsertUsersRowsTag = "c"
+)
+
 // InsertUsersRowsUser is each element of the parameter :users.
 type InsertUsersRowsUser struct {
-	Email  string     `json:"email"`
-	Name   string     `json:"name"`
-	Bio    *string    `json:"bio"`
-	Avatar *JSONBytes `json:"avatar"`
+	Email  string                       `json:"email"`
+	Name   string                       `json:"name"`
+	Bio    *string                      `json:"bio"`
+	Avatar *JSONBytes                   `json:"avatar"`
+	Tags   *JSONSet[InsertUsersRowsTag] `json:"tags"`
 }
 
 // Run runs the statement and returns the number of rows it changed.

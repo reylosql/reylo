@@ -153,6 +153,38 @@ func (n *JSONInt) UnmarshalJSON(b []byte) error {
 	return fmt.Errorf("reylo: %s is no 64-bit integer", b)
 }
 
+// JSONSet is a MySQL SET in a ::row(…) or ::rows(…) member: its labels, which MySQL reads joined by commas.
+// One the SET doesn't have is an error.
+type JSONSet[E interface {
+	~string
+	known() bool
+}] []E
+
+func (s *JSONSet[E]) UnmarshalJSON(data []byte) error {
+	var joined string
+	if err := json.Unmarshal(data, &joined); err != nil {
+		return err
+	}
+	*s = JSONSet[E]{}
+	for _, label := range strings.Split(joined, ",") {
+		if label != "" {
+			*s = append(*s, E(label))
+		}
+	}
+	return nil
+}
+
+func (s JSONSet[E]) MarshalJSON() ([]byte, error) {
+	labels := make([]string, len(s))
+	for i, label := range s {
+		if !label.known() {
+			return nil, fmt.Errorf("reylo: the SET has no label %q", label)
+		}
+		labels[i] = string(label)
+	}
+	return json.Marshal(strings.Join(labels, ","))
+}
+
 // reyloByName puts each name's target where its column is, and skip where a column is none of theirs. A
 // statement that selects * returns its table's columns in the table's order, which can be another on
 // another database, beside any added since this code was generated.
@@ -435,4 +467,12 @@ func reyloWriteObject[V any](fields any, rest map[string]V) ([]byte, error) {
 		object[key] = value
 	}
 	return json.Marshal(object)
+}
+
+func (label GetUserTag) known() bool {
+	switch label {
+	case "a", "b", "c":
+		return true
+	}
+	return false
 }
