@@ -9,6 +9,11 @@ exhausted_nested.sql: many () -> { id: INTEGER, nested: json { event: ({ body: s
 exhausted_outer.sql: many () -> { n: int64(1 | 2)? }
 full_join.sql: many () -> { pair: json { invoice: sqlite-integer?, order: sqlite-integer, total: sqlite-integer } | { invoice: sqlite-integer?, order: sqlite-integer? } }
 grouped.sql: many () -> { status: TEXT(UTF-8, ill-formed, 'open' | 'paid' | 'void'), at: json { n: sqlite-integer, all: string?[] } | { at: string?, status: 'paid' } | { status: 'open' | 'paid' | 'void' } }
+guard.sql: many () -> { note: TEXT(UTF-8, ill-formed), doc: json { note: string }, ok: int64(1) }
+guard_else.sql: many () -> { note: TEXT(UTF-8, ill-formed)? }
+guard_later.sql: many () -> { note: TEXT(UTF-8, ill-formed)? }
+guard_rows.sql: many (r: ({ id: int64, note?: string(UTF-8, ill-formed)? })[]) -> { id: int64, note: string(UTF-8, ill-formed)?, doc: json { id: sqlite-integer, note: string? } }
+guard_simple.sql: many () -> { note: TEXT(UTF-8, ill-formed)? }
 in_an_aggregate.sql: many () -> { total: INTEGER, invoices: json ({ id: sqlite-integer, due_on: string }?)[], paid: int64? }
 kinds_left.sql: many () -> { event: json { kind: 'comment' } | { kind: 'follow', followed: sqlite-integer? }, mood: json { mood: 'glad' } | { mood: 'sad'? } }
 kinds_whole.sql: many () -> { some: json { status: 'open' | 'paid' | 'void' }?, plain: string(UTF-8, ill-formed, 'open' | 'paid')? }

@@ -785,7 +785,269 @@ for_each_dialect!(
     each_run_leaves_its_fingerprint_on_its_newest_row,
     a_failed_migration_leaves_the_fingerprint_of_those_before_it,
     a_run_cut_off_before_its_fingerprint_is_refused,
+    a_protected_database_refuses_the_development_commands,
+    a_protected_database_refuses_a_drop_its_migration_does_not_state,
+    a_protected_database_takes_the_migrations_new_writes,
+    a_protected_database_sees_each_databases_own_drops,
 );
+
+async fn protect(p: &mut P) -> i32 {
+    p.run(async |o, log| reylo_migrate::db_protect(o, log).await).await
+}
+
+async fn a_protected_database_refuses_the_development_commands(mut p: P) {
+    let (id, text) = (p.t.id, p.t.text);
+    let users = format!("create table users (id {id}, name {text});");
+    p.schema(&users);
+    p.file("20261027100000_users.sql", &users);
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    p.exec("insert into users (name) values ('ada')").await;
+    p.output();
+    assert_eq!(protect(&mut p).await, 0, "{}", p.peek());
+    assert_has!(p.output(), r"^✓ Protected \S+\n» Development commands refuse this database, and a deploy refuses a drop its migration doesn't state$");
+    assert_eq!(protect(&mut p).await, 0, "{}", p.peek());
+    assert_has!(p.output(), r"^✓ Already protected: \S+\n");
+    let refused = |p: &mut P, code: i32, command: &str, note: &str| {
+        let out = p.output();
+        assert_eq!(code, 1, "{out}");
+        assert_eq!(out, format!("✗ This database is protected, and {command} is for development databases\n{note}\nNothing was changed."));
+    };
+    for note in ["", "  Its note: Production, ask the platform team\n"] {
+        let code = p.dev().await;
+        refused(&mut p, code, "reylo migrate dev", note);
+        let code = p.db_push_with(&reylo_migrate::Push { force: true, ..Default::default() }).await;
+        refused(&mut p, code, "reylo db push", note);
+        let code = p.run(async |o, log| reylo_migrate::db_reset(o, false, log).await).await;
+        refused(&mut p, code, "reylo db reset", note);
+        let code = p.run(async |o, log| reylo_migrate::db_wipe(o, false, log).await).await;
+        refused(&mut p, code, "reylo db wipe", note);
+        if note.is_empty() {
+            p.exec("insert into __protected (note) values ('Production,\n  ask the platform team')").await;
+        }
+    }
+    assert_eq!(p.rows("select name from users").await.len(), 1);
+    assert_eq!(p.history().await, ["20261027100000_users.sql"]);
+    // The mark is no part of the schema: nothing drifted, and nothing prints it.
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    assert_has!(p.output(), "Up to date");
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    assert!(!introspect(&p.opts()).await.contains("__protected"));
+    // A table of the name and nothing more protects as well, and the mark gone lifts it.
+    p.exec("drop table __protected").await;
+    p.exec(&format!("create table __protected (since {text})")).await;
+    p.output();
+    let code = p.dev().await;
+    refused(&mut p, code, "reylo migrate dev", "");
+    p.exec("drop table __protected").await;
+    assert_eq!(p.run(async |o, log| reylo_migrate::db_wipe(o, false, log).await).await, 0, "{}", p.peek());
+    assert!(p.rows("select name from users").await.is_empty());
+}
+
+async fn a_protected_database_refuses_a_drop_its_migration_does_not_state(mut p: P) {
+    let (id, text) = (p.t.id, p.t.text);
+    p.file("20261027100000_users.sql", &format!("create table users (id {id}, name {text}, nick {text});"));
+    p.file("20261027110000_tags.sql", &format!("create table tags (id {id}, label {text});"));
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    p.exec("insert into users (name, nick) values ('ada', 'a')").await;
+    assert_eq!(protect(&mut p).await, 0, "{}", p.peek());
+    p.file("20261027120000_posts.sql", &format!("create table posts (id {id});"));
+    // The one before the refused file stays applied, and the refused one leaves nothing.
+    let refuses = async |p: &mut P, name: &str, sql: &str, what: &str, line: &str| {
+        p.file(name, sql);
+        p.output();
+        assert_eq!(p.dry_run().await, 1, "{}", p.peek());
+        let out = p.output();
+        assert_has!(&out, &format!(r"      ✗ drops [^\n]*{}", line.rsplit('.').next().unwrap()));
+        assert_has!(&out, &format!(r"✗ Migration {name} drops {what}, and this database is protected\n  If it's meant to, say so at the top of the file:\n    -- loses data: {line}"));
+        assert_eq!(p.migrate().await, 1, "{}", p.peek());
+        let out = p.output();
+        assert_has!(&out, &format!(r"✗ {name} +not applied"));
+        assert_has!(&out, &format!(r"✗ Migration {name} drops {what}, and this database is protected\n  If it's meant to, say so at the top of the file, then deploy again:\n    -- loses data: {line}\n    reylo migrate deploy"));
+        assert!(!p.history().await.contains(&name.to_string()), "{out}");
+        assert_eq!(p.rows("select nick from users").await[0].text("nick"), "a");
+        assert_eq!(p.rows("select label from tags").await.len(), 0);
+        std::fs::remove_file(p.dir.join("migrations").join(name)).unwrap();
+    };
+    refuses(&mut p, "20261027130000_nick.sql", "alter table users drop column nick;", "the column users.nick", "users.nick").await;
+    assert_eq!(p.history().await.last().map(String::as_str), Some("20261027120000_posts.sql"));
+    refuses(&mut p, "20261027130000_tags.sql", "drop table tags;", "the table tags", "tags").await;
+    refuses(&mut p, "20261027130000_tags.sql", "-- loses data: users\ndrop table tags;", "the table tags", "tags").await;
+    // The mark is no migration's to make, and as much a table to lose: a dry run says so too.
+    p.file("20261027130000_unmark.sql", "drop table if exists __protected;");
+    for code in [p.dry_run().await, p.migrate().await] {
+        assert_eq!(code, 1, "{}", p.peek());
+        assert_has!(p.peek(), r"✗ Migration 20261027130000_unmark.sql drops the table __protected, and this database is protected");
+    }
+    std::fs::remove_file(p.dir.join("migrations/20261027130000_unmark.sql")).unwrap();
+    // Said, it runs; and a comment is no part of what the lock holds, so saying it breaks no lock.
+    let nick = "20261027130000_nick.sql";
+    p.file(nick, "alter table users drop column nick;");
+    p.relock();
+    let lock = || std::fs::read_to_string(p.dir.join(reylo_migrate::lock::LOCK)).unwrap();
+    let before = lock();
+    p.file(nick, "-- loses data: users.nick\nalter table users drop column nick;");
+    p.relock();
+    assert_eq!(lock(), before);
+    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    assert!(p.try_rows("select nick from users").await.is_err());
+    assert_eq!(p.rows("select name from users").await.len(), 1);
+    // The next run finds the schema as the last left it.
+    p.output();
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    assert_has!(p.output(), "Up to date");
+}
+
+async fn a_protected_database_takes_the_migrations_new_writes(mut p: P) {
+    let (id, int, text) = (p.t.id, p.t.int, p.t.text);
+    let schema = |users: &str, rest: &str| format!("create table users (id {id}, {users});\n{rest}");
+    p.schema(&schema(&format!("name {text}, nick {text}, age {int}"), &format!("create table tags (id {id});")));
+    assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "start", &Default::default(), log).await).await, 0, "{}", p.peek());
+    // Protected while it is empty, it takes its first deploy.
+    assert_eq!(protect(&mut p).await, 0, "{}", p.peek());
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    p.exec("insert into users (name, nick, age) values ('ada', 'a', 36)").await;
+    // Each as it is written, in as many files as the database's transactions take: a table rebuilt
+    // whole on SQLite, a rename, two drops with a check, whose losses one file states, a column renamed
+    // as its table is rebuilt, and a table renamed with a column of it dropped, said by its new name.
+    let steps = [
+        ("check", schema(&format!("name {text}, nick {text}, age {int}, check (age > 0)"), &format!("create table tags (id {id});")), ""),
+        ("rename", schema(&format!("full_name {text}, nick {text}, age {int}, check (age > 0)"), &format!("create table tags (id {id});")), "--rename users.name=full_name"),
+        ("tidy", schema(&format!("full_name {text}, age {int}, check (age > 1)"), ""), "--drop users.nick,tags"),
+        ("years", schema(&format!("full_name {text}, years {int}, check (years > 2)"), ""), "--rename users.age=years"),
+        ("people", schema(&format!("years {int}, check (years > 2)"), "").replace("users", "people"), "--rename users=people --drop users.full_name"),
+    ];
+    for (name, sql, flags) in steps {
+        p.schema(&sql);
+        let mut choices = choices_of(flags);
+        choices.blocking = true;
+        p.output();
+        let code = p.run(async |o, log| reylo_migrate::create(o, name, &choices, log).await).await;
+        assert_eq!(code, 0, "{}\n{}", p.peek(), std::fs::read_to_string(p.dir.join("migrations").join(p.files().last().unwrap())).unwrap());
+        assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        let (table, column) = match name {
+            "people" => ("people", "years"),
+            "years" => ("users", "years"),
+            _ => ("users", "age"),
+        };
+        assert_eq!(p.rows(&format!("select {column} from {table}")).await[0].text(column), "36");
+        if name == "tidy" {
+            assert_eq!(p.rows("select full_name from users").await[0].text("full_name"), "ada");
+            assert!(p.try_rows("select nick from users").await.is_err());
+            assert!(p.try_rows("select id from tags").await.is_err());
+        }
+    }
+    assert!(p.try_rows("select full_name from people").await.is_err());
+}
+
+/// The forms a drop takes on one database alone, and what holds rows there beside a plain table.
+async fn a_protected_database_sees_each_databases_own_drops(mut p: P) {
+    let (id, text) = (p.t.id, p.t.text);
+    let turso = p.server.is_some();
+    let start = [("users", format!("create table users (id {id}, nick {text});")), ("tags", format!("create table tags (id {id}, label {text});"))];
+    let own: Vec<(&str, &str)> = match p.d {
+        Dialect::Postgres => vec![("events", "create table events (id int, payload text) partition by range (id);\ncreate table events_1 partition of events for values from (1) to (10);")],
+        Dialect::Sqlserver => vec![("audited", "create table audited (id int primary key, note nvarchar(50), a datetime2 generated always as row start not null, b datetime2 generated always as row end not null, period for system_time (a, b)) with (system_versioning = on (history_table = dbo.audited_history));")],
+        Dialect::Sqlite if !turso => vec![("notes", "create virtual table notes using fts5(title, body);")],
+        _ => vec![],
+    };
+    for (i, (name, sql)) in start.iter().map(|(n, s)| (*n, s.as_str())).chain(own).enumerate() {
+        std::fs::write(p.dir.join("migrations").join(format!("2026102710000{i}_{name}.sql")), sql).unwrap();
+    }
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    p.exec("insert into users (nick) values ('a')").await;
+    assert_eq!(protect(&mut p).await, 0, "{}", p.peek());
+    if p.d == Dialect::Postgres {
+        // The mark is the database's, whatever the project leaves out of its schema.
+        p.exclude.schemas = vec!["public".into()];
+        assert_eq!(p.run(async |o, log| reylo_migrate::db_wipe(o, false, log).await).await, 1, "{}", p.peek());
+        p.exclude.schemas = vec![];
+    }
+    let rebuilt = format!("create table _users (id {id}, nick {text});\ninsert into _users (id, nick) select id, nick from users;\ndrop table users;\nalter table _users rename to users;\n");
+    let drops: Vec<(String, &str)> = match p.d {
+        Dialect::Postgres => vec![("alter table events detach partition events_1;\nalter table events_1 drop column payload;".into(), "the column events_1.payload"), (format!("create temp table kept as select id, nick from users;\ndrop table users;"), "the table users")],
+        Dialect::Mysql => vec![("drop tables tags;".into(), "the table tags"), ("alter table users rename to people, drop column nick;".into(), "the column users.nick")],
+        Dialect::Sqlserver => vec![("drop table dbo.tags\ncommit".into(), "the table tags"), ("alter table audited set (system_versioning = off);\ndrop table audited_history;".into(), "the table audited_history")],
+        Dialect::Sqlite => {
+            let mut drops = vec![("drop table 'tags';".to_string(), "the table tags"), (format!("{rebuilt}alter table users drop column nick;"), "the column users.nick")];
+            // A copy of another table's rows, which only names this one, keeps none of its own.
+            drops.push((format!("create table _tags (id {id}, label {text});\ninsert into _tags (id, label) select id, nick as label from users where id not in (select id from tags);\ndrop table tags;\nalter table _tags rename to tags;"), "the table tags"));
+            if !turso {
+                drops.push(("drop table notes;".into(), "the table notes"));
+            }
+            drops
+        }
+    };
+    for (sql, what) in drops {
+        std::fs::write(p.dir.join("migrations").join("20261027120000_loss.sql"), &sql).unwrap();
+        p.output();
+        assert_eq!(p.migrate().await, 1, "{sql}\n{}", p.peek());
+        assert_has!(p.output(), &format!(r"✗ Migration 20261027120000_loss.sql drops {what}, and this database is protected"));
+        assert_eq!(p.rows("select nick from users").await[0].text("nick"), "a");
+        assert_eq!(p.rows("select label from tags").await.len(), 0);
+    }
+    // Another session's drop, while the migration runs, is none of the migration's.
+    if p.d == Dialect::Postgres {
+        p.exclude.tables = vec!["public.stray".into()];
+        p.exec("create table stray (id int)").await;
+        p.file("20261027120000_loss.sql", "select pg_sleep(2);\ncreate table posts (id int primary key);");
+        let mut other = Db::open(&p.opts()).await.unwrap();
+        let dropped = async {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            other.exec("drop table stray").await.unwrap();
+        };
+        let (code, ()) = tokio::join!(p.migrate(), dropped);
+        assert_eq!(code, 0, "{}", p.peek());
+        assert!(p.try_rows("select id from stray").await.is_err());
+    }
+    // One SQLite rebuilds keeps its rows, whatever the file changes of them on the way.
+    if p.d == Dialect::Sqlite {
+        // A full-text table renamed takes its own tables with it, which are SQLite's to name.
+        let renamed = if turso { "" } else { "alter table notes rename to pages;\n" };
+        std::fs::write(p.dir.join("migrations").join("20261027120000_loss.sql"), format!("{renamed}update users set nick = 'a' where nick is null;\n{rebuilt}")).unwrap();
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_eq!(p.rows("select nick from users").await[0].text("nick"), "a");
+    }
+}
+
+mod a_protected_database_sees_a_drop_no_statement_names {
+    #[test]
+    fn postgres() {
+        super::on_a_main_threads_stack(|| async { if let Some(p) = super::P::new(super::Dialect::Postgres).await { let url = p.url.clone(); super::a_protected_database_sees_a_drop_no_statement_names(p).await; super::forget(&url).await } });
+    }
+    #[test]
+    fn sqlserver() {
+        super::on_a_sqlserver_stack(|| async { if let Some(p) = super::P::new(super::Dialect::Sqlserver).await { let url = p.url.clone(); super::a_protected_database_sees_a_drop_no_statement_names(p).await; super::forget(&url).await } });
+    }
+}
+
+/// On Postgres and SQL Server the drop is read off the catalog in the migration's own transaction, so
+/// it is seen however the migration makes it.
+async fn a_protected_database_sees_a_drop_no_statement_names(mut p: P) {
+    let (id, text) = (p.t.id, p.t.text);
+    p.file("20261027100000_users.sql", &format!("create table users (id {id}, nick {text});"));
+    p.file("20261027110000_billing.sql", &format!("{}\ncreate table billing.invoices (id {id});", if p.d == Dialect::Postgres { "create schema billing;" } else { "exec('create schema billing');" }));
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    p.exec("insert into users (nick) values ('a')").await;
+    assert_eq!(protect(&mut p).await, 0, "{}", p.peek());
+    let (block, cascade) = match p.d {
+        Dialect::Postgres => ("do $$ begin execute 'alter table users drop column nick'; end $$;", "drop schema billing cascade;"),
+        _ => ("exec('alter table users drop column nick');", "exec('drop table billing.invoices; drop schema billing');"),
+    };
+    for (sql, what) in [(block, "the column users.nick"), (cascade, "the table billing.invoices")] {
+        p.file("20261027120000_loss.sql", sql);
+        p.output();
+        assert_eq!(p.migrate().await, 1, "{}", p.peek());
+        assert_has!(p.output(), &format!(r"✗ Migration 20261027120000_loss.sql drops {what}, and this database is protected"));
+        assert_eq!(p.rows("select nick from users").await[0].text("nick"), "a");
+        assert_eq!(p.rows("select id from billing.invoices").await.len(), 0);
+    }
+    p.file("20261027120000_loss.sql", &format!("-- loses data: users.nick\n-- loses data: billing.invoices\n{block}\n{cascade}"));
+    p.output();
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    assert!(p.try_rows("select nick from users").await.is_err());
+}
 
 async fn the_undo_of_a_change_by_hand_leaves_what_db_push_made(mut p: P) {
     let (id, text) = (p.t.id, p.t.text);
@@ -15418,6 +15680,8 @@ create trigger kids_note after insert on kids begin update parents set name = na
         let made = p.files().into_iter().find(|f| f.ends_with("_v2.sql")).unwrap();
         let sql = std::fs::read_to_string(p.dir.join("migrations").join(&made)).unwrap();
         assert!(sql.contains("drop table notes") && !sql.contains("__turso"), "{sql}");
+        // Nor are they the project's to lose, on a protected database.
+        assert_eq!(protect(&mut p).await, 0, "{}", p.peek());
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
         assert_eq!(turso_tables(&p).await, ["events 1 0", "posts 1 0", "tags 1 0"]);
         // A run that fails partway still leaves each table it made with a sequence.
@@ -15439,6 +15703,7 @@ create trigger kids_note after insert on kids begin update parents set name = na
         p.exec("insert into articles (body) values ('d')").await;
         assert_eq!(p.rows("select max(id) as n from articles").await[0].text("n"), "4");
         // Wiped, each sequence starts again, as `sqlite_sequence` does.
+        p.exec("drop table __protected").await;
         p.exec("update \"__turso_internal_seq___turso_internal_autoincrement_articles\" set value = 4, is_called = 1").await;
         assert_eq!(p.run(async |o, log| reylo_migrate::db_wipe(o, false, log).await).await, 0, "{}", p.peek());
         assert_eq!(turso_tables(&p).await, ["articles 1 0", "events 1 0", "tags 1 0"]);
@@ -15506,6 +15771,7 @@ create trigger kids_note after insert on kids begin update parents set name = na
         assert!(p.try_rows("insert into docs (id, emb) values (2, null) returning id").await.is_err(), "the column is not null");
         let sql = introspect(&p.opts()).await;
         assert!(sql.contains("libsql_vector_idx") && !sql.contains("_shadow"), "{sql}");
+        assert_eq!(protect(&mut p).await, 0, "{}", p.peek());
     }
 
     /// A database that ran a migration of libSQL's own SQL stays libSQL's on a branch whose files

@@ -10,6 +10,11 @@ exhausted_nested.sql: many () -> { nested: jsonb { event: { body: string } | { f
 exhausted_nested_outer.sql: many () -> { id: int4, nested: jsonb { event: ({ body: string } | { followed: int32 })?, mood: { up: boolean }? }, guarded: jsonb { event: { body: string } | { followed: int32 } }? } key (id)
 exhausted_outer.sql: many () -> { n: int4(1 | 2)? }
 grouped_by_key.sql: many () -> { id: int4, at: timestamptz, built: jsonb { at: postgres-timestamptz, n: int64 }? } key (id)
+guard.sql: many () -> { note: text(¬NUL), doc: jsonb { note: string }, ok: bool(true) }
+guard_else.sql: many () -> { note: text(¬NUL)? }
+guard_later.sql: many () -> { note: text(¬NUL)? }
+guard_rows.sql: many (r: ({ id: int4, note?: text(¬NUL)? })[]) -> { id: int4, note: text(¬NUL)?, doc: jsonb { id: int32, note: string? } }
+guard_simple.sql: many () -> { note: text(¬NUL)? }
 in_an_aggregate.sql: many () -> { total: int4, invoices: jsonb ({ id: int32, due_on: postgres-date }?)[], paid: int8 } key (total)
 kinds_left.sql: many () -> { event: jsonb { kind: 'comment' } | { kind: 'follow', followed: int32? }, mood: jsonb { mood: 'glad' } | { mood: 'sad'? } }
 kinds_whole.sql: many () -> { some: jsonb { status: 'open' | 'paid' | 'void' }?, plain: text(¬NUL, 'open' | 'paid')? }

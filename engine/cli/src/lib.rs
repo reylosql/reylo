@@ -199,6 +199,7 @@ Commands:
     --watch                Push again on each save
   reset                    Rebuild this database from the migrations
   wipe                     Delete every row, keeping the schema
+  protect                  Refuse dev commands and unstated drops here
   introspect               Print this database's schema as SQL
     --schema <name>        A schema to read; repeat for more (Postgres; all by
                            default)
@@ -223,7 +224,7 @@ fn usage(group: &str) -> &'static str {
 }
 
 /// Every command of those groups, as it's typed.
-const COMMANDS: [&str; 13] = ["migrate init", "migrate new", "migrate dev", "migrate deploy", "migrate status", "migrate lock", "migrate release", "migrate history push", "migrate history pull", "db push", "db reset", "db wipe", "db introspect"];
+const COMMANDS: [&str; 14] = ["migrate init", "migrate new", "migrate dev", "migrate deploy", "migrate status", "migrate lock", "migrate release", "migrate history push", "migrate history pull", "db push", "db reset", "db wipe", "db protect", "db introspect"];
 
 /// Names another tool gives these commands, and the one each is here.
 const ALSO_KNOWN_AS: [(&str, &str); 3] = [("create", "migrate new"), ("generate", "migrate new"), ("pull", "db introspect")];
@@ -682,7 +683,7 @@ fn run_group(command: &str, parsed: &Args, then: Option<&[String]>, log: reylo_m
         return Err(format!("{} won't write into your home directory: run it in your project's directory", command.trim_start_matches("migrate ")).into());
     }
     // These start from the database; the rest need a project to work on.
-    if !matches!(command, "migrate init" | "migrate history pull" | "migrate release" | "db introspect" | "db wipe") && !opts.schema.exists() && !opts.dir.exists() {
+    if !matches!(command, "migrate init" | "migrate history pull" | "migrate release" | "db introspect" | "db wipe" | "db protect") && !opts.schema.exists() && !opts.dir.exists() {
         let home = opts.schema.parent().unwrap_or(&opts.root);
         return Err(format!("no {}/ directory here: start one with reylo migrate init, or set dir in .reylo.yaml", home.strip_prefix(&opts.root).unwrap_or(home).display()).into());
     }
@@ -736,6 +737,7 @@ fn run_group(command: &str, parsed: &Args, then: Option<&[String]>, log: reylo_m
             }),
             "db reset" => reylo_migrate::db_reset(&opts, in_ci, &mut log).await,
             "db wipe" => reylo_migrate::db_wipe(&opts, in_ci, &mut log).await,
+            "db protect" => reylo_migrate::db_protect(&opts, &mut log).await,
             other => Err(reylo_migrate::Error::new(format!("unknown command {other}"))),
         }
     });
