@@ -31,10 +31,10 @@ pub fn any_of(each: impl IntoIterator<Item = Option<Vec<Literal>>>) -> Option<Ve
     Some(out)
 }
 
-/// The values a document lists for one of its own, `whole` where nothing leaves any out and `left` where
-/// the tests its row passed do. It keeps a list whole, so that it is one list in every query, but for the
-/// one value a WHERE or a branch of a CASE leaves: that is the value, by which its object is told from
-/// another branch's.
+/// The values a document lists for one of its own of an enum the database names, `whole` where nothing
+/// leaves any out and `left` where the tests its row passed do. It keeps the list whole, since a client
+/// declares one type by the name, but for the one value a WHERE or a branch of a CASE leaves: that is the
+/// value, by which its object is told from another branch's. Any other list is what the tests left.
 pub fn told(whole: Option<Vec<Literal>>, left: Option<Vec<Literal>>) -> Option<Vec<Literal>> {
     left.filter(|left| left.len() == 1).or(whole)
 }

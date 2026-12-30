@@ -895,7 +895,7 @@ An enum is typed as the union of its labels. So is a `text` column with a `CHECK
 
 - **Integers.** With `check (rating in (1, 2, 3))`, a column is a union of those numbers in a result. A parameter written to it is still a `number`.
 
-- **Narrowing.** A `where` like `kind = 'click'` narrows an enum or a checked column to the values it keeps. Inside JSON your query builds, a value keeps them all, unless a `where` or a `case` branch leaves only one.
+- **Narrowing.** A `where` like `kind = 'click'` narrows an enum or a checked column to the values it keeps. Inside JSON your query builds, an enum keeps them all, unless the `where` or a `case` branch leaves only one.
 
 - **Parameters.** A parameter compared with a checked column takes its values too, as in `kind = :kind`, `kind in (:a, :b)`, or `kind = any(:kinds)`. It takes any string if you also use it for something else in the query, compare it by order (`kind > :kind`), or cast it as `:kind::text`.
 

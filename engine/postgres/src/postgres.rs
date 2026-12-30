@@ -2480,7 +2480,10 @@ impl<'a> Engine<'a> {
             let read = |tested: bool| self.values(text, trust, columns, tested).map(|(values, _)| values).filter(|v| v.len() == d.columns.len()).unwrap_or_default();
             let mut values = read(false);
             if values.iter().any(Option::is_some) {
-                values = values.into_iter().zip(read(true)).map(|(whole, left)| told(whole, left)).collect();
+                let left = read(true);
+                let registry = self.registry.borrow();
+                let named = |c: &DescribedColumn| registry.get(registry.resolve_domain(c.type_oid)).is_some_and(|t| t.kind == crate::pgtypes::TypeKind::Enum);
+                values = values.into_iter().zip(left).zip(&d.columns).map(|((whole, left), c)| if named(c) { told(whole, left) } else { left.or(whole) }).collect();
             }
             outcomes.push(Some(jsonshape::Outcome { columns: d.columns, outer_join, present, built, values }));
         }
