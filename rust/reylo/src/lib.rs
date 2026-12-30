@@ -31,7 +31,9 @@ mod structured;
 mod pg_binary;
 #[cfg(feature = "postgres")]
 mod pg_codecs;
+// Only a query on tokio-postgres holds one of these: sqlx has its own of each.
 #[cfg(feature = "postgres")]
+#[cfg_attr(not(feature = "tokio_postgres_0_7"), allow(dead_code))]
 mod pg_types;
 #[cfg(feature = "postgres")]
 mod row_order;
@@ -255,7 +257,7 @@ mod on_sqlx {
 
     #[cfg(feature = "uuid")]
     use crate::uuids::HoldsUuid;
-    #[cfg(feature = "uuid")]
+    #[cfg(all(feature = "uuid", feature = "sqlite"))]
     use ::uuid::Uuid;
     use futures_core::stream::BoxStream;
 

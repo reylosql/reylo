@@ -376,7 +376,7 @@ mod on_sqlx {
     }
 }
 #[cfg(feature = "_sqlx")]
-pub use on_sqlx::{read_row, row_order, row_value, PgRowValue, PgSession};
+pub use on_sqlx::{read_row, row_order, row_value, PgSession};
 
 #[cfg(test)]
 mod tests {

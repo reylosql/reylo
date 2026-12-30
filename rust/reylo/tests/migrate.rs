@@ -404,13 +404,16 @@ mod on_tokio_postgres {
         assert!(broke.problems().iter().any(|problem| problem.code == "rows-break-constraint"), "{broke}");
         free(&a).await;
 
-        // One whose future is dropped partway, as a timeout drops it, ends its transaction and its lock.
+        // One whose future is dropped partway, as a timeout drops it, is as if it had never started.
         let slow = p.beside().await;
+        let mut client = connect(&slow).await;
+        assert_eq!(migrator(&slow).run(&mut client).await.unwrap(), NAMES);
         slow.write("20260104000000_slow.sql", "create table slow (id int primary key);\nselect pg_sleep(1);\n");
         slow.lock();
-        let mut client = connect(&slow).await;
-        assert!(tokio::time::timeout(Duration::from_millis(700), migrator(&slow).run(&mut client)).await.is_err());
-        free(&client).await;
+        for ms in [5, 50, 500] {
+            assert!(tokio::time::timeout(Duration::from_millis(ms), migrator(&slow).run(&mut client)).await.is_err());
+            free(&client).await;
+        }
         assert_eq!(migrator(&slow).run(&mut client).await.unwrap(), ["20260104000000_slow.sql"]);
     }
 

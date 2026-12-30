@@ -40,10 +40,11 @@ pub type Result<T> = std::result::Result<T, Error>;
 impl fmt::Display for Error {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
         match self {
-            // The driver says `db error` alone, and what the server said in its source.
-            Error::Postgres(e) => match e.as_db_error() {
-                Some(db) => db.fmt(f),
-                None => e.fmt(f),
+            // The driver says `db error` or `error serializing parameter 0` alone, and why in its source.
+            Error::Postgres(e) => match (e.as_db_error(), std::error::Error::source(e)) {
+                (Some(db), _) => db.fmt(f),
+                (None, Some(why)) => write!(f, "{e}: {why}"),
+                (None, None) => e.fmt(f),
             },
             Error::RowNotFound => f.write_str("the statement returned no row, where it returns one"),
             Error::UnexpectedRow(e) => e.fmt(f),

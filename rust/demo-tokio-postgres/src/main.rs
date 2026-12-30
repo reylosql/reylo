@@ -223,6 +223,7 @@ async fn order() -> Result<(), Failure> {
 
 /// What goes wrong when it is used carelessly, each shown rather than told.
 async fn careless() -> Result<(), Failure> {
+    connect(&url()).await?.batch_execute("truncate audit").await?;
     // A setup whose text does not parse never begins a transaction, and the write after it is kept.
     let client = connect_app().await?;
     let line = "written with no transaction".to_string();
@@ -305,8 +306,7 @@ async fn row_values() -> Result<(), Failure> {
     let tx = client.transaction().await?;
     tx.batch_execute("alter table contacts rename column given to nickname").await?;
     let refused = echo_contacts::Query { contact: ada(), contacts: vec![] }.run(&tx).await.unwrap_err();
-    let why = std::error::Error::source(&refused).and_then(|e| e.source()).map(|e| e.to_string()).unwrap_or_default();
-    assert!(why.contains("the fields of contacts were (id, given, family) when the query was typed, and are (id, nickname, family) on this database"), "{refused:?}");
+    assert!(refused.to_string().contains("the fields of contacts were (id, given, family) when the query was typed, and are (id, nickname, family) on this database"), "{refused:?}");
     drop(tx);
     // On a connection of its own, since the driver keeps a type it has looked up.
     let mut client = connect(&url()).await?;

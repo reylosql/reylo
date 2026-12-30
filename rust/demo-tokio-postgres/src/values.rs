@@ -182,7 +182,7 @@ pub async fn run(client: &Client) -> Result<(), super::Failure> {
         assert!(matches!(&error, reylo::tokio_postgres::Error::Column { name, .. } if name == "c") && error.to_string().contains(why), "{error}");
     }
     let refused = query!("select :mac::macaddr8 as mac", mac = "nope".to_string()).run(client).await.unwrap_err();
-    assert!(std::error::Error::source(&refused).and_then(|e| e.source()).is_some_and(|e| e.to_string().contains("the parameter mac: \"nope\" is no macaddr8")), "{refused:?}");
+    assert!(refused.to_string().contains("the parameter mac: \"nope\" is no macaddr8"), "{refused}");
     println!("values: each type written and read back as it was, and what no Rust value holds refused by name");
     Ok(())
 }
