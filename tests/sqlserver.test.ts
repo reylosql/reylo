@@ -436,6 +436,8 @@ test("SQL Server: a finer time keeps its parameter's type where a wider one woul
       assert.deepEqual(plain(await on(db.pool).run(either, { v: finer[column] })), [{ v: held[column] + (column === "at" || column === "stamp" ? "0000" : "") }], `${column}, in a coalesce`);
       const both = await built(root, `both_${column}`, `select ${column} as v, 0 as n from times union all select :v, 1 order by n`);
       assert.deepEqual(plain(await on(db.pool).run(both, { v: finer[column] })), [{ v: held[column], n: 0 }, { v: cut[column], n: 1 }], `${column}, in a union`);
+      // A driver given the text alone would declare it as text, which the server rounds.
+      assert.throws(() => both["~standard"].query.encode({ v: finer[column] }), /how a parameter of it is declared, depends on its input/);
       // A parameter alone in a comparison there is still compared as it is.
       const mixed = await built(root, `mixed_${column}`, `select coalesce(${column}, :v) as v from times where ${column} < :after`);
       assert.equal(((await on(db.pool).run(mixed, { v: finer[column], after: { at: "12:00:00.1239", stamp: "2026-01-02T12:00:00.1239", legacy: "2026-01-02T12:00:00.004", minute: "2026-01-02T12:00:45" }[column] })) as unknown[]).length, 1, `${column}, compared beside it`);
