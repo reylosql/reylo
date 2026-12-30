@@ -233,6 +233,42 @@ test("MySQL: a value inside JSON is the value a column of its type is, on mysql2
   }
 });
 
+test("MySQL: binary data and bits inside JSON are the bytes and the truth value their columns are, on mysql2 and mariadb", { skip: mysqlLive }, async () => {
+  const own = await mysqlDatabase("reylo_json_bytes", `
+    create table files (id int not null, code binary(4), hash varbinary(20), body longblob, small tinyblob, flag bit(1), mask bit(12));
+    -- A body whose base64 MySQL writes on several lines.
+    insert into files values (1, 'ab', x'00ff', repeat(x'00ff10', 100), '', b'1', b'101010101010'), (2, x'00000000', '', 'x', x'5c', b'0', b'0'), (3, null, null, null, null, null, null)`);
+  const u = new URL(own.url);
+  const mariadb = await driver("mariadb").createConnection({ host: u.hostname, port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: u.pathname.slice(1) });
+  const keys = ["code", "hash", "body", "small", "flag", "mask"];
+  const files = {
+    each: `select ${keys.join(", ")}, json_object(${keys.map((key) => `'${key}', ${key}`).join(", ")}) as doc from files order by id\n`,
+    all: `select json_arrayagg(hash) as hashes, json_arrayagg(flag) as flags from files where id = 1\n`,
+  };
+  try {
+    for (const [coded, bytes] of [[false, "Uint8Array"], [true, "string"]] as const) {
+      const root = project(own.url, "mysql2", coded, OTHER_CODECS);
+      const declared = await declarations(root, { "each.sql": files.each, "all.sql": files.all });
+      const type = `{ ${keys.map((key) => `${key}: ${key === "flag" ? "boolean" : bytes} | null`).join("; ")} }`;
+      assert.equal(row(declared["each.sql"]!), `{ ${type.slice(2, -2)}; doc: ${type} }`);
+      assert.equal(row(declared["all.sql"]!), `{ hashes: (${bytes} | null)[] | null; flags: (boolean | null)[] | null }`);
+      await closeSessions();
+      const [each, all] = [await built(root, "each", files.each), await built(root, "all", files.all)];
+      for (const db of [own.db, mariadb]) {
+        const rows = (await on(db).run(each)) as any[];
+        assert.equal(rows.length, 3);
+        for (const { doc, ...columns } of rows) assert.deepEqual(shown(doc), shown(columns));
+        assert.equal(rows[0].doc.body.length, coded ? 400 : 300);
+        assert.deepEqual(shown(await on(db).run(all)), { hashes: [coded ? "AP8=" : "Uint8Array 0,255"], flags: [true] });
+      }
+    }
+  } finally {
+    await mariadb.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
 test("SQLite: a column declared a 64-bit integer is a BigInt inside JSON as outside it, and SQLite's own INTEGER and count(*) a number", async () => {
   const root = mkdtempSync(join(tmpdir(), "reylo-json-columns-"));
   writeFileSync(join(root, "package.json"), "{}");
@@ -272,14 +308,14 @@ test("SQLite: a column declared a 64-bit integer is a BigInt inside JSON as outs
 
 test("SQL Server: a value inside JSON is the value a column of its type is", { skip: sqlserverLive, timeout: 120_000 }, async () => {
   const own = await sqlserverDatabase("reylo_json_columns", `
-    create table moments (id bigint not null, at datetimeoffset, wall datetime2, old datetime, short smalldatetime, day date, clock time, small int);
+    create table moments (id bigint not null, at datetimeoffset, wall datetime2, old datetime, short smalldatetime, day date, clock time, small int, body varbinary(max), code binary(4));
     insert into moments values
-      (1, '2026-12-29T22:30:00.1234567+05:30', '2026-12-29T14:30:00.1234567', '2026-12-29T14:30:00.123', '2026-12-29T14:30:00', '2026-12-29', '14:30:00.1234567', 1),
-      (9007199254740993, '0001-01-01T00:00:00+00:00', '9999-12-31T23:59:59.9999999', '1753-01-01', '2079-06-06T23:59:00', '0001-01-01', '00:00:00', 2)`);
-  const each = `select id, wall, old, short, day, clock, small, (select m.id, m.at, m.wall, m.old, m.short, m.day, m.clock, m.small for json path, without_array_wrapper) as doc from moments m order by small\n`;
+      (1, '2026-12-29T22:30:00.1234567+05:30', '2026-12-29T14:30:00.1234567', '2026-12-29T14:30:00.123', '2026-12-29T14:30:00', '2026-12-29', '14:30:00.1234567', 1, cast(replicate(cast('abc' as varchar(max)), 5000) as varbinary(max)), 0x00ff10),
+      (9007199254740993, '0001-01-01T00:00:00+00:00', '9999-12-31T23:59:59.9999999', '1753-01-01', '2079-06-06T23:59:00', '0001-01-01', '00:00:00', 2, 0x, 0x00000000)`);
+  const each = `select id, wall, old, short, day, clock, small, body, code, (select m.id, m.at, m.wall, m.old, m.short, m.day, m.clock, m.small, m.body, m.code for json path, without_array_wrapper) as doc from moments m order by small\n`;
   try {
     const declared = await declarations(project(own.url, "mssql"), { "each.sql": each });
-    assert.match(row(declared["each.sql"]!), /doc: \{ id: bigint; at\?: Temporal\.ZonedDateTime; wall\?: Temporal\.PlainDateTime; old\?: Temporal\.PlainDateTime; short\?: Temporal\.PlainDateTime; day\?: Temporal\.PlainDate; clock\?: Temporal\.PlainTime; small\?: number \} \| null \}$/);
+    assert.match(row(declared["each.sql"]!), /doc: \{ id: bigint; at\?: Temporal\.ZonedDateTime; wall\?: Temporal\.PlainDateTime; old\?: Temporal\.PlainDateTime; short\?: Temporal\.PlainDateTime; day\?: Temporal\.PlainDate; clock\?: Temporal\.PlainTime; small\?: number; body\?: Uint8Array; code\?: Uint8Array \} \| null \}$/);
     await closeSessions();
     const rows = (await on(own.pool).run(await built(project(own.url, "mssql"), "each", each))) as any[];
     for (const { doc: { at: _, ...doc }, ...columns } of rows) assert.deepEqual(shown(doc), shown(columns));

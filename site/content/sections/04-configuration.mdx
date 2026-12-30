@@ -359,7 +359,7 @@ Codecs reject values their type can't hold. The error names the column:
 
 Parameters take the codec's type too. Codecs also apply to nested values, such as array elements or a row value's fields.
 
-Inside JSON your query builds, decimals, dates, and times use their codecs. To keep one field a string, cast it to text:
+Inside JSON your query builds, every codec but `set` and `geometry` applies. To keep one field a string, cast it to text:
 
 ```sql title="post_dates.sql"
 select jsonb_build_object(
