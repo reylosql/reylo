@@ -1603,6 +1603,15 @@ impl<'a> Engine<'a> {
             diagnostics.push(diag(format!("The parameter {written} is a row value of {row}, which Postgres reads by position. Take it in a ::row, which goes by its fields' names, with \"from :input::row({member} {row}) as input\", and write input.{member} in its place."), at.start, at.end - at.start, crate::structured::CODE));
         }
 
+        // It reads one by its position even there, where a value goes as its text.
+        for param in params.iter().filter(|p| row_value(&p.ty).is_none()) {
+            let TyKind::Struct(row) = (match &param.ty.kind { TyKind::Array(rows) => &rows.element.ty.kind, kind => kind }) else { continue };
+            for (member, held) in row.fields.iter().filter_map(|f| Some((&f.name, row_value_in_text(&f.ty)?))) {
+                let Some(at) = lexed.placeholders.iter().find(|p| p.name == param.name) else { continue };
+                diagnostics.push(diag(format!("The member {member} of {} holds {held} inside an array of arrays or a range, where Postgres reads a row value by position. Take the member as jsonb, and build its value in the statement.", &sql[at.start..at.end]), at.start, at.end - at.start, crate::structured::CODE));
+            }
+        }
+
         // Row count.
         let (cardinality, reason) = self.cardinality(&rewritten.sql, &lex::first_word(sql, lexed, Dialect::Postgres), parsed.as_ref(), &described, &trust, &catalog);
         let unique = result_keys(&rewritten.sql, parsed.as_ref(), &cardinality, &columns, &trust, &catalog);
@@ -6513,6 +6522,18 @@ fn row_value(ty: &Type) -> Option<String> {
             Some(label.filter(|label| !label.rsplit('.').next().is_some_and(|name| name.trim_start_matches('"').starts_with('_'))).map_or_else(|| format!("{element}[]"), String::from))
         }
         TyKind::Range(range) | TyKind::Multirange(range) => row_value(&range.subtype).and(label.map(String::from)),
+        _ => None,
+    }
+}
+
+/// The row type a member of a `::row` of type `ty` holds where Postgres reads the value around it from its text,
+/// as a cast names it: in a range, or in an array whose elements are arrays, of a domain over one.
+fn row_value_in_text(ty: &Type) -> Option<String> {
+    match &ty.kind {
+        TyKind::Struct(row) => row.fields.iter().find_map(|f| row_value_in_text(&f.ty)),
+        TyKind::Array(array) if matches!(array.element.ty.kind, TyKind::Array(_)) => row_value(&array.element.ty),
+        TyKind::Array(array) => row_value_in_text(&array.element.ty),
+        TyKind::Range(_) | TyKind::Multirange(_) => row_value(ty),
         _ => None,
     }
 }

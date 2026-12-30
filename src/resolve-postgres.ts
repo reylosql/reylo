@@ -8,7 +8,7 @@ import { kindReader, literalWriter, liveColumns, liveRows, moneyCheck, vectorWri
 import { arrayReader, arrayWriter, numericWriter, writeDate, writeFloat, writeInterval, writeJsonText, writeTimestamptz } from "./postgres-values.ts";
 import { resolved, wrapped } from "./resolve.ts";
 import type { Read, Statement, Write } from "./statement.ts";
-import { allReaders, elementKind, geometric, holdsDecimal, isRareKind, isRowKind, wholeArrayKind, type Kind } from "./values.ts";
+import { allReaders, elementKind, holdsDecimal, isRareKind, isRowKind, wholeArrayKind, type Kind } from "./values.ts";
 import { writeBytes } from "./writers.ts";
 
 type Module = QueryDefinition<"postgres">;
