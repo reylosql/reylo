@@ -2,10 +2,10 @@ bare_self.sql: many () -> { n: int64 }
 carried_null.sql: many () -> { n: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), x: unknown? }
 counter.sql: many () -> { n: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes) }
 distinct_union.sql: many () -> { n: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes) }
-document_of_an_outer_query.sql: many () -> { doc: json [any] | { a: 1 }? }
-document_read_twice.sql: many () -> { x: json { a: 1 } | { b: any }, y: json { a: 1 } | { b: any }, z: json { v: { a: 1 } | { b: any } } }
-document_through_with.sql: many () -> { x: json { a: 1 } | { b: any }, y: json { a: 1 } | { b: any } }
-json_in_recursion.sql: many () -> { n: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), x: string(UTF-8, ill-formed)?, j: json { x: string? } }
+document_of_an_outer_query.sql: many () -> { doc: json (json?) | { a: int64(1) }? }
+document_read_twice.sql: many () -> { x: json { a: int64(1) } | { b: json? }, y: json { a: int64(1) } | { b: json? }, z: json { v: { a: int64(1) } | { b: json? } } }
+document_through_with.sql: many () -> { x: json { a: int64(1) } | { b: json? }, y: json { a: int64(1) } | { b: json? } }
+json_in_recursion.sql: many () -> { n: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), x: string(UTF-8, ill-formed)?, j: json { x: string(UTF-8, ill-formed)? } }
 named_as_table.sql: many () -> { id: INTEGER, email: TEXT(string(UTF-8, ill-formed) | bytes)? }
 null_in_recursion.sql: many () -> { n: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), x: string(UTF-8, ill-formed)? }
 nullable_column.sql: many () -> { id: INTEGER, parent: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)? }

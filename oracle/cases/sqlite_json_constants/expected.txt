@@ -1,27 +1,27 @@
-beside_any.sql: many () -> { doc: json { note: string, n: sqlite-integer } }
-big_number.sql: one () -> { doc: json { held: 9007199254740991, past: int64 } }
-discriminated.sql: many () -> { method: json { kind: 'card', last4: string } | { kind: 'bank', iban: string } }
-fallback.sql: many () -> { next: json { n: sqlite-integer } }
-five_kinds.sql: many () -> { event: json { type: 'created', by: string } | { type: 'paid', amount: sqlite-integer, last4: string } | { type: 'refunded', amount: sqlite-integer, reason: string? } | { type: 'shipped', tracking: string } | { type: 'closed' } }
-grouped.sql: many () -> { kind: TEXT(string(UTF-8, ill-formed) | bytes), doc: json { kind: 'total', n: sqlite-integer } }
-iif_choice.sql: many () -> { method: json { kind: 'card', last4: string } | { kind: 'bank', iban: string }, greater: json { k: 'a' | 'b' } }
-in_aggregate.sql: one () -> { methods: json ({ kind: 'card', last4: string } | { kind: 'bank', iban: string })[], cards: json ({ kind: 'card' })[], texts: json 'x'[] }
-keyed.sql: many () -> { doc: json { *: 'x' | 'y' }, held: json { *: 'z' } }
-many_kinds.sql: many () -> { doc: json { kind: 'k0' | 'k1' | 'k2' | 'k3' | 'k4' | 'k5' | 'k6' | 'k7' | 'k8' | 'k9' | 'k10' | 'k11' | 'k12' | 'k13' | 'k14' | 'k15' | 'k16' | 'k17' | 'k18' | 'k19' | 'k20' | 'k21' | 'k22' | 'k23' | 'k24' | 'k25' | 'k26' | 'k27' | 'k28' | 'k29' | 'k30' | 'k31' | 'k32' | 'k33' | 'k34' | 'k35' | 'k36' | 'k37' | 'k38' | 'k39' | 'k40' | 'k41' | 'k42' | 'k43' | 'k44' | 'k45' | 'k46' | 'k47' | 'k48' | 'k49' | 'k50' | 'k51' | 'k52' | 'k53' | 'k54' | 'k55' | 'k56' | 'k57' | 'k58' | 'k59' | 'k60' | 'k61' | 'k62' | 'k63' | 'k64' | 'k65' | 'k66' | 'k67' | 'k68' | 'k69' | 'other' } }
-many_nested.sql: many () -> { doc: json { kind: 'k0' | 'k1' | 'k2' | 'k3' | 'k4' | 'k5' | 'k6' | 'k7' | 'k8' | 'k9' | 'k10' | 'k11' | 'k12' | 'k13' | 'k14' | 'k15' | 'k16' | 'k17' | 'k18' | 'k19' | 'k20' | 'k21' | 'k22' | 'k23' | 'k24' | 'k25' | 'k26' | 'k27' | 'k28' | 'k29' | 'k30' | 'k31' | 'k32' | 'k33' | 'k34' | 'k35' | 'k36' | 'k37' | 'k38' | 'k39' | 'k40' | 'k41' | 'k42' | 'k43' | 'k44' | 'k45' | 'k46' | 'k47' | 'k48' | 'k49' | 'k50' | 'k51' | 'k52' | 'k53' | 'k54' | 'k55' | 'k56' | 'k57' | 'k58' | 'k59' | 'k60' | 'k61' | 'k62' | 'k63' | 'k64' | 'k65' | 'k66' | 'k67' | 'k68' | 'k69' | 'other', at: { n: sqlite-integer, in: 'box' } } }
-nullable.sql: many () -> { doc: json { kind: 'a', note: string? } | { kind: 'b', note: string } }
-nullable_alike.sql: many () -> { doc: json { note: string? } }
-numbers.sql: one () -> { doc: json { real: 1, half: -2.5, long: number, negative: -5, plus: 7, true: 1, hex: 16 } }
-object.sql: many () -> { doc: json { kind: 'card', n: 1, price: 1.5, ok: 1, none: null, id: sqlite-integer } }
-of_union.sql: many () -> { doc: json { kind: 'card' | 'bank' }, kind: string(UTF-8, ill-formed, 'card' | 'bank') }
-recursive.sql: many () -> { n: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), doc: json { step: 'first' | 'next', n: sqlite-integer | number } }
-same_keys.sql: many () -> { doc: json { state: 'on' | 'off', id: sqlite-integer } }
-same_kind.sql: many () -> { method: json { kind: 'card' | 'bank', id: sqlite-integer } | { kind: 'card', last4: string } | { kind: 'bank', iban: string } }
-scalar_case.sql: many () -> { doc: json { size: ('small' | 'large')?, state: string? } }
-texts.sql: one () -> { doc: json { quote: 'it''s', accent: 'é', collated: 'x', cast: string } }
-through_view.sql: many () -> { method: json { kind: 'card', last4: string } | { kind: 'bank', iban: string } }
-through_with.sql: many () -> { method: json { kind: 'card', last4: string } | { kind: 'bank', iban: string }, nested: json { of: { kind: 'card', last4: string } | { kind: 'bank', iban: string } } }
-tuple.sql: many () -> { pair: json ['a', 1, sqlite-integer], nested: json { at: ['b', { k: 'c' }] } }
-two_places.sql: many () -> { doc: json { kind: 'card' | 'bank', label: 'Card' | 'Bank', at: 1 | 2 } }
-union_all.sql: many () -> { doc: json { kind: 'card' | 'bank', id: sqlite-integer } }
-with_union.sql: many () -> { doc: json { kind: 'card' | 'bank' } }
+beside_any.sql: many () -> { doc: json { note: string(UTF-8, ill-formed), n: int64 } }
+big_number.sql: one () -> { doc: json { held: int64(9007199254740991), past: BIGINT } }
+discriminated.sql: many () -> { method: json { kind: string(UTF-8, ill-formed, 'card'), last4: TEXT(UTF-8, ill-formed) } | { kind: string(UTF-8, ill-formed, 'bank'), iban: TEXT(UTF-8, ill-formed) } }
+fallback.sql: many () -> { next: json { n: int64 } }
+five_kinds.sql: many () -> { event: json { type: string(UTF-8, ill-formed, 'created'), by: TEXT(UTF-8, ill-formed) } | { type: string(UTF-8, ill-formed, 'paid'), amount: INTEGER, last4: TEXT(UTF-8, ill-formed) } | { type: string(UTF-8, ill-formed, 'refunded'), amount: INTEGER, reason: TEXT(UTF-8, ill-formed)? } | { type: string(UTF-8, ill-formed, 'shipped'), tracking: TEXT(UTF-8, ill-formed) } | { type: string(UTF-8, ill-formed, 'closed') } }
+grouped.sql: many () -> { kind: TEXT(string(UTF-8, ill-formed) | bytes), doc: json { kind: string(UTF-8, ill-formed, 'total'), n: int64 } }
+iif_choice.sql: many () -> { method: json { kind: string(UTF-8, ill-formed, 'card'), last4: TEXT(UTF-8, ill-formed) } | { kind: string(UTF-8, ill-formed, 'bank'), iban: TEXT(UTF-8, ill-formed) }, greater: json { k: string(UTF-8, ill-formed, 'a' | 'b') } }
+in_aggregate.sql: one () -> { methods: json ({ kind: string(UTF-8, ill-formed, 'card'), last4: TEXT(UTF-8, ill-formed) } | { kind: string(UTF-8, ill-formed, 'bank'), iban: TEXT(UTF-8, ill-formed) })[], cards: json ({ kind: string(UTF-8, ill-formed, 'card') })[], texts: json string(UTF-8, ill-formed, 'x')[] }
+keyed.sql: many () -> { doc: json map(string => string(UTF-8, ill-formed, 'x' | 'y')), held: json map(string => string(UTF-8, ill-formed, 'z')) }
+many_kinds.sql: many () -> { doc: json { kind: string(UTF-8, ill-formed, 'k0' | 'k1' | 'k2' | 'k3' | 'k4' | 'k5' | 'k6' | 'k7' | 'k8' | 'k9' | 'k10' | 'k11' | 'k12' | 'k13' | 'k14' | 'k15' | 'k16' | 'k17' | 'k18' | 'k19' | 'k20' | 'k21' | 'k22' | 'k23' | 'k24' | 'k25' | 'k26' | 'k27' | 'k28' | 'k29' | 'k30' | 'k31' | 'k32' | 'k33' | 'k34' | 'k35' | 'k36' | 'k37' | 'k38' | 'k39' | 'k40' | 'k41' | 'k42' | 'k43' | 'k44' | 'k45' | 'k46' | 'k47' | 'k48' | 'k49' | 'k50' | 'k51' | 'k52' | 'k53' | 'k54' | 'k55' | 'k56' | 'k57' | 'k58' | 'k59' | 'k60' | 'k61' | 'k62' | 'k63' | 'k64' | 'k65' | 'k66' | 'k67' | 'k68' | 'k69' | 'other') } }
+many_nested.sql: many () -> { doc: json { kind: string(UTF-8, ill-formed, 'k0' | 'k1' | 'k2' | 'k3' | 'k4' | 'k5' | 'k6' | 'k7' | 'k8' | 'k9' | 'k10' | 'k11' | 'k12' | 'k13' | 'k14' | 'k15' | 'k16' | 'k17' | 'k18' | 'k19' | 'k20' | 'k21' | 'k22' | 'k23' | 'k24' | 'k25' | 'k26' | 'k27' | 'k28' | 'k29' | 'k30' | 'k31' | 'k32' | 'k33' | 'k34' | 'k35' | 'k36' | 'k37' | 'k38' | 'k39' | 'k40' | 'k41' | 'k42' | 'k43' | 'k44' | 'k45' | 'k46' | 'k47' | 'k48' | 'k49' | 'k50' | 'k51' | 'k52' | 'k53' | 'k54' | 'k55' | 'k56' | 'k57' | 'k58' | 'k59' | 'k60' | 'k61' | 'k62' | 'k63' | 'k64' | 'k65' | 'k66' | 'k67' | 'k68' | 'k69' | 'other'), at: { n: INTEGER, in: string(UTF-8, ill-formed, 'box') } } }
+nullable.sql: many () -> { doc: json { kind: string(UTF-8, ill-formed, 'a'), note: TEXT(UTF-8, ill-formed)? } | { kind: string(UTF-8, ill-formed, 'b'), note: TEXT(UTF-8, ill-formed) } }
+nullable_alike.sql: many () -> { doc: json { note: TEXT(UTF-8, ill-formed)? } }
+numbers.sql: one () -> { doc: json { real: float(11,52, 1), half: float(11,52, -2.5), long: float(11,52), negative: int64(-5), plus: int64(7), true: boolean(true), hex: int64(16) } }
+object.sql: many () -> { doc: json { kind: string(UTF-8, ill-formed, 'card'), n: int64(1), price: float(11,52, 1.5), ok: boolean(true), none: null?, id: INTEGER } }
+of_union.sql: many () -> { doc: json { kind: string(UTF-8, ill-formed, 'card' | 'bank') }, kind: string(UTF-8, ill-formed, 'card' | 'bank') }
+recursive.sql: many () -> { n: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), doc: json { step: string(UTF-8, ill-formed, 'first' | 'next'), n: INTEGER(int64 | float(11,52)) } }
+same_keys.sql: many () -> { doc: json { state: string(UTF-8, ill-formed, 'on' | 'off'), id: INTEGER } }
+same_kind.sql: many () -> { method: json { kind: string(UTF-8, ill-formed, 'card' | 'bank'), id: INTEGER } | { kind: string(UTF-8, ill-formed, 'card'), last4: TEXT(UTF-8, ill-formed) } | { kind: string(UTF-8, ill-formed, 'bank'), iban: TEXT(UTF-8, ill-formed) } }
+scalar_case.sql: many () -> { doc: json { size: string(UTF-8, ill-formed, 'small' | 'large')?, state: string(UTF-8, ill-formed)? } }
+texts.sql: one () -> { doc: json { quote: string(UTF-8, ill-formed, 'it''s'), accent: string(UTF-8, ill-formed, 'é'), collated: string(UTF-8, ill-formed, 'x'), cast: string(UTF-8, ill-formed) } }
+through_view.sql: many () -> { method: json { kind: string(UTF-8, ill-formed, 'card'), last4: TEXT(UTF-8, ill-formed) } | { kind: string(UTF-8, ill-formed, 'bank'), iban: TEXT(UTF-8, ill-formed) } }
+through_with.sql: many () -> { method: json { kind: string(UTF-8, ill-formed, 'card'), last4: TEXT(UTF-8, ill-formed) } | { kind: string(UTF-8, ill-formed, 'bank'), iban: TEXT(UTF-8, ill-formed) }, nested: json { of: { kind: string(UTF-8, ill-formed, 'card'), last4: TEXT(UTF-8, ill-formed) } | { kind: string(UTF-8, ill-formed, 'bank'), iban: TEXT(UTF-8, ill-formed) } } }
+tuple.sql: many () -> { pair: json (string(UTF-8, ill-formed, 'a'), int64(1), INTEGER), nested: json { at: (string(UTF-8, ill-formed, 'b'), { k: string(UTF-8, ill-formed, 'c') }) } }
+two_places.sql: many () -> { doc: json { kind: string(UTF-8, ill-formed, 'card' | 'bank'), label: string(UTF-8, ill-formed, 'Card' | 'Bank'), at: int64(1 | 2) } }
+union_all.sql: many () -> { doc: json { kind: string(UTF-8, ill-formed, 'card' | 'bank'), id: INTEGER } }
+with_union.sql: many () -> { doc: json { kind: string(UTF-8, ill-formed, 'card' | 'bank') } }
