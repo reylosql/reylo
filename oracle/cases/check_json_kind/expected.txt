@@ -3,5 +3,5 @@ elements.sql: many () -> { first: jsonb? }
 key.sql: many () -> { x: jsonb?, x_text: text(¬NUL)? }
 partial_params.sql: at_most_one (status: jsonb) -> { o: jsonb object }
 returning.sql: one (id: int4, o: jsonb object) -> { o: jsonb object }
-row.sql: many () -> { doc: jsonb? }
+row.sql: many () -> { doc: jsonb object? }
 shadowed.sql: many () -> { doc: jsonb? }

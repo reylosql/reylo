@@ -210,6 +210,15 @@ func orders(t *testing.T, ctx context.Context, db *sql.DB) {
 		if _, err := db.ExecContext(ctx, "update orders set ref = ?, gift = 2, total = 9e999 where id = ?", ref, a.ID); err != nil {
 			t.Fatal(err)
 		}
+		// An infinity is a number past float64's range in a document, both ways, and JSON has no NaN.
+		for _, total := range []float64{-0.5, math.Inf(-1)} {
+			if r, err := (sqlitedb.OrderTotalQuery{ID: a.ID, P: sqlitedb.OrderTotalP{Total: sqlitedb.JSONFloat(total)}}).Run(ctx, db); err != nil || !math.IsInf(float64(r.Doc.Total), 1) || *r.Back != total {
+				t.Errorf("%v: %+v %v", total, r, err)
+			}
+		}
+		if _, err := (sqlitedb.OrderTotalQuery{ID: a.ID, P: sqlitedb.OrderTotalP{Total: sqlitedb.JSONFloat(math.NaN())}}).Run(ctx, db); err == nil {
+			t.Error("a NaN was sent as JSON")
+		}
 		if r, err := (sqlitedb.GetOrderQuery{ID: a.ID}).Run(ctx, db); err != nil || r.Ref != id || !*r.Gift || !math.IsInf(r.Total, 1) {
 			t.Fatalf("ref %v: %+v %v", ref, r, err)
 		}

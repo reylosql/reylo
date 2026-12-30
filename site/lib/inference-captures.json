@@ -2384,7 +2384,7 @@
       }
     },
     "pg_json_any.sql": {
-      "0048a29042ec121d": {
+      "cef3275026b03d84": {
         "descriptor": {
           "params": [],
           "result": {
@@ -2397,20 +2397,13 @@
                   "kind": "json",
                   "label": "jsonb"
                 }
-              },
-              {
-                "name": "k",
-                "type": {
-                  "kind": "json",
-                  "label": "jsonb"
-                }
               }
             ]
           }
         },
         "rust": {
           "params": "pub struct Query;",
-          "returns": "Vec<{\n    merged: serde_json::Value,\n    k: serde_json::Value,\n}>"
+          "returns": "Vec<{ merged: serde_json::Value }>"
         }
       }
     },

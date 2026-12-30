@@ -3,13 +3,20 @@
 package db
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
+	"database/sql/driver"
+	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
+	"math"
+	"reflect"
+	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 	"uuid"
 
 	"cloud.google.com/go/civil"
@@ -98,6 +105,66 @@ func reyloEach[T any](ctx context.Context, db DBTX, query string, args []any, sc
 			yield(zero, err)
 		}
 	}
+}
+
+// reyloJSONArg binds a value as its JSON text, nil as JSON's null.
+func reyloJSONArg(v any) any {
+	b, err := json.Marshal(v)
+	if err == nil {
+		err = reyloReplaced(b, v)
+	}
+	if err != nil {
+		return reyloUnwritten{err}
+	}
+	return string(b)
+}
+
+// reyloParseJSON reads a JSON document into the type the statement's analysis gave it.
+func reyloParseJSON[T any](src any) (T, error) {
+	var v T
+	s, err := reyloText(src)
+	if err != nil {
+		return v, err
+	}
+	err = json.Unmarshal([]byte(s), &v)
+	return v, err
+}
+
+// reyloReplaced says whether the JSON of v has another text than v: encoding/json writes U+FFFD in place of
+// each byte that isn't UTF-8.
+func reyloReplaced(b []byte, v any) error {
+	if !bytes.Contains(b, []byte("\ufffd")) && !bytes.Contains(b, []byte("\\ufffd")) || !reyloInvalid(reflect.ValueOf(v)) {
+		return nil
+	}
+	return errors.New("text that isn't valid UTF-8")
+}
+
+func reyloInvalid(v reflect.Value) bool {
+	switch v.Kind() {
+	case reflect.String:
+		return !utf8.ValidString(v.String())
+	case reflect.Pointer, reflect.Interface:
+		return !v.IsNil() && reyloInvalid(v.Elem())
+	case reflect.Struct:
+		for i := range v.NumField() {
+			if reyloInvalid(v.Field(i)) {
+				return true
+			}
+		}
+	case reflect.Slice:
+		for i := range v.Len() {
+			if reyloInvalid(v.Index(i)) {
+				return true
+			}
+		}
+	case reflect.Map:
+		for _, key := range v.MapKeys() {
+			if reyloInvalid(key) || reyloInvalid(v.MapIndex(key)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // reyloSQLiteBlob copies the driver's bytes. A zero-length BLOB can come as a nil
@@ -268,4 +335,32 @@ func reyloText(src any) (string, error) {
 		return v, nil
 	}
 	return "", fmt.Errorf("reylo: the driver gave %T where text was expected", src)
+}
+
+// reyloUnwritten is a parameter that couldn't be written, or a member of one, which fails the statement.
+type reyloUnwritten struct{ err error }
+
+func (u reyloUnwritten) Value() (driver.Value, error) { return nil, u.err }
+
+// JSONFloat is a number inside a JSON document. SQLite writes an infinity as one past float64's range, and
+// reads that back as one.
+type JSONFloat float64
+
+func (f *JSONFloat) UnmarshalJSON(b []byte) error {
+	v, err := strconv.ParseFloat(string(b), 64)
+	if err != nil && !errors.Is(err, strconv.ErrRange) {
+		return err
+	}
+	*f = JSONFloat(v)
+	return nil
+}
+
+func (f JSONFloat) MarshalJSON() ([]byte, error) {
+	switch v := float64(f); {
+	case math.IsInf(v, 1):
+		return []byte("9e999"), nil
+	case math.IsInf(v, -1):
+		return []byte("-9e999"), nil
+	}
+	return json.Marshal(float64(f))
 }

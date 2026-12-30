@@ -395,8 +395,8 @@ func reyloMicros[T time.Time | *time.Time](v T) any {
 	return nil
 }
 
-// reyloMySQLTimeArg writes a duration as MySQL's TIME, [-]H:MM:SS.ffffff, rounded to the microsecond as
-// MySQL rounds, or nil for a nil pointer.
+// reyloMySQLTimeArg writes a duration as MySQL's TIME, [-]H:MM:SS.ffffff, cut to the microsecond,
+// the finest MySQL holds, or nil for a nil pointer.
 func reyloMySQLTimeArg[T time.Duration | *time.Duration](v T) any {
 	var d time.Duration
 	switch v := any(v).(type) {
