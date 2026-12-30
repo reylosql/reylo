@@ -233,7 +233,8 @@ macro_rules! type_columns {
     composite_fields!("(SELECT ds.description FROM pg_catalog.pg_description ds WHERE ds.objoid OPERATOR(pg_catalog.=) t.typrelid \
       AND ds.classoid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass::pg_catalog.oid AND ds.objsubid OPERATOR(pg_catalog.=) a.attnum::pg_catalog.int4)"), ", \
     (t.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND EXISTS (SELECT 1 FROM pg_catalog.pg_cast c WHERE c.castsource OPERATOR(pg_catalog.=) t.oid \
-      AND c.casttarget OPERATOR(pg_catalog.=) ANY ('{114,3802}'::pg_catalog.oid[]))), \
+      AND c.casttarget OPERATOR(pg_catalog.=) '114'::pg_catalog.oid AND c.castmethod OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\") \
+      AND t.typtype OPERATOR(pg_catalog.<>) 'c'::pg_catalog.\"char\"), \
     t.typinput::pg_catalog.oid OPERATOR(pg_catalog.=) ", array_in!())
     };
 }

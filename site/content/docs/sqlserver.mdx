@@ -183,7 +183,7 @@ How some columns are typed and read:
 
 - **String checks.** A column limited by `check (status in ('open', 'paid'))` is still a `string`. SQL Server ignores trailing spaces when it compares strings, so `'open '` passes that check.
 
-- **Integer checks.** With `check (rating in (1, 2, 3))`, a column is a union of those numbers in a query with a `where`. A parameter written to it is still a `number`.
+- **Integer checks.** With `check (rating in (1, 2, 3))`, a column is a union of those numbers in a query with a `where`. A parameter written to it is still a `number`. So is a value inside JSON.
 
 - **IDs.** A `uniqueidentifier` comes back in capitals, as SQL Server writes it.
 - **UTF-8 collations.** A `char`, `varchar`, or `text` column in a `_UTF8` collation can hold ill-formed bytes. SQL Server refuses `0xFF`, but stores `0xEDA080`, `0x618062`, and `0xF4908080`. They come back from `.run()` as `U+FFFD`. To read the raw bytes, use `cast(v as varbinary(100))`.

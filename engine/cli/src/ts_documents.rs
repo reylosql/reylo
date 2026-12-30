@@ -91,6 +91,8 @@ fn scalar(t: &Value, reads: Reads<'_>) -> Value {
     };
     let leaf = |ty: &str, more: Value, values: Option<Vec<Value>>| leaf_of(&ts, Some(ty), more, values);
     let listed = |read: &dyn Fn(&str) -> Value| list.as_ref().map(|list| items(&list["values"]).iter().map(|v| read(v["value"].as_str().unwrap_or_default())).collect::<Vec<_>>());
+    // A list no number holds is its column's alone, whose BigInts say each value.
+    let integers = || listed(&number).filter(|values| values.iter().all(|n| n.as_i64().is_some_and(|n| n.unsigned_abs() < 1 << 53)));
     // A truth value MySQL and SQLite write as its number.
     let truth = || leaf("integer", json!({ "reads": { "column": "bool", "of": "number" } }), listed(&|v| json!(i32::from(v == "true" || v == "1"))));
     let boolean = || leaf("boolean", json!({}), listed(&|v| json!(v == "true")));
@@ -110,8 +112,8 @@ fn scalar(t: &Value, reads: Reads<'_>) -> Value {
         "integer" if column == "bool" => return truth(),
         // An oid is its text.
         "integer" if dialect == Dialect::Postgres && bare_name(of) == "oid" => return leaf("string", json!({ "reads": { "column": column } }), None),
-        "integer" if column == "int8" => return leaf("integer", json!({ "wide": true, "reads": if is_true(&of["unsigned"]) { "unsigned" } else { "integer" } }), listed(&number)),
-        "integer" => return leaf("integer", if dialect == Dialect::Sqlite { json!({ "reads": "integer" }) } else { json!({}) }, listed(&number)),
+        "integer" if column == "int8" => return leaf("integer", json!({ "wide": true, "reads": if is_true(&of["unsigned"]) { "unsigned" } else { "integer" } }), integers()),
+        "integer" => return leaf("integer", if dialect == Dialect::Sqlite { json!({ "reads": "integer" }) } else { json!({}) }, integers()),
         "float" => return either(leaf("number", json!({ "fraction": true }), listed(&number)), non_finite(json!({ "reads": { "column": "float" } }))),
         "decimal" if reads.decimal.is_none() => return leaf("number", json!({ "fraction": true }), None),
         "decimal" => return either(leaf("number", json!({ "decimal": true }), None), non_finite(json!({ "decimal": true }))),
@@ -144,9 +146,9 @@ fn scalar(t: &Value, reads: Reads<'_>) -> Value {
     leaf("string", more.into(), if kind(of) == "string" { listed(&|v| json!(v)) } else { None })
 }
 
-/// Whether no text of a kind spells NaN or an infinity as Postgres writes a decimal's (src/render.ts, `WORDLESS`).
+/// Whether no text of a kind spells NaN or an infinity as Postgres writes a decimal's (src/render.ts, `WORDS`).
 fn is_wordless(kind: &str) -> bool {
-    matches!(kind, "uuid" | "date" | "time" | "datetime" | "instant" | "zoned_datetime" | "duration")
+    !matches!(kind, "string" | "opaque" | "xml")
 }
 
 /// What makes the text a database writes inside a document for a value of `t`, of the kind `column`,

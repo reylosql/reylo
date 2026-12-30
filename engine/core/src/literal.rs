@@ -33,8 +33,8 @@ pub fn any_of(each: impl IntoIterator<Item = Option<Vec<Literal>>>) -> Option<Ve
 
 /// The values a document lists for one of its own, `whole` where nothing leaves any out and `left` where
 /// the tests its row passed do. It keeps a list whole, so that it is one list in every query, but for the
-/// one value a branch of a CASE leaves: that is the value, by which its object is told from another
-/// branch's.
+/// one value a WHERE or a branch of a CASE leaves: that is the value, by which its object is told from
+/// another branch's.
 pub fn told(whole: Option<Vec<Literal>>, left: Option<Vec<Literal>>) -> Option<Vec<Literal>> {
     left.filter(|left| left.len() == 1).or(whole)
 }
@@ -188,26 +188,16 @@ fn widest(members: &[Type]) -> Option<&Type> {
     members.iter().all(|t| integer(t).is_some_and(|(_, u)| u == unsigned)).then(|| members.iter().max_by_key(|t| integer(t)))?
 }
 
-/// The largest whole number a double holds beside every one below it, 2^53 - 1: a client that reads
-/// JSON's numbers as doubles refuses one past it.
-const EXACT: i128 = (1 << 53) - 1;
-
 /// `ty` narrowed to `literals` ([`narrow`]) for a value inside a JSON document the statement
 /// builds. A document's decimal is read by its digits as written (`1.50`), where a list names the
-/// number they are (`1.5`), so it keeps every value; and so does an integer past [`EXACT`], which is
-/// refused rather than read. An expression of no literal at all writes nothing but NULL, which a
-/// document holds as `null` whatever its type (`null::int`).
+/// number they are (`1.5`), so it keeps every value. An expression of no literal at all writes nothing
+/// but NULL, which a document holds as `null` whatever its type (`null::int`).
 pub fn narrow_inside(ty: &Type, literals: &[Literal]) -> Option<Type> {
     if literals.is_empty() {
         return Some(Type::null());
     }
     let narrowed = narrow(ty, literals)?;
-    let kept = match narrowed.base().kind {
-        Kind::Decimal(_) => false,
-        Kind::Integer(_) => narrowed.list()?.texts().all(|n| n.parse::<i128>().is_ok_and(|n| n.abs() <= EXACT)),
-        _ => true,
-    };
-    kept.then_some(narrowed)
+    (!matches!(narrowed.base().kind, Kind::Decimal(_))).then_some(narrowed)
 }
 
 /// Whether a text type holds a string as written: every character one its code points and its

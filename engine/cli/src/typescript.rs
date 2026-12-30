@@ -1179,7 +1179,7 @@ fn tuple_of(t: &Value, render: &dyn Fn(&Value) -> String) -> String {
     format!("[{}]", parts.join(", "))
 }
 
-/// A type in parentheses where it is a union at its own top level.
+/// A type in parentheses where it is a union or an intersection at its own top level.
 fn grouped(ts: &str) -> String {
     let mut depth = 0i32;
     let mut quoted = false;
@@ -1197,7 +1197,7 @@ fn grouped(ts: &str) -> String {
             depth += 1;
         } else if "})]>".contains(c) {
             depth -= 1;
-        } else if c == '|' && depth == 0 {
+        } else if matches!(c, '|' | '&') && depth == 0 {
             return format!("({ts})");
         }
     }

@@ -2424,16 +2424,16 @@ impl<'a> Engine<'a> {
     fn shapes(&self, sql: &str, trust: &Trust, columns: &Columns, params: &[u32], depth: usize) -> Lazy<(jsonshape::Plan, Vec<Option<jsonshape::Outcome>>)> {
         let mut plan = jsonshape::plan(sql, Dialect::Postgres, trust, columns, self.edited.get(), false);
         // The server refuses a probe for one value it holds, which says nothing of the others there.
-        if self.drafts(&plan, trust).iter().zip(&plan.shared).any(|((_, one, _), shared)| *shared && matches!(one, Some(None))) {
+        if self.drafts(&plan, trust).iter().zip(&plan.shared).any(|((_, one), shared)| *shared && matches!(one, Some(None))) {
             plan = jsonshape::plan(sql, Dialect::Postgres, trust, columns, self.edited.get(), true);
         }
         let described = self.drafts(&plan, trust);
-        let mut pending = described.iter().any(|(_, one, _)| one.is_none());
+        let mut pending = described.iter().any(|(_, one)| one.is_none());
         // A whole row an outer join may null is read again with the row there, over the same
         // `FROM` its probe was described over, for the fields an object that exists holds: after
         // every probe, since a field without it is only less precise.
         let mut present = Vec::with_capacity(plan.probes.len());
-        for (i, (probe, (text, one, _))) in plan.probes.iter().zip(&described).enumerate() {
+        for (i, (probe, (text, one))) in plan.probes.iter().zip(&described).enumerate() {
             let read = match (plan.present.get(i).and_then(Option::as_ref), one) {
                 (Some(read), Some(Some(_))) => if *text == probe.sql { Some(read.sql.as_str()) } else { read.wider.as_deref() },
                 _ => None,
@@ -2448,7 +2448,7 @@ impl<'a> Engine<'a> {
             });
         }
         let mut outcomes: Vec<Option<jsonshape::Outcome>> = Vec::with_capacity(plan.probes.len());
-        for (((text, one, given), present), (unsure, written)) in described.into_iter().zip(present).zip(plan.unsure.iter().zip(&plan.written)) {
+        for (((text, one), present), (unsure, written)) in described.into_iter().zip(present).zip(plan.unsure.iter().zip(&plan.written)) {
             let Some(Some(mut d)) = one else {
                 outcomes.push(None);
                 continue;
@@ -2479,7 +2479,7 @@ impl<'a> Engine<'a> {
             }
             let read = |tested: bool| self.values(text, trust, columns, tested).map(|(values, _)| values).filter(|v| v.len() == d.columns.len()).unwrap_or_default();
             let mut values = read(false);
-            if given {
+            if values.iter().any(Option::is_some) {
                 values = values.into_iter().zip(read(true)).map(|(whole, left)| told(whole, left)).collect();
             }
             outcomes.push(Some(jsonshape::Outcome { columns: d.columns, outer_join, present, built, values }));
@@ -2490,9 +2490,8 @@ impl<'a> Engine<'a> {
         Some((plan, outcomes))
     }
 
-    /// Per probe of `plan`, the text that was described, its describe, and whether that is what holds in a
-    /// branch of a CASE.
-    fn drafts<'p>(&self, plan: &'p jsonshape::Plan, trust: &Trust) -> Vec<(&'p str, Lazy<Option<DescribedStatement>>, bool)> {
+    /// Per probe of `plan`, the text that was described and its describe.
+    fn drafts<'p>(&self, plan: &'p jsonshape::Plan, trust: &Trust) -> Vec<(&'p str, Lazy<Option<DescribedStatement>>)> {
         // Each statement the JSON is read through is a query of its own, allowed what one is: a
         // column's are never another's, nor those that settle the statement's other columns.
         let limits = self.limits.get();
@@ -2504,9 +2503,9 @@ impl<'a> Engine<'a> {
             fn forms(probe: &jsonshape::Probe, wide: bool) -> impl Iterator<Item = &str> {
                 Some(probe.sql.as_str()).filter(|_| !wide).into_iter().chain(probe.wider.as_deref())
             }
-            let mut one = ("", Some(None), false);
-            for (branch, sql) in forms(probe, around_first).map(|sql| (plain.is_some(), sql)).chain(plain.iter().flat_map(|plain| forms(plain, around_first)).map(|sql| (false, sql))) {
-                one = (sql, self.draft(sql, trust, held), branch);
+            let mut one = ("", Some(None));
+            for sql in forms(probe, around_first).chain(plain.iter().flat_map(|plain| forms(plain, around_first))) {
+                one = (sql, self.draft(sql, trust, held));
                 if !matches!(one.1, Some(None)) {
                     break;
                 }

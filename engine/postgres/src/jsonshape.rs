@@ -2745,9 +2745,10 @@ impl ResolveCtx<'_> {
                         .map(|(i, col)| {
                             // A field the item builds, a nested array of rows: what it builds, NULL only where that is.
                             let present = outcome.present.as_ref().and_then(|p| p.get(i)).is_none_or(|nullable| *nullable);
-                            if let Some(built) = outcome.built.get(i).and_then(Option::as_ref).filter(|b| !b.ty.is_json()) {
+                            if let Some(built) = outcome.built.get(i).and_then(Option::as_ref) {
                                 // NULL where the item builds it so, or where a join pads the item that holds it.
-                                return Field::new(col.name.clone(), built.ty.clone(), !built.non_null || (col.nullable && present));
+                                let ty = if self.document { content(built.ty.clone()) } else { built.ty.clone() };
+                                return Field::new(col.name.clone(), ty, !built.non_null || (col.nullable && present));
                             }
                             let ty = if col.type_oid == oid::UNKNOWN {
                                 unresolved.push(display_path(&join(path, &col.name)));

@@ -246,6 +246,8 @@ function scalar(t: EngineType, reads: Reads): unknown {
   const list = t.kind === "enum" ? t : t.kind === "literal" ? asList(t) : undefined, of = list?.type ?? t;
   const leaf = (type: string, more: Omit<Leaf, "ts"> = {}, values?: unknown[]) => ({ type, ...(values && { enum: values }), [LEAF]: { ts, ...more } satisfies Leaf });
   const listed = <T>(read: (text: string) => T) => list?.values.map((v) => read(v.value));
+  // A list no number holds is its column's alone, whose BigInts say each value.
+  const integers = () => (list?.values.every((v) => Number.isSafeInteger(Number(v.value))) ? listed(Number) : undefined);
   // A truth value MySQL and SQLite write as its number.
   const truth = () => leaf("integer", { reads: { column: "bool", of: "number" } }, listed((v) => Number(v === "true" || v === "1")));
   const nonFinite = (f: { readonly nan?: boolean; readonly infinity?: boolean }, more: Omit<Leaf, "ts">) => {
@@ -259,7 +261,7 @@ function scalar(t: EngineType, reads: Reads): unknown {
       if (kind === "bool") return truth();
       // An oid is its text.
       if (dialect === "postgres" && bareName(of) === "oid") return leaf("string", { reads: { column: kind } });
-      return kind === "int8" ? leaf("integer", { wide: true, reads: of.unsigned ? "unsigned" : "integer" }, listed(Number)) : leaf("integer", dialect === "sqlite" ? { reads: "integer" } : {}, listed(Number));
+      return kind === "int8" ? leaf("integer", { wide: true, reads: of.unsigned ? "unsigned" : "integer" }, integers()) : leaf("integer", dialect === "sqlite" ? { reads: "integer" } : {}, integers());
     case "float":
       return { anyOf: [leaf("number", { fraction: true }, listed(Number)), ...nonFinite(of, { reads: { column: "float" } })] };
     case "decimal":
@@ -285,11 +287,11 @@ function scalar(t: EngineType, reads: Reads): unknown {
     }
   }
   const at = textOf(of, kind, reads);
-  return leaf("string", { ...(at && { reads: at }), ...(WORDLESS.has(of.kind) && { wordless: true }) }, of.kind === "string" ? listed((v) => v) : undefined);
+  return leaf("string", { ...(at && { reads: at }), ...(!WORDS.has(of.kind) && { wordless: true }) }, of.kind === "string" ? listed((v) => v) : undefined);
 }
 
-/** The kinds no text of which spells NaN or an infinity as Postgres writes a decimal's. */
-const WORDLESS: ReadonlySet<string> = new Set(["uuid", "date", "time", "datetime", "instant", "zoned_datetime", "duration"]);
+/** The kinds whose text may be any word, NaN's or an infinity's as Postgres writes a decimal's among them. */
+const WORDS: ReadonlySet<string> = new Set(["string", "opaque", "xml"]);
 
 /** What makes the text a database writes inside a document for a value of `t`, of the kind `column`, that column's value: a Temporal codec by itself, or the column's own reader and its codecs. None where the text is the value. */
 function textOf(t: EngineType, column: string, { dialect, codecs }: Reads): JsonText | JsonColumn | undefined {
@@ -776,7 +778,7 @@ function tupleOf(t: Extract<EngineType, { kind: "tuple" }>, render: (t: EngineTy
   return `[${items.join(", ")}]`;
 }
 
-/** A type in parentheses where it is a union at its own top level, as an array's element or an optional tuple element must be. */
+/** A type in parentheses where it is a union or an intersection at its own top level, as an array's element or an optional tuple element must be. */
 function grouped(ts: string): string {
   let depth = 0;
   let quoted = false;
@@ -788,7 +790,7 @@ function grouped(ts: string): string {
     } else if (c === '"') quoted = true;
     else if ("{([<".includes(c)) depth++;
     else if ("})]>".includes(c)) depth--;
-    else if (c === "|" && depth === 0) return `(${ts})`;
+    else if ((c === "|" || c === "&") && depth === 0) return `(${ts})`;
   }
   return ts;
 }
