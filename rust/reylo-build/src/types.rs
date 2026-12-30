@@ -1103,7 +1103,17 @@ impl Types {
     /// The stand-in of an item named after where it stands, `kind` ending its fallback.
     fn name_at(&mut self, place: &Place, kind: &str) -> Ident {
         let base = names::type_name(&place.path);
-        self.name_or_singular(base.clone(), format!("{base}{kind}"), Some(place))
+        let fallback = self.untaken(format!("{base}{kind}"));
+        self.name_or_singular(base, fallback, Some(place))
+    }
+
+    /// An item's fallback, numbered where another's is the same, as two tables of one name in two schemas give.
+    fn untaken(&self, fallback: String) -> String {
+        let taken = |name: &String| self.named.iter().any(|n| n.fallback == *name);
+        if !taken(&fallback) {
+            return fallback;
+        }
+        (2..).map(|n| format!("{fallback}{n}")).find(|name| !taken(name)).expect("a number no item has")
     }
 
     fn name_or_singular(&mut self, base: String, fallback: String, place: Option<&Place>) -> Ident {
@@ -1235,7 +1245,7 @@ impl Types {
         // A subquery whole-row is labeled `"record"` (anonymous, OID 2249); named composites and
         // table rows carry their schema-qualified SQL name.
         let named_sql = t.label.as_deref().filter(|&n| n != "record");
-        let (base, mut fallback) = match named_sql {
+        let (base, fallback) = match named_sql {
             Some(sql_name) => {
                 let (schema, short) = qualified(sql_name);
                 let (schema, short) = (unquoted(schema), unquoted(short));
@@ -1248,13 +1258,7 @@ impl Types {
                 (base.clone(), format!("{base}Record"))
             }
         };
-        if self.named.iter().any(|n| n.fallback == fallback) {
-            let mut n = 2usize;
-            while self.named.iter().any(|item| item.fallback == format!("{fallback}{n}")) {
-                n += 1;
-            }
-            fallback = format!("{fallback}{n}");
-        }
+        let fallback = self.untaken(fallback);
         let ident = self.name_or_singular(base, fallback, named_sql.is_none().then_some(label));
         let field_count = s.fields.len();
         let fields_tokens: Vec<TokenStream2> = decl_fields
@@ -1403,7 +1407,8 @@ impl Types {
             return Err(syn::Error::new(
                 self.span,
                 format!(
-                    "{label}: sqlx cannot prepare a statement with a Postgres multirange column or parameter (sqlx rejects pg_type.typtype = 'm'): cast it to text (as `{label}::text`) or unnest it into a range array (as `array(select unnest({label}))`)"
+                    "{label}: sqlx cannot prepare a statement with a Postgres multirange column or parameter (sqlx rejects pg_type.typtype = 'm'): cast it to text (as `{0}::text`) or unnest it into a range array (as `array(select unnest({0}))`)",
+                    label.name
                 ),
             ));
         }

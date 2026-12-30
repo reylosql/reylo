@@ -891,13 +891,6 @@ mod mysql {
         }
     }
 
-    impl Text<MySql> for Vec<f32> {
-        type Value = Self;
-        fn read(text: &str) -> Option<Self> {
-            crate::mysql_types::decode_mysql_vector(&<Vec<u8> as Text<MySql>>::read(text)?).ok()
-        }
-    }
-
     #[cfg(feature = "rust_decimal")]
     impl Text<MySql> for crate::sqlx::types::Decimal {
         type Value = Self;
