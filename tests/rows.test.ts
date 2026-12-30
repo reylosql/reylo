@@ -169,6 +169,8 @@ test("a JSON member that takes no null refuses a value JSON.stringify writes as 
     let reads = 0;
     assert.throws(() => sent(rows(false, false), { toJSON: () => (++reads === 1 ? {} : null) }), /written as JSON's null/, `${dialect}, a toJSON() that changes`);
     assert.equal(reads, 2, dialect);
+    reads = 0;
+    assert.throws(() => sent(rows(true, false), { toJSON: () => (++reads === 1 ? {} : undefined) }), /"doc" is json, which holds a JSON value, and its toJSON\(\) gives none\.$/, `${dialect}, a toJSON() that gives nothing`);
   }
 });
 

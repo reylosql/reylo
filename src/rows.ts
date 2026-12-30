@@ -109,7 +109,7 @@ export function prepareRows(name: string, type: RowsType, value: unknown, dialec
  */
 function jsonMember(f: RowField, v: unknown, dialect: Dialect, fail: (message: string) => never): unknown {
   if (!rewritten(v) && (f.type.kind !== "json" || dialect === "postgres")) return v;
-  const text = writeJson(v, dialect, fail)!;
+  const text = writeJson(v, dialect, fail) ?? fail(`is ${f.written}, which holds a JSON value, and its toJSON() gives none.`);
   if (text === "null" && !f.nullable) fail(`is ${f.written} not null, and its value is written as JSON's null${f.optional ? "; leave the key out for the column's default" : ""}.`);
   return new Raw(text);
 }
