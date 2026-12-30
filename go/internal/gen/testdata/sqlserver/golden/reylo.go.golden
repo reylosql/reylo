@@ -1110,6 +1110,18 @@ func reyloHolds(n int, exactly bool, unit, v string) error {
 	return nil
 }
 
+// reyloInPage is text as it is sent, or an error for a character past ASCII that a varchar's code page, whose are page,
+// doesn't have: SQL Server writes a ? for it, or one that looks like it, and reports nothing.
+func reyloInPage(page string, held any) any {
+	text, _ := held.(string)
+	for _, c := range text {
+		if c >= utf8.RuneSelf && !strings.ContainsRune(page, c) {
+			return reyloUnwritten{fmt.Errorf("it has the character %c, which its type may not have in the database's code page: cast it as nvarchar", c)}
+		}
+	}
+	return held
+}
+
 // reyloJSON reads a value in a document as encoding/json does.
 func reyloJSON[T any](dst *T, b []byte) error {
 	if reyloIsNull(b) {
@@ -1406,6 +1418,9 @@ func reyloOrEmpty[S ~[]E, E any](s S) S {
 	}
 	return s
 }
+
+// reyloPagewindows1252 are the characters past ASCII of the code page windows-1252.
+const reyloPagewindows1252 = "€‚ƒ„…†‡ˆ‰Š‹ŒŽ‘’“”•–—˜™š›œžŸ\u00a0¡¢£¤¥¦§¨©ª«¬\u00ad®¯°±²³´µ¶·¸¹º»¼½¾¿ÀÁÂÃÄÅÆÇÈÉÊËÌÍÎÏÐÑÒÓÔÕÖ×ØÙÚÛÜÝÞßàáâãäåæçèéêëìíîïðñòóôõö÷øùúûüýþÿ"
 
 // reyloParseClock reads a time of day as its text: go-mssqldb gives it as a time.Time.
 func reyloParseClock(src any) (string, error) {

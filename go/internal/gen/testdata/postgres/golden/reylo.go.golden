@@ -1742,7 +1742,7 @@ func reyloObjectsOf[T any](of func(T) any) func([]T) any {
 	}
 }
 
-var reyloOctal = regexp.MustCompile("^[\\\\][0-3][0-7][0-7]$")
+var reyloOctal = regexp.MustCompile("^[\\\\][23][0-7][0-7]$")
 
 // reyloOneByte writes Postgres's "char" as write does, or is an error for more than the one byte it keeps, which text
 // as \200 is too.

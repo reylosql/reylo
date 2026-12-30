@@ -122,8 +122,9 @@ type Slot struct {
 	Lists []List `json:"-"`
 	// A SQL Server parameter's, whose own type a result takes: how many digits of a second a time has (line.Lengths).
 	Length *int `json:"-"`
-	// A parameter's of MySQL or SQL Server: whether its ::type is a cast that Reylo expands (line.Types).
-	Cast bool `json:"-"`
+	// A parameter's of MySQL or SQL Server: whether its ::type is a cast that Reylo expands, and that type (line.Types).
+	Cast    bool   `json:"-"`
+	Written string `json:"-"`
 }
 
 // List is a part of a statement, from its byte Start to End, that holds an entry for each member of a row.

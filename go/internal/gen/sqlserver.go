@@ -56,10 +56,31 @@ func (m *mapper) declare(s Slot, goType, field, bound string) (string, error) {
 		return fmt.Sprintf("%s(%q, %d, %s)", use("reyloKeptTime"), typ, digits, bound)
 	}
 	whole := func(declared string) string {
+		narrow := t.Kind == "string" && (t.Label == "char" || t.Label == "varchar")
+		if s.Cast && narrow && t.Encoding == "" && t.Size == nil {
+			// A code page of two bytes, as Japanese's, whose texts' length the format leaves out.
+			var n int64
+			if _, err := fmt.Sscanf(strings.TrimLeft(s.Written, "varch"), "(%d)", &n); err == nil {
+				sized := *t
+				sized.Size = &Size{Unit: "byte", Max: &n}
+				t = &sized
+			}
+		}
 		if !s.Cast || m.holds(t) == "" {
 			return declared
 		}
-		return fmt.Sprintf("%s(%q, %s, %s)", use("reyloCastHeld"), fmt.Sprintf("%s: parameter :%s", m.file.source, s.Name), m.heldWhole(t, goType, field), declared)
+		if isSlice(goType) && !s.Nullable && !s.Optional {
+			field = m.orEmpty(goType, field)
+		}
+		held := m.heldWhole(t, goType, field)
+		if narrow && t.Encoding != "UTF-8" {
+			page := `""`
+			if codePages[t.Encoding] != "" {
+				page = use(pageHelper(t.Encoding))
+			}
+			held = fmt.Sprintf("%s(%s, %s)", use("reyloInPage"), page, held)
+		}
+		return fmt.Sprintf("%s(%q, %s, %s)", use("reyloCastHeld"), fmt.Sprintf("%s: parameter :%s", m.file.source, s.Name), held, declared)
 	}
 	switch t.Label {
 	case "bit", "tinyint", "smallint", "int", "bigint", "real", "float", "uniqueidentifier":

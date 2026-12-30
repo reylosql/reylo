@@ -866,6 +866,9 @@ func (m *mapper) sqlMember(t *Type, goType, field string) string {
 		return use("reyloLabel")
 	case m.pkg.dialect == "mysql" && t.Kind == "string" && m.holds(t) != "":
 		return m.heldWhole(t, goType, field)
+	case m.pkg.dialect == "mysql" && t.Kind == "string" && mysqlTexts[t.Label] > 0:
+		m.pkg.uses["reyloTextHeld"] = true
+		return fmt.Sprintf("reyloTextHeld(%d, false, %q, %s)", mysqlTexts[t.Label], "bytes", m.asText(t, goType, field))
 	case m.pkg.dialect == "mysql" && t.Kind == "bytes" && m.holds(t) != "":
 		field = m.holds(t) + ", " + field
 		return use("reyloHexHeld")

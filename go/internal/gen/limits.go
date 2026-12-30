@@ -52,6 +52,10 @@ func (m *mapper) holds(t *Type) string {
 	return fmt.Sprintf("%d, %t, %q", n, t.Kind == "bytes" && t.Size.Exact != nil, unit)
 }
 
+// mysqlTexts are the bytes each of MySQL's text types holds, which a member's descriptor doesn't say. MySQL cuts spaces
+// past them, and has an error for any other character.
+var mysqlTexts = map[string]int{"tinytext": 255, "text": 65535, "mediumtext": 16777215}
+
 // oneByte says whether a type is Postgres's "char".
 func (m *mapper) oneByte(t *Type) bool {
 	return m.pkg.dialect == "postgres" && t.Kind == "string" && t.Label == "char"

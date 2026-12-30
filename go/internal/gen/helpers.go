@@ -2407,7 +2407,7 @@ func reyloHeldTo[T any](n int, exactly bool, unit string, write func(T) (*string
 	}
 }
 `},
-	"reyloOneByte": {imports: []string{"regexp"}, needs: []string{"reyloHolds"}, src: `var reyloOctal = regexp.MustCompile("^[\\\\][0-3][0-7][0-7]$")
+	"reyloOneByte": {imports: []string{"regexp"}, needs: []string{"reyloHolds"}, src: `var reyloOctal = regexp.MustCompile("^[\\\\][23][0-7][0-7]$")
 
 // reyloOneByte writes Postgres's "char" as write does, or is an error for more than the one byte it keeps, which text
 // as \200 is too.
@@ -2452,6 +2452,18 @@ func reyloHexHeld[T []byte | *[]byte](n int, exactly bool, unit string, v T) any
 		return held
 	}
 	return reyloHex(v)
+}
+`},
+	"reyloInPage": {imports: []string{"fmt", "strings", "unicode/utf8"}, needs: []string{"reyloUnwritten"}, src: `// reyloInPage is text as it is sent, or an error for a character past ASCII that a varchar's code page, whose are page,
+// doesn't have: SQL Server writes a ? for it, or one that looks like it, and reports nothing.
+func reyloInPage(page string, held any) any {
+	text, _ := held.(string)
+	for _, c := range text {
+		if c >= utf8.RuneSelf && !strings.ContainsRune(page, c) {
+			return reyloUnwritten{fmt.Errorf("it has the character %c, which its type may not have in the database's code page: cast it as nvarchar", c)}
+		}
+	}
+	return held
 }
 `},
 	"reyloCastHeld": {needs: []string{"reyloDeclared", "reyloNamed", "reyloUnwritten"}, src: `// reyloCastHeld is p, or an error that names the parameter where held is one: SQL Server's cast would cut the value.
