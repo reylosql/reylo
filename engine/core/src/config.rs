@@ -13,7 +13,7 @@
 //! and `rest` sections, which the importer does not read, are accepted as they are, and a top-level
 //! `$schema` (the JSON Schema an editor validates the file against) is ignored.
 
-pub use crate::codecs::{BytesCodec, Codecs, DateCodec, DateTimeCodec, DecimalCodec, DurationCodec, GeometryCodec, GoCodecs, InetCodec, InstantCodec, RustCodecs, RustDates, RustDecimal, RustInet, SetCodec, TimeCodec, VectorCodec, ZonedDateTimeCodec};
+pub use crate::codecs::*;
 use crate::substitute;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, HashMap};
@@ -441,7 +441,7 @@ fn error(text: &str, start: usize, message: &str) -> ConfigError {
     } else if message.contains("unknown field `drivers`,") {
         "unknown field `drivers`: a query runs on the adapter its app imports, such as reylo/adapters/pg, so a bundle holds that driver's code alone; delete it".to_string()
     } else {
-        message.to_string()
+        crate::codecs::only(message).unwrap_or(message).to_string()
     };
     ConfigError { message, start, end, unset: None }
 }
@@ -1045,13 +1045,17 @@ mod tests {
     }
 
     #[test]
-    fn a_kind_a_language_has_one_type_for_is_refused_by_name_and_left_empty_is_none() {
+    fn a_kind_a_language_has_one_type_for_is_refused_by_name() {
         for (language, kind, says) in [("js", "uuid", "a UUID is always a `string` in TypeScript"), ("go", "geometry", "a geometry has no Go type yet"), ("go", "zoned_datetime", "is always a `time.Time` in Go"), ("rust", "bytes", "binary data is always a `Vec<u8>` in Rust")] {
             let text = format!("{language}:\n  codecs:\n    {kind}: string\n");
             let e = parse(&text).unwrap_err();
             assert!(e.message.contains(says) && !e.message.contains("unknown field"), "{}", e.message);
-            assert_eq!(&text[e.start..e.end], "string");
-            assert_eq!(serde_json::to_value(parse(&format!("{language}:\n  codecs:\n    {kind}:\n")).unwrap()).unwrap(), serde_json::json!({}));
+            assert_eq!(&text[e.start..e.end], kind);
+        }
+        // Another key's suggestions are the kinds that take a type.
+        for (language, takes, not) in [("js", "zoned_datetime", "uuid"), ("go", "uuid", "bytes"), ("rust", "dates", "duration")] {
+            let e = parse(&format!("{language}:\n  codecs:\n    interval: x\n")).unwrap_err();
+            assert!(e.message.contains(&format!("`{takes}`")) && !e.message.contains(&format!("`{not}`")), "{}", e.message);
         }
     }
 

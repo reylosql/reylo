@@ -6,41 +6,49 @@
 
 use serde::{Deserialize, Serialize};
 
-/// The kinds of value, in the order every language lists them.
+/// The kinds of value.
 const KINDS: [&str; 13] = ["decimal", "uuid", "date", "time", "datetime", "instant", "zoned_datetime", "duration", "bytes", "set", "vector", "geometry", "inet"];
 
-/// Whether `listed` is every kind, in order.
-const fn every_kind(listed: &[&str]) -> bool {
-    if listed.len() != KINDS.len() {
-        return false;
-    }
+/// Whether each kind is in `chosen` or `only`, and nothing else is.
+const fn every_kind(chosen: &[&str], only: &[&str]) -> bool {
     let mut i = 0;
     while i < KINDS.len() {
-        let (a, b) = (listed[i].as_bytes(), KINDS[i].as_bytes());
-        if a.len() != b.len() {
+        if !holds(chosen, KINDS[i]) && !holds(only, KINDS[i]) {
             return false;
-        }
-        let mut at = 0;
-        while at < a.len() {
-            if a[at] != b[at] {
-                return false;
-            }
-            at += 1;
         }
         i += 1;
     }
-    true
+    chosen.len() + only.len() == KINDS.len()
 }
 
-/// A language's codecs. Each kind takes one of the types listed for it, the default first, or is
-/// `only` ever one, which its sentence says to a project that names it. `also` holds what the language
-/// has beside the kinds: a library that covers several.
+const fn holds(list: &[&str], name: &str) -> bool {
+    let mut i = 0;
+    while i < list.len() {
+        let (a, b) = (list[i].as_bytes(), name.as_bytes());
+        let mut at = 0;
+        while at < a.len() && at < b.len() && a[at] == b[at] {
+            at += 1;
+        }
+        if at == a.len() && at == b.len() {
+            return true;
+        }
+        i += 1;
+    }
+    false
+}
+
+/// A language's codecs. A kind takes one of the types listed for it, the default first. One under
+/// `only` has a single type, and its sentence is what a project that names it is told. `also` holds what
+/// the language has beside the kinds: a library that covers several.
 macro_rules! codecs {
     ($(#[$doc:meta])* $name:ident {
-        $($(#[$kind_doc:meta])* $kind:ident: $ty:ident $choice:tt,)*
-        $(; also { $($(#[$also_doc:meta])* $also:ident: $also_ty:ident $also_choice:tt,)* })?
-    }) => {
-        const _: () = assert!(every_kind(&[$(stringify!($kind)),*]), concat!(stringify!($name), " lists every kind of value, in order"));
+        $($(#[$kind_doc:meta])* $kind:ident: $ty:ident { $($variant:ident = $named:literal),* $(,)? },)*
+    } only {
+        $($only:ident: $says:literal,)*
+    } $(also {
+        $($(#[$also_doc:meta])* $also:ident: $also_ty:ident { $($also_variant:ident = $also_named:literal),* $(,)? },)*
+    })?) => {
+        const _: () = assert!(every_kind(&[$(stringify!($kind)),*], &[$(stringify!($only)),*]), concat!(stringify!($name), " answers for every kind of value, once"));
 
         $(#[$doc])*
         #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
@@ -50,21 +58,18 @@ macro_rules! codecs {
             $($($(#[$also_doc])* #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "crate::config::typed")] pub $also: Option<$also_ty>,)*)?
         }
 
-        $(codecs!(@type $ty $choice);)*
-        $($(codecs!(@type $also_ty $also_choice);)*)?
-    };
-    // A kind with one type: no value of this exists, and reading one says which it is.
-    (@type $ty:ident ($only:literal)) => {
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
-        pub enum $ty {}
-
-        impl<'de> Deserialize<'de> for $ty {
-            fn deserialize<D: serde::Deserializer<'de>>(_: D) -> Result<$ty, D::Error> {
-                Err(serde::de::Error::custom($only))
-            }
+        impl $name {
+            /// What a project that names a kind with one type here is told, by kind.
+            const ONLY: &'static [(&'static str, &'static str)] = &[$((stringify!($only), $says)),*];
         }
+
+        $(choice!($ty { $($variant = $named),* });)*
+        $($(choice!($also_ty { $($also_variant = $also_named),* });)*)?
     };
-    (@type $ty:ident { $($variant:ident = $named:literal),* $(,)? }) => {
+}
+
+macro_rules! choice {
+    ($ty:ident { $($variant:ident = $named:literal),* }) => {
         #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
         pub enum $ty {
             $(#[serde(rename = $named)] $variant,)*
@@ -81,6 +86,20 @@ macro_rules! codecs {
     };
 }
 
+/// What a project whose `<language>.codecs` names a kind with one type there is told, from the message
+/// the parse refuses the key with; none for any other key.
+pub(crate) fn only(message: &str) -> Option<&'static str> {
+    let (language, rest) = message.split_once(".codecs: unknown field `")?;
+    let kinds = match language {
+        "js" => Codecs::ONLY,
+        "go" => GoCodecs::ONLY,
+        "rust" => RustCodecs::ONLY,
+        _ => return None,
+    };
+    let kind = rest.split('`').next()?;
+    kinds.iter().find(|(name, _)| *name == kind).map(|(_, says)| *says)
+}
+
 codecs! {
     /// The TypeScript type `.run()` returns each kind of value as, and takes its parameters as. A type
     /// other than the default is exact, or refuses a value it can't hold. A 64-bit integer has no
@@ -90,7 +109,6 @@ codecs! {
         /// refuses a value a double can't hold; a decimal library, named by its package, is that
         /// library's value, from the app's own install.
         decimal: DecimalCodec { String = "string", Number = "number", DecimalJs = "decimal.js", BigNumberJs = "bignumber.js", BigJs = "big.js" },
-        uuid: UuidCodec ("a UUID is always a `string` in TypeScript, so it takes no codec"),
         /// SQLite has no date type, and enforces no declared type that names one, so no SQLite column
         /// takes this codec, nor `time`'s or `datetime`'s.
         date: DateCodec { String = "string", Temporal = "Temporal.PlainDate" },
@@ -118,6 +136,8 @@ codecs! {
         /// Postgres's `inet` and `cidr`, and ClickHouse's `IPv4` and `IPv6`. `ip-address` is that
         /// library's `Address4` or `Address6`, from the app's own install.
         inet: InetCodec { String = "string", IpAddress = "ip-address" },
+    } only {
+        uuid: "a UUID is always a `string` in TypeScript, so it takes no codec",
     }
 }
 
@@ -140,17 +160,18 @@ codecs! {
         time: GoTime { Pgtype = "github.com/jackc/pgx/v5/pgtype.Time", String = "string", Civil = "cloud.google.com/go/civil.Time" },
         datetime: GoDateTime { Time = "time.Time", Civil = "cloud.google.com/go/civil.DateTime", Pgtype = "github.com/jackc/pgx/v5/pgtype.Timestamp" },
         instant: GoInstant { Time = "time.Time", Pgtype = "github.com/jackc/pgx/v5/pgtype.Timestamptz" },
-        zoned_datetime: GoZonedDateTime ("a date and time with its offset is always a `time.Time` in Go, so it takes no codec"),
         /// Postgres's `interval`, and MySQL's `TIME`, which is a `time.Duration` already. An interval of
         /// months or days has no fixed length, so a `time.Duration` refuses it.
         duration: GoDuration { Pgtype = "github.com/jackc/pgx/v5/pgtype.Interval", Time = "time.Duration" },
-        bytes: GoBytes ("binary data is always a `[]byte` in Go, so it takes no codec"),
-        set: GoSet ("a SET is always a slice of its labels in Go, so it takes no codec"),
-        vector: GoVector ("a vector is always a `[]float32` in Go, so it takes no codec"),
-        geometry: GoGeometry ("a geometry has no Go type yet: cast it to text in the statement"),
         /// Postgres's `inet`. A `netip.Addr` refuses an address with a network's prefix length. A
         /// `cidr`, always a network, is a `netip.Prefix` either way.
         inet: GoInet { Prefix = "net/netip.Prefix", Addr = "net/netip.Addr" },
+    } only {
+        zoned_datetime: "a date and time with its offset is always a `time.Time` in Go, so it takes no codec",
+        bytes: "binary data is always a `[]byte` in Go, so it takes no codec",
+        set: "a SET is always a slice of its labels in Go, so it takes no codec",
+        vector: "a vector is always a `[]float32` in Go, so it takes no codec",
+        geometry: "a geometry has no Go type yet: cast it to text in the statement",
     }
 }
 
@@ -162,22 +183,22 @@ codecs! {
     /// workspace turns on a second crate, this says which one these queries use.
     RustCodecs {
         decimal: RustDecimal { RustDecimal = "rust_decimal", BigDecimal = "bigdecimal" },
-        uuid: RustUuid ("a UUID is always a `uuid::Uuid` in Rust, so it takes no codec"),
-        date: RustDate ("Rust takes one library for every date and time: name it as `dates`"),
-        time: RustTime ("Rust takes one library for every date and time: name it as `dates`"),
-        datetime: RustDateTime ("Rust takes one library for every date and time: name it as `dates`"),
-        instant: RustInstant ("Rust takes one library for every date and time: name it as `dates`"),
-        zoned_datetime: RustZonedDateTime ("Rust takes one library for every date and time: name it as `dates`"),
-        duration: RustDuration ("Rust takes one library for every date and time: name it as `dates`"),
-        bytes: RustBytes ("binary data is always a `Vec<u8>` in Rust, so it takes no codec"),
-        set: RustSet ("a SET is always a `String` in Rust, so it takes no codec"),
-        vector: RustVector ("a vector takes no codec in Rust: `reylo`'s `pgvector` feature picks its type"),
-        geometry: RustGeometry ("a geometry is always its bytes in Rust, a `Vec<u8>`, so it takes no codec"),
         /// Postgres's `inet` and `cidr`.
         inet: RustInet { IpNetwork = "ipnetwork", IpNet = "ipnet" },
-        ; also {
-            /// Dates, times and instants, and the arrays and ranges of them; and with jiff, durations.
-            dates: RustDates { Jiff = "jiff", Chrono = "chrono", Time = "time" },
-        }
+    } only {
+        uuid: "a UUID is always a `uuid::Uuid` in Rust, so it takes no codec",
+        date: "Rust takes one library for every date and time: name it as `dates`",
+        time: "Rust takes one library for every date and time: name it as `dates`",
+        datetime: "Rust takes one library for every date and time: name it as `dates`",
+        instant: "Rust takes one library for every date and time: name it as `dates`",
+        zoned_datetime: "Rust takes one library for every date and time: name it as `dates`",
+        duration: "Rust takes one library for every date and time: name it as `dates`",
+        bytes: "binary data is always a `Vec<u8>` in Rust, so it takes no codec",
+        set: "a SET is always a `String` in Rust, so it takes no codec",
+        vector: "a vector takes no codec in Rust: it is a `Vec<f32>`, or on Postgres pgvector's own type with `reylo`'s `pgvector` feature",
+        geometry: "a geometry is always its bytes in Rust, a `Vec<u8>`, so it takes no codec",
+    } also {
+        /// Dates, times and instants, and the arrays and ranges of them; and with jiff, durations.
+        dates: RustDates { Jiff = "jiff", Chrono = "chrono", Time = "time" },
     }
 }
