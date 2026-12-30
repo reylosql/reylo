@@ -5,6 +5,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -44,92 +45,116 @@ func TestPostgresTextInJSON(t *testing.T) {
 	}
 }
 
-// TestPostgresInstantText holds postgresInstantText to the pattern engine/core/src/schema.rs writes
-// for a timestamptz inside a document Postgres builds.
-func TestPostgresInstantText(t *testing.T) {
-	src, err := os.ReadFile(filepath.Join("..", "..", "..", "engine", "core", "src", "schema.rs"))
-	if err != nil {
-		t.Fatal(err)
-	}
-	rust := func(re string) string {
-		m := regexp.MustCompile(re).FindStringSubmatch(string(src))
-		if m == nil {
-			t.Fatalf("schema.rs has no match for %s", re)
+// TestInDocument gives a value in a document the type its column has, and reads it from the JSON its database
+// writes there.
+func TestInDocument(t *testing.T) {
+	one := int64(1)
+	slot := func(t *Type) *Slot { return &Slot{Type: t} }
+	null := func(t *Type) *Slot { return &Slot{Type: t, Nullable: true} }
+	integer := func(bits int, unsigned bool) *Type { return &Type{Kind: "integer", Bits: bits, Unsigned: unsigned} }
+	double, decimal, text := &Type{Kind: "float", MantissaBits: 52}, &Type{Kind: "decimal", Label: "numeric"}, &Type{Kind: "string"}
+	either := func(of ...*Type) *Type { return &Type{Kind: "union", Members: of} }
+	for _, c := range []struct {
+		dialect, codecs string
+		slot            *Slot
+		typ, read       string
+	}{
+		{"postgres", "", slot(integer(64, false)), "int64", "reyloJSON[int64]"},
+		{"postgres", "", null(&Type{Kind: "instant", Label: "timestamptz"}), "*time.Time", `reyloJSONOrNil(reyloInJSON(reyloSpaced(reyloAs[time.Time]("timestamptz"))))`},
+		{"postgres", "", slot(&Type{Kind: "bytes", Label: "bytea"}), "[]byte", "reyloInJSON(reyloReadBytea)"},
+		{"postgres", "", null(&Type{Kind: "bytes", Label: "bytea"}), "[]byte", "reyloJSONOrZero(reyloInJSON(reyloReadBytea))"},
+		{"postgres", "", slot(double), "float64", `reyloInJSON(reyloAs[float64]("float8"))`},
+		{"postgres", "", slot(decimal), "pgtype.Numeric", `reyloInJSON(reyloAs[pgtype.Numeric]("numeric"))`},
+		{"postgres", "", slot(&Type{Kind: "opaque", Label: "money"}), "pgtype.Numeric", `reyloInJSON(reyloReadMoney(reyloAs[pgtype.Numeric]("numeric")))`},
+		{"postgres", "", slot(&Type{Kind: "opaque", Label: "public.thing"}), "string", `reyloInJSON(reyloReadText("public.thing"))`},
+		{"postgres", "", slot(&Type{Kind: "geometry", Label: "public.geometry"}), "json.RawMessage", "reyloJSONRaw"},
+		{"postgres", "", slot(&Type{Kind: "map", Label: "public.hstore", Value: null(text)}), "pgtype.Hstore", "reyloJSON[pgtype.Hstore]"},
+		{"postgres", "", slot(&Type{Kind: "array", Element: null(&Type{Kind: "date", Label: "date"})}), "[]*time.Time", `reyloJSONList(reyloJSONOrNil(reyloInJSON(reyloAs[time.Time]("date"))))`},
+		{"postgres", "nested", slot(&Type{Kind: "array", Label: "_int4", Element: null(integer(32, false))}), "pgtype.Array[*int32]", "reyloJSONArray(reyloJSONOrNil(reyloJSON[int32]))"},
+		{"postgres", "nested", slot(&Type{Kind: "array", Element: slot(integer(32, false))}), "[]int32", "reyloJSONList(reyloJSON[int32])"},
+		{"postgres", "", slot(&Type{Kind: "array", Element: slot(&Type{Kind: "never"})}), "[]json.RawMessage", "reyloJSONList(reyloJSONRaw)"},
+		{"postgres", "", slot(&Type{Kind: "map", Value: slot(integer(16, false))}), "map[string]int16", "reyloJSONMap(reyloJSON[int16])"},
+		{"postgres", "", slot(&Type{Kind: "struct", Fields: []Slot{{Name: "id", Type: integer(64, false)}}}), "QC", "(*QC).reyloKeys"},
+		{"postgres", "", slot(&Type{Kind: "struct", Label: "public.point", Fields: []Slot{{Name: "x", Type: integer(32, false)}}}), "QC", "(*QC).reyloKeys"},
+		{"postgres", "", slot(&Type{Kind: "tuple"}), "json.RawMessage", "reyloJSONRaw"},
+		// Several types: what holds each of them, never one of them.
+		{"postgres", "", slot(either(text, &Type{Kind: "date"})), "string", "reyloJSON[string]"},
+		{"postgres", "", slot(either(integer(16, false), integer(64, false))), "int64", "reyloJSON[int64]"},
+		{"mysql", "", slot(either(integer(32, true), integer(16, false))), "int64", "reyloJSON[int64]"},
+		{"mysql", "", slot(either(integer(8, true), integer(16, true))), "uint16", "reyloJSON[uint16]"},
+		{"mysql", "", slot(either(integer(64, true), integer(64, false))), "string", "reyloJSONDigits"},
+		{"mysql", "", slot(either(integer(64, false), &Type{Kind: "decimal"})), "string", "reyloJSONDigits"},
+		{"mysql", "", slot(either(integer(64, false), double)), "json.Number", "reyloJSON[json.Number]"},
+		{"mysql", "", slot(either(integer(64, false), text)), "json.RawMessage", "reyloJSONRaw"},
+		{"sqlite", "", slot(either(&Type{Kind: "date"}, text)), "json.RawMessage", "reyloJSONRaw"},
+		{"mysql", "", slot(&Type{Kind: "boolean"}), "bool", "reyloJSONTruth"},
+		{"mysql", "", slot(&Type{Kind: "bytes", Label: "blob"}), "[]byte", "reyloOfBytes(reyloParseBytes)"},
+		{"mysql", "", slot(&Type{Kind: "array", Label: "bit", Element: slot(&Type{Kind: "boolean"})}), "uint64", "reyloOfBytes(reyloParseBits)"},
+		{"mysql", "", slot(&Type{Kind: "array", Label: "bit", Size: &Size{Exact: &one}, Element: slot(&Type{Kind: "boolean"})}), "bool", "reyloOfBytes(reyloParseBit)"},
+		{"mysql", "", slot(&Type{Kind: "duration", Label: "time"}), "time.Duration", "reyloOfText(reyloParseMySQLTime)"},
+		{"mysql", "", slot(&Type{Kind: "datetime", Label: "datetime"}), "time.Time", "reyloOfText(reyloParseTime)"},
+		{"sqlite", "", slot(double), "float64", "reyloJSONReal[float64]"},
+		{"sqlite", "", slot(&Type{Kind: "uuid", declared: true}), "uuid.UUID", "reyloJSON[uuid.UUID]"},
+		{"sqlserver", "", slot(&Type{Kind: "boolean", Label: "bit"}), "bool", "reyloJSON[bool]"},
+		{"sqlserver", "", slot(&Type{Kind: "bytes", Label: "varbinary"}), "[]byte", "reyloJSON[[]byte]"},
+		{"sqlserver", "", slot(&Type{Kind: "time", Label: "time"}), "string", "reyloOfText(reyloParseWrittenClock)"},
+		{"sqlserver", "", slot(&Type{Kind: "zoned_datetime", Label: "datetimeoffset"}), "time.Time", "reyloOfText(reyloParseTime)"},
+	} {
+		p := newPkg("db", sqlLib)
+		if p.dialect = c.dialect; c.dialect == "postgres" {
+			p = newPkg("db", pgx)
+			p.dialect, p.codecs.Nested = c.dialect, c.codecs == "nested"
 		}
-		return strings.NewReplacer(`\\`, `\`, "{{", "{", "}}", "}").Replace(m[1])
-	}
-	date, clock := rust(`const PG_DATE: &str = "([^"]+)";`), rust(`const PG_TIME: &str = "([^"]+)";`)
-	want := "^" + strings.NewReplacer("{PG_DATE}", date, "{PG_TIME}", clock).Replace(rust(`Kind::Instant\(i\) => Written\(own_form\(dialect, "timestamptz", &or_infinity\(&format!\("([^"]+)"\)`)) + "$"
-	if postgresInstantText != want {
-		t.Errorf("postgresInstantText is\n%s\nschema.rs writes\n%s", postgresInstantText, want)
+		m := &mapper{pkg: p, file: newFile("q.sql"), query: "Q"}
+		typ, err := m.slotType(*c.slot, place{name: "c", where: `column "c"`, built: true})
+		if err != nil {
+			t.Errorf("%s %+v: %v", c.dialect, *c.slot.Type, err)
+			continue
+		}
+		if read := m.fromJSON(*c.slot, typ); typ != c.typ || read != c.read {
+			t.Errorf("%s %+v is %s, read by\n%s\nnot %s, by\n%s", c.dialect, *c.slot.Type, typ, read, c.typ, c.read)
+		}
 	}
 }
 
-// TestInDocument types a value inside a JSON document as the JSON its database writes there, and
-// refuses on pgx a type pgx reads only once the program registers it.
-func TestInDocument(t *testing.T) {
+// TestColumnTypes gives a column the Go type of its kind, or an error that says what to write in its place.
+func TestColumnTypes(t *testing.T) {
 	element := func(e *Type) *Slot { return &Slot{Type: e} }
 	for _, c := range []struct {
 		target  target
 		dialect string
 		typ     *Type
-		inJSON  bool
 		want    string // a Go type, or the start of an error
 	}{
-		{pgx, "postgres", &Type{Kind: "float", MantissaBits: 52, NaN: true, Infinity: true}, true, "JSONFloat"},
-		{pgx, "postgres", &Type{Kind: "float", MantissaBits: 52, NaN: true, Infinity: true}, false, "float64"},
-		{sqlLib, "mysql", &Type{Kind: "float", MantissaBits: 52}, true, "float64"},
-		{sqlLib, "sqlite", &Type{Kind: "float", MantissaBits: 52, Infinity: true}, true, "JSONFloat"},
-		{pgx, "postgres", &Type{Kind: "decimal"}, true, "pgtype.Numeric"},
-		{sqlLib, "mysql", &Type{Kind: "decimal"}, true, "json.Number"},
-		{sqlLib, "mysql", &Type{Kind: "decimal"}, false, "string"},
-		{pgx, "postgres", &Type{Kind: "bytes"}, true, "JSONBytes"},
-		{sqlLib, "mysql", &Type{Kind: "bytes"}, true, "string"},
-		{pgx, "postgres", &Type{Kind: "duration"}, true, "string"},
-		{pgx, "postgres", &Type{Kind: "instant"}, true, "JSONTime"},
-		{pgx, "postgres", &Type{Kind: "datetime"}, true, "string"},
-		{pgx, "postgres", &Type{Kind: "instant"}, false, "time.Time"},
-		{sqlLib, "sqlite", &Type{Kind: "enum", Of: &Type{Kind: "integer", Bits: 64}, Values: []EnumValue{{Value: "1"}}}, false, "int64"},
-		{sqlLib, "mysql", &Type{Kind: "enum", Of: &Type{Kind: "boolean"}, Values: []EnumValue{{Value: "true"}}}, true, "bool"},
-		{sqlLib, "mysql", &Type{Kind: "array", Label: "bit", Element: element(&Type{Kind: "boolean"})}, true, "string"},
-		{sqlLib, "mysql", &Type{Kind: "array", Label: "bit", Element: element(&Type{Kind: "boolean"})}, false, "uint64"},
-		{sqlLib, "sqlserver", &Type{Kind: "opaque", Label: "geometry"}, false, "column \"c\" is geometry, a CLR type: select its bytes, as c.STAsBinary()"},
-		{sqlLib, "sqlserver", &Type{Kind: "opaque", Label: "geography"}, false, "column \"c\" is geography, a CLR type: select its bytes, as c.STAsBinary()"},
-		{pgx, "postgres", &Type{Kind: "array", Element: element(&Type{Kind: "enum", Of: &Type{Kind: "string"}, Values: []EnumValue{{Value: "a"}}})}, false, "[]QC"},
-		{pgx, "postgres", &Type{Kind: "array", Element: element(&Type{Kind: "json"})}, false, "[]json.RawMessage"},
-		{sqlLib, "mysql", &Type{Kind: "instant"}, true, "string"},
-		{pgx, "postgres", &Type{Kind: "date"}, true, "string"},
-		{pgx, "postgres", &Type{Kind: "struct", Label: "inet"}, true, "string"},
-		{pgx, "postgres", &Type{Kind: "struct", Label: "inet"}, false, "netip.Prefix"},
-		{pgx, "postgres", &Type{Kind: "integer", Bits: 32, Label: "oid"}, true, "string"},
-		{pgx, "postgres", &Type{Kind: "integer", Bits: 32, Label: "oid"}, false, "int32"},
-		{pgx, "postgres", &Type{Kind: "array", Label: "bit", Element: element(&Type{Kind: "boolean"})}, false, "column \"c\" is bit"},
-		{pgx, "postgres", &Type{Kind: "array", Label: "bit", Element: element(&Type{Kind: "boolean"})}, true, "string"},
-		{pgx, "postgres", &Type{Kind: "array", Element: element(&Type{Kind: "enum", Label: "public.role"})}, false, "[]Role"},
-		{pgx, "postgres", &Type{Kind: "struct", Label: "public.point", Fields: []Slot{{Name: "x", Type: &Type{Kind: "integer", Bits: 32}, Nullable: true}}}, false, "Point"},
-		{pgx, "postgres", &Type{Kind: "struct", Label: "public.point", Fields: []Slot{{Name: "x", Type: &Type{Kind: "integer", Bits: 32}}}}, true, "QC"},
-		{sqlLib, "mysql", &Type{Kind: "array", Label: "set", Distinct: true, Element: element(&Type{Kind: "enum"})}, true, "string"},
-		{pgx, "postgres", &Type{Kind: "array", Distinct: true, Element: element(&Type{Kind: "enum", Of: &Type{Kind: "string"}, Values: []EnumValue{{Value: "a"}}})}, true, "[]QC"},
-		{sqlLib, "sqlite", &Type{Kind: "boolean"}, true, "bool"},
-		{sqlLib, "sqlite", &Type{Kind: "boolean"}, false, "bool"},
-		{sqlLib, "sqlserver", &Type{Kind: "uuid"}, true, "uuid.UUID"},
-		{sqlLib, "mysql", &Type{Kind: "integer", Bits: 128}, false, "column \"c\" is integer, which has no Go type"},
-		{sqlLib, "mysql", &Type{Kind: "unknown"}, true, "json.RawMessage"},
-		{sqlLib, "mysql", &Type{Kind: "never"}, false, "column \"c\" is never, which holds no value and has no Go type"},
-		{sqlLib, "mysql", &Type{Kind: "never"}, true, "column \"c\" is never, which holds no value and has no Go type"},
-		{sqlLib, "sqlite", &Type{Kind: "never"}, true, "column \"c\" is never, which holds no value and has no Go type"},
-		{sqlLib, "mysql", &Type{Kind: "struct", Fields: []Slot{{Name: "spot", Type: &Type{Kind: "geometry", Label: "point"}}}}, false, "QC"},
-		{sqlLib, "mysql", &Type{Kind: "struct", Fields: []Slot{{Name: "role", Type: &Type{Kind: "string"}, Optional: true}}}, false, "column \"c\"'s member role? takes its column's default"},
+		{pgx, "postgres", &Type{Kind: "float", MantissaBits: 52, NaN: true, Infinity: true}, "float64"},
+		{sqlLib, "mysql", &Type{Kind: "decimal"}, "string"},
+		{pgx, "postgres", &Type{Kind: "instant"}, "time.Time"},
+		{sqlLib, "sqlite", &Type{Kind: "enum", Of: &Type{Kind: "integer", Bits: 64}, Values: []EnumValue{{Value: "1"}}}, "int64"},
+		{sqlLib, "mysql", &Type{Kind: "array", Label: "bit", Element: element(&Type{Kind: "boolean"})}, "uint64"},
+		{sqlLib, "sqlserver", &Type{Kind: "opaque", Label: "geometry"}, "column \"c\" is geometry, a CLR type: select its bytes, as c.STAsBinary()"},
+		{sqlLib, "sqlserver", &Type{Kind: "opaque", Label: "geography"}, "column \"c\" is geography, a CLR type: select its bytes, as c.STAsBinary()"},
+		{pgx, "postgres", &Type{Kind: "array", Element: element(&Type{Kind: "enum", Of: &Type{Kind: "string"}, Values: []EnumValue{{Value: "a"}}})}, "[]QC"},
+		{pgx, "postgres", &Type{Kind: "array", Element: element(&Type{Kind: "json"})}, "[]json.RawMessage"},
+		{pgx, "postgres", &Type{Kind: "struct", Label: "inet"}, "netip.Prefix"},
+		{pgx, "postgres", &Type{Kind: "integer", Bits: 32, Label: "oid"}, "int32"},
+		{pgx, "postgres", &Type{Kind: "array", Label: "bit", Element: element(&Type{Kind: "boolean"})}, "pgtype.Bits"},
+		{pgx, "postgres", &Type{Kind: "array", Element: element(&Type{Kind: "enum", Label: "public.role"})}, "[]Role"},
+		{pgx, "postgres", &Type{Kind: "struct", Label: "public.point", Fields: []Slot{{Name: "x", Type: &Type{Kind: "integer", Bits: 32}, Nullable: true}}}, "Point"},
+		{sqlLib, "sqlite", &Type{Kind: "boolean"}, "bool"},
+		{sqlLib, "mysql", &Type{Kind: "integer", Bits: 128}, "column \"c\" is integer, which has no Go type"},
+		{sqlLib, "mysql", &Type{Kind: "never"}, "column \"c\" is never, which holds no value and has no Go type"},
+		{sqlLib, "mysql", &Type{Kind: "struct", Fields: []Slot{{Name: "spot", Type: &Type{Kind: "geometry", Label: "point"}}}}, "QC"},
+		{sqlLib, "mysql", &Type{Kind: "struct", Fields: []Slot{{Name: "role", Type: &Type{Kind: "string"}, Optional: true}}}, "column \"c\"'s member role? takes its column's default"},
 	} {
 		p := newPkg("db", c.target)
 		p.dialect = c.dialect
 		m := &mapper{pkg: p, file: newFile("q.sql"), query: "Q"}
-		got, err := m.goType(c.typ, place{name: "c", where: `column "c"`, inJSON: c.inJSON, param: c.typ.Kind == "struct" && c.typ.Label == ""})
+		got, err := m.goType(c.typ, place{name: "c", where: `column "c"`, param: c.typ.Kind == "struct" && c.typ.Label == ""})
 		if err != nil {
 			got = err.Error()
 		}
 		if !strings.HasPrefix(got, c.want) {
-			t.Errorf("%s %s %+v (in JSON %v): got %q, want %q", c.target, c.dialect, *c.typ, c.inJSON, got, c.want)
+			t.Errorf("%s %s %+v: got %q, want %q", c.target, c.dialect, *c.typ, got, c.want)
 		}
 	}
 }
@@ -168,7 +193,9 @@ func TestRowParameterMembers(t *testing.T) {
 		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "date", Label: "date"}}, `time.Time {name: "x", value: reyloArg(r.X, reyloTextOf[time.Time]("date"))}`},
 		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "union", Label: "inet"}, Nullable: true}, `*netip.Prefix {name: "x", value: reyloArg(r.X, reyloTextOf[*netip.Prefix]("inet")), null: true}`},
 		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "array", Label: "_text", Element: &Slot{Type: &Type{Kind: "string", Label: "text"}, Nullable: true}}, Optional: true}, `*[]string {name: "x", value: reyloFill(r.X), absent: r.X == nil}`},
-		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "array", Label: "_box", Element: &Slot{Type: &Type{Kind: "struct", Label: "box"}, Nullable: true}}}, `[]string {name: "x", value: reyloOrEmpty(r.X)}`},
+		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "array", Label: "_box", Element: &Slot{Type: &Type{Kind: "struct", Label: "box"}, Nullable: true}}}, `[]pgtype.Box {name: "x", value: reyloNoNulls(slices.IndexFunc(r.X, func(v pgtype.Box) bool { return !v.Valid }), reyloArg(reyloOrEmpty(r.X), reyloWriteJoined(";", reyloTextOf[pgtype.Box]("box"))))}`},
+		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "map", Label: "public.hstore"}, Optional: true}, `*pgtype.Hstore {name: "x", value: reyloArg(reyloFillHstore(r.X), reyloOrNull(reyloWriteHstore)), absent: r.X == nil}`},
+		{"postgres", Codecs{Nested: true}, Slot{Type: &Type{Kind: "array", Label: "_int4", Element: &Slot{Type: &Type{Kind: "integer", Bits: 32, Label: "int4"}, Nullable: true}}}, `pgtype.Array[int32] {name: "x", value: reyloArg(r.X, reyloWriteArray(reyloTextOf[int32]("int4")))}`},
 		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "array", Label: "_date", Element: &Slot{Type: &Type{Kind: "date", Label: "date"}, Nullable: true}}, Optional: true}, `*[]time.Time {name: "x", value: reyloArg(reyloFill(r.X), reyloOrNull(reyloWriteList(reyloTextOf[time.Time]("date")))), absent: r.X == nil}`},
 		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "decimal", Label: "numeric"}, Optional: true}, `*pgtype.Numeric {name: "x", value: reyloArg(r.X, reyloTextOf[*pgtype.Numeric]("numeric")), absent: r.X == nil}`},
 		{"sqlite", Codecs{}, Slot{Type: &Type{Kind: "bytes"}, Optional: true}, `*[]byte {name: "x", value: reyloHex(reyloFill(r.X)), absent: r.X == nil}`},
@@ -177,7 +204,12 @@ func TestRowParameterMembers(t *testing.T) {
 		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "struct", Label: "public.geo", Fields: []Slot{{Name: "lat", Type: &Type{Kind: "float"}, Nullable: true}}}}, `Geo {name: "x", value: reyloObjectOf[Geo](r.X)}`},
 		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "multirange", Label: "datemultirange", Subtype: &Type{Kind: "date", Label: "date"}}}, `pgtype.Multirange[pgtype.Range[time.Time]] {name: "x", value: reyloArg(reyloOrEmpty(r.X), reyloWriteMultirange(reyloTextOf[time.Time]("date")))}`},
 		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "opaque", Label: "money"}, Nullable: true}, `*pgtype.Numeric {name: "x", value: reyloArg(r.X, reyloOrNull(reyloWriteMoney(reyloTextOf[pgtype.Numeric]("numeric")))), null: true}`},
-		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "array", Label: "_jsonb", Element: &Slot{Type: &Type{Kind: "json", Label: "jsonb"}}}}, `[]json.RawMessage {name: "x", value: reyloArg(reyloOrEmpty(r.X), reyloWriteList(reyloWriteJSON[json.RawMessage]))}`},
+		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "array", Label: "_jsonb", Element: &Slot{Type: &Type{Kind: "json", Label: "jsonb"}}}}, `[]json.RawMessage {name: "x", value: reyloNoNulls(slices.IndexFunc(r.X, func(v json.RawMessage) bool { return v == nil }), reyloArg(reyloOrEmpty(r.X), reyloWriteList(reyloWriteJSON[json.RawMessage])))}`},
+		// A null in a list whose elements can't be one, as a pgtype value that isn't Valid is.
+		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "array", Label: "_numeric", Element: &Slot{Type: &Type{Kind: "decimal", Label: "numeric"}}}}, `[]pgtype.Numeric {name: "x", value: reyloNoNulls(slices.IndexFunc(r.X, func(v pgtype.Numeric) bool { return !v.Valid }), reyloArg(reyloOrEmpty(r.X), reyloWriteList(reyloTextOf[pgtype.Numeric]("numeric"))))}`},
+		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "array", Label: "_bytea", Element: &Slot{Type: &Type{Kind: "bytes", Label: "bytea"}}}, Optional: true}, `*[][]byte {name: "x", value: reyloNoNulls(slices.IndexFunc(reyloListOf(r.X), func(v []byte) bool { return v == nil }), reyloArg(reyloFill(r.X), reyloOrNull(reyloWriteList(reyloTextOf[[]byte]("bytea"))))), absent: r.X == nil}`},
+		{"postgres", Codecs{Nested: true}, Slot{Type: &Type{Kind: "array", Label: "_numeric", Element: &Slot{Type: &Type{Kind: "decimal", Label: "numeric"}}}, Optional: true}, `*pgtype.Array[pgtype.Numeric] {name: "x", value: reyloNoNulls(slices.IndexFunc(reyloElementsIn(r.X), func(v pgtype.Numeric) bool { return !v.Valid }), reyloArg(r.X, reyloOrNull(reyloWriteArray(reyloTextOf[pgtype.Numeric]("numeric"))))), absent: r.X == nil}`},
+		{"postgres", Codecs{Nested: true}, Slot{Type: &Type{Kind: "array", Label: "public._geo", Element: &Slot{Type: &Type{Kind: "struct", Label: "public.geo", Fields: []Slot{{Name: "lat", Type: &Type{Kind: "float"}, Nullable: true}}}, Nullable: true}}}, `pgtype.Array[Geo] {name: "x", value: reyloObjectsIn(reyloObjectOf[Geo])(r.X)}`},
 		// A type with no Go type of its own goes as its text.
 		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "range", Label: "public.floatrange"}}, `string {name: "x", value: r.X}`},
 	} {
@@ -204,12 +236,6 @@ func TestRowParameterMembers(t *testing.T) {
 		if isSet(c.slot.Type) && !p.uses["reyloLabels"] != (labelChecks(p) == "") {
 			t.Errorf("the labels' check is\n%s", labelChecks(p))
 		}
-	}
-	p := newPkg("db", sqlLib)
-	p.dialect = "mysql"
-	m := &mapper{pkg: p, file: newFile("q.sql"), query: "Q"}
-	if got, err := m.goType(bit(8), place{name: "flags", where: `key "flags"`, inJSON: true}); err != nil || got != "string" {
-		t.Errorf("a BIT a document holds, the base64 text MySQL writes there, is %q %v", got, err)
 	}
 }
 
@@ -240,50 +266,32 @@ func TestListsOfOneName(t *testing.T) {
 	}
 }
 
-// TestSchemaType types each JSON value by the JSON Schema the engine writes for it: a document's
-// values as their database writes them, a text's values as an enum.
+// TestSchemaType types each JSON value by the JSON Schema a CHECK or a cast holds it to.
 func TestSchemaType(t *testing.T) {
 	for _, c := range []struct {
 		target target
 		schema string
 		want   string
 	}{
-		{pgx, `{"anyOf": [{"type": "number", "format": "double"}, {"enum": ["NaN", "Infinity", "-Infinity"]}]}`, "JSONFloat"},
-		{pgx, `{"anyOf": [{"type": "number", "format": "decimal"}, {"enum": ["NaN"]}]}`, "pgtype.Numeric"},
-		{sqlLib, `{"type": "number", "format": "decimal"}`, "json.Number"},
 		{sqlLib, `{"type": "number", "format": "double"}`, "float64"},
 		{sqlLib, `{"type": "number"}`, "float64"},
+		{sqlLib, `{"type": ["integer", "number"]}`, "float64"},
+		{sqlLib, `{"type": "integer", "format": "int64"}`, "JSONInt"},
+		{sqlLib, `{"type": "integer", "enum": [1, 2]}`, "JSONInt"},
 		{pgx, `{"anyOf": [{"type": "string"}, {"not": {}}]}`, "string"},
-		// SQLite's INTEGER, one a REAL may stand in, and a BIGINT column's.
-		{sqlLib, `{"type": "integer", "format": "sqlite-integer"}`, "int64"},
-		{sqlLib, `{"anyOf": [{"type": "integer", "format": "sqlite-integer"}, {"type": "number"}]}`, "json.Number"},
-		{sqlLib, `{"type": "number", "format": "int64"}`, "json.Number"},
-		{sqlLib, `{"type": "integer", "format": "uint64", "minimum": 0}`, "uint64"},
-		{sqlLib, `{"type": "integer", "minimum": -8388608, "maximum": 8388607}`, "int64"},
 		{sqlLib, `{"type": "integer", "minimum": -170141183460469231731687303715884105728, "maximum": 170141183460469231731687303715884105727}`, "json.Number"},
-		{pgx, `{"type": "string", "format": "bytea"}`, "JSONBytes"},
 		{sqlLib, `{"type": "string", "format": "uuid", "pattern": "^[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}$"}`, "uuid.UUID"},
-		{pgx, `{"type": "string", "format": "postgres-date", "pattern": "^([0-9]{4,}-[0-9]{2}-[0-9]{2}( BC)?|-?infinity)$"}`, "string"},
-		{pgx, `{"type": "string", "format": "postgres-timestamptz"}`, "JSONTime"},
-		{pgx, `{"type": "string", "format": "postgres-timestamp"}`, "string"},
 		{pgx, `{"type": "string", "format": "date-time"}`, "string"},
-		{"sqlserver", `{"type": "string", "format": "date-time"}`, "time.Time"},
-		// A typed text beside other text, as a timestamptz and a text enum in one array: plain text.
-		{pgx, `{"anyOf": [{"type": "string", "format": "postgres-timestamptz"}, {"enum": ["draft", "published"]}]}`, "string"},
 		{sqlLib, `{"anyOf": [{"type": "string", "format": "uuid"}, {"enum": ["none"]}]}`, "string"},
 		{sqlLib, `{"type": "string", "format": "date"}`, "string"},
 		{pgx, `{"anyOf": [{"type": "string"}, {"enum": ["auto", 1]}]}`, "json.RawMessage"},
 		{pgx, `{"type": "string", "enum": ["admin", "member"]}`, "QC"},
-		// A constant a statement writes into a document is read as its type.
-		{pgx, `{"type": "integer", "format": "int32", "enum": [1]}`, "int32"},
-		{pgx, `{"type": "number", "format": "double", "enum": [1]}`, "float64"},
-		{sqlLib, `{"type": "number", "enum": [1]}`, "float64"},
 		// One that is always null has no Go type of its own.
 		{pgx, `{"type": "null"}`, "json.RawMessage"},
 		{sqlLib, `{"type": "array", "items": {"type": "null"}}`, "[]json.RawMessage"},
 		{pgx, `{"type": "array", "items": {"type": ["string", "null"]}}`, "[]*string"},
 		{pgx, `{"type": "object", "additionalProperties": {"type": ["string", "null"]}}`, "map[string]*string"},
-		{pgx, `{"type": "object", "properties": {"id": {"type": "integer", "format": "int32"}}, "required": ["id"], "additionalProperties": false}`, "QC"},
+		{pgx, `{"type": "object", "properties": {"id": {"type": "integer"}}, "required": ["id"], "additionalProperties": false}`, "QC"},
 		{pgx, `{"$comment": "pg type ltree2"}`, "json.RawMessage"},
 		// What a CHECK's schema may admit: keys an object doesn't name, an integer of no stated range
 		// (1.0, or past 64 bits), and text beside a number that is no float's NaN.
@@ -358,11 +366,16 @@ func TestCodecTypes(t *testing.T) {
 		{&Type{Kind: "time", Label: "time"}, "pgtype.Time", "pgtype.Time", pgtypePath},
 		{&Type{Kind: "time", Label: "timetz", Offset: true}, "string", "string", ""},
 		{&Type{Kind: "opaque", Label: "money"}, "decimal.Decimal", "pgtype.Numeric", "github.com/shopspring/decimal"},
-		{&Type{Kind: "opaque", Label: "public.money"}, "", "", ""},
+		{&Type{Kind: "opaque", Label: "public.money"}, "string", "string", ""},
+		{&Type{Kind: "opaque", Label: "tsvector"}, "string", "string", ""},
+		{&Type{Kind: "xml", Label: "xml"}, "string", "string", ""},
+		{&Type{Kind: "struct", Label: "circle"}, "pgtype.Circle", "pgtype.Circle", pgtypePath},
+		{&Type{Kind: "map", Label: "public.hstore"}, "pgtype.Hstore", "pgtype.Hstore", pgtypePath},
+		{&Type{Kind: "unknown"}, "any", "any", ""},
 		{&Type{Kind: "range", Label: "numrange", Subtype: &Type{Kind: "decimal", Label: "numeric"}}, "pgtype.Range[decimal.Decimal]", "pgtype.Range[pgtype.Numeric]", pgtypePath},
 		{&Type{Kind: "multirange", Label: "datemultirange", Subtype: &Type{Kind: "date", Label: "date"}}, "pgtype.Multirange[pgtype.Range[time.Time]]", "pgtype.Multirange[pgtype.Range[time.Time]]", "time"},
-		{&Type{Kind: "range", Label: "public.floatrange", Subtype: &Type{Kind: "float", MantissaBits: 52}}, "", "", ""},
-		{&Type{Kind: "json", Schema: []byte(`{"type":"number","format":"decimal"}`)}, "decimal.Decimal", "pgtype.Numeric", "github.com/shopspring/decimal"},
+		{&Type{Kind: "range", Label: "public.floatrange", Subtype: &Type{Kind: "float", MantissaBits: 52}}, "pgtype.Range[float64]", "pgtype.Range[float64]", pgtypePath},
+		{&Type{Kind: "json_encoded", Value: &Slot{Type: &Type{Kind: "decimal", Label: "numeric"}}}, "decimal.Decimal", "pgtype.Numeric", "github.com/shopspring/decimal"},
 		{&Type{Kind: "json", Schema: []byte(`{"type":"string","format":"uuid"}`)}, "uuid.UUID", "uuid.UUID", "uuid"},
 	} {
 		for want, codecs := range map[string]Codecs{test.named: c, test.bare: {}} {
@@ -531,7 +544,7 @@ func TestUnqualified(t *testing.T) {
 // TestSelectsAll finds each statement that may return a table's columns in the table's order.
 func TestSelectsAll(t *testing.T) {
 	for sql, want := range map[string]bool{
-		"select * from users": true, "select u.*, 1 as one from users u": true, "SELECT DISTINCT *\nFROM users": true, "insert into users (id) values (1) returning *": true,
+		"select * from users": true, "select * # all\nfrom users": true, "select u.*, 1 as one from users u": true, "SELECT DISTINCT *\nFROM users": true, "insert into users (id) values (1) returning *": true,
 		"select /* all */ * from users": true, "select * -- all\nfrom users": true, "with u as (select * from users) select id from u": true, "table users": true, "/* all */ TABLE users": true, "with c as (select 1) table users": true, "select t.id from json_table(:doc, '$[*]' columns (id int path '$.id')) t": false, "delete from users output deleted.* where id = 1": true,
 		"select * except (id) from users": true, "select x.*;": true,
 		"select count(*) as total from users": false, "select price * quantity as total from items": false, "select 2 * :n as twice": false, "/* a comment */ select id from users": false, "select count( * ) from users": false,
@@ -550,7 +563,7 @@ func TestVectors(t *testing.T) {
 		target             target
 		dialect, read, arg string
 	}{
-		{pgx, "postgres", "reyloScanAs(&r.C, reyloReadVector)", "reyloArg(reyloOrEmpty(q.C), reyloWriteVector)"},
+		{pgx, "postgres", "reyloScanAs(&r.C, reyloReadVector)", `reyloNamed("q.sql: parameter :c", reyloArg(reyloOrEmpty(q.C), reyloWriteVector))`},
 		{sqlLib, "mysql", "reyloScanInto(&r.C, reyloParseMySQLVector)", "reyloVectorText(reyloOrEmpty(q.C))"},
 	} {
 		p := newPkg("db", c.target)
@@ -646,6 +659,42 @@ func TestGoFile(t *testing.T) {
 	for dir, want := range map[string]string{"type": "queriestype", "db": "db", "2024": "queries2024"} {
 		if got := packageName(dir); got != want {
 			t.Errorf("%s is the package %s, want %s", dir, got, want)
+		}
+	}
+}
+
+// TestSentText writes a statement's text into Go as it is, but for what follows a SQLite one, which mattn/go-sqlite3
+// would run as another.
+func TestSentText(t *testing.T) {
+	for _, sql := range []string{"select 1", "select '`'", "delete from t -- old\rwhere a", "select 'a\r\nb'", "select '\ufeff\x00'", "select '\xff'"} {
+		if got, err := strconv.Unquote(goString(sql)); err != nil || got != sql {
+			t.Errorf("%q is written %s", sql, goString(sql))
+		}
+	}
+	for sql, want := range map[string]string{
+		"select 1": "select 1", "select 1;": "select 1", "select 1 ; -- all\n": "select 1 ", "select 1;/* a */ ;-- b": "select 1", "select 1 -- a;\n": "select 1 -- a;\n", "select ';--'": "select ';--'",
+		"select 'it''s;' ; -- b": "select 'it''s;' ", "select [a;--] from t;": "select [a;--] from t", "select 1; select 2": "select 1; select 2", "select 1 /* ; */": "select 1 /* ; */", "select \"a;b\", `;`; --": "select \"a;b\", `;`",
+	} {
+		if got := untailed(sql); got != want {
+			t.Errorf("%q is sent as %q, not %q", sql, got, want)
+		}
+	}
+}
+
+// TestNamesWithLineBreaks keeps a name the database or the statement gives in the comment it stands in.
+func TestNamesWithLineBreaks(t *testing.T) {
+	line := "a\nfunc init() {}\r//"
+	outs, err := Generate(pgx, Codecs{}, "db", []string{"q.sql"}, []Descriptor{{File: "q.sql", SQL: "select 1", Dialect: Dialect{Name: "postgres"}, Result: &Table{Cardinality: "one", Columns: []Slot{
+		{Name: "a", Type: &Type{Kind: "enum", Label: "public." + line, Of: &Type{Kind: "string"}, Values: []EnumValue{{Value: "x"}}}},
+		{Name: "b", Type: &Type{Kind: "struct", Label: "public.b" + line, Fields: []Slot{{Name: "x", Type: &Type{Kind: "boolean"}, Nullable: true}}}},
+		{Name: "c", Comment: line, Type: &Type{Kind: "json", Schema: []byte(`{"type":"object","properties":{"k":{"type":"string"}}}`)}},
+	}}}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, src := range outs {
+		if strings.Contains(string(src), "\nfunc init()") {
+			t.Errorf("%s has a name's own code in it:\n%s", name, src)
 		}
 	}
 }

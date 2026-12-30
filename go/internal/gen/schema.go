@@ -4,6 +4,7 @@ import (
 	"bytes"
 	"encoding/json"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 )
@@ -69,14 +70,8 @@ func schemaMembers(raw json.RawMessage) (members []schemaMember, null bool) {
 		if len(kept) == 0 {
 			return members, null
 		}
-		// Numbers listed over their type, as a statement's constants are (1 over an int4), are read as
-		// any number of it: an integer's of its width, and a float's as a float, which a document may
-		// write 1.0.
-		if kind := n.str("type"); kind == "number" || kind == "integer" && n.str("format") != "" {
-			return append(members, schemaMember{kind: kind, keywords: n}), null
-		}
-		if kind := numberKind(kept); kind != "" && n["type"] == nil {
-			// A CHECK's numbers, listed with no type: any number, since a document may write 1.0 for 1.
+		if kind := numberKind(kept); kind != "" {
+			// Any number, since a document may write 1.0 for 1.
 			return append(members, schemaMember{kind: kind}), null
 		}
 		return append(members, schemaMember{values: kept}), null
@@ -129,9 +124,8 @@ func (n schemaNode) str(key string) string {
 	return s
 }
 
-// schemaType is the Go type encoding/json reads a JSON value into, from the JSON Schema raw that
-// describes it, as the engine writes it for a document a statement builds (each database's JSON
-// there) or a CHECK holds a column to: its kinds' Go types, a struct of an object's properties, an
+// schemaType is the Go type encoding/json reads a JSON value into, from the JSON Schema raw that a CHECK holds
+// its column to, or a cast its parameter: its kinds' Go types, a struct of an object's properties, an
 // enum of a text's values, and json.RawMessage for what no one Go type holds.
 func (m *mapper) schemaType(raw json.RawMessage, at place) (string, error) {
 	members, _ := schemaMembers(raw)
@@ -155,14 +149,6 @@ func (m *mapper) schemaType(raw json.RawMessage, at place) (string, error) {
 		}
 		return mm.values != nil
 	}
-	nonFinite := func(mm schemaMember) bool {
-		for _, v := range mm.values {
-			if v != "NaN" && v != "Infinity" && v != "-Infinity" {
-				return false
-			}
-		}
-		return mm.values != nil
-	}
 	// Text beside a string: the string, which is plain text.
 	plain := false
 	if has("string") {
@@ -176,26 +162,9 @@ func (m *mapper) schemaType(raw json.RawMessage, at place) (string, error) {
 		}
 		members = kept
 	}
-	for _, mm := range members {
-		if mm.kind == "number" && mm.keywords.str("format") == "decimal" {
-			return m.jsonDecimal(), nil
-		}
-	}
-	if len(members) == 2 {
-		number, other := members[0], members[1]
-		if number.kind != "number" {
-			number, other = other, number
-		}
-		switch {
-		case number.kind == "number" && other.kind == "integer":
-			// A number that may be an integer or a float, as SQLite writes an INTEGER column's: as written.
-			m.file.imports["encoding/json"] = true
-			return "json.Number", nil
-		case number.kind == "number" && nonFinite(other) && m.pkg.dialect != "sqlite":
-			// A float beside the text of its NaN and infinities, as Postgres writes one. SQLite writes none, so
-			// there it is a schema's own number or text.
-			return m.jsonFloat(), nil
-		}
+	if len(members) == 2 && has("number") && has("integer") {
+		// Each integer is a number.
+		members = slices.DeleteFunc(members, func(mm schemaMember) bool { return mm.kind == "integer" })
 	}
 	if len(members) != 1 {
 		return anyJSON()
@@ -223,46 +192,16 @@ func (m *mapper) schemaType(raw json.RawMessage, at place) (string, error) {
 		}
 		return t, nil
 	case "number":
-		switch mm.keywords.str("format") {
-		case "float":
-			return "float32", nil
-		case "double":
-			return "float64", nil
-		case "int64":
-			// A SQLite BIGINT column's value, an integer or the float it could not store as one: as written.
-			m.file.imports["encoding/json"] = true
-			return "json.Number", nil
-		}
 		if m.pkg.dialect == "sqlite" {
 			// Which writes an infinity as a number past float64's range.
-			return m.jsonFloat(), nil
+			m.pkg.uses["JSONFloat"] = true
+			return "JSONFloat", nil
 		}
 		// JSON has no NaN and no infinity, and encoding/json writes neither from a float64.
 		return "float64", nil
 	case "string":
-		if plain {
-			return "string", nil
-		}
-		switch mm.keywords.str("format") {
-		case "postgres-timestamptz":
-			// A timestamptz, whose text RFC 3339 doesn't hold all of (an offset with seconds, a BC
-			// date, a year past 9999).
-			m.pkg.uses["JSONTime"] = true
-			return "JSONTime", nil
-		case "date-time":
-			// An instant as RFC 3339 writes it, which time.Time's JSON reads: SQL Server's datetimeoffset.
-			// Text a CHECK's schema gives the format may have more digits than a time.Time keeps.
-			if m.pkg.dialect != "sqlserver" {
-				return "string", nil
-			}
-			m.file.imports["time"] = true
-			return "time.Time", nil
-		case "uuid":
+		if mm.keywords.str("format") == "uuid" && !plain {
 			return m.file.named(m.pkg.codec(&Type{Kind: "uuid"})), nil
-		case "bytea":
-			// Postgres writes a bytea as its text in bytea_output, and reads one back from it.
-			m.pkg.uses["JSONBytes"] = true
-			return "JSONBytes", nil
 		}
 		return "string", nil
 	case "array":
@@ -285,10 +224,6 @@ func (m *mapper) schemaType(raw json.RawMessage, at place) (string, error) {
 	}
 	return anyJSON()
 }
-
-// postgresInstantText is the pattern of a finite timestamptz's text inside a document Postgres builds,
-// engine/core/src/schema.rs's, which TestPostgresInstantText holds it to.
-const postgresInstantText = `^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?$`
 
 // valuesType is the Go type of one of an enum's values: an enum of its text, else the kind they
 // all are.
@@ -409,22 +344,10 @@ func orderedKeys(raw json.RawMessage) []string {
 	return keys
 }
 
-// schemaInteger is the Go integer of the values an integer's JSON Schema admits. The engine writes a
-// format or MEDIUMINT's bounds for an integer a database holds, which is written as one. A CHECK's schema
-// admits 1.0 too, so an integer it bounds to 64 bits, or doesn't bound, is a JSONInt, and one it bounds
-// past them a uint64 or a json.Number.
+// schemaInteger is the Go integer of the values an integer's JSON Schema admits, 1.0 among them: a JSONInt, or
+// where it bounds one past 64 bits a uint64 or a json.Number.
 func schemaInteger(n schemaNode) string {
-	switch f := n.str("format"); f {
-	case "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64":
-		return f
-	case "sqlite-integer":
-		// SQLite's own INTEGER, of up to 64 bits.
-		return "int64"
-	}
 	min, max := string(n["minimum"]), string(n["maximum"])
-	if (min == "-8388608" && max == "8388607") || (min == "0" && max == "16777215") {
-		return "int64"
-	}
 	// past says whether a bound admits an integer no int64 holds.
 	past := func(bound string) bool {
 		_, err := strconv.ParseInt(bound, 10, 64)
@@ -440,15 +363,4 @@ func schemaInteger(n schemaNode) string {
 		return "json.Number"
 	}
 	return "JSONInt"
-}
-
-// jsonFloat is the type of a float inside a document that may be more than a JSON number: Postgres writes a NaN
-// and an infinity there as text, and SQLite an infinity as a number past float64's range.
-func (m *mapper) jsonFloat() string {
-	if m.pkg.dialect == "sqlite" {
-		m.pkg.uses["sqliteFloat"] = true
-	} else {
-		m.pkg.uses["JSONFloat"] = true
-	}
-	return "JSONFloat"
 }

@@ -5,6 +5,7 @@ package db
 import (
 	"context"
 	"fmt"
+	"time"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -22,13 +23,24 @@ type DatesInJSONRow struct {
 
 // DatesInJSONDoc is the object in the column doc.
 type DatesInJSONDoc struct {
-	D   string   `json:"d"`
-	Ts  string   `json:"ts"`
-	Tz  JSONTime `json:"tz"`
-	Old JSONTime `json:"old"`
-	Bc  JSONTime `json:"bc"`
-	Far JSONTime `json:"far"`
+	D   time.Time `json:"d"`
+	Ts  time.Time `json:"ts"`
+	Tz  time.Time `json:"tz"`
+	Old time.Time `json:"old"`
+	Bc  time.Time `json:"bc"`
+	Far time.Time `json:"far"`
 }
+
+var datesInJSONDocKeys = []reyloJSONKey[DatesInJSONDoc]{
+	reyloKeyOf("d", func(v *DatesInJSONDoc) *time.Time { return &v.D }, reyloInJSON(reyloAs[time.Time]("date")), false),
+	reyloKeyOf("ts", func(v *DatesInJSONDoc) *time.Time { return &v.Ts }, reyloInJSON(reyloSpaced(reyloAs[time.Time]("timestamp"))), false),
+	reyloKeyOf("tz", func(v *DatesInJSONDoc) *time.Time { return &v.Tz }, reyloInJSON(reyloSpaced(reyloAs[time.Time]("timestamptz"))), false),
+	reyloKeyOf("old", func(v *DatesInJSONDoc) *time.Time { return &v.Old }, reyloInJSON(reyloSpaced(reyloAs[time.Time]("timestamptz"))), false),
+	reyloKeyOf("bc", func(v *DatesInJSONDoc) *time.Time { return &v.Bc }, reyloInJSON(reyloSpaced(reyloAs[time.Time]("timestamptz"))), false),
+	reyloKeyOf("far", func(v *DatesInJSONDoc) *time.Time { return &v.Far }, reyloInJSON(reyloSpaced(reyloAs[time.Time]("timestamptz"))), false),
+}
+
+func (v *DatesInJSONDoc) reyloKeys(b []byte) error { return reyloReadKeys(v, b, datesInJSONDocKeys) }
 
 // Run runs the statement and returns its one row.
 func (q DatesInJSONQuery) Run(ctx context.Context, db DBTX) (DatesInJSONRow, error) {
@@ -52,7 +64,7 @@ func (q DatesInJSONQuery) Queue(b *pgx.Batch) *Queued[DatesInJSONRow] {
 }
 
 func scanDatesInJSONRow(row pgx.CollectableRow) (r DatesInJSONRow, err error) {
-	if err = row.Scan(reyloScanInto(&r.Doc, reyloParseJSON[DatesInJSONDoc])); err != nil {
+	if err = row.Scan(reyloScanAs(&r.Doc, reyloReadDocument((*DatesInJSONDoc).reyloKeys))); err != nil {
 		err = fmt.Errorf("dates_in_json.sql: %w", err)
 	}
 	return

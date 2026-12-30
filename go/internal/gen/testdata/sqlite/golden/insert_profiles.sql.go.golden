@@ -43,9 +43,18 @@ type InsertProfilesProfile2 struct {
 	X   string `json:"-,"`
 }
 
+var insertProfilesProfile2Keys = []reyloJSONKey[InsertProfilesProfile2]{
+	reyloKeyOf("姓名", func(v *InsertProfilesProfile2) *string { return &v.X姓名 }, reyloJSON[string], false),
+	reyloKeyOf("-", func(v *InsertProfilesProfile2) *string { return &v.X }, reyloJSON[string], false),
+}
+
+func (v *InsertProfilesProfile2) reyloKeys(b []byte) error {
+	return reyloReadKeys(v, b, insertProfilesProfile2Keys)
+}
+
 // Run runs the statement and returns every row.
 func (q InsertProfilesQuery) Run(ctx context.Context, db DBTX) ([]InsertProfilesRow, error) {
-	rows, err := db.QueryContext(ctx, insertProfilesSQL, reyloRowsArg("insert_profiles.sql: parameter :profiles", reyloOrEmpty(q.Profiles), false))
+	rows, err := db.QueryContext(ctx, insertProfilesSQL, reyloNamed("insert_profiles.sql: parameter :profiles", reyloRowsArg(reyloOrEmpty(q.Profiles), false)))
 	if err != nil {
 		return nil, err
 	}
@@ -54,11 +63,11 @@ func (q InsertProfilesQuery) Run(ctx context.Context, db DBTX) ([]InsertProfiles
 
 // All runs the statement and yields its rows as they arrive.
 func (q InsertProfilesQuery) All(ctx context.Context, db DBTX) iter.Seq2[InsertProfilesRow, error] {
-	return reyloEach(ctx, db, insertProfilesSQL, []any{reyloRowsArg("insert_profiles.sql: parameter :profiles", reyloOrEmpty(q.Profiles), false)}, scanInsertProfilesRow)
+	return reyloEach(ctx, db, insertProfilesSQL, []any{reyloNamed("insert_profiles.sql: parameter :profiles", reyloRowsArg(reyloOrEmpty(q.Profiles), false))}, scanInsertProfilesRow)
 }
 
 func scanInsertProfilesRow(rows *sql.Rows) (r InsertProfilesRow, err error) {
-	if err = rows.Scan(reyloScanInto(&r.X姓名, reyloText), reyloScanInto(&r.X, reyloText), reyloScanInto(&r.Profile, reyloParseJSON[InsertProfilesProfile2])); err != nil {
+	if err = rows.Scan(reyloScanInto(&r.X姓名, reyloText), reyloScanInto(&r.X, reyloText), reyloScanDocument(&r.Profile, (*InsertProfilesProfile2).reyloKeys)); err != nil {
 		err = fmt.Errorf("insert_profiles.sql: %w", err)
 	}
 	return

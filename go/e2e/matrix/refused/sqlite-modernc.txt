@@ -1,0 +1,8 @@
+# What the generated Go refuses of sqlite's types: the codecs, the type, the value (* where no code is written for
+# the type) and the places, with the modes where only some refuse it. Every other value comes back exactly.
+defaults | blobs | * | json jsonlist
+defaults | byteuuids | x'6f9619ff8b86d011b42d00c04fc964ff' | json jsonlist row
+defaults | decimals | * | column compared json jsonlist nullable row rows
+library | blobs | * | json jsonlist
+library | byteuuids | x'6f9619ff8b86d011b42d00c04fc964ff' | json jsonlist row
+library | decimals | * | column compared json jsonlist nullable row rows

@@ -30,7 +30,7 @@ type PlacesNearRow struct {
 
 // Run runs the statement and returns every row.
 func (q PlacesNearQuery) Run(ctx context.Context, db DBTX) ([]PlacesNearRow, error) {
-	rows, err := db.Query(ctx, placesNearSQL, reyloArg(reyloOrEmpty(q.At), reyloWriteGeometry), q.Within)
+	rows, err := db.Query(ctx, placesNearSQL, reyloNamed("places_near.sql: parameter :at", reyloArg(reyloOrEmpty(q.At), reyloWriteGeometry)), q.Within)
 	if err != nil {
 		return nil, err
 	}
@@ -39,14 +39,14 @@ func (q PlacesNearQuery) Run(ctx context.Context, db DBTX) ([]PlacesNearRow, err
 
 // All runs the statement and yields its rows as they arrive.
 func (q PlacesNearQuery) All(ctx context.Context, db DBTX) iter.Seq2[PlacesNearRow, error] {
-	return reyloEach(ctx, db, placesNearSQL, []any{reyloArg(reyloOrEmpty(q.At), reyloWriteGeometry), q.Within}, scanPlacesNearRow)
+	return reyloEach(ctx, db, placesNearSQL, []any{reyloNamed("places_near.sql: parameter :at", reyloArg(reyloOrEmpty(q.At), reyloWriteGeometry)), q.Within}, scanPlacesNearRow)
 }
 
 // Queue adds the statement to a batch. Its result is there once the batch's results are closed. pgx reads
 // the parameters as it sends the batch, so change nothing they point to before then.
 func (q PlacesNearQuery) Queue(b *pgx.Batch) *Queued[[]PlacesNearRow] {
 	r := new(Queued[[]PlacesNearRow])
-	b.Queue(placesNearSQL, reyloArg(reyloOrEmpty(q.At), reyloWriteGeometry), q.Within).Query(func(rows pgx.Rows) error {
+	b.Queue(placesNearSQL, reyloNamed("places_near.sql: parameter :at", reyloArg(reyloOrEmpty(q.At), reyloWriteGeometry)), q.Within).Query(func(rows pgx.Rows) error {
 		r.value, r.err = pgx.CollectRows(rows, scanPlacesNearRow)
 		r.done = true
 		return r.err

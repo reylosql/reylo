@@ -32,7 +32,7 @@ func (r InsertSwitchesSwitch) reyloMembers() []reyloMember {
 
 // Run runs the statement and returns the number of rows it changed.
 func (q InsertSwitchesQuery) Run(ctx context.Context, db DBTX) (int64, error) {
-	res, err := db.ExecContext(ctx, insertSwitchesSQL, reyloRowsArg("insert_switches.sql: parameter :switches", reyloOrEmpty(q.Switches), false))
+	res, err := db.ExecContext(ctx, insertSwitchesSQL, reyloNamed("insert_switches.sql: parameter :switches", reyloRowsArg(reyloOrEmpty(q.Switches), false)))
 	if err != nil {
 		return 0, err
 	}

@@ -46,7 +46,7 @@ func newPkg(name string, t target) *pkg {
 	} else {
 		shared = append(shared, "ErrTooManyRows", "reyloExactlyOne", "reyloCollect", "reyloCloseRows")
 	}
-	shared = append(shared, "reyloParam", "reyloRefused", "reyloMaps", "reyloUnwritten", "reyloComposites", "reyloComposite", "reyloDatabase", "reyloType", "reyloAt", "reyloColumn", "reyloTypesSQL", "reyloReader", "reyloKey", "reyloAsk", "reyloBuilt", "reyloMember", "reyloObject", "reyloObjects", "reyloNewDocument", "reyloRowsArg", "reyloRowArg", "reyloInvalid", "reyloMoneyText", "reyloCents", "reyloClockForm")
+	shared = append(shared, "reyloParam", "reyloMaps", "reyloUnwritten", "reyloComposites", "reyloComposite", "reyloDatabase", "reyloType", "reyloAt", "reyloColumn", "reyloTypesSQL", "reyloReader", "reyloKey", "reyloAsk", "reyloBuilt", "reyloMember", "reyloObject", "reyloObjects", "reyloNewDocument", "reyloInvalid", "reyloMoneyText", "reyloCents", "reyloClockForm", "reyloJSONKey", "reyloKeyOf", "reyloIsNull", "reyloSpace", "reyloSkip", "errReyloNull")
 	for h := range helpers {
 		shared = append(shared, h)
 	}
@@ -152,10 +152,11 @@ type list struct {
 // place is where a type stands: its name, how an error names it, and whether it is a parameter's
 // or a value inside a JSON document, which encoding/json reads rather than the driver.
 type place struct {
-	name   string
-	where  string
-	param  bool
-	inJSON bool
+	name  string
+	where string
+	param bool
+	// built is whether it is a value in a document the statement builds, which has the type its column has.
+	built bool
 	// written is whether the value is a JSON parameter's, or an element of its list, which the
 	// program alone writes.
 	written bool
@@ -164,7 +165,7 @@ type place struct {
 }
 
 func (p place) inside(name, where string) place {
-	return place{name: name, where: where, param: p.param, inJSON: p.inJSON, member: p.member}
+	return place{name: name, where: where, param: p.param, built: p.built, member: p.member}
 }
 
 // element is where one of the values of the list or the map at p stands; each says which, in an error.
@@ -186,26 +187,36 @@ func (m *mapper) slotType(s Slot, at place) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	nullable := s.Nullable || s.Optional || s.Type != nil && s.Type.Kind == "json" && admitsNull(s.Type.Schema)
+	nullable := s.Nullable || s.Optional || s.Type != nil && (s.Type.Kind == "json" && admitsNull(s.Type.Schema) || s.Type.Kind == "json_encoded" && s.Type.Value.Nullable)
 	if nullable && !isSlice(t) && t != "json.RawMessage" && t != "any" {
 		return "*" + t, nil
 	}
 	return t, nil
 }
 
-// isSlice says whether a Go type is a slice, whose nil is the null.
+// isSlice says whether a Go type is a slice, or pgx's map of an hstore, whose nil is the null.
 func isSlice(goType string) bool {
-	return strings.HasPrefix(goType, "[]") || strings.HasPrefix(goType, "pgtype.Multirange[")
+	return strings.HasPrefix(goType, "[]") || strings.HasPrefix(goType, "pgtype.Multirange[") || goType == hstore
 }
 
 func (m *mapper) goType(t *Type, at place) (string, error) {
 	if t == nil {
 		return "", fmt.Errorf("%s has no type", at.where)
 	}
+	if t.Kind == "json_encoded" {
+		inner := at.inside(at.name, at.where)
+		inner.built = true
+		return m.goType(t.Value.Type, inner)
+	}
+	if at.built {
+		if g, err := m.docType(t, at); g != "" || err != nil {
+			return g, err
+		}
+	}
 	if t.Kind == "never" {
 		return "", fmt.Errorf("%s is never, which holds no value and has no Go type", at.where)
 	}
-	if t.Kind == "array" && t.Label == "bit" && !at.inJSON && m.pkg.dialect == "mysql" {
+	if t.Kind == "array" && t.Label == "bit" && m.pkg.dialect == "mysql" {
 		// The integer its bits make, a BIT(1) as a truth value. What the statement computes may have more bits
 		// than MySQL says, and no size.
 		if t.Size != nil && t.Size.Exact != nil && *t.Size.Exact == 1 {
@@ -218,24 +229,21 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 			return g, err
 		}
 	}
-	if at.inJSON {
-		if g, ok := m.inDocument(t); ok {
-			return g, nil
-		}
-	} else if m.pkg.target == pgx && postgresText(t) && t.Kind != "integer" && t.Kind != "geometry" && t.Label != "inet" && t.Label != "cidr" && !isVector(t) && !m.pkg.money(t) {
-		// pgx has no codec for most of these, or one that fills its own types alone.
-		if at.member {
-			return "string", nil
-		}
-		return "", fmt.Errorf("%s is %s: %s", at.where, t.Label, m.pkg.asText())
+	if one := either(t); at.param && !at.member && m.pkg.target == pgx && one != "" {
+		return "", fmt.Errorf("%s is %s, a domain that may be over a %s: cast it to the one it is", at.where, t.Label, one)
+	} else if g := m.pkg.builtIn(t); g != "" {
+		return m.file.named(g), nil
 	}
 	if c := m.pkg.codec(t); c != "" {
 		return m.file.named(c), nil
 	}
-	if !at.inJSON && isVector(t) && (m.pkg.target == pgx || m.pkg.dialect == "mysql") {
+	if isVector(t) && (m.pkg.target == pgx || m.pkg.dialect == "mysql") {
 		return "[]float32", nil
 	}
-	if !at.inJSON && m.pkg.target == pgx && isComposite(t) {
+	if t.Kind == "number" {
+		return m.file.named("encoding/json.Number"), nil
+	}
+	if m.pkg.target == pgx && isComposite(t) {
 		return m.compositeType(t, at)
 	}
 	switch t.Kind {
@@ -272,7 +280,7 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 	case "string":
 		return "string", nil
 	case "bytes":
-		if t.Label == "macaddr" || t.Label == "macaddr8" {
+		if m.pkg.target == pgx && t.hardware() != "" {
 			return m.file.named("net.HardwareAddr"), nil
 		}
 		return "[]byte", nil
@@ -287,11 +295,11 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		if t.Element == nil {
 			return "", fmt.Errorf("%s is an array with no element type", at.where)
 		}
-		if m.pkg.target == sqlLib && !at.inJSON && !isSet(t) && !(at.param && structured(t)) {
+		if m.pkg.target == sqlLib && !isSet(t) && !(at.param && structured(t)) {
 			// database/sql reads no array but MySQL's SET, whose members it splits.
 			break
 		}
-		if m.wired(t) && !at.inJSON && nested(t) {
+		if m.wired(t) && nested(t) {
 			return "", fmt.Errorf("%s is an array of arrays, which has no Go type here: read it as JSON, with to_jsonb(...) in the statement", at.where)
 		}
 		el := *t.Element
@@ -303,10 +311,16 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		if m.pkg.deep(t) {
+			m.file.imports[pgtypePath] = true
+			return "pgtype.Array[" + inner + "]", nil
+		}
 		return "[]" + inner, nil
 	case "range", "multirange":
-		// pgx knows Postgres's own alone.
-		if m.pkg.target != pgx || t.Subtype == nil || strings.Contains(t.Label, ".") {
+		if c := compositeIn(t.Subtype); m.pkg.target == pgx && c != nil {
+			return "", fmt.Errorf("%s is a range of the composite %s, whose fields another database may order otherwise: cast it to text in the statement", at.where, c.Label)
+		}
+		if m.pkg.target != pgx || t.Subtype == nil {
 			break
 		}
 		bound, err := m.goType(t.Subtype, at.inside(at.name, "each bound of "+at.where))
@@ -330,16 +344,10 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		}
 		// A parameter has the type a column of its schema does, so that a value read goes back in.
 		inner := at
-		inner.inJSON, inner.written, inner.param, inner.member = true, at.written || at.param, false, false
+		inner.written, inner.param, inner.built, inner.member = at.written || at.param, false, false, false
 		return m.schemaType(t.Schema, inner)
 	case "unknown":
-		if at.param {
-			break
-		}
-		if at.inJSON {
-			m.file.imports["encoding/json"] = true
-			return "json.RawMessage", nil
-		}
+		// A parameter nothing types is one only where the project file says allow_untyped_params.
 		// A value whose type the analysis can't infer: whatever the driver gives.
 		return "any", nil
 	}
@@ -387,129 +395,6 @@ func (m *mapper) memberType(t *Type, at place) (string, error) {
 	return "", nil
 }
 
-// docForm is the JSON a database reads a row parameter's field from, which a statement reads its
-// values out of: "string", "number", "boolean", "any" for a value of any shape, or "" for a
-// structure whose parts answer for themselves (an array, a row, an enum, a document). A document a
-// statement returns is typed by the JSON Schema the engine writes for it (schemaType).
-func docForm(dialect string, t *Type) string {
-	if isSet(t) {
-		// MySQL writes a SET as its members joined by commas.
-		return "string"
-	}
-	switch dialect {
-	case "sqlite":
-		// A value as its storage class: a number, text, or a NUMERIC's either. A BOOLEAN holds 0 and 1.
-		switch t.Kind {
-		case "integer", "float", "decimal":
-			return "number"
-		case "boolean":
-			return "boolean"
-		case "string":
-			return "string"
-		case "enum", "array", "tuple", "struct", "json", "table", "intersection", "tagged_union", "null", "unknown":
-			return ""
-		}
-		return "any"
-	case "postgres":
-		switch t.Kind {
-		case "array", "struct", "union":
-			if postgresText(t) {
-				return "string"
-			}
-			if t.Kind == "union" {
-				return "any"
-			}
-			return ""
-		case "integer":
-			if postgresText(t) {
-				return "string"
-			}
-			return "number"
-		case "bytes", "duration", "range", "multirange", "xml":
-			return "string"
-		case "opaque", "map", "geometry", "zoned_datetime":
-			if postgresText(t) {
-				return "string"
-			}
-			return "any"
-		}
-	case "mysql":
-		if t.Kind == "bytes" || t.Kind == "array" && t.Label == "bit" {
-			// Its base64.
-			return "string"
-		}
-	}
-	switch t.Kind {
-	case "boolean":
-		return "boolean"
-	case "integer", "float", "decimal":
-		return "number"
-	case "string", "uuid", "bytes", "date", "instant", "datetime", "zoned_datetime", "time", "duration", "range", "multirange", "xml":
-		return "string"
-	case "array", "struct", "enum", "json":
-		return ""
-	}
-	return "any"
-}
-
-// inDocument is the Go type encoding/json reads a value inside a document into, from the JSON its
-// database writes there, or false for a structure goType answers for.
-func (m *mapper) inDocument(t *Type) (string, bool) {
-	postgres := m.pkg.dialect == "postgres"
-	switch docForm(m.pkg.dialect, t) {
-	case "string":
-		switch {
-		case t.Kind == "uuid":
-			// A UUID's text, which each package's UUID reads.
-			return m.file.named(m.pkg.codec(t)), true
-		case t.Kind == "bytes" && postgres && t.Label != "macaddr" && t.Label != "macaddr8":
-			// Postgres writes a bytea as \x and its hex, and reads one back from that text.
-			m.pkg.uses["JSONBytes"] = true
-			return "JSONBytes", true
-		case t.Kind == "instant" && postgres:
-			// A timestamptz, as the text Postgres reads and writes.
-			m.pkg.uses["JSONTime"] = true
-			return "JSONTime", true
-		}
-		return "string", true
-	case "number":
-		switch {
-		case t.Kind == "float" && (t.NaN || t.Infinity):
-			// Postgres writes NaN and the infinities as text, and SQLite an infinity as a number past float64.
-			return m.jsonFloat(), true
-		case t.Kind == "decimal":
-			return m.jsonDecimal(), true
-		}
-		return "", false
-	case "boolean":
-		return "bool", true
-	case "any":
-		m.file.imports["encoding/json"] = true
-		return "json.RawMessage", true
-	}
-	switch t.Kind {
-	case "array", "struct", "enum", "json", "unknown":
-		return "", false
-	}
-	// A union, a tuple and the like, which Go has no type for: any JSON.
-	m.file.imports["encoding/json"] = true
-	return "json.RawMessage", true
-}
-
-// jsonDecimal is the Go type of a decimal inside a document, a JSON number there: the project's own
-// where it reads one, as pgx's does Postgres's "NaN" and infinities too, else the number as written.
-func (m *mapper) jsonDecimal() string {
-	if c := m.pkg.codec(&Type{Kind: "decimal"}); c != "string" {
-		return m.file.named(c)
-	}
-	if m.pkg.target == pgx {
-		// Postgres writes NaN and the infinities there as text.
-		m.pkg.uses["JSONDecimal"] = true
-		return "JSONDecimal"
-	}
-	return m.file.named("encoding/json.Number")
-}
-
 // valueKind is the type a value of t has: an enum's own kind where its values are a number, a
 // date or the like, which every reader and writer then treats as that kind.
 func valueKind(t *Type) *Type {
@@ -529,6 +414,55 @@ func structured(t *Type) bool {
 // isSet says whether t is MySQL's SET, which its label names: a distinct array of its members.
 func isSet(t *Type) bool {
 	return t.Kind == "array" && t.Label == "set"
+}
+
+// hstore is pgx's type of one, a map whose values may be null.
+const hstore = "pgtype.Hstore"
+
+// pgxTypes are pgx's own types for those of Postgres's it holds that Go has none for.
+var pgxTypes = map[string]string{
+	"point": "Point", "line": "Line", "lseg": "Lseg", "box": "Box", "path": "Path", "polygon": "Polygon", "circle": "Circle", "bit": "Bits", "varbit": "Bits",
+}
+
+// pgxType is the name pgx knows a type of pgxTypes by, or a domain over a bit string, or "".
+func pgxType(t *Type) string {
+	switch {
+	case pgxTypes[t.Label] != "":
+		return t.Label
+	case listDomain(t) && t.Element.Type.Kind == "boolean":
+		return "varbit"
+	}
+	return ""
+}
+
+// builtIn is the Go type of a type of Postgres's, or of an extension's, that has none by its kind: pgx's, or
+// its text, as the other languages have it.
+func (p *pkg) builtIn(t *Type) string {
+	switch {
+	case p.target != pgx:
+		return ""
+	case pgxType(t) != "":
+		return pgtypePath + "." + pgxTypes[pgxType(t)]
+	case t.Kind == "map" && strings.HasSuffix(t.Label, "hstore"):
+		return pgtypePath + ".Hstore"
+	case t.Kind == "integer" || t.Kind == "geometry" || t.Label == "void" || t.network() != "" || isVector(t) || p.money(t):
+		return ""
+	case postgresText(t) || t.Kind == "opaque" || t.Kind == "xml" || t.Kind == "string" && t.Label == "char":
+		// pgx reads a "char" of no value as a zero byte.
+		return "string"
+	}
+	return ""
+}
+
+// deep says whether t is a Postgres array read whatever its dimensions, as allow_nested_arrays has every one
+// but a row parameter's rows.
+func (p *pkg) deep(t *Type) bool {
+	return p.codecs.Nested && p.target == pgx && t.Kind == "array" && !structured(t) && !isVector(t) && !postgresText(t) && pgxType(t) == "" && joiner(t) == ""
+}
+
+// oneLine is a name as a line comment holds it, whatever line breaks it has.
+func oneLine(name string) string {
+	return strings.NewReplacer("\n", " ", "\r", " ").Replace(name)
 }
 
 // postgresText says whether Postgres writes a value of t inside a JSON document as its text, where
@@ -601,7 +535,7 @@ func (m *mapper) structType(fields []Slot, others *Slot, at place) (string, erro
 	imports := m.file.imports
 	m.file.imports = map[string]bool{}
 	defer func() { m.file.imports = imports }()
-	var b, shape, members strings.Builder
+	var b, shape, members, keys strings.Builder
 	fmt.Fprintf(&b, "// %s is %s.\ntype %s struct {\n", goName, describe(at.where), goName)
 	seen := map[string]string{}
 	for _, f := range fields {
@@ -652,8 +586,11 @@ func (m *mapper) structType(fields []Slot, others *Slot, at place) (string, erro
 		}
 		fmt.Fprintf(&b, "\t%s %s %s\n", field, ft, tag)
 		fmt.Fprintf(&shape, "%s %s %s\n", field, m.pkg.canonical(ft), tag)
+		if at.built {
+			fmt.Fprintf(&keys, "\treyloKeyOf(%q, func(v *%s) *%s { return &v.%s }, %s, %t),\n", f.Name, goName, ft, field, m.keyReader(f, ft), f.Optional)
+		}
 		if at.member {
-			fmt.Fprintf(&members, "\t\t%s,\n", m.member(f, ft, "r."+field))
+			fmt.Fprintf(&members, "\t\t%s,\n", m.member(f, ft, "r."+field, false))
 		}
 	}
 	if others != nil {
@@ -681,6 +618,15 @@ func (m *mapper) structType(fields []Slot, others *Slot, at place) (string, erro
 		fmt.Fprintf(&b, "\nfunc (r %s) reyloMembers() []reyloMember {\n\treturn []reyloMember{\n%s\t}\n}\n", goName, &members)
 		shape.WriteString(m.pkg.canonical(members.String()))
 		m.pkg.uses["reyloDocument"] = true
+	}
+	if at.built {
+		name := unexported(goName) + "Keys"
+		if err := m.pkg.declare(name, m.file.source); err != nil {
+			return "", err
+		}
+		b.WriteString(keysOf(goName, name, keys.String()))
+		shape.WriteString(strings.ReplaceAll(m.pkg.canonical(keys.String()), goName, ""))
+		m.pkg.uses["reyloReadKeys"] = true
 	}
 	decl := b.String()
 	if first := m.pkg.share(at.name, shape.String(), goName); first != "" {
@@ -781,7 +727,7 @@ func quotedValues(values []EnumValue) string {
 func enumDecl(e *enum, names map[string]string, by string) string {
 	var b strings.Builder
 	if e.label != "" {
-		fmt.Fprintf(&b, "// %s is the database enum %s.\n", e.name, e.label)
+		fmt.Fprintf(&b, "// %s is the database enum %s.\n", e.name, oneLine(e.label))
 	} else {
 		fmt.Fprintf(&b, "// %s is one of the values its column allows.\n", e.name)
 	}
@@ -833,7 +779,7 @@ func sortedEnums(p *pkg) []*enum {
 func describe(where string) string {
 	where = strings.ReplaceAll(where, `"`, "")
 	where = strings.Replace(where, "column ", "the column ", 1)
-	where = strings.Replace(where, "parameter ", "the parameter ", 1)
+	where = oneLine(strings.Replace(where, "parameter ", "the parameter ", 1))
 	if strings.HasPrefix(where, "each element of ") {
 		return "each element of " + strings.TrimPrefix(where, "each element of ")
 	}

@@ -7,6 +7,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -234,35 +235,6 @@ func reyloNewDocument() *reyloDocument {
 	return d
 }
 
-func reyloRowsArg[T interface{ reyloMembers() []reyloMember }](parameter string, rows []T, nullable bool) any {
-	if nullable && rows == nil {
-		return nil
-	}
-	d := reyloNewDocument()
-	d.WriteByte('[')
-	for i, row := range rows {
-		if i > 0 {
-			d.WriteByte(',')
-		}
-		if err := d.object(row.reyloMembers()); err != nil {
-			return reyloUnwritten{fmt.Errorf("%s: row %d: %w", parameter, i+1, err)}
-		}
-	}
-	d.WriteByte(']')
-	return d.String()
-}
-
-func reyloRowArg[T interface{ reyloMembers() []reyloMember }](parameter string, row *T) any {
-	if row == nil {
-		return nil
-	}
-	d := reyloNewDocument()
-	if err := d.object((*row).reyloMembers()); err != nil {
-		return reyloUnwritten{fmt.Errorf("%s: %w", parameter, err)}
-	}
-	return d.String()
-}
-
 // object writes members as one object. A null where a member takes none is an error: the statement would pass
 // over the whole row.
 func (d *reyloDocument) object(members []reyloMember) error {
@@ -329,6 +301,20 @@ func (d *reyloDocument) value(v any) error {
 	return reyloReplaced(d.Bytes()[start:], v)
 }
 
+// reyloDocumentOf is a document as the readers of its values take it: valid JSON, which each splits with no check of
+// its own, or nil for SQL's NULL.
+func reyloDocumentOf(b []byte) ([]byte, error) {
+	switch {
+	case b == nil:
+		return nil, nil
+	case !utf8.Valid(b):
+		return nil, errors.New("reylo: the document isn't UTF-8")
+	case !json.Valid(b):
+		return nil, errors.New("reylo: the document isn't JSON")
+	}
+	return bytes.TrimSpace(b), nil
+}
+
 // reyloHex is a member's bytes in hexadecimal, which the statement decodes, or nil for a null.
 func reyloHex[T []byte | *[]byte](v T) any {
 	switch v := any(v).(type) {
@@ -348,6 +334,155 @@ func reyloHex[T []byte | *[]byte](v T) any {
 func reyloIsNil(v any) bool {
 	rv := reflect.ValueOf(v)
 	return !rv.IsValid() || (rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Slice || rv.Kind() == reflect.Map) && rv.IsNil()
+}
+
+// reyloJSON reads a value in a document as encoding/json does.
+func reyloJSON[T any](dst *T, b []byte) error {
+	if reyloIsNull(b) {
+		return errReyloNull
+	}
+	// The commonest ones, with no decoder of their own.
+	switch dst := any(dst).(type) {
+	case *string:
+		if b[0] == '"' && bytes.IndexByte(b, '\\') < 0 {
+			*dst = string(b[1 : len(b)-1])
+			return nil
+		}
+	case *int64:
+		if n, err := strconv.ParseInt(string(b), 10, 64); err == nil {
+			*dst = n
+			return nil
+		}
+	}
+	return json.Unmarshal(b, dst)
+}
+
+// reyloJSONDigits reads a decimal as its digits.
+func reyloJSONDigits(dst *string, b []byte) error {
+	text, err := reyloJSONText(b)
+	*dst = string(text)
+	return err
+}
+
+// reyloJSONEach calls each with every member of an object or element of a list, in valid JSON: a member's name as it is
+// written there, and its value.
+func reyloJSONEach(b []byte, each func(name, value []byte) error) error {
+	object, i := b[0] == '{', reyloSpace(b, 1)
+	for b[i] != '}' && b[i] != ']' {
+		var name []byte
+		if object {
+			end := reyloSkip(b, i)
+			name, i = b[i:end], reyloSpace(b, reyloSpace(b, end)+1)
+		}
+		end := reyloSkip(b, i)
+		if err := each(name, b[i:end]); err != nil {
+			return err
+		}
+		if i = reyloSpace(b, end); b[i] == ',' {
+			i = reyloSpace(b, i+1)
+		}
+	}
+	return nil
+}
+
+// reyloSpace is the place after the space at i.
+func reyloSpace(b []byte, i int) int {
+	for b[i] == ' ' || b[i] == '\n' || b[i] == '\r' || b[i] == '\t' {
+		i++
+	}
+	return i
+}
+
+// reyloSkip is the place after the value at i.
+func reyloSkip(b []byte, i int) int {
+	depth := 0
+	for ; i < len(b); i++ {
+		switch b[i] {
+		case '"':
+			for i++; b[i] != '"'; i++ {
+				if b[i] == '\\' {
+					i++
+				}
+			}
+			if depth == 0 {
+				return i + 1
+			}
+		case '{', '[':
+			depth++
+		case '}', ']':
+			if depth == 0 {
+				return i
+			}
+			if depth--; depth == 0 {
+				return i + 1
+			}
+		case ',', ' ', '\n', '\r', '\t', ':':
+			if depth == 0 {
+				return i
+			}
+		}
+	}
+	return i
+}
+
+// reyloJSONList reads a list, each element through read.
+func reyloJSONList[T any](read func(*T, []byte) error) func(*[]T, []byte) error {
+	return func(dst *[]T, b []byte) error {
+		if reyloIsNull(b) {
+			return errReyloNull
+		}
+		if b[0] != '[' {
+			return fmt.Errorf("reylo: %.40s is no list", b)
+		}
+		*dst = []T{}
+		return reyloJSONEach(b, func(_, element []byte) error {
+			var v T
+			if err := read(&v, element); err != nil {
+				return fmt.Errorf("element %d: %w", len(*dst)+1, err)
+			}
+			*dst = append(*dst, v)
+			return nil
+		})
+	}
+}
+
+// reyloJSONOrNil reads a value that may be null into a pointer, nil for the null.
+func reyloJSONOrNil[T any](read func(*T, []byte) error) func(**T, []byte) error {
+	return func(dst **T, b []byte) error {
+		if reyloIsNull(b) {
+			*dst = nil
+			return nil
+		}
+		v := new(T)
+		*dst = v
+		return read(v, b)
+	}
+}
+
+// reyloJSONOrZero reads a list that may be null, nil for the null.
+func reyloJSONOrZero[T any](read func(*T, []byte) error) func(*T, []byte) error {
+	return func(dst *T, b []byte) error {
+		if reyloIsNull(b) {
+			*dst = *new(T)
+			return nil
+		}
+		return read(dst, b)
+	}
+}
+
+// reyloJSONText is the text a value in a document is written as: a string's, or a number's digits.
+func reyloJSONText(b []byte) ([]byte, error) {
+	switch {
+	case reyloIsNull(b):
+		return nil, errReyloNull
+	case b[0] != '"':
+		return b, nil
+	case bytes.IndexByte(b, '\\') < 0:
+		return b[1 : len(b)-1], nil
+	}
+	var s string
+	err := json.Unmarshal(b, &s)
+	return []byte(s), err
 }
 
 // reyloLabel is an ENUM's label. MySQL reads a number that is no label as the label at its place, so one the
@@ -416,6 +551,58 @@ func reyloMySQLTimeArg[T time.Duration | *time.Duration](v T) any {
 	return fmt.Sprintf("%s%d:%02d:%02d.%06d", sign, d/time.Hour, d/time.Minute%60, d/time.Second%60, d%time.Second/time.Microsecond)
 }
 
+// reyloNamed is a parameter's value as it is sent, or an error that names the parameter.
+func reyloNamed(parameter string, v any) any {
+	if u, ok := v.(reyloUnwritten); ok {
+		return reyloUnwritten{fmt.Errorf("%s: %w", parameter, u.err)}
+	}
+	return v
+}
+
+// reyloIsNull says whether b is a null.
+func reyloIsNull(b []byte) bool { return len(b) == 0 || string(b) == "null" }
+
+var errReyloNull = errors.New("reylo: null read into a value inferred never to be null")
+
+// reyloOfBytes reads bytes in a document that MySQL builds, base64:type15:AAE=, as parse does its column's.
+func reyloOfBytes[T any](parse func(any) (T, error)) func(*T, []byte) error {
+	return func(dst *T, b []byte) error {
+		text, err := reyloJSONText(b)
+		if err != nil {
+			return err
+		}
+		of, coded, ok := strings.Cut(strings.TrimPrefix(string(text), "base64:"), ":")
+		if !ok || !strings.HasPrefix(of, "type") {
+			return fmt.Errorf("reylo: %q is not how MySQL writes bytes", text)
+		}
+		// MySQL breaks a long one into lines.
+		v, err := base64.StdEncoding.DecodeString(coded)
+		if err != nil {
+			return err
+		}
+		*dst, err = parse(v)
+		return err
+	}
+}
+
+// reyloOfText reads a value in a document as parse does what a driver gives for its column.
+func reyloOfText[T any](parse func(any) (T, error)) func(*T, []byte) error {
+	return func(dst *T, b []byte) error {
+		text, err := reyloJSONText(b)
+		if err != nil {
+			return err
+		}
+		var src any = string(text)
+		if n, err := strconv.ParseInt(string(b), 10, 64); err == nil {
+			src = n
+		} else if n, err := strconv.ParseFloat(string(b), 64); err == nil {
+			src = n
+		}
+		*dst, err = parse(src)
+		return err
+	}
+}
+
 // reyloOrEmpty is s, or an empty slice for nil, which a parameter that takes no null binds as empty.
 func reyloOrEmpty[S ~[]E, E any](s S) S {
 	if s == nil {
@@ -441,6 +628,15 @@ func reyloParseBits(src any) (uint64, error) {
 		v = v<<8 | uint64(c)
 	}
 	return v, nil
+}
+
+// reyloParseBytes is the bytes a document holds.
+func reyloParseBytes(src any) ([]byte, error) {
+	b, ok := src.([]byte)
+	if !ok {
+		return nil, fmt.Errorf("reylo: %T is no bytes", src)
+	}
+	return b, nil
 }
 
 // reyloParseDate reads a date, at midnight in UTC.
@@ -537,6 +733,63 @@ func reyloRawArg(v json.RawMessage) any {
 	return string(v)
 }
 
+// reyloJSONKey is a key of an object that a statement builds, and what reads its value into the object's struct.
+type reyloJSONKey[T any] struct {
+	name     string
+	read     func(*T, []byte) error
+	optional bool
+}
+
+func reyloKeyOf[T, F any](name string, field func(*T) *F, read func(*F, []byte) error, optional bool) reyloJSONKey[T] {
+	return reyloJSONKey[T]{name, func(v *T, b []byte) error { return read(field(v), b) }, optional}
+}
+
+// reyloReadKeys reads an object that a statement builds. A key it has twice has its last value.
+func reyloReadKeys[T any](dst *T, b []byte, keys []reyloJSONKey[T]) error {
+	if reyloIsNull(b) {
+		return errReyloNull
+	}
+	if b[0] != '{' {
+		return fmt.Errorf("reylo: %.40s is no object", b)
+	}
+	// The keys read, a bit for each of the first 64: a struct of more looks for them all again.
+	next, seen, found := 0, uint64(0), make([]bool, max(0, len(keys)-64))
+	if err := reyloJSONEach(b, func(name, value []byte) error {
+		name = name[1 : len(name)-1]
+		if bytes.IndexByte(name, '\\') >= 0 {
+			var s string
+			if err := json.Unmarshal(append(append([]byte{'"'}, name...), '"'), &s); err != nil {
+				return err
+			}
+			name = []byte(s)
+		}
+		// They come in the order they're written, but a jsonb's.
+		for range keys {
+			i := next % len(keys)
+			if next = i + 1; keys[i].name == string(name) {
+				if i < 64 {
+					seen |= 1 << i
+				} else {
+					found[i-64] = true
+				}
+				if err := keys[i].read(dst, value); err != nil {
+					return fmt.Errorf("key %q: %w", name, err)
+				}
+				break
+			}
+		}
+		return nil
+	}); err != nil {
+		return err
+	}
+	for i, key := range keys {
+		if read := i < 64 && seen&(1<<i) != 0 || i >= 64 && found[i-64]; !read && !key.optional {
+			return fmt.Errorf("reylo: the object has no key %q", key.name)
+		}
+	}
+	return nil
+}
+
 // reyloReadObject reads each key of a JSON object into the field it names, and any other into rest.
 func reyloReadObject[V any](b []byte, rest *map[string]V, fields map[string]any) error {
 	var object map[string]json.RawMessage
@@ -596,6 +849,43 @@ func reyloInvalid(v reflect.Value) bool {
 		}
 	}
 	return false
+}
+
+// reyloRowsArg is a ::rows(…) parameter as its JSON, or nil for a null.
+func reyloRowsArg[T interface{ reyloMembers() []reyloMember }](rows []T, nullable bool) any {
+	if nullable && rows == nil {
+		return nil
+	}
+	d := reyloNewDocument()
+	d.WriteByte('[')
+	for i, row := range rows {
+		if i > 0 {
+			d.WriteByte(',')
+		}
+		if err := d.object(row.reyloMembers()); err != nil {
+			return reyloUnwritten{fmt.Errorf("row %d: %w", i+1, err)}
+		}
+	}
+	d.WriteByte(']')
+	return d.String()
+}
+
+// reyloScanDocument fills a field from a document that a statement builds.
+func reyloScanDocument[T any](dst *T, read func(*T, []byte) error) sql.Scanner {
+	return reyloScanFunc(func(src any) error {
+		if src == nil {
+			return read(dst, nil)
+		}
+		s, err := reyloText(src)
+		if err != nil {
+			return err
+		}
+		b, err := reyloDocumentOf([]byte(s))
+		if err != nil {
+			return err
+		}
+		return read(dst, b)
+	})
 }
 
 // reyloScanFunc is a column's destination in a row's Scan that reads the driver's value itself.
@@ -679,6 +969,9 @@ func reyloText(src any) (string, error) {
 type reyloUnwritten struct{ err error }
 
 func (u reyloUnwritten) Value() (driver.Value, error) { return nil, u.err }
+
+// GoString is how pgx names the value beside its error.
+func (u reyloUnwritten) GoString() string { return "a value" }
 
 // reyloWriteObject writes a struct's fields and the keys of rest as one JSON object.
 func reyloWriteObject[V any](fields any, rest map[string]V) ([]byte, error) {

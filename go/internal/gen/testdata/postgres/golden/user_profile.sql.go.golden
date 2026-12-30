@@ -29,8 +29,17 @@ type UserProfileRow struct {
 
 // UserProfileLatest is the object in the column profile's key latest.
 type UserProfileLatest struct {
-	Title string     `json:"title"`
-	Score *JSONFloat `json:"score,omitzero"`
+	Title string   `json:"title"`
+	Score *float32 `json:"score,omitzero"`
+}
+
+var userProfileLatestKeys = []reyloJSONKey[UserProfileLatest]{
+	reyloKeyOf("title", func(v *UserProfileLatest) *string { return &v.Title }, reyloJSON[string], false),
+	reyloKeyOf("score", func(v *UserProfileLatest) **float32 { return &v.Score }, reyloJSONOrNil(reyloInJSON(reyloAs[float32]("float4"))), true),
+}
+
+func (v *UserProfileLatest) reyloKeys(b []byte) error {
+	return reyloReadKeys(v, b, userProfileLatestKeys)
 }
 
 // UserProfileProfile is the object in the column profile.
@@ -38,6 +47,16 @@ type UserProfileProfile struct {
 	Name   string             `json:"name"`
 	Bio    *string            `json:"bio,omitzero"`
 	Latest *UserProfileLatest `json:"latest,omitzero"`
+}
+
+var userProfileProfileKeys = []reyloJSONKey[UserProfileProfile]{
+	reyloKeyOf("name", func(v *UserProfileProfile) *string { return &v.Name }, reyloJSON[string], false),
+	reyloKeyOf("bio", func(v *UserProfileProfile) **string { return &v.Bio }, reyloJSONOrNil(reyloJSON[string]), true),
+	reyloKeyOf("latest", func(v *UserProfileProfile) **UserProfileLatest { return &v.Latest }, reyloJSONOrNil((*UserProfileLatest).reyloKeys), true),
+}
+
+func (v *UserProfileProfile) reyloKeys(b []byte) error {
+	return reyloReadKeys(v, b, userProfileProfileKeys)
 }
 
 // Run runs the statement and returns its row, or nil when it finds none.
@@ -62,7 +81,7 @@ func (q UserProfileQuery) Queue(b *pgx.Batch) *Queued[*UserProfileRow] {
 }
 
 func scanUserProfileRow(row pgx.CollectableRow) (r UserProfileRow, err error) {
-	if err = row.Scan(reyloScanInto(&r.Profile, reyloParseJSON[UserProfileProfile])); err != nil {
+	if err = row.Scan(reyloScanAs(&r.Profile, reyloReadDocument((*UserProfileProfile).reyloKeys))); err != nil {
 		err = fmt.Errorf("user_profile.sql: %w", err)
 	}
 	return
