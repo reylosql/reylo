@@ -52,14 +52,16 @@ use syntax::postgres::protobuf::{node::Node as N, CommonTableExpr, CteMaterializ
 
 /// Whether the function `p`, a `security definer`'s, finds names by another path than its caller's: it runs
 /// as its owner, whose own schema `"$user"` names, and who passes over each schema of the path it may
-/// not use.
+/// not use. One the caller passes over is told by its name in the setting, which may be part of another's
+/// and then says yes for nothing.
 macro_rules! definer_path {
     () => {
         "p.prosecdef AND pg_catalog.pg_get_userbyid(p.proowner) OPERATOR(pg_catalog.<>) CURRENT_USER \
-      AND EXISTS (SELECT 1 FROM pg_catalog.pg_namespace u, pg_catalog.current_setting('search_path'::pg_catalog.text) AS path(names) \
-        WHERE (pg_catalog.strpos(path.names, '$user'::pg_catalog.text) OPERATOR(pg_catalog.>) 0 AND u.nspname OPERATOR(pg_catalog.=) ANY (ARRAY[CURRENT_USER, pg_catalog.pg_get_userbyid(p.proowner)])) \
-        OR (pg_catalog.strpos(path.names, u.nspname::pg_catalog.text) OPERATOR(pg_catalog.>) 0 \
-          AND pg_catalog.has_schema_privilege(p.proowner, u.oid, 'USAGE'::pg_catalog.text) OPERATOR(pg_catalog.<>) pg_catalog.has_schema_privilege(u.oid, 'USAGE'::pg_catalog.text)))"
+      AND EXISTS (SELECT 1 FROM pg_catalog.pg_namespace u, pg_catalog.current_setting('search_path'::pg_catalog.text) AS path(names) WHERE \
+        CASE WHEN u.nspname OPERATOR(pg_catalog.=) ANY (ARRAY[CURRENT_USER, pg_catalog.pg_get_userbyid(p.proowner)]) AND path.names OPERATOR(pg_catalog.~~) '%$user%'::pg_catalog.text THEN true \
+          WHEN u.nspname OPERATOR(pg_catalog.=) ANY (pg_catalog.current_schemas(false)) THEN NOT pg_catalog.has_schema_privilege(p.proowner, u.oid, 'USAGE'::pg_catalog.text) \
+          ELSE path.names OPERATOR(pg_catalog.~~*) pg_catalog.textcat(pg_catalog.textcat('%'::pg_catalog.text, u.nspname::pg_catalog.text), '%'::pg_catalog.text) \
+            AND pg_catalog.has_schema_privilege(p.proowner, u.oid, 'USAGE'::pg_catalog.text) AND NOT pg_catalog.has_schema_privilege(u.oid, 'USAGE'::pg_catalog.text) END)"
     };
 }
 pub(crate) use definer_path;
