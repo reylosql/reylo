@@ -43,7 +43,6 @@ mod typescript;
 mod yaml;
 
 use reylo_engine::project::{self, Project};
-use reylo_engine_core::config::BUILTIN_GENERATORS;
 use reylo_migrate::terminal::Stream;
 use reylo_migrate::Options;
 use std::collections::HashMap;
