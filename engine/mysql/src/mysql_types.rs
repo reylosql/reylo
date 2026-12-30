@@ -504,11 +504,6 @@ pub(crate) fn content(ty: Type) -> Type {
     }
 }
 
-/// Whether a type is a whole number, or a union one of whose members is.
-pub(crate) fn has_integer(ty: &Type) -> bool {
-    ty.members().iter().any(|m| matches!(m.kind, Kind::Integer(_)))
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
