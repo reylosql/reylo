@@ -327,6 +327,25 @@ func TestRowMembers(t *testing.T) {
 	}
 }
 
+// TestSpans writes a duration finer than a TIME holds, which is cut to the microsecond and never rounded up.
+func TestSpans(t *testing.T) {
+	ctx := t.Context()
+	db, err := sql.Open("mysql", dsn.MySQL(os.Getenv("MYSQL_URL"), ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(ctx, "insert into users (email, name, wake) values ('span@x', 'S', '00:00:01')"); err != nil {
+		t.Fatal(err)
+	}
+	defer db.ExecContext(context.Background(), "delete from users where email = 'span@x'")
+	for span, want := range map[time.Duration]int{time.Second - 1: 0, time.Second: 1, time.Second + 1: 1} {
+		if rows, err := (mysqldb.UsersAwakeQuery{Span: span}).Run(ctx, db); err != nil || len(rows) != want {
+			t.Errorf("%v: %v %v, want %d", span, rows, err, want)
+		}
+	}
+}
+
 // TestBits writes and reads a BIT as the integer its bits make, and a BIT(1) as a truth value.
 func TestBits(t *testing.T) {
 	ctx := t.Context()
@@ -355,6 +374,10 @@ func TestBits(t *testing.T) {
 			if err := db.QueryRowContext(ctx, "select (a.lit, a.full) = (b.lit, b.full) and a.mask <=> b.mask from switches a, switches b where a.id = ? and b.id = a.id + 10", r.ID).Scan(&same); err != nil || !same {
 				t.Errorf("%+v was stored otherwise as a row's member %v", r, err)
 			}
+		}
+		// Bits the statement computes are of no known number.
+		if r, err := (mysqldb.SwitchesMostQuery{}).Run(ctx, db); err != nil || *r.Lit != 1 || r.Mask != 0xaaa || *r.Most != 0xaaa {
+			t.Errorf("read %+v %v", r, err)
 		}
 	}
 }

@@ -139,4 +139,12 @@ func TestMoneyLocale(t *testing.T) {
 	if _, err := q.Run(ctx, conn); err != nil {
 		t.Errorf("once the locale is C: %v", err)
 	}
+	// And refuses it again once the session has another.
+	if err := conn.QueryRow(ctx, "select pg_temp.set_money()").Scan(&locale); err != nil {
+		t.Fatal(err)
+	}
+	q.ID = 3
+	if _, err := q.Run(ctx, conn); err == nil || !strings.Contains(err.Error(), "set lc_monetary = 'C'") {
+		t.Errorf("%s after C: written, %v", *locale, err)
+	}
 }

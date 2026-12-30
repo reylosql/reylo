@@ -101,7 +101,7 @@ An array of an enum type, a composite type and a vector need no `LoadTypes` or `
 
 - **`select *`** is read by each column's name, so a table with its columns in another order, or with one more, reads the same.
 - **A composite's fields** are read and written by name, so a type or a table with its fields in another order works the same. Postgres sends them by position, so each connection is asked for their order once, before the first statement that uses one. A type that has lost or renamed a field is an error, and so is a parameter for one that has gained a field. Open new connections after a migration that changes one, with `pool.Reset()`: an open connection keeps the order it was told.
-- **Postgres's `money`** is read and written in the C locale's form, `$1,234.56`, which en_US shares. In a session with another `lc_monetary`, reading one or passing one is an error (each connection is asked once, before the first statement that passes one), and so is passing one finer than a cent.
+- **Postgres's `money`** is read and written in the C locale's form, `$1,234.56`, which en_US shares. In a session with another `lc_monetary`, reading one or passing one is an error (the session is asked before each statement that passes one, a round trip more), and so is passing one finer than a cent.
 - **A Postgres array of two or more dimensions** is an error when the row is read. Use `to_jsonb(tags)` to read one as JSON.
 
 Outside a `STRICT` table, a SQLite column is read as the type it's declared:

@@ -205,9 +205,10 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 	if t.Kind == "never" {
 		return "", fmt.Errorf("%s is never, which holds no value and has no Go type", at.where)
 	}
-	if bit := t.Kind == "array" && t.Label == "bit" && t.Size != nil && t.Size.Exact != nil; bit && !at.inJSON && m.pkg.dialect == "mysql" {
-		// The integer its bits make, a BIT(1) as a truth value.
-		if *t.Size.Exact == 1 {
+	if t.Kind == "array" && t.Label == "bit" && !at.inJSON && m.pkg.dialect == "mysql" {
+		// The integer its bits make, a BIT(1) as a truth value. What the statement computes may have more bits
+		// than MySQL says, and no size.
+		if t.Size != nil && t.Size.Exact != nil && *t.Size.Exact == 1 {
 			return "bool", nil
 		}
 		return "uint64", nil
@@ -228,7 +229,7 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		}
 		return "", fmt.Errorf("%s is %s: %s", at.where, t.Label, m.pkg.asText())
 	}
-	if c := m.pkg.codec(t); c != "" && !(t.Kind == "geometry" && m.pkg.dialect == "sqlserver") {
+	if c := m.pkg.codec(t); c != "" {
 		return m.file.named(c), nil
 	}
 	if !at.inJSON && isVector(t) && (m.pkg.target == pgx || m.pkg.dialect == "mysql") {
@@ -354,8 +355,11 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		}
 		return "", undecided(t, at)
 	}
-	if t.Kind == "geometry" && m.pkg.dialect == "sqlserver" {
-		return "", fmt.Errorf("%s is %s, a CLR type: read it as %s.STAsBinary() or %[3]s.ToString() in the statement", at.where, t.Label, at.name)
+	if m.pkg.dialect == "sqlserver" && (t.Label == "geometry" || t.Label == "geography") {
+		if at.param {
+			return "", fmt.Errorf("%s is %s, a CLR type: pass its bytes, as %s::STGeomFromWKB(:%s, 4326) with the SRID its column has", at.where, t.Label, t.Label, at.name)
+		}
+		return "", fmt.Errorf("%s is %s, a CLR type: select its bytes, as %s.STAsBinary(), or its text, as %[3]s.ToString()", at.where, t.Label, at.name)
 	}
 	label := t.Label
 	if label == "" {

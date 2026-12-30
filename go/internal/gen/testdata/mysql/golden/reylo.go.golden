@@ -395,6 +395,27 @@ func reyloMicros[T time.Time | *time.Time](v T) any {
 	return nil
 }
 
+// reyloMySQLTimeArg writes a duration as MySQL's TIME, [-]H:MM:SS.ffffff, rounded to the microsecond as
+// MySQL rounds, or nil for a nil pointer.
+func reyloMySQLTimeArg[T time.Duration | *time.Duration](v T) any {
+	var d time.Duration
+	switch v := any(v).(type) {
+	case time.Duration:
+		d = v
+	case *time.Duration:
+		if v == nil {
+			return nil
+		}
+		d = *v
+	}
+	sign := ""
+	if d < 0 {
+		sign, d = "-", -d
+	}
+	d = d.Truncate(time.Microsecond)
+	return fmt.Sprintf("%s%d:%02d:%02d.%06d", sign, d/time.Hour, d/time.Minute%60, d/time.Second%60, d%time.Second/time.Microsecond)
+}
+
 // reyloOrEmpty is s, or an empty slice for nil, which a parameter that takes no null binds as empty.
 func reyloOrEmpty[S ~[]E, E any](s S) S {
 	if s == nil {

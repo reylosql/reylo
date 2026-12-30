@@ -395,7 +395,7 @@ func reyloMySQLTimeArg[T time.Duration | *time.Duration](v T) any {
 	if d < 0 {
 		sign, d = "-", -d
 	}
-	d = d.Round(time.Microsecond)
+	d = d.Truncate(time.Microsecond)
 	return fmt.Sprintf("%s%d:%02d:%02d.%06d", sign, d/time.Hour, d/time.Minute%60, d/time.Second%60, d%time.Second/time.Microsecond)
 }
 `},
@@ -1395,12 +1395,12 @@ func reyloWriteColons[T any](write func(T) (*string, error)) func([]T) (*string,
 	}
 }
 `},
-	"reyloMoney": {imports: []string{"context", "fmt", "github.com/jackc/pgx/v5"}, src: `// reyloMoney checks, once for each connection, that it reads money as it is written here. Postgres reads it
-// in the session's lc_monetary, where 1234.50 can be another amount.
+	"reyloMoney": {imports: []string{"context", "fmt", "github.com/jackc/pgx/v5"}, src: `// reyloMoney checks, before each statement that passes money, that Postgres reads it as it is written here. It
+// does so in the session's lc_monetary, where 1234.50 can be another amount.
 type reyloMoney struct{ next pgx.QueryRewriter }
 
 func (m reyloMoney) RewriteQuery(ctx context.Context, conn *pgx.Conn, sql string, args []any) (string, []any, error) {
-	if conn != nil && conn.PgConn().CustomData()["reylo: money"] == nil {
+	if conn != nil {
 		rows, err := conn.Query(ctx, "select 1234.50::numeric::money::text")
 		if err != nil {
 			return "", nil, err
@@ -1412,7 +1412,6 @@ func (m reyloMoney) RewriteQuery(ctx context.Context, conn *pgx.Conn, sql string
 		if written != "$1,234.50" {
 			return "", nil, fmt.Errorf("reylo: this session writes 1234.50 as %q in money, not the C locale's $1,234.50, and could store a parameter as another amount: set lc_monetary = 'C' on the session, the role or the database, or cast the parameter to numeric in the statement", written)
 		}
-		conn.PgConn().CustomData()["reylo: money"] = true
 	}
 	if m.next == nil {
 		return sql, args, nil
