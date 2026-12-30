@@ -1,5 +1,5 @@
 as_column.sql: many () -> { id: int, o: json { big: bigint?, next: bigint? }? }
-beside_aggregate.sql: one () -> { o: json? }
+beside_aggregate.sql: one () -> { o: json { n: bigint, big: bigint? } }
 beside_hidden_aggregate.sql: many () -> { o: json { name: varchar(≤20)?, posts: { t: varchar(≤20), most: int | bigint?, none: bigint? }? } }
 beside_tests.sql: many () -> { o: json { all: int | bigint?, exists: boolean, in: boolean? } }
 computed.sql: many () -> { o: json { truth: boolean?, sum: decimal?, later: datetime?, word: varchar('on')?, around: bigint, same: bigint?, compared: json? } }
