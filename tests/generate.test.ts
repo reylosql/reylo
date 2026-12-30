@@ -885,6 +885,13 @@ test("reylo generate:blood writes a function for each query, over Blood's sql pa
   assert.match(stale.err, /db\/queries\.blood: missing or out of date/);
   assert.equal(readFileSync(join(root, "db", "queries.blood"), "utf8"), text);
 
+  // A parameter nothing types is refused, at its place, unless the project allows it.
+  writeFileSync(join(root, "db", "echo.sql"), "select :said as said");
+  const untyped = reylo(root, args);
+  assert.equal(untyped.status, 1);
+  assert.match(untyped.err, /db\/echo\.sql:1:8: Nothing in the statement gives the parameter :said a type; cast it, as in :said::text, or set allow_untyped_params: true in \.reylo\.yaml\./);
+  rmSync(join(root, "db", "echo.sql"));
+
   // `blood.codecs` in the project file picks a family's type, and a file written before is out of date.
   assert.equal(reylo(root, args).status, 0);
   writeFileSync(join(root, "db", "when.sql"), "select date('now') as day, json('1') as any_json from users");

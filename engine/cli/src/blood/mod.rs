@@ -4,17 +4,18 @@
 //!
 //! Blood has no inline macros, and a `@derive` is a pure function of a type, with no file or database
 //! to read, so the types are written ahead of time. A package can't implement `sql.FromVal` for a
-//! type of `std`'s, so each row implements `sql.Row` itself, through the helpers of `helpers.blood`
-//! the module uses.
+//! type of `std`'s, and `sql.Row` fails with no word of the column, so each row has a reader of its
+//! own, through the helpers of `helpers.blood` the module uses.
 
 mod types;
 
 use crate::generate::{self, Runner, Stopped};
 use crate::ts_module::place;
 use crate::ts_packages::{normalize_path, relative_posix};
-use crate::typescript::{export_name, items, leading_comment};
+use crate::typescript::{export_name, items, leading_comment, untyped_params};
 use reylo_engine_core::config::BloodCodecs;
 use reylo_engine_core::dialect::Dialect;
+use reylo_engine_core::lex::lex;
 use reylo_migrate::commands::paint;
 use reylo_migrate::terminal::Stream;
 use serde_json::Value;
@@ -34,8 +35,10 @@ Reads the current directory when no paths are given. The namespace is the
 package's name in the nearest package.blood and the file's own, as
 shop.queries for src/queries.blood, unless --namespace names another.
 
-Pass --check in CI to compare without writing the file. Exits with 1 when any
-statement fails or --check finds a difference, writing nothing.";
+--check compares without writing the file. Exits with 1 when any statement
+fails or --check finds a difference, and with 2 when the database can't be
+reached and reylo/.cache/ holds no analysis from before. Any of them writes
+nothing.";
 
 /// The first line of the file the generator writes, checked before overwriting an existing file.
 const MARK: &str = "// Written by `reylo generate:blood`.\n";
@@ -158,6 +161,14 @@ async fn module(inputs: &[String], base: &Path, url: Option<String>, namespace: 
                 .collect();
             if !refused.is_empty() {
                 return Err(refused);
+            }
+            if project.strict_params() {
+                let placeholders: Vec<_> = lex(&sql, dialect).map(|l| l.placeholders.into_iter().map(|p| (p.name, p.start, p.end)).collect()).unwrap_or_default();
+                let project_file = project.file.as_deref().map_or_else(|| ".reylo.yaml".into(), |f| relative_posix(base, f));
+                let untyped = untyped_params(&sql, &analysis, &placeholders, &project_file);
+                if !untyped.is_empty() {
+                    return Err(untyped.iter().map(|d| format!("{shown}:{}: {}", place(&sql, d.start), d.message)).collect());
+                }
             }
             module.codecs = project.config.blood.codecs;
             let about = leading_comment(&sql, dialect).prose;
