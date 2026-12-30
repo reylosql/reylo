@@ -257,6 +257,12 @@ Which entries Reylo reads depends on your URL (`direct_url` comes before `DATABA
 - **Unreachable server:** If a server's URL is unreachable, Reylo reads only the entries cached for that same database.
 - **Missing SQLite file:** Reylo tries that file's entry first, then the newest compatible entry from another path. If you pass `--url` to the CLI, it doesn't try other paths.
 
+To read only `reylo/.cache/`, even when your database is reachable, export `REYLO_OFFLINE=1`.<Rust> It's the same variable for TypeScript and Rust.</Rust> Set it in the process environment, not in `.env` or `.reylo.yaml`:
+
+```sh
+REYLO_OFFLINE=1 npm run build
+```
+
 A fresh host has no `reylo/.cache/`, since git ignores it. There, [run the build on a deploy dry run](#build-before-migrate) instead.
 
 To check migrations in [CI](#github-actions), point the job at a migrated database. Export `REYLO_REQUIRE_LIVE=1` to fail when Reylo can't check the database:
