@@ -439,6 +439,16 @@ impl<DB, T: crate::Enum> Text<DB> for Labelled<T> {
     }
 }
 
+/// A MySQL SET's labels, each read as `T`.
+pub struct Set<T>(PhantomData<T>);
+
+impl<DB, T: Text<DB>> Text<DB> for Set<T> {
+    type Value = Vec<T::Value>;
+    fn read(text: &str) -> Option<Vec<T::Value>> {
+        crate::structured::set_labels(text).map(T::read).collect()
+    }
+}
+
 /// jiff's types, each through the `time` type of the same meaning, as a column's.
 #[cfg(feature = "jiff")]
 impl<DB, T: crate::jiff_codec::ViaTime> Text<DB> for crate::jiff_codec::Jiff<T>

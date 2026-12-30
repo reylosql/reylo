@@ -240,8 +240,9 @@ pub fn held_rows<T: Serialize + ?Sized>(name: &str, many: bool, form: &Form, mem
                     }
                     Rule::NotNull { .. } => {}
                     Rule::Set(labels) => {
-                        let text: Option<String> = value.and_then(|value| serde_json::from_str(value).ok());
-                        set_of_labels(member, labels, &text, serde_json::value::Serializer).map_err(json)?;
+                        if let Some(text) = value.map(|value| set_member(member, labels, value)).transpose()?.flatten() {
+                            changed.push((i, member, serde_json::value::to_raw_value(&text).map_err(json)?));
+                        }
                     }
                     Rule::Digits { narrows } => {
                         let Some(number) = value.filter(|value| value.starts_with(|c: char| c == '-' || c.is_ascii_digit())) else { continue };
@@ -280,34 +281,66 @@ pub fn held_rows<T: Serialize + ?Sized>(name: &str, many: bool, form: &Form, mem
     JsonText(check().map_err(|why: String| format!("the parameter {name}: {why}")))
 }
 
-/// A SET's labels joined by commas, as MySQL gives them, none for NULL.
+/// The text of the SET `member` that a row of the crate's own type writes as the list `value` of its labels, none
+/// for one it writes as MySQL does. One the SET lacks is refused, which MySQL leaves out inside rows with no error.
+fn set_member(member: &str, labels: &[&str], value: &str) -> Result<Option<String>, String> {
+    let (text, list) = match (serde_json::from_str::<String>(value), serde_json::from_str::<Vec<String>>(value)) {
+        (Ok(text), _) => (text, None),
+        (_, Ok(list)) => (String::new(), Some(list)),
+        _ => return Ok(None),
+    };
+    let held: Vec<&str> = list.as_ref().map_or_else(|| set_labels(&text).collect(), |list| list.iter().map(String::as_str).collect());
+    if let Some(other) = held.iter().find(|label| !labels.contains(label)) {
+        return Err(format!("the member {member} is a SET of {}, and holds {other:?}", labels.iter().map(|label| format!("{label:?}")).collect::<Vec<_>>().join(", ")));
+    }
+    Ok(list.is_some().then(|| held.join(",")))
+}
+
+/// A SET's labels, from the text MySQL gives of it.
 #[doc(hidden)]
-pub trait SetText {
-    fn set_text(&self) -> Option<&str>;
+pub fn set_labels(text: &str) -> impl Iterator<Item = &str> {
+    text.split(',').filter(|_| !text.is_empty())
 }
 
-impl SetText for String {
-    fn set_text(&self) -> Option<&str> {
-        Some(self)
-    }
-}
-
-impl SetText for Option<String> {
-    fn set_text(&self) -> Option<&str> {
-        self.as_deref()
-    }
-}
-
-/// Writes the SET member `name`, and refuses a label its column lacks, which MySQL leaves out inside rows with
-/// no error.
+/// A SET's labels as MySQL takes them.
 #[doc(hidden)]
-pub fn set_of_labels<T: SetText, S: Serializer>(name: &str, labels: &[&str], value: &T, serializer: S) -> Result<S::Ok, S::Error> {
-    let text = value.set_text();
-    let other = text.filter(|text| !text.is_empty()).and_then(|text| text.split(',').find(|label| !labels.contains(label)));
-    if let Some(other) = other {
-        return Err(serde::ser::Error::custom(format!("the member {name} is a SET of {}, and holds {other:?}", labels.iter().map(|label| format!("{label:?}")).collect::<Vec<_>>().join(", "))));
+pub fn set_text(labels: impl Iterator<Item = impl AsRef<str>>) -> String {
+    let mut text = String::new();
+    for (i, label) in labels.enumerate() {
+        text.push_str(if i > 0 { "," } else { "" });
+        text.push_str(label.as_ref());
     }
-    text.serialize(serializer)
+    text
+}
+
+/// A SET member's value, or one that may be NULL.
+#[doc(hidden)]
+pub trait SetValue {
+    fn text(&self) -> Option<String>;
+}
+
+impl<T: crate::Enum> SetValue for Vec<T> {
+    fn text(&self) -> Option<String> {
+        Some(set_text(self.iter().map(|value| value.label())))
+    }
+}
+
+impl SetValue for Vec<String> {
+    fn text(&self) -> Option<String> {
+        Some(set_text(self.iter()))
+    }
+}
+
+impl<T: SetValue> SetValue for Option<T> {
+    fn text(&self) -> Option<String> {
+        self.as_ref().and_then(SetValue::text)
+    }
+}
+
+/// Writes a SET member of a `::row(…)` or `::rows(…)` struct.
+#[doc(hidden)]
+pub fn set_wire<T: SetValue, S: Serializer>(value: &T, serializer: S) -> Result<S::Ok, S::Error> {
+    value.text().serialize(serializer)
 }
 
 /// How a field of a `::row(…)` or `::rows(…)` struct is written inside the JSON parameter for a
@@ -1505,6 +1538,16 @@ mod tests {
         assert_eq!(sent(serde_json::json!([row("1.505", "00:00")])).unwrap_err(), "the parameter orders: the member price keeps 2 digits after the point, so 1.505 would be rounded");
         let one = held_rows("order", false, &Form::Any, &rules, &row("1", "23:59:59.9996")).0;
         assert_eq!(one.unwrap(), r#"{"at":"23:59:59.999","price":"1"}"#);
+    }
+
+    #[test]
+    fn a_crates_own_set_is_a_list_of_its_labels_or_their_text() {
+        let sent = |rows: serde_json::Value| held_rows("shifts", true, &Form::Any, &[("days", Rule::Set(&["mon", "tue"]))], &rows).0;
+        let row = |days: serde_json::Value| serde_json::json!({ "days": days });
+        assert_eq!(sent(serde_json::json!([row(["tue", "mon"].into()), row("tue,mon".into()), row(serde_json::json!([])), row("".into()), row(().into())])).unwrap(), r#"[{"days":"tue,mon"},{"days":"tue,mon"},{"days":""},{"days":""},{"days":null}]"#);
+        for (days, held) in [(serde_json::json!(["mon", "fri"]), "fri"), (serde_json::json!(["mon,tue"]), "mon,tue"), ("mon,fri".into(), "fri")] {
+            assert_eq!(sent(serde_json::json!([row(days)])).unwrap_err(), format!("the parameter shifts: the member days is a SET of \"mon\", \"tue\", and holds {held:?}"));
+        }
     }
 
     #[test]

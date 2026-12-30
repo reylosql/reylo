@@ -1,4 +1,4 @@
-392 exact, 34 refused, 0 wrong, 4 of JSON with no schema, 10 writes of a value whose read is refused
+404 exact, 34 refused, 0 wrong, 4 of JSON with no schema, 10 writes of a value whose read is refused
 
 refused | varchar_bin | every value | A column list says what each key holds: its type and `not null`. `collate` belongs to the table's definition. | member
 refused | date | '0000-00-00' | unexpected null; try decoding as an `Option` | column

@@ -1405,6 +1405,12 @@ fn bind_declared(index: usize, name: &str, shape: &types::Shape, v: TokenStream,
             };
             each(shape, quote!(#array::items(#v)), element)
         }
+        types::Shape::Set(element) => {
+            let array = format_ident!("__ReyloArray{}_{}", index, depth);
+            items.push(nesting(index, name, depth, shape));
+            let inner = bind_declared(index, name, element, quote!(v), depth + 1, items, text);
+            quote!(::reylo::__private::set_text(#array::items(#v).iter().map(|v| #inner)))
+        }
         // Text keeps the field's own conversion before falling back to an enum label.
         types::Shape::Leaf { .. } if text => {
             let ident = format_ident!("__ReyloText{}", index);
@@ -1432,7 +1438,7 @@ fn enum_of(index: usize, name: &str, shape: &types::Shape, written: &syn::Type, 
                 ty = quote!(<#ty as #option>::Inner);
                 level = inner;
             }
-            types::Shape::Vec(inner) | types::Shape::Nested(inner) => {
+            types::Shape::Vec(inner) | types::Shape::Nested(inner) | types::Shape::Set(inner) => {
                 items.push(nesting(index, name, depth, level));
                 let array = format_ident!("__ReyloArray{}_{}", index, depth);
                 ty = quote!(<#ty as #array>::Item);
@@ -1461,6 +1467,7 @@ fn nesting(index: usize, name: &str, depth: usize, shape: &types::Shape) -> Toke
     let array = match shape {
         types::Shape::Vec(_) => Some(("is an array, and takes a `Vec`", quote!(T))),
         types::Shape::Nested(_) => Some(("is an array of any number of dimensions, and takes a `Vec<reylo::Nested<…>>`", quote!(::reylo::Nested<T>))),
+        types::Shape::Set(_) => Some(("is a SET, and takes a `Vec`", quote!(T))),
         types::Shape::Option(_) | types::Shape::Leaf { .. } => None,
     };
     if let Some((takes, held)) = array {
@@ -1515,6 +1522,11 @@ fn bind_shape(index: usize, shape: &types::Shape, v: TokenStream, depth: usize, 
             let array = format_ident!("__ReyloArray{}_{}", index, depth);
             let inner = bind_shape(index, inner, quote!(v), depth + 1, convert);
             each(shape, quote!(#array::items(#v)), inner)
+        }
+        types::Shape::Set(inner) => {
+            let array = format_ident!("__ReyloArray{}_{}", index, depth);
+            let inner = bind_shape(index, inner, quote!(v), depth + 1, convert);
+            quote!(::reylo::__private::set_text(#array::items(#v).iter().map(|v| #inner)))
         }
         types::Shape::Leaf { .. } => convert(v),
     }

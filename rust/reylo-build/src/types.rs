@@ -105,6 +105,8 @@ pub enum Shape {
     Vec(Box<Shape>),
     /// An array of any number of dimensions, of what it holds at the innermost: a `Vec` of `reylo::Nested`.
     Nested(Box<Shape>),
+    /// A MySQL SET: a `Vec` of its labels, which MySQL sends and takes as one text, joined by commas.
+    Set(Box<Shape>),
 }
 
 impl Shape {
@@ -128,7 +130,7 @@ impl Shape {
                 let t = s.ty();
                 quote!(::core::option::Option<#t>)
             }
-            Shape::Vec(s) => {
+            Shape::Vec(s) | Shape::Set(s) => {
                 let t = s.ty();
                 quote!(::std::vec::Vec<#t>)
             }
@@ -156,6 +158,8 @@ impl Shape {
                 quote!(::std::vec::Vec<#t>)
             }
             Shape::Nested(_) => self.pg_binary(quote!(v)).0,
+            // Whatever the column's collation, as sqlx 0.8 does not read it.
+            Shape::Set(_) => quote!(::reylo::Exact<::std::string::String>),
         }
     }
 
@@ -163,7 +167,7 @@ impl Shape {
     pub fn innermost(&self) -> (&TokenStream2, &Leaf) {
         match self {
             Shape::Leaf { ty, leaf, .. } => (ty, leaf),
-            Shape::Option(s) | Shape::Vec(s) | Shape::Nested(s) => s.innermost(),
+            Shape::Option(s) | Shape::Vec(s) | Shape::Nested(s) | Shape::Set(s) => s.innermost(),
         }
     }
 
@@ -174,14 +178,14 @@ impl Shape {
             Shape::Vec(element) => Some(element.decode_ty()),
             Shape::Option(s) => s.element_decode_ty(),
             // Its decode type checks its element itself.
-            Shape::Leaf { .. } | Shape::Nested(_) => None,
+            Shape::Leaf { .. } | Shape::Nested(_) | Shape::Set(_) => None,
         }
     }
 
     /// Whether the value is, or may be, an array of any number of dimensions.
     pub fn nests(&self) -> bool {
         match self {
-            Shape::Leaf { .. } => false,
+            Shape::Leaf { .. } | Shape::Set(_) => false,
             Shape::Option(s) | Shape::Vec(s) => s.nests(),
             Shape::Nested(_) => true,
         }
@@ -191,7 +195,7 @@ impl Shape {
     pub fn enumeration(&self) -> Option<&EnumRef> {
         match self {
             Shape::Leaf { enumeration, .. } => enumeration.as_ref(),
-            Shape::Option(s) | Shape::Vec(s) | Shape::Nested(s) => s.enumeration(),
+            Shape::Option(s) | Shape::Vec(s) | Shape::Nested(s) | Shape::Set(s) => s.enumeration(),
         }
     }
 
@@ -200,7 +204,7 @@ impl Shape {
         match self {
             Shape::Leaf { leaf: Leaf::Via(codec), .. } => Some(*codec),
             Shape::Leaf { .. } => None,
-            Shape::Option(s) | Shape::Vec(s) | Shape::Nested(s) => s.bound_via(),
+            Shape::Option(s) | Shape::Vec(s) | Shape::Nested(s) | Shape::Set(s) => s.bound_via(),
         }
     }
 
@@ -208,7 +212,7 @@ impl Shape {
     pub fn declared(&self) -> bool {
         match self {
             Shape::Leaf { leaf, .. } => matches!(leaf, Leaf::Declared(_)),
-            Shape::Option(s) | Shape::Vec(s) | Shape::Nested(s) => s.declared(),
+            Shape::Option(s) | Shape::Vec(s) | Shape::Nested(s) | Shape::Set(s) => s.declared(),
         }
     }
 
@@ -217,7 +221,7 @@ impl Shape {
         match self {
             Shape::Leaf { leaf, .. } => matches!(leaf, Leaf::Plain | Leaf::Composite | Leaf::Json(_) | Leaf::Declared(_)),
             Shape::Option(s) | Shape::Vec(s) => s.decoded_as_is(),
-            Shape::Nested(_) => false,
+            Shape::Nested(_) | Shape::Set(_) => false,
         }
     }
 
@@ -243,6 +247,10 @@ impl Shape {
                 quote!({ let mut out = ::std::vec::Vec::new(); for v in #v { out.push(#inner); } out })
             }
             Shape::Nested(_) => self.pg_binary(v).1,
+            Shape::Set(s) => {
+                let inner = if s.decoded_as_is() { quote!(::std::string::String::from(v)) } else { s.decode(quote!(v), column) };
+                quote!({ let mut out = ::std::vec::Vec::new(); for v in ::reylo::__private::set_labels(&#v.0) { out.push(#inner); } out })
+            }
         }
     }
 
@@ -269,6 +277,10 @@ impl Shape {
                 let inner = s.encode_leaves(quote!(v), f);
                 quote!(::reylo::__private::BindNested(::reylo::__private::nest_ref(#v, &mut |v| #inner)))
             }
+            Shape::Set(s) => {
+                let inner = s.encode_leaves(quote!(v), f);
+                quote!(::reylo::__private::set_text((#v).iter().map(|v| #inner)))
+            }
         }
     }
 
@@ -280,7 +292,7 @@ impl Shape {
                 let inner = s.map_leaves(quote!(v), f);
                 quote!(match #v { ::core::option::Option::Some(v) => ::core::option::Option::Some(#inner), ::core::option::Option::None => ::core::option::Option::None })
             }
-            Shape::Vec(s) => {
+            Shape::Vec(s) | Shape::Set(s) => {
                 let inner = s.map_leaves(quote!(v), f);
                 quote!(#v.into_iter().map(|v| #inner).collect::<::std::vec::Vec<_>>())
             }
@@ -338,6 +350,7 @@ impl Shape {
                 let known = element.decode_ty();
                 (quote!(::reylo::__private::#codec<#ty, #known>), mapped)
             }
+            Shape::Set(_) => unreachable!("a SET is MySQL's"),
             Shape::Option(inner) => {
                 let (inner_ty, inner_unwrap) = inner.pg_binary(quote!(o));
                 let mapped = if inner_unwrap.to_string() == "o" {
@@ -361,6 +374,7 @@ impl Shape {
                 let hint = "is an array of any number of dimensions: write its type as `Vec<reylo::Nested<…>>`";
                 s.leaf_of(&generic_arg(&generic_arg(written, "Vec", name, hint)?, "Nested", name, hint)?, name)
             }
+            Shape::Set(s) => s.leaf_of(&generic_arg(written, "Vec", name, "is a SET: write its type as `Vec<…>`")?, name),
         }
     }
 }
@@ -804,6 +818,16 @@ impl Types {
                 return Ok(if self.nests(t) { Shape::Nested(element) } else { Shape::Vec(element) });
             }
         }
+        if self.is_set(t) {
+            return Ok(Shape::Set(Box::new(match self.set_labels(t) {
+                Some(labels) => {
+                    let reference = self.list_enum(&labels, &label.element());
+                    Shape::Leaf { ty: { let i = &reference.ident; quote!(#i) }, leaf: Leaf::Label, enumeration: Some(reference) }
+                }
+                // One whose labels the statement or the catalog hides.
+                None => Shape::Leaf { ty: quote!(::std::string::String), leaf: Leaf::Plain, enumeration: None },
+            })));
+        }
         // Inside a `::row`/`::rows` struct, a JSON member is already serialized as JSON: its inner
         // schema type (or `serde_json::Value`) directly, with no `sqlx::types::Json` wrapper.
         if at == Use::StructField {
@@ -864,6 +888,10 @@ impl Types {
             (_, other) => other,
         };
         Ok(Shape::Leaf { ty, leaf, enumeration: None })
+    }
+
+    fn is_set(&self, t: &Type) -> bool {
+        self.dialect == Dialect::Mysql && t.label.as_deref() == Some("set") && matches!(t.kind, Kind::Array(_))
     }
 
     /// Whether a list's values are text, which a Rust enum can stand for.
@@ -1197,11 +1225,9 @@ impl Types {
             // Read through `reylo::Exact`: one of more digits than a Decimal holds is an error, where sqlx's own
             // decoder rounds it.
             Kind::Decimal(_) => (self.decimal(label)?, Leaf::Exact),
-            // A SET is its elements joined by commas, as MySQL sends them. Text is read through
-            // `reylo::Exact`, which reads it whatever its collation, as sqlx 0.8 does not.
+            // Read through `reylo::Exact`, which reads text whatever its collation, as sqlx 0.8 does not.
             Kind::String(_) => (quote!(::std::string::String), Leaf::Exact),
             Kind::Enum(e) | Kind::Literal(e) => self.mysql(&e.ty, place)?,
-            Kind::Array(_) if name == "set" => (quote!(::std::string::String), Leaf::Exact),
             Kind::Bytes(_) => (quote!(::std::vec::Vec<u8>), Leaf::Plain),
             // MySQL 9's VECTOR: packed little-endian f32 values. sqlx 0.8 rejects MySQL's 0xf2
             // column type before any decoder runs; sqlx 0.9.1+ supports it.
@@ -1880,15 +1906,12 @@ impl Types {
     /// The function that writes the member or composite field `key` of `t` and refuses a value the database would
     /// change without an error, for a field that is an `Option` where it is `nullable`.
     fn checked_writer(&mut self, t: &Type, key: &str, nullable: bool) -> Option<String> {
-        let (value, bound, call) = match (&self.based(t).kind, nullable) {
+        let (value, call) = match (&self.based(t).kind, nullable) {
             // Every database reads JSON's own null inside the rows as SQL NULL, and the statement passes over a
             // row where a member declared `not null` is NULL.
-            (Kind::Json(_), true) => (quote!(::core::option::Option<T>), quote!(::reylo::serde::Serialize), quote!(json_member(#key, value.as_ref(), serializer))),
-            (Kind::Json(_), false) => (quote!(T), quote!(::reylo::serde::Serialize), quote!(json_member(#key, ::core::option::Option::Some(value), serializer))),
-            _ => {
-                let labels = self.set_labels(t)?;
-                (quote!(T), quote!(::reylo::__private::SetText), quote!(set_of_labels(#key, &[#(#labels),*], value, serializer)))
-            }
+            (Kind::Json(_), true) => (quote!(::core::option::Option<T>), quote!(json_member(#key, value.as_ref(), serializer))),
+            (Kind::Json(_), false) => (quote!(T), quote!(json_member(#key, ::core::option::Option::Some(value), serializer))),
+            _ => return None,
         };
         let kept = call.to_string();
         if let Some(writer) = self.codec_wrappers.get(&kept) {
@@ -1896,7 +1919,7 @@ impl Types {
         }
         let writer = format_ident!("__reylo_member_{}", self.codec_wrappers.len());
         self.items.push(quote! {
-            fn #writer<T: #bound, S: ::reylo::serde::Serializer>(value: &#value, serializer: S) -> ::core::result::Result<S::Ok, S::Error> {
+            fn #writer<T: ::reylo::serde::Serialize, S: ::reylo::serde::Serializer>(value: &#value, serializer: S) -> ::core::result::Result<S::Ok, S::Error> {
                 ::reylo::__private::#call
             }
         });
@@ -1994,8 +2017,8 @@ impl Types {
     fn set_labels(&self, t: &Type) -> Option<Vec<String>> {
         let t = self.based(t);
         let Kind::Array(set) = &t.kind else { return None };
-        let (Kind::Enum(of) | Kind::Literal(of)) = &set.element.ty.kind else { return None };
-        (self.dialect == Dialect::Mysql && t.label.as_deref() == Some("set")).then(|| of.values.iter().map(|label| label.value.clone()).collect())
+        let labels: Vec<String> = set.element.ty.list().filter(|_| self.is_set(&t))?.texts().map(String::from).collect();
+        (!labels.is_empty()).then_some(labels)
     }
 
     fn wire_field(&mut self, t: &Type, key: &str, field: &Ident, ty: &TokenStream2, nullable: bool, omit: bool) -> TokenStream2 {
@@ -2103,6 +2126,9 @@ impl Types {
             }
             Dialect::Mysql => {
                 let name = t.label.as_deref().unwrap_or_default();
+                if self.is_set(t) {
+                    return Some("::reylo::__private::set_wire");
+                }
                 let is_bit1 = matches!(&t.kind, Kind::Array(a) if name == "bit" && a.size.as_ref().and_then(|s| s.exact) == Some(1));
                 let needs = matches!(
                     &t.kind,
@@ -3342,6 +3368,7 @@ mod tests {
         // MySQL's BIT is still a truth value or its bits as a u64.
         let mysql_bit = |n: u64| Type { kind: Kind::Array(reylo_engine_core::types::ArrayType { size: Some(reylo_engine_core::types::Size::exact(n)), ..reylo_engine_core::types::ArrayType::of(Slot::non_null(Type::boolean())) }), ..Type::boolean() }.named("bit");
         assert_eq!(column_with(Dialect::Mysql, on, &mysql_bit(1)), Ok(("bool".into(), true)));
+        assert_eq!(column_with(Dialect::Mysql, on, &Type::array(Slot::non_null(Type::string())).named("set")), Ok(("::std::vec::Vec<::std::string::String>".into(), true)));
         assert_eq!(column_with(Dialect::Mysql, on, &mysql_bit(8)), Ok(("u64".into(), true)));
     }
 
@@ -3674,10 +3701,10 @@ mod tests {
         assert!(all.contains("#[serde(rename=\"note\")]pubnote:::core::option::Option<::std::string::String>"), "{all}");
         assert!(all.contains("#[serde(rename=\"raw\",serialize_with=\"::reylo::__private::mysql_wire\")]pubraw:::std::vec::Vec<u8>"), "{all}");
         assert!(all.contains("#[serde(rename=\"at\",serialize_with=\"::reylo::__private::mysql_wire\")]pubat:::reylo::sqlx::types::chrono::DateTime<::reylo::sqlx::types::chrono::Utc>"), "{all}");
-        // A geometry is its bytes, in hexadecimal as binary data is, and a SET its labels as text.
+        // A geometry is its bytes, in hexadecimal as binary data is, and a SET a list of its labels.
         assert!(all.contains("#[serde(rename=\"spot\",serialize_with=\"::reylo::__private::mysql_wire\")]pubspot:::std::vec::Vec<u8>"), "{all}");
-        assert!(all.contains("::reylo::__private::set_of_labels(\"tags\",&[\"a\",\"b\"],value,serializer)"), "{all}");
-        assert!(all.contains("#[serde(rename=\"tags\",serialize_with=\"__reylo_member_0\")]pubtags:::std::string::String"), "{all}");
+        assert!(all.contains("#[serde(rename=\"tags\",serialize_with=\"::reylo::__private::set_wire\")]pubtags:::std::vec::Vec<Tag>"), "{all}");
+        assert!(all.contains("pubenumTag{"), "{all}");
 
         let mysql_opt = Type::array(Slot::non_null(Type::structure(vec![
             Field { optional: true, ..Field::new("status", Type::string().named("varchar"), false) },
