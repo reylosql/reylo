@@ -104,11 +104,18 @@ export function prepareRows(name: string, type: RowsType, value: unknown, dialec
  * A JSON member's value as a JSON parameter of its own is written (src/values.ts, `writeJson`),
  * where the rows go to the database as JSON text: it reads a value's `toJSON()` (a Date's) with
  * the key a value alone has, and leaves out a key whose value is undefined. Postgres takes the rows
- * as they are, and writes them so.
+ * as they are, and writes them so, but for a value written as another, which may be JSON's null: a
+ * member that takes no null has no such value, and the database would read SQL's NULL there.
  */
 function jsonMember(f: RowField, v: unknown, dialect: Dialect, fail: (message: string) => never): unknown {
-  return dialect !== "postgres" && f.type.kind === "json" ? new Raw(writeJson(v, dialect, fail)!) : v;
+  if (!rewritten(v) && (f.type.kind !== "json" || dialect === "postgres")) return v;
+  const text = writeJson(v, dialect, fail) ?? fail(`is ${f.written}, which holds a JSON value, and its toJSON() gives none.`);
+  if (text === "null" && !f.nullable) fail(`is ${f.written} not null, and its value is written as JSON's null${f.optional ? "; leave the key out for the column's default" : ""}.`);
+  return new Raw(text);
 }
+
+/** Whether JSON.stringify may write `v` as null: a null a schema's check read, what a `toJSON()` gives (an invalid Date's is null), or the text JSON.rawJSON holds. */
+const rewritten = (v: unknown): boolean => v === null || typeof (v as { toJSON?: unknown }).toJSON === "function" || (JSON as { isRawJSON?: (v: unknown) => boolean }).isRawJSON?.(v) === true;
 
 /**
  * The statement with each list of a structured parameter written again for the keys present
