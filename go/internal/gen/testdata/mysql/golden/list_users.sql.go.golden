@@ -22,7 +22,8 @@ type ListUsersRow struct {
 }
 
 // ListUsersRole is one of the values its column allows.
-type ListUsersRole string
+// It is the same type as GetUserRole.
+type ListUsersRole = GetUserRole
 
 const (
 	ListUsersRoleAdmin  ListUsersRole = "admin"

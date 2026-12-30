@@ -10,6 +10,7 @@ import (
 	"fmt"
 	"iter"
 	"math"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -143,13 +144,38 @@ func (f JSONFloat) MarshalJSON() ([]byte, error) {
 	return json.Marshal(float64(f))
 }
 
+// reyloByName puts each name's target where its column is, and skip where a column is none of theirs. A
+// statement that selects * returns its table's columns in the table's order, which can be another on
+// another database, beside any added since this code was generated.
+func reyloByName(columns, names []string, targets []any, skip any) ([]any, error) {
+	placed, found := make([]any, len(columns)), make([]bool, len(names))
+	for i, column := range columns {
+		j := i
+		if j >= len(names) || names[j] != column {
+			j = slices.Index(names, column)
+		}
+		if j < 0 {
+			placed[i] = skip
+			continue
+		}
+		if found[j] {
+			return nil, fmt.Errorf("reylo: two columns are named %q: alias one", column)
+		}
+		placed[i], found[j] = targets[j], true
+	}
+	if j := slices.Index(found, false); j >= 0 {
+		return nil, fmt.Errorf("reylo: no column is named %q: run reylo generate again on this database's schema", names[j])
+	}
+	return placed, nil
+}
+
 // reyloDateTime declares a date, a datetime or a smalldatetime, whose value reyloWallClockArg gives: as a
 // datetime2 where the type doesn't hold the value, which SQL Server would otherwise round to one it does,
 // or refuse.
 func reyloDateTime(typ string, v any) reyloParam {
 	t, ok := v.(time.Time)
 	if !ok {
-		return reyloParam{typ, nil}
+		return reyloParam{typ, v}
 	}
 	held := false
 	switch {
@@ -210,6 +236,11 @@ func reyloDeclared(statement string, params ...reyloParam) []any {
 	return args
 }
 
+// reyloDiscard is the destination of a column with nothing to read.
+type reyloDiscard struct{}
+
+func (reyloDiscard) Scan(any) error { return nil }
+
 // reyloNVarChar declares text of a column that holds up to n UTF-16 code units.
 func reyloNVarChar(n int, v *string) reyloParam {
 	if v == nil {
@@ -220,6 +251,14 @@ func reyloNVarChar(n int, v *string) reyloParam {
 		length += utf16.RuneLen(r)
 	}
 	return reyloSized("nvarchar", n, length, *v)
+}
+
+// reyloParseClock reads a time of day as its text: go-mssqldb gives it as a time.Time.
+func reyloParseClock(src any) (string, error) {
+	if t, ok := src.(time.Time); ok {
+		return t.Format("15:04:05.9999999"), nil
+	}
+	return reyloText(src)
 }
 
 // reyloParseJSON reads a JSON document into the type the statement's analysis gave it.
@@ -236,21 +275,23 @@ func reyloParseJSON[T any](src any) (T, error) {
 // reyloParseSQLServerUUID reads a UUID: SQL Server's driver gives a uniqueidentifier's 16 bytes in SQL Server's
 // order, its first three groups little-endian, as it does unless its DSN sets guid conversion.
 func reyloParseSQLServerUUID(src any) (uuid.UUID, error) {
+	var u uuid.UUID
 	switch v := src.(type) {
 	case []byte:
 		if len(v) == 16 {
-			var u uuid.UUID
 			copy(u[:], v)
 			u[0], u[1], u[2], u[3] = u[3], u[2], u[1], u[0]
 			u[4], u[5] = u[5], u[4]
 			u[6], u[7] = u[7], u[6]
 			return u, nil
 		}
-		return uuid.ParseBytes(v)
+		err := u.UnmarshalText(v)
+		return u, err
 	case string:
-		return uuid.Parse(v)
+		err := u.UnmarshalText([]byte(v))
+		return u, err
 	}
-	return uuid.UUID{}, fmt.Errorf("reylo: the driver gave %T where a UUID was expected", src)
+	return u, fmt.Errorf("reylo: the driver gave %T where a UUID was expected", src)
 }
 
 // reyloParseTime reads an instant: the driver's time.Time, or its text, which MySQL's driver gives unless
@@ -315,6 +356,18 @@ func reyloScanIntoNull[T any](dst **T, read func(any) (T, error)) sql.Scanner {
 		*dst = &v
 		return nil
 	})
+}
+
+// reyloScanNamed fills targets from the row's columns of those names.
+func reyloScanNamed(rows *sql.Rows, names []string, targets ...any) error {
+	columns, err := rows.Columns()
+	if err != nil {
+		return err
+	}
+	if targets, err = reyloByName(columns, names, targets, reyloDiscard{}); err != nil {
+		return err
+	}
+	return rows.Scan(targets...)
 }
 
 // reyloScanOrNil fills a field whose nil is the null, a slice or raw JSON, through a reader of the
