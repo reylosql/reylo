@@ -4,11 +4,11 @@
 
 use crate::analyze::{Lease, Session, SessionKey, Sessions};
 use crate::ts_module::{compiled_text, marks_of, module_imports, module_libraries, place, raw_argument, ModuleInput};
-use crate::ts_packages::{geojson_types_problem, library_problem, normalize_path, package_dir_or_self, relative_posix};
+use crate::ts_packages::{geojson_types_problem, library_problem, normalize_path, own_temporal, package_dir_or_self, relative_posix};
 use crate::ts_pieces::{module_statement, FORMAT};
 use crate::typescript::{
     analysis_with_bases, cardinality_type, export_name, full_doc_comment, full_module_types, items, js_string,
-    leading_comment, reylo_import, standard_query, statement_after, strip_comments, without_mark, TypeOptions, RESERVED, UNTYPED,
+    leading_comment, lib_references, reylo_import, standard_query, statement_after, strip_comments, without_mark, TypeOptions, RESERVED, UNTYPED,
 };
 use reylo_build::generate::{cacheable, forget_entry, matching, needs_recheck, newest_entry, rank, read_entry, write_entry};
 use reylo_engine::project::{self, Project};
@@ -255,9 +255,18 @@ async fn generate(inputs: &[String], out: &Path, base: &Path, url: Option<&str>)
     }
     let mut lines: Vec<String> = vec![
         format!("{MARK} from {}: edit the queries and run it again, never this file.", from.join(", ")),
-        r#"import * as reylo from "reylo/module";"#.to_string(),
-        reylo_import(&all_type_refs),
     ];
+    let libs = lib_references(&all_type_refs, own_temporal(out_dir));
+    if !libs.is_empty() {
+        // A TypeScript older than these libs refuses a reference to one, where the project declares
+        // what they hold itself. The refusal is ignored, and with it any on the next line that is no
+        // comment, so that line is an empty one.
+        lines.push("// @ts-ignore: before TypeScript 6, declare these globals in your project".to_string());
+        lines.extend(libs);
+        lines.push("export {};".to_string());
+    }
+    lines.push(r#"import * as reylo from "reylo/module";"#.to_string());
+    lines.push(reylo_import(&all_type_refs));
     for imp in unique_imports {
         lines.push(imp.to_string());
     }
