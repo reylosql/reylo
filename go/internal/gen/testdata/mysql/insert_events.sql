@@ -1,0 +1,1 @@
+insert into events :events::rows(payload json('{"type":"object","properties":{"kind":{"enum":["click","key"]},"x":{"type":"integer"},"v":{"enum":[1,2]},"note":{"type":["string","null"]},"memo":{"type":["string","null"]},"labels":{"type":"object","properties":{"env":{"type":"string"}},"required":["env"],"additionalProperties":{"type":"string"}}},"required":["kind"]}') not null)

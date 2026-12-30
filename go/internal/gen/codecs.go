@@ -8,7 +8,7 @@ import (
 
 // Codecs are the Go types go.codecs in the project file gives a family of values, each its import path
 // and its name, as `go doc` takes it. A family left out is empty and keeps its default. The engine
-// checks each is one its family takes (GoCodecs in engine/core/src/config.rs).
+// checks each is one its family takes (GoCodecs in engine/core/src/codecs.rs).
 type Codecs struct {
 	Decimal  string `json:"decimal"`
 	UUID     string `json:"uuid"`
@@ -70,6 +70,10 @@ func (p *pkg) codec(t *Type) string {
 	case "datetime":
 		return choice(p.codecs.Datetime, "time.Time", "time.Time")
 	case "instant", "zoned_datetime":
+		if p.dialect == "mysql" {
+			// A TIMESTAMP, which MySQL describes a parameter for as a DATETIME.
+			return choice(p.codecs.Datetime, "", "time.Time")
+		}
 		return choice(p.codecs.Instant, "time.Time", "time.Time")
 	case "duration":
 		// Exact on pgx: months, days and microseconds apart, since a month has no fixed length. MySQL's

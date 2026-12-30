@@ -5,6 +5,7 @@ package db
 import (
 	"context"
 
+	"cloud.google.com/go/civil"
 	"github.com/shopspring/decimal"
 )
 
@@ -20,14 +21,25 @@ type InsertInvoicesInvoice struct {
 	ID       int64            `json:"id"`
 	Total    decimal.Decimal  `json:"total"`
 	Discount *decimal.Decimal `json:"discount"`
-	Due      string           `json:"due"`
-	SentAt   string           `json:"sent_at"`
-	SeenAt   string           `json:"seen_at"`
+	Due      civil.Date       `json:"due"`
+	SentAt   civil.DateTime   `json:"sent_at"`
+	SeenAt   civil.DateTime   `json:"seen_at"`
+}
+
+func (r InsertInvoicesInvoice) reyloMembers() []reyloMember {
+	return []reyloMember{
+		{name: "id", value: r.ID},
+		{name: "total", value: reyloDecimalText(&r.Total)},
+		{name: "discount", value: reyloDecimalText(r.Discount), null: true},
+		{name: "due", value: r.Due},
+		{name: "sent_at", value: reyloCivilMicros(&r.SentAt)},
+		{name: "seen_at", value: reyloCivilMicros(&r.SeenAt)},
+	}
 }
 
 // Run runs the statement and returns the number of rows it changed.
 func (q InsertInvoicesQuery) Run(ctx context.Context, db DBTX) (int64, error) {
-	res, err := db.ExecContext(ctx, insertInvoicesSQL, reyloJSONArg(reyloOrEmpty(q.Invoices)))
+	res, err := db.ExecContext(ctx, insertInvoicesSQL, reyloRowsArg("insert_invoices.sql: parameter :invoices", reyloOrEmpty(q.Invoices), false))
 	if err != nil {
 		return 0, err
 	}

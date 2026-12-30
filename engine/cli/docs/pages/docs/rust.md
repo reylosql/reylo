@@ -6,22 +6,22 @@ Reylo types each SQL statement from your live database at compile time and runs 
 
 ```rust
 let id: i32 = 1;
-let user = reylo::query!("select name from users where id = $1", id)
+let user = reylo::sqlx::query!("select name from users where id = $1", id)
     .run(&pool)
     .await?;
 ```
 
-To name the row type, add methods, or reuse a query, attach `#[reylo::sql]` to a module:
+To name the row type, add methods, or reuse a query, attach `#[reylo::sqlx::sql]` to a module:
 
 ```rust
-#[reylo::sql("select id, name, email from users where id = :id::int")]
+#[reylo::sqlx::sql("select id, name, email from users where id = :id::int")]
 pub mod get_user {}
 
 // user: Option<get_user::Row>
 let user = get_user::Query { id: 1 }.run(&pool).await?;
 ```
 
-Both macros type a query the same way at compile time, share one offline cache, and run on sqlx. Pass `.run()` your sqlx pool, connection, or transaction.
+Both macros type a query the same way at compile time, share one offline cache, and run on sqlx. Pass `.run()` your sqlx pool, connection, or transaction. You can also use their short names, `reylo::query!` and `#[reylo::sql]`.
 
 If you already use sqlx's macros, [Reylo vs. sqlx](https://reylo.dev/docs/sqlx) compares the two and shows how to move.
 
@@ -62,7 +62,7 @@ features = [
   "bit-vec",       # bit and varbit as bit_vec::BitVec
   "pgvector",      # pgvector's vector as your pgvector crate's Vector, 0.4 or later,
                    # and halfvec as its HalfVector, with that crate's "halfvec" feature
-  "macros",        # the default; reylo::query!, #[reylo::sql], and #[reylo::reflect]
+  "macros",        # the default; reylo::sqlx::query!, #[reylo::sqlx::sql], and #[reylo::reflect]
   "migrate",       # the default; reylo::migrate!(), which runs your migrations
 ]
 ```
@@ -92,7 +92,7 @@ cargo add sqlx@0.8 --features runtime-tokio,postgres,time
 cargo add reylo --no-default-features --features sqlx_0_8,postgres,macros,migrate,jiff
 ```
 
-If you turn off default features, add `macros` to use `reylo::query!`, `#[reylo::sql]`, or `#[reylo::reflect]`. You need it on sqlx 0.8 too, even with `migrate` on. Reylo 0.13.0 doesn't have the `macros` feature.
+If you turn off default features, add `macros` to use `reylo::sqlx::query!`, `#[reylo::sqlx::sql]`, or `#[reylo::reflect]`. You need it on sqlx 0.8 too, even with `migrate` on. Reylo 0.13.0 doesn't have the `macros` feature.
 
 Extra rules on sqlx 0.8:
 
@@ -198,28 +198,28 @@ Pass positional arguments, or bind a named parameter to a local variable or an e
 ```rust
 let id: i32 = 1;
 
-let user = reylo::query!("select name from users where id = $1", id)
+let user = reylo::sqlx::query!("select name from users where id = $1", id)
     .run(&pool).await?;
-let same = reylo::query!("select name from users where id = :id")
+let same = reylo::sqlx::query!("select name from users where id = :id")
     .run(&pool).await?;
-let other = reylo::query!("select name from users where id = :id", id = id + 1)
+let other = reylo::sqlx::query!("select name from users where id = :id", id = id + 1)
     .run(&pool).await?;
 ```
 
 - **SQL literal only.** The first argument must be a string literal. Values are bound, not interpolated.
 - **One placeholder style.** Use `$1` on Postgres, `?` on MySQL and SQLite, or `?1` on SQLite. All three accept `:name`. Don't mix positional and named parameters or leave gaps in the numbering.
 - **Arguments by value.** Text parameters take `&str`. Owned arguments move into the query.
-- **Enum parameters.** An inline `query!` can't name its own enum, but `#[reylo::sql]` with declared `Params` can. Import `reylo::Enum`. Then pass `kind.cast()` for an enum parameter, or `kind.label()` for text.
+- **Enum parameters.** An inline `query!` can't name its own enum, but `#[reylo::sqlx::sql]` with declared `Params` can. Import `reylo::Enum`. Then pass `kind.cast()` for an enum parameter, or `kind.label()` for text.
 - **Results.** Calling `.run()` returns `Row`, `Option<Row>`, `Vec<Row>`, or a `u64` count of affected rows. A query that returns many rows also has `.stream(&pool)`.
-- **Local row types.** Each `reylo::query!` defines its own row type. Use `#[reylo::sql]` to return a named `Row` from a function, supply custom types, or add an `impl` block.
-- **Structured inputs.** A parameter that's a `::row(…)` or `::rows(…)`, a Postgres composite, or a typed JSON object needs `#[reylo::sql]`. A `query!` call can't name its generated type.
+- **Local row types.** Each `reylo::sqlx::query!` defines its own row type. Use `#[reylo::sqlx::sql]` to return a named `Row` from a function, supply custom types, or add an `impl` block.
+- **Structured inputs.** A parameter that's a `::row(…)` or `::rows(…)`, a Postgres composite, or a typed JSON object needs `#[reylo::sqlx::sql]`. A `query!` call can't name its generated type.
 
 ## Named modules
 
-The `#[reylo::sql]` attribute takes named parameters only and fills the module with the statement's types.
+The `#[reylo::sqlx::sql]` attribute takes named parameters only and fills the module with the statement's types.
 
 ```rust
-#[reylo::sql("select id, name, email from users where id = :id::int")]
+#[reylo::sqlx::sql("select id, name, email from users where id = :id::int")]
 pub mod get_user {
     // written by the attribute:
 
@@ -242,7 +242,7 @@ Each `:name` in the statement is a field of `Query`.
 A parameter's type comes from its cast, or from where the statement uses it. It can appear more than once. Reylo then takes the narrowest type that fits every use, and makes it nullable only when every use allows null. Text is a `&str`. An array is a `Vec`, with no `Option` elements. To accept null, cast to `nullable(…)`, which makes the field an `Option`:
 
 ```rust
-#[reylo::sql("
+#[reylo::sqlx::sql("
     select id, title from posts
     where user_id = coalesce(:user_id::nullable(int), user_id)
     order by id
@@ -263,7 +263,7 @@ impl From<UserId> for i32 {
     fn from(id: UserId) -> i32 { id.0 }
 }
 
-#[reylo::sql("select id, title from posts where user_id = :user_id::int order by id")]
+#[reylo::sqlx::sql("select id, title from posts where user_id = :user_id::int order by id")]
 pub mod posts_by {
     pub struct Params { pub user_id: crate::UserId }
 }
@@ -277,7 +277,7 @@ For a text or text-array parameter, a `#[reylo::reflect]` enum or a query's enum
 #[reylo::reflect("posts.status")]
 pub enum Publication {} // filled in: Draft, Published
 
-#[reylo::sql("select id from posts where status = :status order by id")]
+#[reylo::sqlx::sql("select id from posts where status = :status order by id")]
 pub mod posts_by_publication {
     pub struct Params { pub status: crate::Publication }
 }
@@ -308,7 +308,7 @@ pub enum UserRole {} // filled in: Admin, Member
 
 pub struct Member { pub id: i32, pub name: String, pub role: UserRole }
 
-#[reylo::sql("select id, name, role from users where id = :id::int")]
+#[reylo::sqlx::sql("select id, name, role from users where id = :id::int")]
 pub mod find_member {
     pub use crate::Member as Row;
 }
@@ -319,7 +319,7 @@ If a column can't convert into its field with `Into`, it fails to compile, and t
 A `Uuid` field also reads a column of bytes or text, with Reylo's `uuid` feature on:
 
 ```rust
-#[reylo::sql("select id, user_name from sessions where id = :id")]
+#[reylo::sqlx::sql("select id, user_name from sessions where id = :id")]
 pub mod get_session {
     pub struct Params { pub id: uuid::Uuid }
     pub struct Row { pub id: uuid::Uuid } // a bytea, BINARY(16), or CHAR(36) column
@@ -333,7 +333,7 @@ In `Params`, a `Uuid` for a text column is sent in lowercase with hyphens. Store
 To add a method to the row, implement it inside the module, which sees the items of the one around it:
 
 ```rust
-#[reylo::sql("select id, name, email from users where id = :id::int")]
+#[reylo::sqlx::sql("select id, name, email from users where id = :id::int")]
 pub mod get_contact {
     impl Row {
         pub fn label(&self) -> &str {
@@ -360,7 +360,7 @@ To read the rows one at a time as they arrive, call `.stream()` on a query that 
 ```rust
 use futures_util::TryStreamExt;
 
-#[reylo::sql("select id, title from posts where user_id = :user_id::int order by id")]
+#[reylo::sqlx::sql("select id, title from posts where user_id = :user_id::int order by id")]
 pub mod posts_by_user {}
 
 let mut posts = posts_by_user::Query { user_id: 1 }.stream(&pool);
@@ -376,7 +376,7 @@ Each database enum a statement reads or binds is an enum in its module.
 Its variants are its values in PascalCase. Call `.label()` to get a value as the database stores it:
 
 ```rust
-#[reylo::sql("select id, name from users where role = :role order by id")]
+#[reylo::sqlx::sql("select id, name from users where role = :role order by id")]
 pub mod users_by_role {}
 
 let admins = users_by_role::Query { role: users_by_role::UserRole::Admin }.run(&pool).await?;
@@ -387,7 +387,7 @@ A `text` column whose `CHECK` lists its values is an enum too, and so is a MySQL
 
 ```rust
 // posts.status text not null check (status in ('draft', 'published'))
-#[reylo::sql("select id, status from posts order by id")]
+#[reylo::sqlx::sql("select id, status from posts order by id")]
 pub mod post_statuses {}
 
 let rows = post_statuses::Query.run(&pool).await?;
@@ -399,7 +399,7 @@ Each module holds its own enum. To pass one query's value to another, call `.cas
 ```rust
 use reylo::Enum;
 
-#[reylo::sql("select id, role from users where id = :id::int")]
+#[reylo::sqlx::sql("select id, role from users where id = :id::int")]
 pub mod get_role {}
 
 let ada = get_role::Query { id: 1 }.run(&pool).await?.expect("ada");
@@ -409,10 +409,10 @@ let admins = users_by_role::Query { role: ada.role.cast() }.run(&pool).await?;
 A list of values also casts into any enum that has each of its values:
 
 ```rust
-#[reylo::sql("select id, case when published_at is not null then 'published' else 'draft' end as status from posts")]
+#[reylo::sqlx::sql("select id, case when published_at is not null then 'published' else 'draft' end as status from posts")]
 pub mod derived_statuses {}
 
-#[reylo::sql("update posts set status = :status where id = :id::int")]
+#[reylo::sqlx::sql("update posts set status = :status where id = :id::int")]
 pub mod set_status {}
 
 for post in derived_statuses::Query.run(&pool).await? {
@@ -426,7 +426,7 @@ To read a column into an enum of your own, write `Row` in the module with that f
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Role { Admin, Member }
 
-#[reylo::sql("select id, name, role from users where id = :id::int")]
+#[reylo::sqlx::sql("select id, name, role from users where id = :id::int")]
 pub mod get_member {
     pub struct Row {
         pub role: crate::Role,
@@ -443,7 +443,7 @@ The `#[reylo::reflect]` attribute checks an enum's variants against the database
 A JSON object the statement builds is a struct of its fields, in sqlx's `Json`:
 
 ```rust
-#[reylo::sql("
+#[reylo::sqlx::sql("
     select json_build_object('id', u.id, 'name', u.name) as author
     from users u where u.id = :id::int
 ")]
@@ -483,10 +483,10 @@ A statement the database refuses fails at its string, with the database's own er
 ```text
 error: column "nme" does not exist (42703)
        at src/main.rs:2:16
- --> src/main.rs:1:14
+ --> src/main.rs:1:20
   |
-1 |   #[reylo::sql("
-  |  ______________^
+1 |   #[reylo::sqlx::sql("
+  |  ____________________^
 2 | |     select id, nme
 3 | |     from users where id = :id::int
 4 | | ")]
@@ -547,7 +547,7 @@ To write every query's module to one file instead, run:
 reylo generate:rust-sqlx --out src/queries.rs
 ```
 
-For each `.sql` file of the crate, it writes what `#[reylo::sql]` would: `Query`, `Row`, and `.run()`, in a module named after the file. It needs the [command line](https://reylo.dev/docs/rust#command-line) installed.
+For each `.sql` file of the crate, it writes what `#[reylo::sqlx::sql]` would: `Query`, `Row`, and `.run()`, in a module named after the file. It needs the [command line](https://reylo.dev/docs/rust#command-line) installed.
 
 ```text
 src/
