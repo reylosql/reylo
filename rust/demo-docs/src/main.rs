@@ -134,11 +134,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
         where u.id = :id::int
         group by u.id
     ", id = 1).run(&pool).await?;
-    let kind = std::any::type_name_of_val(&author);
-    assert!(kind.starts_with("core::option::Option<") && kind.ends_with("::Row>"), "{kind}");
+    let _: &Option<_> = &author;
     let a = author.expect("ada");
     let (_, _, _): (i32, String, i32) = (a.id, a.name.clone(), a.post_count);
-    println!("hero        {kind} {a:?}");
+    println!("hero        {a:?}");
 
     // user: Option<get_user::Row>
     let user = get_user::Query { id: 1 }.run(&pool).await?;
