@@ -546,6 +546,33 @@ type GetCustomerSettings struct {
 
 A parameter for that column takes the same struct.
 
+A key that may be missing or `null` is a `JSONOptional`, so a partial update can tell them apart:
+
+```sql title="db/patch_user.sql"
+update users u
+set (name, bio) = (
+  select p.name, p.bio
+  from jsonb_populate_record(u, :patch::jsonb('{
+    "type": "object",
+    "properties": {
+      "name": { "type": "string" },
+      "bio": { "type": ["string", "null"] }
+    },
+    "additionalProperties": false
+  }')) p
+)
+where u.id = :id
+```
+
+Leave a key out to keep its column, or set `Null` to clear it:
+
+```go
+_, err := db.PatchUserQuery{
+	ID:    1,
+	Patch: db.PatchUserPatch{Bio: db.JSONOptional[string]{Null: true}},
+}.Run(ctx, pool)
+```
+
 These stay `json.RawMessage`:
 
 - JSON with no schema
@@ -687,6 +714,7 @@ Values inside JSON documents follow the JSON each database writes. Because `::ro
 | Date, time, timestamp without a time zone, interval, or network address | `string` |
 | `uuid` | `uuid.UUID` |
 | `numeric` or `decimal` | `pgtype.Numeric` on `go-pgx`; `json.Number` on `go-sql` |
+| Key that may be missing or `null` | `JSONOptional[T]` (in `reylo.go`) |
 | JSON Schema `integer` | `JSONInt` (in `reylo.go`, an `int64` that also reads `1.0`) |
 | JSON Schema `number` | `JSONFloat` (in `reylo.go`, a `float64`) |
 | Number that may be an integer or a float, such as a SQLite `BIGINT` column | `json.Number` |
