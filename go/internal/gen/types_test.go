@@ -298,9 +298,14 @@ func TestSchemaType(t *testing.T) {
 		{sqlLib, `{"type": "integer", "minimum": 0, "maximum": 18446744073709551615}`, "uint64"},
 		{sqlLib, `{"type": "integer", "minimum": -1, "maximum": 1e30}`, "json.Number"},
 		{pgx, `{"anyOf": [{"type": "number", "format": "double"}, {"enum": ["auto"]}]}`, "json.RawMessage"},
+		{"sqlite", `{"type": "number"}`, "JSONFloat"},
+		{"sqlite", `{"anyOf": [{"type": "number"}, {"enum": ["NaN"]}]}`, "json.RawMessage"},
 	} {
 		p := newPkg("db", c.target)
 		p.dialect = "postgres"
+		if c.target == "sqlite" {
+			p.target, p.dialect = sqlLib, "sqlite"
+		}
 		m := &mapper{pkg: p, file: newFile("q.sql"), query: "Q"}
 		got, err := m.goType(&Type{Kind: "json", Schema: []byte(c.schema)}, place{name: "c", where: `column "c"`})
 		if err != nil {

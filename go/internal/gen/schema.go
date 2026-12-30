@@ -194,8 +194,9 @@ func (m *mapper) schemaType(raw json.RawMessage, at place) (string, error) {
 			// A number that may be an integer or a float, as SQLite writes an INTEGER column's: as written.
 			m.file.imports["encoding/json"] = true
 			return "json.Number", nil
-		case number.kind == "number" && nonFinite(other):
-			// A float beside the text of its NaN and infinities, as Postgres writes one.
+		case number.kind == "number" && nonFinite(other) && m.pkg.dialect != "sqlite":
+			// A float beside the text of its NaN and infinities, as Postgres writes one. SQLite writes none, so
+			// there it is a schema's own number or text.
 			return m.jsonFloat(), nil
 		}
 	}
