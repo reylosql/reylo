@@ -408,10 +408,8 @@ fn sqlite_declared_kind(declared: &str) -> String {
     }
 }
 
-const GEOMETRIC: [&str; 7] = ["point", "line", "lseg", "box", "path", "polygon", "circle"];
-
 pub(crate) fn geometric(t: &Value) -> Option<&str> {
-    label(t).filter(|l| GEOMETRIC.contains(l))
+    label(t).filter(|l| reylo_engine_core::types::GEOMETRIC.contains(l))
 }
 
 pub(crate) fn is_row_kind(kind: &str) -> bool {

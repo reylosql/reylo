@@ -1286,9 +1286,20 @@ impl From<Kind> for Type {
     }
 }
 
+/// Postgres's own types that the format structures, whose fields are always in one order. Another type of one
+/// of these names has its schema in its label (`public.point`).
+pub const GEOMETRIC: [&str; 7] = ["point", "line", "lseg", "box", "path", "polygon", "circle"];
+
 impl Type {
     pub fn new(kind: Kind) -> Type {
         kind.into()
+    }
+
+    /// Whether the type is a Postgres row value, a composite type's or a table's: a structure that is no
+    /// geometric type, nor a domain over one. `domains` names each domain's base type.
+    pub fn is_row_value(&self, domains: &std::collections::BTreeMap<String, String>) -> bool {
+        let label = self.label.as_ref().map(|label| domains.get(label).unwrap_or(label).as_str());
+        matches!(self.kind, Kind::Struct(_)) && label.is_some_and(|label| !GEOMETRIC.contains(&label))
     }
 
     /// The same type under the source's name for it.

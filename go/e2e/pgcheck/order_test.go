@@ -255,8 +255,13 @@ func TestRowOrderMigrated(t *testing.T) {
 	const renamed = "where (lat, lng) were expected: run reylo generate again"
 	check("read a field renamed", row(), renamed)
 	check("read it again", row(), renamed)
+	moves := pgdb.MoveCustomersQuery{Moves: []pgdb.MoveCustomersMove{{ID: id, Home: pgdb.Address{At: &pgdb.Geo{Lng: ptr(9.0)}}}}}
+	_, err := moves.Run(ctx, conn)
+	check("write a field renamed", err, `column "lng" not found in data type geo`)
 	change("alter type geo rename attribute lon to lng")
 	check("read once it has its name again", row(), "")
+	_, err = moves.Run(ctx, conn)
+	check("write it once it has its name again", err, "")
 	// A batch asks the connection it is first sent on.
 	var batch pgx.Batch
 	pgdb.GetCustomerQuery{ID: id}.Queue(&batch)

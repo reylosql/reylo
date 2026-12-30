@@ -7,7 +7,7 @@
 import { asList, bareName, holdsWholeArrays, isMysqlBits, isMysqlSet, namedFields, type EngineType, type JsonSchema } from "./engine-type.ts";
 import { formats } from "./json-formats.ts";
 import { validate, withDefaults, type Format } from "./json-schema.ts";
-import { bitsInteger, columnKind, delimiterOf, describe, geometric, hstoreText, isLevel, ParameterError, postgresInterval, postgresLiteral, postgresYear, RawJson as Raw, vectorText, wideInteger, writeJson, zoned } from "./values.ts";
+import { bitsInteger, columnKind, delimiterOf, describe, geometric, given, hstoreText, isLevel, ParameterError, postgresInterval, postgresLiteral, postgresYear, RawJson as Raw, vectorText, wideInteger, writeJson, zoned } from "./values.ts";
 
 type Dialect = "postgres" | "mysql" | "sqlite" | "clickhouse" | "sqlserver";
 type Fail = (message: string) => never;
@@ -360,12 +360,12 @@ const castName = (t: EngineType): string => (t.kind === "array" && !/^[^_]/.test
  */
 function rowValue(type: EngineType & { kind: "struct" }, v: unknown, fail: Fail): Record<string, unknown> {
   const name = type.label ?? "a row value", fields = namedFields(type), known = new Set(fields.map((f) => f.name));
-  if (v === null || typeof v !== "object" || Array.isArray(v) || v instanceof Uint8Array) return fail(`is ${name}, an object of its fields (${[...known].join(", ")}); got ${describe(v)}.`);
+  if (v === null || typeof v !== "object" || Symbol.iterator in v || v instanceof Date) return fail(`is ${name}, an object of its fields (${[...known].join(", ")}); got ${describe(v)}.`);
   const extra = Object.keys(v).find((key) => !known.has(key));
   if (extra !== undefined) fail(`is ${name}, which has no field ${JSON.stringify(extra)}; its fields are ${[...known].join(", ")}.`);
   // `fromEntries` defines each key, `__proto__` too.
   return Object.fromEntries(fields.flatMap((f) => {
-    const field = Object.hasOwn(v, f.name) ? (v as Record<string, unknown>)[f.name] : undefined;
+    const field = given(v as Record<string, unknown>, f.name);
     if (field === undefined ? f.type.kind !== "never" || f.optional : field === null && f.type.kind !== "never") return [];
     return [[f.name, checkAny(f.type, castName(f.type), field, "postgres", (message) => fail(`is ${name}, whose field ${JSON.stringify(f.name)} ${message}`))]];
   }));
