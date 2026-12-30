@@ -525,7 +525,7 @@ On SQLite, Drizzle decodes booleans, timestamps, and JSON in JavaScript over pla
 
 | Drizzle (`sqliteTable`) | Reylo infers | In SQL |
 | --- | --- | --- |
-| `integer({ mode: "boolean" })` | `number` | Declare `boolean` on a non-`STRICT` table to infer `boolean`; stored `1`/`0` read as `true`/`false` (inside `json_object`, booleans stay `1`/`0`) |
+| `integer({ mode: "boolean" })` | `number` | Declare `boolean` on a non-`STRICT` table to infer `boolean`; stored `1`/`0` read as `true`/`false` |
 | `integer({ mode: "timestamp" })` | `number` (Unix seconds) | Format with `strftime('%Y-%m-%dT%H:%M:%SZ', createdAt, 'unixepoch')`, or multiply by `1000` before `new Date()` |
 | `integer({ mode: "timestamp_ms" })` | `number` (Unix milliseconds) | Format with `strftime('%Y-%m-%dT%H:%M:%fZ', updatedAt / 1000.0, 'unixepoch')`, or pass directly to `new Date()` |
 | `$onUpdate(() => new Date())` | Not enforced | Add an `AFTER UPDATE` trigger setting `updatedAt = cast(unixepoch('subsec') * 1000 as integer)` |

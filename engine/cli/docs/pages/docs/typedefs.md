@@ -672,13 +672,13 @@ Databases:
 - **SQLite:** `json_object(…)`, `json_group_array(…)`
 - **SQL Server:** a for json subquery
 
-The type doesn't say how a value is spelled as JSON. Each database has its own spelling, on its own page.
+The type doesn't say how a value is spelled as JSON. Each database has [its own spelling](https://github.com/reylosql/reylo/blob/main/spec/README.md#what-a-database-writes-inside-json).
 
 ### `union`
 
 One of several types.
 
-A union is flat, with two or more members, in the source's order. Readers try members in that order, so a value matching two members belongs to the first. A database's union still lists members in the order of the kinds. A union of structs giving one field a different literal is a discriminated union.
+A union is flat, with two or more members, in the source's order. Readers try members in that order, so a value matching two members belongs to the first. Inside a [`json_encoded`](https://reylo.dev/docs/typedefs#json_encoded), they read a value by every member it may be instead. A database's union still lists members in the order of the kinds. A union of structs giving one field a different literal is a discriminated union.
 
 ```jsonc
 // An integer or a string
