@@ -85,7 +85,7 @@ function plans(q: QueryDefinition<"postgres">) {
   of([{ either: ["integer"], nested: ["array"] }]);
   // A reader of a definition narrows a plan to its keys, or to the readings of a place that holds several kinds.
   const p = q.nonFinite?.[0];
-  if (p == null || typeof p === "string" || "items" in p) return;
+  if (p == null || typeof p === "string" || "items" in p || "column" in p) return;
   if ("either" in p) return p.either.map((reading) => typeof reading);
   return p.keys.map(([key]): string => key);
 }

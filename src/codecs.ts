@@ -5,7 +5,8 @@
 // ClickHouse tuple's elements, by name or by place, and a map's pairs, a tagged union's value, a
 // structured parameter's members. A ClickHouse Variant takes a codec only where every member is of
 // its family, since its decoded value no longer says which member it is. Inside a JSON document a
-// decimal, and a date's or a time's text, takes the codec a column of its type does, by the `format`
+// decimal, a date's or a time's text, and text of a type whose column is read as another value (bytes, a
+// vector, a range, a network address, a money) take the codec a column of the type does, by the `format`
 // its schema gives it (`textCodec`; src/values.ts, `numbersInJson`); any other value keeps the type
 // JSON gives it. Every codec is exact or
 // refuses a value it cannot hold: a number refuses a decimal a double does not hold, and a Temporal
@@ -31,7 +32,7 @@ import { bareName, namedFields, type EngineType } from "./engine-type.ts";
 import { fromHex, fromWkb, toHex, toWkb, type Geometry } from "./geojson.ts";
 import { arrayWriter, writeDate, writeInterval } from "./postgres-values.ts";
 import type { Write } from "./statement.ts";
-import { columnKind, DecodeError, describe, duration, elementKind, isoYear, ParameterError, sameDecimal, vectorText, type Dialect, type JsonText } from "./values.ts";
+import { columnKind, DecodeError, describe, duration, elementKind, isoYear, ParameterError, sameDecimal, textDecoder, vectorText, type Decoder, type Dialect, type JsonColumn, type JsonText, type Kind } from "./values.ts";
 
 /** The `js.codecs` section as the engine parses it (engine/core/src/config.rs). */
 export type Codecs = {
@@ -214,13 +215,44 @@ export function leafCodec(t: EngineType, dialect: Dialect, codecs: Codecs): Code
  * type the format names: a database's own type (engine/core/src/schema.rs, `own_text`), or the one
  * JSON Schema's name or the OpenAPI registry's means. A `date-time` keeps an offset, as SQL Server's
  * datetimeoffset does, and is an instant on any other database. A time with an offset, `time` or
- * `postgres-timetz`, is of no family. Undefined where the project leaves the family a string.
+ * `postgres-timetz`, is of no family. Undefined where the project leaves the family a string. Text of a
+ * type whose column gives another value is read as the column's is, whatever the project says.
  */
-export function textCodec(format: unknown, dialect: Dialect, codecs: Codecs): JsonText | undefined {
+export function textCodec(format: unknown, dialect: Dialect, codecs: Codecs): JsonText | JsonColumn | undefined {
+  const type = typeof format === "string" ? columnOf(format, dialect) : undefined;
+  if (type !== undefined) {
+    const column = columnKind(type, dialect), codec = planOf(type, dialect, codecs);
+    return column === "text" && codec === undefined ? undefined : { column, ...(dialect === "postgres" ? {} : { base64: true as const }), ...(codec === undefined ? {} : { codec }) };
+  }
   const named = typeof format === "string" && Object.hasOwn(FORMATS, format) ? FORMATS[format]! : undefined;
   const f = format === "date-time" && dialect === "sqlserver" ? "zoned_datetime" : named;
   return f !== undefined && codecs[f] !== undefined && codecs[f] !== "string" ? f : undefined;
 }
+/**
+ * The type of the column whose text a format names, where the column's reader or a codec gives another
+ * value: Postgres's text of it, and the base64 MySQL and SQL Server write inside a document for bytes. A
+ * range of a type the database created has a format that says nothing of its bounds, and is its text.
+ */
+function columnOf(format: string, dialect: Dialect): EngineType | undefined {
+  if (dialect === "sqlserver") return format === "byte" ? { kind: "bytes" } : undefined;
+  if (dialect === "mysql") {
+    if (format === "mysql-bit" || format === "mysql-bit(1)") return { kind: "array", label: "bit", element: { type: { kind: "boolean" } }, ...(format === "mysql-bit" ? {} : { size: { exact: 1 } }) };
+    return /^mysql-(?:(?:var)?binary|(?:tiny|medium|long)?blob)$/.test(format) ? { kind: "bytes" } : undefined;
+  }
+  if (dialect !== "postgres") return undefined;
+  if (format === "bytea") return { kind: "bytes" };
+  const name = format.startsWith("postgres-") ? format.slice("postgres-".length) : "";
+  if (name === "money") return { kind: "opaque", label: name };
+  if (name === "inet" || name === "cidr") return CLASS_TYPES["inet:ip-address"]!.postgres;
+  if (name === "vector" || name === "halfvec") return CLASS_TYPES[name === "vector" ? "vector:float32" : "vector:float16"]!.postgres;
+  const range = /^(int4|int8|num|ts|tstz|date)(multi)?range$/.exec(name);
+  if (range === null) return undefined;
+  const subtype = SUBTYPES[range[1] as keyof typeof SUBTYPES];
+  return range[2] === undefined ? { kind: "range", label: name, subtype } : { kind: "multirange", label: name, subtype };
+}
+/** The type of each built-in range's bounds, by its name's start. */
+const SUBTYPES: Readonly<Record<"int4" | "int8" | "num" | "ts" | "tstz" | "date", EngineType>> = { int4: { kind: "integer", bits: 32 }, int8: { kind: "integer", bits: 64 }, num: { kind: "decimal" }, ts: { kind: "datetime" }, tstz: { kind: "instant" }, date: { kind: "date" } };
+
 /** Whether a format is one of a date's, a time's or a duration's text (`textCodec`). */
 export const isMoment = (format: string): boolean => Object.hasOwn(FORMATS, format);
 const FORMATS: Readonly<Record<string, JsonText>> = {
@@ -477,6 +509,23 @@ export function decodeCodec(codec: Codec, v: unknown, column: string, libraries?
       }
     }
   }
+}
+
+const columnReaders = /* @__PURE__ */ new Map<Kind, Decoder>();
+/** The value of text inside a document as a column of its type gives one: by the column's own reader, and then its codecs. */
+export function decodeColumn({ column: kind, base64, codec }: JsonColumn, text: string, column: string, libraries?: Libraries): unknown {
+  let read = columnReaders.get(kind);
+  if (read === undefined) columnReaders.set(kind, (read = textDecoder(kind)));
+  const v = base64 ? bytesOf(text, kind) : read(text);
+  return codec === undefined ? v : decodePlan(codec, v, column, libraries);
+}
+
+/** The bytes MySQL writes inside a document as `base64:type15:…`, by their protocol type, and SQL Server as base64 alone, a BIT(1)'s as its truth value; text of neither form as it is. */
+function bytesOf(text: string, kind: Kind): unknown {
+  const m = /^(?:base64:type\d+:)?([A-Za-z0-9+/\s]*={0,2}\s*)$/.exec(text);
+  if (m === null) return text;
+  const bytes = fromBase64(m[1]!);
+  return kind === "bool" ? bytes[0] !== 0 : bytes;
 }
 
 /** Whether a plan's value is an array itself, an array's, a tuple's or a vector's, so that an array element is one value of it, not a further level of a Postgres array. */

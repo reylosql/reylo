@@ -4,6 +4,7 @@ import { mkdirSync, mkdtempSync, symlinkSync, writeFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
+import { fileURLToPath } from "node:url";
 import type { EngineType } from "../src/engine.ts";
 import { sqlModule } from "../src/loader.ts";
 import { jsonNumbers } from "../src/render.ts";
@@ -13,7 +14,8 @@ import { closeSessions, declarations, driver, DRIVERS, MODULE, mysqlDatabase, my
 import { defineTest, imported, on, onSync, type AnyQuery } from "./run.ts";
 
 // A value inside a JSON document is the value a column of its type is: a 64-bit integer a BigInt, a
-// decimal its digits, and a date or a time, under `js.codecs`, its Temporal class. Each test here
+// decimal its digits, binary data its bytes, a range its bounds, and a date or a time, under
+// `js.codecs`, its Temporal class. Each test here
 // reads the two side by side on a live database, in one row.
 
 const TEMPORAL_CODECS = { instant: "Temporal.Instant", zoned_datetime: "Temporal.ZonedDateTime", datetime: "Temporal.PlainDateTime", date: "Temporal.PlainDate", time: "Temporal.PlainTime", duration: "Temporal.Duration" } as const;
@@ -23,17 +25,22 @@ const shown = (v: any): any => {
   if (v === null || typeof v !== "object") return v;
   if (Array.isArray(v)) return v.map(shown);
   const name = Object.prototype.toString.call(v).slice(8, -1);
+  if (ArrayBuffer.isView(v)) return `${name} ${v}`;
   return name.startsWith("Temporal") ? `${name} ${v}` : Object.fromEntries(Object.entries(v).map(([key, x]) => [key, shown(x)]));
 };
 
-/** A project of one database's, with `driver`, whose dates and times are Temporal values where `coded`. */
-function project(url: string, driver: string, coded = true): string {
+/** Every other codec a value inside JSON may take, with the libraries they name. */
+const OTHER_CODECS = { bytes: "string", decimal: "decimal.js", inet: "ip-address", vector: "TypedArray" } as const;
+
+/** A project of one database's, with `driver`, whose dates and times are Temporal values where `coded`, and `codecs` beside those. */
+function project(url: string, driver: string, coded = true, codecs: Readonly<Record<string, string>> = {}): string {
   const root = mkdtempSync(join(tmpdir(), "reylo-json-columns-"));
   writeFileSync(join(root, "package.json"), "{}");
   writeFileSync(join(root, ".env"), `DATABASE_URL=${url}\n`);
-  if (coded) writeFileSync(join(root, ".reylo.yaml"), `js:\n  codecs:\n${Object.entries(TEMPORAL_CODECS).map(([key, type]) => `    ${key}: ${type}\n`).join("")}`);
+  if (coded) writeFileSync(join(root, ".reylo.yaml"), `js:\n  codecs:\n${Object.entries({ ...TEMPORAL_CODECS, ...codecs }).map(([key, type]) => `    ${key}: ${type}\n`).join("")}`);
   mkdirSync(join(root, "node_modules"));
   symlinkSync(join(DRIVERS, driver), join(root, "node_modules", driver));
+  for (const library of ["decimal.js", "ip-address"]) symlinkSync(fileURLToPath(new URL(`../node_modules/${library}`, import.meta.url)), join(root, "node_modules", library));
   return root;
 }
 
@@ -111,6 +118,75 @@ test("Postgres: a value inside JSON is the value a column of its type is, in eve
       // With no codec a date and a time are the text Postgres writes there, and a 64-bit integer a BigInt still.
       const [first] = (await on(db).run(uncoded)) as any[];
       assert.deepEqual({ ...first.doc }, { id: 1n, at: "2026-12-29T14:30:00.123456-08:00", wall: "2026-12-29T14:30:00.5", day: "2026-12-29", clock: "14:30:00.5", span: "1 mon 2 days 03:04:05.5", price: "1234.50", days: ["2026-12-29", null, "0044-03-15 BC"], small: 1 });
+    }
+  } finally {
+    await client.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+test("Postgres: binary data, vectors, ranges, network addresses and money inside JSON are the values their columns are, with every codec and with none, on postgres.js and pg", { skip: pgLive }, async () => {
+  const own = await postgresDatabase("reylo_json_kinds");
+  const [vector] = await own.sql`select 1 from pg_available_extensions where name = 'vector'`;
+  const columns: Readonly<Record<string, readonly [type: string, some: string, other: string]>> = {
+    id: ["bigint", "9007199254740993", "2"],
+    price: ["numeric", "1.50", "-0.10"],
+    raw: ["bytea", "'\\x00015cff27'", "''"],
+    cost: ["money", "1234.50::numeric::money", "(-0.05)::numeric::money"],
+    ints: ["int4range", "'[1,5)'", "'empty'"],
+    bigs: ["int8range", "'[9007199254740993,)'", "'(,)'"],
+    nums: ["numrange", "'(1.50,2.5]'", "'[1,1]'"],
+    span: ["tsrange", "'[2026-12-29 14:30:00.5,2027-01-01)'", "'[0044-03-15 12:00:00 BC,)'"],
+    during: ["tstzrange", "'[2026-12-29 14:30:00.5+05:30,)'", "'(,2026-01-01 00:00:00Z]'"],
+    days: ["daterange", "'[2026-12-29,2027-01-05)'", "'(,0044-03-15 BC)'"],
+    many: ["int8multirange", "'{[1,3),[9007199254740993,)}'", "'{}'"],
+    whens: ["tstzmultirange", "'{[2026-01-01 00:00:00Z,2026-01-02 00:00:00Z),[2026-02-01 00:00:00Z,)}'", "'{(,)}'"],
+    host: ["inet", "'10.0.0.1/8'", "'::1'"],
+    net: ["cidr", "'10.0.0.0/8'", "'2001:db8::/32'"],
+    raws: ["bytea[]", "array['\\x01'::bytea, null, '\\x5c']", "'{}'"],
+    weeks: ["daterange[]", "array['[2026-01-01,2026-01-08)'::daterange, null, 'empty']", "'{}'"],
+    sets: ["int4multirange[]", "array['{[1,3),[5,7)}'::int4multirange, null, '{}']", "'{}'"],
+    ...(vector && {
+      embedding: ["vector(3)", "'[1,2.5,-0.1]'", "'[0,1e-7,3]'"],
+      half: ["halfvec(3)", "'[1,2.5,-0.1]'", "'[0,1,3]'"],
+      vectors: ["vector(2)[]", "array['[1,2]'::vector, null]", "'{}'"],
+    } as const),
+  };
+  const keys = Object.keys(columns), lone = keys.filter((key) => !columns[key]![0].endsWith("[]"));
+  await own.sql.unsafe(`${vector ? "create extension vector;" : ""}
+    create table kinds (n int not null, ${keys.map((key) => `${key} ${columns[key]![0]}`).join(", ")});
+    insert into kinds values (1, ${keys.map((key) => columns[key]![1]).join(", ")}), (2, ${keys.map((key) => columns[key]![2]).join(", ")}), (3${", null".repeat(keys.length)})`);
+  const pairs = keys.map((key) => `'${key}', ${key}`).join(", ");
+  const files = {
+    each: `select ${keys.join(", ")}, json_build_object(${pairs}) as doc, jsonb_build_object(${pairs}) as docb, json_build_array(json_build_object(${pairs})) as docs from kinds order by n\n`,
+    lone: `select ${lone.join(", ")}, ${lone.map((key) => `to_json(${key}) as ${key}_json, to_jsonb(${key}) as ${key}_jsonb`).join(", ")} from kinds order by n\n`,
+    grouped: `select jsonb_agg(jsonb_build_object(${pairs}) order by n) as rows from kinds\n`,
+    // Text beside it under one key, which nothing tells from the bytes' own, leaves both as they are.
+    mixed: `select jsonb_build_object('v', case when n = 1 then raw::text else '\\x01' end, 'w', case when n = 1 then to_jsonb(raw) else to_jsonb('\\x01'::text) end) as doc from kinds where n = 1\n`,
+  };
+  const pg = driver("pg"), client = new pg.Client({ connectionString: own.url });
+  await client.connect();
+  try {
+    for (const codecs of [undefined, OTHER_CODECS]) {
+      const root = project(own.url, "pg", codecs !== undefined, codecs);
+      const declared = await declarations(root, Object.fromEntries(Object.entries(files).map(([name, sql]) => [`${name}.sql`, sql])));
+      const each = row(declared["each.sql"]!), of = each.slice(2, each.indexOf("; doc: "));
+      assert.equal(each, `{ ${of}; doc: { ${of} }; docb: { ${of} }; docs: [{ ${of} }] }`);
+      if (codecs === undefined) assert.match(of, /^id: bigint \| null; price: string \| null; raw: Uint8Array \| null; cost: string \| null; ints: \{ empty: true \} \| \{ lower\?: number; upper\?: number; bounds: "\[\)" \| "\[\]" \| "\(\]" \| "\(\)" \} \| null; /);
+      await closeSessions();
+      const queries = Object.fromEntries(await Promise.all(Object.entries(files).map(async ([name, sql]) => [name, await built(root, name, sql)] as const)));
+      for (const [db, set] of [[own.sql, (sql: string) => own.sql.unsafe(sql)], [client, (sql: string) => client.query(sql)]] as const) {
+        for (const output of ["hex", "escape"]) {
+          await set(`set bytea_output = '${output}'`);
+          const rows = (await on(db).run(queries.each!)) as any[], values = rows.map(({ doc: _, docb: __, docs: ___, ...values }) => shown(values));
+          assert.equal(rows.length, 3);
+          for (const [i, { doc, docb, docs }] of rows.entries()) for (const read of [doc, docb, docs[0]]) assert.deepEqual(shown(read), values[i]);
+          for (const values of (await on(db).run(queries.lone!)) as any[]) for (const key of lone) for (const at of ["json", "jsonb"]) assert.deepEqual(shown(values[`${key}_${at}`]), shown(values[key]), `${key}_${at}`);
+          assert.deepEqual(shown(((await on(db).run(queries.grouped!)) as any).rows), values);
+          if (output === "hex") assert.deepEqual((await on(db).run(queries.mixed!) as any)[0].doc, { v: "\\x00015cff27", w: "\\x00015cff27" });
+        }
+      }
     }
   } finally {
     await client.end();

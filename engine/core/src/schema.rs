@@ -260,7 +260,8 @@ fn in_document(ty: &Type, dialect: Dialect) -> Inside {
             Kind::Array(a) if a.distinct && ty.label.as_deref() == Some("set") => Written(json!({"type": "string"})),
             // Binary data, a BIT among it, is its protocol type and its base64, `base64:type15:AQI=`.
             Kind::Bytes(_) => Written(own_form(dialect, if ty.label.is_some() { bare_name(ty) } else { "blob" }, MYSQL_BINARY)),
-            Kind::Array(_) if builtin_name(ty) == "bit" => Written(own_form(dialect, "bit", MYSQL_BINARY)),
+            // A BIT(1) is a truth value to a client, as a column of one is, so its format says so.
+            Kind::Array(a) if builtin_name(ty) == "bit" => Written(own_form(dialect, if a.size.as_ref().is_some_and(|s| s.exact == Some(1)) { "bit(1)" } else { "bit" }, MYSQL_BINARY)),
             // A DATETIME or a TIMESTAMP with a space and its fraction, which RFC 3339's `date-time`
             // refuses. A TIMESTAMP is in the session's zone, which its text leaves out.
             Kind::DateTime(_) => Written(own_form(dialect, "datetime", MYSQL_DATETIME)),

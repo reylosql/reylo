@@ -230,7 +230,7 @@ test("parameters take what every driver binds, whatever Reylo returns", () => {
   assert.equal(renderType(checked(object({ id: int4 })), "mysql"), "{ id: number }");
   // A non-finite float is the text Postgres writes inside a document (`{"n": "NaN"}`); a decimal's is a decimal column's text.
   const nonFinite = (format: string) => ({ anyOf: [{ type: "number", format }, { enum: ["NaN", "Infinity", "-Infinity"] }] });
-  assert.equal(renderType(checked(object({ b: { type: "string", format: "bytea" }, f: nonFinite("double"), n: nonFinite("decimal") })), "postgres"), '{ b: string; f: number | "NaN" | "Infinity" | "-Infinity"; n: string }');
+  assert.equal(renderType(checked(object({ b: { type: "string", format: "bytea" }, f: nonFinite("double"), n: nonFinite("decimal") })), "postgres"), '{ b: Uint8Array; f: number | "NaN" | "Infinity" | "-Infinity"; n: string }');
 });
 
 test("the run time leaves a document as its database wrote it, NaN's text included, and holds each Postgres array in it to one level", () => {
@@ -386,7 +386,7 @@ test("a date or a time inside JSON is read by the codec of a column of the type 
   // A key's own type doesn't fit a signature of `Json`.
   assert.equal(renderType(checked({ type: "object", properties: { at }, required: ["at"], additionalProperties: { type: "string" } }), "postgres", codecs), "{ at: Temporal.Instant; [key: string]: unknown }");
   // Each is read by the codec, told the place only where it refuses the text.
-  const codec = (codec: string, text: string, where = "") => {
+  const codec = (codec: unknown, text: string, where = "") => {
     if (text === "infinity") throw new DecodeError(`${codec}${where}`);
     return `${codec}(${text})`;
   };
@@ -454,7 +454,7 @@ test("a decimal inside JSON is typed and read as a decimal column is, its digits
   assert.deepEqual(numbersInJson(exactJson(text), at, "doc"), { n: "1.23456789012345678901", d: "12.50", ds: ["1e3", "-0", "2.5"], f: 0.1 });
   assert.deepEqual(numbersInJson(exactJson(`{"n" : "NaN", "d" : null, "ds" : []}`), at, "doc"), { n: "NaN", d: null, ds: [] });
   // A codec takes the digits, NaN's text included.
-  const codec = (c: string, digits: string) => `${c}(${digits})`;
+  const codec = (c: unknown, digits: string) => `${c}(${digits})`;
   assert.deepEqual(numbersInJson(exactJson(`{"n" : "NaN", "d" : 1.50, "ds" : [2]}`), jsonNumbers(doc, "postgres", { decimal: "number" })!, "doc", codec), { n: "decimal:number(NaN)", d: "decimal:number(1.50)", ds: ["decimal:number(2)"] });
   // A document JSON.parse read, as a driver that parses JSON itself gives one, has lost its digits, so it is refused.
   assert.throws(() => numbersInJson(JSON.parse(text), at, "doc"), /Column "doc" holds, inside its JSON at \/n, the decimal 1\.2345678901234567, whose digits were read as a JavaScript number/);
@@ -536,8 +536,8 @@ test("a document needsReading passes over is one numbersInJson leaves as it is, 
     docs = [...docs, ...some.flatMap((doc, i) => [`[${doc}]`, `[${alone[i % alone.length]}, ${doc}]`, `{"${keys[i % keys.length]}": ${doc}}`, `{"${keys[(i + 3) % keys.length]}": ${alone[i % alone.length]}, "${keys[(i + 1) % keys.length]}": ${doc}}`])];
   }
   const plans = [...UNIONS.map((u) => u.plan), { keys: [["v", "integer"], ["a", { keys: [["b", "unbounded"]] }]], others: "unsigned" }, { items: { items: "integer" }, deep: true }, { items: "integer", elements: [null, { items: false, flat: true }] }, { keys: [["v", "bigint"], ["__proto__", "bigint"], ["a", { items: "bigint" }]], others: "bigint" }, { items: { items: "bigint" }, deep: true }, { items: { either: ["instant", "bigint"] }, elements: [null, "bigint"] }, { keys: [["id", "instant"]], others: "instant" }] as (JsonNumbers | null)[];
-  const codec = (codec: string, text: string) => {
-    if (text === "NaN") throw new DecodeError(codec);
+  const codec = (codec: unknown, text: string) => {
+    if (text === "NaN") throw new DecodeError(String(codec));
     return `${codec}(${text})`;
   };
   let [passed, read] = [0, 0];

@@ -2,7 +2,7 @@
 // database: `js.codecs`, the numbers inside a JSON document, and the checks of a typed JSON, a
 // structured and a cast parameter. Each is its own export, so that a module imports the ones its
 // statement uses.
-import { decodeCodec, decodePlan, encodePlan, type Codec, type Libraries, type Plan } from "./codecs.ts";
+import { decodeCodec, decodeColumn, decodePlan, encodePlan, type Codec, type Libraries, type Plan } from "./codecs.ts";
 import type { Dialect } from "./definition.ts";
 import type { EngineType, JsonSchema } from "./engine-type.ts";
 import { cloneJson, validate, withDefaults, type describes, type Format } from "./json-schema.ts";
@@ -29,6 +29,8 @@ const planned = (read: Read, plan: JsonNumbers, matches: Matches | undefined, co
 export const numbersReader = (read: Read, plan: JsonNumbers, matches?: Matches): Read => planned(read, plan, matches);
 /** The same, each decimal and each date's and time's text as `js.codecs` gives a column's. */
 export const codedNumbersReader = (read: Read, plan: JsonNumbers, libraries?: Libraries, matches?: Matches): Read => planned(read, plan, matches, (column) => (codec, text, where = "") => decodeCodec(codec as Codec, text, column, libraries, where));
+/** The same, and text of a type whose column gives another value as the column's own reader gives it. */
+export const columnNumbersReader = (read: Read, plan: JsonNumbers, libraries?: Libraries, matches?: Matches): Read => planned(read, plan, matches, (column) => (at, text, where = "") => (typeof at === "string" ? decodeCodec(at as Codec, text, column, libraries, where) : decodeColumn(at, text, column, libraries)));
 
 /** A column's value as `js.codecs` gives its family. */
 export const codedReader = (read: Read | undefined, plan: Plan, libraries?: Libraries): Read => (v, column, exact) => decodePlan(plan, read ? read(v, column, exact) : v, column, libraries);

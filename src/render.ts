@@ -9,7 +9,7 @@
 // from `reylo`.
 import { CODEC_TYPE, isMoment, leafCodec, textCodec, type Codec, type Codecs } from "./codecs.ts";
 import { admitsArray, asList, bareName, isFalseSchema, isMysqlSet, namedFields, nestsAnyDeep, schemaNests, schemaOf, type EngineType, type JsonSchema } from "./engine-type.ts";
-import { columnKind, isDecimal, isRowKind, isText, kindType as typeOfKind, NON_FINITE_TEXT, partsOf, RANGE_BOUNDS, type Dialect, type JsonDecimal, type JsonNumbers, type JsonText } from "./values.ts";
+import { columnKind, isColumn, isDecimal, isMultirangeKind, isRangeKind, isRowKind, isText, kindType as typeOfKind, NON_FINITE_TEXT, partsOf, RANGE_BOUNDS, type Dialect, type JsonColumn, type JsonDecimal, type JsonNumbers, type JsonText } from "./values.ts";
 
 /** GeoJSON's type of each geometry subtype the type descriptor names (@types/geojson). */
 const GEOJSON_TYPES: Readonly<Record<string, string>> = { point: "Point", linestring: "LineString", polygon: "Polygon", multipoint: "MultiPoint", multilinestring: "MultiLineString", multipolygon: "MultiPolygon", geometrycollection: "GeometryCollection" };
@@ -46,8 +46,8 @@ export function jsonDecimal(dialect: Dialect, codecs: Codecs = {}): JsonDecimal 
   return v === undefined || v === "string" ? "decimal" : `decimal:${v}`;
 }
 
-/** A type no `Json` holds, anywhere in one: a BigInt's, a Temporal value's, a library's class, or the `unknown` of a signature over any; not a key of such a name. */
-const BEYOND_JSON = /(?:^|[ (<[.])(?:bigint|unknown|-?\d+n)(?:$|[ ;,)>\][]|\?[,\]])|\bTemporal\.|import\("/;
+/** A type no `Json` holds, anywhere in one: a BigInt's, bytes, a typed array, a Temporal value's, a library's class, or the `unknown` of a signature over any; not a key of such a name. */
+const BEYOND_JSON = /(?:^|[ (<[.])(?:bigint|unknown|Uint8Array|Float(?:16|32)Array|-?\d+n)(?:$|[ ;,)>\][]|\?[,\]])|\bTemporal\.|import\("/;
 
 /** A type that may also be null. `Json` already admits null, which a NOT NULL `jsonb` column can hold, so it reads the same either way, as does `JsonInput`, and so does a union one of whose members is `null`, as the type a JSON Schema gives JSON that may be JSON's null is. */
 export const orNull = (type: string) => (type === JSON_TYPE || type === JSON_INPUT_TYPE || unionMembers(type).includes("null") ? type : `${type} | null`);
@@ -195,8 +195,8 @@ function schemaNumbers(schema: unknown, reads: Reads): JsonNumbers | undefined {
   return at && nests.found ? { either: partsOf(at), nested: [schema as JsonSchema] } : at;
 }
 
-/** What a value inside a document of `dialect` is read by: how a decimal is, and the codecs that read a date's or a time's text. */
-type Reads = { readonly dialect: Dialect; readonly decimal: JsonDecimal | undefined; readonly codecs: Codecs };
+/** What a value inside a document of `dialect` is read by: how a decimal is, and the codecs that read a date's or a time's text. A document a program writes (`input`) holds JSON alone, so its text is never a column's own value. */
+type Reads = { readonly dialect: Dialect; readonly decimal: JsonDecimal | undefined; readonly codecs: Codecs; readonly input?: true };
 
 /**
  * What the values at a place are read by (`Reads`), how many places above it are ones whose schemas
@@ -260,14 +260,14 @@ const isAny = (m: Member) => !kindsOf(m).length && literalsOf(m) === undefined;
 const mayBe = (m: Member, kind: string) => isAny(m) || (literalsOf(m) === undefined && kindsOf(m).includes(kind));
 
 /**
- * What the text at one place reads as: the codec of its format, where all the text that may stand
- * there is of formats of the one codec. Text of any other is left as it is, and so is all of it
- * there, since the run time can't tell the two apart.
+ * What the text at one place reads as: by its format, the codec or the column's own reader, where all
+ * the text that may stand there is of formats read as one. Text of any other is left as it is, and so
+ * is all of it there, since the run time can't tell the two apart.
  */
-function leafText(members: readonly Member[], { dialect, codecs }: Place): JsonText | undefined {
+function leafText(members: readonly Member[], { dialect, codecs, input }: Place): JsonText | JsonColumn | undefined {
   const text = members.filter((m) => isAny(m) || (literalsOf(m)?.some((v) => typeof v === "string") ?? kindsOf(m).includes("string")));
-  const codec = text.length ? textCodec(text[0]!.format, dialect, codecs) : undefined;
-  return text.every((m) => textCodec(m.format, dialect, codecs) === codec) ? codec : undefined;
+  const readings = text.map((m) => textCodec(m.format, dialect, codecs));
+  return readings.every((at) => same(at, readings[0])) && !(input && isColumn(readings[0])) ? readings[0] : undefined;
 }
 
 /** Whether a member describes a 64-bit integer, by its format: on SQLite a number too, which a column declared one may store. */
@@ -442,10 +442,18 @@ const readsBigInt = (at: JsonNumbers | undefined) => at !== undefined && partsOf
 /** The type of a number that is no literal, as a plan reads it. */
 const numberType = (at: JsonNumbers | undefined) => decimalType(at) ?? (readsBigInt(at) ? "bigint" : "number");
 
-/** The type of text a plan gives a codec, none where it leaves it as it is. */
+/** The type of text a plan reads, none where it leaves it as it is. */
 function textType(at: JsonNumbers | undefined): string | undefined {
-  const codec = at && partsOf(at).find(isText);
-  return codec && CODEC_TYPE[codec];
+  const text = at && partsOf(at).find(isText);
+  return text && (typeof text === "string" ? CODEC_TYPE[text] : columnType(text));
+}
+
+/** The type of a column's own value, by its kind and its codecs, as `renderType` gives the column's: a range's by its bounds', which one codec reads both. */
+function columnType({ column, codec }: JsonColumn): string {
+  const range = codec !== undefined && typeof codec === "object" && "array" in codec ? codec.array : codec;
+  const of = range !== undefined && typeof range === "object" && "fields" in range ? range.fields.lower : range;
+  const type = of === undefined ? typeOfKind(column.slice(column.indexOf(":") + 1)) : CODEC_TYPE[of as Codec];
+  return isRangeKind(column) ? rangeOf(type) : isMultirangeKind(column) ? `(${rangeOf(type)})[]` : type;
 }
 
 /** What a plan reads at an array's position `i`, or past every one it lists; an array in one that nests is read as it is. */
@@ -671,7 +679,7 @@ export function renderParamType(t: EngineType, dialect: Dialect = "postgres", in
   // `JSON.stringify`, so one with no schema takes whatever that writes, a value with a `toJSON()`
   // among them; its null is JSON's null where the statement takes no SQL NULL (src/statement.ts),
   // so `JsonInput` admits it either way.
-  if (t.kind === "json") return t.schema === undefined ? JSON_INPUT_TYPE : schemaType(schemaOf(t), false, true, schemaNumbers(schemaOf(t), { dialect, decimal: undefined, codecs }));
+  if (t.kind === "json") return t.schema === undefined ? JSON_INPUT_TYPE : schemaType(schemaOf(t), false, true, schemaNumbers(schemaOf(t), { dialect, decimal: undefined, codecs, input: true }));
   // A structured parameter: one row, or an array of rows, each key as a parameter of its type
   // takes it, `?` where the caller may leave it out, `| null` where it may be null.
   if (members !== undefined) {

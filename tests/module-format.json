@@ -28,6 +28,7 @@
     "codedNumbersReader",
     "codedReader",
     "codedWriter",
+    "columnNumbersReader",
     "defineClickhouseQuery",
     "defineMysqlQuery",
     "definePostgresQuery",

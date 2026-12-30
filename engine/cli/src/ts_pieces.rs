@@ -5,7 +5,7 @@
 //! each other.
 
 use crate::ts_module::{
-    compiled_text, element_kind, json_plan_codecs, literal, module_codecs, module_inputs, module_libraries, module_non_finite, reads_exactly, row_source,
+    compiled_text, element_kind, holds_column, json_plan_codecs, literal, module_codecs, module_inputs, module_libraries, module_non_finite, reads_exactly, row_source,
     whole_array_kind, ModuleInput,
 };
 use crate::typescript::{bare_name, column_kind, geometric, holds_whole_arrays, is_mysql_set, is_row_kind, is_true, items, js_string, kind, label};
@@ -158,7 +158,13 @@ fn wrapped(p: &mut Pieces<'_>, k: &str, read: Option<String>, plan: &Value, code
         json_plan_codecs(plan, &mut codecs);
         // A tuple a schema describes, beside a SQL array, is told from it by that schema.
         let matches = if holds(plan, &|key, _| key == "nested") { p.name("describes") } else { NONE.into() };
-        read = Some(if codecs.is_empty() { p.call("numbersReader", &[inner, literal(plan), matches]) } else { p.call("codedNumbersReader", &[inner, literal(plan), libraries.into(), matches]) });
+        read = Some(if holds_column(plan) {
+            p.call("columnNumbersReader", &[inner, literal(plan), libraries.into(), matches])
+        } else if codecs.is_empty() {
+            p.call("numbersReader", &[inner, literal(plan), matches])
+        } else {
+            p.call("codedNumbersReader", &[inner, literal(plan), libraries.into(), matches])
+        });
     }
     match codec {
         Some(codec) => Some(p.call("codedReader", &[or_none(read), literal(codec), libraries.into()])),
