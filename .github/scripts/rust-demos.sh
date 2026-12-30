@@ -7,7 +7,8 @@
 #
 # REYLO_TEST_PG and REYLO_TEST_MYSQL name the servers, as for the migrations' tests. The MySQL schema
 # is loaded with the client in MYSQL_CONTAINER, the service's container, else the mysql on the PATH.
-# SQL Server's demo runs where SQLSERVER_CONTAINER names the container REYLO_TEST_SQLSERVER reaches.
+# SQL Server's demo runs where SQLSERVER_CONTAINER names the container REYLO_TEST_SQLSERVER reaches, and
+# ClickHouse's where CLICKHOUSE_CONTAINER names REYLO_TEST_CLICKHOUSE's.
 # The reylo binary is the workspace's debug build, target/debug/reylo.
 set -euo pipefail
 pg=${REYLO_TEST_PG:?REYLO_TEST_PG names the Postgres server}
@@ -136,6 +137,19 @@ if [ -n "${SQLSERVER_CONTAINER:-}" ]; then
   echo '::endgroup::'
 else
   echo 'demo-tiberius was not run: SQLSERVER_CONTAINER names no SQL Server container'
+fi
+if [ -n "${CLICKHOUSE_CONTAINER:-}" ]; then
+  echo '::group::demo-clickhouse, on ClickHouse'
+  clickhouse=${REYLO_TEST_CLICKHOUSE:?REYLO_TEST_CLICKHOUSE names the ClickHouse server}
+  login=${clickhouse#http://}
+  login=${login%@*}
+  client() { docker exec -i -e CLICKHOUSE_PASSWORD="${login#*:}" "$CLICKHOUSE_CONTAINER" clickhouse-client --user "${login%%:*}" --multiquery "$@"; }
+  client <<<'drop database if exists rust_clickhouse; create database rust_clickhouse'
+  client -d rust_clickhouse < rust/demo-clickhouse/schema.sql
+  DATABASE_URL="clickhouse+$clickhouse/rust_clickhouse" cargo run -q -p demo-clickhouse --features live
+  echo '::endgroup::'
+else
+  echo 'demo-clickhouse was not run: CLICKHOUSE_CONTAINER names no ClickHouse container'
 fi
 echo '::group::demo-sqlite, on SQLite'
 DATABASE_URL=sqlite:demo.db cargo run -q -p demo-sqlite --features live --bin demo-sqlite

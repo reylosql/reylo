@@ -44,7 +44,7 @@ permissions:
 
 env:
   # Test and check the same drivers. The sqlx 0.8 compatibility build can't be combined with 0.9.
-  REYLO_RUST_TEST_FEATURES: reylo/mysql,reylo/sqlite,reylo/tokio_postgres_0_7,reylo/chrono,reylo/time,reylo/jiff,reylo/tiberius_0_13,reylo-build/mysql,reylo-build/sqlite,reylo-build/sqlserver
+  REYLO_RUST_TEST_FEATURES: reylo/mysql,reylo/sqlite,reylo/tokio_postgres_0_7,reylo/chrono,reylo/time,reylo/jiff,reylo/tiberius_0_13,reylo/clickhouse_0_15,reylo-build/mysql,reylo-build/sqlite,reylo-build/sqlserver,reylo-build/clickhouse
 
 # A pull request's new commit cancels the run of its last one, which checked code that is gone. Main's runs
 # queue: one runs at a time, and a newer push takes the place of the one waiting, whose commit it contains, so
@@ -414,17 +414,22 @@ jobs:
 
   # Every kind of value, in every place a statement can hold one, through the Rust the binary above writes
   # (rust/matrix/matrix.ts), on the oldest and the newest sqlx, and SQL Server's on tiberius
-  # (rust/matrix/sqlserver.ts): each comes back exactly or is refused, as
+  # (rust/matrix/sqlserver.ts) and ClickHouse's on the clickhouse crate (rust/matrix/clickhouse.ts), a job for each
+  # database: each comes back exactly or is refused, as
   # rust/matrix/results/ says. Every pull request runs it, since what the binary infers picks the Rust types.
   rust-values:
     if: ${{ !github.event.repository.private }}
-    name: Send every value through Rust
+    name: Send every value through Rust (${{ matrix.database }})
     needs: binary
     runs-on: ubuntu-latest
     timeout-minutes: 20
+    strategy:
+      fail-fast: false
+      matrix:
+        database: [postgres, mysql, sqlserver, clickhouse]
     services:
       postgres:
-        image: pgvector/pgvector:pg18
+        image: ${{ matrix.database == 'postgres' && 'pgvector/pgvector:pg18' || '' }}
         env:
           POSTGRES_HOST_AUTH_METHOD: trust
         ports:
@@ -435,7 +440,7 @@ jobs:
           --health-timeout 5s
           --health-retries 30
       mysql:
-        image: mysql:8.4
+        image: ${{ matrix.database == 'mysql' && 'mysql:8.4' || '' }}
         env:
           MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
         ports:
@@ -447,7 +452,7 @@ jobs:
           --health-retries 60
       # SQL Server 2022 for Linux, on x86-64 alone. Its sa password is the run's own, never a secret kept anywhere.
       sqlserver:
-        image: mcr.microsoft.com/mssql/server:2022-latest
+        image: ${{ matrix.database == 'sqlserver' && 'mcr.microsoft.com/mssql/server:2022-latest' || '' }}
         env:
           ACCEPT_EULA: "Y"
           MSSQL_SA_PASSWORD: Rx-${{ github.run_id }}-pw
@@ -458,10 +463,23 @@ jobs:
           --health-interval 3s
           --health-timeout 10s
           --health-retries 60
+      clickhouse:
+        image: ${{ matrix.database == 'clickhouse' && 'clickhouse/clickhouse-server:26.8' || '' }}
+        env:
+          CLICKHOUSE_PASSWORD: reylo
+        ports:
+          - 28123:8123
+        options: >-
+          --ulimit nofile=262144:262144
+          --health-cmd "clickhouse-client --password reylo --query 'SELECT 1'"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 60
     env:
       CARGO_INCREMENTAL: "0"
       REYLO_TEST_PG: postgres://postgres@127.0.0.1:25432/postgres
       REYLO_TEST_MYSQL: mysql://root@127.0.0.1:23306
+      REYLO_TEST_CLICKHOUSE: http://default:reylo@127.0.0.1:28123
       REYLO_TEST_SQLSERVER: sqlserver://sa:Rx-${{ github.run_id }}-pw@127.0.0.1:14333/master?encrypt=true&trustServerCertificate=true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -479,22 +497,27 @@ jobs:
         run: |
           chmod +x "$RUNNER_TEMP/engine/reylo"
           echo "REYLO_ENGINE_PATH=$RUNNER_TEMP/engine/reylo" >> "$GITHUB_ENV"
-      - name: Install PostGIS in the Postgres server
+      - if: matrix.database == 'postgres'
+        name: Install PostGIS in the Postgres server
         env:
           PG_CONTAINER: ${{ job.services.postgres.id }}
         run: docker exec "$PG_CONTAINER" sh -c 'apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql-18-postgis-3 > /dev/null'
-      - run: node rust/matrix/matrix.ts sqlite
-      - name: Send MySQL's values through both sqlx versions
+      - if: matrix.database == 'mysql'
+        run: node rust/matrix/matrix.ts sqlite
+      - if: matrix.database == 'mysql'
+        name: Send MySQL's values through both sqlx versions
         env:
           MYSQL_CONTAINER: ${{ job.services.mysql.id }}
         run: |
           node rust/matrix/matrix.ts mysql
           node rust/matrix/matrix.ts mysql --chrono --sqlx 0.8
-      - name: Send Postgres's values through both sqlx versions
+      - if: matrix.database == 'postgres'
+        name: Send Postgres's values through both sqlx versions
         run: |
           node rust/matrix/matrix.ts postgres
           node rust/matrix/matrix.ts postgres --chrono --sqlx 0.8
-      - name: Send SQL Server's values through tiberius
+      - if: matrix.database == 'sqlserver'
+        name: Send SQL Server's values through tiberius
         env:
           SQLSERVER_CONTAINER: ${{ job.services.sqlserver.id }}
         run: |
@@ -502,6 +525,11 @@ jobs:
           chmod +x "$RUNNER_TEMP/sqlcmd"
           SQLCMD="$RUNNER_TEMP/sqlcmd" node rust/matrix/sqlserver.ts
           SQLCMD="$RUNNER_TEMP/sqlcmd" node rust/matrix/sqlserver.ts --chrono
+      - if: matrix.database == 'clickhouse'
+        name: Send ClickHouse's values through the clickhouse crate
+        run: |
+          node rust/matrix/clickhouse.ts
+          node rust/matrix/clickhouse.ts --chrono
       - if: always()
         run: sccache --show-stats
 
@@ -956,6 +984,7 @@ jobs:
         env:
           MYSQL_CONTAINER: ${{ job.services.mysql.id }}
           SQLSERVER_CONTAINER: ${{ job.services.sqlserver.id }}
+          CLICKHOUSE_CONTAINER: ${{ job.services.clickhouse.id }}
         run: .github/scripts/rust-demos.sh
       - if: always()
         run: sccache --show-stats

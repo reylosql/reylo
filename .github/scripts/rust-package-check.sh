@@ -6,7 +6,7 @@
 #    the tarballs of the others, so a crate that reads a file its package doesn't carry, or names
 #    a dependency crates.io can't resolve, fails here rather than for whoever installs it.
 # 2. New projects depend on the packed crates by version alone: queries typed as the crate builds
-#    on sqlx 0.9 and 0.8 and on tokio-postgres, the run time on tiberius, then modules generated separately, with and without migrations. Each
+#    on sqlx 0.9 and 0.8 and on tokio-postgres, the run time on tiberius and on the clickhouse crate, then modules generated separately, with and without migrations. Each
 #    builds outside the workspace so no other member's features can affect it.
 #
 # REYLO_TEST_PG names the Postgres server, and REYLO_TEST_MYSQL the MySQL one, whose schema is loaded
@@ -520,6 +520,22 @@ fn main() {
 }
 EOF
 echo '::group::a new project on tiberius'
+(cd "$project" && cargo run -q)
+echo '::endgroup::'
+
+# --- The clickhouse crate, for ClickHouse: no server here either ------------------------------------
+project="$projects/fresh-clickhouse"
+mkdir -p "$project/src"
+manifest fresh-clickhouse '[dependencies]
+reylo = { version = "='"$version"'", default-features = false, features = ["clickhouse_0_15", "macros", "jiff"] }
+clickhouse = "0.15.3"' > "$project/Cargo.toml"
+cat > "$project/src/main.rs" <<'EOF'
+fn main() {
+    let _: reylo::clickhouse::Client = clickhouse::Client::default();
+    println!("a project on the clickhouse crate built Reylo from its packages");
+}
+EOF
+echo '::group::a new project on the clickhouse crate'
 (cd "$project" && cargo run -q)
 echo '::endgroup::'
 

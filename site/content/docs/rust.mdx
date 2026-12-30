@@ -1,9 +1,9 @@
 ---
 title: Usage with Rust
-description: Typed SQL in Rust. Compile-time macros infer each query's types from your live database and run it on sqlx, tokio-postgres, or tiberius.
+description: Typed SQL in Rust. Compile-time macros infer each query's types from your live database and run it on sqlx, tokio-postgres, tiberius, or clickhouse.
 ---
 
-Reylo types each SQL statement from your live database at compile time and runs it on sqlx, tokio-postgres, or tiberius.
+Reylo types each SQL statement from your live database at compile time and runs it on sqlx, tokio-postgres, tiberius, or clickhouse.
 
 ```rust tab="sqlx"
 let id: i32 = 1;
@@ -21,8 +21,15 @@ let user = reylo::tokio_postgres::query!("select name from users where id = $1",
 
 ```rust tab="tiberius"
 let id: i32 = 1;
-let user = reylo::tiberius::query!("select name from users where id = @id", id)
+let user = reylo::tiberius::query!("select name from users where id = @id")
     .run(&mut client)
+    .await?;
+```
+
+```rust tab="clickhouse"
+let id: u64 = 1;
+let user = reylo::clickhouse::query!("select name from users where id = {id:UInt64} limit 1")
+    .run(&client)
     .await?;
 ```
 
@@ -36,7 +43,7 @@ pub mod get_user {}
 let user = get_user::Query { id: 1 }.run(&pool).await?;
 ```
 
-Both macros type a query the same way at compile time, and share one offline cache. Pass `.run()` your sqlx pool, connection, or transaction. You can also use their short names, `reylo::query!` and `#[reylo::sql]`. On tokio-postgres, pass a [client or transaction](#tokio-postgres), and on tiberius, [a client](#tiberius).
+Both macros type a query the same way at compile time, and share one offline cache. Pass `.run()` your sqlx pool, connection, or transaction. You can also use their short names, `reylo::query!` and `#[reylo::sql]`. On tokio-postgres, pass a [client or transaction](#tokio-postgres), and on [tiberius](#tiberius) and [clickhouse](#clickhouse), a client.
 
 If you already use sqlx's macros, [Reylo vs. sqlx](/docs/sqlx) compares the two and shows how to move.
 
@@ -44,14 +51,13 @@ If you already use sqlx's macros, [Reylo vs. sqlx](/docs/sqlx) compares the two 
 
 To use Reylo in Rust, you'll need:
 
-- **sqlx 0.9.1 or later**, with its Tokio runtime and your database's driver. Postgres and MySQL also work on sqlx 0.8. SQLite needs 0.9.1 or later. Or, on Postgres, **tokio-postgres 0.7.17 or later**. SQL Server needs **tiberius 0.13**.
+- **sqlx 0.9.1 or later**, with its Tokio runtime and your database's driver. Postgres and MySQL also work on sqlx 0.8. SQLite needs 0.9.1 or later. Or, on Postgres, **tokio-postgres 0.7.17 or later**. SQL Server needs **tiberius 0.13**, and ClickHouse **clickhouse 0.15.3 or later**.
 - **A running dev database.** Reylo reads your current schema from it each time the crate compiles:
   - **Postgres** 14 to 19
   - **MySQL** 8.0.38 or later
   - **SQL Server** 2019 or later, and Azure SQL
+  - **ClickHouse** 25.11 or later
   - **SQLite**
-
-ClickHouse isn't supported in Rust yet.
 
 <div className="dk-steps">
 
@@ -74,13 +80,19 @@ cargo add reylo --no-default-features --features tiberius_0_13,macros,migrate,ji
 cargo add tiberius@0.13 --no-default-features --features tds73,rustls
 ```
 
+```sh tab="clickhouse"
+cargo add reylo --no-default-features --features clickhouse_0_15,macros,jiff,uuid,rust_decimal
+cargo add clickhouse@0.15
+```
+
 Reylo's features choose the driver, the database, and the Rust types the macros write:
 
 ```toml title="Cargo.toml · dependencies.reylo"
 features = [
   "sqlx_0_9",      # the default; or "sqlx_0_8"
   "tokio_postgres_0_7",  # in place of sqlx, or beside it
-  "tiberius_0_13",       # for SQL Server, whose feature it is too
+  "tiberius_0_13",       # SQL Server
+  "clickhouse_0_15",     # ClickHouse
   "postgres",      # the default; or "mysql" or "sqlite"
   "jiff",          # dates and times as jiff's types; or "chrono" or "time"
   "uuid",          # uuid as uuid::Uuid
@@ -773,6 +785,80 @@ To run your migrations as the app starts, turn on Reylo's `migrate` feature and 
 let ran = reylo::tiberius::migrate!().run(&mut client).await?;
 ```
 
+## clickhouse
+
+ClickHouse's queries run on the official `clickhouse` crate, with the same two macros from `reylo::clickhouse`:
+
+```rust
+use reylo::clickhouse::{query, sql};
+
+#[sql("select id, name, email from users where id = {id:UInt64} limit 1")]
+pub mod get_user {}
+
+let user = get_user::Query { id: 1 }.run(&client).await?;
+let posts = query!("select count() as n from posts").run(&client).await?.n;
+```
+
+Pass `.run()` a `clickhouse::Client`. To change a setting for one query, pass a copy of the client:
+
+```rust
+let quick = client.clone().with_setting("max_execution_time", "5");
+let stats = order_stats::Query { user: 1 }.run(&quick).await?;
+```
+
+Each parameter takes the type written for it, and a list of tuples is a `Vec` of structs:
+
+```rust
+#[sql(
+    "insert into orders (id, total, items)
+     values ({id:UInt64}, {total:Decimal(12, 2)}, {items:Array(Tuple(sku String, quantity UInt32))})"
+)]
+pub mod add_order {}
+
+let items = vec![add_order::Item { sku: "A1".into(), quantity: 2 }];
+add_order::Query { id: 7, total: "12.50".parse()?, items }.run(&client).await?;
+```
+
+A write returns nothing, because ClickHouse doesn't say how many rows it changed.
+
+A value its type can't hold is an error that names the parameter. ClickHouse would store another value instead:
+
+```rust
+// error: the parameter total: it keeps 2 digits after the point, so 12.505 would be rounded
+```
+
+Any other failure is a `reylo::clickhouse::Error`, whose `ClickHouse` variant holds the crate's own error.
+
+### Data types [#clickhouse-types]
+
+| SQL type | Rust |
+| --- | --- |
+| `Bool` | `bool` |
+| `Int8` to `Int128`, `UInt8` to `UInt128` | `i8` to `i128`, `u8` to `u128` |
+| `Int256`, `UInt256` | `clickhouse::types::Int256`, `UInt256` |
+| `Float32`, `BFloat16`, `Float64` | `f32`, `f32`, `f64` |
+| `Decimal` | `Decimal` |
+| `String` | `String` |
+| `FixedString(N)` | `[u8; N]` |
+| `UUID` | `Uuid` |
+| `IPv4`, `IPv6` | `std::net::Ipv4Addr`, `Ipv6Addr` |
+| `Date`, `Date32` | `jiff::civil::Date` |
+| `DateTime`, `DateTime64` | `jiff::Timestamp`, whatever the column's time zone |
+| `Enum8`, `Enum16` | an enum |
+| `Array(T)` | `Vec<T>` |
+| `Map(K, V)` | `Vec<(K, V)>`, since a key can repeat |
+| `Tuple(a T, b U)` | a struct with those fields |
+| `Tuple(T, U)`, `Point` | `(T, U)`, `(f64, f64)` |
+| `Variant(T, U)` | `Option` of an enum with a variant for each type |
+
+Some values don't fit:
+
+- **Text.** Reading a `String` that isn't UTF-8 is an error. Select it with `hex(x)` or `base64Encode(x)`.
+- **Dates and times.** A `Date32` or `DateTime64` parameter takes 1900 to 2299. ClickHouse servers disagree on the rest.
+- **The second before 1970.** ClickHouse misreads a time in it, unless the parameter's type names UTC, as `DateTime64(3, 'UTC')` does. Passing one to any other type is an error.
+- **`Variant` parameters.** Declare the type the value has, and cast it: `{x:String}::Variant(String, UInt64)`.
+- **Long parameters.** The server takes 128 KiB for each by default. Send fewer values at a time, or raise its `http_max_field_value_size`.
+
 ## Codegen
 
 To write every query's module to one file instead, run:
@@ -787,6 +873,10 @@ reylo generate:rust-tokio-postgres --out src/queries.rs
 
 ```sh tab="tiberius"
 reylo generate:rust-tiberius --out src/queries.rs
+```
+
+```sh tab="clickhouse"
+reylo generate:rust-clickhouse --out src/queries.rs
 ```
 
 For each `.sql` file of the crate, it writes what the driver's `#[sql]` macro would: `Query`, `Row`, and `.run()`, in a module named after the file. It needs the [command line](#command-line) installed.
@@ -860,7 +950,7 @@ To commit nothing generated, write the modules in `build.rs` instead. Add `reylo
 ```toml title="Cargo.toml"
 [build-dependencies]
 reylo-build = "0.13"                                       # Postgres
-# reylo-build = { version = "0.13", features = ["mysql"] } # or "sqlite" or "sqlserver"
+# reylo-build = { version = "0.13", features = ["mysql"] } # or "sqlite", "sqlserver", or "clickhouse"
 ```
 
 Then generate the queries in `build.rs`:
@@ -892,6 +982,15 @@ fn main() {
 }
 ```
 
+```rust title="build.rs" tab="clickhouse"
+fn main() {
+    reylo_build::rust_clickhouse()
+        .input("src/queries")
+        .out("queries.rs")
+        .run();
+}
+```
+
 Include it as a module:
 
 ```rust title="src/main.rs"
@@ -915,7 +1014,7 @@ What Reylo for Rust can't do yet, and what to do instead:
 
 | Limit | Instead |
 | --- | --- |
-| ClickHouse, and drivers other than sqlx, tokio-postgres, and tiberius | None |
+| Drivers other than sqlx, tokio-postgres, tiberius, and clickhouse | None |
 | A Postgres multirange column or parameter. sqlx can't prepare one | Cast it with `::text`, or read it as `array(select unnest(col))` |
 | A `NULL` inside an array parameter | Take the rows in a `::rows(…)` |
 | The `\|\|` operator on MySQL. It's `OR` to the server, and joins strings on sqlx's connections | Write `or` or `concat(a, b)` |
