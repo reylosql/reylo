@@ -1099,7 +1099,7 @@ test("MySQL: a BIT inside JSON is its bytes at any width past one, and a BIT(1) 
   const u = new URL(own.url);
   const mariadb = await driver("mariadb").createConnection({ host: u.hostname, port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: u.pathname.slice(1) });
   try {
-    for (const [column, values] of [["b", [true, false]], ["b8", [Uint8Array.of(5), Uint8Array.of(0)]], ["b16", [Uint8Array.of(1, 2), Uint8Array.of(0, 0)]]] as const) {
+    for (const [column, values] of [["b", [true, false]], ["b8", [Buffer.of(5), Buffer.of(0)]], ["b16", [Buffer.of(1, 2), Buffer.of(0, 0)]]] as const) {
       const one = await built(root, `one_${column}`, `select json_object('v', ${column}) as doc from flags where id = :id\n`);
       const all = await built(root, `all_${column}`, `select json_arrayagg(${column}) as bits from flags\n`);
       for (const client of [own.db, mariadb]) {
