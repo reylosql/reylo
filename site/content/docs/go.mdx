@@ -518,9 +518,11 @@ type UserWithPostsPost struct {
 }
 ```
 
-A column with a JSON Schema `CHECK` becomes a struct too:
+A column with a JSON Schema `CHECK` becomes a struct too. On Postgres, `pg_jsonschema` is one extension that can run the check:
 
 ```sql title="schema.sql"
+create extension if not exists pg_jsonschema;
+
 alter table customers add column settings jsonb not null
   check (jsonb_matches_schema('{
     "type": "object",
@@ -549,17 +551,20 @@ A parameter for that column takes the same struct.
 A key that may be missing or `null` is a `JSONOptional`, so a partial update can tell them apart:
 
 ```sql title="db/patch_user.sql"
-update users u
-set (name, bio) = (
-  select p.name, p.bio
-  from jsonb_populate_record(u, :patch::jsonb('{
+with input as (
+  select :patch::jsonb('{
     "type": "object",
     "properties": {
       "name": { "type": "string" },
       "bio": { "type": ["string", "null"] }
     },
     "additionalProperties": false
-  }')) p
+  }') as patch
+)
+update users u
+set (name, bio) = (
+  select p.name, p.bio
+  from input, jsonb_populate_record(u, input.patch) p
 )
 where u.id = :id
 ```
@@ -577,7 +582,7 @@ These stay `json.RawMessage`:
 
 - JSON with no schema
 - Unions of objects or arrays
-- Objects with a key that Go can't name
+- Objects that allow extra keys and have a key Go can't name, such as `last,first`
 
 ### Shared types
 

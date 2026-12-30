@@ -228,7 +228,7 @@ type Returns = {
 } | null;
 ```
 
-With `--format rust`, it prints the module [`reylo generate:rust-sqlx`](https://reylo.dev/docs/codegen) writes.
+With `--format rust`, it prints the module [`reylo generate:rust-sqlx`](https://reylo.dev/docs/rust#codegen) writes.
 
 The `--format yaml` flag prints a YAML document per statement.
 
@@ -362,5 +362,5 @@ The other commands have their own pages:
 | --- | --- |
 | [`reylo lsp`](https://reylo.dev/docs/lsp) | Language server for `.sql` files in VS Code, Zed, Neovim, and Helix |
 | [`reylo lint`](https://reylo.dev/docs/linting) | Check queries for database errors and missing indexes, plus custom lint rules |
-| [`reylo generate`](https://reylo.dev/docs/codegen) | Generate typed TypeScript or Rust query modules and run custom generators |
+| [`reylo generate`](https://reylo.dev/docs/codegen) | Generate typed [TypeScript](https://reylo.dev/docs/typescript/codegen) or [Rust](https://reylo.dev/docs/rust#codegen) query modules, and run custom generators |
 | [`reylo migrate` & `reylo db`](https://reylo.dev/docs/migrate/cli) | Diff schemas, write and deploy migrations, and push or reset dev databases |
