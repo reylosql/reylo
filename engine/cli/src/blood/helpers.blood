@@ -635,8 +635,8 @@ priv fn reylo_span(s: str, digits: u64, query: str, column: str) -> str fails { 
     if end <= point + 1 + digits { s.clone() } else { "${s[0..point]}.${if digits == 0 { "0" } else { s[point + 1..point + 1 + digits].clone() }}${s[end..n]}" }
 }
 
-/// An amount of `money` an app writes as text, in the form of the C locale and those like it. A server of another refuses
-/// that for its symbol, where some would read `1,99` or `19.95` as a hundred times as much.
+/// An amount of `money` an app writes as text, in the form of the C locale and those like it, sent as a decimal's is. A
+/// server of another locale would read `1,99`, `19.95` or `$19.95` as a hundred times as much.
 priv fn reylo_money_within(s: str, query: str, column: str) -> str fails { Unreadable } {
     let b: [u8] = s
     let n = b.len()
@@ -644,7 +644,7 @@ priv fn reylo_money_within(s: str, query: str, column: str) -> str fails { Unrea
     let held = n > at + 4 && b[at] == '$' && b[n - 3] == '.' && b[at + 1] != ','
     for i in at + 1..n { if i + 3 != n && (b[i] < '0' || b[i] > '9') && (b[i] != ',' || i + 3 > n) { held = false } }
     if !held { fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold $s: write it as $$1,234.50" } }
-    s.clone()
+    "${s[0..at]}$$0,000${s[at + 1..n].clone().replace(",", "")}"
 }
 
 /// A decimal sent as `money`, which has two decimals.
