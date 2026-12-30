@@ -14,10 +14,10 @@ import (
 )
 
 // manifests are the files that make a directory a project's root: a JavaScript package's, a Rust
-// crate's or a Go module's. The engine (MANIFESTS in engine/native/src/project.rs) and the type
+// crate's, a Go module's or a Blood package's. The engine (MANIFESTS in engine/native/src/project.rs) and the type
 // check (MANIFESTS in src/project.ts) keep the same list, and all three are held to
 // engine/native/src/project-cases.json.
-var manifests = []string{"package.json", "Cargo.toml", "go.mod"}
+var manifests = []string{"package.json", "Cargo.toml", "go.mod", "package.blood"}
 
 var projectFiles = []string{".reylo.yaml", ".reylo.yml"}
 

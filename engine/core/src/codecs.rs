@@ -122,6 +122,7 @@ pub(crate) fn only(message: &str) -> Option<&'static str> {
         "js" => Codecs::ONLY,
         "go" => GoCodecs::ONLY,
         "rust" => RustCodecs::ONLY,
+        "blood" => BloodCodecs::ONLY,
         _ => return None,
     };
     let kind = rest.split('`').next()?;
@@ -228,5 +229,34 @@ codecs! {
     } also {
         /// Dates, times and instants, and the arrays and ranges of them; and with jiff, durations.
         dates: RustDates { Jiff = "jiff", Chrono = "chrono", Time = "time" },
+    }
+}
+
+codecs! {
+    /// The Blood type of each kind of value, named as Blood names it. `str` is the text the database
+    /// writes, which holds what the other type refuses, as an infinite date, `24:00:00` or a NaN.
+    BloodCodecs {
+        /// Postgres's `numeric` and `money`. A `decimal.Decimal` refuses a value past 28 digits, a NaN
+        /// and an infinity.
+        decimal: BloodDecimal { Typed = "decimal.Decimal", Text = "str" },
+        uuid: BloodUuid { Typed = "std.Uuid", Text = "str" },
+        date: BloodDate { Typed = "std.time.Date", Text = "str" },
+        time: BloodTime { Typed = "std.time.TimeOfDay", Text = "str" },
+        datetime: BloodDateTime { Typed = "std.time.DateTime", Text = "str" },
+        instant: BloodInstant { Typed = "std.time.Timestamp", Text = "str" },
+        /// A `std.time.Duration` refuses an interval of months or days, which have no fixed length.
+        duration: BloodDuration { Text = "str", Typed = "std.time.Duration" },
+        /// Postgres's `inet` and `cidr`. A `std.sys.IpAddr` refuses an address with a network's prefix
+        /// length; a `cidr`, always a network, is then a `trie.IpNet`.
+        inet: BloodInet { Text = "str", Typed = "std.sys.IpAddr" },
+    } only {
+        zoned_datetime: "Blood reads no database with a date and time that keeps its offset",
+        bytes: "binary data is always a `Vec<u8>` in Blood, so it takes no codec",
+        set: "Blood reads no database with a SET",
+        vector: "a vector is always a `Vec<f32>` in Blood, so it takes no codec",
+        geometry: "a geometry is always a `str` in Blood, the text Postgres writes, so it takes no codec",
+    } also {
+        /// JSON whose shape Reylo doesn't know. A known shape is a struct either way.
+        json: BloodJson { Typed = "std.json.Value", Text = "str" },
     }
 }
