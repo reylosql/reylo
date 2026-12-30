@@ -4,7 +4,6 @@
 // of its parameters.
 import { codecRuntime } from "./codecs.ts";
 import type { Dialect, Inputs, QueryDefinition } from "./definition.ts";
-import type { EngineType } from "./engine-type.ts";
 import { rowOf } from "./row.ts";
 import { castCheckFor, checkFor } from "./checks.ts";
 import { formats } from "./json-formats.ts";

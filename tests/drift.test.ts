@@ -303,6 +303,63 @@ test("postgres: a table whose columns are in another order than the build's is r
   }
 });
 
+test("postgres: a row value in a ::row or ::rows goes by its fields' names whatever their order in the live type, and is refused where the type has lost one, on pg, postgres.js and PGlite", { skip: pgLive, timeout: 60_000 }, async () => {
+  // Fields of one type each, so that Postgres takes them in either order.
+  const own = await postgresDatabase("reylo_row_built", `create type person as (given text, family text); create type "Card" as (main person, others person[], n int, tags text[]); create table cards (id int primary key, card "Card" not null, note text not null default 'none')`);
+  const running = `create type person as (family text, given text); create type "Card" as (added text, n int, tags text[], others person[], main person); create table cards (id int primary key, card "Card" not null, note text not null default 'none')`;
+  const other = await postgresDatabase("reylo_row_running", running);
+  const root = mkdtempSync(join(tmpdir(), "reylo-row-"));
+  writeFileSync(join(root, "package.json"), "{}");
+  writeFileSync(join(root, ".env"), `DATABASE_URL=${own.url}\n`);
+  const build = async (name: string, sql: string) => {
+    writeFileSync(join(root, `${name}.sql`), sql);
+    const { code } = await sqlModule(join(root, `${name}.sql`), sql);
+    writeFileSync(join(root, `${name}.mjs`), code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
+    return await imported(join(root, `${name}.mjs`));
+  };
+  // Read in a from clause, filtered or not, and inserted with a member's default copied into the statement or with none to copy.
+  const one = await build("one", `select to_jsonb(input.card) as doc from :input::row(card "Card") as input`);
+  const listed = await build("listed", "select to_jsonb(r.people) as doc from :rows::rows(people person[] not null) as r");
+  const add = await build("add", `insert into cards :cards::rows(id int not null, card "Card" not null, note? text not null) returning id, to_jsonb(card) as doc, note`);
+  const addOne = await build("add_one", `insert into cards (id, card, note) select id, card, 'one' from :input::row(id int not null, card "Card" not null) as input returning note`);
+  const ada = { given: "Ada", family: "Lovelace" }, mary = { given: "Mary", family: "Somerville" };
+  const card = { main: ada, others: [mary, ada], n: 1, tags: ["a"] }, doc = { ...card, added: null };
+  const { PGlite } = driver("@electric-sql/pglite");
+  const client = new (driver("pg").Client)({ connectionString: other.url });
+  await client.connect();
+  const js = driver("postgres")(other.url, { max: 1, prepare: false });
+  const lite = new PGlite();
+  await lite.exec(running);
+  try {
+    let id = 0;
+    for (const db of [client, js, lite]) {
+      assert.deepEqual(await on(db).run(one, { input: { card } }), { doc });
+      // A value an instance's getters give is read as one of its own.
+      class Person { given = "Ada"; get family() { return "Lovelace"; } }
+      assert.deepEqual(await on(db).run(listed, { rows: [{ people: [mary, new Person()] }] }), [{ doc: [mary, ada] }]);
+      await assert.rejects(async () => on(db).run(one, { input: { card: new Map() } }), /"card" is public\."Card", an object of its fields/);
+      assert.deepEqual(await on(db).run(add, { cards: [{ id: ++id, card }, { id: ++id, card, note: "x" }] }), [{ id: id - 1, doc, note: "none" }, { id, doc, note: "x" }]);
+      assert.deepEqual(await on(db).run(addOne, { input: { id: ++id, card } }), { note: "one" });
+    }
+    // A field renamed since the build, at any depth, fails the statement: its value would go nowhere.
+    for (const db of [client, js]) {
+      await client.query("alter type person rename attribute family to surname");
+      for (const [query, params] of [[one, { input: { card } }], [listed, { rows: [{ people: [] }] }], [add, { cards: [{ id: 99, card }] }], [addOne, { input: { id: 99, card } }]] as const) {
+        await assert.rejects(async () => on(db).run(query, params), (e: Error & { code?: string }) => e.code === "42703" && /column "family" not found in data type person/.test(e.message));
+      }
+      await client.query("alter type person rename attribute surname to family");
+      assert.deepEqual(await on(db).run(one, { input: { card } }), { doc });
+    }
+  } finally {
+    await client.end();
+    await js.end();
+    await lite.close();
+    await closeSessions();
+    await own.drop();
+    await other.drop();
+  }
+});
+
 test("postgres: a column a migration retyped since the build is read as the type it was built with, or as the server's text, and named on the trace event, on pg, pg-promise, postgres.js and PGlite", { skip: pgLive, timeout: 60_000 }, async () => {
   const postgres = driver("postgres");
   const pg = driver("pg");

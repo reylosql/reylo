@@ -1714,6 +1714,9 @@ test("the Postgres fingerprint runs on the server, holds while nothing changes, 
       "create table side (a int)",
       "alter extension citext add table side",
       "alter extension citext drop table side",
+      // The operators an extension owns, whose comparisons are read as its own.
+      "alter extension citext drop operator = (citext, citext)",
+      "alter extension citext add operator = (citext, citext)",
       // plpgsql, which every database has from the server, owns a table too.
       "alter extension plpgsql add table side",
       "alter extension plpgsql drop table side",

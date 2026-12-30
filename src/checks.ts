@@ -7,7 +7,7 @@
 import { asList, bareName, holdsWholeArrays, isMysqlBits, isMysqlSet, namedFields, type EngineType, type JsonSchema } from "./engine-type.ts";
 import { formats } from "./json-formats.ts";
 import { validate, withDefaults, type Format } from "./json-schema.ts";
-import { bitsInteger, columnKind, delimiterOf, describe, geometric, hstoreText, isLevel, ParameterError, postgresInterval, postgresLiteral, postgresYear, RawJson as Raw, vectorText, wideInteger, writeJson, zoned } from "./values.ts";
+import { bitsInteger, columnKind, delimiterOf, describe, geometric, given, hstoreText, isLevel, ParameterError, postgresInterval, postgresLiteral, postgresYear, RawJson as Raw, vectorText, wideInteger, writeJson, zoned } from "./values.ts";
 
 type Dialect = "postgres" | "mysql" | "sqlite" | "clickhouse" | "sqlserver";
 type Fail = (message: string) => never;
@@ -351,21 +351,47 @@ export const checkClockCast: Check = (_, written, v, __, fail) => {
 // ---------------------------------------------------------------------------------------------
 // Any type
 
+/** A Postgres type as a cast names it: an array type's own name is its element's after a `_`, and any other a domain's. */
+const castName = (t: EngineType): string => (t.kind === "array" && !/^[^_]/.test(bareName(t)) ? `${castName(t.element.type)}[]` : bareName(t) || t.kind);
+
 /**
  * A Postgres row value as a JSON object of its fields, which the statement reads by their names. A field left
  * out, or undefined, is NULL.
  */
 function rowValue(type: EngineType & { kind: "struct" }, v: unknown, fail: Fail): Record<string, unknown> {
   const name = type.label ?? "a row value", fields = namedFields(type), known = new Set(fields.map((f) => f.name));
-  if (v === null || typeof v !== "object" || Array.isArray(v) || v instanceof Uint8Array) return fail(`is ${name}, an object of its fields (${[...known].join(", ")}); got ${describe(v)}.`);
+  if (v === null || typeof v !== "object" || Symbol.iterator in v || v instanceof Date) return fail(`is ${name}, an object of its fields (${[...known].join(", ")}); got ${describe(v)}.`);
   const extra = Object.keys(v).find((key) => !known.has(key));
   if (extra !== undefined) fail(`is ${name}, which has no field ${JSON.stringify(extra)}; its fields are ${[...known].join(", ")}.`);
   // `fromEntries` defines each key, `__proto__` too.
   return Object.fromEntries(fields.flatMap((f) => {
-    const field = Object.hasOwn(v, f.name) ? (v as Record<string, unknown>)[f.name] : undefined;
+    const field = given(v as Record<string, unknown>, f.name);
     if (field === undefined ? f.type.kind !== "never" || f.optional : field === null && f.type.kind !== "never") return [];
-    return [[f.name, checkAny(f.type, bareName(f.type) || f.type.kind, field, "postgres", (message) => fail(`is ${name}, whose field ${JSON.stringify(f.name)} ${message}`))]];
+    return [[f.name, checkAny(f.type, castName(f.type), field, "postgres", (message) => fail(`is ${name}, whose field ${JSON.stringify(f.name)} ${message}`))]];
   }));
+}
+
+/** A value inside an array's text: quoted, with each quote and backslash escaped. */
+const quoted = (text: string) => `"${text.replace(/["\\]/g, "\\$&")}"`;
+
+/**
+ * An element of a json[] member as the array's text holds it: its JSON text, as JSON.stringify writes it at its
+ * index (its toJSON() read once, with that key), and NULL for null.
+ */
+function jsonElement(v: unknown, index: number, written: string, fail: Fail): string {
+  const key = String(index);
+  const of = written.replace(/\s*\[\s*\]\s*$/, "");
+  let text: string | undefined;
+  try {
+    text = writeJson({ [key]: v }, "postgres", (message) => fail(`is ${message}`));
+  } catch (e) {
+    if (e instanceof ParameterError) throw e;
+    return fail(`is ${of}, which holds a JSON value: ${thrown(e)}.`);
+  }
+  // `{}` where it writes no value at all, as for a toJSON() that returns undefined: a member holds JSON, never nothing.
+  if (text === undefined || text === "{}") return fail(`is ${of}, which holds a JSON value; got ${describe(v)}.`);
+  const element = text.slice(`{${JSON.stringify(key)}:`.length, -1);
+  return element === "null" ? "NULL" : quoted(element);
 }
 
 /**
@@ -374,9 +400,7 @@ function rowValue(type: EngineType & { kind: "struct" }, v: unknown, fail: Fail)
  */
 function wholeText(t: EngineType & { kind: "array" }, v: readonly unknown[]): string {
   const element = t.element.type;
-  const json = columnKind(element, "postgres") === "json";
-  const quote = (text: string) => `"${text.replace(/["\\]/g, "\\$&")}"`;
-  return `{${v.map((e) => (e === null || e === undefined ? "NULL" : json ? quote(writeJson(e, "postgres", (message) => { throw new ParameterError(message); }) as string) : Array.isArray(e) ? wholeText(t, e) : quote(Object.is(e, -0) ? "-0" : String(e)))).join(delimiterOf(element) ?? ",")}}`;
+  return `{${v.map((e) => (e === null || e === undefined ? "NULL" : Array.isArray(e) ? wholeText(t, e) : quoted(Object.is(e, -0) ? "-0" : String(e)))).join(delimiterOf(element) ?? ",")}}`;
 }
 
 /** A value of any type: the ones with a check of their own by it, and the rare ones here. */
@@ -404,7 +428,7 @@ export const checkAny: Check = (type, written, v, dialect, fail) => {
       // array inside a member as one more dimension.
       const whole = dialect === "postgres" && holdsWholeArrays(type);
       // So does an array of documents, one of which may be an array itself.
-      if (dialect === "postgres" && !whole && each === "json") return postgresLiteral(type, v, (message) => fail(`is ${message}`));
+      if (dialect === "postgres" && !whole && each === "json") return `{${v.map((e, i) => jsonElement(e, i, written, (message) => fail(`element ${i + 1} ${message}`))).join(",")}}`;
       return v.map((e, i) => {
         // A MySQL VECTOR, its one array here, holds no null.
         if (e === null && inner.kind !== "never" && dialect !== "mysql") return null;

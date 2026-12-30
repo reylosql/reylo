@@ -16,7 +16,7 @@ enum_steps.sql: many () -> { e0: jsonb ('z' | 1)??, elast: text(¬NUL)?, ekey: j
 from_functions.sql: many () -> { x0: jsonb?, ek: jsonb? }
 full_join_using.sql: many () -> { x: jsonb?, y: jsonb? }
 grouping_sets_expr.sql: many () -> { p: jsonb?, f: jsonb?, n: int8 }
-in_constructor.sql: many () -> { o: jsonb { m: (string | integer)?, e: (1 | true)?, v: string, r: integer }, a: jsonb [integer | boolean, boolean], t: jsonb? }
+in_constructor.sql: many () -> { o: jsonb { m: (string | integer)?, e: (1 | true)?, v: string, r: integer }, a: jsonb [integer | boolean, boolean], t: jsonb ('z' | 1)?? }
 key_spellings.sql: many () -> { a: jsonb 'p' | 'q', b: jsonb 'p' | 'q', c: jsonb 'p' | 'q', d: jsonb ({ k: 'p' | 'q', *: any })[], e: jsonb integer | boolean, f: jsonb string | integer, g: jsonb 'p' | 'q' }
 left_join_using.sql: many () -> { x: jsonb string, y: jsonb? }
 merge_returning.sql: many (id: int4) -> { p: jsonb?, q: jsonb?, dd: jsonb { k: 'p' | 'q', *: any } }

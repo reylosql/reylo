@@ -21,7 +21,7 @@ returning_merge_alias.sql: many (id: int4, name: text(¬NUL)) -> { action: text(
 returning_merge_by_source.sql: many () -> { action: text(¬NUL), source_name: text(¬NUL)?, source_id: int4?, cur: text(¬NUL), old_name: text(¬NUL), new_name: text(¬NUL)? }
 returning_merge_by_target.sql: many () -> { source_name: text(¬NUL), cur: text(¬NUL), old_name: text(¬NUL)?, new_name: text(¬NUL) }
 returning_merge_delete.sql: many () -> { old_name: text(¬NUL), new_name: text(¬NUL)?, cur: text(¬NUL), source_name: text(¬NUL) }
-returning_row_or_column.sql: at_most_one (name: text(¬NUL), id: int4) -> { before: jsonb?, after: jsonb { id: int32, name: string, nick: string?, o: string? }, old_row: text(¬NUL)?, n_name: text(¬NUL) }
+returning_row_or_column.sql: at_most_one (name: text(¬NUL), id: int4) -> { before: jsonb string?, after: jsonb { id: int32, name: string, nick: string?, o: string? }, old_row: text(¬NUL)?, n_name: text(¬NUL) }
 returning_rows.sql: at_most_one (name: text(¬NUL), id: int4) -> { before: jsonb { id: int32, name: string, nick: string?, o: string? }, after: jsonb { id: int32, name: string, nick: string?, o: string? }, old_row: public.users{ id: int4, name: text(¬NUL), nick: text(¬NUL)?, o: text(¬NUL)? }, now_name: text(¬NUL), j: json { id: int32, name: string, nick: string?, o: string? } }
 returning_rows_insert.sql: one (id: int4, name: text(¬NUL)) -> { before: jsonb { id: int32, name: string, nick: string?, o: string? }?, after: jsonb { id: int32, name: string, nick: string?, o: string? }, old_row: public.users{ id: int4, name: text(¬NUL), nick: text(¬NUL)?, o: text(¬NUL)? }?, old_name: text(¬NUL)?, old_shout: text(¬NUL)? }
 returning_subquery.sql: at_most_one (name: text(¬NUL), id: int4) -> { same: int8, inner_old: text(¬NUL)?, known: bool }

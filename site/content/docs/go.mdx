@@ -735,7 +735,7 @@ Values inside JSON documents follow the JSON each database writes:
 | `numeric` or `decimal` | `pgtype.Numeric` on `go-pgx`; `json.Number` on `go-sql` |
 | Key that may be missing or `null` | `JSONOptional[T]` (in `reylo.go`) |
 | JSON Schema `integer` | `JSONInt` (in `reylo.go`, an `int64` that also reads `1.0`) |
-| JSON Schema `number` | `JSONFloat` (in `reylo.go`, a `float64`) |
+| JSON Schema `number` | `float64`, or `JSONFloat` on SQLite, whose JSON can hold an infinity |
 | Number that may be an integer or a float, such as a SQLite `BIGINT` column | `json.Number` |
 | Float that may be `NaN` or infinite | `JSONFloat` (in `reylo.go`, handles Postgres `"NaN"` and `"Infinity"`) |
 | Postgres `bytea` | `JSONBytes` (in `reylo.go`, decodes `\x` hex and escape text) |
@@ -751,6 +751,13 @@ These fail generation:
 | Postgres bit strings, geometric types like `point`, full-text types, and range types of your own | Cast to `text` in SQL |
 | Non-`SET` array columns on `go-sql` | Cast to text or JSON in SQL |
 | Optional `?` members in `::row(…)` or `::rows(…)` on MySQL | Pass every key and omit `?` |
+
+A `::jsonb('{…}')` cast types its parameter, but Go doesn't check these keywords yet:
+
+| Keyword | Instead |
+| --- | --- |
+| `minimum`, `pattern`, `maxItems`, and other limits | Check the value first, or put a `CHECK` on the column |
+| `default` | Set the field |
 
 ## Drivers
 

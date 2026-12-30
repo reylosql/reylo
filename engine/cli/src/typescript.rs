@@ -408,10 +408,8 @@ fn sqlite_declared_kind(declared: &str) -> String {
     }
 }
 
-const GEOMETRIC: [&str; 7] = ["point", "line", "lseg", "box", "path", "polygon", "circle"];
-
 pub(crate) fn geometric(t: &Value) -> Option<&str> {
-    label(t).filter(|l| GEOMETRIC.contains(l))
+    label(t).filter(|l| reylo_engine_core::types::GEOMETRIC.contains(l))
 }
 
 pub(crate) fn is_row_kind(kind: &str) -> bool {
@@ -1227,9 +1225,7 @@ fn param_type(t: &Value, dialect: Dialect, in_row: bool, members: Option<&Value>
                 .iter()
                 .filter(|f| f.get("name").is_some())
                 .map(|f| {
-                    // A JSON array inside a member is read as one more dimension, so a jsonb[] member's element is any JSON but an array (src/rows.ts).
-                    let json_array = dialect == Dialect::Postgres && column_kind(&f["type"], dialect) == "json[]" && self::kind(&f["type"]["element"]["type"]) == "json";
-                    let ty = if json_array { format!("(Exclude<{}, readonly unknown[]> | null)[]", render_param_type(&f["type"]["element"]["type"], dialect, true, None, codecs)) } else { render_param_type(&f["type"], dialect, true, None, codecs) };
+                    let ty = render_param_type(&f["type"], dialect, true, None, codecs);
                     format!("{}{}: {}", ident(f["name"].as_str().unwrap_or_default()), if is_true(&f["optional"]) { "?" } else { "" }, if is_true(&f["nullable"]) { or_null(&ty) } else { ty })
                 })
                 .collect();

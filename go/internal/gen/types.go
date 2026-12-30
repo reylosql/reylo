@@ -476,8 +476,7 @@ func (m *mapper) inDocument(t *Type) (string, bool) {
 		switch {
 		case t.Kind == "float" && (t.NaN || t.Infinity):
 			// Postgres writes NaN and the infinities as text, and SQLite an infinity as a number past float64.
-			m.pkg.uses["JSONFloat"] = true
-			return "JSONFloat", true
+			return m.jsonFloat(), true
 		case t.Kind == "decimal":
 			return m.jsonDecimal(), true
 		}

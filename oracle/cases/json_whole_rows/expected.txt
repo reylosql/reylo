@@ -7,7 +7,7 @@ non_finite.sql: many () -> { j: json { score: (number(double) | 'NaN' | 'Infinit
 object_star.sql: many () -> { j: jsonb { team: { id: int64, name: string, score: (number(double) | 'NaN' | 'Infinity' | '-Infinity')? } } }
 renamed_aggregate.sql: one () -> { doc: jsonb ({ id: int64, name: string, score: (number(double) | 'NaN' | 'Infinity' | '-Infinity')? })[]? }
 renamed_function_aggregate.sql: one () -> { doc: jsonb ({ id: int64?, name: string?, score: (number(double) | 'NaN' | 'Infinity' | '-Infinity')? })[]? }
-renamed_function_bare.sql: many () -> { doc: jsonb? }
+renamed_function_bare.sql: many () -> { doc: jsonb { id: int64?, name: string?, score: (number(double) | 'NaN' | 'Infinity' | '-Infinity')? }? }
 renamed_function_columns.sql: many () -> { doc: jsonb { a: int64?, name: string? } }
 renamed_function_columns_read.sql: many () -> { a: int8, b: text(¬NUL) } key (a)
 renamed_function_row.sql: many () -> { doc: jsonb { id: int64?, name: string?, score: (number(double) | 'NaN' | 'Infinity' | '-Infinity')? } }
