@@ -672,6 +672,49 @@ func (d *reyloDocument) value(v any) error {
 	return reyloReplaced(d.Bytes()[start:], v)
 }
 `},
+	"reyloLeavingOut": {imports: []string{"fmt", "strings"}, needs: []string{"reyloDocument"}, src: `// reyloList is a part of an insert, from start to end, that has an entry for each member of its rows.
+type reyloList struct {
+	start, end int
+	entries    []string
+}
+
+// reyloLeavingOut is an insert without the columns its rows leave out, which take their defaults. One insert writes
+// every row, so a column left out of one is left out of all.
+func reyloLeavingOut[T interface{ reyloMembers() []reyloMember }](parameter, sql string, lists []reyloList, rows ...T) (string, error) {
+	var first []reyloMember
+	for i, row := range rows {
+		members := row.reyloMembers()
+		if i == 0 {
+			first = members
+		}
+		for j, m := range members {
+			if m.absent != first[j].absent {
+				here, there := "gives", "leaves it out"
+				if m.absent {
+					here, there = "leaves out", "gives it"
+				}
+				return "", fmt.Errorf("%s: row %d %s %s, and row 1 %s: MySQL writes one insert for every row, so give it in each or in none", parameter, i+1, here, m.name, there)
+			}
+		}
+	}
+	if first == nil {
+		return sql, nil
+	}
+	for _, list := range lists {
+		var kept []string
+		for j, entry := range list.entries {
+			if !first[j].absent {
+				kept = append(kept, entry)
+			}
+		}
+		if kept == nil {
+			return "", fmt.Errorf("%s: every member is left out, so the insert would name no column: give one at least", parameter)
+		}
+		sql = sql[:list.start] + strings.Join(kept, ", ") + sql[list.end:]
+	}
+	return sql, nil
+}
+`},
 	"reyloRowsArg": {imports: []string{"fmt"}, needs: []string{"reyloDocument"}, src: `// reyloRowsArg is a ::rows(…) parameter as its JSON, or nil for a null.
 func reyloRowsArg[T interface{ reyloMembers() []reyloMember }](rows []T, nullable bool) any {
 	if nullable && rows == nil {

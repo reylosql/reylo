@@ -120,7 +120,7 @@ func TestInDocument(t *testing.T) {
 		{sqlLib, "mysql", &Type{Kind: "never"}, true, "column \"c\" is never, which holds no value and has no Go type"},
 		{sqlLib, "sqlite", &Type{Kind: "never"}, true, "column \"c\" is never, which holds no value and has no Go type"},
 		{sqlLib, "mysql", &Type{Kind: "struct", Fields: []Slot{{Name: "spot", Type: &Type{Kind: "geometry", Label: "point"}}}}, false, "QC"},
-		{sqlLib, "mysql", &Type{Kind: "struct", Fields: []Slot{{Name: "role", Type: &Type{Kind: "string"}, Optional: true}}}, false, "column \"c\"'s member role? takes its column's default"},
+		{sqlLib, "mysql", &Type{Kind: "struct", Fields: []Slot{{Name: "role", Type: &Type{Kind: "string"}, Optional: true}}}, false, "QC"},
 	} {
 		p := newPkg("db", c.target)
 		p.dialect = c.dialect

@@ -431,7 +431,7 @@ func parse(out []byte, files []string) (map[string]Descriptor, error) {
 		d := l.Descriptor
 		d.File = l.File
 		for i, prm := range d.Params {
-			d.Params[i].JSONCasts = l.Casts[prm.Name]
+			d.Params[i].JSONCasts, d.Params[i].Lists = l.Casts[prm.Name], l.Lists[prm.Name]
 		}
 		if d.File == "" && len(files) == 1 {
 			d.File = files[0]

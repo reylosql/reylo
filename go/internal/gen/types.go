@@ -137,11 +137,12 @@ func newFile(source string) *file { return &file{source: source, imports: map[st
 
 // mapper writes the Go type of each slot of one statement.
 type mapper struct {
-	pkg   *pkg
-	file  *file
-	query string              // the statement's Go name, which names its nested types
-	lists []list              // the types of the values its parameters, columns and fields allow
-	casts map[string][]string // the schemas the parameter being written is held to, its members' by name
+	pkg       *pkg
+	file      *file
+	query     string              // the statement's Go name, which names its nested types
+	statement string              // what gives the text of a call's statement, where that isn't one constant (leavingOut)
+	lists     []list              // the types of the values its parameters, columns and fields allow
+	casts     map[string][]string // the schemas the parameter being written is held to, its members' by name
 }
 
 // list is the type of the values one name of a statement allows, before a number told it from
@@ -699,9 +700,6 @@ func (m *mapper) structType(fields []Slot, others *Slot, at place) (string, erro
 		if leftOut && at.param {
 			// A `?` member, not null with a default: nil leaves the key out, so the default applies. A
 			// member that may be null is nil for NULL.
-			if m.pkg.dialect == "mysql" {
-				return "", fmt.Errorf("%s's member %s? takes its column's default where a row leaves it out, which on MySQL needs the statement written again for each call: give every row the key, and write the member without ?", at.where, f.Name)
-			}
 			if isSlice(ft) {
 				// omitempty leaves out an empty slice too, which a row gives to mean an empty array.
 				ft = "*" + ft

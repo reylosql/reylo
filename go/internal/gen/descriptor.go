@@ -6,11 +6,13 @@ import (
 )
 
 // line is what the engine prints of a statement for this generator (Format::Generator in engine/cli/src/analyze.rs): its
-// file, its descriptor, and by a parameter's name the JSON Schemas its casts write.
+// file, its descriptor, and by a parameter's name the JSON Schemas its casts write and the lists of a MySQL insert
+// that name its members.
 type line struct {
 	File       string                `json:"file"`
 	Descriptor Descriptor            `json:"descriptor"`
 	Casts      map[string][]JSONCast `json:"casts"`
+	Lists      map[string][]List     `json:"lists"`
 }
 
 // Descriptor is one statement's type descriptor, as `reylo analyze --format json` prints it
@@ -113,6 +115,15 @@ type Slot struct {
 	// A parameter's: the JSON Schemas its casts write, which no database checks and the format leaves out
 	// (line.Casts).
 	JSONCasts []JSONCast `json:"-"`
+	// A MySQL insert's row parameter's: the statement's lists that name a member each (line.Lists).
+	Lists []List `json:"-"`
+}
+
+// List is a part of a statement, from its byte Start to End, that holds an entry for each member of a row.
+type List struct {
+	Start   int      `json:"start"`
+	End     int      `json:"end"`
+	Entries []string `json:"entries"`
 }
 
 // JSONCast is the JSON Schema a cast writes, of a whole parameter, or of a row's member.

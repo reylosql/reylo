@@ -298,7 +298,7 @@ For a parameter that takes no null:
 - **A `nil` slice** is sent as an empty array.
 - **Any other null**, such as an unset `pgtype.Numeric`, is an error that names the parameter.
 
-On MySQL, `go-sql` rejects `?` members, since leaving out a key means rewriting the statement on each call.
+On MySQL, every row of a call must leave out the same `?` members, or `.Run()` returns an error.
 
 ### Results
 
@@ -792,7 +792,6 @@ These fail generation:
 | --- | --- |
 | A Postgres row with no declared type, such as `row(1, 'a')` | Select its fields, or cast it to a composite type |
 | Non-`SET` array columns on `go-sql` | Cast to text or JSON in SQL |
-| Optional `?` members in `::row(…)` or `::rows(…)` on MySQL | Pass every key and omit `?` |
 | A cast's `pattern` with a lookahead, a lookbehind, or a backreference | Check the value first, and leave the pattern out of the cast |
 
 To read nested Postgres arrays, set [`allow_nested_arrays`](/docs/configuration#allow_nested_arrays) to `true`. Every array is then a `pgtype.Array[T]`, which holds its dimensions.

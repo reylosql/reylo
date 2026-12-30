@@ -180,7 +180,7 @@ A member of a `::row(…)` or `::rows(…)` parameter has the type a parameter o
 - **A nil slice** for a member that takes no null is an empty one. Any other null there, such as an unset `pgtype.Numeric` or a JSON document that is `null`, is an error that names the row and the member, and so is text that isn't valid UTF-8. A JSON `null` is one for a member that may be null too, since the database reads it there as NULL: give nil for that.
 - **A MySQL `datetime` or `timestamp` member** is a `string`, since only the driver knows the zone its DSN names. Set `datetime: cloud.google.com/go/civil.DateTime` to use a `civil.DateTime`.
 
-On MySQL, `go-sql` stops at a `?` member, since leaving a key out needs per-call SQL.
+On MySQL, every row of a call leaves out the same `?` members, since one insert writes them all. A row that differs from the first is an error that names the member.
 
 ## Drivers
 
