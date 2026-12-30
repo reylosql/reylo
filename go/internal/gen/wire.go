@@ -40,10 +40,16 @@ func nested(t *Type) bool {
 	return array(t) && array(t.Element.Type)
 }
 
-// isVector says whether t is a vector of floats: pgvector's vector or halfvec, or MySQL's VECTOR.
+// isVector says whether t is a vector of floats: pgvector's vector or halfvec, a domain over one, whose
+// elements no null can be, or MySQL's VECTOR.
 func isVector(t *Type) bool {
-	bare := t.Label[strings.LastIndex(t.Label, ".")+1:]
-	return t.Kind == "array" && (bare == "vector" || bare == "halfvec")
+	if t.Kind != "array" {
+		return false
+	}
+	schema := strings.LastIndex(t.Label, ".") + 1
+	bare := t.Label[schema:]
+	domain := schema > 0 && !strings.HasPrefix(bare, "_") && bare != "sparsevec" && t.Element != nil && !t.Element.Nullable && t.Element.Type != nil && t.Element.Type.Kind == "float"
+	return bare == "vector" || bare == "halfvec" || domain
 }
 
 // isComposite says whether t is a composite type, a table's row included, and no struct Postgres itself
@@ -70,14 +76,14 @@ func (m *mapper) compositeType(t *Type, at place) (string, error) {
 		if !f.Nullable {
 			// A table's row, by a column that takes no null. Postgres sends its fields by position alone, and
 			// a table made by migrations often has them in another order than one made by its schema's file.
-			return "", fmt.Errorf("%s is a whole row of %s, whose columns may stand in another order on another database: select its columns, or read it by its keys with to_jsonb(...)", at.where, t.Label)
+			return "", fmt.Errorf("%s is %s, whose fields Postgres sends by position alone, and another database may hold in another order: select them, read them by name with to_jsonb(...), or cast it to text", at.where, t.Label)
 		}
 	}
 	goName := typeName(t)
 	if c, ok := m.pkg.composites[goName]; ok && c.label == t.Label {
 		return goName, nil
 	} else if ok {
-		return "", fmt.Errorf("the composites %s and %s are both the Go type %s", c.label, t.Label, goName)
+		return "", fmt.Errorf("the composites %s and %s are both the Go type %s: read each from a package of its own", c.label, t.Label, goName)
 	}
 	if err := m.pkg.declare(goName, "the composite "+t.Label); err != nil {
 		return "", err
@@ -90,6 +96,7 @@ func (m *mapper) compositeType(t *Type, at place) (string, error) {
 	var fields, read, write strings.Builder
 	seen := map[string]string{}
 	for _, f := range t.Fields {
+		f.Type = unchecked(f.Type)
 		field := exported(f.Name)
 		if other, ok := seen[field]; ok {
 			return "", fmt.Errorf("%s has the fields %q and %q, which are both the Go field %s", at.where, other, f.Name, field)
@@ -118,6 +125,27 @@ func (m *mapper) compositeType(t *Type, at place) (string, error) {
 	}
 	m.pkg.composites[goName] = &composite{label: t.Label, decl: fmt.Sprintf("// %s is the composite %s.\ntype %[1]s struct {\n%[3]s}\n\nfunc (v *%[1]s) reyloRead(format int16, src []byte) error {\n\treturn reyloReadRecord(format, src,\n%[4]s\t)\n}\n\nfunc (v %[1]s) reyloWrite() (*string, error) {\n\treturn reyloWriteRecord(\n%[5]s\t)\n}\n", goName, t.Label, &fields, &read, &write)}
 	return goName, nil
+}
+
+// unchecked is a composite's field's type by the database's types alone. The row of a table, which may
+// hold no column that takes no null, knows its CHECKs' values and JSON Schemas too, which a value of the
+// type from elsewhere need not keep to.
+func unchecked(t *Type) *Type {
+	if t == nil {
+		return nil
+	}
+	u := *t
+	switch {
+	case u.Kind == "json":
+		u.Schema = nil
+	case u.Kind == "enum" && u.Label == "" && u.Of != nil:
+		return u.Of
+	case u.Kind == "array" && u.Element != nil:
+		element := *u.Element
+		element.Type = unchecked(element.Type)
+		u.Element = &element
+	}
+	return &u
 }
 
 // readAs is the reader of a value of t into typ, a pointer where it may be null.

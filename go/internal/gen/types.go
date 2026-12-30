@@ -217,7 +217,9 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 	if at.param && at.inJSON && isSet(t) && t.Element != nil && t.Element.Type != nil && len(t.Element.Type.Values) > 0 {
 		// A SET's labels, as a column's are read, each checked: a statement that reads them drops one it
 		// doesn't know with a warning alone, and takes a number for the labels its bits pick.
-		label, err := m.enumType(t.Element.Type, singular(at.name))
+		one := at
+		one.name = singular(at.name)
+		label, err := m.enumType(t.Element.Type, one)
 		if err != nil {
 			return "", err
 		}
@@ -231,7 +233,7 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		}
 	} else if m.pkg.target == pgx && postgresText(t) && t.Kind != "integer" && t.Label != "inet" && t.Label != "cidr" && !isVector(t) {
 		// pgx has no codec for most of these, or one that fills its own types alone.
-		return "", fmt.Errorf("%s is %s: cast it to text in the statement", at.where, t.Label)
+		return "", fmt.Errorf("%s is %s: %s", at.where, t.Label, m.pkg.asText())
 	}
 	if c := m.pkg.codec(t); c != "" {
 		return m.file.named(c), nil
@@ -286,7 +288,7 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 			// driver reads into a string type.
 			return m.goType(t.Of, at)
 		}
-		return m.enumType(t, at.name)
+		return m.enumType(t, at)
 	case "array":
 		if t.Element == nil {
 			return "", fmt.Errorf("%s is an array with no element type", at.where)
@@ -340,7 +342,7 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 	if label == "" {
 		label = t.Kind
 	}
-	return "", fmt.Errorf("%s is %s, which has no Go type yet: cast it to text in the statement", at.where, label)
+	return "", fmt.Errorf("%s is %s, which has no Go type yet: %s", at.where, label, m.pkg.asText())
 }
 
 // docForm is the JSON a database reads a row parameter's field from, which a statement reads its
@@ -550,7 +552,10 @@ func jsonTag(key, option string) (string, error) {
 // the statement and the field that holds it. An object that admits keys no field names, each a value
 // of others, keeps them in a map.
 func (m *mapper) structType(fields []Slot, others *Slot, at place) (string, error) {
-	goName := m.fresh(m.query + nameSuffix(at.name))
+	goName, err := m.fresh(m.query+nameSuffix(at.name), at.where)
+	if err != nil {
+		return "", err
+	}
 	// What the fields' types import, which an alias of another struct doesn't.
 	imports := m.file.imports
 	m.file.imports = map[string]bool{}
@@ -633,18 +638,34 @@ func (m *mapper) structType(fields []Slot, others *Slot, at place) (string, erro
 	return goName, nil
 }
 
-// fresh is name, or name with a number after it where the package already declares name.
-func (m *mapper) fresh(name string) string {
-	if _, ok := m.pkg.names[name]; ok {
-		for i := 2; ; i++ {
-			if _, ok := m.pkg.names[fmt.Sprintf("%s%d", name, i)]; !ok {
-				name = fmt.Sprintf("%s%d", name, i)
-				break
-			}
+// fresh is name, or name with a number after it where the statement, the database or the package's own
+// code already declares name. A name another statement declares is an error: a number would go to
+// whichever is read second, so that a new file would rename an old one's type.
+func (m *mapper) fresh(name, where string) (string, error) {
+	taken := func(name string) bool { _, ok := m.pkg.names[name]; return ok }
+	if by := m.pkg.names[name]; by != m.file.source && strings.HasSuffix(by, ".sql") {
+		return "", fmt.Errorf("%s would declare the Go type %s, which %s declares: rename one of the two files, or alias one of the columns", where, name, by)
+	}
+	if taken(name) {
+		i := 2
+		for taken(fmt.Sprintf("%s%d", name, i)) {
+			i++
 		}
+		name = fmt.Sprintf("%s%d", name, i)
 	}
 	m.pkg.names[name] = m.file.source
-	return name
+	return name, nil
+}
+
+// asText says how a statement gives a value no Go type holds another way.
+func (p *pkg) asText() string {
+	switch p.dialect {
+	case "mysql":
+		return "convert it in the statement, as cast(x as char) for text or cast(x as unsigned) for a BIT"
+	case "sqlserver":
+		return "convert it in the statement, as cast(x as nvarchar(max))"
+	}
+	return "cast it to text in the statement"
 }
 
 // enumType is the Go type of an enum: a Postgres enum type, declared once per package in reylo.go and
@@ -652,22 +673,28 @@ func (m *mapper) fresh(name string) string {
 // declared beside its statement and named after the statement and the column, which no other
 // statement's names or the package's own code can take. A parameter and a column of one name with
 // the same values share the type, so a value read goes back in as it is.
-func (m *mapper) enumType(t *Type, name string) (string, error) {
+func (m *mapper) enumType(t *Type, at place) (string, error) {
 	if m.pkg.target == pgx && t.Label != "" {
 		goName := typeName(t)
 		if e, ok := m.pkg.enums[goName]; ok {
 			if e.label != t.Label {
-				return "", fmt.Errorf("the enums %s and %s are both the Go type %s", e.label, t.Label, goName)
+				return "", fmt.Errorf("the enums %s and %s are both the Go type %s: read each from a package of its own", e.label, t.Label, goName)
+			}
+			// A statement may hold some of its values alone, as one with role = 'admin' does.
+			for _, v := range t.Values {
+				if !slices.ContainsFunc(e.values, func(o EnumValue) bool { return o.Value == v.Value }) {
+					e.values = append(e.values, v)
+				}
 			}
 			return goName, nil
 		}
 		if err := m.pkg.declare(goName, "the enum "+t.Label); err != nil {
 			return "", err
 		}
-		m.pkg.enums[goName] = &enum{name: goName, label: t.Label, values: t.Values}
+		m.pkg.enums[goName] = &enum{name: goName, label: t.Label, values: slices.Clone(t.Values)}
 		return goName, nil
 	}
-	l := list{name: m.query + nameSuffix(name)}
+	l := list{name: m.query + nameSuffix(at.name)}
 	for _, v := range t.Values {
 		l.values = append(l.values, v.Value)
 	}
@@ -677,9 +704,12 @@ func (m *mapper) enumType(t *Type, name string) (string, error) {
 			return other.goName, nil
 		}
 	}
-	l.goName = m.fresh(l.name)
+	var err error
+	if l.goName, err = m.fresh(l.name, at.where); err != nil {
+		return "", err
+	}
 	m.lists = append(m.lists, l)
-	first := m.pkg.share(name, strings.Join(l.values, "\x00"), l.goName)
+	first := m.pkg.share(at.name, strings.Join(l.values, "\x00"), l.goName)
 	m.file.decls = append(m.file.decls, enumDecl(&enum{name: l.goName, first: first, values: t.Values}, m.pkg.names, m.file.source))
 	return l.goName, nil
 }

@@ -458,8 +458,8 @@ func TestCompositeTypes(t *testing.T) {
 		{row("public.address", true, "street", "zip"), "Address"},
 		{list(row("public.address", true, "street", "zip")), "[]*Address"},
 		{row("crm.address", true, "street"), "CrmAddress"},
-		{row("public.crm_address", true, "street"), "the composites crm.address and public.crm_address are both the Go type CrmAddress"},
-		{row("public.users", false, "id"), `column "c" is a whole row of public.users, whose columns may stand in another order on another database: select its columns, or read it by its keys with to_jsonb(...)`},
+		{row("public.crm_address", true, "street"), "the composites crm.address and public.crm_address are both the Go type CrmAddress: read each from a package of its own"},
+		{row("public.users", false, "id"), `column "c" is public.users, whose fields Postgres sends by position alone`},
 		{row("public.pair", true, "a b", "a_b"), `column "c" has the fields "a b" and "a_b", which are both the Go field AB`},
 		{row("public.keys", true, "a,b"), `column "c": encoding/json cannot represent "a,b"`},
 		{&Type{Kind: "struct", Label: "public.deep", Fields: []Slot{{Name: "tags", Type: list(list(text)), Nullable: true}}}, `column "c"'s field "tags" is an array of arrays`},
@@ -516,6 +516,86 @@ func TestVectors(t *testing.T) {
 		}
 		if arg := m.bind(slot, typ, "q.C"); arg != c.arg {
 			t.Errorf("%s binds %s, want %s", c.dialect, arg, c.arg)
+		}
+	}
+}
+
+// TestStoredRow types a composite's fields by the database's types alone, so that its struct is the same
+// whichever statement is read first, the row of a table that takes a null in every column included.
+func TestStoredRow(t *testing.T) {
+	stored := &Type{Kind: "struct", Label: "public.prefs", Fields: []Slot{
+		{Name: "doc", Type: &Type{Kind: "json", Label: "jsonb", Schema: []byte(`{"type":"object","properties":{"id":{"type":"string","format":"uuid"}}}`)}, Nullable: true},
+		{Name: "theme", Type: &Type{Kind: "enum", Of: &Type{Kind: "string", Label: "text"}, Values: []EnumValue{{Value: "dark"}}}, Nullable: true},
+		{Name: "all", Type: &Type{Kind: "array", Label: "_text", Element: &Slot{Type: &Type{Kind: "enum", Of: &Type{Kind: "string", Label: "text"}, Values: []EnumValue{{Value: "dark"}}}, Nullable: true}}, Nullable: true},
+		{Name: "place", Type: &Type{Kind: "array", Label: "public.place", Element: &Slot{Type: &Type{Kind: "float", MantissaBits: 23}}}, Nullable: true},
+	}}
+	p := newPkg("db", pgx)
+	p.dialect = "postgres"
+	m := &mapper{pkg: p, file: newFile("q.sql"), query: "Q"}
+	if got, err := m.goType(stored, place{name: "p", where: `column "p"`}); err != nil || got != "Prefs" {
+		t.Fatalf("%s %v", got, err)
+	}
+	decl := p.composites["Prefs"].decl
+	for _, want := range []string{"Doc json.RawMessage ", "Theme *string ", "All []*string ", "Place []float32 ", "&v.Place, reyloReadVector)"} {
+		if !strings.Contains(decl, want) {
+			t.Errorf("no %s in:\n%s", want, decl)
+		}
+	}
+	if len(m.file.decls) != 0 || !p.imports["encoding/json"] {
+		t.Errorf("the statement's file declares %v, and reylo.go imports %v", m.file.decls, p.imports)
+	}
+}
+
+// TestStableNames keeps each generated name whatever other statements the package gains.
+func TestStableNames(t *testing.T) {
+	enum := func(label string, values ...string) *Type {
+		e := &Type{Kind: "enum", Label: label, Of: &Type{Kind: "string"}}
+		for _, v := range values {
+			e.Values = append(e.Values, EnumValue{Value: v})
+		}
+		return e
+	}
+	statement := func(sql, column string, typ *Type) Descriptor {
+		return Descriptor{Dialect: Dialect{Name: "postgres"}, SQL: sql, Result: &Table{Cardinality: "many", Columns: []Slot{{Name: column, Type: typ}}}}
+	}
+	// A database's enum has every value a statement holds, though the first holds one alone.
+	outs, err := Generate(pgx, Codecs{}, "db", []string{"admins.sql", "users.sql"}, []Descriptor{
+		statement("select role from users where role = 'admin'", "role", enum("public.user_role", "admin")), statement("select role,\n\t\"\"\n from users", "role", enum("public.user_role", "member", "admin")),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`UserRoleAdmin  UserRole = "admin"`, `UserRoleMember UserRole = "member"`} {
+		if !strings.Contains(string(outs["reylo.go"]), want) {
+			t.Errorf("no %s in:\n%s", want, outs["reylo.go"])
+		}
+	}
+	// The statement is the file's, whatever its text looks like in Go.
+	if !strings.Contains(string(outs["users.sql.go"]), "select role,\n\t\"\"\n from users`") {
+		t.Errorf("the statement changed:\n%s", outs["users.sql.go"])
+	}
+	// Two statements whose names and columns make one name are told so.
+	_, err = Generate(pgx, Codecs{}, "db", []string{"get_user.sql", "get_user_profile.sql"}, []Descriptor{
+		statement("select 1", "profile_theme", enum("", "dark")), statement("select 1", "theme", enum("", "light")),
+	})
+	if err == nil || !strings.Contains(err.Error(), `get_user_profile.sql: column "theme" would declare the Go type GetUserProfileTheme, which get_user.sql declares: rename one of the two files`) {
+		t.Errorf("got %v", err)
+	}
+}
+
+// TestGoFile names no file Go builds for one system or processor alone.
+func TestGoFile(t *testing.T) {
+	for source, want := range map[string]string{
+		"get_user.sql": "get_user.sql.go", "windows.sql": "windows.sql.go", "load_test.sql": "load_test.sql.go", "maintenance_windows.sql": "maintenance_windows_.sql.go", "right_arm.sql": "right_arm_.sql.go",
+		"list_linux_amd64.sql": "list_linux_amd64_.sql.go", "open_windows_test.sql": "open_windows_test_.sql.go", "open_windows.v2.sql": "open_windows_.v2.sql.go",
+	} {
+		if got := goFile(source); got != want {
+			t.Errorf("%s is written to %s, want %s", source, got, want)
+		}
+	}
+	for dir, want := range map[string]string{"type": "queriestype", "db": "db", "2024": "queries2024"} {
+		if got := packageName(dir); got != want {
+			t.Errorf("%s is the package %s, want %s", dir, got, want)
 		}
 	}
 }

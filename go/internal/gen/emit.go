@@ -150,9 +150,7 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s %s from %s. DO NOT EDIT.\n\npackage %s\n\n", header, p.target, q.source, p.name)
 	b.WriteString("import (\n")
-	for _, imp := range sortedImports(f.imports) {
-		fmt.Fprintf(&b, "\t%q\n", imp)
-	}
+	b.WriteString(importLines(f.imports))
 	b.WriteString(")\n\n")
 	fmt.Fprintf(&b, "const %s = %s\n\n", sqlConst, goString(q.desc.SQL))
 	fmt.Fprintf(&b, "// %s is the statement in %s, with its parameters.", queryName, q.source)
@@ -532,9 +530,7 @@ func emitPgxPackage(p *pkg) ([]byte, error) {
 	maps.Copy(imports, p.imports)
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s %s. DO NOT EDIT.\n\npackage %s\n\nimport (\n", header, p.target, p.name)
-	for _, imp := range sortedImports(imports) {
-		fmt.Fprintf(&b, "\t%q\n", imp)
-	}
+	b.WriteString(importLines(imports))
 	b.WriteString(")\n\n" + pgxBase)
 	for _, e := range sortedEnums(p) {
 		b.WriteString("\n" + enumDecl(e, p.names, "reylo.go"))
@@ -615,6 +611,18 @@ func reyloEach[T any](ctx context.Context, db DBTX, sql string, args []any, scan
 }
 `
 
+// importLines writes the packages an import block names, the standard library's apart from others.
+func importLines(imports map[string]bool) string {
+	var b strings.Builder
+	for _, imp := range sortedImports(imports) {
+		if imp != "" {
+			fmt.Fprintf(&b, "\t%q", imp)
+		}
+		b.WriteString("\n")
+	}
+	return b.String()
+}
+
 func sortedImports(imports map[string]bool) []string {
 	var std, other []string
 	for i := range imports {
@@ -642,7 +650,6 @@ func goString(s string) string {
 }
 
 func gofmt(name, src string) ([]byte, error) {
-	src = strings.ReplaceAll(src, "\t\"\"\n", "\n")
 	out, err := format.Source([]byte(src))
 	if err != nil {
 		return nil, fmt.Errorf("the code written for %s does not parse (%v):\n%s", name, err, src)

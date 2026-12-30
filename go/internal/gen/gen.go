@@ -10,6 +10,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"go/build"
 	"go/parser"
 	"go/token"
 	"io"
@@ -181,7 +182,7 @@ func Generate(t target, codecs Codecs, pkgName string, files []string, descs []D
 			errs = append(errs, fmt.Errorf("%s: %w", filepath.Join(filepath.Dir(files[0]), q.source), err))
 			continue
 		}
-		outs[q.source+".go"] = src
+		outs[goFile(q.source)] = src
 	}
 	if len(errs) > 0 {
 		return nil, errors.Join(errs...)
@@ -192,6 +193,20 @@ func Generate(t target, codecs Codecs, pkgName string, files []string, descs []D
 	}
 	outs["reylo.go"] = shared
 	return outs, nil
+}
+
+// goFile is the name of the file a statement's code is written to. Go takes a system's or a processor's
+// name at the end of a file's, before its first dot, for the only one to build it on, as it would
+// maintenance_windows.sql.go's, which an underscore after it prevents.
+func goFile(source string) string {
+	none := build.Context{GOOS: "none", GOARCH: "none", OpenFile: func(string) (io.ReadCloser, error) {
+		return io.NopCloser(strings.NewReader("package p")), nil
+	}}
+	name := source + ".go"
+	if built, err := none.MatchFile("", name); err == nil && !built {
+		name = strings.Replace(name, ".", "_.", 1)
+	}
+	return name
 }
 
 type dir struct {
@@ -227,7 +242,8 @@ func inputs(args []string) ([]*dir, error) {
 		}
 		d := &dir{path: path}
 		for _, e := range entries {
-			if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") {
+			// Go builds no file whose name starts with an underscore or a dot.
+			if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") && !strings.HasPrefix(e.Name(), "_") && !strings.HasPrefix(e.Name(), ".") {
 				d.files = append(d.files, filepath.Join(path, e.Name()))
 			}
 		}

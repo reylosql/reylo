@@ -104,9 +104,7 @@ func emitSQLPackage(p *pkg) ([]byte, error) {
 	}
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s %s. DO NOT EDIT.\n\npackage %s\n\nimport (\n", header, p.target, p.name)
-	for _, imp := range sortedImports(imports) {
-		fmt.Fprintf(&b, "\t%q\n", imp)
-	}
+	b.WriteString(importLines(imports))
 	b.WriteString(")\n\n" + sqlBase)
 	for _, e := range sortedEnums(p) {
 		b.WriteString("\n" + enumDecl(e, p.names, "reylo.go"))

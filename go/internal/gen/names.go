@@ -123,7 +123,7 @@ func singular(s string) string {
 	return s
 }
 
-// packageName is a directory's name as a Go package name: lowercase letters and digits.
+// packageName is a directory's name as a Go package name: lowercase letters and digits, and no keyword.
 func packageName(dir string) string {
 	var b strings.Builder
 	for _, r := range strings.ToLower(dir) {
@@ -132,7 +132,7 @@ func packageName(dir string) string {
 		}
 	}
 	name := b.String()
-	if name == "" || unicode.IsDigit([]rune(name)[0]) {
+	if name == "" || unicode.IsDigit([]rune(name)[0]) || token.IsKeyword(name) {
 		name = "queries" + name
 	}
 	return name

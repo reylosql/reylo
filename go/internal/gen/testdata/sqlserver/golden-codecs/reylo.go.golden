@@ -10,6 +10,7 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"slices"
 	"strings"
 	"time"
 	"unicode/utf16"
@@ -104,9 +105,34 @@ func reyloEach[T any](ctx context.Context, db DBTX, query string, args []any, sc
 	}
 }
 
+// reyloByName puts each name's target where its column is, and skip where a column is none of theirs. A
+// statement that selects * returns its table's columns in the table's order, which can be another on
+// another database, beside any added since this code was generated.
+func reyloByName(columns, names []string, targets []any, skip any) ([]any, error) {
+	placed, found := make([]any, len(columns)), make([]bool, len(names))
+	for i, column := range columns {
+		j := i
+		if j >= len(names) || names[j] != column {
+			j = slices.Index(names, column)
+		}
+		if j < 0 {
+			placed[i] = skip
+			continue
+		}
+		if found[j] {
+			return nil, fmt.Errorf("reylo: two columns are named %q: alias one", column)
+		}
+		placed[i], found[j] = targets[j], true
+	}
+	if j := slices.Index(found, false); j >= 0 {
+		return nil, fmt.Errorf("reylo: no column is named %q: run reylo generate again on this database's schema", names[j])
+	}
+	return placed, nil
+}
+
 // reyloCivilArg binds a date or a time with no zone as its wall clock in UTC, as go-mssqldb takes it, or
-// nil for a nil pointer. One that no calendar holds, as the zero date, is an error: In would move it to
-// another.
+// nil for a nil pointer. One that no calendar holds, as the zero date, or that SQL Server doesn't, past
+// 9999, is an error: In and the driver would move it to another.
 func reyloCivilArg[T civil.Date | civil.Time | civil.DateTime](v *T) any {
 	if v == nil {
 		return nil
@@ -120,7 +146,7 @@ func reyloCivilArg[T civil.Date | civil.Time | civil.DateTime](v *T) any {
 	case civil.DateTime:
 		at = v
 	}
-	if !at.IsValid() {
+	if !at.IsValid() || at.Date.Year < 1 || at.Date.Year > 9999 {
 		return reyloRefused{fmt.Errorf("reylo: %v is no %T", *v, *v)}
 	}
 	return at.In(time.UTC)
@@ -206,6 +232,11 @@ func reyloDeclared(statement string, params ...reyloParam) []any {
 	args[1] = sql.Named("types", strings.Join(types, ", "))
 	return args
 }
+
+// reyloDiscard is the destination of a column with nothing to read.
+type reyloDiscard struct{}
+
+func (reyloDiscard) Scan(any) error { return nil }
 
 // reyloNVarChar declares text of a column that holds up to n UTF-16 code units.
 func reyloNVarChar(n int, v *string) reyloParam {
@@ -338,6 +369,18 @@ func reyloScanIntoNull[T any](dst **T, read func(any) (T, error)) sql.Scanner {
 		*dst = &v
 		return nil
 	})
+}
+
+// reyloScanNamed fills targets from the row's columns of those names.
+func reyloScanNamed(rows *sql.Rows, names []string, targets ...any) error {
+	columns, err := rows.Columns()
+	if err != nil {
+		return err
+	}
+	if targets, err = reyloByName(columns, names, targets, reyloDiscard{}); err != nil {
+		return err
+	}
+	return rows.Scan(targets...)
 }
 
 // reyloScanOrNil fills a field whose nil is the null, a slice or raw JSON, through a reader of the
