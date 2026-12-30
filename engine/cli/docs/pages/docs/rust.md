@@ -470,12 +470,6 @@ How other JSON reads:
 - **Any other JSON** becomes `serde_json::Value`, including unions like string-or-number.
 - **Decimals** fail to compile in JSON whose shape Reylo infers, because no Rust float holds one exactly. That's true even if you read the JSON as `serde_json::Value`, narrow the decimal to listed values, or have Postgres's `"NaN"` text beside it. JSON Reylo can't type does compile, and `serde_json` rounds its decimals to `f64`. In either case, cast decimals to text inside the JSON.
 
-In Postgres `::row` and `::rows` inputs, elements of `json[]` and `jsonb[]` can't be arrays, even inside composites. Postgres would read them as another SQL array dimension. Wrap each array in an object, or store the whole value in one `jsonb` column:
-
-```rust
-let payloads = vec![Some(serde_json::json!({ "items": [1, 2] }))];
-```
-
 ### Errors
 
 A mistake in a statement or its parameters fails to compile, where it is.

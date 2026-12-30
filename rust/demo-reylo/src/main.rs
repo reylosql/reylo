@@ -652,8 +652,10 @@ async fn main() -> Result<(), sqlx::Error> {
     assert_eq!(mixed[0].hours, Some(sqlx::postgres::types::PgRange::from(bound.time()..)));
     assert_eq!(mixed[0].raw, item.raw);
     assert_eq!(mixed[0].score, item.score);
-    item.docs = Some(vec![Some(serde_json::json!([1, 2]))]);
-    assert!(serde_json::to_string(&mixed_events::Entry { item }).unwrap_err().to_string().contains("array dimension"));
+    // A document that is a list, JSON's own null, and SQL's: each its own element.
+    item.docs = Some(vec![Some(serde_json::json!([1, { "a": "\"\\" }])), Some(serde_json::Value::Null), None]);
+    let docs = item.docs.clone();
+    assert_eq!(mixed_events::Query { entries: vec![mixed_events::Entry { item }] }.run(&pool).await?[0].docs, docs);
 
     // A composite's bit strings, each written as the type its field has.
     let bits = |text: &str| text.chars().map(|c| c == '1').collect::<sqlx::types::BitVec>();

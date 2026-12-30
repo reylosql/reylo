@@ -492,7 +492,7 @@ pub mod read_extra_rows {}
 #[reylo::sql("select (r.data).at as at from :events::rows(data s not null) as r")]
 pub mod event_times {}
 
-#[reylo::sql("select (r.item).details, (r.item).span, (r.item).hours, (r.item).raw, (r.item).score from :entries::rows(item event_slot not null) as r")]
+#[reylo::sql("select (r.item).details, (r.item).span, (r.item).hours, (r.item).raw, (r.item).score, (r.item).docs from :entries::rows(item event_slot not null) as r")]
 pub mod mixed_events {}
 
 /// Case-insensitive `citext` equality: binds via its schema-qualified wrapper so Postgres selects
