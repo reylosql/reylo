@@ -218,22 +218,45 @@ func exeName() string {
 	return "reylo"
 }
 
+// retryAfter is how long download waits before it asks again, twice as long each time.
+var retryAfter = time.Second
+
+// download returns what url holds. It asks up to four times where the server fails or the connection does, as GitHub's
+// answers 502 now and then.
 func download(url string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
+	for try, wait := 1, retryAfter; ; try, wait = try+1, wait*2 {
+		body, again, err := fetch(ctx, url)
+		if err == nil || !again || try == 4 {
+			return body, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, err
+		case <-time.After(wait):
+		}
+	}
+}
+
+// fetch asks for url once, and says whether asking again may do better.
+func fetch(ctx context.Context, url string) (body []byte, again bool, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("downloading the engine: %w (REYLO_ENGINE_PATH names a reylo %s binary to run instead)", err, Version)
+		return nil, true, fmt.Errorf("downloading the engine: %w (REYLO_ENGINE_PATH names a reylo %s binary to run instead)", err, Version)
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("downloading %s: %s", url, res.Status)
+		return nil, res.StatusCode >= 500 || res.StatusCode == http.StatusTooManyRequests, fmt.Errorf("downloading %s: %s", url, res.Status)
 	}
-	return io.ReadAll(res.Body)
+	if body, err = io.ReadAll(res.Body); err != nil {
+		return nil, true, fmt.Errorf("downloading %s: %w", url, err)
+	}
+	return body, false, nil
 }
 
 // unpack writes the archive's binary into dir through a temporary directory beside it, so a

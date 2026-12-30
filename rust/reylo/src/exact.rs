@@ -369,7 +369,7 @@ pub(crate) mod mysql {
     use super::Exact;
     use crate::sqlx::error::BoxDynError;
     use crate::sqlx::mysql::{MySql, MySqlTypeInfo, MySqlValueRef};
-    use crate::sqlx::{Decode, Type};
+    use crate::sqlx::{Decode, Type, ValueRef};
 
     impl Type<MySql> for Exact<String> {
         fn type_info() -> MySqlTypeInfo {
@@ -447,6 +447,33 @@ pub(crate) mod mysql {
             }
         }
     }
+
+    /// An integer MySQL sends as a signed or an unsigned one, by how it ran the statement. sqlx reads neither as
+    /// the other.
+    macro_rules! integers {
+        ($($ty:ty),+) => {
+            $(
+                impl Type<MySql> for Exact<$ty> {
+                    fn type_info() -> MySqlTypeInfo {
+                        <$ty as Type<MySql>>::type_info()
+                    }
+
+                    fn compatible(ty: &MySqlTypeInfo) -> bool {
+                        <i64 as Type<MySql>>::compatible(ty) || <u64 as Type<MySql>>::compatible(ty)
+                    }
+                }
+
+                impl<'r> Decode<'r, MySql> for Exact<$ty> {
+                    fn decode(value: MySqlValueRef<'r>) -> Result<Self, BoxDynError> {
+                        let unsigned = <u64 as Type<MySql>>::compatible(&value.type_info());
+                        let read = if unsigned { <u64 as Decode<'r, MySql>>::decode(value)?.try_into()? } else { <i64 as Decode<'r, MySql>>::decode(value)?.try_into()? };
+                        Ok(Exact(read))
+                    }
+                }
+            )+
+        };
+    }
+    integers!(i8, i16, i32, i64, u8, u16, u32, u64);
 
     impl<'r> Decode<'r, MySql> for Exact<String> {
         fn decode(value: MySqlValueRef<'r>) -> Result<Self, BoxDynError> {
