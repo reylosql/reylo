@@ -231,8 +231,11 @@ function described(t: EngineType, reads: Reads): unknown {
       const fields = lastOfEachName(namedFields(t));
       return { type: "object", properties: Object.fromEntries(fields.map((f) => [f.name, slot(f)])), required: fields.filter((f) => !f.optional).map((f) => f.name), additionalProperties: t.extra ? slot(t.extra) : false };
     }
-    case "map":
-      return { type: "object", additionalProperties: slot(t.value) };
+    case "map": {
+      const map = { type: "object", additionalProperties: slot(t.value) };
+      // An hstore is the object its column is, whose type is a client's own.
+      return label === undefined ? map : { ...map, additionalProperties: { type: ["string", "null"] }, [LEAF]: { ts: renderType(t, dialect, reads.codecs) } satisfies Leaf };
+    }
   }
   return scalar(t, reads);
 }

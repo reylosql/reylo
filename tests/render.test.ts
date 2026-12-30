@@ -240,14 +240,18 @@ test("parameters take what every driver binds, whatever Reylo returns", () => {
 });
 
 test("the run time reads each value in a document as its column, and holds each Postgres array in it to one level", () => {
+  // An hstore is the object its column is, of the same type.
+  const tags = pg("hstore");
+  assert.equal(renderType(built(row({ tags }))), `{ tags: ${renderType(tags)} }`);
+  assert.equal(jsonNumbers(built(row({ tags }))), undefined);
   // Text and a small integer are the JSON already, and a float that may be NaN is the text Postgres writes for it.
   assert.equal(jsonNumbers(built(row({ id: pg("int4"), at: pg("text") }))), undefined);
   assert.deepEqual(jsonNumbers(built(row({ id: pg("int4"), n: pg("float8") }))), { keys: [["n", { column: "float" }]] });
   // A Postgres array inside a document is held to one level, of anything whose JSON is no array, and
   // to none under allow_nested_arrays; one of JSON values may hold arrays at any depth, and a list the statement builds has the levels it built.
-  const tags = built(row({ xs: own(pg("float8")), ts: own(pg("text")), js: own(any), built: array(pg("text"), false) }));
-  assert.deepEqual(jsonNumbers(tags), { keys: [["xs", { items: { column: "float" }, flat: true }], ["ts", { items: false, flat: true }]] });
-  const nested = analysisWithNestedArrays({ columns: [{ type: tags }] }).columns[0]!.type;
+  const lists = built(row({ xs: own(pg("float8")), ts: own(pg("text")), js: own(any), built: array(pg("text"), false) }));
+  assert.deepEqual(jsonNumbers(lists), { keys: [["xs", { items: { column: "float" }, flat: true }], ["ts", { items: false, flat: true }]] });
+  const nested = analysisWithNestedArrays({ columns: [{ type: lists }] }).columns[0]!.type;
   assert.equal(renderType(nested), "{ xs: NestedArray<number>; ts: NestedArray<string>; js: Json[]; built: string[] }");
   assert.deepEqual(jsonNumbers(nested), { keys: [["xs", { items: { column: "float" }, deep: true }]] });
   // On MySQL, which writes no array of more levels than it built, nothing holds it, and so with a list a CHECK's schema admits.

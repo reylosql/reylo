@@ -115,9 +115,10 @@ test("Postgres: a value inside JSON is the value a column of its type is, in eve
       // Text no class holds is refused with its place, and a cast keeps what the statement asks for.
       await assert.rejects(async () => on(db).run(q.endless!), /Column "doc" holds, inside its JSON at \/list\/0, "infinity", which no Temporal\.Instant holds/);
       assert.equal((await on(db).run(q.text!) as any)[0].doc.id, 1);
-      // With no codec a date and a time are the text Postgres writes there, and a 64-bit integer a BigInt still.
+      // With no codec each is its column's own text too.
+      for (const { doc, docb: _, whole: __, docs: ___, nested: ____, ...columns } of (await on(db).run(uncoded)) as any[]) assert.deepEqual({ ...doc }, columns);
       const [first] = (await on(db).run(uncoded)) as any[];
-      assert.deepEqual({ ...first.doc }, { id: 1n, at: "2026-12-29T14:30:00.123456-08:00", wall: "2026-12-29T14:30:00.5", day: "2026-12-29", clock: "14:30:00.5", span: "1 mon 2 days 03:04:05.5", price: "1234.50", days: ["2026-12-29", null, "0044-03-15 BC"], small: 1 });
+      assert.deepEqual({ ...first.doc }, { id: 1n, at: "2026-12-29T22:30:00.123456Z", wall: "2026-12-29T14:30:00.500000", day: "2026-12-29", clock: "14:30:00.5", span: "P1M2DT3H4M5.5S", price: "1234.50", days: ["2026-12-29", null, "-000043-03-15"], small: 1 });
     }
   } finally {
     await client.end();
@@ -227,7 +228,7 @@ test("MySQL: a value inside JSON is the value a column of its type is, on mysql2
       assert.deepEqual(rows.map((r) => [r.doc.id, r.doc.big]), [[1n, 18446744073709551615n], [9007199254740993n, 9007199254740993n], [-9223372036854775808n, null]]);
       assert.deepEqual(shown(await on(db).run(grouped)), { docs: [{ id: 1n, at: "Temporal.PlainDateTime 2026-12-29T22:30:00.123456" }], counted: { n: 1n } });
       const [first] = (await on(db).run(texts)) as any[];
-      assert.deepEqual({ ...first.doc }, { id: 1n, big: 18446744073709551615n, at: "2026-12-29 22:30:00.123456", wall: "2026-12-29 14:30:00.500000", day: "2026-12-29", span: "26:03:04.500000", price: "1234.5000000000", small: 1 });
+      assert.deepEqual({ ...first.doc }, { id: 1n, big: 18446744073709551615n, at: "2026-12-29T22:30:00.123456", wall: "2026-12-29T14:30:00.500000", day: "2026-12-29", span: "26:03:04.500000", price: "1234.5000000000", small: 1 });
     }
   } finally {
     await mariadb.end();
