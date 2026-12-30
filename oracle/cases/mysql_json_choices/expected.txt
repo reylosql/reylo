@@ -32,7 +32,7 @@ nested_text.sql: many () -> { doc: json { d: string? } }
 number_or_decimal.sql: many () -> { doc: json { cost: number(decimal) } | { cost: int32 } }
 object_aggregates.sql: one () -> { doc: json { *: string } | { none: int64 }?, either: json never[] | { *: number(decimal) }, filled: json { *: string? } }
 placeholder_branch.sql: many (1: json) -> { doc: unknown? } !! reylo20: MySQL takes the parameter ? as a value here, not as a JSON document, so the JSON text bound for it would be stored or compared as a string: cast it, as in cast(? as json).
-placeholder_condition.sql: many (1: int32) -> { doc: json { id: int32 } | { tag: string } }
+placeholder_condition.sql: many (1: bigint) -> { doc: json { id: int32 } | { tag: string } }
 refused_alias_beside_tuples.sql: many () -> { k: varchar(≤20), doc: unknown, o1: json { o: string }, a1: json [string, 1], a2: json [string, 2], a3: json [string, 3], a4: json [string, 4], a5: json [string, 5], a6: json [string, 6], a7: json [string, 7], a8: json [string, 8], a9: json [string, 9] }
 refused_beside_objects.sql: many () -> { tag: varchar?, doc: unknown?, o1: json { t: string?, n: int64? }, o2: json { t: string?, m: int32? }, o3: json { t: string?, s: number(decimal)? }, o4: json { t: string?, a: int32? }, o5: json { t: string?, q: int64? } }
 refused_beside_tuples.sql: many () -> { tag: varchar?, doc: unknown?, o1: json { o: string? }?, a1: json [string?, 1?]?, a2: json [string?, 2?]?, a3: json [string?, 3?]?, a4: json [string?, 4?]?, a5: json [string?, 5?]?, a6: json [string?, 6?]?, a7: json [string?, 7?]?, a8: json [string?, 8?]?, a9: json [string?, 9?]? }
