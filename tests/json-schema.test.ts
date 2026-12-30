@@ -300,4 +300,10 @@ test("a value with a toJSON() is held to its schema as JSON.stringify writes it,
   assert.equal(validate(days, on(...many)), undefined);
   assert.equal(validate(days, on(...many, many[20]!))?.message, "must have no two equal items (20 and 28)");
   assert.equal(validate(days, on("soon"))?.path, "/0");
+  // Each is given the key it is written under, as JSON.stringify gives it.
+  const named = { toJSON: (key: string) => key };
+  const keys = { type: "object", properties: { note: { const: "note" }, "a/b": { anyOf: [{ const: "a/b" }] }, list: { items: { enum: ["0", "1"] } } } };
+  const value = { note: named, "a/b": named, list: [named, named] };
+  assert.equal(validate(keys, value), undefined);
+  assert.equal(JSON.stringify(withDefaults(keys, value)), JSON.stringify(value));
 });
