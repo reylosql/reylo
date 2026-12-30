@@ -175,7 +175,7 @@ function Features() {
       visual: <Drivers />,
       body: (
         <p>
-          Runs on <code>pg</code>, postgres.js, Bun.sql, Neon, <code>mysql2</code>, <code>mariadb</code>, PlanetScale, <code>better-sqlite3</code>, <code>node:sqlite</code>, libSQL, Cloudflare D1, <code>@clickhouse/client</code>, <code>mssql</code>, and more, or through Drizzle and Knex.
+          Comes with a client for Postgres, MySQL, and SQLite, or runs on your own: <code>pg</code>, postgres.js, Bun.sql, Neon, <code>mysql2</code>, <code>mariadb</code>, PlanetScale, <code>better-sqlite3</code>, <code>node:sqlite</code>, libSQL, Cloudflare D1, <code>@clickhouse/client</code>, <code>mssql</code>, and more, or through Drizzle and Knex.
         </p>
       ),
     },

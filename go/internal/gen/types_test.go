@@ -705,3 +705,32 @@ func TestNamesWithLineBreaks(t *testing.T) {
 		}
 	}
 }
+
+// TestWiden types a column whose integer type MySQL picks as it runs the statement as one that holds each, and leaves
+// those that no integer type holds to a cast.
+func TestWiden(t *testing.T) {
+	integer := func(label string, bits int, unsigned bool) *Type {
+		return &Type{Kind: "integer", Label: label, Bits: bits, Unsigned: unsigned}
+	}
+	for _, c := range []struct {
+		members []*Type
+		want    string // the Go type, or part of the error
+	}{
+		{[]*Type{integer("int", 32, false), integer("bigint", 64, false)}, "int64"},
+		{[]*Type{integer("tinyint", 8, true), integer("int", 32, true)}, "uint32"},
+		{[]*Type{integer("smallint", 16, true), integer("smallint", 16, false)}, "int32"},
+		// max(id) of an INT UNSIGNED, which MySQL may send as a BIGINT.
+		{[]*Type{integer("int", 32, true), integer("bigint", 64, false)}, "int64"},
+		{[]*Type{integer("bigint", 64, true), integer("bigint", 64, false)}, `column "n" is bigint unsigned or bigint, by how MySQL runs the statement, and no Go type holds each: cast it to one, as cast(x as signed)`},
+		{[]*Type{integer("int", 32, false), {Kind: "float", Label: "double", MantissaBits: 52}}, `column "n" is int or double, by how`},
+	} {
+		one := &Type{Kind: "union", Members: c.members}
+		one.widen()
+		p := newPkg("db", sqlLib)
+		p.dialect = "mysql"
+		m := &mapper{pkg: p, file: newFile("q.sql"), query: "Q"}
+		if got, err := m.goType(one, place{name: "n", where: `column "n"`}); got != c.want && (err == nil || !strings.Contains(err.Error(), c.want)) {
+			t.Errorf("%s %v, not %s", got, err, c.want)
+		}
+	}
+}

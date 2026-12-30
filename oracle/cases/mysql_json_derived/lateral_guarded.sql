@@ -1,0 +1,1 @@
+select u.id, coalesce(c.posts, json_array()) as posts, c.posts as raw from users u left join lateral (select json_arrayagg(json_object('id', p.id, 'by', u.role)) as posts from posts p where p.user_id = u.id) c on true

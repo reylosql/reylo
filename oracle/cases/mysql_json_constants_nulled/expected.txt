@@ -1,4 +1,4 @@
-joined.sql: many () -> { id: int, nested: json { of: json? }, sub: json { s: varchar('found') }? }
+joined.sql: many () -> { id: int, nested: json { of: { kind: varchar('late') }? }, sub: json { s: varchar('found') }? }
 recursive.sql: many () -> { n: bigint | int, a: json?, doc: json { in: json?, k: varchar('z') } }
 rollup_fixed.sql: many () -> { doc: json { size: json?, fixed: json?, ok: json?, n: bigint? } }
 rollup_text.sql: many () -> { doc: json { k: varchar('x')?, n: bigint? } }

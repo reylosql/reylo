@@ -69,7 +69,7 @@ A value that may be null is a pointer; a slice or raw JSON is nil for null, and 
 
 | Database type | Go |
 | --- | --- |
-| integers | `int8` to `int64`, `uint8` to `uint64` for unsigned ones |
+| integers | `int8` to `int64`, `uint8` to `uint64` for unsigned ones. A MySQL column that comes as one of two by how the server runs the statement, as `max(id)` does, has the one that holds both |
 | floats | `float32`, `float64` |
 | text | `string` |
 | `boolean`, `tinyint(1)` (MySQL), `bit` (SQL Server) | `bool` |

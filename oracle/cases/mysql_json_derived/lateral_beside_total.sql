@@ -1,0 +1,1 @@
+select u.id, c.n, c.sample, c.pinned from users u left join lateral (select count(*) as n, json_object('title', any_value(p.title)) as sample, json_object('first', p.title) as pinned from posts p where p.user_id = u.id and p.title = 'first') c on true

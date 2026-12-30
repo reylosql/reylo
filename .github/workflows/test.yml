@@ -140,6 +140,8 @@ jobs:
               rust/reylo-build/*) rust=true binary=true playground=true ;;
               # The Rust crate, whose generator the binary's reylo generate runs.
               rust/* | examples/rust/*) rust=true binary=true ;;
+              # The suite the ports of the JSON Schema check are held to.
+              lab/json-schema-suite/run.ts | .github/scripts/json-schema-suite.sh) rust=true go=true ;;
               oracle/cases/* | oracle/overloads.txt) postgres=true ;;
               go/*) go=true ;;
               lab/blood/*) blood=true ;;
@@ -563,12 +565,7 @@ jobs:
         run: docker exec "$PG_CONTAINER" sh -c 'apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql-18-postgis-3 > /dev/null'
       # What Go's checks of a JSON parameter are held to, at the commit lab/json-schema-suite holds TypeScript's to.
       - name: Fetch the JSON Schema Test Suite
-        run: |
-          commit=$(sed -n 's/^const COMMIT = "\(.*\)";$/\1/p' lab/json-schema-suite/run.ts)
-          git init -q "$RUNNER_TEMP/suite"
-          git -C "$RUNNER_TEMP/suite" fetch -q --depth 1 https://github.com/json-schema-org/JSON-Schema-Test-Suite.git "$commit"
-          git -C "$RUNNER_TEMP/suite" checkout -q FETCH_HEAD
-          echo "REYLO_JSON_SCHEMA_SUITE=$RUNNER_TEMP/suite" >> "$GITHUB_ENV"
+        run: .github/scripts/json-schema-suite.sh
       - name: Test the generator
         working-directory: go
         run: |
@@ -616,8 +613,8 @@ jobs:
     env:
       BLOG_SERVER: postgres://postgres@127.0.0.1:25432
       BLOG_POOLER: postgres://postgres@127.0.0.1:26432
-      BLOOD_VERSION: 0.0.26
-      BLOOD_SHA256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+      BLOOD_VERSION: 0.0.28
+      BLOOD_SHA256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -903,6 +900,10 @@ jobs:
           sqld=$(find "$RUNNER_TEMP" -name sqld -type f | head -1)
           "$sqld" --version
           echo "REYLO_TEST_SQLD=$sqld" >> "$GITHUB_ENV"
+      # What Rust's checks of a JSON parameter are held to, as Go's and TypeScript's are.
+      - name: Fetch the JSON Schema Test Suite
+        if: matrix.part == 'crates'
+        run: .github/scripts/json-schema-suite.sh
       - name: Test the crates the change reaches
         if: matrix.part == 'crates'
         run: cargo test ${{ needs.scope.outputs.tests }}

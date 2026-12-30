@@ -1,6 +1,6 @@
 # Reylo example: Rollup
 
-A small HTTP server on `node:http` that Rollup bundles, with `reylo/rollup`, into one ES module, `dist/server.mjs`, which runs with plain `node`: no preload, no TypeScript and no `node_modules`. Its queries run on Postgres through postgres.js, and the bundle carries the driver, Reylo's run time and each query's analysis. It is the setup of [Rollup](https://reylo.dev/docs/typescript#setup-vite) in the docs.
+A small HTTP server on `node:http` that Rollup bundles, with `reylo/rollup`, into one ES module, `dist/server.mjs`, which runs with plain `node`: no preload, no TypeScript and no `node_modules`. Its queries run on Postgres with Reylo's client, and the bundle carries the client, Reylo's run time and each query's analysis. It is the setup of [Rollup](https://reylo.dev/docs/typescript#setup-vite) in the docs.
 
 ## Run it
 
@@ -43,7 +43,7 @@ Misspell a column in `queries/get_user.sql` and run `nub run typecheck` again: t
 
 ## How Reylo is wired in
 
-- In `package.json`, `reylo` is a dependency, because the bundle carries its run time (the `reylo/adapters/postgres` adapter, and what each query's columns and parameters need); Rollup, its two plugins and `typescript` 7.1 are dev dependencies, used by the build and the type check only, and `reylo` brings the engine that analyzes each statement for the machine. The `postgres` package is the driver the server runs the queries with; the build and the type check read the schema over the engine's own connection.
+- In `package.json`, `reylo` is a dependency, because the bundle carries its run time (the `reylo/postgres` client, and what each query's columns and parameters need); Rollup, its two plugins and `typescript` 7.1 are dev dependencies, used by the build and the type check only, and `reylo` brings the engine that analyzes each statement for the machine.
 - In `rollup.config.mjs`, `plugins: [reylo()]` from `reylo/rollup` turns each `.sql` import into a module that carries the statement, its parameters' order and types, and the row count Reylo inferred, so the bundle reads no `.sql` file and asks the database nothing before it runs a query. Rollup reads only JavaScript, so `@rollup/plugin-sucrase` strips the TypeScript, and `@rollup/plugin-node-resolve` brings postgres.js and Reylo's run time into the bundle. The option `inlineDynamicImports: true` writes one file.
 - In the `package.json` scripts, `typecheck` is `tsc --noEmit --runExternalCode`, the flag that lets `tsc` run the content mapper. The `build` script runs that type check before `rollup -c`, because Sucrase strips types without checking them; the plugin itself fails the build on a statement the database refuses, at its line and column. The `dev` script is `node --watch --env-file-if-exists=.env --import reylo/register src/server.ts`: the preload builds each `.sql` module as Node loads it, so development needs no build, and `--watch` restarts on a change to a `.sql` file too. The `start` script is `node --env-file-if-exists=.env dist/server.mjs`, with no preload.
 - In `tsconfig.json`, `contentMappers` names `reylo`, whose package lists the extensions it takes: `.sql`, which types each import from the database, and the project file, `.reylo.yaml` or `.reylo.yml`. The `include` option is `src` and `setup.ts`, so `setup.sql`, a script rather than one query, stays out of the type check.
@@ -53,7 +53,7 @@ Misspell a column in `queries/get_user.sql` and run `nub run typecheck` again: t
 
 ## In your own project
 
-- Install from npm instead of the `link:` dependencies: `npm install reylo postgres` and `npm install -D rollup @rollup/plugin-node-resolve @rollup/plugin-sucrase typescript @types/node`.
+- Install from npm instead of the `link:` dependencies: `npm install reylo` and `npm install -D rollup @rollup/plugin-node-resolve @rollup/plugin-sucrase typescript @types/node`.
 
 ## Notes
 

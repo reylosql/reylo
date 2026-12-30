@@ -180,7 +180,8 @@ export function runMigrations(storage: MigrationStorage, list: readonly Migratio
 /** A name as SQLite quotes it. */
 const isStorage = (v: unknown): v is MigrationStorage => typeof v === "object" && v !== null && typeof (v as MigrationStorage).transactionSync === "function" && typeof (v as MigrationStorage).sql?.exec === "function";
 
-const isConnection = (v: unknown): v is MigrationConnection => typeof v === "object" && v !== null && typeof (v as MigrationConnection).exec === "function" && typeof (v as MigrationConnection).prepare === "function";
+/** One that is callable too is reylo/sqlite's, whose tag it is. */
+const isConnection = (v: unknown): v is MigrationConnection => (typeof v === "object" || typeof v === "function") && v !== null && typeof (v as MigrationConnection).exec === "function" && typeof (v as MigrationConnection).prepare === "function";
 
 /**
  * Runs the project's migrations on a SQLite-backed Durable Object's storage, `ctx.storage`: each the
