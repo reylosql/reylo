@@ -404,6 +404,9 @@ test("a Date for any date or time parameter, and a string without its zone for a
   await refused({ tzs: ["2026-10-12T00:00:00Z", "2026-10-12 19:06"] }, /^Parameter "tzs\[1\]" is a timestamptz/);
   // An array parameter takes no null element, as its type says, in any dimension.
   await refused({ tzs: ["2026-10-12T00:00:00Z", null] }, /^Parameter "tzs" is an array whose elements may not be null, and the element at \[1\] is\. Filter it out, or to write rows that hold nulls, pass one array of objects: as JSON, read with jsonb_to_recordset, or with ::rows\(…\)\.$/);
+  // Postgres reads an array of empty arrays as an empty one, and says nothing.
+  await refused({ days: [[], []] }, /^Parameter "days" is an array that holds an empty one, which Postgres can't keep: the one at \[0\]\.$/);
+  await refused({ days: [[["2026-10-12"], []]] }, /^Parameter "days" is an array that holds an empty one, .*: the one at \[0\]\[1\]\.$/);
   await refused({ days: [["2026-10-12", undefined]] }, /^Parameter "days" is an array whose elements may not be null, and the element at \[0\]\[1\] is/);
   assert.equal(seen.length, 1);
   // MySQL's DATETIME and TIMESTAMP both reach the client as wall-clock time, and a placeholder compared with both is either.
