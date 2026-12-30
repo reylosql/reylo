@@ -85,6 +85,28 @@ for (const [k, c] of Object.entries(cases)) {
 }
 for (const [file, sql] of statements) writeFileSync(path.join(app, "sql", `${file}.sql`), `${sql}\n`);
 
+// The crate, whose features pick the Rust types.
+const libraries = chrono ? ["chrono", "bigdecimal", "ipnet"] : ["jiff", "rust_decimal", "ipnetwork"];
+const features = [`sqlx_${sqlx.replace(".", "_")}`, dialect!, "uuid", ...(dialect === "postgres" ? [...libraries, "mac_address", "bit-vec", "pgvector"] : libraries.slice(0, 2))];
+writeFileSync(
+  path.join(app, "Cargo.toml"),
+  `[package]
+name = "rust-matrix"
+version = "0.0.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+reylo = { path = ${JSON.stringify(path.join(root, "rust/reylo"))}, default-features = false, features = ${JSON.stringify(features)} }
+sqlx = { version = "${sqlx}", default-features = false, features = ${JSON.stringify([dialect, "runtime-tokio", "json", "uuid", ...(sqlx === "0.8" ? ["time", ...(chrono ? ["chrono"] : [])] : [])])} }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+${dialect === "postgres" ? 'pgvector = { version = "0.4", features = ["halfvec"] }\n' : ""}${chrono ? "" : 'jiff = { version = "1", default-features = false, features = ["std"] }\n'}`,
+);
+// The versions the workspace is tested with, where it has the same crates.
+if (sqlx === "0.9") writeFileSync(path.join(app, "Cargo.lock"), readFileSync(path.join(root, "Cargo.lock")));
+
 // The modules, without the statements Reylo refuses, each kept with its reason.
 type Outcome = { type: string; value: string; place: string; result: "exact" | "refused" | "wrong"; why: string };
 const outcomes: Outcome[] = [];
@@ -173,27 +195,6 @@ ${functions.map((f) => /async fn case_(\w+)/.exec(f)![1]!).map((k) => `    for (
 }
 `,
 );
-const libraries = chrono ? ["chrono", "bigdecimal", "ipnet"] : ["jiff", "rust_decimal", "ipnetwork"];
-const features = [`sqlx_${sqlx.replace(".", "_")}`, dialect!, "uuid", ...(dialect === "postgres" ? [...libraries, "mac_address", "bit-vec", "pgvector"] : libraries.slice(0, 2))];
-writeFileSync(
-  path.join(app, "Cargo.toml"),
-  `[package]
-name = "rust-matrix"
-version = "0.0.0"
-edition = "2021"
-
-[workspace]
-
-[dependencies]
-reylo = { path = ${JSON.stringify(path.join(root, "rust/reylo"))}, default-features = false, features = ${JSON.stringify(features)} }
-sqlx = { version = "${sqlx}", default-features = false, features = ${JSON.stringify([dialect, "runtime-tokio", "json", "uuid", ...(sqlx === "0.8" ? ["time", ...(chrono ? ["chrono"] : [])] : [])])} }
-serde_json = "1"
-tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
-${dialect === "postgres" ? 'pgvector = { version = "0.4", features = ["halfvec"] }\n' : ""}${chrono ? "" : 'jiff = { version = "1", default-features = false, features = ["std"] }\n'}`,
-);
-// The versions the workspace is tested with, where it has the same crates.
-if (sqlx === "0.9") writeFileSync(path.join(app, "Cargo.lock"), readFileSync(path.join(root, "Cargo.lock")));
-
 const env = { ...process.env, DATABASE_URL: url, TZ: "Asia/Tokyo", CARGO_TARGET_DIR: path.join(root, "target", "rust-matrix", `build-${sqlx}`) };
 execFileSync("cargo", ["build", "-q"], { cwd: app, env, stdio: "inherit" });
 const run = (extra: Record<string, string>) => execFileSync(path.join(env.CARGO_TARGET_DIR, "debug/rust-matrix"), { cwd: app, env: { ...env, ...extra }, encoding: "utf8", maxBuffer: 1 << 28 });
