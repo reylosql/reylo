@@ -148,16 +148,45 @@ test("on a first build the type check runs next typegen, which writes next-env.d
   assert.equal(readFileSync(join(root, "next-env.d.ts"), "utf8"), `// typegen ${root}\n`);
 });
 
+/** Installs a TypeScript `version` in `root` as the package `name`, its tsc.js a stand-in that exits with `code`. */
+function installTypeScript(root: string, name: string, version: string, code = 0): void {
+  const directory = join(root, "node_modules", name);
+  mkdirSync(join(directory, "lib"), { recursive: true });
+  writeFileSync(join(directory, "package.json"), JSON.stringify({ name: "typescript", version }));
+  writeFileSync(join(directory, "lib", "tsc.js"), `process.exit(${code});\n`);
+}
+
 /** A project whose TypeScript is `version`, its tsc.js a stand-in that exits with `code`. */
 function withTypeScript(version: string, code = 0): string {
   const root = mkdtempSync(join(tmpdir(), "reylo-next-"));
   writeFileSync(join(root, "package.json"), "{}");
   writeFileSync(join(root, "next-env.d.ts"), "");
-  mkdirSync(join(root, "node_modules", "typescript", "lib"), { recursive: true });
-  writeFileSync(join(root, "node_modules", "typescript", "package.json"), JSON.stringify({ name: "typescript", version }));
-  writeFileSync(join(root, "node_modules", "typescript", "lib", "tsc.js"), `process.exit(${code});\n`);
+  installTypeScript(root, "typescript", version, code);
   return root;
 }
+
+// typescript-eslint takes no TypeScript 7 as `typescript`, so a project that lints with it keeps 6
+// there and has 7 as `@typescript/native`.
+test("the type check runs the TypeScript 7.1 installed as @typescript/native, beside an older typescript", async (t) => {
+  const printed = t.mock.method(console, "log", () => {});
+  const root = app(`${ROW}export const id: User["id"] = "one";\n`);
+  rmSync(join(root, "node_modules", "typescript"));
+  installTypeScript(root, "typescript", "6.0.3");
+  mkdirSync(join(root, "node_modules", "@typescript"));
+  symlinkSync(join(REPO, "node_modules", "typescript"), join(root, "node_modules", "@typescript", "native"));
+  await assert.rejects(afterCompile({})({ projectDir: root, distDir: join(root, ".next") }), /Failed to type check/);
+  assert.match(String(printed.mock.calls[0]?.arguments[0]), /main\.ts\(3,14\): error TS2322/);
+});
+
+test("the type check prefers typescript where both have content mappers, and names each version where neither does", async () => {
+  const both = withTypeScript("7.1.2");
+  installTypeScript(both, "@typescript/native", "7.1.2", 2);
+  await afterCompile({})({ projectDir: both, distDir: "" });
+
+  const neither = withTypeScript("6.0.3");
+  installTypeScript(neither, "@typescript/native", "7.0.2");
+  await assert.rejects(afterCompile({})({ projectDir: neither, distDir: "" }), /the project has TypeScript 6\.0\.3 and 7\.0\.2\. To keep an older one/);
+});
 
 for (const version of ["6.0.3", "7.0.2"]) {
   test(`the type check refuses TypeScript ${version}, which has no content mappers`, async () => {
@@ -165,7 +194,7 @@ for (const version of ["6.0.3", "7.0.2"]) {
     rmSync(join(root, "next-env.d.ts"));
     await assert.rejects(
       afterCompile({})({ projectDir: root, distDir: join(root, ".next") }),
-      new RegExp(`needs TypeScript 7\\.1 or later, whose content mappers type \\.sql imports; the project has TypeScript ${version.replaceAll(".", "\\.")}\\.$`),
+      new RegExp(`needs TypeScript 7\\.1 or later, whose content mappers type \\.sql imports; the project has TypeScript ${version.replaceAll(".", "\\.")}\\. To keep an older one for a tool that needs it, such as typescript-eslint, install 7\\.1 beside it as @typescript/native\\.$`),
     );
     assert.equal(existsSync(join(root, "next-env.d.ts")), false);
   });

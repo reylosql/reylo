@@ -82,21 +82,36 @@ export function withReylo<Config extends NextConfig>(config: Config = {} as Conf
   } as Config;
 }
 
+// The names a project installs TypeScript under. `@typescript/native` is the one TypeScript's own
+// guide gives 7 in a project that keeps 6 as `typescript`, as every project that lints with
+// typescript-eslint does, since it refuses to load with 7 there.
+const TYPESCRIPT_PACKAGES = ["typescript", "@typescript/native"];
+
+// The first of them that has content mappers, which TypeScript 7.1 brought.
+function findTypeScript(require: NodeJS.Require): { version: string; tsc: string } {
+  const older: string[] = [];
+  for (const name of TYPESCRIPT_PACKAGES) {
+    let manifest: string;
+    try {
+      manifest = require.resolve(`${name}/package.json`);
+    } catch {
+      continue;
+    }
+    const { version } = JSON.parse(readFileSync(manifest, "utf8")) as { version: string };
+    const [major = 0, minor = 0] = version.split(".").map(Number);
+    if (major > 7 || (major === 7 && minor >= 1)) return { version, tsc: join(dirname(manifest), "lib", "tsc.js") };
+    older.push(version);
+  }
+  const needs = "Reylo's type check needs TypeScript 7.1 or later, whose content mappers type .sql imports";
+  if (older.length === 0) throw stackless(`${needs}, and the project has no TypeScript.`);
+  throw stackless(`${needs}; the project has TypeScript ${older.join(" and ")}. To keep an older one for a tool that needs it, such as typescript-eslint, install 7.1 beside it as @typescript/native.`);
+}
+
 // Next's own check (`next/dist/lib/typescript/runTypeCheckCli`), with `--runExternalCode`: the
 // project's TypeScript, run with this process's Node from the project directory.
 async function typeCheck(dir: string, tsconfig: string): Promise<void> {
   const require = createRequire(join(dir, "package.json"));
-  let manifest: string;
-  try {
-    manifest = require.resolve("typescript/package.json");
-  } catch {
-    throw stackless("Reylo's type check needs TypeScript 7.1 or later, whose content mappers type .sql imports, and the project has no TypeScript.");
-  }
-  const { version } = JSON.parse(readFileSync(manifest, "utf8")) as { version: string };
-  const [major = 0, minor = 0] = version.split(".").map(Number);
-  if (major < 7 || (major === 7 && minor < 1)) {
-    throw stackless(`Reylo's type check needs TypeScript 7.1 or later, whose content mappers type .sql imports; the project has TypeScript ${version}.`);
-  }
+  const { version, tsc } = findTypeScript(require);
   // Next writes next-env.d.ts after this hook; `next typegen` writes it on a first build, for a
   // project that declares an image import through it.
   if (!existsSync(join(dir, "next-env.d.ts"))) {
@@ -105,7 +120,6 @@ async function typeCheck(dir: string, tsconfig: string): Promise<void> {
     const typegen = await run([join(dirname(next), bin), "typegen", dir], dir);
     if (typegen.code !== 0) throw stackless(`next typegen failed:\n${typegen.output}`);
   }
-  const tsc = join(dirname(manifest), "lib", "tsc.js");
   const args = ["--project", tsconfig, "--noEmit", "--declarationMap", "false", "--emitDeclarationOnly", "false", "--runExternalCode"];
   const { code, output } = await run([tsc, ...args], dir);
   // Next's spinner pauses for console output, and not for a write to stdout.
