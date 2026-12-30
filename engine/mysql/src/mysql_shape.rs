@@ -667,6 +667,9 @@ struct Draft {
     grouped: bool,
     /// Whether its values are aggregates a window call reads of the grouped rows ([`Builder::item`]).
     windowed: bool,
+    /// Whether its values are of the query around a total ([`Builder::leaf`]), which the row a total returns
+    /// over none holds too: that row passed no WHERE.
+    around: bool,
     /// Whether it asks for the values of tuples ([`Builder::in_tuple`]) or of choices ([`Builder::in_choice`]).
     in_tuple: bool,
     in_choice: bool,
@@ -1255,7 +1258,7 @@ impl Builder<'_> {
                 true => crate::mysql::has_aggregate(&guard),
                 false => crate::mysql::calls_aggregate(&guard),
             };
-        match self.item(guard, grouped) {
+        match self.item(guard, grouped, false) {
             Some((probe, index)) => Shape::Guarded { shape: Box::new(shape), probe, index, parsed: self.position == Position::Cast },
             None => Shape::Unknown,
         }
@@ -1406,7 +1409,7 @@ impl Builder<'_> {
         if matches!(call, Expr::Function(f) if name(f) == "strcmp") {
             return Shape::Unknown;
         }
-        let Some((probe, index)) = self.item(e.clone(), grouped) else { return Shape::Unknown };
+        let Some((probe, index)) = self.item(e.clone(), grouped, around) else { return Shape::Unknown };
         if let Some(read) = member(e).and_then(|read| self.read(read)) {
             self.members.push(((probe, index), read));
         }
@@ -1439,8 +1442,8 @@ impl Builder<'_> {
     }
 
     /// `e` as an item of the probe for where the walk stands, the one that carries its query's GROUP BY
-    /// where `grouped`: its probe and its place there.
-    fn item(&mut self, e: Expr, grouped: bool) -> Option<(usize, usize)> {
+    /// where `grouped`, and its WHERE but where `around` ([`Draft::around`]): its probe and its place there.
+    fn item(&mut self, e: Expr, grouped: bool, around: bool) -> Option<(usize, usize)> {
         let (mut ctx, mut grouped) = (self.stack[self.stack.len() - 1].ctx, grouped);
         // What a window call reads of the grouped rows may aggregate, which the server refuses beside
         // a bare column, so it goes in a probe apart from theirs. One that reads a column beside its
@@ -1458,12 +1461,13 @@ impl Builder<'_> {
             ctx = self.next_ctx;
         }
         let given = Some(&self.stack[self.stack.len() - 1].given).filter(|_| crate::mysql_branches::reads_one_row(&e)).cloned().unwrap_or_default();
-        let probe = match self.drafts.iter().position(|d| d.given == given && d.ctx == ctx && d.grouped == grouped && d.windowed == windowed && d.in_tuple == self.in_tuple && d.in_choice == self.in_choice && (!self.apart || d.place == self.place)) {
+        let probe = match self.drafts.iter().position(|d| d.given == given && d.ctx == ctx && d.grouped == grouped && d.windowed == windowed && d.around == around && d.in_tuple == self.in_tuple && d.in_choice == self.in_choice && (!self.apart || d.place == self.place)) {
             Some(i) => i,
             None => {
                 let i = self.draft()?;
-                (self.drafts[i].ctx, self.drafts[i].grouped, self.drafts[i].windowed) = (ctx, grouped, windowed);
-                self.drafts[i].given = given;
+                let draft = &mut self.drafts[i];
+                (draft.ctx, draft.grouped, draft.windowed, draft.around, draft.given) = (ctx, grouped, windowed, around, given);
+                draft.tested = draft.tested.take().filter(|_| !around);
                 i
             }
         };
@@ -1596,7 +1600,7 @@ impl Builder<'_> {
         };
         let wider = wider.filter(|w| w.len() != from.len());
         let wrap = wrap.filter(|_| wider.is_some());
-        Some(Draft { ctx, with, from, windows, wider, tested, wrap, given: Vec::new(), grouped: false, windowed: false, in_tuple: self.in_tuple, in_choice: self.in_choice, place: self.place, shared: false, items: Vec::new() })
+        Some(Draft { ctx, with, from, windows, wider, tested, wrap, given: Vec::new(), grouped: false, windowed: false, around: false, in_tuple: self.in_tuple, in_choice: self.in_choice, place: self.place, shared: false, items: Vec::new() })
     }
 }
 
