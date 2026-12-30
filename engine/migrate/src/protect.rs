@@ -11,12 +11,34 @@ use std::collections::{BTreeMap, BTreeSet};
 
 /// The mark on a protected database.
 pub(crate) struct Mark {
-    /// Its table's first note, on one line.
+    /// The first note it holds.
     pub note: Option<String>,
 }
 
 /// The mark `db` holds, or None where it isn't protected.
 pub(crate) async fn mark(db: &mut Db) -> Result<Option<Mark>, Error> {
+    let tables = marks(db).await?;
+    if tables.is_empty() {
+        return Ok(None);
+    }
+    Ok(Some(Mark { note: notes(db, &tables).await?.into_iter().next() }))
+}
+
+/// Takes the mark off `db`, every table of its name, since any one of them protects: the notes that
+/// went with it, or None where there was no mark.
+#[cfg(feature = "cli")]
+pub(crate) async fn lift(db: &mut Db) -> Result<Option<Vec<String>>, Error> {
+    let tables = marks(db).await?;
+    if tables.is_empty() {
+        return Ok(None);
+    }
+    let notes = notes(db, &tables).await?;
+    db.exec(&format!("drop table {}", tables.join(", "))).await?;
+    Ok(Some(notes))
+}
+
+/// The tables that mark `db`, each as a statement names it.
+async fn marks(db: &mut Db) -> Result<Vec<String>, Error> {
     let sql = match db.dialect() {
         // In whatever schema, one the project's `migrate.exclude` names among them: it marks the database.
         Dialect::Postgres => format!("select format('%I.%I', n.nspname, c.relname) as t from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relname = '{PROTECTED_TABLE}' and c.relkind in ('r', 'p') and n.nspname not like 'pg\\_temp%' order by c.oid"),
@@ -24,12 +46,21 @@ pub(crate) async fn mark(db: &mut Db) -> Result<Option<Mark>, Error> {
         Dialect::Sqlite => format!("select name as t from sqlite_schema where type = 'table' and lower(name) = '{PROTECTED_TABLE}'"),
         Dialect::Sqlserver => format!("select quotename(schema_name(schema_id)) + '.' + quotename(name) as t from sys.tables where name = '{PROTECTED_TABLE}' order by object_id"),
     };
-    let rows = db.rows(&sql).await?;
-    let Some(table) = rows.first().map(|r| r.text("t").to_string()) else { return Ok(None) };
-    // A table made by hand may have no such column, and a role may not read it: neither unmarks it.
-    let note = db.rows(&format!("select note from {table}")).await.ok().and_then(|rows| rows.first().map(|r| r.text("note").to_string()));
-    let note = note.map(|n| n.split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")).filter(|n| !n.is_empty());
-    Ok(Some(Mark { note }))
+    Ok(db.rows(&sql).await?.iter().map(|r| r.text("t").to_string()).collect())
+}
+
+/// The notes `tables` hold, each on one line.
+async fn notes(db: &mut Db, tables: &[String]) -> Result<Vec<String>, Error> {
+    let mut out = vec![];
+    for table in tables {
+        // A table made by hand may have no such column, and a role may not read it: neither unmarks it.
+        let rows = match db.rows(&format!("select note as note from {table}")).await {
+            Err(e) if e.is_unreachable() => return Err(e),
+            rows => rows.unwrap_or_default(),
+        };
+        out.extend(rows.iter().map(|r| r.text("note").split(|c: char| c.is_whitespace() || c.is_control()).filter(|w| !w.is_empty()).collect::<Vec<_>>().join(" ")).filter(|n| !n.is_empty()));
+    }
+    Ok(out)
 }
 
 /// The statement that makes the mark's table, named `table`. Its one column is its key, since a server

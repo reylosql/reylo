@@ -1,4 +1,5 @@
-//! The labels of an ENUM or a SET column a result column reads through derived tables, WITH
+//! The labels of an ENUM or a SET column, and the shape and the SRID of a spatial one, that a result column
+//! or a value inside a document reads through derived tables, WITH
 //! queries and UNIONs, which the server's prepare does not give (measured on 8.4):
 //!
 //! - Through a derived table or a WITH query the column keeps the ENUM or SET flag, and its origin
@@ -12,7 +13,10 @@
 //! labels the catalog gives, or a derived table or a WITH query, whose column of that name is
 //! followed the same way; in a UNION, every side's column at its position is. A column of a
 //! UNION of ENUM columns holds the labels of every side's. A UNION of SET columns stays a string,
-//! since typing it as a SET would change the value `.run()` returns. A reference whose FROM item is not certain (an
+//! since typing it as a SET would change the value `.run()` returns, and one of spatial columns is
+//! any geometry where they differ. A view's ENUM column lists its labels, and its spatial one the shape
+//! an expression declares, which its values need not have, so that one is followed through the view's
+//! definition. A reference whose FROM item is not certain (an
 //! unqualified name where some FROM item's columns are unknown) and anything else (an
 //! expression, a literal, a recursive WITH query, a LATERAL table, a table function) reads no
 //! labels, and the column keeps the server's type. So does a statement with a WITH in a set operation's
@@ -23,8 +27,8 @@ use crate::api::{MysqlColumn, MysqlDescribe, Scope};
 use crate::host::{as_str, Host, Lazy};
 use crate::mysql::Views;
 use crate::mysql_names::{column_reference, same_column, Read, Reads, TableName};
-use crate::types::Type;
-use syntax::mysql::ast::{Cte, ObjectNamePart, Query, Select, SelectItem, SetExpr, SetOperator, TableFactor, TableWithJoins, With};
+use crate::types::{Kind, Type};
+use syntax::mysql::ast::{Cte, ObjectNamePart, Query, Select, SelectItem, SetExpr, SetOperator, Statement, TableFactor, TableWithJoins, With};
 
 /// How many derived tables, WITH queries and UNION sides deep a column is followed.
 const MAX_DEPTH: usize = 8;
@@ -33,15 +37,21 @@ const MAX_DEPTH: usize = 8;
 const ENUM: u32 = 256;
 const SET: u32 = 2048;
 
-/// The labels a column holds: an ENUM's, or a SET's members'.
+/// The protocol's type for a spatial column.
+const GEOMETRY: u32 = 255;
+
+/// The labels a column holds, an ENUM's or a SET's members', or what a spatial column's definition holds
+/// its values to ([`crate::mysql_types::spatial`]).
 #[derive(Debug, Clone, PartialEq)]
 enum Labels {
     Enum(Vec<String>),
     Set(Vec<String>),
+    Spatial(Type),
 }
 
 impl Labels {
-    /// Both columns' labels, where they are of one kind: the first's, then the second's it lacks.
+    /// Both columns' labels, where they are of one kind: the first's, then the second's it lacks. Two spatial
+    /// columns' definitions are one where they are alike.
     fn merge(self, other: Labels) -> Option<Labels> {
         let join = |mut a: Vec<String>, b: Vec<String>| {
             for label in b {
@@ -54,13 +64,18 @@ impl Labels {
         match (self, other) {
             (Labels::Enum(a), Labels::Enum(b)) => Some(Labels::Enum(join(a, b))),
             (Labels::Set(a), Labels::Set(b)) => Some(Labels::Set(join(a, b))),
+            (Labels::Spatial(a), Labels::Spatial(b)) if a == b => Some(Labels::Spatial(a)),
             _ => None,
         }
     }
 
-    /// Whether the server's flags for a column say it is of this kind.
-    fn flagged(&self, flags: u32) -> bool {
-        flags & if matches!(self, Labels::Enum(_)) { ENUM } else { SET } != 0
+    /// Whether the server says a column is of this kind.
+    fn fits(&self, column: &MysqlColumn) -> bool {
+        match self {
+            Labels::Enum(_) => column.flags & ENUM != 0,
+            Labels::Set(_) => column.flags & SET != 0,
+            Labels::Spatial(_) => column.r#type == GEOMETRY,
+        }
     }
 
     fn of_all(all: Vec<Labels>) -> Option<Labels> {
@@ -71,8 +86,8 @@ impl Labels {
 }
 
 /// Per result column of `q`, as the server describes it (`raw`), the type with the labels of the
-/// ENUM or SET columns it reads itself, where the server's own type lacks them; `None` for every
-/// other column. `views`: the views it may read, `None` where the server refused to list them.
+/// ENUM or SET columns it reads itself, or the shape and the SRID of the spatial ones, where the server's
+/// own type lacks them; `None` for every other column. `views`: the views it may read, `None` where the server refused to list them.
 pub(crate) fn columns(q: &Query, raw: &MysqlDescribe, views: Option<&Views>, host: &Host) -> Lazy<Vec<Option<Type>>> {
     if crate::mysql_derived::with_outlives_operand(q) || crate::mysql_derived::with_rebound(q) {
         return Some(vec![None; raw.columns.len()]);
@@ -83,7 +98,7 @@ pub(crate) fn columns(q: &Query, raw: &MysqlDescribe, views: Option<&Views>, hos
     for (position, c) in raw.columns.iter().enumerate() {
         // A string column: one the server flags ENUM or SET, or any where a UNION may have lost the flag.
         let string = matches!(c.r#type, 15 | 253 | 254) && c.charset != crate::mysql_types::BINARY;
-        if !string || (c.flags & (ENUM | SET) == 0 && !set_operation) {
+        if c.r#type != GEOMETRY && (!string || (c.flags & (ENUM | SET) == 0 && !set_operation)) {
             out.push(None);
             continue;
         }
@@ -100,6 +115,7 @@ pub(crate) fn columns(q: &Query, raw: &MysqlDescribe, views: Option<&Views>, hos
         let ty = match traced {
             Some(Labels::Enum(labels)) if c.flags & SET == 0 => Some(crate::mysql_types::enumeration(Some(labels))),
             Some(Labels::Set(labels)) if c.flags & SET != 0 => Some(crate::mysql_types::set_of(Some(labels))),
+            Some(Labels::Spatial(ty)) if c.r#type == GEOMETRY => Some(ty),
             _ => None,
         };
         out.push(ty);
@@ -301,8 +317,8 @@ fn select_column(q: &Query, select: &Select, position: usize, described: Option<
     for (_, item) in candidates {
         let labels = match item {
             Item::Unknown => return Some(None),
-            Item::Table { schema, table, .. } => match table_column(schema.as_deref(), table, name, host) {
-                Some(Column::Labelled(labels)) if labels.flagged(column.flags) => Some(Some(labels)),
+            Item::Table { schema, table, .. } => match if column.r#type == GEOMETRY { spatial(schema.as_deref(), table, name, views, host, depth) } else { table_column(schema.as_deref(), table, name, host) } {
+                Some(Column::Labelled(labels)) if labels.fits(column) => Some(Some(labels)),
                 Some(Column::Absent) => continue,
                 Some(_) => Some(None),
                 None => None,
@@ -396,7 +412,7 @@ fn inner_position(inner: &Query, listed: &[String], name: &str, host: &Host) -> 
 
 /// What the catalog says of a base table's column.
 enum Column {
-    /// An ENUM or a SET column, with its labels.
+    /// An ENUM or a SET column, with its labels, or a spatial one, with what it declares.
     Labelled(Labels),
     /// A column of another type, or one whose labels are not read.
     Other,
@@ -439,6 +455,24 @@ fn table_column(schema: Option<&str>, table: &str, column: &str, host: &Host) ->
     })
 }
 
+/// A spatial column of a table of the session's database, with what its definition holds its values to, or that
+/// of the column a view reads there.
+fn spatial(schema: Option<&str>, table: &str, column: &str, views: Option<&Views>, host: &Host, depth: usize) -> Lazy<Column> {
+    let table = table.to_string();
+    let tables = crate::mysql_tables::of(host, [&table])?;
+    let Some(found) = tables.get(&table).filter(|found| schema.is_none_or(|schema| schema == found.schema)) else { return Some(Column::Unknown) };
+    let Some(position) = found.columns.iter().position(|c| same_column(&c.name, column)) else { return Some(Column::Absent) };
+    let labels = if !found.is_view() {
+        crate::mysql_params::declared(found, &found.columns[position]).filter(|ty| matches!(ty.kind, Kind::Geometry(_))).map(Labels::Spatial)
+    } else {
+        match found.definition.as_deref().and_then(|definition| crate::mysql::parse_default(definition).ok()?.pop()) {
+            Some(Statement::Query(definition)) => trace(&definition, position, None, views, host, depth + 1)?,
+            _ => None,
+        }
+    };
+    Some(labels.map_or(Column::Other, Column::Labelled))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -453,6 +487,12 @@ mod tests {
         assert_eq!(Labels::of_all(vec![Labels::Set(s(&["x"])), Labels::Set(s(&["y"]))]), Some(Labels::Set(s(&["x", "y"]))));
         assert_eq!(Labels::of_all(vec![Labels::Enum(s(&["a"])), Labels::Set(s(&["a"]))]), None);
         assert_eq!(Labels::of_all(Vec::new()), None);
+        // Two spatial columns' shapes are one where each is the other's, SRID and all, and else any geometry.
+        let spatial = |shape: &str, srid: Option<i64>| Labels::Spatial(crate::mysql_types::spatial(shape, srid).unwrap());
+        assert_eq!(Labels::of_all(vec![spatial("point", Some(4326)), spatial("point", Some(4326))]), Some(spatial("point", Some(4326))));
+        for other in [spatial("point", None), spatial("polygon", Some(4326)), Labels::Enum(s(&["a"]))] {
+            assert_eq!(Labels::of_all(vec![spatial("point", Some(4326)), other]), None);
+        }
     }
 
     #[test]

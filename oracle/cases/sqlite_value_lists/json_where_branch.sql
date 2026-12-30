@@ -1,0 +1,1 @@
+select case when live = 1 then status else 'off' end as v, json_object('v', case when live = 1 then status else 'off' end) as doc, iif(tier = 'paid', json_object('k', 'paid', 'status', status), json_object('k', 'other', 'status', status)) as either from orgs where status <> 'draft'

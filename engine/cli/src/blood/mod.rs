@@ -203,8 +203,6 @@ struct Module {
     written: Option<Value>,
     /// Whether the JSON being written holds an `f64`, whose NaN and infinities JSON has no form for.
     floats: bool,
-    /// Whether the JSON being written holds a decimal, which is checked before it is read.
-    decimals: bool,
 }
 
 impl Module {
@@ -214,7 +212,7 @@ impl Module {
         }
         match self.defined.get(name) {
             Some(same) if *same == definition => {}
-            Some(_) => return Err(format!("two types would be named {name}: rename one of the files")),
+            Some(_) => return Err(format!("two types would be named {name}: rename one of the files, or alias the column")),
             None => {
                 self.defined.insert(name.into(), definition.clone());
                 self.own.push(definition);
@@ -312,7 +310,7 @@ impl Module {
         let row = format!("{title}Row");
         self.define(&row, format!("@derive(Eq, Show)\npub struct {row} {{\n{fields}}}\n"))?;
         Ok(format!(
-            "impl ReyloRow for {row} {{\n    fn columns() -> Vec<str> {{ [{}] }}\n    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails {{ sql.Error }} {{\n        {row} {{\n{reads}        }}\n    }}\n}}\n\n",
+            "impl ReyloRow for {row} {{\n    fn columns() -> Vec<str> {{ [{}] }}\n    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails {{ sql.Error, ReyloMisread }} {{\n        {row} {{\n{reads}        }}\n    }}\n}}\n\n",
             names.join(", ")
         ))
     }
@@ -343,7 +341,7 @@ fn helpers(body: &str) -> (String, String) {
         .split("\n\n")
         .map(|text| {
             let named = |kind: &str| text.find(kind).map(|at| &text[at + kind.len()..]);
-            let rest = ["priv fn ", "priv trait ", "pub struct ", "impl std.Show for "].into_iter().find_map(named).expect("each helper is one of these");
+            let rest = ["priv fn ", "priv trait ", "priv struct ", "pub struct ", "impl std.Show for "].into_iter().find_map(named).expect("each helper is one of these");
             (rest.split(['(', '<', ' ']).next().unwrap_or_default(), text)
         })
         .collect();

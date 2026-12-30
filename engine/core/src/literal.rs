@@ -31,14 +31,6 @@ pub fn any_of(each: impl IntoIterator<Item = Option<Vec<Literal>>>) -> Option<Ve
     Some(out)
 }
 
-/// The values a document lists for one of its own, `whole` where nothing leaves any out and `left` where
-/// the tests its row passed do. It keeps a list whole, so that it is one list in every query, but for the
-/// one value a branch of a CASE leaves: that is the value, by which its object is told from another
-/// branch's.
-pub fn told(whole: Option<Vec<Literal>>, left: Option<Vec<Literal>>) -> Option<Vec<Literal>> {
-    left.filter(|left| left.len() == 1).or(whole)
-}
-
 /// A whole number's negation.
 pub fn negative(number: Literal) -> Option<Literal> {
     let Literal::Number(n) = number else { return None };
@@ -127,13 +119,15 @@ pub fn canonical_number(text: &str) -> Option<String> {
 /// a fraction past its scale, a number past its bits), and for a kind no constant is written as. A
 /// float holds them only at 64 bits, where every client reads the value the server prints; a
 /// boolean holds them only where they are fewer than both. `true` and `false` in an integer are 1
-/// and 0, as MySQL and SQLite hold them.
+/// and 0, as MySQL and SQLite hold them. An integer of one width or another, which is the wider one
+/// too, is listed as that.
 pub fn narrow(ty: &Type, literals: &[Literal]) -> Option<Type> {
     if literals.is_empty() {
         return None;
     }
     let (base, known) = match &ty.kind {
         Kind::Enum(e) | Kind::Literal(e) => (&*e.ty, Some(&e.values)),
+        Kind::Union(u) if ty.label.is_none() => (widest(&u.members).unwrap_or(ty), None),
         _ => (ty, None),
     };
     let (mut values, mut seen) = (Vec::new(), HashSet::new());
@@ -179,26 +173,23 @@ pub fn narrow(ty: &Type, literals: &[Literal]) -> Option<Type> {
     Some(Type { kind: EnumType { ty: Box::new(base.clone()), values }.into_kind(), label, comment: ty.comment.clone().filter(|_| known.is_some()), title: ty.title.clone().filter(|_| known.is_some()), ext: ty.ext.clone().filter(|_| known.is_some()) })
 }
 
-/// The largest whole number a double holds beside every one below it, 2^53 - 1: a client that reads
-/// JSON's numbers as doubles refuses one past it.
-const EXACT: i128 = (1 << 53) - 1;
+/// The widest of integers that are all signed, or all not.
+fn widest(members: &[Type]) -> Option<&Type> {
+    let integer = |t: &Type| if let Kind::Integer(i) = &t.kind { Some((i.bits, i.unsigned)) } else { None };
+    let (_, unsigned) = integer(members.first()?)?;
+    members.iter().all(|t| integer(t).is_some_and(|(_, u)| u == unsigned)).then(|| members.iter().max_by_key(|t| integer(t)))?
+}
 
 /// `ty` narrowed to `literals` ([`narrow`]) for a value inside a JSON document the statement
 /// builds. A document's decimal is read by its digits as written (`1.50`), where a list names the
-/// number they are (`1.5`), so it keeps every value; and so does an integer past [`EXACT`], which is
-/// refused rather than read. An expression of no literal at all writes nothing but NULL, which a
-/// document holds as `null` whatever its type (`null::int`).
+/// number they are (`1.5`), so it keeps every value. An expression of no literal at all writes nothing
+/// but NULL, which a document holds as `null` whatever its type (`null::int`).
 pub fn narrow_inside(ty: &Type, literals: &[Literal]) -> Option<Type> {
     if literals.is_empty() {
         return Some(Type::null());
     }
     let narrowed = narrow(ty, literals)?;
-    let kept = match &ty.base().kind {
-        Kind::Decimal(_) => false,
-        Kind::Integer(_) => narrowed.list()?.texts().all(|n| n.parse::<i128>().is_ok_and(|n| n.abs() <= EXACT)),
-        _ => true,
-    };
-    kept.then_some(narrowed)
+    (!matches!(narrowed.base().kind, Kind::Decimal(_))).then_some(narrowed)
 }
 
 /// Whether a text type holds a string as written: every character one its code points and its
@@ -316,6 +307,13 @@ mod tests {
         let uint8 = Type::new(Kind::Integer(IntegerType { bits: Some(8), unsigned: true, ..IntegerType::default() }));
         assert_eq!((narrow(&uint8, &[number("255")]).is_some(), narrow(&uint8, &[number("-1")])), (true, None));
 
+        // An integer of either of two widths holds them as one of the wider, which one of the narrower is too.
+        let int8 = Type::new(Kind::Integer(IntegerType { bits: Some(64), ..IntegerType::default() })).named("int8");
+        let either = Type::union(vec![int4.clone(), int8.clone()]);
+        assert_eq!(narrow(&either, &[number("1")]), narrow(&int8, &[number("1")]));
+        assert_eq!(narrow_inside(&either, &[number("9007199254740992")]), narrow(&int8, &[number("9007199254740992")]));
+        assert_eq!(narrow(&Type::union(vec![int4.clone(), Type::string()]), &[number("1")]), None);
+
         let numeric = Type::decimal(DecimalType::default()).named("numeric");
         assert_eq!(serde_json::to_value(narrow(&numeric, &[number("1.50"), number("2")]).unwrap()).unwrap()["values"], serde_json::json!([{"value": "1.5"}, {"value": "2"}]));
         let money = Type::decimal(DecimalType { precision: Some(4), min_scale: Some(2), max_scale: Some(2), ..DecimalType::default() });
@@ -366,13 +364,13 @@ mod tests {
         assert_eq!(narrow(&int4, &[Literal::Boolean(true), Literal::Boolean(false)]).unwrap().short(), "int4(1 | 0)");
         assert_eq!(narrow(&boolean, &[Literal::Boolean(true), Literal::Boolean(false)]), None);
         assert_eq!(narrow(&Type::uuid(), &[Literal::Text("x".into())]), None);
-        // Inside a document a decimal keeps its digits, and a number no double holds is refused.
+        // Inside a document a decimal keeps its digits, and an integer is listed at any size.
         assert_eq!(narrow_inside(&text, &[Literal::Text("user".into())]), narrow(&text, &[Literal::Text("user".into())]));
         assert_eq!(narrow_inside(&int4, &[number("1")]).unwrap().short(), "int4(1)");
         assert_eq!(narrow_inside(&numeric, &[number("1.50")]), None);
         assert!(narrow_inside(&float8, &[number("1e17")]).is_some());
         let int8 = Type::integer(64);
-        assert_eq!((narrow_inside(&int8, &[number("9007199254740991")]).is_some(), narrow_inside(&int8, &[number("-9007199254740992")])), (true, None));
+        assert_eq!(narrow_inside(&int8, &[number("-9007199254740993")]).unwrap().short(), "int64(-9007199254740993)");
         // Nothing but NULL is `null` inside a document, and leaves a column's type as it was.
         assert_eq!((narrow(&text, &[]), narrow_inside(&text, &[])), (None, Some(Type::null())));
         // A number outside the type's bounds is none of its values.

@@ -1,0 +1,3 @@
+a_row.sql: many () -> { id: INT(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)?, doc: json { status: TEXT(UTF-8, ill-formed, 'active' | 'gone'), comment: INT(int64 | float(11,52) | string(UTF-8, ill-formed))? }? }
+listed.sql: many () -> { id: INT(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)?, doc: json { status: TEXT(UTF-8, ill-formed, 'active' | 'gone'), n: int64 } }
+unqualified.sql: many () -> { id: INT(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)?, doc: json { at: TEXT(UTF-8, ill-formed)?, status: TEXT(UTF-8, ill-formed, 'active' | 'gone'), n: int64 } }

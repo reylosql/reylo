@@ -5,10 +5,10 @@ grouping_sets_in_lateral.sql: many () -> { name: text(¬NUL)? }
 inside_derived.sql: many () -> { name: text(¬NUL)? }
 inside_with.sql: many () -> { name: text(¬NUL)? }
 join_alias_hides.sql: many () -> { name: text(¬NUL)? }
-json_agg_derived.sql: many () -> { id: int8, names: jsonb ({ n: string? })[]? }
-json_agg_top.sql: one () -> { names: jsonb string?[]? }
-json_build_in_lateral.sql: many () -> { o: jsonb { n: string? } }
-json_object_top.sql: many () -> { o: jsonb { n: string? } }
+json_agg_derived.sql: many () -> { id: int8, names: jsonb ({ n: text(¬NUL)? })[]? }
+json_agg_top.sql: one () -> { names: jsonb text(¬NUL)?[]? }
+json_build_in_lateral.sql: many () -> { o: jsonb { n: text(¬NUL)? } }
+json_object_top.sql: many () -> { o: jsonb { n: text(¬NUL)? } }
 left_join_in_derived.sql: many () -> { name: text(¬NUL)? }
 left_join_in_with.sql: many () -> { name: text(¬NUL)? }
 left_lateral_before.sql: many () -> { name: text(¬NUL)? }

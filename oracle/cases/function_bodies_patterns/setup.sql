@@ -35,3 +35,10 @@ $$;
 -- A key filter, and the shapes that write.
 create function post_by_id(wanted bigint) returns setof post language sql stable as $$ select * from post where id = wanted $$;
 create function publish(wanted bigint) returns table (id bigint, status text) language sql as $$ update post set status = 'published', published_at = now() where post.id = wanted returning post.id, post.status $$;
+
+-- A generated row is refused by `status`'s CHECK, so these are the posts every statement reads.
+insert into person values (1, 'Ada', 'Hill', 'ada@example.com', null), (2, 'Bo', 'Reyes', 'bo@example.com', '2026-02-01 00:00:00+00');
+insert into post values (1, 1, 'First', 'A post about types', 'published', '2026-01-02 03:04:05+00', null), (2, 2, 'Second', 'A post about joins', 'draft', null, null), (3, 1, 'Third', '', 'published', '2026-01-03 00:00:00+00', '2026-01-04 00:00:00+00');
+insert into comment values (1, 1, 2, 'Nice', '2026-01-02 04:00:00+00'), (2, 1, 1, 'Thanks', '2026-01-02 05:00:00+00'), (3, 2, 2, '', '2026-01-02 06:00:00+00');
+insert into tag values (1, 'sql'), (2, 'types');
+insert into post_tag values (1, 1), (1, 2), (3, 2);

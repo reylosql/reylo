@@ -1420,7 +1420,7 @@ where u.id = @id
 
 </InferenceCard>
 
-On Postgres, each field of an array of rows is read as a column is. [Inside JSON, some values differ](/docs/postgres#json). JSON is still smaller for rows nested three levels deep that hold JSON documents. A row's text escapes the quotes inside it at every level:
+For rows nested three levels deep that hold JSON documents, build JSON instead. It's smaller, since a row's text escapes the quotes inside it at every level:
 
 <InferenceCard>
 

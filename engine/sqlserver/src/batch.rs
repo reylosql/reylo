@@ -171,6 +171,7 @@ pub fn parse(sql: &str) -> Option<Vec<Statement>> {
     split_arrow_at(&mut tokens);
     drop_hints(&mut tokens);
     openjson_paths(&mut tokens);
+    hex_literals(&mut tokens);
     end_bare_returns(&mut tokens);
     // Each try that stops for a `;` adds one, before a token that had none, so the tries are bounded.
     for _ in 0..=tokens.len() {
@@ -279,6 +280,16 @@ fn openjson_paths(tokens: &mut [TokenWithSpan]) {
         }
         openjson = matches!(&t.token, Token::Word(w) if w.keyword == Keyword::OPENJSON && w.quote_style.is_none()) && !matches!(previous, Some(Token::Period));
         previous = Some(&t.token);
+    }
+}
+
+/// sqlparser prints a hex literal as standard SQL's `X'0102'`, which T-SQL doesn't take. As a number
+/// it keeps T-SQL's own spelling, `0x0102`, in every probe the engine prints.
+fn hex_literals(tokens: &mut [TokenWithSpan]) {
+    for t in tokens {
+        if let Token::HexStringLiteral(digits) = &t.token {
+            t.token = Token::Number(format!("0x{digits}"), false);
+        }
     }
 }
 
@@ -472,6 +483,12 @@ mod tests {
     fn results(sql: &str) -> Vec<(String, bool, bool)> {
         let statements = parse(sql).unwrap();
         read(&statements).results.iter().map(|f| (f.statement.to_string(), f.sure, f.narrows)).collect()
+    }
+
+    #[test]
+    fn a_hex_literal_prints_as_tsql_writes_one() {
+        let sql = "SELECT 0x0102, isnull(b, 0x), N'X''01''' FROM t WHERE b = 0xEE";
+        assert_eq!(parse(sql).unwrap().iter().map(Statement::to_string).collect::<Vec<_>>(), [sql]);
     }
 
     #[test]

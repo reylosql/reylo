@@ -368,6 +368,15 @@ func (m *mapper) scan(c column) string {
 	if t := valueKind(c.slot.Type); m.pkg.target == pgx && t != nil && (m.civil(t) || isRange(t) && !ownRange(t)) {
 		return dst
 	}
+	if t := c.slot.Type; t != nil && t.Kind == "json_encoded" {
+		read := m.fromJSON(Slot{Type: t.Value.Type, Nullable: c.slot.Nullable || t.Value.Nullable}, c.typ)
+		if m.pkg.target == pgx {
+			m.pkg.uses["reyloScanAs"], m.pkg.uses["reyloReadDocument"] = true, true
+			return fmt.Sprintf("reyloScanAs(%s, reyloReadDocument(%s))", dst, read)
+		}
+		m.pkg.uses["reyloScanDocument"] = true
+		return fmt.Sprintf("reyloScanDocument(%s, %s)", dst, read)
+	}
 	if m.wired(c.slot.Type) {
 		m.pkg.uses["reyloScanAs"] = true
 		return fmt.Sprintf("reyloScanAs(%s, %s)", dst, m.readAs(c.slot.Type, c.typ, fmt.Sprintf("reyloColumn(row, %q)", c.slot.Name)))

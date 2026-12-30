@@ -1,54 +1,54 @@
-aggregate_owner_over_no_rows.sql: one () -> { n: int64, doc: json ((sqlite-integer | number)?)[] }
-compound_arm.sql: one () -> { doc: json sqlite-integer?[] }
-cte_materialized.sql: one () -> { doc: json sqlite-integer?[] }
-cte_twice.sql: one () -> { doc: json sqlite-integer?[] }
-either_arm.sql: one () -> { doc: json sqlite-integer?[] }
-filter_beside_window.sql: many () -> { doc: json sqlite-integer[], n: int64 }
-filter_correlated.sql: many () -> { doc: json sqlite-integer[] }
-filter_distinct.sql: one () -> { doc: json sqlite-integer[] }
-filter_either.sql: one () -> { doc: json sqlite-integer[] }
-filter_full_join.sql: one () -> { ids: json sqlite-integer[], aids: json sqlite-integer[] }
-filter_grouped.sql: many () -> { g: INTEGER, doc: json sqlite-integer[] }
-filter_items.sql: one () -> { doc: json sqlite-integer[] }
-filter_json_null.sql: one () -> { doc: json any[] }
-filter_jsonb.sql: one () -> { doc: json sqlite-integer[] }
-filter_jsonb_object.sql: one () -> { doc: json { *: sqlite-integer } }
-filter_left_join.sql: many () -> { some: json sqlite-integer[], ids: json sqlite-integer[], every: json sqlite-integer?[] }
-filter_nested_object.sql: one () -> { doc: json { items: ({ v: sqlite-integer })[] } }
-filter_not_strict.sql: one () -> { doc: json sqlite-integer?[] }
-filter_object.sql: one () -> { doc: json { *: sqlite-integer } }
-filter_ordered.sql: one () -> { doc: json sqlite-integer[] }
-filter_outer_level.sql: one () -> { doc: json sqlite-integer[]? }
-filter_owner_over_no_rows.sql: one () -> { n: int64, doc: json sqlite-integer?[] }
-filter_right_join.sql: one () -> { ids: json sqlite-integer[], every: json sqlite-integer?[] }
-filter_scalar_subquery.sql: one () -> { doc: json sqlite-integer?[] }
-filter_siblings.sql: one () -> { doc: json { some: sqlite-integer[], all: sqlite-integer?[] } }
-filter_sql_null.sql: one () -> { doc: json string[] }
-filter_view.sql: one () -> { doc: json sqlite-integer[] }
-filter_volatile.sql: one () -> { doc: json sqlite-integer?[] }
-filter_volatile_expression.sql: one () -> { doc: json ((sqlite-integer | number)?)[] }
-filter_window.sql: many () -> { doc: json sqlite-integer[] }
-filter_window_nested.sql: one () -> { doc: json sqlite-integer?[][] }
-filter_window_nested_grouped.sql: many () -> { doc: json { *: sqlite-integer?[] } }
-filter_window_partition.sql: many () -> { doc: json sqlite-integer[] }
-inner_on.sql: one () -> { doc: json sqlite-integer?[] }
-mixed.sql: one () -> { sums: json ((sqlite-integer | number)?)[], vs: json sqlite-integer[] }
-recursive_swapped.sql: one () -> { doc: json sqlite-integer[] }
-recursive_volatile.sql: one () -> { doc: json sqlite-integer[] }
-reduced.sql: one () -> { ids: json sqlite-integer[], vs: json sqlite-integer?[] }
-stable_aggregate.sql: one () -> { doc: json sqlite-integer[] }
-stable_chain.sql: one () -> { doc: json (sqlite-integer | number)[] }
-stable_each.sql: one () -> { doc: json any[] }
-stable_first_item.sql: one () -> { doc: json any[] }
-stable_recursive.sql: one () -> { doc: json (sqlite-integer | number)[] }
-stable_view.sql: one () -> { doc: json sqlite-integer[] }
-stable_window.sql: one () -> { doc: json sqlite-integer[] }
+aggregate_owner_over_no_rows.sql: one () -> { n: int64, doc: json INTEGER(int64 | float(11,52))?[] }
+compound_arm.sql: one () -> { doc: json INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed))?[] }
+cte_materialized.sql: one () -> { doc: json int64?[] }
+cte_twice.sql: one () -> { doc: json int64?[] }
+either_arm.sql: one () -> { doc: json int64?[] }
+filter_beside_window.sql: many () -> { doc: json INTEGER[], n: int64 }
+filter_correlated.sql: many () -> { doc: json INTEGER[] }
+filter_distinct.sql: one () -> { doc: json INTEGER[] }
+filter_either.sql: one () -> { doc: json INTEGER[] }
+filter_full_join.sql: one () -> { ids: json INTEGER[], aids: json INTEGER[] }
+filter_grouped.sql: many () -> { g: INTEGER, doc: json INTEGER[] }
+filter_items.sql: one () -> { doc: json INTEGER[] }
+filter_json_null.sql: one () -> { doc: json json?[] }
+filter_jsonb.sql: one () -> { doc: json INTEGER[] }
+filter_jsonb_object.sql: one () -> { doc: json map(string => INTEGER) }
+filter_left_join.sql: many () -> { some: json INTEGER[], ids: json INTEGER[], every: json INTEGER?[] }
+filter_nested_object.sql: one () -> { doc: json { items: ({ v: INTEGER })[] } }
+filter_not_strict.sql: one () -> { doc: json INTEGER?[] }
+filter_object.sql: one () -> { doc: json map(string => INTEGER) }
+filter_ordered.sql: one () -> { doc: json INTEGER[] }
+filter_outer_level.sql: one () -> { doc: json INTEGER[]? }
+filter_owner_over_no_rows.sql: one () -> { n: int64, doc: json INTEGER?[] }
+filter_right_join.sql: one () -> { ids: json INTEGER[], every: json INTEGER?[] }
+filter_scalar_subquery.sql: one () -> { doc: json int64?[] }
+filter_siblings.sql: one () -> { doc: json { some: INTEGER[], all: INTEGER?[] } }
+filter_sql_null.sql: one () -> { doc: json string(UTF-8, ill-formed)[] }
+filter_view.sql: one () -> { doc: json INTEGER[] }
+filter_volatile.sql: one () -> { doc: json int64?[] }
+filter_volatile_expression.sql: one () -> { doc: json INTEGER(int64 | float(11,52))?[] }
+filter_window.sql: many () -> { doc: json INTEGER[] }
+filter_window_nested.sql: one () -> { doc: json INTEGER?[][] }
+filter_window_nested_grouped.sql: many () -> { doc: json map(string => INTEGER?[]) }
+filter_window_partition.sql: many () -> { doc: json INTEGER[] }
+inner_on.sql: one () -> { doc: json int64?[] }
+mixed.sql: one () -> { sums: json INTEGER(int64 | float(11,52))?[], vs: json INTEGER[] }
+recursive_swapped.sql: one () -> { doc: json int64[] }
+recursive_volatile.sql: one () -> { doc: json int64[] }
+reduced.sql: one () -> { ids: json INTEGER[], vs: json int64?[] }
+stable_aggregate.sql: one () -> { doc: json int64[] }
+stable_chain.sql: one () -> { doc: json INTEGER(int64 | float(11,52))[] }
+stable_each.sql: one () -> { doc: json json?[] }
+stable_first_item.sql: one () -> { doc: json json?[] }
+stable_recursive.sql: one () -> { doc: json INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed))[] }
+stable_view.sql: one () -> { doc: json INTEGER[] }
+stable_window.sql: one () -> { doc: json int64[] }
 subquery_parenthesized.sql: many () -> { v: int64? }
-tested_expression.sql: one () -> { doc: json ((sqlite-integer | number)?)[] }
-values_row.sql: one () -> { doc: json ((1 | 2 | 3)?)[] }
+tested_expression.sql: one () -> { doc: json INTEGER(int64 | float(11,52))?[] }
+values_row.sql: one () -> { doc: json int64(1 | 2 | 3)?[] }
 view_alias.sql: many () -> { w: int64? }
 view_column.sql: many () -> { v: int64? }
-view_derived.sql: one () -> { doc: json ((sqlite-integer | number)?)[] }
-view_grouped.sql: many () -> { doc: json sqlite-integer?[] }
+view_derived.sql: one () -> { doc: json INTEGER(int64 | float(11,52))?[] }
+view_grouped.sql: many () -> { doc: json int64?[] }
 view_star.sql: many () -> { v: int64? }
-view_where.sql: one () -> { doc: json sqlite-integer?[] }
+view_where.sql: one () -> { doc: json int64?[] }

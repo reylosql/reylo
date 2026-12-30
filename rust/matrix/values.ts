@@ -2,7 +2,7 @@
 // ones a Rust type is known to lack, each as the database's own text or SQL.
 
 /** How the Rust value `v` a column gave goes into a parameter of its type, where that isn't `v.clone()`. */
-export type Pass = { param?: string | { jiff: string; chrono: string }; member?: string; element?: string };
+export type Pass = { param?: string | { jiff: string; chrono: string }; member?: string; element?: string; built?: string };
 /**
  * A type and its values. `check` is its column's, `text` the text MySQL compares two values of it by, and
  * `without` the places SQLite takes the value as plain text, which says nothing of its type, and `shown` what each
@@ -10,8 +10,12 @@ export type Pass = { param?: string | { jiff: string; chrono: string }; member?:
  * for where it has none for the column. A `schemaless` one is JSON of no known shape, whose numbers serde_json
  * reads as an `f64` and whose text it writes its own way. One with `from` is read from a column of that wider type
  * and written where the statement says `type`: `within` is what each value is there, or nothing where it is refused.
+ *
+ * Inside JSON the statement builds, a value is the column's, but where `built` says it is its name (`text`) or its
+ * GeoJSON (`geojson`), and `kept` is SQL over the column for a value the
+ * database itself writes otherwise there, `{json}` the kind of JSON.
  */
-export type Case = { type: string; values: string[]; pass?: Pass; check?: string; text?: string; without?: ("param" | "member" | "cast")[]; shown?: string[]; through?: string; schemaless?: true; from?: string; within?: string[] };
+export type Case = { type: string; values: string[]; pass?: Pass; check?: string; text?: string; without?: ("param" | "member" | "cast")[]; shown?: string[]; through?: string; schemaless?: true; from?: string; within?: string[]; built?: "text" | "geojson"; kept?: string };
 
 const everyByte = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0")).join("");
 /** Text is borrowed in a parameter, and owned in a row. */
@@ -46,8 +50,9 @@ export const postgres: Record<string, Case> = {
   sparsevec: { type: "sparsevec(5)", values: ["{1:1.5,3:-2.5}/5", "{}/5"] },
   bit: { type: "bit(3)", values: ["101", "000"] },
   varbit: { type: "varbit", values: ["", "1", "10101010101", "1111111100000000"] },
-  float4: { type: "float4", values: ["0", "-0", "NaN", "Infinity", "-Infinity", "1.17549435e-38", "3.4028235e38", "0.1", "1e-45"] },
-  float8: { type: "float8", values: ["0", "-0", "NaN", "Infinity", "-Infinity", "2.2250738585072014e-308", "1.7976931348623157e308", "0.1", "5e-324"] },
+  // A jsonb number has no negative zero.
+  float4: { type: "float4", kept: "({json}_build_object('v', v)->>'v')::float4", values: ["0", "-0", "NaN", "Infinity", "-Infinity", "1.17549435e-38", "3.4028235e38", "0.1", "1e-45"] },
+  float8: { type: "float8", kept: "({json}_build_object('v', v)->>'v')::float8", values: ["0", "-0", "NaN", "Infinity", "-Infinity", "2.2250738585072014e-308", "1.7976931348623157e308", "0.1", "5e-324"] },
   bool: { type: "bool", values: ["true", "false"] },
   int2: { type: "int2", values: ["-32768", "32767"] },
   int4: { type: "int4", values: ["-2147483648", "2147483647"] },
@@ -62,7 +67,7 @@ export const postgres: Record<string, Case> = {
   jsonb: { type: "jsonb", values: ["null", '{"a": 1.0}', "12345678901234567890.123", "1e400", "18446744073709551616", '[1,"é"]'], schemaless: true },
   xml: { type: "xml", values: ["<a>é</a>", ""] },
   oid: { type: "oid", values: ["0", "4294967295"] },
-  regclass: { type: "regclass", values: ["pg_class"] },
+  regclass: { type: "regclass", values: ["pg_class"], built: "text" },
   xid: { type: "xid", values: ["4294967295"] },
   xid8: { type: "xid8", values: ["18446744073709551615"] },
   pg_lsn: { type: "pg_lsn", values: ["16/B374D848", "FFFFFFFF/FFFFFFFF"] },
@@ -82,7 +87,7 @@ export const postgres: Record<string, Case> = {
   lquery: { type: "lquery", values: ["*.a.*"] },
   ltxtquery: { type: "ltxtquery", values: ["a & b"] },
   cube: { type: "cube", values: ["(1, 2),(3, 4)", "(1)", "(1, 2)", "(0),(1)"] },
-  geometry: { type: "geometry(Point,4326)", values: ["SRID=4326;POINT(1 2)", "SRID=4326;POINT EMPTY"] },
+  geometry: { type: "geometry(Point,4326)", values: ["SRID=4326;POINT(1 2)", "SRID=4326;POINT EMPTY"], built: "geojson" },
   geography: { type: "geography(Point)", values: ["SRID=4326;POINT(1 2)"] },
   int4range: { type: "int4range", values: ["[1,5)", "empty", "(,)", "[,5)", "[1,)"] },
   int8range: { type: "int8range", values: ["[-9223372036854775808,9223372036854775807)"] },
@@ -90,12 +95,13 @@ export const postgres: Record<string, Case> = {
   daterange: { type: "daterange", values: ["[2026-01-01,2026-02-01)", "(,)", "[2026-01-01,infinity)", "empty"] },
   tsrange: { type: "tsrange", values: ["[2026-01-01,2026-02-01]", "[-infinity,infinity]"] },
   tstzrange: { type: "tstzrange", values: ["[2026-01-01 00:00+00,2026-02-01 00:00+00)", "(,2026-01-01 00:00+00)", "empty"] },
-  int4multirange: { type: "int4multirange", values: ["{[1,3),[5,8)}", "{}"], through: "array(select unnest(v))", pass: { member: "v.clone().into_iter().flatten().collect()" } },
+  int4multirange: { type: "int4multirange", values: ["{[1,3),[5,8)}", "{}"], through: "array(select unnest(v))", pass: { member: "v.clone().into_iter().flatten().collect()", built: "v.clone()" } },
   numeric_domain: { type: "price", values: ["1.50"] },
   timestamptz_domain: { type: "stamp", values: ["2026-02-03 04:05:06+00", "infinity"] },
   interval_domain: { type: "span", values: ["1 day"] },
   inet_domain: { type: "addr", values: ["10.0.0.1/8"] },
   vector_domain: { type: "emb", values: ["[1,2,3]"] },
+  int4range_domain: { type: "slot", values: ["[1,3)", "empty"] },
   enum: { type: "mood", values: ["ok", "not ok"], pass: cast },
   text_list: { type: "text", check: "v in ('draft', 'live')", values: ["draft", "live"], pass: label },
   numeric_6_2: { type: "numeric(6,2)", from: "numeric", values: ["1.500", "-9999.99", "1.505", "-0.001", "10000", "9999.995"], within: ["1.50", "-9999.99", "", "", "", ""] },
@@ -119,6 +125,7 @@ export const postgresTypes = [
   "create domain span as interval",
   "create domain addr as inet",
   "create domain emb as vector(3)",
+  "create domain slot as int4range",
   "create domain cents as numeric(6,2)",
   "create domain second as timestamptz(0)",
 ];
@@ -133,7 +140,8 @@ export const mysql: Record<string, Case> = {
   datetime_6: { type: "datetime(6)", values: ["'2026-12-29 12:00:00.000001'", "'1000-01-01'", "'9999-12-31 23:59:59.999999'", "'0000-00-00 00:00:00'"] },
   timestamp_6: { type: "timestamp(6)", values: ["'1970-01-02 00:00:01'", "'2026-06-15 12:00:00.5'", "'2038-01-18 03:14:07.999999'", "'0000-00-00 00:00:00'"], pass: instant },
   time: { type: "time", values: ["'-01:02:03'"] },
-  time_6: { type: "time(6)", values: ["'838:59:59'", "'-838:59:59'", "'-00:00:00.000001'", "'00:00:00'", "'24:00:00'", "'12:34:56.789012'"] },
+  // MySQL before 9.5 writes a TIME's hours modulo 32 inside JSON.
+  time_6: { type: "time(6)", kept: "cast(json_unquote(json_extract(json_object('v', v), '$.v')) as time(6))", values: ["'838:59:59'", "'-838:59:59'", "'-00:00:00.000001'", "'00:00:00'", "'24:00:00'", "'12:34:56.789012'"] },
   year: { type: "year", values: ["'1901'", "'2155'", "0"], text: number },
   bit_1: { type: "bit(1)", values: ["b'1'", "b'0'"], text: number },
   bit_3: { type: "bit(3)", values: ["b'101'"], text: number },
@@ -143,8 +151,8 @@ export const mysql: Record<string, Case> = {
   blob: { type: "blob", values: ["x''", "x'ff'"], text: hex },
   set: { type: "set('a','b','c d')", values: ["''", "'a'", "'a,b,c d'"], text: number },
   enum: { type: "enum('x','y z','')", values: ["'x'", "'y z'", "''"], text: number, pass: cast },
-  geometry: { type: "geometry", values: ["st_geomfromtext('POINT(1 2)')", "st_geomfromtext('POINT(1 2)', 4326)"], text: hex },
-  point: { type: "point", values: ["st_geomfromtext('POINT(1 2)')"], text: hex },
+  geometry: { type: "geometry", values: ["st_geomfromtext('POINT(1 2)')", "st_geomfromtext('POINT(1 2)', 4326)"], text: hex, built: "geojson" },
+  point: { type: "point", values: ["st_geomfromtext('POINT(1 2)')"], text: hex, built: "geojson" },
   json: { type: "json", values: ["'null'", `'{"a": 1.0}'`, "'12345678901234567890.123'", "'18446744073709551615'", "'1e308'", "json_object('d', cast('1.10' as decimal(10,2)))"], schemaless: true },
   tinyint_1: { type: "tinyint(1)", values: ["0", "1", "5"] },
   tinyint: { type: "tinyint", values: ["-128", "127"] },
@@ -175,7 +183,8 @@ export const mysql: Record<string, Case> = {
 
 export const sqlite: Record<string, Case> = {
   integer: { type: "integer", values: ["-9223372036854775808", "9223372036854775807"] },
-  real: { type: "real", values: ["0.1", "1.7976931348623157e308", "9e999", "-0.0"] },
+  // SQLite before 3.53 writes a REAL's first 15 digits inside JSON.
+  real: { type: "real", kept: "json_extract(json_object('v', v), '$.v')", values: ["0.1", "1.7976931348623157e308", "9e999", "-0.0"] },
   text: { type: "text", values: ["''", "'é😀'"], pass: text },
   blob: { type: "blob", values: ["x''", "x'00ff'"] },
   boolean: { type: "boolean", values: ["1", "0", "5", "0.5", "'yes'", "9007199254740993", "1e25"] },

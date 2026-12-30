@@ -11,7 +11,8 @@
 //! ALL` makes a group of every value the table holds, the WHERE's rows or not.
 
 use crate::levels::Level;
-use sqlparser::ast::{Expr, Function, GroupByExpr, Select, SelectItem};
+use sqlparser::ast::{Expr, Function, GroupByExpr, Query, Select, SelectItem, Visit, Visitor};
+use std::ops::ControlFlow;
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum Grouping {
@@ -79,6 +80,36 @@ fn aggregates(s: &Select) -> Vec<Function> {
 pub(crate) fn aggregate(f: &Function) -> bool {
     const AGGREGATES: &[&str] = &["count", "count_big", "sum", "avg", "min", "max", "string_agg", "stdev", "stdevp", "var", "varp", "checksum_agg", "approx_count_distinct", "json_objectagg", "json_arrayagg"];
     f.over.is_none() && AGGREGATES.contains(&crate::nulls::name_of(f).as_str())
+}
+
+/// Whether an expression calls an aggregate, a subquery's among them.
+pub(crate) fn calls_aggregate(e: &Expr) -> bool {
+    sqlparser::ast::visit_expressions(e, |e| if matches!(e, Expr::Function(f) if aggregate(f)) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break()
+}
+
+/// Whether the select list may call an aggregate of the SELECT's own that [`aggregates`] leaves out: one beside
+/// a subquery in its item, or inside one and not certain to be its query's own ([`crate::levels::qualified_by`]).
+pub(crate) fn hides_aggregate(s: &Select) -> bool {
+    /// The names the FROM of each query the visit stands in gives, the innermost last.
+    struct Calls(Vec<Vec<String>>);
+    impl Visitor for Calls {
+        type Break = ();
+        fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
+            self.0.push(q.body.as_select().map(|s| crate::levels::names(&s.from)).unwrap_or_default());
+            ControlFlow::Continue(())
+        }
+        fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            self.0.pop();
+            ControlFlow::Continue(())
+        }
+        fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+            match e {
+                Expr::Function(f) if aggregate(f) && !self.0.last().is_some_and(|names| crate::levels::qualified_by(f, names)) => ControlFlow::Break(()),
+                _ => ControlFlow::Continue(()),
+            }
+        }
+    }
+    s.projection.iter().any(|item| item.visit(&mut Calls(Vec::new())).is_break())
 }
 
 fn has_subquery(e: &Expr) -> bool {

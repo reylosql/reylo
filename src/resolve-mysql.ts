@@ -3,8 +3,8 @@
 import { DATE, DATETIME, GEOMETRY, JSON_TYPE, LONGLONG } from "./drivers-mysql.ts";
 import type { Inputs, QueryDefinition } from "./definition.ts";
 import { bareName, isMysqlBits, isMysqlSet, membersOf } from "./engine-type.ts";
-import { bitWriter, readBigInteger, readBytes, readDocument, readFloats, readGeometry, readLabel, readSet, readTimestamp, readTruth, readWrittenBit, readWrittenBytes, setWriter, writeAny, writeDocument, writeInteger, writeValue, writeVector } from "./mysql-values.ts";
-import { readExactJson } from "./pieces.ts";
+import { bitWriter, readBigInteger, readBytes, readDocument, readFloats, readGeometry, readLabel, readSet, readTimestamp, readTruth, readWrittenBit, readWrittenBytes, readWrittenTime, readWrittenTimestamp, setWriter, writeAny, writeDocument, writeInteger, writeValue, writeVector } from "./mysql-values.ts";
+import { readExactJson, type WrittenRead } from "./pieces.ts";
 import { resolved, wrapped } from "./resolve.ts";
 import type { Read, Statement, Write } from "./statement.ts";
 import type { Kind } from "./values.ts";
@@ -13,8 +13,8 @@ import { writeBytes, writeWallClock } from "./writers.ts";
 type Module = QueryDefinition<"mysql">;
 
 const READERS: Readonly<Record<Kind, Read>> = { int8: readBigInteger, bool: readTruth, bytes: readBytes, timestamp: readTimestamp, json: readDocument, set: readSet, enum: readLabel, "float[]": readFloats, geometry: readGeometry };
-/** What each kind's text inside a document is read by. */
-const INSIDE: Readonly<Record<Kind, Read>> = { bytes: readWrittenBytes, bool: readWrittenBit };
+/** What each kind's value inside a document is read by. */
+const INSIDE: Readonly<Record<Kind, WrittenRead>> = { bytes: readWrittenBytes, bool: readWrittenBit, timestamp: readWrittenTimestamp, time: readWrittenTime, set: readSet, enum: readLabel };
 /** The columns a driver is told the type of, by kind. */
 const TYPES: Readonly<Record<Kind, number>> = { date: DATE, timestamp: DATETIME, json: JSON_TYPE, geometry: GEOMETRY, unknown: GEOMETRY };
 
