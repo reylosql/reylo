@@ -1764,6 +1764,8 @@ fn leaf_contradiction(ty: &Type, json: &Value, path: &str, writer: Writer) -> Op
             .as_ref()
             .and_then(|size| length_contradiction(size, items.len() as u64, "elements").map(at))
             .or_else(|| items.iter().enumerate().find_map(|(i, v)| inside(&array.element.ty, v, format!("[{i}]")))),
+        // Postgres writes a type of no form the format has as its text, and a client reads it as its column's.
+        (Kind::Opaque, _) if writer.dialect == Dialect::Postgres && !json.is_null() && !json.is_string() => Some(at(format!("holds {json}, typed {} as its text is", ty.short()))),
         (_, Value::String(text)) => scalar_contradiction(ty.base(), text).map(at),
         (_, Value::Number(number)) => scalar_contradiction(ty.base(), &number.to_string()).map(at),
         _ => None,
