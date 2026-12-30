@@ -1,4 +1,4 @@
-// Writes the three lists of error codes `.try()` names (src/query-error.ts), each from its
+// Writes the four lists of error codes `.try()` names (src/query-error.ts), each from its
 // database's own source:
 // - src/error-codes-postgres.ts: every SQLSTATE Postgres raises as an error and its condition name,
 //   from `src/backend/utils/errcodes.txt` at the tag below;
@@ -9,7 +9,9 @@
 //   later one retired is kept, each number under the newest name it has, which `.try()`'s error
 //   types and `mysqlErrors` read;
 // - src/error-codes-sqlite.ts: every primary and extended result code of an error and its name, from
-//   the `sqlite3.h` of the amalgamation `engine/build.sh --prepare` fetches.
+//   the `sqlite3.h` of the amalgamation `engine/build.sh --prepare` fetches;
+// - src/error-codes-clickhouse.ts: every error number ClickHouse raises and its name, from
+//   `src/Common/ErrorCodes.cpp` at the tag below.
 // Run it as `nub scripts/error-codes.ts` after moving a tag, and commit what it writes.
 import { existsSync, readFileSync, writeFileSync } from "node:fs";
 import { join } from "node:path";
@@ -17,6 +19,7 @@ import { join } from "node:path";
 const POSTGRES_TAG = "REL_19_0";
 const MYSQL_TAG = "mysql-8.4.11";
 const MYSQL_OLDEST = [8, 0, 38];
+const CLICKHOUSE_TAG = "v26.10.6.18-stable";
 
 /** Every MySQL release from `MYSQL_OLDEST` on, oldest first, by its tag in mysql/mysql-server. */
 async function mysqlReleases(): Promise<string[]> {
@@ -98,7 +101,15 @@ for (const m of section.matchAll(/^#define (SQLITE_\w+)\s+(?:(\d+)|\((SQLITE_\w+
 const noError = (code: number) => [0, 100, 101].includes(code & 0xff);
 const sqliteCodes = [...sqlite].filter(([, code]) => !noError(code)).sort((a, b) => a[1] - b[1]);
 
-// A MySQL list as runs of consecutive numbers, which keeps the module small.
+// ErrorCodes.cpp: `M(<number>, <NAME>) \` under APPLY_FOR_BUILTIN_ERROR_CODES, where 0 is OK, no error.
+const clickhouse: [number, string][] = [];
+for (const line of (await fetchText(`https://raw.githubusercontent.com/ClickHouse/ClickHouse/${CLICKHOUSE_TAG}/src/Common/ErrorCodes.cpp`)).split("\n")) {
+  const m = /^\s*M\((\d+), ([A-Z][A-Z0-9_]*)\)/.exec(line);
+  if (m && m[1] !== "0") clickhouse.push([Number(m[1]), m[2]!]);
+}
+clickhouse.sort((a, b) => a[0] - b[0]);
+
+// A list as runs of consecutive numbers, which keeps the module small.
 function runsOf(list: [number, string][]): [number, string[]][] {
   const runs: [number, string[]][] = [];
   for (const [errno, name] of list) {
@@ -110,6 +121,7 @@ function runsOf(list: [number, string][]): [number, string[]][] {
 }
 const runs = runsOf(mysql);
 const runsEvery = runsOf(mysqlEvery);
+const clickhouseRuns = runsOf(clickhouse);
 const written = (runs: [number, string[]][]) => `[\n${runs.map(([first, names]) => `  [${first}, [${names.map((n) => `"${n}"`).join(", ")}]],`).join("\n")}\n] as const;\n`;
 
 const banner = (source: string) => `// Written by scripts/error-codes.ts from ${source}; run it again rather than editing this file.\n`;
@@ -134,4 +146,10 @@ writeFileSync(
     `\n/** Every primary and extended result code of an error, by name. */\n` +
     `export const SQLITE_CODES = {\n${sqliteCodes.map(([name, code]) => `  ${name}: ${code},`).join("\n")}\n} as const;\n`,
 );
-console.log(`postgres ${postgres.size} codes, mysql ${mysql.length} numbers in ${runs.length} runs (${mysqlEvery.length} across every supported version), sqlite ${sqliteCodes.length} codes`);
+writeFileSync(
+  join(root, "src/error-codes-clickhouse.ts"),
+  banner(`ClickHouse's src/Common/ErrorCodes.cpp at ${CLICKHOUSE_TAG}`) +
+    `\n/** Every error number ClickHouse raises and its name, as runs of consecutive numbers: \`[first, names]\`. */\n` +
+    `export const CLICKHOUSE_CODES = ${written(clickhouseRuns)}`,
+);
+console.log(`postgres ${postgres.size} codes, mysql ${mysql.length} numbers in ${runs.length} runs (${mysqlEvery.length} across every supported version), sqlite ${sqliteCodes.length} codes, clickhouse ${clickhouse.length} numbers in ${clickhouseRuns.length} runs`);
