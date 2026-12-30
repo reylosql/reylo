@@ -1,14 +1,14 @@
 # Reylo
 
-Compile-time SQL type inference for Rust and sqlx. Write one-shot queries inline with `reylo::query!`, or attach `#[reylo::sql]` to a module for named, reusable query types:
+Compile-time SQL type inference for Rust and sqlx. Write one-shot queries inline with `reylo::sqlx::query!`, or attach `#[reylo::sqlx::sql]` to a module for named, reusable query types:
 
 ```rust
 let id: i32 = 1;
-let user = reylo::query!("select name from users where id = $1", id)
+let user = reylo::sqlx::query!("select name from users where id = $1", id)
     .run(&pool)
     .await?;
 
-#[reylo::sql("select id, name, email from users where id = :id::int")]
+#[reylo::sqlx::sql("select id, name, email from users where id = :id::int")]
 pub mod get_user {}
 
 // user: Option<get_user::Row>
