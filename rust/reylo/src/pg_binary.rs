@@ -561,6 +561,12 @@ fn read_be_f64(bytes: &[u8], at: usize) -> Result<f64, BoxDynError> {
 /// The set bit of a cube's dimension count that says its two corners are one point, written once.
 const CUBE_IS_POINT: usize = 0x8000_0000;
 
+/// A path's or a polygon's points, after their count.
+fn write_points<P: PgWrite>(points: &[P], ty: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
+    out.extend_from_slice(&i32::try_from(points.len())?.to_be_bytes());
+    points.iter().try_for_each(|point| point.write_pg(ty, out))
+}
+
 fn write_floats(values: &[f64], out: &mut Vec<u8>) -> Result<(), BoxDynError> {
     values.iter().for_each(|v| out.extend_from_slice(&v.to_be_bytes()));
     Ok(())
@@ -760,11 +766,6 @@ macro_rules! pg_values {
                 fn write_pg(&self, ty: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
                     write_points(&self.points, ty, out)
                 }
-            }
-
-            fn write_points(points: &[PgPoint], ty: PgType, out: &mut Vec<u8>) -> Result<(), BoxDynError> {
-                out.extend_from_slice(&i32::try_from(points.len())?.to_be_bytes());
-                points.iter().try_for_each(|point| point.write_pg(ty, out))
             }
 
             impl PgWrite for PgCube {

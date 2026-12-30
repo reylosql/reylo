@@ -462,7 +462,7 @@ pub mod __private {
 
     /// [`rows`] of a statement that first asks something of the database.
     #[cfg(feature = "_sqlx")]
-    pub fn rows_after<'e, T: Send + 'e>(rows: impl std::future::Future<Output = sqlx::Result<BoxStream<'e, sqlx::Result<T>>>> + Send + 'e) -> BoxStream<'e, sqlx::Result<T>> {
+    pub fn rows_after<'e, T: Send + 'e>(rows: impl std::future::Future<Output = crate::sqlx::Result<BoxStream<'e, crate::sqlx::Result<T>>>> + Send + 'e) -> BoxStream<'e, crate::sqlx::Result<T>> {
         Box::pin(futures_util::TryFutureExt::try_flatten_stream(rows))
     }
 
