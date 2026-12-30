@@ -206,7 +206,8 @@ const functions = Object.entries(cases).flatMap(([k, c]) =>
       get read() { return `queries::${read}::${found(read, /pub enum (\w+)\s*\{[^}]*\b(?:UUID|String)\(/)}`; },
       variant: /^\w+/.exec(c.type)![0],
     };
-    const text = `toString(tuple(${p.column}))`;
+    // A text of any bytes, in hexadecimal.
+    const text = /String/.test(c.type) ? `hex(toString(tuple(${p.column})))` : `toString(tuple(${p.column}))`;
     const stored = statements.has(write)
       ? `match (queries::${write}::Query { id: id + ${1000 * nth}, v: ${p.takes(made)} }).run(db).await {
                 Ok(()) => same(one(db, &format!(${literal(`select ${text} from in_${k} where id = {id}`)})).await, one(db, &format!(${literal(`select ${text} from out_${k} where id = {id} + ${1000 * nth}`)})).await),

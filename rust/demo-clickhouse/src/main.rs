@@ -129,7 +129,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let gone = client.clone().with_setting("max_rows_to_read", "1").with_setting("read_overflow_mode", "throw");
     assert!(matches!(orders_of::Query { user: 1 }.run(&gone).await, Err(Error::ClickHouse(e)) if e.to_string().contains("TOO_MANY_ROWS")));
 
-    let admins = with_roles::Query { roles: vec![with_roles::Roles::Admin], like: "Ada%" }.run(&client).await?;
+    let admins = with_roles::Query { roles: vec![with_roles::Role::Admin], like: "Ada%" }.run(&client).await?;
     assert_eq!(admins.iter().map(|user| user.id).collect::<Vec<_>>(), [1]);
 
     let total: u64 = numbers::Query.stream(&client).map_ok(|row| row.number).try_fold(0, |sum, n| async move { Ok(sum + n) }).await?;

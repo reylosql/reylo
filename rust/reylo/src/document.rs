@@ -7,7 +7,6 @@
 //! here, and [`Document`] is the column read through it: the JSON is read once, and a value its Rust type
 //! can't hold is an error that says where it stands.
 
-use crate::BoxError as BoxDynError;
 use serde::de::{DeserializeSeed, Deserializer, Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -86,7 +85,7 @@ pub struct Document<DB, R: Read<DB>>(pub R::Value);
 
 impl<DB, R: Read<DB>> Document<DB, R> {
     #[cfg(any(feature = "_sqlx", feature = "tokio_postgres_0_7", feature = "tiberius_0_13"))]
-    pub(crate) fn parse(json: &str) -> Result<Self, BoxDynError> {
+    pub(crate) fn parse(json: &str) -> Result<Self, crate::BoxError> {
         let mut read = serde_json::Deserializer::from_str(json);
         let value = R::read(&mut read, &At(None)).and_then(|value| read.end().map(|()| value));
         value.map(Document).map_err(|e| unplaced(&e.to_string()).into())
