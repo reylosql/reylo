@@ -6,7 +6,7 @@ outer_max_unwrapped.sql: many () -> { doc: nvarchar(UTF-16, ill-formed)? }
 outer_method.sql: many () -> { doc: nvarchar(UTF-16, ill-formed)? }
 outer_table_name.sql: many () -> { doc: nvarchar(UTF-16, ill-formed)? }
 outer_unqualified.sql: many () -> { doc: nvarchar(UTF-16, ill-formed)? }
-own_count_and_max.sql: many () -> { id: int, doc: json { n?: int32, last?: date-time-local }? }
+own_count_and_max.sql: many () -> { id: int, doc: json { n?: int32, last?: string(date-time-local) }? }
 own_count_beside_outer_max.sql: many () -> { doc: json { n?: int32, m?: int32 }? }
 own_from_a_with_query.sql: many () -> { id: int, doc: json { total?: number(decimal) }? }
 own_in_a_batch.sql: many (skip: int) -> { id: int, doc: json { total?: number(decimal) }? }
