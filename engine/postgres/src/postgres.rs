@@ -1594,6 +1594,14 @@ impl<'a> Engine<'a> {
                 Param { nullable, comment, delimiter: registry.delimiter(o), compared: compared.remove(&(i as i32 + 1)), ..Param::new(name.clone(), strict_items(facts.apply(with_document(with_values(ty, values.as_deref(), registry.holds_strings(o)), document.as_ref())))) }
             })
             .collect();
+        // Postgres reads a row value by its fields' order, which the database a statement runs on may have
+        // otherwise than this one, so no language takes one: a member of `::row` is read by name.
+        for (param, row) in params.iter().filter_map(|p: &Param| Some((p, row_value(&p.ty)?))) {
+            let Some(at) = lexed.placeholders.iter().find(|p| p.name == param.name) else { continue };
+            let written = &sql[at.start..at.end];
+            let member = if param.name.starts_with(|c: char| c.is_ascii_digit()) { "value" } else { param.name.as_str() };
+            diagnostics.push(diag(format!("The parameter {written} is a row value of {row}, which Postgres reads by position. Take it in a ::row, which goes by its fields' names, with \"from :input::row({member} {row}) as input\", and write input.{member} in its place."), at.start, at.end - at.start, crate::structured::CODE));
+        }
 
         // Row count.
         let (cardinality, reason) = self.cardinality(&rewritten.sql, &lex::first_word(sql, lexed, Dialect::Postgres), parsed.as_ref(), &described, &trust, &catalog);
@@ -6493,6 +6501,24 @@ fn named_as(mut ty: Type, type_oid: u32, registry: &TypeRegistry) -> Type {
     ty
 }
 
+/// The row type a value of `ty` is of, or holds in an array or a range, as a cast names `ty`: a composite type's
+/// or a table's, and not a built-in geometric type, whose fields are always in one order.
+fn row_value(ty: &Type) -> Option<String> {
+    let label = ty.label.as_deref();
+    match &ty.kind {
+        TyKind::Struct(_) => label.filter(|label| !GEOMETRIC.contains(label)).map(String::from),
+        TyKind::Array(array) => {
+            let element = row_value(&array.element.ty)?;
+            // An array type's own name is its element's after a `_`; any other is a domain's.
+            Some(label.filter(|label| !label.rsplit('.').next().is_some_and(|name| name.trim_start_matches('"').starts_with('_'))).map_or_else(|| format!("{element}[]"), String::from))
+        }
+        TyKind::Range(range) | TyKind::Multirange(range) => row_value(&range.subtype).and(label.map(String::from)),
+        _ => None,
+    }
+}
+
+const GEOMETRIC: [&str; 7] = ["point", "line", "lseg", "box", "path", "polygon", "circle"];
+
 /// Whether a value of `ty` is told apart from another by its value alone, so that a key of it
 /// identifies a row. Not an array: Postgres's equality compares where its index starts
 /// (`'[0:1]={1,2}'` is not `'{1,2}'`), which is no part of its value, so two arrays the database
@@ -6500,7 +6526,7 @@ fn named_as(mut ty: Type, type_oid: u32, registry: &TypeRegistry) -> Type {
 fn identifies(ty: &Type) -> bool {
     match &ty.kind {
         TyKind::Json(_) | TyKind::Unknown | TyKind::Array(_) => false,
-        TyKind::Struct(_) => matches!(ty.label.as_deref(), Some("point" | "line" | "lseg" | "box" | "path" | "polygon" | "circle")),
+        TyKind::Struct(_) => ty.label.as_deref().is_some_and(|label| GEOMETRIC.contains(&label)),
         TyKind::Opaque => ty.label.as_deref() != Some("record"),
         _ => true,
     }

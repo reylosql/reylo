@@ -53,7 +53,7 @@ export const clientOf = (client: object): object => {
   return effect?.dialect === "postgres" ? effect.key : client;
 };
 
-/** A value of a row type, a range or a geometric type, as Postgres's literal of it. */
+/** A value of a range or a geometric type, as Postgres's literal of it. */
 export const literalWriter = (type: EngineType): Write => (v, name) => postgresLiteral(type, v, (why) => refuse(name, `is ${why}`));
 
 /** An array of whole arrays, of `element` (a domain over an array type), each one's own literal. */

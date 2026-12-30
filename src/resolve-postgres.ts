@@ -7,7 +7,6 @@ import { ARRAY_OIDS, builtin, SCALAR_OIDS } from "./postgres-live.ts";
 import { kindReader, literalWriter, liveColumns, liveRows, moneyCheck, vectorWriter, wholeArrayWriter, writeHstore, writeMoney } from "./postgres-rare.ts";
 import { arrayReader, arrayWriter, numericWriter, writeDate, writeFloat, writeInterval, writeJsonText, writeTimestamptz } from "./postgres-values.ts";
 import { resolved, wrapped } from "./resolve.ts";
-import { orderedWriter, rowOrder } from "./row-order.ts";
 import type { Read, Statement, Write } from "./statement.ts";
 import { allReaders, elementKind, geometric, holdsDecimal, isRareKind, isRowKind, wholeArrayKind, type Kind } from "./values.ts";
 import { writeBytes } from "./writers.ts";
@@ -62,12 +61,6 @@ function plainWriter({ type, kind = "text", delimiter }: Inputs[string]): Write 
   return arrayWriter(scalarWriter(inner, elementKind(kind)), delimiter, elementKind(kind));
 }
 
-/** Whether a value of `t` holds a row value, whose text names no field. */
-const holdsRow = (t: EngineType): boolean => (t.kind === "struct" ? geometric(t) === undefined && (t.label !== undefined || t.fields.some((f) => holdsRow(f.type))) : t.kind === "array" ? holdsRow(t.element.type) : (t.kind === "range" || t.kind === "multirange") && holdsRow(t.subtype));
-/** The writer `make` gives of `type`, its row values in the live order where it holds one. */
-const ordered = <W extends Write | undefined>(type: EngineType, make: (type: EngineType) => W): Write | W => (holdsRow(type) ? orderedWriter(type, (type) => make(type)!) : make(type));
-const writerOf = (input: Inputs[string]): Write | undefined => ordered(input.type, (type) => plainWriter({ ...input, type }));
-
 const holdsMoney = (t: EngineType): boolean => (t.kind === "opaque" ? bareName(t) === "money" : t.kind === "array" ? holdsMoney(t.element.type) : t.kind === "struct" && t.fields.some((f) => holdsMoney(f.type)));
 
 /** A built-in type of each kind whose values are converted. */
@@ -77,14 +70,13 @@ const OIDS = /* @__PURE__ */ (() => new Map([...Object.keys(SCALAR_OIDS).map(Num
 export function resolvePostgres(q: Module): Statement<"postgres"> {
   const { columns, inputs = {} } = q;
   const money = Object.keys(inputs).find((name) => holdsMoney(inputs[name]!.type));
-  const check = money === undefined ? undefined : moneyCheck(money);
-  const statement = resolved(q, { writerOf, ordered, json: writeJsonText, untyped: (v, _, bound) => ((bound.given ??= []).push(bound.values.length), v) });
+  const statement = resolved(q, { writerOf: plainWriter, json: writeJsonText, untyped: (v, _, bound) => ((bound.given ??= []).push(bound.values.length), v) });
   return {
     ...statement,
     // Without a client to ask (a Standard Query), a row value's fields are in the order they were built in.
     read: columns?.map((_, i) => wrapped(q, i, readerOf(q, i), readExactJson)),
     live: !columns ? liveColumns : columns.some(([, kind]) => isRowKind(elementKind(kind))) ? liveRows(columns, q.nestedArrays, columns.map((_, i) => (read) => wrapped(q, i, read, readExactJson)!)) : undefined,
-    before: Object.values(inputs).some(({ type }) => holdsRow(type)) ? rowOrder(check, statement.params) : check,
+    before: money === undefined ? undefined : moneyCheck(money),
     // A kind names no one type: any its values are read alike as stands for it.
     oids: columns?.map(([, kind]) => OIDS.get(kind)),
   };
