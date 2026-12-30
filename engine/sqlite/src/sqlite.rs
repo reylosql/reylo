@@ -9119,10 +9119,10 @@ mod tests {
             Kind::Union(_) if t.label.is_none() => Some("number"),
             Kind::Union(_) if affinity(name) == "integer" && sqlite_int8_declared(name) => Some("int8"),
             Kind::Union(_) if affinity(name) == "integer" => Some("integer"),
-            Kind::Union(u) if u.members.len() == 2 => Some("text"),
-            Kind::Union(u) if u.members.len() == 3 => Some("real"),
-            Kind::Union(_) if affinity(name) == "integer" && sqlite_int8_declared(name) => Some("int8"),
-            Kind::Union(_) => Some(affinity(name)),
+            // By the narrowest storage class it lists, since a document's leaf leaves out the blob.
+            Kind::Union(u) if u.members.iter().any(|m| matches!(m.kind, Kind::Integer(_))) => Some(affinity(name)),
+            Kind::Union(u) if u.members.iter().any(|m| matches!(m.kind, Kind::Float(_))) => Some("real"),
+            Kind::Union(_) => Some("text"),
             _ => None,
         }
     }
@@ -9483,11 +9483,10 @@ mod tests {
         // Each value as SQLite writes it there: an INTEGER as a number (which the run time refuses past
         // 2^53 - 1, where JSON.parse rounds it), a BIGINT column's as the BigInt it is outside a
         // document, a REAL, a TEXT, a NUMERIC as either, NULL as null,
-        // a truth value, 1 or 0, as the boolean it is outside one, and a BOOLEAN column as what it holds,
-        // which a client reads as one. A column of no type may hold anything.
+        // and a truth value, 1 or 0, as the boolean it is outside one, a BOOLEAN column's too. A column of no type may hold anything.
         assert_eq!(
             json_typed("select json_object('i', 1, 'id', id, 'big', github_id, 'r', score, 't', name, 'e', email, 'n', n, 'nul', null, 'cmp', id > 1, 'tru', true, 'flag', active, 'any', extra) as o from users"),
-            "o: { i: number; id: number; big: bigint | null; r: number | null; t: string; e: string | null; n: number | string | null; nul: null; cmp: boolean; tru: boolean; flag: number | string; any: unknown }"
+            "o: { i: number; id: number; big: bigint | null; r: number | null; t: string; e: string | null; n: number | string | null; nul: null; cmp: boolean; tru: boolean; flag: boolean; any: unknown }"
         );
         // A BLOB stays one inside a document, whether a column's, a literal's or a function's, which
         // core's table of JSON writers refuses: SQLite reads it as JSONB. Its hex() is text.
