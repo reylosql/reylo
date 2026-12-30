@@ -716,6 +716,7 @@ impl Types {
         let name = t.label.as_deref().map(bare).unwrap_or_default();
         let (crates, pg) = (self.crates(), self.pg_types());
         if let Some(plain) = self.on_tokio().then(|| tokio_plain(t, name)).flatten() {
+            self.serialize &= name != "cube";
             return Ok(plain);
         }
         let codec = |ty: TokenStream2, ctor: TokenStream2| Leaf::Codec { ty, ctor };

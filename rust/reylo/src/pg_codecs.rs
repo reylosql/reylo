@@ -68,6 +68,7 @@ macro_rules! on_sqlx {
 macro_rules! on_sqlx {
     ($($codec:tt)*) => {};
 }
+#[cfg_attr(not(feature = "_sqlx"), allow(unused_imports))]
 pub(crate) use on_sqlx;
 
 /// How sqlx knows a type: a built-in one by its id, an extension's by its name.
@@ -1233,6 +1234,7 @@ impl PgWrite for PgTsQuery {
 
 // --- PostGIS geometry & geography ----------------------------------------------------------------
 
+#[cfg(feature = "_sqlx")]
 fn decode_hex_ewkb(text: &str) -> Result<Vec<u8>, BoxDynError> {
     let hex = text.trim().strip_prefix("\\x").unwrap_or(text.trim());
     if hex.len() % 2 != 0 {

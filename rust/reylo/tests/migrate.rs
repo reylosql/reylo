@@ -366,6 +366,8 @@ mod on_tokio_postgres {
         client.batch_execute("vacuum pg_catalog.pg_am").await.unwrap();
         let held: i64 = client.query_one("select count(*) from pg_locks where locktype = 'advisory' and pid = pg_backend_pid()", &[]).await.unwrap().get(0);
         assert_eq!(held, 0);
+        let path: String = client.query_one("select current_setting('search_path')", &[]).await.unwrap().get(0);
+        assert_eq!(path, r#""$user", public"#);
     }
 
     #[tokio::test]

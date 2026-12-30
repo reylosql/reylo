@@ -388,10 +388,17 @@ fn pg_unlock() -> String {
     format!("select pg_advisory_unlock({PG_RUN_LOCK}) from pg_locks l where l.pid = pg_backend_pid() and {}", pg_run_lock("l"))
 }
 
-/// What puts a Postgres session back as [`release_on_host`] does, for a host with no turn left to wait on
-/// it: each sent alone, since a rollback in one message with the unlock would take it back.
-pub fn pg_release() -> [String; 2] {
-    ["rollback".to_string(), pg_unlock()]
+/// What puts a Postgres session back from a run cut off anywhere in it, for a host with no turn left to wait
+/// on any of it: out of a transaction, with the settings a read of the catalog pins as `back` sets them,
+/// which [`pg_settings`] read before the run, and without the lock. Each is sent alone, since a rollback in
+/// one message with the others would undo them.
+pub fn pg_release(back: &str) -> [String; 3] {
+    ["rollback".to_string(), back.to_string(), pg_unlock()]
+}
+
+/// A value for a query a host makes before a run: the statement [`pg_release`] sets its session back with.
+pub fn pg_settings() -> String {
+    crate::catalog::pinned_back()
 }
 
 /// Releases the lock [`lock`] took on a connection that stays open after the run.

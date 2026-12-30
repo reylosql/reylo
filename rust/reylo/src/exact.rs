@@ -11,6 +11,7 @@
 //! through it too, since SQLite stores any value there.
 
 /// A value of `T`, decoded exactly: what `T` cannot hold is an error when the row is read.
+#[cfg(feature = "_sqlx")]
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
 pub struct Exact<T>(pub T);
 

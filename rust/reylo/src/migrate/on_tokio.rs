@@ -52,11 +52,11 @@ impl Migrator {
     /// transaction.
     async fn on(&self, client: &mut Client, command: Command) -> Result<HostRun, Error> {
         let client = &*client;
-        let who = rows(client, "select current_user as name, current_database() as database").await.map_err(|e| Error::of(failed(e)))?;
+        let who = rows(client, &format!("select current_user as name, current_database() as database, {} as back", reylo_migrate::pg_settings())).await.map_err(|e| Error::of(failed(e)))?;
         let who = who.first().ok_or_else(|| Error::new("reylo::tokio_postgres::migrate!(): the server didn't say which database this is".into()))?;
         let options = self.0.options(format!("postgres://{}@/{}", who.text("name"), who.text("database")));
         let (asks, mut asked) = mpsc::channel::<Ask>(1);
-        let unfinished = Unfinished(Some(client));
+        let unfinished = Unfinished(Some((client, who.text("back").into())));
         let run = async {
             // Dropped once the run is done, which ends the loop below.
             let mut db = Db::Host(Box::new(Asks(asks)));
@@ -79,9 +79,9 @@ impl Migrator {
     }
 }
 
-/// A run that failed, or whose future was dropped, which may have left the client in a transaction and
-/// holding the lock: both are ended ahead of whatever the app sends next.
-struct Unfinished<'a>(Option<&'a Client>);
+/// A run that failed, or whose future was dropped, which may have left the client in a transaction, with
+/// settings of the run's, and holding the lock: each is ended ahead of whatever the app sends next.
+struct Unfinished<'a>(Option<(&'a Client, String)>);
 
 impl Unfinished<'_> {
     fn finished(mut self) {
@@ -91,8 +91,8 @@ impl Unfinished<'_> {
 
 impl Drop for Unfinished<'_> {
     fn drop(&mut self) {
-        let Some(client) = self.0 else { return };
-        for sql in reylo_migrate::pg_release() {
+        let Some((client, back)) = &self.0 else { return };
+        for sql in reylo_migrate::pg_release(back) {
             // The driver sends a statement whole the first time it is polled.
             let _ = client.batch_execute(&sql).now_or_never();
         }
