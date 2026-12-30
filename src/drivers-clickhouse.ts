@@ -662,8 +662,9 @@ function valueText(type: Named, v: unknown, name: string, path = ""): string {
     }
     case "DateTime":
     case "DateTime64": {
-      const a = t.args[0];
-      const digits = t.name === "DateTime64" && a !== undefined && "number" in a ? Number(a.number) : 0;
+      // `DateTime(3)` is `DateTime64(3)` by another name, and a `DateTime64` with no digits keeps 3.
+      const a = t.args[0], sized = a !== undefined && "number" in a, whole = t.name === "DateTime" && !sized;
+      const digits = sized ? Number(a.number) : whole ? 0 : 3;
       const m = typeof v === "string" ? INSTANT.exec(v.trim()) : null;
       if (!m) fail('which takes the instant as a string with its offset or Z ("2026-01-02T03:04:05.123Z")');
       const [, year, month, day, hour, minute, second = "0", fraction = "", , sign, offsetHours = "0", offsetMinutes = "0", offsetSeconds = "0"] = m!;
@@ -679,7 +680,7 @@ function valueText(type: Named, v: unknown, name: string, path = ""): string {
       const ticks = (BigInt(local.getTime() / 1000) - BigInt(offset)) * second64 + BigInt(fraction.slice(0, digits).padEnd(digits, "0") || "0");
       // Its seconds since 1970, which no zone changes, in five digits or more: ClickHouse reads a
       // shorter number as a year, and refuses it.
-      if (t.name === "DateTime") {
+      if (whole) {
         if (ticks < 0n || ticks > 4294967295n) fail("which holds 1970-01-01T00:00:00Z to 2106-02-07T06:28:15Z");
         return ticks.toString().padStart(5, "0");
       }

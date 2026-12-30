@@ -148,6 +148,9 @@ const PARAMS: [type: string, name: string, value: unknown, back?: unknown][] = [
   // A clock's digits past the type's own are dropped, never rounded up.
   ["DateTime64(3, 'UTC')", "at_fine", "2026-01-01T00:00:00.123999999Z", "2026-01-01T00:00:00.123Z"],
   ["DateTime('UTC')", "at_whole", "2026-01-01T00:00:00.999Z", "2026-01-01T00:00:00Z"],
+  // `DateTime(3)` is `DateTime64(3)` by another name, and a `DateTime64` with no digits keeps 3.
+  ["DateTime(3, 'UTC')", "at_sized", "2026-01-01T00:00:00.123999999Z", "2026-01-01T00:00:00.123Z"],
+  ["DateTime64", "at_bare", "2026-01-01T00:00:00.123999999Z", "2026-01-01T00:00:00.123Z"],
   // ClickHouse reads a number of under five digits as a year, so the first hours of 1970 go with zeros before them.
   ["DateTime('UTC')", "epoch", "1970-01-01T00:00:00Z"],
   ["DateTime('UTC')", "epoch_9s", "1970-01-01T00:00:09Z"],

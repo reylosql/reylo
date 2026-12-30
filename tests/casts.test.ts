@@ -123,6 +123,11 @@ test("MySQL: a cast is MySQL's own, LIMIT and a text cast take the bare placehol
     assert.deepEqual(plain(await on(db).run(before.query, { t: "2026-10-02 00:00:00" })), [{ id: 1n }]);
     await assert.rejects(async () => on(db).run(before.query, { t: "2026-02-30 00:00:00" }), /Parameter "t" is datetime, as text like "2026-10-12 19:06:48\.282"/);
     await assert.rejects(async () => on(db).run(before.query, { t: new Date() }), /takes its text .*not a Date/);
+    // A time finer than the cast keeps is cut to it, where MySQL's CAST would round it to the next day.
+    const [[rounded]] = await db.query("select cast(cast('2026-10-20 23:59:59.9996' as datetime(3)) as char) as at");
+    assert.deepEqual({ ...rounded }, { at: "2026-10-21 00:00:00.000" });
+    const fine = await built(root, url.href, "fine", "select :at::datetime(3) as at, :micro::datetime as micro, :t::time as t");
+    assert.deepEqual({ ...(await on(db).run(fine.query, { at: "2026-10-20 23:59:59.9996", micro: "2026-10-20T23:59:59.9999996", t: "23:59:59.9" })) }, { at: "2026-10-20 23:59:59.999", micro: "2026-10-20 23:59:59.999999", t: "23:59:59" });
     const doc = await built(root, url.href, "doc", "select json_extract(:doc::json, '$.a') as a, :id::bigint unsigned as id");
     assert.equal(doc.text, "select json_extract(CAST(? AS JSON), '$.a') as a, CAST(? AS UNSIGNED) as id");
     assert.deepEqual({ ...(await on(db).run(doc.query, { doc: { a: [1, 2] }, id: 7 })) }, { a: [1, 2], id: 7n });
