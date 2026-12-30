@@ -45,8 +45,8 @@ export function reyloTwoslash(): DocsTwoslashOptions {
   const repo = path.resolve(process.cwd(), '..');
   const adapters = readdirSync(path.join(repo, 'src/adapters')).map((file) => `src/adapters/${file}`);
   return {
-    // Each driver's entry point too, and `reylo/effect` and `reylo/clauses`, which the examples import.
-    packages: [{ name: 'reylo', root: repo, entries: ['src/index.ts', 'src/clauses.ts', 'src/effect.ts', ...adapters] }],
+    // Reylo's own clients and each driver's entry point too, and `reylo/effect` and `reylo/clauses`, which the examples import.
+    packages: [{ name: 'reylo', root: repo, entries: ['src/index.ts', 'src/clauses.ts', 'src/effect.ts', 'src/postgres.ts', 'src/mysql.ts', 'src/sqlite.ts', ...adapters] }],
     compilerOptions: {
       // `process.env` and node:sqlite in the examples; @types/node is a dev dependency of the
       // site. A block that uses Bun or Cloudflare D1 references their types itself

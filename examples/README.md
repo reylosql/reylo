@@ -4,16 +4,16 @@ One complete, working project for each setup the [docs](https://reylo.dev/#setup
 
 | Example | Setup | Database and driver | What runs |
 | --- | --- | --- | --- |
-| [node](./node) | `node --import reylo/register` ([Node](https://reylo.dev/#setup-node)) | Postgres, postgres.js | a script, and tests with Node's test runner |
+| [node](./node) | `node --import reylo/register` ([Node](https://reylo.dev/#setup-node)) | Postgres, Reylo's client | a script, and tests with Node's test runner |
 | [nestjs](./nestjs) | `tsc --runExternalCode` and `node --import reylo/register` | Postgres, pg | a NestJS HTTP API (`GET /users/:id`, `GET /posts`, `POST /posts`) |
-| [nub](./nub) | the preload in `nub.jsonc` ([nub](https://reylo.dev/#setup-nub)) | SQLite, `node:sqlite` | a script, and tests with `nub --test` |
-| [bun](./bun) | the preload in `bunfig.toml`, and `Bun.build` with `reylo/bun` ([Bun](https://reylo.dev/#setup-bun)) | SQLite, `bun:sqlite` | a script, `bun test`, and a bundle |
+| [nub](./nub) | the preload in `nub.jsonc` ([nub](https://reylo.dev/#setup-nub)) | SQLite, Reylo's client | a script, and tests with `nub --test` |
+| [bun](./bun) | the preload in `bunfig.toml`, and `Bun.build` with `reylo/bun` ([Bun](https://reylo.dev/#setup-bun)) | SQLite, Reylo's client | a script, `bun test`, and a bundle |
 | [vite](./vite) | `reylo/vite` in a React Router app ([Vite](https://reylo.dev/#setup-vite)) | Postgres, pg | the dev server, the production server, and Vitest |
-| [nextjs](./nextjs) | `withReylo` from `reylo/next`: the loader under Turbopack and webpack, and the type check inside `next build` ([Next.js](https://reylo.dev/#setup-nextjs)) | Postgres, postgres.js | an App Router app: `next dev`, and `next build` and `next start` with each bundler |
-| [esbuild](./esbuild) | `reylo/esbuild`: a standalone ES module ([esbuild](https://reylo.dev/#setup-esbuild)) | Postgres, postgres.js | an HTTP server, bundled into one file that runs with plain `node` |
-| [rolldown](./rolldown) | `reylo/rolldown`: a standalone ES module ([Rolldown](https://reylo.dev/docs/typescript#setup-vite)) | Postgres, postgres.js | an HTTP server, bundled into one file that runs with plain `node` |
-| [rollup](./rollup) | `reylo/rollup`, with Sucrase for the TypeScript ([Rollup](https://reylo.dev/docs/typescript#setup-vite)) | Postgres, postgres.js | an HTTP server, bundled into one file that runs with plain `node` |
-| [webpack](./webpack) | `reylo/webpack` ([webpack](https://reylo.dev/#setup-webpack)) | MySQL, mysql2 | an HTTP server, bundled into one ES module |
+| [nextjs](./nextjs) | `withReylo` from `reylo/next`: the loader under Turbopack and webpack, and the type check inside `next build` ([Next.js](https://reylo.dev/#setup-nextjs)) | Postgres, Reylo's client | an App Router app: `next dev`, and `next build` and `next start` with each bundler |
+| [esbuild](./esbuild) | `reylo/esbuild`: a standalone ES module ([esbuild](https://reylo.dev/#setup-esbuild)) | Postgres, Reylo's client | an HTTP server, bundled into one file that runs with plain `node` |
+| [rolldown](./rolldown) | `reylo/rolldown`: a standalone ES module ([Rolldown](https://reylo.dev/docs/typescript#setup-vite)) | Postgres, Reylo's client | an HTTP server, bundled into one file that runs with plain `node` |
+| [rollup](./rollup) | `reylo/rollup`, with Sucrase for the TypeScript ([Rollup](https://reylo.dev/docs/typescript#setup-vite)) | Postgres, Reylo's client | an HTTP server, bundled into one file that runs with plain `node` |
+| [webpack](./webpack) | `reylo/webpack` ([webpack](https://reylo.dev/#setup-webpack)) | MySQL, Reylo's client | an HTTP server, bundled into one ES module |
 | [rspack](./rspack) | `reylo/webpack` ([Rspack](https://reylo.dev/#setup-rspack)) | Postgres, pg | an HTTP server, bundled into one ES module |
 | [jest](./jest) | `reylo/jest` ([Jest](https://reylo.dev/#setup-jest)) | SQLite, better-sqlite3 | Jest, in an ES module run and a CommonJS run |
 | [cloudflare-workers](./cloudflare-workers) | `reylo/vite` beside the Cloudflare Vite plugin | SQLite, Cloudflare D1 (the local database wrangler keeps) and a Durable Object's own database | a Worker in workerd: `vite dev`, the build and `vite preview`, Vitest inside workerd, and `wrangler deploy --dry-run`, all without a Cloudflare account |

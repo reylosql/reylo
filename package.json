@@ -21,6 +21,9 @@
   "exports": {
     ".": "./src/index.ts",
     "./clauses": "./src/clauses.ts",
+    "./postgres": "./src/postgres.ts",
+    "./mysql": "./src/mysql.ts",
+    "./sqlite": "./src/sqlite.ts",
     "./adapters/better-sqlite3": "./src/adapters/better-sqlite3.ts",
     "./adapters/bun-sql": "./src/adapters/bun-sql.ts",
     "./adapters/bun-sqlite": "./src/adapters/bun-sqlite.ts",
@@ -96,6 +99,10 @@
     "typecheck": "tsc --noEmit --runExternalCode && tsc -p tests/plugin-types",
     "test": "node --test 'tests/**/*.test.ts'",
     "typedefs": "node spec/generate.ts"
+  },
+  "dependencies": {
+    "mysql2": ">=3.27.0",
+    "postgres": ">=4.2.0"
   },
   "devDependencies": {
     "@bytecodealliance/jco": "1.39.0",

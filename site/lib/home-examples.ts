@@ -45,7 +45,7 @@ export type HomeData = {
   edit: { before: Line; after: Line; rest: Line[]; type: Line[]; added: number; rsType: Line[]; rsAdded: number };
   /** The editor section's misspelled statement (content/sections/01-setup.mdx), and the error the content mapper gives it (lib/sql-errors.json). */
   error: { file: string; sql: Line[]; line: number; start: number; end: number; message: string; source: string };
-  /** One main.ts per driver, from the Usage section's driver tabs (content/sections/02-usage.mdx). */
+  /** One main.ts per driver, from the Adapters page's driver tabs (content/sections/02a-adapters.mdx). */
   drivers: { name: string; dialect: Dialect; ts: Line[] }[];
 };
 
@@ -53,7 +53,7 @@ const VIRTUAL = 'virtual:home-examples';
 const SECTION = 'content/sections/03-inference.mdx';
 const INTRO = 'content/docs/index.mdx';
 const SETUP = 'content/sections/01-setup.mdx';
-const USAGE = 'content/sections/02-usage.mdx';
+const ADAPTERS = 'content/sections/02a-adapters.mdx';
 /** The drivers the homepage shows, by tab and dialect, in the order of the docs' feature card that names them. */
 const DRIVERS: [name: string, dialect: Dialect][] = [
   ['pg', 'postgres'],
@@ -296,10 +296,10 @@ export async function buildHomeData(site = process.cwd(), modules: Modules = rea
   const error = { file: 'get_user.sql', sql: lines(errorBlock.node.value, 'sql'), line: captured.start.line - 1, start: captured.start.column, end: captured.end.column, message: captured.message, source: captured.source };
 
   // Each driver's main.ts, without Twoslash's lines.
-  const usage = collect(parsePage(path.join(site, USAGE)));
+  const usage = collect(parsePage(path.join(site, ADAPTERS)));
   const drivers = DRIVERS.map(([name, dialect]) => {
     const block = usage.find((b) => b.name === name && b.dialect === dialect);
-    if (!block) throw new Error(`lib/home-examples.ts: no ${name} tab for ${dialect} in ${USAGE}.`);
+    if (!block) throw new Error(`lib/home-examples.ts: no ${name} tab for ${dialect} in ${ADAPTERS}.`);
     const code = block.node.value.split('\n').filter((l) => !/^\/\/ (@|---cut---)|^\/\/\/ <reference/.test(l)).join('\n');
     return { name, dialect, ts: lines(code, 'ts') };
   });
@@ -333,7 +333,7 @@ export function homeExamples(): Plugin {
     async load(id) {
       if (id !== `\0${VIRTUAL}`) return;
       const site = process.cwd();
-      for (const file of [SECTION, INTRO, SETUP, USAGE, 'lib/sql-modules.json', 'lib/sql-errors.json', 'lib/inference-captures.json']) this.addWatchFile(path.join(site, file));
+      for (const file of [SECTION, INTRO, SETUP, ADAPTERS, 'lib/sql-modules.json', 'lib/sql-errors.json', 'lib/inference-captures.json']) this.addWatchFile(path.join(site, file));
       return `export default ${JSON.stringify(await buildHomeData(site))};`;
     },
   };

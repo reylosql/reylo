@@ -1,6 +1,6 @@
 # Reylo example: nub
 
-A [nub](https://github.com/nubjs/nub) project that imports `.sql` files as typed queries and runs them on SQLite through `node:sqlite`, with Reylo's preload loaded from `nub.jsonc`. It is the setup of [nub](https://reylo.dev/#setup-nub) in the docs.
+A [nub](https://github.com/nubjs/nub) project that imports `.sql` files as typed queries and runs them on SQLite with Reylo's client, with Reylo's preload loaded from `nub.jsonc`. It is the setup of [nub](https://reylo.dev/#setup-nub) in the docs.
 
 ## Run it
 
@@ -29,12 +29,12 @@ Each run of `start` adds a post; `nub run setup` starts over. The tests roll the
 
 ## How Reylo is wired in
 
-- In `package.json`, `reylo` is a dependency, because the preload runs in the app; `typescript` 7.1 is a dev dependency, used by the type check, and `reylo` brings the engine that analyzes each statement for the machine. SQLite needs no driver package: `node:sqlite` is built into Node.
+- In `package.json`, `reylo` is a dependency, because the preload runs in the app; `typescript` 7.1 is a dev dependency, used by the type check, and `reylo` brings the engine that analyzes each statement for the machine. The client, `reylo/sqlite`, runs on `node:sqlite`, which is built into Node.
 - The `nub.jsonc` file sets `"preload": ["reylo/register"]`, which nub loads before the app, so `nub src/main.ts` and `nub --test` import `.sql` files with no flag.
 - In the `package.json` scripts, `typecheck` is `tsc --noEmit --runExternalCode`, the flag that lets `tsc` run the content mapper. The `start` script is `nub src/main.ts` and `test` is `nub --test`, Node's test runner under nub, which finds `src/queries.test.ts` and runs it with the preload.
 - In `tsconfig.json`, `contentMappers` names `reylo`, whose package lists the extensions it takes: `.sql`, which types each import from the database, and the project file, `.reylo.yaml` or `.reylo.yml`. The `include` option is `src` and `setup.ts`, so `setup.sql`, a schema rather than one query, stays out of the type check.
 - The `.env` file sets `DATABASE_URL=sqlite:./app.db`, the SQLite file Reylo analyzes each statement against, its path starting at `package.json`. Reylo reads it for the type check, the editor and the preload, and nub loads `.env` on its own. The script `src/main.ts` opens the same file, `app.db`.
-- The `queries/*.sql` files hold one statement per file, with `:name` parameters, imported from `src/` with a relative path. The query `get_user.sql` resolves to a row or `null`, `list_posts.sql` to an array, and `create_post.sql`, an insert with `returning`, to the row it wrote. `node:sqlite` answers at once, so `.run()` returns each result itself rather than a promise.
+- The `queries/*.sql` files hold one statement per file, with `:name` parameters, imported from `src/` with a relative path. The query `get_user.sql` resolves to a row or `null`, `list_posts.sql` to an array, and `create_post.sql`, an insert with `returning`, to the row it wrote. The client answers at once, so `.run()` returns each result itself rather than a promise.
 - In `.vscode/settings.json` and `.vscode/extensions.json`, the TypeScript 7 extension is pointed at this project's TypeScript, so the editor shows the queries' types and errors ([Editors](https://reylo.dev/#editors)). In Zed, `.zed/settings.json` does the same.
 
 ## In your own project

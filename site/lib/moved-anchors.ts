@@ -106,8 +106,8 @@ const MOVED: Record<string, string> = {
   "lists": "/docs?example=filtering-by-a-list#inference",
   "many-rows": "/docs?example=unique-keys#inference",
   "mysql": "/docs/mysql",
-  "mysql-drivers": "/docs/typescript/api#mysql-drivers",
-  "mysql-transactions": "/docs/typescript/api#mysql-drivers",
+  "mysql-drivers": "/docs/typescript/adapters#mysql-drivers",
+  "mysql-transactions": "/docs/typescript/adapters#mysql-drivers",
   "named-parameters": "/docs/typescript/inference#named-parameters",
   "naming": "/docs/typescript/inference#named-parameters",
   "nest-related-rows": "/docs?example=nested-fetching#inference",
@@ -136,8 +136,8 @@ const MOVED: Record<string, string> = {
   "plugins": "/docs/typescript#plugins",
   "positional-parameters": "/docs/typescript/inference#named-parameters",
   "postgres": "/docs/postgres",
-  "postgres-drivers": "/docs/typescript/api#postgres-drivers",
-  "postgres-transactions": "/docs/typescript/api#postgres-drivers",
+  "postgres-drivers": "/docs/typescript/adapters#postgres-drivers",
+  "postgres-transactions": "/docs/typescript/adapters#postgres-drivers",
   "primitives": "/docs/typescript/primitives",
   "prove-a-column-is-not-null": "/docs?example=left-joins#inference",
   "raw": "/docs/typescript/api#sql",
@@ -180,13 +180,13 @@ const MOVED: Record<string, string> = {
   "sql-and-params": "/docs/typescript/api#sql",
   "sqlcommenter": "/docs/configuration#sqlcommenter",
   "sqlite": "/docs/sqlite",
-  "sqlite-drivers": "/docs/typescript/api#sqlite-drivers",
-  "sqlite-transactions": "/docs/typescript/api#sqlite-drivers",
+  "sqlite-drivers": "/docs/typescript/adapters#sqlite-drivers",
+  "sqlite-transactions": "/docs/typescript/adapters#sqlite-drivers",
   "strict": "/docs/configuration#allow_untyped_params",
   "strict_params": "/docs/configuration#allow_untyped_params",
   "structured-parameters": "/docs/typescript/inference#structured-parameters",
   "subqueries": "/docs?example=subqueries#inference",
-  "supported-drivers": "/docs/typescript/api#drivers",
+  "supported-drivers": "/docs/typescript/adapters",
   "the-module": "/docs/typescript/api",
   "the-next-page": "/docs/typescript/dynamic-queries",
   "tracing": "/docs/typescript/observability",
@@ -212,7 +212,7 @@ const MOVED: Record<string, string> = {
   "what-run-resolves-to": "/docs/typescript/api#run",
   "when-the-schema-changes": "/docs/typescript",
   "window-functions": "/docs?example=window-functions#inference",
-  "with": "/docs/typescript/api#drivers",
+  "with": "/docs/typescript/adapters",
   "write-queries": "/docs/typescript/api",
 };
 
@@ -302,18 +302,18 @@ const TYPESCRIPT_MOVED: Record<string, string> = {
   "sql": "/docs/typescript/api#sql",
   "raw": "/docs/typescript/api#sql",
   "run": "/docs/typescript/api#run",
-  "postgres-drivers": "/docs/typescript/api#postgres-drivers",
-  "mysql-drivers": "/docs/typescript/api#mysql-drivers",
-  "sqlite-drivers": "/docs/typescript/api#sqlite-drivers",
-  "clickhouse-drivers": "/docs/typescript/api#clickhouse-drivers",
-  "sqlserver-drivers": "/docs/typescript/api#sqlserver-drivers",
+  "postgres-drivers": "/docs/typescript/adapters#postgres-drivers",
+  "mysql-drivers": "/docs/typescript/adapters#mysql-drivers",
+  "sqlite-drivers": "/docs/typescript/adapters#sqlite-drivers",
+  "clickhouse-drivers": "/docs/typescript/adapters#clickhouse-drivers",
+  "sqlserver-drivers": "/docs/typescript/adapters#sqlserver-drivers",
   "transactions": "/docs/typescript/api#transactions",
   "cancellation": "/docs/typescript/api#cancellation",
   "stream": "/docs/typescript/api#stream",
   "runsync": "/docs/typescript/api#run",
   "try": "/docs/typescript/api#try",
   "readonly": "/docs/typescript/api#readonly",
-  "bindclient": "/docs/typescript/api#drivers",
+  "bindclient": "/docs/typescript/adapters",
   "bindparams": "/docs/typescript/api#bindparams",
   "batch": "/docs/typescript/api#batch",
   "watch": "/docs/typescript/api#watch",
@@ -345,6 +345,19 @@ const TYPESCRIPT_MOVED: Record<string, string> = {
 
 /** On /docs/typescript: a link to a section that moved goes to its subpage; Setup anchors stay. */
 export const typescriptMovedAnchorsScript = subpageMovedScript(TYPESCRIPT_MOVED);
+
+/** Where a link to a driver on /docs/typescript/api goes, now that the adapters have a page of their own. A frozen list, as `MOVED` is. */
+const API_MOVED: Record<string, string> = {
+  "drivers": "/docs/typescript/adapters",
+  "postgres-drivers": "/docs/typescript/adapters#postgres-drivers",
+  "mysql-drivers": "/docs/typescript/adapters#mysql-drivers",
+  "sqlite-drivers": "/docs/typescript/adapters#sqlite-drivers",
+  "clickhouse-drivers": "/docs/typescript/adapters#clickhouse-drivers",
+  "sqlserver-drivers": "/docs/typescript/adapters#sqlserver-drivers",
+};
+
+/** On /docs/typescript/api: a link to a driver goes to the Adapters page; any other stays. */
+export const apiMovedAnchorsScript = subpageMovedScript(API_MOVED);
 
 /** Where a link to TypeScript's part of /docs/codegen goes, now that it is a page of its own. A frozen list, as `MOVED` is. */
 const CODEGEN_MOVED: Record<string, string> = {
