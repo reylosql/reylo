@@ -13,7 +13,7 @@
 //! - `Row`, one row, each field typed from the column's type descriptor (`spec/`): a nullable
 //!   column `Option<T>`, an array whose elements may be NULL `Vec<Option<T>>`, a
 //!   `json_build_object` a struct of its fields; none for a write that returns no rows;
-//! - `SQL`, the statement as it is sent;
+//! - `SQL`, the statement, without the comment it is sent with;
 //! - an enum per database enum the statement reads or binds, and a struct per JSON object it
 //!   builds.
 //!

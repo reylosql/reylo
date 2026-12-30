@@ -8,7 +8,7 @@
 //! time of day at midnight, so `24:00:00` arrives as `00:00:00`. The macros decode such a column
 //! through `Exact`, which reads the value itself and refuses what the Rust type cannot hold, so a
 //! read is exact or an error naming the column. A SQLite column declared a date or a time is read
-//! through it too, since SQLite stores any value there.
+//! through it too, since SQLite stores any value there, and so is a MySQL or SQLite BOOLEAN, which can hold 5.
 
 /// A value of `T`, decoded exactly: what `T` cannot hold is an error when the row is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -427,6 +427,27 @@ pub(crate) mod mysql {
     decimal!("rust_decimal", rust_decimal::Decimal);
     decimal!("bigdecimal", bigdecimal::BigDecimal);
 
+    /// A TINYINT(1), MySQL's BOOLEAN, which can hold any number of a byte: sqlx reads each but 0 as `true`.
+    impl Type<MySql> for Exact<bool> {
+        fn type_info() -> MySqlTypeInfo {
+            <bool as Type<MySql>>::type_info()
+        }
+
+        fn compatible(ty: &MySqlTypeInfo) -> bool {
+            <bool as Type<MySql>>::compatible(ty)
+        }
+    }
+
+    impl<'r> Decode<'r, MySql> for Exact<bool> {
+        fn decode(value: MySqlValueRef<'r>) -> Result<Self, BoxDynError> {
+            match <i64 as Decode<'r, MySql>>::decode(value)? {
+                0 => Ok(Exact(false)),
+                1 => Ok(Exact(true)),
+                other => Err(format!("the column holds {other}, which is neither 0 nor 1: read it as a number (`x + 0`) to keep it").into()),
+            }
+        }
+    }
+
     impl<'r> Decode<'r, MySql> for Exact<String> {
         fn decode(value: MySqlValueRef<'r>) -> Result<Self, BoxDynError> {
             let bytes = <&[u8] as Decode<'r, MySql>>::decode(value)?;
@@ -452,11 +473,11 @@ mod mysql_tests {
     }
 }
 
-/// A SQLite column declared a date or a time. SQLite stores a value of any kind there, so what is read
-/// is text in a form SQLite's own date functions read: `2026-10-20`, a space or a `T`, `12:00`, `:00`,
+/// A SQLite column declared a date, a time or a BOOLEAN. SQLite stores a value of any kind there, so what is read
+/// of a date is text in a form SQLite's own date functions read: `2026-10-20`, a space or a `T`, `12:00`, `:00`,
 /// a fraction, and `Z` or an offset. Anything else is an error, where sqlx's decoders read a number as
 /// seconds, and each crate's parser takes forms the others refuse (chrono, `24-10-20` as the year 24).
-#[cfg(all(feature = "sqlite", any(feature = "chrono", feature = "_time", feature = "uuid")))]
+#[cfg(feature = "sqlite")]
 #[cfg_attr(not(any(feature = "chrono", feature = "_time")), allow(dead_code, unused_macros))]
 mod sqlite {
     use super::Exact;
@@ -492,6 +513,23 @@ mod sqlite {
         }
         let text = <&str as Decode<Sqlite>>::decode(value)?;
         parse(text).ok_or_else(|| format!("the column holds {text:?}, which is no {what}: read it as text (`cast(x as text)`) to keep it").into())
+    }
+
+    /// A column declared BOOLEAN: 0 or 1. sqlx reads any other number as the integer SQLite makes of it, and refuses text and bytes itself.
+    impl<'r> Decode<'r, Sqlite> for Exact<bool> {
+        fn decode(value: SqliteValueRef<'r>) -> Result<Self, BoxDynError> {
+            let neither = |number: &dyn std::fmt::Display, kind| format!("the column holds {number}, which is neither 0 nor 1: read it as a number (`cast(x as {kind})`) to keep it").into();
+            // Each as it is stored: an integer past 2^53 is no f64, and a real past 2^63 no integer.
+            if value.type_info().name() == "REAL" {
+                let number = <f64 as Decode<Sqlite>>::decode(value)?;
+                return if number == 0.0 || number == 1.0 { Ok(Exact(number == 1.0)) } else { Err(neither(&number, "real")) };
+            }
+            match <i64 as Decode<Sqlite>>::decode(value)? {
+                0 => Ok(Exact(false)),
+                1 => Ok(Exact(true)),
+                number => Err(neither(&number, "integer")),
+            }
+        }
     }
 
     /// A SQLite column declared `UUID`: its 16 bytes, as sqlx writes a `Uuid`, or its text.

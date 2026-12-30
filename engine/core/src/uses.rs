@@ -297,12 +297,25 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
             differ.push(diag(format!("The parameter {written} is {} here, and the statement binds it as {}: {}.", declared::ty(dialect, &narrowest.ty), declared::ty(dialect, &bound), fix(written, &narrowest.ty, &bound, dialect)), p.start, p.end - p.start, CODE));
             continue;
         };
-        // A typed JSON parameter's schema and whether it may be left out are the caller's to meet,
-        // whatever type each schema reads as: every use must give the same.
-        if let Some((k, _)) = typed.iter().find(|(_, p)| p.schema != narrowest.schema || p.optional != narrowest.optional) {
+        // A writer checks one schema per parameter or member. Different checks can give
+        // the same type, so compare the schemas too. Rows of the same type have the
+        // same fields in the same order.
+        if let Some((k, _)) = typed.iter().find(|(_, p)| {
+            p.schema != narrowest.schema || p.optional != narrowest.optional || p.members.iter().zip(&narrowest.members).any(|(a, b)| a.schema != b.schema)
+        }) {
             let p = &lexed.placeholders[*k];
             let written = &sql[p.start..p.end];
             differ.push(diag(format!("The parameter {written} is checked against another JSON Schema here than at another use: write one schema at each use, or select it once in a with and read it from there."), p.start, p.end - p.start, CODE));
+            continue;
+        }
+        // The same holds for limits written on a member, such as varbinary(16).
+        if let Some((k, a, b)) = typed.iter().find_map(|(k, p)| {
+            let (a, b) = narrowest.members.iter().zip(&p.members).find(|(a, b)| !crate::structured::same_modifiers(&a.written, &b.written, dialect))?;
+            Some((*k, &a.written, &b.written))
+        }) {
+            let p = &lexed.placeholders[k];
+            let written = &sql[p.start..p.end];
+            differ.push(diag(format!("The parameter {written} has a member declared {b} here and {a} at another use: give it the same limits at each use."), p.start, p.end - p.start, CODE));
             continue;
         }
         // A cast the run time checks the value against is one per parameter: two uses cast to
@@ -335,6 +348,13 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
         for (_, p) in &typed {
             taken.comment = taken.comment.or_else(|| p.comment.clone());
             taken.cast = taken.cast.or_else(|| p.cast.clone());
+            // MySQL's BINARY and BINARY(1) agree, but only the latter gives the
+            // writer a length to check. Keep an explicit limit in either order.
+            for (member, other) in taken.members.iter_mut().zip(&p.members) {
+                if !member.written.contains('(') && other.written.contains('(') {
+                    member.written.clone_from(&other.written);
+                }
+            }
         }
         *param = Param { name: param.name.clone(), ..taken };
     }

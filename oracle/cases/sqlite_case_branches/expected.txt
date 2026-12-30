@@ -9,6 +9,11 @@ exhausted_nested.sql: many () -> { id: INTEGER, nested: json { event: { body: TE
 exhausted_outer.sql: many () -> { n: int64(1 | 2)? }
 full_join.sql: many () -> { pair: json { invoice: INTEGER?, order: INTEGER, total: INTEGER } | { invoice: INTEGER?, order: INTEGER? } }
 grouped.sql: many () -> { status: TEXT(UTF-8, ill-formed, 'open' | 'paid' | 'void'), at: json { n: int64, all: TEXT(UTF-8, ill-formed)?[] } | { at: string(UTF-8, ill-formed)?, status: TEXT(UTF-8, ill-formed, 'paid') } | { status: TEXT(UTF-8, ill-formed, 'open' | 'void') } }
+guard.sql: many () -> { note: TEXT(UTF-8, ill-formed), doc: json { note: string }, ok: int64(1) }
+guard_else.sql: many () -> { note: TEXT(UTF-8, ill-formed)? }
+guard_later.sql: many () -> { note: TEXT(UTF-8, ill-formed)? }
+guard_rows.sql: many (r: ({ id: int64, note?: string(UTF-8, ill-formed)? })[]) -> { id: int64, note: string(UTF-8, ill-formed)?, doc: json { id: sqlite-integer, note: string? } }
+guard_simple.sql: many () -> { note: TEXT(UTF-8, ill-formed)? }
 in_an_aggregate.sql: many () -> { total: INTEGER, invoices: json ({ id: INTEGER, due_on: TEXT(UTF-8, ill-formed) }?)[], paid: int64? }
 kinds_left.sql: many () -> { event: json { kind: TEXT(UTF-8, ill-formed, 'comment') } | { kind: TEXT(UTF-8, ill-formed, 'follow'), followed: INTEGER? }, mood: json { mood: TEXT(UTF-8, ill-formed, 'glad') } | { mood: TEXT(UTF-8, ill-formed, 'sad')? } }
 kinds_whole.sql: many () -> { some: json { status: TEXT(UTF-8, ill-formed, 'open' | 'paid') }?, plain: string(UTF-8, ill-formed, 'open' | 'paid')? }

@@ -10,7 +10,27 @@
 //! of an enum ever share a name, and each value's name depends on the values alone, never on their
 //! order: a value added before another cannot take that one's name.
 
+use proc_macro2::TokenStream;
+use quote::quote;
 use std::collections::HashMap;
+
+/// A comment the statement or the database holds, as the item's doc comment, a `///` to a line. `cargo test`
+/// runs the Markdown code in one as Rust, so a comment that may hold some, which takes four spaces in a row, a
+/// tab or a fence, is left out while it looks for tests.
+pub fn docs(comment: Option<&str>) -> TokenStream {
+    // A character that turns the text's direction is an error in Rust's source.
+    let turns = |c: char| matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+    let text = comment.unwrap_or_default().replace("\r\n", "\n").replace('\r', "\n").replace(turns, "");
+    if text.trim().is_empty() {
+        return TokenStream::new();
+    }
+    let lines = text.trim_matches('\n').trim_end().split('\n').map(|line| if line.trim().is_empty() { String::new() } else { format!(" {}", line.trim_end()) });
+    if ["    ", "\t", "```", "~~~"].iter().any(|code| text.contains(code)) {
+        quote!(#[cfg_attr(not(doctest), #(doc = #lines),*)])
+    } else {
+        quote!(#(#[doc = #lines])*)
+    }
+}
 
 /// The variants of an enum whose values are `labels`, in the same order.
 pub fn variants(labels: &[String]) -> Vec<String> {
@@ -114,6 +134,25 @@ mod tests {
 
     fn labels(values: &[&str]) -> Vec<String> {
         values.iter().map(|v| v.to_string()).collect()
+    }
+
+    #[cfg(feature = "shown")]
+    #[test]
+    fn a_comment_is_a_doc_comment_and_no_example() {
+        let printed = |comment: &str| {
+            let docs = docs(Some(comment));
+            prettyplease::unparse(&syn::parse_quote!(#docs struct S;))
+        };
+        assert_eq!(printed("One user, by id."), "/// One user, by id.\nstruct S;\n");
+        assert_eq!(printed("A\r\n\rB */ */\n"), "/// A\n///\n/// B */ */\nstruct S;\n");
+        assert_eq!(printed("Left\u{202E} to right"), "/// Left to right\nstruct S;\n");
+        // What Markdown reads as code, wherever it stands, is no test.
+        for code in ["As in:\n\n    a < b", "One of:\n\n\tactive", "- ```\n  a\n  ```", "-     draft", "~~~\na\n~~~"] {
+            let printed = printed(code);
+            assert!(printed.starts_with("#[cfg_attr(") && printed.contains("not(doctest)"), "{printed}");
+        }
+        assert_eq!(printed(" \n"), "struct S;\n");
+        assert!(docs(None).is_empty());
     }
 
     #[test]

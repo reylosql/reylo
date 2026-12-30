@@ -6,7 +6,7 @@ on:
   push:
     branches:
       - main
-  # A pull request that changes only Markdown, the docs site or the examples runs none of this: Vercel's build of the site checks the site (its type check, links, headings and routes, and that the captured types are current), play.yml builds reylo play's page from it, and no job here reads an example. The site's files that the loader's tests or the package build read otherwise still run it: its install, the published type descriptor schema and the CLI pages the CLI's help is held to, the notice the engine's packages carry, engine/syntax/NOTICE.md, and the bundled CLI docs snapshot under engine/cli/docs/.
+  # A pull request that changes only Markdown, the docs site or the examples runs none of this: Vercel's build of the site checks the site (its type check, links, headings and routes, and that the captured types are current), play.yml builds reylo play's page from it, and no job here reads an example but Rust's, which the crates' job builds and runs. The site's files that the loader's tests or the package build read otherwise still run it: its install, the published type descriptor schema and the CLI pages the CLI's help is held to, the notice the engine's packages carry, engine/syntax/NOTICE.md, and the bundled CLI docs snapshot under engine/cli/docs/.
   pull_request:
     branches:
       - main
@@ -18,6 +18,7 @@ on:
       - engine/syntax/NOTICE.md
       - engine/cli/docs/**
       - "!examples/**"
+      - examples/rust/**
       - "!site/**"
       - site/package.json
       - site/pnpm-lock.yaml
@@ -138,7 +139,7 @@ jobs:
               # The Rust crate's types, which the playground's engine prints too (its `rust` export).
               rust/reylo-build/*) rust=true binary=true playground=true ;;
               # The Rust crate, whose generator the binary's reylo generate runs.
-              rust/*) rust=true binary=true ;;
+              rust/* | examples/rust/*) rust=true binary=true ;;
               oracle/cases/* | oracle/overloads.txt) postgres=true ;;
               go/*) go=true ;;
               lab/blood/*) blood=true ;;
@@ -405,6 +406,76 @@ jobs:
     permissions:
       contents: read
 
+  # Every kind of value, in every place a statement can hold one, through the Rust the binary above writes
+  # (rust/matrix/matrix.ts), on the oldest and the newest sqlx: each comes back exactly or is refused, as
+  # rust/matrix/results/ says. Every pull request runs it, since what the binary infers picks the Rust types.
+  rust-values:
+    if: ${{ !github.event.repository.private }}
+    name: Send every value through Rust
+    needs: binary
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: pgvector/pgvector:pg18
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 25432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+        ports:
+          - 23306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 --silent"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 60
+    env:
+      CARGO_INCREMENTAL: "0"
+      REYLO_TEST_PG: postgres://postgres@127.0.0.1:25432/postgres
+      REYLO_TEST_MYSQL: mysql://root@127.0.0.1:23306
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/sccache
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: reylo-test-linux-x64
+          path: ${{ runner.temp }}/engine
+      - name: Name the binary for the generator
+        run: |
+          chmod +x "$RUNNER_TEMP/engine/reylo"
+          echo "REYLO_ENGINE_PATH=$RUNNER_TEMP/engine/reylo" >> "$GITHUB_ENV"
+      - name: Install PostGIS in the Postgres server
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: docker exec "$PG_CONTAINER" sh -c 'apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql-18-postgis-3 > /dev/null'
+      - run: node rust/matrix/matrix.ts sqlite
+      - name: Send MySQL's values through both sqlx versions
+        env:
+          MYSQL_CONTAINER: ${{ job.services.mysql.id }}
+        run: |
+          node rust/matrix/matrix.ts mysql
+          node rust/matrix/matrix.ts mysql --chrono --sqlx 0.8
+      - name: Send Postgres's values through both sqlx versions
+        run: |
+          node rust/matrix/matrix.ts postgres
+          node rust/matrix/matrix.ts postgres --chrono --sqlx 0.8
+      - if: always()
+        run: sccache --show-stats
+
   # Reylo for Go (go/): the generator's tests, then go/e2e/run.sh, which writes each dialect's statements
   # with the binary above, on a database made from its schema, and runs them on the drivers Go programs use,
   # none skipped. Every pull request runs it, since what the binary infers is what the code it writes reads.
@@ -508,8 +579,8 @@ jobs:
             *) echo "::error::the release v$version answered $code"; exit 1 ;;
           esac
 
-  # The code reylo generate:blood writes, on Postgres and SQLite: the packages of lab/blood, whose committed
-  # modules must be what the binary writes, then every type in every place a value can be, under each choice of
+  # The code reylo generate:blood writes, on Postgres and SQLite: the packages of lab/blood, whose modules the
+  # binary writes here, then every type in every place a value can be, under each choice of
   # blood.codecs (lab/blood/matrix.ts), a third of it through PgBouncer in transaction mode, which gives
   # each statement another connection than the last had.
   blood:

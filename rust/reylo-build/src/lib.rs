@@ -22,10 +22,11 @@
 //! - `Row`, one row, each field typed from the column's type descriptor (`spec/`): a nullable
 //!   column `Option<T>`, an array whose elements may be NULL `Vec<Option<T>>`, a
 //!   `json_build_object` a struct of its fields; none for a write that returns no rows;
-//! - `SQL`, the statement as it is sent;
+//! - `SQL`, the statement, without the comment it is sent with;
 //! - an enum per database enum the statement reads or binds, and a struct per JSON object it builds.
 
 mod names;
+mod sqlcommenter;
 mod types;
 #[cfg(feature = "analyze")]
 mod cache;
@@ -422,8 +423,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
     let columns: Vec<Column> = serde_json::from_value(analysis["columns"].clone()).map_err(|_| read("columns"))?;
     let params: Vec<Param> = serde_json::from_value(analysis["params"].clone()).map_err(|_| read("params"))?;
     let domains = serde_json::from_value(analysis.get("domains").cloned().unwrap_or(Value::Null)).unwrap_or_default();
-    // `/// One user, by id.`: rustdoc reads each line after the space a written comment leaves.
-    let doc = analysis["comment"].as_str().map(|c| format!(" {}", c.replace('\n', "\n "))).map(|c| quote!(#[doc = #c]));
+    let doc = names::docs(analysis["comment"].as_str());
     let mut types = Types::with_features(dialect, features, domains, span, matches!(target, Target::Shared));
     let mut conversions = Conversions::default();
     let mut column_traits = Vec::new();
@@ -507,11 +507,8 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         } else {
             (shape.ty(), quote!(#local))
         };
-        let (attrs, vis) = match own {
-            Some(own) => (own.attrs.clone(), own.vis.clone()),
-            None => (Vec::new(), syn::parse_quote!(pub)),
-        };
-        fields.push(quote!(#(#attrs)* #vis #field: #ty));
+        let (attrs, vis) = field_attrs(own, column.comment.as_deref());
+        fields.push(quote!(#attrs #vis #field: #ty));
         values.push(quote!(#field: #value));
         if !by_field {
             gets.push(read);
@@ -610,13 +607,22 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
                 (shape.ty(), encode)
             }
         };
-        let (attrs, vis) = match own {
-            Some(own) => (own.attrs.clone(), own.vis.clone()),
-            None => (Vec::new(), syn::parse_quote!(pub)),
-        };
-        param_fields.push(quote!(#(#attrs)* #vis #field: #ty));
+        let (attrs, vis) = field_attrs(own, param.comment.as_deref());
+        param_fields.push(quote!(#attrs #vis #field: #ty));
         encodes.insert(param.name.clone(), encode);
     }
+    let text = analysis["rewritten"]["sql"].as_str().unwrap_or_default().to_string();
+    // The statement as it is sent, with the file it is in where the project has it named.
+    let sent = analysis["source"].as_str().map(|source| sqlcommenter::tagged(&text, source, dialect));
+    let statement = if sent.is_some() { quote!(__REYLO_SENT) } else { quote!(SQL) };
+    let sent = sent.map(|sent| quote!(const __REYLO_SENT: &str = #sent;));
+    let insert = (dialect == Dialect::Mysql).then(|| mysql_insert(analysis, &text, &params, params_partial)).flatten();
+    let rewritten = insert.and_then(|(name, insert)| {
+        // The rows are written once: the statement takes the columns they give, then binds them.
+        let rows = encodes.insert(name, quote!(&__reylo_rows))?;
+        let sql = if options.sqlx_0_8 { quote!(&__reylo_sql) } else { quote!(::reylo::sqlx::AssertSqlSafe(__reylo_sql)) };
+        Some((quote!(let __reylo_rows = #rows; let __reylo_sql = #insert.sql(#statement, &__reylo_rows)?;), sql))
+    });
     // Bound in the order the rewritten statement numbers them, a parameter written twice bound twice.
     let mut binds = Vec::new();
     for name in &order {
@@ -627,15 +633,15 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         binds.push(quote!(.bind(#encode)));
     }
 
-    let text = analysis["rewritten"]["sql"].as_str().unwrap_or_default().to_string();
-    let query = quote!(::reylo::sqlx::query::<#db>(SQL) #(#binds)*);
+    let (before, sql) = rewritten.unwrap_or_else(|| (quote!(), statement));
+    let query = quote!(::reylo::sqlx::query::<#db>(#sql) #(#binds)*);
     let cardinality = analysis["cardinality"].as_str();
     // sqlx 0.8 binds a borrowed value for the life of the query, so a stream of rows lives no longer
     // than the text it was given.
     let outlives = (borrows && (!expression || options.sqlx_0_8)).then(|| quote!('a: 'e,));
     let receiver = if expression { quote!(self) } else { quote!(&self) };
     let (out, run, stream) = if columns.is_empty() {
-        (quote!(u64), quote!(::core::result::Result::Ok(#query.execute(db).await?.rows_affected())), quote!())
+        (quote!(u64), quote!(#before ::core::result::Result::Ok(#query.execute(db).await?.rows_affected())), quote!())
     } else {
         match cardinality {
             Some("one") => (quote!(Row), quote!(__reylo_decode(&::reylo::__private::exactly_one(#query.fetch(db), SQL).await?)), quote!()),
@@ -725,8 +731,10 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         #vector_wire
         #declared_items
         #(#declared)*
-        /// The statement as it is sent, its parameters written as the database's own placeholders.
+        /// The statement, its parameters written as the database's own placeholders.
+        #[allow(dead_code)]
         pub const SQL: &str = #text;
+        #sent
         #doc
         #params_decl
         /// The query, built from its parameters and run with `run`: another name for `Params`,
@@ -757,6 +765,53 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         })(#(#values),*));
     }
     Ok(Generated { tokens, shared: finished.shared })
+}
+
+/// The parameter whose rows a MySQL insert writes, where one of its members may be left out for its
+/// column's default, and the insert (`reylo::__private::Insert`), which writes the statement again with
+/// the columns a call gives: MySQL has no default to name inside a `select`, where Postgres's and
+/// SQLite's statements hold a copy of it. A struct the module writes gives every member that may be null.
+fn mysql_insert(analysis: &Value, text: &str, params: &[Param], declared: Option<&Partial>) -> Option<(String, TokenStream)> {
+    use reylo_engine_core::types::Kind;
+    let insert = analysis["structured"].as_array()?.first()?;
+    let name = insert["name"].as_str()?;
+    let (many, fields) = match &params.iter().find(|p| p.name == name)?.ty.kind {
+        Kind::Struct(s) => (false, &s.fields),
+        Kind::Array(a) => match &a.element.ty.kind {
+            Kind::Struct(s) => (true, &s.fields),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let own = declared.is_some_and(|p| p.fields.iter().any(|f| f.name == name));
+    if !fields.iter().any(|f| f.optional && (own || !f.nullable)) {
+        return None;
+    }
+    let members = fields.iter().map(|f| {
+        let (name, optional) = (&f.name, f.optional);
+        quote!((#name, #optional))
+    });
+    // The last first, so that a list written again moves none that is still to be.
+    let mut lists: Vec<reylo_engine_core::structured::List> = serde_json::from_value(insert["lists"].clone()).ok()?;
+    lists.sort_by_key(|list| std::cmp::Reverse(list.start));
+    debug_assert!(lists.iter().all(|list| text.get(list.start..list.end) == Some(&list.entries.join(", "))), "{lists:?} in {text}");
+    let lists = lists.iter().map(|list| {
+        let (start, end, entries) = (proc_macro2::Literal::usize_unsuffixed(list.start), proc_macro2::Literal::usize_unsuffixed(list.end), &list.entries);
+        quote!((#start, #end, &[#(#entries),*]))
+    });
+    Some((name.to_string(), quote!(::reylo::__private::Insert { name: #name, many: #many, members: &[#(#members),*], lists: &[#(#lists),*] })))
+}
+
+/// What a field of `Row` or `Params` carries before its name: the crate's own attributes where it
+/// declares the field, else the comment the database keeps on its column.
+fn field_attrs(own: Option<&PartialField>, comment: Option<&str>) -> (TokenStream, syn::Visibility) {
+    match own {
+        Some(own) => {
+            let attrs = &own.attrs;
+            (quote!(#(#attrs)*), own.vis.clone())
+        }
+        None => (names::docs(comment), syn::parse_quote!(pub)),
+    }
 }
 
 /// The functions between the module's enums and the crate's own: one each way per pair, each an
@@ -1475,6 +1530,29 @@ mod tests {
             let module = module(db, serde_json::json!({ "name": "live", "type": list(&["0", "1"], serde_json::json!({ "kind": "integer", "bits": 32, "label": label })) }));
             assert!(module.contains("live:i32") || module.contains("live:i64"), "{module}");
         }
+    }
+
+    /// What the database says of a column is the doc comment of the field that holds it, at any depth and
+    /// on the parameter written to it. A field the crate declares keeps its own.
+    #[test]
+    fn a_columns_comment_is_its_fields_doc() {
+        let column = |name: &str, comment: &str| serde_json::json!({ "name": name, "type": { "kind": "string", "label": "text" }, "nullable": true, "comment": comment });
+        let home = serde_json::json!({ "name": "home", "type": { "kind": "struct", "label": "public.address", "fields": [column("street", "House and street")] } });
+        let input = serde_json::json!({ "name": "input", "type": { "kind": "struct", "fields": [column("nickname", "Shown in the app")] } });
+        let analysis = serde_json::json!({
+            "comment": "Users, newest first.\nOne page of them.",
+            "columns": [column("bio", "Shown on the profile"), home],
+            "params": [column("bio", "Up to 200 letters"), input],
+            "rewritten": { "sql": "select 1", "order": ["bio", "input"] }
+        });
+        let module = |overrides: &super::Overrides| super::module(super::Dialect::Postgres, super::Options::default(), &analysis, Span::call_site(), overrides, false).unwrap().tokens.to_string().replace(' ', "");
+        let whole = module(&Default::default());
+        for doc in ["Users,newestfirst.\"]#[doc=\"Onepageofthem.", "Shownontheprofile\"]pubbio", "Upto200letters\"]pubbio", "Houseandstreet\"]", "Shownintheapp\"]"] {
+            assert!(whole.contains(&format!("#[doc=\"{doc}")), "{doc}: {whole}");
+        }
+        let fields = vec![super::PartialField { name: "bio".into(), attrs: vec![syn::parse_quote!(#[doc = "Mine"])], vis: syn::parse_quote!(pub), ty: syn::parse_quote!(Option<crate::Bio>) }];
+        let own = module(&super::Overrides { row: Some(super::RowOverride::Partial(super::Partial { attrs: Vec::new(), vis: syn::parse_quote!(pub), fields, span: Span::call_site() })), ..Default::default() });
+        assert!(own.contains("#[doc=\"Mine\"]pubbio") && !own.contains("Shownontheprofile"), "{own}");
     }
 
     /// The module of `params`, each with the type written beside it in the crate's own `Params`.
