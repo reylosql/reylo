@@ -424,7 +424,7 @@ fn own_check(p: &mut Pieces<'_>, t: &Value, dialect: Dialect) -> Option<String> 
         "integer" if dialect == Dialect::Sqlite || !t["bits"].is_null() => "checkInteger",
         _ => match column_kind(t, dialect).as_str() {
             "float" => "checkFloat",
-            "decimal" => "checkDecimal",
+            "decimal" | "money" => "checkDecimal",
             "bool" => "checkBoolean",
             "text" if kind(t) == "string" => "checkText",
             "timestamptz" => "checkInstant",
