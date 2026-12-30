@@ -39,16 +39,15 @@ func readCodecs(t *testing.T, path string) (c Codecs) {
 }
 
 // TestGolden writes each sample package from the descriptors the engine printed for its statements
-// (on its schema.sql), and compares every file with its golden copy. The invoice, order and customer statements
-// are written again with the Go types
-// codecs.yaml names, and Postgres's with those exact.yaml does.
+// (on its schema.sql), and compares every file with its golden copy. The invoice, order and customer statements are
+// written again with the Go types codecs.yaml names, and Postgres's with those exact.yaml does.
 func TestGolden(t *testing.T) {
 	for _, c := range []struct {
 		dir    string
 		target target
 		coded  string // the project file whose types it takes, or none
 	}{
-		{"postgres", pgx, ""}, {"mysql", sqlLib, ""}, {"sqlite", sqlLib, ""}, {"sqlserver", sqlLib, ""},
+		{"postgres", pgx, ""}, {"mysql", sqlLib, ""}, {"sqlite", sqlLib, ""}, {"sqlserver", sqlLib, ""}, {"postgis", pgx, ""},
 		{"postgres", pgx, "codecs"}, {"postgres", pgx, "exact"}, {"mysql", sqlLib, "codecs"}, {"sqlite", sqlLib, "codecs"}, {"sqlserver", sqlLib, "codecs"},
 	} {
 		name, codecs := c.dir, Codecs{}

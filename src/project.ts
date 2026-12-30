@@ -92,8 +92,8 @@ export type ResolvedProject = {
   exclude?: unknown;
   /** Why a key its caller reads can't be read: its value names a variable nothing sets, with no fallback. The type check's own keys are refused in `error`; a caller that reads another asks here first (`migrate.exclude`, and `dir` for the migrations). */
   need: (key: string) => string | undefined;
-  /** Whether the project file's `migrate.schema` declares the schema, in place of `schema.sql`. */
-  schemaDeclared: boolean;
+  /** The project file's `migrate.schema` as written, which declares the schema in place of `schema.sql`. */
+  schemaDeclared: string | undefined;
   /** That the file sets `url`, which Reylo does not read, and no `direct_url`: said once per project, never an error. */
   notice: string | undefined;
   /** What a statement with no analysis is told when the project has no connection: where to set one, or that the build is offline. */
@@ -484,7 +484,7 @@ function fileVariables(files: string[], read: (path: string) => Record<string, s
  * `direct_url` cut into its text and its `$(command)`s. A command ends at the `)` that balances
  * its `$(`, outside quotes, as in a shell. A `$(` left open is the offset it opens at.
  */
-function urlParts(written: string): UrlPart[] | { open: number } {
+export function urlParts(written: string): UrlPart[] | { open: number } {
   const parts: UrlPart[] = [];
   let text = "";
   for (let i = 0; i < written.length; ) {
@@ -856,7 +856,7 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, bas
   const missingUrl = offline
     ? `Offline (REYLO_OFFLINE in the environment), and ${relative(root, cache).replaceAll("\\", "/")} has no analysis of this statement: build once where the database can be reached, with offline builds off`
     : noUrl;
-  return { file, root, package: own ?? root, cache, requireLive: live === "1", offline, dialect: dialect ?? "postgres", strictParams: !(config.allow_untyped_params ?? false), allowNestedArrays: config.allow_nested_arrays ?? false, brandIds: config.js?.brand_ids ?? true, sqlcommenter: config.sqlcommenter ?? true, codecs: config.js?.codecs ?? {}, url, urlSource, refreshUrl, watched, error, unread, ...(config.migrate?.exclude !== undefined && { exclude: config.migrate.exclude }), schemaDeclared: config.migrate?.schema !== undefined, notice, missingUrl, need };
+  return { file, root, package: own ?? root, cache, requireLive: live === "1", offline, dialect: dialect ?? "postgres", strictParams: !(config.allow_untyped_params ?? false), allowNestedArrays: config.allow_nested_arrays ?? false, brandIds: config.js?.brand_ids ?? true, sqlcommenter: config.sqlcommenter ?? true, codecs: config.js?.codecs ?? {}, url, urlSource, refreshUrl, watched, error, unread, ...(config.migrate?.exclude !== undefined && { exclude: config.migrate.exclude }), schemaDeclared: config.migrate?.schema, notice, missingUrl, need };
 }
 
 /**

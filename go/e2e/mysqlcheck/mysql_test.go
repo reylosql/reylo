@@ -326,3 +326,97 @@ func TestRowMembers(t *testing.T) {
 		t.Errorf("read %+v %v", r, err)
 	}
 }
+
+// TestSpans writes a duration finer than a TIME holds, which is cut to the microsecond and never rounded up.
+func TestSpans(t *testing.T) {
+	ctx := t.Context()
+	db, err := sql.Open("mysql", dsn.MySQL(os.Getenv("MYSQL_URL"), ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(ctx, "insert into users (email, name, wake) values ('span@x', 'S', '00:00:01')"); err != nil {
+		t.Fatal(err)
+	}
+	defer db.ExecContext(context.Background(), "delete from users where email = 'span@x'")
+	for span, want := range map[time.Duration]int{time.Second - 1: 0, time.Second: 1, time.Second + 1: 1} {
+		if rows, err := (mysqldb.UsersAwakeQuery{Span: span}).Run(ctx, db); err != nil || len(rows) != want {
+			t.Errorf("%v: %v %v, want %d", span, rows, err, want)
+		}
+	}
+}
+
+// TestBits writes and reads a BIT as the integer its bits make, and a BIT(1) as a truth value.
+func TestBits(t *testing.T) {
+	ctx := t.Context()
+	for _, options := range []string{"", "interpolateParams=true"} {
+		db, err := sql.Open("mysql", dsn.MySQL(os.Getenv("MYSQL_URL"), options))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		if _, err := db.ExecContext(ctx, "truncate switches"); err != nil {
+			t.Fatal(err)
+		}
+		for i, q := range []mysqldb.InsertSwitchQuery{{Lit: true, Mask: ptr(uint64(0xaaa)), Full: math.MaxUint64}, {Full: 1}, {Lit: true, Mask: ptr(uint64(0)), Full: 1 << 63}} {
+			q.ID = int32(i)
+			if _, err := q.Run(ctx, db); err != nil {
+				t.Fatal(err)
+			}
+			r, err := mysqldb.GetSwitchQuery{ID: q.ID}.Run(ctx, db)
+			if err != nil || r.Lit != q.Lit || (r.Mask == nil) != (q.Mask == nil) || r.Mask != nil && *r.Mask != *q.Mask || r.Full != q.Full {
+				t.Fatalf("read %+v %v", r, err)
+			}
+			if _, err := (mysqldb.InsertSwitchesQuery{Switches: []mysqldb.InsertSwitchesSwitch{{ID: r.ID + 10, Lit: r.Lit, Mask: r.Mask, Full: r.Full}}}).Run(ctx, db); err != nil {
+				t.Fatal(err)
+			}
+			var same bool
+			if err := db.QueryRowContext(ctx, "select (a.lit, a.full) = (b.lit, b.full) and a.mask <=> b.mask from switches a, switches b where a.id = ? and b.id = a.id + 10", r.ID).Scan(&same); err != nil || !same {
+				t.Errorf("%+v was stored otherwise as a row's member %v", r, err)
+			}
+		}
+		// Bits the statement computes are of no known number.
+		if r, err := (mysqldb.SwitchesMostQuery{}).Run(ctx, db); err != nil || *r.Lit != 1 || r.Mask != 0xaaa || *r.Most != 0xaaa {
+			t.Errorf("read %+v %v", r, err)
+		}
+	}
+}
+
+// TestGeometry writes and reads geometries as MySQL's own bytes, their SRID and their WKB.
+func TestGeometry(t *testing.T) {
+	ctx := t.Context()
+	db, err := sql.Open("mysql", dsn.MySQL(os.Getenv("MYSQL_URL"), ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(ctx, "truncate places"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, "insert into places values (1, st_geomfromtext('POINT(52.5 13.4)', 4326), st_geomfromtext('POLYGON((0 0,1 0,1 1,0 0))'))"); err != nil {
+		t.Fatal(err)
+	}
+	r, err := mysqldb.GetPlaceQuery{ID: 1}.Run(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (mysqldb.InsertPlaceQuery{ID: 2, Spot: r.Spot, Area: r.Area}).Run(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (mysqldb.InsertPlacesQuery{Places: []mysqldb.InsertPlacesPlace{{ID: 3, Spot: r.Spot, Area: r.Area}, {ID: 4, Spot: r.Spot}}}).Run(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	var spots, areas, none int
+	if err := db.QueryRowContext(ctx, "select sum(st_astext(spot) = 'POINT(52.5 13.4)' and st_srid(spot) = 4326), sum(area = st_geomfromtext('POLYGON((0 0,1 0,1 1,0 0))')), sum(area is null) from places").Scan(&spots, &areas, &none); err != nil || spots != 4 || areas != 3 || none != 1 {
+		t.Errorf("%d spots, %d areas and %d with none %v", spots, areas, none, err)
+	}
+	if r, err := (mysqldb.GetPlaceQuery{ID: 4}).Run(ctx, db); err != nil || r.Area != nil {
+		t.Errorf("read %+v %v", r, err)
+	}
+	// Bytes that are no geometry, and nil, are errors.
+	for _, spot := range [][]byte{{1, 2}, nil} {
+		if _, err := (mysqldb.InsertPlaceQuery{ID: 5, Spot: spot}).Run(ctx, db); err == nil || !strings.Contains(err.Error(), "Cannot get geometry object") {
+			t.Errorf("%x: %v", spot, err)
+		}
+	}
+}

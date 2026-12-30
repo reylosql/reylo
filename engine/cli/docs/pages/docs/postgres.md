@@ -808,15 +808,15 @@ Most other uses are typed `Json`, such as a key given as a parameter, another ex
 Postgres:
 
 ```sql
-select payload || '{"seen": true}' as merged, to_jsonb(kind) as k
+select payload || '{"seen": true}' as merged, payload -> :key as value
 from events
 ```
 
 ```ts
 // Params
-void
+{ key: string }
 // Returns
-{ merged: Json; k: "click" | "key" }[]
+{ merged: Json; value: Json }[]
 ```
 
 **Changing a JSON Schema check**

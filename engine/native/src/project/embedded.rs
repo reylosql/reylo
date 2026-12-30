@@ -66,9 +66,13 @@ pub fn exclude(dir: &Path) -> Result<(String, Option<PathBuf>), String> {
 }
 
 /// Whether the project file at or above `dir` declares the schema itself, in `migrate.schema`, in
-/// place of `schema.sql`.
-pub fn declares_schema(dir: &Path) -> Result<bool, String> {
-    Ok(super::Project::resolve(dir, std::env::vars().collect())?.config.migrate.schema.is_some())
+/// place of the `schema.sql` in `home`, which is refused where the key doesn't name it.
+pub fn declares_schema(dir: &Path, home: &Path) -> Result<bool, String> {
+    let project = super::Project::resolve(dir, std::env::vars().collect())?;
+    match project.unread_schema(&home.join("schema.sql"), |p| p.strip_prefix(&project.root).unwrap_or(p).to_string_lossy().replace('\\', "/")) {
+        Some(error) => Err(error),
+        None => Ok(project.config.migrate.schema.is_some()),
+    }
 }
 
 /// Why a project whose files are in `home` (`shown` as its messages write it) can't have its

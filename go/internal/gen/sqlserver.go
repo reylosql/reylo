@@ -53,6 +53,9 @@ func (m *mapper) declare(s Slot, goType, field, bound string) (string, error) {
 	case "bit", "tinyint", "smallint", "int", "bigint", "real", "float", "uniqueidentifier", "datetime2", "datetimeoffset":
 		return param(t.Label), nil
 	case "time":
+		if strings.TrimPrefix(goType, "*") == "string" {
+			bound = use("reyloClockArg") + "(" + text + ")"
+		}
 		return param(t.Label), nil
 	case "decimal", "numeric":
 		return fmt.Sprintf("%s(%q, %d, %d, %s)", use("reyloDecimal"), fmt.Sprintf("%s(%d, %d)", t.Label, t.Precision, t.Scale), t.Precision-t.Scale, t.Scale, text), nil

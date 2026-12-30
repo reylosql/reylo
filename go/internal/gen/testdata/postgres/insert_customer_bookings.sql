@@ -1,0 +1,1 @@
+insert into bookings :bookings::rows(id bigint not null, during tstzrange not null, days daterange, free nummultirange not null, seats int4range[] not null, price money not null, extras money[] not null, opens timetz)
