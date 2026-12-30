@@ -300,8 +300,8 @@ pub const POSTGRES_STRICT_OPERATORS: &[&str] = &[
     "=", "<>", "<", ">", "<=", ">=", "+", "-", "*", "/", "%", "^", "->", "->>", "#>", "#>>", "~~", "~~*", "!~~", "!~~*", "~", "~*", "!~", "!~*",
     "&", "|", "#", "<<", ">>", "&&", "@>", "<@", "?", "?|", "?&", "#-",
 ];
-/// Those of them whose every built-in infix operator answers a boolean.
-const POSTGRES_COMPARISONS: &[&str] = &["=", "<>", "<", ">", "<=", ">=", "~~", "~~*", "!~~", "!~~*", "~", "~*", "!~", "!~*", "&&", "@>", "<@", "?", "?|", "?&"];
+/// Those of them whose every built-in infix operator answers a boolean, as `&&` of two `tsquery` does not.
+const POSTGRES_COMPARISONS: &[&str] = &["=", "<>", "<", ">", "<=", ">=", "~~", "~~*", "!~~", "!~~*", "~", "~*", "!~", "!~*", "@>", "<@", "?", "?|", "?&"];
 /// Built-in functions that answer NULL for a NULL argument in every overload (`proisstrict`),
 /// which is all a strict predicate asks of them, whatever they answer for other input: `lower` of
 /// an empty range is NULL too, and that only removes more rows.
@@ -1907,8 +1907,12 @@ fn names_of_one_value(item: &Node) -> Vec<[String; 2]> {
             let item = f.alias.as_ref().map(|a| a.aliasname.clone()).or_else(|| function_item_name(f));
             let column = match f.alias.as_ref().map_or(&[][..], |a| &a.colnames) {
                 [] => match f.functions[0].node.as_ref() {
-                    Some(NodeEnum::List(call)) => match call.items.first().and_then(from_function) {
-                        Some((_, [(own, _)])) => own.map(str::to_string),
+                    // However its arguments are written, which says nothing of its column.
+                    Some(NodeEnum::List(l)) => match l.items.first().and_then(|call| call.node.as_ref()) {
+                        Some(NodeEnum::FuncCall(call)) => builtin_name(&call.funcname).and_then(|name| FROM_FUNCTIONS.iter().find(|(n, ..)| *n == name)).and_then(|(.., shown)| match shown {
+                            [(own, _)] => own.map(str::to_string),
+                            _ => None,
+                        }),
                         _ => None,
                     },
                     _ => None,
@@ -8301,6 +8305,7 @@ mod tests {
         // A function's alias and its one column's name are one value, whichever the key is written by.
         assert_eq!(nullable("SELECT coalesce(u, 0) AS n FROM unnest(ARRAY[1, 2]) AS u (x) GROUP BY ROLLUP (coalesce(x, 0))"), [true]);
         assert_eq!(nullable("SELECT concat(tag, '') AS k, count(*) AS n FROM jsonb_array_elements_text('[]') AS tag GROUP BY ROLLUP (concat(value, ''))"), [true, false]);
+        assert_eq!(nullable("SELECT concat(tag, '') AS k FROM jsonb_array_elements_text(from_json => '[]') AS tag GROUP BY ROLLUP (concat(value, ''))"), [true]);
         assert_eq!(nullable("SELECT coalesce(x, 0) AS n FROM todos t JOIN unnest(ARRAY[1, 2]) AS u (x) ON true GROUP BY ROLLUP (coalesce(u, 0))"), [true]);
     }
 

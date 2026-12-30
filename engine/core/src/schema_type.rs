@@ -251,6 +251,26 @@ fn text_steps(text: &str) -> usize {
     1 + text.len() / 64
 }
 
+/// A literal of one of JSON's types, and the steps it takes.
+trait Literal: Clone {
+    fn steps(&self) -> usize {
+        1
+    }
+}
+
+impl Literal for bool {}
+impl Literal for Number {}
+impl Literal for String {
+    fn steps(&self) -> usize {
+        text_steps(self)
+    }
+}
+
+/// The steps a list of literals takes.
+fn list_steps<T: Literal>(list: &[T]) -> usize {
+    list.iter().map(T::steps).sum()
+}
+
 /// The canonical schema of the values `schema` admits under `validator`, or a superset of them.
 pub fn type_schema(schema: &Value, validator: &Validator) -> Value {
     type_schema_any(schema, &[validator])
@@ -400,13 +420,23 @@ struct Prop {
 /// it is any value, which holds what it copies.
 impl Clone for Ty {
     fn clone(&self) -> Ty {
-        let numbers = if let Num::Some(values) = &self.number { values.len() } else { 0 };
-        let strings = if let Lits::Some(values) = &self.string { values.iter().map(|s| text_steps(s)).sum() } else { 0 };
-        if !spend(1 + numbers + strings) {
+        if !spend(1 + self.number.steps() + self.string.steps()) {
             return Ty::any();
         }
         let Ty { null, boolean, number, string, arrays, objects } = self;
         Ty { null: *null, boolean: boolean.clone(), number: number.clone(), string: string.clone(), arrays: arrays.clone(), objects: objects.clone() }
+    }
+}
+
+impl<T: Literal> Lits<T> {
+    fn steps(&self) -> usize {
+        if let Lits::Some(list) = self { list_steps(list) } else { 0 }
+    }
+}
+
+impl Num {
+    fn steps(&self) -> usize {
+        if let Num::Some(list) = self { list_steps(list) } else { 0 }
     }
 }
 
@@ -526,28 +556,28 @@ impl Ty {
     }
 }
 
-fn lits_union<T: Clone + Eq + Hash>(a: &Lits<T>, b: &Lits<T>) -> Lits<T> {
+fn lits_union<T: Literal + Eq + Hash>(a: &Lits<T>, b: &Lits<T>) -> Lits<T> {
+    if !spend(a.steps() + b.steps()) {
+        return Lits::All;
+    }
     match (a, b) {
         (Lits::No, x) | (x, Lits::No) => x.clone(),
         (Lits::All, _) | (_, Lits::All) => Lits::All,
         (Lits::Some(x), Lits::Some(y)) => {
-            if !spend(x.len() + y.len()) {
-                return Lits::All;
-            }
             let held: HashSet<&T> = x.iter().collect();
             Lits::Some(x.iter().chain(y.iter().filter(|v| !held.contains(v))).cloned().collect())
         }
     }
 }
 
-fn lits_and<T: Clone + Eq + Hash>(a: &Lits<T>, b: &Lits<T>) -> Lits<T> {
+fn lits_and<T: Literal + Eq + Hash>(a: &Lits<T>, b: &Lits<T>) -> Lits<T> {
+    if !spend(a.steps() + b.steps()) {
+        return Lits::All;
+    }
     match (a, b) {
         (Lits::No, _) | (_, Lits::No) => Lits::No,
         (Lits::All, x) | (x, Lits::All) => x.clone(),
         (Lits::Some(x), Lits::Some(y)) => {
-            if !spend(x.len() + y.len()) {
-                return Lits::All;
-            }
             let held: HashSet<&T> = y.iter().collect();
             let kept: Vec<T> = x.iter().filter(|v| held.contains(v)).cloned().collect();
             if kept.is_empty() {
@@ -560,14 +590,14 @@ fn lits_and<T: Clone + Eq + Hash>(a: &Lits<T>, b: &Lits<T>) -> Lits<T> {
 }
 
 fn num_union(a: &Num, b: &Num) -> Num {
+    if !spend(a.steps() + b.steps()) {
+        return Num::All { integer: false };
+    }
     match (a, b) {
         (Num::No, x) | (x, Num::No) => x.clone(),
         (Num::All { integer: i }, Num::All { integer: j }) => Num::All { integer: *i && *j },
         (Num::All { integer }, Num::Some(l)) | (Num::Some(l), Num::All { integer }) => Num::All { integer: *integer && l.iter().all(is_integer) },
         (Num::Some(x), Num::Some(y)) => {
-            if !spend(x.len() + y.len()) {
-                return Num::All { integer: false };
-            }
             let held = holding(x);
             Num::Some(x.iter().chain(y.iter().filter(|v| !held(v))).cloned().collect())
         }
@@ -576,11 +606,13 @@ fn num_union(a: &Num, b: &Num) -> Num {
 
 fn num_and(a: &Num, b: &Num) -> Num {
     let kept = |l: Vec<Number>| if l.is_empty() { Num::No } else { Num::Some(l) };
+    if !spend(a.steps() + b.steps()) {
+        return Num::All { integer: false };
+    }
     match (a, b) {
         (Num::No, _) | (_, Num::No) => Num::No,
         (Num::All { integer: i }, Num::All { integer: j }) => Num::All { integer: *i || *j },
         (Num::All { integer }, Num::Some(l)) | (Num::Some(l), Num::All { integer }) => kept(l.iter().filter(|n| !*integer || is_integer(n)).cloned().collect()),
-        (Num::Some(x), Num::Some(y)) if !spend(x.len() + y.len()) => Num::All { integer: false },
         (Num::Some(x), Num::Some(y)) => {
             let held = holding(y);
             kept(x.iter().filter(|v| held(v)).cloned().collect())
@@ -2223,6 +2255,9 @@ mod tests {
         // An object nested in the keys it does not name is copied for each one it requires.
         let required = (0..7).fold(json!({"type": "string"}), |rest, _| json!({"required": (0..10).map(|i| format!("r{i}")).collect::<Vec<_>>(), "additionalProperties": rest}));
         assert_eq!(steps(&required), MAX_STEPS);
+        // So is a list each of its keys takes whole, from a schema that lists none.
+        let listed = json!({"allOf": [{"required": (0..2_300).map(|i| format!("r{i}")).collect::<Vec<_>>()}, {"additionalProperties": {"enum": (0..2_300).collect::<Vec<_>>()}}]});
+        assert_eq!(steps(&listed), MAX_STEPS);
     }
 
     #[test]

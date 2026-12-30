@@ -1080,7 +1080,8 @@ fn union(parts: Vec<String>) -> String {
     if kept.iter().any(|p| p == JSON_TYPE) {
         return JSON_TYPE.into();
     }
-    let absorbed = |p: &str| ["string", "number", "boolean"].iter().any(|primitive| kept.iter().any(|k| k == primitive) && literal_of(p, primitive));
+    let primitives: Vec<&str> = ["string", "number", "boolean"].into_iter().filter(|primitive| kept.iter().any(|k| k == primitive)).collect();
+    let absorbed = |p: &str| primitives.iter().any(|primitive| literal_of(p, primitive));
     let real: Vec<String> = kept.iter().filter(|p| *p != "never" && !absorbed(p)).cloned().collect();
     if real.is_empty() {
         "never".into()

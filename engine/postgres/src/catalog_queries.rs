@@ -324,7 +324,6 @@ const UNFINGERPRINTED_FUNCTIONS: &[(&str, &str)] = &[
     ("pg_catalog.json_agg", "an aggregate of the values read"),
     ("pg_catalog.to_jsonb", "an index's row as JSON, for the one column (`indnullsnotdistinct`) a server before 15 lacks, which pg_get_indexdef writes"),
     ("pg_catalog.replace", "a name quoted"),
-    ("pg_catalog.strpos", "a name looked for in the search path"),
     ("pg_catalog.textcat", "names joined"),
     ("pg_catalog.oidout", "an oid written as text"),
     ("pg_catalog.quote_literal", "a value written as a literal"),
