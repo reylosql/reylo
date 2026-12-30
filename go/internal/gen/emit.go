@@ -435,6 +435,8 @@ func (m *mapper) reader(t *Type, goType string) string {
 		return "reyloSQLiteStored"
 	case m.pkg.dialect == "sqlite" && t.Kind == "uuid":
 		return "reyloSQLiteUUID"
+	case m.pkg.dialect == "sqlite" && t.number():
+		return "reyloParseNumber"
 	}
 	switch m.pkg.codec(t) {
 	case civilPath + ".Date":
@@ -685,9 +687,12 @@ func (m *mapper) written(s Slot, goType, field string) string {
 		return field
 	}
 	switch {
-	case t.Kind == "float" && m.pkg.dialect == "sqlite":
+	case (t.Kind == "float" || t.number()) && m.pkg.dialect == "sqlite":
 		if !strings.HasPrefix(goType, "*") {
 			field = "&" + field
+		}
+		if t.number() {
+			return use("reyloSQLiteNumberArg", field)
 		}
 		return use("reyloSQLiteFloat", field)
 	case t.Kind == "enum" && t.Label == "enum":
@@ -862,6 +867,9 @@ func (m *mapper) sqlMember(t *Type, goType, field string) string {
 	case t.Kind == "float" && m.pkg.dialect == "sqlite":
 		pointer()
 		return use("reyloSQLiteReal")
+	case t.number() && m.pkg.dialect == "sqlite":
+		pointer()
+		return use("reyloSQLiteNumberMember")
 	case m.pkg.codec(t) == shopspring:
 		// Its text, which decimal.MarshalJSONWithoutQuotes would make a number, and MySQL a double.
 		pointer()

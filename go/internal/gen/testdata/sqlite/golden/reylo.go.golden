@@ -1143,6 +1143,27 @@ func reyloParseJSON[T any](src any) (T, error) {
 	return v, err
 }
 
+// reyloParseNumber reads an integer or a float, whose text has a point or an exponent, as SQLite writes one.
+func reyloParseNumber(src any) (json.Number, error) {
+	switch v := src.(type) {
+	case int64:
+		return json.Number(strconv.FormatInt(v, 10)), nil
+	case float64:
+		switch {
+		case math.IsInf(v, 1):
+			return "9e999", nil
+		case math.IsInf(v, -1):
+			return "-9e999", nil
+		}
+		text := strconv.FormatFloat(v, 'g', -1, 64)
+		if !strings.ContainsAny(text, ".e") {
+			text += ".0"
+		}
+		return json.Number(text), nil
+	}
+	return "", fmt.Errorf("reylo: can't read %T as a number", src)
+}
+
 // reyloReplaced says whether the JSON of v has another text than v: encoding/json writes U+FFFD in place of
 // each byte that isn't UTF-8.
 func reyloReplaced(b []byte, v any) error {
@@ -1231,6 +1252,68 @@ func reyloSQLiteFloat(v *float64) any {
 		return nil
 	case math.IsNaN(*v):
 		return reyloUnwritten{errors.New("SQLite holds no NaN")}
+	}
+	return *v
+}
+
+var reyloSQLiteNumberForm = regexp.MustCompile("^-?(0|[1-9][0-9]*)([.][0-9]+)?([eE][+-]?[0-9]+)?$")
+
+// reyloSQLiteNumber is SQLite's integer or float that a number's text is, or an error where it has none: SQLite reads any
+// other text as the number it begins with, "abc" as 0. An infinity is 9e999, as SQLite writes it in JSON.
+func reyloSQLiteNumber(v json.Number) (any, error) {
+	text := string(v)
+	switch {
+	case !reyloSQLiteNumberForm.MatchString(text):
+		return nil, fmt.Errorf("%q is no number", text)
+	case text == "9e999":
+		return math.Inf(1), nil
+	case text == "-9e999":
+		return math.Inf(-1), nil
+	case !strings.ContainsAny(text, ".eE"):
+		n, err := strconv.ParseInt(text, 10, 64)
+		if err != nil {
+			return nil, fmt.Errorf("%s is past SQLite's integers, of 64 bits", text)
+		}
+		return n, nil
+	}
+	f, err := strconv.ParseFloat(text, 64)
+	if err != nil || reyloSQLiteDigits(text) != reyloSQLiteDigits(strconv.FormatFloat(f, 'e', -1, 64)) {
+		return nil, fmt.Errorf("%s has more digits than SQLite's floats, of 64 bits", text)
+	}
+	return f, nil
+}
+
+// reyloSQLiteDigits is a number's digits and where its point stands, the same for every way to write it.
+func reyloSQLiteDigits(text string) string {
+	mantissa, exponent, _ := strings.Cut(strings.ToLower(strings.TrimPrefix(text, "-")), "e")
+	whole, fraction, _ := strings.Cut(mantissa, ".")
+	digits := strings.TrimLeft(whole+fraction, "0")
+	if digits == "" {
+		return "0"
+	}
+	power, _ := strconv.Atoi(exponent)
+	return fmt.Sprintf("%se%d", strings.TrimRight(digits, "0"), power+len(digits)-len(fraction))
+}
+
+// reyloSQLiteNumberArg binds a number as the integer or the float it is, or nil for a nil pointer.
+func reyloSQLiteNumberArg(v *json.Number) any {
+	if v == nil {
+		return nil
+	}
+	n, err := reyloSQLiteNumber(*v)
+	if err != nil {
+		return reyloUnwritten{err}
+	}
+	return n
+}
+
+// reyloSQLiteNumberMember is a number as a row's JSON has it, where 1.0 is a float.
+func reyloSQLiteNumberMember(v *json.Number) any {
+	if v == nil {
+		return nil
+	}
+	if _, err := reyloSQLiteNumber(*v); err != nil {
+		return reyloUnwritten{err}
 	}
 	return *v
 }

@@ -360,6 +360,9 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		// Its text, which Postgres reads a member of any type from.
 		return "string", nil
 	}
+	if m.pkg.dialect == "sqlite" && t.number() {
+		return m.file.named("encoding/json.Number"), nil
+	}
 	if m.pkg.dialect == "sqlite" && t.Kind == "union" {
 		if at.member {
 			// A number or text, as the row gives it.

@@ -125,6 +125,8 @@ Outside a `STRICT` table, a SQLite column is read as the type it's declared:
 
 A value the type can't hold is an error that names the column. A `check` on `typeof(…)` settles a column whose declaration doesn't, as `check (typeof(price) = 'integer')` does for a `NUMERIC` one.
 
+A `cast(price as numeric)`, a parameter written `:price::numeric`, and a member written `price numeric` that a `from` reads are each a `json.Number`: an integer, or a float, exactly. Any other text is an error that names it, where SQLite would read `abc` as 0.
+
 A parameter for a date or a UUID needs a cast to what the column holds, since SQLite compares its text as written and each driver writes a `time.Time` its own way:
 
 ```sql
