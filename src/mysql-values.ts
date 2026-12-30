@@ -4,7 +4,7 @@
 // digits, src/drivers-mysql.ts); a reader takes each driver's form of the value, and the raw one a
 // Standard Query's driver hands over.
 import type { Read, Write } from "./statement.ts";
-import { bigInteger, bitsInteger, DecodeError, float32s, truth, vectorText, writeJson } from "./values.ts";
+import { bigInteger, bitsInteger, bytesOf, DecodeError, float32s, truth, vectorText, writeJson } from "./values.ts";
 import { refuse, writeBytes } from "./writers.ts";
 
 /** A BIGINT as a BigInt, from its digits or the driver's own. */
@@ -21,6 +21,15 @@ export const readDocument: Read = (v, _, parsed) => (typeof v === "string" && !p
 
 /** Binary data. Bun.sql reads a BIT(1) as a truth value, whatever type the statement gives it. */
 export const readBytes: Read = (v) => (typeof v === "boolean" ? Uint8Array.of(+v) : v);
+
+/** The bytes a document holds as MySQL writes them there, by their protocol type and in base64, `base64:type15:AQI=`. Text of no such form is an argument of another type that `coalesce` picked, whose bytes a column gives. */
+export const readWrittenBytes: Read = (v) => {
+  const type = /^base64:type\d+:/.exec(v);
+  return type ? bytesOf(v.slice(type[0].length), "base64") : bytesOf(v, "utf8");
+};
+
+/** The truth value a document holds of a BIT(1), in the same form. */
+export const readWrittenBit: Read = (v, name) => (readWrittenBytes(v, name) as Uint8Array)[0] !== 0;
 
 /** A SET as a Set of its members. */
 export const readSet: Read = (v) => (typeof v === "string" ? new Set(v === "" ? [] : v.split(",")) : Array.isArray(v) ? new Set(v) : v);

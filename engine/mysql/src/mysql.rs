@@ -2157,11 +2157,19 @@ fn bit_results(q: &Query, raw: &MysqlDescribe, views: Option<&Views>, host: &Hos
 /// number, where `max`, `min`, `nullif` and a subquery return its bytes (measured on 8.4.11).
 pub(crate) const BIT_DIGITS: &[&str] = &["coalesce", "ifnull", "greatest", "least", "any_value"];
 
-/// Whether `e` calls one of [`BIT_DIGITS`].
+/// Whether a BIT that `e` gives is its number's digits: one that one of [`BIT_DIGITS`] returns, or any
+/// window call (`lag`, `max(…) over ()`), itself or through a NULLIF, an IF or a CASE that hands it
+/// back. An aggregate over one gives the bytes again.
 pub(crate) fn bit_digits(e: &Expr) -> bool {
     match e {
         Expr::Nested(inner) => bit_digits(inner),
-        Expr::Function(f) => BIT_DIGITS.contains(&builtin(f).as_str()),
+        Expr::Function(f) if f.over.is_some() => true,
+        Expr::Function(f) => match builtin(f).as_str() {
+            "nullif" => call_args(f).0.first().is_some_and(|e| bit_digits(e)),
+            "if" => call_args(f).0.into_iter().skip(1).any(bit_digits),
+            name => BIT_DIGITS.contains(&name),
+        },
+        Expr::Case { conditions, else_result, .. } => conditions.iter().map(|c| &c.result).chain(else_result.as_deref()).any(bit_digits),
         _ => false,
     }
 }

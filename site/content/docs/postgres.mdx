@@ -472,7 +472,7 @@ Inside JSON, a value has the type its column does, with your [codecs](/docs/conf
 | `oid` | text |
 | `point`, `box`, `circle`, and the other geometric types | Postgres's own text, such as `"(1.5,-2)"` |
 | PostGIS `geometry` | GeoJSON, without M coordinates, rounded to 15 decimal places |
-| A range type made with `create type`, or a type with no JSON cast, such as `sparsevec` | its text |
+| A range type made with `create type` | its text |
 | A non-finite float | the text `"NaN"`, `"Infinity"`, or `"-Infinity"` |
 
 <Pairs>

@@ -2286,6 +2286,14 @@ mod tests {
         let q = query("select json_object('c', coalesce(f.mask, f.mask), 'g', (greatest(f.mask, f.mask)), 'm', f.mask, 'n', nullif(f.mask, f.mask)) as o from flags f");
         let plan = plan(&q, &Columns::new());
         assert_eq!(plan.digits, vec![(0, 0), (0, 1)]);
+        // A window call's are too, and either's through what hands it back, but for an aggregate.
+        let digits = |value: &str| !super::plan(&query(&format!("select json_object('v', {value}) as o from flags f")), &Columns::new()).digits.is_empty();
+        for value in ["lag(f.mask) over ()", "max(f.mask) over ()", "nullif(coalesce(f.mask, f.mask), 5)", "if(f.id = 1, f.mask, any_value(f.mask))", "case when f.id = 1 then f.mask else (coalesce(f.mask, f.mask)) end"] {
+            assert!(digits(value), "{value}");
+        }
+        for value in ["max(f.mask)", "max(coalesce(f.mask, f.mask))", "if(coalesce(f.mask, f.mask), f.mask, f.mask)", "case coalesce(f.mask, f.mask) when 1 then f.mask end", "nullif(f.mask, coalesce(f.mask, f.mask))"] {
+            assert!(!digits(value), "{value}");
+        }
     }
 
     #[test]

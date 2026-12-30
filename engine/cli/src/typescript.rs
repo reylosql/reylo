@@ -674,9 +674,6 @@ pub(crate) fn text_codec(format: Option<&str>, dialect: Dialect, codecs: &Value)
         }
         let mut at = Map::new();
         at.insert("column".into(), column.into());
-        if dialect != Dialect::Postgres {
-            at.insert("base64".into(), true.into());
-        }
         at.extend(codec.map(|codec| ("codec".to_string(), codec)));
         return Some(at.into());
     }

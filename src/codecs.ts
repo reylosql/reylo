@@ -32,7 +32,7 @@ import { bareName, namedFields, type EngineType } from "./engine-type.ts";
 import { fromHex, fromWkb, toHex, toWkb, type Geometry } from "./geojson.ts";
 import { arrayWriter, writeDate, writeInterval } from "./postgres-values.ts";
 import type { Write } from "./statement.ts";
-import { columnKind, DecodeError, describe, duration, elementKind, isoYear, ParameterError, sameDecimal, textDecoder, vectorText, type Decoder, type Dialect, type JsonColumn, type JsonText, type Kind } from "./values.ts";
+import { bytesOf, columnKind, DecodeError, describe, duration, elementKind, isoYear, ParameterError, sameDecimal, vectorText, type Dialect, type JsonColumn, type JsonText } from "./values.ts";
 
 /** The `js.codecs` section as the engine parses it (engine/core/src/codecs.rs). */
 export type Codecs = {
@@ -222,7 +222,7 @@ export function textCodec(format: unknown, dialect: Dialect, codecs: Codecs): Js
   const type = typeof format === "string" ? columnOf(format, dialect) : undefined;
   if (type !== undefined) {
     const column = columnKind(type, dialect), codec = planOf(type, dialect, codecs);
-    return column === "text" && codec === undefined ? undefined : { column, ...(dialect === "postgres" ? {} : { base64: true as const }), ...(codec === undefined ? {} : { codec }) };
+    return column === "text" && codec === undefined ? undefined : { column, ...(codec === undefined ? {} : { codec }) };
   }
   const named = typeof format === "string" && Object.hasOwn(FORMATS, format) ? FORMATS[format]! : undefined;
   const f = format === "date-time" && dialect === "sqlserver" ? "zoned_datetime" : named;
@@ -511,23 +511,6 @@ export function decodeCodec(codec: Codec, v: unknown, column: string, libraries?
   }
 }
 
-const columnReaders = /* @__PURE__ */ new Map<Kind, Decoder>();
-/** The value of text inside a document as a column of its type gives one: by the column's own reader, and then its codecs. */
-export function decodeColumn({ column: kind, base64, codec }: JsonColumn, text: string, column: string, libraries?: Libraries): unknown {
-  let read = columnReaders.get(kind);
-  if (read === undefined) columnReaders.set(kind, (read = textDecoder(kind)));
-  const v = base64 ? bytesOf(text, kind) : read(text);
-  return codec === undefined ? v : decodePlan(codec, v, column, libraries);
-}
-
-/** The bytes MySQL writes inside a document as `base64:type15:…`, by their protocol type, and SQL Server as base64 alone, a BIT(1)'s as its truth value; text of neither form as it is. */
-function bytesOf(text: string, kind: Kind): unknown {
-  const m = /^(?:base64:type\d+:)?([A-Za-z0-9+/\s]*={0,2}\s*)$/.exec(text);
-  if (m === null) return text;
-  const bytes = fromBase64(m[1]!);
-  return kind === "bool" ? bytes[0] !== 0 : bytes;
-}
-
 /** Whether a plan's value is an array itself, an array's, a tuple's or a vector's, so that an array element is one value of it, not a further level of a Postgres array. */
 function nestsArray(plan: Plan): boolean {
   return typeof plan === "object" ? "array" in plan || "elements" in plan : VECTOR_CLASS[plan] !== undefined;
@@ -548,27 +531,27 @@ function vectorClass(codec: Codec, name: string, what: "Column" | "Parameter"): 
  * plan reaches into is copied, never changed: a Standard Query's `decode` is handed a driver's own
  * rows, which it gives back as they came.
  */
-export function decodePlan(plan: Plan, v: unknown, column: string, libraries?: Libraries): unknown {
+export function decodePlan(plan: Plan, v: unknown, column: string, libraries?: Libraries, inside?: string): unknown {
   if (v === null || v === undefined) return v;
-  if (typeof plan === "string") return decodeCodec(plan, v, column, libraries);
+  if (typeof plan === "string") return decodeCodec(plan, v, column, libraries, inside);
   if ("geometry" in plan) return decodeGeometry(plan, v, column);
   if ("array" in plan) {
     // An element may be an array itself, in a Postgres array of any depth.
-    const element = (e: unknown): unknown => (Array.isArray(e) && !nestsArray(plan.array) ? e.map(element) : decodePlan(plan.array, e, column, libraries));
+    const element = (e: unknown): unknown => (Array.isArray(e) && !nestsArray(plan.array) ? e.map(element) : decodePlan(plan.array, e, column, libraries, inside));
     return Array.isArray(v) ? v.map(element) : v;
   }
-  if ("elements" in plan) return Array.isArray(v) ? v.map((e, i) => (plan.elements[i] == null ? e : decodePlan(plan.elements[i], e, column, libraries))) : v;
+  if ("elements" in plan) return Array.isArray(v) ? v.map((e, i) => (plan.elements[i] == null ? e : decodePlan(plan.elements[i], e, column, libraries, inside))) : v;
   if (typeof v !== "object") return v;
   if ("fields" in plan) {
     // A spread copies a field named `__proto__` as the own property it is, which an assignment then
     // reaches; a field the object lacks is left out, though `in` finds `__proto__` on every object.
     const o = { ...(v as Record<string, unknown>) };
-    for (const [name, p] of Object.entries(plan.fields)) if (Object.hasOwn(o, name)) o[name] = decodePlan(p, o[name], column, libraries);
+    for (const [name, p] of Object.entries(plan.fields)) if (Object.hasOwn(o, name)) o[name] = decodePlan(p, o[name], column, libraries, inside);
     return o;
   }
   const u = v as { tag?: unknown; value: unknown };
   const p = typeof u.tag === "string" ? plan.tags[u.tag] : undefined;
-  return p === undefined ? u : { ...u, value: decodePlan(p, u.value, column, libraries) };
+  return p === undefined ? u : { ...u, value: decodePlan(p, u.value, column, libraries, inside) };
 }
 
 const tag = (v: unknown) => Object.prototype.toString.call(v);
@@ -651,7 +634,8 @@ export function encodeCodec(codec: Codec, v: unknown, name: string, dialect: Dia
     }
     case "bytes:string": {
       if (typeof v !== "string" || !/^[A-Za-z0-9+/]*={0,2}$/.test(v) || v.length % 4 === 1) throw refuse("binary data as its base64");
-      return fromBase64(v);
+      // A copy, since a Buffer may share its memory with others, which a driver may bind.
+      return new Uint8Array(bytesOf(v, "base64"));
     }
     default: {
       const cls = TEMPORAL[codec]!;
@@ -858,13 +842,13 @@ export function encodePlan(plan: Plan, v: unknown, name: string, dialect: Dialec
   return p === undefined ? u : { ...u, value: encodePlan(p, u.value, name, dialect, libraries) };
 }
 
-// Base64 through the runtime's own: Uint8Array's toBase64 and fromBase64 where it has them (Node
-// 25 and later, Bun), Buffer where it is Node 24, and btoa and atob, which every runtime has.
-type B64 = { prototype: { toBase64?: (this: Uint8Array) => string }; fromBase64?: (s: string) => Uint8Array };
+// Base64 through the runtime's own: Uint8Array's toBase64 where it has it (Node 25 and later,
+// Bun), Buffer where it is Node 24, and btoa, which every runtime has.
+type B64 = { prototype: { toBase64?: (this: Uint8Array) => string } };
 type BufferClass = { from(data: Uint8Array | string, encoding?: string): Uint8Array & { toString(encoding: string): string } };
 const U8 = Uint8Array as unknown as B64;
 const NodeBuffer = /* @__PURE__ */ (() => (globalThis as { Buffer?: BufferClass }).Buffer)();
-const g = globalThis as unknown as { btoa(s: string): string; atob(s: string): string };
+const g = globalThis as unknown as { btoa(s: string): string };
 
 function base64(bytes: Uint8Array): string {
   if (U8.prototype.toBase64) return U8.prototype.toBase64.call(bytes);
@@ -872,10 +856,4 @@ function base64(bytes: Uint8Array): string {
   let s = "";
   for (const b of bytes) s += String.fromCharCode(b);
   return g.btoa(s);
-}
-
-function fromBase64(text: string): Uint8Array {
-  if (U8.fromBase64) return U8.fromBase64(text);
-  if (NodeBuffer) return new Uint8Array(NodeBuffer.from(text, "base64"));
-  return Uint8Array.from(g.atob(text), (c) => c.charCodeAt(0));
 }

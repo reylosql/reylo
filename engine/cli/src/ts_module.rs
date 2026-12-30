@@ -621,11 +621,17 @@ pub(crate) fn reads_exactly(kind: &str, plan: &Value) -> bool {
     leaves.into_iter().filter_map(Value::as_str).any(|at| is_decimal_leaf(at) || at == "unrounded" || (at == "bigint" && kind != "json"))
 }
 
-/// Whether a plan reads text as a column's own reader does (src/values.ts, `isColumn`).
-pub(crate) fn holds_column(plan: &Value) -> bool {
+/// The kinds of the columns' values a plan reads, each once (src/values.ts, `columnsOf`).
+pub(crate) fn plan_columns(plan: &Value) -> Vec<&str> {
     let mut leaves = Vec::new();
     plan_leaves(plan, &mut leaves);
-    leaves.into_iter().any(Value::is_object)
+    let mut kinds: Vec<&str> = Vec::new();
+    for kind in leaves.into_iter().filter_map(|leaf| leaf["column"].as_str()) {
+        if !kinds.contains(&kind) {
+            kinds.push(kind);
+        }
+    }
+    kinds
 }
 
 /// Whether a plan's string names a codec: a decimal's or that of text.

@@ -162,6 +162,7 @@ test("Postgres: binary data, vectors, ranges, network addresses and money inside
     each: `select ${keys.join(", ")}, json_build_object(${pairs}) as doc, jsonb_build_object(${pairs}) as docb, json_build_array(json_build_object(${pairs})) as docs from kinds order by n\n`,
     lone: `select ${lone.join(", ")}, ${lone.map((key) => `to_json(${key}) as ${key}_json, to_jsonb(${key}) as ${key}_jsonb`).join(", ")} from kinds order by n\n`,
     grouped: `select jsonb_agg(jsonb_build_object(${pairs}) order by n) as rows from kinds\n`,
+    endless: `select jsonb_build_object('list', jsonb_build_array(daterange('2026-01-01', 'infinity'))) as doc\n`,
     // Text beside it under one key, which nothing tells from the bytes' own, leaves both as they are.
     mixed: `select jsonb_build_object('v', case when n = 1 then raw::text else '\\x01' end, 'w', case when n = 1 then to_jsonb(raw) else to_jsonb('\\x01'::text) end) as doc from kinds where n = 1\n`,
   };
@@ -185,6 +186,8 @@ test("Postgres: binary data, vectors, ranges, network addresses and money inside
           for (const values of (await on(db).run(queries.lone!)) as any[]) for (const key of lone) for (const at of ["json", "jsonb"]) assert.deepEqual(shown(values[`${key}_${at}`]), shown(values[key]), `${key}_${at}`);
           assert.deepEqual(shown(((await on(db).run(queries.grouped!)) as any).rows), values);
           if (output === "hex") assert.deepEqual((await on(db).run(queries.mixed!) as any)[0].doc, { v: "\\x00015cff27", w: "\\x00015cff27" });
+          // A bound no class holds is refused with its place in the document.
+          if (codecs) await assert.rejects(async () => on(db).run(queries.endless!), /Column "doc" holds, inside its JSON at \/list\/0, "infinity", which no Temporal\.PlainDate holds/);
         }
       }
     }
@@ -244,6 +247,8 @@ test("MySQL: binary data and bits inside JSON are the bytes and the truth value 
   const files = {
     each: `select ${keys.join(", ")}, json_object(${keys.map((key) => `'${key}', ${key}`).join(", ")}) as doc from files order by id\n`,
     all: `select json_arrayagg(hash) as hashes, json_arrayagg(flag) as flags from files where id = 1\n`,
+    // An argument of another type is written as it is, and a column gives its text's bytes.
+    picked: `select id, coalesce(hash, id) as n, coalesce(code, 'a+b=') as t, ifnull(code, 'abcd') as i, json_object('n', coalesce(hash, id), 't', coalesce(code, 'a+b='), 'i', ifnull(code, 'abcd')) as doc from files order by id\n`,
   };
   try {
     for (const [coded, bytes] of [[false, "Uint8Array"], [true, "string"]] as const) {
@@ -253,12 +258,17 @@ test("MySQL: binary data and bits inside JSON are the bytes and the truth value 
       assert.equal(row(declared["each.sql"]!), `{ ${type.slice(2, -2)}; doc: ${type} }`);
       assert.equal(row(declared["all.sql"]!), `{ hashes: (${bytes} | null)[] | null; flags: (boolean | null)[] | null }`);
       await closeSessions();
-      const [each, all] = [await built(root, "each", files.each), await built(root, "all", files.all)];
+      const [each, all, picked] = [await built(root, "each", files.each), await built(root, "all", files.all), await built(root, "picked", files.picked)];
       for (const db of [own.db, mariadb]) {
         const rows = (await on(db).run(each)) as any[];
         assert.equal(rows.length, 3);
         for (const { doc, ...columns } of rows) assert.deepEqual(shown(doc), shown(columns));
         assert.equal(rows[0].doc.body.length, coded ? 400 : 300);
+        // The class the driver gives bytes in, which JSON.stringify writes by.
+        if (!coded) assert.equal(JSON.stringify(rows[0].doc.hash), JSON.stringify(rows[0].hash));
+        const mixed = (await on(db).run(picked)) as any[];
+        for (const { doc, id: _, ...columns } of mixed) assert.deepEqual(shown(doc), shown(columns));
+        assert.deepEqual(shown(mixed[2].doc), coded ? { n: "Mw==", t: "YStiPQ==", i: "YWJjZA==" } : { n: "Uint8Array 51", t: "Uint8Array 97,43,98,61", i: "Uint8Array 97,98,99,100" });
         assert.deepEqual(shown(await on(db).run(all)), { hashes: [coded ? "AP8=" : "Uint8Array 0,255"], flags: [true] });
       }
     }

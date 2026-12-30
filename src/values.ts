@@ -94,11 +94,10 @@ export type JsonText = "instant" | "zoned_datetime" | "datetime" | "date" | "tim
 
 /**
  * Text inside a JSON value that a column of its type gives as another value, read as that column's is:
- * the column's kind, whose reader takes the text its database writes for it, `base64` where the
- * database writes that inside a document in place of its bytes, and the codecs `js.codecs` gives the
- * column (src/codecs.ts, `textCodec`).
+ * by the reader of the column's kind (src/pieces.ts, `columnNumbersReader`), and then the codecs
+ * `js.codecs` gives the column (src/codecs.ts, `textCodec`).
  */
-export type JsonColumn = { readonly column: Kind; readonly base64?: true; readonly codec?: Plan };
+export type JsonColumn = { readonly column: Kind; readonly codec?: Plan };
 
 /** The text Postgres writes inside a document for a decimal's NaN and infinities, which a decimal column's text is too. */
 export const NON_FINITE_TEXT: readonly string[] = ["NaN", "Infinity", "-Infinity"];
@@ -1244,6 +1243,13 @@ export function postgresInterval(text: string): string {
   return m[1] === "+" ? m[2]! : m[2]!.replace(/(\d+(?:[.,]\d+)?)([YMWDHS])/gi, "-$1$2");
 }
 
+/** The kinds of the columns' values a plan reads, each once. */
+export function columnsOf(at: JsonNumbers): Kind[] {
+  const kinds = new Set<Kind>();
+  holdsLeaf(at, (at) => (isColumn(at) && kinds.add(at.column), false));
+  return [...kinds];
+}
+
 type BufferClass = { from(data: string, encoding: string): Uint8Array; isBuffer(v: unknown): boolean };
 const NodeBuffer = /* @__PURE__ */ (() => (globalThis as { Buffer?: BufferClass }).Buffer)();
 // TextDecoder is a global in every runtime Reylo supports; it is typed here rather than through
@@ -1255,7 +1261,15 @@ let utf8Decoder: { decode(bytes: Uint8Array): string } | undefined;
 export function utf8(bytes: Uint8Array): string {
   return NodeBuffer?.isBuffer(bytes) ? (bytes as Uint8Array & { toString(encoding: string): string }).toString("utf8") : (utf8Decoder ??= new Utf8("utf-8", { ignoreBOM: true })).decode(bytes);
 }
-const fromHex = (Uint8Array as unknown as { fromHex?: (hex: string) => Uint8Array }).fromHex;
+const { fromHex, fromBase64 } = Uint8Array as unknown as { fromHex?: (hex: string) => Uint8Array; fromBase64?: (text: string) => Uint8Array };
+
+/** The bytes base64 text spells, or the ones UTF-8 text is, in the class the drivers give bytes in. */
+export function bytesOf(text: string, encoding: "base64" | "utf8"): Uint8Array {
+  if (NodeBuffer) return NodeBuffer.from(text, encoding);
+  const g = globalThis as unknown as { TextEncoder: new () => { encode(text: string): Uint8Array }; atob(text: string): string };
+  if (encoding === "utf8") return new g.TextEncoder().encode(text);
+  return fromBase64 ? fromBase64(text) : Uint8Array.from(g.atob(text), (c) => c.charCodeAt(0));
+}
 
 /** bytea's text: hex (`\x0102ff`, the server's default) or the escape format (`bytea_output = escape`). */
 export function bytea(x: string): Uint8Array {
