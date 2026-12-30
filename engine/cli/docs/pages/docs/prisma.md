@@ -280,17 +280,20 @@ To update only the fields a request sends, merge a JSON patch with `jsonb_popula
 Postgres:
 
 ```sql
-update users u
-set (name, email) = (
-  select p.name, p.email
-  from jsonb_populate_record(u, :patch::jsonb('{
+with input as (
+  select :patch::jsonb('{
     "type": "object",
     "properties": {
       "name": { "type": ["string", "null"] },
       "email": { "type": "string" }
     },
     "additionalProperties": false
-  }')) p
+  }') as patch
+)
+update users u
+set (name, email) = (
+  select p.name, p.email
+  from input, jsonb_populate_record(u, input.patch) p
 )
 where u.id = :id
 returning u.id, u.name, u.email
@@ -310,7 +313,7 @@ returning u.id, u.name, u.email
 } | null
 ```
 
-For one optional field, use [a nullable parameter](https://reylo.dev/docs/typescript/inference#nullable-parameters) with `coalesce(:name::nullable(text), name)`. For `createMany` or batched upserts, unpack a JSON array with `jsonb_to_recordset()` for [bulk inserts](https://reylo.dev/docs?example=bulk-inserts#inference).
+For one optional field, use [a nullable parameter](https://reylo.dev/docs/typescript/inference#nullable-parameters) with `coalesce(:name::nullable(text), name)`. For `createMany` or batched upserts, unpack a JSON array with `jsonb_to_recordset()` for [bulk inserts](https://reylo.dev/docs/typescript/inference#bulk-inserts).
 
 ### Quick reference
 

@@ -216,8 +216,21 @@ pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, 
 pub struct Features {
     pub options: Options,
     pub jiff: bool,
+    /// Whether a duration is sqlx's own type though jiff is on: the crate asks for no date library, so
+    /// another crate in the build turned jiff on, and built alone its durations are sqlx's.
+    pub sqlx_durations: bool,
     /// What the project file asks for, which an error names where its feature is off.
     pub codecs: RustCodecs,
+}
+
+/// Whether an analysis holds a duration anywhere, the one date or time sqlx has a type of its own for.
+#[doc(hidden)]
+pub fn holds_duration(analysis: &Value) -> bool {
+    match analysis {
+        Value::Object(map) => map.get("kind").is_some_and(|kind| kind == "duration") || map.values().any(holds_duration),
+        Value::Array(items) => items.iter().any(holds_duration),
+        _ => false,
+    }
 }
 
 /// Every crate `reylo`'s features turn on. Several may hold one family, since Cargo merges the features
@@ -257,6 +270,17 @@ impl Enabled {
 
     fn first(self, family: &[&'static str]) -> Option<&'static str> {
         family.iter().copied().find(|name| self.has(name))
+    }
+
+    /// Whether the crate's own manifest says more than these do of the types a statement takes: two crates
+    /// of one family are on, or jiff is and the statement holds a `duration` ([`Features::sqlx_durations`]).
+    pub fn needs_own(self, duration: bool) -> bool {
+        self.ambiguous() || duration && self.has("jiff")
+    }
+
+    #[cfg(feature = "analyze")]
+    pub(crate) fn dates(self) -> bool {
+        self.first(Self::DATES).is_some()
     }
 
     /// Whether two crates of one family are on, one of which another crate in the build may have turned on.
@@ -303,13 +327,13 @@ impl Enabled {
             bit_vec: self.has("bit-vec"),
             sqlx_0_8: self.has("sqlx_0_8"),
         };
-        Features { options, jiff: dates == Some("jiff"), codecs }
+        Features { options, jiff: dates == Some("jiff"), sqlx_durations: false, codecs }
     }
 }
 
 impl From<Options> for Features {
     fn from(options: Options) -> Self {
-        Features { options, jiff: false, codecs: RustCodecs::default() }
+        Features { options, jiff: false, sqlx_durations: false, codecs: RustCodecs::default() }
     }
 }
 

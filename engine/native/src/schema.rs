@@ -369,7 +369,7 @@ fn quote_bracket(name: &str) -> String {
 
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite", feature = "sqlserver"))]
 fn is_connection_failure(err: &crate::Failure) -> bool {
-    matches!(err, crate::Failure::Unreachable(_) | crate::Failure::Refused(_) | crate::Failure::NotMysql(_) | crate::Failure::Locked(_))
+    err.unreachable() || matches!(err, crate::Failure::Locked(_))
 }
 
 #[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlite", feature = "sqlserver"))]
