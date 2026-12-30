@@ -310,7 +310,7 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
         }
         // The same holds for limits written on a member, such as varbinary(16).
         if let Some((k, a, b)) = typed.iter().find_map(|(k, p)| {
-            let (a, b) = narrowest.members.iter().zip(&p.members).find(|(a, b)| !crate::structured::same_modifiers(&a.written, &b.written, dialect))?;
+            let (a, b) = narrowest.members.iter().zip(&p.members).find(|(a, b)| !crate::structured::same_modifiers(a, b, dialect))?;
             Some((*k, &a.written, &b.written))
         }) {
             let p = &lexed.placeholders[k];

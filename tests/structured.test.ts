@@ -524,6 +524,67 @@ test("Postgres: a member's time is cut to its type and its decimal refused past 
   }
 });
 
+test("Postgres: a member and its column agree by their base types and limits, through domains", { skip: pgLive }, async () => {
+  const pg = await postgresDatabase("reylo_domain_members", `
+    create domain cents as numeric(10,2);
+    create domain price as cents;
+    create domain code as varchar(4);
+    create domain valid_code as code not null check (value <> 'BAD');
+    create table codes (tag valid_code default 'AB');
+    create table tags (tag varchar(4) not null default 'OK');
+    create table notes (tag varchar(4), doc json);
+    create domain fixed_code as char(4);
+    create table defaults (tag char(4) default 'ABCD', flags bit(4) default B'1011');
+    create domain ms as timestamp(3);
+    create domain required as int not null;
+    create domain key_id as required;
+    create table keys (id key_id);
+    create schema other;
+    create domain other.cents as numeric(10,3);
+    create table items (amount price not null, tag code, at ms, total numeric);
+  `);
+  const root = project("postgres");
+  try {
+    const one = await built(root, pg.url, "one", "insert into items :r::row(amount price not null, tag code, at ms) returning amount, tag, at::text");
+    const r = { amount: "1.23", tag: "ABCD", at: "2026-10-20T23:59:59.9996" };
+    assert.deepEqual({ ...(await on(pg.sql).run(one, { r })) }, { amount: "1.23", tag: "ABCD", at: "2026-10-20 23:59:59.999" });
+    await assert.rejects(async () => on(pg.sql).run(one, { r: { ...r, tag: "ABCD " } }), /"tag".*at most 4 characters/);
+    const optional = await built(root, pg.url, "optional", "insert into codes :r::rows(tag? valid_code not null) returning tag");
+    assert.deepEqual(plain(await on(pg.sql).run(optional, { r: [{}, { tag: "XY" }] })), [{ tag: "AB" }, { tag: "XY" }]);
+    const stricter = await built(root, pg.url, "stricter", "insert into tags :r::row(tag? valid_code not null) returning tag");
+    assert.deepEqual({ ...(await on(pg.sql).run(stricter, { r: {} })) }, { tag: "OK" });
+    await assert.rejects(async () => on(pg.sql).run(stricter, { r: { tag: "BAD" } }), /valid_code_check/);
+    const notes = await built(root, pg.url, "notes", "insert into notes :r::row(tag valid_code) returning tag");
+    assert.deepEqual({ ...(await on(pg.sql).run(notes, { r: {} })) }, { tag: null });
+    await assert.rejects(async () => on(pg.sql).run(notes, { r: { tag: null } }), /domain valid_code does not allow null/);
+    const docs = await built(root, pg.url, "docs", "insert into notes :r::rows(tag valid_code, doc json) returning doc::text as sent");
+    const doc = { longkey: 1, a: 2 };
+    assert.deepEqual(plain(await on(pg.sql).run(docs, { r: [{ doc }, { doc, tag: "OK" }] })), [{ sent: JSON.stringify(doc) }, { sent: JSON.stringify(doc) }]);
+    const defaults = await built(root, pg.url, "defaults", "insert into defaults :r::rows(tag fixed_code, flags bit(4)) returning tag::text, flags::text");
+    assert.deepEqual(plain(await on(pg.sql).run(defaults, { r: [{}] })), [{ tag: "ABCD", flags: "1011" }]);
+    const many = await built(root, pg.url, "many", "insert into items :r::rows(tag varchar(4), amount public.cents not null) returning amount");
+    assert.deepEqual(plain(await on(pg.sql).run(many, { r: [{ amount: "1.20" }] })), [{ amount: "1.20" }]);
+    await assert.rejects(async () => on(pg.sql).run(many, { r: [{ amount: "1.235" }] }), /"amount".*would be rounded/);
+    assert.deepEqual((await analysis(root, pg.url, "select a.v from :p::rows(v price) a cross join :p::rows(v numeric(10,2)) b")).diagnostics, []);
+    const nullable = await analysis(root, pg.url, "insert into keys :r::row(id key_id)");
+    assert.ok(nullable.diagnostics.some((d) => d.code === 21 && d.message.includes("keys.id is not null")));
+    for (const [list, wrong] of [
+      ["amount other.cents not null", "other.cents"],
+      ["amount numeric not null", "numeric"],
+      ["amount price not null, total cents", "cents"],
+      ["amount price not null, tag varchar(3)", "varchar(3)"],
+      ["amount price not null, at timestamp(2)", "timestamp(2)"],
+    ] as const) {
+      const sql = `insert into items :r::rows(${list})`;
+      const { diagnostics } = await analysis(root, pg.url, sql);
+      assert.deepEqual(diagnostics.map((d) => [d.code, sql.slice(d.start, d.start + d.length)]), [[21, wrong]], sql);
+    }
+  } finally {
+    await closeSessions();
+    await pg.drop();
+  }
+});
+
 test("Postgres: an omitted numeric scale agrees with zero in a column list and at another use", { skip: pgLive }, async () => {
   const pg = await postgresDatabase("reylo_scale", "create table prices (amount numeric(12,0))");
   const root = project();
