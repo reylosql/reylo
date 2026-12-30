@@ -14,6 +14,7 @@ import (
 	"iter"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"unicode/utf8"
@@ -269,6 +270,14 @@ func reyloNamed(parameter string, v any) any {
 	return v
 }
 
+// reyloNoNulls is a list as it is sent, or an error where it has a null at null, which is -1 for none.
+func reyloNoNulls(null int, v any) any {
+	if _, ok := v.(reyloUnwritten); !ok && null >= 0 {
+		return reyloUnwritten{fmt.Errorf("element %d: null, which it takes none of", null+1)}
+	}
+	return v
+}
+
 // reyloOrEmpty is s, or an empty slice for nil, which a parameter that takes no null binds as empty.
 func reyloOrEmpty[S ~[]E, E any](s S) S {
 	if s == nil {
@@ -431,6 +440,13 @@ func reyloScanAs[T any](dst *T, read func(format int16, src []byte, dst *T) erro
 				*dst = v.Slice()
 				return nil
 			}
+			if _, ok := v.(interface{ Indices() []int32 }); ok {
+				// Its sparse one, whose text Postgres's is.
+				return read(pgtype.TextFormatCode, []byte(fmt.Sprint(v)), dst)
+			}
+		case int64:
+			// An xid's or a cid's number.
+			return read(pgtype.TextFormatCode, strconv.AppendInt(nil, v, 10), dst)
 		}
 		return fmt.Errorf("reylo: pgx gave %T where a value's own text or bytes were expected", src)
 	})

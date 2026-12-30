@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // header opens every file the generator writes, in the form Go's tools recognize as generated.
@@ -338,7 +339,7 @@ func (m *mapper) scanRow(q query, from string, cols []column, targets []string) 
 
 // selectsAll matches a statement that may return every column of a table, in the table's own order: one
 // with a * nothing is multiplied by after it, but count(*)'s, or with TABLE.
-var selectsAll = regexp.MustCompile(`(?im)(?:[^(/\s]|\*/)\s*\*\s*(?:\z|[,;)]|--|/\*|(?:from|into|where|union|except|intersect|order|limit|offset|fetch|for|group|having|window|option)\b)|\btable\s`)
+var selectsAll = regexp.MustCompile(`(?im)(?:[^(/\s]|\*/)\s*\*\s*(?:\z|[,;)]|--|#|/\*|(?:from|into|where|union|except|intersect|order|limit|offset|fetch|for|group|having|window|option)\b)|\btable\s`)
 
 // scan is what a row's Scan fills for a column: the row's field where the driver's value converts
 // to it, else the field through one of reylo.go's readers.
@@ -480,7 +481,7 @@ func (m *mapper) named(s Slot, goType, field, arg string) string {
 		return name
 	}
 	where := strconv.Quote(fmt.Sprintf("%s: parameter :%s", m.file.source, s.Name))
-	arg = m.noNulls(goType, field, arg)
+	arg = m.noNulls(s.Type, goType, field, arg)
 	if v := valid(goType, field); v != "" {
 		return fmt.Sprintf("%s(%s, %s, %s)", use("reyloNotNull"), where, v, arg)
 	}
@@ -490,22 +491,43 @@ func (m *mapper) named(s Slot, goType, field, arg string) string {
 	return arg
 }
 
-// noNulls is a list's bound value arg, or an error where one of its elements, which can't be null, is one.
-func (m *mapper) noNulls(goType, field, arg string) string {
-	list, pointer := strings.CutPrefix(goType, "*")
-	each, ok := strings.CutPrefix(list, "[]")
-	if deep, isDeep := strings.CutPrefix(goType, "pgtype.Array["); isDeep {
-		each, ok, field = strings.TrimSuffix(deep, "]"), true, field+".Elements"
-	}
-	if !ok || valid(each, "v") == "" {
+// noNulls is a Postgres array's bound value arg, or an error where one of its elements is a null, a nil slice
+// among them, and none can be: a parameter's of its own, where a row member's may be.
+func (m *mapper) noNulls(t *Type, goType, field, arg string) string {
+	if t = valueKind(t); m.pkg.target != pgx || t == nil || t.Kind != "array" || t.Element == nil || t.Element.Nullable {
 		return arg
 	}
-	m.pkg.uses["reyloNoNulls"], m.file.imports["slices"] = true, true
-	if pointer {
-		m.pkg.uses["reyloListOf"] = true
-		field = "reyloListOf(" + field + ")"
+	list, pointer := strings.CutPrefix(goType, "*")
+	each, elements, held := "", field, ""
+	if e, ok := strings.CutPrefix(list, "[]"); ok {
+		each, held = e, "reyloListOf"
+	} else if e, ok := strings.CutPrefix(list, "pgtype.Array["); ok {
+		each, held = strings.TrimSuffix(e, "]"), "reyloElementsIn"
+		if !pointer {
+			elements += ".Elements"
+		}
 	}
-	return fmt.Sprintf("reyloNoNulls(slices.IndexFunc(%s, func(v %s) bool { return !%s }), %s)", field, each, valid(each, "v"), arg)
+	test := valid(each, "v")
+	if isSlice(each) || each == "json.RawMessage" {
+		test = "v != nil"
+	}
+	if test == "" {
+		return arg
+	}
+	if pointer {
+		m.pkg.uses[held] = true
+		elements = held + "(" + field + ")"
+	}
+	m.pkg.uses["reyloNoNulls"], m.file.imports["slices"] = true, true
+	return fmt.Sprintf("reyloNoNulls(slices.IndexFunc(%s, func(v %s) bool { return %s }), %s)", elements, each, negated(test), arg)
+}
+
+// negated is a test valid gives, turned round.
+func negated(test string) string {
+	if v, ok := strings.CutSuffix(test, " != nil"); ok {
+		return v + " == nil"
+	}
+	return "!" + test
 }
 
 // orEmpty is a list for a parameter that takes no null: an empty one for nil.
@@ -523,6 +545,8 @@ func valid(goType, v string) string {
 	switch {
 	case strings.HasPrefix(goType, "netip."):
 		return v + ".IsValid()"
+	case goType == "net.HardwareAddr":
+		return v + " != nil"
 	case strings.HasPrefix(goType, "pgtype.") && !isSlice(goType):
 		return v + ".Valid"
 	}
@@ -594,6 +618,11 @@ func (m *mapper) written(s Slot, goType, field string) string {
 		return field
 	}
 	switch {
+	case t.Kind == "float" && m.pkg.dialect == "sqlite":
+		if !strings.HasPrefix(goType, "*") {
+			field = "&" + field
+		}
+		return use("reyloSQLiteFloat", field)
 	case t.Kind == "enum" && t.Label == "enum":
 		m.checkLabels(goType, t)
 		if strings.HasPrefix(goType, "*") {
@@ -651,7 +680,7 @@ func (m *mapper) member(s Slot, goType, field string) string {
 	} else {
 		value = m.sqlMember(s.Type, goType, field)
 	}
-	out := fmt.Sprintf("{name: %q, value: %s", s.Name, m.noNulls(goType, given, value))
+	out := fmt.Sprintf("{name: %q, value: %s", s.Name, m.noNulls(s.Type, goType, given, value))
 	switch {
 	case s.Nullable:
 		out += ", null: true"
@@ -670,6 +699,13 @@ func (m *mapper) objectOf(t *Type, goType string) string {
 	}
 	if held, ok := strings.CutPrefix(goType, "*"); ok {
 		return use("reyloObjectOrNull") + "(" + m.objectOf(t, held) + ")"
+	}
+	if element, ok := strings.CutPrefix(goType, "pgtype.Array["); ok {
+		leaf := t.Element.Type
+		for m.pkg.deep(leaf) {
+			leaf = leaf.Element.Type
+		}
+		return use("reyloObjectsIn") + "(" + m.objectOf(leaf, strings.TrimSuffix(element, "]")) + ")"
 	}
 	if element, ok := strings.CutPrefix(goType, "[]"); ok {
 		return use("reyloObjectsOf") + "(" + m.objectOf(t.Element.Type, element) + ")"
@@ -894,10 +930,11 @@ func sortedImports(imports map[string]bool) []string {
 	return append(std, other...)
 }
 
-// goString writes the statement as a raw string where it can, and quoted where it holds a backquote.
+// goString writes the statement as a raw string where it can, and quoted where it holds a backquote, or what a
+// raw string can't: Go drops a carriage return from one, and takes no byte order mark in it.
 func goString(s string) string {
 	s = strings.TrimRight(s, "\n")
-	if !strings.Contains(s, "`") {
+	if !strings.ContainsAny(s, "`\r\ufeff\x00") && utf8.ValidString(s) {
 		return "`" + s + "`"
 	}
 	return strconv.Quote(s)

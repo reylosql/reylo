@@ -65,7 +65,7 @@ A package is written whole, so a path to one `.sql` file writes its whole direct
 
 ## Types
 
-A value that may be null is a pointer; a slice or raw JSON is nil for null, and a nil slice given for a parameter that takes no null binds as an empty one. A type with no Go mapping stops the run and says to cast it in the statement, as `doc::text`. On Postgres that's only a row of no declared type, as `row(1, 'a')` gives.
+A value that may be null is a pointer; a slice or raw JSON is nil for null, and a nil slice given for a parameter that takes no null binds as an empty one. A type with no Go mapping stops the run and says to cast it in the statement, as `doc::text`. On Postgres that's a row of no declared type, as `row(1, 'a')` gives, an array of a domain over an array, and a parameter for a domain that may be over `real[]` or `vector`, or over `boolean[]` or `varbit`, which the type Reylo infers doesn't tell apart.
 
 | Database type | Go |
 | --- | --- |
@@ -214,7 +214,7 @@ Set `sqlcommenter: false` in `.reylo.yaml` to leave it out.
 ### Errors
 
 - **A value that can't be sent** is an error that names its parameter, and nothing runs: `insert_user.sql: parameter :profile: json: unsupported value: NaN`.
-- **A null for a parameter that takes none** is one too, such as an unset `pgtype.Numeric` or `netip.Prefix`.
+- **A null for a parameter that takes none** is one too, such as an unset `pgtype.Numeric` or `netip.Prefix`, one of those in a list, or a `NaN` on SQLite, which would store it as NULL.
 - **A value that can't be read** names its statement and its column.
 - **The database's own errors** are the driver's, so `errors.As` finds a `*pgconn.PgError`.
 

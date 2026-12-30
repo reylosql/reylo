@@ -379,6 +379,17 @@ func reyloSQLiteBool(src any) (bool, error) {
 	return false, fmt.Errorf("reylo: the driver gave %T where a BOOLEAN was expected", src)
 }
 
+// reyloSQLiteFloat is a float, or nil for a nil pointer. SQLite stores a NaN as NULL.
+func reyloSQLiteFloat(v *float64) any {
+	switch {
+	case v == nil:
+		return nil
+	case math.IsNaN(*v):
+		return reyloUnwritten{errors.New("SQLite holds no NaN")}
+	}
+	return *v
+}
+
 // reyloSQLiteReal is a member's REAL as JSON has it: SQLite reads a number past float64's range as an
 // infinity, and has no NaN.
 func reyloSQLiteReal(v *float64) any {

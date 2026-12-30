@@ -5,26 +5,61 @@ import (
 	"errors"
 	"net/url"
 	"os"
+	"slices"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	pgxvec "github.com/pgvector/pgvector-go/pgx"
 
 	"github.com/reylosql/reylo/go/e2e/matrix"
 	"github.com/reylosql/reylo/go/e2e/matrixdb/postgres"
 )
 
-// TestPostgres runs the matrix each way pgx sends a statement, in sessions of different zones.
+// register tells a connection of each type the database defines that pgx can load, as a program may, whose values
+// then arrive in binary.
+func register(t *testing.T, conn *pgx.Conn) {
+	rows, err := conn.Query(t.Context(), "select oid::regtype::text from pg_type where typnamespace = 'public'::regnamespace and typname !~ '^_?(in|out|nn)_|geo|box|raster'")
+	if err != nil {
+		t.Fatal(err)
+	}
+	names, err := pgx.CollectRows(rows, pgx.RowTo[string])
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := pgxvec.RegisterTypes(t.Context(), conn); err != nil {
+		t.Fatal(err)
+	}
+	// One made of others loads once they have.
+	all := len(names)
+	for before := 0; before != len(names); {
+		before = len(names)
+		names = slices.DeleteFunc(names, func(name string) bool {
+			own, err := conn.LoadType(t.Context(), name)
+			if err == nil {
+				conn.TypeMap().RegisterType(own)
+			}
+			return err == nil
+		})
+	}
+	if len(names) > all/4 {
+		t.Fatalf("%d types of %d can't be loaded: %v", len(names), all, names)
+	}
+}
+
+// TestPostgres runs the matrix each way pgx sends a statement, in sessions of different zones, and once on a
+// connection the program registered the database's types on.
 func TestPostgres(t *testing.T) {
 	modes := map[string]func(t *testing.T) matrix.Conn{}
 	for name, how := range map[string]struct {
 		mode pgx.QueryExecMode
 		zone string
 	}{
-		"cached":    {pgx.QueryExecModeCacheStatement, "UTC"},
-		"described": {pgx.QueryExecModeCacheDescribe, "Asia/Kolkata"},
-		"exec":      {pgx.QueryExecModeExec, "Asia/Kolkata"},
-		"simple":    {pgx.QueryExecModeSimpleProtocol, "America/St_Johns"},
+		"cached":     {pgx.QueryExecModeCacheStatement, "UTC"},
+		"described":  {pgx.QueryExecModeCacheDescribe, "Asia/Kolkata"},
+		"exec":       {pgx.QueryExecModeExec, "Asia/Kolkata"},
+		"registered": {pgx.QueryExecModeCacheStatement, "Asia/Kolkata"},
+		"simple":     {pgx.QueryExecModeSimpleProtocol, "America/St_Johns"},
 	} {
 		modes[name] = func(t *testing.T) matrix.Conn {
 			u, err := url.Parse(os.Getenv("REYLO_TEST_PG"))
@@ -42,6 +77,9 @@ func TestPostgres(t *testing.T) {
 				t.Fatal(err)
 			}
 			t.Cleanup(func() { conn.Close(context.Background()) })
+			if name == "registered" {
+				register(t, conn)
+			}
 			return matrix.Conn{
 				DB: conn,
 				Text: func(ctx context.Context, sql string, args ...any) (s *string, err error) {

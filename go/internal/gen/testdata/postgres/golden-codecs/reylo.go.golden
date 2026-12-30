@@ -1126,20 +1126,23 @@ func (db *reyloDatabase) ordered(label string, oid uint32, text string) (*string
 	if len(t.Names) == 0 {
 		return &text, nil
 	}
-	if strings.HasPrefix(text, "{") {
-		elements, err := reyloElements(pgtype.TextFormatCode, []byte(text))
-		if err != nil {
+	if !strings.HasPrefix(text, "(") {
+		// An array, of any dimensions.
+		m := reyloMaps.Get().(*pgtype.Map)
+		defer reyloMaps.Put(m)
+		var list pgtype.Array[*string]
+		if err := m.Scan(pgtype.TextArrayOID, pgtype.TextFormatCode, []byte(text), &list); err != nil {
 			return nil, err
 		}
-		parts := make([]*string, len(elements))
-		for i, element := range elements {
+		for i, element := range list.Elements {
 			if element != nil {
-				if parts[i], err = db.ordered(label, oid, string(element)); err != nil {
+				var err error
+				if list.Elements[i], err = db.ordered(label, oid, *element); err != nil {
 					return nil, err
 				}
 			}
 		}
-		return reyloTextOf[[]*string]("_text")(parts)
+		return reyloTextOf[pgtype.Array[*string]]("_text")(list)
 	}
 	parts := make([]func() (*string, error), len(t.Names))
 	record := pgtype.NewCompositeTextScanner(nil, []byte(text))
@@ -1236,6 +1239,13 @@ func reyloScanAs[T any](dst *T, read func(format int16, src []byte, dst *T) erro
 				*dst = v.Slice()
 				return nil
 			}
+			if _, ok := v.(interface{ Indices() []int32 }); ok {
+				// Its sparse one, whose text Postgres's is.
+				return read(pgtype.TextFormatCode, []byte(fmt.Sprint(v)), dst)
+			}
+		case int64:
+			// An xid's or a cid's number.
+			return read(pgtype.TextFormatCode, strconv.AppendInt(nil, v, 10), dst)
 		}
 		return fmt.Errorf("reylo: pgx gave %T where a value's own text or bytes were expected", src)
 	})

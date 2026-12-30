@@ -672,6 +672,55 @@ func reyloObjectOrNull[T any](of func(T) any) func(*T) any {
 	}
 }
 `},
+	"reyloObjectsIn": {imports: []string{"errors", pgtypePath}, needs: []string{"reyloDocument"}, src: `// reyloObjectsIn is an array of composites, of any dimensions, as a row's JSON has it, or nil for a null. JSON
+// has no word for a lower bound but 1.
+func reyloObjectsIn[T any](of func(T) any) func(pgtype.Array[T]) any {
+	return func(a pgtype.Array[T]) any {
+		if !a.Valid {
+			return nil
+		}
+		held, objects := int32(1), make(reyloObjects, len(a.Elements))
+		for i, v := range a.Elements {
+			objects[i] = of(v)
+		}
+		for _, d := range a.Dims {
+			if held *= d.Length; d.LowerBound > 1 || d.LowerBound < 0 {
+				return reyloUnwritten{errors.New("an array of composites whose index starts elsewhere than at 1, which a row can't say")}
+			}
+		}
+		if len(a.Dims) > 0 && int(held) != len(objects) {
+			return reyloUnwritten{errors.New("the array's dimensions hold another number of elements than it has")}
+		}
+		for i := len(a.Dims) - 1; i > 0; i-- {
+			var outer reyloObjects
+			for n := int(a.Dims[i].Length); len(objects) > 0; objects = objects[n:] {
+				outer = append(outer, objects[:n])
+			}
+			objects = outer
+		}
+		return objects
+	}
+}
+`},
+	"reyloElementsIn": {imports: []string{pgtypePath}, src: `// reyloElementsIn is the elements of the array a pointer holds, or none for a nil one.
+func reyloElementsIn[T any](a *pgtype.Array[T]) []T {
+	if a == nil {
+		return nil
+	}
+	return a.Elements
+}
+`},
+	"reyloSQLiteFloat": {imports: []string{"errors", "math"}, needs: []string{"reyloUnwritten"}, src: `// reyloSQLiteFloat is a float, or nil for a nil pointer. SQLite stores a NaN as NULL.
+func reyloSQLiteFloat(v *float64) any {
+	switch {
+	case v == nil:
+		return nil
+	case math.IsNaN(*v):
+		return reyloUnwritten{errors.New("SQLite holds no NaN")}
+	}
+	return *v
+}
+`},
 	"reyloObjectsOf": {needs: []string{"reyloDocument"}, src: `// reyloObjectsOf is an array of composites as a row's JSON has it, or nil for a nil slice.
 func reyloObjectsOf[T any](of func(T) any) func([]T) any {
 	return func(list []T) any {
@@ -911,7 +960,7 @@ func reyloParseMySQLVector(src any) ([]float32, error) {
 	return v, nil
 }
 `},
-	"reyloScanAs": {imports: []string{"database/sql", "fmt", pgtypePath}, needs: []string{"reyloScanFunc"}, src: `// reyloScanAs fills a field of a type pgx knows only once the program registers it, which arrives as text
+	"reyloScanAs": {imports: []string{"database/sql", "fmt", "strconv", pgtypePath}, needs: []string{"reyloScanFunc"}, src: `// reyloScanAs fills a field of a type pgx knows only once the program registers it, which arrives as text
 // until then and in its binary form after.
 func reyloScanAs[T any](dst *T, read func(format int16, src []byte, dst *T) error) sql.Scanner {
 	return reyloScanFunc(func(src any) error {
@@ -928,6 +977,13 @@ func reyloScanAs[T any](dst *T, read func(format int16, src []byte, dst *T) erro
 				*dst = v.Slice()
 				return nil
 			}
+			if _, ok := v.(interface{ Indices() []int32 }); ok {
+				// Its sparse one, whose text Postgres's is.
+				return read(pgtype.TextFormatCode, []byte(fmt.Sprint(v)), dst)
+			}
+		case int64:
+			// An xid's or a cid's number.
+			return read(pgtype.TextFormatCode, strconv.AppendInt(nil, v, 10), dst)
 		}
 		return fmt.Errorf("reylo: pgx gave %T where a value's own text or bytes were expected", src)
 	})
@@ -1481,8 +1537,12 @@ func reyloWriteArray[T any](write func(T) (*string, error)) func(pgtype.Array[T]
 			}
 			texts.Elements[i] = s
 		}
-		if len(v.Dims) == 0 && len(v.Elements) > 0 {
+		switch {
+		case len(v.Dims) == 0 && len(v.Elements) > 0:
 			texts.Dims = []pgtype.ArrayDimension{{Length: int32(len(v.Elements)), LowerBound: 1}}
+		case v.Dims == nil:
+			// Which pgx would take for a null.
+			texts.Dims = []pgtype.ArrayDimension{}
 		}
 		held := int32(1)
 		for _, d := range texts.Dims {
@@ -1534,14 +1594,40 @@ func reyloFillHstore(h *pgtype.Hstore) *pgtype.Hstore {
 	return &filled
 }
 `},
-	"reyloReadText": {imports: []string{"errors", "fmt", pgtypePath}, needs: []string{"reyloAs"}, src: `// reyloReadText reads a value of a type Go has none for as its text, of a type named as Postgres names it.
+	"reyloReadText": {imports: []string{"encoding/binary", "errors", "fmt", "math", "strconv", "strings", pgtypePath}, needs: []string{"reyloAs"}, src: `// reyloReadText reads a value of a type Go has none for as its text, of a type named as Postgres names it.
 func reyloReadText(name string) func(int16, []byte, *string) error {
 	return func(format int16, src []byte, dst *string) error {
 		if src == nil {
 			return errors.New("reylo: NULL read into a string inferred never to be NULL")
 		}
+		if name == "char" {
+			// Its one byte, or that byte as a character where pgx read it: a zero for none, and one past ASCII
+			// in octal, as Postgres writes it.
+			one := []rune(string(src))
+			if len(src) == 1 {
+				one[0] = rune(src[0])
+			}
+			if *dst = strings.Trim(string(src), "\x00"); len(one) == 1 && one[0] > 127 {
+				*dst = fmt.Sprintf("\\%03o", one[0])
+			}
+			return nil
+		}
 		if format == pgtype.TextFormatCode {
 			*dst = string(src)
+			return nil
+		}
+		if strings.HasSuffix(name, "sparsevec") && len(src) >= 12 {
+			// How many numbers it has, how many aren't zero, four bytes unused, the place of each and the numbers.
+			n := int(binary.BigEndian.Uint32(src[4:]))
+			if len(src) != 12+8*n {
+				return fmt.Errorf("reylo: can't read %d bytes as a sparsevec", len(src))
+			}
+			texts := make([]string, n)
+			for i := range n {
+				at, number := binary.BigEndian.Uint32(src[12+4*i:]), math.Float32frombits(binary.BigEndian.Uint32(src[12+4*(n+i):]))
+				texts[i] = fmt.Sprintf("%d:%s", at+1, strconv.FormatFloat(float64(number), 'g', -1, 32))
+			}
+			*dst = fmt.Sprintf("{%s}/%d", strings.Join(texts, ","), binary.BigEndian.Uint32(src))
 			return nil
 		}
 		m := reyloMaps.Get().(*pgtype.Map)
@@ -1559,23 +1645,71 @@ func reyloReadText(name string) func(int16, []byte, *string) error {
 	}
 }
 `},
-	"reyloReadRange": {imports: []string{pgtypePath}, needs: []string{"reyloAs"}, src: `// reyloReadRange reads a range the database defines, or a multirange of one, whose bounds are of a type pgx knows
-// by name. Each map is told of the two once, by names and numbers no type of the database's has there.
-func reyloReadRange[T any](bound string, many bool) func(int16, []byte, *T) error {
-	return func(format int16, src []byte, dst *T) error {
+	"reyloRanges": {imports: []string{pgtypePath}, needs: []string{"reyloAs"}, src: `// reyloRanges are the numbers a map knows a range and a multirange by whose bounds are text, or bytes in binary,
+// which no type of the database's has there. It is told of them once, and reads the shape of each alone.
+func reyloRanges(m *pgtype.Map, format int16) (one, many uint32) {
+	bound := uint32(pgtype.TextOID)
+	if format == pgtype.BinaryFormatCode {
+		bound = pgtype.ByteaOID
+	}
+	one, many = 1<<31|bound, 3<<30|bound
+	if _, ok := m.TypeForOID(many); !ok {
+		t, _ := m.TypeForOID(bound)
+		own := &pgtype.Type{Name: "ranges of " + t.Name, OID: one, Codec: &pgtype.RangeCodec{ElementType: t}}
+		m.RegisterType(own)
+		m.RegisterType(&pgtype.Type{Name: "multiranges of " + t.Name, OID: many, Codec: &pgtype.MultirangeCodec{ElementType: own}})
+	}
+	return one, many
+}
+
+// reyloBounds reads each bound of a range through read.
+func reyloBounds[T any](format int16, own pgtype.Range[[]byte], read func(int16, []byte, *T) error) (r pgtype.Range[T], err error) {
+	r.LowerType, r.UpperType, r.Valid = own.LowerType, own.UpperType, own.Valid
+	bounded := func(kind pgtype.BoundType) bool { return kind == pgtype.Inclusive || kind == pgtype.Exclusive }
+	if bounded(own.LowerType) {
+		err = read(format, own.Lower, &r.Lower)
+	}
+	if err == nil && bounded(own.UpperType) {
+		err = read(format, own.Upper, &r.Upper)
+	}
+	return r, err
+}
+`},
+	"reyloReadRange": {imports: []string{pgtypePath}, needs: []string{"reyloRanges"}, src: `// reyloReadRange reads a range the database defines, each bound through read.
+func reyloReadRange[T any](read func(int16, []byte, *T) error) func(int16, []byte, *pgtype.Range[T]) error {
+	return func(format int16, src []byte, dst *pgtype.Range[T]) error {
 		m := reyloMaps.Get().(*pgtype.Map)
 		defer reyloMaps.Put(m)
-		element, _ := m.TypeForName(bound)
-		one, all := 1<<31|element.OID, 3<<30|element.OID
-		if _, ok := m.TypeForOID(all); !ok {
-			own := &pgtype.Type{Name: "ranges of " + bound, OID: one, Codec: &pgtype.RangeCodec{ElementType: element}}
-			m.RegisterType(own)
-			m.RegisterType(&pgtype.Type{Name: "multiranges of " + bound, OID: all, Codec: &pgtype.MultirangeCodec{ElementType: own}})
+		var own pgtype.Range[[]byte]
+		one, _ := reyloRanges(m, format)
+		err := m.Scan(one, format, src, &own)
+		if err == nil {
+			*dst, err = reyloBounds(format, own, read)
 		}
-		if many {
-			return m.Scan(all, format, src, dst)
+		return err
+	}
+}
+`},
+	"reyloReadMultirange": {imports: []string{pgtypePath}, needs: []string{"reyloRanges"}, src: `// reyloReadMultirange reads a multirange the database defines, each bound of each range through read.
+func reyloReadMultirange[T any](read func(int16, []byte, *T) error) func(int16, []byte, *pgtype.Multirange[pgtype.Range[T]]) error {
+	return func(format int16, src []byte, dst *pgtype.Multirange[pgtype.Range[T]]) error {
+		m := reyloMaps.Get().(*pgtype.Map)
+		defer reyloMaps.Put(m)
+		var own pgtype.Multirange[pgtype.Range[[]byte]]
+		_, many := reyloRanges(m, format)
+		if err := m.Scan(many, format, src, &own); err != nil || own == nil {
+			*dst = nil
+			return err
 		}
-		return m.Scan(one, format, src, dst)
+		ranges := make(pgtype.Multirange[pgtype.Range[T]], len(own))
+		for i, r := range own {
+			var err error
+			if ranges[i], err = reyloBounds(format, r, read); err != nil {
+				return err
+			}
+		}
+		*dst = ranges
+		return nil
 	}
 }
 `},
@@ -2358,20 +2492,23 @@ func (db *reyloDatabase) ordered(label string, oid uint32, text string) (*string
 	if len(t.Names) == 0 {
 		return &text, nil
 	}
-	if strings.HasPrefix(text, "{") {
-		elements, err := reyloElements(pgtype.TextFormatCode, []byte(text))
-		if err != nil {
+	if !strings.HasPrefix(text, "(") {
+		// An array, of any dimensions.
+		m := reyloMaps.Get().(*pgtype.Map)
+		defer reyloMaps.Put(m)
+		var list pgtype.Array[*string]
+		if err := m.Scan(pgtype.TextArrayOID, pgtype.TextFormatCode, []byte(text), &list); err != nil {
 			return nil, err
 		}
-		parts := make([]*string, len(elements))
-		for i, element := range elements {
+		for i, element := range list.Elements {
 			if element != nil {
-				if parts[i], err = db.ordered(label, oid, string(element)); err != nil {
+				var err error
+				if list.Elements[i], err = db.ordered(label, oid, *element); err != nil {
 					return nil, err
 				}
 			}
 		}
-		return reyloTextOf[[]*string]("_text")(parts)
+		return reyloTextOf[pgtype.Array[*string]]("_text")(list)
 	}
 	parts := make([]func() (*string, error), len(t.Names))
 	record := pgtype.NewCompositeTextScanner(nil, []byte(text))

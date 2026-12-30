@@ -222,6 +222,8 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		if g, ok := m.inDocument(t); ok {
 			return g, nil
 		}
+	} else if one := either(t); at.param && !at.member && m.pkg.target == pgx && one != "" {
+		return "", fmt.Errorf("%s is %s, a domain that may be over a %s: cast it to the one it is", at.where, t.Label, one)
 	} else if g := m.pkg.builtIn(t); g != "" {
 		return m.file.named(g), nil
 	}
@@ -540,19 +542,31 @@ var pgxTypes = map[string]string{
 	"point": "Point", "line": "Line", "lseg": "Lseg", "box": "Box", "path": "Path", "polygon": "Polygon", "circle": "Circle", "bit": "Bits", "varbit": "Bits",
 }
 
+// pgxType is the name pgx knows a type of pgxTypes by, or a domain over a bit string, or "".
+func pgxType(t *Type) string {
+	switch {
+	case pgxTypes[t.Label] != "":
+		return t.Label
+	case t.Kind == "array" && strings.Contains(t.Label, ".") && !strings.Contains(t.Label, "._") && t.Element != nil && !t.Element.Nullable && t.Element.Type != nil && t.Element.Type.Kind == "boolean":
+		return "varbit"
+	}
+	return ""
+}
+
 // builtIn is the Go type of a type of Postgres's, or of an extension's, that has none by its kind: pgx's, or
 // its text, as the other languages have it.
 func (p *pkg) builtIn(t *Type) string {
 	switch {
 	case p.target != pgx:
 		return ""
-	case pgxTypes[t.Label] != "":
-		return pgtypePath + "." + pgxTypes[t.Label]
+	case pgxType(t) != "":
+		return pgtypePath + "." + pgxTypes[pgxType(t)]
 	case t.Kind == "map" && strings.HasSuffix(t.Label, "hstore"):
 		return pgtypePath + ".Hstore"
 	case t.Kind == "integer" || t.Kind == "geometry" || t.Label == "void" || t.network() != "" || isVector(t) || p.money(t):
 		return ""
-	case postgresText(t) || t.Kind == "opaque" || t.Kind == "xml":
+	case postgresText(t) || t.Kind == "opaque" || t.Kind == "xml" || t.Kind == "string" && t.Label == "char":
+		// pgx reads a "char" of no value as a zero byte.
 		return "string"
 	}
 	return ""
@@ -561,7 +575,12 @@ func (p *pkg) builtIn(t *Type) string {
 // deep says whether t is a Postgres array read whatever its dimensions, as allow_nested_arrays has every one
 // but a row parameter's rows.
 func (p *pkg) deep(t *Type) bool {
-	return p.codecs.Nested && p.target == pgx && t.Kind == "array" && !structured(t) && !isVector(t) && !postgresText(t) && joiner(t) == ""
+	return p.codecs.Nested && p.target == pgx && t.Kind == "array" && !structured(t) && !isVector(t) && !postgresText(t) && pgxType(t) == "" && joiner(t) == ""
+}
+
+// oneLine is a name as a line comment holds it, whatever line breaks it has.
+func oneLine(name string) string {
+	return strings.NewReplacer("\n", " ", "\r", " ").Replace(name)
 }
 
 // postgresText says whether Postgres writes a value of t inside a JSON document as its text, where
@@ -814,7 +833,7 @@ func quotedValues(values []EnumValue) string {
 func enumDecl(e *enum, names map[string]string, by string) string {
 	var b strings.Builder
 	if e.label != "" {
-		fmt.Fprintf(&b, "// %s is the database enum %s.\n", e.name, e.label)
+		fmt.Fprintf(&b, "// %s is the database enum %s.\n", e.name, oneLine(e.label))
 	} else {
 		fmt.Fprintf(&b, "// %s is one of the values its column allows.\n", e.name)
 	}
@@ -866,7 +885,7 @@ func sortedEnums(p *pkg) []*enum {
 func describe(where string) string {
 	where = strings.ReplaceAll(where, `"`, "")
 	where = strings.Replace(where, "column ", "the column ", 1)
-	where = strings.Replace(where, "parameter ", "the parameter ", 1)
+	where = oneLine(strings.Replace(where, "parameter ", "the parameter ", 1))
 	if strings.HasPrefix(where, "each element of ") {
 		return "each element of " + strings.TrimPrefix(where, "each element of ")
 	}

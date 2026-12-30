@@ -22,12 +22,63 @@ type Descriptor struct {
 	tag string
 }
 
-// sent is the statement as it is sent.
+// sent is the statement as it is sent. mattn/go-sqlite3 runs what follows a statement's last semicolon as
+// another, a comment alone included, and gives that one's result.
 func (d Descriptor) sent() string {
-	if d.tag == "" {
-		return d.SQL
+	sql := d.SQL
+	if d.Dialect.Name == "sqlite" {
+		sql = untailed(sql)
 	}
-	return commented(d.SQL, d.tag, d.Dialect.Name)
+	if d.tag == "" {
+		return sql
+	}
+	return commented(sql, d.tag, d.Dialect.Name)
+}
+
+// untailed is a SQLite statement without the semicolon that ends it and what follows, which is comments and
+// space at most.
+func untailed(sql string) string {
+	end := -1 // of the statement, once a semicolon has ended it
+	for i := 0; i < len(sql); {
+		next, rest := i+1, sql[i:]
+		switch c := rest[0]; {
+		case strings.HasPrefix(rest, "--"):
+			if n := strings.IndexByte(rest, '\n'); n < 0 {
+				next = len(sql)
+			} else {
+				next = i + n + 1
+			}
+		case strings.HasPrefix(rest, "/*"):
+			if n := strings.Index(rest[2:], "*/"); n < 0 {
+				next = len(sql)
+			} else {
+				next = i + n + 4
+			}
+		case c == '\'' || c == '"' || c == '`' || c == '[':
+			// Two quotes inside one are read as another text beside it, which ends in the same place.
+			by := c
+			if c == '[' {
+				by = ']'
+			}
+			if n := strings.IndexByte(rest[1:], by); n < 0 {
+				next = len(sql)
+			} else {
+				next = i + n + 2
+			}
+			end = -1
+		case c == ';':
+			if end < 0 {
+				end = i
+			}
+		case strings.IndexByte(" \t\n\r\f", c) < 0:
+			end = -1
+		}
+		i = next
+	}
+	if end < 0 {
+		return sql
+	}
+	return sql[:end]
 }
 
 type Dialect struct {

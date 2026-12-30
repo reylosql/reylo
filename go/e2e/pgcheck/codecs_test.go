@@ -95,8 +95,8 @@ func TestRefused(t *testing.T) {
 					t.Errorf("queued with %v, want %s", err, want)
 				}
 			}
-			booking := pgdb.InsertCustomerBookingsBooking{During: pgtype.Range[time.Time]{LowerType: pgtype.Unbounded, UpperType: pgtype.Unbounded, Valid: true}, Price: pgtype.Numeric{Int: big.NewInt(5), Valid: true}, Extras: []pgtype.Numeric{{}}}
-			want := "insert_customer_bookings.sql: parameter :bookings: row 1: member extras: element 1: null, which it takes none of"
+			booking := pgdb.InsertCustomerBookingsBooking{During: pgtype.Range[time.Time]{LowerType: pgtype.Unbounded, UpperType: pgtype.Unbounded, Valid: true}, Extras: []pgtype.Numeric{}}
+			want := "insert_customer_bookings.sql: parameter :bookings: row 1: member price: null, which it takes none of"
 			if _, err := (pgdb.InsertCustomerBookingsQuery{Bookings: []pgdb.InsertCustomerBookingsBooking{booking}}).Run(ctx, conn); err == nil || !strings.HasSuffix(err.Error(), want) {
 				t.Errorf("ran with %v, want %s", err, want)
 			}

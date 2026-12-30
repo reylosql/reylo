@@ -109,7 +109,7 @@ const (
 )
 
 var postgres = &Dialect{
-	Name: "postgres", Generator: "go-pgx", Written: "(%s)::text", Modes: []string{"cached", "described", "exec", "simple"},
+	Name: "postgres", Generator: "go-pgx", Written: "(%s)::text", Modes: []string{"cached", "described", "exec", "registered", "simple"},
 	Before: `create extension if not exists vector;
 create extension if not exists postgis;
 create domain price as numeric check (value > 0);
@@ -119,6 +119,13 @@ create domain host as inet;
 create domain hw as macaddr;
 create type mood as enum ('sad', 'ok, "fine"', 'NULL', '');
 create type temps as range (subtype = float8, multirange_type_name = temps_set);
+create type moneys as range (subtype = money);
+create type spans as range (subtype = interval);
+create type xids as range (subtype = xid8);
+create domain dtemps as temps;
+create domain reals as real[];
+create domain flags as varbit(9);
+create domain embedding as vector(2);
 create extension if not exists hstore;
 create extension if not exists ltree;
 create extension if not exists citext;
@@ -166,6 +173,13 @@ create extension if not exists citext;
 		{"nummultirange", "decimal", "nummultirange", []string{"{[1.5,2.5),[3,4)}", "{}"}},
 		{"temps", "", "temps", []string{"[1.5,2.5)", "empty", "(,Infinity]"}},
 		{"temps_set", "", "temps_set", []string{"{[1.5,2.5),[3,4)}", "{}"}},
+		{"moneys", "decimal", "moneys", []string{"[1.50,2)", "empty"}},
+		{"spans", "", "spans", []string{"[1 day,1 mon 2 days)", "[-infinity,infinity]", "[01:00:00,)"}},
+		{"xids", "", "xids", []string{"[5,18446744073709551615)"}},
+		{"dtemps", "", "dtemps", []string{"[1.5,2.5)"}},
+		{"reals", "", "reals", []string{"{0.1,-2}", "{}"}},
+		{"flags", "", "flags", []string{"101", ""}},
+		{"embedding", "", "embedding", []string{"[0.1,-2]"}},
 		{"point", "unequal", "point", []string{"(1,2.5)", "(-1e-300,Infinity)"}},
 		{"line", "unequal", "line", []string{"{1,2,3}"}},
 		{"lseg", "unequal", "lseg", []string{"[(1,2),(3,4)]"}},
@@ -186,7 +200,9 @@ create extension if not exists citext;
 		{"xid8", "", "xid8", []string{"18446744073709551615"}},
 		{"regclass", "", "regclass", []string{"pg_class"}},
 		{"name", "", "name", []string{"a b"}},
-		{"onechar", "", `"char"`, []string{"a"}},
+		{"onechar", "", `"char"`, []string{"a", "", `\200`}},
+		{"xid", "", "xid", []string{"4294967295"}},
+		{"cid", "", "cid", []string{"7"}},
 		{"tid", "", "tid", []string{"(1,2)"}},
 	},
 	Codecs: []Codecs{
@@ -220,6 +236,8 @@ create extension if not exists citext;
 			{"nullable", read("w"), fmt.Sprintf("insert into out_%s (id, v) values (:id, :v)", n), "w", "out_" + n + ".v", ""},
 			{"array", read("a"), fmt.Sprintf("insert into out_%s (id, a) values (:id, :v)", n), "a", "out_" + n + ".a", ""},
 			{"dimensions", read("d"), fmt.Sprintf("insert into out_%s (id, d) values (:id, :v)", n), "d", "out_" + n + ".d", "nested"},
+			{"empty", read("a[9:9]"), fmt.Sprintf("insert into out_%s (id, a) values (:id, :v)", n), "a[9:9]", "out_" + n + ".a", ""},
+			{"rowscomposites", read("ca"), fmt.Sprintf("insert into out_%s (id, ca) select p.id, p.v from :p::rows(id int not null, v r_%[1]s[]) p", n), "ca", "out_" + n + ".ca", ""},
 			{"composite", read("c"), fmt.Sprintf("insert into out_%s (id, c) values (:id, :v)", n), "c", "out_" + n + ".c", ""},
 			{"composites", read("ca"), fmt.Sprintf("insert into out_%s (id, ca) values (:id, :v)", n), "ca", "out_" + n + ".ca", ""},
 			{"row", read("v"), fmt.Sprintf("insert into nn_%s (id, v) select :id::int, p.v from :p::row(v %s not null) p", n, c.Type), "v", "nn_" + n + ".v", ""},

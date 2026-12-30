@@ -222,6 +222,17 @@ func reyloSQLiteCivilDateTime(src any) (civil.DateTime, error) {
 	return civil.DateTimeOf(t), nil
 }
 
+// reyloSQLiteFloat is a float, or nil for a nil pointer. SQLite stores a NaN as NULL.
+func reyloSQLiteFloat(v *float64) any {
+	switch {
+	case v == nil:
+		return nil
+	case math.IsNaN(*v):
+		return reyloUnwritten{errors.New("SQLite holds no NaN")}
+	}
+	return *v
+}
+
 // reyloSQLiteStored reads a column declared an integer or a real, which can hold text or bytes too.
 // database/sql would parse those by Go's own rules, 0x1p+4 as 16.
 func reyloSQLiteStored[T int64 | float64](src any) (T, error) {

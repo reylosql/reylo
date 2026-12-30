@@ -99,6 +99,11 @@ func Run(t *testing.T, driver string) {
 	if n, err := (sqlitedb.SetScoreQuery{Score: &score, ID: a.ID}).Run(ctx, db); err != nil || n != 1 {
 		t.Fatalf("set score: %d %v", n, err)
 	}
+	// SQLite would store a NaN as NULL.
+	none := math.NaN()
+	if n, err := (sqlitedb.SetScoreQuery{Score: &none, ID: a.ID}).Run(ctx, db); err == nil || !strings.Contains(err.Error(), "set_score.sql: parameter :score: SQLite holds no NaN") {
+		t.Fatalf("a NaN: %d %v", n, err)
+	}
 	if _, err := db.ExecContext(ctx, `update users set avatar = x'00ff', prefs = '{"k":1}' where id = ?`, a.ID); err != nil {
 		t.Fatal(err)
 	}
