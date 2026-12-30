@@ -3,13 +3,13 @@ arithmetic.sql: many () -> { a: int64 | float(11,52), b: int64 | float(11,52), c
 columns.sql: many () -> { id: uuid, parent: uuid?, run_at: timestamptz(UTF-8, ill-formed), price: numeric?, done: boolean(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), loose: uuid(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)?, either: uuid(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes) }
 constants_union.sql: many () -> { whole: int64 | float(11,52) }
 divided.sql: many (n: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), rate: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), people: float(11,52)) -> { each: int64 | float(11,52)?, rated: int64 | float(11,52), share: float(11,52)?, half: int64 | float(11,52) }
-documents.sql: many () -> { doc: json { whole: sqlite-integer | number, part: number, note: string }, wholes: json (sqlite-integer | number)[] }
+documents.sql: many () -> { doc: json { whole: sqlite-integer, part: number, note: string }, wholes: json sqlite-integer[] }
 functions.sql: many () -> { a: float(11,52), b: float(11,52), c: decimal(10, 2), d: int64 | float(11,52), e: int64 | float(11,52), f: currency(UTF-8, ill-formed), g: int64 | float(11,52), h: string(UTF-8, ill-formed), i: string(UTF-8, ill-formed), j: string(UTF-8, ill-formed) }
 insert_params.sql: one (id: uuid, parent: uuid?, at: timestamptz(UTF-8, ill-formed), price: numeric?, done: boolean(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), either: uuid(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)) -> { id: uuid, parent: uuid?, run_at: timestamptz(UTF-8, ill-formed) }
 left_join.sql: many () -> { id: uuid, child: uuid?, run_at: timestamptz(UTF-8, ill-formed)? }
 length.sql: many () -> { n: int64, h: string(UTF-8, ill-formed), t: string(UTF-8, ill-formed) }
 mixed_compared.sql: many (now: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), who: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), at: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)) -> { id: INTEGER }
-mixed_documents.sql: many () -> { doc: json { ended: sqlite-integer | number | string, price: sqlite-integer | number, half: sqlite-integer | number } }
+mixed_documents.sql: many () -> { doc: json { ended: sqlite-integer | number | string, price: sqlite-integer, half: sqlite-integer | number } }
 mixed_params.sql: many (since: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), min: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)) -> { id: INTEGER }
 mixed_union.sql: many () -> { whole: int64 | float(11,52) }
 mixed_unions.sql: many () -> { at: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)? }

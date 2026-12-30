@@ -91,7 +91,7 @@ function fieldsOf(type: string): Record<string, string> {
 const itemOf = (type: string) => unionMembers(type).find((member) => member.endsWith("[]"))!.slice(0, -2).replace(/^\((.*)\)$/, "$1");
 
 /** A statement whose rows hold each name as a column, and documents that hold it too: the type and the value of each such place, from the row's. */
-type Statement = { readonly sql: string; readonly places: Readonly<Record<string, { readonly type: (row: Record<string, string>) => Record<string, string>; readonly value: (row: any) => any }>> };
+type Statement = { readonly sql: string; /** False for one whose types alone are held, since no driver runs it exactly. */ readonly runs?: false; readonly places: Readonly<Record<string, { readonly type: (row: Record<string, string>) => Record<string, string>; readonly value: (row: any) => any }>> };
 
 const field = (at: string) => ({ type: (row: Record<string, string>) => fieldsOf(row[at]!), value: (row: any) => row[at] });
 const item = (at: string) => ({ type: (row: Record<string, string>) => fieldsOf(itemOf(row[at]!)), value: (row: any) => row[at]?.[0] ?? null });
@@ -107,13 +107,14 @@ async function compare(root: string, names: readonly string[], statements: Reado
     const line = `${name}: ${column} as a column, ${inside} inside JSON`;
     if (!(name in differs)) wrong.set(line, (wrong.get(line) ?? new Set()).add(place));
   };
-  for (const [name, { sql, places }] of Object.entries(statements)) {
+  for (const [name, { sql, places, runs }] of Object.entries(statements)) {
     const line = declared[`${name}.sql`]!.split("\n").findLast((l) => l.startsWith("export type Row = "))!;
     const columns = fieldsOf(line.slice("export type Row = ".length, -1));
     for (const [place, { type }] of Object.entries(places)) {
       const inside = type(columns);
       for (const each of names) if (inside[each] !== columns[each]) say(each, `${name}.${place}`, columns[each], inside[each]);
     }
+    if (runs === false) continue;
     const query = await built(root, name, sql);
     for (const client of clients) {
       const rows = (sync ? onSync(client).run(query) : await on(client).run(query)) as any[];
@@ -356,13 +357,21 @@ test("SQL Server: every type on its docs page is inside JSON what it is as a col
     insert into every (n, ${stored.join(", ")}) values ${[1, 2].map((i) => `(${i}, ${stored.map((name) => columns[name]![i]).join(", ")})`).join(", ")};
     insert into every (n) values (3)
     go
-    create view seen as select * from every`);
-  const rows = (from: string) => `(select x.${names.join(", x.")} from ${from} x where x.n = e.n for json path, include_null_values)`;
-  const statements: Record<string, Statement> = {
-    built: { sql: `select ${list}, (select e.${names.join(", e.")} for json path, include_null_values, without_array_wrapper) as doc, ${rows("every")} as docs, ${rows("seen")} as viewed from every e order by n\n`, places: { object: field("doc"), array: item("docs"), view: item("viewed") } },
-  };
+    create view seen as select * from every`, { decimalAsString: true });
+  const doc = (of: readonly string[]) => `(select ${of.map((name) => `e.${name}`).join(", ")} for json path, include_null_values, without_array_wrapper) as doc`;
+  const rows = (of: readonly string[], from: string) => `(select ${of.map((name) => `x.${name}`).join(", ")} from ${from} x where x.n = e.n for json path, include_null_values)`;
+  const built = (of: readonly string[]): Statement => ({ sql: `select ${of.join(", ")}, ${doc(of)}, ${rows(of, "every")} as docs, ${rows(of, "seen")} as viewed from every e order by n\n`, places: { object: field("doc"), array: item("docs"), view: item("viewed") } });
   try {
-    for (const coded of [false, true]) await compare(project(own.url, "mssql", coded), names, statements, {}, [own.pool]);
+    // A decimal and an offset no column of which the installed tedious gives exactly are held to the server's own text of each.
+    const { d } = (await own.pool.request().query("select cast(1.50 as decimal(3, 2)) as d")).recordset[0];
+    const inexact = names.filter((name) => typeof d !== "string" && /^(?:decimal|money|smallmoney|datetimeoffset)/.test(columns[name]![0])), exact = names.filter((name) => !inexact.includes(name));
+    const text = (name: string) => `convert(varchar(60), ${name}, ${columns[name]![0].startsWith("datetimeoffset") ? 126 : columns[name]![0].includes("money") ? 2 : 0}) as ${name}`;
+    for (const coded of [false, true]) {
+      const root = project(own.url, "mssql", coded);
+      await compare(root, names, { typed: { ...built(names), runs: false } }, {}, []);
+      await compare(root, exact, { built: built(exact) }, {}, [own.pool]);
+      if (inexact.length && !coded) await compare(root, inexact, { texts: { sql: `select ${inexact.map(text).join(", ")}, ${doc(inexact)} from every e order by n\n`, places: { object: field("doc") } } }, {}, [own.pool]);
+    }
   } finally {
     await closeSessions();
     await own.drop();
