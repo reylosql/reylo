@@ -293,6 +293,8 @@ A parameter can't be a Postgres row value, such as `:user::users`, since Postgre
 select input.owner from :input::row(owner users) as input
 ```
 
+A member holds only what its type does. A decimal finer than `numeric(12,2)` is an error, and a time finer than `timestamptz(3)` is cut.
+
 ### Results
 
 What `.run()` returns follows the statement's cardinality:
@@ -684,5 +686,6 @@ Some values have no Rust equivalent. Reading one is an error that names the colu
 - **Dates and times.** `infinity`, `24:00:00`, and MySQL's `0000-00-00`. Years past 9999 too, except with `chrono`.
 - **Booleans.** Anything but 0 and 1 in a MySQL `TINYINT(1)` or a SQLite `BOOLEAN`.
 - **Decimals.** `NaN` and `Infinity`. With `rust_decimal`, anything past 28 digits too.
+- **Numbers inside JSON.** `NaN` and `Infinity`, where the key may hold an integer too.
 - **Intervals with `jiff`.** One whose parts differ in sign, such as `1 mon -1 day`.
 - **Ranges.** An empty range.
