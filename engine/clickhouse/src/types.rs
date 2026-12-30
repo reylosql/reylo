@@ -14,7 +14,8 @@
 //! is never typed with a value it could not decode: the semi-structured types (`JSON`, `Dynamic`),
 //! an aggregate function's state, the intervals and the times of day.
 
-use reylo_engine_core::types::{tick, Bounds, DateType, DecimalType, Field, FloatType, InstantType, Kind, Size, SizeUnit, Slot, StringType, TupleType, Type};
+use reylo_engine_core::limits::tick;
+use reylo_engine_core::types::{Bounds, DateType, DecimalType, Field, FloatType, InstantType, Kind, Size, SizeUnit, Slot, StringType, TupleType, Type};
 
 /// A type as ClickHouse names it: its name, and the arguments in its parentheses.
 #[derive(Debug, Clone, PartialEq)]

@@ -6,7 +6,8 @@
 //! `smalldatetime` one of tick 60, `datetimeoffset` a zoned date and time of offsets alone, and
 //! `hierarchyid`, `sql_variant` and the spatial types opaque.
 
-use reylo_engine_core::types::{tick, BytesType, Bounds, DateTimeType, DecimalType, Kind, Size, SizeUnit, StringType, TimeType, Type, XmlType, ZonedDateTimeType};
+use reylo_engine_core::limits::tick;
+use reylo_engine_core::types::{BytesType, Bounds, DateTimeType, DecimalType, Kind, Size, SizeUnit, StringType, TimeType, Type, XmlType, ZonedDateTimeType};
 
 /// What a describe says of a type: the name with its arguments as the server writes it
 /// (`decimal(10,2)`, `nvarchar(max)`), its length in bytes (-1 for `max`), precision, scale, and
