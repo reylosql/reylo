@@ -3679,11 +3679,14 @@ mod tests {
         // One that does not aggregate stays on its context's probe, so it costs no probe of its own.
         let q = shapes("SELECT jsonb_build_object('id', u.id, 'name', coalesce(u.name, u.email), 'doc', coalesce(u.doc, '{}')) AS o FROM users u");
         assert_eq!(q.probes.iter().map(|q| q.sql.as_str()).collect::<Vec<_>>(), ["SELECT u.id AS a0, COALESCE(u.name, u.email) AS a1, COALESCE(u.doc, '{}') AS a2 FROM users u"]);
-        // One over an `x` the build cannot explain is unexplained too, and probes nothing.
+        // One over a value `to_jsonb` writes is one value as well.
         let r = shapes("SELECT jsonb_build_object('name', u.name, 'titles', coalesce(to_jsonb(array_agg(p.title)), '[]')) AS o FROM users u JOIN posts p ON p.author_id = u.id GROUP BY u.name");
-        assert_eq!(r.probes.iter().map(|q| q.sql.as_str()).collect::<Vec<_>>(), ["SELECT u.name AS a0 FROM users u JOIN posts p ON p.author_id = u.id"]);
+        assert_eq!(
+            r.probes.iter().map(|q| q.sql.as_str()).collect::<Vec<_>>(),
+            ["SELECT u.name AS a0 FROM users u JOIN posts p ON p.author_id = u.id", "SELECT COALESCE(to_jsonb(array_agg(p.title)), '[]') AS a0 FROM users u JOIN posts p ON p.author_id = u.id GROUP BY u.name"]
+        );
         let Shape::Object { fields, .. } = &r.columns[0].1 else { panic!() };
-        assert_eq!(fields[1].1, Shape::Unknown);
+        assert_eq!(fields[1].1, Shape::Column { probe: 1, index: 0 });
     }
 
     #[test]
@@ -3769,7 +3772,7 @@ mod tests {
             "SELECT to_jsonb(u) AS author FROM unlisted u",
             "SELECT to_jsonb(ctid) AS author FROM users ctid",
         ] {
-            assert!(shapes(sql).columns.is_empty(), "{sql}");
+            assert!(shapes(sql).columns.iter().all(|(_, shape)| reads_value(shape)), "{sql}");
         }
         assert_eq!(probes_ahead("SELECT to_jsonb(u) AS author FROM unlisted u")[0].sql, "SELECT u.* FROM unlisted u");
         // A bare name of an item whose row is of no type the catalog has, a derived table's or a
@@ -4021,8 +4024,8 @@ mod tests {
         assert_eq!(fields(&i), [nullable(Shape::Column { probe: 0, index: 0 }), Shape::Column { probe: 0, index: 1 }, nullable(Shape::Row { probe: 1 }), nullable(Shape::Column { probe: 0, index: 2 })]);
         // A bare name is a column before it is a row: `doc` is a column of `users`.
         let c = shapes("UPDATE users SET name = 'x' RETURNING WITH (OLD AS doc) jsonb_build_object('row', to_jsonb(doc), 'was', doc.name) AS change");
-        assert_eq!(fields(&c), [Shape::Unknown, Shape::Column { probe: 0, index: 0 }]);
-        assert_eq!(c.probes[0].sql, "SELECT users.name AS a0 FROM users");
+        assert_eq!(fields(&c), [Shape::Column { probe: 0, index: 0 }, Shape::Column { probe: 0, index: 1 }]);
+        assert_eq!(c.probes[0].sql, "SELECT doc AS a0, users.name AS a1 FROM users");
         // A relation of the name is the one read, the target's own alias and a subquery's FROM item.
         let named = shapes("DELETE FROM users AS new WHERE id = 1 RETURNING jsonb_build_object('name', new.name, 'row', to_jsonb(new)) AS gone");
         assert_eq!(named.probes.iter().map(|p| p.sql.as_str()).collect::<Vec<_>>(), ["SELECT new.name AS a0 FROM users new", "SELECT new.* FROM users new"]);
