@@ -1058,6 +1058,16 @@ impl Types {
         }
     }
 
+    /// The Postgres row type a parameter of `t` is a value or an array of, as SQL names it.
+    pub(crate) fn row_type(&self, t: &Type) -> Option<String> {
+        let t = &*self.based(t);
+        match &t.kind {
+            Kind::Array(a) if self.plain_array(t) => self.row_type(&a.element.ty).map(|name| format!("{name}[]")),
+            Kind::Struct(_) => t.label.clone(),
+            _ => None,
+        }
+    }
+
     /// An item's stand-in name, until [`Types::finish`] names it.
     fn name(&mut self, base: String, fallback: String) -> Ident {
         self.name_or_singular(base, fallback, None)
@@ -1313,8 +1323,7 @@ impl Types {
                 fn decode(value: ::reylo::sqlx::postgres::PgValueRef<'r>) -> ::core::result::Result<Self, ::reylo::sqlx::error::BoxDynError> {
                     match value.format() {
                         ::reylo::sqlx::postgres::PgValueFormat::Binary => {
-                            ::reylo::__private::same_fields(&::reylo::sqlx::ValueRef::type_info(&value), &Self::__REYLO_FIELDS)?;
-                            <Self as ::reylo::__private::PgBinary>::decode_pg_binary(value.as_bytes()?, 0)
+                            ::reylo::__private::read_row(&::reylo::sqlx::ValueRef::type_info(&value), &Self::__REYLO_FIELDS, value.as_bytes()?)
                         }
                         // sqlx gives a value inside a text array or row no type to read the names of.
                         ::reylo::sqlx::postgres::PgValueFormat::Text => {

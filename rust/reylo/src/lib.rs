@@ -27,6 +27,8 @@ mod structured;
 mod pg_binary;
 #[cfg(feature = "postgres")]
 mod pg_codecs;
+#[cfg(feature = "postgres")]
+mod row_order;
 #[cfg(feature = "mysql")]
 mod mysql_types;
 #[cfg(all(feature = "postgres", feature = "pgvector"))]
@@ -37,6 +39,8 @@ mod network;
 mod jiff_codec;
 pub use enums::{Covers, Enum, EnumId, HasLabel, HasLabels, Label, Labels, UnexpectedRow};
 pub use exact::Exact;
+#[cfg(feature = "postgres")]
+pub use row_order::PgSession;
 
 #[cfg(all(feature = "sqlx_0_9", feature = "sqlx_0_8"))]
 compile_error!("reylo's sqlx_0_9 and sqlx_0_8 features are both on: turn on the one of the sqlx the crate runs on, with `default-features = false` for sqlx_0_8");
@@ -81,6 +85,8 @@ pub mod __private {
     pub use crate::pg_codecs::{
         PgChar, PgCiText, PgGeography, PgGeometry, PgInt2Vector, PgJsonPath, PgLsn, PgLtxtQuery, PgMacAddr8, PgOidVector, PgRefCursor, PgRegDatabase, PgRegOid, PgSnapshot, PgSparseVec, PgTid, PgTsQuery, PgTsVector, PgU32, PgXid8, PgXml,
     };
+    #[cfg(feature = "postgres")]
+    pub use crate::row_order::{read_row, row_order, row_value, PgFields};
     #[cfg(feature = "mysql")]
     pub use crate::mysql_types::{MySqlGeometry, MySqlVector, MySqlVectorCodec, Sqlx09Only};
     #[cfg(all(feature = "postgres", feature = "pgvector"))]
@@ -240,32 +246,6 @@ pub mod __private {
         }
     }
 
-    /// The fields of a Postgres row value in the order its statement was typed with, each that is a row
-    /// value itself, or an array of one, with its own.
-    #[cfg(feature = "postgres")]
-    pub struct PgFields(pub &'static [(&'static str, Option<&'static PgFields>)]);
-
-    /// Refuses a row value whose fields are in another order on this database: Postgres sends them by
-    /// position alone, so two of one type would trade places. An anonymous record names no fields.
-    #[cfg(feature = "postgres")]
-    pub fn same_fields(ty: &sqlx::postgres::PgTypeInfo, expected: &PgFields) -> Result<(), sqlx::error::BoxDynError> {
-        use sqlx::postgres::PgTypeKind;
-        match ty.kind() {
-            PgTypeKind::Domain(base) => same_fields(base, expected),
-            PgTypeKind::Array(element) => same_fields(element, expected),
-            PgTypeKind::Composite(fields) => {
-                if !fields.iter().map(|(name, _)| name.as_str()).eq(expected.0.iter().map(|(name, _)| *name)) {
-                    let here = fields.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ");
-                    let typed = expected.0.iter().map(|(name, _)| *name).collect::<Vec<_>>().join(", ");
-                    let name = sqlx::TypeInfo::name(ty);
-                    return Err(format!("{name} is ({here}) on this database, and ({typed}) on the one this query was typed with. Postgres sends a row's fields by position: select its columns, or to_jsonb(…), which names them").into());
-                }
-                fields.iter().zip(expected.0).filter_map(|((_, ty), (_, inner))| inner.map(|inner| (ty, inner))).try_for_each(|(ty, inner)| same_fields(ty, inner))
-            }
-            _ => Ok(()),
-        }
-    }
-
     #[cfg(feature = "uuid")]
     pub use ::uuid::Uuid;
 
@@ -361,6 +341,11 @@ pub mod __private {
     /// The statement's rows, each decoded as it arrives.
     pub fn rows<'e, R: Send + 'e, T: Send + 'e>(rows: BoxStream<'e, sqlx::Result<R>>, decode: fn(&R) -> sqlx::Result<T>) -> BoxStream<'e, sqlx::Result<T>> {
         Box::pin(rows.and_then(move |row| std::future::ready(decode(&row))))
+    }
+
+    /// [`rows`] of a statement that first asks something of the database.
+    pub fn rows_after<'e, T: Send + 'e>(rows: impl std::future::Future<Output = sqlx::Result<BoxStream<'e, sqlx::Result<T>>>> + Send + 'e) -> BoxStream<'e, sqlx::Result<T>> {
+        Box::pin(futures_util::TryFutureExt::try_flatten_stream(rows))
     }
 
     /// Whether two texts are the same, in a constant: a module `reylo generate:rust-sqlx` wrote
