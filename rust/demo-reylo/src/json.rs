@@ -38,7 +38,7 @@ mod open {}
 // Keys that may be left out: one that may be null too, one that may not, and one of any JSON.
 #[reylo::sql(r#"select :p::jsonb('{"type":"object","properties":{"bio":{"type":["string","null"]},"name":{"type":"string"},"any":{}},"additionalProperties":false}')::text as p"#)]
 mod edit {}
-#[reylo::sql("select case when :noted::bool then jsonb_build_object('id', 1, 'note', nullif(:note::text, '')) else jsonb_build_object('id', 1) end as p")]
+#[reylo::sql("select case when :noted::bool then jsonb_build_object('id', u.id, 'note', u.nickname) else jsonb_build_object('id', u.id) end as p from users u where u.id = :id")]
 mod noted {}
 #[reylo::sql(r#"select r.m::text as p from :rows::rows(m jsonb('{"type":"array","items":{"type":"number"}}') not null) as r"#)]
 mod lists {}
@@ -94,8 +94,8 @@ pub async fn held(pool: &sqlx::PgPool) {
         assert_eq!(serde_json::to_value(&read).unwrap(), serde_json::from_str::<serde_json::Value>(text).unwrap());
     }
     assert!(serde_json::from_str::<edit::P>(r#"{"name":null}"#).is_err());
-    for (noted, note, want) in [(true, "", json!({ "id": 1, "note": null })), (true, "x", json!({ "id": 1, "note": "x" })), (false, "", json!({ "id": 1 }))] {
-        let read = noted::Query { noted, note }.run(pool).await.unwrap().p.0;
+    for (noted, id, want) in [(true, 1, json!({ "id": 1, "note": "countess" })), (true, 2, json!({ "id": 2, "note": null })), (false, 2, json!({ "id": 2 }))] {
+        let read = noted::Query { noted, id }.run(pool).await.unwrap().unwrap().p.0;
         let known: &Option<Option<String>> = &read.note;
         assert_eq!((known.is_some(), serde_json::to_value(&read).unwrap()), (noted, want));
     }
