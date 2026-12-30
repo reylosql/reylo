@@ -466,7 +466,13 @@ update customers set home = :home where id = :id
 
 You don't need to register the type with pgx. Arrays of composites and arrays of enums work too.
 
-Postgres sends a composite's fields by position. Keep them in the same order on every database.
+Fields are matched by name, so they can be in another order on another database.
+
+A table's whole row works the same way. This one's struct is `Customers`:
+
+```sql title="db/customer_row.sql"
+select c as customer from customers c where c.id = :id
+```
 
 ### JSON
 
@@ -737,7 +743,6 @@ These fail generation:
 | Unsupported type | Instead |
 | --- | --- |
 | Postgres bit strings, ranges, geometries, full-text types, and `money` | Cast to `text` in SQL |
-| A whole Postgres row, as in `select u from users u` | Select its columns, or `to_jsonb(u)` |
 | Non-`SET` array columns on `go-sql` | Cast to text or JSON in SQL |
 | Optional `?` members in `::row(…)` or `::rows(…)` on MySQL | Pass every key and omit `?` |
 

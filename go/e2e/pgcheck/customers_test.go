@@ -27,11 +27,15 @@ import (
 func ptr[T any](v T) *T { return &v }
 
 // customers runs a check on a connection that knows none of the sample's own types, whose values arrive
-// as text, and on one the program registered them with, whose values arrive in binary.
+// as text, and on one the program registered them with, whose values arrive in binary, each on the database
+// the code was generated on and on one that has the fields of each type in another order.
 func customers(t *testing.T, check func(t *testing.T, conn *pgx.Conn)) {
-	for _, registered := range []bool{false, true} {
-		t.Run(map[bool]string{false: "as text", true: "in binary"}[registered], func(t *testing.T) {
-			conn, err := pgx.Connect(t.Context(), os.Getenv("PG_URL"))
+	for _, on := range []struct {
+		name, url  string
+		registered bool
+	}{{"as text", "PG_URL", false}, {"in binary", "PG_URL", true}, {"moved, as text", "PG_MOVED_URL", false}, {"moved, in binary", "PG_MOVED_URL", true}} {
+		t.Run(on.name, func(t *testing.T) {
+			conn, err := pgx.Connect(t.Context(), os.Getenv(on.url))
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -39,7 +43,7 @@ func customers(t *testing.T, check func(t *testing.T, conn *pgx.Conn)) {
 			if _, err := conn.Exec(t.Context(), "truncate customers"); err != nil {
 				t.Fatal(err)
 			}
-			if registered {
+			if on.registered {
 				types, err := conn.LoadTypes(t.Context(), []string{"mood", "_mood", "geo", "address", "_address"})
 				if err != nil {
 					t.Fatal(err)
@@ -217,7 +221,8 @@ func TestCustomerCodecs(t *testing.T) {
 	})
 }
 
-// TestChangedComposite reads a composite type that has gained a field since the code was generated.
+// TestChangedComposite reads a composite type that gains a field and then loses one while the connection is
+// open: one it has gained is passed over, once the connection has been asked again.
 func TestChangedComposite(t *testing.T) {
 	customers(t, func(t *testing.T, conn *pgx.Conn) {
 		ctx := t.Context()
@@ -232,8 +237,20 @@ func TestChangedComposite(t *testing.T) {
 		if _, err := tx.Exec(ctx, "alter type geo add attribute alt double precision cascade; update customers set home.at = row(1, 2, 3)"); err != nil {
 			t.Fatal(err)
 		}
-		if r, err := (pgdb.GetCustomerQuery{ID: 1}).Run(ctx, tx); err == nil || !strings.Contains(err.Error(), "run reylo generate again") {
+		get := pgdb.GetCustomerQuery{ID: 1}
+		if r, err := get.Run(ctx, tx); err == nil || !strings.Contains(err.Error(), "public.geo has changed since this connection first read one: run the statement again") {
 			t.Errorf("read %+v, error %v", r, err)
+		}
+		if r, err := get.Run(ctx, tx); err != nil || *r.Home.At.Lat+*r.Home.At.Lng != 3 {
+			t.Errorf("read %+v, error %v", r, err)
+		}
+		if _, err := tx.Exec(ctx, "alter type geo drop attribute alt cascade; alter type geo drop attribute lat cascade; alter type geo add attribute latitude double precision cascade; discard plans"); err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range []string{"", "a value of public.geo has the fields (lng, latitude) here, where (lat, lng) were expected: run reylo generate again"} {
+			if r, err := get.Run(ctx, tx); err == nil || !strings.Contains(err.Error(), want) {
+				t.Errorf("read %+v, error %v", r, err)
+			}
 		}
 	})
 }

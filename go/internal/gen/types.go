@@ -33,21 +33,20 @@ type pkg struct {
 	first      map[string]string      // each type that is another's alias, and that other
 	labels     map[string][]EnumValue // each type whose values a JSONSet checks, by Go name
 	composites map[string]*composite  // by Go name
-	tables     map[string]bool        // each table a statement reads or writes, by its database name
 	imports    map[string]bool        // what the types reylo.go declares import
 	names      map[string]string      // each name the package declares, and what declares it
 }
 
 // newPkg is a package with reylo.go's own names taken, every helper's among them, used or not.
 func newPkg(name string, t target) *pkg {
-	p := &pkg{name: name, target: t, enums: map[string]*enum{}, uses: map[string]bool{}, shapes: map[string]string{}, first: map[string]string{}, labels: map[string][]EnumValue{}, composites: map[string]*composite{}, tables: map[string]bool{}, imports: map[string]bool{}, names: map[string]string{}}
+	p := &pkg{name: name, target: t, enums: map[string]*enum{}, uses: map[string]bool{}, shapes: map[string]string{}, first: map[string]string{}, labels: map[string][]EnumValue{}, composites: map[string]*composite{}, imports: map[string]bool{}, names: map[string]string{}}
 	shared := []string{"DBTX", "reyloAtMostOne", "reyloEach"}
 	if t == pgx {
 		shared = append(shared, "Queued", "ErrNotRun")
 	} else {
 		shared = append(shared, "ErrTooManyRows", "reyloExactlyOne", "reyloCollect", "reyloCloseRows")
 	}
-	shared = append(shared, "reyloJSONValue", "reyloParam", "reyloRefused", "reyloMaps", "reyloUnwritten", "reyloDurationOf")
+	shared = append(shared, "reyloJSONValue", "reyloParam", "reyloRefused", "reyloMaps", "reyloUnwritten", "reyloDurationOf", "reyloComposites", "reyloComposite", "reyloRow", "reyloDatabase", "reyloType", "reyloAt", "reyloColumn", "reyloTypesSQL", "reyloReader", "reyloKey", "reyloAsk", "reyloBuilt")
 	for h := range helpers {
 		shared = append(shared, h)
 	}
@@ -105,7 +104,7 @@ func (p *pkg) reserveNames(slots []Slot) {
 			switch {
 			case t.Kind == "enum":
 				p.names[typeName(t)] = "the enum " + t.Label
-			case isComposite(t) && !slices.ContainsFunc(t.Fields, func(f Slot) bool { return !f.Nullable }):
+			case isComposite(t) && t.Label != "record":
 				p.names[typeName(t)] = "the composite " + t.Label
 			}
 		}

@@ -24,7 +24,7 @@ The database is `--url`, else the project file's `direct_url`, else `DATABASE_UR
 
 | Generator | Databases | Runs on |
 | --- | --- | --- |
-| `go-pgx` | Postgres | pgx v5: a `*pgxpool.Pool`, a `*pgx.Conn` or a `pgx.Tx` |
+| `go-pgx` | Postgres | pgx v5.6 or later: a `*pgxpool.Pool`, a `*pgx.Conn` or a `pgx.Tx` |
 | `go-sql` | MySQL, SQLite, SQL Server | `database/sql`: a `*sql.DB`, a `*sql.Tx` or a `*sql.Conn` |
 
 ## What it writes
@@ -65,7 +65,7 @@ A package is written whole, so a path to one `.sql` file writes its whole direct
 
 ## Types
 
-A value that may be null is a pointer; a slice or raw JSON is nil for null, and a nil slice given for a parameter that takes no null binds as an empty one. A type with no Go mapping yet stops the run and says to cast it in the statement, as `during::text`. In `go-pgx` those are a bit string, a range, a geometric type, a full-text type, `money`, and a table's whole row, which `to_jsonb(u)` gives as a struct.
+A value that may be null is a pointer; a slice or raw JSON is nil for null, and a nil slice given for a parameter that takes no null binds as an empty one. A type with no Go mapping yet stops the run and says to cast it in the statement, as `during::text`. In `go-pgx` those are a bit string, a range, a geometric type, a full-text type, `money`, and a row of no declared type, as `row(1, 'a')` gives.
 
 | Database type | Go |
 | --- | --- |
@@ -88,7 +88,7 @@ A value that may be null is a pointer; a slice or raw JSON is nil for null, and 
 | an enum, a `CHECK` that lists values | a `string` type with a constant per value: a Postgres enum type's is declared once per package, a column's or JSON field's beside its statement |
 | `set` (MySQL) | a slice of a `string` type with a constant per member |
 | an array (Postgres) | a slice, `[]UserRole` for an enum's; a column's elements are pointers where they may be null |
-| a composite type (Postgres) | a struct named after it, once per package, whose fields are nil where they're null |
+| a composite type, a table's whole row (Postgres) | a struct named after it, once per package, whose fields are nil where they're null |
 | `vector` (pgvector, MySQL), `halfvec` | `[]float32` |
 | JSON the statement builds, a JSON column with a JSON Schema `CHECK`, or a parameter for one | the Go type of its schema, read with `encoding/json`: a struct per object, with any keys its schema allows but doesn't name in an `AdditionalProperties` map |
 | JSON with no schema | `json.RawMessage` |
@@ -96,7 +96,7 @@ A value that may be null is a pointer; a slice or raw JSON is nil for null, and 
 An array of an enum type, a composite type and a vector need no `LoadTypes` or `RegisterType` from the program, and read the same where it does register them, pgvector-go's types included.
 
 - **`select *`** is read by each column's name, so a table with its columns in another order, or with one more, reads the same.
-- **A composite's fields** are read by position, the way Postgres sends them, so keep them in one order on every database. One with another number of fields than the generated struct is an error.
+- **A composite's fields** are read and written by name, so a type or a table with its fields in another order works the same. Postgres sends them by position, so each connection is asked for their order once, before the first statement that uses one. A type that has lost or renamed a field is an error, and so is a parameter for one that has gained a field.
 - **A Postgres array of two or more dimensions** is an error when the row is read. Use `to_jsonb(tags)` to read one as JSON.
 
 Outside a `STRICT` table, a SQLite column is read as the type it's declared:

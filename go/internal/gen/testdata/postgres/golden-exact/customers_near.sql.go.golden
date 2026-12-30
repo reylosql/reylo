@@ -32,7 +32,7 @@ type CustomersNearRow struct {
 
 // Run runs the statement and returns every row.
 func (q CustomersNearQuery) Run(ctx context.Context, db DBTX) ([]CustomersNearRow, error) {
-	rows, err := db.Query(ctx, customersNearSQL, reyloArg(reyloOrEmpty(q.Embedding), reyloWriteVector), reyloArg(reyloOrEmpty(q.Moods), reyloWriteList(reyloTextOf[Mood]("text"))), reyloArg(q.At, reyloOrNull(reyloWriteComposite[Geo])))
+	rows, err := db.Query(ctx, customersNearSQL, reyloRows{"public.address", "public.geo"}, reyloArg(reyloOrEmpty(q.Embedding), reyloWriteVector), reyloArg(reyloOrEmpty(q.Moods), reyloWriteList(reyloTextOf[Mood]("text"))), reyloRow{"customers_near.sql: parameter :at", "public.geo", reyloArg(q.At, reyloOrNull(reyloWriteComposite[Geo]))})
 	if err != nil {
 		return nil, err
 	}
@@ -41,13 +41,13 @@ func (q CustomersNearQuery) Run(ctx context.Context, db DBTX) ([]CustomersNearRo
 
 // All runs the statement and yields its rows as they arrive.
 func (q CustomersNearQuery) All(ctx context.Context, db DBTX) iter.Seq2[CustomersNearRow, error] {
-	return reyloEach(ctx, db, customersNearSQL, []any{reyloArg(reyloOrEmpty(q.Embedding), reyloWriteVector), reyloArg(reyloOrEmpty(q.Moods), reyloWriteList(reyloTextOf[Mood]("text"))), reyloArg(q.At, reyloOrNull(reyloWriteComposite[Geo]))}, scanCustomersNearRow)
+	return reyloEach(ctx, db, customersNearSQL, []any{reyloRows{"public.address", "public.geo"}, reyloArg(reyloOrEmpty(q.Embedding), reyloWriteVector), reyloArg(reyloOrEmpty(q.Moods), reyloWriteList(reyloTextOf[Mood]("text"))), reyloRow{"customers_near.sql: parameter :at", "public.geo", reyloArg(q.At, reyloOrNull(reyloWriteComposite[Geo]))}}, scanCustomersNearRow)
 }
 
 // Queue adds the statement to a batch. Its result is there once the batch's results are closed.
 func (q CustomersNearQuery) Queue(b *pgx.Batch) *Queued[[]CustomersNearRow] {
 	r := new(Queued[[]CustomersNearRow])
-	b.Queue(customersNearSQL, reyloArg(reyloOrEmpty(q.Embedding), reyloWriteVector), reyloArg(reyloOrEmpty(q.Moods), reyloWriteList(reyloTextOf[Mood]("text"))), reyloArg(q.At, reyloOrNull(reyloWriteComposite[Geo]))).Query(func(rows pgx.Rows) error {
+	b.Queue(customersNearSQL, reyloRows{"public.address", "public.geo"}, reyloArg(reyloOrEmpty(q.Embedding), reyloWriteVector), reyloArg(reyloOrEmpty(q.Moods), reyloWriteList(reyloTextOf[Mood]("text"))), reyloRow{"customers_near.sql: parameter :at", "public.geo", reyloArg(q.At, reyloOrNull(reyloWriteComposite[Geo]))}).Query(func(rows pgx.Rows) error {
 		r.value, r.err = pgx.CollectRows(rows, scanCustomersNearRow)
 		r.done = true
 		return r.err
@@ -56,7 +56,7 @@ func (q CustomersNearQuery) Queue(b *pgx.Batch) *Queued[[]CustomersNearRow] {
 }
 
 func scanCustomersNearRow(row pgx.CollectableRow) (r CustomersNearRow, err error) {
-	if err = row.Scan(&r.ID, reyloScanAs(&r.Home, reyloReadComposite[Address]), reyloScanAs(&r.Homes, reyloReadList(reyloReadComposite[Address])), &r.Distance); err != nil {
+	if err = row.Scan(&r.ID, reyloScanAs(&r.Home, reyloReadComposite[Address](reyloColumn(row, "home"))), reyloScanAs(&r.Homes, reyloReadList(reyloReadComposite[Address](reyloColumn(row, "homes")))), &r.Distance); err != nil {
 		err = fmt.Errorf("customers_near.sql: %w", err)
 	}
 	return

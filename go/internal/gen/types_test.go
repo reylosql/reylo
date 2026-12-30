@@ -436,8 +436,9 @@ func TestDeclaredTypes(t *testing.T) {
 	}
 }
 
-// TestCompositeTypes declares a composite once for the package, named after it, and refuses a table's row,
-// whose columns another database may hold in another order, and what no reader here reads.
+// TestCompositeTypes declares a composite, or a table's row, once for the package, named after it, and
+// refuses a row of no declared type, whose fields have no names to read them by, and what no reader here
+// reads.
 func TestCompositeTypes(t *testing.T) {
 	text := &Type{Kind: "string", Label: "text"}
 	row := func(label string, nullable bool, names ...string) *Type {
@@ -451,7 +452,6 @@ func TestCompositeTypes(t *testing.T) {
 	mood := &Type{Kind: "enum", Label: "public.mood", Of: &Type{Kind: "string"}, Values: []EnumValue{{Value: "sad"}}}
 	p := newPkg("db", pgx)
 	p.dialect = "postgres"
-	p.tables["public.contacts"] = true
 	for _, c := range []struct {
 		typ  *Type
 		want string
@@ -461,9 +461,9 @@ func TestCompositeTypes(t *testing.T) {
 		{list(row("public.address", true, "street", "zip")), "[]*Address"},
 		{row("crm.address", true, "street"), "CrmAddress"},
 		{row("public.crm_address", true, "street"), "the composites crm.address and public.crm_address are both the Go type CrmAddress: read each from a package of its own"},
-		{row("public.users", false, "id"), `column "c" is public.users, whose fields Postgres sends by position alone`},
-		{row("public.contacts", true, "given", "family"), `column "c" is public.contacts, whose fields Postgres sends by position alone`},
-		{row("record", true, "first", "last"), `column "c" is record, whose fields Postgres sends by position alone`},
+		{row("public.users", false, "id"), "Users"},
+		{list(row("public.users", false, "id")), "[]*Users"},
+		{row("record", true, "first", "last"), `column "c" is a row of no declared type, whose fields' names Postgres doesn't send`},
 		{row("public.pair", true, "a b", "a_b"), `column "c" has the fields "a b" and "a_b", which are both the Go field AB`},
 		{row("public.keys", true, "a,b"), `column "c": encoding/json cannot represent "a,b"`},
 		{&Type{Kind: "struct", Label: "public.deep", Fields: []Slot{{Name: "tags", Type: list(list(text)), Nullable: true}}}, `column "c"'s field "tags" is an array of arrays`},
@@ -478,6 +478,21 @@ func TestCompositeTypes(t *testing.T) {
 		}
 		if !strings.HasPrefix(got, c.want) {
 			t.Errorf("%s: got %q, want %q", c.typ.Label, got, c.want)
+		}
+	}
+	// A table's row type holds a null in any field: no value of it need be in the table.
+	if decl := p.composites["Users"].decl; !strings.Contains(decl, "\tID *string `json:\"id\"`\n") {
+		t.Errorf("a column that takes no null in:\n%s", decl)
+	}
+}
+
+// TestUnqualified reads a composite's schema and name off its label.
+func TestUnqualified(t *testing.T) {
+	for label, want := range map[string][2]string{
+		"public.address": {"public", "address"}, `public."Card"`: {"public", "Card"}, `"My schema"."a.b"`: {"My schema", "a.b"}, `crm."say ""hi"""`: {"crm", `say "hi"`},
+	} {
+		if schema, name := unqualified(label); [2]string{schema, name} != want {
+			t.Errorf("%s is %q in %q", label, name, schema)
 		}
 	}
 }
@@ -600,38 +615,6 @@ func TestGoFile(t *testing.T) {
 	for dir, want := range map[string]string{"type": "queriestype", "db": "db", "2024": "queries2024"} {
 		if got := packageName(dir); got != want {
 			t.Errorf("%s is the package %s, want %s", dir, got, want)
-		}
-	}
-}
-
-// TestTableRow refuses a table's row that may be null in every column wherever the package reads the table
-// itself, in the same statement or another.
-func TestTableRow(t *testing.T) {
-	entry := &Type{Kind: "struct", Label: "public.contacts", Fields: []Slot{{Name: "given", Type: &Type{Kind: "string", Label: "text"}, Nullable: true}}}
-	rows := Descriptor{Dialect: Dialect{Name: "postgres"}, SQL: "select (:c::contacts).given", Params: []Slot{{Name: "c", Type: entry}}, Result: &Table{Cardinality: "one", Columns: []Slot{{Name: "given", Type: entry.Fields[0].Type, Nullable: true}}}}
-	list := Descriptor{Dialect: Dialect{Name: "postgres"}, SQL: "select given from contacts", Result: &Table{Cardinality: "many", Columns: []Slot{{Name: "given", Type: entry.Fields[0].Type, Nullable: true}}}}
-	if _, err := Generate(pgx, Codecs{}, "db", []string{"given.sql"}, []Descriptor{rows}); err != nil {
-		t.Errorf("a composite no statement reads as a table: %v", err)
-	}
-	list.Capabilities.Tables = tableNames{"public.contacts"}
-	if _, err := Generate(pgx, Codecs{}, "db", []string{"given.sql", "list.sql"}, []Descriptor{rows, list}); err == nil || !strings.Contains(err.Error(), "given.sql: parameter :c is public.contacts, whose fields Postgres sends by position alone") {
-		t.Errorf("got %v", err)
-	}
-}
-
-// TestTableNames reads the tables of a statement that names them beside one whose tables the engine can't
-// know, a write that fires a trigger.
-func TestTableNames(t *testing.T) {
-	descs, err := parse([]byte(`{"file":"a.sql","capabilities":{"tables":"unknown","reads":"unknown"}}
-{"file":"b.sql","capabilities":{"tables":{"public.users":"read","public.posts":"write"},"reads":[]}}
-{"file":"c.sql"}
-`), []string{"a.sql", "b.sql", "c.sql"})
-	if err != nil {
-		t.Fatal(err)
-	}
-	for file, want := range map[string]string{"a.sql": "", "b.sql": "public.posts public.users", "c.sql": ""} {
-		if got := strings.Join(descs[file].Capabilities.Tables, " "); got != want {
-			t.Errorf("%s: %q, want %q", file, got, want)
 		}
 	}
 }

@@ -135,6 +135,13 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 		}
 	}
 
+	if rows := compositesIn(slices.Concat(q.desc.Params, slots)...); p.target == pgx && len(rows) > 0 {
+		for i, label := range rows {
+			rows[i] = strconv.Quote(label)
+		}
+		args = append([]string{"reyloRows{" + strings.Join(rows, ", ") + "}"}, args...)
+	}
+
 	var body string
 	var err error
 	switch p.target {
@@ -332,7 +339,7 @@ func (m *mapper) scan(c column) string {
 	base := strings.TrimPrefix(c.typ, "*")
 	if m.wired(c.slot.Type) {
 		m.pkg.uses["reyloScanAs"] = true
-		return fmt.Sprintf("reyloScanAs(%s, %s)", dst, m.readAs(c.slot.Type, c.typ))
+		return fmt.Sprintf("reyloScanAs(%s, %s)", dst, m.readAs(c.slot.Type, c.typ, fmt.Sprintf("reyloColumn(row, %q)", c.slot.Name)))
 	}
 	if t := c.slot.Type; m.pkg.target == pgx && t != nil && t.Kind == "array" && !nested(t) {
 		m.pkg.uses["reyloFlat"] = true
@@ -451,7 +458,11 @@ func (m *mapper) bind(s Slot, goType, field string) string {
 	}
 	if m.wired(t) {
 		m.pkg.uses["reyloArg"] = true
-		return fmt.Sprintf("reyloArg(%s, %s)", field, m.writeAs(t, goType))
+		arg := fmt.Sprintf("reyloArg(%s, %s)", field, m.writeAs(t, goType))
+		if c := compositeIn(t); c != nil {
+			return fmt.Sprintf("reyloRow{%q, %q, %s}", fmt.Sprintf("%s: parameter :%s", m.file.source, s.Name), c.Label, arg)
+		}
+		return arg
 	}
 	switch {
 	case t.Kind == "json" && strings.TrimPrefix(goType, "*") != "json.RawMessage" && nullable:
@@ -537,6 +548,9 @@ func emitPgxPackage(p *pkg) ([]byte, error) {
 	}
 	for _, name := range slices.Sorted(maps.Keys(p.composites)) {
 		b.WriteString("\n" + p.composites[name].decl)
+	}
+	if len(p.composites) > 0 {
+		b.WriteString("\n" + rowTypes(p))
 	}
 	for _, name := range names {
 		b.WriteString("\n" + helpers[name].src)
