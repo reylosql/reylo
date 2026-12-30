@@ -1602,6 +1602,70 @@ impl Types {
         Some(writer.to_string())
     }
 
+    /// The function that writes the member or composite field `key` of `t`, of the Rust type `ty`, within what
+    /// `t` holds, where the database would round a value past it.
+    fn fitted_writer(&mut self, t: &Type, key: &str, ty: &TokenStream2) -> Option<String> {
+        let limit = self.limit(t)?;
+        let write: syn::Path = syn::parse_str(self.field_wire(t)?).ok()?;
+        let kept = quote!(#key #limit #ty).to_string();
+        if let Some(writer) = self.codec_wrappers.get(&kept) {
+            return Some(writer.to_string());
+        }
+        let writer = format_ident!("__reylo_member_{}", self.codec_wrappers.len());
+        self.items.push(quote! {
+            fn #writer<S: ::reylo::serde::Serializer>(value: &#ty, serializer: S) -> ::core::result::Result<S::Ok, S::Error> {
+                #write(&::reylo::__private::fit_member::<_, S::Error>(#key, #limit, value)?, serializer)
+            }
+        });
+        self.codec_wrappers.insert(kept, writer.clone());
+        Some(writer.to_string())
+    }
+
+    /// The `reylo::__private::Limit` of a value of `t`, or of each element or bound of one: a decimal's digits,
+    /// and a time's where it keeps fewer than the microsecond's six every time is written with. SQLite holds a
+    /// value to neither.
+    pub(crate) fn limit(&self, t: &Type) -> Option<TokenStream2> {
+        self.limit_under(t, 6)
+    }
+
+    /// [`Types::limit`], a time's where it keeps fewer digits than `written`.
+    fn limit_under(&self, t: &Type, written: u32) -> Option<TokenStream2> {
+        let tick = match &t.kind {
+            Kind::Array(a) => return self.limit_under(&a.element.ty, written),
+            Kind::Range(r) | Kind::Multirange(r) => return self.limit_under(&r.subtype, written),
+            Kind::Decimal(d) if self.dialect != Dialect::Sqlite => {
+                let (precision, scale) = (d.precision?, d.max_scale?);
+                return Some(quote!(::reylo::__private::Limit::Digits { precision: #precision, scale: #scale }));
+            }
+            Kind::Time(t) => &t.tick,
+            Kind::DateTime(t) => &t.tick,
+            Kind::Instant(t) => &t.tick,
+            Kind::Duration(t) => &t.tick,
+            _ => return None,
+        };
+        let digits = match tick.as_deref()?.split_once('/') {
+            Some((_, of)) => of.len() as u32 - 1,
+            None if tick.as_deref() == Some("1") => 0,
+            // An interval's minutes or hours alone (a tick of 60 or 3600 seconds), which Postgres cuts it to, but
+            // from the microsecond it rounds the text to first.
+            None => 6,
+        };
+        (self.dialect != Dialect::Sqlite && digits < written).then(|| quote!(::reylo::__private::Limit::Fraction(#digits)))
+    }
+
+    /// [`Types::limit`] of a member of a crate's own row type, whose composites reylo doesn't write and whose
+    /// times may have a clock's nine digits.
+    fn own_limit(&self, t: &Type) -> Option<TokenStream2> {
+        match &t.kind {
+            Kind::Array(a) => self.own_limit(&a.element.ty),
+            Kind::Struct(s) => {
+                let fields: Vec<_> = s.fields.iter().filter_map(|f| self.own_limit(&f.ty).map(|limit| (&f.name, limit))).map(|(name, limit)| quote!((#name, #limit))).collect();
+                (!fields.is_empty()).then(|| quote!(::reylo::__private::Limit::Fields(&[#(#fields),*])))
+            }
+            _ => self.limit_under(t, 9),
+        }
+    }
+
     /// A MySQL SET's labels: one the SET lacks, MySQL leaves out of a row.
     fn set_labels(&self, t: &Type) -> Option<Vec<String>> {
         let t = self.based(t);
@@ -1630,6 +1694,9 @@ impl Types {
             if let Some(labels) = self.set_labels(&f.ty) {
                 rules.push(quote!((#key, ::reylo::__private::Rule::Set(&[#(#labels),*]))));
             }
+            if let Some(limit) = self.own_limit(&f.ty) {
+                rules.push(quote!((#key, ::reylo::__private::Rule::Fits(#limit))));
+            }
         }
         rules
     }
@@ -1639,7 +1706,7 @@ impl Types {
         if omit {
             attrs.push(quote!(skip_serializing_if = "::core::option::Option::is_none"));
         }
-        if let Some(path) = self.checked_writer(t, key, nullable).or_else(|| self.field_wire(t).map(String::from)) {
+        if let Some(path) = self.checked_writer(t, key, nullable).or_else(|| self.fitted_writer(t, key, ty)).or_else(|| self.field_wire(t).map(String::from)) {
             attrs.push(quote!(serialize_with = #path));
         }
         quote!(#[serde(#(#attrs),*)] pub #field: #ty)

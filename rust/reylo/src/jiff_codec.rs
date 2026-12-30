@@ -99,10 +99,6 @@ impl ViaTime for Span {
     type Time = crate::sqlx::postgres::types::PgInterval;
 
     fn to_time(&self) -> Result<Self::Time, BoxDynError> {
-        let nanos = self.get_nanoseconds();
-        if nanos % 1000 != 0 {
-            return Err("the span holds nanoseconds, and a Postgres interval holds microseconds: round it first".into());
-        }
         let too_long = || BoxDynError::from("the span is longer than a Postgres interval");
         let months = i32::from(self.get_years()) * 12 + self.get_months();
         let days = self.get_weeks().checked_mul(7).and_then(|d| d.checked_add(self.get_days())).ok_or_else(too_long)?;
@@ -112,7 +108,8 @@ impl ViaTime for Span {
             (self.get_seconds(), 1_000_000),
             (self.get_milliseconds(), 1000),
             (self.get_microseconds(), 1),
-            (nanos / 1000, 1),
+            // Cut to the microsecond, as every time is.
+            (self.get_nanoseconds() / 1000, 1),
         ].into_iter().try_fold(0i64, |sum, (n, unit)| sum.checked_add(n.checked_mul(unit)?)).ok_or_else(too_long)?;
         Ok(crate::sqlx::postgres::types::PgInterval { months, days, microseconds })
     }
@@ -137,13 +134,12 @@ impl ViaTime for SignedDuration {
 
     fn to_time(&self) -> Result<Self::Time, BoxDynError> {
         use crate::sqlx::mysql::types::{MySqlTime, MySqlTimeSign};
-        if self.subsec_nanos() % 1000 != 0 {
-            return Err("the duration holds nanoseconds, and a MySQL TIME holds microseconds: round it first".into());
-        }
-        let sign = if self.is_negative() { MySqlTimeSign::Negative } else { MySqlTimeSign::Positive };
+        // Cut to the microsecond, as every time is.
+        let micros = self.subsec_micros().unsigned_abs();
         let seconds = self.as_secs().unsigned_abs();
+        let sign = if self.is_negative() && (seconds, micros) != (0, 0) { MySqlTimeSign::Negative } else { MySqlTimeSign::Positive };
         let hours = u32::try_from(seconds / 3600).map_err(|_| "the duration is longer than a MySQL TIME")?;
-        Ok(MySqlTime::new(sign, hours, (seconds / 60 % 60) as u8, (seconds % 60) as u8, self.subsec_micros().unsigned_abs())?)
+        Ok(MySqlTime::new(sign, hours, (seconds / 60 % 60) as u8, (seconds % 60) as u8, micros)?)
     }
 
     fn from_time(time: Self::Time) -> Result<SignedDuration, BoxDynError> {
@@ -393,7 +389,7 @@ mod tests {
             assert!(Span::from_time(PgInterval { months: 1, days: -1, microseconds: 0 }).unwrap_err().to_string().contains("differ in sign"));
             assert!(Span::from_time(PgInterval { months: i32::MAX, days: i32::MAX, microseconds: i64::MAX }).is_err());
             assert_eq!(Span::new().years(1).weeks(1).milliseconds(1500).to_time().unwrap(), PgInterval { months: 12, days: 7, microseconds: 1_500_000 });
-            assert!(Span::new().nanoseconds(1).to_time().is_err());
+            assert_eq!(Span::new().microseconds(-2).nanoseconds(-1999).to_time().unwrap(), PgInterval { months: 0, days: 0, microseconds: -3 });
         }
         #[cfg(feature = "mysql")]
         {
@@ -401,9 +397,10 @@ mod tests {
                 let duration = SignedDuration::new(seconds, nanos);
                 assert_eq!(SignedDuration::from_time(duration.to_time().unwrap()).unwrap(), duration);
             }
-            // Past 838:59:59, the last a TIME holds, and finer than its microseconds.
+            // Finer than a TIME's microseconds, and past 838:59:59, the last it holds.
+            assert_eq!(SignedDuration::new(-1, -1999).to_time().unwrap(), SignedDuration::new(-1, -1000).to_time().unwrap());
+            assert_eq!(SignedDuration::new(0, -1).to_time().unwrap(), crate::sqlx::mysql::types::MySqlTime::ZERO);
             assert!(SignedDuration::new(3_020_399, 1000).to_time().is_err());
-            assert!(SignedDuration::new(0, 1).to_time().is_err());
         }
         let bc = Date::new(-44, 3, 15).unwrap();
         assert_eq!(bc.to_time().unwrap(), ::time::Date::from_calendar_date(-44, ::time::Month::March, 15).unwrap());

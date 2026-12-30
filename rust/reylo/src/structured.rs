@@ -11,10 +11,14 @@
 //! expects (or whose Rust type has no `Serialize` impl) serialize through [`pg_wire`],
 //! [`mysql_wire`] or [`sqlite_wire`], which compose automatically over `Option<T>` and `Vec<T>`.
 
+use crate::fit::{fit_json, Limit};
 use crate::sqlx;
 use crate::__private::ArgumentBuffer;
 use serde::ser::SerializeSeq;
 use serde::{Serialize, Serializer};
+use serde_json::value::RawValue;
+use std::borrow::Cow;
+use std::collections::BTreeMap;
 use std::fmt::Write as _;
 use std::marker::PhantomData;
 
@@ -106,7 +110,7 @@ impl Insert {
 }
 
 /// The rows of a structured parameter's text, each its members' own text.
-fn rows_of(text: &str, many: bool) -> serde_json::Result<Vec<std::collections::HashMap<String, &serde_json::value::RawValue>>> {
+fn rows_of(text: &str, many: bool) -> serde_json::Result<Vec<BTreeMap<String, &RawValue>>> {
     if many {
         serde_json::from_str(text)
     } else {
@@ -134,6 +138,8 @@ pub enum Rule {
     NotNull { optional: bool },
     /// A MySQL SET's labels, any other of which the database leaves out.
     Set(&'static [&'static str]),
+    /// What the type its column list writes for it holds, past which the database rounds.
+    Fits(Limit),
 }
 
 /// The structured parameter `name` as [`json_text`] writes it, of the crate's own type, each of `members` held
@@ -142,7 +148,8 @@ pub enum Rule {
 pub fn own_rows<T: Serialize + ?Sized>(name: &str, many: bool, members: &[(&str, Rule)], value: &T) -> JsonText {
     let check = || {
         let text = serde_json::to_string(value).map_err(|e| e.to_string())?;
-        let rows = rows_of(&text, many).map_err(|e| e.to_string())?;
+        let mut cut: Vec<(usize, &str, Box<RawValue>)> = Vec::new();
+        let mut rows = rows_of(&text, many).map_err(|e| e.to_string())?;
         for (i, row) in rows.iter().enumerate() {
             for (member, rule) in members {
                 let value = row.get(*member).map(|value| value.get());
@@ -154,11 +161,22 @@ pub fn own_rows<T: Serialize + ?Sized>(name: &str, many: bool, members: &[(&str,
                         let text: Option<String> = value.and_then(|value| serde_json::from_str(value).ok());
                         set_of_labels(member, labels, &text, serde_json::value::Serializer).map_err(|e| e.to_string())?;
                     }
+                    Rule::Fits(limit) => {
+                        if let Cow::Owned(value) = fit_json(value.unwrap_or("null"), *limit).map_err(|why| format!("the member {member} {why}"))? {
+                            cut.push((i, member, RawValue::from_string(value).map_err(|e| e.to_string())?));
+                        }
+                    }
                     Rule::NotNull { .. } => {}
                 }
             }
         }
-        Ok(text)
+        if cut.is_empty() {
+            return Ok(text);
+        }
+        for (i, member, value) in &cut {
+            rows[*i].insert(member.to_string(), value);
+        }
+        if many { serde_json::to_string(&rows) } else { serde_json::to_string(&rows[0]) }.map_err(|e| e.to_string())
     };
     JsonText(check().map_err(|why: String| format!("the parameter {name}: {why}")))
 }
@@ -300,7 +318,7 @@ fn hex_bytes(bytes: &[u8], prefix: &str) -> String {
 }
 
 fn serialize_raw<S: Serializer>(json: &str, serializer: S) -> Result<S::Ok, S::Error> {
-    let raw = serde_json::value::RawValue::from_string(json.to_string()).map_err(serde::ser::Error::custom)?;
+    let raw = RawValue::from_string(json.to_string()).map_err(serde::ser::Error::custom)?;
     raw.serialize(serializer)
 }
 
@@ -1313,6 +1331,18 @@ mod tests {
         assert_eq!(serde_json::to_string(&MysqlFloat { bytes: vec![], x: 1.5, flag: false }).unwrap(), r#"{"bytes":"","x":1.5,"flag":0}"#);
         assert!(serde_json::to_string(&MysqlFloat { bytes: vec![], x: f64::NAN, flag: false }).is_err());
         assert!(serde_json::to_string(&MysqlFloat { bytes: vec![], x: f64::INFINITY, flag: false }).is_err());
+    }
+
+    #[test]
+    fn a_crates_own_rows_are_held_to_what_their_column_list_writes() {
+        let rules = [("price", Rule::Fits(Limit::Digits { precision: 6, scale: 2 })), ("at", Rule::NotNull { optional: false }), ("at", Rule::Fits(Limit::Fraction(3)))];
+        let sent = |rows: serde_json::Value| own_rows("orders", true, &rules, &rows).0;
+        let row = |price: &str, at: &str| serde_json::json!({ "price": price, "at": at });
+        assert_eq!(sent(serde_json::json!([row("1.50", "23:59:59.999")])).unwrap(), r#"[{"price":"1.50","at":"23:59:59.999"}]"#);
+        assert_eq!(sent(serde_json::json!([row("1.50", "00:00"), row("2", "23:59:59.9996")])).unwrap(), r#"[{"at":"00:00","price":"1.50"},{"at":"23:59:59.999","price":"2"}]"#);
+        assert_eq!(sent(serde_json::json!([row("1.505", "00:00")])).unwrap_err(), "the parameter orders: the member price keeps 2 digits after the point, so 1.505 would be rounded");
+        let one = own_rows("order", false, &rules, &row("1", "23:59:59.9996")).0;
+        assert_eq!(one.unwrap(), r#"{"at":"23:59:59.999","price":"1"}"#);
     }
 
     #[test]
