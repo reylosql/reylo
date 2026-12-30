@@ -1,0 +1,229 @@
+// Every kind of value, in every place a statement can hold one, read and written through the Rust that Reylo
+// generates, on a live database, and compared with the text the database gives for what it holds.
+//
+//   node rust/matrix/matrix.ts <postgres|mysql|sqlite> [--chrono] [--sqlx 0.8] [--bless]
+//
+// REYLO_TEST_PG and REYLO_TEST_MYSQL name the servers, on which it makes a database `rust_matrix`, and
+// REYLO_ENGINE_PATH the reylo binary, else target/debug/reylo. MySQL's client is the one in MYSQL_CONTAINER,
+// else the one on the PATH. Each value is exact, refused with a reason, or wrong. results/ holds each run's
+// counts and every value that isn't exact, and a run that differs from it fails; --bless writes it.
+//
+// The process, the session and the values are each in a time zone of their own, and the program runs twice: with
+// sqlx's statements kept prepared, and with none, as a pooler in transaction mode needs.
+import { execFileSync, spawnSync } from "node:child_process";
+import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
+import path from "node:path";
+import { DatabaseSync } from "node:sqlite";
+import { mysql, postgres, postgresTypes, sqlite, type Case } from "./values.ts";
+
+const root = path.resolve(import.meta.dirname, "../..");
+const [dialect, ...flags] = process.argv.slice(2);
+const chrono = flags.includes("--chrono"), bless = flags.includes("--bless");
+const sqlx = flags.includes("--sqlx") ? flags[flags.indexOf("--sqlx") + 1]! : "0.9";
+const cases = { postgres, mysql, sqlite }[dialect ?? ""];
+if (!cases) throw new Error("name a database: postgres, mysql or sqlite");
+const name = `${dialect}-${chrono ? "chrono" : "jiff"}`;
+const app = path.join(root, "target", "rust-matrix", `${name}-${sqlx}`);
+const reylo = process.env.REYLO_ENGINE_PATH ?? path.join(root, "target/debug/reylo");
+rmSync(path.join(app, "sql"), { recursive: true, force: true });
+for (const dir of ["sql", "src"]) mkdirSync(path.join(app, dir), { recursive: true });
+
+// The database: a table for each type, with a row for each value.
+const quote = (text: string) => `'${text.replaceAll("'", "''")}'`;
+const url = (() => {
+  if (dialect === "sqlite") return `sqlite:${path.join(app, "matrix.db")}`;
+  const server = new URL(process.env[dialect === "postgres" ? "REYLO_TEST_PG" : "REYLO_TEST_MYSQL"]!);
+  server.pathname = "/rust_matrix";
+  return server.href;
+})();
+const columnOf = (c: Case) => `${c.type} not null${c.check ? ` check (${c.check})` : ""}`;
+const setup: string[] = [];
+for (const [k, c] of Object.entries(cases)) {
+  setup.push(`create table t_${k} (id int primary key, v ${columnOf(c)})`);
+  if (dialect === "postgres") setup.push(`create type pair_${k} as (n int, v ${c.type})`, `create table p_${k} (id int primary key, pair pair_${k} not null)`);
+  else setup.push(`create table w_${k} (id integer primary key ${dialect === "mysql" ? "auto_increment" : ""}, v ${columnOf(c)})`);
+  c.values.forEach((value, i) => {
+    setup.push(`insert into t_${k} values (${i + 1}, ${dialect === "postgres" ? `${quote(value)}::${c.type}` : value})`);
+    if (dialect === "postgres") setup.push(`insert into p_${k} select id, row(1, v)::pair_${k} from t_${k} where id = ${i + 1}`);
+  });
+}
+if (dialect === "postgres") {
+  const psql = (at: string, sql: string[]) => execFileSync("psql", [at, "-q", "-v", "ON_ERROR_STOP=1"], { input: `${sql.join(";\n")};\n`, stdio: ["pipe", "ignore", "inherit"] });
+  psql(process.env.REYLO_TEST_PG!, ["drop database if exists rust_matrix", "create database rust_matrix"]);
+  psql(url, [...["vector", "postgis", "hstore", "ltree", "cube", "citext"].map((e) => `create extension ${e}`), ...postgresTypes, ...setup]);
+} else if (dialect === "mysql") {
+  const container = process.env.MYSQL_CONTAINER, server = new URL(url);
+  const client = container ? ["docker", "exec", "-i", container, "mysql", "-uroot"] : ["mysql", "-h", server.hostname, "-P", server.port, "-uroot"];
+  const sql = ["drop database if exists rust_matrix", "create database rust_matrix", "use rust_matrix", "set sql_mode = '', time_zone = '+00:00'", ...setup];
+  execFileSync(client[0]!, [...client.slice(1), "--default-character-set=utf8mb4"], { input: `${sql.join(";\n")};\n`, stdio: ["pipe", "ignore", "inherit"] });
+} else {
+  rmSync(path.join(app, "matrix.db"), { force: true });
+  const db = new DatabaseSync(path.join(app, "matrix.db"));
+  for (const statement of setup) db.exec(statement);
+  db.close();
+}
+
+// A statement for each place, each a file of its own.
+const statements = new Map<string, string>();
+for (const [k, c] of Object.entries(cases)) {
+  const add = (place: string, sql: string) => statements.set(`${k}_${place}`, sql);
+  if (dialect === "postgres") {
+    add("column", `select v, v::text || '' as text from t_${k} where id = :id::int`);
+    add("param", `select (:v::${c.type})::text as text`);
+    add("array", `select array[v, null] as v, array[v]::text as text from t_${k} where id = :id::int`);
+    add("array_param", `select (:v::${c.type}[])::text as text`);
+    add("record", `select pair, (pair).v::text as text from p_${k} where id = :id::int`);
+    add("record_member", `select ((input.pair).v)::text as text from :input::row(pair pair_${k} not null) as input`);
+    add("member", `select v::text as text from :input::row(v ${c.type} not null)`);
+    add("json", `select jsonb_build_object('v', v) as doc, jsonb_build_object('v', v)::text as text from t_${k} where id = :id::int`);
+  } else {
+    add("column", `select v from t_${k} where id = :id`);
+    if (!c.readOnly) add("param", `insert into w_${k} (v) values (:v)`);
+    if (!c.readOnly) add("member", `insert into w_${k} (v) select v from :input::row(v ${c.type} not null)`);
+    if (dialect === "mysql") add("json", `select json_object('v', v) as doc from t_${k} where id = :id`);
+  }
+}
+for (const [file, sql] of statements) writeFileSync(path.join(app, "sql", `${file}.sql`), `${sql}\n`);
+
+// The modules, without the statements Reylo refuses, each kept with its reason.
+type Outcome = { type: string; value: string; place: string; result: "exact" | "refused" | "wrong"; why: string };
+const outcomes: Outcome[] = [];
+for (;;) {
+  const run = spawnSync(reylo, ["generate:rust-sqlx", "sql", "--out", "src/queries.rs"], { cwd: app, encoding: "utf8", env: { ...process.env, DATABASE_URL: url } });
+  if (run.status === 0) break;
+  const refused = [...`${run.stdout}${run.stderr}`.matchAll(/sql\/(\w+)\.sql(?::\d+:\d+)?(?: - error)?: (.*)/g)].filter(([, file]) => statements.delete(file!));
+  if (!refused.length) throw new Error(`reylo generate failed:\n${run.stdout}${run.stderr}`);
+  for (const [, file, why] of refused) {
+    const type = Object.keys(cases).filter((k) => file!.startsWith(`${k}_`)).sort((a, b) => b.length - a.length)[0]!;
+    outcomes.push({ type, value: "every value", place: file!.slice(type.length + 1), result: "refused", why: why! });
+    rmSync(path.join(app, "sql", `${file}.sql`));
+  }
+}
+
+// The program: for each value, what its column gives, and that value back through each parameter.
+const literal = (text: string) => JSON.stringify(text).replace(/\\u([0-9a-f]{4})/g, "\\u{$1}");
+const pascal = (text: string) => text.replace(/(?:^|_)(\w)/g, (_, c: string) => c.toUpperCase());
+const functions: string[] = [];
+for (const [k, c] of Object.entries(cases)) {
+  const has = (place: string) => statements.has(`${k}_${place}`);
+  if (!has("column")) continue;
+  const at = (place: string) => `queries::${k}_${place}`;
+  const { param = "v.clone()", member = "v.clone()", element = "v" } = c.pass ?? {};
+  const lines: string[] = [];
+  if (dialect === "postgres") {
+    lines.push(`let row = match (${at("column")}::Query { id }).run(db).await { Ok(row) => row.unwrap(), Err(e) => { say("column", Err(e.to_string())); return } };`, `let (v, text) = (row.v, row.text.text());`, `say("column", Ok(()));`);
+    if (has("param")) lines.push(`{ let v = v.clone(); say("param", same(&text, ${at("param")}::Query { v: ${param} }.run(db).await.map(|r| r.text.text()))); }`);
+    if (has("member")) lines.push(`{ let v = v.clone(); say("member", same(&text, ${at("member")}::Query { input: ${at("member")}::Input { v: ${member} } }.run(db).await.map(|r| r.map(|r| r.text.text()).text()))); }`);
+    if (has("record_member")) lines.push(`{ let v = v.clone(); let pair = ${at("record_member")}::Pair${pascal(k)} { n: Some(1), v: Some(${member}) }; say("record_member", same(&text, ${at("record_member")}::Query { input: ${at("record_member")}::Input { pair } }.run(db).await.map(|r| r.map(|r| r.text.text()).text()))); }`);
+  } else {
+    const text = `select cast(${dialect === "sqlite" ? "typeof(v) || ' ' || quote(v)" : c.text ?? "v"} as ${dialect === "mysql" ? "char" : "text"})`;
+    const stored = (place: string) => `match done { Ok(_) => same(&text, sqlx::query_scalar(${literal(`${text} from w_${k} order by id desc limit 1`)}).fetch_one(db).await), Err(e) => Err(e.to_string()) }`.replace("done", place);
+    lines.push(`let text: String = sqlx::query_scalar(${literal(`${text} from t_${k} where id = ?`)}).bind(id).fetch_one(db).await.unwrap();`);
+    lines.push(`let row = match (${at("column")}::Query { id }).run(db).await { Ok(row) => row.unwrap(), Err(e) => { say("column", Err(e.to_string())); return } };`, `let v = row.v;`, `say("column", Ok(()));`);
+    if (has("param")) lines.push(`{ let v = v.clone(); let done = ${at("param")}::Query { v: ${param} }.run(db).await; say("param", ${stored("done")}); }`);
+    if (has("member")) lines.push(`{ let v = v.clone(); let done = ${at("member")}::Query { input: ${at("member")}::Input { v: ${member} } }.run(db).await; say("member", ${stored("done")}); }`);
+  }
+  // The places that read the value for themselves.
+  const reads: string[] = [];
+  if (has("array")) {
+    const back = has("array_param") ? `let v = v.into_iter().flatten().map(|v| ${element}).collect(); say("array_param", same(&row.text.text(), ${at("array_param")}::Query { v }.run(db).await.map(|r| r.text.text())));` : "";
+    reads.push(`match (${at("array")}::Query { id }).run(db).await { Ok(row) => { let row = row.unwrap(); let v = row.v; say("array", if v.len() == 2 && v[0].is_some() && v[1].is_none() { Ok(()) } else { Err("wrong: its elements".into()) }); ${back} } Err(e) => say("array", Err(e.to_string())) }`);
+  }
+  if (has("record")) reads.push(`say("record", match (${at("record")}::Query { id }).run(db).await { Ok(row) => if row.unwrap().pair.v.is_some() { Ok(()) } else { Err("wrong: None".into()) }, Err(e) => Err(e.to_string()) });`);
+  if (has("json")) {
+    const compared = dialect === "postgres" ? `let text = row.text.text(); let same = sqlx::query_scalar::<_, bool>("select $1::jsonb = $2::jsonb").bind(&back).bind(&text).fetch_one(db).await.unwrap();` : `let text: String = sqlx::query_scalar(${literal(`select cast(json_object('v', v) as char) from t_${k} where id = ?`)}).bind(id).fetch_one(db).await.unwrap(); let same = serde_json::from_str::<serde_json::Value>(&text).unwrap() == serde_json::from_str::<serde_json::Value>(&back).unwrap();`;
+    reads.push(`say("json", match (${at("json")}::Query { id }).run(db).await { Ok(row) => { let row = row.unwrap(); let back = serde_json::to_string(&row.doc).unwrap(); ${compared} if same { Ok(()) } else { Err(format!("wrong: {text} came back as {back}")) } } Err(e) => Err(e.to_string()) });`);
+  }
+  functions.push(`async fn case_${k}(db: &Pool, id: Id, value: &str) {
+    let say = |place: &str, result: Result<(), String>| say(${literal(k)}, value, place, result);
+    ${reads.join("\n    ")}
+    ${lines.join("\n    ")}
+}`);
+}
+const pool = { postgres: "PgPool", mysql: "MySqlPool", sqlite: "SqlitePool" }[dialect as "postgres"];
+const options = { postgres: "PgPoolOptions", mysql: "MySqlPoolOptions", sqlite: "SqlitePoolOptions" }[dialect as "postgres"];
+const zone = { postgres: "set time zone 'America/New_York'", mysql: "select 1", sqlite: "select 1" }[dialect as "postgres"];
+const connect = { postgres: "postgres::PgConnectOptions", mysql: "mysql::MySqlConnectOptions", sqlite: "sqlite::SqliteConnectOptions" }[dialect as "postgres"];
+writeFileSync(
+  path.join(app, "src/main.rs"),
+  `// Written by rust/matrix/matrix.ts.
+#![allow(unused, clippy::all)]
+mod queries;
+use reylo::Enum;
+type Pool = sqlx::${pool};
+type Id = ${dialect === "sqlite" ? "i64" : "i32"};
+trait Text { fn text(self) -> String; }
+impl Text for String { fn text(self) -> String { self } }
+impl Text for Option<String> { fn text(self) -> String { self.unwrap_or_else(|| "NULL".into()) } }
+fn same(want: &str, got: Result<String, sqlx::Error>) -> Result<(), String> {
+    let got = got.map_err(|e| e.to_string())?;
+    if got == want { Ok(()) } else { Err(format!("wrong: {want} was stored as {got}")) }
+}
+fn say(case: &str, value: &str, place: &str, result: Result<(), String>) {
+    let (result, why) = match result { Ok(()) => ("exact", String::new()), Err(why) => (if why.starts_with("wrong: ") { "wrong" } else { "refused" }, why.trim_start_matches("wrong: ").to_string()) };
+    println!("{}", serde_json::json!({ "type": case, "value": value, "place": place, "result": result, "why": why }));
+}
+${functions.join("\n")}
+#[tokio::main]
+async fn main() {
+    let options: sqlx::${connect} = std::env::var("DATABASE_URL").unwrap().parse().unwrap();
+    let options = if std::env::var_os("UNPREPARED").is_some() { options.statement_cache_capacity(${dialect === "sqlite" ? 1 : 0}) } else { options };
+    let db = sqlx::${dialect}::${options}::new().max_connections(1).after_connect(|db, _| Box::pin(async move { sqlx::Executor::execute(db, ${literal(zone)}).await.map(|_| ()) })).connect_with(options).await.unwrap();
+${functions.map((f) => /async fn case_(\w+)/.exec(f)![1]!).map((k) => `    for (id, value) in [${cases[k]!.values.map((v, i) => `(${i + 1}, ${literal(v)})`).join(", ")}] { case_${k}(&db, id, value).await; }`).join("\n")}
+}
+`,
+);
+const libraries = chrono ? ["chrono", "bigdecimal", "ipnet"] : ["jiff", "rust_decimal", "ipnetwork"];
+const features = [`sqlx_${sqlx.replace(".", "_")}`, dialect!, "uuid", ...(dialect === "postgres" ? [...libraries, "mac_address", "bit-vec", "pgvector"] : libraries.slice(0, 2))];
+writeFileSync(
+  path.join(app, "Cargo.toml"),
+  `[package]
+name = "rust-matrix"
+version = "0.0.0"
+edition = "2021"
+
+[workspace]
+
+[dependencies]
+reylo = { path = ${JSON.stringify(path.join(root, "rust/reylo"))}, default-features = false, features = ${JSON.stringify(features)} }
+sqlx = { version = "${sqlx}", default-features = false, features = ${JSON.stringify([dialect, "runtime-tokio", "json", "uuid", ...(sqlx === "0.8" ? ["time", ...(chrono ? ["chrono"] : [])] : [])])} }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+${dialect === "postgres" ? 'pgvector = { version = "0.4", features = ["halfvec"] }\n' : ""}${chrono ? "" : 'jiff = { version = "1", default-features = false, features = ["std"] }\n'}`,
+);
+// The versions the workspace is tested with, where it has the same crates.
+if (sqlx === "0.9") writeFileSync(path.join(app, "Cargo.lock"), readFileSync(path.join(root, "Cargo.lock")));
+
+const env = { ...process.env, DATABASE_URL: url, TZ: "Asia/Tokyo", CARGO_TARGET_DIR: path.join(root, "target", "rust-matrix", `build-${sqlx}`) };
+execFileSync("cargo", ["build", "-q"], { cwd: app, env, stdio: "inherit" });
+const run = (extra: Record<string, string>) => execFileSync(path.join(env.CARGO_TARGET_DIR, "debug/rust-matrix"), { cwd: app, env: { ...env, ...extra }, encoding: "utf8", maxBuffer: 1 << 28 });
+const kept = run({}), unprepared = run({ UNPREPARED: "1" });
+if (kept !== unprepared) {
+  const other = unprepared.split("\n");
+  throw new Error(`a statement that isn't kept prepared gives another value:\n${kept.split("\n").flatMap((line, i) => (line === other[i] ? [] : [`- ${line}`, `+ ${other[i]}`])).slice(0, 40).join("\n")}`);
+}
+for (const line of kept.trim().split("\n")) outcomes.push(JSON.parse(line) as Outcome);
+
+// The results: a line for each value and reason, with the places that share it.
+const count = (result: string) => outcomes.filter((o) => o.result === result).length;
+const lines = new Map<string, string[]>();
+for (const o of outcomes.filter((o) => o.result !== "exact")) {
+  const why = o.why.replace(/^error occurred while (?:de|en)coding (?:a value|column "?\w+"?): /, "").replace(/^Encoding argument \$\d+ failed: /, "").replace(/ \((?:from )?\w+\.sql\)$/, "");
+  const key = `${o.result} | ${o.type} | ${o.value.length > 60 ? `${o.value.slice(0, 57)}...` : o.value.replaceAll("\n", "\\n")} | ${why.replaceAll("\n", " ")}`;
+  lines.set(key, [...(lines.get(key) ?? []), o.place]);
+}
+const results = [`${count("exact")} exact, ${count("refused")} refused, ${count("wrong")} wrong`, "", ...[...lines].map(([key, places]) => `${key} | ${places.join(", ")}`)].join("\n") + "\n";
+const file = path.join(import.meta.dirname, "results", `${name}.txt`);
+if (bless) {
+  mkdirSync(path.dirname(file), { recursive: true });
+  writeFileSync(file, results);
+}
+const held = existsSync(file) ? readFileSync(file, "utf8") : "";
+console.log(`${name} on sqlx ${sqlx}: ${results.split("\n")[0]}`);
+if (results !== held) {
+  const [before, after] = [new Set(held.split("\n")), new Set(results.split("\n"))];
+  for (const line of before) if (!after.has(line)) console.log(`- ${line}`);
+  for (const line of after) if (!before.has(line)) console.log(`+ ${line}`);
+  console.error(`::error::the values differ from ${path.relative(root, file)}. Where each is right, run rust/matrix/matrix.ts ${process.argv.slice(2).join(" ")} --bless`);
+  process.exit(1);
+}
