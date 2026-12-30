@@ -40,9 +40,8 @@ library | numeric | NaN | any array column compared composite composites json js
 library | numrange | [NaN,NaN] | any array column compared composite composites nullable nulls row rows rowscomposites
 library | reals | * | any array column(write) composite composites empty nullable(write) nulls rows rowscomposites
 library | regclass | pg_class | any(another type) compared(another type)
-library | spans | [-infinity,infinity] | any array column compared composite composites nulls row rows rowscomposites
-library | spans | [01:00:00,) | any array composites rows rowscomposites
-library | spans | [1 day,1 mon 2 days) | any array column compared composite composites nullable nulls row rows rowscomposites
+library | spans | [-infinity,infinity] | any array column compared composite composites nullable nulls row rows rowscomposites
+library | spans | [1 day,1 mon 2 days) | any array column compared composite composites nulls row rows rowscomposites
 library | time | 24:00:00 | any array column compared composite composites nullable nulls row rows rowscomposites
 library | timestamp | -infinity | any array column compared composite composites nullable nulls row rows rowscomposites
 library | timestamp | infinity | any array column compared composite composites nullable nulls row rows rowscomposites

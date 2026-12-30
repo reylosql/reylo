@@ -191,7 +191,7 @@ create extension if not exists citext;
 		{"quoted_flag", "", `"Flag"`, []string{"true", "false"}},
 		{"quoted_score", "", `"Score"`, []string{"0.1", "-2"}},
 		{"moneys", "decimal", "moneys", []string{"[1.50,2)", "empty"}},
-		{"spans", "", "spans", []string{"[1 day,1 mon 2 days)", "[-infinity,infinity]", "[01:00:00,)"}},
+		{"spans", "", "spans", []string{"[01:00:00,)", "[1 day,1 mon 2 days)", "[-infinity,infinity]"}},
 		{"xids", "", "xids", []string{"[5,18446744073709551615)"}},
 		{"dtemps", "", "dtemps", []string{"[1.5,2.5)"}},
 		{"reals", "", "reals", []string{"{0.1,-2}", "{}"}},
