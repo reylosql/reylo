@@ -148,6 +148,30 @@ test("a member is read from the row's own keys: a column named after a member of
   assert.equal(JSON.stringify(prepareRows("items", named, meta, "postgres", true).value), json);
 });
 
+test("a JSON member that takes no null refuses a value JSON.stringify writes as null, which the database would read as SQL's NULL", () => {
+  const rawJson = (JSON as { rawJSON?: (text: string) => unknown }).rawJSON;
+  const nulls: [string, () => unknown][] = [["a toJSON() that gives null", () => ({ toJSON: () => null })], ["an invalid Date", () => new Date(NaN)], ...(rawJson ? [["JSON.rawJSON", () => rawJson("null")] as [string, () => unknown]] : [])];
+  for (const [dialect, json] of [["postgres", pg("jsonb")], ["mysql", my("json")], ["sqlite", { kind: "json" } as EngineType]] as const) {
+    const rows = (nullable: boolean, optional: boolean) => structured(false, [["doc", json, "json", nullable, optional]]).rows;
+    const sent = (type: RowsType, doc: unknown) => {
+      const { value } = prepareRows("items", type, [{ doc }], dialect, true);
+      return typeof value === "string" ? value : writeJson(value, dialect, (message) => { throw new ParameterError(message); });
+    };
+    for (const [what, value] of nulls) {
+      assert.throws(() => sent(rows(false, false), value()), /^TypeError: Parameter "items": row 1: "doc" is json not null, and its value is written as JSON's null\.$/, `${dialect}, ${what}`);
+      // A key left out takes the column's default, and one given as null doesn't.
+      assert.throws(() => sent(rows(false, true), value()), /written as JSON's null; leave the key out for the column's default\.$/, `${dialect}, ${what}, optional`);
+      assert.equal(sent(rows(true, false), value()), `[{"doc":null}]`, `${dialect}, ${what}, nullable`);
+    }
+    assert.equal(sent(rows(false, false), { deep: null, list: [null], at: new Date(NaN) }), `[{"doc":{"deep":null,"list":[null],"at":null}}]`, `${dialect}, a null inside`);
+    assert.equal(sent(rows(false, false), "null"), `[{"doc":"null"}]`, `${dialect}, the text null`);
+    // What a toJSON() gives as it is written decides, whatever it gave the check before.
+    let reads = 0;
+    assert.throws(() => sent(rows(false, false), { toJSON: () => (++reads === 1 ? {} : null) }), /written as JSON's null/, `${dialect}, a toJSON() that changes`);
+    assert.equal(reads, 2, dialect);
+  }
+});
+
 test("the rows an insert writes carry the same keys, and its lists name only those", () => {
   const a = { id: 1, ts: "2026-10-20T10:00:00Z" };
   assert.throws(() => prepareRows("events", events, [a, { ...a, status: "x" }], "postgres", true), /row 2 gives "status", which row 1 leaves out/);
