@@ -311,7 +311,7 @@ function test(database: "postgres" | "sqlite", setting: Setting, kind: Kind, dir
                 .None => { ${say("document", "wrong\\tread as ${doc.doc.v}, and not alone")} },
             }`
     : `let json = ${again}
-            ${judge("document", `select ${pg ? (kind.name === "json" ? "spaceless(\${json}) = spaceless(v::text)" : "\${json}::jsonb::text = to_jsonb(v)::text") : "json(\${json}) = json(json_quote(v))"} from k_${kind.name} where id = \${${id("id")}}`).replaceAll("${r.v}", "${json}")}`;
+            ${judge("document", `select ${pg ? (kind.name === "json" ? "spaceless(\${json}::text) = spaceless(v::text)" : "\${json}::jsonb::text = to_jsonb(v)::text") : "json(\${json}) = json(json_quote(v))"} from k_${kind.name} where id = \${${id("id")}}`).replaceAll("${r.v}", "${json}")}`;
   const document = kind.statements.document === undefined ? "" : `\n        ${call("document", "document", `id: ${id("id")}`, `
             let .Some(doc) = done else { ${say("document", "wrong\\tno row")}; continue }
             ${compared}
