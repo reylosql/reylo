@@ -84,7 +84,7 @@ pub mod __private {
     pub use crate::structured::pg_f16_vector;
     #[cfg(feature = "postgres")]
     pub use crate::pg_binary::{
-        decode_pg_range, encode_pg_len_prefixed, encode_pg_range, unwrap_domain, PgBinary, PgBinaryArray, PgBinaryEnum, PgBinaryJson, PgBinaryOptArray, PgBinaryRecord, PgDomainWrap, PgRangeCodec,
+        decode_pg_range, encode_pg_len_prefixed, encode_pg_range, is_named, unwrap_domain, PgBinary, PgBinaryArray, PgBinaryEnum, PgBinaryJson, PgBinaryOptArray, PgBinaryRecord, PgDomainWrap, PgRangeCodec,
     };
     #[cfg(feature = "postgres")]
     pub use crate::pg_codecs::{

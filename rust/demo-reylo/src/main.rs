@@ -267,6 +267,8 @@ async fn main() -> Result<(), sqlx::Error> {
 
     let renamed = nearest_item_renamed::Query { near: pgvector::Vector::from(vec![0.0, 0.0, 1.0]) }.run(&pool).await?;
     assert_eq!(renamed.map(|r| r.id), Some(2));
+    let order = orders_by_state::Query { state: orders_by_state::Check::Paid }.run(&pool).await?.remove(0);
+    assert_eq!((order.entry.id, order.entry.state, order.entries.len(), order.state), (2, orders_by_state::Check::Paid, 1, orders_by_state::Check::Paid));
     let kinds = resource_kinds::Query { kinds: vec![resource_kinds::ResourceKind::BOOK, resource_kinds::ResourceKind::MOVIE] }.run(&pool).await?.kinds;
     let shown = format!("{kinds:?}");
     assert!(shown.find("BOOK").is_some_and(|b| shown.find("MOVIE").is_some_and(|m| b < m)), "{shown}");

@@ -1239,17 +1239,13 @@ impl Types {
 
         let type_impls = match named_sql {
             Some(sql_name) => {
-                let (_, written) = qualified(sql_name);
-                let short = unquoted(written);
                 quote! {
                     impl ::reylo::sqlx::Type<::reylo::sqlx::Postgres> for #ident {
                         fn type_info() -> ::reylo::sqlx::postgres::PgTypeInfo {
                             ::reylo::sqlx::postgres::PgTypeInfo::with_name(#sql_name)
                         }
                         fn compatible(ty: &::reylo::sqlx::postgres::PgTypeInfo) -> bool {
-                            let ty = ::reylo::__private::unwrap_domain(ty);
-                            let found = ::reylo::sqlx::TypeInfo::name(ty);
-                            found == #short || found == #written || found == #sql_name
+                            ::reylo::__private::is_named(::reylo::__private::unwrap_domain(ty), #sql_name)
                         }
                     }
                     impl ::reylo::sqlx::postgres::PgHasArrayType for #ident {
@@ -1440,8 +1436,6 @@ impl Types {
         }
         let idx = self.codec_wrappers.len();
         let ident = format_ident!("__ReyloRange{idx}");
-        let (_, written) = qualified(sql_name);
-        let short = unquoted(written);
         let sub_ty = sub.ty();
         let (type_info, array_type_info, compatible) = if builtin {
             let range = quote!(::reylo::__private::PgRangeCodec<<#sub_ty as ::reylo::__private::ViaTime>::Time>);
@@ -1454,10 +1448,7 @@ impl Types {
             (
                 quote!(::reylo::sqlx::postgres::PgTypeInfo::with_name(#sql_name)),
                 quote!(::reylo::sqlx::postgres::PgTypeInfo::array_of(#sql_name)),
-                quote! {
-                    let found = ::reylo::sqlx::TypeInfo::name(::reylo::__private::unwrap_domain(ty));
-                    found == #short || found == #written || found == #sql_name
-                },
+                quote!(::reylo::__private::is_named(::reylo::__private::unwrap_domain(ty), #sql_name)),
             )
         };
         let (sub_bin, sub_unwrap) = sub.pg_binary(quote!(v));
@@ -2299,10 +2290,6 @@ pub fn postgres_enum_tokens(ident: &Ident, name: &str, values: &[String]) -> Tok
 /// sqlx's impls for the enum `ident` of the Postgres enum type `name`: decoded from its value's
 /// text, encoded as it, and the type found by its name at run time.
 pub fn postgres_impls(ident: &Ident, name: &str) -> TokenStream2 {
-    let (_, written) = qualified(name);
-    // sqlx reports a type by its bare name, which keeps the quotes Postgres writes around one that
-    // needs them (`"ResourceKind"`), and a type it looked up by name as it was asked for.
-    let short = unquoted(written);
     let message = format!("is no value of {name}");
     quote!(
         impl ::reylo::sqlx::Type<::reylo::sqlx::Postgres> for #ident {
@@ -2310,8 +2297,7 @@ pub fn postgres_impls(ident: &Ident, name: &str) -> TokenStream2 {
                 ::reylo::sqlx::postgres::PgTypeInfo::with_name(#name)
             }
             fn compatible(ty: &::reylo::sqlx::postgres::PgTypeInfo) -> bool {
-                let found = ::reylo::sqlx::TypeInfo::name(ty);
-                found == #short || found == #written || found == #name
+                ::reylo::__private::is_named(ty, #name)
             }
         }
         impl ::reylo::sqlx::postgres::PgHasArrayType for #ident {
@@ -2912,7 +2898,7 @@ mod tests {
         let finished = types.finish(&BTreeSet::new()).unwrap();
         assert_eq!(finished.named(shape.ty()).to_string().replace(' ', ""), "::std::vec::Vec<::core::option::Option<ResourceKind>>");
         let impls = super::postgres_impls(&format_ident!("ResourceKind"), "public.\"ResourceKind\"").to_string();
-        assert!(impls.contains(r#"found == "ResourceKind""#) && impls.contains(r#"found == "\"ResourceKind\"""#), "{impls}");
+        assert!(impls.contains(r#"is_named (ty , "public.\"ResourceKind\"")"#), "{impls}");
         assert!(impls.contains(r#"array_of ("public.\"ResourceKind\"")"#), "{impls}");
         assert_eq!(super::qualified("\"a.b\".\"c\"\"d\""), ("\"a.b\"", "\"c\"\"d\""));
         assert_eq!(super::unquoted("\"c\"\"d\""), "c\"d");

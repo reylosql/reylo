@@ -6,7 +6,7 @@ use crate::sqlx::encode::IsNull;
 use crate::sqlx::error::BoxDynError;
 use crate::sqlx::postgres::types::{Oid, PgBox, PgCircle, PgCube, PgHstore, PgInterval, PgLQuery, PgLSeg, PgLTree, PgLine, PgMoney, PgPath, PgPoint, PgPolygon, PgRange};
 use crate::sqlx::postgres::{PgArgumentBuffer, PgHasArrayType, PgTypeInfo, PgTypeKind, PgValueFormat, PgValueRef, Postgres};
-use crate::sqlx::{Decode, Encode, Type};
+use crate::sqlx::{Decode, Encode, Type, TypeInfo};
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::str::FromStr;
@@ -18,6 +18,36 @@ pub fn unwrap_domain(mut ty: &PgTypeInfo) -> &PgTypeInfo {
         ty = base;
     }
     ty
+}
+
+/// Whether `ty` is the type an analysis names `name`, its schema first. Postgres prints a type's name in quotes
+/// where SQL needs them, as a table's named `user`, and with its schema where the search path lacks it.
+#[doc(hidden)]
+pub fn is_named(ty: &PgTypeInfo, name: &str) -> bool {
+    same_name(ty.name(), name)
+}
+
+fn same_name(found: &str, name: &str) -> bool {
+    // Most names need neither, and a row is asked for each of its columns.
+    if name.strip_suffix(found).is_some_and(|schema| schema.is_empty() || schema.ends_with('.')) {
+        return true;
+    }
+    let ((here, found), (schema, name)) = (identifiers(found), identifiers(name));
+    found == name && (here.is_none() || schema.is_none() || here == schema)
+}
+
+/// A name's schema, where it has one, and the name itself, each without its quotes.
+fn identifiers(name: &str) -> (Option<String>, String) {
+    let unquoted = |part: &str| part.strip_prefix('"').and_then(|part| part.strip_suffix('"')).map_or_else(|| part.to_owned(), |part| part.replace("\"\"", "\""));
+    let mut quoted = false;
+    let dots = name.char_indices().filter(|(_, c)| {
+        quoted ^= *c == '"';
+        *c == '.' && !quoted
+    });
+    match dots.map(|(at, _)| at).last() {
+        Some(at) => (Some(unquoted(&name[..at])), unquoted(&name[at + 1..])),
+        None => (None, unquoted(name)),
+    }
 }
 
 /// Wrapper for sqlx Postgres extension types (`PgCube`, `PgLTree`, `PgLQuery`) whose default
@@ -967,5 +997,20 @@ mod tests {
         let mut shifted = ok.clone();
         shifted[16..20].copy_from_slice(&2i32.to_be_bytes());
         assert!(PgBinaryOptArray::<i32>::decode_pg_binary(&shifted, 1007).is_err());
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::same_name;
+
+    #[test]
+    fn a_type_is_found_by_its_name_however_postgres_prints_it() {
+        for (found, name) in [("users", "public.users"), ("\"user\"", "public.user"), ("\"ResourceKind\"", "public.\"ResourceKind\""), ("s1.\"order\"", "s1.order"), ("public.mood", "public.mood"), ("\"a.b\"", "s.\"a.b\""), ("\"a\"\"b\"", "s.\"a\"\"b\"")] {
+            assert!(same_name(found, name), "{found} is {name}");
+        }
+        for (found, name) in [("ers", "public.users"), ("s2.\"order\"", "s1.order"), ("s2.things", "s1.things"), ("\"User\"", "public.user")] {
+            assert!(!same_name(found, name), "{found} is not {name}");
+        }
     }
 }
