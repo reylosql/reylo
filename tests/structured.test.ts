@@ -916,9 +916,10 @@ test("MySQL: a label with a character the catalog has no form of leaves an ENUM 
   const own = await mysqlDatabase("reylo_emoji_labels", "create table reactions (id int primary key, kind enum('👍','👎') character set utf8mb4 not null, tags set('🎉','x') character set utf8mb4 not null)");
   const root = project("mysql2");
   try {
-    await on(own.db).run(await built(root, own.url, "react", "insert into reactions (id, kind, tags) values (1, :kind, '🎉,x')"), { kind: "👍" });
+    await on(own.db).run(await built(root, own.url, "react", "insert into reactions (id, kind, tags) values (1, :kind, :tags)"), { kind: "👍", tags: "🎉,x" });
     await on(own.db).run(await built(root, own.url, "react_rows", "insert into reactions :rows::rows(id int not null, kind enum('👍','👎') not null, tags set('🎉','x') not null)"), { rows: [{ id: 2, kind: "👎", tags: new Set(["x"]) }] });
     const read = await built(root, own.url, "read", "select kind, tags from reactions where kind in (:up, '👎') order by id");
+    assert.deepEqual(plain(await on(own.db).run(await built(root, own.url, "tagged", "select id from reactions where tags = :tags"), { tags: "🎉,x" })), [{ id: 1 }]);
     assert.deepEqual(plain(await on(own.db).run(read, { up: "👍" })), [{ kind: "👍", tags: new Set(["🎉", "x"]) }, { kind: "👎", tags: new Set(["x"]) }]);
   } finally {
     await closeSessions();

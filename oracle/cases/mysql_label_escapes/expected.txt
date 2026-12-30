@@ -1,3 +1,4 @@
 compared.sql: many (e: enum('a\nb' | 'cr\rx' | 'b\\s' | 'it''s' | 'q')) -> { id: int }
 labels.sql: many () -> { e: enum('a\nb' | 'cr\rx' | 'b\\s' | 'it''s' | 'q'), s: set{string('x\ny' | 'z')} }
 reactions.sql: many (kind: varchar) -> { kind: enum, tags: set{string} }
+tagged.sql: many (tags: varchar) -> { id: int }
