@@ -294,7 +294,7 @@ async fn row_values() -> Result<(), Failure> {
         let row = contact_rows::Query.run(&tx).await?.remove(0);
         assert_eq!((row.entry.id, &*row.entry.given, &*row.entry.family), (1, "Ada", "Lovelace"));
         assert_eq!(row.entries.len(), 1);
-        let row = echo_contacts::Query { input: echo_contacts::Input { contact: ada(), contacts: vec![Some(ada())] } }.run(&tx).await?;
+        let row = echo_contacts::Query { input: echo_contacts::Input { contact: ada(), contacts: vec![Some(ada())] } }.run(&tx).await?.expect("the one row");
         assert_eq!((serde_json::to_value(&row.doc)?, serde_json::to_value(&row.docs)?), (doc.clone(), serde_json::json!([doc])));
         assert_eq!(row.contact, ada());
     }
@@ -323,7 +323,7 @@ async fn spawned() -> Result<(), Failure> {
     let echoed = tokio::spawn(async move { echo_contacts::Query { input: echo_contacts::Input { contact: ada, contacts: vec![] } }.run(&*one).await });
     let listed = tokio::spawn(async move { list_things::Query.run(&*many).await });
     let read = tokio::spawn(async move { list_things::Query.stream(&*streamed).try_collect::<Vec<_>>().await });
-    assert_eq!(echoed.await??.contact.id, Some(1));
+    assert_eq!(echoed.await??.expect("the one row").contact.id, Some(1));
     assert_eq!((listed.await??.len(), read.await??.len()), (2, 2));
     println!("spawned: a query of each kind");
     Ok(())

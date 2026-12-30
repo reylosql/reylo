@@ -75,7 +75,7 @@ pub async fn run(client: &Client) -> Result<(), super::Failure> {
         frs: vec![PgRange { start: Included(-0.0), end: Excluded(1.5) }],
         input: own::Input { places: vec![Some(home("123 Main St"))] },
     };
-    let row = sent.run(client).await?;
+    let row = sent.run(client).await?.expect("the one row");
     same!(row, sent; clock, gap, cash, span, spans, days, fr, frs);
     is(&row.places, &vec![Some(home("123 Main St"))]);
     let want = r#"'12:34:56.78+02'::timetz, '14 mons -2 days 00:00:00.0005'::interval, '-12.34'::money, '[1,5)'::int4range, '{[1,3),[5,8)}'::int4multirange, '[2026-01-01,)'::daterange, '(1.5,3.25]'::floatrange, '{[-0,1.5)}'::floatmultirange, array[row('123 Main St', 94107, '{"floor":2}', 'ok', array['a, b', null])]::mailing_address[]"#;
@@ -166,7 +166,7 @@ pub async fn run(client: &Client) -> Result<(), super::Failure> {
     let row = members::Query { rows: vec![member.clone()] }.run(client).await?.remove(0);
     assert_eq!((row.at, row.gap, row.span, row.spans, row.pin, row.attrs, row.id, row.home), (member.at, member.gap, member.span, member.spans, member.pin, member.attrs, member.id, member.home));
 
-    let none = nulls::Query { input: nulls::Input { home: nulls::MailingAddress { street: None, zip: None, meta: None, mood: None, tags: None } }, gap: PgInterval::default() }.run(client).await?;
+    let none = nulls::Query { input: nulls::Input { home: nulls::MailingAddress { street: None, zip: None, meta: None, mood: None, tags: None } }, gap: PgInterval::default() }.run(client).await?.expect("the one row");
     assert!(none.gap.is_none() && none.home.is_none() && none.span.is_none());
     is(&none.sent, &nulls::MailingAddress { street: None, zip: None, meta: None, mood: None, tags: None });
     is(&none.sent_gap, &PgInterval::default());
