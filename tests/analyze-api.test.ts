@@ -1002,6 +1002,9 @@ test("a Postgres array parameter's items are never null in its descriptor, as in
   try {
     const [read, written] = await same(db.url, ["select :names::text[] as names, :docs::jsonb[] as docs, :lists::ints[] as lists from posts where id = any(:ids)", "update posts set tags = :tags where id = 1 returning tags"]);
     assert.deepEqual([nullItems(read!), nullItems(written!)], [{ names: false, docs: false, lists: false, ids: false }, { tags: false }]);
+    // A list's own items, inside the array of lists.
+    const lists = read!.params.find((p) => p.name === "lists")!.type;
+    assert.equal(lists.kind === "array" && lists.element.type.kind === "array" && lists.element.type.element.nullable, undefined);
     const names = read!.result.columns[0]!.type;
     assert.equal(names.kind === "array" && names.element.nullable, true);
   } finally {
