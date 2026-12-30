@@ -303,7 +303,7 @@ test("MySQL: a repeated rows parameter cannot lose a member's byte limit", { ski
       const sql = select(a, b);
       const { diagnostics } = await analysis(root, my.url, sql);
       assert.equal(diagnostics.length, 1);
-      assert.match(diagnostics[0]!.message, /same limits/);
+      assert.match(diagnostics[0]!.message, /varbinary\((1|16)\).* here and .*varbinary\((?!\1\))(1|16)\).* at its first use/);
       assert.equal(diagnostics[0]!.start, sql.lastIndexOf(":p"));
     }
     assert.deepEqual((await analysis(root, my.url, select("varbinary(16)", "VARBINARY(16)"))).diagnostics, []);
