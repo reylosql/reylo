@@ -1078,7 +1078,7 @@ const timestamp: Decoder = (x) => {
     const t = x.charCodeAt(10) === 84 ? x : `${x.slice(0, 10)}T${x.slice(11)}`;
     return x.length === 26 ? t : x.length === 19 ? `${t}.000000` : t.padEnd(26, "0");
   }
-  return sixDigits(isoDate(isoStyle(x).replace(" ", "T")));
+  return sixDigits(isoDate(isoStyle(x).replace(/ (?=\d\d:)/, "T")));
 };
 
 /**
