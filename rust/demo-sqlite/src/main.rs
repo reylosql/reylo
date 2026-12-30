@@ -94,6 +94,9 @@ mod links {
     }
 }
 
+#[reylo::sql("select * from contacts")]
+mod all_contacts {}
+
 #[tokio::main]
 async fn main() -> Result<(), sqlx::Error> {
     // The file the macro read at compile time, wherever the demo is run from.
@@ -196,5 +199,12 @@ async fn main() -> Result<(), sqlx::Error> {
     assert!(error.contains(r#"column legacy_id: the column holds "job-1", which is no UUID: read it as text (`cast(x as text)`) to keep it, in the query `select id, legacy_id from links`"#), "{error}");
     tx.rollback().await?;
     println!("13. links       {link:?}, {error}");
+
+    // `select *` on a database that holds the table's columns in another order, with one more.
+    let mut conn = pool.acquire().await?.detach();
+    sqlx::raw_sql("create temp table contacts (id integer primary key, family text not null, given text not null, added text); insert into contacts values (1, 'Lovelace', 'Ada', null)").execute(&mut conn).await?;
+    let contact = all_contacts::Query.run(&mut conn).await?.remove(0);
+    assert_eq!((contact.id, &*contact.given, &*contact.family), (1, "Ada", "Lovelace"));
+    println!("14. order       {contact:?}");
     Ok(())
 }

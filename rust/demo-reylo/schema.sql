@@ -115,3 +115,9 @@ insert into extras values (
 
 -- UUIDs an application keeps as bytes and as text, which nothing here says they are.
 create table links (id bytea primary key, legacy_id varchar(36) not null, parent_id bytea);
+
+-- A table whose columns another database holds in another order, and a row value that holds one of its rows.
+create table contacts (id int primary key, given text not null, family text not null);
+create table cards (id int primary key, holder contacts not null);
+insert into contacts values (1, 'Ada', 'Lovelace');
+insert into cards values (1, (1, 'Ada', 'Lovelace'));

@@ -33,3 +33,5 @@ create table links (
 insert into users (id, name, nickname, score, active, visits, avatar) values (1, 'ada', null, 9.5, 1, 12, x'00ff'), (2, 'bob', 'bobby', 3.25, 0, 3, null);
 insert into posts (author_id, title) values (1, 'hello'), (1, 'again');
 insert into events values (1, '2026-12-20', '17:37:47.5', '2026-12-20 17:37:47', '2026-12-20T18:37:47+01:00', null), (2, '2026-12-21', '09:00', '2026-12-21T09:00:00Z', '2026-12-21 09:00:00', 1797843600);
+-- A table whose columns another database holds in another order.
+create table contacts (id integer primary key, given text not null, family text not null);

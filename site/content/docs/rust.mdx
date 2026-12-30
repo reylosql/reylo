@@ -588,7 +588,7 @@ Generate again in CI, against its database, and fail when the file changed:
 reylo generate:rust-sqlx --out src/queries.rs && git diff --exit-code
 ```
 
-An edited query fails to compile until the file is written again.
+An edited query fails to compile until the file is written again. After you upgrade Reylo, generate it again too. The code that reads each row is in the file, so that's how you get fixes to it.
 
 ### Build scripts
 
