@@ -206,10 +206,10 @@ priv fn reylo_time(v: sql.Val) -> std.time.TimeOfDay fails { sql.Error } {
     reylo_clock(s)?
 }
 
-/// Postgres keeps microseconds, and would round a finer time up, as far as `24:00:00`: what is
-/// finer is cut.
-priv fn reylo_time_text(t: std.time.TimeOfDay) -> str {
-    let cut = std.time.TimeOfDay { hour: t.hour, minute: t.minute, second: t.second, nano: std.time.Nano(t.nano - t.nano % 1000) }
+/// A time cut to the tick its type keeps, in nanoseconds. Postgres would round a finer one up, as
+/// far as `24:00:00`.
+priv fn reylo_time_text(t: std.time.TimeOfDay, tick: u32) -> str {
+    let cut = std.time.TimeOfDay { hour: t.hour, minute: t.minute, second: t.second, nano: std.time.Nano(t.nano - t.nano % tick) }
     "$cut"
 }
 
@@ -225,7 +225,7 @@ priv fn reylo_datetime(v: sql.Val) -> std.time.DateTime fails { sql.Error } {
     std.time.DateTime { date: reylo_day(s[0..at].clone())?, time: reylo_clock(s[at + 1..n].clone())? }
 }
 
-priv fn reylo_datetime_text(t: std.time.DateTime) -> str { "${t.date}T${reylo_time_text(t.time)}" }
+priv fn reylo_datetime_text(t: std.time.DateTime, tick: u32) -> str { "${t.date}T${reylo_time_text(t.time, tick)}" }
 
 /// Postgres writes an offset as `+00`, `+05:30` or, before standard time, `-07:52:58`. SQLite's
 /// own functions write none, for UTC.
@@ -458,6 +458,14 @@ priv fn reylo_bytes(v: sql.Val) -> Vec<u8> fails { sql.Error } {
 priv fn reylo_document(json: str, query: str, column: str) -> str fails { Unreadable } {
     if json.trim() == "null" { fail Unreadable { query: query.clone(), column: column.clone(), why: "can't be JSON's null, which a row would store as NULL" } }
     json.clone()
+}
+
+/// JSON has no NaN or infinity, and Blood's writer puts a null in their place.
+priv fn reylo_sent_json<T: std.Json + std.Eq>(v: T, query: str, column: str) -> str fails { Unreadable } {
+    let json = std.json.encode(v)
+    let back: Option<T> = try { std.json.decode<T>(json)? }
+    if back is .Some(same) && same == v { return json }
+    fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold NaN or an infinity, which JSON has no form for" }
 }
 
 /// Text that is one JSON value, and so stays inside its place in a row.

@@ -199,6 +199,10 @@ struct Module {
     source: String,
     /// Whether the type being written is a parameter's.
     sending: bool,
+    /// The JSON Schema the cast of the parameter being written gives it.
+    written: Option<Value>,
+    /// Whether the JSON being written holds an `f64`, whose NaN and infinities JSON has no form for.
+    floats: bool,
     /// Whether the JSON being written holds a decimal, which is checked before it is read.
     decimals: bool,
 }
@@ -236,7 +240,8 @@ impl Module {
             let ty = self.param(dialect, param, &format!("{title}{}", pascal(raw).unwrap_or_default()))?;
             let (spelled, bind) = ty.param(param, &format!("p.{id}"));
             fields.push(format!("{}    pub {id}: {spelled},\n", comment(param)));
-            binds.insert(raw, bind);
+            // What refuses a value names the query and the parameter.
+            binds.insert(raw, bind.replace('~', &format!("{}, {}", literal(source), literal(raw))));
         }
         let takes = if fields.is_empty() {
             String::new()

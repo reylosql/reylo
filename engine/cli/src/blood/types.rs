@@ -149,10 +149,10 @@ fn postgres(t: &Value, codecs: &BloodCodecs) -> Ty {
         "float" => Ty::new("f64", Read::FromVal, "sql.real(@)").with_text("\"${@}\"", Read::By("reylo_float")),
         "bytes" if label == "bytea" => Ty::new("Vec<u8>", Read::FromVal, "sql.bytes(@.view_of())").with_text("reylo_hex(@)", Read::By("reylo_bytes")),
         "uuid" if codecs.uuid != Some(BloodUuid::Text) => Ty::text("std.Uuid", Read::By("reylo_uuid"), "@.text()", Read::By("reylo_uuid")),
-        "date" => dated("date", codecs).unwrap_or_else(text),
-        "time" if t["offset"] != true => dated("time", codecs).unwrap_or_else(text),
-        "datetime" => dated("timestamp", codecs).unwrap_or_else(text),
-        "instant" => dated("timestamptz", codecs).unwrap_or_else(text),
+        "date" => dated("date", codecs, t).unwrap_or_else(text),
+        "time" if t["offset"] != true => dated("time", codecs, t).unwrap_or_else(text),
+        "datetime" => dated("timestamp", codecs, t).unwrap_or_else(text),
+        "instant" => dated("timestamptz", codecs, t).unwrap_or_else(text),
         // `decimal.Decimal` holds 28 digits, and refuses a value of more.
         "decimal" if codecs.decimal != Some(BloodDecimal::Text) => {
             Ty::text("decimal.Decimal", Read::By("reylo_decimal"), "@.to_str()", Read::By("reylo_decimal"))
@@ -167,7 +167,11 @@ fn postgres(t: &Value, codecs: &BloodCodecs) -> Ty {
         "union" if label == "cidr" && codecs.inet == Some(BloodInet::Typed) => Ty::text("trie.IpNet", Read::By("reylo_network"), "@.text()", Read::By("reylo_network")),
         // Hours at most: a month or a day has no fixed length, and an interval of either is refused.
         "duration" if codecs.duration == Some(BloodDuration::Typed) => {
-            Ty::text("std.time.Duration", Read::By("reylo_duration"), "\"${@.ns / 1000} microseconds\"", Read::By("reylo_duration"))
+            let kept = match tick(t) {
+                1000 => "@.ns / 1000".to_string(),
+                tick => format!("@.ns / {tick} * {}", tick / 1000),
+            };
+            Ty::text("std.time.Duration", Read::By("reylo_duration"), &format!("\"${{{kept}}} microseconds\""), Read::By("reylo_duration"))
         }
         // The driver hands every other type over as the text Postgres writes.
         _ => text(),
@@ -179,14 +183,24 @@ fn text() -> Ty {
     Ty::new("str", Read::FromVal, "sql.text(@)").with_text("@.clone()", Read::FromVal)
 }
 
+/// The nanoseconds of the finest time a type keeps, `time(3)`'s millisecond: Postgres rounds a finer
+/// one, so one is cut to it.
+fn tick(t: &Value) -> u64 {
+    let seconds = t["tick"].as_str().unwrap_or("1/1000000");
+    let (whole, parts) = seconds.split_once('/').unwrap_or((seconds, "1"));
+    let nanoseconds = whole.parse::<u64>().ok().zip(parts.parse::<u64>().ok()).map(|(whole, parts)| whole * 1_000_000_000 / parts.max(1));
+    nanoseconds.filter(|n| *n >= 1000).unwrap_or(1000)
+}
+
 /// A date's or a time's type, by Postgres's name for it, unless the project reads it as text.
-fn dated(name: &str, codecs: &BloodCodecs) -> Option<Ty> {
+fn dated(name: &str, codecs: &BloodCodecs, t: &Value) -> Option<Ty> {
+    let tick = tick(t);
     let own = |blood: &str, read: &'static str, text: &str| Some(Ty::text(blood, Read::By(read), text, Read::By(read)));
     match name {
         "date" if codecs.date != Some(BloodDate::Text) => own("std.time.Date", "reylo_date", "std.time.format_date(@)"),
-        "time" if codecs.time != Some(BloodTime::Text) => own("std.time.TimeOfDay", "reylo_time", "reylo_time_text(@)"),
-        "timestamp" if codecs.datetime != Some(BloodDateTime::Text) => own("std.time.DateTime", "reylo_datetime", "reylo_datetime_text(@)"),
-        "timestamptz" if codecs.instant != Some(BloodInstant::Text) => own("std.time.Timestamp", "reylo_timestamp", "\"${reylo_datetime_text(std.time.utc(@))}Z\""),
+        "time" if codecs.time != Some(BloodTime::Text) => own("std.time.TimeOfDay", "reylo_time", &format!("reylo_time_text(@, {tick})")),
+        "timestamp" if codecs.datetime != Some(BloodDateTime::Text) => own("std.time.DateTime", "reylo_datetime", &format!("reylo_datetime_text(@, {tick})")),
+        "timestamptz" if codecs.instant != Some(BloodInstant::Text) => own("std.time.Timestamp", "reylo_timestamp", &format!("\"${{reylo_datetime_text(std.time.utc(@), {tick})}}Z\"")),
         _ => None,
     }
 }
@@ -205,7 +219,7 @@ fn sqlite(t: &Value, codecs: &BloodCodecs) -> Ty {
     // Reylo for Rust reads one, and refuses a number, which counts seconds, milliseconds or days. A
     // `check (typeof(…) = 'text')` makes it a string of that declared name.
     if let ("string" | "union", Some(name)) = (kind(t), t["label"].as_str().and_then(sqlite_date)) {
-        return dated(name, codecs).unwrap_or_else(self::text);
+        return dated(name, codecs, t).unwrap_or_else(self::text);
     }
     if let ("string" | "union", Some("uuid")) = (kind(t), t["label"].as_str().map(sqlite_name).as_deref()) {
         return if codecs.uuid == Some(BloodUuid::Text) { self::text() } else { Ty::new("std.Uuid", Read::By("reylo_sqlite_uuid"), "sql.text(@.text())") };
@@ -252,8 +266,10 @@ impl Module {
 
     pub(super) fn param(&mut self, dialect: Dialect, param: &Value, own: &str) -> Result<Ty, String> {
         self.sending = true;
+        self.written = param.get("schema").cloned();
         let ty = self.sent(dialect, param, own);
         self.sending = false;
+        self.written = None;
         ty
     }
 
@@ -282,6 +298,7 @@ impl Module {
             let id = field(raw).ok_or_else(|| format!("the member {raw:?} makes no field's name: name it with letters, digits and _"))?;
             // The member's type carries its affinity, NUMERIC for a date, and `written` the name it was given.
             let formed = dialect == Dialect::Sqlite && param["members"][i]["written"].as_str().is_some_and(sqlite_formed);
+            self.written = param["members"][i].get("schema").cloned();
             let ty = if formed { text() } else { self.ty(dialect, &member["type"], &format!("{name}{}", pascal(raw).unwrap_or_default()), raw)? };
             let mut json = ty.json.clone().ok_or_else(|| format!("{raw}: no Blood value for its type in ::rows"))?;
             // A document that is JSON's null would arrive as SQL's, which `.None` is for.
@@ -318,12 +335,20 @@ impl Module {
         Ok(match kind(t) {
             "enum" if kind(&t["type"]) == "string" => self.enumeration(t, column)?,
             "json" => {
-                let name = self.json(own, &t["schema"])?;
+                let name = match self.written.take() {
+                    Some(schema) => self.held(own, &schema, true)?,
+                    None => self.json(own, &t["schema"])?,
+                };
                 if name == ANY_JSON && self.codecs.json == Some(BloodJson::Text) {
-                    // Its text as it is, a parameter's sent on unparsed, for the database to check.
-                    return Ok(Ty { json: Some("reylo_json_text(@, ~)?".into()), ..self::text() });
+                    // Its text as it is. Postgres checks a parameter's, and SQLite takes any text.
+                    let checked = "reylo_json_text(@, ~)?";
+                    let bind = if pg { "sql.text(@)".into() } else { format!("sql.text({checked})") };
+                    return Ok(Ty { json: Some(checked.into()), bind, ..self::text() });
                 }
-                let encoded = "std.json.encode(@)";
+                // Blood writes a NaN or an infinity as a null. The type is named, since Blood 0.0.26 can't
+                // compile the call where it is inferred from a borrowed field.
+                let encoded = if std::mem::take(&mut self.floats) && self.sending { format!("reylo_sent_json<{name}>(@, ~)?") } else { "std.json.encode(@)".into() };
+                let encoded = encoded.as_str();
                 let read = if std::mem::take(&mut self.decimals) { "reylo_exact_json" } else { "reylo_json" };
                 Ty::new(&name, Read::By(read), &format!("sql.text({encoded})")).with_text(encoded, Read::By(read)).with_json(encoded)
             }
@@ -407,36 +432,7 @@ impl Module {
         let labels: Option<Vec<&str>> = schema["enum"].as_array().and_then(|a| a.iter().map(Value::as_str).collect());
         Ok(match schema["type"].as_str().unwrap_or_default() {
             // An object that takes other keys stays whole: a struct would drop them.
-            "object" if schema["properties"].is_object() && schema["additionalProperties"] == false => {
-                let mut fields = String::new();
-                let mut seen = BTreeSet::new();
-                for (key, value) in schema["properties"].as_object().into_iter().flatten() {
-                    let plain: String = key.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
-                    let id = field(&plain).filter(|id| seen.insert(id.clone())).ok_or_else(|| format!("the JSON key {key:?} makes no field's name: name it with letters, digits and _"))?;
-                    let ty = self.json(&format!("{name}{}", pascal(&plain).unwrap_or_default()), value)?;
-                    let required = items(&schema["required"]).iter().any(|k| k == key);
-                    // A key that may be left out is left out again when it is sent, and one that may be
-                    // null too is told apart from it.
-                    let inner = ty.strip_prefix("Option<").and_then(|t| t.strip_suffix('>'));
-                    let ty = match inner {
-                        _ if required => ty,
-                        Some(inner) => format!("std.FieldPatch<{inner}>"),
-                        None if ty == ANY_JSON => format!("std.FieldPatch<{ty}>"),
-                        None => format!("Option<{ty}>"),
-                    };
-                    let mut attributes = Vec::new();
-                    if plain != *key {
-                        attributes.push(format!("rename: {}", literal(key)));
-                    }
-                    if !required {
-                        attributes.push("omit_empty: true".to_string());
-                    }
-                    let attributes = if attributes.is_empty() { String::new() } else { format!("@std.Json({}) ", attributes.join(", ")) };
-                    fields.push_str(&format!("    {attributes}pub {id}: {ty},\n"));
-                }
-                self.define(name, format!("@derive(std.Json, Eq, Show)\npub struct {name} {{\n{fields}}}\n"))?;
-                name.into()
-            }
+            "object" if schema["properties"].is_object() && schema["additionalProperties"] == false => self.object(name, schema, Self::json)?,
             "array" if schema["items"].is_object() => {
                 format!("Vec<{}>", self.json(&format!("{name}Item"), &schema["items"])?)
             }
@@ -444,18 +440,126 @@ impl Module {
                 INTEGERS.iter().find(|(name, _)| schema["format"] == *name).expect("a format listed").1.into()
             }
             "number" if schema["format"] == "decimal" => ANY_JSON.into(),
-            "number" => "f64".into(),
+            "number" => {
+                self.floats = true;
+                "f64".into()
+            }
             "boolean" => "bool".into(),
             "string" => match labels {
                 // `@std.Json` renames nothing to an empty text.
                 Some(labels) if !labels.contains(&"") => {
-                    let list = labels.iter().zip(variants(&labels)).map(|(l, v)| format!("    @std.Json(rename: {}) {v},\n", literal(l))).collect::<String>();
-                    self.define(name, format!("@derive(Copy, std.Json, Eq, Show)\npub enum {name} {{\n{list}}}\n"))?;
-                    name.into()
+                    self.labels(name, &labels)?
                 }
                 _ => "str".into(),
             },
             _ => ANY_JSON.into(),
+        })
+    }
+
+    /// The struct of an object's properties, each of the type `inner` gives its schema.
+    fn object(&mut self, name: &str, schema: &Value, inner: impl Fn(&mut Self, &str, &Value) -> Result<String, String>) -> Result<String, String> {
+        let mut fields = String::new();
+        let mut seen = BTreeSet::new();
+        for (key, value) in schema["properties"].as_object().into_iter().flatten() {
+            let plain: String = key.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+            let id = field(&plain).filter(|id| seen.insert(id.clone())).ok_or_else(|| format!("the JSON key {key:?} makes no field's name: name it with letters, digits and _"))?;
+            let ty = inner(self, &format!("{name}{}", pascal(&plain).unwrap_or_default()), value)?;
+            let required = items(&schema["required"]).iter().any(|k| k == key);
+            // A key that may be left out is left out again when it is sent, and one that may be
+            // null too is told apart from it.
+            let bare = ty.strip_prefix("Option<").and_then(|t| t.strip_suffix('>'));
+            let ty = match bare {
+                _ if required => ty,
+                Some(bare) => format!("std.FieldPatch<{bare}>"),
+                None if ty == ANY_JSON => format!("std.FieldPatch<{ty}>"),
+                None => format!("Option<{ty}>"),
+            };
+            let mut attributes = Vec::new();
+            if plain != *key {
+                attributes.push(format!("rename: {}", literal(key)));
+            }
+            if !required {
+                attributes.push("omit_empty: true".to_string());
+            }
+            let attributes = if attributes.is_empty() { String::new() } else { format!("@std.Json({}) ", attributes.join(", ")) };
+            fields.push_str(&format!("    {attributes}pub {id}: {ty},\n"));
+        }
+        self.define(name, format!("@derive(std.Json, Eq, Show)\npub struct {name} {{\n{fields}}}\n"))?;
+        Ok(name.into())
+    }
+
+    fn labels(&mut self, name: &str, labels: &[&str]) -> Result<String, String> {
+        let list = labels.iter().zip(variants(labels)).map(|(l, v)| format!("    @std.Json(rename: {}) {v},\n", literal(l))).collect::<String>();
+        self.define(name, format!("@derive(Copy, std.Json, Eq, Show)\npub enum {name} {{\n{list}}}\n"))?;
+        Ok(name.into())
+    }
+
+    /// The type of a parameter whose cast writes its schema, `:p::jsonb('…')`, which the statement
+    /// sent leaves out: every value of the type is one the schema takes, or the schema is refused.
+    fn held(&mut self, name: &str, schema: &Value, whole: bool) -> Result<String, String> {
+        let beyond = |what: &str| format!("the JSON Schema has {what}, which no Blood type holds a value to: leave it out, or check it in the database");
+        if schema == true {
+            return Ok(ANY_JSON.into());
+        }
+        let Some(keys) = schema.as_object() else { return Err(beyond("a schema that takes no value")) };
+        const HELD: [&str; 13] = ["$schema", "$id", "$comment", "title", "description", "examples", "type", "properties", "required", "additionalProperties", "items", "enum", "format"];
+        if let Some(key) = keys.keys().find(|key| !HELD.contains(&key.as_str())) {
+            return Err(beyond(&format!("`{key}`")));
+        }
+        if schema["type"].is_array() {
+            let inner = nullable(schema).ok_or_else(|| beyond("a `type` of several"))?;
+            let mut inner = inner;
+            if let Some(values) = inner["enum"].as_array_mut() {
+                let all = values.len();
+                values.retain(|v| !v.is_null());
+                if values.len() == all {
+                    return self.held(name, &inner, false);
+                }
+            }
+            return Ok(format!("Option<{}>", self.held(name, &inner, false)?));
+        }
+        let kind = schema["type"].as_str().unwrap_or(if schema["enum"].is_array() { "string" } else { "" });
+        if kind != "string" && !schema["enum"].is_null() {
+            return Err(beyond("an `enum` that isn't all text"));
+        }
+        if !schema["format"].is_null() && !matches!(kind, "integer" | "number") {
+            return Err(beyond("a `format` of text"));
+        }
+        let format = schema["format"].as_str();
+        Ok(match kind {
+            "" if ["properties", "required", "additionalProperties", "items"].iter().all(|key| schema[*key].is_null()) => ANY_JSON.into(),
+            "" => return Err(beyond("no `type`")),
+            "object" => {
+                let properties = schema["properties"].as_object().filter(|p| !p.is_empty());
+                if items(&schema["required"]).iter().any(|key| !key.as_str().is_some_and(|key| properties.is_some_and(|p| p.contains_key(key)))) {
+                    return Err(beyond("a `required` key it doesn't describe"));
+                }
+                match (properties, &schema["additionalProperties"]) {
+                    (Some(_), Value::Null | Value::Bool(_)) => self.object(name, schema, |module, name, schema| module.held(name, schema, false))?,
+                    (None, Value::Null | Value::Bool(true)) if whole => format!("std.Map<str, {ANY_JSON}>"),
+                    (None, Value::Null | Value::Bool(true)) => return Err(beyond("an object inside it with no `properties`")),
+                    _ => return Err(beyond("an `additionalProperties` that is a schema, or `false` with no `properties`")),
+                }
+            }
+            "array" if schema["items"].is_null() => format!("Vec<{ANY_JSON}>"),
+            "array" => format!("Vec<{}>", self.held(&format!("{name}Item"), &schema["items"], false)?),
+            "integer" => match format {
+                None => "i64".into(),
+                Some(format) => INTEGERS.iter().find(|(name, _)| *name == format).ok_or_else(|| beyond(&format!("the format `{format}`")))?.1.into(),
+            },
+            "number" if matches!(format, None | Some("double")) => {
+                self.floats = true;
+                "f64".into()
+            }
+            "boolean" => "bool".into(),
+            "string" => match schema["enum"].as_array() {
+                None => "str".into(),
+                Some(values) => match values.iter().map(|v| v.as_str().filter(|v| !v.is_empty())).collect::<Option<Vec<_>>>() {
+                    Some(labels) if !labels.is_empty() => self.labels(name, &labels)?,
+                    _ => return Err(beyond("an `enum` that isn't all text")),
+                },
+            },
+            other => return Err(beyond(&format!("the type `{other}`{}", format.map(|f| format!(" of format `{f}`")).unwrap_or_default()))),
         })
     }
 }
@@ -568,6 +672,52 @@ mod tests {
         assert_eq!(bind, "sql.text(reylo_list([e.json()? for e in p.list]))");
         assert!(rows(json!({"kind": "json", "label": "jsonb"})).0.contains(r#"Option.Some(reylo_document(std.json.encode(v.v), "queries/add.sql", "v")?)"#));
         assert!(rows(json!({"kind": "float"})).0.contains(r#"reylo_real_json(v.v, "queries/add.sql", "v")?"#));
+    }
+
+    #[test]
+    fn a_schema_written_in_a_cast_is_held_by_the_type_or_refused() {
+        let held = |schema: Value| Module { sending: true, ..Default::default() }.held("Click", &schema, true);
+        for (schema, blood) in [
+            (json!({}), "std.json.Value"),
+            (json!({"type": "object"}), "std.Map<str, std.json.Value>"),
+            (json!({"type": ["integer", "null"]}), "Option<i64>"),
+            (json!({"type": "array", "items": {"type": "number"}}), "Vec<f64>"),
+            (json!({"type": ["string", "null"], "enum": ["a", null]}), "Option<Click>"),
+        ] {
+            assert_eq!(held(schema).unwrap(), blood);
+        }
+        // An object that takes other keys is the struct of the ones it describes.
+        let mut module = Module { sending: true, ..Default::default() };
+        let click = json!({"type": "object", "properties": {"x": {"type": "integer"}, "button": {"enum": ["left", "right"]}}, "required": ["x"]});
+        assert_eq!(module.held("Click", &click, true).unwrap(), "Click");
+        assert!(module.defined["Click"].contains("    pub x: i64,\n    @std.Json(omit_empty: true) pub button: Option<ClickButton>,\n"), "{}", module.defined["Click"]);
+        for (schema, what) in [
+            (json!({"type": "integer", "minimum": 0}), "`minimum`"),
+            (json!({"type": "object", "properties": {"done": {"type": "boolean", "default": true}}, "required": ["done"]}), "`default`"),
+            (json!({"type": "string", "format": "email"}), "a `format` of text"),
+            (json!({"type": "object", "required": ["x"]}), "a `required` key it doesn't describe"),
+            (json!({"type": ["string", "integer"]}), "a `type` of several"),
+            (json!({"properties": {"x": {"type": "integer"}}}), "no `type`"),
+            (json!(false), "a schema that takes no value"),
+        ] {
+            let refused = held(schema).unwrap_err();
+            assert!(refused.starts_with(&format!("the JSON Schema has {what}, which no Blood type holds a value to")), "{refused}");
+        }
+    }
+
+    #[test]
+    fn a_time_is_cut_to_what_its_type_keeps() {
+        let own = BloodCodecs { duration: Some(BloodDuration::Typed), ..Default::default() };
+        for (t, bind) in [
+            (json!({"kind": "time", "tick": "1/1000"}), "sql.text(reylo_time_text(p.x, 1000000))"),
+            (json!({"kind": "time"}), "sql.text(reylo_time_text(p.x, 1000))"),
+            (json!({"kind": "datetime", "tick": "1"}), "sql.text(reylo_datetime_text(p.x, 1000000000))"),
+            (json!({"kind": "instant", "tick": "1/100"}), "sql.text(\"${reylo_datetime_text(std.time.utc(p.x), 10000000)}Z\")"),
+            (json!({"kind": "duration", "tick": "1/1000000"}), "sql.text(\"${p.x.ns / 1000} microseconds\")"),
+            (json!({"kind": "duration", "tick": "1/10"}), "sql.text(\"${p.x.ns / 100000000 * 100000} microseconds\")"),
+        ] {
+            assert_eq!(postgres(&t, &own).param(&json!({}), "p.x").1, bind);
+        }
     }
 
     #[test]

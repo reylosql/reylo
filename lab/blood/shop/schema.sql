@@ -6,3 +6,4 @@ create table visits (id integer primary key, at datetime not null default curren
 insert into visits values (1, '2026-01-02 03:04:05', '2026-01-02', '2026-01-02T03:04:05Z', '2026-01-03'), (2, 1767323045, null, null, '2026-01-04');
 create table people (id integer primary key, given text not null, family text not null);
 create table files (id integer primary key, raw blob not null, price numeric, weight real, token uuid);
+create table events (id integer primary key, payload text not null);
