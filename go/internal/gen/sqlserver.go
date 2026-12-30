@@ -46,6 +46,14 @@ func (m *mapper) declare(s Slot, goType, field, bound string) (string, error) {
 	switch {
 	case m.pkg.codec(t) == shopspring:
 		text = use("reyloDecimalText") + "(" + text + ")"
+	case t.Kind == "decimal" && strings.TrimPrefix(goType, "*") == "float64":
+		text = use("reyloExactText") + "(" + text + ")"
+	case isStamp(t) && strings.TrimPrefix(goType, "*") == "string":
+		layouts := `"2006-01-02"`
+		if t.Kind == "datetime" {
+			layouts = `"2006-01-02T15:04:05.9999999", "2006-01-02 15:04:05.9999999", "2006-01-02T15:04", "2006-01-02 15:04", "2006-01-02"`
+		}
+		bound = fmt.Sprintf("%s(%s, %s)", use("reyloStampTime"), text, layouts)
 	case strings.TrimPrefix(goType, "*") != "string":
 		text = "(*string)(" + text + ")"
 	}

@@ -4,13 +4,17 @@
 /pgdb/
 /pgcodecs/
 /pgexact/
+/pgplain/
 /gisdb/
+/giscodecs/
 /mysqldb/
 /mysqlcodecs/
+/mysqlplain/
 /sqlitedb/
 /sqlitecodecs/
 /mssqldb/
 /mssqlcodecs/
+/mssqlplain/
 /.bin/
 /e2e.sqlite
 /setup.env

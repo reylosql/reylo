@@ -46,7 +46,7 @@ func newPkg(name string, t target) *pkg {
 	} else {
 		shared = append(shared, "ErrTooManyRows", "reyloExactlyOne", "reyloCollect", "reyloCloseRows")
 	}
-	shared = append(shared, "reyloParam", "reyloRefused", "reyloMaps", "reyloUnwritten", "reyloComposites", "reyloComposite", "reyloRow", "reyloDatabase", "reyloType", "reyloAt", "reyloColumn", "reyloTypesSQL", "reyloReader", "reyloKey", "reyloAsk", "reyloBuilt", "reyloMember", "reyloObject", "reyloObjects", "reyloNewDocument", "reyloRowsArg", "reyloRowArg", "reyloInvalid", "reyloMoneyText", "reyloCents", "reyloClockForm")
+	shared = append(shared, "reyloParam", "reyloRefused", "reyloMaps", "reyloUnwritten", "reyloComposites", "reyloComposite", "reyloRow", "reyloDatabase", "reyloType", "reyloAt", "reyloColumn", "reyloTypesSQL", "reyloReader", "reyloKey", "reyloAsk", "reyloBuilt", "reyloMember", "reyloObject", "reyloObjects", "reyloNewDocument", "reyloRowsArg", "reyloRowArg", "reyloInvalid", "reyloStamps", "reyloNumeric", "reyloBounds", "reyloMoneyText", "reyloCents", "reyloClockForm", "reyloStampForm")
 	for h := range helpers {
 		shared = append(shared, h)
 	}
@@ -187,11 +187,14 @@ func (m *mapper) slotType(s Slot, at place) (string, error) {
 		return "", err
 	}
 	nullable := s.Nullable || s.Optional || s.Type != nil && s.Type.Kind == "json" && admitsNull(s.Type.Schema)
-	if nullable && !isSlice(t) && t != "json.RawMessage" && t != "any" {
+	if nullable && !isSlice(t) && !nilable[t] {
 		return "*" + t, nil
 	}
 	return t, nil
 }
+
+// nilable are the types but a slice whose nil is the null.
+var nilable = map[string]bool{"json.RawMessage": true, "any": true, "geom.T": true}
 
 // isSlice says whether a Go type is a slice, whose nil is the null.
 func isSlice(goType string) bool {
@@ -222,15 +225,30 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		if g, ok := m.inDocument(t); ok {
 			return g, nil
 		}
-	} else if m.pkg.target == pgx && postgresText(t) && t.Kind != "integer" && t.Kind != "geometry" && t.Label != "inet" && t.Label != "cidr" && !isVector(t) && !m.pkg.money(t) {
+	} else if m.pkg.target == pgx && postgresText(t) && t.Kind != "integer" && t.Kind != "geometry" && t.Label != "inet" && t.Label != "cidr" && !isVector(t) && !m.pkg.money(t) && !(isSparse(t) && m.pkg.codecs.Vector != "") {
 		// pgx has no codec for most of these, or one that fills its own types alone.
 		if at.member {
 			return "string", nil
 		}
+		if isSparse(t) {
+			return "", fmt.Errorf("%s is %s: set vector: %s.Vector under go.codecs in the project file, or %s", at.where, t.Label, pgvector, m.pkg.asText())
+		}
 		return "", fmt.Errorf("%s is %s: %s", at.where, t.Label, m.pkg.asText())
 	}
 	if c := m.pkg.codec(t); c != "" {
+		if t.declared && c == "string" {
+			return "", fmt.Errorf("%s is declared %s, which SQLite's drivers parse: select its text as cast(%s as blob), or leave go.codecs.%s out of the project file", at.where, t.Label, at.name, t.Kind)
+		}
 		return m.file.named(c), nil
+	}
+	if !at.inJSON && (isVector(t) || isSparse(t)) && m.pkg.codecs.Vector != "" {
+		switch {
+		case isSparse(t):
+			return m.file.named(pgvector + ".SparseVector"), nil
+		case strings.HasSuffix(t.Label, "halfvec") || t.Element.Type.MantissaBits == 10:
+			return m.file.named(pgvector + ".HalfVector"), nil
+		}
+		return m.file.named(m.pkg.codecs.Vector), nil
 	}
 	if !at.inJSON && isVector(t) && (m.pkg.target == pgx || m.pkg.dialect == "mysql") {
 		return "[]float32", nil
@@ -500,7 +518,12 @@ func (m *mapper) inDocument(t *Type) (string, bool) {
 // jsonDecimal is the Go type of a decimal inside a document, a JSON number there: the project's own
 // where it reads one, as pgx's does Postgres's "NaN" and infinities too, else the number as written.
 func (m *mapper) jsonDecimal() string {
-	if c := m.pkg.codec(&Type{Kind: "decimal"}); c != "string" {
+	switch c := m.pkg.codec(&Type{Kind: "decimal"}); c {
+	case "string":
+	case "float64":
+		m.pkg.uses["JSONExact"] = true
+		return "JSONExact"
+	default:
 		return m.file.named(c)
 	}
 	if m.pkg.target == pgx {

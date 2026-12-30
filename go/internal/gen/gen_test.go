@@ -39,8 +39,9 @@ func readCodecs(t *testing.T, path string) (c Codecs) {
 }
 
 // TestGolden writes each sample package from the descriptors the engine printed for its statements
-// (on its schema.sql), and compares every file with its golden copy. The invoice, order and customer statements are
-// written again with the Go types codecs.yaml names, and Postgres's with those exact.yaml does.
+// (on its schema.sql), and compares every file with its golden copy. The invoice, order, customer and place
+// statements, and codes_after.sql, are written again with the Go types codecs.yaml names, and with those exact.yaml and plain.yaml do
+// where a dialect has one.
 func TestGolden(t *testing.T) {
 	for _, c := range []struct {
 		dir    string
@@ -48,7 +49,8 @@ func TestGolden(t *testing.T) {
 		coded  string // the project file whose types it takes, or none
 	}{
 		{"postgres", pgx, ""}, {"mysql", sqlLib, ""}, {"sqlite", sqlLib, ""}, {"sqlserver", sqlLib, ""}, {"postgis", pgx, ""},
-		{"postgres", pgx, "codecs"}, {"postgres", pgx, "exact"}, {"mysql", sqlLib, "codecs"}, {"sqlite", sqlLib, "codecs"}, {"sqlserver", sqlLib, "codecs"},
+		{"postgres", pgx, "codecs"}, {"postgres", pgx, "exact"}, {"mysql", sqlLib, "codecs"}, {"sqlite", sqlLib, "codecs"}, {"sqlserver", sqlLib, "codecs"}, {"postgis", pgx, "codecs"},
+		{"postgres", pgx, "plain"}, {"mysql", sqlLib, "plain"}, {"sqlserver", sqlLib, "plain"},
 	} {
 		name, codecs := c.dir, Codecs{}
 		if c.coded != "" {
@@ -74,7 +76,7 @@ func TestGolden(t *testing.T) {
 			var ds []Descriptor
 			if c.coded != "" {
 				files = slices.DeleteFunc(files, func(f string) bool {
-					return !strings.Contains(f, "invoice") && !strings.Contains(f, "order") && !strings.Contains(f, "customer")
+					return !strings.Contains(f, "invoice") && !strings.Contains(f, "order") && !strings.Contains(f, "customer") && !strings.Contains(f, "place") && f != "codes_after.sql"
 				})
 			}
 			for _, f := range files {

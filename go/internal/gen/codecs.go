@@ -19,6 +19,8 @@ type Codecs struct {
 	Instant  string `json:"instant"`
 	Duration string `json:"duration"`
 	Inet     string `json:"inet"`
+	Vector   string `json:"vector"`
+	Geometry string `json:"geometry"`
 }
 
 const (
@@ -26,15 +28,20 @@ const (
 	googleUUID = "github.com/google/uuid"
 	civilPath  = "cloud.google.com/go/civil"
 	shopspring = "github.com/shopspring/decimal.Decimal"
+	pgvector   = "github.com/pgvector/pgvector-go"
+	goGeom     = "github.com/twpayne/go-geom"
 )
 
-// check refuses a type the generator t can't write: pgx's own on database/sql.
+// packageNames are the names of the packages whose import path ends in another.
+var packageNames = map[string]string{pgvector: "pgvector", goGeom: "geom"}
+
+// check refuses a type the generator t can't write: pgx's own on database/sql, and pgvector-go's.
 func (c Codecs) check(t target) error {
 	for _, f := range []struct{ family, typ string }{
 		{"decimal", c.Decimal}, {"uuid", c.UUID}, {"date", c.Date}, {"time", c.Time},
-		{"datetime", c.Datetime}, {"instant", c.Instant}, {"duration", c.Duration}, {"inet", c.Inet},
+		{"datetime", c.Datetime}, {"instant", c.Instant}, {"duration", c.Duration}, {"inet", c.Inet}, {"vector", c.Vector},
 	} {
-		if t != pgx && strings.HasPrefix(f.typ, pgtypePath+".") {
+		if t != pgx && (strings.HasPrefix(f.typ, pgtypePath+".") || strings.HasPrefix(f.typ, pgvector+".")) {
 			return fmt.Errorf("go.codecs.%s is %s in the project file, which only go-pgx writes: delete it for %s's default", f.family, f.typ, t)
 		}
 	}
@@ -89,7 +96,7 @@ func (p *pkg) codec(t *Type) string {
 		return choice(p.codecs.Duration, pgtypePath+".Interval", "time.Duration")
 	case "geometry":
 		// As the database sends it, which it reads back the same.
-		return "[]byte"
+		return choice(p.codecs.Geometry, "[]byte", "[]byte")
 	}
 	if p.target == pgx && t.Label == "inet" {
 		// An address and its prefix length, IPv4 or IPv6: pgx's own choice for both.
@@ -117,6 +124,9 @@ func (f *file) named(codec string) string {
 		return name
 	}
 	f.imports[from] = true
+	if p := packageNames[from]; p != "" {
+		return p + "." + name
+	}
 	return path.Base(from) + "." + name
 }
 

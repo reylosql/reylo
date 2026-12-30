@@ -345,8 +345,22 @@ var selectsAll = regexp.MustCompile(`(?im)(?:[^(/\s]|\*/)\s*\*\s*(?:\z|[,;)]|--|
 func (m *mapper) scan(c column) string {
 	dst := "&r." + c.field
 	base := strings.TrimPrefix(c.typ, "*")
-	if t := valueKind(c.slot.Type); m.pkg.target == pgx && t != nil && (m.civil(t) || isRange(t)) {
-		return dst
+	if t := valueKind(c.slot.Type); m.pkg.target == pgx && t != nil {
+		switch {
+		case m.civil(t) || isRange(t) && m.via(t.Subtype) == "":
+			return dst
+		case m.via(t) != "":
+			// pgx gives a date or a time to a reader of its own as a time.Time, which has no infinity.
+			into := "reyloIntoText"
+			if base == "float64" {
+				into = "reyloIntoExact"
+			}
+			if base != c.typ {
+				into += "OrNil"
+			}
+			m.pkg.uses[into] = true
+			return into + "(" + dst + ")"
+		}
 	}
 	if m.wired(c.slot.Type) {
 		m.pkg.uses["reyloScanAs"] = true
@@ -362,8 +376,11 @@ func (m *mapper) scan(c column) string {
 	}
 	m.pkg.uses[reader] = true
 	parse := reader
-	if reader == "reyloParseJSON" || reader == "reyloParseSet" || reader == "reyloSQLiteStored" {
+	switch reader {
+	case "reyloParseJSON", "reyloParseSet", "reyloSQLiteStored":
 		parse = fmt.Sprintf("%s[%s]", reader, base)
+	case "reyloParseStamp", "reyloParseMySQLStamp":
+		parse = fmt.Sprintf("%s(%q)", reader, stampLayout(m.pkg.dialect, c.slot.Type))
 	}
 	switch {
 	case reader == "reyloParseJSON" && base != c.typ:
@@ -415,6 +432,17 @@ func (m *mapper) reader(t *Type, goType string) string {
 		return "reyloSQLiteStored"
 	case m.pkg.dialect == "sqlite" && t.Kind == "uuid":
 		return "reyloSQLiteUUID"
+	}
+	switch {
+	case t.Kind == "decimal" && goType == "float64":
+		return "reyloParseExact"
+	case isStamp(t) && goType == "string":
+		if m.pkg.dialect == "mysql" {
+			return "reyloParseMySQLStamp"
+		}
+		return "reyloParseStamp"
+	case t.Kind == "geometry" && goType == "geom.T":
+		return "reyloParseGeom"
 	}
 	switch m.pkg.codec(t) {
 	case civilPath + ".Date":
@@ -523,6 +551,21 @@ func (m *mapper) bind(s Slot, goType, field string) string {
 		return field
 	}
 	switch {
+	case t.Kind == "decimal" && strings.TrimPrefix(goType, "*") == "float64":
+		if !strings.HasPrefix(goType, "*") {
+			field = "&" + field
+		}
+		return use("reyloExactArg", field)
+	case isStamp(t) && strings.TrimPrefix(goType, "*") == "string":
+		if !strings.HasPrefix(goType, "*") {
+			field = "&" + field
+		}
+		m.pkg.uses["reyloStampArg"] = true
+		return fmt.Sprintf("reyloStampArg(%q, %s)", m.stampKind(t), field)
+	case strings.TrimPrefix(goType, "*") == "string":
+		return field
+	case t.Kind == "geometry" && goType == "geom.T":
+		return use("reyloGeomArg", field)
 	case t.Kind == "enum" && t.Label == "enum":
 		m.checkLabels(goType, t)
 		if strings.HasPrefix(goType, "*") {
@@ -621,7 +664,7 @@ func plainJSON(t *Type, goType string) bool {
 			return plainJSON(valueKind(e.Type), goType[2:])
 		}
 	}
-	return goType == "string" && t.Label != "money" && t.Kind != "time"
+	return goType == "string" && t.Label != "money" && t.Kind != "time" && !isStamp(t)
 }
 
 // sqlMember is a member's value on MySQL or SQLite.
@@ -644,8 +687,19 @@ func (m *mapper) sqlMember(t *Type, goType, field string) string {
 			return use("reyloLabelOrNull")
 		}
 		return use("reyloLabel")
+	case isStamp(t) && base == "string":
+		pointer()
+		m.pkg.uses["reyloStampArg"] = true
+		return fmt.Sprintf("reyloStampArg(%q, %s)", m.stampKind(t), field)
 	case base == "string" || base == "json.RawMessage" || t.Kind == "json":
 		return field
+	case t.Kind == "decimal" && base == "float64":
+		pointer()
+		return use("reyloExactArg")
+	case t.Kind == "geometry" && base != "[]byte":
+		// The bytes a parameter of its own is bound as, or why it has none.
+		m.pkg.uses["reyloHexOf"] = true
+		return "reyloHexOf(" + m.bind(Slot{Name: "", Type: t, Nullable: true}, goType, field) + ")"
 	case t.Kind == "bytes" || t.Kind == "geometry":
 		return use("reyloHex")
 	case isSet(t):
@@ -692,6 +746,28 @@ func quoted(names []string) string {
 		each[i] = strconv.Quote(name)
 	}
 	return strings.Join(each, ", ")
+}
+
+// isStamp says whether t is a date, or a date and a time of day.
+func isStamp(t *Type) bool { return t.Kind == "date" || t.Kind == "datetime" || t.Kind == "instant" }
+
+// stampKind is the kind of text a string of t is: MySQL's TIMESTAMP is an instant whose text has no offset.
+func (m *mapper) stampKind(t *Type) string {
+	if t.Kind == "instant" && m.pkg.dialect == "mysql" {
+		return "datetime"
+	}
+	return t.Kind
+}
+
+// stampLayout is the layout a date's or a time's text has where a driver gives it as a time.Time.
+func stampLayout(dialect string, t *Type) string {
+	switch {
+	case t.Kind == "date":
+		return "2006-01-02"
+	case dialect == "mysql":
+		return "2006-01-02 15:04:05.999999"
+	}
+	return "2006-01-02T15:04:05.9999999"
 }
 
 // emitPackage writes reylo.go: what every statement of the package shares.

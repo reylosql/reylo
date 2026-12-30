@@ -7,6 +7,8 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/binary"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -18,6 +20,8 @@ import (
 
 	"cloud.google.com/go/civil"
 	"github.com/shopspring/decimal"
+	"github.com/twpayne/go-geom"
+	"github.com/twpayne/go-geom/encoding/wkb"
 )
 
 // DBTX is what this package's statements run on: *sql.DB, *sql.Tx and *sql.Conn all have these
@@ -291,6 +295,29 @@ func (d *reyloDocument) value(v any) error {
 	return reyloReplaced(d.Bytes()[start:], v)
 }
 
+// reyloGeomArg binds one of go-geom's geometries as MySQL holds it, or nil for a null.
+func reyloGeomArg(v geom.T) any {
+	if reyloIsNil(v) {
+		return nil
+	}
+	b, err := wkb.Marshal(v, binary.LittleEndian)
+	if err == nil && v.Layout() != geom.XY && v.Layout() != geom.NoLayout {
+		err = fmt.Errorf("reylo: MySQL holds no geometry with the coordinates %v", v.Layout())
+	}
+	if err != nil {
+		return reyloUnwritten{err}
+	}
+	return append(binary.LittleEndian.AppendUint32(nil, uint32(v.SRID())), b...)
+}
+
+// reyloHexOf is a parameter's bytes in hexadecimal, or what it is where it has none.
+func reyloHexOf(v any) any {
+	if b, ok := v.([]byte); ok {
+		return hex.EncodeToString(b)
+	}
+	return v
+}
+
 // reyloIsNil says whether v is a nil pointer, slice or map, or nothing at all.
 func reyloIsNil(v any) bool {
 	rv := reflect.ValueOf(v)
@@ -322,6 +349,19 @@ func reyloParseCivilDateTime(src any) (civil.DateTime, error) {
 func reyloParseDate(src any) (time.Time, error) {
 	t, err := reyloParseTime(src)
 	return reyloDay(t), err
+}
+
+// reyloParseGeom reads MySQL's geometry, its SRID and its WKB, as go-geom's.
+func reyloParseGeom(src any) (geom.T, error) {
+	b, ok := src.([]byte)
+	if !ok || len(b) < 4 {
+		return nil, fmt.Errorf("reylo: the driver gave %T where a geometry was expected", src)
+	}
+	v, err := wkb.Unmarshal(b[4:])
+	if err != nil {
+		return nil, err
+	}
+	return geom.SetSRID(v, int(binary.LittleEndian.Uint32(b)))
 }
 
 // reyloParseJSON reads a JSON document into the type the statement's analysis gave it.
@@ -446,6 +486,24 @@ func reyloScanNamed(rows *sql.Rows, names []string, targets ...any) error {
 		return err
 	}
 	return rows.Scan(targets...)
+}
+
+// reyloScanOrNil fills a field whose nil is the null, a slice or raw JSON, through a reader of the
+// driver's value.
+func reyloScanOrNil[T any](dst *T, read func(any) (T, error)) sql.Scanner {
+	return reyloScanFunc(func(src any) error {
+		if src == nil {
+			var zero T
+			*dst = zero
+			return nil
+		}
+		v, err := read(src)
+		if err != nil {
+			return err
+		}
+		*dst = v
+		return nil
+	})
 }
 
 // reyloText is the text a driver gives a value as.

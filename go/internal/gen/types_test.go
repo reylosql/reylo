@@ -161,7 +161,7 @@ func TestRowParameterMembers(t *testing.T) {
 		{"mysql", Codecs{}, Slot{Type: set()}, `string {name: "x", value: r.X}`},
 		{"mysql", Codecs{}, Slot{Type: &Type{Kind: "decimal"}}, `string {name: "x", value: r.X}`},
 		{"mysql", Codecs{}, Slot{Type: &Type{Kind: "date"}}, `time.Time {name: "x", value: reyloDayText(r.X)}`},
-		{"mysql", Codecs{}, Slot{Type: &Type{Kind: "datetime"}}, `string {name: "x", value: r.X}`},
+		{"mysql", Codecs{}, Slot{Type: &Type{Kind: "datetime"}}, `string {name: "x", value: reyloStampArg("datetime", &r.X)}`},
 		{"mysql", civil, Slot{Type: &Type{Kind: "datetime"}}, `civil.DateTime {name: "x", value: reyloCivilMicros(&r.X)}`},
 		{"mysql", Codecs{}, Slot{Type: &Type{Kind: "duration"}, Nullable: true}, `*time.Duration {name: "x", value: reyloMySQLTimeArg(r.X), null: true}`},
 		{"sqlite", Codecs{}, Slot{Type: &Type{Kind: "float"}}, `float64 {name: "x", value: reyloSQLiteReal(&r.X)}`},

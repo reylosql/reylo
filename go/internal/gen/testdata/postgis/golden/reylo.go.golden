@@ -433,6 +433,9 @@ func reyloScanAs[T any](dst *T, read func(format int16, src []byte, dst *T) erro
 				*dst = v.Slice()
 				return nil
 			}
+			if v, ok := v.(fmt.Stringer); ok {
+				return read(pgtype.TextFormatCode, []byte(v.String()), dst)
+			}
 		}
 		return fmt.Errorf("reylo: pgx gave %T where a value's own text or bytes were expected", src)
 	})

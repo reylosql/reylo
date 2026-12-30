@@ -1,0 +1,3 @@
+go:
+  codecs:
+    geometry: github.com/twpayne/go-geom.T

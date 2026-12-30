@@ -30,8 +30,8 @@ func (r InsertInvoicesInvoice) reyloMembers() []reyloMember {
 		{name: "total", value: r.Total},
 		{name: "discount", value: r.Discount, null: true},
 		{name: "due", value: reyloDayText(r.Due)},
-		{name: "sent_at", value: r.SentAt},
-		{name: "seen_at", value: r.SeenAt},
+		{name: "sent_at", value: reyloStampArg("datetime", &r.SentAt)},
+		{name: "seen_at", value: reyloStampArg("datetime", &r.SeenAt)},
 	}
 }
 

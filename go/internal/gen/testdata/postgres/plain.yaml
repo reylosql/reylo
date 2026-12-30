@@ -1,0 +1,8 @@
+go:
+  codecs:
+    decimal: float64
+    date: string
+    time: string
+    datetime: string
+    instant: string
+    vector: github.com/pgvector/pgvector-go.Vector

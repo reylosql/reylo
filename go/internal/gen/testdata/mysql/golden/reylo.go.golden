@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"iter"
 	"reflect"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -662,6 +663,36 @@ func reyloScanOrNil[T any](dst *T, read func(any) (T, error)) sql.Scanner {
 		*dst = v
 		return nil
 	})
+}
+
+var reyloStampForm = regexp.MustCompile("^([0-9]{4,}-[0-9]{2}-[0-9]{2})(?:([T ][0-9]{2}:[0-9]{2})(?:(:[0-9]{2})([.][0-9]+)?)?(Z|[+-][0-9]{2}(?::?[0-9]{2}){0,2})?)?$")
+
+// reyloStamp is a date's or a time's text as the database is given it: a "date" alone, a "datetime" with no
+// offset, or an "instant" with one. Another form is an error, since a database takes some for another value:
+// it passes over an offset where it keeps none, and reads a time without one in the session's zone. The
+// fraction is cut to the microsecond, the finest the database holds, which rounds a finer one.
+func reyloStamp(kind, text string) (string, error) {
+	m := reyloStampForm.FindStringSubmatch(text)
+	if m == nil || kind == "date" && m[2] != "" || (kind == "instant") != (m[5] != "") {
+		form := map[string]string{"date": "2026-12-29", "datetime": "2026-12-29T10:11:12.5", "instant": "2026-12-29T10:11:12.5Z"}[kind]
+		return "", fmt.Errorf("reylo: %q is no %s's text, as %s is", text, kind, form)
+	}
+	if len(m[4]) > len(".000000") {
+		m[4] = m[4][:len(".000000")]
+	}
+	return m[1] + m[2] + m[3] + m[4] + m[5], nil
+}
+
+// reyloStampArg binds a date's or a time's text, or nil for a nil pointer.
+func reyloStampArg(kind string, v *string) any {
+	if v == nil {
+		return nil
+	}
+	s, err := reyloStamp(kind, *v)
+	if err != nil {
+		return reyloUnwritten{err}
+	}
+	return s
 }
 
 // reyloText is the text a driver gives a value as.

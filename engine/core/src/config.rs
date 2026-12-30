@@ -1067,7 +1067,7 @@ mod tests {
 
     #[test]
     fn a_kind_a_language_has_one_type_for_is_refused_by_name() {
-        for (language, kind, says) in [("js", "uuid", "a UUID is always a `string` in TypeScript"), ("go", "geometry", "a geometry is always its database's own bytes in Go"), ("go", "zoned_datetime", "is always a `time.Time` in Go"), ("rust", "bytes", "binary data is always a `Vec<u8>` in Rust")] {
+        for (language, kind, says) in [("js", "uuid", "a UUID is always a `string` in TypeScript"), ("go", "set", "a SET is always a slice of its labels in Go"), ("go", "zoned_datetime", "is always a `time.Time` in Go"), ("rust", "bytes", "binary data is always a `Vec<u8>` in Rust")] {
             let text = format!("{language}:\n  codecs:\n    {kind}: string\n");
             let e = parse(&text).unwrap_err();
             assert!(e.message.contains(says) && !e.message.contains("unknown field"), "{}", e.message);
@@ -1087,9 +1087,15 @@ mod tests {
             serde_json::to_value(parse(text).unwrap()).unwrap(),
             serde_json::json!({ "go": { "codecs": { "decimal": "github.com/shopspring/decimal.Decimal", "uuid": "uuid.UUID", "duration": "time.Duration", "inet": "net/netip.Addr" } } })
         );
+        let text = "go:\n  codecs:\n    decimal: float64\n    date: string\n    datetime: string\n    instant: string\n    vector: github.com/pgvector/pgvector-go.Vector\n    geometry: github.com/twpayne/go-geom.T\n";
+        assert_eq!(
+            serde_json::to_value(parse(text).unwrap()).unwrap(),
+            serde_json::json!({ "go": { "codecs": { "decimal": "float64", "date": "string", "datetime": "string", "instant": "string", "vector": "github.com/pgvector/pgvector-go.Vector", "geometry": "github.com/twpayne/go-geom.T" } } })
+        );
+        assert_eq!(parse("go:\n  codecs:\n    vector: \"[]float32\"\n").unwrap().go.codecs.vector, Some(GoVector::Slice));
         assert_eq!(serde_json::to_value(parse("go:\n  codecs: {}\n").unwrap()).unwrap(), serde_json::json!({}));
         // A type is one of a family's own: no other import path, and no short name, which two packages share.
-        for (family, refused) in [("decimal", "decimal.Decimal"), ("decimal", "float64"), ("uuid", "example.com/ids.ID"), ("date", "string"), ("inet", "netip.Addr")] {
+        for (family, refused) in [("decimal", "decimal.Decimal"), ("decimal", "float32"), ("uuid", "example.com/ids.ID"), ("time", "time.Time"), ("vector", "pgvector.Vector"), ("inet", "netip.Addr")] {
             let e = parse(&format!("go:\n  codecs:\n    {family}: {refused}\n")).unwrap_err();
             assert!(e.message.contains(&format!("unknown variant `{refused}`, expected ")), "{}", e.message);
         }
