@@ -122,6 +122,12 @@ async function kill(on: AnyClient): Promise<void> {
     drop(on);
   }
 }
+/** Calls `f` once: when the connection is gone, or by what this gives. */
+function whenGone(on: AnyClient, f: () => void): () => void {
+  const core: AnyClient = on["connection"], gone = () => void (core["off"]("end", gone)["off"]("error", gone), f());
+  core["on"]("end", gone)["on"]("error", gone);
+  return gone;
+}
 /** A connection of the pool's, waited for no longer than `signal` lasts. */
 const lease = (pool: AnyClient, signal: AbortSignal | undefined): Promise<AnyClient> => checkedOut<AnyClient>(pool["getConnection"](), signal, (c) => c["release"]());
 /** Runs `f` on a connection of its own, or on `c` where it is one, and has the server stop what it runs there when `signal` aborts. */
@@ -420,8 +426,8 @@ function open(...args: any[]): Database {
       async lease() {
         const back = out();
         try {
-          const own: AnyClient = await pool["getConnection"]();
-          return { client: own, methods: adapt(kind, own), release: (broken?: boolean) => (broken ? drop(own) : own["release"](), back()) };
+          const own: AnyClient = await pool["getConnection"](), gone = whenGone(own, back);
+          return { client: own, methods: adapt(kind, own), release: (broken?: boolean) => (broken ? drop(own) : own["release"](), gone()) };
         } catch (error) {
           back();
           throw error;
@@ -459,9 +465,7 @@ function open(...args: any[]): Database {
       over();
       throw error;
     }
-    const core: AnyClient = c["connection"], own = adapt(kind, c), scope = scopeOf(own)!;
-    const gone = () => void (core["off"]("end", gone)["off"]("error", gone), over());
-    core["on"]("end", gone)["on"]("error", gone);
+    const own = adapt(kind, c), scope = scopeOf(own)!, gone = whenGone(c, over);
     // A transaction left open on it is not the next caller's.
     const back = givingBack(scope, () => void scope.last!((c) => c["query"]("rollback")).then(() => c["release"](), () => c["destroy"]()).then(gone));
     for (const key of Reflect.ownKeys(back)) Object.defineProperty(own, key, { value: back[key], configurable: true });
@@ -484,7 +488,11 @@ function open(...args: any[]): Database {
     }])),
     stream: (...args: any[]) => {
       open();
-      return root.stream(...args);
+      const rows = root.stream(...args), { next } = rows;
+      let asked = false;
+      // Its first row waits for a server to be chosen, before there is a connection that is out.
+      rows.next = () => (asked ? next.call(rows) : ((asked = true), during(next.call(rows))));
+      return rows;
     },
     reserve,
     end,

@@ -5,7 +5,7 @@ import { connect, createServer, type AddressInfo } from "node:net";
 import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { setTimeout as sleep } from "node:timers/promises";
-import { TransactionError } from "../src/index.ts";
+import { defineQuery, TransactionError } from "../src/index.ts";
 import { DatabaseSync as Sqlite } from "../src/sqlite.ts";
 import { Database as Mysql } from "../src/mysql.ts";
 import { Database as Postgres } from "../src/postgres.ts";
@@ -425,6 +425,23 @@ test("mysql: a loop left between two rows of a connection that died holds up no 
   assert.equal(await Promise.race([sql.close().then(() => "closed"), sleep(3000, "still open")]), "closed");
 });
 
+test("mysql: closing waits for a stream that is choosing its server, and for no replica that is gone", { skip: mysqlLive, timeout: 15_000 }, async (t) => {
+  const { sql: other, url, close } = await databases[1]!.open();
+  t.after(close);
+  await other`insert into t ${other(Array.from({ length: 600 }, (_, i) => ({ id: i, name: "a" })))}`;
+  const all: any = defineQuery({ dialect: "mysql", source: "all.sql", sql: "select id, connection_id() as at from t order by id", params: [], marks: [], columns: [["id", "int"], ["at", "int"]], readOnly: true } as never);
+  for (const staleReads of [false, true]) {
+    const sql: any = new Mysql(url, { replicas: [url], staleReads });
+    await sql`select 1`;
+    await sql.run(all);
+    const rows = sql.stream(all)[Symbol.asyncIterator](), first = rows.next(), closed = sql.close().then(() => "closed");
+    assert.equal((await first).value.id, 0);
+    if (staleReads) await other.query(`kill ${(await rows.next()).value.at}`);
+    else await rows.return();
+    assert.equal(await Promise.race([closed, sleep(3000, "still open")]), "closed");
+  }
+});
+
 test("mysql: a stream on a connection that died fails", { skip: mysqlLive, timeout: 10_000 }, async (t) => {
   const { sql, close } = await databases[1]!.open();
   t.after(close);
@@ -470,7 +487,7 @@ test("sqlite: a read-only transaction stays one when an earlier one is ended aga
 });
 
 test("sqlite: a database closed and opened again runs what it ran before", async () => {
-  const { reylo } = await import("../src/adapters/node-sqlite.ts"), { defineQuery } = await import("../src/index.ts"), { DatabaseSync } = await import("node:sqlite");
+  const { reylo } = await import("../src/adapters/node-sqlite.ts"), { DatabaseSync } = await import("node:sqlite");
   const q: any = defineQuery({ dialect: "sqlite", source: "one.sql", sql: "select 1 as one", params: [], marks: [], columns: [["one", "int"]], readOnly: true } as never), sql: any = new Sqlite(":memory:"), own: any = new DatabaseSync(":memory:"), db: any = reylo(own);
   for (let i = 0; i < 3; i++) {
     assert.deepEqual([sql`select 1 as one`[0].one, sql.run(q)[0].one, db.run(q)[0].one], [1, 1, 1]);
