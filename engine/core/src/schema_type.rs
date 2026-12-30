@@ -18,12 +18,19 @@
 //! other keys. [`admits`] checks a value against it.
 
 use serde_json::{json, Map, Number, Value};
-use std::collections::HashMap;
+use std::cell::Cell;
+use std::collections::{HashMap, HashSet};
+use std::hash::Hash;
 
 /// How deeply a schema is read: a subschema below this depth is any value.
 const MAX_DEPTH: usize = 64;
 /// How many subschemas one reading reads, references followed again included: past it, any value.
 const MAX_READS: usize = 20_000;
+/// How many steps the reading of one column's schemas takes: each type it unites, intersects, compares
+/// or copies is one, and so is each literal such a type holds. Past it, any value. A schema's size does
+/// not bound them: a reference reads its definition again where it stands, and a union compares each
+/// pair of its members, whole.
+const MAX_STEPS: usize = 5_000_000;
 /// How many object or array shapes a union keeps before it widens them to any object or array.
 const MAX_SHAPES: usize = 32;
 /// How deeply the text of a schema may nest before it is read at all.
@@ -225,13 +232,33 @@ pub fn postgres_validator(function: &str, extension: &str) -> Option<(&'static [
     })
 }
 
+thread_local! {
+    /// The steps left of [`MAX_STEPS`] to the reading under way.
+    static STEPS: Cell<usize> = const { Cell::new(MAX_STEPS) };
+}
+
+/// Whether the reading under way has `steps` left, which this takes.
+fn spend(steps: usize) -> bool {
+    STEPS.with(|left| {
+        let after = left.get().checked_sub(steps);
+        left.set(after.unwrap_or(0));
+        after.is_some()
+    })
+}
+
+/// The steps a text takes: one, and one more for each 64 bytes of it.
+fn text_steps(text: &str) -> usize {
+    1 + text.len() / 64
+}
+
 /// The canonical schema of the values `schema` admits under `validator`, or a superset of them.
 pub fn type_schema(schema: &Value, validator: &Validator) -> Value {
-    emit(&read_schema(schema, validator))
+    type_schema_any(schema, &[validator])
 }
 
 /// The canonical schema of the values `schema` admits under any of `validators`.
 pub fn type_schema_any(schema: &Value, validators: &[&Validator]) -> Value {
+    STEPS.set(MAX_STEPS);
     emit(&read_any(schema, validators))
 }
 
@@ -243,6 +270,7 @@ fn read_any(schema: &Value, validators: &[&Validator]) -> Ty {
 /// CHECKs of one column give them: `None` where that is any value, for texts that say nothing the
 /// engine reads or are not JSON.
 pub fn checked_type(texts: &[(String, &[&Validator])]) -> Option<Value> {
+    STEPS.set(MAX_STEPS);
     let mut ty = Ty::any();
     for (text, validators) in texts {
         if text_depth(text) > MAX_TEXT_DEPTH {
@@ -334,7 +362,7 @@ enum Shapes<S> {
 }
 
 /// A set of JSON values, per JSON type.
-#[derive(Debug, Clone, PartialEq)]
+#[derive(Debug, PartialEq)]
 struct Ty {
     null: bool,
     boolean: Lits<bool>,
@@ -366,6 +394,20 @@ struct Prop {
     name: String,
     ty: Ty,
     required: bool,
+}
+
+/// A copy is a step of the reading ([`MAX_STEPS`]), as every type inside it is, and past the last one
+/// it is any value, which holds what it copies.
+impl Clone for Ty {
+    fn clone(&self) -> Ty {
+        let numbers = if let Num::Some(values) = &self.number { values.len() } else { 0 };
+        let strings = if let Lits::Some(values) = &self.string { values.iter().map(|s| text_steps(s)).sum() } else { 0 };
+        if !spend(1 + numbers + strings) {
+            return Ty::any();
+        }
+        let Ty { null, boolean, number, string, arrays, objects } = self;
+        Ty { null: *null, boolean: boolean.clone(), number: number.clone(), string: string.clone(), arrays: arrays.clone(), objects: objects.clone() }
+    }
 }
 
 impl Ty {
@@ -402,7 +444,7 @@ impl Ty {
 
     /// Exactly the value `v`.
     fn literal(v: &Value, depth: usize) -> Ty {
-        if depth > MAX_DEPTH {
+        if depth > MAX_DEPTH || !spend(v.as_str().map_or(1, text_steps)) {
             return Ty::any();
         }
         let none = Ty::never();
@@ -418,6 +460,18 @@ impl Ty {
             Value::Object(map) => {
                 let props = map.iter().map(|(k, x)| Prop { name: k.clone(), ty: Ty::literal(x, depth + 1), required: true }).collect();
                 Ty { objects: Obj::shapes(Obj::new(props, Ty::never())), ..none }
+            }
+        }
+    }
+
+    /// Any of `values`, put together by halves, so that a long list is not copied for each value of it.
+    fn literals(values: &[Value], depth: usize) -> Ty {
+        match values {
+            [] => Ty::never(),
+            [value] => Ty::literal(value, depth),
+            _ => {
+                let (before, after) = values.split_at(values.len() / 2);
+                Ty::literals(before, depth).union(&Ty::literals(after, depth))
             }
         }
     }
@@ -444,6 +498,9 @@ impl Ty {
     }
 
     fn union(&self, other: &Ty) -> Ty {
+        if !spend(1) {
+            return Ty::any();
+        }
         Ty {
             null: self.null || other.null,
             boolean: lits_union(&self.boolean, &other.boolean),
@@ -455,6 +512,9 @@ impl Ty {
     }
 
     fn and(&self, other: &Ty) -> Ty {
+        if !spend(1) {
+            return Ty::any();
+        }
         Ty {
             null: self.null && other.null,
             boolean: lits_and(&self.boolean, &other.boolean),
@@ -466,24 +526,30 @@ impl Ty {
     }
 }
 
-fn lits_union<T: Clone + PartialEq>(a: &Lits<T>, b: &Lits<T>) -> Lits<T> {
+fn lits_union<T: Clone + Eq + Hash>(a: &Lits<T>, b: &Lits<T>) -> Lits<T> {
     match (a, b) {
         (Lits::No, x) | (x, Lits::No) => x.clone(),
         (Lits::All, _) | (_, Lits::All) => Lits::All,
         (Lits::Some(x), Lits::Some(y)) => {
-            let mut out = x.clone();
-            out.extend(y.iter().filter(|v| !x.contains(v)).cloned());
-            Lits::Some(out)
+            if !spend(x.len() + y.len()) {
+                return Lits::All;
+            }
+            let held: HashSet<&T> = x.iter().collect();
+            Lits::Some(x.iter().chain(y.iter().filter(|v| !held.contains(v))).cloned().collect())
         }
     }
 }
 
-fn lits_and<T: Clone + PartialEq>(a: &Lits<T>, b: &Lits<T>) -> Lits<T> {
+fn lits_and<T: Clone + Eq + Hash>(a: &Lits<T>, b: &Lits<T>) -> Lits<T> {
     match (a, b) {
         (Lits::No, _) | (_, Lits::No) => Lits::No,
         (Lits::All, x) | (x, Lits::All) => x.clone(),
         (Lits::Some(x), Lits::Some(y)) => {
-            let kept: Vec<T> = x.iter().filter(|v| y.contains(v)).cloned().collect();
+            if !spend(x.len() + y.len()) {
+                return Lits::All;
+            }
+            let held: HashSet<&T> = y.iter().collect();
+            let kept: Vec<T> = x.iter().filter(|v| held.contains(v)).cloned().collect();
             if kept.is_empty() {
                 Lits::No
             } else {
@@ -499,9 +565,11 @@ fn num_union(a: &Num, b: &Num) -> Num {
         (Num::All { integer: i }, Num::All { integer: j }) => Num::All { integer: *i && *j },
         (Num::All { integer }, Num::Some(l)) | (Num::Some(l), Num::All { integer }) => Num::All { integer: *integer && l.iter().all(is_integer) },
         (Num::Some(x), Num::Some(y)) => {
-            let mut out = x.clone();
-            out.extend(y.iter().filter(|v| !x.iter().any(|w| num_eq(w, v))).cloned());
-            Num::Some(out)
+            if !spend(x.len() + y.len()) {
+                return Num::All { integer: false };
+            }
+            let held = holding(x);
+            Num::Some(x.iter().chain(y.iter().filter(|v| !held(v))).cloned().collect())
         }
     }
 }
@@ -512,7 +580,11 @@ fn num_and(a: &Num, b: &Num) -> Num {
         (Num::No, _) | (_, Num::No) => Num::No,
         (Num::All { integer: i }, Num::All { integer: j }) => Num::All { integer: *i || *j },
         (Num::All { integer }, Num::Some(l)) | (Num::Some(l), Num::All { integer }) => kept(l.iter().filter(|n| !*integer || is_integer(n)).cloned().collect()),
-        (Num::Some(x), Num::Some(y)) => kept(x.iter().filter(|v| y.iter().any(|w| num_eq(v, w))).cloned().collect()),
+        (Num::Some(x), Num::Some(y)) if !spend(x.len() + y.len()) => Num::All { integer: false },
+        (Num::Some(x), Num::Some(y)) => {
+            let held = holding(y);
+            kept(x.iter().filter(|v| held(v)).cloned().collect())
+        }
     }
 }
 
@@ -524,6 +596,17 @@ fn num_eq(a: &Number, b: &Number) -> bool {
         _ if (a.is_f64() || b.is_f64()) => a.as_f64() == b.as_f64(),
         _ => false,
     }
+}
+
+/// Whether one of `list` is a number's equal ([`num_eq`]), looked for among those of its nearest float,
+/// which equal numbers share.
+fn holding(list: &[Number]) -> impl Fn(&Number) -> bool + '_ {
+    let nearest = |n: &Number| n.as_f64().map(|f| (f + 0.0).to_bits());
+    let mut near: HashMap<Option<u64>, Vec<&Number>> = HashMap::new();
+    for n in list {
+        near.entry(nearest(n)).or_default().push(n);
+    }
+    move |n| near.get(&nearest(n)).is_some_and(|same| same.iter().any(|m| num_eq(m, n)))
 }
 
 /// An integer by value: `1.0` is one.
@@ -552,21 +635,24 @@ fn shapes_union<S: Clone + PartialEq>(a: &Shapes<S>, b: &Shapes<S>, widen: impl 
 /// Whether every value of `b` is one of `a`'s, as far as the structure shows; `false` where it
 /// cannot tell.
 fn holds(a: &Ty, b: &Ty) -> bool {
-    let lits = |x: &Lits<String>, y: &Lits<String>| match (x, y) {
-        (_, Lits::No) | (Lits::All, _) => true,
-        (Lits::Some(x), Lits::Some(y)) => y.iter().all(|v| x.contains(v)),
-        _ => false,
-    };
-    let bools = |x: &Lits<bool>, y: &Lits<bool>| match (x, y) {
-        (_, Lits::No) | (Lits::All, _) => true,
-        (Lits::Some(x), Lits::Some(y)) => y.iter().all(|v| x.contains(v)),
-        _ => false,
-    };
+    if !spend(1) {
+        return false;
+    }
+    fn lits<T: Eq + Hash>(x: &Lits<T>, y: &Lits<T>) -> bool {
+        match (x, y) {
+            (_, Lits::No) | (Lits::All, _) => true,
+            (Lits::Some(x), Lits::Some(y)) => {
+                let held: HashSet<&T> = x.iter().collect();
+                spend(x.len() + y.len()) && y.iter().all(|v| held.contains(v))
+            }
+            _ => false,
+        }
+    }
     let numbers = match (&a.number, &b.number) {
         (_, Num::No) => true,
         (Num::All { integer: i }, Num::All { integer: j }) => !*i || *j,
         (Num::All { integer }, Num::Some(l)) => !*integer || l.iter().all(is_integer),
-        (Num::Some(x), Num::Some(y)) => y.iter().all(|v| x.iter().any(|w| num_eq(v, w))),
+        (Num::Some(x), Num::Some(y)) => spend(x.len() + y.len()) && y.iter().all(holding(x)),
         _ => false,
     };
     let shapes = |x: &Shapes<Arr>, y: &Shapes<Arr>| match (x, y) {
@@ -579,7 +665,7 @@ fn holds(a: &Ty, b: &Ty) -> bool {
         (Shapes::Some(_), Shapes::All) => false,
         (Shapes::Some(x), Shapes::Some(y)) => y.iter().all(|q| x.iter().any(|p| Obj::holds(p, q))),
     };
-    (a.null || !b.null) && bools(&a.boolean, &b.boolean) && numbers && lits(&a.string, &b.string) && shapes(&a.arrays, &b.arrays) && objects
+    (a.null || !b.null) && lits(&a.boolean, &b.boolean) && numbers && lits(&a.string, &b.string) && shapes(&a.arrays, &b.arrays) && objects
 }
 
 /// The intersection of two sets of shapes, member by member. One that would take too many pairs
@@ -651,20 +737,20 @@ impl Arr {
         Some(Arr { prefix, rest: Box::new(rest), min })
     }
 
-    fn at(&self, i: usize) -> Ty {
-        self.prefix.get(i).cloned().unwrap_or_else(|| (*self.rest).clone())
+    fn at(&self, i: usize) -> &Ty {
+        self.prefix.get(i).unwrap_or(&self.rest)
     }
 
     fn and(a: &Arr, b: &Arr) -> Shapes<Arr> {
         let n = a.prefix.len().max(b.prefix.len());
-        let prefix = (0..n).map(|i| a.at(i).and(&b.at(i))).collect();
+        let prefix = (0..n).map(|i| a.at(i).and(b.at(i))).collect();
         Arr::shapes(Arr::new(prefix, a.rest.and(&b.rest), a.min.max(b.min), None))
     }
 
     /// Whether every array of shape `b` has shape `a`.
     fn holds(a: &Arr, b: &Arr) -> bool {
         let n = a.prefix.len().max(b.prefix.len());
-        a.min <= b.min && (0..n).all(|i| holds(&a.at(i), &b.at(i))) && holds(&a.rest, &b.rest)
+        a.min <= b.min && (0..n).all(|i| holds(a.at(i), b.at(i))) && holds(&a.rest, &b.rest)
     }
 
     /// One shape over all of `shapes`: arrays of any of their elements.
@@ -697,30 +783,36 @@ impl Obj {
         Some(Obj { props, rest: Box::new(rest) })
     }
 
-    fn get(&self, name: &str) -> Option<&Prop> {
-        self.props.iter().find(|p| p.name == name)
+    /// Each key `a` or `b` names, once, `a`'s first, with what each says of it.
+    fn keys<'o>(a: &'o Obj, b: &'o Obj) -> Vec<(&'o str, Option<&'o Prop>, Option<&'o Prop>)> {
+        fn index(o: &Obj) -> HashMap<&str, &Prop> {
+            o.props.iter().map(|p| (p.name.as_str(), p)).collect()
+        }
+        let (of_a, of_b) = (index(a), index(b));
+        let named = a.props.iter().map(|p| (p.name.as_str(), Some(p), of_b.get(p.name.as_str()).copied()));
+        named.chain(b.props.iter().filter(|p| !of_a.contains_key(p.name.as_str())).map(|p| (p.name.as_str(), None, Some(p)))).collect()
+    }
+
+    /// What a key holds: `prop`'s type, or that of the keys the object does not name.
+    fn ty<'o>(&'o self, prop: Option<&'o Prop>) -> &'o Ty {
+        prop.map_or(&self.rest, |p| &p.ty)
     }
 
     /// Whether every object of shape `b` has shape `a`: each key `a` requires `b` requires, and
     /// every key holds in `a` what it may hold in `b`.
     fn holds(a: &Obj, b: &Obj) -> bool {
-        let ty = |o: &Obj, name: &str| o.get(name).map(|p| p.ty.clone()).unwrap_or_else(|| (*o.rest).clone());
-        a.props.iter().all(|p| !p.required || b.get(&p.name).is_some_and(|q| q.required))
-            && a.props.iter().chain(&b.props).all(|p| holds(&ty(a, &p.name), &ty(b, &p.name)))
-            && holds(&a.rest, &b.rest)
+        let required = |p: Option<&Prop>| p.is_some_and(|p| p.required);
+        let keys = Obj::keys(a, b);
+        keys.iter().all(|&(_, x, y)| !required(x) || required(y)) && keys.iter().all(|&(_, x, y)| holds(a.ty(x), b.ty(y))) && holds(&a.rest, &b.rest)
     }
 
     fn and(a: &Obj, b: &Obj) -> Shapes<Obj> {
-        let mut props: Vec<Prop> = Vec::new();
-        let names = a.props.iter().map(|p| &p.name).chain(b.props.iter().map(|p| &p.name).filter(|n| a.get(n).is_none()));
-        for name in names {
-            let (x, y) = (a.get(name), b.get(name));
-            let tx = x.map(|p| p.ty.clone()).unwrap_or_else(|| (*a.rest).clone());
-            let ty = y.map(|p| p.ty.clone()).unwrap_or_else(|| (*b.rest).clone());
-            let required = x.is_some_and(|p| p.required) || y.is_some_and(|p| p.required);
-            props.push(Prop { name: name.clone(), ty: tx.and(&ty), required });
-        }
-        Obj::shapes(Obj::new(props, a.rest.and(&b.rest)))
+        let props = Obj::keys(a, b).into_iter().map(|(name, x, y)| Prop {
+            name: name.to_string(),
+            ty: a.ty(x).and(b.ty(y)),
+            required: x.is_some_and(|p| p.required) || y.is_some_and(|p| p.required),
+        });
+        Obj::shapes(Obj::new(props.collect(), a.rest.and(&b.rest)))
     }
 }
 
@@ -838,7 +930,7 @@ impl<'a> Reader<'a> {
 
     fn read(&mut self, node: &'a Value, base: &Base, depth: usize) -> Ty {
         self.reads += 1;
-        if depth > MAX_DEPTH || self.reads > MAX_READS {
+        if depth > MAX_DEPTH || self.reads > MAX_READS || !spend(1) {
             return Ty::any();
         }
         let map = match node {
@@ -876,7 +968,7 @@ impl<'a> Reader<'a> {
             and(&mut acc, types(t));
         }
         if let Some(Value::Array(values)) = map.get("enum").filter(|v| v.as_array().is_some_and(|a| !a.is_empty())) {
-            and(&mut acc, values.iter().fold(Ty::never(), |t, v| t.union(&Ty::literal(v, depth))));
+            and(&mut acc, Ty::literals(values, depth));
         }
         if self.draft >= Draft::Six {
             if let Some(v) = map.get("const") {
@@ -971,7 +1063,8 @@ impl<'a> Reader<'a> {
     /// `additionalProperties` or one of the patterns admits, whichever applies to it.
     fn object(&mut self, map: &'a Map<String, Value>, base: &Base, depth: usize) -> Ty {
         let mut required: Vec<&str> = map.get("required").and_then(Value::as_array).map(|r| r.iter().filter_map(Value::as_str).collect()).unwrap_or_default();
-        required.dedup();
+        let mut names: HashSet<&str> = HashSet::new();
+        required.retain(|name| names.insert(name));
         let mut rest = self.keyword_schema(map.get("additionalProperties"), base, depth);
         if let Some(Value::Object(patterns)) = map.get("patternProperties").filter(|p| p.as_object().is_some_and(|p| !p.is_empty())) {
             // A validator that does not check the patterns still exempts their keys.
@@ -986,14 +1079,14 @@ impl<'a> Reader<'a> {
             }
         }
         let mut props: Vec<Prop> = Vec::new();
-        if let Some(Value::Object(properties)) = map.get("properties") {
-            for (name, s) in properties {
-                let ty = self.read(s, base, depth + 1);
-                props.push(Prop { name: name.clone(), ty, required: required.contains(&name.as_str()) });
-            }
+        let properties = map.get("properties").and_then(Value::as_object);
+        for (name, s) in properties.into_iter().flatten() {
+            let ty = self.read(s, base, depth + 1);
+            props.push(Prop { name: name.clone(), ty, required: names.contains(name.as_str()) });
         }
         for name in required {
-            if !props.iter().any(|p| p.name == name) {
+            if !properties.is_some_and(|p| p.contains_key(name)) {
+                spend(text_steps(name));
                 props.push(Prop { name: name.to_string(), ty: rest.clone(), required: true });
             }
         }
@@ -2086,6 +2179,50 @@ mod tests {
         for other in [json!({}), json!({"type": ["string", "object"]}), json!({"type": "array", "items": {"type": "string"}}), json!({"anyOf": [{"enum": ["a"]}, {"type": "object", "properties": {}}]})] {
             assert!(!is_scalar(&other), "{other}");
         }
+    }
+
+    /// The steps the reading of `schema` takes, by two validators as a pg_jsonschema CHECK's is.
+    fn steps(schema: &Value) -> usize {
+        type_schema_any(schema, PG_JSONSCHEMA);
+        MAX_STEPS - STEPS.get()
+    }
+
+    #[test]
+    fn a_key_is_compared_once_however_deep_its_object_nests() {
+        let nested = |levels: usize| (0..levels).fold(json!({"type": "string"}), |inner, _| json!({"type": "object", "properties": {"a": inner}, "required": ["a"]}));
+        // Each level's reading copies the ones inside it, so twice the depth is four times the steps.
+        let (short, long) = (steps(&nested(30)), steps(&nested(60)));
+        assert!(long < 5 * short, "{short} steps at 30 levels, {long} at 60");
+    }
+
+    #[test]
+    fn a_schema_of_any_shape_is_read_in_bounded_steps() {
+        // Each definition refers twice to the one below, so the type doubles with each.
+        let doubled = |levels: usize| {
+            let mut defs: Map<String, Value> = (1..levels).map(|n| {
+                let below = json!({"$ref": format!("#/$defs/d{}", n - 1)});
+                (format!("d{n}"), json!({"type": "object", "properties": {"a": below, "b": below}}))
+            }).collect();
+            defs.insert("d0".into(), json!({"type": "string"}));
+            json!({"$ref": format!("#/$defs/d{}", levels - 1), "$defs": defs})
+        };
+        assert!(steps(&doubled(8)) < 3 * steps(&doubled(7)));
+        let shown = type_schema_any(&doubled(8), PG_JSONSCHEMA).to_string();
+        assert_eq!(shown.matches(r#"{"type":"string"}"#).count(), 1 << 7);
+        // One past the bound is an answer all the same, and so is each shape whose types multiply.
+        let wide = |key: &str| json!({key: (0..40).map(|i| json!({"type": "object", "properties": {format!("k{i}"): {"$ref": "#/$defs/d9"}}, "required": [format!("k{i}")]})).collect::<Vec<_>>(), "$defs": doubled(10)["$defs"]});
+        for schema in [doubled(40), wide("allOf"), wide("anyOf")] {
+            let spent = steps(&schema);
+            assert!(spent <= MAX_STEPS, "{spent} steps");
+        }
+        // Numbers are equal by value, however each is written.
+        assert_eq!(type_schema(&json!({"enum": [1, 1.0, 9007199254740993i64, 9007199254740992i64, -0.0, 0]}), &SPEC), json!({"enum": [1, 9007199254740993i64, 9007199254740992i64, -0.0]}));
+        // A list is not copied for each of its values, of strings or of numbers.
+        let long: Vec<Value> = (0..20_000).flat_map(|i| [json!(i.to_string()), json!(i)]).collect();
+        assert!(steps(&json!({ "enum": long })) < MAX_STEPS / 2);
+        // An object nested in the keys it does not name is copied for each one it requires.
+        let required = (0..7).fold(json!({"type": "string"}), |rest, _| json!({"required": (0..10).map(|i| format!("r{i}")).collect::<Vec<_>>(), "additionalProperties": rest}));
+        assert_eq!(steps(&required), MAX_STEPS);
     }
 
     #[test]

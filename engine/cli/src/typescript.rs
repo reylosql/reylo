@@ -12,7 +12,7 @@ use regex::Regex;
 use reylo_engine_core::config;
 use reylo_engine_core::dialect::Dialect;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 /// The column the types are laid out within.
@@ -569,14 +569,10 @@ fn kind_type(kind: &str) -> String {
     dedupe(parts).join(" | ")
 }
 
-fn dedupe(parts: Vec<String>) -> Vec<String> {
-    let mut kept: Vec<String> = Vec::new();
-    for part in parts {
-        if !kept.contains(&part) {
-            kept.push(part);
-        }
-    }
-    kept
+fn dedupe(mut parts: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    parts.retain(|part| seen.insert(part.clone()));
+    parts
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1072,7 +1068,7 @@ fn literal_of(part: &str, primitive: &str) -> bool {
 /// `"infinity"` Postgres writes beside a date's text), and `never` adds nothing.
 fn union(parts: Vec<String>) -> String {
     // Each member once, where a part is a union itself: a member an earlier part has is left out.
-    let mut seen: Vec<&str> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     let mut kept: Vec<String> = Vec::new();
     for part in &parts {
         let fresh: Vec<&str> = members_of(part).into_iter().filter(|member| !seen.contains(member)).collect();

@@ -51,7 +51,9 @@ use std::collections::HashSet;
 use syntax::postgres::protobuf::{node::Node as N, CommonTableExpr, CteMaterialize, Node};
 
 /// `$1` is a `text[]` of function names: one row per function of each name, built-ins included,
-/// since which overloads are in scope decides whether a call's function is known.
+/// since which overloads are in scope decides whether a call's function is known. The last column is
+/// whether a `security definer` function finds names by another path than the caller's: it runs as its
+/// owner, whose own schema `"$user"` then names.
 pub const BODIES_QUERY: &str = "SELECT p.proname::pg_catalog.text, n.nspname::pg_catalog.text, pg_catalog.pg_function_is_visible(p.oid), \
     l.lanname OPERATOR(pg_catalog.=) 'sql'::pg_catalog.name, p.prokind::pg_catalog.text, p.prosrc, \
     CASE WHEN p.prosqlbody IS NOT NULL THEN pg_catalog.pg_get_function_sqlbody(p.oid) END, \
@@ -75,7 +77,10 @@ pub const BODIES_QUERY: &str = "SELECT p.proname::pg_catalog.text, n.nspname::pg
       JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) p.proargtypes[i] ORDER BY i), \
     ARRAY(SELECT t.typname::pg_catalog.text FROM pg_catalog.generate_series(0, p.pronargs::pg_catalog.int4 OPERATOR(pg_catalog.-) 1) AS i \
       JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) p.proargtypes[i] ORDER BY i), \
-    p.prosecdef \
+    p.prosecdef, \
+    p.prosecdef AND pg_catalog.pg_get_userbyid(p.proowner) OPERATOR(pg_catalog.<>) CURRENT_USER \
+      AND pg_catalog.strpos(pg_catalog.current_setting('search_path'::pg_catalog.text), '$user'::pg_catalog.text) OPERATOR(pg_catalog.>) 0 \
+      AND EXISTS (SELECT 1 FROM pg_catalog.pg_namespace u WHERE u.nspname OPERATOR(pg_catalog.=) ANY (ARRAY[CURRENT_USER, pg_catalog.pg_get_userbyid(p.proowner)])) \
     FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) p.pronamespace \
     JOIN pg_catalog.pg_language l ON l.oid OPERATOR(pg_catalog.=) p.prolang JOIN pg_catalog.pg_type r ON r.oid OPERATOR(pg_catalog.=) p.prorettype \
     WHERE p.proname::pg_catalog.text OPERATOR(pg_catalog.=) ANY ($1::pg_catalog.text[])";
@@ -112,7 +117,8 @@ struct Function {
     atomic: Option<String>,
     set: bool,
     strict: bool,
-    /// What it sets for its run (`SET search_path = …`), as `name=value`.
+    /// What it sets for its run (`SET search_path = …`), as `name=value`, and `search_path="$user"`
+    /// where that names its owner's schema and not the caller's ([`BODIES_QUERY`]).
     settings: Vec<String>,
     volatile: bool,
     security_definer: bool,
@@ -190,7 +196,7 @@ impl Function {
             atomic: text(6),
             set: flag(7),
             strict: flag(8),
-            settings: strings(9).unwrap_or_default(),
+            settings: strings(9).unwrap_or_default().into_iter().chain(flag(32).then(|| "search_path=\"$user\"".to_string())).collect(),
             volatile: text(28).as_deref() == Some("v"),
             security_definer: flag(31),
             one_value: outputs.len() == 1 && kind != "c",

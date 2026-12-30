@@ -300,6 +300,8 @@ pub const POSTGRES_STRICT_OPERATORS: &[&str] = &[
     "=", "<>", "<", ">", "<=", ">=", "+", "-", "*", "/", "%", "^", "->", "->>", "#>", "#>>", "~~", "~~*", "!~~", "!~~*", "~", "~*", "!~", "!~*",
     "&", "|", "#", "<<", ">>", "&&", "@>", "<@", "?", "?|", "?&", "#-",
 ];
+/// Those of them whose every built-in infix operator answers a boolean.
+const POSTGRES_COMPARISONS: &[&str] = &["=", "<>", "<", ">", "<=", ">=", "~~", "~~*", "!~~", "!~~*", "~", "~*", "!~", "!~*", "&&", "@>", "<@", "?", "?|", "?&"];
 /// Built-in functions that answer NULL for a NULL argument in every overload (`proisstrict`),
 /// which is all a strict predicate asks of them, whatever they answer for other input: `lower` of
 /// an empty range is NULL too, and that only removes more rows.
@@ -1071,6 +1073,9 @@ pub struct Immutable {
     pub listed: HashSet<String>,
     pub some_aggregate: HashSet<String>,
     pub mutable_operators: std::sync::Arc<HashSet<String>>,
+    /// Whether a conversion Postgres runs on its own, of an operand or to the common type of a CASE's
+    /// or a COALESCE's values, may be a function of a user's that is not immutable.
+    pub mutable_conversions: bool,
     /// Field selections that may call a volatile function or a user's or extension's function.
     /// The same catalog covers probes of views whose calls the statement itself never names.
     pub field_calls: Option<std::sync::Arc<HashSet<String>>>,
@@ -1121,7 +1126,7 @@ impl Immutable {
                 _ => true,
             }
         }
-        serde_json::to_value(node).is_ok_and(|tree| walk(&tree, self, false, group, level))
+        !self.mutable_conversions && serde_json::to_value(node).is_ok_and(|tree| walk(&tree, self, false, group, level))
     }
 }
 
@@ -1824,6 +1829,13 @@ impl GroupingKeys {
                 keys.columns.extend(read);
             }
         }
+        // A function in FROM that gives one value a row goes by its item's name as it does by its
+        // column's (`unnest(…) AS u (x)`), so a key that reads either is the other's too.
+        for [item, column] in s.from_clause.iter().flat_map(names_of_one_value) {
+            if keys.columns.contains(&item) || keys.columns.contains(&column) {
+                keys.columns.extend([item, column]);
+            }
+        }
         keys
     }
 
@@ -1881,6 +1893,32 @@ impl GroupingKeys {
             serde_json::Value::Array(items) => items.iter().any(|v| self.holds(v, trust, false)),
             _ => false,
         }
+    }
+}
+
+/// The item's name and the column's of each function of a FROM item, through its joins, that shows one
+/// column under a name of its own: its alias's (`unnest(…) AS u (x)`), or a built-in's
+/// (`jsonb_array_elements`'s `value`). Postgres reads the whole row of one that gives a scalar as that
+/// column (`makeWholeRowVar`).
+fn names_of_one_value(item: &Node) -> Vec<[String; 2]> {
+    match item.node.as_ref() {
+        Some(NodeEnum::JoinExpr(j)) => j.larg.iter().chain(&j.rarg).flat_map(|side| names_of_one_value(side)).collect(),
+        Some(NodeEnum::RangeFunction(f)) if !f.ordinality && f.functions.len() == 1 => {
+            let item = f.alias.as_ref().map(|a| a.aliasname.clone()).or_else(|| function_item_name(f));
+            let column = match f.alias.as_ref().map_or(&[][..], |a| &a.colnames) {
+                [] => match f.functions[0].node.as_ref() {
+                    Some(NodeEnum::List(call)) => match call.items.first().and_then(from_function) {
+                        Some((_, [(own, _)])) => own.map(str::to_string),
+                        _ => None,
+                    },
+                    _ => None,
+                },
+                [column] => last_string(std::slice::from_ref(column)),
+                _ => None,
+            };
+            item.zip(column).map(|(item, column)| [item, column]).into_iter().collect()
+        }
+        _ => Vec::new(),
     }
 }
 
@@ -3535,7 +3573,7 @@ impl Reader<'_> {
                 }
                 read
             }
-            Some(NodeEnum::BoolExpr(b)) if !b.args.is_empty() => Expr::Every(b.args.iter().map(|a| self.read(a)).collect(), bool_ty),
+            Some(NodeEnum::BoolExpr(b)) if !b.args.is_empty() => Expr::Every(b.args.iter().map(|a| self.truth(a)).collect(), bool_ty),
             Some(NodeEnum::NullTest(_)) | Some(NodeEnum::BooleanTest(_)) => Expr::NonNull(Some(oid::BOOL)),
             // `x IS JSON` is NULL for a NULL `x` alone: any other value is JSON or is not.
             Some(NodeEnum::JsonIsPredicate(p)) if self.dialect == Dialect::Postgres => match p.expr.as_deref() {
@@ -4522,7 +4560,7 @@ impl Empty {
                 Some(protobuf::a_const::Val::Sval(s)) if s.sval == "{}" => Some(Empty::Object),
                 _ => None,
             },
-            Some(NodeEnum::TypeCast(t)) if t.type_name.as_ref().and_then(|n| last_string(&n.names)).is_some_and(|n| n == "json" || n == "jsonb") => t.arg.as_deref().and_then(Empty::of),
+            Some(NodeEnum::TypeCast(t)) if t.type_name.as_ref().and_then(scalar_name).is_some_and(|n| n == "json" || n == "jsonb") => t.arg.as_deref().and_then(Empty::of),
             _ => None,
         }
     }
@@ -4841,7 +4879,7 @@ fn json_table_columns(columns: &[Node], top: bool) -> Option<Vec<KnownColumn>> {
 }
 
 fn builtin_cast(t: &protobuf::TypeCast) -> Option<(&'static str, u32)> {
-    let name = t.type_name.as_ref().filter(|n| n.array_bounds.is_empty() && !n.setof && !n.pct_type).and_then(|n| builtin_name(&n.names))?;
+    let name = t.type_name.as_ref().and_then(scalar_name)?;
     POSTGRES_CASTS.iter().copied().find(|(n, _)| *n == name)
 }
 
@@ -5021,7 +5059,7 @@ pub fn uuid_versions(sql: &str, trust: &Trust) -> Option<Vec<Option<u8>>> {
                     // the describe types so (`$1` of a row type is that row's column).
                     let shift = |arg: &Node| match arg.node.as_ref() {
                         Some(NodeEnum::AConst(_)) => true,
-                        Some(NodeEnum::TypeCast(c)) => c.type_name.as_ref().and_then(|t| builtin_name(&t.names)).as_deref() == Some("interval"),
+                        Some(NodeEnum::TypeCast(c)) => c.type_name.as_ref().and_then(scalar_name).as_deref() == Some("interval"),
                         Some(NodeEnum::ParamRef(p)) => trust.param(p.number) == Operand::Param(Some(oid::INTERVAL)),
                         _ => false,
                     };
@@ -5461,6 +5499,16 @@ impl Reader<'_> {
         self.shadowed_call(Kind::Cast, to, &[arg], vec![operand], Claim::Every(None, Ty::Opaque))
     }
 
+    /// A value taken as a boolean, by a NOT, an AND or an OR: a value of another type is cast to one, by
+    /// a function of a user's, which may answer NULL for it (`coerce_to_boolean`).
+    fn truth(&mut self, node: &Node) -> Expr {
+        let read = self.read(node);
+        if self.dialect != Dialect::Postgres || self.trust.cast("bool") {
+            return read;
+        }
+        self.value_cast("bool", "bool", node, read)
+    }
+
     /// An `ARRAY[…]` cast to an array of `to`, each of its `items` as a cast of its own is. One that
     /// may be an array itself, which the server casts whole, proves nothing of its elements.
     fn cast_elements(&mut self, array: &protobuf::AArrayExpr, items: Vec<Expr>, to: &str) -> Expr {
@@ -5635,7 +5683,7 @@ pub(crate) fn is_null_constant(node: &Node) -> bool {
 /// Whether a node is a NULL of no type: one as written, or what a probe writes for a placeholder
 /// ([`crate::jsonshape::without_placeholders`]).
 pub(crate) fn is_untyped_null(node: &Node) -> bool {
-    is_null_constant(node) || matches!(node.node.as_ref(), Some(NodeEnum::TypeCast(t)) if t.arg.as_deref().is_some_and(is_null_constant) && t.type_name.as_ref().is_some_and(|ty| ty.array_bounds.is_empty() && builtin_name(&ty.names).as_deref() == Some("unknown")))
+    is_null_constant(node) || matches!(node.node.as_ref(), Some(NodeEnum::TypeCast(t)) if t.arg.as_deref().is_some_and(is_null_constant) && t.type_name.as_ref().and_then(scalar_name).as_deref() == Some("unknown"))
 }
 
 /// Whether a statement compares a value with a bare NULL by `=` anywhere (`x = NULL`, `NULL = x`).
@@ -5798,9 +5846,15 @@ pub(crate) fn strict_all(node: &Node) -> Vec<Strict> {
 }
 
 /// A test that is NULL wherever its operands answer NULL: a strict comparison, or any expression
-/// [`nulls_with`] reads, taken as a boolean (`WHERE active`).
+/// [`nulls_with`] reads, taken as a boolean (`WHERE active`), which rests on the cast to one: a value of
+/// another type is converted by a function of a user's, which may answer true for a NULL.
 fn test_nulls_with(node: &Node) -> Vec<Strict> {
-    answering(node)
+    let compares = matches!(node.node.as_ref(), Some(NodeEnum::AExpr(e)) if e.lexpr.is_some() && builtin_name(&e.name).is_some_and(|op| POSTGRES_COMPARISONS.contains(&op.as_str())));
+    let found = answering(node);
+    if compares {
+        return found;
+    }
+    found.into_iter().map(|claim| claim.calling(Kind::Cast, "bool", vec![node.clone()])).collect()
 }
 
 /// The columns an expression answers NULL for: the column itself, and through a built-in strict
@@ -6099,6 +6153,13 @@ pub(crate) fn builtin_name(names: &[Node]) -> Option<String> {
         2 if last_string(&names[..1]).as_deref() == Some("pg_catalog") => Some(name),
         _ => None,
     }
+}
+
+/// The [`builtin_name`] of the type a cast converts one value to. A cast to an array writes its
+/// element's name and the bounds beside it (`x::text[]`), and one to a column's type that column's
+/// name (`x::t.c%TYPE`), so neither is of the type the name alone says.
+pub(crate) fn scalar_name(ty: &protobuf::TypeName) -> Option<String> {
+    (ty.array_bounds.is_empty() && !ty.setof && !ty.pct_type).then(|| builtin_name(&ty.names)).flatten()
 }
 
 /// A column of an UPDATE's or a DELETE's RETURNING list that its WHERE, or the ON of an inner join
@@ -6695,11 +6756,12 @@ fn string_literal(node: &Node) -> Option<String> {
             _ => None,
         },
         Some(NodeEnum::TypeCast(t)) => {
-            let target = t.type_name.as_ref().filter(|n| n.array_bounds.is_empty()).and_then(|n| builtin_name(&n.names))?;
+            let name = t.type_name.as_ref()?;
+            let target = scalar_name(name)?;
             if target != "text" && target != "varchar" {
                 return None;
             }
-            string_literal(t.arg.as_deref()?)
+            string_literal(t.arg.as_deref()?).filter(|key| !cuts(name, std::slice::from_ref(key)))
         }
         _ => None,
     }
@@ -6715,14 +6777,25 @@ fn text_array(node: &Node) -> Option<Vec<String>> {
         },
         Some(NodeEnum::AArrayExpr(a)) => a.elements.iter().map(string_literal).collect(),
         Some(NodeEnum::TypeCast(t)) => {
-            let target = t.type_name.as_ref().filter(|n| n.array_bounds.len() == 1).and_then(|n| builtin_name(&n.names))?;
+            let name = t.type_name.as_ref().filter(|n| n.array_bounds.len() == 1)?;
+            let target = builtin_name(&name.names)?;
             if target != "text" && target != "varchar" {
                 return None;
             }
-            text_array(t.arg.as_deref()?)
+            text_array(t.arg.as_deref()?).filter(|keys| !cuts(name, keys))
         }
         _ => None,
     }
+}
+
+/// Whether a cast to a string type cuts one of `keys` to its length: `'ab'::varchar(1)` is `a`.
+fn cuts(ty: &protobuf::TypeName, keys: &[String]) -> bool {
+    let length = match ty.typmods.as_slice() {
+        [] => return false,
+        [Node { node: Some(NodeEnum::AConst(protobuf::AConst { val: Some(protobuf::a_const::Val::Ival(length)), .. })) }] => length.ival,
+        _ => return true,
+    };
+    keys.iter().any(|key| usize::try_from(length).is_ok_and(|length| key.chars().count() > length))
 }
 
 /// The elements of a one-dimensional array literal, as Postgres reads its input: `{a, "b c"}`,
@@ -8225,6 +8298,10 @@ mod tests {
         assert_eq!(nullable("SELECT 1 AS one, 'x' AS x FROM todos GROUP BY CUBE (1)"), [true, true]);
         assert_eq!(nullable("SELECT generate_series(1, n) + 1 AS g, count(n) AS c, GROUPING(generate_series(1, n)) AS k FROM todos GROUP BY ROLLUP (generate_series(1, n))"), [true, false, false]);
         assert_eq!(nullable("SELECT lower('A') AS l FROM todos GROUP BY GROUPING SETS ((lower('A')), ())"), [true]);
+        // A function's alias and its one column's name are one value, whichever the key is written by.
+        assert_eq!(nullable("SELECT coalesce(u, 0) AS n FROM unnest(ARRAY[1, 2]) AS u (x) GROUP BY ROLLUP (coalesce(x, 0))"), [true]);
+        assert_eq!(nullable("SELECT concat(tag, '') AS k, count(*) AS n FROM jsonb_array_elements_text('[]') AS tag GROUP BY ROLLUP (concat(value, ''))"), [true, false]);
+        assert_eq!(nullable("SELECT coalesce(x, 0) AS n FROM todos t JOIN unnest(ARRAY[1, 2]) AS u (x) ON true GROUP BY ROLLUP (coalesce(u, 0))"), [true]);
     }
 
     #[test]
@@ -8800,6 +8877,9 @@ mod tests {
         assert_eq!(found("SELECT doc -> 'o' ->> '0' FROM t"), is("z"));
         assert_eq!(found("SELECT doc #>> '{o,0}' FROM t"), is("z"));
         assert_eq!(found("SELECT doc #>> '{o,0}'::varchar(1)[] FROM t"), is("z"));
+        // A length that cuts a key reads another.
+        assert_eq!(found("SELECT doc -> 'o' ->> '0a'::varchar(1) FROM t"), None);
+        assert_eq!(found("SELECT doc #>> '{oa,0}'::varchar(1)[] FROM t"), None);
         assert_eq!(found("SELECT doc -> 'aaaa'::varchar(4) FROM t"), Some(vec![]));
         // `json` may give a key twice, which one call reads the last match of: a path is typed only
         // where its later keys are held for certain, and one key after another wherever.
