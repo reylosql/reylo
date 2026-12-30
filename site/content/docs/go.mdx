@@ -460,10 +460,12 @@ type Address struct {
 }
 ```
 
-Pass the same struct as a parameter:
+To pass the same struct, take it in a `::row(…)`:
 
 ```sql title="db/move_customer.sql"
-update customers set home = :home where id = :id
+update customers set home = input.home
+from :input::row(home address not null) as input
+where id = :id
 ```
 
 You don't need to register the type with pgx. Arrays of composites and arrays of enums work too.
