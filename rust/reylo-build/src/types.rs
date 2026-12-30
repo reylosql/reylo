@@ -452,6 +452,8 @@ pub struct Types {
     dialect: Dialect,
     options: Options,
     jiff: bool,
+    /// Whether a duration is jiff's too ([`Features::sqlx_durations`]).
+    jiff_durations: bool,
     /// The crates the project file asks for, for the error where one's feature is off.
     codecs: RustCodecs,
     /// Each domain the statement's types are named by, with its base type's name.
@@ -482,8 +484,8 @@ impl Types {
     }
 
     pub(crate) fn with_features(dialect: Dialect, features: Features, domains: BTreeMap<String, String>, span: Span, shared: bool) -> Types {
-        let Features { options, jiff, codecs } = features;
-        Types { dialect, options, jiff, codecs, domains, span, shared, items: Vec::new(), shared_enums: Vec::new(), enums: HashMap::new(), composites: HashMap::new(), codec_wrappers: HashMap::new(), named: Vec::new(), serialize: true, compares: true, vector_wire: false, halfvec_wire: false }
+        let Features { options, jiff, sqlx_durations, codecs } = features;
+        Types { dialect, options, jiff, jiff_durations: jiff && !sqlx_durations, codecs, domains, span, shared, items: Vec::new(), shared_enums: Vec::new(), enums: HashMap::new(), composites: HashMap::new(), codec_wrappers: HashMap::new(), named: Vec::new(), serialize: true, compares: true, vector_wire: false, halfvec_wire: false }
     }
 
     /// The items, each named: a name another item, `Row`, `Params`, `Query` or one of `taken` (the
@@ -782,7 +784,7 @@ impl Types {
             Kind::Instant(_) => self.date_type(label, quote!(DateTime<::reylo::sqlx::types::chrono::Utc>), quote!(OffsetDateTime), quote!(Timestamp), Leaf::Exact)?,
             // Its months, days and microseconds, as the server sends them.
             Kind::Duration(_) if self.jiff_is_off() => return Err(self.no_dates(label)),
-            Kind::Duration(_) if self.jiff => {
+            Kind::Duration(_) if self.jiff_durations => {
                 // Two spans can be one length, written in other units, so jiff compares none with `==`.
                 self.compares = false;
                 via_jiff(quote!(::reylo::__private::jiff::Span))
@@ -1026,7 +1028,7 @@ impl Types {
             Kind::Instant(_) => self.date_type(label, quote!(DateTime<::reylo::sqlx::types::chrono::Utc>), quote!(OffsetDateTime), quote!(Timestamp), Leaf::Plain)?,
             // A TIME is a signed duration up to 838 hours.
             Kind::Duration(_) if self.jiff_is_off() => return Err(self.no_dates(label)),
-            Kind::Duration(_) if self.jiff => via_jiff(quote!(::reylo::__private::jiff::SignedDuration)),
+            Kind::Duration(_) if self.jiff_durations => via_jiff(quote!(::reylo::__private::jiff::SignedDuration)),
             Kind::Duration(_) => {
                 self.serialize = false;
                 (quote!(::reylo::sqlx::mysql::types::MySqlTime), Leaf::Plain)
@@ -2687,6 +2689,12 @@ mod tests {
         assert_eq!(column_with(Dialect::Postgres, jiff, &interval.clone().named("interval")), Ok(("::reylo::__private::jiff::Span".into(), true)));
         assert_eq!(column_with(Dialect::Mysql, jiff, &interval.clone().named("time")), Ok(("::reylo::__private::jiff::SignedDuration".into(), true)));
         assert_eq!(column_with(Dialect::Postgres, Options::default(), &interval.clone().named("interval")), Ok(("::reylo::sqlx::postgres::types::PgInterval".into(), false)));
+        // Where another crate in the build turned jiff on, the durations of one that asks for no date library
+        // stay what they are when it is built alone.
+        let siblings = Features { sqlx_durations: true, ..jiff };
+        assert_eq!(column_with(Dialect::Postgres, siblings, &interval.clone().named("interval")), Ok(("::reylo::sqlx::postgres::types::PgInterval".into(), false)));
+        assert_eq!(column_with(Dialect::Mysql, siblings, &interval.clone().named("time")), Ok(("::reylo::sqlx::mysql::types::MySqlTime".into(), false)));
+        assert_eq!(column_with(Dialect::Postgres, siblings, &instant), column_with(Dialect::Postgres, jiff, &instant));
         // A library asked for whose feature is off is never swapped for sqlx's own type, or for text.
         let asked = |dates| Features { codecs: RustCodecs { dates: Some(dates), ..Default::default() }, ..Options::default().into() };
         let text = Type::string().named("DATE");

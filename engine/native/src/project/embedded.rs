@@ -34,14 +34,17 @@ impl super::Project {
     pub fn nameable(&self) -> Option<PathBuf> {
         let file = self.file.clone()?;
         let text = std::fs::read_to_string(&file).ok()?;
-        let read = |url: &String| {
-            let variable = url.trim().strip_prefix("${").and_then(|rest| rest.strip_suffix('}'));
-            variable.is_some_and(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
-                || super::url_parts(url.trim()).is_ok_and(|parts| matches!(parts.as_slice(), [super::Part::Command(_)]))
-        };
-        let safe = self.config.api.is_none() && !writes_url(&text) && super::config::written_urls(&text).ok()?.iter().all(read);
+        let read = |url: &String| variables(url) || super::url_parts(url.trim()).is_ok_and(|parts| matches!(parts.as_slice(), [super::Part::Command(_)]));
+        let safe = !writes_url(&text) && super::config::written_urls(&text).ok()?.iter().all(read);
         safe.then_some(file)
     }
+}
+
+/// Whether `url` is one variable and nothing else, its fallback another or none
+/// (`${BUILD_DATABASE_URL:-${DATABASE_URL}}`).
+fn variables(url: &str) -> bool {
+    let url = url.trim();
+    matches!(super::substitute::vars(url).as_slice(), [var] if var.written == url && var.fallback.is_none_or(|fallback| fallback.is_empty() || variables(fallback)))
 }
 
 /// Whether `text` holds a database's URL anywhere, or another that carries a login.

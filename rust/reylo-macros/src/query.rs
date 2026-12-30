@@ -22,7 +22,8 @@ pub(crate) fn inline(input: TokenStream) -> TokenStream {
         let args = input.parse_terminated(syn::Expr::parse, syn::Token![,])?;
         let project = project(sql.span())?;
         let (dialect, analysis) = analyze(&project, &sql)?;
-        features(project.config.rust.codecs, sql.span()).expression(dialect, &analysis, sql.span(), &args, query_inputs(Some(&project)))
+        let duration = reylo_build::holds_duration(&analysis);
+        features(project.config.rust.codecs, duration, sql.span()).expression(dialect, &analysis, sql.span(), &args, query_inputs(Some(&project), duration))
     };
     parse.parse(input).unwrap_or_else(|e| {
         let error = e.to_compile_error();
@@ -51,12 +52,12 @@ fn expand(sql: &LitStr, module: ItemMod) -> TokenStream2 {
     // Where the statement cannot be typed, its error stands at the statement, and empty stand-ins
     // for the two structs keep the crate's own items in the module from adding errors of their own.
     let project = project(sql.span());
-    let body = project.clone().and_then(|project| items(&project, sql, &overrides)).unwrap_or_else(|e| {
+    let (body, duration) = project.clone().and_then(|project| items(&project, sql, &overrides)).unwrap_or_else(|e| {
         let error = e.to_compile_error();
         let stand_ins = reylo_build::stand_ins(&overrides);
-        quote!(#error #stand_ins)
+        (quote!(#error #stand_ins), false)
     });
-    let inputs = query_inputs(project.as_ref().ok());
+    let inputs = query_inputs(project.as_ref().ok(), duration);
     quote! {
         #(#attrs)*
         #vis mod #ident {
@@ -76,11 +77,11 @@ fn project(span: proc_macro2::Span) -> syn::Result<Arc<Found>> {
 }
 
 /// What an expansion depends on, for Cargo: both forms of query and a reflected enum alike.
-fn query_inputs(project: Option<&Arc<Found>>) -> TokenStream2 {
+fn query_inputs(project: Option<&Arc<Found>>, duration: bool) -> TokenStream2 {
     let tracked = project.map(|project| tracked(project)).unwrap_or_default();
     let key = analysis_key();
     let settings = project.and_then(|project| project.settings.clone());
-    let watched = crate::watched(own().map(|own| own.manifests).unwrap_or_default().into_iter().chain(settings));
+    let watched = crate::watched(own(duration).map(|own| own.manifests).unwrap_or_default().into_iter().chain(settings));
     quote! {
         #(const _: &str = ::core::include_str!(#tracked);)*
         #watched
@@ -186,10 +187,12 @@ fn item_name(item: &Item) -> Option<String> {
     Some(ident.unraw().to_string())
 }
 
-fn items(project: &Arc<Found>, sql: &LitStr, overrides: &Overrides) -> syn::Result<TokenStream2> {
+/// The module's items, and whether its statement holds a duration.
+fn items(project: &Arc<Found>, sql: &LitStr, overrides: &Overrides) -> syn::Result<(TokenStream2, bool)> {
     let span = sql.span();
     let (dialect, analysis) = analyze(project, sql)?;
-    Ok(features(project.config.rust.codecs, span).module(dialect, &analysis, span, overrides, false)?.tokens)
+    let duration = reylo_build::holds_duration(&analysis);
+    Ok((features(project.config.rust.codecs, duration, span).module(dialect, &analysis, span, overrides, false)?.tokens, duration))
 }
 
 /// The analysis of the statement `sql`: the engine's diagnostics as errors at the literal, each placed
@@ -236,18 +239,19 @@ fn enabled() -> Enabled {
 }
 
 /// What this crate's own manifest turns on, where the build has two crates on for one kind of value.
-fn own() -> Option<Own> {
+fn own(duration: bool) -> Option<Own> {
     let krate = std::env::var_os("CARGO_MANIFEST_DIR")?;
-    enabled().ambiguous().then(|| reylo_build::packages::own(std::path::Path::new(&krate)))
+    enabled().needs_own(duration).then(|| reylo_build::packages::own(std::path::Path::new(&krate)))
 }
 
 /// The crates the expansion at `span` uses: those the project's `rust.codecs` names, else this crate's
-/// own, where the build has two for one kind of value.
-fn features(codecs: RustCodecs, span: proc_macro2::Span) -> Features {
+/// own, where the build has two for one kind of value, or jiff for a `duration`.
+fn features(codecs: RustCodecs, duration: bool, span: proc_macro2::Span) -> Features {
     let on = enabled();
-    let Some(own) = own() else { return on.features(on, codecs) };
+    let Some(own) = own(duration) else { return on.features(on, codecs) };
     let krate = std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default();
-    on.features(own.features(std::path::Path::new(&krate), span.unwrap().local_file().as_deref(), on), codecs)
+    let features = on.features(own.features(std::path::Path::new(&krate), span.unwrap().local_file().as_deref(), on), codecs);
+    Features { sqlx_durations: codecs.dates.is_none() && !own.dates(), ..features }
 }
 
 pub(crate) fn reflect(attr: TokenStream, item: TokenStream) -> TokenStream {
@@ -268,7 +272,7 @@ pub(crate) fn reflect(attr: TokenStream, item: TokenStream) -> TokenStream {
     let project = project(name.span());
     match project.clone().and_then(|project| expand_enum(&project, &name, item.clone())) {
         Ok(tokens) => {
-            let inputs = query_inputs(project.as_ref().ok());
+            let inputs = query_inputs(project.as_ref().ok(), false);
             quote!(#tokens #inputs).into()
         }
         Err(e) => {

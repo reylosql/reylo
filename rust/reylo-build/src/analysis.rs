@@ -1496,7 +1496,9 @@ mod tests {
             ("migrate:\n  schema: $(cat schema.sql)\n", true),
             ("direct_url: ${DATABASE_URL}\nshadow_url: postgres://u:p@h/db\n", false),
             ("url: postgres://u:p@h/db\n", false),
-            ("api: { key: secret }\n", false),
+            ("direct_url: ${BUILD_DATABASE_URL:-${DATABASE_URL}}\n", true),
+            ("direct_url: ${BUILD_DATABASE_URL:-${DATABASE_URL:-file:./dev.db}}\n", false),
+            ("direct_url: ${USER}${PASSWORD}\n", false),
             // One that can't be read is an error of its own, and named to nothing.
             ("direct_url postgres://u:p@h/db\n", false),
         ] {

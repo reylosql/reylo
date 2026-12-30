@@ -223,6 +223,12 @@ pub struct Own {
 }
 
 impl Own {
+    /// Whether the package may turn on a date library itself, for any of its code. One whose manifest cargo
+    /// can't read may.
+    pub fn dates(&self) -> bool {
+        self.manifests.is_empty() || [self.normal, self.development].iter().any(|asked| asked.known.or(asked.possible).dates())
+    }
+
     /// The crates the manifest turns on for the code in `file`, in a build that has `on`. A family is left
     /// out where the manifest alone doesn't settle its crate ([`Asked::settled`]).
     pub fn features(&self, package: &Path, file: Option<&Path>, on: Enabled) -> Enabled {
@@ -329,6 +335,24 @@ mod tests {
         assert!(Enabled::named(ALL).features(Own::default().features(Path::new("/app"), None, Enabled::named(ALL)), RustCodecs::default()).jiff);
         // One crate of each family is nothing to settle, so no manifest is read.
         assert!(Enabled::named(ALL).ambiguous() && !Enabled::named(&["jiff", "bigdecimal", "ipnet", "uuid"]).ambiguous());
+    }
+
+    #[test]
+    fn a_crate_that_asks_for_no_date_library_is_told_from_one_that_may() {
+        let dates = |own: serde_json::Value| {
+            let (normal, development) = asked_features(&own);
+            Own { normal, development, manifests: vec!["Cargo.toml".into()] }.dates()
+        };
+        let none = serde_json::json!({});
+        assert!(!dates(package(&["postgres", "rust_decimal"], none.clone())));
+        assert!(dates(package(&["jiff"], none.clone())) && dates(package(&["time"], none)));
+        assert!(dates(package(&["postgres"], serde_json::json!({ "modern": ["reylo/jiff"] }))));
+        assert!(Own::default().dates());
+        let jiff = Enabled::named(&["jiff", "uuid"]);
+        assert!(jiff.needs_own(true) && !jiff.needs_own(false) && !Enabled::named(&["chrono"]).needs_own(true));
+        // In a parameter's array, and in none of a statement's.
+        assert!(crate::holds_duration(&serde_json::json!({ "params": [{ "type": { "kind": "array", "element": { "type": { "kind": "duration" } } } }] })));
+        assert!(!crate::holds_duration(&serde_json::json!({ "columns": [{ "name": "duration", "type": { "kind": "integer" } }] })));
     }
 
     #[test]
