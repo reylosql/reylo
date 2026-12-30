@@ -52,6 +52,60 @@ impl sql.ToVal for Tier {
     fn to_val(v: Self) -> sql.Val fails { sql.Error } { sql.text(v.label()) }
 }
 
+@derive(Copy, std.Json, Eq, Show)
+pub enum AddEventClickButton {
+    @std.Json(rename: "left") Left,
+    @std.Json(rename: "right") Right,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AddEventClick {
+    pub x: i64,
+    pub at: Option<f64>,
+    @std.Json(omit_empty: true) pub button: Option<AddEventClickButton>,
+}
+
+pub struct AddEventParams {
+    pub click: view AddEventClick,
+}
+
+/// `queries/add_event.sql`
+pub fn add_event(p: AddEventParams) -> i64 needs { sql.Db } fails { sql.Error, Unreadable } {
+    sql.frag("insert into events (payload) values (?)").prepare()?.exec([sql.text(reylo_sent_json<AddEventClick>(p.click, "queries/add_event.sql", "click")?)])?
+}
+
+@derive(Copy, std.Json, Eq, Show)
+pub enum AddEventsEventsItemPayloadButton {
+    @std.Json(rename: "left") Left,
+    @std.Json(rename: "right") Right,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AddEventsEventsItemPayload {
+    pub x: i64,
+    pub at: Option<f64>,
+    @std.Json(omit_empty: true) pub button: Option<AddEventsEventsItemPayloadButton>,
+}
+
+pub struct AddEventsEventsItem {
+    pub payload: AddEventsEventsItemPayload,
+}
+
+priv fn AddEventsEventsItem.json(v: AddEventsEventsItem) -> str fails { Unreadable } {
+    reylo_object([
+        ("payload", Option.Some(reylo_sent_json<AddEventsEventsItemPayload>(v.payload, "queries/add_events.sql", "payload")?)),
+    ])
+}
+
+pub struct AddEventsParams {
+    pub events: [AddEventsEventsItem],
+}
+
+/// `queries/add_events.sql`
+pub fn add_events(p: AddEventsParams) -> i64 needs { sql.Db } fails { sql.Error, Unreadable } {
+    sql.frag(r#"insert into events ("payload") SELECT nullif("reylo.e".value -> '$."payload"', 'null') FROM json_each(?) AS "reylo.e" WHERE true ORDER BY "reylo.e".key"#).prepare()?.exec([sql.text(reylo_list([e.json()? for e in p.events]))])?
+}
+
 pub struct AddFilesFilesItem {
     pub id: i64,
     pub raw: Vec<u8>,
@@ -210,6 +264,25 @@ impl ReyloRow for GetVisitRow {
 /// `queries/get_visit.sql`
 pub fn get_visit(p: GetVisitParams) -> Option<GetVisitRow> needs { sql.Db } fails { sql.Error, Unreadable } {
     reylo_at_most_one("queries/get_visit.sql", reylo_rows(.Query, "select at, day, seen, checked from visits where id = ?", [sql.int(p.id)])?)?
+}
+
+@derive(Eq, Show)
+pub struct ListEventsRow {
+    pub payload: str,
+}
+
+impl ReyloRow for ListEventsRow {
+    fn columns() -> Vec<str> { ["payload"] }
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
+        ListEventsRow {
+            payload: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
+        }
+    }
+}
+
+/// `queries/list_events.sql`
+pub fn list_events() -> Vec<ListEventsRow> needs { sql.Db } fails { sql.Error, Unreadable } {
+    reylo_read("queries/list_events.sql", reylo_rows(.Query, "select payload from events order by id", [])?)?
 }
 
 @derive(Eq, Show)
@@ -618,6 +691,14 @@ priv fn reylo_list(items: Vec<str>) -> str {
     }
     out.push("]")
     out
+}
+
+/// JSON has no NaN or infinity, and Blood's writer puts a null in their place.
+priv fn reylo_sent_json<T: std.Json + std.Eq>(v: T, query: str, column: str) -> str fails { Unreadable } {
+    let json = std.json.encode(v)
+    let back: Option<T> = try { std.json.decode<T>(json)? }
+    if back is .Some(same) && same == v { return json }
+    fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold NaN or an infinity, which JSON has no form for" }
 }
 
 /// JSON has no infinity, and SQLite reads one from a number past the largest. A NaN would be a null,

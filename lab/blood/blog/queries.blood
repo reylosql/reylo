@@ -82,6 +82,32 @@ impl sql.ToVal for UserRole {
     fn to_val(v: Self) -> sql.Val fails { sql.Error } { sql.text(v.label()) }
 }
 
+@derive(Copy, std.Json, Eq, Show)
+pub enum AddClickClickButton {
+    @std.Json(rename: "left") Left,
+    @std.Json(rename: "right") Right,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct AddClickClick {
+    pub x: i64,
+    pub at: Option<f64>,
+    @std.Json(omit_empty: true) pub button: Option<AddClickClickButton>,
+}
+
+pub struct AddClickParams {
+    pub id: i32,
+    pub click: view AddClickClick,
+}
+
+/// `queries/add_click.sql`
+pub fn add_click(p: AddClickParams) -> i64 needs { sql.Db } fails { sql.Error, Unreadable } {
+    sql.frag(r#"insert into notes (id, doc) values ($1, $2::jsonb)"#).prepare()?.exec([
+        sql.text("${p.id}"),
+        sql.text(reylo_sent_json<AddClickClick>(p.click, "queries/add_click.sql", "click")?),
+    ])?
+}
+
 pub struct AddNotesNotesItem {
     pub id: i32,
     pub doc: Option<std.json.Value>,
@@ -1078,4 +1104,12 @@ priv fn reylo_bytes(v: sql.Val) -> Vec<u8> fails { sql.Error } {
 priv fn reylo_document(json: str, query: str, column: str) -> str fails { Unreadable } {
     if json.trim() == "null" { fail Unreadable { query: query.clone(), column: column.clone(), why: "can't be JSON's null, which a row would store as NULL" } }
     json.clone()
+}
+
+/// JSON has no NaN or infinity, and Blood's writer puts a null in their place.
+priv fn reylo_sent_json<T: std.Json + std.Eq>(v: T, query: str, column: str) -> str fails { Unreadable } {
+    let json = std.json.encode(v)
+    let back: Option<T> = try { std.json.decode<T>(json)? }
+    if back is .Some(same) && same == v { return json }
+    fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold NaN or an infinity, which JSON has no form for" }
 }

@@ -106,7 +106,9 @@ test "a value sent is one the cast's JSON Schema takes" {
         let zero: f64 = 0.0
         assert shop.queries.add_event(click: .{ x: 1, at: .None, button: .None })? == 1
         assert shop.queries.add_events(events: [.{ payload: .{ x: 2, at: .Some(1.5), button: .Some(.Left) } }])? == 1
-        assert [e.payload for e in shop.queries.list_events()?] == ["{\"at\":null,\"x\":1}", "{\"at\":1.5,\"button\":\"left\",\"x\":2}"]
+        let events = shop.queries.list_events()?
+        assert events[0].payload == "{\"x\":1,\"at\":null}"
+        assert events[1].payload == "{\"x\":2,\"at\":1.5,\"button\":\"left\"}"
         let alone = try { let _ = shop.queries.add_event(click: .{ x: 1, at: .Some(zero / zero), button: .None })?; "sent" } catch { shop.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
         assert alone == "click can't hold NaN or an infinity, which JSON has no form for"
         let listed = try { let _ = shop.queries.add_events(events: [.{ payload: .{ x: 1, at: .Some(1.0 / zero), button: .None } }])?; "sent" } catch { shop.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
