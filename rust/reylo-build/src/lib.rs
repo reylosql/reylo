@@ -1125,7 +1125,7 @@ fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: b
                 impl<T: ::reylo::serde::Serialize> #ident for T {
                     type Bound = ::reylo::__private::JsonText;
                     fn bound(&self) -> Self::Bound {
-                        ::reylo::__private::own_rows(#name, &[#(#rules),*], self)
+                        ::reylo::__private::own_rows(#name, false, &[#(#rules),*], self)
                     }
                 }
             };
@@ -1136,7 +1136,7 @@ fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: b
                 impl<T: ::reylo::serde::Serialize> #ident for ::std::vec::Vec<T> {
                     type Bound = ::reylo::__private::JsonText;
                     fn bound(&self) -> Self::Bound {
-                        ::reylo::__private::own_rows(#name, &[#(#rules),*], self)
+                        ::reylo::__private::own_rows(#name, true, &[#(#rules),*], self)
                     }
                 }
             };
