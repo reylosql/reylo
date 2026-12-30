@@ -518,9 +518,11 @@ type UserWithPostsPost struct {
 }
 ```
 
-A column with a JSON Schema `CHECK` becomes a struct too:
+A column with a JSON Schema `CHECK` becomes a struct too. On Postgres, `pg_jsonschema` is one extension that can run the check:
 
 ```sql title="schema.sql"
+create extension if not exists pg_jsonschema;
+
 alter table customers add column settings jsonb not null
   check (jsonb_matches_schema('{
     "type": "object",
@@ -577,7 +579,7 @@ These stay `json.RawMessage`:
 
 - JSON with no schema
 - Unions of objects or arrays
-- Objects with a key that Go can't name
+- Objects that allow extra keys and have a key Go can't name, such as `last,first`
 
 ### Shared types
 
