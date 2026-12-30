@@ -646,6 +646,7 @@ test("pg: the question a row value's fields are asked by cannot carry an insert 
       await say("rollback");
       await sent;
       assert.deepEqual(await own.rows(), []);
+      assert.deepEqual(add.params, ["p"]);
       // The pool has asked nothing yet.
       await reyloPg(own.client).run(add, { p: { a: "A", b: "B" } });
       assert.deepEqual(await own.rows(), ["AA"]);

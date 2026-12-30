@@ -107,9 +107,9 @@ function live(types: Catalog["types"], t: EngineType, fail: (why: string) => nev
   return found[0]!;
 }
 
-/** A value with its arrays, bytes and plain objects copied, so that what the app makes of it after a call is not sent. */
+/** A value with its arrays, bytes and plain objects copied, so that what the app makes of it after a call is not sent. A Buffer stays one, which JSON writes in its own form. */
 const copied = (v: unknown): unknown =>
-  Array.isArray(v) ? v.map(copied) : v instanceof Uint8Array ? Uint8Array.from(v) : isRawJson(v) ? v : v !== null && typeof v === "object" && [Object.prototype, null].includes(Object.getPrototypeOf(v)) ? Object.fromEntries(Object.entries(v).map(([k, e]) => [k, copied(e)])) : v;
+  Array.isArray(v) ? v.map(copied) : v instanceof Uint8Array ? Uint8Array.prototype.slice.call(v) : isRawJson(v) ? v : v !== null && typeof v === "object" && [Object.prototype, null].includes(Object.getPrototypeOf(v)) ? Object.fromEntries(Object.entries(v).map(([k, e]) => [k, copied(e)])) : v;
 
 /**
  * The writer of a parameter that holds a row value: the one `make` gives of its type with the row
@@ -147,13 +147,14 @@ export const orderedWriter = (type: EngineType, make: (type: EngineType) => Writ
   };
 };
 
-/** What a statement with a row value among its parameters asks before it runs: how the database orders the fields its client has not said yet. `first` is what else it asks. */
-export const rowOrder = (first?: NonNullable<Statement["before"]>): NonNullable<Statement["before"]> => (ask, client, bound) => {
+/** What a statement with a row value among its parameters asks before it runs: how the database orders the fields its client has not said yet. `first` is what else it asks, and `params` the parameters of a query that binds one at two places. */
+export const rowOrder = (first?: NonNullable<Statement["before"]>, params: Statement["params"] = []): NonNullable<Statement["before"]> => (ask, client, bound) => {
   const asked = first?.(ask, client, bound), { late } = bound;
   if (!late) return asked;
   const catalog = catalogOf(clientOf(client)), { names, types } = catalog, missing = () => [...new Set(late.flatMap(([of]) => of))].filter((name) => !names.has(name));
   const again = () => {
     for (const [, write] of late) write(catalog);
+    params.forEach((p, i) => typeof p === "number" && (bound.values[i] = bound.values[p]));
   };
   // Another call has asked since: a wait here would let the app's own rollback go first (`moneyCheck`).
   if (!asked && !missing().length) {

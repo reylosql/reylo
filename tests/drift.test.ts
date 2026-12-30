@@ -306,9 +306,9 @@ test("postgres: a table whose columns are in another order than the build's is r
 test("postgres: a row value is written in the live type's order of fields, or refused where none or two are its own, on pg, pg-promise, postgres.js and PGlite", { skip: pgLive, timeout: 60_000 }, async () => {
   // Fields of one type each, so that Postgres takes them in either order; a table named by a keyword; and a type that holds others.
   const schema = (contacts: string, user: string, card: string) => `create table contacts (${contacts}); create table "user" (${user}); create type "Card" as (${card}); create type short as (a text, b text); create type twice as (a text, b text); create type gone as (a text, b text)`;
-  const own = await postgresDatabase("reylo_written_built", `${schema("given text, family text", "a text, b text", "main contacts, others contacts[], n int, tags text[]")}; create type unsure as (a text, b text); create type parcel as (note text, data jsonb, raw bytea); create type moved as (a text, b text); create table logs (entry moved)`);
+  const own = await postgresDatabase("reylo_written_built", `${schema("given text, family text", "a text, b text", "main contacts, others contacts[], n int, tags text[]")}; create type unsure as (a text, b text); create type parcel as (note text, data jsonb, raw bytea, more jsonb); create type moved as (a text, b text); create table logs (entry moved)`);
   const running = `${schema("family text, given text", "b text, a text", "n int, tags text[], others contacts[], main contacts")};
-    alter type gone rename attribute b to c; create type parcel as (raw bytea, data jsonb, note text); create type elsewhere as (b text, a text); create table logs (entry elsewhere); create schema api; create type api.gone as (b text, a text); create type api.twice as (b text, a text); create type unsure as (b text, a text); create type api.unsure as (a text, b text); create type api.short as (a text); create schema auth; create table auth.contacts (id int, family text, given text)`;
+    alter type gone rename attribute b to c; create type parcel as (raw bytea, data jsonb, more jsonb, note text); create type elsewhere as (b text, a text); create table logs (entry elsewhere); create schema api; create type api.gone as (b text, a text); create type api.twice as (b text, a text); create type unsure as (b text, a text); create type api.unsure as (a text, b text); create type api.short as (a text); create schema auth; create table auth.contacts (id int, family text, given text)`;
   const other = await postgresDatabase("reylo_written_running", running);
   const root = mkdtempSync(join(tmpdir(), "reylo-written-"));
   writeFileSync(join(root, "package.json"), "{}");
@@ -385,10 +385,10 @@ test("postgres: a row value is written in the live type's order of fields, or re
     const fresh = new pg.Pool({ connectionString: other.url, max: 2 });
     try {
       const given = { ...ada }, raw = Uint8Array.of(1, 2), data = (JSON as unknown as { rawJSON(text: string): unknown }).rawJSON("1.50");
-      const calls = [on(fresh).run(one, { c: given }), on(fresh).run(card, { card: { ...cards, main: given } }), on(fresh).run(parcel, { p: { note: "n", data, raw } })];
+      const calls = [on(fresh).run(one, { c: given }), on(fresh).run(card, { card: { ...cards, main: given } }), on(fresh).run(parcel, { p: { note: "n", data, raw, more: Buffer.from([4]) } })];
       given.given = "Grace";
       raw[0] = 9;
-      assert.deepEqual(await Promise.all(calls), [{ doc: ada }, { doc: cards }, { doc: { raw: "\\x0102", data: 1.5, note: "n" } }]);
+      assert.deepEqual(await Promise.all(calls), [{ doc: ada }, { doc: cards }, { doc: { raw: "\\x0102", data: 1.5, more: { type: "Buffer", data: [4] }, note: "n" } }]);
     } finally {
       await fresh.end();
     }
