@@ -163,6 +163,13 @@ func TestPgx(t *testing.T) {
 		}
 		d, err := pgdb.DatesInJSONQuery{}.Run(ctx, conn)
 		conn.Close(ctx)
+		if os.Getenv("REYLO_GO_OLDEST") != "" {
+			// pgx reads a year past 9999 from text only from v5.11 on, and before it the key is refused.
+			if err == nil || !strings.Contains(err.Error(), `key "far"`) {
+				t.Fatalf("a date in %s that this pgx reads none of: %v", zone, err)
+			}
+			break
+		}
 		if err != nil || d.Doc.D != time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC) || d.Doc.Ts != time.Date(2026, 12, 9, 6, 5, 12, 500000000, time.UTC) || !d.Doc.Tz.Equal(time.Date(2026, 12, 9, 6, 5, 12, 500000000, time.UTC)) ||
 			!d.Doc.Old.Equal(time.Date(1850, 6, 1, 0, 0, 0, 0, time.UTC)) || !d.Doc.Bc.Equal(time.Date(-43, 3, 15, 12, 0, 0, 0, time.UTC)) || !d.Doc.Far.Equal(time.Date(12026, 1, 1, 0, 0, 0, 0, time.UTC)) {
 			t.Fatalf("dates in %s: %+v %v", zone, d, err)
