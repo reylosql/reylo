@@ -3194,8 +3194,9 @@ mod tests {
             Field { optional: true, ..Field::new("status", Type::string().named("varchar"), false) },
         ])));
         let mut types = Types::new(Dialect::Mysql, on, BTreeMap::new(), Span::call_site(), false);
-        let err = types.param(&mysql_opt, false, "users").err().unwrap().to_string();
-        assert!(err.contains("status?") && err.contains("on MySQL") && err.contains("without ?"), "{err}");
+        types.param(&mysql_opt, false, "users").unwrap();
+        let all: String = types.finish(&BTreeSet::new()).unwrap().items.iter().map(|t| normal(t.clone())).collect();
+        assert!(all.contains("#[serde(rename=\"status\",skip_serializing_if=\"::core::option::Option::is_none\")]pubstatus:::core::option::Option<::std::string::String>"), "{all}");
 
         // Colliding field names and unnameable keys are refused.
         let collide = Type::structure(vec![Field::new("a-b", Type::string(), false), Field::new("a_b", Type::string(), false)]);
