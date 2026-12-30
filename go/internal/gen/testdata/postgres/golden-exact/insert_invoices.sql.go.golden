@@ -35,7 +35,7 @@ type InsertInvoicesInvoice struct {
 func (r InsertInvoicesInvoice) reyloMembers() []reyloMember {
 	return []reyloMember{
 		{name: "id", value: r.ID},
-		{name: "total", value: r.Total},
+		{name: "total", value: reyloArg(r.Total, reyloWithin(18, 2, reyloTextOf[string]("text")))},
 		{name: "discount", value: r.Discount, null: true},
 		{name: "due", value: reyloArg(r.Due, reyloTextOf[pgtype.Date]("date"))},
 		{name: "sent_at", value: reyloArg(r.SentAt, reyloTextOf[pgtype.Timestamp]("timestamp"))},

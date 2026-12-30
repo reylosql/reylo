@@ -2242,6 +2242,117 @@ func reyloDateTime(typ string, v any) reyloParam {
 	return reyloParam{typ, t}
 }
 `},
+	"reyloKeeps": {imports: []string{"fmt", "strconv", "strings"}, src: `// reyloKeeps is why a decimal type with up to whole digits before the point and scale after it doesn't keep a number.
+// Text that is none, as NaN is, is the database's to judge.
+func reyloKeeps(text string, whole, scale int) error {
+	number, exponent := strings.TrimSpace(text), 0
+	if at := strings.IndexAny(number, "eE"); at >= 0 {
+		var err error
+		if exponent, err = strconv.Atoi(number[at+1:]); err != nil {
+			return nil
+		}
+		number = number[:at]
+	}
+	before, after, _ := strings.Cut(strings.TrimLeft(number, "+-"), ".")
+	digits := before + after
+	if strings.Trim(digits, "0123456789") != "" {
+		return nil
+	}
+	significant := strings.TrimLeft(digits, "0")
+	point := len(before) + exponent - (len(digits) - len(significant))
+	if significant = strings.TrimRight(significant, "0"); significant == "" {
+		return nil
+	}
+	if after := len(significant) - point; after > scale {
+		return fmt.Errorf("it has %d digits after the point, and its type keeps %d", after, scale)
+	}
+	if point > whole {
+		return fmt.Errorf("it has %d digits before the point, and its type takes %d", point, whole)
+	}
+	return nil
+}
+`},
+	"reyloCutText": {imports: []string{"fmt", "math", "strconv", "strings"}, src: `// reyloCutText is a time's text with the digits of a second past the ones its type keeps cut off, which a database
+// would round, to a later day at the end of one.
+func reyloCutText(text string, digits int) string {
+	if rest, ok := strings.CutSuffix(text, " us"); ok {
+		// An interval, whose time is in microseconds.
+		at := strings.LastIndexByte(rest, ' ') + 1
+		if us, err := strconv.ParseInt(rest[at:], 10, 64); err == nil {
+			return fmt.Sprintf("%s%+d us", rest[:at], us-us%int64(math.Pow10(6-digits)))
+		}
+	}
+	point := strings.IndexByte(text, '.')
+	if point < 0 {
+		return text
+	}
+	end := point + 1
+	for end < len(text) && text[end] >= '0' && text[end] <= '9' {
+		end++
+	}
+	keep := min(point+1+digits, end)
+	if digits == 0 {
+		keep = point
+	}
+	return text[:keep] + text[end:]
+}
+`},
+	"reyloWithin": {needs: []string{"reyloKeeps"}, src: `// reyloWithin writes a decimal as write does, or is an error where the type of its member would round it.
+func reyloWithin[T any](whole, scale int, write func(T) (*string, error)) func(T) (*string, error) {
+	return func(v T) (*string, error) {
+		s, err := write(v)
+		if err == nil && s != nil {
+			err = reyloKeeps(*s, whole, scale)
+		}
+		return s, err
+	}
+}
+`},
+	"reyloCut": {needs: []string{"reyloCutText"}, src: `// reyloCut writes a time as write does, cut to the digits of a second that the type of its member keeps.
+func reyloCut[T any](digits int, write func(T) (*string, error)) func(T) (*string, error) {
+	return func(v T) (*string, error) {
+		s, err := write(v)
+		if err != nil || s == nil {
+			return s, err
+		}
+		cut := reyloCutText(*s, digits)
+		return &cut, nil
+	}
+}
+`},
+	"reyloValueWithin": {needs: []string{"reyloKeeps", "reyloUnwritten"}, src: `// reyloValueWithin is a decimal's text as it is sent, or an error where the type written for it would round it.
+func reyloValueWithin(whole, scale int, v any) any {
+	text, ok := v.(string)
+	if s, is := v.(*string); is && s != nil {
+		text, ok = *s, true
+	}
+	if ok {
+		if err := reyloKeeps(text, whole, scale); err != nil {
+			return reyloUnwritten{err}
+		}
+	}
+	return v
+}
+`},
+	"reyloValueCut": {imports: []string{"math", "time"}, needs: []string{"reyloCutText"}, src: `// reyloValueCut is a time as it is sent, cut to the digits of a second that the type written for it keeps.
+func reyloValueCut(digits int, v any) any {
+	switch t := v.(type) {
+	case string:
+		return reyloCutText(t, digits)
+	case *string:
+		if t != nil {
+			return reyloCutText(*t, digits)
+		}
+	case time.Time:
+		return t.Truncate(time.Duration(math.Pow10(9 - digits)))
+	case *time.Time:
+		if t != nil {
+			return t.Truncate(time.Duration(math.Pow10(9 - digits)))
+		}
+	}
+	return v
+}
+`},
 	"reyloKeptTime": {imports: []string{"math", "strings", "time"}, needs: []string{"reyloDeclared"}, src: `// reyloKeptTime declares a time as the type the statement gives it, which a result takes or arithmetic needs, with a
 // finer one cut to the digits of a second it has.
 func reyloKeptTime(typ string, digits int, v any) reyloParam {

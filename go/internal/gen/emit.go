@@ -481,7 +481,11 @@ func (m *mapper) reader(t *Type, goType string) string {
 
 // bind is the value a parameter is bound as, whose errors name it.
 func (m *mapper) bind(s Slot, goType, field string) string {
-	return m.named(s, goType, field, m.written(s, goType, field))
+	value := m.written(s, goType, field)
+	if s.Cast && m.pkg.dialect == "mysql" {
+		value = m.keptValue(s.Type, value)
+	}
+	return m.named(s, goType, field, value)
 }
 
 // named is a parameter's bound value arg, whose error names it: a value one of reylo.go's writers can't
@@ -745,17 +749,18 @@ func (m *mapper) member(s Slot, goType, field string, composite bool) string {
 	if m.pkg.target == pgx {
 		if compositeIn(s.Type) != nil {
 			value = m.objectOf(s.Type, goType) + "(" + field + ")"
-		} else if t := valueKind(s.Type); !plainJSON(t, strings.TrimPrefix(goType, "*")) {
-			m.pkg.uses["reyloArg"] = true
+		} else if t := valueKind(s.Type); !plainJSON(t, strings.TrimPrefix(goType, "*")) || m.limited(t) {
+			m.pkg.uses["reyloArg"], m.own = true, true
 			write := m.writeAs(t, goType)
 			if strings.HasPrefix(goType, "*") && isSlice(goType[1:]) {
 				m.pkg.uses["reyloOrNull"] = true
 				write = "reyloOrNull(" + m.writeAs(t, goType[1:]) + ")"
 			}
+			m.own = false
 			value = fmt.Sprintf("reyloArg(%s, %s)", field, write)
 		}
-	} else {
-		value = m.sqlMember(s.Type, goType, field)
+	} else if value = m.sqlMember(s.Type, goType, field); m.pkg.dialect == "mysql" {
+		value = m.keptValue(s.Type, value)
 	}
 	if !composite {
 		value = m.noNulls(s.Type, goType, given, value)

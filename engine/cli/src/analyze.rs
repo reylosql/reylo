@@ -60,7 +60,7 @@ enum Format {
     TypeScript,
     /// Its module for sqlx, as `reylo generate:rust-sqlx` writes it.
     Rust,
-    /// Its descriptor and what the descriptor leaves out ([`casts`], [`lists`] and [`bind_lengths`]), a line each, for a generator of
+    /// Its descriptor and what the descriptor leaves out ([`casts`], [`lists`], [`bind_lengths`] and [`cast_types`]), a line each, for a generator of
     /// Reylo's own that is no part of this program (`go/`, which runs the binary of its own version). The
     /// help doesn't list it, and it changes with them.
     Generator,
@@ -489,6 +489,11 @@ fn bind_lengths(analysis: &reylo_engine_core::api::Analysis) -> Map<String, Valu
     analysis.params.iter().filter_map(|param| Some((param.name.clone(), param.bind_length?.into()))).collect()
 }
 
+/// The type each parameter's cast writes where Reylo expands the cast (`Param::cast`), by its name.
+fn cast_types(analysis: &reylo_engine_core::api::Analysis) -> Map<String, Value> {
+    analysis.params.iter().filter_map(|param| Some((param.name.clone(), param.cast.clone()?.into()))).collect()
+}
+
 fn format_of(name: &str) -> Option<Format> {
     match name {
         "json" => Some(Format::Json),
@@ -543,7 +548,7 @@ async fn analyze_all(target: &Target, format: Format, settings: &Settings) -> i3
         }
         // The analysis, for the formats that read more than the descriptor; none where the engine
         // could not analyze the statement.
-        let (casts, lists, bind_lengths) = analysis.as_ref().filter(|_| format == Format::Generator).map(|analysis| (casts(analysis), lists(analysis), bind_lengths(analysis))).unwrap_or_default();
+        let (casts, lists, bind_lengths, cast_types) = analysis.as_ref().filter(|_| format == Format::Generator).map(|analysis| (casts(analysis), lists(analysis), bind_lengths(analysis), cast_types(analysis))).unwrap_or_default();
         let analyzed = analysis.filter(|_| matches!(format, Format::TypeScript | Format::Rust)).and_then(|analysis| serde_json::to_value(&analysis).ok());
         flagged |= !descriptor.diagnostics.is_empty();
         reported.problems(input.file.as_deref(), &input.sql, problems::errors(&input.sql, &descriptor.diagnostics));
@@ -578,7 +583,7 @@ async fn analyze_all(target: &Target, format: Format, settings: &Settings) -> i3
                 }
                 shown = true;
             }
-            Format::Generator => println!("{}", serde_json::json!({ "file": input.file, "descriptor": descriptor, "casts": casts, "lists": lists, "bind_lengths": bind_lengths })),
+            Format::Generator => println!("{}", serde_json::json!({ "file": input.file, "descriptor": descriptor, "casts": casts, "lists": lists, "bind_lengths": bind_lengths, "cast_types": cast_types })),
             Format::TypeScript => {
                 let printed = match &analyzed {
                     Some(analysis) => crate::typescript::printed(analysis, dialect, &project.config),

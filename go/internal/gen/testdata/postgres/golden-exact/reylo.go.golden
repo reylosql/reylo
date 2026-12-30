@@ -240,12 +240,33 @@ func (v Geo) reyloMembers() []reyloMember {
 	}
 }
 
+// Reading is the composite public.reading.
+type Reading struct {
+	Level *string    `json:"level"`
+	Taken *time.Time `json:"taken"`
+}
+
+func (v *Reading) reyloRead(at reyloAt, format int16, src []byte) error {
+	return reyloReadRecord("public.reading", at, format, src,
+		reyloField("level", &v.Level, reyloAs[*string]("numeric")),
+		reyloField("taken", &v.Taken, reyloAs[*time.Time]("timestamptz")),
+	)
+}
+
+func (v Reading) reyloMembers() []reyloMember {
+	return []reyloMember{
+		{name: "level", value: reyloArg(v.Level, reyloWithin(3, 1, reyloTextOf[*string]("text"))), null: true},
+		{name: "taken", value: reyloArg(v.Taken, reyloCut(0, reyloTextOf[*time.Time]("timestamptz"))), null: true},
+	}
+}
+
 // reyloComposites are the composite types this package uses, as the database it was generated on has
 // them: each one's name, its fields in order, and those that hold another.
 var reyloComposites = map[string]reyloComposite{
 	"public.address":   {"address", []string{"street", "zip", "moods", "at", "seen", "since", "balance", "photo", "meta", "notes", "ref", "stay", "ip", "visits", "mac", "checked"}, map[string]string{"at": "public.geo"}},
 	"public.customers": {"customers", []string{"id", "home", "other", "past", "moods", "wishes", "embedding", "half", "docs", "stays", "mac", "macs", "emails"}, map[string]string{"home": "public.address", "other": "public.address", "past": "public.address"}},
 	"public.geo":       {"geo", []string{"lat", "lng"}, nil},
+	"public.reading":   {"reading", []string{"level", "taken"}, nil},
 }
 
 // JSONDecimal is the digits of a numeric inside a JSON document: a number there, or the text "NaN",
@@ -336,6 +357,43 @@ func reyloClock(text string, offset bool, digits int) (string, error) {
 		m[3] = m[3][:digits+1]
 	}
 	return m[1] + m[2] + m[3] + m[4], nil
+}
+
+// reyloCut writes a time as write does, cut to the digits of a second that the type of its member keeps.
+func reyloCut[T any](digits int, write func(T) (*string, error)) func(T) (*string, error) {
+	return func(v T) (*string, error) {
+		s, err := write(v)
+		if err != nil || s == nil {
+			return s, err
+		}
+		cut := reyloCutText(*s, digits)
+		return &cut, nil
+	}
+}
+
+// reyloCutText is a time's text with the digits of a second past the ones its type keeps cut off, which a database
+// would round, to a later day at the end of one.
+func reyloCutText(text string, digits int) string {
+	if rest, ok := strings.CutSuffix(text, " us"); ok {
+		// An interval, whose time is in microseconds.
+		at := strings.LastIndexByte(rest, ' ') + 1
+		if us, err := strconv.ParseInt(rest[at:], 10, 64); err == nil {
+			return fmt.Sprintf("%s%+d us", rest[:at], us-us%int64(math.Pow10(6-digits)))
+		}
+	}
+	point := strings.IndexByte(text, '.')
+	if point < 0 {
+		return text
+	}
+	end := point + 1
+	for end < len(text) && text[end] >= '0' && text[end] <= '9' {
+		end++
+	}
+	keep := min(point+1+digits, end)
+	if digits == 0 {
+		keep = point
+	}
+	return text[:keep] + text[end:]
 }
 
 // reyloMember is a member of a row, or a field of a composite in one, its value as JSON writes it.
@@ -471,6 +529,36 @@ func (a reyloArray[T]) ScanIndexType() any { return new(T) }
 func reyloIsNil(v any) bool {
 	rv := reflect.ValueOf(v)
 	return !rv.IsValid() || (rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Slice || rv.Kind() == reflect.Map) && rv.IsNil()
+}
+
+// reyloKeeps is why a decimal type with up to whole digits before the point and scale after it doesn't keep a number.
+// Text that is none, as NaN is, is the database's to judge.
+func reyloKeeps(text string, whole, scale int) error {
+	number, exponent := strings.TrimSpace(text), 0
+	if at := strings.IndexAny(number, "eE"); at >= 0 {
+		var err error
+		if exponent, err = strconv.Atoi(number[at+1:]); err != nil {
+			return nil
+		}
+		number = number[:at]
+	}
+	before, after, _ := strings.Cut(strings.TrimLeft(number, "+-"), ".")
+	digits := before + after
+	if strings.Trim(digits, "0123456789") != "" {
+		return nil
+	}
+	significant := strings.TrimLeft(digits, "0")
+	point := len(before) + exponent - (len(digits) - len(significant))
+	if significant = strings.TrimRight(significant, "0"); significant == "" {
+		return nil
+	}
+	if after := len(significant) - point; after > scale {
+		return fmt.Errorf("it has %d digits after the point, and its type keeps %d", after, scale)
+	}
+	if point > whole {
+		return fmt.Errorf("it has %d digits before the point, and its type takes %d", point, whole)
+	}
+	return nil
 }
 
 // reyloMoney checks, before each statement that passes money, that Postgres reads it as it is written here. It
@@ -1175,6 +1263,17 @@ func reyloVectorText(v []float32) *string {
 	}
 	s := string(append(b, ']'))
 	return &s
+}
+
+// reyloWithin writes a decimal as write does, or is an error where the type of its member would round it.
+func reyloWithin[T any](whole, scale int, write func(T) (*string, error)) func(T) (*string, error) {
+	return func(v T) (*string, error) {
+		s, err := write(v)
+		if err == nil && s != nil {
+			err = reyloKeeps(*s, whole, scale)
+		}
+		return s, err
+	}
 }
 
 // reyloWriteClock writes a time of day's text.

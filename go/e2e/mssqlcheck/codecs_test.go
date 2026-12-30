@@ -2,6 +2,7 @@ package mssqlcheck
 
 import (
 	"database/sql"
+	"encoding/json"
 	"os"
 	"strings"
 	"testing"
@@ -125,6 +126,28 @@ func TestCodecs(t *testing.T) {
 		bad.ID, bad.Due = uuid.New(), due
 		if _, err := bad.Run(ctx, db); err == nil || !strings.Contains(err.Error(), "is no civil.Date") {
 			t.Errorf("%v: %v", due, err)
+		}
+	}
+}
+
+// TestCastLimits gives a cast values one unit past what its type keeps: a time is cut and never rounded up, on the
+// last instant of a day, and a number is refused.
+func TestCastLimits(t *testing.T) {
+	ctx, db := t.Context(), open(t)
+	last := time.Date(2026, 12, 31, 23, 59, 59, 999999999, time.UTC)
+	q := mssqldb.CastLimitsQuery{Total: "9999.990", At: last, Legacy: last, Opens: "23:59:59.9999999"}
+	r, err := q.Run(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(r)
+	if want := `{"total":"9999.99","at":"2026-12-31T23:59:59.999Z","legacy":"2026-12-31T23:59:59.997Z","opens":"23:59:59"}`; string(b) != want {
+		t.Errorf("read %s, not %s", b, want)
+	}
+	for total, want := range map[string]string{"1.235": "it has 3 digits after the point, and its type keeps 2", "-1e4": "it has 5 digits before the point, and its type takes 4"} {
+		q.Total = total
+		if _, err := q.Run(ctx, db); err == nil || !strings.Contains(err.Error(), "cast_limits.sql: parameter :total: "+want) {
+			t.Errorf("%s: %v", total, err)
 		}
 	}
 }

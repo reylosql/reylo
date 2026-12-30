@@ -141,6 +141,7 @@ type mapper struct {
 	file      *file
 	query     string              // the statement's Go name, which names its nested types
 	statement string              // what gives the text of a call's statement, where that isn't one constant (leavingOut)
+	own       bool                // whether what is written is a row's member, whose type is the value's own (limits.go)
 	lists     []list              // the types of the values its parameters, columns and fields allow
 	casts     map[string][]string // the schemas the parameter being written is held to, its members' by name
 }

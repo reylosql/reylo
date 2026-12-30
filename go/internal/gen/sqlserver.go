@@ -52,12 +52,18 @@ func (m *mapper) declare(s Slot, goType, field, bound string) (string, error) {
 	case strings.TrimPrefix(goType, "*") != "string":
 		text = "(*string)(" + text + ")"
 	}
+	// A result takes the type it has, or a cast gives it one.
+	digits := t.seconds()
+	if s.Length != nil {
+		digits = *s.Length
+	}
+	own := (s.Length != nil || s.Cast) && digits >= 0
 	kept := func() string {
 		typ := t.Label
 		if typ != "datetime" && typ != "smalldatetime" {
-			typ = fmt.Sprintf("%s(%d)", typ, *s.Length)
+			typ = fmt.Sprintf("%s(%d)", typ, digits)
 		}
-		return fmt.Sprintf("%s(%q, %d, %s)", use("reyloKeptTime"), typ, *s.Length, bound)
+		return fmt.Sprintf("%s(%q, %d, %s)", use("reyloKeptTime"), typ, digits, bound)
 	}
 	switch t.Label {
 	case "bit", "tinyint", "smallint", "int", "bigint", "real", "float", "uniqueidentifier":
@@ -66,17 +72,21 @@ func (m *mapper) declare(s Slot, goType, field, bound string) (string, error) {
 		if t.Label == "time" && strings.TrimPrefix(goType, "*") == "string" {
 			bound = m.named(s, goType, field, use("reyloClockArg")+"("+text+")")
 		}
-		if s.Length != nil {
+		if own {
 			return kept(), nil
 		}
 		return param(t.Label), nil
 	case "decimal", "numeric":
+		if s.Cast {
+			bound = m.named(s, goType, field, m.keptValue(t, text))
+			return param(fmt.Sprintf("%s(%d, %d)", t.Label, t.Precision, t.Scale)), nil
+		}
 		return fmt.Sprintf("%s(%q, %d, %d, %s)", use("reyloDecimal"), fmt.Sprintf("%s(%d, %d)", t.Label, t.Precision, t.Scale), t.Precision-t.Scale, t.Scale, text), nil
 	case "money", "smallmoney":
 		// It holds only part of the numbers with as many digits as its largest.
 		return fmt.Sprintf("%s(%q, %d, %d, %s)", use("reyloDecimal"), t.Label, t.Precision-t.Scale-1, t.Scale, text), nil
 	case "date", "datetime", "smalldatetime":
-		if s.Length != nil && t.Label != "date" {
+		if own && t.Label != "date" {
 			return kept(), nil
 		}
 		return fmt.Sprintf("%s(%q, %s)", use("reyloDateTime"), t.Label, bound), nil

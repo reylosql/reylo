@@ -289,8 +289,16 @@ func (m *mapper) writeAs(t *Type, typ string) string {
 }
 
 // wire builds a reader or a writer of t from reylo.go's: known, for a type pgx knows by a name, and
-// those of each kind it doesn't.
+// those of each kind it doesn't. A writer of a row's member holds a value to the member's own type.
 func (m *mapper) wire(t *Type, typ, at, known string, kinds map[string]string) string {
+	value := m.unlimited(t, typ, at, known, kinds)
+	if m.own && known == "reyloTextOf" {
+		return m.kept(t, value)
+	}
+	return value
+}
+
+func (m *mapper) unlimited(t *Type, typ, at, known string, kinds map[string]string) string {
 	use := func(kind string) string {
 		m.pkg.uses[kinds[kind]] = true
 		return kinds[kind]
