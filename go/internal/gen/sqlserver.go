@@ -54,7 +54,7 @@ func (m *mapper) declare(s Slot, goType, field, bound string) (string, error) {
 		return param(t.Label), nil
 	case "time":
 		if strings.TrimPrefix(goType, "*") == "string" {
-			bound = use("reyloClockArg") + "(" + text + ")"
+			bound = m.named(s, goType, field, use("reyloClockArg")+"("+text+")")
 		}
 		return param(t.Label), nil
 	case "decimal", "numeric":

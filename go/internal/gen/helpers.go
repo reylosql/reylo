@@ -310,7 +310,7 @@ func reyloParseCivilDateTime(src any) (civil.DateTime, error) {
 	return civil.DateTimeOf(t), err
 }
 `},
-	"reyloCivilArg": {imports: []string{civilPath, "database/sql/driver", "fmt", "time"}, src: `// reyloCivilArg binds a date or a time with no zone as its wall clock in UTC, as go-mssqldb takes it, or
+	"reyloCivilArg": {imports: []string{civilPath, "fmt", "time"}, needs: []string{"reyloUnwritten"}, src: `// reyloCivilArg binds a date or a time with no zone as its wall clock in UTC, as go-mssqldb takes it, or
 // nil for a nil pointer. One that no calendar holds, as the zero date, or that SQL Server doesn't, past
 // 9999, is an error: In and the driver would move it to another.
 func reyloCivilArg[T civil.Date | civil.Time | civil.DateTime](v *T) any {
@@ -327,15 +327,10 @@ func reyloCivilArg[T civil.Date | civil.Time | civil.DateTime](v *T) any {
 		at = v
 	}
 	if !at.IsValid() || at.Date.Year < 1 || at.Date.Year > 9999 {
-		return reyloRefused{fmt.Errorf("reylo: %v is no %T", *v, *v)}
+		return reyloUnwritten{fmt.Errorf("%v is no %T", *v, *v)}
 	}
 	return at.In(time.UTC)
 }
-
-// reyloRefused is a parameter the statement isn't run with.
-type reyloRefused struct{ err error }
-
-func (r reyloRefused) Value() (driver.Value, error) { return nil, r.err }
 `},
 	"reyloDecimalText": {imports: []string{"github.com/shopspring/decimal"}, src: `// reyloDecimalText is a decimal's exact text, or nil for a nil pointer.
 func reyloDecimalText(v *decimal.Decimal) *string {
@@ -500,6 +495,33 @@ func reyloJSONOrNull(v any) any {
 type reyloUnwritten struct{ err error }
 
 func (u reyloUnwritten) Value() (driver.Value, error) { return nil, u.err }
+
+// GoString is how pgx names the value beside its error.
+func (u reyloUnwritten) GoString() string { return "a value" }
+`},
+	"reyloNamed": {imports: []string{"fmt"}, needs: []string{"reyloUnwritten"}, src: `// reyloNamed is a parameter's value as it is sent, or an error that names the parameter.
+func reyloNamed(parameter string, v any) any {
+	if u, ok := v.(reyloUnwritten); ok {
+		return reyloUnwritten{fmt.Errorf("%s: %w", parameter, u.err)}
+	}
+	return v
+}
+`},
+	"reyloNotNull": {imports: []string{"fmt"}, needs: []string{"reyloNamed"}, src: `// reyloNotNull is reyloNamed for a parameter that takes no null, which a value that isn't valid is.
+func reyloNotNull(parameter string, valid bool, v any) any {
+	if _, ok := v.(reyloUnwritten); !ok && !valid {
+		return reyloUnwritten{fmt.Errorf("%s: null, which it takes none of", parameter)}
+	}
+	return reyloNamed(parameter, v)
+}
+`},
+	"reyloNoNulls": {imports: []string{"fmt"}, needs: []string{"reyloNamed"}, src: `// reyloNoNulls is reyloNamed for a list whose elements can't be null, given the index of its first null, or -1.
+func reyloNoNulls(parameter string, null int, v any) any {
+	if _, ok := v.(reyloUnwritten); !ok && null >= 0 {
+		return reyloUnwritten{fmt.Errorf("%s: element %d: null, which it takes none of", parameter, null+1)}
+	}
+	return reyloNamed(parameter, v)
+}
 `},
 	"reyloDocument": {imports: []string{"bytes", "encoding/json", "errors", "fmt"}, needs: []string{"reyloUnwritten", "reyloReplaced", "reyloIsNil"}, src: `// reyloMember is a member of a row, or a field of a composite in one, its value as JSON writes it.
 type reyloMember struct {
@@ -528,35 +550,6 @@ func reyloNewDocument() *reyloDocument {
 	d.enc = json.NewEncoder(d)
 	d.enc.SetEscapeHTML(false)
 	return d
-}
-
-func reyloRowsArg[T interface{ reyloMembers() []reyloMember }](parameter string, rows []T, nullable bool) any {
-	if nullable && rows == nil {
-		return nil
-	}
-	d := reyloNewDocument()
-	d.WriteByte('[')
-	for i, row := range rows {
-		if i > 0 {
-			d.WriteByte(',')
-		}
-		if err := d.object(row.reyloMembers()); err != nil {
-			return reyloUnwritten{fmt.Errorf("%s: row %d: %w", parameter, i+1, err)}
-		}
-	}
-	d.WriteByte(']')
-	return d.String()
-}
-
-func reyloRowArg[T interface{ reyloMembers() []reyloMember }](parameter string, row *T) any {
-	if row == nil {
-		return nil
-	}
-	d := reyloNewDocument()
-	if err := d.object((*row).reyloMembers()); err != nil {
-		return reyloUnwritten{fmt.Errorf("%s: %w", parameter, err)}
-	}
-	return d.String()
 }
 
 // object writes members as one object. A null where a member takes none is an error: the statement would pass
@@ -623,6 +616,37 @@ func (d *reyloDocument) value(v any) error {
 		return err
 	}
 	return reyloReplaced(d.Bytes()[start:], v)
+}
+`},
+	"reyloRowsArg": {imports: []string{"fmt"}, needs: []string{"reyloDocument"}, src: `// reyloRowsArg is a ::rows(…) parameter as its JSON, or nil for a null.
+func reyloRowsArg[T interface{ reyloMembers() []reyloMember }](rows []T, nullable bool) any {
+	if nullable && rows == nil {
+		return nil
+	}
+	d := reyloNewDocument()
+	d.WriteByte('[')
+	for i, row := range rows {
+		if i > 0 {
+			d.WriteByte(',')
+		}
+		if err := d.object(row.reyloMembers()); err != nil {
+			return reyloUnwritten{fmt.Errorf("row %d: %w", i+1, err)}
+		}
+	}
+	d.WriteByte(']')
+	return d.String()
+}
+`},
+	"reyloRowArg": {needs: []string{"reyloDocument"}, src: `// reyloRowArg is a ::row(…) parameter as its JSON, or nil for a null.
+func reyloRowArg[T interface{ reyloMembers() []reyloMember }](row *T) any {
+	if row == nil {
+		return nil
+	}
+	d := reyloNewDocument()
+	if err := d.object((*row).reyloMembers()); err != nil {
+		return reyloUnwritten{err}
+	}
+	return d.String()
 }
 `},
 	"reyloObjectOf": {needs: []string{"reyloDocument"}, src: `// reyloObjectOf is a composite as a row's JSON has it.
@@ -1045,7 +1069,7 @@ func reyloWriteList[T any](write func(T) (*string, error)) func([]T) (*string, e
 	}
 }
 `},
-	"reyloRows": {imports: []string{"context", "fmt", "maps", "reflect", "slices", "strings", "github.com/jackc/pgx/v5", pgtypePath}, needs: []string{"reyloReadList", "reyloTextOf", "reyloWriteRecord"}, src: rowsHelper},
+	"reyloRows": {imports: []string{"context", "fmt", "maps", "reflect", "slices", "strings", "github.com/jackc/pgx/v5", pgtypePath}, needs: []string{"reyloReadList", "reyloTextOf", "reyloWriteRecord", "reyloUnwritten"}, src: rowsHelper},
 	"reyloReadRecord": {imports: []string{"errors", "fmt", "slices", "strings", pgtypePath}, needs: []string{"reyloRows"}, src: `// reyloReader reads the field of a composite that has its name.
 type reyloReader struct {
 	name string
@@ -2141,6 +2165,9 @@ type reyloRow struct {
 
 // on is the value as db reads it.
 func (r reyloRow) on(db *reyloDatabase) (any, error) {
+	if u, ok := r.value.(reyloUnwritten); ok {
+		return nil, fmt.Errorf("%s: %w", r.parameter, u.err)
+	}
 	if db == nil {
 		return r.value, nil
 	}

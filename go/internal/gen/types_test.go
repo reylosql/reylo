@@ -548,7 +548,7 @@ func TestVectors(t *testing.T) {
 		target             target
 		dialect, read, arg string
 	}{
-		{pgx, "postgres", "reyloScanAs(&r.C, reyloReadVector)", "reyloArg(reyloOrEmpty(q.C), reyloWriteVector)"},
+		{pgx, "postgres", "reyloScanAs(&r.C, reyloReadVector)", `reyloNamed("q.sql: parameter :c", reyloArg(reyloOrEmpty(q.C), reyloWriteVector))`},
 		{sqlLib, "mysql", "reyloScanInto(&r.C, reyloParseMySQLVector)", "reyloVectorText(reyloOrEmpty(q.C))"},
 	} {
 		p := newPkg("db", c.target)

@@ -459,10 +459,58 @@ func (m *mapper) reader(t *Type, goType string) string {
 	return ""
 }
 
-// bind is the value a parameter is bound as: the field itself where the driver takes it, else the
-// field through one of reylo.go's writers. A nil slice for a parameter that takes no null, a
-// JSON one neither, binds as an empty one, and a JSON document as its text, on both targets.
+// bind is the value a parameter is bound as, whose errors name it.
 func (m *mapper) bind(s Slot, goType, field string) string {
+	arg := m.written(s, goType, field)
+	if m.pkg.target == pgx {
+		if labels := compositesIn(s); len(labels) > 0 {
+			// Told which composite types it holds, whose fields the database is asked for before it is sent.
+			return fmt.Sprintf("reyloRow{%q, %s, []string{%s}}", fmt.Sprintf("%s: parameter :%s", m.file.source, s.Name), arg, quoted(labels))
+		}
+	}
+	return m.named(s, goType, field, arg)
+}
+
+// named is a parameter's bound value arg, whose error names it: a value one of reylo.go's writers can't
+// write, or a null for a parameter that takes none. A pgtype value that isn't Valid is a null, as a zero
+// netip.Prefix or Addr is, and pgx would send either as one.
+func (m *mapper) named(s Slot, goType, field, arg string) string {
+	use := func(name string) string {
+		m.pkg.uses[name] = true
+		return name
+	}
+	where := strconv.Quote(fmt.Sprintf("%s: parameter :%s", m.file.source, s.Name))
+	valid := func(typ, v string) string {
+		switch {
+		case strings.HasPrefix(typ, "netip."):
+			return v + ".IsValid()"
+		case strings.HasPrefix(typ, "pgtype.") && !isSlice(typ):
+			return v + ".Valid"
+		}
+		return ""
+	}
+	if each, ok := strings.CutPrefix(goType, "[]"); ok && valid(each, "v") != "" {
+		m.file.imports["slices"] = true
+		return fmt.Sprintf("%s(%s, slices.IndexFunc(%s, func(v %s) bool { return !%s }), %s)", use("reyloNoNulls"), where, field, each, valid(each, "v"), arg)
+	}
+	if v := valid(goType, field); v != "" {
+		return fmt.Sprintf("%s(%s, %s, %s)", use("reyloNotNull"), where, v, arg)
+	}
+	if writer, _, ok := strings.Cut(arg, "("); ok && refuses(writer) {
+		return fmt.Sprintf("%s(%s, %s)", use("reyloNamed"), where, arg)
+	}
+	return arg
+}
+
+// refuses says whether a helper may give a value that can't be sent (reyloUnwritten).
+func refuses(name string) bool {
+	return name == "reyloUnwritten" || slices.ContainsFunc(helpers[name].needs, refuses)
+}
+
+// written is a parameter's value as the driver takes it: the field itself, or the field through one of
+// reylo.go's writers. A nil slice for a parameter that takes no null, a JSON one neither, binds as an
+// empty one, and a JSON document as its text, on both targets.
+func (m *mapper) written(s Slot, goType, field string) string {
 	t := valueKind(s.Type)
 	nullable := s.Nullable || s.Optional
 	use := func(name, arg string) string {
@@ -477,8 +525,7 @@ func (m *mapper) bind(s Slot, goType, field string) string {
 	}
 	if m.wired(t) {
 		m.pkg.uses["reyloArg"] = true
-		arg := fmt.Sprintf("reyloArg(%s, %s)", field, m.writeAs(t, goType))
-		return m.row(s, arg)
+		return fmt.Sprintf("reyloArg(%s, %s)", field, m.writeAs(t, goType))
 	}
 	switch {
 	case t.Kind == "json" && strings.TrimPrefix(goType, "*") != "json.RawMessage" && nullable:
@@ -491,16 +538,13 @@ func (m *mapper) bind(s Slot, goType, field string) string {
 		return use("reyloRawArg", field)
 	case structured(t):
 		// A row parameter's rows, which the statement reads from JSON.
-		m.pkg.uses["reyloDocument"] = true
-		where := fmt.Sprintf("%s: parameter :%s", m.file.source, s.Name)
-		doc := fmt.Sprintf("reyloRowsArg(%q, %s, %t)", where, field, nullable)
 		if t.Kind == "struct" {
 			if !strings.HasPrefix(goType, "*") {
 				field = "&" + field
 			}
-			doc = fmt.Sprintf("reyloRowArg(%q, %s)", where, field)
+			return use("reyloRowArg", field)
 		}
-		return m.row(s, doc)
+		return use("reyloRowsArg", fmt.Sprintf("%s, %t", field, nullable))
 	}
 	if c := m.pkg.codec(t); strings.HasPrefix(c, civilPath+".") {
 		if m.pkg.dialect != "sqlserver" && c == civilPath+".Date" {
@@ -673,16 +717,6 @@ func (m *mapper) sqlMember(t *Type, goType, field string) string {
 // t has one: MySQL takes a number for the label at its place, and drops one it doesn't know with a warning.
 func (m *mapper) checkLabels(goType string, t *Type) {
 	m.pkg.labels[m.pkg.canonical(strings.TrimLeft(goType, "*[]"))] = t.Values
-}
-
-// row is a parameter's bound value arg, told which composite types it holds, whose fields the database is
-// asked for before it is sent.
-func (m *mapper) row(s Slot, arg string) string {
-	labels := compositesIn(s)
-	if m.pkg.target != pgx || len(labels) == 0 {
-		return arg
-	}
-	return fmt.Sprintf("reyloRow{%q, %s, []string{%s}}", fmt.Sprintf("%s: parameter :%s", m.file.source, s.Name), arg, quoted(labels))
 }
 
 // quoted is names as Go strings, joined by commas.

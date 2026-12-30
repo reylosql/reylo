@@ -376,35 +376,6 @@ func reyloNewDocument() *reyloDocument {
 	return d
 }
 
-func reyloRowsArg[T interface{ reyloMembers() []reyloMember }](parameter string, rows []T, nullable bool) any {
-	if nullable && rows == nil {
-		return nil
-	}
-	d := reyloNewDocument()
-	d.WriteByte('[')
-	for i, row := range rows {
-		if i > 0 {
-			d.WriteByte(',')
-		}
-		if err := d.object(row.reyloMembers()); err != nil {
-			return reyloUnwritten{fmt.Errorf("%s: row %d: %w", parameter, i+1, err)}
-		}
-	}
-	d.WriteByte(']')
-	return d.String()
-}
-
-func reyloRowArg[T interface{ reyloMembers() []reyloMember }](parameter string, row *T) any {
-	if row == nil {
-		return nil
-	}
-	d := reyloNewDocument()
-	if err := d.object((*row).reyloMembers()); err != nil {
-		return reyloUnwritten{fmt.Errorf("%s: %w", parameter, err)}
-	}
-	return d.String()
-}
-
 // object writes members as one object. A null where a member takes none is an error: the statement would pass
 // over the whole row.
 func (d *reyloDocument) object(members []reyloMember) error {
@@ -533,6 +504,30 @@ func (m reyloMoney) RewriteQuery(ctx context.Context, conn *pgx.Conn, sql string
 		return sql, args, nil
 	}
 	return m.next.RewriteQuery(ctx, conn, sql, args)
+}
+
+// reyloNamed is a parameter's value as it is sent, or an error that names the parameter.
+func reyloNamed(parameter string, v any) any {
+	if u, ok := v.(reyloUnwritten); ok {
+		return reyloUnwritten{fmt.Errorf("%s: %w", parameter, u.err)}
+	}
+	return v
+}
+
+// reyloNoNulls is reyloNamed for a list whose elements can't be null, given the index of its first null, or -1.
+func reyloNoNulls(parameter string, null int, v any) any {
+	if _, ok := v.(reyloUnwritten); !ok && null >= 0 {
+		return reyloUnwritten{fmt.Errorf("%s: element %d: null, which it takes none of", parameter, null+1)}
+	}
+	return reyloNamed(parameter, v)
+}
+
+// reyloNotNull is reyloNamed for a parameter that takes no null, which a value that isn't valid is.
+func reyloNotNull(parameter string, valid bool, v any) any {
+	if _, ok := v.(reyloUnwritten); !ok && !valid {
+		return reyloUnwritten{fmt.Errorf("%s: null, which it takes none of", parameter)}
+	}
+	return reyloNamed(parameter, v)
 }
 
 // reyloObjectOf is a composite as a row's JSON has it.
@@ -1098,6 +1093,9 @@ type reyloRow struct {
 
 // on is the value as db reads it.
 func (r reyloRow) on(db *reyloDatabase) (any, error) {
+	if u, ok := r.value.(reyloUnwritten); ok {
+		return nil, fmt.Errorf("%s: %w", r.parameter, u.err)
+	}
 	if db == nil {
 		return r.value, nil
 	}
@@ -1202,6 +1200,25 @@ func (at reyloAt) field(name string) reyloAt {
 	return at
 }
 
+// reyloRowsArg is a ::rows(…) parameter as its JSON, or nil for a null.
+func reyloRowsArg[T interface{ reyloMembers() []reyloMember }](rows []T, nullable bool) any {
+	if nullable && rows == nil {
+		return nil
+	}
+	d := reyloNewDocument()
+	d.WriteByte('[')
+	for i, row := range rows {
+		if i > 0 {
+			d.WriteByte(',')
+		}
+		if err := d.object(row.reyloMembers()); err != nil {
+			return reyloUnwritten{fmt.Errorf("row %d: %w", i+1, err)}
+		}
+	}
+	d.WriteByte(']')
+	return d.String()
+}
+
 // reyloScanAs fills a field of a type pgx knows only once the program registers it, which arrives as text
 // until then and in its binary form after.
 func reyloScanAs[T any](dst *T, read func(format int16, src []byte, dst *T) error) sql.Scanner {
@@ -1288,6 +1305,9 @@ func reyloTextOf[T any](name string) func(T) (*string, error) {
 type reyloUnwritten struct{ err error }
 
 func (u reyloUnwritten) Value() (driver.Value, error) { return nil, u.err }
+
+// GoString is how pgx names the value beside its error.
+func (u reyloUnwritten) GoString() string { return "a value" }
 
 // reyloVectorText writes a vector as the text of its numbers, [1,2.5], or a null for nil.
 func reyloVectorText(v []float32) *string {

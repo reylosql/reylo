@@ -223,6 +223,11 @@ func TestMySQLParseTime(t *testing.T) {
 	mysqlRun(t, dsn.MySQL(os.Getenv("MYSQL_URL"), "parseTime=true"))
 }
 
+// Writing the parameters into the statement's text, as a program behind a proxy that prepares nothing does.
+func TestMySQLInterpolated(t *testing.T) {
+	mysqlRun(t, dsn.MySQL(os.Getenv("MYSQL_URL"), "interpolateParams=true"))
+}
+
 // TestJSONInt reads each form a JSON document writes an integer in, and refuses a number that is none.
 func TestJSONInt(t *testing.T) {
 	for text, want := range map[string]int64{"0": 0, "-0": 0, "12": 12, "1.0": 1, "-30.000": -30, "1.5e1": 15, "1E+3": 1000, "120e-1": 12, "0.0": 0, "9223372036854775807.0": math.MaxInt64, "-9223372036854775808": math.MinInt64} {
