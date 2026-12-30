@@ -1,0 +1,921 @@
+postgres default date "-infinity": read: v can't hold -infinity
+postgres default date "0044-03-15 BC": read: v can't hold 0044-03-15 BC
+postgres default date "4713-01-01 BC": read: v can't hold 4713-01-01 BC
+postgres default date "infinity": read: v can't hold infinity
+postgres default json "\"\\ud800\"": document: doc can't hold {"v" : "\ud800", "w" : null}
+postgres default json "\"\\ud800\"": read: v can't hold "\ud800"
+postgres default json "null": null_row: v can't be JSON's null, which a row would store as NULL
+postgres default json "null": rows: v can't be JSON's null, which a row would store as NULL
+postgres default jsonb "null": null_row: v can't be JSON's null, which a row would store as NULL
+postgres default jsonb "null": rows: v can't be JSON's null, which a row would store as NULL
+postgres default numeric "-Infinity": document: doc can't hold {"v" : "-Infinity", "w" : null}
+postgres default numeric "-Infinity": read: v can't hold -Infinity
+postgres default numeric "12345678901234567890.0123456789": document: doc can't hold the 51 bytes it has
+postgres default numeric "12345678901234567890.0123456789": read: v can't hold 12345678901234567890.0123456789
+postgres default numeric "1e-30": document: doc can't hold the 52 bytes it has
+postgres default numeric "1e-30": read: v can't hold 0.000000000000000000000000000001
+postgres default numeric "1e40": document: doc can't hold the 61 bytes it has
+postgres default numeric "1e40": read: v can't hold the 41 bytes it has
+postgres default numeric "79228162514264337593543950336": document: doc can't hold the 49 bytes it has
+postgres default numeric "79228162514264337593543950336": read: v can't hold 79228162514264337593543950336
+postgres default numeric "Infinity": document: doc can't hold {"v" : "Infinity", "w" : null}
+postgres default numeric "Infinity": read: v can't hold Infinity
+postgres default numeric "NaN": document: doc can't hold {"v" : "NaN", "w" : null}
+postgres default numeric "NaN": read: v can't hold NaN
+postgres default numeric_scaled "NaN": document: doc can't hold {"v" : "NaN", "w" : null}
+postgres default numeric_scaled "NaN": read: v can't hold NaN
+postgres default pair "(1,\"a, b\")": no code: a row has no Blood type: build it with json_build_object
+postgres default time "24:00:00": read: v can't hold 24:00:00
+postgres default timestamp "-infinity": read: v can't hold -infinity
+postgres default timestamp "0044-03-15 10:00:00 BC": read: v can't hold 0044-03-15 10:00:00 BC
+postgres default timestamp "infinity": read: v can't hold infinity
+postgres default timestamp_zoned "-infinity": read: v can't hold -infinity
+postgres default timestamp_zoned "0044-03-15 10:00:00+00 BC": read: v can't hold 0044-03-15 05:03:58-04:56:02 BC
+postgres default timestamp_zoned "1600-01-01 00:00:00+00": read: v can't hold 1599-12-31 19:03:58-04:56:02
+postgres default timestamp_zoned "2262-04-11 23:47:17+00": read: v can't hold 2262-04-11 19:47:17-04
+postgres default timestamp_zoned "infinity": read: v can't hold infinity
+postgres own date "-infinity": read: v can't hold -infinity
+postgres own date "0044-03-15 BC": read: v can't hold 0044-03-15 BC
+postgres own date "4713-01-01 BC": read: v can't hold 4713-01-01 BC
+postgres own date "infinity": read: v can't hold infinity
+postgres own inet "0.0.0.0/0": read: v can't hold 0.0.0.0/0
+postgres own inet "10.1.2.3/16": read: v can't hold 10.1.2.3/16
+postgres own inet "2001:db8::1/64": read: v can't hold 2001:db8::1/64
+postgres own interval "-1 day +25:00:00": read: v can't hold -1 days +25:00:00
+postgres own interval "1 mon -1 day": read: v can't hold 1 mon -1 days
+postgres own interval "1 mon 2 days 03:04:05.5": read: v can't hold 1 mon 2 days 03:04:05.5
+postgres own interval "178000000 years": read: v can't hold 178000000 years
+postgres own interval "2562048:00:00": read: v can't hold 2562048:00:00
+postgres own interval "infinity": read: v can't hold infinity
+postgres own json "\"\\ud800\"": document: doc can't hold {"v" : "\ud800", "w" : null}
+postgres own json "\"\\ud800\"": read: v can't hold "\ud800"
+postgres own json "null": null_row: v can't be JSON's null, which a row would store as NULL
+postgres own json "null": rows: v can't be JSON's null, which a row would store as NULL
+postgres own jsonb "null": null_row: v can't be JSON's null, which a row would store as NULL
+postgres own jsonb "null": rows: v can't be JSON's null, which a row would store as NULL
+postgres own numeric "-Infinity": document: doc can't hold {"v" : "-Infinity", "w" : null}
+postgres own numeric "-Infinity": read: v can't hold -Infinity
+postgres own numeric "12345678901234567890.0123456789": document: doc can't hold the 51 bytes it has
+postgres own numeric "12345678901234567890.0123456789": read: v can't hold 12345678901234567890.0123456789
+postgres own numeric "1e-30": document: doc can't hold the 52 bytes it has
+postgres own numeric "1e-30": read: v can't hold 0.000000000000000000000000000001
+postgres own numeric "1e40": document: doc can't hold the 61 bytes it has
+postgres own numeric "1e40": read: v can't hold the 41 bytes it has
+postgres own numeric "79228162514264337593543950336": document: doc can't hold the 49 bytes it has
+postgres own numeric "79228162514264337593543950336": read: v can't hold 79228162514264337593543950336
+postgres own numeric "Infinity": document: doc can't hold {"v" : "Infinity", "w" : null}
+postgres own numeric "Infinity": read: v can't hold Infinity
+postgres own numeric "NaN": document: doc can't hold {"v" : "NaN", "w" : null}
+postgres own numeric "NaN": read: v can't hold NaN
+postgres own numeric_scaled "NaN": document: doc can't hold {"v" : "NaN", "w" : null}
+postgres own numeric_scaled "NaN": read: v can't hold NaN
+postgres own pair "(1,\"a, b\")": no code: a row has no Blood type: build it with json_build_object
+postgres own time "24:00:00": read: v can't hold 24:00:00
+postgres own timestamp "-infinity": read: v can't hold -infinity
+postgres own timestamp "0044-03-15 10:00:00 BC": read: v can't hold 0044-03-15 10:00:00 BC
+postgres own timestamp "infinity": read: v can't hold infinity
+postgres own timestamp_zoned "-infinity": read: v can't hold -infinity
+postgres own timestamp_zoned "0044-03-15 10:00:00+00 BC": read: v can't hold 0044-03-15 06:29:08-03:30:52 BC
+postgres own timestamp_zoned "1600-01-01 00:00:00+00": read: v can't hold 1599-12-31 20:29:08-03:30:52
+postgres own timestamp_zoned "2262-04-11 23:47:17+00": read: v can't hold 2262-04-11 21:17:17-02:30
+postgres own timestamp_zoned "infinity": read: v can't hold infinity
+postgres text json "\"\\ud800\"": document: doc can't hold {"v" : "\ud800", "w" : null}
+postgres text json "\"\\ud800\"": null_row: Error.Decode
+postgres text json "\"\\ud800\"": rows: Error.Decode
+postgres text json "null": null_row: v can't be JSON's null, which a row would store as NULL
+postgres text json "null": rows: v can't be JSON's null, which a row would store as NULL
+postgres text jsonb "null": null_row: v can't be JSON's null, which a row would store as NULL
+postgres text jsonb "null": rows: v can't be JSON's null, which a row would store as NULL
+postgres text pair "(1,\"a, b\")": no code: a row has no Blood type: build it with json_build_object
+sqlite default bigint "''": read: v can't hold 
+sqlite default bigint "'1.50'": read: v can't hold 1.5
+sqlite default bigint "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite default bigint "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite default bigint "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite default bigint "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite default bigint "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite default bigint "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite default bigint "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite default bigint "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite default bigint "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite default bigint "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite default bigint "'24:00:00'": read: v can't hold 24:00:00
+sqlite default bigint "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite default bigint "'abc'": read: v can't hold abc
+sqlite default bigint "'true'": read: v can't hold true
+sqlite default bigint "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite default bigint "1.5": read: v can't hold 1.5
+sqlite default bigint "1e400": read: v can't hold inf
+sqlite default bigint "x''": read: v can't hold the 0 bytes it has
+sqlite default bigint "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite default bigint "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite default blob "''": read: v can't hold 
+sqlite default blob "'1.50'": read: v can't hold 1.50
+sqlite default blob "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite default blob "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite default blob "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite default blob "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite default blob "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite default blob "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite default blob "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite default blob "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite default blob "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite default blob "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite default blob "'24:00:00'": read: v can't hold 24:00:00
+sqlite default blob "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite default blob "'abc'": read: v can't hold abc
+sqlite default blob "'true'": read: v can't hold true
+sqlite default blob "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite default blob "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite default blob "0": read: v can't hold 0
+sqlite default blob "1": read: v can't hold 1
+sqlite default blob "1.5": read: v can't hold 1.5
+sqlite default blob "1767323045": read: v can't hold 1767323045
+sqlite default blob "1e400": read: v can't hold inf
+sqlite default boolean "''": read: v can't hold 
+sqlite default boolean "'1.50'": read: v can't hold 1.5
+sqlite default boolean "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite default boolean "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite default boolean "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite default boolean "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite default boolean "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite default boolean "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite default boolean "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite default boolean "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite default boolean "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite default boolean "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite default boolean "'24:00:00'": read: v can't hold 24:00:00
+sqlite default boolean "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite default boolean "'abc'": read: v can't hold abc
+sqlite default boolean "'true'": read: v can't hold true
+sqlite default boolean "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite default boolean "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite default boolean "1.5": read: v can't hold 1.5
+sqlite default boolean "1767323045": read: v can't hold 1767323045
+sqlite default boolean "1e400": read: v can't hold inf
+sqlite default boolean "x''": read: v can't hold the 0 bytes it has
+sqlite default boolean "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite default boolean "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite default date "''": read: v can't hold 
+sqlite default date "'1.50'": read: v can't hold 1.5
+sqlite default date "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite default date "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite default date "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite default date "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite default date "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite default date "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite default date "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite default date "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite default date "'24:00:00'": read: v can't hold 24:00:00
+sqlite default date "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite default date "'abc'": read: v can't hold abc
+sqlite default date "'true'": read: v can't hold true
+sqlite default date "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite default date "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite default date "0": read: v can't hold 0
+sqlite default date "1": read: v can't hold 1
+sqlite default date "1.5": read: v can't hold 1.5
+sqlite default date "1767323045": read: v can't hold 1767323045
+sqlite default date "1e400": read: v can't hold inf
+sqlite default date "x''": read: v can't hold the 0 bytes it has
+sqlite default date "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite default date "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite default datetime "''": read: v can't hold 
+sqlite default datetime "'1.50'": read: v can't hold 1.5
+sqlite default datetime "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite default datetime "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite default datetime "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite default datetime "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite default datetime "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite default datetime "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite default datetime "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite default datetime "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite default datetime "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite default datetime "'24:00:00'": read: v can't hold 24:00:00
+sqlite default datetime "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite default datetime "'abc'": read: v can't hold abc
+sqlite default datetime "'true'": read: v can't hold true
+sqlite default datetime "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite default datetime "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite default datetime "0": read: v can't hold 0
+sqlite default datetime "1": read: v can't hold 1
+sqlite default datetime "1.5": read: v can't hold 1.5
+sqlite default datetime "1767323045": read: v can't hold 1767323045
+sqlite default datetime "1e400": read: v can't hold inf
+sqlite default datetime "x''": read: v can't hold the 0 bytes it has
+sqlite default datetime "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite default datetime "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite default decimal "x''": null_row: v can't hold bytes, which a row has no form for
+sqlite default decimal "x''": rows: v can't hold bytes, which a row has no form for
+sqlite default decimal "x'00ff10'": null_row: v can't hold bytes, which a row has no form for
+sqlite default decimal "x'00ff10'": rows: v can't hold bytes, which a row has no form for
+sqlite default decimal "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": null_row: v can't hold bytes, which a row has no form for
+sqlite default decimal "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": rows: v can't hold bytes, which a row has no form for
+sqlite default integer "''": read: v can't hold 
+sqlite default integer "'1.50'": read: v can't hold 1.5
+sqlite default integer "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite default integer "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite default integer "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite default integer "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite default integer "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite default integer "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite default integer "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite default integer "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite default integer "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite default integer "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite default integer "'24:00:00'": read: v can't hold 24:00:00
+sqlite default integer "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite default integer "'abc'": read: v can't hold abc
+sqlite default integer "'true'": read: v can't hold true
+sqlite default integer "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite default integer "1.5": read: v can't hold 1.5
+sqlite default integer "1e400": read: v can't hold inf
+sqlite default integer "x''": read: v can't hold the 0 bytes it has
+sqlite default integer "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite default integer "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite default json "x''": null_row: v can't hold bytes, which a row has no form for
+sqlite default json "x''": rows: v can't hold bytes, which a row has no form for
+sqlite default json "x'00ff10'": null_row: v can't hold bytes, which a row has no form for
+sqlite default json "x'00ff10'": rows: v can't hold bytes, which a row has no form for
+sqlite default json "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": null_row: v can't hold bytes, which a row has no form for
+sqlite default json "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": rows: v can't hold bytes, which a row has no form for
+sqlite default numeric "x''": null_row: v can't hold bytes, which a row has no form for
+sqlite default numeric "x''": rows: v can't hold bytes, which a row has no form for
+sqlite default numeric "x'00ff10'": null_row: v can't hold bytes, which a row has no form for
+sqlite default numeric "x'00ff10'": rows: v can't hold bytes, which a row has no form for
+sqlite default numeric "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": null_row: v can't hold bytes, which a row has no form for
+sqlite default numeric "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": rows: v can't hold bytes, which a row has no form for
+sqlite default real "''": read: v can't hold 
+sqlite default real "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite default real "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite default real "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite default real "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite default real "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite default real "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite default real "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite default real "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite default real "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite default real "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite default real "'24:00:00'": read: v can't hold 24:00:00
+sqlite default real "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite default real "'abc'": read: v can't hold abc
+sqlite default real "'true'": read: v can't hold true
+sqlite default real "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite default real "x''": read: v can't hold the 0 bytes it has
+sqlite default real "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite default real "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite default text "x''": read: v can't hold the 0 bytes it has
+sqlite default text "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite default text "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite default time "''": read: v can't hold 
+sqlite default time "'1.50'": read: v can't hold 1.5
+sqlite default time "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite default time "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite default time "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite default time "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite default time "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite default time "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite default time "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite default time "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite default time "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite default time "'24:00:00'": read: v can't hold 24:00:00
+sqlite default time "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite default time "'abc'": read: v can't hold abc
+sqlite default time "'true'": read: v can't hold true
+sqlite default time "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite default time "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite default time "0": read: v can't hold 0
+sqlite default time "1": read: v can't hold 1
+sqlite default time "1.5": read: v can't hold 1.5
+sqlite default time "1767323045": read: v can't hold 1767323045
+sqlite default time "1e400": read: v can't hold inf
+sqlite default time "x''": read: v can't hold the 0 bytes it has
+sqlite default time "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite default time "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite default timestamp "''": read: v can't hold 
+sqlite default timestamp "'1.50'": read: v can't hold 1.5
+sqlite default timestamp "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite default timestamp "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite default timestamp "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite default timestamp "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite default timestamp "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite default timestamp "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite default timestamp "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite default timestamp "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite default timestamp "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite default timestamp "'24:00:00'": read: v can't hold 24:00:00
+sqlite default timestamp "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite default timestamp "'abc'": read: v can't hold abc
+sqlite default timestamp "'true'": read: v can't hold true
+sqlite default timestamp "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite default timestamp "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite default timestamp "0": read: v can't hold 0
+sqlite default timestamp "1": read: v can't hold 1
+sqlite default timestamp "1.5": read: v can't hold 1.5
+sqlite default timestamp "1767323045": read: v can't hold 1767323045
+sqlite default timestamp "1e400": read: v can't hold inf
+sqlite default timestamp "x''": read: v can't hold the 0 bytes it has
+sqlite default timestamp "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite default timestamp "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite default timestamp_zoned "''": read: v can't hold 
+sqlite default timestamp_zoned "'1.50'": read: v can't hold 1.5
+sqlite default timestamp_zoned "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite default timestamp_zoned "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite default timestamp_zoned "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite default timestamp_zoned "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite default timestamp_zoned "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite default timestamp_zoned "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite default timestamp_zoned "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite default timestamp_zoned "'24:00:00'": read: v can't hold 24:00:00
+sqlite default timestamp_zoned "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite default timestamp_zoned "'abc'": read: v can't hold abc
+sqlite default timestamp_zoned "'true'": read: v can't hold true
+sqlite default timestamp_zoned "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite default timestamp_zoned "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite default timestamp_zoned "0": read: v can't hold 0
+sqlite default timestamp_zoned "1": read: v can't hold 1
+sqlite default timestamp_zoned "1.5": read: v can't hold 1.5
+sqlite default timestamp_zoned "1767323045": read: v can't hold 1767323045
+sqlite default timestamp_zoned "1e400": read: v can't hold inf
+sqlite default timestamp_zoned "x''": read: v can't hold the 0 bytes it has
+sqlite default timestamp_zoned "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite default timestamp_zoned "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite default untyped "''": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite default untyped "'1.50'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite default untyped "'10:00:00.5'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite default untyped "'12026-01-02'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite default untyped "'2026-02-03 04:05:06'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite default untyped "'2026-02-03 04:05:06+0530'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite default untyped "'2026-02-03 04:05:06+05:30'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite default untyped "'2026-02-03 04:05:06.1234567891Z'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite default untyped "'2026-02-03'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite default untyped "'2026-02-03T04:05:06.123456789Z'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite default untyped "'2026-13-01'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite default untyped "'2026年01月02日'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite default untyped "'24:00:00'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite default untyped "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite default untyped "'abc'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite default untyped "'true'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite default untyped "'{\"a\": 1}'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite default untyped "-9223372036854775808": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite default untyped "0": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite default untyped "1": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite default untyped "1.5": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite default untyped "1767323045": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite default untyped "1e400": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite default untyped "x''": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite default untyped "x'00ff10'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite default untyped "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite default uuid "''": read: v can't hold 
+sqlite default uuid "'1.50'": read: v can't hold 1.5
+sqlite default uuid "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite default uuid "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite default uuid "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite default uuid "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite default uuid "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite default uuid "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite default uuid "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite default uuid "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite default uuid "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite default uuid "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite default uuid "'24:00:00'": read: v can't hold 24:00:00
+sqlite default uuid "'abc'": read: v can't hold abc
+sqlite default uuid "'true'": read: v can't hold true
+sqlite default uuid "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite default uuid "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite default uuid "0": read: v can't hold 0
+sqlite default uuid "1": read: v can't hold 1
+sqlite default uuid "1.5": read: v can't hold 1.5
+sqlite default uuid "1767323045": read: v can't hold 1767323045
+sqlite default uuid "1e400": read: v can't hold inf
+sqlite default uuid "x''": read: v can't hold the 0 bytes it has
+sqlite default uuid "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite default varchar "x''": read: v can't hold the 0 bytes it has
+sqlite default varchar "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite default varchar "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite own bigint "''": read: v can't hold 
+sqlite own bigint "'1.50'": read: v can't hold 1.5
+sqlite own bigint "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite own bigint "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite own bigint "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite own bigint "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite own bigint "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite own bigint "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite own bigint "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite own bigint "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite own bigint "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite own bigint "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite own bigint "'24:00:00'": read: v can't hold 24:00:00
+sqlite own bigint "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite own bigint "'abc'": read: v can't hold abc
+sqlite own bigint "'true'": read: v can't hold true
+sqlite own bigint "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite own bigint "1.5": read: v can't hold 1.5
+sqlite own bigint "1e400": read: v can't hold inf
+sqlite own bigint "x''": read: v can't hold the 0 bytes it has
+sqlite own bigint "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite own bigint "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite own blob "''": read: v can't hold 
+sqlite own blob "'1.50'": read: v can't hold 1.50
+sqlite own blob "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite own blob "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite own blob "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite own blob "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite own blob "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite own blob "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite own blob "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite own blob "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite own blob "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite own blob "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite own blob "'24:00:00'": read: v can't hold 24:00:00
+sqlite own blob "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite own blob "'abc'": read: v can't hold abc
+sqlite own blob "'true'": read: v can't hold true
+sqlite own blob "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite own blob "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite own blob "0": read: v can't hold 0
+sqlite own blob "1": read: v can't hold 1
+sqlite own blob "1.5": read: v can't hold 1.5
+sqlite own blob "1767323045": read: v can't hold 1767323045
+sqlite own blob "1e400": read: v can't hold inf
+sqlite own boolean "''": read: v can't hold 
+sqlite own boolean "'1.50'": read: v can't hold 1.5
+sqlite own boolean "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite own boolean "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite own boolean "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite own boolean "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite own boolean "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite own boolean "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite own boolean "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite own boolean "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite own boolean "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite own boolean "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite own boolean "'24:00:00'": read: v can't hold 24:00:00
+sqlite own boolean "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite own boolean "'abc'": read: v can't hold abc
+sqlite own boolean "'true'": read: v can't hold true
+sqlite own boolean "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite own boolean "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite own boolean "1.5": read: v can't hold 1.5
+sqlite own boolean "1767323045": read: v can't hold 1767323045
+sqlite own boolean "1e400": read: v can't hold inf
+sqlite own boolean "x''": read: v can't hold the 0 bytes it has
+sqlite own boolean "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite own boolean "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite own date "''": read: v can't hold 
+sqlite own date "'1.50'": read: v can't hold 1.5
+sqlite own date "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite own date "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite own date "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite own date "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite own date "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite own date "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite own date "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite own date "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite own date "'24:00:00'": read: v can't hold 24:00:00
+sqlite own date "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite own date "'abc'": read: v can't hold abc
+sqlite own date "'true'": read: v can't hold true
+sqlite own date "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite own date "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite own date "0": read: v can't hold 0
+sqlite own date "1": read: v can't hold 1
+sqlite own date "1.5": read: v can't hold 1.5
+sqlite own date "1767323045": read: v can't hold 1767323045
+sqlite own date "1e400": read: v can't hold inf
+sqlite own date "x''": read: v can't hold the 0 bytes it has
+sqlite own date "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite own date "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite own datetime "''": read: v can't hold 
+sqlite own datetime "'1.50'": read: v can't hold 1.5
+sqlite own datetime "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite own datetime "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite own datetime "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite own datetime "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite own datetime "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite own datetime "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite own datetime "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite own datetime "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite own datetime "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite own datetime "'24:00:00'": read: v can't hold 24:00:00
+sqlite own datetime "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite own datetime "'abc'": read: v can't hold abc
+sqlite own datetime "'true'": read: v can't hold true
+sqlite own datetime "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite own datetime "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite own datetime "0": read: v can't hold 0
+sqlite own datetime "1": read: v can't hold 1
+sqlite own datetime "1.5": read: v can't hold 1.5
+sqlite own datetime "1767323045": read: v can't hold 1767323045
+sqlite own datetime "1e400": read: v can't hold inf
+sqlite own datetime "x''": read: v can't hold the 0 bytes it has
+sqlite own datetime "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite own datetime "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite own decimal "x''": null_row: v can't hold bytes, which a row has no form for
+sqlite own decimal "x''": rows: v can't hold bytes, which a row has no form for
+sqlite own decimal "x'00ff10'": null_row: v can't hold bytes, which a row has no form for
+sqlite own decimal "x'00ff10'": rows: v can't hold bytes, which a row has no form for
+sqlite own decimal "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": null_row: v can't hold bytes, which a row has no form for
+sqlite own decimal "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": rows: v can't hold bytes, which a row has no form for
+sqlite own integer "''": read: v can't hold 
+sqlite own integer "'1.50'": read: v can't hold 1.5
+sqlite own integer "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite own integer "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite own integer "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite own integer "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite own integer "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite own integer "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite own integer "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite own integer "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite own integer "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite own integer "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite own integer "'24:00:00'": read: v can't hold 24:00:00
+sqlite own integer "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite own integer "'abc'": read: v can't hold abc
+sqlite own integer "'true'": read: v can't hold true
+sqlite own integer "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite own integer "1.5": read: v can't hold 1.5
+sqlite own integer "1e400": read: v can't hold inf
+sqlite own integer "x''": read: v can't hold the 0 bytes it has
+sqlite own integer "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite own integer "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite own json "x''": null_row: v can't hold bytes, which a row has no form for
+sqlite own json "x''": rows: v can't hold bytes, which a row has no form for
+sqlite own json "x'00ff10'": null_row: v can't hold bytes, which a row has no form for
+sqlite own json "x'00ff10'": rows: v can't hold bytes, which a row has no form for
+sqlite own json "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": null_row: v can't hold bytes, which a row has no form for
+sqlite own json "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": rows: v can't hold bytes, which a row has no form for
+sqlite own numeric "x''": null_row: v can't hold bytes, which a row has no form for
+sqlite own numeric "x''": rows: v can't hold bytes, which a row has no form for
+sqlite own numeric "x'00ff10'": null_row: v can't hold bytes, which a row has no form for
+sqlite own numeric "x'00ff10'": rows: v can't hold bytes, which a row has no form for
+sqlite own numeric "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": null_row: v can't hold bytes, which a row has no form for
+sqlite own numeric "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": rows: v can't hold bytes, which a row has no form for
+sqlite own real "''": read: v can't hold 
+sqlite own real "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite own real "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite own real "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite own real "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite own real "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite own real "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite own real "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite own real "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite own real "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite own real "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite own real "'24:00:00'": read: v can't hold 24:00:00
+sqlite own real "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite own real "'abc'": read: v can't hold abc
+sqlite own real "'true'": read: v can't hold true
+sqlite own real "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite own real "x''": read: v can't hold the 0 bytes it has
+sqlite own real "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite own real "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite own text "x''": read: v can't hold the 0 bytes it has
+sqlite own text "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite own text "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite own time "''": read: v can't hold 
+sqlite own time "'1.50'": read: v can't hold 1.5
+sqlite own time "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite own time "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite own time "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite own time "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite own time "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite own time "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite own time "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite own time "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite own time "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite own time "'24:00:00'": read: v can't hold 24:00:00
+sqlite own time "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite own time "'abc'": read: v can't hold abc
+sqlite own time "'true'": read: v can't hold true
+sqlite own time "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite own time "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite own time "0": read: v can't hold 0
+sqlite own time "1": read: v can't hold 1
+sqlite own time "1.5": read: v can't hold 1.5
+sqlite own time "1767323045": read: v can't hold 1767323045
+sqlite own time "1e400": read: v can't hold inf
+sqlite own time "x''": read: v can't hold the 0 bytes it has
+sqlite own time "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite own time "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite own timestamp "''": read: v can't hold 
+sqlite own timestamp "'1.50'": read: v can't hold 1.5
+sqlite own timestamp "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite own timestamp "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite own timestamp "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite own timestamp "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite own timestamp "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite own timestamp "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite own timestamp "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite own timestamp "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite own timestamp "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite own timestamp "'24:00:00'": read: v can't hold 24:00:00
+sqlite own timestamp "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite own timestamp "'abc'": read: v can't hold abc
+sqlite own timestamp "'true'": read: v can't hold true
+sqlite own timestamp "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite own timestamp "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite own timestamp "0": read: v can't hold 0
+sqlite own timestamp "1": read: v can't hold 1
+sqlite own timestamp "1.5": read: v can't hold 1.5
+sqlite own timestamp "1767323045": read: v can't hold 1767323045
+sqlite own timestamp "1e400": read: v can't hold inf
+sqlite own timestamp "x''": read: v can't hold the 0 bytes it has
+sqlite own timestamp "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite own timestamp "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite own timestamp_zoned "''": read: v can't hold 
+sqlite own timestamp_zoned "'1.50'": read: v can't hold 1.5
+sqlite own timestamp_zoned "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite own timestamp_zoned "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite own timestamp_zoned "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite own timestamp_zoned "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite own timestamp_zoned "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite own timestamp_zoned "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite own timestamp_zoned "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite own timestamp_zoned "'24:00:00'": read: v can't hold 24:00:00
+sqlite own timestamp_zoned "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite own timestamp_zoned "'abc'": read: v can't hold abc
+sqlite own timestamp_zoned "'true'": read: v can't hold true
+sqlite own timestamp_zoned "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite own timestamp_zoned "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite own timestamp_zoned "0": read: v can't hold 0
+sqlite own timestamp_zoned "1": read: v can't hold 1
+sqlite own timestamp_zoned "1.5": read: v can't hold 1.5
+sqlite own timestamp_zoned "1767323045": read: v can't hold 1767323045
+sqlite own timestamp_zoned "1e400": read: v can't hold inf
+sqlite own timestamp_zoned "x''": read: v can't hold the 0 bytes it has
+sqlite own timestamp_zoned "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite own timestamp_zoned "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite own untyped "''": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite own untyped "'1.50'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite own untyped "'10:00:00.5'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite own untyped "'12026-01-02'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite own untyped "'2026-02-03 04:05:06'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite own untyped "'2026-02-03 04:05:06+0530'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite own untyped "'2026-02-03 04:05:06+05:30'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite own untyped "'2026-02-03 04:05:06.1234567891Z'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite own untyped "'2026-02-03'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite own untyped "'2026-02-03T04:05:06.123456789Z'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite own untyped "'2026-13-01'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite own untyped "'2026年01月02日'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite own untyped "'24:00:00'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite own untyped "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite own untyped "'abc'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite own untyped "'true'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite own untyped "'{\"a\": 1}'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite own untyped "-9223372036854775808": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite own untyped "0": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite own untyped "1": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite own untyped "1.5": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite own untyped "1767323045": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite own untyped "1e400": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite own untyped "x''": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite own untyped "x'00ff10'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite own untyped "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite own uuid "''": read: v can't hold 
+sqlite own uuid "'1.50'": read: v can't hold 1.5
+sqlite own uuid "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite own uuid "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite own uuid "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite own uuid "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite own uuid "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite own uuid "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite own uuid "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite own uuid "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite own uuid "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite own uuid "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite own uuid "'24:00:00'": read: v can't hold 24:00:00
+sqlite own uuid "'abc'": read: v can't hold abc
+sqlite own uuid "'true'": read: v can't hold true
+sqlite own uuid "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite own uuid "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite own uuid "0": read: v can't hold 0
+sqlite own uuid "1": read: v can't hold 1
+sqlite own uuid "1.5": read: v can't hold 1.5
+sqlite own uuid "1767323045": read: v can't hold 1767323045
+sqlite own uuid "1e400": read: v can't hold inf
+sqlite own uuid "x''": read: v can't hold the 0 bytes it has
+sqlite own uuid "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite own varchar "x''": read: v can't hold the 0 bytes it has
+sqlite own varchar "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite own varchar "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite text bigint "''": read: v can't hold 
+sqlite text bigint "'1.50'": read: v can't hold 1.5
+sqlite text bigint "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite text bigint "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite text bigint "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite text bigint "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite text bigint "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite text bigint "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite text bigint "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite text bigint "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite text bigint "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite text bigint "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite text bigint "'24:00:00'": read: v can't hold 24:00:00
+sqlite text bigint "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite text bigint "'abc'": read: v can't hold abc
+sqlite text bigint "'true'": read: v can't hold true
+sqlite text bigint "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite text bigint "1.5": read: v can't hold 1.5
+sqlite text bigint "1e400": read: v can't hold inf
+sqlite text bigint "x''": read: v can't hold the 0 bytes it has
+sqlite text bigint "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite text bigint "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite text blob "''": read: v can't hold 
+sqlite text blob "'1.50'": read: v can't hold 1.50
+sqlite text blob "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite text blob "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite text blob "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite text blob "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite text blob "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite text blob "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite text blob "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite text blob "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite text blob "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite text blob "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite text blob "'24:00:00'": read: v can't hold 24:00:00
+sqlite text blob "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite text blob "'abc'": read: v can't hold abc
+sqlite text blob "'true'": read: v can't hold true
+sqlite text blob "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite text blob "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite text blob "0": read: v can't hold 0
+sqlite text blob "1": read: v can't hold 1
+sqlite text blob "1.5": read: v can't hold 1.5
+sqlite text blob "1767323045": read: v can't hold 1767323045
+sqlite text blob "1e400": read: v can't hold inf
+sqlite text boolean "''": read: v can't hold 
+sqlite text boolean "'1.50'": read: v can't hold 1.5
+sqlite text boolean "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite text boolean "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite text boolean "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite text boolean "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite text boolean "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite text boolean "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite text boolean "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite text boolean "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite text boolean "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite text boolean "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite text boolean "'24:00:00'": read: v can't hold 24:00:00
+sqlite text boolean "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite text boolean "'abc'": read: v can't hold abc
+sqlite text boolean "'true'": read: v can't hold true
+sqlite text boolean "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite text boolean "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite text boolean "1.5": read: v can't hold 1.5
+sqlite text boolean "1767323045": read: v can't hold 1767323045
+sqlite text boolean "1e400": read: v can't hold inf
+sqlite text boolean "x''": read: v can't hold the 0 bytes it has
+sqlite text boolean "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite text boolean "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite text date "'1.50'": read: v can't hold 1.5
+sqlite text date "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite text date "0": read: v can't hold 0
+sqlite text date "1": read: v can't hold 1
+sqlite text date "1.5": read: v can't hold 1.5
+sqlite text date "1767323045": read: v can't hold 1767323045
+sqlite text date "1e400": read: v can't hold inf
+sqlite text date "x''": read: v can't hold the 0 bytes it has
+sqlite text date "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite text date "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite text datetime "'1.50'": read: v can't hold 1.5
+sqlite text datetime "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite text datetime "0": read: v can't hold 0
+sqlite text datetime "1": read: v can't hold 1
+sqlite text datetime "1.5": read: v can't hold 1.5
+sqlite text datetime "1767323045": read: v can't hold 1767323045
+sqlite text datetime "1e400": read: v can't hold inf
+sqlite text datetime "x''": read: v can't hold the 0 bytes it has
+sqlite text datetime "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite text datetime "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite text decimal "x''": null_row: v can't hold bytes, which a row has no form for
+sqlite text decimal "x''": rows: v can't hold bytes, which a row has no form for
+sqlite text decimal "x'00ff10'": null_row: v can't hold bytes, which a row has no form for
+sqlite text decimal "x'00ff10'": rows: v can't hold bytes, which a row has no form for
+sqlite text decimal "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": null_row: v can't hold bytes, which a row has no form for
+sqlite text decimal "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": rows: v can't hold bytes, which a row has no form for
+sqlite text integer "''": read: v can't hold 
+sqlite text integer "'1.50'": read: v can't hold 1.5
+sqlite text integer "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite text integer "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite text integer "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite text integer "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite text integer "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite text integer "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite text integer "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite text integer "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite text integer "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite text integer "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite text integer "'24:00:00'": read: v can't hold 24:00:00
+sqlite text integer "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite text integer "'abc'": read: v can't hold abc
+sqlite text integer "'true'": read: v can't hold true
+sqlite text integer "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite text integer "1.5": read: v can't hold 1.5
+sqlite text integer "1e400": read: v can't hold inf
+sqlite text integer "x''": read: v can't hold the 0 bytes it has
+sqlite text integer "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite text integer "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite text json "x''": null_row: v can't hold bytes, which a row has no form for
+sqlite text json "x''": rows: v can't hold bytes, which a row has no form for
+sqlite text json "x'00ff10'": null_row: v can't hold bytes, which a row has no form for
+sqlite text json "x'00ff10'": rows: v can't hold bytes, which a row has no form for
+sqlite text json "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": null_row: v can't hold bytes, which a row has no form for
+sqlite text json "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": rows: v can't hold bytes, which a row has no form for
+sqlite text numeric "x''": null_row: v can't hold bytes, which a row has no form for
+sqlite text numeric "x''": rows: v can't hold bytes, which a row has no form for
+sqlite text numeric "x'00ff10'": null_row: v can't hold bytes, which a row has no form for
+sqlite text numeric "x'00ff10'": rows: v can't hold bytes, which a row has no form for
+sqlite text numeric "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": null_row: v can't hold bytes, which a row has no form for
+sqlite text numeric "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": rows: v can't hold bytes, which a row has no form for
+sqlite text real "''": read: v can't hold 
+sqlite text real "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite text real "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite text real "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite text real "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite text real "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite text real "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite text real "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite text real "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite text real "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite text real "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite text real "'24:00:00'": read: v can't hold 24:00:00
+sqlite text real "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite text real "'abc'": read: v can't hold abc
+sqlite text real "'true'": read: v can't hold true
+sqlite text real "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite text real "x''": read: v can't hold the 0 bytes it has
+sqlite text real "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite text real "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite text text "x''": read: v can't hold the 0 bytes it has
+sqlite text text "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite text text "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite text time "'1.50'": read: v can't hold 1.5
+sqlite text time "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite text time "0": read: v can't hold 0
+sqlite text time "1": read: v can't hold 1
+sqlite text time "1.5": read: v can't hold 1.5
+sqlite text time "1767323045": read: v can't hold 1767323045
+sqlite text time "1e400": read: v can't hold inf
+sqlite text time "x''": read: v can't hold the 0 bytes it has
+sqlite text time "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite text time "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite text timestamp "'1.50'": read: v can't hold 1.5
+sqlite text timestamp "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite text timestamp "0": read: v can't hold 0
+sqlite text timestamp "1": read: v can't hold 1
+sqlite text timestamp "1.5": read: v can't hold 1.5
+sqlite text timestamp "1767323045": read: v can't hold 1767323045
+sqlite text timestamp "1e400": read: v can't hold inf
+sqlite text timestamp "x''": read: v can't hold the 0 bytes it has
+sqlite text timestamp "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite text timestamp "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite text timestamp_zoned "'1.50'": read: v can't hold 1.5
+sqlite text timestamp_zoned "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite text timestamp_zoned "0": read: v can't hold 0
+sqlite text timestamp_zoned "1": read: v can't hold 1
+sqlite text timestamp_zoned "1.5": read: v can't hold 1.5
+sqlite text timestamp_zoned "1767323045": read: v can't hold 1767323045
+sqlite text timestamp_zoned "1e400": read: v can't hold inf
+sqlite text timestamp_zoned "x''": read: v can't hold the 0 bytes it has
+sqlite text timestamp_zoned "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite text timestamp_zoned "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite text untyped "''": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite text untyped "'1.50'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite text untyped "'10:00:00.5'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite text untyped "'12026-01-02'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite text untyped "'2026-02-03 04:05:06'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite text untyped "'2026-02-03 04:05:06+0530'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite text untyped "'2026-02-03 04:05:06+05:30'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite text untyped "'2026-02-03 04:05:06.1234567891Z'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite text untyped "'2026-02-03'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite text untyped "'2026-02-03T04:05:06.123456789Z'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite text untyped "'2026-13-01'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite text untyped "'2026年01月02日'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite text untyped "'24:00:00'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite text untyped "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite text untyped "'abc'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite text untyped "'true'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite text untyped "'{\"a\": 1}'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite text untyped "-9223372036854775808": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite text untyped "0": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite text untyped "1": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite text untyped "1.5": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite text untyped "1767323045": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite text untyped "1e400": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite text untyped "x''": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite text untyped "x'00ff10'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite text untyped "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": no code: ✗ queries/untyped/find.sql:1:36: Nothing in the statement gives the parameter :v a type; cast it, as in :v::text, or set allow_untyped_params: true in .reylo.yaml.
+sqlite text uuid "'1.50'": read: v can't hold 1.5
+sqlite text uuid "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite text uuid "0": read: v can't hold 0
+sqlite text uuid "1": read: v can't hold 1
+sqlite text uuid "1.5": read: v can't hold 1.5
+sqlite text uuid "1767323045": read: v can't hold 1767323045
+sqlite text uuid "1e400": read: v can't hold inf
+sqlite text uuid "x''": read: v can't hold the 0 bytes it has
+sqlite text uuid "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite text uuid "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite text varchar "x''": read: v can't hold the 0 bytes it has
+sqlite text varchar "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite text varchar "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
