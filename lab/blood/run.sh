@@ -1,6 +1,7 @@
 #!/usr/bin/env bash
 # Writes the packages' queries and runs their tests: `run.sh` on a throwaway Postgres with pgvector,
-# BLOG_SERVER, whose databases for them are dropped and made again. `run.sh --check` compares what is committed without writing it.
+# BLOG_SERVER, whose databases for them are dropped and made again. `run.sh --check` compares what is committed, each
+# package's lock included, without writing it.
 set -euo pipefail
 cd "$(dirname "$0")"
 reylo="${REYLO_ENGINE_PATH:-reylo}" blood="${BLOOD:-blood}"
@@ -31,10 +32,18 @@ shop="$(mktemp -d)/shop.db"
 python3 -c 'import sqlite3, sys; sqlite3.connect(sys.argv[1]).executescript(open("shop/schema.sql").read())' "$shop"
 generate shop "sqlite:$shop" "$@"
 
+# lock [--check]: the package's lock, written anew, which --check holds to the one committed.
+lock() {
+    local before
+    before="$(cat package.lock)"
+    "$blood" pkg lock || return 1
+    if [ "${1:-}" = --check ] && [ "$before" != "$(cat package.lock)" ]; then echo "package.lock is out of date: run blood pkg lock" && return 1; fi
+}
+
 # The packages side by side, each one's output kept whole.
 logs="$(mktemp -d)" failed=0
 for package in blog codecs names shop; do
-    (cd "$package" && "$blood" pkg lock && "$blood" check && "$blood" test) > "$logs/$package" 2>&1 &
+    (cd "$package" && lock "$@" && "$blood" check && "$blood" test) > "$logs/$package" 2>&1 &
     echo $! > "$logs/$package.pid"
 done
 for package in blog codecs names shop; do

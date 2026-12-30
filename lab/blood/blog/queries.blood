@@ -2,7 +2,7 @@
 namespace blog.queries
 
 /// A result that isn't what its query was generated for, as after the database changed, or a value a
-/// list of rows can't send. It shows as `queries/invoice.sql: day can't hold infinity`.
+/// parameter can't send. It shows as `queries/invoice.sql: day can't hold infinity`.
 @derive(Eq)
 pub struct Unreadable {
     pub query: str,
@@ -658,6 +658,33 @@ pub fn invoice(p: InvoiceParams) -> Option<InvoiceRow> needs { sql.Db } fails { 
 select id, total, tax, day
 from invoices
 where id = $1"#, [sql.int(p.id)])?)?
+}
+
+pub struct ListDraftsParams {
+    pub role: UserRole,
+}
+
+@derive(Eq, Show)
+pub struct ListDraftsRow {
+    pub id: i64,
+    pub status: Status,
+    pub role: UserRole,
+}
+
+impl ReyloRow for ListDraftsRow {
+    fn columns() -> Vec<str> { ["id", "status", "role"] }
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
+        ListDraftsRow {
+            id: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
+            status: sql.FromVal.from_val(r.vals[reylo_at(map, 1, mut seen)])?,
+            role: sql.FromVal.from_val(r.vals[reylo_at(map, 2, mut seen)])?,
+        }
+    }
+}
+
+/// `queries/list_drafts.sql`
+pub fn list_drafts(p: ListDraftsParams) -> Vec<ListDraftsRow> needs { sql.Db } fails { sql.Error, Unreadable } {
+    reylo_read("queries/list_drafts.sql", reylo_rows(.Query, r#"select p.id, p.status, u.role from posts p join users u on u.id = p.user_id where p.status = 'draft' and u.role = 'member' and u.role = $1"#, [sql.text(p.role.label())])?)?
 }
 
 @derive(Eq, Show)

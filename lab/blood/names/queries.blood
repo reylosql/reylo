@@ -2,7 +2,7 @@
 namespace names.queries
 
 /// A result that isn't what its query was generated for, as after the database changed, or a value a
-/// list of rows can't send. It shows as `queries/invoice.sql: day can't hold infinity`.
+/// parameter can't send. It shows as `queries/invoice.sql: day can't hold infinity`.
 @derive(Eq)
 pub struct Unreadable {
     pub query: str,
