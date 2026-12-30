@@ -99,7 +99,7 @@ func reyloAtMostOne[T any](rows driver.Rows, scan func(driver.Rows) (T, error)) 
 	if rows.Next() {
 		return nil, ErrTooManyRows
 	}
-	return &r, reyloCHEnd(rows)
+	return &r, rows.Err()
 }
 
 // reyloCollect reads every row of a statement.
@@ -113,27 +113,7 @@ func reyloCollect[T any](rows driver.Rows, scan func(driver.Rows) (T, error)) (_
 		}
 		out = append(out, r)
 	}
-	return out, reyloCHEnd(rows)
-}
-
-// reyloCHEnd is the error a result ended with, or one where its last rows weren't its own: with the setting extremes on,
-// clickhouse-go gives the least and the greatest value of each column over its native protocol as two rows more.
-func reyloCHEnd(rows driver.Rows) error {
-	if err := rows.Err(); err != nil {
-		return err
-	}
-	if named, ok := rows.(*reyloCHRows); ok {
-		rows = named.Rows
-	}
-	const extremes = 8 // the packet they come in, which only the driver's own block says
-	if own := reflect.ValueOf(rows); own.Kind() == reflect.Pointer && own.Elem().Kind() == reflect.Struct {
-		if block := own.Elem().FieldByName("block"); block.Kind() == reflect.Pointer && !block.IsNil() && block.Elem().Kind() == reflect.Struct {
-			if packet := block.Elem().FieldByName("Packet"); packet.CanUint() && packet.Uint() == extremes {
-				return errors.New("the setting extremes is on, whose rows clickhouse-go gives as the statement's own: turn it off for this query")
-			}
-		}
-	}
-	return nil
+	return out, rows.Err()
 }
 
 // reyloCloseRows closes rows, keeping the error a driver reports there, as an error the server sends
@@ -164,7 +144,9 @@ func reyloEach[T any](ctx context.Context, db DBTX, file, query string, columns 
 				return
 			}
 		}
-		if err := reyloCHEnd(rows); err != nil {
+		if err := rows.Err(); err != nil {
+			cancel()
+			rows.Close()
 			yield(zero, err)
 		} else if err := rows.Close(); err != nil {
 			yield(zero, err)
@@ -415,8 +397,8 @@ func (m *mapper) clickhouseMap(t *Type, at place) (r reading, err error) {
 		if parts[i], err = m.clickhouseElement(f, at.element("each "+f.Name)); err != nil {
 			return r, err
 		}
-		if i == 0 && (parts[i].typ == "*big.Int" || parts[i].typ == "decimal.Decimal") {
-			return r, fmt.Errorf("%s is a Map whose keys are %s, which a Go map compares by their pointers: %s", at.where, parts[i].typ, map[bool]string{true: "declare it as Array(Tuple(K, V)), and cast it to the Map", false: "cast it in the statement, as x::Array(Tuple(key K, value V))"}[at.param])
+		if i == 0 && (!clickhouseScalar(f.Type) || parts[i].typ == "*big.Int" || parts[i].typ == "decimal.Decimal") {
+			return r, fmt.Errorf("%s is a Map whose keys are %s, by whose value no Go map finds one: %s", at.where, parts[i].typ, map[bool]string{true: "declare it as Array(Tuple(K, V)), and cast it to the Map", false: "cast it in the statement, as x::Array(Tuple(key K, value V))"}[at.param])
 		}
 		if !at.param && (clickhouseTupled(f.Type) || i == 0 && strings.HasPrefix(f.Type.Format, "ipv")) {
 			return r, fmt.Errorf("%s is a Map keyed by an address, or that holds a tuple, which clickhouse-go can't read whole: cast it in the statement, as x::Array(Tuple(key K, value V))", at.where)

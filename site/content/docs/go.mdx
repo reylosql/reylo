@@ -863,7 +863,7 @@ These fail generation:
 | --- | --- |
 | A Postgres row with no declared type, such as `row(1, 'a')` | Select its fields, or cast it to a composite type |
 | Non-`SET` array columns on `go-sql` | Cast to text or JSON in SQL |
-| A ClickHouse `Map` inside another value, holding tuples, or keyed by an address, a decimal, or a 128-bit or wider integer | `x::Array(Tuple(key K, value V))` |
+| A ClickHouse `Map` inside another value, holding tuples, or keyed by an address, a decimal, an array, or a 128-bit or wider integer | `x::Array(Tuple(key K, value V))` |
 | A ClickHouse tuple with no names, when it holds a tuple or a 128-bit or wider integer, or is in another tuple | Name its elements: `x::Tuple(a UInt8, b String)` |
 | A `Nullable(Tuple)` column | Select its elements: `x.a` |
 | A `Variant` that may hold a list or a tuple | Select one of its types: `x.String` |

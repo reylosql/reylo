@@ -934,7 +934,7 @@ func emitPackage(p *pkg) ([]byte, error) {
 		return emitPgxPackage(p)
 	case chLib:
 		p.uses["reyloCHColumns"] = true
-		return emitPackageOn(p, clickhouseBase, "context", "errors", "fmt", "iter", "reflect", "github.com/ClickHouse/clickhouse-go/v2", "github.com/ClickHouse/clickhouse-go/v2/lib/driver")
+		return emitPackageOn(p, clickhouseBase, "context", "errors", "fmt", "iter", "github.com/ClickHouse/clickhouse-go/v2", "github.com/ClickHouse/clickhouse-go/v2/lib/driver")
 	}
 	return emitPackageOn(p, sqlBase, "context", "database/sql", "errors", "iter")
 }

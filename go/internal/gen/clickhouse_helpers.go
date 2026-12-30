@@ -302,10 +302,12 @@ func reyloCHBFloat16(v float32, top bool) (string, error) {
 	"reyloCHNumber": {imports: []string{"fmt", "github.com/shopspring/decimal"}, needs: []string{"reyloKeeps"}, src: `// reyloCHNumber writes a decimal's text, or is an error for one that ClickHouse would cut to its type, or that is none.
 func reyloCHNumber(whole, scale int) func(string, bool) (string, error) {
 	return func(v string, _ bool) (string, error) {
-		if _, err := decimal.NewFromString(v); err != nil {
+		number, err := decimal.NewFromString(v)
+		if err != nil {
 			return "", fmt.Errorf("%q is no number", v)
 		}
-		return v, reyloKeeps(v, whole, scale)
+		// One text for each number, by which a map's keys are told apart.
+		return number.String(), reyloKeeps(v, whole, scale)
 	}
 }
 `},
@@ -463,16 +465,46 @@ func reyloCHMap[K comparable, V any](key func(K, bool) (string, error), value fu
 	}
 }
 `},
-	"reyloCHColumns": {imports: []string{"fmt", "github.com/ClickHouse/clickhouse-go/v2/lib/driver", "reflect", "slices", "strings"}, needs: []string{"reyloCHShape"}, src: `// reyloCHColumn is a column's name and the shape of its type.
+	"reyloCHColumns": {imports: []string{"errors", "fmt", "github.com/ClickHouse/clickhouse-go/v2/lib/driver", "reflect", "slices"}, needs: []string{"reyloCHShape"}, src: `// reyloCHColumn is a column's name and the shape of its type.
 type reyloCHColumn struct{ name, shape string }
 
-// reyloCHRows are rows whose Scan fills columns by their names, wherever a select * has them.
+// reyloCHRows are rows whose Scan fills columns by their names, wherever a select * has them, and which end before those
+// that aren't the statement's: with the setting extremes on, clickhouse-go gives the least and the greatest value of each
+// column as two rows more over its native protocol (https://github.com/ClickHouse/clickhouse-go/issues/2429).
 type reyloCHRows struct {
 	driver.Rows
-	places []int // the place of each column read
+	places  []int         // the place of each column read, or nil where each is in its own
+	block   reflect.Value // the driver's own field, which alone says what a row came in
+	checked uintptr
+	err     error
+}
+
+func (r *reyloCHRows) Next() bool {
+	if r.err != nil || !r.Rows.Next() {
+		return false
+	}
+	if r.block.Kind() == reflect.Pointer && r.block.Pointer() != r.checked {
+		r.checked = r.block.Pointer()
+		const extremes = 8
+		if packet := r.block.Elem().FieldByName("Packet"); packet.CanUint() && packet.Uint() == extremes {
+			r.err = errors.New("the setting extremes is on, whose rows clickhouse-go gives as the statement's own: turn it off for this query")
+			return false
+		}
+	}
+	return true
+}
+
+func (r *reyloCHRows) Err() error {
+	if r.err != nil {
+		return r.err
+	}
+	return r.Rows.Err()
 }
 
 func (r *reyloCHRows) Scan(dest ...any) error {
+	if r.places == nil {
+		return r.Rows.Scan(dest...)
+	}
 	types := r.ColumnTypes()
 	all := make([]any, len(types))
 	for i, t := range types {
@@ -495,10 +527,6 @@ func reyloCHColumns(rows driver.Rows, want []reyloCHColumn) (driver.Rows, error)
 	places, inPlace := make([]int, len(want)), len(names) == len(want)
 	for i, c := range want {
 		at := slices.Index(names, c.name)
-		if len(want) == 1 && len(names) == 1 && strings.Contains(c.name, "(") {
-			// One with no alias is named by its expression, in which ClickHouse writes a parameter's value.
-			at = 0
-		}
 		if at < 0 {
 			return nil, fmt.Errorf("the statement returned no column %q, which it did when this code was generated: generate it again", c.name)
 		}
@@ -508,9 +536,13 @@ func reyloCHColumns(rows driver.Rows, want []reyloCHColumn) (driver.Rows, error)
 		places[i], inPlace = at, inPlace && at == i
 	}
 	if inPlace {
-		return rows, nil
+		places = nil
 	}
-	return &reyloCHRows{rows, places}, nil
+	read := &reyloCHRows{Rows: rows, places: places}
+	if own := reflect.ValueOf(rows); own.Kind() == reflect.Pointer && own.Elem().Kind() == reflect.Struct {
+		read.block = own.Elem().FieldByName("block")
+	}
+	return read, nil
 }
 `},
 	"reyloCHShape": {imports: []string{"regexp", "slices", "strconv", "strings"}, src: `var reyloCHToken = regexp.MustCompile("\x60(?:[^\x60\\\\]|\\\\.)*\x60|'(?:[^'\\\\]|\\\\.)*'|[A-Za-z_0-9.]+|[(),=-]")

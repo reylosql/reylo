@@ -118,6 +118,10 @@ func TestExtremes(t *testing.T) {
 		if err := (clickhousedb.InsertPlaceQuery{ID: 1000}).Run(ctx, db); err != nil {
 			t.Fatal(err)
 		}
+		all, err := clickhousedb.OrderPlacesQuery{}.Run(context.Background(), db)
+		if err != nil {
+			t.Fatal(err)
+		}
 		rows, err := clickhousedb.OrderPlacesQuery{}.Run(ctx, db)
 		if refused := err != nil && strings.Contains(err.Error(), "the setting extremes is on"); refused != (proto == "native") || !refused && (err != nil || len(rows) == 0) {
 			t.Errorf("%s: %d rows, %v", proto, len(rows), err)
@@ -126,8 +130,11 @@ func TestExtremes(t *testing.T) {
 		for _, err := range (clickhousedb.OrderPlacesQuery{}).All(ctx, db) {
 			n, last = n+1, err
 		}
-		if refused := last != nil; refused != (proto == "native") || n == 0 {
+		if refused := last != nil; refused != (proto == "native") || n != len(all)+map[bool]int{true: 1}[refused] {
 			t.Errorf("%s: %d rows of a loop, %v", proto, n, last)
+		}
+		if r, err := (clickhousedb.OrderStatsQuery{UserID: 7}).Run(ctx, db); (err != nil && strings.Contains(err.Error(), "the setting extremes is on")) != (proto == "native") {
+			t.Errorf("%s: one row %+v, %v", proto, r, err)
 		}
 	}
 }
