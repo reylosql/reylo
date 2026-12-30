@@ -9,7 +9,7 @@ import (
 	"iter"
 )
 
-const insertUsersRowsSQL = `insert into users ("email", "name", "bio", "avatar") SELECT "reylo.e".value ->> '$."email"', "reylo.e".value ->> '$."name"', "reylo.e".value ->> '$."bio"', unhex("reylo.e".value ->> '$."avatar"') FROM json_each(?) AS "reylo.e" WHERE true ORDER BY "reylo.e".key returning id`
+const insertUsersRowsSQL = `insert into users ("email", "name", "bio", "avatar") SELECT coalesce("reylo.e".value ->> '$."email"', json('null for a not null member')), coalesce("reylo.e".value ->> '$."name"', json('null for a not null member')), "reylo.e".value ->> '$."bio"', unhex("reylo.e".value ->> '$."avatar"') FROM json_each(?) AS "reylo.e" WHERE true ORDER BY "reylo.e".key returning id`
 
 // InsertUsersRowsQuery is the statement in insert_users_rows.sql, with its parameters.
 type InsertUsersRowsQuery struct {

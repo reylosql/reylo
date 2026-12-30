@@ -557,6 +557,14 @@ jobs:
         env:
           PG_CONTAINER: ${{ job.services.postgres.id }}
         run: docker exec "$PG_CONTAINER" sh -c 'apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql-18-postgis-3 > /dev/null'
+      # What Go's checks of a JSON parameter are held to, at the commit lab/json-schema-suite holds TypeScript's to.
+      - name: Fetch the JSON Schema Test Suite
+        run: |
+          commit=$(sed -n 's/^const COMMIT = "\(.*\)";$/\1/p' lab/json-schema-suite/run.ts)
+          git init -q "$RUNNER_TEMP/suite"
+          git -C "$RUNNER_TEMP/suite" fetch -q --depth 1 https://github.com/json-schema-org/JSON-Schema-Test-Suite.git "$commit"
+          git -C "$RUNNER_TEMP/suite" checkout -q FETCH_HEAD
+          echo "REYLO_JSON_SCHEMA_SUITE=$RUNNER_TEMP/suite" >> "$GITHUB_ENV"
       - name: Test the generator
         working-directory: go
         run: |

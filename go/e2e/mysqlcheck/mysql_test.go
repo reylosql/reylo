@@ -122,6 +122,12 @@ func mysqlRun(t *testing.T, dsn string) {
 	} else if n, err := (mysqldb.InsertEventsQuery{Events: []mysqldb.InsertEventsEvent{{Payload: e.Payload}}}).Run(ctx, db); err != nil || n != 1 {
 		t.Fatalf("insert events: %d %v", n, err)
 	}
+	// A key with a field of its own is given there or nowhere, whether or not the field is set.
+	twice := mysqldb.InsertEventsEvent{}
+	twice.Payload.Kind, twice.Payload.AdditionalProperties = mysqldb.EventPayloadKindKey, map[string]json.RawMessage{"x": json.RawMessage(`"seven"`)}
+	if _, err := (mysqldb.InsertEventsQuery{Events: []mysqldb.InsertEventsEvent{twice}}).Run(ctx, db); err == nil || !strings.Contains(err.Error(), `AdditionalProperties holds the key "x", which has a field of its own`) {
+		t.Fatalf("a key given beside its field: %v", err)
+	}
 	var same bool
 	if err := db.QueryRowContext(ctx, "select a.payload = b.payload and a.payload = c.payload from events a, events b, events c where a.id = 1 and b.id = 2 and c.id = 3").Scan(&same); err != nil || !same {
 		t.Fatalf("written back as %s (%v)", doc, err)
@@ -253,6 +259,16 @@ func TestErrors(t *testing.T) {
 	_, err = mysqldb.InsertUserQuery{Email: "e@x", Name: "E", Role: mysqldb.InsertUserRoleAdmin, Balance: "1"}.Run(ctx, conn)
 	if own := (*driver.MySQLError)(nil); !errors.As(err, &own) || own.Number != 1062 {
 		t.Errorf("an email twice: %v", err)
+	}
+	// A TINYINT(1) holds any number of its width, and only 1 and 0 are truth values.
+	if _, err := conn.ExecContext(ctx, "update users set active = 5 where id = ?", list[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := (mysqldb.GetUserQuery{ID: list[0].ID}).Run(ctx, conn); err == nil || !strings.Contains(err.Error(), `"active"`) {
+		t.Errorf("an active of 5 read as %+v %v", r, err)
+	}
+	if _, err := conn.ExecContext(ctx, "update users set active = 1 where id = ?", list[0].ID); err != nil {
+		t.Fatal(err)
 	}
 	// A temporary table hides the one of its name, and has no key.
 	if _, err := conn.ExecContext(ctx, "create temporary table users as select u.* from users u, (select 1 union all select 2) twice"); err != nil {

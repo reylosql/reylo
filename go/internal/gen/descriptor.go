@@ -5,6 +5,14 @@ import (
 	"strings"
 )
 
+// line is what the engine prints of a statement for this generator (Format::Generator in engine/cli/src/analyze.rs): its
+// file, its descriptor, and by a parameter's name the JSON Schemas its casts write.
+type line struct {
+	File       string                `json:"file"`
+	Descriptor Descriptor            `json:"descriptor"`
+	Casts      map[string][]JSONCast `json:"casts"`
+}
+
 // Descriptor is one statement's type descriptor, as `reylo analyze --format json` prints it
 // (https://reylo.dev/docs/typedefs). Only what the generator reads is declared.
 type Descriptor struct {
@@ -102,6 +110,15 @@ type Slot struct {
 	// A struct's field for every key a pattern matches, in place of a name; nil on a named field,
 	// since an empty pattern is one too.
 	Pattern *string `json:"pattern"`
+	// A parameter's: the JSON Schemas its casts write, which no database checks and the format leaves out
+	// (line.Casts).
+	JSONCasts []JSONCast `json:"-"`
+}
+
+// JSONCast is the JSON Schema a cast writes, of a whole parameter, or of a row's member.
+type JSONCast struct {
+	Member string          `json:"member"`
+	Schema json.RawMessage `json:"schema"`
 }
 
 // Type is a type of the descriptor; Kind says which fields mean anything.
