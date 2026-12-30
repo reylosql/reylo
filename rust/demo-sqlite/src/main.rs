@@ -47,6 +47,14 @@ mod insert_users {}
 #[reylo::sql("select u.id, u.name from :user::row(id integer not null, name text not null) as u")]
 mod read_user_row {}
 
+/// The same, from a type of the crate's own.
+#[reylo::sql("select u.id, u.name from :user::row(id integer not null, name text not null) as u")]
+mod own_user {
+    pub struct Params {
+        pub user: reylo::serde_json::Value,
+    }
+}
+
 /// Columns declared a date or a time, whose text and the parameter's `datetime()` writes in one form.
 #[reylo::sql("select day, starts, created_at, at from events where datetime(created_at, 'subsec') < datetime(:before, 'subsec') order by id")]
 mod events_before {}
@@ -160,6 +168,12 @@ async fn main() -> Result<(), sqlx::Error> {
 
     let single = read_user_row::Query { user: read_user_row::User { id: 7, name: "ada".into() } }.run(&pool).await?.expect("row");
     assert_eq!((single.id, single.name.as_str()), (7, "ada"));
+    // A list where `::row` takes one object would write a row of NULLs.
+    let own = |user| own_user::Query { user };
+    let bob = reylo::serde_json::json!({ "id": 8, "name": "bob" });
+    assert_eq!(own(bob.clone()).run(&pool).await?.expect("row").name, "bob");
+    let refused = own(reylo::serde_json::json!([bob])).run(&pool).await.unwrap_err().to_string();
+    assert!(refused.contains("the parameter user: invalid type: sequence, expected a map"), "{refused}");
     println!("10. ::rows      {} inserted, {single:?}", inserted.len());
 
     let before = "2027-01-01T00:00:00Z".parse::<Timestamp>().unwrap().to_string();

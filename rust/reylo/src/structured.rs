@@ -96,13 +96,13 @@ pub enum Rule {
 }
 
 /// The structured parameter `name` as [`json_text`] writes it, of the crate's own type, each of `members` held
-/// to its rule in every row.
+/// to its rule in every row: `many` for `::rows(…)`, a list of them, and one alone for `::row(…)`.
 #[doc(hidden)]
-pub fn own_rows<T: Serialize + ?Sized>(name: &str, members: &[(&str, Rule)], value: &T) -> JsonText {
+pub fn own_rows<T: Serialize + ?Sized>(name: &str, many: bool, members: &[(&str, Rule)], value: &T) -> JsonText {
     type Row<'a> = std::collections::HashMap<String, &'a serde_json::value::RawValue>;
     let check = || {
         let text = serde_json::to_string(value).map_err(|e| e.to_string())?;
-        let rows: Vec<Row> = if text.starts_with('[') { serde_json::from_str(&text) } else { serde_json::from_str(&text).map(|row| vec![row]) }.map_err(|e| e.to_string())?;
+        let rows: Vec<Row> = if many { serde_json::from_str(&text) } else { serde_json::from_str(&text).map(|row| vec![row]) }.map_err(|e| e.to_string())?;
         for (i, row) in rows.iter().enumerate() {
             for (member, rule) in members {
                 let value = row.get(*member).map(|value| value.get());
