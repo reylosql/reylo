@@ -743,9 +743,12 @@ pub const FUNCTIONS_QUERY: &str = "SELECT p.proname::pg_catalog.text, pg_catalog
 pub const SET_RETURNING_OPERATORS_QUERY: &str = "SELECT DISTINCT o.oprname::pg_catalog.text FROM pg_catalog.pg_operator o \
     JOIN pg_catalog.pg_proc p ON p.oid OPERATOR(pg_catalog.=) o.oprcode::pg_catalog.oid WHERE p.proretset";
 
-/// Every operator some function that is not immutable implements.
+/// Every operator some function that is not immutable implements, and a NULL where such a function of a
+/// user's is a cast's that the server runs unwritten (implicit, or an assignment's, as a boolean's is).
 pub const MUTABLE_OPERATORS_QUERY: &str = "SELECT DISTINCT o.oprname::pg_catalog.text FROM pg_catalog.pg_operator o \
-    JOIN pg_catalog.pg_proc p ON p.oid OPERATOR(pg_catalog.=) o.oprcode::pg_catalog.oid WHERE p.provolatile OPERATOR(pg_catalog.<>) 'i'::pg_catalog.\"char\"";
+    JOIN pg_catalog.pg_proc p ON p.oid OPERATOR(pg_catalog.=) o.oprcode::pg_catalog.oid WHERE p.provolatile OPERATOR(pg_catalog.<>) 'i'::pg_catalog.\"char\" \
+    UNION ALL SELECT NULL::pg_catalog.text WHERE EXISTS (SELECT 1 FROM pg_catalog.pg_cast c JOIN pg_catalog.pg_proc p ON p.oid OPERATOR(pg_catalog.=) c.castfunc \
+      WHERE c.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND c.castcontext OPERATOR(pg_catalog.<>) 'e'::pg_catalog.\"char\" AND p.provolatile OPERATOR(pg_catalog.<>) 'i'::pg_catalog.\"char\")";
 
 /// The functions one argument can call, as `(x).f` and `t.f` do where the value has no field `f`
 /// (none that takes `internal`, which no SQL value is),
@@ -4397,8 +4400,8 @@ fn value_type(value: &protobuf::Node, catalog: &Catalog, type_of: &dyn Fn(&proto
         Some(NodeEnum::TypeCast(t)) => {
             // A domain in another schema can share a built-in's name but compare as a
             // different type. Only pg_catalog or an unambiguous short name identifies it.
-            let name = t.type_name.as_ref().filter(|n| n.array_bounds.is_empty() && !n.setof && !n.pct_type).and_then(|n| {
-                infer::builtin_name(&n.names).filter(|name| n.names.len() == 2 || catalog.names_built_in_type(name))
+            let name = t.type_name.as_ref().and_then(|n| {
+                infer::scalar_name(n).filter(|name| n.names.len() == 2 || catalog.names_built_in_type(name))
             });
             match name.and_then(|n| CAST_TYPES.iter().find(|(c, _)| *c == n).map(|(_, o)| *o)) {
                 Some(o) => ValueType::Is(o),
