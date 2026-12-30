@@ -32,13 +32,13 @@ mod add_order {}
 #[sql("insert into users (id, name, email, role, tags, token, ip, country, born, created_at) select {id:UInt64}, {name:String}, {email:Nullable(String)}, {role:Enum8('admin' = 1, 'member' = 2)}, {tags:Array(String)}, {token:UUID}, {ip:IPv4}, {country:FixedString(2)}, {born:Nullable(Date32)}, {at:DateTime64(3, 'UTC')}")]
 mod add_user {}
 
-#[sql("select id, name from users where role in {roles:Array(Enum8('admin' = 1, 'member' = 2))} and name like :like::String order by id")]
+#[sql("select id, name from users where role in {roles:Array(Enum8('admin' = 1, 'member' = 2))} and name like {like:String} order by id")]
 mod with_roles {}
 
 #[sql("select number from numbers(100000)")]
 mod numbers {}
 
-#[sql("select total from orders where id = {id:UInt64} and total = {total:Decimal(12, 2)}")]
+#[sql("select total from orders where id = :id::UInt64 and total = :total::Decimal(12, 2)")]
 mod exactly {}
 
 /// An id of the app's own type.

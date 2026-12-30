@@ -27,6 +27,7 @@ use std::marker::PhantomData;
 
 /// JSON text bound to a parameter the statement reads as JSON (`::row(…)` and `::rows(…)`).
 #[doc(hidden)]
+#[cfg_attr(not(any(feature = "_sqlx", feature = "tokio_postgres_0_7", feature = "tiberius_0_13")), allow(dead_code))]
 pub struct JsonText(pub(crate) Result<String, String>);
 
 /// Serializes `value` into [`JsonText`] for binding as one JSON parameter.

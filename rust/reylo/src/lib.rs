@@ -29,7 +29,7 @@ pub mod document;
 mod enums;
 mod exact;
 // What reads a date's text, which only a date library's feature calls.
-#[cfg_attr(not(any(feature = "chrono", feature = "_time")), allow(dead_code))]
+#[cfg_attr(not(all(any(feature = "chrono", feature = "_time"), any(feature = "_sqlx", feature = "tokio_postgres_0_7", feature = "tiberius_0_13"))), allow(dead_code))]
 mod moment;
 mod structured;
 #[cfg(feature = "postgres")]
@@ -193,7 +193,8 @@ pub mod sqlx {
 }
 
 /// Finds each of a statement's `columns` in a row by its name, or says they are where the statement has them:
-/// the name of one the row lacks, or has twice, with why.
+/// the name of one the row lacks, or has twice, with why. ClickHouse's rows find theirs with their types (src/ch.rs).
+#[cfg(any(feature = "_sqlx", feature = "tokio_postgres_0_7", feature = "tiberius_0_13"))]
 fn find<'r, 'c>(row: impl Iterator<Item = &'r str> + Clone, columns: impl Iterator<Item = &'c str> + Clone) -> Result<Option<Vec<usize>>, (String, Option<&'static str>)> {
     // No two of a statement's columns share a name.
     if row.clone().eq(columns.clone()) {

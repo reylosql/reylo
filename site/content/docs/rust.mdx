@@ -806,6 +806,8 @@ let quick = client.clone().with_setting("max_execution_time", "5");
 let stats = order_stats::Query { user: 1 }.run(&quick).await?;
 ```
 
+### Writes [#clickhouse-writes]
+
 Each parameter takes the type written for it, and a list of tuples is a `Vec` of structs:
 
 ```rust
