@@ -465,7 +465,7 @@ func reyloCHMap[K comparable, V any](key func(K, bool) (string, error), value fu
 	}
 }
 `},
-	"reyloCHRows": {imports: []string{"context", "errors", "fmt", "github.com/ClickHouse/clickhouse-go/v2/lib/driver", "reflect", "slices"}, needs: []string{"reyloCHShape"}, src: `// reyloCHColumn is a column's name and the shape of its type.
+	"reyloCHRows": {imports: []string{"context", "errors", "fmt", "github.com/ClickHouse/clickhouse-go/v2/lib/driver", "reflect", "slices", "strings"}, needs: []string{"reyloCHShape"}, src: `// reyloCHColumn is a column's name and the shape of its type.
 type reyloCHColumn struct{ name, shape string }
 
 // reyloCHRows are rows whose Scan fills columns by their names, wherever a select * has them, and which end before those
@@ -551,6 +551,12 @@ func (r *reyloCHRows) columns(want []reyloCHColumn) error {
 			return fmt.Errorf("column %q is %s, not the %s it was when this code was generated: generate it again", c.name, types[at].DatabaseTypeName(), c.shape)
 		}
 		places[i], inPlace = at, inPlace && at == i
+	}
+	for i, name := range names {
+		// A name that two of a join's tables have is the first's, and the other's is its table's too: orders.id beside id.
+		if bare := name[strings.LastIndex(name, ".")+1:]; bare != name && !slices.Contains(places, i) && slices.ContainsFunc(want, func(c reyloCHColumn) bool { return c.name == bare }) {
+			return fmt.Errorf("the statement returned a column %q that it didn't when this code was generated, so %q may be another table's now: generate it again", name, bare)
+		}
 	}
 	if !inPlace {
 		r.places = places

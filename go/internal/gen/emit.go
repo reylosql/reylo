@@ -193,9 +193,11 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 
 	if p.target == chLib {
 		// What a value is read from is often left for Go to infer, and then its type isn't in the file.
-		text := strings.Join(slices.Concat(params, rowFields, f.decls, []string{body}), "")
+		text := goStrings.ReplaceAllString(strings.Join(slices.Concat(params, rowFields, f.decls, []string{body}), ""), "")
 		maps.Copy(f.imports, f.known)
-		maps.DeleteFunc(f.imports, func(imp string, _ bool) bool { return !strings.Contains(text, path.Base(imp)+".") })
+		maps.DeleteFunc(f.imports, func(imp string, _ bool) bool {
+			return !regexp.MustCompile(`\b` + regexp.QuoteMeta(path.Base(imp)) + `\.[A-Z]`).MatchString(text)
+		})
 	}
 
 	var b strings.Builder
@@ -1051,6 +1053,9 @@ func importLines(imports map[string]bool) string {
 	}
 	return b.String()
 }
+
+// goStrings are the strings and the tags of generated code, whose text may read as a package's name, and its comments.
+var goStrings = regexp.MustCompile("`[^`]*`|\"(?:[^\"\\\\\n]|\\\\.)*\"|//[^\n]*")
 
 func sortedImports(imports map[string]bool) []string {
 	var std, other []string

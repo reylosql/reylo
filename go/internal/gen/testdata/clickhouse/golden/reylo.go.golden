@@ -574,6 +574,12 @@ func (r *reyloCHRows) columns(want []reyloCHColumn) error {
 		}
 		places[i], inPlace = at, inPlace && at == i
 	}
+	for i, name := range names {
+		// A name that two of a join's tables have is the first's, and the other's is its table's too: orders.id beside id.
+		if bare := name[strings.LastIndex(name, ".")+1:]; bare != name && !slices.Contains(places, i) && slices.ContainsFunc(want, func(c reyloCHColumn) bool { return c.name == bare }) {
+			return fmt.Errorf("the statement returned a column %q that it didn't when this code was generated, so %q may be another table's now: generate it again", name, bare)
+		}
+	}
 	if !inPlace {
 		r.places = places
 	}

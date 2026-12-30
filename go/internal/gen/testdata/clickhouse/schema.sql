@@ -36,3 +36,4 @@ create table orders (
   either Variant(UInt64, String)
 ) engine = MergeTree order by (user_id, id) settings allow_experimental_variant_type = 1;
 create view ten_billion as select number from numbers(10000000000);
+create table flows (id UInt64, hosts Map(String, IPv4), net Nested(name String, bytes UInt64), at Nested(time String)) engine = MergeTree order by id;

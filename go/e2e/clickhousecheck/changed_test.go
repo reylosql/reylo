@@ -219,3 +219,26 @@ func TestKeys(t *testing.T) {
 		}
 	}
 }
+
+// TestJoined gives the first table of a join a column that the second's was read by, whose name it then takes.
+func TestJoined(t *testing.T) {
+	db, ctx := open(t, "native", nil), context.Background()
+	for _, q := range []string{"truncate table flows", "truncate table users", "insert into flows (id) values (1)", "insert into users (id, name) values (1, 'the user')"} {
+		if err := db.Exec(ctx, q); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if rows, err := (clickhousedb.JoinFlowsQuery{}).Run(ctx, db); err != nil || len(rows) != 1 || rows[0].Name != "the user" {
+		t.Fatalf("%+v %v", rows, err)
+	}
+	if err := db.Exec(ctx, "alter table flows add column name String default 'the flow'"); err != nil {
+		t.Fatal(err)
+	}
+	rows, err := clickhousedb.JoinFlowsQuery{}.Run(ctx, db)
+	if err == nil || !strings.Contains(err.Error(), `returned a column "u.name" that it didn't when this code was generated`) {
+		t.Errorf("%+v %v", rows, err)
+	}
+	if err := db.Exec(ctx, "alter table flows drop column name"); err != nil {
+		t.Fatal(err)
+	}
+}

@@ -163,6 +163,9 @@ select id from orders where placed_on >= cast(:since as text)
 - **A `BFloat16` parameter** takes a `float32` that is one, and any other is an error, since ClickHouse would cut it. To have it cut, write `{v:Float32}::BFloat16`.
 - **A date on a day that the server's time zone skipped**, as Samoa did 2011-12-30, is an error when it's read, and so is the day beside it, since clickhouse-go gives both as one time.
 - **The setting `extremes`** is an error over the native protocol, where clickhouse-go gives its two rows as the statement's own. A `DBTX` of your own that wraps the driver's rows hides that, so leave the setting off there.
+- **The setting `send_progress_in_http_headers`** hides a failed write over HTTP: clickhouse-go returns no error, with part of the rows stored. Leave it off for statements that write, or use the native protocol.
+- **A type Reylo doesn't read on ClickHouse**, as `JSON`, `Dynamic`, `Time` and an interval are, stops the run and says what to select instead, as `toJSONString(x)`.
+- **An empty list inside another one** of three dimensions or more, as `[[]]` for an `Array(Array(Array(T)))` or a `MultiPolygon`, is an error of the server's as a parameter.
 - **Over HTTP**, ClickHouse takes 128 KiB of a parameter's text, unless its `http_max_field_value_size` says otherwise. The native protocol takes any.
 - **A `DateTime64(8)`** before 1970 or after 2922 is an error when it's read, since clickhouse-go gives another time for each. Select it as `toString(x)`.
 - **A time in the second before 1970** is an error for a parameter whose type doesn't name UTC, as `DateTime64(3, 'UTC')` does. ClickHouse would lose its sign.

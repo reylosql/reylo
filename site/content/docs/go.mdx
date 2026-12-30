@@ -970,5 +970,6 @@ Driver details to keep in mind:
 - **ClickHouse date ranges:** A `Date32` or `DateTime64` parameter takes 1900 to 2299. Outside it, some servers store another date, so it's an error.
 - **ClickHouse `BFloat16`:** A parameter that would be cut is an error. To cut it, write `{v:Float32}::BFloat16`.
 - **ClickHouse over HTTP:** The server takes 128 KiB per parameter by default. Use the native protocol for long lists.
+- **ClickHouse writes over HTTP:** Leave `send_progress_in_http_headers` off for them. With it on, the driver returns no error for a write that fails.
 - **ClickHouse `extremes`:** Turn this setting off for Reylo's queries. On the native protocol, the driver returns its rows as yours, so the query fails.
 - **ClickHouse `DateTime64(8)`:** The driver gives two times 2,922 years apart as one. Reading a time before 1970 or after 2922 at that precision is an error, so select it as `toString(x)`.
