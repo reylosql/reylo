@@ -58,6 +58,8 @@ Run the deploy before your new code goes live. When two deploys run at once:
 - **On [Aurora DSQL](https://reylo.dev/docs/aurora-dsql#migrations),** the second is refused.
 - **On [Turso Cloud](https://reylo.dev/docs/turso#migrations),** the second waits if it's on the same machine. From another machine, it's refused.
 
+To keep development commands off production, [protect it](https://reylo.dev/docs/migrate/cli#protect) once with `reylo db protect`.
+
 On a rollback, an older release warns, runs nothing, and still starts. Queries that read what newer migrations changed fail when they run.
 
 Your old code keeps serving while the deploy runs. Drop a column only once no running code reads it. To check, lint a checkout of the deployed release (such as `git worktree add live <tag>`) against the migrated schema:
