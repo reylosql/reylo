@@ -197,7 +197,7 @@ test("SQL Server: a value inside JSON is the value a column of its type is", { s
   const each = `select id, wall, old, short, day, clock, small, (select m.id, m.at, m.wall, m.old, m.short, m.day, m.clock, m.small for json path, without_array_wrapper) as doc from moments m order by small\n`;
   try {
     const declared = await declarations(project(own.url, "mssql"), { "each.sql": each });
-    assert.match(row(declared["each.sql"]!), /doc: \{ id: bigint; at\?: Temporal\.ZonedDateTime; wall\?: Temporal\.PlainDateTime; old\?: Temporal\.PlainDateTime; short\?: Temporal\.PlainDateTime; day\?: Temporal\.PlainDate; clock\?: Temporal\.PlainTime; small\?: number \} \}$/);
+    assert.match(row(declared["each.sql"]!), /doc: \{ id: bigint; at\?: Temporal\.ZonedDateTime; wall\?: Temporal\.PlainDateTime; old\?: Temporal\.PlainDateTime; short\?: Temporal\.PlainDateTime; day\?: Temporal\.PlainDate; clock\?: Temporal\.PlainTime; small\?: number \} \| null \}$/);
     await closeSessions();
     const rows = (await on(own.pool).run(await built(project(own.url, "mssql"), "each", each))) as any[];
     for (const { doc: { at: _, ...doc }, ...columns } of rows) assert.deepEqual(shown(doc), shown(columns));

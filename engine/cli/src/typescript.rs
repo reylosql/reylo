@@ -2136,7 +2136,7 @@ struct Item {
 
 /// As in src/type-format.ts, a generic is one name. Brackets in a literal or doc comment are text.
 fn tokenize(text: &str) -> Option<Vec<&str>> {
-    static TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"/\*\*[\s\S]*?\*/|"(?:[^"\\]|\\.)*"|-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?|[A-Za-z_$][A-Za-z0-9_$]*(<)?|\.\.\.|\[\]|[{}()\[\]|;:?,]|(\S)"#).unwrap());
+    static TOKEN: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"/\*\*[\s\S]*?\*/|"(?:[^"\\]|\\.)*"|-?[0-9]+(?:\.[0-9]+)?(?:[eE][+-]?[0-9]+)?n?|[A-Za-z_$][A-Za-z0-9_$]*(<)?|\.\.\.|\[\]|[{}()\[\]|;:?,]|(\S)"#).unwrap());
     let mut tokens = Vec::new();
     let mut depth = 0;
     let mut start = 0;
@@ -2630,6 +2630,7 @@ mod tests {
         );
         assert_eq!(printed(&a, Dialect::Postgres, &Default::default()).returns, "{\n  /** The user's id */\n  identifier: number;\n  email_address: string;\n}[]");
         assert_eq!(format_type("{ a: string; b: number }", 10), "{\n  a: string;\n  b: number;\n}");
+        assert_eq!(format_type("{ version: 2n; kinds: (1n | -2n)[] }", 26), "{\n  version: 2n;\n  kinds: (1n | -2n)[];\n}");
         assert_eq!(format_type(r#"import("geojson").Point & { srid: number }"#, 10), r#"import("geojson").Point & { srid: number }"#);
     }
 
@@ -2712,15 +2713,15 @@ mod tests {
         let number = json!({ "type": "number", "format": "decimal" });
         assert_eq!(read(&list(json!([object(json!({ "p": number })), number])), "string"), "({ p: string } | string)[]");
         assert_eq!(read(&list(json!([number, int32])), "string"), "string[]");
-        assert_eq!(read(&list(json!([object(json!({ "p": number, "id": { "type": "integer", "format": "int64" } })), object(json!({ "p": int32 })), { "type": "string" }])), "string"), "({ p: string; id: number } | { p: string } | string)[]");
+        assert_eq!(read(&list(json!([object(json!({ "p": number, "id": { "type": "integer", "format": "int64" } })), object(json!({ "p": int32 })), { "type": "string" }])), "string"), "({ p: string; id: bigint } | { p: string } | string)[]");
         assert_eq!(read(&list(json!([object(json!({ "p": number })), object(json!({ "n": int32 })), { "type": "string" }])), "string"), "({ p: string } | { n: number } | string)[]");
         assert_eq!(read(&list(json!([number, { "type": "null" }, { "type": "string" }])), "string"), "(string | null)[]");
         // Beside JSON of any type it is the number JSON gives.
         assert_eq!(read(&list(json!([object(json!({ "p": number })), object(json!({ "p": true }))])), "string"), "({ p: number } | { p: Json })[]");
         assert_eq!(schema_type(&decimal, false, false, None), r#"{ n: number | "NaN" | "Infinity" | "-Infinity"; d: number | null }"#);
         assert_eq!(read(&json!({ "type": "number", "format": "decimal", "enum": [1.5, 2] }), "string"), "1.5 | 2");
-        // A document that is a lone number is that JSON number, whose text no reader keeps.
-        assert_eq!(read(&decimal["properties"]["n"], "string"), r#"number | "NaN" | "Infinity" | "-Infinity""#);
+        // A document that is a lone number is read from its own text.
+        assert_eq!(read(&decimal["properties"]["n"], "string"), "string");
         // A signature over a codec's class is no `Json`.
         assert_eq!(read(&json!({ "type": "object", "properties": { "a": { "type": "string" } }, "required": ["a"], "additionalProperties": number }), "big.js"), "{ a: string; [key: string]: unknown }");
         assert!(!is_decimal_schema(json!({ "type": "number", "format": "decimal", "enum": [1.5, 2] }).as_object().unwrap()));

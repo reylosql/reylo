@@ -218,7 +218,7 @@ export function leafCodec(t: EngineType, dialect: Dialect, codecs: Codecs): Code
  */
 export function textCodec(format: unknown, dialect: Dialect, codecs: Codecs): JsonText | undefined {
   const named = typeof format === "string" && Object.hasOwn(FORMATS, format) ? FORMATS[format]! : undefined;
-  const f = named === "instant" && dialect === "sqlserver" ? "zoned_datetime" : named;
+  const f = format === "date-time" && dialect === "sqlserver" ? "zoned_datetime" : named;
   return f !== undefined && codecs[f] !== undefined && codecs[f] !== "string" ? f : undefined;
 }
 const FORMATS: Readonly<Record<string, JsonText>> = {
