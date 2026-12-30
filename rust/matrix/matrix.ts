@@ -5,9 +5,11 @@
 //
 // REYLO_TEST_PG and REYLO_TEST_MYSQL name the servers, on which it makes a database `rust_matrix`, and
 // REYLO_ENGINE_PATH the reylo binary, else target/debug/reylo. MySQL's client is the one in MYSQL_CONTAINER,
-// else the one on the PATH. Each value is exact, refused with a reason, or wrong, which fails the run; JSON with
-// no schema, whose numbers Rust reads as an f64, is counted apart. results/ holds each run's counts and every
-// value that isn't exact, and a run that differs from it fails; --bless writes it.
+// else the one on the PATH. A value read is exact where it goes back through a parameter as the text the database
+// had, and one written where the database stores that text. Each value in each place is exact, refused with a
+// reason, or wrong, as one that didn't run is, which fails the run; JSON with no schema, whose numbers Rust reads
+// as an f64, is counted apart. results/ holds each run's counts and every value that isn't exact, and a run that
+// differs from it fails; --bless writes it.
 //
 // The process, the session and the values are each in a time zone of their own, and the program runs twice: with
 // sqlx's statements kept prepared, and with none, as a pooler in transaction mode needs.
@@ -70,6 +72,7 @@ for (const [k, c] of Object.entries(cases)) {
   const add = (place: string, sql: string) => statements.set(`${k}_${place}`, sql);
   if (dialect === "postgres") {
     add("column", `select v, v::text || '' as text from t_${k} where id = :id::int`);
+    if (c.through) add("through", `select ${c.through} as v, v::text || '' as text from t_${k} where id = :id::int`);
     add("param", `select (:v::${c.type})::text as text`);
     add("array", `select array[v, null] as v, array[v]::text as text from t_${k} where id = :id::int`);
     add("array_param", `select (:v::${c.type}[])::text as text`);
@@ -110,8 +113,9 @@ ${dialect === "postgres" ? 'pgvector = { version = "0.4", features = ["halfvec"]
 if (sqlx === "0.9") writeFileSync(path.join(app, "Cargo.lock"), readFileSync(path.join(root, "Cargo.lock")));
 
 // The modules, without the statements Reylo refuses, each kept with its reason.
-type Outcome = { type: string; value: string; place: string; result: "exact" | "refused" | "wrong" | "schemaless"; why: string };
+type Outcome = { type: string; value: string; place: string; result: "exact" | "refused" | "wrong" | "schemaless"; why: string; times: number };
 const outcomes: Outcome[] = [];
+const typeOf = (file: string) => Object.keys(cases).filter((k) => file.startsWith(`${k}_`)).sort((a, b) => b.length - a.length)[0]!;
 for (;;) {
   const run = spawnSync(reylo, ["generate:rust-sqlx", "sql", "--out", "src/queries.rs"], { cwd: app, encoding: "utf8", env: { ...process.env, DATABASE_URL: url } });
   if (run.status === 0) break;
@@ -119,51 +123,58 @@ for (;;) {
   if (/enable reylo's/.test(`${run.stdout}${run.stderr}`)) throw new Error(`a library is off:\n${run.stdout}${run.stderr}`);
   if (!refused.length) throw new Error(`reylo generate failed:\n${run.stdout}${run.stderr}`);
   for (const [, file, why] of refused) {
-    const type = Object.keys(cases).filter((k) => file!.startsWith(`${k}_`)).sort((a, b) => b.length - a.length)[0]!;
-    outcomes.push({ type, value: "every value", place: file!.slice(type.length + 1), result: "refused", why: why! });
+    const type = typeOf(file!);
+    outcomes.push({ type, value: "every value", place: file!.slice(type.length + 1), result: "refused", why: why!, times: cases[type]!.values.length });
     rmSync(path.join(app, "sql", `${file}.sql`));
   }
 }
 
-// The program: for each value, what its column gives, and that value back through each parameter.
-const literal = (text: string) => JSON.stringify(text).replace(/\\u([0-9a-f]{4})/g, "\\u{$1}");
+// The program: for each value, what each place gives, and that value back through each parameter.
+const literal = (text: string) => JSON.stringify(text).replace(/\\\\|\\u([0-9a-f]{4})/g, (escape, code?: string) => (code ? `\\u{${code}}` : escape));
 const pascal = (text: string) => text.replace(/(?:^|_)(\w)/g, (_, c: string) => c.toUpperCase());
 const functions: string[] = [];
 for (const [k, c] of Object.entries(cases)) {
   const has = (place: string) => statements.has(`${k}_${place}`);
-  if (!has("column")) continue;
   const at = (place: string) => `queries::${k}_${place}`;
   const { param: given = "v.clone()", member = "v.clone()", element = "v" } = c.pass ?? {};
   const param = typeof given === "string" ? given : given[chrono ? "chrono" : "jiff"];
-  const lines: string[] = [];
-  if (dialect === "postgres") {
-    lines.push(`let row = match (${at("column")}::Query { id }).run(db).await { Ok(row) => row.unwrap(), Err(e) => { say("column", Err(e.to_string())); return } };`, `let (v, text) = (row.v, row.text.text());`, `say("column", Ok(()));`);
-    if (has("param")) lines.push(`{ let v = v.clone(); say("param", same(&text, ${at("param")}::Query { v: ${param} }.run(db).await.map(|r| r.text.text()))); }`);
-    if (has("member")) lines.push(`{ let v = v.clone(); say("member", same(&text, ${at("member")}::Query { input: ${at("member")}::Input { v: ${member} } }.run(db).await.map(|r| r.map(|r| r.text.text()).text()))); }`);
-    if (has("record_member")) lines.push(`{ let v = v.clone(); let pair = ${at("record_member")}::Pair${pascal(k)} { n: Some(1), v: Some(${member}) }; say("record_member", same(&text, ${at("record_member")}::Query { input: ${at("record_member")}::Input { pair } }.run(db).await.map(|r| r.map(|r| r.text.text()).text()))); }`);
-  } else {
-    const text = `select cast(${dialect === "sqlite" ? "typeof(v) || ' ' || quote(v)" : c.text ?? "v"} as ${dialect === "mysql" ? "char" : "text"})`;
-    const stored = (place: string) => `match done { Ok(_) => same(&text, sqlx::query_scalar(${literal(`${text} from w_${k} order by id desc limit 1`)}).fetch_one(db).await), Err(e) => Err(e.to_string()) }`.replace("done", place);
-    lines.push(`let text: String = sqlx::query_scalar(${literal(`${text} from t_${k} where id = ?`)}).bind(id).fetch_one(db).await.unwrap();`);
-    lines.push(`let row = match (${at("column")}::Query { id }).run(db).await { Ok(row) => row.unwrap(), Err(e) => { say("column", Err(e.to_string())); return } };`, `let v = row.v;`, `say("column", Ok(()));`);
-    if (has("param")) lines.push(`{ let v = v.clone(); let done = ${at("param")}::Query { v: ${param} }.run(db).await; say("param", ${stored("done")}); }`);
-    if (has("member")) lines.push(`{ let v = v.clone(); let done = ${at("member")}::Query { input: ${at("member")}::Input { v: ${member} } }.run(db).await; say("member", ${stored("done")}); }`);
-  }
-  // The places that read the value for themselves.
+  const one = (place: string, params: string) => `(${at(place)}::Query { ${params} }).run(db).await`;
+  // What the database has for the value, and for what each parameter makes of a Rust value `v` of it.
+  const text = dialect === "postgres" ? "v::text" : `cast(${dialect === "sqlite" ? "typeof(v) || ' ' || quote(v)" : c.text ?? "v"} as ${dialect === "mysql" ? "char" : "text"})`;
+  const stored = (done: string) => `match ${done} { Ok(_) => same(&text, sqlx::query_scalar(${literal(`select ${text} from w_${k} order by id desc limit 1`)}).fetch_one(db).await), Err(e) => Err(e.to_string()) }`;
+  const input = (place: string, member: string) => one(place, `input: ${at(place)}::Input { ${member} }`);
+  const pair = (v: string) => `same(&text, ${input("record_member", `pair: ${at("record_member")}::Pair${pascal(k)} { n: Some(1), v: Some(${v}) }`)}.map(|r| r.map(|r| r.text.text()).text()))`;
+  const writers: Record<string, string> = dialect === "postgres"
+    ? { param: `same(&text, ${one("param", `v: ${param}`)}.map(|r| r.text.text()))`, member: `same(&text, ${input("member", `v: ${member}`)}.map(|r| r.map(|r| r.text.text()).text()))`, record_member: pair(member) }
+    : { param: stored(one("param", `v: ${param}`)), member: stored(input("member", `v: ${member}`)) };
+  const writes = Object.entries(writers).filter(([place]) => has(place));
+  const errors = (places: string[]) => `Err(e) => for place in [${places.map(literal).join(", ")}] { say(place, Err(e.to_string())); }`;
   const reads: string[] = [];
-  if (has("array")) {
-    const back = has("array_param") ? `let v = v.into_iter().flatten().map(|v| ${element}).collect(); say("array_param", same(&row.text.text(), ${at("array_param")}::Query { v }.run(db).await.map(|r| r.text.text())));` : "";
-    reads.push(`match (${at("array")}::Query { id }).run(db).await { Ok(row) => { let row = row.unwrap(); let v = row.v; say("array", if v.len() == 2 && v[0].is_some() && v[1].is_none() { Ok(()) } else { Err("wrong: its elements".into()) }); ${back} } Err(e) => say("array", Err(e.to_string())) }`);
+  const source = has("column") ? "column" : "through";
+  if (!has(source) || !(writes.length || c.shown)) throw new Error(`nothing says whether a ${k} is read as it is`);
+  // A value read is exact where a parameter gives its text again, or it prints what it should.
+  const read = c.shown
+    ? `match [${c.shown.map(literal).join(", ")}][id as usize - 1] { shown if shown == v.to_string() => Ok(()), shown => Err(format!("wrong: {shown} was read as {v}")) }`
+    : "written.iter().find(|(_, result)| result.is_ok()).unwrap_or(&written[0]).1.clone()";
+  reads.push(`match ${one(source, "id")} { Ok(row) => { let v = row.unwrap().v; let written: Vec<(&str, Result<(), String>)> = vec![${writes.map(([place, write]) => `(${literal(place)}, { let v = v.clone(); ${write} })`).join(", ")}]; say(${literal(source)}, ${read}); for (place, result) in written { say(place, result); } } ${errors([source, ...writes.map(([place]) => place)])} }`);
+  // An array's and a row value's go back through a parameter of the same type.
+  for (const [place, to, write] of [
+    ["array", "array_param", `same(&row.text.text(), ${one("array_param", `v: vec![${element}]`)}.map(|r| r.text.text()))`],
+    ["record", "record_member", pair(element)],
+  ] as const) {
+    if (has(place) && !has(to)) throw new Error(`nothing says whether a ${k} in ${place} is read as it is`);
+    if (!has(place)) continue;
+    const v = place === "array" ? `let [Some(v), None] = <[_; 2]>::try_from(row.v).ok().unwrap() else { panic!("its elements") };` : "assert_eq!(row.pair.n, Some(1)); let v = row.pair.v.unwrap();";
+    reads.push(`match ${one(place, "id")} { Ok(row) => { let row = row.unwrap(); ${v} let result = ${write}; ${place === "array" ? `say("array_param", result.clone()); ` : ""}say(${literal(place)}, result); } ${errors(place === "array" ? [place, to] : [place])} }`);
   }
-  if (has("record")) reads.push(`say("record", match (${at("record")}::Query { id }).run(db).await { Ok(row) => if row.unwrap().pair.v.is_some() { Ok(()) } else { Err("wrong: None".into()) }, Err(e) => Err(e.to_string()) });`);
   if (has("json")) {
     const compared = dialect === "postgres" ? `let text = row.text.text(); let same = sqlx::query_scalar::<_, bool>("select $1::jsonb = $2::jsonb").bind(&back).bind(&text).fetch_one(db).await.unwrap();` : `let text: String = sqlx::query_scalar(${literal(`select cast(json_object('v', v) as char) from t_${k} where id = ?`)}).bind(id).fetch_one(db).await.unwrap(); let same = serde_json::from_str::<serde_json::Value>(&text).unwrap() == serde_json::from_str::<serde_json::Value>(&back).unwrap();`;
-    reads.push(`say("json", match (${at("json")}::Query { id }).run(db).await { Ok(row) => { let row = row.unwrap(); let back = serde_json::to_string(&row.doc).unwrap(); ${compared} if same { Ok(()) } else { Err(format!("wrong: {text} came back as {back}")) } } Err(e) => Err(e.to_string()) });`);
+    reads.push(`say("json", match ${one("json", "id")} { Ok(row) => { let row = row.unwrap(); let back = serde_json::to_string(&row.doc).unwrap(); ${compared} if same { Ok(()) } else { Err(format!("wrong: {text} came back as {back}")) } } Err(e) => Err(e.to_string()) });`);
   }
   functions.push(`async fn case_${k}(db: &Pool, id: Id, value: &str) {
     let say = |place: &str, result: Result<(), String>| say(${literal(k)}, value, place, result);
+    let text: String = sqlx::query_scalar(${literal(`select ${text} from t_${k} where id = ${dialect === "postgres" ? "$1" : "?"}`)}).bind(id).fetch_one(db).await.unwrap();
     ${reads.join("\n    ")}
-    ${lines.join("\n    ")}
 }`);
 }
 const pool = { postgres: "PgPool", mysql: "MySqlPool", sqlite: "SqlitePool" }[dialect as "postgres"];
@@ -208,16 +219,25 @@ if (kept !== unprepared) {
   throw new Error(`a statement that isn't kept prepared gives another value:\n${kept.split("\n").flatMap((line, i) => (line === other[i] ? [] : [`- ${line}`, `+ ${other[i]}`])).slice(0, 40).join("\n")}`);
 }
 for (const line of kept.trim().split("\n")) {
-  const outcome = JSON.parse(line) as Outcome;
+  const outcome = { ...(JSON.parse(line) as Outcome), times: 1 };
   if (outcome.result === "wrong" && cases[outcome.type]!.schemaless) outcome.result = "schemaless";
   outcomes.push(outcome);
 }
 
+// A value a statement takes and the program never sent there is wrong.
+const ran = new Set(outcomes.map((o) => `${o.type}_${o.place} ${o.value}`));
+for (const file of statements.keys()) {
+  const type = typeOf(file), place = file.slice(type.length + 1);
+  for (const value of cases[type]!.values) if (!ran.has(`${file} ${value}`)) outcomes.push({ type, value, place, result: "wrong", why: "it didn't run", times: 1 });
+}
+
 // The results: a line for each value and reason, with the places that share it.
-const count = (result: string) => outcomes.filter((o) => o.result === result).length;
+const count = (result: string) => outcomes.filter((o) => o.result === result).reduce((sum, o) => sum + o.times, 0);
 const lines = new Map<string, string[]>();
 for (const o of outcomes.filter((o) => o.result !== "exact")) {
-  const why = o.why.replace(/^error occurred while (?:de|en)coding (?:a value|column "?\w+"?): /, "").replace(/^Encoding argument \$\d+ failed: /, "").replace(/ \((?:from )?\w+\.sql\)$/, "");
+  const why = o.why.replace(/^error occurred while (?:de|en)coding (?:a value|column "?\w+"?): /, "").replace(/^Encoding argument \$\d+ failed: /, "").replace(/ \((?:from )?\w+\.sql\)$/, "")
+    // The line of the server's own source that raised it, which another release moves.
+    .replace(/^(error returned from database: .*) at line \d+$/, "$1");
   const key = `${o.result} | ${o.type} | ${o.value.length > 60 ? `${o.value.slice(0, 57)}...` : o.value.replaceAll("\n", "\\n")} | ${why.replaceAll("\n", " ")}`;
   lines.set(key, [...(lines.get(key) ?? []), o.place]);
 }

@@ -5,10 +5,12 @@
 export type Pass = { param?: string | { jiff: string; chrono: string }; member?: string; element?: string };
 /**
  * A type and its values. `check` is its column's, `text` the text MySQL compares two values of it by, and
- * `without` the places SQLite takes the value as plain text, which says nothing of its type. A `schemaless` one is
- * JSON of no known shape, whose numbers serde_json reads as an `f64` and whose text it writes its own way.
+ * `without` the places SQLite takes the value as plain text, which says nothing of its type, and `shown` what each
+ * Rust value prints where that is every place. `through` is an expression over the column `v` that Rust has a type
+ * for where it has none for the column. A `schemaless` one is JSON of no known shape, whose numbers serde_json
+ * reads as an `f64` and whose text it writes its own way.
  */
-export type Case = { type: string; values: string[]; pass?: Pass; check?: string; text?: string; without?: ("param" | "member")[]; schemaless?: true };
+export type Case = { type: string; values: string[]; pass?: Pass; check?: string; text?: string; without?: ("param" | "member")[]; shown?: string[]; through?: string; schemaless?: true };
 
 const everyByte = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0")).join("");
 /** Text is borrowed in a parameter, and owned in a row. */
@@ -87,7 +89,7 @@ export const postgres: Record<string, Case> = {
   daterange: { type: "daterange", values: ["[2026-01-01,2026-02-01)", "(,)", "[2026-01-01,infinity)", "empty"] },
   tsrange: { type: "tsrange", values: ["[2026-01-01,2026-02-01]", "[-infinity,infinity]"] },
   tstzrange: { type: "tstzrange", values: ["[2026-01-01 00:00+00,2026-02-01 00:00+00)", "(,2026-01-01 00:00+00)", "empty"] },
-  int4multirange: { type: "int4multirange", values: ["{[1,3),[5,8)}", "{}"] },
+  int4multirange: { type: "int4multirange", values: ["{[1,3),[5,8)}", "{}"], through: "array(select unnest(v))", pass: { member: "v.clone().into_iter().flatten().collect()" } },
   numeric_domain: { type: "price", values: ["1.50"] },
   timestamptz_domain: { type: "stamp", values: ["2026-02-03 04:05:06+00", "infinity"] },
   interval_domain: { type: "span", values: ["1 day"] },
@@ -154,13 +156,13 @@ export const sqlite: Record<string, Case> = {
   text: { type: "text", values: ["''", "'é😀'"], pass: text },
   blob: { type: "blob", values: ["x''", "x'00ff'"] },
   boolean: { type: "boolean", values: ["1", "0", "5", "0.5", "'yes'"] },
-  date: { type: "date", values: ["'2026-12-29'", "'0001-01-01'", "20000", "'nope'"], without: ["param", "member"] },
-  time: { type: "time", values: ["'12:34'", "'23:59:59.999999'", "'24:00:00'"], without: ["param", "member"] },
-  datetime: { type: "datetime", values: ["'2026-12-29 12:00:00'", "'2026-12-29T12:00:00.123456Z'", "1797843600"], without: ["param", "member"] },
-  timestamp: { type: "timestamp", values: ["'2026-12-29 12:00:00'"], without: ["param", "member"] },
-  timestamptz: { type: "timestamptz", values: ["'2026-12-29T18:37:47+01:00'", "'2026-12-29 12:00:00'"], without: ["param", "member"] },
+  date: { type: "date", values: ["'2026-12-29'", "'0001-01-01'", "20000", "'nope'"], without: ["param", "member"], shown: ["2026-12-29", "0001-01-01", "", ""] },
+  time: { type: "time", values: ["'12:34'", "'23:59:59.999999'", "'24:00:00'"], without: ["param", "member"], shown: ["12:34:00", "23:59:59.999999", ""] },
+  datetime: { type: "datetime", values: ["'2026-12-29 12:00:00'", "'2026-12-29T12:00:00.123456Z'", "1797843600"], without: ["param", "member"], shown: ["2026-12-29T12:00:00", "2026-12-29T12:00:00.123456", ""] },
+  timestamp: { type: "timestamp", values: ["'2026-12-29 12:00:00'"], without: ["param", "member"], shown: ["2026-12-29T12:00:00"] },
+  timestamptz: { type: "timestamptz", values: ["'2026-12-29T18:37:47+01:00'", "'2026-12-29 12:00:00'"], without: ["param", "member"], shown: ["2026-12-29T17:37:47Z", "2026-12-29T12:00:00Z"] },
   uuid_bytes: { type: "uuid", check: "typeof(v) = 'blob'", values: ["x'019a6b2c3d4e7f809a1b2c3d4e5f6071'"], without: ["member"] },
-  uuid_text: { type: "uuid", check: "typeof(v) = 'text'", values: ["'019a6b2c-3d4e-7f80-9a1b-2c3d4e5f6071'"], without: ["param", "member"] },
+  uuid_text: { type: "uuid", check: "typeof(v) = 'text'", values: ["'019a6b2c-3d4e-7f80-9a1b-2c3d4e5f6071'"], without: ["param", "member"], shown: ["019a6b2c-3d4e-7f80-9a1b-2c3d4e5f6071"] },
   text_list: { type: "text", check: "v in ('a', 'b')", values: ["'a'"], pass: { ...label, param: cast.param } },
   json: { type: "text", check: "json_valid(v)", values: [`'{"a": 1.0}'`], pass: text },
 };
