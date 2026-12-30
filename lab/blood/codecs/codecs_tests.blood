@@ -8,7 +8,7 @@ priv fn url() -> str needs { std.sys.Env } fails { NoDatabase } {
 }
 
 test "text holds what Blood's own types refuse" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
         let pool = sql.pg.Pool.open_url(url())?
         defer pool.close()
         provide { sql.pg.Pooled(pool) } {
@@ -64,7 +64,7 @@ test "text holds what Blood's own types refuse" {
 }
 
 test "an array holds arrays where the project allows it" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
         let pool = sql.pg.Pool.open_url(url())?
         defer pool.close()
         provide { sql.pg.Pooled(pool) } {

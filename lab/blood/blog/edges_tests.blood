@@ -2,7 +2,7 @@ namespace blog.tests
 
 // What a database holds that the generated types don't: each is refused, never read as another value.
 test "a row is read by its columns' names, whatever order the table has them in" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
         let base = url()?
         for (schema, columns, given) in [
             ("moved", "id integer primary key, family text not null, given text not null", "given"),
@@ -22,7 +22,7 @@ test "a row is read by its columns' names, whatever order the table has them in"
 }
 
 test "a table changed under a prepared statement is read anew, or refused" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
         let at = "${url()?}?options=-csearch_path%3Dchanged"
         let pool = sql.pg.Pool.open_url(at)?
         defer pool.close()
@@ -40,7 +40,7 @@ test "a table changed under a prepared statement is read anew, or refused" {
 }
 
 test "a date or a number the type can't hold is refused" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
         let pool = sql.pg.Pool.open_url(url())?
         defer pool.close()
         provide { sql.pg.Pooled(pool) } {
@@ -63,7 +63,7 @@ test "a date or a number the type can't hold is refused" {
 }
 
 test "a label added to an enum since is refused, in a column and in JSON" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
         let pool = sql.pg.Pool.open_url(url())?
         defer pool.close()
         provide { sql.pg.Pooled(pool) } {
@@ -79,7 +79,7 @@ test "a label added to an enum since is refused, in a column and in JSON" {
 }
 
 test "a value in JSON the query builds is its column's, and one that can't be is named by its place" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
         let pool = sql.pg.Pool.open_url(url())?
         defer pool.close()
         provide { sql.pg.Pooled(pool) } {
@@ -112,7 +112,7 @@ test "a value in JSON the query builds is its column's, and one that can't be is
 }
 
 test "lists of boxes, bytes and JSON, and a time finer than Postgres keeps" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
         let pool = sql.pg.Pool.open_url(url())?
         defer pool.close()
         provide { sql.pg.Pooled(pool) } {
@@ -156,7 +156,7 @@ test "lists of boxes, bytes and JSON, and a time finer than Postgres keeps" {
 }
 
 test "a value past its column's length is refused, never cut" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
         let pool = sql.pg.Pool.open_url(url())?
         defer pool.close()
         provide { sql.pg.Pooled(pool) } {
@@ -204,7 +204,7 @@ priv fn kept_name(n: i64) -> str needs { sql.Db } {
 }
 
 test "calls made at once each keep their own values" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled, std.tasks.Tasks = std.tasks.PoolTasks } {
         let pool = sql.pg.Pool.open_url(url())?
         defer pool.close()
         provide { sql.pg.Pooled(pool) } {
@@ -223,7 +223,7 @@ test "calls made at once each keep their own values" {
 }
 
 test "a composite is a struct by its fields' names, and a range has its bounds" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
         let pool = sql.pg.Pool.open_url(url())?
         defer pool.close()
         provide { sql.pg.Pooled(pool) } {
@@ -282,7 +282,7 @@ priv fn refusal(row: blog.queries.AddExactsExactsItem) -> str needs { sql.Db } {
 }
 
 test "a row's text is refused past its type's size, where Postgres would cut its spaces" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
         let pool = sql.pg.Pool.open_url(url())?
         defer pool.close()
         provide { sql.pg.Pooled(pool) } {
@@ -302,7 +302,7 @@ priv fn lapped(row: blog.queries.AddLapsLapsItem) -> str needs { sql.Db } {
 }
 
 test "a length of time, money and a range's bounds are never rounded" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
         let pool = sql.pg.Pool.open_url(url())?
         defer pool.close()
         provide { sql.pg.Pooled(pool) } {
@@ -335,7 +335,7 @@ test "a length of time, money and a range's bounds are never rounded" {
 }
 
 test "a row's member is refused or cut where its type would round it" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
         let pool = sql.pg.Pool.open_url(url())?
         defer pool.close()
         provide { sql.pg.Pooled(pool) } {

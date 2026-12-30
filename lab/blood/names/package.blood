@@ -4,14 +4,15 @@ Package {
     caps: [.Clock, .Fs, .Net, .Random, .Env, .Stdio]
     test_caps: [.Clock, .Fs, .Net, .Random, .Env, .Stdio]
     deps: [
+        Dep { name: "crypto", source: .Blood, caps: [] }
         Dep { name: "decimal", source: .Blood, caps: [] }
         Dep { name: "trie", source: .Blood, caps: [] }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
     ]
     grants: [
         Grant { source: .Blood, via: ["sql.pg", "pg"], caps: [.Clock, .Fs, .Net, .Random] }
-        Grant { source: .Blood, via: ["sql.pg", "tls"], caps: [.Fs] }
         Grant { source: .Blood, via: ["sql.pg", "pg", "tls.io"], caps: [.Fs, .Net] }
     ]
 }
