@@ -136,10 +136,7 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 	}
 
 	if rows := compositesIn(slices.Concat(q.desc.Params, slots)...); p.target == pgx && len(rows) > 0 {
-		for i, label := range rows {
-			rows[i] = strconv.Quote(label)
-		}
-		args = append([]string{"reyloRows{" + strings.Join(rows, ", ") + "}"}, args...)
+		args = append([]string{"reyloRows{" + quoted(rows) + "}"}, args...)
 	}
 
 	var body string
@@ -459,10 +456,7 @@ func (m *mapper) bind(s Slot, goType, field string) string {
 	if m.wired(t) {
 		m.pkg.uses["reyloArg"] = true
 		arg := fmt.Sprintf("reyloArg(%s, %s)", field, m.writeAs(t, goType))
-		if c := compositeIn(t); c != nil {
-			return fmt.Sprintf("reyloRow{%q, %q, %s}", fmt.Sprintf("%s: parameter :%s", m.file.source, s.Name), c.Label, arg)
-		}
-		return arg
+		return m.row(s, arg)
 	}
 	switch {
 	case t.Kind == "json" && strings.TrimPrefix(goType, "*") != "json.RawMessage" && nullable:
@@ -475,9 +469,9 @@ func (m *mapper) bind(s Slot, goType, field string) string {
 		return use("reyloRawArg", field)
 	case structured(t) && nullable:
 		// A row parameter's fields, which the statement reads as JSON.
-		return use("reyloJSONOrNull", field)
+		return m.row(s, use("reyloJSONOrNull", field))
 	case structured(t):
-		return use("reyloJSONArg", field)
+		return m.row(s, use("reyloJSONArg", field))
 	}
 	if c := m.pkg.codec(t); strings.HasPrefix(c, civilPath+".") {
 		if m.pkg.dialect != "sqlserver" && c == civilPath+".Date" {
@@ -520,6 +514,25 @@ func (m *mapper) bind(s Slot, goType, field string) string {
 		return use("reyloVectorText", field)
 	}
 	return field
+}
+
+// row is a parameter's bound value arg, told which composite types it holds, whose fields the database is
+// asked for before it is sent.
+func (m *mapper) row(s Slot, arg string) string {
+	labels := compositesIn(s)
+	if m.pkg.target != pgx || len(labels) == 0 {
+		return arg
+	}
+	return fmt.Sprintf("reyloRow{%q, %s, []string{%s}}", fmt.Sprintf("%s: parameter :%s", m.file.source, s.Name), arg, quoted(labels))
+}
+
+// quoted is names as Go strings, joined by commas.
+func quoted(names []string) string {
+	each := make([]string, len(names))
+	for i, name := range names {
+		each[i] = strconv.Quote(name)
+	}
+	return strings.Join(each, ", ")
 }
 
 // emitPackage writes reylo.go: what every statement of the package shares.

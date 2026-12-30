@@ -190,3 +190,84 @@ func TestRowOrderPool(t *testing.T) {
 		t.Fatalf("asked %d times, %v", n, err)
 	}
 }
+
+// TestRowOrderMigrated runs statements on a connection while another session changes their types.
+func TestRowOrderMigrated(t *testing.T) {
+	ctx, n := t.Context(), asks(0)
+	open := func() *pgx.Conn {
+		config, err := pgx.ParseConfig(os.Getenv("PG_MOVED_URL"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		config.DefaultQueryExecMode, config.Tracer = pgx.QueryExecModeExec, &n
+		conn, err := pgx.ConnectConfig(ctx, config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { conn.Close(context.Background()) })
+		return conn
+	}
+	conn, other := open(), open()
+	change := func(sql string) {
+		t.Helper()
+		if _, err := other.Exec(context.Background(), sql); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check := func(what string, err error, want string) {
+		t.Helper()
+		if want == "" && err != nil || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
+			t.Fatalf("%s: error %v, want %q", what, err, want)
+		}
+	}
+	change("truncate customers")
+	id := int64(0)
+	insert := func() error {
+		id++
+		_, err := pgdb.InsertCustomerQuery{ID: id, Home: pgdb.Address{Street: ptr("Main"), Zip: ptr("1"), At: &pgdb.Geo{Lat: ptr(1.0), Lng: ptr(2.0)}}, Moods: []pgdb.Mood{}, Embedding: []float32{1, 2, 3}}.Run(ctx, conn)
+		return err
+	}
+	row := func() error {
+		r, err := pgdb.CustomerRowQuery{ID: id}.Run(ctx, conn)
+		if err == nil && (*r.Customer.Home.Street != "Main" || *r.Customer.Home.Zip != "1" || *r.Customer.Home.At.Lat != 1 || *r.Customer.Home.At.Lng != 2) {
+			t.Fatalf("read %+v", r.Customer.Home)
+		}
+		return err
+	}
+	check("insert", insert(), "")
+	// A field more, which another statement's types tell the connection of after it has worked out an order.
+	change("alter type address add attribute extra text cascade")
+	check("read after a field is added", row(), "")
+	check("insert after a field is added", insert(), "zip, street, extra) in this database")
+	change("alter type address drop attribute extra cascade")
+	check("insert after it is dropped", insert(), "")
+	// The same number of fields in another order.
+	check("read", row(), "")
+	change("alter type geo drop attribute lng cascade; alter type geo add attribute lng double precision cascade; truncate customers")
+	other.Close(ctx)
+	conn, other = open(), open()
+	check("insert in the order the code was generated in", insert(), "")
+	check("read it", row(), "")
+	change("alter type geo drop attribute lat cascade; alter type geo add attribute lat double precision cascade; truncate customers")
+	conn = open()
+	check("insert after its fields move back", insert(), "")
+	check("read it", row(), "")
+	// A field renamed is refused, in a composite and in a row parameter's, until it has its name again.
+	change("alter type geo rename attribute lng to lon")
+	conn = open()
+	moves := pgdb.MoveCustomersQuery{Moves: []pgdb.MoveCustomersMove{{ID: id, Home: pgdb.MoveCustomersHome{At: &pgdb.MoveCustomersAt{Lng: ptr(pgdb.JSONFloat(9))}}, Past: []pgdb.MoveCustomersPast{}}}}
+	const renamed = "where (lat, lng) were expected: run reylo generate again"
+	check("read a field renamed", row(), renamed)
+	check("read it again", row(), renamed)
+	_, err := moves.Run(ctx, conn)
+	check("a row parameter", err, "move_customers.sql: parameter :moves is public.address, whose fields were (street, zip,")
+	change("alter type geo rename attribute lon to lng")
+	check("read once it has its name again", row(), "")
+	_, err = moves.Run(ctx, conn)
+	check("a row parameter again", err, "")
+	// A batch's arguments are written for the connection it is first sent on.
+	var batch pgx.Batch
+	pgdb.GetCustomerQuery{ID: id}.Queue(&batch)
+	check("a batch", conn.SendBatch(ctx, &batch).Close(), "")
+	check("the same batch on another connection", open().SendBatch(ctx, &batch).Close(), "isn't the public.address this connection was told of")
+}

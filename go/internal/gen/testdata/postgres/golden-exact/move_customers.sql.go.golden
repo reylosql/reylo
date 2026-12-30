@@ -76,7 +76,7 @@ type MoveCustomersMove struct {
 
 // Run runs the statement and returns the number of rows it changed.
 func (q MoveCustomersQuery) Run(ctx context.Context, db DBTX) (int64, error) {
-	tag, err := db.Exec(ctx, moveCustomersSQL, reyloJSONArg(reyloOrEmpty(q.Moves)))
+	tag, err := db.Exec(ctx, moveCustomersSQL, reyloRows{"public.address"}, reyloRow{"move_customers.sql: parameter :moves", reyloJSONArg(reyloOrEmpty(q.Moves)), []string{"public.address"}})
 	if err != nil {
 		return 0, err
 	}
@@ -86,7 +86,7 @@ func (q MoveCustomersQuery) Run(ctx context.Context, db DBTX) (int64, error) {
 // Queue adds the statement to a batch. Its result is there once the batch's results are closed.
 func (q MoveCustomersQuery) Queue(b *pgx.Batch) *Queued[int64] {
 	r := new(Queued[int64])
-	b.Queue(moveCustomersSQL, reyloJSONArg(reyloOrEmpty(q.Moves))).Exec(func(tag pgconn.CommandTag) error {
+	b.Queue(moveCustomersSQL, reyloRows{"public.address"}, reyloRow{"move_customers.sql: parameter :moves", reyloJSONArg(reyloOrEmpty(q.Moves)), []string{"public.address"}}).Exec(func(tag pgconn.CommandTag) error {
 		r.value, r.done = tag.RowsAffected(), true
 		return nil
 	})

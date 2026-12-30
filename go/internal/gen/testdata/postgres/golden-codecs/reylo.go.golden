@@ -647,15 +647,20 @@ type reyloReader struct {
 
 // reyloReadRecord reads a composite value, each field of it by its name in the database it comes from. One
 // the type has gained since this code was generated is passed over, as a column of a select * is.
-func reyloReadRecord(label string, at reyloAt, format int16, src []byte, fields ...reyloReader) error {
+func reyloReadRecord(label string, at reyloAt, format int16, src []byte, fields ...reyloReader) (err error) {
 	if src == nil {
 		return errors.New("reylo: NULL read into a composite inferred never to be NULL")
 	}
 	names := reyloComposites[label].fields
 	if at.db != nil {
+		// The type may have changed since the connection was asked, so an error has the next statement ask again.
+		defer func() {
+			if err != nil {
+				at.db.forget()
+			}
+		}()
 		if names = at.db.composite(at.oid).Names; len(names) == 0 {
-			at.db.forget()
-			return fmt.Errorf("reylo: this value isn't a %s: run reylo generate again on this database's schema", label)
+			return fmt.Errorf("reylo: this value's type isn't the %s this connection was told of: run the statement again, and reylo generate again if it still isn't", label)
 		}
 	}
 	var record interface {
@@ -682,13 +687,11 @@ func reyloReadRecord(label string, at reyloAt, format int16, src []byte, fields 
 		}
 		unread = slices.Delete(unread, i, i+1)
 	}
-	if err := record.Err(); err != nil {
+	switch err := record.Err(); {
+	case err != nil:
 		return err
-	}
-	switch {
 	case at.db != nil && n != len(names):
-		at.db.forget()
-		return fmt.Errorf("reylo: %s has changed since this connection first read one: run the statement again", label)
+		return fmt.Errorf("reylo: %s has changed since this connection was told its fields: run the statement again", label)
 	case n != len(names) || len(unread) > 0:
 		return fmt.Errorf("reylo: a value of %s has the fields (%s) here, where %s were expected: run reylo generate again on this database's schema", label, strings.Join(names, ", "), reyloBuilt(label))
 	}
@@ -827,10 +830,6 @@ func reyloAsk(ctx context.Context, conn *pgx.Conn, labels []string) (*reyloDatab
 	if len(names) == 0 {
 		return db, nil
 	}
-	if len(db.asked) == 0 {
-		clear(db.types)
-		clear(db.orders)
-	}
 	// One round trip, and no statement left prepared.
 	mode := pgx.QueryExecModeExec
 	if conn.Config().DefaultQueryExecMode == pgx.QueryExecModeSimpleProtocol {
@@ -841,17 +840,24 @@ func reyloAsk(ctx context.Context, conn *pgx.Conn, labels []string) (*reyloDatab
 		return nil, err
 	}
 	defer rows.Close()
+	types := map[uint32]reyloType{}
 	for rows.Next() {
 		var oid uint32
 		var t reyloType
 		if err := rows.Scan(&oid, &t.Schema, &t.Name, &t.Of, &t.Names, &t.Types); err != nil {
 			return nil, err
 		}
-		db.types[oid] = t
+		types[oid] = t
 	}
 	if err := rows.Err(); err != nil {
 		return nil, err
 	}
+	if len(db.asked) == 0 {
+		clear(db.types)
+	}
+	// An order is only as new as the types it was worked out from.
+	clear(db.orders)
+	maps.Copy(db.types, types)
 	for _, name := range names {
 		db.asked[name] = true
 	}
@@ -876,49 +882,58 @@ func (db *reyloDatabase) composite(oid uint32) reyloType {
 
 // order is the type whose order a composite is written in: 0, as this code was generated, while the type
 // it was generated from still has that order, else the one every type of its name with its fields has, in any
-// schema, since a search_path may find another than its own. Where two of them differ, or its own has other
-// fields now, no order is right.
+// schema, since a search_path may find another than its own. Two orders are an error.
 func (db *reyloDatabase) order(label string) (uint32, error) {
 	if oid, ok := db.orders[label]; ok {
 		return oid, nil
 	}
-	own, built := reyloComposites[label], reyloBuilt(label)
-	found, others, changed := map[string]uint32{}, "", false
+	found, err := db.find(label)
+	if err != nil {
+		return 0, err
+	}
+	orders := slices.Sorted(maps.Keys(found))
+	oid, built := found[reyloBuilt(label)]
+	switch own := reyloComposites[label]; {
+	case built && db.types[oid].Schema == own.schema:
+		oid = 0
+	case len(orders) > 1:
+		return 0, fmt.Errorf("which Postgres reads by its fields' order, and this database has types named %s that order them differently: %s. Give them one order, or pass the value as JSON, read by its fields' names with jsonb_populate_record(null::%s, ...)", own.name, strings.Join(orders, " and "), label)
+	default:
+		oid = found[orders[0]]
+	}
+	db.orders[label] = oid
+	return oid, nil
+}
+
+// find is each order the types of a composite's name have its fields in, with a type that does, its own
+// where that is one. None, and its own having other fields now, are errors.
+func (db *reyloDatabase) find(label string) (map[string]uint32, error) {
+	own, found, others, changed := reyloComposites[label], map[string]uint32{}, "", false
 	for _, oid := range slices.Sorted(maps.Keys(db.types)) {
 		t := db.types[oid]
 		if t.Name != own.name || len(db.composite(oid).Names) == 0 {
 			continue
 		}
 		order, same := db.fields(label, oid)
-		if same && order == built && t.Schema == own.schema {
-			db.orders[label] = 0
-			return 0, nil
-		}
-		if same {
+		if _, ok := found[order]; same && (!ok || t.Schema == own.schema) {
 			found[order] = oid
-		} else if t.Schema == own.schema || !changed {
+		}
+		if !same && !changed {
 			others, changed = order, t.Schema == own.schema
 		}
 	}
-	switch orders := slices.Sorted(maps.Keys(found)); {
-	case changed || len(orders) == 0 && others != "":
-		return 0, fmt.Errorf("whose fields were %s when this code was generated and are %s in this database: run reylo generate again on its schema", built, others)
-	case len(orders) == 0:
-		return 0, fmt.Errorf("and this database has no type named %s: run reylo generate again on its schema", own.name)
-	case len(orders) > 1:
-		return 0, fmt.Errorf("which Postgres reads by its fields' order, and this database has types named %s that order them differently: %s. Give them one order, or pass the value as JSON, read by its fields' names with jsonb_populate_record(null::%s, ...)", own.name, strings.Join(orders, " and "), label)
-	default:
-		db.orders[label] = found[orders[0]]
-		return found[orders[0]], nil
+	switch {
+	case changed || len(found) == 0 && others != "":
+		return nil, fmt.Errorf("whose fields were %s when this code was generated and are %s in this database: run reylo generate again on its schema", reyloBuilt(label), others)
+	case len(found) == 0:
+		return nil, fmt.Errorf("and this database has no type named %s: run reylo generate again on its schema", own.name)
 	}
+	return found, nil
 }
 
 // fields is the order of the type oid's fields, in words, and whether they are those of label.
 func (db *reyloDatabase) fields(label string, oid uint32) (string, bool) {
 	t, own := db.composite(oid), reyloComposites[label]
-	if len(t.Names) == 0 {
-		return reyloBuilt(label), true
-	}
 	same, words := len(t.Names) == len(own.fields), make([]string, len(t.Names))
 	for i, name := range t.Names {
 		words[i] = name
@@ -943,27 +958,37 @@ func reyloBuilt(label string) string {
 	return "(" + strings.Join(words, ", ") + ")"
 }
 
-// reyloRow is a parameter that is a composite or an array of them: its text, or why it has none.
+// reyloRow is a parameter that is a composite or an array of them, as its text, or one written as JSON whose
+// members hold composites.
 type reyloRow struct {
-	parameter, label string
-	value            any
+	parameter string
+	value     any
+	labels    []string
 }
 
-// on is the value as db reads it.
-func (r reyloRow) on(db *reyloDatabase) (any, error) {
+// on is the value as db reads it. A composite in JSON is read by its fields' names, whatever their order, but
+// one the type doesn't have would be dropped.
+func (r reyloRow) on(db *reyloDatabase) (value any, err error) {
 	text, ok := r.value.(*string)
-	if !ok || text == nil || db == nil {
+	if db == nil || ok && text == nil {
 		return r.value, nil
 	}
-	oid, err := db.order(r.label)
-	if err != nil {
-		db.forget()
-		return nil, fmt.Errorf("%s is %s, %w", r.parameter, r.label, err)
+	for _, label := range r.labels {
+		oid := uint32(0)
+		if ok {
+			oid, err = db.order(label)
+		} else {
+			_, err = db.find(label)
+		}
+		if err != nil {
+			db.forget()
+			return nil, fmt.Errorf("%s is %s, %w", r.parameter, label, err)
+		}
+		if oid != 0 {
+			return db.ordered(label, oid, *text)
+		}
 	}
-	if oid == 0 {
-		return text, nil
-	}
-	return db.ordered(r.label, oid, *text)
+	return r.value, nil
 }
 
 // ordered puts the fields of a composite's text, or of each in an array's, in the order the type oid has.
@@ -1021,7 +1046,10 @@ func reyloColumn(row pgx.CollectableRow, name string) (at reyloAt) {
 	if !ok || rows.Conn() == nil {
 		return at
 	}
-	at.db, _ = rows.Conn().PgConn().CustomData()[reyloKey].(*reyloDatabase)
+	if at.db, ok = rows.Conn().PgConn().CustomData()[reyloKey].(*reyloDatabase); !ok {
+		// As for a pgx.Batch sent a second time, on another connection.
+		at.db = &reyloDatabase{}
+	}
 	for _, f := range row.FieldDescriptions() {
 		if f.Name == name {
 			at.oid = f.DataTypeOID

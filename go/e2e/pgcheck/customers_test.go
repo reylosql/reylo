@@ -238,7 +238,7 @@ func TestChangedComposite(t *testing.T) {
 			t.Fatal(err)
 		}
 		get := pgdb.GetCustomerQuery{ID: 1}
-		if r, err := get.Run(ctx, tx); err == nil || !strings.Contains(err.Error(), "public.geo has changed since this connection first read one: run the statement again") {
+		if r, err := get.Run(ctx, tx); err == nil || !strings.Contains(err.Error(), "public.geo has changed since this connection was told its fields: run the statement again") {
 			t.Errorf("read %+v, error %v", r, err)
 		}
 		if r, err := get.Run(ctx, tx); err != nil || *r.Home.At.Lat+*r.Home.At.Lng != 3 {

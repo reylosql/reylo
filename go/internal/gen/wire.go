@@ -87,17 +87,22 @@ func compositeIn(t *Type) *Type {
 	return t
 }
 
-// compositesIn are the labels of the composite types slots hold outside a JSON document, sorted. One
-// inside another isn't among them.
+// compositesIn are the labels of the composite types slots hold, a row parameter's members among them,
+// sorted. One inside another isn't among them.
 func compositesIn(slots ...Slot) []string {
 	var labels []string
 	for _, s := range slots {
-		if t := compositeIn(s.Type); t != nil && !slices.Contains(labels, t.Label) {
+		switch t := compositeIn(s.Type); {
+		case t != nil:
 			labels = append(labels, t.Label)
+		case s.Type != nil && s.Type.Kind == "struct":
+			labels = append(labels, compositesIn(s.Type.Fields...)...)
+		case s.Type != nil && s.Type.Kind == "array" && s.Type.Element != nil:
+			labels = append(labels, compositesIn(*s.Type.Element)...)
 		}
 	}
 	slices.Sort(labels)
-	return labels
+	return slices.Compact(labels)
 }
 
 // rowTypes declares what reylo.go knows of each composite type the package uses.
