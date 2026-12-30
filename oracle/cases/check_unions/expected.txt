@@ -1,5 +1,5 @@
 array_texts.sql: many () -> { labels: text(¬NUL)?, tags: text(¬NUL)?[]?, j: json { labels: string?, tags: string?[]? } }
-array_texts_written.sql: one (1: text(¬NUL)?, 2: text(¬NUL)?[]?) -> { labels: text(¬NUL)?, tags: text(¬NUL)?[]? }
+array_texts_written.sql: one (1: text(¬NUL)?, 2: text(¬NUL)[]?) -> { labels: text(¬NUL)?, tags: text(¬NUL)?[]? }
 columns.sql: at_most_one (id: int4) -> { status: text(¬NUL, 'active' | 'banned'), tier: varchar(≤10, ¬NUL, 'free' | 'pro')?, m: text(¬NUL, 'ok' | 'sad')?, legacy: text(¬NUL)? }
 cut_by_cast.sql: many () -> { code: text(¬NUL)?, codes: text(¬NUL)?[]? }
 expression.sql: many () -> { l: text(¬NUL) }
