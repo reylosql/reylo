@@ -26,11 +26,27 @@ pub fn code_dir(krate: &Path, folder: &Path, env: &std::collections::HashMap<Str
     own.unwrap_or_else(|| krate.to_path_buf())
 }
 
+impl super::Project {
+    /// The project file, for a macro to name to Cargo, which it can do only by including the file's
+    /// text: none where the file writes any part of a database's URL itself rather than reading it from
+    /// a variable, since that text may be a password. The `.env` files are never named.
+    pub fn nameable(&self) -> Option<PathBuf> {
+        let file = self.file.clone()?;
+        let written = super::config::parse(&std::fs::read_to_string(&file).ok()?).ok()?;
+        let variable = |url: &Option<String>| url.as_deref().is_none_or(|url| {
+            let name = url.trim().strip_prefix("${").and_then(|rest| rest.strip_suffix('}'));
+            name.is_some_and(|name| !name.is_empty() && name.bytes().all(|b| b.is_ascii_alphanumeric() || b == b'_'))
+        });
+        let written_out = written.api.is_some() || ![&written.url, &written.direct_url, &written.shadow_url].into_iter().all(variable);
+        (!written_out).then_some(file)
+    }
+}
+
 /// What the project file found from `dir` leaves out of the migrations' reads, `migrate.exclude`, as
-/// JSON, which `reylo::migrate!()` compiles in, and the project file's path, if there is one.
+/// JSON, which `reylo::migrate!()` compiles in, and the project file, where it may name it to Cargo.
 pub fn exclude(dir: &Path) -> Result<(String, Option<PathBuf>), String> {
     let project = super::Project::resolve(dir, std::env::vars().collect())?;
-    Ok((serde_json::to_string(project.exclude()?).map_err(|e| e.to_string())?, project.file))
+    Ok((serde_json::to_string(project.exclude()?).map_err(|e| e.to_string())?, project.nameable()))
 }
 
 /// Whether the project file at or above `dir` declares the schema itself, in `migrate.schema`, in

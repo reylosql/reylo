@@ -221,7 +221,7 @@ if !status.is_current() {
 
 A run holds a session, so connect this pool directly, never through a transaction pooler. Neon `-pooler`, Supabase port 6543, Prisma Postgres `pooled.db.prisma.io`, PlanetScale port 6432, and Xata `-pooler` are refused before connecting. If any other transaction pooler keeps the run's database lock, the run fails at the end, and names the `pg_terminate_backend` query that clears it.
 
-The crate compiles again when a migration, the lock, or `reylo/schema.sql` changes. Running `reylo migrate dev` adds each new migration to the lock. If you have no lock, have a build script watch the directory:
+The crate compiles again when a migration, the lock, `reylo/schema.sql`, or `.reylo.yaml` changes. Running `reylo migrate dev` adds each new migration to the lock. If you have no lock, have a build script watch the directory:
 
 ```rust title="build.rs"
 fn main() {
@@ -229,7 +229,7 @@ fn main() {
 }
 ```
 
-Switching `REYLO_CONFIG`, editing the project file, or changing an environment or `.env` variable it reads doesn't recompile `reylo::migrate!()`. After you change `dir`, `migrate.exclude`, or a variable they read, clean the package with the same profile and target. Match any custom build or target directory, including `build.build-dir` or `CARGO_BUILD_BUILD_DIR`:
+Switching `REYLO_CONFIG`, or changing an environment or `.env` variable that `.reylo.yaml` reads, doesn't recompile `reylo::migrate!()`. Neither does editing a `.reylo.yaml` with a database URL written in it. After one of these changes `dir` or `migrate.exclude`, clean the package with the same profile and target. Match any custom build or target directory, including `build.build-dir` or `CARGO_BUILD_BUILD_DIR`:
 
 ```sh
 cargo clean -p my-app --release && cargo build -p my-app --release

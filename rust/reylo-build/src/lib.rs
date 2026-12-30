@@ -73,6 +73,8 @@ pub use types::{enum_impl, enum_tokens, postgres_enum_tokens, postgres_impls, te
 use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote, quote_spanned};
 use reylo_engine_core::api::{Column, Param};
+#[doc(hidden)]
+pub use reylo_engine_core::config::RustCodecs;
 use serde_json::Value;
 use std::collections::BTreeSet;
 use syn::Ident;
@@ -214,6 +216,8 @@ pub fn module(dialect: Dialect, options: Options, analysis: &Value, span: Span, 
 pub struct Features {
     pub options: Options,
     pub jiff: bool,
+    /// What the project file asks for, which an error names where its feature is off.
+    pub codecs: RustCodecs,
 }
 
 /// Every crate `reylo`'s features turn on. Several may hold one family, since Cargo merges the features
@@ -275,12 +279,16 @@ impl Enabled {
         self.or(Enabled(other.0 & Enabled::named(&missing).0))
     }
 
-    /// The crate a module uses for each kind of value, of those on in the build: the first the crate
-    /// itself turns on, `own`, so that its types stay the same whatever else is built with it, else the
-    /// first that is on.
-    pub fn features(self, own: Enabled) -> Features {
-        let pick = |family: &[&'static str]| own.first(family).filter(|name| self.has(name)).or_else(|| self.first(family));
-        let dates = pick(Self::DATES);
+    /// The crate a module uses for each kind of value, of those on in the build: the one the project's
+    /// `rust.codecs` names, and only that one, so that a feature left off is an error at the value rather
+    /// than another crate's type; else the first the crate itself turns on, `own`, so that its types stay
+    /// the same whatever else is built with it; else the first that is on.
+    pub fn features(self, own: Enabled, codecs: RustCodecs) -> Features {
+        let pick = |family: &[&'static str], asked: Option<&'static str>| match asked {
+            Some(name) => Some(name).filter(|name| self.has(name)),
+            None => own.first(family).filter(|name| self.has(name)).or_else(|| self.first(family)),
+        };
+        let dates = pick(Self::DATES, codecs.dates.map(|krate| krate.name()));
         let options = Options {
             dates: match dates {
                 Some("chrono") => Some(Dates::Chrono),
@@ -288,20 +296,20 @@ impl Enabled {
                 _ => None,
             },
             uuid: self.has("uuid"),
-            decimals: pick(Self::DECIMALS).map(|name| if name == "bigdecimal" { Decimals::BigDecimal } else { Decimals::RustDecimal }),
+            decimals: pick(Self::DECIMALS, codecs.decimal.map(|krate| krate.name())).map(|name| if name == "bigdecimal" { Decimals::BigDecimal } else { Decimals::RustDecimal }),
             pgvector: self.has("pgvector"),
-            networks: pick(Self::NETWORKS).map(|name| if name == "ipnet" { Networks::IpNet } else { Networks::IpNetwork }),
+            networks: pick(Self::NETWORKS, codecs.inet.map(|krate| krate.name())).map(|name| if name == "ipnet" { Networks::IpNet } else { Networks::IpNetwork }),
             mac_address: self.has("mac_address"),
             bit_vec: self.has("bit-vec"),
             sqlx_0_8: self.has("sqlx_0_8"),
         };
-        Features { options, jiff: dates == Some("jiff") }
+        Features { options, jiff: dates == Some("jiff"), codecs }
     }
 }
 
 impl From<Options> for Features {
     fn from(options: Options) -> Self {
-        Features { options, jiff: false }
+        Features { options, jiff: false, codecs: RustCodecs::default() }
     }
 }
 
@@ -654,9 +662,11 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         }
         (None, false) => {
             let serialize = types.serialize.then(|| quote!(#[derive(::reylo::serde::Serialize)] #[serde(crate = "::reylo::serde")]));
+            let compares = types.compares.then(|| quote!(#[derive(::core::cmp::PartialEq)]));
             quote! {
                 /// One row of the statement's result.
-                #[derive(::core::fmt::Debug, ::core::clone::Clone, ::core::cmp::PartialEq)]
+                #[derive(::core::fmt::Debug, ::core::clone::Clone)]
+                #compares
                 #serialize
                 pub struct Row { #(#fields,)* }
             }

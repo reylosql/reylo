@@ -69,7 +69,17 @@ features = [
 
 If a statement reads a type whose feature is off, it fails to compile, and the error says which feature to turn on. A Postgres multirange column or parameter fails to compile too. Cast it with `::text`, or read it as `array(select unnest(col))`. Reylo's crates need Rust 1.94 or later, the oldest sqlx 0.9 builds on.
 
-If your crate's `Cargo.toml` turns on several date features, macros and codegen pick `jiff` first, then `chrono`, then `time`. Other crates in the workspace don't change that, unless your crate has an optional feature that turns on another one. To name a type like `jiff::Timestamp` or `uuid::Uuid` yourself, add its crate:
+If your crate's `Cargo.toml` turns on several date features, macros and codegen pick `jiff` first, then `chrono`, then `time`. Other crates in the workspace don't change that, unless your crate has an optional feature that turns on another one. To pick one yourself, set [`rust.codecs`](https://reylo.dev/docs/configuration#rustcodecs) in `.reylo.yaml`:
+
+`.reylo.yaml`:
+
+```yaml
+rust:
+  codecs:
+    dates: chrono
+```
+
+To name a type like `jiff::Timestamp` or `uuid::Uuid` yourself, add its crate:
 
 ```sh
 cargo add jiff@1 uuid@1
@@ -103,7 +113,7 @@ DATABASE_URL=postgres://postgres@localhost:5432/app
 
 The URL's scheme names the database: `postgres://`, `mysql://`, or `sqlite:`. A SQLite path is relative to `.reylo.yaml`, or to the crate if there isn't one. A crate can read [several databases](https://reylo.dev/docs/configuration#multiple-databases), each from its own folder in `src/`.
 
-Cargo can reuse old types after you change `DATABASE_URL`, `.env`, `REYLO_CONFIG`, or `direct_url` in the project file. After you switch databases, edit the project file, or change the schema by hand, clean the affected package:
+Cargo can reuse old types after you change `DATABASE_URL`, `.env`, or `REYLO_CONFIG`. After you switch databases or change the schema by hand, clean the affected package:
 
 ```sh
 cargo clean -p my-app && cargo check -p my-app
@@ -115,7 +125,15 @@ Use the same profile, target, and target directory for both commands. Match any 
 cargo clean -p my-app --release && cargo build -p my-app --release
 ```
 
-Editing `reylo/schema.sql` or `reylo/reylo.lock` recompiles a crate that uses `reylo::query!` or `#[reylo::sql]`. On its own, `#[reylo::reflect]` doesn't watch those files.
+Editing `.reylo.yaml`, `reylo/schema.sql`, or `reylo/reylo.lock` recompiles a crate that uses Reylo's macros. After you create one of them, clean the package once.
+
+Cargo doesn't watch a `.reylo.yaml` with a database URL written in it, since the URL can hold a password. Read the whole URL from a variable instead:
+
+`.reylo.yaml`:
+
+```yaml
+direct_url: ${DEV_DATABASE_URL}
+```
 
 Builds with Reylo 0.11.1 or earlier may have left credentials in Cargo fingerprints or incremental caches. After you upgrade, run a full `cargo clean` once for each affected build and target directory. Clear old CI build caches too. If anyone who shouldn't have the credentials could read those builds or caches, rotate the credentials.
 
@@ -280,7 +298,7 @@ What `.run()` returns follows the statement's cardinality:
 | Any number | `Vec<Row>` |
 | None: a write with no `returning` | `u64`, the number of rows it changed |
 
-Each column of `Row` has its [Rust type](https://reylo.dev/docs/typescript/primitives), in an `Option` if it may be null. The struct derives `Debug`, `Clone`, and `PartialEq`. It also derives serde's `Serialize` if every field's type has it. A second row where the cardinality allows one is an error, `reylo::UnexpectedRow`.
+Each column of `Row` has its [Rust type](https://reylo.dev/docs/typescript/primitives), in an `Option` if it may be null. The struct derives `Debug` and `Clone`. It also derives `PartialEq` and serde's `Serialize` if every field's type has them. A second row where the cardinality allows one is an error, `reylo::UnexpectedRow`.
 
 To read rows into a struct of your own, name it `Row` in the module. Each field takes its column through `Into`. An enum field uses `.cast()`, so its enum needs `#[reylo::reflect]` ([Enums](https://reylo.dev/docs/rust#enums)):
 

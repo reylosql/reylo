@@ -50,7 +50,7 @@ Reylo decodes values itself, so types are the same with every driver. 64-bit int
 | `timestamptz` | `jiff::Timestamp`, `chrono::DateTime<Utc>`, or `time::OffsetDateTime` |
 | `time` | `jiff::civil::Time`, `chrono::NaiveTime`, or `time::Time` |
 | `timetz` | sqlx's `PgTimeTz<jiff::civil::Time, jiff::tz::Offset>` |
-| `interval` | sqlx's `PgInterval` |
+| `interval` | `jiff::Span`, or sqlx's `PgInterval` with `chrono` or `time` |
 | `json`, `jsonb` | `serde_json::Value`, or sqlx's `Json` of a struct |
 | `bytea` | `Vec<u8>` |
 | `inet`, `cidr` | `ipnetwork::IpNetwork`, or `ipnet::IpNet` |
@@ -104,7 +104,7 @@ Reylo decodes values itself, so types are the same with every driver. 64-bit int
 | `DATE` | `jiff::civil::Date`, `chrono::NaiveDate`, or `time::Date` |
 | `DATETIME` | `jiff::civil::DateTime`, `chrono::NaiveDateTime`, or `time::PrimitiveDateTime` |
 | `TIMESTAMP` | `jiff::Timestamp`, `chrono::DateTime<Utc>`, or `time::OffsetDateTime` |
-| `TIME` | sqlx's `MySqlTime` |
+| `TIME` | `jiff::SignedDuration`, or sqlx's `MySqlTime` with `chrono` or `time` |
 | `JSON` | `serde_json::Value`, or sqlx's `Json` of a struct |
 | `BINARY`, `VARBINARY`, `BLOB` | `Vec<u8>` |
 | `BIT` wider than 1 | `u64` |

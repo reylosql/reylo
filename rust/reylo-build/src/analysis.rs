@@ -182,7 +182,7 @@ pub fn analyze_on(dir: &Path, cwd: &Path, sql: &str, url: Option<&str>) -> Resul
 }
 
 /// [`analyze_on`], in a project already found.
-pub fn analyze_in(project: &Arc<Project>, sql: &str, url: Option<&str>) -> Result<(Dialect, Value), String> {
+pub fn analyze_in(project: &Arc<Found>, sql: &str, url: Option<&str>) -> Result<(Dialect, Value), String> {
     let (dialect, mut analysis) = recorded(project, sql, url)?;
     if let Some(diagnostics) = analysis["diagnostics"].as_array_mut() {
         diagnostics.retain(fails);
@@ -191,7 +191,7 @@ pub fn analyze_in(project: &Arc<Project>, sql: &str, url: Option<&str>) -> Resul
 }
 
 /// The analysis of `sql` as `reylo/.cache/` records it, and the database it is for.
-fn recorded(project: &Arc<Project>, sql: &str, url: Option<&str>) -> Result<(Dialect, Value), String> {
+fn recorded(project: &Arc<Found>, sql: &str, url: Option<&str>) -> Result<(Dialect, Value), String> {
     let located = locate(project, url)?;
     let queries = located.cache.join("queries");
     let Some(url) = located.url.clone() else {
@@ -256,7 +256,22 @@ struct Located {
     given: bool,
 }
 
-static LOCATED: Mutex<Vec<(Arc<Project>, Instant, Located)>> = Mutex::new(Vec::new());
+static LOCATED: Mutex<Vec<(Arc<Found>, Instant, Located)>> = Mutex::new(Vec::new());
+
+/// A project as the statements of a crate or a directory share it.
+pub struct Found {
+    project: Project,
+    /// The project file, where a macro may name it to Cargo ([`Project::nameable`]).
+    pub settings: Option<PathBuf>,
+}
+
+impl std::ops::Deref for Found {
+    type Target = Project;
+
+    fn deref(&self) -> &Project {
+        &self.project
+    }
+}
 
 /// A project, and what it was found from: the environment, which it holds, each path that decided
 /// which project it is, with whether it was there, and each file read, with its version.
@@ -266,7 +281,7 @@ struct Kept {
     cwd: PathBuf,
     decided: Vec<(PathBuf, bool)>,
     read: Vec<(PathBuf, Version)>,
-    project: Arc<Project>,
+    project: Arc<Found>,
 }
 
 /// A file's version: when it was written, its length and, on Unix, its inode and when that last changed,
@@ -290,17 +305,17 @@ pub(crate) fn version(path: &Path) -> Version {
 /// its statements in turn, so a project is kept while the environment and every file that decided it
 /// are as they were, those that weren't there included: an edit is seen by the next statement, in an
 /// editor's macro server too.
-pub fn project(dir: &Path, cwd: &Path) -> Result<Arc<Project>, String> {
+pub fn project(dir: &Path, cwd: &Path) -> Result<Arc<Found>, String> {
     project_in(false, dir, cwd, std::env::vars().collect())
 }
 
 /// [`project`], for the Rust sources in `folder`, its links resolved, in the crate at `krate`
 /// ([`reylo_engine::project::embedded::code_dir`]).
-pub fn code_project(folder: &Path, krate: &Path) -> Result<Arc<Project>, String> {
+pub fn code_project(folder: &Path, krate: &Path) -> Result<Arc<Found>, String> {
     project_in(true, folder, krate, std::env::vars().collect())
 }
 
-fn project_in(code: bool, from: &Path, cwd: &Path, env: HashMap<String, String>) -> Result<Arc<Project>, String> {
+fn project_in(code: bool, from: &Path, cwd: &Path, env: HashMap<String, String>) -> Result<Arc<Found>, String> {
     static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
     let mut kept = KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some(at) = kept.iter().position(|k| k.code == code && k.from == from && k.cwd == cwd) {
@@ -321,7 +336,8 @@ fn project_in(code: bool, from: &Path, cwd: &Path, env: HashMap<String, String>)
         let project = Project::resolve_from(&dir, cwd, env.clone())?;
         let decided: Vec<_> = deciding.into_iter().map(|path| { let there = path.exists(); (path, there) }).collect();
         let read: Vec<_> = project.file.iter().chain(project.env_files()).map(|path| (path.clone(), version(path))).collect();
-        Ok::<_, String>((project, decided, read))
+        let settings = if code { project.nameable() } else { None };
+        Ok::<_, String>((Found { project, settings }, decided, read))
     };
     // Twice, so that a project is kept only where it was read between two looks at its files that agree.
     let (_, decided, read) = find()?;
@@ -341,7 +357,7 @@ pub const BUILD_ENV: [&str; 4] = ["REYLO_ANALYSIS_KEY", "REYLO_REQUIRE_LIVE", OF
 
 /// Where the project's analyses are read and kept, and its database: its `direct_url`, else
 /// `DATABASE_URL`, unless the caller names another.
-fn locate(project: &Arc<Project>, given: Option<&str>) -> Result<Located, String> {
+fn locate(project: &Arc<Found>, given: Option<&str>) -> Result<Located, String> {
     // Neither an explicit URL nor a migration's shadow may read or replace the project's saved URL.
     let overridden = given.is_some() || project.environment().get(reylo_engine::project::ANALYSIS_URL).is_some_and(|url| !url.is_empty());
     let require_live = project.require_live()?;
@@ -1449,6 +1465,33 @@ mod tests {
         std::fs::write(home.join("reylo.lock"), "migrations:\n").unwrap();
         assert_eq!(old_lock(&home, "reylo"), None);
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_macro_names_a_project_file_to_cargo_only_where_it_writes_no_url() {
+        let root = std::env::temp_dir().join(format!("reylo-build-settings-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&root);
+        std::fs::create_dir_all(&root).unwrap();
+        let file = root.join(".reylo.yaml");
+        let settings = || super::code_project(&root, &root).ok().and_then(|project| project.settings.clone());
+        assert_eq!(settings(), None);
+        for (text, named) in [
+            ("rust:\n  codecs:\n    dates: chrono\n", true),
+            ("direct_url: ${DATABASE_URL}\nshadow_url: ${SHADOW_URL}\n", true),
+            ("direct_url: postgres://u:p@h/db\n", false),
+            ("direct_url: postgres://u:${PASSWORD}@h/db\n", false),
+            ("direct_url: ${DATABASE_URL:-postgres://u:p@h/db}\n", false),
+            ("direct_url: $(op read op://dev/url)\n", false),
+            ("direct_url: ${DATABASE_URL}\nshadow_url: postgres://u:p@h/db\n", false),
+            ("url: postgres://u:p@h/db\n", false),
+            ("api: { key: secret }\n", false),
+            // One that can't be read is an error of its own, and named to nothing.
+            ("direct_url postgres://u:p@h/db\n", false),
+        ] {
+            std::fs::write(&file, text).unwrap();
+            assert_eq!(settings(), named.then(|| file.clone()), "{text}");
+        }
+        std::fs::remove_dir_all(&root).unwrap();
     }
 
     /// A build and `reylo::migrate!()` read each key's variables as the command line does, from the
