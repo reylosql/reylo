@@ -1,9 +1,11 @@
 -- An IF or a CASE with a BIT among its results: the server types it by its other results, DECIMAL
 -- beside a number, and returns the BIT's own bytes in it; where every result is a BIT it prepares
 -- a BIT and may send a number. Such a column is of no known type. A coalesce and an ifnull return
--- digits, and an IF or a CASE with no BIT keeps its type. Given BITs alone, `coalesce`, `ifnull`,
--- `greatest`, `least` and `any_value` are prepared as a BIT and return the decimal digits of its
--- number, which are of no known type either; `max` returns the BIT's bytes.
+-- digits, and an IF or a CASE with no BIT keeps its type. Any other BIT a statement computes is
+-- prepared as a BIT and returns its bytes or the decimal digits of its number, which are of no known
+-- type either: the digits where a function (`coalesce`) or a window call makes it, or where a
+-- temporary table keeps it, as under a DISTINCT, a GROUP BY that sorts or a window. The `max` and
+-- the `min` of a column return the bytes.
 create table flags (id int primary key, n tinyint not null, enabled bit(1) not null, mask bit(64) not null);
 -- Such a call in a view, a derived table or a WITH query sends digits through it too, under a BIT
 -- type that names no schema, where `max` there sends the BIT's bytes: read as a column, by name or

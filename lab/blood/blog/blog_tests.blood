@@ -1,0 +1,139 @@
+namespace blog.tests
+
+// The queries of `queries/`, as `reylo generate:blood` writes them, on a live Postgres.
+priv fn url() -> str needs { std.sys.Env } fails { NoDatabase } {
+    let .Some(url) = std.sys.Env.var("BLOG_URL") else { fail NoDatabase { say: "set BLOG_URL, as run.sh does" } }
+    url
+}
+
+priv struct NoDatabase { say: str }
+
+// Tests run at once, so each keeps to rows of its own.
+test "a row is one, maybe one, or many, as its statement returns" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.exec_script("delete from posts; delete from users where email = 'ada@example.com'")?
+            let made = blog.queries.add_user(email: "ada@example.com", name: "Ada \"$$1\" \\ é", bio: .None)?
+            let .Some(user) = blog.queries.get_user(id: made.id)? else { assert false; return }
+            assert user.name == "Ada \"$$1\" \\ é"
+            assert user.bio is .None
+            assert user.role == .Member
+            assert user.created_at == made.created_at
+            assert blog.queries.get_user(id: -1)? is .None
+            assert blog.queries.count_role(role: .Member)?.total >= 1
+            let _ = sql"insert into posts (user_id, title, status, tags) values (${made.id}, 'One', 'draft', array['a', null, 'b,c']), (${made.id}, 'Two', 'published', '{}')".exec()?
+            let posts = blog.queries.posts_by_user(user_id: made.id)?
+            assert posts.len() == 2
+            assert posts[0].status == .Draft
+            assert posts[0].tags == [.Some("a"), .None, .Some("b,c")]
+            assert posts[1].tags.len() == 0
+            assert blog.queries.publish_post(id: posts[0].id)? == 1
+            assert blog.queries.publish_post(id: -1)? == 0
+            // The JSON a statement builds is a struct.
+            let .Some(full) = blog.queries.user_with_posts(email: "ada@example.com")? else { assert false; return }
+            assert full.profile.role == .Member
+            assert full.posts.len() == 2
+            assert full.posts[1].title == "Two"
+            assert full.posts[0].published_at is .Some
+            assert full.posts[1].published_at is .None
+            // A value one query reads, another takes: one enum for the column's values.
+            assert blog.queries.set_status(status: posts[1].status, id: posts[0].id)? == 1
+            let .Some(key) = blog.queries.author_key(author_id: 23)? else { assert false; return }
+            assert key.notes == .Some([.None])
+        }
+    }
+}
+
+test "every type reads back as it was written" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.exec_script("truncate samples")?
+            let id = std.Uuid.parse("0190d8c4-5b1c-7c3e-9b1a-1d2e3f405060")?
+            let given = blog.queries.AddSampleParams {
+                id, small: -3, medium: 2147483647, real4: 0.1, real8: 0.1, flag: true, raw: [0u8, 255u8, 10u8],
+                price: decimal.Decimal.parse_exact("1234.50")?, day: std.time.parse_date("2026-12-29")?,
+                clock: std.time.utc(std.time.Timestamp { ns: 3661000001000 }).time, civil: std.time.utc(std.time.Timestamp { ns: 1000001000 }),
+                at: std.time.parse_rfc3339("2026-12-29T18:31:26.222959Z")?, roles: [.Admin, .Member],
+                counts: [1, -2], span: "1 day 02:00:00", note: .None,
+                settings: std.json.decode<std.json.Value>(r#"{"theme": "dark"}"#)?, r#test: "élan",
+            }
+            assert blog.queries.add_sample(given)? == 1
+            let .Some(row) = blog.queries.get_sample(id: id, letters: 2)? else { assert false; return }
+            assert row.id == id
+            assert row.small == -3
+            assert row.medium == 2147483647
+            assert row.real4 == given.real4
+            assert row.real8 == 0.1
+            assert row.flag
+            assert row.raw == given.raw
+            assert row.price.to_str() == "1234.50"
+            assert row.day == given.day
+            assert "${row.clock}" == "01:01:01.000001"
+            assert row.civil == given.civil
+            assert row.at == given.at
+            assert row.roles == [.Some(.Admin), .Some(.Member)]
+            assert row.counts == [.Some(1), .Some(-2)]
+            assert row.span == "1 day 02:00:00"
+            assert row.settings == given.settings
+            assert row.r#test == "élan"
+            assert row.start == "él"
+        }
+    }
+}
+
+test "a list of rows goes in with one statement" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.exec_script("delete from users where email like 'many%'; truncate blobs")?
+            let made = blog.queries.insert_users(users: [
+                .{ email: "many1@example.com", name: "Quote \" and \\", bio: .Some("é"), role: .Some(.Admin) },
+                .{ email: "many2@example.com", name: "Two", bio: .None, role: .None },
+            ])?
+            assert made.len() == 2
+            // `role?` left out takes the column's default.
+            assert [m.role for m in made] == [blog.queries.UserRole.Admin, blog.queries.UserRole.Member]
+            let .Some(first) = blog.queries.get_user(id: made[0].id)? else { assert false; return }
+            assert first.name == "Quote \" and \\"
+            assert first.bio == .Some("é")
+            assert blog.queries.insert_users(users: [])?.len() == 0
+            let at = std.time.parse_rfc3339("2026-12-29T18:31:26.222959Z")?
+            let meta = std.json.decode<std.json.Value>(r#"{"a": [1, null]}"#)?
+            assert blog.queries.insert_blobs(blobs: [.{ id: 1, raw: [0u8, 255u8], tags: [.Some("a,b"), .None, .Some("\"")], price: .Some(decimal.Decimal.parse_exact("19.90")?), at, meta: meta.clone() }])? == 1
+            let .Some(blob) = blog.queries.get_blob(id: 1)? else { assert false; return }
+            assert blob.raw == [0u8, 255u8]
+            assert blob.tags == [.Some("a,b"), .None, .Some("\"")]
+            assert blob.price is .Some(p) && p.to_str() == "19.90"
+            assert blob.at == at
+            assert blob.meta == meta
+            // A list passed is borrowed, so it can be passed again.
+            let many: Vec<blog.queries.InsertUsersUsersItem> = [.{ email: "many3@example.com", name: "Three", bio: .None, role: .None }]
+            assert blog.queries.insert_users(users: many)?.len() == 1
+            let again = try { let _ = blog.queries.insert_users(users: many)?; "inserted" } catch { sql.Error.UniqueViolation => "taken", _ => "failed" }
+            assert again == "taken"
+        }
+    }
+}
+
+test "a transaction rolls back what its queries wrote" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.exec_script("delete from users where email = 'tx@example.com'")?
+            let made = try { let _ = sql.tx(|mut tx: sql.Tx| -> i64 {
+                provide { sql.InTx(tx.id()) } {
+                    let _ = blog.queries.add_user(email: "tx@example.com", name: "Tx", bio: .None)?
+                    blog.queries.add_user(email: "tx@example.com", name: "Again", bio: .None)?.id
+                }
+            })?; "made" } catch { sql.Error.UniqueViolation => "taken", _ => "failed" }
+            assert made == "taken"
+            assert blog.queries.user_with_posts(email: "tx@example.com")? is .None
+        }
+    }
+}

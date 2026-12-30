@@ -580,7 +580,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     let bits = match &parsed {
         Some(Statement::Query(q)) => bit_results(q, &raw, views.as_ref(), host)?,
         // In an unread query, any column it computes as a BIT may hold a BIT's digits
-        // ([`BIT_DIGITS`]), and where it calls IF or CASE, any column of a type such a call over a
+        // ([`computed_bit`]), and where it calls IF or CASE, any column of a type such a call over a
         // BIT prepares as may hold the BIT's bytes.
         _ if unread => {
             let branched = branches(sql, lexed);
@@ -2041,28 +2041,11 @@ pub(crate) fn reads_only(e: &Expr, own: &mut dyn FnMut(&[ast::Ident]) -> bool) -
 /// the others in another, not grouped. Where the server does not prepare one, none of its results
 /// is known not to be a BIT.
 ///
-/// So are the columns that call one of [`BIT_DIGITS`] and are prepared as a BIT: the value is the
-/// BIT's number in decimal digits, `65` for `b'01000001'` (measured on 8.4.11).
-///
-/// And so is a BIT that a view, a derived table or a WITH query computes, read as a column, by
-/// name or through a wildcard: it holds the BIT's bytes (`max`) or its digits (`coalesce`) by what
-/// computes it there, which the prepare does not say. The prepare names no schema for it, where it
-/// names the table's for a table's own column read the same way.
+/// So is any other BIT the statement computes, here or in a view, a derived table or a WITH query
+/// ([`computed_bit`]), but the largest or the smallest of a column ([`extreme`]).
 fn bit_results(q: &Query, raw: &MysqlDescribe, views: Option<&Views>, host: &Host) -> Lazy<Vec<usize>> {
     const BIT: u32 = 16;
-    /// Whether `e` reads a column and computes nothing.
-    fn reads_column(e: &Expr) -> bool {
-        match e {
-            Expr::Nested(inner) => reads_column(inner),
-            Expr::Identifier(_) | Expr::CompoundIdentifier(_) => true,
-            _ => false,
-        }
-    }
-    // A host that reports no schema says only whether the column names a table that is no view.
-    let computed_elsewhere = |i: usize| {
-        let c = &raw.columns[i];
-        c.r#type == BIT && !c.schema.as_deref().map_or_else(|| table_column(c, views), |schema| !schema.is_empty())
-    };
+    let computed = |i: usize| computed_bit(&raw.columns[i], views);
     /// The results of an IF or a CASE, through the ones that are an IF or a CASE themselves;
     /// false where `e` is neither.
     fn results<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) -> bool {
@@ -2101,19 +2084,19 @@ fn bit_results(q: &Query, raw: &MysqlDescribe, views: Option<&Views>, host: &Hos
     let SetExpr::Select(select) = q.body.as_ref() else { return Some(Vec::new()) };
     if select.projection.len() != raw.columns.len() {
         // A wildcard's columns, which the select list's own expressions are not told from.
-        return Some((0..raw.columns.len()).filter(|&i| computed_elsewhere(i)).collect());
+        return Some((0..raw.columns.len()).filter(|&i| computed(i)).collect());
     }
     let mut found: Vec<(usize, &Expr)> = Vec::new();
     let mut bits: Vec<usize> = Vec::new();
     for (i, item) in select.projection.iter().enumerate() {
         let (SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }) = item else {
             // A wildcard of one column.
-            if computed_elsewhere(i) {
+            if computed(i) {
                 bits.push(i);
             }
             continue;
         };
-        if raw.columns[i].r#type == BIT && (bit_digits(e) || reads_column(e) && computed_elsewhere(i)) {
+        if computed(i) && !extreme(e) {
             bits.push(i);
             continue;
         }
@@ -2153,23 +2136,23 @@ fn bit_results(q: &Query, raw: &MysqlDescribe, views: Option<&Views>, host: &Hos
     Some(bits)
 }
 
-/// The functions that, given BITs alone, are prepared as a BIT and return the decimal digits of its
-/// number, where `max`, `min`, `nullif` and a subquery return its bytes (measured on 8.4.11).
-pub(crate) const BIT_DIGITS: &[&str] = &["coalesce", "ifnull", "greatest", "least", "any_value"];
+/// Whether a result column is a BIT the statement computes, which MySQL gives as the BIT's bytes or as
+/// its number in decimal digits, `65` for `b'01000001'`: the digits where `coalesce` or a window
+/// function makes it, and where the query keeps what any other expression makes (`nullif`, a scalar
+/// subquery) in a temporary table, to sort or group its rows or to compute a window (measured on
+/// 8.4.11). The prepare names no schema for one, where it names the table's for a table's own column,
+/// read through a view, a derived table or a WITH query too. A host that reports no schema says only
+/// whether the column names a table that is no view.
+fn computed_bit(c: &crate::api::MysqlColumn, views: Option<&Views>) -> bool {
+    c.r#type == 16 && !c.schema.as_deref().map_or_else(|| table_column(c, views), |schema| !schema.is_empty())
+}
 
-/// Whether a BIT that `e` gives is its number's digits: one that one of [`BIT_DIGITS`] returns, or any
-/// window call (`lag`, `max(…) over ()`), itself or through a NULLIF, an IF or a CASE that hands it
-/// back. An aggregate over one gives the bytes again.
-pub(crate) fn bit_digits(e: &Expr) -> bool {
+/// Whether `e` is the largest or the smallest of a column's values, which MySQL gives a BIT's bytes for
+/// wherever it stands, as it does for the column.
+pub(crate) fn extreme(e: &Expr) -> bool {
     match e {
-        Expr::Nested(inner) => bit_digits(inner),
-        Expr::Function(f) if f.over.is_some() => true,
-        Expr::Function(f) => match builtin(f).as_str() {
-            "nullif" => call_args(f).0.first().is_some_and(|e| bit_digits(e)),
-            "if" => call_args(f).0.into_iter().skip(1).any(bit_digits),
-            name => BIT_DIGITS.contains(&name),
-        },
-        Expr::Case { conditions, else_result, .. } => conditions.iter().map(|c| &c.result).chain(else_result.as_deref()).any(bit_digits),
+        Expr::Nested(inner) => extreme(inner),
+        Expr::Function(f) => f.over.is_none() && matches!(builtin(f).as_str(), "max" | "min") && call_args(f).0.first().is_some_and(|e| matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_))),
         _ => false,
     }
 }
@@ -3638,8 +3621,8 @@ fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysq
         Shape::Record { values, non_null, .. } => (crate::shape::record(child(values)), *non_null),
         Shape::Column { probe, index } => match outcomes.get(*probe).and_then(|o| o.as_ref()).and_then(|o| o.columns.get(*index)) {
             Some(c) if plan.booleans.contains(&(*probe, *index)) => (narrowed(Type::boolean(), *probe, *index), flagged(c)),
-            // A BIT's digits, written as a BIT's bytes ([`BIT_DIGITS`]).
-            Some(c) if c.r#type == 16 && plan.digits.contains(&(*probe, *index)) => (Type::unknown(), flagged(c)),
+            // A BIT's bytes or its digits, written as a BIT's bytes ([`computed_bit`]).
+            Some(c) if computed_bit(c, Some(views)) && !plan.extremes.contains(&(*probe, *index)) => (Type::unknown(), flagged(c)),
             // A truth value is an integer to the server, so no other type is in doubt.
             Some(c) => {
                 let ty = defined_type(c, Some(views), None);
@@ -3672,9 +3655,6 @@ fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysq
                 // column), which a document holds as a null, unless the JSON Schema a CHECK holds
                 // it to refuses null; at the top it is the column's value.
                 let non_null = (flagged(c) || found.is_some_and(|f| f.certain)) && !(inside && may_be_json_null(&ty));
-                // A truth value the server writes as its integer, or may, is one by the name a column of
-                // one takes: core's table of JSON writers says a client reads it so.
-                let ty = if plan.truths.contains(&(*probe, *index)) && crate::mysql_types::has_integer(&ty) { ty.named("tinyint(1)") } else { ty };
                 if plan.either.contains(&(*probe, *index)) && crate::mysql_types::has_integer(&ty) {
                     (Type::union(vec![Type::boolean(), ty]), non_null)
                 } else {

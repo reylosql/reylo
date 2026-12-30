@@ -1296,7 +1296,8 @@ let utf8Decoder: { decode(bytes: Uint8Array): string } | undefined;
 export function utf8(bytes: Uint8Array): string {
   return NodeBuffer?.isBuffer(bytes) ? (bytes as Uint8Array & { toString(encoding: string): string }).toString("utf8") : (utf8Decoder ??= new Utf8("utf-8", { ignoreBOM: true })).decode(bytes);
 }
-const { fromHex, fromBase64 } = Uint8Array as unknown as { fromHex?: (hex: string) => Uint8Array; fromBase64?: (text: string) => Uint8Array };
+const fromHex = (Uint8Array as unknown as { fromHex?: (hex: string) => Uint8Array }).fromHex;
+const fromBase64 = (Uint8Array as unknown as { fromBase64?: (text: string) => Uint8Array }).fromBase64;
 
 /** The bytes base64 text spells, or the ones UTF-8 text is, in the class the drivers give bytes in. */
 export function bytesOf(text: string, encoding: "base64" | "utf8"): Uint8Array {

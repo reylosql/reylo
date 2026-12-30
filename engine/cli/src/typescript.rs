@@ -1838,6 +1838,27 @@ pub(crate) struct FullModuleTypes {
     pub(crate) columns: Option<String>,
 }
 
+/// An error for each parameter nothing in the statement types, at its first use.
+pub(crate) fn untyped_params(sql: &str, analysis: &Value, placeholders: &[(String, usize, usize)], project_file: &str) -> Vec<FileDiagnostic> {
+    let bytes = sql.as_bytes();
+    let mut diagnostics = Vec::new();
+    for q in items(&analysis["params"]) {
+        if kind(&q["type"]) != "unknown" {
+            continue;
+        }
+        let qname = q["name"].as_str().unwrap_or_default();
+        let at = placeholders.iter().find(|(n, _, _)| n == qname);
+        let span = match at {
+            Some((_, s, e)) => String::from_utf8_lossy(&bytes[(*s).min(bytes.len())..(*e).min(bytes.len())]).into_owned(),
+            None => format!(":{qname}"),
+        };
+        let written_ph = strip_mysql_cast(&span);
+        let message = format!("Nothing in the statement gives the parameter {written_ph} a type; cast it, as in {written_ph}::text, or set allow_untyped_params: true in {project_file}.");
+        diagnostics.push(FileDiagnostic { message, start: at.map_or(0, |(_, s, _)| *s) });
+    }
+    diagnostics
+}
+
 /// The full module types and diagnostics of a statement (src/module-types.ts, `moduleTypes`).
 pub(crate) fn full_module_types(
     sql: &str,
@@ -1858,21 +1879,7 @@ pub(crate) fn full_module_types(
         })
         .collect();
     if strict_params && diagnostics.is_empty() {
-        let bytes = sql.as_bytes();
-        for q in items(&analysis["params"]) {
-            if kind(&q["type"]) != "unknown" {
-                continue;
-            }
-            let qname = q["name"].as_str().unwrap_or_default();
-            let at = placeholders.iter().find(|(n, _, _)| n == qname);
-            let span = match at {
-                Some((_, s, e)) => String::from_utf8_lossy(&bytes[(*s).min(bytes.len())..(*e).min(bytes.len())]).into_owned(),
-                None => format!(":{qname}"),
-            };
-            let written_ph = strip_mysql_cast(&span);
-            let message = format!("Nothing in the statement gives the parameter {written_ph} a type; cast it, as in {written_ph}::text, or set allow_untyped_params: true in {project_file}.");
-            diagnostics.push(FileDiagnostic { message, start: at.map_or(0, |(_, s, _)| *s) });
-        }
+        diagnostics = untyped_params(sql, &analysis, placeholders, project_file);
     }
     let cardinality = match analysis["cardinality"].as_str().unwrap_or("many") {
         "at_most_one" => "maybeOne",
