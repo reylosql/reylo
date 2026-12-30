@@ -25,8 +25,16 @@ import (
 	"github.com/reylosql/reylo/go/e2e/pgexact"
 )
 
-func connect(t *testing.T) *pgx.Conn {
-	conn, err := pgx.Connect(t.Context(), os.Getenv("PG_URL"))
+func connect(t *testing.T) *pgx.Conn { return connectIn(t, pgx.QueryExecModeCacheStatement) }
+
+func connectIn(t *testing.T, mode pgx.QueryExecMode) *pgx.Conn {
+	config, err := pgx.ParseConfig(os.Getenv("PG_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.DefaultQueryExecMode = mode
+	config.RuntimeParams["timezone"] = "UTC"
+	conn, err := pgx.ConnectConfig(t.Context(), config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -103,6 +111,10 @@ func TestCodecs(t *testing.T) {
 		t.Fatalf("rows %d %v", n, err)
 	}
 	sameInvoice(t, conn, full.ID, member.ID)
+	// A constant takes its type too.
+	if r, err := (pgcodecs.InvoiceRateQuery{ID: full.ID}).Run(ctx, conn); err != nil || r.Rate.String() != "0.1234567890123456789" {
+		t.Errorf("read %+v %v", r, err)
+	}
 	// Each value a type can't hold is an error that names its column, or its place alone from pgx 5.7's first
 	// releases, never another value.
 	place := regexp.MustCompile(`dest\[\d+\]: `)

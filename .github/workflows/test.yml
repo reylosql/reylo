@@ -456,6 +456,10 @@ jobs:
         run: |
           chmod +x "$RUNNER_TEMP/engine/reylo"
           echo "REYLO_ENGINE_PATH=$RUNNER_TEMP/engine/reylo" >> "$GITHUB_ENV"
+      - name: Install PostGIS in the Postgres server
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: docker exec "$PG_CONTAINER" sh -c 'apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql-18-postgis-3 > /dev/null'
       - name: Test the generator
         working-directory: go
         run: |

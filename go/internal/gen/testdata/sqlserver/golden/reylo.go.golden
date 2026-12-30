@@ -196,6 +196,12 @@ func reyloDateTime(typ string, v any) reyloParam {
 	return reyloParam{typ, t}
 }
 
+// reyloDay is the day of a date the driver gives, at midnight in UTC. The driver may give it at midnight in
+// another zone, or an hour to either side of it where daylight saving skips that midnight.
+func reyloDay(t time.Time) time.Time {
+	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour()+12, 0, 0, 0, time.UTC).Truncate(24 * time.Hour)
+}
+
 // reyloDecimal declares a decimal as the type the statement gives it, which holds whole digits before the
 // point and scale after it. For one that type would round or refuse, it is widened to hold the value, so
 // that it is compared as the number it is, with a digit to spare, which round() may carry into.
@@ -259,6 +265,12 @@ func reyloParseClock(src any) (string, error) {
 		return t.Format("15:04:05.9999999"), nil
 	}
 	return reyloText(src)
+}
+
+// reyloParseDate reads a date, at midnight in UTC.
+func reyloParseDate(src any) (time.Time, error) {
+	t, err := reyloParseTime(src)
+	return reyloDay(t), err
 }
 
 // reyloParseJSON reads a JSON document into the type the statement's analysis gave it.

@@ -181,6 +181,12 @@ func reyloByName(columns, names []string, targets []any, skip any) ([]any, error
 	return placed, nil
 }
 
+// reyloDay is the day of a date the driver gives, at midnight in UTC. The driver may give it at midnight in
+// another zone, or an hour to either side of it where daylight saving skips that midnight.
+func reyloDay(t time.Time) time.Time {
+	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour()+12, 0, 0, 0, time.UTC).Truncate(24 * time.Hour)
+}
+
 // reyloDayText binds a date as the text of the value's own day, or nil for a nil pointer.
 func reyloDayText[T time.Time | *time.Time](v T) any {
 	switch v := any(v).(type) {
@@ -397,11 +403,29 @@ func reyloOrEmpty[S ~[]E, E any](s S) S {
 	return s
 }
 
-// reyloParseDate reads a date, at midnight in UTC. The driver may give it at midnight in another zone, or an
-// hour to either side of it where daylight saving skips that midnight.
+// reyloParseBit reads MySQL's BIT(1) as a truth value.
+func reyloParseBit(src any) (bool, error) {
+	v, err := reyloParseBits(src)
+	return v != 0, err
+}
+
+// reyloParseBits reads MySQL's BIT as the integer its bits make, from its bytes, the highest first.
+func reyloParseBits(src any) (uint64, error) {
+	b, ok := src.([]byte)
+	if !ok || len(b) > 8 {
+		return 0, fmt.Errorf("reylo: the driver gave %T where a BIT was expected", src)
+	}
+	var v uint64
+	for _, c := range b {
+		v = v<<8 | uint64(c)
+	}
+	return v, nil
+}
+
+// reyloParseDate reads a date, at midnight in UTC.
 func reyloParseDate(src any) (time.Time, error) {
 	t, err := reyloParseTime(src)
-	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour()+12, 0, 0, 0, time.UTC).Truncate(24 * time.Hour), err
+	return reyloDay(t), err
 }
 
 // reyloParseJSON reads a JSON document into the type the statement's analysis gave it.

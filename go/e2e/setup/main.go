@@ -36,6 +36,15 @@ func main() {
 		u = with(u, "/"+name+"_moved")
 		run(ctx, open("pgx", u), moved(schema("postgres")))
 		fmt.Printf("PG_MOVED_URL=%q\n", u)
+		// PostGIS, where the server has it.
+		var postgis bool
+		check(admin.QueryRowContext(ctx, "select exists (select from pg_available_extensions where name = 'postgis')").Scan(&postgis))
+		if postgis {
+			run(ctx, admin, "drop database if exists "+name+"_postgis with (force)", "create database "+name+"_postgis")
+			u = with(u, "/"+name+"_postgis")
+			run(ctx, open("pgx", u), schema("postgis"))
+			fmt.Printf("PG_GIS_URL=%q\n", u)
+		}
 	}
 	if u := os.Getenv("REYLO_TEST_MYSQL"); u != "" {
 		admin := open("mysql", dsn.MySQL(with(u, "/"), "multiStatements=true"))

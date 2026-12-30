@@ -4,6 +4,7 @@
 /pgdb/
 /pgcodecs/
 /pgexact/
+/gisdb/
 /mysqldb/
 /mysqlcodecs/
 /sqlitedb/
