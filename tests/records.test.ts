@@ -10,8 +10,8 @@ import { imported, on } from "./run.ts";
 
 // A Postgres row value of known fields, and each built-in geometric type, is an object of its
 // fields, and a range an object of its bounds (src/values.ts): the run time decodes each from the
-// server's text, a parameter takes the same object back and binds the text the type's input reads,
-// a structured parameter's member too, and a project's js.codecs reach its fields and bounds
+// server's text, a structured parameter's member takes the same object back, a row value there alone, and
+// a project's js.codecs reach its fields and bounds
 // (src/codecs.ts). A MySQL SET is a Set of its members, read and bound.
 const Temporal: any = (globalThis as any).Temporal;
 
@@ -41,6 +41,9 @@ const PLACE = {
   edge: [{ x: 0, y: 0 }, { x: 1, y: 1 }],
   l: { a: 1, b: -1, c: 0 },
 };
+
+/** A place as the insert takes it, its row values in a `::row`. */
+const placed = ({ home, homes, ...place }: Record<string, unknown>) => ({ ...place, input: { home, homes } });
 
 /** A project on the database at `url`, with the drivers linked and the project file `yaml` where one is given. */
 function project(url: string, yaml?: string, drivers = ["pg", "postgres"]): string {
@@ -72,22 +75,22 @@ test("a row value, a geometric type and a range go back in as they came out, on 
   await client.connect();
   const sql = postgres(own.url, { max: 1, onnotice: () => {} });
   try {
-    const insert = await built(root, "insert_place", "insert into places values (:id, :home, :homes, :spot, :boxes, :route, :shape, :ring, :edge, :l)");
+    const insert = await built(root, "insert_place", "insert into places select :id, input.home, input.homes, :spot, :boxes, :route, :shape, :ring, :edge, :l from :input::row(home address, homes address[]) as input");
     const select = await built(root, "get_place", "select * from places where id = :id");
     const rows = await built(root, "insert_rows", "insert into places (id, home, spot, boxes) select id, home, spot, boxes from :places::rows(id int not null, home address, spot point, boxes box[])");
-    await on(client).run(insert, PLACE);
+    await on(client).run(insert, placed(PLACE));
     assert.deepEqual(await on(client).run(select, { id: 1 }), PLACE);
     assert.deepEqual(await on(sql).run(select, { id: 1 }), PLACE);
     // What the server holds is what the text says, not a JSON object's text.
     const held = (await client.query("select (home).street, (home).zip, (homes[1]).street as first, spot[1]::text as y, ring::text as ring from places")).rows;
     assert.deepEqual(held, [{ street: PLACE.home.street, zip: 12345, first: "x", y: "1e+300", ring: "<(1,2),3>" }]);
-    await on(sql).run(insert, { ...PLACE, id: 2 });
+    await on(sql).run(insert, placed({ ...PLACE, id: 2 }));
     assert.deepEqual(await on(client).run(select, { id: 2 }), { ...PLACE, id: 2 });
     await on(client).run(rows, { places: [{ id: 3, home: PLACE.home, spot: PLACE.spot, boxes: PLACE.boxes }] });
     assert.deepEqual(await on(sql).run(select, { id: 3 }), { id: 3, home: PLACE.home, homes: null, spot: PLACE.spot, boxes: PLACE.boxes, route: null, shape: null, ring: null, edge: null, l: null });
     // A value of another shape is refused before the statement runs, naming the parameter and the field.
-    await assert.rejects(async () => on(client).run(insert, { ...PLACE, id: 4, spot: "(1,2)" }), /insert_place\.sql: Parameter "spot" is a point, \{ x: number; y: number \}; got "\(1,2\)"\.$/);
-    await assert.rejects(async () => on(client).run(insert, { ...PLACE, id: 4, home: { ...PLACE.home, zipp: 1 } }), /Parameter "home" is public\.address, which has no field "zipp"/);
+    await assert.rejects(async () => on(client).run(insert, placed({ ...PLACE, id: 4, spot: "(1,2)" })), /insert_place\.sql: Parameter "spot" is a point, \{ x: number; y: number \}; got "\(1,2\)"\.$/);
+    await assert.rejects(async () => on(client).run(insert, placed({ ...PLACE, id: 4, home: { ...PLACE.home, zipp: 1 } })), /Parameter "input": "home" is public\.address, which has no field "zipp"/);
     await assert.rejects(async () => on(client).run(rows, { places: [{ id: 4, home: null, spot: { x: 1 }, boxes: null }] }), /a point, \{ x: number; y: number \}; got an object/);
     // A required address can have a missing zip, or even all its fields null.
     const required = await built(root, "required", "select id, home from :places::rows(id int not null, home address not null) order by id");
@@ -122,10 +125,10 @@ test("js.codecs reach a row value's fields and a range's bounds, read and bound"
   const client = new pg.Client(own.url);
   await client.connect();
   try {
-    const insert = await built(root, "insert_place", "insert into places (id, home, homes) values (:id, :home, :homes)");
+    const insert = await built(root, "insert_place", "insert into places (id, home, homes) select :id, input.home, input.homes from :input::row(home address, homes address[]) as input");
     const select = await built(root, "get_place", "select home, homes from places where id = :id");
     const at = Temporal.Instant.from("2026-10-20T08:00:00.5Z");
-    await on(client).run(insert, { id: 1, home: { ...PLACE.home, at }, homes: [{ ...PLACE.homes[0], at }] });
+    await on(client).run(insert, { id: 1, input: { home: { ...PLACE.home, at }, homes: [{ ...PLACE.homes[0], at }] } });
     const row = await on(client).run(select, { id: 1 });
     assert.ok(row.home.at instanceof Temporal.Instant);
     assert.ok(at.equals(row.home.at));
@@ -136,7 +139,7 @@ test("js.codecs reach a row value's fields and a range's bounds, read and bound"
     await on(client).run(period, { id: 1, at: { lower: at, bounds: "[)" } });
     assert.ok(at.equals((await on(client).run(getPeriod, { id: 1 })).at.lower));
     // The codec's type alone: the default's text is refused.
-    await assert.rejects(async () => on(client).run(insert, { id: 2, home: { ...PLACE.home }, homes: null }), /Parameter "home" takes a Temporal.Instant/);
+    await assert.rejects(async () => on(client).run(insert, { id: 2, input: { home: { ...PLACE.home }, homes: null } }), /Parameter "input" takes a Temporal.Instant/);
   } finally {
     await client.end();
     for (const session of Session.opened()) await session.close();
