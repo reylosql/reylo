@@ -32,7 +32,7 @@ type CastLimitsRow struct {
 
 // Run runs the statement and returns its one row.
 func (q CastLimitsQuery) Run(ctx context.Context, db DBTX) (CastLimitsRow, error) {
-	rows, err := db.QueryContext(ctx, castLimitsSQL, reyloNamed("cast_limits.sql: parameter :total", reyloValueWithin(4, 2, reyloDecimalText(&q.Total))), reyloCivilTimeArg(3, &q.At), reyloCivilTimeArg(6, &q.Bare), reyloMySQLTimeArg(1, q.Span))
+	rows, err := db.QueryContext(ctx, castLimitsSQL, reyloNamed("cast_limits.sql: parameter :total", reyloMySQLWithin(4, 2, reyloDecimalText(&q.Total))), reyloCivilTimeArg(3, &q.At), reyloCivilTimeArg(6, &q.Bare), reyloMySQLTimeArg(1, q.Span))
 	if err != nil {
 		return CastLimitsRow{}, err
 	}

@@ -58,8 +58,12 @@ func (m *mapper) kept(t *Type, write string) string {
 
 // keptText is a decimal's text, a *string, as database/sql takes it, held to what the type keeps.
 func (m *mapper) keptText(t *Type, text string) string {
-	m.pkg.uses["reyloValueWithin"] = true
-	return fmt.Sprintf("reyloValueWithin(%d, %d, %s)", t.Precision-t.Scale, t.Scale, text)
+	within := "reyloValueWithin"
+	if m.pkg.dialect == "mysql" {
+		within = "reyloMySQLWithin"
+	}
+	m.pkg.uses[within] = true
+	return fmt.Sprintf("%s(%d, %d, %s)", within, t.Precision-t.Scale, t.Scale, text)
 }
 
 // digits is how many digits of a second a time is cut to on MySQL: what its type keeps where that is the parameter's

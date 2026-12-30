@@ -69,6 +69,14 @@ func TestLimits(t *testing.T) {
 			if want := `["9999.99","2026-12-31 23:59:59.999","2026-12-31 23:59:59.999999",3020398900000000]`; string(b) != want {
 				t.Errorf("read %s, not %s", b, want)
 			}
+			// MySQL would read the number other text begins with.
+			for _, total := range []string{"1,234.56", "1.23xyz", "", "0x1F"} {
+				bad := q
+				bad.Total = total
+				if _, err := bad.Run(t.Context(), tx); err == nil || !strings.Contains(err.Error(), "parameter :total: \""+total+"\" is no number") {
+					t.Errorf("a decimal of %q: %v", total, err)
+				}
+			}
 			// A time whose parts could be a date's.
 			q.Span = 10*time.Hour + 5*time.Minute + 20*time.Second
 			if r, err := q.Run(t.Context(), tx); err != nil || *r.Span != q.Span {

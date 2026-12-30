@@ -345,7 +345,7 @@ func numbers(t *testing.T, ctx context.Context, db *sql.DB) {
 			t.Errorf("%s is stored as %s", given, *rows[0].Price)
 		}
 	}
-	for given, want := range map[json.Number]string{"abc": "is no number", "10:05:20": "is no number", "": "is no number", " 1": "is no number", "0x10": "is no number", "9223372036854775808": "is past SQLite's integers", "12345678901234567890.123": "has more digits than SQLite's floats", "1e400": "has more digits than SQLite's floats", "1e-999999999999": "has more digits"} {
+	for given, want := range map[json.Number]string{"abc": "is no number", "10:05:20": "is no number", "": "is no number", " 1": "is no number", "0x10": "is no number", "9223372036854775808": "is past SQLite's integers", "12345678901234567890.123": "has more digits than SQLite's floats", "1e400": "has more digits than SQLite's floats", "1e-999999999999": "has more digits", "9007199254740993.0": "has more digits"} {
 		if _, err := (sqlitedb.CastNumberQuery{N: given}).Run(ctx, db); err == nil || !strings.Contains(err.Error(), "cast_number.sql: parameter :n: ") || !strings.Contains(err.Error(), want) {
 			t.Errorf("%q: %v", given, err)
 		}

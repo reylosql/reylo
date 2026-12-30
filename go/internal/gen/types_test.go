@@ -160,7 +160,7 @@ func TestRowParameterMembers(t *testing.T) {
 		{"mysql", Codecs{}, Slot{Type: bit(1), Nullable: true}, `*bool {name: "x", value: r.X, null: true}`},
 		{"mysql", Codecs{}, Slot{Type: set(labels...), Nullable: true}, `[]QX {name: "x", value: reyloLabels(r.X), null: true}`},
 		{"mysql", Codecs{}, Slot{Type: set()}, `string {name: "x", value: r.X}`},
-		{"mysql", Codecs{}, Slot{Type: &Type{Kind: "decimal"}}, `string {name: "x", value: r.X}`},
+		{"mysql", Codecs{}, Slot{Type: &Type{Kind: "decimal"}}, `string {name: "x", value: reyloMySQLDecimal(&r.X)}`},
 		{"mysql", Codecs{}, Slot{Type: &Type{Kind: "date"}}, `time.Time {name: "x", value: reyloDayText(r.X)}`},
 		{"mysql", Codecs{}, Slot{Type: &Type{Kind: "datetime"}}, `string {name: "x", value: r.X}`},
 		{"mysql", civil, Slot{Type: &Type{Kind: "datetime"}}, `civil.DateTime {name: "x", value: reyloCivilTimeArg(6, &r.X)}`},

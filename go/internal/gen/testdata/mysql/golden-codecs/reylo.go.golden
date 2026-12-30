@@ -1202,6 +1202,20 @@ func reyloListOf[T any](list *[]T) []T {
 	return *list
 }
 
+var reyloMySQLDecimalForm = regexp.MustCompile("^[+-]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][+-]?[0-9]+)?$")
+
+// reyloMySQLDecimal is a decimal's text as it is sent, or an error where it is none: MySQL would read the number that
+// other text begins with, 1,234.56 as 1.
+func reyloMySQLDecimal(v *string) any {
+	if v == nil {
+		return nil
+	}
+	if !reyloMySQLDecimalForm.MatchString(strings.TrimSpace(*v)) {
+		return reyloUnwritten{fmt.Errorf("%q is no number", *v)}
+	}
+	return *v
+}
+
 // reyloMySQLTimeArg writes a duration as MySQL's TIME, [-]H:MM:SS.ffffff, cut to digits of a second, 6 where its
 // type keeps no fewer, or nil for a nil pointer.
 func reyloMySQLTimeArg[T time.Duration | *time.Duration](digits int, v T) any {
@@ -1221,6 +1235,15 @@ func reyloMySQLTimeArg[T time.Duration | *time.Duration](digits int, v T) any {
 	}
 	d = d.Truncate(time.Duration(math.Pow10(9 - digits)))
 	return fmt.Sprintf("%s%d:%02d:%02d.%06d", sign, d/time.Hour, d/time.Minute%60, d/time.Second%60, d%time.Second/time.Microsecond)
+}
+
+// reyloMySQLWithin is a decimal's text as it is sent, or an error where the type written for it would round it.
+func reyloMySQLWithin(whole, scale int, v *string) any {
+	sent := reyloMySQLDecimal(v)
+	if _, ok := sent.(string); ok {
+		return reyloValueWithin(whole, scale, v)
+	}
+	return sent
 }
 
 // reyloNamed is a parameter's value as it is sent, or an error that names the parameter.

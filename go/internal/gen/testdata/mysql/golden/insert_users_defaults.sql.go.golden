@@ -39,7 +39,7 @@ func (r InsertUsersDefaultsUser) reyloMembers() []reyloMember {
 		{name: "bio", value: r.Bio, null: true},
 		{name: "role", value: reyloLabelOrNull(r.Role), absent: r.Role == nil},
 		{name: "active", value: r.Active, absent: r.Active == nil},
-		{name: "balance", value: reyloValueWithin(10, 2, r.Balance), absent: r.Balance == nil},
+		{name: "balance", value: reyloMySQLWithin(10, 2, r.Balance), absent: r.Balance == nil},
 	}
 }
 

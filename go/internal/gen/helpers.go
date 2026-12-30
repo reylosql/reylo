@@ -348,11 +348,10 @@ func reyloCivilArg[T civil.Date | civil.Time | civil.DateTime](v *T) any {
 	return at.In(time.UTC)
 }
 `},
-	"reyloSQLiteNumber": {imports: []string{"encoding/json", "fmt", "math", "math/big", "regexp", "strconv", "strings"}, src: `var reyloSQLiteNumberForm = regexp.MustCompile("^-?(0|[1-9][0-9]*)([.][0-9]+)?([eE][+-]?[0-9]+)?$")
+	"reyloSQLiteNumber": {imports: []string{"encoding/json", "fmt", "math/big", "regexp", "strconv", "strings"}, src: `var reyloSQLiteNumberForm = regexp.MustCompile("^-?(0|[1-9][0-9]*)([.][0-9]+)?([eE][+-]?[0-9]+)?$")
 
 // reyloSQLiteNumber is SQLite's integer or float that a number's text is, or an error where it has none: SQLite reads
-// any other text as the number it begins with, "abc" as 0. It writes a float in JSON with up to 17 digits, which name
-// that float alone, and an infinity as one past every float.
+// any other text as the number it begins with, "abc" as 0.
 func reyloSQLiteNumber(v json.Number) (any, error) {
 	text := string(v)
 	if !reyloSQLiteNumberForm.MatchString(text) {
@@ -367,14 +366,22 @@ func reyloSQLiteNumber(v json.Number) (any, error) {
 	}
 	f, err := strconv.ParseFloat(text, 64)
 	digits, power := reyloSQLiteDigits(text)
-	kept, at := reyloSQLiteDigits(strconv.FormatFloat(f, 'e', -1, 64))
-	normal := math.Abs(f) >= 0x1p-1022 && !math.IsInf(f, 0)
-	switch {
-	case err == nil && (digits == kept && power == at || normal && len(digits) <= 17):
+	if kept, at := reyloSQLiteDigits(strconv.FormatFloat(f, 'e', -1, 64)); err == nil && digits == kept && power == at || digits == "9" && power == 1000 {
+		// The shortest text of its float, or 9e999, as SQLite writes an infinity in JSON.
 		return f, nil
-	case digits == "9" && power == 1000:
-		return f, nil
-	case err == nil && normal:
+	}
+	if err == nil && f != 0 {
+		// SQLite writes a float in JSON with 17 digits, of which the last may be off.
+		kept, at := reyloSQLiteDigits(strconv.FormatFloat(f, 'e', 16, 64))
+		if len(digits) <= 17 && power == at {
+			var numbers [2]int64
+			for i, d := range [2]string{digits, kept} {
+				numbers[i], _ = strconv.ParseInt((d + "0000000000000000")[:17], 10, 64)
+			}
+			if off := numbers[0] - numbers[1]; off > -10 && off < 10 {
+				return f, nil
+			}
+		}
 		if exact, ok := new(big.Rat).SetString(text); ok && exact.Cmp(new(big.Rat).SetFloat64(f)) == 0 {
 			return f, nil
 		}
@@ -2452,6 +2459,29 @@ func reyloValueWithin(whole, scale int, v *string) any {
 		return reyloUnwritten{err}
 	}
 	return *v
+}
+`},
+	"reyloMySQLDecimal": {imports: []string{"fmt", "regexp", "strings"}, needs: []string{"reyloUnwritten"}, src: `var reyloMySQLDecimalForm = regexp.MustCompile("^[+-]?([0-9]+[.]?[0-9]*|[.][0-9]+)([eE][+-]?[0-9]+)?$")
+
+// reyloMySQLDecimal is a decimal's text as it is sent, or an error where it is none: MySQL would read the number that
+// other text begins with, 1,234.56 as 1.
+func reyloMySQLDecimal(v *string) any {
+	if v == nil {
+		return nil
+	}
+	if !reyloMySQLDecimalForm.MatchString(strings.TrimSpace(*v)) {
+		return reyloUnwritten{fmt.Errorf("%q is no number", *v)}
+	}
+	return *v
+}
+`},
+	"reyloMySQLWithin": {needs: []string{"reyloMySQLDecimal", "reyloValueWithin"}, src: `// reyloMySQLWithin is a decimal's text as it is sent, or an error where the type written for it would round it.
+func reyloMySQLWithin(whole, scale int, v *string) any {
+	sent := reyloMySQLDecimal(v)
+	if _, ok := sent.(string); ok {
+		return reyloValueWithin(whole, scale, v)
+	}
+	return sent
 }
 `},
 	"reyloValueCut": {needs: []string{"reyloCutText"}, src: `// reyloValueCut is the text of MySQL's date and time as it is sent, cut to the digits of a second that its type keeps.

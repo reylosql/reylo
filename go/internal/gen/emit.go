@@ -708,6 +708,8 @@ func (m *mapper) written(s Slot, goType, field string) string {
 		return use("reyloTimeArg", cut(field))
 	case t.Kind == "decimal" && m.pkg.dialect == "mysql" && s.Cast && m.limited(t):
 		return m.keptText(t, m.asText(t, goType, field))
+	case t.Kind == "decimal" && m.pkg.dialect == "mysql" && m.pkg.codec(t) == "string":
+		return use("reyloMySQLDecimal", m.asText(t, goType, field))
 	case m.pkg.dialect == "sqlserver" && (t.Kind == "date" || t.Kind == "datetime"):
 		return use("reyloYears", use("reyloWallClockArg", field))
 	case m.pkg.dialect == "sqlserver" && t.Kind == "zoned_datetime":
@@ -853,6 +855,9 @@ func (m *mapper) sqlMember(t *Type, goType, field string) string {
 		return use("reyloLabel")
 	case t.Kind == "decimal" && m.pkg.dialect == "mysql" && m.limited(t):
 		return m.keptText(t, m.asText(t, goType, field))
+	case t.Kind == "decimal" && m.pkg.dialect == "mysql" && base == "string":
+		pointer()
+		return use("reyloMySQLDecimal")
 	case base == "string" && t.seconds() >= 0 && m.pkg.dialect == "mysql":
 		pointer()
 		return cut("reyloValueCut")
