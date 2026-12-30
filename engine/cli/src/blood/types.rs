@@ -591,7 +591,7 @@ impl Module {
             "array" if schema["items"].is_object() => {
                 format!("Vec<{}>", self.json(&format!("{name}Item"), &schema["items"])?)
             }
-            "integer" if schema["format"].as_str().is_some_and(|f| INTEGERS.iter().any(|(name, _)| *name == f)) => {
+            "integer" | "number" if schema["format"].as_str().is_some_and(|f| INTEGERS.iter().any(|(name, _)| *name == f)) => {
                 INTEGERS.iter().find(|(name, _)| schema["format"] == *name).expect("a format listed").1.into()
             }
             "number" if schema["format"] == "decimal" => ANY_JSON.into(),
@@ -874,6 +874,7 @@ mod tests {
             assert_eq!(Module::default().json("N", &json!({"type": "integer", "format": format})).unwrap(), blood);
         }
         assert_eq!(Module::default().json("N", &json!({"type": "number", "format": "decimal"})).unwrap(), "std.json.Value");
+        assert_eq!(Module::default().json("N", &json!({"type": "number", "format": "int64"})).unwrap(), "i64");
         // A string's format is no type of Blood's.
         assert_eq!(Module::default().json("N", &json!({"type": "string", "format": "date"})).unwrap(), "str");
     }
