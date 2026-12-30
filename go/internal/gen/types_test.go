@@ -266,7 +266,8 @@ func TestSchemaType(t *testing.T) {
 		{pgx, `{"type": "string", "format": "postgres-date", "pattern": "^([0-9]{4,}-[0-9]{2}-[0-9]{2}( BC)?|-?infinity)$"}`, "string"},
 		{pgx, `{"type": "string", "format": "postgres-timestamptz"}`, "JSONTime"},
 		{pgx, `{"type": "string", "format": "postgres-timestamp"}`, "string"},
-		{sqlLib, `{"type": "string", "format": "date-time"}`, "time.Time"},
+		{pgx, `{"type": "string", "format": "date-time"}`, "string"},
+		{"sqlserver", `{"type": "string", "format": "date-time"}`, "time.Time"},
 		// A typed text beside other text, as a timestamptz and a text enum in one array: plain text.
 		{pgx, `{"anyOf": [{"type": "string", "format": "postgres-timestamptz"}, {"enum": ["draft", "published"]}]}`, "string"},
 		{sqlLib, `{"anyOf": [{"type": "string", "format": "uuid"}, {"enum": ["none"]}]}`, "string"},
@@ -306,8 +307,8 @@ func TestSchemaType(t *testing.T) {
 	} {
 		p := newPkg("db", c.target)
 		p.dialect = "postgres"
-		if c.target == "sqlite" {
-			p.target, p.dialect = sqlLib, "sqlite"
+		if c.target == "sqlite" || c.target == "sqlserver" {
+			p.target, p.dialect = sqlLib, string(c.target)
 		}
 		m := &mapper{pkg: p, file: newFile("q.sql"), query: "Q"}
 		got, err := m.goType(&Type{Kind: "json", Schema: []byte(c.schema)}, place{name: "c", where: `column "c"`})

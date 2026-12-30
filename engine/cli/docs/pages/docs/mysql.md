@@ -109,7 +109,9 @@ In Rust, `#[reylo::sqlx::sql]` writes these types:
 | `GEOMETRY` | `Vec<u8>` |
 | `VECTOR` | `Vec<f32>` (sqlx 0.9; on sqlx 0.8, cast to `binary`) |
 
-The decimal and date types come from the [features you turn on](https://reylo.dev/docs/rust#install). Keep sqlx's UTC session default for `TIMESTAMP`. Any other session shifts the time without sending an offset, and sqlx assumes UTC.
+The decimal and date types come from the [features you turn on](https://reylo.dev/docs/rust#install). A `rust_decimal::Decimal` holds about 28 digits. A `DECIMAL` with more fails when the row is read, so pick `bigdecimal` for those.
+
+Keep sqlx's UTC session default for `TIMESTAMP`. Any other session shifts the time without sending an offset, and sqlx assumes UTC.
 
 The TypeScript examples below pair a SQL value with what `.run()` returns for it. So `select <SQL> as v` returns the row `{ v: <JavaScript> }`.
 

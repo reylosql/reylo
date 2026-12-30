@@ -250,8 +250,11 @@ func (m *mapper) schemaType(raw json.RawMessage, at place) (string, error) {
 			m.pkg.uses["JSONTime"] = true
 			return "JSONTime", nil
 		case "date-time":
-			// An instant as RFC 3339 writes it, which time.Time's JSON reads: SQL Server's datetimeoffset,
-			// and text a CHECK's schema gives the format.
+			// An instant as RFC 3339 writes it, which time.Time's JSON reads: SQL Server's datetimeoffset.
+			// Text a CHECK's schema gives the format may have more digits than a time.Time keeps.
+			if m.pkg.dialect != "sqlserver" {
+				return "string", nil
+			}
 			m.file.imports["time"] = true
 			return "time.Time", nil
 		case "uuid":

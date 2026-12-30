@@ -430,10 +430,12 @@ function put(holder: object, key: string | number, v: unknown): boolean {
 /** The digits of an integer JSON writes as a number, one of 64 bits as `1e17` and `9007199254740993.0` write it too; undefined for any other number. */
 function wholeDigits(text: string): string | undefined {
   if (/^-?\d+$/.test(text)) return text;
-  const m = Math.abs(+text) < WIDEST.integer ? /^(-?\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(text) : null;
+  const m = /^(-?\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(text);
   if (m === null) return undefined;
-  const fraction = (m[2] ?? "").replace(/0+$/, ""), zeros = Number(m[3] ?? 0) - fraction.length;
-  return zeros >= 0 ? `${m[1]}${fraction}${"0".repeat(zeros)}` : undefined;
+  const written = `${m[1]}${m[2] ?? ""}`, kept = written.replace(/0+$/, ""), zeros = Number(m[3] ?? 0) - (m[2] ?? "").length + written.length - kept.length;
+  if (zeros < 0 || zeros > 19) return undefined;
+  const whole = `${kept}${"0".repeat(zeros)}`;
+  return BigInt.asIntN(64, BigInt(whole)) === BigInt(whole) ? whole : undefined;
 }
 
 /** Whether every digit of a decimal's text survives as a double: the number's own shortest text is the same decimal. */

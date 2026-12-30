@@ -48,6 +48,7 @@ create type mailing_address as (street varchar(80), zip int4, meta json, email e
 -- Its Rust name S must not collide with a serializer's type parameter.
 create type s as (at timestamp, label text);
 create type clock_span as range (subtype = time);
+create type flagged as (flags bit(3), sets bit(3)[], mask varbit);
 create type event_slot as (details s, span tsrange, hours clock_span, raw bytea, score float8, docs jsonb[]);
 create domain verified_address as mailing_address;
 create table extras (

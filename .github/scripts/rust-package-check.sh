@@ -278,7 +278,7 @@ mod insert_items {}
 #[reylo::sql("select clock, span, pair, tsv, doc from extra_types where id = 1")]
 mod get_extra_types {}
 
-#[reylo::sql("update extra_types set clock = :clock, span = :span, pair = :pair, tsv = :tsv, doc = :doc where id = 1")]
+#[reylo::sql("update extra_types set clock = :clock, span = :span, pair = input.pair, tsv = :tsv, doc = :doc from :input::row(pair tag_pair not null) as input where id = 1")]
 mod set_extra_types {}
 
 #[reylo::sql("select '24:00:00+00'::timetz as t")]
@@ -347,7 +347,7 @@ $(migrate_main PgPool)
     // timetz, ranges, composites, tsvector and xml on sqlx 0.8 (plus 24:00:00 refusal).
     let ex = get_extra_types::Query.run(&mut *tx).await?.expect("extra");
     assert_eq!((ex.clock.time.to_string().as_str(), ex.pair.label.as_deref(), ex.pair.rank, ex.tsv.as_str(), ex.doc.as_str()), ("09:30:00", Some("alpha"), Some(7), "'cat':1 'dog':2", "<a/>"));
-    assert_eq!(set_extra_types::Query { clock: ex.clock.clone(), span: ex.span.clone(), pair: set_extra_types::TagPair { label: ex.pair.label.clone(), rank: ex.pair.rank }, tsv: ex.tsv.clone(), doc: ex.doc.clone() }.run(&mut *tx).await?, 1);
+    assert_eq!(set_extra_types::Query { clock: ex.clock.clone(), span: ex.span.clone(), input: set_extra_types::Input { pair: set_extra_types::TagPair { label: ex.pair.label.clone(), rank: ex.pair.rank } }, tsv: ex.tsv.clone(), doc: ex.doc.clone() }.run(&mut *tx).await?, 1);
     assert!(midnight_timetz::Query.run(&mut *tx).await.is_err());
     tx.rollback().await?;
     println!("a project on sqlx 0.8 built Reylo from its packages, ran its Postgres queries and migrated a database");
