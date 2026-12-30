@@ -72,13 +72,15 @@ func TestPostGIS(t *testing.T) {
 				t.Errorf("near %+v %v", near, err)
 			}
 			// A geometry of another reference system, bytes that are none, and nil are errors.
-			for want, spot := range map[string][]byte{"does not match column SRID": ewkb("SRID=3857;POINT(1 2)"), "WKB structure": {1, 2}, "invalid geometry": nil} {
+			for want, spot := range map[string][]byte{"does not match column SRID": ewkb("SRID=3857;POINT(1 2)"), "WKB structure": {1, 2}, "of no bytes": nil} {
 				if _, err := (gisdb.InsertPlaceQuery{ID: 5, Spot: spot}).Run(ctx, conn); err == nil || !strings.Contains(err.Error(), want) {
 					t.Errorf("%x: %v", spot, err)
 				}
 			}
-			if _, err := (gisdb.InsertPlacesQuery{Places: []gisdb.InsertPlacesPlace{{ID: 5}}}).Run(ctx, conn); err == nil || !strings.Contains(err.Error(), "invalid geometry") {
-				t.Error(err)
+			for want, p := range map[string]gisdb.InsertPlacesPlace{"member spot: reylo: a geometry of no bytes": {ID: 5}, "member stops: element 1: reylo: a geometry of no bytes": {ID: 5, Spot: r.Spot, Stops: [][]byte{{}}}} {
+				if _, err := (gisdb.InsertPlacesQuery{Places: []gisdb.InsertPlacesPlace{p}}).Run(ctx, conn); err == nil || !strings.Contains(err.Error(), want) {
+					t.Errorf("%v, not %s", err, want)
+				}
 			}
 			if _, err := conn.Exec(ctx, "update places set stops = array[array[spot]] where id = 4"); err != nil {
 				t.Fatal(err)

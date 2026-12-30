@@ -10,15 +10,18 @@ import (
 // (reyloDeclared). They are @p_1, @p_2 and so on in params' order, as the engine writes them
 // (engine/core/src/lex.rs, Target::AtNumbered). The statement is an argument and not part of the text,
 // where a string would join a line that ends in a backslash to the next. The text is a statement and not
-// the procedure's bare name, so that a wrapper of the driver may put a comment before it, and names the
-// statement's file, by which a log tells it from another.
-func execSQL(source string, n int) string {
+// the procedure's bare name, so that a wrapper of the driver may put a comment before it, and ends with tag,
+// the comment naming the statement's file, by which a log tells it from another.
+func execSQL(tag string, n int) string {
 	var b strings.Builder
 	b.WriteString("exec sp_executesql @statement, @types")
 	for i := 1; i <= n; i++ {
 		fmt.Fprintf(&b, ", @p_%d = @p_%d", i, i)
 	}
-	return b.String() + " /* " + source + " */"
+	if tag != "" {
+		b.WriteString(" " + tag)
+	}
+	return b.String()
 }
 
 // declare is a SQL Server parameter with the type it is declared as, for reyloDeclared: the one its
@@ -54,7 +57,7 @@ func (m *mapper) declare(s Slot, goType, field, bound string) (string, error) {
 		return param(t.Label), nil
 	case "time":
 		if strings.TrimPrefix(goType, "*") == "string" {
-			bound = use("reyloClockArg") + "(" + text + ")"
+			bound = m.named(s, goType, field, use("reyloClockArg")+"("+text+")")
 		}
 		return param(t.Label), nil
 	case "decimal", "numeric":

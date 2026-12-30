@@ -29,7 +29,7 @@ func (r PutCustomerInput) reyloMembers() []reyloMember {
 
 // Run runs the statement and returns the number of rows it changed.
 func (q PutCustomerQuery) Run(ctx context.Context, db DBTX) (int64, error) {
-	tag, err := db.Exec(ctx, putCustomerSQL, reyloRowArg("put_customer.sql: parameter :input", &q.Input))
+	tag, err := db.Exec(ctx, putCustomerSQL, reyloNamed("put_customer.sql: parameter :input", reyloRowArg(&q.Input)))
 	if err != nil {
 		return 0, err
 	}
@@ -40,7 +40,7 @@ func (q PutCustomerQuery) Run(ctx context.Context, db DBTX) (int64, error) {
 // the parameters as it sends the batch, so change nothing they point to before then.
 func (q PutCustomerQuery) Queue(b *pgx.Batch) *Queued[int64] {
 	r := new(Queued[int64])
-	b.Queue(putCustomerSQL, reyloRowArg("put_customer.sql: parameter :input", &q.Input)).Exec(func(tag pgconn.CommandTag) error {
+	b.Queue(putCustomerSQL, reyloNamed("put_customer.sql: parameter :input", reyloRowArg(&q.Input))).Exec(func(tag pgconn.CommandTag) error {
 		r.value, r.done = tag.RowsAffected(), true
 		return nil
 	})

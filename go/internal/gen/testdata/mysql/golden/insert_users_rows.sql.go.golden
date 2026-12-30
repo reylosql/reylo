@@ -55,7 +55,7 @@ func (r InsertUsersRowsUser) reyloMembers() []reyloMember {
 
 // Run runs the statement and returns the number of rows it changed.
 func (q InsertUsersRowsQuery) Run(ctx context.Context, db DBTX) (int64, error) {
-	res, err := db.ExecContext(ctx, insertUsersRowsSQL, reyloRowsArg("insert_users_rows.sql: parameter :users", reyloOrEmpty(q.Users), false))
+	res, err := db.ExecContext(ctx, insertUsersRowsSQL, reyloNamed("insert_users_rows.sql: parameter :users", reyloRowsArg(reyloOrEmpty(q.Users), false)))
 	if err != nil {
 		return 0, err
 	}
