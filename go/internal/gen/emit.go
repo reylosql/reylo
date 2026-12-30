@@ -4,6 +4,7 @@ import (
 	"fmt"
 	"go/format"
 	"maps"
+	"path"
 	"regexp"
 	"slices"
 	"sort"
@@ -188,6 +189,12 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 	}
 	if err != nil {
 		return nil, err
+	}
+
+	if p.target == chLib {
+		// What a value is read from is often left for Go to infer, and then its type isn't in the file.
+		text := strings.Join(slices.Concat(params, rowFields, f.decls, []string{body}), "")
+		maps.DeleteFunc(f.imports, func(imp string, _ bool) bool { return !strings.Contains(text, path.Base(imp)+".") })
 	}
 
 	var b strings.Builder

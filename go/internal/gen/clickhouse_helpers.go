@@ -153,6 +153,41 @@ func reyloCHDecimalString(raw decimal.Decimal) (string, error) { return raw.Stri
 	"reyloCHBigOf": {imports: []string{"math/big"}, src: `// reyloCHBigOf is a wide integer of a tuple's.
 func reyloCHBigOf(raw big.Int) (*big.Int, error) { return &raw, nil }
 `},
+	"reyloCHVariantOf": {imports: []string{"fmt", "github.com/ClickHouse/clickhouse-go/v2/lib/chcol", "strings"}, needs: []string{"reyloCHShape"}, src: `// reyloCHVariantOf reads a Variant's value by the type it is of, nil for a null.
+func reyloCHVariantOf[T any](kinds map[string]func(*T, any) error) func(chcol.Variant) (*T, error) {
+	return func(raw chcol.Variant) (*T, error) {
+		if raw.Nil() {
+			return nil, nil
+		}
+		read, ok := kinds[reyloCHShape(raw.Type())]
+		if !ok {
+			return nil, fmt.Errorf("it is %s, which it couldn't be when this code was generated: generate it again", strings.TrimSpace(raw.Type()))
+		}
+		v := new(T)
+		return v, read(v, raw.Any())
+	}
+}
+
+// reyloCHInto reads a value into the field of a struct that at finds.
+func reyloCHInto[T, V any](at func(*T) **V, read func(any) (V, error)) func(*T, any) error {
+	return func(to *T, raw any) error {
+		v, err := read(raw)
+		*at(to) = &v
+		return err
+	}
+}
+`},
+	"reyloCHPoint": {imports: []string{"github.com/paulmach/orb"}, needs: []string{"reyloCHFloat"}, src: `func reyloCHPoint(v orb.Point, _ bool) (string, error) {
+	x, _ := reyloCHFloat(v[0], false)
+	y, _ := reyloCHFloat(v[1], false)
+	return "(" + x + "," + y + ")", nil
+}
+`},
+	"reyloCHSpan": {needs: []string{"reyloCHList"}, src: `// reyloCHSpan writes a geometry that is a list of others.
+func reyloCHSpan[S ~[]T, T any](write func(T, bool) (string, error)) func(S, bool) (string, error) {
+	return func(v S, top bool) (string, error) { return reyloCHList(write)(v, top) }
+}
+`},
 	"reyloCHParam": {src: `// reyloCHParam is a parameter's text, as write gives it.
 func reyloCHParam[T any](name string, v T, write func(T, bool) (string, error)) reyloCHText {
 	text, err := write(v, true)
@@ -384,6 +419,10 @@ func reyloCHMap[K comparable, V any](key func(K, bool) (string, error), value fu
 // number inside another value to its field's type whatever it holds, and passes over a tuple's field it has no place for.
 func reyloCHShapes(rows driver.Rows, want map[int]string) error {
 	columns := rows.ColumnTypes()
+	if len(columns) == 0 {
+		// A result of no rows, over HTTP.
+		return nil
+	}
 	for i, shape := range want {
 		if i >= len(columns) {
 			return fmt.Errorf("the statement returned %d columns, fewer than when this code was generated: generate it again", len(columns))
@@ -422,7 +461,7 @@ func reyloCHShape(name string) string {
 		}
 		next()
 		switch outer {
-		case "Array", "Map", "Nullable", "LowCardinality", "Tuple", "Nested":
+		case "Array", "Map", "Nullable", "LowCardinality", "Tuple", "Nested", "Variant":
 			var parts []string
 			for {
 				field := ""
