@@ -113,13 +113,13 @@ impl<DB: Writer, T: Text<DB>> Read<DB> for Scalar<T> {
         let text = match json.as_bytes()[0] {
             b'"' if !json.contains('\\') => Cow::Borrowed(&json[1..json.len() - 1]),
             b'"' => Cow::Owned(serde_json::from_str::<String>(json).map_err(|e| D::Error::custom(format_args!("the JSON{} is no text: {}", There(at), unplaced(&e.to_string()))))?),
-            b'{' | b'[' | b'n' => return Err(D::Error::custom(format_args!("the JSON{} is {}, where {} is read", There(at), kind(json), std::any::type_name::<T::Value>()))),
+            b'{' | b'[' | b'n' => return Err(D::Error::custom(format_args!("the JSON{} is {}, where {} is read", There(at), kind(json), type_name::<T::Value>()))),
             _ => Cow::Borrowed(json),
         };
         T::read(&text).ok_or_else(|| {
             let shown: String = text.chars().take(80).collect();
             let more = if shown.len() < text.len() { "…" } else { "" };
-            D::Error::custom(format_args!("the JSON{} holds {shown:?}{more}, which {} can't: write it as text (`{}`) to keep it", There(at), std::any::type_name::<T::Value>(), DB::AS_TEXT))
+            D::Error::custom(format_args!("the JSON{} holds {shown:?}{more}, which {} can't: write it as text (`{}`) to keep it", There(at), type_name::<T::Value>(), DB::AS_TEXT))
         })
     }
 }
@@ -128,9 +128,17 @@ fn kind(json: &str) -> &'static str {
     match json.as_bytes()[0] {
         b'{' => "an object",
         b'[' => "a list",
-        b'n' => "null",
-        _ => "a value",
+        _ => "null",
     }
+}
+
+/// A type as a crate writes it, `PgRange<Date>`, without the modules it stands in.
+fn type_name<T>() -> String {
+    let mut name = String::new();
+    for part in std::any::type_name::<T>().split_inclusive(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | ':')) {
+        name.push_str(part.rsplit("::").next().unwrap_or(part));
+    }
+    name
 }
 
 /// A value that may be null.
@@ -336,8 +344,8 @@ pub struct Any;
 impl<DB> Read<DB> for Any {
     type Value = serde_json::Value;
 
-    fn read<'de, D: Deserializer<'de>>(json: D, _: &At<'_>) -> Result<serde_json::Value, D::Error> {
-        serde_json::Value::deserialize(json)
+    fn read<'de, D: Deserializer<'de>>(json: D, at: &At<'_>) -> Result<serde_json::Value, D::Error> {
+        <Typed<serde_json::Value> as Read<DB>>::read(json, at)
     }
 }
 
@@ -1055,6 +1063,8 @@ mod tests {
         assert_eq!(read::<(Scalar<i32>, Scalar<i32>)>("[1]").unwrap_err(), "invalid length 1, expected a list of 2");
         assert_eq!(read::<(Scalar<i32>,)>("[1, 2]").unwrap_err(), "invalid length 2, expected a list of 1");
         assert_eq!(read::<Typed<bool>>("1").unwrap_err(), "the JSON: invalid type: integer `1`, expected a boolean");
+        assert_eq!(read::<Keyed<Any>>(r#"{"n": 1e400}"#).unwrap_err(), "the JSON at n: number out of range");
+        assert_eq!(super::type_name::<Vec<Option<std::ops::Range<String>>>>(), "Vec<Option<Range<String>>>");
     }
 
     #[test]
