@@ -9,7 +9,7 @@ import (
 
 // Codecs are the Go types go.codecs in the project file gives a family of values, each its import path
 // and its name, as `go doc` takes it. A family left out is empty and keeps its default. The engine
-// checks each is one its family takes (GoCodecs in engine/core/src/config.rs).
+// checks each is one its family takes (GoCodecs in engine/core/src/codecs.rs).
 type Codecs struct {
 	Decimal  string `json:"decimal"`
 	UUID     string `json:"uuid"`
