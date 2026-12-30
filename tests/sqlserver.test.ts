@@ -526,9 +526,10 @@ test("SQL Server: a longer parameter cannot change the result's type, even in a 
     // The outer JSON stays nvarchar(max) even when an inner int becomes bigint.
     const nested = await built(root, "nested", "select (select datalength(:term + N'x') as bytes for json path) as doc");
     assert.throws(() => nested["~standard"].query.encode({ term: "a" }), /how a parameter of it is declared, depends on its input/);
-    const unparsed = await built(root, "unparsed", start + "t.id" + from + "where title = :term option (recompile)");
+    // The parser reads no `!<`, so the server's describe alone tells these two apart (batch.rs holds it to that).
+    const unparsed = await built(root, "unparsed", start + "t.id" + from + "where title = :term and 1 !< 0");
     assert.deepEqual(unparsed["~standard"].query.encode({ term: "llo" }), ["llo"]);
-    const changing = await built(root, "changing", start + "datalength(:term + N'x') as bytes" + from + "option (recompile)");
+    const changing = await built(root, "changing", start + "datalength(:term + N'x') as bytes" + from + "where 1 !< 0");
     assert.throws(() => changing["~standard"].query.encode({ term: "llo" }), /how a parameter of it is declared, depends on its input/);
     const mixed = await built(root, "mixed", start + "datalength(:b + N'y') as bytes" + from + "where t.title = :a");
     await assert.rejects(async () => on(db.pool).run(mixed, { a: "a", b: x + "y" }), /Parameter "b".*nvarchar\(4000\)/);

@@ -486,6 +486,8 @@ mod tests {
             assert_eq!(read(&format!("select id from t where n = @p order by id {hint}")).as_deref(), Some(plain.as_str()), "{hint}");
         }
         assert_eq!(read("update t set n = 1 where id = 2 option (recompile); select id from t option (fast 1)").unwrap(), "UPDATE t SET n = 1 WHERE id = 2; SELECT id FROM t");
+        // A statement the parser reads none of, which the loader's tests of what the engine does then rest on.
+        assert_eq!(read("select id from t where 1 !< 0"), None);
         assert_eq!(read("select [option] (1) from t"), read("select [option](1) from t"));
     }
 
