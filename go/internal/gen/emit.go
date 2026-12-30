@@ -481,17 +481,14 @@ func (m *mapper) bind(s Slot, goType, field string) string {
 		// A row parameter's rows, which the statement reads from JSON.
 		m.pkg.uses["reyloDocument"] = true
 		where := fmt.Sprintf("%s: parameter :%s", m.file.source, s.Name)
-		doc := fmt.Sprintf("reyloRowsOf(%q, %s, %t)", where, field, nullable)
+		doc := fmt.Sprintf("reyloRowsArg(%q, %s, %t)", where, field, nullable)
 		if t.Kind == "struct" {
 			if !strings.HasPrefix(goType, "*") {
 				field = "&" + field
 			}
-			doc = fmt.Sprintf("reyloRowOf(%q, %s)", where, field)
+			doc = fmt.Sprintf("reyloRowArg(%q, %s)", where, field)
 		}
-		if m.pkg.target == pgx && len(compositesIn(s)) > 0 {
-			return m.row(s, doc)
-		}
-		return doc + ".arg()"
+		return m.row(s, doc)
 	}
 	if c := m.pkg.codec(t); strings.HasPrefix(c, civilPath+".") {
 		if m.pkg.dialect != "sqlserver" && c == civilPath+".Date" {
@@ -543,7 +540,7 @@ func (m *mapper) bind(s Slot, goType, field string) string {
 // member is a member of a row parameter: its name in the JSON the statement reads the row from, its value as
 // that JSON writes it, and what a null there means.
 func (m *mapper) member(s Slot, goType, field string) string {
-	given, label := field, ""
+	given := field
 	switch {
 	case !s.Nullable && strings.HasPrefix(goType, "[]"):
 		m.pkg.uses["reyloOrEmpty"] = true
@@ -554,10 +551,9 @@ func (m *mapper) member(s Slot, goType, field string) string {
 	}
 	value := field
 	if m.pkg.target == pgx {
-		if c := compositeIn(s.Type); c != nil {
-			label = c.Label
-		}
-		if t := valueKind(s.Type); !plainJSON(t, strings.TrimPrefix(goType, "*")) {
+		if compositeIn(s.Type) != nil {
+			value = m.objectOf(s.Type, goType) + "(" + field + ")"
+		} else if t := valueKind(s.Type); !plainJSON(t, strings.TrimPrefix(goType, "*")) {
 			m.pkg.uses["reyloArg"] = true
 			write := m.writeAs(t, goType)
 			if strings.HasPrefix(goType, "*[]") {
@@ -576,10 +572,28 @@ func (m *mapper) member(s Slot, goType, field string) string {
 	case s.Optional:
 		out += ", absent: " + given + " == nil"
 	}
-	if label != "" {
-		out += fmt.Sprintf(", label: %q", label)
-	}
 	return out + "}"
+}
+
+// objectOf is the function that gives a composite, or an array of them, of goType as a row's JSON has it. The
+// type's struct gets the method that lists its fields for one.
+func (m *mapper) objectOf(t *Type, goType string) string {
+	use := func(name string) string {
+		m.pkg.uses[name] = true
+		return name
+	}
+	if held, ok := strings.CutPrefix(goType, "*"); ok {
+		return use("reyloObjectOrNull") + "(" + m.objectOf(t, held) + ")"
+	}
+	if element, ok := strings.CutPrefix(goType, "[]"); ok {
+		return use("reyloObjectsOf") + "(" + m.objectOf(t.Element.Type, element) + ")"
+	}
+	if c := m.pkg.composites[goType]; c.members == "" {
+		for _, f := range c.slots {
+			c.members += "\t\t" + m.member(f.Slot, f.goType, "v."+f.field) + ",\n"
+		}
+	}
+	return use("reyloObjectOf") + "[" + goType + "]"
 }
 
 // plainJSON says whether encoding/json writes a value of t as Postgres reads a member of its type: a value of
@@ -629,6 +643,10 @@ func (m *mapper) sqlMember(t *Type, goType, field string) string {
 	case t.Kind == "float" && m.pkg.dialect == "sqlite":
 		pointer()
 		return use("reyloSQLiteReal")
+	case m.pkg.codec(t) == shopspring:
+		// Its text, which decimal.MarshalJSONWithoutQuotes would make a number, and MySQL a double.
+		pointer()
+		return use("reyloDecimalText")
 	case base == "time.Time":
 		return use("reyloDayText")
 	case base == "civil.DateTime":
@@ -688,7 +706,11 @@ func emitPgxPackage(p *pkg) ([]byte, error) {
 		b.WriteString("\n" + enumDecl(e, p.names, "reylo.go"))
 	}
 	for _, name := range slices.Sorted(maps.Keys(p.composites)) {
-		b.WriteString("\n" + p.composites[name].decl)
+		c := p.composites[name]
+		b.WriteString("\n" + c.decl)
+		if c.members != "" {
+			fmt.Fprintf(&b, "\nfunc (v %s) reyloMembers() []reyloMember {\n\treturn []reyloMember{\n%s\t}\n}\n", name, c.members)
+		}
 	}
 	if len(p.composites) > 0 {
 		b.WriteString("\n" + rowTypes(p))

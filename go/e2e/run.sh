@@ -52,3 +52,9 @@ for p in ./pgcheck ./mysqlcheck ./mssqlcheck; do
 done
 go vet ./alone/... "${packages[@]}"
 go test -count=1 "${packages[@]}"
+if [ -d pgdb ]; then
+  # The oldest pgx ../README.md names, and the newest pgvector-go that takes it.
+  cp go.mod oldest.mod && cp go.sum oldest.sum
+  go get -modfile=oldest.mod github.com/jackc/pgx/v5@v5.7.0 github.com/pgvector/pgvector-go@v0.2.3
+  go test -modfile=oldest.mod -count=1 ./pgcheck
+fi

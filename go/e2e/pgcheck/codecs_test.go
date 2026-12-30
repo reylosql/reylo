@@ -8,6 +8,7 @@ import (
 	"net/netip"
 	"os"
 	"reflect"
+	"regexp"
 	"strings"
 	"testing"
 	"time"
@@ -102,7 +103,9 @@ func TestCodecs(t *testing.T) {
 		t.Fatalf("rows %d %v", n, err)
 	}
 	sameInvoice(t, conn, full.ID, member.ID)
-	// Each value a type can't hold is an error that names its column, never another value.
+	// Each value a type can't hold is an error that names its column, or its place alone from pgx 5.7's first
+	// releases, never another value.
+	place := regexp.MustCompile(`dest\[\d+\]: `)
 	for _, c := range []struct{ set, column, want string }{
 		{"term = '1 mon'", "term", "can't hold the interval 1 mon"},
 		{"term = '1 day'", "term", "can't hold the interval 1 day"},
@@ -122,7 +125,7 @@ func TestCodecs(t *testing.T) {
 			t.Fatal(err)
 		}
 		r, err := pgcodecs.GetInvoiceQuery{ID: one.ID}.Run(ctx, tx)
-		if err == nil || !strings.Contains(err.Error(), "(col: "+c.column+")") || !strings.Contains(err.Error(), c.want) {
+		if err == nil || !strings.Contains(err.Error(), "(col: "+c.column+")") && !place.MatchString(err.Error()) || !strings.Contains(err.Error(), c.want) {
 			t.Errorf("%s: read %+v, error %v", c.set, reflect.ValueOf(r).Elem(), err)
 		}
 		tx.Rollback(ctx)

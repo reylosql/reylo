@@ -154,6 +154,43 @@ func TestRowOrder(t *testing.T) {
 	})
 }
 
+// TestRowsTenant writes a composite in a ::rows parameter to a schema whose types of the same names have their
+// fields in another order, which the search_path finds first.
+func TestRowsTenant(t *testing.T) {
+	ctx := t.Context()
+	conn, err := pgx.Connect(ctx, os.Getenv("PG_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(ctx)
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	if _, err := tx.Exec(ctx, `create schema tenant; create type tenant.geo as (lng float8, lat float8);
+		do $$ begin execute (select 'create type tenant.address as (' || string_agg(quote_ident(attname) || ' ' || case attname when 'at' then 'tenant.geo' else format_type(atttypid, atttypmod) end, ', ' order by attnum desc) || ')'
+			from pg_attribute where attrelid = 'public.address'::regclass and attnum > 0 and not attisdropped); end $$;
+		create table tenant.customers (id bigint, home tenant.address, past tenant.address[]);
+		insert into tenant.customers values (7);
+		set local search_path = tenant, public`); err != nil {
+		t.Fatal(err)
+	}
+	home := pgdb.Address{Street: ptr(`Main "St", 1`), Zip: ptr("90210"), At: &pgdb.Geo{Lat: ptr(1.0), Lng: ptr(2.0)}, Moods: []*pgdb.Mood{ptr(pgdb.MoodNull), nil}, Meta: json.RawMessage(`{"a": [1]}`), Photo: []byte{0, 255}}
+	if n, err := (pgdb.MoveCustomersQuery{Moves: []pgdb.MoveCustomersMove{{ID: 7, Home: home, Past: []pgdb.Address{home}}}}).Run(ctx, tx); err != nil || n != 1 {
+		t.Fatal(n, err)
+	}
+	for _, at := range []string{"home", "past[1]"} {
+		var got string
+		if err := tx.QueryRow(ctx, "select row_to_json(v)::text from (select (a).street, (a).zip, ((a).at).lat, ((a).at).lng, (a).moods, (a).meta, (a).photo, (a).visits from (select "+at+" from customers) c(a)) v").Scan(&got); err != nil {
+			t.Fatal(err)
+		}
+		if want := `{"street":"Main \"St\", 1","zip":"90210","lat":1,"lng":2,"moods":["NULL",null],"meta":{"a": [1]},"photo":"\\x00ff","visits":null}`; got != want {
+			t.Errorf("%s was stored as\n%s, not\n%s", at, got, want)
+		}
+	}
+}
+
 // TestRowOrderPool asks each connection of a pool once, whatever runs on it.
 func TestRowOrderPool(t *testing.T) {
 	ctx, n := t.Context(), asks(0)

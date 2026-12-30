@@ -13,7 +13,9 @@ import (
 	"testing"
 	"time"
 
+	"cloud.google.com/go/civil"
 	_ "github.com/go-sql-driver/mysql"
+	"github.com/shopspring/decimal"
 
 	"github.com/reylosql/reylo/go/e2e/dsn"
 	"github.com/reylosql/reylo/go/e2e/mysqlcodecs"
@@ -310,6 +312,17 @@ func TestRowMembers(t *testing.T) {
 		t.Fatal(err)
 	}
 	if r, err := (mysqldb.GetInvoiceQuery{ID: 1}).Run(ctx, db); err != nil || r.Total != rows[0].Total || !r.Due.Equal(day) || r.Discount != nil || !r.SeenAt.Equal(day.Add(12*time.Hour+123456*time.Microsecond)) {
+		t.Errorf("read %+v %v", r, err)
+	}
+	// The same of shopspring's decimals in a program that has them marshal as JSON numbers.
+	decimal.MarshalJSONWithoutQuotes = true
+	defer func() { decimal.MarshalJSONWithoutQuotes = false }()
+	total := decimal.RequireFromString(rows[0].Total)
+	coded := mysqlcodecs.InsertInvoicesInvoice{ID: 2, Total: total, Discount: &total, Due: civil.DateOf(day), SentAt: civil.DateTimeOf(day), SeenAt: civil.DateTimeOf(day)}
+	if _, err := (mysqlcodecs.InsertInvoicesQuery{Invoices: []mysqlcodecs.InsertInvoicesInvoice{coded}}).Run(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := (mysqlcodecs.GetInvoiceQuery{ID: 2}).Run(ctx, db); err != nil || !r.Total.Equal(total) || !r.Discount.Equal(total) {
 		t.Errorf("read %+v %v", r, err)
 	}
 }

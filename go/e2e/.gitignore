@@ -1,5 +1,5 @@
 # Written by run.sh: the statements copied from ../internal/gen/testdata, the code generated for
-# them, the launcher, and SQLite's database.
+# them, the launcher, SQLite's database, and the module file of the oldest pgx.
 /alone/
 /pgdb/
 /pgcodecs/
@@ -13,3 +13,5 @@
 /.bin/
 /e2e.sqlite
 /setup.env
+/oldest.mod
+/oldest.sum

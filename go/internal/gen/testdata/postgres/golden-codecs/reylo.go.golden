@@ -165,6 +165,26 @@ func (v Address) reyloWrite() (*string, error) {
 	)
 }
 
+func (v Address) reyloMembers() []reyloMember {
+	return []reyloMember{
+		{name: "street", value: v.Street, null: true},
+		{name: "zip", value: v.Zip, null: true},
+		{name: "moods", value: v.Moods, null: true},
+		{name: "at", value: reyloObjectOrNull(reyloObjectOf[Geo])(v.At), null: true},
+		{name: "seen", value: reyloArg(v.Seen, reyloTextOf[*pgtype.Timestamptz]("timestamptz")), null: true},
+		{name: "since", value: reyloArg(v.Since, reyloOrNull(reyloWriteCivil[civil.Date])), null: true},
+		{name: "balance", value: reyloArg(v.Balance, reyloTextOf[*decimal.Decimal]("numeric")), null: true},
+		{name: "photo", value: reyloArg(v.Photo, reyloTextOf[[]byte]("bytea")), null: true},
+		{name: "meta", value: v.Meta, null: true},
+		{name: "ref", value: v.Ref, null: true},
+		{name: "stay", value: reyloArg(v.Stay, reyloTextOf[*time.Duration]("interval")), null: true},
+		{name: "ip", value: reyloArg(v.IP, reyloTextOf[*netip.Addr]("inet")), null: true},
+		{name: "visits", value: v.Visits, null: true},
+		{name: "mac", value: reyloArg(v.Mac, reyloTextOf[*net.HardwareAddr]("macaddr")), null: true},
+		{name: "checked", value: reyloArg(v.Checked, reyloOrNull(reyloWriteCivil[civil.DateTime])), null: true},
+	}
+}
+
 // Customers is the composite public.customers.
 type Customers struct {
 	ID        *int64              `json:"id"`
@@ -238,6 +258,13 @@ func (v Geo) reyloWrite() (*string, error) {
 	)
 }
 
+func (v Geo) reyloMembers() []reyloMember {
+	return []reyloMember{
+		{name: "lat", value: reyloArg(v.Lat, reyloTextOf[*float64]("float8")), null: true},
+		{name: "lng", value: reyloArg(v.Lng, reyloTextOf[*float64]("float8")), null: true},
+	}
+}
+
 // reyloComposites are the composite types this package uses, as the database it was generated on has
 // them: each one's schema and name, its fields in order, and those that hold another.
 var reyloComposites = map[string]reyloComposite{
@@ -294,111 +321,124 @@ func reyloByName(columns, names []string, targets []any, skip any) ([]any, error
 	return placed, nil
 }
 
-// reyloMember is a member of a row, its value as JSON writes it.
+// reyloMember is a member of a row, or a field of a composite in one, its value as JSON writes it.
 type reyloMember struct {
 	name   string
 	value  any
-	null   bool   // whether it may be null
-	absent bool   // whether the row leaves it out, for its column's default
-	label  string // the composite type whose text the value is
+	null   bool // whether it may be null
+	absent bool // whether the row leaves it out, for its column's default
 }
+
+// reyloObject is a composite in a row, and reyloObjects an array of them. A statement reads one from JSON by
+// its fields' names, whatever order the database has them in.
+type (
+	reyloObject  []reyloMember
+	reyloObjects []any
+)
 
 // reyloDocument is a ::row(…) or ::rows(…) parameter, which the statement reads from JSON.
 type reyloDocument struct {
-	parameter string
-	rows      [][]reyloMember
-	one       bool // a ::row(…), which is an object, where a ::rows(…) is an array
-	null      bool // no document at all
+	bytes.Buffer
+	enc  *json.Encoder
+	keys map[string]string // each name as JSON has it
 }
 
-func reyloRowsOf[T interface{ reyloMembers() []reyloMember }](parameter string, rows []T, nullable bool) reyloDocument {
-	d := reyloDocument{parameter: parameter, null: nullable && rows == nil}
-	for _, row := range rows {
-		d.rows = append(d.rows, row.reyloMembers())
-	}
+func reyloNewDocument() *reyloDocument {
+	d := &reyloDocument{keys: map[string]string{}}
+	d.enc = json.NewEncoder(d)
+	d.enc.SetEscapeHTML(false)
 	return d
 }
 
-func reyloRowOf[T interface{ reyloMembers() []reyloMember }](parameter string, row *T) reyloDocument {
-	if row == nil {
-		return reyloDocument{null: true}
+func reyloRowsArg[T interface{ reyloMembers() []reyloMember }](parameter string, rows []T, nullable bool) any {
+	if nullable && rows == nil {
+		return nil
 	}
-	return reyloDocument{parameter: parameter, rows: [][]reyloMember{(*row).reyloMembers()}, one: true}
-}
-
-// arg is the document as it is bound.
-func (d reyloDocument) arg() any {
-	text, err := d.text(nil)
-	if err != nil {
-		return reyloUnwritten{err}
-	}
-	return text
-}
-
-// text writes the document, with the text of each composite as ordered gives it. A null where a member takes
-// none is an error: the statement would pass over the whole row.
-func (d reyloDocument) text(ordered func(label, text string) (*string, error)) (any, error) {
-	if d.null {
-		return nil, nil
-	}
-	var b bytes.Buffer
-	enc := json.NewEncoder(&b)
-	enc.SetEscapeHTML(false)
-	var keys []string // each member's name as JSON has it, the same in every row
-	b.WriteByte('[')
-	for i, row := range d.rows {
+	d := reyloNewDocument()
+	d.WriteByte('[')
+	for i, row := range rows {
 		if i > 0 {
-			b.WriteByte(',')
+			d.WriteByte(',')
 		}
-		b.WriteByte('{')
-		first := true
-		for j, m := range row {
-			if len(keys) == j {
-				key, err := json.Marshal(m.name)
-				if err != nil {
-					return nil, err
-				}
-				keys = append(keys, string(key)+":")
-			}
-			if m.absent {
-				continue
-			}
-			if text, ok := m.value.(*string); ok && text != nil && m.label != "" && ordered != nil {
-				inOrder, err := ordered(m.label, *text)
-				if err != nil {
-					return nil, err
-				}
-				m.value = inOrder
-			}
-			if !first {
-				b.WriteByte(',')
-			}
-			first = false
-			b.WriteString(keys[j])
-			start := b.Len()
-			var err error
-			if u, ok := m.value.(reyloUnwritten); ok {
-				err = u.err
-			} else {
-				err = enc.Encode(m.value)
-			}
-			if err == nil {
-				err = reyloReplaced(b.Bytes()[start:], m.value)
-			}
-			if err == nil && !m.null && string(bytes.TrimSpace(b.Bytes()[start:])) == "null" {
-				err = errors.New("null, which it takes none of")
-			}
+		if err := d.object(row.reyloMembers()); err != nil {
+			return reyloUnwritten{fmt.Errorf("%s: row %d: %w", parameter, i+1, err)}
+		}
+	}
+	d.WriteByte(']')
+	return d.String()
+}
+
+func reyloRowArg[T interface{ reyloMembers() []reyloMember }](parameter string, row *T) any {
+	if row == nil {
+		return nil
+	}
+	d := reyloNewDocument()
+	if err := d.object((*row).reyloMembers()); err != nil {
+		return reyloUnwritten{fmt.Errorf("%s: %w", parameter, err)}
+	}
+	return d.String()
+}
+
+// object writes members as one object. A null where a member takes none is an error: the statement would pass
+// over the whole row.
+func (d *reyloDocument) object(members []reyloMember) error {
+	d.WriteByte('{')
+	first := true
+	for _, m := range members {
+		if m.absent {
+			continue
+		}
+		if !first {
+			d.WriteByte(',')
+		}
+		first = false
+		key, ok := d.keys[m.name]
+		if !ok {
+			b, err := json.Marshal(m.name)
 			if err != nil {
-				return nil, fmt.Errorf("%s: row %d: member %s: %w", d.parameter, i+1, m.name, err)
+				return err
+			}
+			key = string(b) + ":"
+			d.keys[m.name] = key
+		}
+		d.WriteString(key)
+		start := d.Len()
+		err := d.value(m.value)
+		if err == nil && !m.null && string(bytes.TrimSpace(d.Bytes()[start:])) == "null" {
+			err = errors.New("null, which it takes none of")
+		}
+		if err != nil {
+			return fmt.Errorf("member %s: %w", m.name, err)
+		}
+	}
+	d.WriteByte('}')
+	return nil
+}
+
+func (d *reyloDocument) value(v any) error {
+	start := d.Len()
+	switch v := v.(type) {
+	case reyloUnwritten:
+		return v.err
+	case reyloObject:
+		return d.object(v)
+	case reyloObjects:
+		d.WriteByte('[')
+		for i, element := range v {
+			if i > 0 {
+				d.WriteByte(',')
+			}
+			if err := d.value(element); err != nil {
+				return fmt.Errorf("element %d: %w", i+1, err)
 			}
 		}
-		b.WriteByte('}')
+		d.WriteByte(']')
+		return nil
 	}
-	b.WriteByte(']')
-	if d.one {
-		return string(b.Bytes()[1 : b.Len()-1]), nil
+	if err := d.enc.Encode(v); err != nil {
+		return err
 	}
-	return b.String(), nil
+	return reyloReplaced(d.Bytes()[start:], v)
 }
 
 // reyloField reads a composite's field into dst.
@@ -434,6 +474,35 @@ func (a reyloArray[T]) SetDimensions(dims []pgtype.ArrayDimension) error {
 func (a reyloArray[T]) ScanIndex(i int) any { return &(*a.dst)[i] }
 
 func (a reyloArray[T]) ScanIndexType() any { return new(T) }
+
+// reyloObjectOf is a composite as a row's JSON has it.
+func reyloObjectOf[T interface{ reyloMembers() []reyloMember }](v T) any {
+	return reyloObject(v.reyloMembers())
+}
+
+// reyloObjectOrNull is what a pointer holds as a row's JSON has it, or nil for a nil one.
+func reyloObjectOrNull[T any](of func(T) any) func(*T) any {
+	return func(v *T) any {
+		if v == nil {
+			return nil
+		}
+		return of(*v)
+	}
+}
+
+// reyloObjectsOf is an array of composites as a row's JSON has it, or nil for a nil slice.
+func reyloObjectsOf[T any](of func(T) any) func([]T) any {
+	return func(list []T) any {
+		if list == nil {
+			return nil
+		}
+		objects := make(reyloObjects, len(list))
+		for i, v := range list {
+			objects[i] = of(v)
+		}
+		return objects
+	}
+}
 
 // reyloOrEmpty is s, or an empty slice for nil, which a parameter that takes no null binds as empty.
 func reyloOrEmpty[S ~[]E, E any](s S) S {
@@ -942,7 +1011,7 @@ func reyloBuilt(label string) string {
 }
 
 // reyloRow is a parameter that is a composite or an array of them, as its text, or a row parameter with
-// members that are.
+// members that are, as its JSON.
 type reyloRow struct {
 	parameter string
 	value     any
@@ -951,29 +1020,26 @@ type reyloRow struct {
 
 // on is the value as db reads it.
 func (r reyloRow) on(db *reyloDatabase) (any, error) {
-	ordered := func(label, text string) (*string, error) {
-		if db == nil {
-			return &text, nil
+	if db == nil {
+		return r.value, nil
+	}
+	for _, label := range r.labels {
+		var oid uint32
+		text, ordered := r.value.(*string)
+		var err error
+		if ordered {
+			oid, err = db.order(label)
+		} else {
+			// JSON has each field by its name, which the type must still have.
+			_, err = db.find(label)
 		}
-		oid, err := db.order(label)
 		if err != nil {
 			db.forget()
 			return nil, fmt.Errorf("%s is %s, %w", r.parameter, label, err)
 		}
-		if oid == 0 {
-			return &text, nil
+		if ordered && text != nil && oid != 0 {
+			return db.ordered(label, oid, *text)
 		}
-		return db.ordered(label, oid, text)
-	}
-	switch v := r.value.(type) {
-	case *string:
-		if v != nil {
-			return ordered(r.labels[0], *v)
-		}
-	case interface {
-		text(ordered func(label, text string) (*string, error)) (any, error)
-	}:
-		return v.text(ordered)
 	}
 	return r.value, nil
 }

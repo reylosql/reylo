@@ -67,6 +67,14 @@ type composite struct {
 	label, decl string
 	fields      []string          // in the order the database it was generated on has them
 	inner       map[string]string // the label of each field that is a composite, or an array of one
+	slots       []compositeField
+	members     string // its fields as a row parameter's JSON has them, where one holds it
+}
+
+// compositeField is a field of a composite, with its Go type and name.
+type compositeField struct {
+	Slot
+	goType, field string
 }
 
 // compositeIn is the composite type t is, or an array of which it is, or nil.
@@ -184,6 +192,7 @@ func (m *mapper) compositeType(t *Type, at place) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		c.slots = append(c.slots, compositeField{f, ft, field})
 		tag, err := jsonTag(f.Name, "")
 		if err != nil {
 			return "", fmt.Errorf("%s: %w", at.where, err)

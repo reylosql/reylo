@@ -28,14 +28,14 @@ type MoveCustomersMove struct {
 func (r MoveCustomersMove) reyloMembers() []reyloMember {
 	return []reyloMember{
 		{name: "id", value: r.ID},
-		{name: "home", value: reyloArg(r.Home, reyloWriteComposite[Address]), label: "public.address"},
-		{name: "past", value: reyloArg(reyloOrEmpty(r.Past), reyloWriteList(reyloWriteComposite[Address])), label: "public.address"},
+		{name: "home", value: reyloObjectOf[Address](r.Home)},
+		{name: "past", value: reyloObjectsOf(reyloObjectOf[Address])(reyloOrEmpty(r.Past))},
 	}
 }
 
 // Run runs the statement and returns the number of rows it changed.
 func (q MoveCustomersQuery) Run(ctx context.Context, db DBTX) (int64, error) {
-	tag, err := db.Exec(ctx, moveCustomersSQL, reyloRows{"public.address"}, reyloRow{"move_customers.sql: parameter :moves", reyloRowsOf("move_customers.sql: parameter :moves", reyloOrEmpty(q.Moves), false), []string{"public.address"}})
+	tag, err := db.Exec(ctx, moveCustomersSQL, reyloRows{"public.address"}, reyloRow{"move_customers.sql: parameter :moves", reyloRowsArg("move_customers.sql: parameter :moves", reyloOrEmpty(q.Moves), false), []string{"public.address"}})
 	if err != nil {
 		return 0, err
 	}
@@ -46,7 +46,7 @@ func (q MoveCustomersQuery) Run(ctx context.Context, db DBTX) (int64, error) {
 // the parameters as it sends the batch, so change nothing they point to before then.
 func (q MoveCustomersQuery) Queue(b *pgx.Batch) *Queued[int64] {
 	r := new(Queued[int64])
-	b.Queue(moveCustomersSQL, reyloRows{"public.address"}, reyloRow{"move_customers.sql: parameter :moves", reyloRowsOf("move_customers.sql: parameter :moves", reyloOrEmpty(q.Moves), false), []string{"public.address"}}).Exec(func(tag pgconn.CommandTag) error {
+	b.Queue(moveCustomersSQL, reyloRows{"public.address"}, reyloRow{"move_customers.sql: parameter :moves", reyloRowsArg("move_customers.sql: parameter :moves", reyloOrEmpty(q.Moves), false), []string{"public.address"}}).Exec(func(tag pgconn.CommandTag) error {
 		r.value, r.done = tag.RowsAffected(), true
 		return nil
 	})

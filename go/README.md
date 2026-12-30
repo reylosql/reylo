@@ -24,7 +24,7 @@ The database is `--url`, else the project file's `direct_url`, else `DATABASE_UR
 
 | Generator | Databases | Runs on |
 | --- | --- | --- |
-| `go-pgx` | Postgres | pgx v5.6 or later: a `*pgxpool.Pool`, a `*pgx.Conn` or a `pgx.Tx` |
+| `go-pgx` | Postgres | pgx v5.7 or later: a `*pgxpool.Pool`, a `*pgx.Conn` or a `pgx.Tx` |
 | `go-sql` | MySQL, SQLite, SQL Server | `database/sql`: a `*sql.DB`, a `*sql.Tx` or a `*sql.Conn` |
 
 ## What it writes
