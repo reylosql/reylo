@@ -1,6 +1,7 @@
 package gen
 
 import (
+	"encoding/json"
 	"maps"
 	"os"
 	"regexp"
@@ -46,6 +47,7 @@ func TestInDocument(t *testing.T) {
 	integer := func(bits int, unsigned bool) *Type { return &Type{Kind: "integer", Bits: bits, Unsigned: unsigned} }
 	double, decimal, text := &Type{Kind: "float", MantissaBits: 52}, &Type{Kind: "decimal", Label: "numeric"}, &Type{Kind: "string"}
 	either := func(of ...*Type) *Type { return &Type{Kind: "union", Members: of} }
+	tags := &Type{Kind: "json", Label: "jsonb", Schema: json.RawMessage(`{"type":["array","null"],"items":{"type":"string"}}`)}
 	for _, c := range []struct {
 		dialect, codecs string
 		slot            *Slot
@@ -64,6 +66,12 @@ func TestInDocument(t *testing.T) {
 		{"postgres", "", slot(&Type{Kind: "array", Element: null(&Type{Kind: "date", Label: "date"})}), "[]*time.Time", `reyloJSONList(reyloJSONOrNil(reyloInJSON(reyloAs[time.Time]("date"))))`},
 		{"postgres", "nested", slot(&Type{Kind: "array", Label: "_int4", Element: null(integer(32, false))}), "pgtype.Array[*int32]", "reyloJSONArray(reyloJSONOrNil(reyloJSON[int32]))"},
 		{"postgres", "nested", slot(&Type{Kind: "array", Element: slot(integer(32, false))}), "[]int32", "reyloJSONList(reyloJSON[int32])"},
+		// An array of JSON is of one dimension there, since a list in it may be a value.
+		{"postgres", "nested", slot(&Type{Kind: "array", Label: "_jsonb", Element: null(&Type{Kind: "json", Label: "jsonb"})}), "pgtype.Array[json.RawMessage]", "reyloJSONArrayOfJSON(reyloJSONRaw)"},
+		// A stored list whose schema lets in null, in a slot that may be null or not.
+		{"postgres", "", slot(tags), "[]string", "reyloJSONOrZero(reyloJSON[[]string])"},
+		{"postgres", "", null(tags), "[]string", "reyloJSONOrZero(reyloJSON[[]string])"},
+		{"mysql", "", null(tags), "[]string", "reyloJSONOrZero(reyloJSON[[]string])"},
 		{"postgres", "", slot(&Type{Kind: "array", Element: slot(&Type{Kind: "never"})}), "[]json.RawMessage", "reyloJSONList(reyloJSONRaw)"},
 		{"postgres", "", slot(&Type{Kind: "map", Value: slot(integer(16, false))}), "map[string]int16", "reyloJSONMap(reyloJSON[int16])"},
 		{"postgres", "", slot(&Type{Kind: "struct", Fields: []Slot{{Name: "id", Type: integer(64, false)}}}), "QC", "(*QC).reyloKeys"},

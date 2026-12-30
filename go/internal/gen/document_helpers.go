@@ -218,6 +218,22 @@ func reyloJSONArray[T any](read func(*T, []byte) error) func(*pgtype.Array[T], [
 	}
 }
 `},
+		"reyloJSONArrayOfJSON": {imports: []string{pgtypePath}, needs: []string{"reyloJSONList"}, src: `// reyloJSONArrayOfJSON reads an array of JSON, of one dimension: a list in it is a value.
+func reyloJSONArrayOfJSON[T any](read func(*T, []byte) error) func(*pgtype.Array[T], []byte) error {
+	list := reyloJSONList(read)
+	return func(dst *pgtype.Array[T], b []byte) error {
+		var elements []T
+		if err := list(&elements, b); err != nil {
+			return err
+		}
+		*dst = pgtype.Array[T]{Elements: elements, Dims: []pgtype.ArrayDimension{}, Valid: true}
+		if len(elements) > 0 {
+			dst.Dims = append(dst.Dims, pgtype.ArrayDimension{Length: int32(len(elements)), LowerBound: 1})
+		}
+		return nil
+	}
+}
+`},
 		"reyloReadKeys": {imports: []string{"bytes", "encoding/json", "fmt"}, needs: []string{"reyloJSONEach", "reyloNull"}, src: `// reyloJSONKey is a key of an object that a statement builds, and what reads its value into the object's struct.
 type reyloJSONKey[T any] struct {
 	name     string

@@ -116,7 +116,12 @@ func (m *mapper) fromJSON(s Slot, typ string) string {
 	case typ == "json.RawMessage":
 		return use("reyloJSONRaw")
 	case nullable && isSlice(typ):
-		return use("reyloJSONOrZero") + "(" + m.fromJSON(Slot{Type: s.Type}, typ) + ")"
+		// A stored value's schema says that it may be null, whatever its slot says.
+		read := use("reyloJSON") + "[" + typ + "]"
+		if t.Kind != "json" {
+			read = m.fromJSON(Slot{Type: s.Type}, typ)
+		}
+		return use("reyloJSONOrZero") + "(" + read + ")"
 	case t.Kind == "json" || typ == hstore:
 		return use("reyloJSON") + "[" + typ + "]"
 	case t.Kind == "struct" && !postgresText(t):
@@ -128,7 +133,12 @@ func (m *mapper) fromJSON(s Slot, typ string) string {
 			return use("reyloJSONList") + "(" + use("reyloJSONRaw") + ")"
 		}
 		if element, ok := strings.CutPrefix(typ, "pgtype.Array["); ok {
-			return use("reyloJSONArray") + "(" + m.fromJSON(*t.Element, strings.TrimSuffix(element, "]")) + ")"
+			array := "reyloJSONArray"
+			if valueKind(t.Element.Type).Kind == "json" {
+				// A list in it is a value as well as one more dimension, and JSON doesn't say which.
+				array = "reyloJSONArrayOfJSON"
+			}
+			return use(array) + "(" + m.fromJSON(*t.Element, strings.TrimSuffix(element, "]")) + ")"
 		}
 		return use("reyloJSONList") + "(" + m.fromJSON(*t.Element, strings.TrimPrefix(typ, "[]")) + ")"
 	case t.Kind == "union" && !t.declared && t.network() == "" && m.pkg.builtIn(t) == "":
