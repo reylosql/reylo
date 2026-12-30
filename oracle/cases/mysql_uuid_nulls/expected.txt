@@ -14,7 +14,7 @@ joined_tested.sql: many () -> { id: varchar, parent: varchar }
 json.sql: many () -> { o: json { id: varchar, parent: varchar?, n: int } }
 json_grouped.sql: many () -> { o: json { id: varchar, n: bigint } }
 json_ids.sql: one () -> { ids: json varchar[]?, parents: json varchar?[]? }
-json_items.sql: many () -> { n: int, children: json ({ id: varchar, parent: varchar? })[]? }
+json_items.sql: many () -> { n: int, children: json ({ id: varchar, parent: varchar })[]? }
 json_joined.sql: many () -> { o: json { id: varchar, parent: varchar? } }
 json_latest.sql: one () -> { o: json { id: varchar? } }
 json_over_no_rows.sql: one (n: int) -> { o: json { id: varchar?, n: bigint } }

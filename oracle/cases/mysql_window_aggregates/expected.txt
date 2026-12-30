@@ -5,7 +5,7 @@ copied_window.sql: many () -> { around: decimal, before_row: decimal? }
 count_window.sql: many () -> { n: bigint }
 following_frame.sql: many () -> { ahead: decimal? }
 grouped_sum.sql: many () -> { user_id: int, total: decimal }
-in_an_object.sql: many () -> { doc: json { id: int, title: varchar(≤80), note: varchar(≤20)?, kept: double, total: bigint, last: int | bigint? } }
+in_an_object.sql: many () -> { doc: json { id: int, title: varchar(≤80), note: varchar(≤20)?, kept: double, total: bigint, last: int | bigint } }
 left_joined.sql: many () -> { name: varchar(≤40), total: decimal? }
 monthly_running.sql: many () -> { month: varchar?, running: decimal }
 named_window.sql: many () -> { total: decimal, last_title: varchar }
