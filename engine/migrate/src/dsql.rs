@@ -21,7 +21,8 @@ pub(crate) async fn run_statements(db: &mut Db, sql: &str) -> Result<(), Ran> {
     let statements = split_statements(sql, Dialect::Postgres);
     for (at, statement) in statements.iter().enumerate() {
         run_one(db, statement).await.map_err(|e| match e {
-            Ran::Failed(e) if at > 0 => Ran::Partly(e),
+            // A connection lost may have been lost after the statement committed.
+            Ran::Failed(e) if at > 0 || e.is_unreachable() => Ran::Partly(e),
             Ran::Broke(e, _) if at > 0 => Ran::Partly(e),
             other => other,
         })?;
@@ -215,9 +216,9 @@ fn call(agent: &ureq::Agent, host: &str, region: &str, method: &str, path: &str,
             request.call()
         }
     };
-    let mut response = sent.map_err(|e| Error::new(format!("couldn't reach the DSQL API: {e}")))?;
+    let mut response = sent.map_err(|e| Error::unreachable(format!("couldn't reach the DSQL API: {e}")))?;
     let status = response.status().as_u16();
-    let text = response.body_mut().read_to_string().unwrap_or_default();
+    let text = response.body_mut().read_to_string().map_err(|e| Error::unreachable(format!("couldn't read the DSQL API's answer: {e}")))?;
     let value: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
     if !(200..300).contains(&status) {
         let message = value.get("message").or_else(|| value.get("Message")).and_then(|m| m.as_str()).unwrap_or(text.as_str());
@@ -226,7 +227,7 @@ fn call(agent: &ureq::Agent, host: &str, region: &str, method: &str, path: &str,
             "DELETE" => "delete",
             _ => "read",
         };
-        return Err(Error::new(format!("DSQL refused to {what} a temporary cluster ({status}): {message}")));
+        return Err(Error::new(format!("DSQL refused to {what} a temporary cluster ({status}): {message}")).lost(status >= 500));
     }
     Ok(value)
 }

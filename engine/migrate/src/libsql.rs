@@ -216,9 +216,9 @@ impl Remote {
             if let Some(token) = &self.target.token {
                 request = request.header("Authorization", format!("Bearer {token}"));
             }
-            let mut response = request.send(&body).map_err(|e| Error::new(format!("couldn't reach the libSQL server at {}: {e}", self.target.base)))?;
+            let mut response = request.send(&body).map_err(|e| Error::unreachable(format!("couldn't reach the libSQL server at {}: {e}", self.target.base)))?;
             let status = response.status().as_u16();
-            let text = response.body_mut().with_config().limit(1 << 30).read_to_string().map_err(|e| Error::new(format!("couldn't read what the libSQL server at {} answered: {e}", self.target.base)))?;
+            let text = response.body_mut().with_config().limit(1 << 30).read_to_string().map_err(|e| Error::unreachable(format!("couldn't read what the libSQL server at {} answered: {e}", self.target.base)))?;
             let answer: Value = serde_json::from_str(&text).unwrap_or(Value::Null);
             if status != 200 {
                 // sqld puts its message in `message`, Turso Cloud in `error`.
@@ -232,15 +232,17 @@ impl Remote {
                         retried = true;
                         continue;
                     }
-                    return Err(Error::new("the libSQL server rolled back this transaction: the connection was idle too long".into()));
+                    return Err(Error::unreachable("the libSQL server rolled back this transaction: the connection was idle too long".into()));
                 }
                 // Turso Cloud refuses a token it can't read with a 400, which names the JWT.
                 let refused = matches!(status, 401 | 403) || message.starts_with("JWT error");
-                return Err(Error::new(match status {
+                let message = match status {
                     _ if refused => format!("the libSQL server at {} refused the auth token: {message}. Put the database's token in the URL, as ?authToken=…", self.target.base),
                     404 => format!("no libSQL server answers at {} (HTTP 404)", self.target.base),
                     _ => format!("the libSQL server at {} answered {status}: {message}", self.target.base),
-                }));
+                };
+                // A server's own failure (a 500 or above, as a gateway's with nothing behind it) is no answer.
+                return Err(Error::new(message).lost(refused || status == 404 || status >= 500));
             }
             self.baton = answer["baton"].as_str().map(String::from);
             if let Some(base) = answer["base_url"].as_str() {

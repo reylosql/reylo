@@ -112,7 +112,7 @@ test("the migration commands and reylo run are the binary's, with their output a
   const other = join(root, "other.db");
   // A SQLite file that isn't there is refused, never made, as the migrations' commands refuse it.
   const absent = reylo(root, ["run", `--url=sqlite:${other}`, "create table here (id integer)"]);
-  assert.equal(absent.status, 1);
+  assert.equal(absent.status, 2);
   assert.match(absent.out + absent.err, /There's no SQLite database at /);
   assert.ok(!existsSync(other));
   new DatabaseSync(other).close();

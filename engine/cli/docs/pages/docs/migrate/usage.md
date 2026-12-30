@@ -48,7 +48,7 @@ $ reylo migrate deploy --dry-run
 # when you deploy
 $ reylo migrate deploy
 
-# after: exits 1 unless the database has run every migration
+# after: exits 1 unless the database has run every migration, or 2 if it can't be reached
 $ reylo migrate status
 ```
 
