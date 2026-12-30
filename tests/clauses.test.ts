@@ -168,7 +168,6 @@ test("clauses filter, sort, page and count a SQLite query's rows, and a filter r
   db.exec("create index posts_team_points on posts (team_id, points)");
   const q = posts("sqlite");
   await checks(q, (v) => on(db).run(v, { team_id: 1 }), (c) => on(db).run(c, { team_id: 1 }));
-  refusals(q);
   // Each column is the query's `$` and its name, beside the query's own properties.
   const columns = (query: object) => Object.keys(query).filter((k) => k.startsWith("$"));
   assert.deepEqual(columns(q), ["$id", "$title", "$points", "$author"]);
@@ -183,6 +182,10 @@ test("clauses filter, sort, page and count a SQLite query's rows, and a filter r
   assert.match(q.extend(offset(2)).sql, / limit -1 offset \?$/);
   db.close();
 });
+
+for (const dialect of ["postgres", "mysql", "sqlite"] as const) {
+  test(`${dialect}: a clause refuses a value it can't bind, a column its query doesn't return and a page of no number`, () => refusals(posts(dialect)));
+}
 
 test("a Postgres query takes clauses over the columns it was defined with, whatever readers it passes, and its count reads a number", () => {
   // A query defined by hand may pass readers that leave its columns' kinds out, to read their text.
