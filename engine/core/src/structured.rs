@@ -1513,26 +1513,27 @@ fn text_qualified(m: &Member) -> bool {
 
 /// Each field of the row values the members hold, at any depth, as SQL that names it. Postgres reads a JSON
 /// object into a row value by its keys, and passes over one the type has no field for, as where a migration
-/// renamed or dropped it since the statement was built. A statement that names each field is refused instead.
+/// renamed or dropped it since the statement was built. A statement that names each field is refused instead. A
+/// type's fields are named once.
 fn row_fields(found: &Found, columns: &[crate::api::Column], domains: &std::collections::BTreeMap<String, String>) -> Vec<String> {
-    fn add(of: String, ty: &Type, domains: &std::collections::BTreeMap<String, String>, out: &mut Vec<String>) {
+    fn add(of: String, ty: &Type, domains: &std::collections::BTreeMap<String, String>, seen: &mut std::collections::HashSet<Option<String>>, out: &mut Vec<String>) {
         match &ty.kind {
-            Kind::Struct(row) if ty.is_row_value(domains) => {
+            Kind::Struct(row) if ty.is_row_value(domains) && seen.insert(ty.label.clone()) => {
                 for f in &row.fields {
                     let (field, before) = (format!("({of}.{})", quote(&f.name, Dialect::Postgres)), out.len());
-                    add(field.clone(), &f.ty, domains, out);
+                    add(field.clone(), &f.ty, domains, seen, out);
                     if out.len() == before {
                         out.push(field);
                     }
                 }
             }
-            Kind::Array(array) => add(format!("({of}[1])"), &array.element.ty, domains, out),
+            Kind::Array(array) => add(format!("({of}[1])"), &array.element.ty, domains, seen, out),
             _ => {}
         }
     }
-    let mut out = Vec::new();
+    let (mut seen, mut out) = (std::collections::HashSet::new(), Vec::new());
     for (m, c) in found.members.iter().zip(columns).filter(|(m, _)| m.schema.is_none()) {
-        add(format!("(NULL::{})", m.ty), &c.ty, domains, &mut out);
+        add(format!("(NULL::{})", m.ty), &c.ty, domains, &mut seen, &mut out);
     }
     out
 }
