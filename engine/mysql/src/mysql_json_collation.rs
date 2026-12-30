@@ -149,11 +149,11 @@ pub fn refusals(tree: &Tree, written: &dyn Fn(usize) -> bool) -> Vec<Refusal> {
     out
 }
 
-fn kind(tree: &Tree, id: NodeId) -> &'static str {
+pub(crate) fn kind(tree: &Tree, id: NodeId) -> &'static str {
     kind_name(tree.node(id).kind)
 }
 
-fn parents(tree: &Tree) -> Vec<Option<NodeId>> {
+pub(crate) fn parents(tree: &Tree) -> Vec<Option<NodeId>> {
     let mut parents = vec![None; tree.nodes.len()];
     for id in 0..tree.nodes.len() as NodeId {
         for &c in tree.children(id) {
@@ -173,15 +173,15 @@ fn under(tree: &Tree, parents: &[Option<NodeId>], id: NodeId, wanted: &str) -> b
 /// lowers it to `i`, so the dot is dropped. MySQL also writes a character past the Basic
 /// Multilingual Plane as `?` in a name, so `x😀` and `x?` are one. Where the two foldings differ
 /// otherwise, this one makes more names one than MySQL, which only refuses more.
-fn same(a: &str, b: &str) -> bool {
+pub(crate) fn same(a: &str, b: &str) -> bool {
     let fold = |s: &str| s.chars().map(|c| if c > '\u{FFFF}' { '?' } else { c }).flat_map(char::to_uppercase).flat_map(char::to_lowercase).filter(|&c| c != '\u{0307}').collect::<String>();
     fold(a) == fold(b)
 }
 
-/// A JSON_TABLE's alias, which its own `AS` part holds.
-fn alias(tree: &Tree, json_table: NodeId) -> Option<String> {
+/// The alias of a FROM item, a JSON_TABLE or any other, which its own `AS` part holds.
+pub(crate) fn alias(tree: &Tree, item: NodeId) -> Option<String> {
     let mut found = None;
-    let mut stack: Vec<NodeId> = tree.children(json_table).iter().copied().filter(|&c| kind(tree, c) == "TableAsNameOpt").collect();
+    let mut stack: Vec<NodeId> = tree.children(item).iter().copied().filter(|&c| matches!(kind(tree, c), "TableAsNameOpt" | "TableAsName")).collect();
     while let Some(n) = stack.pop() {
         if kind(tree, n) == "Identifier" {
             found = Some(unquote(tree.slice(n)));
@@ -421,7 +421,7 @@ fn collapse(tree: &Tree, id: NodeId) -> NodeId {
     n
 }
 
-fn descendants<'t>(tree: &'t Tree, id: NodeId) -> impl Iterator<Item = NodeId> + 't {
+pub(crate) fn descendants<'t>(tree: &'t Tree, id: NodeId) -> impl Iterator<Item = NodeId> + 't {
     let mut stack = vec![id];
     std::iter::from_fn(move || {
         let n = stack.pop()?;

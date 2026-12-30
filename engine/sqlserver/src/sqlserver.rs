@@ -324,6 +324,7 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         domains: Default::default(),
         does: None,
         places: Default::default(),
+        update_reads: Vec::new(),
     };
     if let Some(ids) = ids {
         ids.apply(&mut analysis, &rows);
