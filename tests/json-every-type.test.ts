@@ -186,11 +186,13 @@ test("Postgres: every type on its docs page is inside JSON what it is as a colum
     // Postgres passes a function no more than 100 arguments.
     const object = (make: string, of = (name: string) => `"${name}"`) => { const parts = Array.from({ length: Math.ceil(names.length / 40) }, (_, i) => `jsonb_build_object(${names.slice(i * 40, (i + 1) * 40).map((name) => `'${name}', ${of(name)}`).join(", ")})`); return make === "jsonb" ? parts.join(" || ") : parts.map((part) => part.replace("jsonb_", "json_")); };
     const json = object("json") as string[], jsonb = object("jsonb") as string;
+    const fetch = (name: string) => `(select x."${name}" from every x where x.n = e.n)`;
     const halves = (at: string) => ({ type: (row: Record<string, string>) => Object.assign({}, ...json.map((_, i) => fieldsOf(row[`${at}${i}`]!))), value: (row: any) => Object.assign({}, ...json.map((_, i) => row[`${at}${i}`])) });
     const statements: Record<string, Statement> = {
       built: { sql: `select ${list}, ${json.map((part, i) => `${part} as doc${i}, json_build_array(${part}) as docs${i}`).join(", ")}, ${jsonb} as merged from every order by n\n`, places: { json: halves("doc"), array: { type: (row) => Object.assign({}, ...json.map((_, i) => fieldsOf(row[`docs${i}`]!.slice(1, -1)))), value: (row) => Object.assign({}, ...json.map((_, i) => row[`docs${i}`][0])) }, jsonb: field("merged") } },
       whole: { sql: `select ${list}, to_jsonb(e) as doc, row_to_json(e) as docj, (select jsonb_agg(x) from every x where x.n = e.n) as docs, (select jsonb_agg(to_jsonb(x)) from seen x where x.n = e.n) as viewed from every e order by n\n`, places: { to_jsonb: field("doc"), row_to_json: field("docj"), jsonb_agg: item("docs"), view: item("viewed") } },
       lone: { sql: `select ${list}, ${names.map((name) => `to_json("${name}") as "${name} alone"`).join(", ")} from every order by n\n`, places: { to_json: { type: (row) => Object.fromEntries(names.map((name) => [name, row[`${name} alone`]!])), value: (row) => Object.fromEntries(names.map((name) => [name, row[`${name} alone`]])) } } },
+      fetched: { sql: `select ${names.map((name) => `${fetch(name)} as "${name}"`).join(", ")}, ${(object("json", fetch) as string[]).map((part, i) => `${part} as doc${i}`).join(", ")} from every e order by n\n`, places: { subquery: halves("doc") } },
       through: { sql: `with c as (select * from every union all select * from every where false) select ${list}, ${(object("json", (name) => `case when n > 0 then "${name}" end`) as string[]).map((part, i) => `${part} as doc${i}`).join(", ")} from c order by n\n`, places: { case: halves("doc") } },
     };
     // A zone whose offset of 1880 has seconds, which Postgres writes inside a document.
@@ -215,14 +217,16 @@ test("Postgres: every type on its docs page is inside JSON what it is as a colum
 /** The two statements every database's test holds the rows of a table to: `of` gives the object of the names, and `list` an array of a value. */
 type Builders = { readonly object: (of?: (name: string) => string) => string; readonly array: (value: string) => string; readonly aggregate: (value: string) => string };
 
-/** The places a document of MySQL's and SQLite's functions holds each name of the table `every` at: whole, nested, in an array, an aggregate's, through a view, a WITH query and a branch. */
+/** The places a document of MySQL's and SQLite's functions holds each name of the table `every` at: whole, nested, in an array, an aggregate's, through a view and a WITH query, and a subquery's. */
 const placesOf = (names: readonly string[], { object, array, aggregate }: Builders): Record<string, Statement> => {
-  const list = names.join(", ");
+  const list = names.join(", "), fetch = (name: string) => `(select x.${name} from every x where x.n = e.n)`;
   return {
     built: { sql: `select ${list}, ${object()} as doc, ${array(object())} as docs from every order by n\n`, places: { object: field("doc"), array: { type: (row) => fieldsOf(row.docs!.slice(1, -1)), value: (row) => row.docs[0] } } },
     aggregated: { sql: `select ${list}, (select ${aggregate(object((name) => `x.${name}`))} from every x where x.n = e.n) as docs from every e order by n\n`, places: { aggregate: item("docs") } },
     viewed: { sql: `select ${list}, ${object()} as doc from seen order by n\n`, places: { view: field("doc") } },
     through: { sql: `with c as (select * from every) select ${list}, ${object()} as doc from c order by n\n`, places: { with: field("doc") } },
+    // Each column a subquery's too, which a database may type otherwise than the column it reads.
+    fetched: { sql: `select ${names.map((name) => `${fetch(name)} as ${name}`).join(", ")}, ${object(fetch)} as doc from every e order by n\n`, places: { subquery: field("doc") } },
   };
 };
 
@@ -360,6 +364,8 @@ test("SQL Server: every type on its docs page is inside JSON what it is as a col
     create view seen as select * from every`, { decimalAsString: true });
   const doc = (of: readonly string[]) => `(select ${of.map((name) => `e.${name}`).join(", ")} for json path, include_null_values, without_array_wrapper) as doc`;
   const rows = (of: readonly string[], from: string) => `(select ${of.map((name) => `x.${name}`).join(", ")} from ${from} x where x.n = e.n for json path, include_null_values)`;
+  const fetch = (name: string) => `(select x.${name} from every x where x.n = e.n) as ${name}`;
+  const fetched = (of: readonly string[]): Statement => ({ sql: `select ${of.map(fetch).join(", ")}, (select ${of.map(fetch).join(", ")} for json path, include_null_values, without_array_wrapper) as doc from every e order by n\n`, places: { subquery: field("doc") } });
   const built = (of: readonly string[]): Statement => ({ sql: `select ${of.join(", ")}, ${doc(of)}, ${rows(of, "every")} as docs, ${rows(of, "seen")} as viewed from every e order by n\n`, places: { object: field("doc"), array: item("docs"), view: item("viewed") } });
   try {
     // A decimal and an offset no column of which the installed tedious gives exactly are held to the server's own text of each.
@@ -369,8 +375,8 @@ test("SQL Server: every type on its docs page is inside JSON what it is as a col
     const text = (name: string) => (columns[name]![0].startsWith("datetimeoffset") ? `replace(stuff(convert(varchar(60), ${name}, 121), 11, 1, 'T'), ' ', '') as ${name}` : `convert(varchar(60), ${name}, ${columns[name]![0].includes("money") ? 2 : 0}) as ${name}`);
     for (const coded of [false, true]) {
       const root = project(own.url, "mssql", coded);
-      await compare(root, names, { typed: { ...built(names), runs: false } }, {}, []);
-      await compare(root, exact, { built: built(exact) }, {}, [own.pool]);
+      await compare(root, names, { typed: { ...built(names), runs: false }, fetchedTypes: { ...fetched(names), runs: false } }, {}, []);
+      await compare(root, exact, { built: built(exact), fetched: fetched(exact) }, {}, [own.pool]);
       if (inexact.length && !coded) await compare(root, inexact, { texts: { sql: `select ${inexact.map(text).join(", ")}, ${doc(inexact)} from every e order by n\n`, places: { object: field("doc") } } }, {}, [own.pool]);
     }
   } finally {

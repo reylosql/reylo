@@ -1043,8 +1043,9 @@ impl Builder<'_> {
             // The branch it takes, where each is JSON the statement builds ([`Builder::choice`]).
             Expr::Case { .. } => self.choice(e).unwrap_or_else(|| self.leaf(e)),
             Expr::Subquery(q) => {
-                let SetExpr::Select(select) = q.body.as_ref() else { return Shape::Unknown };
-                let Some(inner) = single_projection(q) else { return Shape::Unknown };
+                let SetExpr::Select(select) = q.body.as_ref() else { return self.whole(e) };
+                let Some(inner) = single_projection(q) else { return self.whole(e) };
+                let mark = self.mark();
                 let around = self.stack[self.stack.len() - 1].ctx;
                 // The statement's own row is read whole, with the catalog's columns (`rowless` in
                 // `crate::mysql`).
@@ -1076,8 +1077,8 @@ impl Builder<'_> {
                 self.rolled -= rolls_up;
                 self.stack.pop();
                 // A scalar subquery is one row only when it is an ungrouped aggregate of its own
-                // (`owns`); anything else can match nothing and hand back NULL, and for a plain
-                // value the server's own (nullable) verdict stands. A LIMIT is left out here, as
+                // (`owns`); anything else can match nothing and hand back NULL, and a plain value of it
+                // is what the server says of the whole ([`Builder::whole`]). A LIMIT is left out here, as
                 // it was before the row count learned that a constant one of a row or more keeps
                 // the row.
                 let one_row = q.limit_clause.is_none() && crate::mysql::exactly_one(q).is_ok() && crate::mysql::aggregate_where(inner, &mut |f| self.owns(f, &select.from));
@@ -1085,11 +1086,16 @@ impl Builder<'_> {
                 let shape = if one_row {
                     shape
                 } else {
-                    match shape {
-                        Shape::Column { .. } => Shape::Unknown,
-                        Shape::Nullable(inner) if !builds(&inner) => Shape::Unknown,
-                        other => force_nullable(other),
+                    let plain = match &shape {
+                        Shape::Column { .. } => true,
+                        Shape::Nullable(inner) => !builds(inner),
+                        _ => false,
+                    };
+                    if plain {
+                        self.rewind(mark);
+                        return self.whole(e);
                     }
+                    force_nullable(shape)
                 };
                 // Over no rows, a query that aggregates with no GROUP BY hands back a row of NULLs, which
                 // a subquery that reads that row may answer with NULL, and in which a value it reads of
@@ -1347,6 +1353,13 @@ impl Builder<'_> {
         let shape = self.walk(e);
         self.split = outer;
         shape
+    }
+
+    /// A scalar subquery that hands back one value: inside a document a leaf of the query around it, so
+    /// that the server types it as it does a result column of it, NULL where no row matches. As a result
+    /// column the server has said so already.
+    fn whole(&mut self, e: &Expr) -> Shape {
+        if self.position == Position::Column { Shape::Unknown } else { self.leaf(e) }
     }
 
     /// One value expression, as a column of the probe for the constructor's own `FROM` context.
@@ -2187,7 +2200,6 @@ mod tests {
         assert_eq!(plan.truths, vec![(0, 0), (0, 1), (0, 2), (0, 3)]);
     }
 
-
     #[test]
     fn a_truth_value_is_marked_wherever_it_stands() {
         let marks = |sql: &str| plan(&query(sql), &Columns::new()).truths;
@@ -2195,7 +2207,7 @@ mod tests {
         assert_eq!(marks("select json_object('t', u.id = 1, 'm', max(u.n), 'c', max(u.id) = 1, 'l', true, 'n', u.n) as o from users u group by u.id"), vec![(0, 0), (0, 2), (0, 3)]);
         assert_eq!(marks("select json_arrayagg(u.id = 1) as o from users u"), vec![(0, 0)]);
         assert_eq!(marks("select json_object('b', u.id > 1) as o from users u group by u.n with rollup"), vec![(0, 0)]);
-        assert_eq!(marks("select json_object('t', (select p.id = 1 from posts p limit 1), 'l', (select true)) as o from users u"), vec![(0, 0), (1, 0)]);
+        assert_eq!(marks("select json_object('t', (select p.id = 1 from posts p limit 1), 'l', (select true)) as o from users u"), vec![(0, 0), (0, 1)]);
         // What passes one through is one, and what computes with one is not.
         assert_eq!(marks("select json_object('c', coalesce(u.id = 1, false), 'i', if(u.n, u.id = 1, null), 'm', max(u.id = 1), 's', (u.id = 1) + 0) as o from users u"), vec![(0, 0), (0, 1)]);
         // A function that tests is a truth value, and any other a number, but for STRCMP's, whose sign is lost.
@@ -2526,6 +2538,22 @@ mod tests {
         let plan = plan(&query("select json_object('id', u.id, 'name', u.name, 'id', u.email) as o from users u"), &Columns::new());
         let fields = vec![("id".to_string(), Shape::Column { probe: 0, index: 0 }), ("name".to_string(), Shape::Column { probe: 0, index: 1 }), ("id".to_string(), Shape::Column { probe: 0, index: 2 })];
         assert_eq!(plan.columns, vec![(0, Shape::Object { fields, non_null: true, skips_nulls: false })]);
+    }
+
+    #[test]
+    fn a_plain_value_of_a_subquery_inside_a_document_is_a_leaf_of_the_query_around_it() {
+        let planned = |sql: &str| {
+            let plan = plan(&query(sql), &Columns::new());
+            (plan.probes.into_iter().map(|p| p.sql).collect::<Vec<_>>(), plan.columns)
+        };
+        let object = |fields: &[(&str, Shape)]| Shape::Object { fields: fields.iter().map(|(name, shape)| (name.to_string(), shape.clone())).collect(), non_null: true, skips_nulls: false };
+        let leaf = |index: usize| Shape::Column { probe: 0, index };
+        // One that may match no row, a UNION and an aggregate's `any_value` alike, beside the count that is always a row.
+        let (probes, columns) = planned("select json_object('a', (select p.title from posts p where p.id = u.id), 'b', (select 1 union select 2 limit 1), 'n', u.n, 'c', (select count(*) from posts p)) as o from users u");
+        assert_eq!(probes, ["SELECT (SELECT p.title FROM posts p WHERE p.id = u.id), (SELECT 1 UNION SELECT 2 LIMIT 1), u.n FROM users u", "SELECT count(*) FROM posts p"]);
+        assert_eq!(columns, [(0, object(&[("a", leaf(0)), ("b", leaf(1)), ("n", leaf(2)), ("c", Shape::Column { probe: 1, index: 0 })]))]);
+        // As a result column it is the server's own answer, which takes no probe.
+        assert_eq!(planned("select (select p.title from posts p where p.id = u.id) as a from users u"), (vec![], vec![]));
     }
 
     #[test]
