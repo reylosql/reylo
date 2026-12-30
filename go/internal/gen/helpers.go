@@ -2242,6 +2242,36 @@ func reyloDateTime(typ string, v any) reyloParam {
 	return reyloParam{typ, t}
 }
 `},
+	"reyloKeptTime": {imports: []string{"math", "strings", "time"}, needs: []string{"reyloDeclared"}, src: `// reyloKeptTime declares a time as the type the statement gives it, which a result takes or arithmetic needs, with a
+// finer one cut to the digits of a second it has.
+func reyloKeptTime(typ string, digits int, v any) reyloParam {
+	if t, ok := v.(*time.Time); ok {
+		if v = nil; t != nil {
+			v = *t
+		}
+	}
+	switch t := v.(type) {
+	case string:
+		// A time of day.
+		if whole, fraction, ok := strings.Cut(t, "."); ok && len(fraction) > digits {
+			v = strings.TrimSuffix(whole+"."+fraction[:digits], ".")
+		}
+	case time.Time:
+		switch typ {
+		case "smalldatetime":
+			v = t.Truncate(time.Minute)
+		case "datetime":
+			// Its ticks are 1/300 of a second, to the millisecond: .000, .003 and .007.
+			t = t.Truncate(time.Millisecond)
+			past := [10]time.Duration{0, 1, 2, 0, 1, 2, 3, 0, 1, 2}[t.Nanosecond()/1e6%10]
+			v = t.Add(-past * time.Millisecond)
+		default:
+			v = t.Truncate(time.Duration(math.Pow10(9 - digits)))
+		}
+	}
+	return reyloParam{typ, v}
+}
+`},
 	"JSONOptional": {imports: []string{"encoding/json"}, src: `// JSONOptional is a key a JSON object may leave out, and may hold null for. Its zero value is a key left
 // out, and one with a Value holds it, whatever Null says.
 type JSONOptional[T any] struct {

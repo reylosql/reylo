@@ -57,6 +57,38 @@ func TestTimes(t *testing.T) {
 	}
 }
 
+// TestKeptTimes cuts a time finer than its parameter's type where a result takes that type, or arithmetic does, and
+// never to a later one.
+func TestKeptTimes(t *testing.T) {
+	ctx, db := t.Context(), open(t)
+	if _, err := db.ExecContext(ctx, "delete from codes"); err != nil {
+		t.Fatal(err)
+	}
+	stored := time.Date(2026, 1, 2, 12, 0, 0, 3e6, time.UTC)
+	row, err := mssqldb.InsertCodeQuery{Code: "kept", At: &stored}.Run(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for given, want := range map[time.Time]time.Time{
+		time.Date(2026, 1, 3, 23, 59, 59, 999999999, time.UTC): time.Date(2026, 1, 3, 23, 59, 59, 997e6, time.UTC),
+		time.Date(2026, 1, 3, 23, 59, 45, 5e6, time.UTC):       time.Date(2026, 1, 3, 23, 59, 45, 3e6, time.UTC),
+		time.Date(2026, 1, 3, 23, 59, 45, 2e6, time.UTC):       time.Date(2026, 1, 3, 23, 59, 45, 0, time.UTC),
+	} {
+		rows, err := mssqldb.CodeTimesQuery{ID: row.ID, At: given, Minute: given, Clock: given.Format("15:04:05.9999999")}.Run(ctx, db)
+		if err != nil || len(rows) != 2 {
+			t.Fatalf("%s: %+v %v", given, rows, err)
+		}
+		if r := rows[1]; !r.At.Equal(want) || !r.Minute.Equal(given.Truncate(time.Minute)) || r.Clock != given.Format("15:04:05.000") || !rows[0].At.Equal(stored) {
+			t.Errorf("%s: read %v, %v and %s", given, r.At, r.Minute, r.Clock)
+		}
+	}
+	for since, want := range map[time.Time]int{stored.Add(24*time.Hour - 2*time.Millisecond): 1, stored.Add(24 * time.Hour): 0} {
+		if ids, err := (mssqldb.CodesSinceQuery{Since: since}).Run(ctx, db); err != nil || len(ids) != want {
+			t.Errorf("since %s: %+v %v", since, ids, err)
+		}
+	}
+}
+
 // TestCodecs writes and reads the same table as the Go types codecs.yaml names.
 func TestCodecs(t *testing.T) {
 	ctx, db := t.Context(), open(t)
