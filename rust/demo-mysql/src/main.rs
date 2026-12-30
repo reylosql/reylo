@@ -56,6 +56,9 @@ mod author_posts {}
 #[reylo::sql("insert into users :users::rows(id bigint unsigned not null, name varchar(50) not null, nickname varchar(50), active boolean not null, status enum('new', 'gone') not null, joined timestamp(3) not null, born date, span time, balance decimal(10, 2) not null, since year, flags bit(8), avatar blob)")]
 mod insert_users {}
 
+#[reylo::sql("select r.days as days from :rows::rows(days set('mon', 'tue', 'wed')) as r")]
+mod set_rows {}
+
 #[reylo::sql("select id, name, nickname, active, status, joined, born, span, balance, since, flags, avatar from users where id >= :min_id order by id")]
 mod users_from {}
 
@@ -170,6 +173,12 @@ async fn main() -> Result<(), sqlx::Error> {
     let reflected: AccountStatus = reylo::Enum::cast(status);
     assert_eq!(reflected, AccountStatus::New);
     println!("8. :status      {new:?}");
+
+    // A SET inside rows: a label it lacks is an error, where MySQL leaves it out.
+    let days = |days: &str| set_rows::Query { rows: vec![set_rows::RowInput { days: Some(days.into()) }, set_rows::RowInput { days: None }] };
+    assert_eq!(days("wed,mon").run(&pool).await?.iter().map(|row| row.days.as_deref()).collect::<Vec<_>>(), [Some("mon,wed"), None]);
+    let refused = days("mon,friday").run(&pool).await.unwrap_err().to_string();
+    assert!(refused.contains(r#"the member days is a SET of "mon", "tue", "wed", and holds "friday""#), "{refused}");
 
     // Writes, in a transaction that is rolled back: each returns how many rows it wrote.
     let mut tx = pool.begin().await?;
