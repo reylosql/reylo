@@ -27,6 +27,8 @@ mod structured;
 mod pg_binary;
 #[cfg(feature = "postgres")]
 mod pg_codecs;
+#[cfg(feature = "postgres")]
+mod row_order;
 #[cfg(feature = "mysql")]
 mod mysql_types;
 #[cfg(all(feature = "postgres", feature = "pgvector"))]
@@ -73,7 +75,7 @@ pub mod __private {
     pub type ArgumentBuffer<'q, DB> = <DB as sqlx::Database>::ArgumentBuffer<'q>;
 
     pub use futures_core::stream::BoxStream;
-    pub use crate::structured::{json_text, mysql_wire, pg_f32_vector, pg_json_array_wire, pg_wire, sqlite_wire, JsonText, MysqlWire, PgJsonArray, PgWire, SqliteWire, Wire};
+    pub use crate::structured::{json_member, json_text, mysql_wire, own_rows, pg_f32_vector, pg_json_array_wire, pg_wire, set_of_labels, sqlite_wire, JsonText, MysqlWire, PgJsonArray, PgWire, Rule, SetText, SqliteWire, Wire};
     #[cfg(feature = "postgres")]
     pub use crate::structured::{
         pg_hex_wire, pg_int2vector_wire, pg_multirange_wire, pg_oidvector_wire, PgHexWire, PgInt2VectorWire, PgMultirangeWire, PgOidVectorWire, PgRangeText,
@@ -82,12 +84,14 @@ pub mod __private {
     pub use crate::structured::pg_f16_vector;
     #[cfg(feature = "postgres")]
     pub use crate::pg_binary::{
-        decode_pg_range, encode_pg_len_prefixed, encode_pg_range, unwrap_domain, PgBinary, PgBinaryArray, PgBinaryEnum, PgBinaryJson, PgBinaryOptArray, PgBinaryRecord, PgDomainWrap, PgJsonRaw, PgNamedEncode, PgOidEncode, PgRangeCodec,
+        decode_pg_range, encode_pg_len_prefixed, encode_pg_range, unwrap_domain, PgBinary, PgBinaryArray, PgBinaryEnum, PgBinaryJson, PgBinaryOptArray, PgBinaryRecord, PgDomainWrap, PgRangeCodec,
     };
     #[cfg(feature = "postgres")]
     pub use crate::pg_codecs::{
         PgChar, PgCiText, PgGeography, PgGeometry, PgInt2Vector, PgJsonPath, PgLsn, PgLtxtQuery, PgMacAddr8, PgOidVector, PgRefCursor, PgRegDatabase, PgRegOid, PgSnapshot, PgSparseVec, PgTid, PgTsQuery, PgTsVector, PgU32, PgXid8, PgXml,
     };
+    #[cfg(feature = "postgres")]
+    pub use crate::row_order::{read_row, PgFields};
     #[cfg(feature = "mysql")]
     pub use crate::mysql_types::{MySqlGeometry, MySqlVector, MySqlVectorCodec, Sqlx09Only};
     #[cfg(all(feature = "postgres", feature = "pgvector"))]
@@ -244,32 +248,6 @@ pub mod __private {
                 sqlx::Error::ColumnDecode { index: name.map_or(index, String::from), source }
             }
             error => error,
-        }
-    }
-
-    /// The fields of a Postgres row value in the order its statement was typed with, each that is a row
-    /// value itself, or an array of one, with its own.
-    #[cfg(feature = "postgres")]
-    pub struct PgFields(pub &'static [(&'static str, Option<&'static PgFields>)]);
-
-    /// Refuses a row value whose fields are in another order on this database: Postgres sends them by
-    /// position alone, so two of one type would trade places. An anonymous record names no fields.
-    #[cfg(feature = "postgres")]
-    pub fn same_fields(ty: &sqlx::postgres::PgTypeInfo, expected: &PgFields) -> Result<(), sqlx::error::BoxDynError> {
-        use sqlx::postgres::PgTypeKind;
-        match ty.kind() {
-            PgTypeKind::Domain(base) => same_fields(base, expected),
-            PgTypeKind::Array(element) => same_fields(element, expected),
-            PgTypeKind::Composite(fields) => {
-                if !fields.iter().map(|(name, _)| name.as_str()).eq(expected.0.iter().map(|(name, _)| *name)) {
-                    let here = fields.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ");
-                    let typed = expected.0.iter().map(|(name, _)| *name).collect::<Vec<_>>().join(", ");
-                    let name = sqlx::TypeInfo::name(ty);
-                    return Err(format!("{name} is ({here}) on this database, and ({typed}) on the one this query was typed with. Postgres sends a row's fields by position: select its columns, or to_jsonb(…), which names them").into());
-                }
-                fields.iter().zip(expected.0).filter_map(|((_, ty), (_, inner))| inner.map(|inner| (ty, inner))).try_for_each(|(ty, inner)| same_fields(ty, inner))
-            }
-            _ => Ok(()),
         }
     }
 

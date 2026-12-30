@@ -349,12 +349,16 @@ pub(crate) mod decimal {
     }
 }
 
-/// A Postgres `numeric` as a `bigdecimal::BigDecimal`, which holds every finite one: sqlx's own
-/// decoder, with which NaN and the infinities are errors.
+/// A Postgres `numeric` as a `bigdecimal::BigDecimal`, which holds every finite one, with the zeros it shows:
+/// sqlx's own decoder reads `1.50` as `1.5000`.
 #[cfg(all(feature = "postgres", feature = "bigdecimal"))]
 impl<'r> crate::sqlx::Decode<'r, crate::sqlx::Postgres> for Exact<crate::sqlx::types::BigDecimal> {
     fn decode(value: crate::sqlx::postgres::PgValueRef<'r>) -> Result<Self, crate::sqlx::error::BoxDynError> {
-        Ok(Exact(<crate::sqlx::types::BigDecimal as crate::sqlx::Decode<'r, crate::sqlx::Postgres>>::decode(value)?))
+        use crate::sqlx::postgres::PgValueFormat;
+        Ok(Exact(match value.format() {
+            PgValueFormat::Binary => crate::pg_binary::PgBinary::decode_pg_binary(value.as_bytes()?, 0)?,
+            PgValueFormat::Text => value.as_str()?.parse().map_err(|e| format!("{e}: read the column as text (`x::text`) to keep it"))?,
+        }))
     }
 }
 
@@ -377,11 +381,74 @@ mod mysql {
         }
     }
 
+    /// A DECIMAL as a `rust_decimal::Decimal`, or an error where it has more digits than one holds: MySQL's has
+    /// up to 65, 30 of them after the point. sqlx's own decoder rounds those past the 28th.
+    #[cfg(feature = "rust_decimal")]
+    impl<'r> Decode<'r, MySql> for Exact<rust_decimal::Decimal> {
+        fn decode(value: MySqlValueRef<'r>) -> Result<Self, BoxDynError> {
+            decimal(<&str as Decode<'r, MySql>>::decode(value)?).map(Exact)
+        }
+    }
+
+    /// The value of a DECIMAL's text, which has a zero for each place the column does and the value doesn't, and a
+    /// ZEROFILL one's before it too.
+    #[cfg(feature = "rust_decimal")]
+    pub(super) fn decimal(text: &str) -> Result<rust_decimal::Decimal, BoxDynError> {
+        let digits = |text: &str| {
+            let text = text.trim_start_matches('-').trim_start_matches('0');
+            if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.').to_owned() } else { text.to_owned() }
+        };
+        let read = text.parse::<rust_decimal::Decimal>().ok().filter(|read| digits(&read.to_string()) == digits(text));
+        read.ok_or_else(|| "the value is out of rust_decimal's range: read the column as text (`cast(x as char)`) to keep it".into())
+    }
+
+    /// A `bigdecimal::BigDecimal` holds every DECIMAL.
+    #[cfg(feature = "bigdecimal")]
+    impl<'r> Decode<'r, MySql> for Exact<bigdecimal::BigDecimal> {
+        fn decode(value: MySqlValueRef<'r>) -> Result<Self, BoxDynError> {
+            <bigdecimal::BigDecimal as Decode<'r, MySql>>::decode(value).map(Exact)
+        }
+    }
+
+    macro_rules! decimal {
+        ($feature:literal, $ty:ty) => {
+            #[cfg(feature = $feature)]
+            impl Type<MySql> for Exact<$ty> {
+                fn type_info() -> MySqlTypeInfo {
+                    <$ty as Type<MySql>>::type_info()
+                }
+
+                fn compatible(ty: &MySqlTypeInfo) -> bool {
+                    <$ty as Type<MySql>>::compatible(ty)
+                }
+            }
+        };
+    }
+    decimal!("rust_decimal", rust_decimal::Decimal);
+    decimal!("bigdecimal", bigdecimal::BigDecimal);
+
     impl<'r> Decode<'r, MySql> for Exact<String> {
         fn decode(value: MySqlValueRef<'r>) -> Result<Self, BoxDynError> {
             let bytes = <&[u8] as Decode<'r, MySql>>::decode(value)?;
             Ok(Exact(std::str::from_utf8(bytes)?.to_owned()))
         }
+    }
+}
+
+#[cfg(all(test, feature = "mysql", feature = "rust_decimal"))]
+mod mysql_tests {
+    #[test]
+    fn a_decimal_reads_exactly_or_is_refused() {
+        let read = |text: &str| super::mysql::decimal(text).map(|d| d.normalize().to_string()).map_err(drop);
+        // `decimal(65,30)`: each value has 30 places, and a Decimal holds 28.
+        assert_eq!(read("12345.670000000000000000000000000000"), Ok("12345.67".into()));
+        assert_eq!(read("-0.000000000000000000000000000100"), Ok("-0.0000000000000000000000000001".into()));
+        assert_eq!(read("0.000000000000000000000000000000"), Ok("0".into()));
+        assert_eq!(read("0.000000000000000000000000000010"), Err(()));
+        assert_eq!(read("12345678901234567890.123456789000000000000000000000"), Ok("12345678901234567890.123456789".into()));
+        assert_eq!(read("12345678901234567890123456789012345.123456789012345678901234567890"), Err(()));
+        assert_eq!((read("00000012.50"), read("00000000.00"), read("-0.10")), (Ok("12.5".into()), Ok("0".into()), Ok("-0.1".into())));
+        assert_eq!((read("120"), read("79228162514264337593543950335.00")), (Ok("120".into()), Ok("79228162514264337593543950335".into())));
     }
 }
 

@@ -12,6 +12,8 @@ create table users (
   flags bit(8),
   avatar blob
 );
+create table padded (price decimal(10, 2) zerofill not null);
+insert into padded values (12.5);
 create table posts (
   id int unsigned primary key auto_increment,
   author_id bigint unsigned not null,
