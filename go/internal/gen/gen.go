@@ -420,13 +420,18 @@ func parse(out []byte, files []string) (map[string]Descriptor, error) {
 	sc := bufio.NewScanner(bytes.NewReader(out))
 	sc.Buffer(make([]byte, 1<<20), 1<<30)
 	for sc.Scan() {
-		line := bytes.TrimSpace(sc.Bytes())
-		if len(line) == 0 {
+		text := bytes.TrimSpace(sc.Bytes())
+		if len(text) == 0 {
 			continue
 		}
-		var d Descriptor
-		if err := json.Unmarshal(line, &d); err != nil {
+		var l line
+		if err := json.Unmarshal(text, &l); err != nil {
 			return nil, fmt.Errorf("reading the engine's output: %w", err)
+		}
+		d := l.Descriptor
+		d.File = l.File
+		for i, prm := range d.Params {
+			d.Params[i].JSONCasts = l.Casts[prm.Name]
 		}
 		if d.File == "" && len(files) == 1 {
 			d.File = files[0]

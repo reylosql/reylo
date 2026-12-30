@@ -143,15 +143,15 @@ func Call(dialect string, request any) ([]byte, error) {
 	return out, nil
 }
 
-// Analyze runs `reylo analyze --format json` on files and returns its standard output, one
-// statement's descriptor per line. The engine writes each diagnostic to stderr itself; its exit code
+// Analyze runs `reylo analyze --format generator` on files and returns its standard output, a line for
+// each statement: its file, its descriptor and the JSON Schemas its casts write. The engine writes each diagnostic to stderr itself; its exit code
 // is returned beside the output, 1 when a statement has a diagnostic.
 func Analyze(files []string, url string, stderr io.Writer) ([]byte, int, error) {
 	bin, err := Path()
 	if err != nil {
 		return nil, 0, err
 	}
-	args := []string{"analyze", "--format", "json"}
+	args := []string{"analyze", "--format", "generator"}
 	if url != "" {
 		args = append(args, "--url", url)
 	}
