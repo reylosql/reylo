@@ -193,6 +193,7 @@ func (t *Type) flatten() {
 
 // Size is how many elements, characters or bytes a value holds: exactly Exact, or at most Max, where known.
 type Size struct {
+	Unit  string `json:"unit"` // byte or code_unit, else characters of text and bytes of bytes
 	Exact *int64 `json:"exact"`
 	Max   *int64 `json:"max"`
 }

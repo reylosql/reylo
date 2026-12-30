@@ -56,6 +56,8 @@ create type address as (
   checked timestamp
 );
 create domain email as text check (value like '%@%');
+create domain code as varchar(4);
+create type shelf as (spot varchar(4), codes code[]);
 create table customers (
   id bigint primary key,
   home address not null,

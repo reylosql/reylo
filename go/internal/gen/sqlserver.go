@@ -55,6 +55,12 @@ func (m *mapper) declare(s Slot, goType, field, bound string) (string, error) {
 		}
 		return fmt.Sprintf("%s(%q, %d, %s)", use("reyloKeptTime"), typ, digits, bound)
 	}
+	whole := func(declared string) string {
+		if !s.Cast || m.holds(t) == "" {
+			return declared
+		}
+		return fmt.Sprintf("%s(%q, %s, %s)", use("reyloCastHeld"), fmt.Sprintf("%s: parameter :%s", m.file.source, s.Name), m.heldWhole(t, goType, field), declared)
+	}
 	switch t.Label {
 	case "bit", "tinyint", "smallint", "int", "bigint", "real", "float", "uniqueidentifier":
 		return param(t.Label), nil
@@ -85,17 +91,17 @@ func (m *mapper) declare(s Slot, goType, field, bound string) (string, error) {
 		}
 		return fmt.Sprintf("%s(%q, %s)", use("reyloDateTime"), t.Label, bound), nil
 	case "binary", "varbinary", "image", "timestamp", "rowversion":
-		return fmt.Sprintf("%s(%d, %s)", use("reyloVarBinary"), t.length(), bound), nil
+		return whole(fmt.Sprintf("%s(%d, %s)", use("reyloVarBinary"), t.length(), bound)), nil
 	case "nchar", "nvarchar", "sysname", "ntext":
 		// A fixed-length type as its variable one, since the blanks it pads with count in a LIKE pattern.
-		return fmt.Sprintf("%s(%d, %s)", use("reyloNVarChar"), t.length(), text), nil
+		return whole(fmt.Sprintf("%s(%d, %s)", use("reyloNVarChar"), t.length(), text)), nil
 	case "char", "varchar", "text":
 		length := t.length()
 		if t.Encoding == "" {
 			// A code page the format doesn't name (Japanese's), whose text's length it leaves out too.
 			length = 8000
 		}
-		return fmt.Sprintf("%s(%d, %s)", use("reyloVarChar"), length, text), nil
+		return whole(fmt.Sprintf("%s(%d, %s)", use("reyloVarChar"), length, text)), nil
 	}
 	return "", fmt.Errorf("the parameter :%s is %s, which this generator can't declare to SQL Server: cast it in the statement", s.Name, t.Label)
 }
