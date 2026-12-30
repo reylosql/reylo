@@ -197,6 +197,15 @@ pub(crate) fn untyped(ty: &Type) -> bool {
     matches!(ty.kind, Kind::Unknown | Kind::Json(JsonType { schema: None }))
 }
 
+/// The type of a value of one of `types`. JSON of no shape and a value of no known type stand beside the
+/// others as one: a number there may still be a decimal, which no client may round.
+fn any_of(mut types: Vec<Type>) -> Type {
+    if types.iter().all(untyped) {
+        return types.swap_remove(0);
+    }
+    reylo_engine_core::shape::one_of(types.into_iter().map(|ty| if untyped(&ty) { Type::json() } else { ty }).collect())
+}
+
 /// An array of at most `len` items: JSON_ARRAY where a NULL item may be left out.
 fn shifting_array(len: usize, item: Type) -> Type {
     Type::new(Kind::Array(ArrayType { size: Some(Size { max: Some(len as u64), ..Size::default() }), ..ArrayType::of(Slot::non_null(item)) }))
@@ -236,11 +245,11 @@ pub(crate) fn refine(was: &mut Type, now: &Type) -> bool {
     // Each reading is sound alone, so one of several documents is the second's where each is one of the
     // first's or fills one in, which loses nothing: several may have been one while an edit in each was
     // JSON, a document that lists the constants of each among them.
-    if let Kind::Union(after) = &now.kind {
-        let before = match &was.kind {
-            Kind::Union(before) => before.members.as_slice(),
-            _ => std::slice::from_ref(&*was),
-        };
+    if matches!(was.kind, Kind::Union(_)) || matches!(now.kind, Kind::Union(_)) {
+        fn members(ty: &Type) -> &[Type] {
+            if let Kind::Union(union) = &ty.kind { &union.members } else { std::slice::from_ref(ty) }
+        }
+        let before = members(was);
         let fills = |member: &Type| {
             before.iter().any(|was| {
                 let mut was = was.clone();
@@ -248,7 +257,7 @@ pub(crate) fn refine(was: &mut Type, now: &Type) -> bool {
                 was == *member || reylo_engine_core::shape::one_of(vec![was.clone(), member.clone()]) == was
             })
         };
-        let gained = was != now && after.members.iter().all(fills);
+        let gained = was != now && members(now).iter().all(fills);
         if gained {
             *was = now.clone();
         }
@@ -2706,9 +2715,7 @@ impl ResolveCtx<'_> {
                 if !*skips_nulls || !elements.iter().any(|s| s.nullable) {
                     return (Type::new(Kind::Tuple(TupleType { elements, ..TupleType::default() })), *non_null);
                 }
-                // Any JSON holds every other item's.
-                let one = if elements.iter().any(|item| untyped(&item.ty)) { Type::json() } else { reylo_engine_core::shape::one_of(elements.into_iter().map(|item| item.ty).collect()) };
-                (shifting_array(len, one), *non_null)
+                (shifting_array(len, any_of(elements.into_iter().map(|item| item.ty).collect())), *non_null)
             }
             Shape::Column { probe, index } => match self.probes.get(*probe).and_then(|o| o.as_ref()).and_then(|o| Some((o.columns.get(*index)?, o.built.get(*index).and_then(Option::as_ref), o.values.get(*index).and_then(Option::as_deref)))) {
                 // JSON a WITH query or a derived table builds, NULL where the item's row has it so
@@ -2846,11 +2853,7 @@ impl ResolveCtx<'_> {
                         unresolved.push(path);
                     }
                 }
-                // A member that claims nothing, any JSON or a value of no known type, holds every other.
-                (match members.iter().position(untyped) {
-                    Some(at) => members.swap_remove(at),
-                    None => reylo_engine_core::shape::one_of(members),
-                }, non_null)
+                (any_of(members), non_null)
             }
             Shape::Param(n) => match self.param_oids.get((*n as usize).saturating_sub(1)) {
                 Some(o) => (self.registry.render(*o), false),
@@ -4719,6 +4722,13 @@ mod tests {
         assert_eq!(refined(&any, &either(&first, &second)), either(&first, &second));
         assert_eq!(refined(&either(&any, &other), &Type::union(vec![first.clone(), second.clone(), other.clone()])), Type::union(vec![first.clone(), second.clone(), other.clone()]));
         assert_eq!(refined(&either(&first, &other), &either(&any, &other)), either(&first, &other));
+        // JSON of no shape is one of the several until an edit types it, and the one type both then are.
+        let beside = any_of(vec![first.clone(), Type::unknown(), Type::json().named("jsonb")]);
+        assert_eq!(beside, either(&first, &Type::json()));
+        assert_eq!(refined(&beside, &either(&first, &second)), either(&first, &second));
+        assert_eq!(refined(&beside, &first), first);
+        assert_eq!(refined(&beside, &Type::json()), beside);
+        assert_eq!(any_of(vec![Type::unknown(), Type::json()]), Type::unknown());
         let lost = structure(&[("other", Type::json(), false)]);
         assert_eq!(refined(&either(&any, &other), &either(&first, &lost)), either(&any, &other));
         assert_eq!(refined(&tuple(known.clone(), was_values), &tuple(Type::json(), now_values.clone())), tuple(known, now_values));
