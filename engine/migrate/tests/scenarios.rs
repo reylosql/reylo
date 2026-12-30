@@ -795,6 +795,10 @@ async fn protect(p: &mut P) -> i32 {
     p.run(async |o, log| reylo_migrate::db_protect(o, log).await).await
 }
 
+async fn unprotect(p: &mut P) -> i32 {
+    p.run(async |o, log| reylo_migrate::db_unprotect(o, log).await).await
+}
+
 async fn a_protected_database_refuses_the_development_commands(mut p: P) {
     let (id, text) = (p.t.id, p.t.text);
     let users = format!("create table users (id {id}, name {text});");
@@ -832,13 +836,27 @@ async fn a_protected_database_refuses_the_development_commands(mut p: P) {
     assert_has!(p.output(), "Up to date");
     assert_eq!(p.dry_run().await, 0, "{}", p.peek());
     assert!(!introspect(&p.opts()).await.contains("__protected"));
-    // A table of the name and nothing more protects as well, and the mark gone lifts it.
-    p.exec("drop table __protected").await;
+    // Taken off, the mark's note goes with it, so it is printed.
+    p.output();
+    assert_eq!(unprotect(&mut p).await, 0, "{}", p.peek());
+    let lifted = "» Development commands can change this database, and a deploy runs any drop";
+    assert_has!(p.output(), &format!(r"^✓ Unprotected \S+\n{lifted}\n» Its note was: Production, ask the platform team$"));
+    assert_eq!(unprotect(&mut p).await, 0, "{}", p.peek());
+    assert_has!(p.output(), &format!(r"^✓ Already unprotected: \S+\n{lifted}$"));
+    assert_eq!(p.dev().await, 0, "{}", p.peek());
+    // A table of the name and nothing more protects as well, and so does one in any schema: each goes.
     p.exec(&format!("create table __protected (since {text})")).await;
     p.output();
     let code = p.dev().await;
     refused(&mut p, code, "reylo migrate dev", "");
-    p.exec("drop table __protected").await;
+    if matches!(p.d, Dialect::Postgres | Dialect::Sqlserver) {
+        p.exec("create schema kept").await;
+        p.exec(&format!("create table kept.__protected (note {text})")).await;
+        p.exec("insert into kept.__protected (note) values ('Ask the platform team'), ('And the data team')").await;
+    }
+    assert_eq!(unprotect(&mut p).await, 0, "{}", p.peek());
+    let notes = if matches!(p.d, Dialect::Postgres | Dialect::Sqlserver) { r"\n» Its note was: Ask the platform team\n» Its note was: And the data team" } else { "" };
+    assert_has!(p.output(), &format!(r"^✓ Unprotected \S+\n{lifted}{notes}$"));
     assert_eq!(p.run(async |o, log| reylo_migrate::db_wipe(o, false, log).await).await, 0, "{}", p.peek());
     assert!(p.rows("select name from users").await.is_empty());
 }
@@ -15869,7 +15887,7 @@ create trigger kids_note after insert on kids begin update parents set name = na
         p.exec("insert into articles (body) values ('d')").await;
         assert_eq!(p.rows("select max(id) as n from articles").await[0].text("n"), "4");
         // Wiped, each sequence starts again, as `sqlite_sequence` does.
-        p.exec("drop table __protected").await;
+        assert_eq!(unprotect(&mut p).await, 0, "{}", p.peek());
         p.exec("update \"__turso_internal_seq___turso_internal_autoincrement_articles\" set value = 4, is_called = 1").await;
         assert_eq!(p.run(async |o, log| reylo_migrate::db_wipe(o, false, log).await).await, 0, "{}", p.peek());
         assert_eq!(turso_tables(&p).await, ["articles 1 0", "events 1 0", "tags 1 0"]);
