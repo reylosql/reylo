@@ -330,6 +330,8 @@ function methods(kind: Kind, level: Level): any {
     );
   const transaction = <T>(f: (tx: any) => Promise<T>, trying?: Options): Promise<T> => kept(inTurn(level, true, () => open(kind, level, f, !!trying), trying?.signal, !trying || !!level.parent));
   return {
+    // What reylo/better-auth reads: the database, and whether a transaction can stay open.
+    "~kind": kind,
     run: (query: unknown, params?: unknown, options?: Options) => run(query, params, options),
     async try(query: unknown, params?: unknown, options?: Options) {
       try {
@@ -538,6 +540,7 @@ function syncMethods(kind: SyncKind, client: Client, level: SyncLevel): any {
       }
     });
   return {
+    "~kind": kind,
     run,
     try(query: unknown, params?: unknown) {
       try {

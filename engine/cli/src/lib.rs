@@ -427,28 +427,28 @@ enum SchemaRead {
     Never,
 }
 
-/// The schema the project file's `migrate.schema` declares, refused beside a `schema.sql`, so that a
-/// project's schema has one source. Read it lazily from the same snapshot as its rules, once
+/// The schema the project file's `migrate.schema` declares, refused beside a `schema.sql` it doesn't
+/// name, whose tables no migration would make. Read it lazily from the same snapshot as its rules, once
 /// per command (once per push under `--watch`). Only the probe for what to watch looks ahead.
 fn declared(project: &Arc<Project>, cwd: &Path, schema_sql: &Path, mode: SchemaRead) -> Result<Option<Arc<reylo_migrate::Declared>>, String> {
     if project.config.migrate.schema.is_none() {
         return Ok(None);
     }
-    let file = project.file.clone().unwrap_or_else(|| project.root.join(".reylo.yaml"));
-    let shown = |p: &Path| p.strip_prefix(cwd).unwrap_or(p).to_string_lossy().replace('\\', "/");
-    let both = format!("{} sets migrate.schema, and {} is here too: the schema is declared in one place, so delete {1}, or take migrate.schema out of {0}", shown(&file), shown(schema_sql));
-    if schema_sql.exists() {
-        return Err(both);
+    let shown = |cwd: &Path, p: &Path| p.strip_prefix(cwd).unwrap_or(p).to_string_lossy().replace('\\', "/");
+    if let Some(error) = project.unread_schema(schema_sql, |p| shown(cwd, p)) {
+        return Err(error);
     }
+    let file = project.file.clone().unwrap_or_else(|| project.root.join(".reylo.yaml"));
     let runs = project.migrate_schema_runs();
     if mode == SchemaRead::Never || (mode == SchemaRead::WithoutCommands && runs) {
         return Ok(Some(Arc::new(reylo_migrate::Declared::unread(file, runs))));
     }
     let (cwd, root, project, schema_sql) = (cwd.to_path_buf(), project.root.clone(), project.clone(), schema_sql.to_path_buf());
+    let from = cwd.clone();
     let declared = reylo_migrate::Declared::new(file, runs, move || {
         // A schema.sql that appeared since the command started is refused as at its start.
-        if schema_sql.exists() {
-            return Err(both.clone());
+        if let Some(error) = project.unread_schema(&schema_sql, |p| shown(&from, p)) {
+            return Err(error);
         }
         project.migrate_schema()?.ok_or_else(|| "The project file no longer sets migrate.schema".to_string())
     })

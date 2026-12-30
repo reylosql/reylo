@@ -346,6 +346,9 @@ test("SQL Server: each parameter is bound as the server typed it, and comes back
     assert.deepEqual(plain(await on(db.pool).run(q, values)), { id: 3 });
     const back = await built(root, "back", "select big, label, title, raw, uid, day, at, stamp from t where id = :id");
     assert.deepEqual(plain(await on(db.pool).run(back, { id: 3 })), { big: 9223372036854775807n, label: values.label, title: values.title, raw: { bytes: [1, 2, 3] }, uid: "00000000-0000-0000-0000-000000000001", day: "9999-12-31", at: "00:00:00.001", stamp: "2026-01-02T03:04:05.1234567" });
+    // A time finer than its column is cut to it, where tedious would round the last moment of a day past its end.
+    assert.deepEqual(plain(await on(db.pool).run(q, { ...values, id: 4, label: "midnight", at: "23:59:59.9999999" })), { id: 4 });
+    assert.equal(((await on(db.pool).run(back, { id: 4 })) as { at: string }).at, "23:59:59.999");
     // A datetimeoffset keeps the offset it was given on any tedious, read here as numbers and text.
     const offset = await built(root, "offset", "select datepart(tz, zoned) as tz, cast(cast(zoned as datetime2(3)) as nvarchar(30)) as local from t where id = :id");
     assert.deepEqual(plain(await on(db.pool).run(offset, { id: 3 })), { tz: -420, local: "2026-01-02 03:04:05.123" });

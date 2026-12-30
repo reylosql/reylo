@@ -5,11 +5,13 @@ package db
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
 	"math"
+	"regexp"
 	"slices"
 	"strconv"
 	"strings"
@@ -169,6 +171,39 @@ func reyloByName(columns, names []string, targets []any, skip any) ([]any, error
 	return placed, nil
 }
 
+var reyloClockForm = regexp.MustCompile("^([0-9]{2}:[0-9]{2})(?:(:[0-9]{2})([.][0-9]+)?)?(Z|[+-][0-9]{2}(?::?[0-9]{2}(?::[0-9]{2})?)?)?$")
+
+// reyloClock is a time of day's text as the database is given it, with an offset or with none. Another form is
+// an error, since a database takes some for another time: it passes over an offset where it keeps none, and
+// takes 10:11.5 for minutes and seconds. The fraction is cut to digits, the most the database holds, which
+// rounds a longer one, 23:59:59.9999999 up to 24:00:00.
+func reyloClock(text string, offset bool, digits int) (string, error) {
+	m := reyloClockForm.FindStringSubmatch(text)
+	if m == nil || (m[4] != "") != offset {
+		form := "10:11:12.5"
+		if offset {
+			form += "+02:00"
+		}
+		return "", fmt.Errorf("reylo: %q is no time of day's text, as %s is", text, form)
+	}
+	if len(m[3]) > digits+1 {
+		m[3] = m[3][:digits+1]
+	}
+	return m[1] + m[2] + m[3] + m[4], nil
+}
+
+// reyloClockArg binds a time of day's text for SQL Server, or nil for a nil pointer.
+func reyloClockArg(v *string) any {
+	if v == nil {
+		return nil
+	}
+	s, err := reyloClock(*v, false, 7)
+	if err != nil {
+		return reyloUnwritten{err}
+	}
+	return s
+}
+
 // reyloDateTime declares a date, a datetime or a smalldatetime, whose value reyloWallClockArg gives: as a
 // datetime2 where the type doesn't hold the value, which SQL Server would otherwise round to one it does,
 // or refuse.
@@ -194,6 +229,12 @@ func reyloDateTime(typ string, v any) reyloParam {
 		typ = "datetime2"
 	}
 	return reyloParam{typ, t}
+}
+
+// reyloDay is the day of a date the driver gives, at midnight in UTC. The driver may give it at midnight in
+// another zone, or an hour to either side of it where daylight saving skips that midnight.
+func reyloDay(t time.Time) time.Time {
+	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour()+12, 0, 0, 0, time.UTC).Truncate(24 * time.Hour)
 }
 
 // reyloDecimal declares a decimal as the type the statement gives it, which holds whole digits before the
@@ -259,6 +300,12 @@ func reyloParseClock(src any) (string, error) {
 		return t.Format("15:04:05.9999999"), nil
 	}
 	return reyloText(src)
+}
+
+// reyloParseDate reads a date, at midnight in UTC.
+func reyloParseDate(src any) (time.Time, error) {
+	t, err := reyloParseTime(src)
+	return reyloDay(t), err
 }
 
 // reyloParseJSON reads a JSON document into the type the statement's analysis gave it.
@@ -422,6 +469,11 @@ func reyloUUIDArg[T uuid.UUID | *uuid.UUID](v T) any {
 	}
 	return nil
 }
+
+// reyloUnwritten is a parameter that couldn't be written, or a member of one, which fails the statement.
+type reyloUnwritten struct{ err error }
+
+func (u reyloUnwritten) Value() (driver.Value, error) { return nil, u.err }
 
 // reyloVarBinary declares bytes of a column that holds up to n.
 func reyloVarBinary(n int, v []byte) reyloParam { return reyloSized("varbinary", n, len(v), v) }

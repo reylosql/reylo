@@ -6,8 +6,36 @@
 
 use serde::{Deserialize, Serialize};
 
-/// The kinds of value.
-const KINDS: [&str; 13] = ["decimal", "uuid", "date", "time", "datetime", "instant", "zoned_datetime", "duration", "bytes", "set", "vector", "geometry", "inet"];
+/// The kinds of value, and the types of each database that are one. A language differs only where its
+/// driver does, as sqlx does with a type of its own for `money`.
+const KINDS: [&str; 13] = [
+    // Postgres `numeric` and `money`, MySQL and ClickHouse `DECIMAL`, SQL Server `decimal`, `numeric`, `money` and `smallmoney`.
+    "decimal",
+    // Postgres `uuid`, ClickHouse `UUID`, SQL Server `uniqueidentifier`.
+    "uuid",
+    // `date`, and ClickHouse `Date32`.
+    "date",
+    // `time` on Postgres and SQL Server.
+    "time",
+    // Postgres `timestamp`, MySQL `DATETIME`, and `TIMESTAMP` unless the driver fixes the session's zone, SQL Server `datetime2`, `datetime` and `smalldatetime`.
+    "datetime",
+    // Postgres `timestamptz`, MySQL `TIMESTAMP` where the driver fixes the session's zone, ClickHouse `DateTime` and `DateTime64`.
+    "instant",
+    // SQL Server `datetimeoffset`.
+    "zoned_datetime",
+    // Postgres `interval`, MySQL `TIME`.
+    "duration",
+    // Postgres `bytea`, MySQL `BINARY`, `VARBINARY` and `BLOB`, and in TypeScript a `BIT` wider than 1, SQLite `BLOB`, SQL Server `binary`, `varbinary`, `image` and `rowversion`.
+    "bytes",
+    // MySQL `SET`.
+    "set",
+    // pgvector's `vector` and `halfvec`, MySQL `VECTOR`.
+    "vector",
+    // PostGIS `geometry` and `geography`, MySQL `GEOMETRY`.
+    "geometry",
+    // Postgres `inet` and `cidr`, ClickHouse `IPv4` and `IPv6`.
+    "inet",
+];
 
 /// Whether each kind is in `chosen` or `only`, and nothing else is.
 const fn every_kind(chosen: &[&str], only: &[&str]) -> bool {
@@ -171,7 +199,7 @@ codecs! {
         bytes: "binary data is always a `[]byte` in Go, so it takes no codec",
         set: "a SET is always a slice of its labels in Go, so it takes no codec",
         vector: "a vector is always a `[]float32` in Go, so it takes no codec",
-        geometry: "a geometry has no Go type yet: cast it to text in the statement",
+        geometry: "a geometry is always its database's own bytes in Go, a `[]byte`, so it takes no codec",
     }
 }
 

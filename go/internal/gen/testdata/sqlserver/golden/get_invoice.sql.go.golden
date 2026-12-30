@@ -53,7 +53,7 @@ func (q GetInvoiceQuery) Run(ctx context.Context, db DBTX) (*GetInvoiceRow, erro
 }
 
 func scanGetInvoiceRow(rows *sql.Rows) (r GetInvoiceRow, err error) {
-	if err = reyloScanNamed(rows, []string{"id", "total", "discount", "due", "paid", "sent_at", "opened_at", "opens", "closes", "doc"}, reyloScanInto(&r.ID, reyloParseSQLServerUUID), &r.Total, &r.Discount, reyloScanInto(&r.Due, reyloParseWallClock), reyloScanIntoNull(&r.Paid, reyloParseWallClock), reyloScanInto(&r.SentAt, reyloParseWallClock), reyloScanIntoNull(&r.OpenedAt, reyloParseWallClock), reyloScanInto(&r.Opens, reyloParseClock), reyloScanIntoNull(&r.Closes, reyloParseClock), reyloScanOrNil(&r.Doc, reyloParseJSON[*GetInvoiceDoc])); err != nil {
+	if err = reyloScanNamed(rows, []string{"id", "total", "discount", "due", "paid", "sent_at", "opened_at", "opens", "closes", "doc"}, reyloScanInto(&r.ID, reyloParseSQLServerUUID), &r.Total, &r.Discount, reyloScanInto(&r.Due, reyloParseDate), reyloScanIntoNull(&r.Paid, reyloParseDate), reyloScanInto(&r.SentAt, reyloParseWallClock), reyloScanIntoNull(&r.OpenedAt, reyloParseWallClock), reyloScanInto(&r.Opens, reyloParseClock), reyloScanIntoNull(&r.Closes, reyloParseClock), reyloScanOrNil(&r.Doc, reyloParseJSON[*GetInvoiceDoc])); err != nil {
 		err = fmt.Errorf("get_invoice.sql: %w", err)
 	}
 	return
