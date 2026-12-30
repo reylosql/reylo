@@ -13,7 +13,7 @@ const everyByte = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(
 /** Text is borrowed in a parameter, and owned in a row. */
 const text: Pass = { param: "&v" };
 /** MySQL describes a parameter written to a TIMESTAMP as a DATETIME, which sqlx's sessions read in UTC. */
-const instant: Pass = { param: { jiff: "v.to_zoned(jiff::tz::TimeZone::UTC).datetime()", chrono: "v.naive_utc()" } };
+const instant: Pass = { param: { jiff: "jiff::tz::Offset::UTC.to_datetime(v)", chrono: "v.naive_utc()" } };
 /** Each statement has an enum of its own. */
 const cast: Pass = { param: "Enum::cast(v)", member: "Enum::cast(v)", element: "Enum::cast(v)" };
 /** The statement reads the parameter as text, whatever the column it came from lists. */
