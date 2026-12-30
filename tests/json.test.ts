@@ -1018,7 +1018,7 @@ test("MySQL: a CASE, an IF or a coalesce of JSON the statement builds is one of 
     const declared = await declarations(root, { "shapes.sql": shapes, "costs.sql": costs, "counts.sql": counts, "strings.sql": strings, "tagged.sql": tagged, "charges.sql": "select doc from charges\n" });
     // A number a CHECK lists is the double nearest it, written as JavaScript writes it.
     assert.deepEqual(types(declared["charges.sql"]!).slice(-1), ["export type Row = { doc: { q: 1.602176634e-19 | 1.0000076293945312 } };"]);
-    assert.deepEqual(types(declared["shapes.sql"]!).slice(-1), ['export type Row = { doc: { id: number; ok: boolean } | { tag: string; code: string | null }; next: { v: number } | { missing: number } };']);
+    assert.deepEqual(types(declared["shapes.sql"]!).slice(-1), ['export type Row = { doc: { id: number; ok: boolean } | { tag: string; code: "paid" | "new" | null }; next: { v: number } | { missing: number } };']);
     assert.deepEqual(types(declared["costs.sql"]!).slice(-1), ["export type Row = { doc: { tag: string; cost: string } | { id: number; cost: string }; mixed: { cost: string } };"]);
     assert.deepEqual(types(declared["counts.sql"]!).slice(-1), ["export type Row = { doc: { n: bigint | null } | { tag: string } };"]);
     assert.deepEqual(types(declared["strings.sql"]!).slice(-1), ["export type Row = { doc: { child: string | null } };"]);

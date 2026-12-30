@@ -14,7 +14,7 @@
 //! blob, which it reads as JSONB) refuses the statement ([`refused`]).
 
 use crate::dialect::Dialect;
-use crate::types::{Field, GeometrySubtype, GeometryType, IntegerType, JsonType, Kind, Slot, StructType, Type, UuidType};
+use crate::types::{Field, GeometrySubtype, GeometryType, IntegerType, JsonType, Kind, Slot, StructType, Type, UnionType, UuidType};
 use serde_json::{json, Map, Value};
 
 /// Where a value stands and how the caller encodes what it decodes itself.
@@ -127,6 +127,13 @@ pub fn postgres_text_in_json(ty: &Type) -> bool {
         Kind::Opaque | Kind::Geometry(_) | Kind::Map(_) | Kind::ZonedDateTime(_) => POSTGRES_TEXT_IN_JSON.contains(&name),
         _ => false,
     }
+}
+
+/// The integers of a union that has a wider one.
+fn mysql_narrower(u: &UnionType) -> impl Iterator<Item = &Type> {
+    let bits = |m: &Type| if let Kind::Integer(i) = &m.kind { i.bits } else { None };
+    let widest = u.members.iter().filter_map(bits).max();
+    u.members.iter().filter(move |m| bits(m).is_some() && bits(m) < widest)
 }
 
 /// An integer's format: OpenAPI's `int32` or `int64` where its range fits one, an unsigned type
@@ -256,6 +263,13 @@ fn in_document(ty: &Type, dialect: Dialect) -> Inside {
             // `utf16le`, `utf32`) MySQL writes as its bytes, unconverted, which a client reads as
             // UTF-8: an `ENUM`'s or a `SET`'s too.
             _ if mysql_unconverted(ty) => Refused("MySQL writes text in a UTF-16 or UTF-32 character set into a JSON document as its bytes, which loses every character past ASCII: convert it first, as in CONVERT(name USING utf8mb4)".into()),
+            // An integer the server may answer as an INT or as a BIGINT is one number there, and any INT is a
+            // BIGINT too.
+            Kind::Union(u) if ty.label.is_none() && mysql_narrower(u).next().is_some() => {
+                let narrower: Vec<&Type> = mysql_narrower(u).collect();
+                let kept = u.members.iter().filter(|m| !narrower.contains(m)).cloned().collect();
+                Written(Type::union(kept).json_schema(SchemaOptions::in_json(dialect)))
+            }
             // A SET is its members joined by commas.
             Kind::Array(a) if a.distinct && ty.label.as_deref() == Some("set") => Written(json!({"type": "string"})),
             // Binary data, a BIT among it, is its protocol type and its base64, `base64:type15:AQI=`.

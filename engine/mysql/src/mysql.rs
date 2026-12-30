@@ -575,7 +575,21 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         true => Views::asked(host, read.as_ref())?,
         false => Some(Views::default()),
     };
-    let settled = settle(sql, lexed, &rewritten, parsed.as_ref(), &raw, views.as_ref());
+    // A view's column that is a table's own, as the copy that reads each view through a derived table
+    // says, is of the table's type, as one a derived table hands on is.
+    let typed_as = MysqlDescribe {
+        columns: raw
+            .columns
+            .iter()
+            .enumerate()
+            .map(|(position, c)| {
+                let own = |copy: &&crate::api::MysqlColumn| copy.r#type == c.r#type && table_column(copy, views.as_ref());
+                proven.columns.get(position).filter(|_| views.as_ref().is_some_and(|views| views.holds(c))).filter(own).unwrap_or(c).clone()
+            })
+            .collect(),
+        ..raw.clone()
+    };
+    let settled = settle(sql, lexed, &rewritten, parsed.as_ref(), &typed_as, views.as_ref());
     // An IF or a CASE that returns a BIT's bytes under another type ([`bit_results`]).
     let bits = match &parsed {
         Some(Statement::Query(q)) => bit_results(q, &raw, views.as_ref(), host)?,
@@ -613,10 +627,11 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         .iter()
         .enumerate()
         .map(|(position, c)| {
+            let typed_as = &typed_as.columns[position];
             let origin = origin_of(position, c);
             let declared = origin.and_then(|(table, column)| crate::mysql_params::declared(table, column));
             // A table's own column is of its type whatever is bound, narrowed by its definition.
-            let ty = settled.get(position).cloned().flatten().unwrap_or_else(|| defined_type(c, views.as_ref(), origin.and_then(|(_, column)| column.charset.as_deref())));
+            let ty = settled.get(position).cloned().flatten().unwrap_or_else(|| defined_type(typed_as, views.as_ref(), origin.and_then(|(_, column)| column.charset.as_deref())));
             // What the statement computes as 1 or 0 is a truth value, which MySQL delivers as an
             // integer; a table's TINYINT(1) or BIT(1) column keeps its type, since it holds
             // whatever was stored in it, and a client reads it as a truth value by its name. Any
@@ -624,10 +639,8 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
             let computed = truths.get(position).copied().unwrap_or(false);
             let ty = if computed && !ty.is_json() {
                 Type::boolean()
-            } else if flag_width(c) && !flag_column(c, views.as_ref()) {
-                crate::mysql_types::unflagged(ty)
             } else {
-                ty
+                unflagged(typed_as, ty, views.as_ref())
             };
             let (not_null, shape) = never_null[position];
             let ty = match shape.and_then(|i| proven.shaped[i].as_ref()) {
@@ -1165,6 +1178,21 @@ fn prove_here(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host
     if read.is_none() {
         pending = true;
     }
+    // The labels of each leaf that is an ENUM or a SET, as a result column's.
+    let mut labels: Vec<Vec<Option<Type>>> = Vec::with_capacity(texts.len());
+    for (sql, outcome) in texts.iter().zip(&outcomes) {
+        let probe = outcome.as_ref().zip(parse(dialect, sql).ok().and_then(|mut statements| statements.pop()));
+        labels.push(match probe {
+            Some((described, Statement::Query(probe))) => match crate::mysql_labels::columns(&probe, described, Some(views), host) {
+                Some(found) => found,
+                None => {
+                    pending = true;
+                    Vec::new()
+                }
+            },
+            _ => Vec::new(),
+        });
+    }
     if pending {
         return None;
     }
@@ -1190,7 +1218,7 @@ fn prove_here(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host
     let mut targets: Vec<Option<(Type, bool)>> = vec![None; widths.len()];
     for (target, shape) in &plan.columns {
         if let Some(slot) = targets.get_mut(*target) {
-            *slot = Some(resolve(shape, &outcomes, &plan, &values, &flows, &documents, views, false));
+            *slot = Some(resolve(shape, &Leaves { outcomes: &outcomes, plan: &plan, values: &values, flows: &flows, labels: &labels, documents: &documents, views }, false));
         }
     }
     // Each select item that reads a member of a JSON column: what the column's CHECK holds there.
@@ -3039,24 +3067,28 @@ fn settle(sql: &str, lexed: &Lexed, rewritten: &lex::Rewritten, parsed: Option<&
         _ => vec![all; width],
     };
     let rolled = rolls_up_within(&code);
-    let own = |c: &crate::api::MysqlColumn| c.org_table.as_ref().is_some_and(|table| !table.is_empty() && views.is_some_and(|views| !views.holds(c)));
-    raw.columns
-        .iter()
-        .zip(&reached)
-        .map(|(c, reached)| {
-            // A table's own column is of its type whatever is bound and whatever the plan, but
-            // for the other integer width beside a nested rollup.
-            let ty = column_type(c);
-            if own(c) {
-                return other_width(c).filter(|other| rolled && *other != ty).map(|other| Type::union(vec![ty, other]));
-            }
-            match (widened(&ty, *reached), other_width(c)) {
-                (Some(either), Some(other)) if !either.members().contains(&other) && !either.is_unknown() => Some(Type::union(vec![either, other])),
-                (None, Some(other)) if ty != other => Some(Type::union(vec![ty, other])),
-                (widened, _) => widened,
-            }
-        })
-        .collect()
+    raw.columns.iter().zip(&reached).map(|(c, reached)| settled(c, *reached, rolled, views)).collect()
+}
+
+/// [`settle`] of one value, a result column or a leaf of a document, that `reached` may reach.
+fn settled(c: &crate::api::MysqlColumn, reached: u8, rolled: bool, views: Option<&Views>) -> Option<Type> {
+    // A table's own column is of its type whatever is bound and whatever the plan, but
+    // for the other integer width beside a nested rollup.
+    let ty = column_type(c);
+    if c.org_table.as_ref().is_some_and(|table| !table.is_empty() && views.is_some_and(|views| !views.holds(c))) {
+        return other_width(c).filter(|other| rolled && *other != ty).map(|other| Type::union(vec![ty, other]));
+    }
+    match (widened(&ty, reached), other_width(c)) {
+        (Some(either), Some(other)) if !either.members().contains(&other) && !either.is_unknown() => Some(Type::union(vec![either, other])),
+        (None, Some(other)) if ty != other => Some(Type::union(vec![ty, other])),
+        (widened, _) => widened,
+    }
+}
+
+/// `ty`, a value's by [`settled`] or its definition, with what its width says where it is a table's own
+/// column alone: any other value one digit or one bit wide is a TINYINT, or bits of no known number.
+fn unflagged(c: &crate::api::MysqlColumn, ty: Type, views: Option<&Views>) -> Type {
+    if flag_width(c) && !flag_column(c, views) { crate::mysql_types::unflagged(ty) } else { ty }
 }
 
 /// Whether a GROUP BY inside parentheses rolls up: a subquery's, a derived table's or a WITH
@@ -3583,16 +3615,33 @@ fn param_type(code: u32, charset: u32) -> Type {
     }
 }
 
-/// One shape plus its probes' prepares as the column's type and whether it is never NULL. A leaf
+/// What the prepares of a plan's probes, and the engine's reading of them, say of each leaf, by its probe
+/// and its place there.
+struct Leaves<'a> {
+    outcomes: &'a [Option<MysqlDescribe>],
+    plan: &'a crate::mysql_shape::Plan,
+    /// What each holds, where every value is known.
+    values: &'a [Vec<crate::mysql_literals::Values>],
+    /// What may reach each ([`probe_flow`]).
+    flows: &'a [Vec<u8>],
+    /// The type of each that is an ENUM or a SET, with its labels ([`crate::mysql_labels`]).
+    labels: &'a [Vec<Option<Type>>],
+    /// The JSON Schema a CHECK holds each to.
+    documents: &'a [Vec<Option<Value>>],
+    views: &'a Views,
+}
+
+/// One shape plus its probes' prepares as the column's type and whether it is never NULL. A leaf is
+/// typed as a result column of its value is ([`settled`], [`unflagged`]), and one
 /// stored under its definition ([`stored_column`]) takes its narrowing, its `TEXT`'s capacity
 /// counted in code points, since the probe's origin may be a derived column's own name; text
 /// MySQL writes into a document as its bytes is marked so ([`crate::mysql_types::in_encoding`]).
-/// `values` are what each leaf holds, by its probe and its place there. `inside` says the shape stands inside a document, where a JSON value that is JSON's null is a null.
-#[allow(clippy::too_many_arguments)]
-fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysql_shape::Plan, values: &[Vec<crate::mysql_literals::Values>], flows: &[Vec<u8>], documents: &[Vec<Option<Value>>], views: &Views, inside: bool) -> (Type, bool) {
+/// `inside` says the shape stands inside a document, where a JSON value that is JSON's null is a null.
+fn resolve(shape: &Shape, leaves: &Leaves, inside: bool) -> (Type, bool) {
+    let &Leaves { outcomes, plan, values, flows, labels, documents, views } = leaves;
     // A value inside the document, in its slot: nullable where it may be NULL.
     let child = |s: &Shape| {
-        let (ty, non_null) = resolve(s, outcomes, plan, values, flows, documents, views, true);
+        let (ty, non_null) = resolve(s, leaves, true);
         Slot::new(ty, !non_null)
     };
     // The server's flag, or what the statement's groups say of an aggregate, or the flag of the
@@ -3625,7 +3674,8 @@ fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysq
             Some(c) if computed_bit(c, Some(views)) && !plan.extremes.contains(&(*probe, *index)) => (Type::unknown(), flagged(c)),
             // A truth value is an integer to the server, so no other type is in doubt.
             Some(c) => {
-                let ty = defined_type(c, Some(views), None);
+                let at = |of: &[Vec<Option<Type>>]| of.get(*probe).and_then(|l| l.get(*index)).cloned().flatten();
+                let ty = at(labels).unwrap_or_else(|| unflagged(c, defined_type(c, Some(views), None), Some(views)));
                 // Text MySQL writes as its bytes, which core's table of JSON writers refuses: the
                 // engine's session sets no `character_set_results`, so the prepare names each
                 // value's own character set, an expression's and a view's column's alike.
@@ -3637,7 +3687,7 @@ fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysq
                 // a TINYINT and a document holds whole (2026): inside one it is the SMALLINT MySQL 9.2
                 // merges them into.
                 let ty = if inside && c.r#type == 1 && !table_column(c, Some(views)) { crate::mysql_types::of(2, c.flags, c.charset, c.length) } else { ty };
-                let ty = flows.get(*probe).and_then(|f| f.get(*index)).and_then(|reached| widened(&ty, *reached)).unwrap_or(ty);
+                let ty = flows.get(*probe).and_then(|f| f.get(*index)).and_then(|reached| settled(c, *reached, false, Some(views))).unwrap_or(ty);
                 // A JSON column a CHECK holds to a JSON Schema: the values it admits.
                 let ty = match documents.get(*probe).and_then(|d| d.get(*index)).cloned().flatten() {
                     Some(schema) if ty.is_json() && ty.schema().is_none() => Type { kind: Type::json_schema_of(schema).kind, ..ty },
@@ -3670,7 +3720,7 @@ fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysq
         Shape::Guarded { shape, probe, index, parsed } => {
             let column = outcomes.get(*probe).and_then(|o| o.as_ref()).and_then(|o| o.columns.get(*index));
             let placed = flows.get(*probe).and_then(|f| f.get(*index)).is_none_or(|reached| reached & (ANY | PLACEHOLDERS) != 0);
-            let (ty, non_null) = resolve(shape, outcomes, plan, values, flows, documents, views, inside);
+            let (ty, non_null) = resolve(shape, leaves, inside);
             match column {
                 Some(_) if placed => (Type::unknown(), false),
                 Some(c) if c.r#type == 245 => (ty, non_null),
@@ -3683,14 +3733,14 @@ fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysq
             }
         }
         // A value the query may hand back NULL whatever its probe says ([`crate::mysql_shape`]).
-        Shape::Nullable(inner) => (resolve(inner, outcomes, plan, values, flows, documents, views, inside).0, false),
+        Shape::Nullable(inner) => (resolve(inner, leaves, inside).0, false),
         // One of several values the statement builds: a `CASE`'s is NULL where the branch it takes
         // is, and a `coalesce`'s only where every value it may take is.
         Shape::Choice { arms, first } => {
             let mut members = Vec::with_capacity(arms.len());
             let mut non_null = !*first;
             for arm in arms {
-                let (ty, arm_non_null) = resolve(arm, outcomes, plan, values, flows, documents, views, inside);
+                let (ty, arm_non_null) = resolve(arm, leaves, inside);
                 members.push(ty);
                 if *first {
                     non_null |= arm_non_null;
@@ -5880,11 +5930,11 @@ pub(crate) mod tests {
         };
         let truth = || column(8, 1, "", "");
         // Comparisons, tests and logical operators, and what passes one through.
-        let sql = "select a = b as c, a is null as c, exists (select 1) as c, a in (1, 2) as c, not a as c, a and b as c, a <=> b as c, a between 1 and 2 as c, 'x' like 'y' as c, true as c, (a = b) as c, if(a, a = b, null) as c, coalesce(a = b, false) as c, case when a then a < b end as c, nullif(a = b, 1) as c, (select a = b from users limit 1) as c from users";
+        let sql = "select a = b as c, a is null as c, exists (select 1) as c, a in (1, 2) as c, not a as c, a and b as c, a <=> b as c, a between 1 and 2 as c, 'x' like 'y' as c, true as c, (a = b) as c, if(a, a = b, null) as c, coalesce(a = b, false) as c, case when a then a < b end as c, nullif(a = b, 1) as c, (select a = b from users limit 1) as c, json_contains(tags, '1') as c, a > all (select 1) as c from users";
         // `true` is a truth value too, and a constant, the one value it holds.
-        let mut truths = ["boolean"; 16];
+        let mut truths = ["boolean"; 18];
         truths[9] = "boolean(true)";
-        assert_eq!(types(sql, (0..16).map(|_| truth()).collect()), truths.join(" "));
+        assert_eq!(types(sql, (0..18).map(|_| truth()).collect()), truths.join(" "));
         // A literal number is no truth value, whatever its width, nor is what computes with one.
         let sql = "select 1 as c, 5 as c, case when a then 1 else 0 end as c, if(a, 1, a = b) as c, (a = b) + 0 as c, max(a = b) as c from users";
         assert_eq!(types(sql, vec![column(8, 2, "", ""), column(8, 2, "", ""), column(8, 2, "", ""), column(8, 2, "", ""), column(8, 3, "", ""), column(8, 1, "", "")]), ["bigint | int"; 6].join(" "));

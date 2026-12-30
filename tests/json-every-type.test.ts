@@ -225,11 +225,12 @@ const placesOf = (names: readonly string[], { object, array, aggregate }: Builde
   };
 };
 
+/** A `TIME` past 32 hours is left out: MySQL before 9.5 writes its hours modulo 32 inside JSON. */
 const MYSQL: Cases = {
   "`TINYINT`, `SMALLINT`, `MEDIUMINT`, `INT`, `YEAR`": { tiny: ["tinyint", "1", "-128"], small: ["smallint", "1", "-32768"], medium: ["mediumint", "1", "0"], num: ["int", "42", "0"], yr: ["year", "2026", "1901"] },
   "`BIGINT`, `BIGINT UNSIGNED`, `COUNT(*)`": { big: ["bigint", "9007199254740993", "-1"], ubig: ["bigint unsigned", "18446744073709551615", "0"] },
   "`BOOLEAN` (a `TINYINT(1)`), `BIT(1)`": { flag: ["boolean", "true", "false"], bit1: ["bit(1)", "b'1'", "b'0'"] },
-  "A comparison, `IS NULL`, `IN`, `BETWEEN`, `LIKE`, `EXISTS`, `NOT`, `AND`, `OR`": { compared: ["boolean as (num > 1)"], nulled: ["boolean as (num is null)"] },
+  "A comparison, `IS NULL`, `IN`, `BETWEEN`, `LIKE`, `EXISTS`, `NOT`, `AND`, `OR`, and a test such as `json_contains(…)`": { compared: ["boolean as (num > 1)"], nulled: ["boolean as (num is null)"] },
   "`DECIMAL`, `SUM(…)`, `AVG(…)`, `/`": { price: ["decimal(20,2)", "12.50", "123456789012345678.90"] },
   "`FLOAT`, `DOUBLE`": { single: ["float", "1.5", "0"], dbl: ["double", "0.1", "-1e300"] },
   "`CHAR`, `VARCHAR`, `TEXT`": { ch: ["char(5)", "'ab'", "'NaN'"], vc: ["varchar(20)", "'a\"b'", "''"], txt: ["text", "'é'", "'Infinity'"] },
@@ -237,7 +238,7 @@ const MYSQL: Cases = {
   "`SET`": { tags: ["set('x','y','z')", "'z,x'", "''"] },
   "`DATE`": { day: ["date", "'2026-10-20'", "'1000-01-01'"] },
   "`DATETIME`, `TIMESTAMP`": { at0: ["datetime", "'2026-10-20 10:00:00'", "'9999-12-31 23:59:59'"], at3: ["datetime(3)", "'2026-10-20 10:00:00.120'", "'2026-10-20 10:00:00'"], at6: ["datetime(6)", "'2026-10-20 10:00:00.123456'", "'2026-10-20 10:00:00'"], stamped: ["timestamp(3) null", "'2026-10-20 10:00:00.120'", "'2026-10-20 10:00:00'"] },
-  "`TIME`": { took: ["time", "'10:00:00'", "'-838:59:59'"], took2: ["time(2)", "'10:00:00.25'", "'00:00:00'"] },
+  "`TIME`": { took: ["time", "'10:00:00'", "'-30:59:59'"], took2: ["time(2)", "'10:00:00.25'", "'00:00:00'"] },
   "`JSON`": { doc_any: ["json", "'{\"a\": 1}'", "'[]'"] },
   "`JSON` a JSON Schema `CHECK` holds": {},
   "`json_object(…)`, `json_array(…)`, `json_arrayagg(…)`, `json_objectagg(…)`": {},
@@ -247,7 +248,7 @@ const MYSQL: Cases = {
 };
 
 /** Values a statement computes, each by the row of the docs page it stands for. */
-const MYSQL_COMPUTED: Readonly<Record<string, string>> = { more: "num > 1", missing: "num is null", among: "num in (1, 42)", between_: "num between 1 and 50", liked: "vc like 'a%'", there: "exists (select 1 from every y where y.n = every.n)", never: "not (num = 1)", both_: "num > 1 and big > 1", yes: "true", either_: "if(num > 1, num = 42, false)", ratio: "price / 3", doubled: "num * 2", year_: "year(day)", least_: "least(num, 5)", later: "greatest(at3, at0)", shown_: "coalesce(vc, 'none')", now_: "timestamp('2026-10-20 10:00:00.5')" };
+const MYSQL_COMPUTED: Readonly<Record<string, string>> = { more: "num > 1", missing: "num is null", among: "num in (1, 42)", between_: "num between 1 and 50", liked: "vc like 'a%'", there: "exists (select 1 from every y where y.n = every.n)", never: "not (num = 1)", both_: "num > 1 and big > 1", yes: "true", either_: "if(num > 1, num = 42, false)", holds: "json_contains(doc_any, '1')", valid: "is_uuid(vc)", most: "max(num) over ()", kept: "coalesce(num, 0)",  ratio: "price / 3", doubled: "num * 2", year_: "year(day)", least_: "least(num, 5)", later: "greatest(at3, at0)", shown_: "coalesce(vc, 'none')", now_: "timestamp('2026-10-20 10:00:00.5')" };
 
 test("MySQL: every type on its docs page is inside JSON what it is as a column, its value and its inferred type, on mysql2 and mariadb", { skip: mysqlLive, timeout: 120_000 }, async () => {
   covers("mysql", MYSQL);
@@ -356,9 +357,9 @@ test("SQL Server: every type on its docs page is inside JSON what it is as a col
     insert into every (n) values (3)
     go
     create view seen as select * from every`);
-  const rows = (options: string, from = "every", of = `x.${names.join(", x.")}`) => `(select ${of} from ${from} x where x.n = e.n for json path, include_null_values${options})`;
+  const rows = (from: string) => `(select x.${names.join(", x.")} from ${from} x where x.n = e.n for json path, include_null_values)`;
   const statements: Record<string, Statement> = {
-    built: { sql: `select ${list}, ${rows(", without_array_wrapper")} as doc, ${rows("")} as docs, ${rows("", "seen")} as viewed from every e order by n\n`, places: { object: field("doc"), array: item("docs"), view: item("viewed") } },
+    built: { sql: `select ${list}, (select e.${names.join(", e.")} for json path, include_null_values, without_array_wrapper) as doc, ${rows("every")} as docs, ${rows("seen")} as viewed from every e order by n\n`, places: { object: field("doc"), array: item("docs"), view: item("viewed") } },
   };
   try {
     for (const coded of [false, true]) await compare(project(own.url, "mssql", coded), names, statements, {}, [own.pool]);

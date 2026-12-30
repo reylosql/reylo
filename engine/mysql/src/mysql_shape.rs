@@ -11,8 +11,8 @@
 //! The server types a truth value (`a = b`, `x is null`) as an integer and writes it into a JSON
 //! document as `true` or `false`, but only where the document's function reads the comparison
 //! itself. Where it reads a copy (a column of the temporary table an aggregate, a window function
-//! or SQL_BUFFER_RESULT is computed through, or a subquery's result) it writes 1 or 0; measured on
-//! 8.4, `json_object('t', id = 1, 'm', max(n))` holds `"t": 1`. So a value is typed `bool` only
+//! or SQL_BUFFER_RESULT is computed through, or a subquery's result) it writes 1 or 0, and so does what
+//! passes one through (`coalesce(a = b, false)`); measured on 8.4, `json_object('t', id = 1, 'm', max(n))` holds `"t": 1`. So a value is typed `bool` only
 //! where the comparison is certain to be read itself ([`Reads`]), and as either where it is not.
 //!
 //! The same probes repair one pessimism of the server's own flags (measured on 8.4): a correlated
@@ -45,7 +45,7 @@ pub struct Plan {
     /// an integer, but writes it into a JSON document as `true` or `false`.
     pub booleans: Vec<(usize, usize)>,
     /// The leaves the document may hold as `true` or `false` or as the server's integer: a truth
-    /// value the document's function may read a copy of, and an expression not known to be a number.
+    /// value the document's function may read a copy of.
     pub either: Vec<(usize, usize)>,
     /// The leaves that are the largest or the smallest of a column ([`crate::mysql::extreme`]).
     pub extremes: Vec<(usize, usize)>,
@@ -681,9 +681,10 @@ enum Written {
     /// `true` or `false`, where the function that writes it reads the expression itself.
     Truth,
     Number,
-    /// Not known: a function the engine does not list may be one MySQL holds for a truth value
-    /// (`isnull(x)`, `strcmp(a, b)`, `json_contains(…)`, `x > all (…)`).
+    /// `true` or 1, as the plan reads it: a scalar subquery's truth value.
     Either,
+    /// `true` for -1 and 1 alike: STRCMP, which MySQL holds for a truth value too.
+    Lost,
 }
 
 struct Draft {
@@ -1427,8 +1428,9 @@ impl Builder<'_> {
             };
         match written(e) {
             Written::Truth if itself => self.booleans.push((probe, index)),
+            Written::Truth | Written::Either => self.either.push((probe, index)),
             Written::Number => {}
-            _ => self.either.push((probe, index)),
+            Written::Lost => return Shape::Unknown,
         }
         if crate::mysql::extreme(e) {
             self.extremes.push((probe, index));
@@ -1840,44 +1842,46 @@ fn string_const(e: &Expr) -> Option<String> {
     }
 }
 
-/// What an expression the server types as an integer is in a JSON document (measured on 8.4).
-/// A parenthesis is not there for the server.
+/// What an expression the server types as an integer is in a JSON document (measured on 8.0, 8.4 and
+/// 9.7): a number, but for a test itself ([`tests`]). A parenthesis is not there for the server.
 fn written(e: &Expr) -> Written {
-    use ast::{BinaryOperator as B, UnaryOperator as U};
-    // What the server computes as a number whatever its arguments are: `coalesce(a = b, false)`
-    // and `max(a = b)` are 1 or 0.
-    const NUMBERS: &[&str] = &[
-        "count", "sum", "min", "max", "bit_and", "bit_or", "bit_xor", "coalesce", "ifnull", "if", "nullif", "abs", "length", "char_length", "character_length", "floor",
-        "ceil", "ceiling", "round", "mod", "json_length", "json_depth", "year", "month", "day", "dayofmonth", "hour", "minute", "second", "datediff", "timestampdiff",
-        "unix_timestamp", "last_insert_id", "row_number", "rank", "dense_rank",
-    ];
     match e {
         Expr::Nested(inner) => written(inner),
-        Expr::Value(v) => match v.value {
-            Value::Boolean(_) => Written::Truth,
-            Value::Number(..) => Written::Number,
-            _ => Written::Either,
-        },
-        Expr::BinaryOp { op, .. } => match op {
-            B::Eq | B::NotEq | B::Lt | B::LtEq | B::Gt | B::GtEq | B::Spaceship | B::And | B::Or | B::Xor => Written::Truth,
-            B::Plus | B::Minus | B::Multiply | B::Divide | B::Modulo | B::MyIntegerDivide => Written::Number,
-            _ => Written::Either,
-        },
-        Expr::UnaryOp { op: U::Not, .. } => Written::Truth,
-        Expr::UnaryOp { op: U::Minus, .. } => Written::Number,
-        Expr::IsNull(_) | Expr::IsNotNull(_) | Expr::IsTrue(_) | Expr::IsNotTrue(_) | Expr::IsFalse(_) | Expr::IsNotFalse(_) | Expr::IsUnknown(_) | Expr::IsNotUnknown(_) => Written::Truth,
-        Expr::InList { .. } | Expr::InSubquery { .. } | Expr::Between { .. } | Expr::Like { .. } | Expr::RLike { .. } | Expr::Exists { .. } => Written::Truth,
-        // A column is a number, whatever the expression a view or a derived table gives it.
-        Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Case { .. } | Expr::Cast { .. } => Written::Number,
-        Expr::Function(f) if NUMBERS.contains(&name(f).as_str()) => Written::Number,
-        _ => Written::Either,
+        Expr::Subquery(_) if bit(e) == Bit::Truth => Written::Either,
+        Expr::Function(f) if name(f) == "strcmp" => Written::Lost,
+        _ if tests(e) => Written::Truth,
+        _ => Written::Number,
+    }
+}
+
+/// The functions MySQL holds for a truth value, each 1 or 0 (or NULL), as its `Item_bool_func`s and what else
+/// answers `is_bool_func()` say (8.4.11's source).
+const TESTS: &[&str] = &[
+    "isnull", "regexp_like", "json_contains", "json_contains_path", "json_overlaps", "json_schema_valid", "json_valid", "is_uuid", "is_ipv4", "is_ipv4_compat", "is_ipv4_mapped", "is_ipv6", "gtid_subset", "st_isclosed",
+    "st_isempty", "st_issimple", "st_isvalid", "st_contains", "st_crosses", "st_disjoint", "st_equals", "st_intersects", "st_overlaps", "st_touches", "st_within", "mbrcontains", "mbrcoveredby", "mbrcovers",
+    "mbrdisjoint", "mbrequals", "mbrintersects", "mbroverlaps", "mbrtouches", "mbrwithin",
+];
+
+/// Whether an expression is a test itself, which MySQL computes as 1 or 0 (or NULL) and writes into JSON as
+/// `true` or `false`: `coalesce(a = b, false)` and `max(a = b)` are numbers there. A function is the built-in
+/// only under its plain name ([`name`]).
+fn tests(e: &Expr) -> bool {
+    use ast::{BinaryOperator as B, UnaryOperator as U};
+    match e {
+        Expr::Value(v) => matches!(v.value, Value::Boolean(_)),
+        Expr::BinaryOp { op, .. } => matches!(op, B::Eq | B::NotEq | B::Lt | B::LtEq | B::Gt | B::GtEq | B::Spaceship | B::And | B::Or | B::Xor),
+        Expr::UnaryOp { op, .. } => matches!(op, U::Not),
+        Expr::IsNull(_) | Expr::IsNotNull(_) | Expr::IsTrue(_) | Expr::IsNotTrue(_) | Expr::IsFalse(_) | Expr::IsNotFalse(_) | Expr::IsUnknown(_) | Expr::IsNotUnknown(_) => true,
+        Expr::InList { .. } | Expr::InSubquery { .. } | Expr::Between { .. } | Expr::Like { .. } | Expr::RLike { .. } | Expr::Exists { .. } | Expr::AnyOp { .. } | Expr::AllOp { .. } | Expr::MemberOf(_) => true,
+        Expr::Function(f) => f.over.is_none() && TESTS.contains(&name(f).as_str()),
+        _ => false,
     }
 }
 
 /// Per result column of a statement the engine reads as the server does, whether it is a truth
 /// value, which MySQL computes as the integer 1 or 0 (or NULL) and nothing else: a comparison,
 /// `IS`, `IN`, `BETWEEN`, `LIKE`, `REGEXP`, `EXISTS`, `NOT`, `AND`, `OR`, `XOR`, `TRUE` or `FALSE`,
-/// and a `CASE`, `IF`, `COALESCE`, `IFNULL`, `NULLIF` or scalar subquery whose every value is one
+/// a function that tests (`json_contains`, `is_uuid`), and a `CASE`, `IF`, `COALESCE`, `IFNULL`, `NULLIF` or scalar subquery whose every value is one
 /// (a NULL among them). Every arm of a set operation must agree. `width` is the result's columns:
 /// the items before a wildcard count from the start and those after the last one from the end,
 /// and what a wildcard expands to is no truth value. Empty where a form the walk does not read
@@ -1943,21 +1947,13 @@ fn both(bits: &[Bit]) -> Bit {
     }
 }
 
-/// Whether the server computes an expression as a truth value. A parenthesis is not there for the
-/// server; a function is the built-in only under its plain name ([`name`]).
+/// Whether the server computes an expression as a truth value: a test ([`tests`]), and what passes one
+/// through. A parenthesis is not there for the server.
 fn bit(e: &Expr) -> Bit {
-    use ast::{BinaryOperator as B, UnaryOperator as U};
     match e {
+        _ if tests(e) => Bit::Truth,
         Expr::Nested(inner) => bit(inner),
-        Expr::Value(v) => match v.value {
-            Value::Boolean(_) => Bit::Truth,
-            Value::Null => Bit::Null,
-            _ => Bit::Other,
-        },
-        Expr::BinaryOp { op: B::Eq | B::NotEq | B::Lt | B::LtEq | B::Gt | B::GtEq | B::Spaceship | B::And | B::Or | B::Xor, .. } => Bit::Truth,
-        Expr::UnaryOp { op: U::Not, .. } => Bit::Truth,
-        Expr::IsNull(_) | Expr::IsNotNull(_) | Expr::IsTrue(_) | Expr::IsNotTrue(_) | Expr::IsFalse(_) | Expr::IsNotFalse(_) | Expr::IsUnknown(_) | Expr::IsNotUnknown(_) => Bit::Truth,
-        Expr::InList { .. } | Expr::InSubquery { .. } | Expr::Between { .. } | Expr::Like { .. } | Expr::RLike { .. } | Expr::Exists { .. } => Bit::Truth,
+        Expr::Value(v) if matches!(v.value, Value::Null) => Bit::Null,
         // A scalar subquery is its one item's value, or NULL where it finds no row.
         Expr::Subquery(q) => match body_truths(q.body.as_ref()).as_deref() {
             Some([Some(b)]) => both(&[*b, Bit::Null]),
@@ -2296,8 +2292,7 @@ mod tests {
             let plan = plan(&query(sql), &Columns::new());
             (plan.booleans, plan.either)
         };
-        // Beside an aggregate each argument without one is copied, a literal aside; an expression
-        // the engine does not know for a number may be a truth value anywhere.
+        // Beside an aggregate each argument without one is copied, a literal aside.
         assert_eq!(marks("select json_object('t', u.id = 1, 'm', max(u.n), 'c', max(u.id) = 1, 'l', true, 'x', isnull(u.n), 'n', u.n) as o from users u group by u.id"), (vec![(0, 2), (0, 3)], vec![(0, 0), (0, 4)]));
         assert_eq!(marks("select json_object('t', u.id = 1, 'w', row_number() over ()) as o from users u"), (vec![], vec![(0, 0)]));
         // An aggregate's own argument is a copy in some plans; a document inside it reads its own.
@@ -2317,6 +2312,9 @@ mod tests {
         assert_eq!(marks("select (select json_object('b', p.id > 1) from posts p limit 1) as o from users u group by u.id with rollup"), (vec![(0, 0)], vec![]));
         // A subquery's result is a copy, a literal too.
         assert_eq!(marks("select json_object('t', (select p.id = 1 from posts p limit 1), 'l', (select true)) as o from users u"), (vec![], vec![(0, 0), (1, 0)]));
+        // A function that tests is a truth value, and any other a number, but for STRCMP's, whose sign is lost.
+        assert_eq!(marks("select json_object('t', isnull(u.n), 'j', json_contains(u.tags, '1'), 'a', u.n > all (select 1), 'n', u.n & 1, 'f', field(u.n, 1), 's', mine(u.n)) as o from users u"), (vec![(0, 0), (0, 1), (0, 2)], vec![]));
+        assert!(matches!(plan(&query("select json_object('s', strcmp(u.name, 'a')) as o from users u"), &Columns::new()).columns.pop(), Some((_, Shape::Object { fields, .. })) if fields[0].1 == Shape::Unknown));
         // A subquery's own aggregates split nothing outside it; one that may be the outer query's does.
         let nested = |inner: &str| format!("select json_object('t', u.id = 1, 'ps', (select coalesce(json_arrayagg(json_object('t', p.id = 1, 'cs', (select json_arrayagg({inner}) from comments c where c.post_id = p.id))), json_array()) from posts p where p.user_id = u.id)) as o from users u");
         assert_eq!(marks(&nested("c.id")), (vec![(0, 0), (1, 0)], vec![]));

@@ -9161,6 +9161,7 @@ mod tests {
                     match (held.as_slice(), t.label.as_deref()) {
                         ([one], _) => told(one),
                         (_, Some(name)) if is_boolean_declared(name) => "boolean".into(),
+                        (_, Some(name)) if sqlite_int8_declared(name) => "bigint".into(),
                         (_, name) => name.unwrap_or("number").to_ascii_lowercase(),
                     }
                 }
@@ -9446,11 +9447,11 @@ mod tests {
         // Each value as SQLite writes it there: an INTEGER as a number (which the run time refuses past
         // 2^53 - 1, where JSON.parse rounds it), a BIGINT column's as the BigInt it is outside a
         // document, a REAL, a TEXT, a NUMERIC as either, NULL as null,
-        // a truth value as 1 or 0 and a BOOLEAN column as what it holds. A column of no type may
-        // hold anything.
+        // a truth value, 1 or 0, as the boolean it is outside one, and a BOOLEAN column as what it holds,
+        // which a client reads as one. A column of no type may hold anything.
         assert_eq!(
             json_typed("select json_object('i', 1, 'id', id, 'big', github_id, 'r', score, 't', name, 'e', email, 'n', n, 'nul', null, 'cmp', id > 1, 'tru', true, 'flag', active, 'any', extra) as o from users"),
-            "o: { i: number; id: number; big: bigint | null; r: number | null; t: string; e: string | null; n: number | string | null; nul: null; cmp: number; tru: number; flag: number | string; any: unknown }"
+            "o: { i: number; id: number; big: bigint | null; r: number | null; t: string; e: string | null; n: number | string | null; nul: null; cmp: boolean; tru: boolean; flag: number | string; any: unknown }"
         );
         // A BLOB stays one inside a document, whether a column's, a literal's or a function's, which
         // core's table of JSON writers refuses: SQLite reads it as JSONB. Its hex() is text.

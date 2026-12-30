@@ -73,7 +73,7 @@ In TypeScript, `.run()` returns the same value for a type on every driver. The e
 | `TINYINT`, `SMALLINT`, `MEDIUMINT`, `INT`, `YEAR` | `number` | `2026` |
 | `BIGINT`, `BIGINT UNSIGNED`, `COUNT(*)` | `bigint` | `9007199254740993n` |
 | `BOOLEAN` (a `TINYINT(1)`), `BIT(1)` | `boolean` | `true` |
-| A comparison, `IS NULL`, `IN`, `BETWEEN`, `LIKE`, `EXISTS`, `NOT`, `AND`, `OR` | `boolean` | `false` |
+| A comparison, `IS NULL`, `IN`, `BETWEEN`, `LIKE`, `EXISTS`, `NOT`, `AND`, `OR`, and a test such as `json_contains(…)` | `boolean` | `false` |
 | `DECIMAL`, `SUM(…)`, `AVG(…)`, `/` | `string` | `"12.50"` |
 | `FLOAT`, `DOUBLE` | `number`, but not `NaN` or an infinity | `1.1` |
 | `CHAR`, `VARCHAR`, `TEXT` | `string` | `"Ada"` |
@@ -307,7 +307,7 @@ The `||` operator joins strings instead where your `sql_mode` has `PIPES_AS_CONC
 
 **Where MySQL hides the column**
 
-A boolean column stays `boolean` through a subquery in `from` or a `with` query. It becomes a number where MySQL hides the column, such as through a view or in `max(active)`.
+A boolean column stays `boolean` through a view, a subquery in `from`, or a `with` query. It becomes a number where MySQL hides the column, such as in `max(active)`.
 
 <Pairs>
 
