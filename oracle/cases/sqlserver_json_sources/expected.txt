@@ -8,6 +8,7 @@ grouped.sql: one () -> { by_region: json ({ region: nvarchar(≤20 units, UTF-16
 grouped_around.sql: many () -> { id: int, by_customer: json ({ customer_id: int, n: int, total: decimal(38,2), most?: decimal(20,2), region?: nvarchar(≤20 units, UTF-16, ill-formed), event: int })[]? }
 grouped_object.sql: many () -> { doc: json { region: nvarchar(≤20 units, UTF-16, ill-formed), total: decimal(38,2), last: int } }
 grouped_unqualified.sql: many () -> { id: int, by_customer: json ({ customer_id: int, n: int, total?: decimal(38,2) })[]? }
+having_outer.sql: many () -> { id: int, doc: json { total?: decimal(38,2) }? }
 hex_literals.sql: many () -> { doc: json { id: int, total: decimal(20,2), code: varbinary(≤8), mark: varbinary(≤2), longer?: varbinary(≤9) }? }
 in_constructors.sql: many () -> { doc: json { derived: json?, stored: nvarchar(≤200 units, UTF-16, ill-formed)?, one: json?, name: nvarchar(≤200 units, UTF-16, ill-formed)? } }
 isnull_of_value.sql: many () -> { id: int, j: json ({ id: int, next_total: decimal(20,2), code: varbinary(≤8), doc?: json? })[]? }

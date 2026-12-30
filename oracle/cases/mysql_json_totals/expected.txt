@@ -1,0 +1,4 @@
+a_row.sql: many () -> { id: int, doc: json { status: varchar(≤20), comment: int }? }
+enum.sql: many () -> { id: int, doc: json { status: enum('active' | 'gone'), n: bigint } }
+listed.sql: many () -> { id: int, doc: json { status: varchar(≤20), n: bigint } }
+unqualified.sql: many () -> { id: int, doc: json { at: datetime?, status: varchar(≤20)?, n: bigint } }
