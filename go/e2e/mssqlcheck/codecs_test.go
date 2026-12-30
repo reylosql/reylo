@@ -78,8 +78,8 @@ func TestKeptTimes(t *testing.T) {
 		if err != nil || len(rows) != 2 {
 			t.Fatalf("%s: %+v %v", given, rows, err)
 		}
-		if r := rows[1]; !r.At.Equal(want) || !r.Minute.Equal(given.Truncate(time.Minute)) || r.Clock != given.Format("15:04:05.000") || !rows[0].At.Equal(stored) {
-			t.Errorf("%s: read %v, %v and %s", given, r.At, r.Minute, r.Clock)
+		if r := rows[1]; !r.At.Equal(want) || !r.Minute.Equal(given.Truncate(time.Minute)) || r.Clock == nil || *r.Clock != given.Format("15:04:05.000") || !rows[0].At.Equal(stored) {
+			t.Errorf("%s: read %v, %v and %v", given, r.At, r.Minute, *r.Clock)
 		}
 	}
 	for since, want := range map[time.Time]int{stored.Add(24*time.Hour - 2*time.Millisecond): 1, stored.Add(24 * time.Hour): 0} {

@@ -6,7 +6,7 @@ import (
 	"context"
 )
 
-const putUserSQL = "insert into users (`name`, `email`, `role`) SELECT `user`.`name`, `user`.`email`, `user`.`role` FROM (SELECT `reylo.j`.`name` COLLATE utf8mb4_0900_ai_ci AS `name`, `reylo.j`.`email` COLLATE utf8mb4_0900_ai_ci AS `email`, `reylo.j`.`role` AS `role` FROM JSON_TABLE(?, '$' COLUMNS (`name` varchar(100) CHARACTER SET utf8mb4 PATH '$.\"name\"' ERROR ON ERROR, `email` varchar(255) CHARACTER SET utf8mb4 PATH '$.\"email\"' ERROR ON ERROR, `role` enum('admin','member') CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci PATH '$.\"role\"' ERROR ON ERROR)) AS `reylo.j`) AS `user`\non duplicate key update name = values(name)"
+const putUserSQL = "insert into users (`name`, `email`, `role`) SELECT `user`.`name`, `user`.`email`, `user`.`role` FROM (SELECT `reylo.j`.`name` COLLATE utf8mb4_0900_ai_ci AS `name`, `reylo.j`.`email` COLLATE utf8mb4_0900_ai_ci AS `email`, `reylo.j`.`role` AS `role` FROM JSON_TABLE(?, '$' COLUMNS (`reylo.n` FOR ORDINALITY, `name` varchar(100) CHARACTER SET utf8mb4 PATH '$.\"name\"' ERROR ON ERROR, `email` varchar(255) CHARACTER SET utf8mb4 PATH '$.\"email\"' ERROR ON ERROR, `role` enum('admin','member') CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci PATH '$.\"role\"' ERROR ON ERROR, `reylo.has.2` int EXISTS PATH '$.\"role\"')) AS `reylo.j` WHERE CASE WHEN `reylo.j`.`name` COLLATE utf8mb4_0900_ai_ci IS NOT NULL AND `reylo.j`.`email` COLLATE utf8mb4_0900_ai_ci IS NOT NULL AND (`reylo.j`.`role` IS NOT NULL OR `reylo.j`.`reylo.has.2` = 0) THEN 1 WHEN EXP(1000 + `reylo.j`.`reylo.n`) THEN NULL END) AS `user`\non duplicate key update name = values(name)"
 
 // PutUserQuery is the statement in put_user.sql, with its parameters.
 type PutUserQuery struct {
