@@ -85,7 +85,8 @@ for (const [k, c] of Object.entries(cases)) {
 }
 for (const [file, sql] of statements) writeFileSync(path.join(app, "sql", `${file}.sql`), `${sql}\n`);
 
-// The crate, whose features pick the Rust types.
+// The crate, whose features pick the Rust types: cargo names them only for one with a program.
+writeFileSync(path.join(app, "src/main.rs"), "fn main() {}\n");
 const libraries = chrono ? ["chrono", "bigdecimal", "ipnet"] : ["jiff", "rust_decimal", "ipnetwork"];
 const features = [`sqlx_${sqlx.replace(".", "_")}`, dialect!, "uuid", ...(dialect === "postgres" ? [...libraries, "mac_address", "bit-vec", "pgvector"] : libraries.slice(0, 2))];
 writeFileSync(
@@ -114,6 +115,7 @@ for (;;) {
   const run = spawnSync(reylo, ["generate:rust-sqlx", "sql", "--out", "src/queries.rs"], { cwd: app, encoding: "utf8", env: { ...process.env, DATABASE_URL: url } });
   if (run.status === 0) break;
   const refused = [...`${run.stdout}${run.stderr}`.matchAll(/sql\/(\w+)\.sql(?::\d+:\d+)?(?: - error)?: (.*)/g)].filter(([, file]) => statements.delete(file!));
+  if (/enable reylo's/.test(`${run.stdout}${run.stderr}`)) throw new Error(`a library is off:\n${run.stdout}${run.stderr}`);
   if (!refused.length) throw new Error(`reylo generate failed:\n${run.stdout}${run.stderr}`);
   for (const [, file, why] of refused) {
     const type = Object.keys(cases).filter((k) => file!.startsWith(`${k}_`)).sort((a, b) => b.length - a.length)[0]!;
