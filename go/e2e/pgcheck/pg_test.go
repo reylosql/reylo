@@ -89,7 +89,7 @@ func TestPgx(t *testing.T) {
 	}
 	// Inside a document, each value is the JSON Postgres writes there.
 	j, err := pgdb.JSONValuesQuery{Label: `{"admin":true}`, ID: ids[0].ID}.Run(ctx, pool)
-	if err != nil || !math.IsNaN(float64(j.Doc.N)) || !math.IsInf(float64(j.Doc.I), -1) || j.Doc.F != 1.5 || string(j.Doc.B) != "\x00\xff" || j.Doc.Iv != "1 day 02:00:00" || j.Doc.IP != "10.0.0.1" || j.Doc.T != "Ada" || string(j.Name) != `"Ada"` || string(j.Label) != `"{\"admin\":true}"` {
+	if err != nil || !math.IsNaN(float64(j.Doc.N)) || !math.IsInf(float64(j.Doc.I), -1) || j.Doc.F != 1.5 || string(j.Doc.B) != "\x00\xff" || j.Doc.Iv != "1 day 02:00:00" || j.Doc.IP != "10.0.0.1" || j.Doc.T != "Ada" || j.Name != "Ada" || string(j.Label) != `"{\"admin\":true}"` {
 		t.Fatalf("json values %+v %v", j, err)
 	}
 	if v, err := j.Doc.Amount.Value(); err != nil || v != "12.50" {

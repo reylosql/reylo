@@ -322,11 +322,12 @@ js:
     time: Temporal.PlainTime  # or string (the default)
     datetime: Temporal.PlainDateTime  # or string (the default)
     instant: Temporal.Instant  # or string (the default)
+    zoned_datetime: Temporal.ZonedDateTime  # or string (the default)
     duration: Temporal.Duration  # or string (the default)
     set: Array  # or Set (the default)
-    vector: TypedArray  # number[] if left out
+    vector: TypedArray  # or Array (the default)
     geometry: GeoJSON  # the database's encoding if left out
-    inet: ip-address  # string if left out
+    inet: ip-address  # or string (the default)
 ```
 
 Each family covers these types:
@@ -372,6 +373,7 @@ Each family covers these types:
 | `decimal` | `Decimal` |
 | `date` | `Date`, `Date32` |
 | `instant` | `DateTime`, `DateTime64` |
+| `inet` | `IPv4`, `IPv6` |
 
 **SQL Server**
 
@@ -382,6 +384,7 @@ Each family covers these types:
 | `date` | `date` |
 | `time` | `time` |
 | `datetime` | `datetime2`, `datetime`, `smalldatetime` |
+| `zoned_datetime` | `datetimeoffset` |
 
 Codecs reject values their type can't hold. The error names the column:
 
@@ -390,13 +393,36 @@ Codecs reject values their type can't hold. The error names the column:
 - With big.js, a `numeric` can't be `NaN` or infinite.
 - GeoJSON rejects geometries with M coordinates or curves.
 
-Parameters take the codec's type too. Codecs also apply to nested values, such as array elements or a row value's fields. Inside JSON built by the query, only `decimal` applies. Other values keep their JSON type.
+Parameters take the codec's type too. A time finer than the database keeps, such as `Temporal.Now.instant()`, is cut to its precision. Codecs also apply to nested values, such as array elements or a row value's fields.
+
+Inside JSON your query builds, decimals, dates, and times use their codecs. To keep one field a string, cast it to text:
+
+`post_dates.sql`:
+
+```sql
+select jsonb_build_object(
+  'posted_at', posted_at,       -- Temporal.Instant
+  'edited_at', edited_at::text  -- string
+) as dates
+from posts
+```
+
+In a [JSON Schema](https://reylo.dev/docs/typescript/inference#json-parameters), a string uses the codec its `format` names:
+
+| Format | Family |
+| --- | --- |
+| `date-time` | `instant`, or `zoned_datetime` on SQL Server |
+| `date-time-local` | `datetime` |
+| `date` | `date` |
+| `time-local` | `time` |
+| `duration` | `duration` |
 
 Some codecs need extra setup:
 
 - **Decimals.** Install the library beside the `.sql` file, and use its package name. For big.js, also install `@types/big.js`. In decimal.js, arithmetic rounds to 20 significant digits unless you raise its `precision`.
-- **Temporal.** Needs a runtime with a global `Temporal`, and TypeScript's `esnext` lib.
-- **Vectors.** Typed as `Float32Array`, or `Float16Array` for a `halfvec`. A `halfvec` needs a runtime with a global `Float16Array`, and TypeScript's `es2025` lib.
+- **Temporal.** Needs a runtime with a global `Temporal`. If your project installs `temporal-spec`, load its global types yourself.
+- **Offsets.** A `datetimeoffset` parameter in a named zone is rejected, since the column keeps only the offset. Pass `value.withTimeZone(value.offset)`. Reading one [waits on the driver](https://reylo.dev/docs/sqlserver#dates-and-times), and gives its offset as the time zone, such as `+05:30`.
+- **Vectors.** Typed as `Float32Array`, or `Float16Array` for a `halfvec`. A `halfvec` needs a runtime with a global `Float16Array`.
 - **Geometries.** Install `@types/geojson`. The SRID is in `srid`. If a parameter has no `srid`, it takes the SRID of the table column it's written to or compared with. In `::rows(…)`, set it on each value.
 - **Network addresses.** Install ip-address. Typed as its `Address4` or `Address6`.
 - **Base64.** A [filter](https://reylo.dev/docs/typescript/dynamic-queries#filters) binds it as plain text. Decode it there: `decode(${hash}, 'base64')` on Postgres, `from_base64(${hash})` on MySQL.

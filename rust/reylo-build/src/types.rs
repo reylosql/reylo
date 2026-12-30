@@ -995,7 +995,9 @@ impl Types {
                 _ => return Err(self.unsupported(label, t, "")),
             },
             Kind::Float(f) => (float(f.exponent_bits, f.mantissa_bits), Leaf::Plain),
-            Kind::Decimal(_) => (self.decimal(label)?, Leaf::Plain),
+            // Read through `reylo::Exact`: one of more digits than a Decimal holds is an error, where sqlx's own
+            // decoder rounds it.
+            Kind::Decimal(_) => (self.decimal(label)?, Leaf::Exact),
             // A SET is its elements joined by commas, as MySQL sends them. Text is read through
             // `reylo::Exact`, which reads it whatever its collation, as sqlx 0.8 does not.
             Kind::String(_) => (quote!(::std::string::String), Leaf::Exact),
@@ -1056,6 +1058,24 @@ impl Types {
             Some(base) => Cow::Owned(Type { label: Some(base.clone()), ..t.clone() }),
             None => Cow::Borrowed(t),
         }
+    }
+
+    /// Why the parameter `name` of type `t`, a row type's or an array of one, is refused: Postgres reads a row
+    /// value by its fields' order, which another database may have otherwise, where a member of `::row` goes as
+    /// JSON, by their names.
+    pub(crate) fn whole_row(&self, t: &Type, name: &str) -> String {
+        // A domain keeps its own name, whose checks the value is held to.
+        let (mut of, mut lists) = (t, String::new());
+        while let Kind::Array(a) = &of.kind {
+            if of.label.as_deref().is_some_and(|name| self.domains.contains_key(name)) {
+                break;
+            }
+            lists.push_str("[]");
+            of = &a.element.ty;
+        }
+        let row = of.label.as_deref().unwrap_or("record");
+        let member = if name.starts_with(|c: char| c.is_ascii_digit()) { "value" } else { name };
+        format!("the parameter `{name}` is a row value of {row}, which Postgres reads by position: take it in a `::row`, which goes by its fields' names, with `from :input::row({member} {row}{lists}) as input`, and use `input.{member}`")
     }
 
     /// An item's stand-in name, until [`Types::finish`] names it.
@@ -1128,7 +1148,7 @@ impl Types {
     }
 
     /// A Postgres composite type, table row, or anonymous `ROW(…)` record as a generated Rust
-    /// struct implementing sqlx's `Type`, `PgHasArrayType`, `Decode`, `Encode`, and `PgBinary`.
+    /// struct implementing sqlx's `Type`, `PgHasArrayType`, `Decode`, and `PgBinary`.
     fn pg_composite(&mut self, t: &Type, s: &reylo_engine_core::types::StructType, label: &Place) -> syn::Result<Ident> {
         let key = Self::composite_key(t, s);
         if let Some(composite) = self.composites.get(&key) {
@@ -1145,7 +1165,6 @@ impl Types {
         let mut decl_fields = Vec::with_capacity(s.fields.len());
         let mut bin_reads = Vec::with_capacity(s.fields.len());
         let mut text_reads = Vec::with_capacity(s.fields.len());
-        let mut enc_writes = Vec::with_capacity(s.fields.len());
         let mut order = Vec::with_capacity(s.fields.len());
         let mut init_fields = Vec::with_capacity(s.fields.len());
         for (idx, f) in s.fields.iter().enumerate() {
@@ -1186,11 +1205,6 @@ impl Types {
                 text_reads.push(quote!(let #local = { let raw = dec.try_decode::<#decode_ty>()?; #decoded };));
             }
 
-            // Encoding through sqlx's PgRecordEncoder, preserving exact attribute OIDs where
-            // Postgres's `record_recv` rejects a widened wire OID (`varchar`, `bpchar`, `name`,
-            // `cidr`, `varbit`, `json`, or a domain).
-            let enc_val = self.pg_composite_encode_field(&f.ty, &shape, quote!(&self.#field));
-            enc_writes.push(quote!(enc.encode(#enc_val)?;));
             init_fields.push(quote!(#field: #local));
             let key = &f.name;
             order.push(match shape.innermost() {
@@ -1313,8 +1327,7 @@ impl Types {
                 fn decode(value: ::reylo::sqlx::postgres::PgValueRef<'r>) -> ::core::result::Result<Self, ::reylo::sqlx::error::BoxDynError> {
                     match value.format() {
                         ::reylo::sqlx::postgres::PgValueFormat::Binary => {
-                            ::reylo::__private::same_fields(&::reylo::sqlx::ValueRef::type_info(&value), &Self::__REYLO_FIELDS)?;
-                            <Self as ::reylo::__private::PgBinary>::decode_pg_binary(value.as_bytes()?, 0)
+                            ::reylo::__private::read_row(&::reylo::sqlx::ValueRef::type_info(&value), &Self::__REYLO_FIELDS, value.as_bytes()?)
                         }
                         // sqlx gives a value inside a text array or row no type to read the names of.
                         ::reylo::sqlx::postgres::PgValueFormat::Text => {
@@ -1325,63 +1338,9 @@ impl Types {
                     }
                 }
             }
-            impl<'q> ::reylo::sqlx::Encode<'q, ::reylo::sqlx::Postgres> for #ident {
-                #[allow(unused_mut)]
-                fn encode_by_ref(&self, buf: &mut ::reylo::sqlx::postgres::PgArgumentBuffer) -> ::core::result::Result<::reylo::sqlx::encode::IsNull, ::reylo::sqlx::error::BoxDynError> {
-                    let mut enc = ::reylo::sqlx::postgres::types::PgRecordEncoder::new(buf);
-                    #(#enc_writes)*
-                    enc.finish();
-                    ::core::result::Result::Ok(::reylo::sqlx::encode::IsNull::No)
-                }
-            }
         });
         self.composites.insert(key, Composite { ident: ident.clone(), serialize: comp_serialize, compares: comp_compares, wire_fields: Some(decl_fields) });
         Ok(ident)
-    }
-
-    /// Encodes one attribute of a Postgres composite struct for `PgRecordEncoder`, preserving the
-    /// exact attribute OID when it differs from the Rust type's default `Type::type_info()`
-    /// (`varchar`, `bpchar`, `name`, `cidr`, `varbit`, `json`, or a scalar domain).
-    fn pg_composite_encode_field(&self, raw_ty: &Type, shape: &Shape, val: TokenStream2) -> TokenStream2 {
-        let domain_name = raw_ty.label.as_deref().filter(|n| self.domains.contains_key(*n));
-        let base_ty = self.based(raw_ty);
-        // Inspect the innermost element's label (for both scalars and plain arrays).
-        let leaf_ty = match &base_ty.kind {
-            Kind::Array(a) if self.plain_array(&base_ty) => self.based(&a.element.ty),
-            _ => base_ty.clone(),
-        };
-        let encoded = match leaf_ty.label.as_deref() {
-            Some("varchar") => shape.encode_leaves(val, &|leaf, ty, v| {
-                let inner = encode_leaf_default(leaf, ty, v);
-                quote!(::reylo::__private::PgOidEncode::<1043, 1015, _>(#inner))
-            }),
-            Some("bpchar") => shape.encode_leaves(val, &|leaf, ty, v| {
-                let inner = encode_leaf_default(leaf, ty, v);
-                quote!(::reylo::__private::PgOidEncode::<1042, 1014, _>(#inner))
-            }),
-            Some("name") => shape.encode_leaves(val, &|leaf, ty, v| {
-                let inner = encode_leaf_default(leaf, ty, v);
-                quote!(::reylo::__private::PgOidEncode::<19, 1003, _>(#inner))
-            }),
-            Some("varbit") => shape.encode_leaves(val, &|leaf, ty, v| {
-                let inner = encode_leaf_default(leaf, ty, v);
-                quote!(::reylo::__private::PgOidEncode::<1562, 1563, _>(#inner))
-            }),
-            Some("cidr") => shape.encode_leaves(val, &|_, _, v| {
-                quote!(::reylo::__private::PgCidr(::core::clone::Clone::clone(#v)))
-            }),
-            Some("json") => shape.encode_leaves(val, &|leaf, _, v| match leaf {
-                Leaf::Json(Some(_)) => quote!(::reylo::__private::PgJsonRaw(&(#v).0)),
-                _ => quote!(::reylo::__private::PgJsonRaw(#v)),
-            }),
-            _ => shape.encode(val),
-        };
-        if let Some(name) = domain_name {
-            if !(matches!(base_ty.kind, Kind::Array(_)) && self.plain_array(&base_ty)) {
-                return quote!(::reylo::__private::PgNamedEncode { value: #encoded, name: #name });
-            }
-        }
-        encoded
     }
 
     /// A Postgres range type (`int4range`, `daterange`, … or any user-defined `CREATE TYPE … AS RANGE`)
@@ -1627,7 +1586,7 @@ impl Types {
                 shape.ty()
             };
             let key = &f.name;
-            fields.push(self.wire_field(field_ty, key, &field, &ty, omit));
+            fields.push(self.wire_field(field_ty, key, &field, &ty, f.nullable || f.optional, omit));
         }
         let base = names::type_name(label);
         let ident = self.name(base.clone(), format!("{base}Input"));
@@ -1642,12 +1601,71 @@ impl Types {
         Ok(ident)
     }
 
-    fn wire_field(&mut self, t: &Type, key: &str, field: &Ident, ty: &TokenStream2, omit: bool) -> TokenStream2 {
+    /// The function that writes the member or composite field `key` of `t` and refuses a value the database would
+    /// change without an error, for a field that is an `Option` where it is `nullable`.
+    fn checked_writer(&mut self, t: &Type, key: &str, nullable: bool) -> Option<String> {
+        let (value, bound, call) = match (&self.based(t).kind, nullable) {
+            // Every database reads JSON's own null inside the rows as SQL NULL, and the statement passes over a
+            // row where a member declared `not null` is NULL.
+            (Kind::Json(_), true) => (quote!(::core::option::Option<T>), quote!(::reylo::serde::Serialize), quote!(json_member(#key, value.as_ref(), serializer))),
+            (Kind::Json(_), false) => (quote!(T), quote!(::reylo::serde::Serialize), quote!(json_member(#key, ::core::option::Option::Some(value), serializer))),
+            _ => {
+                let labels = self.set_labels(t)?;
+                (quote!(T), quote!(::reylo::__private::SetText), quote!(set_of_labels(#key, &[#(#labels),*], value, serializer)))
+            }
+        };
+        let kept = call.to_string();
+        if let Some(writer) = self.codec_wrappers.get(&kept) {
+            return Some(writer.to_string());
+        }
+        let writer = format_ident!("__reylo_member_{}", self.codec_wrappers.len());
+        self.items.push(quote! {
+            fn #writer<T: #bound, S: ::reylo::serde::Serializer>(value: &#value, serializer: S) -> ::core::result::Result<S::Ok, S::Error> {
+                ::reylo::__private::#call
+            }
+        });
+        self.codec_wrappers.insert(kept, writer.clone());
+        Some(writer.to_string())
+    }
+
+    /// A MySQL SET's labels: one the SET lacks, MySQL leaves out of a row.
+    fn set_labels(&self, t: &Type) -> Option<Vec<String>> {
+        let t = self.based(t);
+        let Kind::Array(set) = &t.kind else { return None };
+        let (Kind::Enum(of) | Kind::Literal(of)) = &set.element.ty.kind else { return None };
+        (self.dialect == Dialect::Mysql && t.label.as_deref() == Some("set")).then(|| of.values.iter().map(|label| label.value.clone()).collect())
+    }
+
+    /// `reylo::__private::Rule` of each member of the structured parameter of `t`, for a row type of the
+    /// crate's own.
+    pub(crate) fn rules(&self, t: &Type) -> Vec<TokenStream2> {
+        let fields = match &t.kind {
+            Kind::Struct(s) => &s.fields,
+            Kind::Array(a) => match &a.element.ty.kind {
+                Kind::Struct(s) => &s.fields,
+                _ => return Vec::new(),
+            },
+            _ => return Vec::new(),
+        };
+        let mut rules = Vec::new();
+        for f in fields {
+            let (key, optional) = (&f.name, f.optional);
+            if !f.nullable {
+                rules.push(quote!((#key, ::reylo::__private::Rule::NotNull { optional: #optional })));
+            }
+            if let Some(labels) = self.set_labels(&f.ty) {
+                rules.push(quote!((#key, ::reylo::__private::Rule::Set(&[#(#labels),*]))));
+            }
+        }
+        rules
+    }
+
+    fn wire_field(&mut self, t: &Type, key: &str, field: &Ident, ty: &TokenStream2, nullable: bool, omit: bool) -> TokenStream2 {
         let mut attrs = vec![quote!(rename = #key)];
         if omit {
             attrs.push(quote!(skip_serializing_if = "::core::option::Option::is_none"));
         }
-        if let Some(path) = self.field_wire(t) {
+        if let Some(path) = self.checked_writer(t, key, nullable).or_else(|| self.field_wire(t).map(String::from)) {
             attrs.push(quote!(serialize_with = #path));
         }
         quote!(#[serde(#(#attrs),*)] pub #field: #ty)
@@ -1660,7 +1678,7 @@ impl Types {
         let Some(decls) = composite.wire_fields.take() else { return true };
         let ident = composite.ident.clone();
         let fields = s.fields.iter().zip(decls)
-            .map(|(f, (key, field, ty))| self.wire_field(&f.ty, &key, &field, &ty, false))
+            .map(|(f, (key, field, ty))| self.wire_field(&f.ty, &key, &field, &ty, f.nullable, false))
             .collect::<Vec<_>>();
         self.items.push(quote! {
             impl ::reylo::__private::Wire<::reylo::__private::PgWire> for #ident {
@@ -1798,7 +1816,9 @@ impl Types {
         }
         let ty = match members.as_slice() {
             // A number that may be an integer or a float, as SQLite writes an INTEGER column's value or
-            // a sum: serde_json's Number, which holds either as it is written.
+            // a sum, or a BIGINT column's under `int64`: serde_json's Number, which holds either as it is
+            // written.
+            [SchemaMember::Kind("number", m)] if m.get("format").is_some_and(|f| f == "int64") => Some(quote!(::reylo::serde_json::Number)),
             [SchemaMember::Kind("integer", _), SchemaMember::Kind("number", _)] | [SchemaMember::Kind("number", _), SchemaMember::Kind("integer", _)] => Some(quote!(::reylo::serde_json::Number)),
             [SchemaMember::Literals(values)] => {
                 if values.iter().all(|v| v.is_string()) {
@@ -3141,8 +3161,8 @@ mod tests {
         assert!(all.contains("#[serde(rename=\"half\",serialize_with=\"__reylo_pg_vector_wire\")]pubhalf:::pgvector::HalfVector"), "{all}");
         assert!(all.contains("#[serde(rename=\"mood\")]pubmood:Mood"), "{all}");
         // Typed JSON inside a row struct is `Option<Meta>`, not `sqlx::types::Json<Meta>`.
-        assert!(all.contains("#[serde(rename=\"meta\")]pubmeta:::core::option::Option<Meta>"), "{all}");
-        assert!(all.contains("#[serde(rename=\"extra\")]pubextra:::core::option::Option<::reylo::serde_json::Value>"), "{all}");
+        assert!(all.contains("#[serde(rename=\"meta\",serialize_with=\"__reylo_member_0\")]pubmeta:::core::option::Option<Meta>"), "{all}");
+        assert!(all.contains("#[serde(rename=\"extra\",serialize_with=\"__reylo_member_1\")]pubextra:::core::option::Option<::reylo::serde_json::Value>"), "{all}");
         assert!(all.contains("#[serde(rename=\"type\")]pubr#type:::std::string::String"), "{all}");
         assert!(all.contains("#[serde(rename=\"font-size\")]pubfont_size:i32"), "{all}");
 
@@ -3176,7 +3196,7 @@ mod tests {
             Field::new("raw", Type::bytes().named("blob"), false),
             Field::new("at", Type::new(Kind::Instant(Default::default())).named("timestamp"), false),
             Field::new("spot", Type::new(Kind::Geometry(Default::default())).named("point"), false),
-            Field::new("tags", Type::new(Kind::Array(reylo_engine_core::types::ArrayType { distinct: true, ..reylo_engine_core::types::ArrayType::of(Slot::non_null(Type::string_of(vec!["a".into()]))) })).named("set"), false),
+            Field::new("tags", Type::new(Kind::Array(reylo_engine_core::types::ArrayType { distinct: true, ..reylo_engine_core::types::ArrayType::of(Slot::non_null(Type::string_of(vec!["a".into(), "b".into()]))) })).named("set"), false),
         ]);
         let mut types = Types::new(Dialect::Mysql, on, BTreeMap::new(), Span::call_site(), false);
         let (shape, _) = types.param(&mysql_ok, false, "user").unwrap();
@@ -3188,7 +3208,8 @@ mod tests {
         assert!(all.contains("#[serde(rename=\"at\",serialize_with=\"::reylo::__private::mysql_wire\")]pubat:::reylo::sqlx::types::chrono::DateTime<::reylo::sqlx::types::chrono::Utc>"), "{all}");
         // A geometry is its bytes, in hexadecimal as binary data is, and a SET its labels as text.
         assert!(all.contains("#[serde(rename=\"spot\",serialize_with=\"::reylo::__private::mysql_wire\")]pubspot:::std::vec::Vec<u8>"), "{all}");
-        assert!(all.contains("#[serde(rename=\"tags\")]pubtags:::std::string::String"), "{all}");
+        assert!(all.contains("::reylo::__private::set_of_labels(\"tags\",&[\"a\",\"b\"],value,serializer)"), "{all}");
+        assert!(all.contains("#[serde(rename=\"tags\",serialize_with=\"__reylo_member_0\")]pubtags:::std::string::String"), "{all}");
 
         let mysql_opt = Type::array(Slot::non_null(Type::structure(vec![
             Field { optional: true, ..Field::new("status", Type::string().named("varchar"), false) },
@@ -3303,7 +3324,7 @@ mod tests {
         let all: String = finished.items.iter().map(|t| normal(t.clone())).collect();
         assert!(all.contains("struct__ReyloRange0") && all.contains("with_name(\"public.floatrange\")"), "{all}");
 
-        // Named composite + anonymous subquery `record` composite + exact OID encoding for varchar/json/domain
+        // Named composite + anonymous subquery `record` composite
         let named_comp = Type::structure(vec![
             Field::new("street", Type::string().named("varchar"), false),
             Field::new("meta", Type::json().named("json"), true),
@@ -3315,13 +3336,14 @@ mod tests {
         let mut types = Types::new(Dialect::Postgres, on, domains, Span::call_site(), false);
         let c1 = types.column(&named_comp, false, "addr").unwrap();
         let c2 = types.column(&anon_record, false, "buyer").unwrap();
+        let refused = types.whole_row(&Type::array(Slot::nullable(named_comp.clone().named("public.home"))), "homes");
+        assert!(refused.contains("`from :input::row(homes public.home[]) as input`"), "{refused}");
+        let refused = types.whole_row(&Type::array(Slot::nullable(named_comp)), "homes");
+        assert!(refused.contains("the parameter `homes` is a row value of public.address") && refused.contains("`from :input::row(homes public.address[]) as input`"), "{refused}");
         let finished = types.finish(&BTreeSet::new()).unwrap();
         assert_eq!(normal(finished.named(c1.ty())), "Address");
         assert_eq!(normal(finished.named(c2.ty())), "Buyer");
         let all: String = finished.items.iter().map(|t| normal(t.clone())).collect();
-        assert!(all.contains("PgOidEncode::<1043,1015,_>"), "{all}");
-        assert!(all.contains("PgJsonRaw"), "{all}");
-        assert!(all.contains("PgNamedEncode") && all.contains("name:\"public.email\""), "{all}");
         assert!(all.contains("with_oid(::reylo::sqlx::postgres::types::Oid(2249))"), "{all}");
 
         // Scalar, vector, full-text, extension & spatial Postgres codecs

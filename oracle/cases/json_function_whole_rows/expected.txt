@@ -1,4 +1,4 @@
-bare_alias.sql: many (p: int8) -> { doc: jsonb }
+bare_alias.sql: many (p: int8) -> { doc: jsonb string }
 built_in_series.sql: many () -> { doc: jsonb int32? }
 from_a_subquery.sql: many () -> { doc: jsonb string? }
 grouped.sql: many () -> { doc: jsonb string?, n: int8 }
@@ -18,7 +18,7 @@ rows_from_one.sql: many () -> { doc: jsonb string? }
 setof_text.sql: many (p: int8) -> { doc: jsonb string? }
 setof_text_by_name.sql: many (p: int8) -> { doc: jsonb string? }
 single_out_parameter.sql: one (x: int8) -> { doc: jsonb int64? }
-sql_value_function.sql: one () -> { doc: jsonb string(/^[0-9]{4,}-[0-9]{2}-[0-9]{2}( BC)?$/) | 'infinity' | '-infinity'? }
+sql_value_function.sql: one () -> { doc: jsonb postgres-date? }
 table_one_column.sql: many (p: int8) -> { doc: jsonb string? }
 table_one_column_aggregate.sql: one (p: int8) -> { doc: jsonb string?[]? }
 table_one_column_by_name.sql: many (p: int8) -> { doc: jsonb string? }

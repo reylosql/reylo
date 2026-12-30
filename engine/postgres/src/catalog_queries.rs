@@ -298,6 +298,7 @@ const UNFINGERPRINTED_COLUMNS: &[(&str, &str)] = &[
     ("tgconstraint", "the constraint of a constraint trigger, which is set when it is made"),
     ("tgparentid", "the trigger a partition's is cloned from, which is set when it is made"),
     ("oprname", "an operator's name, which regoperator writes"),
+    ("amopmethod", "an operator family's access method, which the family's row names"),
     ("oprleft", "an operator's left type, which regoperator writes"),
     ("oprright", "an operator's right type, which regoperator writes"),
     ("oprkind", "whether an operator is a prefix one, which regoperator writes as NONE for its left type"),
