@@ -433,7 +433,8 @@ impl Module {
             "array" if schema["items"].is_object() => {
                 format!("Vec<{}>", self.json(&format!("{name}Item"), &schema["items"])?)
             }
-            "integer" if schema["format"].as_str().is_some_and(|f| INTEGERS.iter().any(|(name, _)| *name == f)) => {
+            // SQLite's 64-bit columns are numbers, since one can hold a REAL, which their type refuses here too.
+            "integer" | "number" if schema["format"].as_str().is_some_and(|f| INTEGERS.iter().any(|(name, _)| *name == f)) => {
                 INTEGERS.iter().find(|(name, _)| schema["format"] == *name).expect("a format listed").1.into()
             }
             "number" if schema["format"] == "decimal" => ANY_JSON.into(),
@@ -720,6 +721,7 @@ mod tests {
         for (format, blood) in [("int16", "i16"), ("sqlite-integer", "i64"), ("another", "std.json.Value")] {
             assert_eq!(Module::default().json("N", &json!({"type": "integer", "format": format})).unwrap(), blood);
         }
+        assert_eq!(Module::default().json("N", &json!({"type": "number", "format": "int64"})).unwrap(), "i64");
         // A string's format Reylo doesn't read stays text.
         assert_eq!(Module::default().json("N", &json!({"type": "string", "format": "postgres-date", "pattern": "^x$"})).unwrap(), "str");
     }
