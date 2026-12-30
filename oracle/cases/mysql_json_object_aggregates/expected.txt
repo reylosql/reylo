@@ -1,6 +1,6 @@
 bare.sql: one () -> { totals: json map(string => decimal(30,12))? }
 cast_json.sql: one () -> { totals: json map(string => decimal(30,12))? }
-derived.sql: at_most_one () -> { totals: json? }
+derived.sql: at_most_one () -> { totals: json map(string => decimal(30,12))? }
 duplicates.sql: one () -> { last_key: json map(string => varchar(≤30))? }
 every_type.sql: one () -> { notes: json map(string => varchar(≤30)?)?, dates: json map(string => date?)?, times: json map(string => datetime?)?, raws: json map(string => varbinary(≤8)?)?, bits: json map(string => bit(boolean[8])?)?, ratios: json map(string => double?)?, oks: json map(string => tinyint(1)?)? }
 fallback.sql: one () -> { totals: json map(string => decimal(30,12)), casted: json map(string => decimal(30,12)) }
@@ -9,11 +9,11 @@ grouped.sql: many () -> { bucket: varchar(≤20), totals: json map(string => dec
 guard_in_document.sql: many () -> { bucket: varchar(≤20), text_guard: json { k: string }, object_guard: json { k: map(string => decimal(30,12)) } }
 guarded_values.sql: one () -> { as_text: json map(string => string)?, as_object: json map(string => { id: int })?, parsed: json map(string => { id: int })? }
 having.sql: at_most_one () -> { totals: json map(string => decimal(30,12)) }
-in_array.sql: one () -> { all_totals: json json?[]? }
+in_array.sql: one () -> { all_totals: json map(string => decimal(30,12))[]? }
 in_object.sql: one () -> { summary: json { n: bigint, totals: map(string => decimal(30,12))? } }
 in_object_empty.sql: one () -> { summary: json { n: bigint, totals: map(string => decimal(30,12))? } }
 json_values.sql: one () -> { docs: json map(string => json?)?, firsts: json map(string => json?)? }
-lateral.sql: many () -> { id: int, costs: json? }
+lateral.sql: many () -> { id: int, costs: json map(string => decimal(12,4)?)? }
 nested_values.sql: one () -> { by_tag: json map(string => { label: varchar(≤30)?, price: decimal(30,12), paid: tinyint(1)?, n: bigint? })? }
 outer_join.sql: many () -> { id: int, costs: json map(string => decimal(12,4)?) }
 over_no_rows.sql: one () -> { totals: json map(string => decimal(30,12))? }
@@ -33,4 +33,4 @@ windows_in_subquery.sql: many () -> { id: int, doc: json { cost: decimal?, costs
 windows_over_a_case.sql: many () -> { doc: json { cost: decimal(30,12), popular: map(string => bigint(1 | 0)) } }
 windows_over_alias.sql: many () -> { g: int, costs: json decimal[], counts: json map(string => json?), doc: json { cost: decimal(30,12), counts: map(string => bigint) } }
 windows_over_groups.sql: many () -> { costs: json decimal[], counts: json map(string => bigint), doc: json { costs: decimal[], counts: map(string => bigint) } }
-with_query.sql: many () -> { bucket: varchar(≤20), totals: json?, j: json { b: varchar(≤20), t: json? } }
+with_query.sql: many () -> { bucket: varchar(≤20), totals: json map(string => decimal(30,12)), j: json { b: varchar(≤20), t: map(string => decimal(30,12)) } }

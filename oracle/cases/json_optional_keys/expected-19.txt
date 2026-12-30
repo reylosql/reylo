@@ -1,1 +1,1 @@
-strip_sql_json.sql: many () -> { fixed: jsonb [string?, { bio?: string, doc?: any }], shifting: jsonb?, listed: json ({ body?: string })[], gathered: jsonb ({ body?: string })[]? }
+strip_sql_json.sql: many () -> { fixed: jsonb (text(¬NUL)?, { bio?: text(¬NUL), doc?: jsonb? }), shifting: jsonb (text(¬NUL) | { bio?: text(¬NUL) })[..2], listed: json ({ body?: text(¬NUL) })[], gathered: jsonb ({ body?: text(¬NUL) })[]? }

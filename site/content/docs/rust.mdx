@@ -439,6 +439,40 @@ If your enum lacks a variant, or has one the database doesn't, it fails to compi
 
 The `#[reylo::reflect]` attribute checks an enum's variants against the database's values, or fills in an empty enum. It takes a Postgres enum type, or a column whose `CHECK` or MySQL `ENUM` lists its values, such as `#[reylo::reflect("posts.status")]`.
 
+### Arrays
+
+A Postgres array is a `Vec`. Each element is an `Option` where the array may hold `NULL`.
+
+By default, reading an array of two or more dimensions fails. To read one, set [`allow_nested_arrays`](/docs/configuration#allow_nested_arrays) to `true`. Every array is then a `Vec` of `reylo::Nested`, which is a value or a list:
+
+```rust
+use reylo::Nested;
+
+#[reylo::sqlx::sql("select cells from grids where id = :id::int")]
+pub mod get_grid {}
+
+// cells: Vec<Nested<Option<i32>>>
+let grid = get_grid::Query { id: 1 }.run(&pool).await?.expect("a grid");
+for line in &grid.cells {
+    match line {
+        Nested::List(cells) => println!("{} cells", cells.len()),
+        Nested::Item(cell) => println!("{cell:?}"),
+    }
+}
+```
+
+To pass one, turn each inner `Vec` into a list with `.into()`:
+
+```rust
+#[reylo::sqlx::sql("insert into grids (cells) values (:cells::int[])")]
+pub mod add_grid {}
+
+let cells = vec![vec![1, 2].into(), vec![3, 4].into()];
+add_grid::Query { cells }.run(&pool).await?;
+```
+
+An array of `json` or `jsonb` keeps one dimension, since a JSON value can be an array itself.
+
 ### JSON
 
 A JSON object the statement builds is a struct of its fields, in sqlx's `Json`:
@@ -688,7 +722,6 @@ What Reylo for Rust can't do yet, and what to do instead:
 | --- | --- |
 | ClickHouse and SQL Server, and drivers other than sqlx | None |
 | A Postgres multirange column or parameter. sqlx can't prepare one | Cast it with `::text`, or read it as `array(select unnest(col))` |
-| A Postgres array of two or more dimensions. Setting `allow_nested_arrays` doesn't change this | Read it as JSON with `to_jsonb(col)` |
 | A `NULL` inside an array parameter | Take the rows in a `::rows(…)` |
 | The `\|\|` operator on MySQL. It's `OR` to the server, and joins strings on sqlx's connections | Write `or` or `concat(a, b)` |
 | A decimal inside JSON that would be a `serde_json::Value`, as when it shares a key with a float or text | Cast it to text inside the JSON |

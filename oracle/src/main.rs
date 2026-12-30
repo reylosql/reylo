@@ -430,6 +430,15 @@ impl On {
         self.series.as_ref().map(|series| case.join(format!("expected-{series}.txt"))).filter(|path| path.is_file())
     }
 
+    /// The names of the case's `expected-<series>.txt` files of other series, which a run here leaves as they are.
+    fn left(&self, case: &Path) -> Vec<String> {
+        let own = self.series_expected(case);
+        let files = fs::read_dir(case).into_iter().flatten().filter_map(|e| Some(e.ok()?.path())).filter(|path| own.as_ref() != Some(path));
+        let mut names: Vec<String> = files.filter_map(|path| Some(path.file_name()?.to_str()?.to_string())).filter(|name| name.starts_with("expected-") && name.ends_with(".txt")).collect();
+        names.sort();
+        names
+    }
+
     /// The text of the case's file `name` without the lines of the statements skipped here, or
     /// None where the case has no such file: for `expected`, its `expected.txt` with the lines of
     /// the series' own file in place of the same statements'.
@@ -502,11 +511,15 @@ pub(crate) fn holds(text: &str, lines: &[String]) -> bool {
 fn check(case: &Path, lines: &[String], bless: bool, on: &On) -> bool {
     let actual = text_of(lines);
     if bless {
+        let moved = on.read(case, "expected").is_some_and(|text| !holds(&text, lines));
         match on.series_expected(case) {
             Some(series) => fs::write(series, differing(&fs::read_to_string(case.join("expected.txt")).unwrap_or_default(), lines)).expect("the series' expected file is writable"),
             None => fs::write(case.join("expected.txt"), &actual).expect("expected.txt is writable"),
         }
         println!("{}: blessed {} statement(s)", case.display(), lines.len());
+        if let (true, left @ [_, ..]) = (moved, on.left(case).as_slice()) {
+            println!("{}: note: {} not blessed: only a server of that series can", case.display(), left.join(", "));
+        }
         return true;
     }
     let Some(expected) = on.read(case, "expected") else {
@@ -1537,6 +1550,19 @@ mod tests {
         assert!(!holds("", &lines) && !holds("a.sql: one () -> { x: int }\n", &[]));
         let split = ["a.sql: one () -> { \"a\nb\": int }".to_string()];
         assert!(holds(&text_of(&split), &split), "a line holding a newline holds its own blessed text");
+    }
+
+    #[test]
+    fn a_bless_leaves_the_files_of_other_series() {
+        let case = std::env::temp_dir().join(format!("reylo-oracle-series-{}", std::process::id()));
+        fs::create_dir_all(&case).unwrap();
+        for name in ["expected.txt", "expected-14.txt", "expected-19.txt", "unchecked-19.txt"] {
+            fs::write(case.join(name), "").unwrap();
+        }
+        let on = |series: &str| On { series: Some(series.to_string()), skipped: Vec::new() };
+        assert_eq!(on("18").left(&case), ["expected-14.txt", "expected-19.txt"]);
+        assert_eq!(on("19").left(&case), ["expected-14.txt"]);
+        fs::remove_dir_all(&case).unwrap();
     }
 
     #[test]

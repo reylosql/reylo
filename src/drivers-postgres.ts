@@ -8,8 +8,8 @@ import { checkedOut, going, whileRunning } from "./cancel.ts";
 import { EFFECT_SQL, type AbortSignal, type AnyClient, type EffectSql } from "./definition.ts";
 import type { Load } from "./postgres-live.ts";
 import { textOf } from "./postgres-values.ts";
-import { columnNames, retyped, rowBy, rowsOf, sent, take, type Batcher, type Bound, type Driver, type Read, type Statement } from "./statement.ts";
-import { DecodeError, postgresYear, utf8 } from "./values.ts";
+import { columnNames, oneValue, retyped, rowBy, rowsOf, sent, take, type Batcher, type Bound, type Driver, type Read, type Statement } from "./statement.ts";
+import { DecodeError, postgresYear, readBool, readNumber, utf8 } from "./values.ts";
 
 type Q = Statement<"postgres">;
 type Texts = (string | null)[][];
@@ -194,7 +194,65 @@ export async function jsTexts(query: AnyClient): Promise<JsRows> {
   return raw;
 }
 
+/** postgres.js's own reader of an int2, int4 or oid column, and of a bool, which read the bytes without making a string of them. `src/postgres.ts` says which they are: an app may have set its own on a client it made. */
+let natives: { readonly number?: unknown; readonly bool?: unknown } = {};
+export const setNatives = (own: typeof natives): void => void (natives = own);
+const INTEGERS = new Set([21, 23, 26]);
+
+type Direct = { readonly names: readonly string[]; readonly reader: (column: { name: string; type: number; parser: unknown }) => unknown; /** Whether a value of the statement's has ever been refused. */ failed?: boolean };
+/** A value a reader refused, in its row until the result is whole: thrown as postgres.js reads it, the error would undo a transaction that caught it. */
+class Refused {
+  readonly error: unknown;
+  constructor(error: unknown) {
+    this.error = error;
+  }
+}
+/** How postgres.js reads each statement's rows, or null for one whose rows are no plain objects of their columns. A statement keeps its readers, since postgres.js compiles a row's reader once for each set of them. */
+const directs = /* @__PURE__ */ new WeakMap<Q, Direct | null>();
+function directOf(q: Q): Direct | null {
+  // A filter makes a statement of its own at each call, which selects what its base does and reads it alike.
+  if (q.composed && !q.names) q = q.composed.base as Q;
+  let known = directs.get(q);
+  if (known !== undefined) return known;
+  const names = columnNames(q), own: unknown[] = [];
+  const refusing = (read: Read, name: string) => (text: string) => {
+    try {
+      return read(text, name);
+    } catch (error) {
+      known!.failed = true;
+      return new Refused(error);
+    }
+  };
+  known = !q.row || q.live || q.count === 0 || q.names || oneValue(q) || names.includes("__proto__") ? null : {
+    names,
+    reader({ name, type, parser }) {
+      const at = names.lastIndexOf(name), read = q.read?.[at];
+      if (!read) return null;
+      if (natives.number && parser === natives.number && read === readNumber && INTEGERS.has(type)) return parser;
+      if (natives.bool && parser === natives.bool && read === readBool && type === 16) return parser;
+      return (own[at] ??= refusing(read, name));
+    },
+  };
+  directs.set(q, known);
+  return known;
+}
+
+/** The rows of a statement in one pass: postgres.js builds each as an object of its columns by their names, with Reylo's own readers. A migration may have moved, dropped or added one since the build, which the result's names tell. */
+async function jsObjects(q: Q, bound: Bound, pending: AnyClient, direct: Direct): Promise<unknown[]> {
+  const { names, reader } = direct;
+  const rows: any = await going(pending.parsers(reader).transform(false));
+  const columns: { name: string; type: number }[] = rows.columns ?? [];
+  const changed = retypedColumns(q, columns.map((f) => ({ name: f.name, dataTypeID: f.type })));
+  if (changed.length) retyped(q, bound, changed);
+  if (direct.failed) for (const row of rows) for (const name of names) if (row[name] instanceof Refused) throw row[name].error;
+  if (!rows.length || (names.length === columns.length && names.every((name, i) => name === columns[i]!.name))) return Array.from(rows);
+  if (!names.some((name) => columns.some((f) => f.name === name))) throw new DecodeError(`The result has none of the statement's columns (${names.join(", ")}): it has ${columns.map((f) => f.name).join(", ")}.`);
+  return Array.from(rows, (row: any) => q.row!(names.map((name) => (Object.hasOwn(row, name) ? row[name] : undefined))));
+}
+
 async function jsRows(c: AnyClient, on: AnyClient, q: Q, bound: Bound, pending: AnyClient): Promise<unknown[]> {
+  const direct = !bound.given && ownParsers(pending) && directOf(q);
+  if (direct) return jsObjects(q, bound, pending, direct);
   const rows = await jsTexts(pending), { fields, renamed } = jsFields(c, q, pending, rows);
   return fromTexts(q, rows, fields, c, async (sql) => await jsTexts(on.unsafe(sql)), bound, renamed);
 }

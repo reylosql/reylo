@@ -1,0 +1,1 @@
+select u.id, c.doc from users u left join lateral (select p.title as by_title, json_object('title', p.title, 'total', sum(p.score)) as doc from posts p where p.user_id = u.id group by 1 order by by_title limit 1) c on true

@@ -4,7 +4,7 @@
 
 use super::*;
 use reylo_engine_core::schema::postgres_text_in_json;
-use reylo_engine_core::types::{DecimalType, Field, FloatType, IntegerType, JsonEncodedType, StructType, TupleType};
+use reylo_engine_core::types::{DecimalType, Field, FloatType, JsonEncodedType, StructType, TupleType};
 
 /// What reads a value inside a document.
 #[derive(Clone)]
@@ -43,6 +43,10 @@ impl Shape {
             Shape::Vec(s) => {
                 let inner = s.reader();
                 quote!(#document::List<#inner>)
+            }
+            Shape::Nested(s) => {
+                let inner = s.reader();
+                quote!(#document::List<#document::Nested<#inner>>)
             }
         }
     }
@@ -89,7 +93,11 @@ impl Types {
                 Ok(if null { Shape::Option(Box::new(shape)) } else { shape })
             }
             Kind::Union(u) if t.label.is_none() => self.one_of(&u.members, t, place),
-            Kind::Array(a) if self.plain_array(t) => Ok(Shape::Vec(Box::new(self.slot(&a.element.ty, a.element.nullable, &place.item())?))),
+            Kind::Array(a) if self.plain_array(t) => {
+                let element = Box::new(self.slot(&a.element.ty, a.element.nullable, &place.item())?);
+                // JSON writes an element that is a whole array as it does a list of the next dimension.
+                Ok(if self.nests(t) && !self.of_whole_arrays(t) { Shape::Nested(element) } else { Shape::Vec(element) })
+            }
             Kind::Tuple(tuple) => self.tuple(tuple, t, place),
             Kind::Struct(s) if !(postgres && postgres_text_in_json(t)) => self.object(t, s, place),
             Kind::Map(m) if t.label.is_none() => {
@@ -295,7 +303,8 @@ impl Types {
                 return self.value(&Kind::Tuple(TupleType { elements, optional_elements: vec![], rest: None }).into(), place, Use::Inside);
             }
             let Slot { ty, nullable } = merged(lists.iter().flatten());
-            return Ok(Shape::Vec(Box::new(self.slot(&ty, nullable, &place.item())?)));
+            let element = Box::new(self.slot(&ty, nullable, &place.item())?);
+            return Ok(if members.iter().all(|m| self.nests(m) && !self.of_whole_arrays(m)) { Shape::Nested(element) } else { Shape::Vec(element) });
         }
         if let Some(objects) = members.iter().map(|m| self.fields(m)).collect::<Option<Vec<_>>>() {
             let mut fields: Vec<Field> = Vec::new();
@@ -378,11 +387,8 @@ impl Types {
             }
             (true, _) if decimal => Kind::Decimal(DecimalType::default()),
             _ => {
-                let unsigned = integers.iter().all(|(_, unsigned)| *unsigned);
-                // An unsigned one beside a signed one needs a bit for the sign.
-                let bits = integers.iter().map(|(bits, un)| if *un && !unsigned { bits + 1 } else { *bits }).max().unwrap_or(64);
-                let Some(bits) = [8, 16, 32, 64].into_iter().find(|width| bits <= *width) else { return Ok(number) };
-                Kind::Integer(IntegerType { bits: Some(bits), unsigned, ..IntegerType::default() })
+                let Some(holds) = holding(integers.iter().copied()) else { return Ok(number) };
+                Kind::Integer(holds)
             }
         };
         self.value(&kind.into(), place, Use::Inside)

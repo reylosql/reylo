@@ -4,7 +4,7 @@ namespace names.tests
 priv fn url() -> str needs { std.sys.Env } { std.sys.Env.var("NAMES_URL").unwrap_or("NAMES_URL is not set, as run.sh does") }
 
 test "a name is its column's, whatever it means to Blood" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
         let pool = sql.pg.Pool.open_url(url())?
         defer pool.close()
         provide { sql.pg.Pooled(pool) } {
@@ -30,7 +30,7 @@ test "a name is its column's, whatever it means to Blood" {
 }
 
 test "a member or a key no alias can change is spelled as Blood can" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
         let pool = sql.pg.Pool.open_url(url())?
         defer pool.close()
         provide { sql.pg.Pooled(pool) } {

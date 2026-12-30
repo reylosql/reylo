@@ -1,0 +1,1 @@
+select u.id, d.doc, e.doc as other from users u join (select id, json_object('id', id) as doc from users) d on d.id = u.id left join (select id, json_object('id', id) as doc from users where id > 1) e on e.id = u.id

@@ -68,32 +68,24 @@ func (m *mapper) inQuotes(t *Type) bool {
 // say which type one came from. nil is for those no type holds.
 func (m *mapper) oneOf(t *Type) *Type {
 	var texts, integers, decimals, floats int
-	var signed, unsigned int // the widest of each
 	for _, one := range t.Members {
 		switch one = valueKind(one); {
 		case m.inQuotes(one):
 			texts++
 		case one.Kind == "integer" && one.Bits > 0 && one.Bits <= 64:
 			integers++
-			if one.Unsigned {
-				unsigned = max(unsigned, one.Bits)
-			} else {
-				signed = max(signed, one.Bits)
-			}
 		case one.Kind == "decimal":
 			decimals++
 		case one.Kind == "float":
 			floats++
 		}
 	}
+	whole := t.integer()
 	switch n := len(t.Members); {
 	case texts == n:
 		return &Type{Kind: "string"}
-	case integers == n && signed == 0:
-		return &Type{Kind: "integer", Bits: unsigned, Unsigned: true}
-	case integers == n && 2*unsigned <= 64:
-		// A signed type of twice an unsigned one's width holds it.
-		return &Type{Kind: "integer", Bits: max(signed, 2*unsigned)}
+	case whole != nil:
+		return whole
 	case integers+decimals == n:
 		return &Type{Kind: "decimal", Label: "numeric"}
 	case integers+decimals+floats == n:

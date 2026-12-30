@@ -6,7 +6,9 @@
  */
 export const PAGE_SECTIONS: Record<string, readonly string[]> = {
   'typescript.mdx': ['01-setup.mdx'],
+  'typescript-client.mdx': ['02a-client.mdx'],
   'typescript-api.mdx': ['02-usage.mdx'],
+  'typescript-adapters.mdx': ['02a-adapters.mdx'],
   'typescript-primitives.mdx': ['02d-primitives.mdx'],
   'typescript-inference.mdx': ['02b-parameters.mdx'],
   'typescript-dynamic-queries.mdx': ['02c-clauses.mdx'],
