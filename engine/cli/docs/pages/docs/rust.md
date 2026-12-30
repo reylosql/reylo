@@ -35,7 +35,7 @@ To use Reylo in Rust, you'll need:
   - **MySQL** 8.0.38 or later
   - **SQLite**
 
-ClickHouse and SQL Server work from TypeScript only, since sqlx has no driver for either.
+SQL Server and ClickHouse aren't supported in Rust yet.
 
 ### Install
 
@@ -293,6 +293,8 @@ A parameter can't be a Postgres row value, such as `:user::users`, since Postgre
 select input.owner from :input::row(owner users) as input
 ```
 
+A member holds only what its type does. A decimal finer than `numeric(12,2)` is an error, and a time finer than `timestamptz(3)` is cut.
+
 ### Results
 
 What `.run()` returns follows the statement's cardinality:
@@ -473,6 +475,31 @@ How other JSON reads:
 - **Numbers that may be an integer or a float** become `serde_json::Number`, which keeps whichever was written. Examples are a SQLite `BIGINT` column (which may hold a `REAL`) and `sum()`.
 - **Any other JSON** becomes `serde_json::Value`, including unions like string-or-number.
 - **Decimals** fail to compile in JSON whose shape Reylo infers, because no Rust float holds one exactly. That's true even if you read the JSON as `serde_json::Value`, narrow the decimal to listed values, or have Postgres's `"NaN"` text beside it. JSON Reylo can't type does compile, and `serde_json` rounds its decimals to `f64`. In either case, cast decimals to text inside the JSON.
+
+### JSON parameters
+
+A JSON Schema in a parameter's cast types it. Before sending anything, `.run()` checks the value against it and fills in its defaults:
+
+```rust
+use sqlx::types::Json;
+
+#[reylo::sqlx::sql(r#"
+    insert into clicks (point) values (:point::jsonb('{
+      "type": "object",
+      "properties": {
+        "x": { "type": "integer", "minimum": 0 },
+        "y": { "type": "integer", "minimum": 0 }
+      },
+      "required": ["x", "y"],
+      "additionalProperties": false
+    }'))
+"#)]
+pub mod record_click {}
+
+let point = Json(record_click::Point { x: -1, y: 20 });
+record_click::Query { point }.run(&pool).await?;
+// error: the parameter point at /x must be at least 0
+```
 
 ### Errors
 
@@ -666,7 +693,6 @@ What Reylo for Rust can't do yet, and what to do instead:
 | A Postgres array of two or more dimensions. Setting `allow_nested_arrays` doesn't change this | Read it as JSON with `to_jsonb(col)` |
 | A `NULL` inside an array parameter | Take the rows in a `::rows(…)` |
 | A JSON key that's missing and one that's `null` are both `None` | Read the column as text |
-| A JSON parameter isn't checked against the JSON Schema in its cast | Add a `CHECK` to the column |
 | A decimal inside JSON whose shape Reylo infers | Cast it to text inside the JSON |
 
 Some values have no Rust equivalent. Reading one is an error that names the column, and a cast in the statement reads it:

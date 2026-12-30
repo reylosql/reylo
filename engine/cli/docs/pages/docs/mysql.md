@@ -169,7 +169,7 @@ select id, user_id from orders where user_id = :user
 This works for single-column primary keys that are integers, `char`, or `varchar`. Boolean `tinyint(1)` keys stay plain. Each key is named `table.column` in the current database.
 
 - **Parameters.** A parameter takes the key's ID type when you write it to the column, or compare the two with `=`, `<>`, `in`, or `not in`.
-- **Where parameters stay plain.** Inside a subquery in `where`, and in the filters of an `insert … select`.
+- **Where parameters stay plain.** Inside a subquery in `where`.
 - **Joins.** Name the table in the filters of a joined `update` or `delete`, or of a join inside a `union` or a derived table, as in `p.writer = :user`. Otherwise, the parameter stays plain.
 
 Pass a plain value or an ID of the right type. Composite and alternate unique keys keep plain types. So do casts, expressions, and views. An ID widened to a plain primitive loses the distinction. To turn the check off, set [`js.brand_ids`](https://reylo.dev/docs/configuration#jsbrand_ids) to `false`.
@@ -722,7 +722,7 @@ limit :n
 
 ```ts
 // Params
-{ after: number; n: number }
+{ after: number; n: number | bigint | string }
 // Returns
 { name: string }[]
 ```
@@ -748,6 +748,8 @@ select id from orders where placed_at > :since
 A `BINARY`, `VARBINARY`, or `BLOB` parameter takes only a `Uint8Array`. It rejects base64 or hex text, which MySQL would store as the text's own bytes. Decode the text into a `Uint8Array` first.
 
 In an upsert with `::rows(…)`, a binary column already holds the bytes. Write `on duplicate key update data = p.data`, without `unhex()`.
+
+For a column with a default, whose key a row may leave out, write `on duplicate key update role = values(role)`. Reading `p.role` is a type error, since it's `NULL` in such a row and not the default.
 
 - A JSON parameter is sent as JSON, so a string is stored as a JSON string. A `'{"a":1}'` becomes `"{\"a\":1}"`.
 - MySQL reads JSON as a document only when it's written to a column, passed to a JSON function, or cast. Anywhere else, as in `json_set(doc, '$.name', :name)`, it would store the text as a string. There, the query is a type error until you cast the parameter: `:name::json`.
