@@ -149,10 +149,10 @@ fn postgres(t: &Value, codecs: &BloodCodecs) -> Ty {
         "float" => Ty::new("f64", Read::FromVal, "sql.real(@)").with_text("\"${@}\"", Read::By("reylo_float")),
         "bytes" if label == "bytea" => Ty::new("Vec<u8>", Read::FromVal, "sql.bytes(@.view_of())").with_text("reylo_hex(@)", Read::By("reylo_bytes")),
         "uuid" if codecs.uuid != Some(BloodUuid::Text) => Ty::text("std.Uuid", Read::By("reylo_uuid"), "@.text()", Read::By("reylo_uuid")),
-        "date" => dated("date", codecs, t).unwrap_or_else(text),
-        "time" if t["offset"] != true => dated("time", codecs, t).unwrap_or_else(text),
-        "datetime" => dated("timestamp", codecs, t).unwrap_or_else(text),
-        "instant" => dated("timestamptz", codecs, t).unwrap_or_else(text),
+        "date" => dated("date", codecs).unwrap_or_else(text),
+        "time" if t["offset"] != true => dated("time", codecs).unwrap_or_else(text),
+        "datetime" => dated("timestamp", codecs).unwrap_or_else(text),
+        "instant" => dated("timestamptz", codecs).unwrap_or_else(text),
         // `decimal.Decimal` holds 28 digits, and refuses a value of more.
         "decimal" if codecs.decimal != Some(BloodDecimal::Text) => {
             Ty::text("decimal.Decimal", Read::By("reylo_decimal"), "@.to_str()", Read::By("reylo_decimal"))
@@ -167,11 +167,7 @@ fn postgres(t: &Value, codecs: &BloodCodecs) -> Ty {
         "union" if label == "cidr" && codecs.inet == Some(BloodInet::Typed) => Ty::text("trie.IpNet", Read::By("reylo_network"), "@.text()", Read::By("reylo_network")),
         // Hours at most: a month or a day has no fixed length, and an interval of either is refused.
         "duration" if codecs.duration == Some(BloodDuration::Typed) => {
-            let kept = match tick(t) {
-                1000 => "@.ns / 1000".to_string(),
-                tick => format!("@.ns / {tick} * {}", tick / 1000),
-            };
-            Ty::text("std.time.Duration", Read::By("reylo_duration"), &format!("\"${{{kept}}} microseconds\""), Read::By("reylo_duration"))
+            Ty::text("std.time.Duration", Read::By("reylo_duration"), "\"${@.ns / 1000} microseconds\"", Read::By("reylo_duration"))
         }
         // The driver hands every other type over as the text Postgres writes.
         _ => text(),
@@ -183,24 +179,14 @@ fn text() -> Ty {
     Ty::new("str", Read::FromVal, "sql.text(@)").with_text("@.clone()", Read::FromVal)
 }
 
-/// The nanoseconds of the finest time a type keeps, `time(3)`'s millisecond: Postgres rounds a finer
-/// one, so one is cut to it.
-fn tick(t: &Value) -> u64 {
-    let seconds = t["tick"].as_str().unwrap_or("1/1000000");
-    let (whole, parts) = seconds.split_once('/').unwrap_or((seconds, "1"));
-    let nanoseconds = whole.parse::<u64>().ok().zip(parts.parse::<u64>().ok()).map(|(whole, parts)| whole * 1_000_000_000 / parts.max(1));
-    nanoseconds.filter(|n| *n >= 1000).unwrap_or(1000)
-}
-
 /// A date's or a time's type, by Postgres's name for it, unless the project reads it as text.
-fn dated(name: &str, codecs: &BloodCodecs, t: &Value) -> Option<Ty> {
-    let tick = tick(t);
+fn dated(name: &str, codecs: &BloodCodecs) -> Option<Ty> {
     let own = |blood: &str, read: &'static str, text: &str| Some(Ty::text(blood, Read::By(read), text, Read::By(read)));
     match name {
         "date" if codecs.date != Some(BloodDate::Text) => own("std.time.Date", "reylo_date", "std.time.format_date(@)"),
-        "time" if codecs.time != Some(BloodTime::Text) => own("std.time.TimeOfDay", "reylo_time", &format!("reylo_time_text(@, {tick})")),
-        "timestamp" if codecs.datetime != Some(BloodDateTime::Text) => own("std.time.DateTime", "reylo_datetime", &format!("reylo_datetime_text(@, {tick})")),
-        "timestamptz" if codecs.instant != Some(BloodInstant::Text) => own("std.time.Timestamp", "reylo_timestamp", &format!("\"${{reylo_datetime_text(std.time.utc(@), {tick})}}Z\"")),
+        "time" if codecs.time != Some(BloodTime::Text) => own("std.time.TimeOfDay", "reylo_time", "reylo_time_text(@)"),
+        "timestamp" if codecs.datetime != Some(BloodDateTime::Text) => own("std.time.DateTime", "reylo_datetime", "reylo_datetime_text(@)"),
+        "timestamptz" if codecs.instant != Some(BloodInstant::Text) => own("std.time.Timestamp", "reylo_timestamp", "\"${reylo_datetime_text(std.time.utc(@))}Z\""),
         _ => None,
     }
 }
@@ -219,7 +205,7 @@ fn sqlite(t: &Value, codecs: &BloodCodecs) -> Ty {
     // Reylo for Rust reads one, and refuses a number, which counts seconds, milliseconds or days. A
     // `check (typeof(…) = 'text')` makes it a string of that declared name.
     if let ("string" | "union", Some(name)) = (kind(t), t["label"].as_str().and_then(sqlite_date)) {
-        return dated(name, codecs, t).unwrap_or_else(self::text);
+        return dated(name, codecs).unwrap_or_else(self::text);
     }
     if let ("string" | "union", Some("uuid")) = (kind(t), t["label"].as_str().map(sqlite_name).as_deref()) {
         return if codecs.uuid == Some(BloodUuid::Text) { self::text() } else { Ty::new("std.Uuid", Read::By("reylo_sqlite_uuid"), "sql.text(@.text())") };
@@ -702,21 +688,6 @@ mod tests {
         ] {
             let refused = held(schema).unwrap_err();
             assert!(refused.starts_with(&format!("the JSON Schema has {what}, which no Blood type holds a value to")), "{refused}");
-        }
-    }
-
-    #[test]
-    fn a_time_is_cut_to_what_its_type_keeps() {
-        let own = BloodCodecs { duration: Some(BloodDuration::Typed), ..Default::default() };
-        for (t, bind) in [
-            (json!({"kind": "time", "tick": "1/1000"}), "sql.text(reylo_time_text(p.x, 1000000))"),
-            (json!({"kind": "time"}), "sql.text(reylo_time_text(p.x, 1000))"),
-            (json!({"kind": "datetime", "tick": "1"}), "sql.text(reylo_datetime_text(p.x, 1000000000))"),
-            (json!({"kind": "instant", "tick": "1/100"}), "sql.text(\"${reylo_datetime_text(std.time.utc(p.x), 10000000)}Z\")"),
-            (json!({"kind": "duration", "tick": "1/1000000"}), "sql.text(\"${p.x.ns / 1000} microseconds\")"),
-            (json!({"kind": "duration", "tick": "1/10"}), "sql.text(\"${p.x.ns / 100000000 * 100000} microseconds\")"),
-        ] {
-            assert_eq!(postgres(&t, &own).param(&json!({}), "p.x").1, bind);
         }
     }
 

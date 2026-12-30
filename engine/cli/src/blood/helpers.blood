@@ -206,10 +206,10 @@ priv fn reylo_time(v: sql.Val) -> std.time.TimeOfDay fails { sql.Error } {
     reylo_clock(s)?
 }
 
-/// A time cut to the tick its type keeps, in nanoseconds. Postgres would round a finer one up, as
-/// far as `24:00:00`.
-priv fn reylo_time_text(t: std.time.TimeOfDay, tick: u32) -> str {
-    let cut = std.time.TimeOfDay { hour: t.hour, minute: t.minute, second: t.second, nano: std.time.Nano(t.nano - t.nano % tick) }
+/// Postgres keeps microseconds, and would round a finer time up, as far as `24:00:00`: what is
+/// finer is cut.
+priv fn reylo_time_text(t: std.time.TimeOfDay) -> str {
+    let cut = std.time.TimeOfDay { hour: t.hour, minute: t.minute, second: t.second, nano: std.time.Nano(t.nano - t.nano % 1000) }
     "$cut"
 }
 
@@ -225,7 +225,7 @@ priv fn reylo_datetime(v: sql.Val) -> std.time.DateTime fails { sql.Error } {
     std.time.DateTime { date: reylo_day(s[0..at].clone())?, time: reylo_clock(s[at + 1..n].clone())? }
 }
 
-priv fn reylo_datetime_text(t: std.time.DateTime, tick: u32) -> str { "${t.date}T${reylo_time_text(t.time, tick)}" }
+priv fn reylo_datetime_text(t: std.time.DateTime) -> str { "${t.date}T${reylo_time_text(t.time)}" }
 
 /// Postgres writes an offset as `+00`, `+05:30` or, before standard time, `-07:52:58`. SQLite's
 /// own functions write none, for UTC.
