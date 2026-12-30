@@ -1,0 +1,3 @@
+coalesced.sql: many () -> { id: int4, due: public.urgency('now' | 'later')? } key (id)
+column.sql: many () -> { title: text(¬NUL) }
+filtered.sql: many () -> { g: int4, last: int4? } key (g)

@@ -1,0 +1,1 @@
+select array(select coalesce(u, 0) from unnest(array[1, 2]) as u (x) group by rollup (coalesce(x, 0))) as ns, (select json_agg(n) from (select coalesce(u, 0) as n from unnest(array[1]) as u (x) group by rollup (coalesce(x, 0))) s) as j

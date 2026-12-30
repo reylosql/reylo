@@ -596,12 +596,12 @@ impl<'q> Reader<'q, '_> {
             }
             N::TypeCast(cast) => {
                 let name = cast.type_name.as_ref()?;
-                if !name.typmods.is_empty() || !name.array_bounds.is_empty() || name.setof || name.pct_type {
+                if !name.typmods.is_empty() {
                     return None;
                 }
                 // Only a type that keeps a constant as written, NULL's too: `null::"char"` makes the
                 // type a union's other arms are read as, which cuts `'abc'` to `'a'`.
-                let (name, target) = crate::infer::builtin_name(&name.names).and_then(|name| KEEPS.iter().find(|(kept, _)| *kept == name)).copied()?;
+                let (name, target) = crate::infer::scalar_name(name).and_then(|name| KEEPS.iter().find(|(kept, _)| *kept == name)).copied()?;
                 let known = self.expr(cast.arg.as_deref()?, query)?;
                 if let Some(ty) = known.ty {
                     // A cast from one type to another that keeps each value, and the built-in one, where a

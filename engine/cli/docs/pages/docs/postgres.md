@@ -1004,6 +1004,8 @@ from orders o
 join users u on u.id = o.user_id
 ```
 
+Fields are matched by name, so two databases can declare a type's fields in a different order. Restart your app after a migration that reorders them.
+
 Two fields of one row can't share a name, since JavaScript keeps only one of them. Rename one.
 
 An array of whole rows comes back as an array of objects. Each field is read as a column is. Rows of a subquery work too, though Postgres itself types them only as `record`. Nest them to any depth:

@@ -21,3 +21,7 @@ insert into listed values (1, 'ab', 'a', '{a}', 'ab');
 create collation caseless (provider = icu, locale = 'und-u-ks-level2', deterministic = false);
 create table loose (id int primary key, status text collate caseless check (status in ('open', 'paid')));
 insert into loose values (1, 'OPEN');
+-- A cast to an array reads a text, and the array's own text is how Postgres writes what it read, so a CHECK
+-- over it compares neither the text the row holds nor an element.
+create table array_texts (id int primary key, labels text check ((labels::text[])::text = '{a}'), tags text[] check (tags::text in ('{a}', '{b}')));
+insert into array_texts values (1, '{ a }', '{a}'), (2, '{"a"}', '{b}');
