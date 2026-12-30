@@ -669,9 +669,10 @@ What Reylo for Rust can't do yet, and what to do instead:
 | A JSON parameter isn't checked against the JSON Schema in its cast | Add a `CHECK` to the column |
 | A decimal inside JSON whose shape Reylo infers | Cast it to text inside the JSON |
 
-Some values have no Rust equivalent. Reading one is an error that names the column, and casting the column to text reads it:
+Some values have no Rust equivalent. Reading one is an error that names the column, and a cast in the statement reads it:
 
 - **Dates and times.** `infinity`, `24:00:00`, and MySQL's `0000-00-00`. Years past 9999 too, except with `chrono`.
+- **Booleans.** Anything but 0 and 1 in a MySQL `TINYINT(1)` or a SQLite `BOOLEAN`.
 - **Decimals.** `NaN` and `Infinity`. With `rust_decimal`, anything past 28 digits too.
 - **Intervals with `jiff`.** One whose parts differ in sign, such as `1 mon -1 day`.
 - **Ranges.** An empty range.
