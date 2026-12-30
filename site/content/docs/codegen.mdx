@@ -106,6 +106,7 @@ How `reylo generate` runs generators:
 - **Single pass.** Reylo analyzes your schema and queries once for all your custom generators. Generators run one at a time, in name order, or in the order of your `-g` flags.
 - **Query discovery.** Reylo skips `node_modules`, build folders, git-ignored files, and its own `dir` folder, unless you name them directly. A project with no `.sql` files still runs, with `queries: []`.
 - **Query errors.** Any diagnostic in a `.sql` file prints to stderr, and the command exits 1 without running your custom generators. An entry that runs a built-in command, like `reylo generate:typescript`, still runs.
+- **An unreachable database.** The command exits 2. The built-in commands do too, unless `reylo/.cache/` has every query's types from an earlier run.
 
 ## Custom generators [#custom-codegen]
 

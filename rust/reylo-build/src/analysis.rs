@@ -116,6 +116,44 @@ fn session<C, D>(cell: &'static Mutex<Option<Session<C, D>>>, url: &str, require
     }
     guard
 }
+/// Why a statement has no analysis, and whether that is because its database gave no answer
+/// ([`Failure::unreachable`]) and the cache held none, where `reylo generate:rust-sqlx` exits with 2.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Unanalyzed {
+    pub message: String,
+    pub unreachable: bool,
+}
+
+impl Unanalyzed {
+    fn unreachable(message: String) -> Unanalyzed {
+        Unanalyzed { message, unreachable: true }
+    }
+}
+
+impl From<String> for Unanalyzed {
+    fn from(message: String) -> Unanalyzed {
+        Unanalyzed { message, unreachable: false }
+    }
+}
+
+impl From<reylo_engine::HostError> for Unanalyzed {
+    fn from(e: reylo_engine::HostError) -> Unanalyzed {
+        Unanalyzed { unreachable: e.kind.gone(), message: e.to_string() }
+    }
+}
+
+impl From<reylo_engine::ReplayError<reylo_engine::HostError>> for Unanalyzed {
+    fn from(e: reylo_engine::ReplayError<reylo_engine::HostError>) -> Unanalyzed {
+        Unanalyzed { unreachable: matches!(&e, reylo_engine::ReplayError::Host(host) if host.kind.gone()), message: e.to_string() }
+    }
+}
+
+impl std::fmt::Display for Unanalyzed {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(&self.message)
+    }
+}
+
 impl Dialect {
     fn name(self) -> &'static str {
         match self {
@@ -169,14 +207,14 @@ impl Dialect {
 /// session whose DateStyle is not ISO's, for `.run()` in TypeScript, which reads a date as the
 /// text the session writes; sqlx reads it in the binary format, which no DateStyle changes, so a
 /// build leaves that error out.
-pub fn analyze(dir: &Path, sql: &str) -> Result<(Dialect, Value), String> {
+pub fn analyze(dir: &Path, sql: &str) -> Result<(Dialect, Value), Unanalyzed> {
     analyze_on(dir, dir, sql, None)
 }
 
 /// [`analyze`], with a relative `REYLO_CONFIG` and every path a message names read from `cwd`, on the
 /// database `url` names in place of the project's, whose own is then never read:
 /// `reylo generate:rust-sqlx --url`.
-pub fn analyze_on(dir: &Path, cwd: &Path, sql: &str, url: Option<&str>) -> Result<(Dialect, Value), String> {
+pub fn analyze_on(dir: &Path, cwd: &Path, sql: &str, url: Option<&str>) -> Result<(Dialect, Value), Unanalyzed> {
     let (dialect, mut analysis) = recorded(dir, cwd, sql, url)?;
     if let Some(diagnostics) = analysis["diagnostics"].as_array_mut() {
         diagnostics.retain(fails);
@@ -185,17 +223,17 @@ pub fn analyze_on(dir: &Path, cwd: &Path, sql: &str, url: Option<&str>) -> Resul
 }
 
 /// The analysis of `sql` as `reylo/.cache/` records it, and the database it is for.
-fn recorded(dir: &Path, cwd: &Path, sql: &str, url: Option<&str>) -> Result<(Dialect, Value), String> {
+fn recorded(dir: &Path, cwd: &Path, sql: &str, url: Option<&str>) -> Result<(Dialect, Value), Unanalyzed> {
     let located = locate(dir, cwd, url)?;
     let queries = located.cache.join("queries");
     let Some(url) = located.url.clone() else {
         if located.require_live {
-            return Err(format!("REYLO_REQUIRE_LIVE=1: {}", located.missing));
+            return Err(format!("REYLO_REQUIRE_LIVE=1: {}", located.missing).into());
         }
         // No URL, or an offline build: whichever database the cache holds an analysis of the
         // statement for, since the database a build elsewhere names (CI's, a container's) is never
         // the one the entries were recorded on.
-        let Some((dialect, mut entry)) = offline_any_dialect(&queries, sql) else { return Err(located.missing) };
+        let Some((dialect, mut entry)) = offline_any_dialect(&queries, sql) else { return Err(located.missing.into()) };
         unverified(&located, &located.source, &entry);
         return Ok((dialect, entry["analysis"].take()));
     };
@@ -219,7 +257,7 @@ fn recorded(dir: &Path, cwd: &Path, sql: &str, url: Option<&str>) -> Result<(Dia
             mysql(&located, &queries, sql, guard.as_mut().expect("made by session")).await
         })?,
         #[allow(unreachable_patterns)]
-        off => return Err(off.off()),
+        off => return Err(off.off().into()),
     };
     Ok((dialect, analysis))
 }
@@ -336,7 +374,7 @@ pub fn watched(dir: &Path, cwd: &Path) -> Vec<PathBuf> {
 }
 
 #[cfg(feature = "postgres")]
-async fn postgres(located: &Located, queries: &Path, sql: &str, session: &mut Session<Driven, reylo_engine::clients::tokio_postgres::Describe>) -> Result<Value, String> {
+async fn postgres(located: &Located, queries: &Path, sql: &str, session: &mut Session<Driven, reylo_engine::clients::tokio_postgres::Describe>) -> Result<Value, Unanalyzed> {
     let statement = statement_key(Dialect::Postgres, sql).expect("the feature builds the engine");
     let server = server(&session.url);
     let own = queries.join(format!("{statement}-{}.json", &sha256(&server)[..16]));
@@ -356,10 +394,10 @@ async fn postgres(located: &Located, queries: &Path, sql: &str, session: &mut Se
         let client = match postgres_client(&mut session.conn, &session.url).await {
             Ok(client) => client,
             Err(Failure::Unreachable(why)) => return offline(located, queries, &statement, &server, false, &located.cannot_connect(&session.url, &why)),
-            Err(other) => return Err(other.to_string()),
+            Err(other) => return Err(Unanalyzed::unreachable(other.to_string())),
         };
         // A lock timeout retires the session (`Driven::retired`): the next statement opens another.
-        let analysis = client.analyze(None, sql, &mut session.answers).await.map_err(|e| e.to_string())?;
+        let analysis = client.analyze(None, sql, &mut session.answers).await?;
         let now = postgres_schema(session).await;
         if matches!(now, Ok(Err(_))) {
             // The database gone: the next statement tries it again, rather than a minute offline, with
@@ -379,13 +417,13 @@ async fn postgres(located: &Located, queries: &Path, sql: &str, session: &mut Se
 /// The schema read now, which the session learns, or why the database could not be reached; the
 /// outer error is the build's (a refused login, a URL's bad TLS settings, a failed query).
 #[cfg(feature = "postgres")]
-async fn postgres_schema(session: &mut Session<Driven, reylo_engine::clients::tokio_postgres::Describe>) -> Result<Result<Schema, String>, String> {
+async fn postgres_schema(session: &mut Session<Driven, reylo_engine::clients::tokio_postgres::Describe>) -> Result<Result<Schema, String>, Unanalyzed> {
     let at = SystemTime::now();
     let schema = match postgres_client(&mut session.conn, &session.url).await {
-        Ok(client) => Ok(client.schema_now().await.map_err(|e| e.to_string())?),
+        Ok(client) => Ok(client.schema_now().await?),
         // Out of reach: the cache answers.
         Err(Failure::Unreachable(why)) => Err(why),
-        Err(other) => return Err(other.to_string()),
+        Err(other) => return Err(Unanalyzed::unreachable(other.to_string())),
     };
     session.learned(schema.clone(), at);
     Ok(schema)
@@ -408,7 +446,7 @@ async fn postgres_client<'c>(conn: &'c mut Option<Driven>, url: &str) -> Result<
 }
 
 #[cfg(feature = "mysql")]
-async fn mysql(located: &Located, queries: &Path, sql: &str, session: &mut Session<Mysql, reylo_engine::clients::mysql_async::Describe>) -> Result<Value, String> {
+async fn mysql(located: &Located, queries: &Path, sql: &str, session: &mut Session<Mysql, reylo_engine::clients::mysql_async::Describe>) -> Result<Value, Unanalyzed> {
     let statement = statement_key(Dialect::Mysql, sql).expect("the feature builds the engine");
     let server = server(&session.url);
     let own = queries.join(format!("{statement}-{}.json", &sha256(&server)[..16]));
@@ -428,7 +466,7 @@ async fn mysql(located: &Located, queries: &Path, sql: &str, session: &mut Sessi
         let (conn, results) = match mysql_conn(&mut session.conn, &session.url).await {
             Ok(conn) => conn,
             Err(Failure::Unreachable(why)) => return offline(located, queries, &statement, &server, false, &located.cannot_connect(&session.url, &why)),
-            Err(other) => return Err(other.to_string()),
+            Err(other) => return Err(Unanalyzed::unreachable(other.to_string())),
         };
         let (analysis, spent) = reylo_engine::clients::mysql_async::analyze_holding(conn, results, sql, &mut session.answers).await;
         // A session the analysis spent is closed, and the next statement opens a new one.
@@ -441,7 +479,7 @@ async fn mysql(located: &Located, queries: &Path, sql: &str, session: &mut Sessi
             // The connection may be what failed: the next statement opens a new one.
             session.conn = None;
         }
-        let analysis = analysis.map_err(|e| e.to_string())?;
+        let analysis = analysis?;
         let now = mysql_schema(session).await;
         if matches!(now, Ok(Err(_))) {
             // The database gone: the next statement tries it again, rather than a minute offline, with
@@ -461,7 +499,7 @@ async fn mysql(located: &Located, queries: &Path, sql: &str, session: &mut Sessi
 /// The schema read now, which the session learns, or why the database could not be reached; the
 /// outer error is the build's.
 #[cfg(feature = "mysql")]
-async fn mysql_schema(session: &mut Session<Mysql, reylo_engine::clients::mysql_async::Describe>) -> Result<Result<Schema, String>, String> {
+async fn mysql_schema(session: &mut Session<Mysql, reylo_engine::clients::mysql_async::Describe>) -> Result<Result<Schema, String>, Unanalyzed> {
     let at = SystemTime::now();
     // A kept connection the server has since dropped fails the fingerprint: once more on a new one.
     let kept = session.conn.is_some();
@@ -472,9 +510,9 @@ async fn mysql_schema(session: &mut Session<Mysql, reylo_engine::clients::mysql_
     }
     let schema = match rows {
         Ok(Ok(schema)) => Ok(schema),
-        Ok(Err(e)) => return Err(format!("the schema fingerprint failed: {e}")),
+        Ok(Err(e)) => return Err(Unanalyzed { unreachable: reylo_engine::clients::mysql_async::lost(&e), message: format!("the schema fingerprint failed: {e}") }),
         Err(Failure::Unreachable(why)) => Err(why),
-        Err(other) => return Err(other.to_string()),
+        Err(other) => return Err(Unanalyzed::unreachable(other.to_string())),
     };
     session.learned(schema.clone(), at);
     Ok(schema)
@@ -502,7 +540,7 @@ async fn mysql_conn<'c>(conn: &'c mut Option<Mysql>, url: &str) -> Result<&'c mu
 
 /// `session` is the file's, by the target its URL names, and `now` is when the statement is asked for.
 #[cfg(feature = "sqlite")]
-fn sqlite(located: &Located, queries: &Path, url: &str, sql: &str, session: &mut Session<Sqlite, reylo_engine::clients::rusqlite::Describe>, now: SystemTime) -> Result<Value, String> {
+fn sqlite(located: &Located, queries: &Path, url: &str, sql: &str, session: &mut Session<Sqlite, reylo_engine::clients::rusqlite::Describe>, now: SystemTime) -> Result<Value, Unanalyzed> {
     let statement = statement_key(Dialect::Sqlite, sql).expect("the feature builds the engine");
     let path = PathBuf::from(reylo_engine::project::sqlite_path(url, &located.root).map_err(|_| located.unreadable())?);
     let server = reylo_engine::project::sqlite_name(url, &located.root).map_err(|_| located.unreadable())?;
@@ -522,9 +560,11 @@ fn sqlite(located: &Located, queries: &Path, url: &str, sql: &str, session: &mut
         }
     }
     // rusqlite can append the full URI, including its query, to an open error.
-    let conn = file.open().map_err(|e| match e.sqlite_error() {
-        Some(code) => format!("cannot open {}: {code}", path.display()),
-        None => format!("cannot open {}", path.display()),
+    let conn = file.open().map_err(|e| {
+        Unanalyzed::unreachable(match e.sqlite_error() {
+            Some(code) => format!("cannot open {}: {code}", path.display()),
+            None => format!("cannot open {}", path.display()),
+        })
     })?;
     let mut schema = sqlite_schema(&conn, session, now)?;
     // As it stood before the schema was read, so that a change made meanwhile has it read again.
@@ -536,7 +576,7 @@ fn sqlite(located: &Located, queries: &Path, url: &str, sql: &str, session: &mut
         let analysis = reylo_engine::clients::rusqlite::analyze(&conn, sql, &mut session.answers).map_err(|e| e.to_string())?;
         // The file's schema stamp moves with every change to its schema, so a stamp that moved is a
         // schema that changed in between, even one changed back to the same fingerprint.
-        match moved(&schema, sqlite_schema(&conn, session, now).map(Ok), tries) {
+        match moved(&schema, sqlite_schema(&conn, session, now).map(Ok).map_err(Unanalyzed::from), tries) {
             Moved::No => return remember(&own, entry.as_ref(), Dialect::Sqlite, Some(&schema.fingerprint), &analysis),
             Moved::To(now) => schema = now,
             Moved::Unknown => return remember(&own, entry.as_ref(), Dialect::Sqlite, None, &analysis),
@@ -560,11 +600,11 @@ fn sqlite_schema<C, D>(conn: &rusqlite::Connection, session: &mut Session<C, D>,
 /// and a mistyped host would otherwise build from whichever database was analyzed last. A database
 /// that is a file has no server to mistake: its project built elsewhere, as in a container, names
 /// the same file at another path (`#offlineEntry` in `src/analyze.ts`).
-fn offline(located: &Located, queries: &Path, statement: &str, server: &str, others: bool, found: &str) -> Result<Value, String> {
+fn offline(located: &Located, queries: &Path, statement: &str, server: &str, others: bool, found: &str) -> Result<Value, Unanalyzed> {
     if located.require_live {
-        return Err(format!("REYLO_REQUIRE_LIVE=1: {found}"));
+        return Err(Unanalyzed::unreachable(format!("REYLO_REQUIRE_LIVE=1: {found}")));
     }
-    let entry = offline_entry(queries, statement, server, others).map_err(|next| format!("{}{}; {} {next}.", found[..1].to_uppercase(), &found[1..], located.cache_name()))?;
+    let entry = offline_entry(queries, statement, server, others).map_err(|next| Unanalyzed::unreachable(format!("{}{}; {} {next}.", found[..1].to_uppercase(), &found[1..], located.cache_name())))?;
     unverified(located, found, &entry);
     Ok(entry["analysis"].clone())
 }
@@ -695,7 +735,7 @@ enum Moved {
     Unknown,
 }
 
-fn moved(schema: &Schema, now: Result<Result<Schema, String>, String>, tries: u32) -> Moved {
+fn moved(schema: &Schema, now: Result<Result<Schema, String>, Unanalyzed>, tries: u32) -> Moved {
     match now {
         Ok(Ok(now)) if now == *schema => Moved::No,
         Ok(Ok(now)) if tries < ANALYSES => Moved::To(now),
@@ -707,7 +747,7 @@ fn moved(schema: &Schema, now: Result<Result<Schema, String>, String>, tries: u3
 /// unless it carries an error no analysis is kept with: the server's own rather than the
 /// statement's, or a privilege's, which a grant does not move the schema's fingerprint for
 /// (`reylo_engine::server_errors::kept`).
-fn remember(file: &Path, observed: Option<&Value>, dialect: Dialect, schema: Option<&str>, analysis: &reylo_engine::Analysis) -> Result<Value, String> {
+fn remember(file: &Path, observed: Option<&Value>, dialect: Dialect, schema: Option<&str>, analysis: &reylo_engine::Analysis) -> Result<Value, Unanalyzed> {
     let engine = match dialect {
         Dialect::Postgres => reylo_engine::Dialect::Postgres,
         Dialect::Mysql => reylo_engine::Dialect::Mysql,
@@ -1118,7 +1158,7 @@ mod tests {
             OnSqlite { file: dir.join("app.db"), located, session, now: std::time::SystemTime::now() + super::Duration::from_secs(if settled { 60 } else { 0 }), settled }
         }
 
-        fn ask(&mut self, sql: &str) -> Result<serde_json::Value, String> {
+        fn ask(&mut self, sql: &str) -> Result<serde_json::Value, super::Unanalyzed> {
             super::sqlite(&self.located, &self.located.cache.join("queries"), self.located.url.as_ref().unwrap(), sql, &mut self.session, self.now)
         }
 

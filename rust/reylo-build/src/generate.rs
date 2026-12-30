@@ -41,18 +41,33 @@ pub struct Generator {
 
 /// What stopped a generation: every message, one per line, each naming its file.
 #[derive(Clone, PartialEq, Eq)]
-pub struct Error(String);
+pub struct Error {
+    message: String,
+    unreachable: bool,
+}
+
+impl Error {
+    fn new(message: String) -> Error {
+        Error { message, unreachable: false }
+    }
+
+    /// Whether a database gave no answer, and the cache held none, for a statement. Internal to the CLI.
+    #[doc(hidden)]
+    pub fn unreachable(&self) -> bool {
+        self.unreachable
+    }
+}
 
 impl std::fmt::Display for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
 /// The message itself, so that a build script's `.unwrap()` prints it as written.
 impl std::fmt::Debug for Error {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        f.write_str(&self.0)
+        f.write_str(&self.message)
     }
 }
 
@@ -111,14 +126,14 @@ impl Generator {
 
     fn run_here(self) -> Result<Vec<Written>, Error> {
         let base = if self.build_script {
-            PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").map_err(|_| Error("CARGO_MANIFEST_DIR is not set: reylo_build runs in a build script".into()))?)
+            PathBuf::from(std::env::var("CARGO_MANIFEST_DIR").map_err(|_| Error::new("CARGO_MANIFEST_DIR is not set: reylo_build runs in a build script".into()))?)
         } else {
-            std::env::current_dir().map_err(|e| Error(format!("cannot read the working directory: {e}")))?
+            std::env::current_dir().map_err(|e| Error::new(format!("cannot read the working directory: {e}")))?
         };
         let out = match (&self.out, self.build_script) {
             (Some(out), _) => out.clone(),
             (None, true) => "queries.rs".into(),
-            (None, false) => return Err(Error("name the file to write every module to, as --out src/queries.rs".into())),
+            (None, false) => return Err(Error::new("name the file to write every module to, as --out src/queries.rs".into())),
         };
         let inputs = if !self.inputs.is_empty() {
             self.inputs.clone()
@@ -127,7 +142,7 @@ impl Generator {
         } else {
             default_inputs(&base)?
         };
-        let found = files::gather(&inputs, &base).map_err(|errors| Error(errors.join("\n")))?;
+        let found = files::gather(&inputs, &base).map_err(|errors| Error::new(errors.join("\n")))?;
         let mut errors = Vec::new();
 
         // Every file's module is named first, so that two files of one name fail before any is analyzed.
@@ -146,25 +161,29 @@ impl Generator {
             }
         }
         if !errors.is_empty() {
-            return Err(Error(errors.join("\n")));
+            return Err(Error::new(errors.join("\n")));
         }
 
         let mut modules = Vec::new();
+        let mut unreachable = false;
         let mut options = BTreeMap::new();
         let out = if self.build_script { out } else { files::normal(&base.join(out)) };
         let destination = (!self.build_script).then_some(out.as_path());
         for (name, file) in &named {
             match module(file, &shown(&base, file), &base, &mut options, destination, self.url.as_deref()) {
                 Ok(generated) => modules.push(Module { file: (*file).clone(), name: name.clone(), tokens: generated.tokens, shared: generated.shared }),
-                Err(message) => errors.push(message),
+                Err(why) => {
+                    unreachable |= why.unreachable;
+                    errors.push(why.message);
+                }
             }
         }
         if !errors.is_empty() {
-            return Err(Error(errors.join("\n")));
+            return Err(Error { message: errors.join("\n"), unreachable });
         }
 
         if self.build_script {
-            let out_dir = PathBuf::from(std::env::var("OUT_DIR").map_err(|_| Error("OUT_DIR is not set: reylo_build runs in a build script".into()))?);
+            let out_dir = PathBuf::from(std::env::var("OUT_DIR").map_err(|_| Error::new("OUT_DIR is not set: reylo_build runs in a build script".into()))?);
             let out = out_dir.join(out);
             let written = write(&out, &one_file(&modules, &inputs, &base, &out, true)?)?;
             for input in &inputs {
@@ -207,14 +226,14 @@ struct Module {
 /// at a workspace's root, every member's.
 fn default_inputs(cwd: &Path) -> Result<Vec<String>, Error> {
     let Some(manifest) = cwd.ancestors().map(|d| d.join("Cargo.toml")).find(|m| m.is_file()) else {
-        return Err(Error("no Cargo.toml here or above: name the .sql files, the directories or a glob to read".into()));
+        return Err(Error::new("no Cargo.toml here or above: name the .sql files, the directories or a glob to read".into()));
     };
     let text = std::fs::read_to_string(&manifest).unwrap_or_default();
     let dir = manifest.parent().unwrap_or(cwd);
     if text.lines().any(|line| line.trim() == "[package]") {
         return Ok(vec![dir.join("src").to_string_lossy().into_owned()]);
     }
-    let metadata = cargo_metadata(&manifest).ok_or_else(|| Error(format!("cannot read the members of the workspace {}: name the .sql files, the directories or a glob to read", manifest.display())))?;
+    let metadata = cargo_metadata(&manifest).ok_or_else(|| Error::new(format!("cannot read the members of the workspace {}: name the .sql files, the directories or a glob to read", manifest.display())))?;
     let members: Vec<String> = metadata["packages"]
         .as_array()
         .into_iter()
@@ -225,7 +244,7 @@ fn default_inputs(cwd: &Path) -> Result<Vec<String>, Error> {
         .map(|src| src.to_string_lossy().into_owned())
         .collect();
     if members.is_empty() {
-        return Err(Error(format!("no member of the workspace {} has a src/ directory", manifest.display())));
+        return Err(Error::new(format!("no member of the workspace {} has a src/ directory", manifest.display())));
     }
     Ok(members)
 }
@@ -233,15 +252,15 @@ fn default_inputs(cwd: &Path) -> Result<Vec<String>, Error> {
 /// One statement's module, or the messages that say why it cannot be written, each naming the
 /// file, and the line and column where the engine places it. Its Postgres enum types are the file's
 /// schema modules'.
-fn module(file: &Path, shown: &str, base: &Path, options: &mut BTreeMap<PathBuf, PackageOptions>, destination: Option<&Path>, url: Option<&str>) -> Result<crate::Generated, String> {
+fn module(file: &Path, shown: &str, base: &Path, options: &mut BTreeMap<PathBuf, PackageOptions>, destination: Option<&Path>, url: Option<&str>) -> Result<crate::Generated, analysis::Unanalyzed> {
     let sql = std::fs::read_to_string(file).map_err(|e| format!("{shown}: cannot read it: {e}"))?;
-    let (dialect, analysis) = analysis::analyze_on(project_dir(file), base, &sql, url).map_err(|message| format!("{shown}: {message}"))?;
+    let (dialect, analysis) = analysis::analyze_on(project_dir(file), base, &sql, url).map_err(|why| analysis::Unanalyzed { message: format!("{shown}: {why}"), ..why })?;
     let package = package_dir(file);
     if let Some(diagnostics) = analysis["diagnostics"].as_array().filter(|d| !d.is_empty()) {
-        return Err(diagnostics.iter().map(|d| diagnostic(shown, &sql, d)).collect::<Vec<_>>().join("\n"));
+        return Err(diagnostics.iter().map(|d| diagnostic(shown, &sql, d)).collect::<Vec<_>>().join("\n").into());
     }
     let options = options.entry(package.clone()).or_insert_with(|| crate_options(&package));
-    options.for_target(&package, file, destination).module(dialect, &analysis, true).map_err(|e| format!("{shown}: {e}"))
+    options.for_target(&package, file, destination).module(dialect, &analysis, true).map_err(|e| format!("{shown}: {e}").into())
 }
 
 /// A file's stem as a module's name: its words in snake_case, written raw where that is a keyword
@@ -319,9 +338,9 @@ fn one_file(modules: &[Module], inputs: &[String], base: &Path, out: &Path, buil
     for shared in modules.iter().flat_map(|m| &m.shared) {
         let schema = schemas.entry(shared.schema.clone()).or_default();
         match schema.get(&shared.name) {
-            Some(other) if other.qualified != shared.qualified => return Err(Error(format!("the enum types {} and {} would both be {ENUMS}::{}::{}: rename one in the database, or generate their queries into separate files", other.qualified, shared.qualified, shared.schema, shared.name))),
+            Some(other) if other.qualified != shared.qualified => return Err(Error::new(format!("the enum types {} and {} would both be {ENUMS}::{}::{}: rename one in the database, or generate their queries into separate files", other.qualified, shared.qualified, shared.schema, shared.name))),
             // Queries of different projects read different databases, which can define one type two ways.
-            Some(other) if other.tokens.to_string() != shared.tokens.to_string() => return Err(Error(format!("the enum type {} has different labels in the databases these queries read: generate each project's queries into its own file", shared.qualified))),
+            Some(other) if other.tokens.to_string() != shared.tokens.to_string() => return Err(Error::new(format!("the enum type {} has different labels in the databases these queries read: generate each project's queries into its own file", shared.qualified))),
             _ => {
                 schema.insert(shared.name.clone(), shared);
             }
@@ -329,18 +348,18 @@ fn one_file(modules: &[Module], inputs: &[String], base: &Path, out: &Path, buil
     }
     let mut items = Vec::new();
     for module in modules {
-        let ident = syn::parse_str::<syn::Ident>(&module.name).map_err(|e| Error(e.to_string()))?;
+        let ident = syn::parse_str::<syn::Ident>(&module.name).map_err(|e| Error::new(e.to_string()))?;
         let tokens = enums_from_query(module.tokens.clone());
         let check = if build_script { None } else { Some(check(&module.file, &relative(out.parent().unwrap_or(Path::new("")), &module.file))?) };
         items.push(quote!(pub mod #ident { #check #tokens }));
     }
     let mut tokens = quote!(#(#items)*);
     if !schemas.is_empty() {
-        let enums = syn::parse_str::<syn::Ident>(ENUMS).map_err(|e| Error(e.to_string()))?;
+        let enums = syn::parse_str::<syn::Ident>(ENUMS).map_err(|e| Error::new(e.to_string()))?;
         let schema_modules = schemas
             .iter()
             .map(|(schema, enums)| {
-                let ident = syn::parse_str::<syn::Ident>(schema).map_err(|e| Error(e.to_string()))?;
+                let ident = syn::parse_str::<syn::Ident>(schema).map_err(|e| Error::new(e.to_string()))?;
                 let definitions = enums.values().map(|e| &e.tokens);
                 Ok(quote!(#[doc = " The enum types of one database schema, which the queries' modules name."] pub mod #ident { #(#definitions)* }))
             })
@@ -392,7 +411,7 @@ fn enums_from_query(tokens: TokenStream) -> TokenStream {
 /// `include` (from the generated file) no longer reads as the text it was written from.
 fn check(file: &Path, include: &str) -> Result<TokenStream, Error> {
     // Lines end in LF, whichever way the checkout writes them: `same_text` reads CRLF as LF.
-    let sql = std::fs::read_to_string(file).map_err(|e| Error(format!("cannot read {}: {e}", file.display())))?.replace("\r\n", "\n");
+    let sql = std::fs::read_to_string(file).map_err(|e| Error::new(format!("cannot read {}: {e}", file.display())))?.replace("\r\n", "\n");
     let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
     let message = format!("{name} changed after its module was written: run `reylo generate:rust-sqlx` again");
     Ok(quote! {
@@ -401,7 +420,7 @@ fn check(file: &Path, include: &str) -> Result<TokenStream, Error> {
 }
 
 fn format_file(header: String, tokens: TokenStream) -> Result<String, Error> {
-    let mut file: syn::File = syn::parse2(tokens).map_err(|e| Error(format!("the generated module does not parse: {e}")))?;
+    let mut file: syn::File = syn::parse2(tokens).map_err(|e| Error::new(format!("the generated module does not parse: {e}")))?;
     crate::readable::readable(&mut file);
     Ok(header + &prettyplease::unparse(&file))
 }
@@ -411,13 +430,13 @@ fn format_file(header: String, tokens: TokenStream) -> Result<String, Error> {
 fn write(path: &Path, text: &str) -> Result<Written, Error> {
     match std::fs::read_to_string(path) {
         Ok(old) if old == text => return Ok(Written { path: path.to_path_buf(), changed: false }),
-        Ok(old) if !old.starts_with(MARK) && !OLD_MARKS.iter().any(|mark| old.starts_with(mark)) => return Err(Error(format!("{} exists and reylo generate did not write it: move it, or rename the .sql file", path.display()))),
+        Ok(old) if !old.starts_with(MARK) && !OLD_MARKS.iter().any(|mark| old.starts_with(mark)) => return Err(Error::new(format!("{} exists and reylo generate did not write it: move it, or rename the .sql file", path.display()))),
         _ => {}
     }
     if let Some(dir) = path.parent() {
-        std::fs::create_dir_all(dir).map_err(|e| Error(format!("cannot make {}: {e}", dir.display())))?;
+        std::fs::create_dir_all(dir).map_err(|e| Error::new(format!("cannot make {}: {e}", dir.display())))?;
     }
-    std::fs::write(path, text).map_err(|e| Error(format!("cannot write {}: {e}", path.display())))?;
+    std::fs::write(path, text).map_err(|e| Error::new(format!("cannot write {}: {e}", path.display())))?;
     Ok(Written { path: path.to_path_buf(), changed: true })
 }
 
@@ -533,7 +552,7 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("get_user.rs");
         std::fs::write(&path, "fn main() {}\n").unwrap();
-        assert!(write(&path, &format!("{MARK} from get_user.sql\n")).unwrap_err().0.contains("reylo generate did not write it"));
+        assert!(write(&path, &format!("{MARK} from get_user.sql\n")).unwrap_err().message.contains("reylo generate did not write it"));
         std::fs::remove_file(&path).unwrap();
         let text = format!("{MARK} from get_user.sql\n");
         assert_eq!(write(&path, &text).unwrap().changed, true);

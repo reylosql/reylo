@@ -204,7 +204,7 @@ test("reylo generate:typescript --url types the queries by the database it names
   assert.equal(params("own.ts"), '{ id: Id<number, "main.users.id"> }');
   // A file --url names that is not there is that database, unreachable: never the project's analysis.
   const missing = reylo(root, ["generate:typescript", "src", "--out", "missing.ts", "--url", "file:stagng.db"]);
-  assert.equal(missing.status, 1, missing.out);
+  assert.equal(missing.status, 2, missing.out);
   assert.equal(existsSync(join(root, "missing.ts")), false);
   for (const flag of [["--url", "file:other.db"], ["--url=file:./other.db"]]) {
     const r = reylo(join(root, "other"), ["generate:typescript", "../src", "--out", "../named.ts", ...flag]);
@@ -582,7 +582,8 @@ test("both generators require a live database only when requested", () => {
       const args = [command, "src", "--out", out];
       rmSync(join(root, out));
       const failed = reylo(root, args, strict);
-      assert.equal(failed.status, 1, failed.err);
+      // The file is gone, which is a database that can't be reached; with no URL, none was tried.
+      assert.equal(failed.status, file === "app.db" ? 2 : 1, failed.err);
       assert.match(failed.err, /REYLO_REQUIRE_LIVE/);
       assert.equal(existsSync(join(root, out)), false);
       const offline = reylo(root, args);

@@ -116,7 +116,8 @@ a one-shot NDJSON JSON-RPC 2.0 `generate` request on stdin carrying `schema` and
 analyzed `queries` (with exact-token `text` parts and `bind` order), writes its
 own files, and replies with one JSON-RPC response line on stdout. Positional
 paths or globs scope the `queries` array to matching .sql files and set
-`scoped: true`. Exits with 1 when any statement or generator fails.";
+`scoped: true`. Exits with 1 when any statement or generator fails, and with 2
+when the database can't be reached.";
 
 pub(crate) const RUST_SQLX_USAGE: &str = "Usage: reylo generate:rust-sqlx [<file.sql | directory | 'glob'> ...]
                       --out <file.rs> [--url <url>]
@@ -124,7 +125,8 @@ pub(crate) const RUST_SQLX_USAGE: &str = "Usage: reylo generate:rust-sqlx [<file
 Writes every .sql file's module into one Rust file: Query, Row and .run() on
 sqlx, as #[reylo::sql] expands them, typed by the project's database, or the
 one --url names. Reads src/ when no paths are given. Exits with 1 when any
-statement fails, writing nothing.";
+statement fails, and with 2 when the database can't be reached and reylo/.cache/
+holds no analysis from before. Either writes nothing.";
 
 const RUN_USAGE: &str = "Usage: reylo run \"<sql>\"… [--file <path>]… [--format <format>]
 
@@ -138,7 +140,12 @@ Formats, for the rows a statement returns:
   jsonl    Every row, as an object on a line of its own
 
 Outside the table, each value is the database's own text, and null is null.
-Only the rows go to standard output, and an error goes to standard error.";
+Only the rows go to standard output, and an error goes to standard error.
+
+Exit codes:
+  0  Every statement ran
+  1  A statement was refused or failed, and those after it didn't run
+  2  Can't reach the database, or can't read the command";
 
 const MIGRATE_USAGE: &str = "Usage: reylo migrate <command> [flags]
 
@@ -173,7 +180,12 @@ Commands:
 Flags:
   --url <url>              Use this database instead of direct_url
   --json                   Print the result as one JSON object
-  -h, --help               Print this help";
+  -h, --help               Print this help
+
+Exit codes:
+  0  It worked, and nothing is out of step
+  1  A migration is pending, was refused, or failed
+  2  Can't reach the database, or can't read the command";
 
 const DB_USAGE: &str = "Usage: reylo db <command> [flags]
 
@@ -194,7 +206,12 @@ Commands:
 Flags:
   --url <url>              Use this database instead of direct_url
   --json                   Print the result as one JSON object
-  -h, --help               Print this help";
+  -h, --help               Print this help
+
+Exit codes:
+  0  It worked
+  1  The command was refused or failed
+  2  Can't reach the database, or can't read the command";
 
 /// A group's help: `reylo migrate`'s or `reylo db`'s, or with none, `reylo`'s own.
 fn usage(group: &str) -> &'static str {
@@ -470,22 +487,41 @@ fn usage_error(group: &str, args: &[String], message: &str, extra: &str) -> i32 
     2
 }
 
+/// Why a command of `reylo migrate`, `reylo db` or `reylo run` stopped, and what it exits with: 2
+/// where the database gave no answer ([`reylo_migrate::Error::exit`]), and 1 for anything else.
+struct Stopped {
+    message: String,
+    exit: i32,
+}
+
+impl From<String> for Stopped {
+    fn from(message: String) -> Stopped {
+        Stopped { message, exit: 1 }
+    }
+}
+
+impl From<reylo_migrate::Error> for Stopped {
+    fn from(e: reylo_migrate::Error) -> Stopped {
+        Stopped { exit: e.exit(), message: e.message }
+    }
+}
+
 /// The commands of `reylo migrate` and `reylo db`; with `--json`, a command refused before it starts
 /// is one JSON object too.
-fn group_command(group: &str, args: &[String]) -> Result<i32, String> {
+fn group_command(group: &str, args: &[String]) -> Result<i32, Stopped> {
     let result = group_command_checked(group, args);
     match result {
         Err(e) if args.iter().take_while(|a| *a != "--").any(|a| a == "--json") => {
             let named: Vec<&str> = args.iter().take_while(|a| !a.starts_with('-')).map(String::as_str).collect();
-            let out = serde_json::json!({ "command": format!("reylo {group} {}", named.join(" ")).trim_end(), "ok": false, "exit": 1, "error": e, "log": [] });
+            let out = serde_json::json!({ "command": format!("reylo {group} {}", named.join(" ")).trim_end(), "ok": false, "exit": e.exit, "error": e.message, "log": [] });
             println!("{}", serde_json::to_string_pretty(&out).unwrap_or_default());
-            Ok(1)
+            Ok(e.exit)
         }
         other => other,
     }
 }
 
-fn group_command_checked(group: &str, args: &[String]) -> Result<i32, String> {
+fn group_command_checked(group: &str, args: &[String]) -> Result<i32, Stopped> {
     if args.is_empty() || args[0] == "help" || args.iter().take_while(|a| *a != "--").any(|a| matches!(a.as_str(), "--help" | "-h")) {
         println!("{}", painted_usage(group));
         return Ok(0);
@@ -597,7 +633,7 @@ fn group_command_checked(group: &str, args: &[String]) -> Result<i32, String> {
     let mut out = serde_json::json!({ "command": format!("reylo {named}") });
     let (code, error) = match outcome {
         Ok(code) => (code, None),
-        Err(e) => (1, Some(e)),
+        Err(e) => (e.exit, Some(e.message)),
     };
     out["ok"] = (code == 0).into();
     out["exit"] = code.into();
@@ -622,7 +658,7 @@ fn group_command_checked(group: &str, args: &[String]) -> Result<i32, String> {
 /// Runs one command of `reylo migrate` or `reylo db`, its flags checked, and `then`, the command after
 /// `--` that `deploy --dry-run` runs on its shadow; `db introspect`'s SQL goes to `sql`, for the caller
 /// to print.
-fn run_group(command: &str, parsed: &Args, then: Option<&[String]>, log: reylo_migrate::commands::Log<'_>, sql: &mut Option<String>) -> Result<i32, String> {
+fn run_group(command: &str, parsed: &Args, then: Option<&[String]>, log: reylo_migrate::commands::Log<'_>, sql: &mut Option<String>) -> Result<i32, Stopped> {
     let has = |s: &str| parsed.switches.iter().any(|x| x == s);
     // The commands that hold the migrations to the schema read it; a deploy runs none of
     // `migrate.schema`'s commands where it runs, and the rest don't read it.
@@ -638,17 +674,17 @@ fn run_group(command: &str, parsed: &Args, then: Option<&[String]>, log: reylo_m
     // A run holds a session, which a transaction pooler shares out; `reylo run` holds none.
     for (url, key) in std::iter::once((&opts.url, "direct_url")).chain(opts.shadow_url.as_ref().map(|u| (u, "shadow_url"))) {
         if let Some(refusal) = reylo_migrate::db::transaction_pooler(url, key) {
-            return Err(refusal);
+            return Err(refusal.into());
         }
     }
     // The home directory is no project's (project.rs), so nothing makes one there.
     if matches!(command, "migrate init" | "migrate history pull") && project::is_home(&opts.root, &environment()) {
-        return Err(format!("{} won't write into your home directory: run it in your project's directory", command.trim_start_matches("migrate ")));
+        return Err(format!("{} won't write into your home directory: run it in your project's directory", command.trim_start_matches("migrate ")).into());
     }
     // These start from the database; the rest need a project to work on.
     if !matches!(command, "migrate init" | "migrate history pull" | "migrate release" | "db introspect" | "db wipe") && !opts.schema.exists() && !opts.dir.exists() {
         let home = opts.schema.parent().unwrap_or(&opts.root);
-        return Err(format!("no {}/ directory here: start one with reylo migrate init, or set dir in .reylo.yaml", home.strip_prefix(&opts.root).unwrap_or(home).display()));
+        return Err(format!("no {}/ directory here: start one with reylo migrate init, or set dir in .reylo.yaml", home.strip_prefix(&opts.root).unwrap_or(home).display()).into());
     }
     // A declared schema is read before any database is opened, and a schema that can't be read is
     // the command's refusal.
@@ -709,7 +745,7 @@ fn run_group(command: &str, parsed: &Args, then: Option<&[String]>, log: reylo_m
     } else {
         rt.block_on(run)
     };
-    result.map_err(|e| e.message)
+    Ok(result?)
 }
 
 /// Whether `CI` says this is CI: set, to anything but empty, `false` or `0`, which say it isn't.
@@ -879,7 +915,7 @@ pub(crate) fn builtin_command(name: &str, args: &[String]) -> i32 {
             for line in e.to_string().lines() {
                 eprintln!("{} {line}", Stream::Stderr.paint("bold red", "✗"));
             }
-            1
+            if e.unreachable() { 2 } else { 1 }
         }
     }
 }
@@ -902,7 +938,7 @@ pub(crate) fn named_url(url: &str) -> Result<String, String> {
     Ok(if path == ":memory:" { url.to_string() } else { reylo_engine_core::url::sqlite_url(&path, reylo_engine_core::url::query(url)) })
 }
 
-fn run_command(args: &[String]) -> Result<i32, String> {
+fn run_command(args: &[String]) -> Result<i32, Stopped> {
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
         println!("{RUN_USAGE}");
         return Ok(0);
@@ -913,7 +949,7 @@ fn run_command(args: &[String]) -> Result<i32, String> {
         return Ok(2);
     }
     if !parsed.drops.is_empty() || !parsed.renames.is_empty() || !parsed.schemas.is_empty() {
-        return Err("takes only SQL, --file, --url and --format".into());
+        return Err("takes only SQL, --file, --url and --format".to_string().into());
     }
     let format = match parsed.values.get("format") {
         Some(name) => match run_output::format_of(name) {
@@ -937,7 +973,7 @@ fn run_command(args: &[String]) -> Result<i32, String> {
     }
     if format == run_output::Format::Table {
         let mut log = print;
-        return runtime().block_on(in_scope(&parsed, &opts, false, reylo_migrate::run_sql(&opts, &items, &mut log))).map_err(|e| e.message);
+        return Ok(runtime().block_on(in_scope(&parsed, &opts, false, reylo_migrate::run_sql(&opts, &items, &mut log)))?);
     }
     // Standard output holds the rows alone, so what went wrong goes to standard error. A result
     // that can't be written as asked fails the command, and what runs is what the table's run runs.
@@ -969,12 +1005,12 @@ fn run_command(args: &[String]) -> Result<i32, String> {
         }
     };
     let mut log = eprint;
-    let code = runtime().block_on(in_scope(&parsed, &opts, false, reylo_migrate::run_sql_rows(&opts, &items, Some(&mut write), &mut log))).map_err(|e| e.message)?;
+    let code = runtime().block_on(in_scope(&parsed, &opts, false, reylo_migrate::run_sql_rows(&opts, &items, Some(&mut write), &mut log)))?;
     // A reader that closed the pipe has what it asked for.
     if let Some(e) = cut.filter(|e| e.kind() != std::io::ErrorKind::BrokenPipe) {
-        return Err(format!("can't write to standard output: {e}"));
+        return Err(format!("can't write to standard output: {e}").into());
     }
-    Ok(if unwritten { 1 } else { code })
+    Ok(if unwritten && code == 0 { 1 } else { code })
 }
 
 /// Runs a command in its project's scope: what `migrate.exclude` leaves out of every read, and, where
@@ -1107,12 +1143,12 @@ fn command(args: &[String]) -> i32 {
         Some("generate") => generate_command(&args[1..]),
         Some(command) if command.starts_with("generate:") => builtin_command(&command["generate:".len()..], &args[1..]),
         Some(group @ ("migrate" | "db")) => group_command(group, &args[1..]).unwrap_or_else(|e| {
-            eprintln!("reylo {group}: {e}");
-            1
+            eprintln!("reylo {group}: {}", e.message);
+            e.exit
         }),
         Some("run") => run_command(&args[1..]).unwrap_or_else(|e| {
-            eprintln!("reylo run: {e}");
-            1
+            eprintln!("reylo run: {}", e.message);
+            e.exit
         }),
         Some(other) => {
             eprintln!("reylo: unknown command {other}\n\n{USAGE}");

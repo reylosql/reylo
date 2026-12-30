@@ -40,7 +40,8 @@ expanded by Reylo.
 
 The module imports reylo's run time and needs no build step or content mapper.
 Run its queries on the adapter for your driver, such as reylo/adapters/pg.
-Exits with 1 when any statement fails, writing nothing.";
+Exits with 1 when any statement fails, and with 2 when the database can't be
+reached and reylo/.cache/ holds no analysis from before. Either writes nothing.";
 
 /// The first line of the file the generator writes, checked before overwriting an existing file.
 const MARK: &str = "// Written by `reylo generate:typescript`";
@@ -79,12 +80,25 @@ pub(crate) fn run(paths: &[String], out: Option<&str>, url: Option<&str>) -> i32
             }
             0
         }
-        Err(errors) => {
+        Err(Stopped { errors, unreachable }) => {
             for line in errors {
                 eprintln!("{} {line}", Stream::Stderr.paint("bold red", "✗"));
             }
-            1
+            if unreachable { 2 } else { 1 }
         }
+    }
+}
+
+/// What stopped a generation: each message, and whether a database gave no answer for one of them,
+/// where the command exits with 2.
+struct Stopped {
+    errors: Vec<String>,
+    unreachable: bool,
+}
+
+impl From<Vec<String>> for Stopped {
+    fn from(errors: Vec<String>) -> Stopped {
+        Stopped { errors, unreachable: false }
     }
 }
 
@@ -129,6 +143,8 @@ struct Runner {
     /// ([`Lease`]). Every other query lets it go ([`query_of`]).
     lease: Option<(SessionKey, Lease)>,
     warned_unverified: HashSet<String>,
+    /// Whether a query's database gave no answer, and the cache held none for it.
+    unreachable: bool,
 }
 
 /// A schema read never outlives the session that read it.
@@ -143,12 +159,12 @@ impl Runner {
         let env: HashMap<String, String> = std::env::vars_os()
             .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
             .collect();
-        Runner { cwd, env, given_url, projects: HashMap::new(), sessions: Sessions::default(), lease: None, warned_unverified: HashSet::new() }
+        Runner { cwd, env, given_url, projects: HashMap::new(), sessions: Sessions::default(), lease: None, warned_unverified: HashSet::new(), unreachable: false }
     }
 }
 
 /// Generates the single TypeScript module for `inputs` at `out`, returning `Ok(changed)`.
-async fn generate(inputs: &[String], out: &Path, base: &Path, url: Option<&str>) -> Result<bool, Vec<String>> {
+async fn generate(inputs: &[String], out: &Path, base: &Path, url: Option<&str>) -> Result<bool, Stopped> {
     let found = reylo_build::files::gather(inputs, base)?;
     let mut errors: Vec<String> = Vec::new();
     let mut named: BTreeMap<String, PathBuf> = BTreeMap::new();
@@ -168,7 +184,7 @@ async fn generate(inputs: &[String], out: &Path, base: &Path, url: Option<&str>)
         }
     }
     if !errors.is_empty() {
-        return Err(errors);
+        return Err(errors.into());
     }
 
     let mut runner = Runner::new(base.to_path_buf(), url.map(str::to_string));
@@ -181,7 +197,7 @@ async fn generate(inputs: &[String], out: &Path, base: &Path, url: Option<&str>)
     }
     runner.lease = None;
     if !errors.is_empty() {
-        return Err(errors);
+        return Err(Stopped { errors, unreachable: runner.unreachable });
     }
 
     let decimal_imports: HashSet<&str> = queries
@@ -190,7 +206,7 @@ async fn generate(inputs: &[String], out: &Path, base: &Path, url: Option<&str>)
         .filter(|i| i.starts_with("import ReyloDecimal "))
         .collect();
     if decimal_imports.len() > 1 {
-        return Err(vec!["the queries' projects name different decimal libraries in js.codecs.decimal: generate each project's queries into a file of its own".into()]);
+        return Err(vec!["the queries' projects name different decimal libraries in js.codecs.decimal: generate each project's queries into a file of its own".into()].into());
     }
 
     let out_dir = out.parent().unwrap_or(base);
@@ -215,7 +231,7 @@ async fn generate(inputs: &[String], out: &Path, base: &Path, url: Option<&str>)
     }
     if !problems.is_empty() {
         let out_shown = relative_posix(base, out);
-        return Err(problems.into_iter().map(|p| format!("{out_shown}: {p}")).collect());
+        return Err(problems.into_iter().map(|p| format!("{out_shown}: {p}")).collect::<Vec<_>>().into());
     }
 
     let out_pkg = package_dir_or_self(out_dir, &runner.env);
@@ -250,7 +266,7 @@ async fn generate(inputs: &[String], out: &Path, base: &Path, url: Option<&str>)
     }
     lines.push(String::new());
     let text = lines.join("\n");
-    write_output(out, &text, &relative_posix(base, out))
+    Ok(write_output(out, &text, &relative_posix(base, out))?)
 }
 
 async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path) -> Result<GeneratedQuery, Vec<String>> {
@@ -444,21 +460,29 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path) -> 
                     }
                 }
             };
+            let opened = cached.opened.is_ok();
             // A query that analyzed passes its connection on, until the window is done.
             carried = (analyzed && lease.continues()).then_some((session_key, lease));
             match analysis_result {
                 Ok(val) => (dialect, val),
                 Err(Failure::Unreachable(why)) if require_live => {
+                    runner.unreachable = true;
                     let reason = cannot_connect(dialect, &url, &url_base, &url_source, &why);
                     return Err(vec![format!("{where_file}: REYLO_REQUIRE_LIVE=1: {reason}")]);
                 }
                 Err(Failure::Unreachable(why)) => {
                     match offline_fallback(runner, &cache_dir, &project_root, dialect, &url, &url_base, &url_source, given, &sql, &where_file, &why) {
                         Ok(val) => (dialect, val),
-                        Err(err) => return Err(vec![err]),
+                        Err(err) => {
+                            runner.unreachable = true;
+                            return Err(vec![err]);
+                        }
                     }
                 }
-                Err(other) => return Err(vec![format!("{where_file}: {other}")]),
+                Err(other) => {
+                    runner.unreachable |= !opened || other.unreachable();
+                    return Err(vec![format!("{where_file}: {other}")]);
+                }
             }
         }
     };

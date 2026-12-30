@@ -90,12 +90,22 @@ pub enum Db {
     Host(Box<dyn Session>),
 }
 
+/// Why no connection to a database could be opened, which is no answer of the database's whatever
+/// the reason ([`reylo_engine::Failure::unreachable`]).
+#[cfg(feature = "cli")]
+fn unopened(failure: reylo_engine::Failure) -> Error {
+    Error::unreachable(failure.to_string())
+}
+
 #[cfg(feature = "cli")]
 pub(crate) fn sqlserver_error(e: tiberius::error::Error) -> Error {
+    // SQL Server ends the connection after an error of severity 20 or more, as a shutdown's.
+    let lost = reylo_engine::clients::tiberius::lost(&e) || matches!(&e, tiberius::error::Error::Server(t) if t.class() >= 20);
     match e {
         tiberius::error::Error::Server(t) => Error { message: t.message().to_string(), code: Some(t.code().to_string()), fields: None },
         other => Error::new(other.to_string()),
     }
+    .lost(lost)
 }
 
 /// A binary value as text: its bytes in hexadecimal after `\x`, as Postgres writes a `bytea`, so
@@ -189,7 +199,7 @@ async fn sqlserver_rows(client: &mut reylo_engine::sqlserver::Conn, sql: &str) -
 /// A connection to the SQL Server database a URL names, as the engine opens one.
 #[cfg(feature = "cli")]
 pub(crate) async fn open_sqlserver(url: &str) -> Result<reylo_engine::sqlserver::Conn, Error> {
-    reylo_engine::sqlserver::open(url).await.map(|(client, _)| client).map_err(|failure| Error::new(failure.to_string()))
+    reylo_engine::sqlserver::open(url).await.map(|(client, _)| client).map_err(unopened)
 }
 
 /// A SQL Server name in brackets, `]` doubled.
@@ -504,6 +514,7 @@ fn set_sql_mode(mode: &str) -> String {
 
 #[cfg(feature = "cli")]
 pub(crate) fn pg_error(e: tokio_postgres::Error) -> Error {
+    let lost = reylo_engine::clients::tokio_postgres::lost(&e);
     match e.as_db_error() {
         Some(d) => {
             let mut message = d.message().to_string();
@@ -519,13 +530,17 @@ pub(crate) fn pg_error(e: tokio_postgres::Error) -> Error {
         }
         None => Error::new(e.to_string()),
     }
+    .lost(lost)
 }
 
 #[cfg(feature = "cli")]
 pub(crate) fn mysql_error(e: mysql_async::Error) -> Error {
     match e {
-        mysql_async::Error::Server(s) => Error { message: s.message, code: Some(s.code.to_string()), fields: None },
-        other => Error::new(other.to_string()),
+        // The server says it is ending the session before it does (`ER_SERVER_SHUTDOWN`,
+        // `ER_SESSION_WAS_KILLED`, `ER_CLIENT_INTERACTION_TIMEOUT`), and a proxy that still answers
+        // says it lost the server behind it (`CR_SERVER_GONE_ERROR`, `CR_SERVER_LOST`).
+        mysql_async::Error::Server(s) => Error { message: s.message, code: Some(s.code.to_string()), fields: None }.lost(matches!(s.code, 1053 | 3169 | 4031 | 2006 | 2013)),
+        other => Error::new(other.to_string()).lost(reylo_engine::clients::mysql_async::lost(&other)),
     }
 }
 
@@ -574,7 +589,9 @@ fn mysql_create_refused(code: u16, message: &str) -> Option<bool> {
 pub(crate) fn sqlite_error(e: rusqlite::Error) -> Error {
     // Busy, as a host's driver names it too, which a run waits on as on a lock.
     let busy = matches!(&e, rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::DatabaseBusy);
-    Error { message: e.to_string(), code: busy.then(|| "SQLITE_BUSY".into()), fields: None }
+    // A file that can't be opened, as one whose directory isn't there or that another account owns.
+    let unopened = matches!(&e, rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::CannotOpen);
+    Error { message: e.to_string(), code: busy.then(|| "SQLITE_BUSY".into()), fields: None }.lost(unopened)
 }
 
 /// The statements of a SQLite script, each ended where SQLite's own reading ends it: at the first `;`
@@ -785,7 +802,7 @@ fn mysql_row(row: &mysql_async::Row) -> Row {
 /// failure messages), without the server version it reports.
 #[cfg(feature = "cli")]
 pub(crate) async fn open_postgres(url: &str) -> Result<tokio_postgres::Client, Error> {
-    let client = reylo_engine::postgres::open(url).await.map(|(client, _)| client).map_err(|failure| Error::new(failure.to_string()))?;
+    let client = reylo_engine::postgres::open(url).await.map(|(client, _)| client).map_err(unopened)?;
     let exclude = crate::exclude::current();
     if crate::exclude::may_leave_out_partitions(&exclude) {
         let rows = client.query(&crate::exclude::pg_partitions_left_out_alone(), &[]).await.map_err(pg_error)?;
@@ -800,7 +817,7 @@ pub(crate) async fn open_postgres(url: &str) -> Result<tokio_postgres::Client, E
 /// A connection to the MySQL database a URL names, as the engine opens one.
 #[cfg(feature = "cli")]
 pub(crate) async fn open_mysql(url: &str) -> Result<mysql_async::Conn, Error> {
-    reylo_engine::mysql::open(url).await.map(|(conn, _)| conn).map_err(|failure| Error::new(failure.to_string()))
+    reylo_engine::mysql::open(url).await.map(|(conn, _)| conn).map_err(unopened)
 }
 
 /// A script without the byte order mark an editor may open a file with, which is no part of its
@@ -1915,7 +1932,10 @@ async fn platform_ddl(target: &mut Db, url: &str, version: i64, schemas: &[Strin
         let alterer = crate::diff::alterer(target).await?;
         Ok::<_, Error>((unread, crate::diff::plan(&crate::diff::Schema::default(), &platform, alterer.as_ref())))
     };
-    let (unread, plan) = read.await.map_err(|e| Error::new(format!("couldn't read the platform's schemas {}: {e}", schemas.join(", "))))?;
+    let (unread, plan) = read.await.map_err(|e| {
+        let message = format!("couldn't read the platform's schemas {}: {e}", schemas.join(", "));
+        e.reworded(message)
+    })?;
     let mut note = None;
     if !unread.is_empty() {
         let major = version / 10000;
@@ -2690,18 +2710,19 @@ impl Server {
                 // The maintenance connection: `postgres`, else `template1`, since `create database`
                 // cannot run in the database it creates beside.
                 let mut admin = None;
-                let mut last = String::new();
+                let mut last = Error::new(String::new());
                 for db in ["postgres", "template1"] {
                     match crate::db::open_postgres(&with_database(server_url, db)).await {
                         Ok(client) => {
                             admin = Some(client);
                             break;
                         }
-                        Err(e) => last = e.message,
+                        Err(e) => last = e,
                     }
                 }
                 let Some(admin) = admin else {
-                    return Err(Error::new(format!("couldn't connect to the postgres or template1 database to create a shadow database: {last}")));
+                    let message = format!("couldn't connect to the postgres or template1 database to create a shadow database: {last}");
+                    return Err(last.reworded(message));
                 };
                 let version: i64 = target.rows("select current_setting('server_version_num') as v").await?.first().and_then(|r| r.first()?.parse().ok()).unwrap_or(0);
                 // The locale provider is Postgres 15's, and the locale `datlocale` from 17 and

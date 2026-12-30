@@ -306,7 +306,7 @@ pub fn failed(e: ::mysql_async::Error, worded: impl FnOnce(String) -> String) ->
 }
 
 /// Whether `e` is the connection's: one that failed, or that the client had closed already.
-pub(crate) fn lost(e: &::mysql_async::Error) -> bool {
+pub fn lost(e: &::mysql_async::Error) -> bool {
     matches!(e, ::mysql_async::Error::Io(_) | ::mysql_async::Error::Driver(DriverError::ConnectionClosed))
 }
 
