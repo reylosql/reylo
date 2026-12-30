@@ -146,8 +146,8 @@ func mysqlRun(t *testing.T, dsn string) {
 		}
 	}
 	// An upsert stores the bytes of the row it was given over the ones there.
-	other := mysqldb.JSONBytes{0xff, 0, 0x10}
-	if _, err := (mysqldb.UpsertUsersRowsQuery{Users: []mysqldb.UpsertUsersRowsUser{{Email: "c@x", Name: "Cy", Avatar: &other}, {Email: "d@x", Name: "Di", Avatar: &bulkAvatar}}}).Run(ctx, db); err != nil {
+	other := []byte{0xff, 0, 0x10}
+	if _, err := (mysqldb.UpsertUsersRowsQuery{Users: []mysqldb.UpsertUsersRowsUser{{Email: "c@x", Name: "Cy", Avatar: other}, {Email: "d@x", Name: "Di", Avatar: bulkAvatar}}}).Run(ctx, db); err != nil {
 		t.Fatalf("upsert rows: %v", err)
 	}
 	for email, want := range map[string][]byte{"c@x": other, "d@x": bulkAvatar} {
