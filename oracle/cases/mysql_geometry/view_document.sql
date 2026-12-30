@@ -1,0 +1,1 @@
+select s.loc, s.anything, s.way, json_object('loc', s.loc, 'anything', s.anything, 'way', s.way) as o, o.thing, o.spot, json_array(o.thing, o.spot, o.way) as a from swapped s join over_swapped o on o.id = s.id
