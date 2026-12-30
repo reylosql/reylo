@@ -10,7 +10,33 @@
 //! of an enum ever share a name, and each value's name depends on the values alone, never on their
 //! order: a value added before another cannot take that one's name.
 
+use proc_macro2::TokenStream;
+use quote::quote;
 use std::collections::HashMap;
+
+/// A comment the statement or the database holds, as the item's doc comment, a `///` to a line.
+/// `cargo test` runs a line four spaces in, or a fence of no language, as a Rust example, so the
+/// one is moved out and the other is marked as text.
+pub fn docs(comment: Option<&str>) -> TokenStream {
+    let text = comment.unwrap_or_default().replace("\r\n", "\n").replace('\r', "\n");
+    let mut fenced = false;
+    let lines = text.trim_matches('\n').trim_end().split('\n').map(|line| {
+        let (line, bare) = (line.trim_end(), line.trim());
+        let fence = bare.starts_with("```") || bare.starts_with("~~~");
+        let opens = fence && !fenced;
+        fenced ^= fence;
+        match bare {
+            "" => String::new(),
+            "```" | "~~~" if opens => format!(" {bare}text"),
+            _ if !fenced && line.len() - line.trim_start().len() > 3 => format!(" {bare}"),
+            _ => format!(" {line}"),
+        }
+    });
+    match text.trim() {
+        "" => TokenStream::new(),
+        _ => quote!(#(#[doc = #lines])*),
+    }
+}
 
 /// The variants of an enum whose values are `labels`, in the same order.
 pub fn variants(labels: &[String]) -> Vec<String> {
@@ -114,6 +140,20 @@ mod tests {
 
     fn labels(values: &[&str]) -> Vec<String> {
         values.iter().map(|v| v.to_string()).collect()
+    }
+
+    #[cfg(feature = "shown")]
+    #[test]
+    fn a_comment_is_a_doc_comment_and_no_example() {
+        let printed = |comment: &str| {
+            let docs = docs(Some(comment));
+            prettyplease::unparse(&syn::parse_quote!(#docs struct S;))
+        };
+        assert_eq!(printed("One user, by id."), "/// One user, by id.\nstruct S;\n");
+        assert_eq!(printed("A\r\n\rB */ */\n"), "/// A\n///\n/// B */ */\nstruct S;\n");
+        assert_eq!(printed("As in:\n\n    a < b\n\n```\na\n    b\n```\n```sql\nselect 1\n```"), "/// As in:\n///\n/// a < b\n///\n/// ```text\n/// a\n///     b\n/// ```\n/// ```sql\n/// select 1\n/// ```\nstruct S;\n");
+        assert_eq!(printed(" \n"), "struct S;\n");
+        assert!(docs(None).is_empty());
     }
 
     #[test]

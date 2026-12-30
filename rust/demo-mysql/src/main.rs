@@ -56,6 +56,18 @@ mod author_posts {}
 #[reylo::sql("insert into users :users::rows(id bigint unsigned not null, name varchar(50) not null, nickname varchar(50), active boolean not null, status enum('new', 'gone') not null, joined timestamp(3) not null, born date, span time, balance decimal(10, 2) not null, since year, flags bit(8), avatar blob)")]
 mod insert_users {}
 
+/// Members that take their columns' defaults where a call leaves them out.
+#[reylo::sql("insert into users :users::rows(id bigint unsigned not null, name varchar(50) not null, nickname varchar(50), active? boolean not null, status? enum('new', 'gone') not null)")]
+mod insert_new_users {}
+
+/// The same, one row of the crate's own type.
+#[reylo::sql("insert into users :user::row(id bigint unsigned not null, name varchar(50) not null, status? enum('new', 'gone') not null)")]
+mod insert_new_user {
+    pub struct Params {
+        pub user: reylo::serde_json::Value,
+    }
+}
+
 #[reylo::sql("select r.days as days from :rows::rows(days set('mon', 'tue', 'wed')) as r")]
 mod set_rows {}
 
@@ -261,6 +273,23 @@ async fn main() -> Result<(), sqlx::Error> {
     assert_eq!(single.len(), 1);
     assert_eq!((single[0].id, single[0].name.as_deref()), (Some(7), Some("ada")));
     println!("12. ::rows      {count} inserted, {single:?}");
+
+    // Members left out take their columns' defaults, the same ones in every row of a call.
+    let mut tx = pool.begin().await?;
+    let new = |id, active, status| insert_new_users::User { id, name: format!("user {id}"), nickname: None, active, status };
+    insert_new_users::Query { users: vec![new(20, None, None), new(21, None, None)] }.run(&mut *tx).await?;
+    insert_new_users::Query { users: vec![new(22, Some(false), None)] }.run(&mut *tx).await?;
+    insert_new_users::Query { users: vec![new(23, Some(false), Some(insert_new_users::Status::Gone))] }.run(&mut *tx).await?;
+    insert_new_users::Query { users: Vec::new() }.run(&mut *tx).await?;
+    insert_new_user::Query { user: reylo::serde_json::json!({ "id": 24, "name": "own" }) }.run(&mut *tx).await?;
+    let uneven = insert_new_users::Query { users: vec![new(25, None, None), new(26, Some(true), None)] }.run(&mut *tx).await.unwrap_err().to_string();
+    assert!(uneven.contains("the parameter users: row 2 gives active, which row 1 leaves out."), "{uneven}");
+    let missing = insert_new_user::Query { user: reylo::serde_json::json!({ "id": 27 }) }.run(&mut *tx).await.unwrap_err().to_string();
+    assert!(missing.contains("the parameter user: row 1 has no name"), "{missing}");
+    let stored: Vec<_> = users_from::Query { min_id: 20 }.run(&mut *tx).await?.into_iter().map(|u| (u.id, u.active, u.status)).collect();
+    tx.rollback().await?;
+    use users_from::Status::{Gone, New};
+    assert_eq!(stored, [(20, true, New), (21, true, New), (22, false, New), (23, false, Gone), (24, true, New)]);
 
     let place = get_place::Query { id: 1 }.run(&pool).await?.expect("place 1");
     let (pin, shape): (Vec<u8>, Option<Vec<u8>>) = (place.pin.clone(), place.shape.clone());

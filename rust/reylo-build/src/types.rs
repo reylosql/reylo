@@ -1224,11 +1224,13 @@ impl Types {
         let field_count = s.fields.len();
         let fields_tokens: Vec<TokenStream2> = decl_fields
             .iter()
-            .map(|(key, field, ty)| {
+            .zip(&s.fields)
+            .map(|((key, field, ty), f)| {
+                let docs = names::docs(f.comment.as_deref());
                 if comp_serialize {
-                    quote!(#[serde(rename = #key)] pub #field: #ty)
+                    quote!(#docs #[serde(rename = #key)] pub #field: #ty)
                 } else {
-                    quote!(pub #field: #ty)
+                    quote!(#docs pub #field: #ty)
                 }
             })
             .collect();
@@ -1553,12 +1555,6 @@ impl Types {
                 return Err(syn::Error::new(self.span, format!("{label}'s members {:?} and {:?} are both the Rust field {field}: rename one", other, f.name)));
             }
             let omit = f.optional && !f.nullable;
-            if omit && self.dialect == Dialect::Mysql {
-                return Err(syn::Error::new(
-                    self.span,
-                    format!("{label}'s member {}? takes its column's default where a row leaves it out, which on MySQL needs the statement written again for each call: give every row the key, and write the member without ?", f.name),
-                ));
-            }
             let field_ty = &f.ty;
             let shape = self.value(field_ty, &Place::new(&f.name), Use::StructField)?;
             let ty = if (f.nullable || f.optional) && !matches!(shape, Shape::Option(_)) {
@@ -1568,7 +1564,9 @@ impl Types {
                 shape.ty()
             };
             let key = &f.name;
-            fields.push(self.wire_field(field_ty, key, &field, &ty, f.nullable || f.optional, omit));
+            let docs = names::docs(f.comment.as_deref());
+            let field = self.wire_field(field_ty, key, &field, &ty, f.nullable || f.optional, omit);
+            fields.push(quote!(#docs #field));
         }
         let base = names::type_name(label);
         let ident = self.name(base.clone(), format!("{base}Input"));
@@ -1876,12 +1874,13 @@ impl Types {
                 return Ok(None);
             }
             let (inner, null) = self.schema_parts(property, &label.inside(key))?.unwrap_or_else(|| (quote!(::reylo::serde_json::Value), false));
+            let docs = names::docs(property.get("description").and_then(|d| d.as_str()));
             fields.push(if required.contains(key.as_str()) {
                 let ty = if null { quote!(::core::option::Option<#inner>) } else { inner };
-                quote!(#[serde(rename = #key)] pub #field: #ty)
+                quote!(#docs #[serde(rename = #key)] pub #field: #ty)
             } else {
                 // A key the object may leave out reads as None, and None leaves it out.
-                quote!(#[serde(rename = #key, default, skip_serializing_if = "::core::option::Option::is_none")] pub #field: ::core::option::Option<#inner>)
+                quote!(#docs #[serde(rename = #key, default, skip_serializing_if = "::core::option::Option::is_none")] pub #field: ::core::option::Option<#inner>)
             });
         }
         if !closed {

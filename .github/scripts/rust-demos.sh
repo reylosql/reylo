@@ -317,16 +317,6 @@ mv "${RUNNER_TEMP:-/tmp}/queries.rs" "$queries"
 cat "${RUNNER_TEMP:-/tmp}/pg_mr.log"
 [ "$refused" -ne 0 ] || { echo '::error::demo-reylo compiled with direct int4multirange column'; exit 1; }
 grep -q "pg_type.typtype = 'm'" "${RUNNER_TEMP:-/tmp}/pg_mr.log" || { echo '::error::pg_multirange_col failed for another reason'; exit 1; }
-# On MySQL, `?` optional defaults in `::rows(…)` require per-call SQL rewriting and are refused clearly.
-mysql_main=rust/demo-mysql/src/main.rs
-cp "$mysql_main" "${RUNNER_TEMP:-/tmp}/mysql-main.rs"
-printf '\n#[reylo::sql("insert into users :u::rows(id bigint unsigned not null, name varchar(50) not null, status? enum(\x27new\x27, \x27gone\x27) not null)")]\nmod mysql_optional_default {}\n' >> "$mysql_main"
-refused=0
-DATABASE_URL="$mysql/rust_demo" cargo check -q -p demo-mysql --features live 2> "${RUNNER_TEMP:-/tmp}/mysql_opt.log" || refused=$?
-mv "${RUNNER_TEMP:-/tmp}/mysql-main.rs" "$mysql_main"
-cat "${RUNNER_TEMP:-/tmp}/mysql_opt.log"
-[ "$refused" -ne 0 ] || { echo '::error::demo-mysql compiled with ? optional default in ::rows'; exit 1; }
-grep -q 'on MySQL needs the statement written again for each call' "${RUNNER_TEMP:-/tmp}/mysql_opt.log" || { echo '::error::mysql_optional_default failed for another reason'; exit 1; }
 echo '::endgroup::'
 
 echo '::group::a field of the crate'"'"'s own row in a type its column does not convert into fails to compile'
