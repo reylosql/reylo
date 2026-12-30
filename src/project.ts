@@ -845,8 +845,8 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, bas
   const cache = join(resolve(root, (typeCheckReads("dir") ? config.dir : undefined) ?? "reylo"), ".cache");
   const cached = url ? [] : cachedDialects(cache);
   if (cached.length === 1) dialect = cached[0];
-  // Of several, the one the URL left unread names.
-  else if (offline) dialect = dialectOf(config.direct_url ?? lookup("DATABASE_URL")?.value ?? "");
+  // Of several, the one the URL left unread names, where its scheme takes no command to know.
+  else if (offline) dialect = dialectOf(interpolate(config.direct_url ?? "${DATABASE_URL}", (name) => lookup(name)?.value).value);
   const live = env.REYLO_REQUIRE_LIVE;
   if (live !== undefined && live !== "0" && live !== "1") error ??= "REYLO_REQUIRE_LIVE must be 0 or 1.";
   if (offline && live === "1") error ??= "REYLO_REQUIRE_LIVE=1 conflicts with REYLO_OFFLINE: unset the offline switch to check the database.";

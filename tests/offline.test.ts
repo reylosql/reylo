@@ -91,8 +91,16 @@ test("where the cache holds two databases' entries, the URL left unread names th
   const root = project();
   assert.ok((await analyze(root, { DATABASE_URL: "file:./app.db" })).ok);
   writeFileSync(join(root, "reylo", ".cache", "queries", "0-0.json"), JSON.stringify({ dialect: "postgres" }));
-  const outcome = await analyze(root, OFFLINE);
-  assert.ok(outcome.ok && outcome.unverified);
+  const saved = async (env: Record<string, string>) => {
+    const outcome = await analyze(root, env);
+    assert.ok(outcome.ok && outcome.unverified);
+  };
+  await saved(OFFLINE);
+  writeFileSync(join(root, ".env"), "DB_URL=file:./empty.db\n");
+  for (const url of ["${DB_URL}", "${UNSET:-file:./empty.db}", "file:./$(echo empty).db"]) {
+    writeFileSync(join(root, ".reylo.yaml"), `direct_url: ${url}\n`);
+    await saved({ REYLO_OFFLINE: "1" });
+  }
 });
 
 test("turning REYLO_OFFLINE on or off reaches the next type check and the next build, whatever the last one kept", async () => {
