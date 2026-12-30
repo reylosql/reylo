@@ -366,6 +366,8 @@ impl Module {
                 self.defined.insert(name.clone(), definition.clone());
                 self.shared.insert(name.clone(), definition);
             }
+            // An alias names a list of values, and never a Postgres enum type.
+            _ if label.is_some() => return Err(format!("another query has a different {name}: write one of the two with another --out")),
             _ => return Err(format!("another query has a different {name}: alias this column, or rename the parameter, as `status as order_status`")),
         }
         Ok(Ty { copy: true, ..Ty::text(&name, Read::FromVal, "@.label()", Read::FromVal) })

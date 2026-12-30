@@ -242,7 +242,8 @@ priv fn reylo_timestamp(v: sql.Val) -> std.time.Timestamp fails { sql.Error } {
         let unit: i64 = 3600
         for part in zone.split(":") {
             let v = try { std.num.parse_u32(part)? } catch { _ => fail sql.Error.Decode }
-            if part.len() != 2 || unit == 0 || v >= 60 { fail sql.Error.Decode }
+            // Postgres stops at 15:59:59 too.
+            if part.len() != 2 || unit == 0 || v >= (if unit == 3600 { 16 } else { 60 }) { fail sql.Error.Decode }
             offset += v.to_i64() * unit
             unit = unit / 60
         }
