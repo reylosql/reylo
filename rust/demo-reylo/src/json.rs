@@ -29,6 +29,19 @@ mod owned_rows {
     pub struct Params { pub rows: Vec<serde_json::Value> }
 }
 
+#[reylo::sql(r#"select :p::jsonb('{"type":["number","null"],"minimum":0}')::text as p"#)]
+mod maybe {}
+#[reylo::sql(r#"select :p::jsonb('{"type":"null"}')::text as p"#)]
+mod nothing {}
+#[reylo::sql(r#"select :p::jsonb('{"type":"object","properties":{"n":{"type":"integer"}}}')::text as p"#)]
+mod open {}
+#[reylo::sql(r#"select r.m::text as p from :rows::rows(m jsonb('{"type":"array","items":{"type":"number"}}') not null) as r"#)]
+mod lists {}
+#[reylo::sql("select :p::jsonb::text as p")]
+mod any {
+    pub struct Params { pub p: Vec<f64> }
+}
+
 /// Runs a query, which gives back the text `$want`, or is refused with a reason that holds it.
 macro_rules! holds {
     ($query:expr, $pool:expr, $text:expr, $want:expr) => {{
@@ -52,7 +65,7 @@ pub async fn held(pool: &sqlx::PgPool) {
     let text = |r: Vec<members::Row>| format!("{} {:?}", r[0].p, r[0].x);
     holds!(members::Query { rows: vec![row(1.0, None), row(0.5, None)] }, pool, text, "m of row 2 at /n must be at least 1");
     holds!(members::Query { rows: vec![row(1.0, None)] }, pool, text, r#"{"k": "a", "n": 1.0} None"#);
-    holds!(members::Query { rows: vec![row(1.0, Some(f64::NAN))] }, pool, text, "the member x holds JSON's null");
+    holds!(members::Query { rows: vec![row(1.0, Some(f64::NAN))] }, pool, text, "JSON has no number for NaN");
     holds!(one::Query { input: one::Input { m: 0 } }, pool, |r| r.unwrap().p, "m must be at least 1");
     holds!(defaults::Query { p: J(defaults::P { role: None, additional_properties: Default::default() }) }, pool, |r| r.p, r#"{"role": "member"}"#);
     holds!(nullable::Query { p: Some(J(0)) }, pool, |r| r.p.unwrap_or_default(), "must be at least 1");
@@ -64,4 +77,13 @@ pub async fn held(pool: &sqlx::PgPool) {
     holds!(own(json!({ "id": 1, "m": { "n": 1 } })), pool, text, r#"{"k": "a", "n": 1}"#);
     holds!(own(json!({ "id": 1, "m": { "n": "x" } })), pool, text, "m of row 1 at /n must be number, got a string");
     holds!(own(json!({ "id": 1 })), pool, text, "row 1 has no m, which is declared `not null`");
+    // What a type holds by itself, and what it doesn't.
+    holds!(maybe::Query { p: J(Some(f64::NAN)) }, pool, |r| r.p, "JSON has no number for NaN");
+    holds!(maybe::Query { p: J(None) }, pool, |r| r.p, "null");
+    holds!(nothing::Query { p: json!("x") }, pool, |r| r.p, "must be null, got a string");
+    holds!(any::Query { p: vec![1.0, f64::INFINITY] }, pool, |r| r.p, "JSON has no number for inf");
+    holds!(lists::Query { rows: vec![lists::RowInput { m: vec![1.0, f64::NAN] }] }, pool, |r| r[0].p.clone(), "JSON has no number for NaN");
+    let more = |key: &str| J(open::P { n: None, additional_properties: [(key.to_string(), json!("x"))].into_iter().collect() });
+    holds!(open::Query { p: more("m") }, pool, |r| r.p, r#"{"m": "x"}"#);
+    holds!(open::Query { p: more("n") }, pool, |r| r.p, "\"n\" has a field of its own");
 }

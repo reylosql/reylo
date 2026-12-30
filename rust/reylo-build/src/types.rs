@@ -322,14 +322,8 @@ fn encode_leaf_default(leaf: &Leaf, ty: &TokenStream2, v: TokenStream2) -> Token
         Leaf::Declared(wrapper) => quote!(#wrapper(::core::clone::Clone::clone(#v))),
         Leaf::Codec { ctor, .. } => quote!(#ctor(::core::clone::Clone::clone(#v))),
         Leaf::Structured { .. } => quote!(::reylo::__private::json_text(#v)),
-        Leaf::Json(Some(inner)) if holds_float(inner) => quote!(::reylo::sqlx::types::Json(::reylo::__private::JsonFloats(::core::clone::Clone::clone(&(#v).0)))),
         _ => quote!(::core::clone::Clone::clone(#v)),
     }
-}
-
-/// Whether a JSON value's type is an `f64`, or a list or map of them.
-pub(crate) fn holds_float(ty: &TokenStream2) -> bool {
-    ty.to_string().trim_end_matches([' ', '>']).ends_with("f64")
 }
 
 /// How a parameter's JSON is checked as it is written, where its type doesn't hold what the statement says of it.
@@ -359,10 +353,12 @@ impl JsonCheck {
 /// Whether the Rust type generated for a value of `schema` holds each of its rules by itself.
 fn holds(schema: &serde_json::Value) -> bool {
     let serde_json::Value::Object(m) = schema else { return *schema == serde_json::Value::Bool(true) };
-    let kinds: Vec<&str> = match m.get("type") {
-        Some(serde_json::Value::Array(kinds)) => kinds.iter().filter_map(|k| k.as_str()).filter(|k| *k != "null").collect(),
-        kind => kind.and_then(|k| k.as_str()).into_iter().collect(),
+    let kinds = match m.get("type") {
+        Some(serde_json::Value::Array(kinds)) => kinds.iter().filter_map(|k| k.as_str()).collect(),
+        kind => kind.and_then(|k| k.as_str()).into_iter().collect::<Vec<_>>(),
     };
+    // No Rust type holds a null alone.
+    let kinds: Vec<&str> = kinds.into_iter().filter(|k| *k != "null").collect();
     let named = m.get("properties").and_then(|p| p.as_object()).filter(|p| !p.is_empty());
     m.iter().all(|(key, rule)| match key.as_str() {
         "$schema" | "$comment" | "title" | "description" | "examples" | "deprecated" | "readOnly" | "writeOnly" => true,
@@ -2012,13 +2008,12 @@ impl Types {
             }
             let (inner, null) = self.schema_parts(property, &label.inside(key))?.unwrap_or_else(|| (quote!(::reylo::serde_json::Value), false));
             let docs = names::docs(property.get("description").and_then(|d| d.as_str()));
-            let float = holds_float(&inner).then(|| quote!(, serialize_with = "::reylo::__private::json_float"));
             fields.push(if required.contains(key.as_str()) {
                 let ty = if null { quote!(::core::option::Option<#inner>) } else { inner };
-                quote!(#docs #[serde(rename = #key #float)] pub #field: #ty)
+                quote!(#docs #[serde(rename = #key)] pub #field: #ty)
             } else {
                 // A key the object may leave out reads as None, and None leaves it out.
-                quote!(#docs #[serde(rename = #key, default, skip_serializing_if = "::core::option::Option::is_none" #float)] pub #field: ::core::option::Option<#inner>)
+                quote!(#docs #[serde(rename = #key, default, skip_serializing_if = "::core::option::Option::is_none")] pub #field: ::core::option::Option<#inner>)
             });
         }
         if !closed {
@@ -2028,7 +2023,14 @@ impl Types {
                 rest.push('_');
             }
             let rest = format_ident!("{}", rest);
-            fields.push(quote!(#[serde(flatten)] pub #rest: ::reylo::serde_json::Map<::std::string::String, ::reylo::serde_json::Value>));
+            let (writer, named) = (format_ident!("__reylo_rest_{}", self.items.len()), properties.keys());
+            self.items.push(quote! {
+                fn #writer<S: ::reylo::serde::Serializer>(rest: &::reylo::serde_json::Map<::std::string::String, ::reylo::serde_json::Value>, serializer: S) -> ::core::result::Result<S::Ok, S::Error> {
+                    ::reylo::__private::json_rest(&[#(#named),*], rest, serializer)
+                }
+            });
+            let writer = writer.to_string();
+            fields.push(quote!(#[serde(flatten, serialize_with = #writer)] pub #rest: ::reylo::serde_json::Map<::std::string::String, ::reylo::serde_json::Value>));
         }
         let ident = self.name_at(label, "Object");
         self.items.push(quote!(
@@ -2637,7 +2639,9 @@ mod tests {
     #[test]
     fn an_object_that_admits_other_keys_keeps_them() {
         let (_, items) = checked(json!({ "type": "object", "properties": { "a": { "type": "string" } }, "required": ["a"], "additionalProperties": true }));
-        assert!(items[0].contains("#[serde(flatten)]pubadditional_properties:::reylo::serde_json::Map<::std::string::String,::reylo::serde_json::Value>"), "{}", items[0]);
+        // Any key but the one it has a field for.
+        assert!(items[0].contains("::reylo::__private::json_rest(&[\"a\"],rest,serializer)"), "{}", items[0]);
+        assert!(items[1].contains("#[serde(flatten,serialize_with=\"__reylo_rest_0\")]pubadditional_properties:::reylo::serde_json::Map<::std::string::String,::reylo::serde_json::Value>"), "{}", items[1]);
     }
 
     #[test]
@@ -3530,6 +3534,8 @@ mod tests {
         for schema in [
             json!(false),
             json!({ "type": "integer", "minimum": 1 }),
+            json!({ "type": "null" }),
+            json!({ "type": "array", "items": { "type": ["null"] } }),
             json!({ "type": ["integer", "string"] }),
             json!({ "type": "string", "format": "date" }),
             json!({ "type": "string", "enum": ["a", "b"] }),

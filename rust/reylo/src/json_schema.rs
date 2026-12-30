@@ -1,11 +1,13 @@
 //! The check of a JSON value against the JSON Schema its statement writes, in a parameter's cast
 //! (`:p::jsonb('{…}')`) or a member's type (`:rows::rows(meta jsonb('{…}'))`), before it is sent: the database
-//! gets the statement without it. It is TypeScript's (`src/json-schema.ts`, `src/json-formats.ts`) rule for rule
-//! and word for word, and the two change together. The engine refuses the keywords neither has (references,
+//! gets the statement without it. It is TypeScript's (`src/json-schema.ts`, `src/json-formats.ts`) rule for rule,
+//! and the two change together. The engine refuses the keywords neither has (references,
 //! `unevaluatedItems`, a schema in `unevaluatedProperties`, the dynamic keywords) before a module is written.
 
+use crate::finite::Held;
 use regress::Regex;
-use serde::{Serialize, Serializer};
+use serde::de::{MapAccess, Visitor};
+use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::value::{to_raw_value, RawValue};
 use serde_json::{Map, Number, Value};
 use std::cmp::Ordering;
@@ -29,9 +31,9 @@ impl JsonSchema {
         JsonSchema { text, read: OnceLock::new() }
     }
 
-    /// Fills in the defaults `value` leaves out, and says whether there was one; or why the schema refuses
-    /// it, by where in the value and what is wrong there, never what it holds.
-    pub(crate) fn check(&self, value: &mut Value) -> Result<bool, String> {
+    /// The JSON `text` with the defaults it leaves out, where it leaves one out; or why the schema refuses it, by
+    /// where in the value and what is wrong there, never what it holds.
+    pub(crate) fn check(&self, text: &RawValue) -> Result<Option<Box<RawValue>>, String> {
         let read = self.read.get_or_init(|| {
             let schema: Value = serde_json::from_str(self.text).map_err(|e| format!("has a JSON Schema that is no JSON: {e}"))?;
             let mut rules = Rules::default();
@@ -39,9 +41,10 @@ impl JsonSchema {
             Ok(Read { schema, rules })
         });
         let Read { schema, rules } = read.as_ref().map_err(Clone::clone)?;
-        let filled = rules.fill(schema, value);
-        rules.check(schema, value, &At::Root, false).map_err(|failure| if failure.at.is_empty() { failure.why } else { format!("at {} {}", failure.at, failure.why) })?;
-        Ok(filled)
+        let mut value = parsed(text, 0)?;
+        let filled = rules.fill(schema, &mut value);
+        rules.check(schema, &value, &At::Root, false).map_err(|failure| if failure.at.is_empty() { failure.why } else { format!("at {} {}", failure.at, failure.why) })?;
+        filled.then(|| RawValue::from_string(completed(text, &value)?).map_err(|e| e.to_string())).transpose()
     }
 }
 
@@ -57,14 +60,83 @@ impl Serialize for Checked {
 
 /// The parameter `name`, checked against `schema`.
 pub fn checked<T: Serialize + ?Sized>(name: &str, schema: &JsonSchema, value: &T) -> Checked {
-    let json = |e: serde_json::Error| format!("the parameter {name}: {e}");
-    let check = || {
-        let text = to_raw_value(value).map_err(json)?;
-        let mut value = serde_json::from_str(text.get()).map_err(json)?;
-        let filled = schema.check(&mut value).map_err(|why| format!("the parameter {name} {why}"))?;
-        if filled { to_raw_value(&value).map_err(json) } else { Ok(text) }
-    };
-    Checked(check())
+    let Checked(written) = written(name, value);
+    Checked(written.and_then(|text| schema.check(&text).map(|filled| filled.unwrap_or(text)).map_err(|why| format!("the parameter {name} {why}"))))
+}
+
+/// The parameter `name` as JSON, which holds each of its floats.
+pub fn written<T: Serialize + ?Sized>(name: &str, value: &T) -> Checked {
+    Checked(to_raw_value(&Held(value)).map_err(|e| format!("the parameter {name}: {e}")))
+}
+
+/// An object's keys and the text of each value, in order.
+struct Entries<'t>(Vec<(String, &'t RawValue)>);
+
+impl<'t> Deserialize<'t> for Entries<'t> {
+    fn deserialize<D: Deserializer<'t>>(deserializer: D) -> Result<Self, D::Error> {
+        struct Object;
+        impl<'t> Visitor<'t> for Object {
+            type Value = Entries<'t>;
+            fn expecting(&self, f: &mut fmt::Formatter) -> fmt::Result {
+                f.write_str("an object")
+            }
+            fn visit_map<A: MapAccess<'t>>(self, mut map: A) -> Result<Entries<'t>, A::Error> {
+                let mut entries = Vec::new();
+                while let Some(entry) = map.next_entry()? {
+                    entries.push(entry);
+                }
+                Ok(Entries(entries))
+            }
+        }
+        deserializer.deserialize_map(Object)
+    }
+}
+
+/// The value `text` writes. A key it has twice is refused, since a database may read either one, and so is a
+/// number past an `f64`, which only a build of serde_json with `arbitrary_precision` reads.
+fn parsed(text: &RawValue, depth: usize) -> Result<Value, String> {
+    let json = |e: serde_json::Error| e.to_string();
+    if depth > 127 {
+        return Err("nests more than 127 levels".into());
+    }
+    match text.get().as_bytes().first() {
+        Some(b'{') => {
+            let mut object = Map::new();
+            for (key, value) in serde_json::from_str::<Entries>(text.get()).map_err(json)?.0 {
+                let value = parsed(value, depth + 1)?;
+                if object.contains_key(&key) {
+                    return Err(format!("has the key {key:?} twice in one object"));
+                }
+                object.insert(key, value);
+            }
+            Ok(Value::Object(object))
+        }
+        Some(b'[') => serde_json::from_str::<Vec<&RawValue>>(text.get()).map_err(json)?.into_iter().map(|item| parsed(item, depth + 1)).collect(),
+        _ => match serde_json::from_str(text.get()).map_err(json)? {
+            Value::Number(n) if n.as_f64().is_none_or(|n| !n.is_finite()) => Err(format!("holds {n}, which is too large a number to check")),
+            value => Ok(value),
+        },
+    }
+}
+
+/// `text` with what `value` has beside it, its defaults, each value it writes itself kept digit for digit.
+fn completed(text: &RawValue, value: &Value) -> Result<String, String> {
+    let json = |e: serde_json::Error| e.to_string();
+    match value {
+        Value::Object(object) => {
+            let entries = serde_json::from_str::<Entries>(text.get()).map_err(json)?.0;
+            let member = |key: &str, value: String| Ok(format!("{}:{value}", serde_json::to_string(key).map_err(json)?));
+            let own = entries.iter().map(|(key, text)| member(key, completed(text, &object[key])?));
+            let added = object.iter().filter(|(key, _)| !entries.iter().any(|(own, _)| own == *key)).map(|(key, value)| member(key, value.to_string()));
+            Ok(format!("{{{}}}", own.chain(added).collect::<Result<Vec<_>, String>>()?.join(",")))
+        }
+        Value::Array(items) => {
+            let own: Vec<&RawValue> = serde_json::from_str(text.get()).map_err(json)?;
+            let added = items[own.len()..].iter().map(|item| Ok(item.to_string()));
+            Ok(format!("[{}]", own.iter().zip(items).map(|(text, item)| completed(text, item)).chain(added).collect::<Result<Vec<_>, String>>()?.join(",")))
+        }
+        _ => Ok(text.get().to_owned()),
+    }
 }
 
 /// Why a schema refuses a value: the place in it, as a JSON Pointer, and what is wrong there.
@@ -452,7 +524,8 @@ fn multiple(n: &Number, of: &Number) -> bool {
         if of > n {
             return false;
         }
-        of *= 10;
+        let Some(next) = of.checked_mul(10) else { return false };
+        of = next;
     }
     n % of == 0
 }
@@ -470,7 +543,7 @@ fn equal(a: &Value, b: &Value) -> bool {
 /// A value's text, one for all that are [`equal`].
 fn canonical(value: &Value) -> String {
     match value {
-        Value::Number(n) => whole(n).map_or_else(|| n.to_string(), |n| n.to_string()),
+        Value::Number(n) => whole(n).map_or_else(|| n.as_f64().unwrap_or(f64::NAN).to_string(), |n| n.to_string()),
         Value::Array(items) => format!("[{}]", items.iter().map(canonical).collect::<Vec<_>>().join(",")),
         Value::Object(o) => {
             let mut keys: Vec<String> = o.iter().map(|(key, value)| format!("{key:?}:{}", canonical(value))).collect();
@@ -734,6 +807,22 @@ mod tests {
     }
 
     #[test]
+    fn a_default_leaves_the_rest_as_it_was_written() {
+        let sent = |schema: &'static str, text: &str| {
+            let text = RawValue::from_string(text.into()).unwrap();
+            serde_json::to_string(&checked("p", &JsonSchema::new(schema), &text)).map_err(|e| e.to_string())
+        };
+        const OPEN: &str = r#"{"properties":{"k":{"default":"a"},"in":{"items":{"properties":{"b":{"default":1}}}},"pair":{"prefixItems":[{},{"default":2}]}}}"#;
+        assert_eq!(
+            sent(OPEN, r#"{"z":340282366920938463463374607431768211455,"in":[{"c":0.12345678901234567890123},{"b":1.50}],"pair":[1.0]}"#).unwrap(),
+            r#"{"z":340282366920938463463374607431768211455,"in":[{"c":0.12345678901234567890123,"b":1},{"b":1.50}],"pair":[1.0,2],"k":"a"}"#
+        );
+        // Of two equal keys, a database may read either.
+        assert_eq!(sent(OPEN, r#"{"k":1,"in":[],"k":2}"#).unwrap_err(), r#"the parameter p has the key "k" twice in one object"#);
+        assert!(sent(OPEN, &format!("{}{}", "[".repeat(200), "]".repeat(200))).unwrap_err().ends_with("nests more than 127 levels"));
+    }
+
+    #[test]
     fn a_member_is_held_to_its_schema_in_every_row() {
         static META: JsonSchema = JsonSchema::new(r#"{"type":"object","properties":{"n":{"type":"integer","minimum":1},"kind":{"default":"a"}}}"#);
         // The other members go as they were written, digit for digit.
@@ -781,7 +870,7 @@ mod tests {
             for group in groups.iter().filter(|group| !refused(&group["schema"])) {
                 let schema = JsonSchema::new(Box::leak(group["schema"].to_string().into_boxed_str()));
                 for test in group["tests"].as_array().unwrap() {
-                    let valid = schema.check(&mut test["data"].clone());
+                    let valid = schema.check(&to_raw_value(&test["data"]).unwrap());
                     if valid.is_ok() == (test["valid"] == true) { passed += 1 } else { failed.push(format!("{}: {}: {} ({valid:?})", file.file_stem().unwrap().to_string_lossy(), group["description"], test["description"])) }
                 }
             }
