@@ -315,7 +315,7 @@ export const Database: Open = /* @__PURE__ */ Object.assign(function Database(..
  */
 function unnamed(url: string): postgres.Options<any> {
   const [, login = "", hosts = "", database, query] = /^\w+:\/\/(?:([^/?]*)@)?([^/?]*)(?:\/([^?]*))?(?:\?(.*))?$/.exec(url) ?? [], asked = new URLSearchParams(query);
-  const { env } = process, given = decodeURIComponent(login.split(":", 1)[0]!), user = given || asked.get("user") || env["USER"] || env["USERNAME"];
+  const { env } = process, given = decodeURIComponent(login.split(":", 1)[0]!), user = given || asked.getAll("user").at(-1) || env["USER"] || env["USERNAME"];
   return {
     ...(!hosts && !asked.get("host") && { host: "localhost" }),
     ...(!/:\d+(?:,|$)/.test(hosts) && !asked.get("port") && { port: 5432 }),

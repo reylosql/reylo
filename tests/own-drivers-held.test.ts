@@ -655,7 +655,7 @@ test("postgres: DATABASE_URL alone names the ready-made client's server", { skip
   try {
     const ask = (DATABASE_URL: string, env: Record<string, string>) => spawnSync(process.execPath, ["--input-type=module", "-e", `const { sql } = await import(${JSON.stringify(file)}); const { host, port, user, database } = sql.options; console.log(JSON.stringify([host[0], port[0], user, database])); await sql.close();`], { encoding: "utf8", env: { ...process.env, ...env, DATABASE_URL } }).stdout.trim();
     const wrong = { PGHOST: "elsewhere.example", PGPORT: "1", PGUSER: "nobody", PGDATABASE: "other", USER: "me" };
-    for (const [at, named] of [["postgres://h.example", ["h.example", 5432, "me", "me"]], ["postgres://ann@h.example/app", ["h.example", 5432, "ann", "app"]], ["postgres://ann@h.example:6000", ["h.example", 6000, "ann", "ann"]], ["postgres:///app?user=ann", ["localhost", 5432, "ann", "app"]], ["postgres://ann:pw@[::1]/app", ["::1", 5432, "ann", "app"]], ["postgres://h.example/app?port=6001&user=ann", ["h.example", 6001, "ann", "app"]]] as const) assert.deepEqual(JSON.parse(ask(at, wrong)), named, at);
+    for (const [at, named] of [["postgres://h.example", ["h.example", 5432, "me", "me"]], ["postgres://ann@h.example/app", ["h.example", 5432, "ann", "app"]], ["postgres://ann@h.example:6000", ["h.example", 6000, "ann", "ann"]], ["postgres:///app?user=bob&user=ann", ["localhost", 5432, "ann", "app"]], ["postgres://ann:pw@[::1]/app", ["::1", 5432, "ann", "app"]], ["postgres://h.example/app?port=6001&user=ann", ["h.example", 6001, "ann", "app"]]] as const) assert.deepEqual(JSON.parse(ask(at, wrong)), named, at);
     assert.ok(url.port);
   } finally {
     await db.drop();

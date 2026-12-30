@@ -296,9 +296,9 @@ const kindOf = (server: Server): Kind => ({
   }),
 });
 
-/** The transactions a server has run, by their GTIDs, which each has where `gtid_mode` is on. One that is off may still list those from before. */
+/** The transactions a server has run, by their GTIDs, which count every one only where `gtid_mode` is `ON`: any other lists some, or those from before. */
 const progress: Progress = {
-  position: async (primary) => (await primary["query"]("select if(@@global.gtid_mode like 'ON%', @@global.gtid_executed, '') as at"))[0][0]?.at || undefined,
+  position: async (primary) => (await primary["query"]("select if(@@global.gtid_mode = 'ON', @@global.gtid_executed, '') as at"))[0][0]?.at || undefined,
   reached: async (c, position) => (await c["query"]("select wait_for_executed_gtid_set(?, ?) as late", [position, WAIT_MS / 1000]))[0][0].late === 0,
 };
 
