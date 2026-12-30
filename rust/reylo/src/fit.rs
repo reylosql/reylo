@@ -369,10 +369,13 @@ pub(crate) fn fit_json(text: &str, limit: Limit) -> Result<Cow<'_, str>, String>
             }
             bytes(written.len() / 2, most, exact).map(|()| text.into())
         }
-        (Some(b'"' | b'-' | b'0'..=b'9'), Limit::Money) => {
-            let past = text.rsplit_once('.').and_then(|(_, cents)| cents.get(2..));
+        (Some(b'-' | b'0'..=b'9'), Limit::Money) => digits(text, 19, 2).map(|()| text.into()),
+        // An amount as Postgres prints one, `$1,234.50` or `($5.00)`, or as plain digits.
+        (Some(b'"'), Limit::Money) => {
+            let written: String = serde_json::from_str(text).map_err(read)?;
+            let past = written.rsplit_once('.').and_then(|(_, cents)| cents.get(2..));
             if past.is_some_and(|past| past.bytes().take_while(u8::is_ascii_digit).any(|b| b != b'0')) {
-                return Err(format!("keeps 2 digits after the point, so {} would be rounded", text.trim_matches('"')));
+                return Err(format!("keeps 2 digits after the point, so {written} would be rounded"));
             }
             Ok(text.into())
         }
@@ -469,7 +472,7 @@ mod tests {
         for text in ["19.99", "\"$1,234.50\"", "\"(0.010)\"", "-3", "\"1.990 \""] {
             assert_eq!(sent(text, Limit::Money).as_deref(), Ok(text));
         }
-        for text in ["19.995", "\"$1,234.505\"", "\"(0.001)\""] {
+        for text in ["19.995", "1e-6", "\"$1,234.505\"", "\"(0.001)\"", "\"19.99\\u0035\""] {
             assert!(sent(text, Limit::Money).unwrap_err().ends_with("would be rounded"));
         }
         let millis = Limit::Fraction(3);
