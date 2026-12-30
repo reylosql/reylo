@@ -100,7 +100,7 @@ test "a value in JSON the query builds is its column's, and one that can't be is
                 let .Some(doc) = blog.queries.doc_shapes(email: "doc@example.com")? else { assert false; return }
                 assert doc.filled.bio is .None && doc.filled.name == "Doc"
                 assert doc.pair == (user.id, "doc@example.com")
-                assert doc.titles is .Some(titles) && titles.len() == 2 && titles.get("Two") is .Some(status) && status.label() == "draft"
+                assert doc.titles is .Some(titles) && titles.len() == 2 && titles.get_cloned("Two") == .Some(blog.queries.DocShapesTitlesValue.Draft)
                 assert doc.odd.raw == [0u8, 255u8, 92u8] && doc.odd.share.to_str().starts_with("1.25")
             }
             sql.exec_script("reset bytea_output")?

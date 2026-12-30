@@ -25,6 +25,35 @@ impl std.Show for Unreadable {
 }
 
 @derive(Copy, Eq, Show)
+pub enum OrderWithCustomerCustomerTier {
+    Free,
+    Pro,
+}
+
+/// The value as the database has it.
+pub fn OrderWithCustomerCustomerTier.label(v: OrderWithCustomerCustomerTier) -> str {
+    match v {
+        .Free => "free",
+        .Pro => "pro",
+    }
+}
+
+impl sql.FromVal for OrderWithCustomerCustomerTier {
+    fn from_val(v: sql.Val) -> Self fails { sql.Error } {
+        let .Some(s) = v.as_str() else { fail sql.Error.Decode }
+        match s {
+            "free" => .Free,
+            "pro" => .Pro,
+            _ => fail sql.Error.Decode,
+        }
+    }
+}
+
+impl sql.ToVal for OrderWithCustomerCustomerTier {
+    fn to_val(v: Self) -> sql.Val fails { sql.Error } { sql.text(v.label()) }
+}
+
+@derive(Copy, Eq, Show)
 pub enum Tier {
     Free,
     Pro,
@@ -394,7 +423,7 @@ pub struct OrderWithCustomerParams {
 pub struct OrderWithCustomerCustomer {
     pub id: i64,
     pub name: str,
-    pub tier: Tier,
+    pub tier: OrderWithCustomerCustomerTier,
 }
 
 priv fn OrderWithCustomerCustomer.read(v: std.json.Value) -> Result<OrderWithCustomerCustomer, ReyloMisread> {
@@ -767,6 +796,15 @@ priv fn reylo_built<T>(cell: sql.Val, read: |std.json.Value| -> Result<T, ReyloM
     read(json)?
 }
 
+/// What a value of another kind than its type's is refused with.
+priv fn reylo_other<T>(v: std.json.Value) -> Result<T, ReyloMisread> {
+    .Err(ReyloMisread { at: "", why: match v {
+        .Null => "can't be null",
+        .List { .. } | .Object { .. } => "can't hold a list or an object",
+        _ => "can't hold ${v.encode()}, which isn't JSON of its type",
+    } })
+}
+
 /// A value SQLite wrote into a document, as one of the kind its column holds.
 priv fn reylo_cell<T>(v: std.json.Value, read: |sql.Val| -> Result<T, sql.Error>) -> Result<T, ReyloMisread> {
     reylo_scalar(match v {
@@ -774,7 +812,7 @@ priv fn reylo_cell<T>(v: std.json.Value, read: |sql.Val| -> Result<T, sql.Error>
         .Bool { value } => sql.bool(value),
         .Number { value } => reylo_number(value.text),
         .Str { value } => .Text(value.clone()),
-        _ => return reylo_nested(),
+        _ => return reylo_other(v),
     }, read)
 }
 
@@ -791,8 +829,6 @@ priv fn reylo_scalar<T>(cell: sql.Val, read: |sql.Val| -> Result<T, sql.Error>) 
         .Err(_) => .Err(ReyloMisread { at: "", why: reylo_why(cell) }),
     }
 }
-
-priv fn reylo_nested<T>() -> Result<T, ReyloMisread> { .Err(ReyloMisread { at: "", why: "can't hold a list or an object" }) }
 
 /// The value under a key: the last, where a `json` has it twice.
 priv fn reylo_key<T>(o: std.json.Value, key: str, read: |std.json.Value| -> Result<T, ReyloMisread>) -> T fails { ReyloMisread } {

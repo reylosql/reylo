@@ -90,7 +90,7 @@ pub struct FindReadingDoc {
 priv fn FindReadingDoc.read(v: std.json.Value) -> Result<FindReadingDoc, ReyloMisread> {
     try {
         FindReadingDoc {
-            total: reylo_key(v, "total") { v => reylo_leaf(v) { c => try { reylo_decimal(c)? } } }?,
+            total: reylo_key(v, "total") { v => reylo_digits(v) { c => try { reylo_decimal(c)? } } }?,
         }
     }
 }
@@ -150,7 +150,7 @@ pub struct ReadingDocDoc {
 priv fn ReadingDocDoc.read(v: std.json.Value) -> Result<ReadingDocDoc, ReyloMisread> {
     try {
         ReadingDocDoc {
-            total: reylo_key(v, "total") { v => reylo_leaf(v) { c => try { reylo_decimal(c)? } } }?,
+            total: reylo_key(v, "total") { v => reylo_digits(v) { c => try { reylo_decimal(c)? } } }?,
         }
     }
 }
@@ -389,15 +389,25 @@ priv fn reylo_built<T>(cell: sql.Val, read: |std.json.Value| -> Result<T, ReyloM
     read(json)?
 }
 
-/// A value Postgres wrote into a document, as the text it has in an array of its type.
+/// A value Postgres wrote into a document as text, which it has in an array of its type.
 priv fn reylo_leaf<T>(v: std.json.Value, read: |sql.Val| -> Result<T, sql.Error>) -> Result<T, ReyloMisread> {
-    reylo_scalar(match v {
-        .Null => .Null,
-        .Bool { value } => .Text(if value { "t" } else { "f" }),
-        .Number { value } => .Text(value.text.clone()),
-        .Str { value } => .Text(value.clone()),
-        _ => return reylo_nested(),
-    }, read)
+    let .Str { value } = v else { return reylo_other(v) }
+    reylo_scalar(.Text(value.clone()), read)
+}
+
+/// A number, whose digits are its text. A NaN, an infinity and an `oid` are text in JSON.
+priv fn reylo_digits<T>(v: std.json.Value, read: |sql.Val| -> Result<T, sql.Error>) -> Result<T, ReyloMisread> {
+    let .Number { value } = v else { return reylo_leaf(v, read) }
+    reylo_scalar(.Text(value.text.clone()), read)
+}
+
+/// What a value of another kind than its type's is refused with.
+priv fn reylo_other<T>(v: std.json.Value) -> Result<T, ReyloMisread> {
+    .Err(ReyloMisread { at: "", why: match v {
+        .Null => "can't be null",
+        .List { .. } | .Object { .. } => "can't hold a list or an object",
+        _ => "can't hold ${v.encode()}, which isn't JSON of its type",
+    } })
 }
 
 priv fn reylo_scalar<T>(cell: sql.Val, read: |sql.Val| -> Result<T, sql.Error>) -> Result<T, ReyloMisread> {
@@ -406,8 +416,6 @@ priv fn reylo_scalar<T>(cell: sql.Val, read: |sql.Val| -> Result<T, sql.Error>) 
         .Err(_) => .Err(ReyloMisread { at: "", why: reylo_why(cell) }),
     }
 }
-
-priv fn reylo_nested<T>() -> Result<T, ReyloMisread> { .Err(ReyloMisread { at: "", why: "can't hold a list or an object" }) }
 
 /// The value under a key: the last, where a `json` has it twice.
 priv fn reylo_key<T>(o: std.json.Value, key: str, read: |std.json.Value| -> Result<T, ReyloMisread>) -> T fails { ReyloMisread } {

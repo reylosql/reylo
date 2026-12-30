@@ -656,7 +656,7 @@ priv fn reylo_entries<T>(v: std.json.Value, read: |std.json.Value| -> Result<T, 
     let held = values.view_of()
     for i in 0..names.len() {
         match read(held[i]) {
-            .Ok(x) => { let _ = out.insert(names[i].clone(), x) }
+            .Ok(x) => out.insert(names[i].clone(), x),
             .Err(e) => return .Err(ReyloMisread { at: ".${names[i]}${e.at}", why: e.why.clone() }),
         }
     }
