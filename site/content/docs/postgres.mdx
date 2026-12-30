@@ -124,7 +124,7 @@ In TypeScript, `.run()` returns the same value for a type on every driver. The e
 </LanguagePanel>
 <LanguagePanel value="Rust">
 
-In Rust, `#[reylo::sqlx::sql]` writes these types:
+In Rust, `#[reylo::sqlx::sql]` writes these types. A few differ [on tokio-postgres](/docs/rust#data-types):
 
 | SQL type | Rust |
 | --- | --- |
@@ -1493,6 +1493,10 @@ ignore_startup_parameters = extra_float_digits
 - Turning off sqlx's statement cache with `statement_cache_capacity(0)` doesn't help, since sqlx still prepares each query under a name.
 - Where you can't change the pooler's settings, `.extra_float_digits(None)` on sqlx's `PgConnectOptions` does what `ignore_startup_parameters` does.
 - The attribute reads `DATABASE_URL` as the crate compiles, so point it at a direct connection, not the pooler.
+
+### tokio-postgres
+
+On [tokio-postgres](/docs/rust#tokio-postgres), most queries prepare nothing, so they run through any pooler. A query that reads an enum or binds a row value prepares a named statement. For those, set `max_prepared_statements` as above.
 </Rust>
 
 ## Migrations

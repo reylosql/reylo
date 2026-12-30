@@ -83,11 +83,14 @@ pub fn sql(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// docs give (`cargo:rerun-if-changed=reylo/migrations`).
 #[proc_macro]
 pub fn migrate(input: TokenStream) -> TokenStream {
-    if !input.is_empty() {
-        let input = TokenStream2::from(input);
-        return syn::Error::new_spanned(input, "reylo::migrate!() takes nothing: it reads the migrations of the project's reylo/ directory, or of the one .reylo.yaml's `dir` names").to_compile_error().into();
-    }
-    migrations().unwrap_or_else(|e| e.to_compile_error()).into()
+    migrations(input, quote!(::reylo::migrate::Migrator))
+}
+
+/// `reylo::migrate!()`, run on tokio-postgres: `reylo::tokio_postgres::migrate!().run(&mut client)`.
+#[cfg(feature = "tokio_postgres")]
+#[proc_macro]
+pub fn migrate_tokio_postgres(input: TokenStream) -> TokenStream {
+    migrations(input, quote!(::reylo::tokio_postgres::Migrator))
 }
 
 /// The crate's directory, and the folder of the source file that holds the code at `span`, its links
@@ -106,7 +109,15 @@ fn watched(files: impl IntoIterator<Item = PathBuf>) -> TokenStream2 {
     quote!(#(const _: fn() = || { let _ = ::core::include_bytes!(#files); };)*)
 }
 
-fn migrations() -> syn::Result<TokenStream2> {
+fn migrations(input: TokenStream, migrator: TokenStream2) -> TokenStream {
+    if !input.is_empty() {
+        let input = TokenStream2::from(input);
+        return syn::Error::new_spanned(input, "reylo's migrate!() takes nothing: it reads the migrations of the project's reylo/ directory, or of the one .reylo.yaml's `dir` names").to_compile_error().into();
+    }
+    embed(migrator).unwrap_or_else(|e| e.to_compile_error()).into()
+}
+
+fn embed(migrator: TokenStream2) -> syn::Result<TokenStream2> {
     let span = proc_macro2::Span::call_site();
     let (krate, folder) = folder(span)?;
     let project = embedded::code_dir(&krate, &folder, &std::env::vars().collect());
@@ -157,7 +168,7 @@ fn migrations() -> syn::Result<TokenStream2> {
     let settings = watched(settings);
     Ok(quote!({
         #settings
-        ::reylo::migrate::Migrator::__new(#shown, &[#(#files),*], #lock, #schema, #exclude)
+        #migrator::__new(#shown, &[#(#files),*], #lock, #schema, #exclude)
     }))
 }
 

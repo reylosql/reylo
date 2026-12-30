@@ -1,4 +1,4 @@
-//! Compile-time SQL type inference for Rust and sqlx on Postgres, MySQL and SQLite.
+//! Compile-time SQL type inference for Rust on Postgres, MySQL and SQLite, on sqlx or tokio-postgres.
 //!
 //! Write one-shot queries inline with `reylo::query!("select name from users where id = $1", id)`
 //! or attach `#[reylo::sql("…")] pub mod get_user {}` for named, reusable query types.
@@ -6,6 +6,8 @@
 //! on the caller's own pool, connection or transaction:
 //! `get_user::Params { id: 2 }.run(&pool)` returns what the statement's cardinality says, so a key
 //! lookup is an `Option<get_user::Row>` and a `count(*)` one `Row`, with no fetch method chosen.
+//! With the `tokio_postgres_0_7` feature, the macros of `reylo::tokio_postgres` do the same on a
+//! tokio-postgres client or transaction.
 //!
 //! Each database enum a query reads or binds is an enum in its module, which implements [`Enum`];
 //! `#[reylo::reflect("…")]` makes one of the crate's own enums one too.
@@ -19,7 +21,7 @@ pub use reylo_macros::{query, sql};
 pub mod migrate;
 /// The project's migrations, compiled in: `reylo::migrate!().run(&pool)` runs `reylo migrate deploy`
 /// from the app, and `.status(&pool)` `reylo migrate status` ([`migrate::Migrator`]).
-#[cfg(feature = "migrate")]
+#[cfg(all(feature = "migrate", feature = "_sqlx"))]
 pub use reylo_macros::migrate;
 
 mod enums;
@@ -59,6 +61,12 @@ pub mod tokio_postgres {
     pub use crate::tokio_pg::{Connection, Error, Prepared, Result};
     #[cfg(feature = "macros")]
     pub use reylo_macros::{query_tokio_postgres as query, sql_tokio_postgres as sql};
+    /// The project's migrations, compiled in: `reylo::tokio_postgres::migrate!().run(&mut client)` runs
+    /// `reylo migrate deploy` from the app, and `.status(&mut client)` `reylo migrate status` ([`Migrator`]).
+    #[cfg(feature = "migrate")]
+    pub use reylo_macros::migrate_tokio_postgres as migrate;
+    #[cfg(feature = "migrate")]
+    pub use crate::migrate::on_tokio::Migrator;
 
     /// The types a query's fields have beside the standard library's: those only Postgres has, and the
     /// crates reylo's features turn on.
@@ -89,8 +97,6 @@ pub mod tokio_postgres {
 compile_error!("reylo's sqlx_0_9 and sqlx_0_8 features are both on: turn on the one of the sqlx the crate runs on, with `default-features = false` for sqlx_0_8");
 #[cfg(not(any(feature = "sqlx_0_9", feature = "sqlx_0_8", feature = "tokio_postgres_0_7")))]
 compile_error!("reylo needs the feature of the driver the crate runs on: sqlx_0_9 (a default feature), sqlx_0_8 or tokio_postgres_0_7");
-#[cfg(all(feature = "migrate", not(feature = "_sqlx")))]
-compile_error!("reylo::migrate!() runs on sqlx: turn the migrate feature off, or a sqlx feature on");
 #[cfg(all(feature = "tokio_postgres_0_7", not(feature = "postgres")))]
 compile_error!("reylo's tokio_postgres_0_7 feature runs Postgres's queries: turn the postgres feature on");
 #[cfg(all(any(feature = "mysql", feature = "sqlite"), not(feature = "_sqlx")))]

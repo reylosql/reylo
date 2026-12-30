@@ -9,7 +9,7 @@ homepage.workspace = true
 readme = "README.md"
 keywords = ["sql", "sqlx", "postgres", "mysql", "sqlite"]
 categories = ["database"]
-description = "Compile-time typed SQL for Rust and sqlx on Postgres, MySQL, and SQLite, with inline reylo::query! and #[reylo::sql] modules."
+description = "Compile-time typed SQL for Rust on sqlx or tokio-postgres, for Postgres, MySQL, and SQLite, with inline query! calls and #[sql] modules."
 
 [dependencies]
 # Generated modules need neither the query macros nor the migration macro.
@@ -24,6 +24,8 @@ sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio
 sqlx08 = { package = "sqlx", version = "0.8", default-features = false, features = ["runtime-tokio"], optional = true }
 # tokio-postgres, which Postgres's queries run on in place of sqlx, or beside it.
 tokio-postgres = { version = "0.7.17", default-features = false, optional = true }
+# The channel a migration run's statements reach a borrowed client through.
+tokio = { version = "1", default-features = false, features = ["sync"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 # The rows a statement returns, read one at a time: `.run()` stops at a second row its
@@ -50,7 +52,7 @@ mac_address = { version = "1.1.5", optional = true, features = ["serde"] }
 # is made from and gives back: the `half` the pgvector crate takes.
 half = { version = "2", optional = true, default-features = false }
 # `reylo::migrate!()`: `reylo migrate deploy` and `reylo migrate status` run from the app, on its
-# pool, as the command line's own code without the clients, shadows and diff engine it carries.
+# pool or client, as the command line's own code without the clients, shadows and diff engine it carries.
 reylo-migrate = { workspace = true, optional = true }
 
 [dev-dependencies]
@@ -66,7 +68,7 @@ sqlx_0_8 = ["dep:sqlx08", "_sqlx", "reylo-macros?/sqlx_0_8"]
 _sqlx = ["reylo-macros?/sqlx"]
 # tokio-postgres 0.7, for Postgres alone: in place of sqlx, or beside it, since its queries are written
 # with macros of its own, `reylo::tokio_postgres::query!` and `#[reylo::tokio_postgres::sql]`.
-tokio_postgres_0_7 = ["dep:tokio-postgres", "reylo-macros?/tokio_postgres"]
+tokio_postgres_0_7 = ["dep:tokio-postgres", "dep:tokio", "reylo-macros?/tokio_postgres"]
 # `reylo::query!`, `#[reylo::sql]` and `#[reylo::reflect]`, which type a statement as the crate
 # compiles: each database's feature builds its engine and client into them.
 macros = ["dep:reylo-macros", "reylo-macros/query"]

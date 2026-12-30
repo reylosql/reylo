@@ -142,6 +142,14 @@ let pool = sqlx::PgPool::connect(&std::env::var("DATABASE_URL")?).await?;
 let ran = reylo::migrate!().run(&pool).await?;
 ```
 
+```rust title="src/main.rs" tab="Rust (tokio-postgres)"
+let (mut client, connection) = tokio_postgres::connect(&url, NoTls).await?;
+tokio::spawn(connection);
+
+// reylo migrate deploy, on the client's database
+let ran = reylo::tokio_postgres::migrate!().run(&mut client).await?;
+```
+
 </Rust>
 
 It resolves to the names of the migrations it ran, and rejects with the deploy's problems. Pass `url` for another database:
@@ -219,7 +227,7 @@ if !status.is_current() {
 }
 ```
 
-A run holds a session, so connect this pool directly, never through a transaction pooler. Neon `-pooler`, Supabase port 6543, Prisma Postgres `pooled.db.prisma.io`, PlanetScale port 6432, and Xata `-pooler` are refused before connecting. If any other transaction pooler keeps the run's database lock, the run fails at the end, and names the `pg_terminate_backend` query that clears it.
+A run holds a session, so connect directly, never through a transaction pooler. On sqlx, Neon `-pooler`, Supabase port 6543, Prisma Postgres `pooled.db.prisma.io`, PlanetScale port 6432, and Xata `-pooler` are refused before connecting. If any other transaction pooler keeps the run's database lock, the run fails at the end, and names the `pg_terminate_backend` query that clears it.
 
 The crate compiles again when a migration, the lock, `reylo/schema.sql`, or `.reylo.yaml` changes. Running `reylo migrate dev` adds each new migration to the lock. If you have no lock, have a build script watch the directory:
 

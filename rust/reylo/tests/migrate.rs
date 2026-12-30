@@ -107,12 +107,17 @@ impl Project {
 
     /// The project's files as `reylo::migrate!()` would compile them in.
     fn migrator(&self) -> Migrator {
+        let (files, lock) = self.files();
+        Migrator::__new("reylo", files, lock, None, "{}")
+    }
+
+    fn files(&self) -> (&'static [(&'static str, &'static str)], Option<&'static str>) {
         let leak = |s: String| -> &'static str { Box::leak(s.into_boxed_str()) };
         let mut names: Vec<String> = std::fs::read_dir(self.dir.join("reylo/migrations")).unwrap().map(|e| e.unwrap().file_name().to_string_lossy().into_owned()).collect();
         names.sort();
         let files: Vec<(&'static str, &'static str)> = names.into_iter().map(|name| (leak(name.clone()), leak(std::fs::read_to_string(self.dir.join("reylo/migrations").join(&name)).unwrap()))).collect();
         let lock = std::fs::read_to_string(self.dir.join("reylo").join(reylo_migrate::lock::LOCK)).ok().map(leak);
-        Migrator::__new("reylo", Box::leak(files.into_boxed_slice()), lock, None, "{}")
+        (Box::leak(files.into_boxed_slice()), lock)
     }
 
     fn options(&self) -> reylo_migrate::Options {
@@ -332,4 +337,82 @@ fn send<DB: reylo::migrate::Database>(m: &'static Migrator, pool: &'static sqlx:
     fn spawnable<T: Send + 'static>(_: T) {}
     spawnable(m.run(pool));
     spawnable(m.status(pool));
+}
+
+/// `reylo::tokio_postgres::migrate!()`'s runs, on a client the app keeps: what the command line reads of
+/// them, and what they leave on the client, whether they finish, fail or are cut off.
+#[cfg(feature = "tokio_postgres_0_7")]
+mod on_tokio_postgres {
+    use super::*;
+    use reylo::tokio_postgres::Migrator;
+    use std::time::Duration;
+    use tokio_postgres::Client;
+
+    async fn connect(p: &Project) -> Client {
+        let (client, connection) = tokio_postgres::connect(&p.url, tokio_postgres::NoTls).await.unwrap();
+        tokio::spawn(connection);
+        client
+    }
+
+    /// The project's files, as [`Project::migrator`] gives them to sqlx's.
+    fn migrator(p: &Project) -> Migrator {
+        let (files, lock) = p.files();
+        Migrator::__new("reylo", files, lock, None, "{}")
+    }
+
+    /// Fails unless the client is out of any transaction and holds no lock.
+    async fn free(client: &Client) {
+        let row = client.query_one("select now() = statement_timestamp() as alone, (select count(*) from pg_locks where locktype = 'advisory' and pid = pg_backend_pid()) as held", &[]).await.unwrap();
+        assert_eq!((row.get::<_, bool>("alone"), row.get::<_, i64>("held")), (true, 0));
+    }
+
+    #[tokio::test]
+    async fn a_client() {
+        let Some(p) = Project::new(Kind::Postgres).await else { return };
+        let mut client = connect(&p).await;
+        let m = migrator(&p);
+        assert_eq!(m.status(&mut client).await.unwrap().pending().collect::<Vec<_>>(), NAMES);
+        assert_eq!(m.run(&mut client).await.unwrap(), NAMES);
+        assert_eq!(m.run(&mut client).await.unwrap(), Vec::<String>::new());
+        let status = m.status(&mut client).await.unwrap();
+        assert!(status.is_current() && status.migrations().iter().all(|s| s.applied_at.is_some()), "{status}");
+        free(&client).await;
+
+        // The command line reads the app's history and the fingerprint its deploy stored.
+        for deploy in [false, true] {
+            let (code, out) = p.cli(deploy).await;
+            assert_eq!(code, 0, "{out}");
+        }
+
+        // Two instances starting at once run each migration once.
+        let fresh = p.beside().await;
+        let (mut a, mut b) = (connect(&fresh).await, connect(&fresh).await);
+        let both = tokio::time::timeout(Duration::from_secs(120), async { tokio::join!(m.run(&mut a), m.run(&mut b)) });
+        let (ran_a, ran_b) = both.await.expect("two deploys at once, waiting on each other");
+        let mut ran = [ran_a.unwrap(), ran_b.unwrap()].concat();
+        ran.sort();
+        assert_eq!(ran, NAMES);
+
+        // One that fails says which constraint the rows break, and leaves the client ready for the next.
+        fresh.write("20260104000000_short.sql", "alter table users add constraint name_short check (char_length(name) < 3);\n");
+        fresh.lock();
+        let broke = migrator(&fresh).run(&mut a).await.unwrap_err();
+        assert!(broke.problems().iter().any(|problem| problem.code == "rows-break-constraint"), "{broke}");
+        free(&a).await;
+
+        // One whose future is dropped partway, as a timeout drops it, ends its transaction and its lock.
+        let slow = p.beside().await;
+        slow.write("20260104000000_slow.sql", "create table slow (id int primary key);\nselect pg_sleep(1);\n");
+        slow.lock();
+        let mut client = connect(&slow).await;
+        assert!(tokio::time::timeout(Duration::from_millis(700), migrator(&slow).run(&mut client)).await.is_err());
+        free(&client).await;
+        assert_eq!(migrator(&slow).run(&mut client).await.unwrap(), ["20260104000000_slow.sql"]);
+    }
+
+    #[allow(dead_code)]
+    fn send(m: &'static Migrator, client: &'static mut Client) {
+        fn spawnable<T: Send + 'static>(_: T) {}
+        spawnable(m.run(client));
+    }
 }

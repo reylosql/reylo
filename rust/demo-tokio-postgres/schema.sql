@@ -18,6 +18,12 @@ insert into things values
   (2, 3, 4, 2.5, 0.5, false, 'bob', 'b2', 'cd', 'hi', '\x', '00000000-0000-0000-0000-000000000002', 'sad', '{}', null, 'live', '{}', '{}', 'b@x', '{}', '{}', '{}');
 create table contacts (id int primary key, given text not null, family text not null);
 insert into contacts values (1, 'Ada', 'Lovelace');
+-- The docs' own tables.
+create type user_role as enum ('admin', 'member');
+create table users (id int primary key, name text not null, email text, role user_role not null);
+create table posts (id int primary key, user_id int not null references users (id), title text not null);
+insert into users values (1, 'ada', 'ada@example.com', 'admin'), (2, 'bob', null, 'member');
+insert into posts values (1, 1, 'First'), (2, 1, 'Second');
 -- Each tenant's notes, which the app's role sees only as the tenant it names.
 create table note (id int primary key, tenant int not null, body text not null);
 insert into note values (1, 7, 'seven''s'), (2, 8, 'eight''s');

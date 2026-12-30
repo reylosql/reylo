@@ -140,7 +140,7 @@ impl Types {
             Kind::Array(a) if self.plain_array(&based) => {
                 let element = self.based(&a.element.ty).into_owned();
                 let mut array = a.clone();
-                array.element.ty = Box::new(element).into();
+                array.element.ty = element;
                 std::borrow::Cow::Owned(Type { kind: Kind::Array(array), ..(*based).clone() })
             }
             _ => based,

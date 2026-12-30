@@ -16,8 +16,10 @@ path = "src/main.rs"
 required-features = ["live"]
 
 [dependencies]
-reylo = { workspace = true, features = ["tokio_postgres_0_7", "macros", "postgres", "uuid", "chrono", "rust_decimal", "ipnetwork", "mac_address", "bit-vec", "pgvector"] }
+reylo = { workspace = true, features = ["tokio_postgres_0_7", "macros", "migrate", "postgres", "uuid", "chrono", "rust_decimal", "ipnetwork", "mac_address", "bit-vec", "pgvector"] }
 tokio-postgres = "0.7.19"
+bb8 = "0.9"
+bb8-postgres = "0.9"
 deadpool-postgres = { version = "0.14", features = ["rt_tokio_1"] }
 sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio", "json", "uuid"], optional = true }
 serde_json = "1"

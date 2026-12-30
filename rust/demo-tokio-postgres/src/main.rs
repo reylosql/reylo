@@ -4,6 +4,7 @@
 //!
 //! `DATABASE_URL=… cargo run -p demo-tokio-postgres --features live`
 
+mod docs;
 mod values;
 
 use futures_util::{FutureExt, TryStreamExt, poll};
@@ -336,6 +337,7 @@ async fn main() -> Result<(), Failure> {
     let mut client = connect(&url()).await?;
     types(&mut client).await?;
     values::run(&client).await?;
+    docs::run(&client, &url()).await?;
     pool().await?;
     order().await?;
     careless().await?;
