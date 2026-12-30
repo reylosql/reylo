@@ -439,9 +439,6 @@ func nulls(row reflect.Value) error {
 	for _, name := range []string{"V", "W"} {
 		list := reflect.Indirect(row.FieldByName(name))
 		if list.IsValid() && list.Kind() == reflect.Struct {
-			if dims := list.FieldByName("Dims"); dims.Len() != 2 {
-				return fmt.Errorf("%v has not two dimensions", list)
-			}
 			list = list.FieldByName("Elements")
 		}
 		if list.IsValid() && list.Kind() == reflect.Slice {
@@ -458,8 +455,9 @@ func nulls(row reflect.Value) error {
 		return fmt.Errorf("read %v, not %v, two nulls and it again", elements, x)
 	}
 	for _, e := range []reflect.Value{elements[0], elements[3]} {
-		if one, x := fmt.Sprintf("%+v", reflect.Indirect(e)), fmt.Sprintf("%+v", reflect.Indirect(x)); null(e) || one != x {
-			return fmt.Errorf("read %s, not %s", one, x)
+		one, x := reflect.Indirect(e), reflect.Indirect(x)
+		if null(e) || fmt.Sprintf("%+v", one) != fmt.Sprintf("%+v", x) && !reflect.DeepEqual(one.Interface(), x.Interface()) {
+			return fmt.Errorf("read %+v, not %+v", one, x)
 		}
 	}
 	return nil

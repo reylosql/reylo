@@ -172,7 +172,7 @@ create extension if not exists citext;
 		{"sparsevec", "", "sparsevec(5)", []string{"{1:1.5,3:2}/5", "{}/5"}},
 		{"geometry", "geometry", "geometry", []string{"SRID=4326;POINT(1 2)", "POINT EMPTY", "POINT Z (1 2 3)", "LINESTRING M (1 2 3, 4 5 6)", "GEOMETRYCOLLECTION(POINT(1 2),POLYGON((0 0,1 0,1 1,0 0)))"}},
 		{"geography", "geometry", "geography(Point)", []string{"SRID=4326;POINT(1 2)", "SRID=4326;POINT(-180 -90)"}},
-		{"inet", "", "inet", []string{"10.1.2.3/16", "10.1.2.3", "::1", "2001:db8::1/64", "::ffff:10.1.2.3", "0.0.0.0/0", "::/0"}},
+		{"inet", "", "inet", []string{"10.1.2.3", "10.1.2.3/16", "::1", "2001:db8::1/64", "::ffff:10.1.2.3", "0.0.0.0/0", "::/0"}},
 		{"cidr", "", "cidr", []string{"10.0.0.0/8", "2001:db8::/32", "10.1.2.3/32", "::/0", "::ffff:10.1.2.3/128"}},
 		{"mood", "", "mood", []string{"sad", `ok, "fine"`, "NULL", ""}},
 		{"price", "decimal", "price", []string{"1.50", "12345678901234567890.123"}},
