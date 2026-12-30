@@ -3,7 +3,8 @@
 @derive(Eq)
 pub struct Unreadable {
     pub query: str,
-    /// The column, or nothing where the rows themselves are wrong.
+    /// The column, with the place in a document the query builds, as `posts[3].at`, or nothing where
+    /// the rows themselves are wrong.
     pub column: str,
     pub why: str,
 }
@@ -23,8 +24,11 @@ impl std.Show for Unreadable {
 /// A query's row: its columns' names, and its reader, which notes the column it is at in `seen`.
 priv trait ReyloRow {
     fn columns() -> Vec<str>
-    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error }
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error, ReyloMisread }
 }
+
+/// Where in a document a value can't be read, as `[3].at`, and why.
+priv struct ReyloMisread { at: str, why: str }
 
 /// The statement as Reylo analyzed it, prepared once a connection.
 priv fn reylo_rows(kind: sql.BatchKind, text: str, values: [sql.Val]) -> sql.Rows needs { sql.Db } fails { sql.Error } {
@@ -51,10 +55,10 @@ priv fn reylo_read<T: ReyloRow>(query: str, rows: sql.Rows) -> Vec<T> fails { Un
     }
     for row in rows.items {
         let seen: u64 = 0
-        match try { T.read(row, map.view_of(), mut seen)? } {
-            .Ok(one) => out.push(one),
-            .Err(_) => fail Unreadable { query: query.clone(), column: columns[seen].clone(), why: reylo_why(row.vals[map[seen].to_u64()]) },
-        }
+        out.push(try { T.read(row, map.view_of(), mut seen)? } catch {
+            ReyloMisread { at, why } => fail Unreadable { query: query.clone(), column: "${columns[seen]}$at", why },
+            _ => fail Unreadable { query: query.clone(), column: columns[seen].clone(), why: reylo_why(row.vals[map[seen].to_u64()]) },
+        })
     }
     out
 }
@@ -139,32 +143,6 @@ priv fn reylo_unit(b: [u8], i: u64) -> u32 {
     }
     code
 }
-
-/// A document that holds a `decimal.Decimal`, whose own reader rounds a number it can't hold: each
-/// long one is checked first.
-priv fn reylo_exact_json<T: std.Json>(v: sql.Val) -> T fails { sql.Error } {
-    let s = reylo_text(v)?
-    let b: [u8] = s
-    let n = b.len()
-    let i: u64 = 0
-    while i < n {
-        if b[i] == '"' {
-            i += 1
-            while i < n && b[i] != '"' { i += if b[i] == '\\' { 2 } else { 1 } }
-            i += 1
-        } else if reylo_numeric(b[i]) {
-            let start = i
-            while i < n && reylo_numeric(b[i]) { i += 1 }
-            if i - start > 28 { let _ = reylo_decimal(sql.text(s[start..i].clone()))? }
-        } else {
-            i += 1
-        }
-    }
-    reylo_json(v)?
-}
-
-/// Whether a byte is part of a JSON number. The `e` of `true` and `false` is one, and too short.
-priv fn reylo_numeric(b: u8) -> bool { (b >= '0' && b <= '9') || b == '-' || b == '+' || b == '.' || b == 'e' || b == 'E' }
 
 priv fn reylo_uuid(v: sql.Val) -> std.Uuid fails { sql.Error } {
     let s = reylo_text(v)?
@@ -511,4 +489,116 @@ priv fn reylo_sqlite_uuid(v: sql.Val) -> std.Uuid fails { sql.Error } {
     if b.len() != 16 { fail sql.Error.Decode }
     let hex = std.enc.hex_str(b.view_of())
     reylo_uuid(sql.text("${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"))?
+}
+
+/// A document the statement built.
+priv fn reylo_built<T>(cell: sql.Val, read: |std.json.Value| -> Result<T, ReyloMisread>) -> T fails { sql.Error, ReyloMisread } {
+    let s = reylo_text(cell)?
+    if s.contains("\\ud") || s.contains("\\uD") { reylo_surrogates(s)? }
+    let json = try { std.json.Value.parse(s)? } catch { std.json.Bad { .. } => fail sql.Error.Decode }
+    read(json)?
+}
+
+/// A value Postgres wrote into a document, as the text it has in an array of its type.
+priv fn reylo_leaf<T>(v: std.json.Value, read: |sql.Val| -> Result<T, sql.Error>) -> Result<T, ReyloMisread> {
+    reylo_scalar(match v {
+        .Null => .Null,
+        .Bool { value } => .Text(if value { "t" } else { "f" }),
+        .Number { value } => .Text(value.text.clone()),
+        .Str { value } => .Text(value.clone()),
+        _ => return reylo_nested(),
+    }, read)
+}
+
+/// A value SQLite wrote into a document, as one of the kind its column holds.
+priv fn reylo_cell<T>(v: std.json.Value, read: |sql.Val| -> Result<T, sql.Error>) -> Result<T, ReyloMisread> {
+    reylo_scalar(match v {
+        .Null => .Null,
+        .Bool { value } => sql.bool(value),
+        .Number { value } => reylo_number(value.text),
+        .Str { value } => .Text(value.clone()),
+        _ => return reylo_nested(),
+    }, read)
+}
+
+/// A whole number is an integer to SQLite where 64 bits hold it.
+priv fn reylo_number(s: str) -> sql.Val {
+    let whole: Option<i64> = try { std.num.parse_i64(s)? }
+    let real: Option<f64> = try { std.num.parse_f64(s)? }
+    if whole is .Some(i) { sql.int(i) } else if real is .Some(x) { sql.real(x) } else { .Text(s.clone()) }
+}
+
+priv fn reylo_scalar<T>(cell: sql.Val, read: |sql.Val| -> Result<T, sql.Error>) -> Result<T, ReyloMisread> {
+    match read(cell) {
+        .Ok(x) => .Ok(x),
+        .Err(_) => .Err(ReyloMisread { at: "", why: reylo_why(cell) }),
+    }
+}
+
+priv fn reylo_nested<T>() -> Result<T, ReyloMisread> { .Err(ReyloMisread { at: "", why: "can't hold a list or an object" }) }
+
+/// JSON a column's schema describes, by its type's own decoder.
+priv fn reylo_described<T: std.Json>(v: std.json.Value) -> Result<T, ReyloMisread> {
+    match try { std.json.decode<T>(v.encode())? } {
+        .Ok(x) => .Ok(x),
+        .Err(_) => .Err(ReyloMisread { at: "", why: "isn't what the column's JSON Schema describes" }),
+    }
+}
+
+/// The value under a key: the last, where a `json` has it twice.
+priv fn reylo_key<T>(o: std.json.Value, key: str, read: |std.json.Value| -> Result<T, ReyloMisread>) -> T fails { ReyloMisread } {
+    let .Some(x) = reylo_maybe(o, key, read)? else { fail ReyloMisread { at: ".$key", why: "is missing" } }
+    x
+}
+
+priv fn reylo_maybe<T>(o: std.json.Value, key: str, read: |std.json.Value| -> Result<T, ReyloMisread>) -> Option<T> fails { ReyloMisread } {
+    if !o.is_object() { fail ReyloMisread { at: "", why: "isn't an object" } }
+    let .Some(v) = o.get_view(key) else { return .None }
+    match read(v) {
+        .Ok(x) => .Some(x),
+        .Err(e) => fail ReyloMisread { at: ".$key${e.at}", why: e.why.clone() },
+    }
+}
+
+/// A key that may be missing, which leaves it `.Unchanged`, or null, which is `.Clear`.
+priv fn reylo_patch<T>(o: std.json.Value, key: str, read: |std.json.Value| -> Result<T, ReyloMisread>) -> std.FieldPatch<T> fails { ReyloMisread } {
+    let found = reylo_maybe(o, key) { v => reylo_null(v, read) }?
+    match move found {
+        .None => .Unchanged,
+        .Some(.None) => .Clear,
+        .Some(.Some(x)) => .Set { value: x },
+    }
+}
+
+priv fn reylo_null<T>(v: std.json.Value, read: |std.json.Value| -> Result<T, ReyloMisread>) -> Result<Option<T>, ReyloMisread> {
+    if v.is_null() { return .Ok(.None) }
+    match read(v) {
+        .Ok(x) => .Ok(.Some(x)),
+        .Err(e) => .Err(e),
+    }
+}
+
+priv fn reylo_items<T>(v: std.json.Value, read: |std.json.Value| -> Result<T, ReyloMisread>) -> Result<Vec<T>, ReyloMisread> {
+    if !v.is_array() { return .Err(ReyloMisread { at: "", why: "isn't a list" }) }
+    try { [reylo_nth(v, i, v.len(), read)? for i in 0..v.len()] }
+}
+
+/// The value at a place of a list of `n`.
+priv fn reylo_nth<T>(v: std.json.Value, i: u64, n: u64, read: |std.json.Value| -> Result<T, ReyloMisread>) -> T fails { ReyloMisread } {
+    if !v.is_array() || v.len() != n { fail ReyloMisread { at: "", why: "isn't a list of $n" } }
+    let .Some(item) = v.at_view(i) else { fail ReyloMisread { at: "[$i]", why: "is missing" } }
+    match read(item) {
+        .Ok(x) => x,
+        .Err(e) => fail ReyloMisread { at: "[$i]${e.at}", why: e.why.clone() },
+    }
+}
+
+/// An object of any keys.
+priv fn reylo_entries<T>(v: std.json.Value, read: |std.json.Value| -> Result<T, ReyloMisread>) -> Result<std.BTreeMap<str, T>, ReyloMisread> {
+    let .Object { keys, .. } = v else { return .Err(ReyloMisread { at: "", why: "isn't an object" }) }
+    try {
+        let out: std.BTreeMap<str, T> = std.BTreeMap.new<str, T>()
+        for key in keys.view_of() { out.insert(key.clone(), reylo_key(v, key, read)?) }
+        out
+    }
 }
