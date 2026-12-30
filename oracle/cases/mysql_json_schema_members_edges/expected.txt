@@ -64,6 +64,6 @@ wildcards_mixed.sql: many () -> { id: int, team: int, doc: json, opt: json?, wa:
 wildcards_nullable_after.sql: many () -> { k: text('open' | 'closed'), wa: int?, wb: text(≤65535 bytes, UTF-8)?, o: json?, xa: int?, xb: json? }
 wildcards_two.sql: many () -> { wa: int?, wb: text(≤65535 bytes, UTF-8)?, k: text?, xa: int?, xb: json? }
 window_partition.sql: many () -> { o: json { k: json 'open' | 'closed' }, r: bigint, k: text('open' | 'closed') }
-windows.sql: many () -> { k: text('open' | 'closed')?, o: json { k: json 'open' | 'closed'?, c: bigint? }, w: json { f: json?, l: text? } }
+windows.sql: many () -> { k: text('open' | 'closed'), o: json { k: json 'open' | 'closed', c: bigint }, w: json { f: json?, l: text? } }
 with_reads.sql: many () -> { k: text?, o: json { k: text? } }
 with_shadow_in_subquery.sql: many () -> { v: json { x: { k: json? }? } }

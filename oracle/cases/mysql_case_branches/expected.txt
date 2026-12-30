@@ -27,4 +27,4 @@ tuples.sql: many () -> { pair: json (datetime, varchar(≤20)?)?, at: json { at:
 volatile_column.sql: many () -> { again: bigint?, iffed: bigint? }
 volatile_test.sql: many () -> { at: json { at: datetime }?, maybe: datetime? }
 window_of_other_rows.sql: many () -> { id: int, other_order: varchar?, other_rows: varchar? }
-window_reads_others.sql: many () -> { at: json { before: datetime?, all: datetime?[], own: datetime? }?, first: datetime?, most: varchar? }
+window_reads_others.sql: many () -> { at: json { before: datetime?, all: datetime?[], own: datetime }?, first: datetime?, most: varchar? }

@@ -2831,7 +2831,7 @@ mod tests {
         let ty = written(json!({"kind": "struct", "fields": [
             {"name": "id", "type": {"kind": "integer", "bits": 64}},
             {"name": "r", "type": {"kind": "float", "exponent_bits": 11, "mantissa_bits": 52, "infinity": true}, "nullable": true},
-            {"name": "doc", "type": {"kind": "unknown"}},
+            {"name": "doc", "type": {"kind": "json"}, "nullable": true},
             {"name": "tags", "type": {"kind": "array", "element": {"type": utf8}}},
             {"name": "pair", "type": {"kind": "json", "schema": {"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "array", "prefixItems": [{"type": "integer"}, {"type": "string"}], "items": false, "minItems": 2}}},
         ]}));

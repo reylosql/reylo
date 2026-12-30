@@ -14,6 +14,7 @@ nullable_alike.sql: many () -> { doc: json { note: TEXT(UTF-8, ill-formed)? } }
 numbers.sql: one () -> { doc: json { real: float(11,52, 1), half: float(11,52, -2.5), long: float(11,52), negative: int64(-5), plus: int64(7), true: boolean(true), hex: int64(16) } }
 object.sql: many () -> { doc: json { kind: string(UTF-8, ill-formed, 'card'), n: int64(1), price: float(11,52, 1.5), ok: boolean(true), none: null?, id: INTEGER } }
 of_union.sql: many () -> { doc: json { kind: string(UTF-8, ill-formed, 'card' | 'bank') }, kind: string(UTF-8, ill-formed, 'card' | 'bank') }
+past_a_double.sql: many () -> { past: json { v: BIGINT(9007199254740993) } | { v: float(11,52) }, kept: json { v: float(11,52) } }
 recursive.sql: many () -> { n: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), doc: json { step: string(UTF-8, ill-formed, 'first' | 'next'), n: INTEGER(int64 | float(11,52)) } }
 same_keys.sql: many () -> { doc: json { state: string(UTF-8, ill-formed, 'on' | 'off'), id: INTEGER } }
 same_kind.sql: many () -> { method: json { kind: string(UTF-8, ill-formed, 'card' | 'bank'), id: INTEGER } | { kind: string(UTF-8, ill-formed, 'card'), last4: TEXT(UTF-8, ill-formed) } | { kind: string(UTF-8, ill-formed, 'bank'), iban: TEXT(UTF-8, ill-formed) } }

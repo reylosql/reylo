@@ -45,7 +45,7 @@ truth_buffered.sql: many () -> { doc: json (boolean, boolean) }
 truth_in_aggregate.sql: one () -> { doc: json (boolean, tinyint(1)?, boolean(true))[]? }
 truth_rollup.sql: many () -> { doc: json (boolean?, json?, json?, json?) }
 truth_split.sql: many () -> { doc: json (boolean, bigint, decimal, boolean?, bigint | int) }
-truth_window.sql: many () -> { doc: json (boolean?, bigint?, decimal?) }
+truth_window.sql: many () -> { doc: json (boolean, bigint, decimal?) }
 values.sql: many () -> { doc: json (boolean(true), boolean(false), boolean, tinyint(1)?, boolean, json?, enum('paid' | 'new')?, datetime?, bit(boolean[3])?, varchar(≤10)?, varbinary?, varchar?) }
 wide_integer.sql: many () -> { doc: json (bigint?, bigint?, bigint?) }
 window_lone_aggregate.sql: one () -> { doc: json (decimal?[], bigint), same: json { prices: decimal?[], n: bigint } }

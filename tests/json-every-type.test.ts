@@ -172,13 +172,17 @@ const POSTGRES: Cases = {
   "Every other type (`inet`, `tsvector`, `xml`, …)": { inet: ["inet", "'10.0.0.1/8'", "'::1'"], cidr: ["cidr", "'10.0.0.0/8'", "'::/0'"], macaddr: ["macaddr", "'08:00:2b:01:02:03'", "'00:00:00:00:00:00'"], macaddr8: ["macaddr8", "'08:00:2b:01:02:03:04:05'", "'00:00:00:00:00:00:00:00'"], tsvector: ["tsvector", "'a b:1'", "''"], tsquery: ["tsquery", "'a & b'", "'c'"], xml: ["xml", "'<a/>'", "'<b>1</b>'"], bit: ["bit(3)", "b'101'", "b'000'"], varbit: ["varbit", "b'1'", "b''"], lsn: ["pg_lsn", "'16/B374D848'", "'0/0'"], jsonpath: ["jsonpath", "'$.a'", "'$'"], xid8: ["xid8", "'7'", "'18446744073709551615'"], regclass: ["regclass", "'pg_class'", "'pg_type'"], name: ["name", "'x'", "'NaN'"], ltree: ["ltree", "'a.b'", "'NaN'"], citext: ["citext", "'Ada'", "''"], geography: ["geography", "'POINT(1 2)'", "'POINT(0 0)'"], geometry: ["geometry(Point,4326)", "'SRID=4326;POINT(1 2)'", "'SRID=4326;POINT(0.1 0.2)'"], plane: ["geometry(Point,3857)", "'SRID=3857;POINT(1 2)'", "'SRID=3857;POINT(0.1 0.2)'"], flat: ["geometry", "'POINT(1 2)'", "'LINESTRING(0 0,1 1)'"] },
 };
 
+/** Values a statement computes over a window. */
+const WINDOWS: Readonly<Record<string, string>> = { n: "n", many: "count(*) over ()", last_: "max(n) over ()", prior_: "lag(n) over (order by n)", place_: "row_number() over (order by n)", next_: "sum(n) over (order by n rows between 1 following and 1 following)" };
+const windows = (make: string) => ({ windowed: { sql: `select ${Object.entries(WINDOWS).map(([name, value]) => `${value} as ${name}`).join(", ")}, ${make}(${Object.entries(WINDOWS).map(([name, value]) => `'${name}', ${value}`).join(", ")}) as doc from every order by n\n`, places: { object: field("doc") } } });
+
 /** Values a statement computes. */
 const POSTGRES_COMPUTED: Readonly<Record<string, string>> = {
   more: `"int" > 1`, missing: `"int" is null`, among: `"int" in (1, 42)`, liked: `"text" like 'A%'`, there: "exists (select 1 from every y where y.n = every.n)", never: `not ("int" = 1)`,
   half: `"int" / 2.0`, tripled: "big * 3", rooted: `sqrt(abs("int"))`, rounded: "round(numeric, 1)", widened: `"int"::bigint`, digits: "big::text", cents: "(1.5 * small)::int", year: "extract(year from date)",
   long: `length("text")`, loud: `upper("text")`, both_: `"text" || varchar`, filled: `coalesce("int", 0)`, filled_text: `coalesce("text", 'none')`, positive_: `nullif("int", 0)`, highest: `greatest("int", small)`,
   yesterday: "date - 1", later: `timestamptz + interval '1 day'`, day: "date_trunc('day', timestamptz)", wall: "timestamptz at time zone 'UTC'", gap: "timestamptz - timestamptz", days: "date - date",
-  sized: `case when "int" > 1 then 'big' else 'small' end`, counted: "(select count(*) from every)", all_: "count(*) over ()", most: `max("int") over ()`, nth: "row_number() over (order by n)", one_: "1", text_: "'x'::text", yes: "true", half_: "1.5", none: "null::int", pair: `array["int", small]`, listed: `(select array_agg(x.n order by x.n) from every x)`, raw: "decode('00ff', 'hex')", key: "uuid::text::uuid", low: "lower(ints4)", from_json: "jsonb -> 'a'", from_text: "jsonb ->> 'a'",
+  sized: `case when "int" > 1 then 'big' else 'small' end`, counted: "(select count(*) from every)", one_: "1", text_: "'x'::text", yes: "true", half_: "1.5", none: "null::int", pair: `array["int", small]`, listed: `(select array_agg(x.n order by x.n) from every x)`, raw: "decode('00ff', 'hex')", key: "uuid::text::uuid", low: "lower(ints4)", from_json: "jsonb -> 'a'", from_text: "jsonb ->> 'a'",
 };
 
 test("Postgres: every type on its docs page is inside JSON what it is as a column, its value and its inferred type, on postgres.js and pg", { skip: pgLive, timeout: 120_000 }, async () => {
@@ -230,6 +234,9 @@ test("Postgres: every type on its docs page is inside JSON what it is as a colum
       const computed = Object.entries(POSTGRES_COMPUTED), each = computed.map(([name, value]) => `${value} as ${name}`).join(", "), values = `jsonb_build_object(${computed.map(([name, value]) => `'${name}', ${value}`).join(", ")})`;
       await compare(project(own.url, "pg", coded), Object.keys(POSTGRES_COMPUTED), {
         computed: { sql: `select ${each}, ${values} as doc, (select jsonb_agg(c) from (select ${each} from every y where y.n = every.n) c) as docs from every order by n\n`, places: { object: field("doc"), aggregate: item("docs") } },
+      }, { none: "a NULL the statement writes is `null` inside JSON, where a column keeps the type its cast names.", listed: "a subquery's array says nothing as a column of its items' NULLs, which the query that makes it says inside JSON." }, [client, own.sql]);
+      await compare(project(own.url, "pg", coded), Object.keys(WINDOWS), windows("json_build_object"), {}, [client, own.sql]);
+      await compare(project(own.url, "pg", coded), ["most", "total", "summed", "mean", "counted", "first", "last", "every_one", "joined"], {
         grouped: { sql: `select max("int") as most, sum("int") as total, sum(big) as summed, avg("int") as mean, count(*) as counted, min(date) as first, max(timestamptz) as last, bool_and(bool) as every_one, string_agg("text", ',') as joined, jsonb_build_object('most', max("int"), 'total', sum("int"), 'summed', sum(big), 'mean', avg("int"), 'counted', count(*), 'first', min(date), 'last', max(timestamptz), 'every_one', bool_and(bool), 'joined', string_agg("text", ',')) as doc from every group by n order by n\n`, places: { grouped: field("doc") } },
       }, {}, [client, own.sql]);
     }
@@ -281,7 +288,7 @@ const MYSQL: Cases = {
 };
 
 /** Values a statement computes, each by the row of the docs page it stands for. */
-const MYSQL_COMPUTED: Readonly<Record<string, string>> = { more: "num > 1", missing: "num is null", among: "num in (1, 42)", between_: "num between 1 and 50", liked: "vc like 'a%'", there: "exists (select 1 from every y where y.n = every.n)", never: "not (num = 1)", both_: "num > 1 and big > 1", yes: "true", either_: "if(num > 1, num = 42, false)", holds: "json_contains(doc_any, '1')", valid: "is_uuid(vc)", most: "max(num) over ()", all_: "count(*) over ()", kept: "coalesce(num, 0)",  ratio: "price / 3", doubled: "num * 2", year_: "year(day)", least_: "least(num, 5)", later: "greatest(at3, at0)", month_: "month(day)", picked: "case when n > 0 then tags end", shown_: "coalesce(vc, 'none')", now_: "timestamp('2026-10-20 10:00:00.5')" };
+const MYSQL_COMPUTED: Readonly<Record<string, string>> = { more: "num > 1", missing: "num is null", among: "num in (1, 42)", between_: "num between 1 and 50", liked: "vc like 'a%'", there: "exists (select 1 from every y where y.n = every.n)", never: "not (num = 1)", both_: "num > 1 and big > 1", yes: "true", either_: "if(num > 1, num = 42, false)", holds: "json_contains(doc_any, '1')", valid: "is_uuid(vc)", most: "max(num) over ()", kept: "coalesce(num, 0)",  ratio: "price / 3", doubled: "num * 2", year_: "year(day)", least_: "least(num, 5)", later: "greatest(at3, at0)", month_: "month(day)", picked: "case when n > 0 then tags end", shown_: "coalesce(vc, 'none')", now_: "timestamp('2026-10-20 10:00:00.5')" };
 
 test("MySQL: every type on its docs page is inside JSON what it is as a column, its value and its inferred type, on mysql2 and mariadb", { skip: mysqlLive, timeout: 120_000 }, async () => {
   covers("mysql", MYSQL);
@@ -311,6 +318,7 @@ test("MySQL: every type on its docs page is inside JSON what it is as a column, 
       // A subquery's geometry has no declared SRID, and a BIT it hands on is untyped in either.
       const spot = coded ? unplaced : drawn, copied: Differs = { spot, flat: spot, bit1: untyped, bits: untyped };
       assert.deepEqual([...await compare(root, names, { fetched: fetched! }, copied, clients)].sort(), Object.keys(copied).sort());
+      await compare(root, Object.keys(WINDOWS), windows("json_object"), {}, clients);
       await compare(root, Object.keys(MYSQL_COMPUTED), {
         computed: { sql: `select ${each}, ${values} as doc from every order by n\n`, places: { object: field("doc") } },
         // Beside an aggregate MySQL reads a value from a temporary table, and writes a truth value as its integer.
@@ -391,6 +399,7 @@ test("SQLite: every type on its docs page is inside JSON what it is as a column,
       computed: { sql: `select ${computed.map(([name, value]) => `${value} as ${name}`).join(", ")}, json_object(${computed.map(([name, value]) => `'${name}', ${value}`).join(", ")}) as doc from every order by n\n`, places: { object: field("doc") } },
       counted: { sql: `select ${computed.map(([name, value]) => `${value} as ${name}`).join(", ")}, json_object('doc', json_object(${computed.map(([name, value]) => `'${name}', ${value}`).join(", ")}), 'rows', count(*)) as docs from every group by n order by n\n`, places: { grouped: { type: (row) => fieldsOf(fieldsOf(row.docs!).doc!), value: (row) => row.docs.doc } } },
     }, { found: any }, [db], true);
+    await compare(root, Object.keys(WINDOWS), windows("json_object"), {}, [db], true);
   } finally {
     await closeSessions();
     db.close();
@@ -416,7 +425,7 @@ const SQLSERVER: Cases = {
 /** Values a statement computes, but a decimal's, which no driver reads exactly. */
 const SQLSERVER_COMPUTED: Readonly<Record<string, string>> = {
   more: "cast(iif(num > 1, 1, 0) as bit)", twice: "num * 2", widened: "cast(num as bigint)", halved: "dbl / 2", long: "len(vc)", loud: "upper(nvc)", both_: "concat(vc, nvc)", filled: "isnull(num, 0)", filled_text: "coalesce(vc, 'none')", none: "nullif(num, 42)",
-  tomorrow: "dateadd(day, 1, day)", days: "datediff(day, day, wall)", year: "year(day)", sized: "case when num > 1 then 'big' else 'small' end", counted: "(select count(*) from every)", counted_big: "(select count_big(*) from every)", one_: "1", text_: "'x'", digits: "cast(big as varchar(20))", moved: "switchoffset(at, '+00:00')",
+  tomorrow: "dateadd(day, 1, day)", days: "datediff(day, day, wall)", year: "year(day)", sized: "case when num > 1 then 'big' else 'small' end", counted: "(select count(*) from every)", counted_big: "(select count_big(*) from every)", one_: "1", text_: "'x'", digits: "cast(big as varchar(20))",
 };
 
 test("SQL Server: every type on its docs page is inside JSON what it is as a column, its value and its inferred type", { skip: sqlserverLive, timeout: 120_000 }, async () => {

@@ -13,11 +13,11 @@ list.sql: many () -> { doc: json { prices: ({ price: decimal(30,12) })[], qty: b
 one_object.sql: many () -> { doc: json { rank: bigint, price: decimal(30,12), qty: bigint? } }
 outer_aggregate_definition.sql: many () -> { doc: json { region: varchar? }, n: bigint? }
 outer_join.sql: many () -> { doc: json { rank: bigint, manager: varchar(≤20)?, price: decimal(30,12) } }
-parameter_in_window.sql: many (1: bigint) -> { doc: json { total: decimal?, price: decimal(30,12)? } }
+parameter_in_window.sql: many (1: bigint) -> { doc: json { total: decimal?, price: decimal(30,12) } }
 rollup.sql: many () -> { doc: json { region: varchar(≤20)?, rank: bigint? } }
-running_total.sql: many () -> { doc: json { total: decimal?, share: decimal?, price: decimal(30,12)? } }
+running_total.sql: many () -> { doc: json { total: decimal?, share: decimal?, price: decimal(30,12) } }
 same_name_inside.sql: many () -> { doc: json { outer: bigint, inner: bigint?, price: decimal(30,12)? } }
 subquery.sql: many () -> { region: varchar(≤20), doc: json { rank: bigint, price: decimal(30,12) }? }
-truth_values.sql: many () -> { doc: json { cheap: boolean?, any: bigint | int?, first: boolean } }
+truth_values.sql: many () -> { doc: json { cheap: boolean, any: bigint | int?, first: boolean } }
 two_objects.sql: many () -> { ranked: json { rank: bigint }, doc: json { price: decimal(30,12), qty: bigint? } }
 unrelated_definition.sql: many (1: varchar) -> { doc: json { rank: bigint, price: decimal(30,12) } }

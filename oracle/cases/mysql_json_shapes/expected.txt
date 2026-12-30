@@ -88,7 +88,7 @@ object_guarded_nested.sql: many () -> { o: json { k: int[], t: string }, top: js
 object_guarded_same_shape.sql: many () -> { first: json { id: int } }
 object_guarded_string.sql: many () -> { first: text }
 object_guarded_subquery.sql: many () -> { o: json { posts: int[]?, author: { id: int }? }, top: json { id: int }? }
-object_guarded_window.sql: many () -> { o: json { id: int?, ids: int[], text: string } }
+object_guarded_window.sql: many () -> { o: json { id: int, ids: int[], text: string } }
 object_if.sql: many () -> { o: json { id: int }? }
 object_in_derived.sql: many () -> { o: json? }
 object_in_union.sql: many () -> { o: json? }

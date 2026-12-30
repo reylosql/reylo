@@ -9,7 +9,7 @@ tag.sql: many () -> { built: json { kind: enum('open'), due: date } | { kind: en
 tag_else.sql: many () -> { built: json { kind: enum('open') } | { kind: enum('paid'), at: datetime? } | { kind: enum('void' | 'open' | 'paid'), was: date }, chosen: json { kind: enum('open') } | { other: enum('void' | 'open' | 'paid') } }
 unions.sql: many () -> { st: enum('void' | 'open' | 'paid' | 'left' | 'right') }
 unlisted_every.sql: many () -> { n: bigint(1 | 2 | 3)?, built: json { kind: enum('void') } | { kind: enum('open' | 'paid'), n: bigint(2 | 3) }? }
-unlisted_expressions.sql: many () -> { filled: varchar, kept: char?, built: json { st: enum('void' | 'open' | 'paid')? }, latest: char, mixed: varchar }
+unlisted_expressions.sql: many () -> { filled: varchar, kept: char?, built: json { st: enum('void' | 'open' | 'paid') }, latest: char, mixed: varchar }
 unlisted_tested.sql: many () -> { built: json { kind: enum('open') } | { kind: enum('paid'), n: bigint(1) } | { other: enum('void' | 'open' | 'paid') }, one: enum('open')?, chosen: json { left: enum('void' | 'open' | 'paid') } | { kind: enum('void') } }
 unlisted_where.sql: many () -> { st: enum('open' | 'paid'), shown: varchar('open' | 'paid' | 'none'), built: json { st: enum('open' | 'paid') } }
 where_cased.sql: many () -> { st: enum('Open'), bin: enum('open' | 'OPEN'), near: enum('é' | 'x'), lang: enum('ch' | 'h' | 'x') }

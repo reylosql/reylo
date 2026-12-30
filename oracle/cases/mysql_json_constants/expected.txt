@@ -12,6 +12,7 @@ materialized.sql: one () -> { docs: json ({ kind: varchar('card'), ok: int(1), a
 numbers.sql: one () -> { doc: json { double: double(1), half: double(-2.5), long: double, decimal: decimal, negative: bigint(-5), false: boolean(false), compared: boolean } }
 object.sql: many () -> { doc: json { kind: varchar('card'), n: bigint(1), price: decimal, ok: boolean(true), none: null?, id: int } }
 of_union.sql: many () -> { doc: json { kind: varchar('card' | 'bank') }, kind: varchar('card' | 'bank') }
+past_a_double.sql: many () -> { past: json { v: bigint(9007199254740993) } | { v: double }, kept: json { v: double } }
 rollup.sql: many () -> { doc: json { kind: varchar(≤20)?, row: varchar('total')?, n: bigint? } }
 same_keys.sql: many () -> { doc: json { state: varchar('on' | 'off'), id: int } }
 same_kind.sql: many () -> { method: json { kind: varchar('card' | 'bank'), id: int } | { kind: varchar('card'), last4: varchar(≤20) } | { kind: varchar('bank'), iban: varchar(≤20) } }

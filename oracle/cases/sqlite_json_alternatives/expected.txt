@@ -1,0 +1,3 @@
+in_a_list.sql: one () -> { docs: json ({ kind: string(UTF-8, ill-formed, 'a' | 'b'), data: (json?) })[] }
+one_tested.sql: many () -> { doc: json { kind: string(UTF-8, ill-formed, 'a'), data: json?, n: int64(0) } | { kind: string(UTF-8, ill-formed, 'b'), data: json?, n: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed)) } }
+two_columns.sql: many () -> { doc: json { kind: string(UTF-8, ill-formed, 'a' | 'b'), data: json? } }
