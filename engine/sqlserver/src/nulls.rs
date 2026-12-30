@@ -221,7 +221,7 @@ pub(crate) fn written(statement: Option<&Statement>, keys: Option<&Keys>, count:
 
 /// The columns a lone SELECT's WHERE keeps no NULL of in every row it returns: none where grouping
 /// sets null a grouped column in the rows that sum others up.
-fn filtered_by(s: &Select, g: Grouping) -> HashSet<String> {
+pub(crate) fn filtered_by(s: &Select, g: Grouping) -> HashSet<String> {
     let mut out = Vec::new();
     if let Some(w) = s.selection.as_ref().filter(|_| g != Grouping::Sets) {
         filtered(w, &mut out);
@@ -385,7 +385,7 @@ pub(crate) fn args(f: &Function) -> Vec<&Expr> {
 /// Whether `e` is never NULL, `column` saying it of each column it reads where a rule looks at
 /// one, and `levels` whose each subquery's aggregates are. Every argument a rule reads is asked,
 /// even past one that decides it, so that a probe's plan sees every column.
-fn never_null_by(e: &Expr, nonempty: bool, levels: &Levels, column: &mut dyn FnMut(&Expr) -> bool) -> bool {
+pub(crate) fn never_null_by(e: &Expr, nonempty: bool, levels: &Levels, column: &mut dyn FnMut(&Expr) -> bool) -> bool {
     never_null_in(e, &mut Reads { nonempty, levels, column, held: &|_| HashSet::new(), given: HashSet::new() })
 }
 

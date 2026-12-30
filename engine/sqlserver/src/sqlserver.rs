@@ -248,7 +248,7 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
             match shapes[i].clone() {
                 // A document the statement builds: what it holds, and NULL only where the shape may be.
                 Some(shape) => {
-                    let (content, _) = crate::json::resolve(&shape, &json_described);
+                    let (content, _) = crate::json::resolve(&shape, &json_described, &levels);
                     Column::new(c.name.clone(), reylo_engine_core::shape::document(content), nullable && shape.nullable())
                 }
                 None => {
