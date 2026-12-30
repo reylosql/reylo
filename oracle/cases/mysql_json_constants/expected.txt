@@ -1,5 +1,5 @@
 beside_any.sql: many () -> { doc: json { note: varchar(≤20), n: int } }
-big_number.sql: one () -> { doc: json { held: bigint(9007199254740991), past: bigint } }
+big_number.sql: one () -> { doc: json { held: bigint(9007199254740991), past: bigint(9007199254740993) } }
 cast_json.sql: one () -> { doc: json { kind: varchar('card') }, nested: json { of: { kind: varchar('card') } } }
 discriminated.sql: many () -> { method: json { kind: varchar('card'), last4: varchar(≤20) } | { kind: varchar('bank'), iban: varchar(≤20) } }
 fallback.sql: many () -> { next: json { n: int } }

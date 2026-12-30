@@ -4,7 +4,7 @@ averages.sql: one () -> { doc: json (decimal?, decimal?, decimal?) }
 beside_any_value.sql: many () -> { k: varchar(≤20), t: json (bigint), doc: json { price: decimal } }
 beside_group_alias.sql: many () -> { p: decimal(30,12), t: json (bigint), doc: json { price: decimal(30,12) } }
 beside_guard.sql: many () -> { k: varchar(≤20), t: json (decimal), doc: json { price: decimal } }
-beside_guard_in_object.sql: many () -> { doc: json { k: varchar(≤20), pair: json? } }
+beside_guard_in_object.sql: many () -> { doc: json { k: varchar(≤20), pair: string } }
 beside_in_object.sql: many () -> { k: varchar(≤20), doc: json { top: int | bigint, rows: (decimal(30,12)[]) } }
 beside_many_documents.sql: many () -> { s1: json { t: varchar(≤20) }?, s2: json { t: varchar(≤20) }?, s3: json { t: varchar(≤20) }?, s4: json { t: varchar(≤20) }?, s5: json { t: varchar(≤20) }?, s6: json { t: varchar(≤20) }?, s7: json { t: varchar(≤20) }?, t: json (decimal?), doc: json { price: decimal(30,12), quantity: bigint? } }
 beside_rollup.sql: many () -> { t: json (bigint?), doc: json { price: decimal(30,12)? }? }

@@ -59,6 +59,7 @@ object_cast_text.sql: many () -> { o: json { a: json?, b: json?, c: json?, d: bo
 object_cast_text_column.sql: many () -> { o: json { a: json? } }
 object_coalesce_other_type.sql: many () -> { o: json { n: varchar, m: varchar } }
 object_columns.sql: many () -> { o: json { id: int, name: varchar(≤20), email: varchar(≤40)? } }
+object_correlated_forms.sql: many () -> { id: int, up: json ({ v: bigint? })[]?, down: json ({ v: bigint? })[]?, part: json ({ v: varchar? })[]?, trimmed: json ({ v: varchar? })[]?, converted: json ({ v: varchar? })[]?, at: json ({ v: bigint })[]?, liked: json ({ v: boolean })[]?, cased: json ({ v: bigint(1 | 2) })[]? }
 object_correlated_leaf.sql: many () -> { id: int, o: json { post: int, author: varchar(≤20), email: varchar(≤40)? }? }
 object_duplicate_key.sql: many () -> { o: json { id: varchar(≤40)? } } !! reylo14: Column 1 holds a row or a JSON object that names "id" twice, and JavaScript keeps only one of them. Give one of them another name.
 object_dynamic_key.sql: many () -> { o: json? }
@@ -105,6 +106,7 @@ object_placeholder_beside_with.sql: many (tag: varchar) -> { o: json { id: int, 
 object_placeholder_passed.sql: many (p: decimal, q: decimal, r: varchar, d: date, n: bigint, m: bigint, t: time) -> { o: json { a: bigint | double | decimal | string?, b: bigint | double | decimal | string?, c: varchar?, d: string | date | datetime | time?, e: bigint | double | decimal | string?, f: bigint | double | decimal?, g: json? } }
 object_right_join.sql: many () -> { o: json { user: int?, post: int } }
 object_through_function.sql: many () -> { merged: json?, inserted: json? }
+object_through_merged.sql: many () -> { m: bigint | int?, y: year?, t: set{string}?, f: varchar?, k: varchar, d: decimal?, o: json { m: bigint | int?, y: year?, t: set{string}?, f: varchar?, k: varchar, d: decimal? } }
 object_truth_all_aggregated.sql: one () -> { o: json { c: boolean?, n: bigint, l: boolean(true), t: boolean, both: boolean? } }
 object_truth_any_value.sql: many () -> { o: json { any_value: bigint | int } }
 object_truth_bang.sql: many () -> { o: json { bang: boolean, bang_sum: bigint | int } }
@@ -126,6 +128,7 @@ object_truth_subquery.sql: many () -> { o: json { sub: boolean, max: bigint | in
 object_truth_values.sql: many () -> { o: json { lit: boolean(true), cmp: boolean, eq: boolean, in: boolean, not: boolean, and: boolean, or: boolean, xor: boolean, isnull: boolean, notnull: boolean, between: boolean, like: boolean, safe: boolean, istrue: boolean, ne: boolean } }
 object_two_same_alias.sql: many () -> { o: json { id: int }, o: json { name: varchar(≤20) } } !! reylo14: Columns 1 and 2 are both named "o", and a row keeps only the last of them. Give one of them another name with `as`.
 object_unaliased.sql: many () -> { json_object('id', id): json? } value
+object_where_not_null.sql: many () -> { email: varchar(≤40), score: decimal(10,2), o: json { email: varchar(≤40), score: decimal(10,2), big: bigint?, posts: ({ tag: varchar(≤20), email: varchar(≤40)? })[]? } }
 object_window.sql: many () -> { o: json { id: int, rank: bigint, previous: int | bigint? } }
 object_window_beside_subquery_window.sql: many () -> { ids: json int[], other: json int[]? }
 object_window_hidden_aggregate.sql: one () -> { doc: json { m: int | bigint?, xs: bigint?[]? }? }

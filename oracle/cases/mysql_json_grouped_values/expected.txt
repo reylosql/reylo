@@ -114,7 +114,7 @@ top_every_type_expr_grouped.sql: many () -> { o: json { f: boolean, s: decimal?,
 top_every_type_grouped.sql: many () -> { o: json { id: int, f: tinyint(1), s: decimal(10,2)?, r: double?, b: date?, se: datetime?, at: time?, d: json?, raw: varbinary(≤8)?, k: enum('a' | 'b')?, bits: bit(boolean[8])?, y: year(0..2155)?, big: bigint?, tags: set{string('x' | 'y')}?, e: varchar(≤40)?, n: bigint } }
 top_group_anyvalue.sql: many () -> { o: json { x: varchar, n: bigint } }
 top_no_group_anyvalue.sql: one () -> { o: json { x: varchar?, n: bigint } }
-truth_agg_split_sub.sql: one () -> { o: json { a: json?, b: json?, c: json?, d: json?, e: json?, f: json?, g: json?, n: json? }? }
+truth_agg_split_sub.sql: one () -> { o: json { a: boolean, b: boolean?, c: boolean, d: boolean, e: boolean, f: boolean, g: boolean, n: bigint }? }
 truth_beside_arrayagg_sub.sql: one () -> { o: json { t: boolean, a: boolean[] }? }
 truth_grouped_no_agg_sub.sql: one () -> { o: json { t: boolean, f: tinyint(1) }? }
 truth_grouped_sub.sql: one () -> { o: json { t: boolean, i: boolean, nt: boolean, lk: boolean, isn: boolean, c: boolean, n: bigint }? }

@@ -14,7 +14,7 @@ bare_outer_two.sql: many () -> { n: bigint? }
 bare_outer_view.sql: many () -> { n: bigint? }
 bare_outer_with_shadows.sql: many () -> { n: bigint? }
 bare_own.sql: many () -> { n: bigint }
-bare_own_case.sql: many () -> { n: bigint? }
+bare_own_case.sql: many () -> { n: bigint }
 bare_own_correlated.sql: many () -> { id: bigint, n: bigint }
 bare_own_derived.sql: many () -> { n: bigint }
 bare_own_distinct.sql: many () -> { n: bigint }

@@ -8,7 +8,7 @@ dates.sql: many () -> { due: varchar('zero' | 'set'), at: varchar }
 derived.sql: many () -> { at: json { at: datetime, due: date }? }
 in_an_aggregate.sql: many () -> { total: int, invoices: json ({ id: int, due_on: date }?)[], paid: decimal }
 levels.sql: many () -> { event: json { level: int(1), note: varchar(≤20)? } | { level: int(2) } | { level: int(3), at: datetime? }, one: bigint(1 | 0), some: bigint(1 | 2 | 0) }
-merged_constant.sql: many () -> { id: int, again: bigint | int?, built: json { m: int? }? }
+merged_constant.sql: many () -> { id: int, again: bigint | int?, built: json { m: bigint | int? }? }
 nested.sql: many () -> { at: json { at: datetime, note: varchar(≤20) } | { at: datetime } | { note: varchar(≤20)? }, plain: varchar }
 not_and_or.sql: many () -> { negated: json { at: datetime }?, both: varchar?, either: json { at: datetime?, note: varchar(≤20)? }? }
 null_test.sql: many () -> { at: json { when: varchar('later' | 'before'), at: datetime } | { when: varchar('never'), at: datetime? } }

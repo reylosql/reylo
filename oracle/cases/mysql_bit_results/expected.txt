@@ -4,6 +4,7 @@ digits.sql: many () -> { c: unknown, i: unknown, g: unknown, l: unknown, mask: b
 digits_grouped.sql: many () -> { n: tinyint, a: unknown, m: unknown }
 doc_columns.sql: many () -> { o: json { m: bit(boolean[64]), e: bit(boolean[1]), most: json?, least: json?, s: json?, c: bigint } }
 doc_digits.sql: many () -> { o: json { c: json?, m: bit(boolean[64]) } }
+doc_merged.sql: many () -> { v: unknown, mask: bit(boolean[64]), enabled: bit(boolean[1]), o: json { v: json?, mask: bit(boolean[64]), enabled: bit(boolean[1]) }, a: json (json?, bit(boolean[64])) }
 doc_view.sql: many () -> { o: json { flag: bit(boolean[1]), mask: bit(boolean[64]) }, enabled: bit(boolean[1]), mask: bit(boolean[64]) }
 doc_wrapped.sql: many () -> { o: json { l: json?, m: json?, n: json?, i: json?, c: json?, b: json?, x: json? } }
 grouped.sql: many () -> { n: tinyint, most: bigint | int?, least: bigint?, flag: unknown? }

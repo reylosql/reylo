@@ -1,4 +1,4 @@
-aggregated.sql: many () -> { a: boolean?, b: boolean }
+aggregated.sql: one () -> { a: boolean?, b: boolean }
 captured.sql: many () -> { a: boolean?, b: boolean, c: boolean? }
 grouped.sql: many () -> { a: boolean?, n: bigint }
 json.sql: many () -> { j: json { has: boolean, none: boolean, in: boolean?, edited: boolean? } }

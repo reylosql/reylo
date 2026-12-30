@@ -26,9 +26,9 @@ in_expression.sql: many () -> { at: varchar? }
 inactive.sql: many () -> { note: varchar(≤20)?, reason: varchar(≤20) }
 inactive_bare.sql: many () -> { note: varchar(≤20)?, reason: varchar(≤20) }
 joined.sql: many () -> { published_at: varchar(≤20), name: varchar(≤20)? }
-json_object.sql: many () -> { doc: json { at: varchar(≤20)?, status: varchar(≤20) } }
-json_object_tested.sql: many () -> { doc: json { at: varchar(≤20)?, status: varchar(≤20) } }
-json_tagged.sql: many () -> { doc: json { type: varchar('post'), at: varchar(≤20)? } }
+json_object.sql: many () -> { doc: json { at: varchar(≤20), status: varchar(≤20) } }
+json_object_tested.sql: many () -> { doc: json { at: varchar(≤20), status: varchar(≤20) } }
+json_tagged.sql: many () -> { doc: json { type: varchar('post'), at: varchar(≤20) } }
 json_tagged_any.sql: many () -> { doc: json { type: varchar('post'), at: varchar(≤20)? } }
 left_join.sql: many () -> { published_at: varchar(≤20)? }
 left_join_where.sql: many () -> { published_at: varchar(≤20) }

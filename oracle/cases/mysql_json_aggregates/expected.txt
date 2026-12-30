@@ -12,7 +12,7 @@ having_value.sql: many () -> { o: json { paid: decimal, top: decimal } }
 json_null.sql: many () -> { o: json { d: json? } }
 left_joined.sql: many () -> { o: json { name: varchar(≤20), total: decimal?, last: datetime? } }
 left_joined_tested.sql: many () -> { o: json { name: varchar(≤20), total: decimal } }
-merged_constant.sql: many () -> { o: json { m: int | bigint? } }
+merged_constant.sql: many () -> { o: json { m: bigint | int? } }
 nested.sql: many () -> { o: json { range: { low: int | bigint, high: int | bigint }, ids: ({ id: int, amt: decimal(12,2)? })[] } }
 no_from.sql: one () -> { o: json { n: decimal, x: null? } }
 outer_aggregate.sql: many () -> { o: json? }
