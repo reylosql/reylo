@@ -84,7 +84,7 @@ A value that may be null is a pointer; a slice or raw JSON is nil for null, and 
 | `interval` (Postgres) | `pgtype.Interval` |
 | `time` (MySQL) | `time.Duration` |
 | `time` (Postgres) | `pgtype.Time` |
-| `time` (SQL Server), `timetz` (Postgres) | its text as a `string` |
+| `time` (SQL Server), `timetz` (Postgres) | its text as a `string`: `10:11:12.5`, or `10:11:12.5+02:00` for a `timetz`. Text in another form is an error, as a `time` with an offset is, which the database would pass over |
 | a range, a multirange (Postgres's own) | `pgtype.Range[T]`, `pgtype.Multirange[pgtype.Range[T]]`, where `T` is the type of a column of its bounds, as `pgtype.Range[time.Time]` for a `tstzrange` |
 | `inet`, `cidr` (Postgres) | `netip.Prefix` |
 | `macaddr`, `macaddr8` (Postgres) | `net.HardwareAddr` |

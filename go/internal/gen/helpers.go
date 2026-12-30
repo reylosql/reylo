@@ -1250,6 +1250,47 @@ func reyloReadClock(format int16, src []byte, dst *string) error {
 	return nil
 }
 `},
+	"reyloClock": {imports: []string{"fmt", "regexp"}, src: `var reyloClockForm = regexp.MustCompile("^([0-9]{2}:[0-9]{2})(?:(:[0-9]{2})([.][0-9]+)?)?(Z|[+-][0-9]{2}(?::?[0-9]{2}(?::[0-9]{2})?)?)?$")
+
+// reyloClock is a time of day's text as the database is given it, with an offset or with none. Another form is
+// an error, since a database takes some for another time: it passes over an offset where it keeps none, and
+// takes 10:11.5 for minutes and seconds. The fraction is cut to digits, the most the database holds, which
+// rounds a longer one, 23:59:59.9999999 up to 24:00:00.
+func reyloClock(text string, offset bool, digits int) (string, error) {
+	m := reyloClockForm.FindStringSubmatch(text)
+	if m == nil || (m[4] != "") != offset {
+		form := "10:11:12.5"
+		if offset {
+			form += "+02:00"
+		}
+		return "", fmt.Errorf("reylo: %q is no time of day's text, as %s is", text, form)
+	}
+	if len(m[3]) > digits+1 {
+		m[3] = m[3][:digits+1]
+	}
+	return m[1] + m[2] + m[3] + m[4], nil
+}
+`},
+	"reyloWriteClock": {needs: []string{"reyloClock"}, src: `// reyloWriteClock writes a time of day's text.
+func reyloWriteClock(offset bool) func(string) (*string, error) {
+	return func(v string) (*string, error) {
+		s, err := reyloClock(v, offset, 6)
+		return &s, err
+	}
+}
+`},
+	"reyloClockArg": {needs: []string{"reyloClock", "reyloUnwritten"}, src: `// reyloClockArg binds a time of day's text for SQL Server, or nil for a nil pointer.
+func reyloClockArg(v *string) any {
+	if v == nil {
+		return nil
+	}
+	s, err := reyloClock(*v, false, 7)
+	if err != nil {
+		return reyloUnwritten{err}
+	}
+	return s
+}
+`},
 	"reyloReadMoney": {imports: []string{"fmt", "regexp", "strings", pgtypePath}, src: `// reyloMoneyText is how Postgres writes money in the C locale, and in those that write it alike, as en_US.
 // Another has another symbol, separators and number of digits, and would read as another amount.
 var reyloMoneyText = regexp.MustCompile("^(-?)[$]([0-9]{1,3}(?:,[0-9]{3})*)([.][0-9]{2})$")
@@ -1407,6 +1448,9 @@ func reyloWriteRange[T any](write func(T) (*string, error)) func(pgtype.Range[T]
 	return func(v pgtype.Range[T]) (*string, error) {
 		s := "empty"
 		if !v.Valid {
+			if v.LowerType != 0 || v.UpperType != 0 {
+				return nil, errors.New("reylo: a range with bounds isn't Valid: set it, or leave the bounds out for a null")
+			}
 			return nil, nil
 		}
 		if v.LowerType != pgtype.Empty {

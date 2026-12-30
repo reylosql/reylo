@@ -88,12 +88,17 @@ func TestBookings(t *testing.T) {
 					t.Errorf("%s: %v", price, err)
 				}
 			}
-			for want, free := range map[string]pgtype.Range[string]{"a multirange holds no null range": {LowerType: none, UpperType: none}, "bound has no type": {Lower: "5", LowerType: i, UpperType: pgtype.Empty, Valid: true}} {
+			for want, free := range map[string]pgtype.Range[string]{"a multirange holds no null range": {}, "bound has no type": {Lower: "5", LowerType: i, UpperType: pgtype.Empty, Valid: true}} {
 				if _, err := (pgexact.InsertCustomerBookingQuery{ID: 9, During: x.During, Price: "1", Free: pgtype.Multirange[pgtype.Range[string]]{free}}).Run(ctx, conn); err == nil || !strings.Contains(err.Error(), want) {
 					t.Errorf("%+v: %v", free, err)
 				}
 			}
-			for want, during := range map[string]pgtype.Range[time.Time]{"bound has no type": {Lower: at, Upper: at, Valid: true}, "null value in column": {}} {
+			for text, want := range map[string]string{"10:00:00": `"10:00:00" is no time of day's text, as 10:11:12.5+02:00 is`, "": `"" is no time of day's text`} {
+				if _, err := (pgdb.InsertCustomerBookingQuery{ID: 9, During: r.During, Price: r.Price, Opens: &text}).Run(ctx, conn); err == nil || !strings.Contains(err.Error(), want) {
+					t.Errorf("%q: %v", text, err)
+				}
+			}
+			for want, during := range map[string]pgtype.Range[time.Time]{"bound has no type": {Lower: at, Upper: at, Valid: true}, "isn't Valid": {Lower: at, LowerType: i, UpperType: none}, "null value in column": {}} {
 				if _, err := (pgdb.InsertCustomerBookingQuery{ID: 9, During: during, Price: r.Price}).Run(ctx, conn); err == nil || !strings.Contains(err.Error(), want) {
 					t.Errorf("%+v: %v", during, err)
 				}

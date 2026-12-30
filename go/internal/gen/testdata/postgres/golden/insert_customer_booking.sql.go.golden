@@ -28,7 +28,7 @@ type InsertCustomerBookingQuery struct {
 
 // Run runs the statement and returns the number of rows it changed.
 func (q InsertCustomerBookingQuery) Run(ctx context.Context, db DBTX) (int64, error) {
-	tag, err := db.Exec(ctx, insertCustomerBookingSQL, reyloMoney{}, q.ID, reyloArg(q.During, reyloWriteRange(reyloTextOf[time.Time]("timestamptz"))), reyloArg(q.Days, reyloOrNull(reyloWriteRange(reyloTextOf[time.Time]("date")))), reyloArg(reyloOrEmpty(q.Free), reyloWriteMultirange(reyloTextOf[pgtype.Numeric]("numeric"))), reyloArg(reyloOrEmpty(q.Seats), reyloWriteList(reyloWriteRange(reyloTextOf[int32]("int4")))), reyloArg(q.Price, reyloWriteMoney(reyloTextOf[pgtype.Numeric]("numeric"))), reyloArg(reyloOrEmpty(q.Extras), reyloWriteList(reyloWriteMoney(reyloTextOf[pgtype.Numeric]("numeric")))), reyloArg(q.Opens, reyloTextOf[*string]("text")))
+	tag, err := db.Exec(ctx, insertCustomerBookingSQL, reyloMoney{}, q.ID, reyloArg(q.During, reyloWriteRange(reyloTextOf[time.Time]("timestamptz"))), reyloArg(q.Days, reyloOrNull(reyloWriteRange(reyloTextOf[time.Time]("date")))), reyloArg(reyloOrEmpty(q.Free), reyloWriteMultirange(reyloTextOf[pgtype.Numeric]("numeric"))), reyloArg(reyloOrEmpty(q.Seats), reyloWriteList(reyloWriteRange(reyloTextOf[int32]("int4")))), reyloArg(q.Price, reyloWriteMoney(reyloTextOf[pgtype.Numeric]("numeric"))), reyloArg(reyloOrEmpty(q.Extras), reyloWriteList(reyloWriteMoney(reyloTextOf[pgtype.Numeric]("numeric")))), reyloArg(q.Opens, reyloOrNull(reyloWriteClock(true))))
 	if err != nil {
 		return 0, err
 	}
@@ -39,7 +39,7 @@ func (q InsertCustomerBookingQuery) Run(ctx context.Context, db DBTX) (int64, er
 // the parameters as it sends the batch, so change nothing they point to before then.
 func (q InsertCustomerBookingQuery) Queue(b *pgx.Batch) *Queued[int64] {
 	r := new(Queued[int64])
-	b.Queue(insertCustomerBookingSQL, reyloMoney{}, q.ID, reyloArg(q.During, reyloWriteRange(reyloTextOf[time.Time]("timestamptz"))), reyloArg(q.Days, reyloOrNull(reyloWriteRange(reyloTextOf[time.Time]("date")))), reyloArg(reyloOrEmpty(q.Free), reyloWriteMultirange(reyloTextOf[pgtype.Numeric]("numeric"))), reyloArg(reyloOrEmpty(q.Seats), reyloWriteList(reyloWriteRange(reyloTextOf[int32]("int4")))), reyloArg(q.Price, reyloWriteMoney(reyloTextOf[pgtype.Numeric]("numeric"))), reyloArg(reyloOrEmpty(q.Extras), reyloWriteList(reyloWriteMoney(reyloTextOf[pgtype.Numeric]("numeric")))), reyloArg(q.Opens, reyloTextOf[*string]("text"))).Exec(func(tag pgconn.CommandTag) error {
+	b.Queue(insertCustomerBookingSQL, reyloMoney{}, q.ID, reyloArg(q.During, reyloWriteRange(reyloTextOf[time.Time]("timestamptz"))), reyloArg(q.Days, reyloOrNull(reyloWriteRange(reyloTextOf[time.Time]("date")))), reyloArg(reyloOrEmpty(q.Free), reyloWriteMultirange(reyloTextOf[pgtype.Numeric]("numeric"))), reyloArg(reyloOrEmpty(q.Seats), reyloWriteList(reyloWriteRange(reyloTextOf[int32]("int4")))), reyloArg(q.Price, reyloWriteMoney(reyloTextOf[pgtype.Numeric]("numeric"))), reyloArg(reyloOrEmpty(q.Extras), reyloWriteList(reyloWriteMoney(reyloTextOf[pgtype.Numeric]("numeric")))), reyloArg(q.Opens, reyloOrNull(reyloWriteClock(true)))).Exec(func(tag pgconn.CommandTag) error {
 		r.value, r.done = tag.RowsAffected(), true
 		return nil
 	})

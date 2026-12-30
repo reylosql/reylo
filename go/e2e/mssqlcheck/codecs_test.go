@@ -40,6 +40,21 @@ func TestTimes(t *testing.T) {
 	if r, err := (mssqldb.GetInvoiceQuery{ID: q.ID}).Run(ctx, db); err != nil || r == nil || r.Opens != q.Opens || *r.Closes != closes {
 		t.Fatalf("times %+v %v", r, err)
 	}
+	// SQL Server would pass over an offset, and take no text for midnight. A finer time is cut to what it holds.
+	for _, opens := range []string{"09:00:00+02:00", "2026-12-29", ""} {
+		bad := q
+		bad.ID, bad.Opens = guuid.New(), opens
+		if _, err := bad.Run(ctx, db); err == nil || !strings.Contains(err.Error(), "is no time of day's text") {
+			t.Errorf("%q: %v", opens, err)
+		}
+	}
+	q.ID, q.Opens = guuid.New(), "23:59:59.999999999"
+	if _, err := q.Run(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := (mssqldb.GetInvoiceQuery{ID: q.ID}).Run(ctx, db); err != nil || r.Opens != "23:59:59.9999999" {
+		t.Errorf("times %+v %v", r, err)
+	}
 }
 
 // TestCodecs writes and reads the same table as the Go types codecs.yaml names.

@@ -292,6 +292,14 @@ func (m *mapper) wire(t *Type, typ, at, known string, kinds map[string]string) s
 	}
 	if kinds[kind] == "" {
 		m.pkg.uses[known] = true
+		if known == "reyloTextOf" && base == "string" && t.Kind == "time" {
+			m.pkg.uses["reyloWriteClock"] = true
+			value := fmt.Sprintf("reyloWriteClock(%t)", t.Offset)
+			if base != typ {
+				return use("null") + "(" + value + ")"
+			}
+			return value
+		}
 		if known == "reyloTextOf" && base == "string" {
 			// Its text already, whatever its type.
 			return fmt.Sprintf("%s[%s](%q)", known, typ, "text")

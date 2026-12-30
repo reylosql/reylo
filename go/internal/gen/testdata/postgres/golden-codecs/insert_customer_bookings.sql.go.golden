@@ -40,7 +40,7 @@ func (r InsertCustomerBookingsBooking) reyloMembers() []reyloMember {
 		{name: "seats", value: reyloArg(reyloOrEmpty(r.Seats), reyloWriteList(reyloWriteRange(reyloTextOf[int32]("int4"))))},
 		{name: "price", value: reyloArg(r.Price, reyloWriteMoney(reyloTextOf[decimal.Decimal]("numeric")))},
 		{name: "extras", value: reyloArg(reyloOrEmpty(r.Extras), reyloWriteList(reyloWriteMoney(reyloTextOf[decimal.Decimal]("numeric"))))},
-		{name: "opens", value: r.Opens, null: true},
+		{name: "opens", value: reyloArg(r.Opens, reyloOrNull(reyloWriteClock(true))), null: true},
 	}
 }
 

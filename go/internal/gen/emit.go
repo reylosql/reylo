@@ -621,7 +621,7 @@ func plainJSON(t *Type, goType string) bool {
 			return plainJSON(valueKind(e.Type), goType[2:])
 		}
 	}
-	return goType == "string" && t.Label != "money"
+	return goType == "string" && t.Label != "money" && t.Kind != "time"
 }
 
 // sqlMember is a member's value on MySQL or SQLite.
