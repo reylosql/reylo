@@ -45,7 +45,9 @@ var clickhouse = &Dialect{
 		{"newyork", "", "DateTime('America/New_York')", []string{"1793511000", "1793514600", "1"}},
 		{"session", "", "DateTime", []string{"1793511000", "99"}},
 		{"datetime64_0", "", "DateTime64(0, 'UTC')", []string{"'2026-02-03 04:05:06'", "'1969-12-31 23:59:59'", "'1900-01-01 00:00:00'", "'2299-12-31 23:59:59'", "'9999-12-31 23:59:59'"}},
-		{"datetime64_3", "", "DateTime64(3, 'UTC')", []string{"'2026-02-03 04:05:06.123'", "'1969-12-31 23:59:59.001'", "'1969-12-31 23:59:58.999'", "'1900-01-01 00:00:00.000'", "'2299-12-31 23:59:59.999'", "'0001-01-01 00:00:00.001'", "'9999-12-31 23:59:59.999'", "'1677-09-21 00:12:43.144'"}},
+		{"datetime64_3", "", "DateTime64(3, 'UTC')", []string{"'2026-02-03 04:05:06.123'", "'1969-12-31 23:59:59.001'", "'1969-12-31 23:59:58.999'", "'1900-01-01 00:00:00.000'", "'2299-12-31 23:59:59.999'", "'0001-01-01 00:00:00.001'", "'9999-12-31 23:59:59.999'", "'1677-09-21 00:12:43.144'", "'1970-01-01 00:33:44.126'"}},
+		{"datetime64_1", "", "DateTime64(1, 'UTC')", []string{"'1970-01-01 00:33:44.5'", "'1970-01-01 00:00:00.1'"}},
+		{"datetime64_5", "", "DateTime64(5, 'UTC')", []string{"'1970-01-01 00:33:44.12625'", "'1969-12-31 23:26:15.87375'", "'2026-02-03 04:05:06.12345'"}},
 		{"datetime64_6", "", "DateTime64(6, 'America/New_York')", []string{"'2026-02-03 04:05:06.123456'", "'1969-12-31 18:59:59.500000'", "'2299-12-31 18:59:59.999999'"}},
 		{"datetime64_7", "", "DateTime64(7, 'UTC')", []string{"'2026-02-03 04:05:06.1234567'", "'1900-01-01 00:00:00.0000001'", "'2299-12-31 23:59:59.9999999'"}},
 		{"datetime64_8", "", "DateTime64(8, 'UTC')", []string{"'2026-02-03 04:05:06.12345678'", "'2299-12-31 23:59:59.99999999'", "'1969-07-20 20:17:40.00000001'"}},
@@ -142,6 +144,7 @@ func clickhousePlaces(c Case) []clickhousePlace {
 	places = append(places,
 		clickhousePlace{"key", "k", "Map(" + t + ", UInt8)", "map(x, 1)", ""},
 		clickhousePlace{"variant", "vr", "Variant(" + t + ", " + other + ")", "x::Variant(" + t + ")", "{v:" + t + "}::Variant(" + t + ")::Variant(" + t + ", " + other + ")"},
+		clickhousePlace{"simple", "sa", "SimpleAggregateFunction(any, " + t + ")", "x", "{v:" + t + "}"},
 		clickhousePlace{"variants", "va", "Array(Variant(" + t + ", " + other + "))", "[x::Variant(" + t + "), null]", "arrayMap(e -> e::Variant(" + t + ")::Variant(" + t + ", " + other + "), {v:Array(" + null + ")})"},
 		clickhousePlace{"nulltuple", "nt", "Nullable(Tuple(x " + t + "))", "tuple(x)", ""})
 	if !strings.HasPrefix(t, "Decimal") && !strings.HasPrefix(t, "DateTime64") && !strings.HasPrefix(t, "Enum") {

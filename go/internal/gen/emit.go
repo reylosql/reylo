@@ -934,7 +934,7 @@ func emitPackage(p *pkg) ([]byte, error) {
 		return emitPgxPackage(p)
 	case chLib:
 		p.uses["reyloCHColumns"] = true
-		return emitPackageOn(p, clickhouseBase, "context", "errors", "fmt", "iter", "github.com/ClickHouse/clickhouse-go/v2", "github.com/ClickHouse/clickhouse-go/v2/lib/driver")
+		return emitPackageOn(p, clickhouseBase, "context", "errors", "fmt", "iter", "reflect", "github.com/ClickHouse/clickhouse-go/v2", "github.com/ClickHouse/clickhouse-go/v2/lib/driver")
 	}
 	return emitPackageOn(p, sqlBase, "context", "database/sql", "errors", "iter")
 }
@@ -1042,7 +1042,9 @@ func reyloEach[T any](ctx context.Context, db DBTX, sql string, args []any, scan
 func importLines(imports map[string]bool) string {
 	var b strings.Builder
 	for _, imp := range sortedImports(imports) {
-		if imp != "" {
+		if name, path, ok := strings.Cut(imp, " "); ok {
+			fmt.Fprintf(&b, "\t%s %q", name, path)
+		} else if imp != "" {
 			fmt.Fprintf(&b, "\t%q", imp)
 		}
 		b.WriteString("\n")

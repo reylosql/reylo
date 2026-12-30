@@ -109,3 +109,73 @@ func TestBreak(t *testing.T) {
 		}
 	}
 }
+
+// TestExtremes turns on a setting whose two rows the driver gives over its native protocol as a statement's own.
+func TestExtremes(t *testing.T) {
+	for _, proto := range []string{"native", "http"} {
+		db := open(t, proto, nil)
+		ctx := clickhouse.Context(context.Background(), clickhouse.WithSettings(clickhouse.Settings{"extremes": 1}))
+		if err := (clickhousedb.InsertPlaceQuery{ID: 1000}).Run(ctx, db); err != nil {
+			t.Fatal(err)
+		}
+		rows, err := clickhousedb.OrderPlacesQuery{}.Run(ctx, db)
+		if refused := err != nil && strings.Contains(err.Error(), "the setting extremes is on"); refused != (proto == "native") || !refused && (err != nil || len(rows) == 0) {
+			t.Errorf("%s: %d rows, %v", proto, len(rows), err)
+		}
+		n, last := 0, error(nil)
+		for _, err := range (clickhousedb.OrderPlacesQuery{}).All(ctx, db) {
+			n, last = n+1, err
+		}
+		if refused := last != nil; refused != (proto == "native") || n == 0 {
+			t.Errorf("%s: %d rows of a loop, %v", proto, n, last)
+		}
+	}
+}
+
+// TestZones reads dates in zones whose clocks pass over midnight on them, or over a whole day, when the driver gives two
+// dates as one time.
+func TestZones(t *testing.T) {
+	for zone, dates := range map[string]map[string]bool{
+		"America/Santiago":  {"2026-09-06": true, "2026-09-05": true, "2026-04-05": true},
+		"America/Sao_Paulo": {"2018-11-04": true, "2018-11-03": true},
+		"America/Havana":    {"2026-03-08": true},
+		"Pacific/Apia":      {"2011-12-29": false, "2011-12-30": false, "2011-12-31": true},
+		"Asia/Tokyo":        {"2026-01-01": true},
+	} {
+		at, err := time.LoadLocation(zone)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, proto := range []string{"native", "http"} {
+			db := open(t, proto, nil)
+			ctx := clickhouse.Context(context.Background(), clickhouse.WithUserLocation(at))
+			for text, exact := range dates {
+				day, _ := time.Parse(time.DateOnly, text)
+				r, err := clickhousedb.EchoPlacesQuery{Days: []*time.Time{&day}}.Run(ctx, db)
+				if exact && (err != nil || !r.Days[0].Equal(day)) || !exact && (err == nil || !strings.Contains(err.Error(), "can't tell this date")) {
+					t.Errorf("%s in %s, %s: %+v %v", text, zone, proto, r.Days, err)
+				}
+			}
+		}
+	}
+}
+
+// TestKeys gives maps whose keys are two to Go and one to ClickHouse, and a number that a BFloat16 would cut.
+func TestKeys(t *testing.T) {
+	db, ctx := open(t, "native", nil), context.Background()
+	r, err := clickhousedb.PickNestedQuery{M: map[string]map[string]uint8{"a": {"b": 7}, "c": nil}, T: []map[uint8]string{{2: "it's"}}}.Run(ctx, db)
+	if err != nil || r.N != 7 || r.S != "it's" {
+		t.Errorf("%+v %v", r, err)
+	}
+	at := time.Unix(1700000000, 0)
+	for want, days := range map[string]map[time.Time]float32{
+		"":                          {at: 1.5, at.Add(time.Second): 0.099609375},
+		"which another is too":      {at: 1, at.UTC().Add(1): 2},
+		"0.1 is no BFloat16, which": {at: 0.1},
+	} {
+		s, err := clickhousedb.DayWeightsQuery{Days: days}.Run(ctx, db)
+		if want == "" && (err != nil || len(s.Days) != 2) || want != "" && (err == nil || !strings.Contains(err.Error(), "day_weights.sql: parameter :days: the key ") || !strings.Contains(err.Error(), want)) {
+			t.Errorf("want %q: %+v %v", want, s, err)
+		}
+	}
+}

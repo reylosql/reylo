@@ -157,8 +157,13 @@ select id from orders where placed_on >= cast(:since as text)
 
 - **A parameter is sent as text of the type written for it**, `{total:Decimal(12, 2)}`, and held to that type first, since ClickHouse wraps, cuts or misreads a value its type can't hold and reports no error. A finer time is cut, never rounded up.
 - **A column is matched by name and held to its type.** One that is another type than when the code was generated is an error, but for an enum's labels, a decimal's digits, a time's zone and `LowCardinality`.
-- **A `Map` that holds a key twice** is an error when it's read, since a Go map can't. Read it as `x::Array(Tuple(key K, value V))`.
-- **What clickhouse-go can't read whole** stops the run, and says what to write instead: a `Map` inside another value, holding a tuple or keyed by an address; a tuple with no names that holds a tuple or an integer of more than 64 bits, or is in another tuple; a `Nullable(Tuple)`; a `Variant` that may hold a list or a tuple. A `Variant` can't be a parameter: pass the type it holds, and cast it in the statement.
+- **A `Map` that holds a key twice** is an error when it's read, since a Go map can't. Read it as `x::Array(Tuple(key K, value V))`. Two keys of a parameter's map that ClickHouse would store as one, as two times in one second are for a `DateTime`, are an error too.
+- **What clickhouse-go can't read whole** stops the run, and says what to write instead: a `Map` inside another value, holding a tuple, or keyed by an address, a decimal or an integer of more than 64 bits; a tuple with no names that holds a tuple or an integer of more than 64 bits, or is in another tuple; a `Nullable(Tuple)`; a `Variant` that may hold a list or a tuple. A `Variant` can't be a parameter: pass the type it holds, and cast it in the statement.
+- **A date or a time out of its type's range** is an error for a parameter: `Date32` and `DateTime64` run from 1900 to 2299, since an older server stores one past them as another. Reading one gives it as it's stored.
+- **A `BFloat16` parameter** takes a `float32` that is one, and any other is an error, since ClickHouse would cut it. To have it cut, write `{v:Float32}::BFloat16`.
+- **A date on a day that the server's time zone skipped**, as Samoa did 2011-12-30, is an error when it's read, and so is the day beside it, since clickhouse-go gives both as one time.
+- **The setting `extremes`** is an error over the native protocol, where clickhouse-go gives its two rows as the statement's own.
+- **Over HTTP**, ClickHouse takes 128 KiB of a parameter's text, unless its `http_max_field_value_size` says otherwise. The native protocol takes any.
 - **A `DateTime64(8)`** before 1970 or after 2922 is an error when it's read, since clickhouse-go gives another time for each. Select it as `toString(x)`.
 - **A time in the second before 1970** is an error for a parameter whose type doesn't name UTC, as `DateTime64(3, 'UTC')` does. ClickHouse would lose its sign.
 - **A query's settings** go in its context, by `clickhouse.Context(ctx, clickhouse.WithSettings(…))`.

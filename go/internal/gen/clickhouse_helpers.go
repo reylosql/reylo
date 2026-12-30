@@ -87,13 +87,30 @@ func reyloCHMapOf[K comparable, V any](key func(any) (K, error), value func(any)
 	}
 }
 `},
-	"reyloCHDay": {imports: []string{"time"}, src: `// reyloCHDay is a date at midnight in UTC, which clickhouse-go gives at midnight in the machine's zone.
-func reyloCHDay(raw time.Time) (time.Time, error) {
-	return time.Date(raw.Year(), raw.Month(), raw.Day(), 0, 0, 0, 0, time.UTC), nil
+	"reyloCHDay": {imports: []string{"fmt", "time"}, src: `// reyloCHDay is a date at midnight in UTC. clickhouse-go gives it at midnight in the server's zone, or where the clocks
+// there pass over midnight, at another hour of that day or of the one before.
+func reyloCHDay(raw time.Time) (day time.Time, err error) {
+	if raw.Location() == time.UTC {
+		return raw, nil
+	}
+	found := 0
+	for _, days := range []int{0, -1, 1} {
+		year, month, d := raw.Date()
+		if at := time.Date(year, month, d+days, 0, 0, 0, 0, time.UTC); time.Date(year, month, d+days, 0, 0, 0, 0, raw.Location()).Equal(raw) {
+			day = at
+			found++
+		}
+	}
+	if found != 1 {
+		return time.Time{}, fmt.Errorf("clickhouse-go can't tell this date from the one beside it in the zone %s, whose clocks passed over a day: select it as text, as toString(x)", raw.Location())
+	}
+	return day, nil
 }
 `},
-	"reyloCHCivilDay": {imports: []string{"time", civilPath}, src: `// reyloCHCivilDay is a date, which clickhouse-go gives at midnight in the machine's zone.
-func reyloCHCivilDay(raw time.Time) (civil.Date, error) { return civil.DateOf(raw), nil }
+	"reyloCHCivilDay": {imports: []string{"time", civilPath}, needs: []string{"reyloCHDay"}, src: `func reyloCHCivilDay(raw time.Time) (civil.Date, error) {
+	day, err := reyloCHDay(raw)
+	return civil.DateOf(day), err
+}
 `},
 	"reyloCHInstant": {imports: []string{"errors", "math", "time"}, src: `// reyloCHInverses are the inverses modulo 2^64 of 5^9, 5^8 and so on to 5^0.
 var reyloCHInverses = [...]uint64{10252389860571520109, 14368461155438497313, 16502073556063831717, 8723391485480952121, 6723469279985657373, 15170602326218735249, 2066035336255469781, 10330176681277348905, 14757395258967641293, 1}
@@ -190,8 +207,8 @@ func reyloCHSpan[S ~[]T, T any](write func(T, bool) (string, error)) func(S, boo
 	return func(v S, top bool) (string, error) { return reyloCHList(write)(v, top) }
 }
 `},
-	"reyloCHUUIDOf": {imports: []string{googleUUID}, src: `// reyloCHUUIDRaw is the UUID clickhouse-go fills.
-type reyloCHUUIDRaw = uuid.UUID
+	"reyloCHUUIDOf": {imports: []string{"guuid " + googleUUID}, src: `// reyloCHUUIDRaw is the UUID clickhouse-go fills.
+type reyloCHUUIDRaw = guuid.UUID
 
 func reyloCHUUIDOf[T ~[16]byte](raw reyloCHUUIDRaw) (T, error) { return T(raw), nil }
 `},
@@ -271,6 +288,15 @@ func reyloCHBig(bits uint, unsigned, nullable bool) func(*big.Int, bool) (string
 		bits = 32
 	}
 	return strings.ToLower(strings.TrimPrefix(strconv.FormatFloat(float64(v), 'g', -1, bits), "+")), nil
+}
+`},
+	"reyloCHBFloat16": {imports: []string{"fmt", "math"}, needs: []string{"reyloCHFloat"}, src: `// reyloCHBFloat16 writes a BFloat16, the first 16 bits of a float32's 32, or is an error for a float32 with more, which
+// ClickHouse would cut.
+func reyloCHBFloat16(v float32, top bool) (string, error) {
+	if v == v && math.Float32bits(v)&0xffff != 0 {
+		return "", fmt.Errorf("%v is no BFloat16, which would cut it: declare the parameter Float32, and cast it in the statement", v)
+	}
+	return reyloCHFloat(v, top)
 }
 `},
 	"reyloCHNumber": {imports: []string{"fmt", "github.com/shopspring/decimal"}, needs: []string{"reyloKeeps"}, src: `// reyloCHNumber writes a decimal's text, or is an error for one that ClickHouse would cut to its type, or that is none.
@@ -389,11 +415,12 @@ func reyloCHTime(digits int, first, last string, utc bool) func(time.Time, bool)
 			}
 			seconds = -seconds
 		}
-		if digits == 0 {
-			// Ten digits, since ClickHouse takes fewer for a date.
-			return fmt.Sprintf("%s%010d", sign, seconds), nil
+		// Ten digits, since ClickHouse may read fewer as a date.
+		text := fmt.Sprintf("%s%010d", sign, seconds)
+		if digits > 0 {
+			text += fmt.Sprintf(".%0*d", digits, ticks)
 		}
-		return fmt.Sprintf("%s%d.%0*d", sign, seconds, digits, ticks), nil
+		return text, nil
 	}
 }
 `},
@@ -415,12 +442,16 @@ func reyloCHList[T any](write func(T, bool) (string, error)) func([]T, bool) (st
 	"reyloCHMap": {imports: []string{"fmt", "slices", "strings"}, src: `// reyloCHMap writes a Map, its entries in the order of their keys' text.
 func reyloCHMap[K comparable, V any](key func(K, bool) (string, error), value func(V, bool) (string, error)) func(map[K]V, bool) (string, error) {
 	return func(m map[K]V, _ bool) (string, error) {
-		texts := make([]string, 0, len(m))
+		texts, keys := make([]string, 0, len(m)), make(map[string]bool, len(m))
 		for k, v := range m {
 			name, err := key(k, false)
 			if err != nil {
 				return "", fmt.Errorf("the key %v: %w", k, err)
 			}
+			if keys[name] {
+				return "", fmt.Errorf("the key %v is %s to ClickHouse, which another is too", k, name)
+			}
+			keys[name] = true
 			text, err := value(v, false)
 			if err != nil {
 				return "", fmt.Errorf("the key %v: %w", k, err)
@@ -432,7 +463,7 @@ func reyloCHMap[K comparable, V any](key func(K, bool) (string, error), value fu
 	}
 }
 `},
-	"reyloCHColumns": {imports: []string{"fmt", "github.com/ClickHouse/clickhouse-go/v2/lib/driver", "reflect", "slices"}, needs: []string{"reyloCHShape"}, src: `// reyloCHColumn is a column's name and the shape of its type.
+	"reyloCHColumns": {imports: []string{"fmt", "github.com/ClickHouse/clickhouse-go/v2/lib/driver", "reflect", "slices", "strings"}, needs: []string{"reyloCHShape"}, src: `// reyloCHColumn is a column's name and the shape of its type.
 type reyloCHColumn struct{ name, shape string }
 
 // reyloCHRows are rows whose Scan fills columns by their names, wherever a select * has them.
@@ -464,7 +495,7 @@ func reyloCHColumns(rows driver.Rows, want []reyloCHColumn) (driver.Rows, error)
 	places, inPlace := make([]int, len(want)), len(names) == len(want)
 	for i, c := range want {
 		at := slices.Index(names, c.name)
-		if len(want) == 1 && len(names) == 1 {
+		if len(want) == 1 && len(names) == 1 && strings.Contains(c.name, "(") {
 			// One with no alias is named by its expression, in which ClickHouse writes a parameter's value.
 			at = 0
 		}
@@ -508,6 +539,23 @@ func reyloCHShape(name string) string {
 			return outer
 		}
 		next()
+		if outer == "SimpleAggregateFunction" {
+			// What it holds is of the type that follows the function's name, and its parameters.
+			for depth := 0; depth > 0 || peek(0) != ","; {
+				switch next() {
+				case "(":
+					depth++
+				case ")":
+					depth--
+				case "":
+					return outer
+				}
+			}
+			next()
+			inner := read()
+			next()
+			return inner
+		}
 		switch outer {
 		case "DateTime64":
 			outer += "(" + peek(0) + ")"
