@@ -18,7 +18,7 @@ Generate the module, then call the query:
 let user = app.queries.get_user(id: 1)?   // Option<GetUserRow>
 ```
 
-The generated code runs on Blood's `sql` package, on Postgres and SQLite. The examples below use this Postgres schema:
+The generated code runs on Blood's `sql` package, on Postgres, MySQL, and SQLite. The examples below use this Postgres schema:
 
 <Details summary="View the schema behind the examples" id="schema">
 
@@ -68,6 +68,7 @@ create table bookings (
 To use Reylo in Blood, you need Blood 0.0.26 and a dev database:
 
 - **Postgres** 14 to 19
+- **MySQL** 8.0.38 or later
 - **SQLite**
 
 <div className="dk-steps">
@@ -104,6 +105,23 @@ Package {
 }
 ```
 
+```blood tab="MySQL" title="package.blood"
+Package {
+    name: "app"
+    toolchain: "0.0.26"
+    caps: [.Clock, .Fs, .Net, .Random, .Env, .Stdio]
+    deps: [
+        Dep { name: "decimal", source: .Blood }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "artery.mysql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", rev: "f53deecd683a3f7723eb0c5134a4299909ec4a90", path: "packages/artery-mysql" }, caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+    grants: [
+        Grant { via: ["artery.mysql", "tls"], caps: [.Fs] }
+        Grant { via: ["artery.mysql", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}
+```
+
 ```blood tab="SQLite" title="package.blood"
 Package {
     name: "app"
@@ -122,7 +140,7 @@ Package {
 Put your database's URL in `.env`, beside `package.blood`:
 
 ```sh title=".env"
-# or sqlite:./app.db
+# or mysql://root@localhost:3306/app, or sqlite:./app.db
 DATABASE_URL=postgres://postgres@localhost:5432/app
 ```
 
@@ -356,30 +374,56 @@ Leave a side `.Open` for a range with no end:
 let bookings = app.queries.room_bookings(during: .Span { lower: .Included(from), upper: .Excluded(to) })?
 ```
 
+### MySQL
+
+Blood has no MySQL driver of its own. The generated code runs on any that provides Blood's `sql.Db`, such as [`artery.mysql`](https://github.com/DavideCarvalho/artery/tree/main/packages/artery-mysql):
+
+```blood
+provide { artery.mysql.Open(artery.mysql.Config.from_url(url)?) } {
+    let user = app.queries.get_user(id: 1)?
+}
+```
+
+It's the one Reylo is tested on. Its author has tested it on MySQL 8.4.10 and MariaDB 11.4.14, and says Blood's TLS is early and unaudited.
+
+An `ENUM` column becomes an enum, and a `SET` is a `Vec` of one:
+
+```blood
+let _ = app.queries.set_perms(perms: [.Read, .Admin], id: 1)?
+```
+
+- **Sessions.** Keep the driver's session in UTC, as `artery.mysql` does, so that a `TIMESTAMP` is the instant it holds.
+- **Strings.** Write them in single quotes, and join them with `concat(a, b)`. Reylo refuses `"…"` and `||`, which mean something else under the `sql_mode` some drivers set.
+- **Members with a `?`.** Give one in every row of a call, or in none. MySQL writes one insert for them all.
+
 ### Every type
 
 A value its type can't hold is refused, never rounded or cut:
 
 | Database type | Blood type |
 | --- | --- |
-| Integers | `i16`, `i32`, `i64`, `u32` for `oid` |
+| Integers | `i16`, `i32`, `i64`, and MySQL's `i8`, `u8` to `u64` |
+| `oid` | `u32` |
 | `real`, `double precision` | `f32`, `f64` |
 | `numeric`, `money` | `decimal.Decimal`, up to 28 digits |
-| `boolean` | `bool` |
+| `boolean`, `bit(1)` on MySQL | `bool` |
 | Text | `str` |
-| `bytea`, `blob` | `Vec<u8>` |
+| `bytea`, `blob`, `binary`, MySQL's `geometry` | `Vec<u8>` |
 | `uuid` | `std.Uuid` |
 | `date` | `std.time.Date` |
-| `time` | `std.time.TimeOfDay` |
+| `time` | `std.time.TimeOfDay`, or `std.time.Duration` on MySQL |
 | `timestamp`, `datetime` | `std.time.DateTime` |
-| `timestamptz` | `std.time.Timestamp` |
+| `timestamptz`, MySQL's `timestamp` | `std.time.Timestamp` |
 | Array | `Vec`, whose items are an `Option` in a column |
 | `vector`, `halfvec` | `Vec<f32>` |
+| MySQL's wider `bit` | `u64` |
 | `json`, `jsonb` | `std.json.Value`, or a struct where a `CHECK` has a JSON Schema |
 | SQLite's `numeric`, `decimal`, or no type | `sql.Val` |
 | Any other Postgres type, such as `interval`, `inet`, or `geometry` | `str`, Postgres's own text |
 
-A time finer than its type is cut when it's sent to Postgres.
+A time finer than its type is cut when it's sent to Postgres or MySQL.
+
+Postgres itself rounds floats where `extra_float_digits` is 0, as it is [on Supabase](/docs/supabase). Set it to 1 for the role you connect as.
 
 To read arrays of arrays, set [`allow_nested_arrays`](/docs/configuration#allow_nested_arrays) to `true`. An array of integers is then this:
 
@@ -408,8 +452,8 @@ These are the choices:
 | `time` | `std.time.TimeOfDay` | `str` |
 | `datetime` | `std.time.DateTime` | `str` |
 | `instant` | `std.time.Timestamp` | `str` |
-| `duration` | `str` | `std.time.Duration` |
-| `inet` | `str` | `std.sys.IpAddr`, and `trie.IpNet` for `cidr` |
+| `duration` | `str`, or `std.time.Duration` on MySQL | `std.time.Duration` or `str` |
+| `inet` | `str` | `std.sys.IpAddr`, and `trie.IpNet` for `cidr`, which a parameter takes as `:net::cidr` |
 | `json` | `std.json.Value` | `str` |
 
 Choose `str` to read what Blood's own type refuses, such as Postgres's `infinity` or a `numeric` of 40 digits.
@@ -435,7 +479,12 @@ What Blood's packages can't do yet:
 
 | Not supported | Instead |
 | --- | --- |
-| MySQL, SQL Server, and ClickHouse | Blood has no driver for them |
+| SQL Server and ClickHouse | Not yet |
+| Reading a MySQL `bigint unsigned` past 9223372036854775807 | `cast(id as char)`, since `artery.mysql` refuses it |
 | A composite column on its own | Select `to_json(column)` |
+| JSON's own `null` in a composite's `jsonb` field | It reads as `.None`, as an empty field does. Select the field on its own to tell them apart |
+| An `hstore` field in a composite | It reads as JSON, and is sent as Postgres's text |
+| Arrays of arrays of a composite, or an array whose first index isn't 1 | Select `to_jsonb(column)` |
+| `json_group_array`, `with recursive`, `right join`, or `between` with a cast on SQLite | Blood's SQLite can't run them yet |
 | Batches and streams | Run the queries in one `sql.tx`, or page with `limit` |
 | `date`, `uuid`, and other declared types as SQLite parameters | Pass the text the column holds |
