@@ -5128,6 +5128,9 @@ on!(
     a_not_null_renamed_with_its_table_leaves_a_held_name_alone,
     a_database_search_path_resolves_names_as_the_target_does,
     a_guess_within_a_guessed_table_keeps_its_line_under_a_search_path,
+    a_name_another_roles_path_could_take_is_written_with_its_schema,
+    a_role_named_after_a_schema_plans_every_name_where_it_is_declared,
+    a_search_path_set_on_purpose_keeps_its_schemas_names_bare,
     a_database_time_zone_does_not_change_defaults,
     grants_compare_without_their_grantor,
     a_migration_that_creates_a_role_is_refused,
@@ -11120,6 +11123,169 @@ mod adversarial {
         assert_eq!(p.rows("select handle from a.invoices").await[0].text("handle"), "ada");
     }
 
+    /// What a database holds in its own schemas, each by its schema and name.
+    async fn placed(p: &P) -> Vec<String> {
+        let sql = r"select x from (
+              select 'relation ' || n.nspname || '.' || c.relname as x from pg_class c join pg_namespace n on n.oid = c.relnamespace where c.relkind in ('r', 'v', 'm', 'S', 'i') and c.relname not like '\_\_reylo%' and n.nspname in ('public', 'madv_acme', 'app')
+              union all select 'function ' || n.nspname || '.' || p.proname from pg_proc p join pg_namespace n on n.oid = p.pronamespace where n.nspname in ('public', 'madv_acme', 'app')
+              union all select 'type ' || n.nspname || '.' || t.typname from pg_type t join pg_namespace n on n.oid = t.typnamespace where t.typtype in ('e', 'd') and n.nspname in ('public', 'madv_acme', 'app')
+              union all select 'key ' || n.nspname || '.' || c.relname || ' to ' || m.nspname || '.' || r.relname from pg_constraint k join pg_class c on c.oid = k.conrelid join pg_namespace n on n.oid = c.relnamespace join pg_class r on r.oid = k.confrelid join pg_namespace m on m.oid = r.relnamespace where k.contype = 'f'
+              union all select 'trigger ' || n.nspname || '.' || c.relname || '.' || g.tgname || ' by ' || m.nspname || '.' || f.proname from pg_trigger g join pg_class c on c.oid = g.tgrelid join pg_namespace n on n.oid = c.relnamespace join pg_proc f on f.oid = g.tgfoid join pg_namespace m on m.oid = f.pronamespace where not g.tgisinternal
+              union all select 'policy ' || schemaname || '.' || tablename || '.' || policyname || ' ' || qual from pg_policies
+              union all select 'view ' || schemaname || '.' || viewname || ' ' || definition from pg_views where schemaname in ('public', 'madv_acme', 'app')
+              union all select 'grant ' || table_schema || '.' || table_name || ' to ' || grantee from information_schema.role_table_grants where grantee = 'anon'
+              union all select 'comment ' || n.nspname || '.' || c.relname || ' ' || d.description from pg_description d join pg_class c on c.oid = d.objoid and d.classoid = 'pg_class'::regclass join pg_namespace n on n.oid = c.relnamespace where n.nspname in ('public', 'madv_acme', 'app')
+              union all select 'column ' || table_schema || '.' || table_name || '.' || column_name || ' ' || coalesce(column_default, '') from information_schema.columns where table_schema in ('public', 'madv_acme', 'app')) placed order by 1";
+        // Under an empty path, where the server prints every name with its schema.
+        let mut db = Db::connect(&p.url, &p.dir).await.unwrap();
+        db.exec("set search_path = ''").await.unwrap();
+        let rows = db.rows(sql).await.unwrap();
+        db.close().await;
+        rows.iter().map(|r| r.text("x").to_string()).filter(|x| !x.contains("__reylo")).collect()
+    }
+
+    /// The migration `create` writes for `schema`, which it must reach.
+    async fn next_migration(p: &mut P, schema: &str, choices: &reylo_migrate::Choices) -> String {
+        p.schema(schema);
+        let had = p.files();
+        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "next", choices, log).await).await, 0, "{}", p.peek());
+        let new: Vec<String> = p.files().into_iter().filter(|f| !had.contains(f)).collect();
+        assert_eq!(new.len(), 1, "{new:?}");
+        let text = std::fs::read_to_string(p.dir.join("migrations").join(&new[0])).unwrap();
+        assert!(!text.contains("does not reach"), "{text}");
+        text
+    }
+
+    /// Every object a migration names, in schema.sql's own text too: written on one database as one
+    /// role and run on another as a role named after a schema of the project, whose `search_path`
+    /// (`"$user", public`) reads that schema first, it makes and changes the same objects. A project
+    /// in `public` alone keeps its names bare.
+    pub async fn a_name_another_roles_path_could_take_is_written_with_its_schema(mut p: P) {
+        p.changes_server().await;
+        p.exec("do $$ begin create role madv_acme login createdb; exception when duplicate_object or unique_violation then null; end $$").await;
+        let prod = P::new(p.d).await.unwrap();
+        prod.exec(&format!("alter database {} owner to madv_acme", prod.name)).await;
+        let (dev, prod) = (p.url.clone(), as_role(&prod.url, "madv_acme"));
+        let users = "create table users (id int primary key, name text);\n";
+        // Tables of the same names in both schemas, so that a bare name finds the wrong one.
+        let acme = "create schema madv_acme;\ncreate table madv_acme.people (id int primary key);\ncreate table madv_acme.notes (id int primary key);\ncreate sequence madv_acme.tickets;\n";
+        let kinds = "create type mood as enum ('sad', 'ok');
+            create domain email as text check (value like '%@%');
+            create sequence tickets;
+            create function next_ticket() returns bigint language plpgsql as $$ begin return nextval('public.tickets'); end $$;
+            create function touch() returns trigger language plpgsql as $$ begin new.n = 1; return new; end $$;
+            create table people (id int primary key, m mood not null default 'ok'::mood, e email, n bigint default next_ticket(), t bigint default nextval('tickets'), constraint calm check (m <> 'sad'::mood));
+            create table notes (id int primary key, person int references people, body text);
+            create index notes_body on notes (body);
+            create view log as select id from notes;
+            create view calm as with people as (select id, m from people /* the table */) select p.id from people p join notes n on n.person = p.id where p.m = 'ok'::mood;
+            create materialized view counts as select person, count(*) as n from notes group by person;
+            create trigger touched before update on people for each row execute function touch();
+            alter table people enable row level security;
+            create policy own on people using (exists (select 1 from notes where notes.person = people.id));
+            comment on table people is 'who';
+            grant select on people to anon;\n";
+        let changed = kinds.replace("body text)", "words text, at int)").replace("(body)", "(words)").replace("'who'", "'whom'").replace("n.person = p.id where", "n.person = p.id and n.at > 0 where");
+        let mut texts = Vec::new();
+        for schema in [users.to_string(), format!("{users}{acme}"), format!("{users}{acme}{kinds}"), format!("{users}{acme}{changed}"), format!("{acme}{changed}")] {
+            let choices = reylo_migrate::Choices { drop: if schema.contains(users) { vec![] } else { vec!["users".into()] }, rename: if schema.contains("words") && schema.contains(users) { vec![("notes.body".into(), "words".into())] } else { vec![] }, ..Default::default() };
+            let text = next_migration(&mut p, &schema, &choices).await;
+            assert_eq!(p.dev().await, 0, "{text}\n{}", p.peek());
+            p.url = prod.clone();
+            // A dry run reads schema.sql as this role too, whose path takes the names it leaves bare.
+            if !schema.contains("mood") {
+                assert_eq!(p.dry_run().await, 0, "{text}\n{}", p.peek());
+            }
+            assert_eq!(p.migrate().await, 0, "{text}\n{}", p.peek());
+            let there = placed(&p).await;
+            p.url = dev.clone();
+            assert_eq!(there, placed(&p).await, "{text}");
+            texts.push(text);
+        }
+        assert_has!(&texts[0], r"(?m)^create table users \(");
+        assert_has!(&texts[2], r"(?m)^create table public\.notes \(");
+        // schema.sql's own text, with its comment, takes each schema where the name is.
+        assert_has!(&texts[2], r"create view public\.calm as with people as \(select id, m from public\.people /\* the table \*/\) select p\.id from people p join public\.notes n on n\.person = p\.id where p\.m = 'ok'::public\.mood;");
+        assert_has!(&texts[2], r"create trigger touched before update on public\.people for each row execute function public\.touch\(\);");
+        assert_has!(&texts[3], r"(?m)^alter table public\.notes rename column body to words;");
+        assert_has!(&texts[4], r"(?m)^-- loses data: public\.users$");
+        assert_has!(&texts[4], r"(?m)^drop table public\.users;");
+    }
+
+    /// Connected as a role named after a schema of the project, a plan that makes the schema, or runs
+    /// once it's there, puts each object in the schema schema.sql gives it, pushed or as a migration,
+    /// and one that keeps everything in the role's own schema names it, since another role's path
+    /// has no such schema.
+    pub async fn a_role_named_after_a_schema_plans_every_name_where_it_is_declared(mut p: P) {
+        p.changes_server().await;
+        p.exec("do $$ begin create role madv_acme login createdb; exception when duplicate_object or unique_violation then null; end $$").await;
+        let users = "create table public.users (id int primary key);\n";
+        let acme = "create schema madv_acme;\ncreate table madv_acme.orders (id int primary key);\n";
+        let rates = "create table public.rates (id int primary key);\ncreate view public.rated as select id from public.rates;\n";
+        for (steps, push) in [(vec![format!("{acme}{users}{rates}")], true), (vec![users.to_string(), format!("{users}{acme}"), format!("{users}{acme}{rates}")], true), (vec![format!("{acme}{users}{rates}")], false), (vec![users.to_string(), format!("{users}{acme}"), format!("{users}{acme}{rates}")], false)] {
+            let mut p = P::new(p.d).await.unwrap();
+            p.exec(&format!("alter database {} owner to madv_acme", p.name)).await;
+            p.url = as_role(&p.url, "madv_acme");
+            for schema in &steps {
+                if push {
+                    p.schema(schema);
+                    assert_eq!(p.db_push().await, 0, "{}", p.peek());
+                } else {
+                    next_migration(&mut p, schema, &Default::default()).await;
+                    assert_eq!(p.dry_run().await, 0, "{}", p.peek());
+                    assert_eq!(p.dev().await, 0, "{}", p.peek());
+                }
+            }
+            let at = placed(&p).await;
+            for name in ["madv_acme.orders", "public.users", "public.rates", "public.rated"] {
+                assert!(at.contains(&format!("relation {name}")), "{name} is not in {at:?}\n{}", p.peek());
+            }
+            forget(&p.url).await;
+        }
+        p.exec(&format!("alter database {} owner to madv_acme", p.name)).await;
+        let admin = std::mem::replace(&mut p.url, String::new());
+        p.url = as_role(&admin, "madv_acme");
+        next_migration(&mut p, acme, &Default::default()).await;
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        let text = next_migration(&mut p, &format!("{acme}create table items (id int primary key);\n"), &Default::default()).await;
+        assert_has!(&text, r"(?m)^create table madv_acme\.items \(");
+        // A migration written before, or by hand, still runs as the role it was written as.
+        let file = p.files().pop().unwrap();
+        p.file(&file, "create table items (id int primary key);\n");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        assert!(placed(&p).await.contains(&"relation madv_acme.items".to_string()));
+    }
+
+    /// Where the `search_path` names its schemas, each role that has it reads the same ones first: the
+    /// names in the first stay bare, but for a plan that makes one ahead of it. So it is where the
+    /// database has it, the role there alone, or the URL.
+    pub async fn a_search_path_set_on_purpose_keeps_its_schemas_names_bare(p: P) {
+        for set in ["alter database {} set search_path = app, public", "do $$ begin execute format('alter role %I in database {} set search_path = app, public', current_user); end $$", ""] {
+            let mut p = P::new(p.d).await.unwrap();
+            if set.is_empty() {
+                p.url = format!("{}?options=-c%20search_path%3Dapp%2Cpublic", p.url);
+            } else {
+                p.exec(&set.replace("{}", &p.name)).await;
+            }
+            names_stay_bare(&mut p).await;
+            forget(&p.url).await;
+        }
+    }
+
+    async fn names_stay_bare(p: &mut P) {
+        let users = "create schema app;\ncreate table public.users (id int primary key);\ncreate table app.orders (id int primary key);\n";
+        next_migration(p, users, &Default::default()).await;
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        let text = next_migration(p, &format!("{users}create table items (id int primary key);\ncreate view listed as select id from items;\n"), &Default::default()).await;
+        assert_has!(&text, r"(?m)^create table items \(");
+        assert_has!(&text, r"(?m)^create view listed as select id from items;$");
+        assert_eq!(p.dev().await, 0, "{}", p.peek());
+        let at = placed(p).await;
+        for name in ["app.orders", "public.users", "app.items", "app.listed"] {
+            assert!(at.contains(&format!("relation {name}")), "{name} is not in {at:?}");
+        }
+    }
+
     // An index records the function a cast converts by, never the cast, while the server reads its
     // `::` by the cast: made before it, the index would convert by another way, or be refused.
     const MOOD: &str = "create type mood as enum ('a', 'b');\ncreate function mood_text(mood) returns text language sql immutable as $$ select case when $1 = 'a' then 'a' else 'b' end $$;\ncreate cast (mood as text) with function mood_text(mood);\ncreate table moods (id int primary key, m mood not null);\ncreate unique index moods_m on moods ((m::text));\n";
@@ -13738,7 +13904,7 @@ mod adversarial {
         assert_eq!(p.run(async |o, log| reylo_migrate::create(o, "ledger", &choices, log).await).await, 0, "{}", p.peek());
         let made = p.files().into_iter().find(|f| f.ends_with("_ledger.sql")).unwrap();
         let sql = std::fs::read_to_string(p.dir.join("migrations").join(&made)).unwrap();
-        assert!(sql.contains("alter table billing rename to ledger") && sql.contains("drop table billing.invoices"), "{sql}");
+        assert!(sql.contains("alter table public.billing rename to ledger") && sql.contains("drop table billing.invoices"), "{sql}");
     }
 
     pub async fn the_fingerprint_leaves_out_only_what_is_a_childs(mut p: P) {
@@ -13824,7 +13990,7 @@ mod adversarial {
         std::fs::remove_file(p.dir.join("migrations").join("20261027110000_o.sql")).unwrap();
         p.output();
         assert_eq!(p.dev().await, 0, "{}", p.peek());
-        assert_has!(p.output(), r"(?m)! Dropped orders$");
+        assert_has!(p.output(), r"(?m)! Dropped public\.orders$");
         assert_eq!(p.rows("select * from a.orders").await.len(), 3);
     }
 

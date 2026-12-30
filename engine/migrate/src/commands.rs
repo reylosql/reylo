@@ -5105,30 +5105,31 @@ fn keep_fixes(problem: Problem, schema: Option<&str>, removal: bool, addition: b
 #[cfg(feature = "cli")]
 async fn plan_text(from: &mut Db, to: &mut Db, declared: Option<&str>) -> Option<String> {
     let mut target = crate::diff::read(to).await.ok()?;
-    if let (Some(sql), Dialect::Postgres) = (declared, to.dialect()) {
-        crate::diff::postgres::declare(to, &mut target, sql).await.ok()?;
-    }
     let mut current = crate::diff::read(from).await.ok()?;
+    if let (Some(sql), Dialect::Postgres) = (declared, to.dialect()) {
+        crate::diff::postgres::declare(to, &mut target, sql, Some(&current)).await.ok()?;
+    }
     // Partitions the database made or dropped at run time are data, not a difference.
     crate::diff::comparable(&mut current, &mut target);
     let alterer = crate::diff::alterer(from).await.ok()?;
     let mut plan = crate::diff::plan(&current, &target, alterer.as_ref());
-    style(from, &mut plan, &target).await.ok()?;
+    style(from, &mut plan, &current, &target).await.ok()?;
     if from.is_dsql() {
         plan.statements = crate::dsql::plan(&plan.statements);
     }
     (!plan.statements.is_empty()).then(|| plan.sql())
 }
 
-/// The plan written as `schema.sql` is: on Postgres, in lowercase, with the names in the first
-/// schema of the search_path of `db`, the database it runs on, unqualified, in its statements and
-/// in the comments that name what it loses or renames.
+/// The plan from `from` to `to` written as `schema.sql` is: on Postgres, in lowercase, with the names
+/// in the first schema of the search_path of `db`, the database it runs on, unqualified where no
+/// other of the project's schemas could take them, in its statements and in the comments that name
+/// what it loses or renames.
 #[cfg(feature = "cli")]
-async fn style(db: &mut Db, plan: &mut crate::diff::Plan, target: &crate::diff::Schema) -> Result<(), Error> {
+async fn style(db: &mut Db, plan: &mut crate::diff::Plan, from: &crate::diff::Schema, to: &crate::diff::Schema) -> Result<(), Error> {
     if db.dialect() != Dialect::Postgres {
         return Ok(());
     }
-    crate::diff::postgres::style(db, plan, &target.verbatim).await
+    crate::diff::postgres::style(db, plan, from, to).await
 }
 
 /// `plan_text` between two lanes' databases, which the reads leave as no replay to keep.
@@ -5141,13 +5142,13 @@ async fn lane_plan(shadows: &mut Shadows<'_>, from: usize, to: usize, declared: 
         shadows.taint(lane);
     }
     let mut target = crate::diff::read(shadows.db(to)).await.ok()?;
-    if let (Some(sql), Dialect::Postgres) = (declared, shadows.db(to).dialect()) {
-        crate::diff::postgres::declare(shadows.db(to), &mut target, sql).await.ok()?;
-    }
     let current = crate::diff::read(shadows.db(from)).await.ok()?;
+    if let (Some(sql), Dialect::Postgres) = (declared, shadows.db(to).dialect()) {
+        crate::diff::postgres::declare(shadows.db(to), &mut target, sql, Some(&current)).await.ok()?;
+    }
     let alterer = crate::diff::alterer(shadows.db(from)).await.ok()?;
     let mut plan = crate::diff::plan(&current, &target, alterer.as_ref());
-    style(shadows.db(from), &mut plan, &target).await.ok()?;
+    style(shadows.db(from), &mut plan, &current, &target).await.ok()?;
     (!plan.statements.is_empty()).then(|| plan.sql())
 }
 
@@ -9664,7 +9665,7 @@ pub async fn db_wipe(opts: &Options, in_ci: bool, log: Log<'_>) -> Result<i32, E
         return Ok(refuse(&[no_database(format!("There's {m}"))], log));
     }
     let mut db = Db::open(opts).await?;
-    let had = table_rows(&mut db).await.map(|counts| counts.values().filter(|n| **n > 0).count());
+    let had = table_rows(&mut db).await.map(|counts| counts.of.values().filter(|n| **n > 0).count());
     let result = wipe_rows_on(&mut db).await;
     db.close().await;
     let tables = result?;
@@ -10864,7 +10865,7 @@ async fn emptied(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>)
                 "schema" => then.push(format!("drop schema if exists {}", r.text("name"))),
                 _ => {
                     if let Some(n) = db.rows(&format!("select count(*) as n from {}", r.text("name"))).await.ok().and_then(|n| n.first()?.text("n").parse().ok()) {
-                        counts.insert(format!("table {}", r.text("name")), n);
+                        counts.of.insert(format!("table {}", r.text("name")), n);
                     }
                     lost.push(format!("table {}", r.text("name")));
                 }
@@ -11396,7 +11397,7 @@ async fn read_target(db: &mut Db, declared: Option<&str>) -> Result<Target, Erro
     let mut indexes = Default::default();
     if db.dialect() == Dialect::Postgres {
         if let Some(sql) = declared {
-            crate::diff::postgres::declare(db, &mut schema, sql).await?;
+            crate::diff::postgres::declare(db, &mut schema, sql, None).await?;
         } else {
             crate::diff::postgres::replay_names(&mut schema, None);
         }
@@ -11424,7 +11425,7 @@ async fn rename_tables(db: &mut Db, current: &crate::diff::Schema, target: &Targ
             db.script(&more.iter().map(|s| format!("{s};")).collect::<Vec<_>>().join("\n")).await?;
             statements.extend(more);
         }
-        crate::diff::postgres::style_statements(db, &mut statements, &target.schema.verbatim).await?;
+        crate::diff::postgres::style_statements(db, &mut statements, current, &target.schema).await?;
     }
     Ok(statements)
 }
@@ -12562,7 +12563,7 @@ async fn settle(db: &mut Db, mut current: crate::diff::Schema, target: &Target, 
         let guessed: Vec<String> = plan.renames.iter().map(|r| r.0.clone()).collect();
         let paired: Vec<String> = plan.pairs.iter().map(|p| p.0.clone()).collect();
         let claimed: std::collections::BTreeSet<String> = plan.renamed.iter().map(|(_, new)| new.clone()).collect();
-        style(db, &mut plan, &target.schema).await?;
+        style(db, &mut plan, &current, &target.schema).await?;
         let mut narrowed: Vec<(String, String, String)> = narrowing.iter().zip(&plan.narrowings).map(|((id, why), (shown, _))| (id.clone(), shown.clone(), why.clone())).collect();
         let guess_owner = |id: &str| current.objects.get(id).and_then(|o| o.owner.clone()).filter(|t| guessed_tables.contains(t));
         let mut guesses = guesses;
@@ -12751,7 +12752,7 @@ async fn following_renames(db: &mut Db, now: &crate::diff::Schema, target: &Targ
             out.push(format!("alter sequence {} rename to {}", was.trim_start_matches("sequence "), bare(&is)));
         }
     }
-    crate::diff::postgres::style_statements(db, &mut out, &target.schema.verbatim).await?;
+    crate::diff::postgres::style_statements(db, &mut out, now, &target.schema).await?;
     Ok(out)
 }
 
@@ -12775,7 +12776,7 @@ async fn constraint_renames(db: &mut Db, now: &crate::diff::Schema, target: &Tar
         let Some(table) = owner.strip_prefix("table ") else { continue };
         out.push(format!("alter table {table} rename constraint {} to {}", crate::sql::last_written(id), crate::sql::last_written(new)));
     }
-    crate::diff::postgres::style_statements(db, &mut out, &target.schema.verbatim).await?;
+    crate::diff::postgres::style_statements(db, &mut out, now, &target.schema).await?;
     Ok(out)
 }
 
@@ -12818,7 +12819,7 @@ async fn columns_renamed_first(db: &mut Db, plan: &crate::diff::Plan, current: &
     now.live = live;
     let stated: Vec<(String, String)> = plan.renamed.iter().filter(|r| !first.contains(&r)).cloned().collect();
     let mut rest = crate::diff::plan_with(&now, &target.schema, alterer.as_ref(), &stated, dropped);
-    style(db, &mut rest, &target.schema).await?;
+    style(db, &mut rest, &now, &target.schema).await?;
     (rest.renames, rest.renamed, rest.pairs) = (plan.renames.clone(), plan.renamed.clone(), plan.pairs.clone());
     Ok(Some((ran, rest)))
 }
@@ -12927,9 +12928,9 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
         let mut moves = Vec::new();
         let mut moved: Option<Vec<String>> = None;
         if shadows.db(c).dialect() == Dialect::Postgres {
-            crate::diff::postgres::declare(shadows.db(a), &mut target, schema_sql).await?;
+            crate::diff::postgres::declare(shadows.db(a), &mut target, schema_sql, Some(&current)).await?;
             moves = crate::diff::postgres::moves(&current, &target);
-            crate::diff::postgres::style_statements(shadows.db(c), &mut moves, &target.verbatim).await?;
+            crate::diff::postgres::style_statements(shadows.db(c), &mut moves, &current, &target).await?;
             if !moves.is_empty() {
                 let file = Migration { name: "moves".into(), time: String::new(), path: PathBuf::new(), sql: moves.iter().map(|m| format!("{m};")).collect::<Vec<_>>().join("\n") };
                 run(shadows.db(c), &file).await?;
@@ -14680,13 +14681,13 @@ async fn unreadable_grants(db: &mut Db, opts: &Options, files: &[Migration], sch
 #[cfg(feature = "cli")]
 async fn plan_between(from: &mut Db, to: &mut Db, declared: Option<&str>) -> Result<crate::diff::Plan, Error> {
     let mut target = crate::diff::read(to).await?;
-    if let (Some(sql), Dialect::Postgres) = (declared, to.dialect()) {
-        crate::diff::postgres::declare(to, &mut target, sql).await?;
-    }
     let current = crate::diff::read(from).await?;
+    if let (Some(sql), Dialect::Postgres) = (declared, to.dialect()) {
+        crate::diff::postgres::declare(to, &mut target, sql, Some(&current)).await?;
+    }
     let alterer = crate::diff::alterer(from).await?;
     let mut plan = crate::diff::plan(&current, &target, alterer.as_ref());
-    style(from, &mut plan, &target).await?;
+    style(from, &mut plan, &current, &target).await?;
     Ok(plan)
 }
 
@@ -15595,7 +15596,7 @@ async fn scoped_change(db: &mut Db, history: &mut Db, explaining: &[crate::diff:
     let mut target = crate::diff::read(history).await.ok()?;
     // Undo a hotfix's explicit names, not unrelated names left by ordinary column renames.
     if let Some(sql) = hotfix.filter(|sql| db.dialect() == Dialect::Postgres && mentions_not_null_name(sql)) {
-        crate::diff::postgres::declare(db, &mut current, sql).await.ok()?;
+        crate::diff::postgres::declare(db, &mut current, sql, Some(&target)).await.ok()?;
         crate::diff::postgres::replay_names(&mut target, Some(&current));
     }
     let ids: std::collections::BTreeSet<String> = current.objects.keys().chain(target.objects.keys()).cloned().collect();
@@ -15635,9 +15636,9 @@ async fn scoped_change(db: &mut Db, history: &mut Db, explaining: &[crate::diff:
     if !undo.unmakeable.is_empty() {
         return None;
     }
-    style(db, &mut undo, &target).await.ok()?;
+    style(db, &mut undo, &current, &target).await.ok()?;
     let mut change = crate::diff::plan(&target, &current, alterer.as_ref());
-    style(db, &mut change, &current).await.ok()?;
+    style(db, &mut change, &target, &current).await.ok()?;
     let statements: Vec<String> = undo.runnable().map(|s| crate::diff::ended(s)).collect();
     let lost: Vec<String> = undo.losses.iter().chain(undo.narrowings.iter().map(|(column, _)| column)).map(|l| shown_id(l)).collect();
     (!statements.is_empty() && !change.statements.is_empty()).then(|| (change.sql(), statements, lost))
@@ -16319,18 +16320,37 @@ fn statement_row(statement: &str, log: Log<'_>) {
     }
 }
 
-/// The rows of each of the database's tables, by table id.
+/// How many rows each of a database's tables has.
 #[cfg(feature = "cli")]
-async fn table_rows(db: &mut Db) -> Result<std::collections::BTreeMap<String, u64>, Error> {
+#[derive(Default)]
+struct TableRows {
+    /// By table id.
+    of: BTreeMap<String, u64>,
+    /// On Postgres, the first schema of the search_path, which a plan's losses may leave out.
+    first: String,
+}
+
+#[cfg(feature = "cli")]
+impl TableRows {
+    /// The rows of the table a plan's loss names.
+    fn get(&self, loss: &str) -> Option<u64> {
+        self.of.get(loss).or_else(|| self.of.get(&loss.replacen(' ', &format!(" {}.", self.first), 1))).copied()
+    }
+}
+
+/// The rows of each of the database's tables.
+#[cfg(feature = "cli")]
+async fn table_rows(db: &mut Db) -> Result<TableRows, Error> {
     let schema = crate::diff::read(db).await?;
-    // By the id a plan's losses name it by: on Postgres, without the first schema of the search_path.
-    let first = if db.dialect() == Dialect::Postgres { format!(" {}.", crate::diff::postgres::first_schema(db).await?) } else { String::new() };
-    let mut out = std::collections::BTreeMap::new();
+    let mut out = TableRows::default();
+    if db.dialect() == Dialect::Postgres {
+        out.first = crate::diff::postgres::first_schema(db).await?;
+    }
     for o in schema.objects.values().filter(|o| o.kind == Some(crate::diff::Kind::Table) && !o.extra.iter().any(|l| l.starts_with("shape foreign"))) {
         let Some(name) = o.drop.first().and_then(|d| d.strip_prefix("drop table ")) else { continue };
         if let Ok(rows) = db.rows(&format!("select count(*) as n from {name}")).await {
             if let Some(n) = rows.first().and_then(|r| r.get("n")).and_then(|n| n.parse().ok()) {
-                out.insert(if first.is_empty() { o.id.clone() } else { o.id.replacen(&first, " ", 1) }, n);
+                out.of.insert(o.id.clone(), n);
             }
         }
     }
@@ -16339,7 +16359,7 @@ async fn table_rows(db: &mut Db) -> Result<std::collections::BTreeMap<String, u6
 
 /// The line saying what a plan drops, under the row it belongs to, if it drops anything.
 #[cfg(feature = "cli")]
-fn dropped_row(plan: &crate::diff::Plan, counts: &std::collections::BTreeMap<String, u64>, log: Log<'_>) {
+fn dropped_row(plan: &crate::diff::Plan, counts: &TableRows, log: Log<'_>) {
     if let Some(dropped) = dropped_items(plan, counts) {
         log(&format!("    {} {dropped}", paint("yellow", "!")));
     }
@@ -16348,12 +16368,12 @@ fn dropped_row(plan: &crate::diff::Plan, counts: &std::collections::BTreeMap<Str
 /// What a plan drops, as one phrase: each table with how many rows it held where `counts` holds any,
 /// and each column ("Dropped tags (3 rows) and users.bio"); many empty tables, counted.
 #[cfg(feature = "cli")]
-fn dropped_items(plan: &crate::diff::Plan, counts: &std::collections::BTreeMap<String, u64>) -> Option<String> {
+fn dropped_items(plan: &crate::diff::Plan, counts: &TableRows) -> Option<String> {
     if plan.losses.is_empty() {
         return None;
     }
     let tables = plan.losses.iter().filter(|l| l.starts_with("table ")).count();
-    if tables > 2 && tables == plan.losses.len() && plan.losses.iter().all(|l| counts.get(l).copied().unwrap_or(0) == 0) {
+    if tables > 2 && tables == plan.losses.len() && plan.losses.iter().all(|l| counts.get(l).unwrap_or(0) == 0) {
         return Some(format!("Dropped {tables} tables, none with rows"));
     }
     let what: Vec<String> = plan
@@ -16361,7 +16381,7 @@ fn dropped_items(plan: &crate::diff::Plan, counts: &std::collections::BTreeMap<S
         .iter()
         .map(|l| {
             let name = shown_id(l);
-            match counts.get(l).copied() {
+            match counts.get(l) {
                 Some(1) => format!("{name} (1 row)"),
                 Some(n) if n > 1 => format!("{name} ({n} rows)"),
                 _ => name.to_string(),

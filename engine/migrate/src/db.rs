@@ -2563,7 +2563,8 @@ pub enum Server {
         /// knows by no spelling, as the refusal says.
         locale: Option<String>,
         /// The target database's own settings (`alter database … set`), such as a search_path, which
-        /// decide where an unqualified name goes.
+        /// decide where an unqualified name goes, and the search_path the role connected to it has
+        /// there alone (`alter role … in database … set`), which comes last and stands over it.
         settings: Vec<String>,
         /// The target's default privileges (`alter default privileges`), which grant on what a
         /// migration creates, as a platform's do (Supabase's grant every new table to its API's
@@ -2779,7 +2780,10 @@ impl Server {
                     None => " template template0".to_string(),
                 };
                 let mut settings: Vec<String> = target
-                    .rows("select unnest(setconfig) as s from pg_db_role_setting where setrole = 0 and setdatabase = (select oid from pg_database where datname = current_database())")
+                    .rows(
+                        "select s from (select setrole, unnest(setconfig) as s from pg_db_role_setting where setdatabase = (select oid from pg_database where datname = current_database())) x
+                         where setrole = 0 or setrole = (select oid from pg_roles where rolname = session_user) and s like 'search_path=%' order by setrole",
+                    )
                     .await?
                     .iter()
                     .filter_map(|r| r.get("s").map(String::from))
