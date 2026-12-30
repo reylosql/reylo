@@ -116,7 +116,10 @@ func Run(t *testing.T, dialect, list string, entries []Entry, modes map[string]f
 		return
 	}
 	if os.Getenv("REYLO_GO_OLDEST") != "" {
-		// An older driver may refuse more, and stores nothing wrong either.
+		// An older driver may refuse more, though not most values, and stores nothing wrong either.
+		if n > r.exact {
+			t.Errorf("%d refused of %d", n, n+r.exact)
+		}
 		return
 	}
 	want, err := os.ReadFile(path)
@@ -398,9 +401,14 @@ func same(a, b any) bool {
 		if xok && yok {
 			return x.Cmp(y) == 0
 		}
+		if x, y := fmt.Sprint(a), fmt.Sprint(b); uuids.MatchString(x) {
+			return strings.EqualFold(x, y)
+		}
 	}
 	return reflect.DeepEqual(a, b)
 }
+
+var uuids = regexp.MustCompile(`^(?i)[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
 
 var number = regexp.MustCompile(`\d+(\.\d+)?`)
 
