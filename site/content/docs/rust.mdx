@@ -346,7 +346,7 @@ let user = get_user::Query { id: 1 }.run(&mut *tx).await?;
 tx.commit().await?;
 ```
 
-A query with a Postgres composite parameter runs on a pool or a connection, not on every `sqlx::PgExecutor`. In a generic function, take an `impl reylo::PgSession<'_>` for it.
+A query with a Postgres composite parameter runs on a pool or a connection, not on every `sqlx::PgExecutor`. In a generic function, take an `impl reylo::PgSession<'_>` for it. A composite's fields are matched by name. Restart your app after a migration that reorders them.
 
 ### Streams
 

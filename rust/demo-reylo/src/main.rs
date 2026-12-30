@@ -661,6 +661,15 @@ async fn main() -> Result<(), sqlx::Error> {
     let read = echo_flagged::Query { flagged: flagged.clone() }.run(&pool).await?.flagged;
     assert_eq!((read.flags, read.sets, read.mask), (flagged.flags, flagged.sets, flagged.mask));
 
+    // A query that binds a row value, spawned, on the pool and on a connection of its own.
+    {
+        let ada = || echo_contact::Contacts { id: Some(1), given: Some("Ada".into()), family: Some("Lovelace".into()) };
+        let (on_pool, mut own) = (pool.clone(), pool.acquire().await?);
+        let spawned = tokio::spawn(async move { echo_contact::Query { contact: ada() }.run(&on_pool).await }).await.expect("the task")?;
+        let owned = tokio::spawn(async move { echo_contact::Query { contact: ada() }.run(&mut *own).await }).await.expect("the task")?;
+        assert_eq!(spawned.doc, owned.doc);
+    }
+
     // A JSON null in a member declared `not null` is refused by the member's name: Postgres would read it as
     // NULL, and drop the row.
     let row = |doc| json_rows::RowInput { id: 1, doc, note: None };

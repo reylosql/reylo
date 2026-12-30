@@ -169,6 +169,7 @@ async fn main() -> Result<(), sqlx::Error> {
     assert!(format!("{wide:?}").contains("12345678901234567890.12"), "{wide:?}");
     let refused = reylo::query!("select cast('12345678901234567890.123456789012' as decimal(65, 30)) as wide").run(&pool).await.unwrap_err().to_string();
     assert!(refused.contains("the value is out of rust_decimal's range"), "{refused}");
+    assert_eq!(reylo::query!("select price from padded").run(&pool).await?.remove(0).price.to_string(), "12.50");
     println!("7. types        {active} {status:?} {joined} {born:?} {span:?} {balance} {since:?} {flags:?} {:?}", ada.avatar);
 
     // One query's ENUM value as another's: the same values, so `cast` compiles.

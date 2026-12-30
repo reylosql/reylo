@@ -10,6 +10,7 @@ use crate::sqlx::error::BoxDynError;
 use crate::sqlx::postgres::types::Oid;
 use crate::sqlx::postgres::{PgArgumentBuffer, PgConnection, PgPool, PgTypeInfo, PgTypeKind, Postgres};
 use crate::sqlx::{self, Column, Encode, Executor, Statement, Type};
+use futures_util::future::BoxFuture;
 use std::collections::HashMap;
 
 /// A row value's fields in the order its statement was typed with, each that is a row value itself, or an
@@ -226,19 +227,22 @@ impl<'c> PgSession<'c> for &'c mut PgConnection {
 }
 
 /// The order the parameter `param` is written in, a value of the type `name`, on the database `db` is on.
-/// `null` is a statement that returns a NULL of the type.
-pub async fn row_order<'c, C: PgSession<'c>>(db: &mut C, null: &'static str, name: &'static str, typed: &PgFields, param: &str) -> sqlx::Result<Order> {
-    #[cfg(feature = "sqlx_0_9")]
-    let null = sqlx::SqlSafeStr::into_sql_str(null);
-    // sqlx keeps a statement it has prepared, and the types in it, for as long as the connection is open.
-    let statement = db.lend().prepare(null).await?;
-    let kept = statement.columns().first().map_or(Live::Other, |column| Live::of(column.type_info()));
-    if let Some(order) = kept.write_from(typed) {
-        return Ok(order);
-    }
-    // One it can't be written as may have been put right since, so the catalog says what it is now.
-    let live = in_catalog(db.lend(), name).await?;
-    live.write_from(typed).ok_or_else(|| sqlx::Error::Encode(format!("the parameter {param} can't be written: {}", other_fields(name.trim_end_matches("[]"), typed, &live)).into()))
+/// `null` is a statement that returns a NULL of the type. Boxed, so that a spawned query's future, which holds
+/// this one, is `Send` whatever `C`'s lifetime.
+pub fn row_order<'a, 'c: 'a, C: PgSession<'c> + 'a>(db: &'a mut C, null: &'static str, name: &'static str, typed: &'static PgFields, param: &'static str) -> BoxFuture<'a, sqlx::Result<Order>> {
+    Box::pin(async move {
+        #[cfg(feature = "sqlx_0_9")]
+        let null = sqlx::SqlSafeStr::into_sql_str(null);
+        // sqlx keeps a statement it has prepared, and the types in it, for as long as the connection is open.
+        let statement = db.lend().prepare(null).await?;
+        let kept = statement.columns().first().map_or(Live::Other, |column| Live::of(column.type_info()));
+        if let Some(order) = kept.write_from(typed) {
+            return Ok(order);
+        }
+        // One it can't be written as may have been put right since, so the catalog says what it is now.
+        let live = in_catalog(db.lend(), name).await?;
+        live.write_from(typed).ok_or_else(|| sqlx::Error::Encode(format!("the parameter {param} can't be written: {}", other_fields(name.trim_end_matches("[]"), typed, &live)).into()))
+    })
 }
 
 /// The type `name` as the catalog has it now.
