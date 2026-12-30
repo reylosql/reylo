@@ -31,7 +31,7 @@ value_delete.sql: at_most_one () -> { id + 1: INTEGER(int64 | float(11,52) | str
 value_expression.sql: many () -> { id + 1: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes) } value
 value_first_arm.sql: many () -> { 1: int64 } value
 value_insert.sql: one () -> { id + 1: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes) } value
-value_json.sql: at_most_one () -> { json_object('id', id): json { id: int64 } } value
+value_json.sql: at_most_one () -> { json_object('id', id): json { id: sqlite-integer } } value
 value_literal.sql: one () -> { 1: int64(1) } value
 value_nullable_at_most_one.sql: at_most_one () -> { lower(email): string(UTF-8, ill-formed)? } value
 value_subquery.sql: one () -> { (select count(*) from users): int64 } value

@@ -288,3 +288,22 @@ test("an integer takes a BigInt, checked exactly, and refuses a number past 2^53
   assert.equal(validate(rounds, [{ lead: true, amount: 9007199254740993n }, { amount: 1 }]), undefined);
   assert.deepEqual(validate(rounds, [{ amount: 1 }, { amount: 9007199254740995 }]), { path: "/1/amount", message: "must be integer, and 9007199254740996 is past 2^53 - 1, where a number stops being exact, so pass it as a BigInt" });
 });
+
+test("a value with a toJSON() is held to its schema as JSON.stringify writes it, wherever it stands", () => {
+  const text = (value: string) => ({ toJSON: () => value });
+  const days = { type: "array", uniqueItems: true, items: { oneOf: [{ type: "object", properties: { on: { type: "string", format: "date" } }, required: ["on"], additionalProperties: false }, { type: "null" }] } };
+  const on = (...values: string[]) => values.map((value) => ({ on: text(value) }));
+  assert.equal(validate(days, on("2026-12-24", "2026-12-25")), undefined);
+  assert.equal(validate(days, on("2026-12-24", "2026-12-24"))?.message, "must have no two equal items (0 and 1)");
+  // Past the length a list is sorted to find a pair.
+  const many = Array.from({ length: 28 }, (_, i) => `2026-01-${String(i + 1).padStart(2, "0")}`);
+  assert.equal(validate(days, on(...many)), undefined);
+  assert.equal(validate(days, on(...many, many[20]!))?.message, "must have no two equal items (20 and 28)");
+  assert.equal(validate(days, on("soon"))?.path, "/0");
+  // Each is given the key it is written under, as JSON.stringify gives it.
+  const named = { toJSON: (key: string) => key };
+  const keys = { type: "object", properties: { note: { const: "note" }, "a/b": { anyOf: [{ const: "a/b" }] }, list: { items: { enum: ["0", "1"] } } } };
+  const value = { note: named, "a/b": named, list: [named, named] };
+  assert.equal(validate(keys, value), undefined);
+  assert.equal(JSON.stringify(withDefaults(keys, value)), JSON.stringify(value));
+});

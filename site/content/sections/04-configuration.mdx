@@ -357,7 +357,27 @@ Codecs reject values their type can't hold. The error names the column:
 - With big.js, a `numeric` can't be `NaN` or infinite.
 - GeoJSON rejects geometries with M coordinates or curves.
 
-Parameters take the codec's type too. A time finer than the database keeps, such as `Temporal.Now.instant()`, is cut to its precision. Codecs also apply to nested values, such as array elements or a row value's fields. Inside JSON built by the query, only `decimal` applies. Other values keep their JSON type.
+Parameters take the codec's type too. A time finer than the database keeps, such as `Temporal.Now.instant()`, is cut to its precision. Codecs also apply to nested values, such as array elements or a row value's fields.
+
+Inside JSON your query builds, decimals, dates, and times use their codecs. To keep one field a string, cast it to text:
+
+```sql title="post_dates.sql"
+select jsonb_build_object(
+  'posted_at', posted_at,       -- Temporal.Instant
+  'edited_at', edited_at::text  -- string
+) as dates
+from posts
+```
+
+In a [JSON Schema](/docs/typescript/inference#json-parameters), a string uses the codec its `format` names:
+
+| Format | Family |
+| --- | --- |
+| `date-time` | `instant`, or `zoned_datetime` on SQL Server |
+| `date-time-local` | `datetime` |
+| `date` | `date` |
+| `time-local` | `time` |
+| `duration` | `duration` |
 
 Some codecs need extra setup:
 
