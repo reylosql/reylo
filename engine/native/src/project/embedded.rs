@@ -13,6 +13,19 @@ pub fn home(dir: &Path) -> Result<(PathBuf, PathBuf), String> {
     Ok((project.root, home))
 }
 
+/// The directory the project of code in `folder`, its links resolved, is read from: the crate's own,
+/// `krate`, or a folder below it with configuration of its own that `folder` is in, as a `.sql` file
+/// there reads it. `REYLO_CONFIG` names one project for the whole crate.
+pub fn code_dir(krate: &Path, folder: &Path, env: &std::collections::HashMap<String, String>) -> PathBuf {
+    let own = || {
+        let dir = super::configured_dir(folder, env)?;
+        let below = dir.strip_prefix(krate.canonicalize().ok()?).ok()?;
+        (!below.as_os_str().is_empty()).then(|| krate.join(below))
+    };
+    let own = if env.get("REYLO_CONFIG").is_none_or(|file| file.is_empty()) { own() } else { None };
+    own.unwrap_or_else(|| krate.to_path_buf())
+}
+
 /// What the project file found from `dir` leaves out of the migrations' reads, `migrate.exclude`, as
 /// JSON, which `reylo::migrate!()` compiles in, and the project file's path, if there is one.
 pub fn exclude(dir: &Path) -> Result<(String, Option<PathBuf>), String> {
