@@ -1,3 +1,4 @@
+cast.sql: many (factor: int, least: bigint, tiny: tinyint, small: smallint, whole: bigint, n: int) -> { id: int }
 compared.sql: many (tiny: tinyint, tiny_un: tinyint, small: smallint, small_un: smallint, medium: mediumint, medium_un: mediumint, whole: int, big: bigint, big_un: bigint, flag: tinyint(1)) -> { id: int }
 expression.sql: many (next: bigint, double: bigint, n: bigint, skip: bigint) -> { id: int }
 insert_select.sql: none (big: bigint, low: smallint, high: smallint) -> {  }
