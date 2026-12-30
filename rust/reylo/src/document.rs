@@ -371,7 +371,8 @@ macro_rules! parsed {
         }
     )*};
 }
-parsed!(i8, i16, i32, i64, u8, u16, u32);
+// A `Number` is an integer or a float, as the one it is written as.
+parsed!(i8, i16, i32, i64, u8, u16, u32, serde_json::Number);
 
 #[cfg(feature = "uuid")]
 impl<DB> Text<DB> for ::uuid::Uuid {
@@ -388,40 +389,20 @@ impl<DB> Text<DB> for String {
     }
 }
 
-/// A function that returns nothing.
-impl<DB> Text<DB> for () {
-    type Value = Self;
-    fn read(_: &str) -> Option<Self> {
-        Some(())
-    }
-}
-
-impl<DB> Text<DB> for f64 {
-    type Value = Self;
-    fn read(text: &str) -> Option<Self> {
-        text.parse().ok()
-    }
-}
-
-/// An f32 a database writes with the digits of an f64 is read back as itself. A number past every f32
-/// isn't one.
-impl<DB> Text<DB> for f32 {
-    type Value = Self;
-    fn read(text: &str) -> Option<Self> {
-        text.parse().ok().filter(|read: &f32| read.is_finite() || !text.bytes().any(|b| b.is_ascii_digit()))
-    }
-}
-
-/// A number that may be an integer or a float, as the one it is written as.
-impl<DB> Text<DB> for serde_json::Number {
-    type Value = Self;
-    fn read(text: &str) -> Option<Self> {
-        if let Ok(integer) = text.parse::<i64>() {
-            return Some(integer.into());
+/// A float as a database writes one: digits, which past every float of its width are no value of it, or the
+/// words Postgres writes. SQLite writes its infinities `9.0e+999`.
+macro_rules! floats {
+    ($($ty:ty),*) => {$(
+        impl<DB> Text<DB> for $ty {
+            type Value = Self;
+            fn read(text: &str) -> Option<Self> {
+                let spelled = matches!(text, "NaN" | "Infinity" | "-Infinity") || text.ends_with("e+999");
+                text.parse().ok().filter(|read: &$ty| spelled || read.is_finite())
+            }
         }
-        text.parse::<u64>().map(Self::from).ok().or_else(|| Self::from_f64(text.parse().ok().filter(|_| text.contains(['.', 'e', 'E']))?))
-    }
+    )*};
 }
+floats!(f32, f64);
 
 /// One of an enum's values.
 pub struct Labelled<T>(PhantomData<T>);
@@ -939,11 +920,11 @@ mod mysql {
 
     // A TIMESTAMP is in the session's zone, which sqlx sets to UTC and its text leaves out.
     #[cfg(feature = "chrono")]
-    moments!(MySql, |parts| parts, ::chrono::NaiveDate, ::chrono::NaiveTime, ::chrono::NaiveDateTime);
+    moments!(MySql, |parts| parts, ::chrono::NaiveDate, ::chrono::NaiveDateTime);
     #[cfg(feature = "chrono")]
     moments!(MySql, |parts| crate::moment::Parts { east: Some(0), ..parts }, ::chrono::DateTime<::chrono::Utc>);
     #[cfg(feature = "_time")]
-    moments!(MySql, |parts| parts, ::time::Date, ::time::Time, ::time::PrimitiveDateTime);
+    moments!(MySql, |parts| parts, ::time::Date, ::time::PrimitiveDateTime);
     #[cfg(feature = "_time")]
     moments!(MySql, |parts| crate::moment::Parts { east: Some(0), ..parts }, ::time::OffsetDateTime);
 
@@ -1074,6 +1055,10 @@ mod tests {
         assert_eq!(read::<Scalar<f32>>("\"-Infinity\""), Ok(f32::NEG_INFINITY));
         let number = |text: &str| read::<Scalar<serde_json::Number>>(text).map(|n| n.to_string());
         assert_eq!((number("9007199254740993"), number("18446744073709551615"), number("1.5")), (Ok("9007199254740993".into()), Ok("18446744073709551615".into()), Ok("1.5".into())));
-        assert!(number("18446744073709551616").is_err());
+        // Past an integer's 64 bits only a float is written, as jsonb writes 1e20, and -0 is one.
+        assert_eq!((number("100000000000000000000"), number("-0")), (Ok("1e+20".into()), Ok("-0.0".into())));
+        // 1.7976931348623157e308 in 15 digits is past every f64, and SQLite's own infinity is one.
+        assert!(read::<Scalar<f64>>("1.79769313486232e+308").is_err() && number("1.79769313486232e+308").is_err());
+        assert_eq!((read::<Scalar<f64>>("-9.0e+999"), read::<Scalar<f64>>("\"nan\"").is_err()), (Ok(f64::NEG_INFINITY), true));
     }
 }
