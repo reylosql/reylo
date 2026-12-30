@@ -20,6 +20,10 @@ func (m *mapper) wired(t *Type) bool {
 	if m.pkg.target != pgx || t == nil {
 		return false
 	}
+	if t.hardware() != "" || t.network() != "" && strings.Contains(t.Label, ".") {
+		// pgx takes a net.HardwareAddr for a bytea where it asks for no types, and knows no domain.
+		return true
+	}
 	if isVector(t) || isComposite(t) || m.civil(t) || m.pkg.money(t) || isRange(t) || t.Kind == "geometry" || t.Kind == "duration" || t.Kind == "time" && m.pkg.codec(t) == "string" {
 		return true
 	}
@@ -31,7 +35,7 @@ func (m *mapper) wired(t *Type) bool {
 	// pgx leaves out, or of JSON. And one that pgx can't write where it asks the server for no types, as a
 	// connection through PgBouncer has it do: of a Go type it doesn't know, or of time.Time for a date or a time
 	// with no zone, which it takes for an instant there and moves to UTC.
-	return strings.Contains(e.Label, ".") || e.Label == "macaddr8" || e.Label == "timetz" || e.Kind == "json" || e.Kind == "uuid" || m.pkg.codec(e) == shopspring || (e.Kind == "date" || e.Kind == "datetime") && m.pkg.codec(e) == "time.Time" || m.wired(e)
+	return strings.Contains(e.Label, ".") || e.Label == "timetz" || e.Kind == "json" || e.Kind == "uuid" || m.pkg.codec(e) == shopspring || (e.Kind == "date" || e.Kind == "datetime") && m.pkg.codec(e) == "time.Time" || m.wired(e)
 }
 
 // civil says whether t is a date or a time read as one of package civil's: a time finer than the database's,
@@ -338,11 +342,14 @@ func pgxName(t *Type) string {
 	if isRange(t) {
 		return t.Label
 	}
+	if name := t.network() + t.hardware(); name != "" {
+		return name
+	}
 	switch t.Label {
 	case "timetz":
 		return "text"
-	case "inet", "cidr", "oid", "macaddr", "macaddr8":
-		return t.Label
+	case "oid":
+		return "oid"
 	}
 	switch t.Kind {
 	case "boolean":

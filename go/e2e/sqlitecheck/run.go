@@ -5,6 +5,7 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
@@ -144,7 +145,8 @@ func Run(t *testing.T, driver string) {
 		t.Fatalf("count %v %v", c, err)
 	}
 	p, err := sqlitedb.UserWithPostsQuery{ID: a.ID}.Run(ctx, db)
-	if err != nil || p.Profile.Name != "Ada" || string(p.Profile.Posts) != `"[{\"id\":1,\"title\":\"P1\"}]"` {
+	// An older SQLite gives a subquery's JSON as JSON, and a newer one as text.
+	if err != nil || p.Profile.Name != "Ada" || string(p.Profile.Posts) != `"[{\"id\":1,\"title\":\"P1\"}]"` && string(p.Profile.Posts) != `[{"id":1,"title":"P1"}]` {
 		j, _ := json.Marshal(p)
 		t.Fatalf("profile %s %v", j, err)
 	}
@@ -297,6 +299,18 @@ func selectAll(t *testing.T, ctx context.Context, db *sql.DB) {
 	r, err := (sqlitedb.GetUserQuery{ID: id}).Run(ctx, conn)
 	if err != nil || r.ID != id || r.Email != email || r.Name != name {
 		t.Fatalf("read %+v %v, want %d %s %s", r, err, id, email, name)
+	}
+	// Its table with no key has a row more than the statement can return.
+	if _, err := conn.ExecContext(ctx, "insert into temp.users select * from temp.users"); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := (sqlitedb.GetUserQuery{ID: id}).Run(ctx, conn); !errors.Is(err, sqlitedb.ErrTooManyRows) {
+		t.Fatalf("two rows read as %+v %v", r, err)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := (sqlitedb.CountUsersQuery{}).Run(canceled, conn); err == nil {
+		t.Fatal("ran on a canceled context")
 	}
 }
 

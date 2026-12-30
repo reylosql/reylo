@@ -47,11 +47,12 @@ type projects struct {
 	read func(text, root string) (settings, bool, error)
 }
 
-// settings are what the generators read of a project file: its dir, nil where it names none, and the
-// Go types it names.
+// settings are what the generators read of a project file: its dir and whether a statement is sent with
+// the comment naming its file, each nil where it says neither, and the Go types it names.
 type settings struct {
-	Dir *string `json:"dir"`
-	Go  struct {
+	Dir          *string `json:"dir"`
+	Sqlcommenter *bool   `json:"sqlcommenter"`
+	Go           struct {
 		Codecs Codecs `json:"codecs"`
 	} `json:"go"`
 	Unset map[string][]string `json:"unset"`
@@ -169,11 +170,29 @@ func (p *projects) isReyloDir(dir string) (bool, error) {
 	return err == nil && home == dir, err
 }
 
-// resolved is a project's Reylo directory and its Go types, or why they can't be told (projects.of).
+// resolved is a project's Reylo directory and its settings, or why they can't be told (projects.of).
 type resolved struct {
 	dir    string
 	codecs Codecs
+	root   string // what a statement's file is named from
+	bare   bool   // whether a statement is sent without the comment naming its file
 	err    error
+}
+
+// tag is the comment naming a statement's file that it is sent with, or "" for none.
+func (r resolved) tag(file string) (string, error) {
+	if r.bare {
+		return "", nil
+	}
+	abs, err := filepath.Abs(file)
+	if err != nil {
+		return "", err
+	}
+	rel, err := filepath.Rel(r.root, abs)
+	if err != nil {
+		return "", err
+	}
+	return commentTag(filepath.ToSlash(rel)), nil
 }
 
 // home is the Reylo directory of the project the directory from belongs to, "" for none; an
@@ -183,25 +202,25 @@ func (p *projects) home(from string) (string, error) {
 	return h.dir, err
 }
 
-// codecs are the Go types the project of the queries in dir names.
-func (p *projects) codecs(dir string) (Codecs, error) {
+// project is the project of the queries in dir.
+func (p *projects) project(dir string) (resolved, error) {
 	abs, err := filepath.Abs(dir)
 	if err != nil {
-		return Codecs{}, err
+		return resolved{}, err
 	}
 	h, err := p.resolve(abs)
 	if u := (*unsetError)(nil); errors.As(err, &u) && u.key == "dir" {
 		// The rest of the file is read.
 		err = nil
 	}
-	return h.codecs, err
+	return h, err
 }
 
 // resolve reads the project the directory from belongs to, once.
 func (p *projects) resolve(from string) (resolved, error) {
 	file, key := p.key(from)
 	if key == "" {
-		return resolved{}, nil
+		return resolved{root: from}, nil
 	}
 	h, ok := p.of[key]
 	if !ok {
@@ -242,7 +261,7 @@ func (p *projects) untoldFor(dir string) error {
 // name, names none, as its project then has no files of its own to leave out.
 func (p *projects) readProject(file, from string) resolved {
 	root, name := p.root(from, file), "reylo"
-	var h resolved
+	h := resolved{root: root}
 	if file != "" {
 		if p.config == "" && exists(filepath.Join(root, projectFiles[0])) && exists(filepath.Join(root, projectFiles[1])) {
 			return h
@@ -252,7 +271,7 @@ func (p *projects) readProject(file, from string) resolved {
 			return h
 		}
 		read, ok, err := p.read(string(text), root)
-		h.codecs = read.Go.Codecs
+		h.codecs, h.bare = read.Go.Codecs, read.Sqlcommenter != nil && !*read.Sqlcommenter
 		if err != nil {
 			h.err = fmt.Errorf("%s: %w", file, err)
 			return h

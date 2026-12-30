@@ -91,11 +91,11 @@ func (p *pkg) codec(t *Type) string {
 		// As the database sends it, which it reads back the same.
 		return "[]byte"
 	}
-	if p.target == pgx && t.Label == "inet" {
+	if p.target == pgx && t.network() == "inet" {
 		// An address and its prefix length, IPv4 or IPv6: pgx's own choice for both.
 		return choice(p.codecs.Inet, "net/netip.Prefix", "")
 	}
-	if p.target == pgx && t.Label == "cidr" {
+	if p.target == pgx && t.network() == "cidr" {
 		return "net/netip.Prefix"
 	}
 	return ""

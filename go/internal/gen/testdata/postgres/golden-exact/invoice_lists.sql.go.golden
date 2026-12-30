@@ -30,7 +30,7 @@ type InvoiceListsRow struct {
 
 // Run runs the statement and returns its one row.
 func (q InvoiceListsQuery) Run(ctx context.Context, db DBTX) (InvoiceListsRow, error) {
-	rows, err := db.Query(ctx, invoiceListsSQL, reyloNoNulls("invoice_lists.sql: parameter :days", slices.IndexFunc(q.Days, func(v pgtype.Date) bool { return !v.Valid }), reyloOrEmpty(q.Days)), reyloNoNulls("invoice_lists.sql: parameter :times", slices.IndexFunc(q.Times, func(v pgtype.Timestamp) bool { return !v.Valid }), reyloOrEmpty(q.Times)), reyloNamed("invoice_lists.sql: parameter :ids", reyloArg(reyloOrEmpty(q.IDs), reyloWriteList(reyloTextOf[uuid.UUID]("uuid")))))
+	rows, err := db.Query(ctx, invoiceListsSQL, reyloNamed("invoice_lists.sql: parameter :days", reyloNoNulls(slices.IndexFunc(q.Days, func(v pgtype.Date) bool { return !v.Valid }), reyloOrEmpty(q.Days))), reyloNamed("invoice_lists.sql: parameter :times", reyloNoNulls(slices.IndexFunc(q.Times, func(v pgtype.Timestamp) bool { return !v.Valid }), reyloOrEmpty(q.Times))), reyloNamed("invoice_lists.sql: parameter :ids", reyloArg(reyloOrEmpty(q.IDs), reyloWriteList(reyloTextOf[uuid.UUID]("uuid")))))
 	if err != nil {
 		return InvoiceListsRow{}, err
 	}
@@ -41,7 +41,7 @@ func (q InvoiceListsQuery) Run(ctx context.Context, db DBTX) (InvoiceListsRow, e
 // the parameters as it sends the batch, so change nothing they point to before then.
 func (q InvoiceListsQuery) Queue(b *pgx.Batch) *Queued[InvoiceListsRow] {
 	r := new(Queued[InvoiceListsRow])
-	b.Queue(invoiceListsSQL, reyloNoNulls("invoice_lists.sql: parameter :days", slices.IndexFunc(q.Days, func(v pgtype.Date) bool { return !v.Valid }), reyloOrEmpty(q.Days)), reyloNoNulls("invoice_lists.sql: parameter :times", slices.IndexFunc(q.Times, func(v pgtype.Timestamp) bool { return !v.Valid }), reyloOrEmpty(q.Times)), reyloNamed("invoice_lists.sql: parameter :ids", reyloArg(reyloOrEmpty(q.IDs), reyloWriteList(reyloTextOf[uuid.UUID]("uuid"))))).Query(func(rows pgx.Rows) error {
+	b.Queue(invoiceListsSQL, reyloNamed("invoice_lists.sql: parameter :days", reyloNoNulls(slices.IndexFunc(q.Days, func(v pgtype.Date) bool { return !v.Valid }), reyloOrEmpty(q.Days))), reyloNamed("invoice_lists.sql: parameter :times", reyloNoNulls(slices.IndexFunc(q.Times, func(v pgtype.Timestamp) bool { return !v.Valid }), reyloOrEmpty(q.Times))), reyloNamed("invoice_lists.sql: parameter :ids", reyloArg(reyloOrEmpty(q.IDs), reyloWriteList(reyloTextOf[uuid.UUID]("uuid"))))).Query(func(rows pgx.Rows) error {
 		r.value, r.err = pgx.CollectExactlyOneRow(rows, scanInvoiceListsRow)
 		r.done = true
 		return r.err

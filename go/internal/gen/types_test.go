@@ -178,6 +178,9 @@ func TestRowParameterMembers(t *testing.T) {
 		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "multirange", Label: "datemultirange", Subtype: &Type{Kind: "date", Label: "date"}}}, `pgtype.Multirange[pgtype.Range[time.Time]] {name: "x", value: reyloArg(reyloOrEmpty(r.X), reyloWriteMultirange(reyloTextOf[time.Time]("date")))}`},
 		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "opaque", Label: "money"}, Nullable: true}, `*pgtype.Numeric {name: "x", value: reyloArg(r.X, reyloOrNull(reyloWriteMoney(reyloTextOf[pgtype.Numeric]("numeric")))), null: true}`},
 		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "array", Label: "_jsonb", Element: &Slot{Type: &Type{Kind: "json", Label: "jsonb"}}}}, `[]json.RawMessage {name: "x", value: reyloArg(reyloOrEmpty(r.X), reyloWriteList(reyloWriteJSON[json.RawMessage]))}`},
+		// A null in a list whose elements can't be one, as a pgtype value that isn't Valid is.
+		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "array", Label: "_numeric", Element: &Slot{Type: &Type{Kind: "decimal", Label: "numeric"}, Nullable: true}}}, `[]pgtype.Numeric {name: "x", value: reyloNoNulls(slices.IndexFunc(r.X, func(v pgtype.Numeric) bool { return !v.Valid }), reyloArg(reyloOrEmpty(r.X), reyloWriteList(reyloTextOf[pgtype.Numeric]("numeric"))))}`},
+		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "array", Label: "_inet", Element: &Slot{Type: &Type{Kind: "union", Label: "inet"}, Nullable: true}}, Optional: true}, `*[]netip.Prefix {name: "x", value: reyloNoNulls(slices.IndexFunc(reyloListOf(r.X), func(v netip.Prefix) bool { return !v.IsValid() }), reyloArg(reyloFill(r.X), reyloOrNull(reyloWriteList(reyloTextOf[netip.Prefix]("inet"))))), absent: r.X == nil}`},
 		// A type with no Go type of its own goes as its text.
 		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "range", Label: "public.floatrange"}}, `string {name: "x", value: r.X}`},
 	} {

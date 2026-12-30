@@ -1,0 +1,53 @@
+# What the generated Go refuses of postgres's types: the codecs, the type, the value (* where no code is written for
+# the type) and the places, with the modes where only some refuse it. Every other value comes back exactly.
+defaults | date | -infinity | any array column compared composite composites nullable row rows
+defaults | date | infinity | any array column compared composite composites nullable row rows
+defaults | daterange | [2026-01-01,infinity] | any array column compared composite composites nullable row rows
+defaults | point | * | array column composite composites nullable row rows
+defaults | sparsevec | * | any array column compared composite composites nullable row rows
+defaults | timestamp | -infinity | any array column compared composite composites nullable row rows
+defaults | timestamp | infinity | any array column compared composite composites nullable row rows
+defaults | timestamptz | -infinity | any array column compared composite composites json nullable row rows
+defaults | timestamptz | infinity | any array column compared composite composites json nullable row rows
+defaults | tsvector | * | any array column compared composite composites nullable row rows
+defaults | varbit | * | any array column compared composite composites nullable row rows
+exact | point | * | array column composite composites nullable row rows
+exact | sparsevec | * | any array column compared composite composites nullable row rows
+exact | timestamptz | -infinity | any array column compared composite composites json nullable row rows
+exact | timestamptz | infinity | any array column compared composite composites json nullable row rows
+exact | tsvector | * | any array column compared composite composites nullable row rows
+exact | varbit | * | any array column compared composite composites nullable row rows
+library | cents | NaN | any array column compared composite composites json nullable row rows
+library | cidr | 10.0.0.0/8 | any(another type) compared(another type)
+library | cidr | 10.1.2.3/32 | any(another type) compared(another type)
+library | cidr | 2001:db8::/32 | any(another type) compared(another type)
+library | cidr | ::/0 | any(another type) compared(another type)
+library | cidr | ::ffff:10.1.2.3/128 | any(another type) compared(another type)
+library | date | -infinity | any array column compared composite composites nullable row rows
+library | date | infinity | any array column compared composite composites nullable row rows
+library | daterange | [2026-01-01,infinity] | any array column compared composite composites nullable row rows
+library | host | 10.1.2.3/16 | any array column compared composite composites row rows
+library | inet | 0.0.0.0/0 | any array column compared composite composites nullable row rows
+library | inet | 10.1.2.3/16 | any array column compared composite composites nullable row rows
+library | inet | 2001:db8::1/64 | any array column compared composite composites nullable row rows
+library | inet | ::/0 | any array column compared composite composites nullable row rows
+library | interval | -1 mon 2 days | any array column compared composite composites nullable row rows
+library | interval | -infinity | any array column compared composite composites nullable row rows
+library | interval | 1 mon -2 days -00:00:00.000001 | any array column compared composite composites nullable row rows
+library | interval | 1 mon 2 days 03:04:05.5 | any array column compared composite composites row rows
+library | interval | 178000000 years | any array column compared composite composites nullable row rows
+library | interval | 2562048:00:00 | any array column compared composite composites nullable row rows
+library | interval | infinity | any array column compared composite composites nullable row rows
+library | numeric | -Infinity | any array column compared composite composites json nullable row rows
+library | numeric | Infinity | any array column compared composite composites json nullable row rows
+library | numeric | NaN | any array column compared composite composites json nullable row rows
+library | numrange | [NaN,NaN] | any array column compared composite composites nullable row rows
+library | point | * | array column composite composites nullable row rows
+library | sparsevec | * | any array column compared composite composites nullable row rows
+library | time | 24:00:00 | any array column compared composite composites nullable row rows
+library | timestamp | -infinity | any array column compared composite composites nullable row rows
+library | timestamp | infinity | any array column compared composite composites nullable row rows
+library | timestamptz | -infinity | json
+library | timestamptz | infinity | json
+library | tsvector | * | any array column compared composite composites nullable row rows
+library | varbit | * | any array column compared composite composites nullable row rows

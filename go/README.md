@@ -180,7 +180,12 @@ On MySQL, `go-sql` stops at a `?` member, since leaving a key out needs per-call
 
 ## Drivers
 
-`go-sql`'s code is checked on go-sql-driver/mysql (with and without `parseTime`), modernc.org/sqlite, mattn/go-sqlite3, ncruces/go-sqlite3 and microsoft/go-mssqldb; `go-pgx`'s on pgx v5.
+| Database | Driver |
+| --- | --- |
+| Postgres | jackc/pgx v5.7 or later, in every `QueryExecMode` |
+| MySQL | go-sql-driver/mysql v1.9 or later, with and without `parseTime` and `interpolateParams` |
+| SQLite | modernc.org/sqlite v1.38 or later, mattn/go-sqlite3, ncruces/go-sqlite3 |
+| SQL Server | microsoft/go-mssqldb v1.7.2 or later |
 
 - MySQL's `TIMESTAMP` comes back in the session's time zone, and go-sql-driver/mysql reads and writes a time in its `loc`: set both to UTC (`loc=UTC&time_zone=%27%2B00%3A00%27` in the DSN; `loc` is UTC by default) for the `time.Time` to be the instant the column holds.
 - With another `loc`, set `parseTime=true` too, or a `datetime` is read as UTC and written in `loc`. The driver still reads a `datetime` in the hour that daylight saving skips there, or repeats, as another instant, which UTC has none of.
@@ -192,6 +197,28 @@ On MySQL, `go-sql` stops at a `?` member, since leaving a key out needs per-call
 - A `uniqueidentifier` is read in SQL Server's byte order, go-mssqldb's default: leave its `guid conversion` option off.
 - On SQL Server, a statement with parameters runs through `sp_executesql`, which declares each one as the type Reylo inferred. A lookup by a `varchar` key then uses its index. Text past ASCII still goes as `nvarchar`. A wrapper that logs queries sees the call, which names the `.sql` file, and finds the statement in its first argument.
 
+### Query comments
+
+Each statement ends with a comment that names its `.sql` file, in [sqlcommenter](https://google.github.io/sqlcommenter/)'s format, as in TypeScript. On SQLite it opens the statement:
+
+```sql
+select id, name from users where id = $1 /*file='db%2Fget_user.sql'*/
+```
+
+Set `sqlcommenter: false` in `.reylo.yaml` to leave it out.
+
+### Errors
+
+- **A value that can't be sent** is an error that names its parameter, and nothing runs: `insert_user.sql: parameter :profile: json: unsupported value: NaN`.
+- **A null for a parameter that takes none** is one too, such as an unset `pgtype.Numeric` or `netip.Prefix`.
+- **A value that can't be read** names its statement and its column.
+- **The database's own errors** are the driver's, so `errors.As` finds a `*pgconn.PgError`.
+
 ## Status
 
-A preview: the generated API may change before its release. `internal/gen`'s tests compare the code written for each dialect's statements in `internal/gen/testdata` with its golden files; `e2e/run.sh` generates that code on live databases and runs it on each driver above.
+A preview: the generated API may change before its release. `internal/gen`'s tests compare the code written for each dialect's statements in `internal/gen/testdata` with its golden files; `e2e/run.sh` generates that code on live databases and runs it on each driver above, the oldest version included. It also writes and reads back every type of each database in every place a value can be: `e2e/matrix/refused/` lists each value the code refuses, and every other one comes back exactly.
+
+Not there yet:
+
+- ClickHouse
+- `allow_nested_arrays` in `.reylo.yaml`: a Postgres array of two or more dimensions is an error when it's read

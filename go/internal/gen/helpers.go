@@ -515,12 +515,20 @@ func reyloNotNull(parameter string, valid bool, v any) any {
 	return reyloNamed(parameter, v)
 }
 `},
-	"reyloNoNulls": {imports: []string{"fmt"}, needs: []string{"reyloNamed"}, src: `// reyloNoNulls is reyloNamed for a list whose elements can't be null, given the index of its first null, or -1.
-func reyloNoNulls(parameter string, null int, v any) any {
-	if _, ok := v.(reyloUnwritten); !ok && null >= 0 {
-		return reyloUnwritten{fmt.Errorf("%s: element %d: null, which it takes none of", parameter, null+1)}
+	"reyloListOf": {src: `// reyloListOf is the list a pointer holds, or nil for a nil one.
+func reyloListOf[T any](list *[]T) []T {
+	if list == nil {
+		return nil
 	}
-	return reyloNamed(parameter, v)
+	return *list
+}
+`},
+	"reyloNoNulls": {imports: []string{"fmt"}, needs: []string{"reyloUnwritten"}, src: `// reyloNoNulls is a list as it is sent, or an error where it has a null at null, which is -1 for none.
+func reyloNoNulls(null int, v any) any {
+	if _, ok := v.(reyloUnwritten); !ok && null >= 0 {
+		return reyloUnwritten{fmt.Errorf("element %d: null, which it takes none of", null+1)}
+	}
+	return v
 }
 `},
 	"reyloDocument": {imports: []string{"bytes", "encoding/json", "errors", "fmt"}, needs: []string{"reyloUnwritten", "reyloReplaced", "reyloIsNil"}, src: `// reyloMember is a member of a row, or a field of a composite in one, its value as JSON writes it.

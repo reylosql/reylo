@@ -167,7 +167,7 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 	b.WriteString("import (\n")
 	b.WriteString(importLines(f.imports))
 	b.WriteString(")\n\n")
-	fmt.Fprintf(&b, "const %s = %s\n\n", sqlConst, goString(q.desc.SQL))
+	fmt.Fprintf(&b, "const %s = %s\n\n", sqlConst, goString(q.desc.sent()))
 	fmt.Fprintf(&b, "// %s is the statement in %s, with its parameters.", queryName, q.source)
 	if q.desc.Comment != "" {
 		b.WriteString("\n//\n" + comment(q.desc.Comment, ""))
@@ -270,7 +270,7 @@ func sqlBody(m *mapper, q query, card, sqlConst string, args []string, cols []co
 	if len(args) > 0 {
 		argList = ", " + strings.Join(args, ", ")
 		if m.pkg.dialect == "sqlserver" {
-			text = strconv.Quote(execSQL(q.source, len(args)))
+			text = strconv.Quote(execSQL(q.desc.tag, len(args)))
 			argSlice = fmt.Sprintf("reyloDeclared(%s, %s)", sqlConst, strings.Join(args, ", "))
 			argList = ", " + argSlice + "..."
 		}
@@ -480,19 +480,7 @@ func (m *mapper) named(s Slot, goType, field, arg string) string {
 		return name
 	}
 	where := strconv.Quote(fmt.Sprintf("%s: parameter :%s", m.file.source, s.Name))
-	valid := func(typ, v string) string {
-		switch {
-		case strings.HasPrefix(typ, "netip."):
-			return v + ".IsValid()"
-		case strings.HasPrefix(typ, "pgtype.") && !isSlice(typ):
-			return v + ".Valid"
-		}
-		return ""
-	}
-	if each, ok := strings.CutPrefix(goType, "[]"); ok && valid(each, "v") != "" {
-		m.file.imports["slices"] = true
-		return fmt.Sprintf("%s(%s, slices.IndexFunc(%s, func(v %s) bool { return !%s }), %s)", use("reyloNoNulls"), where, field, each, valid(each, "v"), arg)
-	}
+	arg = m.noNulls(goType, field, arg)
 	if v := valid(goType, field); v != "" {
 		return fmt.Sprintf("%s(%s, %s, %s)", use("reyloNotNull"), where, v, arg)
 	}
@@ -500,6 +488,32 @@ func (m *mapper) named(s Slot, goType, field, arg string) string {
 		return fmt.Sprintf("%s(%s, %s)", use("reyloNamed"), where, arg)
 	}
 	return arg
+}
+
+// noNulls is a list's bound value arg, or an error where one of its elements, which can't be null, is one.
+func (m *mapper) noNulls(goType, field, arg string) string {
+	list, pointer := strings.CutPrefix(goType, "*")
+	each, ok := strings.CutPrefix(list, "[]")
+	if !ok || valid(each, "v") == "" {
+		return arg
+	}
+	m.pkg.uses["reyloNoNulls"], m.file.imports["slices"] = true, true
+	if pointer {
+		m.pkg.uses["reyloListOf"] = true
+		field = "reyloListOf(" + field + ")"
+	}
+	return fmt.Sprintf("reyloNoNulls(slices.IndexFunc(%s, func(v %s) bool { return !%s }), %s)", field, each, valid(each, "v"), arg)
+}
+
+// valid is the test that v, a value of goType, is no null, or "" for a type that can't say one.
+func valid(goType, v string) string {
+	switch {
+	case strings.HasPrefix(goType, "netip."):
+		return v + ".IsValid()"
+	case strings.HasPrefix(goType, "pgtype.") && !isSlice(goType):
+		return v + ".Valid"
+	}
+	return ""
 }
 
 // refuses says whether a helper may give a value that can't be sent (reyloUnwritten).
@@ -621,7 +635,7 @@ func (m *mapper) member(s Slot, goType, field string) string {
 	} else {
 		value = m.sqlMember(s.Type, goType, field)
 	}
-	out := fmt.Sprintf("{name: %q, value: %s", s.Name, value)
+	out := fmt.Sprintf("{name: %q, value: %s", s.Name, m.noNulls(goType, given, value))
 	switch {
 	case s.Nullable:
 		out += ", null: true"

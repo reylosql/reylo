@@ -533,12 +533,12 @@ func reyloNamed(parameter string, v any) any {
 	return v
 }
 
-// reyloNoNulls is reyloNamed for a list whose elements can't be null, given the index of its first null, or -1.
-func reyloNoNulls(parameter string, null int, v any) any {
+// reyloNoNulls is a list as it is sent, or an error where it has a null at null, which is -1 for none.
+func reyloNoNulls(null int, v any) any {
 	if _, ok := v.(reyloUnwritten); !ok && null >= 0 {
-		return reyloUnwritten{fmt.Errorf("%s: element %d: null, which it takes none of", parameter, null+1)}
+		return reyloUnwritten{fmt.Errorf("element %d: null, which it takes none of", null+1)}
 	}
-	return reyloNamed(parameter, v)
+	return v
 }
 
 // reyloNotNull is reyloNamed for a parameter that takes no null, which a value that isn't valid is.

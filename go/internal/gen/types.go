@@ -222,7 +222,7 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		if g, ok := m.inDocument(t); ok {
 			return g, nil
 		}
-	} else if m.pkg.target == pgx && postgresText(t) && t.Kind != "integer" && t.Kind != "geometry" && t.Label != "inet" && t.Label != "cidr" && !isVector(t) && !m.pkg.money(t) {
+	} else if m.pkg.target == pgx && postgresText(t) && t.Kind != "integer" && t.Kind != "geometry" && t.network() == "" && !isVector(t) && !m.pkg.money(t) {
 		// pgx has no codec for most of these, or one that fills its own types alone.
 		if at.member {
 			return "string", nil
@@ -272,7 +272,7 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 	case "string":
 		return "string", nil
 	case "bytes":
-		if t.Label == "macaddr" || t.Label == "macaddr8" {
+		if m.pkg.target == pgx && t.hardware() != "" {
 			return m.file.named("net.HardwareAddr"), nil
 		}
 		return "[]byte", nil

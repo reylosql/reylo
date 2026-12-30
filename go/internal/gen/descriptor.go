@@ -1,6 +1,9 @@
 package gen
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"strings"
+)
 
 // Descriptor is one statement's type descriptor, as `reylo analyze --format json` prints it
 // (https://reylo.dev/docs/typedefs). Only what the generator reads is declared.
@@ -14,6 +17,17 @@ type Descriptor struct {
 	Params      []Slot            `json:"params"`
 	Result      *Table            `json:"result"`
 	Diagnostics []json.RawMessage `json:"diagnostics"`
+
+	// tag is the comment naming the statement's file that it is sent with (commentTag), or "" for none.
+	tag string
+}
+
+// sent is the statement as it is sent.
+func (d Descriptor) sent() string {
+	if d.tag == "" {
+		return d.SQL
+	}
+	return commented(d.SQL, d.tag, d.Dialect.Name)
 }
 
 type Dialect struct {
@@ -59,6 +73,7 @@ type Type struct {
 	Subtype      *Type       `json:"-"`    // a range's: the type of its bounds
 	Fields       []Slot      `json:"fields"`
 	Values       []EnumValue `json:"values"`
+	Members      []*Type     `json:"members"` // a union's
 	// A JSON value's: the JSON Schema every value satisfies, of a document a statement builds the
 	// JSON its database writes there. Without one, any JSON.
 	Schema json.RawMessage `json:"schema"`
@@ -70,6 +85,35 @@ type Type struct {
 type Size struct {
 	Exact *int64 `json:"exact"`
 	Max   *int64 `json:"max"`
+}
+
+// network is inet or cidr for a network address of Postgres's, inet for a domain over either, which the
+// format tells by its value alone, or "" for another type.
+func (t *Type) network() string {
+	switch {
+	case t.Label == "inet" || t.Label == "cidr":
+		return t.Label
+	case t.Kind != "union" || len(t.Members) != 2:
+		return ""
+	}
+	for _, m := range t.Members {
+		if m.Kind != "struct" || len(m.Fields) != 2 || m.Fields[0].Name != "address" || m.Fields[1].Name != "prefix" {
+			return ""
+		}
+	}
+	return "inet"
+}
+
+// hardware is macaddr or macaddr8 for one of Postgres's, or a domain over it, or "" for another type. No other
+// bytes there are of an exact length.
+func (t *Type) hardware() string {
+	switch {
+	case t.Label == "macaddr" || t.Label == "macaddr8":
+		return t.Label
+	case t.Kind != "bytes" || !strings.Contains(t.Label, ".") || t.Size == nil || t.Size.Exact == nil:
+		return ""
+	}
+	return map[int64]string{6: "macaddr", 8: "macaddr8"}[*t.Size.Exact]
 }
 
 type EnumValue struct {
