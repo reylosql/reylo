@@ -327,9 +327,9 @@ fn held_to(t: &Value, ty: Ty) -> Ty {
             }
             (digits, true) => format!("reylo_cut({text}, {digits})"),
             (digits, false) if kind(t) == "duration" => format!("reylo_span({text}, {digits}, ~)?"),
-            (digits, false) => format!("reylo_cut_text({text}, {digits}, {}, ~)?", kind(t) == "instant" || t["offset"] == true),
+            (digits, false) => format!("reylo_moment_text({text}, {}, true, {}, {digits}, ~)?", kind(t) != "time", kind(t) == "instant" || t["offset"] == true),
         },
-        ("date", _) if !own => format!("reylo_day_text({text}, ~)?"),
+        ("date", _) if !own => format!("reylo_moment_text({text}, true, false, false, 0, ~)?"),
         _ => return ty,
     };
     Ty { json: Some(format!("std.json.encode({text})")), text: Some(text), ..ty }
@@ -1366,14 +1366,14 @@ mod tests {
         assert_eq!(of(own(), &json!({"kind": "decimal", "label": "numeric"})), "std.json.encode(@.to_str())");
         assert_eq!(of(own(), &at("1/1000")), "std.json.encode(reylo_cut(\"${reylo_datetime_text(std.time.utc(@))}Z\", 3))");
         assert_eq!(of(own(), &at("1/1000000")), "std.json.encode(\"${reylo_datetime_text(std.time.utc(@))}Z\")");
-        assert_eq!(of(text(), &at("1")), "std.json.encode(reylo_cut_text(@.clone(), 0, true, ~)?)");
+        assert_eq!(of(text(), &at("1")), "std.json.encode(reylo_moment_text(@.clone(), true, true, true, 0, ~)?)");
         assert_eq!(of(own(), &json!({"kind": "duration", "label": "interval", "tick": "1"})), "std.json.encode(reylo_span(@.clone(), 0, ~)?)");
-        assert_eq!(of(BloodCodecs { date: Some(BloodDate::Text), ..Default::default() }, &json!({"kind": "date"})), "std.json.encode(reylo_day_text(@.clone(), ~)?)");
+        assert_eq!(of(BloodCodecs { date: Some(BloodDate::Text), ..Default::default() }, &json!({"kind": "date"})), "std.json.encode(reylo_moment_text(@.clone(), true, false, false, 0, ~)?)");
         assert_eq!(of(text(), &json!({"kind": "duration", "label": "interval", "tick": "1/1000"})), "std.json.encode(\"${@.ns / 1000000 * 1000} microseconds\")");
         let list = json!({"kind": "array", "label": "_numeric", "element": {"type": numeric}});
         assert_eq!(of(own(), &list), "std.json.encode(reylo_nested_text(@, \",\", ~, { x => try { Option.Some(reylo_scaled(x.to_str(), 5, 2, ~)?) } })?)");
         let range = json!({"kind": "range", "label": "tstzrange", "subtype": at("1/1000000")});
-        assert_eq!(of(text(), &range), "std.json.encode(reylo_range_sent(@, { x => try { reylo_cut_text(x.clone(), 6, true, ~)? } })?)");
+        assert_eq!(of(text(), &range), "std.json.encode(reylo_range_sent(@, { x => try { reylo_moment_text(x.clone(), true, true, true, 6, ~)? } })?)");
         // A range's bound has its own type's precision, a domain's where it is one.
         let bounds = |kind: &str| json!({"kind": kind, "label": "public.prices", "subtype": numeric});
         assert_eq!(of(own(), &bounds("range")), "std.json.encode(reylo_range_sent(@, { x => try { reylo_scaled(x.to_str(), 5, 2, ~)? } })?)");

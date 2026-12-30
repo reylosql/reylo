@@ -551,26 +551,57 @@ priv fn reylo_cut(s: str, digits: u64) -> str {
     "${s[0..i + 1 + digits]}${s[end..n]}"
 }
 
-/// A time an app writes as text, cut the same way. One run together, as `040506.5`, is refused where it's finer, and so is
-/// a zone where the type has none and Postgres would drop it.
-priv fn reylo_cut_text(s: str, digits: u64, zoned: bool, query: str, column: str) -> str fails { Unreadable } {
+/// A date or a time an app writes as text, in the form Postgres writes one, `2026-12-31 23:59:59.5+02`, its fraction of a
+/// second cut. Of another form Postgres drops what its type hasn't: a date's clock, or a zone.
+priv fn reylo_moment_text(s: str, dated: bool, timed: bool, zoned: bool, digits: u64, query: str, column: str) -> str fails { Unreadable } {
+    if dated && (s == "infinity" || s == "-infinity") { return s.clone() }
     let b: [u8] = s
     let n = b.len()
-    let run: u64 = 0
-    for i in 0..n {
-        if run > 4 && reylo_finer(b, i, digits) {
-            fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold $s: its type has $digits digits of a second" }
+    let i: u64 = 0
+    if dated {
+        while i < n && b[i] >= '0' && b[i] <= '9' { i += 1 }
+        i = if i < 4 { n + 1 } else { reylo_past(b, i, "-00-00") ?? n + 1 }
+    }
+    let point: Option<u64> = .None
+    let end: u64 = 0
+    // A date alone is its midnight.
+    if timed && (!dated || i < n && (b[i] == ' ' || b[i] == 'T') && reylo_past(b, i + 1, "0") is .Some(_)) {
+        i = reylo_past(b, if dated { i + 1 } else { i }, "00:00") ?? n + 1
+        if reylo_past(b, i, ":00") is .Some(second) {
+            i = second
+            if i < n && b[i] == '.' {
+                point = .Some(i)
+                i += 1
+                while i < n && b[i] >= '0' && b[i] <= '9' { i += 1 }
+                end = i
+            }
         }
-        run = if b[i] >= '0' && b[i] <= '9' { run + 1 } else { 0 }
+        if zoned && i < n {
+            if b[i] == 'Z' { i += 1 } else if b[i] == '+' || b[i] == '-' {
+                i = reylo_past(b, i + 1, "00") ?? n + 1
+                for _ in 0..2 { i = reylo_past(b, i, ":00") ?? reylo_past(b, i, "00") ?? i }
+            } else if b[i] == ' ' && !s.ends_with(" BC") { i = n }
+        }
     }
-    if !zoned {
-        let i = s.find(":") ?? n
-        while i < n && (b[i] == ':' || b[i] == '.' || b[i] >= '0' && b[i] <= '9') { i += 1 }
-        let rest = s[i..n].clone().lower()
-        for word in ["am", "pm", "ad", "bc", " "] { rest = rest.replace(word, "") }
-        if rest != "" || s.contains("+") { fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold $s: its type has no zone" } }
+    if dated && s.ends_with(" BC") && i + 3 == n { i = n }
+    if i != n {
+        let example = "${if dated { "2026-12-31" } else { "" }}${if dated && timed { " " } else { "" }}${if timed { "23:59:59" } else { "" }}${if zoned { "+02" } else { "" }}"
+        fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold $s: write it as $example" }
     }
-    reylo_cut(s, digits)
+    let .Some(at) = point else { return s.clone() }
+    if end - at - 1 <= digits { return s.clone() }
+    "${s[0..if digits == 0 { at } else { at + 1 + digits }]}${s[end..n]}"
+}
+
+/// The place past a text's part of the form `shape` at `at`, each 0 of it a digit.
+priv fn reylo_past(b: [u8], at: u64, shape: str) -> Option<u64> {
+    let form: [u8] = shape
+    for k in 0..form.len() {
+        if at + k >= b.len() { return .None }
+        let c = b[at + k]
+        if if form[k] == '0' { c < '0' || c > '9' } else { c != form[k] } { return .None }
+    }
+    .Some(at + form.len())
 }
 
 /// Whether there's a fraction at `point` with a digit past the first `digits` that isn't zero.
@@ -584,14 +615,9 @@ priv fn reylo_finer(b: [u8], point: u64, digits: u64) -> bool {
     false
 }
 
-/// A date an app writes as text, whose time of day Postgres would drop.
-priv fn reylo_day_text(s: str, query: str, column: str) -> str fails { Unreadable } {
-    if s.contains(":") { fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold $s: a date has no time of day" } }
-    s.clone()
-}
-
 /// A length of time an app writes as text. A clock's fraction, as in `04:05:06.5`, is cut. Any other number goes where it
-/// and its unit are a whole count of what the type holds, and is refused where Postgres would round it.
+/// and its unit are a whole count of what the type holds, and is refused where Postgres would round it. Beside a clock
+/// Postgres drops a fraction, and in ISO 8601's form it takes one of a longer unit than a second for a nearby number.
 priv fn reylo_span(s: str, digits: u64, query: str, column: str) -> str fails { Unreadable } {
     let b: [u8] = s
     let n = b.len()
@@ -647,9 +673,10 @@ priv fn reylo_span(s: str, digits: u64, query: str, column: str) -> str fails { 
             "decade" | "decades" | "century" | "centuries" | "millennium" | "millennia" if part == 0 => .Some(0),
             _ => .None,
         }
-        let whole = if size is .Some(one) { count * one % step == 0 && part * one % (scale * step) == 0 } else { false }
+        let alone = part == 0 || !s.contains(":") && (!iso || size == .Some(1000000))
+        let whole = if size is .Some(one) { alone && count * one % step == 0 && part * one % (scale * step) == 0 } else { false }
         if !whole || reylo_finer(b, point, 6) {
-            fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold $s whole: its type has $digits digits of a second" }
+            fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold $s exactly, with $digits digits of a second: write it as 1 day 02:03:04" }
         }
     }
     out
