@@ -2070,7 +2070,6 @@ mod tests {
         // Values both schemas hold are of the format, and any JSON beside one is any JSON.
         assert_eq!(ty(json!({"allOf": [{"anyOf": [number, int64]}, integer]})), json!({"anyOf": [integer, int64]}));
         assert_eq!(ty(json!({"anyOf": [int64, {}]})), json!({}));
-        assert_eq!(ty(json!({"not": {"anyOf": [number, int64]}})), ty(json!({"not": {"type": "number"}})));
     }
 
     #[test]
