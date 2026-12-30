@@ -44,7 +44,7 @@ impl Number {
             return Ok(Number { text: text.into(), negative: false, digits: String::new(), point: 0 });
         }
         let before = whole.len() as i64 - (written.len() - digits.len()) as i64;
-        let point = exponent.parse::<i64>().ok().and_then(|exponent| exponent.checked_add(before)).filter(|point| point.abs() <= 200_000);
+        let point = exponent.parse::<i64>().ok().and_then(|exponent| exponent.checked_add(before)).filter(|point| (-200_000..=200_000).contains(point));
         let point = point.ok_or("holds a number too large or too small to check")?;
         Ok(Number { text: text.into(), negative, digits: digits.trim_end_matches('0').into(), point })
     }
@@ -221,7 +221,7 @@ mod tests {
         for (n, step) in [("0.35", "0.1"), ("15", "10"), ("2", "4"), ("18446744073709551617", "2"), ("1", "0"), ("1e400", "3")] {
             assert!(!of(n).is_multiple(&of(step)), "{n}");
         }
-        assert!(Number::read("1e200001").is_err() && Number::read("1e-99999999999999999999").is_err());
+        assert!(["1e200001", "1e-99999999999999999999", "0.1e-9223372036854775808", "1e9223372036854775807"].iter().all(|n| Number::read(n).is_err()));
     }
 
     #[test]
