@@ -18,5 +18,6 @@ object_limit_one.sql: many () -> { id: int4, latest: json { id: int4, body: text
 row_to_json_agg.sql: many () -> { id: int4, comments: json ({ id: int4, body: text(¬NUL) })[] } key (id)
 to_json_agg.sql: many () -> { id: int4, comments: json ({ id: int4, body: text(¬NUL) })[] } key (id)
 to_jsonb_one.sql: many () -> { id: int4, latest: jsonb { id: int4, body: text(¬NUL) }? } key (id)
+total_over_none.sql: many () -> { id: int4, doc: json { at: timestamptz?, n: int8 }, one: json { at: timestamptz?, id: int4 }? } key (id)
 two_levels.sql: many () -> { id: int4, comments: json ({ id: int4, body: text(¬NUL) })[] } key (id)
 with_correlated.sql: many () -> { id: int4, comments: json } key (id)
