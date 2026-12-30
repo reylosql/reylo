@@ -88,31 +88,28 @@ pub(crate) fn calls_aggregate(e: &Expr) -> bool {
 }
 
 /// Whether the select list may call an aggregate of the SELECT's own that [`aggregates`] leaves out: one beside
-/// a subquery in its item, or inside one and over the SELECT's own columns alone.
+/// a subquery in its item, or inside one and not certain to be its query's own ([`crate::levels::qualified_by`]).
 pub(crate) fn hides_aggregate(s: &Select) -> bool {
-    struct Calls {
-        names: Vec<String>,
-        depth: usize,
-    }
+    /// The names the FROM of each query the visit stands in gives, the innermost last.
+    struct Calls(Vec<Vec<String>>);
     impl Visitor for Calls {
         type Break = ();
-        fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
-            self.depth += 1;
+        fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
+            self.0.push(q.body.as_select().map(|s| crate::levels::names(&s.from)).unwrap_or_default());
             ControlFlow::Continue(())
         }
         fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
-            self.depth -= 1;
+            self.0.pop();
             ControlFlow::Continue(())
         }
         fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
-            let reads = |f: &Function| sqlparser::ast::visit_expressions(f, |e| if matches!(e, Expr::CompoundIdentifier(_)) { ControlFlow::Break(()) } else { ControlFlow::Continue(()) }).is_break();
             match e {
-                Expr::Function(f) if aggregate(f) && (self.depth == 0 || (reads(f) && crate::levels::qualified_by(f, &self.names))) => ControlFlow::Break(()),
+                Expr::Function(f) if aggregate(f) && !self.0.last().is_some_and(|names| crate::levels::qualified_by(f, names)) => ControlFlow::Break(()),
                 _ => ControlFlow::Continue(()),
             }
         }
     }
-    s.projection.iter().any(|item| item.visit(&mut Calls { names: crate::levels::names(&s.from), depth: 0 }).is_break())
+    s.projection.iter().any(|item| item.visit(&mut Calls(Vec::new())).is_break())
 }
 
 fn has_subquery(e: &Expr) -> bool {

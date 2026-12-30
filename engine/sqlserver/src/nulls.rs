@@ -92,7 +92,7 @@ pub(crate) fn item_expr(item: &SelectItem) -> Option<&Expr> {
 pub fn plan(statement: &Statement, levels: &Levels) -> Plan {
     let Some((q, s)) = lone_select(statement) else { return Plan::default() };
     let (g, nonempty) = groups(s);
-    let filtered = filtered_by(s);
+    let filtered = filtered_by(s, false);
     let mut refs: Vec<String> = Vec::new();
     let mut decides = false;
     for item in &s.projection {
@@ -150,7 +150,7 @@ pub(crate) fn never_null(statement: Option<&Statement>, plan: &Plan, probed: Opt
     let (g, nonempty) = groups(s);
     // Each column the WHERE keeps no NULL of, each a CHECK holds, and each the probe described as
     // not NULL.
-    let mut known = filtered_by(s);
+    let mut known = filtered_by(s, false);
     known.extend(plan.checked.iter().cloned());
     if let Some(probed) = probed.filter(|p| p.len() == plan.refs.len()) {
         known.extend(plan.refs.iter().zip(probed).filter(|(_, nullable)| !**nullable).map(|(r, _)| r.clone()));
@@ -219,17 +219,36 @@ pub(crate) fn written(statement: Option<&Statement>, keys: Option<&Keys>, count:
     items.into_iter().map(|item| never_null_by(item, false, levels, &mut row)).collect()
 }
 
-/// The columns a SELECT's WHERE keeps no NULL of in every row it returns: none where grouping sets null
-/// a grouped column in the rows that sum others up, nor where it may return a row though its WHERE kept
-/// none, as a total does, beside which a variable or an outer query's column stands as it is.
-pub(crate) fn filtered_by(s: &Select) -> HashSet<String> {
-    let returns_kept_rows = match groups(s) {
-        (Grouping::Plain, _) => true,
-        (Grouping::Whole, holds_a_row) => holds_a_row,
-        (Grouping::None, _) => s.having.is_none() && !crate::grouping::hides_aggregate(s),
-        (Grouping::Sets, _) => false,
+/// The columns a SELECT's WHERE keeps no NULL of in every row it returns, a subquery's where `nested`: none
+/// where grouping sets null a grouped column in the rows that sum others up. A total returns its row though
+/// the WHERE kept none. None of its own columns may stand beside it, but a variable may, and an outer query's.
+pub(crate) fn filtered_by(s: &Select, nested: bool) -> HashSet<String> {
+    let over_none = match groups_at(s, nested) {
+        (Grouping::Plain, _) => false,
+        (Grouping::Whole, holds_a_row) => !holds_a_row,
+        (Grouping::None, _) => s.having.is_some() || crate::grouping::hides_aggregate(s),
+        (Grouping::Sets, _) => return HashSet::new(),
     };
-    kept(s).into_iter().filter(|_| returns_kept_rows).map(Expr::to_string).collect()
+    let names = crate::levels::names(&s.from);
+    kept(s).into_iter().filter(|column| !over_none || is_own(column, &names, nested)).map(Expr::to_string).collect()
+}
+
+/// Whether a column is certainly of the SELECT whose FROM gives `names`: any but a variable of the statement's,
+/// and of a subquery's, where `nested`, one those names qualify.
+pub(crate) fn is_own(column: &Expr, names: &[String], nested: bool) -> bool {
+    match column {
+        Expr::Identifier(name) => !nested && !crate::reads::variable(name),
+        Expr::CompoundIdentifier(parts) => !nested || (parts.len() == 2 && names.contains(&parts[0].value)),
+        _ => false,
+    }
+}
+
+/// How a SELECT groups its rows ([`groups`]), where a subquery's HAVING, `nested`, may count an outer query's
+/// rows, which says nothing of its own.
+pub(crate) fn groups_at(s: &Select, nested: bool) -> (Grouping, bool) {
+    let (g, holds_a_row) = groups(s);
+    let theirs = nested && s.having.as_ref().is_some_and(|h| crate::json::calls_theirs(h, &crate::levels::names(&s.from)));
+    (g, holds_a_row && !theirs)
 }
 
 /// The columns a SELECT's WHERE keeps no NULL of in the rows it reads.
@@ -429,8 +448,12 @@ fn never_null_in(e: &Expr, reads: &mut Reads) -> bool {
             let known = (reads.column)(e);
             known || (!reads.given.is_empty() && reads.given.contains(&e.to_string()))
         }
-        // `$identity` and `$rowguid` are columns.
-        Expr::Value(v) => !matches!(v.value, Value::Null | Value::Placeholder(_)),
+        // `$1.50` is money, and `$identity` and `$rowguid` are columns.
+        Expr::Value(v) => match &v.value {
+            Value::Null => false,
+            Value::Placeholder(text) => text[1..].starts_with(|c: char| c.is_ascii_digit() || c == '.'),
+            _ => true,
+        },
         Expr::Nested(inner) => never_null_in(inner, reads),
         Expr::UnaryOp { op: UnaryOperator::Minus | UnaryOperator::Plus | UnaryOperator::BitwiseNot, expr } => never_null_in(expr, reads),
         Expr::BinaryOp { left, op, right } if matches!(op, BinaryOperator::Plus | BinaryOperator::Minus | BinaryOperator::Multiply | BinaryOperator::Divide | BinaryOperator::Modulo | BinaryOperator::StringConcat | BinaryOperator::BitwiseAnd | BinaryOperator::BitwiseOr | BinaryOperator::BitwiseXor) => {

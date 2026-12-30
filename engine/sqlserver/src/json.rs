@@ -167,22 +167,22 @@ fn item_expr(item: &SelectItem) -> Option<&Expr> {
 /// A `SELECT`'s scope, from its `FROM` and `GROUP BY`.
 fn level(select: &sqlparser::ast::Select, outer: Vec<Scope>) -> Level {
     let (from, group_by) = (&select.from, &select.group_by);
-    let (grouping, holds_row) = crate::nulls::groups(select);
+    let nested = !outer.is_empty();
+    let (grouping, holds_row) = crate::nulls::groups_at(select, nested);
     let sets = grouping == crate::grouping::Grouping::Sets;
     let names = crate::levels::names(from);
-    let theirs = |column: &Expr| matches!(column, Expr::CompoundIdentifier(parts) if parts.len() == 2 && !names.contains(&parts[0].value));
-    let kept_rows = crate::nulls::kept(select).into_iter().filter(|column| !theirs(column)).map(Expr::to_string).collect();
+    let kept_rows = crate::nulls::kept(select).into_iter().filter(|column| crate::nulls::is_own(column, &names, nested)).map(Expr::to_string).collect();
     let group_by = match group_by {
         GroupByExpr::Expressions(e, m) if e.is_empty() && m.is_empty() => String::new(),
         g => format!(" {g}"),
     };
     let from = from.iter().map(TableWithJoins::to_string).collect::<Vec<_>>().join(", ");
-    Level { scope: Scope { from, names, sets }, group_by, outer, holds_row, probe: None, totals: None, inputs: None, kept: crate::nulls::filtered_by(select), kept_rows }
+    Level { scope: Scope { from, names, sets }, group_by, outer, holds_row, probe: None, totals: None, inputs: None, kept: crate::nulls::filtered_by(select, nested), kept_rows }
 }
 
 /// Whether an expression calls an aggregate that is not certain to be of the query whose FROM gives `names`
 /// ([`crate::levels::qualified_by`]): it may group the rows of a query around that one.
-fn calls_theirs(expr: &Expr, names: &[String]) -> bool {
+pub(crate) fn calls_theirs(expr: &Expr, names: &[String]) -> bool {
     let calls = sqlparser::ast::visit_expressions(expr, |e| match e {
         Expr::Function(f) if crate::grouping::aggregate(f) && !crate::levels::qualified_by(f, names) => std::ops::ControlFlow::Break(()),
         _ => std::ops::ControlFlow::Continue(()),
@@ -771,7 +771,10 @@ mod tests {
             assert_eq!(typed(&format!("select (select c.note as b, count(*) as n from orders o where o.note = c.note{total} for json path) as doc from c")).0, "b? n");
         }
         assert_eq!(typed("select (select o.note as b, (select count(*) from t) as n from orders o where o.note > 1 for json path) as doc from c").0, "b n");
-        assert_eq!(typed("select (select o.note as b, (select max(o.id) from t) as n from orders o where o.note > 1 for json path) as doc from c").0, "b? n?");
+        // A total by an aggregate of its own in a query inside it, or by an outer query's in its HAVING.
+        assert_eq!(typed("select (select c.note as b, (select max(o.id) from t) as n from orders o where o.note = c.note for json path) as doc from c").0, "b? n?");
+        assert_eq!(typed("select (select sum(o.note) as s, c.note as b from orders o where o.note = c.note having count(c.id) > 0 for json path) as doc from c").0, "s? b?");
+        assert_eq!(typed("select (select sum(o.note) as s, c.note as b from orders o where o.note = c.note having count(o.id) > 0 for json path) as doc from c").0, "s b");
         assert_eq!(typed("select (select o.region, count(*) as n from orders o group by o.region for json path) as doc").1, 1);
     }
 
