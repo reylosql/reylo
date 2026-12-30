@@ -1421,6 +1421,8 @@ export function isLevel(element: Kind, a: readonly unknown[]): boolean {
   for (let i = 0; i < a.length; i++) if (!(i in a) || a[i] === null || a[i] === undefined || Array.isArray(a[i])) return true;
   return false;
 }
+/** What a level that holds an empty one is, for a refusal: Postgres reads `{{},{}}` as `{}`, and says nothing. */
+export const EMPTY_LEVEL = "an array that holds an empty one, which Postgres stores as {}";
 /** The kind of a whole array standing as an element, `int[]` of `{int[]}`; undefined for any other kind. */
 export const wholeArrayKind = (kind: Kind): Kind | undefined => (kind.startsWith("{") && kind.endsWith("}") ? kind.slice(1, -1) : undefined);
 
@@ -1629,6 +1631,7 @@ export function postgresLiteral(t: EngineType, v: unknown, fail: (message: strin
     const never = element.kind === "never";
     const write = (a: unknown): string => {
       if (!Array.isArray(a)) return fail(`an array; got ${describe(a)}.`);
+      if (a !== v && !a.length) return fail(`${EMPTY_LEVEL}.`);
       return `{${a.map((e) => (!never && (e === null || e === undefined) ? "NULL" : !never && Array.isArray(e) && !holdsWholeArrays(t) && isLevel(columnKind(element, "postgres"), e) ? write(e) : quoted(postgresLiteral(element, e, fail)))).join(delim)}}`;
     };
     return write(v);

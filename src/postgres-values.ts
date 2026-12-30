@@ -2,7 +2,7 @@
 // that a module imports the ones its statement uses (src/module.ts). A query defined by hand gets
 // the same ones by its columns' and parameters' types (src/resolve.ts).
 import type { Bound, Read, Write } from "./statement.ts";
-import { DecodeError, type Decoder, isArrayText, isLevel, postgresInterval, postgresYear, writeJson, type Kind } from "./values.ts";
+import { DecodeError, EMPTY_LEVEL, type Decoder, isArrayText, isLevel, postgresInterval, postgresYear, writeJson, type Kind } from "./values.ts";
 import { refuse, writeInstant, writeWallClock } from "./writers.ts";
 
 const asItIs: Read = (x: string) => x;
@@ -88,7 +88,7 @@ export const arrayWriter = (write?: Write, delim?: string, element: Kind = "text
     Array.from(a, (e, i) => {
       const at = `${path}[${i}]`;
       if (e === null || e === undefined) return refuse(name, `is an array whose elements may not be null, and the element at ${at} is. Filter it out, or to write rows that hold nulls, pass one array of objects: as JSON, read with jsonb_to_recordset, or with ::rows(…).`);
-      return Array.isArray(e) && isLevel(element, e) ? level(e, at) : write ? write(e, name + at, part) : e;
+      return Array.isArray(e) && isLevel(element, e) ? (e.length ? level(e, at) : refuse(name, `is ${EMPTY_LEVEL}: the one at ${at}.`)) : write ? write(e, name + at, part) : e;
     });
   return arrayLiteral(level(v, ""), delim);
 };
