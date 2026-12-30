@@ -371,7 +371,7 @@ func reyloSQLiteNumber(v json.Number) (any, error) {
 		return f, nil
 	}
 	if err == nil && f != 0 {
-		// SQLite writes a float in JSON with 17 digits, of which the last may be off.
+		// SQLite writes a float in JSON with 17 digits, of which the last may be off, so that digit is no reason to refuse one.
 		kept, at := reyloSQLiteDigits(strconv.FormatFloat(f, 'e', 16, 64))
 		if len(digits) <= 17 && power == at {
 			var numbers [2]int64
@@ -2469,17 +2469,19 @@ func reyloMySQLDecimal(v *string) any {
 	if v == nil {
 		return nil
 	}
-	if !reyloMySQLDecimalForm.MatchString(strings.TrimSpace(*v)) {
+	// Without the spaces around it, of which MySQL knows only some.
+	text := strings.TrimSpace(*v)
+	if !reyloMySQLDecimalForm.MatchString(text) {
 		return reyloUnwritten{fmt.Errorf("%q is no number", *v)}
 	}
-	return *v
+	return text
 }
 `},
 	"reyloMySQLWithin": {needs: []string{"reyloMySQLDecimal", "reyloValueWithin"}, src: `// reyloMySQLWithin is a decimal's text as it is sent, or an error where the type written for it would round it.
 func reyloMySQLWithin(whole, scale int, v *string) any {
 	sent := reyloMySQLDecimal(v)
-	if _, ok := sent.(string); ok {
-		return reyloValueWithin(whole, scale, v)
+	if text, ok := sent.(string); ok {
+		return reyloValueWithin(whole, scale, &text)
 	}
 	return sent
 }

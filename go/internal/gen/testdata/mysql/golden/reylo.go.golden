@@ -1327,10 +1327,12 @@ func reyloMySQLDecimal(v *string) any {
 	if v == nil {
 		return nil
 	}
-	if !reyloMySQLDecimalForm.MatchString(strings.TrimSpace(*v)) {
+	// Without the spaces around it, of which MySQL knows only some.
+	text := strings.TrimSpace(*v)
+	if !reyloMySQLDecimalForm.MatchString(text) {
 		return reyloUnwritten{fmt.Errorf("%q is no number", *v)}
 	}
-	return *v
+	return text
 }
 
 // reyloMySQLTimeArg writes a duration as MySQL's TIME, [-]H:MM:SS.ffffff, cut to digits of a second, 6 where its
@@ -1357,8 +1359,8 @@ func reyloMySQLTimeArg[T time.Duration | *time.Duration](digits int, v T) any {
 // reyloMySQLWithin is a decimal's text as it is sent, or an error where the type written for it would round it.
 func reyloMySQLWithin(whole, scale int, v *string) any {
 	sent := reyloMySQLDecimal(v)
-	if _, ok := sent.(string); ok {
-		return reyloValueWithin(whole, scale, v)
+	if text, ok := sent.(string); ok {
+		return reyloValueWithin(whole, scale, &text)
 	}
 	return sent
 }

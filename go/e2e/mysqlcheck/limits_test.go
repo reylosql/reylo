@@ -60,7 +60,7 @@ func TestLimits(t *testing.T) {
 				}
 			}
 			last := time.Date(2026, 12, 31, 23, 59, 59, 999999999, zone)
-			q := mysqldb.CastLimitsQuery{Total: "9999.990", At: last, Bare: last, Span: 838*time.Hour + 59*time.Minute + 58*time.Second + 999999*time.Microsecond}
+			q := mysqldb.CastLimitsQuery{Total: "\u00a09999.990 ", At: last, Bare: last, Span: 838*time.Hour + 59*time.Minute + 58*time.Second + 999999*time.Microsecond}
 			r, err := q.Run(t.Context(), tx)
 			if err != nil {
 				t.Fatal(err)

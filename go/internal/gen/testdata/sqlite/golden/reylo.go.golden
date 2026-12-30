@@ -1279,7 +1279,7 @@ func reyloSQLiteNumber(v json.Number) (any, error) {
 		return f, nil
 	}
 	if err == nil && f != 0 {
-		// SQLite writes a float in JSON with 17 digits, of which the last may be off.
+		// SQLite writes a float in JSON with 17 digits, of which the last may be off, so that digit is no reason to refuse one.
 		kept, at := reyloSQLiteDigits(strconv.FormatFloat(f, 'e', 16, 64))
 		if len(digits) <= 17 && power == at {
 			var numbers [2]int64
