@@ -14,7 +14,7 @@ func checked(t *testing.T, schema, value string) (string, error) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	return reyloSchemaOf(schema, patterns, formats)().checked(value, false)
+	return reyloSchemaOf(schema, patterns, nil, formats)().checked(value)
 }
 
 // TestDefaults fills in what a document leaves out, as TypeScript's run time does, and keeps the rest as written.
@@ -37,9 +37,9 @@ func TestDefaults(t *testing.T) {
 		}
 	}
 	// One schema serves many calls, and none leaves its values in it.
-	s := reyloSchemaOf(`{"properties": {"a": {"default": {"n": []}, "properties": {"b": {"default": 1}}}}}`, nil, nil)()
+	s := reyloSchemaOf(`{"properties": {"a": {"default": {"n": []}, "properties": {"b": {"default": 1}}}}}`, nil, nil, nil)()
 	for range 2 {
-		if got, err := s.checked(`{}`, false); err != nil || got != `{"a":{"n":[],"b":1}}` {
+		if got, err := s.checked(`{}`); err != nil || got != `{"a":{"n":[],"b":1}}` {
 			t.Errorf("%s %v", got, err)
 		}
 	}
@@ -47,21 +47,23 @@ func TestDefaults(t *testing.T) {
 
 // TestUnread fails a call, and never the program, where its Go can't read a pattern that the generator's could.
 func TestUnread(t *testing.T) {
-	s := reyloSchemaOf(`{"pattern": "^\\p{Later}"}`, map[string]string{`^\p{Later}`: `^\p{Later}`}, nil)()
-	if _, err := s.checked(`"a"`, false); err == nil || !strings.HasPrefix(err.Error(), `can't be held to the pattern ^\p{Later}: `) {
+	s := reyloSchemaOf(`{"pattern": "^\\p{Later}"}`, map[string]string{`^\p{Later}`: `^\p{Later}`}, nil, nil)()
+	if _, err := s.checked(`"a"`); err == nil || !strings.HasPrefix(err.Error(), `can't be held to the pattern ^\p{Later}: `) {
 		t.Error(err)
 	}
 }
 
-// TestNil gives a nil list or map of a Go type, which encoding/json writes as null, as an empty one, where the schema
-// takes no null. Raw JSON's own null is one.
+// TestNil gives a nil slice or map of a Go type, which encoding/json writes as null, as an empty one, and no other
+// null in the place of one.
 func TestNil(t *testing.T) {
-	const schema = `{"properties": {"tags": {"type": "array"}, "meta": {"type": "object", "properties": {"a": {"default": 1}}}, "or": {"type": ["array", "null"]}}}`
-	s := reyloSchemaOf(schema, nil, nil)()
-	if got, err := s.checked(`{"tags":null,"meta":null,"or":null}`, true); err != nil || got != `{"tags":[],"meta":{"a":1},"or":null}` {
-		t.Errorf("%s %v", got, err)
+	const schema = `{"properties": {"tags": {"type": "array"}, "a/b": {"type": "object", "properties": {"c": {"default": 1}}}, "more": {"items": {"type": "array"}}, "raw": {"type": "array"}}}`
+	s := reyloSchemaOf(schema, nil, map[string]string{"/properties/tags": "[]", "/properties/a~1b": "{}", "/properties/more/items": "[]"}, nil)()
+	for range 2 {
+		if got, err := s.checked(`{"tags":null,"a/b":null,"more":[null]}`); err != nil || got != `{"tags":[],"a/b":{"c":1},"more":[[]]}` {
+			t.Errorf("%s %v", got, err)
+		}
 	}
-	if _, err := s.checked(`{"tags":null}`, false); err == nil || err.Error() != "/tags must be array, and is null" {
+	if _, err := s.checked(`{"raw":null}`); err == nil || err.Error() != "/raw must be array, and is null" {
 		t.Error(err)
 	}
 }
@@ -113,6 +115,7 @@ func TestErrors(t *testing.T) {
 		{`{"enum": [1e2, 0.5, -1e-9, 1e30]}`, `1`, "must be 100 or 0.5 or -0.1e-8 or 0.1e31"},
 		{`{"maxLength": 1e30, "minLength": 1.0}`, `""`, "must be at least 1 characters long"},
 		{`{}`, `{"a": 1} {"b": 2}`, "isn't JSON"},
+		{`{"properties": {"size": {"minimum": 0}}}`, `{"size": -1, "size": 1}`, `has the key "size" twice`},
 		{`{}`, ` `, "is empty, where JSON was expected"},
 		{`{}`, "\"\xff\"", "is text that isn't valid UTF-8"},
 		{`{}`, strings.Repeat("[", 20000) + strings.Repeat("]", 20000), "isn't JSON"},

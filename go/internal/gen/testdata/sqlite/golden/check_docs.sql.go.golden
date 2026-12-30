@@ -23,10 +23,10 @@ type CheckDocsRow struct {
 }
 
 // checkDocsDocsDocSchema is what the cast of the parameter :docs's member doc takes, which the database doesn't check.
-var checkDocsDocsDocSchema = reyloSchemaOf(`{"type":"object","properties":{"size":{"type":"integer","minimum":1,"maximum":100,"default":20},"tag":{"type":"string","pattern":"^[a-z]+$"}},"required":["tag"],"additionalProperties":false}`, map[string]string{"^[a-z]+$": "^[a-z]+$"}, nil)
+var checkDocsDocsDocSchema = reyloSchemaOf(`{"type":"object","properties":{"size":{"type":"integer","minimum":1,"maximum":100,"default":20},"tag":{"type":"string","pattern":"^[a-z]+$"}},"required":["tag"],"additionalProperties":false}`, map[string]string{"^[a-z]+$": "^[a-z]+$"}, nil, nil)
 
 // checkDocsDocsNoteSchema is what the cast of the parameter :docs's member note takes, which the database doesn't check.
-var checkDocsDocsNoteSchema = reyloSchemaOf(`{"type":"string","maxLength":3}`, nil, nil)
+var checkDocsDocsNoteSchema = reyloSchemaOf(`{"type":"string","maxLength":3}`, nil, nil, nil)
 
 // CheckDocsDoc2 is each element of the parameter :docs's key doc.
 type CheckDocsDoc2 struct {
@@ -44,8 +44,8 @@ type CheckDocsDoc struct {
 func (r CheckDocsDoc) reyloMembers() []reyloMember {
 	return []reyloMember{
 		{name: "id", value: r.ID},
-		{name: "doc", value: reyloHeldMember(checkDocsDocsDocSchema, true, r.Doc)},
-		{name: "note", value: reyloHeldMember(checkDocsDocsNoteSchema, true, r.Note), null: true},
+		{name: "doc", value: reyloHeldMember(checkDocsDocsDocSchema, r.Doc)},
+		{name: "note", value: reyloHeldMember(checkDocsDocsNoteSchema, r.Note), null: true},
 	}
 }
 

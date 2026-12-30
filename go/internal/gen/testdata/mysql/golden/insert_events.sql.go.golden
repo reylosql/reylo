@@ -14,7 +14,7 @@ type InsertEventsQuery struct {
 }
 
 // insertEventsEventsPayloadSchema is what the cast of the parameter :events's member payload takes, which the database doesn't check.
-var insertEventsEventsPayloadSchema = reyloSchemaOf(`{"type":"object","properties":{"kind":{"enum":["click","key"]},"x":{"type":"integer"},"v":{"enum":[1,2]},"note":{"type":["string","null"]},"memo":{"type":["string","null"]},"labels":{"type":"object","properties":{"env":{"type":"string"}},"required":["env"],"additionalProperties":{"type":"string"}}},"required":["kind"]}`, nil, nil)
+var insertEventsEventsPayloadSchema = reyloSchemaOf(`{"type":"object","properties":{"kind":{"enum":["click","key"]},"x":{"type":"integer"},"v":{"enum":[1,2]},"note":{"type":["string","null"]},"memo":{"type":["string","null"]},"labels":{"type":"object","properties":{"env":{"type":"string"}},"required":["env"],"additionalProperties":{"type":"string"}}},"required":["kind"]}`, nil, nil, nil)
 
 // InsertEventsKind is one of the values its column allows.
 // It is the same type as EventPayloadKind.
@@ -38,7 +38,7 @@ type InsertEventsEvent struct {
 
 func (r InsertEventsEvent) reyloMembers() []reyloMember {
 	return []reyloMember{
-		{name: "payload", value: reyloHeldMember(insertEventsEventsPayloadSchema, true, r.Payload)},
+		{name: "payload", value: reyloHeldMember(insertEventsEventsPayloadSchema, r.Payload)},
 	}
 }
 

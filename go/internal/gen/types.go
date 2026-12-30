@@ -200,6 +200,9 @@ func isSlice(goType string) bool {
 	return strings.HasPrefix(goType, "[]") || strings.HasPrefix(goType, "pgtype.Multirange[") || goType == hstore
 }
 
+// isMap says whether a Go type is a map, as a JSON object of no known keys is.
+func isMap(goType string) bool { return strings.HasPrefix(goType, "map[") }
+
 func (m *mapper) goType(t *Type, at place) (string, error) {
 	if t == nil {
 		return "", fmt.Errorf("%s has no type", at.where)

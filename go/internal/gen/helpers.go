@@ -495,8 +495,7 @@ func reyloJSONOrNull(v any) any {
 }
 `},
 	"reyloHeld": {imports: []string{"encoding/json"}, needs: []string{"checks/schema", "reyloUnwritten"}, src: `// reyloHeld is a JSON parameter's text once its cast's schema takes it, or why it doesn't. A null stays one.
-// typed says whether it was written from one of Go's types.
-func reyloHeld(schema func() *reyloSchema, typed bool, arg any) any {
+func reyloHeld(schema func() *reyloSchema, arg any) any {
 	text, ok := arg.(string)
 	if raw, is := arg.(json.RawMessage); is {
 		text, ok = string(raw), true
@@ -504,7 +503,7 @@ func reyloHeld(schema func() *reyloSchema, typed bool, arg any) any {
 	if !ok {
 		return arg
 	}
-	text, err := schema().checked(text, typed)
+	text, err := schema().checked(text)
 	if err != nil {
 		return reyloUnwritten{err}
 	}
@@ -522,7 +521,7 @@ func reyloGiven(schema func() *reyloSchema, arg any) any {
 }
 `},
 	"reyloHeldMember": {imports: []string{"encoding/json"}, needs: []string{"checks/schema", "reyloUnwritten", "reyloJSONArg", "reyloIsNil"}, src: `// reyloHeldMember is a row's JSON member once its cast's schema takes it, or why it doesn't.
-func reyloHeldMember(schema func() *reyloSchema, typed bool, v any) any {
+func reyloHeldMember(schema func() *reyloSchema, v any) any {
 	if _, unwritten := v.(reyloUnwritten); unwritten || reyloIsNil(v) {
 		return v
 	}
@@ -531,7 +530,7 @@ func reyloHeldMember(schema func() *reyloSchema, typed bool, v any) any {
 	if !ok {
 		return arg
 	}
-	text, err := schema().checked(text, typed)
+	text, err := schema().checked(text)
 	if err != nil {
 		return reyloUnwritten{err}
 	}
@@ -719,26 +718,24 @@ func reyloObjectOrNull[T any](of func(T) any) func(*T) any {
 	}
 }
 `},
-	"reyloObjectsIn": {imports: []string{"errors", pgtypePath}, needs: []string{"reyloDocument"}, src: `// reyloObjectsIn is an array of composites, of any dimensions, as a row's JSON has it, or nil for a null. JSON
+	"reyloObjectsIn": {imports: []string{"errors", pgtypePath}, needs: []string{"reyloDocument", "reyloShaped"}, src: `// reyloObjectsIn is an array of composites, of any dimensions, as a row's JSON has it, or nil for a null. JSON
 // has no word for a lower bound but 1.
 func reyloObjectsIn[T any](of func(T) any) func(pgtype.Array[T]) any {
 	return func(a pgtype.Array[T]) any {
 		if !a.Valid {
 			return nil
 		}
-		held, objects := int32(1), make(reyloObjects, len(a.Elements))
+		if err := reyloShaped(a.Dims, len(a.Elements)); err != nil {
+			return reyloUnwritten{err}
+		}
+		objects := make(reyloObjects, len(a.Elements))
 		for i, v := range a.Elements {
 			objects[i] = of(v)
 		}
 		for _, d := range a.Dims {
-			if held *= d.Length; d.Length < 0 {
-				return reyloUnwritten{errors.New("an array with a dimension below 0")}
-			} else if d.LowerBound != 1 {
+			if d.LowerBound != 1 {
 				return reyloUnwritten{errors.New("an array of composites whose index starts elsewhere than at 1, which a row can't say")}
 			}
-		}
-		if len(a.Dims) > 0 && int(held) != len(objects) {
-			return reyloUnwritten{errors.New("the array's dimensions hold another number of elements than it has")}
 		}
 		for i := len(a.Dims) - 1; i > 0; i-- {
 			var outer reyloObjects
@@ -1556,11 +1553,35 @@ func reyloReadArray[T any](read func(int16, []byte, *T) error) func(int16, []byt
 	}
 }
 `},
-	"reyloWriteArray": {imports: []string{"fmt", pgtypePath}, needs: []string{"reyloTextOf"}, src: `// reyloWriteArray writes an array of any dimensions, each element through write. One with no Dims has one.
+	"reyloShaped": {imports: []string{"errors", "fmt", pgtypePath}, src: `// reyloShaped is why dims aren't the dimensions of an array of n elements. Postgres keeps no dimension of an array
+// with no elements, so there one of several, as {{},{}} would be, is no value it holds.
+func reyloShaped(dims []pgtype.ArrayDimension, n int) error {
+	if n == 0 && len(dims) > 1 {
+		return errors.New("the array has several dimensions and no elements, which Postgres stores as {}")
+	}
+	held := int64(1)
+	for _, d := range dims {
+		if d.Length < 0 {
+			return fmt.Errorf("the array has a dimension of %d", d.Length)
+		}
+		if held *= int64(d.Length); held > int64(n) {
+			break
+		}
+	}
+	if len(dims) > 0 && held != int64(n) {
+		return fmt.Errorf("the array's dimensions hold another number of elements than its %d", n)
+	}
+	return nil
+}
+`},
+	"reyloWriteArray": {imports: []string{"fmt", pgtypePath}, needs: []string{"reyloTextOf", "reyloShaped"}, src: `// reyloWriteArray writes an array of any dimensions, each element through write. One with no Dims has one.
 func reyloWriteArray[T any](write func(T) (*string, error)) func(pgtype.Array[T]) (*string, error) {
 	return func(v pgtype.Array[T]) (*string, error) {
 		if !v.Valid {
 			return nil, nil
+		}
+		if err := reyloShaped(v.Dims, len(v.Elements)); err != nil {
+			return nil, err
 		}
 		texts := pgtype.Array[*string]{Elements: make([]*string, len(v.Elements)), Dims: v.Dims, Valid: true}
 		for i, element := range v.Elements {
@@ -1571,20 +1592,11 @@ func reyloWriteArray[T any](write func(T) (*string, error)) func(pgtype.Array[T]
 			texts.Elements[i] = s
 		}
 		switch {
-		case len(v.Dims) == 0 && len(v.Elements) > 0:
-			texts.Dims = []pgtype.ArrayDimension{{Length: int32(len(v.Elements)), LowerBound: 1}}
-		case v.Dims == nil:
-			// Which pgx would take for a null.
+		case len(v.Elements) == 0:
+			// pgx takes no Dims at all for a null, and panics on one of 0.
 			texts.Dims = []pgtype.ArrayDimension{}
-		}
-		held := int32(1)
-		for _, d := range texts.Dims {
-			if held *= d.Length; d.Length < 0 {
-				return nil, fmt.Errorf("the array has a dimension of %d", d.Length)
-			}
-		}
-		if len(texts.Dims) > 0 && int(held) != len(v.Elements) {
-			return nil, fmt.Errorf("the array's dimensions hold %d elements, and it has %d", held, len(v.Elements))
+		case len(v.Dims) == 0:
+			texts.Dims = []pgtype.ArrayDimension{{Length: int32(len(v.Elements)), LowerBound: 1}}
 		}
 		return reyloTextOf[pgtype.Array[*string]]("_text")(texts)
 	}
@@ -2010,6 +2022,14 @@ func reyloOrEmpty[S ~[]E, E any](s S) S {
 		return S{}
 	}
 	return s
+}
+`},
+	"reyloOrEmptyMap": {src: `// reyloOrEmptyMap is m, or an empty map for nil, which a parameter that takes no null binds as empty.
+func reyloOrEmptyMap[M ~map[K]V, K comparable, V any](m M) M {
+	if m == nil {
+		return M{}
+	}
+	return m
 }
 `},
 	"reyloParseSet": {imports: []string{"strings"}, needs: []string{"reyloText"}, src: `// reyloParseSet reads MySQL's SET, its members joined by commas.

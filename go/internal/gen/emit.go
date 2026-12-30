@@ -531,11 +531,14 @@ func negated(test string) string {
 	return "!" + test
 }
 
-// orEmpty is a list for a parameter that takes no null: an empty one for nil.
+// orEmpty is a list or a map for a parameter that takes no null: an empty one for nil.
 func (m *mapper) orEmpty(goType, field string) string {
 	name := "reyloOrEmpty"
-	if goType == hstore {
+	switch {
+	case goType == hstore:
 		name = "reyloOrEmptyHstore"
+	case isMap(goType):
+		name = "reyloOrEmptyMap"
 	}
 	m.pkg.uses[name] = true
 	return name + "(" + field + ")"
@@ -572,7 +575,7 @@ func (m *mapper) written(s Slot, goType, field string) string {
 	if t == nil {
 		return field
 	}
-	if isSlice(goType) && !nullable && !(t.Kind == "json" && admitsNull(t.Schema)) {
+	if (isSlice(goType) || isMap(goType)) && !nullable && !(t.Kind == "json" && admitsNull(t.Schema)) {
 		field = m.orEmpty(goType, field)
 	}
 	if m.wired(t) {
@@ -581,13 +584,13 @@ func (m *mapper) written(s Slot, goType, field string) string {
 	}
 	switch {
 	case t.Kind == "json" && strings.TrimPrefix(goType, "*") != "json.RawMessage" && nullable:
-		return m.held(s, goType, use("reyloJSONOrNull", field))
+		return m.held(s, use("reyloJSONOrNull", field))
 	case t.Kind == "json" && strings.TrimPrefix(goType, "*") != "json.RawMessage":
-		return m.held(s, goType, use("reyloJSONArg", field))
+		return m.held(s, use("reyloJSONArg", field))
 	case t.Kind == "json" && nullable:
-		return m.held(s, goType, use("reyloRawOrNull", field))
+		return m.held(s, use("reyloRawOrNull", field))
 	case t.Kind == "json":
-		return m.held(s, goType, use("reyloRawArg", field))
+		return m.held(s, use("reyloRawArg", field))
 	case structured(t):
 		// A row parameter's rows, which the statement reads from JSON.
 		if t.Kind == "struct" {
@@ -651,7 +654,7 @@ func (m *mapper) written(s Slot, goType, field string) string {
 }
 
 // held is a JSON parameter's text arg, held to the schemas its casts write.
-func (m *mapper) held(s Slot, goType, arg string) string {
+func (m *mapper) held(s Slot, arg string) string {
 	for i, schema := range m.casts[""] {
 		if i == 0 && s.Optional && !s.Nullable {
 			// One left out has the default its schema gives it.
@@ -659,20 +662,17 @@ func (m *mapper) held(s Slot, goType, arg string) string {
 			arg = fmt.Sprintf("reyloGiven(%s, %s)", schema, arg)
 		}
 		m.pkg.uses["reyloHeld"] = true
-		arg = fmt.Sprintf("reyloHeld(%s, %t, %s)", schema, !isRaw(goType), arg)
+		arg = fmt.Sprintf("reyloHeld(%s, %s)", schema, arg)
 	}
 	return arg
 }
-
-// isRaw says whether a Go type is JSON's own text, or a pointer to it.
-func isRaw(goType string) bool { return strings.TrimPrefix(goType, "*") == "json.RawMessage" }
 
 // member is a member of a row parameter, or of a composite in one: its name in the JSON the statement reads the row
 // from, its value as that JSON writes it, and what a null there means. A list in a composite may hold a null.
 func (m *mapper) member(s Slot, goType, field string, composite bool) string {
 	given := field
 	switch {
-	case !s.Nullable && isSlice(goType):
+	case !s.Nullable && (isSlice(goType) || isMap(goType)):
 		field = m.orEmpty(goType, field)
 	case strings.HasPrefix(goType, "*") && isSlice(goType[1:]):
 		fill := "reyloFill"
@@ -702,7 +702,7 @@ func (m *mapper) member(s Slot, goType, field string, composite bool) string {
 		value = m.noNulls(s.Type, goType, given, value)
 		for _, schema := range m.casts[s.Name] {
 			m.pkg.uses["reyloHeldMember"] = true
-			value = fmt.Sprintf("reyloHeldMember(%s, %t, %s)", schema, !isRaw(goType), value)
+			value = fmt.Sprintf("reyloHeldMember(%s, %s)", schema, value)
 		}
 	}
 	out := fmt.Sprintf("{name: %q, value: %s", s.Name, value)

@@ -90,15 +90,18 @@ func declared(f *ast.File) (names []string) {
 func (m *mapper) castSchemas(s Slot) (map[string][]string, error) {
 	named := map[string][]string{}
 	for _, c := range s.JSONCasts {
-		if holdsNoMore(c.Schema, typeOf(s, c.Member)) && !given(s, c) {
-			continue
-		}
 		where := "parameter :" + s.Name
 		if c.Member != "" {
 			where += "'s member " + c.Member
 		}
 		if err := wellFormed(c.Schema); err != nil {
 			return nil, fmt.Errorf("%s: %w", where, err)
+		}
+		typ := typeOf(s, c.Member)
+		empty := map[string]string{}
+		nils(c.Schema, typ, "", empty)
+		if len(empty) == 0 && holdsNoMore(c.Schema, typ) && !given(s, c) {
+			continue
 		}
 		patterns, err := pattern.In(c.Schema)
 		if err != nil {
@@ -123,14 +126,15 @@ func (m *mapper) castSchemas(s Slot) (map[string][]string, error) {
 		if err != nil {
 			return nil, err
 		}
-		read := "nil"
-		if len(patterns) > 0 {
-			var each []string
-			for p, as := range patterns {
-				each = append(each, fmt.Sprintf("%q: %q", p, as))
+		texts := func(of map[string]string) string {
+			if len(of) == 0 {
+				return "nil"
 			}
-			slices.Sort(each)
-			read = "map[string]string{" + strings.Join(each, ", ") + "}"
+			var each []string
+			for _, key := range slices.Sorted(maps.Keys(of)) {
+				each = append(each, fmt.Sprintf("%q: %q", key, of[key]))
+			}
+			return "map[string]string{" + strings.Join(each, ", ") + "}"
 		}
 		formats := "nil"
 		if len(used) > 0 {
@@ -140,7 +144,7 @@ func (m *mapper) castSchemas(s Slot) (map[string][]string, error) {
 		if strings.Contains(text[1:len(text)-1], "`") {
 			text = strconv.Quote(string(c.Schema))
 		}
-		m.file.decls = append(m.file.decls, fmt.Sprintf("// %s is what the cast of the %s takes, which the database doesn't check.\nvar %[1]s = reyloSchemaOf(%[3]s, %[4]s, %[5]s)\n", name, where, text, read, formats))
+		m.file.decls = append(m.file.decls, fmt.Sprintf("// %s is what the cast of the %s takes, which the database doesn't check.\nvar %[1]s = reyloSchemaOf(%[3]s, %[4]s, %[5]s, %[6]s)\n", name, where, text, texts(patterns), texts(empty), formats))
 		m.pkg.uses["checks/schema"] = true
 		named[c.Member] = append(named[c.Member], name)
 	}
@@ -168,6 +172,40 @@ func typeOf(s Slot, member string) json.RawMessage {
 	return nil
 }
 
+// nils adds each place inside a cast's schema whose Go type, made from the schema typ as schemaType makes it, is a
+// slice or a map that is never null: the JSON pointer to its schema, and the text of an empty one. encoding/json
+// writes a nil one as null, as raw JSON may write its own, which stays one.
+func nils(schema, typ json.RawMessage, at string, empty map[string]string) {
+	members, null := schemaMembers(typ)
+	var said schemaNode
+	if len(members) != 1 || json.Unmarshal(schema, &said) != nil {
+		return
+	}
+	held := members[0].keywords
+	list := func(text string) {
+		if at != "" && !null {
+			empty[at] = text
+		}
+	}
+	under := func(name string) { nils(said[name], held[name], at+"/"+name, empty) }
+	keys := orderedKeys(held["properties"])
+	switch kind := members[0].kind; {
+	case kind == "array" && held["prefixItems"] == nil:
+		list("[]")
+		under("items")
+	case kind == "object" && len(keys) == 0:
+		list("{}")
+		under("additionalProperties")
+	case kind == "object" && (string(held["additionalProperties"]) == "false" || fieldPerKey(keys)):
+		var inSaid, inHeld map[string]json.RawMessage
+		_, _ = json.Unmarshal(said["properties"], &inSaid), json.Unmarshal(held["properties"], &inHeld)
+		for _, key := range keys {
+			nils(inSaid[key], inHeld[key], at+"/properties/"+strings.NewReplacer("~", "~0", "/", "~1").Replace(key), empty)
+		}
+		under("additionalProperties")
+	}
+}
+
 // holdsNoMore says whether a cast's schema says nothing that its Go type, made from the schema typ, doesn't hold
 // every value to already: the kinds of its values, its keys, and notes.
 func holdsNoMore(schema, typ json.RawMessage) bool {
@@ -175,68 +213,54 @@ func holdsNoMore(schema, typ json.RawMessage) bool {
 	if json.Unmarshal(schema, &said) != nil || json.Unmarshal(typ, &held) != nil {
 		return false
 	}
-	return plain(said, held, true)
+	return plain(said, held)
 }
 
-// plain is holdsNoMore of a schema's tree. A nil list or map inside a value is written as a null, which the check
-// makes an empty one, and a parameter's own list never is.
-func plain(schema, typ any, whole bool) bool {
+// plain is holdsNoMore of a schema's tree.
+func plain(schema, typ any) bool {
 	s, ok := schema.(map[string]any)
 	if !ok {
 		return schema != false
 	}
 	t, _ := typ.(map[string]any)
-	if s["type"] != nil {
-		if kind, _ := s["type"].(string); kind == "" || t["type"] != kind {
-			// Raw JSON, or one of Go's types for several kinds.
-			return false
-		}
+	if s["type"] == nil {
+		// Any value at all, where nothing else is said.
+		return s["items"] == nil && s["properties"] == nil && s["required"] == nil && s["additionalProperties"] == nil && notes(s)
+	}
+	if kind, _ := s["type"].(string); kind == "" || kind == "null" || t["type"] != kind {
+		// Raw JSON, or one of Go's types for several kinds.
+		return false
 	}
 	properties, _ := s["properties"].(map[string]any)
 	fields, _ := t["properties"].(map[string]any)
-	for key, sub := range s {
+	if len(fields) > 0 && t["additionalProperties"] != false && !fieldPerKey(slices.Collect(maps.Keys(fields))) {
+		// Raw JSON.
+		return false
+	}
+	for name, sub := range properties {
+		if !plain(sub, fields[name]) {
+			return false
+		}
+	}
+	if names, _ := s["required"].([]any); slices.ContainsFunc(names, func(name any) bool { _, ok := fields[fmt.Sprint(name)]; return !ok }) {
+		return false
+	}
+	if others, ok := s["additionalProperties"]; ok && others != true && (others != false || len(fields) == 0) {
+		return false
+	}
+	return (s["items"] == nil || plain(s["items"], t["items"])) && notes(s)
+}
+
+// notes says whether what else a schema says, beside the keywords of its kind that plain reads, holds a value to nothing.
+func notes(s map[string]any) bool {
+	for key := range s {
 		switch key {
-		case "$schema", "$comment", "title", "description", "examples", "deprecated", "readOnly", "writeOnly", "type":
-		case "items":
-			if !plain(sub, t["items"], false) {
-				return false
-			}
-		case "additionalProperties":
-			if _, all := sub.(bool); !all {
-				return false
-			}
-		case "required":
-			names, _ := sub.([]any)
-			if slices.ContainsFunc(names, func(name any) bool { _, ok := fields[fmt.Sprint(name)]; return !ok }) {
-				return false
-			}
-		case "properties":
-			for name, sub := range properties {
-				if !plain(sub, fields[name], false) {
-					return false
-				}
-			}
-			if t["additionalProperties"] != false && !fieldPerKey(slices.Collect(maps.Keys(fields))) {
-				// Raw JSON.
-				return false
-			}
+		case "$schema", "$comment", "title", "description", "examples", "deprecated", "readOnly", "writeOnly", "type", "items", "properties", "required", "additionalProperties":
 		default:
 			return false
 		}
 	}
-	switch s["type"] {
-	case "string", "boolean", "number", "integer":
-		return true
-	case "array":
-		return whole
-	case "object":
-		// A struct, where the Go type has a field.
-		return len(fields) > 0
-	case nil:
-		// Any value at all, where nothing else is said.
-		return s["items"] == nil && s["properties"] == nil && s["required"] == nil && s["additionalProperties"] == nil
-	}
-	return false
+	return true
 }
 
 // wellFormed is what JSON Schema doesn't take of a schema, whose check would otherwise mean nothing.
@@ -291,9 +315,14 @@ func formed(schema any, at string) error {
 			if _, ok := v.(bool); !ok {
 				return wrong(key, "true or false")
 			}
-		case "multipleOf", "maximum", "exclusiveMaximum", "minimum", "exclusiveMinimum":
+		case "maximum", "exclusiveMaximum", "minimum", "exclusiveMinimum":
 			if _, ok := v.(json.Number); !ok {
 				return wrong(key, "a number")
+			}
+		case "multipleOf":
+			n, _ := v.(json.Number)
+			if r, ok := new(big.Rat).SetString(string(n)); !ok || r.Sign() <= 0 {
+				return wrong(key, "a number more than 0")
 			}
 		case "maxLength", "minLength", "maxItems", "minItems", "maxContains", "minContains", "maxProperties", "minProperties":
 			n, _ := v.(json.Number)

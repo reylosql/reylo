@@ -22,11 +22,11 @@ type JSONKindRow struct {
 }
 
 // jsonKindTagsSchema is what the cast of the parameter :tags takes, which the database doesn't check.
-var jsonKindTagsSchema = reyloSchemaOf(`{"type":["array","null"],"items":{"type":"string"}}`, nil, nil)
+var jsonKindTagsSchema = reyloSchemaOf(`{"type":["array","null"],"items":{"type":"string"}}`, nil, nil, nil)
 
 // Run runs the statement and returns its one row.
 func (q JSONKindQuery) Run(ctx context.Context, db DBTX) (JSONKindRow, error) {
-	rows, err := db.Query(ctx, jsonKindSQL, reyloNamed("json_kind.sql: parameter :tags", reyloHeld(jsonKindTagsSchema, true, reyloJSONArg(q.Tags))))
+	rows, err := db.Query(ctx, jsonKindSQL, reyloNamed("json_kind.sql: parameter :tags", reyloHeld(jsonKindTagsSchema, reyloJSONArg(q.Tags))))
 	if err != nil {
 		return JSONKindRow{}, err
 	}
@@ -37,7 +37,7 @@ func (q JSONKindQuery) Run(ctx context.Context, db DBTX) (JSONKindRow, error) {
 // the parameters as it sends the batch, so change nothing they point to before then.
 func (q JSONKindQuery) Queue(b *pgx.Batch) *Queued[JSONKindRow] {
 	r := new(Queued[JSONKindRow])
-	b.Queue(jsonKindSQL, reyloNamed("json_kind.sql: parameter :tags", reyloHeld(jsonKindTagsSchema, true, reyloJSONArg(q.Tags)))).Query(func(rows pgx.Rows) error {
+	b.Queue(jsonKindSQL, reyloNamed("json_kind.sql: parameter :tags", reyloHeld(jsonKindTagsSchema, reyloJSONArg(q.Tags)))).Query(func(rows pgx.Rows) error {
 		r.value, r.err = pgx.CollectExactlyOneRow(rows, scanJSONKindRow)
 		r.done = true
 		return r.err

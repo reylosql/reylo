@@ -23,7 +23,7 @@ type JSONRateRow struct {
 }
 
 // jsonRatePSchema is what the cast of the parameter :p takes, which the database doesn't check.
-var jsonRatePSchema = reyloSchemaOf(`{"type":"object","properties":{"rate":{"type":"number"},"marks":{"type":"array","items":{"type":"number"}}},"required":["rate"],"additionalProperties":false}`, nil, nil)
+var jsonRatePSchema = reyloSchemaOf(`{"type":"object","properties":{"rate":{"type":"number"},"marks":{"type":"array","items":{"type":"number"}}},"required":["rate"],"additionalProperties":false}`, nil, map[string]string{"/properties/marks": "[]"}, nil)
 
 // JSONRateP is the object in the parameter :p.
 type JSONRateP struct {
@@ -33,7 +33,7 @@ type JSONRateP struct {
 
 // Run runs the statement and returns its one row.
 func (q JSONRateQuery) Run(ctx context.Context, db DBTX) (JSONRateRow, error) {
-	rows, err := db.Query(ctx, jsonRateSQL, reyloNamed("json_rate.sql: parameter :p", reyloHeld(jsonRatePSchema, true, reyloJSONArg(q.P))))
+	rows, err := db.Query(ctx, jsonRateSQL, reyloNamed("json_rate.sql: parameter :p", reyloHeld(jsonRatePSchema, reyloJSONArg(q.P))))
 	if err != nil {
 		return JSONRateRow{}, err
 	}
@@ -44,7 +44,7 @@ func (q JSONRateQuery) Run(ctx context.Context, db DBTX) (JSONRateRow, error) {
 // the parameters as it sends the batch, so change nothing they point to before then.
 func (q JSONRateQuery) Queue(b *pgx.Batch) *Queued[JSONRateRow] {
 	r := new(Queued[JSONRateRow])
-	b.Queue(jsonRateSQL, reyloNamed("json_rate.sql: parameter :p", reyloHeld(jsonRatePSchema, true, reyloJSONArg(q.P)))).Query(func(rows pgx.Rows) error {
+	b.Queue(jsonRateSQL, reyloNamed("json_rate.sql: parameter :p", reyloHeld(jsonRatePSchema, reyloJSONArg(q.P)))).Query(func(rows pgx.Rows) error {
 		r.value, r.err = pgx.CollectExactlyOneRow(rows, scanJSONRateRow)
 		r.done = true
 		return r.err

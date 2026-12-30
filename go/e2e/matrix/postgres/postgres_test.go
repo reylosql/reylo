@@ -6,14 +6,17 @@ import (
 	"net/url"
 	"os"
 	"slices"
+	"strings"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 	pgxvec "github.com/pgvector/pgvector-go/pgx"
 
 	"github.com/reylosql/reylo/go/e2e/matrix"
 	"github.com/reylosql/reylo/go/e2e/matrixdb/postgres"
+	"github.com/reylosql/reylo/go/e2e/matrixdb/postgres/nested"
 )
 
 // register tells a connection of each type the database defines that pgx can load, as a program may, whose values
@@ -95,4 +98,51 @@ func TestPostgres(t *testing.T) {
 		}
 	}
 	matrix.Run(t, "postgres", "postgres", postgres.Entries, modes)
+}
+
+// TestDimensions refuses an array that Postgres would store with other dimensions than it was given, or whose own
+// don't hold its elements, and writes an empty one of any kind.
+func TestDimensions(t *testing.T) {
+	u, err := url.Parse(os.Getenv("REYLO_TEST_PG"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	u.Path = "/" + matrix.Database("cached")
+	conn, err := pgx.Connect(t.Context(), u.String())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close(context.Background())
+	tx, err := conn.Begin(t.Context())
+	if err != nil {
+		t.Fatal(err)
+	}
+	dims := func(lengths ...int32) (d []pgtype.ArrayDimension) {
+		for _, n := range lengths {
+			d = append(d, pgtype.ArrayDimension{Length: n, LowerBound: 1})
+		}
+		return d
+	}
+	id := int32(1 << 20)
+	for _, c := range []struct {
+		elements int
+		dims     []pgtype.ArrayDimension
+		want     string
+	}{
+		{0, nil, ""}, {0, dims(), ""}, {0, dims(0), ""}, {4, nil, ""}, {4, dims(2, 2), ""}, {4, dims(1, 4), ""},
+		{0, dims(2, 0), "several dimensions and no elements"}, {0, dims(0, 0), "several dimensions and no elements"}, {0, dims(1<<16, 1<<16), "several dimensions and no elements"},
+		{4, dims(2, 0), "another number of elements than its 4"}, {4, dims(3, 2), "another number of elements than its 4"}, {4, dims(1<<16, 1<<16, 1<<30, 4), "another number of elements than its 4"},
+		{4, dims(-2, -2), "a dimension of -2"},
+	} {
+		id++
+		_, scalars := nested.BigintDimensionsWriteQuery{ID: id, V: &pgtype.Array[int64]{Elements: make([]int64, c.elements), Dims: c.dims, Valid: true}}.Run(t.Context(), tx)
+		id++
+		rows := nested.BigintCompositesWriteP{ID: id, V: &pgtype.Array[nested.RBigint]{Elements: make([]nested.RBigint, c.elements), Dims: c.dims, Valid: true}}
+		_, composites := nested.BigintCompositesWriteQuery{P: rows}.Run(t.Context(), tx)
+		for what, err := range map[string]error{"bigint[]": scalars, "composites": composites} {
+			if (err == nil) != (c.want == "") || err != nil && !strings.Contains(err.Error(), c.want) {
+				t.Errorf("%d elements of %s in %v: %v, want %q", c.elements, what, c.dims, err, c.want)
+			}
+		}
+	}
 }

@@ -23,7 +23,7 @@ type CheckLimitsRow struct {
 }
 
 // checkLimitsLimitsSchema is what the cast of the parameter :limits takes, which the database doesn't check.
-var checkLimitsLimitsSchema = reyloSchemaOf(`{"type":"object","properties":{"size":{"type":"integer","minimum":1,"maximum":100,"default":20},"tag":{"type":"string","pattern":"^[a-z]+$"}},"required":["tag"],"additionalProperties":false}`, map[string]string{"^[a-z]+$": "^[a-z]+$"}, nil)
+var checkLimitsLimitsSchema = reyloSchemaOf(`{"type":"object","properties":{"size":{"type":"integer","minimum":1,"maximum":100,"default":20},"tag":{"type":"string","pattern":"^[a-z]+$"}},"required":["tag"],"additionalProperties":false}`, map[string]string{"^[a-z]+$": "^[a-z]+$"}, nil, nil)
 
 // CheckLimitsLimits is the object in the parameter :limits.
 type CheckLimitsLimits struct {
@@ -33,7 +33,7 @@ type CheckLimitsLimits struct {
 
 // Run runs the statement and returns its one row.
 func (q CheckLimitsQuery) Run(ctx context.Context, db DBTX) (CheckLimitsRow, error) {
-	rows, err := db.Query(ctx, checkLimitsSQL, reyloNamed("check_limits.sql: parameter :limits", reyloHeld(checkLimitsLimitsSchema, true, reyloJSONArg(q.Limits))))
+	rows, err := db.Query(ctx, checkLimitsSQL, reyloNamed("check_limits.sql: parameter :limits", reyloHeld(checkLimitsLimitsSchema, reyloJSONArg(q.Limits))))
 	if err != nil {
 		return CheckLimitsRow{}, err
 	}
@@ -44,7 +44,7 @@ func (q CheckLimitsQuery) Run(ctx context.Context, db DBTX) (CheckLimitsRow, err
 // the parameters as it sends the batch, so change nothing they point to before then.
 func (q CheckLimitsQuery) Queue(b *pgx.Batch) *Queued[CheckLimitsRow] {
 	r := new(Queued[CheckLimitsRow])
-	b.Queue(checkLimitsSQL, reyloNamed("check_limits.sql: parameter :limits", reyloHeld(checkLimitsLimitsSchema, true, reyloJSONArg(q.Limits)))).Query(func(rows pgx.Rows) error {
+	b.Queue(checkLimitsSQL, reyloNamed("check_limits.sql: parameter :limits", reyloHeld(checkLimitsLimitsSchema, reyloJSONArg(q.Limits)))).Query(func(rows pgx.Rows) error {
 		r.value, r.err = pgx.CollectExactlyOneRow(rows, scanCheckLimitsRow)
 		r.done = true
 		return r.err

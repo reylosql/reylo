@@ -21,6 +21,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"time"
 )
@@ -144,8 +145,8 @@ func Call(dialect string, request any) ([]byte, error) {
 }
 
 // Analyze runs `reylo analyze --format generator` on files and returns its standard output, a line for
-// each statement: its file, its descriptor and the JSON Schemas its casts write. The engine writes each diagnostic to stderr itself; its exit code
-// is returned beside the output, 1 when a statement has a diagnostic.
+// each statement: its file, its descriptor and the JSON Schemas its casts write. The engine writes each diagnostic
+// to stderr itself; its exit code is returned beside the output, 1 when a statement has a diagnostic.
 func Analyze(files []string, url string, stderr io.Writer) ([]byte, int, error) {
 	bin, err := Path()
 	if err != nil {
@@ -162,11 +163,21 @@ func Analyze(files []string, url string, stderr io.Writer) ([]byte, int, error) 
 	if err := cmd.Run(); err != nil {
 		var exit *exec.ExitError
 		if errors.As(err, &exit) {
+			if exit.ExitCode() == 2 && os.Getenv("REYLO_ENGINE_PATH") == "" && !released() {
+				fmt.Fprintf(stderr, "This build of the generator is no release, and ran the engine of v%s, which may not print what it reads.\n  To run the engine of the same commit, build it with cargo build --release -p reylo-cli and name it:\n    REYLO_ENGINE_PATH=<checkout>/target/release/reylo\n", Version)
+			}
 			return out.Bytes(), exit.ExitCode(), nil
 		}
 		return nil, 0, err
 	}
 	return out.Bytes(), 0, nil
+}
+
+// released says whether this command was built from the module of its own version, whose release holds the engine
+// it was tested with. A build of a commit between releases was tested with another.
+func released() bool {
+	info, ok := debug.ReadBuildInfo()
+	return ok && info.Main.Version == "v"+Version
 }
 
 func sum(sums, asset string) (string, bool) {

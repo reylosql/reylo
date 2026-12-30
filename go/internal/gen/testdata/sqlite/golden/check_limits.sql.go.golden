@@ -21,7 +21,7 @@ type CheckLimitsRow struct {
 }
 
 // checkLimitsLimitsSchema is what the cast of the parameter :limits takes, which the database doesn't check.
-var checkLimitsLimitsSchema = reyloSchemaOf(`{"type":"object","properties":{"size":{"type":"integer","minimum":1,"maximum":100,"default":20},"tag":{"type":"string","pattern":"^[a-z]+$"}},"required":["tag"],"additionalProperties":false}`, map[string]string{"^[a-z]+$": "^[a-z]+$"}, nil)
+var checkLimitsLimitsSchema = reyloSchemaOf(`{"type":"object","properties":{"size":{"type":"integer","minimum":1,"maximum":100,"default":20},"tag":{"type":"string","pattern":"^[a-z]+$"}},"required":["tag"],"additionalProperties":false}`, map[string]string{"^[a-z]+$": "^[a-z]+$"}, nil, nil)
 
 // CheckLimitsLimits is the object in the parameter :limits.
 type CheckLimitsLimits struct {
@@ -31,7 +31,7 @@ type CheckLimitsLimits struct {
 
 // Run runs the statement and returns its one row.
 func (q CheckLimitsQuery) Run(ctx context.Context, db DBTX) (CheckLimitsRow, error) {
-	rows, err := db.QueryContext(ctx, checkLimitsSQL, reyloNamed("check_limits.sql: parameter :limits", reyloHeld(checkLimitsLimitsSchema, true, reyloJSONArg(q.Limits))))
+	rows, err := db.QueryContext(ctx, checkLimitsSQL, reyloNamed("check_limits.sql: parameter :limits", reyloHeld(checkLimitsLimitsSchema, reyloJSONArg(q.Limits))))
 	if err != nil {
 		return CheckLimitsRow{}, err
 	}
