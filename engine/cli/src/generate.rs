@@ -15,6 +15,7 @@ use reylo_engine::project::{self, Project};
 use reylo_engine::{Failure, Program};
 use reylo_engine_core::dialect::Dialect;
 use reylo_migrate::commands::paint;
+use reylo_migrate::terminal::Stream;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -80,7 +81,7 @@ pub(crate) fn run_typescript(paths: &[String], out: Option<&str>, url: Option<&s
         }
         Err(errors) => {
             for line in errors {
-                eprintln!("{} {line}", paint("bold red", "✗"));
+                eprintln!("{} {line}", Stream::Stderr.paint("bold red", "✗"));
             }
             1
         }

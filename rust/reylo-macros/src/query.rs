@@ -1,7 +1,8 @@
 //! What `reylo::query!`, `#[reylo::sql]` and `#[reylo::reflect]` expand to: a statement's analysis,
 //! from the project's database or its cache, as the items of `reylo-build`.
 
-use reylo_build::{Dates, Decimals, Dialect, Networks, Options, Overrides, Partial, PartialField, RowOverride};
+use reylo_build::packages::Own;
+use reylo_build::{Dialect, Enabled, Features, Overrides, Partial, PartialField, RowOverride};
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
@@ -18,7 +19,7 @@ pub(crate) fn inline(input: TokenStream) -> TokenStream {
         }
         let args = input.parse_terminated(syn::Expr::parse, syn::Token![,])?;
         let (dialect, analysis) = analyze(&sql, &sql.value())?;
-        options().expression(dialect, &analysis, sql.span(), &args, query_inputs(sql.span()))
+        features(sql.span()).expression(dialect, &analysis, sql.span(), &args, query_inputs(sql.span()))
     };
     parse.parse(input).unwrap_or_else(|e| {
         let error = e.to_compile_error();
@@ -68,8 +69,13 @@ fn expand(sql: &LitStr, module: ItemMod) -> TokenStream2 {
 fn query_inputs(span: proc_macro2::Span) -> TokenStream2 {
     let tracked = tracked(span);
     let key = analysis_key();
+    let manifests = own().map(|own| own.manifests).unwrap_or_default();
+    let manifests = manifests.iter().map(|path| path.to_string_lossy());
     quote! {
         #(const _: &str = ::core::include_str!(#tracked);)*
+        // In a function nothing calls, which rustc writes to no output: a manifest can name a private
+        // registry or hold a token in a git dependency's URL.
+        #(const _: fn() = || { let _ = ::core::include_bytes!(#manifests); };)*
         #key
     }
 }
@@ -175,7 +181,7 @@ fn item_name(item: &Item) -> Option<String> {
 fn items(sql: &LitStr, overrides: &Overrides) -> syn::Result<TokenStream2> {
     let span = sql.span();
     let (dialect, analysis) = analyze(sql, &sql.value())?;
-    Ok(options().module(dialect, &analysis, span, overrides, false)?.tokens)
+    Ok(features(span).module(dialect, &analysis, span, overrides, false)?.tokens)
 }
 
 /// The analysis of `text`, which the literal `at` holds: the engine's diagnostics as errors at the
@@ -214,38 +220,27 @@ fn refused<'a>(sql: &LitStr, diagnostics: impl Iterator<Item = (&'a str, usize)>
     error
 }
 
-/// The crates the expansion may name, as `reylo`'s features of the same names turn them on.
-fn options() -> reylo_build::Features {
-    let options = Options {
-        dates: if cfg!(feature = "chrono") {
-            Some(Dates::Chrono)
-        } else if cfg!(feature = "time") {
-            Some(Dates::Time)
-        } else {
-            None
-        },
-        uuid: cfg!(feature = "uuid"),
-        pgvector: cfg!(feature = "pgvector"),
-        // As sqlx's own macros prefer them, ipnetwork's type where both are on.
-        networks: if cfg!(feature = "ipnetwork") {
-            Some(Networks::IpNetwork)
-        } else if cfg!(feature = "ipnet") {
-            Some(Networks::IpNet)
-        } else {
-            None
-        },
-        mac_address: cfg!(feature = "mac_address"),
-        bit_vec: cfg!(feature = "bit-vec"),
-        sqlx_0_8: cfg!(feature = "sqlx_0_8"),
-        decimals: if cfg!(feature = "rust_decimal") {
-            Some(Decimals::RustDecimal)
-        } else if cfg!(feature = "bigdecimal") {
-            Some(Decimals::BigDecimal)
-        } else {
-            None
-        },
-    };
-    reylo_build::Features { options, jiff: cfg!(feature = "jiff") }
+/// The crates `reylo`'s features turn on, which are those of every crate in the build.
+fn enabled() -> Enabled {
+    macro_rules! on {
+        ($($name:literal),*) => { [$((cfg!(feature = $name), $name)),*] };
+    }
+    let all = on!["jiff", "chrono", "time", "uuid", "rust_decimal", "bigdecimal", "pgvector", "ipnetwork", "ipnet", "mac_address", "bit-vec", "sqlx_0_8"];
+    Enabled::named(&all.into_iter().filter(|(on, _)| *on).map(|(_, name)| name).collect::<Vec<_>>())
+}
+
+/// What this crate's own manifest turns on, where the build has two crates on for one kind of value.
+fn own() -> Option<Own> {
+    let krate = std::env::var_os("CARGO_MANIFEST_DIR")?;
+    enabled().ambiguous().then(|| reylo_build::packages::own(std::path::Path::new(&krate)))
+}
+
+/// The crates the expansion at `span` uses: this crate's own, where the build has two for one kind of value.
+fn features(span: proc_macro2::Span) -> Features {
+    let on = enabled();
+    let Some(own) = own() else { return on.features(on) };
+    let krate = std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default();
+    on.features(own.features(std::path::Path::new(&krate), span.unwrap().local_file().as_deref(), on))
 }
 
 pub(crate) fn reflect(attr: TokenStream, item: TokenStream) -> TokenStream {

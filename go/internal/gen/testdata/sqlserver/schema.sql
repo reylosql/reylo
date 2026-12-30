@@ -36,3 +36,14 @@ create table codes (
   hash binary(4),
   blob image
 );
+create table invoices (
+  id uniqueidentifier primary key,
+  total decimal(20, 2) not null,
+  discount money,
+  due date not null,
+  paid date,
+  sent_at datetime2 not null,
+  opened_at smalldatetime,
+  opens time not null,
+  closes time(0)
+);

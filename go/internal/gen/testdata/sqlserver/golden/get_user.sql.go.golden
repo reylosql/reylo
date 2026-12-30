@@ -5,6 +5,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"time"
 
 	"github.com/google/uuid"
@@ -54,6 +55,8 @@ func (q GetUserQuery) Run(ctx context.Context, db DBTX) (*GetUserRow, error) {
 }
 
 func scanGetUserRow(rows *sql.Rows) (r GetUserRow, err error) {
-	err = rows.Scan(&r.ID, reyloScanInto(&r.UID, reyloParseSQLServerUUID), &r.Email, &r.Name, &r.Bio, &r.Active, &r.Balance, &r.Wallet, &r.Score, &r.Ratio, &r.Tiny, &r.Small, &r.Big, &r.Avatar, reyloScanIntoNull(&r.Born, reyloParseWallClock), reyloScanInto(&r.CreatedAt, reyloParseWallClock), reyloScanIntoNull(&r.SeenAt, reyloParseTime), reyloScanIntoNull(&r.Legacy, reyloParseWallClock))
+	if err = rows.Scan(&r.ID, reyloScanInto(&r.UID, reyloParseSQLServerUUID), &r.Email, &r.Name, &r.Bio, &r.Active, &r.Balance, &r.Wallet, &r.Score, &r.Ratio, &r.Tiny, &r.Small, &r.Big, &r.Avatar, reyloScanIntoNull(&r.Born, reyloParseWallClock), reyloScanInto(&r.CreatedAt, reyloParseWallClock), reyloScanIntoNull(&r.SeenAt, reyloParseTime), reyloScanIntoNull(&r.Legacy, reyloParseWallClock)); err != nil {
+		err = fmt.Errorf("get_user.sql: %w", err)
+	}
 	return
 }

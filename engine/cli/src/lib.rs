@@ -26,15 +26,16 @@
 
 mod agent;
 mod analyze;
+mod blood;
 mod compact_json;
+mod generate;
 mod generators;
 mod lint;
 mod lsp;
 mod matched;
+mod problems;
 mod run_output;
 mod scans;
-mod blood;
-mod generate;
 mod ts_module;
 mod ts_packages;
 mod ts_pieces;
@@ -42,6 +43,8 @@ mod typescript;
 mod yaml;
 
 use reylo_engine::project::{self, Project};
+use reylo_engine_core::config::BUILTIN_GENERATORS;
+use reylo_migrate::terminal::Stream;
 use reylo_migrate::Options;
 use std::collections::HashMap;
 use std::io::IsTerminal;
@@ -577,7 +580,12 @@ fn group_command_checked(group: &str, args: &[String]) -> Result<i32, String> {
     if !json {
         let mut sql = None;
         // Introspect's stdout is its SQL alone, for a redirect: what it says goes to stderr.
-        let code = if command == "db introspect" { run_group(command, &parsed, then, &mut eprint, &mut sql) } else { run_group(command, &parsed, then, &mut print, &mut sql) };
+        let code = if command == "db introspect" {
+            reylo_migrate::commands::lines_on_stderr();
+            run_group(command, &parsed, then, &mut eprint, &mut sql)
+        } else {
+            run_group(command, &parsed, then, &mut print, &mut sql)
+        };
         // The schema alone on stdout, so that it can be saved with a redirect.
         if let Some(sql) = sql {
             print!("{sql}");
@@ -891,7 +899,7 @@ pub(crate) fn builtin_command(name: &str, args: &[String]) -> i32 {
         }
         Err(e) => {
             for line in e.to_string().lines() {
-                eprintln!("{} {line}", paint("bold red", "✗"));
+                eprintln!("{} {line}", Stream::Stderr.paint("bold red", "✗"));
             }
             1
         }
@@ -955,6 +963,7 @@ fn run_command(args: &[String]) -> Result<i32, String> {
     }
     // Standard output holds the rows alone, so what went wrong goes to standard error. A result
     // that can't be written as asked fails the command, and what runs is what the table's run runs.
+    reylo_migrate::commands::lines_on_stderr();
     let terminal = std::io::stdout().is_terminal();
     let (mut shown, mut unwritten) = (false, false);
     let mut cut: Option<std::io::Error> = None;
@@ -1079,7 +1088,9 @@ pub fn main() {
     if let Some(code) = matched::elsewhere(&args) {
         std::process::exit(code);
     }
-    reylo_migrate::commands::set_color(std::io::stdout().is_terminal() && std::env::var_os("NO_COLOR").is_none());
+    let color = std::env::var_os("NO_COLOR").is_none();
+    Stream::Stdout.set_color(color && std::io::stdout().is_terminal());
+    Stream::Stderr.set_color(color && std::io::stderr().is_terminal());
     // A spinner repaints its line on stderr, so it needs a terminal there that can, and none at all
     // where stdout goes elsewhere: a redirect or a pipe takes the output alone, as it always was.
     reylo_migrate::terminal::set_spinner(std::io::stdout().is_terminal() && std::io::stderr().is_terminal() && std::env::var("TERM").map_or(true, |t| t != "dumb"));

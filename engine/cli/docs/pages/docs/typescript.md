@@ -47,7 +47,7 @@ Set up Reylo in this project. Reylo lets TypeScript import .sql files, with type
 Each setup has a complete, working example project to copy, whose README's "How Reylo is wired in" lists every line Reylo needs. Install from npm, since the examples link local builds: https://github.com/reylosql/reylo/tree/release/examples
 
 1. Check the requirements and install Reylo, which brings its engine for the machine, and TypeScript 7.1 or later (npm install -D typescript): https://reylo.dev/docs/typescript#setup
-2. Add { "package": "reylo" } to the contentMappers of tsconfig.json, and add a typecheck script that runs tsc --noEmit --runExternalCode (after next typegen on Next.js): https://reylo.dev/docs/typescript#typescript
+2. Add { "package": "reylo" } to the contentMappers of tsconfig.json (in a monorepo, the base config every package extends, with reylo installed at the root too), and add a typecheck script that runs tsc --noEmit --runExternalCode (after next typegen on Next.js): https://reylo.dev/docs/typescript#typescript
 3. Make .sql imports load wherever the project runs code, with Node's --import or the plugin for its runtime, bundler or framework: https://reylo.dev/docs/typescript#plugins
    The example for that setup shows it end to end (node, nub, bun, vite, nextjs, esbuild, rolldown, rollup, webpack, rspack, jest or cloudflare-workers): https://github.com/reylosql/reylo/tree/release/examples/<name>
    If the project runs on anything else, Reylo has no plugin for it yet: say so, and do not write one.
@@ -95,6 +95,8 @@ Always pass `--runExternalCode` to `tsc`. Update your type check scripts:
 }
 ```
 
+In a monorepo, put `contentMappers` in the base config every package extends, and install `reylo` at the root too.
+
 ### Runtime / framework
 
 Content mappers only cover the type check. To load `.sql` files when your app runs, add the plugin for your runtime or framework:
@@ -115,6 +117,12 @@ Then load Reylo's preload with `--import`:
 
 ```sh
 node --env-file=.env --import reylo/register main.ts
+```
+
+The same flag works with `tsx`:
+
+```sh
+tsx --env-file=.env --import reylo/register main.ts
 ```
 
 Complete project: [`examples/node`](https://github.com/reylosql/reylo/tree/release/examples/node).
@@ -312,6 +320,7 @@ If your config has `{ test: /\.sql$/, use: "reylo/webpack" }`, replace it with `
 
 - **TypeScript.** Compile with `swc-loader` or `babel-loader`. TypeScript 7 has no JavaScript API for `ts-loader`.
 - **External `reylo`.** If your config keeps `reylo` external, migrations load from `reylo/` at run time. Ship that directory.
+- **SQL as text.** An `asset/source` rule for every `.sql` file fails the build. Match it with `resourceQuery: /raw/` instead, and import `./query.sql?raw`.
 - **Build inputs.** Write project files and environment values before bundling. Changes during an `emit` hook can leave the output on an older SQL schema.
 
 Complete project: [`examples/webpack`](https://github.com/reylosql/reylo/tree/release/examples/webpack).
@@ -336,6 +345,7 @@ export default {
 If your config has `{ test: /\.sql$/, use: "reylo/webpack" }`, replace it with `rule()`. Keeping both runs the loader twice and fails the build.
 
 - **External `reylo`.** If your config keeps `reylo` external, migrations load from `reylo/` at run time. Ship that directory.
+- **SQL as text.** An `asset/source` rule for every `.sql` file fails the build. Match it with `resourceQuery: /raw/` instead, and import `./query.sql?raw`.
 - **Build inputs.** Write project files and environment values before bundling. Changes during an `emit` hook can leave the output on an older SQL schema.
 
 Complete project: [`examples/rspack`](https://github.com/reylosql/reylo/tree/release/examples/rspack).
@@ -607,4 +617,5 @@ Browse the rest of the TypeScript reference:
   - **[Primitives](https://reylo.dev/docs/typescript/primitives)**: SQL type mappings across Postgres, MySQL, SQLite, ClickHouse, and SQL Server.
   - **[Inference](https://reylo.dev/docs/typescript/inference)**: Nullability, cardinality, nested JSON shapes, and typed parameters from named binds to structured rows.
   - **[Dynamic queries](https://reylo.dev/docs/typescript/dynamic-queries)** (preview): Composable runtime filters, sorting, pagination, and row counts over imported SQL.
+  - **[Codegen](https://reylo.dev/docs/typescript/codegen)**: Every query in one generated TypeScript file, with no content mapper, bundler plugin, or TypeScript 7.1.
   - **[Observability](https://reylo.dev/docs/typescript/observability)**: Query tracing with Node.js diagnostics channels and Postgres schema drift events.

@@ -515,6 +515,8 @@ const user = await db.run(getUser, { id: 1 });
 
 When the database refuses a query, `.run()` throws the driver's error unchanged.
 
+### Synchronous drivers
+
 Synchronous SQLite drivers return the result directly, with no promise to await:
 
 ```ts
@@ -536,6 +538,119 @@ Synchronous drivers:
 - `better-sqlite3`, `node:sqlite`, and `bun:sqlite`
 - SQLite Wasm and `sql.js`
 - Cloudflare Durable Objects storage
+
+### Affected rows
+
+A write returns only what its query asks for, never a row count. To see whether it matched a row, return its key:
+
+Postgres:
+
+```sql
+update posts set title = :title where id = :id
+returning id
+```
+
+```ts
+// Params
+{ title: string; id: Id<number, "public.posts.id"> }
+// Returns
+{ id: Id<number, "public.posts.id"> } | null
+```
+
+SQLite:
+
+```sql
+update posts set title = :title where id = :id
+returning id
+```
+
+```ts
+// Params
+{ title: string; id: Id<number, "main.posts.id"> }
+// Returns
+{ id: Id<number, "main.posts.id"> } | null
+```
+
+SQL Server:
+
+```sql
+update posts set title = @title
+output inserted.id
+where id = @id
+```
+
+```ts
+// Params
+{ title: string; id: Id<number, "dbo.posts.id"> }
+// Returns
+{ id: Id<number, "dbo.posts.id"> } | null
+```
+
+To count many rows, count them in the query:
+
+Postgres:
+
+```sql
+with unpublished as (
+  update posts set published_at = null where user_id = :user_id
+  returning id
+)
+select count(*) from unpublished
+```
+
+```ts
+// Params
+{ user_id: number }
+// Returns
+bigint
+```
+
+SQLite:
+
+```sql
+-- SQLite allows no write inside a with, so read the array's length
+update posts set published_at = null where user_id = :user_id
+returning id
+```
+
+```ts
+// Params
+{ user_id: Id<number, "main.users.id"> }
+// Returns
+{ id: Id<number, "main.posts.id"> }[]
+```
+
+SQL Server:
+
+```sql
+update posts set published_at = null where user_id = @user_id;
+
+select rowcount_big()
+```
+
+```ts
+// Params
+{ user_id: number }
+// Returns
+bigint
+```
+
+MySQL has no `returning`. Run this straight after the write, in the same [transaction](https://reylo.dev/docs/typescript/api#transactions):
+
+MySQL:
+
+```sql
+select row_count()
+```
+
+```ts
+// Params
+void
+// Returns
+bigint
+```
+
+With `mysql2`, an update counts every row it matched, including rows it left unchanged.
 
 ## Cancellation (preview)
 

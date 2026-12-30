@@ -19,3 +19,54 @@ create table posts (
   score real,
   published_at timestamptz
 );
+create table invoices (
+  id uuid primary key,
+  total numeric(20, 2) not null,
+  discount numeric,
+  parts numeric[] not null default '{}',
+  due date not null,
+  paid date,
+  sent_at timestamp not null,
+  seen_at timestamptz not null,
+  opens time,
+  term interval not null,
+  grace interval,
+  ip inet not null,
+  net cidr
+);
+create extension vector;
+create type mood as enum ('sad', 'ok, "fine"', 'NULL');
+create type geo as (lat double precision, lng double precision);
+create type address as (
+  street text,
+  zip varchar(10),
+  moods mood[],
+  at geo,
+  seen timestamptz,
+  since date,
+  balance numeric,
+  photo bytea,
+  meta jsonb,
+  ref uuid,
+  stay interval,
+  ip inet,
+  visits int[],
+  mac macaddr,
+  checked timestamp
+);
+create domain email as text check (value like '%@%');
+create table customers (
+  id bigint primary key,
+  home address not null,
+  other address,
+  past address[] not null default '{}',
+  moods mood[] not null,
+  wishes mood[],
+  embedding vector(3) not null,
+  half halfvec(3),
+  docs jsonb[] not null default '{}',
+  stays interval[] not null default '{}',
+  mac macaddr,
+  macs macaddr8[],
+  emails email[] not null default '{}'
+);

@@ -586,7 +586,7 @@ fn codec_type_of(codec: &str) -> &'static str {
     match codec {
         "decimal:number" => "number",
         "decimal:decimal.js" => r#"import("decimal.js").Decimal"#,
-        "decimal:bignumber.js" => r#"import("bignumber.js").BigNumber"#,
+        "decimal:bignumber.js" => r#"import("reylo/module").Instance<typeof import("bignumber.js")>"#,
         "decimal:big.js" => r#"import("big.js").Big"#,
         "bytes:string" => "string",
         "date" => "Temporal.PlainDate",
@@ -1274,7 +1274,8 @@ fn param_type(t: &Value, dialect: Dialect, in_row: bool, members: Option<&Value>
         }
         if kind.ends_with("[]") {
             let element = render_param_type(&t["element"]["type"], dialect, in_row, None, codecs);
-            let inner = if in_row && self::kind(&t["element"]["type"]) != "never" { or_null(&element) } else { element };
+            // A MySQL VECTOR's floats are never null.
+            let inner = if in_row && dialect != Dialect::Mysql && self::kind(&t["element"]["type"]) != "never" { or_null(&element) } else { element };
             let element = match element_key {
                 Some(key) => id_type(&inner, key),
                 None => inner,

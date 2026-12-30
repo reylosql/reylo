@@ -189,7 +189,7 @@ Syntax and compiled SQL vary by database:
 | Database | Syntax | Compiled SQL |
 | --- | --- | --- |
 | Postgres | `:p::json('{…}')`, `:p::jsonb('{…}')` | `$1::json`, `$1::jsonb` |
-| MySQL, MariaDB | `:p::json('{…}')` | `cast(? as json)` (MySQL), `JSON_COMPACT(?)` (MariaDB) |
+| MySQL | `:p::json('{…}')` | `cast(? as json)` |
 | SQLite | `:p::json('{…}')` | `?` |
 | SQL Server | `@p::json('{…}')` | `CAST(@p_1 AS nvarchar(max))` |
 | ClickHouse | Not supported | Use typed parameters like `{p:String}` |

@@ -5,6 +5,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"iter"
 
 	"github.com/google/uuid"
@@ -38,6 +39,8 @@ func (q UserByUIDQuery) All(ctx context.Context, db DBTX) iter.Seq2[UserByUIDRow
 }
 
 func scanUserByUIDRow(rows *sql.Rows) (r UserByUIDRow, err error) {
-	err = rows.Scan(&r.ID, &r.Name)
+	if err = rows.Scan(&r.ID, &r.Name); err != nil {
+		err = fmt.Errorf("user_by_uid.sql: %w", err)
+	}
 	return
 }

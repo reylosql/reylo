@@ -16,6 +16,7 @@ use crate::typescript::{export_name, items, leading_comment};
 use reylo_engine_core::config::BloodCodecs;
 use reylo_engine_core::dialect::Dialect;
 use reylo_migrate::commands::paint;
+use reylo_migrate::terminal::Stream;
 use serde_json::Value;
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
@@ -73,7 +74,7 @@ pub(crate) fn run(paths: &[String], out: Option<&str>, url: Option<&str>, namesp
         Ok(false) => println!("{}", paint("dim", &format!("» No change to {shown}"))),
         Err(errors) => {
             for line in errors {
-                eprintln!("{} {line}", paint("bold red", "✗"));
+                eprintln!("{} {line}", Stream::Stderr.paint("bold red", "✗"));
             }
             return 1;
         }

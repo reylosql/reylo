@@ -354,6 +354,38 @@ const TYPES_KEY = /^types[ \t]*:/m;
 const COMMAND_TIMEOUT_MS = 120_000;
 /** How long a command's failure stands before the command is run again. */
 const FAILED_COMMAND_TTL = 60_000;
+/** The variable a command of the project file runs with, which names that command and each it runs inside, a line each: its key, a space and its project file (`RUNNING` in engine/native/src/project.rs). */
+const RUNNING = "REYLO_RUNNING_COMMANDS";
+/** How many runs of a command may be inside one another. Its script may run Reylo on the project once more, whose own run of the script finds the database made and ends; a third would be one of a script that never does. */
+const NESTED_RUNS = 2;
+/** How many commands may be inside one another, whatever their projects: a script that copies its project, or several projects that use one another, never repeat one often enough to be told by it. */
+const NESTED_COMMANDS = 4;
+/** Why a command isn't run inside `NESTED_COMMANDS` others, after its name in a message (`TOO_DEEP` in engine/native/src/project.rs). */
+const TOO_DEEP = "which would run inside four other commands that each use Reylo, the most it allows. Nest fewer of them";
+/** What `startsItself`'s reason holds (`ENDLESS` in engine/native/src/project.rs). */
+const ENDLESS = "and so starts itself again without end";
+
+/** Why `direct_url`'s command in the project file `file` isn't run again inside itself, after its name in a message (`starts_itself` in engine/native/src/project.rs). It is read from a run further out, whose directory may be another, so it names the file whole. */
+function startsItself(file: string): string {
+  return `which uses Reylo on its own project, ${file}, ${ENDLESS}. Inside it, pass --url to each reylo command, and run or build no query from a .sql file`;
+}
+
+/** A project file in its directory as the system spells it, which names the project however it was reached (`real_file` in engine/native/src/project.rs). A project file that is a link is its own directory's, not the file's it leads to. */
+function realFile(file: string): string {
+  return join(canonical(dirname(file)), basename(file));
+}
+
+/** The commands of project files this process runs inside, the outermost first, as `RUNNING` names them. */
+function running(env: Record<string, string | undefined>): string[] {
+  return env[RUNNING]?.split("\n") ?? [];
+}
+
+/** Whether this process runs inside a `$(command)` of the project file of the directory `from`, before the database or the schema it prints is there. */
+export function insideCommand(from: string, env: Record<string, string | undefined> = process.env): boolean {
+  const commands = running(env);
+  const file = commands.length ? findProjectFile(from, env) : undefined;
+  return file !== undefined && ["direct_url", "migrate.schema"].some((key) => commands.includes(`${key} ${realFile(file)}`));
+}
 
 /** A part of `direct_url`: text as written, or a `$(command)` whose output takes its place. */
 type UrlPart = { text: string } | { command: string };
@@ -551,22 +583,53 @@ function windowsShell(): { binary: string } | { error: string } {
   }
 }
 
-/** What a command prints, its trailing newlines dropped, or why it printed nothing usable. */
-function commandOutput(command: string, cwd: string, env: Record<string, string>, fresh: boolean): { value: string } | { error: string } {
+/** A line that opens with an error's name, a program's before it or not: `TypeError [ERR_X]: …`, `ENOENT: …`, `psql:a.sql:1: ERROR: …`. */
+const ERROR_LINE = /^(?:\S+: )?(?:[\w.$]*(?:[Ee]rror|Exception)|E[A-Z]+)(?: \[\w+\])?: (.*)/;
+
+/**
+ * Why a command failed, off its stderr: the first line that names an error, since a crash in Node,
+ * Bun or Python opens with where it happened, else the first line. One that says only that a
+ * command of its own failed gives way to what that command printed: the line after it where the
+ * script read that command's stderr, else the first. At most 300 characters, as a command can print
+ * a password. `command_error` in engine/native/src/project.rs reads the same.
+ */
+function commandError(stderr: string): string | undefined {
+  const lines = stderr.split(/\r?\n/).filter((line) => line.trim());
+  const errors = lines.flatMap((line, i) => {
+    const said = ERROR_LINE.exec(line)?.[1];
+    return said === undefined ? [] : [{ line, after: lines[i + 1] ?? "", command: /^Command | exit /.test(said) }];
+  });
+  const why = errors.find((e) => !e.command)?.line ?? (errors[0] && /^\S/.test(errors[0].after) ? errors[0].after : lines[0]);
+  const said = why?.trim().slice(0, 300).replace(/\.$/, "");
+  return said?.includes('Unknown file extension ".sql"') ? `${said}. Add --import reylo/register to the command` : said;
+}
+
+/** What a command in `direct_url` of the project file `file` prints, its trailing newlines dropped, or why it printed nothing usable. */
+function commandOutput(command: string, file: string, cwd: string, env: Record<string, string>, fresh: boolean): { value: string } | { error: string } {
   const key = `${cwd}\0${command}\0${JSON.stringify(Object.entries(env).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))}`;
   const kept = commandOutputs.get(key);
   if (!fresh && kept && ("value" in kept || Date.now() - kept.at < FAILED_COMMAND_TTL)) return kept;
+  const above = running(env);
+  const own = `direct_url ${realFile(file)}`;
+  const itself = startsItself(realFile(file));
+  if (above.filter((c) => c === own).length >= NESTED_RUNS) return { error: itself };
+  if (above.length >= NESTED_COMMANDS) return { error: TOO_DEEP };
   // On Windows, which has no sh, in Reylo's own shell, which reads it as `sh -c` does elsewhere,
   // as the engine runs every other `$(…)` of the file (engine/native/src/shell.rs).
   const shell = process.platform === "win32" ? windowsShell() : undefined;
   if (shell && "error" in shell) return { error: `which could not start: ${shell.error}` };
-  const options: SpawnSyncOptionsWithStringEncoding = { cwd, env, encoding: "utf8", timeout: COMMAND_TIMEOUT_MS, stdio: ["ignore", "pipe", "pipe"], windowsHide: true };
+  const options: SpawnSyncOptionsWithStringEncoding = { cwd, env: { ...env, [RUNNING]: [...above, own].join("\n") }, encoding: "utf8", timeout: COMMAND_TIMEOUT_MS, stdio: ["ignore", "pipe", "pipe"], windowsHide: true };
   const run = shell ? spawnSync(shell.binary, ["shell", "-c", command], options) : spawnSync(command, { ...options, shell: true });
-  const said = run.stderr?.split(/\r?\n/).map((line) => line.trim()).find(Boolean)?.slice(0, 300);
+  // Another command's refusal, from a run inside this one, is given whole, for the run outside to know its own by.
+  const lines = run.stderr?.split(/\r?\n/).map((line) => line.trim()) ?? [];
+  const said = lines.find((line) => line.includes(ENDLESS) || line.includes(TOO_DEEP))?.replace(/\.$/, "") ?? commandError(run.stderr ?? "");
   let outcome: { value: string } | { error: string };
   if (run.error) {
     const timedOut = (run.error as NodeJS.ErrnoException).code === "ETIMEDOUT";
     outcome = { error: timedOut ? `which did not finish within ${COMMAND_TIMEOUT_MS / 1000} s` : `which could not start: ${run.error.message}` };
+  } else if (run.status !== 0 && run.stderr.includes(itself)) {
+    // This command's own refusal, from a run inside it, stands for what each run between says of it.
+    outcome = { error: itself };
   } else if (run.status !== 0) {
     outcome = { error: `which ${run.status === null ? `ended on ${run.signal}` : `exited with code ${run.status}`}${said ? `: ${said}` : ""}` };
   } else {
@@ -721,7 +784,7 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, bas
               built += texts[i];
               continue;
             }
-            const out = commandOutput(part.command, root, shellEnv, fresh);
+            const out = commandOutput(part.command, file!, root, shellEnv, fresh);
             if ("error" in out) return { error: `${shown(file!)}: "direct_url" runs \`${part.command}\`, ${out.error}.` };
             built += encoded.has(part) ? encodeURIComponent(out.value) : values.has(part) ? connectionStringValue(out.value) : out.value;
           }

@@ -5,6 +5,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"iter"
 )
 
@@ -22,7 +23,8 @@ type UsersByRoleRow struct {
 }
 
 // UsersByRoleRole is one of the values its column allows.
-type UsersByRoleRole string
+// It is the same type as GetUserRole.
+type UsersByRoleRole = GetUserRole
 
 const (
 	UsersByRoleRoleAdmin  UsersByRoleRole = "admin"
@@ -44,6 +46,8 @@ func (q UsersByRoleQuery) All(ctx context.Context, db DBTX) iter.Seq2[UsersByRol
 }
 
 func scanUsersByRoleRow(rows *sql.Rows) (r UsersByRoleRow, err error) {
-	err = rows.Scan(&r.ID, &r.Role)
+	if err = rows.Scan(&r.ID, &r.Role); err != nil {
+		err = fmt.Errorf("users_by_role.sql: %w", err)
+	}
 	return
 }

@@ -4,6 +4,7 @@ package db
 
 import (
 	"context"
+	"fmt"
 	"iter"
 
 	"github.com/jackc/pgx/v5"
@@ -23,7 +24,8 @@ type PostsInStatusesRow struct {
 }
 
 // PostsInStatusesStatus is one of the values its column allows.
-type PostsInStatusesStatus string
+// It is the same type as ListPostsStatus.
+type PostsInStatusesStatus = ListPostsStatus
 
 const (
 	PostsInStatusesStatusDraft     PostsInStatusesStatus = "draft"
@@ -56,6 +58,8 @@ func (q PostsInStatusesQuery) Queue(b *pgx.Batch) *Queued[[]PostsInStatusesRow] 
 }
 
 func scanPostsInStatusesRow(row pgx.CollectableRow) (r PostsInStatusesRow, err error) {
-	err = row.Scan(&r.ID, &r.Status)
+	if err = row.Scan(&r.ID, &r.Status); err != nil {
+		err = fmt.Errorf("posts_in_statuses.sql: %w", err)
+	}
 	return
 }

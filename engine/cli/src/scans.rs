@@ -2,28 +2,21 @@
 //! reads whole, found among the statement's table references by the name the plan gives it.
 
 use crate::lsp::reading::{for_grammar, scopes, tokens};
+use crate::problems::Problem;
 use reylo_engine::scans::Finding;
 use reylo_engine_core::dialect::Dialect as Engine;
 use syntax::Dialect;
 
-/// The lines that report each scan of the statement `sql`, as a compiler reports a place in a file:
-/// `file:line:column:`, then the message (after `warning:` where `warning`), then the statement's
-/// line with the table's name marked.
-pub fn reported(dialect: Engine, file: Option<&str>, sql: &str, scans: &[Finding], warning: bool) -> Vec<String> {
-    use reylo_migrate::commands::paint;
+/// Each scan of the statement `sql` as a warning on the table it reads.
+pub(crate) fn problems(dialect: Engine, sql: &str, scans: &[Finding]) -> Vec<Problem> {
     let grammar = grammar(dialect);
-    let mut out = Vec::new();
-    for finding in scans {
-        let (start, end) = located(grammar, sql, finding);
-        let message = finding.message(dialect.title());
-        let mut lines = crate::analyze::placed(file, sql, start, end, &message, |marks| paint("yellow", &marks));
-        // The place in bold, and the label, as a compiler paints them.
-        let (place, rest) = lines[0].split_at(lines[0].len() - message.len() - 1);
-        let label = if warning { format!("{} ", paint("bold", &paint("yellow", "warning:"))) } else { String::new() };
-        lines[0] = format!("{} {label}{}", paint("bold", place), rest.trim_start());
-        out.extend(lines);
-    }
-    out
+    scans
+        .iter()
+        .map(|finding| {
+            let (start, end) = located(grammar, sql, finding);
+            Problem { place: start..end, message: finding.message(dialect.title()), warning: true }
+        })
+        .collect()
 }
 
 /// The grammar a dialect's statements are read with.

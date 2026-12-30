@@ -193,6 +193,17 @@ pub mod __private {
         })
     }
 
+    /// A failed read of the column at a place in the row, under the column's name.
+    pub fn named(error: sqlx::Error, columns: &[&str]) -> sqlx::Error {
+        match error {
+            sqlx::Error::ColumnDecode { index, source } => {
+                let name = index.parse::<usize>().ok().and_then(|at| columns.get(at)).map(|name| name.to_string());
+                sqlx::Error::ColumnDecode { index: name.unwrap_or(index), source }
+            }
+            error => error,
+        }
+    }
+
     #[cfg(feature = "uuid")]
     pub use ::uuid::Uuid;
 
@@ -317,7 +328,19 @@ pub mod __private {
 
     #[cfg(test)]
     mod tests {
-        use super::{casts_into, label_hash, same_text};
+        use super::{casts_into, label_hash, named, same_text};
+        use crate::sqlx;
+
+        #[test]
+        fn a_failed_read_names_its_column_and_keeps_its_cause() {
+            let failed = |index: &str| sqlx::Error::ColumnDecode { index: index.into(), source: Box::new(std::fmt::Error) };
+            let index = |error| match named(error, &["id", "2"]) {
+                sqlx::Error::ColumnDecode { index, source } if source.is::<std::fmt::Error>() => index,
+                other => panic!("{other}"),
+            };
+            assert_eq!([index(failed("0")), index(failed("1")), index(failed("7")), index(failed("role"))], ["id", "2", "7", "role"]);
+            assert!(matches!(named(sqlx::Error::RowNotFound, &["id"]), sqlx::Error::RowNotFound));
+        }
 
         #[test]
         fn a_list_casts_into_any_enum_with_each_of_its_values_and_a_type_only_into_itself() {

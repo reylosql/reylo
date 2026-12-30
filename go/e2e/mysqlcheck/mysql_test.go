@@ -1,10 +1,15 @@
 package mysqlcheck
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"fmt"
+	"math"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -90,12 +95,27 @@ func mysqlRun(t *testing.T, dsn string) {
 		b, _ := json.Marshal(j)
 		t.Fatalf("json values %s %v", b, err)
 	}
-	// A number a CHECK lists may be written 1.0 for 1.
-	if n, err := (mysqldb.InsertEventQuery{Payload: json.RawMessage(`{"v": 1.0}`)}).Run(ctx, db); err != nil || n != 1 {
-		t.Fatalf("insert event: %d %v", n, err)
+	// An object whose CHECK admits keys it doesn't name keeps them beside its fields, KIND apart from
+	// kind, and a value read and written back is the same document.
+	doc := json.RawMessage(`{"kind": "key", "KIND": "other", "x": 7, "v": 1.0, "note": null, "at": {"y": [1, null]}, "labels": {"env": "prod", "team": "a"}}`)
+	for id := uint64(1); id <= 2; id++ {
+		if n, err := (mysqldb.InsertEventQuery{Payload: doc}).Run(ctx, db); err != nil || n != 1 {
+			t.Fatalf("insert event: %d %v", n, err)
+		}
+		e, err := mysqldb.EventPayloadQuery{ID: id}.Run(ctx, db)
+		if err != nil || e == nil {
+			t.Fatalf("event %d: %v", id, err)
+		}
+		if o := e.Payload.AdditionalProperties; e.Payload.Kind != mysqldb.EventPayloadKindKey || *e.Payload.X != 7 || *e.Payload.V != 1 || !e.Payload.Note.Null || e.Payload.Memo != (mysqldb.JSONOptional[string]{}) || len(o) != 2 || string(o["KIND"]) != `"other"` || e.Payload.Labels.Env != "prod" || len(e.Payload.Labels.AdditionalProperties) != 1 || e.Payload.Labels.AdditionalProperties["team"] != "a" {
+			t.Fatalf("event %d read as %+v", id, e.Payload)
+		}
+		if doc, err = json.Marshal(e.Payload); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if e, err := (mysqldb.EventPayloadQuery{ID: 1}).Run(ctx, db); err != nil || e == nil || e.Payload.V != "1.0" {
-		t.Fatalf("event %+v %v", e, err)
+	var same bool
+	if err := db.QueryRowContext(ctx, "select a.payload = b.payload from events a, events b where a.id = 1 and b.id = 2").Scan(&same); err != nil || !same {
+		t.Fatalf("written back as %s (%v)", doc, err)
 	}
 	// A date given in a zone east of UTC is its own day, not UTC's.
 	if _, err := db.ExecContext(ctx, `update users set born = '1990-05-01' where email = 'b@x'`); err != nil {
@@ -106,9 +126,45 @@ func mysqlRun(t *testing.T, dsn string) {
 		t.Fatalf("born %v %v", born, err)
 	}
 	// A rows parameter binds as the JSON MySQL's JSON_TABLE reads.
-	bulkBio := "bulk"
-	if n, err := (mysqldb.InsertUsersRowsQuery{Users: []mysqldb.InsertUsersRowsUser{{Email: "c@x", Name: "Cy", Bio: &bulkBio}, {Email: "d@x", Name: "Di"}}}).Run(ctx, db); err != nil || n != 2 {
+	bulkBio, bulkAvatar := "bulk", mysqldb.JSONBytes{0, 0xff, 0xaa}
+	if n, err := (mysqldb.InsertUsersRowsQuery{Users: []mysqldb.InsertUsersRowsUser{{Email: "c@x", Name: "Cy", Bio: &bulkBio, Avatar: &bulkAvatar}, {Email: "d@x", Name: "Di"}}}).Run(ctx, db); err != nil || n != 2 {
 		t.Fatalf("insert rows: %d %v", n, err)
+	}
+	for email, want := range map[string][]byte{"c@x": bulkAvatar, "d@x": nil} {
+		var avatar []byte
+		if err := db.QueryRowContext(ctx, "select avatar from users where email = ?", email).Scan(&avatar); err != nil || !bytes.Equal(avatar, want) || (avatar == nil) != (want == nil) {
+			t.Fatalf("%s's avatar was written as %x %v, want %x", email, avatar, err, want)
+		}
+	}
+	// A SET member takes a slice of its labels, as a column gives them, and refuses one it doesn't have.
+	tags := func(tags ...mysqldb.InsertUsersRowsTag) *mysqldb.JSONSet[mysqldb.InsertUsersRowsTag] {
+		return ptr(mysqldb.JSONSet[mysqldb.InsertUsersRowsTag](tags))
+	}
+	for i, c := range []struct {
+		tags *mysqldb.JSONSet[mysqldb.InsertUsersRowsTag]
+		want any
+	}{{tags("c", mysqldb.InsertUsersRowsTagA), "a,c"}, {tags(), ""}, {nil, nil}, {tags("a", "z"), "z"}, {tags("1"), "1"}, {tags("a,b"), "a,b"}} {
+		email := fmt.Sprintf("tags%d@x", i)
+		n, err := mysqldb.InsertUsersRowsQuery{Users: []mysqldb.InsertUsersRowsUser{{Email: email, Name: "T", Tags: c.tags}}}.Run(ctx, db)
+		if i > 2 {
+			if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("%q", c.want)) {
+				t.Errorf("tags %q: %d %v", *c.tags, n, err)
+			}
+			continue
+		}
+		var stored any
+		if err := errors.Join(err, db.QueryRowContext(ctx, "select cast(tags as char) from users where email = ?", email).Scan(&stored)); err != nil {
+			t.Fatal(err)
+		}
+		if b, ok := stored.([]byte); ok {
+			stored = string(b)
+		}
+		if stored != c.want {
+			t.Errorf("tags %d were stored as %v, want %v", i, stored, c.want)
+		}
+		if _, err := db.ExecContext(ctx, "delete from users where email = ?", email); err != nil {
+			t.Fatal(err)
+		}
 	}
 	if n, err := (mysqldb.InsertUsersRowsQuery{}).Run(ctx, db); err != nil || n != 0 {
 		t.Fatalf("insert no rows: %d %v", n, err)
@@ -136,3 +192,21 @@ func TestMySQL(t *testing.T) { mysqlRun(t, dsn.MySQL(os.Getenv("MYSQL_URL"), "")
 func TestMySQLParseTime(t *testing.T) {
 	mysqlRun(t, dsn.MySQL(os.Getenv("MYSQL_URL"), "parseTime=true"))
 }
+
+// TestJSONInt reads each form a JSON document writes an integer in, and refuses a number that is none.
+func TestJSONInt(t *testing.T) {
+	for text, want := range map[string]int64{"0": 0, "-0": 0, "12": 12, "1.0": 1, "-30.000": -30, "1.5e1": 15, "1E+3": 1000, "120e-1": 12, "0.0": 0, "9223372036854775807.0": math.MaxInt64, "-9223372036854775808": math.MinInt64} {
+		var got struct{ N mysqldb.JSONInt }
+		if err := json.Unmarshal([]byte(`{"N": `+text+`}`), &got); err != nil || int64(got.N) != want {
+			t.Errorf("%s: read %d %v", text, got.N, err)
+		}
+	}
+	for _, text := range []string{"1.5", "1e-1", "9223372036854775808", "1e19", "1e400", "1e99999999999999999999", `"1"`, "true", "[1]"} {
+		var got struct{ N mysqldb.JSONInt }
+		if err := json.Unmarshal([]byte(`{"N": `+text+`}`), &got); err == nil {
+			t.Errorf("%s: read %d", text, got.N)
+		}
+	}
+}
+
+func ptr[T any](v T) *T { return &v }

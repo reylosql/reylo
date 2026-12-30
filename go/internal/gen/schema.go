@@ -181,13 +181,7 @@ func (m *mapper) schemaType(raw json.RawMessage, at place) (string, error) {
 	}
 	for _, mm := range members {
 		if mm.kind == "number" && mm.keywords.str("format") == "decimal" {
-			if m.pkg.target == pgx {
-				// Exact, and it reads Postgres's "NaN" and infinities too.
-				m.file.imports["github.com/jackc/pgx/v5/pgtype"] = true
-				return "pgtype.Numeric", nil
-			}
-			m.file.imports["encoding/json"] = true
-			return "json.Number", nil
+			return m.jsonDecimal(), nil
 		}
 	}
 	if len(members) == 2 {
@@ -221,7 +215,13 @@ func (m *mapper) schemaType(raw json.RawMessage, at place) (string, error) {
 		return "bool", nil
 	case "integer":
 		t := schemaInteger(mm.keywords)
-		if t == "json.Number" {
+		switch {
+		case at.written && (t == "JSONInt" || t == "json.Number"):
+			// A list of ids, or one number: any int64 is one. An object's field has the type a row's has.
+			return "int64", nil
+		case t == "JSONInt":
+			m.pkg.uses["JSONInt"] = true
+		case t == "json.Number":
 			m.file.imports["encoding/json"] = true
 		}
 		return t, nil
@@ -251,8 +251,7 @@ func (m *mapper) schemaType(raw json.RawMessage, at place) (string, error) {
 			m.file.imports["time"] = true
 			return "time.Time", nil
 		case "uuid":
-			m.file.imports["github.com/google/uuid"] = true
-			return "uuid.UUID", nil
+			return m.file.named(m.pkg.codec(&Type{Kind: "uuid"})), nil
 		case "bytea":
 			// Postgres writes a bytea as its text in bytea_output, and reads one back from it.
 			m.pkg.uses["JSONBytes"] = true
@@ -307,7 +306,7 @@ func (m *mapper) valuesType(values []any, at place) (string, error) {
 	}
 	switch {
 	case len(texts) == len(values):
-		return m.enumType(&Type{Kind: "enum", Of: &Type{Kind: "string"}, Values: texts}, at.name)
+		return m.enumType(&Type{Kind: "enum", Of: &Type{Kind: "string"}, Values: texts}, at)
 	case ints:
 		return "int64", nil
 	case numbers:
@@ -320,26 +319,23 @@ func (m *mapper) valuesType(values []any, at place) (string, error) {
 }
 
 // schemaObject is the Go type of an object: a struct of the keys it names, each one it may leave
-// out or that may be null a pointer, where it holds no other key; a map of its other keys' values,
-// where it names none; and raw JSON for one that names keys and holds others, as a CHECK's schema
-// may, whose others a struct would drop.
+// out or that may be null a pointer, with any other keys it admits in a map beside them, so that a
+// value read and written back loses none; a map alone, where it names no key; or raw JSON, where it
+// admits others and Go has no field for one it names.
 func (m *mapper) schemaObject(n schemaNode, at place) (string, error) {
 	keys := orderedKeys(n["properties"])
-	if len(keys) > 0 && strings.TrimSpace(string(n["additionalProperties"])) != "false" {
-		m.file.imports["encoding/json"] = true
-		return "json.RawMessage", nil
-	}
+	others := schemaSlot("additional_property", n["additionalProperties"], nil, false)
 	if len(keys) == 0 {
-		value := n["additionalProperties"]
-		if t := strings.TrimSpace(string(value)); t == "" || t == "true" || t == "false" {
-			m.file.imports["encoding/json"] = true
-			return "map[string]json.RawMessage", nil
-		}
-		v, err := m.slotType(schemaSlot("", value, nil, false), at.element("each value"))
+		v, err := m.slotType(others, at.element("each value"))
 		if err != nil {
 			return "", err
 		}
 		return "map[string]" + v, nil
+	}
+	open := strings.TrimSpace(string(n["additionalProperties"])) != "false"
+	if open && !fieldPerKey(keys) {
+		m.file.imports["encoding/json"] = true
+		return "json.RawMessage", nil
 	}
 	var properties map[string]json.RawMessage
 	_ = json.Unmarshal(n["properties"], &properties)
@@ -353,7 +349,24 @@ func (m *mapper) schemaObject(n schemaNode, at place) (string, error) {
 	for _, k := range keys {
 		fields = append(fields, schemaSlot(k, properties[k], needed, true))
 	}
-	return m.structType(fields, at)
+	if open {
+		return m.structType(fields, &others, at)
+	}
+	return m.structType(fields, nil, at)
+}
+
+// fieldPerKey says whether a struct that reads and writes its own JSON has a field for each of keys:
+// one of its own, whose tag encoding/json reads.
+func fieldPerKey(keys []string) bool {
+	taken := map[string]bool{"UnmarshalJSON": true, "MarshalJSON": true}
+	for _, k := range keys {
+		field := exported(k)
+		if _, err := jsonTag(k, ""); err != nil || taken[field] {
+			return false
+		}
+		taken[field] = true
+	}
+	return true
 }
 
 // schemaSlot is a value a JSON Schema describes as a slot: a JSON value of that schema, null where
@@ -389,39 +402,32 @@ func orderedKeys(raw json.RawMessage) []string {
 	return keys
 }
 
-// schemaInteger is the Go integer of the values an integer's JSON Schema admits: the one its width's
-// format names, which the engine writes for an integer inside a document; else, where both its
-// bounds are written, an int64 or the uint64 they need; and a json.Number for one of no stated
-// range, as a CHECK's schema may write, which admits 1.0 and an integer past 64 bits.
+// schemaInteger is the Go integer of the values an integer's JSON Schema admits. The engine writes a
+// format or MEDIUMINT's bounds for an integer a database holds, which is written as one. A CHECK's schema
+// admits 1.0 too, so an integer it bounds to 64 bits, or doesn't bound, is a JSONInt, and one it bounds
+// past them a uint64 or a json.Number.
 func schemaInteger(n schemaNode) string {
 	switch f := n.str("format"); f {
 	case "int8", "uint8", "int16", "uint16", "int32", "uint32", "int64", "uint64":
 		return f
 	}
-	bound := func(key string) (int64, uint64, bool, bool) {
-		raw, ok := n[key]
-		if !ok {
-			return 0, 0, false, true
-		}
-		text := strings.TrimSpace(string(raw))
-		if i, err := strconv.ParseInt(text, 10, 64); err == nil {
-			return i, 0, true, true
-		}
-		if u, err := strconv.ParseUint(text, 10, 64); err == nil {
-			return math.MaxInt64, u, true, true
-		}
-		return 0, 0, true, false
+	min, max := string(n["minimum"]), string(n["maximum"])
+	if (min == "-8388608" && max == "8388607") || (min == "0" && max == "16777215") {
+		return "int64"
 	}
-	min, _, hasMin, minOK := bound("minimum")
-	_, maxU, hasMax, maxOK := bound("maximum")
-	switch {
-	case !hasMin || !hasMax || !minOK || !maxOK:
-		return "json.Number"
-	case maxU > math.MaxInt64:
-		if min >= 0 {
+	// past says whether a bound admits an integer no int64 holds.
+	past := func(bound string) bool {
+		_, err := strconv.ParseInt(bound, 10, 64)
+		f, _ := strconv.ParseFloat(bound, 64)
+		return bound != "" && err != nil && math.Abs(f) >= 1<<63
+	}
+	if past(min) || past(max) {
+		_, minErr := strconv.ParseUint(min, 10, 64)
+		_, maxErr := strconv.ParseUint(max, 10, 64)
+		if minErr == nil && maxErr == nil {
 			return "uint64"
 		}
 		return "json.Number"
 	}
-	return "int64"
+	return "JSONInt"
 }

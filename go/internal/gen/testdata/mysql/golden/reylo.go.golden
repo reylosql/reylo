@@ -6,10 +6,12 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"iter"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -99,6 +101,136 @@ func reyloEach[T any](ctx context.Context, db DBTX, query string, args []any, sc
 		}
 	}
 }
+
+// JSONBytes is the bytes of a ::row(…) or ::rows(…) member: their hex, which the statement decodes.
+type JSONBytes []byte
+
+func (b *JSONBytes) UnmarshalJSON(data []byte) error {
+	var s string
+	if err := json.Unmarshal(data, &s); err != nil {
+		return err
+	}
+	v, err := hex.DecodeString(s)
+	*b = v
+	return err
+}
+
+func (b JSONBytes) MarshalJSON() ([]byte, error) {
+	return json.Marshal(hex.EncodeToString(b))
+}
+
+// JSONInt is an integer inside a JSON document that a JSON Schema calls one, which may be written 1.0 or
+// 1e3. One past 64 bits is an error.
+type JSONInt int64
+
+func (n *JSONInt) UnmarshalJSON(b []byte) error {
+	if json.Unmarshal(b, (*int64)(n)) == nil {
+		return nil
+	}
+	// The digits, and how many zeros follow them.
+	number, exponent, _ := strings.Cut(strings.ToLower(string(b)), "e")
+	whole, fraction, _ := strings.Cut(number, ".")
+	zeros := -len(fraction)
+	if exponent != "" {
+		e, err := strconv.Atoi(exponent)
+		if err != nil {
+			return fmt.Errorf("reylo: %s is no 64-bit integer", b)
+		}
+		zeros += e
+	}
+	digits := strings.TrimRight(whole+fraction, "0")
+	zeros += len(whole+fraction) - len(digits)
+	switch {
+	case digits == "" || digits == "-":
+		*n = 0
+		return nil
+	case zeros >= 0 && zeros < 20:
+		if v, err := strconv.ParseInt(digits+strings.Repeat("0", zeros), 10, 64); err == nil {
+			*n = JSONInt(v)
+			return nil
+		}
+	}
+	return fmt.Errorf("reylo: %s is no 64-bit integer", b)
+}
+
+// JSONOptional is a key a JSON object may leave out, and may hold null for. Its zero value is a key left
+// out, and one with a Value holds it, whatever Null says.
+type JSONOptional[T any] struct {
+	Value *T
+	Null  bool
+}
+
+func (o *JSONOptional[T]) UnmarshalJSON(b []byte) error {
+	*o = JSONOptional[T]{Null: string(b) == "null"}
+	if o.Null {
+		return nil
+	}
+	return json.Unmarshal(b, &o.Value)
+}
+
+func (o JSONOptional[T]) MarshalJSON() ([]byte, error) { return json.Marshal(o.Value) }
+
+// JSONSet is a MySQL SET in a ::row(…) or ::rows(…) member: its labels, which MySQL reads joined by commas.
+// One the SET doesn't have is an error.
+type JSONSet[E interface {
+	~string
+	known() bool
+}] []E
+
+func (s *JSONSet[E]) UnmarshalJSON(data []byte) error {
+	var joined string
+	if err := json.Unmarshal(data, &joined); err != nil {
+		return err
+	}
+	*s = JSONSet[E]{}
+	for _, label := range strings.Split(joined, ",") {
+		if label != "" {
+			*s = append(*s, E(label))
+		}
+	}
+	return nil
+}
+
+func (s JSONSet[E]) MarshalJSON() ([]byte, error) {
+	labels := make([]string, len(s))
+	for i, label := range s {
+		if !label.known() {
+			return nil, fmt.Errorf("reylo: the SET has no label %q", label)
+		}
+		labels[i] = string(label)
+	}
+	return json.Marshal(strings.Join(labels, ","))
+}
+
+// reyloByName puts each name's target where its column is, and skip where a column is none of theirs. A
+// statement that selects * returns its table's columns in the table's order, which can be another on
+// another database, beside any added since this code was generated.
+func reyloByName(columns, names []string, targets []any, skip any) ([]any, error) {
+	placed, found := make([]any, len(columns)), make([]bool, len(names))
+	for i, column := range columns {
+		j := i
+		if j >= len(names) || names[j] != column {
+			j = slices.Index(names, column)
+		}
+		if j < 0 {
+			placed[i] = skip
+			continue
+		}
+		if found[j] {
+			return nil, fmt.Errorf("reylo: two columns are named %q: alias one", column)
+		}
+		placed[i], found[j] = targets[j], true
+	}
+	if j := slices.Index(found, false); j >= 0 {
+		return nil, fmt.Errorf("reylo: no column is named %q: run reylo generate again on this database's schema", names[j])
+	}
+	return placed, nil
+}
+
+// reyloDiscard is the destination of a column with nothing to read.
+type reyloDiscard struct{}
+
+func (reyloDiscard) Scan(any) error { return nil }
 
 // reyloJSONArg binds a value as its JSON text, nil as JSON's null.
 func reyloJSONArg(v any) driver.Valuer { return reyloJSONValue{v} }
@@ -216,6 +348,30 @@ func reyloRawArg(v json.RawMessage) any {
 	return string(v)
 }
 
+// reyloReadObject reads each key of a JSON object into the field it names, and any other into rest.
+func reyloReadObject[V any](b []byte, rest *map[string]V, fields map[string]any) error {
+	var object map[string]json.RawMessage
+	if err := json.Unmarshal(b, &object); err != nil {
+		return err
+	}
+	others := map[string]V{}
+	for key, value := range object {
+		var other V
+		field, named := fields[key]
+		if !named {
+			field = &other
+		}
+		if err := json.Unmarshal(value, field); err != nil {
+			return fmt.Errorf("key %q: %w", key, err)
+		}
+		if !named {
+			others[key] = other
+		}
+	}
+	*rest = others
+	return nil
+}
+
 // reyloScanFunc is a column's destination in a row's Scan that reads the driver's value itself.
 type reyloScanFunc func(src any) error
 
@@ -250,6 +406,18 @@ func reyloScanIntoNull[T any](dst **T, read func(any) (T, error)) sql.Scanner {
 		*dst = &v
 		return nil
 	})
+}
+
+// reyloScanNamed fills targets from the row's columns of those names.
+func reyloScanNamed(rows *sql.Rows, names []string, targets ...any) error {
+	columns, err := rows.Columns()
+	if err != nil {
+		return err
+	}
+	if targets, err = reyloByName(columns, names, targets, reyloDiscard{}); err != nil {
+		return err
+	}
+	return rows.Scan(targets...)
 }
 
 // reyloScanOrNil fills a field whose nil is the null, a slice or raw JSON, through a reader of the
@@ -293,4 +461,35 @@ func reyloWallClockText[T time.Time | *time.Time](v T, layout string) any {
 		}
 	}
 	return nil
+}
+
+// reyloWriteObject writes a struct's fields and the keys of rest as one JSON object.
+func reyloWriteObject[V any](fields any, rest map[string]V) ([]byte, error) {
+	b, err := json.Marshal(fields)
+	if err != nil || len(rest) == 0 {
+		return b, err
+	}
+	object := map[string]any{}
+	for key, value := range rest {
+		object[key] = value
+	}
+	var named map[string]json.RawMessage
+	if err := json.Unmarshal(b, &named); err != nil {
+		return nil, err
+	}
+	for key, value := range named {
+		if _, both := rest[key]; both {
+			return nil, fmt.Errorf("reylo: AdditionalProperties holds the key %q, which has a field of its own", key)
+		}
+		object[key] = value
+	}
+	return json.Marshal(object)
+}
+
+func (label GetUserTag) known() bool {
+	switch label {
+	case "a", "b", "c":
+		return true
+	}
+	return false
 }

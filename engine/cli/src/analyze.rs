@@ -9,7 +9,8 @@ use reylo_engine_core::api::{utf16_offset, Analysis};
 use reylo_engine_core::dialect::Dialect;
 use reylo_engine_core::types::{Cardinality, DialectVersion, Diagnostic, Kind, ResultRows, StatementDescriptor};
 use reylo_engine::Failure;
-use crate::lsp::reading::Lines;
+use reylo_migrate::terminal::Stream;
+use crate::problems;
 use serde_json::{Map, Value};
 use std::collections::HashMap;
 use std::io::IsTerminal;
@@ -22,8 +23,8 @@ pub const USAGE: &str = "Usage: reylo analyze <file.sql | directory | 'glob' | -
 Prints what Reylo infers for each statement, as JSON by default, with the file
 it was read from when there are several. In a terminal each object takes one
 line where it fits; otherwise each statement takes one line. Each diagnostic
-also goes to standard error, as file:line:column and the message, with a caret
-under its place.
+also goes to standard error, laid out as tsc prints an error: its place and
+message, then the numbered line of SQL with ~ under the place.
 
 A directory is searched for .sql files, skipping node_modules, dist, build, out,
 target, coverage, hidden directories and what git ignores (unless git ignores
@@ -465,6 +466,10 @@ async fn analyze_all(target: &Target, format: Format, settings: &Settings) -> i3
     let mut flagged = false;
     // Whether a statement is printed yet, which the next one is set apart from.
     let mut shown = false;
+    // Its problems go to standard error, whichever format standard output holds. Where a person
+    // reads both on one terminal, each is set apart from the other too.
+    let mut reported = problems::Report::new(Stream::Stderr);
+    let together = settings.terminal && std::io::stderr().is_terminal();
     // The Rust crates' features, read once for each crate.
     let mut crates = std::collections::BTreeMap::new();
     // A run of one statement prints it alone, since the caller named its file; a run of several
@@ -490,9 +495,7 @@ async fn analyze_all(target: &Target, format: Format, settings: &Settings) -> i3
         // there they would not be every read.
         if let Some(analysis) = analysis.as_ref().filter(|_| descriptor.diagnostics.is_empty()) {
             if let Ok(planned) = window.scans(session, &input.sql, analysis).await {
-                for line in crate::scans::reported(dialect, input.file.as_deref(), &input.sql, &planned.scans, true) {
-                    eprintln!("{line}");
-                }
+                reported.problems(input.file.as_deref(), &input.sql, crate::scans::problems(dialect, &input.sql, &planned.scans));
                 if let Some(capabilities) = descriptor.capabilities.as_mut().filter(|c| !c.tables_unknown() && !c.foreign_key_writes) {
                     capabilities.reads = planned.reads;
                 }
@@ -502,9 +505,13 @@ async fn analyze_all(target: &Target, format: Format, settings: &Settings) -> i3
         // could not analyze the statement.
         let analyzed = analysis.filter(|_| matches!(format, Format::TypeScript | Format::Rust)).and_then(|analysis| serde_json::to_value(&analysis).ok());
         flagged |= !descriptor.diagnostics.is_empty();
-        report(input.file.as_deref(), &input.sql, &descriptor.diagnostics);
+        reported.problems(input.file.as_deref(), &input.sql, problems::errors(&input.sql, &descriptor.diagnostics));
         // Two statements a person reads are a blank line apart; a pipe takes a line each.
-        let gap = shown && (format != Format::Json || settings.terminal);
+        let gap = match format {
+            Format::Json => shown && settings.terminal,
+            Format::Yaml => false,
+            Format::TypeScript | Format::Rust => shown,
+        } || (together && reported.ends_in_problem());
         let file = input.file.as_deref().filter(|_| several);
         let header = file.map(|file| format!("// {file}\n")).unwrap_or_default();
         match format {
@@ -517,15 +524,15 @@ async fn analyze_all(target: &Target, format: Format, settings: &Settings) -> i3
                     line.extend(fields);
                 }
                 let line = Value::Object(line);
+                if gap {
+                    println!();
+                }
                 if format == Format::Yaml {
                     if at > 0 {
                         println!("---");
                     }
                     print!("{}", crate::yaml::document(&line));
                 } else {
-                    if gap {
-                        println!();
-                    }
                     println!("{}", if settings.terminal { crate::compact_json::compact(&line) } else { line.to_string() });
                 }
                 shown = true;
@@ -564,6 +571,9 @@ async fn analyze_all(target: &Target, format: Format, settings: &Settings) -> i3
                     }
                 }
             }
+        }
+        if together {
+            reported.interrupted();
         }
     }
     i32::from(flagged)
@@ -676,48 +686,6 @@ pub(crate) fn failed_at(file: Option<&str>, failure: &Failure) -> String {
     }
 }
 
-/// Each diagnostic on standard error as a compiler writes one, `file:line:column: message`, with its
-/// line below it and a caret under its place, whichever format standard output holds.
-fn report(file: Option<&str>, sql: &str, diagnostics: &[Diagnostic]) {
-    for line in reported(file, sql, diagnostics) {
-        eprintln!("{line}");
-    }
-}
-
-/// The lines [`report`] writes. A line ends at `\n`, `\r\n` or a lone `\r`, as the language server
-/// counts them, the column counts characters, and a place that runs past its line is marked to the
-/// line's end.
-pub(crate) fn reported(file: Option<&str>, sql: &str, diagnostics: &[Diagnostic]) -> Vec<String> {
-    diagnostics.iter().flat_map(|d| placed(file, sql, byte_offset(sql, d.start), byte_offset(sql, d.end), &d.message, |marks| marks)).collect()
-}
-
-/// The lines of one message about the bytes `start..end` of `sql`: `file:line:column: message`,
-/// the line, and the marks under the place, which `mark` may paint.
-pub(crate) fn placed(file: Option<&str>, sql: &str, start: usize, end: usize, message: &str, mark: impl Fn(String) -> String) -> Vec<String> {
-    let lines = Lines::new(sql);
-    let end = end.max(start);
-    let (line, range) = lines.line(sql, start);
-    let (line_start, line_end) = (range.start, range.end.max(start));
-    let column = sql[line_start..start].chars().count() + 1;
-    // A tab before the place stays a tab, so the caret lines up where the terminal puts it.
-    let lead: String = sql[line_start..start].chars().map(|c| if c == '\t' { '\t' } else { ' ' }).collect();
-    let marks = sql[start..end.min(line_end)].chars().count().max(1);
-    vec![format!("{}:{}:{column}: {message}", file.unwrap_or("<statement>"), line + 1), format!("  {}", sql[line_start..line_end].trim_end_matches(['\r', '\n'])), format!("  {lead}{}", mark("^".repeat(marks)))]
-}
-
-/// The UTF-8 byte offset of a UTF-16 offset into `text`, as a diagnostic counts its place: the
-/// inverse of [`utf16_offset`], clamped to the text's end.
-fn byte_offset(text: &str, utf16: usize) -> usize {
-    let mut units = 0;
-    for (byte, c) in text.char_indices() {
-        if units >= utf16 {
-            return byte;
-        }
-        units += c.len_utf16();
-    }
-    text.len()
-}
-
 /// A parameter nothing in the statement types is an error at its first use, unless the project
 /// file says `allow_untyped_params: true`, as the type check says it (src/module-types.ts). A statement
 /// the engine refused already was not analyzed to its end, and is not asked.
@@ -822,19 +790,5 @@ mod tests {
             }).await;
         }
         assert_eq!(opened, [1, 2, 3, 4, 5, 2]);
-    }
-
-    #[test]
-    fn a_report_counts_every_line_end() {
-        let at = |sql: &str, offset: usize| {
-            let start = utf16_offset(sql, offset);
-            reported(Some("q.sql"), sql, &[Diagnostic { message: "here".into(), start, end: start + 1, code: None }])
-        };
-        for sql in ["select 1\nfrom t\nwhere x", "select 1\r\nfrom t\r\nwhere x", "select 1\rfrom t\rwhere x"] {
-            assert_eq!(at(sql, sql.find('x').unwrap()), ["q.sql:3:7: here", "  where x", "        ^"], "{sql:?}");
-            assert_eq!(at(sql, sql.find("from").unwrap()), ["q.sql:2:1: here", "  from t", "  ^"], "{sql:?}");
-        }
-        // A place at a line's end is marked there.
-        assert_eq!(at("select 1\r\nx", 8), ["q.sql:1:9: here", "  select 1", "          ^"]);
     }
 }

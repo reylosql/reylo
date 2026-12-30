@@ -4,6 +4,7 @@ package db
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -50,6 +51,8 @@ func (q DatesInJSONQuery) Queue(b *pgx.Batch) *Queued[DatesInJSONRow] {
 }
 
 func scanDatesInJSONRow(row pgx.CollectableRow) (r DatesInJSONRow, err error) {
-	err = row.Scan(reyloScanInto(&r.Doc, reyloParseJSON[DatesInJSONDoc]))
+	if err = row.Scan(reyloScanInto(&r.Doc, reyloParseJSON[DatesInJSONDoc])); err != nil {
+		err = fmt.Errorf("dates_in_json.sql: %w", err)
+	}
 	return
 }

@@ -51,6 +51,7 @@ type Type struct {
 	Infinity     bool        `json:"infinity"`
 	NaN          bool        `json:"nan"`
 	Distinct     bool        `json:"distinct"`
+	Offset       bool        `json:"offset"`   // whether each time of day keeps a UTC offset beside it
 	Encoding     string      `json:"encoding"` // a string's character set, where it isn't any Unicode text
 	Size         *Size       `json:"size"`     // how many elements an array holds, or characters or bytes a string or bytes do
 	Element      *Slot       `json:"element"`
@@ -60,6 +61,8 @@ type Type struct {
 	// A JSON value's: the JSON Schema every value satisfies, of a document a statement builds the
 	// JSON its database writes there. Without one, any JSON.
 	Schema json.RawMessage `json:"schema"`
+	// Whether the type is a SQLite column's declaration's (readDeclared), to which no value is held.
+	declared bool
 }
 
 // Size is how many elements, characters or bytes a value holds: exactly Exact, or at most Max, where known.

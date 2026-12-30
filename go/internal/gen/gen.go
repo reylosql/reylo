@@ -10,6 +10,7 @@ import (
 	"errors"
 	"flag"
 	"fmt"
+	"go/build"
 	"go/parser"
 	"go/token"
 	"io"
@@ -94,7 +95,7 @@ func Main(name string, args []string, stdout, stderr io.Writer) int {
 			return 1
 		}
 	}
-	written, failedDirs := 0, 0
+	proj, written, failedDirs := newProjects(), 0, 0
 	for _, d := range dirs {
 		// A directory whose .sql files are all gone keeps nothing this generator wrote for them.
 		outs := map[string][]byte{}
@@ -104,7 +105,11 @@ func Main(name string, args []string, stdout, stderr io.Writer) int {
 			for _, f := range d.files {
 				ds = append(ds, descs[f])
 			}
-			if outs, err = Generate(t, d.name, d.files, ds); err == nil {
+			var codecs Codecs
+			if codecs, err = proj.codecs(d.path); err == nil {
+				outs, err = Generate(t, codecs, d.name, d.files, ds)
+			}
+			if err == nil {
 				err = foreign(d.path, outs)
 			}
 		}
@@ -130,9 +135,14 @@ func Main(name string, args []string, stdout, stderr io.Writer) int {
 	return 0
 }
 
-// Generate writes one package's files from its statements' descriptors, keyed by file name.
-func Generate(t target, pkgName string, files []string, descs []Descriptor) (map[string][]byte, error) {
+// Generate writes one package's files from its statements' descriptors, keyed by file name, with the
+// Go types its project's file names.
+func Generate(t target, codecs Codecs, pkgName string, files []string, descs []Descriptor) (map[string][]byte, error) {
+	if err := codecs.check(t); err != nil {
+		return nil, err
+	}
 	p := newPkg(pkgName, t)
+	p.codecs = codecs
 	outs := map[string][]byte{}
 	var errs []error
 	// Every statement's own names first, then the database's enums, so that a type nested in one
@@ -147,6 +157,12 @@ func Generate(t target, pkgName string, files []string, descs []Descriptor) (map
 		if p.dialect == "" {
 			p.dialect = d.Dialect.Name
 		}
+		if p.dialect == "sqlite" {
+			readDeclared(d.Params, true)
+			if d.Result != nil {
+				readDeclared(d.Result.Columns, false)
+			}
+		}
 		q := query{source: filepath.Base(path), name: exported(strings.TrimSuffix(filepath.Base(path), ".sql")), desc: d}
 		if err := q.declare(p); err != nil {
 			errs = append(errs, fmt.Errorf("%s: %w", path, err))
@@ -155,9 +171,9 @@ func Generate(t target, pkgName string, files []string, descs []Descriptor) (map
 		queries = append(queries, q)
 	}
 	for _, q := range queries {
-		p.reserveEnums(q.desc.Params)
+		p.reserveNames(q.desc.Params)
 		if q.desc.Result != nil {
-			p.reserveEnums(q.desc.Result.Columns)
+			p.reserveNames(q.desc.Result.Columns)
 		}
 	}
 	for _, q := range queries {
@@ -166,7 +182,7 @@ func Generate(t target, pkgName string, files []string, descs []Descriptor) (map
 			errs = append(errs, fmt.Errorf("%s: %w", filepath.Join(filepath.Dir(files[0]), q.source), err))
 			continue
 		}
-		outs[q.source+".go"] = src
+		outs[goFile(q.source)] = src
 	}
 	if len(errs) > 0 {
 		return nil, errors.Join(errs...)
@@ -177,6 +193,20 @@ func Generate(t target, pkgName string, files []string, descs []Descriptor) (map
 	}
 	outs["reylo.go"] = shared
 	return outs, nil
+}
+
+// goFile is the name of the file a statement's code is written to. Go takes a system's or a processor's
+// name at the end of a file's, before its first dot, for the only one to build it on, as it would
+// maintenance_windows.sql.go's, which an underscore after it prevents.
+func goFile(source string) string {
+	none := build.Context{GOOS: "none", GOARCH: "none", OpenFile: func(string) (io.ReadCloser, error) {
+		return io.NopCloser(strings.NewReader("package p")), nil
+	}}
+	name := source + ".go"
+	if built, err := none.MatchFile("", name); err == nil && !built {
+		name = strings.Replace(name, ".", "_.", 1)
+	}
+	return name
 }
 
 type dir struct {
@@ -212,7 +242,8 @@ func inputs(args []string) ([]*dir, error) {
 		}
 		d := &dir{path: path}
 		for _, e := range entries {
-			if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") {
+			// Go builds no file whose name starts with an underscore or a dot.
+			if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") && !strings.HasPrefix(e.Name(), "_") && !strings.HasPrefix(e.Name(), ".") {
 				d.files = append(d.files, filepath.Join(path, e.Name()))
 			}
 		}

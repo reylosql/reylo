@@ -93,7 +93,7 @@ func TestInDocument(t *testing.T) {
 		{sqlLib, "mysql", &Type{Kind: "enum", Of: &Type{Kind: "boolean"}, Values: []EnumValue{{Value: "true"}}}, true, "bool"},
 		{sqlLib, "mysql", &Type{Kind: "array", Label: "bit", Element: element(&Type{Kind: "boolean"})}, true, "string"},
 		{pgx, "postgres", &Type{Kind: "array", Element: element(&Type{Kind: "enum", Of: &Type{Kind: "string"}, Values: []EnumValue{{Value: "a"}}})}, false, "[]QC"},
-		{pgx, "postgres", &Type{Kind: "array", Element: element(&Type{Kind: "json"})}, false, "column \"c\" is an array of JSON documents"},
+		{pgx, "postgres", &Type{Kind: "array", Element: element(&Type{Kind: "json"})}, false, "[]json.RawMessage"},
 		{sqlLib, "mysql", &Type{Kind: "instant"}, true, "string"},
 		{pgx, "postgres", &Type{Kind: "date"}, true, "string"},
 		{pgx, "postgres", &Type{Kind: "struct", Label: "inet"}, true, "string"},
@@ -102,8 +102,8 @@ func TestInDocument(t *testing.T) {
 		{pgx, "postgres", &Type{Kind: "integer", Bits: 32, Label: "oid"}, false, "int32"},
 		{pgx, "postgres", &Type{Kind: "array", Label: "bit", Element: element(&Type{Kind: "boolean"})}, false, "column \"c\" is bit"},
 		{pgx, "postgres", &Type{Kind: "array", Label: "bit", Element: element(&Type{Kind: "boolean"})}, true, "string"},
-		{pgx, "postgres", &Type{Kind: "array", Element: element(&Type{Kind: "enum", Label: "public.role"})}, false, "column \"c\" is an array of the enum public.role"},
-		{pgx, "postgres", &Type{Kind: "struct", Label: "public.point", Fields: []Slot{{Name: "x", Type: &Type{Kind: "integer", Bits: 32}}}}, false, "column \"c\" is the composite public.point"},
+		{pgx, "postgres", &Type{Kind: "array", Element: element(&Type{Kind: "enum", Label: "public.role"})}, false, "[]Role"},
+		{pgx, "postgres", &Type{Kind: "struct", Label: "public.point", Fields: []Slot{{Name: "x", Type: &Type{Kind: "integer", Bits: 32}, Nullable: true}}}, false, "Point"},
 		{pgx, "postgres", &Type{Kind: "struct", Label: "public.point", Fields: []Slot{{Name: "x", Type: &Type{Kind: "integer", Bits: 32}}}}, true, "QC"},
 		{sqlLib, "mysql", &Type{Kind: "array", Label: "set", Distinct: true, Element: element(&Type{Kind: "enum"})}, true, "string"},
 		{pgx, "postgres", &Type{Kind: "array", Distinct: true, Element: element(&Type{Kind: "enum", Of: &Type{Kind: "string"}, Values: []EnumValue{{Value: "a"}}})}, true, "[]QC"},
@@ -115,6 +115,7 @@ func TestInDocument(t *testing.T) {
 		{sqlLib, "mysql", &Type{Kind: "never"}, false, "column \"c\" is never, which holds no value and has no Go type"},
 		{sqlLib, "mysql", &Type{Kind: "never"}, true, "column \"c\" is never, which holds no value and has no Go type"},
 		{sqlLib, "sqlite", &Type{Kind: "never"}, true, "column \"c\" is never, which holds no value and has no Go type"},
+		{sqlLib, "mysql", &Type{Kind: "struct", Fields: []Slot{{Name: "spot", Type: &Type{Kind: "geometry", Label: "point"}}}}, false, "column \"c\"'s key \"spot\" is a MySQL geometry"},
 		{sqlLib, "mysql", &Type{Kind: "struct", Fields: []Slot{{Name: "role", Type: &Type{Kind: "string"}, Optional: true}}}, false, "column \"c\"'s member role? takes its column's default"},
 	} {
 		p := newPkg("db", c.target)
@@ -126,6 +127,47 @@ func TestInDocument(t *testing.T) {
 		}
 		if !strings.HasPrefix(got, c.want) {
 			t.Errorf("%s %s %+v (in JSON %v): got %q, want %q", c.target, c.dialect, *c.typ, c.inJSON, got, c.want)
+		}
+	}
+}
+
+// TestRowParameterBytesMember types a row parameter's binary member as bytes that write the text its
+// statement decodes: hex on MySQL and SQLite, bytea's own on Postgres.
+func TestRowParameterBytesMember(t *testing.T) {
+	for _, c := range []struct {
+		target        target
+		dialect, uses string
+	}{{sqlLib, "mysql", "JSONBytesHex"}, {sqlLib, "sqlite", "JSONBytesHex"}, {pgx, "postgres", "JSONBytes"}} {
+		p := newPkg("db", c.target)
+		p.dialect = c.dialect
+		m := &mapper{pkg: p, file: newFile("q.sql"), query: "Q"}
+		at := place{name: "files", where: "parameter :files", param: true}
+		row := &Type{Kind: "array", Element: &Slot{Type: &Type{Kind: "struct", Fields: []Slot{{Name: "body", Type: &Type{Kind: "bytes"}}, {Name: "note", Type: &Type{Kind: "bytes"}, Nullable: true}}}}}
+		if _, err := m.goType(row, at); err != nil || !p.uses[c.uses] || !strings.Contains(m.file.decls[0], "Body JSONBytes") || !strings.Contains(m.file.decls[0], "Note *JSONBytes") {
+			t.Errorf("%s: %v %v\n%s", c.dialect, err, p.uses, m.file.decls)
+		}
+	}
+}
+
+// TestRowParameterSetMember types a MySQL SET member as a slice of its labels, whose check is written
+// once however often a statement uses them, and one whose labels aren't known as its text.
+func TestRowParameterSetMember(t *testing.T) {
+	set := func(values ...EnumValue) *Type {
+		return &Type{Kind: "array", Label: "set", Distinct: true, Element: &Slot{Type: &Type{Kind: "enum", Of: &Type{Kind: "string"}, Values: values}}}
+	}
+	p := newPkg("db", sqlLib)
+	p.dialect = "mysql"
+	m := &mapper{pkg: p, file: newFile("q.sql"), query: "Q"}
+	at := place{name: "posts", where: "parameter :posts", param: true}
+	labels := []EnumValue{{Value: "a"}, {Value: "it's"}}
+	row := &Type{Kind: "array", Element: &Slot{Type: &Type{Kind: "struct", Fields: []Slot{{Name: "tags", Type: set(labels...)}, {Name: "tag", Type: set(labels...), Nullable: true}, {Name: "old", Type: set()}}}}}
+	if _, err := m.goType(row, at); err != nil {
+		t.Fatal(err)
+	}
+	src := strings.Join(m.file.decls, "\n") + labelChecks(p)
+	for want, n := range map[string]int{"Tags JSONSet[QTag] ": 1, "Tag *JSONSet[QTag] ": 1, "Old string ": 1, "known() bool": 1, `case "a", "it's":`: 1, "type QTag string": 1} {
+		if strings.Count(src, want) != n {
+			t.Errorf("%q is there %d times, not %d:\n%s", want, strings.Count(src, want), n, src)
 		}
 	}
 }
@@ -220,15 +262,23 @@ func TestSchemaType(t *testing.T) {
 		{pgx, `{"type": "object", "additionalProperties": {"type": ["string", "null"]}}`, "map[string]*string"},
 		{pgx, `{"type": "object", "properties": {"id": {"type": "integer", "format": "int32"}}, "required": ["id"], "additionalProperties": false}`, "QC"},
 		{pgx, `{"$comment": "pg type ltree2"}`, "json.RawMessage"},
-		// A CHECK's numbers, listed with no type, which a document may write 1.0 for 1.
-		{pgx, `{"enum": [1, 2]}`, "json.Number"},
+		// What a CHECK's schema may admit: keys an object doesn't name, an integer of no stated range
+		// (1.0, or past 64 bits), and text beside a number that is no float's NaN.
+		{pgx, `{"type": "object", "properties": {"a": {"type": "string"}}, "additionalProperties": true}`, "QC"},
+		{pgx, `{"type": "object", "additionalProperties": true}`, "map[string]json.RawMessage"},
+		{pgx, `{"enum": [1, 2]}`, "JSONInt"},
 		{pgx, `{"enum": [1, 2.5]}`, "JSONFloat"},
-		// What a CHECK's schema may admit: an integer of no stated range (1.0, or past 64 bits), text
-		// beside a number that is no float's NaN, and keys an object doesn't name.
-		{sqlLib, `{"type": "integer"}`, "json.Number"},
-		{sqlLib, `{"type": "integer", "minimum": 1}`, "json.Number"},
+		// Keys Go has no field for: two that are one name, one no tag holds, and a method's name.
+		{pgx, `{"type": "object", "properties": {"type": {}, "@type": {}}, "additionalProperties": true}`, "json.RawMessage"},
+		{pgx, `{"type": "object", "properties": {"👍": {}}, "additionalProperties": true}`, "json.RawMessage"},
+		{pgx, `{"type": "object", "properties": {"marshal_json": {}}, "additionalProperties": true}`, "json.RawMessage"},
+		{sqlLib, `{"type": "integer"}`, "JSONInt"},
+		{sqlLib, `{"type": "integer", "minimum": 1}`, "JSONInt"},
+		{sqlLib, `{"type": "integer", "minimum": 1, "maximum": 5}`, "JSONInt"},
+		{sqlLib, `{"type": "integer", "minimum": 0.5, "maximum": 9223372036854775807}`, "JSONInt"},
+		{sqlLib, `{"type": "integer", "minimum": 0, "maximum": 18446744073709551615}`, "uint64"},
+		{sqlLib, `{"type": "integer", "minimum": -1, "maximum": 1e30}`, "json.Number"},
 		{pgx, `{"anyOf": [{"type": "number", "format": "double"}, {"enum": ["auto"]}]}`, "json.RawMessage"},
-		{pgx, `{"type": "object", "properties": {"a": {"type": "string"}}}`, "json.RawMessage"},
 	} {
 		p := newPkg("db", c.target)
 		p.dialect = "postgres"
@@ -259,5 +309,295 @@ func TestListOfLists(t *testing.T) {
 	got, err := m.goType(&Type{Kind: "json", Schema: []byte(schema)}, place{name: "aliases", where: `column "aliases"`})
 	if err != nil || !strings.HasSuffix(got, "[][]QAlias") {
 		t.Errorf("got %q, %v", got, err)
+	}
+}
+
+func TestCodecTypes(t *testing.T) {
+	c := Codecs{Decimal: shopspring, UUID: "uuid.UUID", Duration: "time.Duration", Inet: "net/netip.Addr"}
+	array := func(of *Type) *Type { return &Type{Kind: "array", Element: &Slot{Type: of}} }
+	for _, test := range []struct {
+		typ         *Type
+		named, bare string // with those types, and with none
+		imported    string // by the first
+	}{
+		{&Type{Kind: "decimal", Label: "numeric"}, "decimal.Decimal", "pgtype.Numeric", "github.com/shopspring/decimal"},
+		{array(&Type{Kind: "decimal", Label: "numeric"}), "[]decimal.Decimal", "[]pgtype.Numeric", "github.com/shopspring/decimal"},
+		{&Type{Kind: "uuid", Label: "uuid"}, "uuid.UUID", "uuid.UUID", "uuid"},
+		{&Type{Kind: "duration", Label: "interval"}, "time.Duration", "pgtype.Interval", "time"},
+		{array(&Type{Kind: "duration", Label: "interval"}), "[]time.Duration", "[]pgtype.Interval", "time"},
+		{&Type{Kind: "union", Label: "inet"}, "netip.Addr", "netip.Prefix", "net/netip"},
+		{&Type{Kind: "union", Label: "cidr"}, "netip.Prefix", "netip.Prefix", "net/netip"},
+		{&Type{Kind: "time", Label: "time"}, "pgtype.Time", "pgtype.Time", pgtypePath},
+		{&Type{Kind: "time", Label: "timetz", Offset: true}, "", "", ""},
+		{&Type{Kind: "json", Schema: []byte(`{"type":"number","format":"decimal"}`)}, "decimal.Decimal", "pgtype.Numeric", "github.com/shopspring/decimal"},
+		{&Type{Kind: "json", Schema: []byte(`{"type":"string","format":"uuid"}`)}, "uuid.UUID", "uuid.UUID", "uuid"},
+	} {
+		for want, codecs := range map[string]Codecs{test.named: c, test.bare: {}} {
+			p := newPkg("db", pgx)
+			p.dialect, p.codecs = "postgres", codecs
+			m := &mapper{pkg: p, file: newFile("q.sql"), query: "Q"}
+			got, err := m.goType(test.typ, place{name: "x", where: `column "x"`})
+			if got != want || (err != nil) != (want == "") {
+				t.Errorf("%s %s: got %q, %v, want %q", test.typ.Kind, test.typ.Label, got, err, want)
+			}
+			if codecs != (Codecs{}) && test.imported != "" && !m.file.imports[test.imported] {
+				t.Errorf("%s: imports %v, not %s", test.named, m.file.imports, test.imported)
+			}
+			if test.named == test.bare {
+				break
+			}
+		}
+	}
+	if err := (Codecs{Instant: pgtypePath + ".Timestamptz"}).check(sqlLib); err == nil || !strings.Contains(err.Error(), "go.codecs.instant") {
+		t.Errorf("pgx's own type on database/sql: %v", err)
+	}
+	if err := c.check(sqlLib); err != nil {
+		t.Error(err)
+	}
+}
+
+// Two statements whose JSON or whose values are the same, under one name, share a type, each under its
+// own statement's name; another shape, or another name, is another type.
+func TestSharedTypes(t *testing.T) {
+	settings := func(themes string) *Type {
+		return &Type{Kind: "json", Schema: []byte(`{"type":"object","properties":{"theme":{"enum":[` + themes + `]},"x":{}},"required":["theme"],"additionalProperties":false}`)}
+	}
+	statement := func(name string, param string, themes string) Descriptor {
+		return Descriptor{Dialect: Dialect{Name: "postgres"}, SQL: "select 1", Params: []Slot{{Name: param, Type: settings(themes)}}}
+	}
+	names := []string{"a.sql", "b.sql", "c.sql", "d.sql", "e.sql"}
+	outs, err := Generate(pgx, Codecs{}, "db", names, []Descriptor{
+		statement("a", "settings", `"light","dark"`), statement("b", "settings", `"dark","light"`), statement("c", "settings", `"light"`), statement("d", "prefs", `"light","dark"`),
+		{Dialect: Dialect{Name: "postgres"}, SQL: "select 1", Params: []Slot{{Name: "ids", Type: &Type{Kind: "json", Schema: []byte(`{"type":"array","items":{"type":"integer"}}`)}}}},
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for name, wants := range map[string][]string{
+		"a.sql.go": {"type ASettings struct", "type ATheme string", `"encoding/json"`},
+		"b.sql.go": {"type BSettings = ASettings", "type BTheme = ATheme", "Settings BSettings", `BThemeDark  BTheme = "dark"`},
+		"c.sql.go": {"type CSettings struct", "type CTheme string"},
+		"d.sql.go": {"type DPrefs struct", "type DTheme = ATheme"},
+		"e.sql.go": {"IDs []int64", "reyloJSONArg(reyloOrEmpty(q.IDs))"},
+	} {
+		for _, want := range wants {
+			if !strings.Contains(string(outs[name]), want) {
+				t.Errorf("%s has no %s:\n%s", name, want, outs[name])
+			}
+		}
+	}
+	if strings.Contains(string(outs["b.sql.go"]), `"encoding/json"`) {
+		t.Errorf("b.sql.go imports what only its alias's fields need:\n%s", outs["b.sql.go"])
+	}
+}
+
+// A SQLite column that isn't STRICT has the type its declaration means, or an error that names the
+// casts to what it may hold.
+func TestDeclaredTypes(t *testing.T) {
+	if err := undecided(&Type{Kind: "union", Label: "date"}, place{name: "1", where: "parameter :1", param: true}); !strings.Contains(err.Error(), "as cast(?1 as text)") {
+		t.Error(err)
+	}
+	loose := func(label string) *Type {
+		return &Type{Kind: "union", Label: label}
+	}
+	for _, c := range []struct {
+		typ           *Type
+		column, param string
+	}{
+		{loose("INTEGER"), "int64", "int64"}, {loose("unsigned big int"), "int64", "int64"}, {loose("tinyint(1)"), "int64", "int64"},
+		{loose("TEXT"), "string", "string"}, {loose("varchar(20)"), "string", "string"}, {loose("clob"), "string", "string"},
+		{loose("BLOB"), "[]byte", "[]byte"}, {loose("REAL"), "float64", "float64"}, {loose("double precision"), "float64", "float64"}, {loose("float"), "float64", "float64"},
+		{loose("BOOLEAN"), "bool", "bool"}, {loose("bool"), "bool", "bool"},
+		{loose("DATE"), "time.Time", "as cast(:x as text), or cast(:x as integer) for Unix time"}, {loose("datetime"), "time.Time", ":x is declared datetime"},
+		{loose("timestamp (3)"), "time.Time", ""}, {loose("timestamp with time zone"), "time.Time", ""}, {loose("uuid"), "uuid.UUID", "or cast(:x as blob) for its 16 bytes"},
+		{loose("TIME"), "as cast(x as text), or cast(x as integer) for Unix time", ""}, {loose("json"), "as cast(x as text), or cast(x as real) for a number", ""},
+		{loose("decimal(10,2)"), "is declared decimal(10,2), which can hold an integer, a real, text or bytes: cast it in the statement to the one it holds, as cast(x as real), or cast(x as integer) for whole numbers", ""},
+		{loose("numeric"), "or cast(x as text) for a date or other text", ""}, {loose(""), "is one of several types, by its value", ""},
+		{loose("bytea"), "as cast(x as blob)", ""}, {&Type{Kind: "string", Label: "date"}, "time.Time", "string"}, {&Type{Kind: "string", Label: "uuid"}, "uuid.UUID", "string"}, {&Type{Kind: "bytes", Label: "uuid"}, "uuid.UUID", "[]byte"}, {&Type{Kind: "string", Label: "TEXT"}, "string", "string"},
+	} {
+		for param, want := range map[bool]string{false: c.column, true: c.param} {
+			slots := []Slot{{Name: "x", Type: c.typ}}
+			readDeclared(slots, param)
+			p := newPkg("db", sqlLib)
+			p.dialect = "sqlite"
+			m := &mapper{pkg: p, file: newFile("q.sql"), query: "Q"}
+			at := place{name: "x", where: `column "x"`, param: param}
+			if param {
+				at.where = "parameter :x"
+			}
+			got, err := m.goType(slots[0].Type, at)
+			if err != nil {
+				got = err.Error()
+			}
+			if err == nil && got != want || err != nil && !strings.Contains(got, want) {
+				t.Errorf("%s %s, parameter %v: %s, want %s", c.typ.Kind, c.typ.Label, param, got, want)
+			}
+		}
+	}
+}
+
+// TestCompositeTypes declares a composite once for the package, named after it, and refuses a table's row,
+// whose columns another database may hold in another order, and what no reader here reads.
+func TestCompositeTypes(t *testing.T) {
+	text := &Type{Kind: "string", Label: "text"}
+	row := func(label string, nullable bool, names ...string) *Type {
+		c := &Type{Kind: "struct", Label: label}
+		for _, n := range names {
+			c.Fields = append(c.Fields, Slot{Name: n, Type: text, Nullable: nullable})
+		}
+		return c
+	}
+	list := func(t *Type) *Type { return &Type{Kind: "array", Element: &Slot{Type: t, Nullable: true}} }
+	mood := &Type{Kind: "enum", Label: "public.mood", Of: &Type{Kind: "string"}, Values: []EnumValue{{Value: "sad"}}}
+	p := newPkg("db", pgx)
+	p.dialect = "postgres"
+	for _, c := range []struct {
+		typ  *Type
+		want string
+	}{
+		{row("public.address", true, "street", "zip"), "Address"},
+		{row("public.address", true, "street", "zip"), "Address"},
+		{list(row("public.address", true, "street", "zip")), "[]*Address"},
+		{row("crm.address", true, "street"), "CrmAddress"},
+		{row("public.crm_address", true, "street"), "the composites crm.address and public.crm_address are both the Go type CrmAddress: read each from a package of its own"},
+		{row("public.users", false, "id"), `column "c" is public.users, whose fields Postgres sends by position alone`},
+		{row("record", true, "first", "last"), `column "c" is record, whose fields Postgres sends by position alone`},
+		{row("public.pair", true, "a b", "a_b"), `column "c" has the fields "a b" and "a_b", which are both the Go field AB`},
+		{row("public.keys", true, "a,b"), `column "c": encoding/json cannot represent "a,b"`},
+		{&Type{Kind: "struct", Label: "public.deep", Fields: []Slot{{Name: "tags", Type: list(list(text)), Nullable: true}}}, `column "c"'s field "tags" is an array of arrays`},
+		{list(list(mood)), `column "c" is an array of arrays`},
+		{list(list(text)), "[][]*string"},
+		{&Type{Kind: "bytes", Label: "macaddr"}, "net.HardwareAddr"},
+	} {
+		m := &mapper{pkg: p, file: newFile("q.sql"), query: "Q"}
+		got, err := m.goType(c.typ, place{name: "c", where: `column "c"`})
+		if err != nil {
+			got = err.Error()
+		}
+		if !strings.HasPrefix(got, c.want) {
+			t.Errorf("%s: got %q, want %q", c.typ.Label, got, c.want)
+		}
+	}
+}
+
+// TestSelectsAll finds each statement that may return a table's columns in the table's order.
+func TestSelectsAll(t *testing.T) {
+	for sql, want := range map[string]bool{
+		"select * from users": true, "select u.*, 1 as one from users u": true, "SELECT DISTINCT *\nFROM users": true, "insert into users (id) values (1) returning *": true,
+		"select /* all */ * from users": true, "select * -- all\nfrom users": true, "with u as (select * from users) select id from u": true, "table users": true, "/* all */ TABLE users": true, "with c as (select 1) table users": true, "select t.id from json_table(:doc, '$[*]' columns (id int path '$.id')) t": false, "delete from users output deleted.* where id = 1": true,
+		"select * except (id) from users": true, "select x.*;": true,
+		"select count(*) as total from users": false, "select price * quantity as total from items": false, "select 2 * :n as twice": false, "/* a comment */ select id from users": false, "select count( * ) from users": false,
+	} {
+		if got := selectsAll.MatchString(sql); got != want {
+			t.Errorf("%s: %v", sql, got)
+		}
+	}
+}
+
+// TestVectors reads a vector as floats on each database that has one, and binds MySQL's as the text its
+// statement's to_vector takes.
+func TestVectors(t *testing.T) {
+	vector := &Type{Kind: "array", Label: "vector", Element: &Slot{Type: &Type{Kind: "float", MantissaBits: 23}}}
+	for _, c := range []struct {
+		target             target
+		dialect, read, arg string
+	}{
+		{pgx, "postgres", "reyloScanAs(&r.C, reyloReadVector)", "reyloArg(reyloOrEmpty(q.C), reyloWriteVector)"},
+		{sqlLib, "mysql", "reyloScanInto(&r.C, reyloParseMySQLVector)", "reyloVectorText(reyloOrEmpty(q.C))"},
+	} {
+		p := newPkg("db", c.target)
+		p.dialect = c.dialect
+		m := &mapper{pkg: p, file: newFile("q.sql"), query: "Q"}
+		typ, err := m.goType(vector, place{name: "c", where: `column "c"`})
+		if err != nil || typ != "[]float32" {
+			t.Fatalf("%s: %q %v", c.dialect, typ, err)
+		}
+		slot := Slot{Name: "c", Type: vector}
+		if read := m.scan(column{field: "C", typ: typ, slot: slot}); read != c.read {
+			t.Errorf("%s reads with %s, want %s", c.dialect, read, c.read)
+		}
+		if arg := m.bind(slot, typ, "q.C"); arg != c.arg {
+			t.Errorf("%s binds %s, want %s", c.dialect, arg, c.arg)
+		}
+	}
+}
+
+// TestStoredRow types a composite's fields by the database's types alone, so that its struct is the same
+// whichever statement is read first, the row of a table that takes a null in every column included.
+func TestStoredRow(t *testing.T) {
+	stored := &Type{Kind: "struct", Label: "public.prefs", Fields: []Slot{
+		{Name: "doc", Type: &Type{Kind: "json", Label: "jsonb", Schema: []byte(`{"type":"object","properties":{"id":{"type":"string","format":"uuid"}}}`)}, Nullable: true},
+		{Name: "theme", Type: &Type{Kind: "enum", Of: &Type{Kind: "string", Label: "text"}, Values: []EnumValue{{Value: "dark"}}}, Nullable: true},
+		{Name: "all", Type: &Type{Kind: "array", Label: "_text", Element: &Slot{Type: &Type{Kind: "enum", Of: &Type{Kind: "string", Label: "text"}, Values: []EnumValue{{Value: "dark"}}}, Nullable: true}}, Nullable: true},
+		{Name: "place", Type: &Type{Kind: "array", Label: "public.place", Element: &Slot{Type: &Type{Kind: "float", MantissaBits: 23}}}, Nullable: true},
+	}}
+	p := newPkg("db", pgx)
+	p.dialect = "postgres"
+	m := &mapper{pkg: p, file: newFile("q.sql"), query: "Q"}
+	if got, err := m.goType(stored, place{name: "p", where: `column "p"`}); err != nil || got != "Prefs" {
+		t.Fatalf("%s %v", got, err)
+	}
+	decl := p.composites["Prefs"].decl
+	for _, want := range []string{"Doc json.RawMessage ", "Theme *string ", "All []*string ", "Place []float32 ", "&v.Place, reyloReadVector)"} {
+		if !strings.Contains(decl, want) {
+			t.Errorf("no %s in:\n%s", want, decl)
+		}
+	}
+	if len(m.file.decls) != 0 || !p.imports["encoding/json"] {
+		t.Errorf("the statement's file declares %v, and reylo.go imports %v", m.file.decls, p.imports)
+	}
+}
+
+// TestStableNames keeps each generated name whatever other statements the package gains.
+func TestStableNames(t *testing.T) {
+	enum := func(label string, values ...string) *Type {
+		e := &Type{Kind: "enum", Label: label, Of: &Type{Kind: "string"}}
+		for _, v := range values {
+			e.Values = append(e.Values, EnumValue{Value: v})
+		}
+		return e
+	}
+	statement := func(sql, column string, typ *Type) Descriptor {
+		return Descriptor{Dialect: Dialect{Name: "postgres"}, SQL: sql, Result: &Table{Cardinality: "many", Columns: []Slot{{Name: column, Type: typ}}}}
+	}
+	// A database's enum has every value a statement holds, though the first holds one alone.
+	outs, err := Generate(pgx, Codecs{}, "db", []string{"admins.sql", "users.sql"}, []Descriptor{
+		statement("select role from users where role = 'admin'", "role", enum("public.user_role", "admin")), statement("select role,\n\t\"\"\n from users", "role", enum("public.user_role", "member", "admin")),
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, want := range []string{`UserRoleAdmin  UserRole = "admin"`, `UserRoleMember UserRole = "member"`} {
+		if !strings.Contains(string(outs["reylo.go"]), want) {
+			t.Errorf("no %s in:\n%s", want, outs["reylo.go"])
+		}
+	}
+	// The statement is the file's, whatever its text looks like in Go.
+	if !strings.Contains(string(outs["users.sql.go"]), "select role,\n\t\"\"\n from users`") {
+		t.Errorf("the statement changed:\n%s", outs["users.sql.go"])
+	}
+	// Two statements whose names and columns make one name are told so.
+	_, err = Generate(pgx, Codecs{}, "db", []string{"get_user.sql", "get_user_profile.sql"}, []Descriptor{
+		statement("select 1", "profile_theme", enum("", "dark")), statement("select 1", "theme", enum("", "light")),
+	})
+	if err == nil || !strings.Contains(err.Error(), `get_user_profile.sql: column "theme" would declare the Go type GetUserProfileTheme, which get_user.sql declares: rename one of the two files`) {
+		t.Errorf("got %v", err)
+	}
+}
+
+// TestGoFile names no file Go builds for one system or processor alone.
+func TestGoFile(t *testing.T) {
+	for source, want := range map[string]string{
+		"get_user.sql": "get_user.sql.go", "windows.sql": "windows.sql.go", "load_test.sql": "load_test.sql.go", "maintenance_windows.sql": "maintenance_windows_.sql.go", "right_arm.sql": "right_arm_.sql.go",
+		"list_linux_amd64.sql": "list_linux_amd64_.sql.go", "open_windows_test.sql": "open_windows_test_.sql.go", "open_windows.v2.sql": "open_windows_.v2.sql.go",
+	} {
+		if got := goFile(source); got != want {
+			t.Errorf("%s is written to %s, want %s", source, got, want)
+		}
+	}
+	for dir, want := range map[string]string{"type": "queriestype", "db": "db", "2024": "queries2024"} {
+		if got := packageName(dir); got != want {
+			t.Errorf("%s is the package %s, want %s", dir, got, want)
+		}
 	}
 }

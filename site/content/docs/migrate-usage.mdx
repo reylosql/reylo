@@ -71,15 +71,23 @@ $ reylo migrate deploy --dry-run -- reylo lint live/queries
     · 20261218191734_rename.sql
 ✓ Running on a temporary database with the schema this deploy leaves:
   reylo lint live/queries
-live/queries/add_user.sql:1:27: column "name" of relation "users" does not exist (42703)
-  insert into users (email, name) values (:email, :name);
-                            ^^^^
-✓ live/queries/all.sql
-live/queries/get_user.sql:1:12: column "name" does not exist (42703)
-  select id, name from users where id = :id;
-             ^^^^
+live/queries/add_user.sql:1:27 - error: column "name" of relation "users" does not exist (42703)
 
-✗ Errors in 2 of 3 statements
+1 insert into users (email, name) values (:email, :name);
+                            ~~~~
+
+✓ live/queries/all.sql
+
+live/queries/get_user.sql:1:12 - error: column "name" does not exist (42703)
+
+1 select id, name from users where id = :id;
+             ~~~~
+
+Found 2 errors in 2 files.
+
+Errors  Files
+     1  live/queries/add_user.sql:1
+     1  live/queries/get_user.sql:1
 ```
 
 It exits 1 on a broken query, including an insert that misses a newly required column. It reads the temporary database, whatever URL the checkout's `.reylo.yaml` has. To undo a deployed migration, revert `reylo/schema.sql` and write a new migration. Don't edit deployed files.

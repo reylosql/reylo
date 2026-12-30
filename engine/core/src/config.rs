@@ -72,6 +72,9 @@ pub struct ProjectSettings<M: Default + PartialEq> {
     /// How the importer represents values in JavaScript and TypeScript.
     #[serde(default, skip_serializing_if = "Js::is_empty")]
     pub js: Js,
+    /// How `reylo generate go-pgx` and `go-sql` represent values in Go.
+    #[serde(default, skip_serializing_if = "Go::is_empty")]
+    pub go: Go,
     /// How `reylo generate:blood` represents values in Blood.
     #[serde(default, skip_serializing_if = "Blood::is_empty")]
     pub blood: Blood,
@@ -121,6 +124,20 @@ pub struct Js {
 impl Js {
     fn is_empty(&self) -> bool {
         self.codecs.is_empty() && self.brand_ids.is_none()
+    }
+}
+
+/// The Go generators' settings.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Go {
+    #[serde(default, skip_serializing_if = "GoCodecs::is_empty")]
+    pub codecs: GoCodecs,
+}
+
+impl Go {
+    fn is_empty(&self) -> bool {
+        self.codecs.is_empty()
     }
 }
 
@@ -341,72 +358,6 @@ impl Codecs {
     }
 }
 
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Blood {
-    #[serde(default, skip_serializing_if = "BloodCodecs::is_empty")]
-    pub codecs: BloodCodecs,
-}
-
-impl Blood {
-    pub fn is_empty(&self) -> bool {
-        self.codecs.is_empty()
-    }
-}
-
-/// The Blood type of each family of values, named as Blood names it. `str` is the text the database
-/// writes, which holds the values the other type refuses: an infinite date, `24:00:00`, a NaN.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct BloodCodecs {
-    /// Postgres's `numeric`. Unset, `decimal.Decimal` where the column's precision fits its 28
-    /// digits and `str` where it does not; set to it, every `numeric`, refusing a longer value.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub decimal: Option<BloodDecimal>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub date: Option<BloodDate>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub time: Option<BloodTime>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub datetime: Option<BloodDateTime>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub instant: Option<BloodInstant>,
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub uuid: Option<BloodUuid>,
-    /// JSON whose shape Reylo does not know. A known shape is a struct either way.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub json: Option<BloodJson>,
-}
-
-impl BloodCodecs {
-    pub fn is_empty(&self) -> bool {
-        *self == Self::default()
-    }
-}
-
-/// A family's two types: Blood's own, by its name, and `str`.
-macro_rules! blood_codec {
-    ($($name:ident = $ty:literal),* $(,)?) => {$(
-        #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-        pub enum $name {
-            #[serde(rename = $ty)]
-            Typed,
-            #[serde(rename = "str")]
-            Text,
-        }
-    )*};
-}
-
-blood_codec! {
-    BloodDecimal = "decimal.Decimal",
-    BloodDate = "std.time.Date",
-    BloodTime = "std.time.TimeOfDay",
-    BloodDateTime = "std.time.DateTime",
-    BloodInstant = "std.time.Timestamp",
-    BloodUuid = "std.Uuid",
-    BloodJson = "std.json.Value",
-}
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
 pub enum DecimalCodec {
     #[serde(rename = "string")]
@@ -489,6 +440,124 @@ pub enum GeometryCodec {
 pub enum InetCodec {
     #[serde(rename = "ip-address")]
     IpAddress,
+}
+
+/// The Go type of each family of values, in results and parameters, written as its import path and
+/// its name, as `go doc` takes it: `uuid.UUID` is the standard library's, and
+/// `github.com/google/uuid.UUID` is Google's. A family left out keeps the first type listed for its
+/// database, which holds every value or the most of them; every other type is exact, or refuses a
+/// value it can't hold. pgx's own types, `pgtype`'s, are for Postgres alone.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct GoCodecs {
+    /// `numeric`, `decimal` and SQL Server's `money`: `pgtype.Numeric` on pgx, else a `string` of
+    /// the number's exact text. shopspring's has no NaN or infinity.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    pub decimal: Option<GoDecimal>,
+    /// `uuid` and `uniqueidentifier`. The standard library's needs Go 1.27.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    pub uuid: Option<GoUuid>,
+    /// A date. `pgtype.Date` holds Postgres's infinities.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    pub date: Option<GoDate>,
+    /// A time of day with no zone: `pgtype.Time` on pgx, else a `string` of its text. MySQL's `TIME`
+    /// is a duration.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    pub time: Option<GoTime>,
+    /// A date and a time of day with no zone.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    pub datetime: Option<GoDateTime>,
+    /// An instant.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    pub instant: Option<GoInstant>,
+    /// Postgres's `interval`, and MySQL's `TIME`, which is a `time.Duration` already. An interval
+    /// of months or days has no fixed length, so a `time.Duration` refuses it.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    pub duration: Option<GoDuration>,
+    /// Postgres's `inet`. A `netip.Addr` refuses an address with a network's prefix length. A
+    /// `cidr`, always a network, is a `netip.Prefix` either way.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    pub inet: Option<GoInet>,
+}
+
+impl GoCodecs {
+    fn is_empty(&self) -> bool {
+        *self == GoCodecs::default()
+    }
+}
+
+/// A family's types in the generated language, the default first.
+macro_rules! codec_types {
+    ($($name:ident { $($variant:ident = $path:literal),* $(,)? })*) => {$(
+        #[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
+        pub enum $name {
+            $(#[serde(rename = $path)] $variant,)*
+        }
+    )*};
+}
+
+codec_types! {
+    GoDecimal { Pgtype = "github.com/jackc/pgx/v5/pgtype.Numeric", String = "string", Shopspring = "github.com/shopspring/decimal.Decimal" }
+    GoUuid { Google = "github.com/google/uuid.UUID", Std = "uuid.UUID" }
+    GoDate { Time = "time.Time", Civil = "cloud.google.com/go/civil.Date", Pgtype = "github.com/jackc/pgx/v5/pgtype.Date" }
+    GoTime { Pgtype = "github.com/jackc/pgx/v5/pgtype.Time", String = "string", Civil = "cloud.google.com/go/civil.Time" }
+    GoDateTime { Time = "time.Time", Civil = "cloud.google.com/go/civil.DateTime", Pgtype = "github.com/jackc/pgx/v5/pgtype.Timestamp" }
+    GoInstant { Time = "time.Time", Pgtype = "github.com/jackc/pgx/v5/pgtype.Timestamptz" }
+    GoDuration { Pgtype = "github.com/jackc/pgx/v5/pgtype.Interval", Time = "time.Duration" }
+    GoInet { Prefix = "net/netip.Prefix", Addr = "net/netip.Addr" }
+}
+
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Blood {
+    #[serde(default, skip_serializing_if = "BloodCodecs::is_empty")]
+    pub codecs: BloodCodecs,
+}
+
+impl Blood {
+    pub fn is_empty(&self) -> bool {
+        self.codecs.is_empty()
+    }
+}
+
+/// The Blood type of each family of values, named as Blood names it. `str` is the text the database
+/// writes, which holds the values the other type refuses: an infinite date, `24:00:00`, a NaN.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct BloodCodecs {
+    /// Postgres's `numeric`. Unset, `decimal.Decimal` where the column's precision fits its 28
+    /// digits and `str` where it does not; set to it, every `numeric`, refusing a longer value.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    pub decimal: Option<BloodDecimal>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    pub date: Option<BloodDate>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    pub time: Option<BloodTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    pub datetime: Option<BloodDateTime>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    pub instant: Option<BloodInstant>,
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    pub uuid: Option<BloodUuid>,
+    /// JSON whose shape Reylo does not know. A known shape is a struct either way.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    pub json: Option<BloodJson>,
+}
+
+impl BloodCodecs {
+    pub fn is_empty(&self) -> bool {
+        *self == Self::default()
+    }
+}
+
+codec_types! {
+    BloodDecimal { Typed = "decimal.Decimal", Text = "str" }
+    BloodDate { Typed = "std.time.Date", Text = "str" }
+    BloodTime { Typed = "std.time.TimeOfDay", Text = "str" }
+    BloodDateTime { Typed = "std.time.DateTime", Text = "str" }
+    BloodInstant { Typed = "std.time.Timestamp", Text = "str" }
+    BloodUuid { Typed = "std.Uuid", Text = "str" }
+    BloodJson { Typed = "std.json.Value", Text = "str" }
 }
 
 /// Why the file does not parse, at byte offsets in its text.
@@ -1211,6 +1280,23 @@ mod tests {
         assert!(e.message.contains("unknown field `local_datetime`"), "{}", e.message);
         let e = parse("js:\n  decode: {}\n").unwrap_err();
         assert!(e.message.contains("unknown field `decode`, expected `codecs` or `brand_ids`"), "{}", e.message);
+    }
+
+    #[test]
+    fn go_codecs_name_a_go_type_per_family() {
+        let text = "go:\n  codecs:\n    decimal: github.com/shopspring/decimal.Decimal\n    uuid: uuid.UUID\n    duration: time.Duration\n    inet: net/netip.Addr\n";
+        assert_eq!(
+            serde_json::to_value(parse(text).unwrap()).unwrap(),
+            serde_json::json!({ "go": { "codecs": { "decimal": "github.com/shopspring/decimal.Decimal", "uuid": "uuid.UUID", "duration": "time.Duration", "inet": "net/netip.Addr" } } })
+        );
+        assert_eq!(serde_json::to_value(parse("go:\n  codecs: {}\n").unwrap()).unwrap(), serde_json::json!({}));
+        // A type is one of a family's own: no other import path, and no short name, which two packages share.
+        for (family, refused) in [("decimal", "decimal.Decimal"), ("decimal", "float64"), ("uuid", "example.com/ids.ID"), ("date", "string"), ("inet", "netip.Addr")] {
+            let e = parse(&format!("go:\n  codecs:\n    {family}: {refused}\n")).unwrap_err();
+            assert!(e.message.contains(&format!("unknown variant `{refused}`, expected ")), "{}", e.message);
+        }
+        assert!(parse("go:\n  codecs:\n    bytes: string\n").unwrap_err().message.contains("unknown field `bytes`"));
+        assert!(parse("go:\n  types: {}\n").unwrap_err().message.contains("unknown field `types`, expected `codecs`"));
     }
 
     #[test]

@@ -1,76 +1,13 @@
-# Codegen
+# Generators
 
-> Generate typed TypeScript or Rust query modules with reylo generate, or write custom code generators over Reylo's schema and query descriptors.
+> Run code generators over your live schema and queries with reylo generate, or write your own in any language.
 
-Run `reylo generate` to write typed query modules, or to run your own generators on your live schema:
+Run code generators over your live schema and queries with `reylo generate`. Reylo has one built in for each language:
 
-```terminal
-$ npx reylo generate:typescript 'src/queries/**/*.sql' --out src/queries.ts
-✓ Wrote src/queries.ts
-```
-
-## TypeScript codegen
-
-The built-in `typescript` generator writes every query into one TypeScript file. Each `.sql` file becomes an export named in camelCase:
-
-```text
-src/
-  queries.ts          written by reylo generate
-  queries/
-    users/
-      get_user.sql    getUser
-    posts/
-      list-posts.sql  listPosts
-```
-
-Import the generated queries directly from that file:
-
-```ts
-import postgres from "postgres";
-import { reylo } from "reylo/adapters/postgres";
-import { getUser } from "./queries.ts";
-
-const db = reylo(postgres(process.env.DATABASE_URL!));
-const user = await db.run(getUser, { id: 1 });
-```
-
-The generated file needs no TypeScript 7.1, content mapper, bundler plugin, or preload. Generate it again when you upgrade Reylo.
-
-For Rust, run `reylo generate:rust-sqlx` to generate a single `sqlx` module ([Codegen](https://reylo.dev/docs/rust#codegen)):
-
-```sh
-reylo generate:rust-sqlx --out src/queries.rs
-```
-
-### Types
-
-Each export's parameter and row types live on its namespace:
-
-```ts
-import { getUser } from "./queries.ts";
-
-const params: getUser.Params = { id: 1 };
-const user: getUser.Row | null = await db.run(getUser, params);
-```
-
-### Names
-
-Two `.sql` files with the same camelCase export name fail, whatever folders they live in:
-
-```terminal
-$ npx reylo generate:typescript 'src/queries/**/*.sql' --out src/queries.ts
-✗ src/queries/admin/get-user.sql and src/queries/users/get_user.sql are both the export getUser: rename one
-```
-
-### CI
-
-Regenerate in CI against its database and fail if the committed file is out of date:
-
-```sh
-npx reylo generate:typescript 'src/queries/**/*.sql' --out src/queries.ts && git diff --exit-code
-```
-
-An edited query runs its old SQL until you regenerate the file.
+| Language | Command |
+| --- | --- |
+| [TypeScript](https://reylo.dev/docs/typescript/codegen) | `reylo generate:typescript` |
+| [Rust](https://reylo.dev/docs/rust#codegen) | `reylo generate:rust-sqlx` |
 
 ## Configured and ad-hoc runs
 

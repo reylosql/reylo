@@ -40,9 +40,9 @@ function project(files: Record<string, string>, options: { sqlite?: string; env?
   return root;
 }
 
-/** `tsc` over the project's `.ts` files with no content mapper, as TypeScript 5 and 6 read the module: what it prints. */
-function typecheck(root: string): string {
-  writeFileSync(join(root, "tsconfig.json"), JSON.stringify({ compilerOptions: { target: "esnext", module: "nodenext", strict: true, noEmit: true, skipLibCheck: true, allowImportingTsExtensions: true, erasableSyntaxOnly: true, verbatimModuleSyntax: true, noUnusedLocals: true, typeRoots: [join(ROOT, "node_modules", "@types")], types: ["node"] }, include: ["**/*.ts"], exclude: ["node_modules"] }));
+/** `tsc` over the project's `.ts` files with no content mapper, as TypeScript 5 and 6 read the module: what it prints. `options` are set over its own. */
+function typecheck(root: string, options: object = {}): string {
+  writeFileSync(join(root, "tsconfig.json"), JSON.stringify({ compilerOptions: { target: "esnext", module: "nodenext", strict: true, noEmit: true, skipLibCheck: true, allowImportingTsExtensions: true, erasableSyntaxOnly: true, verbatimModuleSyntax: true, noUnusedLocals: true, typeRoots: [join(ROOT, "node_modules", "@types")], types: ["node"], ...options }, include: ["**/*.ts"], exclude: ["node_modules"] }));
   const r = spawnSync(process.execPath, [TSC, "-p", "tsconfig.json", "--pretty", "false"], { cwd: root, encoding: "utf8" });
   return (r.stdout + r.stderr).trim();
 }
@@ -465,6 +465,34 @@ test("Postgres: a codec's library is found where the module imports it, not only
     assert.match(readFileSync(out, "utf8"), /^import ReyloDecimal from "decimal\.js";$/m);
     // A column's comment that names GeoJSON's types asks for no @types/geojson.
     assert.match(readFileSync(out, "utf8"), /Not import\("geojson"\)/);
+  } finally {
+    await closeSessions();
+    await drop();
+  }
+});
+
+test("Postgres: a file whose decimals are a library's type-checks in an ES module and a CommonJS one, under Node's resolution and a bundler's", { skip: pgLive }, async () => {
+  const { url, drop } = await postgresDatabase("generate_libraries", "create table prices (id int primary key, price numeric(20,2) not null)");
+  try {
+    for (const [library, cls] of [["decimal.js", "Decimal"], ["bignumber.js", "BigNumber"], ["big.js", "Big"]] as const) {
+      const root = project({
+        ".env": `DATABASE_URL=${url}\n`,
+        ".reylo.yaml": `js:\n  codecs:\n    decimal: ${library}\n`,
+        "sql/get_price.sql": "select price, json_build_object('price', price) as doc from prices where price > :min\n",
+        // The value `.run()` returns is the library's own class, and the parameter takes one.
+        "src/app.ts": `import Library from "${library}";\nimport { getPrice } from "./queries.ts";\ndeclare const row: getPrice.Row;\nexport const text: string = row.price.toFixed(2) + row.doc.price.toFixed(2);\nexport const params: getPrice.Params = { min: row.price };\nexport type Class = typeof Library;\n// @ts-expect-error the class, not any\nexport const never: ${cls === "Big" ? "number" : "string"} = row.price;\n`,
+      });
+      for (const name of [library, "@types/big.js"]) {
+        mkdirSync(dirname(join(root, "node_modules", name)), { recursive: true });
+        symlinkSync(join(ROOT, "node_modules", name), join(root, "node_modules", name));
+      }
+      const run = reylo(root, ["generate:typescript", "sql", "--out", "src/queries.ts"]);
+      assert.equal(run.status, 0, run.err);
+      for (const type of ["module", "commonjs"]) {
+        writeFileSync(join(root, "package.json"), JSON.stringify({ type }));
+        for (const module of [{ module: "nodenext" }, { module: "preserve" }]) assert.equal(typecheck(root, { ...module, verbatimModuleSyntax: false, esModuleInterop: true }), "", `${library} in a ${type} package, ${module.module}`);
+      }
+    }
   } finally {
     await closeSessions();
     await drop();

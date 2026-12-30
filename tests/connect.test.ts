@@ -725,6 +725,12 @@ async function eachAlone(proxy: Recording, command: "lint" | "analyze", files: R
   return runs;
 }
 
+/** What a `reylo lint` run over one file printed of that file, before the run's last line. */
+const ownLines = (run: { out: string }) => run.out.replace(/\n\n(Found|✓ No errors)[^]*$/, "").trimEnd();
+
+/** Whether lint printed an error or a warning in `text`. */
+const foundIn = (text: string) => / - (error|warning): /.test(text);
+
 /** Asserts that `together`, one run over every file, printed what each file's own run printed (`alone`), in the files' order, and planned what they planned. */
 function printedAsAlone(command: "lint" | "analyze", together: Awaited<ReturnType<typeof planned>>, alone: Awaited<ReturnType<typeof planned>>[]) {
   assert.deepEqual(together.order, alone.flatMap((run) => run.order));
@@ -738,20 +744,20 @@ function printedAsAlone(command: "lint" | "analyze", together: Awaited<ReturnTyp
       }),
       alone.map((run) => JSON.parse(run.out)),
     );
-    assert.equal(together.err, alone.map((run) => run.err).join(""));
+    assert.equal(together.err, alone.map((run) => run.err).filter(Boolean).join("\n"));
     return;
   }
-  // A file's own lines come before the blank line that sets off the last ones.
-  const lines = alone.map((run) => run.out.split("\n\n")[0]!.replace(/\n?$/, "\n")).join("");
-  const n = alone.length;
-  const erring = alone.filter((run) => run.out.includes("✗ Errors in 1 of 1 statement\n")).length;
-  const scanning = alone.filter((run) => run.out.includes("✗ Missing indexes: 1 of 1 statement reads")).length;
-  const partial = alone.filter((run) => run.out.includes("stopped planning")).length;
-  const last =
-    erring + scanning > 0
-      ? `\n${erring ? `✗ Errors in ${erring} of ${n} statements\n` : ""}${scanning ? `✗ Missing indexes: ${scanning} of ${n} statements ${scanning === 1 ? "reads" : "read"} every row of a table\n` : ""}`
-      : `\n✓ No errors or missing indexes in ${n - partial} statements\n`;
-  assert.equal(together.out, lines + last);
+  // A file's own lines come before the run's last ones, and a problem is a blank line apart from what is beside it.
+  const own = alone.map(ownLines);
+  const lines = own.map((text, at) => `${at === 0 ? "" : foundIn(text) || foundIn(own[at - 1]!) ? "\n\n" : "\n"}${text}`).join("");
+  const files = own.filter(foundIn);
+  const partial = own.filter((text) => text.includes("stopped planning")).length;
+  const n = alone.length - partial;
+  const last = together.out.slice(lines.length);
+  assert.equal(together.out.slice(0, lines.length), lines);
+  if (files.length === 0) assert.equal(last, `\n\n✓ No errors or missing indexes in ${n} statement${n === 1 ? "" : "s"}\n`);
+  else if (files.length === 1) assert.equal(last, alone.find((run) => foundIn(run.out))!.out.slice(files[0]!.length));
+  else assert.match(last, new RegExp(`^\\n\\nFound [^\\n]* in ${files.length} files\\.\\n\\n[^\\n]*Files\\n([^\\n]*\\.sql:1\\n){${files.length}}$`));
   assert.equal(together.err, "");
 }
 
@@ -802,8 +808,8 @@ test("Postgres: reylo lint and reylo analyze plan each statement in file order, 
           assert.equal(together.catalogs, catalogs, `${command} with ${given}`);
           assert.equal(together.opened, 1);
           if (command === "lint" && numbers.length === 10) {
-            assert.match(together.out, /^q03\.sql:1:16: .*missing/m);
-            assert.match(together.out, /^q04\.sql:1:\d+: .*DateStyle/m);
+            assert.match(together.out, /^q03\.sql:1:16 - error: .*missing/m);
+            assert.match(together.out, /^q04\.sql:1:1 - error: .*DateStyle/m);
             assert.match(together.out, /^» Postgres stopped planning q05\.sql with an error: /m);
           }
         }
@@ -845,7 +851,7 @@ test("Postgres: a plan another session's lock stops is its file's alone, the pla
           printedAsAlone(command, together, alone);
           assert.deepEqual(together.order, Object.keys(files).map((_, at) => at + 1));
           assert.deepEqual([together.catalogs, together.opened], [catalogs, opened], command);
-          if (command === "lint") assert.match(together.out, /^b\.sql:1:1: A table this statement names is locked by another session/m);
+          if (command === "lint") assert.match(together.out, /^b\.sql:1:1 - error: A table this statement names is locked by another session/m);
         }
       }
     });
@@ -876,7 +882,7 @@ test("Postgres: a catalog read that fails is its plan's alone, and the next plan
       assert.equal(together.catalogs, 2, command);
       if (command === "lint") {
         assert.match(together.out, /^» Postgres stopped planning a\.sql with its indexes unread: /);
-        assert.ok(together.out.includes(`\n${b!.out.split("\n\n")[0]}\n\n✗ Missing indexes: 1 of 2 statements reads every row of a table\n`), together.out);
+        assert.ok(together.out.endsWith(`\n\n${b!.out}`), together.out);
       } else {
         assert.equal(together.err, b!.err);
       }
@@ -911,7 +917,7 @@ test("Postgres: an index another session replaces between two files is read agai
         assert.deepEqual(second, JSON.parse(b!.out));
         assert.doesNotMatch(JSON.stringify(second.capabilities.reads), kept);
       } else {
-        assert.ok(together.out.includes(b!.out.split("\n\n")[0]!), together.out);
+        assert.ok(together.out.endsWith(`\n\n${b!.out}`), together.out);
         assert.doesNotMatch(together.out, kept);
       }
     }
@@ -934,7 +940,7 @@ test("Postgres: a database lost at a window's second plan is met there, after th
   try {
     const run = await planned(proxy, "lint", files);
     assert.equal(run.status, 2, run.err);
-    assert.match(run.out, /^a\.sql:1:\d+: Postgres reads every row of free/);
+    assert.match(run.out, /^a\.sql:1:\d+ - warning: Postgres reads every row of free/);
     assert.match(run.err, /^reylo lint: b\.sql: cannot reach the database: /);
     // The plan that found it gone tried one connection in its place, and nothing was sent after it.
     assert.deepEqual([plans, run.opened], [2, 2]);

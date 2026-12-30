@@ -5,6 +5,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"iter"
 )
 
@@ -36,6 +37,8 @@ func (q ClearCodesQuery) All(ctx context.Context, db DBTX) iter.Seq2[ClearCodesR
 }
 
 func scanClearCodesRow(rows *sql.Rows) (r ClearCodesRow, err error) {
-	err = rows.Scan(&r.ID)
+	if err = rows.Scan(&r.ID); err != nil {
+		err = fmt.Errorf("clear_codes.sql: %w", err)
+	}
 	return
 }
