@@ -160,7 +160,7 @@ func (m *mapper) fromJSON(s Slot, typ string) string {
 		return use("reyloJSONReal") + "[" + typ + "]"
 	case t.Kind == "time" && m.pkg.dialect == "sqlserver" && typ == "string":
 		parse = "reyloParseWrittenClock"
-	case m.pkg.dialect == "mysql" && (t.Kind == "bytes" || t.Label == "bit" || isVector(t)):
+	case m.pkg.dialect == "mysql" && (t.Kind == "bytes" || t.Label == "bit"):
 		if parse == "" {
 			parse = "reyloParseBytes"
 		}
