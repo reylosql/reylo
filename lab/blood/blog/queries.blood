@@ -2,7 +2,7 @@
 namespace blog.queries
 
 /// A result that isn't what its query was generated for, as after the database changed, or a value a
-/// list of rows can't send. It shows as `queries/invoice.sql: day can't hold infinity`.
+/// parameter can't send. It shows as `queries/invoice.sql: day can't hold infinity`.
 @derive(Eq)
 pub struct Unreadable {
     pub query: str,
@@ -106,6 +106,56 @@ pub fn add_click(p: AddClickParams) -> i64 needs { sql.Db } fails { sql.Error, U
         sql.text("${p.id}"),
         sql.text(reylo_sent_json<AddClickClick>(p.click, "queries/add_click.sql", "click")?),
     ])?
+}
+
+pub struct AddCodeParams {
+    pub id: i32,
+    pub short: view str,
+    pub fixed: view str,
+    pub amount: decimal.Decimal,
+    pub bits: view str,
+    pub dims: [f32],
+}
+
+/// `queries/add_code.sql`
+pub fn add_code(p: AddCodeParams) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.frag(r#"insert into codes (id, short, fixed, amount, bits, dims) values ($1, $2, $3, $4, $5, $6)"#).prepare()?.exec([
+        sql.text("${p.id}"),
+        sql.text(p.short.to_owned()),
+        sql.text(p.fixed.to_owned()),
+        sql.text(p.amount.to_str()),
+        sql.text(p.bits.to_owned()),
+        sql.text(reylo_vector_text(p.dims)),
+    ])?
+}
+
+pub struct AddCodesCodesItem {
+    pub id: i32,
+    pub short: str,
+    pub fixed: str,
+    pub amount: decimal.Decimal,
+    pub bits: str,
+    pub dims: Vec<f32>,
+}
+
+priv fn AddCodesCodesItem.json(v: AddCodesCodesItem) -> str {
+    reylo_object([
+        ("id", Option.Some(std.json.encode("${v.id}"))),
+        ("short", Option.Some(std.json.encode(v.short.clone()))),
+        ("fixed", Option.Some(std.json.encode(v.fixed.clone()))),
+        ("amount", Option.Some(std.json.encode(v.amount.to_str()))),
+        ("bits", Option.Some(std.json.encode(v.bits.clone()))),
+        ("dims", Option.Some(std.json.encode(reylo_vector_text(v.dims)))),
+    ])
+}
+
+pub struct AddCodesParams {
+    pub codes: [AddCodesCodesItem],
+}
+
+/// `queries/add_codes.sql`
+pub fn add_codes(p: AddCodesParams) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.frag(r#"insert into codes ("id", "short", "fixed", "amount", "bits", "dims") SELECT "codes"."id", "codes"."short", "codes"."fixed", "codes"."amount", "codes"."bits", "codes"."dims" FROM ROWS FROM (json_to_recordset($1::json) AS ("id" int, "short" varchar(3), "fixed" char(3), "amount" numeric(5,2), "bits" bit(3), "dims" vector(3))) WITH ORDINALITY AS "codes"("id", "short", "fixed", "amount", "bits", "dims", "reylo.n") ORDER BY "codes"."reylo.n""#).prepare()?.exec([sql.text(reylo_list([e.json() for e in p.codes]))])?
 }
 
 pub struct AddNotesNotesItem {
@@ -292,6 +342,29 @@ pub fn author_key(p: AuthorKeyParams) -> Option<AuthorKeyRow> needs { sql.Db } f
 from archive.notes n join archive.users u on u.id = n.author_id
 where n.author_id = $1
 limit 1"#, [sql.text("${p.author_id}")])?)?
+}
+
+pub struct CodeTextParams {
+    pub id: i32,
+}
+
+@derive(Eq, Show)
+pub struct CodeTextRow {
+    pub kept: str,
+}
+
+impl ReyloRow for CodeTextRow {
+    fn columns() -> Vec<str> { ["kept"] }
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
+        CodeTextRow {
+            kept: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
+        }
+    }
+}
+
+/// `queries/code_text.sql`
+pub fn code_text(p: CodeTextParams) -> Option<CodeTextRow> needs { sql.Db } fails { sql.Error, Unreadable } {
+    reylo_at_most_one("queries/code_text.sql", reylo_rows(.Query, r#"select row(short, fixed, amount, bits, dims)::text as kept from codes where id = $1"#, [sql.text("${p.id}")])?)?
 }
 
 pub struct CountRoleParams {
@@ -585,6 +658,33 @@ pub fn invoice(p: InvoiceParams) -> Option<InvoiceRow> needs { sql.Db } fails { 
 select id, total, tax, day
 from invoices
 where id = $1"#, [sql.int(p.id)])?)?
+}
+
+pub struct ListDraftsParams {
+    pub role: UserRole,
+}
+
+@derive(Eq, Show)
+pub struct ListDraftsRow {
+    pub id: i64,
+    pub status: Status,
+    pub role: UserRole,
+}
+
+impl ReyloRow for ListDraftsRow {
+    fn columns() -> Vec<str> { ["id", "status", "role"] }
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
+        ListDraftsRow {
+            id: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
+            status: sql.FromVal.from_val(r.vals[reylo_at(map, 1, mut seen)])?,
+            role: sql.FromVal.from_val(r.vals[reylo_at(map, 2, mut seen)])?,
+        }
+    }
+}
+
+/// `queries/list_drafts.sql`
+pub fn list_drafts(p: ListDraftsParams) -> Vec<ListDraftsRow> needs { sql.Db } fails { sql.Error, Unreadable } {
+    reylo_read("queries/list_drafts.sql", reylo_rows(.Query, r#"select p.id, p.status, u.role from posts p join users u on u.id = p.user_id where p.status = 'draft' and u.role = 'member' and u.role = $1"#, [sql.text(p.role.label())])?)?
 }
 
 @derive(Eq, Show)
@@ -987,6 +1087,8 @@ priv fn reylo_money_text(d: decimal.Decimal) -> str {
     if !s.contains(".") { s.push(".0") }
     if s.starts_with("-") { "-$$0,000${s[1..s.len()]}" } else { "$$0,000$s" }
 }
+
+priv fn reylo_vector_text(v: [f32]) -> str { "[${std.text.join(["$f" for f in v], ",")}]" }
 
 /// The elements of a one-dimensional Postgres array, each null or its text. A comma is between
 /// them, but for a few types, such as PostGIS's.

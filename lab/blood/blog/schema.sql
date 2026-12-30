@@ -1,3 +1,4 @@
+create extension if not exists vector;
 create type user_role as enum ('admin', 'member');
 create table users (id bigint generated always as identity primary key, email text not null unique, name text not null, bio text, role user_role not null default 'member', created_at timestamptz not null default now());
 create table posts (id bigint generated always as identity primary key, user_id bigint not null references users (id), title text not null, status text not null check (status in ('draft', 'published')), tags text[] not null default '{}', published_at timestamptz);
@@ -23,3 +24,4 @@ create table people (id integer primary key, given text not null, family text no
 insert into people values (1, 'A', 'B');
 create table shapes (id integer primary key, centre point not null, boxes box[] not null, raws bytea[] not null, docs jsonb[] not null default '{}', paid money not null, closes time not null, seen timestamptz not null);
 create table notes (id integer primary key, doc jsonb);
+create table codes (id integer primary key, short varchar(3) not null, fixed char(3) not null, amount numeric(5, 2) not null, bits bit(3) not null, dims vector(3) not null);
