@@ -104,6 +104,7 @@ const typescriptItems: PageListEntry[] = [
   { title: 'Primitives', href: '/docs/typescript/primitives' },
   { title: 'Inference', href: '/docs/typescript/inference' },
   { title: 'Dynamic queries', href: '/docs/typescript/dynamic-queries', badge: 'Preview' },
+  { title: 'Codegen', href: '/docs/typescript/codegen' },
   { title: 'Observability', href: '/docs/typescript/observability' },
 ];
 
@@ -118,7 +119,7 @@ const reyloItems: PageListItem[] = [
   ...(SHOW_GO ? [{ title: 'Usage with Go', href: '/docs/go', badge: 'Preview' }] : []),
   { title: 'LSP', href: '/docs/lsp' },
   { title: 'Linting', href: '/docs/linting' },
-  { title: 'Codegen', href: '/docs/codegen' },
+  { title: 'Generators', href: '/docs/codegen' },
   { title: 'CLI', href: '/docs/reylo/cli' },
   { title: 'Configuration', href: '/docs/configuration', chip: '.reylo.yaml' },
   {

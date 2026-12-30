@@ -4249,6 +4249,87 @@
           "returns": "Vec<{\n    id: i32,\n    title: String,\n    n: i64,\n    prev_title: Option<String>,\n}>"
         }
       }
+    },
+    "retitle_post.sql": {
+      "a119226e077a85e1": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "title",
+              "type": {
+                "kind": "string",
+                "code_points": [
+                  [
+                    1,
+                    1114111
+                  ]
+                ],
+                "label": "text"
+              }
+            },
+            {
+              "name": "id",
+              "type": {
+                "kind": "integer",
+                "bits": 32,
+                "label": "int4"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "at_most_one",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int4"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "Query { title: &'a str, id: i32 }",
+          "returns": "Option<{ id: i32 }>"
+        }
+      }
+    },
+    "unpublish_posts.sql": {
+      "2a7b582eabf0da9e": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "user_id",
+              "type": {
+                "kind": "integer",
+                "bits": 32,
+                "label": "int4"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "one",
+            "columns": [
+              {
+                "name": "count",
+                "type": {
+                  "kind": "integer",
+                  "bits": 64,
+                  "label": "int8"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "Query { user_id: i32 }",
+          "returns": "{ count: i64 }"
+        }
+      }
     }
   },
   "mysql": {
@@ -6448,6 +6529,30 @@
           "returns": "Vec<{\n    id: i32,\n    title: String,\n    n: u64,\n    prev_title: Option<String>,\n}>"
         }
       }
+    },
+    "count_affected_rows.sql": {
+      "6a1af653722ffaa2": {
+        "descriptor": {
+          "params": [],
+          "result": {
+            "kind": "table",
+            "cardinality": "one",
+            "columns": [
+              {
+                "name": "row_count()",
+                "type": {
+                  "kind": "integer",
+                  "bits": 64,
+                  "label": "bigint"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "error": "the column \"row_count()\" is no Rust name: give it one with `as`"
+        }
+      }
     }
   },
   "sqlite": {
@@ -8558,6 +8663,80 @@
           "returns": "Vec<{\n    id: i64,\n    title: String,\n    n: i64,\n    prev_title: Option<String>,\n}>"
         }
       }
+    },
+    "retitle_post.sql": {
+      "a119226e077a85e1": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "title",
+              "type": {
+                "kind": "string",
+                "encoding": "UTF-8",
+                "ill_formed": true
+              }
+            },
+            {
+              "name": "id",
+              "type": {
+                "kind": "integer",
+                "bits": 64
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "at_most_one",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "integer",
+                  "bits": 64,
+                  "label": "INTEGER"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "Query { title: &'a str, id: i64 }",
+          "returns": "Option<{ id: i64 }>"
+        }
+      }
+    },
+    "unpublish_posts.sql": {
+      "23fb8c7baf2c981f": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "user_id",
+              "type": {
+                "kind": "integer",
+                "bits": 64
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "many",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "integer",
+                  "bits": 64,
+                  "label": "INTEGER"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "params": "Query { user_id: i64 }",
+          "returns": "Vec<{ id: i64 }>"
+        }
+      }
     }
   },
   "clickhouse": {
@@ -9555,6 +9734,52 @@
         }
       }
     },
+    "retitle_post.sql": {
+      "c4e0bff870fb7691": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "title",
+              "type": {
+                "kind": "string",
+                "encoding": "UTF-16",
+                "ill_formed": true,
+                "size": {
+                  "unit": "code_unit",
+                  "max": 200
+                },
+                "label": "nvarchar"
+              }
+            },
+            {
+              "name": "id",
+              "type": {
+                "kind": "integer",
+                "bits": 32,
+                "label": "int"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "at_most_one",
+            "columns": [
+              {
+                "name": "id",
+                "type": {
+                  "kind": "integer",
+                  "bits": 32,
+                  "label": "int"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
+        }
+      }
+    },
     "rollups.sql": {
       "77581083bec65a2f": {
         "descriptor": {
@@ -9804,6 +10029,39 @@
                     "max": 100
                   },
                   "label": "nvarchar"
+                }
+              }
+            ]
+          }
+        },
+        "rust": {
+          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
+        }
+      }
+    },
+    "unpublish_posts.sql": {
+      "935543172a791fe2": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "user_id",
+              "type": {
+                "kind": "integer",
+                "bits": 32,
+                "label": "int"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "one",
+            "columns": [
+              {
+                "name": "",
+                "type": {
+                  "kind": "integer",
+                  "bits": 64,
+                  "label": "bigint"
                 }
               }
             ]
