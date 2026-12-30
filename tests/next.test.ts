@@ -194,7 +194,7 @@ for (const version of ["6.0.3", "7.0.2"]) {
     rmSync(join(root, "next-env.d.ts"));
     await assert.rejects(
       afterCompile({})({ projectDir: root, distDir: join(root, ".next") }),
-      new RegExp(`needs TypeScript 7\\.1 or later, whose content mappers type \\.sql imports; the project has TypeScript ${version.replaceAll(".", "\\.")}\\. To keep an older one for a tool that needs it, such as typescript-eslint, install 7\\.1 beside it as @typescript/native\\.$`),
+      new RegExp(`needs TypeScript 7\\.1 or later, whose content mappers type \\.sql imports; the project has TypeScript ${version.replaceAll(".", "\\.")}\\. To keep an older one for a tool that needs it, such as typescript-eslint, install 7\\.1 beside it:\n  npm install -D @typescript/native@npm:typescript$`),
     );
     assert.equal(existsSync(join(root, "next-env.d.ts")), false);
   });

@@ -104,7 +104,7 @@ function findTypeScript(require: NodeJS.Require): { version: string; tsc: string
   }
   const needs = "Reylo's type check needs TypeScript 7.1 or later, whose content mappers type .sql imports";
   if (older.length === 0) throw stackless(`${needs}, and the project has no TypeScript.`);
-  throw stackless(`${needs}; the project has TypeScript ${older.join(" and ")}. To keep an older one for a tool that needs it, such as typescript-eslint, install 7.1 beside it as @typescript/native.`);
+  throw stackless(`${needs}; the project has TypeScript ${older.join(" and ")}. To keep an older one for a tool that needs it, such as typescript-eslint, install 7.1 beside it:\n  npm install -D @typescript/native@npm:typescript`);
 }
 
 // Next's own check (`next/dist/lib/typescript/runTypeCheckCli`), with `--runExternalCode`: the
