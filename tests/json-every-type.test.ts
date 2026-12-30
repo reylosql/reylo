@@ -300,6 +300,31 @@ test("MySQL: every type on its docs page is inside JSON what it is as a column, 
   }
 });
 
+const LINE = "linestring(point(0, 0), point(1, 1))";
+/** A call of each function the MySQL engine takes for a truth value, but those that compare two geometries. */
+const MYSQL_TESTS: Readonly<Record<string, string>> = {
+  isnull: "isnull(n)", regexp_like: "regexp_like('a', 'a')", gtid_subset: "gtid_subset('', '')", is_uuid: "is_uuid('x')",
+  json_contains: "json_contains('[1, 2]', '1')", json_contains_path: "json_contains_path('[1, 2]', 'one', '$[0]')", json_overlaps: "json_overlaps('[1, 2]', '[1]')", json_schema_valid: "json_schema_valid('{}', '[1, 2]')", json_valid: "json_valid('[1, 2]')",
+  is_ipv4: "is_ipv4('1.1.1.1')", is_ipv4_compat: "is_ipv4_compat(inet6_aton('::1.1.1.1'))", is_ipv4_mapped: "is_ipv4_mapped(inet6_aton('::ffff:1.1.1.1'))", is_ipv6: "is_ipv6('::1')",
+  st_isclosed: `st_isclosed(${LINE})`, st_isempty: "st_isempty(point(1, 1))", st_issimple: "st_issimple(point(1, 1))", st_isvalid: "st_isvalid(point(1, 1))",
+};
+
+// The oracle takes 1 for a boolean, as MySQL writes one it reads from a temporary table, so a function that only ever gives 1 or 0 passes there.
+test("MySQL: each function the engine takes for a truth value is true or false in JSON", { skip: mysqlLive }, async () => {
+  const list = /^const TESTS: &\[&str\] = &\[([^\]]*)\];$/m.exec(readFileSync(new URL("../engine/mysql/src/mysql_shape.rs", import.meta.url), "utf8"));
+  const names = [...list![1]!.matchAll(/"(\w+)"/g)].map(([, name]) => name!);
+  assert.deepEqual(Object.keys(MYSQL_TESTS).filter((name) => !names.includes(name)), []);
+  const own = await mysqlDatabase("reylo_json_tests", "create table one (n int); insert into one values (1)");
+  try {
+    const calls = names.map((name) => `'${name}', ${MYSQL_TESTS[name] ?? `${name}(${LINE}, ${LINE})`}`);
+    const [[{ doc }]] = await own.db.query(`select json_object(${calls.join(", ")}, 'sign', sign(n)) as doc from one`);
+    assert.equal(names.length, Object.keys(doc).length - 1);
+    assert.deepEqual(Object.keys(doc).filter((name) => typeof doc[name] !== "boolean"), ["sign"]);
+  } finally {
+    await own.drop();
+  }
+});
+
 const SQLITE: Cases = {
   "`INTEGER`, `INT`, and any other type with `INT` in its name": { whole: ["integer", "42", "0"], tiny: ["tinyint", "1", "-1"] },
   "`BIGINT`, `INT8`, `UNSIGNED BIG INT`": { big: ["bigint", "9007199254740993", "-1"], i8: ["int8", "1", "-9223372036854775808"], wide: ["unsigned big int", "7", "0"] },
