@@ -267,7 +267,8 @@ function scalar(t: EngineType, reads: Reads): unknown {
     // A SQLite column, by what a client reads its declared type as: a REAL it could not store as an INTEGER stays a number.
     case "union":
       if (dialect !== "sqlite") break;
-      if (kind === "bool") return truth();
+      // A table that isn't STRICT stores the text 'true' in a BOOLEAN column as text.
+      if (kind === "bool") return { anyOf: [truth(), leaf("string", { reads: { column: kind } })] };
       if (kind === "int8") return leaf("number", { wide: true, reads: "integer" });
       if (kind === "float") return leaf("number", { fraction: true });
       if (kind === "int") return leaf("number", { reads: "integer" });

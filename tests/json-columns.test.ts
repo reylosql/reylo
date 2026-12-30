@@ -317,6 +317,29 @@ test("SQLite: a column declared a 64-bit integer is a BigInt inside JSON as outs
   }
 });
 
+test("SQLite: a BOOLEAN column's value inside JSON is the truth value its column is, whichever class SQLite stored it in, and one that is neither is refused", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "reylo-json-truths-")), file = join(dir, "app.db"), db = new DatabaseSync(file);
+  db.exec("create table tasks (id integer primary key, done boolean); insert into tasks values (1, 1), (2, 0), (3, 'true'), (4, 'false'), (5, 't'), (6, null)");
+  assert.deepEqual(db.prepare("select typeof(done) as t from tasks order by id").all().map(({ t }) => t), ["integer", "integer", "text", "text", "text", "null"]);
+  writeFileSync(join(dir, "package.json"), "{}");
+  writeFileSync(join(dir, ".env"), `DATABASE_URL=file:${file}\n`);
+  const sql = "select done, json_object('done', done, 'list', json_array(done)) as doc, (select json_group_array(json_object('done', t.done)) from tasks t where t.id = tasks.id) as docs from tasks order by id\n";
+  const declared = row((await declarations(dir, { "each.sql": sql }))["each.sql"]!);
+  assert.equal(declared, "{ done: boolean | null; doc: { done: boolean | null; list: [boolean | null] }; docs: { done: boolean | null }[] }");
+  const query = await built(dir, "each", sql), found = onSync(db).run(query) as any[];
+  assert.deepEqual(found.map(({ done }) => done), [true, false, true, false, true, null]);
+  for (const { done, doc, docs } of found) assert.deepEqual([doc, docs], [{ done, list: [done] }, [{ done }]]);
+  // Beside another branch's text no one can tell whose a text is, so it stays text.
+  const beside = await built(dir, "beside", "select json_object('v', case when id = 3 then done else 'later' end) as doc from tasks where id in (3, 4) order by id\n");
+  assert.deepEqual((onSync(db).run(beside) as any[]).map(({ doc }) => doc), [{ v: "true" }, { v: "later" }]);
+  db.exec("update tasks set done = 'soon' where id = 1");
+  assert.throws(() => onSync(db).run(query), /"done" is a boolean, stored as 0 or 1, and holds "soon"/);
+  const alone = await built(dir, "alone", "select json_object('done', done) as doc from tasks where id = 1\n");
+  assert.throws(() => onSync(db).run(alone), /"soon"/);
+  db.close();
+  await closeSessions();
+});
+
 test("SQL Server: a value inside JSON is the value a column of its type is", { skip: sqlserverLive, timeout: 120_000 }, async () => {
   const own = await sqlserverDatabase("reylo_json_columns", `
     create table moments (id bigint not null, at datetimeoffset, wall datetime2, old datetime, short smalldatetime, day date, clock time, small int, body varbinary(max), code binary(4));
