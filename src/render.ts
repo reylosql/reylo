@@ -7,7 +7,7 @@
 // column of its type is, and is that column's type (`Reads`). A `json`
 // or `jsonb` value nothing constrains is any JSON value: `Json`, which the generated module imports
 // from `reylo`.
-import { CODEC_TYPE, leafCodec, textCodec, type Codec, type Codecs } from "./codecs.ts";
+import { CODEC_TYPE, isMoment, leafCodec, textCodec, type Codec, type Codecs } from "./codecs.ts";
 import { admitsArray, asList, bareName, isFalseSchema, isMysqlSet, namedFields, nestsAnyDeep, schemaNests, schemaOf, type EngineType, type JsonSchema } from "./engine-type.ts";
 import { columnKind, isDecimal, isRowKind, isText, kindType as typeOfKind, NON_FINITE_TEXT, partsOf, RANGE_BOUNDS, type Dialect, type JsonDecimal, type JsonNumbers, type JsonText } from "./values.ts";
 
@@ -176,8 +176,8 @@ export function jsonNumbers(t: EngineType, dialect: Dialect = "postgres", codecs
   }
 }
 
-/** Whether no value of a text format spells NaN's or an infinity's text: Postgres writes a time's infinity in lower case, and its own types' text spells neither. */
-const isWordless = (format: unknown) => typeof format === "string" && (["uuid", "date", "time", "date-time", "email"].includes(format) || /^(?:postgres|mysql)-/.test(format));
+/** Whether no value of a text format spells NaN's or an infinity's text: a UUID, an address, a date or a time, whose infinity Postgres writes in lower case. Another type's text may, as an `ltree`'s label does. */
+const isWordless = (format: unknown) => typeof format === "string" && (["uuid", "email", "time", "postgres-timetz"].includes(format) || isMoment(format));
 
 /** Whether a bound is written, and is one up to which a double holds every integer. */
 const safe = (n: unknown) => typeof n === "number" && Math.abs(n) <= Number.MAX_SAFE_INTEGER;

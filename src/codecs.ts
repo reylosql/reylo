@@ -221,6 +221,8 @@ export function textCodec(format: unknown, dialect: Dialect, codecs: Codecs): Js
   const f = format === "date-time" && dialect === "sqlserver" ? "zoned_datetime" : named;
   return f !== undefined && codecs[f] !== undefined && codecs[f] !== "string" ? f : undefined;
 }
+/** Whether a format is one of a date's, a time's or a duration's text (`textCodec`). */
+export const isMoment = (format: string): boolean => Object.hasOwn(FORMATS, format);
 const FORMATS: Readonly<Record<string, JsonText>> = {
   "date-time": "instant",
   "date-time-local": "datetime",

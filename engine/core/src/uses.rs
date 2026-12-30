@@ -256,10 +256,11 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
         // and a typed JSON parameter's schema and whether it may be left out. A use typed with the
         // others takes their one type, and no null.
         let typed: Vec<Option<Param>> = uses.iter().map(|&k| if converting[k] { own(k).cloned() } else { Some(Param { nullable: false, ..param.clone() }) }).collect();
-        let typed: Vec<(usize, Param)> = uses.iter().zip(typed).filter_map(|(&k, p)| Some((k, p?))).collect();
+        let mut typed: Vec<(usize, Param)> = uses.iter().zip(typed).filter_map(|(&k, p)| Some((k, p?))).collect();
         if typed.is_empty() {
             continue;
         }
+        one_document(&mut typed);
         // The parameter takes the narrowest of its uses' types, the one whose values every other
         // use takes, and null only where every use does. Two uses where neither type holds the
         // other's values have no such type, and the later of them is an error. SQLite's columns of
@@ -361,6 +362,21 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
     Analysis { params, diagnostics, ..whole }
 }
 
+/// Gives uses that are JSON of one schema but for its formats, as two columns' CHECKs may declare them,
+/// that schema with the formats of each: a value is given once, and is the same JSON at every use.
+fn one_document(uses: &mut [(usize, Param)]) {
+    let schemas = uses.iter().map(|(_, p)| match &p.ty.kind {
+        Kind::Json(JsonType { content: None, schema: Some(schema) }) => Some(schema),
+        _ => None,
+    });
+    let Some(schema) = schemas.collect::<Option<Vec<_>>>().and_then(crate::schema_type::alike) else { return };
+    for (_, p) in uses {
+        if let Kind::Json(document) = &mut p.ty.kind {
+            document.schema = Some(schema.clone());
+        }
+    }
+}
+
 /// The type `bound`, which the database binds a parameter as, limited to the values of `narrowest`,
 /// a type within it: `narrowest` itself where it is `bound` or the database leaves the parameter
 /// untyped, else `bound`'s integer within `narrowest`'s range, or where the dialect binds a type by
@@ -431,8 +447,7 @@ fn same(a: &Type, b: &Type) -> bool {
 
 /// Whether every value of `a` is a value of `b`, taken as it is: the same type, or one whose limits
 /// fall inside the other's, as a `varchar(10)` inside `text`, an `int4` inside an `int8`, an enum's
-/// labels inside text or another enum, JSON of a schema's formats inside the same JSON of none, or
-/// anything inside an untyped use. A pair whose values one
+/// labels inside text or another enum, or anything inside an untyped use. A pair whose values one
 /// converts (an integer read as a decimal, which an integer column rounds back) or that it cannot
 /// tell apart that way is not.
 fn within(a: &Type, b: &Type) -> bool {
@@ -442,7 +457,6 @@ fn within(a: &Type, b: &Type) -> bool {
     }
     match (&a.kind, &b.kind) {
         (Kind::String(a), Kind::String(b)) => text_within(a, b),
-        (Kind::Json(JsonType { content: None, schema: Some(x) }), Kind::Json(JsonType { content: None, schema: Some(y) })) => a.label == b.label && crate::schema_type::declares_more(x, y),
         (Kind::Integer(a), Kind::Integer(b)) => match (integer_ends(a, false), integer_ends(b, true)) {
             (Some((alo, ahi)), Some((blo, bhi))) => {
                 let low = blo.is_none_or(|blo| alo.is_some_and(|alo| alo >= blo));

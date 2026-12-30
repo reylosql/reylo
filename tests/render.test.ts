@@ -328,6 +328,9 @@ test("a 64-bit integer inside JSON is a BigInt, as a column of one is, on every 
   assert.deepEqual(numbersInJson(exactJson(text), plan, "doc"), read);
   assert.deepEqual(numbersInJson({ id: 9007199254740991 }, plan, "doc"), { id: 9007199254740991n });
   assert.deepEqual(numbersInJson(9007199254740992, "bigint", "doc", undefined, undefined, " 9007199254740993"), 9007199254740993n);
+  // An integer is one however JSON writes it, and a float past 64 bits is none.
+  for (const [written, whole] of [["9007199254740993.0", 9007199254740993n], ["1e17", 10n ** 17n], ["-1.25E17", -125n * 10n ** 15n], ["7.0", 7n]] as const) assert.equal(numbersInJson(JSON.parse(written), "bigint", "doc", undefined, undefined, written), whole);
+  for (const written of ["1e19", "1e300", "9007199254740993.5"]) assert.throws(() => numbersInJson(JSON.parse(written), "bigint", "doc", undefined, undefined, written), /^TypeError: Column "doc" holds/);
   assert.deepEqual(Object.getOwnPropertyDescriptor(numbersInJson(JSON.parse(`{"__proto__": 1}`), plan, "doc"), "__proto__")?.value, 1n);
   // Where a driver read the document itself, or the text isn't the document's, such an integer is refused, and so is one a REAL stands for.
   for (const source of [undefined, "{1}"]) assert.throws(() => numbersInJson(JSON.parse(text), plan, "doc", undefined, undefined, source), /^TypeError: Column "doc" holds, inside its JSON at \/ids\/2, the integer 9007199254740992, whose digits were read as a JavaScript number before Reylo could read their text/);

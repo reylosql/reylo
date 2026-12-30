@@ -12,7 +12,7 @@
 use crate::ts_pieces::{module_statement, FORMAT};
 use crate::typescript::{
     admits_array, analysis_with_nested_arrays, column_kind, is_decimal_schema, is_false_schema, is_true, items, js_entries, js_string, json_decimal, kind, kinds_of,
-    last_of_each_name, leaf_codec, nests_any_deep, is_non_finite_text, schema_nests, schema_of, text_codec,
+    last_of_each_name, leaf_codec, nests_any_deep, is_non_finite_text, schema_nests, schema_of, text_codec, text_family,
 };
 use reylo_engine_core::api::utf16_offset;
 use reylo_engine_core::dialect::Dialect;
@@ -182,10 +182,10 @@ fn plan_libraries(plan: &Value, into: &mut Vec<String>) {
 // JSON numbers plan (src/render.ts, `jsonNumbers`).
 
 /// Whether no value of a text format spells NaN's or an infinity's text (src/render.ts,
-/// `isWordless`): Postgres writes a time's infinity in lower case, and its own types' text spells
-/// neither.
+/// `isWordless`): a UUID, an address, a date or a time, whose infinity Postgres writes in lower
+/// case. Another type's text may, as an `ltree`'s label does.
 fn is_wordless(format: &str) -> bool {
-    matches!(format, "uuid" | "date" | "time" | "date-time" | "email") || format.starts_with("postgres-") || format.starts_with("mysql-")
+    matches!(format, "uuid" | "email" | "time" | "postgres-timetz") || text_family(format).is_some()
 }
 
 /// Whether a bound is written, and is one up to which a double holds every integer (src/render.ts,

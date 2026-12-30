@@ -407,6 +407,15 @@ function put(holder: object, key: string | number, v: unknown): boolean {
   return true;
 }
 
+/** The digits of an integer JSON writes as a number, one of 64 bits as `1e17` and `9007199254740993.0` write it too; undefined for any other number. */
+function wholeDigits(text: string): string | undefined {
+  if (/^-?\d+$/.test(text)) return text;
+  const m = Math.abs(+text) < WIDEST.integer ? /^(-?\d+)(?:\.(\d+))?(?:[eE]([+-]?\d+))?$/.exec(text) : null;
+  if (m === null) return undefined;
+  const fraction = (m[2] ?? "").replace(/0+$/, ""), zeros = Number(m[3] ?? 0) - fraction.length;
+  return zeros >= 0 ? `${m[1]}${fraction}${"0".repeat(zeros)}` : undefined;
+}
+
 /** Whether every digit of a decimal's text survives as a double: the number's own shortest text is the same decimal. */
 export function sameDecimal(text: string, n: number): boolean {
   const canonical = (s: string): string => {
@@ -465,8 +474,9 @@ function read(v: unknown, at: JsonNumbers, walk: Walk, holder: object | undefine
     if (Number.isSafeInteger(v)) return BigInt(v);
     const texts = holder && numberTexts.get(holder);
     const text = texts === undefined ? "" : (texts?.[key] ?? String(v));
-    if (!/^-?\d+$/.test(text)) throw new Refused(v, at);
-    return BigInt(text);
+    const whole = wholeDigits(text);
+    if (whole === undefined) throw new Refused(v, at);
+    return BigInt(whole);
   }
   if (at === "unrounded") {
     if (typeof v !== "number") return v;

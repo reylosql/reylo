@@ -669,14 +669,21 @@ pub(crate) fn text_codec(format: Option<&str>, dialect: Dialect, codecs: &Value)
     let family = match format? {
         // A `date-time` keeps an offset, as SQL Server's datetimeoffset does.
         "date-time" if dialect == Dialect::Sqlserver => "zoned_datetime",
+        format => text_family(format)?,
+    };
+    codecs.get(family).and_then(Value::as_str).filter(|v| *v != "string").map(|_| family)
+}
+
+/// The family of a date's, a time's or a duration's text, by its format (src/codecs.ts, `FORMATS`).
+pub(crate) fn text_family(format: &str) -> Option<&'static str> {
+    Some(match format {
         "date-time" | "postgres-timestamptz" => "instant",
         "date-time-local" | "postgres-timestamp" | "mysql-timestamp" | "mysql-datetime" => "datetime",
         "date" | "postgres-date" | "mysql-date" => "date",
         "time-local" | "postgres-time" => "time",
         "duration" | "postgres-interval" | "mysql-time" => "duration",
         _ => return None,
-    };
-    codecs.get(family).and_then(Value::as_str).filter(|v| *v != "string").map(|_| family)
+    })
 }
 
 fn geojson_type(subtype: &str) -> Option<&'static str> {

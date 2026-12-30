@@ -463,7 +463,7 @@ Inside JSON, a `bigint`, a `numeric`, a date, and a time have the type a column 
 | A `timestamptz` with no codec | the session's time zone, not UTC |
 | A date or a time that shares a key with other text, as in two branches of a `case` | a string, even with a codec |
 | A number that shares a key with a `bigint` | a `bigint` too: `5` is `5n` |
-| An integer past 2^53 in a column a JSON Schema `CHECK` holds, with no [`format`](#json-schema-checks) | an error naming its column, since `JSON.parse` rounds it; read its digits with `payload ->> 'big'` |
+| An integer past 2^53 in a column a JSON Schema `CHECK` holds, with no `format` | an error naming its column, since `JSON.parse` rounds it; read its digits with `payload ->> 'big'` |
 | A number past 2^53 where such an integer may stand too, as in two members of a `oneOf` | the same error, since it may be that integer rounded |
 | A 64-bit integer beside a float | an error naming its column for magnitudes from 2^53 through 2^63, either sign, since it may be that integer rounded; cast to text to read it exactly |
 | A number that shares a key with a `numeric`, as `'value', 5` in one branch of a `case` and `'value', price` in another | its digits too: `5` is `"5"` |
