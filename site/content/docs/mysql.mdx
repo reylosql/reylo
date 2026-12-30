@@ -108,7 +108,7 @@ In Rust, `#[reylo::sql]` writes these types:
 | `DATE` | `jiff::civil::Date`, `chrono::NaiveDate`, or `time::Date` |
 | `DATETIME` | `jiff::civil::DateTime`, `chrono::NaiveDateTime`, or `time::PrimitiveDateTime` |
 | `TIMESTAMP` | `jiff::Timestamp`, `chrono::DateTime<Utc>`, or `time::OffsetDateTime` |
-| `TIME` | sqlx's `MySqlTime` |
+| `TIME` | `jiff::SignedDuration`, or sqlx's `MySqlTime` with `chrono` or `time` |
 | `JSON` | `serde_json::Value` |
 | `JSON` a JSON Schema `CHECK` holds | sqlx's `Json` of what the schema admits |
 | `json_object(…)`, `json_arrayagg(…)`, `json_objectagg(…)` | sqlx's `Json` of what it builds (`BTreeMap<String, V>` for `json_objectagg`) |

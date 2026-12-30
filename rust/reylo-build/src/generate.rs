@@ -17,6 +17,7 @@ use crate::packages::{cargo_metadata, crate_options, package_dir, PackageOptions
 use crate::{analysis, files, SharedEnum};
 use proc_macro2::{Span, TokenStream, TokenTree};
 use quote::quote;
+use reylo_engine_core::config::RustCodecs;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -254,13 +255,14 @@ fn default_inputs(cwd: &Path) -> Result<Vec<String>, Error> {
 /// schema modules'.
 fn module(file: &Path, shown: &str, base: &Path, options: &mut BTreeMap<PathBuf, PackageOptions>, destination: Option<&Path>, url: Option<&str>) -> Result<crate::Generated, analysis::Unanalyzed> {
     let sql = std::fs::read_to_string(file).map_err(|e| format!("{shown}: cannot read it: {e}"))?;
-    let (dialect, analysis) = analysis::analyze_on(project_dir(file), base, &sql, url).map_err(|why| analysis::Unanalyzed { message: format!("{shown}: {why}"), ..why })?;
+    let project = analysis::project(project_dir(file), base).map_err(|message| format!("{shown}: {message}"))?;
+    let (dialect, analysis) = analysis::analyze_in(&project, &sql, url).map_err(|why| analysis::Unanalyzed { message: format!("{shown}: {why}"), ..why })?;
     let package = package_dir(file);
     if let Some(diagnostics) = analysis["diagnostics"].as_array().filter(|d| !d.is_empty()) {
         return Err(diagnostics.iter().map(|d| diagnostic(shown, &sql, d)).collect::<Vec<_>>().join("\n").into());
     }
     let options = options.entry(package.clone()).or_insert_with(|| crate_options(&package));
-    options.for_target(&package, file, destination).module(dialect, &analysis, true).map_err(|e| format!("{shown}: {e}").into())
+    options.for_target(&package, file, destination).module(dialect, &analysis, project.config.rust.codecs, true).map_err(|e| format!("{shown}: {e}").into())
 }
 
 /// A file's stem as a module's name: its words in snake_case, written raw where that is a keyword
@@ -322,8 +324,8 @@ fn project_dir(file: &Path) -> &Path {
 
 /// One statement's module as `reylo analyze --format rust` prints it: the items its `.rs` file
 /// would hold, without the check that reads its `.sql` file, which a module printed has no path to.
-pub fn module_text(dialect: crate::Dialect, options: TargetFeatures, analysis: &Value) -> Result<String, String> {
-    let generated = options.module(dialect, analysis, false)?;
+pub fn module_text(dialect: crate::Dialect, options: TargetFeatures, codecs: RustCodecs, analysis: &Value) -> Result<String, String> {
+    let generated = options.module(dialect, analysis, codecs, false)?;
     let mut file: syn::File = syn::parse2(generated.tokens).map_err(|e| format!("the generated module does not parse: {e}"))?;
     crate::readable::readable(&mut file);
     Ok(prettyplease::unparse(&file))
@@ -481,10 +483,11 @@ fn shown(base: &Path, path: &Path) -> String {
 mod tests {
     use super::*;
     use crate::packages::{declared_features, options_from_package};
-    use crate::{Dates, Features};
+    use crate::{Dates, Enabled, Features};
+    use reylo_engine_core::config::{RustDates, RustDecimal};
 
     fn picked(target: TargetFeatures) -> Features {
-        target.known.features(target.known)
+        target.known.features(target.known, RustCodecs::default())
     }
 
     #[test]
@@ -579,9 +582,29 @@ mod tests {
         });
         for building in [false, true] {
             let (features, _) = options_from_package(&pkg, building);
-            let module = module_text(crate::Dialect::Postgres, features, &timestamp_query()).unwrap();
+            let module = module_text(crate::Dialect::Postgres, features, RustCodecs::default(), &timestamp_query()).unwrap();
             assert!(module.contains("jiff::Timestamp") && !module.contains("chrono::"), "{module}");
         }
+    }
+
+    #[test]
+    fn the_project_picks_among_the_crates_the_features_turn_on() {
+        let all = Enabled::named(&["time", "chrono", "jiff", "rust_decimal", "bigdecimal", "ipnetwork", "ipnet"]);
+        for dates in [RustDates::Jiff, RustDates::Chrono, RustDates::Time] {
+            let features = all.features(all, RustCodecs { dates: Some(dates), ..Default::default() });
+            assert_eq!((features.jiff, features.options.dates), match dates {
+                RustDates::Jiff => (true, None),
+                RustDates::Chrono => (false, Some(Dates::Chrono)),
+                RustDates::Time => (false, Some(Dates::Time)),
+            });
+            // The families it leaves out keep their order.
+            assert_eq!((features.options.decimals, features.options.networks), (Some(crate::Decimals::RustDecimal), Some(crate::Networks::IpNetwork)));
+        }
+        // A crate whose feature is off is never swapped for one that is on: the error names it.
+        let target = TargetFeatures::resolved(Enabled::named(&["jiff", "rust_decimal"]));
+        let chrono = RustCodecs { dates: Some(RustDates::Chrono), decimal: Some(RustDecimal::BigDecimal), ..Default::default() };
+        let e = module_text(crate::Dialect::Postgres, target, chrono, &timestamp_query()).unwrap_err();
+        assert_eq!(e, "at is a date or time, which the project file reads as chrono's (rust.codecs.dates): enable reylo's chrono feature");
     }
 
     #[test]
@@ -593,7 +616,7 @@ mod tests {
         let (normal, _) = declared_features(&Value::Null, false, vec![&app, &mysql], None);
         assert!(normal.possible.is_none());
         let (normal, tests) = declared_features(&Value::Null, false, vec![&app, &mysql, &uuid, &dev], None);
-        let render = |features| module_text(crate::Dialect::Postgres, features, &timestamp_query());
+        let render = |features| module_text(crate::Dialect::Postgres, features, RustCodecs::default(), &timestamp_query());
         assert!(render(normal).unwrap().contains("chrono::DateTime"));
         assert!(render(tests).unwrap_err().contains("CARGO_BUILD_TARGET"));
         let (normal, _) = declared_features(&Value::Null, false, vec![&app, &dev], None);

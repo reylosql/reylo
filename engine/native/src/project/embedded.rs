@@ -26,11 +26,43 @@ pub fn code_dir(krate: &Path, folder: &Path, env: &std::collections::HashMap<Str
     own.unwrap_or_else(|| krate.to_path_buf())
 }
 
+impl super::Project {
+    /// The project file, for a macro to name to Cargo, which it can do only by including the file's
+    /// text: none where a database's URL is written in it, in a comment or a command too, since that can
+    /// hold a password. A key that takes a URL reads it whole from a variable or a command. The `.env`
+    /// files are never named.
+    pub fn nameable(&self) -> Option<PathBuf> {
+        let file = self.file.clone()?;
+        let text = std::fs::read_to_string(&file).ok()?;
+        let read = |url: &String| variables(url) || super::url_parts(url.trim()).is_ok_and(|parts| matches!(parts.as_slice(), [super::Part::Command(_)]));
+        let safe = !writes_url(&text) && super::config::written_urls(&text).ok()?.iter().all(read);
+        safe.then_some(file)
+    }
+}
+
+/// Whether `url` is one variable and nothing else, its fallback another or none
+/// (`${BUILD_DATABASE_URL:-${DATABASE_URL}}`).
+fn variables(url: &str) -> bool {
+    let url = url.trim();
+    matches!(super::substitute::vars(url).as_slice(), [var] if var.written == url && var.fallback.is_none_or(|fallback| fallback.is_empty() || variables(fallback)))
+}
+
+/// Whether `text` holds a database's URL anywhere, or another that carries a login.
+fn writes_url(text: &str) -> bool {
+    text.match_indices("://").any(|(at, _)| {
+        let scheme = text[..at].rsplit(|c: char| !c.is_ascii_alphanumeric() && !"+-.".contains(c)).next().unwrap_or_default().to_ascii_lowercase();
+        let rest = text[at + 3..].split(|c: char| c.is_whitespace() || "\"'`".contains(c)).next().unwrap_or_default().to_ascii_lowercase();
+        // ClickHouse is reached over HTTP, as a page a comment links is.
+        let database = !matches!(scheme.as_str(), "http" | "https") && super::dialect_of(&format!("{scheme}://")).is_some();
+        database || rest.contains('@') || ["password=", "token="].iter().any(|key| rest.contains(key))
+    })
+}
+
 /// What the project file found from `dir` leaves out of the migrations' reads, `migrate.exclude`, as
-/// JSON, which `reylo::migrate!()` compiles in, and the project file's path, if there is one.
+/// JSON, which `reylo::migrate!()` compiles in, and the project file, where it may name it to Cargo.
 pub fn exclude(dir: &Path) -> Result<(String, Option<PathBuf>), String> {
     let project = super::Project::resolve(dir, std::env::vars().collect())?;
-    Ok((serde_json::to_string(project.exclude()?).map_err(|e| e.to_string())?, project.file))
+    Ok((serde_json::to_string(project.exclude()?).map_err(|e| e.to_string())?, project.nameable()))
 }
 
 /// Whether the project file at or above `dir` declares the schema itself, in `migrate.schema`, in

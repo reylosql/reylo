@@ -133,7 +133,7 @@ In Rust, `#[reylo::sql]` writes these types:
 | `timestamptz` | `jiff::Timestamp`, `chrono::DateTime<Utc>`, or `time::OffsetDateTime` |
 | `time` | `jiff::civil::Time`, `chrono::NaiveTime`, or `time::Time` |
 | `timetz` | sqlx's `PgTimeTz<jiff::civil::Time, jiff::tz::Offset>` |
-| `interval` | sqlx's `PgInterval` |
+| `interval` | `jiff::Span`, or sqlx's `PgInterval` with `chrono` or `time` |
 | `json`, `jsonb` | `serde_json::Value` |
 | `json`, `jsonb` a JSON Schema `CHECK` holds | sqlx's `Json` of what the schema admits |
 | JSON the statement builds (`jsonb_build_object`, `jsonb_agg`, `jsonb_object_agg`) | sqlx's `Json` of what it builds (`BTreeMap<String, V>` for `jsonb_object_agg`) |

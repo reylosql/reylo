@@ -2,7 +2,7 @@
 //! database `DATABASE_URL` names, which `schema-mysql.sql` fills.
 
 use jiff::civil::{Date, DateTime};
-use jiff::Timestamp;
+use jiff::{SignedDuration, Timestamp};
 
 #[reylo::sql("select day, local, at, ends from events where id = :id")]
 mod get_event {}
@@ -15,6 +15,9 @@ mod insert_events {}
 
 #[reylo::sql("select id from events where at >= :since and day = :day order by id")]
 mod events_since {}
+
+#[reylo::sql("select id, lasts from events where lasts = :lasts")]
+mod events_lasting {}
 
 #[tokio::main]
 async fn main() -> Result<(), sqlx::Error> {
@@ -31,6 +34,12 @@ async fn main() -> Result<(), sqlx::Error> {
     let ids: Vec<i32> = events_since::Query { since: "2026-01-01T00:00:00".parse().unwrap(), day }.run(&pool).await?.into_iter().map(|r| r.id).collect();
     assert_eq!(ids, [1]);
     println!("2. bound        {ids:?}");
+
+    // A TIME is a length of time, up to 838 hours either way.
+    let lasts = SignedDuration::new(-(30 * 3600 + 15 * 60), -500_000_000);
+    let lasting = events_lasting::Query { lasts }.run(&pool).await?;
+    let read: Vec<(i32, SignedDuration)> = lasting.into_iter().map(|r| (r.id, r.lasts)).collect();
+    assert_eq!(read, [(1, lasts)]);
 
     let mut tx = pool.begin().await?;
     let precise: Timestamp = "1999-12-31T23:59:59.999999999Z".parse().unwrap();
