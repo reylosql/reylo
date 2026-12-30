@@ -693,6 +693,7 @@ Values inside JSON documents follow the JSON each database writes. Because `::ro
 | Float that may be `NaN` or infinite | `JSONFloat` (in `reylo.go`, handles Postgres `"NaN"` and `"Infinity"`) |
 | Postgres `bytea` | `JSONBytes` (in `reylo.go`, decodes `\x` hex and escape text) |
 | Binary field of a `::rows(…)` parameter on MySQL or SQLite | `JSONBytes`, which takes a `[]byte` |
+| MySQL `set` field of a `::rows(…)` parameter | `JSONSet`, a slice of its labels |
 | SQLite `BOOLEAN`, date, `UUID`, or `NUMERIC` column | `json.RawMessage`; cast it in SQL for a Go type |
 | Enum (including Postgres enum columns) | Statement-local `string` type named after its key |
 
