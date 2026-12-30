@@ -1,8 +1,8 @@
 // Written by `reylo generate:blood`.
 namespace codecs.queries
 
-/// A result that isn't what its query was generated for, as after the database changed. It shows
-/// as `queries/invoice.sql: day can't hold infinity`.
+/// A result that isn't what its query was generated for, as after the database changed, or a value a
+/// list of rows can't send. It shows as `queries/invoice.sql: day can't hold infinity`.
 @derive(Eq)
 pub struct Unreadable {
     pub query: str,
@@ -28,10 +28,10 @@ pub struct AddNotesNotesItem {
     pub meta: str,
 }
 
-priv fn AddNotesNotesItem.json(v: AddNotesNotesItem) -> str fails { sql.Error } {
+priv fn AddNotesNotesItem.json(v: AddNotesNotesItem) -> str fails { Unreadable } {
     reylo_object([
         ("id", Option.Some(std.json.encode("${v.id}"))),
-        ("meta", Option.Some(reylo_document(reylo_json_text(v.meta)?)?)),
+        ("meta", Option.Some(reylo_document(reylo_json_text(v.meta, "queries/add_notes.sql", "meta")?, "queries/add_notes.sql", "meta")?)),
     ])
 }
 
@@ -40,7 +40,7 @@ pub struct AddNotesParams {
 }
 
 /// `queries/add_notes.sql`
-pub fn add_notes(p: AddNotesParams) -> i64 needs { sql.Db } fails { sql.Error } {
+pub fn add_notes(p: AddNotesParams) -> i64 needs { sql.Db } fails { sql.Error, Unreadable } {
     sql.frag(r#"insert into notes ("id", "meta") SELECT "notes"."id", "notes"."meta" FROM ROWS FROM (json_to_recordset($1::json) AS ("id" integer, "meta" jsonb)) WITH ORDINALITY AS "notes"("id", "meta", "reylo.n") ORDER BY "notes"."reylo.n""#).prepare()?.exec([sql.text(reylo_list([e.json()? for e in p.notes]))])?
 }
 
@@ -382,13 +382,13 @@ priv fn reylo_list(items: Vec<str>) -> str {
 }
 
 /// JSON's own null inside a row would be read as SQL's, so it is refused: `.None` is SQL's.
-priv fn reylo_document(json: str) -> str fails { sql.Error } {
-    if json.trim() == "null" { fail sql.Error.Usage }
+priv fn reylo_document(json: str, query: str, column: str) -> str fails { Unreadable } {
+    if json.trim() == "null" { fail Unreadable { query: query.clone(), column: column.clone(), why: "can't be JSON's null, which a row would store as NULL" } }
     json.clone()
 }
 
 /// Text that is one JSON value, and so stays inside its place in a row.
-priv fn reylo_json_text(s: str) -> str fails { sql.Error } {
-    try { let _ = std.json.Value.parse(s)? } catch { _ => fail sql.Error.Usage }
+priv fn reylo_json_text(s: str, query: str, column: str) -> str fails { Unreadable } {
+    try { let _ = std.json.Value.parse(s)? } catch { _ => fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold text that is no JSON value" } }
     s.clone()
 }

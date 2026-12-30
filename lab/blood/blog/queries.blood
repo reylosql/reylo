@@ -1,8 +1,8 @@
 // Written by `reylo generate:blood`.
 namespace blog.queries
 
-/// A result that isn't what its query was generated for, as after the database changed. It shows
-/// as `queries/invoice.sql: day can't hold infinity`.
+/// A result that isn't what its query was generated for, as after the database changed, or a value a
+/// list of rows can't send. It shows as `queries/invoice.sql: day can't hold infinity`.
 @derive(Eq)
 pub struct Unreadable {
     pub query: str,
@@ -87,10 +87,10 @@ pub struct AddNotesNotesItem {
     pub doc: Option<std.json.Value>,
 }
 
-priv fn AddNotesNotesItem.json(v: AddNotesNotesItem) -> str fails { sql.Error } {
+priv fn AddNotesNotesItem.json(v: AddNotesNotesItem) -> str fails { Unreadable } {
     reylo_object([
         ("id", Option.Some(std.json.encode("${v.id}"))),
-        ("doc", match v.doc { .Some(x) => Option.Some(reylo_document(std.json.encode(x))?), .None => .None }),
+        ("doc", match v.doc { .Some(x) => Option.Some(reylo_document(std.json.encode(x), "queries/add_notes.sql", "doc")?), .None => .None }),
     ])
 }
 
@@ -99,7 +99,7 @@ pub struct AddNotesParams {
 }
 
 /// `queries/add_notes.sql`
-pub fn add_notes(p: AddNotesParams) -> i64 needs { sql.Db } fails { sql.Error } {
+pub fn add_notes(p: AddNotesParams) -> i64 needs { sql.Db } fails { sql.Error, Unreadable } {
     sql.frag(r#"insert into notes ("id", "doc") SELECT "notes"."id", "notes"."doc" FROM ROWS FROM (json_to_recordset($1::json) AS ("id" integer, "doc" jsonb)) WITH ORDINALITY AS "notes"("id", "doc", "reylo.n") ORDER BY "notes"."reylo.n""#).prepare()?.exec([sql.text(reylo_list([e.json()? for e in p.notes]))])?
 }
 
@@ -464,14 +464,14 @@ pub struct InsertBlobsBlobsItem {
     pub meta: std.json.Value,
 }
 
-priv fn InsertBlobsBlobsItem.json(v: InsertBlobsBlobsItem) -> str fails { sql.Error } {
+priv fn InsertBlobsBlobsItem.json(v: InsertBlobsBlobsItem) -> str fails { Unreadable } {
     reylo_object([
         ("id", Option.Some(std.json.encode("${v.id}"))),
         ("raw", Option.Some(std.json.encode(reylo_hex(v.raw)))),
         ("tags", Option.Some(std.json.encode(reylo_array_text([match e { .Some(v) => Option.Some(v.clone()), .None => .None } for e in v.tags], ",")))),
         ("price", match v.price { .Some(x) => Option.Some(std.json.encode(x.to_str())), .None => .None }),
         ("at", Option.Some(std.json.encode("${reylo_datetime_text(std.time.utc(v.at))}Z"))),
-        ("meta", Option.Some(reylo_document(std.json.encode(v.meta))?)),
+        ("meta", Option.Some(reylo_document(std.json.encode(v.meta), "queries/insert_blobs.sql", "meta")?)),
     ])
 }
 
@@ -480,7 +480,7 @@ pub struct InsertBlobsParams {
 }
 
 /// `queries/insert_blobs.sql`
-pub fn insert_blobs(p: InsertBlobsParams) -> i64 needs { sql.Db } fails { sql.Error } {
+pub fn insert_blobs(p: InsertBlobsParams) -> i64 needs { sql.Db } fails { sql.Error, Unreadable } {
     sql.frag(r#"insert into blobs ("id", "raw", "tags", "price", "at", "meta") SELECT "blobs"."id", "blobs"."raw", "blobs"."tags", "blobs"."price", "blobs"."at", "blobs"."meta" FROM ROWS FROM (json_to_recordset($1::json) AS ("id" bigint, "raw" bytea, "tags" text[], "price" numeric(10,2), "at" timestamptz, "meta" jsonb)) WITH ORDINALITY AS "blobs"("id", "raw", "tags", "price", "at", "meta", "reylo.n") ORDER BY "blobs"."reylo.n""#).prepare()?.exec([sql.text(reylo_list([e.json()? for e in p.blobs]))])?
 }
 
@@ -922,7 +922,8 @@ priv fn reylo_timestamp(v: sql.Val) -> std.time.Timestamp fails { sql.Error } {
         let unit: i64 = 3600
         for part in zone.split(":") {
             let v = try { std.num.parse_u32(part)? } catch { _ => fail sql.Error.Decode }
-            if part.len() != 2 || unit == 0 || v >= 60 { fail sql.Error.Decode }
+            // Postgres stops at 15:59:59 too.
+            if part.len() != 2 || unit == 0 || v >= (if unit == 3600 { 16 } else { 60 }) { fail sql.Error.Decode }
             offset += v.to_i64() * unit
             unit = unit / 60
         }
@@ -1074,7 +1075,7 @@ priv fn reylo_bytes(v: sql.Val) -> Vec<u8> fails { sql.Error } {
 }
 
 /// JSON's own null inside a row would be read as SQL's, so it is refused: `.None` is SQL's.
-priv fn reylo_document(json: str) -> str fails { sql.Error } {
-    if json.trim() == "null" { fail sql.Error.Usage }
+priv fn reylo_document(json: str, query: str, column: str) -> str fails { Unreadable } {
+    if json.trim() == "null" { fail Unreadable { query: query.clone(), column: column.clone(), why: "can't be JSON's null, which a row would store as NULL" } }
     json.clone()
 }

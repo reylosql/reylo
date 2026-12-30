@@ -1,8 +1,8 @@
 // Written by `reylo generate:blood`.
 namespace shop.queries
 
-/// A result that isn't what its query was generated for, as after the database changed. It shows
-/// as `queries/invoice.sql: day can't hold infinity`.
+/// A result that isn't what its query was generated for, as after the database changed, or a value a
+/// list of rows can't send. It shows as `queries/invoice.sql: day can't hold infinity`.
 @derive(Eq)
 pub struct Unreadable {
     pub query: str,
@@ -57,14 +57,16 @@ pub struct AddFilesFilesItem {
     pub raw: Vec<u8>,
     pub price: Option<sql.Val>,
     pub weight: Option<f64>,
+    pub token: Option<str>,
 }
 
-priv fn AddFilesFilesItem.json(v: AddFilesFilesItem) -> str fails { sql.Error } {
+priv fn AddFilesFilesItem.json(v: AddFilesFilesItem) -> str fails { Unreadable } {
     reylo_object([
         ("id", Option.Some(std.json.encode(v.id))),
         ("raw", Option.Some(std.json.encode(std.enc.hex_str(v.raw.view_of())))),
-        ("price", match v.price { .Some(x) => Option.Some(reylo_val_json(x)?), .None => .None }),
-        ("weight", match v.weight { .Some(x) => Option.Some(reylo_real_json(x)?), .None => .None }),
+        ("price", match v.price { .Some(x) => Option.Some(reylo_val_json(x, "queries/add_files.sql", "price")?), .None => .None }),
+        ("weight", match v.weight { .Some(x) => Option.Some(reylo_real_json(x, "queries/add_files.sql", "weight")?), .None => .None }),
+        ("token", match v.token { .Some(x) => Option.Some(std.json.encode(x.clone())), .None => .None }),
     ])
 }
 
@@ -73,8 +75,8 @@ pub struct AddFilesParams {
 }
 
 /// `queries/add_files.sql`
-pub fn add_files(p: AddFilesParams) -> i64 needs { sql.Db } fails { sql.Error } {
-    sql.frag(r#"insert into files ("id", "raw", "price", "weight") SELECT "reylo.e".value ->> '$."id"', unhex("reylo.e".value ->> '$."raw"'), "reylo.e".value ->> '$."price"', "reylo.e".value ->> '$."weight"' FROM json_each(?) AS "reylo.e" WHERE true ORDER BY "reylo.e".key"#).prepare()?.exec([sql.text(reylo_list([e.json()? for e in p.files]))])?
+pub fn add_files(p: AddFilesParams) -> i64 needs { sql.Db } fails { sql.Error, Unreadable } {
+    sql.frag(r#"insert into files ("id", "raw", "price", "weight", "token") SELECT "reylo.e".value ->> '$."id"', unhex("reylo.e".value ->> '$."raw"'), "reylo.e".value ->> '$."price"', "reylo.e".value ->> '$."weight"', "reylo.e".value ->> '$."token"' FROM json_each(?) AS "reylo.e" WHERE true ORDER BY "reylo.e".key"#).prepare()?.exec([sql.text(reylo_list([e.json()? for e in p.files]))])?
 }
 
 pub struct AddOrderParams {
@@ -110,10 +112,10 @@ pub struct AddOrdersOrdersItem {
     pub paid: Option<i64>,
 }
 
-priv fn AddOrdersOrdersItem.json(v: AddOrdersOrdersItem) -> str fails { sql.Error } {
+priv fn AddOrdersOrdersItem.json(v: AddOrdersOrdersItem) -> str fails { Unreadable } {
     reylo_object([
         ("customer_id", Option.Some(std.json.encode(v.customer_id))),
-        ("total", Option.Some(reylo_real_json(v.total)?)),
+        ("total", Option.Some(reylo_real_json(v.total, "queries/add_orders.sql", "total")?)),
         ("paid", match v.paid { .Some(x) => Option.Some(std.json.encode(x)), .None => .None }),
     ])
 }
@@ -123,7 +125,7 @@ pub struct AddOrdersParams {
 }
 
 /// `queries/add_orders.sql`
-pub fn add_orders(p: AddOrdersParams) -> i64 needs { sql.Db } fails { sql.Error } {
+pub fn add_orders(p: AddOrdersParams) -> i64 needs { sql.Db } fails { sql.Error, Unreadable } {
     sql.frag(r#"insert into orders ("customer_id", "total", "paid") SELECT "reylo.e".value ->> '$."customer_id"', "reylo.e".value ->> '$."total"', CASE WHEN json_type("reylo.e".value, '$."paid"') IS NOT NULL THEN "reylo.e".value ->> '$."paid"' ELSE (0) END FROM json_each(?) AS "reylo.e" WHERE true ORDER BY "reylo.e".key"#).prepare()?.exec([sql.text(reylo_list([e.json()? for e in p.orders]))])?
 }
 
@@ -215,22 +217,24 @@ pub struct ListFilesRow {
     pub raw: Vec<u8>,
     pub price: sql.Val,
     pub weight: Option<f64>,
+    pub token: Option<std.Uuid>,
 }
 
 impl ReyloRow for ListFilesRow {
-    fn columns() -> Vec<str> { ["raw", "price", "weight"] }
+    fn columns() -> Vec<str> { ["raw", "price", "weight", "token"] }
     fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
         ListFilesRow {
             raw: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
             price: r.vals[reylo_at(map, 1, mut seen)].clone(),
             weight: sql.FromVal.from_val(r.vals[reylo_at(map, 2, mut seen)])?,
+            token: reylo_opt(r.vals[reylo_at(map, 3, mut seen)], reylo_sqlite_uuid)?,
         }
     }
 }
 
 /// `queries/list_files.sql`
 pub fn list_files() -> Vec<ListFilesRow> needs { sql.Db } fails { sql.Error, Unreadable } {
-    reylo_read("queries/list_files.sql", reylo_rows(.Query, "select raw, price, weight from files order by id", [])?)?
+    reylo_read("queries/list_files.sql", reylo_rows(.Query, "select raw, price, weight, token from files order by id", [])?)?
 }
 
 @derive(Eq, Show)
@@ -511,6 +515,11 @@ priv fn reylo_unit(b: [u8], i: u64) -> u32 {
     code
 }
 
+priv fn reylo_uuid(v: sql.Val) -> std.Uuid fails { sql.Error } {
+    let s = reylo_text(v)?
+    try { std.Uuid.parse(s)? } catch { std.Malformed { .. } => fail sql.Error.Decode }
+}
+
 priv fn reylo_date(v: sql.Val) -> std.time.Date fails { sql.Error } {
     let s = reylo_text(v)?
     reylo_day(s)?
@@ -563,7 +572,8 @@ priv fn reylo_timestamp(v: sql.Val) -> std.time.Timestamp fails { sql.Error } {
         let unit: i64 = 3600
         for part in zone.split(":") {
             let v = try { std.num.parse_u32(part)? } catch { _ => fail sql.Error.Decode }
-            if part.len() != 2 || unit == 0 || v >= 60 { fail sql.Error.Decode }
+            // Postgres stops at 15:59:59 too.
+            if part.len() != 2 || unit == 0 || v >= (if unit == 3600 { 16 } else { 60 }) { fail sql.Error.Decode }
             offset += v.to_i64() * unit
             unit = unit / 60
         }
@@ -612,8 +622,8 @@ priv fn reylo_list(items: Vec<str>) -> str {
 
 /// JSON has no infinity, and SQLite reads one from a number past the largest. A NaN would be a null,
 /// which a statement may skip the row for.
-priv fn reylo_real_json(x: f64) -> str fails { sql.Error } {
-    if x != x { fail sql.Error.Usage }
+priv fn reylo_real_json(x: f64, query: str, column: str) -> str fails { Unreadable } {
+    if x != x { fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold NaN" } }
     if x > std.f64.MAX { return "9e999" }
     if x < -std.f64.MAX { return "-9e999" }
     std.json.encode(x)
@@ -621,12 +631,21 @@ priv fn reylo_real_json(x: f64) -> str fails { sql.Error } {
 
 /// A SQLite value whose column holds any kind. Bytes have no form the statement tells from text, and
 /// a null is `.None`.
-priv fn reylo_val_json(v: sql.Val) -> str fails { sql.Error } {
+priv fn reylo_val_json(v: sql.Val, query: str, column: str) -> str fails { Unreadable } {
     match v {
         .Bool(b) => std.json.encode(b),
         .Int(i) => std.json.encode(i),
-        .Real(x) => reylo_real_json(x)?,
+        .Real(x) => reylo_real_json(x, query, column)?,
         .Text(s) => std.json.encode(s),
-        _ => fail sql.Error.Usage,
+        .Null => fail Unreadable { query: query.clone(), column: column.clone(), why: "can't be null here: write .None" },
+        _ => fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold bytes, which a row has no form for" },
     }
+}
+
+/// A SQLite column declared a UUID holds its text or its 16 bytes.
+priv fn reylo_sqlite_uuid(v: sql.Val) -> std.Uuid fails { sql.Error } {
+    let .Bytes(b) = v else { return reylo_uuid(v)? }
+    if b.len() != 16 { fail sql.Error.Decode }
+    let hex = std.enc.hex_str(b.view_of())
+    reylo_uuid(sql.text("${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"))?
 }

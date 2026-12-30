@@ -87,7 +87,8 @@ test "rows hold bytes, any number, and an infinity" {
         assert files[0].raw == [0u8, 255u8] && files[1].raw.len() == 0
         assert files[0].price == sql.real(1.5) && files[1].price == sql.int(3)
         assert files[0].weight == .Some(1.0 / zero) && files[1].weight is .None
-        for (price, weight, refused) in [(sql.bytes([1u8]), 0.5, "price can't hold bytes, which a row has no form for"), (sql.int(1), zero / zero, "weight can't hold NaN")] {
+        let half: f64 = 0.5
+        for (price, weight, refused) in [(sql.bytes([1u8]), half, "price can't hold bytes, which a row has no form for"), (sql.int(1), zero / zero, "weight can't hold NaN")] {
             let said = try { let _ = shop.queries.add_files(files: [.{ id: 3, raw: [], price: .Some(price.clone()), weight: .Some(weight), token: .None }])?; "sent" } catch { shop.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
             assert said == refused
         }
