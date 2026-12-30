@@ -8,16 +8,21 @@ import (
 	"flag"
 	"fmt"
 	"maps"
+	"math"
 	"math/big"
 	"os"
 	"path/filepath"
 	"reflect"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"sync"
 	"testing"
 	"time"
+
+	"github.com/jackc/pgx/v5/pgtype"
+	"github.com/shopspring/decimal"
 )
 
 var update = flag.Bool("update", false, "rewrite the lists of what is refused")
@@ -194,11 +199,15 @@ func (d *Dialect) check(t *testing.T, conn Conn, mode string, e Entry, r *result
 		}
 		v := row.FieldByName("V")
 		if p.Write == "" {
-			check := func() error { return d.document(ctx, conn, c, p, id, v) }
-			if p.Want == "" {
+			how := loose{clock: d.Name == "mysql" && mode == "parsed", zeros: c.Kind == "decimal", digits: d.Name == "sqlserver"}
+			check := func() error { return document(row, how) }
+			if strings.HasPrefix(p.Name, "null") {
 				check = func() error { return nulls(row) }
 			}
-			if err := check(); err != nil {
+			if err := check(); errors.Is(err, errJSON) {
+				r.refuse(e, "*", p.Name+"(as JSON)", mode)
+				continue
+			} else if err != nil {
 				wrong("%v", err)
 				continue
 			}
@@ -464,76 +473,158 @@ func nulls(row reflect.Value) error {
 	return nil
 }
 
-// document says how the JSON encoding/json writes for a document read differs from the database's: as it reads
-// both back itself on Postgres, and value by value elsewhere.
-func (d *Dialect) document(ctx context.Context, conn Conn, c Case, p Place, id int, v reflect.Value) error {
-	b, err := json.Marshal(v.Interface())
-	if err != nil {
-		return err
+// loose is how a value in a document may differ from its column's, and be the same.
+type loose struct {
+	clock  bool // a time in the zone MySQL's DSN names, where text, which names none, is read in UTC
+	zeros  bool // a decimal, whose trailing zeros pgx's binary form may lose
+	digits bool // a float of which SQL Server writes 16 digits
+}
+
+// document says how a document a statement builds differs from the values it is built of, which the row has beside it
+// as columns: x, y and z, by those keys, or x alone. A value that has its JSON alone there is errJSON.
+func document(row reflect.Value, how loose) error {
+	v, x := reflect.Indirect(row.FieldByName("V")), row.FieldByName("X")
+	if v.IsValid() && v.Kind() == reflect.Slice && v.Len() == 1 && v.Type().Elem().Kind() == reflect.Struct && v.Index(0).FieldByName("X").IsValid() && v.Type() != x.Type() {
+		// The one row of SQL Server's for json.
+		v = v.Index(0)
 	}
-	from := fmt.Sprintf("from in_%s where id = %d", c.Name, id)
-	if d.Name == "postgres" {
-		read := func(doc string) string { return fmt.Sprintf("jsonb_populate_record(null::r_%s, %s)", c.Name, doc) }
-		own := "(" + p.Want + ")::jsonb"
-		if same, err := conn.Text(ctx, "select ($1::text::jsonb = "+own+")::text "+from, string(b)); err == nil && *same == "true" {
+	switch {
+	case !v.IsValid():
+		return alike(v, x, how)
+	case v.Kind() == reflect.Struct && v.FieldByName("X").IsValid() && v.Type() != x.Type():
+		var raw error
+		for _, name := range []string{"X", "Y", "Z"} {
+			if of := row.FieldByName(name); of.IsValid() {
+				if err := alike(v.FieldByName(name), of, how); errors.Is(err, errJSON) {
+					raw = err
+				} else if err != nil {
+					return fmt.Errorf("%s: %w", name, err)
+				}
+			}
+		}
+		return raw
+	case v.Kind() == reflect.Slice && v.Len() == 1 && (v.Type() != x.Type() || alike(v.Index(0), x, how) == nil):
+		// A list of x alone.
+		return alike(v.Index(0), x, how)
+	}
+	return alike(v, x, how)
+}
+
+// errJSON is a value whose Go type in a document is its JSON, where its column has another.
+var errJSON = errors.New("the document has its JSON")
+
+// alike says how two values differ, of one type or of two structs with the same fields.
+func alike(a, b reflect.Value, how loose) error {
+	for a.IsValid() && a.Kind() == reflect.Pointer {
+		a = a.Elem()
+	}
+	for b.IsValid() && b.Kind() == reflect.Pointer {
+		b = b.Elem()
+	}
+	differ := func() error {
+		if !a.IsValid() || !b.IsValid() {
+			return fmt.Errorf("one is null: %v and %v", a, b)
+		}
+		return fmt.Errorf("%#v is not %#v", a.Interface(), b.Interface())
+	}
+	if a.IsValid() && !b.IsValid() {
+		if raw, ok := a.Interface().(json.RawMessage); ok && string(raw) == "null" {
 			return nil
 		}
-		want, err := conn.Text(ctx, "select "+read(own)+"::text "+from)
-		if err != nil {
-			return err
-		}
-		got, err := conn.Text(ctx, "select "+read("$1::text::jsonb")+"::text "+from, string(b))
-		if err != nil {
-			return err
-		}
-		if *got != *want && !(c.Kind == "decimal" && trimmed(*got) == trimmed(*want)) {
-			return fmt.Errorf("the document %s is %s, not %s", b, *got, *want)
+	}
+	if !a.IsValid() || !b.IsValid() {
+		if a.IsValid() != b.IsValid() {
+			return differ()
 		}
 		return nil
 	}
-	own, err := conn.Text(ctx, "select "+p.Want+" "+from)
-	if err != nil || own == nil {
-		return fmt.Errorf("no document: %v", err)
+	if raw, ok := a.Interface().(json.RawMessage); ok && a.Type() != b.Type() {
+		if b.Kind() == reflect.Slice && b.IsNil() != (string(raw) == "null") {
+			return differ()
+		}
+		return errJSON
 	}
-	got, want := decoded(string(b)), decoded(*own)
-	if !same(got, want) {
-		return fmt.Errorf("the document %s is not %s", b, *own)
+	if a.Type() == b.Type() {
+		switch x := a.Interface().(type) {
+		case time.Time:
+			const clock = "2006-01-02 15:04:05.999999999"
+			if y := b.Interface().(time.Time); !x.Equal(y) && !(how.clock && x.Format(clock) == y.Format(clock)) {
+				return differ()
+			}
+			return nil
+		case pgtype.Numeric:
+			y := b.Interface().(pgtype.Numeric)
+			if x.Valid != y.Valid || x.NaN != y.NaN || x.InfinityModifier != y.InfinityModifier || x.Int != nil && y.Int != nil && rat(x).Cmp(rat(y)) != 0 {
+				return differ()
+			}
+			return nil
+		case json.Number:
+			// SQLite writes an infinity in JSON as 9.0e+999.
+			y := b.Interface().(json.Number)
+			f, _ := x.Float64()
+			if g, _ := y.Float64(); x != y && !(math.IsInf(f, 0) && f == g) {
+				return differ()
+			}
+			return nil
+		case interface{ Cmp(decimal.Decimal) int }:
+			if x.Cmp(b.Interface().(decimal.Decimal)) != 0 {
+				return differ()
+			}
+			return nil
+		}
+	}
+	switch {
+	case a.Kind() == reflect.String && b.Kind() == reflect.String && a.String() == b.String():
+		// Of a type each, as the labels each statement declares are.
+		return nil
+	case how.zeros && a.Kind() == reflect.String && b.Kind() == reflect.String && trimmed(a.String()) == trimmed(b.String()):
+		return nil
+	case a.Kind() == reflect.Float32 || a.Kind() == reflect.Float64:
+		// A jsonb has no -0, which equals 0.
+		if !b.CanFloat() || a.Float() != b.Float() && !(math.IsNaN(a.Float()) && math.IsNaN(b.Float())) && !(how.digits && strconv.FormatFloat(a.Float(), 'e', 15, 64) == strconv.FormatFloat(b.Float(), 'e', 15, 64)) {
+			return differ()
+		}
+		return nil
+	case a.Kind() == reflect.Slice && b.Kind() == reflect.Slice:
+		if a.Len() != b.Len() || a.IsNil() != b.IsNil() {
+			return differ()
+		}
+		for i := range a.Len() {
+			if err := alike(a.Index(i), b.Index(i), how); err != nil {
+				return err
+			}
+		}
+		return nil
+	case a.Kind() == reflect.Struct && b.Kind() == reflect.Struct && a.NumField() > 0 && a.Type().Field(0).IsExported():
+		var raw error
+		for i := range a.NumField() {
+			of := b.FieldByName(a.Type().Field(i).Name)
+			if !of.IsValid() {
+				return differ()
+			}
+			if err := alike(a.Field(i), of, how); errors.Is(err, errJSON) {
+				raw = err
+			} else if err != nil {
+				return fmt.Errorf("%s: %w", a.Type().Field(i).Name, err)
+			}
+		}
+		return raw
+	}
+	if a.Type() != b.Type() || !reflect.DeepEqual(a.Interface(), b.Interface()) {
+		return differ()
 	}
 	return nil
 }
 
-func decoded(text string) (v any) {
-	dec := json.NewDecoder(strings.NewReader(text))
-	dec.UseNumber()
-	if err := dec.Decode(&v); err != nil {
-		return err
+// rat is a finite numeric as a fraction.
+func rat(n pgtype.Numeric) *big.Rat {
+	r := new(big.Rat).SetInt(n.Int)
+	scale := new(big.Rat).SetInt(new(big.Int).Exp(big.NewInt(10), big.NewInt(int64(max(n.Exp, -n.Exp))), nil))
+	if n.Exp < 0 {
+		return r.Quo(r, scale)
 	}
-	return v
+	return r.Mul(r, scale)
 }
-
-func same(a, b any) bool {
-	switch a := a.(type) {
-	case map[string]any:
-		b, ok := b.(map[string]any)
-		return ok && maps.EqualFunc(a, b, same)
-	case []any:
-		b, ok := b.([]any)
-		return ok && slices.EqualFunc(a, b, same)
-	case json.Number, string:
-		// A decimal.Decimal writes itself as text.
-		x, xok := new(big.Rat).SetString(fmt.Sprint(a))
-		y, yok := new(big.Rat).SetString(fmt.Sprint(b))
-		if xok && yok {
-			return x.Cmp(y) == 0
-		}
-		if x, y := fmt.Sprint(a), fmt.Sprint(b); uuids.MatchString(x) {
-			return strings.EqualFold(x, y)
-		}
-	}
-	return reflect.DeepEqual(a, b)
-}
-
-var uuids = regexp.MustCompile(`^(?i)[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$`)
 
 var number = regexp.MustCompile(`\d+(\.\d+)?`)
 

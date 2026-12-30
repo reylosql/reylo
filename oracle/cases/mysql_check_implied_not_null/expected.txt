@@ -21,5 +21,5 @@ select_refresh.sql: many () -> { user_id: int, name: varchar(≤20)? }
 select_service.sql: many (org_id: int) -> { id: int, name: varchar(≤20), secret: varchar(≤20) }
 select_user.sql: many () -> { name: varchar(≤20)?, user_id: int }
 self_join.sql: many () -> { name: varchar(≤20)? }
-view.sql: many () -> { name: varchar? }
+view.sql: many () -> { name: varchar(≤20)? }
 with_named_like.sql: at_most_one () -> { name: varchar? }

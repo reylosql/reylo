@@ -1,8 +1,8 @@
-cube.sql: many () -> { doc: jsonb { k: ('c' | 'b')?, n: int64?, fixed: 'x'? }? }
-filtered.sql: one () -> { none: jsonb 'x'[]?, some: jsonb 'x'?[]?, held: jsonb { *: 1? }? }
-inserted.sql: one () -> { doc: jsonb { state: ('new' | 'kept')?, old: string? } }
-joined.sql: many () -> { id: int4, doc: jsonb { kind: 'late' }?, nested: jsonb { of: { kind: 'late' }? }, sub: jsonb { s: 'found' }? } key (id)
-returning.sql: at_most_one () -> { doc: jsonb { kind: 'updated', old: string?, c: 'a' | 'b' }, other: jsonb { n: 1? } }
-rollup_constant.sql: many () -> { doc: jsonb { k: 'x'?, n: int64? }?, k: text(¬NUL, 'x')? }
-sets_aggregate.sql: many () -> { docs: jsonb ({ k: 'x'? })[]? }
-windowed.sql: many () -> { id: int4, a: jsonb 'x'[]?, b: jsonb { w: string?, k: 'z' } } key (id)
+cube.sql: many () -> { doc: jsonb { k: text(¬NUL, 'c' | 'b')?, n: int8?, fixed: text(¬NUL, 'x')? }? }
+filtered.sql: one () -> { none: jsonb text(¬NUL, 'x')[]?, some: jsonb text(¬NUL, 'x')?[]?, held: jsonb map(string => int4(1)?)? }
+inserted.sql: one () -> { doc: jsonb { state: text(¬NUL, 'new' | 'kept')?, old: text(¬NUL)? } }
+joined.sql: many () -> { id: int4, doc: jsonb { kind: text(¬NUL, 'late') }?, nested: jsonb { of: { kind: text(¬NUL, 'late') }? }, sub: jsonb { s: text(¬NUL, 'found') }? } key (id)
+returning.sql: at_most_one () -> { doc: jsonb { kind: text(¬NUL, 'updated'), old: text(¬NUL)?, c: text(¬NUL, 'a' | 'b') }, other: jsonb { n: int4(1)? } }
+rollup_constant.sql: many () -> { doc: jsonb { k: text(¬NUL, 'x')?, n: int8? }?, k: text(¬NUL, 'x')? }
+sets_aggregate.sql: many () -> { docs: jsonb ({ k: text(¬NUL, 'x')? })[]? }
+windowed.sql: many () -> { id: int4, a: jsonb text(¬NUL, 'x')[]?, b: jsonb { w: text(¬NUL)?, k: text(¬NUL, 'z') } } key (id)

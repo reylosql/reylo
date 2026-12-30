@@ -5,7 +5,7 @@ having_count.sql: at_most_one () -> { low: string(UTF-8, ill-formed), top: int64
 having_either.sql: at_most_one () -> { low: string(UTF-8, ill-formed)?, least: int64 }
 having_filter.sql: at_most_one () -> { low: string(UTF-8, ill-formed), high: string(UTF-8, ill-formed)? }
 having_not_positive.sql: at_most_one () -> { least: int64? }
-left_join_counted.sql: many () -> { id: INTEGER, least: int64, doc: json { q: sqlite-integer } }
+left_join_counted.sql: many () -> { id: INTEGER, least: int64, doc: json { q: int64 } }
 left_join_grouped.sql: many () -> { id: INTEGER, least: int64? }
 no_from.sql: one () -> { m: int64(1), x: string(UTF-8, ill-formed, 'x'), g: string(UTF-8, ill-formed) }
 no_from_where.sql: one () -> { m: int64(1)? }

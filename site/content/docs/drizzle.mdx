@@ -469,7 +469,7 @@ On SQLite, Drizzle decodes booleans, timestamps, and JSON in JavaScript over pla
 
 | Drizzle (`sqliteTable`) | Reylo infers | In SQL |
 | --- | --- | --- |
-| `integer({ mode: "boolean" })` | `number` | Declare `boolean` on a non-`STRICT` table to infer `boolean`; stored `1`/`0` read as `true`/`false` (inside `json_object`, booleans stay `1`/`0`) |
+| `integer({ mode: "boolean" })` | `number` | Declare `boolean` on a non-`STRICT` table to infer `boolean`; stored `1`/`0` read as `true`/`false` |
 | `integer({ mode: "timestamp" })` | `number` (Unix seconds) | Format with `strftime('%Y-%m-%dT%H:%M:%SZ', createdAt, 'unixepoch')`, or multiply by `1000` before `new Date()` |
 | `integer({ mode: "timestamp_ms" })` | `number` (Unix milliseconds) | Format with `strftime('%Y-%m-%dT%H:%M:%fZ', updatedAt / 1000.0, 'unixepoch')`, or pass directly to `new Date()` |
 | `$onUpdate(() => new Date())` | Not enforced | Add an `AFTER UPDATE` trigger setting `updatedAt = cast(unixepoch('subsec') * 1000 as integer)` |
@@ -623,6 +623,5 @@ These differences appear only at run time, so TypeScript can't catch them. Check
 | Missing row check | Drizzle's `findFirst()` returns `undefined`. Reylo returns `null`. An `if (user === undefined)` compiles, but its body never runs. Check `if (!user)` or `if (user === null)` |
 | 64-bit integers and `count(*)` | Drizzle returns `number`. Reylo returns `bigint`, inside built JSON too, which throws in `JSON.stringify()`. Cast to `::int`, `::float8`, or `::text` in SQL |
 | String timestamps | For `timestamp({ mode: "string" })`, Drizzle returns `"2026-11-30 12:00:00"`. Reylo returns `"2026-11-30T12:00:00.000000"`. Don't compare the raw strings with old values |
-| Timestamps inside JSON | A `timestamptz` inside `jsonb_build_object()` uses the session offset (`-08:00`). Columns end in `"Z"`. Set the [`instant` codec](/docs/configuration#jscodecs) to get a `Temporal.Instant` from both |
 | SQLite Unix seconds | For `integer({ mode: "timestamp" })`, Reylo returns Unix seconds, so `new Date(n)` gives 1970. Multiply by `1000` or format with `strftime()` |
 | Catching database errors | Drizzle wraps failures in `DrizzleQueryError`, with the driver's error as `cause`. Reylo's `.run()` throws the driver's error unchanged (for example, `ERR_SQLITE_ERROR` and `errcode: 2067` on `node:sqlite`). So checks for `instanceof DrizzleQueryError` or `error.cause` stop matching. Check the driver's error directly, or use [`.try()`](/docs/typescript/api#try). It returns `{ error }` with uniform fields, and the driver's error as `cause` |

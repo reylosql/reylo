@@ -3,6 +3,6 @@ delete_old.sql: many () -> { name: text(¬NUL)? }
 float.sql: many () -> { name: text(¬NUL)? }
 interval.sql: many () -> { name: text(¬NUL) }
 join_on.sql: many () -> { name: text(¬NUL)? }
-json.sql: many () -> { doc: json { n: string? } }
+json.sql: many () -> { doc: json { n: text(¬NUL)? } }
 stored_control.sql: many () -> { name: text(¬NUL) }
 update_old.sql: many () -> { name: text(¬NUL)? }

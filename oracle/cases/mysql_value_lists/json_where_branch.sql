@@ -1,0 +1,1 @@
+select case when live = 1 then small else 9 end as v, json_object('v', case when live = 1 then live else 9 end) as doc, if(small = 1, json_object('k', 'one', 'live', live), json_object('k', 'many', 'live', live)) as either from orgs where live in (0, 1) and small in (1, 2)

@@ -1,0 +1,1 @@
+select (select y.doc, isnull(y.doc, '[]') as filled, cast(y.doc as nvarchar(max)) as same, first_value(y.doc) over (order by y.id) as first, coalesce(y.doc, '[]') as text, (select z.doc from documents z where z.id = y.id) as one for json path) as docs from documents y

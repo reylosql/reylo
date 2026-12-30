@@ -2,7 +2,7 @@ a_derived.sql: many () -> { id: int8, comments: (record{ id: int8, big: int8, at
 a_derived_all_types.sql: one () -> { comments: (record{ id: int8, body: text(¬NUL)?, big: int8, amount: numeric, at: timestamptz, d: date?, raw: bytea?, m: public.mood('ok' | 'sad, "very"')?, p: int4(1..)?, j: jsonb?, tags: text(¬NUL)?[]?, a: public.addr{ street: text(¬NUL)?, zip: int4? }?, f: float8?, iv: interval?, ok: bool? })[] }
 a_derived_expr.sql: many () -> { id: int8, comments: (record{ id: int8, more: int8, loud: text(¬NUL)?, n: int8 })[] } key (id)
 a_derived_expr_nested.sql: many () -> { id: int8, comments: (record{ id: int8, more: int8, loud: text(¬NUL)?, text: text(¬NUL), rs: (record{ id: int8 })[] })[] } key (id)
-a_derived_json.sql: many () -> { id: int8, comments: (record{ id: int8, doc: jsonb })[] } key (id)
+a_derived_json.sql: many () -> { id: int8, comments: (record{ id: int8, doc: jsonb { big: int8, b: text(¬NUL)? } })[] } key (id)
 a_derived_ordered.sql: many () -> { id: int8, comments: (record{ id: int8, body: text(¬NUL)? })[] } key (id)
 a_derived_outer.sql: many () -> { id: int8, comments: (record{ id: int8, reply: text(¬NUL)? })[] } key (id)
 a_derived_param.sql: many (min: int8) -> { id: int8, comments: (record{ id: int8, big: int8 })[] } key (id)

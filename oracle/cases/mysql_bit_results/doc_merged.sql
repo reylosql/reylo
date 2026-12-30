@@ -1,0 +1,1 @@
+with d as (select id, coalesce(mask, mask) as v, mask, enabled from flags) select x.v, x.mask, x.enabled, json_object('v', x.v, 'mask', x.mask, 'enabled', x.enabled) as o, json_array(d.v, d.mask) as a from (select id, coalesce(mask, mask) as v, mask, enabled from flags) x join d on d.id = x.id where x.id > 0

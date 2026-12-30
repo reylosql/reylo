@@ -4,7 +4,7 @@
 //! whose columns can lack an origin) follow only direct uses in a single statement.
 
 use crate::api::{Analysis, DbError, Scope};
-use crate::sqlserver::FIRST_RESULT_SET;
+use crate::sqlserver::{DESCRIBED, FIRST_RESULT_SET};
 use crate::host::{Host, Lazy};
 use crate::params::{param, writes};
 use reylo_engine_core::host::as_bool;
@@ -242,11 +242,11 @@ impl Keys<'_> {
         };
         // Only the original describe columns take part in comparing wider bindings.
         rows.retain_mut(|row| {
-            let Some(slot) = row.get(17).and_then(Value::as_u64) else {
-                row.truncate(17);
+            let Some(slot) = row.get(DESCRIBED).and_then(Value::as_u64) else {
+                row.truncate(DESCRIBED);
                 return true;
             };
-            if let (Some(table), Some(key)) = (self.tables.get_mut(slot as usize), Key::read(&row[18..])) {
+            if let (Some(table), Some(key)) = (self.tables.get_mut(slot as usize), Key::read(&row[DESCRIBED + 1..])) {
                 self.folds = row.last().and_then(Value::as_u64) == Some(1);
                 table.keys.push(key);
             }

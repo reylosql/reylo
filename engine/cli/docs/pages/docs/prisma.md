@@ -562,7 +562,6 @@ These differences appear only at run time, so TypeScript can't catch them. Check
 | --- | --- |
 | Comparing timestamps as strings | Reylo returns UTC strings with 6 digits. JavaScript's `toISOString()` writes 3, so the two don't sort correctly together. Compare `Date.parse()` or sort in SQL |
 | Passing timestamps through `Date` | Postgres keeps microseconds, so rounding through `Date` breaks `> :since` cursors. Pass back the string `.run()` returned |
-| Timestamps inside JSON | A `timestamptz` inside `jsonb_build_object()` uses the session offset. Columns end in `"Z"`. Set the [`instant` codec](https://reylo.dev/docs/configuration#jscodecs) to get a `Temporal.Instant` from both |
 | Sorting an enum column | An enum sorts by declaration order. With `::text`, it sorts alphabetically. Keep or add `::text` intentionally |
 | Truthy check on array results | Writing `if (!rows)` on `Row[]` compiles and is always false. Check `rows.length === 0` or enable `no-unnecessary-condition` |
 | Catching database errors | Prisma 7 throws `PrismaClientKnownRequestError` with codes like `"P2002"`. Prisma 8 puts `"23505"` in `sqlState`. Reylo's `.run()` throws the driver's own error, with `"23505"` in `code` on `pg`. So checks for Prisma's fields stop matching. Check the driver's error directly, or use [`.try()`](https://reylo.dev/docs/typescript/api#try) for uniform error fields |

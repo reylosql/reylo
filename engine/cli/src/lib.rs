@@ -36,6 +36,7 @@ mod matched;
 mod problems;
 mod run_output;
 mod scans;
+mod ts_documents;
 mod ts_module;
 mod ts_packages;
 mod ts_pieces;

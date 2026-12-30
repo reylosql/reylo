@@ -10,7 +10,7 @@ intersect_padded.sql: many () -> { k: nvarchar(≤4 units, UTF-16, ill-formed, '
 isnull_constant.sql: one () -> { k: varchar(≤3 bytes, windows-1252) }
 isnull_cuts.sql: many () -> { k: varchar(≤3 bytes, windows-1252) }
 joined_lines.sql: many () -> { k: varchar(≤14 bytes, windows-1252) }
-json_subquery.sql: many () -> { id: int, notes: json ({ id: int32, kind: 'note', s?: string })[]? }
+json_subquery.sql: many () -> { id: int, notes: json ({ id: int, kind: varchar(≤4 bytes, windows-1252, 'note'), s: varchar(≤9 bytes, windows-1252) })[]? }
 lookup.sql: at_most_one (id: int) -> { status: varchar(≤9 bytes, windows-1252), live: int(1 | 0), flag: bit }
 lookup_where.sql: at_most_one (id: int) -> { live: int(1), l: int(1 | 2) }
 min_max.sql: one () -> { first: varchar(≤9 bytes, windows-1252)?, live: int? }

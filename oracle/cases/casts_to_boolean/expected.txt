@@ -2,7 +2,7 @@ join_on.sql: many () -> { door: public.door('open' | 'shut')?, booked: bool }
 left_join.sql: many () -> { id: int4, other: int4?, light: public.light('red' | 'green')? } key (id)
 left_join_booked.sql: many () -> { id: int4, other: int4? } key (id)
 one_row.sql: at_most_one () -> { id: int4? }
-operators.sql: many () -> { n: bool?, a: bool?, o: bool?, sure: bool, b: bool?, known: bool, j: json { n: boolean?, known: boolean } }
+operators.sql: many () -> { n: bool?, a: bool?, o: bool?, sure: bool, b: bool?, known: bool, j: json { n: bool?, known: bool } }
 where_bare.sql: many () -> { door: public.door('open' | 'shut')? }
 where_beside.sql: many () -> { light: public.light('red' | 'green')?, booked: bool, note: text(¬NUL) }
 where_either.sql: many () -> { door: public.door('open' | 'shut')? }

@@ -129,7 +129,7 @@ int_string_literal.sql: many () -> { id: int }
 int_table_name.sql: at_most_one (id: int) -> { id: int }
 int_true.sql: at_most_one () -> { id: int }
 int_twice.sql: at_most_one (a: int, b: int) -> { id: int }
-int_view.sql: at_most_one (id: int) -> { id: int | bigint }
+int_view.sql: at_most_one (id: int) -> { id: int }
 int_xor.sql: many (id: int) -> { id: int }
 prefix_key.sql: at_most_one (name: varchar) -> { name: varchar(≤20) }
 prefix_key_scan.sql: at_most_one (name: varchar) -> { name: varchar(≤20) }

@@ -9,10 +9,11 @@
 //! parameter's writer named outright (`ts_pieces.rs`), so that a bundle holds the ones its
 //! statements use and no other.
 
+use crate::ts_documents::{described, plain, LEAF, LEVELS};
 use crate::ts_pieces::{module_statement, FORMAT};
 use crate::typescript::{
     admits_array, analysis_with_nested_arrays, column_kind, is_decimal_schema, is_false_schema, is_true, items, js_entries, js_string, json_decimal, kind, kinds_of,
-    last_of_each_name, leaf_codec, nests_any_deep, is_non_finite_text, schema_nests, schema_of, text_codec, text_family,
+    last_of_each_name, leaf_codec, nests_any_deep, is_non_finite_text, schema_of, text_codec, text_family,
 };
 use reylo_engine_core::api::utf16_offset;
 use reylo_engine_core::dialect::Dialect;
@@ -185,7 +186,7 @@ fn plan_libraries(plan: &Value, into: &mut Vec<String>) {
 /// `isWordless`): a UUID, an address, a date or a time, whose infinity Postgres writes in lower
 /// case. Another type's text may, as an `ltree`'s label does.
 fn is_wordless(format: &str) -> bool {
-    matches!(format, "uuid" | "email" | "time" | "postgres-timetz") || text_family(format).is_some()
+    matches!(format, "uuid" | "email" | "time") || text_family(format).is_some()
 }
 
 /// Whether a bound is written, and is one up to which a double holds every integer (src/render.ts,
@@ -202,18 +203,16 @@ fn is_safe_bound(n: Option<&Value>) -> bool {
 pub(crate) fn schema_numbers(schema: &Value, reads: Reads<'_>) -> Option<Value> {
     let nests = Cell::new(false);
     let at = place_numbers(&[members_of(schema)], Place { reads, repeated: 0, nests: &nests })?;
-    Some(if nests.get() { json!({ "either": parts_of(&at), "nested": [schema] }) } else { at })
+    Some(if nests.get() { json!({ "either": parts_of(&at), "nested": [plain(schema)] }) } else { at })
 }
 
 /// What a value inside a document of `dialect` is read by (src/render.ts, `Reads`): how a decimal is
-/// ([`json_decimal`]), and the codecs that read a date's or a time's text ([`text_codec`]). A
-/// document a program writes (`input`) holds JSON alone, so its text is never a column's own value.
+/// ([`json_decimal`]), and the project's codecs.
 #[derive(Clone, Copy)]
 pub(crate) struct Reads<'a> {
     pub(crate) dialect: Dialect,
     pub(crate) decimal: Option<&'a str>,
     pub(crate) codecs: &'a Value,
-    pub(crate) input: bool,
 }
 
 /// What the values at a place are read by (src/render.ts, `Place`), how many places above it are ones
@@ -292,6 +291,27 @@ impl<'v> Member<'v> {
         }
     }
 
+    /// What a value inside a document a statement built is as a column ([`LEAF`]), none in any other JSON.
+    fn leaf(self) -> Option<&'v Value> {
+        match self {
+            Member::Schema(m) => m.get(LEAF),
+            Member::Listed(_) => None,
+        }
+    }
+
+    /// Whether no text it describes spells NaN's or an infinity's text ([`is_wordless`]).
+    fn is_wordless(self) -> bool {
+        self.leaf().map_or_else(|| self.format().is_some_and(is_wordless), |leaf| leaf["wordless"] == true)
+    }
+
+    /// How many levels an array it describes may have, where Postgres wrote it from one of its own ([`LEVELS`]).
+    fn levels_kept(self) -> Option<&'v str> {
+        match self {
+            Member::Schema(m) => m.get(LEVELS).and_then(Value::as_str),
+            Member::Listed(_) => None,
+        }
+    }
+
     /// Whether a value it describes may be text.
     fn may_be_text(self) -> bool {
         self.is_any() || self.scalars().map_or_else(|| self.kinds().iter().any(|k| k == "string"), |values| values.iter().any(|v| v.is_string()))
@@ -299,6 +319,9 @@ impl<'v> Member<'v> {
 
     /// Whether it describes a 64-bit integer, by its format (src/render.ts, `isWideInteger`).
     fn is_wide_integer(self) -> bool {
+        if let Some(leaf) = self.leaf() {
+            return leaf["wide"] == true;
+        }
         matches!(self.format(), Some("int64" | "uint64")) && self.kinds().iter().any(|k| k == "integer" || k == "number")
     }
 
@@ -404,7 +427,11 @@ fn place_numbers(values: &[Vec<Member<'_>>], of: Place<'_>) -> Option<Value> {
         return None;
     }
     let of_kind = |kind: &str| all.iter().copied().filter(|m| m.may_be(kind)).collect::<Vec<_>>();
-    either([leaf_text(&all, of), leaf_numbers(values, of), array_numbers(&of_kind("array"), of), object_numbers(&of_kind("object"), of)])
+    // A geometry a codec reads, where every object that may stand there is one.
+    let objects = of_kind("object");
+    let geometry = objects.first().and_then(|m| m.leaf()?.get("reads"));
+    let object = if geometry.is_some() && objects.iter().all(|m| m.leaf().and_then(|leaf| leaf.get("reads")) == geometry) { geometry.cloned() } else { object_numbers(&objects, of) };
+    either([leaf_text(&all, of), leaf_numbers(values, of), array_numbers(&of_kind("array"), of), object])
 }
 
 /// One plan of the readings of several kinds of value (src/values.ts), each once (src/render.ts, `either`).
@@ -432,9 +459,12 @@ pub(crate) fn parts_of(at: &Value) -> Vec<&Value> {
 /// column's own reader, where all the text that may stand there is of formats read as one. Text of any
 /// other is left as it is, and so is all of it there, since the run time can't tell the two apart.
 fn leaf_text(members: &[Member<'_>], of: Place<'_>) -> Option<Value> {
-    let read = |m: &Member<'_>| text_codec(m.format(), of.reads.dialect, of.reads.codecs);
+    let read = |m: &Member<'_>| match m.leaf() {
+        None => text_codec(m.format(), of.reads.dialect, of.reads.codecs),
+        Some(leaf) => leaf.get("reads").filter(|_| leaf["decimal"] != true).cloned(),
+    };
     let mut text = members.iter().filter(|m| m.may_be_text());
-    let first = read(text.next()?).filter(|at| !(of.reads.input && at.is_object()))?;
+    let first = read(text.next()?)?;
     text.all(|m| read(m).as_ref() == Some(&first)).then_some(first)
 }
 
@@ -448,6 +478,14 @@ fn leaf_text(members: &[Member<'_>], of: Place<'_>) -> Option<Value> {
 /// isn't its digits (`"unrounded"`). Integers read apart are read as the widest, which refuses all
 /// that each refuses, and so are they beside a number and beside a decimal read as one.
 fn leaf_numbers(values: &[Vec<Member<'_>>], of: Place<'_>) -> Option<Value> {
+    // A truth value written as a number, where every number there is one: a 1 that may be a count is that.
+    let number = |m: &&Member<'_>| m.may_be("integer") || m.may_be("number") || m.scalars().is_some_and(|all| all.iter().any(|v| v.is_number()));
+    let mut truths = values.iter().flatten().filter(number).map(|m| m.leaf().and_then(|leaf| leaf.get("reads")).filter(|at| at.is_object()));
+    if let Some(Some(first)) = truths.next() {
+        if truths.all(|at| at == Some(first)) {
+            return Some(first.clone());
+        }
+    }
     let leaves: Vec<Vec<Option<&str>>> = values.iter().map(|members| members.iter().map(|m| leaf_of(*m, of)).collect()).collect();
     let read = |leaves: &[Option<&str>], at: &str| leaves.contains(&Some(at));
     let integer = ["unbounded", "unsigned", "integer"].into_iter().find(|at| leaves.iter().any(|leaves| read(leaves, at))).map(Value::from);
@@ -467,7 +505,7 @@ fn holds_non_finite_text(members: &[Member<'_>]) -> bool {
     let float = members.iter().any(|m| m.kinds().iter().any(|k| k == "number"));
     members.iter().any(|m| match (m.scalars(), m) {
         (Some(values), _) => values.iter().any(|v| is_non_finite_text(v)) && !(float && values.iter().all(|v| is_non_finite_text(v))),
-        (None, Member::Schema(m)) => kinds_of(m).iter().any(|k| k == "string") && !m.get("format").and_then(Value::as_str).is_some_and(is_wordless),
+        (None, Member::Schema(schema)) => kinds_of(schema).iter().any(|k| k == "string") && !m.is_wordless(),
         (None, Member::Listed(_)) => false,
     })
 }
@@ -482,19 +520,20 @@ fn leaf_of<'a>(member: Member<'_>, of: Place<'a>) -> Option<&'a str> {
     if of.reads.decimal.is_some() && is_decimal_schema(m) {
         return of.reads.decimal;
     }
+    if let Some(leaf) = member.leaf() {
+        return ["integer", "unsigned"].into_iter().find(|at| leaf["reads"] == *at);
+    }
     if member.is_wide_integer() {
         return Some(if member.format() == Some("uint64") { "unsigned" } else { "integer" });
     }
     let kinds = kinds_of(m);
     // An integer beside a number is read as that number, which a double is.
     if kinds.iter().any(|k| k == "integer") && !kinds.iter().any(|k| k == "number") {
-        return match member.format() {
-            // SQLite's own INTEGER is of 64 bits, a number as a column of one is.
-            Some("sqlite-integer") => Some("integer"),
-            _ if is_safe_bound(m.get("minimum")) && is_safe_bound(m.get("maximum")) => None,
-            // One of no width is a CHECK's, which jsonb keeps at any size, and MySQL to 64 bits.
-            _ => Some(if of.reads.dialect == Dialect::Mysql { "unsigned" } else { "unbounded" }),
-        };
+        if is_safe_bound(m.get("minimum")) && is_safe_bound(m.get("maximum")) {
+            return None;
+        }
+        // One of no width is a CHECK's, which jsonb keeps at any size, and MySQL to 64 bits.
+        return Some(if of.reads.dialect == Dialect::Mysql { "unsigned" } else { "unbounded" });
     }
     if kinds.is_empty() { listed() } else { None }
 }
@@ -505,10 +544,9 @@ const REPEATS: usize = 3;
 /// What the arrays at one place read as: each tuple position, as what every array that may be so
 /// long holds there, and the items past them all (src/render.ts, `arrayNumbers`). An array a
 /// statement built holds no deeper array than its items, but one Postgres wrote from a Postgres
-/// array may, since Postgres holds no array to the dimensions its type has. Where the project lets
-/// such an array nest, its items are read at any depth (`deep`); else on Postgres an array whose
-/// items hold no array is held to one (`flat`), but for one that is always empty, which no Postgres
-/// array's type is.
+/// array may ([`LEVELS`]), since Postgres holds no array to the dimensions its type has. Where the
+/// project lets such an array nest, its items are read at any depth (`deep`); else one whose items
+/// hold no array is held to one level (`flat`).
 ///
 /// A list's items are read once for each position a tuple beside it names, so a plan grows as many
 /// times at each level of a list of such lists. Past `REPEATS` of them what stands at any position is
@@ -516,9 +554,8 @@ const REPEATS: usize = 3;
 /// arrays, since an array in them may be a level of the first or an item of the second.
 fn array_numbers(arrays: &[Member<'_>], of: Place<'_>) -> Option<Value> {
     let holding: Vec<Member<'_>> = arrays.iter().copied().filter(|m| m.holds_array()).collect();
-    let deep = arrays.iter().any(|m| matches!(m, Member::Schema(m) if schema_nests(m)));
-    let list = |m: &Member<'_>| matches!(m, Member::Schema(m) if !m.contains_key("prefixItems")) && is_typed(m.items()) && !m.holds_array();
-    let flat = !deep && of.reads.dialect == Dialect::Postgres && arrays.iter().any(list);
+    let deep = arrays.iter().any(|m| m.levels_kept() == Some("deep"));
+    let flat = !deep && arrays.iter().any(|m| m.levels_kept() == Some("flat") && is_typed(m.items()) && !m.holds_array());
     if flat && !holding.is_empty() {
         of.nests.set(true);
     }
@@ -664,6 +701,7 @@ pub(crate) fn json_numbers(t: &Value, reads: Reads<'_>) -> Option<Value> {
             let fields = last_of_each_name(items(&t["fields"]));
             object_plan(fields.into_iter().map(|f| (f["name"].as_str().unwrap_or_default(), json_numbers(&f["type"], reads))).collect(), None)
         }
+        "json_encoded" => schema_numbers(&described(&t["value"]["type"], reads), reads),
         "json" => {
             if dialect == Dialect::Clickhouse || t.get("schema").is_none() {
                 None
@@ -786,7 +824,7 @@ pub(crate) fn module_non_finite(m: &ModuleInput<'_>) -> Vec<Value> {
         m.analysis
     };
     let decimal = json_decimal(m.dialect, m.codecs);
-    items(&analysis["columns"]).iter().map(|c| json_numbers(&c["type"], Reads { dialect: m.dialect, decimal: decimal.as_deref(), codecs: m.codecs, input: false }).unwrap_or(Value::Null)).collect()
+    items(&analysis["columns"]).iter().map(|c| json_numbers(&c["type"], Reads { dialect: m.dialect, decimal: decimal.as_deref(), codecs: m.codecs }).unwrap_or(Value::Null)).collect()
 }
 
 /// The imports a module makes of the app's own packages: the libraries a codec builds values with.
@@ -999,7 +1037,7 @@ mod tests {
             let name = case["name"].as_str().unwrap();
             let dialect: Dialect = serde_json::from_value(case["dialect"].clone()).expect(name);
             let decimal = json_decimal(dialect, &case["codecs"]);
-            assert_eq!(json_numbers(&case["type"], Reads { dialect, decimal: decimal.as_deref(), codecs: &case["codecs"], input: false }).unwrap_or(Value::Null), case["plan"], "{name}");
+            assert_eq!(json_numbers(&case["type"], Reads { dialect, decimal: decimal.as_deref(), codecs: &case["codecs"] }).unwrap_or(Value::Null), case["plan"], "{name}");
             assert_eq!(crate::typescript::render_type(&case["type"], dialect, &case["codecs"]), case["ts"].as_str().unwrap(), "{name}");
         }
     }

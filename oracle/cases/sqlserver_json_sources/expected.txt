@@ -1,0 +1,23 @@
+beside_json.sql: many () -> { list: json (decimal(20,2) | json?)[], pair: json (decimal(20,2), json?) }
+cast_here.sql: one () -> { docs: json ({ short?: nvarchar(≤200 units, UTF-16, ill-formed), narrow?: varchar(windows-1252), whole?: json?, start?: nvarchar(UTF-16, ill-formed) })[]? }
+cast_shorter.sql: one () -> { names: json ({ short?: nvarchar(≤200 units, UTF-16, ill-formed), name?: nvarchar(≤200 units, UTF-16, ill-formed), given?: json? })[]? }
+chosen.sql: many () -> { doc: json { filled?: json?, chosen?: json?, text?: nvarchar(UTF-16, ill-formed), filled_text: nvarchar(UTF-16, ill-formed) }? }
+computed.sql: one () -> { events: json ({ id: int, tags?: json?, whole?: json?, who?: json?, payload: nvarchar(UTF-16, ill-formed) })[]? }
+given_back.sql: one () -> { docs: json ({ most?: json?, fewest?: json?, picked?: json?, picked_text?: json?, trimmed?: nvarchar(UTF-16, ill-formed), replaced?: nvarchar(UTF-16, ill-formed), joined?: nvarchar(UTF-16, ill-formed) })[]? }
+grouped.sql: one () -> { by_region: json ({ region: nvarchar(≤20 units, UTF-16, ill-formed), odd: bit, total: decimal(38,2), n: bigint })[]?, by_kind: json ({ kind: nvarchar(≤200 units, UTF-16, ill-formed), most: decimal(20,2) })[]?, by_doc: json ({ doc?: json?, n: int })[]? }
+grouped_around.sql: many () -> { id: int, by_customer: json ({ customer_id: int, n: int, total: decimal(38,2), most?: decimal(20,2), region?: nvarchar(≤20 units, UTF-16, ill-formed), event: int })[]? }
+grouped_object.sql: many () -> { doc: json { region: nvarchar(≤20 units, UTF-16, ill-formed), total: decimal(38,2), last: int } }
+grouped_unqualified.sql: many () -> { id: int, by_customer: json ({ customer_id: int, n: int, total?: decimal(38,2) })[]? }
+having_outer.sql: many () -> { id: int, doc: json { total?: decimal(38,2) }? }
+hex_literals.sql: many () -> { doc: json { id: int, total: decimal(20,2), code: varbinary(≤8), mark: varbinary(≤2), longer?: varbinary(≤9) }? }
+in_constructors.sql: many () -> { doc: json { derived: json?, stored: nvarchar(≤200 units, UTF-16, ill-formed)?, one: json?, name: nvarchar(≤200 units, UTF-16, ill-formed)? } }
+isnull_of_value.sql: many () -> { id: int, j: json ({ id: int, next_total: decimal(20,2), code: varbinary(≤8), doc?: json? })[]? }
+modified.sql: many () -> { doc: json { id: int, meta?: json?, tagged?: json? }? }
+modified_in_constructors.sql: many () -> { doc: json { id: int, meta: json?, text: nvarchar(≤200 units, UTF-16, ill-formed)? }, list: json json?[], alone: nvarchar(UTF-16, ill-formed)? }
+passed_on.sql: many () -> { docs: json ({ doc?: json?, filled?: json?, same?: json?, first?: json?, text?: json?, one?: json? })[]? }
+through_derived.sql: many () -> { docs: json ({ doc?: json?, id: int })[]? }
+through_query.sql: many () -> { docs: json ({ part?: json?, name?: nvarchar(≤200 units, UTF-16, ill-formed), filled?: json? })[]? }
+through_union.sql: many () -> { docs: json ({ doc?: json? })[]? }
+through_views.sql: many () -> { docs: json ({ doc?: json?, text?: nvarchar(≤200 units, UTF-16, ill-formed), loud?: nvarchar(≤200 units, UTF-16, ill-formed), renamed?: json?, called?: json? })[]? }
+through_with.sql: many () -> { docs: json ({ doc?: json?, id: int })[]? }
+total_over_none.sql: many () -> { id: int, doc: json { region?: nvarchar(≤20 units, UTF-16, ill-formed), n: int }?, none: nvarchar(UTF-16, ill-formed)?, alike: json ({ region: nvarchar(≤20 units, UTF-16, ill-formed), id: int })[]? }

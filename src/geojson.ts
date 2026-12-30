@@ -101,6 +101,23 @@ export function fromWkb(bytes: Uint8Array, srid: number, refuse: (why: string) =
   return { geometry: g, srid: found ?? srid };
 }
 
+/**
+ * A geometry from the GeoJSON its database writes into a JSON value, and its SRID: `srid`, its column's, or
+ * where that is 0 the one PostGIS names in a `crs`, a member RFC 7946 dropped. MySQL names none. An object that
+ * is no geometry, which a query may give in its place, is left as it is.
+ */
+export function fromGeoJson(v: object, srid: number, refuse: (why: string) => Error): object {
+  const { crs, ...geometry } = v as Geometry & { crs?: { properties?: { name?: unknown } } };
+  if (!TYPES.includes(geometry.type as (typeof TYPES)[number])) return v;
+  if (srid === 0 && crs !== undefined) {
+    // PostGIS names an SRID by its authority's code, which is the SRID itself in the rows it ships.
+    const code = /^(?:EPSG|ESRI):(\d+)$/.exec(String(crs.properties?.name))?.[1];
+    if (code === undefined) throw refuse(`a geometry in ${show(crs.properties?.name)}, whose SRID its GeoJSON doesn't say`);
+    srid = Number(code);
+  }
+  return { ...geometry, srid };
+}
+
 /** The bytes of hex text, as PostGIS writes a geometry's EWKB. */
 export function fromHex(text: string, refuse: (why: string) => Error): Uint8Array {
   if (text.length % 2 !== 0 || !/^[0-9A-Fa-f]*$/.test(text)) throw refuse(`text that is no hex EWKB`);

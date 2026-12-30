@@ -1,0 +1,2 @@
+-- ISNULL of a subquery's value is a value, and of a subquery's document that document.
+select o.id, (select o.id as id, isnull((select top 1 p.total from orders p where p.customer_id = o.customer_id and p.id > o.id order by p.id), 0) as next_total, isnull((select top 1 p.code from orders p where p.id = o.id), 0x) as code, isnull((select top 1 d.doc from documents d where d.id = o.id), N'[]') as doc for json path) as j from orders o
