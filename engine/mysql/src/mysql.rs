@@ -3357,10 +3357,11 @@ fn stored_column(c: &crate::api::MysqlColumn, views: Option<&Views>) -> bool {
 }
 
 /// A result column's type, narrowed by its definition where its values are stored under it
-/// ([`stored_column`], [`crate::mysql_types::declared`]), in the character set its column stores.
+/// ([`stored_column`], [`crate::mysql_types::declared`]), in the character set its column stores, and a time's
+/// by the digits the server writes it with wherever it comes from.
 fn defined_type(c: &crate::api::MysqlColumn, views: Option<&Views>, charset: Option<&str>) -> Type {
     let ty = column_type(c);
-    if stored_column(c, views) { crate::mysql_types::declared(ty, c, charset) } else { ty }
+    if stored_column(c, views) { crate::mysql_types::declared(ty, c, charset) } else { crate::mysql_types::timed(ty, c) }
 }
 
 /// Each `?` the prepare typed as a VECTOR wrapped in `to_vector(…)`, so that it binds the text of

@@ -252,9 +252,9 @@ pub(crate) fn of(code: u32, flags: u32, charset: u32, length: Option<u32>) -> Ty
 }
 
 /// What a table's own column's definition narrows its type to, as the prepare reports it: a
-/// string's length, a DECIMAL's precision and scale, and a DATETIME's, TIMESTAMP's or TIME's
-/// fractional seconds. Only a column read straight from a table holds to them: MySQL reports a
-/// length and decimals for an expression too, which may be a display width rather than a bound
+/// string's length, a DECIMAL's precision and scale, and what [`timed`] narrows. Only a column read
+/// straight from a table holds to a length and a precision: MySQL reports them for an expression
+/// too, which may be a display width rather than a bound
 /// on its values (`group_concat` under the session's `group_concat_max_len`, a placeholder's
 /// text), so the caller passes a table's column alone, with the character set it stores its
 /// values in ([`character_set`]), which narrows its characters and says what a `TEXT`'s bytes are.
@@ -272,13 +272,11 @@ pub(crate) fn of(code: u32, flags: u32, charset: u32, length: Option<u32>) -> Ty
 ///     at most n; a `BLOB` at most its capacity.
 ///   - `DECIMAL(p,s)` has precision p and scale s: the length counts p digits, the point where s
 ///     is above 0, and the sign unless UNSIGNED.
-///   - A time of p fractional digits ticks by 10^-p, and a `TIMESTAMP`'s latest value is cut to
-///     them (`2038-01-19T03:14:07.999Z` at 3).
 ///   - A `YEAR` holds 0 and 1901 to 2155, which an expression of its protocol type need not
 ///     (`year(d)`).
 pub(crate) fn declared(ty: Type, c: &MysqlColumn, charset: Option<&str>) -> Type {
+    let ty = timed(ty, c);
     let (length, decimals) = (c.length, c.decimals.filter(|&d| d <= 30));
-    let fraction = decimals.filter(|&d| d <= 6);
     let kind = match (ty.kind, ty.label.as_deref()) {
         (Kind::String(text), Some("char" | "varchar")) => {
             let per = max_bytes(c.charset);
@@ -297,14 +295,22 @@ pub(crate) fn declared(ty: Type, c: &MysqlColumn, charset: Option<&str>) -> Type
                 None => Kind::Decimal(decimal),
             }
         }
-        (Kind::DateTime(dt), _) => Kind::DateTime(DateTimeType { tick: fraction.map(tick).or(dt.tick), ..dt }),
-        (Kind::Instant(instant), _) => match fraction {
-            Some(digits) => Kind::Instant(InstantType { tick: Some(tick(digits)), bounds: Bounds { max: instant.bounds.max.map(|max| cut(&max, digits)), ..instant.bounds }, ..instant }),
-            None => Kind::Instant(instant),
-        },
-        (Kind::Duration(duration), _) => Kind::Duration(DurationType { tick: fraction.map(tick).or(duration.tick), ..duration }),
         (Kind::Integer(integer), Some("year")) => Kind::Integer(IntegerType { bounds: Bounds::between("0", "2155"), ..integer }),
         (kind, _) => kind,
+    };
+    Type { kind, ..ty }
+}
+
+/// A DATETIME, a TIMESTAMP or a TIME with the fractional digits the prepare reports, a stored column's or an
+/// expression's alike, since the server writes a value's text with as many: one of p digits ticks by 10^-p, and
+/// a `TIMESTAMP`'s latest value is cut to them (`2038-01-19T03:14:07.999Z` at 3).
+pub(crate) fn timed(ty: Type, c: &MysqlColumn) -> Type {
+    let Some(digits) = c.decimals.filter(|&d| d <= 6) else { return ty };
+    let kind = match ty.kind {
+        Kind::DateTime(dt) => Kind::DateTime(DateTimeType { tick: Some(tick(digits)), ..dt }),
+        Kind::Instant(instant) => Kind::Instant(InstantType { tick: Some(tick(digits)), bounds: Bounds { max: instant.bounds.max.map(|max| cut(&max, digits)), ..instant.bounds }, ..instant }),
+        Kind::Duration(duration) => Kind::Duration(DurationType { tick: Some(tick(digits)), ..duration }),
+        kind => kind,
     };
     Type { kind, ..ty }
 }
@@ -627,6 +633,11 @@ mod tests {
         assert_eq!(typed(column(7, 128, BINARY, 23, 3), None), serde_json::json!({"kind": "instant", "tick": "1/1000", "min": "1970-01-01T00:00:01Z", "max": "2038-01-19T03:14:07.999Z", "label": "timestamp"}));
         assert_eq!(typed(column(7, 128, BINARY, 19, 0), None)["max"], "2038-01-19T03:14:07Z");
         assert_eq!(typed(column(11, 128, BINARY, 15, 4), None), serde_json::json!({"kind": "duration", "max": "PT838H59M59S", "tick": "1/10000", "label": "time"}));
+        // An expression's time ticks as a column's does: greatest(at_ms, at), whose length is no bound, and one that may be text, whose decimals are none.
+        let computed = |c: MysqlColumn| serde_json::to_value(timed(of(c.r#type, c.flags, c.charset, c.length), &c)).unwrap();
+        assert_eq!(computed(column(12, 128, BINARY, 92, 3))["tick"], "1/1000");
+        assert_eq!(computed(column(12, 128, BINARY, 92, 31))["tick"], "1/1000000");
+        assert_eq!(computed(column(253, 0, 255, 80, 3)), serde_json::json!({"kind": "string", "label": "varchar"}));
         // A YEAR column holds 0 and 1901 to 2155.
         assert_eq!(typed(column(13, 96, BINARY, 4, 0), None), serde_json::json!({"kind": "integer", "bits": 16, "min": "0", "max": "2155", "label": "year"}));
         // A type that takes no modifier, an ENUM, a SET and a FLOAT(7,2) among them, keeps its type.
