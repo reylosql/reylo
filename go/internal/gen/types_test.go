@@ -1,7 +1,6 @@
 package gen
 
 import (
-	"encoding/json"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -614,8 +613,25 @@ func TestTableRow(t *testing.T) {
 	if _, err := Generate(pgx, Codecs{}, "db", []string{"given.sql"}, []Descriptor{rows}); err != nil {
 		t.Errorf("a composite no statement reads as a table: %v", err)
 	}
-	list.Capabilities.Tables = map[string]json.RawMessage{"public.contacts": json.RawMessage(`"read"`)}
+	list.Capabilities.Tables = tableNames{"public.contacts"}
 	if _, err := Generate(pgx, Codecs{}, "db", []string{"given.sql", "list.sql"}, []Descriptor{rows, list}); err == nil || !strings.Contains(err.Error(), "given.sql: parameter :c is public.contacts, whose fields Postgres sends by position alone") {
 		t.Errorf("got %v", err)
+	}
+}
+
+// TestTableNames reads the tables of a statement that names them beside one whose tables the engine can't
+// know, a write that fires a trigger.
+func TestTableNames(t *testing.T) {
+	descs, err := parse([]byte(`{"file":"a.sql","capabilities":{"tables":"unknown","reads":"unknown"}}
+{"file":"b.sql","capabilities":{"tables":{"public.users":"read","public.posts":"write"},"reads":[]}}
+{"file":"c.sql"}
+`), []string{"a.sql", "b.sql", "c.sql"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	for file, want := range map[string]string{"a.sql": "", "b.sql": "public.posts public.users", "c.sql": ""} {
+		if got := strings.Join(descs[file].Capabilities.Tables, " "); got != want {
+			t.Errorf("%s: %q, want %q", file, got, want)
+		}
 	}
 }

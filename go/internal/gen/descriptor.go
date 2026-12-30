@@ -1,6 +1,10 @@
 package gen
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"maps"
+	"slices"
+)
 
 // Descriptor is one statement's type descriptor, as `reylo analyze --format json` prints it
 // (https://reylo.dev/docs/typedefs). Only what the generator reads is declared.
@@ -14,10 +18,25 @@ type Descriptor struct {
 	Params      []Slot            `json:"params"`
 	Result      *Table            `json:"result"`
 	Diagnostics []json.RawMessage `json:"diagnostics"`
-	// The tables the statement reads or writes, by name.
+	// The tables the statement reads or writes.
 	Capabilities struct {
-		Tables map[string]json.RawMessage `json:"tables"`
+		Tables tableNames `json:"tables"`
 	} `json:"capabilities"`
+}
+
+// tableNames are the keys of a descriptor's tables, or none where it says "unknown", as for a write that
+// fires a trigger.
+type tableNames []string
+
+func (t *tableNames) UnmarshalJSON(b []byte) error {
+	var tables map[string]json.RawMessage
+	if string(b) != `"unknown"` {
+		if err := json.Unmarshal(b, &tables); err != nil {
+			return err
+		}
+	}
+	*t = slices.Sorted(maps.Keys(tables))
+	return nil
 }
 
 type Dialect struct {
