@@ -187,7 +187,7 @@ import (
 )
 
 const getUserSQL = `-- One user, by id.
-select id, email, name, bio, role, created_at from users where id = $1`
+select id, email, name, bio, role, created_at from users where id = $1 /*file='db%2Fget_user.sql'*/`
 
 // GetUserQuery is the statement in get_user.sql, with its parameters.
 //
@@ -293,7 +293,12 @@ type InsertUsersUser struct {
 
 Each field has the type a parameter of its own would, so values read from one query go straight into another's rows. On MySQL, a `DATETIME` or `TIMESTAMP` field is a `string`; [choose](#choosing-types) `civil.DateTime` to change that.
 
-Passing a `nil` slice for a non-null array or `::rows(…)` parameter binds an empty array. On MySQL, `go-sql` rejects `?` members because omitting a key requires rewriting the statement per call.
+For a parameter that takes no null:
+
+- **A `nil` slice** is sent as an empty array.
+- **Any other null**, such as an unset `pgtype.Numeric`, is an error that names the parameter.
+
+On MySQL, `go-sql` rejects `?` members, since leaving out a key means rewriting the statement on each call.
 
 ### Results
 
@@ -615,6 +620,14 @@ Each query still gets its own name for the type, as an alias:
 type SetSettingsSettings = GetCustomerSettings
 ```
 
+### Query comments
+
+Every query carries a comment naming its file, in [sqlcommenter](https://google.github.io/sqlcommenter/) format. To leave it out, set [`sqlcommenter`](/docs/configuration#sqlcommenter) to `false`:
+
+```yaml title=".reylo.yaml"
+sqlcommenter: false
+```
+
 ### Errors and cleanup
 
 If any statement fails analysis, the generator prints the database error at its location and writes nothing:
@@ -669,6 +682,10 @@ Nullable values become pointers like `*string`. Slices, `json.RawMessage`, and `
 | Composite type or a table's whole row (Postgres) | Struct named after it |
 | `vector` (pgvector, MySQL), `halfvec` | `[]float32` |
 | `geometry`, `geography` (PostGIS), `geometry` (MySQL) | `[]byte`, in the database's own encoding |
+| `point`, `box`, `circle`, and the other geometric types (Postgres) | `pgtype.Point`, `pgtype.Box`, `pgtype.Circle`, and so on |
+| `bit`, `varbit` (Postgres) | `pgtype.Bits` |
+| `hstore` (Postgres) | `pgtype.Hstore`, a `map[string]*string` |
+| Any other Postgres type, such as `tsvector` or `xml` | `string` |
 | Built JSON, or JSON with a JSON Schema `CHECK` | Generated struct, slice, map, or scalar via `encoding/json` |
 | Untyped JSON | `json.RawMessage` |
 | Uninferable column | `any`, or `json.RawMessage` inside JSON |
@@ -748,9 +765,11 @@ These fail generation:
 
 | Unsupported type | Instead |
 | --- | --- |
-| Postgres bit strings, geometric types like `point`, full-text types, and range types of your own | Cast to `text` in SQL |
+| A Postgres row with no declared type, such as `row(1, 'a')` | Select its fields, or cast it to a composite type |
 | Non-`SET` array columns on `go-sql` | Cast to text or JSON in SQL |
 | Optional `?` members in `::row(…)` or `::rows(…)` on MySQL | Pass every key and omit `?` |
+
+To read nested Postgres arrays, set [`allow_nested_arrays`](/docs/configuration#allow_nested_arrays) to `true`. Every array is then a `pgtype.Array[T]`, which holds its dimensions.
 
 A `::jsonb('{…}')` cast types its parameter, but Go doesn't check these keywords yet:
 
@@ -763,10 +782,10 @@ A `::jsonb('{…}')` cast types its parameter, but Go doesn't check these keywor
 
 Tested Go drivers by database:
 
-- **Postgres (`go-pgx`):** `github.com/jackc/pgx/v5`
-- **MySQL (`go-sql`):** `github.com/go-sql-driver/mysql`, with and without `parseTime`
-- **SQLite (`go-sql`):** `modernc.org/sqlite`, `github.com/mattn/go-sqlite3`, and `github.com/ncruces/go-sqlite3`
-- **SQL Server (`go-sql`):** `github.com/microsoft/go-mssqldb`
+- **Postgres (`go-pgx`):** `github.com/jackc/pgx/v5` v5.7 or later
+- **MySQL (`go-sql`):** `github.com/go-sql-driver/mysql` v1.9 or later, with and without `parseTime`
+- **SQLite (`go-sql`):** `modernc.org/sqlite` v1.38 or later, `github.com/mattn/go-sqlite3`, and `github.com/ncruces/go-sqlite3`
+- **SQL Server (`go-sql`):** `github.com/microsoft/go-mssqldb` v1.7.2 or later
 
 Open a pool or `*sql.DB` as usual and pass it to `.Run()`:
 

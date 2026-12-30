@@ -35,7 +35,7 @@ type InsertOrderRow struct {
 
 // Run runs the statement and returns its one row.
 func (q InsertOrderQuery) Run(ctx context.Context, db DBTX) (InsertOrderRow, error) {
-	rows, err := db.QueryContext(ctx, insertOrderSQL, q.UserID, q.Code, q.Quantity, q.Total, q.Paid, q.Gift, q.Label, q.Ref, q.PlacedOn, q.ShippedAt, q.UpdatedAt, q.Price)
+	rows, err := db.QueryContext(ctx, insertOrderSQL, q.UserID, q.Code, q.Quantity, reyloNamed("insert_order.sql: parameter :total", reyloSQLiteFloat(&q.Total)), q.Paid, q.Gift, q.Label, q.Ref, q.PlacedOn, q.ShippedAt, q.UpdatedAt, reyloNamed("insert_order.sql: parameter :price", reyloSQLiteFloat(q.Price)))
 	if err != nil {
 		return InsertOrderRow{}, err
 	}

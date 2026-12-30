@@ -196,35 +196,6 @@ func reyloNewDocument() *reyloDocument {
 	return d
 }
 
-func reyloRowsArg[T interface{ reyloMembers() []reyloMember }](parameter string, rows []T, nullable bool) any {
-	if nullable && rows == nil {
-		return nil
-	}
-	d := reyloNewDocument()
-	d.WriteByte('[')
-	for i, row := range rows {
-		if i > 0 {
-			d.WriteByte(',')
-		}
-		if err := d.object(row.reyloMembers()); err != nil {
-			return reyloUnwritten{fmt.Errorf("%s: row %d: %w", parameter, i+1, err)}
-		}
-	}
-	d.WriteByte(']')
-	return d.String()
-}
-
-func reyloRowArg[T interface{ reyloMembers() []reyloMember }](parameter string, row *T) any {
-	if row == nil {
-		return nil
-	}
-	d := reyloNewDocument()
-	if err := d.object((*row).reyloMembers()); err != nil {
-		return reyloUnwritten{fmt.Errorf("%s: %w", parameter, err)}
-	}
-	return d.String()
-}
-
 // object writes members as one object. A null where a member takes none is an error: the statement would pass
 // over the whole row.
 func (d *reyloDocument) object(members []reyloMember) error {
@@ -295,6 +266,14 @@ func (d *reyloDocument) value(v any) error {
 func reyloIsNil(v any) bool {
 	rv := reflect.ValueOf(v)
 	return !rv.IsValid() || (rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Slice || rv.Kind() == reflect.Map) && rv.IsNil()
+}
+
+// reyloNamed is a parameter's value as it is sent, or an error that names the parameter.
+func reyloNamed(parameter string, v any) any {
+	if u, ok := v.(reyloUnwritten); ok {
+		return reyloUnwritten{fmt.Errorf("%s: %w", parameter, u.err)}
+	}
+	return v
 }
 
 // reyloOrEmpty is s, or an empty slice for nil, which a parameter that takes no null binds as empty.
@@ -400,6 +379,25 @@ func reyloInvalid(v reflect.Value) bool {
 	return false
 }
 
+// reyloRowsArg is a ::rows(…) parameter as its JSON, or nil for a null.
+func reyloRowsArg[T interface{ reyloMembers() []reyloMember }](rows []T, nullable bool) any {
+	if nullable && rows == nil {
+		return nil
+	}
+	d := reyloNewDocument()
+	d.WriteByte('[')
+	for i, row := range rows {
+		if i > 0 {
+			d.WriteByte(',')
+		}
+		if err := d.object(row.reyloMembers()); err != nil {
+			return reyloUnwritten{fmt.Errorf("row %d: %w", i+1, err)}
+		}
+	}
+	d.WriteByte(']')
+	return d.String()
+}
+
 // reyloScanFunc is a column's destination in a row's Scan that reads the driver's value itself.
 type reyloScanFunc func(src any) error
 
@@ -463,3 +461,6 @@ func reyloText(src any) (string, error) {
 type reyloUnwritten struct{ err error }
 
 func (u reyloUnwritten) Value() (driver.Value, error) { return nil, u.err }
+
+// GoString is how pgx names the value beside its error.
+func (u reyloUnwritten) GoString() string { return "a value" }

@@ -4,6 +4,7 @@ package db
 
 import (
 	"context"
+	"slices"
 
 	"cloud.google.com/go/civil"
 	"github.com/jackc/pgx/v5"
@@ -37,7 +38,7 @@ func (r InsertCustomerBookingsBooking) reyloMembers() []reyloMember {
 		{name: "during", value: reyloArg(r.During, reyloWriteRange(reyloTextOf[pgtype.Timestamptz]("timestamptz")))},
 		{name: "days", value: reyloArg(r.Days, reyloOrNull(reyloWriteRange(reyloWriteCivil[civil.Date]))), null: true},
 		{name: "free", value: reyloArg(reyloOrEmpty(r.Free), reyloWriteMultirange(reyloTextOf[decimal.Decimal]("numeric")))},
-		{name: "seats", value: reyloArg(reyloOrEmpty(r.Seats), reyloWriteList(reyloWriteRange(reyloTextOf[int32]("int4"))))},
+		{name: "seats", value: reyloNoNulls(slices.IndexFunc(r.Seats, func(v pgtype.Range[int32]) bool { return !v.Valid }), reyloArg(reyloOrEmpty(r.Seats), reyloWriteList(reyloWriteRange(reyloTextOf[int32]("int4")))))},
 		{name: "price", value: reyloArg(r.Price, reyloWriteMoney(reyloTextOf[decimal.Decimal]("numeric")))},
 		{name: "extras", value: reyloArg(reyloOrEmpty(r.Extras), reyloWriteList(reyloWriteMoney(reyloTextOf[decimal.Decimal]("numeric"))))},
 		{name: "opens", value: reyloArg(r.Opens, reyloOrNull(reyloWriteClock(true))), null: true},
@@ -46,7 +47,7 @@ func (r InsertCustomerBookingsBooking) reyloMembers() []reyloMember {
 
 // Run runs the statement and returns the number of rows it changed.
 func (q InsertCustomerBookingsQuery) Run(ctx context.Context, db DBTX) (int64, error) {
-	tag, err := db.Exec(ctx, insertCustomerBookingsSQL, reyloMoney{}, reyloRowsArg("insert_customer_bookings.sql: parameter :bookings", reyloOrEmpty(q.Bookings), false))
+	tag, err := db.Exec(ctx, insertCustomerBookingsSQL, reyloMoney{}, reyloNamed("insert_customer_bookings.sql: parameter :bookings", reyloRowsArg(reyloOrEmpty(q.Bookings), false)))
 	if err != nil {
 		return 0, err
 	}
@@ -57,7 +58,7 @@ func (q InsertCustomerBookingsQuery) Run(ctx context.Context, db DBTX) (int64, e
 // the parameters as it sends the batch, so change nothing they point to before then.
 func (q InsertCustomerBookingsQuery) Queue(b *pgx.Batch) *Queued[int64] {
 	r := new(Queued[int64])
-	b.Queue(insertCustomerBookingsSQL, reyloMoney{}, reyloRowsArg("insert_customer_bookings.sql: parameter :bookings", reyloOrEmpty(q.Bookings), false)).Exec(func(tag pgconn.CommandTag) error {
+	b.Queue(insertCustomerBookingsSQL, reyloMoney{}, reyloNamed("insert_customer_bookings.sql: parameter :bookings", reyloRowsArg(reyloOrEmpty(q.Bookings), false))).Exec(func(tag pgconn.CommandTag) error {
 		r.value, r.done = tag.RowsAffected(), true
 		return nil
 	})

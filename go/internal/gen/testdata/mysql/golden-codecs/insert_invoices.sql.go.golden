@@ -39,7 +39,7 @@ func (r InsertInvoicesInvoice) reyloMembers() []reyloMember {
 
 // Run runs the statement and returns the number of rows it changed.
 func (q InsertInvoicesQuery) Run(ctx context.Context, db DBTX) (int64, error) {
-	res, err := db.ExecContext(ctx, insertInvoicesSQL, reyloRowsArg("insert_invoices.sql: parameter :invoices", reyloOrEmpty(q.Invoices), false))
+	res, err := db.ExecContext(ctx, insertInvoicesSQL, reyloNamed("insert_invoices.sql: parameter :invoices", reyloRowsArg(reyloOrEmpty(q.Invoices), false)))
 	if err != nil {
 		return 0, err
 	}

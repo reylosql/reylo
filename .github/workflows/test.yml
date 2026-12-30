@@ -432,6 +432,18 @@ jobs:
           --health-interval 2s
           --health-timeout 5s
           --health-retries 60
+      # For VECTOR, which came in 9.0.
+      mysql-9:
+        image: mysql:9.7
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+        ports:
+          - 23309:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 --silent"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 60
       sqlserver:
         image: mcr.microsoft.com/mssql/server:2022-latest
         env:
@@ -447,6 +459,7 @@ jobs:
     env:
       REYLO_TEST_PG: postgres://postgres@127.0.0.1:25432/postgres
       REYLO_TEST_MYSQL: mysql://root@127.0.0.1:23306
+      REYLO_TEST_MYSQL_9: mysql://root@127.0.0.1:23309
       REYLO_TEST_SQLSERVER: sqlserver://sa:Rx-${{ github.run_id }}-pw@127.0.0.1:14333/master?encrypt=true&trustServerCertificate=true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1

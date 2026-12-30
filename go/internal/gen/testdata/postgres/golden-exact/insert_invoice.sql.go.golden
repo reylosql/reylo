@@ -35,7 +35,7 @@ type InsertInvoiceQuery struct {
 
 // Run runs the statement and returns the number of rows it changed.
 func (q InsertInvoiceQuery) Run(ctx context.Context, db DBTX) (int64, error) {
-	tag, err := db.Exec(ctx, insertInvoiceSQL, q.ID, q.Total, q.Discount, reyloOrEmpty(q.Parts), q.Due, q.Paid, q.SentAt, q.SeenAt, reyloArg(q.Opens, reyloOrNull(reyloWriteClock(false))), reyloArg(q.Term, reyloWriteInterval), reyloArg(q.Grace, reyloOrNull(reyloWriteInterval)), q.IP, q.Net)
+	tag, err := db.Exec(ctx, insertInvoiceSQL, q.ID, q.Total, q.Discount, reyloOrEmpty(q.Parts), reyloNamed("insert_invoice.sql: parameter :due", reyloNotNull(q.Due.Valid, q.Due)), q.Paid, reyloNamed("insert_invoice.sql: parameter :sent_at", reyloNotNull(q.SentAt.Valid, q.SentAt)), q.SeenAt, reyloNamed("insert_invoice.sql: parameter :opens", reyloArg(q.Opens, reyloOrNull(reyloWriteClock(false)))), reyloNamed("insert_invoice.sql: parameter :term", reyloNotNull(q.Term.Valid, reyloArg(q.Term, reyloWriteInterval))), reyloNamed("insert_invoice.sql: parameter :grace", reyloArg(q.Grace, reyloOrNull(reyloWriteInterval))), reyloNamed("insert_invoice.sql: parameter :ip", reyloNotNull(q.IP.IsValid(), q.IP)), q.Net)
 	if err != nil {
 		return 0, err
 	}
@@ -46,7 +46,7 @@ func (q InsertInvoiceQuery) Run(ctx context.Context, db DBTX) (int64, error) {
 // the parameters as it sends the batch, so change nothing they point to before then.
 func (q InsertInvoiceQuery) Queue(b *pgx.Batch) *Queued[int64] {
 	r := new(Queued[int64])
-	b.Queue(insertInvoiceSQL, q.ID, q.Total, q.Discount, reyloOrEmpty(q.Parts), q.Due, q.Paid, q.SentAt, q.SeenAt, reyloArg(q.Opens, reyloOrNull(reyloWriteClock(false))), reyloArg(q.Term, reyloWriteInterval), reyloArg(q.Grace, reyloOrNull(reyloWriteInterval)), q.IP, q.Net).Exec(func(tag pgconn.CommandTag) error {
+	b.Queue(insertInvoiceSQL, q.ID, q.Total, q.Discount, reyloOrEmpty(q.Parts), reyloNamed("insert_invoice.sql: parameter :due", reyloNotNull(q.Due.Valid, q.Due)), q.Paid, reyloNamed("insert_invoice.sql: parameter :sent_at", reyloNotNull(q.SentAt.Valid, q.SentAt)), q.SeenAt, reyloNamed("insert_invoice.sql: parameter :opens", reyloArg(q.Opens, reyloOrNull(reyloWriteClock(false)))), reyloNamed("insert_invoice.sql: parameter :term", reyloNotNull(q.Term.Valid, reyloArg(q.Term, reyloWriteInterval))), reyloNamed("insert_invoice.sql: parameter :grace", reyloArg(q.Grace, reyloOrNull(reyloWriteInterval))), reyloNamed("insert_invoice.sql: parameter :ip", reyloNotNull(q.IP.IsValid(), q.IP)), q.Net).Exec(func(tag pgconn.CommandTag) error {
 		r.value, r.done = tag.RowsAffected(), true
 		return nil
 	})

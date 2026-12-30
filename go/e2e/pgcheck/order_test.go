@@ -4,7 +4,9 @@ import (
 	"context"
 	"encoding/json"
 	"os"
+	"reflect"
 	"strings"
+	"sync"
 	"testing"
 
 	"github.com/jackc/pgx/v5"
@@ -184,6 +186,52 @@ func TestRowOrderPool(t *testing.T) {
 	// Once, for address: a statement asks for its columns' types alone.
 	if err != nil || n != 1 {
 		t.Fatalf("asked %d times, %v", n, err)
+	}
+}
+
+// TestConcurrent runs one query's value many times at once on a pool, beside others that share its slices, as a
+// server's requests do. run.sh runs it under Go's race detector.
+func TestConcurrent(t *testing.T) {
+	ctx := t.Context()
+	pool, err := pgxpool.New(ctx, os.Getenv("PG_MOVED_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer pool.Close()
+	if _, err := pool.Exec(ctx, "truncate customers"); err != nil {
+		t.Fatal(err)
+	}
+	full := pgdb.InsertCustomerQuery{ID: 1, Input: pgdb.InsertCustomerInput{Home: pgdb.Address{Street: ptr("Main"), Zip: ptr("1"), Moods: []*pgdb.Mood{ptr(pgdb.MoodSad)}, Photo: []byte{0, 255}}}, Moods: []pgdb.Mood{pgdb.MoodSad}, Embedding: []float32{1, 2, 3}, Emails: []string{"a@b"}}
+	if _, err := full.Run(ctx, pool); err != nil {
+		t.Fatal(err)
+	}
+	get, near := pgdb.GetCustomerQuery{ID: 1}, pgdb.CustomersNearQuery{Embedding: full.Embedding, Moods: full.Moods}
+	want, err := get.Run(ctx, pool)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var all sync.WaitGroup
+	for i := range 40 {
+		all.Go(func() {
+			q := full
+			q.ID = int64(i) + 2
+			if _, err := q.Run(ctx, pool); err != nil {
+				t.Error(err)
+			}
+			if got, err := get.Run(ctx, pool); err != nil || !reflect.DeepEqual(got, want) {
+				t.Errorf("read %+v %v, not %+v", got, err, want)
+			}
+			for row, err := range near.All(ctx, pool) {
+				if err != nil || *row.Home.Zip != "1" {
+					t.Errorf("near %+v %v", row, err)
+				}
+			}
+		})
+	}
+	all.Wait()
+	var different int
+	if err := pool.QueryRow(ctx, "select count(distinct (home, moods, embedding::text, emails)) from customers").Scan(&different); err != nil || different != 1 {
+		t.Errorf("%d different rows stored %v", different, err)
 	}
 }
 

@@ -1,6 +1,9 @@
 package gen
 
-import "encoding/json"
+import (
+	"encoding/json"
+	"strings"
+)
 
 // Descriptor is one statement's type descriptor, as `reylo analyze --format json` prints it
 // (https://reylo.dev/docs/typedefs). Only what the generator reads is declared.
@@ -14,6 +17,68 @@ type Descriptor struct {
 	Params      []Slot            `json:"params"`
 	Result      *Table            `json:"result"`
 	Diagnostics []json.RawMessage `json:"diagnostics"`
+
+	// tag is the comment naming the statement's file that it is sent with (commentTag), or "" for none.
+	tag string
+}
+
+// sent is the statement as it is sent. mattn/go-sqlite3 runs what follows a statement's last semicolon as
+// another, a comment alone included, and gives that one's result.
+func (d Descriptor) sent() string {
+	sql := d.SQL
+	if d.Dialect.Name == "sqlite" {
+		sql = untailed(sql)
+	}
+	if d.tag == "" {
+		return sql
+	}
+	return commented(sql, d.tag, d.Dialect.Name)
+}
+
+// untailed is a SQLite statement without the semicolon that ends it and what follows, which is comments and
+// space at most.
+func untailed(sql string) string {
+	end := -1 // of the statement, once a semicolon has ended it
+	for i := 0; i < len(sql); {
+		next, rest := i+1, sql[i:]
+		switch c := rest[0]; {
+		case strings.HasPrefix(rest, "--"):
+			if n := strings.IndexByte(rest, '\n'); n < 0 {
+				next = len(sql)
+			} else {
+				next = i + n + 1
+			}
+		case strings.HasPrefix(rest, "/*"):
+			if n := strings.Index(rest[2:], "*/"); n < 0 {
+				next = len(sql)
+			} else {
+				next = i + n + 4
+			}
+		case c == '\'' || c == '"' || c == '`' || c == '[':
+			// Two quotes inside one are read as another text beside it, which ends in the same place.
+			by := c
+			if c == '[' {
+				by = ']'
+			}
+			if n := strings.IndexByte(rest[1:], by); n < 0 {
+				next = len(sql)
+			} else {
+				next = i + n + 2
+			}
+			end = -1
+		case c == ';':
+			if end < 0 {
+				end = i
+			}
+		case strings.IndexByte(" \t\n\r\f", c) < 0:
+			end = -1
+		}
+		i = next
+	}
+	if end < 0 {
+		return sql
+	}
+	return sql[:end]
 }
 
 type Dialect struct {
@@ -59,6 +124,7 @@ type Type struct {
 	Subtype      *Type       `json:"-"`    // a range's: the type of its bounds
 	Fields       []Slot      `json:"fields"`
 	Values       []EnumValue `json:"values"`
+	Members      []*Type     `json:"members"` // a union's
 	// A JSON value's: the JSON Schema every value satisfies, of a document a statement builds the
 	// JSON its database writes there. Without one, any JSON.
 	Schema json.RawMessage `json:"schema"`
@@ -66,10 +132,58 @@ type Type struct {
 	declared bool
 }
 
+// flatten makes an array that a statement builds of arrays, as array[array[1, 2]], one of what is in those, whose
+// dimensions its values have. In Postgres the two are of one type, whose name an array of a domain over an array
+// doesn't share with the domain.
+func (t *Type) flatten() {
+	if t == nil || t.Kind == "json" {
+		return
+	}
+	if t.Element != nil {
+		for in := t.Element.Type; t.Kind == "array" && in != nil && in.Kind == "array" && in.Label == t.Label && in.Element != nil; in = t.Element.Type {
+			t.Element = in.Element
+		}
+		t.Element.Type.flatten()
+	}
+	t.Subtype.flatten()
+	for _, f := range t.Fields {
+		f.Type.flatten()
+	}
+}
+
 // Size is how many elements, characters or bytes a value holds: exactly Exact, or at most Max, where known.
 type Size struct {
 	Exact *int64 `json:"exact"`
 	Max   *int64 `json:"max"`
+}
+
+// network is inet or cidr for a network address of Postgres's, inet for a domain over either, which the
+// format tells by its value alone, or "" for another type.
+func (t *Type) network() string {
+	switch {
+	case t.Label == "inet" || t.Label == "cidr":
+		return t.Label
+	case t.Kind != "union" || len(t.Members) != 2:
+		return ""
+	}
+	for _, m := range t.Members {
+		if m.Kind != "struct" || len(m.Fields) != 2 || m.Fields[0].Name != "address" || m.Fields[1].Name != "prefix" {
+			return ""
+		}
+	}
+	return "inet"
+}
+
+// hardware is macaddr or macaddr8 for one of Postgres's, or a domain over it, or "" for another type. No other
+// bytes there are of an exact length.
+func (t *Type) hardware() string {
+	switch {
+	case t.Label == "macaddr" || t.Label == "macaddr8":
+		return t.Label
+	case t.Kind != "bytes" || !strings.Contains(t.Label, ".") || t.Size == nil || t.Size.Exact == nil:
+		return ""
+	}
+	return map[int64]string{6: "macaddr", 8: "macaddr8"}[*t.Size.Exact]
 }
 
 type EnumValue struct {

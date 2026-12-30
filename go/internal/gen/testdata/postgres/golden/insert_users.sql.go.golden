@@ -49,7 +49,7 @@ func (r InsertUsersUser) reyloMembers() []reyloMember {
 
 // Run runs the statement and returns every row.
 func (q InsertUsersQuery) Run(ctx context.Context, db DBTX) ([]InsertUsersRow, error) {
-	rows, err := db.Query(ctx, insertUsersSQL, reyloRowsArg("insert_users.sql: parameter :users", reyloOrEmpty(q.Users), false))
+	rows, err := db.Query(ctx, insertUsersSQL, reyloNamed("insert_users.sql: parameter :users", reyloRowsArg(reyloOrEmpty(q.Users), false)))
 	if err != nil {
 		return nil, err
 	}
@@ -58,14 +58,14 @@ func (q InsertUsersQuery) Run(ctx context.Context, db DBTX) ([]InsertUsersRow, e
 
 // All runs the statement and yields its rows as they arrive.
 func (q InsertUsersQuery) All(ctx context.Context, db DBTX) iter.Seq2[InsertUsersRow, error] {
-	return reyloEach(ctx, db, insertUsersSQL, []any{reyloRowsArg("insert_users.sql: parameter :users", reyloOrEmpty(q.Users), false)}, scanInsertUsersRow)
+	return reyloEach(ctx, db, insertUsersSQL, []any{reyloNamed("insert_users.sql: parameter :users", reyloRowsArg(reyloOrEmpty(q.Users), false))}, scanInsertUsersRow)
 }
 
 // Queue adds the statement to a batch. Its result is there once the batch's results are closed. pgx reads
 // the parameters as it sends the batch, so change nothing they point to before then.
 func (q InsertUsersQuery) Queue(b *pgx.Batch) *Queued[[]InsertUsersRow] {
 	r := new(Queued[[]InsertUsersRow])
-	b.Queue(insertUsersSQL, reyloRowsArg("insert_users.sql: parameter :users", reyloOrEmpty(q.Users), false)).Query(func(rows pgx.Rows) error {
+	b.Queue(insertUsersSQL, reyloNamed("insert_users.sql: parameter :users", reyloRowsArg(reyloOrEmpty(q.Users), false))).Query(func(rows pgx.Rows) error {
 		r.value, r.err = pgx.CollectRows(rows, scanInsertUsersRow)
 		r.done = true
 		return r.err
