@@ -33,7 +33,7 @@ import { arrayWriter, writeDate, writeInterval } from "./postgres-values.ts";
 import type { Write } from "./statement.ts";
 import { columnKind, DecodeError, describe, elementKind, isoYear, ParameterError, sameDecimal, vectorText, type Dialect } from "./values.ts";
 
-/** The `js.codecs` section as the engine parses it (engine/core/src/config.rs). */
+/** The `js.codecs` section as the engine parses it (engine/core/src/codecs.rs). */
 export type Codecs = {
   readonly decimal?: "string" | "number" | DecimalLibrary;
   readonly bytes?: "Uint8Array" | "string";
@@ -400,7 +400,7 @@ export function decodeCodec(codec: Codec, v: unknown, column: string, libraries?
   // A vector is an array of numbers itself, its float32 or float16 values as the server stores
   // them, which its typed array holds exactly; any other array is a level of vectors, which in a
   // Postgres array of any depth may hold only nulls.
-  if (VECTOR_CLASS[codec] !== undefined && Array.isArray(v)) return v.every((e) => typeof e === "number") ? vectorClass(codec, column, "Column").from(v as number[]) : v.map((e) => decodeCodec(codec, e, column, libraries));
+  if (VECTOR_CLASS[codec] !== undefined && Array.isArray(v)) return v.every((e) => typeof e === "number") ? vectorClass(codec, column, "Column").from(codec === "vector:float32" ? v.map(float32) : v) : v.map((e) => decodeCodec(codec, e, column, libraries));
   if (Array.isArray(v)) return v.map((e) => decodeCodec(codec, e, column, libraries));
   switch (codec) {
     case "set:array":
@@ -458,6 +458,21 @@ function nestsArray(plan: Plan): boolean {
 
 /** The typed array of each vector codec, as `Object.prototype.toString` names its values. */
 const VECTOR_CLASS: Partial<Readonly<Record<Codec, "Float32Array" | "Float16Array">>> = { "vector:float32": "Float32Array", "vector:float16": "Float16Array" };
+
+/**
+ * The 32-bit float whose text, its shortest digits, read as the double `d`. The nearest one to `d` is
+ * another where `d` is midway between two (7.038531e-26 is): then its digits say which side they are on.
+ */
+export function float32(d: number): number {
+  if (d < 0) return -float32(-d);
+  const near = Math.fround(d), other = 2 * d - near;
+  if (near === d || !Number.isFinite(near) || Math.fround(other) !== other) return near;
+  const [exact, power] = d.toExponential(40).split("e") as [string, string], [digits, at] = d.toExponential().split("e") as [string, string];
+  const text = (digits.includes(".") ? digits : `${digits}.`).padEnd(exact.length, "0");
+  if (power === at && text === exact) return near;
+  const above = power === at ? text > exact : Number(at) > Number(power);
+  return above === other > near ? other : near;
+}
 
 /** The global typed array a vector codec builds: a runtime without `Float16Array` (before Node 24) is told which setting needs it. */
 function vectorClass(codec: Codec, name: string, what: "Column" | "Parameter"): { from(values: ArrayLike<number>): unknown } {
@@ -579,22 +594,18 @@ export function encodeCodec(codec: Codec, v: unknown, name: string, dialect: Dia
     default: {
       const cls = TEMPORAL[codec]!;
       if (tag(v) !== `[object Temporal.${cls}]`) throw refuse(`a Temporal.${cls}`);
-      // Postgres and MySQL keep microseconds at most, and would round what is past them.
-      // SQL Server keeps tenths of one, and would cut the rest.
-      if ((dialect === "postgres" || dialect === "mysql") && finerThan(codec, v, 1000)) {
-        throw new ParameterError(`Parameter "${name}" holds ${String(v)}, a Temporal.${cls} past the microsecond, which ${dialect === "mysql" ? "MySQL" : "Postgres"} would round. Round it first: .round({ smallestUnit: "microsecond" }).`);
-      }
-      if (dialect === "sqlserver" && finerThan(codec, v, 100)) {
-        throw new ParameterError(`Parameter "${name}" holds ${String(v)}, a Temporal.${cls} past 100 nanoseconds, which SQL Server would cut. Round it first: .round({ smallestUnit: "microsecond" }).`);
-      }
+      // A clock is finer than the database (`Temporal.Now` gives nanoseconds), so a time is cut to
+      // what its type can keep, as other clients cut it: Postgres would round it, and one within a
+      // microsecond of midnight up to `24:00:00`.
+      const kept = (text: string) => (dialect === "sqlserver" ? text.replace(/(\.\d{7})\d+/, "$1") : dialect === "postgres" || dialect === "mysql" ? text.replace(/(\.\d{6})\d+/, "$1") : text);
       if (codec === "zoned_datetime") {
         const z = v as { calendarId: string; timeZoneId: string; offset: string; toString(options: object): string };
         if (z.calendarId !== "iso8601") throw new ParameterError(`Parameter "${name}" is in the calendar ${z.calendarId}, which its database keeps nothing of: pass .withCalendar("iso8601").`);
         if (!/^(?:[+-]|UTC$)/.test(z.timeZoneId)) throw new ParameterError(`Parameter "${name}" is in the time zone ${z.timeZoneId}, and its database keeps the offset alone: pass .withTimeZone(value.offset) to keep ${z.offset}.`);
-        return z.toString({ timeZoneName: "never" });
+        return kept(z.toString({ timeZoneName: "never" }));
       }
       if (codec === "duration" && dialect === "mysql") return mysqlTime(v as Parameters<typeof mysqlTime>[0], () => refuse("a Temporal.Duration a MySQL TIME holds, of days and less and within ±838:59:59"));
-      const text = String(v);
+      const text = kept(String(v));
       return dialect === "sqlite" && codec === "datetime" ? text.replace("T", " ") : text;
     }
   }
@@ -644,14 +655,6 @@ function encodeGeometry(plan: { geometry: GeometryFormat; srid: number }, v: unk
       return out;
     }
   }
-}
-
-/** Whether a Temporal value of `codec` holds a part of a second finer than `tick`, in nanoseconds, a microsecond at most. */
-function finerThan(codec: Codec, v: unknown, tick: number): boolean {
-  const t = v as { epochNanoseconds?: bigint; nanosecond?: number; nanoseconds?: number };
-  if (codec === "instant") return t.epochNanoseconds! % BigInt(tick) !== BigInt(0);
-  if (codec === "datetime" || codec === "zoned_datetime" || codec === "time") return t.nanosecond! % tick !== 0;
-  return codec === "duration" && t.nanoseconds! % tick !== 0;
 }
 
 /** The writer of a value bound where no statement gives it a type: its codecs', then the one a parameter of its type has (src/resolve-postgres.ts, src/resolve-mysql.ts). */

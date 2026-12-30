@@ -147,6 +147,12 @@ func reyloCivilMicros[T civil.Time | civil.DateTime](v *T) any {
 	return nil
 }
 
+// reyloDay is the day of a date the driver gives, at midnight in UTC. The driver may give it at midnight in
+// another zone, or an hour to either side of it where daylight saving skips that midnight.
+func reyloDay(t time.Time) time.Time {
+	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour()+12, 0, 0, 0, time.UTC).Truncate(24 * time.Hour)
+}
+
 // reyloDecimalText is a decimal's exact text, or nil for a nil pointer.
 func reyloDecimalText(v *decimal.Decimal) *string {
 	if v == nil {
@@ -312,11 +318,10 @@ func reyloParseCivilDateTime(src any) (civil.DateTime, error) {
 	return civil.DateTimeOf(t), err
 }
 
-// reyloParseDate reads a date, at midnight in UTC. The driver may give it at midnight in another zone, or an
-// hour to either side of it where daylight saving skips that midnight.
+// reyloParseDate reads a date, at midnight in UTC.
 func reyloParseDate(src any) (time.Time, error) {
 	t, err := reyloParseTime(src)
-	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour()+12, 0, 0, 0, time.UTC).Truncate(24 * time.Hour), err
+	return reyloDay(t), err
 }
 
 // reyloParseJSON reads a JSON document into the type the statement's analysis gave it.

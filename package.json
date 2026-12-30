@@ -61,6 +61,7 @@
     "./next": "./src/next.ts",
     "./jest": "./src/jest.ts",
     "./effect": "./src/effect.ts",
+    "./better-auth": "./src/better-auth.ts",
     "./generator": "./src/generator.ts",
     "./module": "./src/module.ts"
   },
@@ -107,6 +108,7 @@
     "@types/geojson": "7946.0.16",
     "@types/node": "^26.6.1",
     "ajv": "8.20.0",
+    "better-auth": "1.7.32",
     "big.js": "7.0.1",
     "bignumber.js": "11.1.5",
     "decimal.js": "10.6.0",
@@ -118,11 +120,13 @@
     "typescript": "^7.1.2"
   },
   "peerDependencies": {
+    "better-auth": "^1.7.0",
     "effect": "^4.1.6",
     "mssql": "*",
     "slonik": ">=49.12.0"
   },
   "peerDependenciesMeta": {
+    "better-auth": { "optional": true },
     "effect": { "optional": true },
     "mssql": { "optional": true },
     "slonik": { "optional": true }

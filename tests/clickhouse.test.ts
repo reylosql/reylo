@@ -145,6 +145,12 @@ const PARAMS: [type: string, name: string, value: unknown, back?: unknown][] = [
   ["DateTime64(9, 'UTC')", "at9", "2026-01-01T12:34:56.123456789Z"],
   ["DateTime64(3)", "before", "1969-12-31T23:59:58.500Z"],
   ["DateTime64(3, 'UTC')", "at_short", "2026-01-01T00:00:00Z", "2026-01-01T00:00:00.000Z"],
+  // A clock's digits past the type's own are dropped, never rounded up.
+  ["DateTime64(3, 'UTC')", "at_fine", "2026-01-01T00:00:00.123999999Z", "2026-01-01T00:00:00.123Z"],
+  ["DateTime('UTC')", "at_whole", "2026-01-01T00:00:00.999Z", "2026-01-01T00:00:00Z"],
+  // `DateTime(3)` is `DateTime64(3)` by another name, and a `DateTime64` with no digits keeps 3.
+  ["DateTime(3, 'UTC')", "at_sized", "2026-01-01T00:00:00.123999999Z", "2026-01-01T00:00:00.123Z"],
+  ["DateTime64", "at_bare", "2026-01-01T00:00:00.123999999Z", "2026-01-01T00:00:00.123Z"],
   // ClickHouse reads a number of under five digits as a year, so the first hours of 1970 go with zeros before them.
   ["DateTime('UTC')", "epoch", "1970-01-01T00:00:00Z"],
   ["DateTime('UTC')", "epoch_9s", "1970-01-01T00:00:09Z"],
@@ -497,8 +503,8 @@ test("ClickHouse: a value its parameter's type cannot hold is refused before the
   try {
     // ClickHouse wraps 300 into a UInt8 as 44, drops a decimal's digits past its scale, and reads a date outside its range as another.
     for (const [type, value] of [["UInt8", 300], ["UInt8", -1], ["UInt8", 1.5], ["Int8", "1"], ["Int64", 2n ** 63n], ["Decimal(18, 2)", "1.239"], ["Decimal(4, 2)", "100"], ["Date", "1960-01-01"], ["Date", "2026-02-30"], ["Date32", "2300-01-01"]] as const) await refused(type, value);
-    // An instant names its zone, and keeps the digits its type has.
-    for (const [type, value] of [["DateTime", "2026-01-01 12:00:00"], ["DateTime", "2026-01-01T12:00:00.5Z"], ["DateTime", "2107-01-01T00:00:00Z"], ["DateTime64(3)", "2026-01-01T12:00:00.1234Z"], ["DateTime64(3)", "2026-01-01T12:00:00 America/New_York"]] as const) await refused(type, value);
+    // An instant names its zone.
+    for (const [type, value] of [["DateTime", "2026-01-01 12:00:00"], ["DateTime", "2107-01-01T00:00:00Z"], ["DateTime64(3)", "2026-01-01T12:00:00 America/New_York"]] as const) await refused(type, value);
     // A date that is none of the calendar's would roll over to another, and an instant past 64 bits of nanoseconds wrap.
     for (const [type, value] of [["DateTime", "2026-02-30T00:00:00Z"], ["DateTime", "2026-13-01T00:00:00Z"], ["DateTime", "2026-01-01T24:00:00Z"], ["DateTime64(3)", "2026-01-01T23:59:60Z"], ["DateTime", "2026-01-01T00:00:00+99:99"], ["DateTime64(9)", "2262-04-12T00:00:00Z"]] as const) await refused(type, value);
     // Every release since 25.11 reads a DateTime64 or a Date32 from 1900 through 2299 as written: before 26.7 and 26.8 an instant or a day past them is read as another, without an error.

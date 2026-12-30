@@ -92,6 +92,9 @@ func TestInDocument(t *testing.T) {
 		{sqlLib, "sqlite", &Type{Kind: "enum", Of: &Type{Kind: "integer", Bits: 64}, Values: []EnumValue{{Value: "1"}}}, false, "int64"},
 		{sqlLib, "mysql", &Type{Kind: "enum", Of: &Type{Kind: "boolean"}, Values: []EnumValue{{Value: "true"}}}, true, "bool"},
 		{sqlLib, "mysql", &Type{Kind: "array", Label: "bit", Element: element(&Type{Kind: "boolean"})}, true, "string"},
+		{sqlLib, "mysql", &Type{Kind: "array", Label: "bit", Element: element(&Type{Kind: "boolean"})}, false, "uint64"},
+		{sqlLib, "sqlserver", &Type{Kind: "opaque", Label: "geometry"}, false, "column \"c\" is geometry, a CLR type: select its bytes, as c.STAsBinary()"},
+		{sqlLib, "sqlserver", &Type{Kind: "opaque", Label: "geography"}, false, "column \"c\" is geography, a CLR type: select its bytes, as c.STAsBinary()"},
 		{pgx, "postgres", &Type{Kind: "array", Element: element(&Type{Kind: "enum", Of: &Type{Kind: "string"}, Values: []EnumValue{{Value: "a"}}})}, false, "[]QC"},
 		{pgx, "postgres", &Type{Kind: "array", Element: element(&Type{Kind: "json"})}, false, "[]json.RawMessage"},
 		{sqlLib, "mysql", &Type{Kind: "instant"}, true, "string"},
@@ -115,7 +118,7 @@ func TestInDocument(t *testing.T) {
 		{sqlLib, "mysql", &Type{Kind: "never"}, false, "column \"c\" is never, which holds no value and has no Go type"},
 		{sqlLib, "mysql", &Type{Kind: "never"}, true, "column \"c\" is never, which holds no value and has no Go type"},
 		{sqlLib, "sqlite", &Type{Kind: "never"}, true, "column \"c\" is never, which holds no value and has no Go type"},
-		{sqlLib, "mysql", &Type{Kind: "struct", Fields: []Slot{{Name: "spot", Type: &Type{Kind: "geometry", Label: "point"}}}}, false, "column \"c\"'s key \"spot\" is a MySQL geometry"},
+		{sqlLib, "mysql", &Type{Kind: "struct", Fields: []Slot{{Name: "spot", Type: &Type{Kind: "geometry", Label: "point"}}}}, false, "QC"},
 		{sqlLib, "mysql", &Type{Kind: "struct", Fields: []Slot{{Name: "role", Type: &Type{Kind: "string"}, Optional: true}}}, false, "column \"c\"'s member role? takes its column's default"},
 	} {
 		p := newPkg("db", c.target)
@@ -172,9 +175,11 @@ func TestRowParameterMembers(t *testing.T) {
 		{"sqlite", Codecs{}, Slot{Type: &Type{Kind: "json", Schema: []byte(`{"type":"array","items":{"type":"string"}}`)}, Optional: true}, `*[]string {name: "x", value: reyloFill(r.X), absent: r.X == nil}`},
 		{"mysql", Codecs{}, Slot{Type: &Type{Kind: "enum", Label: "enum", Of: &Type{Kind: "string"}, Values: labels}}, `QX {name: "x", value: reyloLabel(r.X)}`},
 		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "struct", Label: "public.geo", Fields: []Slot{{Name: "lat", Type: &Type{Kind: "float"}, Nullable: true}}}}, `Geo {name: "x", value: reyloObjectOf[Geo](r.X)}`},
+		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "multirange", Label: "datemultirange", Subtype: &Type{Kind: "date", Label: "date"}}}, `pgtype.Multirange[pgtype.Range[time.Time]] {name: "x", value: reyloArg(reyloOrEmpty(r.X), reyloWriteMultirange(reyloTextOf[time.Time]("date")))}`},
+		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "opaque", Label: "money"}, Nullable: true}, `*pgtype.Numeric {name: "x", value: reyloArg(r.X, reyloOrNull(reyloWriteMoney(reyloTextOf[pgtype.Numeric]("numeric")))), null: true}`},
 		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "array", Label: "_jsonb", Element: &Slot{Type: &Type{Kind: "json", Label: "jsonb"}}}}, `[]json.RawMessage {name: "x", value: reyloArg(reyloOrEmpty(r.X), reyloWriteList(reyloWriteJSON[json.RawMessage]))}`},
 		// A type with no Go type of its own goes as its text.
-		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "range", Label: "daterange"}}, `string {name: "x", value: r.X}`},
+		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "range", Label: "public.floatrange"}}, `string {name: "x", value: r.X}`},
 	} {
 		p := newPkg("db", sqlLib)
 		if c.dialect == "postgres" {
@@ -247,7 +252,7 @@ func TestSchemaType(t *testing.T) {
 		{pgx, `{"anyOf": [{"type": "number", "format": "decimal"}, {"enum": ["NaN"]}]}`, "pgtype.Numeric"},
 		{sqlLib, `{"type": "number", "format": "decimal"}`, "json.Number"},
 		{sqlLib, `{"type": "number", "format": "double"}`, "float64"},
-		{sqlLib, `{"type": "number"}`, "JSONFloat"},
+		{sqlLib, `{"type": "number"}`, "float64"},
 		{pgx, `{"anyOf": [{"type": "string"}, {"not": {}}]}`, "string"},
 		{sqlLib, `{"anyOf": [{"type": "integer", "format": "int64"}, {"type": "number"}]}`, "json.Number"},
 		{sqlLib, `{"type": "integer", "format": "uint64", "minimum": 0}`, "uint64"},
@@ -268,7 +273,7 @@ func TestSchemaType(t *testing.T) {
 		// A constant a statement writes into a document is read as its type.
 		{pgx, `{"type": "integer", "format": "int32", "enum": [1]}`, "int32"},
 		{pgx, `{"type": "number", "format": "double", "enum": [1]}`, "float64"},
-		{sqlLib, `{"type": "number", "enum": [1]}`, "JSONFloat"},
+		{sqlLib, `{"type": "number", "enum": [1]}`, "float64"},
 		// One that is always null has no Go type of its own.
 		{pgx, `{"type": "null"}`, "json.RawMessage"},
 		{sqlLib, `{"type": "array", "items": {"type": "null"}}`, "[]json.RawMessage"},
@@ -281,7 +286,7 @@ func TestSchemaType(t *testing.T) {
 		{pgx, `{"type": "object", "properties": {"a": {"type": "string"}}, "additionalProperties": true}`, "QC"},
 		{pgx, `{"type": "object", "additionalProperties": true}`, "map[string]json.RawMessage"},
 		{pgx, `{"enum": [1, 2]}`, "JSONInt"},
-		{pgx, `{"enum": [1, 2.5]}`, "JSONFloat"},
+		{pgx, `{"enum": [1, 2.5]}`, "float64"},
 		// Keys Go has no field for: two that are one name, one no tag holds, and a method's name.
 		{pgx, `{"type": "object", "properties": {"type": {}, "@type": {}}, "additionalProperties": true}`, "json.RawMessage"},
 		{pgx, `{"type": "object", "properties": {"👍": {}}, "additionalProperties": true}`, "json.RawMessage"},
@@ -293,9 +298,14 @@ func TestSchemaType(t *testing.T) {
 		{sqlLib, `{"type": "integer", "minimum": 0, "maximum": 18446744073709551615}`, "uint64"},
 		{sqlLib, `{"type": "integer", "minimum": -1, "maximum": 1e30}`, "json.Number"},
 		{pgx, `{"anyOf": [{"type": "number", "format": "double"}, {"enum": ["auto"]}]}`, "json.RawMessage"},
+		{"sqlite", `{"type": "number"}`, "JSONFloat"},
+		{"sqlite", `{"anyOf": [{"type": "number"}, {"enum": ["NaN"]}]}`, "json.RawMessage"},
 	} {
 		p := newPkg("db", c.target)
 		p.dialect = "postgres"
+		if c.target == "sqlite" {
+			p.target, p.dialect = sqlLib, "sqlite"
+		}
 		m := &mapper{pkg: p, file: newFile("q.sql"), query: "Q"}
 		got, err := m.goType(&Type{Kind: "json", Schema: []byte(c.schema)}, place{name: "c", where: `column "c"`})
 		if err != nil {
@@ -342,7 +352,12 @@ func TestCodecTypes(t *testing.T) {
 		{&Type{Kind: "union", Label: "inet"}, "netip.Addr", "netip.Prefix", "net/netip"},
 		{&Type{Kind: "union", Label: "cidr"}, "netip.Prefix", "netip.Prefix", "net/netip"},
 		{&Type{Kind: "time", Label: "time"}, "pgtype.Time", "pgtype.Time", pgtypePath},
-		{&Type{Kind: "time", Label: "timetz", Offset: true}, "", "", ""},
+		{&Type{Kind: "time", Label: "timetz", Offset: true}, "string", "string", ""},
+		{&Type{Kind: "opaque", Label: "money"}, "decimal.Decimal", "pgtype.Numeric", "github.com/shopspring/decimal"},
+		{&Type{Kind: "opaque", Label: "public.money"}, "", "", ""},
+		{&Type{Kind: "range", Label: "numrange", Subtype: &Type{Kind: "decimal", Label: "numeric"}}, "pgtype.Range[decimal.Decimal]", "pgtype.Range[pgtype.Numeric]", pgtypePath},
+		{&Type{Kind: "multirange", Label: "datemultirange", Subtype: &Type{Kind: "date", Label: "date"}}, "pgtype.Multirange[pgtype.Range[time.Time]]", "pgtype.Multirange[pgtype.Range[time.Time]]", "time"},
+		{&Type{Kind: "range", Label: "public.floatrange", Subtype: &Type{Kind: "float", MantissaBits: 52}}, "", "", ""},
 		{&Type{Kind: "json", Schema: []byte(`{"type":"number","format":"decimal"}`)}, "decimal.Decimal", "pgtype.Numeric", "github.com/shopspring/decimal"},
 		{&Type{Kind: "json", Schema: []byte(`{"type":"string","format":"uuid"}`)}, "uuid.UUID", "uuid.UUID", "uuid"},
 	} {

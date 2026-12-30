@@ -392,6 +392,14 @@ jobs:
       - run: nub scripts/build.ts --binary "$REYLO_ENGINE_PATH"
       - run: node --test lab/nextjs/standalone.mjs
 
+  # reylo/better-auth on every driver (better-auth.yml). It needs no binary: Better Auth's statements are written while
+  # the app runs. Every pull request runs it, since the adapters in src/ are what it runs on.
+  better-auth:
+    if: ${{ !github.event.repository.private }}
+    uses: ./.github/workflows/better-auth.yml
+    permissions:
+      contents: read
+
   # Reylo for Go (go/): the generator's tests, then go/e2e/run.sh, which writes each dialect's statements
   # with the binary above, on a database made from its schema, and runs them on the drivers Go programs use,
   # none skipped. Every pull request runs it, since what the binary infers is what the code it writes reads.
@@ -456,6 +464,10 @@ jobs:
         run: |
           chmod +x "$RUNNER_TEMP/engine/reylo"
           echo "REYLO_ENGINE_PATH=$RUNNER_TEMP/engine/reylo" >> "$GITHUB_ENV"
+      - name: Install PostGIS in the Postgres server
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: docker exec "$PG_CONTAINER" sh -c 'apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql-18-postgis-3 > /dev/null'
       - name: Test the generator
         working-directory: go
         run: |
