@@ -76,6 +76,11 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 			return nil, fmt.Errorf("the parameter :%s is the Go field %s, which is a method of %s: rename it", prm.Name, field, queryName)
 		}
 		seen[field] = prm.Name
+		casts, err := m.castSchemas(prm)
+		if err != nil {
+			return nil, err
+		}
+		m.casts = casts
 		t, err := m.slotType(prm, place{name: prm.Name, where: fmt.Sprintf("parameter :%s", prm.Name), param: true})
 		if err != nil {
 			return nil, err
@@ -576,13 +581,13 @@ func (m *mapper) written(s Slot, goType, field string) string {
 	}
 	switch {
 	case t.Kind == "json" && strings.TrimPrefix(goType, "*") != "json.RawMessage" && nullable:
-		return use("reyloJSONOrNull", field)
+		return m.held(s, use("reyloJSONOrNull", field))
 	case t.Kind == "json" && strings.TrimPrefix(goType, "*") != "json.RawMessage":
-		return use("reyloJSONArg", field)
+		return m.held(s, use("reyloJSONArg", field))
 	case t.Kind == "json" && nullable:
-		return use("reyloRawOrNull", field)
+		return m.held(s, use("reyloRawOrNull", field))
 	case t.Kind == "json":
-		return use("reyloRawArg", field)
+		return m.held(s, use("reyloRawArg", field))
 	case structured(t):
 		// A row parameter's rows, which the statement reads from JSON.
 		if t.Kind == "struct" {
@@ -645,6 +650,15 @@ func (m *mapper) written(s Slot, goType, field string) string {
 	return field
 }
 
+// held is a JSON parameter's text arg, held to the schemas its casts write.
+func (m *mapper) held(s Slot, arg string) string {
+	for _, schema := range m.casts[""] {
+		m.pkg.uses["reyloHeld"] = true
+		arg = fmt.Sprintf("reyloHeld(%s, %s)", schema, arg)
+	}
+	return arg
+}
+
 // member is a member of a row parameter, or of a composite in one: its name in the JSON the statement reads the row
 // from, its value as that JSON writes it, and what a null there means. A list in a composite may hold a null.
 func (m *mapper) member(s Slot, goType, field string, composite bool) string {
@@ -678,6 +692,10 @@ func (m *mapper) member(s Slot, goType, field string, composite bool) string {
 	}
 	if !composite {
 		value = m.noNulls(s.Type, goType, given, value)
+		for _, schema := range m.casts[s.Name] {
+			m.pkg.uses["reyloHeldMember"] = true
+			value = fmt.Sprintf("reyloHeldMember(%s, %s)", schema, value)
+		}
 	}
 	out := fmt.Sprintf("{name: %q, value: %s", s.Name, value)
 	switch {

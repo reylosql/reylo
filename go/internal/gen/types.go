@@ -50,6 +50,7 @@ func newPkg(name string, t target) *pkg {
 	for h := range helpers {
 		shared = append(shared, h)
 	}
+	shared = append(shared, checkNames...)
 	for _, n := range shared {
 		p.names[n] = "reylo.go"
 	}
@@ -138,8 +139,9 @@ func newFile(source string) *file { return &file{source: source, imports: map[st
 type mapper struct {
 	pkg   *pkg
 	file  *file
-	query string // the statement's Go name, which names its nested types
-	lists []list // the types of the values its parameters, columns and fields allow
+	query string              // the statement's Go name, which names its nested types
+	lists []list              // the types of the values its parameters, columns and fields allow
+	casts map[string][]string // the schemas the parameter being written is held to, its members' by name
 }
 
 // list is the type of the values one name of a statement allows, before a number told it from

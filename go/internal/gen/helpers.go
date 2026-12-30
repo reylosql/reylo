@@ -491,6 +491,39 @@ func reyloJSONOrNull(v any) any {
 	return reyloJSONArg(v)
 }
 `},
+	"reyloHeld": {imports: []string{"encoding/json"}, needs: []string{"checks/schema", "reyloUnwritten"}, src: `// reyloHeld is a JSON parameter's text once its cast's schema takes it, or why it doesn't. A null stays one.
+func reyloHeld(schema func() *reyloSchema, arg any) any {
+	text, ok := arg.(string)
+	if raw, is := arg.(json.RawMessage); is {
+		text, ok = string(raw), true
+	}
+	if !ok {
+		return arg
+	}
+	text, err := schema().checked(text)
+	if err != nil {
+		return reyloUnwritten{err}
+	}
+	return text
+}
+`},
+	"reyloHeldMember": {imports: []string{"encoding/json"}, needs: []string{"checks/schema", "reyloUnwritten", "reyloJSONArg", "reyloIsNil"}, src: `// reyloHeldMember is a row's JSON member once its cast's schema takes it, or why it doesn't.
+func reyloHeldMember(schema func() *reyloSchema, v any) any {
+	if _, unwritten := v.(reyloUnwritten); unwritten || reyloIsNil(v) {
+		return v
+	}
+	arg := reyloJSONArg(v)
+	text, ok := arg.(string)
+	if !ok {
+		return arg
+	}
+	text, err := schema().checked(text)
+	if err != nil {
+		return reyloUnwritten{err}
+	}
+	return json.RawMessage(text)
+}
+`},
 	"reyloUnwritten": {imports: []string{"database/sql/driver"}, src: `// reyloUnwritten is a parameter that couldn't be written, or a member of one, which fails the statement.
 type reyloUnwritten struct{ err error }
 

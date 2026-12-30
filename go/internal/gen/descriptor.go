@@ -102,6 +102,14 @@ type Slot struct {
 	// A struct's field for every key a pattern matches, in place of a name; nil on a named field,
 	// since an empty pattern is one too.
 	Pattern *string `json:"pattern"`
+	// A parameter's: the JSON Schemas its casts write, which no database checks.
+	JSONCasts []JSONCast `json:"json_casts"`
+}
+
+// JSONCast is the JSON Schema a cast writes, of a whole parameter, or of a row's member.
+type JSONCast struct {
+	Member string          `json:"member"`
+	Schema json.RawMessage `json:"schema"`
 }
 
 // Type is a type of the descriptor; Kind says which fields mean anything.
