@@ -124,3 +124,12 @@ test "a value sent is one the cast's JSON Schema takes" {
         assert listed == "payload can't hold NaN or an infinity, which JSON has no form for"
     }
 }
+
+test "a null in a row is stored as one, whatever the column's default" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        sql.exec_script(SCHEMA)?
+        let bare = shop.queries.add_task(row: .{ id: 1, title: .None, priority: .None })?
+        assert bare.title == "untitled" && bare.priority is .None
+        assert shop.queries.add_task(row: .{ id: 2, title: .Some("b"), priority: .Some(4) })?.priority == .Some(4)
+    }
+}

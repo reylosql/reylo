@@ -291,7 +291,7 @@ fn postgres(t: &Value, codecs: &BloodCodecs) -> Ty {
         "union" if label == "cidr" && codecs.inet == Some(BloodInet::Typed) => Ty::text("trie.IpNet", Read::By("reylo_network"), "@.text()", Read::By("reylo_network")),
         // Hours at most: a month or a day has no fixed length, and an interval of either is refused.
         "duration" if codecs.duration == Some(BloodDuration::Typed) => {
-            Ty::text("std.time.Duration", Read::By("reylo_duration"), "\"${@.ns / 1000} microseconds\"", Read::By("reylo_duration"))
+            Ty::text("std.time.Duration", Read::By("reylo_duration"), "reylo_hours(@, 6)", Read::By("reylo_duration"))
         }
         // The driver hands every other type over as the text Postgres writes.
         _ => text(),
@@ -321,10 +321,7 @@ fn held_to(t: &Value, ty: Ty) -> Ty {
         ("time" | "datetime" | "instant" | "duration", _) => match (digits_of(t), own) {
             // Blood's own types are cut to a microsecond already.
             (6, true) => return ty,
-            (digits, true) if kind(t) == "duration" => {
-                let unit = 10_u32.pow(6 - digits);
-                format!("\"${{@.ns / {} * {unit}}} microseconds\"", 1000 * unit)
-            }
+            (digits, true) if kind(t) == "duration" => format!("reylo_hours(@, {digits})"),
             (digits, true) => format!("reylo_cut({text}, {digits})"),
             (digits, false) if kind(t) == "duration" => format!("reylo_span({text}, {digits}, ~)?"),
             (digits, false) => format!("reylo_moment_text({text}, {}, true, {}, {digits}, ~)?", kind(t) != "time", kind(t) == "instant" || t["offset"] == true),
@@ -480,7 +477,7 @@ impl Module {
             let (optional, nullable) = (member["optional"] == true, member["nullable"] == true);
             let value = format!("v.{id}");
             let (spelled, sent) = if optional || nullable {
-                let none = if optional { ".None" } else { ".Some(\"null\")" };
+                let none = if optional && !nullable { ".None" } else { ".Some(\"null\")" };
                 (format!("Option<{}>", ty.blood), format!("match {value} {{ .Some(x) => Option.Some({}), .None => {none} }}", sent("x")))
             } else {
                 (ty.blood.clone(), format!("Option.Some({})", sent(&value)))
@@ -690,6 +687,12 @@ impl Module {
         let definition = format!(
             "{from}@derive(Copy, Eq, Show)\npub enum {name} {{\n{list}}}\n\n/// The value as the database has it.\npub fn {name}.label(v: {name}) -> str {{\n    match v {{\n{writes}    }}\n}}\n\nimpl sql.FromVal for {name} {{\n    fn from_val(v: sql.Val) -> Self fails {{ sql.Error }} {{\n        let .Some(s) = v.as_str() else {{ fail sql.Error.Decode }}\n        match s {{\n{reads}            _ => fail sql.Error.Decode,\n        }}\n    }}\n}}\n\nimpl sql.ToVal for {name} {{\n    fn to_val(v: Self) -> sql.Val fails {{ sql.Error }} {{ sql.text(v.label()) }}\n}}\n"
         );
+        // A CHECK can list the same values in another order.
+        let listed = (from, labels.iter().map(|l| l.to_string()).zip(variants).collect::<BTreeSet<_>>());
+        if self.listed.get(&name) == Some(&listed) {
+            return Ok(Ty { copy: true, ..Ty::text(&name, Read::FromVal, "@.label()", Read::FromVal) });
+        }
+        self.listed.entry(name.clone()).or_insert(listed);
         if !self.share(&name, definition) {
             // An alias names a list of values, and never a Postgres enum type.
             return Err(match label {
@@ -1369,7 +1372,7 @@ mod tests {
         assert_eq!(of(text(), &at("1")), "std.json.encode(reylo_moment_text(@.clone(), true, true, true, 0, ~)?)");
         assert_eq!(of(own(), &json!({"kind": "duration", "label": "interval", "tick": "1"})), "std.json.encode(reylo_span(@.clone(), 0, ~)?)");
         assert_eq!(of(BloodCodecs { date: Some(BloodDate::Text), ..Default::default() }, &json!({"kind": "date"})), "std.json.encode(reylo_moment_text(@.clone(), true, false, false, 0, ~)?)");
-        assert_eq!(of(text(), &json!({"kind": "duration", "label": "interval", "tick": "1/1000"})), "std.json.encode(\"${@.ns / 1000000 * 1000} microseconds\")");
+        assert_eq!(of(text(), &json!({"kind": "duration", "label": "interval", "tick": "1/1000"})), "std.json.encode(reylo_hours(@, 3))");
         let list = json!({"kind": "array", "label": "_numeric", "element": {"type": numeric}});
         assert_eq!(of(own(), &list), "std.json.encode(reylo_nested_text(@, \",\", ~, { x => try { Option.Some(reylo_scaled(x.to_str(), 5, 2, ~)?) } })?)");
         let range = json!({"kind": "range", "label": "tstzrange", "subtype": at("1/1000000")});
