@@ -419,7 +419,7 @@ const (
 )
 ```
 
-A `CHECK` value list, a MySQL `ENUM`, or an enum inside JSON is declared beside its statement:
+A `CHECK` value list or a MySQL `ENUM` is declared beside its statement:
 
 ```go title="db/list_posts.sql.go"
 // ListPostsStatus is one of the values its column allows.
@@ -493,7 +493,7 @@ Fields are matched by name, so they can be in another order on another database.
 
 ### JSON
 
-JSON built in SQL becomes Go structs, read with `encoding/json`:
+JSON built in SQL becomes Go structs, whose fields have the types their columns have:
 
 ```sql title="db/user_with_posts.sql"
 select u.id,
@@ -509,7 +509,7 @@ from users u
 where u.email = :email
 ```
 
-Reylo writes the row struct along with each nested object and enum:
+Reylo writes the row struct along with each nested object:
 
 ```go title="db/user_with_posts.sql.go"
 // UserWithPostsRow is one row of UserWithPostsQuery.
@@ -519,25 +519,17 @@ type UserWithPostsRow struct {
 	Posts   []UserWithPostsPost  `json:"posts"`
 }
 
-// UserWithPostsRole is one of the values its column allows.
-type UserWithPostsRole string
-
-const (
-	UserWithPostsRoleAdmin  UserWithPostsRole = "admin"
-	UserWithPostsRoleMember UserWithPostsRole = "member"
-)
-
 // UserWithPostsProfile is the object in the column profile.
 type UserWithPostsProfile struct {
-	Name string            `json:"name"`
-	Role UserWithPostsRole `json:"role"`
+	Name string   `json:"name"`
+	Role UserRole `json:"role"`
 }
 
 // UserWithPostsPost is each element of the column posts.
 type UserWithPostsPost struct {
-	ID          int64     `json:"id"`
-	Title       string    `json:"title"`
-	PublishedAt *JSONTime `json:"published_at"`
+	ID          int64      `json:"id"`
+	Title       string     `json:"title"`
+	PublishedAt *time.Time `json:"published_at"`
 }
 ```
 
@@ -719,7 +711,7 @@ Nullable values become pointers like `*string`. Slices, `json.RawMessage`, and `
 | `bit`, `varbit` (Postgres) | `pgtype.Bits` |
 | `hstore` (Postgres) | `pgtype.Hstore`, a `map[string]*string` |
 | Any other Postgres type, such as `tsvector` or `xml` | `string` |
-| Built JSON, or JSON with a JSON Schema `CHECK` | Generated struct, slice, map, or scalar via `encoding/json` |
+| Built JSON, or JSON with a JSON Schema `CHECK` | Generated struct, slice, map, or scalar |
 | Untyped JSON | `json.RawMessage` |
 | Uninferable column | `any`, or `json.RawMessage` inside JSON |
 
@@ -776,23 +768,29 @@ select id from orders where placed_on >= cast(:since as text)
 
 ### Inside JSON
 
-Values inside JSON documents follow the JSON each database writes:
+A value in JSON that your statement builds has the type it has as a column. These differ:
 
 | Value inside JSON | Go type |
 | --- | --- |
-| Postgres `timestamptz` | `JSONTime` (in `reylo.go`, embeds `time.Time` and writes the instant back in UTC) |
-| SQL Server `datetimeoffset` | `time.Time` |
-| Date, time, timestamp without a time zone, interval, range, `money`, or network address | `string` |
-| `uuid` | `uuid.UUID` |
-| `numeric` or `decimal` | `pgtype.Numeric` on `go-pgx`; `json.Number` on `go-sql` |
+| PostGIS or MySQL geometry | `json.RawMessage`, its GeoJSON |
+| PostGIS `geography` | `json.RawMessage`, a string of hex EWKB |
+| `json_build_array(…)`, `json_array(…)` | `json.RawMessage` |
+| Text of several types | `string` |
+| Integers of several widths | the narrowest type that holds them all |
+| Integers and decimals together | the decimal's type |
+| Floats and any other number | `json.Number` |
+| Any other mix of types | `json.RawMessage` |
+| MySQL `DATETIME` or `TIMESTAMP` | `time.Time` in UTC, whatever the driver's `loc` |
+
+A `CHECK` or a cast types JSON by its [JSON Schema](#json):
+
+| JSON Schema | Go type |
+| --- | --- |
+| `integer` | `JSONInt` (in `reylo.go`, an `int64` that also reads `1.0`) |
+| `number` | `float64`, or `JSONFloat` on SQLite, whose JSON can hold an infinity |
+| `string` with `"format": "uuid"` | `uuid.UUID` |
+| `enum` of strings | A `string` type named after its key |
 | Key that may be missing or `null` | `JSONOptional[T]` (in `reylo.go`) |
-| JSON Schema `integer` | `JSONInt` (in `reylo.go`, an `int64` that also reads `1.0`), or `int64` and `uint64` with that `format`, which don't read `1.0` |
-| JSON Schema `number` | `float64`, or `JSONFloat` on SQLite, whose JSON can hold an infinity |
-| Number that may be an integer or a float, such as a SQLite `BIGINT` column | `json.Number` |
-| Float that may be `NaN` or infinite | `JSONFloat` (in `reylo.go`, handles Postgres `"NaN"` and `"Infinity"`) |
-| Postgres `bytea` | `JSONBytes` (in `reylo.go`, decodes `\x` hex and escape text) |
-| SQLite `BOOLEAN`, date, `UUID`, or `NUMERIC` column | `json.RawMessage`; cast it in SQL for a Go type |
-| Enum (including Postgres enum columns) | Statement-local `string` type named after its key |
 
 ### Unsupported types
 

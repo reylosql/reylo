@@ -26,7 +26,7 @@ field_of_a_built_row.sql: one () -> { v: text(¬NUL)? }
 field_of_a_named_type.sql: one () -> { v: text(¬NUL)? }
 field_of_a_null_row.sql: one () -> { v: text(¬NUL)? }
 field_past_a_default.sql: many () -> { v: text(¬NUL)? }
-field_past_a_default_in_json.sql: one () -> { doc: jsonb { v: string? } }
+field_past_a_default_in_json.sql: one () -> { doc: jsonb { v: text(¬NUL)? } }
 grouped_keeps_a_name.sql: many () -> { v: text(¬NUL)?, n: int8? }
 inout_column.sql: many () -> { id: int4, title: text(¬NUL) }
 key.sql: at_most_one (id: int4) -> { id: int4, name: text(¬NUL), note: text(¬NUL)? }
@@ -54,21 +54,21 @@ out_columns.sql: many () -> { id: int4, title: text(¬NUL), note: text(¬NUL)? }
 output_first.sql: one () -> { v: int4? }
 output_first_expression.sql: one () -> { v: int4?, s: int4(1) }
 own_schema.sql: many () -> { id: int4, title: text(¬NUL), org: int4, note: text(¬NUL)? }
-row_aliased.sql: many () -> { t: jsonb { id: int32, title: string, org: int32, note: string? }, title: text(¬NUL) }
-row_alone.sql: many () -> { todos: jsonb ({ id: int32, title: string, org: int32, note: string? })[] } value
+row_aliased.sql: many () -> { t: jsonb { id: int4, title: text(¬NUL), org: int4, note: text(¬NUL)? }, title: text(¬NUL) }
+row_alone.sql: many () -> { todos: jsonb (public.todos{ id: int4, title: text(¬NUL), org: int4, note: text(¬NUL)? })[] } value
 row_argument.sql: many () -> { name: text(¬NUL) }
 row_beside_a_column.sql: many () -> { v: jsonb? }
 row_beside_a_cycle_mark.sql: many () -> { v: jsonb? }
 row_beside_a_derived_column.sql: many () -> { v: jsonb? }
 row_beside_a_spread_column.sql: many () -> { v: jsonb? }
-row_beside_no_column.sql: many () -> { v: jsonb ({ id: int32, title: string, org: int32, note: string? })[] }
+row_beside_no_column.sql: many () -> { v: jsonb (public.todos{ id: int4, title: text(¬NUL), org: int4, note: text(¬NUL)? })[] }
 row_column.sql: many () -> { status: text(¬NUL) }
-row_entry.sql: many () -> { doc: jsonb { id: int32, title: string, org: int32, note: string? } }
+row_entry.sql: many () -> { doc: jsonb public.todos{ id: int4, title: text(¬NUL), org: int4, note: text(¬NUL)? } }
 row_in_a_subquery.sql: many () -> { id: int4, v: text(¬NUL)? } key (id)
 row_lateral.sql: many () -> { v: text(¬NUL)? }
-row_output.sql: many () -> { todos: jsonb ({ id: int32, title: string, org: int32, note: string? })[] }
+row_output.sql: many () -> { todos: jsonb (public.todos{ id: int4, title: text(¬NUL), org: int4, note: text(¬NUL)? })[] }
 row_twice.sql: many () -> { todos: jsonb? }
-row_two.sql: many () -> { todo: jsonb { id: int32, title: string, org: int32, note: string? }, org: jsonb { id: int32, name: string, note: string? } }
+row_two.sql: many () -> { todo: jsonb { id: int4, title: text(¬NUL), org: int4, note: text(¬NUL)? }, org: jsonb { id: int4, name: text(¬NUL), note: text(¬NUL)? } }
 row_under_with.sql: many () -> { v: text(¬NUL)? }
 scalar.sql: many () -> { atomic: int8, returned: int8 }
 single_row.sql: many (id: int4) -> { id: int4?, name: text(¬NUL)? }
@@ -80,6 +80,6 @@ table_columns.sql: many () -> { id: int4, title: text(¬NUL), note: text(¬NUL)?
 table_named.sql: many () -> { v: int4(7), r: int4(7) }
 under_with.sql: many () -> { title: text(¬NUL)? }
 unnamed_argument.sql: many (org: int4) -> { id: int4, title: text(¬NUL), note: text(¬NUL)? }
-whole_row_json.sql: many () -> { doc: jsonb { id: int32, title: string, org: int32, note: string? }? }
-whole_row_of_the_call.sql: many () -> { doc: jsonb { id: int32, title: string, org: int32, note: string? } }
+whole_row_json.sql: many () -> { doc: jsonb { id: int4, title: text(¬NUL), org: int4, note: text(¬NUL)? }? }
+whole_row_of_the_call.sql: many () -> { doc: jsonb { id: int4, title: text(¬NUL), org: int4, note: text(¬NUL)? } }
 whole_row_star.sql: many () -> { id: int4, title: text(¬NUL), note: text(¬NUL)? }

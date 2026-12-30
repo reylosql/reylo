@@ -1,11 +1,22 @@
-54 exact, 9 refused, 0 wrong, 10 writes of a value whose read is refused
+76 exact, 21 refused, 0 wrong, 10 writes of a value whose read is refused
 
+refused | blob | every value | SQLite reads a blob inside a JSON document as JSONB, which writes another value or text that isn't JSON: write hex(value) for its bytes, or json(value) for a column that holds JSONB | json
+refused | uuid_bytes | every value | SQLite reads a blob inside a JSON document as JSONB, which writes another value or text that isn't JSON: write hex(value) for its bytes, or json(value) for a column that holds JSONB | json
 refused | boolean | 5 | the column holds 5, which is neither 0 nor 1: read it as a number (`cast(x as integer)`) to keep it | column
+refused | boolean | 5 | the JSON at v holds "5", which bool can't: write it as text (`cast(x as text)`) to keep it | json
 refused | boolean | 0.5 | the column holds 0.5, which is neither 0 nor 1: read it as a number (`cast(x as real)`) to keep it | column
+refused | boolean | 0.5 | the JSON at v holds "0.5", which bool can't: write it as text (`cast(x as text)`) to keep it | json
 refused | boolean | 'yes' | mismatched types; Rust type `reylo::exact::Exact<bool>` (as SQL type `BOOLEAN`) is not compatible with SQL type `TEXT` | column
+refused | boolean | 'yes' | the JSON at v holds "yes", which bool can't: write it as text (`cast(x as text)`) to keep it | json
 refused | boolean | 9007199254740993 | the column holds 9007199254740993, which is neither 0 nor 1: read it as a number (`cast(x as integer)`) to keep it | column
+refused | boolean | 9007199254740993 | the JSON at v holds "9007199254740993", which bool can't: write it as text (`cast(x as text)`) to keep it | json
 refused | boolean | 1e25 | the column holds 10000000000000000000000000, which is neither 0 nor 1: read it as a number (`cast(x as real)`) to keep it | column
+refused | boolean | 1e25 | the JSON at v holds "1.0e+25", which bool can't: write it as text (`cast(x as text)`) to keep it | json
 refused | date | 20000 | the column holds a number here, which may count seconds, milliseconds or days: where every row holds one, read it as `cast(x as integer)`, or `cast(x as real)` where it has a fraction, and else as `cast(x as text)` | column
+refused | date | 20000 | the JSON at v holds "20000", which Date can't: write it as text (`cast(x as text)`) to keep it | json
 refused | date | 'nope' | the column holds "nope", which is no date, as `2026-10-20`: read it as text (`cast(x as text)`) to keep it | column
+refused | date | 'nope' | the JSON at v holds "nope", which Date can't: write it as text (`cast(x as text)`) to keep it | json
 refused | time | '24:00:00' | the column holds "24:00:00", which is no time of day, as `12:00:00`: read it as text (`cast(x as text)`) to keep it | column
+refused | time | '24:00:00' | the JSON at v holds "24:00:00", which Time can't: write it as text (`cast(x as text)`) to keep it | json
 refused | datetime | 1797843600 | the column holds a number here, which may count seconds, milliseconds or days: where every row holds one, read it as `cast(x as integer)`, or `cast(x as real)` where it has a fraction, and else as `cast(x as text)` | column
+refused | datetime | 1797843600 | the JSON at v holds "1797843600", which DateTime can't: write it as text (`cast(x as text)`) to keep it | json

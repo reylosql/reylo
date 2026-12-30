@@ -1,0 +1,1 @@
+with added as (insert into events (id, kind, at) values (:id, 'opened', now()) returning id, kind, note) select jsonb_agg(a) as events, jsonb_build_object('events', array_agg(a)) as nested from added a

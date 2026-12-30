@@ -12,7 +12,7 @@ import { Decimal } from "decimal.js";
 import { BigNumber } from "bignumber.js";
 import { Big } from "big.js";
 import { clickhouseDatabase, clickhouseLive, driver, DRIVERS, MODULE, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT, sqlserverDatabase, sqlserverLive, transform } from "./helpers.ts";
-import { array, field, lite, my, pg, record } from "./descriptors.ts";
+import { array, built, field, lite, my, pg, record } from "./descriptors.ts";
 import { CLASS_TYPES, CODEC_TYPE, decodeCodec, decodePlan, encodeCodec, encodePlan, leafCodec, planLibraries, planOf, type Codec, type Codecs, type DecimalClass } from "../src/codecs.ts";
 import { execute, executeSync, imported, on, type QueryModule } from "./run.ts";
 import { postgresJsSql } from "./stand-ins.ts";
@@ -118,9 +118,11 @@ test("a codec position is declared its codec's type, through every part Reylo de
   // A SET's array is of its members' type.
   assert.equal(renderType(my("set"), "mysql", every), "string[]");
   assert.equal(renderType({ ...my("set"), element: { type: { kind: "enum", type: { kind: "string" }, values: [{ value: "a" }, { value: "b" }] } } } as EngineType, "mysql", every), '("a" | "b")[]');
-  // Inside JSON, text of a format that names a type is that type's, and any other keeps JSON's.
+  // Inside a document a statement builds, each value takes the codec its column does.
+  for (const name of ["timestamptz", "timetz", "bytea", "numeric", "interval", "text"]) assert.equal(renderType(built(pg(name)), "postgres", every), renderType(pg(name), "postgres", every), name);
+  // Inside JSON a CHECK's schema describes, text of a format JSON Schema gives a date or a time is that type's, and any other keeps JSON's.
   const inJson = (format: string) => renderType({ kind: "json", schema: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "string", format } }, "postgres", every);
-  assert.deepEqual(["date-time", "postgres-timestamptz", "postgres-timetz", "bytea"].map(inJson), ["Temporal.Instant", "Temporal.Instant", "string", "string"]);
+  assert.deepEqual(["date-time", "date", "time", "postgres-timestamptz", "bytea"].map(inJson), ["Temporal.Instant", "Temporal.PlainDate", "string", "string", "string"]);
   assert.equal(renderParamType(my("set"), "mysql", false, undefined, every), "string[]");
   assert.equal(renderParamType(array(pg("date")), "postgres", false, undefined, every), "Temporal.PlainDate[]");
   assert.equal(renderParamType(pg("numeric"), "postgres", false, undefined, every), "number");

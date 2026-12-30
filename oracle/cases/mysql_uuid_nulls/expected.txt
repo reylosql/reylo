@@ -11,14 +11,14 @@ grouped.sql: many () -> { id: varchar, n: bigint }
 grouped_by_call.sql: many () -> { id: varchar?, n: bigint }
 joined.sql: many () -> { id: varchar, parent: varchar? }
 joined_tested.sql: many () -> { id: varchar, parent: varchar }
-json.sql: many () -> { o: json { id: string, parent: string?, n: int32 } }
-json_grouped.sql: many () -> { o: json { id: string, n: int64 } }
-json_ids.sql: one () -> { ids: json string[]?, parents: json string?[]? }
-json_items.sql: many () -> { n: int, children: json ({ id: string, parent: string? })[]? }
-json_joined.sql: many () -> { o: json { id: string, parent: string? } }
-json_latest.sql: one () -> { o: json { id: string? } }
-json_over_no_rows.sql: one (n: int) -> { o: json { id: string?, n: int64 } }
-json_rolled_up.sql: many () -> { o: json { id: string?, n: int64? } }
+json.sql: many () -> { o: json { id: varchar, parent: varchar?, n: int } }
+json_grouped.sql: many () -> { o: json { id: varchar, n: bigint } }
+json_ids.sql: one () -> { ids: json varchar[]?, parents: json varchar?[]? }
+json_items.sql: many () -> { n: int, children: json ({ id: varchar, parent: varchar })[]? }
+json_joined.sql: many () -> { o: json { id: varchar, parent: varchar? } }
+json_latest.sql: one () -> { o: json { id: varchar? } }
+json_over_no_rows.sql: one (n: int) -> { o: json { id: varchar?, n: bigint } }
+json_rolled_up.sql: many () -> { o: json { id: varchar?, n: bigint? } }
 latest.sql: one () -> { id: varchar? }
 latest_grouped.sql: many () -> { n: int, id: varchar, parent: varchar? }
 param_flag.sql: many (swap: bigint) -> { uuid: varchar }

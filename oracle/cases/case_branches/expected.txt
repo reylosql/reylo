@@ -1,54 +1,54 @@
-aggregate_beside.sql: many () -> { at: jsonb { at: postgres-timestamptz, n: int64, notes: string?[] } | { n: int64 } }
-bare_names.sql: many () -> { qualified: jsonb { at: postgres-timestamptz }?, bare: timestamptz }
-checked.sql: many () -> { at: timestamptz, built: jsonb { at: postgres-timestamptz, note: string? } | { note: string? } }
-checked_else.sql: many () -> { built: jsonb { due: postgres-date } | { at: postgres-timestamptz? }, at: timestamptz? }
-coalesced.sql: many () -> { at: jsonb { at: postgres-timestamptz }?, pair: jsonb [postgres-timestamptz, string?]? }
-derived.sql: many () -> { at: jsonb { at: postgres-timestamptz, due: postgres-date }?, kind: jsonb { kind: 'x' | 'y' }? }
-exhausted.sql: many () -> { n: int4(1 | 2), event: jsonb { kind: 'comment' } | { kind: 'follow', followed: int32 }, listed: text(¬NUL, 'x') }
-exhausted_default.sql: many () -> { ids: jsonb int32[], nested: jsonb { by_id: { *: 'comment' | 'follow' }, stripped: int32[] } }
-exhausted_nested.sql: many () -> { nested: jsonb { event: { body: string } | { followed: int32 } } }
-exhausted_nested_outer.sql: many () -> { id: int4, nested: jsonb { event: ({ body: string } | { followed: int32 })?, mood: { up: boolean }? }, guarded: jsonb { event: { body: string } | { followed: int32 } }? } key (id)
+aggregate_beside.sql: many () -> { at: jsonb { at: timestamptz, n: int8, notes: text(¬NUL)?[] } | { n: int8 } }
+bare_names.sql: many () -> { qualified: jsonb { at: timestamptz }?, bare: timestamptz }
+checked.sql: many () -> { at: timestamptz, built: jsonb { at: timestamptz, note: text(¬NUL)? } | { note: text(¬NUL)? } }
+checked_else.sql: many () -> { built: jsonb { due: date } | { at: timestamptz? }, at: timestamptz? }
+coalesced.sql: many () -> { at: jsonb { at: timestamptz }?, pair: jsonb (timestamptz, text(¬NUL)?)? }
+derived.sql: many () -> { at: jsonb { at: timestamptz, due: date }?, kind: jsonb { kind: text(¬NUL, 'x' | 'y') }? }
+exhausted.sql: many () -> { n: int4(1 | 2), event: jsonb { kind: text(¬NUL, 'comment') } | { kind: text(¬NUL, 'follow'), followed: int4 }, listed: text(¬NUL, 'x') }
+exhausted_default.sql: many () -> { ids: jsonb int4[], nested: jsonb { by_id: map(string => text(¬NUL, 'comment' | 'follow')), stripped: int4[] } }
+exhausted_nested.sql: many () -> { nested: jsonb { event: { body: text(¬NUL) } | { followed: int4 } } }
+exhausted_nested_outer.sql: many () -> { id: int4, nested: jsonb { event: { body: text(¬NUL) } | { followed: int4 }?, mood: { up: bool }? }, guarded: jsonb { event: { body: text(¬NUL) } | { followed: int4 } }? } key (id)
 exhausted_outer.sql: many () -> { n: int4(1 | 2)? }
-grouped_by_key.sql: many () -> { id: int4, at: timestamptz, built: jsonb { at: postgres-timestamptz, n: int64 }? } key (id)
-guard.sql: many () -> { note: text(¬NUL), doc: jsonb { note: string }, ok: bool(true) }
+grouped_by_key.sql: many () -> { id: int4, at: timestamptz, built: jsonb { at: timestamptz, n: int8 }? } key (id)
+guard.sql: many () -> { note: text(¬NUL), doc: jsonb { note: text(¬NUL) }, ok: bool(true) }
 guard_else.sql: many () -> { note: text(¬NUL)? }
 guard_later.sql: many () -> { note: text(¬NUL)? }
-guard_rows.sql: many (r: ({ id: int4, note?: text(¬NUL)? })[]) -> { id: int4, note: text(¬NUL)?, doc: jsonb { id: int32, note: string? } }
+guard_rows.sql: many (r: ({ id: int4, note?: text(¬NUL)? })[]) -> { id: int4, note: text(¬NUL)?, doc: jsonb { id: int4, note: text(¬NUL)? } }
 guard_simple.sql: many () -> { note: text(¬NUL)? }
-in_an_aggregate.sql: many () -> { total: int4, invoices: jsonb ({ id: int32, due_on: postgres-date }?)[], paid: int8 } key (total)
-kinds_left.sql: many () -> { event: jsonb { kind: 'comment' } | { kind: 'follow', followed: int32? }, mood: jsonb { mood: 'glad' } | { mood: 'sad'? } }
-kinds_whole.sql: many () -> { some: jsonb { status: 'open' | 'paid' | 'void' }?, plain: text(¬NUL, 'open' | 'paid')? }
-lateral.sql: many () -> { at: jsonb { at: postgres-timestamptz, n: 1 }? }
+in_an_aggregate.sql: many () -> { total: int4, invoices: jsonb ({ id: int4, due_on: date }?)[], paid: int8 } key (total)
+kinds_left.sql: many () -> { event: jsonb { kind: text(¬NUL, 'comment') } | { kind: text(¬NUL, 'follow'), followed: int4? }, mood: jsonb { mood: text(¬NUL, 'glad') } | { mood: text(¬NUL, 'sad')? } }
+kinds_whole.sql: many () -> { some: jsonb { status: text(¬NUL, 'open' | 'paid') }?, plain: text(¬NUL, 'open' | 'paid')? }
+lateral.sql: many () -> { at: jsonb { at: timestamptz, n: int4(1) }? }
 many_whens.sql: many () -> { note: text(¬NUL) }
-nested.sql: many () -> { at: jsonb { at: postgres-timestamptz, note: string } | { at: postgres-timestamptz } | { note: string? } }
-not_and_or.sql: many () -> { negated: jsonb { at: postgres-timestamptz }?, both: text(¬NUL), either: jsonb { at: postgres-timestamptz?, note: string? }?, one: text(¬NUL)? }
+nested.sql: many () -> { at: jsonb { at: timestamptz, note: text(¬NUL) } | { at: timestamptz } | { note: text(¬NUL)? } }
+not_and_or.sql: many () -> { negated: jsonb { at: timestamptz }?, both: text(¬NUL), either: jsonb { at: timestamptz?, note: text(¬NUL)? }?, one: text(¬NUL)? }
 not_equal.sql: many () -> { at: timestamptz?, at_two: timestamptz? }
 not_exhausted.sql: many () -> { one: int4(1)?, may_be_null: int4(1 | 2)?, body: text(¬NUL)?, both: int4(1 | 2)? }
-not_exhausted_nested.sql: many () -> { nested: jsonb { uncovered: ({ a: int32 } | { b: int32 })?, written: ({ a: int32 } | { b: int32 })? } }
-null_test.sql: many () -> { at: jsonb { when: 'later' | 'before', at: postgres-timestamptz } | { when: 'never', at: postgres-timestamptz? } }
-outer_join.sql: many () -> { id: int4, invoice: jsonb { id: int32, due_on: postgres-date, paid_at: postgres-timestamptz? }? } key (id)
-outer_join_checked.sql: many () -> { at: timestamptz, built: json { at: postgres-timestamptz, note: string? }? }
-outer_join_other_side.sql: many () -> { pair: jsonb { invoice: int32?, order: int32, total: int32 } | { invoice: int32?, order: int32? } }
+not_exhausted_nested.sql: many () -> { nested: jsonb { uncovered: { a: int4 } | { b: int4 }?, written: { a: int4 } | { b: int4 }? } }
+null_test.sql: many () -> { at: jsonb { when: text(¬NUL, 'later' | 'before'), at: timestamptz } | { when: text(¬NUL, 'never'), at: timestamptz? } }
+outer_join.sql: many () -> { id: int4, invoice: jsonb { id: int4, due_on: date, paid_at: timestamptz? }? } key (id)
+outer_join_checked.sql: many () -> { at: timestamptz, built: json { at: timestamptz, note: text(¬NUL)? }? }
+outer_join_other_side.sql: many () -> { pair: jsonb { invoice: int4?, order: int4, total: int4 } | { invoice: int4?, order: int4? } }
 outer_join_plain.sql: many () -> { due: date?, due_or_today: date, status: text(¬NUL, 'open' | 'paid' | 'void' | 'none') }
-outer_test.sql: many () -> { id: int4, orders: jsonb ({ id: int32, total: int32 } | { id: int32 })[]? } key (id)
-paid.sql: many () -> { payment: jsonb { status: 'paid', paid_at: postgres-timestamptz } | { status: 'unpaid', due_on: postgres-date } }
-parameter_fallback.sql: many (fallback: text(¬NUL)) -> { id: int4, shown: text(¬NUL)?, nested: jsonb { note: string? }? } key (id)
-parameter_fallback_where.sql: many (fallback: text(¬NUL)) -> { id: int4, shown: text(¬NUL)?, nested: jsonb { note: string? } } key (id)
-parameter_test.sql: many (status: text(¬NUL, 'open' | 'paid' | 'void'), since: timestamptz) -> { at: jsonb { status: 'open' | 'paid' | 'void', at: postgres-timestamptz? }?, late: timestamptz }
+outer_test.sql: many () -> { id: int4, orders: jsonb ({ id: int4, total: int4 } | { id: int4 })[]? } key (id)
+paid.sql: many () -> { payment: jsonb { status: text(¬NUL, 'paid'), paid_at: timestamptz } | { status: text(¬NUL, 'unpaid'), due_on: date } }
+parameter_fallback.sql: many (fallback: text(¬NUL)) -> { id: int4, shown: text(¬NUL)?, nested: jsonb { note: text(¬NUL)? }? } key (id)
+parameter_fallback_where.sql: many (fallback: text(¬NUL)) -> { id: int4, shown: text(¬NUL)?, nested: jsonb { note: text(¬NUL)? } } key (id)
+parameter_test.sql: many (status: text(¬NUL, 'open' | 'paid' | 'void'), since: timestamptz) -> { at: jsonb { status: text(¬NUL, 'open' | 'paid' | 'void'), at: timestamptz? }?, late: timestamptz }
 plain.sql: many () -> { at: timestamptz, later: timestamptz }
-returning.sql: many () -> { at: jsonb { at: postgres-timestamptz }?, plain: timestamptz }
-returning_old.sql: many () -> { at: jsonb { was: postgres-timestamptz?, is: postgres-timestamptz? }?, is_null: jsonb { was: postgres-timestamptz?, is: postgres-timestamptz? }? }
-rollup.sql: many () -> { at: jsonb { at: postgres-timestamptz? } | { status: ('open' | 'paid' | 'void')? }?, plain: timestamptz? }
+returning.sql: many () -> { at: jsonb { at: timestamptz }?, plain: timestamptz }
+returning_old.sql: many () -> { at: jsonb { was: timestamptz?, is: timestamptz? }?, is_null: jsonb { was: timestamptz?, is: timestamptz? }? }
+rollup.sql: many () -> { at: jsonb { at: timestamptz? } | { status: text(¬NUL, 'open' | 'void')? }?, plain: timestamptz? }
 rollup_aggregate.sql: many () -> { kind: text(¬NUL, 'comment' | 'follow')?, least: text(¬NUL, 'c' | 'comment' | 'follow')?, most: text(¬NUL, 'f' | 'comment' | 'follow')? }
 row_compared.sql: many () -> { place: int4?, none: int4?, by_field: int4 }
-same_tests.sql: many () -> { at: jsonb { at: postgres-timestamptz } | { never: string? }? }
-simple.sql: many () -> { event: jsonb { kind: 'comment', body: string, followed: int32? } | { kind: 'follow', body: string?, followed: int32 } }
+same_tests.sql: many () -> { at: jsonb { at: timestamptz } | { never: text(¬NUL)? }? }
+simple.sql: many () -> { event: jsonb { kind: text(¬NUL, 'comment'), body: text(¬NUL), followed: int4? } | { kind: text(¬NUL, 'follow'), body: text(¬NUL)?, followed: int4 } }
 simple_plain.sql: many () -> { event: text(¬NUL), word: text(¬NUL, 'comment' | 'other') }
-subquery_branch.sql: many () -> { invoice: jsonb { id: int32?, n: int64 }?, built: jsonb { id: int32, orders: int32[]? }? }
-subquery_test.sql: many () -> { at: jsonb { at: postgres-timestamptz }?, again: int4? }
-tests_an_aggregate.sql: many () -> { at: jsonb { status: 'open' | 'paid' | 'void', n: int64 } | { last: postgres-timestamptz? } | { status: 'open' | 'paid' | 'void', last: postgres-timestamptz? } }
-volatile_test.sql: many () -> { at: jsonb { at: postgres-timestamptz }?, maybe: timestamptz? }
-whole_row.sql: many () -> { invoice: jsonb { id: int32, status: 'open' | 'paid' | 'void', due_on: postgres-date, paid_at: postgres-timestamptz?, note: string? }?, within: jsonb { it: { id: int32, status: 'open' | 'paid' | 'void', due_on: postgres-date, paid_at: postgres-timestamptz?, note: string? } }? }
-window_of_a_list.sql: many () -> { least: text(¬NUL, 'open' | 'paid' | 'void' | 'none'), built: jsonb { least: 'open' | 'paid' | 'void', own: 'paid' }? }
-window_reads_others.sql: many () -> { at: jsonb { before: postgres-timestamptz?, all: postgres-timestamptz?[], own: postgres-timestamptz }?, first: timestamptz?, before: timestamptz? }
-with_query.sql: many () -> { at: jsonb { status: 'paid', at: postgres-timestamptz? }? }
+subquery_branch.sql: many () -> { invoice: jsonb { id: int4?, n: int8 }?, built: jsonb { id: int4, orders: int4[]? }? }
+subquery_test.sql: many () -> { at: jsonb { at: timestamptz }?, again: int4? }
+tests_an_aggregate.sql: many () -> { at: jsonb { status: text(¬NUL, 'open' | 'paid' | 'void'), n: int8 } | { last: timestamptz? } | { status: text(¬NUL, 'open' | 'paid' | 'void'), last: timestamptz? } }
+volatile_test.sql: many () -> { at: jsonb { at: timestamptz }?, maybe: timestamptz? }
+whole_row.sql: many () -> { invoice: jsonb { id: int4, status: text(¬NUL, 'open' | 'paid' | 'void'), due_on: date, paid_at: timestamptz?, note: text(¬NUL)? }?, within: jsonb { it: { id: int4, status: text(¬NUL, 'open' | 'paid' | 'void'), due_on: date, paid_at: timestamptz?, note: text(¬NUL)? } }? }
+window_of_a_list.sql: many () -> { least: text(¬NUL, 'open' | 'paid' | 'void' | 'none'), built: jsonb { least: text(¬NUL, 'open' | 'paid' | 'void'), own: text(¬NUL, 'paid') }? }
+window_reads_others.sql: many () -> { at: jsonb { before: timestamptz?, all: timestamptz?[], own: timestamptz }?, first: timestamptz?, before: timestamptz? }
+with_query.sql: many () -> { at: jsonb { status: text(¬NUL, 'paid'), at: timestamptz? }? }

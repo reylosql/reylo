@@ -535,7 +535,10 @@ fn cast_around(written: &str, dialect: Dialect, spot: Spot, server: &Server) -> 
     }
     // MySQL's CAST takes neither `int` nor `text`.
     match base {
-        b if integer_type(b) && b.ends_with("unsigned") => cast("UNSIGNED"),
+        // MySQL takes the parameter of a cast to UNSIGNED for a signed integer, and stops the text of one past
+        // 2^63 - 1 there. A DECIMAL's holds each digit, where a CHAR's writes a DOUBLE's 9007199254740991 as
+        // `9.007199254740991e15`, which reads as 9.
+        b if integer_type(b) && b.ends_with("unsigned") => Ok(Some(("CAST(CAST(".to_string(), " AS DECIMAL(20,0)) AS UNSIGNED)".to_string()))),
         b if integer_type(b) => cast("SIGNED"),
         "real" | "float4" | "float8" | "double" | "double precision" | "date" if !modifiers.is_empty() => Err(format!("{db}'s CAST to `{base}` takes no digits: write `::{base}`, not `::{written}`.")),
         "numeric" | "decimal" | "dec" | "fixed" => cast(&format!("DECIMAL{modifiers}")),
@@ -3014,7 +3017,7 @@ mod tests {
         assert_eq!(my("select 1 from t limit 5 -- size\n offset :o::int"), "select 1 from t limit 5 -- size\n offset :o");
         assert_eq!(my("select lag(x, /* back */ :n::int) over (order by x), ntile( /* n */ :k::int) over (order by x) from t"), "select lag(x, /* back */ :n) over (order by x), ntile( /* n */ :k) over (order by x) from t");
         assert_eq!(my("select sum(x) over (order by x rows :n::int /* x */ preceding) from t"), "select sum(x) over (order by x rows :n /* x */ preceding) from t");
-        assert_eq!(my("select :a::text, :b::varchar(20), :c::datetime, :d::double precision, :e::json, :f::int unsigned, ?::date, :u::uuid"), "select :a, :b, CAST(:c AS DATETIME(6)), CAST(:d AS DOUBLE), CAST(:e AS JSON), CAST(:f AS UNSIGNED), CAST(? AS DATE), :u");
+        assert_eq!(my("select :a::text, :b::varchar(20), :c::datetime, :d::double precision, :e::json, :f::int unsigned, ?::date, :u::uuid"), "select :a, :b, CAST(:c AS DATETIME(6)), CAST(:d AS DOUBLE), CAST(:e AS JSON), CAST(CAST(:f AS DECIMAL(20,0)) AS UNSIGNED), CAST(? AS DATE), :u");
         // A text cast is the bare placeholder, which takes the collation of the column it meets,
         // where a CAST to CHAR would take the connection's and fail the comparison; the
         // parameter keeps its cast, which the run time checks.

@@ -1,4 +1,4 @@
-aggregate_family.sql: many () -> { first_title: string(UTF-8, ill-formed), titles: string(UTF-8, ill-formed)?, joined: string(UTF-8, ill-formed)?, notes: string(UTF-8, ill-formed)?, note_list: json string?[], by_title: json { *: string? } }
+aggregate_family.sql: many () -> { first_title: string(UTF-8, ill-formed), titles: string(UTF-8, ill-formed)?, joined: string(UTF-8, ill-formed)?, notes: string(UTF-8, ill-formed)?, note_list: json TEXT(UTF-8, ill-formed)?[], by_title: json map(string => TEXT(UTF-8, ill-formed)?) }
 around_current.sql: many () -> { rows_around: int64, groups_back: int64, rest: int64, running: int64 }
 chained_windows.sql: many () -> { top: int64 }
 copied_window.sql: many () -> { around: int64, before_row: int64? }

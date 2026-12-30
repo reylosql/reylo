@@ -1,52 +1,70 @@
-1665 exact, 177 refused, 0 wrong, 34 of JSON with no schema, 96 writes of a value whose read is refused
+1870 exact, 210 refused, 0 wrong, 39 of JSON with no schema, 100 writes of a value whose read is refused
 
-refused | int4multirange | every value | v: sqlx cannot prepare a statement with a Postgres multirange column or parameter (sqlx rejects pg_type.typtype = 'm'): cast it to text (as `v::text`) or unnest it into a range array (as `array(select unnest(v))`) | array, array_param, column, param, record, record_member
-refused | numeric_10_2 | every value | doc_v holds a decimal inside JSON, which no Rust number reads exactly: cast it to text inside the JSON, as `x::text` | json
-refused | numeric_domain | every value | doc_v holds a decimal inside JSON, which no Rust number reads exactly: cast it to text inside the JSON, as `x::text` | json
-refused | numeric | every value | doc_v holds a decimal inside JSON, which no Rust number reads exactly: cast it to text inside the JSON, as `x::text` | json
+refused | int4multirange | every value | v: sqlx cannot prepare a statement with a Postgres multirange column or parameter (sqlx rejects pg_type.typtype = 'm'): cast it to text (as `v::text`) or unnest it into a range array (as `array(select unnest(v))`) | array, array_param, column, param
+refused | int4multirange | every value | pair_int4multirange_v: sqlx cannot prepare a statement with a Postgres multirange column or parameter (sqlx rejects pg_type.typtype = 'm'): cast it to text (as `v::text`) or unnest it into a range array (as `array(select unnest(v))`) | record, record_member
 refused | numeric | NaN | NaN is no Rust decimal: read the column as text (`x::text`) to keep it | column, array, record
+refused | numeric | NaN | the JSON at v holds "NaN", which BigDecimal can't: write it as text (`x::text`) to keep it | json, jsonb
 refused | numeric | Infinity | Infinity is no Rust decimal: read the column as text (`x::text`) to keep it | column, array, record
+refused | numeric | Infinity | the JSON at v holds "Infinity", which BigDecimal can't: write it as text (`x::text`) to keep it | json, jsonb
 refused | numeric | -Infinity | -Infinity is no Rust decimal: read the column as text (`x::text`) to keep it | column, array, record
+refused | numeric | -Infinity | the JSON at v holds "-Infinity", which BigDecimal can't: write it as text (`x::text`) to keep it | json, jsonb
 refused | date | 5874897-12-31 | the value is out of chrono's range: read the column as text (`x::text`) to keep it | column, array, record
+refused | date | 5874897-12-31 | the JSON at v holds "5874897-12-31", which NaiveDate can't: write it as text (`x::text`) to keep it | json, jsonb
 refused | date | infinity | infinity is no Rust date or time: read the column as text (`x::text`) to keep it | column, array, record
+refused | date | infinity | the JSON at v holds "infinity", which NaiveDate can't: write it as text (`x::text`) to keep it | json, jsonb
 refused | date | -infinity | -infinity is no Rust date or time: read the column as text (`x::text`) to keep it | column, array, record
+refused | date | -infinity | the JSON at v holds "-infinity", which NaiveDate can't: write it as text (`x::text`) to keep it | json, jsonb
 refused | time | 24:00:00 | 24:00:00 is no Rust time of day: read the column as text (`x::text`) to keep it | column, array, record
+refused | time | 24:00:00 | the JSON at v holds "24:00:00", which NaiveTime can't: write it as text (`x::text`) to keep it | json, jsonb
 refused | timetz | 24:00:00+00 | 24:00:00 is no Rust time of day: read the column as text (`x::text`) to keep it | column, array, record
+refused | timetz | 24:00:00+00 | the JSON at v holds "24:00:00+00", which PgTimeTz<NaiveTime, FixedOffset> can't: write it as text (`x::text`) to keep it | json, jsonb
 refused | timestamp | 294276-12-31 23:59:59.999999 | the value is out of chrono's range: read the column as text (`x::text`) to keep it | column, array, record
+refused | timestamp | 294276-12-31 23:59:59.999999 | the JSON at v holds "294276-12-31T23:59:59.999999", which NaiveDateTime can't: write it as text (`x::text`) to keep it | json, jsonb
 refused | timestamp | infinity | infinity is no Rust date or time: read the column as text (`x::text`) to keep it | column, array, record
+refused | timestamp | infinity | the JSON at v holds "infinity", which NaiveDateTime can't: write it as text (`x::text`) to keep it | json, jsonb
 refused | timestamp | -infinity | -infinity is no Rust date or time: read the column as text (`x::text`) to keep it | column, array, record
+refused | timestamp | -infinity | the JSON at v holds "-infinity", which NaiveDateTime can't: write it as text (`x::text`) to keep it | json, jsonb
 refused | timestamptz | 294276-12-31 23:59:59.999999+00 | the value is out of chrono's range: read the column as text (`x::text`) to keep it | column, array, record
+refused | timestamptz | 294276-12-31 23:59:59.999999+00 | the JSON at v holds "294276-12-31T18:59:59.999999-05:00", which DateTime<Utc> can't: write it as text (`x::text`) to keep it | json, jsonb
 refused | timestamptz | infinity | infinity is no Rust date or time: read the column as text (`x::text`) to keep it | column, array, record
+refused | timestamptz | infinity | the JSON at v holds "infinity", which DateTime<Utc> can't: write it as text (`x::text`) to keep it | json, jsonb
 refused | timestamptz | -infinity | -infinity is no Rust date or time: read the column as text (`x::text`) to keep it | column, array, record
+refused | timestamptz | -infinity | the JSON at v holds "-infinity", which DateTime<Utc> can't: write it as text (`x::text`) to keep it | json, jsonb
 refused | one_char | \200 | invalid utf-8 sequence of 1 bytes from index 0 | column, array, record
 refused | json | null | the member v holds JSON's null, which the database reads as NULL inside rows: pass None where it may be NULL, or bind the value as a parameter of its own | member, record_member, record
 schemaless | json | {"a": 1.0} | {"a": 1.0} was stored as {"a":1.0} | member, record_member, record
-schemaless | json | {"b":1,"a":2,"a":3} | {"b":1,"a":2,"a":3} was stored as {"a": 3, "b": 1} | column, param
+schemaless | json | {"b":1,"a":2,"a":3} | {"b":1,"a":2,"a":3} was stored as {"a": 3, "b": 1} | column, param, json, jsonb
 schemaless | json | {"b":1,"a":2,"a":3} | {"b":1,"a":2,"a":3} was stored as {"a":3,"b":1} | member, record_member, record
 schemaless | json | {"b":1,"a":2,"a":3} | {"{\"b\":1,\"a\":2,\"a\":3}"} was stored as {"{\"a\": 3, \"b\": 1}"} | array_param, array
-schemaless | json | 12345678901234567890.123 | 12345678901234567890.123 was stored as 12345678901234567000 | column, param
+schemaless | json | 12345678901234567890.123 | 12345678901234567890.123 was stored as 12345678901234567000 | column, param, json, jsonb
 schemaless | json | 12345678901234567890.123 | 12345678901234567890.123 was stored as 1.2345678901234567e+19 | member, record_member, record
 schemaless | json | 12345678901234567890.123 | {12345678901234567890.123} was stored as {12345678901234567000} | array_param, array
-schemaless | json | 12345678901234567890.123 | {"v": 12345678901234567890.123} came back as {"v":1.2345678901234567e+19} | json
 refused | json | 1e400 | number out of range at line 1 column 5 | column, array, record
-refused | json | 1e400 | number out of range at line 1 column 407 | json
-refused | json | "\u0000" | error returned from database: unsupported Unicode escape sequence | column, param, member, record_member, array_param, array, record, json
+refused | json | 1e400 | the JSON at v: number out of range | json, jsonb
+refused | json | "\u0000" | error returned from database: unsupported Unicode escape sequence | column, param, member, record_member, array_param, array, record, json, jsonb
 refused | jsonb | null | the member v holds JSON's null, which the database reads as NULL inside rows: pass None where it may be NULL, or bind the value as a parameter of its own | member, record_member, record
-schemaless | jsonb | 12345678901234567890.123 | 12345678901234567890.123 was stored as 12345678901234567000 | column, param, member, record_member, record
+schemaless | jsonb | 12345678901234567890.123 | 12345678901234567890.123 was stored as 12345678901234567000 | column, param, member, record_member, record, json, jsonb
 schemaless | jsonb | 12345678901234567890.123 | {12345678901234567890.123} was stored as {12345678901234567000} | array_param, array
-schemaless | jsonb | 12345678901234567890.123 | {"v": 12345678901234567890.123} came back as {"v":1.2345678901234567e+19} | json
 refused | jsonb | 1e400 | number out of range at line 1 column 401 | column, array, record
-refused | jsonb | 1e400 | number out of range at line 1 column 407 | json
-schemaless | jsonb | 18446744073709551616 | 18446744073709551616 was stored as 18446744073709552000 | column, param, member, record_member, record
+refused | jsonb | 1e400 | the JSON at v: number out of range | json, jsonb
+schemaless | jsonb | 18446744073709551616 | 18446744073709551616 was stored as 18446744073709552000 | column, param, member, record_member, record, json, jsonb
 schemaless | jsonb | 18446744073709551616 | {18446744073709551616} was stored as {18446744073709552000} | array_param, array
-schemaless | jsonb | 18446744073709551616 | {"v": 18446744073709551616} came back as {"v":1.8446744073709552e+19} | json
 refused | int4range | empty | an empty range has no representation in sqlx's PgRange: read the column as text (`x::text`) to keep it | column, array, record
+refused | int4range | empty | the JSON at v holds "empty", which PgRange<i32> can't: write it as text (`x::text`) to keep it | json, jsonb
 refused | numrange | empty | an empty range has no representation in sqlx's PgRange: read the column as text (`x::text`) to keep it | column, array, record
+refused | numrange | empty | the JSON at v holds "empty", which PgRange<BigDecimal> can't: write it as text (`x::text`) to keep it | json, jsonb
 refused | daterange | [2026-01-01,infinity) | infinity is no Rust date or time: read the column as text (`x::text`) to keep it | column, array, record
+refused | daterange | [2026-01-01,infinity) | the JSON at v holds "[2026-01-01,infinity)", which PgRange<NaiveDate> can't: write it as text (`x::text`) to keep it | json, jsonb
 refused | daterange | empty | an empty range has no representation in sqlx's PgRange: read the column as text (`x::text`) to keep it | column, array, record
+refused | daterange | empty | the JSON at v holds "empty", which PgRange<NaiveDate> can't: write it as text (`x::text`) to keep it | json, jsonb
 refused | tsrange | [-infinity,infinity] | -infinity is no Rust date or time: read the column as text (`x::text`) to keep it | column, array, record
+refused | tsrange | [-infinity,infinity] | the JSON at v holds "[-infinity,infinity]", which PgRange<NaiveDateTime> can't: write it as text (`x::text`) to keep it | json, jsonb
 refused | tstzrange | empty | an empty range has no representation in sqlx's PgRange: read the column as text (`x::text`) to keep it | column, array, record
+refused | tstzrange | empty | the JSON at v holds "empty", which PgRange<DateTime<Utc>> can't: write it as text (`x::text`) to keep it | json, jsonb
 refused | timestamptz_domain | infinity | infinity is no Rust date or time: read the column as text (`x::text`) to keep it | column, array, record
+refused | timestamptz_domain | infinity | the JSON at v holds "infinity", which DateTime<Utc> can't: write it as text (`x::text`) to keep it | json, jsonb
+refused | int4range_domain | empty | an empty range has no representation in sqlx's PgRange: read the column as text (`x::text`) to keep it | column, array, record
+refused | int4range_domain | empty | the JSON at v holds "empty", which PgRange<i32> can't: write it as text (`x::text`) to keep it | json, jsonb
 refused | varchar_4 | ABCD  | the member v holds 4 characters, and this one has 5 | member, record_member, member_array
 refused | varchar_4 | ABCDE | the member v holds 4 characters, and this one has 5 | member, record_member, member_array
 refused | char_4 | ABCD  | the member v holds 4 characters, and this one has 5 | member, record_member, member_array

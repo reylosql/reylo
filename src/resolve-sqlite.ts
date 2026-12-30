@@ -40,7 +40,7 @@ export function resolveSqlite(q: Module): Statement<"sqlite"> {
   return {
     // A query defined by hand without its parameters' types binds each value as it is given.
     ...resolved(q, { writerOf, json: writeDocument, untyped: (v, n, b) => (typeof v === "boolean" ? v : writeValue(v, n, b)) }),
-    read: columns?.map(([, kind], i) => wrapped(q, i, READERS[kind] ?? classReader(kind), readExactJson)),
+    read: columns?.map(([, kind], i) => wrapped(q, i, READERS[kind] ?? classReader(kind), readExactJson, (kind) => (kind === "bool" ? readTruth : undefined))),
     untyped: columns ? undefined : classReader("unknown"),
     ...(!columns?.length || columns.some(([, kind]) => kind === "unknown" || kind === "int|float" || kind.split("|").includes("int8")) ? { bigints: 1 as const } : {}),
   };

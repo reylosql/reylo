@@ -196,7 +196,7 @@ How some columns are typed and read:
 
 - **String checks.** A column limited by `check (status in ('open', 'paid'))` is still a `string`. SQL Server ignores trailing spaces when it compares strings, so `'open '` passes that check.
 
-- **Integer checks.** With `check (rating in (1, 2, 3))`, a column is a union of those numbers in a query with a `where`. A parameter written to it is still a `number`.
+- **Integer checks.** With `check (rating in (1, 2, 3))`, a column is a union of those numbers in a query with a `where`. A parameter written to it is still a `number`. So is a value inside JSON.
 
 - **IDs.** A `uniqueidentifier` comes back in capitals, as SQL Server writes it.
 - **UTF-8 collations.** A `char`, `varchar`, or `text` column in a `_UTF8` collation can hold ill-formed bytes. SQL Server refuses `0xFF`, but stores `0xEDA080`, `0x618062`, and `0xF4908080`. They come back from `.run()` as `U+FFFD`. To read the raw bytes, use `cast(v as varbinary(100))`.
@@ -541,10 +541,11 @@ How Reylo infers nested JSON shapes:
 - **Over no rows the subquery is NULL.** Wrap it in `isnull(…, '[]')` for an empty array.
 - **A name with dots** nests its last part in objects named by the others, as in `o.total as [amount.value]`.
 - **One object** instead of an array comes from `without_array_wrapper`, if the subquery returns at most one row, as with `top 1`. A `root('name')` wraps the whole in an object with that key.
-- **Inside a document**, a nested `for json` subquery is written as the JSON it builds. So are `json_query(…)` and `isnull(…, '[]')` of one, and SQL Server 2022's `json_object` and `json_array`. Any other text is a string. So is a `without_array_wrapper` subquery there, or `isnull` of one, unless `json_query(…)` wraps it.
-- **Values in a document.** Decimals, 64-bit integers, binary data, dates, and times have the type a column does, with your [codecs](https://reylo.dev/docs/configuration#jscodecs) applied. A `bit` is `true` or `false`.
-- **Text and numbers you write** keep their column's type, as they do outside JSON. So `'kind': 'card'` is `{ kind: string }`.
-- **A `case` or `iif`** is text, even if every branch builds JSON. At the top it's a `string`, and inside a document it's written as one.
+- **Inside a document**, a nested `for json` subquery is written as the JSON it builds. So are `json_query(…)`, `json_modify(…)`, and `isnull(…, '[]')` of one, and SQL Server 2022's `json_object` and `json_array`. Any other text is a string. So is a `without_array_wrapper` subquery there, or `isnull` of one, unless `json_query(…)` wraps it.
+- **A document from elsewhere.** An `nvarchar(max)` or `nvarchar(4000)` column of a view, a derived table, or a `with` query may hold a document, and so may a computed column. Inside another document it's typed as any JSON. For a string, cast it to a shorter type, as in `cast(name as nvarchar(200))`.
+- **Values in a document** have the type their column does, with your [codecs](https://reylo.dev/docs/configuration#jscodecs) applied.
+- **Text and numbers you write** are typed as themselves, so `'card' as kind` is `{ kind: "card" }`.
+- **A `case` or `iif`** is text, even if every branch builds JSON. At the top it's a `string`, and inside a document it's written as one. With `json_query(…)` in a branch, it's typed as any JSON there.
 - **JSON array aggregates** on SQL Server 2025 and Azure SQL return parsed arrays with typed items, including built objects. A `json_arrayagg(v order by id)` call skips SQL nulls unless `null on null`, and returns `[]` if all are skipped. Over no rows, it returns `null`. A plain `select json_arrayagg(v) as xs from t` without `group by`, `having`, or `top` returns one row. Decimals keep exact digits as strings, and a `bigint` stays exact.
 - **Floats inside JSON** keep 16 significant digits for `float` and 8 for `real`. So `0.30000000000000004` comes back as `0.3`, and the largest `float` as `Infinity`. To write all 17 digits as text, use `convert(varchar(30), d, 3)`.
 - **Spatial and hierarchy columns** are refused inside `json_object()` and `json_array()`, naming the column that holds the document. SQL Server 2025 rejects `hierarchyid`, `geometry`, and `geography` at run time. SQL Server 2022 writes empty XML strings. Convert them with `h.ToString()` or `g.STAsText()`.
