@@ -2483,7 +2483,7 @@ mod tests {
     /// A Postgres jsonb column a CHECK holds to `schema` (in the canonical vocabulary the engine
     /// writes), as its Rust type and the items it declares, each as Rust source.
     fn checked(schema: serde_json::Value) -> (String, Vec<String>) {
-        let t = Type { kind: Kind::Json(JsonType { content: None, schema: Some(schema) }), label: Some("jsonb".into()), comment: None, title: None, ext: None };
+        let t = Type { kind: Kind::Json(JsonType { schema: Some(schema) }), label: Some("jsonb".into()), comment: None, title: None, ext: None };
         let mut types = Types::new(Dialect::Postgres, Options::default(), BTreeMap::new(), Span::call_site(), false);
         let shape = types.column(&t, false, "prefs").unwrap();
         let finished = types.finish(&BTreeSet::new()).unwrap();
@@ -2637,7 +2637,7 @@ mod tests {
         let numeric = Type::decimal(reylo_engine_core::types::DecimalType { precision: Some(20), min_scale: Some(2), max_scale: Some(2), nan: true, ..Default::default() });
         assert!(column(Dialect::Postgres, in_json(Dialect::Postgres, row(numeric))).unwrap_err().contains("holds a decimal inside JSON"));
         // And one narrowed to its values; an integer's values past i64 are a u64.
-        let narrowed = |schema: serde_json::Value| Type { kind: Kind::Json(JsonType { content: None, schema: Some(schema) }), label: None, comment: None, title: None, ext: None };
+        let narrowed = |schema: serde_json::Value| Type { kind: Kind::Json(JsonType { schema: Some(schema) }), label: None, comment: None, title: None, ext: None };
         assert!(column(Dialect::Postgres, narrowed(json!({ "type": "number", "format": "decimal", "enum": [1.5, 2] }))).unwrap_err().contains("holds a decimal inside JSON"));
         assert_eq!(column(Dialect::Mysql, narrowed(json!({ "type": "integer", "format": "uint64", "enum": [18446744073709551615u64, 0] }))).unwrap().0, "::reylo::sqlx::types::Json<u64>");
         // A constant in built JSON is read as its type, whatever the number alone would fit.
@@ -2875,7 +2875,7 @@ mod tests {
             "id": { "type": "integer", "format": "int32" },
             "comments": { "type": "array", "items": { "type": "object", "properties": { "body": { "type": "string" } }, "required": ["body"], "additionalProperties": false } },
         }, "required": ["id", "comments"], "additionalProperties": false });
-        let document = |schema: serde_json::Value| Type { kind: Kind::Json(JsonType { content: None, schema: Some(schema) }), label: Some("jsonb".into()), comment: None, title: None, ext: None };
+        let document = |schema: serde_json::Value| Type { kind: Kind::Json(JsonType { schema: Some(schema) }), label: Some("jsonb".into()), comment: None, title: None, ext: None };
         let documents = |schema: serde_json::Value| document(json!({ "type": "array", "items": schema }));
         // Each column's type, then the items they need.
         let named = |columns: &[(&str, Type)]| -> (Vec<String>, Vec<String>) {
@@ -3060,7 +3060,7 @@ mod tests {
         let text = json!({ "type": "string" });
         let tuple = |item: &serde_json::Value| json!({ "type": "array", "prefixItems": [text, item], "items": false, "minItems": 2 });
         let object = |key: &str, value: &serde_json::Value, rest: serde_json::Value| json!({ "type": "object", "properties": { key: value }, "required": [key], "additionalProperties": rest });
-        let refused = |schema: serde_json::Value| column(Dialect::Postgres, Type { kind: Kind::Json(JsonType { content: None, schema: Some(schema) }), label: None, comment: None, title: None, ext: None }).unwrap_err();
+        let refused = |schema: serde_json::Value| column(Dialect::Postgres, Type { kind: Kind::Json(JsonType { schema: Some(schema) }), label: None, comment: None, title: None, ext: None }).unwrap_err();
         // The innermost value with a name of its own is the one refused.
         for (schema, label) in [
             (tuple(&decimal), "c"),
@@ -3131,7 +3131,7 @@ mod tests {
             Field::new("emb", Type::array(Slot::non_null(Type::single())).named("extensions.vector"), false),
             Field::new("half", Type::array(Slot::non_null(Type::float(5, 10))).named("public.halfvec"), false),
             Field::new("mood", Type::string_of(vec!["ok".into(), "sad".into()]).named("public.mood"), false),
-            Field::new("meta", Type { kind: Kind::Json(JsonType { content: None, schema: Some(meta_schema) }), label: Some("jsonb".into()), comment: None, title: None, ext: None }, true),
+            Field::new("meta", Type { kind: Kind::Json(JsonType { schema: Some(meta_schema) }), label: Some("jsonb".into()), comment: None, title: None, ext: None }, true),
             Field::new("extra", Type::json().named("jsonb"), true),
             Field::new("type", Type::string().named("text"), false),
             Field::new("font-size", Type::integer(32).named("int4"), false),

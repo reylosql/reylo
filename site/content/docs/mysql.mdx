@@ -388,15 +388,14 @@ What changes inside JSON:
 
 **Values inside a document**
 
-A `BIGINT`, a `DECIMAL`, binary data, a date, and a time have the type a column does, with your [codecs](/docs/configuration#jscodecs) applied. Other values can differ:
+Inside JSON, a value is what its column would be, with your [codecs](/docs/configuration#jscodecs) applied. These values differ:
 
 - **Numbers that share a key.** In two branches of a `CASE`, a number beside a `DECIMAL` is its digits too: `5` is `"5"`. Beside a `BIGINT`, an integer is a `bigint` too: `5n`.
 - **`DECIMAL` beside untyped JSON.** If it shares a key with untyped JSON, it's a number. The same goes under a `decimal` codec, beside another object's plain text. Where a number wouldn't keep its digits, Reylo throws an error naming the column. Cast it to text.
 - **Integers a JSON Schema `CHECK` holds.** One past 2^53 throws an error naming its column, since `JSON.parse` rounds it. Give it `"format": "int64"` for a `bigint`, or read its digits with `payload ->> '$.big'`.
 - **Integers beside a `DOUBLE`.** Where a `BIGINT` shares a place with a `DOUBLE`, as in two members of a `oneOf`, magnitudes of 2^53–2^63 throw. For a `BIGINT UNSIGNED` or a schema's integer, it's 2^53–2^64. Cast to text.
 - **Long numbers.** A number with more digits than JavaScript keeps is rounded in untyped JSON, and where a JSON Schema says `"number"`. Cast it to text.
-- **Dates and times.** With no codec, each is MySQL's own text. One that shares a key with other text is a string, even with a codec.
-- **Booleans.** One may be `true` or `1n`.
+- **Dates, times, and binary data beside text.** One that shares a key with other text is the text MySQL writes, even with a codec.
 
 What each returns:
 
@@ -405,10 +404,9 @@ What each returns:
 - `json_object('n', CAST(1.50 AS DECIMAL(10,2)))` → `{ n: "1.50" }`
 - `json_object('n', CAST(9007199254740993 AS SIGNED))` → `{ n: 9007199254740993n }`
 - `CAST('{"n": 9007199254740993}' AS JSON)` → `{ n: 9007199254740992 }`
-- `json_object('at', CAST('2026-10-20 10:00:00' AS DATETIME))` → `{ at: "2026-10-20 10:00:00.000000" }`
+- `json_object('at', CAST('2026-10-20 10:00:00' AS DATETIME))` → `{ at: "2026-10-20T10:00:00" }`
 - `json_object('hash', x'00ff')` → `{ hash: Uint8Array.of(0, 255) }`
 - `json_object('b', 1 = 1)` → `{ b: true }`
-- `json_object('b', max(1 = 1))` → `{ b: 1n }`
 
 </Pairs>
 
@@ -424,7 +422,7 @@ What MySQL 8.4 returns for `TIME` and `AVG()`:
 
 <Pairs>
 
-- `json_object('t', CAST('838:59:59' AS TIME))` → `{ t: "06:59:59.000000" }`
+- `json_object('t', CAST('838:59:59' AS TIME))` → `{ t: "06:59:59" }`
 - `json_array(avg(x))` over `1, 2, 2` (column `1.6667`) → `["1.666666666"]`
 
 </Pairs>

@@ -149,16 +149,42 @@ export const pgvector_column: Example = {
   },
 };
 
-/** Postgres: the JSON a statement builds, as what was written into it, a NOT NULL `title` of the type its column has. */
+/** Postgres: the JSON a statement builds, as what was written into it, each value of the type its column has. A stored JSON column inside it is JSON as it is, `note`, whose JSON `null` and SQL's NULL are one there. */
 export const json_column: Example = {
   database: "postgres",
-  setup: "create table users (id int8 primary key); create table posts (id int8 primary key, author_id int8 references users, title text not null)",
-  statement: "select json_agg(p.title) filter (where p.id is not null) as titles from users u left join posts p on p.author_id = u.id group by u.id",
+  setup: "create table users (id int8 primary key, name text not null); create table orders (id int8 primary key, user_id int8 not null references users, total numeric(10,2) not null, placed_at timestamptz not null, note jsonb)",
+  statement: "select u.name, (select jsonb_agg(jsonb_build_object('id', o.id, 'total', o.total, 'placed_at', o.placed_at, 'note', o.note) order by o.id) from orders o where o.user_id = u.id) as orders from users u",
   descriptor: {
     result: {
       kind: "table",
       cardinality: "many",
-      columns: [{ name: "titles", nullable: true, type: { kind: "json_encoded", label: "json", value: { type: { kind: "array", element: { type: pg_text } } } } }],
+      columns: [
+        { name: "name", type: pg_text },
+        {
+          name: "orders",
+          nullable: true,
+          type: {
+            kind: "json_encoded",
+            label: "jsonb",
+            value: {
+              type: {
+                kind: "array",
+                element: {
+                  type: {
+                    kind: "struct",
+                    fields: [
+                      { name: "id", type: int8 },
+                      { name: "total", type: { kind: "decimal", precision: 10, min_scale: 2, max_scale: 2, nan: true, label: "numeric" } },
+                      { name: "placed_at", type: timestamptz },
+                      { name: "note", nullable: true, type: { kind: "json", label: "jsonb" } },
+                    ],
+                  },
+                },
+              },
+            },
+          },
+        },
+      ],
     },
   },
 };
@@ -226,6 +252,39 @@ export const mysql_columns: Example = {
   },
 };
 
+/** MySQL: a value inside a document is of its column's type, whatever MySQL writes for it there. `large` is a truth value, which one server writes as `true` and another as `1`. */
+export const mysql_json_column: Example = {
+  database: "mysql",
+  setup: "create table orders (id bigint primary key, total decimal(10,2) not null, placed_at datetime(3) not null)",
+  statement: "select json_object('id', id, 'total', total, 'placed_at', placed_at, 'large', total > 100) as summary from orders",
+  descriptor: {
+    result: {
+      kind: "table",
+      cardinality: "many",
+      columns: [
+        {
+          name: "summary",
+          type: {
+            kind: "json_encoded",
+            label: "json",
+            value: {
+              type: {
+                kind: "struct",
+                fields: [
+                  { name: "id", type: { ...int64, label: "bigint" } },
+                  { name: "total", type: { kind: "decimal", precision: 10, min_scale: 2, max_scale: 2, label: "decimal" } },
+                  { name: "placed_at", type: { kind: "datetime", tick: "1/1000", min: "0000-01-01T00:00:00", label: "datetime" } },
+                  { name: "large", type: { kind: "boolean" } },
+                ],
+              },
+            },
+          },
+        },
+      ],
+    },
+  },
+};
+
 /** SQL Server. `at` keeps the offset each value was written with, and `label` may hold a lone surrogate, counted in UTF-16 units. */
 export const sqlserver_columns: Example = {
   database: "sqlserver",
@@ -238,6 +297,45 @@ export const sqlserver_columns: Example = {
       columns: [
         { name: "at", nullable: true, type: { kind: "zoned_datetime", tick: "1/1000", offset_only: true, label: "datetimeoffset" } },
         { name: "label", nullable: true, type: { kind: "string", encoding: "UTF-16", ill_formed: true, size: { unit: "code_unit", max: 10 }, label: "nvarchar" } },
+      ],
+    },
+  },
+};
+
+/** SQL Server: a NULL leaves its key out of `for json`, so `note`'s is optional. */
+export const sqlserver_json_column: Example = {
+  database: "sqlserver",
+  setup: "create table users (id int primary key); create table orders (id bigint primary key, user_id int not null, total decimal(10,2) not null, placed_at datetimeoffset(3) not null, note nvarchar(100))",
+  statement: "select u.id, (select o.id, o.total, o.placed_at, o.note from orders o where o.user_id = u.id for json path) as orders from users u",
+  descriptor: {
+    result: {
+      kind: "table",
+      cardinality: "many",
+      columns: [
+        { name: "id", type: { kind: "integer", bits: 32, label: "int" } },
+        {
+          name: "orders",
+          nullable: true,
+          type: {
+            kind: "json_encoded",
+            value: {
+              type: {
+                kind: "array",
+                element: {
+                  type: {
+                    kind: "struct",
+                    fields: [
+                      { name: "id", type: { ...int64, label: "bigint" } },
+                      { name: "total", type: { kind: "decimal", precision: 10, min_scale: 2, max_scale: 2, label: "decimal" } },
+                      { name: "placed_at", type: { kind: "zoned_datetime", tick: "1/1000", offset_only: true, label: "datetimeoffset" } },
+                      { name: "note", optional: true, type: { kind: "string", encoding: "UTF-16", ill_formed: true, size: { unit: "code_unit", max: 100 }, label: "nvarchar" } },
+                    ],
+                  },
+                },
+              },
+            },
+          },
+        },
       ],
     },
   },
@@ -284,6 +382,37 @@ export const sqlite_columns: Example = {
         { name: "name", nullable: true, type: { kind: "union", label: "TEXT", members: [sqlite_text, { kind: "bytes" }] } },
         { name: "x", nullable: true, type: { kind: "unknown" } },
         { name: "n", nullable: true, type: { ...int64, label: "INTEGER" } },
+      ],
+    },
+  },
+};
+
+/** SQLite: a truth value it computes is a `boolean`, inside a document as in a column, though it writes 1 or 0 in both. */
+export const sqlite_json_column: Example = {
+  database: "sqlite",
+  setup: "create table orders (id integer primary key, total_cents integer not null, note text) strict",
+  statement: "select json_object('id', id, 'large', total_cents > 10000, 'note', note) as summary from orders",
+  descriptor: {
+    result: {
+      kind: "table",
+      cardinality: "many",
+      columns: [
+        {
+          name: "summary",
+          type: {
+            kind: "json_encoded",
+            value: {
+              type: {
+                kind: "struct",
+                fields: [
+                  { name: "id", type: { ...int64, label: "INTEGER" } },
+                  { name: "large", type: { kind: "boolean" } },
+                  { name: "note", nullable: true, type: { ...sqlite_text, label: "TEXT" } },
+                ],
+              },
+            },
+          },
+        },
       ],
     },
   },

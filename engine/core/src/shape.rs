@@ -3,7 +3,7 @@
 //! resolves them over its own tree (`reylo-engine-postgres`'s `jsonshape`, `reylo-engine-mysql`'s
 //! `mysql_shape`).
 
-use crate::types::{EnumType, FloatType, IntegerType, Kind, MapType, Slot, Type, UnionType};
+use crate::types::{EnumType, Field, FloatType, IntegerType, Kind, MapType, Slot, StringType, StructType, Type, UnionType};
 
 /// A value the build recovered from a JSON constructor.
 #[derive(Debug, Clone, PartialEq)]
@@ -89,9 +89,8 @@ pub fn content(ty: Type) -> Type {
 }
 
 /// A type with each document in it spelled as the format spells one, whichever database's engine
-/// worked it out: a value of no known type is any JSON there, a union with any JSON in it is that,
-/// JSON whose schema admits null stands in a slot that may be null, and a document that is nothing
-/// but JSON is that JSON.
+/// worked it out ([`spelled`]), and a document that is nothing but JSON as that JSON. The rules
+/// that refuse a statement by its types (a name twice, a value of no faithful JSON) read them first.
 pub fn settled(ty: Type) -> Type {
     let Kind::JsonEncoded(document) = &ty.kind else { return ty.map_slots(&|s| Slot { ty: settled(s.ty), ..s }) };
     let value = settled_inside((*document.value).clone());
@@ -103,15 +102,40 @@ pub fn settled(ty: Type) -> Type {
     Type { kind, ..ty }
 }
 
-/// A slot inside a document ([`settled`]).
+/// A slot inside a document ([`settled`]), which may be null where its type holds null itself.
 fn settled_inside(slot: Slot) -> Slot {
-    let ty = match slot.ty.map_slots(&settled_inside) {
-        ty if ty.is_unknown() => Type::json(),
-        Type { kind: Kind::Union(union), label: None, .. } => if union.members.iter().any(Type::is_any_json) { Type::json() } else { Type::union(union.members) },
-        ty => ty,
-    };
-    let null = ty.is_any_json() || ty.schema().is_some_and(|schema| crate::schema_type::admits(&schema, &serde_json::Value::Null));
+    let ty = spelled(slot.ty.map_slots(&settled_inside));
+    let null = matches!(ty.kind, Kind::Null) || ty.is_any_json() || ty.schema().is_some_and(|schema| crate::schema_type::admits(&schema, &serde_json::Value::Null));
     Slot { nullable: slot.nullable || null, ty }
+}
+
+/// A type inside a document, those inside it spelled already: one of no known type is any JSON, and
+/// so is a union with any JSON in it; an array of no positions is a list; and text names no encoding
+/// JSON's own text doesn't have, as the text a statement was refused for does.
+fn spelled(ty: Type) -> Type {
+    match ty.kind {
+        Kind::Unknown => Type::json(),
+        Kind::Union(union) if ty.label.is_none() => if union.members.iter().any(Type::is_any_json) { Type::json() } else { Type::union(union.members) },
+        Kind::Struct(of) => last_of_each_name(of).map_or_else(Type::json, |of| Type { kind: Kind::Struct(of), ..ty }),
+        Kind::Tuple(of) if of.elements.is_empty() && of.optional_elements.is_empty() => of.rest.map_or_else(empty_array, |rest| Type::array(*rest)),
+        Kind::String(text) if text.names_encoding_alone() => Type { kind: Kind::String(StringType { encoding: None, ..text }), ..ty },
+        kind => Type { kind, ..ty },
+    }
+}
+
+/// An object with the last of each name's fields alone, as `JSON.parse` keeps them. None where the
+/// last may be left out, since the value is then another's.
+fn last_of_each_name(of: StructType) -> Option<StructType> {
+    let mut kept: Vec<Field> = Vec::with_capacity(of.fields.len());
+    for field in of.fields.into_iter().rev() {
+        match kept.iter().find(|later| later.name == field.name) {
+            Some(later) if later.optional => return None,
+            Some(_) => {}
+            None => kept.push(field),
+        }
+    }
+    kept.reverse();
+    Some(StructType { fields: kept, ..of })
 }
 
 /// The type of an array that never holds an item, as one of NULLs alone is where they are left out.
@@ -244,7 +268,7 @@ pub struct Probe {
 mod tests {
     use super::*;
     use crate::literal::{narrow, Literal};
-    use crate::types::{Field, Size, StringType, TupleType};
+    use crate::types::{Size, TupleType};
 
     fn text(constant: &str) -> Type {
         narrow(&Type::string(), &[Literal::Text(constant.into())]).unwrap()
@@ -273,6 +297,19 @@ mod tests {
         assert_eq!(built(Type::unknown()), Type::json().named("jsonb"));
         assert_eq!(built(checked.clone()), checked.clone().named("jsonb"));
         assert_eq!(settled(Type::json_of(Slot::nullable(checked))).schema(), Some(serde_json::json!({"type": ["string", "null"]})));
+        // A name twice is the last's value, any JSON where the last may be left out, as deep as it is.
+        let int = Type::integer(32);
+        let named = |last: Field| built(object(&[("in", Type::structure(vec![Field::new("a", Type::string(), false), Field::new("b", int.clone(), false), last]))]));
+        assert_eq!(named(Field::new("a", int.clone(), true)).short(), "jsonb { in: { b: int32, a: int32? } }");
+        assert_eq!(named(Field { optional: true, ..Field::new("a", int.clone(), false) }).short(), "jsonb { in: json? }");
+        assert_eq!(named(Field { optional: true, ..Field::new("c", int.clone(), false) }).short(), "jsonb { in: { a: string, b: int32, c?: int32 } }");
+        // An array of no positions is a list, a lone null may be null, and text is JSON's own.
+        let none = |rest: Option<Slot>| built(Kind::Tuple(TupleType { rest: rest.map(Box::new), ..TupleType::default() }).into());
+        assert_eq!(none(None), built(empty_array()));
+        assert_eq!(none(Some(Slot::nullable(int.clone()))), built(Type::array(Slot::nullable(int))));
+        assert_eq!(built(Kind::Null.into()), Type::json_of(Slot::nullable(Kind::Null.into())).named("jsonb"));
+        let wide: Type = Kind::String(StringType { encoding: Some("UTF-16".into()), ..StringType::default() }).into();
+        assert_eq!(built(wide), built(Type::string()));
         // What no engine should give is refused.
         let twice = Type::json_of(Slot::non_null(object(&[("a", Type::boolean()), ("a", Type::integer(32))])));
         assert!(twice.check().unwrap_err().contains("names each key once"));

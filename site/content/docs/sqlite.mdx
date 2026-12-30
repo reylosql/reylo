@@ -532,15 +532,13 @@ What changes inside JSON:
 
 **Values inside a document**
 
-Inside JSON, a boolean is `1` or `0`, and `-0.0` is written as `0.0` on every version. A `BIGINT` column is a `bigint`, as it is outside JSON. Any other integer past 2^53 throws an error naming its column. To read one exactly, cast it to text:
+Inside JSON, a value is what its column would be. Only `-0.0` differs, since SQLite writes it as `0.0`:
 
 <Pairs>
 
-- `json_object('a', 1 = 1)` → `{ a: 1 }`
+- `json_object('a', 1 = 1)` → `{ a: true }`
 - `json_object('n', 0.0 * -1)` → `{ n: 0 }`
 - `json_object('n', 9007199254740993)` → `{ n: 9007199254740993n }`
-- `json_object('n', abs(9007199254740993))` → `throws TypeError`
-- `json_object('n', cast(abs(9007199254740993) as text))` → `{ n: "9007199254740993" }`
 
 </Pairs>
 
