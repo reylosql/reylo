@@ -1395,7 +1395,7 @@ impl Builder<'_> {
         let bare = matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_));
         // Beside a subquery's lone aggregate the server takes a column of the query around it, but not where a
         // probe reads both in one FROM, so what reads one is asked of the rows, whose NULL over none is told below.
-        let around = self.in_aggregate == 0 && self.stack.len() > 1 && self.rowless.contains(&ctx) && crate::mysql::reads_row(e, self.columns) && !self.splits(e);
+        let around = self.reads_grouped_rows() && self.stack.len() > 1 && self.rowless.contains(&ctx) && crate::mysql::reads_row(e, self.columns) && !self.splits(e);
         // A window call's argument reads the grouped rows too, so an aggregate there goes apart as well.
         let grouped = match self.groups.get(&ctx) {
             Some(group) => self.in_aggregate == 0 && if group.is_empty() { !around } else { !bare },
