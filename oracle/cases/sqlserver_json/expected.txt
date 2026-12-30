@@ -1,43 +1,43 @@
-array.sql: many () -> { a: json [int32, string] }
-array_null_on_null.sql: many () -> { a: json [int32, string?] }
-array_skips_nulls.sql: many () -> { a: json (int32 | string)[] }
-arrayagg.sql: one () -> { present: json string[]?, all_names: json string?[]? }
-arrayagg_defaults.sql: one () -> { doc: json ({ scores?: [number(decimal)][], docs?: any[], objects?: ({ id: int32 })[], strings?: string[] })[]? }
-arrayagg_empty.sql: one () -> { scores: json number(decimal)[]?, fallback: json number(decimal)[] }
-arrayagg_grouped.sql: many () -> { user_id: int, scores: json number(decimal)[], details: json ({ id: int32, title: string })[] }
-arrayagg_mixed.sql: many () -> { user_id: int, by_title: json { *: number(decimal) }, ids: json int32[], summary: json { n: int32? } }
-arrayagg_nested.sql: many () -> { doc: json ({ scores?: number(decimal)[] })[]? }
-arrayagg_returning.sql: one () -> { scores: json number(decimal)[]? }
-arrayagg_scalar.sql: many () -> { id: int, doc: json { scores: number(decimal)[]? } }
-auto_join.sql: one () -> { people: json any? }
-auto_single.sql: one () -> { people: json ({ id: int32, name: string })[]? }
-clr_as_text.sql: many () -> { doc: json { path: string?, spot: string? } }
-clr_in_array.sql: many () -> { doc: json never[] } !! reylo25: Column "doc": SQL Server writes no JSON for a geometry inside json_object() or json_array(): SQL Server 2025 refuses it as the statement runs, and 2022 writes an empty XML string. Write its text instead, as in shape.STAsText()
-clr_in_object.sql: many () -> { doc: json { path: never?, spot: never? } } !! reylo25: Column "doc": SQL Server writes no JSON for a hierarchyid inside json_object() or json_array(): SQL Server 2025 refuses it as the statement runs, and 2022 writes an empty XML string. Write its text instead, as in path.ToString()
-correlated_value.sql: many () -> { id: int, posts: json ({ id: int32, author: string })[]? }
-dotted.sql: one () -> { people: json ({ id: int32, who: { name: string, nick?: string } })[]? }
-dotted_deep.sql: one () -> { doc: json ({ id: int32, a?: { b?: { c?: string } } })[]? }
-floats.sql: many () -> { doc: json { ratio: number, share: number } }
-include_nulls.sql: many () -> { id: int, posts: json ({ id: int32, body: string? })[]? }
-isnull_empty.sql: many () -> { id: int, posts: json ({ id: int32 })[] }
-isnull_object.sql: one (id: int) -> { o: json { id?: int32 } }
-json_query_path.sql: many () -> { c: json any?, whole: json { id: int32 } }
-json_query_promoted.sql: one () -> { doc: json ({ id: int32, first?: { title: string } })[]? }
-nested.sql: many () -> { id: int, posts: json ({ id: int32, title: string, body?: string, score: number(decimal), at: string, tag?: string(/^[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}$/) })[]? }
-nested_coalesce.sql: one () -> { doc: json ({ id: int32, posts?: string })[]? }
-nested_isnull.sql: one () -> { doc: json ({ id: int32, posts: ({ id: int32 })[] })[]? }
-nested_isnull_constructors.sql: many () -> { doc: json { tuple: [number(decimal)], object: { id: int32 }, part: any, text: string? } }
-nested_isnull_promoted.sql: one () -> { doc: json ({ id: int32, first: { id?: int32 } })[]? }
-nested_isnull_unwrapped.sql: one () -> { doc: json ({ id: int32, first: string })[]? }
-nested_isnull_unwrapped_empty.sql: one () -> { doc: json ({ id: int32, first: string })[]? }
-nested_two.sql: one () -> { tree: json ({ id: int32, posts?: ({ id: int32 })[] })[]? }
-nested_unwrapped.sql: one () -> { doc: json ({ id: int32, first?: string })[]? }
-object.sql: many () -> { id: int, o: json { id: int32, nick: string?, active: boolean } }
-object_absent.sql: many () -> { o: json { nick?: string } }
-object_in_for_json.sql: one () -> { doc: json ({ id: int32, o: { n: string } })[]? }
-param.sql: one (min: decimal(38,19)) -> { posts: json ({ id: int32 })[]? }
-root.sql: one () -> { doc: json { users: ({ id: int32 })[]? }? }
-single.sql: many () -> { id: int, first_post: json { title: string }? }
+array.sql: many () -> { a: json (int, nvarchar(≤40 units, UTF-16, ill-formed)) }
+array_null_on_null.sql: many () -> { a: json (int, nvarchar(≤20 units, UTF-16, ill-formed)?) }
+array_skips_nulls.sql: many () -> { a: json (int | nvarchar(≤20 units, UTF-16, ill-formed))[] }
+arrayagg.sql: one () -> { present: json nvarchar(≤20 units, UTF-16, ill-formed)[]?, all_names: json nvarchar(≤20 units, UTF-16, ill-formed)?[]? }
+arrayagg_defaults.sql: one () -> { doc: json ({ scores?: (decimal(10,2))[], docs?: json?[], objects?: ({ id: int })[], strings?: nvarchar(UTF-16, ill-formed)[] })[]? }
+arrayagg_empty.sql: one () -> { scores: json decimal(10,2)[]?, fallback: json decimal(10,2)[] }
+arrayagg_grouped.sql: many () -> { user_id: int, scores: json decimal(10,2)[], details: json ({ id: int, title: nvarchar(≤80 units, UTF-16, ill-formed) })[] }
+arrayagg_mixed.sql: many () -> { user_id: int, by_title: json map(string => decimal(10,2)), ids: json int[], summary: json { n: int? } }
+arrayagg_nested.sql: many () -> { doc: json ({ scores?: decimal(10,2)[] })[]? }
+arrayagg_returning.sql: one () -> { scores: json decimal(10,2)[]? }
+arrayagg_scalar.sql: many () -> { id: int, doc: json { scores: decimal(10,2)[]? } }
+auto_join.sql: one () -> { people: json? }
+auto_single.sql: one () -> { people: json ({ id: int, name: nvarchar(≤40 units, UTF-16, ill-formed) })[]? }
+clr_as_text.sql: many () -> { doc: json { path: nvarchar(≤4000 units, UTF-16, ill-formed)?, spot: nvarchar(UTF-16, ill-formed)? } }
+clr_in_array.sql: many () -> { doc: json geometry[] } !! reylo25: Column "doc": SQL Server writes no JSON for a geometry inside json_object() or json_array(): SQL Server 2025 refuses it as the statement runs, and 2022 writes an empty XML string. Write its text instead, as in shape.STAsText()
+clr_in_object.sql: many () -> { doc: json { path: hierarchyid?, spot: geometry? } } !! reylo25: Column "doc": SQL Server writes no JSON for a hierarchyid inside json_object() or json_array(): SQL Server 2025 refuses it as the statement runs, and 2022 writes an empty XML string. Write its text instead, as in path.ToString()
+correlated_value.sql: many () -> { id: int, posts: json ({ id: int, author: nvarchar(≤40 units, UTF-16, ill-formed) })[]? }
+dotted.sql: one () -> { people: json ({ id: int, who: { name: nvarchar(≤40 units, UTF-16, ill-formed), nick?: nvarchar(≤20 units, UTF-16, ill-formed) } })[]? }
+dotted_deep.sql: one () -> { doc: json ({ id: int, a?: { b?: { c?: nvarchar(≤20 units, UTF-16, ill-formed) } } })[]? }
+floats.sql: many () -> { doc: json { ratio: float, share: real } }
+include_nulls.sql: many () -> { id: int, posts: json ({ id: int, body: nvarchar(UTF-16, ill-formed)? })[]? }
+isnull_empty.sql: many () -> { id: int, posts: json ({ id: int })[] }
+isnull_object.sql: one (id: int) -> { o: json { id?: int } }
+json_query_path.sql: many () -> { c: json?, whole: json { id: int } }
+json_query_promoted.sql: one () -> { doc: json ({ id: int, first?: { title: nvarchar(≤80 units, UTF-16, ill-formed) } })[]? }
+nested.sql: many () -> { id: int, posts: json ({ id: int, title: nvarchar(≤80 units, UTF-16, ill-formed), body?: nvarchar(UTF-16, ill-formed), score: decimal(10,2), at: datetime2, tag?: uniqueidentifier })[]? }
+nested_coalesce.sql: one () -> { doc: json ({ id: int, posts?: nvarchar(UTF-16, ill-formed) })[]? }
+nested_isnull.sql: one () -> { doc: json ({ id: int, posts: ({ id: int })[] })[]? }
+nested_isnull_constructors.sql: many () -> { doc: json { tuple: (decimal(10,2)), object: { id: int }, part: json?, text: nvarchar(UTF-16, ill-formed)? } }
+nested_isnull_promoted.sql: one () -> { doc: json ({ id: int, first: { id?: int } })[]? }
+nested_isnull_unwrapped.sql: one () -> { doc: json ({ id: int, first: string })[]? }
+nested_isnull_unwrapped_empty.sql: one () -> { doc: json ({ id: int, first: string })[]? }
+nested_two.sql: one () -> { tree: json ({ id: int, posts?: ({ id: int })[] })[]? }
+nested_unwrapped.sql: one () -> { doc: json ({ id: int, first?: string })[]? }
+object.sql: many () -> { id: int, o: json { id: int, nick: nvarchar(≤20 units, UTF-16, ill-formed)?, active: bit } }
+object_absent.sql: many () -> { o: json { nick?: nvarchar(≤20 units, UTF-16, ill-formed) } }
+object_in_for_json.sql: one () -> { doc: json ({ id: int, o: { n: nvarchar(≤40 units, UTF-16, ill-formed) } })[]? }
+param.sql: one (min: decimal(38,19)) -> { posts: json ({ id: int })[]? }
+root.sql: one () -> { doc: json { users: ({ id: int })[]? }? }
+single.sql: many () -> { id: int, first_post: json { title: nvarchar(≤80 units, UTF-16, ill-formed) }? }
 unwrapped_many.sql: one () -> { doc: nvarchar(UTF-16, ill-formed)? }
-written_nulls.sql: many () -> { kept: json { id: int32, none: null }, left_out: json { id: int32 }, pair: json [1, null], one: json [1], empty: json never[] }
-written_nulls_rows.sql: one () -> { left_out: json ({ id: int32, c: { d: string } })[]?, kept: json ({ id: int32, none: null, a: { b: null } })[]? }
+written_nulls.sql: many () -> { kept: json { id: int, none: null? }, left_out: json { id: int }, pair: json (int(1), null?), one: json (int(1)), empty: json never[] }
+written_nulls_rows.sql: one () -> { left_out: json ({ id: int, c: { d: nvarchar(≤80 units, UTF-16, ill-formed) } })[]?, kept: json ({ id: int, none: null?, a: { b: null? } })[]? }

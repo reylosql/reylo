@@ -1939,7 +1939,7 @@ mod tests {
         let either = written(json!({ "kind": "union", "members": [{ "kind": "boolean" }, { "kind": "integer", "bits": 64, "label": "bigint" }] }));
         assert_eq!(json_contradiction(&either, &json!(true), false), None);
         assert_eq!(json_contradiction(&either, &json!(2), false), None);
-        assert_eq!(json_contradiction(&either, &json!("1"), false).as_deref(), Some(r#"holds "1" at the top, typed boolean | integer(0..1) | int64"#));
+        assert_eq!(json_contradiction(&either, &json!("1"), false).as_deref(), Some(r#"holds "1" at the top, typed boolean | uint1 | int64"#));
         assert_eq!(check(json!({ "id": 1, "ok": true, "tags": [null] })).as_deref(), Some("has a null at .tags[0], typed non-null"));
         assert_eq!(check(json!({ "id": 1, "ok": true })).as_deref(), Some("has no key .tags"));
         assert!(check(json!([1])).is_some_and(|why| why.starts_with("holds [1] at the top, typed {")));

@@ -25,13 +25,20 @@ const valid = ajv.compile(schema);
 /** The environment a run inherits: the developer's own, but for a connection or project file of theirs. */
 const inherited = () => Object.fromEntries(Object.entries(process.env).filter(([name]) => name !== "DATABASE_URL" && name !== "REYLO_CONFIG"));
 
-/** `reylo analyze --format json` run in `cwd`, with no connection of the developer's own in its environment; each line it prints names the format's version and validates against its schema. */
+// A validator that refuses a schema with a keyword or a format it doesn't know, as a tool that reads a descriptor's may be: it knows JSON Schema's formats and the integers' of the OpenAPI registry.
+const strict = new Ajv2020({ strict: true, allErrors: true });
+for (const format of ["date-time", "date", "time", "duration", "email", "hostname", "ipv4", "ipv6", "uri", "uuid", "regex", "int32", "int64", "uint32", "uint64"]) strict.addFormat(format, true);
+/** Each JSON Schema a descriptor carries, a JSON column's or a JSON parameter's, wherever its type stands. */
+const schemasIn = (v: unknown): object[] => (typeof v !== "object" || v === null ? [] : [...("kind" in v && v.kind === "json" && "schema" in v ? [v.schema as object] : []), ...Object.values(v).flatMap(schemasIn)]);
+
+/** `reylo analyze --format json` run in `cwd`, with no connection of the developer's own in its environment; each line it prints names the format's version and validates against its schema, and each JSON Schema in it is one a strict validator takes. */
 function analyzeIn(cwd: string, args: string[], env: Record<string, string> = {}, input?: string) {
   const run = spawnSync(nativeBinary(), ["analyze", "--format", "json", ...args], { cwd, env: { ...inherited(), ...env }, input, encoding: "utf8" });
   const lines = run.stdout.split("\n").filter(Boolean).map((l) => JSON.parse(l) as Line);
   for (const line of lines) {
     assert.equal(line.$schema, SCHEMA);
     assert.ok(valid(line), `${JSON.stringify(line)}: ${ajv.errorsText(valid.errors)}`);
+    for (const each of schemasIn([line.params, line.result])) strict.compile(each);
   }
   return { status: run.status, lines, stderr: run.stderr };
 }
@@ -385,6 +392,17 @@ test("analyze reads a Postgres statement over its own connection, the server's v
   } finally {
     await own.drop();
   }
+});
+
+test("analyze describes a document a statement builds by the types written into it, each its column's, and by no JSON Schema", () => {
+  const { status, lines: [line], stderr } = analyzeIn(project({}), ["--sql", "select id, json_object('id', id, 'name', name, 'email', email, 'long', id > 5) as doc from users"]);
+  assert.equal(status, 0, stderr);
+  const [id, doc] = line!.result.columns;
+  // SQLite refuses a BLOB inside JSON, so what a TEXT column has there is its text alone.
+  const text = { kind: "string", encoding: "UTF-8", ill_formed: true, label: "TEXT" };
+  const fields = [{ name: "id", type: id!.type }, { name: "name", type: text }, { name: "email", nullable: true, type: text }, { name: "long", type: { kind: "boolean" } }];
+  assert.deepEqual(doc, { name: "doc", type: { kind: "json_encoded", value: { type: { kind: "struct", fields } } } });
+  assert.deepEqual(schemasIn(line), []);
 });
 
 test("Postgres: an enum the database names has every label in a descriptor, whichever a where leaves, and the type check's result has those left", { skip: pgLive }, async () => {

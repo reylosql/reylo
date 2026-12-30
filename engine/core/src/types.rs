@@ -1884,6 +1884,15 @@ fn check_table(t: &TableType) -> Result<(), String> {
     Ok(())
 }
 
+impl StringType {
+    /// Whether it names a Unicode encoding that nothing else in the type is of: neither ill-formed
+    /// code units nor a size that counts them. Every Unicode encoding writes the same text.
+    pub fn names_encoding_alone(&self) -> bool {
+        let unicode = self.encoding.as_deref().is_some_and(|e| UNICODE_ENCODINGS.iter().any(|u| u.eq_ignore_ascii_case(e)));
+        unicode && !self.ill_formed && self.size.as_ref().and_then(|s| s.unit).is_none()
+    }
+}
+
 /// Rule 7 on text: `ill_formed` and a unit only with an `encoding`, of the names the format
 /// accepts, a Unicode encoding only where it says more than any Unicode text would, and code
 /// points sorted, disjoint, never adjacent and no greater than U+10FFFF.
@@ -1901,7 +1910,7 @@ fn check_text(t: &StringType) -> Result<(), String> {
     if unit.is_some() && encoding.is_none() {
         return Err("a size counts code units or bytes only of an encoding the text names".into());
     }
-    if encoding.is_some_and(|e| UNICODE_ENCODINGS.iter().any(|u| u.eq_ignore_ascii_case(e))) && !t.ill_formed && unit.is_none() {
+    if t.names_encoding_alone() {
         return Err("a Unicode encoding is written only beside ill_formed, or a size that counts its code units or bytes".into());
     }
     if let Some(points) = &t.code_points {

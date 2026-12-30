@@ -1080,6 +1080,35 @@ test("bytes as text keep a leading U+FEFF, as the server's text has it, with a B
   for (const v of [Buffer.from(bytes), bytes]) assert.equal(utf8(v), "\uFEFFa");
 });
 
+test("Postgres: a date's, a timestamp's and a timestamptz's reader gives one answer for a text and for JSON's spelling of it, and leaves another type's text as it is", () => {
+  const texts = {
+    "2026-10-30": ["2026-10-30", , ],
+    "0044-03-15 BC": ["-000043-03-15", , ],
+    "2026-10-30 10:00:00": [, "2026-10-30T10:00:00.000000", ],
+    "2026-10-30 10:00:00.5": [, "2026-10-30T10:00:00.500000", ],
+    "2026-10-30 10:00:00.123456": [, "2026-10-30T10:00:00.123456", ],
+    "0044-03-15 12:00:00 BC": [, "-000043-03-15T12:00:00.000000", ],
+    "0044-03-15 12:00:00.5 BC": [, "-000043-03-15T12:00:00.500000", ],
+    "12026-10-30 10:00:00": [, "+012026-10-30T10:00:00.000000", ],
+    "2026-10-30 10:00:00+00": [, , "2026-10-30T10:00:00.000000Z"],
+    "2026-10-30 10:00:00.5-07:30": [, , "2026-10-30T17:30:00.500000Z"],
+    "2026-10-30 10:00:00.123456+00:00": [, , "2026-10-30T10:00:00.123456Z"],
+    "0044-03-15 12:00:00+00 BC": [, , "-000043-03-15T12:00:00.000000Z"],
+    infinity: ["infinity", "infinity", "infinity"],
+  } satisfies Record<string, (string | undefined)[]>;
+  // A `T` parts the date and the time inside JSON.
+  const parted = (text: string) => text.replace(/ (?=\d\d:)/, "T");
+  for (const [text, own] of Object.entries(texts)) {
+    for (const [i, kind] of ["date", "timestamp", "timestamptz"].entries()) {
+      const read = textDecoder(kind), values = [text, parted(text)].map((x) => parted(read(x) as string));
+      assert.equal(values[0], values[1], `${kind}: ${text}`);
+      if (own[i] !== undefined) assert.equal(values[0], own[i], `${kind}: ${text}`);
+      // A year's own form apart, which each reader gives alike.
+      else if (!/BC$|^\d{5}/.test(text)) assert.equal(values[0], parted(text), `${kind}: ${text}`);
+    }
+  }
+});
+
 test("MySQL: a date and time inside a document has the digits its type has, and its T, as a column of it has", () => {
   const plan: JsonNumbers = { keys: [["whole", { column: "timestamp" }], ["millis", { column: "timestamp", digits: 3 }], ["micros", { column: "timestamp", digits: 6 }], ["took", { column: "time" }], ["cents", { column: "time", digits: 2 }], ["exact", { column: "time", digits: 6 }]] };
   const read = columnNumbersReader((v) => JSON.parse(v), plan, { timestamp: readWrittenTimestamp, time: readWrittenTime });

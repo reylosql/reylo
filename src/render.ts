@@ -231,8 +231,11 @@ function described(t: EngineType, reads: Reads): unknown {
       const fields = lastOfEachName(namedFields(t));
       return { type: "object", properties: Object.fromEntries(fields.map((f) => [f.name, slot(f)])), required: fields.filter((f) => !f.optional).map((f) => f.name), additionalProperties: t.extra ? slot(t.extra) : false };
     }
-    case "map":
-      return { type: "object", additionalProperties: slot(t.value) };
+    case "map": {
+      const map = { type: "object", additionalProperties: slot(t.value) };
+      // An hstore is the object its column is, whose type is a client's own.
+      return label === undefined ? map : { ...map, additionalProperties: { type: ["string", "null"] }, [LEAF]: { ts: renderType(t, dialect, reads.codecs) } satisfies Leaf };
+    }
   }
   return scalar(t, reads);
 }
@@ -407,7 +410,7 @@ const mayBe = (m: Member, kind: string) => isAny(m) || (literalsOf(m) === undefi
  */
 function leafText(members: readonly Member[], { dialect, codecs, input }: Place): JsonText | JsonColumn | undefined {
   const text = members.filter((m) => isAny(m) || (literalsOf(m)?.some((v) => typeof v === "string") ?? kindsOf(m).includes("string")));
-  const readings = text.map((m) => (m[LEAF] === undefined ? textCodec(m.format, codecs) : m[LEAF].decimal ? undefined : (m[LEAF].reads as JsonText | JsonColumn | undefined)));
+  const readings = text.map((m) => (m[LEAF] === undefined ? textCodec(m.format, dialect, codecs) : m[LEAF].decimal ? undefined : (m[LEAF].reads as JsonText | JsonColumn | undefined)));
   return readings.every((at) => same(at, readings[0])) && !(input && isColumn(readings[0])) ? readings[0] : undefined;
 }
 

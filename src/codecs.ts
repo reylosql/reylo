@@ -214,10 +214,12 @@ export const TEMPORAL_CODECS: ReadonlySet<string> = /* @__PURE__ */ new Set(["da
 
 /**
  * The codec of text a JSON Schema of the project's own gives a `format`: a date's or a time's, by JSON
- * Schema's name for it or the OpenAPI registry's. Undefined where the project leaves the family a string.
+ * Schema's name for it or the OpenAPI registry's. A `date-time` keeps an offset, as SQL Server's
+ * datetimeoffset does, and is an instant on any other database. Undefined where the project leaves the family a string.
  */
-export function textCodec(format: unknown, codecs: Codecs): JsonText | undefined {
-  const f = typeof format === "string" && isMoment(format) ? FORMATS[format]! : undefined;
+export function textCodec(format: unknown, dialect: Dialect, codecs: Codecs): JsonText | undefined {
+  const named = typeof format === "string" && isMoment(format) ? FORMATS[format]! : undefined;
+  const f = named === "instant" && dialect === "sqlserver" ? "zoned_datetime" : named;
   return f !== undefined && codecs[f] !== undefined && codecs[f] !== "string" ? f : undefined;
 }
 

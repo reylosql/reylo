@@ -52,7 +52,9 @@ pub(crate) fn described(t: &Value, reads: Reads<'_>) -> Value {
             let required: Vec<String> = fields.iter().filter(|f| !is_true(&f["optional"])).map(|f| name(f)).collect();
             return json!({ "type": "object", "properties": properties, "required": required, "additionalProperties": t.get("extra").map_or(Value::Bool(false), slot) });
         }
-        ("map", _) => return json!({ "type": "object", "additionalProperties": slot(&t["value"]) }),
+        ("map", None) => return json!({ "type": "object", "additionalProperties": slot(&t["value"]) }),
+        // An hstore is the object its column is, whose type is a client's own.
+        ("map", Some(_)) => return json!({ "type": "object", "additionalProperties": { "type": ["string", "null"] }, LEAF: { "ts": render_type(t, reads.dialect, reads.codecs) } }),
         _ => {}
     }
     scalar(t, reads)
