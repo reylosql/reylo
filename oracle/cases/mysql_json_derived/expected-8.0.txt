@@ -1,0 +1,2 @@
+guarded_by_text.sql: many () -> { id: int, posts: varchar }
+guarded_no_document.sql: many () -> { id: bigint, alone: varchar, inside: json { note: string }, asked: json { role: varchar? } }
