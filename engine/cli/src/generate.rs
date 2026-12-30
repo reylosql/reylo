@@ -91,9 +91,9 @@ pub(crate) fn run_typescript(paths: &[String], out: Option<&str>, url: Option<&s
 
 /// What stopped a generation: each message, and whether a database gave no answer for one of them,
 /// where the command exits with 2.
-struct Stopped {
-    errors: Vec<String>,
-    unreachable: bool,
+pub(crate) struct Stopped {
+    pub(crate) errors: Vec<String>,
+    pub(crate) unreachable: bool,
 }
 
 impl From<Vec<String>> for Stopped {
@@ -144,7 +144,7 @@ pub(crate) struct Runner {
     lease: Option<(SessionKey, Lease)>,
     warned_unverified: HashSet<String>,
     /// Whether a query's database gave no answer, and the cache held none for it.
-    unreachable: bool,
+    pub(crate) unreachable: bool,
 }
 
 /// A schema read never outlives the session that read it.

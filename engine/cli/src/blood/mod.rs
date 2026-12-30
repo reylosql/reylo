@@ -9,7 +9,7 @@
 
 mod types;
 
-use crate::generate::{self, Runner};
+use crate::generate::{self, Runner, Stopped};
 use crate::ts_module::place;
 use crate::ts_packages::{normalize_path, relative_posix};
 use crate::typescript::{export_name, items, leading_comment};
@@ -68,15 +68,15 @@ pub(crate) fn run(paths: &[String], out: Option<&str>, url: Option<&str>, namesp
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
     let written = runtime
         .block_on(module(paths, &cwd, url, &namespace))
-        .and_then(|text| save(&out, &text, check).map_err(|why| vec![format!("{shown}: {why}")]));
+        .and_then(|text| save(&out, &text, check).map_err(|why| vec![format!("{shown}: {why}")].into()));
     match written {
         Ok(true) => println!("{} Wrote {shown}", paint("green", "✓")),
         Ok(false) => println!("{}", paint("dim", &format!("» No change to {shown}"))),
-        Err(errors) => {
+        Err(Stopped { errors, unreachable }) => {
             for line in errors {
                 eprintln!("{} {line}", Stream::Stderr.paint("bold red", "✗"));
             }
-            return 1;
+            return if unreachable { 2 } else { 1 };
         }
     }
     0
@@ -124,7 +124,7 @@ fn save(path: &Path, text: &str, check: bool) -> Result<bool, String> {
     Ok(true)
 }
 
-async fn module(inputs: &[String], base: &Path, url: Option<String>, namespace: &str) -> Result<String, Vec<String>> {
+async fn module(inputs: &[String], base: &Path, url: Option<String>, namespace: &str) -> Result<String, Stopped> {
     let here = [String::from(".")];
     let files = reylo_build::files::gather(if inputs.is_empty() { &here } else { inputs }, base)?;
     let mut runner = Runner::new(base.to_path_buf(), url);
@@ -142,7 +142,7 @@ async fn module(inputs: &[String], base: &Path, url: Option<String>, namespace: 
         }
     }
     if !errors.is_empty() {
-        return Err(errors);
+        return Err(errors.into());
     }
     let accepts = |dialect: Dialect| match dialect {
         Dialect::Postgres | Dialect::Sqlite => Ok(()),
@@ -169,7 +169,7 @@ async fn module(inputs: &[String], base: &Path, url: Option<String>, namespace: 
     if errors.is_empty() {
         Ok(module.finish(namespace))
     } else {
-        Err(errors)
+        Err(Stopped { errors, unreachable: runner.unreachable })
     }
 }
 

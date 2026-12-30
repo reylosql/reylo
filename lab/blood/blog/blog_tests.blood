@@ -57,8 +57,8 @@ test "every type reads back as it was written" {
                 id, small: -3, medium: 2147483647, real4: 0.1, real8: 0.1, flag: true, raw: [0u8, 255u8, 10u8],
                 price: decimal.Decimal.parse_exact("1234.50")?, day: std.time.parse_date("2026-12-29")?,
                 clock: std.time.utc(std.time.Timestamp { ns: 3661000001000 }).time, civil: std.time.utc(std.time.Timestamp { ns: 1000001000 }),
-                at: std.time.parse_rfc3339("2026-12-29T18:31:26.222959Z")?, roles: [.Some(.Admin), .None, .Some(.Member)],
-                counts: [.Some(1), .None], span: "1 day 02:00:00", note: .None,
+                at: std.time.parse_rfc3339("2026-12-29T18:31:26.222959Z")?, roles: [.Admin, .Member],
+                counts: [1, -2], span: "1 day 02:00:00", note: .None,
                 settings: std.json.decode<std.json.Value>(r#"{"theme": "dark"}"#)?, r#test: "élan",
             }
             assert blog.queries.add_sample(given)? == 1
@@ -75,8 +75,8 @@ test "every type reads back as it was written" {
             assert "${row.clock}" == "01:01:01.000001"
             assert row.civil == given.civil
             assert row.at == given.at
-            assert row.roles == given.roles
-            assert row.counts == given.counts
+            assert row.roles == [.Some(.Admin), .Some(.Member)]
+            assert row.counts == [.Some(1), .Some(-2)]
             assert row.span == "1 day 02:00:00"
             assert row.settings == given.settings
             assert row.r#test == "élan"

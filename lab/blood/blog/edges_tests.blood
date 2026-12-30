@@ -87,23 +87,30 @@ test "lists of boxes, bytes and JSON, and a time finer than Postgres keeps" {
             // The last microsecond of a day, which Postgres would round up to 24:00:00.
             let late = std.time.Timestamp { ns: 86399999999999 }
             let given = blog.queries.AddShapeParams {
-                id: 1, centre: "(1.5,-2)", boxes: [.Some("(3,4),(1,2)"), .None], raws: [.Some([0u8, 255u8]), .Some([]), .None], docs: [.Some(std.json.Value.Null), .None, .Some(std.json.Value.parse("[1.10]")?)],
+                id: 1, centre: "(1.5,-2)", boxes: ["(3,4),(1,2)", "(1,1),(0,0)"], raws: [[0u8, 255u8], []], docs: [std.json.Value.Null, std.json.Value.parse("[1.10]")?],
                 paid: decimal.Decimal.parse_exact("-1234.50")?, closes: std.time.utc(late).time, seen: late,
             }
             assert blog.queries.add_shape(given)? == 1
             let .Some(kept) = blog.queries.shape_text(id: 1)? else { assert false; return }
-            assert kept.boxes == "{(3,4),(1,2);NULL}"
-            assert kept.raws == r#"{"\\x00ff","\\x",NULL}"#
-            assert kept.docs == r#"{"null",NULL,[1.10]}"#
+            assert kept.boxes == "{(3,4),(1,2);(1,1),(0,0)}"
+            assert kept.raws == r#"{"\\x00ff","\\x"}"#
+            assert kept.docs == r#"{"null",[1.10]}"#
             assert kept.paid == "-1234.50"
             assert kept.closes == "23:59:59.999999"
             let .Some(row) = blog.queries.get_shape(id: 1)? else { assert false; return }
             assert row.centre == given.centre
-            assert row.boxes == given.boxes.to_vec()
-            assert row.raws == given.raws.to_vec()
-            assert row.docs == given.docs.to_vec()
+            assert row.boxes == [.Some("(3,4),(1,2)"), .Some("(1,1),(0,0)")]
+            assert row.raws == [.Some([0u8, 255u8]), .Some([])]
+            assert row.docs == [.Some(std.json.Value.Null), .Some(std.json.Value.parse("[1.10]")?)]
             assert row.paid == given.paid
             assert row.seen.ns == 86399999999000
+            // In a row, a list may hold a null, and a whole amount of money is sent with its point.
+            assert blog.queries.add_shapes(shapes: [.{ id: 2, centre: "(0,0)", boxes: [.Some("(3,4),(1,2)"), .None], raws: [.None, .Some([92u8])], paid: decimal.Decimal.parse_exact("-7")?, closes: given.closes, seen: late }])? == 1
+            let .Some(second) = blog.queries.get_shape(id: 2)? else { assert false; return }
+            assert second.boxes == [.Some("(3,4),(1,2)"), .None]
+            assert second.raws == [.None, .Some([92u8])]
+            assert second.paid.to_str() == "-7.00"
+            assert second.seen == row.seen
             // A document that is JSON's null can't be told from SQL's inside a row, so it is refused.
             assert (try { blog.queries.add_notes(notes: [.{ id: 1, doc: .Some(std.json.Value.Null) }])? }) is .Err(.Usage)
             assert blog.queries.add_notes(notes: [.{ id: 1, doc: .None }, .{ id: 2, doc: .Some(std.json.Value.parse("{\"a\": null}")?) }])? == 2
