@@ -24,7 +24,7 @@ const name = `clickhouse-${chrono ? "chrono" : "jiff"}`;
 
 const display = "v.to_string() == text";
 const float = (type: string) => `{ let text: ${type} = text.parse().unwrap(); v.to_bits() == text.to_bits() || v.is_nan() && text.is_nan() }`;
-const decimal = "v == text.parse().unwrap()";
+const decimal = `v == text.parse::<reylo::clickhouse::types::${chrono ? "BigDecimal" : "Decimal"}>().unwrap()`;
 const instant = chrono ? `v.naive_utc() == chrono::NaiveDateTime::parse_from_str(text, "%Y-%m-%d %H:%M:%S%.f").unwrap()` : `v == format!("{}Z", text.replace(' ', "T")).parse().unwrap()`;
 const label = "v.label() == text";
 const cases: Record<string, Case> = {
