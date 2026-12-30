@@ -2,6 +2,7 @@ package gen
 
 import (
 	"fmt"
+	"regexp"
 	"strconv"
 	"strings"
 )
@@ -34,13 +35,21 @@ func reyloWith(ctx context.Context, file string, params []reyloCHText) (context.
 	return clickhouse.Context(ctx, clickhouse.WithParameters(texts)), nil
 }
 
-// reyloQuery runs a statement that returns rows.
-func reyloQuery(ctx context.Context, db DBTX, file, query string, params ...reyloCHText) (driver.Rows, error) {
+// reyloQuery runs a statement that returns rows, whose columns at some places have shapes.
+func reyloQuery(ctx context.Context, db DBTX, file, query string, shapes map[int]string, params ...reyloCHText) (driver.Rows, error) {
 	ctx, err := reyloWith(ctx, file, params)
 	if err != nil {
 		return nil, err
 	}
-	return db.Query(ctx, query)
+	rows, err := db.Query(ctx, query)
+	if err != nil {
+		return nil, err
+	}
+	if err := reyloCHShapes(rows, shapes); err != nil {
+		rows.Close()
+		return nil, fmt.Errorf("%s: %w", file, err)
+	}
+	return rows, nil
 }
 
 // reyloExec runs a statement that returns none.
@@ -110,10 +119,10 @@ func reyloCloseRows(rows driver.Rows, err *error) {
 }
 
 // reyloEach runs a statement and yields its rows as they arrive, then its error, if any.
-func reyloEach[T any](ctx context.Context, db DBTX, file, query string, params []reyloCHText, scan func(driver.Rows) (T, error)) iter.Seq2[T, error] {
+func reyloEach[T any](ctx context.Context, db DBTX, file, query string, shapes map[int]string, params []reyloCHText, scan func(driver.Rows) (T, error)) iter.Seq2[T, error] {
 	return func(yield func(T, error) bool) {
 		var zero T
-		rows, err := reyloQuery(ctx, db, file, query, params...)
+		rows, err := reyloQuery(ctx, db, file, query, shapes, params...)
 		if err != nil {
 			yield(zero, err)
 			return
@@ -297,7 +306,7 @@ func clickhouseBody(m *mapper, q query, card, sqlConst string, args []string, co
 	}
 	var b strings.Builder
 	run := func(doc, result, failed, collect string) {
-		fmt.Fprintf(&b, "// Run runs the statement and returns %s.\nfunc (q %s) Run(ctx context.Context, db DBTX) (%s, error) {\n\trows, err := reyloQuery(ctx, db, %q, %s%s)\n\tif err != nil {\n\t\treturn %s, err\n\t}\n\treturn %s(rows, %s)\n}\n\n", doc, queryName, result, q.source, sqlConst, list, failed, collect, scan)
+		fmt.Fprintf(&b, "// Run runs the statement and returns %s.\nfunc (q %s) Run(ctx context.Context, db DBTX) (%s, error) {\n\trows, err := reyloQuery(ctx, db, %q, %s, %s%s)\n\tif err != nil {\n\t\treturn %s, err\n\t}\n\treturn %s(rows, %s)\n}\n\n", doc, queryName, result, q.source, sqlConst, m.clickhouseShapes(cols), list, failed, collect, scan)
 	}
 	switch card {
 	case "none":
@@ -311,12 +320,63 @@ func clickhouseBody(m *mapper, q query, card, sqlConst string, args []string, co
 	case "many":
 		m.file.imports["iter"] = true
 		run("every row", "[]"+rowName, "nil", "reyloCollect")
-		fmt.Fprintf(&b, "// All runs the statement and yields its rows as they arrive.\nfunc (q %s) All(ctx context.Context, db DBTX) iter.Seq2[%s, error] {\n\treturn reyloEach(ctx, db, %q, %s, []reyloCHText{%s}, %s)\n}\n\n", queryName, rowName, q.source, sqlConst, strings.Join(args, ", "), scan)
+		fmt.Fprintf(&b, "// All runs the statement and yields its rows as they arrive.\nfunc (q %s) All(ctx context.Context, db DBTX) iter.Seq2[%s, error] {\n\treturn reyloEach(ctx, db, %q, %s, %s, []reyloCHText{%s}, %s)\n}\n\n", queryName, rowName, q.source, sqlConst, m.clickhouseShapes(cols), strings.Join(args, ", "), scan)
 	default:
 		return "", fmt.Errorf("the statement's cardinality %q is new to this generator", card)
 	}
 	return b.String() + m.clickhouseScan(q, cols), nil
 }
+
+// clickhouseShapes is the shape of each column whose value holds others, by its place, as the Go of a map.
+func (m *mapper) clickhouseShapes(cols []column) string {
+	var shapes []string
+	for i, c := range cols {
+		if t := c.slot.Type; t.Kind == "array" || t.Kind == "struct" {
+			shapes = append(shapes, fmt.Sprintf("%d: %q", i, clickhouseShape(c.slot)))
+		}
+	}
+	if len(shapes) == 0 {
+		return "nil"
+	}
+	return "map[int]string{" + strings.Join(shapes, ", ") + "}"
+}
+
+// clickhouseShape is a column's type as far as its Go type follows it: reyloCHShape's of the type's own text.
+func clickhouseShape(s Slot) string {
+	t, shape := s.Type, s.Type.Label
+	switch {
+	case isMapType(t):
+		shape = "Map(" + clickhouseShape(t.Element.Type.Fields[0]) + ", " + clickhouseShape(t.Element.Type.Fields[1]) + ")"
+	case t.Kind == "array":
+		shape = "Array(" + clickhouseShape(*t.Element) + ")"
+	case t.Kind == "struct":
+		fields := make([]string, len(t.Fields))
+		for i, f := range t.Fields {
+			fields[i] = strconv.Quote(f.Name) + " " + clickhouseShape(f)
+		}
+		shape = "Tuple(" + strings.Join(fields, ", ") + ")"
+	}
+	if s.Nullable {
+		return "Nullable(" + shape + ")"
+	}
+	return shape
+}
+
+// utcTimes says whether each DateTime64 in the type a statement writes for a parameter, {name:Type}, names UTC as its
+// zone. ClickHouse loses the sign of a time in the second before 1970, which only such a type can be given otherwise.
+func utcTimes(sql, name string) bool {
+	_, rest, ok := strings.Cut(sql, "{"+name+":")
+	written, _, _ := strings.Cut(rest, "}")
+	times := dateTimes.FindAllStringSubmatch(written, -1)
+	for _, m := range times {
+		if m[1] == "" {
+			return false
+		}
+	}
+	return ok && len(times) > 0
+}
+
+var dateTimes = regexp.MustCompile(`(?i)datetime(?:64)?\s*(?:\(\s*\d+\s*(?:,\s*(\\?'(?:Etc/)?(?:UTC|UCT|Universal|Zulu)\\?')\s*)?\))?`)
 
 // clickhouseTuple is how a named Tuple is read: into a struct of what clickhouse-go fills, which its fields come from.
 func (m *mapper) clickhouseTuple(t *Type, at place) (r reading, err error) {
@@ -398,7 +458,7 @@ func (m *mapper) clickhouseWriter(s Slot, goType, where string) (string, error) 
 		}
 		return m.helper("reyloCHDate") + "(" + between() + ")", nil
 	case "instant":
-		return fmt.Sprintf("%s(%d, %s)", m.helper("reyloCHTime"), max(t.seconds(), 0), between()), nil
+		return fmt.Sprintf("%s(%d, %s, %t)", m.helper("reyloCHTime"), max(t.seconds(), 0), between(), m.utc), nil
 	case "array":
 		if isMapType(t) {
 			f := t.Element.Type.Fields

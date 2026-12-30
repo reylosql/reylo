@@ -91,6 +91,7 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 		}
 		params = append(params, line+fmt.Sprintf("\t%s %s\n", field, t))
 		if p.target == chLib {
+			m.utc = utcTimes(q.desc.SQL, prm.Name)
 			write, err := m.clickhouseWriter(prm, m.reads["parameter :"+prm.Name].typ, fmt.Sprintf("parameter :%s", prm.Name))
 			if err != nil {
 				return nil, err
@@ -924,6 +925,7 @@ func emitPackage(p *pkg) ([]byte, error) {
 	case pgx:
 		return emitPgxPackage(p)
 	case chLib:
+		p.uses["reyloCHShapes"] = true
 		return emitPackageOn(p, clickhouseBase, "context", "errors", "fmt", "iter", "github.com/ClickHouse/clickhouse-go/v2", "github.com/ClickHouse/clickhouse-go/v2/lib/driver")
 	}
 	return emitPackageOn(p, sqlBase, "context", "database/sql", "errors", "iter")

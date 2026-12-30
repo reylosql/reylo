@@ -46,7 +46,7 @@ func newPkg(name string, t target) *pkg {
 		shared = append(shared, "Queued", "ErrNotRun")
 	} else {
 		if t == chLib {
-			shared = append(shared, "ErrNoRows", "reyloCHEntries", "errReyloCHKeys", "reyloCHText", "reyloCHEscapes", "reyloWith", "reyloQuery", "reyloExec", "clickhouse")
+			shared = append(shared, "ErrNoRows", "reyloCHEntries", "errReyloCHKeys", "reyloCHText", "reyloCHEscapes", "reyloCHToken", "reyloCHShape", "reyloWith", "reyloQuery", "reyloExec", "clickhouse")
 		}
 		shared = append(shared, "ErrTooManyRows", "reyloExactlyOne", "reyloCollect", "reyloCloseRows")
 	}
@@ -149,6 +149,7 @@ type mapper struct {
 	lists     []list              // the types of the values its parameters, columns and fields allow
 	casts     map[string][]string // the schemas the parameter being written is held to, its members' by name
 	reads     map[string]reading  // how each ClickHouse value is read, by where it stands
+	utc       bool                // whether the ClickHouse parameter being written names UTC in each time of its type
 }
 
 // list is the type of the values one name of a statement allows, before a number told it from

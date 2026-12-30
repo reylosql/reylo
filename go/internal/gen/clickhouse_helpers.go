@@ -311,16 +311,23 @@ func reyloCHDate(first, last string) func(time.Time, bool) (string, error) {
 	}
 }
 `},
-	"reyloCHTime": {imports: []string{"fmt", "math", "time"}, src: `// reyloCHTime writes a time as its seconds since 1970, which no time zone changes, cut to digits of a second and never
+	"reyloCHTime": {imports: []string{"errors", "fmt", "math", "time"}, needs: []string{"reyloCHQuoted"}, src: `// reyloCHTime writes a time as its seconds since 1970, which no time zone changes, cut to digits of a second and never
 // rounded up, or is an error for one its type doesn't hold, which ClickHouse would read as another.
-func reyloCHTime(digits int, first, last string) func(time.Time, bool) (string, error) {
+func reyloCHTime(digits int, first, last string, utc bool) func(time.Time, bool) (string, error) {
 	from, _ := time.Parse(time.RFC3339Nano, first)
 	to, _ := time.Parse(time.RFC3339Nano, last)
-	return func(v time.Time, _ bool) (string, error) {
+	return func(v time.Time, top bool) (string, error) {
 		tick := int64(math.Pow10(9 - digits))
 		seconds, ticks := v.Unix(), int64(v.Nanosecond())/tick
 		if cut := time.Unix(seconds, ticks*tick); cut.Before(from) || cut.After(to) {
 			return "", fmt.Errorf("%s is not from %s to %s, as its type's times are", v.UTC().Format(time.RFC3339Nano), first, last)
+		}
+		if seconds == -1 && ticks > 0 {
+			// ClickHouse reads -0.5 as half a second after 1970, and a date and time in the type's own zone.
+			if !utc {
+				return "", errors.New("it is in the second before 1970, which ClickHouse reads right only for a type that names UTC, as DateTime64(3, 'UTC') does")
+			}
+			return reyloCHQuoted(fmt.Sprintf("1969-12-31 23:59:59.%0*d", digits, ticks), top), nil
 		}
 		sign := ""
 		if seconds < 0 {
@@ -371,6 +378,85 @@ func reyloCHMap[K comparable, V any](key func(K, bool) (string, error), value fu
 		slices.Sort(texts)
 		return "{" + strings.Join(texts, ",") + "}", nil
 	}
+}
+`},
+	"reyloCHShapes": {imports: []string{"fmt", "github.com/ClickHouse/clickhouse-go/v2/lib/driver", "regexp", "strconv", "strings"}, src: `// reyloCHShapes holds the columns at some places to the types this code was generated for. clickhouse-go converts a
+// number inside another value to its field's type whatever it holds, and passes over a tuple's field it has no place for.
+func reyloCHShapes(rows driver.Rows, want map[int]string) error {
+	columns := rows.ColumnTypes()
+	for i, shape := range want {
+		if i >= len(columns) {
+			return fmt.Errorf("the statement returned %d columns, fewer than when this code was generated: generate it again", len(columns))
+		}
+		if got := columns[i].DatabaseTypeName(); reyloCHShape(got) != shape {
+			return fmt.Errorf("column %q is %s, not the %s it was when this code was generated: generate it again", columns[i].Name(), got, shape)
+		}
+	}
+	return nil
+}
+
+var reyloCHToken = regexp.MustCompile("\x60(?:[^\x60\\\\]|\\\\.)*\x60|'(?:[^'\\\\]|\\\\.)*'|[A-Za-z_0-9.]+|[(),=-]")
+
+// reyloCHShape is a type's text without what its Go type doesn't turn on: an enum's labels, a decimal's digits, a time's
+// digits and zone, and LowCardinality.
+func reyloCHShape(name string) string {
+	tokens, at := reyloCHToken.FindAllString(name, -1), 0
+	next := func() string {
+		if at < len(tokens) {
+			at++
+			return tokens[at-1]
+		}
+		return ""
+	}
+	peek := func(n int) string {
+		if at+n < len(tokens) {
+			return tokens[at+n]
+		}
+		return ""
+	}
+	var read func() string
+	read = func() string {
+		outer := next()
+		if peek(0) != "(" {
+			return outer
+		}
+		next()
+		switch outer {
+		case "Array", "Map", "Nullable", "LowCardinality", "Tuple", "Nested":
+			var parts []string
+			for {
+				field := ""
+				if after := peek(1); after != "(" && after != ")" && after != "," && after != "" {
+					if field = next(); field[0] == '\x60' {
+						field = strings.NewReplacer("\\\x60", "\x60", "\\\\", "\\").Replace(field[1 : len(field)-1])
+					}
+					field = strconv.Quote(field) + " "
+				}
+				parts = append(parts, field+read())
+				if next() != "," {
+					break
+				}
+			}
+			switch inner := strings.Join(parts, ", "); outer {
+			case "LowCardinality":
+				return inner
+			case "Nested":
+				return "Array(Tuple(" + inner + "))"
+			default:
+				return outer + "(" + inner + ")"
+			}
+		}
+		for depth := 1; depth > 0; {
+			switch next() {
+			case "(":
+				depth++
+			case ")", "":
+				depth--
+			}
+		}
+		return outer
+	}
+	return read()
 }
 `},
 }
