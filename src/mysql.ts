@@ -296,9 +296,9 @@ const kindOf = (server: Server): Kind => ({
   }),
 });
 
-/** The transactions a server has run, by their GTIDs, which it has where `gtid_mode` is on. */
+/** The transactions a server has run, by their GTIDs, which each has where `gtid_mode` is on. One that is off may still list those from before. */
 const progress: Progress = {
-  position: async (primary) => (await primary["query"]("select @@global.gtid_executed as at"))[0][0]?.at || undefined,
+  position: async (primary) => (await primary["query"]("select if(@@global.gtid_mode like 'ON%', @@global.gtid_executed, '') as at"))[0][0]?.at || undefined,
   reached: async (c, position) => (await c["query"]("select wait_for_executed_gtid_set(?, ?) as late", [position, WAIT_MS / 1000]))[0][0].late === 0,
 };
 
@@ -454,7 +454,7 @@ function open(...args: any[]): Database {
     ending?.catch(() => {}) ??
     (ending = held(() => [
       (async () => {
-        const busy = () => [...under, ...[...choosing.calls].map(({ over }) => over), ...asking, ...standbys.flatMap((r) => [...r.asking])];
+        const busy = () => [...under, ...[...choosing.calls].filter((call) => !call.found).map(({ settled }) => settled), ...asking, ...standbys.flatMap((r) => [...r.asking])];
         for (let all = busy(); all.length; all = busy()) await Promise.all(all);
         await Promise.all([pool["end"](), ...standbys.map((r) => r.client["end"]())]);
       })(),

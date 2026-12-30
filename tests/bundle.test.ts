@@ -113,7 +113,7 @@ test("each adapter's bundle of one query is within its budget", async () => {
 });
 
 /** What each of Reylo's own drivers adds to the client it is made on, which the bundle leaves out. */
-const OWN: Record<string, readonly [minified: number, gzipped: number]> = { postgres: [45200, 18600], mysql: [55700, 22800], sqlite: [33800, 14100] };
+const OWN: Record<string, readonly [minified: number, gzipped: number]> = { postgres: [45400, 18600], mysql: [55700, 22800], sqlite: [33800, 14100] };
 test("what each of Reylo's own drivers adds to its client is within its budget", async () => {
   for (const [name, [minified, gzipped]] of Object.entries(OWN)) {
     const code = `import { sql } from "reylo/${name}";\nimport getUser from "get_user.sql";\nexport const go = () => sql.run(getUser, { id: 1 });`;

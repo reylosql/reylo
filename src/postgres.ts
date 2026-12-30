@@ -13,7 +13,7 @@ import { logQueries } from "./log-postgres.ts";
 import { steady } from "./lost.ts";
 import { ownMethods } from "./own-methods.ts";
 import { postgresJsKind } from "./postgres-js-kind.ts";
-import { Choosing, replicated, silent, WAIT_MS, type Lease, type Progress, type Standby } from "./replicas.ts";
+import { Choosing, replicated, WAIT_MS, type Lease, type Progress, type Standby } from "./replicas.ts";
 import type { RunsStandard } from "./standard-query.ts";
 import type { StreamOptions, Streams } from "./stream.ts";
 import { givingBack, Scope, scopeOf, type Call } from "./scope.ts";
@@ -236,6 +236,13 @@ const leasing = (client: AnyClient): (() => Promise<Lease>) => {
   };
 };
 
+/** Settles with `work`, or once `seconds` have passed. */
+const within = (work: Promise<unknown>, seconds?: number | null): Promise<unknown> => {
+  if (seconds == null) return work;
+  const { promise, resolve } = Promise.withResolvers<unknown>(), timer = setTimeout(resolve, seconds * 1000);
+  return Promise.race([work, promise]).finally(() => clearTimeout(timer));
+};
+
 function open(...args: any[]): Database {
   natives();
   const [url, options] = openedWith(args);
@@ -258,20 +265,22 @@ function open(...args: any[]): Database {
     const client = connect(at) as AnyClient;
     return { client, lease: leasing(client), methods: { ...steady(adapt(kind, client)), stream: streamed(client) } };
   });
-  const { end, close } = c, choosing = new Choosing(), last = leasing(c), pools = [{ client: c, end, close }, ...standbys.map(({ client }) => ({ client, end: client["end"], close: client["close"] }))];
-  c.end = (o?: unknown) => {
+  const { end, close } = c, choosing = new Choosing(), last = leasing(c), others = standbys.map(({ client }) => ({ end: client["end"].bind(client), close: client["close"].bind(client) }));
+  c.end = (o?: { timeout?: number | null }) => {
     choosing.ended = true;
     // postgres.js takes nothing new from here on, but for what a connection it has already lent runs.
     for (const call of choosing.calls) {
-      if (call.last) continue;
+      if (call.found || call.last) continue;
       const own = (call.last = last());
       // Past its deadline, an end leaves it none.
-      own.then((own) => call.over.then(() => own.release())).catch(() => {});
+      own.then((own) => call.settled.then(() => own.release())).catch(() => {});
     }
-    return held(() => pools.map(({ client, end }, i) => end.call(client, i && silent(standbys[i - 1]!) ? { timeout: 0 } : o))).finally(() => quiet.forEach((stop) => stop()));
+    // A replica is left once nothing is open on it, or once these are over: what it still holds then is what it never answered.
+    const left = (close: () => Promise<unknown>) => within(Promise.race([choosing.all("over"), choosing.all("settled").then(close)]), o?.timeout);
+    return held(() => [end.call(c, o), ...others.map(({ end, close }) => left(close).then(() => end({ timeout: 0 })))]).finally(() => quiet.forEach((stop) => stop()));
   };
   // It ends no pool: a connection opened after it stays open.
-  c.close = () => held(() => [Promise.all([...choosing.calls].map(({ over }) => over)).then(() => Promise.all(pools.map(({ client, close }) => close.call(client))))]);
+  c.close = () => held(() => [choosing.all("settled").then(() => Promise.all([close.call(c), ...others.map(({ close }) => close())]))]);
   if (Symbol.asyncDispose) Reflect.set(c, Symbol.asyncDispose, () => c.end());
   for (const { client } of standbys) beginning(client);
   return dress(c, standbys.length ? replicated(c, primary, standbys, progress, staleReads, choosing) : primary);
@@ -306,12 +315,12 @@ export const Database: Open = /* @__PURE__ */ Object.assign(function Database(..
  */
 function unnamed(url: string): postgres.Options<any> {
   const [, login = "", hosts = "", database, query] = /^\w+:\/\/(?:([^/?]*)@)?([^/?]*)(?:\/([^?]*))?(?:\?(.*))?$/.exec(url) ?? [], asked = new URLSearchParams(query);
-  const { env } = process, user = login.split(":", 1)[0] || asked.get("user") ? undefined : (env["USER"] ?? env["USERNAME"]);
+  const { env } = process, given = decodeURIComponent(login.split(":", 1)[0]!), user = given || asked.get("user") || env["USER"] || env["USERNAME"];
   return {
     ...(!hosts && !asked.get("host") && { host: "localhost" }),
     ...(!/:\d+(?:,|$)/.test(hosts) && !asked.get("port") && { port: 5432 }),
-    ...(user && { user }),
-    ...(!database && !asked.get("dbname") && env["PGDATABASE"] && { database: user ?? decodeURIComponent(login.split(":", 1)[0] || asked.get("user")!) }),
+    ...(!given && user && { user }),
+    ...(!database && !asked.get("dbname") && user && env["PGDATABASE"] && { database: user }),
   };
 }
 

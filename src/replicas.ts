@@ -64,25 +64,39 @@ function shared<T>(ask: () => Promise<T>): () => Promise<T> {
   return () => (!now ? start() : (next ??= now.then(() => {}, () => {}).then(() => ((next = undefined), start()))));
 }
 
-/** Whether a replica was last found to answer nothing, so that nobody waits for it to close. */
-export const silent = (r: { skipUntil?: number }): boolean => (r.skipUntil ?? 0) > performance.now();
-
-/** A call that has yet to find its server. */
+/** A call that may run on a replica. */
 export type Choice = {
-  /** Settles once it is done choosing. */
+  /** Whether its server has heard of it, and it needs no other. */
+  found: boolean;
+  /** Settles then. */
+  readonly settled: Promise<void>;
+  /** Settles once it is over. */
   readonly over: Promise<void>;
+  /** Says that its server has heard of it. */
+  settle(): void;
   done(): void;
   /** A connection of the primary's for it alone, where the primary's pool takes nothing new since the client is ending. */
   last?: Promise<Lease>;
 };
-/** The calls neither the primary's pool nor a replica's has heard of. A client that ends takes no more of them, and sees these through. */
+/** The calls under way that may run on a replica. A client that ends takes no more of them, and sees these through. */
 export class Choosing {
   readonly calls = new Set<Choice>();
   ended = false;
   enter(): Choice {
-    const { promise: over, resolve } = Promise.withResolvers<void>(), call: Choice = { over, done: () => void (this.calls.delete(call), resolve()) };
+    const at = Promise.withResolvers<void>(), end = Promise.withResolvers<void>();
+    const call: Choice = {
+      found: false,
+      settled: at.promise,
+      over: end.promise,
+      settle: () => void ((call.found = true), at.resolve()),
+      done: () => void (call.settle(), this.calls.delete(call), end.resolve()),
+    };
     this.calls.add(call);
     return call;
+  }
+  /** Settles once each call under way has found its server, or is over. */
+  all(what: "settled" | "over"): Promise<unknown> {
+    return Promise.all([...this.calls].map((call) => call[what]));
   }
 }
 
@@ -101,7 +115,7 @@ export function replicated(client: AnyClient, primary: Methods, replicas: readon
   const main = <T>(call: Choice, f: (methods: Methods) => T): T | Promise<T> => {
     if (call.last) return call.last.then((own) => f(own.methods));
     const sent = f(primary);
-    call.done();
+    call.settle();
     return sent;
   };
   const position = shared(() => progress.position(client).catch(() => undefined));
@@ -114,7 +128,7 @@ export function replicated(client: AnyClient, primary: Methods, replicas: readon
   const missed = (r: Standby, error: unknown): void => {
     const lost = unreachable(error);
     if (!lost && !REFUSED.has(codeOf(error))) throw error;
-    if (lost && !choosing.ended) r.skipUntil = performance.now() + SKIP_MS;
+    if (lost) r.skipUntil = performance.now() + SKIP_MS;
   };
   /** Whether a call goes to a replica where one can take it. One already aborted asks no server anything. */
   const reads = (readOnly: unknown, signal?: AbortSignal): boolean => readOnly === true && !signal?.aborted && !choosing.ended;
@@ -185,7 +199,7 @@ export function replicated(client: AnyClient, primary: Methods, replicas: readon
     if (c) {
       let begun = false, lost = false;
       try {
-        return await c.methods["transaction"]((tx: any) => ((begun = true), f(tx)), start);
+        return await c.methods["transaction"]((tx: any) => ((begun = true), call.settle(), f(tx)), start);
       } catch (error) {
         lost = unreachable(error);
         if (begun || !(lost || REFUSED.has(codeOf(error)))) throw error;
@@ -212,7 +226,7 @@ export function replicated(client: AnyClient, primary: Methods, replicas: readon
       signal?.addEventListener("abort", abort, { once: true });
       // Asked for before anything else happens, so that its server has heard of it.
       let next = rows.next();
-      if (!last) call.done();
+      if (!last) call.settle();
       try {
         for (let row = await next; !row.done; row = await next) {
           yield row.value;

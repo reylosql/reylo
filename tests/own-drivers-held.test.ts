@@ -178,31 +178,68 @@ for (const { name, skip, open } of databases) {
     }
   });
 
-  on("a replica that falls silent holds up no end", async (_, url) => {
-    const at = new URL(url), to = Number(at.port), sockets = new Set<{ destroy(): void }>();
-    let silent = false;
+  /** A replica made of the server itself: functions its sessions find before Postgres's own say that it is one, and how far it has got. */
+  const standby = async (sql: any, url: string, at = "pg_current_wal_flush_lsn()") => {
+    await sql.unsafe(`create schema if not exists s; create or replace function s.pg_is_in_recovery() returns boolean language sql as 'select true'; create or replace function s.pg_last_wal_replay_lsn() returns pg_lsn language sql as $$ select ${at} $$`);
+    const own = new URL(url);
+    own.searchParams.set("search_path", "s,pg_catalog,public");
+    return own;
+  };
+  const where: any = defineQuery({ dialect: "postgres", source: "where.sql", sql: "select current_setting('search_path') as at from generate_series(1, 300)", params: [], marks: [], columns: [["at", "text"]], readOnly: true } as never), onReplica = "s,pg_catalog,public";
+
+  if (pg) on("a replica that falls silent holds up no end", async (sql, url) => {
+    const replica = await standby(sql, url), to = Number(replica.port), sockets = new Set<{ destroy(): void }>();
+    let unheard: (() => void) | undefined;
     const proxy = createServer((client) => {
-      const server = connect(to, at.hostname);
+      const server = connect(to, replica.hostname);
       sockets.add(client).add(server);
-      client.on("data", (d) => silent || server.write(d)).on("error", () => {}).on("close", () => server.destroy());
-      server.on("data", (d) => silent || client.write(d)).on("error", () => {}).on("close", () => client.destroy());
+      client.on("data", (d) => (unheard ? unheard() : server.write(d))).on("error", () => {}).on("close", () => server.destroy());
+      server.on("data", (d) => unheard || client.write(d)).on("error", () => {}).on("close", () => client.destroy());
     }).listen(0, "127.0.0.1");
     await new Promise((done) => proxy.once("listening", done));
-    at.port = String((proxy.address() as AddressInfo).port);
-    const all: any = defineQuery({ dialect: name, source: "all.sql", sql: "select 1 as one", params: [], marks: [], columns: [["one", "int"]], readOnly: true } as never), options = { replicas: [at.href], staleReads: true };
+    replica.port = String((proxy.address() as AddressInfo).port);
     try {
-      const sql: any = pg ? new Postgres(url, { ...options, staleReads: false, cancel_timeout: 1 }) : new Mysql(url, options);
-      if (pg) await sql.run(all);
-      silent = pg;
-      const asked = sql.run(all);
-      await sleep(20);
-      const ended = sql.end().then(() => "ended");
-      assert.equal((await asked).length, 1);
-      assert.equal(await Promise.race([ended, sleep(6000, "still open")]), "ended");
+      const own: any = new Postgres(url, { replicas: [replica.href] });
+      assert.equal((await own.run(where))[0].at, onReplica);
+      const asked = new Promise<void>((done) => (unheard = done)), read = own.run(where);
+      await asked;
+      const ended = own.end().then(() => "ended");
+      assert.notEqual((await read)[0].at, onReplica);
+      assert.equal(await Promise.race([ended, sleep(1000, "still open")]), "ended");
     } finally {
       for (const socket of sockets) socket.destroy();
       proxy.close();
     }
+  });
+
+  if (pg) on("what runs on a replica holds no connection another call of an ending client needs", async (sql, url) => {
+    const replicas = [(await standby(sql, url)).href];
+    const holders = [
+      (own: any, f: () => Promise<number>) => own.transaction({ readOnly: true }, async (tx: any) => { assert.equal((await tx.run(where))[0].at, onReplica); return f(); }),
+      async (own: any, f: () => Promise<number>) => { let rows = 0; for await (const row of own.stream(where)) { assert.equal(row.at, onReplica); rows ||= await f(); } return rows; },
+    ];
+    await Promise.all(holders.map(async (holder) => {
+      const own: any = new Postgres(url, { max: 1, replicas });
+      let ended: Promise<void> | undefined;
+      // The replica's one connection is taken, so the read falls back on the primary once the client is ending.
+      const rows = await holder(own, async () => { const read = own.run(where); ended = own.end(); return (await read).length; });
+      assert.equal(rows, 300);
+      await ended;
+    }));
+  });
+
+  if (pg) on("a loop left between two rows on a replica that is gone holds up no end", async (sql, url) => {
+    const own: any = new Postgres(url, { replicas: [(await standby(sql, url)).href] }), rows = own.stream(where)[Symbol.asyncIterator]();
+    assert.equal((await rows.next()).value.at, onReplica);
+    const ended = own.end().then(() => "ended");
+    assert.ok((await sql`select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid() and state <> 'idle'`).length);
+    assert.equal(await Promise.race([ended, sleep(3000, "still open")]), "ended");
+  });
+
+  if (!pg) on("a server that once numbered its transactions, and no longer does, says nothing of how far it is", async (sql, url) => {
+    if ((await sql`select @@global.gtid_mode as mode`)[0].mode === "OFF") await sql.query("set global gtid_purged = concat('+', uuid(), ':1')");
+    const read: any = defineQuery({ dialect: "mysql", source: "r.sql", sql: "select 1 as x", params: [], marks: [], columns: [["x", "int"]], readOnly: true } as never), own: any = new Mysql(url, { replicas: [url] });
+    try { assert.equal(Number((await own.run(read))[0].x), 1); } finally { await own.end(); }
   });
 
   on("a reserved connection is itself after a transaction on it", async (sql) => {
