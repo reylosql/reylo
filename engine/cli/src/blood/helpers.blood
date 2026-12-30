@@ -299,9 +299,11 @@ priv fn reylo_money(v: sql.Val) -> decimal.Decimal fails { sql.Error } {
     try { decimal.Decimal.parse_exact("$sign$amount")? } catch { _ => fail sql.Error.Decode }
 }
 
-/// `$0,0001234.50`: a locale with another symbol, or where a comma starts the cents, refuses it.
+/// `$0,0001234.0`: a locale with another symbol, or where a comma starts the cents, refuses it, the
+/// second for its point, which every amount has.
 priv fn reylo_money_text(d: decimal.Decimal) -> str {
     let s = d.to_str()
+    if !s.contains(".") { s.push(".0") }
     if s.starts_with("-") { "-$$0,000${s[1..s.len()]}" } else { "$$0,000$s" }
 }
 

@@ -9,7 +9,7 @@ use std::collections::BTreeSet;
 const ANY_JSON: &str = "std.json.Value";
 
 /// Blood's integer for each JSON Schema format.
-const INTEGERS: [(&str, &str); 8] = [("int8", "i8"), ("int16", "i16"), ("int32", "i32"), ("int64", "i64"), ("uint8", "u8"), ("uint16", "u16"), ("uint32", "u32"), ("uint64", "u64")];
+const INTEGERS: [(&str, &str); 9] = [("int8", "i8"), ("int16", "i16"), ("int32", "i32"), ("int64", "i64"), ("uint8", "u8"), ("uint16", "u16"), ("uint32", "u32"), ("uint64", "u64"), ("sqlite-integer", "i64")];
 
 /// How a value is read from the driver's `sql.Val`.
 #[derive(Clone)]
@@ -572,7 +572,11 @@ mod tests {
         let text = Module { codecs: BloodCodecs { decimal: Some(BloodDecimal::Text), ..Default::default() }, ..Default::default() }.json("N", &schema);
         assert_eq!(text.unwrap(), "std.json.Value");
         assert_eq!(Module { sending: true, ..Default::default() }.json("N", &schema).unwrap(), "std.json.Value");
-        assert_eq!(Module::default().json("N", &json!({"type": "integer", "format": "int16"})).unwrap(), "i16");
+        for (format, blood) in [("int16", "i16"), ("sqlite-integer", "i64"), ("another", "std.json.Value")] {
+            assert_eq!(Module::default().json("N", &json!({"type": "integer", "format": format})).unwrap(), blood);
+        }
+        // A string's format Reylo doesn't read stays text.
+        assert_eq!(Module::default().json("N", &json!({"type": "string", "format": "postgres-date", "pattern": "^x$"})).unwrap(), "str");
     }
 
     #[test]
