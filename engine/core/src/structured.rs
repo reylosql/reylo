@@ -2236,6 +2236,7 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
         // The column list against the table: only once the database took every type.
         if probe.diagnostics.is_empty() {
             analysis.diagnostics.extend(check_table(f, sql, &fields, table, &probe.domains, dialect));
+            analysis.diagnostics.extend(read_left_out(f, sql, table, dialect, text));
         }
         // The domains the members' types name, with their bases, as a parameter's own are: the run
         // time reads a member by its base (an array of a domain over an array holds whole arrays).
@@ -2687,6 +2688,53 @@ fn check_table(f: &Found, sql: &str, fields: &[Field], columns: &[TableColumn], 
         if c.not_null && !c.has_default && !c.generated && !f.members.iter().any(|m| same(&c.name, &m.name)) {
             at(f.head, format!("{table}.{} is not null and has no default, and the column list leaves it out, so every insert would fail: add `{} <type> not null` to the list.", c.name, c.name));
         }
+    }
+    out
+}
+
+/// Each place where a MySQL upsert reads, by its rows' name, a member whose key a row may leave out for its
+/// column's default. The insert is written again without the member, and the rows it reads have NULL there, so
+/// `on duplicate key update role = n.role` would store that. VALUES(role) is what the insert would store.
+fn read_left_out(f: &Found, sql: &str, columns: &[TableColumn], dialect: Dialect, text: lex::MysqlText) -> Vec<Diagnostic> {
+    let left_out: Vec<&Member> = f.members.iter().filter(|m| m.omittable() && column_of(columns, &m.name, dialect).is_some_and(|c| c.has_default)).collect();
+    if dialect != Dialect::Mysql || !f.insert || left_out.is_empty() {
+        return Vec::new();
+    }
+    let Ok(lexed) = read_as(sql, dialect, text) else { return Vec::new() };
+    // What follows the rows, past its comments and strings.
+    let mut rest = Text::new();
+    let mut i = f.region.1;
+    while let Some(c) = sql[i..].chars().next() {
+        if let Some(&(_, end)) = lexed.opaque.iter().find(|&&(s, _)| s == i && c != '`') {
+            rest.push((' ', i, end));
+            i = end;
+        } else {
+            rest.push((c, i, i + c.len_utf8()));
+            i += c.len_utf8();
+        }
+    }
+    let Ok(toks) = tokens(&rest, (f.region.1, sql.len())) else { return Vec::new() };
+    let name = |t: &Token| match &t.tok {
+        Tok::Word(name) | Tok::Name(name) => Some(name.clone()),
+        _ => None,
+    };
+    let alias = alias_of(f, dialect);
+    let rows = alias.strip_prefix('`').and_then(|a| a.strip_suffix('`')).map_or(alias.clone(), |a| a.replace("``", "`"));
+    let mut out = Vec::new();
+    for (k, w) in toks.windows(3).enumerate() {
+        let qualified = k > 0 && toks[k - 1].tok == Tok::Punct('.');
+        if qualified || w[1].tok != Tok::Punct('.') || !name(&w[0]).is_some_and(|n| n.eq_ignore_ascii_case(&rows)) {
+            continue;
+        }
+        let Some(m) = name(&w[2]).and_then(|n| left_out.iter().find(|m| m.name.eq_ignore_ascii_case(&n))) else { continue };
+        let read = &sql[w[0].start..w[2].end];
+        out.push(Diagnostic {
+            message: format!("A row may leave the key `{}` out, and `{read}` is NULL then, not the column's default: write `values({})`, which is the value the insert would store.", m.name, &sql[w[2].start..w[2].end]),
+            start: w[0].start,
+            length: w[2].end - w[0].start,
+            code: TABLE_CODE,
+            server_code: None,
+        });
     }
     out
 }
@@ -3204,6 +3252,27 @@ mod tests {
         let server = &mariadb();
         let expanded = expand(sql, find(sql, Dialect::Mysql, server).unwrap(), Dialect::Mysql, server);
         assert!(expanded.sql.contains("WHEN NULLIF(`reylo.j`.`a`, 'null') IS NOT NULL AND NULLIF(`reylo.j`.`b`, 'null') IS NOT NULL THEN 1"));
+    }
+
+    #[test]
+    fn a_mysql_upsert_reads_no_member_that_a_row_may_leave_out() {
+        let column = |name: &str, has_default: bool| TableColumn { name: name.into(), base: "varchar".into(), written: "varchar(9)".into(), not_null: false, has_default, generated: false, always: false, default: None, inherited: false, collation: None };
+        let columns = [column("id", false), column("role", true), column("Bio", true), column("note", false)];
+        let read = |sql: &str| {
+            let f = one(sql, Dialect::Mysql);
+            read_left_out(&f, sql, &columns, Dialect::Mysql, lex::MysqlText::default()).iter().map(|d| sql[d.start..d.start + d.length].to_string()).collect::<Vec<_>>()
+        };
+        let list = "::rows(id int not null, role? varchar(9) not null, bio varchar(9), note varchar(9))";
+        let upsert = |after: &str| format!("insert into t :p{list} {after}");
+        assert_eq!(read(&upsert("on duplicate key update role = p.role, bio = `P` . `bio`, note = p.note, id = p.id")), ["p.role", "`P` . `bio`"]);
+        assert_eq!(read(&upsert("as `n w` on duplicate key update role = concat(`n w`.role, 'p.role', \"n.role\") -- n.role isn't")), ["`n w`.role"]);
+        assert!(read(&upsert("on duplicate key update role = values(role), bio = t.bio, note = x.p.role /* p.role */")).is_empty());
+        assert!(read(&upsert("as n on duplicate key update role = p.role")).is_empty());
+        // A member that every row gives has its value there.
+        assert!(read("insert into t :p::rows(id int not null, role varchar(9) not null) on duplicate key update role = p.role").is_empty());
+        let sql = upsert("on duplicate key update role = p.role");
+        let d = read_left_out(&one(&sql, Dialect::Mysql), &sql, &columns, Dialect::Mysql, lex::MysqlText::default());
+        assert_eq!(d[0].message, "A row may leave the key `role` out, and `p.role` is NULL then, not the column's default: write `values(role)`, which is the value the insert would store.");
     }
 
     #[test]
