@@ -1,7 +1,7 @@
 namespace app.tests
 
 test "a post is written and read back" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
         let pool = sql.pg.Pool.open_url(std.sys.Env.var("DATABASE_URL").unwrap_or("postgres://localhost:5432/reylo_example"))?
         defer pool.close()
         provide { sql.pg.Pooled(pool) } {

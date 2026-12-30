@@ -18,7 +18,7 @@ Generate the module, then call the query:
 let user = app.queries.get_user(id: 1)?   // Option<GetUserRow>
 ```
 
-The generated code runs on Blood's `sql` package, on Postgres, MySQL, and SQLite. The examples below use this Postgres schema:
+The generated code runs on Blood's `sql` package, on Postgres, MySQL, SQLite, and SQL Server. The examples below use this Postgres schema:
 
 <Details summary="View the schema behind the examples" id="schema">
 
@@ -65,10 +65,11 @@ create table bookings (
 
 ## Setup
 
-To use Reylo in Blood, you need Blood 0.0.26 and a dev database:
+To use Reylo in Blood, you need Blood 0.0.28 and a dev database:
 
 - **Postgres** 14 to 19
-- **MySQL** 8.0.38 or later
+- **MySQL** 8.0.38 or later, on Blood 0.0.26, the last its driver compiles on
+- **SQL Server** 2022
 - **SQLite**
 
 <div className="dk-steps">
@@ -90,17 +91,18 @@ Then add the packages the generated code uses:
 ```blood tab="Postgres" title="package.blood"
 Package {
     name: "app"
-    toolchain: "0.0.26"
+    toolchain: "0.0.28"
     caps: [.Clock, .Fs, .Net, .Random, .Env, .Stdio]
     deps: [
+        Dep { name: "crypto", source: .Blood }
         Dep { name: "decimal", source: .Blood }
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "tls", source: .Blood, caps: [.Fs] }
         Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
     ]
     grants: [
-        Grant { via: ["sql.pg", "pg"], caps: [.Clock, .Fs, .Net, .Random] }
-        Grant { via: ["sql.pg", "tls"], caps: [.Fs] }
-        Grant { via: ["sql.pg", "pg", "tls.io"], caps: [.Fs, .Net] }
+        Grant { source: .Blood, via: ["sql.pg", "pg"], caps: [.Clock, .Fs, .Net, .Random] }
+        Grant { source: .Blood, via: ["sql.pg", "pg", "tls.io"], caps: [.Fs, .Net] }
     ]
 }
 ```
@@ -125,13 +127,13 @@ Package {
 ```blood tab="SQLite" title="package.blood"
 Package {
     name: "app"
-    toolchain: "0.0.26"
-    caps: [.Clock, .Fs, .Stdio]
+    toolchain: "0.0.28"
+    caps: [.Clock, .Fs, .Random, .Stdio]
     deps: [
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
-        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Stdio] }
+        Dep { name: "sql.sqlite", source: .Blood, caps: [.Clock, .Fs, .Random, .Stdio] }
     ]
-    grants: [Grant { via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Stdio] }]
+    grants: [Grant { source: .Blood, via: ["sql.sqlite", "bsqlite"], caps: [.Clock, .Fs, .Random, .Stdio] }]
 }
 ```
 
@@ -170,12 +172,16 @@ A build with no database works too, from the analysis Reylo keeps in `reylo/.cac
 Open a pool and provide it. Every query runs on the `sql.Db` around it:
 
 ```blood title="main.blood"
-let pool = sql.pg.Pool.open_url("postgres://localhost:5432/app")?
-defer pool.close()
-provide { sql.pg.Pooled(pool) } {
-    let user = app.queries.get_user(id: 1)?
+provide { crypto.Unaudited, tls.Unaudited } {
+    let pool = sql.pg.Pool.open_url("postgres://localhost:5432/app")?
+    defer pool.close()
+    provide { sql.pg.Pooled(pool) } {
+        let user = app.queries.get_user(id: 1)?
+    }
 }
 ```
+
+Blood's own TLS is unaudited, as its name says. For a server without TLS, provide `tls.Disabled`.
 
 ### Results
 
@@ -396,6 +402,24 @@ let _ = app.queries.set_perms(perms: [.Read, .Admin], id: 1)?
 - **Strings.** Write them in single quotes, and join them with `concat(a, b)`. Reylo refuses `"…"` and `||`, which mean something else under the `sql_mode` some drivers set.
 - **Members with a `?`.** Give one in every row of a call, or in none. MySQL writes one insert for them all.
 
+### SQL Server
+
+Blood has no SQL Server driver of its own. Reylo is tested on [`mssql_sql`](https://github.com/johnbcodes/mssql-blood/tree/main/pkg/mssql_sql), whose author says not to use it in production:
+
+```blood
+provide { mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
+    provide { mssql_sql.Open(config, .{}) } {
+        let user = app.queries.get_user(id: 1)?
+    }
+}
+```
+
+Keep your package in a checkout of its repository, since its manifests don't let another package depend on it yet.
+
+- **Parameters.** Each is declared as its column's type, so `varchar` is compared with `varchar` and uses its index.
+- **Offsets.** A `datetimeoffset` is a `str`, since Blood has no type that keeps an offset.
+- **Any type.** A `sql_variant` is a `sql.Val`, and a date or a decimal inside one is its text.
+
 ### Every type
 
 A value its type can't hold is refused, never rounded or cut:
@@ -479,7 +503,7 @@ What Blood's packages can't do yet:
 
 | Not supported | Instead |
 | --- | --- |
-| SQL Server and ClickHouse | Not yet |
+| ClickHouse | Not yet |
 | Reading a MySQL `bigint unsigned` past 9223372036854775807 | `cast(id as char)`, since `artery.mysql` refuses it |
 | A composite column on its own | Select `to_json(column)` |
 | JSON's own `null` in a composite's `jsonb` field | It reads as `.None`, as an empty field does. Select the field on its own to tell them apart |
