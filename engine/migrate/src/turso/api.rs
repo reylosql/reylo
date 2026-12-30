@@ -43,6 +43,7 @@ struct Api {
     database_connect: unsafe extern "C" fn(*const c_void, *mut *mut c_void, Error) -> i32,
     database_deinit: unsafe extern "C" fn(*const c_void),
     connection_prepare_single: unsafe extern "C" fn(*const c_void, *const c_char, *mut *mut c_void, Error) -> i32,
+    connection_prepare_first: unsafe extern "C" fn(*const c_void, *const c_char, *mut *mut c_void, *mut usize, Error) -> i32,
     connection_close: unsafe extern "C" fn(*const c_void, Error) -> i32,
     connection_deinit: unsafe extern "C" fn(*const c_void),
     statement_step: unsafe extern "C" fn(*const c_void, Error) -> i32,
@@ -74,6 +75,7 @@ impl Api {
             database_connect: f!("database_connect"),
             database_deinit: f!("database_deinit"),
             connection_prepare_single: f!("connection_prepare_single"),
+            connection_prepare_first: f!("connection_prepare_first"),
             connection_close: f!("connection_close"),
             connection_deinit: f!("connection_deinit"),
             statement_step: f!("statement_step"),
@@ -285,12 +287,32 @@ impl Connection {
     }
 
     /// Runs every statement in `sql`, each to its end. They are split first, since Turso's engine
-    /// reads all the text it is given for each one.
+    /// reads all the text it is given for each one, and each piece is run until none of its text is
+    /// left, since Turso would pass over in silence what it reads as a statement of its own.
     pub fn execute(&mut self, sql: &str) -> Result<(), String> {
-        for statement in split_statements(sql, Dialect::Sqlite) {
-            self.run(&statement.text, &[])?;
+        for piece in split_statements(sql, Dialect::Sqlite) {
+            let mut rest = piece.text.as_str();
+            while let Some((mut statement, tail)) = self.prepare_first(rest)? {
+                while statement.step()? {}
+                rest = rest.get(tail..).unwrap_or_default();
+            }
         }
         Ok(())
+    }
+
+    /// The first statement of `sql`, and where the text after it begins; none where there is none.
+    fn prepare_first(&mut self, sql: &str) -> Result<Option<(Statement, usize)>, String> {
+        let api = self.api;
+        let text = c_string(sql)?;
+        let (mut handle, mut tail, mut error) = (std::ptr::null_mut(), 0, std::ptr::null());
+        // SAFETY: a live connection, and the text for the call.
+        let status = unsafe { (api.connection_prepare_first)(self.connection, text.as_ptr(), &mut handle, &mut tail, &mut error) };
+        match status {
+            OK if handle.is_null() => Ok(None),
+            OK if tail == 0 => Err("Turso's engine read a statement of no length".into()),
+            OK => Ok(Some((Statement { api, handle }, tail))),
+            _ => Err(api.error(status, error)),
+        }
     }
 
     /// Runs one statement with its parameters bound as text, in order.

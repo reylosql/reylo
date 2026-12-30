@@ -65,9 +65,10 @@ type Versions = fn(&str) -> Vec<String>;
 const LOCKFILES: [(&str, Versions); 4] = [("go.mod", go_mod), ("Cargo.lock", cargo_lock), ("uv.lock", python_lock), ("poetry.lock", python_lock)];
 
 /// `go.mod` requires the library's module itself, beside the driver that loads it, unless a `replace`
-/// names another release of it. One replaced by another module, or a directory, has no release to match.
+/// of every version, or of the one required, names another release of it. One replaced by another
+/// module, or a directory, has no release to match.
 fn go_mod(text: &str) -> Vec<String> {
-    let (mut required, mut replaced) = (Vec::new(), None);
+    let (mut required, mut replaced) = (Vec::new(), Vec::new());
     let mut block = "";
     for line in text.lines() {
         let words: Vec<&str> = line.split("//").next().unwrap_or_default().split_whitespace().collect();
@@ -86,11 +87,16 @@ fn go_mod(text: &str) -> Vec<String> {
         };
         match (directive, rest) {
             ("require", [MODULE, version, ..]) => required.push(*version),
-            ("replace", [MODULE, "=>", to @ ..] | [MODULE, _, "=>", to @ ..]) => replaced = Some(if let [MODULE, version] = to { vec![*version] } else { vec![] }),
+            ("replace", [MODULE, "=>", to @ ..]) => replaced.push((None, if let [MODULE, version] = to { Some(*version) } else { None })),
+            ("replace", [MODULE, from, "=>", to @ ..]) => replaced.push((Some(*from), if let [MODULE, version] = to { Some(*version) } else { None })),
             _ => {}
         }
     }
-    replaced.unwrap_or(required).into_iter().filter_map(|v| v.strip_prefix('v').map(String::from)).collect()
+    let release = |version| {
+        let exact = replaced.iter().find(|(from, _)| *from == Some(version));
+        exact.or_else(|| replaced.iter().find(|(from, _)| from.is_none())).map_or(Some(version), |(_, to)| *to)
+    };
+    required.into_iter().filter_map(release).filter_map(|v| v.strip_prefix('v').map(String::from)).collect()
 }
 
 /// The `turso` crate, taken from a registry or git: one taken by path has no release to match.
@@ -209,6 +215,7 @@ mod tests {
             ("go.mod", "module app\n\nrequire github.com/tursodatabase/turso-go-platform-libs v0.9.0-pre.9\n\nexclude (\n\tgithub.com/tursodatabase/turso-go-platform-libs v0.9.0-pre.1\n)\n"),
             ("go.mod", "require github.com/tursodatabase/turso-go-platform-libs v0.8.4 // indirect\nreplace github.com/tursodatabase/turso-go-platform-libs => github.com/tursodatabase/turso-go-platform-libs v0.9.0-pre.9\n"),
             ("go.mod", "require github.com/tursodatabase/turso-go-platform-libs v0.8.4\nreplace (\n\tgithub.com/tursodatabase/turso-go-platform-libs v0.8.4 => github.com/tursodatabase/turso-go-platform-libs v0.9.0-pre.9\n)\n"),
+            ("go.mod", "replace github.com/tursodatabase/turso-go-platform-libs v0.8.3 => github.com/tursodatabase/turso-go-platform-libs v0.8.4\nrequire github.com/tursodatabase/turso-go-platform-libs v0.9.0-pre.9\n"),
             ("Cargo.lock", "version = 4\n\n[[package]]\nname = \"turso_core\"\nversion = \"0.1.0\"\nsource = \"x\"\n\n[[package]]\nname = \"turso\"\nversion = \"0.9.0-pre.9\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n"),
             ("uv.lock", "version = 1\n\n[[package]]\nname = \"pyturso\"\nversion = \"0.9.0rc9\"\nsource = { registry = \"https://pypi.org/simple\" }\n"),
             ("poetry.lock", "[[package]]\nname = \"pyturso\"\nversion = \"0.9.0rc9\"\ndescription = \"\"\n"),

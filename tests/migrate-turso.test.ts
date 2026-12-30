@@ -236,6 +236,11 @@ test("reylo migrate runs Turso's engine from the library a Go project locks", as
   ok(ran);
   assert.match(ran.out, /kiwi venture/);
   assert.match(ran.out, /00ff/);
+  // Every statement of a migration runs, those of a trigger's body and one after a comment among them.
+  writeFileSync(join(root, "reylo", "schema.sql"), readFileSync(join(root, "reylo", "schema.sql"), "utf8") + "create table log (id integer primary key, said text);\ncreate trigger docs_log after insert on docs begin insert into log (said) values ('one; two'); insert into log (said) values (new.body); end;\n");
+  writeFileSync(join(root, "reylo", "migrations", "20991230000000_log.sql"), "create table log (id integer primary key, said text);\ncreate trigger docs_log after insert on docs begin insert into log (said) values ('one; two'); insert into log (said) values (new.body); end;\n-- é; not a statement\ninsert into docs (body) values ('última');\n/* last; */ insert into docs (body) values ('the end')");
+  ok(reylo(root, ["migrate", "dev"]));
+  assert.match(reylo(root, ["run", "select group_concat(said, '|') as said from log"]).out, /one; two\|última\|one; two\|the end/);
   // A migration that fails leaves the file as it was.
   writeFileSync(join(root, "reylo", "migrations", "20991231000000_broken.sql"), "create table half (id integer primary key);\ninsert into nowhere values (1);\n");
   const broken = reylo(root, ["migrate", "dev"]);
