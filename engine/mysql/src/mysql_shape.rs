@@ -54,7 +54,8 @@ pub struct Plan {
     /// columns.
     pub plain: Vec<(usize, Probe)>,
     /// Per probe of values, the WHERE of the query they stand in, which no probe asks for: it leaves out some
-    /// of the values an expression is one of.
+    /// of the values an expression is one of. A probe's wider form, whose FROM is that of the queries around it
+    /// too, reads only what is certain to name its own tables there ([`qualified`]).
     pub tested: Vec<Option<Expr>>,
     /// The leaves found never NULL, whatever the server flags them.
     pub never_null: HashSet<(usize, usize)>,
@@ -321,6 +322,12 @@ pub fn outer_probe(q: &Query) -> Option<(String, Vec<usize>)> {
     Some((format!("{with}{probe}"), kept))
 }
 
+/// The conditions a WHERE joins by AND that name every column they read with its table, and no other: a bare name
+/// is the innermost query's that has it, which a FROM that holds two queries' tables does not say.
+pub(crate) fn qualified(tested: &Expr) -> Option<Expr> {
+    crate::mysql_branches::all(crate::mysql_keys::conjuncts(tested).into_iter().filter(|e| crate::mysql::reads_only(e, &mut |column| column.len() > 1)).cloned())
+}
+
 /// The columns an expression reads, each as its parts; false where the expression has a part this
 /// does not read, a subquery among them, whose columns have a scope of their own.
 fn references(e: &Expr, out: &mut Vec<Vec<String>>) -> bool {
@@ -332,12 +339,6 @@ fn references(e: &Expr, out: &mut Vec<Vec<String>>) -> bool {
         Expr::CompoundIdentifier(parts) => {
             out.push(parts.iter().map(|p| p.value.clone()).collect());
             true
-        }
-        Expr::Value(_) => true,
-        Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) => references(inner, out),
-        Expr::BinaryOp { left, right, .. } => {
-            let left = references(left, out);
-            references(right, out) && left
         }
         Expr::Function(f) if f.over.is_none() && f.filter.is_none() && f.within_group.is_empty() => match &f.args {
             FunctionArguments::None => true,
@@ -353,7 +354,8 @@ fn references(e: &Expr, out: &mut Vec<Vec<String>>) -> bool {
             }
             FunctionArguments::Subquery(_) => false,
         },
-        _ => false,
+        Expr::Function(_) | Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => false,
+        _ => crate::mysql::operands(e).is_some_and(|operands| operands.into_iter().fold(true, |whole, x| references(x, out) && whole)),
     }
 }
 
@@ -361,13 +363,8 @@ fn references(e: &Expr, out: &mut Vec<Vec<String>>) -> bool {
 fn contains_subquery(e: &Expr) -> bool {
     match e {
         Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => true,
-        Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) => contains_subquery(inner),
-        Expr::BinaryOp { left, right, .. } => contains_subquery(left) || contains_subquery(right),
         Expr::Function(f) => args(f).is_some_and(|a| a.iter().any(|x| contains_subquery(x))),
-        Expr::Case { operand, conditions, else_result, .. } => {
-            operand.as_deref().is_some_and(contains_subquery) || conditions.iter().any(|c| contains_subquery(&c.condition) || contains_subquery(&c.result)) || else_result.as_deref().is_some_and(contains_subquery)
-        }
-        _ => false,
+        _ => crate::mysql::operands(e).is_some_and(|operands| operands.into_iter().any(contains_subquery)),
     }
 }
 
@@ -473,15 +470,8 @@ fn correlated_on(t: &TableWithJoins) -> bool {
     fn qualifiers(e: &Expr, out: &mut Vec<String>) {
         match e {
             Expr::CompoundIdentifier(parts) if parts.len() >= 2 => out.push(parts[parts.len() - 2].value.clone()),
-            Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) | Expr::IsTrue(inner) | Expr::IsFalse(inner) => qualifiers(inner, out),
-            Expr::BinaryOp { left, right, .. } => {
-                qualifiers(left, out);
-                qualifiers(right, out);
-            }
-            Expr::Between { expr, low, high, .. } => [expr, low, high].into_iter().for_each(|x| qualifiers(x, out)),
-            Expr::InList { expr, list, .. } => std::iter::once(&**expr).chain(list).for_each(|x| qualifiers(x, out)),
             Expr::Function(f) => args(f).into_iter().flatten().for_each(|x| qualifiers(x, out)),
-            _ => {}
+            _ => crate::mysql::operands(e).into_iter().flatten().for_each(|x| qualifiers(x, out)),
         }
     }
     let (mut names, mut ons) = (Vec::new(), Vec::new());
@@ -1577,6 +1567,8 @@ impl Builder<'_> {
         });
         let sound = sound || wrap.as_ref().is_some_and(|w| !w.inner_with.is_empty());
         wider.extend(from.iter().cloned().map(|t| if depth == 0 || wrap.is_some() { t } else { lateral(t) }));
+        // Beside the tables of a query around it, a bare name of its WHERE may read as one of theirs.
+        let tested = tested.filter(|_| wrap.is_none()).and_then(|tested| if from.is_empty() { qualified(&tested) } else { Some(tested) });
         // A subquery with no `FROM` of its own only ever resolves against the enclosing one.
         let (from, wider) = match (from.is_empty() && !wider.is_empty(), sound) {
             (true, true) => (wider, None),
@@ -1586,7 +1578,7 @@ impl Builder<'_> {
         };
         let wider = wider.filter(|w| w.len() != from.len());
         let wrap = wrap.filter(|_| wider.is_some());
-        Some(Draft { ctx, with, from, windows, wider, tested: tested.filter(|_| wrap.is_none()), wrap, given: Vec::new(), grouped: false, windowed: false, in_tuple: self.in_tuple, in_choice: self.in_choice, place: self.place, shared: false, items: Vec::new() })
+        Some(Draft { ctx, with, from, windows, wider, tested, wrap, given: Vec::new(), grouped: false, windowed: false, in_tuple: self.in_tuple, in_choice: self.in_choice, place: self.place, shared: false, items: Vec::new() })
     }
 }
 
@@ -1954,17 +1946,8 @@ pub(crate) fn aggregates_in(text: &str) -> (usize, bool) {
 fn subqueries<'e>(e: &'e Expr, out: &mut Vec<&'e Query>) {
     match e {
         Expr::Subquery(q) => out.push(q),
-        Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) => subqueries(inner, out),
-        Expr::BinaryOp { left, right, .. } => {
-            subqueries(left, out);
-            subqueries(right, out);
-        }
-        Expr::Function(f) => {
-            for arg in args(f).unwrap_or_default() {
-                subqueries(arg, out);
-            }
-        }
-        _ => {}
+        Expr::Function(f) => args(f).unwrap_or_default().into_iter().for_each(|arg| subqueries(arg, out)),
+        _ => crate::mysql::operands(e).unwrap_or_default().into_iter().for_each(|x| subqueries(x, out)),
     }
 }
 
@@ -1972,9 +1955,7 @@ fn subqueries<'e>(e: &'e Expr, out: &mut Vec<&'e Query>) {
 fn calls_window(e: &Expr) -> bool {
     match e {
         Expr::Function(f) => f.over.is_some() || args(f).is_some_and(|a| a.into_iter().any(calls_window)),
-        Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) => calls_window(inner),
-        Expr::BinaryOp { left, right, .. } => calls_window(left) || calls_window(right),
-        _ => false,
+        _ => crate::mysql::operands(e).is_some_and(|operands| operands.into_iter().any(calls_window)),
     }
 }
 
@@ -2560,6 +2541,15 @@ mod tests {
     }
 
     #[test]
+    fn a_where_beside_another_querys_tables_keeps_what_names_its_own() {
+        let kept = |tested: &str| qualified(&crate::mysql::parse_expr(tested).unwrap()).map(|e| e.to_string());
+        assert_eq!(kept("status = 'open'"), None);
+        assert_eq!(kept("l.status = 'open' and (status = 'void' and o.live = 1)").as_deref(), Some("(l.status = 'open') AND (o.live = 1)"));
+        assert_eq!(kept("l.status = 'open' or status = 'void'"), None);
+        assert_eq!(kept("exists (select 1 from t)"), None);
+    }
+
+    #[test]
     fn a_plain_value_of_a_subquery_inside_a_document_is_a_leaf_of_the_query_around_it() {
         let planned = |sql: &str| {
             let plan = plan(&query(sql), &Columns::new());
@@ -2619,6 +2609,7 @@ mod tests {
             "select (select count(length(name) + length(title)) from posts) as n from users u",
             "select (select coalesce(json_arrayagg(title), json_array()) from posts) as titles from users u",
             "select (select group_concat(title order by name) from posts) as n from users u",
+            "select (select count(case when title is null then 1 end) from posts) as n from users u",
             // A derived table's or a WITH query's columns, by its alias or by the names it gives them.
             "select (select coalesce(json_arrayagg(json_object('id', p.id, 'title', p.title)), json_array()) from (select id, title from posts order by id desc limit 5) p) as recent from users u",
             "select (select ifnull(json_arrayagg(p.id), json_array()) from (select id from posts) p) as ids from users u",
@@ -2657,7 +2648,6 @@ mod tests {
             "with Recent as (select name from posts) select (select count(name) from recent) as n from users u",
             "select (select count(title) from app.posts) as n from users u",
             // A part of the call this does not read.
-            "select (select count(case when title is null then 1 end) from posts) as n from users u",
             "select (select group_concat(name order by title) from posts) as n from users u",
         ] {
             assert!(!kept(sql), "{sql}");
