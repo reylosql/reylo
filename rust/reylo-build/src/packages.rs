@@ -3,6 +3,7 @@
 //! and a macro's says too much: Cargo builds one `reylo-macros` for every crate in the build, with the
 //! features of them all.
 
+use crate::analysis::{version, Version};
 use crate::{Enabled, Overrides};
 use proc_macro2::Span;
 use serde_json::Value;
@@ -190,8 +191,8 @@ fn package_in<'m>(metadata: &'m Value, manifest: &Path) -> Option<&'m Value> {
     metadata["packages"].as_array().into_iter().flatten().find(|p| p["manifest_path"].as_str().is_some_and(same))
 }
 
-/// How long a manifest's features are kept: rust-analyzer's macro server outlives an edit to one.
-const OWN_TTL: Duration = Duration::from_secs(10);
+/// How long to go without asking cargo again of a manifest it couldn't read.
+const UNREAD_TTL: Duration = Duration::from_secs(10);
 
 /// The crates a manifest turns on in `reylo`, and those it may: through one of the package's own
 /// features, whose state no macro is told, or for some build targets.
@@ -220,6 +221,10 @@ pub struct Own {
 }
 
 impl Own {
+    fn versions(&self) -> Vec<Version> {
+        self.manifests.iter().map(|manifest| version(manifest)).collect()
+    }
+
     /// The crates the manifest turns on for the code in `file`, in a build that has `on`. A family is left
     /// out where the manifest alone doesn't settle its crate ([`Asked::settled`]).
     pub fn features(&self, package: &Path, file: Option<&Path>, on: Enabled) -> Enabled {
@@ -237,16 +242,16 @@ impl Own {
 }
 
 /// What the manifest of the package at `package` says ([`Own`]), for a macro, whose own features are the
-/// whole build's; nothing where cargo can't read it.
+/// whole build's; nothing where cargo can't read it. Kept while the manifests that say so are as they were.
 pub fn own(package: &Path) -> Own {
-    static OWN: Mutex<Vec<(PathBuf, Instant, Own)>> = Mutex::new(Vec::new());
+    static OWN: Mutex<Vec<(PathBuf, Instant, Vec<Version>, Own)>> = Mutex::new(Vec::new());
     let mut held = OWN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    held.retain(|(_, at, _)| at.elapsed() < OWN_TTL);
-    if let Some((_, _, own)) = held.iter().find(|(dir, _, _)| dir == package) {
+    held.retain(|(dir, at, was, own)| dir != package || if own.manifests.is_empty() { at.elapsed() < UNREAD_TTL } else { own.versions() == *was });
+    if let Some((_, _, _, own)) = held.iter().find(|(dir, _, _, _)| dir == package) {
         return own.clone();
     }
     let own = read_own(&package.join("Cargo.toml")).unwrap_or_default();
-    held.push((package.to_path_buf(), Instant::now(), own.clone()));
+    held.push((package.to_path_buf(), Instant::now(), own.versions(), own.clone()));
     own
 }
 
