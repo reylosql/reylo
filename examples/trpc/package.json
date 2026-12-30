@@ -1,0 +1,31 @@
+{
+  "name": "reylo-example-trpc",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "setup": "node --env-file-if-exists=.env src/setup.ts",
+    "typecheck": "tsc --noEmit --runExternalCode",
+    "build": "npm run typecheck && esbuild src/client.tsx --bundle --minify --format=esm --outfile=dist/client.js",
+    "start": "node --env-file-if-exists=.env --import reylo/register src/server.ts"
+  },
+  "dependencies": {
+    "@tanstack/db": "1.0.0-rc.1.10",
+    "@tanstack/query-core": "^5.90.15",
+    "@tanstack/query-db-collection": "1.5.5",
+    "@tanstack/react-db": "1.0.0-rc.1.10",
+    "@trpc/client": "11.37.2",
+    "@trpc/server": "11.37.2",
+    "pg": "^8.23.1",
+    "react": "^19.3.1",
+    "react-dom": "^19.3.1",
+    "reylo": "0.13.0"
+  },
+  "devDependencies": {
+    "@types/node": "^24.0.0",
+    "@types/pg": "^8.23.1",
+    "@types/react": "^19.3.0",
+    "@types/react-dom": "^19.3.0",
+    "esbuild": "^0.28.2",
+    "typescript": "7.1.2"
+  }
+}

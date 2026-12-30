@@ -66,6 +66,8 @@ const COMMANDS: string[][] = [
   ["db", "introspect"],
   ["db", "reset"],
   ["db", "wipe"],
+  ["db", "protect"],
+  ["db", "unprotect"],
 ];
 
 const servers: Server[] = [];

@@ -680,6 +680,7 @@ Commands:
   reset                    Rebuild this database from the migrations
   wipe                     Delete every row, keeping the schema
   protect                  Refuse dev commands and unstated drops here
+  unprotect                Allow dev commands and unstated drops again
   introspect               Print this database's schema as SQL
     --schema <name>        A schema to read; repeat for more (Postgres; all by
                            default)
@@ -843,17 +844,27 @@ create table __protected (note text not null primary key);
 
 -- optional: shown with each refusal
 insert into __protected values ('Production, ask the platform team');
-
--- takes the protection off
-drop table __protected;
 ```
 
 Before you protect a database, know what comes with it:
 
 - **Upgrade Reylo wherever you deploy from.** An older version reads the table as a change made by hand, and refuses to deploy.
-- **Copies are protected too.** A Neon branch or a restored backup has the same table. Drop it there to use the copy for development.
+- **Copies are protected too.** A Neon branch or a restored backup has the same table. [Unprotect it](https://reylo.dev/docs/migrate/cli#unprotect) to use the copy for development.
 - **Changed rows aren't covered.** A migration's own `delete`, `truncate`, or type change still runs, and so does dropping a MySQL partition. Neither is anything you send with `reylo run`.
 - **Indirect drops depend on the database.** On MySQL and Aurora DSQL, Reylo catches only the drops a migration spells out. Elsewhere it also catches one made by a cascade or a dynamic statement.
+
+### `unprotect`
+
+Takes the protection off. Use it on a copy you want to develop on, such as a Neon branch:
+
+```terminal
+$ reylo db unprotect --url $BRANCH_URL
+✓ Unprotected postgres://branch.example.com/app
+» Development commands can change this database, and a deploy runs any drop
+» Its note was: Production, ask the platform team
+```
+
+This drops every table named `__protected`, in any schema, along with its notes.
 
 ### `introspect`
 
