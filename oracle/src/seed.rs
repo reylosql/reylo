@@ -650,25 +650,23 @@ async fn bind(client: &Client, sql: &str, analysis: &Value, known: &mut HashMap<
 /// Give a structured parameter a nonempty example with the right keys. A generic
 /// JSON object can miss every required member, and an empty array tests no row.
 pub(crate) fn structured_sample(param: &Value) -> Option<String> {
-    param.get("members")?;
-    let ty: Type = serde_json::from_value(param["type"].clone()).ok()?;
-    let (row, many) = match &ty.kind {
-        Kind::Array(a) => (&a.element.ty.kind, true),
-        kind => (kind, false),
-    };
-    let Kind::Struct(row) = row else { return None };
-    let mut object = serde_json::Map::new();
-    for field in &row.fields {
-        let value = match &field.ty.kind {
+    fn sample(ty: &Type) -> Value {
+        match &ty.kind {
+            Kind::Struct(row) => Value::Object(row.fields.iter().map(|f| (f.name.clone(), sample(&f.ty))).collect()),
+            // A bit string is an array of booleans in the type, but a scalar on the wire.
+            Kind::Array(_) if matches!(ty.label.as_deref(), Some("bit" | "varbit")) => Value::from(1),
+            // A MySQL SET is sent as its labels, separated by commas. Send one.
+            Kind::Array(a) if a.distinct => sample(&a.element.ty),
+            Kind::Array(a) => Value::Array(vec![sample(&a.element.ty)]),
             Kind::String(_) => Value::from("a"),
             Kind::Boolean(_) => Value::from(true),
             Kind::Bytes(_) => Value::from("01"),
-            _ => field.ty.list().and_then(|list| list.texts().next()).map(Value::from).unwrap_or_else(|| Value::from(1)),
-        };
-        object.insert(field.name.clone(), value);
+            _ => ty.list().and_then(|list| list.texts().next()).map(Value::from).unwrap_or_else(|| Value::from(1)),
+        }
     }
-    let value = Value::Object(object);
-    Some(if many { Value::Array(vec![value]) } else { value }.to_string())
+    param.get("members")?;
+    let ty: Type = serde_json::from_value(param["type"].clone()).ok()?;
+    Some(sample(&ty).to_string())
 }
 
 /// The strings a parameter's type lists, the only ones a caller may pass, so that a write a CHECK
