@@ -1,6 +1,49 @@
 // Written by `reylo generate:blood`.
 namespace codecs.queries
 
+/// A result that isn't what its query was generated for, as after the database changed. It shows
+/// as `queries/invoice.sql: day can't hold infinity`.
+@derive(Eq)
+pub struct Unreadable {
+    pub query: str,
+    /// The column, or nothing where the rows themselves are wrong.
+    pub column: str,
+    pub why: str,
+}
+
+impl std.Show for Unreadable {
+    fn show(x: Self, mut s: str) {
+        s.push(x.query)
+        s.push(": ")
+        if x.column != "" {
+            s.push(x.column)
+            s.push(" ")
+        }
+        s.push(x.why)
+    }
+}
+
+pub struct AddNotesNotesItem {
+    pub id: i32,
+    pub meta: str,
+}
+
+priv fn AddNotesNotesItem.json(v: AddNotesNotesItem) -> str fails { sql.Error } {
+    reylo_object([
+        ("id", Option.Some(std.json.encode("${v.id}"))),
+        ("meta", Option.Some(reylo_document(reylo_json_text(v.meta)?)?)),
+    ])
+}
+
+pub struct AddNotesParams {
+    pub notes: [AddNotesNotesItem],
+}
+
+/// `queries/add_notes.sql`
+pub fn add_notes(p: AddNotesParams) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.frag(r#"insert into notes ("id", "meta") SELECT "notes"."id", "notes"."meta" FROM ROWS FROM (json_to_recordset($1::json) AS ("id" integer, "meta" jsonb)) WITH ORDINALITY AS "notes"("id", "meta", "reylo.n") ORDER BY "notes"."reylo.n""#).prepare()?.exec([sql.text(reylo_list([e.json()? for e in p.notes]))])?
+}
+
 pub struct AddReadingParams {
     pub id: view str,
     pub day: view str,
@@ -60,36 +103,95 @@ pub struct FindReadingRow {
     pub doc: FindReadingDoc,
 }
 
-impl sql.Row for FindReadingRow {
+impl ReyloRow for FindReadingRow {
     fn columns() -> Vec<str> { ["id", "day", "clock", "civil", "at", "total", "price", "meta", "embedding", "span", "host", "net", "doc"] }
-    fn from_indexed(r: sql.Record, map: [u32]) -> Self fails { sql.Error } {
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
         FindReadingRow {
-            id: sql.FromVal.from_val(r.vals[reylo_at(r, map, 0)?])?,
-            day: sql.FromVal.from_val(r.vals[reylo_at(r, map, 1)?])?,
-            clock: sql.FromVal.from_val(r.vals[reylo_at(r, map, 2)?])?,
-            civil: sql.FromVal.from_val(r.vals[reylo_at(r, map, 3)?])?,
-            at: sql.FromVal.from_val(r.vals[reylo_at(r, map, 4)?])?,
-            total: reylo_decimal(r.vals[reylo_at(r, map, 5)?])?,
-            price: reylo_opt(r.vals[reylo_at(r, map, 6)?], reylo_decimal)?,
-            meta: sql.FromVal.from_val(r.vals[reylo_at(r, map, 7)?])?,
-            embedding: reylo_vector(r.vals[reylo_at(r, map, 8)?])?,
-            span: reylo_duration(r.vals[reylo_at(r, map, 9)?])?,
-            host: reylo_ip(r.vals[reylo_at(r, map, 10)?])?,
-            net: reylo_network(r.vals[reylo_at(r, map, 11)?])?,
-            doc: reylo_json(r.vals[reylo_at(r, map, 12)?])?,
+            id: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
+            day: sql.FromVal.from_val(r.vals[reylo_at(map, 1, mut seen)])?,
+            clock: sql.FromVal.from_val(r.vals[reylo_at(map, 2, mut seen)])?,
+            civil: sql.FromVal.from_val(r.vals[reylo_at(map, 3, mut seen)])?,
+            at: sql.FromVal.from_val(r.vals[reylo_at(map, 4, mut seen)])?,
+            total: reylo_decimal(r.vals[reylo_at(map, 5, mut seen)])?,
+            price: reylo_opt(r.vals[reylo_at(map, 6, mut seen)], reylo_decimal)?,
+            meta: sql.FromVal.from_val(r.vals[reylo_at(map, 7, mut seen)])?,
+            embedding: reylo_vector(r.vals[reylo_at(map, 8, mut seen)])?,
+            span: reylo_duration(r.vals[reylo_at(map, 9, mut seen)])?,
+            host: reylo_ip(r.vals[reylo_at(map, 10, mut seen)])?,
+            net: reylo_network(r.vals[reylo_at(map, 11, mut seen)])?,
+            doc: reylo_json(r.vals[reylo_at(map, 12, mut seen)])?,
         }
     }
 }
 
 /// `queries/find_reading.sql`
-pub fn find_reading(p: FindReadingParams) -> Option<FindReadingRow> needs { sql.Db } fails { sql.Error } {
-    sql.frag(r#"select id, day, clock, civil, at, total, price, meta, embedding, span, host, net, json_build_object('total', total) as doc from readings where id = $1"#).prepare()?.query_opt<FindReadingRow>([sql.text(p.id.to_owned())])?
+pub fn find_reading(p: FindReadingParams) -> Option<FindReadingRow> needs { sql.Db } fails { sql.Error, Unreadable } {
+    reylo_at_most_one("queries/find_reading.sql", reylo_rows(.Query, r#"select id, day, clock, civil, at, total, price, meta, embedding, span, host, net, json_build_object('total', total) as doc from readings where id = $1"#, [sql.text(p.id.to_owned())])?)?
 }
 
-/// Where the row's column for `slot` sits, checked against the row.
-priv fn reylo_at(r: sql.Record, map: [u32], slot: u64) -> u64 fails { sql.Error } {
-    if slot >= map.len() || map[slot].to_u64() >= r.vals.len() { fail sql.Error.Decode }
+/// A query's row: its columns' names, and its reader, which notes the column it is at in `seen`.
+priv trait ReyloRow {
+    fn columns() -> Vec<str>
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error }
+}
+
+/// The statement as Reylo analyzed it, prepared once a connection.
+priv fn reylo_rows(kind: sql.BatchKind, text: str, values: [sql.Val]) -> sql.Rows needs { sql.Db } fails { sql.Error } {
+    let statement = sql.frag(text).prepare()?
+    match sql.Db.run(.Auto, kind, statement.sql(), values, statement.id())? {
+        .Rows { rows } => move rows,
+        .Exec { .. } => fail sql.Error.Internal,
+    }
+}
+
+/// Every row. A column is found by its name, wherever the result has it.
+priv fn reylo_read<T: ReyloRow>(query: str, rows: sql.Rows) -> Vec<T> fails { Unreadable } {
+    let out: Vec<T> = []
+    if rows.items.len() == 0 { return out }
+    let columns = T.columns()
+    let map: Vec<u32> = []
+    for column in columns {
+        let at = [i.to_u32() for i in 0..rows.columns.len() if rows.columns[i] == column]
+        if at.len() != 1 {
+            let why = if at.len() == 0 { "is not in the result" } else { "is in the result more than once" }
+            fail Unreadable { query: query.clone(), column: column.clone(), why }
+        }
+        map.push(at[0])
+    }
+    for row in rows.items {
+        let seen: u64 = 0
+        match try { T.read(row, map.view_of(), mut seen)? } {
+            .Ok(one) => out.push(one),
+            .Err(_) => fail Unreadable { query: query.clone(), column: columns[seen].clone(), why: reylo_why(row.vals[map[seen].to_u64()]) },
+        }
+    }
+    out
+}
+
+priv fn reylo_at_most_one<T: ReyloRow>(query: str, rows: sql.Rows) -> Option<T> fails { Unreadable } {
+    let n = rows.items.len()
+    if n > 1 { fail Unreadable { query: query.clone(), column: "", why: "$n rows came back, where one at most was possible" } }
+    let read = reylo_read<T>(query, rows)?
+    for row in move read { return .Some(row) }
+    .None
+}
+
+/// Where the cell of a column sits, noted as the one being read.
+priv fn reylo_at(map: [u32], slot: u64, mut seen: u64) -> u64 {
+    seen = slot
     map[slot].to_u64()
+}
+
+priv fn reylo_why(v: sql.Val) -> str {
+    match v {
+        .Null => "can't be null",
+        .Bool(b) => "can't hold $b",
+        .Int(i) => "can't hold $i",
+        .Real(x) => "can't hold $x",
+        .Text(s) => if s.len() <= 40 { "can't hold $s" } else { "can't hold the ${s.len()} bytes it has" },
+        .Bytes(b) => "can't hold the ${b.len()} bytes it has",
+        _ => "can't hold its value",
+    }
 }
 
 /// A nullable value, read by `read` unless it is null.
@@ -114,7 +216,9 @@ priv fn reylo_decimal(v: sql.Val) -> decimal.Decimal fails { sql.Error } {
     try { decimal.Decimal.parse_exact(s)? } catch { _ => fail sql.Error.Decode }
 }
 
+/// A time of day to the nanosecond at most, `23:59:59.123456789`: what is finer is refused.
 priv fn reylo_clock(s: str) -> std.time.TimeOfDay fails { sql.Error } {
+    if s.len() > 18 { fail sql.Error.Decode }
     try { std.time.utc(std.time.parse_rfc3339("1970-01-01T${s}Z")?).time } catch { std.Malformed { .. } => fail sql.Error.Decode }
 }
 
@@ -153,10 +257,50 @@ priv fn reylo_vector(v: sql.Val) -> Vec<f32> fails { sql.Error } {
     let out: Vec<f32> = []
     if inner == "" { return out }
     for part in inner.split(",") {
-        let f = try { std.num.parse_f64(part)? } catch { _ => fail sql.Error.Decode }
-        out.push(f.to_f32())
+        out.push(try { std.num.parse_f32(part)? } catch { _ => fail sql.Error.Decode })
     }
     out
 }
 
 priv fn reylo_vector_text(v: [f32]) -> str { "[${std.text.join(["$f" for f in v], ",")}]" }
+
+/// A JSON object of the members given, each a key and its JSON, or nothing where it is left out.
+priv fn reylo_object(members: Vec<(str, Option<str>)>) -> str {
+    let out = "{"
+    let first = true
+    for member in members {
+        if member.1 is .Some(json) {
+            if !first { out.push(",") }
+            first = false
+            out.push(std.json.encode(member.0))
+            out.push(":")
+            out.push(json)
+        }
+    }
+    out.push("}")
+    out
+}
+
+priv fn reylo_list(items: Vec<str>) -> str {
+    let out = "["
+    let first = true
+    for item in items {
+        if !first { out.push(",") }
+        first = false
+        out.push(item)
+    }
+    out.push("]")
+    out
+}
+
+/// JSON's own null inside a row would be read as SQL's, so it is refused: `.None` is SQL's.
+priv fn reylo_document(json: str) -> str fails { sql.Error } {
+    if json.trim() == "null" { fail sql.Error.Usage }
+    json.clone()
+}
+
+/// Text that is one JSON value, and so stays inside its place in a row.
+priv fn reylo_json_text(s: str) -> str fails { sql.Error } {
+    try { let _ = std.json.Value.parse(s)? } catch { _ => fail sql.Error.Usage }
+    s.clone()
+}

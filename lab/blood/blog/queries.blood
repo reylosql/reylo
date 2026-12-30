@@ -1,6 +1,28 @@
 // Written by `reylo generate:blood`.
 namespace blog.queries
 
+/// A result that isn't what its query was generated for, as after the database changed. It shows
+/// as `queries/invoice.sql: day can't hold infinity`.
+@derive(Eq)
+pub struct Unreadable {
+    pub query: str,
+    /// The column, or nothing where the rows themselves are wrong.
+    pub column: str,
+    pub why: str,
+}
+
+impl std.Show for Unreadable {
+    fn show(x: Self, mut s: str) {
+        s.push(x.query)
+        s.push(": ")
+        if x.column != "" {
+            s.push(x.column)
+            s.push(" ")
+        }
+        s.push(x.why)
+    }
+}
+
 @derive(Copy, Eq, Show)
 pub enum Status {
     Draft,
@@ -163,25 +185,25 @@ pub struct AddUserRow {
     pub created_at: std.time.Timestamp,
 }
 
-impl sql.Row for AddUserRow {
+impl ReyloRow for AddUserRow {
     fn columns() -> Vec<str> { ["id", "created_at"] }
-    fn from_indexed(r: sql.Record, map: [u32]) -> Self fails { sql.Error } {
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
         AddUserRow {
-            id: sql.FromVal.from_val(r.vals[reylo_at(r, map, 0)?])?,
-            created_at: reylo_timestamp(r.vals[reylo_at(r, map, 1)?])?,
+            id: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
+            created_at: reylo_timestamp(r.vals[reylo_at(map, 1, mut seen)])?,
         }
     }
 }
 
 /// `queries/add_user.sql`
-pub fn add_user(p: AddUserParams) -> AddUserRow needs { sql.Db } fails { sql.Error } {
-    sql.frag(r#"insert into users (email, name, bio)
+pub fn add_user(p: AddUserParams) -> AddUserRow needs { sql.Db } fails { sql.Error, Unreadable } {
+    reylo_one("queries/add_user.sql", reylo_rows(.Returning, r#"insert into users (email, name, bio)
 values ($1, $2, $3)
-returning id, created_at"#).prepare()?.returning_one<AddUserRow>([
+returning id, created_at"#, [
         sql.text(p.email.to_owned()),
         sql.text(p.name.to_owned()),
         match p.bio { .Some(v) => sql.text(v.clone()), .None => sql.null() },
-    ])?
+    ])?)?
 }
 
 pub struct AuthorKeyParams {
@@ -195,24 +217,24 @@ pub struct AuthorKeyRow {
     pub notes: Option<Vec<Option<str>>>,
 }
 
-impl sql.Row for AuthorKeyRow {
+impl ReyloRow for AuthorKeyRow {
     fn columns() -> Vec<str> { ["id", "author_id", "notes"] }
-    fn from_indexed(r: sql.Record, map: [u32]) -> Self fails { sql.Error } {
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
         AuthorKeyRow {
-            id: sql.FromVal.from_val(r.vals[reylo_at(r, map, 0)?])?,
-            author_id: sql.FromVal.from_val(r.vals[reylo_at(r, map, 1)?])?,
-            notes: reylo_opt(r.vals[reylo_at(r, map, 2)?], reylo_json)?,
+            id: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
+            author_id: sql.FromVal.from_val(r.vals[reylo_at(map, 1, mut seen)])?,
+            notes: reylo_opt(r.vals[reylo_at(map, 2, mut seen)], reylo_json)?,
         }
     }
 }
 
 /// `queries/author_key.sql`
-pub fn author_key(p: AuthorKeyParams) -> Option<AuthorKeyRow> needs { sql.Db } fails { sql.Error } {
-    sql.frag(r#"select u.id, n.author_id,
+pub fn author_key(p: AuthorKeyParams) -> Option<AuthorKeyRow> needs { sql.Db } fails { sql.Error, Unreadable } {
+    reylo_at_most_one("queries/author_key.sql", reylo_rows(.Query, r#"select u.id, n.author_id,
   (select json_agg(x.note) from archive.notes x where x.author_id = n.author_id) as notes
 from archive.notes n join archive.users u on u.id = n.author_id
 where n.author_id = $1
-limit 1"#).prepare()?.query_opt<AuthorKeyRow>([sql.text("${p.author_id}")])?
+limit 1"#, [sql.text("${p.author_id}")])?)?
 }
 
 pub struct CountRoleParams {
@@ -224,18 +246,18 @@ pub struct CountRoleRow {
     pub total: i64,
 }
 
-impl sql.Row for CountRoleRow {
+impl ReyloRow for CountRoleRow {
     fn columns() -> Vec<str> { ["total"] }
-    fn from_indexed(r: sql.Record, map: [u32]) -> Self fails { sql.Error } {
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
         CountRoleRow {
-            total: sql.FromVal.from_val(r.vals[reylo_at(r, map, 0)?])?,
+            total: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
         }
     }
 }
 
 /// `queries/count_role.sql`
-pub fn count_role(p: CountRoleParams) -> CountRoleRow needs { sql.Db } fails { sql.Error } {
-    sql.frag(r#"select count(*) as total from users where role = $1"#).prepare()?.query_one<CountRoleRow>([sql.text(p.role.label())])?
+pub fn count_role(p: CountRoleParams) -> CountRoleRow needs { sql.Db } fails { sql.Error, Unreadable } {
+    reylo_one("queries/count_role.sql", reylo_rows(.Query, r#"select count(*) as total from users where role = $1"#, [sql.text(p.role.label())])?)?
 }
 
 pub struct GetBlobParams {
@@ -251,22 +273,22 @@ pub struct GetBlobRow {
     pub meta: std.json.Value,
 }
 
-impl sql.Row for GetBlobRow {
+impl ReyloRow for GetBlobRow {
     fn columns() -> Vec<str> { ["raw", "tags", "price", "at", "meta"] }
-    fn from_indexed(r: sql.Record, map: [u32]) -> Self fails { sql.Error } {
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
         GetBlobRow {
-            raw: sql.FromVal.from_val(r.vals[reylo_at(r, map, 0)?])?,
-            tags: [sql.FromVal.from_val(e)? for e in reylo_elements(r.vals[reylo_at(r, map, 1)?], ',')?],
-            price: reylo_opt(r.vals[reylo_at(r, map, 2)?], reylo_decimal)?,
-            at: reylo_timestamp(r.vals[reylo_at(r, map, 3)?])?,
-            meta: reylo_json(r.vals[reylo_at(r, map, 4)?])?,
+            raw: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
+            tags: [sql.FromVal.from_val(e)? for e in reylo_elements(r.vals[reylo_at(map, 1, mut seen)], ',')?],
+            price: reylo_opt(r.vals[reylo_at(map, 2, mut seen)], reylo_decimal)?,
+            at: reylo_timestamp(r.vals[reylo_at(map, 3, mut seen)])?,
+            meta: reylo_json(r.vals[reylo_at(map, 4, mut seen)])?,
         }
     }
 }
 
 /// `queries/get_blob.sql`
-pub fn get_blob(p: GetBlobParams) -> Option<GetBlobRow> needs { sql.Db } fails { sql.Error } {
-    sql.frag(r#"select raw, tags, price, at, meta from blobs where id = $1"#).prepare()?.query_opt<GetBlobRow>([sql.int(p.id)])?
+pub fn get_blob(p: GetBlobParams) -> Option<GetBlobRow> needs { sql.Db } fails { sql.Error, Unreadable } {
+    reylo_at_most_one("queries/get_blob.sql", reylo_rows(.Query, r#"select raw, tags, price, at, meta from blobs where id = $1"#, [sql.int(p.id)])?)?
 }
 
 pub struct GetSampleParams {
@@ -297,29 +319,29 @@ pub struct GetSampleRow {
     pub start: str,
 }
 
-impl sql.Row for GetSampleRow {
+impl ReyloRow for GetSampleRow {
     fn columns() -> Vec<str> { ["id", "small", "medium", "real4", "real8", "flag", "raw", "price", "day", "clock", "civil", "at", "roles", "counts", "span", "note", "settings", "test", "start"] }
-    fn from_indexed(r: sql.Record, map: [u32]) -> Self fails { sql.Error } {
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
         GetSampleRow {
-            id: reylo_uuid(r.vals[reylo_at(r, map, 0)?])?,
-            small: sql.FromVal.from_val(r.vals[reylo_at(r, map, 1)?])?,
-            medium: sql.FromVal.from_val(r.vals[reylo_at(r, map, 2)?])?,
-            real4: sql.FromVal.from_val(r.vals[reylo_at(r, map, 3)?])?,
-            real8: sql.FromVal.from_val(r.vals[reylo_at(r, map, 4)?])?,
-            flag: sql.FromVal.from_val(r.vals[reylo_at(r, map, 5)?])?,
-            raw: sql.FromVal.from_val(r.vals[reylo_at(r, map, 6)?])?,
-            price: reylo_decimal(r.vals[reylo_at(r, map, 7)?])?,
-            day: reylo_date(r.vals[reylo_at(r, map, 8)?])?,
-            clock: reylo_time(r.vals[reylo_at(r, map, 9)?])?,
-            civil: reylo_datetime(r.vals[reylo_at(r, map, 10)?])?,
-            at: reylo_timestamp(r.vals[reylo_at(r, map, 11)?])?,
-            roles: [sql.FromVal.from_val(e)? for e in reylo_elements(r.vals[reylo_at(r, map, 12)?], ',')?],
-            counts: [reylo_opt(e, reylo_int)? for e in reylo_elements(r.vals[reylo_at(r, map, 13)?], ',')?],
-            span: sql.FromVal.from_val(r.vals[reylo_at(r, map, 14)?])?,
-            note: sql.FromVal.from_val(r.vals[reylo_at(r, map, 15)?])?,
-            settings: reylo_json(r.vals[reylo_at(r, map, 16)?])?,
-            r#test: sql.FromVal.from_val(r.vals[reylo_at(r, map, 17)?])?,
-            start: sql.FromVal.from_val(r.vals[reylo_at(r, map, 18)?])?,
+            id: reylo_uuid(r.vals[reylo_at(map, 0, mut seen)])?,
+            small: sql.FromVal.from_val(r.vals[reylo_at(map, 1, mut seen)])?,
+            medium: sql.FromVal.from_val(r.vals[reylo_at(map, 2, mut seen)])?,
+            real4: sql.FromVal.from_val(r.vals[reylo_at(map, 3, mut seen)])?,
+            real8: sql.FromVal.from_val(r.vals[reylo_at(map, 4, mut seen)])?,
+            flag: sql.FromVal.from_val(r.vals[reylo_at(map, 5, mut seen)])?,
+            raw: sql.FromVal.from_val(r.vals[reylo_at(map, 6, mut seen)])?,
+            price: reylo_decimal(r.vals[reylo_at(map, 7, mut seen)])?,
+            day: reylo_date(r.vals[reylo_at(map, 8, mut seen)])?,
+            clock: reylo_time(r.vals[reylo_at(map, 9, mut seen)])?,
+            civil: reylo_datetime(r.vals[reylo_at(map, 10, mut seen)])?,
+            at: reylo_timestamp(r.vals[reylo_at(map, 11, mut seen)])?,
+            roles: [sql.FromVal.from_val(e)? for e in reylo_elements(r.vals[reylo_at(map, 12, mut seen)], ',')?],
+            counts: [reylo_opt(e, reylo_int)? for e in reylo_elements(r.vals[reylo_at(map, 13, mut seen)], ',')?],
+            span: sql.FromVal.from_val(r.vals[reylo_at(map, 14, mut seen)])?,
+            note: sql.FromVal.from_val(r.vals[reylo_at(map, 15, mut seen)])?,
+            settings: reylo_json(r.vals[reylo_at(map, 16, mut seen)])?,
+            r#test: sql.FromVal.from_val(r.vals[reylo_at(map, 17, mut seen)])?,
+            start: sql.FromVal.from_val(r.vals[reylo_at(map, 18, mut seen)])?,
         }
     }
 }
@@ -327,9 +349,9 @@ impl sql.Row for GetSampleRow {
 /// Every column type the generator maps, and the first letters of `test`.
 ///
 /// `queries/get_sample.sql`
-pub fn get_sample(p: GetSampleParams) -> Option<GetSampleRow> needs { sql.Db } fails { sql.Error } {
-    sql.frag(r#"-- Every column type the generator maps, and the first letters of `test`.
-select *, left(test, $1) as start from samples where id = $2"#).prepare()?.query_opt<GetSampleRow>([sql.text("${p.letters}"), sql.text(p.id.text())])?
+pub fn get_sample(p: GetSampleParams) -> Option<GetSampleRow> needs { sql.Db } fails { sql.Error, Unreadable } {
+    reylo_at_most_one("queries/get_sample.sql", reylo_rows(.Query, r#"-- Every column type the generator maps, and the first letters of `test`.
+select *, left(test, $1) as start from samples where id = $2"#, [sql.text("${p.letters}"), sql.text(p.id.text())])?)?
 }
 
 pub struct GetShapeParams {
@@ -347,24 +369,24 @@ pub struct GetShapeRow {
     pub seen: std.time.Timestamp,
 }
 
-impl sql.Row for GetShapeRow {
+impl ReyloRow for GetShapeRow {
     fn columns() -> Vec<str> { ["centre", "boxes", "raws", "docs", "paid", "closes", "seen"] }
-    fn from_indexed(r: sql.Record, map: [u32]) -> Self fails { sql.Error } {
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
         GetShapeRow {
-            centre: sql.FromVal.from_val(r.vals[reylo_at(r, map, 0)?])?,
-            boxes: [sql.FromVal.from_val(e)? for e in reylo_elements(r.vals[reylo_at(r, map, 1)?], ';')?],
-            raws: [reylo_opt(e, reylo_bytes)? for e in reylo_elements(r.vals[reylo_at(r, map, 2)?], ',')?],
-            docs: [reylo_opt(e, reylo_json)? for e in reylo_elements(r.vals[reylo_at(r, map, 3)?], ',')?],
-            paid: reylo_money(r.vals[reylo_at(r, map, 4)?])?,
-            closes: reylo_time(r.vals[reylo_at(r, map, 5)?])?,
-            seen: reylo_timestamp(r.vals[reylo_at(r, map, 6)?])?,
+            centre: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
+            boxes: [sql.FromVal.from_val(e)? for e in reylo_elements(r.vals[reylo_at(map, 1, mut seen)], ';')?],
+            raws: [reylo_opt(e, reylo_bytes)? for e in reylo_elements(r.vals[reylo_at(map, 2, mut seen)], ',')?],
+            docs: [reylo_opt(e, reylo_json)? for e in reylo_elements(r.vals[reylo_at(map, 3, mut seen)], ',')?],
+            paid: reylo_money(r.vals[reylo_at(map, 4, mut seen)])?,
+            closes: reylo_time(r.vals[reylo_at(map, 5, mut seen)])?,
+            seen: reylo_timestamp(r.vals[reylo_at(map, 6, mut seen)])?,
         }
     }
 }
 
 /// `queries/get_shape.sql`
-pub fn get_shape(p: GetShapeParams) -> Option<GetShapeRow> needs { sql.Db } fails { sql.Error } {
-    sql.frag(r#"select centre, boxes, raws, docs, paid, closes, seen from shapes where id = $1"#).prepare()?.query_opt<GetShapeRow>([sql.text("${p.id}")])?
+pub fn get_shape(p: GetShapeParams) -> Option<GetShapeRow> needs { sql.Db } fails { sql.Error, Unreadable } {
+    reylo_at_most_one("queries/get_shape.sql", reylo_rows(.Query, r#"select centre, boxes, raws, docs, paid, closes, seen from shapes where id = $1"#, [sql.text("${p.id}")])?)?
 }
 
 pub struct GetUserParams {
@@ -381,25 +403,25 @@ pub struct GetUserRow {
     pub created_at: std.time.Timestamp,
 }
 
-impl sql.Row for GetUserRow {
+impl ReyloRow for GetUserRow {
     fn columns() -> Vec<str> { ["id", "email", "name", "bio", "role", "created_at"] }
-    fn from_indexed(r: sql.Record, map: [u32]) -> Self fails { sql.Error } {
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
         GetUserRow {
-            id: sql.FromVal.from_val(r.vals[reylo_at(r, map, 0)?])?,
-            email: sql.FromVal.from_val(r.vals[reylo_at(r, map, 1)?])?,
-            name: sql.FromVal.from_val(r.vals[reylo_at(r, map, 2)?])?,
-            bio: sql.FromVal.from_val(r.vals[reylo_at(r, map, 3)?])?,
-            role: sql.FromVal.from_val(r.vals[reylo_at(r, map, 4)?])?,
-            created_at: reylo_timestamp(r.vals[reylo_at(r, map, 5)?])?,
+            id: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
+            email: sql.FromVal.from_val(r.vals[reylo_at(map, 1, mut seen)])?,
+            name: sql.FromVal.from_val(r.vals[reylo_at(map, 2, mut seen)])?,
+            bio: sql.FromVal.from_val(r.vals[reylo_at(map, 3, mut seen)])?,
+            role: sql.FromVal.from_val(r.vals[reylo_at(map, 4, mut seen)])?,
+            created_at: reylo_timestamp(r.vals[reylo_at(map, 5, mut seen)])?,
         }
     }
 }
 
 /// `queries/get_user.sql`
-pub fn get_user(p: GetUserParams) -> Option<GetUserRow> needs { sql.Db } fails { sql.Error } {
-    sql.frag(r#"select id, email, name, bio, role, created_at
+pub fn get_user(p: GetUserParams) -> Option<GetUserRow> needs { sql.Db } fails { sql.Error, Unreadable } {
+    reylo_at_most_one("queries/get_user.sql", reylo_rows(.Query, r#"select id, email, name, bio, role, created_at
 from users
-where id = $1"#).prepare()?.query_opt<GetUserRow>([sql.int(p.id)])?
+where id = $1"#, [sql.int(p.id)])?)?
 }
 
 pub struct InsertBlobsBlobsItem {
@@ -458,19 +480,19 @@ pub struct InsertUsersRow {
     pub role: UserRole,
 }
 
-impl sql.Row for InsertUsersRow {
+impl ReyloRow for InsertUsersRow {
     fn columns() -> Vec<str> { ["id", "role"] }
-    fn from_indexed(r: sql.Record, map: [u32]) -> Self fails { sql.Error } {
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
         InsertUsersRow {
-            id: sql.FromVal.from_val(r.vals[reylo_at(r, map, 0)?])?,
-            role: sql.FromVal.from_val(r.vals[reylo_at(r, map, 1)?])?,
+            id: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
+            role: sql.FromVal.from_val(r.vals[reylo_at(map, 1, mut seen)])?,
         }
     }
 }
 
 /// `queries/insert_users.sql`
-pub fn insert_users(p: InsertUsersParams) -> Vec<InsertUsersRow> needs { sql.Db } fails { sql.Error } {
-    sql.frag(r#"insert into users ("email", "name", "bio", "role") SELECT "users"."email", "users"."name", "users"."bio", CASE WHEN ("reylo.e"."reylo.v" -> 'role') IS NOT NULL THEN "users"."role" ELSE ('member'::user_role)::user_role END FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS "reylo.e"("reylo.v", "reylo.n"), jsonb_to_record("reylo.e"."reylo.v") AS "users"("email" text, "name" text, "bio" text, "role" user_role) ORDER BY "reylo.e"."reylo.n" returning id, role"#).prepare()?.returning_all<InsertUsersRow>([sql.text(reylo_list([e.json() for e in p.users]))])?
+pub fn insert_users(p: InsertUsersParams) -> Vec<InsertUsersRow> needs { sql.Db } fails { sql.Error, Unreadable } {
+    reylo_read("queries/insert_users.sql", reylo_rows(.Returning, r#"insert into users ("email", "name", "bio", "role") SELECT "users"."email", "users"."name", "users"."bio", CASE WHEN ("reylo.e"."reylo.v" -> 'role') IS NOT NULL THEN "users"."role" ELSE ('member'::user_role)::user_role END FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS "reylo.e"("reylo.v", "reylo.n"), jsonb_to_record("reylo.e"."reylo.v") AS "users"("email" text, "name" text, "bio" text, "role" user_role) ORDER BY "reylo.e"."reylo.n" returning id, role"#, [sql.text(reylo_list([e.json() for e in p.users]))])?)?
 }
 
 pub struct InvoiceParams {
@@ -480,19 +502,19 @@ pub struct InvoiceParams {
 @derive(Eq, Show)
 pub struct InvoiceRow {
     pub id: i64,
-    pub total: str,
+    pub total: decimal.Decimal,
     pub tax: Option<decimal.Decimal>,
     pub day: std.time.Date,
 }
 
-impl sql.Row for InvoiceRow {
+impl ReyloRow for InvoiceRow {
     fn columns() -> Vec<str> { ["id", "total", "tax", "day"] }
-    fn from_indexed(r: sql.Record, map: [u32]) -> Self fails { sql.Error } {
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
         InvoiceRow {
-            id: sql.FromVal.from_val(r.vals[reylo_at(r, map, 0)?])?,
-            total: sql.FromVal.from_val(r.vals[reylo_at(r, map, 1)?])?,
-            tax: reylo_opt(r.vals[reylo_at(r, map, 2)?], reylo_decimal)?,
-            day: reylo_date(r.vals[reylo_at(r, map, 3)?])?,
+            id: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
+            total: reylo_decimal(r.vals[reylo_at(map, 1, mut seen)])?,
+            tax: reylo_opt(r.vals[reylo_at(map, 2, mut seen)], reylo_decimal)?,
+            day: reylo_date(r.vals[reylo_at(map, 3, mut seen)])?,
         }
     }
 }
@@ -500,12 +522,12 @@ impl sql.Row for InvoiceRow {
 /// The exact amount, including fractional trailing zeros.
 ///
 /// `queries/invoice.sql`
-pub fn invoice(p: InvoiceParams) -> Option<InvoiceRow> needs { sql.Db } fails { sql.Error } {
-    sql.frag(r#"-- The exact amount, including fractional trailing zeros.
+pub fn invoice(p: InvoiceParams) -> Option<InvoiceRow> needs { sql.Db } fails { sql.Error, Unreadable } {
+    reylo_at_most_one("queries/invoice.sql", reylo_rows(.Query, r#"-- The exact amount, including fractional trailing zeros.
 
 select id, total, tax, day
 from invoices
-where id = $1"#).prepare()?.query_opt<InvoiceRow>([sql.int(p.id)])?
+where id = $1"#, [sql.int(p.id)])?)?
 }
 
 @derive(Eq, Show)
@@ -515,20 +537,20 @@ pub struct ListPeopleRow {
     pub family: str,
 }
 
-impl sql.Row for ListPeopleRow {
+impl ReyloRow for ListPeopleRow {
     fn columns() -> Vec<str> { ["id", "given", "family"] }
-    fn from_indexed(r: sql.Record, map: [u32]) -> Self fails { sql.Error } {
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
         ListPeopleRow {
-            id: sql.FromVal.from_val(r.vals[reylo_at(r, map, 0)?])?,
-            given: sql.FromVal.from_val(r.vals[reylo_at(r, map, 1)?])?,
-            family: sql.FromVal.from_val(r.vals[reylo_at(r, map, 2)?])?,
+            id: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
+            given: sql.FromVal.from_val(r.vals[reylo_at(map, 1, mut seen)])?,
+            family: sql.FromVal.from_val(r.vals[reylo_at(map, 2, mut seen)])?,
         }
     }
 }
 
 /// `queries/list_people.sql`
-pub fn list_people() -> Vec<ListPeopleRow> needs { sql.Db } fails { sql.Error } {
-    sql.frag("select * from people").prepare()?.query_as<ListPeopleRow>([])?
+pub fn list_people() -> Vec<ListPeopleRow> needs { sql.Db } fails { sql.Error, Unreadable } {
+    reylo_read("queries/list_people.sql", reylo_rows(.Query, "select * from people", [])?)?
 }
 
 pub struct PostsByUserParams {
@@ -546,27 +568,27 @@ pub struct PostsByUserRow {
     pub author: str,
 }
 
-impl sql.Row for PostsByUserRow {
+impl ReyloRow for PostsByUserRow {
     fn columns() -> Vec<str> { ["id", "user_id", "title", "status", "tags", "author"] }
-    fn from_indexed(r: sql.Record, map: [u32]) -> Self fails { sql.Error } {
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
         PostsByUserRow {
-            id: sql.FromVal.from_val(r.vals[reylo_at(r, map, 0)?])?,
-            user_id: sql.FromVal.from_val(r.vals[reylo_at(r, map, 1)?])?,
-            title: sql.FromVal.from_val(r.vals[reylo_at(r, map, 2)?])?,
-            status: sql.FromVal.from_val(r.vals[reylo_at(r, map, 3)?])?,
-            tags: [sql.FromVal.from_val(e)? for e in reylo_elements(r.vals[reylo_at(r, map, 4)?], ',')?],
-            author: sql.FromVal.from_val(r.vals[reylo_at(r, map, 5)?])?,
+            id: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
+            user_id: sql.FromVal.from_val(r.vals[reylo_at(map, 1, mut seen)])?,
+            title: sql.FromVal.from_val(r.vals[reylo_at(map, 2, mut seen)])?,
+            status: sql.FromVal.from_val(r.vals[reylo_at(map, 3, mut seen)])?,
+            tags: [sql.FromVal.from_val(e)? for e in reylo_elements(r.vals[reylo_at(map, 4, mut seen)], ',')?],
+            author: sql.FromVal.from_val(r.vals[reylo_at(map, 5, mut seen)])?,
         }
     }
 }
 
 /// `queries/posts_by_user.sql`
-pub fn posts_by_user(p: PostsByUserParams) -> Vec<PostsByUserRow> needs { sql.Db } fails { sql.Error } {
-    sql.frag(r#"select p.id, p.user_id, p.title, p.status, p.tags, u.name as author
+pub fn posts_by_user(p: PostsByUserParams) -> Vec<PostsByUserRow> needs { sql.Db } fails { sql.Error, Unreadable } {
+    reylo_read("queries/posts_by_user.sql", reylo_rows(.Query, r#"select p.id, p.user_id, p.title, p.status, p.tags, u.name as author
 from posts p
 join users u on u.id = p.user_id
 where p.user_id = $1
-order by p.id"#).prepare()?.query_as<PostsByUserRow>([sql.int(p.user_id)])?
+order by p.id"#, [sql.int(p.user_id)])?)?
 }
 
 pub struct PublishPostParams {
@@ -603,23 +625,23 @@ pub struct ShapeTextRow {
     pub closes: str,
 }
 
-impl sql.Row for ShapeTextRow {
+impl ReyloRow for ShapeTextRow {
     fn columns() -> Vec<str> { ["centre", "boxes", "raws", "docs", "paid", "closes"] }
-    fn from_indexed(r: sql.Record, map: [u32]) -> Self fails { sql.Error } {
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
         ShapeTextRow {
-            centre: sql.FromVal.from_val(r.vals[reylo_at(r, map, 0)?])?,
-            boxes: sql.FromVal.from_val(r.vals[reylo_at(r, map, 1)?])?,
-            raws: sql.FromVal.from_val(r.vals[reylo_at(r, map, 2)?])?,
-            docs: sql.FromVal.from_val(r.vals[reylo_at(r, map, 3)?])?,
-            paid: sql.FromVal.from_val(r.vals[reylo_at(r, map, 4)?])?,
-            closes: sql.FromVal.from_val(r.vals[reylo_at(r, map, 5)?])?,
+            centre: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
+            boxes: sql.FromVal.from_val(r.vals[reylo_at(map, 1, mut seen)])?,
+            raws: sql.FromVal.from_val(r.vals[reylo_at(map, 2, mut seen)])?,
+            docs: sql.FromVal.from_val(r.vals[reylo_at(map, 3, mut seen)])?,
+            paid: sql.FromVal.from_val(r.vals[reylo_at(map, 4, mut seen)])?,
+            closes: sql.FromVal.from_val(r.vals[reylo_at(map, 5, mut seen)])?,
         }
     }
 }
 
 /// `queries/shape_text.sql`
-pub fn shape_text(p: ShapeTextParams) -> Option<ShapeTextRow> needs { sql.Db } fails { sql.Error } {
-    sql.frag(r#"select centre::text as centre, boxes::text as boxes, raws::text as raws, docs::text as docs, paid::numeric::text as paid, closes::text as closes from shapes where id = $1"#).prepare()?.query_opt<ShapeTextRow>([sql.text("${p.id}")])?
+pub fn shape_text(p: ShapeTextParams) -> Option<ShapeTextRow> needs { sql.Db } fails { sql.Error, Unreadable } {
+    reylo_at_most_one("queries/shape_text.sql", reylo_rows(.Query, r#"select centre::text as centre, boxes::text as boxes, raws::text as raws, docs::text as docs, paid::numeric::text as paid, closes::text as closes from shapes where id = $1"#, [sql.text("${p.id}")])?)?
 }
 
 pub struct UserWithPostsParams {
@@ -652,31 +674,95 @@ pub struct UserWithPostsRow {
     pub posts: Vec<UserWithPostsPostsItem>,
 }
 
-impl sql.Row for UserWithPostsRow {
+impl ReyloRow for UserWithPostsRow {
     fn columns() -> Vec<str> { ["id", "profile", "posts"] }
-    fn from_indexed(r: sql.Record, map: [u32]) -> Self fails { sql.Error } {
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error } {
         UserWithPostsRow {
-            id: sql.FromVal.from_val(r.vals[reylo_at(r, map, 0)?])?,
-            profile: reylo_json(r.vals[reylo_at(r, map, 1)?])?,
-            posts: reylo_json(r.vals[reylo_at(r, map, 2)?])?,
+            id: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
+            profile: reylo_json(r.vals[reylo_at(map, 1, mut seen)])?,
+            posts: reylo_json(r.vals[reylo_at(map, 2, mut seen)])?,
         }
     }
 }
 
 /// `queries/user_with_posts.sql`
-pub fn user_with_posts(p: UserWithPostsParams) -> Option<UserWithPostsRow> needs { sql.Db } fails { sql.Error } {
-    sql.frag(r#"select u.id,
+pub fn user_with_posts(p: UserWithPostsParams) -> Option<UserWithPostsRow> needs { sql.Db } fails { sql.Error, Unreadable } {
+    reylo_at_most_one("queries/user_with_posts.sql", reylo_rows(.Query, r#"select u.id,
   json_build_object('name', u.name, 'role', u.role) as profile,
   coalesce((select json_agg(json_build_object('id', p.id, 'title', p.title, 'published_at', p.published_at) order by p.id)
             from posts p where p.user_id = u.id), '[]') as posts
 from users u
-where u.email = $1"#).prepare()?.query_opt<UserWithPostsRow>([sql.text(p.email.to_owned())])?
+where u.email = $1"#, [sql.text(p.email.to_owned())])?)?
 }
 
-/// Where the row's column for `slot` sits, checked against the row.
-priv fn reylo_at(r: sql.Record, map: [u32], slot: u64) -> u64 fails { sql.Error } {
-    if slot >= map.len() || map[slot].to_u64() >= r.vals.len() { fail sql.Error.Decode }
+/// A query's row: its columns' names, and its reader, which notes the column it is at in `seen`.
+priv trait ReyloRow {
+    fn columns() -> Vec<str>
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error }
+}
+
+/// The statement as Reylo analyzed it, prepared once a connection.
+priv fn reylo_rows(kind: sql.BatchKind, text: str, values: [sql.Val]) -> sql.Rows needs { sql.Db } fails { sql.Error } {
+    let statement = sql.frag(text).prepare()?
+    match sql.Db.run(.Auto, kind, statement.sql(), values, statement.id())? {
+        .Rows { rows } => move rows,
+        .Exec { .. } => fail sql.Error.Internal,
+    }
+}
+
+/// Every row. A column is found by its name, wherever the result has it.
+priv fn reylo_read<T: ReyloRow>(query: str, rows: sql.Rows) -> Vec<T> fails { Unreadable } {
+    let out: Vec<T> = []
+    if rows.items.len() == 0 { return out }
+    let columns = T.columns()
+    let map: Vec<u32> = []
+    for column in columns {
+        let at = [i.to_u32() for i in 0..rows.columns.len() if rows.columns[i] == column]
+        if at.len() != 1 {
+            let why = if at.len() == 0 { "is not in the result" } else { "is in the result more than once" }
+            fail Unreadable { query: query.clone(), column: column.clone(), why }
+        }
+        map.push(at[0])
+    }
+    for row in rows.items {
+        let seen: u64 = 0
+        match try { T.read(row, map.view_of(), mut seen)? } {
+            .Ok(one) => out.push(one),
+            .Err(_) => fail Unreadable { query: query.clone(), column: columns[seen].clone(), why: reylo_why(row.vals[map[seen].to_u64()]) },
+        }
+    }
+    out
+}
+
+priv fn reylo_at_most_one<T: ReyloRow>(query: str, rows: sql.Rows) -> Option<T> fails { Unreadable } {
+    let n = rows.items.len()
+    if n > 1 { fail Unreadable { query: query.clone(), column: "", why: "$n rows came back, where one at most was possible" } }
+    let read = reylo_read<T>(query, rows)?
+    for row in move read { return .Some(row) }
+    .None
+}
+
+priv fn reylo_one<T: ReyloRow>(query: str, rows: sql.Rows) -> T fails { sql.Error, Unreadable } {
+    let .Some(row) = reylo_at_most_one<T>(query, rows)? else { fail sql.Error.NotFound }
+    row
+}
+
+/// Where the cell of a column sits, noted as the one being read.
+priv fn reylo_at(map: [u32], slot: u64, mut seen: u64) -> u64 {
+    seen = slot
     map[slot].to_u64()
+}
+
+priv fn reylo_why(v: sql.Val) -> str {
+    match v {
+        .Null => "can't be null",
+        .Bool(b) => "can't hold $b",
+        .Int(i) => "can't hold $i",
+        .Real(x) => "can't hold $x",
+        .Text(s) => if s.len() <= 40 { "can't hold $s" } else { "can't hold the ${s.len()} bytes it has" },
+        .Bytes(b) => "can't hold the ${b.len()} bytes it has",
+        _ => "can't hold its value",
+    }
 }
 
 /// A nullable value, read by `read` unless it is null.
@@ -724,7 +810,9 @@ priv fn reylo_day(s: str) -> std.time.Date fails { sql.Error } {
     } catch { _ => fail sql.Error.Decode }
 }
 
+/// A time of day to the nanosecond at most, `23:59:59.123456789`: what is finer is refused.
 priv fn reylo_clock(s: str) -> std.time.TimeOfDay fails { sql.Error } {
+    if s.len() > 18 { fail sql.Error.Decode }
     try { std.time.utc(std.time.parse_rfc3339("1970-01-01T${s}Z")?).time } catch { std.Malformed { .. } => fail sql.Error.Decode }
 }
 
@@ -768,8 +856,9 @@ priv fn reylo_timestamp(v: sql.Val) -> std.time.Timestamp fails { sql.Error } {
         let zone = s[cut + 1..n].clone()
         let unit: i64 = 3600
         for part in zone.split(":") {
-            let v = try { std.num.parse_i64(part)? } catch { _ => fail sql.Error.Decode }
-            offset += v * unit
+            let v = try { std.num.parse_u32(part)? } catch { _ => fail sql.Error.Decode }
+            if part.len() != 2 || unit == 0 || v >= 60 { fail sql.Error.Decode }
+            offset += v.to_i64() * unit
             unit = unit / 60
         }
         if b[cut] == '-' { offset = 0 - offset }

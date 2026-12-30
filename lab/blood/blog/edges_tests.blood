@@ -14,8 +14,8 @@ test "a row is read by its columns' names, whatever order the table has them in"
             defer pool.close()
             provide { sql.pg.Pooled(pool) } {
                 sql.exec_script("drop schema if exists ${schema} cascade; create schema ${schema}; create table people (${columns}); insert into people (id, ${given}, family) values (2, 'C', 'D')")?
-                let people = try { blog.queries.list_people()? }
-                if schema == "renamed" { assert people is .Err(.Decode) } else { assert people == .Ok([.{ id: 2, given: "C", family: "D" }]) }
+                let read = try { "${blog.queries.list_people()?[0].given}" } catch { blog.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
+                assert read == if schema == "renamed" { "given is not in the result" } else { "C" }
             }
         }
     }
@@ -31,7 +31,8 @@ test "a table changed under a prepared statement is read anew, or refused" {
             assert blog.queries.list_people()?[0].given == "C"
             sql.exec_script("alter table people rename given to x; alter table people rename family to given; alter table people rename x to family")?
             // Postgres refuses the plan it had, once, and the driver prepares the statement again.
-            assert (try { blog.queries.list_people()? }) is .Err
+            let stale = try { let _ = blog.queries.list_people()?; "read" } catch { blog.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
+            assert stale == "sql"
             let after = blog.queries.list_people()?
             assert after == [.{ id: 2, given: "D", family: "C" }]
         }
@@ -53,8 +54,9 @@ test "a date or a number the type can't hold is refused" {
             assert std.time.format_date(last.day) == "9999-12-31"
             let .Some(late) = blog.queries.invoice(id: 103)? else { assert false; return }
             assert "${late.day}" == "12026-01-01"
-            for id in [101i64, 102i64, 104i64, 105i64] {
-                assert (try { blog.queries.invoice(id: id)? }) is .Err(.Decode)
+            for (id, refused) in [(101i64, "day can't hold infinity"), (102i64, "day can't hold -infinity"), (104i64, "day can't hold 0044-03-15 BC"), (105i64, "tax can't hold NaN")] {
+                let read = try { let _ = blog.queries.invoice(id: id)?; "read" } catch { blog.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
+                assert read == refused
             }
         }
     }
@@ -68,8 +70,10 @@ test "a label added to an enum since is refused, in a column and in JSON" {
             sql.exec_script("alter type user_role add value if not exists 'owner'")?
             sql.exec_script("delete from users where email = 'owner@example.com'; insert into users (email, name, role) values ('owner@example.com', 'Owner', 'owner')")?
             let id = sql"select id from users where email = 'owner@example.com'".scalar<i64>()?
-            assert (try { blog.queries.get_user(id: id)? }) is .Err(.Decode)
-            assert (try { blog.queries.user_with_posts(email: "owner@example.com")? }) is .Err(.Decode)
+            let flat = try { let _ = blog.queries.get_user(id: id)?; "read" } catch { blog.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
+            assert flat == "role can't hold owner"
+            let nested = try { let _ = blog.queries.user_with_posts(email: "owner@example.com")?; "read" } catch { blog.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
+            assert nested.starts_with("profile can't hold")
         }
     }
 }

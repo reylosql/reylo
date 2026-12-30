@@ -17,7 +17,7 @@ test "text holds what Blood's own types refuse" {
             let given = codecs.queries.AddReadingParams {
                 id, day: "infinity", clock: "24:00:00", civil: "12026-01-02 03:04:05", at: "-infinity",
                 total: decimal.Decimal.parse_exact("12345678901234567890.123456")?, price: .None,
-                meta: r#"{"n": 12345678901234567890.5}"#, embedding: [1.0, -0.5, 0.25], span: std.time.Duration { ns: -129600500000000 }, host: std.sys.IpAddr.parse("2001:db8::1")?, net: trie.IpNet.parse_strict("10.0.0.0/8")?,
+                meta: r#"{"n": 12345678901234567890.5}"#, embedding: [1.0, -0.5, std.f32.from_bits(363742205u32)], span: std.time.Duration { ns: -129600500000000 }, host: std.sys.IpAddr.parse("2001:db8::1")?, net: trie.IpNet.parse_strict("10.0.0.0/8")?,
             }
             assert codecs.queries.add_reading(given)? == 1
             let .Some(row) = codecs.queries.find_reading(id: id)? else { assert false; return }
@@ -35,16 +35,27 @@ test "text holds what Blood's own types refuse" {
             assert row.net == given.net
             assert row.doc.total == given.total
             // An interval of days and an address inside a network aren't what the project's types hold.
-            for odd in ["span = '1 day'", "host = '10.1.2.3/16'"] {
+            for (odd, refused) in [("span = '1 day'", "span can't hold 1 day"), ("host = '10.1.2.3/16'", "host can't hold 10.1.2.3/16")] {
                 sql.exec_script("begin; update readings set ${odd}; commit")?
-                assert (try { codecs.queries.find_reading(id: id)? }) is .Err(.Decode)
+                let read = try { let _ = codecs.queries.find_reading(id: id)?; "read" } catch { codecs.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
+                assert read == refused
                 sql.exec_script("update readings set span = '-36:00:00.5', host = '2001:db8::1'")?
             }
+            // Text that isn't one JSON value could reach past its place in a row.
+            sql.exec_script("truncate notes")?
+            for meta in ["1, \"id\": 6000", "null", "{"] { assert (try { codecs.queries.add_notes(notes: [.{ id: 5, meta: meta.clone() }])? }) is .Err(.Usage) }
+            assert codecs.queries.add_notes(notes: [.{ id: 5, meta: r#"{"n": 1.10}"# }])? == 1
             // A decimal longer than Blood's 28 digits is refused, never rounded.
             sql.exec_script("update readings set total = 1234567890123456789012345678901234567890")?
-            assert (try { codecs.queries.find_reading(id: id)? }) is .Err(.Decode)
+            let long = try { let _ = codecs.queries.find_reading(id: id)?; "read" } catch { codecs.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
+            assert long == "total can't hold 1234567890123456789012345678901234567890"
+            // Inside JSON too, where Blood's own reader of one rounds.
+            sql.exec_script("update readings set total = 0.12345678901234567890123456789012")?
+            let nested = try { let _ = codecs.queries.reading_doc(id: id)?; "read" } catch { codecs.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
+            assert nested == "doc can't hold the 46 bytes it has"
             sql.exec_script("update readings set total = 'NaN'")?
-            assert (try { codecs.queries.find_reading(id: id)? }) is .Err(.Decode)
+            let nan = try { let _ = codecs.queries.find_reading(id: id)?; "read" } catch { codecs.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
+            assert nan == "total can't hold NaN"
         }
     }
 }

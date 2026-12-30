@@ -37,7 +37,16 @@ test "SQLite queries read and write" {
         assert visit.day == .Some(std.time.parse_date("2026-01-02")?)
         assert visit.seen == .Some(std.time.parse_rfc3339("2026-01-02T03:04:05Z")?)
         assert std.time.format_date(visit.checked) == "2026-01-03"
-        assert (try { shop.queries.get_visit(id: 2)? }) is .Err(.Decode)
+        let read = try { let _ = shop.queries.get_visit(id: 2)?; "read" } catch { shop.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
+        assert read == "at can't hold 1767323045"
+        // An offset without its colon is no form SQLite's own functions read.
+        sql.exec_script("update visits set seen = '2026-01-02 03:04:05+0530' where id = 1")?
+        let offset = try { let _ = shop.queries.get_visit(id: 1)?; "read" } catch { shop.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
+        assert offset == "seen can't hold 2026-01-02 03:04:05+0530"
+        sql.exec_script("update visits set seen = '2026-01-02T03:04:05Z', day = '2026年01月02日' where id = 1")?
+        let other = try { let _ = shop.queries.get_visit(id: 1)?; "read" } catch { shop.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
+        assert other == "day can't hold 2026年01月02日"
+        sql.exec_script("update visits set day = '2026-01-02' where id = 1")?
         // Sent, a date is the text its column holds.
         assert shop.queries.visits_on(day: "2026-01-03")?.len() == 1
         assert shop.queries.add_visits(visits: [.{ at: "2026-02-02 01:02:03", day: .None, checked: "2026-02-02" }])? == 1
@@ -61,7 +70,8 @@ test "a row is read by its columns' names, whatever order the table has them in"
             assert shop.queries.list_people()? == expected
         }
         sql.exec_script("drop table people; create table people (id integer primary key, nickname text not null, family text not null); insert into people values (1, 'C', 'B')")?
-        assert (try { shop.queries.list_people()? }) is .Err(.Decode)
+        let read = try { let _ = shop.queries.list_people()?; "read" } catch { shop.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
+        assert read == "given is not in the result"
     }
 }
 

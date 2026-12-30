@@ -1,4 +1,4 @@
-use super::{field, literal, pascal, Module};
+use super::{field, literal, pascal, Module, RESERVED_TYPES};
 use crate::typescript::{delimiter_of, geometric, items, kind};
 use reylo_engine_core::config::{BloodCodecs, BloodDate, BloodDateTime, BloodDecimal, BloodDuration, BloodInet, BloodInstant, BloodJson, BloodTime, BloodUuid};
 use reylo_engine_core::dialect::Dialect;
@@ -144,7 +144,7 @@ fn postgres(t: &Value, codecs: &BloodCodecs) -> Ty {
             (Some(32), true) => Ty::text("u32", Read::FromVal, "\"${@}\"", Read::By("reylo_int")),
             _ => Ty::new("i64", Read::FromVal, "sql.int(@)").with_text("\"${@}\"", Read::By("reylo_int")),
         },
-        "float" if t["mantissa_bits"].as_u64().is_some_and(|bits| bits <= 23) => Ty::text("f32", Read::FromVal, "\"${@}\"", Read::By("reylo_float")),
+        "float" if t["mantissa_bits"].as_u64().is_some_and(|bits| bits <= 23) => Ty::text("f32", Read::FromVal, "\"${@}\"", Read::By("reylo_float32")),
         "float" => Ty::new("f64", Read::FromVal, "sql.real(@)").with_text("\"${@}\"", Read::By("reylo_float")),
         "bytes" if label == "bytea" => Ty::new("Vec<u8>", Read::FromVal, "sql.bytes(@.view_of())").with_text("reylo_hex(@)", Read::By("reylo_bytes")),
         "uuid" if codecs.uuid != Some(BloodUuid::Text) => Ty::text("std.Uuid", Read::By("reylo_uuid"), "@.text()", Read::By("reylo_uuid")),
@@ -152,13 +152,12 @@ fn postgres(t: &Value, codecs: &BloodCodecs) -> Ty {
         "time" if t["offset"] != true => dated("time", codecs).unwrap_or_else(text),
         "datetime" => dated("timestamp", codecs).unwrap_or_else(text),
         "instant" => dated("timestamptz", codecs).unwrap_or_else(text),
-        // `decimal.Decimal` holds 28 digits; a `numeric` of more, or of any number, keeps its text
-        // unless the project picks one.
-        "decimal" if codecs.decimal.map_or_else(|| fits(t), |c| c == BloodDecimal::Typed) => {
+        // `decimal.Decimal` holds 28 digits, and refuses a value of more.
+        "decimal" if codecs.decimal != Some(BloodDecimal::Text) => {
             Ty::text("decimal.Decimal", Read::By("reylo_decimal"), "@.to_str()", Read::By("reylo_decimal"))
         }
-        // Every amount of money fits. It is sent with the `$` the server's locale must have, since
-        // one that groups by dots would read 1234.50 as 123450.
+        // Every amount of money fits. It is sent in the form only a locale like C's reads, since one
+        // that groups by dots would read 1234.50 as 123450.
         "opaque" if label == "money" && codecs.decimal != Some(BloodDecimal::Text) => {
             Ty::text("decimal.Decimal", Read::By("reylo_money"), "reylo_money_text(@)", Read::By("reylo_money"))
         }
@@ -179,10 +178,6 @@ fn text() -> Ty {
     Ty::new("str", Read::FromVal, "sql.text(@)").with_text("@.clone()", Read::FromVal)
 }
 
-fn fits(decimal: &Value) -> bool {
-    decimal["precision"].as_i64().is_some_and(|p| p <= 28) && decimal["max_scale"].as_i64().is_some_and(|s| (0..=28).contains(&s))
-}
-
 /// A date's or a time's type, by Postgres's name for it, unless the project reads it as text.
 fn dated(name: &str, codecs: &BloodCodecs) -> Option<Ty> {
     let own = |blood: &str, read: &'static str, text: &str| Some(Ty::text(blood, Read::By(read), text, Read::By(read)));
@@ -200,7 +195,7 @@ fn dated(name: &str, codecs: &BloodCodecs) -> Option<Ty> {
 fn sqlite(t: &Value, codecs: &BloodCodecs) -> Ty {
     let t = physical(t);
     let integer = || Ty::new("i64", Read::FromVal, "sql.int(@)").with_json("std.json.encode(@)");
-    let real = || Ty::new("f64", Read::FromVal, "sql.real(@)").with_json("reylo_real_json(@)");
+    let real = || Ty::new("f64", Read::FromVal, "sql.real(@)").with_json("reylo_real_json(@)?");
     let text = || Ty::new("str", Read::FromVal, "sql.text(@)").with_json("std.json.encode(@)");
     // The statement reads a blob's hexadecimal out of the JSON.
     let blob = || Ty::new("Vec<u8>", Read::FromVal, "sql.bytes(@.view_of())").with_json("std.json.encode(std.enc.hex_str(@.view_of()))");
@@ -314,10 +309,11 @@ impl Module {
                 let name = self.json(own, &t["schema"])?;
                 if name == ANY_JSON && self.codecs.json == Some(BloodJson::Text) {
                     // Its text as it is, a parameter's sent on unparsed, for the database to check.
-                    return Ok(Ty { json: Some("@.clone()".into()), ..self::text() });
+                    return Ok(Ty { json: Some("reylo_json_text(@)?".into()), ..self::text() });
                 }
                 let encoded = "std.json.encode(@)";
-                Ty::new(&name, Read::By("reylo_json"), &format!("sql.text({encoded})")).with_text(encoded, Read::By("reylo_json")).with_json(encoded)
+                let read = if std::mem::take(&mut self.decimals) { "reylo_exact_json" } else { "reylo_json" };
+                Ty::new(&name, Read::By(read), &format!("sql.text({encoded})")).with_text(encoded, Read::By(read)).with_json(encoded)
             }
             "array" if pg && matches!(t["label"].as_str().and_then(|l| l.rsplit('.').next()), Some("vector" | "halfvec")) => {
                 Ty::text("Vec<f32>", Read::By("reylo_vector"), "reylo_vector_text(@)", Read::By("reylo_vector"))
@@ -351,7 +347,11 @@ impl Module {
         let labels: Vec<&str> = items(&t["values"]).iter().filter_map(|v| v["value"].as_str()).collect();
         let label = t["label"].as_str().filter(|l| l.contains('.'));
         let name = label.map_or(column, |l| l.rsplit('.').next().unwrap_or(l));
-        let name = pascal(name).ok_or_else(|| format!("the values of {name:?} make no type's name: alias the column"))?;
+        let mut name = pascal(name).ok_or_else(|| format!("the values of {name:?} make no type's name: alias the column"))?;
+        // An enum type named `option` can't be renamed by an alias.
+        if RESERVED_TYPES.contains(&name.as_str()) {
+            name.push_str("Value");
+        }
         let variants = variants(&labels);
         let list = variants.iter().map(|v| format!("    {v},\n")).collect::<String>();
         let reads = labels.iter().zip(&variants).map(|(l, v)| format!("            {} => .{v},\n", literal(l))).collect::<String>();
@@ -386,7 +386,8 @@ impl Module {
         let decimal = |v: &Value| v["type"] == "number" && v["format"] == "decimal";
         let beside = |v: &Value| v["enum"].as_array().is_some_and(|a| a.iter().all(|v| matches!(v.as_str(), Some("NaN" | "Infinity" | "-Infinity"))));
         let held = decimal(schema) || schema["anyOf"].as_array().is_some_and(|any| any.iter().any(decimal) && any.iter().all(|v| decimal(v) || beside(v)));
-        if held && !self.sending && self.codecs.decimal == Some(BloodDecimal::Typed) {
+        if held && !self.sending && self.codecs.decimal != Some(BloodDecimal::Text) {
+            self.decimals = true;
             return Ok("decimal.Decimal".into());
         }
         let labels: Option<Vec<&str>> = schema["enum"].as_array().and_then(|a| a.iter().map(Value::as_str).collect());
@@ -400,9 +401,24 @@ impl Module {
                     let id = field(&plain).filter(|id| seen.insert(id.clone())).ok_or_else(|| format!("the JSON key {key:?} makes no field's name: name it with letters, digits and _"))?;
                     let ty = self.json(&format!("{name}{}", pascal(&plain).unwrap_or_default()), value)?;
                     let required = items(&schema["required"]).iter().any(|k| k == key);
-                    let ty = if required || ty.starts_with("Option<") { ty } else { format!("Option<{ty}>") };
-                    let rename = if plain == *key { String::new() } else { format!("@std.Json(rename: {}) ", literal(key)) };
-                    fields.push_str(&format!("    {rename}pub {id}: {ty},\n"));
+                    // A key that may be left out is left out again when it is sent, and one that may be
+                    // null too is told apart from it.
+                    let inner = ty.strip_prefix("Option<").and_then(|t| t.strip_suffix('>'));
+                    let ty = match inner {
+                        _ if required => ty,
+                        Some(inner) => format!("std.FieldPatch<{inner}>"),
+                        None if ty == ANY_JSON => format!("std.FieldPatch<{ty}>"),
+                        None => format!("Option<{ty}>"),
+                    };
+                    let mut attributes = Vec::new();
+                    if plain != *key {
+                        attributes.push(format!("rename: {}", literal(key)));
+                    }
+                    if !required {
+                        attributes.push("omit_empty: true".to_string());
+                    }
+                    let attributes = if attributes.is_empty() { String::new() } else { format!("@std.Json({}) ", attributes.join(", ")) };
+                    fields.push_str(&format!("    {attributes}pub {id}: {ty},\n"));
                 }
                 self.define(name, format!("@derive(std.Json, Eq, Show)\npub struct {name} {{\n{fields}}}\n"))?;
                 name.into()
@@ -417,12 +433,13 @@ impl Module {
             "number" => "f64".into(),
             "boolean" => "bool".into(),
             "string" => match labels {
-                Some(labels) => {
+                // `@std.Json` renames nothing to an empty text.
+                Some(labels) if !labels.contains(&"") => {
                     let list = labels.iter().zip(variants(&labels)).map(|(l, v)| format!("    @std.Json(rename: {}) {v},\n", literal(l))).collect::<String>();
                     self.define(name, format!("@derive(Copy, std.Json, Eq, Show)\npub enum {name} {{\n{list}}}\n"))?;
                     name.into()
                 }
-                None => "str".into(),
+                _ => "str".into(),
             },
             _ => ANY_JSON.into(),
         })
@@ -495,9 +512,10 @@ mod tests {
     }
 
     #[test]
-    fn a_numeric_is_a_decimal_only_where_every_value_fits() {
-        for (digits, scale, blood) in [(28, 2, "decimal.Decimal"), (29, 2, "str"), (12, 33, "str"), (28, -1, "str")] {
-            assert_eq!(postgres(&json!({"kind": "decimal", "precision": digits, "max_scale": scale}), &BloodCodecs::default()).blood, blood);
+    fn a_numeric_is_one_type_whatever_its_precision() {
+        for t in [json!({"kind": "decimal"}), json!({"kind": "decimal", "precision": 28, "max_scale": 2}), json!({"kind": "decimal", "precision": 1000, "max_scale": -3})] {
+            assert_eq!(postgres(&t, &BloodCodecs::default()).blood, "decimal.Decimal");
+            assert_eq!(postgres(&t, &BloodCodecs { decimal: Some(BloodDecimal::Text), ..Default::default() }).blood, "str");
         }
         // Money fits, and is sent as only a locale that reads it so takes it.
         let money = |codecs: BloodCodecs| postgres(&json!({"kind": "opaque", "label": "money"}), &codecs);
@@ -535,7 +553,7 @@ mod tests {
         assert!(number.contains("Option.Some(reylo_val_json(v.v)?)") && number.contains("-> str fails { sql.Error }"), "{number}");
         assert_eq!(bind, "sql.text(reylo_list([e.json()? for e in p.list]))");
         assert!(rows(json!({"kind": "json", "label": "jsonb"})).0.contains("Option.Some(reylo_document(std.json.encode(v.v))?)"));
-        assert!(rows(json!({"kind": "float"})).0.contains("reylo_real_json(v.v)"));
+        assert!(rows(json!({"kind": "float"})).0.contains("reylo_real_json(v.v)?"));
     }
 
     #[test]
@@ -550,10 +568,10 @@ mod tests {
     #[test]
     fn a_decimal_inside_json_is_the_one_the_project_picks_and_a_parameter_s_stays_a_number() {
         let schema = json!({"anyOf": [{"type": "number", "format": "decimal"}, {"enum": ["NaN"]}, {"type": "null"}]});
-        let picked = || Module { codecs: BloodCodecs { decimal: Some(BloodDecimal::Typed), ..Default::default() }, ..Default::default() };
-        assert_eq!(picked().json("N", &schema).unwrap(), "Option<decimal.Decimal>");
-        assert_eq!(Module::default().json("N", &schema).unwrap(), "std.json.Value");
-        assert_eq!(Module { sending: true, ..picked() }.json("N", &schema).unwrap(), "std.json.Value");
+        assert_eq!(Module::default().json("N", &schema).unwrap(), "Option<decimal.Decimal>");
+        let text = Module { codecs: BloodCodecs { decimal: Some(BloodDecimal::Text), ..Default::default() }, ..Default::default() }.json("N", &schema);
+        assert_eq!(text.unwrap(), "std.json.Value");
+        assert_eq!(Module { sending: true, ..Default::default() }.json("N", &schema).unwrap(), "std.json.Value");
         assert_eq!(Module::default().json("N", &json!({"type": "integer", "format": "int16"})).unwrap(), "i16");
     }
 
@@ -566,9 +584,13 @@ mod tests {
             (json!({"type": "array", "items": {"type": ["boolean", "null"]}}), "Vec<Option<bool>>"),
             (json!({"type": "object", "properties": {"a": {"type": "string"}}}), "std.json.Value"),
             (json!({"type": ["object", "null"]}), "std.json.Value"),
+            (json!({"type": "string", "enum": ["", "a"]}), "str"),
+            (json!({"type": "object", "additionalProperties": false, "required": ["a"], "properties": {"a": {"type": ["string", "null"]}, "b": {"type": "string"}, "c": {"type": ["string", "null"]}}}), "Item"),
         ] {
             assert_eq!(module.json("Item", &schema).unwrap(), blood);
         }
+        let item = &module.defined["Item"];
+        assert!(item.contains("    pub a: Option<str>,\n    @std.Json(omit_empty: true) pub b: Option<str>,\n    @std.Json(omit_empty: true) pub c: std.FieldPatch<str>,\n"), "{item}");
     }
 
     #[test]
@@ -586,9 +608,6 @@ mod tests {
         for t in [json!({"kind": "date"}), json!({"kind": "instant"}), json!({"kind": "uuid"}), json!({"kind": "decimal", "precision": 10, "max_scale": 2})] {
             assert_eq!(postgres(&t, &text).blood, "str", "{t}");
         }
-        let long = json!({"kind": "decimal", "label": "numeric"});
-        assert_eq!(postgres(&long, &BloodCodecs::default()).blood, "str");
-        assert_eq!(postgres(&long, &BloodCodecs { decimal: Some(BloodDecimal::Typed), ..Default::default() }).blood, "decimal.Decimal");
         for (declared, blood) in [("DATE", "std.time.Date"), ("datetime", "std.time.DateTime"), ("TIMESTAMPTZ", "std.time.Timestamp"), ("NUMERIC", "sql.Val")] {
             assert_eq!(sqlite(&json!({"kind": "union", "label": declared}), &BloodCodecs::default()).blood, blood, "{declared}");
         }
@@ -620,6 +639,8 @@ mod tests {
         assert_eq!(of("SetStatusStatus", &["draft", "published"]).unwrap(), "Status");
         assert!(of("GetOrderStatus", &["paid", "due"]).unwrap_err().contains("status as order_status"));
         assert_eq!(module.shared.len(), 1);
+        let option = json!({"kind": "enum", "type": {"kind": "string", "label": "public.option"}, "label": "public.option", "values": [{"value": "a"}]});
+        assert_eq!(module.ty(Dialect::Postgres, &option, "GetPick", "pick").unwrap().blood, "OptionValue");
     }
 
     #[test]

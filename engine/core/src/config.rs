@@ -525,8 +525,8 @@ impl Blood {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BloodCodecs {
-    /// Postgres's `numeric` and `money`. Unset, `decimal.Decimal` where the column's precision fits its 28
-    /// digits and `str` where it does not; set to it, every `numeric`, refusing a longer value.
+    /// Postgres's `numeric` and `money`. A `decimal.Decimal` refuses a value past 28 digits, a NaN
+    /// and an infinity.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
     pub decimal: Option<BloodDecimal>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]

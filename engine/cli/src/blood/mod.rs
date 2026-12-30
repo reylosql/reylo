@@ -186,6 +186,8 @@ struct Module {
     codecs: BloodCodecs,
     /// Whether the type being written is a parameter's.
     sending: bool,
+    /// Whether the JSON being written holds a decimal, which is checked before it is read.
+    decimals: bool,
 }
 
 impl Module {
@@ -205,6 +207,9 @@ impl Module {
     }
 
     fn query(&mut self, dialect: Dialect, name: &str, source: &str, about: &str, analysis: &Value) -> Result<(), String> {
+        if name.starts_with("reylo_") {
+            return Err(format!("{name} is a name the module's own helpers may have: rename the file"));
+        }
         let title = pascal(name.trim_start_matches("r#")).ok_or("the file's name makes no type's name")?;
         let text = analysis["rewritten"]["sql"].as_str().ok_or("the analysis has no SQL")?;
         let params = items(&analysis["params"]);
@@ -233,15 +238,15 @@ impl Module {
 
         let row = format!("{title}Row");
         // `query` and `returning` differ in the connection the driver takes: a statement that writes needs the writer's.
-        let runner = if analysis["kind"] == "select" { ["query_one", "query_opt", "query_as"] } else { ["returning_one", "returning_opt", "returning_all"] };
-        let (returns, call) = match analysis["cardinality"].as_str().unwrap_or_default() {
-            "none" => ("i64".to_string(), "exec".to_string()),
-            "one" => (row.clone(), format!("{}<{row}>", runner[0])),
-            "at_most_one" => (format!("Option<{row}>"), format!("{}<{row}>", runner[1])),
-            "many" => (format!("Vec<{row}>"), format!("{}<{row}>", runner[2])),
+        let runner = if analysis["kind"] == "select" { ".Query" } else { ".Returning" };
+        let (returns, read) = match analysis["cardinality"].as_str().unwrap_or_default() {
+            "none" => ("i64".to_string(), None),
+            "one" => (row, Some("reylo_one")),
+            "at_most_one" => (format!("Option<{row}>"), Some("reylo_at_most_one")),
+            "many" => (format!("Vec<{row}>"), Some("reylo_read")),
             other => return Err(format!("no Blood result for the cardinality {other:?}")),
         };
-        let reader = if call == "exec" { String::new() } else { self.row(dialect, &title, items(&analysis["columns"]))? };
+        let reader = if read.is_none() { String::new() } else { self.row(dialect, &title, items(&analysis["columns"]))? };
 
         let out = &mut self.queries;
         for definition in self.own.drain(..) {
@@ -249,23 +254,26 @@ impl Module {
             out.push('\n');
         }
         out.push_str(&reader);
-        for line in about.lines() {
+        for line in lines(about) {
             out.push_str(format!("/// {line}").trim_end());
             out.push('\n');
         }
         if !about.is_empty() {
             out.push_str("///\n");
         }
-        out.push_str(&format!("/// `{source}`\npub fn {name}({takes}) -> {returns} needs {{ sql.Db }} fails {{ sql.Error }} {{\n"));
+        out.push_str(&format!("/// `{source}`\npub fn {name}({takes}) -> {returns} needs {{ sql.Db }} fails {{ {} }} {{\n", if read.is_some() { "sql.Error, Unreadable" } else { "sql.Error" }));
         // The statement as Reylo analyzed it, without the whitespace after it.
         let sql = literal(text.trim_end());
         let values = sent.join(", ");
         let values = if values.len() <= 100 { values } else { format!("\n        {},\n    ", sent.join(",\n        ")) };
-        out.push_str(&format!("    sql.frag({sql}).prepare()?.{call}([{values}])?\n}}\n\n"));
+        out.push_str(&match read {
+            None => format!("    sql.frag({sql}).prepare()?.exec([{values}])?\n}}\n\n"),
+            Some(read) => format!("    {read}({}, reylo_rows({runner}, {sql}, [{values}])?)?\n}}\n\n", literal(source)),
+        });
         Ok(())
     }
 
-    /// The row's struct, defined, and its `impl sql.Row`.
+    /// The row's struct, defined, and its reader.
     fn row(&mut self, dialect: Dialect, title: &str, columns: &[Value]) -> Result<String, String> {
         let mut seen = BTreeSet::new();
         let mut names = Vec::new();
@@ -279,13 +287,13 @@ impl Module {
             }
             let ty = self.column(dialect, column, &format!("{title}{}", pascal(raw).unwrap_or_default()))?;
             fields.push_str(&format!("{}    pub {id}: {},\n", comment(column), ty.name(column)));
-            reads.push_str(&format!("            {id}: {},\n", ty.read(column, &format!("r.vals[reylo_at(r, map, {slot})?]"))));
+            reads.push_str(&format!("            {id}: {},\n", ty.read(column, &format!("r.vals[reylo_at(map, {slot}, mut seen)]"))));
             names.push(literal(raw));
         }
         let row = format!("{title}Row");
         self.define(&row, format!("@derive(Eq, Show)\npub struct {row} {{\n{fields}}}\n"))?;
         Ok(format!(
-            "impl sql.Row for {row} {{\n    fn columns() -> Vec<str> {{ [{}] }}\n    fn from_indexed(r: sql.Record, map: [u32]) -> Self fails {{ sql.Error }} {{\n        {row} {{\n{reads}        }}\n    }}\n}}\n\n",
+            "impl ReyloRow for {row} {{\n    fn columns() -> Vec<str> {{ [{}] }}\n    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails {{ sql.Error }} {{\n        {row} {{\n{reads}        }}\n    }}\n}}\n\n",
             names.join(", ")
         ))
     }
@@ -293,24 +301,31 @@ impl Module {
     fn finish(self, namespace: &str) -> String {
         let shared: String = self.shared.values().map(|definition| format!("{definition}\n")).collect();
         let body = format!("{shared}{}", self.queries);
-        let helpers = helpers(&body);
-        format!("{MARK}namespace {namespace}\n\n{}\n", format!("{body}{helpers}").trim_end())
+        let (public, private) = helpers(&body);
+        format!("{MARK}namespace {namespace}\n\n{}\n", format!("{public}{body}{private}").trim_end())
     }
+}
+
+/// A comment's lines, where Blood ends one: at a carriage return too.
+fn lines(text: &str) -> impl Iterator<Item = &str> {
+    text.lines().flat_map(|line| line.split('\r'))
 }
 
 /// The comment the database keeps on a column, as its field's.
 fn comment(of: &Value) -> String {
-    of["comment"].as_str().into_iter().flat_map(str::lines).map(|line| format!("{}\n", format!("    /// {line}").trim_end())).collect()
+    of["comment"].as_str().into_iter().flat_map(lines).map(|line| format!("{}\n", format!("    /// {line}").trim_end())).collect()
 }
 
-/// The helpers `body` calls, and those they call, in the order `helpers.blood` has them.
-fn helpers(body: &str) -> String {
+/// The helpers `body` calls, and those they call, in the order `helpers.blood` has them: the type a
+/// caller sees, and the private rest.
+fn helpers(body: &str) -> (String, String) {
     let all: Vec<(&str, &str)> = HELPERS
         .trim()
         .split("\n\n")
         .map(|text| {
-            let at = text.find("priv fn ").expect("each helper is a private function") + 8;
-            (text[at..].split(['(', '<']).next().unwrap_or_default(), text)
+            let named = |kind: &str| text.find(kind).map(|at| &text[at + kind.len()..]);
+            let rest = ["priv fn ", "priv trait ", "pub struct ", "impl std.Show for "].into_iter().find_map(named).expect("each helper is one of these");
+            (rest.split(['(', '<', ' ']).next().unwrap_or_default(), text)
         })
         .collect();
     let calls = |text: &str, name: &str| {
@@ -324,7 +339,8 @@ fn helpers(body: &str) -> String {
         }
         used.extend(more);
     }
-    used.into_iter().map(|i| format!("{}\n\n", all[i].1)).collect()
+    let written = |public: bool| used.iter().filter(|&&i| (all[i].0 == "Unreadable") == public).map(|&i| format!("{}\n\n", all[i].1)).collect();
+    (written(true), written(false))
 }
 
 /// Blood's reserved words (`compiler/syntax/parse/token/kinds.blood`), each written `r#word` as a name.
@@ -337,7 +353,7 @@ const KEYWORDS: &[&str] = &[
 ];
 
 /// The types a module names bare, which one of its own would hide.
-const RESERVED_TYPES: &[&str] = &["Eq", "Map", "Option", "Result", "Self", "Show", "String", "Substring", "Vec"];
+const RESERVED_TYPES: &[&str] = &["Eq", "Map", "Option", "Result", "ReyloRow", "Self", "Show", "String", "Substring", "Unreadable", "Vec"];
 
 fn identifier(name: &str) -> bool {
     name.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic()) && name != "_" && name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
@@ -420,9 +436,15 @@ mod tests {
 
     #[test]
     fn a_module_has_the_helpers_it_calls_and_no_other() {
-        let text = helpers("created_at: reylo_timestamp(v)?,");
+        let (public, text) = helpers("created_at: reylo_timestamp(v)?,");
         assert!(text.contains("fn reylo_timestamp(") && text.contains("fn reylo_text("));
         assert!(!text.contains("fn reylo_time(") && !text.contains("fn reylo_json<"));
-        assert_eq!(helpers("nothing"), "");
+        assert_eq!(public, "");
+        assert_eq!(comment(&serde_json::json!({ "comment": "One.\rTwo.\r\nThree." })), "    /// One.\n    /// Two.\n    /// Three.\n");
+        assert_eq!(helpers("nothing"), (String::new(), String::new()));
+        // A query that returns rows takes the error a caller sees, its message and the private reader.
+        let (public, private) = helpers("reylo_read(\"queries/a.sql\", rows)?");
+        assert!(public.contains("pub struct Unreadable {") && public.contains("impl std.Show for Unreadable {") && !public.contains("reylo_"));
+        assert!(private.contains("priv trait ReyloRow {") && private.contains("fn reylo_why(") && !private.contains("Unreadable {\n    pub"));
     }
 }
