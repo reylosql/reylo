@@ -192,7 +192,7 @@ $(migrate_main PgPool)
     let nearest = queries::nearest::Query { near: pgvector::Vector::from(vec![1.0, 2.5]) }.run(&pool).await?;
     assert_eq!(nearest.map(|r| r.id), Some(1));
     let found = by_embedding::Query { embedding: pgvector::Vector::from(vec![1.0, 2.0]) }.run(&pool).await?;
-    assert_eq!(found.iter().map(|r| (r.id, r.embedding.as_ref().map(|v| v.to_vec()))).collect::<Vec<_>>(), [(1, Some(vec![1.0, 2.0]))]);
+    assert_eq!(found.iter().map(|r| (r.id, r.embedding.to_vec())).collect::<Vec<_>>(), [(1, vec![1.0, 2.0])]);
     // With ipnetwork and ipnet both on, ipnetwork's type, as sqlx's own macros prefer it.
     let net: sqlx::types::ipnetwork::IpNetwork = "10.0.0.0/8".parse()?;
     let found: Vec<sqlx::types::ipnetwork::IpNetwork> = within::Query { net }.run(&pool).await?.into_iter().map(|r| r.addr).collect();
@@ -309,7 +309,7 @@ $(migrate_main PgPool)
     assert!(due::Query { id: 2 }.run(&pool).await.is_err());
     // A vector on sqlx 0.8, beside a pgvector whose own sqlx support is on 0.9.
     let found = item_by_embedding::Query { embedding: pgvector::Vector::from(vec![1.0, 2.0]) }.run(&pool).await?;
-    assert_eq!(found.iter().map(|r| (r.id, r.embedding.as_ref().map(|v| v.to_vec()))).collect::<Vec<_>>(), [(1, Some(vec![1.0, 2.0]))]);
+    assert_eq!(found.iter().map(|r| (r.id, r.embedding.to_vec())).collect::<Vec<_>>(), [(1, vec![1.0, 2.0])]);
     // An inet and a cidr as ipnet's type, a macaddr, a bit string and a halfvec, on sqlx 0.8.
     let net: sqlx::types::ipnet::IpNet = "10.0.0.0/8".parse()?;
     let mac: sqlx::types::mac_address::MacAddress = "08:00:2b:01:02:03".parse()?;

@@ -10,7 +10,7 @@ import (
 )
 
 const moveCustomersSQL = `update customers c set home = m.home, past = m.past
-from (SELECT "reylo.r"."id", "reylo.r"."home", "reylo.r"."past" FROM json_to_recordset($1::json) AS "reylo.r"("id" bigint, "home" address, "past" address[]) WHERE ROW("reylo.r"."id", "reylo.r"."home", "reylo.r"."past") IS NOT NULL) AS m
+from (SELECT "reylo.r"."id", "reylo.r"."home", "reylo.r"."past" FROM json_to_recordset(CASE WHEN TRUE THEN $1::json ELSE to_json(ROW(((NULL::address)."street"), ((NULL::address)."zip"), ((NULL::address)."moods"), (((NULL::address)."at")."lat"), (((NULL::address)."at")."lng"), ((NULL::address)."seen"), ((NULL::address)."since"), ((NULL::address)."balance"), ((NULL::address)."photo"), ((NULL::address)."meta"), ((NULL::address)."notes"), ((NULL::address)."ref"), ((NULL::address)."stay"), ((NULL::address)."ip"), ((NULL::address)."visits"), ((NULL::address)."mac"), ((NULL::address)."checked"))) END) AS "reylo.r"("id" bigint, "home" address, "past" address[]) WHERE ROW("reylo.r"."id", "reylo.r"."home", "reylo.r"."past") IS NOT NULL) AS m
 where c.id = m.id`
 
 // MoveCustomersQuery is the statement in move_customers.sql, with its parameters.
@@ -35,7 +35,7 @@ func (r MoveCustomersMove) reyloMembers() []reyloMember {
 
 // Run runs the statement and returns the number of rows it changed.
 func (q MoveCustomersQuery) Run(ctx context.Context, db DBTX) (int64, error) {
-	tag, err := db.Exec(ctx, moveCustomersSQL, reyloRows{"public.address"}, reyloRow{"move_customers.sql: parameter :moves", reyloRowsArg("move_customers.sql: parameter :moves", reyloOrEmpty(q.Moves), false), []string{"public.address"}})
+	tag, err := db.Exec(ctx, moveCustomersSQL, reyloRowsArg("move_customers.sql: parameter :moves", reyloOrEmpty(q.Moves), false))
 	if err != nil {
 		return 0, err
 	}
@@ -46,7 +46,7 @@ func (q MoveCustomersQuery) Run(ctx context.Context, db DBTX) (int64, error) {
 // the parameters as it sends the batch, so change nothing they point to before then.
 func (q MoveCustomersQuery) Queue(b *pgx.Batch) *Queued[int64] {
 	r := new(Queued[int64])
-	b.Queue(moveCustomersSQL, reyloRows{"public.address"}, reyloRow{"move_customers.sql: parameter :moves", reyloRowsArg("move_customers.sql: parameter :moves", reyloOrEmpty(q.Moves), false), []string{"public.address"}}).Exec(func(tag pgconn.CommandTag) error {
+	b.Queue(moveCustomersSQL, reyloRowsArg("move_customers.sql: parameter :moves", reyloOrEmpty(q.Moves), false)).Exec(func(tag pgconn.CommandTag) error {
 		r.value, r.done = tag.RowsAffected(), true
 		return nil
 	})

@@ -44,14 +44,12 @@ test("a Postgres module imports the piece each of its columns and parameters nee
     assert.deepEqual((await pieces([array(pg(type))])).filter((p) => p !== "kindReader"), ["arrayReader", ...element].filter((p) => read !== "kindReader" || p !== "arrayReader").sort(), `${type}[]`);
     assert.deepEqual(await pieces([], [array(pg(type))]), ["arrayWriter", ...written].sort(), `a ${type}[] parameter`);
   }
-  // A row value's fields are in the live database's order.
-  const pair = record([field("a", pg("int4"))], "public.pair"), written = ["literalWriter", "orderedWriter", "rowOrder"];
+  // A row value's fields are in the live database's order, and a structured parameter's are written by name.
+  const pair = record([field("a", pg("int4"))], "public.pair");
   assert.deepEqual(await pieces([pair]), ["kindReader", "liveRows"]);
-  // And so are a parameter's, wherever in it a row value is, which are asked for first.
-  assert.deepEqual(await pieces([], [pair]), written);
-  assert.deepEqual(await pieces([], [array(pair)]), ["arrayWriter", ...written]);
-  assert.deepEqual(await pieces([], [{ type: array(record([field("p", pair)])), members: [{ written: "pair" }] }]), ["checkAny", "orderedWriter", "rowOrder", "rowsWriter", "writeJsonText"]);
-  assert.deepEqual(await pieces([], [record([field("m", pg("money"))], "public.priced")]), ["literalWriter", "moneyCheck", "orderedWriter", "rowOrder"]);
+  const holding = (type: EngineType) => [{ type: array(record([field("p", type)])), members: [{ written: "p" }] }];
+  assert.deepEqual(await pieces([], holding(pair)), ["checkAny", "rowsWriter", "writeJsonText"]);
+  assert.deepEqual(await pieces([], holding(record([field("m", pg("money"))], "public.priced"))), ["checkAny", "moneyCheck", "rowsWriter", "writeJsonText"]);
   // An array of a domain over an array type is written as each element's own literal.
   const ints = withBases(array(array(pg("int4"), true, "public.ints"), true, "public._ints"), { "public.ints": "_int4" });
   assert.deepEqual(await pieces([], [{ type: ints }]), ["wholeArrayWriter"]);

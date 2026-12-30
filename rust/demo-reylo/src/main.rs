@@ -93,6 +93,9 @@ mod echo_flagged {}
 #[reylo::sql("select r.id, r.doc from :rows::rows(id int not null, doc jsonb not null, note jsonb) as r")]
 mod json_rows {}
 
+#[reylo::sql("select r.docs from :entries::rows(docs jsonb[]) as r")]
+mod echo_docs {}
+
 #[reylo::sql("select r.home from :rows::rows(home mailing_address not null) as r")]
 mod home_rows {}
 
@@ -624,6 +627,7 @@ async fn main() -> Result<(), sqlx::Error> {
     item.docs = Some(vec![Some(serde_json::json!([1, { "a": "\"\\" }])), Some(serde_json::Value::Null), None]);
     let docs = item.docs.clone();
     assert_eq!(mixed_events::Query { entries: vec![mixed_events::Entry { item }] }.run(&pool).await?[0].docs, docs);
+    assert_eq!(echo_docs::Query { entries: vec![echo_docs::Entry { docs: docs.clone() }] }.run(&pool).await?[0].docs, docs);
 
     // A composite's bit strings, each written as the type its field has.
     let bits = |text: &str| text.chars().map(|c| c == '1').collect::<sqlx::types::BitVec>();
@@ -730,7 +734,7 @@ async fn main() -> Result<(), sqlx::Error> {
             let card = echo_contacts::Cards { id: Some(7), holder: Some(contact.clone()) };
             let input = echo_contacts::Input { contact: Some(contact.clone()), contacts: Some(vec![Some(contact)]), card: Some(card) };
             let echoed = echo_contacts::Query { input }.run(&mut *tx).await?;
-            let echoed = [&echoed.contact, &echoed.contacts, &echoed.card].map(|doc| serde_json::to_value(doc).expect("JSON"));
+            let echoed = [serde_json::to_value(&echoed.contact), serde_json::to_value(&echoed.contacts), serde_json::to_value(&echoed.card)].map(|doc| doc.expect("JSON"));
             assert_eq!(echoed, [ada.clone(), serde_json::json!([ada]), serde_json::json!({ "id": 7, "holder": ada })]);
             tx.rollback().await?;
         }

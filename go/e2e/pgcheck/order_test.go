@@ -61,13 +61,13 @@ func TestRowsByName(t *testing.T) {
 			tx := moved(t, mode, &n)
 			home := pgdb.Address{Street: ptr("Main"), Zip: ptr("90210"), At: &pgdb.Geo{Lat: ptr(1.5), Lng: ptr(-2.5)}, Moods: []*pgdb.Mood{ptr(pgdb.MoodSad)}}
 			put := pgdb.Customers{ID: ptr(int64(7)), Home: &home, Past: []*pgdb.Address{&home, nil}, Moods: []*pgdb.Mood{ptr(pgdb.MoodNull)}, Embedding: []float32{1, 2, 3}, Docs: []json.RawMessage{}, Emails: []*string{}, Stays: nil}
-			if _, err := (pgdb.PutCustomerQuery{Customer: put}).Run(ctx, tx); err == nil {
+			if _, err := (pgdb.PutCustomerQuery{Input: pgdb.PutCustomerInput{Customer: put}}).Run(ctx, tx); err == nil {
 				t.Fatal("a null went into a column that takes none")
 			}
 			n = 0
 			tx = moved(t, mode, &n)
 			put.Stays = []*pgtype.Interval{}
-			if _, err := (pgdb.PutCustomerQuery{Customer: put}).Run(ctx, tx); err != nil {
+			if _, err := (pgdb.PutCustomerQuery{Input: pgdb.PutCustomerInput{Customer: put}}).Run(ctx, tx); err != nil {
 				t.Fatal(err)
 			}
 			row, err := pgdb.CustomerRowQuery{ID: 7}.Run(ctx, tx)
@@ -101,57 +101,6 @@ func TestRowsByName(t *testing.T) {
 			}
 		})
 	}
-}
-
-// TestRowOrder writes a composite in the order the types of its name have where its own has another, and
-// refuses one with two orders, or whose fields or type are gone, until the schema is put right.
-func TestRowOrder(t *testing.T) {
-	place := pgdb.Geo{Lat: ptr(1.0), Lng: ptr(2.0)}
-	near := pgdb.CustomersNearQuery{Embedding: []float32{1, 2, 3}, Moods: []pgdb.Mood{pgdb.MoodSad}, At: &place}
-	for name, c := range map[string]struct{ change, want, mend string }{
-		"its own order":                 {"create schema api; create type api.geo as (lat float8, lng float8)", "types named geo that order them differently: (lat, lng) and (lng, lat).", "drop type api.geo"},
-		"a namesake of other fields":    {"create schema api; create type api.geo as (lat float8)", "", ""},
-		"a namesake of its own order":   {"create schema api; create type api.geo as (lng float8, lat float8)", "", ""},
-		"a field renamed":               {"alter type geo rename attribute lng to lon", "customers_near.sql: parameter :at is public.geo, whose fields were (lat, lng) when this code was generated and are (lon, lat) in this database", "alter type geo rename attribute lon to lng"},
-		"a field added":                 {"alter type geo add attribute alt float8 cascade", "and are (lng, lat, alt) in this database", "alter type geo drop attribute alt cascade"},
-		"a namesake with a field added": {"alter type geo add attribute alt float8 cascade; create schema api; create type api.geo as (lat float8, lng float8)", "and are (lng, lat, alt) in this database", ""},
-		"a dropped column":              {"alter type geo add attribute alt float8 cascade; alter type geo drop attribute alt cascade", "", ""},
-	} {
-		t.Run(name, func(t *testing.T) {
-			ctx, n := t.Context(), asks(0)
-			tx := moved(t, pgx.QueryExecModeCacheStatement, &n)
-			if _, err := (pgdb.InsertCustomerQuery{ID: 1, Home: pgdb.Address{At: &place}, Moods: []pgdb.Mood{pgdb.MoodSad}, Embedding: []float32{1, 2, 3}}).Run(ctx, tx); err != nil {
-				t.Fatal(err)
-			}
-			if _, err := tx.Exec(ctx, c.change); err != nil {
-				t.Fatal(err)
-			}
-			run := func(want string) {
-				t.Helper()
-				rows, err := near.Run(ctx, tx)
-				if want == "" && (err != nil || len(rows) != 1 || *rows[0].Home.At.Lat != 1 || *rows[0].Home.At.Lng != 2) || want != "" && (err == nil || !strings.Contains(err.Error(), want)) {
-					t.Fatalf("read %+v, error %v, want %q", rows, err, want)
-				}
-			}
-			run(c.want)
-			if c.mend != "" {
-				if _, err := tx.Exec(ctx, c.mend); err != nil {
-					t.Fatal(err)
-				}
-				run("")
-			}
-		})
-	}
-	t.Run("no type of its name", func(t *testing.T) {
-		n := asks(0)
-		tx := moved(t, pgx.QueryExecModeExec, &n)
-		if _, err := tx.Exec(t.Context(), "alter type geo rename to spot"); err != nil {
-			t.Fatal(err)
-		}
-		if _, err := near.Run(t.Context(), tx); err == nil || !strings.Contains(err.Error(), "and this database has no type named geo") {
-			t.Fatal(err)
-		}
-	})
 }
 
 // TestRowsTenant writes a composite in a ::rows parameter to a schema whose types of the same names have their
@@ -216,7 +165,7 @@ func TestRowOrderPool(t *testing.T) {
 	}
 	home := pgdb.Address{Street: ptr("Main"), Zip: ptr("1")}
 	for id := range int64(3) {
-		if _, err := (pgdb.InsertCustomerQuery{ID: id, Home: home, Moods: []pgdb.Mood{}, Embedding: []float32{1, 2, 3}}).Run(ctx, pool); err != nil {
+		if _, err := (pgdb.InsertCustomerQuery{ID: id, Input: pgdb.InsertCustomerInput{Home: home}, Moods: []pgdb.Mood{}, Embedding: []float32{1, 2, 3}}).Run(ctx, pool); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -232,8 +181,8 @@ func TestRowOrderPool(t *testing.T) {
 		}
 		return err
 	})
-	// Once for address, and once for geo, which customers_near.sql alone names.
-	if err != nil || n != 2 {
+	// Once, for address: a statement asks for its columns' types alone.
+	if err != nil || n != 1 {
 		t.Fatalf("asked %d times, %v", n, err)
 	}
 }
@@ -271,7 +220,7 @@ func TestRowOrderMigrated(t *testing.T) {
 	id := int64(0)
 	insert := func() error {
 		id++
-		_, err := pgdb.InsertCustomerQuery{ID: id, Home: pgdb.Address{Street: ptr("Main"), Zip: ptr("1"), At: &pgdb.Geo{Lat: ptr(1.0), Lng: ptr(2.0)}}, Moods: []pgdb.Mood{}, Embedding: []float32{1, 2, 3}}.Run(ctx, conn)
+		_, err := pgdb.InsertCustomerQuery{ID: id, Input: pgdb.InsertCustomerInput{Home: pgdb.Address{Street: ptr("Main"), Zip: ptr("1"), At: &pgdb.Geo{Lat: ptr(1.0), Lng: ptr(2.0)}}}, Moods: []pgdb.Mood{}, Embedding: []float32{1, 2, 3}}.Run(ctx, conn)
 		return err
 	}
 	row := func() error {
@@ -282,14 +231,15 @@ func TestRowOrderMigrated(t *testing.T) {
 		return err
 	}
 	check("insert", insert(), "")
-	// A field more, which another statement's types tell the connection of after it has worked out an order.
 	change("alter type address add attribute extra text cascade")
 	check("read after a field is added", row(), "")
-	check("insert after a field is added", insert(), "zip, street, extra) in this database")
+	check("insert after a field is added", insert(), "")
 	change("alter type address drop attribute extra cascade")
 	check("insert after it is dropped", insert(), "")
+	// The connection was told of the field, and is told again.
+	check("read after it is dropped", row(), "public.address has changed since this connection was told its fields: run the statement again")
+	check("read again", row(), "")
 	// The same number of fields in another order.
-	check("read", row(), "")
 	change("alter type geo drop attribute lng cascade; alter type geo add attribute lng double precision cascade; truncate customers")
 	other.Close(ctx)
 	conn, other = open(), open()
@@ -299,20 +249,20 @@ func TestRowOrderMigrated(t *testing.T) {
 	conn = open()
 	check("insert after its fields move back", insert(), "")
 	check("read it", row(), "")
-	// A field renamed is refused, in a composite and in a row parameter's, until it has its name again.
+	// A value whose field was renamed is refused until it has its name again.
 	change("alter type geo rename attribute lng to lon")
 	conn = open()
-	moves := pgdb.MoveCustomersQuery{Moves: []pgdb.MoveCustomersMove{{ID: id, Home: pgdb.Address{At: &pgdb.Geo{Lng: ptr(9.0)}}}}}
 	const renamed = "where (lat, lng) were expected: run reylo generate again"
 	check("read a field renamed", row(), renamed)
 	check("read it again", row(), renamed)
+	moves := pgdb.MoveCustomersQuery{Moves: []pgdb.MoveCustomersMove{{ID: id, Home: pgdb.Address{At: &pgdb.Geo{Lng: ptr(9.0)}}}}}
 	_, err := moves.Run(ctx, conn)
-	check("a row parameter", err, "move_customers.sql: parameter :moves is public.address, whose fields were (street, zip,")
+	check("write a field renamed", err, `column "lng" not found in data type geo`)
 	change("alter type geo rename attribute lon to lng")
 	check("read once it has its name again", row(), "")
 	_, err = moves.Run(ctx, conn)
-	check("a row parameter again", err, "")
-	// A batch's arguments are written for the connection it is first sent on.
+	check("write it once it has its name again", err, "")
+	// A batch asks the connection it is first sent on.
 	var batch pgx.Batch
 	pgdb.GetCustomerQuery{ID: id}.Queue(&batch)
 	check("a batch", conn.SendBatch(ctx, &batch).Close(), "")
