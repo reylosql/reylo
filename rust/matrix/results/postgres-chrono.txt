@@ -1,4 +1,4 @@
-1662 exact, 174 refused, 0 wrong, 34 of JSON with no schema, 96 writes of a value whose read is refused
+1665 exact, 177 refused, 0 wrong, 34 of JSON with no schema, 96 writes of a value whose read is refused
 
 refused | int4multirange | every value | v: sqlx cannot prepare a statement with a Postgres multirange column or parameter (sqlx rejects pg_type.typtype = 'm'): cast it to text (as `v::text`) or unnest it into a range array (as `array(select unnest(v))`) | array, array_param, column, param, record, record_member
 refused | numeric_10_2 | every value | doc_v holds a decimal inside JSON, which no Rust number reads exactly: cast it to text inside the JSON, as `x::text` | json
@@ -51,6 +51,7 @@ refused | varchar_4 | ABCD  | the member v holds 4 characters, and this one has 
 refused | varchar_4 | ABCDE | the member v holds 4 characters, and this one has 5 | member, record_member, member_array
 refused | char_4 | ABCD  | the member v holds 4 characters, and this one has 5 | member, record_member, member_array
 refused | char_4 | ABCDE | the member v holds 4 characters, and this one has 5 | member, record_member, member_array
+refused | short_name | nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn... | the member v holds 63 bytes, and this one has 64 | member, record_member, member_array
 refused | code_domain | ABCD  | the member v holds 4 characters, and this one has 5 | member, record_member, member_array
 refused | name_63 | nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn... | the member v holds 63 bytes, and this one has 64 | member, record_member, member_array, member, record_member, member_array
 refused | one_char_1 | ab | the member v holds 1 byte, and this one has 2 | member, record_member, member_array

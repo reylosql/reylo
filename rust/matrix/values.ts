@@ -100,6 +100,7 @@ export const postgres: Record<string, Case> = {
   text_list: { type: "text", check: "v in ('draft', 'live')", values: ["draft", "live"], pass: label },
   varchar_4: { type: "varchar(4)", from: "text", values: ["ABCD", "ABCD ", "é😀éé", "ABCDE"], within: ["ABCD", "", "é😀éé", ""] },
   char_4: { type: "char(4)", from: "text", values: ["ABCD", "ABCD ", "ABCDE"], within: ["ABCD", "", ""] },
+  short_name: { type: "short_name", from: "text", values: ["n".repeat(63), "n".repeat(64)], within: ["n".repeat(63), ""] },
   code_domain: { type: "code", from: "text", values: ["ABCD", "ABCD "], within: ["ABCD", ""] },
   name_63: { type: "name", from: "text", values: ["n".repeat(63), "n".repeat(64), `${"n".repeat(62)}é`], within: ["n".repeat(63), "", ""] },
   one_char_1: { type: '"char"', from: "text", values: ["a", "ab", "é"], within: ["a", "", ""] },
@@ -128,6 +129,7 @@ export const postgresTypes = [
   "create domain emb as vector(3)",
   "create domain cents as numeric(6,2)",
   "create domain code as varchar(4)",
+  "create domain short_name as name",
   "create domain second as timestamptz(0)",
 ];
 
@@ -173,6 +175,7 @@ export const mysql: Record<string, Case> = {
   varchar_4: { type: "varchar(4)", from: "varchar(20)", text: hex, pass: text, values: ["'ABCD'", "'ABCD '", "'é😀éé'", "'ABCDE'"], within: ["41424344", "", "C3A9F09F9880C3A9C3A9", ""] },
   char_4: { type: "char(4)", from: "varchar(20)", text: hex, pass: text, values: ["'ABCD'", "'ABCD '", "'ABCDE'"], within: ["41424344", "", ""] },
   tinytext: { type: "tinytext", from: "text", text: hex, values: ["repeat('a', 255)", "repeat('a', 256)"], within: ["61".repeat(255), ""], without: ["cast"] },
+  nvarchar_4: { type: "nvarchar(4)", from: "varchar(20)", text: hex, pass: text, values: ["'ABCD'", "'ABCD '"], within: ["41424344", ""], without: ["cast"] },
   varbinary_2: { type: "varbinary(2)", from: "varbinary(10)", text: hex, values: ["0x0102", "0x010203", "0x01"], within: ["0102", "", "01"] },
   binary_2: { type: "binary(2)", from: "varbinary(10)", text: hex, values: ["0x0102", "0x010203", "0x01"], within: ["0102", "", ""] },
   decimal_6_2: { type: "decimal(6,2)", from: "decimal(65,30)", values: ["'1.5'", "'-9999.99'", "'1.505'", "'10000'"], within: ["1.50", "-9999.99", "", ""] },

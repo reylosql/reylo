@@ -557,7 +557,9 @@ fn cast_around(written: &str, dialect: Dialect, spot: Spot, server: &Server) -> 
         "json" | "jsonb" if server.mariadb => Ok(Some(("JSON_COMPACT(".to_string(), ")".to_string()))),
         "json" | "jsonb" => cast("JSON"),
         // A CAST to BINARY(n) adds zero bytes to n, as a `binary(n)` has and a `varbinary(n)` hasn't.
-        "varbinary" => cast("BINARY"),
+        "varbinary" if modifiers.is_empty() || modifiers.trim_matches(['(', ')']).trim().parse::<u32>().is_ok() => cast("BINARY"),
+        "varbinary" => Err(format!("A varbinary takes one length, as in `::varbinary(16)`, not `::{written}`.")),
+        "bytea" | "blob" if !modifiers.is_empty() => Err(format!("{db}'s CAST to `{base}` takes no length: write `::varbinary{modifiers}`, not `::{written}`.")),
         "bytea" | "binary" | "blob" => cast(&format!("BINARY{modifiers}")),
         "timestamptz" => Err("MySQL has no type for an instant with its zone: DATETIME keeps the wall-clock time and drops the zone. Write `::datetime` for a wall-clock time.".to_string()),
         "bool" | "boolean" => Err(format!("MySQL has no boolean type to cast to: `::{written}` would make the value a number. Compare the parameter instead, or pass 1 or 0 and write `::int`.")),
@@ -2820,6 +2822,8 @@ fn modifiers(written: &str) -> String {
 /// prepare says nothing of it.
 fn of_length(ty: Type, written: &str) -> Type {
     let named = mysql_type(written);
+    // `nvarchar(40)` and `national varchar(40)` are a `varchar(40)` in a character set of their own.
+    let named = named.strip_prefix("national ").or_else(|| named.strip_prefix('n')).map_or_else(|| named.clone(), mysql_type);
     let length = named.split_once('(').and_then(|(base, rest)| Some((base, rest.split(')').next()?.trim().parse().ok()?)));
     let size = match length {
         Some(("char" | "varchar" | "varbinary", length)) => Size::at_most(length),
@@ -3456,6 +3460,13 @@ mod tests {
         assert_eq!(to("datetime(3)", Dialect::Mysql), Ok(Some(" AS DATETIME(3))".into())));
         assert_eq!(to("time(3)", Dialect::Mysql), Ok(Some(" AS CHAR) AS TIME(3))".into())));
         assert_eq!(to("double(8,2)", Dialect::Mysql), Err("MySQL's CAST to `double` takes no digits: write `::double`, not `::double(8,2)`.".into()));
+        // The zero bytes a CAST to BINARY(n) adds are a `binary(n)`'s alone.
+        for (written, after) in [("varbinary(16)", " AS BINARY)"), ("varbinary", " AS BINARY)"), ("binary(16)", " AS BINARY(16))"), ("blob", " AS BINARY)")] {
+            assert_eq!(to(written, Dialect::Mysql), Ok(Some(after.to_string())), "{written}");
+        }
+        for wrong in ["varbinary(2,1)", "varbinary()", "blob(4)", "bytea(4)"] {
+            assert!(to(wrong, Dialect::Mysql).unwrap_err().contains("::varbinary("), "{wrong}");
+        }
     }
 
     #[test]
@@ -3466,6 +3477,9 @@ mod tests {
         };
         assert_eq!(size(Type::string(), "VARCHAR (4) character set latin1"), Some((None, Some(4))));
         assert_eq!(size(Type::string(), "char(4)"), Some((None, Some(4))));
+        for national in ["nvarchar(4)", "NATIONAL VARCHAR(4)", "national character varying(4)", "nchar varying(4)", "nchar(4)"] {
+            assert_eq!(size(Type::string(), national), Some((None, Some(4))), "{national}");
+        }
         assert_eq!(size(Type::bytes(), "varbinary(16)"), Some((None, Some(16))));
         assert_eq!(size(Type::bytes(), "char(3) byte"), Some((Some(3), None)));
         // A column of either holds one.

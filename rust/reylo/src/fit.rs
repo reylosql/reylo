@@ -24,6 +24,8 @@ pub enum Limit {
     Bytes { most: u64, exact: bool },
     /// Postgres's `"char"`, one byte.
     Char,
+    /// Postgres's `money`, in cents.
+    Money,
     /// A composite, by those of its fields that have a limit.
     Fields(&'static [(&'static str, Limit)]),
 }
@@ -126,7 +128,7 @@ fn length(text: &str, limit: Limit) -> Result<(), String> {
     let (most, bytes) = match limit {
         Limit::Length { most, bytes } => (most, bytes),
         // Postgres reads a backslash and three octal digits as the byte they number.
-        Limit::Char if !matches!(text.as_bytes(), [b'\\', digits @ ..] if digits.len() == 3 && digits.iter().all(|b| matches!(b, b'0'..=b'7'))) => (1, true),
+        Limit::Char if !matches!(text.as_bytes(), [b'\\', b'0'..=b'3', b'0'..=b'7', b'0'..=b'7']) => (1, true),
         _ => return Ok(()),
     };
     let held = if bytes { text.len() } else { text.chars().count() } as u64;
@@ -362,7 +364,17 @@ pub(crate) fn fit_json(text: &str, limit: Limit) -> Result<Cow<'_, str>, String>
         // As the statement takes bytes inside a row, two hexadecimal digits each.
         (Some(b'"'), Limit::Bytes { most, exact }) => {
             let written: String = serde_json::from_str(text).map_err(read)?;
+            if written.len() % 2 != 0 || !written.bytes().all(|b| b.is_ascii_hexdigit()) {
+                return Err("holds bytes, which a row takes as two hexadecimal digits each".to_string());
+            }
             bytes(written.len() / 2, most, exact).map(|()| text.into())
+        }
+        (Some(b'"' | b'-' | b'0'..=b'9'), Limit::Money) => {
+            let past = text.rsplit_once('.').and_then(|(_, cents)| cents.get(2..));
+            if past.is_some_and(|past| past.bytes().take_while(u8::is_ascii_digit).any(|b| b != b'0')) {
+                return Err(format!("keeps 2 digits after the point, so {} would be rounded", text.trim_matches('"')));
+            }
+            Ok(text.into())
         }
         (Some(b'"'), Limit::Length { .. } | Limit::Char) => {
             let written: String = serde_json::from_str(text).map_err(read)?;
@@ -392,10 +404,9 @@ fn cut_text(text: &str, kept: usize) -> Result<Option<String>, String> {
             if !clock && !bare && !next.starts_with('S') {
                 return Err(format!("keeps {kept} digits of a second, to which {text} can't be cut: write its seconds as 00:00:01.5"));
             }
-            if kept > 0 {
-                cut.push('.');
-                cut.push_str(&fraction[..kept]);
-            }
+            // The point stays: without it Postgres reads the minutes and seconds `59:59` as hours and minutes.
+            cut.push('.');
+            cut.push_str(if kept == 0 { "0" } else { &fraction[..kept] });
         }
         rest = next;
     }
@@ -436,7 +447,7 @@ mod tests {
         let four = Limit::Length { most: 4, bytes: false };
         assert_eq!((held("é😀éé", four), held("ABCD ", four)), (Ok("é😀éé".into()), Err(("holds 4 characters, and this one has 5".into(), 5))));
         assert_eq!(held("éé", Limit::Length { most: 3, bytes: true }).unwrap_err().0, "holds 3 bytes, and this one has 4");
-        assert!(["", "a", r"\200"].iter().all(|text| held(text, Limit::Char).is_ok()));
+        assert!(["", "a", r"\200"].iter().all(|text| held(text, Limit::Char).is_ok()) && held(r"\501", Limit::Char).is_err());
         assert_eq!((held("ab", Limit::Char).unwrap_err().0, held("é", Limit::Char).is_err()), ("holds 1 byte, and this one has 2".into(), true));
         let two = |held: &[u8], exact| held.to_vec().fit(Limit::Bytes { most: 2, exact }).map_err(|why| why.to_string());
         assert_eq!((two(&[1, 2, 3], false), two(&[1], false)), (Err("holds 2 bytes, and this one has 3".into()), Ok(vec![1])));
@@ -445,7 +456,7 @@ mod tests {
         assert_eq!(vec![Some("a".to_string()), None].fit(four), Ok(vec![Some("a".into()), None]));
         // Its own characters, not the ones JSON escapes them with.
         let pair = Limit::Bytes { most: 2, exact: true };
-        assert!(fit_json(r#""01ff""#, pair).is_ok() && fit_json(r#""01""#, pair).is_err());
+        assert!(fit_json(r#""01ff""#, pair).is_ok() && [r#""01""#, r#""12345""#, r#""01zz""#].iter().all(|text| fit_json(text, pair).is_err()));
         assert!(fit_json(r#""\u00e9\n\"\\""#, four).is_ok() && fit_json(r#"["ABCD","ABCD "]"#, four).is_err());
     }
 
@@ -455,6 +466,12 @@ mod tests {
         let cents = Limit::Digits { precision: 6, scale: 2 };
         assert_eq!(sent(r#"["1.10",2.2,null]"#, cents).unwrap(), r#"["1.10","2.2",null]"#);
         assert!(sent(r#"["1.10",[2.225]]"#, cents).unwrap_err().ends_with("so 2.225 would be rounded"));
+        for text in ["19.99", "\"$1,234.50\"", "\"(0.010)\"", "-3", "\"1.990 \""] {
+            assert_eq!(sent(text, Limit::Money).as_deref(), Ok(text));
+        }
+        for text in ["19.995", "\"$1,234.505\"", "\"(0.001)\""] {
+            assert!(sent(text, Limit::Money).unwrap_err().ends_with("would be rounded"));
+        }
         let millis = Limit::Fraction(3);
         for (given, kept) in [
             ("2026-12-31T23:59:59.9996Z", "2026-12-31T23:59:59.999Z"),
@@ -471,12 +488,12 @@ mod tests {
         ] {
             assert_eq!(sent(&format!("[\"{given}\"]"), millis).unwrap(), format!("[\"{kept}\"]"));
         }
-        assert_eq!((sent("\"23:59:59.9996\"", Limit::Fraction(0)), sent("1.9996", millis)), (Ok("\"23:59:59\"".into()), Ok("1.999".into())));
+        assert_eq!((sent("\"59:59.9996\"", Limit::Fraction(0)), sent("1.9996", millis)), (Ok("\"59:59.0\"".into()), Ok("1.999".into())));
         for text in ["1.99999 days", "20261231T235959.9996"] {
             assert_eq!(sent(&format!("\"{text}\""), millis), Err(format!("keeps 3 digits of a second, to which {text} can't be cut: write its seconds as 00:00:01.5")));
         }
         let line = Limit::Fields(&[("at", Limit::Fraction(0)), ("price", Limit::Digits { precision: 4, scale: 1 })]);
-        assert_eq!(sent(r#"{"at":"00:00:01.5","n":1.55,"price":2.5}"#, line).unwrap(), r#"{"at":"00:00:01","n":1.55,"price":"2.5"}"#);
+        assert_eq!(sent(r#"{"at":"00:00:01.5","n":1.55,"price":2.5}"#, line).unwrap(), r#"{"at":"00:00:01.0","n":1.55,"price":"2.5"}"#);
         assert!(sent(r#""(1.55,\"2026-12-31 23:59:59.9\")""#, line).unwrap_err().starts_with("is a composite written as text"));
         assert_eq!(sent(r#"{"price":2.55}"#, line).unwrap_err(), "holds a price that keeps 1 digit after the point, so 2.55 would be rounded");
     }

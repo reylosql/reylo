@@ -1636,6 +1636,7 @@ impl Types {
 
     /// [`Types::limit`], a time's where it keeps fewer digits than `written`.
     fn limit_under(&self, t: &Type, written: u32) -> Option<TokenStream2> {
+        let t = &*self.based(t);
         let tick = match &t.kind {
             Kind::Array(a) => return self.limit_under(&a.element.ty, written),
             Kind::Range(r) | Kind::Multirange(r) => return self.limit_under(&r.subtype, written),
@@ -1679,6 +1680,9 @@ impl Types {
                 let fields: Vec<_> = s.fields.iter().filter_map(|f| self.own_limit(&f.ty).map(|limit| (&f.name, limit))).map(|(name, limit)| quote!((#name, #limit))).collect();
                 (!fields.is_empty()).then(|| quote!(::reylo::__private::Limit::Fields(&[#(#fields),*])))
             }
+            // The hexadecimal digits a row's bytes are, which MySQL and SQLite read as NULL where they are none.
+            Kind::Bytes(BytesType { size: None, .. }) if self.dialect != Dialect::Postgres => Some(quote!(::reylo::__private::Limit::Bytes { most: ::core::primitive::u64::MAX, exact: false })),
+            Kind::Opaque if self.dialect == Dialect::Postgres && self.based(t).label.as_deref() == Some("money") => Some(quote!(::reylo::__private::Limit::Money)),
             _ => self.limit_under(t, 9),
         }
     }
