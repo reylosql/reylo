@@ -354,7 +354,7 @@ test "a row's member is refused or cut where its type would round it" {
             assert refusal(.{ part: .Some(blog.queries.Priced { amount: .Some(decimal.Decimal.parse_exact("1.235")?), at: .None, fee: .None }), ..fits.clone() }) == "part.amount $past"
             assert refusal(.{ part: .Some(blog.queries.Priced { amount: .None, at: .None, fee: .Some(decimal.Decimal.parse_exact("1.235")?) }), ..fits.clone() }) == "part.fee $past"
             assert refusal(.{ amount: decimal.Decimal.parse_exact("1000")?, ..fits.clone() }) == "amount can't hold 1000: its type has a precision of 5 and a scale of 2"
-            assert refusal(.{ span: "1.9996 seconds", ..fits.clone() }) == "span can't hold 1.9996 seconds: its type has 3 digits of a second"
+            assert refusal(.{ span: "1.9996 seconds", ..fits.clone() }) == "span can't hold 1.9996 seconds whole: its type has 3 digits of a second"
         }
     }
 }
