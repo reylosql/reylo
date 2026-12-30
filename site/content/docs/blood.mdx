@@ -455,7 +455,8 @@ let visits = app.queries.visits_to(mut c, page: "/docs")?
 - **Maps.** A `Map` is a `Vec` of pairs, since ClickHouse keeps a key given twice.
 - **Tuples.** A named `Tuple` is a struct.
 - **Wide integers.** Those past 64 bits are a `std.bigint.BigInt`.
-- **Nulls.** The driver can't send one, so a parameter that's `.None` is refused by name.
+- **Writes.** They return nothing, since ClickHouse doesn't say how many rows it changed.
+- **Nulls.** The driver can't send one, so Reylo sets it on the connection first. That takes one more round trip.
 
 ### Every type
 
