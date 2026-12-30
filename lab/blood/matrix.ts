@@ -131,9 +131,12 @@ const ZONES: Record<Setting, string> = { default: "Asia/Kolkata", own: "Pacific/
 const POOLS: Record<Setting, (url: string) => string> = {
   default: (url) => `sql.pg.Pool.open_url(${literal(`${url}?options=-c%20TimeZone%3DAmerica/New_York`)})?`,
   own: (url) => `sql.pg.Pool.open_url(${literal(`${url}?options=-c%20TimeZone%3DAmerica/St_Johns`)})?`,
-  text: (url) => `sql.pg.Pool.open(sql.pg.PoolConfig { pg: pg.Config.from_url(${literal(process.env["BLOG_POOLER"] === undefined ? url : url.replace(server, process.env["BLOG_POOLER"]))})?, stmt_cache: .Off })?`,
+  text: (url) => `sql.pg.Pool.open(sql.pg.PoolConfig { pg: pg.Config.from_url(${literal(pooler === undefined ? url : url.replace(server, pooler))})?, stmt_cache: .Off })?`,
 };
 
+const pooler = process.env["BLOG_POOLER"];
+/** Statements prepared on one connection fail on another, which shows only where a client is moved between them. */
+const ONE_CONNECTION = "BLOG_POOLER answers no client, or keeps one on the same connection: set server_round_robin, min_pool_size and server_check_delay";
 const quoted = (text: string) => `'${text.replaceAll("'", "''")}'`;
 const literal = (text: string) => JSON.stringify(text).replaceAll("$", () => "$$");
 const work = mkdtempSync(join(tmpdir(), "reylo-blood-matrix-"));
@@ -341,12 +344,14 @@ async function blooded(database: "postgres" | "sqlite", kinds: Kind[], setting: 
   cpSync(join(from, "package.lock"), join(dir, "package.lock"));
   const schema = pg ? "" : `priv const SCHEMA: str = r#"${schemas().lite}"#\n\n`;
   const provide = pg ? "provide { sql.pg.Pooled(pool) }" : "provide { sql.sqlite.Memory }";
+  const pooled = pg && setting === "text" && pooler !== undefined;
   const open = pg ? `let pool = ${POOLS[setting](url)}\n        defer pool.close()\n        ` : "";
-  writeFileSync(join(dir, "matrix_tests.blood"), `namespace ${setting}.matrix\n\n${schema}test "matrix" {\n    provide { std.sys.Host } {\n        ${open}${provide} {\n${pg ? "" : "            sql.exec_script(SCHEMA)?\n"}${kinds.map((kind) => `            each_${kind.name}()?\n`).join("")}        }\n    }\n}\n\n${pg ? PRESENT : ""}${kinds.map((kind) => test(database, setting, kind, dir)).join("\n")}`);
+  writeFileSync(join(dir, "matrix_tests.blood"), `namespace ${setting}.matrix\n\n${schema}test "matrix" {\n    provide { std.sys.Host } {\n        ${open}${provide} {\n${pg ? "" : "            sql.exec_script(SCHEMA)?\n"}${kinds.map((kind) => `            each_${kind.name}()?\n${pooled ? `            std.sys.Stdio.eprintln("pid\\t\${sql"select pg_backend_pid()".scalar<i32>()?}")\n` : ""}`).join("")}        }\n    }\n}\n\n${pg ? PRESENT : ""}${kinds.map((kind) => test(database, setting, kind, dir)).join("\n")}`);
   await run(blood, ["pkg", "lock"], { cwd: dir });
   const { stdout, stderr } = await run(blood, ["test", "--show-output", "--timeout", "300"], { cwd: dir, maxBuffer: 1 << 28, env: { ...process.env, TZ: ZONES[setting] } }).catch((error: { stdout: string; stderr: string }) => {
     throw new Error(`${database} ${setting}: the generated code's test failed\n${`${error.stdout}${error.stderr}`.split("\n").filter((line) => !line.startsWith("cell\t")).slice(0, 40).join("\n")}`);
   });
+  if (pooled && new Set(`${stdout}${stderr}`.match(/pid\t\d+/g)).size < 2) throw new Error(ONE_CONNECTION);
   // What each value's places said, by the kind's name and the value's number.
   const said = new Map<string, Map<Place, [string, string | undefined]>>();
   for (const line of `${stdout}\n${stderr}`.split("\n")) {
@@ -386,15 +391,13 @@ if (unlisted.length > 0) throw new Error(`Postgres has types this doesn't try: $
 const file = join(work, "matrix.db");
 new DatabaseSync(file).exec(lite);
 
-// A pooler that keeps a client on one connection would show nothing of statements prepared on another, and
-// one opens its connections a moment after its first client comes, and remembers a database just dropped.
-const pooler = process.env["BLOG_POOLER"];
+// A pooler opens its connections a moment after its first client comes, and until then gives a client the same one.
 if (pooler !== undefined) {
-  const pids = new Set<string>();
-  for (let tries = 0; pids.size < 2; tries++) {
-    if (tries === 80) throw new Error("BLOG_POOLER answers no client, or each on the same connection: set server_round_robin and min_pool_size");
-    const { stdout } = await run("psql", ["-qAt", `${pooler}/reylo_blood_matrix`, "-c", "select pg_backend_pid()"]).catch(() => ({ stdout: "" }));
-    if (stdout !== "") pids.add(stdout);
+  const statement = ["-c", "select pg_backend_pid()"];
+  for (let tries = 0; ; tries++) {
+    const { stdout } = await run("psql", ["-qAt", `${pooler}/reylo_blood_matrix`, ...Array(6).fill(statement).flat()]).catch(() => ({ stdout: "" }));
+    if (new Set(stdout.trim().split("\n")).size > 1) break;
+    if (tries === 80) throw new Error(ONE_CONNECTION);
     await setTimeout(250);
   }
 }
