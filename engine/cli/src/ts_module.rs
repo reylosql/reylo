@@ -300,10 +300,11 @@ impl<'v> Member<'v> {
         matches!(self.format(), Some("int64" | "uint64")) && self.kinds().iter().any(|k| k == "integer" || k == "number")
     }
 
-    /// Whether a number it describes may be no integer (src/render.ts, `mayBeFraction`).
+    /// Whether a number it describes may be no integer: a float is none, whichever whole one is
+    /// listed (src/render.ts, `mayBeFraction`).
     fn may_be_fraction(self) -> bool {
-        let fraction = |values: Vec<&Value>| values.into_iter().any(|v| v.as_f64().is_some_and(|f| f.fract() != 0.0));
-        self.is_any() || self.scalars().map_or_else(|| self.kinds().iter().any(|k| k == "number") && !self.is_wide_integer(), fraction)
+        let float = self.kinds().iter().any(|k| k == "number") && !self.is_wide_integer();
+        self.is_any() || float || self.scalars().unwrap_or_default().into_iter().any(|v| v.as_f64().is_some_and(|f| f.fract() != 0.0))
     }
 
     /// Whether a value it describes may be of a JSON type (src/render.ts, `mayBe`).

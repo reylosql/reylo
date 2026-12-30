@@ -17,7 +17,7 @@ export const kindReader = (kind: Kind, delim?: string, exact?: boolean, nested =
 };
 
 /** The readers of a statement with a row value among its columns, whose fields are in the order the live database declares them. `wrap` holds what a column puts around its own reader (a codec), and `exact` whether that reads the texts of its documents' numbers. */
-export const liveRows = (columns: readonly (readonly [name: string, kind: Kind, delim?: string])[], nested?: boolean, wrap: readonly (((read: Read) => Read) | undefined)[] = [], exact: readonly boolean[] = []): Live => async (q, key, fields, load) => {
+export const liveRows = (columns: readonly (readonly [name: string, kind: Kind, delim?: string])[], nested?: boolean, wrap: readonly (((read: Read) => Read) | undefined)[] = [], exact: readonly (boolean | undefined)[] = []): Live => async (q, key, fields, load) => {
   const oid = new Map(fields.map((f) => [f.name, f.oid]));
   const kinds = await liveKindsOf(columns.map(([, kind]) => kind), key, load, columns.map(([name]) => oid.get(name)));
   return {

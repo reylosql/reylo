@@ -642,8 +642,10 @@ pub(crate) fn module_statement(m: &ModuleInput<'_>, sql: &str, prefix: &str, mul
             })
             .collect();
         let around = or_none(sparse(around));
+        // Which of them read the texts of their documents' numbers.
+        let exact = or_none(sparse((0..columns.len()).map(|i| (is_row_kind(element_kind(&kinds[i])) && reads_exactly(&kinds[i], plan(i))).then(|| "true".into())).collect()));
         let nested = if m.allow_nested_arrays { "true" } else if around == NONE { NONE } else { "false" };
-        p.call("liveRows", &[literal(&Value::Array(of)), nested.into(), around])
+        p.call("liveRows", &[literal(&Value::Array(of)), nested.into(), around, exact])
     });
     let money = inputs.iter().find(|(_, input)| dialect == Dialect::Postgres && holds_money(&input["type"]));
     let mut before = money.map(|(name, _)| p.call("moneyCheck", &[js_string(name)]));

@@ -273,8 +273,8 @@ function leafText(members: readonly Member[], { dialect, codecs }: Place): JsonT
 /** Whether a member describes a 64-bit integer, by its format: on SQLite a number too, which a column declared one may store. */
 const isWideInteger = (m: Member) => (m.format === "int64" || m.format === "uint64") && kindsOf(m).some((kind) => kind === "integer" || kind === "number");
 
-/** Whether a number a member describes may be no integer. */
-const mayBeFraction = (m: Member) => isAny(m) || (literalsOf(m)?.some((v) => typeof v === "number" && !Number.isInteger(v)) ?? (kindsOf(m).includes("number") && !isWideInteger(m)));
+/** Whether a number a member describes may be no integer: a float is none, whichever whole one is listed. */
+const mayBeFraction = (m: Member) => isAny(m) || (kindsOf(m).includes("number") && !isWideInteger(m)) || (literalsOf(m) ?? []).some((v) => typeof v === "number" && !Number.isInteger(v));
 
 /**
  * What the numbers at one place read as, and the text Postgres writes for a decimal's NaN and

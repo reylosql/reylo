@@ -2727,7 +2727,7 @@ mod tests {
         assert_eq!(json_decimal(Dialect::Postgres, &json!({ "decimal": "big.js" })).as_deref(), Some("decimal:big.js"));
         assert_eq!(json_decimal(Dialect::Mysql, &json!({})).as_deref(), Some("decimal"));
         assert_eq!(json_decimal(Dialect::Sqlite, &json!({})), None);
-        assert_eq!(literal_type(&json!({ "b": 1, "1": 2 }), None), r#"{ "1": 2; b: 1 }"#);
+        assert_eq!(literal_type(&json!({ "b": 1, "1": 2 }), false, None), r#"{ "1": 2; b: 1 }"#);
     }
 
     #[test]

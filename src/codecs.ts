@@ -461,8 +461,10 @@ export function decodeCodec(codec: Codec, v: unknown, column: string, libraries?
       if (typeof v !== "string") throw refuse(describe(v));
       const temporal = temporalClass(codec, column, "Column");
       // A MySQL TIME's text is one an interval's may be, and a Postgres column's interval is ISO 8601's already.
-      const text = codec === "duration" ? duration(v) : codec === "time" ? v : isoDate(v);
-      if (SHAPE[codec]?.test(text) === false) throw refuse(JSON.stringify(v));
+      let text = codec === "duration" ? duration(v) : v;
+      const shape = SHAPE[codec];
+      // Nearly every date is of the shape already, and only one of another year is written again.
+      if (shape?.test(text) === false && !shape.test((text = isoDate(v)))) throw refuse(JSON.stringify(v));
       try {
         // The offset the value was written with is its time zone.
         if (codec === "zoned_datetime") return temporal.from(`${text}[${text.endsWith("Z") ? "+00:00" : text.slice(-6)}]`);

@@ -715,12 +715,12 @@ Values inside JSON documents follow the JSON each database writes. Because `::ro
 | Value inside JSON | Go type |
 | --- | --- |
 | Postgres `timestamptz` | `JSONTime` (in `reylo.go`, embeds `time.Time` and writes the instant back in UTC) |
-| SQL Server `datetimeoffset` | `time.Time` |
+| SQL Server `datetimeoffset`, or a JSON Schema `date-time` | `time.Time` |
 | Date, time, timestamp without a time zone, interval, or network address | `string` |
 | `uuid` | `uuid.UUID` |
 | `numeric` or `decimal` | `pgtype.Numeric` on `go-pgx`; `json.Number` on `go-sql` |
 | Key that may be missing or `null` | `JSONOptional[T]` (in `reylo.go`) |
-| JSON Schema `integer` | `JSONInt` (in `reylo.go`, an `int64` that also reads `1.0`) |
+| JSON Schema `integer` | `JSONInt` (in `reylo.go`, an `int64` that also reads `1.0`), or `int64` and `uint64` with that `format` |
 | JSON Schema `number` | `JSONFloat` (in `reylo.go`, a `float64`) |
 | Number that may be an integer or a float, such as a SQLite `BIGINT` column | `json.Number` |
 | Float that may be `NaN` or infinite | `JSONFloat` (in `reylo.go`, handles Postgres `"NaN"` and `"Infinity"`) |
