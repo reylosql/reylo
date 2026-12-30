@@ -1,2 +1,2 @@
-aggregate.sql: one () -> { starts: jsonb postgres-timetz[]? }
-object.sql: many () -> { o: json { id: int32, starts: postgres-timetz } }
+aggregate.sql: one () -> { starts: jsonb timetz(offset)[]? }
+object.sql: many () -> { o: json { id: int4, starts: timetz(offset) } }

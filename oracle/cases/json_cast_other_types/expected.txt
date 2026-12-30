@@ -1,1 +1,1 @@
-cast_other_jsonb.sql: many () -> { doc: jsonb { k: string? } }
+cast_other_jsonb.sql: many () -> { doc: jsonb { k: text(¬NUL)? } }
