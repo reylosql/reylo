@@ -39,6 +39,11 @@ pub(crate) fn library_problem(library: &str, dir: &Path) -> Option<String> {
     None
 }
 
+/// Whether a project may declare a global `Temporal` itself, by the types installed for a file in `dir` (src/project.ts, `ownTemporal`).
+pub(crate) fn own_temporal(dir: &Path) -> bool {
+    installed_pkg("temporal-spec", dir).is_some() || installed_pkg("temporal-polyfill", dir).is_some_and(|p| p["version"].as_str().is_some_and(|v| v.starts_with("0.")))
+}
+
 /// Why a file in `dir` cannot use GeoJSON types (src/project.ts, `geojsonTypesProblem`).
 pub(crate) fn geojson_types_problem(dir: &Path) -> Option<String> {
     if installed_pkg("@types/geojson", dir).is_some() {
