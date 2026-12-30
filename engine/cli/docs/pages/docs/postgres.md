@@ -520,7 +520,7 @@ Inside JSON, a `numeric` keeps its exact digits as a string, or uses your [`deci
 | A 64-bit integer beside a float | an error naming its column for magnitudes from 2^53 through 2^63, either sign, since it may be that integer rounded; cast to text to read it exactly |
 | A number that shares a key with a `numeric`, as `'value', 5` in one branch of a `case` and `'value', price` in another | its digits too: `5` is `"5"` |
 | A `numeric` that shares a key with untyped JSON, or under a `decimal` codec with another object's plain text | a number, or an error naming its column where that wouldn't keep its digits; cast it to text to read it exactly |
-| A number with more digits than JavaScript keeps, in untyped JSON such as `to_jsonb(price)`, or where a JSON Schema says `"number"` | rounded by `JSON.parse`; cast it to text to read every digit |
+| A number with more digits than JavaScript keeps, in untyped JSON, alone as in `to_jsonb(price)`, or where a JSON Schema says `"number"` | rounded by `JSON.parse`; cast it to text to read every digit |
 | `timestamptz` | the session's time zone, not UTC |
 | `bytea` | its text in `bytea_output`, hex by default (octal escapes under `escape`) |
 | `oid` | text |
@@ -770,7 +770,7 @@ Most other uses are typed `Json`, such as a key given as a parameter, another ex
 Postgres:
 
 ```sql
-select payload || '{"seen": true}' as merged, to_jsonb(kind) as k
+select payload || '{"seen": true}' as merged
 from events
 ```
 
@@ -778,7 +778,7 @@ from events
 // Params
 void
 // Returns
-{ merged: Json; k: Json }[]
+{ merged: Json }[]
 ```
 
 **Changing a JSON Schema check**
@@ -971,7 +971,7 @@ A domain over `jsonb` with a JSON Schema `CHECK` is typed by its schema. A `CHEC
 
 ### Row values and geometric types
 
-A row value of a table or a composite type comes back as an object of its fields. So does a geometric type. A `point` is `{ x, y }`, and a `circle` is `{ center, radius }`. A parameter of either takes the same object.
+A row value of a table or a composite type comes back as an object of its fields. So does a geometric type. A `point` is `{ x, y }`, and a `circle` is `{ center, radius }`.
 
 `main.ts`:
 
@@ -1005,6 +1005,17 @@ join users u on u.id = o.user_id
 ```
 
 Fields are matched by name, so two databases can declare a type's fields in a different order. Restart your app after a migration that reorders them.
+
+A geometric parameter takes the same object. A parameter can't be a row value, since Postgres reads its fields by position. Pass it in a [`::row(…)`](https://reylo.dev/docs/typescript/inference#structured-parameters), which goes by name:
+
+`move_customer.sql`:
+
+```sql
+-- create type address as (street text, city text)
+update customers set home = input.home
+from :input::row(home address not null) as input
+where id = :id
+```
 
 Two fields of one row can't share a name, since JavaScript keeps only one of them. Rename one.
 
@@ -1164,7 +1175,8 @@ A parameter accepts the same values `.run()` returns for its type. You can pass 
 | `text`, `varchar` a `CHECK` limits to a list | the union of the list, written into the column or compared with it by `=`, `<>`, or `in`, with no cast |
 | pgvector's `vector`, `halfvec` | `number[]` |
 | `hstore` | an object whose values are strings or `null` |
-| A row value, a geometric type, a range | the object `.run()` returns for it |
+| A geometric type, a range | the object `.run()` returns for it |
+| A row value, as a `::row(…)` member | an object of its fields |
 
 How dates and times go in:
 
@@ -1681,6 +1693,7 @@ What Reylo can't type on Postgres, and what to do instead:
 | A `begin atomic` function named like the table it reads, with an argument named like one of that table's columns, such as `orgs(id int)`. It's typed from its declared `returns` too | Give the table an alias in the function's body |
 | Postgres doesn't track an array's dimensions, so Reylo types one. With more, `.run()` throws, in a column, a row value's field, or JSON your query builds | Read it as JSON with `to_jsonb(column)`, or `to_jsonb((column).field)` for a field. Or set [`allow_nested_arrays: true`](https://reylo.dev/docs/configuration#allow_nested_arrays) |
 | Whether an array's elements are `null` | Give an array column `check (array_position(tags, null) is null)`, and remove `null` elements from any other array before passing it back in |
+| A parameter can't be a row value of a table or a composite type, such as `:home::address`. Postgres reads its fields by position | Pass it in a `::row(…)`, such as `:input::row(home address)`, and write `input.home` |
 | A row without field names, such as `row(…)`, comes back as text | Cast it to a composite type, or select it from a subquery that names its columns |
 | A materialized view holds the rows of its last `refresh`. Every column is nullable, and only its own unique indexes are keys | Create a unique index on it. Wrap a column that is never null in `coalesce` |
 | An `insert`, `update`, or `merge` through a view, or to a table with an `instead` rule. The row it writes need not pass the view's `where`, so its `returning` columns are nullable | Write to the table itself |
