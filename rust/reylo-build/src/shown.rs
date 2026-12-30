@@ -24,7 +24,7 @@ pub struct Shown {
 /// or the message the attribute fails with: for a database the crate types none of, why.
 pub fn shown(dialect: reylo_engine_core::dialect::Dialect, analysis: &Value) -> Result<Shown, String> {
     let dialect = Dialect::of_engine(dialect)?;
-    let features = crate::Features { options: OPTIONS, jiff: true };
+    let features = crate::Features { jiff: true, ..OPTIONS.into() };
     let tokens = features.module(dialect, analysis, Span::call_site(), &crate::Overrides::default(), false).map_err(|e| e.to_string())?.tokens;
     let file = syn::parse2(tokens).map_err(|e| format!("the generated items do not parse: {e}"))?;
     let (params, returns) = split(file)?;

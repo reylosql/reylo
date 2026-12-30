@@ -100,6 +100,21 @@ DATABASE_URL="$server/rust_jiff" cargo run -q -p demo-jiff --features live --bin
 # The cached analysis still gives jiff's types where another dependency enables chrono.
 env -u DATABASE_URL REYLO_OFFLINE=1 cargo build -q -p demo-jiff --features live,reylo/chrono --bin demo-jiff
 DATABASE_URL="$mysql/rust_jiff" cargo run -q -p demo-jiff --features live-mysql --bin demo-jiff-mysql
+# The project file picks among the date libraries that are on, and an edit to it expands the macros again.
+jiff_picks=$(mktemp -d)
+jiff_picked() {
+  REYLO_CONFIG="$jiff_picks/.reylo.yaml" DATABASE_URL="$server/rust_jiff" cargo build -q -p demo-jiff --features live,reylo/chrono --bin demo-jiff "$@"
+}
+printf 'rust:\n  codecs:\n    dates: jiff\n' > "$jiff_picks/.reylo.yaml"
+jiff_picked
+jiff_picked --message-format=json | jq -es '[.[] | select(.reason == "compiler-artifact" and .target.name == "demo-jiff") | .fresh] == [true]'
+printf 'rust:\n  codecs:\n    dates: chrono\n' > "$jiff_picks/.reylo.yaml"
+if jiff_picked 2> "$jiff_picks/error"; then
+  echo 'an edit to rust.codecs left the macros on jiff' >&2
+  exit 1
+fi
+grep -q 'DateTime<Utc>' "$jiff_picks/error" || { cat "$jiff_picks/error"; exit 1; }
+rm -rf "$jiff_picks"
 echo '::endgroup::'
 echo '::group::demo-sqlite, on SQLite'
 DATABASE_URL=sqlite:demo.db cargo run -q -p demo-sqlite --features live --bin demo-sqlite

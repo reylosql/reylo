@@ -32,7 +32,7 @@ Where vendors' tables for a name differ, it stands for the widest of them, so a 
 
 ## JSON
 
-A `json` value is JSON, parsed directly without a separate type-driven decoder. Its `schema` describes the value as an embedded JSON Schema (with `$schema` naming its draft); with no `schema`, any JSON is allowed. Every other kind uses the format's own types instead. For a document a statement builds, `schema` describes the exact JSON the database produces: a Postgres `timestamptz` is a string in the session's offset, a MySQL `DATETIME` is a string with a space, and binary data is its text in the session's `bytea_output` on Postgres (`\x` hex by default) and `base64:type15:…` on MySQL. For a column a JSON Schema `CHECK` holds, `schema` describes the values that schema admits. Serializing a value of any other kind as JSON uses a value's JSON (rule 9), which requires the value's type to decode.
+A `json` value is JSON, parsed directly without a separate type-driven decoder. Its `schema` describes the value as an embedded JSON Schema (with `$schema` naming its draft); with no `schema`, any JSON is allowed. Every other kind uses the format's own types instead. For a document a statement builds, `schema` describes the exact JSON the database produces: a Postgres `timestamptz` is a string in the session's offset, a MySQL `DATETIME` is a string with a space, and binary data is its text in the session's `bytea_output` on Postgres (`\x` hex by default) and `base64:type15:…` on MySQL. For a column a JSON Schema `CHECK` holds, `schema` describes the values that schema admits.
 
 ## Rules
 
@@ -52,7 +52,7 @@ A `json` value is JSON, parsed directly without a separate type-driven decoder. 
 
 2. **A type is what the database guarantees**, never only what was declared: a SQLite column that is not STRICT is the union of what its affinity stores. A bound or a list of values appears only when it is true of every finite value, the `infinity` and `nan` flags speaking for the rest: from a type modifier, a validated CHECK on a column read straight from its table, a domain's check, or constants the statement writes, which make the column a `literal` for one constant or an `enum` for several. A constraint that is not validated is not reported, and neither is a domain's NOT NULL, which an outer join defeats. A value a database stores only under a lax setting its default refuses is not typed, and a client that meets one refuses it: MySQL's zero and partial dates (`0000-00-00`, `2026-00-15`) and the empty error value of its enums. So is a Postgres array deeper than the one dimension its type is written with: Postgres keeps any number of dimensions in an array column, and the format writes the array flat, as almost every column holds it.
 
-3. **A value is what the type denotes, never its encoding.** A decimal is a number, so `1.5` and `1.50` are one value; a `timestamptz` is one instant however a session prints it; a duration is its months, days and time, so `1 mon` and `30 days` are two values though Postgres finds them equal; an array is its elements, wherever its index starts. Two values are equal, for `distinct` and a table's `unique`, as the database's own equality finds them, and its `order` is the database's own sort, under the column's collation: two strings a collation finds equal may be different text, and the format names no collation. The format says nothing about how a driver or wire protocol encodes a value, leaving decoding to the driver; rule 9 defines the format's own JSON encoding for a value.
+3. **A value is what the type denotes, never its encoding.** A decimal is a number, so `1.5` and `1.50` are one value; a `timestamptz` is one instant however a session prints it; a duration is its months, days and time, so `1 mon` and `30 days` are two values though Postgres finds them equal; an array is its elements, wherever its index starts. Two values are equal, for `distinct` and a table's `unique`, as the database's own equality finds them, and its `order` is the database's own sort, under the column's collation: two strings a collation finds equal may be different text, and the format names no collation. The format says nothing about how a value is encoded, in JSON or by a driver or wire protocol, and leaves decoding to whoever reads it.
 
 4. **One spelling per meaning.** A modifier goes in the type's fields, the database's name for it in `label`, and nullability on the slot. Defaults are omitted, and so is any bound other fields imply. A whole number of no stated width or precision is an `integer` without `bits`, never a `decimal` of scale 0. A fixed list of two or more values of one kind is one `enum` over its type, and a single value is a `literal`; a list whose values are of several types is a union of one enum or literal per type. A value that is always null is the `null` kind in a nullable slot, and an empty type that holds no value is the `never` kind in a non-nullable slot. Unions and intersections are flat, of two or more members, none of them `null` or `never`; an intersection one struct can express is written as that struct. A `ref` member counts as written, so a union may reference a union and an intersection may reference structs. A union lists its members in the source's order, which is the order a reader tries them in, so a value two members match belongs to the first. A database's union still lists members in the order `Type` lists the kinds, and members of one kind in the order the database declares them (an object type before its subtypes; an `inet`'s IPv4 struct before its IPv6 one).
 
@@ -78,21 +78,6 @@ A `json` value is JSON, parsed directly without a separate type-driven decoder. 
      - a duration's `max` writes each part above zero, with no leading zero, and its minutes and seconds below 60, and a duration with a `max` has a `tick` exactly when that `max` has a time part.
 
 8. **Versions are semantic once numbered.** Reylo Type Defs is an internal draft, independent of Reylo's package release version. While it stays a draft, fields may change in place between releases, and descriptors name `https://reylo.dev/typedefs/preview.json` in `$schema`. If numbered versions are published later at `https://reylo.dev/typedefs/<version>.json`, each descriptor names its version there. For numbered versions, a patch changes no descriptor; a minor may add a kind or a narrowing or descriptive field that older consumers stay sound ignoring (rules 1 and 6); a major may change anything.
-
-9. **A value's JSON** encodes any value outside the `json` kind, to be decoded alongside the value's type:
-     - a finite `integer`, `decimal`, or `float`: a JSON number, at any length;
-     - a `boolean`: `true` or `false`;
-     - an `array`, `tuple`, or `table`'s rows: a JSON array of each part's JSON;
-     - a `struct`, or a `map` whose keys are strings: a JSON object of each field's or entry's JSON (any other `map` is an array of `[key, value]` pairs);
-     - `null`: `null` (`never` holds no value to encode);
-     - a `union`: the chosen member's JSON;
-     - an `enum` or a `literal`: the JSON of its `type`;
-     - a `ref`: the JSON of the type it names;
-     - a `tagged_union`: an object with `tag` and `value` fields carrying the tag and the value's JSON;
-     - a `geometry`: GeoJSON;
-     - every other value (including `NaN` and the infinities): a string of its canonical text (rule 5) where it has one, or otherwise the database's text for it (such as `"[1,5)"` for a range).
-
-   A reader interprets this JSON using the value's type and accepts any valid spelling of the same value (an instant at any offset, or a number with an exponent). A `json` value is never decoded through this rule, since it is already JSON.
 
 ## Facts about each database
 

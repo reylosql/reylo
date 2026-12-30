@@ -8,6 +8,10 @@
 use crate::sqlx::error::BoxDynError;
 use ::jiff::civil::{Date, DateTime, Time};
 use ::jiff::Timestamp;
+#[cfg(feature = "mysql")]
+use ::jiff::SignedDuration;
+#[cfg(feature = "postgres")]
+use ::jiff::Span;
 
 /// A jiff value, as a query decodes and binds it.
 #[doc(hidden)]
@@ -88,6 +92,68 @@ impl ViaTime for Timestamp {
     }
 }
 
+/// A Postgres `interval`, its months, days and microseconds each kept, as jiff-sqlx reads one. Each has
+/// a sign of its own there, and a span has one for all, so one that mixes them is refused.
+#[cfg(feature = "postgres")]
+impl ViaTime for Span {
+    type Time = crate::sqlx::postgres::types::PgInterval;
+
+    fn to_time(&self) -> Result<Self::Time, BoxDynError> {
+        let nanos = self.get_nanoseconds();
+        if nanos % 1000 != 0 {
+            return Err("the span holds nanoseconds, and a Postgres interval holds microseconds: round it first".into());
+        }
+        let too_long = || BoxDynError::from("the span is longer than a Postgres interval");
+        let months = i32::from(self.get_years()) * 12 + self.get_months();
+        let days = self.get_weeks().checked_mul(7).and_then(|d| d.checked_add(self.get_days())).ok_or_else(too_long)?;
+        let microseconds = [
+            (i64::from(self.get_hours()), 3_600_000_000),
+            (self.get_minutes(), 60_000_000),
+            (self.get_seconds(), 1_000_000),
+            (self.get_milliseconds(), 1000),
+            (self.get_microseconds(), 1),
+            (nanos / 1000, 1),
+        ].into_iter().try_fold(0i64, |sum, (n, unit)| sum.checked_add(n.checked_mul(unit)?)).ok_or_else(too_long)?;
+        Ok(crate::sqlx::postgres::types::PgInterval { months, days, microseconds })
+    }
+
+    fn from_time(interval: Self::Time) -> Result<Span, BoxDynError> {
+        let crate::sqlx::postgres::types::PgInterval { months, days, microseconds } = interval;
+        let signs = [i64::from(months), i64::from(days), microseconds].map(i64::signum);
+        if signs.contains(&1) && signs.contains(&-1) {
+            return Err("the interval's parts differ in sign, which no jiff Span holds: read the column as text (`x::text`) to keep it".into());
+        }
+        // The months of an infinite interval are past any span's.
+        let (hours, minutes, seconds, microseconds) = (microseconds / 3_600_000_000, microseconds / 60_000_000 % 60, microseconds / 1_000_000 % 60, microseconds % 1_000_000);
+        let span = Span::new().try_months(months).and_then(|s| s.try_days(days)).and_then(|s| s.try_hours(hours)).and_then(|s| s.try_minutes(minutes)).and_then(|s| s.try_seconds(seconds)).and_then(|s| s.try_microseconds(microseconds));
+        span.map_err(|_| out_of_range())
+    }
+}
+
+/// A MySQL `TIME`, a duration of up to 838 hours.
+#[cfg(feature = "mysql")]
+impl ViaTime for SignedDuration {
+    type Time = crate::sqlx::mysql::types::MySqlTime;
+
+    fn to_time(&self) -> Result<Self::Time, BoxDynError> {
+        use crate::sqlx::mysql::types::{MySqlTime, MySqlTimeSign};
+        if self.subsec_nanos() % 1000 != 0 {
+            return Err("the duration holds nanoseconds, and a MySQL TIME holds microseconds: round it first".into());
+        }
+        let sign = if self.is_negative() { MySqlTimeSign::Negative } else { MySqlTimeSign::Positive };
+        let seconds = self.as_secs().unsigned_abs();
+        let hours = u32::try_from(seconds / 3600).map_err(|_| "the duration is longer than a MySQL TIME")?;
+        Ok(MySqlTime::new(sign, hours, (seconds / 60 % 60) as u8, (seconds % 60) as u8, self.subsec_micros().unsigned_abs())?)
+    }
+
+    fn from_time(time: Self::Time) -> Result<SignedDuration, BoxDynError> {
+        let seconds = i64::from(time.hours()) * 3600 + i64::from(time.minutes()) * 60 + i64::from(time.seconds());
+        let duration = SignedDuration::new(seconds, time.microseconds() as i32 * 1000);
+        // Not `time.is_negative()`, which sqlx answers the wrong way round before 0.9.1.
+        Ok(if time.sign().is_negative() { -duration } else { duration })
+    }
+}
+
 #[cfg(feature = "postgres")]
 mod postgres {
     use super::{as_jiffs, out_of_range, Jiff, ViaTime};
@@ -157,6 +223,13 @@ mod postgres {
     {
         fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
             <T::Time as Encode<'q, Postgres>>::encode_by_ref(&self.0.to_time()?, buf)
+        }
+    }
+
+    /// Every interval `PgInterval` holds.
+    impl<'r> Decode<'r, Postgres> for Exact<crate::sqlx::postgres::types::PgInterval> {
+        fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
+            <crate::sqlx::postgres::types::PgInterval as Decode<'r, Postgres>>::decode(value).map(Exact)
         }
     }
 
@@ -270,6 +343,10 @@ mod wire {
     wire!(::jiff::civil::DateTime => PgWire, MysqlWire);
     wire!(::jiff::Timestamp => PgWire, MysqlWire);
     #[cfg(feature = "postgres")]
+    wire!(::jiff::Span => PgWire);
+    #[cfg(feature = "mysql")]
+    wire!(::jiff::SignedDuration => MysqlWire);
+    #[cfg(feature = "postgres")]
     wire!(crate::sqlx::postgres::types::PgTimeTz<::jiff::civil::Time, ::jiff::tz::Offset> => PgWire);
 
     #[cfg(feature = "postgres")]
@@ -304,6 +381,29 @@ mod tests {
         assert_eq!(DateTime::from_time(datetime.to_time().unwrap()).unwrap(), datetime);
         for instant in [Timestamp::MIN, Timestamp::UNIX_EPOCH, Timestamp::new(1_766_275_200, 999_999_999).unwrap(), Timestamp::MAX] {
             assert_eq!(Timestamp::from_time(instant.to_time().unwrap()).unwrap(), instant);
+        }
+        #[cfg(feature = "postgres")]
+        {
+            use crate::sqlx::postgres::types::PgInterval;
+            for (interval, iso) in [((14, 2, 11_045_000_006), "P14M2DT3H4M5.000006S"), ((0, 0, 0), "PT0S"), ((-1, -2, -3_600_000_000), "-P1M2DT1H")] {
+                let interval = PgInterval { months: interval.0, days: interval.1, microseconds: interval.2 };
+                let span = Span::from_time(interval.clone()).unwrap();
+                assert_eq!((span.to_string().as_str(), span.to_time().unwrap()), (iso, interval));
+            }
+            assert!(Span::from_time(PgInterval { months: 1, days: -1, microseconds: 0 }).unwrap_err().to_string().contains("differ in sign"));
+            assert!(Span::from_time(PgInterval { months: i32::MAX, days: i32::MAX, microseconds: i64::MAX }).is_err());
+            assert_eq!(Span::new().years(1).weeks(1).milliseconds(1500).to_time().unwrap(), PgInterval { months: 12, days: 7, microseconds: 1_500_000 });
+            assert!(Span::new().nanoseconds(1).to_time().is_err());
+        }
+        #[cfg(feature = "mysql")]
+        {
+            for (seconds, nanos) in [(3_020_398, 999_999_000), (3_020_399, 0), (0, 0), (-3661, -5_000_000)] {
+                let duration = SignedDuration::new(seconds, nanos);
+                assert_eq!(SignedDuration::from_time(duration.to_time().unwrap()).unwrap(), duration);
+            }
+            // Past 838:59:59, the last a TIME holds, and finer than its microseconds.
+            assert!(SignedDuration::new(3_020_399, 1000).to_time().is_err());
+            assert!(SignedDuration::new(0, 1).to_time().is_err());
         }
         let bc = Date::new(-44, 3, 15).unwrap();
         assert_eq!(bc.to_time().unwrap(), ::time::Date::from_calendar_date(-44, ::time::Month::March, 15).unwrap());
