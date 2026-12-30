@@ -60,6 +60,27 @@ impl sql.ToVal for UserRole {
     fn to_val(v: Self) -> sql.Val fails { sql.Error } { sql.text(v.label()) }
 }
 
+pub struct AddNotesNotesItem {
+    pub id: i32,
+    pub doc: Option<std.json.Value>,
+}
+
+priv fn AddNotesNotesItem.json(v: AddNotesNotesItem) -> str fails { sql.Error } {
+    reylo_object([
+        ("id", Option.Some(std.json.encode("${v.id}"))),
+        ("doc", match v.doc { .Some(x) => Option.Some(reylo_document(std.json.encode(x))?), .None => .None }),
+    ])
+}
+
+pub struct AddNotesParams {
+    pub notes: [AddNotesNotesItem],
+}
+
+/// `queries/add_notes.sql`
+pub fn add_notes(p: AddNotesParams) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.frag(r#"insert into notes ("id", "doc") SELECT "notes"."id", "notes"."doc" FROM ROWS FROM (json_to_recordset($1::json) AS ("id" integer, "doc" jsonb)) WITH ORDINALITY AS "notes"("id", "doc", "reylo.n") ORDER BY "notes"."reylo.n""#).prepare()?.exec([sql.text(reylo_list([e.json()? for e in p.notes]))])?
+}
+
 pub struct AddSampleParams {
     pub id: std.Uuid,
     pub small: i16,
@@ -93,15 +114,40 @@ pub fn add_sample(p: AddSampleParams) -> i64 needs { sql.Db } fails { sql.Error 
         sql.bytes(p.raw.to_vec().view_of()),
         sql.text(p.price.to_str()),
         sql.text(std.time.format_date(p.day)),
-        sql.text("${p.clock}"),
-        sql.text("${p.civil}"),
-        sql.text(std.time.format_rfc3339(p.at)),
-        sql.text(reylo_array_text([match e { .Some(v) => Option.Some(v.label()), .None => .None } for e in p.roles])),
-        sql.text(reylo_array_text([match e { .Some(v) => Option.Some("${v}"), .None => .None } for e in p.counts])),
+        sql.text(reylo_time_text(p.clock)),
+        sql.text(reylo_datetime_text(p.civil)),
+        sql.text("${reylo_datetime_text(std.time.utc(p.at))}Z"),
+        sql.text(reylo_array_text([match e { .Some(v) => Option.Some(v.label()), .None => .None } for e in p.roles], ",")),
+        sql.text(reylo_array_text([match e { .Some(v) => Option.Some("${v}"), .None => .None } for e in p.counts], ",")),
         sql.text(p.span.to_owned()),
         match p.note { .Some(v) => sql.text(v.clone()), .None => sql.null() },
         sql.text(std.json.encode(p.settings)),
         sql.text(p.r#test.to_owned()),
+    ])?
+}
+
+pub struct AddShapeParams {
+    pub id: i32,
+    pub centre: view str,
+    pub boxes: [Option<str>],
+    pub raws: [Option<Vec<u8>>],
+    pub docs: [Option<std.json.Value>],
+    pub paid: decimal.Decimal,
+    pub closes: std.time.TimeOfDay,
+    pub seen: std.time.Timestamp,
+}
+
+/// `queries/add_shape.sql`
+pub fn add_shape(p: AddShapeParams) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.frag(r#"insert into shapes values ($1, $2, $3, $4, $5, $6, $7, $8)"#).prepare()?.exec([
+        sql.text("${p.id}"),
+        sql.text(p.centre.to_owned()),
+        sql.text(reylo_array_text([match e { .Some(v) => Option.Some(v.clone()), .None => .None } for e in p.boxes], ";")),
+        sql.text(reylo_array_text([match e { .Some(v) => Option.Some(reylo_hex(v)), .None => .None } for e in p.raws], ",")),
+        sql.text(reylo_array_text([match e { .Some(v) => Option.Some(std.json.encode(v)), .None => .None } for e in p.docs], ",")),
+        sql.text(reylo_money_text(p.paid)),
+        sql.text(reylo_time_text(p.closes)),
+        sql.text("${reylo_datetime_text(std.time.utc(p.seen))}Z"),
     ])?
 }
 
@@ -210,7 +256,7 @@ impl sql.Row for GetBlobRow {
     fn from_indexed(r: sql.Record, map: [u32]) -> Self fails { sql.Error } {
         GetBlobRow {
             raw: sql.FromVal.from_val(r.vals[reylo_at(r, map, 0)?])?,
-            tags: [sql.FromVal.from_val(e)? for e in reylo_elements(r.vals[reylo_at(r, map, 1)?])?],
+            tags: [sql.FromVal.from_val(e)? for e in reylo_elements(r.vals[reylo_at(r, map, 1)?], ',')?],
             price: reylo_opt(r.vals[reylo_at(r, map, 2)?], reylo_decimal)?,
             at: reylo_timestamp(r.vals[reylo_at(r, map, 3)?])?,
             meta: reylo_json(r.vals[reylo_at(r, map, 4)?])?,
@@ -267,8 +313,8 @@ impl sql.Row for GetSampleRow {
             clock: reylo_time(r.vals[reylo_at(r, map, 9)?])?,
             civil: reylo_datetime(r.vals[reylo_at(r, map, 10)?])?,
             at: reylo_timestamp(r.vals[reylo_at(r, map, 11)?])?,
-            roles: [sql.FromVal.from_val(e)? for e in reylo_elements(r.vals[reylo_at(r, map, 12)?])?],
-            counts: [reylo_opt(e, reylo_int)? for e in reylo_elements(r.vals[reylo_at(r, map, 13)?])?],
+            roles: [sql.FromVal.from_val(e)? for e in reylo_elements(r.vals[reylo_at(r, map, 12)?], ',')?],
+            counts: [reylo_opt(e, reylo_int)? for e in reylo_elements(r.vals[reylo_at(r, map, 13)?], ',')?],
             span: sql.FromVal.from_val(r.vals[reylo_at(r, map, 14)?])?,
             note: sql.FromVal.from_val(r.vals[reylo_at(r, map, 15)?])?,
             settings: reylo_json(r.vals[reylo_at(r, map, 16)?])?,
@@ -284,6 +330,41 @@ impl sql.Row for GetSampleRow {
 pub fn get_sample(p: GetSampleParams) -> Option<GetSampleRow> needs { sql.Db } fails { sql.Error } {
     sql.frag(r#"-- Every column type the generator maps, and the first letters of `test`.
 select *, left(test, $1) as start from samples where id = $2"#).prepare()?.query_opt<GetSampleRow>([sql.text("${p.letters}"), sql.text(p.id.text())])?
+}
+
+pub struct GetShapeParams {
+    pub id: i32,
+}
+
+@derive(Eq, Show)
+pub struct GetShapeRow {
+    pub centre: str,
+    pub boxes: Vec<Option<str>>,
+    pub raws: Vec<Option<Vec<u8>>>,
+    pub docs: Vec<Option<std.json.Value>>,
+    pub paid: decimal.Decimal,
+    pub closes: std.time.TimeOfDay,
+    pub seen: std.time.Timestamp,
+}
+
+impl sql.Row for GetShapeRow {
+    fn columns() -> Vec<str> { ["centre", "boxes", "raws", "docs", "paid", "closes", "seen"] }
+    fn from_indexed(r: sql.Record, map: [u32]) -> Self fails { sql.Error } {
+        GetShapeRow {
+            centre: sql.FromVal.from_val(r.vals[reylo_at(r, map, 0)?])?,
+            boxes: [sql.FromVal.from_val(e)? for e in reylo_elements(r.vals[reylo_at(r, map, 1)?], ';')?],
+            raws: [reylo_opt(e, reylo_bytes)? for e in reylo_elements(r.vals[reylo_at(r, map, 2)?], ',')?],
+            docs: [reylo_opt(e, reylo_json)? for e in reylo_elements(r.vals[reylo_at(r, map, 3)?], ',')?],
+            paid: reylo_money(r.vals[reylo_at(r, map, 4)?])?,
+            closes: reylo_time(r.vals[reylo_at(r, map, 5)?])?,
+            seen: reylo_timestamp(r.vals[reylo_at(r, map, 6)?])?,
+        }
+    }
+}
+
+/// `queries/get_shape.sql`
+pub fn get_shape(p: GetShapeParams) -> Option<GetShapeRow> needs { sql.Db } fails { sql.Error } {
+    sql.frag(r#"select centre, boxes, raws, docs, paid, closes, seen from shapes where id = $1"#).prepare()?.query_opt<GetShapeRow>([sql.text("${p.id}")])?
 }
 
 pub struct GetUserParams {
@@ -330,14 +411,14 @@ pub struct InsertBlobsBlobsItem {
     pub meta: std.json.Value,
 }
 
-priv fn InsertBlobsBlobsItem.json(v: InsertBlobsBlobsItem) -> str {
+priv fn InsertBlobsBlobsItem.json(v: InsertBlobsBlobsItem) -> str fails { sql.Error } {
     reylo_object([
         ("id", Option.Some(std.json.encode("${v.id}"))),
         ("raw", Option.Some(std.json.encode(reylo_hex(v.raw)))),
-        ("tags", Option.Some(std.json.encode(reylo_array_text([match e { .Some(v) => Option.Some(v.clone()), .None => .None } for e in v.tags])))),
+        ("tags", Option.Some(std.json.encode(reylo_array_text([match e { .Some(v) => Option.Some(v.clone()), .None => .None } for e in v.tags], ",")))),
         ("price", match v.price { .Some(x) => Option.Some(std.json.encode(x.to_str())), .None => .None }),
-        ("at", Option.Some(std.json.encode(std.time.format_rfc3339(v.at)))),
-        ("meta", Option.Some(std.json.encode(v.meta))),
+        ("at", Option.Some(std.json.encode("${reylo_datetime_text(std.time.utc(v.at))}Z"))),
+        ("meta", Option.Some(reylo_document(std.json.encode(v.meta))?)),
     ])
 }
 
@@ -347,7 +428,7 @@ pub struct InsertBlobsParams {
 
 /// `queries/insert_blobs.sql`
 pub fn insert_blobs(p: InsertBlobsParams) -> i64 needs { sql.Db } fails { sql.Error } {
-    sql.frag(r#"insert into blobs ("id", "raw", "tags", "price", "at", "meta") SELECT "blobs"."id", "blobs"."raw", "blobs"."tags", "blobs"."price", "blobs"."at", "blobs"."meta" FROM ROWS FROM (json_to_recordset($1::json) AS ("id" bigint, "raw" bytea, "tags" text[], "price" numeric(10,2), "at" timestamptz, "meta" jsonb)) WITH ORDINALITY AS "blobs"("id", "raw", "tags", "price", "at", "meta", "reylo.n") ORDER BY "blobs"."reylo.n""#).prepare()?.exec([sql.text(reylo_list([e.json() for e in p.blobs]))])?
+    sql.frag(r#"insert into blobs ("id", "raw", "tags", "price", "at", "meta") SELECT "blobs"."id", "blobs"."raw", "blobs"."tags", "blobs"."price", "blobs"."at", "blobs"."meta" FROM ROWS FROM (json_to_recordset($1::json) AS ("id" bigint, "raw" bytea, "tags" text[], "price" numeric(10,2), "at" timestamptz, "meta" jsonb)) WITH ORDINALITY AS "blobs"("id", "raw", "tags", "price", "at", "meta", "reylo.n") ORDER BY "blobs"."reylo.n""#).prepare()?.exec([sql.text(reylo_list([e.json()? for e in p.blobs]))])?
 }
 
 pub struct InsertUsersUsersItem {
@@ -473,7 +554,7 @@ impl sql.Row for PostsByUserRow {
             user_id: sql.FromVal.from_val(r.vals[reylo_at(r, map, 1)?])?,
             title: sql.FromVal.from_val(r.vals[reylo_at(r, map, 2)?])?,
             status: sql.FromVal.from_val(r.vals[reylo_at(r, map, 3)?])?,
-            tags: [sql.FromVal.from_val(e)? for e in reylo_elements(r.vals[reylo_at(r, map, 4)?])?],
+            tags: [sql.FromVal.from_val(e)? for e in reylo_elements(r.vals[reylo_at(r, map, 4)?], ',')?],
             author: sql.FromVal.from_val(r.vals[reylo_at(r, map, 5)?])?,
         }
     }
@@ -506,6 +587,39 @@ pub struct SetStatusParams {
 /// `queries/set_status.sql`
 pub fn set_status(p: SetStatusParams) -> i64 needs { sql.Db } fails { sql.Error } {
     sql.frag(r#"update posts set status = $1 where id = $2"#).prepare()?.exec([sql.text(p.status.label()), sql.int(p.id)])?
+}
+
+pub struct ShapeTextParams {
+    pub id: i32,
+}
+
+@derive(Eq, Show)
+pub struct ShapeTextRow {
+    pub centre: str,
+    pub boxes: str,
+    pub raws: str,
+    pub docs: str,
+    pub paid: str,
+    pub closes: str,
+}
+
+impl sql.Row for ShapeTextRow {
+    fn columns() -> Vec<str> { ["centre", "boxes", "raws", "docs", "paid", "closes"] }
+    fn from_indexed(r: sql.Record, map: [u32]) -> Self fails { sql.Error } {
+        ShapeTextRow {
+            centre: sql.FromVal.from_val(r.vals[reylo_at(r, map, 0)?])?,
+            boxes: sql.FromVal.from_val(r.vals[reylo_at(r, map, 1)?])?,
+            raws: sql.FromVal.from_val(r.vals[reylo_at(r, map, 2)?])?,
+            docs: sql.FromVal.from_val(r.vals[reylo_at(r, map, 3)?])?,
+            paid: sql.FromVal.from_val(r.vals[reylo_at(r, map, 4)?])?,
+            closes: sql.FromVal.from_val(r.vals[reylo_at(r, map, 5)?])?,
+        }
+    }
+}
+
+/// `queries/shape_text.sql`
+pub fn shape_text(p: ShapeTextParams) -> Option<ShapeTextRow> needs { sql.Db } fails { sql.Error } {
+    sql.frag(r#"select centre::text as centre, boxes::text as boxes, raws::text as raws, docs::text as docs, paid::numeric::text as paid, closes::text as closes from shapes where id = $1"#).prepare()?.query_opt<ShapeTextRow>([sql.text("${p.id}")])?
 }
 
 pub struct UserWithPostsParams {
@@ -594,7 +708,20 @@ priv fn reylo_decimal(v: sql.Val) -> decimal.Decimal fails { sql.Error } {
 
 priv fn reylo_date(v: sql.Val) -> std.time.Date fails { sql.Error } {
     let s = reylo_text(v)?
-    try { std.time.parse_date(s)? } catch { std.Malformed { .. } => fail sql.Error.Decode }
+    reylo_day(s)?
+}
+
+/// A year past 9999 is written whole, and its day checked in the year of four digits a calendar's
+/// 400-year cycle puts it at.
+priv fn reylo_day(s: str) -> std.time.Date fails { sql.Error } {
+    try {
+        if s.len() <= 10 { return std.time.parse_date(s)? }
+        let cut = s.len() - 6
+        let year = std.num.parse_i32(s[0..cut])?
+        if year < 10000 { fail sql.Error.Decode }
+        let day = std.time.parse_date("${2000 + year % 400}${s[cut..s.len()]}")?
+        std.time.Date { year, month: day.month, day: day.day }
+    } catch { _ => fail sql.Error.Decode }
 }
 
 priv fn reylo_clock(s: str) -> std.time.TimeOfDay fails { sql.Error } {
@@ -606,13 +733,26 @@ priv fn reylo_time(v: sql.Val) -> std.time.TimeOfDay fails { sql.Error } {
     reylo_clock(s)?
 }
 
+/// Postgres keeps microseconds, and would round a finer time up, as far as `24:00:00`: what is
+/// finer is cut.
+priv fn reylo_time_text(t: std.time.TimeOfDay) -> str {
+    let cut = std.time.TimeOfDay { hour: t.hour, minute: t.minute, second: t.second, nano: std.time.Nano(t.nano - t.nano % 1000) }
+    "$cut"
+}
+
 /// Postgres separates a timestamp's date and time with a space.
 priv fn reylo_datetime(v: sql.Val) -> std.time.DateTime fails { sql.Error } {
     let s = reylo_text(v)?
-    if s.len() < 19 || !(s[10..11] == " " || s[10..11] == "T") { fail sql.Error.Decode }
-    let date = try { std.time.parse_date(s[0..10])? } catch { std.Malformed { .. } => fail sql.Error.Decode }
-    std.time.DateTime { date, time: reylo_clock(s[11..s.len()])? }
+    let b: [u8] = s
+    let n = b.len()
+    if n < 19 { fail sql.Error.Decode }
+    let at: u64 = 10
+    while at < n && b[at] != ' ' && b[at] != 'T' { at += 1 }
+    if at == n { fail sql.Error.Decode }
+    std.time.DateTime { date: reylo_day(s[0..at].clone())?, time: reylo_clock(s[at + 1..n].clone())? }
 }
+
+priv fn reylo_datetime_text(t: std.time.DateTime) -> str { "${t.date}T${reylo_time_text(t.time)}" }
 
 /// Postgres writes an offset as `+00`, `+05:30` or, before standard time, `-07:52:58`. SQLite's
 /// own functions write none, for UTC.
@@ -620,7 +760,7 @@ priv fn reylo_timestamp(v: sql.Val) -> std.time.Timestamp fails { sql.Error } {
     let s = reylo_text(v)?
     let b: [u8] = s
     let n = b.len()
-    if n < 19 || !(b[10] == ' ' || b[10] == 'T') { fail sql.Error.Decode }
+    if n < 19 { fail sql.Error.Decode }
     let cut = if b[n - 1] == 'Z' { n - 1 } else { n }
     for i in 19..cut { if b[i] == '+' || b[i] == '-' { cut = i } }
     let offset: i64 = 0
@@ -634,14 +774,38 @@ priv fn reylo_timestamp(v: sql.Val) -> std.time.Timestamp fails { sql.Error } {
         }
         if b[cut] == '-' { offset = 0 - offset }
     }
+    let local = reylo_datetime(sql.text(s[0..cut].clone()))?
+    let day = local.time.hour.to_i64() * 3600 + local.time.minute.to_i64() * 60 + local.time.second.to_i64()
+    let seconds = std.time.days_from_civil(local.date) * 86400 + day - offset
+    // A second before 1970 is counted from the one after it, so that the first second an `i64` of
+    // nanoseconds holds, which it holds in part, is reached from inside.
+    let next: i64 = if seconds < 0 { 1 } else { 0 }
     try {
-        let local = std.time.parse_rfc3339("${s[0..10]}T${s[11..cut]}Z")?
-        std.time.Timestamp { ns: local.ns.checked_sub(offset * 1000000000)? }
+        let whole = (seconds + next).checked_mul(1000000000)?
+        std.time.Timestamp { ns: whole.checked_add(local.time.nano.to_i64() - next * 1000000000)? }
     } catch { _ => fail sql.Error.Decode }
 }
 
-/// The elements of a one-dimensional Postgres array, each null or its text.
-priv fn reylo_elements(v: sql.Val) -> Vec<sql.Val> fails { sql.Error } {
+/// An amount as the C locale and those like it write one, `-$1,234.50`: any other's symbol is refused.
+priv fn reylo_money(v: sql.Val) -> decimal.Decimal fails { sql.Error } {
+    let s = reylo_text(v)?
+    let negative = s.starts_with("-")
+    let rest = if negative { s[1..s.len()].clone() } else { s.clone() }
+    let n = rest.len()
+    if n < 5 || !rest.starts_with("$") || rest[n - 3..n - 2] != "." { fail sql.Error.Decode }
+    let amount = rest[1..n].clone().replace(",", "")
+    let sign = if negative { "-" } else { "" }
+    try { decimal.Decimal.parse_exact("$sign$amount")? } catch { _ => fail sql.Error.Decode }
+}
+
+priv fn reylo_money_text(d: decimal.Decimal) -> str {
+    let s = d.to_str()
+    if s.starts_with("-") { "-$$${s[1..s.len()]}" } else { "$$$s" }
+}
+
+/// The elements of a one-dimensional Postgres array, each null or its text. A comma is between
+/// them, but for a few types, such as PostGIS's.
+priv fn reylo_elements(v: sql.Val, delimiter: u8) -> Vec<sql.Val> fails { sql.Error } {
     let s = reylo_text(v)?
     let b: [u8] = s
     let n = b.len()
@@ -663,12 +827,12 @@ priv fn reylo_elements(v: sql.Val) -> Vec<sql.Val> fails { sql.Error } {
             i += 1
         } else {
             if b[i] == '{' { fail sql.Error.Decode }
-            while i < n - 1 && b[i] != ',' {
+            while i < n - 1 && b[i] != delimiter {
                 item.push(b[i])
                 i += 1
             }
         }
-        if i >= n || (b[i] != ',' && i != n - 1) { fail sql.Error.Decode }
+        if i >= n || (b[i] != delimiter && i != n - 1) { fail sql.Error.Decode }
         let text = try { std.bytes.to_str(item.view_of())? } catch { std.Malformed { .. } => fail sql.Error.Decode }
         out.push(if !quoted && text == "NULL" { .Null } else { .Text(text) })
         i += 1
@@ -684,11 +848,11 @@ priv fn reylo_int<T: sql.FromVal>(v: sql.Val) -> T fails { sql.Error } {
 }
 
 /// Postgres reads a quoted element back exactly, whatever it holds.
-priv fn reylo_array_text(items: Vec<Option<str>>) -> str {
+priv fn reylo_array_text(items: Vec<Option<str>>, delimiter: str) -> str {
     let out = "{"
     let first = true
     for item in items {
-        if !first { out.push(",") }
+        if !first { out.push(delimiter) }
         first = false
         match item {
             .None => out.push("NULL"),
@@ -734,3 +898,25 @@ priv fn reylo_list(items: Vec<str>) -> str {
 
 /// A bytea as Postgres reads one from text.
 priv fn reylo_hex(bytes: Vec<u8>) -> str { "\\x${std.enc.hex_str(bytes.view_of())}" }
+
+/// A bytea inside an array, which arrives as its hexadecimal text.
+priv fn reylo_bytes(v: sql.Val) -> Vec<u8> fails { sql.Error } {
+    let s = reylo_text(v)?
+    let b: [u8] = s
+    let n = b.len()
+    if n < 2 || n % 2 == 1 || b[0] != '\\' || b[1] != 'x' { fail sql.Error.Decode }
+    let out: Vec<u8> = Vec.with_capacity<u8>(n / 2 - 1)
+    let i: u64 = 2
+    while i < n {
+        let (.Some(high), .Some(low)) = (std.enc.hex_nibble(b[i]), std.enc.hex_nibble(b[i + 1])) else { fail sql.Error.Decode }
+        out.push(high * 16 + low)
+        i += 2
+    }
+    out
+}
+
+/// JSON's own null inside a row would be read as SQL's, so it is refused: `.None` is SQL's.
+priv fn reylo_document(json: str) -> str fails { sql.Error } {
+    if json.trim() == "null" { fail sql.Error.Usage }
+    json.clone()
+}

@@ -184,6 +184,8 @@ struct Module {
     own: Vec<String>,
     /// The types that query's project picks, `blood.codecs` in its project file.
     codecs: BloodCodecs,
+    /// Whether the type being written is a parameter's.
+    sending: bool,
 }
 
 impl Module {

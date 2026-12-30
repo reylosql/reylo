@@ -7,6 +7,7 @@ insert into customers (email, name, tier) values ('ada@example.com', 'Ada', 'pro
 insert into orders (customer_id, total, paid) values (1, 19.5, 1), (1, 4.25, 0);
 create table visits (id integer primary key, at datetime not null default current_timestamp, day date, seen timestamptz, checked date check (typeof(checked) = 'text'));
 insert into visits values (1, '2026-01-02 03:04:05', '2026-01-02', '2026-01-02T03:04:05Z', '2026-01-03'), (2, 1767323045, null, null, '2026-01-04');
+create table files (id integer primary key, raw blob not null, price numeric, weight real);
 "#
 
 test "SQLite queries read and write" {
@@ -61,5 +62,21 @@ test "a row is read by its columns' names, whatever order the table has them in"
         }
         sql.exec_script("drop table people; create table people (id integer primary key, nickname text not null, family text not null); insert into people values (1, 'C', 'B')")?
         assert (try { shop.queries.list_people()? }) is .Err(.Decode)
+    }
+}
+
+test "rows hold bytes, any number, and an infinity" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script(SCHEMA)?
+        let zero: f64 = 0.0
+        assert shop.queries.add_files(files: [
+            .{ id: 1, raw: [0u8, 255u8], price: .Some(sql.real(1.5)), weight: .Some(1.0 / zero) },
+            .{ id: 2, raw: [], price: .Some(sql.int(3)), weight: .None },
+        ])? == 2
+        let files = shop.queries.list_files()?
+        assert files[0].raw == [0u8, 255u8] && files[1].raw.len() == 0
+        assert files[0].price == sql.real(1.5) && files[1].price == sql.int(3)
+        assert files[0].weight == .Some(1.0 / zero) && files[1].weight is .None
+        assert (try { shop.queries.add_files(files: [.{ id: 3, raw: [], price: .Some(sql.bytes([1u8])), weight: .None }])? }) is .Err(.Usage)
     }
 }

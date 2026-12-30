@@ -67,5 +67,14 @@ Lock {
       deps: ["tls"]
       caps: [.Fs, .Net]
     }
+    LockedDep {
+      name: "trie"
+      url: "https://github.com/anomalyco/blood.git"
+      version: "0.1.0"
+      ref: "refs/tags/v0.0.26"
+      commit: "5e39bf1df33b6f948a10ad29dc8060682bf0233d"
+      hash: "blake3:84450720228cdb708beb38aa6260cf54762663b9e74e530212e5109d73afa44c"
+      path: "pkg/trie"
+    }
   ]
 }

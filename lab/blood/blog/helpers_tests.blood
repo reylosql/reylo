@@ -22,11 +22,11 @@ test "dates and times" {
 }
 
 test "arrays keep nulls, quotes and commas" {
-    let back = try { [reylo_opt(e, reylo_text)? for e in reylo_elements(sql.text(r#"{a,NULL,"NULL","b,\"c\\d",""}"#))?] } catch { _ => [] }
+    let back = try { [reylo_opt(e, reylo_text)? for e in reylo_elements(sql.text(r#"{a,NULL,"NULL","b,\"c\\d",""}"#), ',')?] } catch { _ => [] }
     assert back == [.Some("a"), .None, .Some("NULL"), .Some("b,\"c\\d"), .Some("")]
-    assert reylo_array_text(back) == r#"{"a",NULL,"NULL","b,\"c\\d",""}"#
-    let ints: Vec<i32> = try { [reylo_int(e)? for e in reylo_elements(sql.text("{1,-2}"))?] } catch { _ => [] }
+    assert reylo_array_text(back, ",") == r#"{"a",NULL,"NULL","b,\"c\\d",""}"#
+    let ints: Vec<i32> = try { [reylo_int(e)? for e in reylo_elements(sql.text("{1,-2}"), ',')?] } catch { _ => [] }
     assert ints == [1, -2]
-    let nested: Vec<i32> = try { [reylo_int(e)? for e in reylo_elements(sql.text("{{1},{2}}"))?] } catch { _ => [9] }
+    let nested: Vec<i32> = try { [reylo_int(e)? for e in reylo_elements(sql.text("{{1},{2}}"), ',')?] } catch { _ => [9] }
     assert nested == [9]
 }

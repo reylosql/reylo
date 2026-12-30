@@ -525,7 +525,7 @@ impl Blood {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct BloodCodecs {
-    /// Postgres's `numeric`. Unset, `decimal.Decimal` where the column's precision fits its 28
+    /// Postgres's `numeric` and `money`. Unset, `decimal.Decimal` where the column's precision fits its 28
     /// digits and `str` where it does not; set to it, every `numeric`, refusing a longer value.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
     pub decimal: Option<BloodDecimal>,
@@ -539,6 +539,15 @@ pub struct BloodCodecs {
     pub instant: Option<BloodInstant>,
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
     pub uuid: Option<BloodUuid>,
+    /// Postgres's `interval`, by default the text it writes: `str`. A `std.time.Duration` refuses
+    /// one of months or days, which have no fixed length.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    pub duration: Option<BloodDuration>,
+    /// Postgres's `inet` and `cidr`, by default the text it writes: `str`. A `std.sys.IpAddr`
+    /// refuses an address with a network's prefix length; a `cidr`, always a network, is then a
+    /// `trie.IpNet`.
+    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
+    pub inet: Option<BloodInet>,
     /// JSON whose shape Reylo does not know. A known shape is a struct either way.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
     pub json: Option<BloodJson>,
@@ -550,6 +559,9 @@ impl BloodCodecs {
     }
 }
 
+/// The kinds of value other languages pick a type for and Blood has one for.
+const BLOOD_ONE_TYPE: [(&str, &str); 3] = [("bytes", "Vec<u8>"), ("vector", "Vec<f32>"), ("geometry", "str")];
+
 codec_types! {
     BloodDecimal { Typed = "decimal.Decimal", Text = "str" }
     BloodDate { Typed = "std.time.Date", Text = "str" }
@@ -557,6 +569,8 @@ codec_types! {
     BloodDateTime { Typed = "std.time.DateTime", Text = "str" }
     BloodInstant { Typed = "std.time.Timestamp", Text = "str" }
     BloodUuid { Typed = "std.Uuid", Text = "str" }
+    BloodDuration { Text = "str", Typed = "std.time.Duration" }
+    BloodInet { Text = "str", Typed = "std.sys.IpAddr" }
     BloodJson { Typed = "std.json.Value", Text = "str" }
 }
 
@@ -676,6 +690,8 @@ fn error(text: &str, start: usize, message: &str) -> ConfigError {
         "unknown field `cli`: the section said which files reylo generate analyzed, and went with it in 0.8.0; delete it".to_string()
     } else if message.contains("unknown field `drivers`,") {
         "unknown field `drivers`: a query runs on the adapter its app imports, such as reylo/adapters/pg, so a bundle holds that driver's code alone; delete it".to_string()
+    } else if let Some((kind, only)) = BLOOD_ONE_TYPE.iter().find(|(kind, _)| message.contains(&format!("blood.codecs: unknown field `{kind}`,"))) {
+        format!("blood.codecs: `{kind}` has one type in Blood, `{only}`, so there is none to pick; delete it")
     } else {
         message.to_string()
     };
@@ -1251,6 +1267,7 @@ mod tests {
         for refused in ["blood:\n  codecs:\n    decimal: f64\n", "blood:\n  codecs:\n    bytes: str\n", "blood:\n  codec: {}\n"] {
             assert!(parse(refused).is_err(), "{refused}");
         }
+        assert_eq!(parse("blood:\n  codecs:\n    bytes: str\n").unwrap_err().message, "blood.codecs: `bytes` has one type in Blood, `Vec<u8>`, so there is none to pick; delete it");
         assert_eq!(serde_json::to_value(parse("js:\n  codecs: {}\n").unwrap()).unwrap(), serde_json::json!({}));
         // The drivers a query's module held were named there once.
         assert_eq!(parse("js:\n  drivers: [d1, node:sqlite]\n").unwrap_err().message, "unknown field `drivers`: a query runs on the adapter its app imports, such as reylo/adapters/pg, so a bundle holds that driver's code alone; delete it");

@@ -17,7 +17,7 @@ test "text holds what Blood's own types refuse" {
             let given = codecs.queries.AddReadingParams {
                 id, day: "infinity", clock: "24:00:00", civil: "12026-01-02 03:04:05", at: "-infinity",
                 total: decimal.Decimal.parse_exact("12345678901234567890.123456")?, price: .None,
-                meta: r#"{"n": 12345678901234567890.5}"#, embedding: [1.0, -0.5, 0.25],
+                meta: r#"{"n": 12345678901234567890.5}"#, embedding: [1.0, -0.5, 0.25], span: std.time.Duration { ns: -129600500000000 }, host: std.sys.IpAddr.parse("2001:db8::1")?, net: trie.IpNet.parse_strict("10.0.0.0/8")?,
             }
             assert codecs.queries.add_reading(given)? == 1
             let .Some(row) = codecs.queries.find_reading(id: id)? else { assert false; return }
@@ -30,6 +30,16 @@ test "text holds what Blood's own types refuse" {
             assert row.price is .None
             assert row.meta == r#"{"n": 12345678901234567890.5}"#
             assert row.embedding == given.embedding
+            assert row.span == given.span
+            assert row.host == given.host
+            assert row.net == given.net
+            assert row.doc.total == given.total
+            // An interval of days and an address inside a network aren't what the project's types hold.
+            for odd in ["span = '1 day'", "host = '10.1.2.3/16'"] {
+                sql.exec_script("begin; update readings set ${odd}; commit")?
+                assert (try { codecs.queries.find_reading(id: id)? }) is .Err(.Decode)
+                sql.exec_script("update readings set span = '-36:00:00.5', host = '2001:db8::1'")?
+            }
             // A decimal longer than Blood's 28 digits is refused, never rounded.
             sql.exec_script("update readings set total = 1234567890123456789012345678901234567890")?
             assert (try { codecs.queries.find_reading(id: id)? }) is .Err(.Decode)

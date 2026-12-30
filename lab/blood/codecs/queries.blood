@@ -11,11 +11,14 @@ pub struct AddReadingParams {
     pub price: Option<decimal.Decimal>,
     pub meta: view str,
     pub embedding: [f32],
+    pub span: std.time.Duration,
+    pub host: std.sys.IpAddr,
+    pub net: trie.IpNet,
 }
 
 /// `queries/add_reading.sql`
 pub fn add_reading(p: AddReadingParams) -> i64 needs { sql.Db } fails { sql.Error } {
-    sql.frag(r#"insert into readings values ($1, $2, $3, $4, $5, $6, $7, $8, $9)"#).prepare()?.exec([
+    sql.frag(r#"insert into readings values ($1, $2, $3, $4, $5, $6, $7, $8, $9, $10, $11, $12)"#).prepare()?.exec([
         sql.text(p.id.to_owned()),
         sql.text(p.day.to_owned()),
         sql.text(p.clock.to_owned()),
@@ -25,11 +28,19 @@ pub fn add_reading(p: AddReadingParams) -> i64 needs { sql.Db } fails { sql.Erro
         match p.price { .Some(v) => sql.text(v.to_str()), .None => sql.null() },
         sql.text(p.meta.to_owned()),
         sql.text(reylo_vector_text(p.embedding)),
+        sql.text("${p.span.ns / 1000} microseconds"),
+        sql.text(p.host.text()),
+        sql.text(p.net.text()),
     ])?
 }
 
 pub struct FindReadingParams {
     pub id: view str,
+}
+
+@derive(std.Json, Eq, Show)
+pub struct FindReadingDoc {
+    pub total: decimal.Decimal,
 }
 
 @derive(Eq, Show)
@@ -43,10 +54,14 @@ pub struct FindReadingRow {
     pub price: Option<decimal.Decimal>,
     pub meta: str,
     pub embedding: Vec<f32>,
+    pub span: std.time.Duration,
+    pub host: std.sys.IpAddr,
+    pub net: trie.IpNet,
+    pub doc: FindReadingDoc,
 }
 
 impl sql.Row for FindReadingRow {
-    fn columns() -> Vec<str> { ["id", "day", "clock", "civil", "at", "total", "price", "meta", "embedding"] }
+    fn columns() -> Vec<str> { ["id", "day", "clock", "civil", "at", "total", "price", "meta", "embedding", "span", "host", "net", "doc"] }
     fn from_indexed(r: sql.Record, map: [u32]) -> Self fails { sql.Error } {
         FindReadingRow {
             id: sql.FromVal.from_val(r.vals[reylo_at(r, map, 0)?])?,
@@ -58,13 +73,17 @@ impl sql.Row for FindReadingRow {
             price: reylo_opt(r.vals[reylo_at(r, map, 6)?], reylo_decimal)?,
             meta: sql.FromVal.from_val(r.vals[reylo_at(r, map, 7)?])?,
             embedding: reylo_vector(r.vals[reylo_at(r, map, 8)?])?,
+            span: reylo_duration(r.vals[reylo_at(r, map, 9)?])?,
+            host: reylo_ip(r.vals[reylo_at(r, map, 10)?])?,
+            net: reylo_network(r.vals[reylo_at(r, map, 11)?])?,
+            doc: reylo_json(r.vals[reylo_at(r, map, 12)?])?,
         }
     }
 }
 
 /// `queries/find_reading.sql`
 pub fn find_reading(p: FindReadingParams) -> Option<FindReadingRow> needs { sql.Db } fails { sql.Error } {
-    sql.frag(r#"select id, day, clock, civil, at, total, price, meta, embedding from readings where id = $1"#).prepare()?.query_opt<FindReadingRow>([sql.text(p.id.to_owned())])?
+    sql.frag(r#"select id, day, clock, civil, at, total, price, meta, embedding, span, host, net, json_build_object('total', total) as doc from readings where id = $1"#).prepare()?.query_opt<FindReadingRow>([sql.text(p.id.to_owned())])?
 }
 
 /// Where the row's column for `slot` sits, checked against the row.
@@ -85,9 +104,44 @@ priv fn reylo_text(v: sql.Val) -> str fails { sql.Error } {
     s.to_owned()
 }
 
+priv fn reylo_json<T: std.Json>(v: sql.Val) -> T fails { sql.Error } {
+    let s = reylo_text(v)?
+    try { std.json.decode<T>(s)? } catch { std.json.Bad { .. } => fail sql.Error.Decode }
+}
+
 priv fn reylo_decimal(v: sql.Val) -> decimal.Decimal fails { sql.Error } {
     let s = reylo_text(v)?
     try { decimal.Decimal.parse_exact(s)? } catch { _ => fail sql.Error.Decode }
+}
+
+priv fn reylo_clock(s: str) -> std.time.TimeOfDay fails { sql.Error } {
+    try { std.time.utc(std.time.parse_rfc3339("1970-01-01T${s}Z")?).time } catch { std.Malformed { .. } => fail sql.Error.Decode }
+}
+
+/// Hours, minutes and seconds, as `-36:00:00.5`.
+priv fn reylo_duration(v: sql.Val) -> std.time.Duration fails { sql.Error } {
+    let s = reylo_text(v)?
+    let negative = s.starts_with("-")
+    let digits = if negative { s[1..s.len()].clone() } else { s.clone() }
+    let parts: Vec<str> = [part.clone() for part in digits.split(":")]
+    if parts.len() != 3 { fail sql.Error.Decode }
+    let clock = reylo_clock("00:${parts[1]}:${parts[2]}")?
+    try {
+        let hours = std.num.parse_u32(parts[0])?.to_i64()
+        let rest = (clock.minute.to_i64() * 60 + clock.second.to_i64()) * 1000000000 + clock.nano.to_i64()
+        let ns = hours.checked_mul(3600000000000)?.checked_add(rest)?
+        std.time.Duration { ns: if negative { 0 - ns } else { ns } }
+    } catch { _ => fail sql.Error.Decode }
+}
+
+priv fn reylo_ip(v: sql.Val) -> std.sys.IpAddr fails { sql.Error } {
+    let s = reylo_text(v)?
+    try { std.sys.IpAddr.parse(s)? } catch { std.Malformed { .. } => fail sql.Error.Decode }
+}
+
+priv fn reylo_network(v: sql.Val) -> trie.IpNet fails { sql.Error } {
+    let s = reylo_text(v)?
+    try { trie.IpNet.parse_strict(s)? } catch { _ => fail sql.Error.Decode }
 }
 
 /// A pgvector value, as `[1,2.5]`.

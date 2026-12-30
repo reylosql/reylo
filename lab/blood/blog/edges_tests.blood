@@ -51,7 +51,9 @@ test "a date or a number the type can't hold is refused" {
             """)?
             let .Some(last) = blog.queries.invoice(id: 100)? else { assert false; return }
             assert std.time.format_date(last.day) == "9999-12-31"
-            for id in [101i64, 102i64, 103i64, 104i64, 105i64] {
+            let .Some(late) = blog.queries.invoice(id: 103)? else { assert false; return }
+            assert "${late.day}" == "12026-01-01"
+            for id in [101i64, 102i64, 104i64, 105i64] {
                 assert (try { blog.queries.invoice(id: id)? }) is .Err(.Decode)
             }
         }
@@ -68,6 +70,39 @@ test "a label added to an enum since is refused, in a column and in JSON" {
             let id = sql"select id from users where email = 'owner@example.com'".scalar<i64>()?
             assert (try { blog.queries.get_user(id: id)? }) is .Err(.Decode)
             assert (try { blog.queries.user_with_posts(email: "owner@example.com")? }) is .Err(.Decode)
+        }
+    }
+}
+
+test "lists of boxes, bytes and JSON, and a time finer than Postgres keeps" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.exec_script("truncate shapes; truncate notes")?
+            // The last microsecond of a day, which Postgres would round up to 24:00:00.
+            let late = std.time.Timestamp { ns: 86399999999999 }
+            let given = blog.queries.AddShapeParams {
+                id: 1, centre: "(1.5,-2)", boxes: [.Some("(3,4),(1,2)"), .None], raws: [.Some([0u8, 255u8]), .Some([]), .None], docs: [.Some(std.json.Value.Null), .None, .Some(std.json.Value.parse("[1.10]")?)],
+                paid: decimal.Decimal.parse_exact("-1234.50")?, closes: std.time.utc(late).time, seen: late,
+            }
+            assert blog.queries.add_shape(given)? == 1
+            let .Some(kept) = blog.queries.shape_text(id: 1)? else { assert false; return }
+            assert kept.boxes == "{(3,4),(1,2);NULL}"
+            assert kept.raws == r#"{"\\x00ff","\\x",NULL}"#
+            assert kept.docs == r#"{"null",NULL,[1.10]}"#
+            assert kept.paid == "-1234.50"
+            assert kept.closes == "23:59:59.999999"
+            let .Some(row) = blog.queries.get_shape(id: 1)? else { assert false; return }
+            assert row.centre == given.centre
+            assert row.boxes == given.boxes.to_vec()
+            assert row.raws == given.raws.to_vec()
+            assert row.docs == given.docs.to_vec()
+            assert row.paid == given.paid
+            assert row.seen.ns == 86399999999000
+            // A document that is JSON's null can't be told from SQL's inside a row, so it is refused.
+            assert (try { blog.queries.add_notes(notes: [.{ id: 1, doc: .Some(std.json.Value.Null) }])? }) is .Err(.Usage)
+            assert blog.queries.add_notes(notes: [.{ id: 1, doc: .None }, .{ id: 2, doc: .Some(std.json.Value.parse("{\"a\": null}")?) }])? == 2
         }
     }
 }

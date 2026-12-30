@@ -1,4 +1,4 @@
-# Every family as the text the database writes, but for decimals, which are all one type.
+# Every kind as the other of its two types, and decimals all as one.
 blood:
   codecs:
     decimal: decimal.Decimal
@@ -7,4 +7,6 @@ blood:
     datetime: str
     instant: str
     uuid: str
+    duration: std.time.Duration
+    inet: std.sys.IpAddr
     json: str

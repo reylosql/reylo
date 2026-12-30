@@ -33,7 +33,20 @@ priv fn reylo_decimal(v: sql.Val) -> decimal.Decimal fails { sql.Error } {
 
 priv fn reylo_date(v: sql.Val) -> std.time.Date fails { sql.Error } {
     let s = reylo_text(v)?
-    try { std.time.parse_date(s)? } catch { std.Malformed { .. } => fail sql.Error.Decode }
+    reylo_day(s)?
+}
+
+/// A year past 9999 is written whole, and its day checked in the year of four digits a calendar's
+/// 400-year cycle puts it at.
+priv fn reylo_day(s: str) -> std.time.Date fails { sql.Error } {
+    try {
+        if s.len() <= 10 { return std.time.parse_date(s)? }
+        let cut = s.len() - 6
+        let year = std.num.parse_i32(s[0..cut])?
+        if year < 10000 { fail sql.Error.Decode }
+        let day = std.time.parse_date("${2000 + year % 400}${s[cut..s.len()]}")?
+        std.time.Date { year, month: day.month, day: day.day }
+    } catch { _ => fail sql.Error.Decode }
 }
 
 priv fn reylo_clock(s: str) -> std.time.TimeOfDay fails { sql.Error } {
@@ -45,13 +58,26 @@ priv fn reylo_time(v: sql.Val) -> std.time.TimeOfDay fails { sql.Error } {
     reylo_clock(s)?
 }
 
+/// Postgres keeps microseconds, and would round a finer time up, as far as `24:00:00`: what is
+/// finer is cut.
+priv fn reylo_time_text(t: std.time.TimeOfDay) -> str {
+    let cut = std.time.TimeOfDay { hour: t.hour, minute: t.minute, second: t.second, nano: std.time.Nano(t.nano - t.nano % 1000) }
+    "$cut"
+}
+
 /// Postgres separates a timestamp's date and time with a space.
 priv fn reylo_datetime(v: sql.Val) -> std.time.DateTime fails { sql.Error } {
     let s = reylo_text(v)?
-    if s.len() < 19 || !(s[10..11] == " " || s[10..11] == "T") { fail sql.Error.Decode }
-    let date = try { std.time.parse_date(s[0..10])? } catch { std.Malformed { .. } => fail sql.Error.Decode }
-    std.time.DateTime { date, time: reylo_clock(s[11..s.len()])? }
+    let b: [u8] = s
+    let n = b.len()
+    if n < 19 { fail sql.Error.Decode }
+    let at: u64 = 10
+    while at < n && b[at] != ' ' && b[at] != 'T' { at += 1 }
+    if at == n { fail sql.Error.Decode }
+    std.time.DateTime { date: reylo_day(s[0..at].clone())?, time: reylo_clock(s[at + 1..n].clone())? }
 }
+
+priv fn reylo_datetime_text(t: std.time.DateTime) -> str { "${t.date}T${reylo_time_text(t.time)}" }
 
 /// Postgres writes an offset as `+00`, `+05:30` or, before standard time, `-07:52:58`. SQLite's
 /// own functions write none, for UTC.
@@ -59,7 +85,7 @@ priv fn reylo_timestamp(v: sql.Val) -> std.time.Timestamp fails { sql.Error } {
     let s = reylo_text(v)?
     let b: [u8] = s
     let n = b.len()
-    if n < 19 || !(b[10] == ' ' || b[10] == 'T') { fail sql.Error.Decode }
+    if n < 19 { fail sql.Error.Decode }
     let cut = if b[n - 1] == 'Z' { n - 1 } else { n }
     for i in 19..cut { if b[i] == '+' || b[i] == '-' { cut = i } }
     let offset: i64 = 0
@@ -73,10 +99,59 @@ priv fn reylo_timestamp(v: sql.Val) -> std.time.Timestamp fails { sql.Error } {
         }
         if b[cut] == '-' { offset = 0 - offset }
     }
+    let local = reylo_datetime(sql.text(s[0..cut].clone()))?
+    let day = local.time.hour.to_i64() * 3600 + local.time.minute.to_i64() * 60 + local.time.second.to_i64()
+    let seconds = std.time.days_from_civil(local.date) * 86400 + day - offset
+    // A second before 1970 is counted from the one after it, so that the first second an `i64` of
+    // nanoseconds holds, which it holds in part, is reached from inside.
+    let next: i64 = if seconds < 0 { 1 } else { 0 }
     try {
-        let local = std.time.parse_rfc3339("${s[0..10]}T${s[11..cut]}Z")?
-        std.time.Timestamp { ns: local.ns.checked_sub(offset * 1000000000)? }
+        let whole = (seconds + next).checked_mul(1000000000)?
+        std.time.Timestamp { ns: whole.checked_add(local.time.nano.to_i64() - next * 1000000000)? }
     } catch { _ => fail sql.Error.Decode }
+}
+
+/// Hours, minutes and seconds, as `-36:00:00.5`.
+priv fn reylo_duration(v: sql.Val) -> std.time.Duration fails { sql.Error } {
+    let s = reylo_text(v)?
+    let negative = s.starts_with("-")
+    let digits = if negative { s[1..s.len()].clone() } else { s.clone() }
+    let parts: Vec<str> = [part.clone() for part in digits.split(":")]
+    if parts.len() != 3 { fail sql.Error.Decode }
+    let clock = reylo_clock("00:${parts[1]}:${parts[2]}")?
+    try {
+        let hours = std.num.parse_u32(parts[0])?.to_i64()
+        let rest = (clock.minute.to_i64() * 60 + clock.second.to_i64()) * 1000000000 + clock.nano.to_i64()
+        let ns = hours.checked_mul(3600000000000)?.checked_add(rest)?
+        std.time.Duration { ns: if negative { 0 - ns } else { ns } }
+    } catch { _ => fail sql.Error.Decode }
+}
+
+priv fn reylo_ip(v: sql.Val) -> std.sys.IpAddr fails { sql.Error } {
+    let s = reylo_text(v)?
+    try { std.sys.IpAddr.parse(s)? } catch { std.Malformed { .. } => fail sql.Error.Decode }
+}
+
+priv fn reylo_network(v: sql.Val) -> trie.IpNet fails { sql.Error } {
+    let s = reylo_text(v)?
+    try { trie.IpNet.parse_strict(s)? } catch { _ => fail sql.Error.Decode }
+}
+
+/// An amount as the C locale and those like it write one, `-$1,234.50`: any other's symbol is refused.
+priv fn reylo_money(v: sql.Val) -> decimal.Decimal fails { sql.Error } {
+    let s = reylo_text(v)?
+    let negative = s.starts_with("-")
+    let rest = if negative { s[1..s.len()].clone() } else { s.clone() }
+    let n = rest.len()
+    if n < 5 || !rest.starts_with("$") || rest[n - 3..n - 2] != "." { fail sql.Error.Decode }
+    let amount = rest[1..n].clone().replace(",", "")
+    let sign = if negative { "-" } else { "" }
+    try { decimal.Decimal.parse_exact("$sign$amount")? } catch { _ => fail sql.Error.Decode }
+}
+
+priv fn reylo_money_text(d: decimal.Decimal) -> str {
+    let s = d.to_str()
+    if s.starts_with("-") { "-$$${s[1..s.len()]}" } else { "$$$s" }
 }
 
 /// A pgvector value, as `[1,2.5]`.
@@ -96,8 +171,9 @@ priv fn reylo_vector(v: sql.Val) -> Vec<f32> fails { sql.Error } {
 
 priv fn reylo_vector_text(v: [f32]) -> str { "[${std.text.join(["$f" for f in v], ",")}]" }
 
-/// The elements of a one-dimensional Postgres array, each null or its text.
-priv fn reylo_elements(v: sql.Val) -> Vec<sql.Val> fails { sql.Error } {
+/// The elements of a one-dimensional Postgres array, each null or its text. A comma is between
+/// them, but for a few types, such as PostGIS's.
+priv fn reylo_elements(v: sql.Val, delimiter: u8) -> Vec<sql.Val> fails { sql.Error } {
     let s = reylo_text(v)?
     let b: [u8] = s
     let n = b.len()
@@ -119,12 +195,12 @@ priv fn reylo_elements(v: sql.Val) -> Vec<sql.Val> fails { sql.Error } {
             i += 1
         } else {
             if b[i] == '{' { fail sql.Error.Decode }
-            while i < n - 1 && b[i] != ',' {
+            while i < n - 1 && b[i] != delimiter {
                 item.push(b[i])
                 i += 1
             }
         }
-        if i >= n || (b[i] != ',' && i != n - 1) { fail sql.Error.Decode }
+        if i >= n || (b[i] != delimiter && i != n - 1) { fail sql.Error.Decode }
         let text = try { std.bytes.to_str(item.view_of())? } catch { std.Malformed { .. } => fail sql.Error.Decode }
         out.push(if !quoted && text == "NULL" { .Null } else { .Text(text) })
         i += 1
@@ -152,11 +228,11 @@ priv fn reylo_bool(v: sql.Val) -> bool fails { sql.Error } {
 }
 
 /// Postgres reads a quoted element back exactly, whatever it holds.
-priv fn reylo_array_text(items: Vec<Option<str>>) -> str {
+priv fn reylo_array_text(items: Vec<Option<str>>, delimiter: str) -> str {
     let out = "{"
     let first = true
     for item in items {
-        if !first { out.push(",") }
+        if !first { out.push(delimiter) }
         first = false
         match item {
             .None => out.push("NULL"),
@@ -202,3 +278,45 @@ priv fn reylo_list(items: Vec<str>) -> str {
 
 /// A bytea as Postgres reads one from text.
 priv fn reylo_hex(bytes: Vec<u8>) -> str { "\\x${std.enc.hex_str(bytes.view_of())}" }
+
+/// A bytea inside an array, which arrives as its hexadecimal text.
+priv fn reylo_bytes(v: sql.Val) -> Vec<u8> fails { sql.Error } {
+    let s = reylo_text(v)?
+    let b: [u8] = s
+    let n = b.len()
+    if n < 2 || n % 2 == 1 || b[0] != '\\' || b[1] != 'x' { fail sql.Error.Decode }
+    let out: Vec<u8> = Vec.with_capacity<u8>(n / 2 - 1)
+    let i: u64 = 2
+    while i < n {
+        let (.Some(high), .Some(low)) = (std.enc.hex_nibble(b[i]), std.enc.hex_nibble(b[i + 1])) else { fail sql.Error.Decode }
+        out.push(high * 16 + low)
+        i += 2
+    }
+    out
+}
+
+/// JSON's own null inside a row would be read as SQL's, so it is refused: `.None` is SQL's.
+priv fn reylo_document(json: str) -> str fails { sql.Error } {
+    if json.trim() == "null" { fail sql.Error.Usage }
+    json.clone()
+}
+
+/// JSON has no infinity, and SQLite reads one from a number past the largest. A NaN is a NULL to
+/// SQLite, here as it is in a parameter of its own.
+priv fn reylo_real_json(x: f64) -> str {
+    if x > std.f64.MAX { return "9e999" }
+    if x < -std.f64.MAX { return "-9e999" }
+    std.json.encode(x)
+}
+
+/// A SQLite value whose column holds any kind. Bytes have no form the statement tells from text.
+priv fn reylo_val_json(v: sql.Val) -> str fails { sql.Error } {
+    match v {
+        .Null => "null",
+        .Bool(b) => std.json.encode(b),
+        .Int(i) => std.json.encode(i),
+        .Real(x) => reylo_real_json(x),
+        .Text(s) => std.json.encode(s),
+        _ => fail sql.Error.Usage,
+    }
+}
