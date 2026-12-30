@@ -136,13 +136,12 @@ fn names_in(v: &serde_json::Value, with: &[String], out: &mut Vec<Name>) {
     map.iter().filter(|(k, _)| !["with_clause", "locked_rels"].contains(&k.as_str())).for_each(|(_, v)| names_in(v, &with, out));
 }
 
-/// Whether a string in a statement names something in a schema without saying which
-/// (`nextval('tickets')`, `'users'::regclass`).
-fn names_by_string(node: &impl serde::Serialize) -> bool {
-    let last = |names: &serde_json::Value| names.as_array().and_then(|l| l.last()?.pointer("/node/String/sval")?.as_str().map(String::from)).unwrap_or_default();
-    let bare = |arg: &serde_json::Value| arg.pointer("/node/AConst/val/Sval/sval").and_then(|s| s.as_str()).is_some_and(|s| !s.contains('.'));
-    find(node, "TypeCast").iter().any(|c| last(&c["type_name"]["names"]).starts_with("reg") && bare(&c["arg"]))
-        || find(node, "FuncCall").iter().any(|c| ["nextval", "currval", "setval"].contains(&last(&c["funcname"]).as_str()) && bare(&c["args"][0]))
+/// The strings a statement casts or gives a function, as the name each would be with no schema: the
+/// server may take one for the object of the name (`'users'::regclass`, `nextval('tickets')`).
+fn names_by_string(node: &impl serde::Serialize) -> Vec<String> {
+    let casts = find(node, "TypeCast").into_iter().map(|c| c["arg"].clone());
+    let given = find(node, "FuncCall").into_iter().flat_map(|c| c["args"].as_array().cloned().unwrap_or_default());
+    casts.chain(given).filter_map(|arg| arg.pointer("/node/AConst/val/Sval/sval")?.as_str().map(|s| if s.starts_with('"') { super::unquoted(s) } else { s.split('(').next().unwrap_or_default().trim().to_lowercase() })).collect()
 }
 
 /// What the body of the function `f` names, where the server keeps the body as text, so that it
@@ -360,7 +359,19 @@ impl Reader<'_> {
         use crate::sql::TokenKind::{Quoted, Word};
         let Some(builtin) = self.in_full else { return Some(text) };
         let parsed = syntax::postgres::parse(grammar, 0).ok()?.protobuf;
-        if names_by_string(&parsed) {
+        let holds = |of: Of, name: &String, s: &String| {
+            let q = qualified(s, name);
+            let one_of = |kinds: &[&str]| kinds.iter().any(|k| self.exists(&format!("{k} {q}")));
+            let begins = |id: String| self.schema.objects.range(id.clone()..).next().is_some_and(|(k, _)| k.starts_with(&id));
+            match of {
+                Of::Relation => one_of(&["table", "view", "sequence"]),
+                Of::Type => one_of(&["type", "table", "view"]),
+                Of::Routine => begins(format!("function {q}(")),
+                Of::Collation => one_of(&["collation"]),
+                Of::OperatorClass => begins(format!("operator class {q} using ")),
+            }
+        };
+        if names_by_string(&parsed).iter().any(|name| self.path.iter().any(|s| [Of::Relation, Of::Type, Of::Routine].into_iter().any(|of| holds(of, name, s)))) {
             return None;
         }
         let tokens = crate::sql::tokenize(&text, crate::Dialect::Postgres);
@@ -392,23 +403,11 @@ impl Reader<'_> {
             if *of == Of::Type && builtin.types.contains(name) {
                 continue;
             }
-            let holds = |s: &&String| {
-                let q = qualified(s, name);
-                let one_of = |kinds: &[&str]| kinds.iter().any(|k| self.exists(&format!("{k} {q}")));
-                let begins = |id: String| self.schema.objects.range(id.clone()..).next().is_some_and(|(k, _)| k.starts_with(&id));
-                match of {
-                    Of::Relation => one_of(&["table", "view", "sequence"]),
-                    Of::Type => one_of(&["type", "table", "view"]),
-                    Of::Routine => begins(format!("function {q}(")),
-                    Of::Collation => one_of(&["collation"]),
-                    Of::OperatorClass => begins(format!("operator class {q} using ")),
-                }
-            };
-            let mut holding = self.path.iter().filter(holds);
+            let mut holding = self.path.iter().filter(|s| holds(*of, name, *s));
             let Some(schema) = holding.next() else { continue };
-            // Which function a call means is in its arguments, for the server to say, where another
-            // schema of the path or pg_catalog has one of the name.
-            if *at == 0 || *of == Of::Routine && (builtin.functions.contains(name) || holding.next().is_some()) {
+            // Where two schemas of the path have one of the name, or pg_catalog a function, which it
+            // meant is the server's to say: a call's by its arguments, a table's by which was there.
+            if *at == 0 || holding.next().is_some() || *of == Of::Routine && builtin.functions.contains(name) {
                 return None;
             }
             let there = tokens.iter().find(|t| t.start == *at).is_some_and(|t| match t.kind {
@@ -1173,7 +1172,7 @@ mod tests {
     #[test]
     fn takes_a_declaration_with_its_names_in_full() {
         let mut schema = Schema::default();
-        for id in ["table public.log", "type public.mode", "collation public.nocase", "operator class public.ops using btree", "schema public", "schema app", "table public.t", "table app.t", "table public.u", "table public.\"Odd\"", "column public.t.x", "type public.mood", "type public.d", "sequence public.s", "function public.f(integer)", "function app.f(text)", "function public.g()", "function public.lower(mood)", "view public.v", "index public.i", "trigger public.t.g", "policy public.t.p", "rule public.t.r", "publication pub"] {
+        for id in ["table public.log", "type public.mode", "collation public.nocase", "operator class public.ops using btree", "schema public", "schema app", "table public.t", "table public.both", "table app.both", "table public.u", "table public.\"Odd\"", "column public.t.x", "type public.mood", "type public.d", "sequence public.s", "function public.f(integer)", "function app.f(text)", "function public.g()", "function public.lower(mood)", "view public.v", "index public.i", "trigger public.t.g", "policy public.t.p", "rule public.t.r", "publication pub"] {
             schema.add(crate::diff::Object { id: id.into(), create: vec!["rendered".into()], ..Default::default() });
         }
         let names = |list: &[&str]| list.iter().map(|n| n.to_string()).collect::<BTreeSet<_>>();
@@ -1198,13 +1197,14 @@ mod tests {
         whole("publication pub", "create publication pub for table t, u (x)", "create publication pub for table public.t, public.u (x)");
         whole("type public.d", "create domain d as text default g()", "create domain public.d as text default public.g()");
         assert_eq!(read("create table t (x bigint default g() check (x > g()))").expressions.values().collect::<Vec<_>>(), ["public.g()"]);
-        // What the text doesn't settle is the rendering's: a call two schemas' functions may answer, a
-        // name in a string, and a collation.
-        for sql in ["create view v as select f(1)", "create view v as select lower('x')", "create view v as select nextval('s')", "create view v as select 't'::regclass", "create view v as select t.x collate nocase from t"] {
+        // What the text doesn't settle is the rendering's: a name two schemas have, a name in a string,
+        // and a collation.
+        for sql in ["create view v as select f(1)", "create view v as select 1 from both", "create view v as select pg_relation_size('t')", "create view v as select '\"Odd\"'::regclass", "create view v as select lower('x')", "create view v as select nextval('s')", "create view v as select 't'::regclass", "create view v as select t.x collate nocase from t"] {
             assert_eq!(read(sql).statements.get("view public.v"), None, "{sql}");
         }
         assert_eq!(read("create index i on t (x collate nocase)").statements.get("index public.i"), None);
         assert_eq!(read("create index i on t (x ops)").statements.get("index public.i"), None);
+        whole("view public.v", "create view v as select count('users') from t where x = 't'", "create view public.v as select count('users') from public.t where x = 't'");
         whole("view public.v", "create view v as select nextval('public.s')", "create view public.v as select nextval('public.s')");
     }
 
