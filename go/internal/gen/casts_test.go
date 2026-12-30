@@ -29,8 +29,23 @@ func TestHoldsNoMore(t *testing.T) {
 		`{"required": ["a"]}`: false,
 		`false`:               false,
 	} {
-		if got := holdsNoMore(json.RawMessage(schema)); got != want {
+		if got := holdsNoMore(json.RawMessage(schema), json.RawMessage(schema)); got != want {
 			t.Errorf("%s: %t", schema, got)
+		}
+	}
+	// The engine's schema leaves out an optional key of any type, and has a union for a list of types.
+	for _, c := range []struct {
+		schema, typ string
+		want        bool
+	}{
+		{`{"type": "object", "properties": {"meta": {}}}`, `{"type": "object"}`, false},
+		{`{"type": "object", "properties": {"id": {"type": "integer"}, "meta": {"title": "x"}}}`, `{"type": "object", "properties": {"id": {"type": "integer"}}}`, true},
+		{`{"type": "object", "properties": {"id": {"type": "integer"}, "meta": {"type": "string"}}}`, `{"type": "object", "properties": {"id": {"type": "integer"}}}`, false},
+		{`{"type": "string"}`, `{"anyOf": [{"type": "string"}, {"type": "null"}]}`, false},
+		{`{"type": "string"}`, ``, false},
+	} {
+		if got := holdsNoMore(json.RawMessage(c.schema), json.RawMessage(c.typ)); got != c.want {
+			t.Errorf("%s of the type %s: %t", c.schema, c.typ, got)
 		}
 	}
 }

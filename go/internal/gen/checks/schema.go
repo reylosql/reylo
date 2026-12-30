@@ -24,7 +24,8 @@ type reyloSchema struct {
 	root     any
 	patterns map[string]*regexp.Regexp // each pattern as Go reads it
 	formats  map[string]func(string) bool
-	typed    bool // whether the value is one of Go's types, whose nil list or map is an empty one, and no text
+	typed    bool  // whether the value is one of Go's types, whose nil list or map is an empty one, and no text
+	unread   error // why a pattern isn't one the program's Go reads, whose Unicode may be older than the generator's
 }
 
 // reyloSchemaOf reads a schema once, the first time its statement runs.
@@ -33,7 +34,10 @@ func reyloSchemaOf(text string, patterns map[string]string, formats map[string]f
 		s := &reyloSchema{patterns: map[string]*regexp.Regexp{}, formats: formats}
 		s.root, _ = reyloTreeOf(text)
 		for written, read := range patterns {
-			s.patterns[written] = regexp.MustCompile(read)
+			var err error
+			if s.patterns[written], err = regexp.Compile(read); err != nil {
+				s.unread = fmt.Errorf("can't be held to the pattern %s: %w", written, err)
+			}
 		}
 		return s
 	})
@@ -42,7 +46,11 @@ func reyloSchemaOf(text string, patterns map[string]string, formats map[string]f
 // checked is a document's text with the defaults its schema gives the keys it leaves out, or why the schema
 // doesn't take it. typed says whether it was written from one of Go's types.
 func (s *reyloSchema) checked(text string, typed bool) (string, error) {
-	s = &reyloSchema{s.root, s.patterns, s.formats, typed}
+	if s.unread != nil {
+		return "", s.unread
+	}
+	held := *s
+	s, held.typed = &held, typed
 	tree, err := reyloTreeOf(text)
 	if err != nil {
 		return "", err
@@ -199,7 +207,8 @@ func reyloWriteTree(b *strings.Builder, v any) {
 
 // fill gives each key the schema names and an object leaves out its default, and each item prefixItems names
 // past an array's end. What anyOf, oneOf, not, contains and propertyNames say isn't known until they are checked,
-// and fills nothing. A null where the schema takes a list or an object alone is Go's nil one, which is empty.
+// and fills nothing. A null in one of Go's types, where the schema takes a list or an object alone, is a nil one,
+// which is empty, as a string with no value set is.
 func (s *reyloSchema) fill(schema, v any, filled *bool) any {
 	of, ok := schema.(*reyloKeys)
 	if !ok {

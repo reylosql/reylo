@@ -122,6 +122,12 @@ func mysqlRun(t *testing.T, dsn string) {
 	} else if n, err := (mysqldb.InsertEventsQuery{Events: []mysqldb.InsertEventsEvent{{Payload: e.Payload}}}).Run(ctx, db); err != nil || n != 1 {
 		t.Fatalf("insert events: %d %v", n, err)
 	}
+	// A key with a field of its own is given there or nowhere, whether or not the field is set.
+	twice := mysqldb.InsertEventsEvent{}
+	twice.Payload.Kind, twice.Payload.AdditionalProperties = mysqldb.EventPayloadKindKey, map[string]json.RawMessage{"x": json.RawMessage(`"seven"`)}
+	if _, err := (mysqldb.InsertEventsQuery{Events: []mysqldb.InsertEventsEvent{twice}}).Run(ctx, db); err == nil || !strings.Contains(err.Error(), `AdditionalProperties holds the key "x", which has a field of its own`) {
+		t.Fatalf("a key given beside its field: %v", err)
+	}
 	var same bool
 	if err := db.QueryRowContext(ctx, "select a.payload = b.payload and a.payload = c.payload from events a, events b, events c where a.id = 1 and b.id = 2 and c.id = 3").Scan(&same); err != nil || !same {
 		t.Fatalf("written back as %s (%v)", doc, err)

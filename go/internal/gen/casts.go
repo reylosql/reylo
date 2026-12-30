@@ -81,7 +81,7 @@ func init() {
 func (m *mapper) castSchemas(s Slot) (map[string][]string, error) {
 	named := map[string][]string{}
 	for _, c := range s.JSONCasts {
-		if holdsNoMore(c.Schema) && !given(s, c) {
+		if holdsNoMore(c.Schema, typeOf(s, c.Member)) && !given(s, c) {
 			continue
 		}
 		where := "parameter :" + s.Name
@@ -141,29 +141,55 @@ func (m *mapper) castSchemas(s Slot) (map[string][]string, error) {
 // given says whether a parameter left out has a default that its cast's schema gives it.
 func given(s Slot, c JSONCast) bool { return c.Member == "" && s.Optional && !s.Nullable }
 
-// holdsNoMore says whether a schema says nothing its Go type doesn't hold every value to already: the kinds of its
-// values, its keys, and notes.
-func holdsNoMore(schema json.RawMessage) bool {
-	var tree any
-	if json.Unmarshal(schema, &tree) != nil {
+// typeOf is the JSON Schema that the Go type of a parameter, or of its row's member, is made from.
+func typeOf(s Slot, member string) json.RawMessage {
+	switch t := s.Type; {
+	case t == nil:
+		return nil
+	case member == "":
+		return t.Schema
+	case t.Element != nil:
+		return typeOf(*t.Element, member)
+	}
+	for _, f := range s.Type.Fields {
+		if f.Name == member {
+			return f.Type.Schema
+		}
+	}
+	return nil
+}
+
+// holdsNoMore says whether a cast's schema says nothing that its Go type, made from the schema typ, doesn't hold
+// every value to already: the kinds of its values, its keys, and notes.
+func holdsNoMore(schema, typ json.RawMessage) bool {
+	var said, held any
+	if json.Unmarshal(schema, &said) != nil || json.Unmarshal(typ, &held) != nil {
 		return false
 	}
-	return plain(tree, true)
+	return plain(said, held, true)
 }
 
 // plain is holdsNoMore of a schema's tree. A nil list or map inside a value is written as a null, which the check
 // makes an empty one, and a parameter's own list never is.
-func plain(schema any, whole bool) bool {
+func plain(schema, typ any, whole bool) bool {
 	s, ok := schema.(map[string]any)
 	if !ok {
 		return schema != false
 	}
+	t, _ := typ.(map[string]any)
+	if s["type"] != nil {
+		if kind, _ := s["type"].(string); kind == "" || t["type"] != kind {
+			// Raw JSON, or one of Go's types for several kinds.
+			return false
+		}
+	}
 	properties, _ := s["properties"].(map[string]any)
+	fields, _ := t["properties"].(map[string]any)
 	for key, sub := range s {
 		switch key {
 		case "$schema", "$comment", "title", "description", "examples", "deprecated", "readOnly", "writeOnly", "type":
 		case "items":
-			if !plain(sub, false) {
+			if !plain(sub, t["items"], false) {
 				return false
 			}
 		case "additionalProperties":
@@ -172,16 +198,16 @@ func plain(schema any, whole bool) bool {
 			}
 		case "required":
 			names, _ := sub.([]any)
-			if slices.ContainsFunc(names, func(name any) bool { _, ok := properties[fmt.Sprint(name)]; return !ok }) {
+			if slices.ContainsFunc(names, func(name any) bool { _, ok := fields[fmt.Sprint(name)]; return !ok }) {
 				return false
 			}
 		case "properties":
-			for _, sub := range properties {
-				if !plain(sub, false) {
+			for name, sub := range properties {
+				if !plain(sub, fields[name], false) {
 					return false
 				}
 			}
-			if s["additionalProperties"] != false && !fieldPerKey(slices.Collect(maps.Keys(properties))) {
+			if t["additionalProperties"] != false && !fieldPerKey(slices.Collect(maps.Keys(fields))) {
 				// Raw JSON.
 				return false
 			}
@@ -195,7 +221,8 @@ func plain(schema any, whole bool) bool {
 	case "array":
 		return whole
 	case "object":
-		return len(properties) > 0
+		// A struct, where the Go type has a field.
+		return len(fields) > 0
 	case nil:
 		// Any value at all, where nothing else is said.
 		return s["items"] == nil && s["properties"] == nil && s["required"] == nil && s["additionalProperties"] == nil

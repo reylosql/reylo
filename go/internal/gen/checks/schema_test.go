@@ -45,6 +45,14 @@ func TestDefaults(t *testing.T) {
 	}
 }
 
+// TestUnread fails a call, and never the program, where its Go can't read a pattern that the generator's could.
+func TestUnread(t *testing.T) {
+	s := reyloSchemaOf(`{"pattern": "^\\p{Later}"}`, map[string]string{`^\p{Later}`: `^\p{Later}`}, nil)()
+	if _, err := s.checked(`"a"`, false); err == nil || !strings.HasPrefix(err.Error(), `can't be held to the pattern ^\p{Later}: `) {
+		t.Error(err)
+	}
+}
+
 // TestNil gives a nil list or map of a Go type, which encoding/json writes as null, as an empty one, where the schema
 // takes no null. Raw JSON's own null is one.
 func TestNil(t *testing.T) {

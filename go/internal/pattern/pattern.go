@@ -104,14 +104,9 @@ func Go(pattern string) (string, error) {
 		return rune(v), true
 	}
 	inClass := false
-	// Where the last atom starts in what's written, and each open group's, for what is repeated.
-	atom, groups := 0, []int{}
 	for at < len(in) {
 		c := in[at]
 		at++
-		if !inClass && !strings.ContainsRune("*+?{)|", c) {
-			atom = out.Len()
-		}
 		switch {
 		case c == '\\' && at < len(in):
 			c = in[at]
@@ -245,62 +240,16 @@ func Go(pattern string) (string, error) {
 			case next != ':' && next != '<':
 				return refuse("a flag inside it")
 			}
-			groups = append(groups, out.Len())
-			out.WriteRune(c)
-		case c == '(':
-			groups = append(groups, out.Len())
-			out.WriteRune(c)
-		case c == ')' && len(groups) > 0:
-			atom, groups = groups[len(groups)-1], groups[:len(groups)-1]
 			out.WriteRune(c)
 		case c == '{':
-			m := repeated.FindStringSubmatch(string(in[at-1:]))
-			if m == nil {
-				atom = out.Len()
-				out.WriteRune(c)
-				break
-			}
-			at += len(m[0]) - 1
-			least, _ := strconv.Atoi(m[1])
-			most, _ := strconv.Atoi(m[3])
-			if max(least, most) <= 1000 {
-				out.WriteString(m[0])
-				break
-			}
-			switch {
-			case m[2] == "":
-				most = least
-			case m[3] == "":
-				most = -1
-			}
-			if max(least, most) > 50000 {
-				return refuse("a repeat of more than 50,000")
-			}
-			// Go repeats a thousand times at most, and one after another as often as it's written.
-			one, written := out.String()[atom:], out.String()[:atom]
-			out.Reset()
-			out.WriteString(written + "(?:")
-			for {
-				from, to := min(least, 1000), min(most, 1000)
-				switch {
-				case most < 0 && least <= 1000:
-					fmt.Fprintf(&out, "%s{%d,}", one, from)
-				case most < 0:
-					fmt.Fprintf(&out, "%s{1000}", one)
-				default:
-					fmt.Fprintf(&out, "%s{%d,%d}", one, from, to)
-				}
-				least -= from
-				if most < 0 && least <= 0 {
-					break
-				}
-				if most >= 0 {
-					if most -= to; most == 0 {
-						break
-					}
+			if m := repeated.FindStringSubmatch(string(in[at-1:])); m != nil {
+				least, _ := strconv.Atoi(m[1])
+				most, _ := strconv.Atoi(m[2])
+				if max(least, most) > 1000 {
+					return "", fmt.Errorf("the pattern %s repeats more than 1,000 times, which Go's regexp doesn't read (a text's length is minLength and maxLength)", pattern)
 				}
 			}
-			out.WriteString(")")
+			out.WriteRune(c)
 		default:
 			out.WriteRune(c)
 		}
@@ -311,8 +260,8 @@ func Go(pattern string) (string, error) {
 	return out.String(), nil
 }
 
-// repeated is a count of repeats.
-var repeated = regexp.MustCompile(`^\{([0-9]{1,9})(,([0-9]{0,9}))?\}`)
+// repeated is a count of repeats, whose digits past the ninth say it's too many already.
+var repeated = regexp.MustCompile(`^\{([0-9]{1,9})[0-9]*(?:,([0-9]{0,9})[0-9]*)?\}`)
 
 // unicodeRanges are the sets that Go names in no release, or from one on, as a class has them.
 var unicodeRanges = map[string]string{"ASCII": `\x00-\x7f`, "Any": `\x00-\x{10ffff}`, "LC": `\p{Lu}\p{Ll}\p{Lt}`}
@@ -320,7 +269,7 @@ var unicodeRanges = map[string]string{"ASCII": `\x00-\x7f`, "Any": `\x00-\x{10ff
 // unicodeCategories are the long names of Unicode's general categories, which Go knows by their short ones.
 var unicodeCategories = map[string]string{
 	"Letter": "L", "Lowercase_Letter": "Ll", "Uppercase_Letter": "Lu", "Titlecase_Letter": "Lt", "Modifier_Letter": "Lm", "Other_Letter": "Lo",
-	"Mark": "M", "Nonspacing_Mark": "Mn", "Spacing_Mark": "Mc", "Enclosing_Mark": "Me",
+	"Mark": "M", "Combining_Mark": "M", "Nonspacing_Mark": "Mn", "Spacing_Mark": "Mc", "Enclosing_Mark": "Me",
 	"Number": "N", "Decimal_Number": "Nd", "digit": "Nd", "Letter_Number": "Nl", "Other_Number": "No",
 	"Punctuation": "P", "punct": "P", "Connector_Punctuation": "Pc", "Dash_Punctuation": "Pd", "Open_Punctuation": "Ps", "Close_Punctuation": "Pe",
 	"Initial_Punctuation": "Pi", "Final_Punctuation": "Pf", "Other_Punctuation": "Po",
