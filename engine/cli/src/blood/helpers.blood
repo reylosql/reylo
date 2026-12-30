@@ -21,6 +21,29 @@ impl std.Show for Unreadable {
     }
 }
 
+/// A Postgres range: nothing, or everything between two bounds. `[1,10)` is
+/// `.Span { lower: .Included(1), upper: .Excluded(10) }`.
+@derive(Eq, Show)
+pub enum Range<T> {
+    Empty,
+    Span { lower: Bound<T>, upper: Bound<T> },
+}
+
+/// One end of a range: `.Open` goes on for ever.
+@derive(Eq, Show)
+pub enum Bound<T> {
+    Open,
+    Included(T),
+    Excluded(T),
+}
+
+/// An item of a Postgres array of any depth: a value, or an array of them.
+@derive(Eq, Show)
+pub enum Nested<T> {
+    Item(T),
+    List(Vec<Nested<T>>),
+}
+
 /// A query's row: its columns' names, and its reader, which notes the column it is at in `seen`.
 priv trait ReyloRow {
     fn columns() -> Vec<str>
@@ -465,6 +488,130 @@ priv fn reylo_document(json: str, query: str, column: str) -> str fails { Unread
     json.clone()
 }
 
+/// Text of `most` characters or fewer, what its member's type keeps: the database would cut the spaces past them.
+priv fn reylo_within(s: str, most: u64, query: str, column: str) -> str fails { Unreadable } {
+    let count: u64 = 0
+    for _ in s.chars() { count += 1 }
+    if count > most { fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold $count characters: its type has $most at most" } }
+    s.clone()
+}
+
+/// Text of `most` bytes or fewer, which Postgres's `name` and `"char"` would cut.
+priv fn reylo_within_bytes(s: str, most: u64, query: str, column: str) -> str fails { Unreadable } {
+    if s.len() > most { fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold ${s.len()} bytes: its type has $most at most" } }
+    s.clone()
+}
+
+/// A decimal's text, held to the precision and the scale its member is written with, which Postgres
+/// would round it to. A NaN and what is no number are Postgres's to take or refuse.
+priv fn reylo_scaled(s: str, precision: i64, scale: i64, query: str, column: str) -> str fails { Unreadable } {
+    let t = s.trim()
+    let b: [u8] = t
+    let n = b.len()
+    let i: u64 = if n > 0 && (b[0] == '-' || b[0] == '+') { 1 } else { 0 }
+    // The digits from the first that isn't zero to the last, the zeros after it, and the power of ten of the final digit.
+    let digits: i64 = 0
+    let zeros: i64 = 0
+    let power: i64 = 0
+    let point = false
+    while i < n && (b[i] == '_' || b[i] == '.' && !point || b[i] >= '0' && b[i] <= '9') {
+        if b[i] == '.' { point = true } else if b[i] != '_' {
+            if b[i] != '0' {
+                digits += zeros + 1
+                zeros = 0
+            } else if digits > 0 { zeros += 1 }
+            if point { power -= 1 }
+        }
+        i += 1
+    }
+    if i < n {
+        if b[i] != 'e' && b[i] != 'E' { return s.clone() }
+        power += try { std.num.parse_i64(t[i + 1..n].clone())? } catch { _ => return s.clone() }
+    }
+    if digits > 0 && (power + zeros < -scale || digits + zeros + power > precision - scale) {
+        fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold $s: its type has a precision of $precision and a scale of $scale" }
+    }
+    s.clone()
+}
+
+/// A time's text with `digits` of a second at most, the rest cut, which Postgres would round. One cut to whole
+/// seconds keeps its point: `1:30.0` is minutes and seconds, and `1:30` hours and minutes.
+priv fn reylo_cut(s: str, digits: u64) -> str {
+    let b: [u8] = s
+    let n = b.len()
+    let i: u64 = 0
+    while i < n && b[i] != ':' { i += 1 }
+    while i < n && b[i] != '.' { i += 1 }
+    let end = i + 1
+    while end < n && b[end] >= '0' && b[end] <= '9' { end += 1 }
+    if end <= i + 1 + digits { return s.clone() }
+    if digits == 0 { return "${s[0..i]}.0${s[end..n]}" }
+    "${s[0..i + 1 + digits]}${s[end..n]}"
+}
+
+/// A time an app writes as text, cut the same way, and refused where no `:` says which fraction is a second's. One of
+/// an hour or a longer unit is none, where the type holds it whole.
+priv fn reylo_cut_text(s: str, digits: u64, query: str, column: str) -> str fails { Unreadable } {
+    if !s.contains(":") {
+        let past: Option<u64> = .None
+        let b: [u8] = s
+        for i in 0..b.len() {
+            if b[i] == '.' { past = if reylo_whole(s, i + 1, digits) { .None } else { .Some(0) } } else if past is .Some(d) {
+                if b[i] < '0' || b[i] > '9' { past = .None } else if d == digits {
+                    fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold $s: its type has $digits digits of a second" }
+                } else { past = .Some(d + 1) }
+            }
+        }
+    }
+    reylo_cut(s, digits)
+}
+
+/// Whether the fraction at `at` is an hour's, a day's or a week's that `digits` of a second hold whole, as `1.5 hours`'s is.
+priv fn reylo_whole(s: str, at: u64, digits: u64) -> bool {
+    let b: [u8] = s
+    let i = at
+    let part: u64 = 0
+    while i < b.len() && i < at + 9 && b[i] >= '0' && b[i] <= '9' {
+        part = part * 10 + (b[i] - '0').to_u64()
+        i += 1
+    }
+    let finer = (i - at).saturating_sub(digits)
+    while i < b.len() && b[i] == ' ' { i += 1 }
+    if i == b.len() { return false }
+    let seconds: u64 = match b[i] { 'h' | 'H' => 3600, 'd' | 'D' => 86400, 'w' | 'W' => 604800, _ => return false }
+    let step: u64 = 1
+    for _ in 0..finer { step *= 10 }
+    part * seconds % step == 0
+}
+
+/// An amount of `money`, which Postgres would round to its two decimals. One grouped or written another way is
+/// Postgres's to read.
+priv fn reylo_money_within(s: str, query: str, column: str) -> str fails { Unreadable } {
+    let b: [u8] = s
+    let past: Option<u64> = .None
+    let finer = false
+    for i in 0..b.len() {
+        // A comma after it makes the point a group's, as in `1.234,56`.
+        if b[i] == '.' || b[i] == ',' {
+            past = if b[i] == '.' { .Some(0) } else { .None }
+            finer = false
+        } else if past is .Some(d) {
+            if b[i] < '0' || b[i] > '9' { break }
+            if d >= 2 && b[i] != '0' { finer = true }
+            past = .Some(d + 1)
+        }
+    }
+    if finer { fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold $s: money has two decimals" } }
+    s.clone()
+}
+
+/// The same of a decimal.
+priv fn reylo_money_held(d: decimal.Decimal, query: str, column: str) -> decimal.Decimal fails { Unreadable } {
+    let s = d.to_str()
+    let _ = reylo_money_within(s, query, column)?
+    d
+}
+
 /// JSON has no NaN or infinity, and Blood's writer puts a null in their place.
 priv fn reylo_sent_json<T: std.Json + std.Eq>(v: T, query: str, column: str) -> str fails { Unreadable } {
     let json = std.json.encode(v)
@@ -487,6 +634,18 @@ priv fn reylo_real(x: f64, query: str, column: str) -> f64 fails { Unreadable } 
 priv fn reylo_val(move v: sql.Val, query: str, column: str) -> sql.Val fails { Unreadable } {
     if v is .Real(x) { let _ = reylo_real(x, query, column)? }
     v
+}
+
+/// A value a statement takes no null for.
+priv fn reylo_given(move v: sql.Val, query: str, column: str) -> sql.Val fails { Unreadable } {
+    if v is .Null { fail Unreadable { query: query.clone(), column: column.clone(), why: "can't be null" } }
+    v
+}
+
+/// A number of either kind: SQLite's cast to one reads the number a text starts with, or 0.
+priv fn reylo_numeric(move v: sql.Val, query: str, column: str) -> sql.Val fails { Unreadable } {
+    if !(v is .Int(_) || v is .Real(_) || v is .Null) { fail Unreadable { query: query.clone(), column: column.clone(), why: "takes a number: write sql.int(5) or sql.real(1.5)" } }
+    reylo_val(v, query, column)?
 }
 
 /// JSON has no infinity, and SQLite reads one from a number past the largest.
@@ -658,6 +817,187 @@ priv fn reylo_entries<T>(v: std.json.Value, read: |std.json.Value| -> Result<T, 
         match read(held[i]) {
             .Ok(x) => out.insert(names[i].clone(), x),
             .Err(e) => return .Err(ReyloMisread { at: ".${names[i]}${e.at}", why: e.why.clone() }),
+        }
+    }
+    .Ok(out)
+}
+
+/// A range as Postgres writes one, `[1,10)`, each bound by its own type's reader.
+priv fn reylo_range<T>(v: sql.Val, read: |sql.Val| -> Result<T, sql.Error>) -> Range<T> fails { sql.Error } {
+    let s = reylo_text(v)?
+    if s == "empty" { return .Empty }
+    let b: [u8] = s
+    let n = b.len()
+    if n < 3 || (b[0] != '[' && b[0] != '(') || (b[n - 1] != ']' && b[n - 1] != ')') { fail sql.Error.Decode }
+    let bounds: Vec<Option<str>> = []
+    let i: u64 = 1
+    while i < n {
+        let part: Vec<u8> = []
+        let quoted = false
+        let inside = false
+        while i < n - 1 && (inside || b[i] != ',') {
+            if b[i] == '"' {
+                // A quote in a quoted bound is written twice, or after a backslash.
+                if inside && b[i + 1] == '"' {
+                    part.push(b[i])
+                    i += 1
+                } else {
+                    inside = !inside
+                    quoted = true
+                }
+            } else {
+                if b[i] == '\\' { i += 1 }
+                part.push(b[i])
+            }
+            i += 1
+        }
+        let text = try { std.bytes.to_str(part.view_of())? } catch { std.Malformed { .. } => fail sql.Error.Decode }
+        bounds.push(if text == "" && !quoted { .None } else { .Some(text) })
+        i += 1
+    }
+    if bounds.len() != 2 { fail sql.Error.Decode }
+    .Span { lower: reylo_bound(bounds[0], b[0] == '[', read)?, upper: reylo_bound(bounds[1], b[n - 1] == ']', read)? }
+}
+
+priv fn reylo_bound<T>(text: Option<str>, included: bool, read: |sql.Val| -> Result<T, sql.Error>) -> Bound<T> fails { sql.Error } {
+    let .Some(s) = text else { return .Open }
+    let bound = read(.Text(s.clone()))?
+    if included { .Included(bound) } else { .Excluded(bound) }
+}
+
+/// The ranges of a multirange, `{[1,3),[5,7)}`.
+priv fn reylo_ranges<T>(v: sql.Val, read: |sql.Val| -> Result<T, sql.Error>) -> Vec<Range<T>> fails { sql.Error } {
+    let s = reylo_text(v)?
+    let b: [u8] = s
+    let n = b.len()
+    if n < 2 || b[0] != '{' || b[n - 1] != '}' { fail sql.Error.Decode }
+    let out: Vec<Range<T>> = []
+    let from: u64 = 1
+    let inside = false
+    let i: u64 = 1
+    while i < n - 1 {
+        if b[i] == '\\' { i += 1 } else if b[i] == '"' { inside = !inside }
+        if !inside && (b[i] == ')' || b[i] == ']') {
+            out.push(reylo_range(.Text(s[from..i + 1].clone()), read)?)
+            from = i + 2
+        }
+        i += 1
+    }
+    out
+}
+
+/// A range as Postgres reads one, each bound quoted.
+priv fn reylo_range_text<T>(r: Range<T>, text: |T| -> str) -> str {
+    match r {
+        .Empty => "empty",
+        .Span { lower, upper } => {
+            let out = if lower is .Included(_) { "[" } else { "(" }
+            out.push(reylo_bound_text(lower, text))
+            out.push(",")
+            out.push(reylo_bound_text(upper, text))
+            out.push(if upper is .Included(_) { "]" } else { ")" })
+            out
+        }
+    }
+}
+
+priv fn reylo_bound_text<T>(b: Bound<T>, text: |T| -> str) -> str {
+    let bound = match b { .Open => return "", .Included(x) => text(x), .Excluded(x) => text(x) }
+    "\"${bound.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+}
+
+/// A multirange's text.
+priv fn reylo_braced(ranges: Vec<str>) -> str { "{${std.text.join(ranges, ",")}}" }
+
+/// The same, where a bound its type can't hold is refused.
+priv fn reylo_range_sent<T>(r: Range<T>, text: |T| -> Result<str, Unreadable>) -> str fails { Unreadable } {
+    match r {
+        .Empty => "empty",
+        .Span { lower, upper } => {
+            let out = if lower is .Included(_) { "[" } else { "(" }
+            out.push(reylo_bound_sent(lower, text)?)
+            out.push(",")
+            out.push(reylo_bound_sent(upper, text)?)
+            out.push(if upper is .Included(_) { "]" } else { ")" })
+            out
+        }
+    }
+}
+
+priv fn reylo_bound_sent<T>(b: Bound<T>, text: |T| -> Result<str, Unreadable>) -> str fails { Unreadable } {
+    let bound = match b { .Open => return "", .Included(x) => text(x)?, .Excluded(x) => text(x)? }
+    "\"${bound.replace("\\", "\\\\").replace("\"", "\\\"")}\""
+}
+
+/// An array of any depth, `{{1,2},{3,NULL}}`, each value by its own type's reader.
+priv fn reylo_nested<T>(v: sql.Val, delimiter: u8, read: |sql.Val| -> Result<T, sql.Error>) -> Vec<Nested<T>> fails { sql.Error } {
+    let out: Vec<Nested<T>> = []
+    for part in reylo_parts(v, delimiter)? {
+        out.push(if part.1 { .List(reylo_nested(part.0, delimiter, read)?) } else { .Item(read(part.0)?) })
+    }
+    out
+}
+
+/// The parts of an array's text at its outermost level, and whether each is an array itself.
+priv fn reylo_parts(v: sql.Val, delimiter: u8) -> Vec<(sql.Val, bool)> fails { sql.Error } {
+    let s = reylo_text(v)?
+    let b: [u8] = s
+    let n = b.len()
+    let out: Vec<(sql.Val, bool)> = []
+    if n < 2 || b[0] != '{' || b[n - 1] != '}' { fail sql.Error.Decode }
+    let i: u64 = 1
+    while i < n - 1 {
+        let from = i
+        let depth: u64 = 0
+        let inside = false
+        while i < n - 1 && (inside || depth > 0 || b[i] != delimiter) {
+            if b[i] == '\\' { i += 1 } else if b[i] == '"' { inside = !inside } else if !inside && b[i] == '{' { depth += 1 } else if !inside && b[i] == '}' {
+                if depth == 0 { fail sql.Error.Decode }
+                depth -= 1
+            }
+            i += 1
+        }
+        if inside || depth > 0 || i > n - 1 { fail sql.Error.Decode }
+        let part = s[from..i].clone()
+        if part.starts_with("{") {
+            out.push((.Text(part), true))
+        } else {
+            for one in reylo_elements(.Text("{$part}"), delimiter)? { out.push((one.clone(), false)) }
+        }
+        i += 1
+    }
+    out
+}
+
+/// The text of an array of any depth.
+priv fn reylo_nested_text<T>(items: [Nested<T>], delimiter: str, query: str, column: str, text: |T| -> Result<Option<str>, Unreadable>) -> str fails { Unreadable } {
+    let parts: Vec<str> = [match item {
+        .Item(x) => {
+            let one = match text(x) { .Ok(s) => reylo_array_text([s], delimiter), .Err(e) => fail Unreadable { query: e.query.clone(), column: e.column.clone(), why: e.why.clone() } }
+            one[1..one.len() - 1].clone()
+        }
+        .List(inner) => {
+            if inner.len() == 0 { fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold an empty list inside a list, which Postgres drops" } }
+            reylo_nested_text(inner, delimiter, query, column, text)?
+        }
+    } for item in items]
+    "{${std.text.join(parts, delimiter)}}"
+}
+
+/// A Postgres array of any depth in a document.
+priv fn reylo_deep<T>(v: std.json.Value, read: |std.json.Value| -> Result<T, ReyloMisread>) -> Result<Vec<Nested<T>>, ReyloMisread> {
+    if !v.is_array() { return .Err(ReyloMisread { at: "", why: "isn't a list" }) }
+    let out: Vec<Nested<T>> = []
+    for i in 0..v.len() {
+        let .Some(item) = v.at_view(i) else { break }
+        let one: Result<Nested<T>, ReyloMisread> = if item.is_array() {
+            match reylo_deep(item, read) { .Ok(inner) => .Ok(.List(inner)), .Err(e) => .Err(e) }
+        } else {
+            match read(item) { .Ok(x) => .Ok(.Item(x)), .Err(e) => .Err(e) }
+        }
+        match one {
+            .Ok(x) => out.push(x),
+            .Err(e) => return .Err(ReyloMisread { at: "[$i]${e.at}", why: e.why.clone() }),
         }
     }
     .Ok(out)

@@ -62,3 +62,35 @@ test "text holds what Blood's own types refuse" {
         }
     }
 }
+
+test "an array holds arrays where the project allows it" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.exec_script("truncate grids")?
+            let cells: Vec<codecs.queries.Nested<i32>> = [.List([.Item(1), .Item(2)]), .List([.Item(3), .Item(4)])]
+            let words: Vec<codecs.queries.Nested<str>> = [.Item("a,b"), .Item("}\"")]
+            assert codecs.queries.add_grid(id: 1, cells: cells, words: .Some(words))? == 1
+            assert sql"select cells::text || words::text from grids where id = 1".scalar<str>()? == r#"{{1,2},{3,4}}{"a,b","}\""}"#
+            // Postgres would drop it, and store one empty list for any number of them.
+            let hollow: Vec<codecs.queries.Nested<i32>> = [.List([]), .List([])]
+            let refused = try { let _ = codecs.queries.add_grid(id: 3, cells: hollow, words: .None)?; "sent" } catch { codecs.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
+            assert refused == "cells can't hold an empty list inside a list, which Postgres drops"
+            sql.exec_script("insert into grids values (2, '{5,NULL}', null, array['[1,2]', '3']::jsonb[])")?
+            let .Some(grid) = codecs.queries.get_grid(id: 1)? else { assert false; return }
+            let read: Vec<codecs.queries.Nested<Option<i32>>> = [.List([.Item(.Some(1)), .Item(.Some(2))]), .List([.Item(.Some(3)), .Item(.Some(4))])]
+            assert grid.cells == read && grid.doc.cells == read
+            assert grid.words is .Some(_)
+            let .Some(flat) = codecs.queries.get_grid(id: 2)? else { assert false; return }
+            let row: Vec<codecs.queries.Nested<Option<i32>>> = [.Item(.Some(5)), .Item(.None)]
+            assert flat.cells == row && flat.doc.cells == row && flat.words is .None
+            // A list of lists the statement writes is one too.
+            let built = codecs.queries.built_grids()?
+            assert built.cells == [.List([.Item(1), .Item(2)]), .List([.Item(3), .Item(4)])]
+            assert built.words is .None
+            // An array of JSON has one dimension, whatever lists it holds.
+            assert flat.docs == [.Some("[1, 2]"), .Some("3")] && flat.doc.docs == ["[1,2]", "3"]
+        }
+    }
+}

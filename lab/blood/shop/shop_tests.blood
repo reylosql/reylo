@@ -98,6 +98,10 @@ test "rows hold bytes, any number, and an infinity" {
             assert sent == said
             sql.exec_script("delete from files where id = 4")?
         }
+        // A value a statement needs is no null.
+        let none = try { let _ = shop.queries.files_under(max: sql.null())?; "sent" } catch { shop.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
+        assert none == "max can't be null"
+        assert shop.queries.files_under(max: sql.int(1000000))?.len() > 0
         // A UUID is read from its text or its bytes.
         sql.exec_script("update files set token = x'0190d8c45b1c7c3e9b1a1d2e3f405060' where id = 2")?
         let tokens = shop.queries.list_files()?

@@ -1,4 +1,4 @@
-use super::{comment, literal, pascal, plain, titled, Module, RESERVED_TYPES};
+use super::{comment, literal, pascal, plain, quoted, titled, Module, RESERVED_TYPES};
 use crate::typescript::{bare_name, delimiter_of, geometric, items, kind};
 use reylo_engine_core::config::{BloodCodecs, BloodDate, BloodDateTime, BloodDecimal, BloodDuration, BloodInet, BloodInstant, BloodJson, BloodTime, BloodUuid};
 use reylo_engine_core::dialect::Dialect;
@@ -20,9 +20,23 @@ enum Read {
     /// By a helper.
     By(&'static str),
     /// From a Postgres array's text, element by element.
-    Elements { element: Box<Ty>, nullable: bool, delimiter: &'static str },
+    Elements { element: Box<Ty>, nullable: bool, delimiter: &'static str, nested: bool },
+    /// By a helper that is given its bounds' type's own reader, as a range is.
+    Within(&'static str, Box<Ty>),
     /// From a document the statement built, value by value.
     Built(Reader),
+}
+
+impl Read {
+    /// The read of a value that isn't null, where it is a scalar's.
+    fn once(&self, value: &str) -> Option<String> {
+        Some(match self {
+            Read::FromVal => format!("sql.FromVal.from_val({value})?"),
+            Read::By(helper) => format!("{helper}({value})?"),
+            Read::Within(helper, inner) => format!("{helper}({value}, {{ c => try {{ {} }} }})?", inner.element.as_ref()?.once("c")?),
+            Read::Elements { .. } | Read::Built(_) => return None,
+        })
+    }
 }
 
 /// What reads a value inside a document: a function of its own, or an expression over `v`.
@@ -102,11 +116,21 @@ impl Ty {
             Read::FromVal => format!("sql.FromVal.from_val({value})?"),
             Read::By(helper) if nullable => format!("reylo_opt({value}, {helper})?"),
             Read::By(helper) => format!("{helper}({value})?"),
-            Read::Elements { element, nullable: holes, delimiter } => {
+            Read::Elements { element, nullable: holes, delimiter, nested: true } => {
+                let one = element.element.as_ref().and_then(|read| read.once("c")).expect("checked where it is made");
+                let one = if *holes { format!("if c is .Null {{ Option.None }} else {{ Option.Some({one}) }}") } else { one };
+                let list = format!("reylo_nested({value}, '{delimiter}', {{ c => try {{ {one} }} }})?");
+                if nullable { format!("if {value} is .Null {{ .None }} else {{ .Some({list}) }}") } else { list }
+            }
+            Read::Elements { element, nullable: holes, delimiter, nested: false } => {
                 let one = Ty { read: element.element.clone().expect("checked where it is made"), ..(**element).clone() };
                 let one = one.read(&serde_json::json!({ "nullable": holes }), "e");
                 let list = format!("[{one} for e in reylo_elements({value}, '{delimiter}')?]");
                 if nullable { format!("if {value} is .Null {{ .None }} else {{ .Some({list}) }}") } else { list }
+            }
+            Read::Within(..) => {
+                let one = self.read.once(value).expect("a reader of text");
+                if nullable { format!("if {value} is .Null {{ .None }} else {{ .Some({one}) }}") } else { one }
             }
             Read::Built(reader) => {
                 let one = if self.null { null_or(reader).given_to("reylo_built", value) } else { reader.given_to("reylo_built", value) };
@@ -141,7 +165,10 @@ impl Ty {
             return ("[u8]".into(), bind(&format!("{value}.to_vec()")));
         }
         if self.blood == "sql.Val" {
-            return ("view sql.Val".into(), bind(&format!("{value}.to_owned()")));
+            let sent = bind(&format!("{value}.to_owned()"));
+            // One of no type Reylo knows is the caller's to send.
+            let given = of["nullable"] != true && !matches!(kind(&of["type"]), "" | "unknown");
+            return ("view sql.Val".into(), if given { format!("reylo_given({sent}, ~)?") } else { sent });
         }
         // A list as a slice, which a literal fills too; JSON's own encoder takes none.
         let list = self.blood.strip_prefix("Vec<").and_then(|t| t.strip_suffix('>')).filter(|_| !matches!(self.read, Read::By("reylo_json")));
@@ -164,21 +191,52 @@ fn physical(mut t: &Value) -> &Value {
     t
 }
 
-/// The name of a Postgres enum type, `public.mood`, which a CHECK's list of values has none of.
-fn enum_type(t: &Value) -> Option<&str> {
+/// The name of a type a Postgres schema holds, `public.mood`, which neither a CHECK's list of values
+/// nor a row of a statement's own has.
+fn own_type(t: &Value) -> Option<&str> {
     t["label"].as_str().filter(|l| l.contains('.'))
 }
 
 /// JSON of any shape as its text, which `null` is one of.
 const JSON_TEXT: &str = ".Ok(v.encode())";
 
-/// Whether a value that can be null is an `Option`, and not of a type that holds a null itself.
-fn optional(name: &str, reader: &Reader, nullable: bool) -> bool {
-    nullable && name != ANY_JSON && name != "sql.Val" && !matches!(reader, Reader::Over(body) if body == JSON_TEXT)
+/// The reader of a struct in a document.
+fn reader(name: &str, reads: &str) -> String {
+    // Blood refuses a `try` nothing fails in.
+    let read = if reads.is_empty() { format!("    .Ok({name} {{}})\n") } else { format!("    try {{\n        {name} {{\n{reads}        }}\n    }}\n") };
+    format!("priv fn {name}.read(v: std.json.Value) -> Result<{name}, ReyloMisread> {{\n{read}}}\n")
+}
+
+/// The JSON of a member of a row, `ty`'s of a `t`, whose own null would arrive as SQL's, which `.None` is for.
+fn in_row(t: &Value, ty: &Ty) -> Option<String> {
+    let json = ty.json.clone()?;
+    let null = kind(t) == "json" && (ty.blood == ANY_JSON || ty.blood == "str" || ty.blood.starts_with("Option<"));
+    Some(if null { format!("reylo_document({json}, ~)?") } else { json })
 }
 
 fn null_or(reader: &Reader) -> Reader {
     Reader::Over(reader.given_to("reylo_null", "v"))
+}
+
+/// Whether a value in a document is read as whatever JSON is there.
+fn any_json(name: &str, reader: &Reader) -> bool {
+    name == ANY_JSON || matches!(reader, Reader::Over(body) if body == JSON_TEXT)
+}
+
+/// A value of a document's slot: an `Option` where it can be null, and not of a type that holds a null itself.
+fn slotted(slot: &Value, (name, reader): (String, Reader)) -> (String, Reader) {
+    if slot["nullable"] == true && name != "sql.Val" && !any_json(&name, &reader) { (format!("Option<{name}>"), null_or(&reader)) } else { (name, reader) }
+}
+
+/// An array of JSON in a composite, whose nulls are `.None` as a member's are.
+fn holed(t: &Value, (name, reader): (String, Reader)) -> (String, Reader) {
+    let holds = kind(t) == "array" && kind(&t["element"]["type"]) == "json" && t["element"]["nullable"] == true;
+    let one = match name.as_str() {
+        "Vec<std.json.Value>" if holds => Reader::Over(".Ok(v.clone())".into()),
+        "Vec<str>" if holds => Reader::Over(JSON_TEXT.into()),
+        _ => return (name, reader),
+    };
+    (name.replace("Vec<", "Vec<Option<").replace('>', ">>"), Reader::Over(null_or(&one).given_to("reylo_items", "v")))
 }
 
 /// A scalar in a document. Postgres writes one as the text an array of its type has, a number and a
@@ -192,11 +250,10 @@ fn leaf(dialect: Dialect, t: &Value, ty: &Ty) -> Result<(String, Reader), String
         (Dialect::Postgres, _) => ("reylo_leaf", ty.element.as_ref()),
         _ => ("reylo_cell", Some(&ty.read)),
     };
-    let one = match read {
+    let one = match read.and_then(|read| read.once("c")) {
         Some(_) if ty.blood == "sql.Val" => ".Ok(c.clone())".into(),
-        Some(Read::FromVal) => "try { sql.FromVal.from_val(c)? }".into(),
-        Some(Read::By(helper)) => format!("try {{ {helper}(c)? }}"),
-        _ => return Err("no Blood type for a value in the JSON it builds: cast it to text".into()),
+        Some(one) => format!("try {{ {one} }}"),
+        None => return Err("no Blood type for a value in the JSON it builds: cast it to text".into()),
     };
     Ok((ty.blood.clone(), Reader::Over(format!("{cell}(v) {{ c => {one} }}"))))
 }
@@ -238,6 +295,55 @@ fn postgres(t: &Value, codecs: &BloodCodecs) -> Ty {
         }
         // The driver hands every other type over as the text Postgres writes.
         _ => text(),
+    }
+}
+
+/// A value of a row's member, held to the precision its type is written with, since Postgres would
+/// round it to that: a decimal past it is refused, and a time is cut. Text past its type's size is refused too,
+/// since Postgres would cut the spaces there.
+fn held_to(t: &Value, ty: Ty) -> Ty {
+    let t = physical(t);
+    let Some(text) = ty.text.clone() else { return ty };
+    let own = ty.blood != "str";
+    let text = match (kind(t), t["precision"].as_i64()) {
+        ("decimal", Some(precision)) => format!("reylo_scaled({text}, {precision}, {}, ~)?", t["max_scale"].as_i64().unwrap_or_default()),
+        ("string", _) => match (most(t), t["label"].as_str()) {
+            (Some(most), _) => format!("reylo_within({text}, {most}, ~)?"),
+            // Two of Postgres's own, whose sizes are in bytes.
+            (None, Some("name")) => format!("reylo_within_bytes({text}, 63, ~)?"),
+            (None, Some("char" | "\"char\"")) => format!("reylo_within_bytes({text}, 1, ~)?"),
+            _ => return ty,
+        },
+        ("opaque", _) if t["label"] == "money" => match own {
+            true => text.replace('@', "reylo_money_held(@, ~)?"),
+            false => format!("reylo_money_within({text}, ~)?"),
+        },
+        ("time" | "datetime" | "instant" | "duration", _) => match (digits_of(t), own) {
+            // Blood's own types are cut to a microsecond already.
+            (6, true) => return ty,
+            (digits, true) if kind(t) == "duration" => {
+                let unit = 10_u32.pow(6 - digits);
+                format!("\"${{@.ns / {} * {unit}}} microseconds\"", 1000 * unit)
+            }
+            (digits, true) => format!("reylo_cut({text}, {digits})"),
+            (digits, false) => format!("reylo_cut_text({text}, {digits}, ~)?"),
+        },
+        _ => return ty,
+    };
+    Ty { json: Some(format!("std.json.encode({text})")), text: Some(text), ..ty }
+}
+
+/// The characters a text's type keeps, or the bytes of a binary one: 4 of a `varchar(4)` and a `char(4)`.
+fn most(t: &Value) -> Option<u64> {
+    t["size"]["max"].as_u64().or(t["size"]["exact"].as_u64())
+}
+
+/// The digits of a second a time's type keeps, from its tick: 3 of `1/1000`.
+fn digits_of(t: &Value) -> u32 {
+    match t["tick"].as_str() {
+        Some("1") => 0,
+        Some(tick) => tick.strip_prefix("1/1").map_or(6, |zeros| (zeros.len() as u32).min(6)),
+        None => 6,
     }
 }
 
@@ -289,10 +395,17 @@ fn sqlite(t: &Value, codecs: &BloodCodecs) -> Ty {
             Some(d) if ["CHAR", "CLOB", "TEXT"].iter().any(|n| d.contains(n)) => text(),
             Some(d) if d.contains("BLOB") => blob(),
             Some(d) if ["REAL", "FLOA", "DOUB"].iter().any(|n| d.contains(n)) => real(),
+            _ if numeric(t) => Ty { bind: "reylo_numeric(@, ~)?".into(), ..Ty::val() }.with_json("reylo_val_json(reylo_numeric(@.clone(), ~)?, ~)?"),
             _ => Ty::val(),
         },
         _ => Ty::val(),
     }
+}
+
+/// Whether a SQLite value is a number of either kind, as what a cast to `numeric` takes is.
+fn numeric(t: &Value) -> bool {
+    let members = items(&t["members"]);
+    !members.is_empty() && members.iter().all(|m| matches!(kind(m), "integer" | "float"))
 }
 
 /// Whether a SQLite column is declared a date, a time or a UUID, each of which it can hold in more
@@ -355,21 +468,20 @@ impl Module {
             // The member's type carries its affinity, NUMERIC for a date, and `written` the name it was given.
             let formed = dialect == Dialect::Sqlite && param["members"][i]["written"].as_str().is_some_and(sqlite_formed);
             self.written = param["members"][i].get("schema").cloned();
-            let ty = if formed { text() } else { self.ty(dialect, &member["type"], &format!("{name}{}", titled(&plain)), raw)? };
-            let mut json = ty.json.clone().ok_or_else(|| format!("{raw}: no Blood value for its type in ::rows"))?;
-            // A document that is JSON's null would arrive as SQL's, which `.None` is for.
-            if kind(&member["type"]) == "json" && (ty.blood == ANY_JSON || ty.blood == "str" || ty.blood.starts_with("Option<")) {
-                json = format!("reylo_document({json}, ~)?");
-            }
-            // What refuses a value names the query and the member.
-            let json = json.replace('~', &format!("{}, {}", literal(&self.source), literal(raw)));
+            self.member = true;
+            let ty = if formed { Ok(text()) } else { self.ty(dialect, &member["type"], &format!("{name}{}", titled(&plain)), raw) };
+            self.member = false;
+            let ty = ty?;
+            let json = in_row(&member["type"], &ty).ok_or_else(|| format!("{raw}: no Blood value for its type in ::rows"))?;
+            // What refuses a value names the query and the member, either of which can hold an `@`.
+            let sent = |value: &str| json.replace('@', value).replace('~', &format!("{}, {}", literal(&self.source), literal(raw)));
             let (optional, nullable) = (member["optional"] == true, member["nullable"] == true);
             let value = format!("v.{id}");
             let (spelled, sent) = if optional || nullable {
                 let none = if optional { ".None" } else { ".Some(\"null\")" };
-                (format!("Option<{}>", ty.blood), format!("match {value} {{ .Some(x) => Option.Some({}), .None => {none} }}", json.replace('@', "x")))
+                (format!("Option<{}>", ty.blood), format!("match {value} {{ .Some(x) => Option.Some({}), .None => {none} }}", sent("x")))
             } else {
-                (ty.blood.clone(), format!("Option.Some({})", json.replace('@', &value)))
+                (ty.blood.clone(), format!("Option.Some({})", sent(&value)))
             };
             if optional && !nullable {
                 fields.push_str("    /// `.None` leaves the column's default.\n");
@@ -390,7 +502,7 @@ impl Module {
         let pg = dialect == Dialect::Postgres;
         Ok(match kind(t) {
             // A Postgres enum type of one label is one still, and a CHECK's one value is text.
-            "enum" | "literal" if kind(&t["type"]) == "string" && (kind(t) == "enum" || enum_type(t).is_some()) => self.enumeration(t, column)?,
+            "enum" | "literal" if kind(&t["type"]) == "string" && (kind(t) == "enum" || own_type(t).is_some()) => self.enumeration(t, column)?,
             "json" => {
                 let name = match self.written.take() {
                     Some(schema) => self.held(own, &schema, true)?,
@@ -411,32 +523,148 @@ impl Module {
             "json_encoded" => {
                 let value = &t["value"];
                 let (name, reader) = self.document(dialect, &value["type"], own, column)?;
-                Ty { null: optional(&name, &reader, value["nullable"] == true), ..Ty::new(&name, Read::Built(reader), "") }
+                Ty { null: value["nullable"] == true && name != "sql.Val" && !any_json(&name, &reader), ..Ty::new(&name, Read::Built(reader), "") }
             }
             "array" if pg && matches!(bare_name(t).as_str(), "vector" | "halfvec") => {
                 Ty::text("Vec<f32>", Read::By("reylo_vector"), "reylo_vector_text(@)", Read::By("reylo_vector"))
             }
             // An extension's type can be described as a list and written as something else, as pgvector's is.
             "array" if pg && bare_name(t).starts_with('_') => {
-                let nullable = t["element"]["nullable"] == true;
-                let element = self.ty(dialect, &t["element"]["type"], &format!("{own}Item"), column)?;
+                // A list of lists the statement writes is one array of two dimensions, whose type is its own lists' too. A
+                // domain's lists are values of the array.
+                let within = |slot: &Value| kind(&slot["type"]) == "array" && slot["type"]["label"] == t["label"];
+                let mut slot = &t["element"];
+                if within(slot) && !self.nested {
+                    return Err("it holds arrays inside an array: set `allow_nested_arrays: true` in .reylo.yaml, or build a list with json_agg".into());
+                }
+                while within(slot) {
+                    slot = &slot["type"]["element"];
+                }
+                let nullable = slot["nullable"] == true;
+                let element = self.ty(dialect, &slot["type"], &format!("{own}Item"), column)?;
+                // A list of a composite type's values, in a row that is JSON.
+                if let (true, "struct", None, Some(json)) = (self.member, kind(&t["element"]["type"]), &element.text, &element.json) {
+                    let one = if nullable { format!("match e {{ .Some(v) => {}, .None => \"null\" }}", json.replace('@', "v")) } else { json.replace('@', "e") };
+                    return Ok(Ty::new(&format!("Vec<{}>", element.name(&t["element"])), Read::FromVal, "").with_json(&format!("reylo_list([{one} for e in @])")));
+                }
                 let Some(text) = &element.text else { return Err("no Blood type for its elements: build a list with json_agg".into()) };
-                let one = if nullable { format!("match e {{ .Some(v) => Option.Some({}), .None => .None }}", text.replace('@', "v")) } else { format!("Option.Some({})", text.replace('@', "e")) };
+                let one = |e: &str| if nullable { format!("match {e} {{ .Some(v) => Option.Some({}), .None => .None }}", text.replace('@', "v")) } else { format!("Option.Some({})", text.replace('@', e)) };
+                // Blood refuses a `try` nothing fails in.
+                let given = |one: String| if one.contains(")?") { format!("try {{ {one} }}") } else { format!(".Ok({one})") };
                 let delimiter = delimiter_of(&t["element"]["type"]).unwrap_or(",");
-                let list = format!("reylo_array_text([{one} for e in @], \"{delimiter}\")");
-                let name = format!("Vec<{}>", element.name(&t["element"]));
+                // An array of JSON has one dimension, since JSON writes a list in it as an array's own.
+                let nested = self.nested && kind(&t["element"]["type"]) != "json" && element.element.as_ref().is_some_and(|read| read.once("c").is_some());
+                let (list, name) = match nested {
+                    true => (format!("reylo_nested_text(@, \"{delimiter}\", ~, {{ x => {} }})?", given(one("x"))), format!("Vec<Nested<{}>>", element.name(&t["element"]))),
+                    false => (format!("reylo_array_text([{} for e in @], \"{delimiter}\")", one("e")), format!("Vec<{}>", element.name(&t["element"]))),
+                };
                 let json = format!("std.json.encode({list})");
-                Ty::new(&name, Read::Elements { element: Box::new(element), nullable, delimiter }, &format!("sql.text({list})")).with_json(&json)
+                Ty::new(&name, Read::Elements { element: Box::new(element), nullable, delimiter, nested }, &format!("sql.text({list})")).with_json(&json)
             }
             // A geometric type is described by its parts, and `(1,2)` is how Postgres writes and reads it.
             "struct" if pg && geometric(t).is_some() => text(),
-            // Postgres writes a row as `(1,"a, b")`, which is no value of any field's type.
+            // A member of a `::row(…)` is JSON, whose keys the statement matches to the type's fields.
+            "struct" if pg && t["label"].is_string() && self.member => self.composite(dialect, t)?,
+            // Postgres writes a row as `(1,"a, b")`, its fields by their places alone.
             "struct" | "opaque" if pg && (kind(t) == "struct" || t["label"] == "record") => {
-                return Err("a row has no Blood type: build it with json_build_object".into());
+                return Err(format!("Postgres sends a row without its fields' names: write it as JSON, as to_json({column}), which has them"));
             }
+            "range" | "multirange" if pg && t["subtype"].is_object() => {
+                // A range over a composite type or an array is Postgres's text.
+                let member = std::mem::take(&mut self.member);
+                let bound = self.ty(dialect, &t["subtype"], own, column);
+                self.member = member;
+                let Ok(bound) = bound else { return Ok(self::text()) };
+                // A member's bound is held to the precision its own type has, a domain's or Postgres's microsecond.
+                let bound = if member { held_to(&t["subtype"], bound) } else { bound };
+                let Some(text) = &bound.text else { return Ok(self::text()) };
+                let one = text.replace('@', "x");
+                let written = |r: &str| match one.contains(")?") {
+                    true => format!("reylo_range_sent({r}, {{ x => try {{ {one} }} }})?"),
+                    false => format!("reylo_range_text({r}, {{ x => {one} }})"),
+                };
+                let (name, helper, text) = match kind(t) {
+                    "range" => (format!("Range<{}>", bound.blood), "reylo_range", written("@")),
+                    _ => (format!("Vec<Range<{}>>", bound.blood), "reylo_ranges", format!("reylo_braced([{} for r in @])", written("r"))),
+                };
+                let within = || Read::Within(helper, Box::new(bound.clone()));
+                Ty::text(&name, within(), &text, within())
+            }
+            _ if pg && self.member => held_to(t, postgres(t, &self.codecs)),
             _ if pg => postgres(t, &self.codecs),
             _ => sqlite(t, &self.codecs),
         })
+    }
+
+    /// What every query shares under a name, which is false where the name means something else.
+    fn share(&mut self, name: &str, text: String) -> bool {
+        if let Some(same) = self.shared.get(name) {
+            return *same == text;
+        }
+        if self.defined.contains_key(name) {
+            return false;
+        }
+        self.defined.insert(name.into(), text.clone());
+        self.shared.insert(name.into(), text);
+        true
+    }
+
+    /// A Postgres composite type's name as a struct's, its fields, and the JSON each is sent as.
+    /// Postgres lets each be null.
+    fn attributes(&mut self, dialect: Dialect, t: &Value) -> Result<(String, String, String), String> {
+        let mut name = pascal(&bare_name(t)).ok_or_else(|| format!("the type {} makes no Blood type's name: write its fields as members of their own", bare_name(t)))?;
+        if RESERVED_TYPES.contains(&name.as_str()) {
+            name.push_str("Value");
+        }
+        let (mut fields, mut members, mut seen) = (String::new(), String::new(), BTreeSet::new());
+        for field in items(&t["fields"]) {
+            let raw = field["name"].as_str().unwrap_or_default();
+            let (id, plain) = plain(raw, &mut seen).ok_or_else(|| format!("the field {raw:?} makes no field's name: name it with letters, digits and _"))?;
+            let outer = std::mem::replace(&mut self.member, true);
+            let ty = self.ty(dialect, &field["type"], &format!("{name}{}", titled(&plain)), raw);
+            self.member = outer;
+            let ty = ty?;
+            let json = in_row(&field["type"], &ty).ok_or_else(|| format!("{raw}: no Blood value for its type in a row"))?;
+            // What refuses a value names the field after the member it is in, as `home.zip`.
+            let json = json.replace('@', "x").replace('~', &format!("query, \"${{at}}{}", &quoted(&format!(".{raw}"))[1..]));
+            fields.push_str(&format!("{}    pub {id}: Option<{}>,\n", comment(field), ty.blood));
+            members.push_str(&format!("        ({}, .Some(match v.{id} {{ .Some(x) => {json}, .None => \"null\" }})),\n", literal(raw)));
+        }
+        Ok((name, fields, members))
+    }
+
+    /// The struct of a Postgres composite type, one for every query that has it.
+    fn composite(&mut self, dialect: Dialect, t: &Value) -> Result<Ty, String> {
+        let (name, fields, members) = self.attributes(dialect, t)?;
+        let (fails, raised) = if members.contains(")?") { (" fails { Unreadable }", "?") } else { ("", "") };
+        let definition = format!("/// Postgres's type `{}`.\n@derive(Eq, Show)\npub struct {name} {{\n{fields}}}\n", t["label"].as_str().unwrap_or_default());
+        let json = format!("priv fn {name}.json(v: {name}, query: str, at: str) -> str{fails} {{\n    reylo_object([\n{members}    ])\n}}\n");
+        if !self.share(&name, definition) || self.sending && !self.share(&format!("{name}.json"), json) {
+            return Err(format!("another type is named {name}: write one of the two queries with another --out, or read one as a json_build_object(…) of its columns"));
+        }
+        Ok(Ty::new(&name, Read::FromVal, "").with_json(&format!("@.json(~){raised}")))
+    }
+
+    /// The struct a document has of a composite type, which a `::row(…)` takes too. A table's row
+    /// has a type of the table's name, and is its document's own where a column can't be null, or
+    /// where JSON has another form of one.
+    fn attributed(&mut self, dialect: Dialect, t: &Value) -> Result<Option<(String, Reader)>, String> {
+        if dialect != Dialect::Postgres || own_type(t).is_none() || items(&t["fields"]).iter().any(|field| field["nullable"] != true) {
+            return Ok(None);
+        }
+        let before = (self.shared.clone(), self.defined.clone(), self.own.clone());
+        let both = self.attributes(dialect, t).and_then(|(name, fields, _)| self.shape(dialect, t, &name, true).map(|shape| (name, fields, shape)));
+        if let Ok((name, fields, (read, reads))) = both {
+            if read == fields {
+                let named = format!("{name}.read");
+                if self.composite(dialect, t).is_err() || !self.share(&named, reader(&name, &reads)) {
+                    return Err(format!("another type is named {name}: write one of the two as a json_build_object(…) of its columns"));
+                }
+                return Ok(Some((name, Reader::Named(named))));
+            }
+        }
+        (self.shared, self.defined, self.own) = before;
+        Ok(None)
     }
 
     /// An enum of text, one for every query that has it, so that a value one reads another takes: a
@@ -445,7 +673,7 @@ impl Module {
     fn enumeration(&mut self, t: &Value, column: &str) -> Result<Ty, String> {
         let values = if kind(t) == "literal" { std::slice::from_ref(t) } else { items(&t["values"]) };
         let labels: Vec<&str> = values.iter().filter_map(|v| v["value"].as_str()).collect();
-        let label = enum_type(t);
+        let label = own_type(t);
         let own = label.and_then(|_| pascal(&bare_name(t)));
         let mut name = own.or_else(|| pascal(column)).ok_or_else(|| format!("the values of {column:?} make no type's name: alias the column"))?;
         // An enum type named `option` can't be renamed by an alias.
@@ -460,15 +688,12 @@ impl Module {
         let definition = format!(
             "{from}@derive(Copy, Eq, Show)\npub enum {name} {{\n{list}}}\n\n/// The value as the database has it.\npub fn {name}.label(v: {name}) -> str {{\n    match v {{\n{writes}    }}\n}}\n\nimpl sql.FromVal for {name} {{\n    fn from_val(v: sql.Val) -> Self fails {{ sql.Error }} {{\n        let .Some(s) = v.as_str() else {{ fail sql.Error.Decode }}\n        match s {{\n{reads}            _ => fail sql.Error.Decode,\n        }}\n    }}\n}}\n\nimpl sql.ToVal for {name} {{\n    fn to_val(v: Self) -> sql.Val fails {{ sql.Error }} {{ sql.text(v.label()) }}\n}}\n"
         );
-        match self.shared.get(&name) {
-            Some(same) if *same == definition => {}
-            None if !self.defined.contains_key(&name) => {
-                self.defined.insert(name.clone(), definition.clone());
-                self.shared.insert(name.clone(), definition);
-            }
+        if !self.share(&name, definition) {
             // An alias names a list of values, and never a Postgres enum type.
-            _ if label.is_some() => return Err(format!("another query has a different {name}: write one of the two with another --out")),
-            _ => return Err(format!("another query has a different {name}: alias this column, or rename the parameter, as `status as order_status`")),
+            return Err(match label {
+                Some(_) => format!("another query has a different {name}: write one of the two with another --out"),
+                None => format!("another query has a different {name}: alias this column, or rename the parameter, as `status as order_status`"),
+            });
         }
         Ok(Ty { copy: true, ..Ty::text(&name, Read::FromVal, "@.label()", Read::FromVal) })
     }
@@ -488,7 +713,10 @@ impl Module {
                 if name == ANY_JSON { any() } else { (name.clone(), Reader::Over(format!("reylo_described<{name}>(v)"))) }
             }
             "json" | "null" | "never" | "unknown" => any(),
-            "struct" if !pg || geometric(t).is_none() => self.built(dialect, t, own)?,
+            "struct" if !pg || geometric(t).is_none() => match self.attributed(dialect, t)? {
+                Some(shared) => shared,
+                None => self.built(dialect, t, own)?,
+            },
             // PostGIS and hstore write JSON of a form of their own, which is no text of theirs.
             "map" if t["label"].is_string() => any(),
             "geometry" if bare_name(t) == "geometry" => any(),
@@ -499,8 +727,22 @@ impl Module {
             }
             // A list the statement builds, or an array of Postgres's, whose other types write a text.
             "array" if t["label"].is_null() || pg && bare_name(t).starts_with('_') => {
-                let (name, reader) = self.place(dialect, &t["element"], &format!("{own}Item"), column)?;
-                (format!("Vec<{name}>"), Reader::Over(reader.given_to("reylo_items", "v")))
+                let element = &t["element"]["type"];
+                let one = self.document(dialect, element, &format!("{own}Item"), column)?;
+                // An array of JSON has one dimension, as has one of a domain over an array, whose own lists
+                // JSON writes alike, and a row takes one list alone of a composite type's values.
+                let flat = match kind(element) {
+                    "json" => true,
+                    "array" => bare_name(element).starts_with('_'),
+                    "struct" => geometric(element).is_none(),
+                    _ => any_json(&one.0, &one.1),
+                };
+                let (name, reader) = slotted(&t["element"], one);
+                if self.nested && t["label"].is_string() && !flat {
+                    (format!("Vec<Nested<{name}>>"), Reader::Over(reader.given_to("reylo_deep", "v")))
+                } else {
+                    (format!("Vec<{name}>"), Reader::Over(reader.given_to("reylo_items", "v")))
+                }
             }
             // Blood compares and shows a tuple of two to four.
             "tuple" if t["rest"].is_null() && items(&t["optional_elements"]).is_empty() && (2..=4).contains(&items(&t["elements"]).len()) => {
@@ -520,7 +762,7 @@ impl Module {
                 if members.iter().all(|m| self.written_as_text(dialect, m)) { leaf(dialect, t, &self::text())? } else { any() }
             }
             // One label a test of the statement left, or the only one there is: the type doesn't say.
-            "literal" if enum_type(t).is_some() => leaf(dialect, t, &self::text())?,
+            "literal" if own_type(t).is_some() => leaf(dialect, t, &self::text())?,
             // A list of values is named after its place, since one key can have others elsewhere: only a
             // column's or a parameter's takes the short name, which an alias can change.
             "enum" if kind(&t["type"]) == "string" => {
@@ -544,14 +786,20 @@ impl Module {
         }
     }
 
-    /// The type of a slot of a document, which holds JSON's null where it can be null.
     fn place(&mut self, dialect: Dialect, slot: &Value, own: &str, column: &str) -> Result<(String, Reader), String> {
-        let (name, reader) = self.document(dialect, &slot["type"], own, column)?;
-        Ok(if optional(&name, &reader, slot["nullable"] == true) { (format!("Option<{name}>"), null_or(&reader)) } else { (name, reader) })
+        Ok(slotted(slot, self.document(dialect, &slot["type"], own, column)?))
     }
 
-    /// The struct of an object the statement built, or of a composite type's fields, with its reader.
+    /// The struct of an object the statement built, with its reader.
     fn built(&mut self, dialect: Dialect, t: &Value, name: &str) -> Result<(String, Reader), String> {
+        let (fields, reads) = self.shape(dialect, t, name, false)?;
+        self.define(name, format!("@derive(Eq, Show)\npub struct {name} {{\n{fields}}}\n\n{}", reader(name, &reads)))?;
+        Ok((name.into(), Reader::Named(format!("{name}.read"))))
+    }
+
+    /// An object's fields, as a struct has them and as its reader reads them. A composite's are each
+    /// an `Option`, JSON of any shape too, as a `::row(…)` takes them.
+    fn shape(&mut self, dialect: Dialect, t: &Value, name: &str, composite: bool) -> Result<(String, String), String> {
         let mut fields = String::new();
         let mut reads = String::new();
         let mut seen = BTreeSet::new();
@@ -568,16 +816,15 @@ impl Module {
                     false => (format!("Option<{ty}>"), reader.given_to("reylo_maybe", &args)),
                 }
             } else {
-                let (ty, reader) = self.place(dialect, slot, &of, key)?;
+                let one = self.document(dialect, &slot["type"], &of, key)?;
+                let one = if composite { holed(&slot["type"], one) } else { one };
+                let (ty, reader) = if composite { (format!("Option<{}>", one.0), null_or(&one.1)) } else { slotted(slot, one) };
                 (ty, reader.given_to("reylo_key", &args))
             };
             fields.push_str(&format!("{}    pub {id}: {ty},\n", comment(slot)));
             reads.push_str(&format!("            {id}: {read}?,\n"));
         }
-        // Blood refuses a `try` nothing fails in.
-        let read = if reads.is_empty() { format!("    .Ok({name} {{}})\n") } else { format!("    try {{\n        {name} {{\n{reads}        }}\n    }}\n") };
-        self.define(name, format!("@derive(Eq, Show)\npub struct {name} {{\n{fields}}}\n\npriv fn {name}.read(v: std.json.Value) -> Result<{name}, ReyloMisread> {{\n{read}}}\n"))?;
-        Ok((name.into(), Reader::Named(format!("{name}.read"))))
+        Ok((fields, reads))
     }
 
     /// The Blood type of the JSON a schema describes, whose structs and enums are the query's own.
@@ -828,6 +1075,8 @@ mod tests {
         assert!(blob.contains("Option.Some(std.json.encode(std.enc.hex_str(v.v.view_of())))"), "{blob}");
         assert_eq!(bind, "sql.text(reylo_list([e.json() for e in p.list]))");
         let (number, bind) = rows(json!({"kind": "union", "label": "NUMERIC"}));
+        let (cast, _) = rows(json!({"kind": "union", "label": "NUMERIC", "members": [{"kind": "integer", "bits": 64}, {"kind": "float"}]}));
+        assert!(cast.contains(r#"Option.Some(reylo_val_json(reylo_numeric(v.v.clone(), "queries/add.sql", "v")?, "queries/add.sql", "v")?)"#), "{cast}");
         assert!(number.contains(r#"Option.Some(reylo_val_json(v.v, "queries/add.sql", "v")?)"#) && number.contains("-> str fails { Unreadable }"), "{number}");
         assert_eq!(bind, "sql.text(reylo_list([e.json()? for e in p.list]))");
         assert!(rows(json!({"kind": "json", "label": "jsonb"})).0.contains(r#"Option.Some(reylo_document(std.json.encode(v.v), "queries/add.sql", "v")?)"#));
@@ -1049,8 +1298,143 @@ mod tests {
             json!({"kind": "array", "label": "_record", "element": {"type": {"kind": "opaque", "label": "record"}}}),
         ] {
             let refused = Module::default().ty(Dialect::Postgres, &t, "FeedPairs", "pairs").map(|ty| ty.blood);
-            assert!(refused.unwrap_err().contains("json_build_object"), "{t}");
+            assert!(refused.unwrap_err().ends_with("write it as JSON, as to_json(pairs), which has them"), "{t}");
         }
+    }
+
+    #[test]
+    fn a_composite_type_is_one_struct_which_json_gives_and_a_row_takes() {
+        let text = json!({"kind": "string", "label": "text"});
+        let address = json!({"kind": "struct", "label": "public.address", "fields": [{"name": "street", "type": text, "nullable": true}, {"name": "at", "type": {"kind": "instant", "label": "timestamptz"}, "nullable": true}]});
+        let contact = json!({"kind": "struct", "label": "public.contact", "fields": [{"name": "home", "type": address, "nullable": true}, {"name": "meta", "type": {"kind": "json", "label": "jsonb"}, "nullable": true}]});
+        // A path can hold the marks a value and a place are written over.
+        let mut module = Module { source: "~old/@/add.sql".into(), ..Default::default() };
+        let of = json!({"name": "places", "members": [{"written": "contact"}, {"written": "address[]"}], "type": {"kind": "array", "element": {"type": {"kind": "struct", "fields": [
+            {"name": "who", "type": contact, "nullable": true}, {"name": "others", "type": {"kind": "array", "label": "public._address", "element": {"type": address, "nullable": true}}},
+        ]}}}});
+        module.param(Dialect::Postgres, &of, "Add").unwrap();
+        assert_eq!(module.shared["Address"], "/// Postgres's type `public.address`.\n@derive(Eq, Show)\npub struct Address {\n    pub street: Option<str>,\n    pub at: Option<std.time.Timestamp>,\n}\n");
+        let item = &module.defined["AddItem"];
+        assert!(item.contains("    pub who: Option<Contact>,\n    pub others: Vec<Option<Address>>,\n"), "{item}");
+        assert!(item.contains(r#"Option.Some(x.json("~old/@/add.sql", "who")?)"#), "{item}");
+        assert!(item.contains(r#"reylo_list([match e { .Some(v) => v.json("~old/@/add.sql", "others"), .None => "null" } for e in v.others])"#), "{item}");
+        // A refusal names the field after what it is in, and JSON's null would be stored as SQL's.
+        let json = &module.shared["Contact.json"];
+        assert!(json.contains(r#"x.json(query, "${at}.home")"#) && json.contains(r#"reylo_document(std.json.encode(x), query, "${at}.meta")?"#), "{json}");
+        for t in [&address, &contact] {
+            let name = pascal(&bare_name(t)).unwrap();
+            assert_eq!(built(&mut module, Dialect::Postgres, json!({"type": t})), (name.clone(), format!("reylo_built(v, {name}.read)?")));
+        }
+        assert!(module.shared["Contact"].contains("    pub meta: Option<std.json.Value>,\n"));
+    }
+
+    #[test]
+    fn a_table_s_row_is_its_document_s_own_and_leaves_no_type_of_its_name() {
+        let int = json!({"kind": "integer", "bits": 32, "label": "int4"});
+        let row = |label: &str, field: Value| json!({"type": {"kind": "struct", "label": label, "fields": [field]}});
+        let mut module = Module::default();
+        module.ty(Dialect::Postgres, &checked(&["paid", "due"]), "GetStatus", "status").unwrap();
+        for one in [
+            row("public.orders", json!({"name": "id", "type": int})),
+            row("archive.orders", json!({"name": "id", "type": int, "nullable": false})),
+            // Another table's list of values, and a type JSON has a form of its own for.
+            row("public.posts", json!({"name": "status", "type": checked(&["draft"]), "nullable": true})),
+            row("public.spots", json!({"name": "at", "type": {"kind": "geometry", "label": "public.geometry"}, "nullable": true})),
+            row("public.\"日本\"", json!({"name": "id", "type": int, "nullable": true})),
+            // A row of the statement's own, which has no type a schema holds.
+            row("record", json!({"name": "id", "type": int, "nullable": true})),
+        ] {
+            module.defined.remove("GetDoc");
+            assert_eq!(built(&mut module, Dialect::Postgres, one.clone()).0, "GetDoc", "{one}");
+        }
+        assert_eq!(module.shared.keys().collect::<Vec<_>>(), ["GetDocStatus", "Status"]);
+    }
+
+    #[test]
+    fn a_member_is_held_to_the_precision_its_type_is_written_with() {
+        let numeric = json!({"kind": "decimal", "precision": 5, "min_scale": 2, "max_scale": 2, "label": "numeric"});
+        let at = |tick: &str| json!({"kind": "instant", "label": "timestamptz", "tick": tick});
+        let of = |codecs: BloodCodecs, t: &Value| {
+            let mut module = Module { codecs, member: true, nested: true, ..Default::default() };
+            module.ty(Dialect::Postgres, t, "Add", "v").unwrap().json.unwrap()
+        };
+        let own = BloodCodecs::default;
+        let text = || BloodCodecs { instant: Some(BloodInstant::Text), duration: Some(BloodDuration::Typed), ..Default::default() };
+        assert_eq!(of(own(), &numeric), "std.json.encode(reylo_scaled(@.to_str(), 5, 2, ~)?)");
+        assert_eq!(of(own(), &json!({"kind": "decimal", "label": "numeric"})), "std.json.encode(@.to_str())");
+        assert_eq!(of(own(), &at("1/1000")), "std.json.encode(reylo_cut(\"${reylo_datetime_text(std.time.utc(@))}Z\", 3))");
+        assert_eq!(of(own(), &at("1/1000000")), "std.json.encode(\"${reylo_datetime_text(std.time.utc(@))}Z\")");
+        assert_eq!(of(text(), &at("1")), "std.json.encode(reylo_cut_text(@.clone(), 0, ~)?)");
+        assert_eq!(of(text(), &json!({"kind": "duration", "label": "interval", "tick": "1/1000"})), "std.json.encode(\"${@.ns / 1000000 * 1000} microseconds\")");
+        let list = json!({"kind": "array", "label": "_numeric", "element": {"type": numeric}});
+        assert_eq!(of(own(), &list), "std.json.encode(reylo_nested_text(@, \",\", ~, { x => try { Option.Some(reylo_scaled(x.to_str(), 5, 2, ~)?) } })?)");
+        let range = json!({"kind": "range", "label": "tstzrange", "subtype": at("1/1000000")});
+        assert_eq!(of(text(), &range), "std.json.encode(reylo_range_sent(@, { x => try { reylo_cut_text(x.clone(), 6, ~)? } })?)");
+        // A range's bound has its own type's precision, a domain's where it is one.
+        let bounds = |kind: &str| json!({"kind": kind, "label": "public.prices", "subtype": numeric});
+        assert_eq!(of(own(), &bounds("range")), "std.json.encode(reylo_range_sent(@, { x => try { reylo_scaled(x.to_str(), 5, 2, ~)? } })?)");
+        assert_eq!(of(own(), &bounds("multirange")), "std.json.encode(reylo_braced([reylo_range_sent(r, { x => try { reylo_scaled(x.to_str(), 5, 2, ~)? } })? for r in @]))");
+        let money = json!({"kind": "opaque", "label": "money"});
+        assert_eq!(of(own(), &money), "std.json.encode(reylo_money_text(reylo_money_held(@, ~)?))");
+        assert_eq!(of(BloodCodecs { decimal: Some(BloodDecimal::Text), ..Default::default() }, &money), "std.json.encode(reylo_money_within(@.clone(), ~)?)");
+        for size in [json!({"max": 4}), json!({"exact": 4})] {
+            assert_eq!(of(own(), &json!({"kind": "string", "size": size, "label": "varchar"})), "std.json.encode(reylo_within(@.clone(), 4, ~)?)");
+        }
+        // A parameter of its own takes a column's rounding, as in any other client.
+        assert_eq!(Module::default().ty(Dialect::Postgres, &numeric, "Add", "v").unwrap().json.unwrap(), "std.json.encode(@.to_str())");
+    }
+
+    #[test]
+    fn a_list_of_lists_a_statement_writes_is_one_array() {
+        let list = |label: &str, element: Value| json!({"kind": "array", "label": label, "element": {"type": element}});
+        let row = list("_int4", json!({"kind": "integer", "bits": 32, "label": "int4"}));
+        let of = |nested: bool, t: &Value| Module { nested, ..Default::default() }.ty(Dialect::Postgres, t, "Cells", "cells").map(|ty| ty.blood);
+        assert_eq!(of(true, &list("_int4", list("_int4", row.clone()))).unwrap(), "Vec<Nested<i32>>");
+        assert!(of(false, &list("_int4", row.clone())).unwrap_err().contains("allow_nested_arrays"));
+        // An array of a domain's lists holds each as a value.
+        assert!(of(true, &list("public._ints", row)).is_err());
+    }
+
+    #[test]
+    fn a_required_value_of_any_kind_is_no_null() {
+        let number = json!({"kind": "union", "label": "NUMERIC", "members": [{"kind": "integer"}, {"kind": "float"}]});
+        let sent = |of: Value| Module::default().param(Dialect::Sqlite, &of, "Max").unwrap().param(&of, "p.max").1;
+        assert_eq!(sent(json!({"name": "max", "type": number})), "reylo_given(reylo_numeric(p.max.to_owned(), ~)?, ~)?");
+        assert_eq!(sent(json!({"name": "max", "type": number, "nullable": true})), "reylo_numeric(p.max.to_owned(), ~)?");
+        assert!(!sent(json!({"name": "max", "type": {"kind": "unknown"}})).contains("reylo_given"));
+    }
+
+    #[test]
+    fn an_array_nests_where_the_project_says_so() {
+        let array = json!({"kind": "array", "label": "_int4", "element": {"type": {"kind": "integer", "bits": 32}, "nullable": true}});
+        let mut module = Module { nested: true, ..Default::default() };
+        let ty = module.ty(Dialect::Postgres, &array, "Cells", "cells").unwrap();
+        assert_eq!(ty.blood, "Vec<Nested<Option<i32>>>");
+        assert_eq!(ty.read(&json!({}), "v"), "reylo_nested(v, ',', { c => try { if c is .Null { Option.None } else { Option.Some(reylo_int(c)?) } } })?");
+        assert_eq!(ty.param(&json!({}), "p.cells"), ("[Nested<Option<i32>>]".into(), "sql.text(reylo_nested_text(p.cells, \",\", ~, { x => .Ok(match x { .Some(v) => Option.Some(\"${v}\"), .None => .None }) })?)".into()));
+        assert_eq!(built(&mut module, Dialect::Postgres, json!({"type": array})).0, "Vec<Nested<Option<i32>>>");
+        // JSON writes a list in an array of JSON as it writes an array's own, so that has one dimension.
+        let docs = json!({"kind": "array", "label": "_jsonb", "element": {"type": {"kind": "json", "label": "jsonb"}, "nullable": true}});
+        assert_eq!(module.ty(Dialect::Postgres, &docs, "Docs", "docs").unwrap().blood, "Vec<Option<std.json.Value>>");
+        assert_eq!(built(&mut module, Dialect::Postgres, json!({"type": docs})).0, "Vec<std.json.Value>");
+        // An array of a domain over one holds each as text, which no reader here splits, and as a list in JSON.
+        let of = json!({"kind": "array", "label": "public._cells", "element": {"type": array}});
+        assert!(Module::default().ty(Dialect::Postgres, &of, "Cells", "cells").is_err());
+        assert_eq!(built(&mut module, Dialect::Postgres, json!({"type": of})).0, "Vec<Vec<Nested<Option<i32>>>>");
+        // A list the statement builds is as deep as it says.
+        assert_eq!(built(&mut module, Dialect::Postgres, json!({"type": {"kind": "array", "element": {"type": {"kind": "integer", "bits": 32}}}})).0, "Vec<i32>");
+    }
+
+    #[test]
+    fn a_range_s_bounds_are_read_and_written_as_their_own_type_is() {
+        let range = |kind: &str| json!({"kind": kind, "subtype": {"kind": "date", "infinity": true}});
+        let of = |t: Value| Module::default().ty(Dialect::Postgres, &t, "Days", "days").unwrap();
+        assert_eq!(of(range("range")).blood, "Range<std.time.Date>");
+        assert_eq!(of(range("range")).read(&json!({}), "v"), "reylo_range(v, { c => try { reylo_date(c)? } })?");
+        assert_eq!(of(range("range")).param(&json!({}), "p.days"), ("view Range<std.time.Date>".into(), "sql.text(reylo_range_text(p.days, { x => std.time.format_date(x) }))".into()));
+        assert_eq!(of(range("multirange")).blood, "Vec<Range<std.time.Date>>");
+        assert_eq!(of(json!({"kind": "range", "label": "public.span", "subtype": {"kind": "struct", "label": "public.address", "fields": []}})).blood, "str");
+        assert_eq!(built(&mut Module::default(), Dialect::Postgres, json!({"type": range("range")})).1, "reylo_built(v) { v => reylo_leaf(v) { c => try { reylo_range(c, { c => try { reylo_date(c)? } })? } } }?");
     }
 
     #[test]
