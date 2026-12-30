@@ -973,7 +973,7 @@ mod tests {
             write(".env.new", "DATABASE_URL=postgres://u@ether/app\n");
             std::fs::rename(repo.join(".env.new"), repo.join(".env")).unwrap();
             is("another of its length in its place", &[], "postgres://u@ether/app");
-            write(".env.local", "DATABASE_URL=postgres://u@local/app\n");
+            write(".env.local", "DATABASE_URL=postgres://u@local/app\nSERVER=local\n");
             is("an env file that was missing", &[], "postgres://u@local/app");
             write(".reylo.yaml", "direct_url: postgres://u@written/app\n");
             is("the project file edited", &[], "postgres://u@written/app");
@@ -984,6 +984,9 @@ mod tests {
             let set = |value| [named[0], ("NAMED", value)];
             is("and edited", &set("postgres://u@one/app"), "postgres://u@one/app");
             is("a variable it names", &set("postgres://u@two/app"), "postgres://u@two/app");
+            write("named.yaml", "direct_url: ${UNSET_TEST_URL:-postgres://u@${SERVER}/${NAMED}}\n");
+            is("a fallback that reads an env file too", &set("one"), "postgres://u@local/one");
+            is("and a variable in it", &set("two"), "postgres://u@local/two");
             write("app/.env", "DATABASE_URL=postgres://u@crate/app\n");
             write("app/reylo/schema.sql", "");
             is("a nearer project, by its schema", &[], "postgres://u@crate/app");

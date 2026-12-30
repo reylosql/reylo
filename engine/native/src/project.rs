@@ -400,11 +400,11 @@ impl Project {
     }
 
     /// Whether the database URL of `other` is this project's: the same settings and env files, and the
-    /// same values in the environment for the variables the URL names. What else a command in
-    /// `direct_url` may read is not compared.
+    /// same values for the variables the URL names. What else a command in `direct_url` may read is
+    /// not compared.
     #[doc(hidden)]
     pub fn same_url(&self, other: &Project) -> bool {
-        let named = |project: &Project| substitute::substitute(project.config.direct_url.as_deref().unwrap_or("${DATABASE_URL}"), &|name| project.env.get(name).cloned());
+        let named = |project: &Project| substitute::substitute(project.config.direct_url.as_deref().unwrap_or("${DATABASE_URL}"), &|name| project.found(name).map(|(value, _)| value));
         self.file == other.file && self.config == other.config && self.env_files == other.env_files && self.env_file_values == other.env_file_values && named(self) == named(other)
     }
 
