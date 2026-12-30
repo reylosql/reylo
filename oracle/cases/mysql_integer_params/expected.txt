@@ -1,9 +1,11 @@
 cast.sql: many (factor: int, least: bigint, tiny: tinyint, small: smallint, whole: bigint, n: int) -> { id: int }
+cast_compared.sql: many (n: bigint, m: tinyint) -> { id: int }
 compared.sql: many (tiny: tinyint, tiny_un: tinyint, small: smallint, small_un: smallint, medium: mediumint, medium_un: mediumint, whole: int, big: bigint, big_un: bigint, flag: tinyint(1)) -> { id: int }
 expression.sql: many (next: bigint, double: bigint, n: bigint, skip: bigint) -> { id: int }
+insert_join.sql: none (tiny: tinyint, big: bigint) -> {  }
 insert_select.sql: none (big: bigint, low: smallint, high: smallint) -> {  }
 removed.sql: none (big: bigint, small: smallint) -> {  }
-replace_with.sql: none (after: int, small: bigint, big_un: bigint) -> {  }
+replace_with.sql: none (after: int, small: smallint?, big_un: bigint) -> {  }
 update_join.sql: none (big: bigint, small: smallint?, whole: int, medium: bigint) -> {  }
 upsert_select.sql: none (id: int, big: bigint) -> {  }
 written.sql: none (id: int, tiny: tinyint, tiny_un: tinyint, small: smallint, small_un: smallint, medium: mediumint, medium_un: mediumint, whole: int, big: bigint, big_un: bigint, flag: tinyint(1)) -> {  }
