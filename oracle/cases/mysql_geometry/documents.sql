@@ -1,0 +1,1 @@
+select loc, route, json_object('loc', loc, 'route', route, 'area', area, 'shape', shape, 'anything', anything, 'stops', stops, 'paths', paths, 'regions', regions, 'collected', collected) as o from places

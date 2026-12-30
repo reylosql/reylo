@@ -19,3 +19,6 @@ create table places (
 create table corners (id int primary key, a point not null srid 0, b point not null srid 0);
 create view located as select id, loc from places;
 create view boxes as select id, st_makeenvelope(a, b) as box from corners;
+-- A view whose column takes another column's name is read by its definition, and one over it by both.
+create view swapped as select id, anything as loc, loc as anything, route as way from places;
+create view over_swapped as select id, loc as thing, anything as spot, way from swapped;

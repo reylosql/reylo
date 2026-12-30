@@ -610,8 +610,8 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         Some(Statement::Query(q)) => crate::mysql_shape::truths(q, raw.columns.len()),
         _ => Vec::new(),
     };
-    // The labels of the ENUM and SET columns a column reads through derived tables, WITH queries
-    // and UNIONs, which the prepare does not give (`mysql_labels`).
+    // The labels of the ENUM and SET columns, and the shape of the spatial ones, a column reads through derived
+    // tables, WITH queries and UNIONs, which the prepare does not give (`mysql_labels`).
     let traced_labels = match &parsed {
         // A set operation's own columns have no origin, but a side of it may still read a view.
         Some(Statement::Query(q)) => crate::mysql_labels::columns(q, &raw, Views::asked(host, read.as_ref())?.as_ref(), host)?,
@@ -1178,7 +1178,7 @@ fn prove_here(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host
     if read.is_none() {
         pending = true;
     }
-    // The labels of each leaf that is an ENUM or a SET, as a result column's.
+    // The labels of each leaf that is an ENUM or a SET, and the shape of a spatial one, as a result column's.
     let mut labels: Vec<Vec<Option<Type>>> = Vec::with_capacity(texts.len());
     for (sql, outcome) in texts.iter().zip(&outcomes) {
         let probe = outcome.as_ref().zip(parse(dialect, sql).ok().and_then(|mut statements| statements.pop()));
@@ -3209,8 +3209,8 @@ fn parse(dialect: &SessionDialect, sql: &str) -> Result<Vec<Statement>, syntax::
     syntax::mysql::parse(sql, dialect.options(), BOUNDS)
 }
 
-/// The statements of `sql` as a session with the default `sql_mode` reads them.
-#[cfg(test)]
+/// The statements of `sql` as a session with the default `sql_mode` reads them, as the server prints a view's
+/// definition.
 pub(crate) fn parse_default(sql: &str) -> Result<Vec<Statement>, syntax::mysql::ParseError> {
     parse(&SessionDialect::default(), sql)
 }
@@ -4108,7 +4108,7 @@ fn catalog(host: &Host, q: &Query) -> Lazy<Keys> {
             let Some(definition) = &view.definition else { continue };
             // A definition the session may not read is empty, and reads as nothing. One the parser
             // does not read keeps its text, which may still name a call.
-            let Ok(mut parsed) = parse(&SessionDialect::default(), definition) else {
+            let Ok(mut parsed) = parse_default(definition) else {
                 keys.unparsed.push(definition.clone());
                 continue;
             };

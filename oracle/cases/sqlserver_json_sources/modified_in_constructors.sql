@@ -1,0 +1,1 @@
+select json_object('id': o.id, 'meta': json_modify(o.meta, '$.seen', 'yes'), 'text': o.meta) as doc, json_array(json_modify(o.meta, '$.n', o.id)) as list, json_modify(o.meta, '$.n', o.id) as alone from orders o
