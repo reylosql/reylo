@@ -391,6 +391,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
             domains: Default::default(),
             does: None,
             places: Default::default(),
+            update_reads: Vec::new(),
         };
         return SqliteAnalysis { analysis, declared: t.columns.iter().map(|c| c.declared.clone()).collect(), readonly: t.readonly, unique_keys: HashMap::new(), booleans: vec![false; t.columns.len()] };
     }
@@ -486,6 +487,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
         domains: Default::default(),
         does: None,
         places: Default::default(),
+        update_reads: Vec::new(),
     };
     crate::analysis::names(sql, Dialect::Sqlite, &mut analysis, result_targets(&t).as_deref(), &|_| None);
     drawn_names(sql, ddl, &mut analysis);
