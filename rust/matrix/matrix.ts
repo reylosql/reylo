@@ -5,8 +5,9 @@
 //
 // REYLO_TEST_PG and REYLO_TEST_MYSQL name the servers, on which it makes a database `rust_matrix`, and
 // REYLO_ENGINE_PATH the reylo binary, else target/debug/reylo. MySQL's client is the one in MYSQL_CONTAINER,
-// else the one on the PATH. Each value is exact, refused with a reason, or wrong. results/ holds each run's
-// counts and every value that isn't exact, and a run that differs from it fails; --bless writes it.
+// else the one on the PATH. Each value is exact, refused with a reason, or wrong, which fails the run; JSON with
+// no schema, whose numbers Rust reads as an f64, is counted apart. results/ holds each run's counts and every
+// value that isn't exact, and a run that differs from it fails; --bless writes it.
 //
 // The process, the session and the values are each in a time zone of their own, and the program runs twice: with
 // sqlx's statements kept prepared, and with none, as a pooler in transaction mode needs.
@@ -109,7 +110,7 @@ ${dialect === "postgres" ? 'pgvector = { version = "0.4", features = ["halfvec"]
 if (sqlx === "0.9") writeFileSync(path.join(app, "Cargo.lock"), readFileSync(path.join(root, "Cargo.lock")));
 
 // The modules, without the statements Reylo refuses, each kept with its reason.
-type Outcome = { type: string; value: string; place: string; result: "exact" | "refused" | "wrong"; why: string };
+type Outcome = { type: string; value: string; place: string; result: "exact" | "refused" | "wrong" | "schemaless"; why: string };
 const outcomes: Outcome[] = [];
 for (;;) {
   const run = spawnSync(reylo, ["generate:rust-sqlx", "sql", "--out", "src/queries.rs"], { cwd: app, encoding: "utf8", env: { ...process.env, DATABASE_URL: url } });
@@ -206,7 +207,11 @@ if (kept !== unprepared) {
   const other = unprepared.split("\n");
   throw new Error(`a statement that isn't kept prepared gives another value:\n${kept.split("\n").flatMap((line, i) => (line === other[i] ? [] : [`- ${line}`, `+ ${other[i]}`])).slice(0, 40).join("\n")}`);
 }
-for (const line of kept.trim().split("\n")) outcomes.push(JSON.parse(line) as Outcome);
+for (const line of kept.trim().split("\n")) {
+  const outcome = JSON.parse(line) as Outcome;
+  if (outcome.result === "wrong" && cases[outcome.type]!.schemaless) outcome.result = "schemaless";
+  outcomes.push(outcome);
+}
 
 // The results: a line for each value and reason, with the places that share it.
 const count = (result: string) => outcomes.filter((o) => o.result === result).length;
@@ -216,7 +221,7 @@ for (const o of outcomes.filter((o) => o.result !== "exact")) {
   const key = `${o.result} | ${o.type} | ${o.value.length > 60 ? `${o.value.slice(0, 57)}...` : o.value.replaceAll("\n", "\\n")} | ${why.replaceAll("\n", " ")}`;
   lines.set(key, [...(lines.get(key) ?? []), o.place]);
 }
-const results = [`${count("exact")} exact, ${count("refused")} refused, ${count("wrong")} wrong`, "", ...[...lines].map(([key, places]) => `${key} | ${places.join(", ")}`)].join("\n") + "\n";
+const results = [`${count("exact")} exact, ${count("refused")} refused, ${count("wrong")} wrong${count("schemaless") ? `, ${count("schemaless")} of JSON with no schema` : ""}`, "", ...[...lines].map(([key, places]) => `${key} | ${places.join(", ")}`)].join("\n") + "\n";
 const file = path.join(import.meta.dirname, "results", `${name}.txt`);
 if (bless) {
   mkdirSync(path.dirname(file), { recursive: true });
@@ -224,6 +229,10 @@ if (bless) {
 }
 const held = existsSync(file) ? readFileSync(file, "utf8") : "";
 console.log(`${name} on sqlx ${sqlx}: ${results.split("\n")[0]}`);
+if (count("wrong")) {
+  for (const o of outcomes.filter((o) => o.result === "wrong")) console.error(`::error::${o.type}, ${o.value} in ${o.place}: ${o.why}`);
+  process.exit(1);
+}
 if (results !== held) {
   const [before, after] = [new Set(held.split("\n")), new Set(results.split("\n"))];
   for (const line of before) if (!after.has(line)) console.log(`- ${line}`);

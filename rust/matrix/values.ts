@@ -5,9 +5,10 @@
 export type Pass = { param?: string | { jiff: string; chrono: string }; member?: string; element?: string };
 /**
  * A type and its values. `check` is its column's, `text` the text MySQL compares two values of it by, and
- * `without` the places SQLite takes the value as plain text, which says nothing of its type.
+ * `without` the places SQLite takes the value as plain text, which says nothing of its type. A `schemaless` one is
+ * JSON of no known shape, whose numbers serde_json reads as an `f64` and whose text it writes its own way.
  */
-export type Case = { type: string; values: string[]; pass?: Pass; check?: string; text?: string; without?: ("param" | "member")[] };
+export type Case = { type: string; values: string[]; pass?: Pass; check?: string; text?: string; without?: ("param" | "member")[]; schemaless?: true };
 
 const everyByte = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0")).join("");
 /** Text is borrowed in a parameter, and owned in a row. */
@@ -54,8 +55,8 @@ export const postgres: Record<string, Case> = {
   name: { type: "name", values: ["pg_type", ""], pass: text },
   citext: { type: "citext", values: ["Ada", ""] },
   one_char: { type: '"char"', values: ["a", "", "\\200"] },
-  json: { type: "json", values: ["null", '{"a": 1.0}', '{"b":1,"a":2,"a":3}', "12345678901234567890.123", "1e400", '"\\u0000"'] },
-  jsonb: { type: "jsonb", values: ["null", '{"a": 1.0}', "12345678901234567890.123", "1e400", "18446744073709551616", '[1,"é"]'] },
+  json: { type: "json", values: ["null", '{"a": 1.0}', '{"b":1,"a":2,"a":3}', "12345678901234567890.123", "1e400", '"\\u0000"'], schemaless: true },
+  jsonb: { type: "jsonb", values: ["null", '{"a": 1.0}', "12345678901234567890.123", "1e400", "18446744073709551616", '[1,"é"]'], schemaless: true },
   xml: { type: "xml", values: ["<a>é</a>", ""] },
   oid: { type: "oid", values: ["0", "4294967295"] },
   regclass: { type: "regclass", values: ["pg_class"] },
@@ -128,7 +129,7 @@ export const mysql: Record<string, Case> = {
   enum: { type: "enum('x','y z','')", values: ["'x'", "'y z'", "''"], text: number, pass: cast },
   geometry: { type: "geometry", values: ["st_geomfromtext('POINT(1 2)')", "st_geomfromtext('POINT(1 2)', 4326)"], text: hex },
   point: { type: "point", values: ["st_geomfromtext('POINT(1 2)')"], text: hex },
-  json: { type: "json", values: ["'null'", `'{"a": 1.0}'`, "'12345678901234567890.123'", "'18446744073709551615'", "'1e308'", "json_object('d', cast('1.10' as decimal(10,2)))"] },
+  json: { type: "json", values: ["'null'", `'{"a": 1.0}'`, "'12345678901234567890.123'", "'18446744073709551615'", "'1e308'", "json_object('d', cast('1.10' as decimal(10,2)))"], schemaless: true },
   tinyint_1: { type: "tinyint(1)", values: ["0", "1", "5"] },
   tinyint: { type: "tinyint", values: ["-128", "127"] },
   tinyint_unsigned: { type: "tinyint unsigned", values: ["255"] },
@@ -152,7 +153,7 @@ export const sqlite: Record<string, Case> = {
   real: { type: "real", values: ["0.1", "1.7976931348623157e308", "9e999", "-0.0"] },
   text: { type: "text", values: ["''", "'é😀'"], pass: text },
   blob: { type: "blob", values: ["x''", "x'00ff'"] },
-  boolean: { type: "boolean", values: ["1", "0", "5"] },
+  boolean: { type: "boolean", values: ["1", "0", "5", "0.5", "'yes'"] },
   date: { type: "date", values: ["'2026-12-29'", "'0001-01-01'", "20000", "'nope'"], without: ["param", "member"] },
   time: { type: "time", values: ["'12:34'", "'23:59:59.999999'", "'24:00:00'"], without: ["param", "member"] },
   datetime: { type: "datetime", values: ["'2026-12-29 12:00:00'", "'2026-12-29T12:00:00.123456Z'", "1797843600"], without: ["param", "member"] },

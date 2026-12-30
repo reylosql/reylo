@@ -929,7 +929,7 @@ impl Types {
             Kind::Bytes(_) => (quote!(::std::vec::Vec<u8>), Leaf::Plain),
             Kind::Json(j) => self.json_column(j, place)?,
             Kind::Union(_) => match t.label.as_deref() {
-                Some(declared) if is_bool(declared) => (quote!(bool), Leaf::Plain),
+                Some(declared) if is_bool(declared) => (quote!(bool), Leaf::Exact),
                 Some(declared) => match affinity(declared) {
                     Affinity::Integer => (quote!(i64), Leaf::Plain),
                     Affinity::Real => (quote!(f64), Leaf::Plain),
@@ -978,8 +978,8 @@ impl Types {
         let name = t.label.as_deref().unwrap_or_default();
         Ok(match &t.kind {
             Kind::Boolean(_) => (quote!(bool), Leaf::Plain),
-            // MySQL's BOOLEAN is a TINYINT(1), which can hold 5 and which every MySQL client reads as a truth value.
-            Kind::Integer(_) if name == "tinyint(1)" => (quote!(bool), Leaf::Plain),
+            // MySQL's BOOLEAN is a TINYINT(1), which can hold 5: read as 0 or 1, or refused.
+            Kind::Integer(_) if name == "tinyint(1)" => (quote!(bool), Leaf::Exact),
             // A YEAR is 0 or 1901 to 2155, which sqlx reads only into an unsigned integer.
             Kind::Integer(_) if name == "year" => (quote!(u16), Leaf::Plain),
             // sqlx reads an UNSIGNED column only into an unsigned integer, and a MEDIUMINT into 32 bits.
