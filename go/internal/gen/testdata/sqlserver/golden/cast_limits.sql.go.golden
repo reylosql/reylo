@@ -28,7 +28,7 @@ type CastLimitsRow struct {
 	Legacy *time.Time `json:"legacy"`
 	Minute *time.Time `json:"minute"`
 	Opens  *string    `json:"opens"`
-	Price  string     `json:"price"`
+	Price  *string    `json:"price"`
 }
 
 // Run runs the statement and returns its one row.

@@ -9,7 +9,7 @@ import (
 	"fmt"
 )
 
-const castNumberSQL = `select CAST(?1 AS NUMERIC) as n, typeof(CAST(?1 AS NUMERIC)) as kind, CAST(?2 AS NUMERIC) as maybe`
+const castNumberSQL = `select CAST(? AS NUMERIC) + 0 as n, typeof(CAST(? AS NUMERIC)) as kind, CAST(? AS NUMERIC) + 0 as maybe`
 
 // CastNumberQuery is the statement in cast_number.sql, with its parameters.
 type CastNumberQuery struct {
@@ -26,7 +26,7 @@ type CastNumberRow struct {
 
 // Run runs the statement and returns its one row.
 func (q CastNumberQuery) Run(ctx context.Context, db DBTX) (CastNumberRow, error) {
-	rows, err := db.QueryContext(ctx, castNumberSQL, reyloNamed("cast_number.sql: parameter :n", reyloSQLiteNumberArg(&q.N)), reyloNamed("cast_number.sql: parameter :maybe", reyloSQLiteNumberArg(q.Maybe)))
+	rows, err := db.QueryContext(ctx, castNumberSQL, reyloNamed("cast_number.sql: parameter :n", reyloSQLiteNumberArg(&q.N)), reyloNamed("cast_number.sql: parameter :n", reyloSQLiteNumberArg(&q.N)), reyloNamed("cast_number.sql: parameter :maybe", reyloSQLiteNumberArg(q.Maybe)))
 	if err != nil {
 		return CastNumberRow{}, err
 	}

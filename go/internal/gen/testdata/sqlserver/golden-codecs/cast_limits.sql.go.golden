@@ -30,7 +30,7 @@ type CastLimitsRow struct {
 	Legacy *civil.DateTime  `json:"legacy"`
 	Minute *civil.DateTime  `json:"minute"`
 	Opens  *civil.Time      `json:"opens"`
-	Price  decimal.Decimal  `json:"price"`
+	Price  *decimal.Decimal `json:"price"`
 }
 
 // Run runs the statement and returns its one row.

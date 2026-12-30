@@ -766,7 +766,7 @@ A `STRICT` table's columns follow the table above. In any other table, the decla
 
 Reading a value that doesn't fit its column's type returns an error.
 
-For a `cast(price as numeric)` or a parameter written `:price::numeric`, the type is `json.Number`. It holds an integer or a float exactly. Any other text is an error.
+A number that may be an integer or a float, such as `sum(price)`, is a `json.Number`. So is a parameter written `:price::numeric`, where any other text is an error.
 
 SQLite compares dates and UUIDs as they're stored, so cast those parameters to what the column holds:
 

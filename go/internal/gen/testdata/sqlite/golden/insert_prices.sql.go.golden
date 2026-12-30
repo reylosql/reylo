@@ -11,8 +11,8 @@ import (
 )
 
 const insertPricesSQL = `insert into orders (user_id, code, total, ref, placed_on, price)
-select r.id, 'N', 0, '', '', r.price from (SELECT CAST("reylo.e".value ->> '$."id"' AS INTEGER) AS "id", CAST("reylo.e".value ->> '$."price"' AS NUMERIC) AS "price" FROM json_each(?) AS "reylo.e") as r
-returning user_id, cast(price as numeric) as price`
+select r.id, 'N', 0, '', '', r.price from (SELECT * FROM (SELECT CAST("reylo.e".value ->> '$."id"' AS integer) AS "id", CAST("reylo.e".value ->> '$."price"' AS decimal(10,2)) AS "price" FROM json_each(?) AS "reylo.e") AS "reylo.r" WHERE CASE WHEN "reylo.r"."id" IS NOT NULL THEN 1 WHEN json('null for a not null member') THEN NULL END) AS r
+returning user_id, price + 0 as price`
 
 // InsertPricesQuery is the statement in insert_prices.sql, with its parameters.
 type InsertPricesQuery struct {
@@ -53,7 +53,7 @@ func (q InsertPricesQuery) All(ctx context.Context, db DBTX) iter.Seq2[InsertPri
 }
 
 func scanInsertPricesRow(rows *sql.Rows) (r InsertPricesRow, err error) {
-	if err = rows.Scan(&r.UserID, reyloScanIntoNull(&r.Price, reyloParseNumber)); err != nil {
+	if err = reyloScanNamed(rows, []string{"user_id", "price"}, reyloScanInto(&r.UserID, reyloSQLiteStored[int64]), reyloScanIntoNull(&r.Price, reyloParseNumber)); err != nil {
 		err = fmt.Errorf("insert_prices.sql: %w", err)
 	}
 	return
