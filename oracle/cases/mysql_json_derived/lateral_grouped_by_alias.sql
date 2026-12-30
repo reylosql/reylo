@@ -1,0 +1,1 @@
+select u.id, c.doc from users u left join lateral (select upper(p.title) as loud, json_object('total', sum(p.score)) as doc from posts p where p.user_id = u.id group by loud having loud <> '' order by loud limit 1) c on true

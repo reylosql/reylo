@@ -5174,7 +5174,8 @@
           }
         },
         "rust": {
-          "error": "id is one of several types, by what is bound: cast the expression in the statement, as `cast(:n + 1 as signed)`"
+          "params": "pub struct Query;",
+          "returns": "Vec<{ kind: Kind, id: i64, label: String }>\n\npub enum Kind {\n    User,\n    Post,\n}"
         }
       }
     },
@@ -6621,7 +6622,8 @@
           }
         },
         "rust": {
-          "error": "user_id is one of several types, by what is bound: cast the expression in the statement, as `cast(:n + 1 as signed)`"
+          "params": "pub struct Query;",
+          "returns": "Vec<{ user_id: Option<i64>, posts: i64 }>"
         }
       }
     },

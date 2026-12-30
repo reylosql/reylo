@@ -1464,6 +1464,13 @@ fn write(sql: &str, lexed: &Lexed, parameters: &Parameters, body: &str, asked: &
     if let Some(start) = written.as_ref().and_then(|w| w.format) {
         return refuse(vec![Diagnostic { message: "An INSERT … FORMAT takes its rows from the request's body, which a typed statement does not have: write the rows as VALUES, or as a SELECT, with parameters.".into(), start, length: "format".len(), code: 10, server_code: None }]);
     }
+    // So does one of VALUES that no row follows, which over HTTP inserts nothing and over the native
+    // protocol waits for a client's rows.
+    if let Some((start, rows)) = written.as_ref().and_then(|w| w.rows.as_ref()) {
+        if rows.is_empty() {
+            return refuse(vec![Diagnostic { message: "An INSERT … VALUES that no row follows takes its rows from the request's body, which a typed statement does not have: write the rows after VALUES, or as a SELECT, with parameters.".into(), start: *start, length: "values".len(), code: 10, server_code: None }]);
+        }
+    }
     // A partition's id is a string of the statement's text, where the server takes a parameter
     // alone and nothing a check can write for one.
     let names_partition = |p: &&Placeholder| {

@@ -53,6 +53,7 @@ Each setup has a complete, working example project to copy, whose README's "How 
    If the project runs on anything else, Reylo has no plugin for it yet: say so, and do not write one.
 4. Point Reylo at the development database with DATABASE_URL, or with direct_url in .reylo.yaml: https://reylo.dev/docs/typescript#database
 5. Set up the editor the project uses, or VS Code's settings when nothing in the project names an editor: https://reylo.dev/docs/typescript#editors
+   If the project lints with typescript-eslint, keep TypeScript 6 for it beside 7.1: https://reylo.dev/docs/typescript#linters
 6. Write a first query and run it with the project's own driver: https://reylo.dev/docs/typescript/api and https://reylo.dev/docs/typescript/api#drivers
    For more queries, from nested JSON to bulk inserts, see https://reylo.dev/docs/typescript/inference
 7. Run the typecheck script. The query's types come from the database; an error in a .sql file shows at its line and column.
@@ -594,6 +595,81 @@ Keep `DATABASE_URL` in `.env`. The editor doesn't see your shell's environment.
 3. Trust the folder. In restricted mode, Zed starts no language server.
 
 Zed doesn't send `.sql` files to the language server. Errors inside them only show in the type check.
+
+### ESLint / oxlint
+
+Type-aware lint rules need the content mapper too. Skip this step if your linter doesn't read types.
+
+**ESLint**
+
+ESLint reads types through typescript-eslint, which still needs TypeScript 6. Install both versions, and `tsc` stays on 7:
+
+```sh
+npm install -D typescript@npm:@typescript/typescript6 @typescript/native@npm:typescript
+```
+
+Then turn on content mappers in typescript-eslint 8.78 or later:
+
+`eslint.config.js`:
+
+```js
+import { defineConfig } from "eslint/config";
+import tseslint from "typescript-eslint";
+
+export default defineConfig({
+  files: ["**/*.ts"],
+  extends: [tseslint.configs.recommendedTypeChecked],
+  languageOptions: {
+    parserOptions: {
+      projectService: {
+        // experimental, so the name may change
+        EXPERIMENTAL_backend: {
+          type: "tsgo",
+          runExternalCode: true,
+        },
+      },
+    },
+  },
+});
+```
+
+In your editor's settings, change `node_modules/typescript` to `node_modules/@typescript/native`.
+
+**oxlint**
+
+Install [tsrs](https://github.com/oxc-project/tsrs), the type checker that runs content mappers in oxlint 1.97 or later:
+
+```sh
+npm install -D tsrs
+```
+
+Then set `TSRS_LINT_RUN_EXTERNAL_CODE` in your lint script:
+
+`package.json`:
+
+```json
+{
+  "scripts": {
+    "lint": "TSRS_LINT_RUN_EXTERNAL_CODE=1 oxlint --type-aware"
+  }
+}
+```
+
+**Vite+**
+
+Set `TSRS_LINT_RUN_EXTERNAL_CODE` in your check script, with Vite+ 1.10 or later:
+
+`package.json`:
+
+```json
+{
+  "scripts": {
+    "check": "TSRS_LINT_RUN_EXTERNAL_CODE=1 vp check"
+  }
+}
+```
+
+Keep your `tsc` script. Linters don't report errors inside `.sql` files.
 
 ### Skill
 
