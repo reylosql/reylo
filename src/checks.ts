@@ -128,10 +128,11 @@ const lengthOf = (written: string): number | undefined => {
 };
 
 /** Text, whose length counts characters (code points), as Postgres and MySQL count them. */
-export const checkText: Check = (_, written, v, __, fail) => {
+export const checkText: Check = (type, written, v, dialect, fail) => {
   if (typeof v !== "string") return fail(`is ${written}, a string; got ${describe(v)}.`);
+  // A Postgres domain's name says nothing about the length its base type takes.
   // SQLite's dates, times and UUIDs are text, and the `(3)` of a `timestamp(3)` is its fraction's digits.
-  const n = /^(?:date|time|uuid)/i.test(written) ? undefined : lengthOf(written);
+  const n = dialect === "postgres" && type.kind === "string" ? type.size?.exact ?? type.size?.max : /^(?:date|time|uuid)/i.test(written) ? undefined : lengthOf(written);
   if (n !== undefined && [...v].length > n) fail(`is ${written}, at most ${n} characters; got ${[...v].length}, which the database would refuse or cut.`);
   return v;
 };

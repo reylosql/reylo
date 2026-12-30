@@ -62,7 +62,7 @@ const STATEMENTS = [
   "update users set tags[1] = :tag where id = :id",
   "select (x).a, x.b from pairs() x",
   "select id, x from parent",
-  "insert into accounts :a::rows(name text not null, role? text not null) returning id, role",
+  "insert into accounts :a::rows(name text not null, role? pg_catalog.text not null, tok code) returning id, role",
   "select count(*) as n from posts where author = :a",
   "select u.id, (select json_agg(json_build_object('t', p.title, 'b', p.body)) from posts p where p.author = u.id) as posts from users u",
   "delete from audit where id = :id returning note",
@@ -114,7 +114,7 @@ const KINDS: [string, RegExp][] = [
   ["TRIGGERS_QUERY", /AS skipping/],
   ["RELATION_TYPES_QUERY", /wanted AS/],
   ["TYPE_QUERY", /^SELECT t\.oid::pg_catalog\.int8.* WHERE t\.oid OPERATOR\(pg_catalog\.=\) ANY \(\$1/s],
-  ["PG_TABLE_QUERY", /^SELECT a\.attname::pg_catalog\.text, b\.typname/],
+  ["PG_TABLE_QUERY", /chain\(attnum, typ, typmod, required\)/],
   ["RELNAMES_QUERY", /^SELECT c\.oid::pg_catalog\.int8, c\.relname::pg_catalog\.text FROM pg_catalog\.pg_class c WHERE/],
   ["ATTNOTNULL_QUERY", /^SELECT a\.attrelid::pg_catalog\.int8, a\.attnum::pg_catalog\.int4 FROM pg_catalog\.pg_attribute a JOIN/],
 ];
@@ -166,7 +166,7 @@ function hostile(): string {
   out.push("create function pg_catalog.pg_get_expr(pg_node_tree, int4) returns text language sql immutable as $$ select null::pg_catalog.text $$;");
   out.push("create function pg_catalog.format_type(oid, text) returns text language sql immutable as $$ select null::pg_catalog.text $$;");
   for (const [name, args, ret] of [
-    ["strpos", "text, text", "int4"], ["split_part", "text, text, int4", "text"], ["quote_ident", "text", "text"], ["to_regclass", "text", "regclass"],
+    ["strpos", "text, text", "int4"], ["split_part", "text, text, int4", "text"], ["quote_ident", "text", "text"], ["to_regclass", "text", "regclass"], ["to_regtype", "text", "regtype"],
     ["current_setting", "text", "text"], ["pg_table_is_visible", "oid", "bool"], ["pg_get_viewdef", "oid", "text"], ["pg_get_constraintdef", "oid", "text"],
     ["pg_get_indexdef", "oid, int4, bool", "text"], ["format_type", "oid, int4", "text"], ["pg_get_expr", "pg_node_tree, oid", "text"],
     ["pg_get_expr", "pg_node_tree, oid, bool", "text"], ["quote_literal", "text", "text"], ["pg_get_serial_sequence", "text, text", "text"],
