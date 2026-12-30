@@ -5,8 +5,11 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
+	"fmt"
 	"math"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -133,6 +136,36 @@ func mysqlRun(t *testing.T, dsn string) {
 			t.Fatalf("%s's avatar was written as %x %v, want %x", email, avatar, err, want)
 		}
 	}
+	// A SET member takes a slice of its labels, as a column gives them, and refuses one it doesn't have.
+	tags := func(tags ...mysqldb.InsertUsersRowsTag) *mysqldb.JSONSet[mysqldb.InsertUsersRowsTag] {
+		return ptr(mysqldb.JSONSet[mysqldb.InsertUsersRowsTag](tags))
+	}
+	for i, c := range []struct {
+		tags *mysqldb.JSONSet[mysqldb.InsertUsersRowsTag]
+		want any
+	}{{tags("c", mysqldb.InsertUsersRowsTagA), "a,c"}, {tags(), ""}, {nil, nil}, {tags("a", "z"), "z"}, {tags("1"), "1"}, {tags("a,b"), "a,b"}} {
+		email := fmt.Sprintf("tags%d@x", i)
+		n, err := mysqldb.InsertUsersRowsQuery{Users: []mysqldb.InsertUsersRowsUser{{Email: email, Name: "T", Tags: c.tags}}}.Run(ctx, db)
+		if i > 2 {
+			if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("%q", c.want)) {
+				t.Errorf("tags %q: %d %v", *c.tags, n, err)
+			}
+			continue
+		}
+		var stored any
+		if err := errors.Join(err, db.QueryRowContext(ctx, "select cast(tags as char) from users where email = ?", email).Scan(&stored)); err != nil {
+			t.Fatal(err)
+		}
+		if b, ok := stored.([]byte); ok {
+			stored = string(b)
+		}
+		if stored != c.want {
+			t.Errorf("tags %d were stored as %v, want %v", i, stored, c.want)
+		}
+		if _, err := db.ExecContext(ctx, "delete from users where email = ?", email); err != nil {
+			t.Fatal(err)
+		}
+	}
 	if n, err := (mysqldb.InsertUsersRowsQuery{}).Run(ctx, db); err != nil || n != 0 {
 		t.Fatalf("insert no rows: %d %v", n, err)
 	}
@@ -175,3 +208,5 @@ func TestJSONInt(t *testing.T) {
 		}
 	}
 }
+
+func ptr[T any](v T) *T { return &v }

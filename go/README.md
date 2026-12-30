@@ -55,7 +55,13 @@ similar, err := db.PostsByStatusQuery{Status: posts[0].Status}.Run(ctx, pool)
 
 When a normalized field name isn't exported, Reylo prefixes `X`, turning `姓名` into `X姓名`. The `json` tags on result columns, nested JSON fields and `row`/`rows` members keep the original keys, including a literal `-`. Generation stops if two names give the same Go field or if `encoding/json` can't represent a key in a tag, as with an empty key or one containing a comma, quote, backslash or backtick. Alias the affected column or rename the key. An object whose JSON Schema allows other keys is `json.RawMessage` there instead.
 
-A package is written whole, so a path to one `.sql` file writes its whole directory. A search with `/...` passes over the project's `reylo/` directory, whose schema and migrations are no queries. A `.sql.go` whose `.sql` file is gone is removed on the next run, and `reylo.go` once they all are. A file of either name that `reylo generate` didn't write is never replaced.
+A package is written whole, so a path to one `.sql` file writes its whole directory:
+
+- **A search with `/...`** passes over the project's `reylo/` directory, which holds its schema and migrations.
+- **A `.sql` file whose name starts with `_` or `.`** is passed over, as Go passes over such a `.go` file.
+- **A `.sql` file named for a system**, such as `maintenance_windows.sql`, is written to `maintenance_windows_.sql.go`. Go would build `maintenance_windows.sql.go` on Windows alone.
+- **A `.sql.go` whose `.sql` file is gone** is removed on the next run, and `reylo.go` once they all are.
+- **A file `reylo generate` didn't write** is never replaced.
 
 ## Types
 
@@ -152,6 +158,7 @@ Inside a JSON document, a value uses the JSON representation its database writes
 - **Floats that may be NaN or infinite** use `JSONFloat`, which reads and writes Postgres's `"NaN"` and `"Infinity"`.
 - **Postgres `bytea`** uses `JSONBytes`, which reads and writes its `\x` hex.
 - **Binary members of `::row(…)` and `::rows(…)`** on MySQL and SQLite use `JSONBytes` too. A `[]byte` can be assigned to one directly.
+- **A MySQL `set` member** of `::row(…)` and `::rows(…)` uses `JSONSet`, a slice of the column's labels. A label the column doesn't have is an error before the statement runs.
 - **Keys that may be absent or null** are nil for both, and are written back as null.
 - **Enums**, including Postgres enum columns, use a `string` type declared beside the statement. Each type is named after its key, such as `UserWithPostsRole`.
 
