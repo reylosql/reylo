@@ -3977,6 +3977,23 @@ impl<'a> Engine<'a> {
             if pending {
                 return None;
             }
+            // `x IN (SELECT …)` is NULL only where a comparison of `x` with a value of the subquery is.
+            let compared = match infer::quantified_subqueries(sql).filter(|s| s.iter().any(Option::is_some)) {
+                Some(s) => crate::analysis::by_column(s, &self.places(sql, described.columns.len(), trust)?, described.columns.len(), None),
+                None => Vec::new(),
+            };
+            let mut pending = false;
+            for (col, comparison) in described.columns.iter_mut().zip(&compared) {
+                let Some(comparison) = comparison else { continue };
+                match self.probe(comparison, trust) {
+                    Some(Some(settled)) if matches!(settled.columns.as_slice(), [only] if !only.nullable) => col.nullable = false,
+                    Some(_) => {}
+                    None => pending = true,
+                }
+            }
+            if pending {
+                return None;
+            }
             // A scalar subquery is its one row's value where it returns exactly one row, as the
             // row-count proof finds of it alone, and NULL only where that value is: what a describe
             // of it over the statement's FROM says.

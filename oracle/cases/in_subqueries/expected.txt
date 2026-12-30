@@ -1,0 +1,18 @@
+aggregated.sql: many () -> { a: bool?, b: bool? }
+captured.sql: many () -> { a: bool?, b: bool, c: bool? }
+grouped.sql: many () -> { a: bool?, count: int8 }
+grouped_total.sql: many () -> { a: bool?, count: int8 }
+inside.sql: many () -> { a: bool, b: bool, c: bool, d: int4(1 | 2) }
+json.sql: many () -> { j: json { has: boolean, none: boolean, in: boolean, edited: boolean?, ids: int32[], maybe: int32?[] } }
+json_nested.sql: many () -> { l: json ({ id: any, self: any, has: any })[]? }
+json_param.sql: many (1: text(¬NUL)) -> { j: json { has: boolean, in: boolean? }, l: json ({ has: boolean })[] }
+null_test.sql: many () -> { a: bool?, b: bool? }
+null_values.sql: many () -> { a: bool?, b: bool?, c: bool, d: bool?, e: bool }
+outer_joined.sql: many () -> { id: int4, a: bool?, b: bool? } key (id)
+param.sql: many (1: text(¬NUL), 2: int4) -> { a: bool, b: bool }
+plain.sql: many () -> { a: bool, b: bool, c: bool, d: bool, e: bool }
+returning.sql: many () -> { id: int4, a: bool?, e: bool }
+rows.sql: many () -> { a: bool, b: bool?, c: bool? }
+tested.sql: many () -> { a: bool }
+unions.sql: many () -> { a: bool?, b: bool?, c: bool, d: bool? }
+with_query.sql: many () -> { a: bool, b: bool? }

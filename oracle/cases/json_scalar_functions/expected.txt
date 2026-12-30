@@ -1,0 +1,6 @@
+aggregates.sql: one () -> { a: json string[]?, b: jsonb string?[]?, n: json int64, i: json int32[]? }
+arrays.sql: many () -> { a: json string?[], b: jsonb string?[], c: json string?[], d: json int32?[]?, e: jsonb int32?[], f: json int32[], g: json string[] }
+grouped.sql: many () -> { a: json string?[]?, m: json int32? }
+inside.sql: many () -> { j: json { a: string?[], n: string?, d: any }, l: json [int32?[]?, int32], c: json, g: json string?[][] }
+rows.sql: many () -> { t: json { id: int32, note: string? }, s: json { id: int32, note: string? }, r: json { id: int32, note: string? } }
+scalars.sql: many () -> { i: json int32, b: jsonb int64, t: json string, n: json string?, m: jsonb 'low' | 'high', at: json string(/^[0-9]{4,}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}(\.[0-9]+)?[+-][0-9]{2,3}:[0-9]{2}(:[0-9]{2})?( BC)?$/) | 'infinity' | '-infinity', p: jsonb number(decimal) | 'NaN' | 'Infinity' | '-Infinity', ok: json boolean?, d: json, r: jsonb?, z: json null? }

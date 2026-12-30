@@ -365,7 +365,7 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, edit
         // A target read as one value is left to the statement's own describe, which reads it already.
         let mark = builder.mark();
         match builder.walk(val) {
-            shape if one_value(&shape) => builder.rewind(mark),
+            shape if one_value(&shape) && !(writes_value(val, trust) && !matches!(shape, Shape::Param(_))) => builder.rewind(mark),
             shape => columns.push((place, shape)),
         }
     }
@@ -875,6 +875,8 @@ impl Builder<'_> {
                     match f.args.first() {
                         Some(arg) if f.args.len() == 1 => match star_alias(arg).or_else(|| bare_alias(arg).filter(|alias| self.no_column(alias))) {
                             Some(alias) => self.whole(&alias),
+                            // Any other value is written as a field of an object is, and NULL gives NULL.
+                            None if name != "row_to_json" => self.walk(arg),
                             None => Shape::Unknown,
                         },
                         _ => Shape::Unknown,
@@ -1036,10 +1038,20 @@ impl Builder<'_> {
                 let Some(items) = s.subselect.as_deref().and_then(as_select).and_then(|select| self.query_target(select)) else { return Shape::Unknown };
                 Shape::Array { items: Box::new(items), non_null: true, distinct: false, skips_nulls: false }
             }
-            Some(NodeEnum::SubLink(s)) => {
-                if s.sub_link_type != protobuf::SubLinkType::ExprSublink as i32 {
-                    return Shape::Unknown;
+            // EXISTS is true or false whatever its subquery reads, a parameter included, and `x IN (SELECT …)`
+            // is so or NULL.
+            Some(NodeEnum::SubLink(s)) if s.sub_link_type != protobuf::SubLinkType::ExprSublink as i32 => {
+                let exists = s.sub_link_type == protobuf::SubLinkType::ExistsSublink as i32;
+                let compared = [protobuf::SubLinkType::AnySublink as i32, protobuf::SubLinkType::AllSublink as i32].contains(&s.sub_link_type);
+                if exists || (compared && contains_param(expr)) {
+                    let nothing = Node { node: Some(NodeEnum::SelectStmt(Box::default())) };
+                    let bare = protobuf::SubLink { sub_link_type: protobuf::SubLinkType::ExistsSublink as i32, subselect: Some(Box::new(nothing)), location: -1, ..Default::default() };
+                    let truth = self.leaf(&Node { node: Some(NodeEnum::SubLink(Box::new(bare))) });
+                    return if exists { truth } else { force_nullable(truth) };
                 }
+                self.leaf(expr)
+            }
+            Some(NodeEnum::SubLink(s)) => {
                 let Some(select) = s.subselect.as_deref().and_then(as_select) else { return Shape::Unknown };
                 // A probe carries the statement's WITH, so a subquery's own WITH, whose queries
                 // hide the statement's and its tables of their names, is no context a probe can
@@ -1226,9 +1238,9 @@ impl Builder<'_> {
     }
 
     /// `array_to_json(ARRAY(SELECT x …))`, an array of the values of `x`, never NULL, and
-    /// `array_to_json(array_agg(x))`, as `json_agg(x)` is. `array_to_json` of any other array, and
-    /// its form with `pretty`, which is NULL for a NULL `pretty`, are values the build reads as
-    /// they are.
+    /// `array_to_json(array_agg(x))`, as `json_agg(x)` is. Any other array is written as a field of an
+    /// object is. Its form with `pretty`, which is NULL for a NULL `pretty`, is a value the build does not
+    /// read.
     fn array_to_json(&mut self, f: &protobuf::FuncCall) -> Shape {
         let [arg] = f.args.as_slice() else { return Shape::Unknown };
         match arg.node.as_ref() {
@@ -1240,7 +1252,7 @@ impl Builder<'_> {
                 let (items, non_null) = self.collect(&Aggregation::of_call(inner));
                 Shape::Array { items: Box::new(items), non_null, distinct: inner.agg_distinct, skips_nulls: false }
             }
-            _ => self.leaf(&Node { node: Some(NodeEnum::FuncCall(Box::new(f.clone()))) }),
+            _ => self.walk(arg),
         }
     }
 
@@ -1983,6 +1995,13 @@ fn stripped_arg(f: &protobuf::FuncCall) -> Option<&Node> {
         [arg] if func_name(f).is_some_and(|n| STRIP_FNS.contains(&n.as_str())) && !f.func_variadic && !matches!(arg.node, Some(NodeEnum::NamedArgExpr(_))) => Some(arg),
         _ => None,
     }
+}
+
+/// Whether an expression is the built-in `to_json(x)`, `to_jsonb(x)` or `array_to_json(x)`, whose shape is
+/// that of `x` as JSON holds it, where a value of `x`'s own type is one the describe reads.
+fn writes_value(expr: &Node, trust: &Trust) -> bool {
+    let Some(NodeEnum::FuncCall(f)) = expr.node.as_ref() else { return false };
+    f.args.len() == 1 && crate::infer::builtin_name(&f.funcname).is_some_and(|name| ["to_json", "to_jsonb", ARRAY_TO_JSON].contains(&name.as_str()) && trust.builtin(&name))
 }
 
 /// An operator jsonb edits an object by ([`edits`]).

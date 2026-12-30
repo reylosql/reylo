@@ -1415,6 +1415,8 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns) -> P
         // around it proves: a strict WHERE on it, or that it is a table's whole row.
         let claim = match val.node.as_ref() {
             Some(NodeEnum::ColumnRef(c)) => scope.as_ref().and_then(|scope| scope.column(c, val, &mut reader)),
+            // [`quantified_subqueries`] settles it whole.
+            Some(NodeEnum::SubLink(s)) if dialect == Dialect::Postgres && quantified(s) => Some(Expr::Unknown),
             _ => Some(reader.read(val)),
         };
         // A grouping key is NULL in the rows a grouping set leaves it out of, whatever it is.
@@ -4150,6 +4152,16 @@ impl Reader<'_> {
         }
         // `ARRAY(SELECT …)` is an array whatever the subquery returns: empty for no rows.
         let array = s.sub_link_type == protobuf::SubLinkType::ArraySublink as i32;
+        // `x IN (SELECT …)` is a value the leaf probe reads as a target of its own, which its subquery
+        // and `x` settle ([`quantified_subqueries`]).
+        if quantified(s) && !(self.untested && self.aggregating == 0) {
+            if let Some(leaves) = self.leaves.as_mut().filter(|_| self.dialect == Dialect::Postgres) {
+                let node = Node { node: Some(NodeEnum::SubLink(Box::new(s.clone()))) };
+                leaves.push(node.clone());
+                self.sources.push(node);
+                return Expr::Leaf(leaves.len() - 1);
+            }
+        }
         if !array && s.sub_link_type != protobuf::SubLinkType::ExprSublink as i32 {
             return Expr::Unknown;
         }
@@ -4957,6 +4969,70 @@ pub fn scalar_subqueries(sql: &str) -> Option<Vec<Option<(String, String)>>> {
                         let around = around.get_or_init(|| Around::of(version, &select.from_clause, select.with_clause.as_ref()));
                         Some(alone.zip(text).zip(around.as_ref()).map(|((alone, text), around)| (alone, around.with(&text))))
                     }
+                    _ => Some(None),
+                }
+            })
+            .collect()
+    })).as_ref().clone()
+}
+
+/// Whether a subquery is compared with a value, `x IN (SELECT …)` or `x op ANY` or `ALL (SELECT …)`.
+fn quantified(s: &protobuf::SubLink) -> bool {
+    [protobuf::SubLinkType::AnySublink as i32, protobuf::SubLinkType::AllSublink as i32].contains(&s.sub_link_type)
+}
+
+/// Per target of a SELECT that is `x op ANY (SELECT …)` or `ALL (SELECT …)` whole, IN among them, the
+/// comparison of `x` with each value of the subquery, as a statement over the statement's own FROM and
+/// WHERE. The target ORs or ANDs those comparisons, and is true or false over none (`ExecScanSubPlan`),
+/// so it is NULL in no row where not one of them is. [`places`] puts each in its column. `None` as for
+/// [`array_subqueries`].
+pub fn quantified_subqueries(sql: &str) -> Option<Vec<Option<String>>> {
+    kept("infer::quantified_subqueries", sql, || crate::stack::run(|| {
+        let parsed = crate::stack::view(sql).ok()?;
+        let Some(NodeEnum::SelectStmt(select)) = parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref() else { return None };
+        if set_kind(select).is_some() || !select.values_lists.is_empty() || select.group_clause.iter().any(|g| matches!(g.node, Some(NodeEnum::GroupingSet(_)))) {
+            return None;
+        }
+        let compared = |s: &protobuf::SubLink| -> Option<String> {
+            const ARM: &str = "reylo_arm";
+            let node = |node: NodeEnum| Node { node: Some(node) };
+            let name = |name: String| node(NodeEnum::String(protobuf::String { sval: name }));
+            let test = s.testexpr.as_deref()?;
+            let fields = match test.node.as_ref()? {
+                NodeEnum::RowExpr(row) => row.args.len(),
+                _ => 1,
+            };
+            let names: Vec<String> = (0..fields).map(|i| format!("{ARM}_{i}")).collect();
+            let mut read: Vec<Node> = names.iter().map(|column| node(NodeEnum::ColumnRef(protobuf::ColumnRef { fields: vec![name(ARM.into()), name(column.clone())], location: -1 }))).collect();
+            let value = match test.node.as_ref()? {
+                NodeEnum::RowExpr(row) => node(NodeEnum::RowExpr(Box::new(protobuf::RowExpr { args: read, ..(**row).clone() }))),
+                _ => read.pop()?,
+            };
+            let comparison = protobuf::AExpr {
+                kind: protobuf::AExprKind::AexprOp as i32,
+                name: if s.oper_name.is_empty() { vec![name("=".into())] } else { s.oper_name.clone() },
+                lexpr: Some(Box::new(test.clone())),
+                rexpr: Some(Box::new(value)),
+                location: -1,
+                ..Default::default()
+            };
+            let arm = protobuf::RangeSubselect { lateral: true, subquery: s.subselect.clone(), alias: Some(protobuf::Alias { aliasname: ARM.into(), colnames: names.into_iter().map(name).collect() }) };
+            let probe = SelectStmt {
+                target_list: vec![node(NodeEnum::ResTarget(Box::new(protobuf::ResTarget { val: Some(Box::new(node(NodeEnum::AExpr(Box::new(comparison))))), ..Default::default() })))],
+                from_clause: select.from_clause.iter().cloned().chain([node(NodeEnum::RangeSubselect(Box::new(arm)))]).collect(),
+                where_clause: select.where_clause.clone(),
+                ..Default::default()
+            };
+            arm_text(parsed.protobuf.version, &probe, select.with_clause.as_ref())
+        };
+        select
+            .target_list
+            .iter()
+            .map(|target| {
+                let Some(NodeEnum::ResTarget(target)) = target.node.as_ref() else { return None };
+                match target.val.as_deref()?.node.as_ref()? {
+                    _ if spreads(target.val.as_deref()?) => Some(None),
+                    NodeEnum::SubLink(s) if quantified(s) => Some(compared(s)),
                     _ => Some(None),
                 }
             })

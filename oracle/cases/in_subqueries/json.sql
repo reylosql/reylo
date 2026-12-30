@@ -1,0 +1,1 @@
+select json_build_object('has', exists (select 1 from posts where author_id = p.id), 'none', not exists (select 1 from posts), 'in', id in (select author_id from posts), 'edited', id in (select editor_id from posts), 'ids', array(select author_id from posts), 'maybe', array(select editor_id from posts)) as j from people p
