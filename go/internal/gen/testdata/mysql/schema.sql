@@ -67,5 +67,6 @@ create table meters (
   id int not null,
   room smallint not null,
   pulses int unsigned not null,
-  total bigint unsigned not null
+  total bigint unsigned not null,
+  index (pulses)
 );

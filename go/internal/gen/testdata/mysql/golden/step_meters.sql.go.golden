@@ -10,10 +10,13 @@ import (
 )
 
 const stepMetersSQL = `select id, lag(id) over (order by id) as before_id, lag(pulses) over (order by id) as before_pulses from meters
+where id >= ?
 order by id`
 
 // StepMetersQuery is the statement in step_meters.sql, with its parameters.
-type StepMetersQuery struct{}
+type StepMetersQuery struct {
+	Least int32
+}
 
 // StepMetersRow is one row of StepMetersQuery.
 type StepMetersRow struct {
@@ -24,7 +27,7 @@ type StepMetersRow struct {
 
 // Run runs the statement and returns every row.
 func (q StepMetersQuery) Run(ctx context.Context, db DBTX) ([]StepMetersRow, error) {
-	rows, err := db.QueryContext(ctx, stepMetersSQL)
+	rows, err := db.QueryContext(ctx, stepMetersSQL, q.Least)
 	if err != nil {
 		return nil, err
 	}
@@ -33,7 +36,7 @@ func (q StepMetersQuery) Run(ctx context.Context, db DBTX) ([]StepMetersRow, err
 
 // All runs the statement and yields its rows as they arrive.
 func (q StepMetersQuery) All(ctx context.Context, db DBTX) iter.Seq2[StepMetersRow, error] {
-	return reyloEach(ctx, db, stepMetersSQL, []any{}, scanStepMetersRow)
+	return reyloEach(ctx, db, stepMetersSQL, []any{q.Least}, scanStepMetersRow)
 }
 
 func scanStepMetersRow(rows *sql.Rows) (r StepMetersRow, err error) {

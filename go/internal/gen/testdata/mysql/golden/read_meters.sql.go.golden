@@ -9,10 +9,13 @@ import (
 )
 
 const readMetersSQL = `select count(*) as n, max(id) as last_id, min(id) as first_id, max(room) as room, max(pulses) as pulses, max(total) as total, json_object('last', max(id), 'pulses', max(pulses)) as doc
-from meters`
+from meters
+where id >= ?`
 
 // ReadMetersQuery is the statement in read_meters.sql, with its parameters.
-type ReadMetersQuery struct{}
+type ReadMetersQuery struct {
+	Least int32
+}
 
 // ReadMetersRow is one row of ReadMetersQuery.
 type ReadMetersRow struct {
@@ -40,7 +43,7 @@ func (v *ReadMetersDoc) reyloKeys(b []byte) error { return reyloReadKeys(v, b, r
 
 // Run runs the statement and returns its one row.
 func (q ReadMetersQuery) Run(ctx context.Context, db DBTX) (ReadMetersRow, error) {
-	rows, err := db.QueryContext(ctx, readMetersSQL)
+	rows, err := db.QueryContext(ctx, readMetersSQL, q.Least)
 	if err != nil {
 		return ReadMetersRow{}, err
 	}
