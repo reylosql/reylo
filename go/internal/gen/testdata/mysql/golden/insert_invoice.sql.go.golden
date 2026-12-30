@@ -24,7 +24,7 @@ type InsertInvoiceQuery struct {
 
 // Run runs the statement and returns the number of rows it changed.
 func (q InsertInvoiceQuery) Run(ctx context.Context, db DBTX) (int64, error) {
-	res, err := db.ExecContext(ctx, insertInvoiceSQL, q.ID, q.Total, q.Discount, reyloWallClockText(q.Due, "2006-01-02"), reyloWallClockText(q.Paid, "2006-01-02"), reyloWallClockText(q.SentAt, "2006-01-02 15:04:05.999999"), reyloWallClockText(q.OpenedAt, "2006-01-02 15:04:05.999999"), reyloWallClockText(q.SeenAt, "2006-01-02 15:04:05.999999"))
+	res, err := db.ExecContext(ctx, insertInvoiceSQL, q.ID, q.Total, q.Discount, reyloDayText(q.Due), reyloDayText(q.Paid), reyloMicros(q.SentAt), reyloMicros(q.OpenedAt), reyloMicros(q.SeenAt))
 	if err != nil {
 		return 0, err
 	}

@@ -990,7 +990,7 @@ function percentDecode(text: string): string {
  * where none holds it. Node's own resolver is not asked elsewhere: it also searches `NODE_PATH` and
  * the global folders, which an `import` never reads.
  */
-function installed(name: string, dir: string): { types?: unknown; typings?: unknown; exports?: unknown } | undefined {
+function installed(name: string, dir: string): { types?: unknown; typings?: unknown; exports?: unknown; version?: unknown } | undefined {
   const read = (file: string) => {
     try {
       return JSON.parse(readFileSync(file, "utf8"));
@@ -1044,6 +1044,13 @@ export function libraryProblem(library: Library, dir: string): string | undefine
   if (!typed && types !== undefined && installed(types, dir) === undefined) return `${setting}, which ships no types of its own: install ${types} beside it (npm install --save-dev ${types}).`;
   return undefined;
 }
+
+/**
+ * Whether a project may declare a global `Temporal` itself, by the types it has installed where a file
+ * in `dir` imports them: temporal-spec's, which temporal-polyfill loads before its 1.0. Beside
+ * TypeScript's own they are errors wherever a project checks its libraries.
+ */
+export const ownTemporal = (dir: string): boolean => installed("temporal-spec", dir) !== undefined || String(installed("temporal-polyfill", dir)?.version ?? "").startsWith("0.");
 
 /** Why a `.sql` file in `dir` whose declaration names a GeoJSON type cannot have it: `js.codecs.geometry` types a geometry with @types/geojson's types, which are not installed beside it. */
 export function geojsonTypesProblem(dir: string): string | undefined {

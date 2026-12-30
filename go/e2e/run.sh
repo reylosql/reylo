@@ -12,7 +12,7 @@ if [ "${REYLO_GO_E2E_ALL:-}" = 1 ]; then
 fi
 # The checkout's own engine, as the loader's tests run it, where one is built and none is named.
 if [ -z "${REYLO_ENGINE_PATH:-}" ] && [ -x ../../target/release/reylo ]; then export REYLO_ENGINE_PATH="$PWD/../../target/release/reylo"; fi
-rm -rf sqlitecodecs pgdb pgcodecs pgexact mysqldb mysqlcodecs sqlitedb mssqldb mssqlcodecs
+rm -rf alone sqlitecodecs pgdb pgcodecs pgexact mysqldb mysqlcodecs sqlitedb mssqldb mssqlcodecs
 (cd .. && go build -o e2e/.bin/reylo ./cmd/reylo)
 go run ./setup > setup.env
 set -a; . ./setup.env; set +a
@@ -27,6 +27,17 @@ coded() { # coded <generator> <dir> <testdata dialect> <url> [<file>]: the invoi
   cp ../internal/gen/testdata/"$3"/"${5:-codecs.yaml}" "$2/.reylo.yaml"
   .bin/reylo generate "$1" "./$2" --url "$4"
 }
+alone() { # alone <generator> <testdata dialect> <url>: each statement in a package of its own, which must build with no other's help
+  for f in ../internal/gen/testdata/"$2"/*.sql; do
+    n="$(basename "$f" .sql)"
+    [ "$n" = schema ] || { mkdir -p "alone/$2/$n" && cp "$f" "alone/$2/$n/"; }
+  done
+  .bin/reylo generate "$1" "./alone/$2/..." --url "$3"
+}
+alone go-sql sqlite "$SQLITE_URL"
+if [ -n "${PG_URL:-}" ]; then alone go-pgx postgres "$PG_URL"; fi
+if [ -n "${MYSQL_URL:-}" ]; then alone go-sql mysql "$MYSQL_URL"; fi
+if [ -n "${SQLSERVER_URL:-}" ]; then alone go-sql sqlserver "$SQLSERVER_URL"; fi
 gen go-sql sqlitedb sqlite "$SQLITE_URL"
 coded go-sql sqlitecodecs sqlite "$SQLITE_URL"
 skip=()
@@ -39,5 +50,11 @@ for p in ./pgcheck ./mysqlcheck ./mssqlcheck; do
   [ -d "$p" ] || continue
   [[ " ${skip[*]:-} " == *" $p "* ]] && echo "run.sh: skipped $p, its URL is unset" || packages+=("$p")
 done
-go vet "${packages[@]}"
+go vet ./alone/... "${packages[@]}"
 go test -count=1 "${packages[@]}"
+if [ -d pgdb ]; then
+  # The oldest pgx ../README.md names, and the newest pgvector-go that takes it.
+  cp go.mod oldest.mod && cp go.sum oldest.sum
+  go get -modfile=oldest.mod github.com/jackc/pgx/v5@v5.7.0 github.com/pgvector/pgvector-go@v0.2.3
+  go test -modfile=oldest.mod -count=1 ./pgcheck
+fi

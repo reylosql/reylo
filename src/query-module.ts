@@ -58,6 +58,12 @@ export function reyloImport(...types: string[]): string {
   return `import type { ${names.map((name) => `${name}, `).join("")}Query, QueryColumns } from "reylo";${id}`;
 }
 
+/** The TypeScript libs that declare the globals `types` name, which a project's own `lib` may leave out: Temporal's, but where `ownTemporal` says the project may declare it itself, whose types would clash with the lib's, and Float16Array's. Comments and string literal types name none. */
+function libReferences(ownTemporal: boolean, ...types: string[]): string[] {
+  const text = types.join("\n").replace(/"(?:[^"\\]|\\.)*"|\/\*[\s\S]*?\*\//g, "");
+  return [...(!ownTemporal && /\bTemporal\./.test(text) ? ["esnext.temporal"] : []), ...(/\bFloat16Array\b/.test(text) ? ["es2025.float16"] : [])].map((lib) => `/// <reference lib="${lib}" />`);
+}
+
 /**
  * A module's parameters, row and cardinality, read back from the text `queryModuleAt` writes, which
  * the docs site shows beside a statement: here beside the writer, so the two change together.
@@ -118,6 +124,8 @@ export type QueryModule = {
   };
   /** The Standard Query's `columns` (src/module-types.ts). */
   columns?: string | undefined;
+  /** Whether the project may declare a global `Temporal` itself (src/project.ts, `ownTemporal`). */
+  ownTemporal?: boolean;
   /** Whether the statement returns its rows in a total order. */
   ordered?: boolean | undefined;
 };
@@ -151,7 +159,9 @@ export function queryModuleAt(m: QueryModule): { text: string; rows: [number, nu
   const count = cardinalityType(m.cardinality);
   const query = `${before}${m.row}, ${count}, ${JSON.stringify(m.dialect)}, ${m.queryErrorOfQuery ?? "QueryError"}>`;
   // The lines before the query's, and the query's with the lines after it.
+  const libs = libReferences(m.ownTemporal === true, m.params, m.row, m.columns ?? "");
   const head = [
+    ...libs,
     reyloImport(m.params, m.row, m.columns ?? "", count),
     `export type Params = ${m.params};`,
     `export type Row = ${m.row};`,
@@ -187,6 +197,6 @@ export function queryModuleAt(m: QueryModule): { text: string; rows: [number, nu
     ``,
   ];
   const start = head.join("\n") + "\n";
-  const exported = head.slice(0, 2).join("\n").length + "\nexport type Row = ".length;
+  const exported = head.slice(0, libs.length + 2).join("\n").length + "\nexport type Row = ".length;
   return { text: start + tail.join("\n"), rows: [exported, start.length + before.length] };
 }

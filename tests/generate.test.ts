@@ -529,6 +529,27 @@ test("Postgres: a file whose decimals are a library's type-checks in an ES modul
   }
 });
 
+test("Postgres: a file that names Temporal or Float16Array type-checks in a project whose lib leaves them out", { skip: pgLive }, async () => {
+  const { url, drop } = await postgresDatabase("generate_libs", "create table events (id int primary key, at timestamptz not null, day date not null)");
+  try {
+    const root = project({ ".env": `DATABASE_URL=${url}\n`, ".reylo.yaml": "js:\n  codecs:\n    instant: Temporal.Instant\n", "sql/get_event.sql": "select at from events where id = :id\n", "plain/get_day.sql": "select day from events where id = :id\n" });
+    assert.equal(reylo(root, ["generate:typescript", "sql", "--out", "src/queries.ts"]).status, 0);
+    assert.match(readFileSync(join(root, "src", "queries.ts"), "utf8"), /^\/\/ Written by .*\n\/\/ @ts-ignore: .*\n\/\/\/ <reference lib="esnext\.temporal" \/>\nexport \{\};\nimport /);
+    assert.equal(typecheck(root, { lib: ["es2024"] }), "");
+    // Nor one of a project that may declare its own, whose types would clash with the lib's.
+    mkdirSync(join(root, "node_modules", "temporal-spec"), { recursive: true });
+    writeFileSync(join(root, "node_modules", "temporal-spec", "package.json"), JSON.stringify({ name: "temporal-spec", version: "1.0.1" }));
+    assert.equal(reylo(root, ["generate:typescript", "sql", "--out", "src/own.ts"]).status, 0);
+    assert.doesNotMatch(readFileSync(join(root, "src", "own.ts"), "utf8"), /<reference|@ts-ignore/);
+    // One that names neither references no lib.
+    assert.equal(reylo(root, ["generate:typescript", "plain", "--out", "src/plain.ts"]).status, 0);
+    assert.doesNotMatch(readFileSync(join(root, "src", "plain.ts"), "utf8"), /<reference/);
+  } finally {
+    await closeSessions();
+    await drop();
+  }
+});
+
 test("reylo generate:typescript marks definitions pure so bundlers drop unused queries, and compiles with declarations", async () => {
   const root = project(
     {

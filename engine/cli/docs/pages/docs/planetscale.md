@@ -97,7 +97,7 @@ In Rust, pass an sqlx pool, or the transaction `.begin()` gives:
 `main.rs`:
 
 ```rust
-#[reylo::sql("select id, name, email from users where id = :id")]
+#[reylo::sqlx::sql("select id, name, email from users where id = :id")]
 pub mod get_user {}
 
 let db = sqlx::MySqlPool::connect(&std::env::var("DATABASE_URL")?).await?;
