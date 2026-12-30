@@ -10,7 +10,7 @@ import { prepareRows as prepare, rowsOf, variant, type Members, type RowsType } 
 import { ParameterError, writeJson } from "../src/values.ts";
 import { array, checked, field, lite, my, pg, record } from "./descriptors.ts";
 import { on } from "./run.ts";
-import { pgPool, rowType } from "./stand-ins.ts";
+import { pgPool } from "./stand-ins.ts";
 
 const prepareRows = (name: string, type: RowsType, value: unknown, dialect: Dialect, inserted: boolean) => prepare(name, type, value, dialect, inserted, type.fields.map((f) => checkFor(f.type, dialect, f.schema)));
 
@@ -302,7 +302,7 @@ test("a pgvector vector member takes an array of finite numbers, written as the 
   // pgvector keeps -0, which JSON.stringify writes as 0.
   assert.deepEqual(prepareRows("items", items, [{ embedding: [-0, 1, 2] }], "postgres", true).value, [{ embedding: "[-0,1,2]" }]);
   const docs = structured(false, [["doc", record([field("embedding", pg("vector"))], "doc"), "doc", false, false]]).rows;
-  assert.deepEqual(prepareRows("docs", docs, [{ doc: { embedding: [-0, 1] } }], "postgres", true).value, [{ doc: '("[-0,1]")' }]);
+  assert.deepEqual(prepareRows("docs", docs, [{ doc: { embedding: [-0, 1] } }], "postgres", true).value, [{ doc: { embedding: "[-0,1]" } }]);
   for (const embedding of [[], [1, NaN], ["1"], "x".length]) assert.throws(() => prepareRows("items", items, [{ embedding }], "postgres", true), /embedding.* is vector\(3\), an array of finite numbers with one at least/);
 });
 
@@ -337,31 +337,31 @@ test("an array member tells its levels from its elements as a parameter does, so
   assert.throws(() => prepareRows("tagged", tagged.rows, [{ tags: [["x"]] }], "postgres", true), /"tags" element 1 element 1 /);
 });
 
-test("a jsonb[] member's element is any JSON but an array, which Postgres would read as one more dimension, checked as the text it is bound as", () => {
+test("a jsonb[] member goes as the array's text, so its element is any JSON, an array too, checked as the text it is bound as", () => {
   const docsOf = structured(false, [["docs", array({ kind: "json", label: "jsonb" } as EngineType), "jsonb[]", true, true]]);
-  assert.equal(renderParamType(docsOf.type, "postgres", false, docsOf.members), "readonly { docs?: (Exclude<JsonInput, readonly unknown[]> | null)[] | null }[]");
-  // The rows as the database receives them, written as the bind writes them.
-  const bound = (docs: unknown) => writeJson(prepareRows("docs", docsOf.rows, [{ docs }], "postgres", true).value, "postgres", (message) => assert.fail(message));
-  assert.equal(bound([{ a: [1] }, "x", null]), '[{"docs":[{"a":[1]},"x",null]}]');
-  assert.throws(() => bound([[1, 2]]), /"docs" element 1 is a JSON array, which an element of jsonb\[\] can't be: Postgres reads it as one more dimension/);
-  // A value whose toJSON() writes an array is one too, its toJSON() read once, at the element's index, and what it returns written as JSON.stringify writes it.
-  assert.throws(() => bound([{ toJSON: () => [1] }]), /"docs" element 1 is a JSON array/);
+  assert.equal(renderParamType(docsOf.type, "postgres", false, docsOf.members), "readonly { docs?: JsonInput[] | null }[]");
+  // The array's text as the database receives it.
+  const bound = (docs: unknown) => (prepareRows("docs", docsOf.rows, [{ docs }], "postgres", true).value as { docs: string }[])[0]!.docs;
+  assert.equal(bound([{ a: [1] }, "x", null]), String.raw`{"{\"a\":[1]}","\"x\"",NULL}`);
+  assert.equal(bound([[1, 2], []]), '{"[1,2]","[]"}');
+  // A value's toJSON() is read once, at the element's index, and what it returns written as JSON.stringify writes it.
+  assert.equal(bound([{ toJSON: () => [1] }]), '{"[1]"}');
   const keys: string[] = [];
   let calls = 0;
-  assert.equal(bound([null, { toJSON: (key: string) => (keys.push(key), { k: 1, nested: { toJSON: () => ++calls } }) }]), '[{"docs":[null,{"k":1,"nested":1}]}]');
+  assert.equal(bound([null, { toJSON: (key: string) => (keys.push(key), { k: 1, nested: { toJSON: () => ++calls } }) }]), String.raw`{NULL,"{\"k\":1,\"nested\":1}"}`);
   assert.deepEqual(keys, ["1"]);
-  assert.equal(bound([{ toJSON: () => ({ ok: true, toJSON: () => [1, 2] }) }, { toJSON: () => Object.assign(new Number(7), { toJSON: () => 99 }) }]), '[{"docs":[{"ok":true},7]}]');
+  assert.equal(bound([{ toJSON: () => ({ ok: true, toJSON: () => [1, 2] }) }, { toJSON: () => Object.assign(new Number(7), { toJSON: () => 99 }) }]), String.raw`{"{\"ok\":true}","7"}`);
   // One that writes no JSON value, or whose toJSON() throws, is refused with its place.
   assert.throws(() => bound([{ toJSON: () => undefined }]), /"docs" element 1 is jsonb, which holds a JSON value; got/);
   assert.throws(() => bound([{ toJSON: () => { throw new Error("nope"); } }]), /"docs" element 1 is jsonb, which holds a JSON value: nope\./);
   assert.throws(() => bound([{ toJSON: () => { throw null; } }]), /"docs" element 1 is jsonb, which holds a JSON value: null\./);
   assert.throws(() => bound([{ toJSON: () => { throw Object.create(null); } }]), /"docs" element 1 is jsonb, which holds a JSON value: a thrown object\./);
   // Reylo's own writer keeps a number past 2^53 exact and refuses NaN.
-  assert.equal(bound([{ big: 9007199254740993n }]), '[{"docs":[{"big":9007199254740993}]}]');
+  assert.equal(bound([{ big: 9007199254740993n }]), String.raw`{"{\"big\":9007199254740993}"}`);
   assert.throws(() => bound([{ n: NaN }]), /"docs" element 1 is .*NaN/);
-  // An element a schema types is any value of it but an array.
+  // An element a schema types is any value of it.
   const typed = structured(false, [["docs", array(checked({ type: ["object", "array"] }), true), "doc[]", true, true]]);
-  assert.match(renderParamType(typed.type, "postgres", false, typed.members), /docs\?: \(Exclude<.*, readonly unknown\[\]> \| null\)\[\] \| null/);
+  assert.equal(renderParamType(typed.type, "postgres", false, typed.members), "readonly { docs?: (Record<string, Json> | Json[] | null)[] | null }[]");
 });
 
 test("an hstore member takes an object of its keys, written as the text hstore reads", () => {
@@ -381,10 +381,10 @@ test("a never member refuses every value", () => {
   assert.throws(() => prepareRows("e", emptyArray, { xs: [null] }, "postgres", true), /"xs" element 1 is never, which holds no value; got null/);
   assert.throws(() => prepareRows("e", emptyArray, { xs: [[]] }, "postgres", true), /"xs" element 1 is never, which holds no value; got an array/);
   const composite = structured(true, [["c", record([field("x", { kind: "never" }, false, true), field("xs", array({ kind: "never" }, false))], "public.box"), "box", false, false]]).rows;
-  assert.deepEqual(prepareRows("e", composite, { c: { xs: [] } }, "postgres", true).value, { c: '(,"{}")' });
+  assert.deepEqual(prepareRows("e", composite, { c: { xs: [] } }, "postgres", true).value, { c: { xs: [] } });
   assert.throws(() => prepareRows("e", composite, { c: { x: null, xs: [] } }, "postgres", true), /field "x" is never, which holds no value; got null/);
   assert.throws(() => prepareRows("e", composite, { c: { x: "a", xs: [] } }, "postgres", true), /field "x" is never, which holds no value/);
-  assert.throws(() => prepareRows("e", composite, { c: { xs: [[]] } }, "postgres", true), /field "xs" is never, which holds no value/);
+  assert.throws(() => prepareRows("e", composite, { c: { xs: [[]] } }, "postgres", true), /field "xs" element 1 is never, which holds no value/);
   const requiredComposite = structured(true, [["c", record([field("x", { kind: "never" }), field("xs", array({ kind: "never" }, false))], "public.box"), "box", false, false]]).rows;
   assert.throws(() => prepareRows("e", requiredComposite, { c: { xs: [] } }, "postgres", true), /field "x" is never, which holds no value; got undefined/);
 });
@@ -411,7 +411,7 @@ test("ordinary query binding refuses values in never slots before the driver see
     db.close();
   }
   const seen: unknown[][] = [];
-  const stubPg = pgPool(async (text, values) => rowType(text, "box", ["a", "b"]) ?? (seen.push(values), { rows: [{ ok: 1 }] }));
+  const stubPg = pgPool(async (text, values) => (seen.push(values), { rows: [{ ok: 1 }] }));
   const pgNeverArray = defineQuery<{ xs: never[] }, { ok: number }, "one", "postgres">({
     dialect: "postgres",
     sql: "select 1 as ok where $1::text[] = '{}'",
@@ -430,19 +430,17 @@ test("ordinary query binding refuses values in never slots before the driver see
     assert.throws(() => pgNeverArray["~standard"].query.encode({ xs: bad as never }), ParameterError);
   }
   assert.equal(seen.length, 1, "rejected bindings never reach the driver");
-  const pgComposite = defineQuery<{ box: { a: number; b?: never } }, { ok: number }, "one", "postgres">({
+  // Postgres reads a row value's fields by position, so a parameter of one is refused too, as the engine refuses it.
+  const pgComposite = defineQuery<{ box: { a: number } }, { ok: number }, "one", "postgres">({
     dialect: "postgres",
     sql: "select 1 as ok where $1 is not null",
     params: ["box"],
     text: "select 1 as ok where $1 is not null",
     order: ["box"],
-    inputs: { box: { type: record([field("a", pg("int4")), field("b", { kind: "never" }, false, true)], "public.box"), nullable: false } },
+    inputs: { box: { type: record([field("a", pg("int4"))], "public.box"), nullable: false } },
     columns: [["ok", "int"]],
     cardinality: "one",
   });
-  await on(stubPg).run(pgComposite, { box: { a: 1 } });
-  assert.deepEqual(seen[1], ['("1",)']);
-  await assert.rejects(() => on(stubPg).run(pgComposite, { box: { a: 1, b: null as never } }), ParameterError);
-  await assert.rejects(() => on(stubPg).run(pgComposite, { box: { a: 1, b: "x" as never } }), ParameterError);
-  assert.equal(seen.length, 2, "rejected composite bindings never reach the driver");
+  await assert.rejects(() => on(stubPg).run(pgComposite, { box: { a: 1 } }), (e) => e instanceof ParameterError && /is a row value of public\.box, which Postgres reads by position: take it in a ::row/.test(e.message));
+  assert.equal(seen.length, 1, "a refused row value never reaches the driver");
 });
