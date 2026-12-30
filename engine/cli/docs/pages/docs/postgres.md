@@ -117,7 +117,7 @@ In TypeScript, `.run()` returns the same value for a type on every driver. The e
 
 **Rust**
 
-In Rust, `#[reylo::sql]` writes these types:
+In Rust, `#[reylo::sqlx::sql]` writes these types:
 
 | SQL type | Rust |
 | --- | --- |

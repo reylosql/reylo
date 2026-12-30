@@ -83,7 +83,7 @@ In TypeScript, `.run()` returns the same value for a type on every driver. The e
 
 **Rust**
 
-In Rust, `#[reylo::sql]` writes these types:
+In Rust, `#[reylo::sqlx::sql]` writes these types:
 
 | SQL type | Rust |
 | --- | --- |
@@ -248,7 +248,7 @@ where id = uuid_to_bin(:id)
 In Rust, Reylo can convert it for you. Turn on its `uuid` feature, and declare the parameter and the field as a `Uuid`:
 
 ```rust
-#[reylo::sql("select id, user_name from sessions where id = :id")]
+#[reylo::sqlx::sql("select id, user_name from sessions where id = :id")]
 pub mod get_session {
     pub struct Params { pub id: uuid::Uuid }
     pub struct Row { pub id: uuid::Uuid }
