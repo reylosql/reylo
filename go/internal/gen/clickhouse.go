@@ -2,6 +2,7 @@ package gen
 
 import (
 	"fmt"
+	"strconv"
 	"strings"
 )
 
@@ -10,6 +11,45 @@ const clickhouseBase = `// DBTX is what this package's statements run on: what c
 type DBTX interface {
 	Exec(ctx context.Context, query string, args ...any) error
 	Query(ctx context.Context, query string, args ...any) (driver.Rows, error)
+}
+
+// reyloCHText is a parameter's text, which ClickHouse reads as the type the statement declares it, or why it has none.
+type reyloCHText struct {
+	name, text string
+	err        error
+}
+
+// reyloWith is ctx with a statement's parameters. The driver is given their text, since it would escape a value again.
+func reyloWith(ctx context.Context, file string, params []reyloCHText) (context.Context, error) {
+	texts := make(clickhouse.Parameters, len(params))
+	for _, p := range params {
+		if p.err != nil {
+			return nil, fmt.Errorf("%s: parameter :%s: %w", file, p.name, p.err)
+		}
+		texts[p.name] = p.text
+	}
+	if len(params) == 0 {
+		return ctx, nil
+	}
+	return clickhouse.Context(ctx, clickhouse.WithParameters(texts)), nil
+}
+
+// reyloQuery runs a statement that returns rows.
+func reyloQuery(ctx context.Context, db DBTX, file, query string, params ...reyloCHText) (driver.Rows, error) {
+	ctx, err := reyloWith(ctx, file, params)
+	if err != nil {
+		return nil, err
+	}
+	return db.Query(ctx, query)
+}
+
+// reyloExec runs a statement that returns none.
+func reyloExec(ctx context.Context, db DBTX, file, query string, params ...reyloCHText) error {
+	ctx, err := reyloWith(ctx, file, params)
+	if err != nil {
+		return err
+	}
+	return db.Exec(ctx, query)
 }
 
 // ErrNoRows is the error of a statement that returns one row, and found none.
@@ -70,10 +110,10 @@ func reyloCloseRows(rows driver.Rows, err *error) {
 }
 
 // reyloEach runs a statement and yields its rows as they arrive, then its error, if any.
-func reyloEach[T any](ctx context.Context, db DBTX, query string, args []any, scan func(driver.Rows) (T, error)) iter.Seq2[T, error] {
+func reyloEach[T any](ctx context.Context, db DBTX, file, query string, params []reyloCHText, scan func(driver.Rows) (T, error)) iter.Seq2[T, error] {
 	return func(yield func(T, error) bool) {
 		var zero T
-		rows, err := db.Query(ctx, query, args...)
+		rows, err := reyloQuery(ctx, db, file, query, params...)
 		if err != nil {
 			yield(zero, err)
 			return
@@ -131,6 +171,13 @@ func (m *mapper) helper(name string) string {
 
 func (m *mapper) clickhouseReading(t *Type, at place) (r reading, err error) {
 	same := func(typ string) (reading, error) { return reading{typ: typ, raw: typ}, nil }
+	// raw is a type clickhouse-go fills, which a parameter has no use for.
+	raw := func(typ string) string {
+		if at.param {
+			return typ
+		}
+		return m.file.named(typ)
+	}
 	if t == nil {
 		return r, fmt.Errorf("%s has no type", at.where)
 	}
@@ -147,7 +194,7 @@ func (m *mapper) clickhouseReading(t *Type, at place) (r reading, err error) {
 		return same(map[bool]string{true: "float32", false: "float64"}[t.MantissaBits <= 23])
 	case "decimal":
 		if m.pkg.codecs.Decimal == "string" {
-			return reading{"string", m.file.named(shopspring), m.helper("reyloCHDecimalString")}, nil
+			return reading{"string", raw(shopspring), m.helper("reyloCHDecimalString")}, nil
 		}
 		return same(m.file.named(shopspring))
 	case "uuid":
@@ -157,7 +204,7 @@ func (m *mapper) clickhouseReading(t *Type, at place) (r reading, err error) {
 		return same(m.file.named(googleUUID + ".UUID"))
 	case "string":
 		if t.Format == "ipv4" || t.Format == "ipv6" {
-			return reading{m.file.named("net/netip.Addr"), m.file.named("net.IP"), fmt.Sprintf("%s(%t)", m.helper("reyloCHAddr"), t.Format == "ipv4")}, nil
+			return reading{m.file.named("net/netip.Addr"), raw("net.IP"), fmt.Sprintf("%s(%t)", m.helper("reyloCHAddr"), t.Format == "ipv4")}, nil
 		}
 		return same("string")
 	case "enum":
@@ -165,11 +212,13 @@ func (m *mapper) clickhouseReading(t *Type, at place) (r reading, err error) {
 		return reading{name, "string", m.helper("reyloCHLabelOf") + "[" + name + "]"}, err
 	case "date":
 		if m.pkg.codecs.Date == civilPath+".Date" {
-			return reading{m.file.named(civilPath + ".Date"), m.file.named("time.Time"), m.helper("reyloCHCivilDay")}, nil
+			return reading{m.file.named(civilPath + ".Date"), raw("time.Time"), m.helper("reyloCHCivilDay")}, nil
 		}
 		return reading{m.file.named("time.Time"), m.file.named("time.Time"), m.helper("reyloCHDay")}, nil
 	case "instant":
 		return reading{m.file.named("time.Time"), m.file.named("time.Time"), fmt.Sprintf("%s(%d)", m.helper("reyloCHInstant"), max(t.seconds(), 0))}, nil
+	case "struct":
+		return m.clickhouseTuple(t, at)
 	case "array":
 		if t.Label == "Map" {
 			return m.clickhouseMap(t, at)
@@ -248,12 +297,12 @@ func clickhouseBody(m *mapper, q query, card, sqlConst string, args []string, co
 	}
 	var b strings.Builder
 	run := func(doc, result, failed, collect string) {
-		fmt.Fprintf(&b, "// Run runs the statement and returns %s.\nfunc (q %s) Run(ctx context.Context, db DBTX) (%s, error) {\n\trows, err := db.Query(ctx, %s%s)\n\tif err != nil {\n\t\treturn %s, err\n\t}\n\treturn %s(rows, %s)\n}\n\n", doc, queryName, result, sqlConst, list, failed, collect, scan)
+		fmt.Fprintf(&b, "// Run runs the statement and returns %s.\nfunc (q %s) Run(ctx context.Context, db DBTX) (%s, error) {\n\trows, err := reyloQuery(ctx, db, %q, %s%s)\n\tif err != nil {\n\t\treturn %s, err\n\t}\n\treturn %s(rows, %s)\n}\n\n", doc, queryName, result, q.source, sqlConst, list, failed, collect, scan)
 	}
 	switch card {
 	case "none":
 		// ClickHouse says nothing of how many rows a write changed.
-		fmt.Fprintf(&b, "// Run runs the statement.\nfunc (q %s) Run(ctx context.Context, db DBTX) error {\n\treturn db.Exec(ctx, %s%s)\n}\n", queryName, sqlConst, list)
+		fmt.Fprintf(&b, "// Run runs the statement.\nfunc (q %s) Run(ctx context.Context, db DBTX) error {\n\treturn reyloExec(ctx, db, %q, %s%s)\n}\n", queryName, q.source, sqlConst, list)
 		return b.String(), nil
 	case "one":
 		run("its one row", rowName, rowName+"{}", "reyloExactlyOne")
@@ -262,9 +311,123 @@ func clickhouseBody(m *mapper, q query, card, sqlConst string, args []string, co
 	case "many":
 		m.file.imports["iter"] = true
 		run("every row", "[]"+rowName, "nil", "reyloCollect")
-		fmt.Fprintf(&b, "// All runs the statement and yields its rows as they arrive.\nfunc (q %s) All(ctx context.Context, db DBTX) iter.Seq2[%s, error] {\n\treturn reyloEach(ctx, db, %s, []any{%s}, %s)\n}\n\n", queryName, rowName, sqlConst, strings.Join(args, ", "), scan)
+		fmt.Fprintf(&b, "// All runs the statement and yields its rows as they arrive.\nfunc (q %s) All(ctx context.Context, db DBTX) iter.Seq2[%s, error] {\n\treturn reyloEach(ctx, db, %q, %s, []reyloCHText{%s}, %s)\n}\n\n", queryName, rowName, q.source, sqlConst, strings.Join(args, ", "), scan)
 	default:
 		return "", fmt.Errorf("the statement's cardinality %q is new to this generator", card)
 	}
 	return b.String() + m.clickhouseScan(q, cols), nil
+}
+
+// clickhouseTuple is how a named Tuple is read: into a struct of what clickhouse-go fills, which its fields come from.
+func (m *mapper) clickhouseTuple(t *Type, at place) (r reading, err error) {
+	for _, f := range t.Fields {
+		if isMapType(f.Type) {
+			if _, err := m.clickhouseElement(f, at.inside(f.Name, fmt.Sprintf("%s's key %q", at.where, f.Name))); err != nil {
+				return r, err
+			}
+		}
+	}
+	name, err := m.structType(t.Fields, nil, at)
+	if err != nil {
+		return r, err
+	}
+	raw, read := unexported(name)+"Raw", "read"+name
+	for _, n := range []string{raw, read} {
+		if err := m.pkg.declare(n, m.file.source); err != nil {
+			return r, err
+		}
+	}
+	var fields, fills strings.Builder
+	for _, f := range t.Fields {
+		one, field := m.reads[fmt.Sprintf("%s's key %q", at.where, f.Name)], exported(f.Name)
+		if one.raw == "*big.Int" && !f.Nullable {
+			// Inside a tuple, clickhouse-go fills a big.Int and no pointer to one.
+			one.raw, one.read = "big.Int", m.helper("reyloCHBigOf")
+		}
+		fmt.Fprintf(&fields, "\t%s %s `ch:%s`\n", field, one.raw, strconv.Quote(f.Name))
+		if one.read == "" {
+			fmt.Fprintf(&fills, "\tv.%[1]s = raw.%[1]s\n", field)
+			continue
+		}
+		m.file.imports["fmt"] = true
+		fmt.Fprintf(&fills, "\tif v.%[1]s, err = %[2]s(raw.%[1]s); err != nil {\n\t\treturn v, fmt.Errorf(%[3]q, err)\n\t}\n", field, one.read, strings.ReplaceAll(f.Name, "%", "%%")+": %w")
+	}
+	if !at.param {
+		m.file.decls = append(m.file.decls, fmt.Sprintf("// %[1]s is what clickhouse-go fills for a %[2]s.\ntype %[1]s struct {\n%[3]s}\n\nfunc %[4]s(raw %[1]s) (v %[2]s, err error) {\n%[5]s\treturn v, nil\n}\n", raw, name, fields.String(), read, fills.String()))
+	}
+	return reading{name, raw, read}, nil
+}
+
+// clickhouseWriter is the function that writes a parameter, or a value inside one, as the text ClickHouse reads its type
+// from. ClickHouse changes some values that its types can't hold and says nothing, so each is held to its type first.
+func (m *mapper) clickhouseWriter(s Slot, goType, where string) (string, error) {
+	if s.Nullable && goType != "*big.Int" {
+		s.Nullable = false
+		w, err := m.clickhouseWriter(s, strings.TrimPrefix(goType, "*"), where)
+		return m.helper("reyloCHOrNull") + "(" + w + ")", err
+	}
+	t := s.Type
+	between := func() string { return fmt.Sprintf("%q, %q", t.Min, t.Max) }
+	switch t.Kind {
+	case "boolean":
+		return m.helper("reyloCHBool"), nil
+	case "integer":
+		if t.Bits > 64 {
+			return fmt.Sprintf("%s(%d, %t, %t)", m.helper("reyloCHBig"), t.Bits, t.Unsigned, s.Nullable), nil
+		}
+		return m.helper("reyloCHInt") + "[" + goType + "]", nil
+	case "float":
+		return m.helper("reyloCHFloat") + "[" + goType + "]", nil
+	case "decimal":
+		if goType == "string" {
+			return fmt.Sprintf("%s(%d, %d)", m.helper("reyloCHNumber"), t.Precision-t.Scale, t.Scale), nil
+		}
+		return fmt.Sprintf("%s(%d, %d)", m.helper("reyloCHDecimal"), t.Precision-t.Scale, t.Scale), nil
+	case "uuid":
+		return m.helper("reyloCHUUID") + "[" + goType + "]", nil
+	case "string":
+		if t.Format != "" {
+			return fmt.Sprintf("%s(%t)", m.helper("reyloCHIP"), t.Format == "ipv4"), nil
+		}
+		return m.helper("reyloCHString"), nil
+	case "enum":
+		return fmt.Sprintf("%s[%s](%s)", m.helper("reyloCHLabel"), goType, quotedValues(t.Values)), nil
+	case "date":
+		if strings.HasPrefix(goType, "civil.") {
+			return m.helper("reyloCHCivilDate") + "(" + between() + ")", nil
+		}
+		return m.helper("reyloCHDate") + "(" + between() + ")", nil
+	case "instant":
+		return fmt.Sprintf("%s(%d, %s)", m.helper("reyloCHTime"), max(t.seconds(), 0), between()), nil
+	case "array":
+		if isMapType(t) {
+			f := t.Element.Type.Fields
+			k, err := m.clickhouseWriter(f[0], m.reads["each key of "+where].typ, "each key of "+where)
+			if err != nil {
+				return "", err
+			}
+			v, err := m.clickhouseWriter(f[1], m.reads["each value of "+where].typ, "each value of "+where)
+			return fmt.Sprintf("%s(%s, %s)", m.helper("reyloCHMap"), k, v), err
+		}
+		w, err := m.clickhouseWriter(*t.Element, strings.TrimPrefix(goType, "[]"), "each element of "+where)
+		return m.helper("reyloCHList") + "(" + w + ")", err
+	case "struct":
+		write := "write" + goType
+		if err := m.pkg.declare(write, m.file.source); err != nil {
+			return "", err
+		}
+		var parts strings.Builder
+		for _, f := range t.Fields {
+			at := fmt.Sprintf("%s's key %q", where, f.Name)
+			w, err := m.clickhouseWriter(f, m.reads[at].typ, at)
+			if err != nil {
+				return "", err
+			}
+			fmt.Fprintf(&parts, "\t\t%s(%q, v.%s, %s),\n", m.helper("reyloCHField"), f.Name, exported(f.Name), w)
+		}
+		m.file.decls = append(m.file.decls, fmt.Sprintf("func %s(v %s, top bool) (string, error) {\n\treturn reyloCHTuple(\n%s\t)\n}\n", write, goType, parts.String()))
+		m.helper("reyloCHTuple")
+		return write, nil
+	}
+	return "", fmt.Errorf("%s is %s, which this generator can't write: pass its text, as {%s:String}", where, t.Kind, where)
 }

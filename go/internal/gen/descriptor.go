@@ -149,6 +149,8 @@ type Type struct {
 	Scale        int         `json:"max_scale"`
 	MantissaBits int         `json:"mantissa_bits"`
 	Tick         string      `json:"tick"` // a time's smallest step, in seconds: 1, or 1/1000
+	Min          string      `json:"min"`  // a time's first value and its last, as ISO 8601
+	Max          string      `json:"max"`
 	Infinity     bool        `json:"infinity"`
 	NaN          bool        `json:"nan"`
 	Distinct     bool        `json:"distinct"`

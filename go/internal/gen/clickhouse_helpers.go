@@ -150,4 +150,227 @@ func reyloCHLabelOf[T ~string](raw string) (T, error) { return T(raw), nil }
 	"reyloCHDecimalString": {imports: []string{"github.com/shopspring/decimal"}, src: `// reyloCHDecimalString is a decimal's exact text.
 func reyloCHDecimalString(raw decimal.Decimal) (string, error) { return raw.String(), nil }
 `},
+	"reyloCHBigOf": {imports: []string{"math/big"}, src: `// reyloCHBigOf is a wide integer of a tuple's.
+func reyloCHBigOf(raw big.Int) (*big.Int, error) { return &raw, nil }
+`},
+	"reyloCHParam": {src: `// reyloCHParam is a parameter's text, as write gives it.
+func reyloCHParam[T any](name string, v T, write func(T, bool) (string, error)) reyloCHText {
+	text, err := write(v, true)
+	return reyloCHText{name, text, err}
+}
+`},
+	"reyloCHField": {src: `// reyloCHField is the text of one of a tuple's values.
+func reyloCHField[T any](name string, v T, write func(T, bool) (string, error)) reyloCHText {
+	text, err := write(v, false)
+	return reyloCHText{name, text, err}
+}
+`},
+	"reyloCHTuple": {imports: []string{"fmt", "strings"}, src: `// reyloCHTuple writes a tuple.
+func reyloCHTuple(fields ...reyloCHText) (string, error) {
+	texts := make([]string, len(fields))
+	for i, f := range fields {
+		if f.err != nil {
+			return "", fmt.Errorf("%s: %w", f.name, f.err)
+		}
+		texts[i] = f.text
+	}
+	return "(" + strings.Join(texts, ",") + ")", nil
+}
+`},
+	"reyloCHNull": {src: `// reyloCHNull is a null: a parameter's, or one inside another value.
+func reyloCHNull(top bool) string {
+	if top {
+		return "\\N"
+	}
+	return "NULL"
+}
+`},
+	"reyloCHOrNull": {needs: []string{"reyloCHNull"}, src: `// reyloCHOrNull writes a value that may be null.
+func reyloCHOrNull[T any](write func(T, bool) (string, error)) func(*T, bool) (string, error) {
+	return func(v *T, top bool) (string, error) {
+		if v == nil {
+			return reyloCHNull(top), nil
+		}
+		return write(*v, top)
+	}
+}
+`},
+	"reyloCHBool": {imports: []string{"strconv"}, src: `func reyloCHBool(v bool, _ bool) (string, error) { return strconv.FormatBool(v), nil }
+`},
+	"reyloCHInt": {imports: []string{"fmt"}, src: `func reyloCHInt[T int8 | int16 | int32 | int64 | uint8 | uint16 | uint32 | uint64](v T, _ bool) (string, error) {
+	return fmt.Sprint(v), nil
+}
+`},
+	"reyloCHBig": {imports: []string{"errors", "fmt", "math/big"}, needs: []string{"reyloCHNull"}, src: `// reyloCHBig writes an integer of more than 64 bits, or is an error for one its type doesn't hold, which ClickHouse
+// would wrap.
+func reyloCHBig(bits uint, unsigned, nullable bool) func(*big.Int, bool) (string, error) {
+	return func(v *big.Int, top bool) (string, error) {
+		switch {
+		case v == nil && nullable:
+			return reyloCHNull(top), nil
+		case v == nil:
+			return "", errors.New("it is nil, and takes no null")
+		}
+		first, end := new(big.Int), new(big.Int).Lsh(big.NewInt(1), bits)
+		if !unsigned {
+			end.Rsh(end, 1)
+			first.Neg(end)
+		}
+		if v.Cmp(first) < 0 || v.Cmp(end) >= 0 {
+			return "", fmt.Errorf("%s is past its type's integers, of %d bits", v, bits)
+		}
+		return v.String(), nil
+	}
+}
+`},
+	"reyloCHFloat": {imports: []string{"strconv", "strings"}, src: `func reyloCHFloat[T float32 | float64](v T, _ bool) (string, error) {
+	bits := 64
+	if _, ok := any(v).(float32); ok {
+		bits = 32
+	}
+	return strings.ToLower(strings.TrimPrefix(strconv.FormatFloat(float64(v), 'g', -1, bits), "+")), nil
+}
+`},
+	"reyloCHNumber": {imports: []string{"fmt", "github.com/shopspring/decimal"}, needs: []string{"reyloKeeps"}, src: `// reyloCHNumber writes a decimal's text, or is an error for one that ClickHouse would cut to its type, or that is none.
+func reyloCHNumber(whole, scale int) func(string, bool) (string, error) {
+	return func(v string, _ bool) (string, error) {
+		if _, err := decimal.NewFromString(v); err != nil {
+			return "", fmt.Errorf("%q is no number", v)
+		}
+		return v, reyloKeeps(v, whole, scale)
+	}
+}
+`},
+	"reyloCHDecimal": {imports: []string{"github.com/shopspring/decimal"}, needs: []string{"reyloKeeps"}, src: `// reyloCHDecimal writes a decimal, or is an error for one that ClickHouse would cut to its type.
+func reyloCHDecimal(whole, scale int) func(decimal.Decimal, bool) (string, error) {
+	return func(v decimal.Decimal, _ bool) (string, error) { return v.String(), reyloKeeps(v.String(), whole, scale) }
+}
+`},
+	"reyloCHQuoted": {src: `// reyloCHQuoted is text that needs no escape, in quotes inside another value.
+func reyloCHQuoted(text string, top bool) string {
+	if top {
+		return text
+	}
+	return "'" + text + "'"
+}
+`},
+	"reyloCHUUID": {imports: []string{"fmt"}, needs: []string{"reyloCHQuoted"}, src: `func reyloCHUUID[T fmt.Stringer](v T, top bool) (string, error) { return reyloCHQuoted(v.String(), top), nil }
+`},
+	"reyloCHIP": {imports: []string{"errors", "fmt", "net/netip"}, needs: []string{"reyloCHQuoted"}, src: `func reyloCHIP(four bool) func(netip.Addr, bool) (string, error) {
+	return func(v netip.Addr, top bool) (string, error) {
+		switch {
+		case !v.IsValid():
+			return "", errors.New("it is the zero netip.Addr, which is no address")
+		case v.Is4() != four:
+			return "", fmt.Errorf("%s is no address of its type", v)
+		case v.Zone() != "":
+			return "", fmt.Errorf("%s has a zone, which its type doesn't keep", v)
+		}
+		return reyloCHQuoted(v.String(), top), nil
+	}
+}
+`},
+	"reyloCHString": {imports: []string{"strings"}, src: `var reyloCHEscapes = strings.NewReplacer("\\", "\\\\", "\t", "\\t", "\n", "\\n", "\r", "\\r", "\x00", "\\0", "\b", "\\b", "\f", "\\f")
+
+// reyloCHString writes a string, of any bytes.
+func reyloCHString(v string, top bool) (string, error) {
+	if v = reyloCHEscapes.Replace(v); top {
+		return v, nil
+	}
+	return "'" + strings.ReplaceAll(v, "'", "\\'") + "'", nil
+}
+`},
+	"reyloCHLabel": {imports: []string{"fmt", "slices"}, needs: []string{"reyloCHString"}, src: `// reyloCHLabel writes an enum's label, or is an error for one it doesn't have.
+func reyloCHLabel[T ~string](labels ...string) func(T, bool) (string, error) {
+	return func(v T, top bool) (string, error) {
+		if !slices.Contains(labels, string(v)) {
+			return "", fmt.Errorf("%q is none of its labels", string(v))
+		}
+		return reyloCHString(string(v), top)
+	}
+}
+`},
+	"reyloCHDate": {imports: []string{"fmt", "time"}, needs: []string{"reyloCHQuoted"}, src: `// reyloCHDate writes a date, the value's own wall clock's, or is an error for one its type doesn't hold, which
+// ClickHouse would read as another.
+func reyloCHDate(first, last string) func(time.Time, bool) (string, error) {
+	return func(v time.Time, top bool) (string, error) {
+		text := v.Format(time.DateOnly)
+		if v.Year() < 0 || v.Year() > 9999 || text < first || text > last {
+			return "", fmt.Errorf("%s is not from %s to %s, as its type's dates are", text, first, last)
+		}
+		return reyloCHQuoted(text, top), nil
+	}
+}
+`},
+	"reyloCHCivilDate": {imports: []string{"cloud.google.com/go/civil", "fmt", "time"}, needs: []string{"reyloCHDate"}, src: `func reyloCHCivilDate(first, last string) func(civil.Date, bool) (string, error) {
+	return func(v civil.Date, top bool) (string, error) {
+		if !v.IsValid() {
+			return "", fmt.Errorf("%v is no civil.Date", v)
+		}
+		return reyloCHDate(first, last)(v.In(time.UTC), top)
+	}
+}
+`},
+	"reyloCHTime": {imports: []string{"fmt", "math", "time"}, src: `// reyloCHTime writes a time as its seconds since 1970, which no time zone changes, cut to digits of a second and never
+// rounded up, or is an error for one its type doesn't hold, which ClickHouse would read as another.
+func reyloCHTime(digits int, first, last string) func(time.Time, bool) (string, error) {
+	from, _ := time.Parse(time.RFC3339Nano, first)
+	to, _ := time.Parse(time.RFC3339Nano, last)
+	return func(v time.Time, _ bool) (string, error) {
+		tick := int64(math.Pow10(9 - digits))
+		seconds, ticks := v.Unix(), int64(v.Nanosecond())/tick
+		if cut := time.Unix(seconds, ticks*tick); cut.Before(from) || cut.After(to) {
+			return "", fmt.Errorf("%s is not from %s to %s, as its type's times are", v.UTC().Format(time.RFC3339Nano), first, last)
+		}
+		sign := ""
+		if seconds < 0 {
+			sign = "-"
+			if ticks > 0 {
+				seconds, ticks = seconds+1, 1e9/tick-ticks
+			}
+			seconds = -seconds
+		}
+		if digits == 0 {
+			// Ten digits, since ClickHouse takes fewer for a date.
+			return fmt.Sprintf("%s%010d", sign, seconds), nil
+		}
+		return fmt.Sprintf("%s%d.%0*d", sign, seconds, digits, ticks), nil
+	}
+}
+`},
+	"reyloCHList": {imports: []string{"fmt", "strings"}, src: `// reyloCHList writes an array, an empty one for a nil slice.
+func reyloCHList[T any](write func(T, bool) (string, error)) func([]T, bool) (string, error) {
+	return func(list []T, _ bool) (string, error) {
+		texts := make([]string, len(list))
+		for i, v := range list {
+			text, err := write(v, false)
+			if err != nil {
+				return "", fmt.Errorf("element %d: %w", i+1, err)
+			}
+			texts[i] = text
+		}
+		return "[" + strings.Join(texts, ",") + "]", nil
+	}
+}
+`},
+	"reyloCHMap": {imports: []string{"fmt", "slices", "strings"}, src: `// reyloCHMap writes a Map, its entries in the order of their keys' text.
+func reyloCHMap[K comparable, V any](key func(K, bool) (string, error), value func(V, bool) (string, error)) func(map[K]V, bool) (string, error) {
+	return func(m map[K]V, _ bool) (string, error) {
+		texts := make([]string, 0, len(m))
+		for k, v := range m {
+			name, err := key(k, false)
+			if err != nil {
+				return "", fmt.Errorf("the key %v: %w", k, err)
+			}
+			text, err := value(v, false)
+			if err != nil {
+				return "", fmt.Errorf("the key %v: %w", k, err)
+			}
+			texts = append(texts, name+":"+text)
+		}
+		slices.Sort(texts)
+		return "{" + strings.Join(texts, ",") + "}", nil
+	}
+}
+`},
 }
