@@ -660,6 +660,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
     }
     // Bound in the order the rewritten statement numbers them, a parameter written twice bound twice.
     let mut binds = Vec::new();
+    let mut made = Vec::new();
     for name in &order {
         let encode = encodes.get(name).cloned().unwrap_or_else(|| {
             let field = field_ident(name, span).map(|f| quote!(#f)).unwrap_or_default();
