@@ -1134,6 +1134,14 @@ impl Builder<'_> {
         calls
     }
 
+    /// Whether a subquery of an expression names an aggregate that may be of the query around it, one
+    /// [`crate::mysql::calls_aggregate`] does not count.
+    fn hides_aggregate(&mut self, e: &Expr) -> bool {
+        let mut inner = Vec::new();
+        subqueries(e, &mut inner);
+        !inner.is_empty() && !crate::mysql::calls_aggregate(e) && self.own_aggregates(e) > 0
+    }
+
     /// Whether every aggregate a scalar subquery's text names is its own for certain
     /// ([`Builder::owns`]) or, likewise, a subquery's inside its one select item.
     fn keeps_its_aggregates(&mut self, q: &Query) -> bool {
@@ -1421,8 +1429,10 @@ impl Builder<'_> {
         // a bare column, so it goes in a probe apart from theirs. One that reads a column beside its
         // aggregate is valid only under the GROUP BY, and has a probe of its own there: no other value
         // loses its type where no probe can carry it, or where the column is one of a query around.
+        // So does a value whose subquery may aggregate this query's rows (`(select max(u.id))`), which the
+        // server refuses beside a bare column too.
         let windowed = self.in_window > 0 && self.reads_grouped_rows() && crate::mysql::calls_aggregate_surely(&e);
-        if windowed && crate::mysql::reads_row(&e, &Columns::new()) {
+        if (windowed && crate::mysql::reads_row(&e, &Columns::new())) || self.hides_aggregate(&e) {
             self.next_ctx += 1;
             if let Some(group) = self.groups.get(&ctx).cloned() {
                 self.groups.insert(self.next_ctx, group);
@@ -2552,6 +2562,9 @@ mod tests {
         let (probes, columns) = planned("select json_object('a', (select p.title from posts p where p.id = u.id), 'b', (select 1 union select 2 limit 1), 'n', u.n, 'c', (select count(*) from posts p)) as o from users u");
         assert_eq!(probes, ["SELECT (SELECT p.title FROM posts p WHERE p.id = u.id), (SELECT 1 UNION SELECT 2 LIMIT 1), u.n FROM users u", "SELECT count(*) FROM posts p"]);
         assert_eq!(columns, [(0, object(&[("a", leaf(0)), ("b", leaf(1)), ("n", leaf(2)), ("c", Shape::Column { probe: 1, index: 0 })]))]);
+        // One that may aggregate the outer query's rows has a probe of its own, which the server would refuse beside a bare column.
+        let (probes, _) = planned("select (select json_object('t', p.title, 'm', (select max(p.id)), 's', (select x.title from posts x where x.id = p.id)) from posts p limit 1) as o from users u");
+        assert_eq!(probes, ["SELECT p.title, (SELECT x.title FROM posts x WHERE x.id = p.id) FROM posts p", "SELECT (SELECT max(p.id)) FROM posts p"]);
         // As a result column it is the server's own answer, which takes no probe.
         assert_eq!(planned("select (select p.title from posts p where p.id = u.id) as a from users u"), (vec![], vec![]));
     }
