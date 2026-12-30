@@ -601,8 +601,9 @@ async fn main() -> Result<(), sqlx::Error> {
     let mut partial = item.clone();
     partial.docs = None;
     let entries = vec![mixed_events::Entry { item: item.clone() }, mixed_events::Entry { item: partial }];
-    let mixed = mixed_events::Query { entries }.run(&pool).await?;
+    let mut mixed = mixed_events::Query { entries }.run(&pool).await?;
     assert_eq!(mixed.len(), 2);
+    assert_eq!((mixed[0].docs.take(), mixed[1].docs.take()), (item.docs.clone(), None));
     assert_eq!(mixed[0], mixed[1]);
     assert_eq!(mixed[0].details.as_ref().unwrap().at, Some(bound));
     assert_eq!(mixed[0].span, Some(sqlx::postgres::types::PgRange::from(bound..)));
