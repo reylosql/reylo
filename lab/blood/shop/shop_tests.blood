@@ -7,7 +7,7 @@ insert into customers (email, name, tier) values ('ada@example.com', 'Ada', 'pro
 insert into orders (customer_id, total, paid) values (1, 19.5, 1), (1, 4.25, 0);
 create table visits (id integer primary key, at datetime not null default current_timestamp, day date, seen timestamptz, checked date check (typeof(checked) = 'text'));
 insert into visits values (1, '2026-01-02 03:04:05', '2026-01-02', '2026-01-02T03:04:05Z', '2026-01-03'), (2, 1767323045, null, null, '2026-01-04');
-create table files (id integer primary key, raw blob not null, price numeric, weight real);
+create table files (id integer primary key, raw blob not null, price numeric, weight real, token uuid);
 "#
 
 test "SQLite queries read and write" {
@@ -29,8 +29,8 @@ test "SQLite queries read and write" {
         assert totals.len() == 2
         assert totals[0].total == .Some(23.75)
         assert shop.queries.set_tier(tier: ada.tier, id: 2)? == 1
-        let added = try { shop.queries.add_orders(orders: [.{ customer_id: 2, total: 1.5, paid: .None }, .{ customer_id: 2, total: 2.5, paid: .Some(1) }])? }
-        assert added == .Ok(2)
+        let added = shop.queries.add_orders(orders: [.{ customer_id: 2, total: 1.5, paid: .None }, .{ customer_id: 2, total: 2.5, paid: .Some(1) }])?
+        assert added == 2
         // A column declared a date reads as one, and a number in it is refused.
         let .Some(visit) = shop.queries.get_visit(id: 1)? else { assert false; return }
         assert "${visit.at}" == "2026-01-02T03:04:05"
@@ -80,13 +80,20 @@ test "rows hold bytes, any number, and an infinity" {
         sql.exec_script(SCHEMA)?
         let zero: f64 = 0.0
         assert shop.queries.add_files(files: [
-            .{ id: 1, raw: [0u8, 255u8], price: .Some(sql.real(1.5)), weight: .Some(1.0 / zero) },
-            .{ id: 2, raw: [], price: .Some(sql.int(3)), weight: .None },
+            .{ id: 1, raw: [0u8, 255u8], price: .Some(sql.real(1.5)), weight: .Some(1.0 / zero), token: .Some("0190D8C4-5B1C-7C3E-9B1A-1D2E3F405060") },
+            .{ id: 2, raw: [], price: .Some(sql.int(3)), weight: .None, token: .None },
         ])? == 2
         let files = shop.queries.list_files()?
         assert files[0].raw == [0u8, 255u8] && files[1].raw.len() == 0
         assert files[0].price == sql.real(1.5) && files[1].price == sql.int(3)
         assert files[0].weight == .Some(1.0 / zero) && files[1].weight is .None
-        assert (try { shop.queries.add_files(files: [.{ id: 3, raw: [], price: .Some(sql.bytes([1u8])), weight: .None }])? }) is .Err(.Usage)
+        for (price, weight, refused) in [(sql.bytes([1u8]), 0.5, "price can't hold bytes, which a row has no form for"), (sql.int(1), zero / zero, "weight can't hold NaN")] {
+            let said = try { let _ = shop.queries.add_files(files: [.{ id: 3, raw: [], price: .Some(price.clone()), weight: .Some(weight), token: .None }])?; "sent" } catch { shop.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
+            assert said == refused
+        }
+        // A UUID is read from its text or its bytes.
+        sql.exec_script("update files set token = x'0190d8c45b1c7c3e9b1a1d2e3f405060' where id = 2")?
+        let tokens = shop.queries.list_files()?
+        assert tokens[0].token == .Some(std.Uuid.parse("0190d8c4-5b1c-7c3e-9b1a-1d2e3f405060")?) && tokens[1].token == tokens[0].token
     }
 }

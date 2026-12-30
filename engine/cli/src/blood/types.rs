@@ -2,6 +2,7 @@ use super::{field, literal, pascal, Module, RESERVED_TYPES};
 use crate::typescript::{delimiter_of, geometric, items, kind};
 use reylo_engine_core::config::{BloodCodecs, BloodDate, BloodDateTime, BloodDecimal, BloodDuration, BloodInet, BloodInstant, BloodJson, BloodTime, BloodUuid};
 use reylo_engine_core::dialect::Dialect;
+use reylo_engine_core::structured::sqlite_name;
 use serde_json::Value;
 use std::collections::BTreeSet;
 
@@ -33,7 +34,7 @@ pub(super) struct Ty {
     text: Option<String>,
     /// Its reader as an element of a Postgres array.
     element: Option<Read>,
-    /// Its JSON as a `::rows` member.
+    /// Its JSON as a `::rows` member, `~` standing for the query and the member a refusal names.
     json: Option<String>,
     /// An enum the module defines, which copies.
     copy: bool,
@@ -63,7 +64,7 @@ impl Ty {
 
     /// Any value, as the driver has it.
     fn val() -> Self {
-        Ty::new("sql.Val", Read::FromVal, "@.clone()").with_json("reylo_val_json(@)?")
+        Ty::new("sql.Val", Read::FromVal, "@.clone()").with_json("reylo_val_json(@, ~)?")
     }
 
     pub(super) fn name(&self, of: &Value) -> String {
@@ -195,7 +196,7 @@ fn dated(name: &str, codecs: &BloodCodecs) -> Option<Ty> {
 fn sqlite(t: &Value, codecs: &BloodCodecs) -> Ty {
     let t = physical(t);
     let integer = || Ty::new("i64", Read::FromVal, "sql.int(@)").with_json("std.json.encode(@)");
-    let real = || Ty::new("f64", Read::FromVal, "sql.real(@)").with_json("reylo_real_json(@)?");
+    let real = || Ty::new("f64", Read::FromVal, "sql.real(@)").with_json("reylo_real_json(@, ~)?");
     let text = || Ty::new("str", Read::FromVal, "sql.text(@)").with_json("std.json.encode(@)");
     // The statement reads a blob's hexadecimal out of the JSON.
     let blob = || Ty::new("Vec<u8>", Read::FromVal, "sql.bytes(@.view_of())").with_json("std.json.encode(std.enc.hex_str(@.view_of()))");
@@ -205,6 +206,9 @@ fn sqlite(t: &Value, codecs: &BloodCodecs) -> Ty {
     // `check (typeof(…) = 'text')` makes it a string of that declared name.
     if let ("string" | "union", Some(name)) = (kind(t), t["label"].as_str().and_then(sqlite_date)) {
         return dated(name, codecs).unwrap_or_else(self::text);
+    }
+    if let ("string" | "union", Some("uuid")) = (kind(t), t["label"].as_str().map(sqlite_name).as_deref()) {
+        return if codecs.uuid == Some(BloodUuid::Text) { self::text() } else { Ty::new("std.Uuid", Read::By("reylo_sqlite_uuid"), "sql.text(@.text())") };
     }
     match kind(t) {
         "boolean" => boolean(),
@@ -224,9 +228,15 @@ fn sqlite(t: &Value, codecs: &BloodCodecs) -> Ty {
     }
 }
 
+/// Whether a SQLite column is declared a date, a time or a UUID, each of which it can hold in more
+/// than one form.
+fn sqlite_formed(declared: &str) -> bool {
+    sqlite_date(declared).is_some() || sqlite_name(declared) == "uuid"
+}
+
 /// Postgres's name for the date or time a SQLite column is declared.
 fn sqlite_date(declared: &str) -> Option<&'static str> {
-    Some(match reylo_engine_core::structured::sqlite_name(declared).as_str() {
+    Some(match sqlite_name(declared).as_str() {
         "date" => "date",
         "time" | "time without time zone" => "time",
         "datetime" | "timestamp" | "timestamp without time zone" => "timestamp",
@@ -251,8 +261,8 @@ impl Module {
         if !items(&param["members"]).is_empty() {
             return self.structured(dialect, param, own);
         }
-        // SQLite keeps and compares a date as the text it is given, whose form only the application knows.
-        if dialect == Dialect::Sqlite && physical(&param["type"])["label"].as_str().is_some_and(|d| sqlite_date(d).is_some()) {
+        // SQLite keeps and compares a date or a UUID as it is given, in a form only the application knows.
+        if dialect == Dialect::Sqlite && physical(&param["type"])["label"].as_str().is_some_and(sqlite_formed) {
             return Ok(if kind(physical(&param["type"])) == "string" { text() } else { Ty::val() });
         }
         self.ty(dialect, &param["type"], own, param["name"].as_str().unwrap_or_default())
@@ -271,13 +281,15 @@ impl Module {
             let raw = member["name"].as_str().unwrap_or_default();
             let id = field(raw).ok_or_else(|| format!("the member {raw:?} makes no field's name: name it with letters, digits and _"))?;
             // The member's type carries its affinity, NUMERIC for a date, and `written` the name it was given.
-            let date = dialect == Dialect::Sqlite && param["members"][i]["written"].as_str().is_some_and(|d| sqlite_date(d).is_some());
-            let ty = if date { text() } else { self.ty(dialect, &member["type"], &format!("{name}{}", pascal(raw).unwrap_or_default()), raw)? };
+            let formed = dialect == Dialect::Sqlite && param["members"][i]["written"].as_str().is_some_and(sqlite_formed);
+            let ty = if formed { text() } else { self.ty(dialect, &member["type"], &format!("{name}{}", pascal(raw).unwrap_or_default()), raw)? };
             let mut json = ty.json.clone().ok_or_else(|| format!("{raw}: no Blood value for its type in ::rows"))?;
             // A document that is JSON's null would arrive as SQL's, which `.None` is for.
             if kind(&member["type"]) == "json" && (ty.blood == ANY_JSON || ty.blood == "str" || ty.blood.starts_with("Option<")) {
-                json = format!("reylo_document({json})?");
+                json = format!("reylo_document({json}, ~)?");
             }
+            // What refuses a value names the query and the member.
+            let json = json.replace('~', &format!("{}, {}", literal(&self.source), literal(raw)));
             let (optional, nullable) = (member["optional"] == true, member["nullable"] == true);
             let value = format!("v.{id}");
             let (spelled, sent) = if optional || nullable {
@@ -292,7 +304,7 @@ impl Module {
             fields.push_str(&format!("    pub {id}: {spelled},\n"));
             members.push_str(&format!("        ({}, {sent}),\n", literal(raw)));
         }
-        let (fails, raised) = if members.contains(")?") { (" fails { sql.Error }", "?") } else { ("", "") };
+        let (fails, raised) = if members.contains(")?") { (" fails { Unreadable }", "?") } else { ("", "") };
         self.define(&name, format!("pub struct {name} {{\n{fields}}}\n\npriv fn {name}.json(v: {name}) -> str{fails} {{\n    reylo_object([\n{members}    ])\n}}\n"))?;
         Ok(if many {
             Ty::new(&format!("Vec<{name}>"), Read::FromVal, &format!("sql.text(reylo_list([e.json(){raised} for e in @]))"))
@@ -309,7 +321,7 @@ impl Module {
                 let name = self.json(own, &t["schema"])?;
                 if name == ANY_JSON && self.codecs.json == Some(BloodJson::Text) {
                     // Its text as it is, a parameter's sent on unparsed, for the database to check.
-                    return Ok(Ty { json: Some("reylo_json_text(@)?".into()), ..self::text() });
+                    return Ok(Ty { json: Some("reylo_json_text(@, ~)?".into()), ..self::text() });
                 }
                 let encoded = "std.json.encode(@)";
                 let read = if std::mem::take(&mut self.decimals) { "reylo_exact_json" } else { "reylo_json" };
@@ -542,7 +554,7 @@ mod tests {
     #[test]
     fn a_row_sends_sqlite_s_bytes_and_numbers_and_no_null_document() {
         let rows = |member: Value| {
-            let mut module = Module::default();
+            let mut module = Module { source: "queries/add.sql".into(), ..Default::default() };
             let dialect = if member["kind"] == "json" { Dialect::Postgres } else { Dialect::Sqlite };
             let of = json!({"name": "list", "members": [{"written": "x"}], "type": {"kind": "array", "element": {"type": {"kind": "struct", "fields": [{"name": "v", "type": member}]}}}});
             let bind = module.param(dialect, &of, "List").unwrap().param(&json!({}), "p.list").1;
@@ -552,10 +564,10 @@ mod tests {
         assert!(blob.contains("Option.Some(std.json.encode(std.enc.hex_str(v.v.view_of())))"), "{blob}");
         assert_eq!(bind, "sql.text(reylo_list([e.json() for e in p.list]))");
         let (number, bind) = rows(json!({"kind": "union", "label": "NUMERIC"}));
-        assert!(number.contains("Option.Some(reylo_val_json(v.v)?)") && number.contains("-> str fails { sql.Error }"), "{number}");
+        assert!(number.contains(r#"Option.Some(reylo_val_json(v.v, "queries/add.sql", "v")?)"#) && number.contains("-> str fails { Unreadable }"), "{number}");
         assert_eq!(bind, "sql.text(reylo_list([e.json()? for e in p.list]))");
-        assert!(rows(json!({"kind": "json", "label": "jsonb"})).0.contains("Option.Some(reylo_document(std.json.encode(v.v))?)"));
-        assert!(rows(json!({"kind": "float"})).0.contains("reylo_real_json(v.v)?"));
+        assert!(rows(json!({"kind": "json", "label": "jsonb"})).0.contains(r#"Option.Some(reylo_document(std.json.encode(v.v), "queries/add.sql", "v")?)"#));
+        assert!(rows(json!({"kind": "float"})).0.contains(r#"reylo_real_json(v.v, "queries/add.sql", "v")?"#));
     }
 
     #[test]
@@ -614,7 +626,7 @@ mod tests {
         for t in [json!({"kind": "date"}), json!({"kind": "instant"}), json!({"kind": "uuid"}), json!({"kind": "decimal", "precision": 10, "max_scale": 2})] {
             assert_eq!(postgres(&t, &text).blood, "str", "{t}");
         }
-        for (declared, blood) in [("DATE", "std.time.Date"), ("datetime", "std.time.DateTime"), ("TIMESTAMPTZ", "std.time.Timestamp"), ("NUMERIC", "sql.Val")] {
+        for (declared, blood) in [("DATE", "std.time.Date"), ("datetime", "std.time.DateTime"), ("TIMESTAMPTZ", "std.time.Timestamp"), ("Uuid", "std.Uuid"), ("NUMERIC", "sql.Val")] {
             assert_eq!(sqlite(&json!({"kind": "union", "label": declared}), &BloodCodecs::default()).blood, blood, "{declared}");
         }
         assert_eq!(sqlite(&json!({"kind": "union", "label": "DATE"}), &text).blood, "str");

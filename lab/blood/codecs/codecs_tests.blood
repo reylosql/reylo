@@ -43,7 +43,10 @@ test "text holds what Blood's own types refuse" {
             }
             // Text that isn't one JSON value could reach past its place in a row.
             sql.exec_script("truncate notes")?
-            for meta in ["1, \"id\": 6000", "null", "{"] { assert (try { codecs.queries.add_notes(notes: [.{ id: 5, meta: meta.clone() }])? }) is .Err(.Usage) }
+            for (meta, refused) in [("1, \"id\": 6000", "meta can't hold text that is no JSON value"), ("null", "meta can't be JSON's null, which a row would store as NULL"), ("{", "meta can't hold text that is no JSON value")] {
+                let said = try { let _ = codecs.queries.add_notes(notes: [.{ id: 5, meta: meta.clone() }])?; "sent" } catch { codecs.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
+                assert said == refused
+            }
             assert codecs.queries.add_notes(notes: [.{ id: 5, meta: r#"{"n": 1.10}"# }])? == 1
             // A decimal longer than Blood's 28 digits is refused, never rounded.
             sql.exec_script("update readings set total = 1234567890123456789012345678901234567890")?

@@ -1,1 +1,1 @@
-select raw, price, weight from files order by id
+select raw, price, weight, token from files order by id

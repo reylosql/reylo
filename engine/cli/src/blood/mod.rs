@@ -195,6 +195,8 @@ struct Module {
     own: Vec<String>,
     /// The types that query's project picks, `blood.codecs` in its project file.
     codecs: BloodCodecs,
+    /// That query's file, which its errors name.
+    source: String,
     /// Whether the type being written is a parameter's.
     sending: bool,
     /// Whether the JSON being written holds a decimal, which is checked before it is read.
@@ -221,6 +223,7 @@ impl Module {
         if name.starts_with("reylo_") {
             return Err(format!("{name} is a name the module's own helpers may have: rename the file"));
         }
+        self.source = source.into();
         let title = pascal(name.trim_start_matches("r#")).ok_or("the file's name makes no type's name")?;
         let text = analysis["rewritten"]["sql"].as_str().ok_or("the analysis has no SQL")?;
         let params = items(&analysis["params"]);
@@ -272,7 +275,7 @@ impl Module {
         if !about.is_empty() {
             out.push_str("///\n");
         }
-        out.push_str(&format!("/// `{source}`\npub fn {name}({takes}) -> {returns} needs {{ sql.Db }} fails {{ {} }} {{\n", if read.is_some() { "sql.Error, Unreadable" } else { "sql.Error" }));
+        out.push_str(&format!("/// `{source}`\npub fn {name}({takes}) -> {returns} needs {{ sql.Db }} fails {{ {} }} {{\n", if read.is_some() || sent.iter().any(|bind| bind.contains(")?")) { "sql.Error, Unreadable" } else { "sql.Error" }));
         // The statement as Reylo analyzed it, without the whitespace after it.
         let sql = literal(text.trim_end());
         let values = sent.join(", ");

@@ -1,5 +1,5 @@
-/// A result that isn't what its query was generated for, as after the database changed. It shows
-/// as `queries/invoice.sql: day can't hold infinity`.
+/// A result that isn't what its query was generated for, as after the database changed, or a value a
+/// list of rows can't send. It shows as `queries/invoice.sql: day can't hold infinity`.
 @derive(Eq)
 pub struct Unreadable {
     pub query: str,
@@ -455,21 +455,21 @@ priv fn reylo_bytes(v: sql.Val) -> Vec<u8> fails { sql.Error } {
 }
 
 /// JSON's own null inside a row would be read as SQL's, so it is refused: `.None` is SQL's.
-priv fn reylo_document(json: str) -> str fails { sql.Error } {
-    if json.trim() == "null" { fail sql.Error.Usage }
+priv fn reylo_document(json: str, query: str, column: str) -> str fails { Unreadable } {
+    if json.trim() == "null" { fail Unreadable { query: query.clone(), column: column.clone(), why: "can't be JSON's null, which a row would store as NULL" } }
     json.clone()
 }
 
 /// Text that is one JSON value, and so stays inside its place in a row.
-priv fn reylo_json_text(s: str) -> str fails { sql.Error } {
-    try { let _ = std.json.Value.parse(s)? } catch { _ => fail sql.Error.Usage }
+priv fn reylo_json_text(s: str, query: str, column: str) -> str fails { Unreadable } {
+    try { let _ = std.json.Value.parse(s)? } catch { _ => fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold text that is no JSON value" } }
     s.clone()
 }
 
 /// JSON has no infinity, and SQLite reads one from a number past the largest. A NaN would be a null,
 /// which a statement may skip the row for.
-priv fn reylo_real_json(x: f64) -> str fails { sql.Error } {
-    if x != x { fail sql.Error.Usage }
+priv fn reylo_real_json(x: f64, query: str, column: str) -> str fails { Unreadable } {
+    if x != x { fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold NaN" } }
     if x > std.f64.MAX { return "9e999" }
     if x < -std.f64.MAX { return "-9e999" }
     std.json.encode(x)
@@ -477,12 +477,21 @@ priv fn reylo_real_json(x: f64) -> str fails { sql.Error } {
 
 /// A SQLite value whose column holds any kind. Bytes have no form the statement tells from text, and
 /// a null is `.None`.
-priv fn reylo_val_json(v: sql.Val) -> str fails { sql.Error } {
+priv fn reylo_val_json(v: sql.Val, query: str, column: str) -> str fails { Unreadable } {
     match v {
         .Bool(b) => std.json.encode(b),
         .Int(i) => std.json.encode(i),
-        .Real(x) => reylo_real_json(x)?,
+        .Real(x) => reylo_real_json(x, query, column)?,
         .Text(s) => std.json.encode(s),
-        _ => fail sql.Error.Usage,
+        .Null => fail Unreadable { query: query.clone(), column: column.clone(), why: "can't be null here: write .None" },
+        _ => fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold bytes, which a row has no form for" },
     }
+}
+
+/// A SQLite column declared a UUID holds its text or its 16 bytes.
+priv fn reylo_sqlite_uuid(v: sql.Val) -> std.Uuid fails { sql.Error } {
+    let .Bytes(b) = v else { return reylo_uuid(v)? }
+    if b.len() != 16 { fail sql.Error.Decode }
+    let hex = std.enc.hex_str(b.view_of())
+    reylo_uuid(sql.text("${hex[0..8]}-${hex[8..12]}-${hex[12..16]}-${hex[16..20]}-${hex[20..32]}"))?
 }

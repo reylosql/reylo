@@ -112,7 +112,8 @@ test "lists of boxes, bytes and JSON, and a time finer than Postgres keeps" {
             assert second.paid.to_str() == "-7.00"
             assert second.seen == row.seen
             // A document that is JSON's null can't be told from SQL's inside a row, so it is refused.
-            assert (try { blog.queries.add_notes(notes: [.{ id: 1, doc: .Some(std.json.Value.Null) }])? }) is .Err(.Usage)
+            let refused = try { let _ = blog.queries.add_notes(notes: [.{ id: 1, doc: .Some(std.json.Value.Null) }])?; "sent" } catch { blog.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
+            assert refused == "doc can't be JSON's null, which a row would store as NULL"
             assert blog.queries.add_notes(notes: [.{ id: 1, doc: .None }, .{ id: 2, doc: .Some(std.json.Value.parse("{\"a\": null}")?) }])? == 2
         }
     }
