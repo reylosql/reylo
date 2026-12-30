@@ -192,7 +192,7 @@ fn query() -> String {
         format!("select {} from pg_catalog.pg_range g where g.rngtypid operator(pg_catalog.>=) {USER}", line("b", &[ty("g.rngtypid"), ty("g.rngsubtype"), ty("g.rngmultitypid")])),
         // Functions with their arguments' names, their result columns, their defaults, volatility,
         // strictness, kind and variadic argument; their language, which decides whether a body is
-        // read; whether one runs as its owner, and who that is, whose schema `"$user"` names there; and
+        // read; whether one runs as its owner, and finds names by another path than its caller's; and
         // whether one has a planner support function, which keeps its body unread.
         format!(
             "select {} from pg_catalog.pg_proc p join pg_catalog.pg_namespace n on {} join pg_catalog.pg_language l on {} where {}",
@@ -216,7 +216,7 @@ fn query() -> String {
                     or(&txt("p.proallargtypes::pg_catalog.regtype[]")),
                     txt("l.lanname"),
                     txt("p.prosecdef"),
-                    txt("pg_catalog.pg_get_userbyid(p.proowner)"),
+                    txt(concat!("(", crate::bodies::definer_path!(), ")")),
                     named("regprocedure", "p.prosupport::pg_catalog.oid"),
                 ]
             ),
