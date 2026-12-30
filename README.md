@@ -41,12 +41,10 @@ You can import it directly from a TypeScript file like this:
 
 ```ts
 // main.ts
-import postgres from "postgres";
+import { sql } from "reylo/postgres";
 import getAuthor from "./get_author.sql";
 
-const db = postgres(process.env.DATABASE_URL!);
-
-const author = await getAuthor.run(db, { id: 1 });
+const author = await sql.run(getAuthor, { id: 1 });
 // { id: number; name: string; post_count: number } | null
 ```
 
@@ -59,7 +57,7 @@ Reylo is the perfect option for the agent era:
 - 🎯 **Checked against your database** — a misspelled column is a type error
 - 🤖 **Agent-friendly** — DRY code is more maintainable for agents
 - 🧩 **Postgres, MySQL, SQLite, ClickHouse (preview), and SQL Server (preview)** — Neon, PlanetScale, Cloudflare D1, Turso, Aurora DSQL, and more
-- 🔌 **Bring your own driver** — `pg`, postgres.js, `mysql2`, `better-sqlite3`, `@clickhouse/client`, `mssql`, and [more](#supported-drivers)
+- 🔌 **A client included, or your own** — `pg`, `mysql2`, `better-sqlite3`, `@clickhouse/client`, Drizzle, and [more](#your-own-driver)
 - ⚡ **No codegen** — no generated files, no watcher
 
 ## Setup
@@ -102,7 +100,7 @@ Point Reylo at your dev database with `DATABASE_URL`, in your environment or in 
 
 ```sh
 # .env
-DATABASE_URL=postgres://localhost:5432/app  # or mysql://…, sqlite:./path/to/your.db, clickhouse+http://…, or sqlserver://…
+DATABASE_URL=postgres://localhost:5432/app  # or mysql://…, sqlite:./path/to/your.db, clickhouse+http://…, sqlserver://…, or Server=…;Database=…
 ```
 
 To make `.sql` imports work at run time too, load Reylo where your code runs. On Node, set `"type": "module"` in `package.json` and load Reylo's preload with `--import`:
@@ -121,7 +119,7 @@ npx skills add https://github.com/reylosql/reylo/tree/release --skill reylo
 
 ## Usage
 
-Write a query in a `.sql` file, import it, and run it with your database driver:
+Write a query in a `.sql` file, import it, and run it:
 
 ```sql
 -- get_user.sql
@@ -129,13 +127,14 @@ select id, name, email from users where id = :id::int
 ```
 
 ```ts
+import { sql } from "reylo/postgres"; // or reylo/mysql, reylo/sqlite
 import getUser from "./get_user.sql";
 
-const user = await getUser.run(db, { id: 1 });
+const user = await sql.run(getUser, { id: 1 });
 // { id: number; name: string; email: string | null } | null
 ```
 
-Name each parameter with a colon, and give it a type with a cast where the query doesn't pin one down. Pass `.run()` your driver's client: a pool, a client, or a connection or transaction taken from one.
+Name each parameter with a colon, and give it a type with a cast where the query doesn't pin one down. The client connects to `DATABASE_URL`. To connect elsewhere, make one with `new Database(url)`.
 
 It resolves to the rows, shaped by how many the query can return:
 
@@ -146,7 +145,7 @@ It resolves to the rows, shaped by how many the query can return:
 | An `insert`, `update` or `delete` without `returning` | `void` |
 | Anything else | `Row[]` |
 
-An imported query also has `.runSync()`, `.try()`, `.readOnly`, `.bindClient()`, `.sql`, `.raw` and `.source` ([API](https://reylo.dev/docs/typescript/api)). Reylo publishes queries except streams on Node's tracing channel `reylo:query` ([Observability](https://reylo.dev/docs/typescript/observability)).
+The client also has `.try()`, `.transaction()`, `.stream()`, and a tag for SQL written in place ([Client](https://reylo.dev/docs/typescript/client)). Reylo publishes queries except streams on Node's tracing channel `reylo:query` ([Observability](https://reylo.dev/docs/typescript/observability)).
 
 ## What Reylo infers
 
@@ -159,9 +158,19 @@ To type a query, Reylo has your dev database prepare it, without running it, and
 
 Each has examples in [Inference](https://reylo.dev/docs/typescript/inference).
 
-## Supported drivers
+## Your own driver
 
-Reylo is bring-your-own-driver. Pass `.run()` a client from any of these, or a Drizzle connection or Knex instance over one:
+To use a client you already have, wrap it with its driver's [adapter](https://reylo.dev/docs/typescript/adapters):
+
+```ts
+import pg from "pg";
+import { reylo } from "reylo/adapters/pg";
+
+const db = reylo(new pg.Pool({ connectionString: process.env.DATABASE_URL }));
+const user = await db.run(getUser, { id: 1 });
+```
+
+There's one for each of these, and for a Drizzle connection or Knex instance over one:
 
 - **Postgres** — `pg`, postgres.js, `Bun.sql`, [PGlite](https://pglite.dev/), Neon, `pg-promise`, `slonik`, `@vercel/postgres`, Drizzle Postgres
 - **MySQL** — `mysql2`, `mariadb`, PlanetScale, `Bun.sql`
