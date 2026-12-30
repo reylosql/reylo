@@ -389,6 +389,14 @@ impl<DB> Text<DB> for String {
     }
 }
 
+/// What a function that returns nothing gives, as `pg_notify` does, which Postgres writes as empty text.
+impl<DB> Text<DB> for () {
+    type Value = Self;
+    fn read(text: &str) -> Option<Self> {
+        text.is_empty().then_some(())
+    }
+}
+
 /// A float as a database writes one: digits, which past every float of its width are no value of it, or the
 /// words Postgres writes. SQLite writes its infinities `9.0e+999`.
 macro_rules! floats {
@@ -1024,6 +1032,7 @@ mod tests {
         assert_eq!(read::<(Scalar<i32>, Maybe<Scalar<f64>>)>(r#"[1, "NaN"]"#).map(|(a, b)| (a, b.unwrap().is_nan())), Ok((1, true)));
         assert_eq!(read::<Keyed<Any>>(r#"{"a": null, "b": 0.1}"#).unwrap(), [("a".to_string(), json!(null)), ("b".to_string(), json!(0.1))].into());
         assert_eq!(read::<Maybe<Typed<Vec<u8>>>>("null"), Ok(None));
+        assert_eq!((read::<Scalar<()>>("\"\""), read::<Scalar<()>>("\"a\"").is_err()), (Ok(()), true));
     }
 
     #[test]

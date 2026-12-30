@@ -14,6 +14,9 @@ async fn inline(pool: &sqlx::PgPool) -> sqlx::Result<()> {
     let user = reylo::query!("select name, mood, jsonb_build_object('id', id) as profile from users where id = $1", id).run(pool).await?.expect("ada");
     let profile_id: i32 = user.profile.0.id;
     assert_eq!((user.name.as_str(), profile_id), ("ada", id));
+    // What returns nothing is nothing inside JSON too.
+    let told = reylo::query!("select json_build_object('told', pg_notify('users', 'ada')) as d").run(pool).await?;
+    let _ = told.d.0.told;
     // A forwarded literal captures at its caller, not the local in the forwarding macro.
     macro_rules! lookup {
         ($sql:literal) => {{
