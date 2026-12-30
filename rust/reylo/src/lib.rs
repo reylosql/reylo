@@ -37,6 +37,7 @@ mod vector;
 mod network;
 #[cfg(feature = "jiff")]
 mod jiff_codec;
+mod fit;
 pub use enums::{Covers, Enum, EnumId, HasLabel, HasLabels, Label, Labels, UnexpectedRow};
 pub use exact::Exact;
 
@@ -75,6 +76,7 @@ pub mod __private {
     pub type ArgumentBuffer<'q, DB> = <DB as sqlx::Database>::ArgumentBuffer<'q>;
 
     pub use futures_core::stream::BoxStream;
+    pub use crate::fit::{fit_member, fit_param, Fit, Fitted, Limit};
     pub use crate::structured::{json_member, json_text, mysql_wire, own_rows, Insert, pg_f32_vector, pg_json_array_wire, pg_wire, set_of_labels, sqlite_wire, JsonText, MysqlWire, PgJsonArray, PgWire, Rule, SetText, SqliteWire, Wire};
     #[cfg(feature = "postgres")]
     pub use crate::structured::{
