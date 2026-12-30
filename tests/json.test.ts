@@ -176,7 +176,7 @@ test("SQLite: text, numbers, truth values and nulls a statement writes into JSON
   try {
     const declared = await declarations(root, files);
     assert.deepEqual(types(declared["methods.sql"]!).at(-1), 'export type Row = { method: { kind: "card"; last4: string } | { kind: "bank"; iban: string } | { kind: "cash"; last4: null; fee: 0 } };');
-    assert.deepEqual(types(declared["states.sql"]!).at(-1), 'export type Row = { doc: { state: "s0" | "s1" | "s2" | "other"; n: number }; fixed: { ok: true; half: 1.5; big: bigint; size: "small" | "large" } };');
+    assert.deepEqual(types(declared["states.sql"]!).at(-1), 'export type Row = { doc: { state: "s0" | "s1" | "s2" | "other"; n: number }; fixed: { ok: true; half: 1.5; big: 9007199254740993n; size: "small" | "large" } };');
     const r = spawnSync(process.execPath, [TSC, "-p", "tsconfig.json", "--runExternalCode", "--pretty", "false"], { cwd: root, encoding: "utf8" });
     assert.equal(r.stdout + r.stderr, "");
     assert.equal(r.status, 0);

@@ -319,7 +319,7 @@ mod tests {
         let int8 = Type::new(Kind::Integer(IntegerType { bits: Some(64), ..IntegerType::default() })).named("int8");
         let either = Type::union(vec![int4.clone(), int8.clone()]);
         assert_eq!(narrow(&either, &[number("1")]), narrow(&int8, &[number("1")]));
-        assert_eq!(narrow_inside(&either, &[number("9007199254740992")]), None);
+        assert_eq!(narrow_inside(&either, &[number("9007199254740992")]), narrow(&int8, &[number("9007199254740992")]));
         assert_eq!(narrow(&Type::union(vec![int4.clone(), Type::string()]), &[number("1")]), None);
 
         let numeric = Type::decimal(DecimalType::default()).named("numeric");
