@@ -138,8 +138,11 @@ func TestPlain(t *testing.T) {
 				t.Errorf("a row's members were stored as other values %v", err)
 			}
 			// The same on a connection that registered pgvector's types as their own bytes, and then as pgvector-go's.
-			for registered, register := range map[string]func() error{
-				"bytes": func() error {
+			for i, registered := range []struct {
+				as       string
+				register func() error
+			}{
+				{"bytes", func() error {
 					if mode == pgx.QueryExecModeExec || mode == pgx.QueryExecModeSimpleProtocol {
 						// Postgres sends text here, which pgx's bytea codec takes for hexadecimal.
 						return nil
@@ -152,24 +155,27 @@ func TestPlain(t *testing.T) {
 						conn.TypeMap().RegisterType(&pgtype.Type{Name: name, OID: oid, Codec: pgtype.ByteaCodec{}})
 					}
 					return nil
-				},
-				"pgvector-go": func() error { return pgxvec.RegisterTypes(ctx, conn) },
+				}},
+				{"pgvector-go", func() error { return pgxvec.RegisterTypes(ctx, conn) }},
 			} {
-				if err := register(); err != nil {
+				if err := registered.register(); err != nil {
 					t.Fatal(err)
 				}
 				again, err := pgplain.GetCustomerQuery{ID: 2}.Run(ctx, conn)
 				if err != nil || !reflect.DeepEqual(again.Embedding, c.Embedding) || !reflect.DeepEqual(again.Half, c.Half) {
-					t.Errorf("%s: read %+v %v", registered, again, err)
+					t.Errorf("%s: read %+v %v", registered.as, again, err)
 				}
-			}
-			c.ID = 3
-			if _, err := c.Run(ctx, conn); err != nil {
-				t.Error(err)
-			}
-			near, err := pgplain.CustomersNearQuery{Embedding: c.Embedding, Moods: []pgplain.Mood{}}.Run(ctx, conn)
-			if err != nil || len(near) != 0 {
-				t.Errorf("near %+v %v", near, err)
+				c.ID = 3 + int64(i)
+				if _, err := c.Run(ctx, conn); err != nil {
+					t.Errorf("%s: %v", registered.as, err)
+				}
+				if err := conn.QueryRow(ctx, "select a.embedding = b.embedding and a.half = b.half from customers a, customers b where a.id = 1 and b.id = $1::bigint", c.ID).Scan(&same); err != nil || !same {
+					t.Errorf("%s: a vector was stored as another value %v", registered.as, err)
+				}
+				near, err := pgplain.CustomersNearQuery{Embedding: c.Embedding, Moods: []pgplain.Mood{}}.Run(ctx, conn)
+				if err != nil || len(near) != 0 {
+					t.Errorf("%s: near %+v %v", registered.as, near, err)
+				}
 			}
 		})
 	}
