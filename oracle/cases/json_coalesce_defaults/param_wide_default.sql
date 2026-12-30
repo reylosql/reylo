@@ -1,0 +1,1 @@
+select jsonb_build_object('wide', coalesce($1::nullable(int2), 100000), 'fits', coalesce($1::nullable(int2), 7), 'int', coalesce($2::nullable(int4), 100000)) as j, to_jsonb(coalesce($1::nullable(int2), 100000)) as wide from users
