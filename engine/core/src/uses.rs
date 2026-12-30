@@ -29,7 +29,7 @@ use crate::dialect::Dialect;
 use crate::host::{Host, Lazy};
 use crate::lex::{Lexed, Style};
 use crate::literal::{narrow, same_values, Literal};
-use crate::types::{ArrayType, IntegerType, JsonType, Kind, Slot, StringType, Type};
+use crate::types::{ArrayType, IntegerType, JsonType, Kind, Size, Slot, StringType, Type};
 use std::collections::{HashMap, HashSet};
 
 /// The diagnostic code of a use of a parameter whose type no other use's fits inside, nor it in theirs.
@@ -477,6 +477,11 @@ fn within(a: &Type, b: &Type) -> bool {
     }
     match (&a.kind, &b.kind) {
         (Kind::String(a), Kind::String(b)) => text_within(a, b),
+        (Kind::Bytes(a), Kind::Bytes(b)) => {
+            let ends = |size: &Option<Size>| size.as_ref().map_or((0, None), |s| (s.exact.or(s.min).unwrap_or(0), s.exact.or(s.max)));
+            let ((least, most), (from, to)) = (ends(&a.size), ends(&b.size));
+            least >= from && to.is_none_or(|to| most.is_some_and(|most| most <= to))
+        }
         (Kind::Integer(a), Kind::Integer(b)) => match (integer_ends(a, false), integer_ends(b, true)) {
             (Some((alo, ahi)), Some((blo, bhi))) => {
                 let low = blo.is_none_or(|blo| alo.is_some_and(|alo| alo >= blo));
@@ -673,6 +678,10 @@ mod tests {
         let int = |bits: u32| Type::from(Kind::Integer(IntegerType { bits: Some(bits), ..IntegerType::default() }));
         assert!(within(&text(Some(10)), &text(None)) && !within(&text(None), &text(Some(10))));
         assert!(within(&text(Some(10)), &text(Some(20))) && !within(&text(Some(20)), &text(Some(10))));
+        let bytes = |size: Option<Size>| Type::from(Kind::Bytes(crate::types::BytesType { size, ..Default::default() }));
+        let (any, sixteen, four) = (bytes(None), bytes(Some(Size::at_most(16))), bytes(Some(Size::exact(4))));
+        assert!(within(&sixteen, &any) && within(&four, &any) && within(&four, &sixteen));
+        assert!(!within(&any, &sixteen) && !within(&sixteen, &four) && !within(&four, &bytes(Some(Size::at_most(3)))));
         assert!(within(&int(32), &int(64)) && !within(&int(64), &int(16)));
         // An integer read as a decimal is rounded where it is written to an integer column.
         assert!(!within(&int(32), &Type::from(Kind::Decimal(Default::default()))));

@@ -293,7 +293,7 @@ A parameter can't be a Postgres row value, such as `:user::users`, since Postgre
 select input.owner from :input::row(owner users) as input
 ```
 
-A member holds only what its type does. A decimal finer than `numeric(12,2)` is an error, and a time finer than `timestamptz(3)` is cut.
+A member holds only what its type does. A decimal finer than `numeric(12,2)` or a text longer than `varchar(40)` is an error, and a time finer than `timestamptz(3)` is cut.
 
 ### Results
 
