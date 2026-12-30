@@ -365,7 +365,8 @@ test("SQL Server: every type on its docs page is inside JSON what it is as a col
     // A decimal and an offset no column of which the installed tedious gives exactly are held to the server's own text of each.
     const { d } = (await own.pool.request().query("select cast(1.50 as decimal(3, 2)) as d")).recordset[0];
     const inexact = names.filter((name) => typeof d !== "string" && /^(?:decimal|money|smallmoney|datetimeoffset)/.test(columns[name]![0])), exact = names.filter((name) => !inexact.includes(name));
-    const text = (name: string) => `convert(varchar(60), ${name}, ${columns[name]![0].startsWith("datetimeoffset") ? 126 : columns[name]![0].includes("money") ? 2 : 0}) as ${name}`;
+    // Style 121 alone writes an offset's fraction where it is zero, as a column gives it, with a space on either side of the time.
+    const text = (name: string) => (columns[name]![0].startsWith("datetimeoffset") ? `replace(stuff(convert(varchar(60), ${name}, 121), 11, 1, 'T'), ' ', '') as ${name}` : `convert(varchar(60), ${name}, ${columns[name]![0].includes("money") ? 2 : 0}) as ${name}`);
     for (const coded of [false, true]) {
       const root = project(own.url, "mssql", coded);
       await compare(root, names, { typed: { ...built(names), runs: false } }, {}, []);

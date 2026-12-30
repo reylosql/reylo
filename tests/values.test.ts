@@ -1080,6 +1080,14 @@ test("bytes as text keep a leading U+FEFF, as the server's text has it, with a B
   for (const v of [Buffer.from(bytes), bytes]) assert.equal(utf8(v), "\uFEFFa");
 });
 
+test("Postgres: a date's, a timestamp's and a timestamptz's reader takes another of their texts as it is, and never as its own", () => {
+  const texts = ["2026-10-30", "2026-10-30 10:00:00", "2026-10-30 10:00:00.5", "2026-10-30 10:00:00.123456", "2026-10-30 10:00:00+00", "2026-10-30 10:00:00.5+00", "2026-10-30 10:00:00.5-07:30", "2026-10-30T10:00:00.5+00:00"];
+  const read = (kind: string) => texts.map((text) => textDecoder(kind)(text));
+  assert.deepEqual(read("date"), texts);
+  assert.deepEqual(read("timestamp"), ["2026-10-30", "2026-10-30T10:00:00.000000", "2026-10-30T10:00:00.500000", "2026-10-30T10:00:00.123456", ...texts.slice(4).map((text) => text.replace(" ", "T"))]);
+  assert.deepEqual(read("timestamptz"), [...texts.slice(0, 4), "2026-10-30T10:00:00.000000Z", "2026-10-30T10:00:00.500000Z", "2026-10-30T17:30:00.500000Z", "2026-10-30T10:00:00.500000Z"]);
+});
+
 test("MySQL: a date and time inside a document has the digits its type has, and its T, as a column of it has", () => {
   const plan: JsonNumbers = { keys: [["whole", { column: "timestamp" }], ["millis", { column: "timestamp", digits: 3 }], ["micros", { column: "timestamp", digits: 6 }], ["took", { column: "time" }], ["cents", { column: "time", digits: 2 }], ["exact", { column: "time", digits: 6 }]] };
   const read = columnNumbersReader((v) => JSON.parse(v), plan, { timestamp: readWrittenTimestamp, time: readWrittenTime });

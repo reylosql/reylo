@@ -1075,7 +1075,7 @@ const date: Decoder = (x) => (x.length === 10 && plainYear(x) ? x : isoDate(isoS
 /** `2026-10-20 10:00:00.5` → `2026-10-20T10:00:00.500000`, its year as a date's (`isoDate`) and its fraction six digits (`sixDigits`); `infinity` as written. */
 const timestamp: Decoder = (x) => {
   // The server's usual text, of 19 characters or a fraction past them.
-  if (x.length >= 19 && x.length <= 26 && plainYear(x) && (x.length === 19 || x.charCodeAt(19) === 46)) {
+  if (x.length >= 19 && x.length <= 26 && plainYear(x) && (x.length === 19 || (x.charCodeAt(19) === 46 && digits(x, 20, x.length)))) {
     const t = x.charCodeAt(10) === 84 ? x : `${x.slice(0, 10)}T${x.slice(11)}`;
     return x.length === 26 ? t : x.length === 19 ? `${t}.000000` : t.padEnd(26, "0");
   }
