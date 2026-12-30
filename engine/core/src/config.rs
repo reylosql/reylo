@@ -1075,12 +1075,12 @@ mod tests {
     #[test]
     fn rust_codecs_name_a_crate_per_family() {
         let p = parse("rust:\n  codecs:\n    dates: chrono\n    decimal: bigdecimal\n    inet: ipnet\n").unwrap();
-        assert_eq!(p.rust.codecs, RustCodecs { dates: Some(RustDates::Chrono), decimal: Some(RustDecimal::BigDecimal), inet: Some(RustInet::IpNet) });
+        assert_eq!(p.rust.codecs, RustCodecs { dates: Some(RustDates::Chrono), decimal: Some(RustDecimal::BigDecimal), inet: Some(RustInet::IpNet), ..Default::default() });
         assert_eq!(serde_json::to_value(&p).unwrap(), serde_json::json!({ "rust": { "codecs": { "dates": "chrono", "decimal": "bigdecimal", "inet": "ipnet" } } }));
         for (text, dates) in [("jiff", RustDates::Jiff), ("chrono", RustDates::Chrono), ("time", RustDates::Time)] {
             assert_eq!(parse(&format!("rust:\n  codecs:\n    dates: {text}\n")).unwrap().rust.codecs.dates, Some(dates));
         }
-        assert_eq!(parse("rust:\n  codecs: { decimal: rust_decimal, inet: ipnetwork }\n").unwrap().rust.codecs, RustCodecs { dates: None, decimal: Some(RustDecimal::RustDecimal), inet: Some(RustInet::IpNetwork) });
+        assert_eq!(parse("rust:\n  codecs: { decimal: rust_decimal, inet: ipnetwork }\n").unwrap().rust.codecs, RustCodecs { decimal: Some(RustDecimal::RustDecimal), inet: Some(RustInet::IpNetwork), ..Default::default() });
         assert_eq!(serde_json::to_value(parse("rust:\n  codecs: {}\n").unwrap()).unwrap(), serde_json::json!({}));
         // No path to a type of the project's own, and no family of another language's.
         for (text, says) in [
