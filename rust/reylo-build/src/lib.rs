@@ -408,11 +408,29 @@ fn arguments(args: &Arguments, params: &[Param], positional: bool, span: Span) -
     Ok(fields)
 }
 
+/// Whether a MySQL statement has a `||` outside its strings, names and comments, as the session that typed it reads
+/// them. sqlx sets `PIPES_AS_CONCAT` on each connection it opens, so the statement would run as another than the one
+/// the database typed.
+fn has_pipes(analysis: &Value) -> bool {
+    use reylo_engine_core::lex::{lex_mysql, MysqlText, Named};
+    let sql = analysis["rewritten"]["sql"].as_str().unwrap_or_default();
+    // Recorded where another session would read the statement otherwise.
+    let mode = &analysis["sqlMode"];
+    let session = MysqlText { backslash_escapes: mode["backslashEscapes"] != false, ansi_quotes: mode["ansiQuotes"] == true };
+    let Ok(lexed) = lex_mysql(sql, Named::Dialect, session) else { return sql.contains("||") };
+    let starts = std::iter::once(0).chain(lexed.opaque.iter().map(|&(_, end)| end));
+    let ends = lexed.opaque.iter().map(|&(start, _)| start).chain([sql.len()]);
+    starts.zip(ends).any(|(start, end)| sql[start..end].contains("||"))
+}
+
 fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: Span, overrides: &Overrides, target: Target<'_>) -> syn::Result<Generated> {
     let options = features.options;
     if let Some(diagnostics) = analysis["diagnostics"].as_array().filter(|d| !d.is_empty()) {
         let messages: Vec<&str> = diagnostics.iter().filter_map(|d| d["message"].as_str()).collect();
         return Err(syn::Error::new(span, messages.join("\n")));
+    }
+    if dialect == Dialect::Mysql && has_pipes(analysis) {
+        return Err(syn::Error::new(span, "the statement has a `||`, which is OR to MySQL and joins strings on the connections sqlx opens: write `or`, or `concat(a, b)`"));
     }
     let positional = analysis["style"] == "positional";
     let expression = matches!(target, Target::Expression(..));
@@ -1483,6 +1501,26 @@ mod tests {
             hidden = line == "#[doc(hidden)]" || hidden && (line.starts_with("#[") || line.starts_with("///"));
         }
         assert_eq!(shown, ["pub use builder::{rust_sqlx, RustSqlx};"], "mark an item for Reylo's own crates #[doc(hidden)]");
+    }
+
+    #[test]
+    fn a_mysql_statement_with_pipes_is_refused() {
+        let has_pipes = |sql: &str, mode: serde_json::Value| super::has_pipes(&serde_json::json!({ "rewritten": { "sql": sql }, "sqlMode": mode }));
+        for sql in ["select a || b as c from t", "select id from t where a||?", "select '' || 'x'"] {
+            assert!(has_pipes(sql, serde_json::json!(null)), "{sql}");
+        }
+        for sql in ["select a or b as c from t", "select '||', `||` from t -- a || b", "select 1 | 2 /* || */"] {
+            assert!(!has_pipes(sql, serde_json::json!(null)), "{sql}");
+        }
+        // A backslash that ends a string escapes its quote, but in a session with NO_BACKSLASH_ESCAPES.
+        let path = r"update t set a = 1 || 0 where path = 'C:\' or path = ' || '";
+        assert!(has_pipes(path, serde_json::json!({ "backslashEscapes": false, "ansiQuotes": false })));
+        assert!(!has_pipes(r"select 'C:\' as path, '||' as c", serde_json::json!({ "backslashEscapes": false, "ansiQuotes": false })));
+        assert!(!has_pipes(r"select '\' || ' as c", serde_json::json!({ "backslashEscapes": true, "ansiQuotes": false })));
+        let analysis = serde_json::json!({ "style": "named", "columns": [], "params": [], "rewritten": { "sql": "update t set a = b || c", "order": [] } });
+        let module = |dialect| super::Features::from(super::Options::default()).module(dialect, &analysis, Span::call_site(), &super::Overrides::default(), false);
+        assert!(module(super::Dialect::Mysql).err().unwrap().to_string().contains("write `or`, or `concat(a, b)`"));
+        assert!(module(super::Dialect::Sqlite).is_ok());
     }
 
     #[test]

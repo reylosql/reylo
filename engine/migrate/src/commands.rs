@@ -339,7 +339,7 @@ fn checking_drift<F: std::future::Future>(opts: &Options, f: F) -> impl std::fut
 }
 
 /// The commands that read or change the database the command suggesting them ran on.
-const ON_ITS_DATABASE: [&str; 8] = ["reylo migrate deploy", "reylo migrate status", "reylo migrate history push", "reylo migrate history pull", "reylo migrate init", "reylo migrate lock", "reylo db introspect", "reylo run"];
+const ON_ITS_DATABASE: [&str; 10] = ["reylo migrate deploy", "reylo migrate status", "reylo migrate history push", "reylo migrate history pull", "reylo migrate init", "reylo migrate lock", "reylo db introspect", "reylo db protect", "reylo db unprotect", "reylo run"];
 
 /// The commands that change a development database, which a database `--url` named runs only where a
 /// development command named it.
@@ -14897,6 +14897,27 @@ async fn protect_on(db: &mut Db) -> Result<bool, Error> {
         let _ = db.exec("rollback").await;
     }
     made.map(|()| true)
+}
+
+/// `reylo db unprotect`: takes that mark off, as on a copy of a protected database that is there to be
+/// developed on. Each note the mark held is printed, since it goes with it.
+#[cfg(feature = "cli")]
+pub async fn db_unprotect(opts: &Options, log: Log<'_>) -> Result<i32, Error> {
+    if let Some(m) = missing(opts)? {
+        return Ok(refuse(&[no_database(format!("There's {m}"))], log));
+    }
+    let mut db = Db::open(opts).await?;
+    let result = crate::protect::lift(&mut db).await;
+    db.close().await;
+    let lifted = result?;
+    let url = connected_url(&opts.url);
+    log(&format!("{} {} {url}", paint("green", "✓"), if lifted.is_some() { "Unprotected" } else { "Already unprotected:" }));
+    log(&note("Development commands can change this database, and a deploy runs any drop"));
+    for was in lifted.iter().flatten() {
+        log(&note(format!("Its note was: {was}")));
+    }
+    set_result(serde_json::json!({ "protected": false, "removed": lifted.is_some(), "notes": lifted.unwrap_or_default() }));
+    Ok(0)
 }
 
 /// `reylo migrate dev`: takes a development database to its migrations, whatever its
