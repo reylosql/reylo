@@ -164,7 +164,7 @@ test("a bundle holds the reader and the writer of a type where a query has it, a
 });
 
 test("a file of the run time leaves nothing in a bundle that uses nothing of it", async () => {
-  const { metafile } = await build({ entryPoints: [...Object.values(ALIAS), join(ROOT, "src", "effect.ts")], bundle: true, platform: "node", format: "esm", write: false, outdir: "out", metafile: true, external: ["mssql", "effect", "effect/*"], logLevel: "silent" });
+  const { metafile } = await build({ entryPoints: [...Object.values(ALIAS), join(ROOT, "src", "effect.ts"), join(ROOT, "src", "better-auth.ts")], bundle: true, platform: "node", format: "esm", write: false, outdir: "out", metafile: true, external: ["mssql", "effect", "effect/*", "better-auth", "better-auth/*"], logLevel: "silent" });
   // An app imports an adapter's own file for its one export, and each reads its database's errors.
   const files = Object.keys(metafile.inputs).filter((path) => path.startsWith("src/") && !path.startsWith("src/adapters/") && path !== "src/query-error.ts");
   assert.ok(files.length > 30);
