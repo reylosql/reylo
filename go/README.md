@@ -243,7 +243,7 @@ On MySQL, every row of a call leaves out the same `?` members, since one insert 
 
 ### Query comments
 
-Each statement ends with a comment that names its `.sql` file, in [sqlcommenter](https://google.github.io/sqlcommenter/)'s format, as in TypeScript. On SQLite it opens the statement:
+Each statement ends with a comment that names its `.sql` file, in [sqlcommenter](https://google.github.io/sqlcommenter/)'s format, as in TypeScript. On SQLite and ClickHouse it opens the statement:
 
 ```sql
 select id, name from users where id = $1 /*file='db%2Fget_user.sql'*/
