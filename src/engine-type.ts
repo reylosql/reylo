@@ -162,7 +162,7 @@ function markNesting(t: Type, parameter = false): Type {
   switch (t.kind) {
     case "array": {
       const marked = { ...t, element: { ...t.element, type: markNesting(t.element.type, parameter) } };
-      return postgresArray(t) && t.element.type.kind !== "json" && t.element.type.kind !== "never" && !(parameter && holdsWholeArrays(t)) ? Object.assign(marked, { [NESTS]: true }) : marked;
+      return postgresArray(t) && t.element.type.kind !== "json" && t.element.type.kind !== "json_encoded" && t.element.type.kind !== "never" && !(parameter && holdsWholeArrays(t)) ? Object.assign(marked, { [NESTS]: true }) : marked;
     }
     // Text of its own, whose points no array of the caller's is.
     case "range": case "multirange": return t;

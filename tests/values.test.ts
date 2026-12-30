@@ -1114,6 +1114,8 @@ test("MySQL: a truth value inside a document is a boolean, a BIT(1)'s bytes and 
   const plan: JsonNumbers = { items: { either: [{ column: "bool" }, { column: "bool", of: "number" }] } };
   const read = columnNumbersReader((v) => JSON.parse(v), plan, { bool: readWrittenBit });
   assert.deepEqual(read('["base64:type16:AQ==", "base64:type16:AA==", 1, 0, true, false, null]', "doc"), [true, false, true, false, true, false, null]);
+  // A TINYINT(1) may hold any other number, which is refused as its column's is.
+  for (const doc of ["[0, 2]", "[-1]"]) assert.throws(() => read(doc, "doc"), (e: Error) => e instanceof DecodeError && /"doc"/.test(e.message), doc);
 });
 
 test("SQL Server: a date and time inside a document has the digits its type has, and a zero offset's, as a column of it has", () => {

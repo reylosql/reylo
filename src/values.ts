@@ -95,7 +95,7 @@ export type JsonText = "instant" | "zoned_datetime" | "datetime" | "date" | "tim
 /**
  * A value inside a JSON value that a column of its type gives as another value than the JSON, read as
  * that column's is: by the reader of the column's kind (src/pieces.ts, `columnNumbersReader`), and then the
- * codecs `js.codecs` gives the column (src/codecs.ts, `textCodec`). It is text there, or `of` a number or a
+ * codecs `js.codecs` gives the column (src/codecs.ts, `planOf`). It is text there, or `of` a number or a
  * truth value, as MySQL and SQLite write the one for the other, or an object, as a geometry's GeoJSON is.
  * `digits` are those of a second's fraction the column's type has, where the database writes others: MySQL
  * always writes six, and SQL Server none of a fraction that is zero.

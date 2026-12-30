@@ -261,7 +261,7 @@ pub(crate) fn mark_nesting(t: &Value, parameter: bool) -> Value {
         return t.clone();
     }
     let mut out = map_inner(t, &|inner| mark_nesting(inner, parameter));
-    if postgres_array(t) && !matches!(kind(&t["element"]["type"]), "json" | "never") && !(parameter && holds_whole_arrays(t)) {
+    if postgres_array(t) && !matches!(kind(&t["element"]["type"]), "json" | "json_encoded" | "never") && !(parameter && holds_whole_arrays(t)) {
         out[NESTS] = Value::Bool(true);
     }
     out

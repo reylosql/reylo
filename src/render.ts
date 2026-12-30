@@ -339,8 +339,8 @@ function schemaNumbers(schema: unknown, reads: Reads): JsonNumbers | undefined {
   return at && nests.found ? { either: partsOf(at), nested: [JSON.parse(JSON.stringify(schema)) as JsonSchema] } : at;
 }
 
-/** What a value inside a document of `dialect` is read by: how a decimal is, and the codecs that read a date's or a time's text. A document a program writes (`input`) holds JSON alone, so its text is never a column's own value. */
-type Reads = { readonly dialect: Dialect; readonly decimal: JsonDecimal | undefined; readonly codecs: Codecs; readonly input?: true };
+/** What a value inside a document of `dialect` is read by: how a decimal is, and the codecs that read a date's or a time's text. */
+type Reads = { readonly dialect: Dialect; readonly decimal: JsonDecimal | undefined; readonly codecs: Codecs };
 
 /**
  * What the values at a place are read by (`Reads`), how many places above it are ones whose schemas
@@ -411,10 +411,10 @@ const mayBe = (m: Member, kind: string) => isAny(m) || (literalsOf(m) === undefi
  * the text that may stand there is of formats read as one. Text of any other is left as it is, and so
  * is all of it there, since the run time can't tell the two apart.
  */
-function leafText(members: readonly Member[], { dialect, codecs, input }: Place): JsonText | JsonColumn | undefined {
+function leafText(members: readonly Member[], { dialect, codecs }: Place): JsonText | JsonColumn | undefined {
   const text = members.filter((m) => isAny(m) || (literalsOf(m)?.some((v) => typeof v === "string") ?? kindsOf(m).includes("string")));
   const readings = text.map((m) => (m[LEAF] === undefined ? textCodec(m.format, dialect, codecs) : m[LEAF].decimal ? undefined : (m[LEAF].reads as JsonText | JsonColumn | undefined)));
-  return readings.every((at) => same(at, readings[0])) && !(input && isColumn(readings[0])) ? readings[0] : undefined;
+  return readings.every((at) => same(at, readings[0])) ? readings[0] : undefined;
 }
 
 /** Whether a member describes a 64-bit integer, by its format: on SQLite a number too, which a column declared one may store. */
@@ -845,7 +845,7 @@ export function renderParamType(t: EngineType, dialect: Dialect = "postgres", in
   // `JSON.stringify`, so one with no schema takes whatever that writes, a value with a `toJSON()`
   // among them; its null is JSON's null where the statement takes no SQL NULL (src/statement.ts),
   // so `JsonInput` admits it either way.
-  if (t.kind === "json") return t.schema === undefined ? JSON_INPUT_TYPE : schemaType(schemaOf(t), false, true, schemaNumbers(schemaOf(t), { dialect, decimal: undefined, codecs, input: true }));
+  if (t.kind === "json") return t.schema === undefined ? JSON_INPUT_TYPE : schemaType(schemaOf(t), false, true, schemaNumbers(schemaOf(t), { dialect, decimal: undefined, codecs }));
   // A structured parameter: one row, or an array of rows, each key as a parameter of its type
   // takes it, `?` where the caller may leave it out, `| null` where it may be null.
   if (members !== undefined) {

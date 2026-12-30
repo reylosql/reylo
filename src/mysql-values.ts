@@ -28,8 +28,8 @@ export const readWrittenBytes: Read = (v) => {
   return type ? bytesOf(v.slice(type[0].length), "base64") : bytesOf(v, "utf8");
 };
 
-/** A truth value a document holds: a BIT(1) in the same form, or a comparison written as 1 or 0. */
-export const readWrittenBit: Read = (v, name) => (typeof v === "number" ? v : (readWrittenBytes(v, name) as Uint8Array)[0]) !== 0;
+/** A truth value a document holds: a BIT(1) in the same form, or a TINYINT(1) or a comparison written as its number, one other than 1 and 0 refused as a column's is. */
+export const readWrittenBit: Read = (v, name) => truth(typeof v === "string" ? (readWrittenBytes(v, name) as Uint8Array)[0] : v, name);
 
 /** A DATETIME or a TIMESTAMP a document holds, which has six digits of a fraction there: the `digits` its type has, and a `T` between its date and time. */
 export const readWrittenTimestamp = (v: string, _?: string, digits = 0): string => (v.length === 26 ? `${v.slice(0, 10)}T${v.slice(11, digits === 0 ? 19 : 20 + digits)}` : v);

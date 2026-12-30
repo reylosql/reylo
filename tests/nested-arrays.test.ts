@@ -36,6 +36,13 @@ test("a Postgres array column is typed with one dimension by default, and at any
   assert.equal(reyloImport(nested.row), `import type { NestedArray, Query, QueryColumns } from "reylo";`);
 });
 
+test("an array of documents a statement builds keeps one dimension under allow_nested_arrays, and an array inside one nests", () => {
+  const tags = { kind: "array", label: "_text", element: { nullable: true, type: { kind: "string", label: "text" } } };
+  const doc = { kind: "json_encoded", label: "jsonb", value: { type: { kind: "struct", fields: [{ name: "tags", type: tags }] } } };
+  const columns = [{ name: "docs", nullable: false, type: { kind: "array", label: "_jsonb", element: { type: doc } } }] as unknown as Analysis["columns"];
+  assert.match(moduleTypes("", { ...analysis, columns }, "postgres", undefined, { allowNestedArrays: true }).row, /docs: \(\{ tags: NestedArray<string \| null> \}\)\[\] /);
+});
+
 test("an array of a type the format structures as an array, such as bit or lseg, is typed at any depth under allow_nested_arrays", () => {
   const float8 = { kind: "float", exponent_bits: 11, mantissa_bits: 52, label: "float8" };
   const bit = { kind: "array", size: { exact: 3 }, element: { type: { kind: "boolean" } }, label: "bit" };
