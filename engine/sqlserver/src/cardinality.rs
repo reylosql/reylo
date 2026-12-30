@@ -612,7 +612,7 @@ mod tests {
     }
 
     fn declared_as(sql: &str, keys: &[&[(&str, &str)]], collation: Option<&str>, variables: &[(&str, &str)]) -> Cardinality {
-        let s = Parser::parse_sql(&MsSqlDialect {}, sql).unwrap().pop().unwrap();
+        let s = crate::batch::parse(sql).unwrap().pop().unwrap();
         let column = |(index, (name, ty)): (usize, &(&str, &str))| Column { table: 0, index: Some(index as i64), filter: None, name: name.to_string(), ty: ty.to_string(), collation: collation.map(String::from), computed: false };
         let keys = Keys { columns: keys.iter().enumerate().flat_map(|(i, key)| key.iter().map(move |c| (i, c))).map(column).collect(), ..Keys::default() };
         let variables: Vec<(String, String)> = variables.iter().map(|(n, t)| (n.to_string(), t.to_string())).collect();

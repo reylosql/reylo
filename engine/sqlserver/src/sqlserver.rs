@@ -49,6 +49,8 @@ pub struct Described1 {
     pub name: String,
     pub nullable: bool,
     pub ty: Described,
+    /// Whether the server traces it to a table's column, through any view or derived table.
+    pub stored: bool,
 }
 
 /// The parameters each of a statement's are deduced as, in binding order; `None` where the server
@@ -441,6 +443,7 @@ fn described_column(row: &Vec<Value>) -> Described1 {
         name: text(row.get(2)).unwrap_or_default(),
         nullable: row.get(3).and_then(as_bool).unwrap_or(true),
         ty: Described { name: text(row.get(4)).unwrap_or_default(), max_length: int(row.get(5)), precision: int(row.get(6)) as u32, scale: int(row.get(7)) as u32, code_page: int(row.get(8)) },
+        stored: row.get(11).and_then(as_str).is_some_and(|column| !column.is_empty()),
     }
 }
 
