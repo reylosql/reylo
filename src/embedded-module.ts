@@ -178,9 +178,9 @@ async function projectEngine(): Promise<Pick<Engine, "call"> | MissingEngine> {
 function declaredBeside({ root, file, schemaDeclared }: { root: string; file: string | undefined; schemaDeclared: string | undefined }, schemaPath: string): string | undefined {
   if (schemaDeclared === undefined || !existsSync(schemaPath)) return undefined;
   const shown = (p: string) => relative(root, p).split(sep).join("/"), schema = shown(schemaPath), settings = file === undefined ? ".reylo.yaml" : shown(file);
-  // `migrate_schema_names` in engine/native/src/project.rs.
+  // The rule and the words of `unread_schema` in engine/native/src/project.rs.
   if (schemaDeclared.split(/[\s"'`()<>;|&]+/).some((word) => word.replaceAll("\\", "/").replace(/^(?:\.\/)+/, "") === schema)) return undefined;
-  return `${settings} sets migrate.schema, and ${schema} is here but not in it: read it in the command too, delete it, or take migrate.schema out of ${settings}`;
+  return `${settings} sets migrate.schema, which doesn't name ${schema}: add that path to its command, delete the file, or take migrate.schema out of ${settings}`;
 }
 
 /** A path as one word of a shell command, quoted where a shell would split or read it, as `reylo migrate` writes one (`shell_word` in engine/migrate/src/commands.rs). */

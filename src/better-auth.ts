@@ -52,30 +52,25 @@ export function reyloAdapter(db: Handle, { debugLogs }: Options = {}): (auth: Be
           debugLogs,
           supportsBooleans: postgres,
           supportsJSON: postgres,
-          supportsArrays: postgres,
           supportsUUIDs: postgres,
           // Better Auth's work runs inside Reylo's own callback, so that a query a hook makes on `db`,
           // where that is the one connection the transaction holds, is refused and never left waiting.
           transaction: transacts && !held && (async (work) => (await dates.ready(), db.transaction!((tx) => work(on(tx, true))))),
-          customTransformInput({ data, fieldAttributes: { type } }) {
-            if (data instanceof Date) return dates.write(data);
-            if (!postgres || !DOCUMENTS.has(type) || data === null || data === undefined) return data;
-            // A text is the document's own, as it is on every other database.
-            return new Value(typeof data === "string" ? JSON.parse(data) : data, true);
-          },
+          // A list comes as its JSON text, and a document as itself or, as on every other database, its text.
+          customTransformInput: ({ data, fieldAttributes: { type } }) => (postgres && DOCUMENTS.has(type) && data !== null && data !== undefined ? new Value(typeof data === "string" ? JSON.parse(data) : data, true) : data),
           customTransformOutput({ data, fieldAttributes: { type } }) {
             if (type === "date" && typeof data === "string") return dates.read(data);
             return typeof data === "bigint" ? (Number.isSafeInteger(Number(data)) ? Number(data) : String(data)) : data;
           },
         },
-        adapter: statements(database, db, dates.ready),
+        adapter: statements(database, db, dates),
       })(auth);
     return on(db, false);
   };
 }
 
 /** What each request of Better Auth's runs. */
-function statements(database: Database, db: Handle, ready: () => Promise<void>): AdapterFactoryCustomizeAdapterCreator {
+function statements(database: Database, db: Handle, { ready, write }: ReturnType<typeof datesOf>): AdapterFactoryCustomizeAdapterCreator {
   const mysql = database === "mysql", sqlserver = database === "sqlserver";
   const [open, close] = DATABASES[database].quotes as unknown as [string, string];
   const name = (column: string) => open + column.replaceAll(close, close + close) + close;
@@ -83,15 +78,15 @@ function statements(database: Database, db: Handle, ready: () => Promise<void>):
   const tableOf = (model: string) => model.split(".").map(name).join(".");
   const top = sqlserver ? "top (1) " : "", first = sqlserver ? "" : " limit 1";
 
-  const read = runOn(database, db);
+  const read = runOn(database, db, write);
   const run = Object.assign(async (sql: Sql) => (await ready(), read(sql)), { none: async (sql: Sql) => (await ready(), read.none(sql)) });
   /** Several statements on one connection, which what else the app runs on it waits for: MySQL's writes return no row. */
-  const together = async <T>(f: (run: Run) => Promise<T>): Promise<T> => (await ready(), db.transaction!((tx) => f(runOn(database, tx))));
+  const together = async <T>(f: (run: Run) => Promise<T>): Promise<T> => (await ready(), db.transaction!((tx) => f(runOn(database, tx, write))));
 
   function matches({ field, operator = "eq", value, mode }: CleanedWhere): Sql {
     const column = name(field), list: unknown[] = Array.isArray(value) ? value : [value];
     if (value === null && (operator === "eq" || operator === "ne")) return [`${column} is ${operator === "eq" ? "" : "not "}null`];
-    const folds = mode === "insensitive" && list.every((v) => typeof v === "string");
+    const folds = mode === "insensitive" && !/^[lg]te?$/.test(operator) && list.every((v) => typeof v === "string");
     const left = folds ? `lower(${column})` : column, to = (v: unknown) => bind(folds ? (v as string).toLowerCase() : v);
     if (operator === "in" || operator === "not_in") {
       const not = operator === "in" ? "" : "not ";
@@ -168,14 +163,15 @@ function statements(database: Database, db: Handle, ready: () => Promise<void>):
       async findOne({ model, modelKey = model, where, select }) {
         return ((await run([`select ${top}${columnsOf(modelKey, select)} from ${tableOf(model)}`, ...matching(where), first]))[0] as any) ?? null;
       },
-      async findMany({ model, modelKey = model, where, limit, offset = 0, select, sortBy }) {
+      async findMany({ model, modelKey = model, where, select, sortBy, ...page }) {
+        const [limit, offset] = [page.limit, page.offset ?? 0].map(Number) as [number, number];
         for (const n of [limit, offset]) if (!Number.isSafeInteger(n) || n < 0) throw new TypeError(`A limit and an offset are whole numbers, not ${n}.`);
         if (!limit) return [];
         // SQL Server pages rows that have an order alone.
         const sort = sortBy ?? (sqlserver ? { field: "id", direction: "asc" } : undefined);
         const order = sort ? ` order by ${name(getFieldName({ model: modelKey, field: sort.field }))} ${sort.direction === "desc" ? "desc" : "asc"}` : "";
-        const page = sqlserver ? ` offset ${offset} rows fetch next ${limit} rows only` : ` limit ${limit} offset ${offset}`;
-        return (await run([`select ${columnsOf(modelKey, select)} from ${tableOf(model)}`, ...matching(where), order + page])) as any[];
+        const paged = sqlserver ? ` offset ${offset} rows fetch next ${limit} rows only` : ` limit ${limit} offset ${offset}`;
+        return (await run([`select ${columnsOf(modelKey, select)} from ${tableOf(model)}`, ...matching(where), order + paged])) as any[];
       },
       async count({ model, where }) {
         return Number((await run([`select count(*) as n from ${tableOf(model)}`, ...matching(where)]))[0]!.n);

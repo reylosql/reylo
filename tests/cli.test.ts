@@ -453,9 +453,9 @@ test("a schema migrate.schema declares takes schema.sql's place, its commands ru
   writeFileSync(join(root, "reylo", "schema.sql"), "create table tags (id integer primary key);\n");
   const beside = reylo(root, ["migrate", "status"]);
   assert.notEqual(beside.status, 0);
-  assert.match(beside.err + beside.out, /\.reylo\.yaml sets migrate\.schema, and reylo\/schema\.sql is here but not in it/);
+  assert.match(beside.err + beside.out, /\.reylo\.yaml sets migrate\.schema, which doesn't name reylo\/schema\.sql: add that path/);
   // One it does read is part of the schema.
-  writeFileSync(join(root, ".reylo.yaml"), "migrate:\n  schema: $(cat schema/generated.sql ./reylo/schema.sql)\n");
+  writeFileSync(join(root, ".reylo.yaml"), "migrate:\n  schema: $(echo ran > ran && cat schema/tables.sql schema/generated.sql ./reylo/schema.sql)\n");
   const tags = reylo(root, ["migrate", "new", "add_tags"]);
   assert.equal(tags.status, 0, tags.err + tags.out);
   assert.match(tags.out, /added table tags/);

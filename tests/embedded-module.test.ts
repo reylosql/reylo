@@ -312,7 +312,7 @@ test("a schema migrate.schema declares runs none of its commands in a bundle, an
   assert.ok(!code.includes('"schema"'), "no schema to check");
   assert.equal(readdirSync(root).includes("ran"), false);
   writeFileSync(join(root, "reylo", "schema.sql"), "create table users (id integer primary key);\n");
-  const error = ".reylo.yaml sets migrate.schema, and reylo/schema.sql is here but not in it: read it in the command too, delete it, or take migrate.schema out of .reylo.yaml";
+  const error = ".reylo.yaml sets migrate.schema, which doesn't name reylo/schema.sql: add that path to its command, delete the file, or take migrate.schema out of .reylo.yaml";
   assert.equal((await projectMigrations(root)).error, error);
   assert.match((await embeddedModule(root)).code, new RegExp(`export const files = \\{"error":${JSON.stringify(error).replace(/[.*+?^${}()|[\]\\]/g, "\\$&")}\\}`));
   // One it reads is part of the schema, which the lock's checksum is of: the file alone isn't held to it.

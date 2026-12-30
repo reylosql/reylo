@@ -247,6 +247,13 @@ describe("dates Better Auth wrote on the app's own client, before the app moved 
     const { user: before } = await own.api.signUpEmail(person("a@example.com"));
     const handles: Handle[] = [onMysql2(pool), onKnex(query)];
     for (const [i, db] of handles.entries()) {
+      // The first request an adapter runs writes a date, and finds a row by one.
+      const at = new Date(Date.now() + 300_000), first = (await betterAuth({ ...options, database: reyloAdapter(db) }).$context).adapter;
+      const token = await first.create<{ id: string; expiresAt: Date }>({ model: "verification", data: { identifier: `t${i}`, value: "x", expiresAt: at, createdAt: at, updatedAt: at } as never });
+      expect(token.expiresAt).toEqual(at);
+      expect(await (await own.$context).adapter.findOne({ model: "verification", where: [{ field: "id", value: token.id }] })).toMatchObject({ expiresAt: at });
+      const { adapter: second } = await betterAuth({ ...options, database: reyloAdapter(db) }).$context;
+      expect(await second.count({ model: "verification", where: [{ field: "id", value: token.id }, { field: "expiresAt", operator: "gt", value: new Date(+at - 1000) }, { field: "expiresAt", operator: "lt", value: new Date(+at + 1000) }] })).toBe(1);
       const moved = betterAuth({ ...options, database: reyloAdapter(db) });
       const read = async (auth: typeof own, id: string) => ((await (await auth.$context).internalAdapter.findUserById(id)) as any).createdAt;
       expect(await read(moved as never, before.id)).toEqual(before.createdAt);
@@ -294,6 +301,11 @@ test("a list is stored as one, on a driver that writes documents itself", { time
     const user = await adapter.create({ model: "user", data: { name: "a", email: "a@example.com", emailVerified: false, tags: ["x", "y"], sizes: [1, 2], createdAt: new Date(), updatedAt: new Date() } });
     expect(user).toMatchObject({ tags: ["x", "y"], sizes: [1, 2] });
     expect(await db.run(define(db, `select tags->>1 as tag, jsonb_typeof(sizes) as sizes from "user"`))).toEqual({ tag: "y", sizes: "array" });
+    // An app that made the column itself may have given it text.
+    await exec('alter table "user" alter column tags type text');
+    const { id } = user as { id: string };
+    expect(await adapter.findOne({ model: "user", where: [{ field: "id", value: id }] })).toMatchObject({ tags: ["x", "y"] });
+    expect(await adapter.update({ model: "user", where: [{ field: "id", value: id }], update: { tags: ["z"] } })).toMatchObject({ tags: ["z"], sizes: [1, 2] });
   }
 });
 

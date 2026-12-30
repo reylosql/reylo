@@ -31,8 +31,8 @@ export type Row = Record<string, any>;
 /** A statement's rows, and what one that returns none does. */
 export type Run = { (sql: Sql): Promise<Row[]>; none(sql: Sql): Promise<void> };
 
-/** What runs a statement on the handle. */
-export function runOn(database: Database, on: Handle): Run {
+/** What runs a statement on the handle, with each Date in it as `write` gives it. */
+export function runOn(database: Database, on: Handle, write: (date: Date) => unknown = (date) => date): Run {
   const send = async (parts: Sql, cardinality: "many" | "none") => {
     // Where each value stands, for a driver that writes the values into the text.
     const params: string[] = [], marks: [number, number][] = [], inputs: Row = {}, values: Row = {};
@@ -43,7 +43,7 @@ export function runOn(database: Database, on: Handle): Run {
         const param = `p${params.length + 1}`, mark = DATABASES[database].at(params.push(param));
         marks.push([sql.length, sql.length + mark.length]);
         sql += mark;
-        values[param] = part.of;
+        values[param] = part.of instanceof Date ? write(part.of) : part.of;
         if (part.document) inputs[param] = { type: { kind: "json" } };
       }
     }

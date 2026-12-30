@@ -667,11 +667,19 @@ impl Project {
         self.config.migrate.schema.as_deref().is_some_and(|w| url_parts(w).map_or(true, |parts| parts.iter().any(|p| matches!(p, Part::Command(_)))))
     }
 
-    /// Whether `migrate.schema` names `file`, a path from the project's root with `/` between its
-    /// parts, as `$(cat reylo/auth.sql reylo/schema.sql)` names `reylo/schema.sql`. The module a
-    /// bundle holds asks the same (`declaredBeside` in src/embedded-module.ts).
-    pub fn migrate_schema_names(&self, file: &str) -> bool {
-        self.config.migrate.schema.as_deref().is_some_and(|text| text.split(|c: char| c.is_whitespace() || "\"'`()<>;|&".contains(c)).any(|word| word.replace('\\', "/").trim_start_matches("./") == file))
+    /// Why `schema_sql` can't stand beside a `migrate.schema` that doesn't name it: no migration would
+    /// make its tables. A key names it by its path from the project's root, as
+    /// `$(cat reylo/auth.sql reylo/schema.sql)` does. The module a bundle holds asks the same
+    /// (`declaredBeside` in src/embedded-module.ts).
+    pub fn unread_schema(&self, schema_sql: &Path, shown: impl Fn(&Path) -> String) -> Option<String> {
+        let text = self.config.migrate.schema.as_deref()?;
+        let path = schema_sql.strip_prefix(&self.root).unwrap_or(schema_sql).to_string_lossy().replace('\\', "/");
+        let named = text.split(|c: char| c.is_whitespace() || "\"'`()<>;|&".contains(c)).any(|word| word.replace('\\', "/").trim_start_matches("./") == path);
+        if named || !schema_sql.exists() {
+            return None;
+        }
+        let file = self.file.clone().unwrap_or_else(|| self.root.join(".reylo.yaml"));
+        Some(format!("{} sets migrate.schema, which doesn't name {}: add that path to its command, delete the file, or take migrate.schema out of {0}", shown(&file), shown(schema_sql)))
     }
 
     /// The process environment merged over the project's `.env` files, the first file winning over
@@ -1217,6 +1225,23 @@ mod tests {
         // Inline SQL, with a variable and a command in it; a dollar quote and a parameter stay as written.
         let p = read("migrate:\n  schema: |\n    create schema ${SCHEMA_X};\n    create function g(int) returns int as $$ select $1 $$ language sql;\n    $(cat schema/a.sql)\n");
         assert_eq!(p.migrate_schema().unwrap().as_deref(), Some("create schema x;\ncreate function g(int) returns int as $$ select $1 $$ language sql;\ncreate table a (id int);\n"));
+        // A schema.sql stands beside the key where a command names it, and is refused where none does.
+        std::fs::create_dir_all(dir.join("reylo")).unwrap();
+        let own = dir.join("reylo/schema.sql");
+        let unread = |yaml: &str| {
+            let p = read(yaml);
+            p.unread_schema(&own, |path| path.strip_prefix(&p.root).unwrap_or(path).display().to_string())
+        };
+        assert_eq!(unread("migrate:\n  schema: $(cat schema/a.sql)\n"), None);
+        std::fs::write(&own, "create table c (id int);\n").unwrap();
+        for named in ["$(cat schema/a.sql reylo/schema.sql)", "$(cat ./reylo/schema.sql && cat schema/a.sql)", "$(cat 'reylo/schema.sql'; cat schema/a.sql)"] {
+            assert_eq!(unread(&format!("migrate:\n  schema: {named}\n")), None, "{named}");
+        }
+        for other in ["$(cat schema/a.sql)", "$(cat old/reylo/schema.sql)", "$(cat reylo/schema.sql.bak)"] {
+            assert_eq!(unread(&format!("migrate:\n  schema: {other}\n")).as_deref(), Some(".reylo.yaml sets migrate.schema, which doesn't name reylo/schema.sql: add that path to its command, delete the file, or take migrate.schema out of .reylo.yaml"), "{other}");
+        }
+        assert_eq!(unread("dir: reylo\n"), None);
+        std::fs::remove_file(&own).unwrap();
         let p = read("migrate:\n  schema: create table t (id int);\n");
         assert!(!p.migrate_schema_runs());
         assert_eq!(p.migrate_schema().unwrap().as_deref(), Some("create table t (id int);"));

@@ -434,22 +434,21 @@ fn declared(project: &Arc<Project>, cwd: &Path, schema_sql: &Path, mode: SchemaR
     if project.config.migrate.schema.is_none() {
         return Ok(None);
     }
-    let file = project.file.clone().unwrap_or_else(|| project.root.join(".reylo.yaml"));
-    let shown = |p: &Path| p.strip_prefix(cwd).unwrap_or(p).to_string_lossy().replace('\\', "/");
-    let beside = format!("{} sets migrate.schema, and {} is here but not in it: read it in the command too, delete it, or take migrate.schema out of {0}", shown(&file), shown(schema_sql));
-    let named = schema_sql.strip_prefix(&project.root).unwrap_or(schema_sql).to_string_lossy().replace('\\', "/");
-    if schema_sql.exists() && !project.migrate_schema_names(&named) {
-        return Err(beside);
+    let shown = |cwd: &Path, p: &Path| p.strip_prefix(cwd).unwrap_or(p).to_string_lossy().replace('\\', "/");
+    if let Some(error) = project.unread_schema(schema_sql, |p| shown(cwd, p)) {
+        return Err(error);
     }
+    let file = project.file.clone().unwrap_or_else(|| project.root.join(".reylo.yaml"));
     let runs = project.migrate_schema_runs();
     if mode == SchemaRead::Never || (mode == SchemaRead::WithoutCommands && runs) {
         return Ok(Some(Arc::new(reylo_migrate::Declared::unread(file, runs))));
     }
     let (cwd, root, project, schema_sql) = (cwd.to_path_buf(), project.root.clone(), project.clone(), schema_sql.to_path_buf());
+    let from = cwd.clone();
     let declared = reylo_migrate::Declared::new(file, runs, move || {
         // A schema.sql that appeared since the command started is refused as at its start.
-        if schema_sql.exists() && !project.migrate_schema_names(&named) {
-            return Err(beside.clone());
+        if let Some(error) = project.unread_schema(&schema_sql, |p| shown(&from, p)) {
+            return Err(error);
         }
         project.migrate_schema()?.ok_or_else(|| "The project file no longer sets migrate.schema".to_string())
     })
