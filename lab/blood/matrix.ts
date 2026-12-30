@@ -304,7 +304,7 @@ function test(database: "postgres" | "sqlite", setting: Setting, kind: Kind, dir
                 .None => { ${say("document", "wrong\\tread as ${doc.doc.v}, and not alone")} },
             }`
     : `let json = ${again}
-            ${judge("document", `select \${json}::jsonb = to_jsonb(v) from k_${kind.name} where id = \${${id("id")}}`).replaceAll("${r.v}", "${json}")}`;
+            ${judge("document", `select ${pg ? "\${json}::jsonb = to_jsonb(v)" : "json(\${json}) = json(json_quote(v))"} from k_${kind.name} where id = \${${id("id")}}`).replaceAll("${r.v}", "${json}")}`;
   const document = kind.statements.document === undefined ? "" : `\n        ${call("document", "document", `id: ${id("id")}`, `
             let .Some(doc) = done else { ${say("document", "wrong\\tno row")}; continue }
             ${compared}
