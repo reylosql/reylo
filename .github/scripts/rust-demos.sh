@@ -362,6 +362,7 @@ pub mod narrow_user {
 EOF
 # A column of bytes or text is read into a Uuid and into nothing else it doesn't convert into: a type
 # with a fallible conversion, as an i32 from a BIGINT, fails to compile, not to run.
+mysql_main=rust/demo-mysql/src/main.rs
 row_refuses bytes_into_text demo-mysql "$mysql/rust_demo" "$mysql_main" 'the column `id` reads as `Vec<u8>`, which doesn'"'"'t convert into `(std::string::)?String`' <<'EOF'
 #[reylo::sql("select id from sessions")]
 mod session_text {
