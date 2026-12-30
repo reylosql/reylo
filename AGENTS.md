@@ -159,15 +159,15 @@ The oracle analyzes each statement through a live describe and catalog, then run
 
 ### Adding a language
 
-"Support a language" means all of this, on each database its docs page names. Code that compiles and passes its own tests is the start. Until all of it holds, the language is a preview: its docs page says so at the top and lists what's missing.
+"Support a language" means all of this, on every database Reylo types: Postgres, MySQL, SQLite, SQL Server and ClickHouse. One is left out only where the language has no maintained driver for it, which its docs page says. Any other is owed, so whether to support it is never a question. Code that compiles and passes its own tests is the start. Until all of it holds on a database, the language is a preview there: its docs page says so, and lists the databases it doesn't have yet.
 
-- **A project gets what it gets in the other languages.** That's every database the language has a maintained driver for, every statement the engine types, `::row(…)` and `::rows(…)`, nested types for JSON, arrays, enums, composites and ranges, streams, batches and transactions where the driver has them, every key of `.reylo.yaml`, a build with no database, a CI check that fails on stale code, the `reylo` command at the version the project locks, its types on every dialect's docs page, and an example CI runs.
+- **A project gets what it gets in the other languages.** That's every statement the engine types, `::row(…)` and `::rows(…)`, nested types for JSON, arrays, enums, composites and ranges, streams, batches and transactions where the driver has them, every key of `.reylo.yaml`, a build with no database, a CI check that fails on stale code, the `reylo` command at the version the project locks, its types on every dialect's docs page, and an example CI runs.
 - **A value is exact, or refused.** It is never rounded, clipped or swapped, in a column, a parameter, an array's element, a composite's field, a range's bound, a `::rows(…)` member or inside JSON. A null where none is allowed is refused, and never drops the row. The one exception is a time finer than its parameter's type, such as a clock's nanoseconds: it is cut, never rounded up.
 - **Each kind of value has one name in every language**, in `engine/core/src/codecs.rs`. A language says which types it can be or the one it always is, and offers exact text wherever its usual type refuses a value the database holds. A kind with no type yet is listed as missing.
 - **A result follows the statement.** Columns are matched by name, never by position, and a row the cardinality rules out is an error.
 - **It is proved on a live database.** Write every type, with its smallest, largest and strangest values, through the generated code, and compare with the text the database says it stored. Do it again with columns and fields in another order, the process, the session and the driver in different time zones, every way the driver sends a statement, and names that are keywords, empty or not ASCII. Count what was exact, refused and wrong: one that didn't run is wrong, and a refusal goes on the docs page.
 - **Someone who didn't write it attacks it**, to make a value come back wrong, and again after each round of fixes until a round finds nothing.
-- **All of it stays in CI**, on every database the language supports, with no test skipped.
+- **All of it stays in CI**, on every one of those databases, with no test skipped.
 
 The same holds for a change to a language Reylo has. A bug found in one is run in the others before it is closed.
 
