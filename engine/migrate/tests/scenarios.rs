@@ -849,14 +849,17 @@ async fn a_protected_database_refuses_the_development_commands(mut p: P) {
     p.output();
     let code = p.dev().await;
     refused(&mut p, code, "reylo migrate dev", "");
-    if matches!(p.d, Dialect::Postgres | Dialect::Sqlserver) {
+    let mark = if matches!(p.d, Dialect::Postgres | Dialect::Sqlserver) {
         p.exec("create schema kept").await;
-        p.exec(&format!("create table kept.__protected (note {text})")).await;
-        p.exec("insert into kept.__protected (note) values ('Ask the platform team'), ('And the data team')").await;
-    }
+        "kept.__protected"
+    } else {
+        p.exec("drop table __protected").await;
+        "__protected"
+    };
+    p.exec(&format!("create table {mark} (Note {text})")).await;
+    p.exec(&format!("insert into {mark} (note) values ('Ask the platform team'), ('And the data team')")).await;
     assert_eq!(unprotect(&mut p).await, 0, "{}", p.peek());
-    let notes = if matches!(p.d, Dialect::Postgres | Dialect::Sqlserver) { r"\n» Its note was: Ask the platform team\n» Its note was: And the data team" } else { "" };
-    assert_has!(p.output(), &format!(r"^✓ Unprotected \S+\n{lifted}{notes}$"));
+    assert_has!(p.output(), &format!(r"^✓ Unprotected \S+\n{lifted}\n» Its note was: Ask the platform team\n» Its note was: And the data team$"));
     assert_eq!(p.run(async |o, log| reylo_migrate::db_wipe(o, false, log).await).await, 0, "{}", p.peek());
     assert!(p.rows("select name from users").await.is_empty());
 }

@@ -864,7 +864,7 @@ $ reylo db unprotect --url $BRANCH_URL
 » Its note was: Production, ask the platform team
 ```
 
-This drops the `__protected` table, and its note with it.
+This drops every table named `__protected`, in any schema, along with its notes.
 
 ### `introspect`
 
