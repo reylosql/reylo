@@ -537,7 +537,7 @@ const rows = await db.run(orderSummaries);
 //           name: string;
 //           summary: {
 //               total_cents: number;
-//               active: number | string;
+//               active: boolean;
 //           };
 //       }[]
 ```
@@ -557,13 +557,11 @@ What changes inside JSON:
 
 **Values inside a document**
 
-Inside JSON, a boolean is `1` or `0`, and `-0.0` is written as `0.0` on every version. A `BIGINT` column is a `bigint`, as it is outside JSON. Any other integer past 2^53 throws an error naming its column. To read one exactly, cast it to text:
+Inside JSON, a value is what its column would be. SQLite writes `-0.0` as `0.0`. In a column with no type, an integer past 2^53 is rounded:
 
-- `json_object('a', 1 = 1)` → `{ a: 1 }`
+- `json_object('a', 1 = 1)` → `{ a: true }`
 - `json_object('n', 0.0 * -1)` → `{ n: 0 }`
 - `json_object('n', 9007199254740993)` → `{ n: 9007199254740993n }`
-- `json_object('n', abs(9007199254740993))` → `throws TypeError`
-- `json_object('n', cast(abs(9007199254740993) as text))` → `{ n: "9007199254740993" }`
 
 Before SQLite 3.53.0, a `REAL` is written with 15 significant digits. The largest double then comes back as `Infinity`. This affects `sqlite3` 6.0.1 and `@libsql/client`, which bundle SQLite 3.52.0 and 3.45.1. With `better-sqlite3` and `node:sqlite`, SQLite is 3.53 or later and keeps every digit:
 
@@ -628,7 +626,7 @@ void
   report: {
     kind: "daily";
     version: 2;
-    final: 1;
+    final: true;
     orders: number;
   };
 }
@@ -1257,7 +1255,7 @@ What Reylo can't type on SQLite, and what to do instead:
 
 | Limit | Instead |
 | --- | --- |
-| SQLite doesn't enforce declared types outside a `STRICT` table, so Reylo's types there are optimistic. If a query returns a value of another kind as it is, `.run()` throws. Inside JSON the query builds, the value is returned as it is, unless its column is a `BIGINT`. A function of it, such as `ceil()` or `substr()`, can return `NULL` where Reylo types a value | Make tables `strict` where you can |
+| SQLite doesn't enforce declared types outside a `STRICT` table, so Reylo's types there are optimistic. If a query returns a value of another kind as it is, `.run()` throws. Inside JSON the query builds, the value is returned as it is, unless its column is a `BIGINT` or a `BOOLEAN`. A function of it, such as `ceil()` or `substr()`, can return `NULL` where Reylo types a value | Make tables `strict` where you can |
 | A `rows(…)` or `row(…)` member with a backslash or a double quote in its name is an error. SQLite before 3.47, as in libSQL, reads a double quote's member from another key. MySQL can misread either character | Rename the member, and for an insert its column |
 | A `rows(…)` or `row(…)` member with a name that starts with `reylo.` (in any case) is an error. The prefix is reserved for Reylo's own columns and tables | Rename the member, and for an insert its column |
 | Rows a `check` never tested. That's any row written under `pragma ignore_check_constraints`, and on libSQL, any row already there when `alter table … alter column` adds the check. A column the check makes non-null can still hold a `NULL`. A column it limits to a list, or to one `typeof()`, can hold something else | Look for them with `pragma integrity_check` |
