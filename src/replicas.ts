@@ -160,12 +160,17 @@ export function replicated(client: AnyClient, primary: Methods, replicas: readon
   /** A statement written in place says nothing of whether it writes, so its rows come from the primary. */
   const stream = async function* (query: any, ...rest: unknown[]) {
     const signal = (rest[1] as { signal?: AbortSignal } | undefined)?.signal, c = query?.readOnly === true && !signal?.aborted ? await ready(signal) : undefined;
-    let done = false;
+    let done = false, given = false;
+    const give = (broken: boolean) => void (given || ((given = true), c?.release(broken)));
+    // The loop may be between two rows, and never ask for the next. The stream hears of it first, and stops what runs.
+    const abort = () => queueMicrotask(() => give(true));
+    signal?.addEventListener("abort", abort, { once: true });
     try {
       yield* (c ? c.methods : primary)["stream"](query, ...rest);
       done = true;
     } finally {
-      c?.release(!done);
+      signal?.removeEventListener("abort", abort);
+      give(!done);
     }
   };
   return { ...primary, run: on("run"), try: on("try"), transaction, ...(primary["stream"] && { stream }) };

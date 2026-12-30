@@ -85,13 +85,25 @@ for (const { name, skip, open } of databases) {
     stop.abort();
     assert.equal((await Promise.race([sql`select 1 as one`, sleep(3000, [{ one: "still held" }])]))[0].one, 1);
     await assert.rejects(rows.next(), { name: "AbortError" });
-    // As on a connection the app holds.
-    using r = await sql.reserve();
-    const again = new AbortController(), held = r.stream(r`select id from t order by id`, { signal: again.signal })[Symbol.asyncIterator]();
-    await held.next();
-    again.abort();
-    assert.equal((await Promise.race([r`select 1 as one`, sleep(3000, [{ one: "still held" }])]))[0].one, 1);
-    await assert.rejects(held.next(), { name: "AbortError" });
+    // As on a connection the app holds, in a transaction there and out of one, and by the statement's own signal.
+    const holds = async (c: any) => {
+      for (const own of [false, true]) {
+        const again = new AbortController(), text = c`select id from t order by id`;
+        const held = (own ? c.stream(text.signal(again.signal)) : c.stream(text, { signal: again.signal }))[Symbol.asyncIterator]();
+        await held.next();
+        again.abort();
+        assert.equal((await Promise.race([c`select 1 as one`, sleep(3000, [{ one: "still held" }])]))[0].one, 1);
+        if (pg) assert.equal((await c`select 1 from pg_cursors where name like 'reylo%'`).length, 0);
+        await assert.rejects(held.next(), { name: "AbortError" });
+      }
+    };
+    await holds(sql);
+    { using r = await sql.reserve(); await holds(r); if (pg) await r.transaction(holds); }
+    // Nor does closing wait for a loop that never asks for its next row.
+    const last = new AbortController(), left = sql.stream(sql`select id from t order by id`, { signal: last.signal })[Symbol.asyncIterator]();
+    await left.next();
+    last.abort();
+    assert.equal(await Promise.race([sql.close().then(() => "closed"), sleep(3000, "still open")]), "closed");
   }, one);
 
   on("closing waits for what was asked before it, on a pool that has yet to connect", async (_, url) => {
@@ -402,6 +414,17 @@ test("mysql: a transaction MySQL gave up is over for a stream too", { skip: mysq
   assert.equal((await sql`select id from t where id = 9`).length, 0);
 });
 
+test("mysql: a loop left between two rows of a connection that died holds up no close", { skip: mysqlLive, timeout: 10_000 }, async (t) => {
+  const { sql, url, close } = await databases[1]!.open({ connectionLimit: 1 }), other: any = new Mysql(url);
+  t.after(async () => { await other.end(); await close(); });
+  await sql`insert into t ${sql(Array.from({ length: 600 }, (_, i) => ({ id: i, name: "a" })))}`;
+  const [{ id }] = await sql`select connection_id() as id`, rows = sql.stream(sql`select id from t order by id`)[Symbol.asyncIterator]();
+  await rows.next();
+  await other.query(`kill ${id}`);
+  await sleep(50);
+  assert.equal(await Promise.race([sql.close().then(() => "closed"), sleep(3000, "still open")]), "closed");
+});
+
 test("mysql: a stream on a connection that died fails", { skip: mysqlLive, timeout: 10_000 }, async (t) => {
   const { sql, close } = await databases[1]!.open();
   t.after(close);
@@ -452,6 +475,15 @@ test("sqlite: a database closed and opened again runs what it ran before", async
   for (let i = 0; i < 3; i++) {
     assert.deepEqual([sql`select 1 as one`[0].one, sql.run(q)[0].one, db.run(q)[0].one], [1, 1, 1]);
     for (const c of [sql, own]) c.close(), c.open();
+  }
+  // A trigger that raises the same words is no such thing, and its write runs once.
+  for (const c of [sql, own]) c.exec("create table bills (n int); create trigger late after insert on bills begin select raise(fail, 'statement has been finalized') where new.n > 1; end");
+  const add: any = defineQuery({ dialect: "sqlite", source: "add.sql", sql: "insert into bills values (?)", params: ["n"], marks: [[27, 28]], columns: [], cardinality: "none" } as never);
+  for (const [c, put] of [[sql, (n: number) => sql`insert into bills values (${n})`], [sql, (n: number) => sql.run(add, { n })], [own, (n: number) => db.run(add, { n })]] as const) {
+    c.exec("delete from bills");
+    put(1);
+    assert.throws(() => put(2), /finalized/);
+    assert.equal(Number(c.prepare("select count(*) as n from bills").get().n), 2);
   }
   // What ends a scope is no bound function, which `using` refuses on Node 24.
   assert.doesNotMatch(sql[Symbol.dispose].name, /^bound /);

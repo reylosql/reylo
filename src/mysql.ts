@@ -373,6 +373,19 @@ function open(...args: any[]): Database {
   const logger = loggerOf(log);
   // A whole number past 2^53 comes as its digits, where mysql2 would round it. A connection keeps 100 statements prepared, where mysql2 keeps 16000, about as many as a server allows all of its clients together.
   const own: PoolOptions = { supportBigNumbers: true, maxPreparedStatements: 100, ...(!evals() && { disableEval: true }), ...more };
+  /** What the client has under way: its transactions, streams and reserved connections, which end() waits for. mysql2's own closes their connections under them. */
+  const under = new Set<Promise<unknown>>();
+  const during = <T>(work: Promise<T>): Promise<T> => {
+    const over: Promise<unknown> = work.then(() => {}, () => {}).then(() => under.delete(over));
+    under.add(over);
+    return work;
+  };
+  /** Notes a connection that is out, and gives what notes that it is back. */
+  const out = (): (() => void) => {
+    const { promise, resolve } = Promise.withResolvers<void>();
+    void during(promise);
+    return resolve;
+  };
   const client = (uri: string | undefined) => {
     checkUrl(uri, /^(mysql|mariadb)$/, "reylo/mysql");
     const read = uri === undefined ? undefined : settings(uri), all: PoolOptions = read ? { ...read.own, ...own, ...((own.ssl ?? read.own.ssl) && { ssl: own.ssl ?? read.own.ssl }), uri: read.uri } : own;
@@ -390,8 +403,14 @@ function open(...args: any[]): Database {
     };
     const kind = kindOf(server);
     const lent: Lend = async (signal) => {
-      const on = await lease(pool, signal);
-      return { on, give: (done) => (done ? on["release"]() : on["destroy"]()) };
+      const back = out();
+      try {
+        const on = await lease(pool, signal);
+        return { on, give: (done) => (done ? on["release"]() : on["destroy"](), back()) };
+      } catch (error) {
+        back();
+        throw error;
+      }
     };
     return {
       client: pool,
@@ -399,8 +418,14 @@ function open(...args: any[]): Database {
       server,
       kind,
       async lease() {
-        const own: AnyClient = await pool["getConnection"]();
-        return { client: own, methods: adapt(kind, own), release: (broken?: boolean) => (broken ? drop(own) : own["release"]()) };
+        const back = out();
+        try {
+          const own: AnyClient = await pool["getConnection"]();
+          return { client: own, methods: adapt(kind, own), release: (broken?: boolean) => (broken ? drop(own) : own["release"](), back()) };
+        } catch (error) {
+          back();
+          throw error;
+        }
       },
       methods: { ...steady(adapt(kind, pool)), stream: streamMysql(lent, written, server) },
     };
@@ -410,14 +435,7 @@ function open(...args: any[]): Database {
     if (!at) throw new TypeError("new Database() was given a replica with no URL. Is its environment variable set?");
     return client(at);
   });
-  /** What the client has out: its transactions, streams and reserved connections, which end() waits for. mysql2's own closes their connections under them. */
-  const out = new Set<Promise<unknown>>();
   let ending: Promise<void> | undefined;
-  const during = <T>(work: Promise<T>): Promise<T> => {
-    const over: Promise<unknown> = work.then(() => {}, () => {}).then(() => out.delete(over));
-    out.add(over);
-    return work;
-  };
   const open = () => {
     if (ending) throw new Error("Pool is closed.");
   };
@@ -426,24 +444,23 @@ function open(...args: any[]): Database {
     ending?.catch(() => {}) ??
     (ending = held(() => [
       (async () => {
-        const busy = () => [...out, ...asking, ...standbys.flatMap((r) => [...r.asking])];
+        const busy = () => [...under, ...asking, ...standbys.flatMap((r) => [...r.asking])];
         for (let all = busy(); all.length; all = busy()) await Promise.all(all);
         await Promise.all([pool["end"](), ...standbys.map((r) => r.client["end"]())]);
       })(),
     ]));
   const reserve = async () => {
     open();
-    const over = Promise.withResolvers<void>();
-    void during(over.promise);
+    const over = out();
     let c: AnyClient;
     try {
       c = await pool["getConnection"]();
     } catch (error) {
-      over.resolve();
+      over();
       throw error;
     }
     const core: AnyClient = c["connection"], own = adapt(kind, c), scope = scopeOf(own)!;
-    const gone = () => void (core["off"]("end", gone)["off"]("error", gone), over.resolve());
+    const gone = () => void (core["off"]("end", gone)["off"]("error", gone), over());
     core["on"]("end", gone)["on"]("error", gone);
     // A transaction left open on it is not the next caller's.
     const back = givingBack(scope, () => void scope.last!((c) => c["query"]("rollback")).then(() => c["release"](), () => c["destroy"]()).then(gone));
@@ -467,16 +484,7 @@ function open(...args: any[]): Database {
     }])),
     stream: (...args: any[]) => {
       open();
-      const over = Promise.withResolvers<void>(), stream = root.stream(...args);
-      const rows = (async function* () {
-        void during(over.promise);
-        try {
-          yield* stream;
-        } finally {
-          over.resolve();
-        }
-      })();
-      return rows;
+      return root.stream(...args);
     },
     reserve,
     end,

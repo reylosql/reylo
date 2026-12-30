@@ -527,6 +527,16 @@ describe("replicas", () => {
     await collect(db["stream"](reads, {}, { signal }));
     assert.deepEqual(ran, ["primary", "primary"]);
   });
+  test("a stream aborted between two rows gives its replica back", async () => {
+    const { db, left } = pool([5]), stop = new AbortController(), rows = db["stream"](reads, {}, { signal: stop.signal });
+    await rows.next();
+    assert.equal(left(), 1);
+    stop.abort();
+    await sleep(1);
+    assert.equal(left(), 0);
+    await rows.return();
+    assert.equal(left(), 0);
+  });
   test("what may write runs on the primary", async () => {
     const { db } = pool([5], true);
     const statement = { strings: ["insert into t values (1) returning id"], args: [], [Symbol.for("reylo.piece")]: true };

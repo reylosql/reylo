@@ -30,14 +30,18 @@ async function* rows(lend: Lend, end: () => Promise<unknown>, server: { texts: b
     // A loop left early closes a connection of its own, which stops the rows nobody asked for. A transaction's reads past them.
     await give(done, failed);
   })());
-  /** Ends the rows with an error, now or as soon as there are any. */
-  const stop = (error: unknown) => void ((stopped ??= error), stream?.destroy(stopped));
+  /** Ends the rows with an error, now or as soon as there are any. The loop may be between two of them, and never ask for the next. */
+  const stop = (error: unknown) => {
+    stopped ??= error;
+    if (!stream) return;
+    stream.destroy(stopped);
+    failed ??= stopped;
+    finish().catch(() => {});
+  };
   const abort = () => {
     // Where the connection outlives the stream, the server stops what it still sends.
     if (stream) halting = halt?.stop(on);
     stop(signal.reason);
-    // The loop may be between two rows, and never ask for the next.
-    if (stream) (failed ??= signal.reason), finish().catch(() => {});
   };
   // mysql2 tells the connection that it is gone, and a stream on it nothing.
   const gone = (error?: Error) => stop(error ?? Object.assign(new Error("Connection lost: The server closed the connection."), { code: "PROTOCOL_CONNECTION_LOST" }));

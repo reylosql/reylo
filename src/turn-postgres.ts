@@ -5,9 +5,20 @@ import { note, type Call } from "./scope.ts";
 
 /** The queries of a transaction or a reserved connection that have been told to run, though they may wait for their turn yet. */
 const started = /* @__PURE__ */ new WeakSet<object>();
-/** The signal each of them was given, which postgres.js keeps to itself. */
-const signals = /* @__PURE__ */ new WeakMap<object, AbortSignal>();
-export const signalOf = (query: object): AbortSignal | undefined => signals.get(query);
+/** Where the query class of postgres.js's keeps the signal each query was given, which postgres.js keeps to itself: a registered symbol, as the log's is (src/log-postgres.ts). */
+const SIGNALS = /* @__PURE__ */ Symbol.for("reylo.signals");
+/** Has every query of `query`'s class note its signal. */
+export function noteSignals(query: AnyClient): void {
+  const queries = Object.getPrototypeOf(query);
+  if (queries[SIGNALS]) return;
+  const signals = new WeakMap<object, AbortSignal>(), { signal } = queries;
+  Object.defineProperty(queries, SIGNALS, { value: signals });
+  queries.signal = function (this: AnyClient, by: AbortSignal | undefined) {
+    if (by) signals.set(this, by);
+    return signal.call(this, by);
+  };
+}
+export const signalOf = (query: any): AbortSignal | undefined => query[SIGNALS]?.get(query);
 /** Whether a method of postgres.js's made a query. */
 export const isQuery = (made: any): made is AnyClient => typeof made?.handle === "function" && typeof made.watch === "function";
 /** Whether a query has been told to run. */
@@ -18,8 +29,7 @@ export const toldToRun = (query: AnyClient): boolean => started.has(query) || !!
  * with the rest.
  */
 export function inTurn(query: AnyClient, call: Call): AnyClient {
-  const { handle, cancel, join, signal } = Object.getPrototypeOf(query);
-  query["signal"] = (by: AbortSignal | undefined) => (by && signals.set(query, by), signal.call(query, by));
+  const { handle, cancel, join } = Object.getPrototypeOf(query);
   query["handle"] = () => {
     if (started.has(query) || query["executed"]) return;
     started.add(query);
@@ -50,7 +60,6 @@ export function outOfTurn(query: AnyClient): AnyClient {
   delete query["handle"];
   delete query["cancel"];
   delete query["join"];
-  delete query["signal"];
   started.add(query);
   return query;
 }

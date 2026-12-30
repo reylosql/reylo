@@ -29,18 +29,25 @@ export const streamWithin = (c: AnyClient, call: Call, scope: Scope, nested: boo
     const load = async (text: string) => await jsTexts(c.unsafe(text)), signalled = (q: AnyClient) => (signal ? q.signal(signal) : q);
     if (own && nested) {
       const name = `reylo_${++cursors}`, free = scope.take({ end });
-      let declared = false;
+      let declared = false, over: Promise<unknown> | undefined;
+      const finish = () => (over ??= (free(), declared ? call(async () => await c.unsafe(`close ${name}`)).catch(() => {}) : Promise.resolve()));
+      // The loop may be between two rows, and never ask for the next.
+      const abort = () => void finish();
+      signal?.addEventListener("abort", abort, { once: true });
       try {
         await call(async () => await signalled(c`declare ${c.unsafe(name)} no scroll cursor for ${query}`), false, signal);
         declared = true;
         for (;;) {
           const fetched = c.unsafe(`fetch ${pageSize} from ${name}`), raw = await call(async () => await signalled(piece ? asRows(fetched) : fetched.values().parsers(() => keepText).transform(false)), false, signal);
-          yield* await page(raw, fetched, (text) => call(() => load(text)));
+          for (const row of await page(raw, fetched, (text) => call(() => load(text)))) {
+            if (signal?.aborted) throw signal.reason;
+            yield row;
+          }
           if (raw.length < pageSize) return;
         }
       } finally {
-        free();
-        if (declared) await call(async () => await c.unsafe(`close ${name}`)).catch(() => {});
+        signal?.removeEventListener("abort", abort);
+        await finish();
       }
     }
     const lent = own ? await lendTurn(call, scope)(signal, end) : undefined, free = lent ? () => {} : scope.take({ end });

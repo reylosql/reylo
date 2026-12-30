@@ -20,7 +20,7 @@ import { givingBack, Scope, scopeOf, type Call } from "./scope.ts";
 import { callable, isTemplate } from "./tag.ts";
 import { rows, streamWithin } from "./stream-held-postgres.ts";
 import { streamPostgresJs } from "./stream-postgres.ts";
-import { inTurn, isQuery, toldToRun } from "./turn-postgres.ts";
+import { inTurn, isQuery, noteSignals, toldToRun } from "./turn-postgres.ts";
 import { given, transactions, Watch, whole, WRITES, type EndsAsync, type Given, type Halt, type Held, type Retries, type TransactionOptions as Common } from "./transactions.ts";
 
 /** postgres.js's options, under its own names, and Reylo's. */
@@ -215,8 +215,10 @@ let asked = false;
 function natives(): void {
   if (asked) return;
   const c = postgres({ no_subscribe: true } as object), { parsers } = c.options as { parsers: Record<number, unknown> };
-  if (typeof (c`select 1` as { parsers?: unknown }).parsers !== "function") throw new TypeError("reylo/postgres runs on postgres.js 4.2 or later, and this project gives it an earlier one.");
+  const query = c`select 1` as unknown as AnyClient;
+  if (typeof query["parsers"] !== "function") throw new TypeError("reylo/postgres runs on postgres.js 4.2 or later, and this project gives it an earlier one.");
   setNatives({ number: parsers[23], bool: parsers[16] });
+  noteSignals(query);
   asked = true;
 }
 

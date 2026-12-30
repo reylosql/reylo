@@ -68,9 +68,9 @@ const app = async (adapter: string) =>
 
 /** The most bytes each adapter's bundle of one query has, minified, and then gzipped, where a hundred or so are the difference between one zlib and another. */
 const BUDGET: Record<string, readonly [minified: number, gzipped: number]> = {
-  "better-sqlite3": [19700, 8500],
+  "better-sqlite3": [19700, 8700],
   "bun-sql": [34200, 14400],
-  "bun-sqlite": [19700, 8500],
+  "bun-sqlite": [19700, 8700],
   "clickhouse": [40400, 15900],
   "d1": [22100, 9500],
   "drizzle": [16900, 7700],
@@ -84,7 +84,7 @@ const BUDGET: Record<string, readonly [minified: number, gzipped: number]> = {
   "mysql2": [21100, 9400],
   "mysql2-hyperdrive": [23200, 10200],
   "neon": [16600, 7400],
-  "node-sqlite": [19700, 8500],
+  "node-sqlite": [19700, 8700],
   "pg": [22000, 9500],
   "pg-promise": [17000, 7700],
   "pglite": [16900, 7700],
@@ -113,7 +113,7 @@ test("each adapter's bundle of one query is within its budget", async () => {
 });
 
 /** What each of Reylo's own drivers adds to the client it is made on, which the bundle leaves out. */
-const OWN: Record<string, readonly [minified: number, gzipped: number]> = { postgres: [43600, 17900], mysql: [54500, 22200], sqlite: [33600, 13900] };
+const OWN: Record<string, readonly [minified: number, gzipped: number]> = { postgres: [44200, 18200], mysql: [54700, 22400], sqlite: [33800, 14100] };
 test("what each of Reylo's own drivers adds to its client is within its budget", async () => {
   for (const [name, [minified, gzipped]] of Object.entries(OWN)) {
     const code = `import { sql } from "reylo/${name}";\nimport getUser from "get_user.sql";\nexport const go = () => sql.run(getUser, { id: 1 });`;

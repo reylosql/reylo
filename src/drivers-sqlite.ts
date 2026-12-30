@@ -74,8 +74,8 @@ export function placedValues(values: readonly unknown[]): readonly unknown[] {
   });
 }
 
-/** Whether a kept statement is of the database as it was before the app closed it and opened it again, as node:sqlite's open() does. It ran nothing. */
-export const finalized = (error: unknown): boolean => /\bfinalized\b/i.test((error as Error | undefined)?.message ?? "");
+/** Whether a kept statement is of the database as it was before the app closed it and opened it again, as node:sqlite's open() does. It ran nothing. A trigger may raise the same words, and its error is SQLite's, whose code is another. */
+export const finalized = (error: any): boolean => error?.code === "ERR_INVALID_STATE" && /\bfinalized\b/.test(error.message);
 
 /** better-sqlite3, node:sqlite, bun:sqlite, and the Database of libsql and of Turso's compat module, which have better-sqlite3's API. */
 export const syncSqlite: Driver<"sqlite"> = {
