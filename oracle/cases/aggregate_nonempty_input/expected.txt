@@ -78,7 +78,7 @@ json_sub_left_join_where.sql: many () -> { id: int4, j: json { m: int4(1)? } } k
 json_sub_no_from_where.sql: one (keep: bool) -> { j: json { one: int8? } }
 json_sub_where.sql: one () -> { j: json { total: int8? } }
 json_sub_where_param.sql: one (min: int4) -> { j: jsonb { total: int8? } }
-json_subquery_grouped.sql: one () -> { j: json { sums: ({ tier: int4, ids: json? })[]? } }
+json_subquery_grouped.sql: one () -> { j: json { sums: ({ tier: int4, ids: int4[] })[]? } }
 lateral_aggregate.sql: many () -> { id: int4, s: int8?, m: int4(10)? } key (id)
 lateral_json_where.sql: many () -> { id: int4, o: json { ids: int4[]?, top: int4? } } key (id)
 lateral_limited.sql: one (n: int4) -> { s: int8? }

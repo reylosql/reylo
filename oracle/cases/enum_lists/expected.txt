@@ -29,5 +29,5 @@ unions.sql: many () -> { cs: text(¬NUL, 'open' | 'void'), es: public.st('void' 
 view_kept.sql: many () -> { cs: text(¬NUL, 'open'), es: public.st('open') }
 where_equal.sql: many () -> { cs: text(¬NUL, 'paid'), es: public.st('paid') }
 where_in.sql: many () -> { cs: text(¬NUL, 'open' | 'paid'), es: public.st('open' | 'paid'), cn: text(¬NUL, 'open' | 'paid'), en: public.st('open' | 'paid') }
-where_json.sql: many () -> { checked: jsonb { kind: text(¬NUL, 'void' | 'open' | 'paid') }, labelled: jsonb { kind: public.st('void' | 'open' | 'paid') }, every: jsonb public.st('void' | 'open' | 'paid')[] }
+where_json.sql: many () -> { checked: jsonb { kind: text(¬NUL, 'open') }, labelled: jsonb { kind: public.st('open') }, every: jsonb public.st('open')[] }
 where_ordered.sql: many () -> { es: public.st('void' | 'open' | 'paid'), en: public.st('void' | 'open' | 'paid') }

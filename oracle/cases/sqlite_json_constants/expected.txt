@@ -1,5 +1,5 @@
 beside_any.sql: many () -> { doc: json { note: string(UTF-8, ill-formed), n: int64 } }
-big_number.sql: one () -> { doc: json { held: int64(9007199254740991), past: BIGINT } }
+big_number.sql: one () -> { doc: json { held: int64(9007199254740991), past: BIGINT(9007199254740993) } }
 discriminated.sql: many () -> { method: json { kind: string(UTF-8, ill-formed, 'card'), last4: TEXT(UTF-8, ill-formed) } | { kind: string(UTF-8, ill-formed, 'bank'), iban: TEXT(UTF-8, ill-formed) } }
 fallback.sql: many () -> { next: json { n: int64 } }
 five_kinds.sql: many () -> { event: json { type: string(UTF-8, ill-formed, 'created'), by: TEXT(UTF-8, ill-formed) } | { type: string(UTF-8, ill-formed, 'paid'), amount: INTEGER, last4: TEXT(UTF-8, ill-formed) } | { type: string(UTF-8, ill-formed, 'refunded'), amount: INTEGER, reason: TEXT(UTF-8, ill-formed)? } | { type: string(UTF-8, ill-formed, 'shipped'), tracking: TEXT(UTF-8, ill-formed) } | { type: string(UTF-8, ill-formed, 'closed') } }

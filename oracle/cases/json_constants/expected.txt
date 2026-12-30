@@ -1,5 +1,5 @@
 beside_any.sql: many () -> { doc: jsonb { note: text(¬NUL), n: int4 } }
-big_number.sql: one () -> { doc: jsonb { held: int8(9007199254740991), past: int8 } }
+big_number.sql: one () -> { doc: jsonb { held: int8(9007199254740991), past: int8(9007199254740993) } }
 casts.sql: one () -> { kept: jsonb { text: text(¬NUL, 'x'), varchar: varchar(¬NUL, 'x'), int8: int8(7), float8: float8(1.5), bool: bool(true) }, others: jsonb { char: char(¬NUL), name: name(¬NUL), bpchar: bpchar(=3, ¬NUL), cut: varchar(≤2, ¬NUL), real: float4, numeric: numeric, slash: text(¬NUL), line: text(¬NUL, 'a\nb') } }
 discriminated.sql: many () -> { method: jsonb { kind: text(¬NUL, 'card'), last4: text(¬NUL) } | { kind: text(¬NUL, 'bank'), iban: text(¬NUL) } }
 edited.sql: many () -> { doc: jsonb { id: int4, kind: text(¬NUL, 'bank') }, less: jsonb { kind: text(¬NUL, 'card' | 'bank') } }
