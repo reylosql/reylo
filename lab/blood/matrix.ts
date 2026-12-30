@@ -196,6 +196,8 @@ const sqlite: Kind[] = Object.entries({ ...SQLITE, ...STRICT }).map(([name, type
 function schemas() {
   const pg = [
     ...["vector", "postgis", "citext", "hstore"].map((name) => `create extension ${name};`),
+    // JSON's text without the spaces between its tokens, those inside a string kept.
+    String.raw`create function spaceless(document text) returns text language sql immutable return regexp_replace(document, '("(?:[^"\\]|\\.)*")|\s+', '\1', 'g');`,
     "create type mood as enum ('sad', 'so-so', 'NULL');",
     "create type pair as (a int, b text);",
     "create domain price as numeric(10,2) check (value > 0);",
@@ -261,7 +263,7 @@ function test(database: "postgres" | "sqlite", setting: Setting, kind: Kind, dir
   const none = type === "sql.Val" ? "sql.null()" : ".None";
   // Compared by the database, as text: a `json` read as a value keeps its meaning, and not its spacing.
   const loose = kind.name === "json" && setting !== "text";
-  const shown = (a: string) => (loose ? `replace(${a}::text, ' ', '')` : `${a}::text`);
+  const shown = (a: string) => (loose ? `spaceless(${a}::text)` : `${a}::text`);
   const same = (a: string, b: string) => (pg ? `${shown(a)} is not distinct from ${shown(b)}` : `typeof(${a}) = typeof(${b}) and ${a} is ${b}`);
   const say = (place: Place, outcome: string) => `std.sys.Stdio.eprintln("cell\\t${kind.name}\\t\${id}\\t${place}\\t${outcome}")`;
   const call = (place: Place, name: Statement, args: string, then: string) => {
@@ -287,8 +289,8 @@ function test(database: "postgres" | "sqlite", setting: Setting, kind: Kind, dir
   });
   if (takes("WriteParams")) {
     const list = pg ? ", vs: present(r.vs)" : "";
-    lines.push(call("write", "write", `id: ${id(`id + ${base + 1000}`)}, v: ${v}, w: ${w}${list}`, stored("write", base + 1000, "w", pg ? ` and ${same("b.vs", "array[a.v]")}` : "")));
-    lines.push(call("null", "write", `id: ${id(`id + ${base + 3000}`)}, v: ${v}, w: ${none}${pg ? ", vs: []" : ""}`, stored("null", base + 3000, "n")));
+    lines.push(call("write", "write", `id: ${id(`id + ${base + 1000}`)}, v: ${v}, w: ${w}${list}`, stored("write", base + 1000, "w", pg ? ` and cardinality(b.vs) = 1 and ${same("b.vs[1]", "a.v")}` : "")));
+    lines.push(call("null", "write", `id: ${id(`id + ${base + 3000}`)}, v: ${v}, w: ${none}${pg ? ", vs: []" : ""}`, stored("null", base + 3000, "n", pg ? " and cardinality(b.vs) = 0" : "")));
   }
   if (takes("RowsListItem")) {
     const list = lists ? ", vs: r.vs.clone()" : "";
@@ -307,7 +309,7 @@ function test(database: "postgres" | "sqlite", setting: Setting, kind: Kind, dir
     ? // An extracted value is SQL's, which a missing key and a null share, and a truth value and its number.
       ["v", "w", "n"].map((key) => `json_type(\${json}, '$$.${key}') is json_type(json_object('k', ${key}), '$$.k') and ${same(`json_extract(\${json}, '$$.${key}')`, key)}`).join(" and ")
     : kind.name === "json"
-      ? `replace(\${json}, ' ', '') = replace(${built}::text, ' ', '')`
+      ? `spaceless(\${json}::text) = spaceless(${built}::text)`
       : texts
         ? ["v", "w", "n"].map((key) => `jsonb_exists(\${json}::jsonb, '${key}') and ${decimals ? "" : `jsonb_typeof(\${json}::jsonb->'${key}') = jsonb_typeof(${built}::jsonb->'${key}') and `}\${json}::jsonb->>'${key}' is not distinct from ${built}::jsonb->>'${key}'`).join(" and ")
         : `\${json}::jsonb = ${built}::jsonb`;
