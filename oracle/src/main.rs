@@ -1439,7 +1439,9 @@ fn comments(ty: &Type, path: &str, out: &mut Vec<String>) {
             }
         }
         Kind::Array(a) => comments(&a.element.ty, &at("[]"), out),
-        // A document's keys carry their columns' comments as their schemas' descriptions.
+        Kind::Map(m) => comments(&m.value.ty, &at("*"), out),
+        // A document's keys carry their columns' comments, and JSON a CHECK holds to a schema that schema's descriptions.
+        Kind::JsonEncoded(document) => comments(&document.value.ty, path, out),
         Kind::Json(_) => schema_comments(&ty.schema().unwrap_or(Value::Bool(true)), path, out),
         Kind::Union(u) => u.members.iter().for_each(|m| comments(m, path, out)),
         _ => {}
