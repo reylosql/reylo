@@ -2169,7 +2169,7 @@ impl<'a> Engine<'a> {
         // server's version, which `trust` holds.
         let refusing = trust.and_then(|trust| by_relation(self.host, refusals_query(trust, !parts.is_empty()), &written));
         let prefetched = self.prefetch(relations);
-        let (refusing, (), trust) = (refusing?, prefetched?, trust?);
+        let (refusing, ()) = (refusing?, prefetched?);
         // Per relation, by attribute: whether the column refuses null.
         let mut refuses: HashMap<(String, i32), bool> = HashMap::new();
         // A view's column may refuse null, by its table or a rule or trigger behind it, but need
