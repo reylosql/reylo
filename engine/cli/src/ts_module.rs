@@ -460,7 +460,7 @@ pub(crate) fn parts_of(at: &Value) -> Vec<&Value> {
 /// other is left as it is, and so is all of it there, since the run time can't tell the two apart.
 fn leaf_text(members: &[Member<'_>], of: Place<'_>) -> Option<Value> {
     let read = |m: &Member<'_>| match m.leaf() {
-        None => text_codec(m.format(), of.reads.codecs),
+        None => text_codec(m.format(), of.reads.dialect, of.reads.codecs),
         Some(leaf) => leaf.get("reads").filter(|_| leaf["decimal"] != true).cloned(),
     };
     let mut text = members.iter().filter(|m| m.may_be_text());

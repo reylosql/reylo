@@ -407,7 +407,7 @@ const mayBe = (m: Member, kind: string) => isAny(m) || (literalsOf(m) === undefi
  */
 function leafText(members: readonly Member[], { dialect, codecs, input }: Place): JsonText | JsonColumn | undefined {
   const text = members.filter((m) => isAny(m) || (literalsOf(m)?.some((v) => typeof v === "string") ?? kindsOf(m).includes("string")));
-  const readings = text.map((m) => (m[LEAF] === undefined ? textCodec(m.format, codecs) : m[LEAF].decimal ? undefined : (m[LEAF].reads as JsonText | JsonColumn | undefined)));
+  const readings = text.map((m) => (m[LEAF] === undefined ? textCodec(m.format, dialect, codecs) : m[LEAF].decimal ? undefined : (m[LEAF].reads as JsonText | JsonColumn | undefined)));
   return readings.every((at) => same(at, readings[0])) && !(input && isColumn(readings[0])) ? readings[0] : undefined;
 }
 

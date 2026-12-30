@@ -624,8 +624,12 @@ pub(crate) fn leaf_codec(t: &Value, dialect: Dialect, codecs: &Value) -> Option<
 /// The codec of text a JSON Schema of the project's own gives a `format`, a date's or a time's
 /// (src/codecs.ts, `textCodec`). None where the project leaves the family a string, or the format
 /// names no family.
-pub(crate) fn text_codec(format: Option<&str>, codecs: &Value) -> Option<Value> {
-    let family = text_family(format?)?;
+pub(crate) fn text_codec(format: Option<&str>, dialect: Dialect, codecs: &Value) -> Option<Value> {
+    let family = match text_family(format?)? {
+        // A `date-time` keeps an offset, as SQL Server's datetimeoffset does.
+        "instant" if dialect == Dialect::Sqlserver => "zoned_datetime",
+        family => family,
+    };
     codecs.get(family).and_then(Value::as_str).filter(|v| *v != "string").map(|_| family.into())
 }
 
