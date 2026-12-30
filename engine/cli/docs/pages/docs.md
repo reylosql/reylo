@@ -222,7 +222,7 @@ const author = await db.run(getAuthor, { id: 1 });
 **Rust**:
 
 ```rust
-#[reylo::sql("
+#[reylo::sqlx::sql("
     select u.id, u.name, count(p.id)::int as post_count
     from users u
     left join posts p on p.user_id = u.id
