@@ -323,7 +323,7 @@ What changes inside JSON:
 
 **Values inside a document**
 
-Inside JSON, a `DECIMAL` keeps its exact digits as a string, or uses your [`decimal` codec](https://reylo.dev/docs/configuration#jscodecs). A `BIGINT` past 2^53 throws an error naming its column, since `JSON.parse` rounds it. Numbers past 2^53 in untyped JSON are rounded. A `DATETIME` is MySQL's text, and a boolean may be `true` or `1`.
+Inside JSON, a `DECIMAL` keeps its exact digits as a string, or uses your [`decimal` codec](https://reylo.dev/docs/configuration#jscodecs). A `BIGINT` past 2^53 throws an error naming its column, since `JSON.parse` rounds it. Numbers with more digits than JavaScript keeps are rounded in untyped JSON; cast them to text. A `DATETIME` is MySQL's text, and a boolean may be `true` or `1`.
 
 - `json_object('n', CAST(1.50 AS DECIMAL(10,2)))` → `{ n: "1.50" }`
 - `json_object('n', CAST(9007199254740993 AS SIGNED))` → `throws TypeError`
@@ -872,7 +872,7 @@ What Reylo can't type on MySQL, and what to do instead:
 | A query MySQL reads otherwise than Reylo's parser, by its `sql_mode` (`count (x)` without `IGNORE_SPACE`, `not` under `HIGH_NOT_PRECEDENCE`) or by a `SET_VAR` hint | None: Reylo keeps MySQL's types, every column can be null, and it has no row counts or JSON shapes |
 | A `rows(…)` or `row(…)` text member read in a non-`utf8mb4` database uses that database's charset. Characters outside it raise an error | Name the charset in the member's type: `b text character set utf8mb4` |
 | A `/*! … */` comment, which MySQL runs as SQL, so it's an error | Write it as plain SQL |
-| `with … insert`, which MySQL 8.4 rejects | Put the `with` after `insert into … (…)`, as in [Bulk inserts](https://reylo.dev/docs?example=bulk-inserts#inference) |
+| `with … insert`, which MySQL 8.4 rejects | Put the `with` after `insert into … (…)`, as in [Bulk inserts](https://reylo.dev/docs/typescript/inference#bulk-inserts) |
 | A chain of more than 2,000 operators, as in `a or b or …` or `union all`, or a query nested past 200 levels | None: Reylo falls back to MySQL's own types, every column can be null, and any number of rows. The query's hover says why |
 | A statement other than a query, such as `create index` or `show tables` | None: it returns nothing, or rows whose columns are all nullable, as MySQL reports |
 | `explain` and `call`, whose rows MySQL describes only once they run | None: each is an error |

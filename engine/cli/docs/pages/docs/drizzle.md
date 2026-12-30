@@ -409,7 +409,7 @@ returning id
 { id: Id<string, "public.posts.id"> }[]
 ```
 
-MySQL unpacks [bulk inserts](https://reylo.dev/docs?example=bulk-inserts#inference) with `json_table()` and SQLite uses `json_each()`.
+MySQL unpacks [bulk inserts](https://reylo.dev/docs/typescript/inference#bulk-inserts) with `json_table()` and SQLite uses `json_each()`.
 
 ### Quick reference
 
