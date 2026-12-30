@@ -420,29 +420,60 @@ func reyloCHMap[K comparable, V any](key func(K, bool) (string, error), value fu
 	}
 }
 `},
-	"reyloCHShapes": {imports: []string{"fmt", "github.com/ClickHouse/clickhouse-go/v2/lib/driver", "regexp", "strconv", "strings"}, src: `// reyloCHShapes holds the columns at some places to the types this code was generated for. clickhouse-go converts a
-// number inside another value to its field's type whatever it holds, and passes over a tuple's field it has no place for.
-func reyloCHShapes(rows driver.Rows, want map[int]string) error {
-	columns := rows.ColumnTypes()
-	if len(columns) == 0 {
-		// A result of no rows, over HTTP.
-		return nil
-	}
-	for i, shape := range want {
-		if i >= len(columns) {
-			return fmt.Errorf("the statement returned %d columns, fewer than when this code was generated: generate it again", len(columns))
-		}
-		if got := columns[i].DatabaseTypeName(); reyloCHShape(got) != shape {
-			return fmt.Errorf("column %q is %s, not the %s it was when this code was generated: generate it again", columns[i].Name(), got, shape)
-		}
-	}
-	return nil
+	"reyloCHColumns": {imports: []string{"fmt", "github.com/ClickHouse/clickhouse-go/v2/lib/driver", "slices"}, needs: []string{"reyloCHShape"}, src: `// reyloCHColumn is a column's name and the shape of its type.
+type reyloCHColumn struct{ name, shape string }
+
+// reyloCHRows are rows whose Scan fills columns by their names, wherever a select * has them.
+type reyloCHRows struct {
+	driver.Rows
+	places []int // the place of each column read
+	n      int   // how many there are
 }
 
-var reyloCHToken = regexp.MustCompile("\x60(?:[^\x60\\\\]|\\\\.)*\x60|'(?:[^'\\\\]|\\\\.)*'|[A-Za-z_0-9.]+|[(),=-]")
+func (r *reyloCHRows) Scan(dest ...any) error {
+	all := make([]any, r.n)
+	for i := range all {
+		all[i] = new(any)
+	}
+	for i, at := range r.places {
+		all[at] = dest[i]
+	}
+	return r.Rows.Scan(all...)
+}
+
+// reyloCHColumns holds a result's columns to those this code was generated for. clickhouse-go converts a number inside
+// another value to its field's type whatever it holds, and passes over a tuple's field it has no place for.
+func reyloCHColumns(rows driver.Rows, want []reyloCHColumn) (driver.Rows, error) {
+	names, types := rows.Columns(), rows.ColumnTypes()
+	if len(types) == 0 {
+		// A result of no rows, over HTTP.
+		return rows, nil
+	}
+	places, inPlace := make([]int, len(want)), len(names) == len(want)
+	for i, c := range want {
+		at := slices.Index(names, c.name)
+		if len(want) == 1 && len(names) == 1 {
+			// One with no alias is named by its expression, in which ClickHouse writes a parameter's value.
+			at = 0
+		}
+		if at < 0 {
+			return nil, fmt.Errorf("the statement returned no column %q, which it did when this code was generated: generate it again", c.name)
+		}
+		if got := reyloCHShape(types[at].DatabaseTypeName()); got != c.shape && "Nullable("+got+")" != c.shape {
+			return nil, fmt.Errorf("column %q is %s, not the %s it was when this code was generated: generate it again", c.name, types[at].DatabaseTypeName(), c.shape)
+		}
+		places[i], inPlace = at, inPlace && at == i
+	}
+	if inPlace {
+		return rows, nil
+	}
+	return &reyloCHRows{rows, places, len(names)}, nil
+}
+`},
+	"reyloCHShape": {imports: []string{"regexp", "strconv", "strings"}, src: `var reyloCHToken = regexp.MustCompile("\x60(?:[^\x60\\\\]|\\\\.)*\x60|'(?:[^'\\\\]|\\\\.)*'|[A-Za-z_0-9.]+|[(),=-]")
 
 // reyloCHShape is a type's text without what its Go type doesn't turn on: an enum's labels, a decimal's digits, a time's
-// digits and zone, and LowCardinality.
+// zone, and LowCardinality.
 func reyloCHShape(name string) string {
 	tokens, at := reyloCHToken.FindAllString(name, -1), 0
 	next := func() string {
@@ -466,6 +497,8 @@ func reyloCHShape(name string) string {
 		}
 		next()
 		switch outer {
+		case "DateTime64":
+			outer += "(" + peek(0) + ")"
 		case "Array", "Map", "Nullable", "LowCardinality", "Tuple", "Nested", "Variant":
 			var parts []string
 			for {

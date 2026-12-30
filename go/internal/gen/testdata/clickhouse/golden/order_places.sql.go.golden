@@ -74,9 +74,23 @@ func readOrderPlacesPair(raw []any) (v OrderPlacesPair, err error) {
 	return v, nil
 }
 
+// orderPlacesColumns are the columns this code reads, by name, and their types.
+var orderPlacesColumns = []reyloCHColumn{
+	{"id", "UInt64"},
+	{"spot", "Point"},
+	{"extra", "Tuple(UInt8, String)"},
+	{"either", "Variant(String, UInt64)"},
+	{"spots", "Array(Point)"},
+	{"pairs", "Array(Tuple(UInt8, String))"},
+	{"area", "Polygon"},
+	{"edge", "Ring"},
+	{"line", "LineString"},
+	{"areas", "MultiPolygon"},
+}
+
 // Run runs the statement and returns every row.
 func (q OrderPlacesQuery) Run(ctx context.Context, db DBTX) ([]OrderPlacesRow, error) {
-	rows, err := reyloQuery(ctx, db, "order_places.sql", orderPlacesSQL, map[int]string{1: "Point", 2: "Tuple(UInt8, String)", 3: "Variant(String, UInt64)", 4: "Array(Point)", 5: "Array(Tuple(UInt8, String))", 6: "Polygon", 7: "Ring", 8: "LineString", 9: "MultiPolygon"})
+	rows, err := reyloQuery(ctx, db, "order_places.sql", orderPlacesSQL, orderPlacesColumns)
 	if err != nil {
 		return nil, err
 	}
@@ -85,7 +99,7 @@ func (q OrderPlacesQuery) Run(ctx context.Context, db DBTX) ([]OrderPlacesRow, e
 
 // All runs the statement and yields its rows as they arrive.
 func (q OrderPlacesQuery) All(ctx context.Context, db DBTX) iter.Seq2[OrderPlacesRow, error] {
-	return reyloEach(ctx, db, "order_places.sql", orderPlacesSQL, map[int]string{1: "Point", 2: "Tuple(UInt8, String)", 3: "Variant(String, UInt64)", 4: "Array(Point)", 5: "Array(Tuple(UInt8, String))", 6: "Polygon", 7: "Ring", 8: "LineString", 9: "MultiPolygon"}, []reyloCHText{}, scanOrderPlacesRow)
+	return reyloEach(ctx, db, "order_places.sql", orderPlacesSQL, orderPlacesColumns, []reyloCHText{}, scanOrderPlacesRow)
 }
 
 func scanOrderPlacesRow(rows driver.Rows) (r OrderPlacesRow, err error) {

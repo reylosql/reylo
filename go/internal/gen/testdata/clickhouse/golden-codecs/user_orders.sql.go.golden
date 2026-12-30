@@ -61,9 +61,20 @@ func readUserOrdersItem(raw userOrdersItemRaw) (v UserOrdersItem, err error) {
 	return v, nil
 }
 
+// userOrdersColumns are the columns this code reads, by name, and their types.
+var userOrdersColumns = []reyloCHColumn{
+	{"id", "UInt64"},
+	{"total", "Decimal"},
+	{"placed_at", "DateTime64(6)"},
+	{"status", "Enum16"},
+	{"items", "Array(Tuple(\"sku\" String, \"quantity\" UInt32, \"note\" Nullable(String)))"},
+	{"lines.sku", "Array(String)"},
+	{"lines.price", "Array(Decimal)"},
+}
+
 // Run runs the statement and returns every row.
 func (q UserOrdersQuery) Run(ctx context.Context, db DBTX) ([]UserOrdersRow, error) {
-	rows, err := reyloQuery(ctx, db, "user_orders.sql", userOrdersSQL, map[int]string{4: "Array(Tuple(\"sku\" String, \"quantity\" UInt32, \"note\" Nullable(String)))", 5: "Array(String)", 6: "Array(Decimal)"}, reyloCHParam("user_id", q.UserID, reyloCHInt[uint64]), reyloCHParam("since", q.Since, reyloCHTime(6, "1900-01-01T00:00:00Z", "2299-12-31T23:59:59.999999Z", true)), reyloCHParam("statuses", q.Statuses, reyloCHList(reyloCHLabel[UserOrdersStatus]("paid", "refunded, once"))))
+	rows, err := reyloQuery(ctx, db, "user_orders.sql", userOrdersSQL, userOrdersColumns, reyloCHParam("user_id", q.UserID, reyloCHInt[uint64]), reyloCHParam("since", q.Since, reyloCHTime(6, "1900-01-01T00:00:00Z", "2299-12-31T23:59:59.999999Z", true)), reyloCHParam("statuses", q.Statuses, reyloCHList(reyloCHLabel[UserOrdersStatus]("paid", "refunded, once"))))
 	if err != nil {
 		return nil, err
 	}
@@ -72,7 +83,7 @@ func (q UserOrdersQuery) Run(ctx context.Context, db DBTX) ([]UserOrdersRow, err
 
 // All runs the statement and yields its rows as they arrive.
 func (q UserOrdersQuery) All(ctx context.Context, db DBTX) iter.Seq2[UserOrdersRow, error] {
-	return reyloEach(ctx, db, "user_orders.sql", userOrdersSQL, map[int]string{4: "Array(Tuple(\"sku\" String, \"quantity\" UInt32, \"note\" Nullable(String)))", 5: "Array(String)", 6: "Array(Decimal)"}, []reyloCHText{reyloCHParam("user_id", q.UserID, reyloCHInt[uint64]), reyloCHParam("since", q.Since, reyloCHTime(6, "1900-01-01T00:00:00Z", "2299-12-31T23:59:59.999999Z", true)), reyloCHParam("statuses", q.Statuses, reyloCHList(reyloCHLabel[UserOrdersStatus]("paid", "refunded, once")))}, scanUserOrdersRow)
+	return reyloEach(ctx, db, "user_orders.sql", userOrdersSQL, userOrdersColumns, []reyloCHText{reyloCHParam("user_id", q.UserID, reyloCHInt[uint64]), reyloCHParam("since", q.Since, reyloCHTime(6, "1900-01-01T00:00:00Z", "2299-12-31T23:59:59.999999Z", true)), reyloCHParam("statuses", q.Statuses, reyloCHList(reyloCHLabel[UserOrdersStatus]("paid", "refunded, once")))}, scanUserOrdersRow)
 }
 
 func scanUserOrdersRow(rows driver.Rows) (r UserOrdersRow, err error) {

@@ -36,8 +36,8 @@ func reyloWith(ctx context.Context, file string, params []reyloCHText) (context.
 	return clickhouse.Context(ctx, clickhouse.WithParameters(texts)), nil
 }
 
-// reyloQuery runs a statement that returns rows, whose columns at some places have shapes.
-func reyloQuery(ctx context.Context, db DBTX, file, query string, shapes map[int]string, params ...reyloCHText) (driver.Rows, error) {
+// reyloQuery runs a statement that returns rows of columns.
+func reyloQuery(ctx context.Context, db DBTX, file, query string, columns []reyloCHColumn, params ...reyloCHText) (driver.Rows, error) {
 	ctx, err := reyloWith(ctx, file, params)
 	if err != nil {
 		return nil, err
@@ -46,11 +46,12 @@ func reyloQuery(ctx context.Context, db DBTX, file, query string, shapes map[int
 	if err != nil {
 		return nil, err
 	}
-	if err := reyloCHShapes(rows, shapes); err != nil {
+	read, err := reyloCHColumns(rows, columns)
+	if err != nil {
 		rows.Close()
 		return nil, fmt.Errorf("%s: %w", file, err)
 	}
-	return rows, nil
+	return read, nil
 }
 
 // reyloExec runs a statement that returns none.
@@ -120,10 +121,10 @@ func reyloCloseRows(rows driver.Rows, err *error) {
 }
 
 // reyloEach runs a statement and yields its rows as they arrive, then its error, if any.
-func reyloEach[T any](ctx context.Context, db DBTX, file, query string, shapes map[int]string, params []reyloCHText, scan func(driver.Rows) (T, error)) iter.Seq2[T, error] {
+func reyloEach[T any](ctx context.Context, db DBTX, file, query string, columns []reyloCHColumn, params []reyloCHText, scan func(driver.Rows) (T, error)) iter.Seq2[T, error] {
 	return func(yield func(T, error) bool) {
 		var zero T
-		rows, err := reyloQuery(ctx, db, file, query, shapes, params...)
+		rows, err := reyloQuery(ctx, db, file, query, columns, params...)
 		if err != nil {
 			yield(zero, err)
 			return
@@ -409,8 +410,19 @@ func clickhouseBody(m *mapper, q query, card, sqlConst string, args []string, co
 		list = ", " + strings.Join(args, ", ")
 	}
 	var b strings.Builder
+	columns := strings.TrimSuffix(sqlConst, "SQL") + "Columns"
+	if card != "none" {
+		if err := m.pkg.declare(columns, m.file.source); err != nil {
+			return "", err
+		}
+		fmt.Fprintf(&b, "// %s are the columns this code reads, by name, and their types.\nvar %[1]s = []reyloCHColumn{\n", columns)
+		for _, c := range cols {
+			fmt.Fprintf(&b, "\t{%q, %q},\n", c.slot.Name, clickhouseShape(c.slot))
+		}
+		b.WriteString("}\n\n")
+	}
 	run := func(doc, result, failed, collect string) {
-		fmt.Fprintf(&b, "// Run runs the statement and returns %s.\nfunc (q %s) Run(ctx context.Context, db DBTX) (%s, error) {\n\trows, err := reyloQuery(ctx, db, %q, %s, %s%s)\n\tif err != nil {\n\t\treturn %s, err\n\t}\n\treturn %s(rows, %s)\n}\n\n", doc, queryName, result, q.source, sqlConst, m.clickhouseShapes(cols), list, failed, collect, scan)
+		fmt.Fprintf(&b, "// Run runs the statement and returns %s.\nfunc (q %s) Run(ctx context.Context, db DBTX) (%s, error) {\n\trows, err := reyloQuery(ctx, db, %q, %s, %s%s)\n\tif err != nil {\n\t\treturn %s, err\n\t}\n\treturn %s(rows, %s)\n}\n\n", doc, queryName, result, q.source, sqlConst, columns, list, failed, collect, scan)
 	}
 	switch card {
 	case "none":
@@ -424,25 +436,11 @@ func clickhouseBody(m *mapper, q query, card, sqlConst string, args []string, co
 	case "many":
 		m.file.imports["iter"] = true
 		run("every row", "[]"+rowName, "nil", "reyloCollect")
-		fmt.Fprintf(&b, "// All runs the statement and yields its rows as they arrive.\nfunc (q %s) All(ctx context.Context, db DBTX) iter.Seq2[%s, error] {\n\treturn reyloEach(ctx, db, %q, %s, %s, []reyloCHText{%s}, %s)\n}\n\n", queryName, rowName, q.source, sqlConst, m.clickhouseShapes(cols), strings.Join(args, ", "), scan)
+		fmt.Fprintf(&b, "// All runs the statement and yields its rows as they arrive.\nfunc (q %s) All(ctx context.Context, db DBTX) iter.Seq2[%s, error] {\n\treturn reyloEach(ctx, db, %q, %s, %s, []reyloCHText{%s}, %s)\n}\n\n", queryName, rowName, q.source, sqlConst, columns, strings.Join(args, ", "), scan)
 	default:
 		return "", fmt.Errorf("the statement's cardinality %q is new to this generator", card)
 	}
 	return b.String() + m.clickhouseScan(q, cols), nil
-}
-
-// clickhouseShapes is the shape of each column whose value holds others, by its place, as the Go of a map.
-func (m *mapper) clickhouseShapes(cols []column) string {
-	var shapes []string
-	for i, c := range cols {
-		if !clickhouseScalar(c.slot.Type) {
-			shapes = append(shapes, fmt.Sprintf("%d: %q", i, clickhouseShape(c.slot)))
-		}
-	}
-	if len(shapes) == 0 {
-		return "nil"
-	}
-	return "map[int]string{" + strings.Join(shapes, ", ") + "}"
 }
 
 // clickhouseShape is a column's type as far as its Go type follows it: reyloCHShape's of the type's own text.
@@ -452,6 +450,9 @@ func clickhouseShape(s Slot) string {
 		return t.Label
 	}
 	switch {
+	case t.Kind == "instant" && t.Label == "DateTime64":
+		// How its count is read turns on its digits.
+		shape = fmt.Sprintf("DateTime64(%d)", t.seconds())
 	case t.Kind == "tuple" || t.Kind == "union":
 		var parts []string
 		for _, f := range clickhouseFields(t) {

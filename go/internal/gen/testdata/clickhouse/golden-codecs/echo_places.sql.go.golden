@@ -132,9 +132,21 @@ func readEchoPlacesNamed2(raw echoPlacesNamed2Raw) (v EchoPlacesNamed2, err erro
 	return v, nil
 }
 
+// echoPlacesColumns are the columns this code reads, by name, and their types.
+var echoPlacesColumns = []reyloCHColumn{
+	{"area", "Polygon"},
+	{"areas", "MultiPolygon"},
+	{"edge", "Ring"},
+	{"pairs", "Array(Tuple(UInt8, Nullable(String)))"},
+	{"named", "Array(Array(Tuple(\"a\" UInt8, \"b c\" Tuple(\"d\" Date, \"e\" Array(Decimal)))))"},
+	{"days", "Array(Nullable(Date))"},
+	{"maps", "Map(UInt8, Array(Nullable(IPv4)))"},
+	{"wide", "Array(Int256)"},
+}
+
 // Run runs the statement and returns its one row.
 func (q EchoPlacesQuery) Run(ctx context.Context, db DBTX) (EchoPlacesRow, error) {
-	rows, err := reyloQuery(ctx, db, "echo_places.sql", echoPlacesSQL, map[int]string{0: "Polygon", 1: "MultiPolygon", 2: "Ring", 3: "Array(Tuple(UInt8, Nullable(String)))", 4: "Array(Array(Tuple(\"a\" UInt8, \"b c\" Tuple(\"d\" Date, \"e\" Array(Decimal)))))", 5: "Array(Nullable(Date))", 6: "Map(UInt8, Array(Nullable(IPv4)))", 7: "Array(Int256)"}, reyloCHParam("area", q.Area, reyloCHSpan[orb.Polygon](reyloCHSpan[orb.Ring](reyloCHPoint))), reyloCHParam("areas", q.Areas, reyloCHSpan[orb.MultiPolygon](reyloCHSpan[orb.Polygon](reyloCHSpan[orb.Ring](reyloCHPoint)))), reyloCHParam("edge", q.Edge, reyloCHSpan[orb.Ring](reyloCHPoint)), reyloCHParam("pairs", q.Pairs, reyloCHList(writeEchoPlacesPair)), reyloCHParam("named", q.Named, reyloCHList(reyloCHList(writeEchoPlacesNamed))), reyloCHParam("days", q.Days, reyloCHList(reyloCHOrNull(reyloCHCivilDate("1970-01-01", "2149-06-06")))), reyloCHParam("maps", q.Maps, reyloCHMap(reyloCHInt[uint8], reyloCHList(reyloCHOrNull(reyloCHIP(true))))), reyloCHParam("wide", q.Wide, reyloCHList(reyloCHBig(256, false, false))))
+	rows, err := reyloQuery(ctx, db, "echo_places.sql", echoPlacesSQL, echoPlacesColumns, reyloCHParam("area", q.Area, reyloCHSpan[orb.Polygon](reyloCHSpan[orb.Ring](reyloCHPoint))), reyloCHParam("areas", q.Areas, reyloCHSpan[orb.MultiPolygon](reyloCHSpan[orb.Polygon](reyloCHSpan[orb.Ring](reyloCHPoint)))), reyloCHParam("edge", q.Edge, reyloCHSpan[orb.Ring](reyloCHPoint)), reyloCHParam("pairs", q.Pairs, reyloCHList(writeEchoPlacesPair)), reyloCHParam("named", q.Named, reyloCHList(reyloCHList(writeEchoPlacesNamed))), reyloCHParam("days", q.Days, reyloCHList(reyloCHOrNull(reyloCHCivilDate("1970-01-01", "2149-06-06")))), reyloCHParam("maps", q.Maps, reyloCHMap(reyloCHInt[uint8], reyloCHList(reyloCHOrNull(reyloCHIP(true))))), reyloCHParam("wide", q.Wide, reyloCHList(reyloCHBig(256, false, false))))
 	if err != nil {
 		return EchoPlacesRow{}, err
 	}
