@@ -36,7 +36,7 @@ func (m *mapper) wired(t *Type) bool {
 	// pgx leaves out, or of JSON. And one that pgx can't write where it asks the server for no types, as a
 	// connection through PgBouncer has it do: of a Go type it doesn't know, or of time.Time for a date or a time
 	// with no zone, which it takes for an instant there and moves to UTC.
-	return strings.Contains(e.Label, ".") || e.Label == "timetz" || e.Kind == "json" || e.Kind == "uuid" || m.pkg.codec(e) == shopspring || (e.Kind == "date" || e.Kind == "datetime") && m.pkg.codec(e) == "time.Time" || m.wired(e)
+	return strings.Contains(e.Label, ".") || e.Label == "timetz" || e.Kind == "json" || e.Kind == "json_encoded" || e.Kind == "uuid" || m.pkg.codec(e) == shopspring || (e.Kind == "date" || e.Kind == "datetime") && m.pkg.codec(e) == "time.Time" || m.wired(e)
 }
 
 // civil says whether t is a date or a time read as one of package civil's: a time finer than the database's,
@@ -304,6 +304,11 @@ func (m *mapper) unlimited(t *Type, typ, at, known string, kinds map[string]stri
 		return kinds[kind]
 	}
 	t = valueKind(t)
+	if t.Kind == "json_encoded" {
+		// One in an array, or a composite's.
+		m.pkg.uses["reyloReadDocument"] = true
+		return "reyloReadDocument(" + m.fromJSON(Slot{Type: t.Value.Type, Nullable: true}, typ) + ")"
+	}
 	kind, base := "", strings.TrimPrefix(typ, "*")
 	switch {
 	case t.Kind == "geometry":

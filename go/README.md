@@ -99,7 +99,8 @@ A value that may be null is a pointer; a slice or raw JSON is nil for null, and 
 | `hstore` (Postgres) | `pgtype.Hstore`, a `map[string]*string` |
 | any other Postgres type, such as `tsvector`, `xml`, `ltree` or `pg_lsn` | its text as a `string` |
 | `geometry`, `geography` (PostGIS), `geometry` (MySQL) | `[]byte`, as the database holds it: PostGIS's EWKB, or MySQL's SRID and WKB. SQL Server's is an error that asks for `shape.STAsBinary()` |
-| JSON the statement builds, a JSON column with a JSON Schema `CHECK`, or a parameter for one | the Go type of its schema, read with `encoding/json`: a struct per object, with any keys its schema allows but doesn't name in an `AdditionalProperties` map |
+| JSON the statement builds | a struct per object, whose fields have the types their columns have |
+| a JSON column with a JSON Schema `CHECK`, or a parameter for one | the Go type of its schema, read with `encoding/json`: a struct per object, with any keys its schema allows but doesn't name in an `AdditionalProperties` map |
 | JSON with no schema | `json.RawMessage` |
 
 An array of an enum type, a composite type and a vector need no `LoadTypes` or `RegisterType` from the program, and read the same where it does register them, pgvector-go's types included.
@@ -193,25 +194,29 @@ go:
 | `duration` | `pgtype.Interval` | `time.Duration` |
 | `inet` | `net/netip.Prefix` | `net/netip.Addr` |
 
-A value the type can't hold is an error that names its column: a `NaN` in a `decimal.Decimal`, an interval of a month or a day in a `time.Duration`, an address with a network's prefix length in a `netip.Addr`, a SQLite time at an offset in a `civil.DateTime`. A `cidr` is a `netip.Prefix` whatever `inet` is, since an address alone can't say a network. The `pgtype` types hold `infinity`, and only `go-pgx` takes them. An array's elements, a composite's fields, a range's bounds and a row parameter's members take the type too, and Postgres's `money` takes `decimal`'s. Inside JSON, only decimals and UUIDs do, where a `string` decimal is a `JSONDecimal`, a string type that reads Postgres's `"NaN"` as well as a number. On SQLite, a date column that isn't in a `STRICT` table and a `UUID` one take theirs.
+A value the type can't hold is an error that names its column: a `NaN` in a `decimal.Decimal`, an interval of a month or a day in a `time.Duration`, an address with a network's prefix length in a `netip.Addr`, a SQLite time at an offset in a `civil.DateTime`. A `cidr` is a `netip.Prefix` whatever `inet` is, since an address alone can't say a network. The `pgtype` types hold `infinity`, and only `go-pgx` takes them. An array's elements, a composite's fields, a range's bounds and a row parameter's members take the type too, and Postgres's `money` takes `decimal`'s. So does a value in JSON the statement builds. On SQLite, a date column that isn't in a `STRICT` table and a `UUID` one take theirs.
 
 ### Inside JSON
 
-Inside a JSON document, a value uses the JSON representation its database writes:
+A value in JSON the statement builds has the type it has as a column. So a `timestamptz` is a `time.Time` there too, a `bytea` a `[]byte`, and an enum the enum's own type. A value the type can't hold is an error, as it is in a column. These differ:
 
-- **Postgres `timestamptz`** uses `JSONTime`, which embeds `time.Time` and writes the instant back in UTC. It reads every instant Postgres writes, including offsets with seconds. BC dates and years past 9999 decode too; `infinity` and `-infinity` fail as in a column.
-- **SQL Server `datetimeoffset`** uses `time.Time`, decoded from RFC 3339 text.
-- **Dates, times and timestamps without a zone** stay `string` because their text has no offset. Postgres `timestamp`, SQL Server `datetime2` and MySQL `DATETIME` or `TIMESTAMP` all fall here.
-- **Intervals, network addresses, ranges and `money`** stay `string`.
-- **Decimals on `database/sql`** and numbers that may be an integer or a float use `json.Number`. For example, a SQLite `BIGINT` column may hold a `REAL`.
-- **SQLite's `DATE`, `DATETIME`, `TIMESTAMP`, `BOOLEAN`, `UUID`, and `NUMERIC` columns** use `json.RawMessage`, since each may hold a number or text. Cast one in the statement to give it a type, as `cast(placed_on as text)` for a `string`.
-- **A JSON Schema's `integer`** uses `JSONInt`, an `int64` that also reads `1.0`, and its `number` a `float64`, which rounds one of more than about 16 digits. On SQLite, whose JSON can hold an infinity, that's `JSONFloat`.
-- **A cast's schema** in `:p::jsonb('{…}')` is checked before the statement runs, `minimum`, `pattern` and `format` included. A `default` fills a key that's left out, or the whole parameter where that's nil and doesn't mean `NULL`. The database checks a column's own `CHECK`. A nil slice or map is an empty one where the schema takes no null. Go's `regexp` has no lookahead, lookbehind or backreference, so a `pattern` with one stops the generator, as `"format": "regex"` and a schema that isn't one do.
-- **Floats that may be NaN or infinite** use `JSONFloat`, which reads and writes Postgres's `"NaN"` and `"Infinity"`.
-- **Postgres `bytea`** uses `JSONBytes`, which reads and writes its `\x` hex.
+- **A geometry** is `json.RawMessage`, since PostGIS and MySQL write it as GeoJSON. So is a PostGIS `geography`, which is written as a string of hex EWKB.
+- **A value of several types**, as `coalesce(a, b)` can be, is what holds them all: a `string` for text of any kind, the narrowest integer that holds them all, the decimal's type for integers and decimals, or `json.Number` for a float beside any other number. Anything else is `json.RawMessage`, and so is a list whose positions each have a type of their own.
+- **A MySQL `DATETIME` or `TIMESTAMP`** is read in UTC, since its text names no zone, where a column's is in the DSN's `loc`. The two are the same instant with `loc` at UTC, the default.
+- **A Postgres `interval`** needs the session's `intervalstyle` to be `postgres`, the default. In another style it's an error that says so.
+- **MySQL before 9.5 writes the hours of a `TIME` modulo 32**, so `-838:59:59` is `-06:59:59` there.
+- **A timestamp past the year 9999** needs pgx v5.11 there. Before it, one is an error that names its key.
+
+`encoding/json` writes such a struct as it does any other: a `[]byte` in base64 and a `time.Time` in RFC 3339, whatever the database wrote.
+
+A column's `CHECK` and a cast, `:p::jsonb('{…}')`, type JSON by a JSON Schema:
+
+- **An `integer`** is a `JSONInt`, an `int64` that also reads `1.0`.
+- **A `number`** is a `float64`, which rounds one of more than about 16 digits. On SQLite, whose JSON can hold an infinity, that's `JSONFloat`.
+- **Text** is a `string`, or a UUID with `"format": "uuid"`. An `enum` of text is a `string` type declared beside the statement, named after its key.
 - **A key that may be absent** is nil, and is left out again when it's written back.
 - **A key that may be absent or null** uses `JSONOptional`. Its zero value leaves the key out, `Null: true` writes a null, and `Value` points to anything else, so a partial update can keep a column or clear it.
-- **Enums**, including Postgres enum columns, use a `string` type declared beside the statement. Each type is named after its key, such as `UserWithPostsRole`.
+- **A cast's schema** in `:p::jsonb('{…}')` is checked before the statement runs, `minimum`, `pattern` and `format` included. A `default` fills a key that's left out, or the whole parameter where that's nil and doesn't mean `NULL`. The database checks a column's own `CHECK`. A nil slice or map is an empty one where the schema takes no null. Go's `regexp` has no lookahead, lookbehind or backreference, so a `pattern` with one stops the generator, as `"format": "regex"` and a schema that isn't one do.
 
 ### Row parameters
 

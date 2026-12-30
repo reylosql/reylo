@@ -25,7 +25,7 @@
 //! type each value comes back as, which is what a driver decodes by: a column the engine types
 //! `int` that comes back as a `bigint` contradicts it.
 
-use crate::seed::{assignments, contradiction_written, key_repeats, length_contradiction, not_read_only, out_of_order, read_only, report, tick_digits, Report, Scenario, Tally, EMPTY, SCENARIOS};
+use crate::seed::{assignments, contradiction_written, key_repeats, length_contradiction, not_read_only, out_of_order, read_only, report, tick_digits, Report, Scenario, Tally, Writer, EMPTY, SCENARIOS};
 use reylo_engine::AnswerCache;
 use reylo_engine_core::types::{Kind, SizeUnit, Type};
 use reylo_engine_core::url::sqlserver::{with_database, Connection};
@@ -313,7 +313,7 @@ fn variant_contradiction(ty: &Type, value: &ColumnData<'_>, sent: Option<ColumnT
         (Kind::DateTime(_), SmallDateTime(_)) => label == "smalldatetime",
         (Kind::ZonedDateTime(_), DateTimeOffset(_)) => true,
         (Kind::Xml(_), Xml(_)) => true,
-        (Kind::Json(_), String(_)) => true,
+        (Kind::Json(_) | Kind::JsonEncoded(_), String(_)) => true,
         (Kind::Opaque, _) | (Kind::Unknown, _) | (Kind::Enum(_) | Kind::Literal(_), _) => true,
         _ => false,
     };
@@ -898,7 +898,7 @@ pub async fn check(url: &str, statements: &[(String, String, Value)], timeout_ms
                                 let Some(ty) = &types[i] else { continue };
                                 let why = variant_contradiction(ty, value, sent.get(i).copied())
                                     .or_else(|| sized_contradiction(ty, value, text))
-                                    .or_else(|| if matches!(value, ColumnData::F32(_) | ColumnData::F64(_)) { None } else { contradiction_written(&columns[i]["type"], text, nullable, ',', false) });
+                                    .or_else(|| if matches!(value, ColumnData::F32(_) | ColumnData::F64(_)) { None } else { contradiction_written(&columns[i]["type"], text, nullable, ',', Writer::of(reylo_engine_core::dialect::Dialect::Sqlserver)) });
                                 if let Some(why) = why {
                                     problems.push(format!("{file}: column {name} {why} with ({shown})"));
                                 }

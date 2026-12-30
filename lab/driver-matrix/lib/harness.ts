@@ -13,6 +13,7 @@ import { createRequire } from "node:module";
 import { fileURLToPath } from "node:url";
 import type { EngineType } from "../../../src/engine-type.ts";
 import { defineQuery, TransactionError } from "../../../src/index.ts";
+import { jsonNumbers } from "../../../src/render.ts";
 import { columnKind } from "../../../src/values.ts";
 import { handWritten } from "./hand-written.ts";
 
@@ -493,18 +494,20 @@ export function queries(d: Dialect, typed = true) {
       "one",
       { columns: [["profile", "json"], ["pair", "json"], ["glued", "text"], ["doc", "text"]] },
     ),
-    // Postgres: JSON a statement builds holding floats and decimals that are not finite, which
-    // Postgres writes there as text and the type names as that text, with the `nonFinite` the
-    // loader writes for it (src/render.ts, `jsonNumbers`: the float8[]'s items flat), beside JSON
-    // whose text is only text.
+    // The `typed` row inside JSON the statement builds, read with the plan the loader writes for it
+    // (src/render.ts, `jsonNumbers`). `exact` leaves out the numbers only the JSON's own text holds exactly.
+    insideJson: q(`select ${object(d, INSIDE[d])} as doc from ${t("typed")} where id = 1`, [], "one", { columns: [["doc", "json"]], nonFinite: [planOf(d, INSIDE[d])] }),
+    insideParsed: q(`select ${object(d, INSIDE[d], EXACT)} as doc from ${t("typed")} where id = 1`, [], "one", { columns: [["doc", "json"]], nonFinite: [planOf(d, INSIDE[d], EXACT)] }),
+    // Postgres: JSON a statement builds holding floats and a decimal that are not finite, which
+    // Postgres writes there as text, beside JSON whose text is only text.
     nonFiniteJson: q(
-      `select json_build_object('nan', 'NaN'::float8, 'inf', 'Infinity'::numeric, 'neg', '-Infinity'::float4, 'n', 1.5::numeric, 'xs', array['NaN'::float8, 2]) as doc, jsonb_build_object('s', 'NaN') as raw`,
+      `select json_build_object('nan', 'NaN'::float8, 'inf', 'Infinity'::numeric, 'neg', '-Infinity'::float4, 'xs', array['NaN'::float8, 2]) as doc, jsonb_build_object('s', 'NaN') as raw`,
       [],
       "one",
-      { columns: [["doc", "json"], ["raw", "json"]], nonFinite: [{ keys: [["xs", { items: false, flat: true }]] }, null] },
+      { columns: [["doc", "json"], ["raw", "json"]], nonFinite: [planOf(d, { nan: T.float8, inf: { kind: "decimal", infinity: true, nan: true, label: "numeric" }, neg: T.float8, xs: array(T.float8, "_float8") }), planOf(d, { s: T.text }) ?? null] },
     ),
-    // -0 in a JSON parameter, which a `json` value keeps as written and `jsonb` makes 0; the JSON
-    // S10k reads goes back in, and a NaN, which Postgres's JSON holds no number for, is refused.
+    // -0 in a JSON parameter, which a `json` value keeps as written and `jsonb` makes 0; JSON of text
+    // goes back in, and a NaN, which Postgres's JSON holds no number for, is refused.
     nonFiniteBack: q(`select (:z::json) ->> 'z' = '-0' as zero, :doc::jsonb is not null as doc`, ["z", "doc"], "one", { inputs: { z: { type: T.json }, doc: { type: T.json } }, columns: [["zero", "bool"], ["doc", "bool"]] }),
     // SQLite: JSON a statement builds holding infinities, which SQLite writes as a number past a double's range.
     infiniteJson: q(`select json_object('r', 1e999, 'n', -1e999) as doc`, [], "one", { columns: [["doc", "json"]] }),
@@ -564,7 +567,6 @@ const ROUND_TRIP: Record<Dialect, Record<string, unknown>> = {
   postgres: {
     big: T.int8, amount: { kind: "decimal", label: "numeric" }, day: T.date, at: T.timestamp, stamp: T.timestamptz, doc: { ...T.json, label: "json" }, docb: { ...T.json, label: "jsonb" }, raw: T.bytea, flag: T.bool, f8: T.float8,
     tags: array(T.text, "_text"), ints: array(T.int4, "_int4"), moods: array(mood, "driver_matrix._mood"), span: { kind: "duration", label: "interval" }, uid: { kind: "uuid", label: "uuid" },
-    pr: { kind: "struct", label: "driver_matrix.pair", fields: [{ name: "a", type: T.int4, nullable: true }, { name: "b", type: T.text, nullable: true }] },
     pt: { kind: "struct", label: "point", fields: [{ name: "x", type: { kind: "float", exponent_bits: 11, mantissa_bits: 52, label: "float8" } }, { name: "y", type: { kind: "float", exponent_bits: 11, mantissa_bits: 52, label: "float8" } }] },
     seats: { kind: "range", subtype: T.int4, label: "int4range" },
     many: { kind: "multirange", subtype: T.int8, label: "int8multirange" },
@@ -584,6 +586,23 @@ const ROUND_TRIP: Record<Dialect, Record<string, unknown>> = {
     inf: { kind: "float", exponent_bits: 11, mantissa_bits: 52, infinity: true },
   },
 };
+/** The type of each `typed` column a document can hold, as the engine gives it: a parameter's but where the column's says more. SQLite refuses a BLOB there. */
+const INSIDE: Record<Dialect, Record<string, unknown>> = {
+  postgres: {
+    ...ROUND_TRIP.postgres, amount: { kind: "decimal", infinity: true, nan: true, label: "numeric" },
+    pr: { kind: "struct", label: "driver_matrix.pair", fields: [{ name: "a", type: T.int4, nullable: true }, { name: "b", type: T.text, nullable: true }] },
+  },
+  mysql: { ...ROUND_TRIP.mysql, at: my("datetime", "datetime", { tick: "1/1000" }), bit1: MY_BIT(1), tm: my("duration", "time", { max: "PT838H59M59S", tick: "1" }) },
+  sqlite: { n: ROUND_TRIP.sqlite.n, r: ROUND_TRIP.sqlite.r, s: ROUND_TRIP.sqlite.s, flag: ROUND_TRIP.sqlite.flag, x: T.json, inf: ROUND_TRIP.sqlite.inf, wide: { kind: "union", label: "BIGINT", members: [{ kind: "integer", bits: 64 }, { kind: "float", exponent_bits: 11, mantissa_bits: 52, infinity: true }] } },
+};
+/** The columns whose digits past a double's only the JSON's own text holds. */
+const EXACT = ["big", "ubig", "amount"];
+const without = (types: Record<string, unknown>, left: readonly string[]) => Object.entries(types).filter(([c]) => !left.includes(c));
+/** The statement's object of the columns. */
+const object = (d: Dialect, types: Record<string, unknown>, left: readonly string[] = []) => `${d === "postgres" ? "json_build_object" : "json_object"}(${without(types, left).map(([c]) => `'${c}', ${c}`).join(", ")})`;
+/** How a document of the columns is read. */
+const planOf = (d: Dialect, types: Record<string, unknown>, left: readonly string[] = []) =>
+  jsonNumbers({ kind: "json_encoded", value: { type: { kind: "struct", fields: without(types, left).map(([name, type]) => ({ name, type: type as EngineType, nullable: true })) } } }, d);
 /** D1's jobs, which get each row as JSON from the binding, so a REAL's infinity as null and -0 as 0. */
 const d1Json = (ctx: Ctx) => /^miniflare D1\b|^drizzle-orm \(d1\)/.test(ctx.job.pkg);
 const D1_JSON: Record<string, unknown> = { inf: null, zx: 0 };
@@ -591,9 +610,9 @@ const D1_JSON: Record<string, unknown> = { inf: null, zx: 0 };
 const ROUND_TRIP_ARRAYS = new Set(["tags", "ints", "moods"]);
 /** The comparison for each column: Postgres's json has no `=`, and MySQL's JSON column is compared with json_extract of the JSON parameter. */
 const ROUND_TRIP_SQL: Record<Dialect, (c: string) => string> = {
-  // A point has no `=`: `~=` is its "same as". A row value's `=` reads an uncast parameter as an anonymous record, which Postgres takes no input of.
+  // A point has no `=`: `~=` is its "same as". A row value goes in as a member of a `::row` alone, so none is here.
   // -0 equals 0, so its sign is compared as its text.
-  postgres: (c) => (c === "doc" ? `doc::jsonb = :doc::jsonb` : c === "pt" ? `pt ~= :pt` : c === "pr" ? `pr = :pr::driver_matrix.pair` : c === "zero" ? `zero::text = (:zero::float8)::text` : ROUND_TRIP_ARRAYS.has(c) ? `array_remove(${c}, null) = :${c}` : `${c} = :${c}`),
+  postgres: (c) => (c === "doc" ? `doc::jsonb = :doc::jsonb` : c === "pt" ? `pt ~= :pt` : c === "zero" ? `zero::text = (:zero::float8)::text` : ROUND_TRIP_ARRAYS.has(c) ? `array_remove(${c}, null) = :${c}` : `${c} = :${c}`),
   mysql: (c) => (c === "doc" ? `doc = json_extract(:doc, '$')` : c === "zero" ? `cast(zero as char) = cast(:zero as char)` : `${c} = :${c}`),
   sqlite: (c) => `${c} = :${c}`,
 };
@@ -1794,11 +1813,27 @@ export const SCENARIOS: Scenario[] = [
     },
   },
   {
-    id: "S10k non-finite JSON: Postgres's text for a float or a numeric that is not finite, inside JSON a statement builds, stays that text, as its type names it",
+    id: "S10o inside JSON: each value of the row S10 reads is the same value inside JSON the statement builds",
+    on: "client",
+    async run(ctx, client, q) {
+      const d = ctx.job.dialect;
+      const row = (left: readonly string[] = []) => ({ doc: Object.fromEntries(without(INSIDE[d], left).map(([c]) => [c, c === "wide" ? 9007199254740993n : TYPED[d][c]])) });
+      // Bun.sql and mysql2 2 parse MySQL's JSON themselves, which rounds the numbers whose digits only the text held: those are refused.
+      if (d === "mysql" && (/^Bun\.sql\b/.test(ctx.job.pkg) || (ctx.job.pkg === "mysql2" && ctx.job.version.startsWith("2.")))) {
+        const e = await thrownBy(() => call(ctx, q.insideJson, client), "numbers the driver rounded");
+        if (!(e instanceof TypeError && /^Column "doc" holds, inside its JSON at \/(big|ubig|amount), .* whose digits were read as a JavaScript number before Reylo could read their text/.test(e.message))) throw new Mismatch(`not the refusal of a rounded number: ${describe(e)}`);
+        typedEq(await call(ctx, q.insideParsed, client), row(EXACT), "the row inside JSON");
+        return;
+      }
+      typedEq(await call(ctx, q.insideJson, client), row(), "the row inside JSON");
+    },
+  },
+  {
+    id: "S10k non-finite JSON: a float or a numeric that is not finite, which Postgres writes as text inside JSON a statement builds, is the value its column is",
     on: "client",
     dialects: ["postgres"],
     async run(ctx, client, q) {
-      typedEq(await call(ctx, q.nonFiniteJson, client), { doc: { nan: "NaN", inf: "Infinity", neg: "-Infinity", n: 1.5, xs: ["NaN", 2] }, raw: { s: "NaN" } }, "row");
+      typedEq(await call(ctx, q.nonFiniteJson, client), { doc: { nan: NaN, inf: "Infinity", neg: -Infinity, xs: [NaN, 2] }, raw: { s: "NaN" } }, "row");
     },
   },
   {
@@ -1860,10 +1895,10 @@ export const SCENARIOS: Scenario[] = [
     async run(ctx, client, q) {
       const d = ctx.job.dialect;
       if (d === "postgres") {
-        const { doc } = (await call(ctx, q.nonFiniteJson, client)) as { doc: unknown };
-        typedEq(await call(ctx, q.nonFiniteBack, client, { z: { z: -0 }, doc }), { zero: true, doc: true }, "-0 in a json value, and the document S10k reads");
+        const { doc, raw } = (await call(ctx, q.nonFiniteJson, client)) as { doc: unknown; raw: unknown };
+        typedEq(await call(ctx, q.nonFiniteBack, client, { z: { z: -0 }, doc: raw }), { zero: true, doc: true }, "-0 in a json value, and the text S10k reads");
         try {
-          await call(ctx, q.nonFiniteBack, client, { z: { z: 0 }, doc: { n: NaN } });
+          await call(ctx, q.nonFiniteBack, client, { z: { z: 0 }, doc });
         } catch (e) {
           if (e instanceof TypeError && /is NaN, which JSON holds no number for/.test(e.message)) return;
           throw new Mismatch(`not the refusal of the NaN: ${describe(e)}`);

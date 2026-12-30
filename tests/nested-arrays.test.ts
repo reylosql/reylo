@@ -36,6 +36,13 @@ test("a Postgres array column is typed with one dimension by default, and at any
   assert.equal(reyloImport(nested.row), `import type { NestedArray, Query, QueryColumns } from "reylo";`);
 });
 
+test("an array of documents a statement builds keeps one dimension under allow_nested_arrays, and an array inside one nests", () => {
+  const tags = { kind: "array", label: "_text", element: { nullable: true, type: { kind: "string", label: "text" } } };
+  const doc = { kind: "json_encoded", label: "jsonb", value: { type: { kind: "struct", fields: [{ name: "tags", type: tags }] } } };
+  const columns = [{ name: "docs", nullable: false, type: { kind: "array", label: "_jsonb", element: { type: doc } } }] as unknown as Analysis["columns"];
+  assert.match(moduleTypes("", { ...analysis, columns }, "postgres", undefined, { allowNestedArrays: true }).row, /docs: \(\{ tags: NestedArray<string \| null> \}\)\[\] /);
+});
+
 test("an array of a type the format structures as an array, such as bit or lseg, is typed at any depth under allow_nested_arrays", () => {
   const float8 = { kind: "float", exponent_bits: 11, mantissa_bits: 52, label: "float8" };
   const bit = { kind: "array", size: { exact: 3 }, element: { type: { kind: "boolean" } }, label: "bit" };
@@ -47,7 +54,7 @@ test("an array of a type the format structures as an array, such as bit or lseg,
     { name: "segments", nullable: false, type: arrayOf("_lseg", lseg) },
     { name: "embeddings", nullable: false, type: arrayOf("public._vector", vector) },
     // A document holding a bit array, as Postgres writes it there: an array of each bit string's text.
-    { name: "doc", nullable: false, type: { kind: "json", label: "jsonb", schema: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "object", properties: { flags: { type: "array", items: { type: ["string", "null"] } } }, required: ["flags"], additionalProperties: false } } },
+    { name: "doc", nullable: false, type: { kind: "json_encoded", label: "jsonb", value: { type: { kind: "struct", fields: [{ name: "flags", type: arrayOf("_bit", bit) }] } } } },
     // `array[flags, flags]`: a level the statement builds over the column's array.
     { name: "stacked", nullable: false, type: { kind: "array", label: "_bit", element: { type: arrayOf("_bit", bit) } } },
   ];
@@ -67,8 +74,8 @@ test("reylo play types an array column as the type check does under allow_nested
 
 test("an array column inside JSON a statement builds is typed at any depth under allow_nested_arrays", () => {
   // A document holding an int4 array column, as Postgres writes it there.
-  const cells = { type: "array", items: { anyOf: [{ type: "integer", format: "int32", minimum: -2147483648, maximum: 2147483647 }, { type: "null" }] } };
-  const built = { ...analysis, columns: [{ name: "doc", nullable: false, type: { kind: "json", label: "jsonb", schema: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "object", properties: { cells }, required: ["cells"], additionalProperties: false } } }] } as unknown as Analysis;
+  const cells = { kind: "array", label: "_int4", element: { nullable: true, type: { kind: "integer", bits: 32, label: "int4" } } };
+  const built = { ...analysis, columns: [{ name: "doc", nullable: false, type: { kind: "json_encoded", label: "jsonb", value: { type: { kind: "struct", fields: [{ name: "cells", type: cells }] } } } }] } as unknown as Analysis;
   assert.match(moduleTypes("", built, "postgres", undefined).row, /cells: \(number \| null\)\[\]/);
   const nested = moduleTypes("", built, "postgres", undefined, { allowNestedArrays: true });
   assert.match(nested.row, /cells: NestedArray<number \| null>/);

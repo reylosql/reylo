@@ -1,28 +1,27 @@
-beside_any.sql: many () -> { doc: jsonb { note: string, n: int32 } }
-big_number.sql: one () -> { doc: jsonb { held: 9007199254740991, past: int64 } }
-casts.sql: one () -> { kept: jsonb { text: 'x', varchar: 'x', int8: 7, float8: 1.5, bool: true }, others: jsonb { char: string, name: string, bpchar: string, cut: string, real: number(float) | 'NaN' | 'Infinity' | '-Infinity', numeric: number(decimal) | 'NaN' | 'Infinity' | '-Infinity', slash: string, line: 'a
-b' } }
-discriminated.sql: many () -> { method: jsonb { kind: 'card', last4: string } | { kind: 'bank', iban: string } }
-edited.sql: many () -> { doc: jsonb { id: int32, kind: 'bank' }, less: jsonb { kind: 'card' | 'bank' } }
-fallback.sql: many () -> { next: jsonb { n: int32 } }
-five_kinds.sql: many () -> { event: jsonb { type: 'created', by: string } | { type: 'paid', amount: int32, last4: string } | { type: 'refunded', amount: int32, reason: string? } | { type: 'shipped', tracking: string } | { type: 'closed' } }
-grouped.sql: many () -> { kind: text(¬NUL), doc: jsonb { kind: 'total', n: int64 } } key (kind)
-grouping_sets.sql: many () -> { doc: jsonb { row: 'total'?, n: int64? } | { row: 'kind'?, kind: string? }? }
-in_aggregate.sql: one () -> { methods: jsonb ({ kind: 'card', last4: string } | { kind: 'bank', iban: string })[]?, cards: jsonb ({ kind: 'card' })[]?, texts: jsonb 'x'[]? }
-json.sql: many () -> { doc: json { kind: 'card', at: ['b', 1] }, standard: json { k: 'v', n: 2 }, list: json ['a', int32] }
-keyed.sql: many () -> { doc: jsonb, held: jsonb { *: 'z' } }
-lateral.sql: many () -> { id: int4, doc: jsonb { kind: 'card' | 'bank' } } key (id)
-object.sql: many () -> { doc: jsonb { kind: 'card', n: 1, price: number(decimal) | 'NaN' | 'Infinity' | '-Infinity', ok: true, none: null, id: int32 } }
-of_union.sql: many () -> { doc: jsonb { kind: 'card' | 'bank' }, kind: text(¬NUL, 'card' | 'bank') }
-optional.sql: many () -> { doc: jsonb { kind: 'gift', note?: string } | { kind: 'plain', note: string }, stripped: jsonb { kind: 'card', n: 1, note?: string } }
-rows.sql: one () -> { docs: jsonb ({ id: int32, kind: 'card' | 'bank' })[]?, edited: jsonb ({ id: int32, kind: 'row' })[]? }
-same_keys.sql: many () -> { doc: jsonb { state: 'on' | 'off', id: int32 } }
-same_kind.sql: many () -> { method: jsonb { kind: 'card' | 'bank', id: int32 } | { kind: 'card', last4: string } | { kind: 'bank', iban: string } }
-scalar_case.sql: many () -> { doc: jsonb { size: ('small' | 'large')?, state: string? } }
+beside_any.sql: many () -> { doc: jsonb { note: text(¬NUL), n: int4 } }
+big_number.sql: one () -> { doc: jsonb { held: int8(9007199254740991), past: int8(9007199254740993) } }
+casts.sql: one () -> { kept: jsonb { text: text(¬NUL, 'x'), varchar: varchar(¬NUL, 'x'), int8: int8(7), float8: float8(1.5), bool: bool(true) }, others: jsonb { char: char(¬NUL), name: name(¬NUL), bpchar: bpchar(=3, ¬NUL), cut: varchar(≤2, ¬NUL), real: float4, numeric: numeric, slash: text(¬NUL), line: text(¬NUL, 'a\nb') } }
+discriminated.sql: many () -> { method: jsonb { kind: text(¬NUL, 'card'), last4: text(¬NUL) } | { kind: text(¬NUL, 'bank'), iban: text(¬NUL) } }
+edited.sql: many () -> { doc: jsonb { id: int4, kind: text(¬NUL, 'bank') }, less: jsonb { kind: text(¬NUL, 'card' | 'bank') } }
+fallback.sql: many () -> { next: jsonb { n: int4 } }
+five_kinds.sql: many () -> { event: jsonb { type: text(¬NUL, 'created'), by: text(¬NUL) } | { type: text(¬NUL, 'paid'), amount: int4, last4: text(¬NUL) } | { type: text(¬NUL, 'refunded'), amount: int4, reason: text(¬NUL)? } | { type: text(¬NUL, 'shipped'), tracking: text(¬NUL) } | { type: text(¬NUL, 'closed') } }
+grouped.sql: many () -> { kind: text(¬NUL), doc: jsonb { kind: text(¬NUL, 'total'), n: int8 } } key (kind)
+grouping_sets.sql: many () -> { doc: jsonb { row: text(¬NUL, 'total')?, n: int8? } | { row: text(¬NUL, 'kind')?, kind: text(¬NUL)? }? }
+in_aggregate.sql: one () -> { methods: jsonb ({ kind: text(¬NUL, 'card'), last4: text(¬NUL) } | { kind: text(¬NUL, 'bank'), iban: text(¬NUL) })[]?, cards: jsonb ({ kind: text(¬NUL, 'card') })[]?, texts: jsonb text(¬NUL, 'x')[]? }
+json.sql: many () -> { doc: json { kind: text(¬NUL, 'card'), at: (text(¬NUL, 'b'), int4(1)) }, standard: json { k: text(¬NUL, 'v'), n: int4(2) }, list: json (text(¬NUL, 'a'), int4) }
+keyed.sql: many () -> { doc: jsonb, held: jsonb map(string => text(¬NUL, 'z')) }
+lateral.sql: many () -> { id: int4, doc: jsonb { kind: text(¬NUL, 'card' | 'bank') } } key (id)
+object.sql: many () -> { doc: jsonb { kind: text(¬NUL, 'card'), n: int4(1), price: numeric, ok: bool(true), none: null?, id: int4 } }
+of_union.sql: many () -> { doc: jsonb { kind: text(¬NUL, 'card' | 'bank') }, kind: text(¬NUL, 'card' | 'bank') }
+optional.sql: many () -> { doc: jsonb { kind: text(¬NUL, 'gift'), note?: text(¬NUL) } | { kind: text(¬NUL, 'plain'), note: text(¬NUL) }, stripped: jsonb { kind: text(¬NUL, 'card'), n: int4(1), note?: text(¬NUL) } }
+rows.sql: one () -> { docs: jsonb ({ id: int4, kind: text(¬NUL, 'card' | 'bank') })[]?, edited: jsonb ({ id: int4, kind: text(¬NUL, 'row') })[]? }
+same_keys.sql: many () -> { doc: jsonb { state: text(¬NUL, 'on' | 'off'), id: int4 } }
+same_kind.sql: many () -> { method: jsonb { kind: text(¬NUL, 'card' | 'bank'), id: int4 } | { kind: text(¬NUL, 'card'), last4: text(¬NUL) } | { kind: text(¬NUL, 'bank'), iban: text(¬NUL) } }
+scalar_case.sql: many () -> { doc: jsonb { size: text(¬NUL, 'small' | 'large')?, state: text(¬NUL)? } }
 through_view.sql: many () -> { method: jsonb }
-through_with.sql: many () -> { method: jsonb { kind: 'card', last4: string } | { kind: 'bank', iban: string }, nested: jsonb { of: { kind: 'card', last4: string } | { kind: 'bank', iban: string } } }
-tuple.sql: many () -> { pair: jsonb ['a', 1, int32], nested: jsonb { at: ['b', { k: 'c' }] } }
-two_places.sql: many () -> { doc: jsonb { kind: 'card' | 'bank', label: 'Card' | 'Bank', at: 1 | 2 } }
+through_with.sql: many () -> { method: jsonb { kind: text(¬NUL, 'card'), last4: text(¬NUL) } | { kind: text(¬NUL, 'bank'), iban: text(¬NUL) }, nested: jsonb { of: { kind: text(¬NUL, 'card'), last4: text(¬NUL) } | { kind: text(¬NUL, 'bank'), iban: text(¬NUL) } } }
+tuple.sql: many () -> { pair: jsonb (text(¬NUL, 'a'), int4(1), int4), nested: jsonb { at: (text(¬NUL, 'b'), { k: text(¬NUL, 'c') }) } }
+two_places.sql: many () -> { doc: jsonb { kind: text(¬NUL, 'card' | 'bank'), label: text(¬NUL, 'Card' | 'Bank'), at: int4(1 | 2) } }
 union_all.sql: many () -> { doc: jsonb }
-user_type.sql: one () -> { doc: jsonb { mood: 'happy' | 'sad', code: string } }
+user_type.sql: one () -> { doc: jsonb { mood: public.mood('happy' | 'sad'), code: text(¬NUL) } }
 with_union.sql: many () -> { doc: jsonb }

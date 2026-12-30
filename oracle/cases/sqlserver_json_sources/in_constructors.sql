@@ -1,0 +1,1 @@
+select json_object('derived': y.doc, 'stored': y.meta, 'one': (select z.doc from documents z where z.id = y.id), 'name': (select o.meta from orders o where o.id = y.id)) as doc from (select o.id, o.meta, (select o.total as total for json path) as doc from orders o) y

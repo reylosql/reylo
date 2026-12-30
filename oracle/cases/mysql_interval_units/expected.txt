@@ -3,7 +3,7 @@ date_day_hour.sql: at_most_one (id: int) -> { later: datetime? }
 date_year_month.sql: at_most_one (id: int) -> { later: date? }
 datetime_day_hour.sql: at_most_one (id: int) -> { id: int, later: datetime? }
 extract_compound.sql: at_most_one (id: int) -> { dm: bigint?, ym: bigint | int? }
-json_shape.sql: at_most_one (id: int) -> { doc: json { later: mysql-datetime?, day: mysql-date? } }
+json_shape.sql: at_most_one (id: int) -> { doc: json { later: datetime?, day: date? } }
 no_from_minute_second.sql: one () -> { later: char? }
 operator_limit.sql: at_most_one () -> { id: int, later: datetime? }
 placeholder_hour_minute.sql: at_most_one (span: varchar, id: int) -> { later: datetime? }

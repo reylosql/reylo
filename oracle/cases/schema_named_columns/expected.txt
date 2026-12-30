@@ -3,7 +3,7 @@ correlated.sql: at_most_one (id: int4) -> { id: int4, last: int4? }
 delete.sql: at_most_one (id: int4) -> { note: text(¬NUL) }
 hidden_by_an_alias.sql: many (id: int4) -> { last: int4? }
 joined.sql: at_most_one (org: int4, id: int4) -> { name: text(¬NUL), email: text(¬NUL) }
-json.sql: at_most_one (id: int4) -> { doc: json { name: string, note: string } }
+json.sql: at_most_one (id: int4) -> { doc: json { name: text(¬NUL), note: text(¬NUL) } }
 narrowed.sql: many () -> { note: text(¬NUL), same: text(¬NUL), whole: text(¬NUL) }
 narrowed_whole.sql: many () -> { whole: text(¬NUL) }
 pinned.sql: at_most_one (id: int4) -> { name: text(¬NUL) }

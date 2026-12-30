@@ -1,0 +1,1 @@
+select x.m, x.y, x.t, x.f, x.k, x.d, json_object('m', x.m, 'y', x.y, 't', x.t, 'f', x.f, 'k', x.k, 'd', x.d) as o from (select month(born) as m, year(born) as y, case when id > 0 then tags end as t, ifnull(tags, tags) as f, coalesce(kind, 'a') as k, score * 2 as d from users) x

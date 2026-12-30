@@ -1,46 +1,46 @@
-bigint.sql: many () -> { doc: json { n: int64? } | { tag: string } }
-case_no_else.sql: many () -> { doc: json [string] | { id: int32 }? }
-case_null_branch.sql: many () -> { doc: json [number(decimal)] | { a: string }? }
-case_two_objects.sql: many () -> { doc: json { id: int32, ok: boolean } | { tag: string, code: string? } }
-cast_choice.sql: many () -> { doc: json never[] | { a: int32 } }
-coalesce_all_nullable.sql: many () -> { doc: json { v: int32 } | { w: string }? }
+bigint.sql: many () -> { doc: json { n: bigint? } | { tag: varchar(≤20) } }
+case_no_else.sql: many () -> { doc: json (varchar(≤20)) | { id: int }? }
+case_null_branch.sql: many () -> { doc: json (decimal(30,12)) | { a: varchar(≤20) }? }
+case_two_objects.sql: many () -> { doc: json { id: int, ok: boolean } | { tag: varchar(≤20), code: enum('paid' | 'new')? } }
+cast_choice.sql: many () -> { doc: json never[] | { a: int } }
+coalesce_all_nullable.sql: many () -> { doc: json { v: int } | { w: varchar(≤20) }? }
 coalesce_column.sql: many () -> { doc: json? }
-coalesce_first_choice.sql: many () -> { doc: json [int32] | { a: int32 } }
-coalesce_in_object.sql: many () -> { doc: json { k: { v: int32 } | { missing: int32 } } }
-coalesce_lists.sql: many () -> { doc: json string?[] | int32[] }
-coalesce_null_skipped.sql: many () -> { doc: json { v: int32 } | { missing: int32 } }
-coalesce_objects.sql: many () -> { doc: json { v: int32 } | { missing: int32 } }
-coalesce_text_after.sql: many () -> { doc: text, inside: json { k: any } }
-coalesce_unreached.sql: many () -> { doc: json { v: int32 } | { id: int32 } }
-column_branch.sql: many () -> { doc: json?, inside: json { k: any } }
-copy_choices.sql: one () -> { doc: json never[] | { t: string? }?, fallback: json int32[] | { t: string? }?, constant: json never[] | { t: boolean }, uuids: json never[] | { id: string? }? }
-copy_nested.sql: one () -> { doc: json { d: { t: string? }?, k: { c: 1 }, r: (boolean | int64)?, n: int64 }, list: json [([(boolean | int32)?])?, int64] }
-decimal_keys.sql: many () -> { doc: json { tag: string, cost: number(decimal) } | { id: int32, cost: number(decimal) } }
-duplicate_key.sql: many () -> { doc: json never[] | { a: string } } !! reylo14: Column 1 holds a row or a JSON object that names "a" twice, and JavaScript keeps only one of them. Give one of them another name.
-grouped.sql: many () -> { tag: varchar(≤20), doc: json { n: int64 } | { id: boolean | int32 } }
-guard_first.sql: many () -> { doc: json?, inside: json { d: any } }
-guard_inside.sql: many () -> { doc: json { d: string? } }
-if_object_tuple.sql: many () -> { doc: json [int32, number(decimal)] | { tag: string } }
-if_one_branch.sql: many () -> { doc: json { id: int32, price: number(decimal) }?, list: json [int32]? }
-ifnull_objects.sql: many () -> { doc: json [int32, string] | { v: int32 } }
-in_arrayagg.sql: one () -> { doc: json ([int32, string?] | { id: int32 })[]? }
+coalesce_first_choice.sql: many () -> { doc: json (int) | { a: int } }
+coalesce_in_object.sql: many () -> { doc: json { k: { v: int } | { missing: int } } }
+coalesce_lists.sql: many () -> { doc: json varchar(≤40)?[] | int[] }
+coalesce_null_skipped.sql: many () -> { doc: json { v: int } | { missing: int } }
+coalesce_objects.sql: many () -> { doc: json { v: int } | { missing: int } }
+coalesce_text_after.sql: many () -> { doc: text, inside: json { k: json? } }
+coalesce_unreached.sql: many () -> { doc: json { v: int } | { id: int } }
+column_branch.sql: many () -> { doc: json?, inside: json { k: json? } }
+copy_choices.sql: one () -> { doc: json never[] | { t: varchar? }?, fallback: json int[] | { t: varchar? }?, constant: json never[] | { t: boolean }, uuids: json never[] | { id: varchar? }? }
+copy_nested.sql: one () -> { doc: json { d: { t: varchar? }?, k: { c: bigint(1) }, r: boolean?, n: bigint }, list: json ((int | bigint?)?, bigint) }
+decimal_keys.sql: many () -> { doc: json { tag: varchar(≤20), cost: decimal(30,12) } | { id: int, cost: decimal(30,12) } }
+duplicate_key.sql: many () -> { doc: json never[] | { a: varchar(≤20) } } !! reylo14: Column 1 holds a row or a JSON object that names "a" twice, and JavaScript keeps only one of them. Give one of them another name.
+grouped.sql: many () -> { tag: varchar(≤20), doc: json { n: bigint } | { id: int | bigint } }
+guard_first.sql: many () -> { doc: json?, inside: json { d: json? } }
+guard_inside.sql: many () -> { doc: json { d: text? } }
+if_object_tuple.sql: many () -> { doc: json (int, decimal(30,12)) | { tag: varchar(≤20) } }
+if_one_branch.sql: many () -> { doc: json { id: int, price: decimal(30,12) }?, list: json (int)? }
+ifnull_objects.sql: many () -> { doc: json (int, varchar(≤20)) | { v: int } }
+in_arrayagg.sql: one () -> { doc: json ((int, enum('paid' | 'new')?) | { id: int })[]? }
 json_null_branch.sql: many () -> { doc: json? }
-leading_null.sql: many () -> { leading_null: json [string] | { yes: int32 }, sure: json { v: { cost: number(decimal) } | { other: int32 }, w: [int32] } }
-nested_choice.sql: many () -> { doc: json [string] | { a: int32 } | {} }
-nested_in_object.sql: many () -> { doc: json { label: string, pair: [int32, number(decimal)] | { tag: string } } }
-nested_text.sql: many () -> { doc: json { d: string? } }
-number_or_decimal.sql: many () -> { doc: json { cost: number(decimal) } | { cost: int32 } }
-object_aggregates.sql: one () -> { doc: json { *: string } | { none: int64 }?, either: json never[] | { *: number(decimal) }, filled: json { *: string? } }
+leading_null.sql: many () -> { leading_null: json (varchar(≤20)) | { yes: int }, sure: json { v: { cost: decimal(30,12) } | { other: int }, w: (int) } }
+nested_choice.sql: many () -> { doc: json (varchar(≤20)) | { a: int } | {  } }
+nested_in_object.sql: many () -> { doc: json { label: varchar(≤20), pair: (int, decimal(30,12)) | { tag: varchar(≤20) } } }
+nested_text.sql: many () -> { doc: json { d: text? } }
+number_or_decimal.sql: many () -> { doc: json { cost: decimal(30,12) } | { cost: int } }
+object_aggregates.sql: one () -> { doc: json { none: bigint } | map(string => varchar(≤20))?, either: json never[] | map(string => decimal(30,12)), filled: json map(string => varchar(≤40)?) }
 placeholder_branch.sql: many (1: json) -> { doc: unknown? } !! reylo20: MySQL takes the parameter ? as a value here, not as a JSON document, so the JSON text bound for it would be stored or compared as a string: cast it, as in cast(? as json).
-placeholder_condition.sql: many (1: bigint) -> { doc: json { id: int32 } | { tag: string } }
-refused_alias_beside_tuples.sql: many () -> { k: varchar(≤20), doc: unknown, o1: json { o: string }, a1: json [string, 1], a2: json [string, 2], a3: json [string, 3], a4: json [string, 4], a5: json [string, 5], a6: json [string, 6], a7: json [string, 7], a8: json [string, 8], a9: json [string, 9] }
-refused_beside_objects.sql: many () -> { tag: varchar?, doc: unknown?, o1: json { t: string?, n: int64? }, o2: json { t: string?, m: int32? }, o3: json { t: string?, s: number(decimal)? }, o4: json { t: string?, a: int32? }, o5: json { t: string?, q: int64? } }
-refused_beside_tuples.sql: many () -> { tag: varchar?, doc: unknown?, o1: json { o: string? }?, a1: json [string?, 1?]?, a2: json [string?, 2?]?, a3: json [string?, 3?]?, a4: json [string?, 4?]?, a5: json [string?, 5?]?, a6: json [string?, 6?]?, a7: json [string?, 7?]?, a8: json [string?, 8?]?, a9: json [string?, 9?]? }
-refused_in_its_column.sql: many () -> { doc: json { a: string?, n: int64?, d: ({ g: any } | {})? } }
-rollup.sql: many () -> { tag: varchar?, doc: json [string?] | { t: string? }? }
-subquery_branch.sql: many () -> { doc: json { n: string? } | { id: int32 }? }
-subquery_of_choice.sql: many () -> { doc: json [int32] | { note: string? }? }
+placeholder_condition.sql: many (1: bigint) -> { doc: json { id: int } | { tag: varchar(≤20) } }
+refused_alias_beside_tuples.sql: many () -> { k: varchar(≤20), doc: unknown, o1: json { o: varchar(≤20) }, a1: json (varchar(≤20), bigint(1)), a2: json (varchar(≤20), bigint(2)), a3: json (varchar(≤20), bigint(3)), a4: json (varchar(≤20), bigint(4)), a5: json (varchar(≤20), bigint(5)), a6: json (varchar(≤20), bigint(6)), a7: json (varchar(≤20), bigint(7)), a8: json (varchar(≤20), bigint(8)), a9: json (varchar(≤20), bigint(9)) }
+refused_beside_objects.sql: many () -> { tag: varchar?, doc: unknown?, o1: json { t: varchar(≤20)?, n: bigint? }, o2: json { t: varchar(≤20)?, m: int | bigint? }, o3: json { t: varchar(≤20)?, s: decimal? }, o4: json { t: varchar(≤20)?, a: int | bigint? }, o5: json { t: varchar(≤20)?, q: bigint? } }
+refused_beside_tuples.sql: many () -> { tag: varchar?, doc: unknown?, o1: json { o: varchar(≤20)? }?, a1: json (varchar(≤20)?, bigint(1)?)?, a2: json (varchar(≤20)?, bigint(2)?)?, a3: json (varchar(≤20)?, bigint(3)?)?, a4: json (varchar(≤20)?, bigint(4)?)?, a5: json (varchar(≤20)?, bigint(5)?)?, a6: json (varchar(≤20)?, bigint(6)?)?, a7: json (varchar(≤20)?, bigint(7)?)?, a8: json (varchar(≤20)?, bigint(8)?)?, a9: json (varchar(≤20)?, bigint(9)?)? }
+refused_in_its_column.sql: many () -> { doc: json { a: varchar(≤20)?, n: bigint?, d: { g: json? } | {  }? } }
+rollup.sql: many () -> { tag: varchar?, doc: json (varchar(≤20)?) | { t: varchar(≤20)? }? }
+subquery_branch.sql: many () -> { doc: json { n: varchar(≤40)? } | { id: int }? }
+subquery_of_choice.sql: many () -> { doc: json (int) | { note: varchar(≤40)? }? }
 text_branch.sql: many () -> { doc: text? }
-text_branch_inside.sql: many () -> { doc: json { child: string? } }
+text_branch_inside.sql: many () -> { doc: json { child: text? } }
 top_guard.sql: many () -> { doc: text }
-truths.sql: many () -> { doc: json { t: boolean } | { t: boolean | int64, m: int32 } }
+truths.sql: many () -> { doc: json { t: boolean } | { t: boolean, m: int | bigint } }

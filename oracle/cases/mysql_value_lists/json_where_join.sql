@@ -1,0 +1,1 @@
+select o.live, p.live as inner_live, json_object('live', o.live, 'inner_live', p.live) as doc from notes n left join orgs o on o.id = n.org_id and o.live = 1 join orgs p on p.id = n.org_id where p.live = 1

@@ -248,6 +248,9 @@ pub struct Param {
 /// A structured parameter's member as its column list writes it.
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Member {
+    /// The probe column's Postgres type, to compare two uses of the member.
+    #[serde(skip)]
+    pub pg_type: Option<(u32, i32)>,
     /// The type as the column list writes it (`varchar(32)`, `numeric(12,2)`), for the run time's
     /// messages and the modifiers it checks.
     pub written: String,
@@ -271,6 +274,9 @@ impl Param {
 /// A result column: the format's field of a row ([`types::Field`]) and what Reylo's run time reads beside it.
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Column {
+    /// The base type oid and modifier Postgres describes, for a column list's type check.
+    #[serde(skip)]
+    pub pg_type: Option<(u32, i32)>,
     /// The qualified primary key of a direct value, for TypeScript only. Not part of RTD.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub identity: Option<String>,
@@ -304,7 +310,7 @@ pub struct Column {
 impl Column {
     /// A column of `ty`, with nothing else known of it.
     pub fn new(name: impl Into<String>, ty: Type, nullable: bool) -> Column {
-        Column { name: name.into(), ty, identity: None, nullable, comment: None, delimiter: None, described: None, whole: None }
+        Column { name: name.into(), ty, identity: None, nullable, comment: None, delimiter: None, described: None, whole: None, pg_type: None }
     }
 
     /// The column as the format writes it: a field of the result's record. An enum type is one
@@ -485,8 +491,8 @@ fn holds_no_statement(sql: &str, dialect: Dialect) -> bool {
 
 impl Analysis {
     /// An error, before the statement runs, where a document it builds holds a value its database
-    /// writes no JSON for that a type states ([`crate::schema::refused`]): the first such column's
-    /// or parameter's, beside any other error, since one that leaves the statement typed (a
+    /// writes no JSON for that a type states ([`crate::schema::refused`]): the first such column's,
+    /// beside any other error, since one that leaves the statement typed (a
     /// parameter alone as a sort key) leaves this one true too, and once, where the database's own
     /// engine has not said it already.
     fn refuse_unwritten(&mut self, sql: &str, dialect: Dialect) {
@@ -495,30 +501,14 @@ impl Analysis {
         }
         let domains = &self.domains;
         let bases = |name: &str| domains.get(name).cloned();
-        let columns = self.columns.iter().map(|c| ("Column", &c.name, &c.ty));
-        let params = self.params.iter().map(|p| ("Parameter", &p.name, &p.ty));
-        let found = columns.chain(params).find_map(|(what, name, ty)| Some(format!("{what} \"{name}\": {}", crate::schema::refused(ty, dialect, &bases)?)));
-        if let Some(message) = found {
+        if let Some(message) = self.columns.iter().find_map(|c| Some(format!("Column \"{}\": {}", c.name, crate::schema::refused(&c.ty, dialect, &bases)?))) {
             self.diagnostics.push(Diagnostic { message, start: 0, length: sql.trim_end().len().max(1), code: crate::schema::UNWRITTEN, server_code: None });
         }
-    }
-
-    /// Each document the statement builds, in its columns and parameters, as JSON Schema of what
-    /// `dialect`'s database writes there ([`Type::with_documents_written`]): what the format
-    /// carries, where the engine's own reading of it is not. An analysis that leaves this engine
-    /// to be read by another, as Postgres's extension sends its own, is written first.
-    pub fn write_documents(&mut self, dialect: Dialect) {
-        // A domain inside a document is written as its base type, whose name the writers' rules key on.
-        let domains = &self.domains;
-        let bases = |name: &str| domains.get(name).cloned();
-        let written = |ty: &mut Type| *ty = std::mem::replace(ty, Type::unknown()).with_documents_written(dialect, &bases);
-        self.columns.iter_mut().for_each(|c| written(&mut c.ty));
-        self.params.iter_mut().for_each(|p| written(&mut p.ty));
     }
 }
 
 /// One round of `D`'s analysis of `sql` over `answers`, and the analysis finished ([`finish`]), on
-/// the engine's stack: every walk of an analysis, the writing of the documents it builds as much
+/// the engine's stack: every walk of an analysis, the check of the documents it builds as much
 /// as the passes over the statement's tree, is as deep as the statement nests, so none may run on
 /// the stack of whatever thread the host called from (a Windows main thread has 1 MiB). Every host
 /// takes a round through here: [`call`]'s requests and [`crate::replay`]'s. The file's text is read
@@ -549,12 +539,15 @@ pub(crate) fn round<D: Database>(sql: &str, answers: &Answers<D::Describe>, held
 }
 
 /// What every analysis of `sql` carries beside what its database's engine read: the prose of the
-/// comment above the statement, where the statement writes each column's name, and each JSON
-/// document the statement builds as the JSON Schema of what the database writes there.
+/// comment above the statement, where the statement writes each column's name, why a JSON
+/// document the statement builds can't be written, and each such document spelled as the format
+/// spells one ([`crate::shape::settled`]).
 fn finish(analysis: &mut Analysis, sql: &str, dialect: Dialect) {
     analysis.comment = crate::comment::prose(sql, dialect);
     analysis.refuse_unwritten(sql, dialect);
-    analysis.write_documents(dialect);
+    for column in &mut analysis.columns {
+        column.ty = crate::shape::settled(std::mem::replace(&mut column.ty, Type::unknown()));
+    }
     if let Some(outer) = analysis.outer.as_mut() {
         outer.end = crate::lex::body_end(&analysis.rewritten.sql, dialect, analysis.sql_mode);
     }

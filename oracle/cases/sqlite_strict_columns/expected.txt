@@ -8,8 +8,8 @@ computed_loose.sql: many () -> { plus: INTEGER(int64 | float(11,52) | string(UTF
 computed_loose_bigint.sql: many () -> { plus: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)?, filled: BIGINT(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), mixed: BIGINT(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)? }
 insert_returning.sql: one () -> { id: INTEGER, i: INT, t: TEXT(UTF-8, ill-formed), a: unknown? }
 loose_aggregates.sql: one () -> { summed: int64?, most: int64?, least: int64?, totalled: float(11,52), counted: int64 }
-loose_json.sql: many () -> { o: json { n: sqlite-integer? }, a: json [sqlite-integer?, (sqlite-integer | number)?], g: json sqlite-integer?[], m: json { *: sqlite-integer? } }
-loose_json_arms.sql: many () -> { j: json { n: sqlite-integer }, a: json [sqlite-integer], b: json [number(int64)], m: json { *: sqlite-integer } }
+loose_json.sql: many () -> { o: json { n: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed))? }, a: json (INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed))?, INTEGER(int64 | float(11,52))?), g: json INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed))?[], m: json map(string => INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed))?) }
+loose_json_arms.sql: many () -> { j: json { n: int64 }, a: json (int64), b: json (BIGINT(int64 | float(11,52))), m: json map(string => int64) }
 loose_parameter.sql: many (n: int64, d: int64) -> { id: INTEGER }
 loose_read.sql: many () -> { id: INTEGER, n: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)?, r: REAL(float(11,52) | string(UTF-8, ill-formed) | bytes)?, t: TEXT(string(UTF-8, ill-formed) | bytes)?, b: BLOB(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)? }
 loose_rowids.sql: many () -> { a: INTEGER, b: INTEGER, c: INTEGER }

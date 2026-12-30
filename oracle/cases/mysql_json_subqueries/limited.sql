@@ -1,0 +1,1 @@
+select json_object('big', (select x.big from users x order by x.id limit 1), 'score', (select x.score from users x where x.id > u.id order by x.id limit 1), 'none', (select x.big from users x where false)) as o, (select x.score from users x where x.id > u.id order by x.id limit 1) as score from users u
