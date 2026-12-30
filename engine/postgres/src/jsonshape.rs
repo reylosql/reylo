@@ -255,7 +255,8 @@ pub(crate) fn refine(was: &mut Type, now: &Type) -> bool {
             before.iter().any(|was| {
                 let mut was = was.clone();
                 refine(&mut was, member);
-                was == *member || reylo_engine_core::shape::one_of(vec![was.clone(), member.clone()]) == was
+                let both = |types: Vec<Type>| reylo_engine_core::shape::one_of(types);
+                was == *member || both(vec![was.clone(), member.clone()]) == both(vec![was])
             })
         };
         let gained = was != now && members(now).iter().all(fills);

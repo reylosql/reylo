@@ -3322,7 +3322,8 @@ impl Analyzer<'_> {
         // What a JSON function reads an argument as, and whether it may be a null there.
         let value = |x: &Node| {
             let f = self.json_fact(x, scope);
-            let nullable = !f.non_null;
+            // Or JSON's null, which two objects the statement builds are compared by ([`widen`]).
+            let nullable = !f.non_null || (matches!(f.ty, Ty::Json { .. } | Ty::Unknown) && reylo_engine_core::shape::may_be_json_null(&content(&f.ty)));
             // A result column's values, which the WHERE of the select it stands in leaves out some of.
             let around = self.tested.replace(true);
             let values = self.values(x, scope);
