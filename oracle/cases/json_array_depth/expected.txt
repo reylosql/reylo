@@ -3,5 +3,5 @@ column.sql: many () -> { j: jsonb { a: int32?[], s: string?[]? } }
 constructed.sql: one () -> { j: jsonb { a: int32[][] } }
 lateral.sql: one () -> { j: jsonb { a: int32?[] } }
 literal.sql: one () -> { j: jsonb { a: int32[] } }
-to_jsonb_column.sql: many () -> { j: jsonb }
+to_jsonb_column.sql: many () -> { j: jsonb int32?[] }
 whole_row.sql: many () -> { j: jsonb { id: int64, a: int32?[], s: string?[]? } }

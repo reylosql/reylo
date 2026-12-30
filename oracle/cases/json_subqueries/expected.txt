@@ -16,7 +16,7 @@ returning_leaf_target_named_by_with.sql: many () -> { e: text(¬NUL)? }
 returning_target_named_by_with.sql: many (n: int4) -> { j: jsonb? }
 row_agg_coalesce_top.sql: one () -> { posts: jsonb ({ id: int64, user_id: int64, title: string })[] }
 row_alias.sql: many () -> { j: jsonb { id: int64, name: string, u: any, p: string? } }
-row_alias_beside_function.sql: many () -> { j: jsonb }
+row_alias_beside_function.sql: many () -> { j: jsonb { id: int64, name: string, u: any?, p: string? } }
 row_alias_is_a_column.sql: many () -> { j: jsonb? }
 row_alias_is_an_outer_column.sql: many () -> { id: int8, j: jsonb? } key (id)
 row_left_join.sql: many () -> { id: int8, j: jsonb { id: int64, user_id: int64, title: string }? }

@@ -365,7 +365,7 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, edit
         // A target read as one value is left to the statement's own describe, which reads it already.
         let mark = builder.mark();
         match builder.walk(val) {
-            shape if one_value(&shape) && !(writes_value(val, trust) && !matches!(shape, Shape::Param(_))) => builder.rewind(mark),
+            shape if one_value(&shape) && !(reads_value(&shape) && writes_value(val, trust)) => builder.rewind(mark),
             shape => columns.push((place, shape)),
         }
     }
@@ -2295,6 +2295,15 @@ fn one_value(shape: &Shape) -> bool {
     match shape {
         Shape::Column { .. } | Shape::Unknown => true,
         Shape::Nullable(inner) | Shape::NullWith { shape: inner, .. } => one_value(inner),
+        _ => false,
+    }
+}
+
+/// Whether a shape is one value a probe reads, NULL or not.
+fn reads_value(shape: &Shape) -> bool {
+    match shape {
+        Shape::Column { .. } => true,
+        Shape::Nullable(inner) | Shape::NullWith { shape: inner, .. } => reads_value(inner),
         _ => false,
     }
 }

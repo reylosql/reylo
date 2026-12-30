@@ -63,7 +63,7 @@ row_beside_a_derived_column.sql: many () -> { v: jsonb? }
 row_beside_a_spread_column.sql: many () -> { v: jsonb? }
 row_beside_no_column.sql: many () -> { v: jsonb ({ id: int32, title: string, org: int32, note: string? })[] }
 row_column.sql: many () -> { status: text(¬NUL) }
-row_entry.sql: many () -> { doc: jsonb }
+row_entry.sql: many () -> { doc: jsonb { id: int32, title: string, org: int32, note: string? } }
 row_in_a_subquery.sql: many () -> { id: int4, v: text(¬NUL)? } key (id)
 row_lateral.sql: many () -> { v: text(¬NUL)? }
 row_output.sql: many () -> { todos: jsonb ({ id: int32, title: string, org: int32, note: string? })[] }
