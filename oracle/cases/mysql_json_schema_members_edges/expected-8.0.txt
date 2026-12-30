@@ -1,0 +1,1 @@
+not_reads_in_doc.sql: many () -> { o: json { a: text, b: text?, c: varchar?, d: text?, e: text?, f: json? } }

@@ -1,2 +1,3 @@
-guard_column_top.sql: at_most_one () -> { doc: json number(decimal)[], pair: varchar }
+guard_column_top.sql: at_most_one () -> { doc: json decimal(30,12)[], pair: varchar }
+guard_text_nullable.sql: many () -> { doc: json { last: varchar } }
 guard_text_top.sql: many () -> { doc: varchar, obj: varchar }
