@@ -143,7 +143,7 @@ func Run(t *testing.T, dialect, list string, entries []Entry, modes map[string]f
 func (d *Dialect) check(t *testing.T, conn Conn, mode string, e Entry, r *results) {
 	ctx := t.Context()
 	c := d.Cases[slices.IndexFunc(d.Cases, func(c Case) bool { return c.Name == e.Case })]
-	places := d.Places(c)
+	places := d.In(e.Codecs, c)
 	p := places[slices.IndexFunc(places, func(p Place) bool { return p.Name == e.Place })]
 	if e.Read == nil {
 		r.refuse(e, "*", p.Name, mode)
@@ -315,6 +315,12 @@ func put(dst, v reflect.Value) error {
 		dst.Set(out)
 	case v.Kind() == reflect.String && dst.Kind() == reflect.String:
 		dst.Set(v.Convert(dst.Type()))
+	case v.Kind() == reflect.Struct && v.FieldByName("Elements").IsValid() && dst.Kind() == reflect.Struct && dst.FieldByName("Elements").IsValid():
+		// pgx's array, of pointers and of what they point to.
+		for _, same := range []string{"Dims", "Valid"} {
+			dst.FieldByName(same).Set(v.FieldByName(same))
+		}
+		return put(dst.FieldByName("Elements"), v.FieldByName("Elements"))
 	case v.Kind() == reflect.Array && dst.Type() == reflect.TypeFor[[]byte]():
 		// A UUID's bytes.
 		b := reflect.New(v.Type()).Elem()

@@ -48,10 +48,12 @@ type projects struct {
 }
 
 // settings are what the generators read of a project file: its dir and whether a statement is sent with
-// the comment naming its file, each nil where it says neither, and the Go types it names.
+// the comment naming its file, each nil where it says neither, whether a Postgres array may have more than
+// one dimension, and the Go types it names.
 type settings struct {
 	Dir          *string `json:"dir"`
 	Sqlcommenter *bool   `json:"sqlcommenter"`
+	Nested       bool    `json:"allow_nested_arrays"`
 	Go           struct {
 		Codecs Codecs `json:"codecs"`
 	} `json:"go"`
@@ -272,6 +274,7 @@ func (p *projects) readProject(file, from string) resolved {
 		}
 		read, ok, err := p.read(string(text), root)
 		h.codecs, h.bare = read.Go.Codecs, read.Sqlcommenter != nil && !*read.Sqlcommenter
+		h.codecs.Nested = read.Nested
 		if err != nil {
 			h.err = fmt.Errorf("%s: %w", file, err)
 			return h

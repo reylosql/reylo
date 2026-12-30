@@ -65,7 +65,7 @@ A package is written whole, so a path to one `.sql` file writes its whole direct
 
 ## Types
 
-A value that may be null is a pointer; a slice or raw JSON is nil for null, and a nil slice given for a parameter that takes no null binds as an empty one. A type with no Go mapping yet stops the run and says to cast it in the statement, as `during::text`. In `go-pgx` those are a bit string, a type like `point` or `box`, a full-text type, a range type of the database's own, and a row of no declared type, as `row(1, 'a')` gives.
+A value that may be null is a pointer; a slice or raw JSON is nil for null, and a nil slice given for a parameter that takes no null binds as an empty one. A type with no Go mapping stops the run and says to cast it in the statement, as `doc::text`. On Postgres that's only a row of no declared type, as `row(1, 'a')` gives.
 
 | Database type | Go |
 | --- | --- |
@@ -85,7 +85,7 @@ A value that may be null is a pointer; a slice or raw JSON is nil for null, and 
 | `time` (MySQL) | `time.Duration` |
 | `time` (Postgres) | `pgtype.Time` |
 | `time` (SQL Server), `timetz` (Postgres) | its text as a `string`: `10:11:12.5`, or `10:11:12.5+02:00` for a `timetz`. Text in another form is an error, as a `time` with an offset is, which the database would pass over |
-| a range, a multirange (Postgres's own) | `pgtype.Range[T]`, `pgtype.Multirange[pgtype.Range[T]]`, where `T` is the type of a column of its bounds, as `pgtype.Range[time.Time]` for a `tstzrange` |
+| a range, a multirange (Postgres) | `pgtype.Range[T]`, `pgtype.Multirange[pgtype.Range[T]]`, the database's own range types among them, where `T` is the type of a column of its bounds, as `pgtype.Range[time.Time]` for a `tstzrange` |
 | `inet`, `cidr` (Postgres) | `netip.Prefix` |
 | `macaddr`, `macaddr8` (Postgres) | `net.HardwareAddr` |
 | an enum, a `CHECK` that lists values | a `string` type with a constant per value: a Postgres enum type's is declared once per package, a column's or JSON field's beside its statement |
@@ -93,6 +93,10 @@ A value that may be null is a pointer; a slice or raw JSON is nil for null, and 
 | an array (Postgres) | a slice, `[]UserRole` for an enum's; a column's elements are pointers where they may be null |
 | a composite type, a table's whole row (Postgres) | a struct named after it, once per package, whose fields are nil where they're null |
 | `vector` (pgvector, MySQL), `halfvec` | `[]float32` |
+| `point`, `line`, `lseg`, `box`, `path`, `polygon`, `circle` (Postgres) | `pgtype.Point`, and so on |
+| `bit`, `varbit` (Postgres) | `pgtype.Bits` |
+| `hstore` (Postgres) | `pgtype.Hstore`, a `map[string]*string` |
+| any other Postgres type, such as `tsvector`, `xml`, `ltree` or `pg_lsn` | its text as a `string` |
 | `geometry`, `geography` (PostGIS), `geometry` (MySQL) | `[]byte`, as the database holds it: PostGIS's EWKB, or MySQL's SRID and WKB. SQL Server's is an error that asks for `shape.STAsBinary()` |
 | JSON the statement builds, a JSON column with a JSON Schema `CHECK`, or a parameter for one | the Go type of its schema, read with `encoding/json`: a struct per object, with any keys its schema allows but doesn't name in an `AdditionalProperties` map |
 | JSON with no schema | `json.RawMessage` |
@@ -102,7 +106,8 @@ An array of an enum type, a composite type and a vector need no `LoadTypes` or `
 - **`select *`** is read by each column's name, so a table with its columns in another order, or with one more, reads the same.
 - **A composite's fields** are read and written by name, so a type or a table with its fields in another order works the same. Postgres sends them by position, so each connection is asked for their order once, before the first statement that uses one. A type that has lost or renamed a field is an error, and so is a parameter for one that has gained a field. Open new connections after a migration that changes one, with `pool.Reset()`: an open connection keeps the order it was told.
 - **Postgres's `money`** is read and written in the C locale's form, `$1,234.56`, which en_US shares. In a session with another `lc_monetary`, reading one or passing one is an error (the session is asked before each statement that passes one, a round trip more), and so is passing one finer than a cent.
-- **A Postgres array of two or more dimensions** is an error when the row is read. Use `to_jsonb(tags)` to read one as JSON.
+- **A Postgres array of two or more dimensions** is an error when the row is read. Set `allow_nested_arrays: true` in `.reylo.yaml` to have every array column and parameter as a `pgtype.Array[T]`, which holds its dimensions. A `box[]` and a PostGIS array keep one.
+- **A parameter nothing types** stops the run. With `allow_untyped_params: true` it's an `any`.
 
 Outside a `STRICT` table, a SQLite column is read as the type it's declared:
 
@@ -174,7 +179,6 @@ A member of a `::row(…)` or `::rows(…)` parameter has the type a parameter o
 - **A member that may be null** is nil for NULL, and one with a `?` is left out for its column's default.
 - **A nil slice** for a member that takes no null is an empty one. Any other null there, such as an unset `pgtype.Numeric` or a JSON document that is `null`, is an error that names the row and the member, and so is text that isn't valid UTF-8. A JSON `null` is one for a member that may be null too, since the database reads it there as NULL: give nil for that.
 - **A MySQL `datetime` or `timestamp` member** is a `string`, since only the driver knows the zone its DSN names. Set `datetime: cloud.google.com/go/civil.DateTime` to use a `civil.DateTime`.
-- **A Postgres member of a type with no Go type**, such as a `tsvector`, is its text.
 
 On MySQL, `go-sql` stops at a `?` member, since leaving a key out needs per-call SQL.
 
@@ -218,7 +222,4 @@ Set `sqlcommenter: false` in `.reylo.yaml` to leave it out.
 
 A preview: the generated API may change before its release. `internal/gen`'s tests compare the code written for each dialect's statements in `internal/gen/testdata` with its golden files; `e2e/run.sh` generates that code on live databases and runs it on each driver above, the oldest version included. It also writes and reads back every type of each database in every place a value can be: `e2e/matrix/refused/` lists each value the code refuses, and every other one comes back exactly.
 
-Not there yet:
-
-- ClickHouse
-- `allow_nested_arrays` in `.reylo.yaml`: a Postgres array of two or more dimensions is an error when it's read
+ClickHouse isn't there yet.

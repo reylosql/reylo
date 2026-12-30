@@ -3,20 +3,14 @@
 defaults | date | -infinity | any array column compared composite composites nullable row rows
 defaults | date | infinity | any array column compared composite composites nullable row rows
 defaults | daterange | [2026-01-01,infinity] | any array column compared composite composites nullable row rows
-defaults | point | * | array column composite composites nullable row rows
-defaults | sparsevec | * | any array column compared composite composites nullable row rows
+defaults | regclass | pg_class | any(another type) compared(another type)
 defaults | timestamp | -infinity | any array column compared composite composites nullable row rows
 defaults | timestamp | infinity | any array column compared composite composites nullable row rows
 defaults | timestamptz | -infinity | any array column compared composite composites json nullable row rows
 defaults | timestamptz | infinity | any array column compared composite composites json nullable row rows
-defaults | tsvector | * | any array column compared composite composites nullable row rows
-defaults | varbit | * | any array column compared composite composites nullable row rows
-exact | point | * | array column composite composites nullable row rows
-exact | sparsevec | * | any array column compared composite composites nullable row rows
+exact | regclass | pg_class | any(another type) compared(another type)
 exact | timestamptz | -infinity | any array column compared composite composites json nullable row rows
 exact | timestamptz | infinity | any array column compared composite composites json nullable row rows
-exact | tsvector | * | any array column compared composite composites nullable row rows
-exact | varbit | * | any array column compared composite composites nullable row rows
 library | cents | NaN | any array column compared composite composites json nullable row rows
 library | cidr | 10.0.0.0/8 | any(another type) compared(another type)
 library | cidr | 10.1.2.3/32 | any(another type) compared(another type)
@@ -42,12 +36,25 @@ library | numeric | -Infinity | any array column compared composite composites j
 library | numeric | Infinity | any array column compared composite composites json nullable row rows
 library | numeric | NaN | any array column compared composite composites json nullable row rows
 library | numrange | [NaN,NaN] | any array column compared composite composites nullable row rows
-library | point | * | array column composite composites nullable row rows
-library | sparsevec | * | any array column compared composite composites nullable row rows
+library | regclass | pg_class | any(another type) compared(another type)
 library | time | 24:00:00 | any array column compared composite composites nullable row rows
 library | timestamp | -infinity | any array column compared composite composites nullable row rows
 library | timestamp | infinity | any array column compared composite composites nullable row rows
 library | timestamptz | -infinity | json
 library | timestamptz | infinity | json
-library | tsvector | * | any array column compared composite composites nullable row rows
-library | varbit | * | any array column compared composite composites nullable row rows
+nested | box | (3,4),(1,2) | dimensions
+nested | date | -infinity | any array column compared composite composites dimensions nullable row rows
+nested | date | infinity | any array column compared composite composites dimensions nullable row rows
+nested | daterange | [2026-01-01,infinity] | any array column compared composite composites dimensions nullable row rows
+nested | geography | SRID=4326;POINT(-180 -90) | dimensions
+nested | geography | SRID=4326;POINT(1 2) | dimensions
+nested | geometry | GEOMETRYCOLLECTION(POINT(1 2),POLYGON((0 0,1 0,1 1,0 0))) | dimensions
+nested | geometry | LINESTRING M (1 2 3, 4 5 6) | dimensions
+nested | geometry | POINT EMPTY | dimensions
+nested | geometry | POINT Z (1 2 3) | dimensions
+nested | geometry | SRID=4326;POINT(1 2) | dimensions
+nested | regclass | pg_class | any(another type) compared(another type)
+nested | timestamp | -infinity | any array column compared composite composites dimensions nullable row rows
+nested | timestamp | infinity | any array column compared composite composites dimensions nullable row rows
+nested | timestamptz | -infinity | any array column compared composite composites dimensions json nullable row rows
+nested | timestamptz | infinity | any array column compared composite composites dimensions json nullable row rows

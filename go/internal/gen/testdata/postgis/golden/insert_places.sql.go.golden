@@ -31,7 +31,7 @@ func (r InsertPlacesPlace) reyloMembers() []reyloMember {
 		{name: "name", value: r.Name},
 		{name: "spot", value: reyloArg(reyloOrEmpty(r.Spot), reyloWriteGeometry)},
 		{name: "area", value: reyloArg(r.Area, reyloWriteGeometry), null: true},
-		{name: "stops", value: reyloArg(reyloOrEmpty(r.Stops), reyloWriteColons(reyloWriteGeometry))},
+		{name: "stops", value: reyloArg(reyloOrEmpty(r.Stops), reyloWriteJoined(":", reyloWriteGeometry))},
 	}
 }
 

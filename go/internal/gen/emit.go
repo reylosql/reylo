@@ -345,7 +345,7 @@ var selectsAll = regexp.MustCompile(`(?im)(?:[^(/\s]|\*/)\s*\*\s*(?:\z|[,;)]|--|
 func (m *mapper) scan(c column) string {
 	dst := "&r." + c.field
 	base := strings.TrimPrefix(c.typ, "*")
-	if t := valueKind(c.slot.Type); m.pkg.target == pgx && t != nil && (m.civil(t) || isRange(t)) {
+	if t := valueKind(c.slot.Type); m.pkg.target == pgx && t != nil && (m.civil(t) || isRange(t) && !ownRange(t)) {
 		return dst
 	}
 	if m.wired(c.slot.Type) {
@@ -494,6 +494,9 @@ func (m *mapper) named(s Slot, goType, field, arg string) string {
 func (m *mapper) noNulls(goType, field, arg string) string {
 	list, pointer := strings.CutPrefix(goType, "*")
 	each, ok := strings.CutPrefix(list, "[]")
+	if deep, isDeep := strings.CutPrefix(goType, "pgtype.Array["); isDeep {
+		each, ok, field = strings.TrimSuffix(deep, "]"), true, field+".Elements"
+	}
 	if !ok || valid(each, "v") == "" {
 		return arg
 	}
@@ -503,6 +506,16 @@ func (m *mapper) noNulls(goType, field, arg string) string {
 		field = "reyloListOf(" + field + ")"
 	}
 	return fmt.Sprintf("reyloNoNulls(slices.IndexFunc(%s, func(v %s) bool { return !%s }), %s)", field, each, valid(each, "v"), arg)
+}
+
+// orEmpty is a list for a parameter that takes no null: an empty one for nil.
+func (m *mapper) orEmpty(goType, field string) string {
+	name := "reyloOrEmpty"
+	if goType == hstore {
+		name = "reyloOrEmptyHstore"
+	}
+	m.pkg.uses[name] = true
+	return name + "(" + field + ")"
 }
 
 // valid is the test that v, a value of goType, is no null, or "" for a type that can't say one.
@@ -535,7 +548,7 @@ func (m *mapper) written(s Slot, goType, field string) string {
 		return field
 	}
 	if isSlice(goType) && !nullable && !(t.Kind == "json" && admitsNull(t.Schema)) {
-		field = use("reyloOrEmpty", field)
+		field = m.orEmpty(goType, field)
 	}
 	if m.wired(t) {
 		m.pkg.uses["reyloArg"] = true
@@ -613,11 +626,14 @@ func (m *mapper) member(s Slot, goType, field string) string {
 	given := field
 	switch {
 	case !s.Nullable && isSlice(goType):
-		m.pkg.uses["reyloOrEmpty"] = true
-		field = "reyloOrEmpty(" + field + ")"
+		field = m.orEmpty(goType, field)
 	case strings.HasPrefix(goType, "*") && isSlice(goType[1:]):
-		m.pkg.uses["reyloFill"] = true
-		field = "reyloFill(" + field + ")"
+		fill := "reyloFill"
+		if goType[1:] == hstore {
+			fill = "reyloFillHstore"
+		}
+		m.pkg.uses[fill] = true
+		field = fill + "(" + field + ")"
 	}
 	value := field
 	if m.pkg.target == pgx {

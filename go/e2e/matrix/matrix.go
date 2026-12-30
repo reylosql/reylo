@@ -6,13 +6,14 @@ package matrix
 
 import (
 	"fmt"
+	"slices"
 	"strings"
 )
 
 // Case is a type and values of it.
 type Case struct {
 	Name string
-	Kind string // decimal, whose text may lose a trailing zero, or a kind a dialect's Text asks about
+	Kind string // decimal, whose text may lose a trailing zero, unequal, which = can't compare, or a kind a dialect's Text asks about
 	Type string
 	// Values are the values' text on Postgres, and SQL expressions elsewhere.
 	Values []string
@@ -24,6 +25,7 @@ type Place struct {
 	Name, Read, Write string
 	Want              string // the column of in_ that Read returns, or the document
 	Got               string // where Write stores it, as table.column
+	Only              string // the codecs it's in alone, where that isn't all of them
 }
 
 // Dialect is a database's types.
@@ -44,10 +46,16 @@ type Dialect struct {
 // Database is the name of a mode's database.
 func Database(mode string) string { return "reylo_go_matrix_" + mode }
 
-// Codecs are the Go types a project names, one name for the set.
+// Codecs are the Go types a project names, one name for the set, and its other settings.
 type Codecs struct {
-	Name  string
-	Types map[string]string
+	Name     string
+	Types    map[string]string
+	Settings string
+}
+
+// In are the places of a case in a set of codecs.
+func (d *Dialect) In(set string, c Case) []Place {
+	return slices.DeleteFunc(d.Places(c), func(p Place) bool { return p.Only != "" && p.Only != set })
 }
 
 // Entry is a case in a place, with the queries generated for it: nil for one the generator refused.
@@ -110,6 +118,10 @@ create domain dday as date;
 create domain host as inet;
 create domain hw as macaddr;
 create type mood as enum ('sad', 'ok, "fine"', 'NULL', '');
+create type temps as range (subtype = float8, multirange_type_name = temps_set);
+create extension if not exists hstore;
+create extension if not exists ltree;
+create extension if not exists citext;
 `,
 	Cases: []Case{
 		{"smallint", "", "smallint", []string{"0", "-32768", "32767"}},
@@ -152,14 +164,36 @@ create type mood as enum ('sad', 'ok, "fine"', 'NULL', '');
 		{"tsrange", "", "tsrange", []string{"[2026-01-01 00:00,2026-02-01 00:00)"}},
 		{"tstzrange", "", "tstzrange", []string{"[2026-01-01 00:00+00,2026-02-01 00:00+00)", "[2026-01-01 00:00+00,)"}},
 		{"nummultirange", "decimal", "nummultirange", []string{"{[1.5,2.5),[3,4)}", "{}"}},
-		{"point", "point", "point", []string{"(1,2)"}},
-		{"varbit", "", "varbit", []string{"101", ""}},
-		{"tsvector", "", "tsvector", []string{"'a':1"}},
+		{"temps", "", "temps", []string{"[1.5,2.5)", "empty", "(,Infinity]"}},
+		{"temps_set", "", "temps_set", []string{"{[1.5,2.5),[3,4)}", "{}"}},
+		{"point", "unequal", "point", []string{"(1,2.5)", "(-1e-300,Infinity)"}},
+		{"line", "unequal", "line", []string{"{1,2,3}"}},
+		{"lseg", "unequal", "lseg", []string{"[(1,2),(3,4)]"}},
+		{"box", "unequal", "box", []string{"(3,4),(1,2)"}},
+		{"path", "unequal", "path", []string{"((1,2),(3,4))", "[(1,2),(3,4)]"}},
+		{"polygon", "unequal", "polygon", []string{"((1,2),(3,4),(5,6))"}},
+		{"circle", "unequal", "circle", []string{"<(1,2),3>"}},
+		{"bits", "", "bit(3)", []string{"101"}},
+		{"varbit", "", "varbit", []string{"1011011101", ""}},
+		{"tsvector", "", "tsvector", []string{"'a':1 'b c':2A", ""}},
+		{"tsquery", "", "tsquery", []string{"'a' & !'b'"}},
+		{"xml", "unequal", "xml", []string{"<a b=\"1\">c, d</a>", "text"}},
+		{"pg_lsn", "", "pg_lsn", []string{"16/B374D848"}},
+		{"jsonpath", "unequal", "jsonpath", []string{"$.\"a\"[*]"}},
+		{"hstore", "", "hstore", []string{`"a"=>"1", "b"=>NULL, "c \"d\""=>"e, f"`, ""}},
+		{"ltree", "", "ltree", []string{"a.b.c", ""}},
+		{"citext", "", "citext", []string{"Ab", ""}},
+		{"xid8", "", "xid8", []string{"18446744073709551615"}},
+		{"regclass", "", "regclass", []string{"pg_class"}},
+		{"name", "", "name", []string{"a b"}},
+		{"onechar", "", `"char"`, []string{"a"}},
+		{"tid", "", "tid", []string{"(1,2)"}},
 	},
 	Codecs: []Codecs{
 		{Name: "defaults"},
-		{"library", map[string]string{"decimal": shopspring, "uuid": "uuid.UUID", "date": civil + "Date", "time": civil + "Time", "datetime": civil + "DateTime", "instant": pgtype + "Timestamptz", "duration": "time.Duration", "inet": "net/netip.Addr"}},
-		{"exact", map[string]string{"decimal": "string", "date": pgtype + "Date", "datetime": pgtype + "Timestamp"}},
+		{"library", map[string]string{"decimal": shopspring, "uuid": "uuid.UUID", "date": civil + "Date", "time": civil + "Time", "datetime": civil + "DateTime", "instant": pgtype + "Timestamptz", "duration": "time.Duration", "inet": "net/netip.Addr"}, ""},
+		{"exact", map[string]string{"decimal": "string", "date": pgtype + "Date", "datetime": pgtype + "Timestamp"}, ""},
+		{"nested", nil, "allow_nested_arrays: true\n"},
 	},
 	Literal: func(c Case, v string) string {
 		v = "'" + strings.ReplaceAll(v, "'", "''") + "'"
@@ -170,10 +204,10 @@ create type mood as enum ('sad', 'ok, "fine"', 'NULL', '');
 		return v + "::" + c.Type
 	},
 	Columns: func(c Case) string {
-		return fmt.Sprintf(", a %s[] not null, c r_%s not null, ca r_%[2]s[] not null", c.Type, c.Name)
+		return fmt.Sprintf(", a %s[] not null, d %[1]s[] not null, c r_%s not null, ca r_%[2]s[] not null", c.Type, c.Name)
 	},
 	Row: func(c Case, v string, null bool) string {
-		return fmt.Sprintf("%s, array[%s,%[2]s]::%s[], row(%[2]s, array[%[2]s,null]::%[3]s[], null)::r_%s, array[row(%[2]s, null, 1)::r_%[4]s, null]::r_%[4]s[]", plainRow(c, v, null), v, c.Type, c.Name)
+		return fmt.Sprintf("%s, array[%s,%[2]s]::%s[], array[array[%[2]s,%[2]s],array[%[2]s,null]]::%[3]s[], row(%[2]s, array[%[2]s,null]::%[3]s[], null)::r_%s, array[row(%[2]s, null, 1)::r_%[4]s, null]::r_%[4]s[]", plainRow(c, v, null), v, c.Type, c.Name)
 	},
 	Text: func(_ Case, column string) string { return "(" + column + ")::text" },
 	Places: func(c Case) []Place {
@@ -182,20 +216,21 @@ create type mood as enum ('sad', 'ok, "fine"', 'NULL', '');
 			return fmt.Sprintf("select id, %s as v from %s where id = :id", column, in)
 		}
 		places := []Place{
-			{"column", read("v"), fmt.Sprintf("insert into nn_%s (id, v) values (:id, :v)", n), "v", "nn_" + n + ".v"},
-			{"nullable", read("w"), fmt.Sprintf("insert into out_%s (id, v) values (:id, :v)", n), "w", "out_" + n + ".v"},
-			{"array", read("a"), fmt.Sprintf("insert into out_%s (id, a) values (:id, :v)", n), "a", "out_" + n + ".a"},
-			{"composite", read("c"), fmt.Sprintf("insert into out_%s (id, c) values (:id, :v)", n), "c", "out_" + n + ".c"},
-			{"composites", read("ca"), fmt.Sprintf("insert into out_%s (id, ca) values (:id, :v)", n), "ca", "out_" + n + ".ca"},
-			{"row", read("v"), fmt.Sprintf("insert into nn_%s (id, v) select :id::int, p.v from :p::row(v %s not null) p", n, c.Type), "v", "nn_" + n + ".v"},
-			{"rows", fmt.Sprintf("select id, w as v, a from %s where id = :id", in), fmt.Sprintf("insert into out_%s (id, v, a) select p.id, p.v, p.a from :p::rows(id int not null, v %s, a %[2]s[]) p", n, c.Type), "row(w, a)", "out_" + n + ".row(v, a)"},
-			{"json", read("json_build_object('x', v, 'y', a, 'n', null::int)"), "", "json_build_object('x', v, 'y', a, 'n', null::int)", ""},
-			{"jsonrow", read("to_jsonb(c)"), "", "to_jsonb(c)", ""},
+			{"column", read("v"), fmt.Sprintf("insert into nn_%s (id, v) values (:id, :v)", n), "v", "nn_" + n + ".v", ""},
+			{"nullable", read("w"), fmt.Sprintf("insert into out_%s (id, v) values (:id, :v)", n), "w", "out_" + n + ".v", ""},
+			{"array", read("a"), fmt.Sprintf("insert into out_%s (id, a) values (:id, :v)", n), "a", "out_" + n + ".a", ""},
+			{"dimensions", read("d"), fmt.Sprintf("insert into out_%s (id, d) values (:id, :v)", n), "d", "out_" + n + ".d", "nested"},
+			{"composite", read("c"), fmt.Sprintf("insert into out_%s (id, c) values (:id, :v)", n), "c", "out_" + n + ".c", ""},
+			{"composites", read("ca"), fmt.Sprintf("insert into out_%s (id, ca) values (:id, :v)", n), "ca", "out_" + n + ".ca", ""},
+			{"row", read("v"), fmt.Sprintf("insert into nn_%s (id, v) select :id::int, p.v from :p::row(v %s not null) p", n, c.Type), "v", "nn_" + n + ".v", ""},
+			{"rows", fmt.Sprintf("select id, w as v, a from %s where id = :id", in), fmt.Sprintf("insert into out_%s (id, v, a) select p.id, p.v, p.a from :p::rows(id int not null, v %s, a %[2]s[]) p", n, c.Type), "row(w, a)", "out_" + n + ".row(v, a)", ""},
+			{"json", read("json_build_object('x', v, 'y', a, 'n', null::int)"), "", "json_build_object('x', v, 'y', a, 'n', null::int)", "", ""},
+			{"jsonrow", read("to_jsonb(c)"), "", "to_jsonb(c)", "", ""},
 		}
-		if c.Kind != "geometry" && c.Kind != "point" {
+		if c.Kind != "geometry" && c.Kind != "unequal" {
 			places = append(places,
-				Place{"compared", read("v"), fmt.Sprintf("insert into nn_%s (id, v) select id, v from %s where id = :id and v = :v", n, in), "v", "nn_" + n + ".v"},
-				Place{"any", read("a"), fmt.Sprintf("insert into nn_%s (id, v) select id, v from %s where id = :id and v = any(:v)", n, in), "v", "nn_" + n + ".v"})
+				Place{"compared", read("v"), fmt.Sprintf("insert into nn_%s (id, v) select id, v from %s where id = :id and v = :v", n, in), "v", "nn_" + n + ".v", ""},
+				Place{"any", read("a"), fmt.Sprintf("insert into nn_%s (id, v) select id, v from %s where id = :id and v = any(:v)", n, in), "v", "nn_" + n + ".v", ""})
 		}
 		return places
 	},
@@ -208,16 +243,16 @@ func singly(c Case, document, as string) []Place {
 		return fmt.Sprintf("select id, %s as v from %s where id = :id", column, in)
 	}
 	places := []Place{
-		{"column", read("v"), fmt.Sprintf("insert into nn_%s (id, v) values (:id, :v)", n), "v", "nn_" + n + ".v"},
-		{"nullable", read("w"), fmt.Sprintf("insert into out_%s (id, v) values (:id, :v)", n), "w", "out_" + n + ".v"},
-		{"row", read("v"), fmt.Sprintf("insert into nn_%s (id, v) select id, v from :p::row(id int not null, v %s not null)%s", n, c.Type, as), "v", "nn_" + n + ".v"},
-		{"rows", read("w"), fmt.Sprintf("insert into out_%s (id, v) select id, v from :p::rows(id int not null, v %s)%s", n, c.Type, as), "w", "out_" + n + ".v"},
+		{"column", read("v"), fmt.Sprintf("insert into nn_%s (id, v) values (:id, :v)", n), "v", "nn_" + n + ".v", ""},
+		{"nullable", read("w"), fmt.Sprintf("insert into out_%s (id, v) values (:id, :v)", n), "w", "out_" + n + ".v", ""},
+		{"row", read("v"), fmt.Sprintf("insert into nn_%s (id, v) select id, v from :p::row(id int not null, v %s not null)%s", n, c.Type, as), "v", "nn_" + n + ".v", ""},
+		{"rows", read("w"), fmt.Sprintf("insert into out_%s (id, v) select id, v from :p::rows(id int not null, v %s)%s", n, c.Type, as), "w", "out_" + n + ".v", ""},
 	}
 	if document != "" {
-		places = append(places, Place{"json", read(document), "", document, ""})
+		places = append(places, Place{"json", read(document), "", document, "", ""})
 	}
 	if c.Kind != "geometry" {
-		places = append(places, Place{"compared", read("v"), fmt.Sprintf("insert into nn_%s (id, v) select id, v from %s where id = :id and v = :v", n, in), "v", "nn_" + n + ".v"})
+		places = append(places, Place{"compared", read("v"), fmt.Sprintf("insert into nn_%s (id, v) select id, v from %s where id = :id and v = :v", n, in), "v", "nn_" + n + ".v", ""})
 	}
 	return places
 }
@@ -252,7 +287,7 @@ var mysql = &Dialect{
 	},
 	Codecs: []Codecs{
 		{Name: "defaults"},
-		{"library", map[string]string{"decimal": shopspring, "uuid": "uuid.UUID", "date": civil + "Date", "datetime": civil + "DateTime"}},
+		{"library", map[string]string{"decimal": shopspring, "uuid": "uuid.UUID", "date": civil + "Date", "datetime": civil + "DateTime"}, ""},
 	},
 	Literal: written,
 	Text: func(c Case, column string) string {
@@ -282,7 +317,7 @@ var sqlite = &Dialect{
 	},
 	Codecs: []Codecs{
 		{Name: "defaults"},
-		{"library", map[string]string{"uuid": "uuid.UUID", "date": civil + "Date", "datetime": civil + "DateTime"}},
+		{"library", map[string]string{"uuid": "uuid.UUID", "date": civil + "Date", "datetime": civil + "DateTime"}, ""},
 	},
 	Literal: written,
 	Text:    func(_ Case, column string) string { return fmt.Sprintf("typeof(%s) || ' ' || quote(%[1]s)", column) },
@@ -329,7 +364,7 @@ var sqlserver = &Dialect{
 	},
 	Codecs: []Codecs{
 		{Name: "defaults"},
-		{"library", map[string]string{"decimal": shopspring, "uuid": "uuid.UUID", "date": civil + "Date", "time": civil + "Time", "datetime": civil + "DateTime"}},
+		{"library", map[string]string{"decimal": shopspring, "uuid": "uuid.UUID", "date": civil + "Date", "time": civil + "Time", "datetime": civil + "DateTime"}, ""},
 	},
 	Literal: written,
 	Text: func(c Case, column string) string {
@@ -340,6 +375,8 @@ var sqlserver = &Dialect{
 		return fmt.Sprintf("convert(nvarchar(200), %s, %d)", column, style)
 	},
 	Places: func(c Case) []Place {
-		return singly(c, fmt.Sprintf("(select i.v, i.w from in_%s i where i.id = in_%[1]s.id for json path, include_null_values, without_array_wrapper)", c.Name), " as r")
+		// SQL Server takes no ::row(…) or ::rows(…).
+		places := singly(c, fmt.Sprintf("(select i.v, i.w from in_%s i where i.id = in_%[1]s.id for json path, include_null_values)", c.Name), "")
+		return slices.DeleteFunc(places, func(p Place) bool { return p.Name == "row" || p.Name == "rows" })
 	},
 }

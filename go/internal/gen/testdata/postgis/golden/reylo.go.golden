@@ -277,9 +277,22 @@ func reyloOrEmpty[S ~[]E, E any](s S) S {
 	return s
 }
 
-// reyloReadColons reads an array of a type whose elements' text needs no quotes, with a colon between them, as
-// PostGIS writes one.
-func reyloReadColons[T any](read func(int16, []byte, *T) error) func(int16, []byte, *[]T) error {
+// reyloReadGeometry reads a geometry as PostGIS sends it, its EWKB, nil for a null.
+func reyloReadGeometry(format int16, src []byte, dst *[]byte) (err error) {
+	switch {
+	case src == nil:
+		*dst = nil
+	case format == pgtype.BinaryFormatCode:
+		*dst = bytes.Clone(src)
+	default:
+		*dst, err = hex.DecodeString(string(src))
+	}
+	return err
+}
+
+// reyloReadJoined reads an array of a type whose elements' text needs no quotes, with by between them: a colon,
+// as PostGIS writes one, or a box's semicolon.
+func reyloReadJoined[T any](by string, read func(int16, []byte, *T) error) func(int16, []byte, *[]T) error {
 	return func(format int16, src []byte, dst *[]T) error {
 		if format == pgtype.BinaryFormatCode || src == nil || string(src) == "{}" {
 			return reyloReadList(read)(format, src, dst)
@@ -287,7 +300,7 @@ func reyloReadColons[T any](read func(int16, []byte, *T) error) func(int16, []by
 		if strings.HasPrefix(string(src), "{{") || strings.HasPrefix(string(src), "[") {
 			return errors.New("reylo: the array has two dimensions or a lower bound of its own, where its Go type has neither")
 		}
-		texts := strings.Split(strings.Trim(string(src), "{}"), ":")
+		texts := strings.Split(strings.Trim(string(src), "{}"), by)
 		list := make([]T, len(texts))
 		for i, text := range texts {
 			element := []byte(text)
@@ -301,19 +314,6 @@ func reyloReadColons[T any](read func(int16, []byte, *T) error) func(int16, []by
 		*dst = list
 		return nil
 	}
-}
-
-// reyloReadGeometry reads a geometry as PostGIS sends it, its EWKB, nil for a null.
-func reyloReadGeometry(format int16, src []byte, dst *[]byte) (err error) {
-	switch {
-	case src == nil:
-		*dst = nil
-	case format == pgtype.BinaryFormatCode:
-		*dst = bytes.Clone(src)
-	default:
-		*dst, err = hex.DecodeString(string(src))
-	}
-	return err
 }
 
 // reyloReadList reads an array, each element through read.
@@ -463,8 +463,17 @@ func (u reyloUnwritten) Value() (driver.Value, error) { return nil, u.err }
 // GoString is how pgx names the value beside its error.
 func (u reyloUnwritten) GoString() string { return "a value" }
 
-// reyloWriteColons writes such an array, or a null for a nil slice.
-func reyloWriteColons[T any](write func(T) (*string, error)) func([]T) (*string, error) {
+// reyloWriteGeometry writes a geometry's EWKB, or a null for nil.
+func reyloWriteGeometry(v []byte) (*string, error) {
+	if v == nil {
+		return nil, nil
+	}
+	s := hex.EncodeToString(v)
+	return &s, nil
+}
+
+// reyloWriteJoined writes such an array, or a null for a nil slice.
+func reyloWriteJoined[T any](by string, write func(T) (*string, error)) func([]T) (*string, error) {
 	return func(list []T) (*string, error) {
 		if list == nil {
 			return nil, nil
@@ -479,16 +488,7 @@ func reyloWriteColons[T any](write func(T) (*string, error)) func([]T) (*string,
 				texts[i] = *text
 			}
 		}
-		s := "{" + strings.Join(texts, ":") + "}"
+		s := "{" + strings.Join(texts, by) + "}"
 		return &s, nil
 	}
-}
-
-// reyloWriteGeometry writes a geometry's EWKB, or a null for nil.
-func reyloWriteGeometry(v []byte) (*string, error) {
-	if v == nil {
-		return nil, nil
-	}
-	s := hex.EncodeToString(v)
-	return &s, nil
 }

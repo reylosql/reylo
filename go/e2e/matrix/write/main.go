@@ -59,7 +59,7 @@ func write(ctx context.Context, name, server string) error {
 		dir := filepath.Join(root, c.Name)
 		imports = append(imports, fmt.Sprintf("\t%q", "github.com/reylosql/reylo/go/e2e/matrixdb/"+name+"/"+c.Name))
 		for _, k := range d.Cases {
-			for _, p := range d.Places(k) {
+			for _, p := range d.In(c.Name, k) {
 				at := filepath.Join(dir, k.Name+"_"+p.Name)
 				entries = append(entries, fmt.Sprintf("\t{%q, %q, %q, %s, %s},", c.Name, k.Name, p.Name, query(c.Name, at+"_read.sql.go"), query(c.Name, at+"_write.sql.go")))
 			}
@@ -74,16 +74,19 @@ func statements(d *matrix.Dialect, c matrix.Codecs, dir, u string) error {
 	if err := os.Mkdir(dir, 0o755); err != nil {
 		return err
 	}
-	project := "sqlcommenter: true\n"
+	project := c.Settings
 	if len(c.Types) > 0 {
-		project = "go:\n  codecs:\n"
+		project += "go:\n  codecs:\n"
 		for _, kind := range slices.Sorted(maps.Keys(c.Types)) {
 			project += "    " + kind + ": " + c.Types[kind] + "\n"
 		}
 	}
+	if project == "" {
+		project = "{}\n"
+	}
 	files := map[string]string{".reylo.yaml": project}
 	for _, k := range d.Cases {
-		for _, p := range d.Places(k) {
+		for _, p := range d.In(c.Name, k) {
 			files[k.Name+"_"+p.Name+"_read.sql"] = p.Read + "\n"
 			if p.Write != "" {
 				files[k.Name+"_"+p.Name+"_write.sql"] = p.Write + "\n"

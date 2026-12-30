@@ -19,6 +19,9 @@ type Codecs struct {
 	Instant  string `json:"instant"`
 	Duration string `json:"duration"`
 	Inet     string `json:"inet"`
+
+	// Nested is allow_nested_arrays: a Postgres array is read and written with its dimensions.
+	Nested bool `json:"-"`
 }
 
 const (

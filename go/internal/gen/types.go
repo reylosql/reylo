@@ -193,9 +193,9 @@ func (m *mapper) slotType(s Slot, at place) (string, error) {
 	return t, nil
 }
 
-// isSlice says whether a Go type is a slice, whose nil is the null.
+// isSlice says whether a Go type is a slice, or pgx's map of an hstore, whose nil is the null.
 func isSlice(goType string) bool {
-	return strings.HasPrefix(goType, "[]") || strings.HasPrefix(goType, "pgtype.Multirange[")
+	return strings.HasPrefix(goType, "[]") || strings.HasPrefix(goType, "pgtype.Multirange[") || goType == hstore
 }
 
 func (m *mapper) goType(t *Type, at place) (string, error) {
@@ -222,12 +222,8 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		if g, ok := m.inDocument(t); ok {
 			return g, nil
 		}
-	} else if m.pkg.target == pgx && postgresText(t) && t.Kind != "integer" && t.Kind != "geometry" && t.network() == "" && !isVector(t) && !m.pkg.money(t) {
-		// pgx has no codec for most of these, or one that fills its own types alone.
-		if at.member {
-			return "string", nil
-		}
-		return "", fmt.Errorf("%s is %s: %s", at.where, t.Label, m.pkg.asText())
+	} else if g := m.pkg.builtIn(t); g != "" {
+		return m.file.named(g), nil
 	}
 	if c := m.pkg.codec(t); c != "" {
 		return m.file.named(c), nil
@@ -291,10 +287,14 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 			// database/sql reads no array but MySQL's SET, whose members it splits.
 			break
 		}
-		if m.wired(t) && !at.inJSON && nested(t) {
+		if m.wired(t) && !at.inJSON && nested(t) && !m.pkg.deep(t) {
 			return "", fmt.Errorf("%s is an array of arrays, which has no Go type here: read it as JSON, with to_jsonb(...) in the statement", at.where)
 		}
 		el := *t.Element
+		deep := m.pkg.deep(t)
+		for deep && el.Type != nil && m.pkg.deep(el.Type) && el.Type.Element != nil {
+			el = *el.Type.Element
+		}
 		if at.param {
 			// A slice bound as a parameter holds no nulls.
 			el.Nullable = false
@@ -303,10 +303,13 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		if err != nil {
 			return "", err
 		}
+		if deep {
+			m.file.imports[pgtypePath] = true
+			return "pgtype.Array[" + inner + "]", nil
+		}
 		return "[]" + inner, nil
 	case "range", "multirange":
-		// pgx knows Postgres's own alone.
-		if m.pkg.target != pgx || t.Subtype == nil || strings.Contains(t.Label, ".") {
+		if m.pkg.target != pgx || t.Subtype == nil {
 			break
 		}
 		bound, err := m.goType(t.Subtype, at.inside(at.name, "each bound of "+at.where))
@@ -333,9 +336,7 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		inner.inJSON, inner.written, inner.param, inner.member = true, at.written || at.param, false, false
 		return m.schemaType(t.Schema, inner)
 	case "unknown":
-		if at.param {
-			break
-		}
+		// A parameter nothing types is one only where the project file says allow_untyped_params.
 		if at.inJSON {
 			m.file.imports["encoding/json"] = true
 			return "json.RawMessage", nil
@@ -529,6 +530,38 @@ func structured(t *Type) bool {
 // isSet says whether t is MySQL's SET, which its label names: a distinct array of its members.
 func isSet(t *Type) bool {
 	return t.Kind == "array" && t.Label == "set"
+}
+
+// hstore is pgx's type of one, a map whose values may be null.
+const hstore = "pgtype.Hstore"
+
+// pgxTypes are pgx's own types for those of Postgres's it holds that Go has none for.
+var pgxTypes = map[string]string{
+	"point": "Point", "line": "Line", "lseg": "Lseg", "box": "Box", "path": "Path", "polygon": "Polygon", "circle": "Circle", "bit": "Bits", "varbit": "Bits",
+}
+
+// builtIn is the Go type of a type of Postgres's, or of an extension's, that has none by its kind: pgx's, or
+// its text, as the other languages have it.
+func (p *pkg) builtIn(t *Type) string {
+	switch {
+	case p.target != pgx:
+		return ""
+	case pgxTypes[t.Label] != "":
+		return pgtypePath + "." + pgxTypes[t.Label]
+	case t.Kind == "map" && strings.HasSuffix(t.Label, "hstore"):
+		return pgtypePath + ".Hstore"
+	case t.Kind == "integer" || t.Kind == "geometry" || t.Label == "void" || t.network() != "" || isVector(t) || p.money(t):
+		return ""
+	case postgresText(t) || t.Kind == "opaque" || t.Kind == "xml":
+		return "string"
+	}
+	return ""
+}
+
+// deep says whether t is a Postgres array read whatever its dimensions, as allow_nested_arrays has every one
+// but a row parameter's rows.
+func (p *pkg) deep(t *Type) bool {
+	return p.codecs.Nested && p.target == pgx && t.Kind == "array" && !structured(t) && !isVector(t) && !postgresText(t) && joiner(t) == ""
 }
 
 // postgresText says whether Postgres writes a value of t inside a JSON document as its text, where

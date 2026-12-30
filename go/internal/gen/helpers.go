@@ -1380,9 +1380,9 @@ func reyloWriteGeometry(v []byte) (*string, error) {
 	return &s, nil
 }
 `},
-	"reyloReadColons": {imports: []string{"errors", "fmt", "strings", pgtypePath}, needs: []string{"reyloReadList"}, src: `// reyloReadColons reads an array of a type whose elements' text needs no quotes, with a colon between them, as
-// PostGIS writes one.
-func reyloReadColons[T any](read func(int16, []byte, *T) error) func(int16, []byte, *[]T) error {
+	"reyloReadJoined": {imports: []string{"errors", "fmt", "strings", pgtypePath}, needs: []string{"reyloReadList"}, src: `// reyloReadJoined reads an array of a type whose elements' text needs no quotes, with by between them: a colon,
+// as PostGIS writes one, or a box's semicolon.
+func reyloReadJoined[T any](by string, read func(int16, []byte, *T) error) func(int16, []byte, *[]T) error {
 	return func(format int16, src []byte, dst *[]T) error {
 		if format == pgtype.BinaryFormatCode || src == nil || string(src) == "{}" {
 			return reyloReadList(read)(format, src, dst)
@@ -1390,7 +1390,7 @@ func reyloReadColons[T any](read func(int16, []byte, *T) error) func(int16, []by
 		if strings.HasPrefix(string(src), "{{") || strings.HasPrefix(string(src), "[") {
 			return errors.New("reylo: the array has two dimensions or a lower bound of its own, where its Go type has neither")
 		}
-		texts := strings.Split(strings.Trim(string(src), "{}"), ":")
+		texts := strings.Split(strings.Trim(string(src), "{}"), by)
 		list := make([]T, len(texts))
 		for i, text := range texts {
 			element := []byte(text)
@@ -1406,8 +1406,8 @@ func reyloReadColons[T any](read func(int16, []byte, *T) error) func(int16, []by
 	}
 }
 `},
-	"reyloWriteColons": {imports: []string{"fmt", "strings"}, src: `// reyloWriteColons writes such an array, or a null for a nil slice.
-func reyloWriteColons[T any](write func(T) (*string, error)) func([]T) (*string, error) {
+	"reyloWriteJoined": {imports: []string{"fmt", "strings"}, src: `// reyloWriteJoined writes such an array, or a null for a nil slice.
+func reyloWriteJoined[T any](by string, write func(T) (*string, error)) func([]T) (*string, error) {
 	return func(list []T) (*string, error) {
 		if list == nil {
 			return nil, nil
@@ -1422,8 +1422,160 @@ func reyloWriteColons[T any](write func(T) (*string, error)) func([]T) (*string,
 				texts[i] = *text
 			}
 		}
-		s := "{" + strings.Join(texts, ":") + "}"
+		s := "{" + strings.Join(texts, by) + "}"
 		return &s, nil
+	}
+}
+`},
+	"reyloReadArray": {imports: []string{"fmt", pgtypePath}, needs: []string{"reyloAs"}, src: `// reyloReadArray reads an array of any dimensions, each element through read.
+func reyloReadArray[T any](read func(int16, []byte, *T) error) func(int16, []byte, *pgtype.Array[T]) error {
+	return func(format int16, src []byte, dst *pgtype.Array[T]) error {
+		*dst = pgtype.Array[T]{}
+		if src == nil {
+			return nil
+		}
+		m := reyloMaps.Get().(*pgtype.Map)
+		defer reyloMaps.Put(m)
+		var elements [][]byte
+		if format == pgtype.BinaryFormatCode {
+			var own pgtype.Array[[]byte]
+			if err := m.Scan(pgtype.ByteaArrayOID, format, src, &own); err != nil {
+				return err
+			}
+			elements, dst.Dims = own.Elements, own.Dims
+		} else {
+			var own pgtype.Array[*string]
+			if err := m.Scan(pgtype.TextArrayOID, format, src, &own); err != nil {
+				return err
+			}
+			dst.Dims = own.Dims
+			for _, s := range own.Elements {
+				var element []byte
+				if s != nil {
+					element = []byte(*s)
+				}
+				elements = append(elements, element)
+			}
+		}
+		dst.Elements, dst.Valid = make([]T, len(elements)), true
+		for i, element := range elements {
+			if err := read(format, element, &dst.Elements[i]); err != nil {
+				return fmt.Errorf("element %d: %w", i+1, err)
+			}
+		}
+		return nil
+	}
+}
+`},
+	"reyloWriteArray": {imports: []string{"fmt", pgtypePath}, needs: []string{"reyloTextOf"}, src: `// reyloWriteArray writes an array of any dimensions, each element through write. One with no Dims has one.
+func reyloWriteArray[T any](write func(T) (*string, error)) func(pgtype.Array[T]) (*string, error) {
+	return func(v pgtype.Array[T]) (*string, error) {
+		if !v.Valid {
+			return nil, nil
+		}
+		texts := pgtype.Array[*string]{Elements: make([]*string, len(v.Elements)), Dims: v.Dims, Valid: true}
+		for i, element := range v.Elements {
+			s, err := write(element)
+			if err != nil {
+				return nil, fmt.Errorf("element %d: %w", i+1, err)
+			}
+			texts.Elements[i] = s
+		}
+		if len(v.Dims) == 0 && len(v.Elements) > 0 {
+			texts.Dims = []pgtype.ArrayDimension{{Length: int32(len(v.Elements)), LowerBound: 1}}
+		}
+		held := int32(1)
+		for _, d := range texts.Dims {
+			held *= d.Length
+		}
+		if len(texts.Dims) > 0 && int(held) != len(v.Elements) {
+			return nil, fmt.Errorf("the array's dimensions hold %d elements, and it has %d", held, len(v.Elements))
+		}
+		return reyloTextOf[pgtype.Array[*string]]("_text")(texts)
+	}
+}
+`},
+	"reyloReadHstore": {imports: []string{pgtypePath}, src: `// reyloReadHstore reads an hstore, nil for a null.
+func reyloReadHstore(format int16, src []byte, dst *pgtype.Hstore) error {
+	*dst = nil
+	if src == nil {
+		return nil
+	}
+	if format == pgtype.BinaryFormatCode {
+		return pgtype.HstoreCodec{}.PlanScan(nil, 0, format, dst).Scan(src, dst)
+	}
+	return dst.Scan(string(src))
+}
+`},
+	"reyloWriteHstore": {src: `// reyloWriteHstore writes an hstore, or a null for nil.
+func reyloWriteHstore(v pgtype.Hstore) (*string, error) {
+	s, err := v.Value()
+	if err != nil || s == nil {
+		return nil, err
+	}
+	text := s.(string)
+	return &text, nil
+}
+`, imports: []string{pgtypePath}},
+	"reyloOrEmptyHstore": {imports: []string{pgtypePath}, src: `// reyloOrEmptyHstore is h, or an empty one for nil, which a parameter that takes no null binds as empty.
+func reyloOrEmptyHstore(h pgtype.Hstore) pgtype.Hstore {
+	if h == nil {
+		return pgtype.Hstore{}
+	}
+	return h
+}
+`},
+	"reyloFillHstore": {imports: []string{pgtypePath}, needs: []string{"reyloOrEmptyHstore"}, src: `// reyloFillHstore is a pointer to an hstore, an empty one where it points to nil, which is no null.
+func reyloFillHstore(h *pgtype.Hstore) *pgtype.Hstore {
+	if h == nil {
+		return nil
+	}
+	filled := reyloOrEmptyHstore(*h)
+	return &filled
+}
+`},
+	"reyloReadText": {imports: []string{"errors", "fmt", pgtypePath}, needs: []string{"reyloAs"}, src: `// reyloReadText reads a value of a type Go has none for as its text, of a type named as Postgres names it.
+func reyloReadText(name string) func(int16, []byte, *string) error {
+	return func(format int16, src []byte, dst *string) error {
+		if src == nil {
+			return errors.New("reylo: NULL read into a string inferred never to be NULL")
+		}
+		if format == pgtype.TextFormatCode {
+			*dst = string(src)
+			return nil
+		}
+		m := reyloMaps.Get().(*pgtype.Map)
+		defer reyloMaps.Put(m)
+		t, ok := m.TypeForName(name)
+		if !ok {
+			return fmt.Errorf("reylo: %s arrived in binary, which nothing here reads: cast it to text in the statement", name)
+		}
+		v, err := t.Codec.DecodeDatabaseSQLValue(m, t.OID, format, src)
+		if b, ok := v.([]byte); ok {
+			v = string(b)
+		}
+		*dst = fmt.Sprint(v)
+		return err
+	}
+}
+`},
+	"reyloReadRange": {imports: []string{pgtypePath}, needs: []string{"reyloAs"}, src: `// reyloReadRange reads a range the database defines, or a multirange of one, whose bounds are of a type pgx knows
+// by name. Each map is told of the two once, by names and numbers no type of the database's has there.
+func reyloReadRange[T any](bound string, many bool) func(int16, []byte, *T) error {
+	return func(format int16, src []byte, dst *T) error {
+		m := reyloMaps.Get().(*pgtype.Map)
+		defer reyloMaps.Put(m)
+		element, _ := m.TypeForName(bound)
+		one, all := 1<<31|element.OID, 3<<30|element.OID
+		if _, ok := m.TypeForOID(all); !ok {
+			own := &pgtype.Type{Name: "ranges of " + bound, OID: one, Codec: &pgtype.RangeCodec{ElementType: element}}
+			m.RegisterType(own)
+			m.RegisterType(&pgtype.Type{Name: "multiranges of " + bound, OID: all, Codec: &pgtype.MultirangeCodec{ElementType: own}})
+		}
+		if many {
+			return m.Scan(all, format, src, dst)
+		}
+		return m.Scan(one, format, src, dst)
 	}
 }
 `},
