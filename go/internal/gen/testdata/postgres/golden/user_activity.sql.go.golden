@@ -38,7 +38,8 @@ func (q UserActivityQuery) All(ctx context.Context, db DBTX) iter.Seq2[UserActiv
 	return reyloEach(ctx, db, userActivitySQL, []any{q.UserID, q.Pattern}, scanUserActivityRow)
 }
 
-// Queue adds the statement to a batch. Its result is there once the batch's results are closed.
+// Queue adds the statement to a batch. Its result is there once the batch's results are closed. pgx reads
+// the parameters as it sends the batch, so change nothing they point to before then.
 func (q UserActivityQuery) Queue(b *pgx.Batch) *Queued[[]UserActivityRow] {
 	r := new(Queued[[]UserActivityRow])
 	b.Queue(userActivitySQL, q.UserID, q.Pattern).Query(func(rows pgx.Rows) error {
