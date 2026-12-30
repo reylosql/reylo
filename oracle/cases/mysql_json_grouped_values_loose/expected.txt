@@ -8,7 +8,7 @@ agg_outer_row_bare_ungrouped.sql: one () -> { n: bigint, o: json? }
 agg_outer_row_grouped.sql: one () -> { n: bigint, o: json? }
 agg_outer_row_having.sql: at_most_one () -> { id: int?, o: json? }
 agg_outer_row_in_object.sql: one () -> { o: json? }
-arrayagg_arg_sub_rowless.sql: one () -> { o: json { n: bigint, a: ({ c: bigint, k: varchar(≤20)? })[]? } }
+arrayagg_arg_sub_rowless.sql: one () -> { o: json { n: bigint, a: ({ c: bigint, k: varchar(≤20) })[]? } }
 arrayagg_arg_sub_rowless_outer.sql: many () -> { id: int?, o: json? }
 arrayagg_only_sub_corr.sql: many () -> { id: int, o: json { name: varchar(≤20)?, x: varchar?, a: int[]? } }
 arrayagg_only_top.sql: one () -> { o: json { name: varchar(≤20)?, x: varchar?, a: int[]? } }
