@@ -4,6 +4,7 @@
 //! release; it is fetched once per machine from Go's module proxy, checked against the hash Go's
 //! public checksum database recorded for it, and kept in the user's cache.
 
+use crate::terminal::Stream;
 use reylo_engine::cache;
 use sha2::{Digest, Sha256};
 use std::collections::BTreeMap;
@@ -99,9 +100,10 @@ fn go_mod(text: &str) -> Vec<String> {
     required.into_iter().filter_map(release).filter_map(|v| v.strip_prefix('v').map(String::from)).collect()
 }
 
-/// The `turso` crate, taken from a registry or git: one taken by path has no release to match.
+/// The engine's own crate, which Cargo may lock at a later release than the `turso` crate that asks for
+/// it, taken from a registry or git: one taken by path has no release to match.
 fn cargo_lock(text: &str) -> Vec<String> {
-    packages(text, "turso").into_iter().filter(|(_, package)| field(package, "source").is_some()).map(|(version, _)| version).collect()
+    packages(text, "turso_core").into_iter().filter(|(_, package)| field(package, "source").is_some()).map(|(version, _)| version).collect()
 }
 
 /// The `pyturso` package, whose pre-release `0.9.0rc9` is the engine's `0.9.0-pre.9`.
@@ -121,18 +123,19 @@ fn field<'a>(package: &'a str, key: &str) -> Option<&'a str> {
 /// The library of the release `locked` names: from the user's cache, else fetched there first.
 pub fn provide(locked: &Locked) -> Result<PathBuf, String> {
     let library = LIBRARY.ok_or(if cfg!(target_env = "musl") { "this is the static build of reylo for Linux, which can't load it: install the build for glibc" } else { "Turso publishes no library of it for this platform" })?;
-    let dir = cache::dir()?.join("turso").join(&locked.version);
-    let path = dir.join(library.rsplit('/').next().unwrap_or(library));
+    // By platform too, since a home directory may be shared between two.
+    let path = cache::dir()?.join("turso").join(&locked.version).join(library.trim_start_matches("libs/"));
     if path.is_file() {
         return Ok(path);
     }
     let version = format!("v{}", locked.version);
     let sums = fetch(&format!("https://sum.golang.org/lookup/{MODULE}@{version}"))?.ok_or_else(|| format!("{} locks Turso {}, and Turso has published no library of that release: lock another", locked.lockfile.display(), locked.version))?;
     let expected = recorded(&String::from_utf8_lossy(&sums), &version).ok_or_else(|| format!("Go's checksum database has no hash of Turso's library {version}"))?;
-    eprintln!("reylo: {} locks Turso {}: downloading its library once, into {}", locked.lockfile.display(), locked.version, dir.display());
+    eprintln!("{}", Stream::Stderr.paint("dim", &format!("» Downloading Turso {} once, the version {} locks", locked.version, locked.lockfile.display())));
     let archive = fetch(&format!("https://proxy.golang.org/{MODULE}/@v/{version}.zip"))?.ok_or_else(|| format!("Go's module proxy has no Turso library {version}"))?;
     let bytes = checked(&archive, &format!("{MODULE}@{version}/{library}"), &expected)?;
-    std::fs::create_dir_all(&dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
+    let dir = path.parent().unwrap_or(&path);
+    std::fs::create_dir_all(dir).map_err(|e| format!("cannot make {}: {e}", dir.display()))?;
     // Written beside its place, then moved there, so that a run cut off leaves no half a library.
     let partial = path.with_extension(format!("{}.partial", std::process::id()));
     std::fs::write(&partial, bytes).map_err(|e| format!("cannot write {}: {e}", partial.display()))?;
@@ -216,7 +219,7 @@ mod tests {
             ("go.mod", "require github.com/tursodatabase/turso-go-platform-libs v0.8.4 // indirect\nreplace github.com/tursodatabase/turso-go-platform-libs => github.com/tursodatabase/turso-go-platform-libs v0.9.0-pre.9\n"),
             ("go.mod", "require github.com/tursodatabase/turso-go-platform-libs v0.8.4\nreplace (\n\tgithub.com/tursodatabase/turso-go-platform-libs v0.8.4 => github.com/tursodatabase/turso-go-platform-libs v0.9.0-pre.9\n)\n"),
             ("go.mod", "replace github.com/tursodatabase/turso-go-platform-libs v0.8.3 => github.com/tursodatabase/turso-go-platform-libs v0.8.4\nrequire github.com/tursodatabase/turso-go-platform-libs v0.9.0-pre.9\n"),
-            ("Cargo.lock", "version = 4\n\n[[package]]\nname = \"turso_core\"\nversion = \"0.1.0\"\nsource = \"x\"\n\n[[package]]\nname = \"turso\"\nversion = \"0.9.0-pre.9\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n"),
+            ("Cargo.lock", "version = 4\n\n[[package]]\nname = \"turso\"\nversion = \"0.9.0-pre.8\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\ndependencies = [\n \"turso_core\",\n]\n\n[[package]]\nname = \"turso_core\"\nversion = \"0.9.0-pre.9\"\nsource = \"registry+https://github.com/rust-lang/crates.io-index\"\n"),
             ("uv.lock", "version = 1\n\n[[package]]\nname = \"pyturso\"\nversion = \"0.9.0rc9\"\nsource = { registry = \"https://pypi.org/simple\" }\n"),
             ("poetry.lock", "[[package]]\nname = \"pyturso\"\nversion = \"0.9.0rc9\"\ndescription = \"\"\n"),
         ];
@@ -235,7 +238,7 @@ mod tests {
         std::fs::write(d.join("go.mod"), go("v0.8.3")).unwrap();
         // The crate by path, a module replaced by a directory, and a version that would be a path lock nothing.
         assert_eq!(go_mod(&format!("require {MODULE} v0.8.4\nreplace {MODULE} => ../libs\n")), Vec::<String>::new());
-        std::fs::write(d.join("app/Cargo.lock"), "[[package]]\nname = \"turso\"\nversion = \"0.8.4\"\n").unwrap();
+        std::fs::write(d.join("app/Cargo.lock"), "[[package]]\nname = \"turso_core\"\nversion = \"0.8.4\"\n").unwrap();
         std::fs::write(d.join("app/go.mod"), go("v../../0.8.4")).unwrap();
         assert_eq!(locked(&d.join("app/src")).unwrap().unwrap().version, "0.8.3");
         std::fs::write(d.join("app/go.mod"), go("v0.8.4")).unwrap();

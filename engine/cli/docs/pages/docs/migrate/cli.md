@@ -925,7 +925,7 @@ How shadow databases are created depends on your database:
 
 **SQLite**
 
-Shadows run in memory and need no privileges. On [Turso Cloud](https://reylo.dev/docs/turso#migrations), or with libSQL-only SQL, they run on libSQL's engine. If a local file uses SQL from Turso's own engine, such as a `using fts` index, they run on the Turso version your project uses.
+Shadows run in memory and need no privileges. On [Turso Cloud](https://reylo.dev/docs/turso#migrations), or with libSQL-only SQL, they run on libSQL's engine. If a local file uses SQL from Turso's own engine, such as a `using fts` index, they're temporary files on the Turso version your project uses.
 
 **SQL Server**
 
