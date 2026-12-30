@@ -20,7 +20,7 @@ use std::collections::{BTreeMap, HashMap};
 
 /// The built-in generators, each the command `reylo generate:<name>`, which a `generators:` entry runs
 /// when its command is `[reylo, generate:<name>, ...]`.
-pub const BUILTIN_GENERATORS: &[&str] = &["typescript", "rust-sqlx"];
+pub const BUILTIN_GENERATORS: &[&str] = &["typescript", "rust-sqlx", "blood"];
 
 pub type Project = ProjectSettings<Migrate>;
 
@@ -79,6 +79,9 @@ pub struct ProjectSettings<M: Default + PartialEq> {
     /// How the Rust macros and generated modules represent values.
     #[serde(default, skip_serializing_if = "is_default")]
     pub rust: Rust,
+    /// How `reylo generate:blood` represents values in Blood.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub blood: Blood,
     /// Reylo Migrate's settings.
     #[serde(default, skip_serializing_if = "is_default")]
     pub migrate: M,
@@ -126,6 +129,14 @@ impl Js {
     fn is_empty(&self) -> bool {
         is_default(&self.codecs) && self.brand_ids.is_none()
     }
+}
+
+/// `reylo generate:blood`'s settings.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Blood {
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub codecs: BloodCodecs,
 }
 
 /// The Go generators' settings.
@@ -1021,6 +1032,12 @@ mod tests {
         );
         // A default spelled out is a setting like any other; an empty section reads back as none.
         assert_eq!(serde_json::to_value(parse("js:\n  codecs:\n    set: Set\n    bytes: Uint8Array\n").unwrap()).unwrap(), serde_json::json!({ "js": { "codecs": { "set": "Set", "bytes": "Uint8Array" } } }));
+        let blood = parse("blood:\n  codecs:\n    decimal: decimal.Decimal\n    instant: str\n").unwrap();
+        assert_eq!(serde_json::to_value(&blood).unwrap(), serde_json::json!({ "blood": { "codecs": { "decimal": "decimal.Decimal", "instant": "str" } } }));
+        for refused in ["blood:\n  codecs:\n    decimal: f64\n", "blood:\n  codecs:\n    bytes: str\n", "blood:\n  codec: {}\n"] {
+            assert!(parse(refused).is_err(), "{refused}");
+        }
+        assert_eq!(parse("blood:\n  codecs:\n    bytes: str\n").unwrap_err().message, "binary data is always a `Vec<u8>` in Blood, so it takes no codec");
         assert_eq!(serde_json::to_value(parse("js:\n  codecs: {}\n").unwrap()).unwrap(), serde_json::json!({}));
         // The drivers a query's module held were named there once.
         assert_eq!(parse("js:\n  drivers: [d1, node:sqlite]\n").unwrap_err().message, "unknown field `drivers`: a query runs on the adapter its app imports, such as reylo/adapters/pg, so a bundle holds that driver's code alone; delete it");

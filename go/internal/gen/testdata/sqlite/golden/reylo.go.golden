@@ -15,6 +15,7 @@ import (
 	"math"
 	"reflect"
 	"slices"
+	"strconv"
 	"strings"
 	"time"
 	"unicode/utf8"
@@ -290,6 +291,18 @@ func reyloIsNil(v any) bool {
 	return !rv.IsValid() || (rv.Kind() == reflect.Pointer || rv.Kind() == reflect.Slice || rv.Kind() == reflect.Map) && rv.IsNil()
 }
 
+// reyloJSONArg binds a value as its JSON text, nil as JSON's null.
+func reyloJSONArg(v any) any {
+	b, err := json.Marshal(v)
+	if err == nil {
+		err = reyloReplaced(b, v)
+	}
+	if err != nil {
+		return reyloUnwritten{err}
+	}
+	return string(b)
+}
+
 // reyloOrEmpty is s, or an empty slice for nil, which a parameter that takes no null binds as empty.
 func reyloOrEmpty[S ~[]E, E any](s S) S {
 	if s == nil {
@@ -523,3 +536,26 @@ func reyloText(src any) (string, error) {
 type reyloUnwritten struct{ err error }
 
 func (u reyloUnwritten) Value() (driver.Value, error) { return nil, u.err }
+
+// JSONFloat is a number inside a JSON document. SQLite writes an infinity as one past float64's range, and
+// reads that back as one.
+type JSONFloat float64
+
+func (f *JSONFloat) UnmarshalJSON(b []byte) error {
+	v, err := strconv.ParseFloat(string(b), 64)
+	if err != nil && !errors.Is(err, strconv.ErrRange) {
+		return err
+	}
+	*f = JSONFloat(v)
+	return nil
+}
+
+func (f JSONFloat) MarshalJSON() ([]byte, error) {
+	switch v := float64(f); {
+	case math.IsInf(v, 1):
+		return []byte("9e999"), nil
+	case math.IsInf(v, -1):
+		return []byte("-9e999"), nil
+	}
+	return json.Marshal(float64(f))
+}

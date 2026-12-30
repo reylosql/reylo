@@ -252,7 +252,7 @@ func TestSchemaType(t *testing.T) {
 		{pgx, `{"anyOf": [{"type": "number", "format": "decimal"}, {"enum": ["NaN"]}]}`, "pgtype.Numeric"},
 		{sqlLib, `{"type": "number", "format": "decimal"}`, "json.Number"},
 		{sqlLib, `{"type": "number", "format": "double"}`, "float64"},
-		{sqlLib, `{"type": "number"}`, "JSONFloat"},
+		{sqlLib, `{"type": "number"}`, "float64"},
 		{pgx, `{"anyOf": [{"type": "string"}, {"not": {}}]}`, "string"},
 		// SQLite's INTEGER, one a REAL may stand in, and a BIGINT column's.
 		{sqlLib, `{"type": "integer", "format": "sqlite-integer"}`, "int64"},
@@ -276,7 +276,7 @@ func TestSchemaType(t *testing.T) {
 		// A constant a statement writes into a document is read as its type.
 		{pgx, `{"type": "integer", "format": "int32", "enum": [1]}`, "int32"},
 		{pgx, `{"type": "number", "format": "double", "enum": [1]}`, "float64"},
-		{sqlLib, `{"type": "number", "enum": [1]}`, "JSONFloat"},
+		{sqlLib, `{"type": "number", "enum": [1]}`, "float64"},
 		// One that is always null has no Go type of its own.
 		{pgx, `{"type": "null"}`, "json.RawMessage"},
 		{sqlLib, `{"type": "array", "items": {"type": "null"}}`, "[]json.RawMessage"},
@@ -289,7 +289,7 @@ func TestSchemaType(t *testing.T) {
 		{pgx, `{"type": "object", "properties": {"a": {"type": "string"}}, "additionalProperties": true}`, "QC"},
 		{pgx, `{"type": "object", "additionalProperties": true}`, "map[string]json.RawMessage"},
 		{pgx, `{"enum": [1, 2]}`, "JSONInt"},
-		{pgx, `{"enum": [1, 2.5]}`, "JSONFloat"},
+		{pgx, `{"enum": [1, 2.5]}`, "float64"},
 		// Keys Go has no field for: two that are one name, one no tag holds, and a method's name.
 		{pgx, `{"type": "object", "properties": {"type": {}, "@type": {}}, "additionalProperties": true}`, "json.RawMessage"},
 		{pgx, `{"type": "object", "properties": {"👍": {}}, "additionalProperties": true}`, "json.RawMessage"},
@@ -301,9 +301,14 @@ func TestSchemaType(t *testing.T) {
 		{sqlLib, `{"type": "integer", "minimum": 0, "maximum": 18446744073709551615}`, "uint64"},
 		{sqlLib, `{"type": "integer", "minimum": -1, "maximum": 1e30}`, "json.Number"},
 		{pgx, `{"anyOf": [{"type": "number", "format": "double"}, {"enum": ["auto"]}]}`, "json.RawMessage"},
+		{"sqlite", `{"type": "number"}`, "JSONFloat"},
+		{"sqlite", `{"anyOf": [{"type": "number"}, {"enum": ["NaN"]}]}`, "json.RawMessage"},
 	} {
 		p := newPkg("db", c.target)
 		p.dialect = "postgres"
+		if c.target == "sqlite" {
+			p.target, p.dialect = sqlLib, "sqlite"
+		}
 		m := &mapper{pkg: p, file: newFile("q.sql"), query: "Q"}
 		got, err := m.goType(&Type{Kind: "json", Schema: []byte(c.schema)}, place{name: "c", where: `column "c"`})
 		if err != nil {
