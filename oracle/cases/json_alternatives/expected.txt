@@ -1,0 +1,4 @@
+in_a_list.sql: one () -> { docs: jsonb ({ kind: text(¬NUL, 'a' | 'b'), data: (jsonb?) })[]? }
+one_tested.sql: many () -> { doc: json { kind: text(¬NUL, 'a' | 'b'), data: jsonb?, n: int4 } }
+stripped.sql: many () -> { doc: jsonb { k?: jsonb? } }
+two_columns.sql: many () -> { doc: jsonb { kind: text(¬NUL, 'a' | 'b'), data: jsonb? } }
