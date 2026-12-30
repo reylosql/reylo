@@ -2,7 +2,7 @@ citext.sql: many (1: public.citext(¬NUL)) -> { e: bool, l: bool, g: bool?, s: b
 domains.sql: many () -> { n: bool?, l: bool?, e: bool, i: bool? }
 is_distinct.sql: many () -> { d: bool, n: bool, h: bool? }
 joined.sql: many () -> { id: int4, nick: public.citext(¬NUL) }
-json.sql: many () -> { j: json { mine: boolean, listed: boolean, in: boolean?, all: boolean } }
+json.sql: many () -> { j: json { mine: bool, listed: bool, in: bool?, all: bool } }
 lists.sql: many () -> { e: bool, n: bool?, i: bool, d: bool, v: bool, t: bool?, b: bool, r: bool, c: bool, y: bool }
 narrowed.sql: many () -> { nick: public.citext(¬NUL), email: public.citext(¬NUL) }
 narrowed_like.sql: many () -> { nick: public.citext(¬NUL), label: public.ltree }

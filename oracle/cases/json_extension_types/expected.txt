@@ -1,3 +1,3 @@
-contrib.sql: many () -> { j: json { c: postgres-cube, e: postgres-cube?, s: postgres-seg?, i: postgres-isbn?, q: postgres-query_int? }, row: jsonb { id: int64, c: postgres-cube, e: postgres-cube?, s: postgres-seg?, i: postgres-isbn?, q: postgres-query_int? } }
-oid_lists.sql: one () -> { os: json postgres-oid[]?, ls: jsonb postgres-oid[]? }
-oids.sql: many () -> { j: json { l: postgres-oid, o: postgres-oid }, row: jsonb { id: int64, l: postgres-oid, o: postgres-oid } }
+contrib.sql: many () -> { j: json { c: public.cube, e: public.cube?, s: public.seg?, i: public.isbn?, q: public.query_int? }, row: jsonb { id: int8, c: public.cube, e: public.cube?, s: public.seg?, i: public.isbn?, q: public.query_int? } }
+oid_lists.sql: one () -> { os: json oid[]?, ls: jsonb oid[]? }
+oids.sql: many () -> { j: json { l: oid, o: oid }, row: jsonb { id: int8, l: oid, o: oid } }

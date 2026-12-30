@@ -1141,7 +1141,7 @@ fn reads_unvouched(q: &Query, listed: bool) -> bool {
 }
 
 /// The terms of a condition's top-level `AND`.
-fn conjuncts(e: &Expr) -> Vec<&Expr> {
+pub(crate) fn conjuncts(e: &Expr) -> Vec<&Expr> {
     match e {
         Expr::BinaryOp { left, op: ast::BinaryOperator::And, right } => {
             let mut out = conjuncts(left);

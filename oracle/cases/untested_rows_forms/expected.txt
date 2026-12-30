@@ -7,7 +7,7 @@ distinct_on_const.sql: at_most_one () -> { v: text(¬NUL)? }
 distinct_on_lateral.sql: many () -> { x: text(¬NUL)? }
 empty_set_inner_join_on.sql: many () -> { x: text(¬NUL)? }
 insert_select_returning.sql: one () -> { a: text(¬NUL)? }
-json_arrayagg_const.sql: one () -> { v: text(¬NUL)?, c: json string[]? }
+json_arrayagg_const.sql: one () -> { v: text(¬NUL)?, c: json text(¬NUL)[]? }
 json_arrayagg_lateral.sql: many () -> { x: text(¬NUL)? }
 json_objectagg_lateral.sql: many () -> { x: text(¬NUL)? }
 lateral_array_ctor.sql: many () -> { xs: text(¬NUL)?[] }

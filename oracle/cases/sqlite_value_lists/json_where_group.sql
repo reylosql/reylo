@@ -1,0 +1,1 @@
+select status, max(tier) as most, json_object('status', status, 'n', count(*), 'most', max(tier), 'all', json_group_array(tier)) as doc from orgs where status = 'live' and tier = 'paid' group by status

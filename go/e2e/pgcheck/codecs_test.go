@@ -134,7 +134,7 @@ func TestCodecs(t *testing.T) {
 		r.SeenAt.InfinityModifier != pgtype.Infinity || *r.Opens != noon || r.Term != full.Term || *r.Grace != grace || r.IP != full.IP || *r.Net != net {
 		t.Fatalf("read %+v", r)
 	}
-	if d := r.Doc; d.ID != full.ID || !d.Total.Equal(full.Total) || !d.Discount.Equal(discount) || d.Due != "2026-12-29" {
+	if d := r.Doc; d.ID != full.ID || !d.Total.Equal(full.Total) || !d.Discount.Equal(discount) || d.Due != date {
 		t.Fatalf("document %+v", d)
 	}
 	// A value read inside a document goes into another statement as it is, and each null is nil.

@@ -1,0 +1,1 @@
+select u.email, u.score, json_object('email', u.email, 'score', u.score, 'big', u.big, 'posts', (select json_arrayagg(json_object('tag', p.tag, 'email', u.email)) from posts p where p.user_id = u.id and p.tag is not null)) as o from users u where u.email is not null and u.score > 0

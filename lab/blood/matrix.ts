@@ -299,27 +299,26 @@ function test(database: "postgres" | "sqlite", setting: Setting, kind: Kind, dir
     lines.push(call("null_row", "rows", `list: [.{ id: ${id(`id + ${base + 4000}`)}, v: ${v}, w: .None${list} }]`, stored("null_row", base + 4000, "n", held)));
   }
   if (takes("FindParams")) lines.push(call("find", "find", `v: ${v}`, `if [f.id for f in done].contains(${id("id")}) { ${say("find", "exact")} } else { ${say("find", "wrong\\tnot found: ${r.v}")} }`));
-  // The document read is written again, and is the one the database builds. A decimal is written as a
-  // string there, so its text is compared.
-  const json = field("DocumentRow", "doc") === "str" ? "doc.doc" : "std.json.encode(doc.doc)";
-  const built = `json_build_object('v', v, 'w', w, 'n', n)`;
-  const decimals = field("DocumentDoc", "v") === "decimal.Decimal";
-  const texts = kind.name === "jsonb" || setting === "text" || decimals;
-  const equal = !pg
-    ? // An extracted value is SQL's, which a missing key and a null share, and a truth value and its number.
-      ["v", "w", "n"].map((key) => `json_type(\${json}, '$$.${key}') is json_type(json_object('k', ${key}), '$$.k') and ${same(`json_extract(\${json}, '$$.${key}')`, key)}`).join(" and ")
-    : kind.name === "json"
-      ? `spaceless(\${json}::text) = spaceless(${built}::text)`
-      : texts
-        ? ["v", "w", "n"].map((key) => `jsonb_exists(\${json}::jsonb, '${key}') and ${decimals ? "" : `jsonb_typeof(\${json}::jsonb->'${key}') = jsonb_typeof(${built}::jsonb->'${key}') and `}\${json}::jsonb->>'${key}' is not distinct from ${built}::jsonb->>'${key}'`).join(" and ")
-        : `\${json}::jsonb = ${built}::jsonb`;
+  // A value in a document the statement builds is of its column's type, and the value the column has: read
+  // where it is read, and refused where it is refused. One JSON has a form of its own for is compared by the database.
+  const inside = field("DocumentDoc", "v");
+  const alike = inside === type && !(pg && /^(?:jsonb?|geometry|hstore)$/.test(kind.name));
+  if (inside !== undefined && inside !== type) kind.others.push(`document gives ${inside}`);
+  const again = inside === "str" ? "doc.doc.v" : "doc.doc.v.encode()";
+  const compared = alike
+    ? `match both {
+                .Some(both) => if both == "\${doc.doc.v} \${doc.doc.w} \${doc.doc.n}" { ${say("document", "exact")} } else { ${say("document", "wrong\\t${doc.doc.v}")} },
+                .None => { ${say("document", "wrong\\tread as ${doc.doc.v}, and not alone")} },
+            }`
+    : `let json = ${again}
+            ${judge("document", `select ${pg ? (kind.name === "json" ? "spaceless(\${json}::text) = spaceless(v::text)" : "\${json}::jsonb::text = to_jsonb(v)::text") : "json(\${json}) = json(json_quote(v))"} from k_${kind.name} where id = \${${id("id")}}`).replaceAll("${r.v}", "${json}")}`;
   const document = kind.statements.document === undefined ? "" : `\n        ${call("document", "document", `id: ${id("id")}`, `
             let .Some(doc) = done else { ${say("document", "wrong\\tno row")}; continue }
-            let json = ${json}
-            ${judge("document", `select ${equal} from k_${kind.name} where id = \${${id("id")}}`).replaceAll("${r.v}", "${json}")}
+            ${compared}
         `)}`;
+  if (document !== "" && alike) lines.push('both = .Some("${r.v} ${r.w} ${r.n}")');
   return `pub fn each_${kind.name}() needs { sql.Db, std.sys.Stdio } fails { sql.Error } {
-    for id in 1i64..${kind.values.length + 1}i64 {
+    for id in 1i64..${kind.values.length + 1}i64 {${document !== "" && alike ? "\n        let both: Option<str> = .None" : ""}
         ${call("read", "read", `id: ${id("id")}`, `
             let .Some(r) = done else { ${say("read", "wrong\\tno row")}; continue }
             ${lines.join("\n            ")}

@@ -173,10 +173,7 @@ impl Renderer {
             },
             Kind::Table(t) => format!("{{ {} }}[]", t.columns.iter().map(|c| format!("{}: {}", key(&c.name), self.inner(&c.slot()))).collect::<Vec<_>>().join(", ")),
             // The shape of what the statement built, as a JSON value: a CHECK's JSON Schema is no part of a declaration.
-            Kind::Json(j) => match &j.content {
-                Some(content) => format!("{} {}", name(), Renderer { json: true, ..self }.inner(content)),
-                None => name(),
-            },
+            Kind::JsonEncoded(j) => format!("{} {}", label.unwrap_or("json"), Renderer { json: true, ..self }.inner(&j.value)),
             Kind::Union(u) | Kind::Intersection(u) => match label {
                 Some(l) => l.to_string(),
                 None if self.clickhouse() && matches!(ty.kind, Kind::Union(_)) => format!("Variant({})", u.members.iter().map(|m| self.ty(m)).collect::<Vec<_>>().join(", ")),
@@ -247,7 +244,7 @@ impl Renderer {
         match &ty.kind {
             Kind::Union(_) | Kind::Intersection(_) | Kind::TaggedUnion(_) => ty.label.is_none() && !self.clickhouse(),
             Kind::Enum(e) => ty.label.is_none() && e.values.len() > 1 && e.values.len() <= MAX_VALUES,
-            Kind::Json(j) => j.content.is_some(),
+            Kind::JsonEncoded(_) => true,
             _ => false,
         }
     }

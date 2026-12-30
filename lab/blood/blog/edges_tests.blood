@@ -73,7 +73,40 @@ test "a label added to an enum since is refused, in a column and in JSON" {
             let flat = try { let _ = blog.queries.get_user(id: id)?; "read" } catch { blog.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
             assert flat == "role can't hold owner"
             let nested = try { let _ = blog.queries.user_with_posts(email: "owner@example.com")?; "read" } catch { blog.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
-            assert nested.starts_with("profile can't hold")
+            assert nested == "profile.role can't hold owner"
+        }
+    }
+}
+
+test "a value in JSON the query builds is its column's, and one that can't be is named by its place" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.exec_script("""
+                delete from posts where user_id in (select id from users where email = 'doc@example.com'); delete from users where email = 'doc@example.com';
+                insert into users (email, name, role) values ('doc@example.com', 'Doc', 'admin');
+                insert into posts (user_id, title, status, published_at) select id, t, 'draft', p from users, (values ('One', '2026-02-03 04:05:06.123456+00'::timestamptz), ('Two', null)) as v (t, p) where email = 'doc@example.com' order by t;
+            """)?
+            let .Some(user) = blog.queries.user_with_posts(email: "doc@example.com")? else { assert false; return }
+            let posts = blog.queries.posts_by_user(user_id: user.id)?
+            assert user.profile.role == blog.queries.UserRole.Admin
+            assert [p.id for p in user.posts] == [p.id for p in posts]
+            assert user.posts[0].published_at == .Some(std.time.parse_rfc3339("2026-02-03T04:05:06.123456Z")?)
+            assert user.posts[1].published_at is .None
+            // An object of any keys, a list of a type for each place, a key left out, and bytes in either of Postgres's forms.
+            for form in ["hex", "escape"] {
+                sql.exec_script("set bytea_output = ${form}")?
+                let .Some(doc) = blog.queries.doc_shapes(email: "doc@example.com")? else { assert false; return }
+                assert doc.filled.bio is .None && doc.filled.name == "Doc"
+                assert doc.pair == (user.id, "doc@example.com")
+                assert doc.titles is .Some(titles) && titles.len() == 2 && titles.get_cloned("Two") == .Some(blog.queries.DocShapesTitlesValue.Draft)
+                assert doc.odd.raw == [0u8, 255u8, 92u8] && doc.odd.share.to_str().starts_with("1.25")
+            }
+            sql.exec_script("reset bytea_output")?
+            sql.exec_script("update posts set published_at = 'infinity' where title = 'Two' and user_id in (select id from users where email = 'doc@example.com')")?
+            let refused = try { let _ = blog.queries.user_with_posts(email: "doc@example.com")?; "read" } catch { blog.queries.Unreadable { query, column, why } => "${blog.queries.Unreadable { query, column, why }}", _ => "sql" }
+            assert refused == "queries/user_with_posts.sql: posts[1].published_at can't hold infinity"
         }
     }
 }

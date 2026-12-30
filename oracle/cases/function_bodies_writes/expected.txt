@@ -49,7 +49,7 @@ get.sql: at_most_one (id: int8) -> { id: int8, note: text(¬NUL)? }
 in_a_derived_table.sql: many (sku: text(¬NUL), qty: int4) -> { id: int8? }
 in_a_subquery.sql: one (sku: text(¬NUL), qty: int4) -> { id: int8? }
 joined.sql: many (sku: text(¬NUL), qty: int4) -> { id: int8, sku: text(¬NUL) } key (sku)
-json.sql: one (sku: text(¬NUL)) -> { add_doc: jsonb { id: int64 } }
+json.sql: one (sku: text(¬NUL)) -> { add_doc: jsonb { id: int8 } }
 json_scalar.sql: one (sku: text(¬NUL)) -> { doc: jsonb }
 left_joined.sql: many (sku: text(¬NUL), qty: int4) -> { id: int8, sku: text(¬NUL)? }
 merge.sql: many (sku: text(¬NUL), qty: int4) -> { id: int8, sku: text(¬NUL), note: text(¬NUL)? }

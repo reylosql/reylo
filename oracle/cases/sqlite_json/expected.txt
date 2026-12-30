@@ -1,27 +1,27 @@
-aggregates.sql: many () -> { id: INTEGER, posts: json ({ id: sqlite-integer, title: string })[], titles: json string?[], ids: json { *: sqlite-integer? } }
-arrays.sql: many () -> { a: json [sqlite-integer, string, string?, number?, never[], {}], keyed: json { *: sqlite-integer }, twice: json { k: string }, bodies: json string?[], by_title: json { *: sqlite-integer }, pairs: json ([sqlite-integer, string])[] } !! reylo14: Column 3 holds a row or a JSON object that names "k" twice, and JavaScript keeps only one of them. Give one of them another name.
-blob_as_hex.sql: many () -> { doc: json { id: sqlite-integer, cover: string, meta: { n: sqlite-integer } } }
-blob_cast_value.sql: many () -> { doc: json { k: never? } } !! reylo25: SQLite reads a blob inside a JSON document as JSONB, which writes another value or text that isn't JSON: write hex(value) for its bytes, or json(value) for a column that holds JSONB
-blob_in_array.sql: many () -> { doc: json [sqlite-integer, never?] } !! reylo25: SQLite reads a blob inside a JSON document as JSONB, which writes another value or text that isn't JSON: write hex(value) for its bytes, or json(value) for a column that holds JSONB
-blob_in_group_object.sql: one () -> { covers: json { *: never? } } !! reylo25: SQLite reads a blob inside a JSON document as JSONB, which writes another value or text that isn't JSON: write hex(value) for its bytes, or json(value) for a column that holds JSONB
-blob_in_object.sql: many () -> { doc: json { id: sqlite-integer, cover: never? } } !! reylo25: SQLite reads a blob inside a JSON document as JSONB, which writes another value or text that isn't JSON: write hex(value) for its bytes, or json(value) for a column that holds JSONB
-dropped.sql: many () -> { o: json { from_subquery: any, from_view: any, sorted: any, compound: any, lagged: any, cast: any, doc: any, extract: any, quoted: any, mixed: any } }
-each_hidden.sql: many () -> { doc: json { k: any } }
-each_value.sql: many () -> { doc: json { k: any, n: any, i: sqlite-integer?, r: number? } }
-generated.sql: many () -> { v: json [any, string?, any, string?], o: json { j: any, label: string? } }
-generated_through.sql: one () -> { v: json { j: any }, g: json any[] }
-json_null.sql: many () -> { o: json { k: any, p: any, id: sqlite-integer }, t: json [any] }
-json_twice.sql: many () -> { v: json { a: sqlite-integer }?, w: json { k: { a: sqlite-integer }? } }
-kept.sql: many () -> { o: json { co: [sqlite-integer], ifn: { e: string? }, nul: [sqlite-integer]?, iif: [sqlite-integer], cs: { x: sqlite-integer }?, col: [sqlite-integer], pos: [sqlite-integer], sub: any, agg: any, reach: any, mx: any, jb: [sqlite-integer], j: { a: sqlite-integer } } }
-profile.sql: at_most_one (id: int64) -> { profile: json { user: { id: sqlite-integer, name: string }, posts: ({ id: sqlite-integer, title: string })[] } }
-repeated_key.sql: one () -> { v: json { a: null } } !! reylo14: Column 1 holds a row or a JSON object that names "a" twice, and JavaScript keeps only one of them. Give one of them another name.
-returning.sql: one (user_id: int64, title: string(UTF-8, ill-formed), body: string(UTF-8, ill-formed)?) -> { post: json { id: sqlite-integer, title: string, body: string?, tags: [string, string?] } }
-scalars.sql: many () -> { o: json { i: 1, id: sqlite-integer, big: number(int64)?, r: number?, inf: number?, t: string, e: string?, n: (sqlite-integer | number | string)?, nul: null, cmp: sqlite-integer, tru: 1, flag: sqlite-integer | number | string, any: any, doc: string? } }
-subquery_grouped.sql: one () -> { j: json { name: string, posts: sqlite-integer }? }
-subquery_grouped_nolimit.sql: one () -> { j: json { name: string, posts: sqlite-integer }? }
-subquery_json.sql: many () -> { o: json { sub: { n: string }?, agg: sqlite-integer[], reach: string[], none: { n: string }? } }
-subquery_null.sql: many () -> { a: json [string?], o: json { a: [string?] }, g: json string?[] }
-top_level.sql: many (doc: string(UTF-8, ill-formed)?) -> { a: json [sqlite-integer], b: json { a: 1 } | { b: 2 }, c: string(UTF-8, ill-formed), d: json [sqlite-integer]?, e: string(UTF-8, ill-formed), x: json { id: sqlite-integer, name: string } }
-tree_value_cast.sql: many () -> { doc: json { k: any } }
-window_beside_aggregates.sql: many () -> { user_id: INTEGER, doc: json { ids: any }, top: json [any], counted: json { n: sqlite-integer }, total: int64 }
-windows.sql: many () -> { id: INTEGER, next: json sqlite-integer[], w: json { w: any } }
+aggregates.sql: many () -> { id: INTEGER, posts: json ({ id: INTEGER, title: TEXT(UTF-8, ill-formed) })[], titles: json TEXT(UTF-8, ill-formed)?[], ids: json map(string => INTEGER?) }
+arrays.sql: many () -> { a: json (INTEGER, TEXT(UTF-8, ill-formed), TEXT(UTF-8, ill-formed)?, REAL(float(11,52) | string(UTF-8, ill-formed))?, never[], {  }), keyed: json map(string => INTEGER), twice: json { k: TEXT(UTF-8, ill-formed) }, bodies: json TEXT(UTF-8, ill-formed)?[], by_title: json map(string => INTEGER), pairs: json (INTEGER, TEXT(UTF-8, ill-formed))[] } !! reylo14: Column 3 holds a row or a JSON object that names "k" twice, and JavaScript keeps only one of them. Give one of them another name.
+blob_as_hex.sql: many () -> { doc: json { id: INTEGER, cover: string(UTF-8, ill-formed), meta: { n: INTEGER } } }
+blob_cast_value.sql: many () -> { doc: json { k: bytes? } } !! reylo25: SQLite reads a blob inside a JSON document as JSONB, which writes another value or text that isn't JSON: write hex(value) for its bytes, or json(value) for a column that holds JSONB
+blob_in_array.sql: many () -> { doc: json (INTEGER, bytes?) } !! reylo25: SQLite reads a blob inside a JSON document as JSONB, which writes another value or text that isn't JSON: write hex(value) for its bytes, or json(value) for a column that holds JSONB
+blob_in_group_object.sql: one () -> { covers: json map(string => bytes?) } !! reylo25: SQLite reads a blob inside a JSON document as JSONB, which writes another value or text that isn't JSON: write hex(value) for its bytes, or json(value) for a column that holds JSONB
+blob_in_object.sql: many () -> { doc: json { id: INTEGER, cover: bytes? } } !! reylo25: SQLite reads a blob inside a JSON document as JSONB, which writes another value or text that isn't JSON: write hex(value) for its bytes, or json(value) for a column that holds JSONB
+dropped.sql: many () -> { o: json { from_subquery: json?, from_view: json?, sorted: json?, compound: json?, lagged: json?, cast: json?, doc: json?, extract: json?, quoted: json?, mixed: json? } }
+each_hidden.sql: many () -> { doc: json { k: json? } }
+each_value.sql: many () -> { doc: json { k: json?, n: json?, i: int64?, r: float(11,52)? } }
+generated.sql: many () -> { v: json (json?, TEXT(UTF-8, ill-formed)?, json?, TEXT(UTF-8, ill-formed)?), o: json { j: json?, label: TEXT(UTF-8, ill-formed)? } }
+generated_through.sql: one () -> { v: json { j: json? }, g: json json?[] }
+json_null.sql: many () -> { o: json { k: json?, p: json?, id: INTEGER }, t: json (json?) }
+json_twice.sql: many () -> { v: json { a: INTEGER }?, w: json { k: { a: INTEGER }? } }
+kept.sql: many () -> { o: json { co: (INTEGER), ifn: { e: TEXT(UTF-8, ill-formed)? }, nul: (INTEGER)?, iif: (int64), cs: { x: INTEGER }?, col: (INTEGER), pos: (INTEGER), sub: json?, agg: json?, reach: json?, mx: json?, jb: (INTEGER), j: { a: INTEGER } } }
+profile.sql: at_most_one (id: int64) -> { profile: json { user: { id: INTEGER, name: TEXT(UTF-8, ill-formed) }, posts: ({ id: INTEGER, title: TEXT(UTF-8, ill-formed) })[] } }
+repeated_key.sql: one () -> { v: json { a: null? } } !! reylo14: Column 1 holds a row or a JSON object that names "a" twice, and JavaScript keeps only one of them. Give one of them another name.
+returning.sql: one (user_id: int64, title: string(UTF-8, ill-formed), body: string(UTF-8, ill-formed)?) -> { post: json { id: INTEGER, title: TEXT(UTF-8, ill-formed), body: TEXT(UTF-8, ill-formed)?, tags: (TEXT(UTF-8, ill-formed), TEXT(UTF-8, ill-formed)?) } }
+scalars.sql: many () -> { o: json { i: int64(1), id: INTEGER, big: bigint(int64 | float(11,52) | string(UTF-8, ill-formed))?, r: REAL(float(11,52) | string(UTF-8, ill-formed))?, inf: float(11,52)?, t: TEXT(UTF-8, ill-formed), e: TEXT(UTF-8, ill-formed)?, n: numeric(int64 | float(11,52) | string(UTF-8, ill-formed))?, nul: null?, cmp: boolean, tru: boolean(true), flag: boolean(int64 | float(11,52) | string(UTF-8, ill-formed)), any: json?, doc: TEXT(UTF-8, ill-formed)? } }
+subquery_grouped.sql: one () -> { j: json { name: TEXT(UTF-8, ill-formed), posts: int64 }? }
+subquery_grouped_nolimit.sql: one () -> { j: json { name: TEXT(UTF-8, ill-formed), posts: int64 }? }
+subquery_json.sql: many () -> { o: json { sub: { n: TEXT(UTF-8, ill-formed) }?, agg: INTEGER[], reach: TEXT(UTF-8, ill-formed)[], none: { n: TEXT(UTF-8, ill-formed) }? } }
+subquery_null.sql: many () -> { a: json (string(UTF-8, ill-formed)?), o: json { a: (string(UTF-8, ill-formed)?) }, g: json string(UTF-8, ill-formed)?[] }
+top_level.sql: many (doc: string(UTF-8, ill-formed)?) -> { a: json (INTEGER), b: json { a: int64(1) } | { b: int64(2) }, c: string(UTF-8, ill-formed), d: json (INTEGER)?, e: string(UTF-8, ill-formed), x: json { id: INTEGER, name: TEXT(UTF-8, ill-formed) } }
+tree_value_cast.sql: many () -> { doc: json { k: json? } }
+window_beside_aggregates.sql: many () -> { user_id: INTEGER, doc: json { ids: json? }, top: json (json?), counted: json { n: int64 }, total: int64 }
+windows.sql: many () -> { id: INTEGER, next: json INTEGER[], w: json { w: json? } }

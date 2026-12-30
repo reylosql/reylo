@@ -54,10 +54,7 @@ type RowsRow = {
   // names, so it is the text Postgres prints (`(1,ada)`); cast, it is an object of its fields.
   pair_anon: string;
   pair_typed: { a: number | null; b: string | null };
-  // Right: to_jsonb(t) gets the whole row's shape, with the JSON twin of every scalar
-  // (numeric and int8 as numbers, bytea as text, timestamptz as text). A numeric's NaN and
-  // infinities have no JSON number, so to_jsonb writes them as strings, which the run time gives
-  // as the numbers they are.
+  // Right: to_jsonb(t) gets the whole row's shape, each value the one its column gives.
   whole_json: {
     id: number;
     uid: string;
@@ -67,10 +64,9 @@ type RowsRow = {
     role: "admin" | "member";
     tags: (string | null)[];
     meta: Json;
-    // A numeric inside a document is its exact digits, as its column is.
     score: string | null;
-    big: number;
-    blob: string | null;
+    big: bigint;
+    blob: Uint8Array | null;
     created_at: string;
   };
   // A whole-row reference is an object of the table's columns, each as a column of its type is;

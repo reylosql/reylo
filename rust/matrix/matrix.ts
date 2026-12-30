@@ -93,7 +93,7 @@ for (const [k, c] of Object.entries(cases)) {
     add("record", `select pair, (pair).v::text as text from p_${k} where id = :id::int`);
     add("record_member", `select ((input.pair).v)::text as text from :input::row(pair pair_${k} not null) as input`);
     add("member", `select v::text as text from :input::row(v ${c.type} not null)`);
-    add("json", `select jsonb_build_object('v', v) as doc, jsonb_build_object('v', v)::text as text from t_${k} where id = :id::int`);
+    for (const json of ["json", "jsonb"]) add(json, `select ${json}_build_object('v', v) as doc, ${json}_build_object('v', v)::text as text from t_${k} where id = :id::int`);
     // An array of JSON has one dimension whatever the setting, and is in `array` above.
     if (!/^jsonb?$/.test(c.type)) {
       add("nested", `select array[array[v, null], array[null, v]] as v, array[array[v], array[v]]::text as text from t_${k} where id = :id::int`);
@@ -107,7 +107,7 @@ for (const [k, c] of Object.entries(cases)) {
     add("column", `select v from t_${k} where id = :id`);
     if (!c.without?.includes("param")) add("param", `insert into w_${k} (v) values (:v)`);
     if (!c.without?.includes("member")) add("member", `insert into w_${k} (v) select v from :input::row(v ${c.type} not null)`);
-    if (dialect === "mysql") add("json", `select json_object('v', v) as doc from t_${k} where id = :id`);
+    add("json", `select json_object('v', v) as doc from t_${k} where id = :id`);
   }
 }
 for (const [statement, sql] of statements) writeFileSync(fileOf(statement), `${sql}\n`);
@@ -156,6 +156,7 @@ for (;;) {
 const literal = (text: string) => JSON.stringify(text).replace(/\\\\|\\u([0-9a-f]{4})/g, (escape, code?: string) => (code ? `\\u{${code}}` : escape));
 const pascal = (text: string) => text.replace(/(?:^|_)(\w)/g, (_, c: string) => c.toUpperCase());
 const functions: string[] = [];
+const bound = dialect === "postgres" ? "$1" : "?";
 for (const [k, c] of Object.entries(cases)) {
   const has = (place: string) => statements.has(`${k}_${place}`);
   const at = (place: string) => `queries::${k}_${place}`;
@@ -163,7 +164,8 @@ for (const [k, c] of Object.entries(cases)) {
   const param = typeof given === "string" ? given : given[chrono ? "chrono" : "jiff"];
   const one = (place: string, params: string) => `(${at(place)}::Query { ${params} }).run(db).await`;
   // What the database has for the value, and for what each parameter makes of a Rust value `v` of it.
-  const text = dialect === "postgres" ? "v::text" : `cast(${dialect === "sqlite" ? "typeof(v) || ' ' || quote(v)" : c.text ?? "v"} as ${dialect === "mysql" ? "char" : "text"})`;
+  const textOf = (v: string) => (dialect === "postgres" ? `${v}::text` : `cast(${dialect === "sqlite" ? `typeof(${v}) || ' ' || quote(${v})` : (c.text ?? "v").replace(/\bv\b/g, () => v)} as ${dialect === "mysql" ? "char" : "text"})`);
+  const text = textOf("v");
   const check = c.from ? "fits" : "same";
   const stored = (done: string) => `match ${done} { Ok(_) => ${check}(&text, sqlx::query_scalar(${literal(`select ${text} from w_${k} order by id desc limit 1`)}).fetch_one(db).await), Err(e) => ${c.from ? "fits(&text, Err(e))" : "Err(e.to_string())"} }`;
   const input = (place: string, member: string) => one(place, `input: ${at(place)}::Input { ${member} }`);
@@ -211,13 +213,29 @@ for (const [k, c] of Object.entries(cases)) {
     const grid = `grid: ${at("nested_record_member")}::Grid${pascal(k)} { n: Some(1), vs: Some(vec![vec![Some(${element}), None].into()]) }`;
     reads.push(`match ${one("nested_record", "id")} { Ok(row) => { let row = row.unwrap(); let text = row.text.text(); assert_eq!(row.grid.n, Some(1)); let Ok([Nested::List(line)]) = <[_; 1]>::try_from(row.grid.vs.unwrap()) else { panic!("its list") }; let [Nested::Item(Some(v)), Nested::Item(None)] = two(line) else { panic!("its elements") }; let given = v.clone(); let result = same(&text, ${input("nested_record_member", grid)}.map(|r| r.map(|r| r.text.text()).text())); say("nested_record_member", result.clone()); say("nested_record", result); let v = given; say("nested_member", same(&text, ${input("nested_member", `v: vec![vec![Some(${element}), None].into()]`)}.map(|r| r.map(|r| r.text.text()).text()))); } ${errors("nested_record", ["nested_record_member", "nested_member"])} }`);
   }
-  for (const place of ["json", "nested_json"].filter(has)) {
-    const compared = dialect === "postgres" ? `let text = row.text.text(); let same = sqlx::query_scalar::<_, bool>("select $1::jsonb = $2::jsonb").bind(&back).bind(&text).fetch_one(db).await.unwrap();` : `let text: String = sqlx::query_scalar(${literal(`select cast(json_object('v', v) as char) from t_${k} where id = ?`)}).bind(id).fetch_one(db).await.unwrap(); let same = serde_json::from_str::<serde_json::Value>(&text).unwrap() == serde_json::from_str::<serde_json::Value>(&back).unwrap();`;
-    reads.push(`say(${literal(place)}, match ${one(place, "id")} { Ok(row) => { let row = row.unwrap(); let back = serde_json::to_string(&row.doc).unwrap(); ${compared} if same { Ok(()) } else { Err(format!("wrong: {text} came back as {back}")) } } Err(e) => Err(e.to_string()) });`);
+  // A value inside JSON the statement builds goes back through a parameter too, as its column's does.
+  for (const place of ["json", "jsonb", "nested_json"].filter(has)) {
+    const held = place === "nested_json" ? "inner(row.doc.0.v)" : "row.doc.0.v";
+    const compared = dialect === "postgres"
+      ? `let text = row.text.text(); let same = sqlx::query_scalar::<_, bool>("select $1::jsonb = $2::jsonb").bind(&back).bind(&text).fetch_one(db).await.unwrap();`
+      : `let text: String = sqlx::query_scalar(${literal(`select cast(json_object('v', v) as char) from t_${k} where id = ?`)}).bind(id).fetch_one(db).await.unwrap(); let same = serde_json::from_str::<serde_json::Value>(&text).unwrap() == serde_json::from_str::<serde_json::Value>(&back).unwrap();`;
+    // One in an array is the array's element there too.
+    const inside = c.pass?.built ?? (place === "nested_json" ? element : undefined);
+    const alone = writes.filter(([to]) => to === "member" || to === "param");
+    const goes = alone.filter(([to]) => !(inside && to === "param" && has("member"))).map(([to, write]) => (inside && to === "member" ? write.replace(member, () => inside) : write));
+    const result = c.built === "text"
+      ? `same(&text, Ok(${held}))`
+      : c.built === "geojson"
+        ? `{ let back = serde_json::to_string(&row.doc).unwrap(); ${compared} if same { Ok(()) } else { Err(format!("wrong: {text} came back as {back}")) } }`
+        : c.shown
+          ? `{ let v = ${held}; ${read} }`
+          : `{ let v = ${held}; let written: Vec<(&str, Result<(), String>)> = vec![${goes.map((write) => `("", { let v = v.clone(); ${write} })`).join(", ")}]; ${read} }`;
+    const kept = c.kept ? `let text: String = sqlx::query_scalar(${literal(`select ${textOf(c.kept.replaceAll("{json}", place === "nested_json" ? "jsonb" : place))} from t_${k} where id = ${bound}`)}).bind(id).fetch_one(db).await.unwrap(); ` : "";
+    reads.push(`match ${one(place, "id")} { Ok(row) => { let row = row.unwrap(); ${kept}let result = ${result}; say(${literal(place)}, result); } ${errors(place)} }`);
   }
   functions.push(`async fn case_${k}(db: &Pool, id: Id, value: &str) {
     let say = |place: &str, result: Result<(), String>| say(${literal(k)}, value, place, result);
-    let text: String = sqlx::query_scalar(${literal(`select ${text} from t_${k} where id = ${dialect === "postgres" ? "$1" : "?"}`)}).bind(id).fetch_one(db).await.unwrap();
+    let text: String = sqlx::query_scalar(${literal(`select ${text} from t_${k} where id = ${bound}`)}).bind(id).fetch_one(db).await.unwrap();
     ${reads.join("\n    ")}
 }`);
 }
@@ -232,6 +250,11 @@ writeFileSync(
 mod queries;
 use reylo::{Enum, Nested};
 fn two<T>(list: Vec<T>) -> [T; 2] { list.try_into().ok().expect("two of them") }
+${dialect === "postgres" ? `fn inner<T>(mut lists: Vec<Nested<Option<T>>>) -> T {
+    let Some(Nested::List(line)) = lists.pop() else { panic!("its list") };
+    let [Nested::Item(Some(v)), Nested::Item(None)] = two(line) else { panic!("its elements") };
+    v
+}` : ""}
 type Pool = sqlx::${pool};
 type Id = ${dialect === "sqlite" ? "i64" : "i32"};
 trait Text { fn text(self) -> String; }

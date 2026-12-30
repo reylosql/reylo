@@ -115,9 +115,10 @@ test("Postgres: a value inside JSON is the value a column of its type is, in eve
       // Text no class holds is refused with its place, and a cast keeps what the statement asks for.
       await assert.rejects(async () => on(db).run(q.endless!), /Column "doc" holds, inside its JSON at \/list\/0, "infinity", which no Temporal\.Instant holds/);
       assert.equal((await on(db).run(q.text!) as any)[0].doc.id, 1);
-      // With no codec a date and a time are the text Postgres writes there, and a 64-bit integer a BigInt still.
+      // With no codec each is its column's own text too.
+      for (const { doc, docb: _, whole: __, docs: ___, nested: ____, ...columns } of (await on(db).run(uncoded)) as any[]) assert.deepEqual({ ...doc }, columns);
       const [first] = (await on(db).run(uncoded)) as any[];
-      assert.deepEqual({ ...first.doc }, { id: 1n, at: "2026-12-29T14:30:00.123456-08:00", wall: "2026-12-29T14:30:00.5", day: "2026-12-29", clock: "14:30:00.5", span: "1 mon 2 days 03:04:05.5", price: "1234.50", days: ["2026-12-29", null, "0044-03-15 BC"], small: 1 });
+      assert.deepEqual({ ...first.doc }, { id: 1n, at: "2026-12-29T22:30:00.123456Z", wall: "2026-12-29T14:30:00.500000", day: "2026-12-29", clock: "14:30:00.5", span: "P1M2DT3H4M5.5S", price: "1234.50", days: ["2026-12-29", null, "-000043-03-15"], small: 1 });
     }
   } finally {
     await client.end();
@@ -227,7 +228,7 @@ test("MySQL: a value inside JSON is the value a column of its type is, on mysql2
       assert.deepEqual(rows.map((r) => [r.doc.id, r.doc.big]), [[1n, 18446744073709551615n], [9007199254740993n, 9007199254740993n], [-9223372036854775808n, null]]);
       assert.deepEqual(shown(await on(db).run(grouped)), { docs: [{ id: 1n, at: "Temporal.PlainDateTime 2026-12-29T22:30:00.123456" }], counted: { n: 1n } });
       const [first] = (await on(db).run(texts)) as any[];
-      assert.deepEqual({ ...first.doc }, { id: 1n, big: 18446744073709551615n, at: "2026-12-29 22:30:00.123456", wall: "2026-12-29 14:30:00.500000", day: "2026-12-29", span: "26:03:04.500000", price: "1234.5000000000", small: 1 });
+      assert.deepEqual({ ...first.doc }, { id: 1n, big: 18446744073709551615n, at: "2026-12-29T22:30:00.123456", wall: "2026-12-29T14:30:00.500000", day: "2026-12-29", span: "26:03:04.500000", price: "1234.5000000000", small: 1 });
     }
   } finally {
     await mariadb.end();
@@ -298,7 +299,7 @@ test("SQLite: a column declared a 64-bit integer is a BigInt inside JSON as outs
   try {
     const declared = await declarations(root, Object.fromEntries(Object.entries(statements).map(([name, sql]) => [`${name}.sql`, sql])));
     assert.match(row(declared["each.sql"]!), /doc: \{ id: number; n: number \| null; big: bigint \| null; wide: bigint \| null; i8: bigint \| null \} \}$/);
-    assert.equal(row(declared["all.sql"]!), "{ docs: { id: number; big: bigint | null }[]; counted: { n: number; literal: bigint; five: 5 } }");
+    assert.equal(row(declared["all.sql"]!), "{ docs: { id: number; big: bigint | null }[]; counted: { n: number; literal: 9007199254740993n; five: 5 } }");
     assert.equal(row(declared["mixed.sql"]!), `{ doc: { k: "big"; v: bigint | null } | { k: "id"; v: bigint } }`);
     await closeSessions();
     const q = Object.fromEntries(await Promise.all(Object.entries(statements).map(async ([name, sql]) => [name, await built(root, name, sql)] as const)));
@@ -314,6 +315,29 @@ test("SQLite: a column declared a 64-bit integer is a BigInt inside JSON as outs
     await closeSessions();
     db.close();
   }
+});
+
+test("SQLite: a BOOLEAN column's value inside JSON is the truth value its column is, whichever class SQLite stored it in, and one that is neither is refused", async () => {
+  const dir = mkdtempSync(join(tmpdir(), "reylo-json-truths-")), file = join(dir, "app.db"), db = new DatabaseSync(file);
+  db.exec("create table tasks (id integer primary key, done boolean); insert into tasks values (1, 1), (2, 0), (3, 'true'), (4, 'false'), (5, 't'), (6, null)");
+  assert.deepEqual(db.prepare("select typeof(done) as t from tasks order by id").all().map(({ t }) => t), ["integer", "integer", "text", "text", "text", "null"]);
+  writeFileSync(join(dir, "package.json"), "{}");
+  writeFileSync(join(dir, ".env"), `DATABASE_URL=file:${file}\n`);
+  const sql = "select done, json_object('done', done, 'list', json_array(done)) as doc, (select json_group_array(json_object('done', t.done)) from tasks t where t.id = tasks.id) as docs from tasks order by id\n";
+  const declared = row((await declarations(dir, { "each.sql": sql }))["each.sql"]!);
+  assert.equal(declared, "{ done: boolean | null; doc: { done: boolean | null; list: [boolean | null] }; docs: { done: boolean | null }[] }");
+  const query = await built(dir, "each", sql), found = onSync(db).run(query) as any[];
+  assert.deepEqual(found.map(({ done }) => done), [true, false, true, false, true, null]);
+  for (const { done, doc, docs } of found) assert.deepEqual([doc, docs], [{ done, list: [done] }, [{ done }]]);
+  // Beside another branch's text no one can tell whose a text is, so it stays text.
+  const beside = await built(dir, "beside", "select json_object('v', case when id = 3 then done else 'later' end) as doc from tasks where id in (3, 4) order by id\n");
+  assert.deepEqual((onSync(db).run(beside) as any[]).map(({ doc }) => doc), [{ v: "true" }, { v: "later" }]);
+  db.exec("update tasks set done = 'soon' where id = 1");
+  assert.throws(() => onSync(db).run(query), /"done" is a boolean, stored as 0 or 1, and holds "soon"/);
+  const alone = await built(dir, "alone", "select json_object('done', done) as doc from tasks where id = 1\n");
+  assert.throws(() => onSync(db).run(alone), /"soon"/);
+  db.close();
+  await closeSessions();
 });
 
 test("SQL Server: a value inside JSON is the value a column of its type is", { skip: sqlserverLive, timeout: 120_000 }, async () => {

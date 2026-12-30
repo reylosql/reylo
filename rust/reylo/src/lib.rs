@@ -20,8 +20,13 @@ pub mod migrate;
 #[cfg(feature = "migrate")]
 pub use reylo_macros::migrate;
 
+#[doc(hidden)]
+pub mod document;
 mod enums;
 mod exact;
+// What reads a date's text, which only a date library's feature calls.
+#[cfg_attr(not(any(feature = "chrono", feature = "_time")), allow(dead_code))]
+mod moment;
 mod structured;
 #[cfg(feature = "postgres")]
 mod pg_binary;
@@ -30,6 +35,7 @@ mod pg_codecs;
 #[cfg(feature = "postgres")]
 mod row_order;
 mod finite;
+mod json;
 mod json_schema;
 #[cfg(feature = "mysql")]
 mod mysql_types;
@@ -79,6 +85,7 @@ pub mod __private {
     #[cfg(all(feature = "sqlx_0_8", not(feature = "sqlx_0_9")))]
     pub type ArgumentBuffer<'q, DB> = <DB as sqlx::Database>::ArgumentBuffer<'q>;
 
+    pub use crate::document;
     pub use futures_core::stream::BoxStream;
     pub use crate::fit::{fit_member, fit_param, Fit, Fitted, Limit};
     pub use crate::json_schema::{checked, written, Checked, JsonSchema};

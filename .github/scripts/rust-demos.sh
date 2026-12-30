@@ -376,7 +376,7 @@ mod user_ids {
 }
 EOF
 # A shape's braces must not keep rustc from substituting the field's type.
-row_refuses json_into_plain demo-sqlite sqlite:demo.db rust/demo-sqlite/src/main.rs 'the column `profile` is json \{ id: sqlite-integer \}, which doesn'"'"'t convert into `(std::string::)?String`' <<'EOF'
+row_refuses json_into_plain demo-sqlite sqlite:demo.db rust/demo-sqlite/src/main.rs 'the column `profile` is json \{ id: INTEGER \}, which doesn'"'"'t convert into `(std::string::)?String`' <<'EOF'
 #[reylo::sql("select json_object('id', id) as profile from users")]
 mod plain_profile {
     pub struct Row { pub profile: String }

@@ -125,6 +125,34 @@ test("SQLite: an integer parameter and a BOOLEAN column's truth value bind as th
   }
 });
 
+test("MySQL: a value at each end of a cast's type is the one the statement reads, whatever MySQL takes the parameter of its CAST for", { skip: mysqlLive }, async () => {
+  const digits = "12345678901234567890123456789012345.678901234567890123456789012345";
+  const casts: [type: string, value: unknown, read: string][] = [
+    ["tinyint", -128, "-128"],
+    ["bigint", 9223372036854775807n, "9223372036854775807"], ["bigint", "-9223372036854775808", "-9223372036854775808"], ["bigint", 9007199254740991, "9007199254740991"],
+    ["int unsigned", 4294967295, "4294967295"],
+    ["bigint unsigned", 18446744073709551615n, "18446744073709551615"], ["bigint unsigned", "9223372036854775808", "9223372036854775808"], ["bigint unsigned", 9007199254740991, "9007199254740991"], ["bigint unsigned", 0, "0"],
+    ["decimal(65,30)", digits, digits], ["decimal(65,30)", `-${digits}`, `-${digits}`], ["decimal(10,2)", 0.07, "0.07"],
+    ["double", 1.7976931348623157e308, "1.7976931348623157e308"], ["double", 0.30000000000000004, "0.30000000000000004"],
+    ["date", "0001-01-01", "0001-01-01"], ["date", "9999-12-31", "9999-12-31"],
+    ["time", "00:00:01", "00:00:01"], ["time", "10:05:20", "10:05:20"], ["time(6)", "-838:59:58.999999", "-838:59:58.999999"],
+    ["datetime", "9999-12-31 23:59:59.999999", "9999-12-31 23:59:59.999999"], ["datetime(3)", "2026-10-20 10:05:20.001", "2026-10-20 10:05:20.001"],
+  ];
+  const own = await mysqlDatabase("reylo_cast_ends", "create table ids (id bigint unsigned primary key); insert into ids values (18446744073709551615), (9223372036854775807)");
+  const root = project("mysql2");
+  try {
+    for (const [i, [type, value, read]] of casts.entries()) {
+      const { query } = await built(root, own.url, `cast_${i}`, `select cast(:v::${type} as char) as v`);
+      assert.deepEqual({ ...(await on(own.db).run(query, { v: value })) }, { v: read }, type);
+    }
+    const byId = await built(root, own.url, "by_id", "select id from ids where id = :id::bigint unsigned");
+    assert.deepEqual({ ...(await on(own.db).run(byId.query, { id: 18446744073709551615n })) }, { id: 18446744073709551615n });
+  } finally {
+    await closeSessions();
+    await own.drop();
+  }
+});
+
 test("MySQL: a cast is MySQL's own, LIMIT and a text cast take the bare placeholder, and a value the cast would change is refused", { skip: mysqlLive }, async () => {
   const own = await mysqlDatabase("reylo_casts");
   const url = new URL(own.url);
@@ -179,7 +207,7 @@ test("MySQL: a cast is MySQL's own, LIMIT and a text cast take the bare placehol
     await assert.rejects(async () => on(db).run(fine.query, { at: "2026-10-20 23:59:59", micro: "2026-10-20.5", t: "23:59" }), /Parameter "micro" is datetime, as text like/);
     await assert.rejects(async () => on(db).run(fine.query, { at: "2026-10-20 23:59:59", micro: "2026-10-20", t: "23:59.5" }), /Parameter "t" is time, as text like "19:06:48"/);
     const doc = await built(root, url.href, "doc", "select json_extract(:doc::json, '$.a') as a, :id::bigint unsigned as id");
-    assert.equal(doc.text, "select json_extract(CAST(? AS JSON), '$.a') as a, CAST(? AS UNSIGNED) as id");
+    assert.equal(doc.text, "select json_extract(CAST(? AS JSON), '$.a') as a, CAST(CAST(? AS DECIMAL(20,0)) AS UNSIGNED) as id");
     assert.deepEqual({ ...(await on(db).run(doc.query, { doc: { a: [1, 2] }, id: 7 })) }, { a: [1, 2], id: 7n });
     await assert.rejects(async () => on(db).run(doc.query, { doc: {}, id: -1 }), /Parameter "id" is bigint unsigned, from 0 to 18446744073709551615; got -1/);
     // A text cast is the bare placeholder: a CAST to CHAR would take the connection's collation

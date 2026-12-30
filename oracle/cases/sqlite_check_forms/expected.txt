@@ -25,10 +25,10 @@ free_branch.sql: many () -> { radius: INTEGER(int64 | float(11,52) | string(UTF-
 in_expression.sql: many () -> { at: string(UTF-8, ill-formed) }
 inactive.sql: many () -> { note: TEXT(string(UTF-8, ill-formed) | bytes)?, reason: TEXT(string(UTF-8, ill-formed) | bytes) }
 joined.sql: many () -> { published_at: TEXT(string(UTF-8, ill-formed) | bytes), name: TEXT(string(UTF-8, ill-formed) | bytes)? }
-json_group.sql: one () -> { docs: json ({ at: string })[] }
-json_object.sql: many () -> { doc: json { at: string, status: string } }
-json_tagged.sql: many () -> { doc: json { type: 'post', at: string } }
-json_tagged_any.sql: many () -> { doc: json { type: 'post', at: string? } }
+json_group.sql: one () -> { docs: json ({ at: TEXT(UTF-8, ill-formed) })[] }
+json_object.sql: many () -> { doc: json { at: TEXT(UTF-8, ill-formed), status: TEXT(UTF-8, ill-formed) } }
+json_tagged.sql: many () -> { doc: json { type: string(UTF-8, ill-formed, 'post'), at: TEXT(UTF-8, ill-formed) } }
+json_tagged_any.sql: many () -> { doc: json { type: string(UTF-8, ill-formed, 'post'), at: TEXT(UTF-8, ill-formed)? } }
 left_join.sql: many () -> { published_at: TEXT(string(UTF-8, ill-formed) | bytes)? }
 left_join_where.sql: many () -> { published_at: TEXT(string(UTF-8, ill-formed) | bytes) }
 level_any.sql: many () -> { note: TEXT(string(UTF-8, ill-formed) | bytes)? }
