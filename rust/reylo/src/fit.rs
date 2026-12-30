@@ -1,7 +1,8 @@
 //! [`Fit`]: a value held to the type its statement writes for it, in a structured parameter's column
 //! list (`balance numeric(12,2)`) or in a cast Reylo writes as the database's own (MySQL's
-//! `:at::datetime(3)`). The database would round one that is finer, with no error. So a decimal is
-//! refused, and a time is cut to the digits the type keeps, never rounded up to a later one.
+//! `:at::datetime(3)`). The database would round one that is finer, or cut the end off a longer text, with no
+//! error. So a decimal and a text are refused, and a time is cut to the digits the type keeps, never rounded up
+//! to a later one.
 
 use crate::sqlx;
 use crate::__private::ArgumentBuffer;
@@ -17,6 +18,12 @@ pub enum Limit {
     Digits { precision: u32, scale: i32 },
     /// A time that keeps this many digits after its seconds.
     Fraction(u32),
+    /// A text of this many characters at most, or bytes.
+    Length { most: u64, bytes: bool },
+    /// Bytes, this many exactly (MySQL's `binary(16)`, which adds zero bytes to fewer) or at most.
+    Bytes { most: u64, exact: bool },
+    /// Postgres's `"char"`, one byte.
+    Char,
     /// A composite, by those of its fields that have a limit.
     Fields(&'static [(&'static str, Limit)]),
 }
@@ -111,6 +118,50 @@ fn digits(text: &str, precision: u32, scale: i32) -> Result<(), String> {
         Err(format!("holds {}, {scale} of them after the point, so {text} is too large", count(i128::from(precision))))
     } else {
         Ok(())
+    }
+}
+
+/// Refuses `text` where a type holds less, as the database would cut its end off.
+fn length(text: &str, limit: Limit) -> Result<(), String> {
+    let (most, bytes) = match limit {
+        Limit::Length { most, bytes } => (most, bytes),
+        // Postgres reads a backslash and three octal digits as the byte they number.
+        Limit::Char if !matches!(text.as_bytes(), [b'\\', digits @ ..] if digits.len() == 3 && digits.iter().all(|b| matches!(b, b'0'..=b'7'))) => (1, true),
+        _ => return Ok(()),
+    };
+    let held = if bytes { text.len() } else { text.chars().count() } as u64;
+    let what = if bytes { "byte" } else { "character" };
+    let s = if most == 1 { "" } else { "s" };
+    if held > most { Err(format!("holds {most} {what}{s}, and this one has {held}")) } else { Ok(()) }
+}
+
+fn bytes(held: usize, most: u64, exact: bool) -> Result<(), String> {
+    let (held, s) = (held as u64, if most == 1 { "" } else { "s" });
+    if held > most || exact && held < most { Err(format!("holds {}{most} byte{s}, and this one has {held}", if exact { "exactly " } else { "" })) } else { Ok(()) }
+}
+
+impl Fit for String {
+    type Sent = Self;
+    fn fit(self, limit: Limit) -> Result<Self, String> {
+        length(&self, limit).map(|()| self)
+    }
+}
+
+impl Fit for &str {
+    type Sent = Self;
+    fn fit(self, limit: Limit) -> Result<Self, String> {
+        length(self, limit).map(|()| self)
+    }
+}
+
+/// Bytes, as MySQL's `binary(16)` holds them.
+impl Fit for Vec<u8> {
+    type Sent = Self;
+    fn fit(self, limit: Limit) -> Result<Self, String> {
+        match limit {
+            Limit::Bytes { most, exact } => bytes(self.len(), most, exact).map(|()| self),
+            _ => Ok(self),
+        }
     }
 }
 
@@ -308,6 +359,15 @@ pub(crate) fn fit_json(text: &str, limit: Limit) -> Result<Cow<'_, str>, String>
             let written: String = serde_json::from_str(text).map_err(read)?;
             digits(written.trim(), precision, scale).map(|()| text.into())
         }
+        // As the statement takes bytes inside a row, two hexadecimal digits each.
+        (Some(b'"'), Limit::Bytes { most, exact }) => {
+            let written: String = serde_json::from_str(text).map_err(read)?;
+            bytes(written.len() / 2, most, exact).map(|()| text.into())
+        }
+        (Some(b'"'), Limit::Length { .. } | Limit::Char) => {
+            let written: String = serde_json::from_str(text).map_err(read)?;
+            length(&written, limit).map(|()| text.into())
+        }
         // As text, since MySQL reads a number inside JSON as a double.
         (Some(b'-' | b'0'..=b'9'), Limit::Digits { precision, scale }) => digits(text, precision, scale).map(|()| format!("\"{text}\"").into()),
         _ => Ok(text.into()),
@@ -368,6 +428,25 @@ mod tests {
         assert_eq!((held("0.0099", 2, 4), held("0.0100", 2, 4).is_err()), (Ok(()), true));
         assert_eq!((held("99900", 3, -2), held("150", 3, -2).is_err(), held("100000", 3, -2).is_err()), (Ok(()), true, true));
         assert_eq!(held("1.05", 2, 1), Err("keeps 1 digit after the point, so 1.05 would be rounded".into()));
+    }
+
+    #[test]
+    fn a_text_past_its_length_is_refused() {
+        let held = |text: &str, limit| text.fit(limit).map(str::to_string).map_err(|why| (why, text.len()));
+        let four = Limit::Length { most: 4, bytes: false };
+        assert_eq!((held("é😀éé", four), held("ABCD ", four)), (Ok("é😀éé".into()), Err(("holds 4 characters, and this one has 5".into(), 5))));
+        assert_eq!(held("éé", Limit::Length { most: 3, bytes: true }).unwrap_err().0, "holds 3 bytes, and this one has 4");
+        assert!(["", "a", r"\200"].iter().all(|text| held(text, Limit::Char).is_ok()));
+        assert_eq!((held("ab", Limit::Char).unwrap_err().0, held("é", Limit::Char).is_err()), ("holds 1 byte, and this one has 2".into(), true));
+        let two = |held: &[u8], exact| held.to_vec().fit(Limit::Bytes { most: 2, exact }).map_err(|why| why.to_string());
+        assert_eq!((two(&[1, 2, 3], false), two(&[1], false)), (Err("holds 2 bytes, and this one has 3".into()), Ok(vec![1])));
+        // MySQL would add a zero byte.
+        assert_eq!((two(&[1], true), two(&[1, 2], true)), (Err("holds exactly 2 bytes, and this one has 1".into()), Ok(vec![1, 2])));
+        assert_eq!(vec![Some("a".to_string()), None].fit(four), Ok(vec![Some("a".into()), None]));
+        // Its own characters, not the ones JSON escapes them with.
+        let pair = Limit::Bytes { most: 2, exact: true };
+        assert!(fit_json(r#""01ff""#, pair).is_ok() && fit_json(r#""01""#, pair).is_err());
+        assert!(fit_json(r#""\u00e9\n\"\\""#, four).is_ok() && fit_json(r#"["ABCD","ABCD "]"#, four).is_err());
     }
 
     #[test]

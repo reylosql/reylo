@@ -1,4 +1,4 @@
-1533 exact, 186 refused, 0 wrong, 34 of JSON with no schema, 156 writes of a value whose read is refused
+1557 exact, 219 refused, 0 wrong, 34 of JSON with no schema, 156 writes of a value whose read is refused
 
 refused | int4multirange | every value | v: sqlx cannot prepare a statement with a Postgres multirange column or parameter (sqlx rejects pg_type.typtype = 'm'): cast it to text (as `v::text`) or unnest it into a range array (as `array(select unnest(v))`) | array, array_param, column, param, record, record_member
 refused | numeric_10_2 | every value | doc_v holds a decimal inside JSON, which no Rust number reads exactly: cast it to text inside the JSON, as `x::text` | json
@@ -62,6 +62,16 @@ refused | daterange | empty | an empty range has no representation in sqlx's PgR
 refused | tsrange | [-infinity,infinity] | -infinity is no Rust date or time: read the column as text (`x::text`) to keep it | column, array, record
 refused | tstzrange | empty | an empty range has no representation in sqlx's PgRange: read the column as text (`x::text`) to keep it | column, array, record
 refused | timestamptz_domain | infinity | infinity is no Rust date or time: read the column as text (`x::text`) to keep it | column, array, record
+refused | varchar_4 | ABCD  | the member v holds 4 characters, and this one has 5 | member, record_member, member_array
+refused | varchar_4 | ABCDE | the member v holds 4 characters, and this one has 5 | member, record_member, member_array
+refused | char_4 | ABCD  | the member v holds 4 characters, and this one has 5 | member, record_member, member_array
+refused | char_4 | ABCDE | the member v holds 4 characters, and this one has 5 | member, record_member, member_array
+refused | code_domain | ABCD  | the member v holds 4 characters, and this one has 5 | member, record_member, member_array
+refused | name_63 | nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn... | the member v holds 63 bytes, and this one has 64 | member, record_member, member_array, member, record_member, member_array
+refused | one_char_1 | ab | the member v holds 1 byte, and this one has 2 | member, record_member, member_array
+refused | one_char_1 | é | the member v holds 1 byte, and this one has 2 | member, record_member, member_array
+refused | varbit_3 | 1010 | error returned from database: bit string too long for type bit varying(3) | member, record_member, member_array
+refused | bit_3 | 1010 | error returned from database: bit string length 4 does not match type bit(3) | member, record_member, member_array
 refused | numeric_6_2 | 1.505 | the member v keeps 2 digits after the point, so 1.505 would be rounded | member, record_member, member_array
 refused | numeric_6_2 | -0.001 | the member v keeps 2 digits after the point, so -0.001 would be rounded | member, record_member, member_array
 refused | numeric_6_2 | 10000 | the member v holds 6 digits, 2 of them after the point, so 10000 is too large | member, record_member, member_array

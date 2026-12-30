@@ -20,7 +20,7 @@ use crate::{Dates, Decimals, Dialect, Features, Networks, Options};
 use proc_macro2::{Ident, Span, TokenStream as TokenStream2, TokenTree};
 use quote::{format_ident, quote};
 use reylo_engine_core::config::{RustCodecs, RustDates};
-use reylo_engine_core::types::{Kind, Type};
+use reylo_engine_core::types::{BytesType, Kind, StringType, Type};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -309,6 +309,12 @@ impl Shape {
             Shape::Vec(s) => s.leaf_of(&generic_arg(written, "Vec", name, "is an array: write its type as `Vec<…>`")?, name),
         }
     }
+}
+
+/// Whether MySQL cuts a value of `t` to what the cast `written` holds: a text or bytes only where it writes a
+/// length, since one of a `text` is a `char` of any.
+pub(crate) fn cuts(t: &Type, written: &str) -> bool {
+    !matches!(t.kind, Kind::String(_) | Kind::Bytes(_)) || written.contains('(')
 }
 
 /// Default encoding for a leaf value `v` (a reference to the field's value).
@@ -1606,7 +1612,7 @@ impl Types {
     /// `t` holds, where the database would round a value past it.
     fn fitted_writer(&mut self, t: &Type, key: &str, ty: &TokenStream2) -> Option<String> {
         let limit = self.limit(t)?;
-        let write: syn::Path = syn::parse_str(self.field_wire(t)?).ok()?;
+        let write: syn::Path = syn::parse_str(self.field_wire(t).unwrap_or("::reylo::serde::Serialize::serialize")).ok()?;
         let kept = quote!(#key #limit #ty).to_string();
         if let Some(writer) = self.codec_wrappers.get(&kept) {
             return Some(writer.to_string());
@@ -1621,9 +1627,9 @@ impl Types {
         Some(writer.to_string())
     }
 
-    /// The `reylo::__private::Limit` of a value of `t`, or of each element or bound of one: a decimal's digits,
-    /// and a time's where it keeps fewer than the microsecond's six every time is written with. SQLite holds a
-    /// value to neither.
+    /// The `reylo::__private::Limit` of a value of `t`, or of each element or bound of one: a decimal's digits, a
+    /// text's length, and a time's digits where it keeps fewer than the microsecond's six every time is written
+    /// with. SQLite holds a value to none.
     pub(crate) fn limit(&self, t: &Type) -> Option<TokenStream2> {
         self.limit_under(t, 6)
     }
@@ -1636,6 +1642,17 @@ impl Types {
             Kind::Decimal(d) if self.dialect != Dialect::Sqlite => {
                 let (precision, scale) = (d.precision?, d.max_scale?);
                 return Some(quote!(::reylo::__private::Limit::Digits { precision: #precision, scale: #scale }));
+            }
+            Kind::String(_) if self.dialect == Dialect::Postgres && t.label.as_deref() == Some("char") => return Some(quote!(::reylo::__private::Limit::Char)),
+            Kind::String(_) if self.dialect == Dialect::Postgres && t.label.as_deref() == Some("name") => return Some(quote!(::reylo::__private::Limit::Length { most: 63, bytes: true })),
+            Kind::String(StringType { size: Some(size), .. }) if self.dialect != Dialect::Sqlite => {
+                let (most, bytes) = (size.exact.or(size.max)?, size.unit.is_some());
+                return Some(quote!(::reylo::__private::Limit::Length { most: #most, bytes: #bytes }));
+            }
+            // MySQL's `binary(16)` and `varbinary(16)`; Postgres's bytes of one size are addresses, each a type of its own.
+            Kind::Bytes(BytesType { size: Some(size), .. }) if self.dialect == Dialect::Mysql => {
+                let (most, exact) = (size.exact.or(size.max)?, size.exact.is_some());
+                return Some(quote!(::reylo::__private::Limit::Bytes { most: #most, exact: #exact }));
             }
             Kind::Time(t) => &t.tick,
             Kind::DateTime(t) => &t.tick,
