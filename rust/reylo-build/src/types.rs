@@ -1352,7 +1352,7 @@ impl Types {
 
     /// Encodes one attribute of a Postgres composite struct for `PgRecordEncoder`, preserving the
     /// exact attribute OID when it differs from the Rust type's default `Type::type_info()`
-    /// (`varchar`, `bpchar`, `name`, `cidr`, `varbit`, `json`, or a scalar domain).
+    /// (`varchar`, `bpchar`, `name`, `cidr`, `bit`, `varbit`, `json`, or a scalar domain).
     fn pg_composite_encode_field(&self, raw_ty: &Type, shape: &Shape, val: TokenStream2) -> TokenStream2 {
         let domain_name = raw_ty.label.as_deref().filter(|n| self.domains.contains_key(*n));
         let base_ty = self.based(raw_ty);
@@ -1373,6 +1373,10 @@ impl Types {
             Some("name") => shape.encode_leaves(val, &|leaf, ty, v| {
                 let inner = encode_leaf_default(leaf, ty, v);
                 quote!(::reylo::__private::PgOidEncode::<19, 1003, _>(#inner))
+            }),
+            Some("bit") => shape.encode_leaves(val, &|leaf, ty, v| {
+                let inner = encode_leaf_default(leaf, ty, v);
+                quote!(::reylo::__private::PgOidEncode::<1560, 1561, _>(#inner))
             }),
             Some("varbit") => shape.encode_leaves(val, &|leaf, ty, v| {
                 let inner = encode_leaf_default(leaf, ty, v);

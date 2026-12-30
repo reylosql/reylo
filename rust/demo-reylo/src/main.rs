@@ -99,6 +99,9 @@ mod other_contacts {}
 #[reylo::sql("select to_jsonb(r.contact) as doc from :rows::rows(contact contacts) as r")]
 mod echo_contact_rows {}
 
+#[reylo::sql("select :flagged::flagged as flagged")]
+mod echo_flagged {}
+
 #[reylo::sql("select r.id, r.doc from :rows::rows(id int not null, doc jsonb not null, note jsonb) as r")]
 mod json_rows {}
 
@@ -651,6 +654,12 @@ async fn main() -> Result<(), sqlx::Error> {
     assert_eq!(mixed[0].score, item.score);
     item.docs = Some(vec![Some(serde_json::json!([1, 2]))]);
     assert!(serde_json::to_string(&mixed_events::Entry { item }).unwrap_err().to_string().contains("array dimension"));
+
+    // A composite's bit strings, each written as the type its field has.
+    let bits = |text: &str| text.chars().map(|c| c == '1').collect::<sqlx::types::BitVec>();
+    let flagged = echo_flagged::Flagged { flags: Some(bits("101")), sets: Some(vec![Some(bits("011")), None]), mask: Some(bits("1")) };
+    let read = echo_flagged::Query { flagged: flagged.clone() }.run(&pool).await?.flagged;
+    assert_eq!((read.flags, read.sets, read.mask), (flagged.flags, flagged.sets, flagged.mask));
 
     // A JSON null in a member declared `not null` is refused by the member's name: Postgres would read it as
     // NULL, and drop the row.

@@ -349,12 +349,16 @@ pub(crate) mod decimal {
     }
 }
 
-/// A Postgres `numeric` as a `bigdecimal::BigDecimal`, which holds every finite one: sqlx's own
-/// decoder, with which NaN and the infinities are errors.
+/// A Postgres `numeric` as a `bigdecimal::BigDecimal`, which holds every finite one, with the zeros it shows:
+/// sqlx's own decoder reads `1.50` as `1.5000`.
 #[cfg(all(feature = "postgres", feature = "bigdecimal"))]
 impl<'r> crate::sqlx::Decode<'r, crate::sqlx::Postgres> for Exact<crate::sqlx::types::BigDecimal> {
     fn decode(value: crate::sqlx::postgres::PgValueRef<'r>) -> Result<Self, crate::sqlx::error::BoxDynError> {
-        Ok(Exact(<crate::sqlx::types::BigDecimal as crate::sqlx::Decode<'r, crate::sqlx::Postgres>>::decode(value)?))
+        use crate::sqlx::postgres::PgValueFormat;
+        Ok(Exact(match value.format() {
+            PgValueFormat::Binary => crate::pg_binary::PgBinary::decode_pg_binary(value.as_bytes()?, 0)?,
+            PgValueFormat::Text => value.as_str()?.parse().map_err(|e| format!("{e}: read the column as text (`x::text`) to keep it"))?,
+        }))
     }
 }
 
