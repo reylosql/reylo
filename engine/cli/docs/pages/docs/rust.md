@@ -1,13 +1,24 @@
 # Usage with Rust
 
-> Typed SQL in Rust. Compile-time macros infer each query's types from your live database and run it on sqlx.
+> Typed SQL in Rust. Compile-time macros infer each query's types from your live database and run it on sqlx or tokio-postgres.
 
-Reylo types each SQL statement from your live database at compile time and runs it on sqlx.
+Reylo types each SQL statement from your live database at compile time and runs it on sqlx or tokio-postgres.
+
+**sqlx**:
 
 ```rust
 let id: i32 = 1;
 let user = reylo::sqlx::query!("select name from users where id = $1", id)
     .run(&pool)
+    .await?;
+```
+
+**tokio-postgres**:
+
+```rust
+let id: i32 = 1;
+let user = reylo::tokio_postgres::query!("select name from users where id = $1", id)
+    .run(&client)
     .await?;
 ```
 
@@ -21,7 +32,7 @@ pub mod get_user {}
 let user = get_user::Query { id: 1 }.run(&pool).await?;
 ```
 
-Both macros type a query the same way at compile time, share one offline cache, and run on sqlx. Pass `.run()` your sqlx pool, connection, or transaction. You can also use their short names, `reylo::query!` and `#[reylo::sql]`.
+Both macros type a query the same way at compile time, and share one offline cache. Pass `.run()` your sqlx pool, connection, or transaction. You can also use their short names, `reylo::query!` and `#[reylo::sql]`. On tokio-postgres, pass a [client or transaction](https://reylo.dev/docs/rust#tokio-postgres).
 
 If you already use sqlx's macros, [Reylo vs. sqlx](https://reylo.dev/docs/sqlx) compares the two and shows how to move.
 
@@ -29,7 +40,7 @@ If you already use sqlx's macros, [Reylo vs. sqlx](https://reylo.dev/docs/sqlx) 
 
 To use Reylo in Rust, you'll need:
 
-- **sqlx 0.9.1 or later**, with its Tokio runtime and your database's driver. Postgres and MySQL also work on sqlx 0.8. SQLite needs 0.9.1 or later.
+- **sqlx 0.9.1 or later**, with its Tokio runtime and your database's driver. Postgres and MySQL also work on sqlx 0.8. SQLite needs 0.9.1 or later. Or, on Postgres, **tokio-postgres 0.7.17 or later**.
 - **A running dev database.** Reylo reads your current schema from it each time the crate compiles:
   - **Postgres** 14 to 19
   - **MySQL** 8.0.38 or later
@@ -39,20 +50,30 @@ ClickHouse and SQL Server work from TypeScript only, since sqlx has no driver fo
 
 ### Install
 
-Add Reylo and sqlx to `Cargo.toml`:
+Add Reylo and your driver to `Cargo.toml`:
+
+**sqlx**:
 
 ```sh
 cargo add reylo --features jiff,uuid
 cargo add sqlx@0.9 --features runtime-tokio,postgres
 ```
 
-Reylo's features choose the database and the Rust types the macros write:
+**tokio-postgres**:
+
+```sh
+cargo add reylo --no-default-features --features tokio_postgres_0_7,postgres,macros,migrate,jiff,uuid
+cargo add tokio-postgres@0.7
+```
+
+Reylo's features choose the driver, the database, and the Rust types the macros write:
 
 `Cargo.toml · dependencies.reylo`:
 
 ```toml
 features = [
   "sqlx_0_9",      # the default; or "sqlx_0_8"
+  "tokio_postgres_0_7",  # in place of sqlx, or beside it
   "postgres",      # the default; or "mysql" or "sqlite"
   "jiff",          # dates and times as jiff's types; or "chrono" or "time"
   "uuid",          # uuid as uuid::Uuid
@@ -67,7 +88,7 @@ features = [
 ]
 ```
 
-If a statement reads a type whose feature is off, it fails to compile, and the error says which feature to turn on. A Postgres multirange column or parameter fails to compile too. Cast it with `::text`, or read it as `array(select unnest(col))`. Reylo's crates need Rust 1.94 or later, the oldest sqlx 0.9 builds on.
+If a statement reads a type whose feature is off, it fails to compile, and the error says which feature to turn on. On sqlx, a Postgres multirange column or parameter fails to compile too. Cast it with `::text`, or read it as `array(select unnest(col))`. Reylo's crates need Rust 1.94 or later, the oldest sqlx 0.9 builds on.
 
 If your crate's `Cargo.toml` turns on several date features, macros and codegen pick `jiff` first, then `chrono`, then `time`. Other crates in the workspace don't change that, unless your crate has an optional feature that turns on another one. To pick one yourself, set [`rust.codecs`](https://reylo.dev/docs/configuration#rustcodecs) in `.reylo.yaml`:
 
@@ -541,15 +562,102 @@ REYLO_REQUIRE_LIVE=1 cargo check
 
 Changing `REYLO_REQUIRE_LIVE` reruns Cargo macros and build scripts. Leaving it as it was doesn't make them analyze again. To check your migrations, compile fresh against a migrated database, or generate a committed `src/queries.rs` again. Compiling the committed file alone only checks that its `.sql` files haven't changed, with `include_str!`. It never checks the database.
 
+## tokio-postgres
+
+On tokio-postgres, use the same two macros from `reylo::tokio_postgres`:
+
+```rust
+use reylo::tokio_postgres::{query, sql};
+
+#[sql("select id, name, email from users where id = :id")]
+pub mod get_user {}
+
+let user = get_user::Query { id: 1 }.run(&client).await?;
+let posts = query!("select count(*) as n from posts").run(&client).await?.n;
+```
+
+Pass `.run()` a `Client` or a `Transaction`. Dereference a pool's client to get one:
+
+**deadpool-postgres**:
+
+```rust
+let client = pool.get().await?;
+let user = get_user::Query { id: 1 }.run(&**client).await?;
+```
+
+**bb8-postgres**:
+
+```rust
+let client = pool.get().await?;
+let user = get_user::Query { id: 1 }.run(&*client).await?;
+```
+
+It fails with a `reylo::tokio_postgres::Error`, whose `Postgres` variant holds the driver's own error. A crate can use both drivers, each through its own macros.
+
+### Data types
+
+Most types are the ones the macros write [for sqlx](https://reylo.dev/docs/postgres#types). These differ:
+
+| SQL type | On tokio-postgres |
+| --- | --- |
+| `json`, `jsonb` | the struct or `serde_json::Value` itself, not in a `Json` |
+| `oid`, `reg*` | `u32` |
+| `hstore` | `HashMap<String, Option<String>>` |
+| `ltree`, `lquery` | `String` |
+| A multirange | `Vec<PgRange<T>>` |
+
+The types sqlx has names for, such as `PgInterval` and `PgRange`, have the same names in `reylo::tokio_postgres::types`.
+
+### Pipelining
+
+A query sends its SQL and parameters in one message. Queries you join on one client share a round trip:
+
+```rust
+let (user, posts) = (get_user::Query { id: 1 }, posts_by_user::Query { user_id: 1 });
+let (user, posts) = tokio::join!(user.run(&client), posts.run(&client));
+```
+
+A query that reads an enum or binds a row value is prepared first, which takes another round trip. To skip it, prepare the statement once and keep it:
+
+```rust
+use reylo::tokio_postgres::Prepared;
+
+let statement = client.prepare(users_by_role::SQL).await?;
+let admins = users_by_role::Query { role: users_by_role::UserRole::Admin }
+    .run(&Prepared::new(&client, &statement))
+    .await?;
+```
+
+### Migrations
+
+To run your migrations as the app starts, turn on Reylo's `migrate` feature and pass a client:
+
+```rust
+let (mut client, connection) = tokio_postgres::connect(&url, NoTls).await?;
+tokio::spawn(connection);
+
+let ran = reylo::tokio_postgres::migrate!().run(&mut client).await?;
+```
+
+Connect directly, never through a transaction pooler ([Running migrations from code](https://reylo.dev/docs/migrate/usage#api)).
+
 ## Codegen
 
 To write every query's module to one file instead, run:
+
+**sqlx**:
 
 ```sh
 reylo generate:rust-sqlx --out src/queries.rs
 ```
 
-For each `.sql` file of the crate, it writes what `#[reylo::sqlx::sql]` would: `Query`, `Row`, and `.run()`, in a module named after the file. It needs the [command line](https://reylo.dev/docs/rust#command-line) installed.
+**tokio-postgres**:
+
+```sh
+reylo generate:rust-tokio-postgres --out src/queries.rs
+```
+
+For each `.sql` file of the crate, it writes what `#[reylo::sqlx::sql]` or `#[reylo::tokio_postgres::sql]` would: `Query`, `Row`, and `.run()`, in a module named after the file. It needs the [command line](https://reylo.dev/docs/rust#command-line) installed.
 
 ```text
 src/
@@ -627,11 +735,22 @@ reylo-build = "0.13"                                       # Postgres
 
 Then generate the queries in `build.rs`:
 
-`build.rs`:
+**sqlx**, `build.rs`:
 
 ```rust
 fn main() {
     reylo_build::rust_sqlx()
+        .input("src/queries")
+        .out("queries.rs")
+        .run();
+}
+```
+
+**tokio-postgres**, `build.rs`:
+
+```rust
+fn main() {
+    reylo_build::rust_tokio_postgres()
         .input("src/queries")
         .out("queries.rs")
         .run();
