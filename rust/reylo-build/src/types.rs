@@ -3159,8 +3159,8 @@ mod tests {
         assert!(all.contains("#[serde(rename=\"half\",serialize_with=\"__reylo_pg_vector_wire\")]pubhalf:::pgvector::HalfVector"), "{all}");
         assert!(all.contains("#[serde(rename=\"mood\")]pubmood:Mood"), "{all}");
         // Typed JSON inside a row struct is `Option<Meta>`, not `sqlx::types::Json<Meta>`.
-        assert!(all.contains("#[serde(rename=\"meta\")]pubmeta:::core::option::Option<Meta>"), "{all}");
-        assert!(all.contains("#[serde(rename=\"extra\")]pubextra:::core::option::Option<::reylo::serde_json::Value>"), "{all}");
+        assert!(all.contains("#[serde(rename=\"meta\",serialize_with=\"__reylo_member_0\")]pubmeta:::core::option::Option<Meta>"), "{all}");
+        assert!(all.contains("#[serde(rename=\"extra\",serialize_with=\"__reylo_member_1\")]pubextra:::core::option::Option<::reylo::serde_json::Value>"), "{all}");
         assert!(all.contains("#[serde(rename=\"type\")]pubr#type:::std::string::String"), "{all}");
         assert!(all.contains("#[serde(rename=\"font-size\")]pubfont_size:i32"), "{all}");
 
