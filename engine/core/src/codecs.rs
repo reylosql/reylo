@@ -6,8 +6,36 @@
 
 use serde::{Deserialize, Serialize};
 
-/// The kinds of value.
-const KINDS: [&str; 13] = ["decimal", "uuid", "date", "time", "datetime", "instant", "zoned_datetime", "duration", "bytes", "set", "vector", "geometry", "inet"];
+/// The kinds of value, and the types of each database that are one. A language differs only where its
+/// driver does, as sqlx does with a type of its own for `money`.
+const KINDS: [&str; 13] = [
+    // Postgres `numeric` and `money`, MySQL and ClickHouse `DECIMAL`, SQL Server `decimal`, `numeric`, `money` and `smallmoney`.
+    "decimal",
+    // Postgres `uuid`, ClickHouse `UUID`, SQL Server `uniqueidentifier`.
+    "uuid",
+    // `date`, and ClickHouse `Date32`.
+    "date",
+    // `time` on Postgres and SQL Server.
+    "time",
+    // Postgres `timestamp`, MySQL `DATETIME`, and `TIMESTAMP` unless the driver fixes the session's zone, SQL Server `datetime2`, `datetime` and `smalldatetime`.
+    "datetime",
+    // Postgres `timestamptz`, MySQL `TIMESTAMP` where the driver fixes the session's zone, ClickHouse `DateTime` and `DateTime64`.
+    "instant",
+    // SQL Server `datetimeoffset`.
+    "zoned_datetime",
+    // Postgres `interval`, MySQL `TIME`.
+    "duration",
+    // Postgres `bytea`, MySQL `BINARY`, `VARBINARY` and `BLOB`, SQLite `BLOB`, SQL Server `binary`, `varbinary`, `image` and `rowversion`.
+    "bytes",
+    // MySQL `SET`.
+    "set",
+    // pgvector's `vector` and `halfvec`, MySQL `VECTOR`.
+    "vector",
+    // PostGIS `geometry` and `geography`, MySQL `GEOMETRY`.
+    "geometry",
+    // Postgres `inet` and `cidr`, ClickHouse `IPv4` and `IPv6`.
+    "inet",
+];
 
 /// Whether each kind is in `chosen` or `only`, and nothing else is.
 const fn every_kind(chosen: &[&str], only: &[&str]) -> bool {
@@ -200,20 +228,5 @@ codecs! {
     } also {
         /// Dates, times and instants, and the arrays and ranges of them; and with jiff, durations.
         dates: RustDates { Jiff = "jiff", Chrono = "chrono", Time = "time" },
-    }
-}
-
-#[cfg(test)]
-mod tests {
-    use super::KINDS;
-
-    /// The standard every language is held to names each kind this table does, in its order.
-    #[test]
-    fn the_standard_lists_every_kind() {
-        let standard = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../LANGUAGES.md")).unwrap();
-        let (_, section) = standard.split_once("\n## Kinds of value\n").unwrap();
-        let section = section.split("\n## ").next().unwrap();
-        let listed: Vec<&str> = section.lines().filter_map(|line| line.strip_prefix("| `")?.split_once('`').map(|(key, _)| key)).collect();
-        assert_eq!(listed, KINDS);
     }
 }

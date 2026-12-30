@@ -20,7 +20,6 @@ A maintainer may keep local notes beside this file, which are never committed; w
 | `oracle/` | The soundness oracle (`reylo-oracle`) and `oracle/cases/`, the regression suite for everything the engine infers |
 | `rust/` | Reylo for Rust: `reylo`, the crate a project depends on; `reylo-macros`, inline `reylo::query!(…)` and the attribute `#[reylo::sql("…")] mod name {}`; `reylo-build`, a statement's analysis (from the database or `reylo/.cache/`) as its module's items, the generator `reylo generate:rust-sqlx` runs, and that generator for a build script; and the demos, each built only with its `live` feature ([rust/README.md](./rust/README.md)) |
 | `go/` | Reylo for Go, the module `github.com/reylosql/reylo/go`: its command, `cmd/reylo`, runs the `reylo` binary of its own version (`internal/engine`, which downloads it and checks it against its release's `SHA256SUMS`) and writes Go itself for `reylo generate go-pgx` (Postgres on pgx) and `go-sql` (MySQL, SQLite and SQL Server on `database/sql`) (`internal/gen`); `e2e/`, a module of its own, generates each dialect's statements on live databases and runs them on the drivers Go programs use ([go/README.md](./go/README.md)) |
-| `LANGUAGES.md` | What supporting a language takes: what a project in it gets, the one name of each kind of value under `<language>.codecs`, the rules for values, how they are proved, and the checklist of a pull request that calls a language supported |
 | `tests/` | The loader's node tests; `tests/helpers.ts` holds what they share: the test databases and a database of a test's own on each, the drivers, a statement written by hand compiled by the engine's lexer (`handWritten`), which a query a test defines by hand passes, since the run time takes one without a compiled text as written, and the content mapper's and the language server's clients |
 | `site/` | The docs site, reylo.dev: Vite, MDX and Darjeeling, its design and framework, built and copied into `site/darjeeling/` and depended on as `file:./darjeeling` |
 | `examples/` | One complete project per setup the docs describe, the models to copy when setting Reylo up elsewhere ([examples/README.md](./examples/README.md)); each README has the commands that check it, and CI runs the Node one on Windows |
@@ -159,9 +158,17 @@ The oracle analyzes each statement through a live describe and catalog, then run
 
 ### Adding a language
 
-Read [LANGUAGES.md](./LANGUAGES.md) whole before writing any code, and hold the work to it: what a project gets, the rules for values, how each is proved, and the checklist a pull request shows. "Support a language" means all of it, on each database the language's docs page names. Until then the language is a preview, and a prompt that hands the work on, to a person or an agent, links that file.
+"Support a language" means all of this, on each database its docs page names. Code that compiles and passes its own tests is the start. Until all of it holds, the language is a preview: its docs page says so at the top and lists what's missing.
 
-The same file holds for a change to a language Reylo has: a new option, a type, or a bug in how a value is read or written.
+- **A project gets what it gets in the other languages.** That's every database the language has a maintained driver for, every statement the engine types, `::row(…)` and `::rows(…)`, nested types for JSON, arrays, enums, composites and ranges, streams, batches and transactions where the driver has them, every key of `.reylo.yaml`, a build with no database, a CI check that fails on stale code, the `reylo` command at the version the project locks, its types on every dialect's docs page, and an example CI runs.
+- **A value is exact, or refused.** It is never rounded, clipped or swapped, in a column, a parameter, an array's element, a composite's field, a range's bound, a `::rows(…)` member or inside JSON. A null where none is allowed is refused, and never drops the row. The one exception is a time finer than its parameter's type, such as a clock's nanoseconds: it is cut, never rounded up.
+- **Each kind of value has one name in every language**, in `engine/core/src/codecs.rs`. A language says which types it can be or the one it always is, and offers exact text wherever its usual type refuses a value the database holds. A kind with no type yet is listed as missing.
+- **A result follows the statement.** Columns are matched by name, never by position, and a row the cardinality rules out is an error.
+- **It is proved on a live database.** Write every type, with its smallest, largest and strangest values, through the generated code, and compare with the text the database says it stored. Do it again with columns and fields in another order, the process, the session and the driver in different time zones, every way the driver sends a statement, and names that are keywords, empty or not ASCII. Count what was exact, refused and wrong: one that didn't run is wrong, and a refusal goes on the docs page.
+- **Someone who didn't write it attacks it**, to make a value come back wrong, and again after each round of fixes until a round finds nothing.
+- **All of it stays in CI**, on every database the language supports, with no test skipped.
+
+The same holds for a change to a language Reylo has. A bug found in one is run in the others before it is closed.
 
 ### A loader change
 
