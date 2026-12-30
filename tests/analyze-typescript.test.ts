@@ -22,7 +22,7 @@ const fixtures = mkdtempSync(join(tmpdir(), "reylo-ts-"));
 after(() => removeFixture(fixtures));
 
 /** Every codec of `js.codecs` set to a type other than its default. */
-const CODECS: Codecs = { decimal: "number", bytes: "string", date: "Temporal.PlainDate", time: "Temporal.PlainTime", datetime: "Temporal.PlainDateTime", instant: "Temporal.Instant", duration: "Temporal.Duration", set: "Array", vector: "TypedArray", geometry: "GeoJSON", inet: "ip-address" };
+const CODECS: Codecs = { decimal: "number", bytes: "string", date: "Temporal.PlainDate", time: "Temporal.PlainTime", datetime: "Temporal.PlainDateTime", instant: "Temporal.Instant", zoned_datetime: "Temporal.ZonedDateTime", duration: "Temporal.Duration", set: "Array", vector: "TypedArray", geometry: "GeoJSON", inet: "ip-address" };
 
 /** A package with no project file, and one whose project file sets every codec, lets Postgres arrays nest and leaves IDs unbranded. */
 function projects(): { plain: string; codecs: string } {

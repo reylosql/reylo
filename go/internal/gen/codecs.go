@@ -70,6 +70,10 @@ func (p *pkg) codec(t *Type) string {
 	case "datetime":
 		return choice(p.codecs.Datetime, "time.Time", "time.Time")
 	case "instant", "zoned_datetime":
+		if p.dialect == "mysql" {
+			// A TIMESTAMP, which MySQL describes a parameter for as a DATETIME.
+			return choice(p.codecs.Datetime, "", "time.Time")
+		}
 		return choice(p.codecs.Instant, "time.Time", "time.Time")
 	case "duration":
 		// Exact on pgx: months, days and microseconds apart, since a month has no fixed length. MySQL's

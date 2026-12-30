@@ -9,7 +9,7 @@ import { serve } from "./rpc.ts";
 import { anyEngine, DIAGNOSTIC, type Lexed } from "./engine.ts";
 import { moduleTypes, queryErrorType, withinFile } from "./module-types.ts";
 import { queryModule, queryModuleAt, UNTYPED } from "./query-module.ts";
-import { decimalLibraryProblem, geojsonTypesProblem, libraryProblem, ownershipCandidates, packageDir, projectMarkers, projectRoot, refusalOf, PROJECT_FILE, PROJECT_FILES, resolveProject, type ResolvedProject } from "./project.ts";
+import { decimalLibraryProblem, geojsonTypesProblem, libraryProblem, ownershipCandidates, ownTemporal, packageDir, projectMarkers, projectRoot, refusalOf, PROJECT_FILE, PROJECT_FILES, resolveProject, type ResolvedProject } from "./project.ts";
 import { ignoreCache, Session, writeCache } from "./analyze.ts";
 import { docComment, leadingComment, statementAfter, withoutMark } from "./doc-comment.ts";
 import { reportDiagnostics, type MapperDiagnostic } from "./mapper-diagnostics.ts";
@@ -382,7 +382,7 @@ export function mapperHandlers(): MapperHandlers {
       const emit = (compiled: string | undefined, paramsType: string, rowType: string, cardinality: string | undefined, names: string[], queryError = queryErrorType(dialect, undefined), columns?: string, ordered = false, keys: Key[] = []) => {
         const written = statementAfter(withoutMark(sql), leading);
         const notes = outcome.ok ? [...(outcome.analysis.notes ?? []), ...(outcome.unverified ? [`reylo: ${outcome.unverified}`] : [])].join("\n\n") : undefined;
-        const { text, rows } = queryModuleAt({ fileName: p.fileName, params: paramsType, row: rowType, cardinality, dialect, queryError, doc: docComment(leading.prose, written, notes), texts: { sql: compiled, raw: sql, names, sqlDoc: docComment("", compiled?.trim(), "", "  ") }, columns, ordered });
+        const { text, rows } = queryModuleAt({ fileName: p.fileName, params: paramsType, row: rowType, cardinality, dialect, queryError, ownTemporal: `${paramsType} ${rowType}`.includes("Temporal.") && ownTemporal(dirname(p.fileName)), doc: docComment(leading.prose, written, notes), texts: { sql: compiled, raw: sql, names, sqlDoc: docComment("", compiled?.trim(), "", "  ") }, columns, ordered });
         // The row's keys in both its types, the exported `Row` and the query's, which `.run()` gives
         // (src/intellisense.ts).
         const keyed = rowKeys(text, rows, keys, outcome.ok ? outcome.analysis.places : undefined, size);

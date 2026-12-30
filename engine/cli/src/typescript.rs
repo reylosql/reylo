@@ -589,6 +589,7 @@ fn codec_type_of(codec: &str) -> &'static str {
         "time" => "Temporal.PlainTime",
         "datetime" => "Temporal.PlainDateTime",
         "instant" => "Temporal.Instant",
+        "zoned_datetime" => "Temporal.ZonedDateTime",
         "duration" => "Temporal.Duration",
         "set:array" => "string[]",
         "vector:float32" => "Float32Array",
@@ -599,10 +600,25 @@ fn codec_type_of(codec: &str) -> &'static str {
     }
 }
 
+/// Whether every value of `t` is a ClickHouse IPv4 or IPv6, a Variant of the two included.
+fn is_address(t: &Value) -> bool {
+    match kind(t) {
+        "union" => items(&t["members"]).iter().all(is_address),
+        "string" => matches!(t["format"].as_str(), Some("ipv4" | "ipv6")),
+        _ => false,
+    }
+}
+
 /// The family of a value of type `t` that is no array, struct, map or tagged union.
 fn family(t: &Value, dialect: Dialect) -> Option<&'static str> {
     if kind(t) == "duration" {
         return Some("duration");
+    }
+    if kind(t) == "zoned_datetime" {
+        return Some("zoned_datetime");
+    }
+    if dialect == Dialect::Clickhouse && is_address(t) {
+        return Some("inet");
     }
     let name = bare_name(t);
     if kind(t) == "array" && (dialect == Dialect::Postgres && (name == "vector" || name == "halfvec") || dialect == Dialect::Mysql && name == "vector") {
@@ -619,7 +635,7 @@ fn family(t: &Value, dialect: Dialect) -> Option<&'static str> {
         "bytes" => Some("bytes"),
         "date" => Some("date"),
         "timestamp" => Some("datetime"),
-        "timestamptz" => (kind(t) != "zoned_datetime").then_some("instant"),
+        "timestamptz" => Some("instant"),
         "text" => (kind(t) == "time" && !truthy(t.get("offset"))).then_some("time"),
         "set" => Some("set"),
         _ => None,
@@ -666,6 +682,10 @@ fn codec_type(codec: &str, t: &Value, member: &dyn Fn(&Value) -> String, input: 
     if codec == "geometry" {
         let shape = if kind(t) == "geometry" { t["subtype"].as_str().and_then(geojson_type) } else { None };
         return format!(r#"import("geojson").{} & {{ srid{}: number }}"#, shape.unwrap_or("Geometry"), if input { "?" } else { "" });
+    }
+    // A ClickHouse IPv4 or IPv6 is the one or the other.
+    if codec == "inet:ip-address" && kind(t) == "string" {
+        return format!(r#"import("ip-address").Address{}"#, if t["format"] == "ipv4" { 4 } else { 6 });
     }
     if codec == "set:array" && kind(t) == "array" && is_mysql_set(t) {
         let element = member(&t["element"]["type"]);
@@ -1533,6 +1553,18 @@ pub(crate) fn strip_comments(text: &str, blank_strings: bool) -> String {
         }
     }
     out
+}
+
+static FLOAT16: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bFloat16Array\b").unwrap());
+static TEMPORAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bTemporal\.").unwrap());
+
+/// The TypeScript libs that declare the globals `types` name, which a project's own `lib` may leave
+/// out; never Temporal's where `own_temporal` says the project may declare it itself
+/// (src/query-module.ts, `libReferences`).
+pub(crate) fn lib_references(types: &[&str], own_temporal: bool) -> Vec<String> {
+    let text = strip_comments(&types.join("\n"), true);
+    let named = |of: &LazyLock<Regex>| of.is_match(&text);
+    [(!own_temporal && named(&TEMPORAL), "esnext.temporal"), (named(&FLOAT16), "es2025.float16")].into_iter().filter(|(named, _)| *named).map(|(_, lib)| format!(r#"/// <reference lib="{lib}" />"#)).collect()
 }
 
 /// The statement and module both declare Id locally. Only type references

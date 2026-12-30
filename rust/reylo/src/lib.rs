@@ -48,10 +48,17 @@ compile_error!("reylo's sqlite feature runs on sqlx 0.9 alone: sqlx 0.8's SQLite
 // What the expansion names, so that a crate needs no dependency of its own on them.
 pub use serde;
 pub use serde_json;
-#[cfg(feature = "sqlx_0_9")]
-pub use sqlx;
-#[cfg(all(feature = "sqlx_0_8", not(feature = "sqlx_0_9")))]
-pub use sqlx08 as sqlx;
+/// The sqlx the crate runs on, with the query macros that run on it: `reylo::sqlx::query!` and
+/// `#[reylo::sqlx::sql]`, which stand in for sqlx's own `query!` here. `reylo::query!` and
+/// `#[reylo::sql]` are the same two macros.
+pub mod sqlx {
+    #[cfg(feature = "macros")]
+    pub use reylo_macros::{query, sql};
+    #[cfg(feature = "sqlx_0_9")]
+    pub use ::sqlx::*;
+    #[cfg(all(feature = "sqlx_0_8", not(feature = "sqlx_0_9")))]
+    pub use ::sqlx08::*;
+}
 
 #[doc(hidden)]
 pub mod __private {

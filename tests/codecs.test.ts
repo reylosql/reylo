@@ -264,6 +264,44 @@ test("a codec parameter takes its codec's type alone, bound as the text or bytes
   assert.throws(() => encodeCodec("time", Temporal.PlainTime.from("10:00:00.123456789"), "t", "sqlserver"), /^TypeError: Parameter "t" holds 10:00:00\.123456789, a Temporal\.PlainTime past 100 nanoseconds, which SQL Server would cut\. Round it first/);
 });
 
+test("a datetimeoffset is a Temporal.ZonedDateTime in the offset it was written with, and a parameter keeps its offset or is refused", () => {
+  const datetimeoffset = { kind: "zoned_datetime", tick: "1/10000000", offset_only: true, label: "datetimeoffset" } as EngineType;
+  const codecs: Codecs = { zoned_datetime: "Temporal.ZonedDateTime" };
+  assert.equal(leafCodec(datetimeoffset, "sqlserver", codecs), "zoned_datetime");
+  assert.equal(leafCodec(datetimeoffset, "sqlserver", { instant: "Temporal.Instant" }), undefined);
+  assert.equal(renderType(datetimeoffset, "sqlserver", codecs), "Temporal.ZonedDateTime");
+  const text = "2026-10-20T10:00:00.1234567+05:30";
+  const at = decodeCodec("zoned_datetime", text, "placed_at") as { timeZoneId: string };
+  assert.ok(at instanceof Temporal.ZonedDateTime);
+  assert.equal(at.timeZoneId, "+05:30");
+  assert.equal(encodeCodec("zoned_datetime", at, "at", "sqlserver"), text);
+  // UTC is an offset of zero, and any other zone's name is more than the column keeps.
+  assert.equal(encodeCodec("zoned_datetime", Temporal.ZonedDateTime.from("2026-10-20T10:00:00[UTC]"), "at", "sqlserver"), "2026-10-20T10:00:00+00:00");
+  assert.throws(() => encodeCodec("zoned_datetime", Temporal.ZonedDateTime.from("2026-10-20T10:00:00[America/New_York]"), "at", "sqlserver"), /^TypeError: Parameter "at" is in the time zone America\/New_York, and its database keeps the offset alone: pass \.withTimeZone\(value\.offset\) to keep -04:00\.$/);
+  assert.throws(() => encodeCodec("zoned_datetime", (at as unknown as Temporal.ZonedDateTime).withCalendar("japanese"), "at", "sqlserver"), /^TypeError: Parameter "at" is in the calendar japanese, which its database keeps nothing of: pass \.withCalendar\("iso8601"\)\.$/);
+  assert.throws(() => decodeCodec("zoned_datetime", "2026-10-20T10:00:00", "placed_at"), /which no Temporal\.ZonedDateTime holds/);
+});
+
+test("ClickHouse: an IPv4 is ip-address's Address4 and an IPv6 its Address6, at every position", async () => {
+  const [v4, v6] = (["ipv4", "ipv6"] as const).map((format) => ({ kind: "string", format, label: format === "ipv4" ? "IPv4" : "IPv6" }) as EngineType);
+  const codecs: Codecs = { inet: "ip-address" };
+  assert.equal(renderType(v4!, "clickhouse", codecs), `import("ip-address").Address4`);
+  assert.equal(renderParamType(v6!, "clickhouse", false, undefined, codecs), `import("ip-address").Address6`);
+  assert.equal(renderType({ kind: "array", element: { type: v4! } } as EngineType, "clickhouse", codecs), `import("ip-address").Address4[]`);
+  assert.equal(renderType(v4!, "clickhouse", { inet: "string" }), "string");
+  // A Variant of the two is either, and of an address and other text neither.
+  const variant = (...members: EngineType[]) => ({ kind: "union", members, label: "Variant" }) as EngineType;
+  assert.equal(leafCodec(variant(v4!, v6!), "clickhouse", codecs), "inet:ip-address");
+  assert.equal(renderType(variant(v4!, v6!), "clickhouse", codecs), `import("ip-address").Address4 | import("ip-address").Address6`);
+  assert.equal(leafCodec(variant(v4!, { kind: "string", label: "String" } as EngineType), "clickhouse", codecs), undefined);
+  // Another database's text of such a format is no address.
+  assert.equal(leafCodec(v4!, "postgres", codecs), undefined);
+  const inet = await import("ip-address");
+  const mapped = decodeCodec("inet:ip-address", "::ffff:203.0.113.7", "ip", { inet }) as { address: string };
+  assert.ok(mapped instanceof inet.Address6);
+  assert.equal(encodeCodec("inet:ip-address", mapped, "ip", "clickhouse", { inet }), "::ffff:203.0.113.7");
+});
+
 test("a value whose class is a codec's type names its codec, and binds as a parameter of it on each database with a column of it", async () => {
   // The setting that gives each codec, by which leafCodec holds each type to the codec it names.
   const setting: Record<string, Codecs> = {
@@ -271,6 +309,7 @@ test("a value whose class is a codec's type names its codec, and binds as a para
     time: { time: "Temporal.PlainTime" },
     datetime: { datetime: "Temporal.PlainDateTime" },
     instant: { instant: "Temporal.Instant" },
+    zoned_datetime: { zoned_datetime: "Temporal.ZonedDateTime" },
     duration: { duration: "Temporal.Duration" },
     "decimal:decimal.js": { decimal: "decimal.js" },
     "decimal:bignumber.js": { decimal: "bignumber.js" },
@@ -311,6 +350,7 @@ test("a value whose class is a codec's type names its codec, and binds as a para
   // MySQL keeps no instant, time of day or network address, and SQLite no column of any of these types: the value is named for the error.
   assert.equal(codecRuntime.bindingOf(Temporal.Instant.from("2026-10-20T10:00:00Z"), "mysql"), "a Temporal.Instant");
   assert.equal(codecRuntime.bindingOf(new Address4("10.0.0.0/8"), "mysql"), "a network address from ip-address");
+  assert.equal(codecRuntime.bindingOf(Temporal.ZonedDateTime.from("2026-10-20T10:00:00+05:30[+05:30]"), "postgres"), "a Temporal.ZonedDateTime");
   assert.equal(codecRuntime.bindingOf(new Decimal("1.5"), "sqlite"), "a Decimal from decimal.js");
   assert.deepEqual(codecRuntime.bindingOf(Temporal.Duration.from("PT1H"), "mysql"), { plan: "duration", type: CLASS_TYPES.duration!.mysql, kind: "text", cast: ["", ""] });
   // What no codec's class is binds as it is or is refused as it is.
