@@ -153,6 +153,9 @@ function refusals(q: Posts) {
   if (q.dialect === "postgres") {
     q.extend(where`${points} = any(${[1, 2]}::int[])`);
     q.extend(where`${points} = any(${[[1], [2]]})`);
+    q.extend(where`${points} = any(${[]}::int[])`);
+    // Postgres reads `{{},{}}` as an empty array, so the filter would match other rows.
+    for (const empty of [[[], []], [[[1], []]]]) assert.throws(() => q.extend(where`${points} = any(${empty}::int[])`), /binds an array holding a value it can't bind at its value 2/);
     assert.throws(() => q.extend(where`${points} = any(${[1, undefined]}::int[])`), /binds an array holding a value it can't bind at its value 2/);
   } else assert.throws(() => q.extend(where`${points} in (${[1, 2]})`), /A filter binds an array at its value 2/);
   // -0 rows is 0 rows.
@@ -165,7 +168,6 @@ test("clauses filter, sort, page and count a SQLite query's rows, and a filter r
   db.exec("create index posts_team_points on posts (team_id, points)");
   const q = posts("sqlite");
   await checks(q, (v) => on(db).run(v, { team_id: 1 }), (c) => on(db).run(c, { team_id: 1 }));
-  refusals(q);
   // Each column is the query's `$` and its name, beside the query's own properties.
   const columns = (query: object) => Object.keys(query).filter((k) => k.startsWith("$"));
   assert.deepEqual(columns(q), ["$id", "$title", "$points", "$author"]);
@@ -180,6 +182,10 @@ test("clauses filter, sort, page and count a SQLite query's rows, and a filter r
   assert.match(q.extend(offset(2)).sql, / limit -1 offset \?$/);
   db.close();
 });
+
+for (const dialect of ["postgres", "mysql", "sqlite"] as const) {
+  test(`${dialect}: a clause refuses a value it can't bind, a column its query doesn't return and a page of no number`, () => refusals(posts(dialect)));
+}
 
 test("a Postgres query takes clauses over the columns it was defined with, whatever readers it passes, and its count reads a number", () => {
   // A query defined by hand may pass readers that leave its columns' kinds out, to read their text.
@@ -560,8 +566,8 @@ test("Postgres: a clause binds a value of a codec's type as a parameter of that 
     assert.deepEqual(await ids(where`${q.$price} < ${new Decimal("10")}`), [1]);
     // A value inside a sort binds the same way.
     assert.deepEqual((await on(db).run(q.extend(orderBy`abs(extract(epoch from ${q.$starts_at} - ${Temporal.Instant.from("2026-06-01T00:00:00Z")}))`, limit(1)))).map((r) => r.id), [2]);
-    // A value Postgres would round is refused, as a statement's parameter of its type is.
-    await assert.rejects(async () => on(db).run(q.extend(where`${q.$starts_at} > ${Temporal.Instant.from("2026-01-01T00:00:00.000000001Z")}`)), /a Temporal\.Instant past the microsecond, which Postgres would round/);
+    // A clock's nanoseconds are cut to the microsecond Postgres keeps, as in a statement's parameter of its type.
+    assert.deepEqual(await ids(where`${q.$starts_at} < ${Temporal.Now.instant()}`), await ids(where`${q.$starts_at} < now()`));
   } finally {
     await closeSessions();
     await drop();

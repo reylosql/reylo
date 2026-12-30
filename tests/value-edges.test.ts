@@ -37,7 +37,7 @@ test("every Postgres type's values at its edges decode as the type the module de
   }
 });
 
-test("Postgres: a date or a timestamptz outside 0000–9999 comes back in ISO 8601's extended year as a column and in Postgres's own year inside a document, and goes back in as a parameter", { skip: pgLive, timeout: 60_000 }, async () => {
+test("Postgres: a date or a timestamptz outside 0000–9999 comes back in ISO 8601's extended year, as a column and inside a document whatever the session's zone, and goes back in as a parameter", { skip: pgLive, timeout: 60_000 }, async () => {
   const own = await postgresDatabase(
     "reylo_years",
     `create table e (id int primary key, d date, at timestamptz, ds date[], r daterange, tr tstzrange);
@@ -64,31 +64,33 @@ test("Postgres: a date or a timestamptz outside 0000–9999 comes back in ISO 86
     const param = await built("param", "select id from e where d = :d::date and at = :at::timestamptz");
     const rows = await on(own.sql).run(columns);
     assert.deepEqual(rows[0], { d: "-000001-06-01", at: "+012345-01-01T00:00:00.000000Z", ds: ["+012345-01-01", "-000001-06-01"], r: { lower: "-000001-06-01", upper: "+012345-01-01", bounds: "[)" }, tr: { lower: "-004712-01-01T00:00:00.000000Z", upper: "+012345-01-01T00:00:00.500000Z", bounds: "[)" } });
-    // Inside a document Postgres writes its own year, and an instant before a zone's first standard time with an offset to the second.
+    // Inside a document Postgres writes its own year, and an instant before a zone's first standard time with an offset to the second: each is still the column's value.
+    const [day, instant] = ["-000001-06-01", "-004712-01-01T00:00:00.000000Z"];
     await own.sql.unsafe("set time zone 'America/New_York'");
     const documents = await on(own.sql).run(document);
-    assert.deepEqual(documents[0], { o: { d: "0002-06-01 BC", at: "4714-12-31T19:03:58-04:56:02 BC" }, a: ["0002-06-01 BC", "4714-12-31T19:03:58-04:56:02 BC"] });
+    assert.deepEqual(documents[0], { o: { d: day, at: instant }, a: [day, instant] });
     // A POSIX session zone takes the offset there past RFC 3339's 23:59, as far as 169 hours: the 168 Postgres reads, and
     // an hour of summer time, which the second zone keeps in January.
     await own.sql.unsafe("set time zone 'XXX-30'");
     const posix = await on(own.sql).run(document);
-    assert.deepEqual(posix[0].a, ["0002-06-01 BC", "4713-01-02T06:00:00+30:00 BC"]);
+    assert.deepEqual(posix[0].a, [day, instant]);
     await own.sql.unsafe("set time zone 'XXX-167:59:60YYY,M10.1.0,M3.3.0'");
     const furthest = await on(own.sql).run(document);
-    assert.deepEqual(furthest[0].o, { d: "0002-06-01 BC", at: "4713-01-08T01:00:00+169:00 BC" });
+    assert.deepEqual(furthest[0].o, { d: day, at: instant });
     // A year from 1 to 9999 takes those offsets too, which the format refuses.
     const fourDigits = await built("four-digits", "select jsonb_build_object('at', at, 'lmt', timestamptz '1850-01-01 00:00:00+00') as o, json_build_array(at, timestamptz '1850-01-01 00:00:00+00') as a from e where id = 2");
     await own.sql.unsafe("set time zone 'America/New_York'");
     const localMean = await on(own.sql).run(fourDigits);
     // One row by its key, which `.run()` gives alone.
-    assert.deepEqual(localMean.a, ["2025-12-31T19:00:00-05:00", "1849-12-31T19:03:58-04:56:02"]);
+    assert.deepEqual(localMean.a, ["2026-01-01T00:00:00.000000Z", "1850-01-01T00:00:00.000000Z"]);
     await own.sql.unsafe("set time zone 'XXX-30'");
     const posixFour = await on(own.sql).run(fourDigits);
-    assert.deepEqual(posixFour.o, { at: "2026-01-02T06:00:00+30:00", lmt: "1850-01-02T06:00:00+30:00" });
-    // A range and a multirange inside a document are their text.
+    assert.deepEqual(posixFour.o, { at: "2026-01-01T00:00:00.000000Z", lmt: "1850-01-01T00:00:00.000000Z" });
+    // A range and a multirange inside a document are the objects a column of each is.
     const ranges = await built("ranges", "select jsonb_build_object('r', r) as o, json_build_array(r, int4multirange(int4range(1, 3), int4range(5, 7))) as a from e order by id");
     const rangeRows = await on(own.sql).run(ranges);
-    assert.deepEqual(rangeRows.map((row: { a: unknown }) => row.a), [['["0002-06-01 BC",12345-01-01)', "{[1,3),[5,7)}"], ["empty", "{[1,3),[5,7)}"]]);
+    const spans = [{ lower: 1, upper: 3, bounds: "[)" }, { lower: 5, upper: 7, bounds: "[)" }];
+    assert.deepEqual(rangeRows.map((row: { a: unknown }) => row.a), [[{ lower: "-000001-06-01", upper: "+012345-01-01", bounds: "[)" }, spans], [{ empty: true }, spans]]);
     const back = { d: rows[0].d, at: rows[0].at };
     assert.deepEqual(await on(own.sql).run(param, back), [{ id: 1 }]);
   } finally {

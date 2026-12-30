@@ -4,7 +4,7 @@ count_subquery.sql: many () -> { id: int, name: varchar(≤20), email: varchar(�
 exists_item.sql: many () -> { id: int, has_posts: boolean }
 grouped_subquery.sql: many () -> { id: int, n: bigint? }
 having_subquery.sql: many () -> { id: int, n: bigint? }
-in_item.sql: many () -> { id: int, listed: boolean? }
+in_item.sql: many () -> { id: int, listed: boolean }
 limit_count_subquery.sql: many () -> { id: int, n: bigint? }
 limit_subquery.sql: many () -> { id: int, first: varchar? }
 max_subquery.sql: many () -> { id: int, last: int | bigint? }
@@ -26,7 +26,7 @@ subquery_in_where.sql: many () -> { id: int, name: varchar(≤20) }
 subquery_inside_cte.sql: many () -> { id: int, n: bigint }
 subquery_min_string.sql: many () -> { id: int, first: varchar? }
 subquery_no_alias.sql: many () -> { id: int, (select count(*) from posts p where p.user_id = u.id): bigint? } !! reylo23: Column 2 has no name: the database calls it "(select count(*) from posts p where p.user_id = u.id)", which is no identifier and may differ on another driver or server. Give it one with `as`.
-subquery_no_from.sql: many () -> { id: int, one: bigint | int, same: varchar(≤20), c: bigint }
+subquery_no_from.sql: many () -> { id: int, one: bigint(1), same: varchar(≤20), c: bigint }
 subquery_reads_joined.sql: many () -> { id: int, post: int?, n: bigint }
 subquery_same_alias_twice.sql: many () -> { n: int, n: bigint } !! reylo14: Columns 1 and 2 are both named "n", and a row keeps only the last of them. Give one of them another name with `as`.
 subquery_std.sql: many () -> { id: int, spread: double? }
@@ -34,7 +34,7 @@ subquery_union.sql: many () -> { id: int, n: bigint }
 subquery_where_false.sql: many () -> { id: int, n: bigint, m: int | bigint? }
 subquery_wildcard.sql: many () -> { id: int?, name: varchar(≤20)?, email: varchar(≤40)?, score: int?, n: bigint }
 subquery_with_cte.sql: many () -> { id: int, name: varchar(≤20), n: bigint }
-subquery_with_key.sql: at_most_one (id: int32) -> { id: int, name: varchar(≤20), n: bigint }
+subquery_with_key.sql: at_most_one (id: int) -> { id: int, name: varchar(≤20), n: bigint }
 subquery_with_left_join.sql: many () -> { id: int, post: int?, title: varchar(≤20)?, n: bigint }
 subquery_with_right_join.sql: many () -> { id: int?, post: int, n: bigint }
 sum_subquery.sql: many () -> { id: int, total: decimal? }

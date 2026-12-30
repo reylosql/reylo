@@ -323,7 +323,9 @@ Pass a plain value or an ID of the right type. Composite and alternate unique ke
 
 ### Decimals
 
-SQLite has no decimal type. A `NUMERIC` or `DECIMAL` column holds whatever was stored, so it's typed `number | string`. Store exact amounts as integers of the smallest unit, as in `orders.total_cents`. Here it holds 1250 and 1251:
+SQLite has no decimal type. A `NUMERIC` or `DECIMAL` column holds whatever was stored, so it's typed `number | string`.
+
+To get a `number`, write `cast(price as numeric)`. Store exact amounts as integers of the smallest unit, as in `orders.total_cents`. Here it holds 1250 and 1251:
 
 <Pairs>
 
@@ -532,14 +534,13 @@ What changes inside JSON:
 
 **Values inside a document**
 
-Inside JSON, a boolean is `1` or `0`, and `-0.0` is written as `0.0` on every version. An integer past 2^53 throws an error naming its column, since `JSON.parse` rounds it. To read it exactly, cast it to text:
+Inside JSON, a value is what its column would be. SQLite writes `-0.0` as `0.0`. Where nothing types it, as in a column with no type, an integer past 2^53 is rounded:
 
 <Pairs>
 
-- `json_object('a', 1 = 1)` → `{ a: 1 }`
+- `json_object('a', 1 = 1)` → `{ a: true }`
 - `json_object('n', 0.0 * -1)` → `{ n: 0 }`
-- `json_object('n', 9007199254740993)` → `throws TypeError`
-- `json_object('n', cast(9007199254740993 as text))` → `{ n: "9007199254740993" }`
+- `json_object('n', 9007199254740993)` → `{ n: 9007199254740993n }`
 
 </Pairs>
 
@@ -553,7 +554,7 @@ Before SQLite 3.53.0, a `REAL` is written with 15 significant digits. The larges
 
 **Blobs inside built JSON**
 
-SQLite reads a `BLOB` inside a JSON constructor as JSONB. Raw bytes like `x'01'` become `true`, `x'0c'` becomes `{}`, and other bytes write invalid JSON. So the type check refuses a `BLOB` in any JSON function. Use `hex(col)` for raw bytes, or `json(col)` for a JSONB column:
+SQLite reads a `BLOB` inside a JSON constructor as JSONB. Raw bytes like `x'01'` become `true`, `x'0c'` becomes `{}`, and other bytes write invalid JSON. So the type check refuses a `BLOB` in any JSON function. It can't see one stored in a column of another type, such as `UUID`. Use `hex(col)` for raw bytes, or `json(col)` for a JSONB column:
 
 <Pairs>
 
@@ -570,7 +571,7 @@ If a value is always one of several built documents, it's typed as [a union of t
 - `min`, `max`, `lag`, and `lead`
 - the arms of a `union`
 
-Mixing in text or a stored column makes it `string`, or `unknown` inside built JSON. So does a choice of more than 64 documents.
+Mixing in text or a stored column makes it `string`, or `Json` inside built JSON. So does a choice of more than 64 documents.
 
 <InferenceCard>
 
@@ -587,7 +588,7 @@ from users
 
 **Values your query writes**
 
-Text, numbers, booleans, and `null` you write into JSON are typed as themselves. SQLite writes `true` there as `1`.
+Text, numbers, booleans, and `null` you write into JSON are typed as themselves:
 
 <InferenceCard>
 
@@ -612,12 +613,12 @@ JSON you build can nest inside other JSON you build, directly or through `case`,
 
 **Where it stops being JSON**
 
-Built JSON loses SQLite's JSON marker when read through a subquery's column, a view, or `lag`. Inside other built JSON, Reylo types it `unknown`. To nest it as JSON, wrap it in `json(…)`.
+Built JSON loses SQLite's JSON marker when read through a subquery's column, a view, or `lag`. Inside other built JSON, Reylo types it `Json`. To nest it as JSON, wrap it in `json(…)`.
 
 - In a query with a window function, an aggregate's JSON loses the marker too. Wrap the aggregate in `json(…)`.
-- A `VIRTUAL` generated column that calls a function is computed where it's read, so it may keep the marker. Inside built JSON, it's `unknown`.
-- The `value` column of `json_each` and `json_tree` can keep the marker for objects and arrays, even cast to text. Inside built JSON, it's `unknown`.
-- An index on a JSON expression stores only its text. Inside built JSON, an indexed expression is `unknown`.
+- A `VIRTUAL` generated column that calls a function is computed where it's read, so it may keep the marker. Inside built JSON, it's `Json`.
+- The `value` column of `json_each` and `json_tree` can keep the marker for objects and arrays, even cast to text. Inside built JSON, it's `Json`.
+- An index on a JSON expression stores only its text. Inside built JSON, an indexed expression is `Json`.
 
 <Pairs>
 
@@ -859,7 +860,7 @@ SQLite has no `::` casts, so Reylo turns `:p::type` into SQLite's `CAST`. It als
 | `::boolean` | An error, since SQLite has no boolean. Pass 1 or 0 and write `::integer` |
 | An array, such as `::text[]` | An error, since SQLite has no arrays |
 
-The check rejects a non-integer for `::int`, and any value outside SQLite's 64-bit range.
+The check rejects a non-integer for `::int`, text for `::real` and `::numeric`, and any integer outside SQLite's 64-bit range.
 
 Where a `from` or `join` reads it, a date, time, or UUID member of `::rows(…)` is cast to `TEXT` too, so it takes a `string`. For Unix time, write the member as `integer`. Right after `insert into`, it takes whatever its column stores.
 
@@ -1194,7 +1195,7 @@ What Reylo can't type on SQLite, and what to do instead:
 
 | Limit | Instead |
 | --- | --- |
-| SQLite doesn't enforce declared types outside a `STRICT` table, so Reylo's types there are optimistic. If a query returns a value of another kind as it is, `.run()` throws. Inside JSON the query builds, the value is returned as it is. A function of it, such as `ceil()` or `substr()`, can return `NULL` where Reylo types a value | Make tables `strict` where you can |
+| SQLite doesn't enforce declared types outside a `STRICT` table, so Reylo's types there are optimistic. If a query returns a value of another kind as it is, `.run()` throws. Inside JSON the query builds, most are returned as they are. A function of it, such as `ceil()` or `substr()`, can return `NULL` where Reylo types a value | Make tables `strict` where you can |
 | A `rows(…)` or `row(…)` member with a backslash or a double quote in its name is an error. SQLite before 3.47, as in libSQL, reads a double quote's member from another key. MySQL can misread either character | Rename the member, and for an insert its column |
 | A `rows(…)` or `row(…)` member with a name that starts with `reylo.` (in any case) is an error. The prefix is reserved for Reylo's own columns and tables | Rename the member, and for an insert its column |
 | Rows a `check` never tested. That's any row written under `pragma ignore_check_constraints`, and on libSQL, any row already there when `alter table … alter column` adds the check. A column the check makes non-null can still hold a `NULL`. A column it limits to a list, or to one `typeof()`, can hold something else | Look for them with `pragma integrity_check` |

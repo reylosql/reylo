@@ -25,8 +25,16 @@ import (
 	"github.com/reylosql/reylo/go/e2e/pgexact"
 )
 
-func connect(t *testing.T) *pgx.Conn {
-	conn, err := pgx.Connect(t.Context(), os.Getenv("PG_URL"))
+func connect(t *testing.T) *pgx.Conn { return connectIn(t, pgx.QueryExecModeCacheStatement) }
+
+func connectIn(t *testing.T, mode pgx.QueryExecMode) *pgx.Conn {
+	config, err := pgx.ParseConfig(os.Getenv("PG_URL"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	config.DefaultQueryExecMode = mode
+	config.RuntimeParams["timezone"] = "UTC"
+	conn, err := pgx.ConnectConfig(t.Context(), config)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -64,6 +72,46 @@ func TestDefaultTypes(t *testing.T) {
 	}
 }
 
+// TestRefused gives a parameter a value that can't be sent, or a null it takes none of, which is an error that names it
+// and sends nothing.
+func TestRefused(t *testing.T) {
+	for name, mode := range modes {
+		t.Run(name, func(t *testing.T) {
+			ctx, conn := t.Context(), connectIn(t, mode)
+			for want, change := range map[string]func(q *pgdb.InsertInvoiceQuery){
+				"insert_invoice.sql: parameter :total: null, which it takes none of":            func(q *pgdb.InsertInvoiceQuery) { q.Total = pgtype.Numeric{} },
+				"insert_invoice.sql: parameter :term: null, which it takes none of":             func(q *pgdb.InsertInvoiceQuery) { q.Term = pgtype.Interval{} },
+				"insert_invoice.sql: parameter :ip: null, which it takes none of":               func(q *pgdb.InsertInvoiceQuery) { q.IP = netip.Prefix{} },
+				"insert_invoice.sql: parameter :parts: element 2: null, which it takes none of": func(q *pgdb.InsertInvoiceQuery) { q.Parts = []pgtype.Numeric{q.Total, {}} },
+			} {
+				q := pgdb.InsertInvoiceQuery{ID: guuid.New(), Total: pgtype.Numeric{Int: big.NewInt(5), Valid: true}, Term: pgtype.Interval{Valid: true}, IP: netip.MustParsePrefix("10.1.2.3/8")}
+				change(&q)
+				if _, err := q.Run(ctx, conn); err == nil || !strings.HasSuffix(err.Error(), want) {
+					t.Errorf("ran with %v, want %s", err, want)
+				}
+				var b pgx.Batch
+				q.Queue(&b)
+				if err := conn.SendBatch(ctx, &b).Close(); err == nil || !strings.HasSuffix(err.Error(), want) {
+					t.Errorf("queued with %v, want %s", err, want)
+				}
+			}
+			booking := pgdb.InsertCustomerBookingsBooking{During: pgtype.Range[time.Time]{LowerType: pgtype.Unbounded, UpperType: pgtype.Unbounded, Valid: true}, Extras: []pgtype.Numeric{}}
+			want := "insert_customer_bookings.sql: parameter :bookings: row 1: member price: null, which it takes none of"
+			if _, err := (pgdb.InsertCustomerBookingsQuery{Bookings: []pgdb.InsertCustomerBookingsBooking{booking}}).Run(ctx, conn); err == nil || !strings.HasSuffix(err.Error(), want) {
+				t.Errorf("ran with %v, want %s", err, want)
+			}
+			want = "patch_user.sql: parameter :patch: text that isn't valid UTF-8"
+			if _, err := (pgdb.PatchUserQuery{Patch: pgdb.PatchUserPatch{Name: ptr("\xff")}}).Run(ctx, conn); err == nil || !strings.HasSuffix(err.Error(), want) {
+				t.Errorf("ran with %v, want %s", err, want)
+			}
+			var n int
+			if err := conn.QueryRow(ctx, "select count(*) from invoices").Scan(&n); err != nil || n != 0 {
+				t.Errorf("%d rows stored %v", n, err)
+			}
+		})
+	}
+}
+
 // TestCodecs writes and reads the same table as the types codecs.yaml names.
 func TestCodecs(t *testing.T) {
 	ctx, conn := t.Context(), connect(t)
@@ -86,7 +134,7 @@ func TestCodecs(t *testing.T) {
 		r.SeenAt.InfinityModifier != pgtype.Infinity || *r.Opens != noon || r.Term != full.Term || *r.Grace != grace || r.IP != full.IP || *r.Net != net {
 		t.Fatalf("read %+v", r)
 	}
-	if d := r.Doc; d.ID != full.ID || !d.Total.Equal(full.Total) || !d.Discount.Equal(discount) || d.Due != "2026-12-29" {
+	if d := r.Doc; d.ID != full.ID || !d.Total.Equal(full.Total) || !d.Discount.Equal(discount) || d.Due != date {
 		t.Fatalf("document %+v", d)
 	}
 	// A value read inside a document goes into another statement as it is, and each null is nil.
@@ -103,6 +151,10 @@ func TestCodecs(t *testing.T) {
 		t.Fatalf("rows %d %v", n, err)
 	}
 	sameInvoice(t, conn, full.ID, member.ID)
+	// A constant takes its type too.
+	if r, err := (pgcodecs.InvoiceRateQuery{ID: full.ID}).Run(ctx, conn); err != nil || r.Rate.String() != "0.1234567890123456789" {
+		t.Errorf("read %+v %v", r, err)
+	}
 	// Each value a type can't hold is an error that names its column, or its place alone from pgx 5.7's first
 	// releases, never another value.
 	place := regexp.MustCompile(`dest\[\d+\]: `)
@@ -158,12 +210,27 @@ func TestExactTypes(t *testing.T) {
 	if r.Doc.Total != "1.50" || *r.Doc.Discount != "NaN" {
 		t.Fatalf("document %+v", r.Doc)
 	}
+	// A time of day's text is cut to the microsecond, and one that Postgres would take for another time is refused.
+	for opens, want := range map[string]string{"23:59:59.9999999": "23:59:59.999999", "24:00:00": "24:00:00", "07:30": "07:30:00", "10:11:12+02:00": "", "10:11.5": "", "2026-12-29 10:11:12": "", "": ""} {
+		q.ID, q.Opens = guuid.New(), &opens
+		if _, err := q.Run(ctx, conn); want == "" {
+			if err == nil || !strings.Contains(err.Error(), "is no time of day's text, as 10:11:12.5 is") {
+				t.Errorf("%q: %v", opens, err)
+			}
+			continue
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		if r, err := (pgexact.GetInvoiceQuery{ID: q.ID}).Run(ctx, conn); err != nil || *r.Opens != want {
+			t.Errorf("%q was read as %+v %v", opens, r, err)
+		}
+	}
 	// And a member of a row that travels as JSON, its NaN too.
 	member := pgexact.InsertInvoicesInvoice{ID: guuid.New(), Total: r.Total, Discount: r.Discount, Due: r.Due, SentAt: r.SentAt, SeenAt: r.SeenAt, Term: r.Term, IP: r.IP}
 	if _, err := (pgexact.InsertInvoicesQuery{Invoices: []pgexact.InsertInvoicesInvoice{member}}).Run(ctx, conn); err != nil {
 		t.Fatal(err)
 	}
-	sameInvoice(t, conn, q.ID, member.ID)
+	sameInvoice(t, conn, r.ID, member.ID)
 	// One that isn't set is a null, which the statement would leave the whole row out for.
 	member.ID, member.Term = guuid.New(), pgtype.Interval{}
 	if n, err := (pgexact.InsertInvoicesQuery{Invoices: []pgexact.InsertInvoicesInvoice{{ID: guuid.New()}, member}}).Run(ctx, conn); err == nil || !strings.Contains(err.Error(), "insert_invoices.sql: parameter :invoices: row 1: member due: null, which it takes none of") {
@@ -209,7 +276,7 @@ func TestExactComposite(t *testing.T) {
 	customers(t, func(t *testing.T, conn *pgx.Conn) {
 		ctx, nan := t.Context(), "NaN"
 		home := pgexact.Address{Balance: &nan, Since: &pgtype.Date{InfinityModifier: pgtype.Infinity, Valid: true}, Stay: &pgtype.Interval{Months: -1, Days: 2, Valid: true}}
-		if _, err := (pgexact.InsertCustomerQuery{ID: 1, Home: home, Moods: []pgexact.Mood{}, Embedding: []float32{1, 2, 3}}).Run(ctx, conn); err != nil {
+		if _, err := (pgexact.InsertCustomerQuery{ID: 1, Input: pgexact.InsertCustomerInput{Home: home}, Moods: []pgexact.Mood{}, Embedding: []float32{1, 2, 3}}).Run(ctx, conn); err != nil {
 			t.Fatal(err)
 		}
 		if r, err := (pgexact.GetCustomerQuery{ID: 1}).Run(ctx, conn); err != nil || *r.Home.Balance != nan || *r.Home.Since != *home.Since || *r.Home.Stay != *home.Stay {

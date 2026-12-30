@@ -20,3 +20,6 @@ insert into cased values (1, 'Open', 'open', 'é', 'ch'), (2, 'Paid', 'OPEN', 'x
 create table loose (id int primary key, st enum('void', 'open', 'paid') not null);
 insert into loose values (1, 'void'), (2, 'open'), (3, 'paid');
 insert ignore into loose values (4, 'gone');
+-- A bare name of a subquery's WHERE is its own FROM's column, though a table around it has one of that name.
+create table shipments (id int primary key, st enum('open', 'shipped', 'void') not null, lines_ json not null);
+insert into shipments values (1, 'shipped', '[{"sku": "a", "st": "open"}, {"sku": "b", "st": "void"}]'), (2, 'void', '[{"sku": "c", "st": "open"}]');

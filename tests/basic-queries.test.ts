@@ -234,6 +234,19 @@ const BASICS: Basic[] = [
     },
   },
   {
+    name: "whether each row is in a subquery, and whether one exists",
+    returns: "many",
+    row: "{ id: number; ordered: boolean; paid: boolean }",
+    value: [{ id: 1, ordered: true, paid: true }, { id: 2, ordered: false, paid: false }],
+    on: {
+      postgres: "select id, id in (select customer_id from orders) as ordered, exists (select 1 from orders o where o.customer_id = c.id and o.status = 'paid') as paid from customers c order by id",
+      mysql: "select id, id in (select customer_id from orders) as ordered, exists (select 1 from orders o where o.customer_id = c.id and o.status = 'paid') as paid from customers c order by id",
+      sqlite: "select id, id in (select customer_id from orders) as ordered, exists (select 1 from orders o where o.customer_id = c.id and o.status = 'paid') as paid from customers c order by id",
+      sqlserver: { because: "SQL Server selects no condition, only a case over one" },
+      clickhouse: { because: "ClickHouse's IN is a number, and its EXISTS reads no row around it" },
+    },
+  },
+  {
     name: "a column a check limits to a list",
     params: { id: 10 },
     returns: "maybeOne",

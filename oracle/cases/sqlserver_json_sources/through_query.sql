@@ -1,0 +1,1 @@
+select (select y.part, y.name, isnull(y.part, N'{}') as filled from (select o.id, json_query(o.meta) as part, upper(o.meta) as name from orders o) y where y.id = c.id for json path) as docs from orders c

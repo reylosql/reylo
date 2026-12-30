@@ -101,13 +101,18 @@ func Main(name string, args []string, stdout, stderr io.Writer) int {
 		outs := map[string][]byte{}
 		var err error
 		if len(d.files) > 0 {
+			var project resolved
+			project, err = proj.project(d.path)
 			var ds []Descriptor
 			for _, f := range d.files {
-				ds = append(ds, descs[f])
+				desc := descs[f]
+				if err == nil {
+					desc.tag, err = project.tag(f)
+				}
+				ds = append(ds, desc)
 			}
-			var codecs Codecs
-			if codecs, err = proj.codecs(d.path); err == nil {
-				outs, err = Generate(t, codecs, d.name, d.files, ds)
+			if err == nil {
+				outs, err = Generate(t, project.codecs, d.name, d.files, ds)
 			}
 			if err == nil {
 				err = foreign(d.path, outs)
@@ -415,13 +420,22 @@ func parse(out []byte, files []string) (map[string]Descriptor, error) {
 	sc := bufio.NewScanner(bytes.NewReader(out))
 	sc.Buffer(make([]byte, 1<<20), 1<<30)
 	for sc.Scan() {
-		line := bytes.TrimSpace(sc.Bytes())
-		if len(line) == 0 {
+		text := bytes.TrimSpace(sc.Bytes())
+		if len(text) == 0 {
 			continue
 		}
-		var d Descriptor
-		if err := json.Unmarshal(line, &d); err != nil {
+		var l line
+		if err := json.Unmarshal(text, &l); err != nil {
 			return nil, fmt.Errorf("reading the engine's output: %w", err)
+		}
+		d := l.Descriptor
+		d.File = l.File
+		for i, prm := range d.Params {
+			d.Params[i].JSONCasts, d.Params[i].Lists = l.Casts[prm.Name], l.Lists[prm.Name]
+			if n, ok := l.Lengths[prm.Name]; ok {
+				d.Params[i].Length = &n
+			}
+			_, d.Params[i].Cast = l.Types[prm.Name]
 		}
 		if d.File == "" && len(files) == 1 {
 			d.File = files[0]

@@ -1,0 +1,1 @@
+select (select v.doc, v.text, v.loud, n.renamed, f.doc as called from documents v join nested_documents n on n.id = v.id cross apply documents_of(c.customer_id) f where v.id = c.id for json path) as docs from orders c

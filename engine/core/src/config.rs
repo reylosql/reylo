@@ -20,14 +20,7 @@ use std::collections::{BTreeMap, HashMap};
 
 /// The built-in generators, each the command `reylo generate:<name>`, which a `generators:` entry runs
 /// when its command is `[reylo, generate:<name>, ...]`.
-pub const BUILTIN_GENERATORS: &[&str] = &["typescript", "rust-sqlx", "rust-tokio-postgres"];
-
-/// Every built-in generator's command, in a sentence: `a, b and c`, with `and` the word before the last.
-pub fn builtin_commands(and: &str) -> String {
-    let commands: Vec<String> = BUILTIN_GENERATORS.iter().map(|name| format!("reylo generate:{name}")).collect();
-    let (last, rest) = commands.split_last().expect("there are generators");
-    format!("{} {and} {last}", rest.join(", "))
-}
+pub const BUILTIN_GENERATORS: &[&str] = &["typescript", "rust-sqlx", "rust-tokio-postgres", "blood"];
 
 pub type Project = ProjectSettings<Migrate>;
 
@@ -86,6 +79,9 @@ pub struct ProjectSettings<M: Default + PartialEq> {
     /// How the Rust macros and generated modules represent values.
     #[serde(default, skip_serializing_if = "is_default")]
     pub rust: Rust,
+    /// How `reylo generate:blood` represents values in Blood.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub blood: Blood,
     /// Reylo Migrate's settings.
     #[serde(default, skip_serializing_if = "is_default")]
     pub migrate: M,
@@ -133,6 +129,14 @@ impl Js {
     fn is_empty(&self) -> bool {
         is_default(&self.codecs) && self.brand_ids.is_none()
     }
+}
+
+/// `reylo generate:blood`'s settings.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Blood {
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub codecs: BloodCodecs,
 }
 
 /// The Go generators' settings.
@@ -450,7 +454,18 @@ fn error(text: &str, start: usize, message: &str) -> ConfigError {
     } else {
         crate::codecs::only(message).unwrap_or(message).to_string()
     };
-    ConfigError { message, start, end, unset: None }
+    ConfigError { message: in_yaml(message), start, end, unset: None }
+}
+
+/// The message with what the file takes in place of the Rust type serde names, which a project never
+/// sees: a struct is read from a mapping, and an enum from one of its names.
+fn in_yaml(message: String) -> String {
+    for (rust, yaml) in [(", expected struct ", "a mapping"), (", expected enum ", "a string")] {
+        if let Some((found, _)) = message.split_once(rust) {
+            return format!("{found}, expected {yaml}");
+        }
+    }
+    message
 }
 
 /// What a key that isn't text says when its value needs a variable nothing sets; the variables are
@@ -1017,6 +1032,12 @@ mod tests {
         );
         // A default spelled out is a setting like any other; an empty section reads back as none.
         assert_eq!(serde_json::to_value(parse("js:\n  codecs:\n    set: Set\n    bytes: Uint8Array\n").unwrap()).unwrap(), serde_json::json!({ "js": { "codecs": { "set": "Set", "bytes": "Uint8Array" } } }));
+        let blood = parse("blood:\n  codecs:\n    decimal: decimal.Decimal\n    instant: str\n").unwrap();
+        assert_eq!(serde_json::to_value(&blood).unwrap(), serde_json::json!({ "blood": { "codecs": { "decimal": "decimal.Decimal", "instant": "str" } } }));
+        for refused in ["blood:\n  codecs:\n    decimal: f64\n", "blood:\n  codecs:\n    bytes: str\n", "blood:\n  codec: {}\n"] {
+            assert!(parse(refused).is_err(), "{refused}");
+        }
+        assert_eq!(parse("blood:\n  codecs:\n    bytes: str\n").unwrap_err().message, "binary data is always a `Vec<u8>` in Blood, so it takes no codec");
         assert_eq!(serde_json::to_value(parse("js:\n  codecs: {}\n").unwrap()).unwrap(), serde_json::json!({}));
         // The drivers a query's module held were named there once.
         assert_eq!(parse("js:\n  drivers: [d1, node:sqlite]\n").unwrap_err().message, "unknown field `drivers`: a query runs on the adapter its app imports, such as reylo/adapters/pg, so a bundle holds that driver's code alone; delete it");
@@ -1036,6 +1057,16 @@ mod tests {
         assert_eq!((p.js.codecs.vector, p.js.codecs.inet, p.js.codecs.zoned_datetime), (Some(VectorCodec::Array), Some(InetCodec::String), Some(ZonedDateTimeCodec::Temporal)));
         let e = parse("js:\n  codecs:\n    vector: Float32Array\n").unwrap_err();
         assert!(e.message.contains("unknown variant `Float32Array`, expected `Array` or `TypedArray`"), "{}", e.message);
+        // A value of the wrong kind is told what the file takes, never the Rust type it is read as.
+        for (text, says) in [
+            ("js:\n  codecs:\n    date: 5\n", "js.codecs.date: invalid type: integer `5`, expected a string"),
+            ("go:\n  codecs:\n    uuid: [a]\n", "go.codecs.uuid: invalid type: sequence, expected a string"),
+            ("js: 5\n", "js: invalid type: integer `5`, expected a mapping"),
+            ("rust:\n  codecs: jiff\n", "rust.codecs: invalid type: string \"jiff\", expected a mapping"),
+        ] {
+            let e = parse(text).unwrap_err();
+            assert_eq!(e.message, says, "{text}");
+        }
         let e = parse("js:\n  codecs:\n    decimal: Decimal\n").unwrap_err();
         assert!(e.message.contains("unknown variant `Decimal`, expected one of `string`, `number`, `decimal.js`, `bignumber.js`, `big.js`"), "{}", e.message);
         let e = parse("js:\n  codecs:\n    instant: Date\n").unwrap_err();
@@ -1053,7 +1084,7 @@ mod tests {
 
     #[test]
     fn a_kind_a_language_has_one_type_for_is_refused_by_name() {
-        for (language, kind, says) in [("js", "uuid", "a UUID is always a `string` in TypeScript"), ("go", "geometry", "a geometry has no Go type yet"), ("go", "zoned_datetime", "is always a `time.Time` in Go"), ("rust", "bytes", "binary data is always a `Vec<u8>` in Rust")] {
+        for (language, kind, says) in [("js", "uuid", "a UUID is always a `string` in TypeScript"), ("go", "geometry", "a geometry is always its database's own bytes in Go"), ("go", "zoned_datetime", "is always a `time.Time` in Go"), ("rust", "bytes", "binary data is always a `Vec<u8>` in Rust")] {
             let text = format!("{language}:\n  codecs:\n    {kind}: string\n");
             let e = parse(&text).unwrap_err();
             assert!(e.message.contains(says) && !e.message.contains("unknown field"), "{}", e.message);

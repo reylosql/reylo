@@ -1,0 +1,1 @@
+select st, coalesce(en, 'open') as c, json_object('st', st, 'c', coalesce(en, 'open'), 'v', o.id) as doc from (select i.*, v.side from invoices i join visits v on v.invoice_id = i.id where v.side = 'left') o where st <> 'void'

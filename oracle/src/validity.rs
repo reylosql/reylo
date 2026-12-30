@@ -49,6 +49,9 @@ pub fn violations(analysis: &Value) -> Vec<String> {
             if matches!(ty.kind, reylo_engine_core::types::Kind::Never) && nullable {
                 out.push(format!("{at}: the never kind stands only in a non-nullable slot"));
             }
+            if what == "parameter" && ty.builds_document(&Default::default()) {
+                out.push(format!("{at}: only a result holds a document the statement builds"));
+            }
             if let Err(e) = ty.check() {
                 out.push(format!("{at}: {e}"));
             }
@@ -128,7 +131,7 @@ mod tests {
         // A false flag is written by leaving it out.
         assert!(found[1].starts_with("column b: its type ") && found[1].contains("reads back as"), "{}", found[1]);
         assert!(found[2].starts_with("column c: its type does not read as the format's"), "{}", found[2]);
-        // A document's content is no part of the format: an analysis writes its schema.
+        // A field of a form the format once had.
         let content = json!({"columns": [{"name": "f", "type": {"kind": "json", "content": {"type": {"kind": "string"}}}}]});
         assert!(violations(&content).iter().any(|v| v.contains("/content") && v.contains("a field the format does not define")), "{:?}", violations(&content));
         // A type the schema refuses, as a field it does not define, though serde reads past it.
@@ -139,6 +142,10 @@ mod tests {
         let no_kind = json!({"columns": [{"name": "e", "type": {"kind": "array", "element": {"type": {"kind": "no such kind"}}}}]});
         let found = violations(&no_kind);
         assert!(found.iter().any(|v| v == "column e: its type is no Type of the format's JSON Schema: at \"/element/type\": its kind is none this position takes"), "{found:?}");
+        // A document stands in a result alone.
+        let document = json!({"kind": "json_encoded", "value": {"type": {"kind": "boolean"}}});
+        assert_eq!(violations(&json!({"columns": [{"name": "d", "type": document}]})), Vec::<String>::new());
+        assert_eq!(violations(&json!({"params": [{"name": "d", "type": document}]})), ["parameter d: only a result holds a document the statement builds"]);
         // Top-level nullability rules for `null` and `never`.
         let slot_rules = json!({"columns": [
             {"name": "n", "nullable": false, "type": {"kind": "null"}},

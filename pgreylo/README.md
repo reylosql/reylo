@@ -30,8 +30,8 @@ Calls to a `language sql` function are typed from its body. Other languages use 
 CREATE FUNCTION post_json(int) RETURNS json LANGUAGE sql STABLE
   BEGIN ATOMIC SELECT json_build_object('id', id, 'title', title) FROM posts WHERE id = $1; END;
 
-SELECT reylo.analyze('select post_json(:id) as post') #> '{columns,0,type,schema,properties}';
--- {"id": {"type": "integer", …}, "title": {"type": "string"}}
+SELECT reylo.analyze('select post_json(:id) as post') #> '{columns,0,type,value,type,fields}';
+-- [{"name": "id", "type": {"kind": "integer", …}}, {"name": "title", "type": {"kind": "string", …}}]
 ```
 
 ## Install

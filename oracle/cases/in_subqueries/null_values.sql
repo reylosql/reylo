@@ -1,0 +1,1 @@
+select id in (select editor_id from posts) as a, id not in (select editor_id from posts) as b, id in (select editor_id from posts where editor_id is not null) as c, id in (select max(author_id) from posts) as d, id in (select max(author_id) from posts group by title) as e from people

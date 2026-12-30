@@ -3,6 +3,7 @@ package gen
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -23,6 +24,11 @@ func readDeclared(slots []Slot, param bool) {
 			continue
 		}
 		readDeclared(t.Fields, param)
+		if t.Value != nil {
+			value := []Slot{*t.Value}
+			readDeclared(value, param)
+			t.Value = &value[0]
+		}
 		if t.Element != nil {
 			element := []Slot{*t.Element}
 			readDeclared(element, param)
@@ -104,6 +110,11 @@ func sqliteAffinity(declared string) string {
 		return "real"
 	}
 	return "numeric"
+}
+
+// number says whether a type is an integer or a float by its value, as SQLite's NUMERIC cast gives.
+func (t *Type) number() bool {
+	return t.Kind == "union" && len(t.Members) > 0 && !slices.ContainsFunc(t.Members, func(one *Type) bool { return one.Kind != "integer" && one.Kind != "float" })
 }
 
 // undecided refuses a SQLite value whose declared type doesn't say what it holds, with the casts to

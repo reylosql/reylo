@@ -83,7 +83,7 @@ func TestCustomers(t *testing.T) {
 			Ref: ptr(guuid.New()), Stay: &pgtype.Interval{Months: 1, Days: -2, Microseconds: 3, Valid: true}, IP: ptr(netip.MustParsePrefix("10.1.2.3/8")), Visits: []*int32{ptr(int32(-1)), nil}, Mac: ptr(net.HardwareAddr{8, 0, 0x2b, 1, 2, 3}),
 		}
 		q := pgdb.InsertCustomerQuery{
-			ID: 1, Home: full, Other: &pgdb.Address{}, Past: []pgdb.Address{full, {}, {Street: ptr("")}}, Moods: []pgdb.Mood{pgdb.MoodSad, pgdb.MoodOkFine, pgdb.MoodNull}, Wishes: []pgdb.Mood{},
+			ID: 1, Input: pgdb.InsertCustomerInput{Home: full, Other: &pgdb.Address{}, Past: []pgdb.Address{full, {}, {Street: ptr("")}}}, Moods: []pgdb.Mood{pgdb.MoodSad, pgdb.MoodOkFine, pgdb.MoodNull}, Wishes: []pgdb.Mood{},
 			Embedding: []float32{1.5, -0.25, 3e-5}, Half: []float32{0.5, -2, 0}, Docs: []json.RawMessage{json.RawMessage(`{"k": [1, "}"]}`), json.RawMessage(`null`), json.RawMessage(`"text"`)}, Stays: []pgtype.Interval{{Days: 1, Valid: true}}, Mac: ptr(net.HardwareAddr{1, 2, 3, 4, 5, 6}), Macs: []net.HardwareAddr{{8, 0, 0x2b, 1, 2, 3, 4, 5}}, Emails: []string{"a@b.c", `"q,"@{x}`},
 		}
 		if n, err := q.Run(ctx, conn); err != nil || n != 1 {
@@ -105,9 +105,9 @@ func TestCustomers(t *testing.T) {
 		if r.Home.Seen != nil {
 			*r.Home.Seen, *r.Past[0].Seen = r.Home.Seen.UTC(), r.Past[0].Seen.UTC()
 		}
-		same("home", r.Home, q.Home)
-		same("other", r.Other, q.Other)
-		same("past", r.Past, q.Past)
+		same("home", r.Home, q.Input.Home)
+		same("other", r.Other, q.Input.Other)
+		same("past", r.Past, q.Input.Past)
 		same("moods", r.Moods, q.Moods)
 		same("wishes", r.Wishes, q.Wishes)
 		same("docs", r.Docs, q.Docs)
@@ -118,7 +118,7 @@ func TestCustomers(t *testing.T) {
 			t.Errorf("read %+v", r)
 		}
 		// What one statement reads goes into another, and each null is nil.
-		again := pgdb.InsertCustomerQuery{ID: 2, Home: r.Home, Moods: []pgdb.Mood{*r.Moods[0]}, Embedding: r.Embedding}
+		again := pgdb.InsertCustomerQuery{ID: 2, Input: pgdb.InsertCustomerInput{Home: r.Home}, Moods: []pgdb.Mood{*r.Moods[0]}, Embedding: r.Embedding}
 		if _, err := again.Run(ctx, conn); err != nil {
 			t.Fatal(err)
 		}
@@ -129,17 +129,17 @@ func TestCustomers(t *testing.T) {
 		if two.Home.Seen != nil {
 			*two.Home.Seen = two.Home.Seen.UTC()
 		}
-		same("home again", two.Home, q.Home)
+		same("home again", two.Home, q.Input.Home)
 		// The same rows through a rows parameter, whose members take the same types.
 		rows := pgdb.InsertCustomersQuery{Customers: []pgdb.InsertCustomersCustomer{
-			{ID: 4, Home: q.Home, Other: q.Other, Past: q.Past, Moods: q.Moods, Wishes: q.Wishes, Embedding: q.Embedding, Half: q.Half, Stays: q.Stays, Mac: q.Mac, Macs: q.Macs, Emails: q.Emails},
-			{ID: 5, Home: q.Home, Embedding: q.Embedding},
+			{ID: 4, Home: q.Input.Home, Other: q.Input.Other, Past: q.Input.Past, Moods: q.Moods, Wishes: q.Wishes, Embedding: q.Embedding, Half: q.Half, Docs: q.Docs, Stays: q.Stays, Mac: q.Mac, Macs: q.Macs, Emails: q.Emails},
+			{ID: 5, Home: q.Input.Home, Embedding: q.Embedding},
 		}}
 		if n, err := rows.Run(ctx, conn); err != nil || n != 2 {
 			t.Fatalf("insert %d rows %v", n, err)
 		}
 		var stored int
-		if err := conn.QueryRow(ctx, "select count(*) from customers a join customers b on b.id = a.id + 3 where a.id in (1, 2) and (a.home, a.other, a.past, a.wishes, a.embedding, a.half, a.stays, a.mac, a.macs, a.emails)::text = (b.home, b.other, b.past, b.wishes, b.embedding, b.half, b.stays, b.mac, b.macs, b.emails)::text").Scan(&stored); err != nil || stored != 2 {
+		if err := conn.QueryRow(ctx, "select count(*) from customers a join customers b on b.id = a.id + 3 where a.id in (1, 2) and (a.home, a.other, a.past, a.wishes, a.embedding, a.half, a.docs, a.stays, a.mac, a.macs, a.emails)::text = (b.home, b.other, b.past, b.wishes, b.embedding, b.half, b.docs, b.stays, b.mac, b.macs, b.emails)::text").Scan(&stored); err != nil || stored != 2 {
 			t.Fatalf("%d of 2 rows were stored alike %v", stored, err)
 		}
 		if _, err := conn.Exec(ctx, "delete from customers where id in (4, 5)"); err != nil {
@@ -147,7 +147,7 @@ func TestCustomers(t *testing.T) {
 		}
 		// Each awkward text survives as a field, inside an array of composites, and in the server's eyes.
 		for i, s := range awkward {
-			one := pgdb.InsertCustomerQuery{ID: int64(10 + i), Home: pgdb.Address{Street: &s}, Past: []pgdb.Address{{Street: &s, At: &pgdb.Geo{}}}, Moods: []pgdb.Mood{}, Embedding: []float32{0, 0, 1}}
+			one := pgdb.InsertCustomerQuery{ID: int64(10 + i), Input: pgdb.InsertCustomerInput{Home: pgdb.Address{Street: &s}, Past: []pgdb.Address{{Street: &s, At: &pgdb.Geo{}}}}, Moods: []pgdb.Mood{}, Embedding: []float32{0, 0, 1}}
 			if _, err := one.Run(ctx, conn); err != nil {
 				t.Fatalf("%q: %v", s, err)
 			}
@@ -159,8 +159,8 @@ func TestCustomers(t *testing.T) {
 				t.Errorf("%q was read as %+v %v", s, r, err)
 			}
 		}
-		// An array of composites the statement builds, and a parameter of each kind.
-		near, err := pgdb.CustomersNearQuery{Embedding: q.Embedding, Moods: []pgdb.Mood{pgdb.MoodNull}, At: full.At}.Run(ctx, conn)
+		// An array of composites the statement builds, and one in a row parameter.
+		near, err := pgdb.CustomersNearQuery{Embedding: q.Embedding, Moods: []pgdb.Mood{pgdb.MoodNull}, Place: pgdb.CustomersNearPlace{At: full.At}}.Run(ctx, conn)
 		if err != nil || len(near) != 1 || near[0].ID != 1 {
 			// Two composites are equal where the same field is null in both.
 			t.Fatalf("near a composite with a null field %v %v", near, err)
@@ -170,10 +170,10 @@ func TestCustomers(t *testing.T) {
 			t.Fatalf("near any place %v %v", near, err)
 		}
 		place := pgdb.Geo{Lat: ptr(math.Pi), Lng: ptr(-1e300)}
-		if _, err := (pgdb.InsertCustomerQuery{ID: 3, Home: pgdb.Address{At: &place}, Moods: []pgdb.Mood{pgdb.MoodSad}, Embedding: []float32{1, 0, 0}}).Run(ctx, conn); err != nil {
+		if _, err := (pgdb.InsertCustomerQuery{ID: 3, Input: pgdb.InsertCustomerInput{Home: pgdb.Address{At: &place}}, Moods: []pgdb.Mood{pgdb.MoodSad}, Embedding: []float32{1, 0, 0}}).Run(ctx, conn); err != nil {
 			t.Fatal(err)
 		}
-		near, err = pgdb.CustomersNearQuery{Embedding: []float32{1, 0, 0}, Moods: []pgdb.Mood{pgdb.MoodSad}, At: &place}.Run(ctx, conn)
+		near, err = pgdb.CustomersNearQuery{Embedding: []float32{1, 0, 0}, Moods: []pgdb.Mood{pgdb.MoodSad}, Place: pgdb.CustomersNearPlace{At: &place}}.Run(ctx, conn)
 		if err != nil || len(near) != 1 || near[0].ID != 3 || *near[0].Distance != 0 || *near[0].Home.At.Lat != math.Pi || len(near[0].Homes) != 1 || *near[0].Homes[0].At.Lng != -1e300 {
 			t.Fatalf("near %+v %v", near, err)
 		}
@@ -197,7 +197,7 @@ func TestCustomerCodecs(t *testing.T) {
 			Balance: ptr(decimal.RequireFromString("-0.00000000000000000001")), Ref: ptr(uuid.New()), Stay: ptr(-90 * time.Second), IP: ptr(netip.MustParseAddr("2001:db8::1")),
 			Checked: &civil.DateTime{Date: civil.Date{Year: 2026, Month: 12, Day: 29}, Time: civil.Time{Hour: 23, Minute: 59, Second: 59, Nanosecond: 999999999}},
 		}
-		q := pgcodecs.InsertCustomerQuery{ID: 1, Home: home, Past: []pgcodecs.Address{home}, Moods: []pgcodecs.Mood{}, Embedding: []float32{1, 2, 3}, Stays: []time.Duration{time.Hour, -time.Microsecond}}
+		q := pgcodecs.InsertCustomerQuery{ID: 1, Input: pgcodecs.InsertCustomerInput{Home: home, Past: []pgcodecs.Address{home}}, Moods: []pgcodecs.Mood{}, Embedding: []float32{1, 2, 3}, Stays: []time.Duration{time.Hour, -time.Microsecond}}
 		if _, err := q.Run(ctx, conn); err != nil {
 			t.Fatal(err)
 		}
@@ -242,6 +242,10 @@ func TestChangedComposite(t *testing.T) {
 	customers(t, func(t *testing.T, conn *pgx.Conn) {
 		ctx := t.Context()
 		if _, err := (pgdb.InsertCustomerQuery{ID: 1, Moods: []pgdb.Mood{}, Embedding: []float32{1, 2, 3}}).Run(ctx, conn); err != nil {
+			t.Fatal(err)
+		}
+		// The connection is told the fields at its first read.
+		if _, err := (pgdb.GetCustomerQuery{ID: 1}).Run(ctx, conn); err != nil {
 			t.Fatal(err)
 		}
 		tx, err := conn.Begin(ctx)
@@ -335,7 +339,7 @@ func TestSessionSettings(t *testing.T) {
 	}
 	at := time.Date(2026, 2, 1, 23, 59, 59, 999999000, time.FixedZone("", -5*3600))
 	stay := pgtype.Interval{Months: -1, Days: 2, Microseconds: 3 * 3600e6, Valid: true}
-	if _, err := (pgdb.InsertCustomerQuery{ID: 1, Home: pgdb.Address{Stay: &stay, Seen: &at, Since: &at, Checked: &at}, Moods: []pgdb.Mood{}, Embedding: []float32{1, 2, 3}}).Run(ctx, conn); err != nil {
+	if _, err := (pgdb.InsertCustomerQuery{ID: 1, Input: pgdb.InsertCustomerInput{Home: pgdb.Address{Stay: &stay, Seen: &at, Since: &at, Checked: &at}}, Moods: []pgdb.Mood{}, Embedding: []float32{1, 2, 3}}).Run(ctx, conn); err != nil {
 		t.Fatal(err)
 	}
 	if _, err := conn.Exec(ctx, "reset intervalstyle; reset datestyle"); err != nil {
@@ -344,5 +348,30 @@ func TestSessionSettings(t *testing.T) {
 	r, err := pgdb.GetCustomerQuery{ID: 1}.Run(ctx, conn)
 	if err != nil || *r.Home.Stay != stay || !r.Home.Seen.Equal(at) || r.Home.Since.Format(time.DateOnly) != "2026-02-01" || r.Home.Checked.Format(time.DateTime) != "2026-02-01 23:59:59" {
 		t.Fatalf("read %+v %v", r.Home, err)
+	}
+}
+
+// TestDocumentSettings reads a document under each setting that Postgres writes its values' text by: the same value,
+// or an error that names the setting.
+func TestDocumentSettings(t *testing.T) {
+	ctx, conn := t.Context(), connect(t)
+	var id int64
+	if err := conn.QueryRow(ctx, "insert into users (email, name) values ('settings@x', 'S') returning id").Scan(&id); err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Exec(context.Background(), "delete from users where id = $1", id)
+	for _, set := range []string{"bytea_output = 'hex'", "bytea_output = 'escape'", "intervalstyle = 'postgres'", "intervalstyle = 'postgres_verbose'", "intervalstyle = 'sql_standard'", "intervalstyle = 'iso_8601'", "datestyle = 'SQL, DMY'"} {
+		if _, err := conn.Exec(ctx, "reset all; set "+set); err != nil {
+			t.Fatal(err)
+		}
+		r, err := pgdb.JSONValuesQuery{Label: `{"admin":true}`, ID: id}.Run(ctx, conn)
+		switch {
+		case strings.HasPrefix(set, "intervalstyle") && !strings.HasSuffix(set, "'postgres'"):
+			if err == nil || !strings.Contains(err.Error(), `key "iv": reylo: the interval "`) || !strings.Contains(err.Error(), "intervalstyle") {
+				t.Errorf("with %s: %v %v", set, r, err)
+			}
+		case err != nil || string(r.Doc.B) != "\x00\xff\\a" || r.Doc.Iv != (pgtype.Interval{Days: 1, Microseconds: 2 * 3600e6, Valid: true}):
+			t.Errorf("with %s: %v %v", set, r, err)
+		}
 	}
 }

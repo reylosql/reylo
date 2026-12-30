@@ -232,7 +232,7 @@ FROM orders
 WHERE placed_at >= {since:DateTime64(3, 'UTC')}
 ```
 
-Fractional seconds match the column's scale. Pass timestamp parameters in the same format, with `Z` or an offset. Reylo rejects timestamps without a zone. On newer servers, results can hold more years:
+Fractional seconds match the column's scale, and extra digits in a parameter are dropped. Pass timestamp parameters in the same format, with `Z` or an offset. Reylo rejects timestamps without a zone. On newer servers, results can hold more years:
 
 - **`Date32`.** Years `0000` to `9999`, on ClickHouse 26.8 and later.
 - **`DateTime64`.** From 26.7, `0000` to `9999` at precision 7 or less, `0000` to `4892-10-07` at precision 8, and `1677-09-21` to `2262-04-11` at precision 9.

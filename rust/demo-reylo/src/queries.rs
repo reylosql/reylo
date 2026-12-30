@@ -236,6 +236,10 @@ pub mod nearest_item_renamed {
 #[reylo::sql("select :kinds::\"ResourceKind\"[] as kinds")]
 pub mod resource_kinds {}
 
+/// Rows, an array of them and an enum of names SQL reserves.
+#[reylo::sql("select o as entry, array[o] as entries, o.state from \"order\" o where o.state = :state order by o.id")]
+pub mod orders_by_state {}
+
 /// A nullable array of vectors the crate declares, its elements bound through the codec.
 #[reylo::sql("select :near::nullable(vector[])::text as shown")]
 pub mod vectors_text {

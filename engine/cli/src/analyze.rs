@@ -60,6 +60,10 @@ enum Format {
     TypeScript,
     /// Its module for sqlx, as `reylo generate:rust-sqlx` writes it.
     Rust,
+    /// Its descriptor and what the descriptor leaves out ([`casts`], [`lists`], [`bind_lengths`] and [`cast_types`]), a line each, for a generator of
+    /// Reylo's own that is no part of this program (`go/`, which runs the binary of its own version). The
+    /// help doesn't list it, and it changes with them.
+    Generator,
 }
 
 /// Where standard output goes, and the working directory, which a statement of no file takes the
@@ -450,12 +454,53 @@ fn project_from(dir: &Path, cwd: &Path) -> Result<Project, String> {
     Project::resolve_from(dir, cwd, env)
 }
 
+/// The JSON Schemas each JSON parameter's cast writes, by the parameter's name: its own, or each member's that
+/// has one, under its name. The run time checks a value against them and fills in their defaults. A schema is any
+/// JSON, `false` included, so a cast that writes none has no entry. A column's CHECK is none of them.
+fn casts(analysis: &reylo_engine_core::api::Analysis) -> Map<String, Value> {
+    let mut out = Map::new();
+    for param in &analysis.params {
+        let mut of: Vec<Value> = param.schema.iter().map(|schema| serde_json::json!({ "schema": schema })).collect();
+        let rows = match &param.ty.kind {
+            Kind::Array(array) => &array.element.ty.kind,
+            row => row,
+        };
+        if let Kind::Struct(row) = rows {
+            let members = row.fields.iter().zip(&param.members).filter_map(|(field, member)| Some((&field.name, member.schema.as_ref()?)));
+            of.extend(members.map(|(name, schema)| serde_json::json!({ "member": name, "schema": schema })));
+        }
+        if !of.is_empty() {
+            out.insert(param.name.clone(), Value::Array(of));
+        }
+    }
+    out
+}
+
+/// The lists of a MySQL insert of a row parameter's rows, by its name, each with an entry for each member: a call
+/// that leaves members out runs the statement written again without theirs, since their columns' defaults are
+/// copied into no MySQL statement.
+fn lists(analysis: &reylo_engine_core::api::Analysis) -> Map<String, Value> {
+    analysis.structured.iter().filter(|info| !info.lists.is_empty()).map(|info| (info.name.clone(), serde_json::json!(info.lists))).collect()
+}
+
+/// The SQL Server length each parameter is declared with where a wider one could change a result
+/// (`Param::bind_length`), by its name.
+fn bind_lengths(analysis: &reylo_engine_core::api::Analysis) -> Map<String, Value> {
+    analysis.params.iter().filter_map(|param| Some((param.name.clone(), param.bind_length?.into()))).collect()
+}
+
+/// The type each parameter's cast writes where Reylo expands the cast (`Param::cast`), by its name.
+fn cast_types(analysis: &reylo_engine_core::api::Analysis) -> Map<String, Value> {
+    analysis.params.iter().filter_map(|param| Some((param.name.clone(), param.cast.clone()?.into()))).collect()
+}
+
 fn format_of(name: &str) -> Option<Format> {
     match name {
         "json" => Some(Format::Json),
         "yaml" => Some(Format::Yaml),
         "typescript" => Some(Format::TypeScript),
         "rust" => Some(Format::Rust),
+        "generator" => Some(Format::Generator),
         _ => None,
     }
 }
@@ -503,13 +548,14 @@ async fn analyze_all(target: &Target, format: Format, settings: &Settings) -> i3
         }
         // The analysis, for the formats that read more than the descriptor; none where the engine
         // could not analyze the statement.
+        let (casts, lists, bind_lengths, cast_types) = analysis.as_ref().filter(|_| format == Format::Generator).map(|analysis| (casts(analysis), lists(analysis), bind_lengths(analysis), cast_types(analysis))).unwrap_or_default();
         let analyzed = analysis.filter(|_| matches!(format, Format::TypeScript | Format::Rust)).and_then(|analysis| serde_json::to_value(&analysis).ok());
         flagged |= !descriptor.diagnostics.is_empty();
         reported.problems(input.file.as_deref(), &input.sql, problems::errors(&input.sql, &descriptor.diagnostics));
         // Two statements a person reads are a blank line apart; a pipe takes a line each.
         let gap = match format {
             Format::Json => shown && settings.terminal,
-            Format::Yaml => false,
+            Format::Yaml | Format::Generator => false,
             Format::TypeScript | Format::Rust => shown,
         } || (together && reported.ends_in_problem());
         let file = input.file.as_deref().filter(|_| several);
@@ -537,6 +583,7 @@ async fn analyze_all(target: &Target, format: Format, settings: &Settings) -> i3
                 }
                 shown = true;
             }
+            Format::Generator => println!("{}", serde_json::json!({ "file": input.file, "descriptor": descriptor, "casts": casts, "lists": lists, "bind_lengths": bind_lengths, "cast_types": cast_types })),
             Format::TypeScript => {
                 let printed = match &analyzed {
                     Some(analysis) => crate::typescript::printed(analysis, dialect, &project.config),
@@ -557,7 +604,7 @@ async fn analyze_all(target: &Target, format: Format, settings: &Settings) -> i3
                 // a statement of no file takes the working directory's.
                 let dir = input.path.as_deref().and_then(Path::parent).unwrap_or(&settings.cwd);
                 let options = reylo_build::generate::options_for(dir, &mut crates);
-                match reylo_build::generate::module_text(rust_dialect, options, project.config.rust.codecs, analysis) {
+                match reylo_build::generate::module_text(rust_dialect, options, &project.config, analysis) {
                     Ok(module) => {
                         if gap {
                             println!();

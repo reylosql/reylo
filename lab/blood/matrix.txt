@@ -1,0 +1,1872 @@
+postgres default bit: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres default boolean: bool; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres default box: str; of 1, write 1, null 1, rows 1, null_row 1, document 1, read 1
+postgres default bytea: Vec<u8>; of 4, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
+postgres default char: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres default char_internal: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres default cidr: str; of 4, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
+postgres default circle: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres default citext: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres default date: std.time.Date; of 9, write 5, null 5, rows 5, null_row 5, find 5, document 5, read 5
+postgres default datemultirange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres default daterange: str; of 3, write 3, null 3, rows 3, null_row 3, find 3, document 3, read 3
+postgres default float4: f32; of 8, write 8, null 8, rows 8, null_row 8, find 8, document 8, read 8
+postgres default float8: f64; of 8, write 8, null 8, rows 8, null_row 8, find 8, document 8, read 8
+postgres default geography: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres default geometry: str, document gives std.json.Value; of 3, write 3, null 3, rows 3, null_row 3, find 3, document 3, read 3
+postgres default halfvec: Vec<f32>; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres default hstore: str, document gives std.json.Value; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres default humour: Mood; of 1, write 1, null 1, rows 1, null_row 1, document 1, read 1
+postgres default ident: std.Uuid; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres default inet: str; of 7, write 7, null 7, rows 7, null_row 7, find 7, document 7, read 7
+postgres default int2: i16; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres default int4: i32; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres default int4multirange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres default int4range: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres default int8: i64; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres default int8multirange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres default int8range: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres default interval: str; of 11, write 11, null 11, rows 11, null_row 11, find 11, document 11, read 11
+postgres default json: std.json.Value; of 6, write 5, null 5, rows 4, null_row 4, document 5, read 5
+postgres default jsonb: std.json.Value; of 5, write 5, null 5, rows 4, null_row 4, find 5, document 5, read 5
+postgres default jsonpath: str; of 1, write 1, null 1, rows 1, null_row 1, document 1, read 1
+postgres default line: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres default lseg: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres default macaddr8: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres default macaddr: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres default money: decimal.Decimal; of 5, write 5, null 5, rows 5, null_row 5, find 5, document 5, read 5
+postgres default mood: Mood; of 3, write 3, null 3, rows 3, null_row 3, find 3, document 3, read 3
+postgres default name: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres default numeric: decimal.Decimal; of 12, write 5, null 5, rows 5, null_row 5, find 5, document 5, read 5
+postgres default numeric_fraction: decimal.Decimal; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres default numeric_hundreds: decimal.Decimal; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres default numeric_scaled: decimal.Decimal; of 4, write 3, null 3, rows 3, null_row 3, find 3, document 3, read 3
+postgres default nummultirange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres default numrange: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres default oid: u32; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres default path: str; of 2, write 2, null 2, rows 2, null_row 2, document 2, read 2
+postgres default pg_lsn: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres default point: str; of 1, write 1, null 1, rows 1, null_row 1, document 1, read 1
+postgres default polygon: str; of 1, write 1, null 1, rows 1, null_row 1, document 1, read 1
+postgres default price: decimal.Decimal; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres default sparsevec: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres default stamp: std.time.Timestamp; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres default text: str; of 10, write 10, null 10, rows 10, null_row 10, find 10, document 10, read 10
+postgres default time: std.time.TimeOfDay; of 5, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
+postgres default time_zoned: str; of 3, write 3, null 3, rows 3, null_row 3, find 3, document 3, read 3
+postgres default timestamp: std.time.DateTime; of 7, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
+postgres default timestamp_zoned: std.time.Timestamp; of 12, write 7, null 7, rows 7, null_row 7, find 7, document 7, read 7
+postgres default tsmultirange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres default tsquery: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres default tsrange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres default tstzmultirange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres default tstzrange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres default tsvector: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres default uuid: std.Uuid; of 3, write 3, null 3, rows 3, null_row 3, find 3, document 3, read 3
+postgres default varbit: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres default varchar: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres default vector: Vec<f32>; of 3, write 3, null 3, rows 3, null_row 3, find 3, document 3, read 3
+postgres default xid8: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres default xml: str; of 1, write 1, null 1, rows 1, null_row 1, document 1, read 1
+postgres own bit: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres own boolean: bool; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres own box: str; of 1, write 1, null 1, rows 1, null_row 1, document 1, read 1
+postgres own bytea: Vec<u8>; of 4, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
+postgres own char: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres own char_internal: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres own cidr: trie.IpNet, find takes std.sys.IpAddr; of 4, write 4, null 4, rows 4, null_row 4, document 4, read 4
+postgres own circle: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres own citext: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres own date: std.time.Date; of 9, write 5, null 5, rows 5, null_row 5, find 5, document 5, read 5
+postgres own datemultirange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres own daterange: str; of 3, write 3, null 3, rows 3, null_row 3, find 3, document 3, read 3
+postgres own float4: f32; of 8, write 8, null 8, rows 8, null_row 8, find 8, document 8, read 8
+postgres own float8: f64; of 8, write 8, null 8, rows 8, null_row 8, find 8, document 8, read 8
+postgres own geography: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres own geometry: str, document gives std.json.Value; of 3, write 3, null 3, rows 3, null_row 3, find 3, document 3, read 3
+postgres own halfvec: Vec<f32>; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres own hstore: str, document gives std.json.Value; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres own humour: Mood; of 1, write 1, null 1, rows 1, null_row 1, document 1, read 1
+postgres own ident: std.Uuid; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres own inet: std.sys.IpAddr; of 7, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
+postgres own int2: i16; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres own int4: i32; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres own int4multirange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres own int4range: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres own int8: i64; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres own int8multirange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres own int8range: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres own interval: std.time.Duration; of 11, write 5, null 5, rows 5, null_row 5, find 5, document 5, read 5
+postgres own json: std.json.Value; of 6, write 5, null 5, rows 4, null_row 4, document 5, read 5
+postgres own jsonb: std.json.Value; of 5, write 5, null 5, rows 4, null_row 4, find 5, document 5, read 5
+postgres own jsonpath: str; of 1, write 1, null 1, rows 1, null_row 1, document 1, read 1
+postgres own line: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres own lseg: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres own macaddr8: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres own macaddr: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres own money: decimal.Decimal; of 5, write 5, null 5, rows 5, null_row 5, find 5, document 5, read 5
+postgres own mood: Mood; of 3, write 3, null 3, rows 3, null_row 3, find 3, document 3, read 3
+postgres own name: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres own numeric: decimal.Decimal; of 12, write 5, null 5, rows 5, null_row 5, find 5, document 5, read 5
+postgres own numeric_fraction: decimal.Decimal; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres own numeric_hundreds: decimal.Decimal; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres own numeric_scaled: decimal.Decimal; of 4, write 3, null 3, rows 3, null_row 3, find 3, document 3, read 3
+postgres own nummultirange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres own numrange: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres own oid: u32; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres own path: str; of 2, write 2, null 2, rows 2, null_row 2, document 2, read 2
+postgres own pg_lsn: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres own point: str; of 1, write 1, null 1, rows 1, null_row 1, document 1, read 1
+postgres own polygon: str; of 1, write 1, null 1, rows 1, null_row 1, document 1, read 1
+postgres own price: decimal.Decimal; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres own sparsevec: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres own stamp: std.time.Timestamp; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres own text: str; of 10, write 10, null 10, rows 10, null_row 10, find 10, document 10, read 10
+postgres own time: std.time.TimeOfDay; of 5, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
+postgres own time_zoned: str; of 3, write 3, null 3, rows 3, null_row 3, find 3, document 3, read 3
+postgres own timestamp: std.time.DateTime; of 7, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
+postgres own timestamp_zoned: std.time.Timestamp; of 12, write 7, null 7, rows 7, null_row 7, find 7, document 7, read 7
+postgres own tsmultirange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres own tsquery: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres own tsrange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres own tstzmultirange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres own tstzrange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres own tsvector: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres own uuid: std.Uuid; of 3, write 3, null 3, rows 3, null_row 3, find 3, document 3, read 3
+postgres own varbit: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres own varchar: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres own vector: Vec<f32>; of 3, write 3, null 3, rows 3, null_row 3, find 3, document 3, read 3
+postgres own xid8: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres own xml: str; of 1, write 1, null 1, rows 1, null_row 1, document 1, read 1
+postgres text bit: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres text boolean: bool; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres text box: str; of 1, write 1, null 1, rows 1, null_row 1, document 1, read 1
+postgres text bytea: Vec<u8>; of 4, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
+postgres text char: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres text char_internal: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres text cidr: str; of 4, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
+postgres text circle: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres text citext: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres text date: str; of 9, write 9, null 9, rows 9, null_row 9, find 9, document 9, read 9
+postgres text datemultirange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres text daterange: str; of 3, write 3, null 3, rows 3, null_row 3, find 3, document 3, read 3
+postgres text float4: f32; of 8, write 8, null 8, rows 8, null_row 8, find 8, document 8, read 8
+postgres text float8: f64; of 8, write 8, null 8, rows 8, null_row 8, find 8, document 8, read 8
+postgres text geography: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres text geometry: str; of 3, write 3, null 3, rows 3, null_row 3, find 3, document 3, read 3
+postgres text halfvec: Vec<f32>; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres text hstore: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres text humour: Mood; of 1, write 1, null 1, rows 1, null_row 1, document 1, read 1
+postgres text ident: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres text inet: str; of 7, write 7, null 7, rows 7, null_row 7, find 7, document 7, read 7
+postgres text int2: i16; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres text int4: i32; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres text int4multirange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres text int4range: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres text int8: i64; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres text int8multirange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres text int8range: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres text interval: str; of 11, write 11, null 11, rows 11, null_row 11, find 11, document 11, read 11
+postgres text json: str; of 6, write 6, null 6, rows 4, null_row 4, document 5, read 6
+postgres text jsonb: str; of 5, write 5, null 5, rows 4, null_row 4, find 5, document 5, read 5
+postgres text jsonpath: str; of 1, write 1, null 1, rows 1, null_row 1, document 1, read 1
+postgres text line: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres text lseg: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres text macaddr8: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres text macaddr: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres text money: str; of 5, write 5, null 5, rows 5, null_row 5, find 5, document 5, read 5
+postgres text mood: Mood; of 3, write 3, null 3, rows 3, null_row 3, find 3, document 3, read 3
+postgres text name: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres text numeric: str; of 12, write 12, null 12, rows 12, null_row 12, find 12, document 12, read 12
+postgres text numeric_fraction: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres text numeric_hundreds: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres text numeric_scaled: str; of 4, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
+postgres text nummultirange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres text numrange: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres text oid: u32; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres text path: str; of 2, write 2, null 2, rows 2, null_row 2, document 2, read 2
+postgres text pg_lsn: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres text point: str; of 1, write 1, null 1, rows 1, null_row 1, document 1, read 1
+postgres text polygon: str; of 1, write 1, null 1, rows 1, null_row 1, document 1, read 1
+postgres text price: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres text sparsevec: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres text stamp: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres text text: str; of 10, write 10, null 10, rows 10, null_row 10, find 10, document 10, read 10
+postgres text time: str; of 5, write 5, null 5, rows 5, null_row 5, find 5, document 5, read 5
+postgres text time_zoned: str; of 3, write 3, null 3, rows 3, null_row 3, find 3, document 3, read 3
+postgres text timestamp: str; of 7, write 7, null 7, rows 7, null_row 7, find 7, document 7, read 7
+postgres text timestamp_zoned: str; of 12, write 12, null 12, rows 12, null_row 12, find 12, document 12, read 12
+postgres text tsmultirange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres text tsquery: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres text tsrange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres text tstzmultirange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres text tstzrange: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres text tsvector: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres text uuid: str; of 3, write 3, null 3, rows 3, null_row 3, find 3, document 3, read 3
+postgres text varbit: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres text varchar: str; of 2, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+postgres text vector: Vec<f32>; of 3, write 3, null 3, rows 3, null_row 3, find 3, document 3, read 3
+postgres text xid8: str; of 1, write 1, null 1, rows 1, null_row 1, find 1, document 1, read 1
+postgres text xml: str; of 1, write 1, null 1, rows 1, null_row 1, document 1, read 1
+sqlite default bigint: i64; of 26, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
+sqlite default blob: Vec<u8>; of 26, write 3, null 3, rows 3, null_row 3, find 3, read 3
+sqlite default boolean: bool; of 26, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+sqlite default date: std.time.Date, write takes view sql.Val, rows takes str, find takes view sql.Val; of 26, document 2, read 0
+sqlite default datetime: std.time.DateTime, write takes view sql.Val, rows takes str, find takes view sql.Val; of 26, document 1, read 0
+sqlite default decimal: sql.Val; of 26, write 26, null 26, rows 23, null_row 23, find 26, document 23, read 26
+sqlite default integer: i64; of 26, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
+sqlite default json: sql.Val; of 26, write 26, null 26, rows 23, null_row 23, find 26, document 23, read 26
+sqlite default numeric: sql.Val; of 26, write 26, null 26, rows 23, null_row 23, find 26, document 23, read 26
+sqlite default real: f64; of 26, write 7, null 7, rows 7, null_row 7, find 7, document 7, read 7
+sqlite default strict_any: sql.Val, document gives std.json.Value; of 26, write 26, null 26, rows 23, null_row 23, find 26, document 23, read 26
+sqlite default strict_blob: Vec<u8>; of 3, write 3, null 3, rows 3, null_row 3, find 3, read 3
+sqlite default strict_integer: i64; of 4, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
+sqlite default strict_real: f64; of 7, write 7, null 7, rows 7, null_row 7, find 7, document 7, read 7
+sqlite default strict_text: str; of 23, write 23, null 23, rows 23, null_row 23, find 23, document 23, read 23
+sqlite default text: str; of 26, write 23, null 23, rows 23, null_row 23, find 23, document 23, read 23
+sqlite default time: std.time.TimeOfDay, write takes view sql.Val, rows takes str, find takes view sql.Val; of 26, document 1, read 0
+sqlite default timestamp: std.time.DateTime, write takes view sql.Val, rows takes str, find takes view sql.Val; of 26, document 1, read 0
+sqlite default timestamp_zoned: std.time.Timestamp, write takes view sql.Val, rows takes str, find takes view sql.Val; of 26, document 3, read 0
+sqlite default untyped: sql.Val, document gives std.json.Value; of 26, write 26, null 26, document 23, read 26
+sqlite default uuid: std.Uuid, write takes view sql.Val, rows takes str, find takes view sql.Val; of 26, document 1, read 0
+sqlite default varchar: str; of 26, write 23, null 23, rows 23, null_row 23, find 23, document 23, read 23
+sqlite own bigint: i64; of 26, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
+sqlite own blob: Vec<u8>; of 26, write 3, null 3, rows 3, null_row 3, find 3, read 3
+sqlite own boolean: bool; of 26, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+sqlite own date: std.time.Date, write takes view sql.Val, rows takes str, find takes view sql.Val; of 26, document 2, read 0
+sqlite own datetime: std.time.DateTime, write takes view sql.Val, rows takes str, find takes view sql.Val; of 26, document 1, read 0
+sqlite own decimal: sql.Val; of 26, write 26, null 26, rows 23, null_row 23, find 26, document 23, read 26
+sqlite own integer: i64; of 26, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
+sqlite own json: sql.Val; of 26, write 26, null 26, rows 23, null_row 23, find 26, document 23, read 26
+sqlite own numeric: sql.Val; of 26, write 26, null 26, rows 23, null_row 23, find 26, document 23, read 26
+sqlite own real: f64; of 26, write 7, null 7, rows 7, null_row 7, find 7, document 7, read 7
+sqlite own strict_any: sql.Val, document gives std.json.Value; of 26, write 26, null 26, rows 23, null_row 23, find 26, document 23, read 26
+sqlite own strict_blob: Vec<u8>; of 3, write 3, null 3, rows 3, null_row 3, find 3, read 3
+sqlite own strict_integer: i64; of 4, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
+sqlite own strict_real: f64; of 7, write 7, null 7, rows 7, null_row 7, find 7, document 7, read 7
+sqlite own strict_text: str; of 23, write 23, null 23, rows 23, null_row 23, find 23, document 23, read 23
+sqlite own text: str; of 26, write 23, null 23, rows 23, null_row 23, find 23, document 23, read 23
+sqlite own time: std.time.TimeOfDay, write takes view sql.Val, rows takes str, find takes view sql.Val; of 26, document 1, read 0
+sqlite own timestamp: std.time.DateTime, write takes view sql.Val, rows takes str, find takes view sql.Val; of 26, document 1, read 0
+sqlite own timestamp_zoned: std.time.Timestamp, write takes view sql.Val, rows takes str, find takes view sql.Val; of 26, document 3, read 0
+sqlite own untyped: sql.Val, document gives std.json.Value; of 26, write 26, null 26, document 23, read 26
+sqlite own uuid: std.Uuid, write takes view sql.Val, rows takes str, find takes view sql.Val; of 26, document 1, read 0
+sqlite own varchar: str; of 26, write 23, null 23, rows 23, null_row 23, find 23, document 23, read 23
+sqlite text bigint: i64; of 26, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
+sqlite text blob: Vec<u8>; of 26, write 3, null 3, rows 3, null_row 3, find 3, read 3
+sqlite text boolean: bool; of 26, write 2, null 2, rows 2, null_row 2, find 2, document 2, read 2
+sqlite text date: str, write takes view sql.Val, find takes view sql.Val; of 26, rows 16, null_row 16, document 16, read 16
+sqlite text datetime: str, write takes view sql.Val, find takes view sql.Val; of 26, rows 16, null_row 16, document 16, read 16
+sqlite text decimal: sql.Val; of 26, write 26, null 26, rows 23, null_row 23, find 26, document 23, read 26
+sqlite text integer: i64; of 26, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
+sqlite text json: sql.Val; of 26, write 26, null 26, rows 23, null_row 23, find 26, document 23, read 26
+sqlite text numeric: sql.Val; of 26, write 26, null 26, rows 23, null_row 23, find 26, document 23, read 26
+sqlite text real: f64; of 26, write 7, null 7, rows 7, null_row 7, find 7, document 7, read 7
+sqlite text strict_any: sql.Val, document gives str; of 26, write 26, null 26, rows 23, null_row 23, find 26, document 23, read 26
+sqlite text strict_blob: Vec<u8>; of 3, write 3, null 3, rows 3, null_row 3, find 3, read 3
+sqlite text strict_integer: i64; of 4, write 4, null 4, rows 4, null_row 4, find 4, document 4, read 4
+sqlite text strict_real: f64; of 7, write 7, null 7, rows 7, null_row 7, find 7, document 7, read 7
+sqlite text strict_text: str; of 23, write 23, null 23, rows 23, null_row 23, find 23, document 23, read 23
+sqlite text text: str; of 26, write 23, null 23, rows 23, null_row 23, find 23, document 23, read 23
+sqlite text time: str, write takes view sql.Val, find takes view sql.Val; of 26, rows 16, null_row 16, document 16, read 16
+sqlite text timestamp: str, write takes view sql.Val, find takes view sql.Val; of 26, rows 16, null_row 16, document 16, read 16
+sqlite text timestamp_zoned: str, write takes view sql.Val, find takes view sql.Val; of 26, rows 16, null_row 16, document 16, read 16
+sqlite text untyped: sql.Val, document gives str; of 26, write 26, null 26, document 23, read 26
+sqlite text uuid: str, write takes view sql.Val, find takes view sql.Val; of 26, rows 16, null_row 16, document 16, read 16
+sqlite text varchar: str; of 26, write 23, null 23, rows 23, null_row 23, find 23, document 23, read 23
+
+postgres default date "-infinity": document: doc.v can't hold -infinity
+postgres default date "-infinity": read: v can't hold -infinity
+postgres default date "0044-03-15 BC": document: doc.v can't hold 0044-03-15 BC
+postgres default date "0044-03-15 BC": read: v can't hold 0044-03-15 BC
+postgres default date "4713-01-01 BC": document: doc.v can't hold 4713-01-01 BC
+postgres default date "4713-01-01 BC": read: v can't hold 4713-01-01 BC
+postgres default date "infinity": document: doc.v can't hold infinity
+postgres default date "infinity": read: v can't hold infinity
+postgres default json "\"\\ud800\"": document: doc can't hold the 44 bytes it has
+postgres default json "\"\\ud800\"": read: v can't hold "\ud800"
+postgres default json "null": null_row: v can't be JSON's null, which a row would store as NULL
+postgres default json "null": rows: v can't be JSON's null, which a row would store as NULL
+postgres default jsonb "null": null_row: v can't be JSON's null, which a row would store as NULL
+postgres default jsonb "null": rows: v can't be JSON's null, which a row would store as NULL
+postgres default numeric "-Infinity": document: doc.v can't hold -Infinity
+postgres default numeric "-Infinity": read: v can't hold -Infinity
+postgres default numeric "12345678901234567890.0123456789": document: doc.v can't hold 12345678901234567890.0123456789
+postgres default numeric "12345678901234567890.0123456789": read: v can't hold 12345678901234567890.0123456789
+postgres default numeric "1e-30": document: doc.v can't hold 0.000000000000000000000000000001
+postgres default numeric "1e-30": read: v can't hold 0.000000000000000000000000000001
+postgres default numeric "1e40": document: doc.v can't hold the 41 bytes it has
+postgres default numeric "1e40": read: v can't hold the 41 bytes it has
+postgres default numeric "79228162514264337593543950336": document: doc.v can't hold 79228162514264337593543950336
+postgres default numeric "79228162514264337593543950336": read: v can't hold 79228162514264337593543950336
+postgres default numeric "Infinity": document: doc.v can't hold Infinity
+postgres default numeric "Infinity": read: v can't hold Infinity
+postgres default numeric "NaN": document: doc.v can't hold NaN
+postgres default numeric "NaN": read: v can't hold NaN
+postgres default numeric_scaled "NaN": document: doc.v can't hold NaN
+postgres default numeric_scaled "NaN": read: v can't hold NaN
+postgres default pair "(1,\"a, b\")": no code: find.sql: a row has no Blood type: build it with json_build_object; read.sql: a row has no Blood type: build it with json_build_object; rows.sql: a row has no Blood type: build it with json_build_object; write.sql: refused by the engine
+postgres default time "24:00:00": document: doc.v can't hold 24:00:00
+postgres default time "24:00:00": read: v can't hold 24:00:00
+postgres default timestamp "-infinity": document: doc.v can't hold -infinity
+postgres default timestamp "-infinity": read: v can't hold -infinity
+postgres default timestamp "0044-03-15 10:00:00 BC": document: doc.v can't hold 0044-03-15T10:00:00 BC
+postgres default timestamp "0044-03-15 10:00:00 BC": read: v can't hold 0044-03-15 10:00:00 BC
+postgres default timestamp "infinity": document: doc.v can't hold infinity
+postgres default timestamp "infinity": read: v can't hold infinity
+postgres default timestamp_zoned "-infinity": document: doc.v can't hold -infinity
+postgres default timestamp_zoned "-infinity": read: v can't hold -infinity
+postgres default timestamp_zoned "0044-03-15 10:00:00+00 BC": document: doc.v can't hold 0044-03-15T05:03:58-04:56:02 BC
+postgres default timestamp_zoned "0044-03-15 10:00:00+00 BC": read: v can't hold 0044-03-15 05:03:58-04:56:02 BC
+postgres default timestamp_zoned "1600-01-01 00:00:00+00": document: doc.v can't hold 1599-12-31T19:03:58-04:56:02
+postgres default timestamp_zoned "1600-01-01 00:00:00+00": read: v can't hold 1599-12-31 19:03:58-04:56:02
+postgres default timestamp_zoned "2262-04-11 23:47:17+00": document: doc.v can't hold 2262-04-11T19:47:17-04:00
+postgres default timestamp_zoned "2262-04-11 23:47:17+00": read: v can't hold 2262-04-11 19:47:17-04
+postgres default timestamp_zoned "infinity": document: doc.v can't hold infinity
+postgres default timestamp_zoned "infinity": read: v can't hold infinity
+postgres own date "-infinity": document: doc.v can't hold -infinity
+postgres own date "-infinity": read: v can't hold -infinity
+postgres own date "0044-03-15 BC": document: doc.v can't hold 0044-03-15 BC
+postgres own date "0044-03-15 BC": read: v can't hold 0044-03-15 BC
+postgres own date "4713-01-01 BC": document: doc.v can't hold 4713-01-01 BC
+postgres own date "4713-01-01 BC": read: v can't hold 4713-01-01 BC
+postgres own date "infinity": document: doc.v can't hold infinity
+postgres own date "infinity": read: v can't hold infinity
+postgres own inet "0.0.0.0/0": document: doc.v can't hold 0.0.0.0/0
+postgres own inet "0.0.0.0/0": read: v can't hold 0.0.0.0/0
+postgres own inet "10.1.2.3/16": document: doc.v can't hold 10.1.2.3/16
+postgres own inet "10.1.2.3/16": read: v can't hold 10.1.2.3/16
+postgres own inet "2001:db8::1/64": document: doc.v can't hold 2001:db8::1/64
+postgres own inet "2001:db8::1/64": read: v can't hold 2001:db8::1/64
+postgres own interval "-1 day +25:00:00": document: doc.v can't hold -1 days +25:00:00
+postgres own interval "-1 day +25:00:00": read: v can't hold -1 days +25:00:00
+postgres own interval "1 mon -1 day": document: doc.v can't hold 1 mon -1 days
+postgres own interval "1 mon -1 day": read: v can't hold 1 mon -1 days
+postgres own interval "1 mon 2 days 03:04:05.5": document: doc.v can't hold 1 mon 2 days 03:04:05.5
+postgres own interval "1 mon 2 days 03:04:05.5": read: v can't hold 1 mon 2 days 03:04:05.5
+postgres own interval "178000000 years": document: doc.v can't hold 178000000 years
+postgres own interval "178000000 years": read: v can't hold 178000000 years
+postgres own interval "2562048:00:00": document: doc.v can't hold 2562048:00:00
+postgres own interval "2562048:00:00": read: v can't hold 2562048:00:00
+postgres own interval "infinity": document: doc.v can't hold infinity
+postgres own interval "infinity": read: v can't hold infinity
+postgres own json "\"\\ud800\"": document: doc can't hold the 44 bytes it has
+postgres own json "\"\\ud800\"": read: v can't hold "\ud800"
+postgres own json "null": null_row: v can't be JSON's null, which a row would store as NULL
+postgres own json "null": rows: v can't be JSON's null, which a row would store as NULL
+postgres own jsonb "null": null_row: v can't be JSON's null, which a row would store as NULL
+postgres own jsonb "null": rows: v can't be JSON's null, which a row would store as NULL
+postgres own numeric "-Infinity": document: doc.v can't hold -Infinity
+postgres own numeric "-Infinity": read: v can't hold -Infinity
+postgres own numeric "12345678901234567890.0123456789": document: doc.v can't hold 12345678901234567890.0123456789
+postgres own numeric "12345678901234567890.0123456789": read: v can't hold 12345678901234567890.0123456789
+postgres own numeric "1e-30": document: doc.v can't hold 0.000000000000000000000000000001
+postgres own numeric "1e-30": read: v can't hold 0.000000000000000000000000000001
+postgres own numeric "1e40": document: doc.v can't hold the 41 bytes it has
+postgres own numeric "1e40": read: v can't hold the 41 bytes it has
+postgres own numeric "79228162514264337593543950336": document: doc.v can't hold 79228162514264337593543950336
+postgres own numeric "79228162514264337593543950336": read: v can't hold 79228162514264337593543950336
+postgres own numeric "Infinity": document: doc.v can't hold Infinity
+postgres own numeric "Infinity": read: v can't hold Infinity
+postgres own numeric "NaN": document: doc.v can't hold NaN
+postgres own numeric "NaN": read: v can't hold NaN
+postgres own numeric_scaled "NaN": document: doc.v can't hold NaN
+postgres own numeric_scaled "NaN": read: v can't hold NaN
+postgres own pair "(1,\"a, b\")": no code: find.sql: a row has no Blood type: build it with json_build_object; read.sql: a row has no Blood type: build it with json_build_object; rows.sql: a row has no Blood type: build it with json_build_object; write.sql: refused by the engine
+postgres own time "24:00:00": document: doc.v can't hold 24:00:00
+postgres own time "24:00:00": read: v can't hold 24:00:00
+postgres own timestamp "-infinity": document: doc.v can't hold -infinity
+postgres own timestamp "-infinity": read: v can't hold -infinity
+postgres own timestamp "0044-03-15 10:00:00 BC": document: doc.v can't hold 0044-03-15T10:00:00 BC
+postgres own timestamp "0044-03-15 10:00:00 BC": read: v can't hold 0044-03-15 10:00:00 BC
+postgres own timestamp "infinity": document: doc.v can't hold infinity
+postgres own timestamp "infinity": read: v can't hold infinity
+postgres own timestamp_zoned "-infinity": document: doc.v can't hold -infinity
+postgres own timestamp_zoned "-infinity": read: v can't hold -infinity
+postgres own timestamp_zoned "0044-03-15 10:00:00+00 BC": document: doc.v can't hold 0044-03-15T06:29:08-03:30:52 BC
+postgres own timestamp_zoned "0044-03-15 10:00:00+00 BC": read: v can't hold 0044-03-15 06:29:08-03:30:52 BC
+postgres own timestamp_zoned "1600-01-01 00:00:00+00": document: doc.v can't hold 1599-12-31T20:29:08-03:30:52
+postgres own timestamp_zoned "1600-01-01 00:00:00+00": read: v can't hold 1599-12-31 20:29:08-03:30:52
+postgres own timestamp_zoned "2262-04-11 23:47:17+00": document: doc.v can't hold 2262-04-11T21:17:17-02:30
+postgres own timestamp_zoned "2262-04-11 23:47:17+00": read: v can't hold 2262-04-11 21:17:17-02:30
+postgres own timestamp_zoned "infinity": document: doc.v can't hold infinity
+postgres own timestamp_zoned "infinity": read: v can't hold infinity
+postgres text json "\"\\ud800\"": document: doc can't hold the 44 bytes it has
+postgres text json "\"\\ud800\"": null_row: Error.Decode
+postgres text json "\"\\ud800\"": rows: Error.Decode
+postgres text json "null": null_row: v can't be JSON's null, which a row would store as NULL
+postgres text json "null": rows: v can't be JSON's null, which a row would store as NULL
+postgres text jsonb "null": null_row: v can't be JSON's null, which a row would store as NULL
+postgres text jsonb "null": rows: v can't be JSON's null, which a row would store as NULL
+postgres text pair "(1,\"a, b\")": no code: find.sql: a row has no Blood type: build it with json_build_object; read.sql: a row has no Blood type: build it with json_build_object; rows.sql: a row has no Blood type: build it with json_build_object; write.sql: refused by the engine
+sqlite default bigint "''": document: doc.v can't hold 
+sqlite default bigint "''": read: v can't hold 
+sqlite default bigint "'1.50'": document: doc.v can't hold 1.5
+sqlite default bigint "'1.50'": read: v can't hold 1.5
+sqlite default bigint "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
+sqlite default bigint "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite default bigint "'12026-01-02'": document: doc.v can't hold 12026-01-02
+sqlite default bigint "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite default bigint "'2026-02-03 04:05:06'": document: doc.v can't hold 2026-02-03 04:05:06
+sqlite default bigint "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite default bigint "'2026-02-03 04:05:06+0530'": document: doc.v can't hold 2026-02-03 04:05:06+0530
+sqlite default bigint "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite default bigint "'2026-02-03 04:05:06+05:30'": document: doc.v can't hold 2026-02-03 04:05:06+05:30
+sqlite default bigint "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite default bigint "'2026-02-03 04:05:06.1234567891Z'": document: doc.v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite default bigint "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite default bigint "'2026-02-03'": document: doc.v can't hold 2026-02-03
+sqlite default bigint "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite default bigint "'2026-02-03T04:05:06.123456789Z'": document: doc.v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite default bigint "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite default bigint "'2026-13-01'": document: doc.v can't hold 2026-13-01
+sqlite default bigint "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite default bigint "'2026年01月02日'": document: doc.v can't hold 2026年01月02日
+sqlite default bigint "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite default bigint "'24:00:00'": document: doc.v can't hold 24:00:00
+sqlite default bigint "'24:00:00'": read: v can't hold 24:00:00
+sqlite default bigint "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": document: doc.v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite default bigint "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite default bigint "'abc'": document: doc.v can't hold abc
+sqlite default bigint "'abc'": read: v can't hold abc
+sqlite default bigint "'true'": document: doc.v can't hold true
+sqlite default bigint "'true'": read: v can't hold true
+sqlite default bigint "'{\"a\": 1}'": document: doc.v can't hold {"a": 1}
+sqlite default bigint "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite default bigint "1.5": document: doc.v can't hold 1.5
+sqlite default bigint "1.5": read: v can't hold 1.5
+sqlite default bigint "1e400": document: doc.v can't hold inf
+sqlite default bigint "1e400": read: v can't hold inf
+sqlite default bigint "x''": document: Error.Syntax { at: 0 }
+sqlite default bigint "x''": read: v can't hold the 0 bytes it has
+sqlite default bigint "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite default bigint "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite default bigint "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite default bigint "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite default blob "''": read: v can't hold 
+sqlite default blob "'1.50'": read: v can't hold 1.50
+sqlite default blob "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite default blob "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite default blob "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite default blob "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite default blob "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite default blob "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite default blob "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite default blob "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite default blob "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite default blob "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite default blob "'24:00:00'": read: v can't hold 24:00:00
+sqlite default blob "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite default blob "'abc'": read: v can't hold abc
+sqlite default blob "'true'": read: v can't hold true
+sqlite default blob "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite default blob "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite default blob "0": read: v can't hold 0
+sqlite default blob "1": read: v can't hold 1
+sqlite default blob "1.5": read: v can't hold 1.5
+sqlite default blob "1767323045": read: v can't hold 1767323045
+sqlite default blob "1e400": read: v can't hold inf
+sqlite default boolean "''": document: doc.v can't hold 
+sqlite default boolean "''": read: v can't hold 
+sqlite default boolean "'1.50'": document: doc.v can't hold 1.5
+sqlite default boolean "'1.50'": read: v can't hold 1.5
+sqlite default boolean "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
+sqlite default boolean "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite default boolean "'12026-01-02'": document: doc.v can't hold 12026-01-02
+sqlite default boolean "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite default boolean "'2026-02-03 04:05:06'": document: doc.v can't hold 2026-02-03 04:05:06
+sqlite default boolean "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite default boolean "'2026-02-03 04:05:06+0530'": document: doc.v can't hold 2026-02-03 04:05:06+0530
+sqlite default boolean "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite default boolean "'2026-02-03 04:05:06+05:30'": document: doc.v can't hold 2026-02-03 04:05:06+05:30
+sqlite default boolean "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite default boolean "'2026-02-03 04:05:06.1234567891Z'": document: doc.v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite default boolean "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite default boolean "'2026-02-03'": document: doc.v can't hold 2026-02-03
+sqlite default boolean "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite default boolean "'2026-02-03T04:05:06.123456789Z'": document: doc.v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite default boolean "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite default boolean "'2026-13-01'": document: doc.v can't hold 2026-13-01
+sqlite default boolean "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite default boolean "'2026年01月02日'": document: doc.v can't hold 2026年01月02日
+sqlite default boolean "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite default boolean "'24:00:00'": document: doc.v can't hold 24:00:00
+sqlite default boolean "'24:00:00'": read: v can't hold 24:00:00
+sqlite default boolean "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": document: doc.v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite default boolean "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite default boolean "'abc'": document: doc.v can't hold abc
+sqlite default boolean "'abc'": read: v can't hold abc
+sqlite default boolean "'true'": document: doc.v can't hold true
+sqlite default boolean "'true'": read: v can't hold true
+sqlite default boolean "'{\"a\": 1}'": document: doc.v can't hold {"a": 1}
+sqlite default boolean "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite default boolean "-9223372036854775808": document: doc.v can't hold -9223372036854775808
+sqlite default boolean "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite default boolean "1.5": document: doc.v can't hold 1.5
+sqlite default boolean "1.5": read: v can't hold 1.5
+sqlite default boolean "1767323045": document: doc.v can't hold 1767323045
+sqlite default boolean "1767323045": read: v can't hold 1767323045
+sqlite default boolean "1e400": document: doc.v can't hold inf
+sqlite default boolean "1e400": read: v can't hold inf
+sqlite default boolean "x''": document: Error.Syntax { at: 0 }
+sqlite default boolean "x''": read: v can't hold the 0 bytes it has
+sqlite default boolean "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite default boolean "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite default boolean "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite default boolean "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite default date "''": document: doc.v can't hold 
+sqlite default date "''": read: v can't hold 
+sqlite default date "'1.50'": document: doc.v can't hold 1.5
+sqlite default date "'1.50'": read: v can't hold 1.5
+sqlite default date "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
+sqlite default date "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite default date "'2026-02-03 04:05:06'": document: doc.v can't hold 2026-02-03 04:05:06
+sqlite default date "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite default date "'2026-02-03 04:05:06+0530'": document: doc.v can't hold 2026-02-03 04:05:06+0530
+sqlite default date "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite default date "'2026-02-03 04:05:06+05:30'": document: doc.v can't hold 2026-02-03 04:05:06+05:30
+sqlite default date "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite default date "'2026-02-03 04:05:06.1234567891Z'": document: doc.v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite default date "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite default date "'2026-02-03T04:05:06.123456789Z'": document: doc.v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite default date "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite default date "'2026-13-01'": document: doc.v can't hold 2026-13-01
+sqlite default date "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite default date "'2026年01月02日'": document: doc.v can't hold 2026年01月02日
+sqlite default date "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite default date "'24:00:00'": document: doc.v can't hold 24:00:00
+sqlite default date "'24:00:00'": read: v can't hold 24:00:00
+sqlite default date "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": document: doc.v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite default date "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite default date "'abc'": document: doc.v can't hold abc
+sqlite default date "'abc'": read: v can't hold abc
+sqlite default date "'true'": document: doc.v can't hold true
+sqlite default date "'true'": read: v can't hold true
+sqlite default date "'{\"a\": 1}'": document: doc.v can't hold {"a": 1}
+sqlite default date "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite default date "-9223372036854775808": document: doc.v can't hold -9223372036854775808
+sqlite default date "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite default date "0": document: doc.v can't hold 0
+sqlite default date "0": read: v can't hold 0
+sqlite default date "1": document: doc.v can't hold 1
+sqlite default date "1": read: v can't hold 1
+sqlite default date "1.5": document: doc.v can't hold 1.5
+sqlite default date "1.5": read: v can't hold 1.5
+sqlite default date "1767323045": document: doc.v can't hold 1767323045
+sqlite default date "1767323045": read: v can't hold 1767323045
+sqlite default date "1e400": document: doc.v can't hold inf
+sqlite default date "1e400": read: v can't hold inf
+sqlite default date "x''": document: Error.Syntax { at: 0 }
+sqlite default date "x''": read: v can't hold the 0 bytes it has
+sqlite default date "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite default date "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite default date "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite default date "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite default datetime "''": document: doc.v can't hold 
+sqlite default datetime "''": read: v can't hold 
+sqlite default datetime "'1.50'": document: doc.v can't hold 1.5
+sqlite default datetime "'1.50'": read: v can't hold 1.5
+sqlite default datetime "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
+sqlite default datetime "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite default datetime "'12026-01-02'": document: doc.v can't hold 12026-01-02
+sqlite default datetime "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite default datetime "'2026-02-03 04:05:06+0530'": document: doc.v can't hold 2026-02-03 04:05:06+0530
+sqlite default datetime "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite default datetime "'2026-02-03 04:05:06+05:30'": document: doc.v can't hold 2026-02-03 04:05:06+05:30
+sqlite default datetime "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite default datetime "'2026-02-03 04:05:06.1234567891Z'": document: doc.v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite default datetime "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite default datetime "'2026-02-03'": document: doc.v can't hold 2026-02-03
+sqlite default datetime "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite default datetime "'2026-02-03T04:05:06.123456789Z'": document: doc.v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite default datetime "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite default datetime "'2026-13-01'": document: doc.v can't hold 2026-13-01
+sqlite default datetime "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite default datetime "'2026年01月02日'": document: doc.v can't hold 2026年01月02日
+sqlite default datetime "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite default datetime "'24:00:00'": document: doc.v can't hold 24:00:00
+sqlite default datetime "'24:00:00'": read: v can't hold 24:00:00
+sqlite default datetime "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": document: doc.v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite default datetime "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite default datetime "'abc'": document: doc.v can't hold abc
+sqlite default datetime "'abc'": read: v can't hold abc
+sqlite default datetime "'true'": document: doc.v can't hold true
+sqlite default datetime "'true'": read: v can't hold true
+sqlite default datetime "'{\"a\": 1}'": document: doc.v can't hold {"a": 1}
+sqlite default datetime "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite default datetime "-9223372036854775808": document: doc.v can't hold -9223372036854775808
+sqlite default datetime "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite default datetime "0": document: doc.v can't hold 0
+sqlite default datetime "0": read: v can't hold 0
+sqlite default datetime "1": document: doc.v can't hold 1
+sqlite default datetime "1": read: v can't hold 1
+sqlite default datetime "1.5": document: doc.v can't hold 1.5
+sqlite default datetime "1.5": read: v can't hold 1.5
+sqlite default datetime "1767323045": document: doc.v can't hold 1767323045
+sqlite default datetime "1767323045": read: v can't hold 1767323045
+sqlite default datetime "1e400": document: doc.v can't hold inf
+sqlite default datetime "1e400": read: v can't hold inf
+sqlite default datetime "x''": document: Error.Syntax { at: 0 }
+sqlite default datetime "x''": read: v can't hold the 0 bytes it has
+sqlite default datetime "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite default datetime "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite default datetime "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite default datetime "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite default decimal "x''": document: Error.Syntax { at: 0 }
+sqlite default decimal "x''": null_row: v can't hold bytes, which a row has no form for
+sqlite default decimal "x''": rows: v can't hold bytes, which a row has no form for
+sqlite default decimal "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite default decimal "x'00ff10'": null_row: v can't hold bytes, which a row has no form for
+sqlite default decimal "x'00ff10'": rows: v can't hold bytes, which a row has no form for
+sqlite default decimal "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite default decimal "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": null_row: v can't hold bytes, which a row has no form for
+sqlite default decimal "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": rows: v can't hold bytes, which a row has no form for
+sqlite default integer "''": document: doc.v can't hold 
+sqlite default integer "''": read: v can't hold 
+sqlite default integer "'1.50'": document: doc.v can't hold 1.5
+sqlite default integer "'1.50'": read: v can't hold 1.5
+sqlite default integer "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
+sqlite default integer "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite default integer "'12026-01-02'": document: doc.v can't hold 12026-01-02
+sqlite default integer "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite default integer "'2026-02-03 04:05:06'": document: doc.v can't hold 2026-02-03 04:05:06
+sqlite default integer "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite default integer "'2026-02-03 04:05:06+0530'": document: doc.v can't hold 2026-02-03 04:05:06+0530
+sqlite default integer "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite default integer "'2026-02-03 04:05:06+05:30'": document: doc.v can't hold 2026-02-03 04:05:06+05:30
+sqlite default integer "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite default integer "'2026-02-03 04:05:06.1234567891Z'": document: doc.v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite default integer "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite default integer "'2026-02-03'": document: doc.v can't hold 2026-02-03
+sqlite default integer "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite default integer "'2026-02-03T04:05:06.123456789Z'": document: doc.v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite default integer "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite default integer "'2026-13-01'": document: doc.v can't hold 2026-13-01
+sqlite default integer "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite default integer "'2026年01月02日'": document: doc.v can't hold 2026年01月02日
+sqlite default integer "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite default integer "'24:00:00'": document: doc.v can't hold 24:00:00
+sqlite default integer "'24:00:00'": read: v can't hold 24:00:00
+sqlite default integer "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": document: doc.v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite default integer "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite default integer "'abc'": document: doc.v can't hold abc
+sqlite default integer "'abc'": read: v can't hold abc
+sqlite default integer "'true'": document: doc.v can't hold true
+sqlite default integer "'true'": read: v can't hold true
+sqlite default integer "'{\"a\": 1}'": document: doc.v can't hold {"a": 1}
+sqlite default integer "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite default integer "1.5": document: doc.v can't hold 1.5
+sqlite default integer "1.5": read: v can't hold 1.5
+sqlite default integer "1e400": document: doc.v can't hold inf
+sqlite default integer "1e400": read: v can't hold inf
+sqlite default integer "x''": document: Error.Syntax { at: 0 }
+sqlite default integer "x''": read: v can't hold the 0 bytes it has
+sqlite default integer "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite default integer "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite default integer "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite default integer "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite default json "x''": document: Error.Syntax { at: 0 }
+sqlite default json "x''": null_row: v can't hold bytes, which a row has no form for
+sqlite default json "x''": rows: v can't hold bytes, which a row has no form for
+sqlite default json "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite default json "x'00ff10'": null_row: v can't hold bytes, which a row has no form for
+sqlite default json "x'00ff10'": rows: v can't hold bytes, which a row has no form for
+sqlite default json "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite default json "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": null_row: v can't hold bytes, which a row has no form for
+sqlite default json "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": rows: v can't hold bytes, which a row has no form for
+sqlite default numeric "x''": document: Error.Syntax { at: 0 }
+sqlite default numeric "x''": null_row: v can't hold bytes, which a row has no form for
+sqlite default numeric "x''": rows: v can't hold bytes, which a row has no form for
+sqlite default numeric "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite default numeric "x'00ff10'": null_row: v can't hold bytes, which a row has no form for
+sqlite default numeric "x'00ff10'": rows: v can't hold bytes, which a row has no form for
+sqlite default numeric "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite default numeric "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": null_row: v can't hold bytes, which a row has no form for
+sqlite default numeric "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": rows: v can't hold bytes, which a row has no form for
+sqlite default real "''": document: doc.v can't hold 
+sqlite default real "''": read: v can't hold 
+sqlite default real "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
+sqlite default real "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite default real "'12026-01-02'": document: doc.v can't hold 12026-01-02
+sqlite default real "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite default real "'2026-02-03 04:05:06'": document: doc.v can't hold 2026-02-03 04:05:06
+sqlite default real "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite default real "'2026-02-03 04:05:06+0530'": document: doc.v can't hold 2026-02-03 04:05:06+0530
+sqlite default real "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite default real "'2026-02-03 04:05:06+05:30'": document: doc.v can't hold 2026-02-03 04:05:06+05:30
+sqlite default real "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite default real "'2026-02-03 04:05:06.1234567891Z'": document: doc.v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite default real "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite default real "'2026-02-03'": document: doc.v can't hold 2026-02-03
+sqlite default real "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite default real "'2026-02-03T04:05:06.123456789Z'": document: doc.v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite default real "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite default real "'2026-13-01'": document: doc.v can't hold 2026-13-01
+sqlite default real "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite default real "'2026年01月02日'": document: doc.v can't hold 2026年01月02日
+sqlite default real "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite default real "'24:00:00'": document: doc.v can't hold 24:00:00
+sqlite default real "'24:00:00'": read: v can't hold 24:00:00
+sqlite default real "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": document: doc.v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite default real "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite default real "'abc'": document: doc.v can't hold abc
+sqlite default real "'abc'": read: v can't hold abc
+sqlite default real "'true'": document: doc.v can't hold true
+sqlite default real "'true'": read: v can't hold true
+sqlite default real "'{\"a\": 1}'": document: doc.v can't hold {"a": 1}
+sqlite default real "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite default real "x''": document: Error.Syntax { at: 0 }
+sqlite default real "x''": read: v can't hold the 0 bytes it has
+sqlite default real "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite default real "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite default real "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite default real "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite default strict_any "x''": document: Error.Syntax { at: 0 }
+sqlite default strict_any "x''": null_row: v can't hold bytes, which a row has no form for
+sqlite default strict_any "x''": rows: v can't hold bytes, which a row has no form for
+sqlite default strict_any "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite default strict_any "x'00ff10'": null_row: v can't hold bytes, which a row has no form for
+sqlite default strict_any "x'00ff10'": rows: v can't hold bytes, which a row has no form for
+sqlite default strict_any "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite default strict_any "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": null_row: v can't hold bytes, which a row has no form for
+sqlite default strict_any "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": rows: v can't hold bytes, which a row has no form for
+sqlite default text "x''": document: Error.Syntax { at: 0 }
+sqlite default text "x''": read: v can't hold the 0 bytes it has
+sqlite default text "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite default text "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite default text "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite default text "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite default time "''": document: doc.v can't hold 
+sqlite default time "''": read: v can't hold 
+sqlite default time "'1.50'": document: doc.v can't hold 1.5
+sqlite default time "'1.50'": read: v can't hold 1.5
+sqlite default time "'12026-01-02'": document: doc.v can't hold 12026-01-02
+sqlite default time "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite default time "'2026-02-03 04:05:06'": document: doc.v can't hold 2026-02-03 04:05:06
+sqlite default time "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite default time "'2026-02-03 04:05:06+0530'": document: doc.v can't hold 2026-02-03 04:05:06+0530
+sqlite default time "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite default time "'2026-02-03 04:05:06+05:30'": document: doc.v can't hold 2026-02-03 04:05:06+05:30
+sqlite default time "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite default time "'2026-02-03 04:05:06.1234567891Z'": document: doc.v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite default time "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite default time "'2026-02-03'": document: doc.v can't hold 2026-02-03
+sqlite default time "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite default time "'2026-02-03T04:05:06.123456789Z'": document: doc.v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite default time "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite default time "'2026-13-01'": document: doc.v can't hold 2026-13-01
+sqlite default time "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite default time "'2026年01月02日'": document: doc.v can't hold 2026年01月02日
+sqlite default time "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite default time "'24:00:00'": document: doc.v can't hold 24:00:00
+sqlite default time "'24:00:00'": read: v can't hold 24:00:00
+sqlite default time "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": document: doc.v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite default time "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite default time "'abc'": document: doc.v can't hold abc
+sqlite default time "'abc'": read: v can't hold abc
+sqlite default time "'true'": document: doc.v can't hold true
+sqlite default time "'true'": read: v can't hold true
+sqlite default time "'{\"a\": 1}'": document: doc.v can't hold {"a": 1}
+sqlite default time "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite default time "-9223372036854775808": document: doc.v can't hold -9223372036854775808
+sqlite default time "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite default time "0": document: doc.v can't hold 0
+sqlite default time "0": read: v can't hold 0
+sqlite default time "1": document: doc.v can't hold 1
+sqlite default time "1": read: v can't hold 1
+sqlite default time "1.5": document: doc.v can't hold 1.5
+sqlite default time "1.5": read: v can't hold 1.5
+sqlite default time "1767323045": document: doc.v can't hold 1767323045
+sqlite default time "1767323045": read: v can't hold 1767323045
+sqlite default time "1e400": document: doc.v can't hold inf
+sqlite default time "1e400": read: v can't hold inf
+sqlite default time "x''": document: Error.Syntax { at: 0 }
+sqlite default time "x''": read: v can't hold the 0 bytes it has
+sqlite default time "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite default time "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite default time "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite default time "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite default timestamp "''": document: doc.v can't hold 
+sqlite default timestamp "''": read: v can't hold 
+sqlite default timestamp "'1.50'": document: doc.v can't hold 1.5
+sqlite default timestamp "'1.50'": read: v can't hold 1.5
+sqlite default timestamp "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
+sqlite default timestamp "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite default timestamp "'12026-01-02'": document: doc.v can't hold 12026-01-02
+sqlite default timestamp "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite default timestamp "'2026-02-03 04:05:06+0530'": document: doc.v can't hold 2026-02-03 04:05:06+0530
+sqlite default timestamp "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite default timestamp "'2026-02-03 04:05:06+05:30'": document: doc.v can't hold 2026-02-03 04:05:06+05:30
+sqlite default timestamp "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite default timestamp "'2026-02-03 04:05:06.1234567891Z'": document: doc.v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite default timestamp "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite default timestamp "'2026-02-03'": document: doc.v can't hold 2026-02-03
+sqlite default timestamp "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite default timestamp "'2026-02-03T04:05:06.123456789Z'": document: doc.v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite default timestamp "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite default timestamp "'2026-13-01'": document: doc.v can't hold 2026-13-01
+sqlite default timestamp "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite default timestamp "'2026年01月02日'": document: doc.v can't hold 2026年01月02日
+sqlite default timestamp "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite default timestamp "'24:00:00'": document: doc.v can't hold 24:00:00
+sqlite default timestamp "'24:00:00'": read: v can't hold 24:00:00
+sqlite default timestamp "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": document: doc.v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite default timestamp "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite default timestamp "'abc'": document: doc.v can't hold abc
+sqlite default timestamp "'abc'": read: v can't hold abc
+sqlite default timestamp "'true'": document: doc.v can't hold true
+sqlite default timestamp "'true'": read: v can't hold true
+sqlite default timestamp "'{\"a\": 1}'": document: doc.v can't hold {"a": 1}
+sqlite default timestamp "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite default timestamp "-9223372036854775808": document: doc.v can't hold -9223372036854775808
+sqlite default timestamp "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite default timestamp "0": document: doc.v can't hold 0
+sqlite default timestamp "0": read: v can't hold 0
+sqlite default timestamp "1": document: doc.v can't hold 1
+sqlite default timestamp "1": read: v can't hold 1
+sqlite default timestamp "1.5": document: doc.v can't hold 1.5
+sqlite default timestamp "1.5": read: v can't hold 1.5
+sqlite default timestamp "1767323045": document: doc.v can't hold 1767323045
+sqlite default timestamp "1767323045": read: v can't hold 1767323045
+sqlite default timestamp "1e400": document: doc.v can't hold inf
+sqlite default timestamp "1e400": read: v can't hold inf
+sqlite default timestamp "x''": document: Error.Syntax { at: 0 }
+sqlite default timestamp "x''": read: v can't hold the 0 bytes it has
+sqlite default timestamp "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite default timestamp "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite default timestamp "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite default timestamp "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite default timestamp_zoned "''": document: doc.v can't hold 
+sqlite default timestamp_zoned "''": read: v can't hold 
+sqlite default timestamp_zoned "'1.50'": document: doc.v can't hold 1.5
+sqlite default timestamp_zoned "'1.50'": read: v can't hold 1.5
+sqlite default timestamp_zoned "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
+sqlite default timestamp_zoned "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite default timestamp_zoned "'12026-01-02'": document: doc.v can't hold 12026-01-02
+sqlite default timestamp_zoned "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite default timestamp_zoned "'2026-02-03 04:05:06+0530'": document: doc.v can't hold 2026-02-03 04:05:06+0530
+sqlite default timestamp_zoned "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite default timestamp_zoned "'2026-02-03 04:05:06.1234567891Z'": document: doc.v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite default timestamp_zoned "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite default timestamp_zoned "'2026-02-03'": document: doc.v can't hold 2026-02-03
+sqlite default timestamp_zoned "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite default timestamp_zoned "'2026-13-01'": document: doc.v can't hold 2026-13-01
+sqlite default timestamp_zoned "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite default timestamp_zoned "'2026年01月02日'": document: doc.v can't hold 2026年01月02日
+sqlite default timestamp_zoned "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite default timestamp_zoned "'24:00:00'": document: doc.v can't hold 24:00:00
+sqlite default timestamp_zoned "'24:00:00'": read: v can't hold 24:00:00
+sqlite default timestamp_zoned "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": document: doc.v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite default timestamp_zoned "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite default timestamp_zoned "'abc'": document: doc.v can't hold abc
+sqlite default timestamp_zoned "'abc'": read: v can't hold abc
+sqlite default timestamp_zoned "'true'": document: doc.v can't hold true
+sqlite default timestamp_zoned "'true'": read: v can't hold true
+sqlite default timestamp_zoned "'{\"a\": 1}'": document: doc.v can't hold {"a": 1}
+sqlite default timestamp_zoned "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite default timestamp_zoned "-9223372036854775808": document: doc.v can't hold -9223372036854775808
+sqlite default timestamp_zoned "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite default timestamp_zoned "0": document: doc.v can't hold 0
+sqlite default timestamp_zoned "0": read: v can't hold 0
+sqlite default timestamp_zoned "1": document: doc.v can't hold 1
+sqlite default timestamp_zoned "1": read: v can't hold 1
+sqlite default timestamp_zoned "1.5": document: doc.v can't hold 1.5
+sqlite default timestamp_zoned "1.5": read: v can't hold 1.5
+sqlite default timestamp_zoned "1767323045": document: doc.v can't hold 1767323045
+sqlite default timestamp_zoned "1767323045": read: v can't hold 1767323045
+sqlite default timestamp_zoned "1e400": document: doc.v can't hold inf
+sqlite default timestamp_zoned "1e400": read: v can't hold inf
+sqlite default timestamp_zoned "x''": document: Error.Syntax { at: 0 }
+sqlite default timestamp_zoned "x''": read: v can't hold the 0 bytes it has
+sqlite default timestamp_zoned "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite default timestamp_zoned "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite default timestamp_zoned "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite default timestamp_zoned "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite default untyped "x''": document: Error.Syntax { at: 0 }
+sqlite default untyped "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite default untyped "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite default uuid "''": document: doc.v can't hold 
+sqlite default uuid "''": read: v can't hold 
+sqlite default uuid "'1.50'": document: doc.v can't hold 1.5
+sqlite default uuid "'1.50'": read: v can't hold 1.5
+sqlite default uuid "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
+sqlite default uuid "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite default uuid "'12026-01-02'": document: doc.v can't hold 12026-01-02
+sqlite default uuid "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite default uuid "'2026-02-03 04:05:06'": document: doc.v can't hold 2026-02-03 04:05:06
+sqlite default uuid "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite default uuid "'2026-02-03 04:05:06+0530'": document: doc.v can't hold 2026-02-03 04:05:06+0530
+sqlite default uuid "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite default uuid "'2026-02-03 04:05:06+05:30'": document: doc.v can't hold 2026-02-03 04:05:06+05:30
+sqlite default uuid "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite default uuid "'2026-02-03 04:05:06.1234567891Z'": document: doc.v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite default uuid "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite default uuid "'2026-02-03'": document: doc.v can't hold 2026-02-03
+sqlite default uuid "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite default uuid "'2026-02-03T04:05:06.123456789Z'": document: doc.v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite default uuid "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite default uuid "'2026-13-01'": document: doc.v can't hold 2026-13-01
+sqlite default uuid "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite default uuid "'2026年01月02日'": document: doc.v can't hold 2026年01月02日
+sqlite default uuid "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite default uuid "'24:00:00'": document: doc.v can't hold 24:00:00
+sqlite default uuid "'24:00:00'": read: v can't hold 24:00:00
+sqlite default uuid "'abc'": document: doc.v can't hold abc
+sqlite default uuid "'abc'": read: v can't hold abc
+sqlite default uuid "'true'": document: doc.v can't hold true
+sqlite default uuid "'true'": read: v can't hold true
+sqlite default uuid "'{\"a\": 1}'": document: doc.v can't hold {"a": 1}
+sqlite default uuid "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite default uuid "-9223372036854775808": document: doc.v can't hold -9223372036854775808
+sqlite default uuid "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite default uuid "0": document: doc.v can't hold 0
+sqlite default uuid "0": read: v can't hold 0
+sqlite default uuid "1": document: doc.v can't hold 1
+sqlite default uuid "1": read: v can't hold 1
+sqlite default uuid "1.5": document: doc.v can't hold 1.5
+sqlite default uuid "1.5": read: v can't hold 1.5
+sqlite default uuid "1767323045": document: doc.v can't hold 1767323045
+sqlite default uuid "1767323045": read: v can't hold 1767323045
+sqlite default uuid "1e400": document: doc.v can't hold inf
+sqlite default uuid "1e400": read: v can't hold inf
+sqlite default uuid "x''": document: Error.Syntax { at: 0 }
+sqlite default uuid "x''": read: v can't hold the 0 bytes it has
+sqlite default uuid "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite default uuid "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite default uuid "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite default varchar "x''": document: Error.Syntax { at: 0 }
+sqlite default varchar "x''": read: v can't hold the 0 bytes it has
+sqlite default varchar "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite default varchar "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite default varchar "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite default varchar "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite own bigint "''": document: doc.v can't hold 
+sqlite own bigint "''": read: v can't hold 
+sqlite own bigint "'1.50'": document: doc.v can't hold 1.5
+sqlite own bigint "'1.50'": read: v can't hold 1.5
+sqlite own bigint "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
+sqlite own bigint "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite own bigint "'12026-01-02'": document: doc.v can't hold 12026-01-02
+sqlite own bigint "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite own bigint "'2026-02-03 04:05:06'": document: doc.v can't hold 2026-02-03 04:05:06
+sqlite own bigint "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite own bigint "'2026-02-03 04:05:06+0530'": document: doc.v can't hold 2026-02-03 04:05:06+0530
+sqlite own bigint "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite own bigint "'2026-02-03 04:05:06+05:30'": document: doc.v can't hold 2026-02-03 04:05:06+05:30
+sqlite own bigint "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite own bigint "'2026-02-03 04:05:06.1234567891Z'": document: doc.v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite own bigint "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite own bigint "'2026-02-03'": document: doc.v can't hold 2026-02-03
+sqlite own bigint "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite own bigint "'2026-02-03T04:05:06.123456789Z'": document: doc.v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite own bigint "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite own bigint "'2026-13-01'": document: doc.v can't hold 2026-13-01
+sqlite own bigint "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite own bigint "'2026年01月02日'": document: doc.v can't hold 2026年01月02日
+sqlite own bigint "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite own bigint "'24:00:00'": document: doc.v can't hold 24:00:00
+sqlite own bigint "'24:00:00'": read: v can't hold 24:00:00
+sqlite own bigint "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": document: doc.v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite own bigint "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite own bigint "'abc'": document: doc.v can't hold abc
+sqlite own bigint "'abc'": read: v can't hold abc
+sqlite own bigint "'true'": document: doc.v can't hold true
+sqlite own bigint "'true'": read: v can't hold true
+sqlite own bigint "'{\"a\": 1}'": document: doc.v can't hold {"a": 1}
+sqlite own bigint "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite own bigint "1.5": document: doc.v can't hold 1.5
+sqlite own bigint "1.5": read: v can't hold 1.5
+sqlite own bigint "1e400": document: doc.v can't hold inf
+sqlite own bigint "1e400": read: v can't hold inf
+sqlite own bigint "x''": document: Error.Syntax { at: 0 }
+sqlite own bigint "x''": read: v can't hold the 0 bytes it has
+sqlite own bigint "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite own bigint "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite own bigint "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite own bigint "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite own blob "''": read: v can't hold 
+sqlite own blob "'1.50'": read: v can't hold 1.50
+sqlite own blob "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite own blob "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite own blob "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite own blob "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite own blob "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite own blob "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite own blob "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite own blob "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite own blob "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite own blob "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite own blob "'24:00:00'": read: v can't hold 24:00:00
+sqlite own blob "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite own blob "'abc'": read: v can't hold abc
+sqlite own blob "'true'": read: v can't hold true
+sqlite own blob "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite own blob "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite own blob "0": read: v can't hold 0
+sqlite own blob "1": read: v can't hold 1
+sqlite own blob "1.5": read: v can't hold 1.5
+sqlite own blob "1767323045": read: v can't hold 1767323045
+sqlite own blob "1e400": read: v can't hold inf
+sqlite own boolean "''": document: doc.v can't hold 
+sqlite own boolean "''": read: v can't hold 
+sqlite own boolean "'1.50'": document: doc.v can't hold 1.5
+sqlite own boolean "'1.50'": read: v can't hold 1.5
+sqlite own boolean "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
+sqlite own boolean "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite own boolean "'12026-01-02'": document: doc.v can't hold 12026-01-02
+sqlite own boolean "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite own boolean "'2026-02-03 04:05:06'": document: doc.v can't hold 2026-02-03 04:05:06
+sqlite own boolean "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite own boolean "'2026-02-03 04:05:06+0530'": document: doc.v can't hold 2026-02-03 04:05:06+0530
+sqlite own boolean "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite own boolean "'2026-02-03 04:05:06+05:30'": document: doc.v can't hold 2026-02-03 04:05:06+05:30
+sqlite own boolean "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite own boolean "'2026-02-03 04:05:06.1234567891Z'": document: doc.v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite own boolean "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite own boolean "'2026-02-03'": document: doc.v can't hold 2026-02-03
+sqlite own boolean "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite own boolean "'2026-02-03T04:05:06.123456789Z'": document: doc.v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite own boolean "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite own boolean "'2026-13-01'": document: doc.v can't hold 2026-13-01
+sqlite own boolean "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite own boolean "'2026年01月02日'": document: doc.v can't hold 2026年01月02日
+sqlite own boolean "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite own boolean "'24:00:00'": document: doc.v can't hold 24:00:00
+sqlite own boolean "'24:00:00'": read: v can't hold 24:00:00
+sqlite own boolean "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": document: doc.v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite own boolean "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite own boolean "'abc'": document: doc.v can't hold abc
+sqlite own boolean "'abc'": read: v can't hold abc
+sqlite own boolean "'true'": document: doc.v can't hold true
+sqlite own boolean "'true'": read: v can't hold true
+sqlite own boolean "'{\"a\": 1}'": document: doc.v can't hold {"a": 1}
+sqlite own boolean "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite own boolean "-9223372036854775808": document: doc.v can't hold -9223372036854775808
+sqlite own boolean "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite own boolean "1.5": document: doc.v can't hold 1.5
+sqlite own boolean "1.5": read: v can't hold 1.5
+sqlite own boolean "1767323045": document: doc.v can't hold 1767323045
+sqlite own boolean "1767323045": read: v can't hold 1767323045
+sqlite own boolean "1e400": document: doc.v can't hold inf
+sqlite own boolean "1e400": read: v can't hold inf
+sqlite own boolean "x''": document: Error.Syntax { at: 0 }
+sqlite own boolean "x''": read: v can't hold the 0 bytes it has
+sqlite own boolean "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite own boolean "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite own boolean "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite own boolean "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite own date "''": document: doc.v can't hold 
+sqlite own date "''": read: v can't hold 
+sqlite own date "'1.50'": document: doc.v can't hold 1.5
+sqlite own date "'1.50'": read: v can't hold 1.5
+sqlite own date "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
+sqlite own date "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite own date "'2026-02-03 04:05:06'": document: doc.v can't hold 2026-02-03 04:05:06
+sqlite own date "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite own date "'2026-02-03 04:05:06+0530'": document: doc.v can't hold 2026-02-03 04:05:06+0530
+sqlite own date "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite own date "'2026-02-03 04:05:06+05:30'": document: doc.v can't hold 2026-02-03 04:05:06+05:30
+sqlite own date "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite own date "'2026-02-03 04:05:06.1234567891Z'": document: doc.v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite own date "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite own date "'2026-02-03T04:05:06.123456789Z'": document: doc.v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite own date "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite own date "'2026-13-01'": document: doc.v can't hold 2026-13-01
+sqlite own date "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite own date "'2026年01月02日'": document: doc.v can't hold 2026年01月02日
+sqlite own date "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite own date "'24:00:00'": document: doc.v can't hold 24:00:00
+sqlite own date "'24:00:00'": read: v can't hold 24:00:00
+sqlite own date "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": document: doc.v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite own date "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite own date "'abc'": document: doc.v can't hold abc
+sqlite own date "'abc'": read: v can't hold abc
+sqlite own date "'true'": document: doc.v can't hold true
+sqlite own date "'true'": read: v can't hold true
+sqlite own date "'{\"a\": 1}'": document: doc.v can't hold {"a": 1}
+sqlite own date "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite own date "-9223372036854775808": document: doc.v can't hold -9223372036854775808
+sqlite own date "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite own date "0": document: doc.v can't hold 0
+sqlite own date "0": read: v can't hold 0
+sqlite own date "1": document: doc.v can't hold 1
+sqlite own date "1": read: v can't hold 1
+sqlite own date "1.5": document: doc.v can't hold 1.5
+sqlite own date "1.5": read: v can't hold 1.5
+sqlite own date "1767323045": document: doc.v can't hold 1767323045
+sqlite own date "1767323045": read: v can't hold 1767323045
+sqlite own date "1e400": document: doc.v can't hold inf
+sqlite own date "1e400": read: v can't hold inf
+sqlite own date "x''": document: Error.Syntax { at: 0 }
+sqlite own date "x''": read: v can't hold the 0 bytes it has
+sqlite own date "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite own date "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite own date "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite own date "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite own datetime "''": document: doc.v can't hold 
+sqlite own datetime "''": read: v can't hold 
+sqlite own datetime "'1.50'": document: doc.v can't hold 1.5
+sqlite own datetime "'1.50'": read: v can't hold 1.5
+sqlite own datetime "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
+sqlite own datetime "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite own datetime "'12026-01-02'": document: doc.v can't hold 12026-01-02
+sqlite own datetime "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite own datetime "'2026-02-03 04:05:06+0530'": document: doc.v can't hold 2026-02-03 04:05:06+0530
+sqlite own datetime "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite own datetime "'2026-02-03 04:05:06+05:30'": document: doc.v can't hold 2026-02-03 04:05:06+05:30
+sqlite own datetime "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite own datetime "'2026-02-03 04:05:06.1234567891Z'": document: doc.v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite own datetime "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite own datetime "'2026-02-03'": document: doc.v can't hold 2026-02-03
+sqlite own datetime "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite own datetime "'2026-02-03T04:05:06.123456789Z'": document: doc.v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite own datetime "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite own datetime "'2026-13-01'": document: doc.v can't hold 2026-13-01
+sqlite own datetime "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite own datetime "'2026年01月02日'": document: doc.v can't hold 2026年01月02日
+sqlite own datetime "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite own datetime "'24:00:00'": document: doc.v can't hold 24:00:00
+sqlite own datetime "'24:00:00'": read: v can't hold 24:00:00
+sqlite own datetime "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": document: doc.v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite own datetime "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite own datetime "'abc'": document: doc.v can't hold abc
+sqlite own datetime "'abc'": read: v can't hold abc
+sqlite own datetime "'true'": document: doc.v can't hold true
+sqlite own datetime "'true'": read: v can't hold true
+sqlite own datetime "'{\"a\": 1}'": document: doc.v can't hold {"a": 1}
+sqlite own datetime "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite own datetime "-9223372036854775808": document: doc.v can't hold -9223372036854775808
+sqlite own datetime "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite own datetime "0": document: doc.v can't hold 0
+sqlite own datetime "0": read: v can't hold 0
+sqlite own datetime "1": document: doc.v can't hold 1
+sqlite own datetime "1": read: v can't hold 1
+sqlite own datetime "1.5": document: doc.v can't hold 1.5
+sqlite own datetime "1.5": read: v can't hold 1.5
+sqlite own datetime "1767323045": document: doc.v can't hold 1767323045
+sqlite own datetime "1767323045": read: v can't hold 1767323045
+sqlite own datetime "1e400": document: doc.v can't hold inf
+sqlite own datetime "1e400": read: v can't hold inf
+sqlite own datetime "x''": document: Error.Syntax { at: 0 }
+sqlite own datetime "x''": read: v can't hold the 0 bytes it has
+sqlite own datetime "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite own datetime "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite own datetime "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite own datetime "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite own decimal "x''": document: Error.Syntax { at: 0 }
+sqlite own decimal "x''": null_row: v can't hold bytes, which a row has no form for
+sqlite own decimal "x''": rows: v can't hold bytes, which a row has no form for
+sqlite own decimal "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite own decimal "x'00ff10'": null_row: v can't hold bytes, which a row has no form for
+sqlite own decimal "x'00ff10'": rows: v can't hold bytes, which a row has no form for
+sqlite own decimal "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite own decimal "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": null_row: v can't hold bytes, which a row has no form for
+sqlite own decimal "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": rows: v can't hold bytes, which a row has no form for
+sqlite own integer "''": document: doc.v can't hold 
+sqlite own integer "''": read: v can't hold 
+sqlite own integer "'1.50'": document: doc.v can't hold 1.5
+sqlite own integer "'1.50'": read: v can't hold 1.5
+sqlite own integer "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
+sqlite own integer "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite own integer "'12026-01-02'": document: doc.v can't hold 12026-01-02
+sqlite own integer "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite own integer "'2026-02-03 04:05:06'": document: doc.v can't hold 2026-02-03 04:05:06
+sqlite own integer "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite own integer "'2026-02-03 04:05:06+0530'": document: doc.v can't hold 2026-02-03 04:05:06+0530
+sqlite own integer "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite own integer "'2026-02-03 04:05:06+05:30'": document: doc.v can't hold 2026-02-03 04:05:06+05:30
+sqlite own integer "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite own integer "'2026-02-03 04:05:06.1234567891Z'": document: doc.v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite own integer "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite own integer "'2026-02-03'": document: doc.v can't hold 2026-02-03
+sqlite own integer "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite own integer "'2026-02-03T04:05:06.123456789Z'": document: doc.v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite own integer "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite own integer "'2026-13-01'": document: doc.v can't hold 2026-13-01
+sqlite own integer "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite own integer "'2026年01月02日'": document: doc.v can't hold 2026年01月02日
+sqlite own integer "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite own integer "'24:00:00'": document: doc.v can't hold 24:00:00
+sqlite own integer "'24:00:00'": read: v can't hold 24:00:00
+sqlite own integer "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": document: doc.v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite own integer "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite own integer "'abc'": document: doc.v can't hold abc
+sqlite own integer "'abc'": read: v can't hold abc
+sqlite own integer "'true'": document: doc.v can't hold true
+sqlite own integer "'true'": read: v can't hold true
+sqlite own integer "'{\"a\": 1}'": document: doc.v can't hold {"a": 1}
+sqlite own integer "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite own integer "1.5": document: doc.v can't hold 1.5
+sqlite own integer "1.5": read: v can't hold 1.5
+sqlite own integer "1e400": document: doc.v can't hold inf
+sqlite own integer "1e400": read: v can't hold inf
+sqlite own integer "x''": document: Error.Syntax { at: 0 }
+sqlite own integer "x''": read: v can't hold the 0 bytes it has
+sqlite own integer "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite own integer "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite own integer "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite own integer "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite own json "x''": document: Error.Syntax { at: 0 }
+sqlite own json "x''": null_row: v can't hold bytes, which a row has no form for
+sqlite own json "x''": rows: v can't hold bytes, which a row has no form for
+sqlite own json "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite own json "x'00ff10'": null_row: v can't hold bytes, which a row has no form for
+sqlite own json "x'00ff10'": rows: v can't hold bytes, which a row has no form for
+sqlite own json "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite own json "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": null_row: v can't hold bytes, which a row has no form for
+sqlite own json "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": rows: v can't hold bytes, which a row has no form for
+sqlite own numeric "x''": document: Error.Syntax { at: 0 }
+sqlite own numeric "x''": null_row: v can't hold bytes, which a row has no form for
+sqlite own numeric "x''": rows: v can't hold bytes, which a row has no form for
+sqlite own numeric "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite own numeric "x'00ff10'": null_row: v can't hold bytes, which a row has no form for
+sqlite own numeric "x'00ff10'": rows: v can't hold bytes, which a row has no form for
+sqlite own numeric "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite own numeric "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": null_row: v can't hold bytes, which a row has no form for
+sqlite own numeric "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": rows: v can't hold bytes, which a row has no form for
+sqlite own real "''": document: doc.v can't hold 
+sqlite own real "''": read: v can't hold 
+sqlite own real "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
+sqlite own real "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite own real "'12026-01-02'": document: doc.v can't hold 12026-01-02
+sqlite own real "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite own real "'2026-02-03 04:05:06'": document: doc.v can't hold 2026-02-03 04:05:06
+sqlite own real "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite own real "'2026-02-03 04:05:06+0530'": document: doc.v can't hold 2026-02-03 04:05:06+0530
+sqlite own real "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite own real "'2026-02-03 04:05:06+05:30'": document: doc.v can't hold 2026-02-03 04:05:06+05:30
+sqlite own real "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite own real "'2026-02-03 04:05:06.1234567891Z'": document: doc.v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite own real "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite own real "'2026-02-03'": document: doc.v can't hold 2026-02-03
+sqlite own real "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite own real "'2026-02-03T04:05:06.123456789Z'": document: doc.v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite own real "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite own real "'2026-13-01'": document: doc.v can't hold 2026-13-01
+sqlite own real "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite own real "'2026年01月02日'": document: doc.v can't hold 2026年01月02日
+sqlite own real "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite own real "'24:00:00'": document: doc.v can't hold 24:00:00
+sqlite own real "'24:00:00'": read: v can't hold 24:00:00
+sqlite own real "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": document: doc.v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite own real "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite own real "'abc'": document: doc.v can't hold abc
+sqlite own real "'abc'": read: v can't hold abc
+sqlite own real "'true'": document: doc.v can't hold true
+sqlite own real "'true'": read: v can't hold true
+sqlite own real "'{\"a\": 1}'": document: doc.v can't hold {"a": 1}
+sqlite own real "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite own real "x''": document: Error.Syntax { at: 0 }
+sqlite own real "x''": read: v can't hold the 0 bytes it has
+sqlite own real "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite own real "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite own real "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite own real "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite own strict_any "x''": document: Error.Syntax { at: 0 }
+sqlite own strict_any "x''": null_row: v can't hold bytes, which a row has no form for
+sqlite own strict_any "x''": rows: v can't hold bytes, which a row has no form for
+sqlite own strict_any "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite own strict_any "x'00ff10'": null_row: v can't hold bytes, which a row has no form for
+sqlite own strict_any "x'00ff10'": rows: v can't hold bytes, which a row has no form for
+sqlite own strict_any "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite own strict_any "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": null_row: v can't hold bytes, which a row has no form for
+sqlite own strict_any "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": rows: v can't hold bytes, which a row has no form for
+sqlite own text "x''": document: Error.Syntax { at: 0 }
+sqlite own text "x''": read: v can't hold the 0 bytes it has
+sqlite own text "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite own text "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite own text "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite own text "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite own time "''": document: doc.v can't hold 
+sqlite own time "''": read: v can't hold 
+sqlite own time "'1.50'": document: doc.v can't hold 1.5
+sqlite own time "'1.50'": read: v can't hold 1.5
+sqlite own time "'12026-01-02'": document: doc.v can't hold 12026-01-02
+sqlite own time "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite own time "'2026-02-03 04:05:06'": document: doc.v can't hold 2026-02-03 04:05:06
+sqlite own time "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite own time "'2026-02-03 04:05:06+0530'": document: doc.v can't hold 2026-02-03 04:05:06+0530
+sqlite own time "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite own time "'2026-02-03 04:05:06+05:30'": document: doc.v can't hold 2026-02-03 04:05:06+05:30
+sqlite own time "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite own time "'2026-02-03 04:05:06.1234567891Z'": document: doc.v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite own time "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite own time "'2026-02-03'": document: doc.v can't hold 2026-02-03
+sqlite own time "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite own time "'2026-02-03T04:05:06.123456789Z'": document: doc.v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite own time "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite own time "'2026-13-01'": document: doc.v can't hold 2026-13-01
+sqlite own time "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite own time "'2026年01月02日'": document: doc.v can't hold 2026年01月02日
+sqlite own time "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite own time "'24:00:00'": document: doc.v can't hold 24:00:00
+sqlite own time "'24:00:00'": read: v can't hold 24:00:00
+sqlite own time "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": document: doc.v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite own time "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite own time "'abc'": document: doc.v can't hold abc
+sqlite own time "'abc'": read: v can't hold abc
+sqlite own time "'true'": document: doc.v can't hold true
+sqlite own time "'true'": read: v can't hold true
+sqlite own time "'{\"a\": 1}'": document: doc.v can't hold {"a": 1}
+sqlite own time "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite own time "-9223372036854775808": document: doc.v can't hold -9223372036854775808
+sqlite own time "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite own time "0": document: doc.v can't hold 0
+sqlite own time "0": read: v can't hold 0
+sqlite own time "1": document: doc.v can't hold 1
+sqlite own time "1": read: v can't hold 1
+sqlite own time "1.5": document: doc.v can't hold 1.5
+sqlite own time "1.5": read: v can't hold 1.5
+sqlite own time "1767323045": document: doc.v can't hold 1767323045
+sqlite own time "1767323045": read: v can't hold 1767323045
+sqlite own time "1e400": document: doc.v can't hold inf
+sqlite own time "1e400": read: v can't hold inf
+sqlite own time "x''": document: Error.Syntax { at: 0 }
+sqlite own time "x''": read: v can't hold the 0 bytes it has
+sqlite own time "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite own time "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite own time "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite own time "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite own timestamp "''": document: doc.v can't hold 
+sqlite own timestamp "''": read: v can't hold 
+sqlite own timestamp "'1.50'": document: doc.v can't hold 1.5
+sqlite own timestamp "'1.50'": read: v can't hold 1.5
+sqlite own timestamp "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
+sqlite own timestamp "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite own timestamp "'12026-01-02'": document: doc.v can't hold 12026-01-02
+sqlite own timestamp "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite own timestamp "'2026-02-03 04:05:06+0530'": document: doc.v can't hold 2026-02-03 04:05:06+0530
+sqlite own timestamp "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite own timestamp "'2026-02-03 04:05:06+05:30'": document: doc.v can't hold 2026-02-03 04:05:06+05:30
+sqlite own timestamp "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite own timestamp "'2026-02-03 04:05:06.1234567891Z'": document: doc.v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite own timestamp "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite own timestamp "'2026-02-03'": document: doc.v can't hold 2026-02-03
+sqlite own timestamp "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite own timestamp "'2026-02-03T04:05:06.123456789Z'": document: doc.v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite own timestamp "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite own timestamp "'2026-13-01'": document: doc.v can't hold 2026-13-01
+sqlite own timestamp "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite own timestamp "'2026年01月02日'": document: doc.v can't hold 2026年01月02日
+sqlite own timestamp "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite own timestamp "'24:00:00'": document: doc.v can't hold 24:00:00
+sqlite own timestamp "'24:00:00'": read: v can't hold 24:00:00
+sqlite own timestamp "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": document: doc.v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite own timestamp "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite own timestamp "'abc'": document: doc.v can't hold abc
+sqlite own timestamp "'abc'": read: v can't hold abc
+sqlite own timestamp "'true'": document: doc.v can't hold true
+sqlite own timestamp "'true'": read: v can't hold true
+sqlite own timestamp "'{\"a\": 1}'": document: doc.v can't hold {"a": 1}
+sqlite own timestamp "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite own timestamp "-9223372036854775808": document: doc.v can't hold -9223372036854775808
+sqlite own timestamp "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite own timestamp "0": document: doc.v can't hold 0
+sqlite own timestamp "0": read: v can't hold 0
+sqlite own timestamp "1": document: doc.v can't hold 1
+sqlite own timestamp "1": read: v can't hold 1
+sqlite own timestamp "1.5": document: doc.v can't hold 1.5
+sqlite own timestamp "1.5": read: v can't hold 1.5
+sqlite own timestamp "1767323045": document: doc.v can't hold 1767323045
+sqlite own timestamp "1767323045": read: v can't hold 1767323045
+sqlite own timestamp "1e400": document: doc.v can't hold inf
+sqlite own timestamp "1e400": read: v can't hold inf
+sqlite own timestamp "x''": document: Error.Syntax { at: 0 }
+sqlite own timestamp "x''": read: v can't hold the 0 bytes it has
+sqlite own timestamp "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite own timestamp "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite own timestamp "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite own timestamp "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite own timestamp_zoned "''": document: doc.v can't hold 
+sqlite own timestamp_zoned "''": read: v can't hold 
+sqlite own timestamp_zoned "'1.50'": document: doc.v can't hold 1.5
+sqlite own timestamp_zoned "'1.50'": read: v can't hold 1.5
+sqlite own timestamp_zoned "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
+sqlite own timestamp_zoned "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite own timestamp_zoned "'12026-01-02'": document: doc.v can't hold 12026-01-02
+sqlite own timestamp_zoned "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite own timestamp_zoned "'2026-02-03 04:05:06+0530'": document: doc.v can't hold 2026-02-03 04:05:06+0530
+sqlite own timestamp_zoned "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite own timestamp_zoned "'2026-02-03 04:05:06.1234567891Z'": document: doc.v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite own timestamp_zoned "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite own timestamp_zoned "'2026-02-03'": document: doc.v can't hold 2026-02-03
+sqlite own timestamp_zoned "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite own timestamp_zoned "'2026-13-01'": document: doc.v can't hold 2026-13-01
+sqlite own timestamp_zoned "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite own timestamp_zoned "'2026年01月02日'": document: doc.v can't hold 2026年01月02日
+sqlite own timestamp_zoned "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite own timestamp_zoned "'24:00:00'": document: doc.v can't hold 24:00:00
+sqlite own timestamp_zoned "'24:00:00'": read: v can't hold 24:00:00
+sqlite own timestamp_zoned "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": document: doc.v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite own timestamp_zoned "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite own timestamp_zoned "'abc'": document: doc.v can't hold abc
+sqlite own timestamp_zoned "'abc'": read: v can't hold abc
+sqlite own timestamp_zoned "'true'": document: doc.v can't hold true
+sqlite own timestamp_zoned "'true'": read: v can't hold true
+sqlite own timestamp_zoned "'{\"a\": 1}'": document: doc.v can't hold {"a": 1}
+sqlite own timestamp_zoned "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite own timestamp_zoned "-9223372036854775808": document: doc.v can't hold -9223372036854775808
+sqlite own timestamp_zoned "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite own timestamp_zoned "0": document: doc.v can't hold 0
+sqlite own timestamp_zoned "0": read: v can't hold 0
+sqlite own timestamp_zoned "1": document: doc.v can't hold 1
+sqlite own timestamp_zoned "1": read: v can't hold 1
+sqlite own timestamp_zoned "1.5": document: doc.v can't hold 1.5
+sqlite own timestamp_zoned "1.5": read: v can't hold 1.5
+sqlite own timestamp_zoned "1767323045": document: doc.v can't hold 1767323045
+sqlite own timestamp_zoned "1767323045": read: v can't hold 1767323045
+sqlite own timestamp_zoned "1e400": document: doc.v can't hold inf
+sqlite own timestamp_zoned "1e400": read: v can't hold inf
+sqlite own timestamp_zoned "x''": document: Error.Syntax { at: 0 }
+sqlite own timestamp_zoned "x''": read: v can't hold the 0 bytes it has
+sqlite own timestamp_zoned "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite own timestamp_zoned "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite own timestamp_zoned "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite own timestamp_zoned "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite own untyped "x''": document: Error.Syntax { at: 0 }
+sqlite own untyped "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite own untyped "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite own uuid "''": document: doc.v can't hold 
+sqlite own uuid "''": read: v can't hold 
+sqlite own uuid "'1.50'": document: doc.v can't hold 1.5
+sqlite own uuid "'1.50'": read: v can't hold 1.5
+sqlite own uuid "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
+sqlite own uuid "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite own uuid "'12026-01-02'": document: doc.v can't hold 12026-01-02
+sqlite own uuid "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite own uuid "'2026-02-03 04:05:06'": document: doc.v can't hold 2026-02-03 04:05:06
+sqlite own uuid "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite own uuid "'2026-02-03 04:05:06+0530'": document: doc.v can't hold 2026-02-03 04:05:06+0530
+sqlite own uuid "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite own uuid "'2026-02-03 04:05:06+05:30'": document: doc.v can't hold 2026-02-03 04:05:06+05:30
+sqlite own uuid "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite own uuid "'2026-02-03 04:05:06.1234567891Z'": document: doc.v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite own uuid "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite own uuid "'2026-02-03'": document: doc.v can't hold 2026-02-03
+sqlite own uuid "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite own uuid "'2026-02-03T04:05:06.123456789Z'": document: doc.v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite own uuid "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite own uuid "'2026-13-01'": document: doc.v can't hold 2026-13-01
+sqlite own uuid "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite own uuid "'2026年01月02日'": document: doc.v can't hold 2026年01月02日
+sqlite own uuid "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite own uuid "'24:00:00'": document: doc.v can't hold 24:00:00
+sqlite own uuid "'24:00:00'": read: v can't hold 24:00:00
+sqlite own uuid "'abc'": document: doc.v can't hold abc
+sqlite own uuid "'abc'": read: v can't hold abc
+sqlite own uuid "'true'": document: doc.v can't hold true
+sqlite own uuid "'true'": read: v can't hold true
+sqlite own uuid "'{\"a\": 1}'": document: doc.v can't hold {"a": 1}
+sqlite own uuid "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite own uuid "-9223372036854775808": document: doc.v can't hold -9223372036854775808
+sqlite own uuid "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite own uuid "0": document: doc.v can't hold 0
+sqlite own uuid "0": read: v can't hold 0
+sqlite own uuid "1": document: doc.v can't hold 1
+sqlite own uuid "1": read: v can't hold 1
+sqlite own uuid "1.5": document: doc.v can't hold 1.5
+sqlite own uuid "1.5": read: v can't hold 1.5
+sqlite own uuid "1767323045": document: doc.v can't hold 1767323045
+sqlite own uuid "1767323045": read: v can't hold 1767323045
+sqlite own uuid "1e400": document: doc.v can't hold inf
+sqlite own uuid "1e400": read: v can't hold inf
+sqlite own uuid "x''": document: Error.Syntax { at: 0 }
+sqlite own uuid "x''": read: v can't hold the 0 bytes it has
+sqlite own uuid "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite own uuid "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite own uuid "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite own varchar "x''": document: Error.Syntax { at: 0 }
+sqlite own varchar "x''": read: v can't hold the 0 bytes it has
+sqlite own varchar "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite own varchar "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite own varchar "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite own varchar "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite text bigint "''": document: doc.v can't hold 
+sqlite text bigint "''": read: v can't hold 
+sqlite text bigint "'1.50'": document: doc.v can't hold 1.5
+sqlite text bigint "'1.50'": read: v can't hold 1.5
+sqlite text bigint "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
+sqlite text bigint "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite text bigint "'12026-01-02'": document: doc.v can't hold 12026-01-02
+sqlite text bigint "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite text bigint "'2026-02-03 04:05:06'": document: doc.v can't hold 2026-02-03 04:05:06
+sqlite text bigint "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite text bigint "'2026-02-03 04:05:06+0530'": document: doc.v can't hold 2026-02-03 04:05:06+0530
+sqlite text bigint "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite text bigint "'2026-02-03 04:05:06+05:30'": document: doc.v can't hold 2026-02-03 04:05:06+05:30
+sqlite text bigint "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite text bigint "'2026-02-03 04:05:06.1234567891Z'": document: doc.v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite text bigint "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite text bigint "'2026-02-03'": document: doc.v can't hold 2026-02-03
+sqlite text bigint "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite text bigint "'2026-02-03T04:05:06.123456789Z'": document: doc.v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite text bigint "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite text bigint "'2026-13-01'": document: doc.v can't hold 2026-13-01
+sqlite text bigint "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite text bigint "'2026年01月02日'": document: doc.v can't hold 2026年01月02日
+sqlite text bigint "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite text bigint "'24:00:00'": document: doc.v can't hold 24:00:00
+sqlite text bigint "'24:00:00'": read: v can't hold 24:00:00
+sqlite text bigint "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": document: doc.v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite text bigint "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite text bigint "'abc'": document: doc.v can't hold abc
+sqlite text bigint "'abc'": read: v can't hold abc
+sqlite text bigint "'true'": document: doc.v can't hold true
+sqlite text bigint "'true'": read: v can't hold true
+sqlite text bigint "'{\"a\": 1}'": document: doc.v can't hold {"a": 1}
+sqlite text bigint "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite text bigint "1.5": document: doc.v can't hold 1.5
+sqlite text bigint "1.5": read: v can't hold 1.5
+sqlite text bigint "1e400": document: doc.v can't hold inf
+sqlite text bigint "1e400": read: v can't hold inf
+sqlite text bigint "x''": document: Error.Syntax { at: 0 }
+sqlite text bigint "x''": read: v can't hold the 0 bytes it has
+sqlite text bigint "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite text bigint "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite text bigint "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite text bigint "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite text blob "''": read: v can't hold 
+sqlite text blob "'1.50'": read: v can't hold 1.50
+sqlite text blob "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite text blob "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite text blob "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite text blob "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite text blob "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite text blob "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite text blob "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite text blob "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite text blob "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite text blob "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite text blob "'24:00:00'": read: v can't hold 24:00:00
+sqlite text blob "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite text blob "'abc'": read: v can't hold abc
+sqlite text blob "'true'": read: v can't hold true
+sqlite text blob "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite text blob "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite text blob "0": read: v can't hold 0
+sqlite text blob "1": read: v can't hold 1
+sqlite text blob "1.5": read: v can't hold 1.5
+sqlite text blob "1767323045": read: v can't hold 1767323045
+sqlite text blob "1e400": read: v can't hold inf
+sqlite text boolean "''": document: doc.v can't hold 
+sqlite text boolean "''": read: v can't hold 
+sqlite text boolean "'1.50'": document: doc.v can't hold 1.5
+sqlite text boolean "'1.50'": read: v can't hold 1.5
+sqlite text boolean "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
+sqlite text boolean "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite text boolean "'12026-01-02'": document: doc.v can't hold 12026-01-02
+sqlite text boolean "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite text boolean "'2026-02-03 04:05:06'": document: doc.v can't hold 2026-02-03 04:05:06
+sqlite text boolean "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite text boolean "'2026-02-03 04:05:06+0530'": document: doc.v can't hold 2026-02-03 04:05:06+0530
+sqlite text boolean "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite text boolean "'2026-02-03 04:05:06+05:30'": document: doc.v can't hold 2026-02-03 04:05:06+05:30
+sqlite text boolean "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite text boolean "'2026-02-03 04:05:06.1234567891Z'": document: doc.v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite text boolean "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite text boolean "'2026-02-03'": document: doc.v can't hold 2026-02-03
+sqlite text boolean "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite text boolean "'2026-02-03T04:05:06.123456789Z'": document: doc.v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite text boolean "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite text boolean "'2026-13-01'": document: doc.v can't hold 2026-13-01
+sqlite text boolean "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite text boolean "'2026年01月02日'": document: doc.v can't hold 2026年01月02日
+sqlite text boolean "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite text boolean "'24:00:00'": document: doc.v can't hold 24:00:00
+sqlite text boolean "'24:00:00'": read: v can't hold 24:00:00
+sqlite text boolean "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": document: doc.v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite text boolean "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite text boolean "'abc'": document: doc.v can't hold abc
+sqlite text boolean "'abc'": read: v can't hold abc
+sqlite text boolean "'true'": document: doc.v can't hold true
+sqlite text boolean "'true'": read: v can't hold true
+sqlite text boolean "'{\"a\": 1}'": document: doc.v can't hold {"a": 1}
+sqlite text boolean "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite text boolean "-9223372036854775808": document: doc.v can't hold -9223372036854775808
+sqlite text boolean "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite text boolean "1.5": document: doc.v can't hold 1.5
+sqlite text boolean "1.5": read: v can't hold 1.5
+sqlite text boolean "1767323045": document: doc.v can't hold 1767323045
+sqlite text boolean "1767323045": read: v can't hold 1767323045
+sqlite text boolean "1e400": document: doc.v can't hold inf
+sqlite text boolean "1e400": read: v can't hold inf
+sqlite text boolean "x''": document: Error.Syntax { at: 0 }
+sqlite text boolean "x''": read: v can't hold the 0 bytes it has
+sqlite text boolean "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite text boolean "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite text boolean "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite text boolean "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite text date "'1.50'": document: doc.v can't hold 1.5
+sqlite text date "'1.50'": read: v can't hold 1.5
+sqlite text date "-9223372036854775808": document: doc.v can't hold -9223372036854775808
+sqlite text date "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite text date "0": document: doc.v can't hold 0
+sqlite text date "0": read: v can't hold 0
+sqlite text date "1": document: doc.v can't hold 1
+sqlite text date "1": read: v can't hold 1
+sqlite text date "1.5": document: doc.v can't hold 1.5
+sqlite text date "1.5": read: v can't hold 1.5
+sqlite text date "1767323045": document: doc.v can't hold 1767323045
+sqlite text date "1767323045": read: v can't hold 1767323045
+sqlite text date "1e400": document: doc.v can't hold inf
+sqlite text date "1e400": read: v can't hold inf
+sqlite text date "x''": document: Error.Syntax { at: 0 }
+sqlite text date "x''": read: v can't hold the 0 bytes it has
+sqlite text date "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite text date "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite text date "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite text date "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite text datetime "'1.50'": document: doc.v can't hold 1.5
+sqlite text datetime "'1.50'": read: v can't hold 1.5
+sqlite text datetime "-9223372036854775808": document: doc.v can't hold -9223372036854775808
+sqlite text datetime "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite text datetime "0": document: doc.v can't hold 0
+sqlite text datetime "0": read: v can't hold 0
+sqlite text datetime "1": document: doc.v can't hold 1
+sqlite text datetime "1": read: v can't hold 1
+sqlite text datetime "1.5": document: doc.v can't hold 1.5
+sqlite text datetime "1.5": read: v can't hold 1.5
+sqlite text datetime "1767323045": document: doc.v can't hold 1767323045
+sqlite text datetime "1767323045": read: v can't hold 1767323045
+sqlite text datetime "1e400": document: doc.v can't hold inf
+sqlite text datetime "1e400": read: v can't hold inf
+sqlite text datetime "x''": document: Error.Syntax { at: 0 }
+sqlite text datetime "x''": read: v can't hold the 0 bytes it has
+sqlite text datetime "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite text datetime "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite text datetime "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite text datetime "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite text decimal "x''": document: Error.Syntax { at: 0 }
+sqlite text decimal "x''": null_row: v can't hold bytes, which a row has no form for
+sqlite text decimal "x''": rows: v can't hold bytes, which a row has no form for
+sqlite text decimal "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite text decimal "x'00ff10'": null_row: v can't hold bytes, which a row has no form for
+sqlite text decimal "x'00ff10'": rows: v can't hold bytes, which a row has no form for
+sqlite text decimal "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite text decimal "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": null_row: v can't hold bytes, which a row has no form for
+sqlite text decimal "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": rows: v can't hold bytes, which a row has no form for
+sqlite text integer "''": document: doc.v can't hold 
+sqlite text integer "''": read: v can't hold 
+sqlite text integer "'1.50'": document: doc.v can't hold 1.5
+sqlite text integer "'1.50'": read: v can't hold 1.5
+sqlite text integer "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
+sqlite text integer "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite text integer "'12026-01-02'": document: doc.v can't hold 12026-01-02
+sqlite text integer "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite text integer "'2026-02-03 04:05:06'": document: doc.v can't hold 2026-02-03 04:05:06
+sqlite text integer "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite text integer "'2026-02-03 04:05:06+0530'": document: doc.v can't hold 2026-02-03 04:05:06+0530
+sqlite text integer "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite text integer "'2026-02-03 04:05:06+05:30'": document: doc.v can't hold 2026-02-03 04:05:06+05:30
+sqlite text integer "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite text integer "'2026-02-03 04:05:06.1234567891Z'": document: doc.v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite text integer "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite text integer "'2026-02-03'": document: doc.v can't hold 2026-02-03
+sqlite text integer "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite text integer "'2026-02-03T04:05:06.123456789Z'": document: doc.v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite text integer "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite text integer "'2026-13-01'": document: doc.v can't hold 2026-13-01
+sqlite text integer "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite text integer "'2026年01月02日'": document: doc.v can't hold 2026年01月02日
+sqlite text integer "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite text integer "'24:00:00'": document: doc.v can't hold 24:00:00
+sqlite text integer "'24:00:00'": read: v can't hold 24:00:00
+sqlite text integer "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": document: doc.v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite text integer "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite text integer "'abc'": document: doc.v can't hold abc
+sqlite text integer "'abc'": read: v can't hold abc
+sqlite text integer "'true'": document: doc.v can't hold true
+sqlite text integer "'true'": read: v can't hold true
+sqlite text integer "'{\"a\": 1}'": document: doc.v can't hold {"a": 1}
+sqlite text integer "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite text integer "1.5": document: doc.v can't hold 1.5
+sqlite text integer "1.5": read: v can't hold 1.5
+sqlite text integer "1e400": document: doc.v can't hold inf
+sqlite text integer "1e400": read: v can't hold inf
+sqlite text integer "x''": document: Error.Syntax { at: 0 }
+sqlite text integer "x''": read: v can't hold the 0 bytes it has
+sqlite text integer "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite text integer "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite text integer "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite text integer "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite text json "x''": document: Error.Syntax { at: 0 }
+sqlite text json "x''": null_row: v can't hold bytes, which a row has no form for
+sqlite text json "x''": rows: v can't hold bytes, which a row has no form for
+sqlite text json "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite text json "x'00ff10'": null_row: v can't hold bytes, which a row has no form for
+sqlite text json "x'00ff10'": rows: v can't hold bytes, which a row has no form for
+sqlite text json "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite text json "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": null_row: v can't hold bytes, which a row has no form for
+sqlite text json "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": rows: v can't hold bytes, which a row has no form for
+sqlite text numeric "x''": document: Error.Syntax { at: 0 }
+sqlite text numeric "x''": null_row: v can't hold bytes, which a row has no form for
+sqlite text numeric "x''": rows: v can't hold bytes, which a row has no form for
+sqlite text numeric "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite text numeric "x'00ff10'": null_row: v can't hold bytes, which a row has no form for
+sqlite text numeric "x'00ff10'": rows: v can't hold bytes, which a row has no form for
+sqlite text numeric "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite text numeric "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": null_row: v can't hold bytes, which a row has no form for
+sqlite text numeric "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": rows: v can't hold bytes, which a row has no form for
+sqlite text real "''": document: doc.v can't hold 
+sqlite text real "''": read: v can't hold 
+sqlite text real "'10:00:00.5'": document: doc.v can't hold 10:00:00.5
+sqlite text real "'10:00:00.5'": read: v can't hold 10:00:00.5
+sqlite text real "'12026-01-02'": document: doc.v can't hold 12026-01-02
+sqlite text real "'12026-01-02'": read: v can't hold 12026-01-02
+sqlite text real "'2026-02-03 04:05:06'": document: doc.v can't hold 2026-02-03 04:05:06
+sqlite text real "'2026-02-03 04:05:06'": read: v can't hold 2026-02-03 04:05:06
+sqlite text real "'2026-02-03 04:05:06+0530'": document: doc.v can't hold 2026-02-03 04:05:06+0530
+sqlite text real "'2026-02-03 04:05:06+0530'": read: v can't hold 2026-02-03 04:05:06+0530
+sqlite text real "'2026-02-03 04:05:06+05:30'": document: doc.v can't hold 2026-02-03 04:05:06+05:30
+sqlite text real "'2026-02-03 04:05:06+05:30'": read: v can't hold 2026-02-03 04:05:06+05:30
+sqlite text real "'2026-02-03 04:05:06.1234567891Z'": document: doc.v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite text real "'2026-02-03 04:05:06.1234567891Z'": read: v can't hold 2026-02-03 04:05:06.1234567891Z
+sqlite text real "'2026-02-03'": document: doc.v can't hold 2026-02-03
+sqlite text real "'2026-02-03'": read: v can't hold 2026-02-03
+sqlite text real "'2026-02-03T04:05:06.123456789Z'": document: doc.v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite text real "'2026-02-03T04:05:06.123456789Z'": read: v can't hold 2026-02-03T04:05:06.123456789Z
+sqlite text real "'2026-13-01'": document: doc.v can't hold 2026-13-01
+sqlite text real "'2026-13-01'": read: v can't hold 2026-13-01
+sqlite text real "'2026年01月02日'": document: doc.v can't hold 2026年01月02日
+sqlite text real "'2026年01月02日'": read: v can't hold 2026年01月02日
+sqlite text real "'24:00:00'": document: doc.v can't hold 24:00:00
+sqlite text real "'24:00:00'": read: v can't hold 24:00:00
+sqlite text real "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": document: doc.v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite text real "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read: v can't hold A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11
+sqlite text real "'abc'": document: doc.v can't hold abc
+sqlite text real "'abc'": read: v can't hold abc
+sqlite text real "'true'": document: doc.v can't hold true
+sqlite text real "'true'": read: v can't hold true
+sqlite text real "'{\"a\": 1}'": document: doc.v can't hold {"a": 1}
+sqlite text real "'{\"a\": 1}'": read: v can't hold {"a": 1}
+sqlite text real "x''": document: Error.Syntax { at: 0 }
+sqlite text real "x''": read: v can't hold the 0 bytes it has
+sqlite text real "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite text real "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite text real "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite text real "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite text strict_any "x''": document: Error.Syntax { at: 0 }
+sqlite text strict_any "x''": null_row: v can't hold bytes, which a row has no form for
+sqlite text strict_any "x''": rows: v can't hold bytes, which a row has no form for
+sqlite text strict_any "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite text strict_any "x'00ff10'": null_row: v can't hold bytes, which a row has no form for
+sqlite text strict_any "x'00ff10'": rows: v can't hold bytes, which a row has no form for
+sqlite text strict_any "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite text strict_any "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": null_row: v can't hold bytes, which a row has no form for
+sqlite text strict_any "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": rows: v can't hold bytes, which a row has no form for
+sqlite text text "x''": document: Error.Syntax { at: 0 }
+sqlite text text "x''": read: v can't hold the 0 bytes it has
+sqlite text text "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite text text "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite text text "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite text text "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite text time "'1.50'": document: doc.v can't hold 1.5
+sqlite text time "'1.50'": read: v can't hold 1.5
+sqlite text time "-9223372036854775808": document: doc.v can't hold -9223372036854775808
+sqlite text time "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite text time "0": document: doc.v can't hold 0
+sqlite text time "0": read: v can't hold 0
+sqlite text time "1": document: doc.v can't hold 1
+sqlite text time "1": read: v can't hold 1
+sqlite text time "1.5": document: doc.v can't hold 1.5
+sqlite text time "1.5": read: v can't hold 1.5
+sqlite text time "1767323045": document: doc.v can't hold 1767323045
+sqlite text time "1767323045": read: v can't hold 1767323045
+sqlite text time "1e400": document: doc.v can't hold inf
+sqlite text time "1e400": read: v can't hold inf
+sqlite text time "x''": document: Error.Syntax { at: 0 }
+sqlite text time "x''": read: v can't hold the 0 bytes it has
+sqlite text time "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite text time "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite text time "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite text time "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite text timestamp "'1.50'": document: doc.v can't hold 1.5
+sqlite text timestamp "'1.50'": read: v can't hold 1.5
+sqlite text timestamp "-9223372036854775808": document: doc.v can't hold -9223372036854775808
+sqlite text timestamp "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite text timestamp "0": document: doc.v can't hold 0
+sqlite text timestamp "0": read: v can't hold 0
+sqlite text timestamp "1": document: doc.v can't hold 1
+sqlite text timestamp "1": read: v can't hold 1
+sqlite text timestamp "1.5": document: doc.v can't hold 1.5
+sqlite text timestamp "1.5": read: v can't hold 1.5
+sqlite text timestamp "1767323045": document: doc.v can't hold 1767323045
+sqlite text timestamp "1767323045": read: v can't hold 1767323045
+sqlite text timestamp "1e400": document: doc.v can't hold inf
+sqlite text timestamp "1e400": read: v can't hold inf
+sqlite text timestamp "x''": document: Error.Syntax { at: 0 }
+sqlite text timestamp "x''": read: v can't hold the 0 bytes it has
+sqlite text timestamp "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite text timestamp "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite text timestamp "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite text timestamp "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite text timestamp_zoned "'1.50'": document: doc.v can't hold 1.5
+sqlite text timestamp_zoned "'1.50'": read: v can't hold 1.5
+sqlite text timestamp_zoned "-9223372036854775808": document: doc.v can't hold -9223372036854775808
+sqlite text timestamp_zoned "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite text timestamp_zoned "0": document: doc.v can't hold 0
+sqlite text timestamp_zoned "0": read: v can't hold 0
+sqlite text timestamp_zoned "1": document: doc.v can't hold 1
+sqlite text timestamp_zoned "1": read: v can't hold 1
+sqlite text timestamp_zoned "1.5": document: doc.v can't hold 1.5
+sqlite text timestamp_zoned "1.5": read: v can't hold 1.5
+sqlite text timestamp_zoned "1767323045": document: doc.v can't hold 1767323045
+sqlite text timestamp_zoned "1767323045": read: v can't hold 1767323045
+sqlite text timestamp_zoned "1e400": document: doc.v can't hold inf
+sqlite text timestamp_zoned "1e400": read: v can't hold inf
+sqlite text timestamp_zoned "x''": document: Error.Syntax { at: 0 }
+sqlite text timestamp_zoned "x''": read: v can't hold the 0 bytes it has
+sqlite text timestamp_zoned "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite text timestamp_zoned "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite text timestamp_zoned "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite text timestamp_zoned "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite text untyped "x''": document: Error.Syntax { at: 0 }
+sqlite text untyped "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite text untyped "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite text uuid "'1.50'": document: doc.v can't hold 1.5
+sqlite text uuid "'1.50'": read: v can't hold 1.5
+sqlite text uuid "-9223372036854775808": document: doc.v can't hold -9223372036854775808
+sqlite text uuid "-9223372036854775808": read: v can't hold -9223372036854775808
+sqlite text uuid "0": document: doc.v can't hold 0
+sqlite text uuid "0": read: v can't hold 0
+sqlite text uuid "1": document: doc.v can't hold 1
+sqlite text uuid "1": read: v can't hold 1
+sqlite text uuid "1.5": document: doc.v can't hold 1.5
+sqlite text uuid "1.5": read: v can't hold 1.5
+sqlite text uuid "1767323045": document: doc.v can't hold 1767323045
+sqlite text uuid "1767323045": read: v can't hold 1767323045
+sqlite text uuid "1e400": document: doc.v can't hold inf
+sqlite text uuid "1e400": read: v can't hold inf
+sqlite text uuid "x''": document: Error.Syntax { at: 0 }
+sqlite text uuid "x''": read: v can't hold the 0 bytes it has
+sqlite text uuid "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite text uuid "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite text uuid "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite text uuid "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+sqlite text varchar "x''": document: Error.Syntax { at: 0 }
+sqlite text varchar "x''": read: v can't hold the 0 bytes it has
+sqlite text varchar "x'00ff10'": document: Error.Syntax { at: 0 }
+sqlite text varchar "x'00ff10'": read: v can't hold the 3 bytes it has
+sqlite text varchar "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": document: Error.Syntax { at: 0 }
+sqlite text varchar "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read: v can't hold the 16 bytes it has
+
+sqlite default date "'12026-01-02'": read as 12026-01-02
+sqlite default date "'2026-02-03'": read as 2026-02-03
+sqlite default datetime "'2026-02-03 04:05:06'": read as 2026-02-03T04:05:06
+sqlite default time "'10:00:00.5'": read as 10:00:00.5
+sqlite default timestamp "'2026-02-03 04:05:06'": read as 2026-02-03T04:05:06
+sqlite default timestamp_zoned "'2026-02-03 04:05:06'": read as Timestamp { ns: 1770091506000000000 }
+sqlite default timestamp_zoned "'2026-02-03 04:05:06+05:30'": read as Timestamp { ns: 1770071706000000000 }
+sqlite default timestamp_zoned "'2026-02-03T04:05:06.123456789Z'": read as Timestamp { ns: 1770091506123456789 }
+sqlite default uuid "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read as a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
+sqlite default uuid "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read as 0190d8c4-5b1c-7c3e-9b1a-1d2e3f405060
+sqlite own date "'12026-01-02'": read as 12026-01-02
+sqlite own date "'2026-02-03'": read as 2026-02-03
+sqlite own datetime "'2026-02-03 04:05:06'": read as 2026-02-03T04:05:06
+sqlite own time "'10:00:00.5'": read as 10:00:00.5
+sqlite own timestamp "'2026-02-03 04:05:06'": read as 2026-02-03T04:05:06
+sqlite own timestamp_zoned "'2026-02-03 04:05:06'": read as Timestamp { ns: 1770091506000000000 }
+sqlite own timestamp_zoned "'2026-02-03 04:05:06+05:30'": read as Timestamp { ns: 1770071706000000000 }
+sqlite own timestamp_zoned "'2026-02-03T04:05:06.123456789Z'": read as Timestamp { ns: 1770091506123456789 }
+sqlite own uuid "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'": read as a0eebc99-9c0b-4ef8-bb6d-6bb9bd380a11
+sqlite own uuid "x'0190d8c45b1c7c3e9b1a1d2e3f405060'": read as 0190d8c4-5b1c-7c3e-9b1a-1d2e3f405060

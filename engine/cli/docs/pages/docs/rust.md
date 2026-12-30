@@ -1,24 +1,13 @@
 # Usage with Rust
 
-> Typed SQL in Rust. Compile-time macros infer each query's types from your live database and run it on sqlx or tokio-postgres.
+> Typed SQL in Rust. Compile-time macros infer each query's types from your live database and run it on sqlx.
 
-Reylo types each SQL statement from your live database at compile time and runs it on sqlx or tokio-postgres.
-
-**sqlx**:
+Reylo types each SQL statement from your live database at compile time and runs it on sqlx.
 
 ```rust
 let id: i32 = 1;
 let user = reylo::sqlx::query!("select name from users where id = $1", id)
     .run(&pool)
-    .await?;
-```
-
-**tokio-postgres**:
-
-```rust
-let id: i32 = 1;
-let user = reylo::tokio_postgres::query!("select name from users where id = $1", id)
-    .run(&client)
     .await?;
 ```
 
@@ -32,7 +21,7 @@ pub mod get_user {}
 let user = get_user::Query { id: 1 }.run(&pool).await?;
 ```
 
-Both macros type a query the same way at compile time, and share one offline cache. Pass `.run()` your sqlx pool, connection, or transaction. You can also use their short names, `reylo::query!` and `#[reylo::sql]`. On tokio-postgres, pass a [client or transaction](https://reylo.dev/docs/rust#tokio-postgres).
+Both macros type a query the same way at compile time, share one offline cache, and run on sqlx. Pass `.run()` your sqlx pool, connection, or transaction. You can also use their short names, `reylo::query!` and `#[reylo::sql]`.
 
 If you already use sqlx's macros, [Reylo vs. sqlx](https://reylo.dev/docs/sqlx) compares the two and shows how to move.
 
@@ -40,40 +29,30 @@ If you already use sqlx's macros, [Reylo vs. sqlx](https://reylo.dev/docs/sqlx) 
 
 To use Reylo in Rust, you'll need:
 
-- **sqlx 0.9.1 or later**, with its Tokio runtime and your database's driver. Postgres and MySQL also work on sqlx 0.8. SQLite needs 0.9.1 or later. Or, on Postgres, **tokio-postgres 0.7.17 or later**.
+- **sqlx 0.9.1 or later**, with its Tokio runtime and your database's driver. Postgres and MySQL also work on sqlx 0.8. SQLite needs 0.9.1 or later.
 - **A running dev database.** Reylo reads your current schema from it each time the crate compiles:
   - **Postgres** 14 to 19
   - **MySQL** 8.0.38 or later
   - **SQLite**
 
-ClickHouse and SQL Server work from TypeScript only, since sqlx has no driver for either.
+SQL Server and ClickHouse aren't supported in Rust yet.
 
 ### Install
 
-Add Reylo and your driver to `Cargo.toml`:
-
-**sqlx**:
+Add Reylo and sqlx to `Cargo.toml`:
 
 ```sh
 cargo add reylo --features jiff,uuid
 cargo add sqlx@0.9 --features runtime-tokio,postgres
 ```
 
-**tokio-postgres**:
-
-```sh
-cargo add reylo --no-default-features --features tokio_postgres_0_7,postgres,macros,migrate,jiff,uuid
-cargo add tokio-postgres@0.7
-```
-
-Reylo's features choose the driver, the database, and the Rust types the macros write:
+Reylo's features choose the database and the Rust types the macros write:
 
 `Cargo.toml · dependencies.reylo`:
 
 ```toml
 features = [
   "sqlx_0_9",      # the default; or "sqlx_0_8"
-  "tokio_postgres_0_7",  # in place of sqlx, or beside it
   "postgres",      # the default; or "mysql" or "sqlite"
   "jiff",          # dates and times as jiff's types; or "chrono" or "time"
   "uuid",          # uuid as uuid::Uuid
@@ -88,7 +67,7 @@ features = [
 ]
 ```
 
-If a statement reads a type whose feature is off, it fails to compile, and the error says which feature to turn on. On sqlx, a Postgres multirange column or parameter fails to compile too. Cast it with `::text`, or read it as `array(select unnest(col))`. Reylo's crates need Rust 1.94 or later, the oldest sqlx 0.9 builds on.
+If a statement reads a type whose feature is off, it fails to compile, and the error says which feature to turn on. A Postgres multirange column or parameter fails to compile too. Cast it with `::text`, or read it as `array(select unnest(col))`. Reylo's crates need Rust 1.94 or later, the oldest sqlx 0.9 builds on.
 
 If your crate's `Cargo.toml` turns on several date features, macros and codegen pick `jiff` first, then `chrono`, then `time`. Other crates in the workspace don't change that, unless your crate has an optional feature that turns on another one. To pick one yourself, set [`rust.codecs`](https://reylo.dev/docs/configuration#rustcodecs) in `.reylo.yaml`:
 
@@ -248,7 +227,7 @@ pub mod get_user {
     pub struct Query { pub id: i32 }
     // one row of the result
     pub struct Row { pub id: i32, pub name: String, pub email: Option<String> }
-    // the statement as sqlx sends it, with the database's own placeholders
+    // the statement, with the database's own placeholders
     pub const SQL: &str = "…";
 
     // and an enum for each database enum it reads or binds,
@@ -314,6 +293,8 @@ A parameter can't be a Postgres row value, such as `:user::users`, since Postgre
 select input.owner from :input::row(owner users) as input
 ```
 
+A member holds only what its type does. A decimal finer than `numeric(12,2)` or a text longer than `varchar(40)` is an error, and a time finer than `timestamptz(3)` is cut.
+
 ### Results
 
 What `.run()` returns follows the statement's cardinality:
@@ -325,7 +306,7 @@ What `.run()` returns follows the statement's cardinality:
 | Any number | `Vec<Row>` |
 | None: a write with no `returning` | `u64`, the number of rows it changed |
 
-Each column of `Row` has its [Rust type](https://reylo.dev/docs/typescript/primitives), in an `Option` if it may be null. The struct derives `Debug` and `Clone`. It also derives `PartialEq` and serde's `Serialize` if every field's type has them. A second row where the cardinality allows one is an error, `reylo::UnexpectedRow`.
+Each column of `Row` has its [Rust type](https://reylo.dev/docs/typescript/primitives), in an `Option` if it may be null. A column's comment in the database becomes the field's doc comment. The struct derives `Debug` and `Clone`. It also derives `PartialEq` and serde's `Serialize` if every field's type has them. A second row where the cardinality allows one is an error, `reylo::UnexpectedRow`.
 
 To read rows into a struct of your own, name it `Row` in the module. Each field takes its column through `Into`. An enum field uses `.cast()`, so its enum needs `#[reylo::reflect]` ([Enums](https://reylo.dev/docs/rust#enums)):
 
@@ -465,35 +446,104 @@ If your enum lacks a variant, or has one the database doesn't, it fails to compi
 
 The `#[reylo::reflect]` attribute checks an enum's variants against the database's values, or fills in an empty enum. It takes a Postgres enum type, or a column whose `CHECK` or MySQL `ENUM` lists its values, such as `#[reylo::reflect("posts.status")]`.
 
+### Arrays
+
+A Postgres array is a `Vec`. Each element is an `Option` where the array may hold `NULL`.
+
+By default, reading an array of two or more dimensions fails. To read one, set [`allow_nested_arrays`](https://reylo.dev/docs/configuration#allow_nested_arrays) to `true`. Every array is then a `Vec` of `reylo::Nested`, which is a value or a list:
+
+```rust
+use reylo::Nested;
+
+#[reylo::sqlx::sql("select cells from grids where id = :id::int")]
+pub mod get_grid {}
+
+// cells: Vec<Nested<Option<i32>>>
+let grid = get_grid::Query { id: 1 }.run(&pool).await?.expect("a grid");
+for line in &grid.cells {
+    match line {
+        Nested::List(cells) => println!("{} cells", cells.len()),
+        Nested::Item(cell) => println!("{cell:?}"),
+    }
+}
+```
+
+To pass one, turn each inner `Vec` into a list with `.into()`:
+
+```rust
+#[reylo::sqlx::sql("insert into grids (cells) values (:cells::int[])")]
+pub mod add_grid {}
+
+let cells = vec![vec![1, 2].into(), vec![3, 4].into()];
+add_grid::Query { cells }.run(&pool).await?;
+```
+
+An array of `json` or `jsonb` keeps one dimension, since a JSON value can be an array itself.
+
 ### JSON
 
 A JSON object the statement builds is a struct of its fields, in sqlx's `Json`:
 
 ```rust
 #[reylo::sqlx::sql("
-    select json_build_object('id', u.id, 'name', u.name) as author
+    select json_build_object('id', u.id, 'name', u.name, 'since', u.created_at) as author
     from users u where u.id = :id::int
 ")]
 pub mod author_json {}
 
 let row = author_json::Query { id: 1 }.run(&pool).await?.expect("ada");
-// author: author_json::Author { id: i32, name: String }
+// author: author_json::Author { id: i32, name: String, since: Timestamp }
 let author = row.author.0;
 ```
 
+A value inside has the type its column has, and is read exactly: a `numeric` keeps every digit, a `bytea` is its bytes, and a table row is the struct its column would be. One its Rust type can't hold is an error that says where it is, such as `posts[3].published_at`.
+
 In a list, the struct for one element takes the singular name, so `posts` holds `Post` structs. If the query already has another `Post`, the element is named after the list instead, as `PostsItem`.
+
+A few values differ from a column's:
+
+| Inside JSON | Rust |
+| --- | --- |
+| A list built with `json_build_array` | a tuple, such as `(i32, String)`, or a `Vec` past 12 items |
+| An object with a key no Rust field can be named after, or with none | `serde_json::Value` |
+| A key several types may share, as in two branches of a `case` | the type that holds them all, else `serde_json::Value` |
+| A number that may be an integer or a float, such as SQLite's `sum()` | `serde_json::Number` |
+| A PostGIS or MySQL geometry | its GeoJSON, a `serde_json::Value` |
+| A Postgres `regclass` and the other `reg` types | the name, a `String` |
 
 A JSON column with a JSON Schema `CHECK` is typed by what the schema admits, in sqlx's `Json` too:
 
 - An object becomes a struct of its properties. Optional properties use `Option`, and unnamed keys collect into `additional_properties`.
 - An integer is an `i64`, or the width its `format` names (`int32` is an `i32`). Values it can't represent, such as `1.0` or out-of-range integers, fail `.run()`.
 - A `number` is an `f64`, so `9007199254740993` reads as the nearest `f64`, and `1e400` fails.
+- A `number` of the `format` `decimal` fails to compile, because no Rust float holds one exactly. Cast it to text inside the JSON.
 
-How other JSON reads:
+Any other JSON is a `serde_json::Value`, whose decimals `serde_json` rounds to an `f64`.
 
-- **Numbers that may be an integer or a float** become `serde_json::Number`, which keeps whichever was written. Examples are a SQLite `BIGINT` column (which may hold a `REAL`) and `sum()`.
-- **Any other JSON** becomes `serde_json::Value`, including unions like string-or-number.
-- **Decimals** fail to compile in JSON whose shape Reylo infers, because no Rust float holds one exactly. That's true even if you read the JSON as `serde_json::Value`, narrow the decimal to listed values, or have Postgres's `"NaN"` text beside it. JSON Reylo can't type does compile, and `serde_json` rounds its decimals to `f64`. In either case, cast decimals to text inside the JSON.
+### JSON parameters
+
+A JSON Schema in a parameter's cast types it. Before sending anything, `.run()` checks the value against it and fills in its defaults:
+
+```rust
+use sqlx::types::Json;
+
+#[reylo::sqlx::sql(r#"
+    insert into clicks (point) values (:point::jsonb('{
+      "type": "object",
+      "properties": {
+        "x": { "type": "integer", "minimum": 0 },
+        "y": { "type": "integer", "minimum": 0 }
+      },
+      "required": ["x", "y"],
+      "additionalProperties": false
+    }'))
+"#)]
+pub mod record_click {}
+
+let point = Json(record_click::Point { x: -1, y: 20 });
+record_click::Query { point }.run(&pool).await?;
+// error: the parameter point at /x must be at least 0
+```
 
 ### Errors
 
@@ -560,102 +610,15 @@ REYLO_REQUIRE_LIVE=1 cargo check
 
 Changing `REYLO_REQUIRE_LIVE` reruns Cargo macros and build scripts. Leaving it as it was doesn't make them analyze again. To check your migrations, compile fresh against a migrated database, or generate a committed `src/queries.rs` again. Compiling the committed file alone only checks that its `.sql` files haven't changed, with `include_str!`. It never checks the database.
 
-## tokio-postgres
-
-On tokio-postgres, use the same two macros from `reylo::tokio_postgres`:
-
-```rust
-use reylo::tokio_postgres::{query, sql};
-
-#[sql("select id, name, email from users where id = :id")]
-pub mod get_user {}
-
-let user = get_user::Query { id: 1 }.run(&client).await?;
-let posts = query!("select count(*) as n from posts").run(&client).await?.n;
-```
-
-Pass `.run()` a `Client` or a `Transaction`. Dereference a pool's client to get one:
-
-**deadpool-postgres**:
-
-```rust
-let client = pool.get().await?;
-let user = get_user::Query { id: 1 }.run(&**client).await?;
-```
-
-**bb8-postgres**:
-
-```rust
-let client = pool.get().await?;
-let user = get_user::Query { id: 1 }.run(&*client).await?;
-```
-
-It fails with a `reylo::tokio_postgres::Error`, whose `Postgres` variant holds the driver's own error. A crate can use both drivers, each through its own macros.
-
-### Data types
-
-Most types are the ones the macros write [for sqlx](https://reylo.dev/docs/postgres#types). These differ:
-
-| SQL type | On tokio-postgres |
-| --- | --- |
-| `json`, `jsonb` | the struct or `serde_json::Value` itself, not in a `Json` |
-| `oid`, `reg*` | `u32` |
-| `hstore` | `HashMap<String, Option<String>>` |
-| `ltree`, `lquery` | `String` |
-| A multirange | `Vec<PgRange<T>>` |
-
-The types sqlx has names for, such as `PgInterval` and `PgRange`, have the same names in `reylo::tokio_postgres::types`.
-
-### Pipelining
-
-A query sends its SQL and parameters in one message. Queries you join on one client share a round trip:
-
-```rust
-let (user, posts) = (get_user::Query { id: 1 }, posts_by_user::Query { user_id: 1 });
-let (user, posts) = tokio::join!(user.run(&client), posts.run(&client));
-```
-
-A query that reads an enum or a row value is prepared first, which takes another round trip. To skip it, prepare the statement once and keep it:
-
-```rust
-use reylo::tokio_postgres::Prepared;
-
-let statement = client.prepare(users_by_role::SQL).await?;
-let admins = users_by_role::Query { role: users_by_role::UserRole::Admin }
-    .run(&Prepared::new(&client, &statement))
-    .await?;
-```
-
-### Migrations
-
-To run your migrations as the app starts, turn on Reylo's `migrate` feature and pass a client:
-
-```rust
-let (mut client, connection) = tokio_postgres::connect(&url, NoTls).await?;
-tokio::spawn(connection);
-
-let ran = reylo::tokio_postgres::migrate!().run(&mut client).await?;
-```
-
-Connect directly, never through a transaction pooler ([Running migrations from code](https://reylo.dev/docs/migrate/usage#api)).
-
 ## Codegen
 
 To write every query's module to one file instead, run:
-
-**sqlx**:
 
 ```sh
 reylo generate:rust-sqlx --out src/queries.rs
 ```
 
-**tokio-postgres**:
-
-```sh
-reylo generate:rust-tokio-postgres --out src/queries.rs
-```
-
-For each `.sql` file of the crate, it writes what `#[reylo::sqlx::sql]` or `#[reylo::tokio_postgres::sql]` would: `Query`, `Row`, and `.run()`, in a module named after the file. It needs the [command line](https://reylo.dev/docs/rust#command-line) installed.
+For each `.sql` file of the crate, it writes what `#[reylo::sqlx::sql]` would: `Query`, `Row`, and `.run()`, in a module named after the file. It needs the [command line](https://reylo.dev/docs/rust#command-line) installed.
 
 ```text
 src/
@@ -733,22 +696,11 @@ reylo-build = "0.13"                                       # Postgres
 
 Then generate the queries in `build.rs`:
 
-**sqlx**, `build.rs`:
+`build.rs`:
 
 ```rust
 fn main() {
     reylo_build::rust_sqlx()
-        .input("src/queries")
-        .out("queries.rs")
-        .run();
-}
-```
-
-**tokio-postgres**, `build.rs`:
-
-```rust
-fn main() {
-    reylo_build::rust_tokio_postgres()
         .input("src/queries")
         .out("queries.rs")
         .run();
@@ -773,3 +725,25 @@ A statement the database refuses fails the build with Cargo's own error, at its 
 error: app@0.1.0: src/queries/get_user.sql:1:12: column "nme" does not exist (42703)
 error: build script logged errors
 ```
+
+## Limits
+
+What Reylo for Rust can't do yet, and what to do instead:
+
+| Limit | Instead |
+| --- | --- |
+| ClickHouse and SQL Server, and drivers other than sqlx | None |
+| A Postgres multirange column or parameter. sqlx can't prepare one | Cast it with `::text`, or read it as `array(select unnest(col))` |
+| A `NULL` inside an array parameter | Take the rows in a `::rows(…)` |
+| The `\|\|` operator on MySQL. It's `OR` to the server, and joins strings on sqlx's connections | Write `or` or `concat(a, b)` |
+| A JSON key that's missing and one that's `null` are both `None` | Read the column as text |
+| A decimal inside JSON that would be a `serde_json::Value`, as when it shares a key with a float or text | Cast it to text inside the JSON |
+
+Some values have no Rust equivalent. Reading one is an error that names the column, and a cast in the statement reads it:
+
+- **Dates and times.** `infinity`, `24:00:00`, and MySQL's `0000-00-00`. Years past 9999 too, except with `chrono`.
+- **Booleans.** Anything but 0 and 1 in a MySQL `TINYINT(1)` or a SQLite `BOOLEAN`.
+- **Decimals.** `NaN` and `Infinity`. With `rust_decimal`, anything past 28 digits too.
+- **Numbers inside JSON.** `NaN` and `Infinity`, where the key may hold an integer too.
+- **Intervals with `jiff`.** One whose parts differ in sign, such as `1 mon -1 day`.
+- **Ranges.** An empty range.

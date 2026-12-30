@@ -7,3 +7,6 @@ create table people (id bigint primary key, name text not null, tags text[] not 
 create table visits (id bigint primary key, person_id bigint not null references people (id), at timestamptz not null, note text);
 create function pair(p int, out a int, out b text) language sql as $$ select p, p::text $$;
 create function row_items(people) returns setof int language sql as $$ select generate_series(1, 2) $$;
+-- A generated row is refused by the CHECKs of `prefs` and `list`, so these are the people every statement reads.
+insert into people values (1, 'Ada', array['a', null], '{"theme": "dark"}', '[1, null]', 'a,b', 2), (2, 'Bo', '{}', '{}', '[]', '', 0);
+insert into visits values (1, 1, '2026-01-02 03:04:05+00', null), (2, 1, '2026-01-03 03:04:05+00', 'late');

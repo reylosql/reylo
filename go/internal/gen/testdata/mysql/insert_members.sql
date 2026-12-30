@@ -1,0 +1,1 @@
+insert into members :members::rows(email varchar(255) not null, perks? set('a', 'b', 'c') not null, code? varbinary(8) not null, scores? json('{"type": "array", "items": {"type": "integer"}}') not null, notes json('{"type": ["array", "null"], "items": {"type": "string"}}'), at? datetime not null)

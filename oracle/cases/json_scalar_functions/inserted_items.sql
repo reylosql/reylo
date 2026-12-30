@@ -1,0 +1,1 @@
+insert into things (id, big, tags, grid, title, mood, at, price, doc) values (9, 1, '{}', '{}', 't', 'low', now(), 1, '1') returning to_json(array[old.id]) as o, to_json(array[new.id]) as n, to_json(old.tags) as t

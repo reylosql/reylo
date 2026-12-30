@@ -19,7 +19,8 @@ use crate::lex::{self, Lexed, Target};
 use crate::sqlite_tree::{self as tree, From, Node, Sel, TableInfo, Tree};
 use crate::types::{Cardinality, Field, FloatType, Kind, StatementKind, StringType, TupleType, Type};
 use reylo_engine_core::implied::{self, excluded, held, implied, passing, Condition};
-use reylo_engine_core::literal::{any_of, narrow, narrow_inside, same_values, told, Held, Literal};
+use reylo_engine_core::literal::{any_of, narrow, narrow_inside, same_values, Held, Literal};
+use reylo_engine_core::schema::sqlite_int8_declared;
 
 /// What the analysis reasons in: a value's storage class by the affinity name SQLite gives it
 /// (`integer`, `real`, `text`, `blob`, `numeric`; `int8` for a value a column declared 64 bits wide
@@ -35,6 +36,9 @@ enum Ty {
     /// `holds` is the one storage class a CHECK keeps the column to ([`class_kept`]), which its
     /// values are then of.
     Declared { name: String, holds: Option<&'static str> },
+    /// A table's column read as it is inside a document: the type it has anywhere, under the type its
+    /// table declares, as a result column's is ([`descriptor`]). `exact` where it holds that alone.
+    Read { of: Box<Ty>, declared: String, exact: bool },
     Object { fields: Vec<TyField> },
     List { of: Box<Ty>, nullable_items: bool },
     /// A JSON array of exactly these values, in this order, each with whether it may be null.
@@ -390,6 +394,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
             domains: Default::default(),
             does: None,
             places: Default::default(),
+            update_reads: Vec::new(),
         };
         return SqliteAnalysis { analysis, declared: t.columns.iter().map(|c| c.declared.clone()).collect(), readonly: t.readonly, unique_keys: HashMap::new(), booleans: vec![false; t.columns.len()] };
     }
@@ -485,6 +490,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
         domains: Default::default(),
         does: None,
         places: Default::default(),
+        update_reads: Vec::new(),
     };
     crate::analysis::names(sql, Dialect::Sqlite, &mut analysis, result_targets(&t).as_deref(), &|_| None);
     drawn_names(sql, ddl, &mut analysis);
@@ -942,28 +948,28 @@ fn descriptor(ty: &Ty, declared: Option<&str>, computed: bool, exact: bool) -> T
             (None, "blob") => Type::bytes(),
             (None, "numeric") => stored("numeric").named("NUMERIC"),
             // A number SQLite computes from what may be either, named by no declared type.
-            (None, "number") => Type::union(vec![int64(), real()]),
+            (None, "number") => reylo_engine_core::structured::sqlite_number(),
             _ => Type::unknown(),
         },
         Ty::Object { .. } | Ty::List { .. } | Ty::Tuple { .. } | Ty::Record { .. } | Ty::Choice { .. } => Type::json_of(crate::types::Slot::non_null(content(ty))),
         Ty::Json { schema: Some(schema) } => Type::json_schema_of(schema.clone()),
         Ty::Json { schema: None } => Type::json(),
-        Ty::Constant { .. } => content(ty),
+        Ty::Constant { .. } | Ty::Read { .. } => content(ty),
         Ty::Unknown => Type::unknown(),
     }
 }
 
 /// A value inside a document SQLite built: an object's fields and an array's items, each the
-/// value SQLite wrote there, a [`LAX`] one an integer or a REAL's number. Of what a column that is
-/// not STRICT may keep, the blob is left out, as a value of another kind than its declared type's
-/// is inside a document; core's table of JSON writers writes the rest, and refuses a blob
-/// ([`reylo_engine_core::schema::refused`]).
+/// value SQLite wrote there, a [`LAX`] one and a 64-bit column's an integer or a REAL's number, the
+/// second under `BIGINT`, by which a client reads it as a 64-bit integer. A column read as it is has
+/// the type it has anywhere, less the blob a column that is not STRICT may keep: a value that is
+/// never anything else is refused ([`reylo_engine_core::schema::refused`]).
 fn content(ty: &Ty) -> Type {
     match ty {
         Ty::Object { fields } => Type::structure(fields.iter().map(|f| Field::new(f.name.clone(), content(&f.ty), f.nullable)).collect()),
         Ty::List { of, nullable_items } => Type::array(crate::types::Slot::new(content(of), *nullable_items)),
         Ty::Tuple { items } => Type::new(Kind::Tuple(TupleType { elements: items.iter().map(|(t, nullable)| crate::types::Slot::new(content(t), *nullable)).collect(), ..TupleType::default() })),
-        // An object of any keys: a struct of no fields beside them.
+        // An object of any keys: a map from them.
         Ty::Record { values } => {
             let ty = reylo_engine_core::shape::one_of(values.iter().map(|(t, _)| content(t)).collect());
             let rest = crate::types::Slot::new(ty, values.iter().any(|(_, nullable)| *nullable));
@@ -971,19 +977,29 @@ fn content(ty: &Ty) -> Type {
         }
         Ty::Choice { options } => reylo_engine_core::shape::one_of(options.iter().map(content).collect()),
         Ty::Constant { of, values } => {
-            let ty = content(of);
+            // A listed value is of its declared type in any table: a CHECK over text lets no blob by.
+            let ty = match of.as_ref() {
+                Ty::Read { of, declared, .. } => content(&Ty::Read { of: of.clone(), declared: declared.clone(), exact: true }),
+                of => content(of),
+            };
             narrow_inside(&ty, values).unwrap_or(ty)
         }
+        Ty::Scalar { name } if name == TRUTH => Type::boolean(),
         Ty::Scalar { name } if name == LAX => Type::union(vec![int64(), real()]).named("INTEGER"),
-        other => {
-            let ty = descriptor(other, None, false, false);
-            match ty.kind {
-                Kind::Union(u) if u.members.iter().any(|m| matches!(m.kind, Kind::Bytes(_))) => {
-                    Type { kind: Type::union(u.members.into_iter().filter(|m| !matches!(m.kind, Kind::Bytes(_))).collect()).kind, ..ty }
-                }
-                kind => Type { kind, ..ty },
-            }
+        Ty::Scalar { name } if name == "int8" => Type::union(vec![int64(), real()]).named("BIGINT"),
+        Ty::Read { of, declared, exact } if scalar_name(of) != Some("blob") => without_bytes(descriptor(of, Some(declared), false, *exact)),
+        Ty::Read { of, .. } => content(of),
+        other => without_bytes(descriptor(other, None, false, false)),
+    }
+}
+
+/// A type without the blob a column that is not STRICT may keep beside its own type's values.
+fn without_bytes(ty: Type) -> Type {
+    match ty.kind {
+        Kind::Union(u) if u.members.iter().any(|m| matches!(m.kind, Kind::Bytes(_))) => {
+            Type { kind: Type::union(u.members.into_iter().filter(|m| !matches!(m.kind, Kind::Bytes(_))).collect()).kind, ..ty }
         }
+        kind => Type { kind, ..ty },
     }
 }
 
@@ -1016,14 +1032,14 @@ fn quote_name(name: &str) -> String {
 
 /// The type of a table column's values: its affinity, except that a column declared with no type,
 /// or `ANY` in a STRICT table, holds a value of any storage class, and that a column declared with
-/// a 64-bit integer's name ([`is_int8_declared`]) is `int8`, the type Postgres's `int8` and MySQL's
+/// a 64-bit integer's name ([`sqlite_int8_declared`]) is `int8`, the type Postgres's `int8` and MySQL's
 /// `BIGINT` are: the declared width decides, on every database (wiki/driver-decoding.md). (`ANY` in
 /// a table that is not STRICT is a declared type like any other, with NUMERIC affinity.)
 fn column_type(declared: &str, aff: &str, strict: bool) -> Ty {
     let declared = declared.trim();
     if declared.is_empty() || (strict && declared.eq_ignore_ascii_case("any")) {
         Ty::Unknown
-    } else if aff == "integer" && is_int8_declared(declared) {
+    } else if aff == "integer" && sqlite_int8_declared(declared) {
         Ty::Scalar { name: "int8".into() }
     } else if aff == "numeric" {
         Ty::Declared { name: declared.to_string(), holds: None }
@@ -1126,16 +1142,6 @@ fn first_of(mut facts: impl Iterator<Item = Fact>) -> Option<Fact> {
     Some(Fact { ty: one_type(&types).unwrap_or_else(|| undeclared(&unchecked(&first.ty))), ..first })
 }
 
-/// Whether a declared type names a 64-bit integer: `BIGINT`, `INT8` or `UNSIGNED BIG INT`, the
-/// names SQLite's own documentation lists for one, in any case, with any spacing between words and
-/// a size after it ignored (`bigint(20)`, as a MySQL dump writes it). `INTEGER`, `INT` and the
-/// other integer names are SQLite's INTEGER, a `number`; so is the rowid, whatever its alias is
-/// declared, since only `INTEGER PRIMARY KEY` is one.
-fn is_int8_declared(declared: &str) -> bool {
-    let base = declared.split('(').next().unwrap_or("").split_whitespace().map(str::to_ascii_lowercase).collect::<Vec<_>>().join(" ");
-    matches!(base.as_str(), "bigint" | "int8" | "unsigned big int")
-}
-
 /// An affinity name as the type model; `none` is unknown.
 fn affinity_type(aff: &str) -> Ty {
     match aff {
@@ -1148,6 +1154,7 @@ fn scalar_name(t: &Ty) -> Option<&str> {
     match t {
         Ty::Scalar { name } => Some(name.as_str()),
         Ty::Declared { holds, .. } => Some(held_name(*holds)),
+        Ty::Read { of, .. } => scalar_name(of),
         _ => None,
     }
 }
@@ -1183,6 +1190,10 @@ const LAX: &str = "lax_integer";
 /// ([`wide`]): exactly that INTEGER, under `BIGINT`, which the run time reads as a BigInt. Unlike a
 /// 64-bit column's `int8`, it never holds a REAL, and a parameter beside one is an INTEGER's.
 const WIDE: &str = "wide_integer";
+
+/// A truth value SQLite computes, inside a document ([`Analyzer::truth`]): it writes one there as 1 or 0. One
+/// a column declared BOOLEAN holds is a `bool`, as a result column that reads it is.
+const TRUTH: &str = "truth";
 
 /// A value of an INTEGER column outside a STRICT table, or of one of its subqueries' or views', as
 /// [`LAX`]; any other type as it is.
@@ -1269,15 +1280,8 @@ fn shared_as_read(facts: &[&Fact]) -> Ty {
     if known.iter().all(|t| *t == first) {
         return first.clone();
     }
-    // A [`LAX`] beside an INTEGER may still be a REAL; beside a 64-bit column's it is a BigInt,
-    // which the run time refuses a REAL as.
-    // INTEGERs one of which the statement writes past 2^53 are read as BigInts, which hold them all.
-    if known.iter().all(|t| matches!(scalar_name(t), Some("integer" | WIDE))) {
-        return Ty::Scalar { name: WIDE.into() };
-    }
-    if known.iter().all(|t| is_integral(t) || scalar_name(t) == Some(LAX)) {
-        let wide = known.iter().any(|t| scalar_name(t) == Some("int8"));
-        return Ty::Scalar { name: if wide { "int8" } else { LAX }.into() };
+    if let Some(ty) = one_integer(&known) {
+        return ty;
     }
     if known.iter().all(|t| is_numeric(t)) {
         // A NUMERIC value is a number or the text it could not convert (a DATE's '2024-01-01'),
@@ -1387,9 +1391,22 @@ fn textual(t: &Ty) -> Ty {
     if is_built(t) { Ty::Scalar { name: "text".into() } } else { t.clone() }
 }
 
+/// The one type of several integers, which are not all alike; none where one is no integer. A [`LAX`]
+/// beside an INTEGER may still be a REAL; beside a 64-bit column's it is a BigInt, which the run time
+/// refuses a REAL as. INTEGERs one of which the statement writes past 2^53 are read as BigInts, which
+/// hold them all.
+fn one_integer(types: &[&Ty]) -> Option<Ty> {
+    let of = |name: &str| Some(Ty::Scalar { name: name.into() });
+    let any = |name: &str| types.iter().any(|t| scalar_name(t) == Some(name));
+    if !types.iter().all(|t| is_integral(t) || matches!(scalar_name(t), Some(LAX | TRUTH))) {
+        return None;
+    }
+    if any("int8") { of("int8") } else if any(LAX) { of(LAX) } else { of(if any(WIDE) { WIDE } else { "integer" }) }
+}
+
 /// The one type several are where they differ only in their constants, in that one holds an INTEGER
-/// where another holds a [`LAX`], or a value that may be null where another's may not, at any depth
-/// of a document: each one's constants, and the [`LAX`], which may be null.
+/// where another holds one of another width or a [`LAX`], or a value that may be null where another's may not, at any depth
+/// of a document: each one's constants, and the integer that holds both ([`one_integer`]), which may be null.
 fn widened(types: &[&Ty]) -> Option<Ty> {
     let (first, rest) = types.split_first()?;
     rest.iter().try_fold((*first).clone(), |acc, t| widen(&acc, t, true))
@@ -1403,14 +1420,19 @@ fn widen(a: &Ty, b: &Ty, loosely: bool) -> Option<Ty> {
         let one = |((a, n), (b, m)): (&(Ty, bool), &(Ty, bool))| Some((widen(a, b, loosely)?, nullable(*n, *m)?));
         (x.len() == y.len()).then(|| x.iter().zip(y).map(one).collect::<Option<Vec<_>>>()).flatten()
     };
+    // A column read as it is beside another value is what its declared type's values are.
+    let read = |t: &Ty| if let Ty::Read { of, .. } = t { of.as_ref().clone() } else { t.clone() };
     match (a, b) {
         _ if a == b => Some(a.clone()),
+        (Ty::Read { .. }, _) | (_, Ty::Read { .. }) if !matches!(a, Ty::Constant { .. }) && !matches!(b, Ty::Constant { .. }) => widen(&read(a), &read(b), loosely),
         (Ty::Constant { of: x, values: v }, Ty::Constant { of: y, values: w }) if x == y => {
             let more = w.iter().filter(|l| !v.contains(l));
             Some(Ty::Constant { of: x.clone(), values: v.iter().chain(more).cloned().collect() })
         }
         (Ty::Constant { of, .. }, other) | (other, Ty::Constant { of, .. }) => widen(of, other, loosely),
-        (Ty::Scalar { name: x }, Ty::Scalar { name: y }) if loosely && matches!((x.as_str(), y.as_str()), ("integer", LAX) | (LAX, "integer")) => Some(Ty::Scalar { name: LAX.into() }),
+        (Ty::Scalar { .. }, Ty::Scalar { .. }) if loosely => one_integer(&[a, b]),
+        // Two of different names, or one of them of none, hold what their storage classes do.
+        (Ty::Declared { .. }, Ty::Declared { .. } | Ty::Scalar { .. }) | (Ty::Scalar { .. }, Ty::Declared { .. }) if loosely => widen(&undeclared(a), &undeclared(b), loosely),
         (Ty::Object { fields: f }, Ty::Object { fields: g }) if f.len() == g.len() => {
             // A key that holds one constant in the one and another in the other tells them apart, so a field
             // that may be null in the one alone keeps them so.
@@ -1503,23 +1525,8 @@ const PLAIN: &[&str] = &[
 /// refuses: SQLite reads it as JSONB. A value of no known storage class may be any JSON.
 fn in_json(t: &Ty) -> Ty {
     match scalar_name(t) {
-        // Nothing refuses a 64-bit column's REAL inside a document.
-        Some("int8") => Ty::Scalar { name: LAX.into() },
-        Some(WIDE) => Ty::Scalar { name: "integer".into() },
-        Some("integer" | "real" | "text" | "numeric" | "blob" | LAX | "number") => undeclared(t),
+        Some("integer" | "int8" | WIDE | "real" | "text" | "numeric" | "blob" | LAX | "number") => t.clone(),
         _ => Ty::Unknown,
-    }
-}
-
-/// Whether a value may be JSON's null inside the JSON a function builds: one that may be NULL,
-/// which SQLite writes there as null, and any value of plain JSON, which may be the document `null`
-/// itself however NOT NULL it is (`json(doc)` where `doc` holds `'null'`), as on Postgres and
-/// MySQL. A value of no known type is left as it is: `unknown` already admits null.
-fn nullable_in_json(f: &JsonFact) -> bool {
-    match f.ty {
-        Ty::Unknown => false,
-        Ty::Json { schema: None } => true,
-        _ => !f.non_null,
     }
 }
 
@@ -2024,6 +2031,16 @@ fn strict_positions(name: &str, count: usize, second: Option<&str>) -> Vec<usize
 fn strict_all<'n>(n: &'n Node, extras: &Extras) -> Vec<&'n Node> {
     let nulls = |x: &'n Node| answering(x, extras);
     match n.op.as_str() {
+        // A searched CASE whose only non-NULL result is 1 can pass only under
+        // that WHEN. The odd last entry, if any, is its ELSE.
+        "case" if n.left.is_none() && (n.list.len() % 2 == 0 || n.list.last().is_some_and(|x| x.op == "null")) => {
+            let mut arms = n.list.chunks_exact(2).filter(|pair| pair[1].op != "null");
+            let mut found = nulls(n);
+            if let Some(pair) = arms.next().filter(|pair| integer(&pair[1]) == Some(1) && arms.next().is_none()) {
+                found.extend(strict_all(&pair[0], extras));
+            }
+            found
+        }
         "and" => n.left.iter().chain(n.right.iter()).flat_map(|x| strict_all(x, extras)).collect(),
         "or" => {
             let (Some(l), Some(r)) = (n.left.as_deref(), n.right.as_deref()) else { return Vec::new() };
@@ -2457,6 +2474,23 @@ impl Analyzer<'_> {
             s = arm.prior.as_deref();
         }
         true
+    }
+
+    /// The type a table declares for the column an expression reads as it is, through subqueries and
+    /// views, a compound's by its first arm, as SQLite gives a result column's.
+    fn declares(&self, n: &Node, scope: &ScopeStack) -> Option<String> {
+        if n.op != "column" {
+            return None;
+        }
+        let from = scope.iter().rev().find_map(|froms| froms.iter().find(|f| f.cursor == n.cursor));
+        let Some(sub) = from.and_then(|f| f.subquery.as_deref()) else { return n.declared.clone().filter(|_| n.table.is_some()) };
+        let mut first = sub;
+        while let Some(prior) = first.prior.as_deref() {
+            first = prior;
+        }
+        let mut inner = scope.clone();
+        inner.push(&first.from);
+        self.declares(&first.columns.get(n.index.max(0) as usize)?.expr, &inner)
     }
 
     fn exact(&self, n: &Node, scope: &ScopeStack) -> bool {
@@ -2904,8 +2938,13 @@ impl Analyzer<'_> {
             }
             "=" | "!=" | "<" | "<=" | ">" | ">=" | "and" | "or" | "in" | "between" | "&" | "|" | "<<" | ">>" => {
                 let (l, r) = (arg(&n.left), arg(&n.right));
-                let list_non_null = n.list.iter().all(|x| self.type_of(x, scope).non_null);
-                let right_non_null = if n.right.is_some() { r.non_null } else { list_non_null && n.select.is_none() };
+                // `x IN (SELECT …)` is NULL only for a NULL `x` or beside a NULL the subquery returns, and
+                // false over no rows. A subquery of several columns compares row values, whose every column counts.
+                let right_non_null = match n.select.as_deref() {
+                    Some(sub) => sub.columns.len() == 1 && self.select_column(sub, 0, scope).non_null,
+                    None if n.right.is_some() => r.non_null,
+                    None => n.list.iter().all(|x| self.type_of(x, scope).non_null),
+                };
                 Fact::new("integer", l.non_null && right_non_null)
             }
             "is" | "is not" | "isnull" | "notnull" | "exists" => Fact::new("integer", true),
@@ -2925,17 +2964,22 @@ impl Analyzer<'_> {
             "pos" => arg(&n.left),
             "cast" => {
                 let l = arg(&n.left);
-                Fact::new(n.affinity.as_deref().unwrap_or("none"), l.non_null)
+                // One to NUMERIC, a DATE's or a BOOLEAN's too, reads text and bytes as the number they
+                // begin with, where a column of that affinity keeps what it can't convert.
+                let to = n.affinity.as_deref().map_or("none", |to| if to == "numeric" { "number" } else { to });
+                Fact::new(to, l.non_null)
             }
             "collate" => arg(&n.left),
             "case" => self.taken(n, scope),
             "select" => {
                 // A scalar subquery: its first column, NULL when it finds no row, unless it always
                 // finds exactly one (an ungrouped aggregate: `(SELECT count(*) FROM t)`). Its
-                // column is then its own answer, so `(SELECT max(x) FROM t)` stays nullable.
+                // column is then its own answer, so `(SELECT max(x) FROM t)` stays nullable. One of
+                // several columns is a row value, which only a comparison reads, and a NULL in any of
+                // them may make it NULL.
                 let Some(sub) = n.select.as_deref() else { return Fact::unknown() };
                 let inner = self.select_column(sub, 0, scope);
-                Fact { ty: inner.ty, non_null: inner.non_null && self.exactly_one(sub).is_ok() }
+                Fact { ty: inner.ty, non_null: inner.non_null && sub.columns.len() == 1 && self.exactly_one(sub).is_ok() }
             }
             _ => Fact::unknown(),
         }
@@ -3283,15 +3327,13 @@ impl Analyzer<'_> {
         // What a JSON function reads an argument as, and whether it may be a null there.
         let value = |x: &Node| {
             let f = self.json_fact(x, scope);
-            let nullable = nullable_in_json(&f);
-            let taken = !self.level.borrow().taken.tests.is_empty();
-            let left = taken.then(|| {
-                let around = self.tested.replace(true);
-                let left = self.values(x, scope);
-                self.tested.set(around);
-                left
-            });
-            match told(self.values(x, scope), left.flatten()) {
+            // Or JSON's null, which two objects the statement builds are compared by ([`widen`]).
+            let nullable = !f.non_null || (matches!(f.ty, Ty::Json { .. } | Ty::Unknown) && reylo_engine_core::shape::may_be_json_null(&content(&f.ty)));
+            // A result column's values, which the WHERE of the select it stands in leaves out some of.
+            let around = self.tested.replace(true);
+            let values = self.values(x, scope);
+            self.tested.set(around);
+            match values {
                 Some(values) => {
                     let nullable = nullable || values.is_empty();
                     (Ty::Constant { of: Box::new(f.ty), values }, nullable)
@@ -3357,7 +3399,13 @@ impl Analyzer<'_> {
     fn json_fact_here(&self, n: &Node, scope: &ScopeStack) -> JsonFact {
         let plain = || {
             let f = self.type_of(n, scope);
-            JsonFact { ty: in_json(&f.ty), non_null: f.non_null, carry: Carry::No }
+            let named = |name: &str| Ty::Scalar { name: name.into() };
+            let ty = if self.truth(n, scope, false) { named(TRUTH) } else if self.truth(n, scope, true) { named("bool") } else { in_json(&f.ty) };
+            let ty = match self.declares(n, scope) {
+                Some(declared) if !matches!(ty, Ty::Unknown) => Ty::Read { of: Box::new(ty), declared, exact: self.exact(n, scope) },
+                _ => ty,
+            };
+            JsonFact { ty, non_null: f.non_null, carry: Carry::No }
         };
         let any = JsonFact { ty: Ty::Unknown, non_null: false, carry: Carry::Maybe };
         // A writer inside a value of any JSON is still refused for the blob it writes: typing the
@@ -5749,10 +5797,14 @@ fn i_of(slot: Position) -> usize {
 
 /// The type SQLite's analysis gives a column declared as a structured parameter's member is
 /// written, where its describe of the expansion says less: a BOOLEAN, which the expansion's cast
-/// gives NUMERIC affinity, named by its declaration as a column declared so is. None for every
-/// other type.
-pub(crate) fn member_type(written: &str) -> Option<Type> {
-    is_boolean_declared(written).then(|| stored("numeric").named(written.trim()))
+/// gives NUMERIC affinity, named by its declaration as a column declared so is, and one of NUMERIC
+/// affinity an insert writes straight to its column (`inserted`), which nothing casts: it is what the
+/// column stores. None for every other type.
+pub(crate) fn member_type(written: &str, inserted: bool) -> Option<Type> {
+    if is_boolean_declared(written) {
+        return Some(stored("numeric").named(written.trim()));
+    }
+    (inserted && affinity(written) == "numeric").then(|| stored("numeric").named("NUMERIC"))
 }
 
 /// Whether a column's declared type is `BOOLEAN` or `BOOL`, in any case.
@@ -7853,10 +7905,14 @@ mod tests {
 
     #[test]
     fn a_parameter_coalesce_reaches_is_of_the_type_every_other_argument_gives_it() {
-        // `:p` is bound as the NUMERIC `cast(:q as numeric)` gives it, though no NULL lets
-        // coalesce reach that far: the value it hands back may be an INTEGER.
-        let a = analyzed("select coalesce(1.5 + null, :p, cast(:q as numeric)) as c from users");
+        // `:p` is bound as the NUMERIC column `d` gives it, though no NULL lets coalesce reach that
+        // far: the value it hands back may be an INTEGER, or text.
+        let priced = vec!["create table priced (d numeric)".to_string()];
+        let a = analyze_ddl("select coalesce(1.5 + null, :p, d) as c from priced", &priced, &Extras::default()).analysis;
         assert_eq!(a.columns[0].ty.label.as_deref(), Some("NUMERIC"), "{:?}", a.columns[0].ty);
+        // A cast to NUMERIC is a number, whatever it reads, so `:p` is one beside it.
+        let a = analyzed("select coalesce(1.5 + null, :p, cast(:q as numeric)) as c from users");
+        assert_eq!(affinity_of(&a.columns[0].ty), Some("real"), "{:?}", a.columns[0].ty);
         // With no parameter, what comes after a value never NULL is never reached.
         let b = analyzed("select coalesce(1.5 + null, 2.5, cast(:q as numeric)) as c from users");
         assert_eq!(affinity_of(&b.columns[0].ty), Some("real"), "{:?}", b.columns[0].ty);
@@ -9020,22 +9076,20 @@ mod tests {
     /// A type as src/render.ts writes a SQLite one, compactly: the value `.run()` returns at the
     /// top, and what JSON writes inside a document.
     fn ts(t: &Type, in_json: bool) -> String {
-        let null = |s: String, nullable: bool| if nullable && s != "null" { format!("{s} | null") } else { s };
+        // JSON of no shape is any value, null among them.
+        let null = |s: String, nullable: bool| if nullable && s != "null" && s != "unknown" { format!("{s} | null") } else { s };
         let list = |s: String| if s.contains('|') { format!("({s})[]") } else { format!("{s}[]") };
         match &t.kind {
-            Kind::Json(crate::types::JsonType { content: Some(c), .. }) => ts(&c.ty, true),
+            Kind::JsonEncoded(document) => ts(&document.value.ty, true),
             Kind::Null => "null".into(),
-            Kind::Struct(r) if r.fields.is_empty() && r.extra.is_some() => {
-                let rest = r.extra.as_deref().expect("a record's values");
-                format!("{{ [key: string]: {} }}", null(ts(&rest.ty, true), rest.nullable))
-            }
+            Kind::Map(m) => format!("{{ [key: string]: {} }}", null(ts(&m.value.ty, true), m.value.nullable)),
             Kind::Struct(r) => {
                 let fields: Vec<String> = r.fields.iter().map(|f| format!("{}: {}", f.name, null(ts(&f.ty, true), f.nullable))).collect();
                 if fields.is_empty() { "Record<never, never>".into() } else { format!("{{ {} }}", fields.join("; ")) }
             }
             Kind::Tuple(t) => format!("[{}]", t.elements.iter().map(|e| null(ts(&e.ty, true), e.nullable)).collect::<Vec<_>>().join(", ")),
-            // Inside a document, each storage class a value may be.
-            Kind::Union(u) if in_json => {
+            // Inside a document, each storage class a value may be; a column's is what its declared type is read as.
+            Kind::Union(u) if in_json && t.label.is_none() => {
                 let mut members: Vec<String> = Vec::new();
                 for m in &u.members {
                     let shown = ts(m, true);
@@ -9048,8 +9102,8 @@ mod tests {
             Kind::Array(a) => list(null(ts(&a.element.ty, true), a.element.nullable)),
             Kind::Json(crate::types::JsonType { schema: Some(_), .. }) => schema_ts(&t.schema().unwrap_or(serde_json::Value::Bool(true))),
             _ => match (affinity_of(t).unwrap_or("?"), in_json) {
-                ("integer" | "real", _) | ("int8", true) => "number".into(),
-                ("int8", false) => "bigint".into(),
+                ("integer" | "real", _) => "number".into(),
+                ("int8", _) => "bigint".into(),
                 ("text", _) => "string".into(),
                 ("numeric", _) => "number | string".into(),
                 ("blob", false) => "Uint8Array".into(),
@@ -9073,12 +9127,12 @@ mod tests {
             Kind::Bytes(_) => Some("blob"),
             Kind::Union(_) if is_boolean_declared(name) => Some("bool"),
             Kind::Union(_) if t.label.is_none() => Some("number"),
-            Kind::Union(_) if affinity(name) == "integer" && is_int8_declared(name) => Some("int8"),
+            Kind::Union(_) if affinity(name) == "integer" && sqlite_int8_declared(name) => Some("int8"),
             Kind::Union(_) if affinity(name) == "integer" => Some("integer"),
-            Kind::Union(u) if u.members.len() == 2 => Some("text"),
-            Kind::Union(u) if u.members.len() == 3 => Some("real"),
-            Kind::Union(_) if affinity(name) == "integer" && is_int8_declared(name) => Some("int8"),
-            Kind::Union(_) => Some(affinity(name)),
+            // By the narrowest storage class it lists, since a document's leaf leaves out the blob.
+            Kind::Union(u) if u.members.iter().any(|m| matches!(m.kind, Kind::Integer(_))) => Some(affinity(name)),
+            Kind::Union(u) if u.members.iter().any(|m| matches!(m.kind, Kind::Float(_))) => Some("real"),
+            Kind::Union(_) => Some("text"),
             _ => None,
         }
     }
@@ -9130,6 +9184,58 @@ mod tests {
 
     fn json_typed(sql: &str) -> String {
         shown(&analyze_ddl(sql, &json_ddl(), &Extras::default()).analysis)
+    }
+
+    #[test]
+    fn a_value_inside_a_document_has_the_type_its_column_has() {
+        let ddl = vec![
+            "create table t (id integer primary key, n integer, big bigint, wide unsigned big int, score real, name text, price decimal(10, 2), any numeric, done boolean, ok bool, day date, key uuid, at timestamptz)".to_string(),
+            "create table s (id integer primary key, n integer, r real, name text) strict".to_string(),
+            "create view v as select done, day, id > 1 as many from t".to_string(),
+        ];
+        // What a client tells a type by: its declared name, or its storage class where it has none. A blob
+        // is left out of the classes a column may hold, since no document holds one.
+        fn told(t: &Type) -> String {
+            match &t.kind {
+                Kind::Enum(e) | Kind::Literal(e) => told(&e.ty),
+                Kind::Union(u) => {
+                    let held: Vec<&Type> = u.members.iter().filter(|m| !matches!(m.kind, Kind::Bytes(_))).collect();
+                    match (held.as_slice(), t.label.as_deref()) {
+                        ([one], _) => told(one),
+                        (_, Some(name)) if is_boolean_declared(name) => "boolean".into(),
+                        (_, Some(name)) if sqlite_int8_declared(name) => "bigint".into(),
+                        (_, name) => name.unwrap_or("number").to_ascii_lowercase(),
+                    }
+                }
+                Kind::Integer(_) => "integer".into(),
+                Kind::Float(_) => "real".into(),
+                kind => kind.name().into(),
+            }
+        }
+        for (from, values) in [
+            ("t", &["id", "n", "big", "wide", "score", "name", "price", "any", "done", "ok", "day", "key", "at", "id > 1", "not done", "name like 'a%'", "exists (select 1)", "true", "coalesce(done, ok)", "coalesce(id > 1, false)", "case when n > 0 then done end", "iif(n > 0, id > 1, false)", "(select done from t limit 1)", "id + 1", "score * 2", "max(id, 2)", "coalesce(day, 'x')", "id || 'x'", "coalesce(done, 'x')"][..]),
+            ("s", &["id", "n", "r", "name", "n = 1"][..]),
+            ("v", &["done", "day", "many"][..]),
+            ("(select done, day, key, id > 1 as many from t) d", &["done", "day", "key", "many"][..]),
+            ("t group by done", &["done", "count(*)", "count(*) > 1", "sum(n)", "min(day)"][..]),
+        ] {
+            for value in values {
+                let r = analyze_ddl(&format!("select {value} as plain, json_object('v', {value}) as doc, json_array({value}) as list from {from}"), &ddl, &Extras::default());
+                assert!(r.analysis.diagnostics.is_empty(), "{value}: {:?}", r.analysis.diagnostics);
+                let [plain, doc, list] = [0, 1, 2].map(|i| &r.analysis.columns[i].ty);
+                let (Kind::JsonEncoded(doc), Kind::JsonEncoded(list)) = (&doc.kind, &list.kind) else { panic!("{value}: {doc:?}, {list:?}") };
+                let (Kind::Struct(object), Kind::Tuple(array)) = (&doc.value.ty.kind, &list.value.ty.kind) else { panic!("{value}: {doc:?}, {list:?}") };
+                assert_eq!([told(&object.fields[0].ty), told(&array.elements[0].ty)], [told(plain), told(plain)], "{value} of {from}");
+                assert_eq!(object.fields[0].ty, array.elements[0].ty, "{value} of {from}");
+                // A column read as it is has its own type there, less the blob no document holds.
+                if ["id", "n", "big", "wide", "score", "name", "price", "day", "key", "at", "r"].contains(value) {
+                    assert_eq!(object.fields[0].ty, without_bytes(plain.clone()), "{value} of {from}");
+                }
+            }
+        }
+        // Two types at one place are what their storage classes are.
+        let r = analyze_ddl("select case when n > 0 then json_object('v', id > 1) else json_object('v', n) end as truth, case when n > 0 then json_object('v', day) else json_object('v', key) end as names from t", &ddl, &Extras::default());
+        assert_eq!(shown(&r.analysis), "truth: { v: number | null }; names: { v: number | string | null }");
     }
 
     #[test]
@@ -9354,7 +9460,7 @@ mod tests {
         // An expression it tests is narrowed where it is stable: `->>` reads JSON's null as SQL's
         // NULL, where `->` keeps it a JSON null, which a test for SQL's NULL keeps.
         assert_eq!(typed("select json_group_array(lower(s ->> '$.k')) filter (where s ->> '$.k' is not null) as doc from bb"), "doc: string[]");
-        assert_eq!(typed("select json_group_array(s -> '$.k') filter (where s -> '$.k' is not null) as doc from bb"), "doc: (unknown | null)[]");
+        assert_eq!(typed("select json_group_array(s -> '$.k') filter (where s -> '$.k' is not null) as doc from bb"), "doc: unknown[]");
         assert_eq!(typed("select json_group_array(b.v) filter (where b.v is not null) as doc from bflip b"), "doc: (number | null)[]");
         assert_eq!(typed("select json_group_array(b.r + 1) filter (where b.r + 1 is not null) as doc from bmix b"), "doc: (number | null)[]");
     }
@@ -9383,14 +9489,14 @@ mod tests {
         assert_eq!(json_typed("select json((select json_object('n', name) from users where id = 1)) as u"), "u: { n: string } | null");
         assert_eq!(json_typed("select json_array((select name from users where id = 1)) as a, json_group_array((select name from users where id = 1)) as g, json_group_object((select name from users where id = 1), id) as o from users"), "a: [string | null]; g: (string | null)[]; o: { [key: string]: number }");
         let a = analyze_ddl(profile, &json_ddl(), &Extras::default()).analysis;
-        assert_eq!((a.columns[0].ty.kind.name(), a.cardinality.as_str()), ("json", "at_most_one"));
-        // Each value as SQLite writes it there: an INTEGER, a BIGINT column's too, as a number
-        // (which the run time refuses past 2^53 - 1, where JSON.parse rounds it), a REAL, a TEXT, a NUMERIC as either, NULL as null,
-        // a truth value as 1 or 0 and a BOOLEAN column as what it holds. A column of no type may
-        // hold anything.
+        assert_eq!((a.columns[0].ty.kind.name(), a.cardinality.as_str()), ("json_encoded", "at_most_one"));
+        // Each value as SQLite writes it there: an INTEGER as a number (which the run time refuses past
+        // 2^53 - 1, where JSON.parse rounds it), a BIGINT column's as the BigInt it is outside a
+        // document, a REAL, a TEXT, a NUMERIC as either, NULL as null,
+        // and a truth value, 1 or 0, as the boolean it is outside one, a BOOLEAN column's too. A column of no type may hold anything.
         assert_eq!(
             json_typed("select json_object('i', 1, 'id', id, 'big', github_id, 'r', score, 't', name, 'e', email, 'n', n, 'nul', null, 'cmp', id > 1, 'tru', true, 'flag', active, 'any', extra) as o from users"),
-            "o: { i: number; id: number; big: number | null; r: number | null; t: string; e: string | null; n: number | string | null; nul: null; cmp: number; tru: number; flag: number | string; any: unknown }"
+            "o: { i: number; id: number; big: bigint | null; r: number | null; t: string; e: string | null; n: number | string | null; nul: null; cmp: boolean; tru: boolean; flag: boolean; any: unknown }"
         );
         // A BLOB stays one inside a document, whether a column's, a literal's or a function's, which
         // core's table of JSON writers refuses: SQLite reads it as JSONB. Its hex() is text.
@@ -9514,15 +9620,15 @@ mod tests {
         // Any JSON a function returns, which may be the document `null` itself, however NOT NULL
         // the value it reads (`json(doc)` where `doc` holds `'null'`): a null there too.
         for expr in ["json(doc)", "json_extract(doc, '$.a')", "doc -> '$.a'", "json_set(doc, '$.a', 1)", "json_quote(name)"] {
-            assert_eq!(json_typed(&format!("select json_object('a', {expr}) as o from users")), "o: { a: unknown | null }", "{expr}");
+            assert_eq!(json_typed(&format!("select json_object('a', {expr}) as o from users")), "o: { a: unknown }", "{expr}");
         }
         let not_null = vec!["create table js (id integer primary key, doc text not null check (json_valid(doc)), b blob not null check (json_valid(b, 8)))".to_string()];
         for (expr, ty) in [
-            ("json_object('k', json(doc))", "{ k: unknown | null }"),
-            ("json_object('k', doc -> '$')", "{ k: unknown | null }"),
-            ("json_object('k', json_extract(doc, '$'))", "{ k: unknown | null }"),
-            ("json_object('k', json(b))", "{ k: unknown | null }"),
-            ("json_group_array(json(doc))", "(unknown | null)[]"),
+            ("json_object('k', json(doc))", "{ k: unknown }"),
+            ("json_object('k', doc -> '$')", "{ k: unknown }"),
+            ("json_object('k', json_extract(doc, '$'))", "{ k: unknown }"),
+            ("json_object('k', json(b))", "{ k: unknown }"),
+            ("json_group_array(json(doc))", "unknown[]"),
         ] {
             assert_eq!(shown(&analyze_ddl(&format!("select {expr} as o from js"), &not_null, &Extras::default()).analysis), format!("o: {ty}"), "{expr}");
         }
@@ -9619,7 +9725,7 @@ mod tests {
         // A recursive query's own document, which each row may nest once more, is any JSON through `json()`.
         assert_eq!(
             json_typed("with recursive r (n, doc) as (select 1, json_object('n', 1) union all select n + 1, iif(n % 2 = 1, json_array(n, json(doc)), json_object('n', n, 'one', json(iif(n > 2, json_array(n), json_object('m', n))))) from r where n < 6) select doc from r"),
-            "doc: [number, unknown | null] | { n: number } | { n: number; one: [number] | { m: number } }"
+            "doc: [number, unknown] | { n: number } | { n: number; one: [number] | { m: number } }"
         );
         // A parameter beside them is bound as the text they are.
         let a = marked("select coalesce(:p, case when id > 1 then json_object('a', 1) else json_array(2) end) as v from users", &json_ddl(), &[]);

@@ -208,7 +208,8 @@ function ipv6(v: string): boolean {
   const parts = halves.flatMap(groups);
   const last = parts[parts.length - 1] ?? "";
   const v4 = last.includes(".");
-  if (v4 && !formats("ipv4", last)) return false;
+  // Only at the end, so not before a `::`.
+  if (v4 && (v.endsWith(":") || !formats("ipv4", last))) return false;
   const words = parts.length + (v4 ? 1 : 0);
   if (parts.slice(0, v4 ? -1 : undefined).some((g) => !/^[0-9a-f]{1,4}$/i.test(g))) return false;
   return halves.length === 2 ? words < 8 : words === 8;

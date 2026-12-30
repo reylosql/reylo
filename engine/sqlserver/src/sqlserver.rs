@@ -23,7 +23,7 @@ use crate::types::Described;
 use reylo_engine_core::analysis::ResultTarget;
 use reylo_engine_core::host::as_bool;
 use reylo_engine_core::literal::Held;
-use reylo_engine_core::types::{Cardinality, Slot, StatementKind, Type};
+use reylo_engine_core::types::{Cardinality, StatementKind, Type};
 use serde_json::{json, Value};
 use sqlparser::ast::{Expr, OutputClause, Query, SelectItem, SetExpr, Statement};
 
@@ -40,8 +40,11 @@ pub const DATABASE_CODE_PAGE: &str = "select convert(int, collationproperty(conv
 /// statement the server refuses is one row with its error in columns 13 and 14, not an error.
 /// A CLR type's `system_type_name` may be NULL, where its own name stands in (`geography`).
 pub const FIRST_RESULT_SET: &str = "select is_hidden, column_ordinal, name, is_nullable, coalesce(system_type_name, user_type_name) as type_name, max_length, precision, scale, convert(int, collationproperty(collation_name, 'CodePage')) as code_page, \
-    source_schema, source_table, source_column, is_part_of_unique_key, error_number, error_message, source_server, source_database \
+    source_schema, source_table, source_column, is_part_of_unique_key, error_number, error_message, source_server, source_database, is_computed_column \
     from sys.dm_exec_describe_first_result_set(@P1, @P2, 1) order by column_ordinal";
+
+/// How many columns [`FIRST_RESULT_SET`] gives of each.
+pub const DESCRIBED: usize = 18;
 
 /// One column of the first result set, as [`FIRST_RESULT_SET`] reads it.
 #[derive(Debug, Clone)]
@@ -49,6 +52,9 @@ pub struct Described1 {
     pub name: String,
     pub nullable: bool,
     pub ty: Described,
+    /// Whether the server traces it to a table's column that holds what was written to it, through any
+    /// view or derived table, and to no computed one.
+    pub stored: bool,
 }
 
 /// The parameters each of a statement's are deduced as, in binding order; `None` where the server
@@ -59,7 +65,7 @@ type Deduced = Vec<Option<Described>>;
 pub fn analyze_text(sql: &str, host: &Host) -> Lazy<Analysis> {
     // The server deduces each use of a parameter on its own ([`UNDECLARED`]).
     crate::uses::analyze(sql, Dialect::Sqlserver, host, crate::uses::Typing::Apart, &|sql| {
-        reylo_engine_core::structured::analyze(sql, Dialect::Sqlserver, host, &|sql, marked, _| analyze(sql, host, marked), &|_| None, &|diagnostics| crate::analysis::bare_of(sql, Dialect::Sqlserver, diagnostics))
+        reylo_engine_core::structured::analyze(sql, Dialect::Sqlserver, host, &|sql, marked, _| analyze(sql, host, marked), &|_, _| None, &|diagnostics| crate::analysis::bare_of(sql, Dialect::Sqlserver, diagnostics))
     })
 }
 
@@ -141,6 +147,7 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     // ([`crate::levels`]), the unique keys of the tables its row count turns on
     // ([`crate::cardinality`]), and the columns of the table it writes ([`crate::params`]).
     let widenable = std::cell::LazyCell::new(|| crate::params::widenable(statements.as_deref().unwrap_or_default(), &rewritten));
+    let alone = std::cell::LazyCell::new(|| crate::params::standing_alone(statements.as_deref().unwrap_or_default(), &rewritten));
     let wider = wider_declarations(&deduced, |i| !widenable.contains(&rewritten.order[i]));
     let mut unchanged = !wider.is_empty();
     // Compare every describe the result depends on, including the values inside a JSON
@@ -241,8 +248,8 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
             match shapes[i].clone() {
                 // A document the statement builds: what it holds, and NULL only where the shape may be.
                 Some(shape) => {
-                    let (content, _) = crate::json::resolve(&shape, &json_described);
-                    Column::new(c.name.clone(), Type::json_of(Slot::new(content, false)), nullable && shape.nullable())
+                    let (content, _) = crate::json::resolve(&shape, &json_described, &levels);
+                    Column::new(c.name.clone(), reylo_engine_core::shape::document(content), nullable && shape.nullable())
                 }
                 None => {
                     let ty = crate::types::of(&c.ty);
@@ -261,7 +268,10 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         .map(|(i, name)| {
             let declared = deduced.get(i).and_then(Option::as_ref);
             let ty = declared.map_or_else(Type::unknown, crate::types::of);
-            let bind_length = declared.and_then(crate::types::binding).map(|(length, _)| length).filter(|_| !columns.is_empty() && !unchanged && !widenable.contains(name));
+            let bind_length = match declared.and_then(crate::types::digits) {
+                Some(digits) => Some(digits).filter(|_| !alone.contains(name)),
+                None => declared.and_then(crate::types::binding).map(|(length, _)| length).filter(|_| !columns.is_empty() && !unchanged && !widenable.contains(name)),
+            };
             Param { nullable: nullable.contains(name), bind_length, ..Param::new(name.clone(), ty) }
         })
         .collect();
@@ -314,6 +324,7 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         domains: Default::default(),
         does: None,
         places: Default::default(),
+        update_reads: Vec::new(),
     };
     if let Some(ids) = ids {
         ids.apply(&mut analysis, &rows);
@@ -441,6 +452,7 @@ fn described_column(row: &Vec<Value>) -> Described1 {
         name: text(row.get(2)).unwrap_or_default(),
         nullable: row.get(3).and_then(as_bool).unwrap_or(true),
         ty: Described { name: text(row.get(4)).unwrap_or_default(), max_length: int(row.get(5)), precision: int(row.get(6)) as u32, scale: int(row.get(7)) as u32, code_page: int(row.get(8)) },
+        stored: row.get(11).and_then(as_str).is_some_and(|column| !column.is_empty()) && !row.get(17).and_then(as_bool).unwrap_or(false),
     }
 }
 
@@ -616,13 +628,13 @@ mod tests {
                 if q.contains(FIRST_RESULT_SET) {
                     let mut c = column("person", false, "int", 4, 10, 0);
                     c[9..13].clone_from_slice(&[json!("dbo"), json!(table), json!("id"), json!(true)]);
-                    c.extend([json!(server), json!(database)]);
+                    c.extend([json!(server), json!(database), json!(false)]);
                     if args.len() == 2 {
                         return Ok(vec![c]);
                     }
                     assert!(!sql.contains("other.") && !sql.contains("remote."));
                     assert_eq!(args[2..], [json!("[dbo].[people]")]);
-                    let mut key = vec![Value::Null; 17];
+                    let mut key = vec![Value::Null; DESCRIBED];
                     key.extend([json!(0), json!("app"), json!("dbo"), json!("people"), json!("id"), json!("int"), json!("dbo"), json!("people"), json!("id"), json!(1)]);
                     return Ok(vec![c, key]);
                 }

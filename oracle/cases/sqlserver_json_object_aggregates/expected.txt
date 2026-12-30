@@ -1,10 +1,10 @@
-correlated.sql: many () -> { id: int, costs: json { *: number(decimal) }? }
-documents.sql: one () -> { doc: json { all: { *: number(decimal) }?, wrapped: { *: number(decimal) }?, missing: [number(decimal)]?, present: { *: number(decimal) }, text: string? } }
-empty.sql: one () -> { costs: json { *: number(decimal) }?, quantities: json { *: int64? } }
-grouped.sql: many () -> { bucket: int, costs: json { *: number(decimal) }, quantities: json { *: int64? }, present: json { *: int64 } }
-native.sql: one () -> { costs: json { *: number(decimal) }? }
-nested.sql: one () -> { doc: json { by_tag: { *: { cost: number(decimal), qty: int64? } }? }, docs: json ({ prices?: { *: number(decimal) } })[]? }
-outer_group.sql: many () -> { id: int, costs: json { *: number(decimal) }? }
-outer_input.sql: at_most_one () -> { costs: json { *: number(decimal) }? }
-outer_rollup.sql: many () -> { id: int?, costs: json { *: number(decimal)? }? }
-outer_values.sql: many () -> { id: int, costs: json { *: number(decimal) }?, all_costs: json { *: number(decimal) }? }
+correlated.sql: many () -> { id: int, costs: json map(string => decimal(30,12))? }
+documents.sql: one () -> { doc: json { all: map(string => decimal(30,12))?, wrapped: map(string => decimal(30,12))?, missing: (decimal(30,12))?, present: map(string => decimal(30,12)), text: nvarchar(UTF-16, ill-formed)? } }
+empty.sql: one () -> { costs: json map(string => decimal(30,12))?, quantities: json map(string => bigint?) }
+grouped.sql: many () -> { bucket: int, costs: json map(string => decimal(30,12)), quantities: json map(string => bigint?), present: json map(string => bigint) }
+native.sql: one () -> { costs: json map(string => decimal(30,12))? }
+nested.sql: one () -> { doc: json { by_tag: map(string => { cost: decimal(30,12), qty: bigint? })? }, docs: json ({ prices?: map(string => decimal(30,12)) })[]? }
+outer_group.sql: many () -> { id: int, costs: json map(string => decimal(30,12))? }
+outer_input.sql: at_most_one () -> { costs: json map(string => decimal(30,12))? }
+outer_rollup.sql: many () -> { id: int?, costs: json map(string => decimal(30,12)?)? }
+outer_values.sql: many () -> { id: int, costs: json map(string => decimal(30,12))?, all_costs: json map(string => decimal(30,12))? }

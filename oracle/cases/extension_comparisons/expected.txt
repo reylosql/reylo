@@ -1,0 +1,13 @@
+citext.sql: many (1: public.citext(¬NUL)) -> { e: bool, l: bool, g: bool?, s: bool, k: bool?, t: bool?, tl: bool?, p: bool }
+domains.sql: many () -> { n: bool?, l: bool?, e: bool, i: bool? }
+is_distinct.sql: many () -> { d: bool, n: bool, h: bool? }
+joined.sql: many () -> { id: int4, nick: public.citext(¬NUL) }
+json.sql: many () -> { j: json { mine: bool, listed: bool, in: bool?, all: bool } }
+lists.sql: many () -> { e: bool, n: bool?, i: bool, d: bool, v: bool, t: bool?, b: bool, r: bool, c: bool, y: bool }
+narrowed.sql: many () -> { nick: public.citext(¬NUL), email: public.citext(¬NUL) }
+narrowed_like.sql: many () -> { nick: public.citext(¬NUL), label: public.ltree }
+nested.sql: many () -> { i: bool, b: int4 }
+own.sql: many () -> { h: bool?, r: bool?, i: bool? }
+patterns.sql: many () -> { l: bool, i: bool, r: bool, nr: bool, t: bool, k: bool? }
+tree.sql: many () -> { e: bool, n: bool?, l: bool, i: bool, d: bool? }
+values_kept.sql: many () -> { plan: public.citext(¬NUL), email: public.citext(¬NUL) }

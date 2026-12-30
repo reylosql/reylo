@@ -339,7 +339,7 @@ fn checking_drift<F: std::future::Future>(opts: &Options, f: F) -> impl std::fut
 }
 
 /// The commands that read or change the database the command suggesting them ran on.
-const ON_ITS_DATABASE: [&str; 8] = ["reylo migrate deploy", "reylo migrate status", "reylo migrate history push", "reylo migrate history pull", "reylo migrate init", "reylo migrate lock", "reylo db introspect", "reylo run"];
+const ON_ITS_DATABASE: [&str; 10] = ["reylo migrate deploy", "reylo migrate status", "reylo migrate history push", "reylo migrate history pull", "reylo migrate init", "reylo migrate lock", "reylo db introspect", "reylo db protect", "reylo db unprotect", "reylo run"];
 
 /// The commands that change a development database, which a database `--url` named runs only where a
 /// development command named it.
@@ -1558,7 +1558,7 @@ async fn insert_row(db: &mut Db, m: &Migration, applied: bool, mark: Option<&str
 
 /// Runs a migration and records nothing of it, as a shadow's replay and the check of its locks do.
 pub(crate) async fn run(db: &mut Db, m: &Migration) -> Result<(), Error> {
-    run_undone(db, m, None, None).await.map_err(|f| f.error)
+    run_undone(db, m, None, None, None).await.map_err(|f| f.error)
 }
 
 /// How a migration failed: its error, whether nothing of it is known to be in place, and the row
@@ -1589,11 +1589,14 @@ struct Runs {
     /// its rows carry no mark and no fingerprint ([`SchemaStamp::Unmarked`]), so a later deploy that
     /// checks finds nothing to compare, and says so, whether or not this run was cut off.
     reads: bool,
+    /// On a protected database, the texts that may say what the next migration loses: its file and
+    /// those written with it.
+    states: Option<Vec<String>>,
 }
 
 impl Runs {
     fn new() -> Runs {
-        Runs { unread: None, stamp: None, applied: None, reads: true }
+        Runs { unread: None, stamp: None, applied: None, reads: true, states: None }
     }
 
     /// Runs `m` and records it; a failure says whether nothing of it is in place, as [`run_undone`]'s
@@ -1606,7 +1609,7 @@ impl Runs {
             self.stamp = Some(if self.reads { SchemaStamp::of(db).await.unwrap_or(SchemaStamp::Bare) } else { SchemaStamp::Unmarked });
         }
         let before = if may_retype(&m.sql, db.dialect()) { column_stats(db).await.ok() } else { None };
-        let result = run_undone(db, m, self.stamp.as_ref(), self.applied).await;
+        let result = run_undone(db, m, self.stamp.as_ref(), self.applied, self.states.as_deref()).await;
         match &result {
             Ok(()) => {
                 self.unread = Some(m.name.clone());
@@ -1757,14 +1760,14 @@ impl Settings {
 
 /// Runs a migration, with its row where `record` says; a failure says whether nothing of it is known to be
 /// in place, which [`run_once`] tells from what ran: not where it is [`Ran::Partly`].
-async fn run_undone(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, applied: Option<usize>) -> Result<(), Failure> {
+async fn run_undone(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, applied: Option<usize>, states: Option<&[String]>) -> Result<(), Failure> {
     let settings = Settings::read(db).await;
     // The whole wait is measured, from the first try: each statement's own wait for its lock as well
     // as the pauses between tries.
     let started = crate::time::Instant::now();
     let mut tries = 1;
     loop {
-        match run_once(db, m, record, applied).await {
+        match run_once(db, m, record, applied, states).await {
             Ok(()) => {
                 if let Some(settings) = &settings {
                     settings.restore(db).await;
@@ -1886,10 +1889,16 @@ const LOCK_HELD: &str = "reylo-lock-held";
 /// Why a migration may not turn foreign keys on, on Turso's engine.
 const TURSO_KEYS_ON: &str = "It turns foreign keys on, which Turso's engine takes inside the migration's transaction, so dropping a table others reference would cascade to their rows: take it out, since Reylo sets them back as they were after each migration.";
 
+/// The code of the error a migration's run gives where it dropped, on a protected database, what its
+/// file doesn't say it loses, each a line of the error's message as [`crate::protect::unstated`] gives it.
+const UNSTATED: &str = "reylo-unstated-drop";
+
 /// Runs `m`, with its row where `record` says; on SQLite, `applied` is how many applied rows the
 /// history holds as the deploy last read it, which a history read again before the migration runs
-/// must still hold.
-async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, applied: Option<usize>) -> Result<(), Ran> {
+/// must still hold. Where `states` gives the texts a protected database's migration may state its
+/// drops in, one it doesn't state fails it before it commits, where the database [can be asked by
+/// then](crate::protect::asks_after); elsewhere the deploy read its statements before this.
+async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, applied: Option<usize>, states: Option<&[String]>) -> Result<(), Ran> {
     let d = db.dialect();
     if db.is_dsql() {
         return run_on_dsql(db, m, record).await;
@@ -2013,6 +2022,10 @@ async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, appl
                 return Err(Ran::Failed(Error { message: format!("another reylo migrate run applied migrations while this one ran {}", m.name), code: Some(RACED.into()), fields: None }));
             }
         }
+        let held = match states {
+            Some(states) if crate::protect::asks_after(db) => Some((states, crate::protect::stored(db).await?)),
+            _ => None,
+        };
         committed = db.script_or_wait(&m.sql).await?;
         // On SQL Server a migration's own `commit` or `rollback`, as a `begin catch` block writes
         // one, ends the run's transaction, after which its row would commit alone, or in another
@@ -2044,6 +2057,13 @@ async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, appl
                 return Err(Ran::Failed(Error::new(format!("{broken} rows break a foreign key after this migration"))));
             }
             crate::catalog::keep_turso_sequences(db).await?;
+        }
+        if let Some((states, held)) = &held {
+            let left = crate::protect::left(db, held).await?;
+            let unstated = crate::protect::unstated(&m.sql, d, held, Some(&left), states);
+            if !unstated.is_empty() {
+                return Err(Ran::Failed(Error { code: Some(UNSTATED.into()), ..Error::new(unstated.join("\n")) }));
+            }
         }
         if let Some(stamp) = record {
             let mark = stamp.mark(db).await?;
@@ -5123,30 +5143,31 @@ fn keep_fixes(problem: Problem, schema: Option<&str>, removal: bool, addition: b
 #[cfg(feature = "cli")]
 async fn plan_text(from: &mut Db, to: &mut Db, declared: Option<&str>) -> Option<String> {
     let mut target = crate::diff::read(to).await.ok()?;
-    if let (Some(sql), Dialect::Postgres) = (declared, to.dialect()) {
-        crate::diff::postgres::declare(to, &mut target, sql).await.ok()?;
-    }
     let mut current = crate::diff::read(from).await.ok()?;
+    if let (Some(sql), Dialect::Postgres) = (declared, to.dialect()) {
+        crate::diff::postgres::declare(to, &mut target, sql, Some(&current)).await.ok()?;
+    }
     // Partitions the database made or dropped at run time are data, not a difference.
     crate::diff::comparable(&mut current, &mut target);
     let alterer = crate::diff::alterer(from).await.ok()?;
     let mut plan = crate::diff::plan(&current, &target, alterer.as_ref());
-    style(from, &mut plan, &target).await.ok()?;
+    style(from, &mut plan, &current, &target).await.ok()?;
     if from.is_dsql() {
         plan.statements = crate::dsql::plan(&plan.statements);
     }
     (!plan.statements.is_empty()).then(|| plan.sql())
 }
 
-/// The plan written as `schema.sql` is: on Postgres, in lowercase, with the names in the first
-/// schema of the search_path of `db`, the database it runs on, unqualified, in its statements and
-/// in the comments that name what it loses or renames.
+/// The plan from `from` to `to` written as `schema.sql` is: on Postgres, in lowercase, with the names
+/// in the first schema of the search_path of `db`, the database it runs on, unqualified where no
+/// other of the project's schemas could take them, in its statements and in the comments that name
+/// what it loses or renames.
 #[cfg(feature = "cli")]
-async fn style(db: &mut Db, plan: &mut crate::diff::Plan, target: &crate::diff::Schema) -> Result<(), Error> {
+async fn style(db: &mut Db, plan: &mut crate::diff::Plan, from: &crate::diff::Schema, to: &crate::diff::Schema) -> Result<(), Error> {
     if db.dialect() != Dialect::Postgres {
         return Ok(());
     }
-    crate::diff::postgres::style(db, plan, &target.verbatim).await
+    crate::diff::postgres::style(db, plan, from, to).await
 }
 
 /// `plan_text` between two lanes' databases, which the reads leave as no replay to keep.
@@ -5159,13 +5180,13 @@ async fn lane_plan(shadows: &mut Shadows<'_>, from: usize, to: usize, declared: 
         shadows.taint(lane);
     }
     let mut target = crate::diff::read(shadows.db(to)).await.ok()?;
-    if let (Some(sql), Dialect::Postgres) = (declared, shadows.db(to).dialect()) {
-        crate::diff::postgres::declare(shadows.db(to), &mut target, sql).await.ok()?;
-    }
     let current = crate::diff::read(shadows.db(from)).await.ok()?;
+    if let (Some(sql), Dialect::Postgres) = (declared, shadows.db(to).dialect()) {
+        crate::diff::postgres::declare(shadows.db(to), &mut target, sql, Some(&current)).await.ok()?;
+    }
     let alterer = crate::diff::alterer(shadows.db(from)).await.ok()?;
     let mut plan = crate::diff::plan(&current, &target, alterer.as_ref());
-    style(shadows.db(from), &mut plan, &target).await.ok()?;
+    style(shadows.db(from), &mut plan, &current, &target).await.ok()?;
     (!plan.statements.is_empty()).then(|| plan.sql())
 }
 
@@ -6294,7 +6315,25 @@ async fn deploy_once(db: &mut Db, opts: &Options, log: Log<'_>, applied: &mut Ve
         Dialect::Mysql => db.rows("select lower(table_name) as t from information_schema.tables where table_schema = database()").await?.iter().map(|r| r.text("t").to_string()).collect(),
         _ => BTreeSet::new(),
     };
+    // Read once: a migration that takes the mark off is held to it for the rest of its deploy.
+    let protected = crate::protect::mark(db).await?;
+    let files = if protected.is_some() { opts.migrations()?.0 } else { vec![] };
     for m in &plan.pending {
+        if let Some(mark) = &protected {
+            let states = change_texts(m, &files);
+            match read_unstated(db, m, &states).await {
+                Ok(unstated) if unstated.is_empty() => runs.states = Some(states),
+                Ok(unstated) => {
+                    code = refuse_unstated(m, &unstated, mark, &mut rows, applied, log);
+                    break;
+                }
+                // What ran before it keeps its fingerprint, as after a migration that failed.
+                Err(e) => {
+                    runs.finish(db).await;
+                    return Err(e);
+                }
+            }
+        }
         #[cfg(feature = "cli")]
         if d == Dialect::Mysql {
             let stopped = match crate::locks::ask_server(db, &m.sql, &there).await {
@@ -6329,6 +6368,11 @@ async fn deploy_once(db: &mut Db, opts: &Options, log: Log<'_>, applied: &mut Ve
             // The next read of the database, under its lock, stores what this run's migrations left.
             Err(f) if f.error.code.as_deref() == Some(RACED) => return Ok(Attempt::Raced(read)),
             Err(f) => {
+                if let (Some(UNSTATED), Some(mark)) = (f.error.code.as_deref(), &protected) {
+                    let unstated: Vec<String> = f.error.message.lines().map(String::from).collect();
+                    code = refuse_unstated(m, &unstated, mark, &mut rows, applied, log);
+                    break;
+                }
                 rows.row(log, &paint("bold red", "✗"), &m.name, "failed");
                 applied.push(serde_json::json!({ "name": m.name, "state": "failed", "error": f.error.message }));
                 log("");
@@ -6350,6 +6394,55 @@ async fn deploy_once(db: &mut Db, opts: &Options, log: Log<'_>, applied: &mut Ve
         log(&applied_line(applied.len()));
     }
     Ok(Attempt::Done(code))
+}
+
+/// The texts that may say what `m` loses: its file and, of `files`, those of the change it was written
+/// with, whose losses `migrate new` states in one of them.
+fn change_texts(m: &Migration, files: &[Migration]) -> Vec<String> {
+    let (before, after) = same_change(&m.name, files.iter().map(|f| f.name.as_str()));
+    std::iter::once(m).chain(files.iter().filter(|f| before.contains(&f.name) || after.contains(&f.name))).map(|f| f.sql.clone()).collect()
+}
+
+/// What `m`'s statements drop of a protected database that none of `states` says, where they are read
+/// before they run ([`crate::protect::reads_first`]).
+async fn read_unstated(db: &mut Db, m: &Migration, states: &[String]) -> Result<Vec<String>, Error> {
+    if !crate::protect::reads_first(db, &m.sql) {
+        return Ok(vec![]);
+    }
+    let held = crate::protect::stored(db).await?;
+    Ok(crate::protect::unstated(&m.sql, db.dialect(), &held, None, states))
+}
+
+/// The refusal of a migration that drops what its file doesn't say it loses, on a protected database.
+fn unstated_problem(name: &str, unstated: &[String], mark: &crate::protect::Mark, deploys: bool) -> Problem {
+    let what = match unstated {
+        [one] => described(one),
+        many => format!("{} tables and columns", many.len()),
+    };
+    let mut steps = crate::protect::lines(unstated);
+    if deploys {
+        steps.push("reylo migrate deploy".into());
+    }
+    noted(Problem::new("unstated-drop", format!("Migration {name} drops {what}, and this database is protected")), mark)
+        .fix(if deploys { "If it's meant to, say so at the top of the file, then deploy again" } else { "If it's meant to, say so at the top of the file" }, &steps.iter().map(String::as_str).collect::<Vec<_>>())
+}
+
+/// Prints that refusal, with the row of the migration it stops a deploy at; the exit code.
+fn refuse_unstated(m: &Migration, unstated: &[String], mark: &crate::protect::Mark, rows: &mut Rows, applied: &mut Vec<serde_json::Value>, log: Log<'_>) -> i32 {
+    let problem = unstated_problem(&m.name, unstated, mark, true);
+    rows.row(log, &paint("bold red", "✗"), &m.name, "not applied");
+    applied.push(serde_json::json!({ "name": m.name, "state": "failed", "error": problem.title }));
+    log("");
+    print_problems(&[problem], log);
+    1
+}
+
+/// `problem`, with the note a protected database's mark holds.
+fn noted(problem: Problem, mark: &crate::protect::Mark) -> Problem {
+    match &mark.note {
+        Some(note) => problem.note(format!("Its note: {note}")),
+        None => problem,
+    }
 }
 
 /// The check, and the history table readied for the run: done where the check refused or nothing is
@@ -7229,11 +7322,13 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
     // `migrate new` asked of both when it wrote the file, which says what was accepted. A drop
     // written by hand says what it does; a lock doesn't, so the dry run fails on one the file
     // doesn't say. And the rows here that a constraint it adds refuses, which fail it.
+    let mut protected = None;
     let findings = match &result {
         Ok(plan) if plan.ok() && !plan.pending.is_empty() => {
+            protected = crate::protect::mark(&mut db).await?;
             let texts: Vec<&str> = plan.ran.iter().chain(&plan.pending).map(|f| f.sql.as_str()).collect();
             let mut shadows = Shadows::new(&mut server, &opts.url, &opts.root, &opts.cache, &texts).await;
-            let found = pending_findings(&mut shadows, &mut db, &plan.ran, &plan.pending).await;
+            let found = pending_findings(&mut shadows, &mut db, &plan.ran, &plan.pending, protected.is_some()).await;
             shadows.finish().await;
             let found = found?;
             // A read of this database's rows that failed is a note. One that failed because the
@@ -7305,7 +7400,7 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
             for m in &plan.pending {
                 log(&format!("    {} {}", paint("dim", "·"), m.name));
                 for (_, f) in findings.iter().filter(|(name, _)| *name == m.name) {
-                    let mark = if f.fails || f.unsaid.is_some() || f.breaks.is_some_and(crate::lint::Rule::blocks) { paint("red", "✗") } else { paint("yellow", "!") };
+                    let mark = if f.fails || f.unsaid.is_some() || f.unstated.is_some() || f.breaks.is_some_and(crate::lint::Rule::blocks) { paint("red", "✗") } else { paint("yellow", "!") };
                     log(&format!("      {mark} {}", f.what));
                     if let Some(query) = &f.query {
                         log(&steps(8, &[("List the rows", &[query.as_str()])]));
@@ -7354,6 +7449,12 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
         })
         .collect();
     refused.extend(plan.pending.iter().filter_map(|m| unsaid_problem(m, &findings)));
+    if let Some(mark) = &protected {
+        refused.extend(plan.pending.iter().filter_map(|m| {
+            let unstated: Vec<String> = findings.iter().filter(|(name, _)| *name == m.name).filter_map(|(_, f)| f.unstated.clone()).collect();
+            (!unstated.is_empty()).then(|| unstated_problem(&m.name, &unstated, mark, false))
+        }));
+    }
     if !refused.is_empty() {
         log("");
         print_problems(&refused, log);
@@ -7724,12 +7825,14 @@ struct Finding {
     /// The table it blocks writes to while it reads every row, where its file doesn't say so, and
     /// whether `migrate new` may have a shape for the change that doesn't.
     unsaid: Option<(String, bool)>,
+    /// What it drops of a protected database that its file doesn't say it loses.
+    unstated: Option<String>,
 }
 
 #[cfg(feature = "cli")]
 impl Finding {
     fn said(what: String) -> Finding {
-        Finding { what, fails: false, query: None, breaks: None, unsaid: None }
+        Finding { what, fails: false, query: None, breaks: None, unsaid: None, unstated: None }
     }
 }
 
@@ -7853,7 +7956,7 @@ async fn blocked_by(shadows: &mut Shadows<'_>, files: &[Migration], texts: &[Str
 /// MySQL); what it drops, with what `target` holds of it; and on Postgres and MySQL, each constraint
 /// it adds or validates, checked against `target`'s rows, read only.
 #[cfg(feature = "cli")]
-async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Migration], pending: &[Migration]) -> Result<Vec<(String, Finding)>, Error> {
+async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Migration], pending: &[Migration], protected: bool) -> Result<Vec<(String, Finding)>, Error> {
     let lane = shadows.lane();
     shadows.push(lane, ran.iter().map(Step::of));
     // The check replayed this history already, so a shadow that fails to take it now failed for the
@@ -7903,7 +8006,14 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
     let mut timed = false;
     let mut out = Vec::new();
     let mut change = crate::lint::Change::new(crate::lint::read(shadows.db(lane), true).await?);
+    let files: Vec<Migration> = if protected { ran.iter().chain(pending).cloned().collect() } else { vec![] };
+    // What the database holds that no migration makes (the mark, a partition an app made), whose drop
+    // the shadow can't show.
+    let beyond = if protected { crate::protect::beyond(d, crate::protect::stored(target).await?, &crate::protect::stored(shadows.db(lane)).await?) } else { vec![] };
     for (k, m) in pending.iter().enumerate() {
+        // As the deploy will find it: by the statements before they run, or by what they leave.
+        let states = change_texts(m, &files);
+        let (held, mut unstated) = if protected { (crate::protect::stored(shadows.db(lane)).await?, read_unstated(shadows.db(lane), m, &states).await?) } else { (vec![], vec![]) };
         let watched = match run_on(shadows, lane, &mut locks, m).await? {
             Ok(found) => found,
             // The check already ran each pending migration, so one that fails here failed for the
@@ -7926,6 +8036,14 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
             None => watched,
         };
         let names = name_changes(&m.sql, d);
+        if protected && unstated.is_empty() && crate::protect::asks_after(shadows.db(lane)) {
+            // Read whole: the shadow is the run's own, and the migration has committed there.
+            let left = crate::protect::stored(shadows.db(lane)).await?;
+            unstated = crate::protect::unstated(&m.sql, d, &held, Some(&left), &states);
+        }
+        if protected {
+            unstated.extend(crate::protect::unstated(&m.sql, d, &beyond, None, &states));
+        }
         let mut rebuilt = Vec::new();
         for (locks, shaped) in [(watched.hazards, true), (watched.told, false)] {
             out.extend(locks.into_iter().map(|h| (m.name.clone(), Finding { unsaid: Some((h.table, shaped)).filter(|(t, _)| watched.unsaid.contains(t)), ..Finding::said(h.what) })));
@@ -7937,7 +8055,8 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
             rebuilt = kept;
             for id in &lost {
                 let counted = if here.objects.contains_key(id) { count_lost(target, here, id, &mut timed).await } else { None };
-                out.push((m.name.clone(), Finding::said(lost_line(id, counted))));
+                let at = unstated.iter().position(|u| u.split_once(' ').is_some_and(|(_, name)| name == shown_name(id)));
+                out.push((m.name.clone(), Finding { unstated: at.map(|at| unstated.remove(at)), ..Finding::said(lost_line(id, counted)) }));
             }
             for (id, why) in narrowed {
                 out.push((m.name.clone(), Finding::said(format!("changes {} {}", shown_name(&id), why.strip_prefix("changes ").unwrap_or(&why)))));
@@ -8005,6 +8124,8 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
                 }
             }
         }
+        // One the comparison above doesn't say, as it leaves a table copied and dropped unsaid.
+        out.extend(unstated.into_iter().map(|u| (m.name.clone(), Finding { what: format!("drops {}", described(&u)), unstated: Some(u.clone()), ..Finding::said(String::new()) })));
         if d != Dialect::Sqlite {
             writes.extend(data_writes(shadows.db(lane), m, d).await);
         }
@@ -8158,7 +8279,7 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
             if let Some((query, repeats)) = recollated {
                 match read_rows(target, query, repeats).await {
                     RowRead::Clean => {}
-                    RowRead::Broken { n, query, repeats } => out.push((m.name.clone(), Finding { what: format!("fails on this database: {} under its columns' new collation", broke(check, n, repeats, true)), fails: true, query: Some(query), breaks: None, unsaid: None })),
+                    RowRead::Broken { n, query, repeats } => out.push((m.name.clone(), Finding { what: format!("fails on this database: {} under its columns' new collation", broke(check, n, repeats, true)), fails: true, query: Some(query), breaks: None, unsaid: None, unstated: None })),
                     RowRead::Unread(why) => out.push((m.name.clone(), unchecked(check, &why))),
                 }
                 continue;
@@ -8197,7 +8318,7 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
             let read = if held { broken_rows(target, shadows.db(lane), check).await } else { RowRead::Clean };
             match (why, read) {
                 (None, RowRead::Clean) => {}
-                (None, RowRead::Broken { n, query, repeats }) => out.push((m.name.clone(), Finding { what: format!("fails on this database: {}", broke(check, n, repeats, true)), fails: true, query: Some(query), breaks: None, unsaid: None })),
+                (None, RowRead::Broken { n, query, repeats }) => out.push((m.name.clone(), Finding { what: format!("fails on this database: {}", broke(check, n, repeats, true)), fails: true, query: Some(query), breaks: None, unsaid: None, unstated: None })),
                 (None, RowRead::Unread(why)) => out.push((m.name.clone(), unchecked(check, &why))),
                 (Some(why), RowRead::Broken { n, query, repeats }) => {
                     let mut f = unchecked(check, &format!("{why}; {} as they stand", broke(check, n, repeats, false)));
@@ -8298,18 +8419,18 @@ fn losses(before: &crate::diff::Schema, after: &crate::diff::Schema, alterer: &d
 
 /// A table as a statement names it: its schema where it says one, and its name, each as the
 /// database keeps it.
-type Named = (Option<String>, String);
+pub(crate) type Named = (Option<String>, String);
 
 /// In statement order, the identity changes a catalog without object ids cannot
 /// show. A missing new name is a drop. Keep these facts common to the schema
 /// rules, loss checks and the reads against the live rows.
-struct NameChange {
-    table: Named,
-    column: Option<String>,
-    new: Option<String>,
+pub(crate) struct NameChange {
+    pub table: Named,
+    pub column: Option<String>,
+    pub new: Option<String>,
 }
 
-fn name_changes(sql: &str, d: Dialect) -> Vec<NameChange> {
+pub(crate) fn name_changes(sql: &str, d: Dialect) -> Vec<NameChange> {
     use crate::sql::TokenKind;
     let mut changes = Vec::new();
     for s in split_statements(sql, d) {
@@ -8325,13 +8446,14 @@ fn name_changes(sql: &str, d: Dialect) -> Vec<NameChange> {
             Some(((schema, unquoted(&t.get(end)?.text, d)), end + 1))
         };
         let skip = |mut k: usize| {
-            while matches!(up.get(k).map(String::as_str), Some("ONLY" | "IF" | "EXISTS" | "TEMPORARY")) {
+            // A table may be named `only` elsewhere, and `temporary` anywhere.
+            while matches!(up.get(k).map(String::as_str), Some("IF" | "EXISTS")) || (d == Dialect::Postgres && up.get(k).map(String::as_str) == Some("ONLY")) {
                 k += 1;
             }
             k
         };
         match (up.first().map(String::as_str), up.get(1).map(String::as_str)) {
-            (Some("DROP"), Some("TABLE")) => {
+            (Some("DROP"), Some("TABLE" | "TABLES")) => {
                 let mut k = skip(2);
                 while let Some((name, next)) = name_at(k) {
                     changes.push(NameChange { table: name, column: None, new: None });
@@ -8341,7 +8463,7 @@ fn name_changes(sql: &str, d: Dialect) -> Vec<NameChange> {
                     k = next + 1;
                 }
             }
-            (Some("RENAME"), Some("TABLE")) => {
+            (Some("RENAME"), Some("TABLE" | "TABLES")) => {
                 let mut k = 2;
                 while let Some((table, next)) = name_at(k) {
                     let Some(((_, new), end)) = name_at(next + 1) else { break };
@@ -8368,13 +8490,21 @@ fn name_changes(sql: &str, d: Dialect) -> Vec<NameChange> {
                         starts.push(j + 1);
                     }
                 }
+                // SQL Server's `drop column a, b` says it once.
+                let mut dropping = false;
+                let first = changes.len();
                 for a in starts {
                     let word = |i| up.get(i).map(String::as_str);
                     let name = |i| name_at(i).map(|((_, n), _)| n);
+                    if d == Dialect::Sqlserver && dropping && word(a) != Some("CONSTRAINT") {
+                        changes.extend(name(if word(a) == Some("COLUMN") { a + 1 } else { a }).map(|column| NameChange { table: table.clone(), column: Some(column), new: None }));
+                        continue;
+                    }
                     let c = if word(a + 1) == Some("COLUMN") { a + 2 } else { a + 1 };
                     let rename = match word(a) {
                         Some("RENAME") => match word(a + 1) {
-                            Some("CONSTRAINT" | "INDEX" | "KEY") | None => continue,
+                            Some("CONSTRAINT") | None => continue,
+                            Some("INDEX" | "KEY") if d == Dialect::Mysql => continue,
                             Some("TO" | "AS") => Some((None, name(a + 2))),
                             Some(_) if word(c + 1) == Some("TO") => Some((name(c), name(c + 2))),
                             Some(_) => Some((None, name(a + 1))),
@@ -8399,9 +8529,14 @@ fn name_changes(sql: &str, d: Dialect) -> Vec<NameChange> {
                     let mut c = a + 1;
                     match up.get(c).map(String::as_str) {
                         Some("COLUMN") => c += 1,
-                        Some("CONSTRAINT" | "INDEX" | "KEY" | "PRIMARY" | "FOREIGN" | "CHECK" | "PARTITION" | "DEFAULT" | "IDENTITY" | "EXPRESSION" | "NOT") | None => continue,
+                        Some("CONSTRAINT") | None => continue,
+                        // A constraint's name alone on SQL Server, and on the others a column may be
+                        // named `key`.
+                        Some(_) if d == Dialect::Sqlserver => continue,
+                        Some("INDEX" | "KEY" | "PRIMARY" | "FOREIGN" | "CHECK" | "PARTITION") if d == Dialect::Mysql => continue,
                         _ => {}
                     }
+                    dropping = true;
                     while matches!(up.get(c).map(String::as_str), Some("IF" | "EXISTS")) {
                         c += 1;
                     }
@@ -8409,6 +8544,8 @@ fn name_changes(sql: &str, d: Dialect) -> Vec<NameChange> {
                         changes.push(NameChange { table: table.clone(), column: Some(column), new: None });
                     }
                 }
+                // Each action names the table and its columns as they were before the statement.
+                changes[first..].sort_by_key(|c| (c.column.is_none(), c.new.is_some()));
             }
             _ => {}
         }
@@ -8531,8 +8668,10 @@ fn columns_added(sql: &str, d: Dialect) -> Vec<((String, String), bool)> {
 
 /// A name as a statement or the catalog writes it, as the database keeps it: unquoted, a quoted
 /// one's doubled quotes made one; an unquoted Postgres name lowercased, as Postgres folds it.
-fn unquoted(name: &str, d: Dialect) -> String {
-    for q in ['"', '`'] {
+pub(crate) fn unquoted(name: &str, d: Dialect) -> String {
+    // SQLite takes a string where a name goes.
+    let quotes: &[char] = if d == Dialect::Sqlite { &['"', '`', '\''] } else { &['"', '`'] };
+    for &q in quotes {
         if name.len() >= 2 && name.starts_with(q) && name.ends_with(q) {
             return name[1..name.len() - 1].replace(&format!("{q}{q}"), &q.to_string());
         }
@@ -8549,8 +8688,7 @@ fn unquoted(name: &str, d: Dialect) -> String {
 
 /// A name as a check compares it: as Postgres keeps it, where `"Plan"` and `plan` are two columns;
 /// lowercased on MySQL and SQLite, whose column names are the same in any case.
-#[cfg(feature = "cli")]
-fn folded(name: &str, d: Dialect) -> String {
+pub(crate) fn folded(name: &str, d: Dialect) -> String {
     if d == Dialect::Postgres {
         name.to_string()
     } else {
@@ -9682,7 +9820,14 @@ pub async fn db_wipe(opts: &Options, in_ci: bool, log: Log<'_>) -> Result<i32, E
         return Ok(refuse(&[no_database(format!("There's {m}"))], log));
     }
     let mut db = Db::open(opts).await?;
-    let had = table_rows(&mut db).await.map(|counts| counts.values().filter(|n| **n > 0).count());
+    match refused_if_protected(&mut db, "reylo db wipe", log).await {
+        Ok(None) => {}
+        refused => {
+            db.close().await;
+            return refused.map(Option::unwrap_or_default);
+        }
+    }
+    let had = table_rows(&mut db).await.map(|counts| counts.of.values().filter(|n| **n > 0).count());
     let result = wipe_rows_on(&mut db).await;
     db.close().await;
     let tables = result?;
@@ -10726,7 +10871,10 @@ pub async fn db_reset(opts: &Options, in_ci: bool, log: Log<'_>) -> Result<i32, 
         Err(code) => return Ok(code),
     };
     swept_note(&server, swept, log);
-    let result = reset_on(&mut db, &mut server, opts, log).await;
+    let result = match refused_if_protected(&mut db, "reylo db reset", log).await {
+        Ok(None) => reset_on(&mut db, &mut server, opts, log).await,
+        refused => refused.map(Option::unwrap_or_default),
+    };
     db.close().await;
     server.close().await;
     result
@@ -10882,7 +11030,7 @@ async fn emptied(db: &mut Db, server: &mut Server, opts: &Options, log: Log<'_>)
                 "schema" => then.push(format!("drop schema if exists {}", r.text("name"))),
                 _ => {
                     if let Some(n) = db.rows(&format!("select count(*) as n from {}", r.text("name"))).await.ok().and_then(|n| n.first()?.text("n").parse().ok()) {
-                        counts.insert(format!("table {}", r.text("name")), n);
+                        counts.of.insert(format!("table {}", r.text("name")), n);
                     }
                     lost.push(format!("table {}", r.text("name")));
                 }
@@ -11414,7 +11562,7 @@ async fn read_target(db: &mut Db, declared: Option<&str>) -> Result<Target, Erro
     let mut indexes = Default::default();
     if db.dialect() == Dialect::Postgres {
         if let Some(sql) = declared {
-            crate::diff::postgres::declare(db, &mut schema, sql).await?;
+            crate::diff::postgres::declare(db, &mut schema, sql, None).await?;
         } else {
             crate::diff::postgres::replay_names(&mut schema, None);
         }
@@ -11442,7 +11590,7 @@ async fn rename_tables(db: &mut Db, current: &crate::diff::Schema, target: &Targ
             db.script(&more.iter().map(|s| format!("{s};")).collect::<Vec<_>>().join("\n")).await?;
             statements.extend(more);
         }
-        crate::diff::postgres::style_statements(db, &mut statements, &target.schema.verbatim).await?;
+        crate::diff::postgres::style_statements(db, &mut statements, current, &target.schema).await?;
     }
     Ok(statements)
 }
@@ -12580,7 +12728,7 @@ async fn settle(db: &mut Db, mut current: crate::diff::Schema, target: &Target, 
         let guessed: Vec<String> = plan.renames.iter().map(|r| r.0.clone()).collect();
         let paired: Vec<String> = plan.pairs.iter().map(|p| p.0.clone()).collect();
         let claimed: std::collections::BTreeSet<String> = plan.renamed.iter().map(|(_, new)| new.clone()).collect();
-        style(db, &mut plan, &target.schema).await?;
+        style(db, &mut plan, &current, &target.schema).await?;
         let mut narrowed: Vec<(String, String, String)> = narrowing.iter().zip(&plan.narrowings).map(|((id, why), (shown, _))| (id.clone(), shown.clone(), why.clone())).collect();
         let guess_owner = |id: &str| current.objects.get(id).and_then(|o| o.owner.clone()).filter(|t| guessed_tables.contains(t));
         let mut guesses = guesses;
@@ -12769,7 +12917,7 @@ async fn following_renames(db: &mut Db, now: &crate::diff::Schema, target: &Targ
             out.push(format!("alter sequence {} rename to {}", was.trim_start_matches("sequence "), bare(&is)));
         }
     }
-    crate::diff::postgres::style_statements(db, &mut out, &target.schema.verbatim).await?;
+    crate::diff::postgres::style_statements(db, &mut out, now, &target.schema).await?;
     Ok(out)
 }
 
@@ -12793,7 +12941,7 @@ async fn constraint_renames(db: &mut Db, now: &crate::diff::Schema, target: &Tar
         let Some(table) = owner.strip_prefix("table ") else { continue };
         out.push(format!("alter table {table} rename constraint {} to {}", crate::sql::last_written(id), crate::sql::last_written(new)));
     }
-    crate::diff::postgres::style_statements(db, &mut out, &target.schema.verbatim).await?;
+    crate::diff::postgres::style_statements(db, &mut out, now, &target.schema).await?;
     Ok(out)
 }
 
@@ -12836,7 +12984,7 @@ async fn columns_renamed_first(db: &mut Db, plan: &crate::diff::Plan, current: &
     now.live = live;
     let stated: Vec<(String, String)> = plan.renamed.iter().filter(|r| !first.contains(&r)).cloned().collect();
     let mut rest = crate::diff::plan_with(&now, &target.schema, alterer.as_ref(), &stated, dropped);
-    style(db, &mut rest, &target.schema).await?;
+    style(db, &mut rest, &now, &target.schema).await?;
     (rest.renames, rest.renamed, rest.pairs) = (plan.renames.clone(), plan.renamed.clone(), plan.pairs.clone());
     Ok(Some((ran, rest)))
 }
@@ -12945,9 +13093,9 @@ async fn draft_with(opts: &Options, files: &[Migration], schema_sql: &str, targe
         let mut moves = Vec::new();
         let mut moved: Option<Vec<String>> = None;
         if shadows.db(c).dialect() == Dialect::Postgres {
-            crate::diff::postgres::declare(shadows.db(a), &mut target, schema_sql).await?;
+            crate::diff::postgres::declare(shadows.db(a), &mut target, schema_sql, Some(&current)).await?;
             moves = crate::diff::postgres::moves(&current, &target);
-            crate::diff::postgres::style_statements(shadows.db(c), &mut moves, &target.verbatim).await?;
+            crate::diff::postgres::style_statements(shadows.db(c), &mut moves, &current, &target).await?;
             if !moves.is_empty() {
                 let file = Migration { name: "moves".into(), time: String::new(), path: PathBuf::new(), sql: moves.iter().map(|m| format!("{m};")).collect::<Vec<_>>().join("\n") };
                 run(shadows.db(c), &file).await?;
@@ -14698,13 +14846,13 @@ async fn unreadable_grants(db: &mut Db, opts: &Options, files: &[Migration], sch
 #[cfg(feature = "cli")]
 async fn plan_between(from: &mut Db, to: &mut Db, declared: Option<&str>) -> Result<crate::diff::Plan, Error> {
     let mut target = crate::diff::read(to).await?;
-    if let (Some(sql), Dialect::Postgres) = (declared, to.dialect()) {
-        crate::diff::postgres::declare(to, &mut target, sql).await?;
-    }
     let current = crate::diff::read(from).await?;
+    if let (Some(sql), Dialect::Postgres) = (declared, to.dialect()) {
+        crate::diff::postgres::declare(to, &mut target, sql, Some(&current)).await?;
+    }
     let alterer = crate::diff::alterer(from).await?;
     let mut plan = crate::diff::plan(&current, &target, alterer.as_ref());
-    style(from, &mut plan, &target).await?;
+    style(from, &mut plan, &current, &target).await?;
     Ok(plan)
 }
 
@@ -14714,6 +14862,80 @@ async fn plan_between(from: &mut Db, to: &mut Db, declared: Option<&str>) -> Res
 pub fn refused_in_ci(command: &str, log: Log<'_>) -> i32 {
     let problem = Problem::new("refused-in-ci", format!("CI is set, and {command} is for development databases")).fix("Test the migrations in CI", &["reylo migrate deploy --dry-run"]).fix("Run the migrations in CI", &["reylo migrate deploy"]);
     refuse(&[problem], log)
+}
+
+/// The refusal of a development command where the database is protected, printed: its exit code, or
+/// None where the command may run. It never says how to take the mark off, so that whoever meets it by
+/// mistake, a person or an agent, isn't handed the way around it.
+#[cfg(feature = "cli")]
+async fn refused_if_protected(db: &mut Db, command: &str, log: Log<'_>) -> Result<Option<i32>, Error> {
+    Ok(crate::protect::mark(db).await?.map(|mark| refuse(&[noted(Problem::new("protected", format!("This database is protected, and {command} is for development databases")), &mark)], log)))
+}
+
+/// `reylo db protect`: marks a database as protected ([`crate::protect`]), beside its history where it
+/// has one. On Postgres the mark takes none of the grants the database's default privileges make on a
+/// new table, as the history takes none ([`ensure_history`]).
+#[cfg(feature = "cli")]
+pub async fn db_protect(opts: &Options, log: Log<'_>) -> Result<i32, Error> {
+    if let Some(m) = missing(opts)? {
+        return Ok(refuse(&[no_database(format!("There's {m}"))], log));
+    }
+    let mut db = Db::open(opts).await?;
+    let result = protect_on(&mut db).await;
+    db.close().await;
+    let made = result?;
+    let url = connected_url(&opts.url);
+    log(&format!("{} {} {url}", paint("green", "✓"), if made { "Protected" } else { "Already protected:" }));
+    log(&note("Development commands refuse this database, and a deploy refuses a drop its migration doesn't state"));
+    set_result(serde_json::json!({ "protected": true, "made": made }));
+    Ok(0)
+}
+
+/// Makes the mark where there is none; whether it did.
+#[cfg(feature = "cli")]
+async fn protect_on(db: &mut Db) -> Result<bool, Error> {
+    if crate::protect::mark(db).await?.is_some() {
+        return Ok(false);
+    }
+    let history = history_table(db).await?;
+    let table = format!("{}{}", history.strip_suffix(HISTORY_TABLE).unwrap_or_default(), reylo_engine_core::history::PROTECTED_TABLE);
+    let ddl = crate::protect::ddl(db.dialect(), &table);
+    if db.dialect() != Dialect::Postgres {
+        db.exec(&ddl).await?;
+        return Ok(true);
+    }
+    db.exec("begin").await?;
+    let made = async {
+        db.exec(&ddl).await?;
+        revoke_granted(db, &table).await?;
+        db.exec("commit").await
+    }
+    .await;
+    if made.is_err() {
+        let _ = db.exec("rollback").await;
+    }
+    made.map(|()| true)
+}
+
+/// `reylo db unprotect`: takes that mark off, as on a copy of a protected database that is there to be
+/// developed on. Each note the mark held is printed, since it goes with it.
+#[cfg(feature = "cli")]
+pub async fn db_unprotect(opts: &Options, log: Log<'_>) -> Result<i32, Error> {
+    if let Some(m) = missing(opts)? {
+        return Ok(refuse(&[no_database(format!("There's {m}"))], log));
+    }
+    let mut db = Db::open(opts).await?;
+    let result = crate::protect::lift(&mut db).await;
+    db.close().await;
+    let lifted = result?;
+    let url = connected_url(&opts.url);
+    log(&format!("{} {} {url}", paint("green", "✓"), if lifted.is_some() { "Unprotected" } else { "Already unprotected:" }));
+    log(&note("Development commands can change this database, and a deploy runs any drop"));
+    for was in lifted.iter().flatten() {
+        log(&note(format!("Its note was: {was}")));
+    }
+    set_result(serde_json::json!({ "protected": false, "removed": lifted.is_some(), "notes": lifted.unwrap_or_default() }));
+    Ok(0)
 }
 
 /// `reylo migrate dev`: takes a development database to its migrations, whatever its
@@ -14735,7 +14957,10 @@ pub async fn dev(opts: &Options, in_ci: bool, log: Log<'_>) -> Result<i32, Error
         Ok(opened) => opened,
         Err(code) => return Ok(code),
     };
-    let result = dev_on(&mut db, &mut server, swept, opts, &format!("Applying to {}", connected_url(&opts.url)), log).await;
+    let result = match refused_if_protected(&mut db, "reylo migrate dev", log).await {
+        Ok(None) => dev_on(&mut db, &mut server, swept, opts, &format!("Applying to {}", connected_url(&opts.url)), log).await,
+        refused => refused.map(Option::unwrap_or_default),
+    };
     db.close().await;
     server.close().await;
     result
@@ -15613,7 +15838,7 @@ async fn scoped_change(db: &mut Db, history: &mut Db, explaining: &[crate::diff:
     let mut target = crate::diff::read(history).await.ok()?;
     // Undo a hotfix's explicit names, not unrelated names left by ordinary column renames.
     if let Some(sql) = hotfix.filter(|sql| db.dialect() == Dialect::Postgres && mentions_not_null_name(sql)) {
-        crate::diff::postgres::declare(db, &mut current, sql).await.ok()?;
+        crate::diff::postgres::declare(db, &mut current, sql, Some(&target)).await.ok()?;
         crate::diff::postgres::replay_names(&mut target, Some(&current));
     }
     let ids: std::collections::BTreeSet<String> = current.objects.keys().chain(target.objects.keys()).cloned().collect();
@@ -15653,9 +15878,9 @@ async fn scoped_change(db: &mut Db, history: &mut Db, explaining: &[crate::diff:
     if !undo.unmakeable.is_empty() {
         return None;
     }
-    style(db, &mut undo, &target).await.ok()?;
+    style(db, &mut undo, &current, &target).await.ok()?;
     let mut change = crate::diff::plan(&target, &current, alterer.as_ref());
-    style(db, &mut change, &current).await.ok()?;
+    style(db, &mut change, &target, &current).await.ok()?;
     let statements: Vec<String> = undo.runnable().map(|s| crate::diff::ended(s)).collect();
     let lost: Vec<String> = undo.losses.iter().chain(undo.narrowings.iter().map(|(column, _)| column)).map(|l| shown_id(l)).collect();
     (!statements.is_empty() && !change.statements.is_empty()).then(|| (change.sql(), statements, lost))
@@ -15974,7 +16199,10 @@ async fn db_push_as(opts: &Options, in_ci: bool, push: &Push, asked: &Asked, log
         Ok(opened) => opened,
         Err(code) => return Ok(code),
     };
-    let result = db_push_on(&mut db, &mut server, swept, opts, push, asked, log).await;
+    let result = match refused_if_protected(&mut db, &asked.head, log).await {
+        Ok(None) => db_push_on(&mut db, &mut server, swept, opts, push, asked, log).await,
+        refused => refused.map(Option::unwrap_or_default),
+    };
     db.close().await;
     server.close().await;
     result
@@ -16337,18 +16565,37 @@ fn statement_row(statement: &str, log: Log<'_>) {
     }
 }
 
-/// The rows of each of the database's tables, by table id.
+/// How many rows each of a database's tables has.
 #[cfg(feature = "cli")]
-async fn table_rows(db: &mut Db) -> Result<std::collections::BTreeMap<String, u64>, Error> {
+#[derive(Default)]
+struct TableRows {
+    /// By table id.
+    of: BTreeMap<String, u64>,
+    /// On Postgres, the first schema of the search_path, which a plan's losses may leave out.
+    first: String,
+}
+
+#[cfg(feature = "cli")]
+impl TableRows {
+    /// The rows of the table a plan's loss names.
+    fn get(&self, loss: &str) -> Option<u64> {
+        self.of.get(loss).or_else(|| self.of.get(&loss.replacen(' ', &format!(" {}.", self.first), 1))).copied()
+    }
+}
+
+/// The rows of each of the database's tables.
+#[cfg(feature = "cli")]
+async fn table_rows(db: &mut Db) -> Result<TableRows, Error> {
     let schema = crate::diff::read(db).await?;
-    // By the id a plan's losses name it by: on Postgres, without the first schema of the search_path.
-    let first = if db.dialect() == Dialect::Postgres { format!(" {}.", crate::diff::postgres::first_schema(db).await?) } else { String::new() };
-    let mut out = std::collections::BTreeMap::new();
+    let mut out = TableRows::default();
+    if db.dialect() == Dialect::Postgres {
+        out.first = crate::diff::postgres::first_schema(db).await?;
+    }
     for o in schema.objects.values().filter(|o| o.kind == Some(crate::diff::Kind::Table) && !o.extra.iter().any(|l| l.starts_with("shape foreign"))) {
         let Some(name) = o.drop.first().and_then(|d| d.strip_prefix("drop table ")) else { continue };
         if let Ok(rows) = db.rows(&format!("select count(*) as n from {name}")).await {
             if let Some(n) = rows.first().and_then(|r| r.get("n")).and_then(|n| n.parse().ok()) {
-                out.insert(if first.is_empty() { o.id.clone() } else { o.id.replacen(&first, " ", 1) }, n);
+                out.of.insert(o.id.clone(), n);
             }
         }
     }
@@ -16357,7 +16604,7 @@ async fn table_rows(db: &mut Db) -> Result<std::collections::BTreeMap<String, u6
 
 /// The line saying what a plan drops, under the row it belongs to, if it drops anything.
 #[cfg(feature = "cli")]
-fn dropped_row(plan: &crate::diff::Plan, counts: &std::collections::BTreeMap<String, u64>, log: Log<'_>) {
+fn dropped_row(plan: &crate::diff::Plan, counts: &TableRows, log: Log<'_>) {
     if let Some(dropped) = dropped_items(plan, counts) {
         log(&format!("    {} {dropped}", paint("yellow", "!")));
     }
@@ -16366,12 +16613,12 @@ fn dropped_row(plan: &crate::diff::Plan, counts: &std::collections::BTreeMap<Str
 /// What a plan drops, as one phrase: each table with how many rows it held where `counts` holds any,
 /// and each column ("Dropped tags (3 rows) and users.bio"); many empty tables, counted.
 #[cfg(feature = "cli")]
-fn dropped_items(plan: &crate::diff::Plan, counts: &std::collections::BTreeMap<String, u64>) -> Option<String> {
+fn dropped_items(plan: &crate::diff::Plan, counts: &TableRows) -> Option<String> {
     if plan.losses.is_empty() {
         return None;
     }
     let tables = plan.losses.iter().filter(|l| l.starts_with("table ")).count();
-    if tables > 2 && tables == plan.losses.len() && plan.losses.iter().all(|l| counts.get(l).copied().unwrap_or(0) == 0) {
+    if tables > 2 && tables == plan.losses.len() && plan.losses.iter().all(|l| counts.get(l).unwrap_or(0) == 0) {
         return Some(format!("Dropped {tables} tables, none with rows"));
     }
     let what: Vec<String> = plan
@@ -16379,7 +16626,7 @@ fn dropped_items(plan: &crate::diff::Plan, counts: &std::collections::BTreeMap<S
         .iter()
         .map(|l| {
             let name = shown_id(l);
-            match counts.get(l).copied() {
+            match counts.get(l) {
                 Some(1) => format!("{name} (1 row)"),
                 Some(n) if n > 1 => format!("{name} ({n} rows)"),
                 _ => name.to_string(),

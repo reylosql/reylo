@@ -6,6 +6,7 @@
 //! `smalldatetime` one of tick 60, `datetimeoffset` a zoned date and time of offsets alone, and
 //! `hierarchyid`, `sql_variant` and the spatial types opaque.
 
+use reylo_engine_core::limits::tick;
 use reylo_engine_core::types::{BytesType, Bounds, DateTimeType, DecimalType, Kind, Size, SizeUnit, StringType, TimeType, Type, XmlType, ZonedDateTimeType};
 
 /// What a describe says of a type: the name with its arguments as the server writes it
@@ -27,6 +28,17 @@ pub fn binding(d: &Described) -> Option<(u32, &'static str)> {
         "nchar" | "nvarchar" | "sysname" => Some((bytes / 2, "nvarchar(max)")),
         "char" | "varchar" => Some((bytes, "varchar(max)")),
         "binary" | "varbinary" => Some((bytes, "varbinary(max)")),
+        _ => None,
+    }
+}
+
+/// How many digits of a second a date and time type is declared with, where it takes any: 3 for a
+/// `datetime`, though it holds not every one, and none for a `smalldatetime`, which holds no second.
+pub fn digits(d: &Described) -> Option<u32> {
+    match base_name(&d.name).as_str() {
+        "time" | "datetime2" | "datetimeoffset" => Some(d.scale),
+        "datetime" => Some(3),
+        "smalldatetime" => Some(0),
         _ => None,
     }
 }
@@ -72,15 +84,6 @@ pub fn of(d: &Described) -> Type {
 /// The type's name without its arguments, lowercased: `decimal` of `decimal(10,2)`.
 pub fn base_name(name: &str) -> String {
     name.split('(').next().unwrap_or(name).trim().to_ascii_lowercase()
-}
-
-/// The smallest step of a time with `scale` digits after the second, in lowest terms.
-fn tick(scale: u32) -> String {
-    if scale == 0 {
-        "1".into()
-    } else {
-        format!("1/{}", 10u64.pow(scale.min(9)))
-    }
 }
 
 fn money(precision: u32, min: &str, max: &str) -> Type {

@@ -766,11 +766,12 @@ impl Conversion {
     }
 }
 
-/// A call [`Expr::Call`] reads: its arguments, each read once, and what holds of it where the
-/// check resolves it to the built-in.
+/// A call [`Expr::Call`] reads: its arguments, each read once, and what holds of it where every
+/// check resolves to the built-in: one, or for a list or a range each comparison it makes of them
+/// (`x IN (a, b)`).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Call {
-    pub check: Check,
+    pub checks: Vec<Check>,
     pub args: Vec<Expr>,
     pub claim: Claim,
 }
@@ -801,7 +802,8 @@ pub struct Trusted {
     pub otherwise: Expr,
 }
 
-/// Whether a call of `name` over these operands resolves to the built-in ([`Trust::resolves`]).
+/// Whether a call of `name` over these operands resolves to the built-in ([`Trust::resolves`]), or to a
+/// comparison of an extension's that is NULL only for a NULL as well ([`crate::resolution::Overloads::is_total`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Check {
     kind: Kind,
@@ -842,7 +844,7 @@ impl Check {
                 Arg::Of(e) => typed(resolve(e, leaves).type_oid),
             })
             .collect();
-        overloads.0.resolve(self.kind, &self.name, &operands)
+        overloads.0.resolve(self.kind, &self.name, &operands).or_else(|| overloads.0.is_total(self.kind, &self.name, &operands).then_some(Some(oid::BOOL)))
     }
 
     fn reads_leaf(&self) -> bool {
@@ -869,7 +871,8 @@ impl Call {
 
     /// The fact of the call over its arguments' facts, where the check holds.
     fn over(&self, facts: &[Fact], leaves: Option<&[DescribedColumn]>) -> Option<Fact> {
-        let result = self.check.resolve(facts, leaves)?;
+        let results: Vec<Option<u32>> = self.checks.iter().map(|check| check.resolve(facts, leaves)).collect::<Option<_>>()?;
+        let result = results.first().copied().flatten();
         Some(match &self.claim {
             Claim::Every(first, ty) => {
                 let read = &facts[..first.unwrap_or(facts.len()).min(facts.len())];
@@ -1415,6 +1418,8 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns) -> P
         // around it proves: a strict WHERE on it, or that it is a table's whole row.
         let claim = match val.node.as_ref() {
             Some(NodeEnum::ColumnRef(c)) => scope.as_ref().and_then(|scope| scope.column(c, val, &mut reader)),
+            // [`quantified_subqueries`] settles it whole.
+            Some(NodeEnum::SubLink(s)) if dialect == Dialect::Postgres && quantified(s) => Some(Expr::Unknown),
             _ => Some(reader.read(val)),
         };
         // A grouping key is NULL in the rows a grouping set leaves it out of, whatever it is.
@@ -3867,7 +3872,7 @@ impl Reader<'_> {
             (Dialect::Postgres, "array_remove", 2) if self.trust.builtin("array_remove") => {
                 let args = self.args(f, projection);
                 let claim = Claim::Removed(null_through_casts(&f.args[1], self.trust));
-                self.converted(Expr::Call(Box::new(Call { check: Check::builtin(), args, claim })), &f.args.iter().collect::<Vec<_>>(), |_| Role::Converted)
+                self.converted(Expr::Call(Box::new(Call { checks: vec![Check::builtin()], args, claim })), &f.args.iter().collect::<Vec<_>>(), |_| Role::Converted)
             }
             (Dialect::Postgres, "array_append" | "array_prepend", 2) if self.trust.builtin(&name) => Expr::Every(self.args(f, projection), Ty::Appends),
             (Dialect::Postgres, n, _) if POSTGRES_TOTAL.contains(&n) && self.trust.builtin(n) => {
@@ -4099,21 +4104,27 @@ impl Reader<'_> {
     /// where a comparison is and none decides it, so non-null where `x` and every item are.
     fn in_list(&mut self, a: &protobuf::AExpr) -> Expr {
         let (Some(op), Some(left), Some(NodeEnum::List(list))) = (builtin_name(&a.name), a.lexpr.as_deref(), a.rexpr.as_deref().and_then(|r| r.node.as_ref())) else { return Expr::Unknown };
-        if list.items.is_empty() || !matches!(op.as_str(), "=" | "<>") || self.trust.checked(&op) {
+        let row = |n: &Node| matches!(n.node, Some(NodeEnum::RowExpr(_)));
+        let rows = row(left) || list.items.iter().any(row);
+        let shadowed = self.trust.checked(&op);
+        if list.items.is_empty() || !matches!(op.as_str(), "=" | "<>") || (shadowed && (rows || self.dialect != Dialect::Postgres)) {
             return Expr::Unknown;
         }
         let mut operands = self.compared(left);
         for item in &list.items {
             operands.extend(self.compared(item));
         }
-        let read = Expr::Every(operands, Ty::Is(oid::BOOL));
         // Postgres converts the items to the common type of `x` and them, compared with `x` as it
         // is ([`Conversion`]); a row compares field by field.
-        let row = |n: &Node| matches!(n.node, Some(NodeEnum::RowExpr(_)));
-        if row(left) || list.items.iter().any(row) {
-            return read;
+        if rows {
+            return Expr::Every(operands, Ty::Is(oid::BOOL));
         }
         let nodes: Vec<&Node> = [left].into_iter().chain(&list.items).collect();
+        let read = match shadowed {
+            // That type is `x`'s or one of the items', so `x` is compared with a value of it.
+            true => self.shadowed_comparisons((0..nodes.len()).map(|at| (if op == "=" { "=" } else { "<>" }, 0, at)), &nodes, operands),
+            false => Expr::Every(operands, Ty::Is(oid::BOOL)),
+        };
         self.converted(read, &nodes, |at| if at == 0 { Role::Beside } else { Role::Converted })
     }
 
@@ -4121,8 +4132,19 @@ impl Reader<'_> {
     /// `SYMMETRIC` forms the same both ways round: non-null where all three are.
     fn between(&mut self, a: &protobuf::AExpr) -> Expr {
         let (Some(left), Some(NodeEnum::List(list))) = (a.lexpr.as_deref(), a.rexpr.as_deref().and_then(|r| r.node.as_ref())) else { return Expr::Unknown };
-        if list.items.len() != 2 || ["<", ">", "<=", ">="].iter().any(|o| self.trust.checked(o)) {
+        if list.items.len() != 2 {
             return Expr::Unknown;
+        }
+        if ["<", ">", "<=", ">="].iter().any(|o| self.trust.checked(o)) {
+            let row = |n: &Node| matches!(n.node, Some(NodeEnum::RowExpr(_)));
+            if row(left) || list.items.iter().any(row) || self.dialect != Dialect::Postgres {
+                return Expr::Unknown;
+            }
+            let inside = [protobuf::AExprKind::AexprBetween as i32, protobuf::AExprKind::AexprBetweenSym as i32].contains(&a.kind);
+            let ops = if inside { [">=", "<="] } else { ["<", ">"] };
+            let nodes = [left, &list.items[0], &list.items[1]];
+            let args = nodes.iter().map(|n| self.read(n)).collect();
+            return self.shadowed_comparisons(ops.into_iter().flat_map(|op| [(op, 0, 1), (op, 0, 2)]), &nodes, args);
         }
         let mut operands = self.compared(left);
         for item in &list.items {
@@ -4154,6 +4176,16 @@ impl Reader<'_> {
         }
         // `ARRAY(SELECT …)` is an array whatever the subquery returns: empty for no rows.
         let array = s.sub_link_type == protobuf::SubLinkType::ArraySublink as i32;
+        // `x IN (SELECT …)` is a value the leaf probe reads as a target of its own, which its subquery
+        // and `x` settle ([`quantified_subqueries`]).
+        if quantified(s) && !(self.untested && self.aggregating == 0) {
+            if let Some(leaves) = self.leaves.as_mut().filter(|_| self.dialect == Dialect::Postgres) {
+                let node = Node { node: Some(NodeEnum::SubLink(Box::new(s.clone()))) };
+                leaves.push(node.clone());
+                self.sources.push(node);
+                return Expr::Leaf(leaves.len() - 1);
+            }
+        }
         if !array && s.sub_link_type != protobuf::SubLinkType::ExprSublink as i32 {
             return Expr::Unknown;
         }
@@ -4968,6 +5000,70 @@ pub fn scalar_subqueries(sql: &str) -> Option<Vec<Option<(String, String)>>> {
     })).as_ref().clone()
 }
 
+/// Whether a subquery is compared with a value, `x IN (SELECT …)` or `x op ANY` or `ALL (SELECT …)`.
+pub(crate) fn quantified(s: &protobuf::SubLink) -> bool {
+    [protobuf::SubLinkType::AnySublink as i32, protobuf::SubLinkType::AllSublink as i32].contains(&s.sub_link_type)
+}
+
+/// Per target of a SELECT that is `x op ANY (SELECT …)` or `ALL (SELECT …)` whole, IN among them, the
+/// comparison of `x` with each value of the subquery, as a statement over the statement's own FROM and
+/// WHERE. The target ORs or ANDs those comparisons, and is true or false over none (`ExecScanSubPlan`),
+/// so it is NULL in no row where not one of them is. [`places`] puts each in its column. `None` as for
+/// [`array_subqueries`].
+pub fn quantified_subqueries(sql: &str) -> Option<Vec<Option<String>>> {
+    kept("infer::quantified_subqueries", sql, || crate::stack::run(|| {
+        let parsed = crate::stack::view(sql).ok()?;
+        let Some(NodeEnum::SelectStmt(select)) = parsed.protobuf.stmts.first()?.stmt.as_deref()?.node.as_ref() else { return None };
+        if set_kind(select).is_some() || !select.values_lists.is_empty() || select.group_clause.iter().any(|g| matches!(g.node, Some(NodeEnum::GroupingSet(_)))) {
+            return None;
+        }
+        let compared = |s: &protobuf::SubLink| -> Option<String> {
+            const ARM: &str = "reylo_arm";
+            let node = |node: NodeEnum| Node { node: Some(node) };
+            let name = |name: String| node(NodeEnum::String(protobuf::String { sval: name }));
+            let test = s.testexpr.as_deref()?;
+            let fields = match test.node.as_ref()? {
+                NodeEnum::RowExpr(row) => row.args.len(),
+                _ => 1,
+            };
+            let names: Vec<String> = (0..fields).map(|i| format!("{ARM}_{i}")).collect();
+            let mut read: Vec<Node> = names.iter().map(|column| node(NodeEnum::ColumnRef(protobuf::ColumnRef { fields: vec![name(ARM.into()), name(column.clone())], location: -1 }))).collect();
+            let value = match test.node.as_ref()? {
+                NodeEnum::RowExpr(row) => node(NodeEnum::RowExpr(Box::new(protobuf::RowExpr { args: read, ..(**row).clone() }))),
+                _ => read.pop()?,
+            };
+            let comparison = protobuf::AExpr {
+                kind: protobuf::AExprKind::AexprOp as i32,
+                name: if s.oper_name.is_empty() { vec![name("=".into())] } else { s.oper_name.clone() },
+                lexpr: Some(Box::new(test.clone())),
+                rexpr: Some(Box::new(value)),
+                location: -1,
+                ..Default::default()
+            };
+            let arm = protobuf::RangeSubselect { lateral: true, subquery: s.subselect.clone(), alias: Some(protobuf::Alias { aliasname: ARM.into(), colnames: names.into_iter().map(name).collect() }) };
+            let probe = SelectStmt {
+                target_list: vec![node(NodeEnum::ResTarget(Box::new(protobuf::ResTarget { val: Some(Box::new(node(NodeEnum::AExpr(Box::new(comparison))))), ..Default::default() })))],
+                from_clause: select.from_clause.iter().cloned().chain([node(NodeEnum::RangeSubselect(Box::new(arm)))]).collect(),
+                where_clause: select.where_clause.clone(),
+                ..Default::default()
+            };
+            arm_text(parsed.protobuf.version, &probe, select.with_clause.as_ref())
+        };
+        select
+            .target_list
+            .iter()
+            .map(|target| {
+                let Some(NodeEnum::ResTarget(target)) = target.node.as_ref() else { return None };
+                match target.val.as_deref()?.node.as_ref()? {
+                    _ if spreads(target.val.as_deref()?) => Some(None),
+                    NodeEnum::SubLink(s) if quantified(s) => Some(compared(s)),
+                    _ => Some(None),
+                }
+            })
+            .collect()
+    })).as_ref().clone()
+}
+
 /// Per target of a SELECT, what reads the subquery of one that is `ARRAY(SELECT …)` over the
 /// statement's FROM, whose elements are that subquery's one column; [`places`] puts each in its
 /// column. `None` for a set operation or a `VALUES`, and for a statement that groups by grouping
@@ -5533,7 +5629,17 @@ impl Reader<'_> {
     fn shadowed_call(&self, kind: Kind, name: &str, nodes: &[&Node], args: Vec<Expr>, claim: Claim) -> Expr {
         let operands = nodes.iter().enumerate().map(|(i, n)| self.fixed(n).map_or(Arg::At(i), Arg::Fixed)).collect();
         match self.trust.check(kind, name, operands) {
-            Some(check) => Expr::Call(Box::new(Call { check, args, claim })),
+            Some(check) => Expr::Call(Box::new(Call { checks: vec![check], args, claim })),
+            None => Expr::Unknown,
+        }
+    }
+
+    /// What is a boolean of the comparisons `pairs` names, each of two of `nodes` by their places, of an
+    /// operator a user also defined: non-null where every one of `args`, what the nodes give, is.
+    fn shadowed_comparisons(&self, pairs: impl Iterator<Item = (&'static str, usize, usize)>, nodes: &[&Node], args: Vec<Expr>) -> Expr {
+        let operand = |at: usize| self.fixed(nodes[at]).map_or(Arg::At(at), Arg::Fixed);
+        match pairs.map(|(op, l, r)| self.trust.check(Kind::Infix, op, vec![operand(l), operand(r)])).collect() {
+            Some(checks) => Expr::Call(Box::new(Call { checks, args, claim: Claim::Every(None, Ty::Is(oid::BOOL)) })),
             None => Expr::Unknown,
         }
     }
@@ -5754,6 +5860,26 @@ pub(crate) fn strict_all(node: &Node) -> Vec<Strict> {
         }
     };
     match node.node.as_ref() {
+        // A searched CASE whose only non-NULL result is an explicit TRUE can
+        // pass only under its WHEN. A typed NULL could be converted by a cast.
+        Some(NodeEnum::CaseExpr(c)) if c.arg.is_none() && c.defresult.as_deref().is_none_or(is_null_constant) => {
+            let mut passing = None;
+            for arm in &c.args {
+                let Some(NodeEnum::CaseWhen(w)) = arm.node.as_ref() else { return test_nulls_with(node) };
+                if w.result.as_deref().is_some_and(is_null_constant) {
+                    continue;
+                }
+                if passing.is_some() || !w.result.as_deref().is_some_and(is_true) {
+                    return test_nulls_with(node);
+                }
+                passing = w.expr.as_deref();
+            }
+            let mut found = test_nulls_with(node);
+            if let Some(when) = passing {
+                found.extend(strict_all(when));
+            }
+            found
+        }
         Some(NodeEnum::BoolExpr(b)) if b.boolop == protobuf::BoolExprType::AndExpr as i32 => b.args.iter().flat_map(strict_all).collect(),
         Some(NodeEnum::BoolExpr(b)) if b.boolop == protobuf::BoolExprType::OrExpr as i32 => {
             let mut arms = b.args.iter().map(strict_all);
@@ -5861,34 +5987,58 @@ fn test_nulls_with(node: &Node) -> Vec<Strict> {
     found.into_iter().map(|claim| claim.calling(Kind::Cast, "bool", vec![node.clone()])).collect()
 }
 
+/// The columns a stored expression answers NULL for, where the server says every function it runs is
+/// strict: the column itself, and through any operator, function or cast, every column an operand
+/// answers NULL for, and through a CASE, every column each of its results answers NULL for.
+pub(crate) fn nulls_with(node: &Node) -> Vec<Vec<String>> {
+    answering_with(node, true).into_iter().filter(|s| s.expr.is_none()).map(|s| s.column).collect()
+}
+
 /// The columns an expression answers NULL for: the column itself, and through a built-in strict
 /// operator ([`POSTGRES_STRICT_OPERATORS`]), a strict function ([`POSTGRES_STRICT`]) or a cast to
 /// a built-in type, every column an operand answers NULL for, and through a CASE, every column
-/// each of its results answers NULL for.
-pub(crate) fn nulls_with(node: &Node, trust: &Trust) -> Vec<Strict> {
-    // pg_get_expr prints a generated column's NULL with its resolved type.
-    answering_with(node, &|arm| null_through_casts(arm, trust)).into_iter().filter(|s| s.expr.is_none()).collect()
-}
-
-/// The columns an expression answers NULL for, as [`nulls_with`] reads them, and the expressions
-/// on the way to them, itself among them: each is NULL wherever the expression is not.
+/// each of its results answers NULL for. And the expressions on the way to them, itself among
+/// them: each is NULL wherever the expression is not.
 pub(crate) fn answering(node: &Node) -> Vec<Strict> {
-    // In a query, even a typed NULL can become a value on conversion to the CASE's common type.
-    answering_with(node, &is_null_constant)
+    answering_with(node, false)
 }
 
-fn answering_with(node: &Node, null_arm: &dyn Fn(&Node) -> bool) -> Vec<Strict> {
+/// [`answering`], or with `strict`, where every operator, function and cast of the expression is
+/// strict for certain, so that no claim rests on which one a name reaches ([`nulls_with`]).
+fn answering_with(node: &Node, strict: bool) -> Vec<Strict> {
     let mut out: Vec<Strict> = match node.node.as_ref() {
         Some(NodeEnum::ColumnRef(_) | NodeEnum::AConst(_) | NodeEnum::ParamRef(_)) | None => Vec::new(),
         Some(_) => vec![Strict { column: Vec::new(), expr: Some(node.clone()), calls: Vec::new() }],
     };
-    out.extend(reaching(node, null_arm));
+    out.extend(reaching(node, strict));
     out
 }
 
+/// What an expression casts, or the expression itself where it is no cast.
+fn under_casts(node: &Node) -> &Node {
+    match node.node.as_ref() {
+        Some(NodeEnum::TypeCast(cast)) => cast.arg.as_deref().map_or(node, under_casts),
+        _ => node,
+    }
+}
+
 /// What [`answering`] reads beneath an expression.
-fn reaching(node: &Node, null_arm: &dyn Fn(&Node) -> bool) -> Vec<Strict> {
-    let answering = |arg: &Node| answering_with(arg, null_arm);
+fn reaching(node: &Node, strict: bool) -> Vec<Strict> {
+    let answering = |arg: &Node| answering_with(arg, strict);
+    if strict {
+        // Each argument as the call takes it: a variadic call's, which the server prints as one
+        // `ARRAY[…]`, is an array no NULL in it makes NULL, and the walk ends at it.
+        let given: Vec<&Node> = match node.node.as_ref() {
+            Some(NodeEnum::AExpr(e)) if e.kind == protobuf::AExprKind::AexprOp as i32 => e.lexpr.iter().chain(&e.rexpr).map(|o| &**o).collect(),
+            Some(NodeEnum::FuncCall(f)) => f.args.iter().collect(),
+            Some(NodeEnum::NamedArgExpr(n)) => n.arg.as_deref().into_iter().collect(),
+            Some(NodeEnum::TypeCast(t)) => t.arg.as_deref().into_iter().collect(),
+            _ => Vec::new(),
+        };
+        if !given.is_empty() {
+            return given.into_iter().flat_map(answering).collect();
+        }
+    }
     match node.node.as_ref() {
         Some(NodeEnum::ColumnRef(c)) => {
             let fields: Option<Vec<String>> = c.fields.iter().map(|f| match f.node.as_ref() {
@@ -5919,7 +6069,9 @@ fn reaching(node: &Node, null_arm: &dyn Fn(&Node) -> bool) -> Vec<Strict> {
                 }
             }
             results.extend(c.defresult.as_deref());
-            let each: Vec<Vec<Strict>> = results.into_iter().filter(|r| !null_arm(r)).map(answering).collect();
+            // In a query, even a typed NULL can become a value on conversion to the CASE's common type.
+            let null_result = |r: &Node| is_null_constant(if strict { under_casts(r) } else { r });
+            let each: Vec<Vec<Strict>> = results.into_iter().filter(|r| !null_result(r)).map(answering).collect();
             let Some((first, rest)) = each.split_first() else { return Vec::new() };
             first
                 .iter()

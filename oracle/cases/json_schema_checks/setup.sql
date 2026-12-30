@@ -59,3 +59,9 @@ alter table maybes add constraint old_schema check (jsonb_matches_schema('{"type
 create table sizes (id int primary key, s jsonb not null check (jsonb_matches_schema('{"anyOf": [{"type": "object", "properties": {"w": {"type": "integer"}, "h": {"type": "integer"}}, "required": ["w", "h"], "additionalProperties": false}, {"enum": ["auto", null]}]}', s)));
 insert into sizes values (1, '"auto"'), (2, '{"w": 2, "h": 3}'), (3, 'null');
 create view doc_view as select id, doc from docs;
+-- A 64-bit integer beside other numbers stays apart from them, since a client must not round it.
+create table wide (id int primary key, n jsonb not null check (jsonb_matches_schema('{"type":"object","properties":{"amount":{"anyOf":[{"type":"number"},{"type":"integer","format":"int64"}]},"key":{"anyOf":[{"type":"integer"},{"type":"integer","format":"int64"}]}},"required":["amount","key"]}', n)));
+insert into wide values (1, '{"amount": 1.5, "key": 9007199254740993}'), (2, '{"amount": 9007199254740993, "key": -1}');
+-- Two CHECKs of one schema but for its formats: a parameter written to both has the formats of each.
+create table copies (id int primary key, a jsonb not null check (jsonb_matches_schema('{"type":"object","properties":{"at":{"type":"string","format":"date-time"},"customer":{"type":"integer"}},"required":["at","customer"]}', a)), b jsonb not null check (jsonb_matches_schema('{"type":"object","properties":{"at":{"type":"string"},"customer":{"type":"integer","format":"int64"}},"required":["at","customer"]}', b)));
+insert into copies values (1, '{"at": "2026-12-29T00:00:00Z", "customer": 1}', '{"at": "noon", "customer": 9007199254740993}');

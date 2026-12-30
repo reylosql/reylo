@@ -2,7 +2,7 @@
 // that a module imports the ones its statement uses (src/module.ts). What tedious gives of a date
 // or a time, and takes for one, is its driver's to say (src/drivers-sqlserver.ts).
 import type { Read, Write } from "./statement.ts";
-import { DecodeError, describe, writeJson } from "./values.ts";
+import { bytesOf, DecodeError, describe, writeJson } from "./values.ts";
 import { refuse } from "./writers.ts";
 
 /** A `bigint` as a BigInt, from its digits. */
@@ -12,6 +12,16 @@ export const readBigInteger: Read = (v) => (typeof v === "string" || typeof v ==
 export const readDecimal: Read = (v, name) => {
   if (typeof v === "string") return v;
   throw new DecodeError(`Column "${name}" is a SQL Server decimal, which tedious gave as ${describe(v)}: Reylo returns its exact text, which tedious gives with the pool's options.decimalAsString set to true.`);
+};
+
+/** The bytes a document holds as SQL Server writes them there, in base64. */
+export const readWrittenBytes: Read = (v) => bytesOf(v, "base64");
+
+/** A date and time or a time a document holds, where SQL Server leaves out a fraction of zeros and writes a zero offset as `Z`: with the `digits` its type has, and `+00:00`, as a column has them. */
+export const readWrittenTime = (v: string, _?: string, digits = 0): string => {
+  const end = v.charCodeAt(2) === 58 ? 8 : 19;
+  const text = digits === 0 || v.charCodeAt(end) === 46 ? v : `${v.slice(0, end)}.${"0".repeat(digits)}${v.slice(end)}`;
+  return text.endsWith("Z") ? `${text.slice(0, -1)}+00:00` : text;
 };
 
 /** A document from its text: one the statement built with `for json`, or a `json` column. */

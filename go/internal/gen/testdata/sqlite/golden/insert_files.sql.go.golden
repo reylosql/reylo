@@ -6,7 +6,7 @@ import (
 	"context"
 )
 
-const insertFilesSQL = `insert into files ("id", "body", "size") SELECT "reylo.e".value ->> '$."id"', CASE WHEN json_type("reylo.e".value, '$."body"') IS NOT NULL THEN unhex("reylo.e".value ->> '$."body"') ELSE (x'00') END, CASE WHEN json_type("reylo.e".value, '$."size"') IS NOT NULL THEN "reylo.e".value ->> '$."size"' ELSE (1.5) END FROM json_each(?) AS "reylo.e" WHERE true ORDER BY "reylo.e".key`
+const insertFilesSQL = `insert into files ("id", "body", "size") SELECT coalesce("reylo.e".value ->> '$."id"', json('null for a not null member')), CASE WHEN json_type("reylo.e".value, '$."body"') IS NOT NULL THEN coalesce(unhex("reylo.e".value ->> '$."body"'), json('null for a not null member')) ELSE (x'00') END, CASE WHEN json_type("reylo.e".value, '$."size"') IS NOT NULL THEN coalesce("reylo.e".value ->> '$."size"', json('null for a not null member')) ELSE (1.5) END FROM json_each(?) AS "reylo.e" WHERE true ORDER BY "reylo.e".key`
 
 // InsertFilesQuery is the statement in insert_files.sql, with its parameters.
 type InsertFilesQuery struct {
@@ -30,7 +30,7 @@ func (r InsertFilesFile) reyloMembers() []reyloMember {
 
 // Run runs the statement and returns the number of rows it changed.
 func (q InsertFilesQuery) Run(ctx context.Context, db DBTX) (int64, error) {
-	res, err := db.ExecContext(ctx, insertFilesSQL, reyloRowsArg("insert_files.sql: parameter :files", reyloOrEmpty(q.Files), false))
+	res, err := db.ExecContext(ctx, insertFilesSQL, reyloNamed("insert_files.sql: parameter :files", reyloRowsArg(reyloOrEmpty(q.Files), false)))
 	if err != nil {
 		return 0, err
 	}

@@ -6,7 +6,7 @@ import (
 	"context"
 )
 
-const upsertUsersRowsSQL = "insert into users (`email`, `name`, `avatar`) SELECT n.`email`, n.`name`, n.`avatar` FROM (SELECT `reylo.j`.`reylo.n`, `reylo.j`.`email` COLLATE utf8mb4_0900_ai_ci AS `email`, `reylo.j`.`name` COLLATE utf8mb4_0900_ai_ci AS `name`, UNHEX(`reylo.j`.`avatar`) AS `avatar` FROM JSON_TABLE(?, '$[*]' COLUMNS (`reylo.n` FOR ORDINALITY, `email` varchar(255) CHARACTER SET utf8mb4 PATH '$.\"email\"' ERROR ON ERROR, `name` varchar(100) CHARACTER SET utf8mb4 PATH '$.\"name\"' ERROR ON ERROR, `avatar` longtext PATH '$.\"avatar\"' ERROR ON ERROR)) AS `reylo.j`) AS n ORDER BY n.`reylo.n`\non duplicate key update avatar = n.avatar"
+const upsertUsersRowsSQL = "insert into users (`email`, `name`, `avatar`) SELECT n.`email`, n.`name`, n.`avatar` FROM (SELECT `reylo.j`.`reylo.n`, `reylo.j`.`email` COLLATE utf8mb4_0900_ai_ci AS `email`, `reylo.j`.`name` COLLATE utf8mb4_0900_ai_ci AS `name`, UNHEX(`reylo.j`.`avatar`) AS `avatar` FROM JSON_TABLE(?, '$[*]' COLUMNS (`reylo.n` FOR ORDINALITY, `email` varchar(255) CHARACTER SET utf8mb4 PATH '$.\"email\"' ERROR ON ERROR, `name` varchar(100) CHARACTER SET utf8mb4 PATH '$.\"name\"' ERROR ON ERROR, `avatar` longtext PATH '$.\"avatar\"' ERROR ON ERROR)) AS `reylo.j` WHERE CASE WHEN `reylo.j`.`email` COLLATE utf8mb4_0900_ai_ci IS NOT NULL AND `reylo.j`.`name` COLLATE utf8mb4_0900_ai_ci IS NOT NULL THEN 1 WHEN EXP(1000 + `reylo.j`.`reylo.n`) THEN NULL END) AS n ORDER BY n.`reylo.n`\non duplicate key update avatar = n.avatar"
 
 // UpsertUsersRowsQuery is the statement in upsert_users_rows.sql, with its parameters.
 type UpsertUsersRowsQuery struct {
@@ -30,7 +30,7 @@ func (r UpsertUsersRowsUser) reyloMembers() []reyloMember {
 
 // Run runs the statement and returns the number of rows it changed.
 func (q UpsertUsersRowsQuery) Run(ctx context.Context, db DBTX) (int64, error) {
-	res, err := db.ExecContext(ctx, upsertUsersRowsSQL, reyloRowsArg("upsert_users_rows.sql: parameter :users", reyloOrEmpty(q.Users), false))
+	res, err := db.ExecContext(ctx, upsertUsersRowsSQL, reyloNamed("upsert_users_rows.sql: parameter :users", reyloRowsArg(reyloOrEmpty(q.Users), false)))
 	if err != nil {
 		return 0, err
 	}

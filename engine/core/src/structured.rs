@@ -18,8 +18,8 @@
 //! - anywhere else, a table, named by the alias written after it or else by the parameter.
 //!
 //! Each dialect reads the JSON with its own reader: `json_to_record` and `json_to_recordset` on
-//! Postgres (an insert that copies a default reads each element as `jsonb`, which its key tests
-//! read), `json_each` on SQLite, `JSON_TABLE` with `ERROR ON ERROR` on every column on MySQL (which
+//! Postgres (an insert that copies a default tests for a key on each element),
+//! `json_each` on SQLite, `JSON_TABLE` with `ERROR ON ERROR` on every column on MySQL (which
 //! otherwise turns a value it cannot read into NULL without a warning;
 //! `wiki/structured-params/verify.md`).
 //!
@@ -56,11 +56,11 @@
 //! a NULL through in every dialect, and hands the dialect's analysis the names of such parameters,
 //! which it takes as the ones that may be null in place of any rule of its own.
 
-use crate::api::{Analysis, Describe, Diagnostic, Scope};
+use crate::api::{Analysis, Describe, Diagnostic, Scope, UpdateRead};
 use crate::dialect::Dialect;
-use crate::host::{as_bool, as_str, Host, Lazy};
+use crate::host::{as_bool, as_str, as_u32, Host, Lazy};
 use crate::lex;
-use crate::types::{Field, Kind, Slot, Type};
+use crate::types::{BytesType, Field, FloatType, IntegerType, Kind, Size, Slot, StringType, Type};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -121,11 +121,13 @@ pub struct Found {
     /// parameter is its inner cast otherwise.
     pub nullable: bool,
     /// In insert position on Postgres and SQLite, per member, the default copied from the catalog
-    /// that a row which leaves the member's key out takes, `None` for a member that takes none
-    /// (required, or with no default, where the missing key's NULL is the column's own); `None`
+    /// that a row which leaves the member's key out takes, `None` for a member that needs none
+    /// (required, or where the reader's NULL is the column's own); `None`
     /// as a whole where the run time writes the lists again per call instead (MySQL)
     /// ([`copies`]).
-    pub copied: Option<Vec<Option<String>>>,
+    pub copied: Option<Vec<Option<Copied>>>,
+    /// On Postgres, each field of the row values its members hold, as SQL that names it ([`row_fields`]).
+    pub fields: Vec<String>,
 }
 
 /// A `::type` cast on a dialect that has no `::`: the type as written, and the text the expansion
@@ -207,6 +209,13 @@ fn sqlite_cast(written: &str) -> Option<&'static str> {
         ("BLOB", base) if base != "blob" => None,
         (t, _) => Some(t),
     }
+}
+
+/// What SQLite's `CAST(… AS NUMERIC)` keeps of the value it is given: an integer or a float. Text and
+/// bytes it reads as the number they begin with, `'abc'` as 0.
+pub fn sqlite_number() -> Type {
+    let real = FloatType { exponent_bits: 11, mantissa_bits: 52, infinity: true, ..FloatType::default() };
+    Type::union(vec![Type::integer(64), Type::new(Kind::Float(real))])
 }
 
 /// The server's version, which names MariaDB, and the database's character set and collation.
@@ -454,6 +463,21 @@ fn integer_type(written: &str) -> bool {
     matches!(base, "int" | "int2" | "int4" | "int8" | "integer" | "bigint" | "smallint" | "tinyint" | "mediumint" | "signed" | "unsigned")
 }
 
+/// The integer a type as written names, by MySQL's name for it, `int4` and its like included.
+fn written_integer(written: &str) -> Option<Type> {
+    let base = written.split('(').next().unwrap_or(written).trim_end();
+    let unsigned = base == "unsigned" || base.ends_with(" unsigned");
+    let (bits, name) = match base.trim_end_matches(" unsigned") {
+        "tinyint" => (8, "tinyint"),
+        "smallint" | "int2" => (16, "smallint"),
+        "mediumint" => (24, "mediumint"),
+        "int" | "int4" | "integer" => (32, "int"),
+        "bigint" | "int8" | "signed" | "unsigned" => (64, "bigint"),
+        _ => return None,
+    };
+    Some(Type::new(Kind::Integer(IntegerType { bits: Some(bits), unsigned, ..IntegerType::default() })).named(name))
+}
+
 /// Whether a type as written, without its modifiers, is one MySQL keeps as text: a string type,
 /// or a UUID, which MySQL keeps as CHAR(36).
 fn mysql_text(base: &str) -> bool {
@@ -511,8 +535,12 @@ fn cast_around(written: &str, dialect: Dialect, spot: Spot, server: &Server) -> 
     }
     // MySQL's CAST takes neither `int` nor `text`.
     match base {
-        b if integer_type(b) && b.ends_with("unsigned") => cast("UNSIGNED"),
+        // MySQL takes the parameter of a cast to UNSIGNED for a signed integer, and stops the text of one past
+        // 2^63 - 1 there. A DECIMAL's holds each digit, where a CHAR's writes a DOUBLE's 9007199254740991 as
+        // `9.007199254740991e15`, which reads as 9.
+        b if integer_type(b) && b.ends_with("unsigned") => Ok(Some(("CAST(CAST(".to_string(), " AS DECIMAL(20,0)) AS UNSIGNED)".to_string()))),
         b if integer_type(b) => cast("SIGNED"),
+        "real" | "float4" | "float8" | "double" | "double precision" | "date" if !modifiers.is_empty() => Err(format!("{db}'s CAST to `{base}` takes no digits: write `::{base}`, not `::{written}`.")),
         "numeric" | "decimal" | "dec" | "fixed" => cast(&format!("DECIMAL{modifiers}")),
         "float" if !modifiers.is_empty() => cast(if single_float(written, modifiers)? { "FLOAT" } else { "DOUBLE" }),
         // A bare `float` is Postgres's double precision, MySQL's DOUBLE.
@@ -525,12 +553,17 @@ fn cast_around(written: &str, dialect: Dialect, spot: Spot, server: &Server) -> 
         // and the run time still checks the value is a string that fits.
         b if mysql_text(b) => Ok(None),
         "date" => cast("DATE"),
-        "time" => cast(&format!("TIME{modifiers}")),
+        // MySQL takes the parameter of a cast to TIME for a DATETIME, and reads the text `10:05:20` as a date.
+        "time" => Ok(Some(("CAST(CAST(".to_string(), format!(" AS CHAR) AS TIME{modifiers})")))),
         "timestamp" | "datetime" => cast(&if modifiers.is_empty() { "DATETIME(6)".to_string() } else { format!("DATETIME{modifiers}") }),
         // MariaDB has no `CAST(… AS JSON)`; JSON_COMPACT() reads the text as JSON.
         "json" | "jsonb" if server.mariadb => Ok(Some(("JSON_COMPACT(".to_string(), ")".to_string()))),
         "json" | "jsonb" => cast("JSON"),
-        "bytea" | "binary" | "varbinary" | "blob" => cast(&format!("BINARY{modifiers}")),
+        // A CAST to BINARY(n) adds zero bytes to n, as a `binary(n)` has and a `varbinary(n)` hasn't.
+        "varbinary" if modifiers.is_empty() || modifiers.trim_matches(['(', ')']).trim().parse::<u32>().is_ok() => cast("BINARY"),
+        "varbinary" => Err(format!("A varbinary takes one length, as in `::varbinary(16)`, not `::{written}`.")),
+        "bytea" | "blob" if !modifiers.is_empty() => Err(format!("{db}'s CAST to `{base}` takes no length: write `::varbinary{modifiers}`, not `::{written}`.")),
+        "bytea" | "binary" | "blob" => cast(&format!("BINARY{modifiers}")),
         "timestamptz" => Err("MySQL has no type for an instant with its zone: DATETIME keeps the wall-clock time and drops the zone. Write `::datetime` for a wall-clock time.".to_string()),
         "bool" | "boolean" => Err(format!("MySQL has no boolean type to cast to: `::{written}` would make the value a number. Compare the parameter instead, or pass 1 or 0 and write `::int`.")),
         _ => Err(format!("MySQL's CAST has no type for `::{written}`: write MySQL's own `CAST(… AS …)`, whose types are SIGNED, UNSIGNED, DECIMAL, FLOAT, DOUBLE, CHAR, DATE, TIME, DATETIME, YEAR, JSON and BINARY.")),
@@ -570,6 +603,10 @@ fn sqlserver_cast(written: &str) -> Result<Option<(String, String)>, String> {
     };
     let sized = |name: &str, default: &str| cast(&format!("{name}{}", if modifiers.is_empty() { default } else { modifiers }));
     match base {
+        "datetime" | "smalldatetime" if !modifiers.is_empty() => Err(format!("SQL Server's `{base}` takes no precision: write `::datetime2{modifiers}`, or `::{base}`.")),
+        "tinyint" | "smallint" | "int2" | "int" | "int4" | "integer" | "bigint" | "int8" | "money" | "smallmoney" | "date" | "uniqueidentifier" | "uuid" | "real" | "float4" | "float8" | "double" | "double precision" | "bit" | "bool" | "boolean" | "text" | "ntext" if !modifiers.is_empty() => {
+            Err(format!("SQL Server's cast to `{base}` takes no length or precision: write `::{base}`, not `::{written}`."))
+        }
         "tinyint" => cast("tinyint"),
         "smallint" | "int2" => cast("smallint"),
         "int" | "int4" | "integer" => cast("int"),
@@ -629,7 +666,7 @@ fn find_as(sql: &str, dialect: Dialect, server: &Server, text: lex::MysqlText) -
         }
         if let Some((jsonb, paren, _)) = json_cast_at(sql, p.end) {
             let (cast, close) = json_cast(sql, &sql[p.start..p.end], jsonb, paren)?;
-            found.push(Found { name: p.name.clone(), placeholder: (p.start, p.end), one: false, members: Vec::new(), region: (p.start, close + 1), head: (p.start, p.end), alias: None, insert: false, table: None, json: Some(cast), plain: None, nullable: false, copied: None });
+            found.push(Found { name: p.name.clone(), placeholder: (p.start, p.end), one: false, members: Vec::new(), region: (p.start, close + 1), head: (p.start, p.end), alias: None, insert: false, table: None, json: Some(cast), plain: None, nullable: false, copied: None, fields: Vec::new() });
             continue;
         }
         let Some((one, paren, word_end)) = cast_at(sql, p.end) else {
@@ -637,7 +674,7 @@ fn find_as(sql: &str, dialect: Dialect, server: &Server, text: lex::MysqlText) -
             if !reads_casts(dialect) {
                 if let Some((written, end)) = plain_cast_at(sql, p.end) {
                     let around = cast_around(&written, dialect, spot(sql, p.start, end, &lexed.opaque), server).map_err(|message| DescriptorError { message, start: p.end, end })?;
-                    found.push(Found { name: p.name.clone(), placeholder: (p.start, p.end), one: false, members: Vec::new(), region: (p.start, end), head: (p.start, end), alias: None, insert: false, table: None, json: None, plain: Some(PlainCast { written, around }), nullable: false, copied: None });
+                    found.push(Found { name: p.name.clone(), placeholder: (p.start, p.end), one: false, members: Vec::new(), region: (p.start, end), head: (p.start, end), alias: None, insert: false, table: None, json: None, plain: Some(PlainCast { written, around }), nullable: false, copied: None, fields: Vec::new() });
                 }
             }
             continue;
@@ -715,7 +752,7 @@ fn find_as(sql: &str, dialect: Dialect, server: &Server, text: lex::MysqlText) -
                 );
             }
         }
-        found.push(Found { name: p.name.clone(), placeholder: (p.start, p.end), one, members, region, head: (p.start, word_end), alias, insert, table, json: None, plain: None, nullable: false, copied: None });
+        found.push(Found { name: p.name.clone(), placeholder: (p.start, p.end), one, members, region, head: (p.start, word_end), alias, insert, table, json: None, plain: None, nullable: false, copied: None, fields: Vec::new() });
     }
     Ok(found)
 }
@@ -755,7 +792,7 @@ fn nullable_found(sql: &str, p: &lex::Placeholder, paren: usize, dialect: Dialec
     }
     let (_, close) = descriptor_text(sql, paren)?;
     let end = sql[..close].trim_end().len().max(start);
-    let mut f = Found { name: p.name.clone(), placeholder: (p.start, p.end), one: false, members: Vec::new(), region: (p.start, close + 1), head: (p.start, close + 1), alias: None, insert: false, table: None, json: None, plain: None, nullable: true, copied: None };
+    let mut f = Found { name: p.name.clone(), placeholder: (p.start, p.end), one: false, members: Vec::new(), region: (p.start, close + 1), head: (p.start, close + 1), alias: None, insert: false, table: None, json: None, plain: None, nullable: true, copied: None, fields: Vec::new() };
     if start == end {
         return error(format!("{takes}."), paren, close + 1);
     }
@@ -1101,12 +1138,13 @@ fn members(text: &Text, whole: (usize, usize)) -> Result<Vec<Member>, Descriptor
             return error(message, t.start, t.end);
         }
         let head = lower(type_first);
-        if (head == "rows" || head == "row") && matches!(rest.get(1), Some(Token { tok: Tok::Punct('('), .. })) {
+        let call = matches!(rest.get(1), Some(Token { tok: Tok::Punct('('), .. }));
+        if (head == "rows" || head == "row") && call {
             return error("A nested row or rows member is not built yet: nested writes wait until Reylo takes multi-statement or Postgres-only forms.", type_span.0, type_span.1);
         }
-        let (ty, schema) = if (head == "json" || head == "jsonb") && rest.len() > 1 {
-            match (&rest.get(1).map(|t| &t.tok), rest.get(2).map(|t| &t.tok), rest.get(3).map(|t| &t.tok), rest.len()) {
-                (Some(Tok::Punct('(')), Some(Tok::Str(text)), Some(Tok::Punct(')')), 4) => match serde_json::from_str::<Value>(text) {
+        let (ty, schema) = if (head == "json" || head == "jsonb") && call {
+            match &rest[2..] {
+                [Token { tok: Tok::Str(text), .. }, Token { tok: Tok::Punct(')'), .. }] => match serde_json::from_str::<Value>(text) {
                     Ok(schema) if schema.get("default").is_some() => {
                         return error(format!("A key the row leaves out takes its column's default, by omission: `{name}`'s schema cannot give it one. Write `{name}?` with `not null` for a column that has a default."), rest[2].start, rest[2].end)
                     }
@@ -1349,9 +1387,17 @@ fn alias_of(found: &Found, dialect: Dialect) -> String {
     }
 }
 
-/// The default copied for member `k` of `found`, if a row that leaves its key out takes one.
-fn copied_at(found: &Found, k: usize) -> Option<&str> {
-    found.copied.as_ref()?.get(k)?.as_deref()
+/// Postgres checks a domain even on a key missing from jsonb_to_record. Read the
+/// base type there and apply the member's cast only to a supplied value, so a
+/// domain that refuses NULL lets an absent key take its default.
+#[derive(Debug, Clone, PartialEq)]
+pub struct Copied {
+    default: String,
+    base: Option<String>,
+}
+
+fn copied_at(found: &Found, k: usize) -> Option<&Copied> {
+    found.copied.as_ref()?.get(k)?.as_ref()
 }
 
 /// A Postgres string literal that reads the same whatever `standard_conforming_strings` says.
@@ -1450,17 +1496,72 @@ fn json_type(member: &Member, dialect: Dialect) -> String {
     }
 }
 
-/// Test each required value, not its contents. Postgres's row test checks just the
-/// immediate fields (ExecEvalRowNullInt), so a present composite can have NULL attributes.
-fn not_null_filter(ms: &[Member], table: &str, dialect: Dialect) -> String {
-    let fields: Vec<String> = ms.iter().filter(|m| m.not_null).map(|m| format!("{table}.{}", quote(&m.name, dialect))).collect();
-    if fields.is_empty() {
-        String::new()
-    } else if dialect == Dialect::Postgres {
-        format!(" WHERE ROW({}) IS NOT NULL", fields.join(", "))
-    } else {
-        format!(" WHERE {} IS NOT NULL", fields.join(" IS NOT NULL AND "))
+/// An expression that fails when evaluated, but not when the query is planned.
+fn null_error(found: &Found, dialect: Dialect) -> String {
+    match dialect {
+        Dialect::Postgres => {
+            // concat keeps the failing cast out of constant folding.
+            let message = pg_literal(&format!("null for a not null member of :{}", found.name));
+            format!("pg_catalog.concat({message})::boolean")
+        }
+        // Overflow is an error even under IGNORE on both MySQL and MariaDB. Invalid
+        // JSON is only a warning on MariaDB. Use the ordinal, not a member MySQL
+        // can replace with a nullable column of the other table before a join.
+        Dialect::Mysql => "EXP(1000 + `reylo.j`.`reylo.n`)".into(),
+        Dialect::Sqlite => "json('null for a not null member')".into(),
+        _ => unreachable!(),
     }
+}
+
+/// A Postgres ROW tests only the immediate fields (ExecEvalRowNullInt): a present
+/// composite can have NULL attributes.
+fn field_present(dialect: Dialect, value: &str) -> String {
+    if dialect == Dialect::Postgres { format!("ROW({value}) IS NOT NULL") } else { format!("{value} IS NOT NULL") }
+}
+
+/// A plain WHERE would silently discard a row whose required value serialized
+/// as JSON null. The passing arm also tells the analysis which fields aren't null.
+fn not_null_guard(found: &Found, dialect: Dialect, read: impl Fn(usize, &Member) -> String) -> String {
+    let mut tests = Vec::new();
+    for (k, m) in found.members.iter().enumerate().filter(|(_, m)| m.not_null) {
+        let test = field_present(dialect, &read(k, m));
+        // Only a MySQL insert uses this guard with optional keys. The run time
+        // leaves those columns out of the insert, but JSON_TABLE reads them all.
+        tests.push(if m.optional { format!("({test} OR `reylo.j`.`reylo.has.{k}` = 0)") } else { test });
+    }
+    if tests.is_empty() {
+        return String::new();
+    }
+    let pass = if dialect == Dialect::Postgres { "TRUE" } else { "1" };
+    // A separate conjunct raising the error could be skipped by the planner.
+    format!(" WHERE CASE WHEN {} THEN {pass} WHEN {} THEN NULL END", tests.join(" AND "), null_error(found, dialect))
+}
+
+/// Postgres and SQLite check each supplied value in the SELECT list. Adding a
+/// filter to a one-row insert would make RETURNING appear to return zero or one.
+/// An omitted key takes the default without checking or evaluating it twice.
+fn insert_value(found: &Found, dialect: Dialect, k: usize, value: String) -> String {
+    let m = &found.members[k];
+    let value = if !m.not_null {
+        value
+    } else if dialect == Dialect::Sqlite {
+        // SQLite can take any type here, so read the JSON path only once.
+        format!("coalesce({value}, {})", null_error(found, dialect))
+    } else {
+        format!("CASE WHEN {} THEN {value} WHEN {} THEN NULL END", field_present(dialect, &value), null_error(found, dialect))
+    };
+    // A missing SQLite rowid is generated by inserting NULL.
+    let copied = copied_at(found, k);
+    let Some(default) = copied.map(|c| c.default.as_str()).or_else(|| (dialect == Dialect::Sqlite && m.optional).then_some("NULL")) else {
+        return value;
+    };
+    let value = if copied.is_some_and(|c| c.base.is_some()) { format!("CAST({value} AS {})", m.ty) } else { value };
+    let key = match dialect {
+        Dialect::Postgres => format!("(\"reylo.e\".\"reylo.v\" -> {})", pg_literal(&m.name)),
+        Dialect::Sqlite => format!("json_type(\"reylo.e\".value, {})", path(&m.name)),
+        _ => unreachable!(),
+    };
+    format!("CASE WHEN {key} IS NOT NULL THEN {value} ELSE {default} END")
 }
 
 /// Whether a MySQL member is text, whose JSON_TABLE column takes the connection's collation.
@@ -1509,6 +1610,33 @@ fn text_qualified(m: &Member) -> bool {
     !rest.trim().is_empty()
 }
 
+/// Each field of the row values the members hold, at any depth, as SQL that names it. Postgres reads a JSON
+/// object into a row value by its keys, and passes over one the type has no field for, as where a migration
+/// renamed or dropped it since the statement was built. A statement that names each field is refused instead. A
+/// type's fields are named once.
+fn row_fields(found: &Found, columns: &[crate::api::Column], domains: &std::collections::BTreeMap<String, String>) -> Vec<String> {
+    fn add(of: String, ty: &Type, domains: &std::collections::BTreeMap<String, String>, seen: &mut std::collections::HashSet<Option<String>>, out: &mut Vec<String>) {
+        match &ty.kind {
+            Kind::Struct(row) if ty.is_row_value(domains) && seen.insert(ty.label.clone()) => {
+                for f in &row.fields {
+                    let (field, before) = (format!("({of}.{})", quote(&f.name, Dialect::Postgres)), out.len());
+                    add(field.clone(), &f.ty, domains, seen, out);
+                    if out.len() == before {
+                        out.push(field);
+                    }
+                }
+            }
+            Kind::Array(array) => add(format!("({of}[1])"), &array.element.ty, domains, seen, out),
+            _ => {}
+        }
+    }
+    let (mut seen, mut out) = (std::collections::HashSet::new(), Vec::new());
+    for (m, c) in found.members.iter().zip(columns).filter(|(m, _)| m.schema.is_none()) {
+        add(format!("(NULL::{})", m.ty), &c.ty, domains, &mut seen, &mut out);
+    }
+    out
+}
+
 /// What the expansion writes for `found`, standing where the author put it.
 pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server) -> Lowered {
     // A typed JSON parameter is the dialect's JSON parameter, its schema left out: Postgres
@@ -1538,6 +1666,7 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
     let mut w = Writer::new(ms.len());
     let mut lists = Vec::new();
     let q = |n: &str| quote(n, dialect);
+    let column = |_: usize, m: &Member| format!("\"reylo.r\".{}", q(&m.name));
     match dialect {
         Dialect::Postgres => {
             let coldefs = |w: &mut Writer| {
@@ -1545,7 +1674,20 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                     if k > 0 {
                         w.push(", ");
                     }
-                    w.member(k, &format!("{} {}", q(&m.name), m.ty));
+                    let ty = copied_at(found, k).and_then(|c| c.base.as_deref()).unwrap_or(&m.ty);
+                    w.member(k, &format!("{} {ty}", q(&m.name)));
+                }
+            };
+            // The parameter, beside the fields it is written with (`row_fields`), in a branch that Postgres
+            // checks as it reads the statement and drops as it plans it.
+            let document = |w: &mut Writer, ty: &str| {
+                if found.fields.is_empty() {
+                    w.placeholder(placeholder);
+                    w.push(&format!("::{ty}"));
+                } else {
+                    w.push("CASE WHEN TRUE THEN ");
+                    w.placeholder(placeholder);
+                    w.push(&format!("::{ty} ELSE to_{ty}(ROW({})) END", found.fields.join(", ")));
                 }
             };
             // The rows are read as `json`, which Postgres only validates, rather than `jsonb`, which
@@ -1554,24 +1696,16 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
             // The values read are the same for every type; a `json` member keeps the text as sent.
             let reader = |w: &mut Writer| {
                 w.push(if found.one { "json_to_record(" } else { "json_to_recordset(" });
-                w.placeholder(placeholder);
-                w.push("::json)");
+                document(w, "json");
+                w.push(")");
             };
-            let copies = (0..ms.len()).any(|k| copied_at(found, k).is_some());
             if found.insert {
-                // A member whose key a row may leave out reads, for such a row, the default copied
-                // from the catalog; `->` tells a missing key (SQL NULL) from a JSON null.
-                let select = ms
-                    .iter()
-                    .enumerate()
-                    .map(|(k, m)| {
-                        let value = format!("{alias}.{}", q(&m.name));
-                        match copied_at(found, k) {
-                            Some(default) => format!("CASE WHEN (\"reylo.e\".\"reylo.v\" -> {}) IS NOT NULL THEN {value} ELSE {default} END", pg_literal(&m.name)),
-                            None => value,
-                        }
-                    })
-                    .collect();
+                let defaults = found.copied.as_deref().unwrap_or_default();
+                let copies = defaults.iter().any(Option::is_some);
+                // A domain can require key tests even with no column default. Keep reading
+                // json in that case: jsonb would rewrite a sibling json member's text.
+                let doc = if defaults.iter().flatten().any(|d| d.base.is_some()) { "json" } else { "jsonb" };
+                let select = ms.iter().enumerate().map(|(k, m)| insert_value(found, dialect, k, format!("{alias}.{}", q(&m.name)))).collect();
                 w.push("(");
                 w.list(ms.iter().map(|m| q(&m.name)).collect(), &mut lists);
                 w.push(") SELECT ");
@@ -1579,8 +1713,8 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                 if found.one && copies {
                     // The object itself, which the key tests read.
                     w.push(" FROM (SELECT ");
-                    w.placeholder(placeholder);
-                    w.push(&format!("::jsonb AS \"reylo.v\") AS \"reylo.e\", jsonb_to_record(\"reylo.e\".\"reylo.v\") AS {alias}("));
+                    document(&mut w, doc);
+                    w.push(&format!(" AS \"reylo.v\") AS \"reylo.e\", {doc}_to_record(\"reylo.e\".\"reylo.v\") AS {alias}("));
                     coldefs(&mut w);
                     w.push(")");
                 } else if found.one {
@@ -1604,27 +1738,26 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                     // The key tests read each element, which `jsonb` gives them without parsing it
                     // again for each key, as `json` would (106 ms against 141 for 10,000 rows).
                     // The element's number decides the order the rows are inserted in.
-                    w.push(" FROM jsonb_array_elements(");
-                    w.placeholder(placeholder);
-                    w.push(&format!("::jsonb) WITH ORDINALITY AS \"reylo.e\"(\"reylo.v\", \"reylo.n\"), jsonb_to_record(\"reylo.e\".\"reylo.v\") AS {alias}("));
+                    w.push(&format!(" FROM {doc}_array_elements("));
+                    document(&mut w, doc);
+                    w.push(&format!(") WITH ORDINALITY AS \"reylo.e\"(\"reylo.v\", \"reylo.n\"), {doc}_to_record(\"reylo.e\".\"reylo.v\") AS {alias}("));
                     coldefs(&mut w);
                     w.push(") ORDER BY \"reylo.e\".\"reylo.n\"");
                 }
             } else if ms.iter().any(|m| m.not_null) {
-                // The run time refuses a null for a `not null` key, so filtering on it removes
-                // nothing; it lets the analysis read those columns as never null.
                 w.push("(SELECT ");
                 for (k, m) in ms.iter().enumerate() {
                     if k > 0 {
                         w.push(", ");
                     }
-                    w.member(k, &format!("\"reylo.r\".{}", q(&m.name)));
+                    w.member(k, &column(k, m));
                 }
                 w.push(" FROM ");
                 reader(&mut w);
                 w.push(" AS \"reylo.r\"(");
                 coldefs(&mut w);
-                w.push(&format!("){}) AS {alias}", not_null_filter(ms, "\"reylo.r\"", dialect)));
+                let guard = not_null_guard(found, dialect, column);
+                w.push(&format!("){guard}) AS {alias}"));
             } else {
                 reader(&mut w);
                 w.push(&format!(" AS {alias}("));
@@ -1659,26 +1792,16 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                 w.push("(");
                 w.list(ms.iter().map(|m| q(&m.name)).collect(), &mut lists);
                 w.push(") SELECT ");
-                // As on Postgres, a member whose key a row may leave out reads the copied default
-                // for such a row; json_type() is NULL for a missing key and 'null' for a JSON null.
-                let select = ms
-                    .iter()
-                    .enumerate()
-                    .map(|(k, m)| match copied_at(found, k) {
-                        Some(default) => format!("CASE WHEN json_type(\"reylo.e\".value, {}) IS NOT NULL THEN {} ELSE {default} END", path(&m.name), read(m)),
-                        None => read(m),
-                    })
-                    .collect();
+                let select = ms.iter().enumerate().map(|(k, m)| insert_value(found, dialect, k, read(m))).collect();
                 w.list(select, &mut lists);
                 w.push(" FROM ");
                 source(&mut w);
                 // `WHERE` keeps a following ON CONFLICT from reading as a join's ON.
                 w.push(if found.one { " WHERE true" } else { " WHERE true ORDER BY \"reylo.e\".key" });
             } else {
-                // As on Postgres, a filter on the `not null` keys, which removes nothing, lets the
-                // analysis read them as never null; it reads a name, so the values are named first.
-                let filtered = ms.iter().any(|m| m.not_null);
-                w.push(if filtered { "(SELECT * FROM (SELECT " } else { "(SELECT " });
+                // Name the converted values before the guard tests them.
+                let guard = not_null_guard(found, dialect, column);
+                w.push(if guard.is_empty() { "(SELECT " } else { "(SELECT * FROM (SELECT " });
                 for (k, m) in ms.iter().enumerate() {
                     if k > 0 {
                         w.push(", ");
@@ -1691,8 +1814,8 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                 }
                 w.push(" FROM ");
                 source(&mut w);
-                if filtered {
-                    w.push(&format!(") AS \"reylo.r\"{}", not_null_filter(ms, "\"reylo.r\"", dialect)));
+                if !guard.is_empty() {
+                    w.push(&format!(") AS \"reylo.r\"{guard}"));
                 }
                 w.push(&format!(") AS {alias}"));
             }
@@ -1725,7 +1848,7 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
             // Named under `reylo.`, as the expansion's own columns are, by the member's place, so it
             // is short whatever the member's name.
             let in_bytes = |k: usize| format!("reylo.{k}");
-            let table = |w: &mut Writer, ordinal: bool, alias: &str, read: bool| {
+            let table = |w: &mut Writer, ordinal: bool| {
                 w.push("JSON_TABLE(");
                 w.placeholder(placeholder);
                 w.push(if found.one { ", '$' COLUMNS (" } else { ", '$[*]' COLUMNS (" });
@@ -1740,29 +1863,39 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                         json_type(m, dialect)
                     } else if let Some((ty, _)) = carried(m, dialect, server, "") {
                         ty.to_string()
-                    } else if let Some((charset, collation)) = own(m).filter(|_| read) {
+                    } else if let Some((charset, collation)) = own(m).filter(|_| !found.insert) {
                         format!("{} CHARACTER SET {charset} COLLATE {collation}", m.ty)
-                    } else if let Some((charset, collation)) = m.collation.as_ref().filter(|_| !read) {
+                    } else if let Some((charset, collation)) = m.collation.as_ref().filter(|_| found.insert) {
                         format!("{} CHARACTER SET {charset} COLLATE {collation}", m.ty)
-                    } else if !read && explicit(m).is_some() {
+                    } else if found.insert && explicit(m).is_some() {
                         format!("{} CHARACTER SET utf8mb4", m.ty)
                     } else {
                         m.ty.clone()
                     };
                     w.member(k, &format!("{} {ty} PATH {} ERROR ON ERROR", q(&m.name), path(&m.name)));
+                    if m.optional {
+                        w.push(&format!(", `reylo.has.{k}` int EXISTS PATH {}", path(&m.name)));
+                    }
                     if let Some(bytes) = whole_bytes(m) {
                         w.push(&format!(", {} bit({bytes}) PATH {} ERROR ON ERROR", q(&in_bytes(k)), path(&m.name)));
                     }
                 }
-                w.push(&format!(")) AS {alias}"));
+                w.push(")) AS `reylo.j`");
             };
             // What the query reads of a member: on MariaDB, whose JSON is text, a JSON null as SQL
             // NULL rather than the text `null` (a JSON string "null" is the text `"null"`, so nothing
             // else reads as it).
-            let value = |m: &Member, alias: &str| {
-                let column = format!("{alias}.{}", q(&m.name));
-                if m.schema.is_some() && server.mariadb {
+            let read = |k: usize, m: &Member| {
+                let column = format!("`reylo.j`.{}", q(&m.name));
+                let collate = if found.insert { explicit(m) } else { own(m).map(|(_, collation)| collation) };
+                if server.mariadb && (m.schema.is_some() || m.ty.eq_ignore_ascii_case("json")) {
                     format!("NULLIF({column}, 'null')")
+                } else if let Some(collation) = collate {
+                    format!("{column} COLLATE {collation}")
+                } else if let Some((_, read)) = carried(m, dialect, server, &column) {
+                    read
+                } else if whole_bytes(m).is_some() {
+                    format!("`reylo.j`.{}", q(&in_bytes(k)))
                 } else {
                     column
                 }
@@ -1781,52 +1914,29 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                 w.push("(");
                 w.list(ms.iter().map(|m| q(&m.name)).collect(), &mut lists);
                 w.push(") SELECT ");
-                w.list(ms.iter().map(|m| value(m, &alias)).collect(), &mut lists);
-                w.push(" FROM (SELECT ");
-                if !found.one {
-                    w.push("`reylo.j`.`reylo.n`, ");
-                }
-                for (k, m) in ms.iter().enumerate() {
-                    if k > 0 {
-                        w.push(", ");
-                    }
-                    let collate = explicit(m).map(|collation| format!(" COLLATE {collation}")).unwrap_or_default();
-                    let column = match whole_bytes(m) {
-                        Some(_) => format!("`reylo.j`.{}", q(&in_bytes(k))),
-                        None => format!("`reylo.j`.{}{collate}", q(&m.name)),
-                    };
-                    let read = carried(m, dialect, server, &column).map_or(column, |(_, read)| read);
-                    w.member(k, &format!("{read} AS {}", q(&m.name)));
-                }
+                w.list(ms.iter().map(|m| format!("{alias}.{}", q(&m.name))).collect(), &mut lists);
                 w.push(" FROM ");
-                table(&mut w, !found.one, "`reylo.j`", false);
-                w.push(&format!(") AS {alias}"));
-                if !found.one {
-                    w.push(&format!(" ORDER BY {alias}.`reylo.n`"));
+            }
+            // A derived table over the JSON_TABLE, never the JSON_TABLE alone: MySQL refuses
+            // a locking clause over a query that reads a table function ("Table r appears in
+            // multiple locking clauses") and LATERAL before one.
+            let ordered = found.insert && !found.one;
+            w.push("(SELECT ");
+            if ordered {
+                w.push("`reylo.j`.`reylo.n`, ");
+            }
+            for (k, m) in ms.iter().enumerate() {
+                if k > 0 {
+                    w.push(", ");
                 }
-            } else {
-                // A derived table over the JSON_TABLE, never the JSON_TABLE alone: MySQL refuses
-                // a locking clause over a query that reads a table function ("Table r appears in
-                // multiple locking clauses") and LATERAL before one. A text member is given the
-                // database's collation explicitly, so that it compares with a column of any
-                // collation of its character set, a literal and a parameter, and keeps a lookup
-                // on an index (docs/structured-params.md, Positions).
-                w.push("(SELECT ");
-                for (k, m) in ms.iter().enumerate() {
-                    if k > 0 {
-                        w.push(", ");
-                    }
-                    let read = match (own(m), carried(m, dialect, server, &format!("`reylo.j`.{}", q(&m.name)))) {
-                        (Some((_, collation)), _) => format!("`reylo.j`.{} COLLATE {collation}", q(&m.name)),
-                        (None, Some((_, read))) => read,
-                        (None, None) if whole_bytes(m).is_some() => format!("`reylo.j`.{}", q(&in_bytes(k))),
-                        (None, None) => value(m, "`reylo.j`"),
-                    };
-                    w.member(k, &format!("{read} AS {}", q(&m.name)));
-                }
-                w.push(" FROM ");
-                table(&mut w, false, "`reylo.j`", true);
-                w.push(&format!(") AS {alias}"));
+                w.member(k, &format!("{} AS {}", read(k, m), q(&m.name)));
+            }
+            let guard = not_null_guard(found, dialect, read);
+            w.push(" FROM ");
+            table(&mut w, ordered || !guard.is_empty());
+            w.push(&format!("{guard}) AS {alias}"));
+            if ordered {
+                w.push(&format!(" ORDER BY {alias}.`reylo.n`"));
             }
         }
     }
@@ -1971,7 +2081,7 @@ pub(crate) fn reading<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, 
 /// gives a column declared as a member is written, where its describe of the expansion says less
 /// (a MySQL BIT, truth value or ENUM, a SQLite BOOLEAN), and None elsewhere; `bare` is the analysis
 /// of the author's statement that only reports the diagnostics it is given.
-pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inner: &dyn Fn(&str, &[String], &[(usize, usize)]) -> Lazy<Analysis>, declared: &dyn Fn(&str) -> Option<Type>, bare: &dyn Fn(Vec<Diagnostic>) -> Analysis) -> Lazy<Analysis> {
+pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inner: &dyn Fn(&str, &[String], &[(usize, usize)]) -> Lazy<Analysis>, declared: &dyn Fn(&str, bool) -> Option<Type>, bare: &dyn Fn(Vec<Diagnostic>) -> Analysis) -> Lazy<Analysis> {
     let refused = |e: DescriptorError| Some(bare(vec![Diagnostic { message: e.message, start: e.start, length: e.end - e.start, code: CODE, server_code: None }]));
     // Where the modes of a MySQL session read the statement's strings apart, its own decides which
     // casts are Reylo's. Where it would not say, none is, and the analysis reports why.
@@ -2035,6 +2145,14 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
             f.copied = copies(f, c, dialect);
         }
     }
+    // On Postgres a member that holds a row value names its fields, a round later too.
+    if dialect == Dialect::Postgres {
+        for (f, (_, probe)) in found.iter_mut().zip(&probes) {
+            if let Some(probe) = probe {
+                f.fields = row_fields(f, &probe.columns, &probe.domains);
+            }
+        }
+    }
     // On MySQL an insert's ENUM or SET is declared as the column it is stored in, a round later too.
     if dialect == Dialect::Mysql {
         for (f, t) in found.iter_mut().zip(&tables) {
@@ -2064,6 +2182,9 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
         d.start = start;
         d.length = end.saturating_sub(start).max(1);
     }
+    for r in &mut analysis.update_reads {
+        (r.start, r.end) = (expanded.to_author(r.start).0, expanded.to_author(r.end - 1).1);
+    }
 
     for ((f, (lowered, probe)), table) in expanded.found.iter().zip(&probed).zip(&columns) {
         if f.nullable {
@@ -2087,6 +2208,31 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
                 let base = cast.written.split('(').next().unwrap_or(&cast.written);
                 if dialect == Dialect::Mysql && cast.around.is_none() && mysql_text(base) && p.ty.is_unknown() {
                     p.ty = Type::string();
+                }
+                // MySQL's CAST has a signed and an unsigned integer alone, each a BIGINT to its prepare,
+                // where the cast says how wide one it takes, whatever column it is compared with.
+                if let Some(integer) = written_integer(&cast.written).filter(|_| dialect == Dialect::Mysql) {
+                    p.ty = integer;
+                }
+                // Nor does it say what a decimal or a time is cast to, and MariaDB's says nothing.
+                // A window frame's bound is the bare placeholder, of the type written.
+                let to = match &cast.around {
+                    Some((_, after)) => after.rsplit_once(" AS ").and_then(|(_, to)| to.strip_suffix(')')),
+                    None => Some(cast.written.as_str()),
+                };
+                if let Some(ty) = to.filter(|_| dialect == Dialect::Mysql).and_then(|to| declared(to, false)) {
+                    p.ty = ty;
+                }
+                // One with no length takes any, where a column of it (`binary`) holds a single byte.
+                if dialect == Dialect::Mysql && cast.written.contains('(') {
+                    p.ty = of_length(std::mem::replace(&mut p.ty, Type::unknown()), &cast.written);
+                }
+                if dialect == Dialect::Sqlite && sqlite_cast(&cast.written) == Some("NUMERIC") {
+                    p.ty = sqlite_number();
+                }
+                // SQL Server's CAST rounds a time finer than its type, so the parameter is held to it.
+                if dialect == Dialect::Sqlserver {
+                    p.bind_length = p.bind_length.or_else(|| p.ty.second_digits());
                 }
                 // SQLite's `json(?)` takes JSON text, and the parameter is a JSON value, written
                 // as its text as every MySQL and SQLite JSON parameter is.
@@ -2131,9 +2277,15 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
                     // no such call.
                     None if binary(m, dialect) => {
                         let ty = if dialect == Dialect::Mysql { mysql_type(&m.ty) } else { m.ty.clone() };
-                        Type::bytes().named(ty.split('(').next().unwrap_or(&ty).trim())
+                        let bytes = Type::bytes().named(ty.split('(').next().unwrap_or(&ty).trim());
+                        if dialect == Dialect::Mysql { of_length(bytes, &m.ty) } else { bytes }
                     }
-                    None => declared(&m.ty).or_else(|| probe.columns.get(k).map(|c| c.ty.clone())).unwrap_or_else(Type::unknown),
+                    // Written to its column a member is bound as it is, and read anywhere else it is cast.
+                    None if dialect == Dialect::Sqlite && f.table.is_none() && sqlite_cast(&m.ty) == Some("NUMERIC") => sqlite_number(),
+                    None => {
+                        let ty = declared(&m.ty, f.table.is_some()).or_else(|| probe.columns.get(k).map(|c| c.ty.clone())).unwrap_or_else(Type::unknown);
+                        if dialect == Dialect::Mysql { of_length(ty, &m.ty) } else { ty }
+                    }
                 },
                 nullable: !m.not_null,
                 optional: m.omittable(),
@@ -2145,9 +2297,11 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
                 ext: None,
             })
             .collect();
+        let members: Vec<_> = f.members.iter().enumerate().map(|(k, m)| crate::api::Member { written: m.ty.clone(), schema: m.schema.clone(), pg_type: probe.columns.get(k).and_then(|c| c.pg_type) }).collect();
         // The column list against the table: only once the database took every type.
         if probe.diagnostics.is_empty() {
-            analysis.diagnostics.extend(check_table(f, sql, &fields, table, &probe.domains, dialect));
+            analysis.diagnostics.extend(check_table(f, sql, &members, table, dialect));
+            analysis.diagnostics.extend(read_left_out(f, sql, table, &analysis.update_reads));
         }
         // The domains the members' types name, with their bases, as a parameter's own are: the run
         // time reads a member by its base (an array of a domain over an array holds whole arrays).
@@ -2155,7 +2309,7 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
             analysis.domains.entry(domain.clone()).or_insert_with(|| base.clone());
         }
         if let Some(p) = analysis.params.iter_mut().find(|p| p.name == f.name) {
-            p.members = f.members.iter().map(|m| crate::api::Member { written: m.ty.clone(), schema: m.schema.clone() }).collect();
+            p.members = members;
             let row = Type::structure(fields);
             p.ty = if f.one { row } else { Type::array(Slot::non_null(row)) };
             p.nullable = false;
@@ -2336,6 +2490,8 @@ pub const TABLE_CODE: u32 = 21;
 #[derive(Debug, Clone, PartialEq)]
 pub struct TableColumn {
     pub name: String,
+    /// Postgres's base type oid and modifier, as in the probe's RowDescription.
+    pub pg_type: Option<(u32, i32)>,
     /// Postgres: the base type's name (a domain's base); MySQL: `column_type`; SQLite: the
     /// declared type.
     pub base: String,
@@ -2350,7 +2506,7 @@ pub struct TableColumn {
     /// On Postgres and SQLite, the default as the insert writes it for a row that leaves the
     /// column's key out ([`copy_of`]); `None` for a column with none, whose missing key's NULL is
     /// what the database writes.
-    pub default: Option<String>,
+    pub default: Option<Copied>,
     /// A Postgres view's column with no default of its own, where an insert that leaves it out
     /// takes the default of the view's table, which the catalog does not give with the view.
     pub inherited: bool,
@@ -2375,24 +2531,32 @@ macro_rules! pg_default {
     };
 }
 
-/// Every column of a Postgres table: `$1` is its name as the statement writes it. Beside the
+/// Every column of a Postgres table: `$1` is its name as the statement writes it, `$2` the
+/// omittable members' type names by column, to tell which are domains. Beside the
 /// facts the checks read, the default ([`pg_default`]), the type it is cast to, without
 /// modifiers, as `format_type` writes a type for a cast, and whether the column is a view's with
-/// no default of its own.
+/// no default of its own. Follow a domain down to the base type and its modifier just as
+/// Postgres does for RowDescription (getBaseTypeAndTypmod in lsyscache.c). For the cast of a
+/// default, -1 gives the unbounded spelling: NULL would write character and bit, both length 1.
 pub const PG_TABLE_QUERY: &str = concat!(
-    "SELECT a.attname::pg_catalog.text, b.typname::pg_catalog.text, \
-    pg_catalog.format_type(b.oid, CASE WHEN t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" THEN t.typtypmod ELSE a.atttypmod END), \
-    a.attnotnull OR (t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" AND t.typnotnull), \
+    "WITH RECURSIVE cols AS (SELECT a.attrelid, a.attnum, a.attname, a.atttypid, a.atttypmod, a.attnotnull, a.atthasdef, a.attidentity, a.attgenerated \
+      FROM pg_catalog.pg_attribute a WHERE a.attrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1::pg_catalog.text)::pg_catalog.oid AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped), \
+    chain(attnum, typ, typmod, required) AS (SELECT attnum, atttypid, atttypmod, attnotnull FROM cols \
+      UNION ALL SELECT x.attnum, t.typbasetype, t.typtypmod, x.required OR t.typnotnull FROM chain x JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) x.typ \
+        WHERE t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\") \
+    SELECT a.attname::pg_catalog.text, b.typname::pg_catalog.text, pg_catalog.format_type(b.oid, x.typmod), x.required, \
     a.atthasdef OR a.attidentity OPERATOR(pg_catalog.<>) ''::pg_catalog.\"char\" OR (t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" AND t.typdefault IS NOT NULL), \
     a.attgenerated OPERATOR(pg_catalog.<>) ''::pg_catalog.\"char\", a.attidentity OPERATOR(pg_catalog.=) 'a'::pg_catalog.\"char\", ",
     pg_default!(),
-    ", pg_catalog.format_type(a.atttypid, NULL::pg_catalog.int4), c.relkind OPERATOR(pg_catalog.=) 'v'::pg_catalog.\"char\" AND d.adbin IS NULL \
-    FROM pg_catalog.pg_attribute a \
+    ", pg_catalog.format_type(a.atttypid, -1), c.relkind OPERATOR(pg_catalog.=) 'v'::pg_catalog.\"char\" AND d.adbin IS NULL, \
+    b.oid::pg_catalog.int8, pg_catalog.textin(pg_catalog.int4out(x.typmod)), m.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" FROM cols a \
+    JOIN chain x ON x.attnum OPERATOR(pg_catalog.=) a.attnum \
+    JOIN pg_catalog.pg_type b ON b.oid OPERATOR(pg_catalog.=) x.typ AND b.typtype OPERATOR(pg_catalog.<>) 'd'::pg_catalog.\"char\" \
     JOIN pg_catalog.pg_class c ON c.oid OPERATOR(pg_catalog.=) a.attrelid \
     JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) a.atttypid \
-    JOIN pg_catalog.pg_type b ON b.oid OPERATOR(pg_catalog.=) CASE WHEN t.typtype OPERATOR(pg_catalog.=) 'd'::pg_catalog.\"char\" THEN t.typbasetype ELSE t.oid END \
+    LEFT JOIN pg_catalog.pg_type m ON m.oid OPERATOR(pg_catalog.=) pg_catalog.to_regtype(pg_catalog.jsonb_in(pg_catalog.textout($2::pg_catalog.text)) OPERATOR(pg_catalog.->>) a.attname::pg_catalog.text)::pg_catalog.oid \
     LEFT JOIN pg_catalog.pg_attrdef d ON d.adrelid OPERATOR(pg_catalog.=) a.attrelid AND d.adnum OPERATOR(pg_catalog.=) a.attnum \
-    WHERE a.attrelid OPERATOR(pg_catalog.=) pg_catalog.to_regclass($1::pg_catalog.text)::pg_catalog.oid AND a.attnum OPERATOR(pg_catalog.>) 0 AND NOT a.attisdropped ORDER BY a.attnum"
+    ORDER BY a.attnum"
 );
 
 /// Every column of a SQLite table: its name and its schema.
@@ -2441,7 +2605,10 @@ fn table_columns<D: Describe>(f: &Found, sql: &str, dialect: Dialect, server: &S
     let Some((start, end)) = f.table else { return Some(Vec::new()) };
     let written = &sql[start..end];
     let rows = match dialect {
-        Dialect::Postgres => host.query(PG_TABLE_QUERY, vec![serde_json::json!(written)], Scope::Statement)?,
+        Dialect::Postgres => {
+            let names = f.members.iter().filter(|m| m.omittable()).map(|m| (&m.name, &m.ty)).collect::<std::collections::BTreeMap<_, _>>();
+            host.query(PG_TABLE_QUERY, vec![serde_json::json!(written), Value::String(serde_json::json!(names).to_string())], Scope::Statement)?
+        }
         Dialect::Sqlite => {
             let (schema, name) = split_name(written);
             host.query(SQLITE_TABLE_QUERY, vec![serde_json::json!(name), serde_json::json!(schema.unwrap_or_else(|| "main".into()))], Scope::Statement)?
@@ -2460,11 +2627,17 @@ fn table_columns<D: Describe>(f: &Found, sql: &str, dialect: Dialect, server: &S
         rows.iter()
             .map(|r| match dialect {
                 Dialect::Postgres => {
-                    let default = r.get(7).and_then(as_str).map(|e| copy_of(e, &text(r, 8), dialect));
-                    TableColumn { name: text(r, 0), base: text(r, 1), written: text(r, 2), not_null: flag(r, 3), has_default: flag(r, 4), generated: flag(r, 5), always: flag(r, 6), default, inherited: flag(r, 9), collation: None }
+                    let expr = r.get(7).and_then(as_str).map(|e| copy_of(e, &text(r, 8), dialect));
+                    let default = if flag(r, 12) {
+                        Some(Copied { default: expr.unwrap_or_else(|| "NULL".into()), base: Some(text(r, 2)) })
+                    } else {
+                        expr.map(|default| Copied { default, base: None })
+                    };
+                    let pg_type = r.get(10).and_then(as_u32).zip(r.get(11).and_then(as_str).and_then(|s| s.parse().ok()));
+                    TableColumn { name: text(r, 0), base: text(r, 1), pg_type, written: text(r, 2), not_null: flag(r, 3), has_default: flag(r, 4), generated: flag(r, 5), always: flag(r, 6), default, inherited: flag(r, 9), collation: None }
                 }
                 Dialect::Clickhouse => unreachable!("ClickHouse's parameters carry their types, so its engine never runs this pass"),
-                Dialect::Mysql => TableColumn { name: text(r, 0), base: text(r, 1), written: text(r, 2), not_null: flag(r, 3), has_default: flag(r, 4), generated: flag(r, 5), always: false, default: None, inherited: false, collation: collation_of(r.get(6).and_then(as_str).map(str::to_string), r.get(7).and_then(as_str).map(str::to_string)) },
+                Dialect::Mysql => TableColumn { pg_type: None, name: text(r, 0), base: text(r, 1), written: text(r, 2), not_null: flag(r, 3), has_default: flag(r, 4), generated: flag(r, 5), always: false, default: None, inherited: false, collation: collation_of(r.get(6).and_then(as_str).map(str::to_string), r.get(7).and_then(as_str).map(str::to_string)) },
                 Dialect::Sqlserver => unreachable!("SQL Server refuses rows(…) and row(…) before the pass reads them (analyze)"),
                 Dialect::Sqlite => {
                     let declared = text(r, 1);
@@ -2478,7 +2651,8 @@ fn table_columns<D: Describe>(f: &Found, sql: &str, dialect: Dialect, server: &S
                         Some(Value::String(e)) => Some(copy_of(e, "", dialect)),
                         Some(other) => Some(copy_of(&other.to_string(), "", dialect)),
                     };
-                    TableColumn { name: text(r, 0), base: declared.clone(), written: declared, not_null: flag(r, 2), has_default: default.is_some() || rowid, generated: hidden == 2 || hidden == 3, always: false, default, inherited: false, collation: None }
+                    let default = default.map(|default| Copied { default, base: None });
+                    TableColumn { pg_type: None, name: text(r, 0), base: declared.clone(), written: declared, not_null: flag(r, 2), has_default: default.is_some() || rowid, generated: hidden == 2 || hidden == 3, always: false, default, inherited: false, collation: None }
                 }
             })
             .collect(),
@@ -2535,7 +2709,7 @@ fn sqlite_identifier_default(expr: &str) -> Option<String> {
 /// its key out takes, copied from `columns`, the catalog's columns of the table, on the
 /// databases where the catalog gives it with high fidelity. `None` where the catalog gave no column, so that the run time
 /// writes the lists again per call, as on MySQL.
-pub fn copies(f: &Found, columns: &[TableColumn], dialect: Dialect) -> Option<Vec<Option<String>>> {
+pub fn copies(f: &Found, columns: &[TableColumn], dialect: Dialect) -> Option<Vec<Option<Copied>>> {
     if dialect == Dialect::Mysql || !f.insert || f.json.is_some() || f.plain.is_some() || columns.is_empty() {
         return None;
     }
@@ -2559,9 +2733,7 @@ fn column_of<'a>(columns: &'a [TableColumn], name: &str, dialect: Dialect) -> Op
 /// that may hold NULL, a key the caller may leave out to a column with a default, every column
 /// that needs a value is in the list, and each member's type is its column's, so that the run
 /// time's checks are the column's own (the descriptor is explicit and checked against the table).
-/// `domains` maps each domain the probe's types name to its base type, which the catalog's
-/// columns are read by.
-fn check_table(f: &Found, sql: &str, fields: &[Field], columns: &[TableColumn], domains: &std::collections::BTreeMap<String, String>, dialect: Dialect) -> Vec<Diagnostic> {
+fn check_table(f: &Found, sql: &str, members: &[crate::api::Member], columns: &[TableColumn], dialect: Dialect) -> Vec<Diagnostic> {
     let Some((ts, te)) = f.table else { return Vec::new() };
     if columns.is_empty() {
         return Vec::new();
@@ -2570,7 +2742,7 @@ fn check_table(f: &Found, sql: &str, fields: &[Field], columns: &[TableColumn], 
     let same = |a: &str, b: &str| if dialect == Dialect::Postgres { a == b } else { a.eq_ignore_ascii_case(b) };
     let mut out = Vec::new();
     let mut at = |span: (usize, usize), message: String| out.push(Diagnostic { message, start: span.0, length: span.1 - span.0, code: TABLE_CODE, server_code: None });
-    for (m, field) in f.members.iter().zip(fields) {
+    for (m, member) in f.members.iter().zip(members) {
         let Some(c) = columns.iter().find(|c| same(&c.name, &m.name)) else { continue };
         if c.generated {
             at(m.name_span, format!("{table}.{} is a generated column, which an insert cannot set: leave it out of the column list.", c.name));
@@ -2591,7 +2763,7 @@ fn check_table(f: &Found, sql: &str, fields: &[Field], columns: &[TableColumn], 
         } else if m.optional && !c.has_default {
             at(m.name_span, format!("`{}?` lets a row leave the key out, but {table}.{} has no default, so such a row would fail: drop the `?`, or give the column a default.", m.name, c.name));
         }
-        if let Some(message) = type_differs(m, field, c, domains, dialect) {
+        if let Some(message) = type_differs(member, c, dialect) {
             at(m.type_span, format!("{table}.{} is {}, and the column list says {}: {message}", c.name, c.written, m.ty));
         }
     }
@@ -2603,31 +2775,57 @@ fn check_table(f: &Found, sql: &str, fields: &[Field], columns: &[TableColumn], 
     out
 }
 
+/// Each place where a MySQL upsert reads, by its rows' name, a member whose key a row may leave out for its
+/// column's default. The insert is written again without the member, and the rows it reads have NULL there, so
+/// `on duplicate key update role = n.role` would store that. VALUES(role) is what the insert would store.
+fn read_left_out(f: &Found, sql: &str, columns: &[TableColumn], reads: &[UpdateRead]) -> Vec<Diagnostic> {
+    let alias = alias_of(f, Dialect::Mysql);
+    let rows = alias.trim_matches(['`', '"']).to_lowercase();
+    let left_out = |column: &str| {
+        let m = f.members.iter().find(|m| m.omittable() && m.name.to_lowercase() == column.to_lowercase())?;
+        column_of(columns, &m.name, Dialect::Mysql)?.has_default.then_some(m)
+    };
+    let of_rows = reads.iter().filter(|r| f.insert && r.table.to_lowercase() == rows);
+    of_rows
+        .filter_map(|r| {
+            let m = left_out(&r.column)?;
+            Some(Diagnostic {
+                message: format!("A row may leave the key `{}` out, and `{}` is NULL then, not the column's default. Write values({}), which is the value the insert would store.", m.name, &sql[r.start..r.end], quote(&m.name, Dialect::Mysql)),
+                start: r.start,
+                length: r.end - r.start,
+                code: TABLE_CODE,
+                server_code: None,
+            })
+        })
+        .collect()
+}
+
 /// Why a member's type is not its column's, if it is not.
-fn type_differs(m: &Member, field: &Field, c: &TableColumn, domains: &std::collections::BTreeMap<String, String>, dialect: Dialect) -> Option<String> {
+fn type_differs(m: &crate::api::Member, c: &TableColumn, dialect: Dialect) -> Option<String> {
     let advice = "a column list writes each column's own type, so that the checks the run time makes are the column's.";
     match dialect {
-        Dialect::Postgres => {
-            // The catalog's own name for the type, which the table's column names unqualified and
-            // unquoted, a domain's by its base type, as the column's base is.
-            let base = match (&field.ty.kind, &field.ty.label) {
-                (Kind::Json(_), _) => m.ty.clone(),
-                (Kind::Struct(_) | Kind::Unknown, _) | (_, None) => return None,
-                (_, Some(name)) => split_name(domains.get(name).unwrap_or(name)).1,
-            };
-            (base != c.base || modifiers(&m.ty) != modifiers(&c.written)).then(|| advice.to_string())
-        }
+        Dialect::Postgres => (m.pg_type != c.pg_type).then(|| advice.to_string()),
         Dialect::Mysql => {
             if m.schema.is_some() {
                 return (!c.base.eq_ignore_ascii_case("json")).then(|| "a `json(…)` member writes a JSON column.".to_string());
             }
-            (mysql_type(&m.ty) != mysql_type(&c.written)).then(|| advice.to_string())
+            (mysql_type(&m.written) != mysql_type(&c.written)).then(|| advice.to_string())
         }
         Dialect::Sqlserver => None,
         Dialect::Clickhouse => None,
         // SQLite keeps a value by the column's affinity; a JSON member is text to it.
-        Dialect::Sqlite => (m.schema.is_none() && affinity(&m.ty) != affinity(&c.written)).then(|| format!("their affinities differ ({} and {}), and {advice}", affinity(&m.ty), affinity(&c.written))),
+        Dialect::Sqlite => (m.schema.is_none() && affinity(&m.written) != affinity(&c.written)).then(|| format!("their affinities differ ({} and {}), and {advice}", affinity(&m.written), affinity(&c.written))),
     }
+}
+
+/// The limits a writer has to enforce can be absent from the inferred type, as
+/// for MySQL's VARBINARY after UNHEX. Ignore spelling and integer display widths.
+pub(crate) fn same_modifiers(a: &crate::api::Member, b: &crate::api::Member, dialect: Dialect) -> bool {
+    let limits = |written: &str| if dialect == Dialect::Mysql { modifiers(&mysql_type(written)) } else { modifiers(written) };
+    if dialect == Dialect::Postgres {
+        return a.pg_type == b.pg_type;
+    }
+    a.written == b.written || limits(&a.written) == limits(&b.written)
 }
 
 /// A type's modifiers, `(12,2)` of `numeric(12,2)`, spaces dropped.
@@ -2638,9 +2836,29 @@ fn modifiers(written: &str) -> String {
     }
 }
 
+/// Text or bytes of `ty` with the length `written` gives MySQL's type, as a column declared so has it: the
+/// prepare says nothing of it.
+fn of_length(ty: Type, written: &str) -> Type {
+    let named = mysql_type(written);
+    // `nvarchar(40)` and `national varchar(40)` are a `varchar(40)` in a character set of their own.
+    let named = named.strip_prefix("national ").or_else(|| named.strip_prefix('n')).map_or_else(|| named.clone(), mysql_type);
+    let length = named.split_once('(').and_then(|(base, rest)| Some((base, rest.split(')').next()?.trim().parse().ok()?)));
+    let size = match length {
+        Some(("char" | "varchar" | "varbinary", length)) => Size::at_most(length),
+        Some(("binary", length)) => Size::exact(length),
+        _ => return ty,
+    };
+    let kind = match ty.kind {
+        Kind::String(text) => Kind::String(StringType { size: Some(size), ..text }),
+        Kind::Bytes(bytes) => Kind::Bytes(BytesType { size: Some(size), ..bytes }),
+        other => other,
+    };
+    Type { kind, ..ty }
+}
+
 /// A MySQL type in one spelling: `integer` is `int`, `boolean` is `tinyint(1)`, `numeric` is
 /// `decimal(10,0)`, an integer's display width (but `tinyint(1)`'s) and a fraction of `(0)` go.
-fn mysql_type(written: &str) -> String {
+pub fn mysql_type(written: &str) -> String {
     let mut t: String = written.to_ascii_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
     t = t.replace(" (", "(").replace("( ", "(").replace(" )", ")").replace(", ", ",").replace(" ,", ",");
     for (from, to) in [("character varying", "varchar"), ("char varying", "varchar"), ("double precision", "double"), ("character", "char"), ("integer", "int"), ("numeric", "decimal"), ("fixed", "decimal"), ("geometrycollection", "geomcollection")] {
@@ -2670,6 +2888,10 @@ fn mysql_type(written: &str) -> String {
                 t = format!("decimal({p},0){tail}");
             }
         }
+    }
+    // A precision of 0 is the default one.
+    if let Some(tail) = t.strip_prefix("decimal(0,0)") {
+        t = format!("decimal(10,0){tail}");
     }
     for int in ["tinyint", "smallint", "mediumint", "int", "bigint"] {
         if let Some(rest) = t.strip_prefix(&format!("{int}(")) {
@@ -2755,6 +2977,14 @@ mod tests {
     }
 
     #[test]
+    fn a_json_member_takes_a_schema_only_in_parentheses() {
+        let f = one("select * from :r::row(docs jsonb[] not null, a JSON [], b jsonb array, c json('{}'))", Dialect::Postgres);
+        let types: Vec<_> = f.members.iter().map(|m| (m.ty.as_str(), m.schema.is_some())).collect();
+        assert_eq!(types, [("jsonb[]", false), ("JSON[]", false), ("jsonb array", false), ("json", true)]);
+        assert!(err("select * from :r::rows(docs jsonb(x))", Dialect::Postgres).contains("takes one string"));
+    }
+
+    #[test]
     fn offsets_in_a_column_list_point_into_the_author_text() {
         let sql = "insert into t :p::rows(a int8 not null, b jsonb('{\"const\": \"it''s\"}'))";
         let f = one(sql, Dialect::Postgres);
@@ -2802,7 +3032,7 @@ mod tests {
         assert_eq!(my("select 1 from t limit 5 -- size\n offset :o::int"), "select 1 from t limit 5 -- size\n offset :o");
         assert_eq!(my("select lag(x, /* back */ :n::int) over (order by x), ntile( /* n */ :k::int) over (order by x) from t"), "select lag(x, /* back */ :n) over (order by x), ntile( /* n */ :k) over (order by x) from t");
         assert_eq!(my("select sum(x) over (order by x rows :n::int /* x */ preceding) from t"), "select sum(x) over (order by x rows :n /* x */ preceding) from t");
-        assert_eq!(my("select :a::text, :b::varchar(20), :c::datetime, :d::double precision, :e::json, :f::int unsigned, ?::date, :u::uuid"), "select :a, :b, CAST(:c AS DATETIME(6)), CAST(:d AS DOUBLE), CAST(:e AS JSON), CAST(:f AS UNSIGNED), CAST(? AS DATE), :u");
+        assert_eq!(my("select :a::text, :b::varchar(20), :c::datetime, :d::double precision, :e::json, :f::int unsigned, ?::date, :u::uuid"), "select :a, :b, CAST(:c AS DATETIME(6)), CAST(:d AS DOUBLE), CAST(:e AS JSON), CAST(CAST(:f AS DECIMAL(20,0)) AS UNSIGNED), CAST(? AS DATE), :u");
         // A text cast is the bare placeholder, which takes the collation of the column it meets,
         // where a CAST to CHAR would take the connection's and fail the comparison; the
         // parameter keeps its cast, which the run time checks.
@@ -2941,17 +3171,20 @@ mod tests {
         let e = expand(sql, found, Dialect::Postgres, &Server::default());
         assert_eq!(
             e.sql,
-            "insert into events (\"id\", \"status\") SELECT \"events\".\"id\", \"events\".\"status\" FROM ROWS FROM (json_to_recordset(:events::json) AS (\"id\" int8, \"status\" text)) WITH ORDINALITY AS \"events\"(\"id\", \"status\", \"reylo.n\") ORDER BY \"events\".\"reylo.n\" on conflict (id) do nothing returning id"
+            "insert into events (\"id\", \"status\") SELECT CASE WHEN ROW(\"events\".\"id\") IS NOT NULL THEN \"events\".\"id\" WHEN pg_catalog.concat('null for a not null member of :events')::boolean THEN NULL END, CASE WHEN ROW(\"events\".\"status\") IS NOT NULL THEN \"events\".\"status\" WHEN pg_catalog.concat('null for a not null member of :events')::boolean THEN NULL END FROM ROWS FROM (json_to_recordset(:events::json) AS (\"id\" int8, \"status\" text)) WITH ORDINALITY AS \"events\"(\"id\", \"status\", \"reylo.n\") ORDER BY \"events\".\"reylo.n\" on conflict (id) do nothing returning id"
         );
         let sql = "select e.id from :events::rows(id int8 not null, note text) e";
         let e = expand(sql, find(sql, Dialect::Postgres, &Server::default()).unwrap(), Dialect::Postgres, &Server::default());
-        assert_eq!(e.sql, "select e.id from (SELECT \"reylo.r\".\"id\", \"reylo.r\".\"note\" FROM json_to_recordset(:events::json) AS \"reylo.r\"(\"id\" int8, \"note\" text) WHERE ROW(\"reylo.r\".\"id\") IS NOT NULL) AS e");
+        assert_eq!(e.sql, "select e.id from (SELECT \"reylo.r\".\"id\", \"reylo.r\".\"note\" FROM json_to_recordset(:events::json) AS \"reylo.r\"(\"id\" int8, \"note\" text) WHERE CASE WHEN ROW(\"reylo.r\".\"id\") IS NOT NULL THEN TRUE WHEN pg_catalog.concat('null for a not null member of :events')::boolean THEN NULL END) AS e");
+        let sql = "select e.docs from :events::rows(docs jsonb[], raws json[]) e";
+        let e = expand(sql, find(sql, Dialect::Postgres, &Server::default()).unwrap(), Dialect::Postgres, &Server::default());
+        assert_eq!(e.sql, "select e.docs from json_to_recordset(:events::json) AS e(\"docs\" jsonb[], \"raws\" json[])");
         let sql = "select * from :events::rows(note text)";
         let e = expand(sql, find(sql, Dialect::Postgres, &Server::default()).unwrap(), Dialect::Postgres, &Server::default());
         assert_eq!(e.sql, "select * from json_to_recordset(:events::json) AS \"events\"(\"note\" text)");
         let sql = "insert into users :user::row(email text not null)";
         let e = expand(sql, find(sql, Dialect::Postgres, &Server::default()).unwrap(), Dialect::Postgres, &Server::default());
-        assert_eq!(e.sql, "insert into users (\"email\") SELECT \"user\".\"email\" FROM json_to_record(:user::json) AS \"user\"(\"email\" text)");
+        assert_eq!(e.sql, "insert into users (\"email\") SELECT CASE WHEN ROW(\"user\".\"email\") IS NOT NULL THEN \"user\".\"email\" WHEN pg_catalog.concat('null for a not null member of :user')::boolean THEN NULL END FROM json_to_record(:user::json) AS \"user\"(\"email\" text)");
     }
 
     #[test]
@@ -2981,13 +3214,13 @@ mod tests {
         let e = expand(sql, find(sql, Dialect::Sqlite, &Server::default()).unwrap(), Dialect::Sqlite, &Server::default());
         assert_eq!(
             e.sql,
-            "insert into events (\"id\", \"meta\") SELECT \"reylo.e\".value ->> '$.\"id\"', nullif(\"reylo.e\".value -> '$.\"meta\"', 'null') FROM json_each(:events) AS \"reylo.e\" WHERE true ORDER BY \"reylo.e\".key"
+            "insert into events (\"id\", \"meta\") SELECT coalesce(\"reylo.e\".value ->> '$.\"id\"', json('null for a not null member')), nullif(\"reylo.e\".value -> '$.\"meta\"', 'null') FROM json_each(:events) AS \"reylo.e\" WHERE true ORDER BY \"reylo.e\".key"
         );
         let sql = "insert into events :events::rows(id bigint not null, ts datetime(6))";
         let e = expand(sql, find(sql, Dialect::Mysql, &Server::default()).unwrap(), Dialect::Mysql, &Server::default());
         assert_eq!(
             e.sql,
-            "insert into events (`id`, `ts`) SELECT `events`.`id`, `events`.`ts` FROM (SELECT `reylo.j`.`reylo.n`, `reylo.j`.`id` AS `id`, `reylo.j`.`ts` AS `ts` FROM JSON_TABLE(:events, '$[*]' COLUMNS (`reylo.n` FOR ORDINALITY, `id` bigint PATH '$.\"id\"' ERROR ON ERROR, `ts` datetime(6) PATH '$.\"ts\"' ERROR ON ERROR)) AS `reylo.j`) AS `events` ORDER BY `events`.`reylo.n`"
+            "insert into events (`id`, `ts`) SELECT `events`.`id`, `events`.`ts` FROM (SELECT `reylo.j`.`reylo.n`, `reylo.j`.`id` AS `id`, `reylo.j`.`ts` AS `ts` FROM JSON_TABLE(:events, '$[*]' COLUMNS (`reylo.n` FOR ORDINALITY, `id` bigint PATH '$.\"id\"' ERROR ON ERROR, `ts` datetime(6) PATH '$.\"ts\"' ERROR ON ERROR)) AS `reylo.j` WHERE CASE WHEN `reylo.j`.`id` IS NOT NULL THEN 1 WHEN EXP(1000 + `reylo.j`.`reylo.n`) THEN NULL END) AS `events` ORDER BY `events`.`reylo.n`"
         );
         let sql = "select * from :p::rows(n integer) as x";
         let e = expand(sql, find(sql, Dialect::Sqlite, &Server::default()).unwrap(), Dialect::Sqlite, &Server::default());
@@ -3036,7 +3269,7 @@ mod tests {
         let my = |server: &Server| expand(sql, find(sql, Dialect::Mysql, server).unwrap(), Dialect::Mysql, server).sql;
         assert_eq!(
             my(&mysql_8()),
-            "select t.id from t join (SELECT `reylo.j`.`id` AS `id`, `reylo.j`.`x` COLLATE utf8mb4_0900_ai_ci AS `x`, UNHEX(`reylo.j`.`data`) AS `data` FROM JSON_TABLE(:p, '$[*]' COLUMNS (`id` bigint PATH '$.\"id\"' ERROR ON ERROR, `x` varchar(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci PATH '$.\"x\"' ERROR ON ERROR, `data` longtext PATH '$.\"data\"' ERROR ON ERROR)) AS `reylo.j`) AS r on r.x = t.x for update"
+            "select t.id from t join (SELECT `reylo.j`.`id` AS `id`, `reylo.j`.`x` COLLATE utf8mb4_0900_ai_ci AS `x`, UNHEX(`reylo.j`.`data`) AS `data` FROM JSON_TABLE(:p, '$[*]' COLUMNS (`reylo.n` FOR ORDINALITY, `id` bigint PATH '$.\"id\"' ERROR ON ERROR, `x` varchar(32) CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci PATH '$.\"x\"' ERROR ON ERROR, `data` longtext PATH '$.\"data\"' ERROR ON ERROR)) AS `reylo.j` WHERE CASE WHEN `reylo.j`.`id` IS NOT NULL AND `reylo.j`.`x` COLLATE utf8mb4_0900_ai_ci IS NOT NULL THEN 1 WHEN EXP(1000 + `reylo.j`.`reylo.n`) THEN NULL END) AS r on r.x = t.x for update"
         );
         // In a database of another character set, the member is declared in it, so that a character it lacks is an error, and compares in its collation.
         let latin1 = Server::of(&[vec![serde_json::json!("8.4.11"), serde_json::json!("latin1"), serde_json::json!("latin1_swedish_ci")]]);
@@ -3080,6 +3313,35 @@ mod tests {
     }
 
     #[test]
+    fn a_mariadb_rows_guard_reads_json_null_as_sql_null_with_or_without_a_schema() {
+        let sql = "select r.id from :p::rows(id int, a JSON not null, b json('{}') not null) r";
+        let server = &mariadb();
+        let expanded = expand(sql, find(sql, Dialect::Mysql, server).unwrap(), Dialect::Mysql, server);
+        assert!(expanded.sql.contains("WHEN NULLIF(`reylo.j`.`a`, 'null') IS NOT NULL AND NULLIF(`reylo.j`.`b`, 'null') IS NOT NULL THEN 1"));
+    }
+
+    #[test]
+    fn a_mysql_upsert_reads_no_member_that_a_row_may_leave_out() {
+        let column = |name: &str, has_default: bool| TableColumn { pg_type: None, name: name.into(), base: "varchar".into(), written: "varchar(9)".into(), not_null: false, has_default, generated: false, always: false, default: None, inherited: false, collation: None };
+        let columns = [column("id", false), column("role", true), column("Bio", true), column("note", false), column("état", true)];
+        let read = |sql: &str, reads: &[&str]| {
+            let at = |read: &&str| {
+                let (table, column) = read.split_once('.').unwrap();
+                let start = sql.rfind(read).unwrap();
+                UpdateRead { table: table.into(), column: column.into(), start, end: start + read.len() }
+            };
+            read_left_out(&one(sql, Dialect::Mysql), sql, &columns, &reads.iter().map(at).collect::<Vec<_>>()).iter().map(|d| sql[d.start..d.start + d.length].to_string()).collect::<Vec<_>>()
+        };
+        let list = "::rows(id int not null, role? varchar(9) not null, bio varchar(9), note varchar(9), état varchar(9))";
+        let sql = format!("insert into t :p{list} on duplicate key update role = p.role, bio = P.bio, état = p.ÉTAT, note = p.note, id = p.id");
+        assert_eq!(read(&sql, &["p.role", "P.bio", "p.ÉTAT", "p.note", "p.id"]), ["p.role", "P.bio", "p.ÉTAT"]);
+        // The rows go by the name the author gives them, and the table by its own.
+        let sql = format!("insert into t :p{list} as `n w` on duplicate key update role = n w.role, bio = t.bio, note = p.role");
+        assert_eq!(read(&sql, &["n w.role", "t.bio", "p.role"]), ["n w.role"]);
+        // A member that every row gives has its value there.
+        assert!(read("insert into t :p::rows(id int not null, role varchar(9) not null) on duplicate key update role = p.role", &["p.role"]).is_empty());
+    }
+    #[test]
     fn a_mysql_insert_takes_the_row_alias_written_after_its_column_list() {
         let sql = "insert into t :p::rows(id bigint not null, x varchar(32) not null) as new on duplicate key update x = new.x";
         let f = one(sql, Dialect::Mysql);
@@ -3087,14 +3349,14 @@ mod tests {
         assert_eq!(f.alias.as_deref(), Some("new"));
         assert_eq!(
             expand(sql, vec![f], Dialect::Mysql, &mysql_8()).sql,
-            "insert into t (`id`, `x`) SELECT new.`id`, new.`x` FROM (SELECT `reylo.j`.`reylo.n`, `reylo.j`.`id` AS `id`, `reylo.j`.`x` COLLATE utf8mb4_0900_ai_ci AS `x` FROM JSON_TABLE(:p, '$[*]' COLUMNS (`reylo.n` FOR ORDINALITY, `id` bigint PATH '$.\"id\"' ERROR ON ERROR, `x` varchar(32) CHARACTER SET utf8mb4 PATH '$.\"x\"' ERROR ON ERROR)) AS `reylo.j`) AS new ORDER BY new.`reylo.n` on duplicate key update x = new.x"
+            "insert into t (`id`, `x`) SELECT new.`id`, new.`x` FROM (SELECT `reylo.j`.`reylo.n`, `reylo.j`.`id` AS `id`, `reylo.j`.`x` COLLATE utf8mb4_0900_ai_ci AS `x` FROM JSON_TABLE(:p, '$[*]' COLUMNS (`reylo.n` FOR ORDINALITY, `id` bigint PATH '$.\"id\"' ERROR ON ERROR, `x` varchar(32) CHARACTER SET utf8mb4 PATH '$.\"x\"' ERROR ON ERROR)) AS `reylo.j` WHERE CASE WHEN `reylo.j`.`id` IS NOT NULL AND `reylo.j`.`x` COLLATE utf8mb4_0900_ai_ci IS NOT NULL THEN 1 WHEN EXP(1000 + `reylo.j`.`reylo.n`) THEN NULL END) AS new ORDER BY new.`reylo.n` on duplicate key update x = new.x"
         );
         // Without AS the next word is the statement's, and without an alias the parameter names the table.
         let f = one("insert into t :p::rows(id bigint) on duplicate key update id = p.id", Dialect::Mysql);
         assert_eq!(f.alias, None);
-        // On MariaDB a JSON member is written as SQL NULL for a JSON null.
-        let sql = "insert into t :p::row(meta json('{}'))";
-        assert!(expand(sql, find(sql, Dialect::Mysql, &mariadb()).unwrap(), Dialect::Mysql, &mariadb()).sql.contains("SELECT NULLIF(`p`.`meta`, 'null') FROM (SELECT `reylo.j`.`meta` AS `meta` FROM JSON_TABLE"));
+        // The insert and the update must both see SQL NULL for a JSON null on MariaDB.
+        let sql = "insert into t :p::row(meta json('{}')) on duplicate key update meta = p.meta";
+        assert!(expand(sql, find(sql, Dialect::Mysql, &mariadb()).unwrap(), Dialect::Mysql, &mariadb()).sql.contains("SELECT `p`.`meta` FROM (SELECT NULLIF(`reylo.j`.`meta`, 'null') AS `meta` FROM JSON_TABLE"));
         // A vector and a geometry, which JSON_TABLE has no column of, are decoded in the rows, where
         // ON DUPLICATE KEY UPDATE reads each as its column does.
         let sql = "insert into t :p::rows(v vector(3), g point) on duplicate key update v = p.v";
@@ -3207,12 +3469,50 @@ mod tests {
     }
 
     #[test]
+    fn a_cast_keeps_the_digits_it_is_written_with_or_says_the_type_takes_none() {
+        let to = |written: &str, dialect: Dialect| cast_around(written, dialect, Spot::Expression, &Server::default()).map(|around| around.map(|(_, after)| after));
+        assert_eq!(to("datetime2(3)", Dialect::Sqlserver), Ok(Some(" AS datetime2(3))".into())));
+        assert_eq!(to("datetime", Dialect::Sqlserver), Ok(Some(" AS datetime)".into())));
+        assert_eq!(to("datetime(3)", Dialect::Sqlserver), Err("SQL Server's `datetime` takes no precision: write `::datetime2(3)`, or `::datetime`.".into()));
+        assert_eq!(to("int(11)", Dialect::Sqlserver), Err("SQL Server's cast to `int` takes no length or precision: write `::int`, not `::int(11)`.".into()));
+        assert_eq!(to("datetime(3)", Dialect::Mysql), Ok(Some(" AS DATETIME(3))".into())));
+        assert_eq!(to("time(3)", Dialect::Mysql), Ok(Some(" AS CHAR) AS TIME(3))".into())));
+        assert_eq!(to("double(8,2)", Dialect::Mysql), Err("MySQL's CAST to `double` takes no digits: write `::double`, not `::double(8,2)`.".into()));
+        // The zero bytes a CAST to BINARY(n) adds are a `binary(n)`'s alone.
+        for (written, after) in [("varbinary(16)", " AS BINARY)"), ("varbinary", " AS BINARY)"), ("binary(16)", " AS BINARY(16))"), ("blob", " AS BINARY)")] {
+            assert_eq!(to(written, Dialect::Mysql), Ok(Some(after.to_string())), "{written}");
+        }
+        for wrong in ["varbinary(2,1)", "varbinary()", "blob(4)", "bytea(4)"] {
+            assert!(to(wrong, Dialect::Mysql).unwrap_err().contains("::varbinary("), "{wrong}");
+        }
+    }
+
+    #[test]
+    fn a_mysql_text_or_bytes_has_the_length_it_is_written_with() {
+        let size = |ty: Type, written: &str| match of_length(ty, written).kind {
+            Kind::String(StringType { size, .. }) | Kind::Bytes(BytesType { size, .. }) => size.map(|size| (size.exact, size.max)),
+            _ => None,
+        };
+        assert_eq!(size(Type::string(), "VARCHAR (4) character set latin1"), Some((None, Some(4))));
+        assert_eq!(size(Type::string(), "char(4)"), Some((None, Some(4))));
+        for national in ["nvarchar(4)", "NATIONAL VARCHAR(4)", "national character varying(4)", "nchar varying(4)", "nchar(4)"] {
+            assert_eq!(size(Type::string(), national), Some((None, Some(4))), "{national}");
+        }
+        assert_eq!(size(Type::bytes(), "varbinary(16)"), Some((None, Some(16))));
+        assert_eq!(size(Type::bytes(), "char(3) byte"), Some((Some(3), None)));
+        // A column of either holds one.
+        assert_eq!((size(Type::string(), "char"), size(Type::bytes(), "binary")), (Some((None, Some(1))), Some((Some(1), None))));
+        assert_eq!((size(Type::string(), "text"), size(Type::boolean(), "tinyint(1)")), (None, None));
+    }
+
+    #[test]
     fn types_compare_in_one_spelling() {
         assert_eq!(mysql_type("INTEGER"), "int");
         assert_eq!(mysql_type("int(11)"), "int");
         assert_eq!(mysql_type("bigint(20) unsigned"), "bigint unsigned");
         assert_eq!(mysql_type("boolean"), "tinyint(1)");
         assert_eq!(mysql_type("tinyint(1)"), "tinyint(1)");
+        assert_eq!((mysql_type("numeric(0)"), mysql_type("DECIMAL (0, 0) unsigned")), ("decimal(10,0)".into(), "decimal(10,0) unsigned".into()));
         assert_eq!(mysql_type("bit"), "bit(1)");
         assert_eq!(mysql_type("BIT (8)"), "bit(8)");
         assert_eq!(mysql_type("GeometryCollection"), "geomcollection");
@@ -3279,7 +3579,7 @@ mod tests {
                 seen.borrow_mut().push(s.to_string());
                 Some(crate::analysis::bare_of(s, dialect, Vec::new()))
             };
-            if let Some(a) = analyze(sql, dialect, &host, &inner, &|_| None, &|d| crate::analysis::bare_of(sql, dialect, d)) {
+            if let Some(a) = analyze(sql, dialect, &host, &inner, &|_, _| None, &|d| crate::analysis::bare_of(sql, dialect, d)) {
                 return (a, seen.into_inner());
             }
             for need in host.needs() {
@@ -3301,7 +3601,7 @@ mod tests {
         let (a, seen) = drive(sql, Dialect::Postgres, rows);
         assert_eq!(
             seen.last().unwrap(),
-            "insert into accounts (\"name\", \"role\", \"email\", \"n\") SELECT \"a\".\"name\", CASE WHEN (\"reylo.e\".\"reylo.v\" -> 'role') IS NOT NULL THEN \"a\".\"role\" ELSE ('member'::text)::text END, \"a\".\"email\", CASE WHEN (\"reylo.e\".\"reylo.v\" -> 'n') IS NOT NULL THEN \"a\".\"n\" ELSE (nextval('public.n_seq'::regclass))::int8 END FROM jsonb_array_elements(:a::jsonb) WITH ORDINALITY AS \"reylo.e\"(\"reylo.v\", \"reylo.n\"), jsonb_to_record(\"reylo.e\".\"reylo.v\") AS \"a\"(\"name\" text, \"role\" text, \"email\" text, \"n\" int8) ORDER BY \"reylo.e\".\"reylo.n\" returning id"
+            "insert into accounts (\"name\", \"role\", \"email\", \"n\") SELECT CASE WHEN ROW(\"a\".\"name\") IS NOT NULL THEN \"a\".\"name\" WHEN pg_catalog.concat('null for a not null member of :a')::boolean THEN NULL END, CASE WHEN (\"reylo.e\".\"reylo.v\" -> 'role') IS NOT NULL THEN CASE WHEN ROW(\"a\".\"role\") IS NOT NULL THEN \"a\".\"role\" WHEN pg_catalog.concat('null for a not null member of :a')::boolean THEN NULL END ELSE ('member'::text)::text END, \"a\".\"email\", CASE WHEN (\"reylo.e\".\"reylo.v\" -> 'n') IS NOT NULL THEN CASE WHEN ROW(\"a\".\"n\") IS NOT NULL THEN \"a\".\"n\" WHEN pg_catalog.concat('null for a not null member of :a')::boolean THEN NULL END ELSE (nextval('public.n_seq'::regclass))::int8 END FROM jsonb_array_elements(:a::jsonb) WITH ORDINALITY AS \"reylo.e\"(\"reylo.v\", \"reylo.n\"), jsonb_to_record(\"reylo.e\".\"reylo.v\") AS \"a\"(\"name\" text, \"role\" text, \"email\" text, \"n\" int8) ORDER BY \"reylo.e\".\"reylo.n\" returning id"
         );
         // No list for the run time to write again.
         assert_eq!(a.structured, vec![Info { name: "a".into(), lists: Vec::new() }]);
@@ -3311,7 +3611,7 @@ mod tests {
         let sql = "insert into accounts :a::row(name text not null, role? text not null)";
         let rows = table(Dialect::Postgres, &[("name", "text", true, None), ("role", "text", true, Some("'member'::text"))]);
         let (_, seen) = drive(sql, Dialect::Postgres, rows);
-        assert_eq!(seen.last().unwrap(), "insert into accounts (\"name\", \"role\") SELECT \"a\".\"name\", CASE WHEN (\"reylo.e\".\"reylo.v\" -> 'role') IS NOT NULL THEN \"a\".\"role\" ELSE ('member'::text)::text END FROM (SELECT :a::jsonb AS \"reylo.v\") AS \"reylo.e\", jsonb_to_record(\"reylo.e\".\"reylo.v\") AS \"a\"(\"name\" text, \"role\" text)");
+        assert_eq!(seen.last().unwrap(), "insert into accounts (\"name\", \"role\") SELECT CASE WHEN ROW(\"a\".\"name\") IS NOT NULL THEN \"a\".\"name\" WHEN pg_catalog.concat('null for a not null member of :a')::boolean THEN NULL END, CASE WHEN (\"reylo.e\".\"reylo.v\" -> 'role') IS NOT NULL THEN CASE WHEN ROW(\"a\".\"role\") IS NOT NULL THEN \"a\".\"role\" WHEN pg_catalog.concat('null for a not null member of :a')::boolean THEN NULL END ELSE ('member'::text)::text END FROM (SELECT :a::jsonb AS \"reylo.v\") AS \"reylo.e\", jsonb_to_record(\"reylo.e\".\"reylo.v\") AS \"a\"(\"name\" text, \"role\" text)");
 
         // SQLite: the default's source text in parentheses, a bare identifier as the string it is.
         let sql = "insert into accounts :a::rows(id? integer not null, name text not null, role? text not null, nick text, token? text not null)";
@@ -3319,7 +3619,7 @@ mod tests {
         let (_, seen) = drive(sql, Dialect::Sqlite, rows);
         assert_eq!(
             seen.last().unwrap(),
-            "insert into accounts (\"id\", \"name\", \"role\", \"nick\", \"token\") SELECT \"reylo.e\".value ->> '$.\"id\"', \"reylo.e\".value ->> '$.\"name\"', CASE WHEN json_type(\"reylo.e\".value, '$.\"role\"') IS NOT NULL THEN \"reylo.e\".value ->> '$.\"role\"' ELSE ('member') END, CASE WHEN json_type(\"reylo.e\".value, '$.\"nick\"') IS NOT NULL THEN \"reylo.e\".value ->> '$.\"nick\"' ELSE ('member') END, CASE WHEN json_type(\"reylo.e\".value, '$.\"token\"') IS NOT NULL THEN \"reylo.e\".value ->> '$.\"token\"' ELSE (lower(hex(randomblob(4)))) END FROM json_each(:a) AS \"reylo.e\" WHERE true ORDER BY \"reylo.e\".key"
+            "insert into accounts (\"id\", \"name\", \"role\", \"nick\", \"token\") SELECT CASE WHEN json_type(\"reylo.e\".value, '$.\"id\"') IS NOT NULL THEN coalesce(\"reylo.e\".value ->> '$.\"id\"', json('null for a not null member')) ELSE NULL END, coalesce(\"reylo.e\".value ->> '$.\"name\"', json('null for a not null member')), CASE WHEN json_type(\"reylo.e\".value, '$.\"role\"') IS NOT NULL THEN coalesce(\"reylo.e\".value ->> '$.\"role\"', json('null for a not null member')) ELSE ('member') END, CASE WHEN json_type(\"reylo.e\".value, '$.\"nick\"') IS NOT NULL THEN \"reylo.e\".value ->> '$.\"nick\"' ELSE ('member') END, CASE WHEN json_type(\"reylo.e\".value, '$.\"token\"') IS NOT NULL THEN coalesce(\"reylo.e\".value ->> '$.\"token\"', json('null for a not null member')) ELSE (lower(hex(randomblob(4)))) END FROM json_each(:a) AS \"reylo.e\" WHERE true ORDER BY \"reylo.e\".key"
         );
 
         // MySQL: unchanged, the lists the run time writes again per call.
@@ -3351,7 +3651,7 @@ mod tests {
                     }
                     Some(a)
                 };
-                if let Some(a) = analyze(sql, Dialect::Mysql, &host, &inner, &|_| None, &|d| crate::analysis::bare_of(sql, Dialect::Mysql, d)) {
+                if let Some(a) = analyze(sql, Dialect::Mysql, &host, &inner, &|_, _| None, &|d| crate::analysis::bare_of(sql, Dialect::Mysql, d)) {
                     return a;
                 }
                 for need in host.needs() {
@@ -3403,10 +3703,10 @@ mod tests {
         let found = find(sql, Dialect::Postgres, &Server::default()).unwrap();
         let columns: Vec<TableColumn> = rows
             .iter()
-            .map(|r| TableColumn { name: r[0].as_str().unwrap().into(), base: "text".into(), written: "text".into(), not_null: r[3] == true, has_default: false, generated: false, always: false, default: None, inherited: r[9] == true, collation: None })
+            .map(|r| TableColumn { pg_type: None, name: r[0].as_str().unwrap().into(), base: "text".into(), written: "text".into(), not_null: r[3] == true, has_default: false, generated: false, always: false, default: None, inherited: r[9] == true, collation: None })
             .collect();
-        let fields: Vec<Field> = found[0].members.iter().map(|m| Field { optional: m.omittable(), ..Field::new(m.name.clone(), Type::string().named("text"), !m.not_null) }).collect();
-        let d = check_table(&found[0], sql, &fields, &columns, &Default::default(), Dialect::Postgres);
+        let members: Vec<_> = found[0].members.iter().map(|m| crate::api::Member { written: m.ty.clone(), schema: None, pg_type: None }).collect();
+        let d = check_table(&found[0], sql, &members, &columns, Dialect::Postgres);
         assert_eq!(d.len(), 1, "{d:?}");
         assert!(d[0].message.starts_with("v.note is a column of a view with no default of its own"), "{}", d[0].message);
     }
@@ -3415,19 +3715,14 @@ mod tests {
     fn a_member_written_as_its_columns_domain_or_quoted_type_is_the_columns_type() {
         let sql = "insert into t :a::rows(d dom_t not null, s \"Status\" not null)";
         let found = find(sql, Dialect::Postgres, &Server::default()).unwrap();
-        let column = |name: &str, base: &str, written: &str| TableColumn { name: name.into(), base: base.into(), written: written.into(), not_null: true, has_default: false, generated: false, always: false, default: None, inherited: false, collation: None };
-        let columns = vec![column("d", "text", "text"), column("s", "Status", "\"Status\"")];
-        let named = |name: &str| Type::string().named(name);
-        let fields: Vec<Field> = vec![
-            Field::new("d", named("public.dom_t"), false),
-            Field::new("s", named("public.\"Status\""), false),
-        ];
-        let domains = std::collections::BTreeMap::from([("public.dom_t".to_string(), "text".to_string())]);
-        let d = check_table(&found[0], sql, &fields, &columns, &domains, Dialect::Postgres);
-        assert!(d.is_empty(), "{d:?}");
-        // Without the domain's base, the member's type is another type than the column's.
-        let d = check_table(&found[0], sql, &fields, &columns, &Default::default(), Dialect::Postgres);
-        assert_eq!(d.len(), 1, "{d:?}");
+        let column = |name: &str, base: &str, pg_type| TableColumn { name: name.into(), base: base.into(), pg_type, written: base.into(), not_null: true, has_default: false, generated: false, always: false, default: None, inherited: false, collation: None };
+        let columns = vec![column("d", "numeric", Some((1700, 655366))), column("s", "Status", Some((16400, -1)))];
+        let mut members: Vec<_> = found[0].members.iter().zip(&columns).map(|(m, c)| crate::api::Member { written: m.ty.clone(), schema: None, pg_type: c.pg_type }).collect();
+        assert!(check_table(&found[0], sql, &members, &columns, Dialect::Postgres).is_empty());
+        // An unbounded numeric and a same-named enum in a different schema.
+        members[0].pg_type = Some((1700, -1));
+        members[1].pg_type = Some((16401, -1));
+        assert_eq!(check_table(&found[0], sql, &members, &columns, Dialect::Postgres).len(), 2);
     }
 
 }

@@ -13,7 +13,7 @@
 //! - `Row`, one row, each field typed from the column's type descriptor (`spec/`): a nullable
 //!   column `Option<T>`, an array whose elements may be NULL `Vec<Option<T>>`, a
 //!   `json_build_object` a struct of its fields; none for a write that returns no rows;
-//! - `SQL`, the statement as it is sent;
+//! - `SQL`, the statement, without the comment it is sent with;
 //! - an enum per database enum the statement reads or binds, and a struct per JSON object it
 //!   builds.
 //!
@@ -154,11 +154,8 @@ fn embed(migrator: TokenStream2) -> syn::Result<TokenStream2> {
     }
     let lock = included(home.join("reylo.lock"));
     // A schema the project file declares is held by the commands of development and CI, and a deploy
-    // runs none of its commands; one source of the schema, as every command holds it to.
-    let schema = if embedded::declares_schema(&project).map_err(|e| syn::Error::new(span, e))? {
-        if home.join("schema.sql").is_file() {
-            return Err(syn::Error::new(span, format!(".reylo.yaml sets migrate.schema, and {shown}/schema.sql is here too: the schema is declared in one place, so delete {shown}/schema.sql, or take migrate.schema out of .reylo.yaml")));
-        }
+    // runs none of its commands.
+    let schema = if embedded::declares_schema(&project, &home).map_err(|e| syn::Error::new(span, e))? {
         quote!(::core::option::Option::None)
     } else {
         included(home.join("schema.sql"))

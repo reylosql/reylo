@@ -192,7 +192,7 @@ $(migrate_main PgPool)
     let nearest = queries::nearest::Query { near: pgvector::Vector::from(vec![1.0, 2.5]) }.run(&pool).await?;
     assert_eq!(nearest.map(|r| r.id), Some(1));
     let found = by_embedding::Query { embedding: pgvector::Vector::from(vec![1.0, 2.0]) }.run(&pool).await?;
-    assert_eq!(found.iter().map(|r| (r.id, r.embedding.as_ref().map(|v| v.to_vec()))).collect::<Vec<_>>(), [(1, Some(vec![1.0, 2.0]))]);
+    assert_eq!(found.iter().map(|r| (r.id, r.embedding.to_vec())).collect::<Vec<_>>(), [(1, vec![1.0, 2.0])]);
     // With ipnetwork and ipnet both on, ipnetwork's type, as sqlx's own macros prefer it.
     let net: sqlx::types::ipnetwork::IpNetwork = "10.0.0.0/8".parse()?;
     let found: Vec<sqlx::types::ipnetwork::IpNetwork> = within::Query { net }.run(&pool).await?.into_iter().map(|r| r.addr).collect();
@@ -309,7 +309,7 @@ $(migrate_main PgPool)
     assert!(due::Query { id: 2 }.run(&pool).await.is_err());
     // A vector on sqlx 0.8, beside a pgvector whose own sqlx support is on 0.9.
     let found = item_by_embedding::Query { embedding: pgvector::Vector::from(vec![1.0, 2.0]) }.run(&pool).await?;
-    assert_eq!(found.iter().map(|r| (r.id, r.embedding.as_ref().map(|v| v.to_vec()))).collect::<Vec<_>>(), [(1, Some(vec![1.0, 2.0]))]);
+    assert_eq!(found.iter().map(|r| (r.id, r.embedding.to_vec())).collect::<Vec<_>>(), [(1, vec![1.0, 2.0])]);
     // An inet and a cidr as ipnet's type, a macaddr, a bit string and a halfvec, on sqlx 0.8.
     let net: sqlx::types::ipnet::IpNet = "10.0.0.0/8".parse()?;
     let mac: sqlx::types::mac_address::MacAddress = "08:00:2b:01:02:03".parse()?;
@@ -372,7 +372,7 @@ uuid = { version = "1", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }' > "$project/Cargo.toml"
 cat > "$project/schema.sql" <<'EOF'
 create table links (id binary(16) primary key, word_id char(36) collate utf8mb4_bin not null, note varchar(20) not null);
-create table words (id int primary key, word varchar(20) collate utf8mb4_bin not null);
+create table words (id int primary key, word varchar(20) collate utf8mb4_bin not null default 'Default');
 insert into words values (1, 'Hello');
 create table spots (id int primary key, pin point not null, seen datetime(6) not null, lasts time not null, was time not null);
 insert into spots values (1, ST_GeomFromText('POINT(1 2)'), '2000-01-01 00:00:00', '01:00:00', '-30:15:00');
@@ -384,6 +384,9 @@ mod word {}
 
 #[reylo::sql("insert into words :words::rows(id int not null, word varchar(20) not null)")]
 mod insert_words {}
+
+#[reylo::sql("insert into words :words::rows(id int not null, word? varchar(20) not null)")]
+mod insert_defaults {}
 
 // Reylo's uuid feature without sqlx's own, which only a UUID column needs.
 #[reylo::sql("insert into links (id, word_id, note) values (:id, :word_id, 'first')")]
@@ -421,6 +424,8 @@ $(migrate_main MySqlPool)
     let mut tx = pool.begin().await?;
     let added = insert_words::Query { words: vec![insert_words::Word { id: 2, word: "World".into() }] }.run(&mut *tx).await?;
     let stored: String = word::Query { id: 2 }.run(&mut *tx).await?.expect("world").word;
+    insert_defaults::Query { words: vec![insert_defaults::Word { id: 3, word: None }] }.run(&mut *tx).await?;
+    assert_eq!(word::Query { id: 3 }.run(&mut *tx).await?.expect("the default").word, "Default");
     let pin: Vec<u8> = get_spot::Query.run(&mut *tx).await?.expect("spot").pin;
     assert_eq!(pin.len(), 25);
     let seen: jiff::civil::DateTime = "1999-12-31T23:59:59.123456".parse()?;

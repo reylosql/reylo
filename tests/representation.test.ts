@@ -656,8 +656,8 @@ test("SQLite: JSON a statement builds is the object its type says on every drive
   'posts', json((select json_group_array(json_object('id', p.id, 'title', p.title)) from posts p where p.user_id = u.id))
 ) as profile
 from users u where u.id = :id::int`,
-    // A BIGINT inside JSON is a JSON number, which JSON.parse rounds past 2^53, as on Postgres;
-    // a truth value is 1 or 0 there, and a BOOLEAN column what it holds.
+    // A BIGINT inside JSON is the BigInt it is as a column, and a number computed from one, which
+    // may be a REAL, is a number; a truth value is 1 or 0 there, and a BOOLEAN column what it holds.
     values: `select json_object('big', github_id, 'score', score, 'flag', active, 'more', id > 1, 'pair', json_array(name, score), 'doc', doc) as o,
   doc, json_object('n', name) || '' as glued from users order by id`,
     rounded: "select json_object('big', github_id + 2) as o from users where id = 1",
@@ -674,7 +674,7 @@ from users u where u.id = :id::int`,
     }
     assert.deepEqual(types, {
       profile: "profile: { user: { id: number; name: string }; posts: { id: number; title: string }[] }",
-      values: "o: { big: number | null; score: number | null; flag: number | string; more: number; pair: [string, number | null]; doc: string | null }; doc: string | null; glued: string",
+      values: "o: { big: bigint | null; score: number | null; flag: boolean; more: boolean; pair: [string, number | null]; doc: string | null }; doc: string | null; glued: string",
       rounded: "o: { big: number | null }",
     });
   } finally {
@@ -686,8 +686,8 @@ from users u where u.id = :id::int`,
   const ann = { profile: { user: { id: 1, name: "ann" }, posts: [{ id: 10, title: "hello" }, { id: 11, title: "world" }] } };
   const bob = { profile: { user: { id: 2, name: "bob" }, posts: [] } };
   const rows = [
-    { o: { big: 9007199254740991, score: 1.5, flag: 1, more: 0, pair: ["ann", 1.5], doc: "[1]" }, doc: "[1]", glued: '{"n":"ann"}' },
-    { o: { big: null, score: null, flag: 0, more: 1, pair: ["bob", null], doc: null }, doc: null, glued: '{"n":"bob"}' },
+    { o: { big: 9007199254740991n, score: 1.5, flag: true, more: false, pair: ["ann", 1.5], doc: "[1]" }, doc: "[1]", glued: '{"n":"ann"}' },
+    { o: { big: null, score: null, flag: false, more: true, pair: ["bob", null], doc: null }, doc: null, glued: '{"n":"bob"}' },
   ];
   const check = async (label: string, run: (q: any, params?: object) => unknown) => {
     assert.deepEqual(plain(await run(profile, { id: 1 })), ann, `${label}: the profile`);

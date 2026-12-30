@@ -11,7 +11,7 @@ import (
 	"github.com/jackc/pgx/v5"
 )
 
-const insertUsersSQL = `insert into users ("email", "name", "bio", "avatar", "role", "tags", "created_at") SELECT "users"."email", "users"."name", "users"."bio", "users"."avatar", CASE WHEN ("reylo.e"."reylo.v" -> 'role') IS NOT NULL THEN "users"."role" ELSE ('member'::user_role)::user_role END, CASE WHEN ("reylo.e"."reylo.v" -> 'tags') IS NOT NULL THEN "users"."tags" ELSE ('{new}'::text[])::text[] END, CASE WHEN ("reylo.e"."reylo.v" -> 'created_at') IS NOT NULL THEN "users"."created_at" ELSE (now())::timestamp with time zone END FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS "reylo.e"("reylo.v", "reylo.n"), jsonb_to_record("reylo.e"."reylo.v") AS "users"("email" text, "name" text, "bio" text, "avatar" bytea, "role" user_role, "tags" text[], "created_at" timestamptz) ORDER BY "reylo.e"."reylo.n"
+const insertUsersSQL = `insert into users ("email", "name", "bio", "avatar", "role", "tags", "created_at") SELECT CASE WHEN ROW("users"."email") IS NOT NULL THEN "users"."email" WHEN pg_catalog.concat('null for a not null member of :users')::boolean THEN NULL END, CASE WHEN ROW("users"."name") IS NOT NULL THEN "users"."name" WHEN pg_catalog.concat('null for a not null member of :users')::boolean THEN NULL END, "users"."bio", "users"."avatar", CASE WHEN ("reylo.e"."reylo.v" -> 'role') IS NOT NULL THEN CASE WHEN ROW("users"."role") IS NOT NULL THEN "users"."role" WHEN pg_catalog.concat('null for a not null member of :users')::boolean THEN NULL END ELSE ('member'::user_role)::user_role END, CASE WHEN ("reylo.e"."reylo.v" -> 'tags') IS NOT NULL THEN CASE WHEN ROW("users"."tags") IS NOT NULL THEN "users"."tags" WHEN pg_catalog.concat('null for a not null member of :users')::boolean THEN NULL END ELSE ('{new}'::text[])::text[] END, CASE WHEN ("reylo.e"."reylo.v" -> 'created_at') IS NOT NULL THEN CASE WHEN ROW("users"."created_at") IS NOT NULL THEN "users"."created_at" WHEN pg_catalog.concat('null for a not null member of :users')::boolean THEN NULL END ELSE (now())::timestamp with time zone END FROM jsonb_array_elements($1::jsonb) WITH ORDINALITY AS "reylo.e"("reylo.v", "reylo.n"), jsonb_to_record("reylo.e"."reylo.v") AS "users"("email" text, "name" text, "bio" text, "avatar" bytea, "role" user_role, "tags" text[], "created_at" timestamptz) ORDER BY "reylo.e"."reylo.n"
 returning id`
 
 // InsertUsersQuery is the statement in insert_users.sql, with its parameters.
@@ -49,7 +49,7 @@ func (r InsertUsersUser) reyloMembers() []reyloMember {
 
 // Run runs the statement and returns every row.
 func (q InsertUsersQuery) Run(ctx context.Context, db DBTX) ([]InsertUsersRow, error) {
-	rows, err := db.Query(ctx, insertUsersSQL, reyloRowsArg("insert_users.sql: parameter :users", reyloOrEmpty(q.Users), false))
+	rows, err := db.Query(ctx, insertUsersSQL, reyloNamed("insert_users.sql: parameter :users", reyloRowsArg(reyloOrEmpty(q.Users), false)))
 	if err != nil {
 		return nil, err
 	}
@@ -58,14 +58,14 @@ func (q InsertUsersQuery) Run(ctx context.Context, db DBTX) ([]InsertUsersRow, e
 
 // All runs the statement and yields its rows as they arrive.
 func (q InsertUsersQuery) All(ctx context.Context, db DBTX) iter.Seq2[InsertUsersRow, error] {
-	return reyloEach(ctx, db, insertUsersSQL, []any{reyloRowsArg("insert_users.sql: parameter :users", reyloOrEmpty(q.Users), false)}, scanInsertUsersRow)
+	return reyloEach(ctx, db, insertUsersSQL, []any{reyloNamed("insert_users.sql: parameter :users", reyloRowsArg(reyloOrEmpty(q.Users), false))}, scanInsertUsersRow)
 }
 
 // Queue adds the statement to a batch. Its result is there once the batch's results are closed. pgx reads
 // the parameters as it sends the batch, so change nothing they point to before then.
 func (q InsertUsersQuery) Queue(b *pgx.Batch) *Queued[[]InsertUsersRow] {
 	r := new(Queued[[]InsertUsersRow])
-	b.Queue(insertUsersSQL, reyloRowsArg("insert_users.sql: parameter :users", reyloOrEmpty(q.Users), false)).Query(func(rows pgx.Rows) error {
+	b.Queue(insertUsersSQL, reyloNamed("insert_users.sql: parameter :users", reyloRowsArg(reyloOrEmpty(q.Users), false))).Query(func(rows pgx.Rows) error {
 		r.value, r.err = pgx.CollectRows(rows, scanInsertUsersRow)
 		r.done = true
 		return r.err

@@ -10,15 +10,18 @@ import (
 // (reyloDeclared). They are @p_1, @p_2 and so on in params' order, as the engine writes them
 // (engine/core/src/lex.rs, Target::AtNumbered). The statement is an argument and not part of the text,
 // where a string would join a line that ends in a backslash to the next. The text is a statement and not
-// the procedure's bare name, so that a wrapper of the driver may put a comment before it, and names the
-// statement's file, by which a log tells it from another.
-func execSQL(source string, n int) string {
+// the procedure's bare name, so that a wrapper of the driver may put a comment before it, and ends with tag,
+// the comment naming the statement's file, by which a log tells it from another.
+func execSQL(tag string, n int) string {
 	var b strings.Builder
 	b.WriteString("exec sp_executesql @statement, @types")
 	for i := 1; i <= n; i++ {
 		fmt.Fprintf(&b, ", @p_%d = @p_%d", i, i)
 	}
-	return b.String() + " /* " + source + " */"
+	if tag != "" {
+		b.WriteString(" " + tag)
+	}
+	return b.String()
 }
 
 // declare is a SQL Server parameter with the type it is declared as, for reyloDeclared: the one its
@@ -38,28 +41,48 @@ func (m *mapper) declare(s Slot, goType, field, bound string) (string, error) {
 	if t.Kind == "enum" && t.Of != nil {
 		t = t.Of
 	}
-	// A text parameter as a *string, nil for NULL.
-	text := field
-	if !strings.HasPrefix(goType, "*") {
-		text = "&" + field
+	text := m.asText(t, goType, field)
+	// A result takes the type it has, or a cast gives it one.
+	digits := t.seconds()
+	if s.Length != nil {
+		digits = *s.Length
 	}
-	switch {
-	case m.pkg.codec(t) == shopspring:
-		text = use("reyloDecimalText") + "(" + text + ")"
-	case strings.TrimPrefix(goType, "*") != "string":
-		text = "(*string)(" + text + ")"
+	own := (s.Length != nil || s.Cast) && digits >= 0
+	kept := func() string {
+		typ := t.Label
+		if typ != "datetime" && typ != "smalldatetime" {
+			typ = fmt.Sprintf("%s(%d)", typ, digits)
+		}
+		return fmt.Sprintf("%s(%q, %d, %s)", use("reyloKeptTime"), typ, digits, bound)
 	}
 	switch t.Label {
-	case "bit", "tinyint", "smallint", "int", "bigint", "real", "float", "uniqueidentifier", "datetime2", "datetimeoffset":
+	case "bit", "tinyint", "smallint", "int", "bigint", "real", "float", "uniqueidentifier":
 		return param(t.Label), nil
-	case "time":
+	case "datetime2", "datetimeoffset", "time":
+		if t.Label == "time" && strings.TrimPrefix(goType, "*") == "string" {
+			bound = m.named(s, goType, field, use("reyloClockArg")+"("+text+")")
+		}
+		if own {
+			return kept(), nil
+		}
 		return param(t.Label), nil
 	case "decimal", "numeric":
+		if s.Cast {
+			bound = m.named(s, goType, field, m.keptText(t, text))
+			return param(fmt.Sprintf("%s(%d, %d)", t.Label, t.Precision, t.Scale)), nil
+		}
 		return fmt.Sprintf("%s(%q, %d, %d, %s)", use("reyloDecimal"), fmt.Sprintf("%s(%d, %d)", t.Label, t.Precision, t.Scale), t.Precision-t.Scale, t.Scale, text), nil
 	case "money", "smallmoney":
+		if s.Cast {
+			bound = m.named(s, goType, field, m.keptText(t, text))
+			return param(t.Label), nil
+		}
 		// It holds only part of the numbers with as many digits as its largest.
 		return fmt.Sprintf("%s(%q, %d, %d, %s)", use("reyloDecimal"), t.Label, t.Precision-t.Scale-1, t.Scale, text), nil
 	case "date", "datetime", "smalldatetime":
+		if own && t.Label != "date" {
+			return kept(), nil
+		}
 		return fmt.Sprintf("%s(%q, %s)", use("reyloDateTime"), t.Label, bound), nil
 	case "binary", "varbinary", "image", "timestamp", "rowversion":
 		return fmt.Sprintf("%s(%d, %s)", use("reyloVarBinary"), t.length(), bound), nil

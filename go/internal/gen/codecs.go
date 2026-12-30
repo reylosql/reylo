@@ -3,6 +3,7 @@ package gen
 import (
 	"fmt"
 	"path"
+	"slices"
 	"strings"
 )
 
@@ -18,6 +19,9 @@ type Codecs struct {
 	Instant  string `json:"instant"`
 	Duration string `json:"duration"`
 	Inet     string `json:"inet"`
+
+	// Nested is allow_nested_arrays: a Postgres array is read and written with its dimensions.
+	Nested bool `json:"-"`
 }
 
 const (
@@ -52,7 +56,11 @@ func (p *pkg) codec(t *Type) string {
 		}
 		return onSQL
 	}
-	switch t.Kind {
+	kind := t.Kind
+	if p.money(t) {
+		kind = "decimal"
+	}
+	switch kind {
 	case "decimal":
 		// Exact on both, with infinity and NaN where the database holds them: on database/sql, the number
 		// as the database writes it, which it reads back the same way.
@@ -63,13 +71,16 @@ func (p *pkg) codec(t *Type) string {
 		return choice(p.codecs.Date, "time.Time", "time.Time")
 	case "time":
 		if t.Offset {
-			// A time that keeps its offset, which pgx has no type for.
-			return ""
+			// A time that keeps its offset, which neither pgx nor Go has a type for: its text.
+			return "string"
 		}
 		return choice(p.codecs.Time, pgtypePath+".Time", "string")
 	case "datetime":
 		return choice(p.codecs.Datetime, "time.Time", "time.Time")
-	case "instant", "zoned_datetime":
+	case "zoned_datetime":
+		// Its offset too.
+		return "time.Time"
+	case "instant":
 		if p.dialect == "mysql" {
 			// A TIMESTAMP, which MySQL describes a parameter for as a DATETIME.
 			return choice(p.codecs.Datetime, "", "time.Time")
@@ -79,15 +90,27 @@ func (p *pkg) codec(t *Type) string {
 		// Exact on pgx: months, days and microseconds apart, since a month has no fixed length. MySQL's
 		// TIME has neither.
 		return choice(p.codecs.Duration, pgtypePath+".Interval", "time.Duration")
+	case "geometry":
+		// As the database sends it, which it reads back the same.
+		return "[]byte"
 	}
-	if p.target == pgx && t.Label == "inet" {
+	if p.target == pgx && t.network() == "inet" {
 		// An address and its prefix length, IPv4 or IPv6: pgx's own choice for both.
 		return choice(p.codecs.Inet, "net/netip.Prefix", "")
 	}
-	if p.target == pgx && t.Label == "cidr" {
+	if p.target == pgx && t.network() == "cidr" {
 		return "net/netip.Prefix"
 	}
 	return ""
+}
+
+// money says whether t is Postgres's money, a decimal its server writes in the session's locale.
+func (p *pkg) money(t *Type) bool { return p.target == pgx && t.Kind == "opaque" && t.Label == "money" }
+
+// holdsMoney says whether s holds money at any depth.
+func (p *pkg) holdsMoney(s Slot) bool {
+	t := s.Type
+	return t != nil && (p.money(t) || t.Subtype != nil && p.holdsMoney(Slot{Type: t.Subtype}) || slices.ContainsFunc(t.Fields, p.holdsMoney) || t.Element != nil && p.holdsMoney(*t.Element))
 }
 
 // named is a type's name in the file's code, from its import path and its name, the import taken.

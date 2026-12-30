@@ -212,8 +212,8 @@ impl Shape {
     }
 
     /// The value written for the field `v` refers to: the field itself, or its values each in the codec it
-    /// is written by.
-    pub(crate) fn tokio_write(&self, v: TokenStream2, json: &TokenStream2) -> TokenStream2 {
+    /// is written by, a document in what `json` gives.
+    pub(crate) fn tokio_write(&self, v: TokenStream2, json: &dyn Fn(TokenStream2) -> TokenStream2) -> TokenStream2 {
         if self.written_as_is() {
             return v;
         }
@@ -222,7 +222,7 @@ impl Shape {
                 let wrapper = codec.wrapper();
                 quote!(#wrapper((#v).to_vec()))
             }
-            Leaf::Json(_) => quote!(#json(#v)),
+            Leaf::Json(_) => json(v),
             Leaf::Codec { ctor, .. } => quote!(#ctor(::core::clone::Clone::clone(#v))),
             Leaf::Structured { .. } => quote!(::reylo::__private::json_text(#v)),
             _ if self.enumeration().is_some() => quote!(::reylo::__private::PgBinaryEnum(*#v)),
@@ -245,6 +245,8 @@ pub(crate) struct Runs<'a> {
     /// A `let` for each value bound, and each argument, in the statement's order.
     pub made: &'a [TokenStream2],
     pub args: &'a [TokenStream2],
+    /// The constant that holds the statement as it is sent.
+    pub statement: &'a TokenStream2,
     pub cardinality: Option<&'a str>,
     pub expression: bool,
     pub borrows: bool,
@@ -253,10 +255,10 @@ pub(crate) struct Runs<'a> {
 impl Runs<'_> {
     /// The row's decoder, and `.run()` and `.stream()`.
     pub(crate) fn tokens(&self) -> (Option<TokenStream2>, TokenStream2) {
-        let Runs { columns, reads, values, made, args, .. } = self;
+        let Runs { columns, reads, values, made, args, statement, .. } = self;
         let sent = quote! {
             #(#made)*
-            let sent = ::reylo::__private::tokio::Sent { sql: SQL, columns: __REYLO_COLUMNS, args: ::std::vec![#(#args),*] };
+            let sent = ::reylo::__private::tokio::Sent { sql: #statement, columns: __REYLO_COLUMNS, args: ::std::vec![#(#args),*] };
         };
         let decode = (!columns.is_empty()).then(|| {
             quote! {

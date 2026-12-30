@@ -168,7 +168,10 @@ impl Dialect for TSql {
 pub fn parse(sql: &str) -> Option<Vec<Statement>> {
     let dialect = TSql;
     let mut tokens = Tokenizer::new(&dialect, &text(sql)).tokenize_with_location().ok()?;
+    split_arrow_at(&mut tokens);
+    drop_hints(&mut tokens);
     openjson_paths(&mut tokens);
+    hex_literals(&mut tokens);
     end_bare_returns(&mut tokens);
     // Each try that stops for a `;` adds one, before a token that had none, so the tries are bounded.
     for _ in 0..=tokens.len() {
@@ -211,6 +214,52 @@ pub fn text(sql: &str) -> std::borrow::Cow<'_, str> {
     String::from_utf8(out).map_or(sql.into(), Into::into)
 }
 
+/// `a<@p` compares `a` with the variable `@p`, where sqlparser reads Postgres's `<@` and the name `p`.
+fn split_arrow_at(tokens: &mut [TokenWithSpan]) {
+    for i in 1..tokens.len() {
+        let (before, after) = tokens.split_at_mut(i);
+        let (arrow, name) = (&mut before[i - 1], &mut after[0]);
+        if let (Token::ArrowAt, Token::Word(w)) = (&arrow.token, &mut name.token) {
+            if w.quote_style.is_none() && arrow.span.end == name.span.start {
+                w.value.insert(0, '@');
+                w.keyword = sqlparser::keywords::Keyword::NoKeyword;
+                name.span.start.column -= 1;
+                arrow.span.end.column -= 1;
+                arrow.token = Token::Lt;
+            }
+        }
+    }
+}
+
+/// A statement without its `OPTION (…)`, whose hints say how the server runs it and never what it
+/// returns: sqlparser reads none.
+fn drop_hints(tokens: &mut Vec<TokenWithSpan>) {
+    let (mut depth, mut hints, mut previous) = (0u32, None, None);
+    let mut keep = vec![true; tokens.len()];
+    for (i, t) in tokens.iter().enumerate() {
+        match &t.token {
+            Token::Whitespace(_) => continue,
+            Token::LParen => {
+                if depth == 0 && hints.is_none() {
+                    hints = previous.filter(|&p: &usize| matches!(&tokens[p].token, Token::Word(w) if w.quote_style.is_none() && w.value.eq_ignore_ascii_case("option")));
+                }
+                depth += 1;
+            }
+            Token::RParen => {
+                depth = depth.saturating_sub(1);
+                if let Some(from) = hints.filter(|_| depth == 0) {
+                    keep[from..=i].fill(false);
+                    hints = None;
+                }
+            }
+            _ => {}
+        }
+        previous = Some(i);
+    }
+    let mut kept = keep.into_iter();
+    tokens.retain(|_| kept.next().unwrap_or(true));
+}
+
 /// sqlparser takes OPENJSON's second argument as a value, but tokenizes a path variable
 /// as an identifier. A placeholder keeps its spelling and span, including in a probe.
 fn openjson_paths(tokens: &mut [TokenWithSpan]) {
@@ -231,6 +280,16 @@ fn openjson_paths(tokens: &mut [TokenWithSpan]) {
         }
         openjson = matches!(&t.token, Token::Word(w) if w.keyword == Keyword::OPENJSON && w.quote_style.is_none()) && !matches!(previous, Some(Token::Period));
         previous = Some(&t.token);
+    }
+}
+
+/// sqlparser prints a hex literal as standard SQL's `X'0102'`, which T-SQL doesn't take. As a number
+/// it keeps T-SQL's own spelling, `0x0102`, in every probe the engine prints.
+fn hex_literals(tokens: &mut [TokenWithSpan]) {
+    for t in tokens {
+        if let Token::HexStringLiteral(digits) = &t.token {
+            t.token = Token::Number(format!("0x{digits}"), false);
+        }
     }
 }
 
@@ -427,6 +486,29 @@ mod tests {
     }
 
     #[test]
+    fn a_hex_literal_prints_as_tsql_writes_one() {
+        let sql = "SELECT 0x0102, isnull(b, 0x), N'X''01''' FROM t WHERE b = 0xEE";
+        assert_eq!(parse(sql).unwrap().iter().map(Statement::to_string).collect::<Vec<_>>(), [sql]);
+    }
+
+    #[test]
+    fn reads_a_comparison_with_no_space_and_a_statement_without_its_hints() {
+        let read = |sql: &str| parse(sql).map(|statements| statements.iter().map(ToString::to_string).collect::<Vec<_>>().join("; "));
+        for op in ["<", ">", "=", "<=", ">=", "<>", "!="] {
+            assert_eq!(read(&format!("select id from t where n{op}@p_1 and n{op}@q")), read(&format!("select id from t where n {op} @p_1 and n {op} @q")), "{op}");
+        }
+        assert_eq!(read("select id from t where n<@p_1").unwrap(), "SELECT id FROM t WHERE n < @p_1");
+        let plain = read("select id from t where n = @p order by id").unwrap();
+        for hint in ["option (recompile)", "OPTION(maxdop 1, optimize for (@p = 1))", "option (use hint ('a)b'))"] {
+            assert_eq!(read(&format!("select id from t where n = @p order by id {hint}")).as_deref(), Some(plain.as_str()), "{hint}");
+        }
+        assert_eq!(read("update t set n = 1 where id = 2 option (recompile); select id from t option (fast 1)").unwrap(), "UPDATE t SET n = 1 WHERE id = 2; SELECT id FROM t");
+        // A statement the parser reads none of, which the loader's tests of what the engine does then rest on.
+        assert_eq!(read("select id from t where 1 !< 0"), None);
+        assert_eq!(read("select [option] (1) from t"), read("select [option](1) from t"));
+    }
+
+    #[test]
     fn finds_the_result_statement() {
         // Declarations, a variable's assignment and a write with no output make no rows.
         let sql = "declare @since datetime2 = dateadd(day, -7, sysutcdatetime())\nselect @n = count(*) from orders\ninsert into log (n) values (1)\nselect id from orders where placed_at > @since";
@@ -506,7 +588,7 @@ mod tests {
         // Everything else reads as the SQL Server dialect reads it.
         for sql in [
             "select top (5) [id], t.[name] n from dbo.t with (nolock) where x = N'a' and y = $5 order by id offset 1 rows",
-            "select top 10 percent with ties name collate Latin1_General_BIN2 as n, row_number() over (order by id) as r from t a cross apply string_split(a.tags, ',') s outer apply (select 1 as one) o option (recompile)",
+            "select top 10 percent with ties name collate Latin1_General_BIN2 as n, row_number() over (order by id) as r from t a cross apply string_split(a.tags, ',') s outer apply (select 1 as one) o",
             "select p.[1] from (select k, v from t) s pivot (max(v) for k in ([1], [2])) p",
             "select id from t for system_time as of '2024-01-01' h where id = 1",
             "select [key], [user], [file] from t [order]",

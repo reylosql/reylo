@@ -3,17 +3,48 @@ package pgcheck
 import (
 	"context"
 	"encoding/json"
+	"errors"
 	"math"
+	"net/netip"
 	"os"
 	"strings"
 	"testing"
 	"time"
 
 	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/pgconn"
+	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/jackc/pgx/v5/pgxpool"
 
 	"github.com/reylosql/reylo/go/e2e/pgdb"
 )
+
+// TestErrors is the errors a program tells apart: a row more than a statement can return, the database's own, and
+// a context's.
+func TestErrors(t *testing.T) {
+	ctx, conn := t.Context(), connect(t)
+	tx, err := conn.Begin(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback(ctx)
+	// A table of the same name first in the search path, with no key.
+	if _, err := tx.Exec(ctx, "create temp table users as select 1::bigint as id, 'a@b' as email, 'A' as name, null::text as bio, 'admin'::public.user_role as role, now() as created_at from generate_series(1, 2)"); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := (pgdb.GetUserQuery{ID: 1}).Run(ctx, tx); !errors.Is(err, pgx.ErrTooManyRows) {
+		t.Errorf("two rows read as %+v %v", r, err)
+	}
+	var db *pgconn.PgError
+	if _, err := (pgdb.SetRoleQuery{ID: 1, Role: "owner"}).Run(ctx, conn); !errors.As(err, &db) || db.Code != "22P02" {
+		t.Errorf("an unknown role: %v", err)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := (pgdb.CountUsersQuery{}).Run(canceled, conn); !errors.Is(err, context.Canceled) {
+		t.Errorf("canceled: %v", err)
+	}
+}
 
 func TestPgx(t *testing.T) {
 	ctx := context.Background()
@@ -58,9 +89,9 @@ func TestPgx(t *testing.T) {
 	if none, err := (pgdb.InsertUsersQuery{}).Run(ctx, pool); err != nil || len(none) != 0 {
 		t.Fatalf("insert none %v %v", none, err)
 	}
-	// Inside a document, each value is the JSON Postgres writes there.
+	// Inside a document, each value has its column's type.
 	j, err := pgdb.JSONValuesQuery{Label: `{"admin":true}`, ID: ids[0].ID}.Run(ctx, pool)
-	if err != nil || !math.IsNaN(float64(j.Doc.N)) || !math.IsInf(float64(j.Doc.I), -1) || j.Doc.F != 1.5 || string(j.Doc.B) != "\x00\xff" || j.Doc.Iv != "1 day 02:00:00" || j.Doc.IP != "10.0.0.1" || j.Doc.T != "Ada" || string(j.Name) != `"Ada"` || string(j.Label) != `"{\"admin\":true}"` {
+	if err != nil || !math.IsNaN(j.Doc.N) || !math.IsInf(j.Doc.I, -1) || j.Doc.F != 1.5 || string(j.Doc.B) != "\x00\xff\\a" || j.Doc.Iv != (pgtype.Interval{Days: 1, Microseconds: 2 * 3600e6, Valid: true}) || j.Doc.IP != netip.MustParsePrefix("10.0.0.1/32") || j.Doc.T != "Ada" || j.Name != "Ada" || string(j.Label) != `"{\"admin\":true}"` {
 		t.Fatalf("json values %+v %v", j, err)
 	}
 	if v, err := j.Doc.Amount.Value(); err != nil || v != "12.50" {
@@ -86,7 +117,7 @@ func TestPgx(t *testing.T) {
 	}
 	w, err := pgdb.UserWithPostsQuery{Email: "a@x"}.Run(ctx, pool)
 	// An enum inside a document is typed by its values, which its JSON Schema lists, named by its place.
-	if err != nil || w.Profile.Role != pgdb.UserWithPostsRoleAdmin || len(w.Posts) != 1 || w.Posts[0].PublishedAt == nil {
+	if err != nil || w.Profile.Role != pgdb.UserRoleAdmin || len(w.Posts) != 1 || w.Posts[0].PublishedAt == nil {
 		t.Fatalf("with posts %+v %v", w, err)
 	}
 	// A parameter compared with a column of its name takes the column's type, so a value read goes
@@ -119,7 +150,7 @@ func TestPgx(t *testing.T) {
 	}
 	// A timestamptz inside a document is its instant, in any session time zone, where Postgres
 	// writes an offset with seconds for a time before the zone's standard time; a date and a
-	// timestamp, which have no offset, are their text.
+	// timestamp, which have no offset, are in UTC, as their columns are.
 	for _, zone := range []string{"UTC", "Africa/Monrovia", "America/New_York"} {
 		config, err := pgx.ParseConfig(os.Getenv("PG_URL"))
 		if err != nil {
@@ -132,7 +163,14 @@ func TestPgx(t *testing.T) {
 		}
 		d, err := pgdb.DatesInJSONQuery{}.Run(ctx, conn)
 		conn.Close(ctx)
-		if err != nil || d.Doc.D != "2026-12-09" || d.Doc.Ts != "2026-12-09T06:05:12.5" || !d.Doc.Tz.Equal(time.Date(2026, 12, 9, 6, 5, 12, 500000000, time.UTC)) ||
+		if os.Getenv("REYLO_GO_OLDEST") != "" {
+			// pgx reads a year past 9999 from text only from v5.11 on, and before it the key is refused.
+			if err == nil || !strings.Contains(err.Error(), `key "far"`) {
+				t.Fatalf("a date in %s that this pgx reads none of: %v", zone, err)
+			}
+			break
+		}
+		if err != nil || d.Doc.D != time.Date(2026, 12, 9, 0, 0, 0, 0, time.UTC) || d.Doc.Ts != time.Date(2026, 12, 9, 6, 5, 12, 500000000, time.UTC) || !d.Doc.Tz.Equal(time.Date(2026, 12, 9, 6, 5, 12, 500000000, time.UTC)) ||
 			!d.Doc.Old.Equal(time.Date(1850, 6, 1, 0, 0, 0, 0, time.UTC)) || !d.Doc.Bc.Equal(time.Date(-43, 3, 15, 12, 0, 0, 0, time.UTC)) || !d.Doc.Far.Equal(time.Date(12026, 1, 1, 0, 0, 0, 0, time.UTC)) {
 			t.Fatalf("dates in %s: %+v %v", zone, d, err)
 		}
@@ -163,6 +201,13 @@ func TestPgx(t *testing.T) {
 	}
 	if len(names) != 2 {
 		t.Fatalf("by ids %v", names)
+	}
+	// JSON has no NaN, which the cast's schema admits none of.
+	for rate, want := range map[float64]string{1.5: `{"rate": 1.5, "marks": [2]}`, math.Inf(1): "", math.NaN(): ""} {
+		r, err := pgdb.JSONRateQuery{P: pgdb.JSONRateP{Rate: rate, Marks: []float64{2}}}.Run(ctx, pool)
+		if want == "" && (err == nil || !strings.Contains(err.Error(), "unsupported value")) || want != "" && (err != nil || string(r.V) != want) {
+			t.Errorf("%v was sent as %s %v", rate, r.V, err)
+		}
 	}
 	// A member before the year 1 is written with BC, and one past 9999 with its five digits.
 	bc, far := time.Date(-43, 3, 15, 12, 0, 0, 0, time.UTC), time.Date(12026, 1, 1, 0, 0, 0, 0, time.UTC)

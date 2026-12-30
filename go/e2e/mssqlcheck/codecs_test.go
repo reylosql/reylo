@@ -2,6 +2,7 @@ package mssqlcheck
 
 import (
 	"database/sql"
+	"encoding/json"
 	"os"
 	"strings"
 	"testing"
@@ -40,6 +41,53 @@ func TestTimes(t *testing.T) {
 	if r, err := (mssqldb.GetInvoiceQuery{ID: q.ID}).Run(ctx, db); err != nil || r == nil || r.Opens != q.Opens || *r.Closes != closes {
 		t.Fatalf("times %+v %v", r, err)
 	}
+	// SQL Server would pass over an offset, and take no text for midnight. A finer time is cut to what it holds.
+	for _, opens := range []string{"09:00:00+02:00", "2026-12-29", ""} {
+		bad := q
+		bad.ID, bad.Opens = guuid.New(), opens
+		if _, err := bad.Run(ctx, db); err == nil || !strings.Contains(err.Error(), "is no time of day's text") {
+			t.Errorf("%q: %v", opens, err)
+		}
+	}
+	q.ID, q.Opens = guuid.New(), "23:59:59.999999999"
+	if _, err := q.Run(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := (mssqldb.GetInvoiceQuery{ID: q.ID}).Run(ctx, db); err != nil || r.Opens != "23:59:59.9999999" {
+		t.Errorf("times %+v %v", r, err)
+	}
+}
+
+// TestKeptTimes cuts a time finer than its parameter's type where a result takes that type, or arithmetic does, and
+// never to a later one.
+func TestKeptTimes(t *testing.T) {
+	ctx, db := t.Context(), open(t)
+	if _, err := db.ExecContext(ctx, "delete from codes"); err != nil {
+		t.Fatal(err)
+	}
+	stored := time.Date(2026, 1, 2, 12, 0, 0, 3e6, time.UTC)
+	row, err := mssqldb.InsertCodeQuery{Code: "kept", At: &stored}.Run(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for given, want := range map[time.Time]time.Time{
+		time.Date(2026, 1, 3, 23, 59, 59, 999999999, time.UTC): time.Date(2026, 1, 3, 23, 59, 59, 997e6, time.UTC),
+		time.Date(2026, 1, 3, 23, 59, 45, 5e6, time.UTC):       time.Date(2026, 1, 3, 23, 59, 45, 3e6, time.UTC),
+		time.Date(2026, 1, 3, 23, 59, 45, 2e6, time.UTC):       time.Date(2026, 1, 3, 23, 59, 45, 0, time.UTC),
+	} {
+		rows, err := mssqldb.CodeTimesQuery{ID: row.ID, At: given, Minute: given, Clock: given.Format("15:04:05.9999999")}.Run(ctx, db)
+		if err != nil || len(rows) != 2 {
+			t.Fatalf("%s: %+v %v", given, rows, err)
+		}
+		if r := rows[1]; !r.At.Equal(want) || !r.Minute.Equal(given.Truncate(time.Minute)) || r.Clock == nil || *r.Clock != given.Format("15:04:05.000") || !rows[0].At.Equal(stored) {
+			t.Errorf("%s: read %v, %v and %v", given, r.At, r.Minute, *r.Clock)
+		}
+	}
+	for since, want := range map[time.Time]int{stored.Add(24*time.Hour - 2*time.Millisecond): 1, stored.Add(24 * time.Hour): 0} {
+		if ids, err := (mssqldb.CodesSinceQuery{Since: since}).Run(ctx, db); err != nil || len(ids) != want {
+			t.Errorf("since %s: %+v %v", since, ids, err)
+		}
+	}
 }
 
 // TestCodecs writes and reads the same table as the Go types codecs.yaml names.
@@ -56,7 +104,7 @@ func TestCodecs(t *testing.T) {
 	if err != nil || r == nil || r.ID != full.ID || !r.Total.Equal(full.Total) || !r.Discount.Equal(discount) || r.Due != date || *r.Paid != date || r.SentAt != full.SentAt || *r.OpenedAt != opened || r.Opens != noon || *r.Closes != closes {
 		t.Fatalf("read %+v %v", r, err)
 	}
-	if d := r.Doc; d.ID != full.ID || !d.Total.Equal(full.Total) || !d.Discount.Equal(discount) || d.Due != "2026-12-29" {
+	if d := r.Doc; d.ID != full.ID || !d.Total.Equal(full.Total) || !d.Discount.Equal(discount) || d.Due != date {
 		t.Fatalf("document %+v", d)
 	}
 	// The UUID is the one SQL Server writes as text.
@@ -78,6 +126,65 @@ func TestCodecs(t *testing.T) {
 		bad.ID, bad.Due = uuid.New(), due
 		if _, err := bad.Run(ctx, db); err == nil || !strings.Contains(err.Error(), "is no civil.Date") {
 			t.Errorf("%v: %v", due, err)
+		}
+	}
+}
+
+// TestCastLimits gives a cast values one unit past what its type keeps: a time is cut and never rounded up, on the
+// last instant of a day, and a number is refused.
+func TestCastLimits(t *testing.T) {
+	ctx, db := t.Context(), open(t)
+	last := time.Date(2026, 12, 31, 23, 59, 59, 999999999, time.UTC)
+	q := mssqldb.CastLimitsQuery{Total: "9999.990", At: last, Legacy: last, Minute: last, Opens: "23:59:59.9999999", Price: "-1.20640"}
+	r, err := q.Run(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	b, _ := json.Marshal(r)
+	if want := `{"total":"9999.99","at":"2026-12-31T23:59:59.999Z","legacy":"2026-12-31T23:59:59.997Z","minute":"2026-12-31T23:59:00Z","opens":"23:59:59","price":"-1.2064"}`; string(b) != want {
+		t.Errorf("read %s, not %s", b, want)
+	}
+	// A datetime's ticks are 1/300 of a second, .0033333 and .0066667, which are .003 and .007 to the millisecond.
+	for given, want := range map[int]int{2999999: 0, 3e6: 3e6, 3333300: 3e6, 6e6: 3e6, 6666600: 3e6, 6666700: 7e6, 7e6: 7e6, 999999999: 997e6} {
+		q.Legacy = time.Date(2026, 12, 31, 23, 59, 59, given, time.UTC)
+		if r, err := q.Run(ctx, db); err != nil || !r.Legacy.Equal(time.Date(2026, 12, 31, 23, 59, 59, want, time.UTC)) {
+			t.Errorf("a datetime of %d nanoseconds: %+v %v", given, r, err)
+		}
+	}
+	for total, want := range map[string]string{"1.235": "it has 3 digits after the point, and its type keeps 2", "-1e4": "it has 5 digits before the point, and its type takes 4"} {
+		q.Total = total
+		if _, err := q.Run(ctx, db); err == nil || !strings.Contains(err.Error(), "cast_limits.sql: parameter :total: "+want) {
+			t.Errorf("%s: %v", total, err)
+		}
+	}
+	// The driver would send the last instant of 9999, or the first of year 1.
+	for _, given := range []time.Time{time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(0, 12, 31, 0, 0, 0, 0, time.UTC)} {
+		past := q
+		past.Total, past.At = "1", given
+		if _, err := past.Run(ctx, db); err == nil || !strings.Contains(err.Error(), "cast_limits.sql: parameter :at: the year of ") {
+			t.Errorf("%v: %v", given, err)
+		}
+	}
+	q.Total = "1"
+	for _, price := range []string{"1.20646", "$1,000.55555"} {
+		q.Price = price
+		if _, err := q.Run(ctx, db); err == nil || !strings.Contains(err.Error(), "parameter :price: it has 5 digits after the point, and its type keeps 4") {
+			t.Errorf("a money of %s: %v", price, err)
+		}
+	}
+	coded := mssqlcodecs.CastLimitsQuery{Total: decimal.RequireFromString("9999.99"), At: civil.DateTimeOf(last), Legacy: civil.DateTimeOf(last), Minute: civil.DateTimeOf(last), Opens: civil.TimeOf(last), Price: decimal.RequireFromString("-1.2064")}
+	cr, err := coded.Run(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if b, _ := json.Marshal(cr); string(b) != `{"total":"9999.99","at":"2026-12-31T23:59:59.999000000","legacy":"2026-12-31T23:59:59.997000000","minute":"2026-12-31T23:59:00","opens":"23:59:59","price":"-1.2064"}` {
+		t.Errorf("under the codecs, read %s", b)
+	}
+	for _, bad := range []func(*mssqlcodecs.CastLimitsQuery){func(q *mssqlcodecs.CastLimitsQuery) { q.Total = decimal.RequireFromString("10000") }, func(q *mssqlcodecs.CastLimitsQuery) { q.Price = decimal.RequireFromString("0.00001") }} {
+		q := coded
+		bad(&q)
+		if _, err := q.Run(ctx, db); err == nil || !strings.Contains(err.Error(), "the point, and its type") {
+			t.Errorf("under the codecs: %v", err)
 		}
 	}
 }

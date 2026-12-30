@@ -1,35 +1,14 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
 import { DatabaseSync } from "node:sqlite";
 import { withSqlcommenter } from "../src/sqlcommenter.ts";
 
-test("the comment ends the statement, before a closing semicolon, its file URL-encoded", () => {
-  const tag = "/*file='queries%2Fget_user.sql'*/";
-  assert.equal(withSqlcommenter("select 1", "queries/get_user.sql"), `select 1 ${tag}`);
-  assert.equal(withSqlcommenter("select 1\n", "queries/get_user.sql"), `select 1 ${tag}`);
-  assert.equal(withSqlcommenter("select 1;\n", "queries/get_user.sql"), `select 1 ${tag};`);
-  assert.equal(withSqlcommenter("select 1 ;  \n\n", "queries/get_user.sql"), `select 1 ${tag};`);
-  // A no-break space the statement ends with is part of its last name, which keeps it.
-  assert.equal(withSqlcommenter("select 1 as x\u00a0\n", "queries/get_user.sql", "postgres"), `select 1 as x\u00a0 ${tag}`);
-  // After a line comment the tag starts a line of its own, so the comment does not take it in.
-  assert.equal(withSqlcommenter("select 1 -- the one\n", "queries/get_user.sql"), `select 1 -- the one\n${tag}`);
-  assert.equal(withSqlcommenter("select 1 # MySQL's\n", "queries/get_user.sql"), `select 1 # MySQL's\n${tag}`);
-  // A quote, which URL encoding leaves, is escaped; a space, a `?` or a `:` is encoded, so no
-  // placeholder can appear in the comment.
-  assert.equal(withSqlcommenter("select 1", "it's here/a b?:c.sql"), "select 1 /*file='it\\'s%20here%2Fa%20b%3F%3Ac.sql'*/");
-});
+// The cases other languages' queries are held to as well (go/internal/gen/sqlcommenter.go).
+const { cases } = JSON.parse(readFileSync(new URL("./sqlcommenter-cases.json", import.meta.url), "utf8")) as { cases: { why: string; sql: string; file: string; dialect?: string; sent: string }[] };
 
-test("on SQLite the comment opens the statement, as it is written", () => {
-  const tag = "/*file='queries%2Fget_user.sql'*/";
-  assert.equal(withSqlcommenter("select 1", "queries/get_user.sql", "sqlite"), `${tag} select 1`);
-  assert.equal(withSqlcommenter("select 1;\n", "queries/get_user.sql", "sqlite"), `${tag} select 1;\n`);
-  assert.equal(withSqlcommenter("-- the one\nselect 1", "queries/get_user.sql", "sqlite"), `${tag} -- the one\nselect 1`);
-});
-
-test("on ClickHouse the comment opens the statement too, since an INSERT's rows run to the statement's end", () => {
-  const tag = "/*file='queries%2Fadd_order.sql'*/";
-  assert.equal(withSqlcommenter("INSERT INTO orders VALUES ({id:UInt64})", "queries/add_order.sql", "clickhouse"), `${tag} INSERT INTO orders VALUES ({id:UInt64})`);
-  assert.equal(withSqlcommenter("SELECT 1;\n", "queries/add_order.sql", "clickhouse"), `${tag} SELECT 1;\n`);
+test("the comment naming a statement's file goes where the database takes it", () => {
+  for (const c of cases) assert.equal(withSqlcommenter(c.sql, c.file, c.dialect), c.sent, c.why);
 });
 
 test("each form runs on SQLite, its comment ignored and in no column's name", () => {

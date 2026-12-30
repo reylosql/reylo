@@ -60,6 +60,36 @@ export function bareName(t: Type): string {
   return last.startsWith('"') ? last.slice(1, -1).replaceAll('""', '"') : last;
 }
 
+/** The digits a time keeps after its seconds, from its tick: 3 of `1/1000`, none of `1`. Undefined where its step is no such fraction, and for a type with none. */
+export function secondDigits(t: Type): number | undefined {
+  const { tick } = t as { tick?: string };
+  return tick === "1" ? 0 : tick?.startsWith("1/1") ? tick.length - 3 : undefined;
+}
+
+/**
+ * A time's fraction cut to `digits`, which a database rounds a finer one to, the last moment of a day
+ * up to the next. `legacy` is SQL Server's `datetime`, which holds each 300th of a second and names it
+ * by its nearest millisecond, .003 or .007, or by its first digits, .0066667.
+ */
+export function cutFraction(fraction: string, digits: number, legacy?: boolean): string {
+  const past = fraction.slice(2);
+  return legacy && past ? fraction.slice(0, 2) + (/^6*[7-9]/.test(past) ? 7 : past < "3" ? 0 : 3) : fraction.slice(0, digits) || "0";
+}
+
+/** A clock's fraction, after its seconds: those a colon stands before, or the last of 6 digits or 14 with none. */
+const CLOCK = /(:\d\d?|(?:^|[T\s])(?:\d{8})?\d{6})\.(\d+)/i;
+/** A length of time's, after its seconds alone, never an hour's or a day's: with a colon before them, their unit after, or in a last number of no unit. */
+const LENGTH = /(:\d\d?|\d?(?=\.\d+\s*s)|(?:^|\s)[-+]?\d*(?=\.\d+\s*$))\.(\d+)/i;
+
+/** A time's text cut to the step its type keeps; any other type's is as it was, an interval's of minutes or longer too, which Postgres cuts itself. */
+export function cutTime(t: Type, text: string): string {
+  const { tick } = t as { tick?: string }, legacy = tick === "1/300", digits = legacy ? 3 : secondDigits(t);
+  if (tick === "60" && t.kind === "datetime") return text.replace(/(:\d\d):[0-5]\d(?:\.\d+)?/, "$1:00");
+  if (digits === undefined) return text;
+  // One cut to nothing keeps its point: Postgres reads 1:30.0 as minutes and seconds, and 1:30 as hours and minutes.
+  return text.replace(t.kind === "duration" ? LENGTH : CLOCK, (_, whole: string, fraction: string) => `${whole}.${cutFraction(fraction, digits, legacy)}`);
+}
+
 /** Whether a type is a MySQL `SET`: an array of its members, each at most once, which `.run()` returns as a `Set`. */
 export function isMysqlSet(t: Type): boolean {
   return t.kind === "array" && t.distinct === true && t.label === "set";
@@ -75,6 +105,24 @@ export function membersOf(t: Type): readonly Type[] {
   return t.kind === "union" ? t.members : [t];
 }
 
+/** A type with each type directly inside it one `each` makes: an array's element, a struct's fields, what a document was written from. */
+function mapInner(t: Type, each: (t: Type) => Type): Type {
+  const slot = <S extends { type: Type }>(s: S): S => ({ ...s, type: each(s.type) });
+  switch (t.kind) {
+    case "enum": case "literal": return { ...t, type: each(t.type) };
+    case "array": return { ...t, element: slot(t.element) };
+    case "struct": return { ...t, fields: t.fields.map(slot), ...(t.extra && { extra: slot(t.extra) }) };
+    case "table": return { ...t, columns: t.columns.map(slot) };
+    case "tuple": return { ...t, elements: t.elements.map(slot), ...(t.optional_elements && { optional_elements: t.optional_elements.map(slot) }), ...(t.rest && { rest: slot(t.rest) }) };
+    case "union": case "intersection": return { ...t, members: t.members.map(each) };
+    case "tagged_union": return { ...t, alternatives: t.alternatives.map(slot) };
+    case "map": return { ...t, key: slot(t.key), value: slot(t.value) };
+    case "range": case "multirange": return { ...t, subtype: each(t.subtype) as typeof t.subtype };
+    case "json_encoded": return { ...t, value: slot(t.value) };
+    default: return t;
+  }
+}
+
 /**
  * A type with each domain it names written as the base type the domain is made from (the
  * analysis's `domains`): what a client decodes a domain's values by, and so what Reylo's
@@ -83,19 +131,7 @@ export function membersOf(t: Type): readonly Type[] {
 export function withBases(t: Type, domains: Readonly<Record<string, string>> | undefined): Type {
   if (domains === undefined || !Object.keys(domains).length) return t;
   const named = "label" in t && t.label !== undefined && domains[t.label] !== undefined ? ({ ...t, label: domains[t.label] } as Type) : t;
-  const slot = <S extends { type: Type }>(s: S): S => ({ ...s, type: withBases(s.type, domains) });
-  switch (named.kind) {
-    case "enum": case "literal": return { ...named, type: withBases(named.type, domains) };
-    case "array": return { ...named, element: slot(named.element) };
-    case "struct": return { ...named, fields: named.fields.map(slot), ...(named.extra && { extra: slot(named.extra) }) };
-    case "table": return { ...named, columns: named.columns.map(slot) };
-    case "tuple": return { ...named, elements: named.elements.map(slot), ...(named.optional_elements && { optional_elements: named.optional_elements.map(slot) }), ...(named.rest && { rest: slot(named.rest) }) };
-    case "union": case "intersection": return { ...named, members: named.members.map((m) => withBases(m, domains)) };
-    case "tagged_union": return { ...named, alternatives: named.alternatives.map(slot) };
-    case "map": return { ...named, key: slot(named.key), value: slot(named.value) };
-    case "range": case "multirange": return { ...named, subtype: withBases(named.subtype, domains) as typeof named.subtype };
-    default: return named;
-  }
+  return mapInner(named, (inner) => withBases(inner, domains));
 }
 
 /** An analysis's parameters and columns with each domain its types name written as its base type ([`withBases`]). */
@@ -112,11 +148,6 @@ export function nestsAnyDeep(t: Type): boolean {
   return (t as { [NESTS]?: true })[NESTS] === true;
 }
 
-/** Whether an array's JSON Schema inside a document is one the project lets hold arrays of its items at any depth. */
-export function schemaNests(schema: object): boolean {
-  return (schema as { [NESTS]?: true })[NESTS] === true;
-}
-
 /** Whether a JSON Schema admits an array at its top, which an array of its items may then hold. */
 export function admitsArray(schema: unknown): boolean {
   if (isFalseSchema(schema)) return false;
@@ -126,22 +157,6 @@ export function admitsArray(schema: unknown): boolean {
   if (Array.isArray(m.enum)) return m.enum.some(Array.isArray);
   const kinds = typeof m.type === "string" ? [m.type] : Array.isArray(m.type) ? m.type : [];
   return !kinds.length || kinds.includes("array");
-}
-
-/**
- * A document's JSON Schema with each array whose items hold no array marked to nest: a Postgres
- * array Postgres wrote there has as many levels as its value, which the schema can't tell from an
- * array a statement built, so under `allow_nested_arrays: true` each may hold its items at any depth.
- */
-function markSchemaNesting(schema: unknown): unknown {
-  if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return schema;
-  const m = schema as Record<string, unknown>;
-  const out: Record<string, unknown> = { ...m };
-  if (m.properties !== null && typeof m.properties === "object" && !Array.isArray(m.properties)) out.properties = Object.fromEntries(Object.entries(m.properties).map(([key, s]) => [key, markSchemaNesting(s)]));
-  for (const key of ["items", "additionalProperties", "not"]) if (key in m) out[key] = markSchemaNesting(m[key]);
-  for (const key of ["anyOf", "allOf", "oneOf", "prefixItems"]) if (Array.isArray(m[key])) out[key] = (m[key] as unknown[]).map(markSchemaNesting);
-  const kinds = typeof m.type === "string" ? [m.type] : Array.isArray(m.type) ? m.type : [];
-  return kinds.includes("array") && m.prefixItems === undefined && m.items !== undefined && !isFalseSchema(m.items) && !admitsArray(m.items) ? Object.assign(out, { [NESTS]: true }) : out;
 }
 
 /**
@@ -177,13 +192,11 @@ function markNesting(t: Type, parameter = false): Type {
   switch (t.kind) {
     case "array": {
       const marked = { ...t, element: { ...t.element, type: markNesting(t.element.type, parameter) } };
-      return postgresArray(t) && t.element.type.kind !== "json" && t.element.type.kind !== "never" && !(parameter && holdsWholeArrays(t)) ? Object.assign(marked, { [NESTS]: true }) : marked;
+      return postgresArray(t) && t.element.type.kind !== "json" && t.element.type.kind !== "json_encoded" && t.element.type.kind !== "never" && !(parameter && holdsWholeArrays(t)) ? Object.assign(marked, { [NESTS]: true }) : marked;
     }
-    case "struct": return { ...t, fields: t.fields.map((f) => ({ ...f, type: markNesting(f.type, parameter) })) };
-    // A document a statement builds holds its Postgres arrays as the statement's columns do; a
-    // parameter's JSON is the caller's, whose arrays are what it passes.
-    case "json": return t.schema === undefined || parameter ? t : { ...t, schema: markSchemaNesting(t.schema) as typeof t.schema };
-    default: return t;
+    // Text of its own, whose points no array of the caller's is.
+    case "range": case "multirange": return t;
+    default: return mapInner(t, (inner) => markNesting(inner, parameter));
   }
 }
 

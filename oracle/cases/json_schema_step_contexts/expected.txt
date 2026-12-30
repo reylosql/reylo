@@ -1,4 +1,4 @@
-aggregates.sql: one () -> { a: jsonb[]?, b: jsonb?[]?, m: text(¬NUL)?, j: jsonb ((string | integer)?)[]?, f: text(¬NUL)? }
+aggregates.sql: one () -> { a: jsonb[]?, b: jsonb?[]?, m: text(¬NUL)?, j: jsonb (jsonb string | integer?)[]?, f: text(¬NUL)? }
 case_arms.sql: many () -> { v: jsonb?, w: jsonb? }
 casts.sql: many () -> { count: int4?, last_text: text(¬NUL), n: numeric?, note_text: text(¬NUL), mix_text: text(¬NUL)?, opt: int4?, ekey: bool? }
 coalesced.sql: many () -> { k: text(¬NUL), o: jsonb, p: text(¬NUL)? }
@@ -6,7 +6,7 @@ cte_subscript.sql: many () -> { p: jsonb integer | boolean, p0: jsonb integer | 
 cut_key_derived.sql: many () -> { a: jsonb?, b: text(¬NUL)?, c: jsonb?, e: text(¬NUL)? }
 cut_key_tested.sql: many () -> { a: jsonb?, b: text(¬NUL)?, c: jsonb string }
 cut_key_view.sql: many () -> { a: jsonb?, b: jsonb? }
-cut_key_with.sql: many () -> { a: jsonb?, b: jsonb { d: any } }
+cut_key_with.sql: many () -> { a: jsonb?, b: jsonb { d: jsonb? } }
 delete_returning.sql: at_most_one (id: int4) -> { k: text(¬NUL, 'p' | 'q'), gone: jsonb?, p: jsonb? }
 derived_alias.sql: many () -> { x: jsonb?, y: jsonb string }
 domain.sql: many () -> { first: jsonb integer, sub_first: jsonb integer, fn_last: jsonb integer, second: text(¬NUL)? }
@@ -16,7 +16,7 @@ enum_steps.sql: many () -> { e0: jsonb ('z' | 1)??, elast: text(¬NUL)?, ekey: j
 from_functions.sql: many () -> { x0: jsonb?, ek: jsonb? }
 full_join_using.sql: many () -> { x: jsonb?, y: jsonb? }
 grouping_sets_expr.sql: many () -> { p: jsonb?, f: jsonb?, n: int8 }
-in_constructor.sql: many () -> { o: jsonb { m: (string | integer)?, e: (1 | true)?, v: string, r: integer }, a: jsonb [integer | boolean, boolean], t: jsonb? }
+in_constructor.sql: many () -> { o: jsonb { m: jsonb string | integer?, e: jsonb 1 | true?, v: jsonb string, r: json integer }, a: jsonb (jsonb integer | boolean, jsonb boolean), t: jsonb ('z' | 1)?? }
 key_spellings.sql: many () -> { a: jsonb 'p' | 'q', b: jsonb 'p' | 'q', c: jsonb 'p' | 'q', d: jsonb ({ k: 'p' | 'q', *: any })[], e: jsonb integer | boolean, f: jsonb string | integer, g: jsonb 'p' | 'q' }
 left_join_using.sql: many () -> { x: jsonb string, y: jsonb? }
 merge_returning.sql: many (id: int4) -> { p: jsonb?, q: jsonb?, dd: jsonb { k: 'p' | 'q', *: any } }

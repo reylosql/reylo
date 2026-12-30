@@ -4,11 +4,14 @@ import { DatabaseSync } from "node:sqlite";
 import { execute, type QueryModule } from "./run.ts";
 import { renderParamType, renderType } from "../src/render.ts";
 import * as pieces from "../src/module.ts";
+import { readWrittenBit, readWrittenTime, readWrittenTimestamp } from "../src/mysql-values.ts";
+import { readWrittenTime as mssqlWrittenTime } from "../src/sqlserver-values.ts";
+import { columnNumbersReader } from "../src/pieces.ts";
 import { textOf } from "../src/postgres-values.ts";
 import { columnKind, DecodeError, duration, hstore, hstoreText, instant, kindType, money, numbersInJson, parseRow, postgresInterval, postgresLiteral, postgresYear, RawJson, scalarKind, textDecoder, withinDimensions, utf8, writeJson } from "../src/values.ts";
 import { withBases, type EngineType } from "../src/engine-type.ts";
 import { array, field, lite, my, oneOf, pg, record } from "./descriptors.ts";
-import type { Columns } from "../src/values.ts";
+import type { Columns, JsonNumbers } from "../src/values.ts";
 import { bunSql, mariadbPool, mysql2Pool, pgPool } from "./stand-ins.ts";
 
 /** A definition without its columns, as one written by hand may leave them. */
@@ -87,7 +90,7 @@ test("a geometric type is an object of its fields, declared and decoded alike, a
   }
 });
 
-test("a Postgres row value is an object of its fields, each decoded and bound as a column of its type is", () => {
+test("a Postgres row value is an object of its fields, each decoded as a column of its type is", () => {
   const address = record([field("street", pg("text"), true), field("zip", pg("int4"), true), field("tags", array(pg("text")), true), field("at", pg("timestamptz"), true), field("spot", pg("point"), true), field("boxes", array(pg("box")), true)], "public.address");
   const kind = columnKind(address, "postgres");
   assert.equal(kind, '("public.address",["street","text"],["zip","int"],["tags","text[]"],["at","timestamptz"],["spot","point"],["boxes","box[]",";"])');
@@ -100,21 +103,8 @@ test("a Postgres row value is an object of its fields, each decoded and bound as
   assert.deepEqual(parseRow("()", 1), [null]);
   assert.deepEqual(textDecoder(`${kind}[]`)(`{${JSON.stringify(text)},NULL}`), [value, null]);
   assert.equal(renderType(address, "postgres"), "{ street: string | null; zip: number | null; tags: (string | null)[] | null; at: string | null; spot: { x: number; y: number } | null; boxes: ({ high: { x: number; y: number }; low: { x: number; y: number } } | null)[] | null }");
-  // Back as the text record_in reads: every field quoted, NULL empty, and a field left out NULL.
-  const literal = postgresLiteral(address, { ...value, tags: ["a", null], boxes: [{ high: { x: 3, y: 4 }, low: { x: 1, y: 2 } }] }, (m) => assert.fail(m));
-  assert.equal(literal, String.raw`("1 \"Main\", St","12345","{\"a\",NULL}","2026-10-20T08:00:00.000000Z","(1,2)","{\"(3,4),(1,2)\"}")`);
-  assert.equal(postgresLiteral(address, { zip: 1 }, (m) => assert.fail(m)), '(,"1",,,,)');
-  const refuse = (v: unknown, expected: RegExp) => assert.throws(() => postgresLiteral(address, v, (m) => { throw new TypeError(m); }), expected);
-  refuse("(x,1)", /^TypeError: public\.address, an object of its fields \(street, zip, tags, at, spot, boxes\); got "\(x,1\)"\.$/);
-  refuse({ stret: "x" }, /^TypeError: public\.address, which has no field "stret"; its fields are street, zip, tags, at, spot, boxes\.$/);
-  refuse({ spot: "(1,2)" }, /^TypeError: public\.address, whose field "spot" is a point, \{ x: number; y: number \}; got "\(1,2\)"\.$/);
-  // A composite with a `never` field refuses explicit null and any value; omission follows `optional`.
-  const optNever = record([field("a", pg("int4")), field("b", { kind: "never" }, false, true)], "public.opt_never");
-  assert.equal(postgresLiteral(optNever, { a: 1 }, (m) => assert.fail(m)), '("1",)');
-  assert.throws(() => postgresLiteral(optNever, { a: 1, b: null }, (m) => { throw new TypeError(m); }), /whose field "b" is never, which holds no value; got null/);
-  assert.throws(() => postgresLiteral(optNever, { a: 1, b: "x" }, (m) => { throw new TypeError(m); }), /whose field "b" is never, which holds no value; got "x"/);
-  const reqNever = record([field("a", pg("int4")), field("b", { kind: "never" })], "public.req_never");
-  assert.throws(() => postgresLiteral(reqNever, { a: 1 }, (m) => { throw new TypeError(m); }), /whose field "b" is never, which holds no value; got undefined/);
+  // Its text would go by the fields' places, so none is written.
+  assert.throws(() => postgresLiteral(address, value, (m) => { throw new TypeError(m); }), /^TypeError: a row value of public\.address, which Postgres reads by position: take it in a ::row, which goes by its fields' names\.$/);
 });
 
 test("a range is an object of its bounds and their brackets, each bound in its subtype's form, and goes back as the text it came from", () => {
@@ -321,7 +311,7 @@ test("timestamptz: the instant's ISO 8601 text in UTC, the fraction in six digit
 
 test("timestamptz: the text read by position is the pattern's, for every server text and for text that is not one", () => {
   // The reading by pattern alone, as `instant` was before it read the usual text by position.
-  const TSTZ = /^(\d{4,})-(\d\d)-(\d\d) (\d\d):(\d\d):(\d\d)(\.\d{1,6})?([+-])(\d\d|1\d\d)(?::(\d\d))?(?::(\d\d))?( BC)?$/;
+  const TSTZ = /^(\d{4,})-(\d\d)-(\d\d)[ T](\d\d):(\d\d):(\d\d)(\.\d{1,6})?([+-])(\d\d|1\d\d)(?::(\d\d))?(?::(\d\d))?( BC)?$/;
   const pad = (n: number, width = 2) => String(n).padStart(width, "0");
   const isoYear = (y: number) => (y >= 0 && y <= 9999 ? pad(y, 4) : `${y < 0 ? "-" : "+"}${pad(Math.abs(y), 6)}`);
   const daysFromCivil = (y: number, m: number, d: number) => {
@@ -360,7 +350,8 @@ test("timestamptz: the text read by position is the pattern's, for every server 
   const random = () => ((seed = (Math.imul(seed ^ (seed >>> 15), 0x2c1b3c6d) + 0x6d2b79f5) | 0) >>> 0) / 2 ** 32;
   const int = (lo: number, hi: number) => lo + Math.floor(random() * (hi - lo + 1));
   const pick = <T,>(xs: readonly T[]): T => xs[int(0, xs.length - 1)]!;
-  const DAYS = [31, 29, 31, 30, 31, 30, 31, 31, 30, 31, 30, 31];
+  // The days of a month, a leap year's February among them, 1 BC being year 0.
+  const days = (year: number, month: number) => (month === 2 ? (year % 4 === 0 && (year % 100 !== 0 || year % 400 === 0) ? 29 : 28) : [4, 6, 9, 11].includes(month) ? 30 : 31);
   // What the server writes in DateStyle ISO: a year of four digits or more (` BC` before 1 AD), a
   // fraction of up to six digits, an offset in hours, minutes or seconds (a zone's local mean time).
   const serverText = () => {
@@ -370,13 +361,14 @@ test("timestamptz: the text read by position is the pattern's, for every server 
     const fraction = random() < 0.5 ? "" : `.${String(int(0, 999999)).padStart(6, "0").slice(0, int(1, 6))}`;
     const sign = random() < 0.5 ? "+" : "-";
     const zone = random();
-    const offset = `${sign}${pad(int(0, 15))}${zone < 0.6 ? "" : `:${pad(int(0, 59))}${zone < 0.85 ? "" : `:${pad(int(0, 59))}`}`}`;
-    return `${pad(year, 4)}-${pad(month)}-${pad(int(1, DAYS[month - 1]!))} ${pad(int(0, 23))}:${pad(int(0, 59))}:${pad(int(0, 59))}${fraction}${offset}${kind >= 0.9 ? " BC" : ""}`;
+    const offset = zone < 0.1 ? "+00:00" : `${sign}${pad(int(0, 15))}${zone < 0.6 ? "" : `:${pad(int(0, 59))}${zone < 0.85 ? "" : `:${pad(int(0, 59))}`}`}`;
+    // A `T` parts the date and the time inside JSON.
+    return `${pad(year, 4)}-${pad(month)}-${pad(int(1, days(kind < 0.9 ? year : 1 - year, month)))}${random() < 0.7 ? " " : "T"}${pad(int(0, 23))}:${pad(int(0, 59))}:${pad(int(0, 59))}${fraction}${offset}${kind >= 0.9 ? " BC" : ""}`;
   };
   // A server text with one character changed, taken out or put in: text the pattern refuses, or reads otherwise.
   const CHARS = "0123456789-+:. BCTZx";
   const mutated = () => {
-    const t = serverText();
+    const t = serverText().replace("T", " ");
     const at = int(0, t.length - 1);
     const op = random();
     return op < 0.5 ? t.slice(0, at) + pick([...CHARS]) + t.slice(at + 1) : op < 0.75 ? t.slice(0, at) + t.slice(at + 1) : t.slice(0, at) + pick([...CHARS]) + t.slice(at);
@@ -1073,4 +1065,78 @@ test("a driver's own array of JSON keeps its levels, each JSON value still its t
 test("bytes as text keep a leading U+FEFF, as the server's text has it, with a Buffer or without", () => {
   const bytes = Uint8Array.of(0xef, 0xbb, 0xbf, 0x61);
   for (const v of [Buffer.from(bytes), bytes]) assert.equal(utf8(v), "\uFEFFa");
+});
+
+test("Postgres: a date's, a timestamp's and a timestamptz's reader gives one answer for a text and for JSON's spelling of it, and leaves another type's text as it is", () => {
+  const texts = {
+    "2026-10-30": ["2026-10-30", , ],
+    "0044-03-15 BC": ["-000043-03-15", , ],
+    "2026-10-30 10:00:00": [, "2026-10-30T10:00:00.000000", ],
+    "2026-10-30 10:00:00.5": [, "2026-10-30T10:00:00.500000", ],
+    "2026-10-30 10:00:00.123456": [, "2026-10-30T10:00:00.123456", ],
+    "0044-03-15 12:00:00 BC": [, "-000043-03-15T12:00:00.000000", ],
+    "0044-03-15 12:00:00.5 BC": [, "-000043-03-15T12:00:00.500000", ],
+    "12026-10-30 10:00:00": [, "+012026-10-30T10:00:00.000000", ],
+    "2026-10-30 10:00:00+00": [, , "2026-10-30T10:00:00.000000Z"],
+    "2026-10-30 10:00:00.5-07:30": [, , "2026-10-30T17:30:00.500000Z"],
+    "2026-10-30 10:00:00.123456+00:00": [, , "2026-10-30T10:00:00.123456Z"],
+    "0044-03-15 12:00:00+00 BC": [, , "-000043-03-15T12:00:00.000000Z"],
+    infinity: ["infinity", "infinity", "infinity"],
+  } satisfies Record<string, (string | undefined)[]>;
+  // A `T` parts the date and the time inside JSON.
+  const parted = (text: string) => text.replace(/ (?=\d\d:)/, "T");
+  for (const [text, own] of Object.entries(texts)) {
+    for (const [i, kind] of ["date", "timestamp", "timestamptz"].entries()) {
+      const read = textDecoder(kind), values = [text, parted(text)].map((x) => parted(read(x) as string));
+      assert.equal(values[0], values[1], `${kind}: ${text}`);
+      if (own[i] !== undefined) assert.equal(values[0], own[i], `${kind}: ${text}`);
+      // A year's own form apart, which each reader gives alike.
+      else if (!/BC$|^\d{5}/.test(text)) assert.equal(values[0], parted(text), `${kind}: ${text}`);
+    }
+  }
+});
+
+test("MySQL: a date and time inside a document has the digits its type has, and its T, as a column of it has", () => {
+  const plan: JsonNumbers = { keys: [["whole", { column: "timestamp" }], ["millis", { column: "timestamp", digits: 3 }], ["micros", { column: "timestamp", digits: 6 }], ["took", { column: "time" }], ["cents", { column: "time", digits: 2 }], ["exact", { column: "time", digits: 6 }]] };
+  const read = columnNumbersReader((v) => JSON.parse(v), plan, { timestamp: readWrittenTimestamp, time: readWrittenTime });
+  const at = "2026-10-20 10:00:00.120000", time = "-838:59:59.250000";
+  assert.deepEqual(read(JSON.stringify({ whole: at, millis: at, micros: at, took: time, cents: time, exact: time }), "doc"), {
+    whole: "2026-10-20T10:00:00",
+    millis: "2026-10-20T10:00:00.120",
+    micros: "2026-10-20T10:00:00.120000",
+    took: "-838:59:59",
+    cents: "-838:59:59.25",
+    exact: "-838:59:59.250000",
+  });
+});
+
+test("MySQL: a truth value inside a document is a boolean, a BIT(1)'s bytes and a comparison written as 1 alike", () => {
+  const plan: JsonNumbers = { items: { either: [{ column: "bool" }, { column: "bool", of: "number" }] } };
+  const read = columnNumbersReader((v) => JSON.parse(v), plan, { bool: readWrittenBit });
+  assert.deepEqual(read('["base64:type16:AQ==", "base64:type16:AA==", 1, 0, true, false, null]', "doc"), [true, false, true, false, true, false, null]);
+  // A TINYINT(1) may hold any other number, which is refused as its column's is.
+  for (const [doc, message] of [["[0, 2]", 'Column "doc" holds, inside its JSON at /1, 2, which its type does not hold. To read it, cast it to text inside the JSON.'], ["[-1]", 'Column "doc" holds, inside its JSON at /0, -1, which its type does not hold. To read it, cast it to text inside the JSON.']] as const) {
+    assert.throws(() => read(doc, "doc"), (e: Error) => e instanceof DecodeError && e.message === message, doc);
+  }
+});
+
+test("SQL Server: a date and time inside a document has the digits its type has, and a zero offset's, as a column of it has", () => {
+  const read = (digits: number, text: string) => mssqlWrittenTime(text, "at", digits);
+  assert.deepEqual([read(7, "10:00:00"), read(3, "10:00:00.120"), read(0, "10:00:00")], ["10:00:00.0000000", "10:00:00.120", "10:00:00"]);
+  assert.deepEqual([read(3, "2026-10-20T10:00:00"), read(3, "2026-10-20T10:00:00Z"), read(0, "2026-10-20T10:00:00Z"), read(3, "2026-10-20T10:00:00.5-07:00")], ["2026-10-20T10:00:00.000", "2026-10-20T10:00:00.000+00:00", "2026-10-20T10:00:00+00:00", "2026-10-20T10:00:00.5-07:00"]);
+});
+
+test("a geometry inside a document is GeoJSON with its SRID, as a column of it is, and what stands in its place is left as it is", () => {
+  const geometry = (dialect: "postgres" | "mysql", srid = 0): JsonNumbers => ({ column: "geometry", codec: { geometry: dialect, srid }, of: "object" });
+  const read = (plan: JsonNumbers, doc: unknown) => columnNumbersReader((v) => JSON.parse(v), plan, {})(JSON.stringify(doc), "doc");
+  const point = { type: "Point", coordinates: [1, 2] }, crs = (name: string) => ({ type: "name", properties: { name } });
+  assert.deepEqual(read(geometry("postgres"), { type: "Point", crs: crs("EPSG:3857"), coordinates: [1, 2] }), { ...point, srid: 3857 });
+  assert.deepEqual(read(geometry("postgres"), point), { ...point, srid: 0 });
+  assert.deepEqual(read({ items: geometry("mysql", 4326) }, [point, null, { type: "GeometryCollection", geometries: [point] }]), [{ ...point, srid: 4326 }, null, { type: "GeometryCollection", geometries: [point], srid: 4326 }]);
+  // Beside an object of the statement's own, each is read as itself.
+  const either: JsonNumbers = { keys: [["at", { either: [geometry("postgres"), { keys: [["id", "bigint"]] }] }]] };
+  assert.deepEqual([read(either, { at: { id: 1 } }), read(either, { at: point }), read(either, { at: [1] })], [{ at: { id: 1n } }, { at: { ...point, srid: 0 } }, { at: [1] }]);
+  // An authority's code is no SRID but where PostGIS ships its rows, or the column declares the SRID.
+  assert.throws(() => read({ keys: [["at", geometry("postgres")]] }, { at: { ...point, crs: crs("sr-org:7483") } }), (e: Error) => e instanceof DecodeError && e.message === `Column "doc" holds, inside its JSON at /at, a geometry in "sr-org:7483", whose SRID its GeoJSON doesn't say (js.codecs.geometry is GeoJSON in the project file). Write it into the document as text (ST_AsText) to read it as it is.`);
+  assert.deepEqual(read(geometry("postgres", 97483), { ...point, crs: crs("sr-org:7483") }), { ...point, srid: 97483 });
 });

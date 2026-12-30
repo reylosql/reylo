@@ -1,0 +1,5 @@
+insert_counted.sql: none (id: int4, qty: int4, code: text(¬NUL)?) -> {  }
+insert_people.sql: none (id: int4, first: text(¬NUL), last: text(¬NUL), title: text(¬NUL), body: text(¬NUL), nick: text(¬NUL), alias: text(¬NUL)?, a: text(¬NUL)?, b: text(¬NUL)?) -> {  }
+insert_ticket.sql: none (id: int4, status: public.status('open' | 'closed')?) -> {  }
+insert_trial.sql: none (id: int4, tags: text(¬NUL)[], days: int4) -> {  }
+update_people.sql: none (first: text(¬NUL), body: text(¬NUL), nick: text(¬NUL), alias: text(¬NUL)?, b: text(¬NUL)?, id: int4) -> {  }

@@ -6,8 +6,36 @@
 
 use serde::{Deserialize, Serialize};
 
-/// The kinds of value.
-const KINDS: [&str; 13] = ["decimal", "uuid", "date", "time", "datetime", "instant", "zoned_datetime", "duration", "bytes", "set", "vector", "geometry", "inet"];
+/// The kinds of value, and the types of each database that are one. A language differs only where its
+/// driver does, as sqlx does with a type of its own for `money`.
+const KINDS: [&str; 13] = [
+    // Postgres `numeric` and `money`, MySQL and ClickHouse `DECIMAL`, SQL Server `decimal`, `numeric`, `money` and `smallmoney`.
+    "decimal",
+    // Postgres `uuid`, ClickHouse `UUID`, SQL Server `uniqueidentifier`.
+    "uuid",
+    // `date`, and ClickHouse `Date32`.
+    "date",
+    // `time` on Postgres and SQL Server.
+    "time",
+    // Postgres `timestamp`, MySQL `DATETIME`, and `TIMESTAMP` unless the driver fixes the session's zone, SQL Server `datetime2`, `datetime` and `smalldatetime`.
+    "datetime",
+    // Postgres `timestamptz`, MySQL `TIMESTAMP` where the driver fixes the session's zone, ClickHouse `DateTime` and `DateTime64`.
+    "instant",
+    // SQL Server `datetimeoffset`.
+    "zoned_datetime",
+    // Postgres `interval`, MySQL `TIME`.
+    "duration",
+    // Postgres `bytea`, MySQL `BINARY`, `VARBINARY` and `BLOB`, and in TypeScript a `BIT` wider than 1, SQLite `BLOB`, SQL Server `binary`, `varbinary`, `image` and `rowversion`.
+    "bytes",
+    // MySQL `SET`.
+    "set",
+    // pgvector's `vector` and `halfvec`, MySQL `VECTOR`.
+    "vector",
+    // PostGIS `geometry` and `geography`, MySQL `GEOMETRY`.
+    "geometry",
+    // Postgres `inet` and `cidr`, ClickHouse `IPv4` and `IPv6`.
+    "inet",
+];
 
 /// Whether each kind is in `chosen` or `only`, and nothing else is.
 const fn every_kind(chosen: &[&str], only: &[&str]) -> bool {
@@ -94,6 +122,7 @@ pub(crate) fn only(message: &str) -> Option<&'static str> {
         "js" => Codecs::ONLY,
         "go" => GoCodecs::ONLY,
         "rust" => RustCodecs::ONLY,
+        "blood" => BloodCodecs::ONLY,
         _ => return None,
     };
     let kind = rest.split('`').next()?;
@@ -171,7 +200,7 @@ codecs! {
         bytes: "binary data is always a `[]byte` in Go, so it takes no codec",
         set: "a SET is always a slice of its labels in Go, so it takes no codec",
         vector: "a vector is always a `[]float32` in Go, so it takes no codec",
-        geometry: "a geometry has no Go type yet: cast it to text in the statement",
+        geometry: "a geometry is always its database's own bytes in Go, a `[]byte`, so it takes no codec",
     }
 }
 
@@ -200,5 +229,34 @@ codecs! {
     } also {
         /// Dates, times and instants, and the arrays and ranges of them; and with jiff, durations.
         dates: RustDates { Jiff = "jiff", Chrono = "chrono", Time = "time" },
+    }
+}
+
+codecs! {
+    /// The Blood type of each kind of value, named as Blood names it. `str` is the text the database
+    /// writes, which holds what the other type refuses, as an infinite date, `24:00:00` or a NaN.
+    BloodCodecs {
+        /// Postgres's `numeric` and `money`. A `decimal.Decimal` refuses a value past 28 digits, a NaN
+        /// and an infinity.
+        decimal: BloodDecimal { Typed = "decimal.Decimal", Text = "str" },
+        uuid: BloodUuid { Typed = "std.Uuid", Text = "str" },
+        date: BloodDate { Typed = "std.time.Date", Text = "str" },
+        time: BloodTime { Typed = "std.time.TimeOfDay", Text = "str" },
+        datetime: BloodDateTime { Typed = "std.time.DateTime", Text = "str" },
+        instant: BloodInstant { Typed = "std.time.Timestamp", Text = "str" },
+        /// A `std.time.Duration` refuses an interval of months or days, which have no fixed length.
+        duration: BloodDuration { Text = "str", Typed = "std.time.Duration" },
+        /// Postgres's `inet` and `cidr`. A `std.sys.IpAddr` refuses an address with a network's prefix
+        /// length; a `cidr`, always a network, is then a `trie.IpNet`.
+        inet: BloodInet { Text = "str", Typed = "std.sys.IpAddr" },
+    } only {
+        zoned_datetime: "Blood reads no database with a date and time that keeps its offset",
+        bytes: "binary data is always a `Vec<u8>` in Blood, so it takes no codec",
+        set: "Blood reads no database with a SET",
+        vector: "a vector is always a `Vec<f32>` in Blood, so it takes no codec",
+        geometry: "a geometry is always a `str` in Blood, the text Postgres writes, so it takes no codec",
+    } also {
+        /// JSON whose shape Reylo doesn't know. A known shape is a struct either way.
+        json: BloodJson { Typed = "std.json.Value", Text = "str" },
     }
 }

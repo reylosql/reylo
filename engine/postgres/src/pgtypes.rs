@@ -3,6 +3,7 @@
 
 use crate::cardinality::RelationQuery;
 use crate::host::{as_bool, as_strings, as_u32};
+use reylo_engine_core::limits::tick;
 use reylo_engine_core::types::{
     ArrayType, Bounds, BytesType, Coordinates, DateTimeType, DateType, DecimalType, DurationType, Field, FloatType, GeometryModel, GeometrySubtype, GeometryType, InstantType, IntegerType, Kind, MapType, Slot, RangeType, Size, StringType, TimeType, Type, XmlType, MAX_CODE_POINT, MICROSECOND,
 };
@@ -233,7 +234,8 @@ macro_rules! type_columns {
     composite_fields!("(SELECT ds.description FROM pg_catalog.pg_description ds WHERE ds.objoid OPERATOR(pg_catalog.=) t.typrelid \
       AND ds.classoid OPERATOR(pg_catalog.=) 'pg_catalog.pg_class'::pg_catalog.regclass::pg_catalog.oid AND ds.objsubid OPERATOR(pg_catalog.=) a.attnum::pg_catalog.int4)"), ", \
     (t.oid OPERATOR(pg_catalog.>=) '16384'::pg_catalog.oid AND EXISTS (SELECT 1 FROM pg_catalog.pg_cast c WHERE c.castsource OPERATOR(pg_catalog.=) t.oid \
-      AND c.casttarget OPERATOR(pg_catalog.=) ANY ('{114,3802}'::pg_catalog.oid[]))), \
+      AND c.casttarget OPERATOR(pg_catalog.=) '114'::pg_catalog.oid AND c.castmethod OPERATOR(pg_catalog.=) 'f'::pg_catalog.\"char\") \
+      AND t.typtype OPERATOR(pg_catalog.<>) 'c'::pg_catalog.\"char\"), \
     t.typinput::pg_catalog.oid OPERATOR(pg_catalog.=) ", array_in!())
     };
 }
@@ -631,16 +633,11 @@ impl TypeRegistry {
             if ty.label.as_ref().is_some_and(|l| cast.contains(l)) && !matches!(ty.kind, Kind::Geometry(_) | Kind::Map(_)) {
                 return Type::unknown();
             }
-            let slot = |s: Slot| Slot { ty: walk(s.ty, cast), ..s };
-            let kind = match ty.kind {
-                Kind::Array(a) => Kind::Array(crate::types::ArrayType { element: Box::new(slot(*a.element)), ..a }),
-                Kind::Tuple(t) => Kind::Tuple(crate::types::TupleType { elements: t.elements.into_iter().map(slot).collect(), ..t }),
-                Kind::Struct(s) => Kind::Struct(crate::types::StructType { fields: s.fields.into_iter().map(|f| Field { ty: walk(f.ty, cast), ..f }).collect(), patterns: s.patterns.into_iter().map(|p| crate::types::PatternField { ty: walk(p.ty, cast), ..p }).collect(), extra: s.extra.map(|e| Box::new(slot(*e))) }),
-                Kind::Json(crate::types::JsonType { content: Some(c), schema }) => Kind::Json(crate::types::JsonType { content: Some(Box::new(slot(*c))), schema }),
-                Kind::Union(u) => Kind::Union(crate::types::UnionType { members: u.members.into_iter().map(|m| walk(m, cast)).collect() }),
-                other => other,
-            };
-            Type { kind, ..ty }
+            // A list's type and a range's bounds are written as the value itself is.
+            if matches!(ty.kind, Kind::Enum(_) | Kind::Literal(_) | Kind::Range(_) | Kind::Multirange(_)) {
+                return ty;
+            }
+            ty.map_slots(&|s| Slot { ty: walk(s.ty, cast), ..s })
         }
         walk(ty, &cast)
     }
@@ -734,9 +731,7 @@ pub fn with_typmod(t: &PgType, ty: Type, typmod: i32) -> Type {
             let scale = ((packed & 0x7ff) ^ 0x400) - 0x400;
             Type { kind: Kind::Decimal(DecimalType { precision: Some(precision), min_scale: Some(scale), max_scale: Some(scale), nan: true, ..DecimalType::default() }), ..ty }
         }
-        (true, "time" | "timetz", Kind::Time(time)) if typmod <= 6 => Type { kind: Kind::Time(TimeType { tick: Some(tick(typmod)), ..time }), ..ty },
-        (true, "timestamp", Kind::DateTime(dt)) if typmod <= 6 => Type { kind: Kind::DateTime(DateTimeType { tick: Some(tick(typmod)), bounds: to_tick(dt.bounds, typmod), ..dt }), ..ty },
-        (true, "timestamptz", Kind::Instant(instant)) if typmod <= 6 => Type { kind: Kind::Instant(InstantType { tick: Some(tick(typmod)), bounds: to_tick(instant.bounds, typmod), ..instant }), ..ty },
+        (true, "time" | "timetz" | "timestamp" | "timestamptz", kind) if typmod <= 6 => Type { kind, ..ty }.with_digits(typmod as u32),
         (true, "interval", Kind::Duration(duration)) => Type { kind: Kind::Duration(interval(duration, typmod)), ..ty },
         (true, "bit", Kind::Array(array)) => Type { kind: Kind::Array(ArrayType { size: Some(Size::exact(typmod as u64)), ..array }), ..ty },
         (true, "varbit", Kind::Array(array)) => Type { kind: Kind::Array(ArrayType { size: Some(Size { max: Some(typmod as u64), ..Size::default() }), ..array }), ..ty },
@@ -776,28 +771,6 @@ pub fn with_typmod(t: &PgType, ty: Type, typmod: i32) -> Type {
     }
 }
 
-/// The smallest step of a time of `digits` fractional digits, in lowest terms: `"1/1000"` for 3,
-/// `"1"` for none.
-fn tick(digits: i32) -> String {
-    match digits {
-        0 => "1".to_string(),
-        d => format!("1/{}", 10u64.pow(d as u32)),
-    }
-}
-
-/// A timestamp's bounds at `digits` fractional digits: the latest value's fraction cut to them.
-fn to_tick(bounds: Bounds, digits: i32) -> Bounds {
-    let cut = |v: String| match v.split_once('.') {
-        Some((whole, fraction)) => {
-            let zone = fraction.trim_start_matches(|c: char| c.is_ascii_digit());
-            let kept = &fraction[..(digits as usize).min(fraction.len() - zone.len())];
-            if kept.is_empty() { format!("{whole}{zone}") } else { format!("{whole}.{kept}{zone}") }
-        }
-        None => v,
-    };
-    Bounds { max: bounds.max.map(cut), ..bounds }
-}
-
 /// An interval under its fields and precision: `year`, `month` and `year to month` keep months
 /// alone, `day` months and days, `hour` and `day to hour` whole hours, a range ending in `minute`
 /// whole minutes, and one ending in `second(p)`, or `interval(p)`, p fractional digits. Postgres
@@ -824,7 +797,7 @@ fn interval(duration: DurationType, typmod: i32) -> DurationType {
         }
         let fraction = "775808"[..precision as usize].trim_end_matches('0');
         let seconds = if fraction.is_empty() { "54".to_string() } else { format!("54.{fraction}") };
-        return narrowed(format!("{WHOLE_HOURS}{seconds}S"), Some(tick(precision)));
+        return narrowed(format!("{WHOLE_HOURS}{seconds}S"), Some(tick(precision as u32)));
     }
     if range & MINUTE != 0 {
         return narrowed(WHOLE_HOURS.into(), Some("60".into()));

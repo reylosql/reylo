@@ -1,0 +1,1 @@
+select json_object('any', (select any_value(x.big) from users x where x.id = u.id group by x.name), 'first', (select first_value(x.score) over (order by x.id) from users x order by x.id limit 1), 'most', (select max(x.big) from users x), 'seen', (select max(x.seen) from users x where x.id = u.id)) as o from users u

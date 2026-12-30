@@ -24,8 +24,13 @@ pub mod migrate;
 #[cfg(all(feature = "migrate", feature = "_sqlx"))]
 pub use reylo_macros::migrate;
 
+#[doc(hidden)]
+pub mod document;
 mod enums;
 mod exact;
+// What reads a date's text, which only a date library's feature calls.
+#[cfg_attr(not(any(feature = "chrono", feature = "_time")), allow(dead_code))]
+mod moment;
 mod structured;
 #[cfg(feature = "postgres")]
 mod pg_binary;
@@ -39,6 +44,9 @@ mod pg_types;
 mod row_order;
 #[cfg(feature = "tokio_postgres_0_7")]
 mod tokio_pg;
+mod finite;
+mod json;
+mod json_schema;
 #[cfg(feature = "mysql")]
 mod mysql_types;
 #[cfg(all(feature = "postgres", feature = "pgvector"))]
@@ -47,9 +55,12 @@ mod vector;
 mod network;
 #[cfg(feature = "jiff")]
 mod jiff_codec;
+mod fit;
+mod nested;
 pub use enums::{Covers, Enum, EnumId, HasLabel, HasLabels, Label, Labels, UnexpectedRow};
 #[cfg(feature = "_sqlx")]
 pub use exact::Exact;
+pub use nested::Nested;
 
 /// A value's error, as both drivers take one.
 #[doc(hidden)]
@@ -355,7 +366,13 @@ pub mod __private {
     }
     pub use crate::BoxError;
     pub use futures_core::stream::BoxStream;
-    pub use crate::structured::{json_member, json_text, mysql_wire, own_rows, pg_f32_vector, pg_json_array_wire, pg_wire, set_of_labels, sqlite_wire, JsonText, MysqlWire, PgJsonArray, PgWire, Rule, SetText, SqliteWire, Wire};
+    pub use crate::document;
+    pub use crate::fit::{fit_member, fit_param, Fit, Fitted, Limit};
+    pub use crate::json_schema::{checked, written, Checked, JsonSchema};
+    pub use crate::structured::{held_rows, json_member, json_rest, json_text, mysql_wire, Names, pg_f32_vector, pg_json_array_wire, pg_wire, set_of_labels, sqlite_wire, JsonText, MysqlWire, PgJsonArray, PgWire, Rule, SetText, SqliteWire, Wire};
+    #[cfg(feature = "_sqlx")]
+    pub use crate::structured::Insert;
+    pub use crate::nested::{even, nest, nest_ref, whole_arrays};
     #[cfg(feature = "postgres")]
     pub use crate::structured::{
         pg_hex_wire, pg_int2vector_wire, pg_multirange_wire, pg_oidvector_wire, PgHexWire, PgInt2VectorWire, PgMultirangeWire, PgOidVectorWire, PgRangeText,
@@ -367,7 +384,7 @@ pub mod __private {
         PgBinary, PgBinaryArray, PgBinaryEnum, PgBinaryJson, PgBinaryOptArray, PgBinaryRecord, PgJson, PgJsonb, PgMultirange, PgType, PgWrite,
     };
     #[cfg(all(feature = "postgres", feature = "_sqlx"))]
-    pub use crate::pg_binary::{encode_pg_len_prefixed, encode_pg_range, unwrap_domain, PgDomainWrap, PgRangeCodec};
+    pub use crate::pg_binary::{encode_pg_len_prefixed, encode_pg_range, is_named, unwrap_domain, PgDomainWrap, PgRangeCodec};
     #[cfg(feature = "postgres")]
     pub use crate::pg_codecs::{
         PgChar, PgCiText, PgGeography, PgGeometry, PgIdVector, PgInt2Vector, PgJsonPath, PgLsn, PgLtxtQuery, PgMacAddr8, PgRefCursor, PgSnapshot, PgSparseVec, PgTid, PgTsQuery, PgTsVector, PgU32, PgXid8, PgXml,
@@ -376,6 +393,8 @@ pub mod __private {
     pub use crate::pg_codecs::{PgOidVector, PgRegDatabase, PgRegOid};
     #[cfg(feature = "postgres")]
     pub use crate::row_order::PgFields;
+    #[cfg(feature = "postgres")]
+    pub use crate::nested::{BindNested, PgNested, PgOptNested};
     #[cfg(all(feature = "postgres", feature = "_sqlx"))]
     pub use crate::row_order::read_row;
     #[cfg(feature = "mysql")]

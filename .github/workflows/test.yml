@@ -6,7 +6,7 @@ on:
   push:
     branches:
       - main
-  # A pull request that changes only Markdown, the docs site or the examples runs none of this: Vercel's build of the site checks the site (its type check, links, headings and routes, and that the captured types are current), play.yml builds reylo play's page from it, and no job here reads an example. The site's files that the loader's tests or the package build read otherwise still run it: its install, the published type descriptor schema and the CLI pages the CLI's help is held to, the notice the engine's packages carry, engine/syntax/NOTICE.md, and the bundled CLI docs snapshot under engine/cli/docs/.
+  # A pull request that changes only Markdown, the docs site or the examples runs none of this: Vercel's build of the site checks the site (its type check, links, headings and routes, and that the captured types are current), play.yml builds reylo play's page from it, and no job here reads an example but Rust's, which the crates' job builds and runs. The site's files that the loader's tests or the package build read otherwise still run it: its install, the published type descriptor schema and the CLI pages the CLI's help is held to, the notice the engine's packages carry, engine/syntax/NOTICE.md, and the bundled CLI docs snapshot under engine/cli/docs/.
   pull_request:
     branches:
       - main
@@ -18,6 +18,7 @@ on:
       - engine/syntax/NOTICE.md
       - engine/cli/docs/**
       - "!examples/**"
+      - examples/rust/**
       - "!site/**"
       - site/package.json
       - site/pnpm-lock.yaml
@@ -71,6 +72,7 @@ jobs:
       postgres19: ${{ steps.scope.outputs.postgres19 }}
       extension: ${{ steps.scope.outputs.extension }}
       go: ${{ steps.scope.outputs.go }}
+      blood: ${{ steps.scope.outputs.blood }}
       advisories: ${{ steps.scope.outputs.advisories }}
     steps:
       # A pull request's run checks out the merge of it into main: its first parent is main, so the
@@ -98,6 +100,7 @@ jobs:
             echo postgres19=true
             echo extension=true
             echo go=true
+            echo blood=true
             echo advisories=true
           }
           if [ "$SCOPE" = changed ]; then
@@ -121,7 +124,7 @@ jobs:
             everything >> "$GITHUB_OUTPUT"
             exit 0
           fi
-          extension=false postgres=false mysql=false sqlite=false clickhouse=false sqlserver=false binary=false rust=false migrate=false playground=false go=false
+          extension=false postgres=false mysql=false sqlite=false clickhouse=false sqlserver=false binary=false rust=false migrate=false playground=false go=false blood=false
           while read -r file; do
             case "$file" in
               engine/postgres/*) postgres=true extension=true ;;
@@ -136,9 +139,12 @@ jobs:
               # The Rust crate's types, which the playground's engine prints too (its `rust` export).
               rust/reylo-build/*) rust=true binary=true playground=true ;;
               # The Rust crate, whose generator the binary's reylo generate runs.
-              rust/*) rust=true binary=true ;;
+              rust/* | examples/rust/*) rust=true binary=true ;;
+              # The suite Rust's port of the JSON Schema check is held to. The go job, which every run has, runs Go's.
+              lab/json-schema-suite/run.ts | .github/scripts/json-schema-suite.sh) rust=true ;;
               oracle/cases/* | oracle/overloads.txt) postgres=true ;;
               go/*) go=true ;;
+              lab/blood/*) blood=true ;;
             esac
           done <<<"$files"
           tests='' shards=''
@@ -164,6 +170,8 @@ jobs:
             if $postgres || $migrate; then echo postgres19=true; else echo postgres19=false; fi
             echo "extension=$extension"
             echo "go=$go"
+            # The generator is the binary's, and its types are the engine's.
+            if $blood || $binary || $postgres || $sqlite; then echo blood=true; else echo blood=false; fi
             # Any crate's manifest or lock can bring a crate in, so each runs the advisories check.
             if grep -qE '(^|/)Cargo\.(toml|lock)$|^deny\.toml$' <<<"$files"; then echo advisories=true; else echo advisories=false; fi
           } >> "$GITHUB_OUTPUT"
@@ -324,6 +332,10 @@ jobs:
           "$RUNNER_TEMP/engine/reylo" --version
           echo "REYLO_ENGINE_PATH=$RUNNER_TEMP/engine/reylo" >> "$GITHUB_ENV"
           echo "REYLO_MIGRATE_WASM=$RUNNER_TEMP/engine/reylo_migrate_wasm.wasm" >> "$GITHUB_ENV"
+      - name: Install PostGIS in the Postgres server
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: docker exec "$PG_CONTAINER" sh -c 'apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql-18-postgis-3 > /dev/null'
       - run: nub install --frozen-lockfile
       # The docs site's toolchain, which builds reylo play's page into the reylo package.
       - run: nub install --frozen-lockfile
@@ -392,6 +404,84 @@ jobs:
       - run: nub scripts/build.ts --binary "$REYLO_ENGINE_PATH"
       - run: node --test lab/nextjs/standalone.mjs
 
+  # reylo/better-auth on every driver (better-auth.yml). It needs no binary: Better Auth's statements are written while
+  # the app runs. Every pull request runs it, since the adapters in src/ are what it runs on.
+  better-auth:
+    if: ${{ !github.event.repository.private }}
+    uses: ./.github/workflows/better-auth.yml
+    permissions:
+      contents: read
+
+  # Every kind of value, in every place a statement can hold one, through the Rust the binary above writes
+  # (rust/matrix/matrix.ts), on the oldest and the newest sqlx: each comes back exactly or is refused, as
+  # rust/matrix/results/ says. Every pull request runs it, since what the binary infers picks the Rust types.
+  rust-values:
+    if: ${{ !github.event.repository.private }}
+    name: Send every value through Rust
+    needs: binary
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: pgvector/pgvector:pg18
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 25432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+      mysql:
+        image: mysql:8.4
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+        ports:
+          - 23306:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 --silent"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 60
+    env:
+      CARGO_INCREMENTAL: "0"
+      REYLO_TEST_PG: postgres://postgres@127.0.0.1:25432/postgres
+      REYLO_TEST_MYSQL: mysql://root@127.0.0.1:23306
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: ./.github/actions/sccache
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 24
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: reylo-test-linux-x64
+          path: ${{ runner.temp }}/engine
+      - name: Name the binary for the generator
+        run: |
+          chmod +x "$RUNNER_TEMP/engine/reylo"
+          echo "REYLO_ENGINE_PATH=$RUNNER_TEMP/engine/reylo" >> "$GITHUB_ENV"
+      - name: Install PostGIS in the Postgres server
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: docker exec "$PG_CONTAINER" sh -c 'apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql-18-postgis-3 > /dev/null'
+      - run: node rust/matrix/matrix.ts sqlite
+      - name: Send MySQL's values through both sqlx versions
+        env:
+          MYSQL_CONTAINER: ${{ job.services.mysql.id }}
+        run: |
+          node rust/matrix/matrix.ts mysql
+          node rust/matrix/matrix.ts mysql --chrono --sqlx 0.8
+      - name: Send Postgres's values through both sqlx versions
+        run: |
+          node rust/matrix/matrix.ts postgres
+          node rust/matrix/matrix.ts postgres --chrono --sqlx 0.8
+      - if: always()
+        run: sccache --show-stats
+
   # Reylo for Go (go/): the generator's tests, then go/e2e/run.sh, which writes each dialect's statements
   # with the binary above, on a database made from its schema, and runs them on the drivers Go programs use,
   # none skipped. Every pull request runs it, since what the binary infers is what the code it writes reads.
@@ -424,6 +514,18 @@ jobs:
           --health-interval 2s
           --health-timeout 5s
           --health-retries 60
+      # For VECTOR, which came in 9.0.
+      mysql-9:
+        image: mysql:9.7
+        env:
+          MYSQL_ALLOW_EMPTY_PASSWORD: "yes"
+        ports:
+          - 23309:3306
+        options: >-
+          --health-cmd "mysqladmin ping -h 127.0.0.1 --silent"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 60
       sqlserver:
         image: mcr.microsoft.com/mssql/server:2022-latest
         env:
@@ -439,6 +541,7 @@ jobs:
     env:
       REYLO_TEST_PG: postgres://postgres@127.0.0.1:25432/postgres
       REYLO_TEST_MYSQL: mysql://root@127.0.0.1:23306
+      REYLO_TEST_MYSQL_9: mysql://root@127.0.0.1:23309
       REYLO_TEST_SQLSERVER: sqlserver://sa:Rx-${{ github.run_id }}-pw@127.0.0.1:14333/master?encrypt=true&trustServerCertificate=true
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
@@ -456,6 +559,13 @@ jobs:
         run: |
           chmod +x "$RUNNER_TEMP/engine/reylo"
           echo "REYLO_ENGINE_PATH=$RUNNER_TEMP/engine/reylo" >> "$GITHUB_ENV"
+      - name: Install PostGIS in the Postgres server
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: docker exec "$PG_CONTAINER" sh -c 'apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql-18-postgis-3 > /dev/null'
+      # What Go's checks of a JSON parameter are held to, at the commit lab/json-schema-suite holds TypeScript's to.
+      - name: Fetch the JSON Schema Test Suite
+        run: .github/scripts/json-schema-suite.sh
       - name: Test the generator
         working-directory: go
         run: |
@@ -477,6 +587,71 @@ jobs:
             404) echo "::notice::reylo v$version is not released yet, so there is no engine to download" ;;
             *) echo "::error::the release v$version answered $code"; exit 1 ;;
           esac
+
+  # The code reylo generate:blood writes, on Postgres and SQLite: the packages of lab/blood, whose modules the
+  # binary writes here, then every type in every place a value can be, under each choice of
+  # blood.codecs (lab/blood/matrix.ts), a third of it through PgBouncer in transaction mode, which gives
+  # each statement another connection than the last had.
+  blood:
+    needs: [scope, binary]
+    if: ${{ !github.event.repository.private && needs.scope.outputs.blood == 'true' }}
+    name: Generate and run Blood
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    services:
+      postgres:
+        image: pgvector/pgvector:pg18
+        env:
+          POSTGRES_HOST_AUTH_METHOD: trust
+        ports:
+          - 25432:5432
+        options: >-
+          --health-cmd "pg_isready -U postgres"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 30
+    env:
+      BLOG_SERVER: postgres://postgres@127.0.0.1:25432
+      BLOG_POOLER: postgres://postgres@127.0.0.1:26432
+      BLOOD_VERSION: 0.0.26
+      BLOOD_SHA256: 48d8559540831112ae35d5699db990eec5176566eee8e3ac29505fd34e62c1e6
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: nubjs/setup-nub@c7b970ec04655a2f0a111cd436cc182a3b660e7a # v0.6.0
+        with:
+          nub-version: "0.9.6"
+          node-version: "24"
+      - uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8.0.2
+        with:
+          name: reylo-test-linux-x64
+          path: ${{ runner.temp }}/engine
+      - name: Name the binary for the generator
+        run: |
+          chmod +x "$RUNNER_TEMP/engine/reylo"
+          echo "REYLO_ENGINE_PATH=$RUNNER_TEMP/engine/reylo" >> "$GITHUB_ENV"
+      - name: Install Blood
+        run: |
+          curl -fsSL --retry 5 -o "$RUNNER_TEMP/blood.tar.gz" "https://github.com/anomalyco/blood/releases/download/v$BLOOD_VERSION/blood-$BLOOD_VERSION-linux-x86_64.tar.gz"
+          echo "$BLOOD_SHA256  $RUNNER_TEMP/blood.tar.gz" | sha256sum -c -
+          mkdir "$RUNNER_TEMP/blood" && tar -xzf "$RUNNER_TEMP/blood.tar.gz" -C "$RUNNER_TEMP/blood"
+          echo "BLOOD=$RUNNER_TEMP/blood/blood" >> "$GITHUB_ENV"
+      - name: Install PostGIS in the Postgres server, and PgBouncer
+        env:
+          PG_CONTAINER: ${{ job.services.postgres.id }}
+        run: |
+          docker exec "$PG_CONTAINER" sh -c 'apt-get update -qq && apt-get install -y -qq --no-install-recommends postgresql-18-postgis-3 > /dev/null'
+          sudo apt-get update -qq && sudo apt-get install -y -qq --no-install-recommends pgbouncer > /dev/null
+          sudo systemctl stop pgbouncer
+          printf '%s\n' '[databases]' '* = host=127.0.0.1 port=25432 user=postgres' '[pgbouncer]' 'listen_addr = 127.0.0.1' 'listen_port = 26432' 'auth_type = any' 'pool_mode = transaction' 'default_pool_size = 3' 'min_pool_size = 3' 'server_round_robin = 1' 'server_check_delay = 3600' 'max_prepared_statements = 0' 'unix_socket_dir =' "logfile = $RUNNER_TEMP/pgbouncer.log" "pidfile = $RUNNER_TEMP/pgbouncer.pid" > "$RUNNER_TEMP/pgbouncer.ini"
+          pgbouncer -d "$RUNNER_TEMP/pgbouncer.ini"
+      - name: Run the packages
+        run: lab/blood/run.sh --check
+      - name: Read and write every type
+        run: nub lab/blood/matrix.ts
+      - if: failure()
+        run: cat "$RUNNER_TEMP/pgbouncer.log"
 
   # The same download on every other platform the engine is released for, each on a machine of its
   # own (Linux on musl in Alpine, where the launcher picks the musl build), so `go tool reylo` runs
@@ -727,6 +902,10 @@ jobs:
           sqld=$(find "$RUNNER_TEMP" -name sqld -type f | head -1)
           "$sqld" --version
           echo "REYLO_TEST_SQLD=$sqld" >> "$GITHUB_ENV"
+      # What Rust's checks of a JSON parameter are held to, as Go's and TypeScript's are.
+      - name: Fetch the JSON Schema Test Suite
+        if: matrix.part == 'crates'
+        run: .github/scripts/json-schema-suite.sh
       - name: Test the crates the change reaches
         if: matrix.part == 'crates'
         run: cargo test ${{ needs.scope.outputs.tests }}

@@ -8,12 +8,12 @@
 //! `ifnull` whose every value that is not NULL is one of them ([`Shape::Choice`]). A probe keeps the statement's `?`
 //! where they are: a prepare binds nothing, and the server types a `?` from its context there too.
 //!
-//! The server types a truth value (`a = b`, `x is null`) as an integer and writes it into a JSON
-//! document as `true` or `false`, but only where the document's function reads the comparison
-//! itself. Where it reads a copy (a column of the temporary table an aggregate, a window function
-//! or SQL_BUFFER_RESULT is computed through, or a subquery's result) it writes 1 or 0; measured on
-//! 8.4, `json_object('t', id = 1, 'm', max(n))` holds `"t": 1`. So a value is typed `bool` only
-//! where the comparison is certain to be read itself ([`Reads`]), and as either where it is not.
+//! The server types a truth value (`a = b`, `x is null`) as an integer, and writes it into a JSON
+//! document as `true` or `false` where the document's function reads the comparison itself, and as 1 or 0
+//! where it reads a copy: a column of the temporary table an aggregate, a window function
+//! or SQL_BUFFER_RESULT is computed through, a subquery's result, or what passes one through
+//! (`coalesce(a = b, false)`); measured on 8.4, `json_object('t', id = 1, 'm', max(n))` holds `"t": 1`.
+//! Either way it is the boolean a result column of it is, and a client reads both.
 //!
 //! The same probes repair one pessimism of the server's own flags (measured on 8.4): a correlated
 //! ungrouped aggregate subquery in the select list marks every outer column and the subquery
@@ -41,15 +41,9 @@ pub struct Plan {
     pub probes: Vec<Probe>,
     /// The probes that ask for values of several select items.
     pub shared: Vec<usize>,
-    /// The leaves (probe, index) whose expression is a truth value: MySQL types a comparison as
-    /// an integer, but writes it into a JSON document as `true` or `false`.
-    pub booleans: Vec<(usize, usize)>,
-    /// The leaves the document may hold as `true` or `false` or as the server's integer: a truth
-    /// value the document's function may read a copy of, and an expression not known to be a number.
-    pub either: Vec<(usize, usize)>,
-    /// The leaves whose expression calls one of [`crate::mysql::BIT_DIGITS`], which over BITs alone
-    /// writes the digits of the BIT's number as a BIT's bytes.
-    pub digits: Vec<(usize, usize)>,
+    /// The leaves (probe, index) whose expression is a truth value ([`truths`]): MySQL types a comparison as
+    /// an integer.
+    pub truths: Vec<(usize, usize)>,
     /// The leaves that are an aggregate of the statement's own, as NULL as its argument where every
     /// group holds a row ([`crate::mysql_nulls::grouped_aggregate`]), each with the aggregate: the
     /// server flags it nullable all the same ([`Plan::asking`]).
@@ -59,10 +53,15 @@ pub struct Plan {
     /// takes it in neither form: a test may read a query around it, by a name the wider form reads as two
     /// columns.
     pub plain: Vec<(usize, Probe)>,
+    /// Per probe of values, the WHERE of the query they stand in, which no probe asks for: it leaves out some
+    /// of the values an expression is one of. A probe's wider form, whose FROM is that of the queries around it
+    /// too, reads only what is certain to name its own tables there ([`qualified`]).
+    pub tested: Vec<Option<Expr>>,
     /// The leaves found never NULL, whatever the server flags them.
     pub never_null: HashSet<(usize, usize)>,
-    /// The leaves that are a call as NULL as its argument ([`crate::mysql_nulls::followed`]), each
-    /// with the leaf of that argument, a column.
+    /// The leaves that are a call as NULL as its argument ([`crate::mysql_nulls::followed`], and an
+    /// aggregate over a window that holds the row, [`crate::mysql_nulls::windowed`]), each with the leaf
+    /// of that argument, a column.
     pub follows: Vec<((usize, usize), (usize, usize))>,
     /// The tables whose columns the plan needed and `columns` did not have: with them it may
     /// read a subquery's aggregate over a bare column as the subquery's own. The probes do not
@@ -136,12 +135,12 @@ fn planned(q: &Query, columns: &Columns, apart: bool) -> Option<Plan> {
     // A probe of a statement read materialized is read so too ([`crate::mysql_derived`]).
     let hint = if crate::mysql_derived::is_materialized(q) { crate::mysql_derived::hint() } else { String::new() };
     let has_rows = crate::mysql_nulls::input(select).rows;
-    let top = Level { ctx: 0, from: select.from.clone(), with: q.with.clone(), windows: select.named_window.clone(), given: Vec::new() };
+    let top = Level { ctx: 0, from: select.from.clone(), with: q.with.clone(), windows: select.named_window.clone(), tested: select.selection.clone(), given: Vec::new() };
     // A statement that groups or aggregates keeps every expression of its select list outside an
     // aggregate's arguments valid under its GROUP BY, which a probe of them carries ([`group_of`]).
     let groups = group_of(select).into_iter().map(|g| (0, g)).collect();
     let rolled = usize::from(crate::mysql_nulls::rolls_up(&select.group_by));
-    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), booleans: Vec::new(), either: Vec::new(), digits: Vec::new(), aggregates: Vec::new(), follows: Vec::new(), members: Vec::new(), member_items: Vec::new(), sources: Vec::new(), reads: Reads::Itself, has_rows, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), folded: HashSet::new(), rowless: HashSet::new(), aggregated: HashSet::new(), nulled_rows: Vec::new(), branches: crate::mysql_branches::MAX, position: Position::Column, apart, in_tuple: false, in_choice: false, place: 0 };
+    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), truths: Vec::new(), aggregates: Vec::new(), follows: Vec::new(), members: Vec::new(), member_items: Vec::new(), sources: Vec::new(), split: false, has_rows, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), rowless: HashSet::new(), aggregated: HashSet::new(), nulled_rows: Vec::new(), branches: crate::mysql_branches::MAX, position: Position::Column, apart, in_tuple: false, in_choice: false, place: 0 };
     b.over_no_rows(0, q);
     let mut columns = Vec::new();
     for (place, item) in select.projection.iter().enumerate() {
@@ -186,10 +185,11 @@ fn planned(q: &Query, columns: &Columns, apart: bool) -> Option<Plan> {
     probes.extend(sources.iter().map(|(d, _)| Probe { sql: text("", &hint, &d.items, &d.from, ""), wider: d.wider.as_ref().map(|f| text("", &hint, &d.items, f, "")) }));
     let shared = b.drafts.iter().enumerate().filter(|(_, d)| d.shared).map(|(i, _)| i).collect();
     let plain = b.drafts.iter().enumerate().filter(|(_, d)| !d.given.is_empty()).map(|(i, d)| (i, probe(d, false))).collect();
+    let tested = b.drafts.iter().map(|d| d.tested.clone()).collect();
     b.wanted.sort_unstable();
     b.wanted.dedup();
     let sources = sources.into_iter().map(|(_, tables)| tables).collect();
-    Some(Plan { columns, probes, shared, booleans: b.booleans, either: b.either, digits: b.digits, aggregates: b.aggregates, plain, never_null: HashSet::new(), follows: b.follows, wanted: b.wanted, members: b.members, member_items: b.member_items, sources })
+    Some(Plan { columns, probes, shared, truths: b.truths, aggregates: b.aggregates, plain, tested, never_null: HashSet::new(), follows: b.follows, wanted: b.wanted, members: b.members, member_items: b.member_items, sources })
 }
 
 /// The GROUP BY the probe of a query's own expressions outside an aggregate's arguments carries:
@@ -323,6 +323,12 @@ pub fn outer_probe(q: &Query) -> Option<(String, Vec<usize>)> {
     Some((format!("{with}{probe}"), kept))
 }
 
+/// The conditions a WHERE joins by AND that name every column they read with its table, and no other: a bare name
+/// is the innermost query's that has it, which a FROM that holds two queries' tables does not say.
+pub(crate) fn qualified(tested: &Expr) -> Option<Expr> {
+    crate::mysql_branches::all(crate::mysql_keys::conjuncts(tested).into_iter().filter(|e| crate::mysql::reads_only(e, &mut |column| column.len() > 1)).cloned())
+}
+
 /// The columns an expression reads, each as its parts; false where the expression has a part this
 /// does not read, a subquery among them, whose columns have a scope of their own.
 fn references(e: &Expr, out: &mut Vec<Vec<String>>) -> bool {
@@ -334,12 +340,6 @@ fn references(e: &Expr, out: &mut Vec<Vec<String>>) -> bool {
         Expr::CompoundIdentifier(parts) => {
             out.push(parts.iter().map(|p| p.value.clone()).collect());
             true
-        }
-        Expr::Value(_) => true,
-        Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) => references(inner, out),
-        Expr::BinaryOp { left, right, .. } => {
-            let left = references(left, out);
-            references(right, out) && left
         }
         Expr::Function(f) if f.over.is_none() && f.filter.is_none() && f.within_group.is_empty() => match &f.args {
             FunctionArguments::None => true,
@@ -355,7 +355,8 @@ fn references(e: &Expr, out: &mut Vec<Vec<String>>) -> bool {
             }
             FunctionArguments::Subquery(_) => false,
         },
-        _ => false,
+        Expr::Function(_) | Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => false,
+        _ => crate::mysql::operands(e).is_some_and(|operands| operands.into_iter().fold(true, |whole, x| references(x, out) && whole)),
     }
 }
 
@@ -363,13 +364,8 @@ fn references(e: &Expr, out: &mut Vec<Vec<String>>) -> bool {
 fn contains_subquery(e: &Expr) -> bool {
     match e {
         Expr::Subquery(_) | Expr::Exists { .. } | Expr::InSubquery { .. } => true,
-        Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) => contains_subquery(inner),
-        Expr::BinaryOp { left, right, .. } => contains_subquery(left) || contains_subquery(right),
         Expr::Function(f) => args(f).is_some_and(|a| a.iter().any(|x| contains_subquery(x))),
-        Expr::Case { operand, conditions, else_result, .. } => {
-            operand.as_deref().is_some_and(contains_subquery) || conditions.iter().any(|c| contains_subquery(&c.condition) || contains_subquery(&c.result)) || else_result.as_deref().is_some_and(contains_subquery)
-        }
-        _ => false,
+        _ => crate::mysql::operands(e).is_some_and(|operands| operands.into_iter().any(contains_subquery)),
     }
 }
 
@@ -475,15 +471,8 @@ fn correlated_on(t: &TableWithJoins) -> bool {
     fn qualifiers(e: &Expr, out: &mut Vec<String>) {
         match e {
             Expr::CompoundIdentifier(parts) if parts.len() >= 2 => out.push(parts[parts.len() - 2].value.clone()),
-            Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) | Expr::IsTrue(inner) | Expr::IsFalse(inner) => qualifiers(inner, out),
-            Expr::BinaryOp { left, right, .. } => {
-                qualifiers(left, out);
-                qualifiers(right, out);
-            }
-            Expr::Between { expr, low, high, .. } => [expr, low, high].into_iter().for_each(|x| qualifiers(x, out)),
-            Expr::InList { expr, list, .. } => std::iter::once(&**expr).chain(list).for_each(|x| qualifiers(x, out)),
             Expr::Function(f) => args(f).into_iter().flatten().for_each(|x| qualifiers(x, out)),
-            _ => {}
+            _ => crate::mysql::operands(e).into_iter().flatten().for_each(|x| qualifiers(x, out)),
         }
     }
     let (mut names, mut ons) = (Vec::new(), Vec::new());
@@ -562,6 +551,8 @@ struct Level {
     with: Option<ast::With>,
     /// The query's WINDOW clause, which an OVER clause of its own SELECT names windows of.
     windows: Vec<ast::NamedWindowDefinition>,
+    /// The query's WHERE, which every row its values are read from passed.
+    tested: Option<Expr>,
     /// What holds of its row in each branch of a CASE or an IF the walk stands in.
     given: Vec<Expr>,
 }
@@ -578,9 +569,7 @@ struct Builder<'a> {
     wanted: Vec<String>,
     next_ctx: usize,
     drafts: Vec<Draft>,
-    booleans: Vec<(usize, usize)>,
-    either: Vec<(usize, usize)>,
-    digits: Vec<(usize, usize)>,
+    truths: Vec<(usize, usize)>,
     aggregates: Vec<((usize, usize), Expr)>,
     follows: Vec<((usize, usize), (usize, usize))>,
     /// The leaves that read a member of a JSON column, and the select items that are such a read
@@ -592,8 +581,9 @@ struct Builder<'a> {
     /// ([`crate::mysql`]'s `documents`). These are planned apart from the probes of values, whose
     /// items they change nothing of, and asked after them ([`Builder::sources_kept`]).
     sources: Vec<Draft>,
-    /// How the function that writes the value now walked reads a truth value.
-    reads: Reads,
+    /// Whether the function that writes the value now walked has an aggregate or a window function among
+    /// its arguments, so that the server copies each argument that holds neither before it writes any.
+    split: bool,
     /// Whether every group the statement's own aggregates read holds a row
     /// ([`crate::mysql_nulls::input`]).
     has_rows: bool,
@@ -614,11 +604,6 @@ struct Builder<'a> {
     /// its rows before they are grouped, which its super-aggregate rows null nothing of; a column
     /// of a query around it that rolls up is NULL in that query's super-aggregate row all the same.
     rollups: HashSet<usize>,
-    /// The context ids of the subqueries with no table and no HAVING that stand where a query that
-    /// groups WITH ROLLUP reads its grouped rows: MySQL folds such a subquery into that query, whose
-    /// keys it then reads as that query's select list does ([`Builder::leaf`]), and so does one whose
-    /// WHERE is a constant it drops.
-    folded: HashSet<usize>,
     /// The context ids of the queries that may aggregate with no GROUP BY ([`Builder::over_no_rows`]),
     /// which return their one row over no rows too: a value that reads the row outside every
     /// aggregate's call ([`crate::mysql::reads_row`]) is NULL there, which its probe, with no
@@ -659,34 +644,6 @@ enum Position {
     Cast,
 }
 
-/// How a JSON function reads the value it writes, which decides whether a truth value is
-/// written as `true` or `false` (the function reads the comparison) or as 1 or 0 (it reads a copy).
-#[derive(Clone, Copy, PartialEq)]
-enum Reads {
-    /// The comparison itself.
-    Itself,
-    /// A copy of each argument that holds no aggregate and no window function, which is how the
-    /// server evaluates a call that has one among its arguments: a comparison over an aggregate
-    /// is read itself, any other as a copy. A literal `true` is copied nowhere.
-    Split,
-    /// A copy, in some plans: an aggregate's own argument, which is a column of a temporary
-    /// table where the rows are materialized before they are aggregated.
-    Copy,
-    /// A subquery's result, where even a literal `true` is 1.
-    Result,
-}
-
-/// What a value of an integer type is in a JSON document.
-#[derive(PartialEq)]
-enum Written {
-    /// `true` or `false`, where the function that writes it reads the expression itself.
-    Truth,
-    Number,
-    /// Not known: a function the engine does not list may be one MySQL holds for a truth value
-    /// (`isnull(x)`, `strcmp(a, b)`, `json_contains(…)`, `x > all (…)`).
-    Either,
-}
-
 struct Draft {
     ctx: usize,
     /// The WITH the probe starts with ([`carried`]).
@@ -701,12 +658,18 @@ struct Draft {
     /// Where the wider form reads this `FROM` in a LATERAL derived table of its own
     /// ([`wrapped_text`]), so that what is around it is a query around it again.
     wrap: Option<Wrap>,
+    /// The WHERE its values' rows passed ([`Level::tested`]): none where the probe reads its query in a derived
+    /// table, outside which that WHERE names other columns.
+    tested: Option<Expr>,
     /// What holds of the row its values are read from ([`Level::given`]).
     given: Vec<Expr>,
     /// Whether the probe carries its query's GROUP BY ([`Builder::groups`]).
     grouped: bool,
     /// Whether its values are aggregates a window call reads of the grouped rows ([`Builder::item`]).
     windowed: bool,
+    /// Whether its values are of the query around a total ([`Builder::leaf`]), which the row a total returns
+    /// over none holds too: that row passed no WHERE.
+    around: bool,
     /// Whether it asks for the values of tuples ([`Builder::in_tuple`]) or of choices ([`Builder::in_choice`]).
     in_tuple: bool,
     in_choice: bool,
@@ -729,7 +692,7 @@ struct Wrap {
 /// entries name a draft's values.
 struct Mark {
     items: Vec<(usize, bool)>,
-    leaves: [usize; 6],
+    leaves: [usize; 4],
 }
 
 impl Builder<'_> {
@@ -930,19 +893,28 @@ impl Builder<'_> {
         if own && (self.rolled_up() || self.copied_over_no_rows(e)) { force_nullable(shape) } else { shape }
     }
 
-    /// Whether `e` is a copy ([`Reads::Split`]) of a value that is not one for the whole statement,
+    /// Whether `e` is a copy ([`Builder::split`]) of a value that is not one for the whole statement,
     /// which the server takes from a row, and so is NULL where it returns its one row over no rows
     /// (measured on 8.0 and 8.4, through SQL_BUFFER_RESULT).
-    fn copied_over_no_rows(&self, e: &Expr) -> bool {
+    fn copied_over_no_rows(&mut self, e: &Expr) -> bool {
         let ctx = self.stack[self.stack.len() - 1].ctx;
-        self.reads == Reads::Split && self.nulled_over_no_rows(ctx) && (crate::mysql::reads_row(e, self.columns) || crate::mysql_keys::calls_unvouched(e))
+        self.split && self.nulled_over_no_rows(ctx) && (crate::mysql_keys::calls_unvouched(e) || (crate::mysql::reads_row(e, self.columns) && !self.reads_rows_around(e)))
     }
 
-    /// How a `CASE`, an `IF` or a `coalesce` reads its values, which a copy where it splits
+    /// Whether each column an expression reads where the walk stands is certainly one of a query around that
+    /// one, whose row is there ([`Builder::reads_rows_there`]) though this query's own may not be.
+    fn reads_rows_around(&mut self, e: &Expr) -> bool {
+        self.nulled_rows.push(self.stack[self.stack.len() - 1].ctx);
+        let there = self.stack.len() > 1 && self.reads_rows_there(e);
+        self.nulled_rows.pop();
+        there
+    }
+
+    /// Whether a `CASE`, an `IF` or a `coalesce` copies its values, which a copy where it splits
     /// ([`Builder::splits`]) may make NULL ([`Builder::walk`]): asked only where a copy may be.
-    fn branches_read(&mut self, e: &Expr) -> Reads {
+    fn branches_split(&mut self, e: &Expr) -> bool {
         let ctx = self.stack[self.stack.len() - 1].ctx;
-        if self.nulled_over_no_rows(ctx) && self.splits(e) { Reads::Split } else { self.reads }
+        self.nulled_over_no_rows(ctx) && self.splits(e) || self.split
     }
 
     fn build(&mut self, e: &Expr) -> Shape {
@@ -996,7 +968,7 @@ impl Builder<'_> {
                         self.in_aggregate += 1;
                         self.in_window += window;
                         let position = std::mem::replace(&mut self.position, Position::Document);
-                        let items = self.walk_as(args[args.len() - 1], Reads::Copy);
+                        let items = self.walk_split(args[args.len() - 1], false);
                         self.position = position;
                         self.in_aggregate -= 1;
                         self.in_window -= window;
@@ -1024,9 +996,9 @@ impl Builder<'_> {
                         // NULL, leaves the whole one value, as any other first value does, unless it
                         // builds, and where it may be NULL, unless what follows it builds too.
                         let by_choice = kind == Core::Choice || nulls > 0;
-                        let reads = self.branches_read(e);
+                        let split = self.branches_split(e);
                         let found = self.attempt(|b| {
-                            let shape = b.walk_as(first, reads);
+                            let shape = b.walk_split(first, split);
                             if by_choice && !builds(&shape) {
                                 return None;
                             }
@@ -1039,7 +1011,7 @@ impl Builder<'_> {
                             // Never NULL, it is the value whatever follows it, still JSON where that is too.
                             if builds(&shape) {
                                 let lone = never_null(&shape) || !by_choice;
-                                return b.coalesced(&shape, rest, reads).map(Ok).or_else(|| lone.then_some(Err(shape)));
+                                return b.coalesced(&shape, rest, split).map(Ok).or_else(|| lone.then_some(Err(shape)));
                             }
                             Some(Err(shape))
                         });
@@ -1077,14 +1049,15 @@ impl Builder<'_> {
                         (kind != Core::Choice || builds(&shape)).then_some(shape)
                     })
                     .unwrap_or_else(|| self.leaf(e)),
-                None if written(expr) == Written::Truth => self.walk_as(expr, Reads::Itself),
+                None if tests(expr) => self.walk_split(expr, false),
                 None => self.leaf(e),
             },
             // The branch it takes, where each is JSON the statement builds ([`Builder::choice`]).
             Expr::Case { .. } => self.choice(e).unwrap_or_else(|| self.leaf(e)),
             Expr::Subquery(q) => {
-                let SetExpr::Select(select) = q.body.as_ref() else { return Shape::Unknown };
-                let Some(inner) = single_projection(q) else { return Shape::Unknown };
+                let SetExpr::Select(select) = q.body.as_ref() else { return self.whole(e) };
+                let Some(inner) = single_projection(q) else { return self.whole(e) };
+                let mark = self.mark();
                 let around = self.stack[self.stack.len() - 1].ctx;
                 // The statement's own row is read whole, with the catalog's columns (`rowless` in
                 // `crate::mysql`).
@@ -1102,15 +1075,12 @@ impl Builder<'_> {
                 if rolls_up > 0 {
                     self.rollups.insert(self.next_ctx);
                 }
-                if reads_no_table(&select.from) && select.having.is_none() && (self.rollups.contains(&around) || self.folded.contains(&around)) && self.reads_grouped_rows() {
-                    self.folded.insert(self.next_ctx);
-                }
-                self.stack.push(Level { ctx: self.next_ctx, from: select.from.clone(), with: q.with.clone(), windows: select.named_window.clone(), given: Vec::new() });
+                self.stack.push(Level { ctx: self.next_ctx, from: select.from.clone(), with: q.with.clone(), windows: select.named_window.clone(), tested: select.selection.clone(), given: Vec::new() });
                 // The subquery's select list is outside its own aggregates, wherever it stands.
                 let in_aggregate = std::mem::take(&mut self.in_aggregate);
                 let in_window = std::mem::take(&mut self.in_window);
                 self.nulled_rows.extend(nulled.then_some(around));
-                let shape = self.walk_as(inner, Reads::Result);
+                let shape = self.walk_split(inner, false);
                 if nulled {
                     self.nulled_rows.pop();
                 }
@@ -1119,8 +1089,8 @@ impl Builder<'_> {
                 self.rolled -= rolls_up;
                 self.stack.pop();
                 // A scalar subquery is one row only when it is an ungrouped aggregate of its own
-                // (`owns`); anything else can match nothing and hand back NULL, and for a plain
-                // value the server's own (nullable) verdict stands. A LIMIT is left out here, as
+                // (`owns`); anything else can match nothing and hand back NULL, and a plain value of it
+                // is what the server says of the whole ([`Builder::whole`]). A LIMIT is left out here, as
                 // it was before the row count learned that a constant one of a row or more keeps
                 // the row.
                 let one_row = q.limit_clause.is_none() && crate::mysql::exactly_one(q).is_ok() && crate::mysql::aggregate_where(inner, &mut |f| self.owns(f, &select.from));
@@ -1128,11 +1098,16 @@ impl Builder<'_> {
                 let shape = if one_row {
                     shape
                 } else {
-                    match shape {
-                        Shape::Column { .. } => Shape::Unknown,
-                        Shape::Nullable(inner) if !builds(&inner) => Shape::Unknown,
-                        other => force_nullable(other),
+                    let plain = match &shape {
+                        Shape::Column { .. } => true,
+                        Shape::Nullable(inner) => !builds(inner),
+                        _ => false,
+                    };
+                    if plain {
+                        self.rewind(mark);
+                        return self.whole(e);
                     }
+                    force_nullable(shape)
                 };
                 // Over no rows, a query that aggregates with no GROUP BY hands back a row of NULLs, which
                 // a subquery that reads that row may answer with NULL, and in which a value it reads of
@@ -1157,10 +1132,11 @@ impl Builder<'_> {
         aggregates_in(&e.to_string()).1 || self.own_aggregates(e) > 0
     }
 
-    /// How many aggregate calls an expression's text names, but for those of a scalar subquery
-    /// that are all that subquery's own ([`Builder::keeps_its_aggregates`]).
+    /// How many aggregate calls an expression's text names, but for those over a window, which give
+    /// each row a value, and those of a scalar subquery that are all that subquery's own
+    /// ([`Builder::keeps_its_aggregates`]).
     fn own_aggregates(&mut self, e: &Expr) -> usize {
-        let mut calls = aggregates_in(&e.to_string()).0;
+        let mut calls = aggregates_in(&e.to_string()).0.saturating_sub(window_aggregates(e));
         let mut inner = Vec::new();
         subqueries(e, &mut inner);
         for q in inner {
@@ -1169,6 +1145,14 @@ impl Builder<'_> {
             }
         }
         calls
+    }
+
+    /// Whether a subquery of an expression names an aggregate that may be of the query around it, one
+    /// [`crate::mysql::calls_aggregate`] does not count.
+    fn hides_aggregate(&mut self, e: &Expr) -> bool {
+        let mut inner = Vec::new();
+        subqueries(e, &mut inner);
+        !inner.is_empty() && !crate::mysql::calls_aggregate(e) && self.own_aggregates(e) > 0
     }
 
     /// Whether every aggregate a scalar subquery's text names is its own for certain
@@ -1216,7 +1200,7 @@ impl Builder<'_> {
 
     /// Whether the query `ctx` may aggregate with no GROUP BY, and so return one row over no rows, into
     /// [`Builder::rowless`]: its select list or HAVING calls an aggregate ([`crate::mysql::lone_aggregate`]),
-    /// or an item of either names one that is no scalar subquery's own ([`Builder::own_aggregates`]),
+    /// or an expression of its own ([`crate::mysql::aggregating`]) names one that is no scalar subquery's own ([`Builder::own_aggregates`]),
     /// as an aggregate of the query's own inside a subquery is. Whether it surely does, into
     /// [`Builder::aggregated`]: by a call outside every window's, at its level or in a query inside
     /// it that the call belongs to ([`crate::mysql::hides_aggregate`]).
@@ -1226,7 +1210,7 @@ impl Builder<'_> {
         if !keys.is_empty() || !modifiers.is_empty() {
             return;
         }
-        let parts = || select.projection.iter().filter_map(crate::mysql::item_expr).chain(select.having.as_ref());
+        let parts = || crate::mysql::aggregating(select);
         // What a query hides in a query inside it matters only to a window call's arguments, so only a
         // query that calls one asks, and the columns it may need are asked for no other.
         let columns = self.columns;
@@ -1251,11 +1235,11 @@ impl Builder<'_> {
 
     /// The shapes of the values a constructor's call `e` writes into its document, each read as the
     /// call reads it: itself, or a copy where an aggregate or a window function of the query is
-    /// among the call's arguments ([`Reads::Split`]).
+    /// among the call's arguments ([`Builder::split`]).
     fn values<'e>(&mut self, e: &Expr, values: impl IntoIterator<Item = &'e Expr>) -> Vec<Shape> {
-        let reads = if self.splits(e) { Reads::Split } else { Reads::Itself };
+        let split = self.splits(e);
         let position = std::mem::replace(&mut self.position, Position::Document);
-        let shapes = values.into_iter().map(|v| self.walk_as(v, reads)).collect();
+        let shapes = values.into_iter().map(|v| self.walk_split(v, split)).collect();
         self.position = position;
         shapes
     }
@@ -1274,7 +1258,7 @@ impl Builder<'_> {
                 true => crate::mysql::has_aggregate(&guard),
                 false => crate::mysql::calls_aggregate(&guard),
             };
-        match self.item(guard, grouped) {
+        match self.item(guard, grouped, false) {
             Some((probe, index)) => Shape::Guarded { shape: Box::new(shape), probe, index, parsed: self.position == Position::Cast },
             None => Shape::Unknown,
         }
@@ -1284,7 +1268,7 @@ impl Builder<'_> {
     fn mark(&self) -> Mark {
         Mark {
             items: self.drafts.iter().map(|d| (d.items.len(), d.shared)).collect(),
-            leaves: [self.booleans.len(), self.either.len(), self.digits.len(), self.aggregates.len(), self.follows.len(), self.members.len()],
+            leaves: [self.truths.len(), self.aggregates.len(), self.follows.len(), self.members.len()],
         }
     }
 
@@ -1296,10 +1280,8 @@ impl Builder<'_> {
             draft.items.truncate(items);
             draft.shared = shared;
         }
-        let [booleans, either, digits, aggregates, follows, members] = mark.leaves;
-        self.booleans.truncate(booleans);
-        self.either.truncate(either);
-        self.digits.truncate(digits);
+        let [truths, aggregates, follows, members] = mark.leaves;
+        self.truths.truncate(truths);
         self.aggregates.truncate(aggregates);
         self.follows.truncate(follows);
         self.members.truncate(members);
@@ -1326,9 +1308,9 @@ impl Builder<'_> {
         let branches = crate::mysql_branches::branches(e).filter(|_| may_choose(e))?;
         let (null, built): (Vec<_>, Vec<_>) = branches.into_iter().partition(|branch| branch.value.is_none_or(is_null));
         let or_null = !null.is_empty();
-        let reads = self.branches_read(e);
+        let split = self.branches_split(e);
         let around = std::mem::replace(&mut self.in_choice, true);
-        let arms = self.attempt(|b| built.into_iter().map(|branch| branch.value.map(|value| b.within(branch.given, |b| b.walk_as(value, reads))).filter(builds)).collect::<Option<Vec<_>>>());
+        let arms = self.attempt(|b| built.into_iter().map(|branch| branch.value.map(|value| b.within(branch.given, |b| b.walk_split(value, split))).filter(builds)).collect::<Option<Vec<_>>>());
         self.in_choice = around;
         let mut arms = arms?;
         let shape = if arms.len() == 1 { arms.remove(0) } else { Shape::Choice { arms, first: false } };
@@ -1340,7 +1322,7 @@ impl Builder<'_> {
     /// empty value of an aggregate's own kind after it is that aggregate where it is NULL
     /// ([`is_empty`]); MySQL types the whole by those after them all the same, so each must build
     /// too, and is walked for that alone. `None` where a value builds none, with nothing drafted.
-    fn coalesced(&mut self, first: &Shape, values: &[&Expr], reads: Reads) -> Option<Shape> {
+    fn coalesced(&mut self, first: &Shape, values: &[&Expr], split: bool) -> Option<Shape> {
         let around = std::mem::replace(&mut self.in_choice, true);
         let shape = self.attempt(|b| {
             let mut arms = vec![first.clone()];
@@ -1358,7 +1340,7 @@ impl Builder<'_> {
                 let shape = match empty_value(value) {
                     Some(empty) if b.rolled_up() => force_nullable(empty),
                     Some(empty) => empty,
-                    None => b.walk_as(value, reads),
+                    None => b.walk_split(value, split),
                 };
                 if !builds(&shape) {
                     return None;
@@ -1367,7 +1349,7 @@ impl Builder<'_> {
                 arms.push(shape);
             }
             let mark = b.mark();
-            let typed = values.all(|v| empty_value(v).is_some() || builds(&b.walk_as(v, reads)));
+            let typed = values.all(|v| empty_value(v).is_some() || builds(&b.walk_split(v, split)));
             b.rewind(mark);
             typed.then(|| if arms.len() == 1 { arms.remove(0) } else { Shape::Choice { arms, first: true } })
         });
@@ -1386,12 +1368,19 @@ impl Builder<'_> {
         found
     }
 
-    /// Walk a value that the function writing it reads as `reads`.
-    fn walk_as(&mut self, e: &Expr, reads: Reads) -> Shape {
-        let outer = std::mem::replace(&mut self.reads, reads);
+    /// Walk a value of a function that copies its arguments or not ([`Builder::split`]).
+    fn walk_split(&mut self, e: &Expr, split: bool) -> Shape {
+        let outer = std::mem::replace(&mut self.split, split);
         let shape = self.walk(e);
-        self.reads = outer;
+        self.split = outer;
         shape
+    }
+
+    /// A scalar subquery that hands back one value: inside a document a leaf of the query around it, so
+    /// that the server types it as it does a result column of it, NULL where no row matches. As a result
+    /// column the server has said so already.
+    fn whole(&mut self, e: &Expr) -> Shape {
+        if self.position == Position::Column { Shape::Unknown } else { self.leaf(e) }
     }
 
     /// One value expression, as a column of the probe for the constructor's own `FROM` context.
@@ -1404,41 +1393,35 @@ impl Builder<'_> {
         // column beside an aggregate, so the aggregates go in that probe alone.
         let ctx = self.stack[self.stack.len() - 1].ctx;
         let bare = matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_));
+        // Beside a subquery's lone aggregate the server takes a column of the query around it, but not where a
+        // probe reads both in one FROM, so what reads one is asked of the rows, whose NULL over none is told below.
+        let around = self.reads_grouped_rows() && self.stack.len() > 1 && self.rowless.contains(&ctx) && crate::mysql::reads_row(e, self.columns) && !self.splits(e);
         // A window call's argument reads the grouped rows too, so an aggregate there goes apart as well.
         let grouped = match self.groups.get(&ctx) {
-            Some(group) => self.in_aggregate == 0 && (group.is_empty() || !bare),
+            Some(group) => self.in_aggregate == 0 && if group.is_empty() { !around } else { !bare },
             None => self.reads_grouped_rows() && crate::mysql::calls_aggregate(e),
         };
-        let Some((probe, index)) = self.item(e.clone(), grouped) else { return Shape::Unknown };
+        // MySQL writes `true` there for STRCMP's -1 and 1 alike.
+        let mut call = e;
+        while let Expr::Nested(inner) = call {
+            call = inner;
+        }
+        if matches!(call, Expr::Function(f) if name(f) == "strcmp") {
+            return Shape::Unknown;
+        }
+        let Some((probe, index)) = self.item(e.clone(), grouped, around) else { return Shape::Unknown };
         if let Some(read) = member(e).and_then(|read| self.read(read)) {
             self.members.push(((probe, index), read));
         }
-        // A query that groups WITH ROLLUP reads each of its keys, where its grouped rows are read
-        // (a subquery it folds in among them), through a function of its own, which a document
-        // writes as 1 or 0 whatever the key is. One that calls an aggregate or a window function
-        // of its own query can be no key.
-        let own = self.rollups.contains(&ctx);
-        let keyed = (own || self.folded.contains(&ctx)) && self.reads_grouped_rows() && !crate::mysql::has_aggregate(e) && !calls_window(e);
-        let itself = !keyed
-            && match self.reads {
-                Reads::Itself => true,
-                Reads::Split => crate::mysql::has_aggregate(e) || is_boolean_literal(e),
-                Reads::Copy => is_boolean_literal(e),
-                Reads::Result => false,
-            };
-        match written(e) {
-            Written::Truth if itself => self.booleans.push((probe, index)),
-            Written::Number => {}
-            _ => self.either.push((probe, index)),
-        }
-        if crate::mysql::bit_digits(e) {
-            self.digits.push((probe, index));
+        if bit(e) == Bit::Truth {
+            self.truths.push((probe, index));
         }
         // An aggregate's argument is read from its query's rows before they are grouped, which its
         // super-aggregate rows null nothing of and which exist wherever it is read. A query around
         // it that rolls up nulls its columns all the same.
+        let own = self.rollups.contains(&ctx);
         let rolled = self.rolled > usize::from(own) || (own && self.reads_grouped_rows());
-        let nulled = rolled || (crate::mysql::reads_row(e, self.columns) && (self.nulled_over_no_rows(ctx) || (!self.nulled_rows.is_empty() && !self.reads_rows_there(e)))) || self.copied_over_no_rows(e);
+        let nulled = rolled || (crate::mysql::reads_row(e, self.columns) && ((self.nulled_over_no_rows(ctx) && !self.reads_rows_around(e)) || (!self.nulled_rows.is_empty() && !self.reads_rows_there(e)))) || self.copied_over_no_rows(e);
         if nulled {
             return Shape::Nullable(Box::new(Shape::Column { probe, index }));
         }
@@ -1447,7 +1430,11 @@ impl Builder<'_> {
         }
         // Only a column is asked for beside the call: the server may refuse another argument outside
         // the call a GROUP BY names, and with it the types of the values the probe asks for.
-        let argument = crate::mysql_nulls::followed(e).map(crate::mysql_nulls::strip).filter(|argument| crate::mysql_nulls::column(argument).is_some());
+        let windowed = match crate::mysql_nulls::windowed(e, &self.stack[self.stack.len() - 1].windows) {
+            Some(crate::mysql_nulls::Windowed::Follows(argument)) => Some(argument),
+            _ => None,
+        };
+        let argument = crate::mysql_nulls::followed(e).or(windowed).map(crate::mysql_nulls::strip).filter(|argument| crate::mysql_nulls::column(argument).is_some());
         if let Some(Shape::Column { probe: from, index: at }) = argument.map(|argument| self.leaf(argument)) {
             self.follows.push(((probe, index), (from, at)));
         }
@@ -1455,15 +1442,17 @@ impl Builder<'_> {
     }
 
     /// `e` as an item of the probe for where the walk stands, the one that carries its query's GROUP BY
-    /// where `grouped`: its probe and its place there.
-    fn item(&mut self, e: Expr, grouped: bool) -> Option<(usize, usize)> {
+    /// where `grouped`, and its WHERE but where `around` ([`Draft::around`]): its probe and its place there.
+    fn item(&mut self, e: Expr, grouped: bool, around: bool) -> Option<(usize, usize)> {
         let (mut ctx, mut grouped) = (self.stack[self.stack.len() - 1].ctx, grouped);
         // What a window call reads of the grouped rows may aggregate, which the server refuses beside
         // a bare column, so it goes in a probe apart from theirs. One that reads a column beside its
         // aggregate is valid only under the GROUP BY, and has a probe of its own there: no other value
         // loses its type where no probe can carry it, or where the column is one of a query around.
+        // So does a value whose subquery may aggregate this query's rows (`(select max(u.id))`), which the
+        // server refuses beside a bare column too.
         let windowed = self.in_window > 0 && self.reads_grouped_rows() && crate::mysql::calls_aggregate_surely(&e);
-        if windowed && crate::mysql::reads_row(&e, &Columns::new()) {
+        if (windowed && crate::mysql::reads_row(&e, &Columns::new())) || self.hides_aggregate(&e) {
             self.next_ctx += 1;
             if let Some(group) = self.groups.get(&ctx).cloned() {
                 self.groups.insert(self.next_ctx, group);
@@ -1472,12 +1461,13 @@ impl Builder<'_> {
             ctx = self.next_ctx;
         }
         let given = Some(&self.stack[self.stack.len() - 1].given).filter(|_| crate::mysql_branches::reads_one_row(&e)).cloned().unwrap_or_default();
-        let probe = match self.drafts.iter().position(|d| d.given == given && d.ctx == ctx && d.grouped == grouped && d.windowed == windowed && d.in_tuple == self.in_tuple && d.in_choice == self.in_choice && (!self.apart || d.place == self.place)) {
+        let probe = match self.drafts.iter().position(|d| d.given == given && d.ctx == ctx && d.grouped == grouped && d.windowed == windowed && d.around == around && d.in_tuple == self.in_tuple && d.in_choice == self.in_choice && (!self.apart || d.place == self.place)) {
             Some(i) => i,
             None => {
                 let i = self.draft()?;
-                (self.drafts[i].ctx, self.drafts[i].grouped, self.drafts[i].windowed) = (ctx, grouped, windowed);
-                self.drafts[i].given = given;
+                let draft = &mut self.drafts[i];
+                (draft.ctx, draft.grouped, draft.windowed, draft.around, draft.given) = (ctx, grouped, windowed, around, given);
+                draft.tested = draft.tested.take().filter(|_| !around);
                 i
             }
         };
@@ -1564,7 +1554,7 @@ impl Builder<'_> {
     /// statement does.
     fn drafted(&self) -> Option<Draft> {
         let depth = self.stack.len() - 1;
-        let Level { ctx, from, windows, .. } = self.stack[depth].clone();
+        let Level { ctx, from, windows, tested, .. } = self.stack[depth].clone();
         // Without a WITH a query reads, the probe would fail to prepare, or read a table where
         // the query reads a WITH query of the table's name.
         let with = carried(&self.stack)?;
@@ -1599,6 +1589,8 @@ impl Builder<'_> {
         });
         let sound = sound || wrap.as_ref().is_some_and(|w| !w.inner_with.is_empty());
         wider.extend(from.iter().cloned().map(|t| if depth == 0 || wrap.is_some() { t } else { lateral(t) }));
+        // Beside the tables of a query around it, a bare name of its WHERE may read as one of theirs.
+        let tested = tested.filter(|_| wrap.is_none()).and_then(|tested| if from.is_empty() { qualified(&tested) } else { Some(tested) });
         // A subquery with no `FROM` of its own only ever resolves against the enclosing one.
         let (from, wider) = match (from.is_empty() && !wider.is_empty(), sound) {
             (true, true) => (wider, None),
@@ -1608,7 +1600,7 @@ impl Builder<'_> {
         };
         let wider = wider.filter(|w| w.len() != from.len());
         let wrap = wrap.filter(|_| wider.is_some());
-        Some(Draft { ctx, with, from, windows, wider, wrap, given: Vec::new(), grouped: false, windowed: false, in_tuple: self.in_tuple, in_choice: self.in_choice, place: self.place, shared: false, items: Vec::new() })
+        Some(Draft { ctx, with, from, windows, wider, tested, wrap, given: Vec::new(), grouped: false, windowed: false, around: false, in_tuple: self.in_tuple, in_choice: self.in_choice, place: self.place, shared: false, items: Vec::new() })
     }
 }
 
@@ -1841,44 +1833,33 @@ fn string_const(e: &Expr) -> Option<String> {
     }
 }
 
-/// What an expression the server types as an integer is in a JSON document (measured on 8.4).
-/// A parenthesis is not there for the server.
-fn written(e: &Expr) -> Written {
+/// The functions MySQL holds for a truth value, each 1 or 0 (or NULL), as its `Item_bool_func`s and what else
+/// answers `is_bool_func()` say (8.4.11's source).
+const TESTS: &[&str] = &[
+    "isnull", "regexp_like", "json_contains", "json_contains_path", "json_overlaps", "json_schema_valid", "json_valid", "is_uuid", "is_ipv4", "is_ipv4_compat", "is_ipv4_mapped", "is_ipv6", "gtid_subset", "st_isclosed",
+    "st_isempty", "st_issimple", "st_isvalid", "st_contains", "st_crosses", "st_disjoint", "st_equals", "st_intersects", "st_overlaps", "st_touches", "st_within", "mbrcontains", "mbrcoveredby", "mbrcovers",
+    "mbrdisjoint", "mbrequals", "mbrintersects", "mbroverlaps", "mbrtouches", "mbrwithin",
+];
+
+/// Whether an expression is a test itself, which MySQL computes as 1 or 0 (or NULL). A function is the
+/// built-in only under its plain name ([`name`]).
+fn tests(e: &Expr) -> bool {
     use ast::{BinaryOperator as B, UnaryOperator as U};
-    // What the server computes as a number whatever its arguments are: `coalesce(a = b, false)`
-    // and `max(a = b)` are 1 or 0.
-    const NUMBERS: &[&str] = &[
-        "count", "sum", "min", "max", "bit_and", "bit_or", "bit_xor", "coalesce", "ifnull", "if", "nullif", "abs", "length", "char_length", "character_length", "floor",
-        "ceil", "ceiling", "round", "mod", "json_length", "json_depth", "year", "month", "day", "dayofmonth", "hour", "minute", "second", "datediff", "timestampdiff",
-        "unix_timestamp", "last_insert_id", "row_number", "rank", "dense_rank",
-    ];
     match e {
-        Expr::Nested(inner) => written(inner),
-        Expr::Value(v) => match v.value {
-            Value::Boolean(_) => Written::Truth,
-            Value::Number(..) => Written::Number,
-            _ => Written::Either,
-        },
-        Expr::BinaryOp { op, .. } => match op {
-            B::Eq | B::NotEq | B::Lt | B::LtEq | B::Gt | B::GtEq | B::Spaceship | B::And | B::Or | B::Xor => Written::Truth,
-            B::Plus | B::Minus | B::Multiply | B::Divide | B::Modulo | B::MyIntegerDivide => Written::Number,
-            _ => Written::Either,
-        },
-        Expr::UnaryOp { op: U::Not, .. } => Written::Truth,
-        Expr::UnaryOp { op: U::Minus, .. } => Written::Number,
-        Expr::IsNull(_) | Expr::IsNotNull(_) | Expr::IsTrue(_) | Expr::IsNotTrue(_) | Expr::IsFalse(_) | Expr::IsNotFalse(_) | Expr::IsUnknown(_) | Expr::IsNotUnknown(_) => Written::Truth,
-        Expr::InList { .. } | Expr::InSubquery { .. } | Expr::Between { .. } | Expr::Like { .. } | Expr::RLike { .. } | Expr::Exists { .. } => Written::Truth,
-        // A column is a number, whatever the expression a view or a derived table gives it.
-        Expr::Identifier(_) | Expr::CompoundIdentifier(_) | Expr::Case { .. } | Expr::Cast { .. } => Written::Number,
-        Expr::Function(f) if NUMBERS.contains(&name(f).as_str()) => Written::Number,
-        _ => Written::Either,
+        Expr::Value(v) => matches!(v.value, Value::Boolean(_)),
+        Expr::BinaryOp { op, .. } => matches!(op, B::Eq | B::NotEq | B::Lt | B::LtEq | B::Gt | B::GtEq | B::Spaceship | B::And | B::Or | B::Xor),
+        Expr::UnaryOp { op, .. } => matches!(op, U::Not | U::BangNot),
+        Expr::IsNull(_) | Expr::IsNotNull(_) | Expr::IsTrue(_) | Expr::IsNotTrue(_) | Expr::IsFalse(_) | Expr::IsNotFalse(_) | Expr::IsUnknown(_) | Expr::IsNotUnknown(_) => true,
+        Expr::InList { .. } | Expr::InSubquery { .. } | Expr::Between { .. } | Expr::Like { .. } | Expr::RLike { .. } | Expr::Exists { .. } | Expr::AnyOp { .. } | Expr::AllOp { .. } | Expr::MemberOf(_) => true,
+        Expr::Function(f) => f.over.is_none() && TESTS.contains(&name(f).as_str()),
+        _ => false,
     }
 }
 
 /// Per result column of a statement the engine reads as the server does, whether it is a truth
 /// value, which MySQL computes as the integer 1 or 0 (or NULL) and nothing else: a comparison,
 /// `IS`, `IN`, `BETWEEN`, `LIKE`, `REGEXP`, `EXISTS`, `NOT`, `AND`, `OR`, `XOR`, `TRUE` or `FALSE`,
-/// and a `CASE`, `IF`, `COALESCE`, `IFNULL`, `NULLIF` or scalar subquery whose every value is one
+/// a function that tests (`json_contains`, `is_uuid`), and a `CASE`, `IF`, `COALESCE`, `IFNULL`, `NULLIF` or scalar subquery whose every value is one
 /// (a NULL among them). Every arm of a set operation must agree. `width` is the result's columns:
 /// the items before a wildcard count from the start and those after the last one from the end,
 /// and what a wildcard expands to is no truth value. Empty where a form the walk does not read
@@ -1944,21 +1925,13 @@ fn both(bits: &[Bit]) -> Bit {
     }
 }
 
-/// Whether the server computes an expression as a truth value. A parenthesis is not there for the
-/// server; a function is the built-in only under its plain name ([`name`]).
+/// Whether the server computes an expression as a truth value: a test ([`tests`]), and what passes one
+/// through. A parenthesis is not there for the server.
 fn bit(e: &Expr) -> Bit {
-    use ast::{BinaryOperator as B, UnaryOperator as U};
     match e {
+        _ if tests(e) => Bit::Truth,
         Expr::Nested(inner) => bit(inner),
-        Expr::Value(v) => match v.value {
-            Value::Boolean(_) => Bit::Truth,
-            Value::Null => Bit::Null,
-            _ => Bit::Other,
-        },
-        Expr::BinaryOp { op: B::Eq | B::NotEq | B::Lt | B::LtEq | B::Gt | B::GtEq | B::Spaceship | B::And | B::Or | B::Xor, .. } => Bit::Truth,
-        Expr::UnaryOp { op: U::Not, .. } => Bit::Truth,
-        Expr::IsNull(_) | Expr::IsNotNull(_) | Expr::IsTrue(_) | Expr::IsNotTrue(_) | Expr::IsFalse(_) | Expr::IsNotFalse(_) | Expr::IsUnknown(_) | Expr::IsNotUnknown(_) => Bit::Truth,
-        Expr::InList { .. } | Expr::InSubquery { .. } | Expr::Between { .. } | Expr::Like { .. } | Expr::RLike { .. } | Expr::Exists { .. } => Bit::Truth,
+        Expr::Value(v) if matches!(v.value, Value::Null) => Bit::Null,
         // A scalar subquery is its one item's value, or NULL where it finds no row.
         Expr::Subquery(q) => match body_truths(q.body.as_ref()).as_deref() {
             Some([Some(b)]) => both(&[*b, Bit::Null]),
@@ -1982,14 +1955,6 @@ fn bit(e: &Expr) -> Bit {
     }
 }
 
-fn is_boolean_literal(e: &Expr) -> bool {
-    match e {
-        Expr::Nested(inner) => is_boolean_literal(inner),
-        Expr::Value(v) => matches!(v.value, Value::Boolean(_)),
-        _ => false,
-    }
-}
-
 /// How many aggregate calls a text has, a name inside a string among them, and whether it may
 /// have a window function.
 pub(crate) fn aggregates_in(text: &str) -> (usize, bool) {
@@ -1998,22 +1963,25 @@ pub(crate) fn aggregates_in(text: &str) -> (usize, bool) {
     (crate::mysql::AGGREGATES.iter().map(calls).sum(), text.contains(" over ") || text.contains(" over("))
 }
 
+/// How many calls of an aggregate over a window (`count(*) over ()`) an expression makes, one in the
+/// select list of its subqueries among them.
+fn window_aggregates(e: &Expr) -> usize {
+    let parts = match e {
+        Expr::Function(f) => crate::mysql::call_args(f).0,
+        Expr::Subquery(q) => q.body.as_select().map(|s| s.projection.iter().filter_map(crate::mysql::item_expr).collect()).unwrap_or_default(),
+        _ => crate::mysql::operands(e).unwrap_or_default(),
+    };
+    let own = matches!(e, Expr::Function(f) if f.over.is_some() && crate::mysql::AGGREGATES.contains(&name(f).as_str()));
+    usize::from(own) + parts.into_iter().map(window_aggregates).sum::<usize>()
+}
+
 /// The scalar subqueries among an expression's parts, as far as the walk reads; it does not
 /// look inside one.
 fn subqueries<'e>(e: &'e Expr, out: &mut Vec<&'e Query>) {
     match e {
         Expr::Subquery(q) => out.push(q),
-        Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) => subqueries(inner, out),
-        Expr::BinaryOp { left, right, .. } => {
-            subqueries(left, out);
-            subqueries(right, out);
-        }
-        Expr::Function(f) => {
-            for arg in args(f).unwrap_or_default() {
-                subqueries(arg, out);
-            }
-        }
-        _ => {}
+        Expr::Function(f) => args(f).unwrap_or_default().into_iter().for_each(|arg| subqueries(arg, out)),
+        _ => crate::mysql::operands(e).unwrap_or_default().into_iter().for_each(|x| subqueries(x, out)),
     }
 }
 
@@ -2021,18 +1989,7 @@ fn subqueries<'e>(e: &'e Expr, out: &mut Vec<&'e Query>) {
 fn calls_window(e: &Expr) -> bool {
     match e {
         Expr::Function(f) => f.over.is_some() || args(f).is_some_and(|a| a.into_iter().any(calls_window)),
-        Expr::Nested(inner) | Expr::UnaryOp { expr: inner, .. } | Expr::Cast { expr: inner, .. } | Expr::IsNull(inner) | Expr::IsNotNull(inner) => calls_window(inner),
-        Expr::BinaryOp { left, right, .. } => calls_window(left) || calls_window(right),
-        _ => false,
-    }
-}
-
-/// Whether a FROM reads no table: it has none, or it is `DUAL`.
-fn reads_no_table(from: &[TableWithJoins]) -> bool {
-    match from {
-        [] => true,
-        [t] => t.joins.is_empty() && matches!(&t.relation, TableFactor::Table { name, .. } if matches!(name.0.as_slice(), [ast::ObjectNamePart::Identifier(i)] if i.value.eq_ignore_ascii_case("dual"))),
-        _ => false,
+        _ => crate::mysql::operands(e).is_some_and(|operands| operands.into_iter().any(calls_window)),
     }
 }
 
@@ -2105,16 +2062,12 @@ mod tests {
         let q = query("select json_array(u.id, u.name = 'x', null, json_object('n', u.n)) as a, json_array() as none from users u");
         let plan = plan(&q, &Columns::new());
         assert_eq!(plan.probes.iter().map(|p| p.sql.as_str()).collect::<Vec<_>>(), ["SELECT u.id, u.name = 'x', NULL, u.n FROM users u"]);
-        assert_eq!(plan.booleans, vec![(0, 1)]);
+        assert_eq!(plan.truths, vec![(0, 1)]);
         let object = Shape::Object { fields: vec![("n".into(), column(0, 3))], non_null: true, skips_nulls: false };
         assert_eq!(plan.columns, vec![(0, tuple(vec![column(0, 0), column(0, 1), column(0, 2), object], true)), (1, tuple(vec![], true))]);
-        // Inside an aggregate, the array reads its own comparison.
         let list = super::plan(&query("select json_arrayagg(json_array(u.id = 1)) as list from users u"), &Columns::new());
-        assert_eq!(list.booleans, vec![(0, 0)]);
+        assert_eq!(list.truths, vec![(0, 0)]);
         assert_eq!(list.columns, vec![(0, Shape::Array { items: Box::new(tuple(vec![column(0, 0)], true)), non_null: false, distinct: false, skips_nulls: false })]);
-        // Beside an aggregate, a comparison is copied, as in an object.
-        let split = super::plan(&query("select json_array(u.id = 1, max(u.n)) as a from users u group by u.id"), &Columns::new());
-        assert_eq!((split.booleans, split.either), (vec![], vec![(0, 0)]));
     }
 
     #[test]
@@ -2201,6 +2154,11 @@ mod tests {
         // Under a GROUP BY every group has a row; a window function is no aggregate.
         assert_eq!(fields("select json_object('name', name, 'n', count(*)) as o from users group by name"), pairs(&[("name", false), ("n", false)]));
         assert_eq!(fields("select json_object('id', id, 'r', row_number() over ()) as o from users"), pairs(&[("id", false), ("r", false)]));
+        // An aggregate over a window is none of the query's, but for one its window is ordered by.
+        assert_eq!(fields("select json_object('id', id, 'n', count(*) over ()) as o from users"), pairs(&[("id", false), ("n", false)]));
+        assert_eq!(fields("select json_object('id', any_value(id), 'n', sum(count(*)) over ()) as o from users"), pairs(&[("id", true), ("n", false)]));
+        assert_eq!(fields("select json_object('id', id, 'n', (select max(p.id) over () from posts p limit 1)) as o from users"), pairs(&[("id", false), ("n", false)]));
+        assert_eq!(fields("select json_object('id', any_value(u.id), 'n', count(*) over w) as o from users u window w as (order by (select max(u.id) from posts p limit 1))"), pairs(&[("id", true), ("n", true)]));
         // A window reads that row too, where an aggregate's argument reads rows that are there.
         let items = |sql: &str| match plan(&query(sql), &Columns::new()).columns.pop() {
             Some((_, Shape::Object { fields, .. })) => fields.into_iter().filter_map(|(_, s)| if let Shape::Array { items, .. } = s { Some(matches!(*items, Shape::Nullable(_))) } else { None }).collect::<Vec<_>>(),
@@ -2228,7 +2186,7 @@ mod tests {
         let probes = |sql: &str| plan(&query(sql), &Columns::new()).probes.into_iter().map(|p| p.sql).collect::<Vec<_>>();
         assert_eq!(
             probes("select json_object('n', rank() over w, 'm', sum(u.n) over (v rows ? preceding)) as a, json_object('id', u.id) as b from users u window w as (order by u.id), v as (w)"),
-            ["SELECT rank() OVER w, sum(u.n) OVER (v ROWS ? PRECEDING), u.id FROM users u WINDOW w AS (ORDER BY u.id), v AS (w)"]
+            ["SELECT rank() OVER w, sum(u.n) OVER (v ROWS ? PRECEDING), u.n, u.id FROM users u WINDOW w AS (ORDER BY u.id), v AS (w)"]
         );
         // A subquery's own clause, and of any clause only what the values name: a call in a CASE, a
         // window another copies, and no column of a window's name, nor a window of a query inside.
@@ -2278,48 +2236,22 @@ mod tests {
         let q = query("select json_object('t', true, 'c', u.id > 0, 'in', u.id in (1, 2), 'not', not (u.id = 1), 'n', u.id, 's', u.name) as o from users u");
         let plan = plan(&q, &Columns::new());
         assert_eq!(plan.probes[0].sql, "SELECT true, u.id > 0, u.id IN (1, 2), NOT (u.id = 1), u.id, u.name FROM users u");
-        assert_eq!(plan.booleans, vec![(0, 0), (0, 1), (0, 2), (0, 3)]);
+        assert_eq!(plan.truths, vec![(0, 0), (0, 1), (0, 2), (0, 3)]);
     }
 
     #[test]
-    fn a_call_that_writes_a_bits_digits_is_marked() {
-        let q = query("select json_object('c', coalesce(f.mask, f.mask), 'g', (greatest(f.mask, f.mask)), 'm', f.mask, 'n', nullif(f.mask, f.mask)) as o from flags f");
-        let plan = plan(&q, &Columns::new());
-        assert_eq!(plan.digits, vec![(0, 0), (0, 1)]);
-    }
-
-    #[test]
-    fn a_truth_value_the_function_may_read_a_copy_of_is_either() {
-        let marks = |sql: &str| {
-            let plan = plan(&query(sql), &Columns::new());
-            (plan.booleans, plan.either)
-        };
-        // Beside an aggregate each argument without one is copied, a literal aside; an expression
-        // the engine does not know for a number may be a truth value anywhere.
-        assert_eq!(marks("select json_object('t', u.id = 1, 'm', max(u.n), 'c', max(u.id) = 1, 'l', true, 'x', isnull(u.n), 'n', u.n) as o from users u group by u.id"), (vec![(0, 2), (0, 3)], vec![(0, 0), (0, 4)]));
-        assert_eq!(marks("select json_object('t', u.id = 1, 'w', row_number() over ()) as o from users u"), (vec![], vec![(0, 0)]));
-        // An aggregate's own argument is a copy in some plans; a document inside it reads its own.
-        assert_eq!(marks("select json_arrayagg(u.id = 1) as o from users u"), (vec![], vec![(0, 0)]));
-        assert_eq!(marks("select json_arrayagg(true) as o from users u"), (vec![(0, 0)], vec![]));
-        assert_eq!(marks("select json_arrayagg(json_object('t', u.id = 1)) as o from users u"), (vec![(0, 0)], vec![]));
-        assert_eq!(marks("select json_arrayagg(cast(u.id = 1 as json)) as o from users u"), (vec![(0, 0)], vec![]));
-        assert_eq!(marks("select json_object('o', json_object('t', u.id = 1), 'm', max(u.n)) as o from users u"), (vec![(0, 0)], vec![]));
-        // A query WITH ROLLUP reads a key of its own through a function of its own, in its select
-        // list and in a window's arguments, but not in an aggregate's.
-        assert_eq!(marks("select json_object('b', u.id > 1) as o from users u group by u.n with rollup"), (vec![], vec![(0, 0)]));
-        assert_eq!(marks("select json_arrayagg(json_object('b', u.id > 1)) over () as o from users u group by u.id > 1 with rollup"), (vec![], vec![(0, 0)]));
-        assert_eq!(marks("select json_arrayagg(json_object('b', u.id > 1)) as o from users u group by u.n with rollup"), (vec![(0, 0)], vec![]));
-        // A subquery with no table is folded into the query around it; one with a table is not.
-        assert_eq!(marks("select (select json_object('b', u.id > 1)) as o from users u group by u.id > 1 with rollup"), (vec![], vec![(0, 0)]));
-        assert_eq!(marks("select (select json_object('b', u.id > 1) from dual) as o from users u group by u.id > 1 with rollup"), (vec![], vec![(0, 0)]));
-        assert_eq!(marks("select (select json_object('b', p.id > 1) from posts p limit 1) as o from users u group by u.id with rollup"), (vec![(0, 0)], vec![]));
-        // A subquery's result is a copy, a literal too.
-        assert_eq!(marks("select json_object('t', (select p.id = 1 from posts p limit 1), 'l', (select true)) as o from users u"), (vec![], vec![(0, 0), (1, 0)]));
-        // A subquery's own aggregates split nothing outside it; one that may be the outer query's does.
-        let nested = |inner: &str| format!("select json_object('t', u.id = 1, 'ps', (select coalesce(json_arrayagg(json_object('t', p.id = 1, 'cs', (select json_arrayagg({inner}) from comments c where c.post_id = p.id))), json_array()) from posts p where p.user_id = u.id)) as o from users u");
-        assert_eq!(marks(&nested("c.id")), (vec![(0, 0), (1, 0)], vec![]));
-        assert_eq!(marks(&nested("u.id")), (vec![], vec![(0, 0), (1, 0)]));
-        assert_eq!(marks("select json_object('t', u.id = 1, 'n', (select 1 from posts p where p.id = max(u.id))) as o from users u"), (vec![], vec![(0, 0)]));
+    fn a_truth_value_is_marked_wherever_it_stands() {
+        let marks = |sql: &str| plan(&query(sql), &Columns::new()).truths;
+        // Written as `true` or as 1, beside an aggregate, in one, in a subquery and under a ROLLUP.
+        assert_eq!(marks("select json_object('t', u.id = 1, 'm', max(u.n), 'c', max(u.id) = 1, 'l', true, 'n', u.n) as o from users u group by u.id"), vec![(0, 0), (0, 2), (0, 3)]);
+        assert_eq!(marks("select json_arrayagg(u.id = 1) as o from users u"), vec![(0, 0)]);
+        assert_eq!(marks("select json_object('b', u.id > 1) as o from users u group by u.n with rollup"), vec![(0, 0)]);
+        assert_eq!(marks("select json_object('t', (select p.id = 1 from posts p limit 1), 'l', (select true)) as o from users u"), vec![(0, 0), (0, 1)]);
+        // What passes one through is one, and what computes with one is not.
+        assert_eq!(marks("select json_object('c', coalesce(u.id = 1, false), 'i', if(u.n, u.id = 1, null), 'm', max(u.id = 1), 's', (u.id = 1) + 0) as o from users u"), vec![(0, 0), (0, 1)]);
+        // A function that tests is a truth value, and any other a number, but for STRCMP's, whose sign is lost.
+        assert_eq!(marks("select json_object('t', isnull(u.n), 'j', json_contains(u.tags, '1'), 'a', u.n > all (select 1), 'b', !u.n, 'n', u.n & 1, 'f', field(u.n, 1), 's', mine(u.n)) as o from users u"), vec![(0, 0), (0, 1), (0, 2), (0, 3)]);
+        assert!(matches!(plan(&query("select json_object('s', strcmp(u.name, 'a')) as o from users u"), &Columns::new()).columns.pop(), Some((_, Shape::Object { fields, .. })) if fields[0].1 == Shape::Unknown));
     }
 
     #[test]
@@ -2396,7 +2328,7 @@ mod tests {
         // A guard over anything else is one value, of the type the server gives the whole call.
         let plan = plan(&query("select json_object('n', coalesce(u.n, 'none'), 'j', cast(u.name as json), 't', cast(u.id = 1 as json)) as o from users u"), &Columns::new());
         assert_eq!(plan.probes[0].sql, "SELECT coalesce(u.n, 'none'), CAST(u.name AS JSON), u.id = 1 FROM users u");
-        assert_eq!(plan.booleans, vec![(0, 2)]);
+        assert_eq!(plan.truths, vec![(0, 2)]);
     }
 
     #[test]
@@ -2422,9 +2354,8 @@ mod tests {
         // The key is text whatever it reads, so only the value is probed.
         assert_eq!(shaped.probes.iter().map(|p| p.sql.as_str()).collect::<Vec<_>>(), ["SELECT u.id, u.id = 1 FROM users u"]);
         let Some((0, Shape::Record { values, non_null: true, .. })) = shaped.columns.first() else { panic!("{:?}", shaped.columns) };
-        // The object in it reads its comparison itself, before the aggregate copies the document.
         assert!(matches!(values.as_ref(), Shape::Object { fields, non_null: true, skips_nulls: false } if fields.len() == 2));
-        assert_eq!((shaped.booleans.clone(), shaped.either.clone()), (vec![(0, 1)], vec![]));
+        assert_eq!(shaped.truths, vec![(0, 1)]);
         let plan_of = |sql: &str| plan(&query(sql), &Columns::new());
         // Over a window it has a row where its frame always holds the current one.
         assert!(matches!(plan_of("select json_objectagg(u.name, u.id) over (partition by u.n) as o from users u").columns.first(), Some((0, Shape::Record { non_null: true, .. }))));
@@ -2485,9 +2416,8 @@ mod tests {
         assert!(matches!(first("select json_object('d', case when u.id > 1 then json_object('a', u.id) else if(u.id > 0, json_array(), json_object()) end) as o from users u"), Some(Shape::Object { fields, .. }) if matches!(&fields[0].1, Shape::Choice { arms, .. } if matches!(arms[1], Shape::Choice { .. }))));
         assert!(matches!(first("select json_arrayagg(if(u.id > 1, json_object('a', u.id), json_array(u.id))) as o from users u"), Some(Shape::Array { items, .. }) if matches!(*items, Shape::Choice { .. })));
         assert!(matches!(first("select cast(if(u.id > 1, json_object('a', u.id), json_array()) as json) as o from users u"), Some(Shape::Choice { .. })));
-        // Each branch reads its own truth values, as a constructor alone does.
         let split = planned("select if(u.id > 1, json_object('t', u.id = 1), json_object('t', u.id = 2, 'm', max(u.n))) as o from users u group by u.id");
-        assert_eq!((split.booleans, split.either), (vec![(0, 0)], vec![(1, 0)]));
+        assert_eq!(split.truths, vec![(0, 0), (1, 0)]);
         // A branch of anything else leaves the whole one value: text, which makes it a string inside a
         // document, JSON the build cannot explain (JSON's null among it), a guard of another type, a
         // placeholder, and a function of a schema's. The select list's one is planned no more than
@@ -2587,11 +2517,11 @@ mod tests {
         let sql = "select json_object('o', case when u.n > 0 then json_object('t', u.id = 1) else if(u.n < 0, json_object('x', 1), '{}') end, 'p', u.id = 2) as o from users u";
         let p = plan(&query(sql), &Columns::new());
         assert_eq!(p.probes.iter().map(|q| q.sql.as_str()).collect::<Vec<_>>(), ["SELECT CASE WHEN u.n > 0 THEN json_object('t', u.id = 1) ELSE if(u.n < 0, json_object('x', 1), '{}') END, u.id = 2 FROM users u"]);
-        assert_eq!(p.booleans, vec![(0, 1)]);
+        assert_eq!(p.truths, vec![(0, 1)]);
         // Nor does a value walked for its type alone.
         let sql = "select coalesce((select json_object('t', p.id = 1) from posts p limit 1), json_object('a', 1), (select json_object('n', count(title)) from posts)) as o from users u";
         let p = plan(&query(sql), &Columns::new());
-        assert_eq!((p.booleans.len(), p.probes.len()), (1, 2));
+        assert_eq!((p.truths.len(), p.probes.len()), (1, 2));
         // Nor does a member read ([`member`]), whose column no probe asks for then: the value that takes
         // the undone one's place in the probe is not that member.
         let undone = "select json_object('o', case when u.n > 0 then json_object('t', u.doc->>'$.kind') else if(u.n < 0, json_object('x', 1), '{}') end, 'p', u.name) as o from users u";
@@ -2650,6 +2580,34 @@ mod tests {
     }
 
     #[test]
+    fn a_where_beside_another_querys_tables_keeps_what_names_its_own() {
+        let kept = |tested: &str| qualified(&crate::mysql::parse_expr(tested).unwrap()).map(|e| e.to_string());
+        assert_eq!(kept("status = 'open'"), None);
+        assert_eq!(kept("l.status = 'open' and (status = 'void' and o.live = 1)").as_deref(), Some("(l.status = 'open') AND (o.live = 1)"));
+        assert_eq!(kept("l.status = 'open' or status = 'void'"), None);
+        assert_eq!(kept("exists (select 1 from t)"), None);
+    }
+
+    #[test]
+    fn a_plain_value_of_a_subquery_inside_a_document_is_a_leaf_of_the_query_around_it() {
+        let planned = |sql: &str| {
+            let plan = plan(&query(sql), &Columns::new());
+            (plan.probes.into_iter().map(|p| p.sql).collect::<Vec<_>>(), plan.columns)
+        };
+        let object = |fields: &[(&str, Shape)]| Shape::Object { fields: fields.iter().map(|(name, shape)| (name.to_string(), shape.clone())).collect(), non_null: true, skips_nulls: false };
+        let leaf = |index: usize| Shape::Column { probe: 0, index };
+        // One that may match no row, a UNION and an aggregate's `any_value` alike, beside the count that is always a row.
+        let (probes, columns) = planned("select json_object('a', (select p.title from posts p where p.id = u.id), 'b', (select 1 union select 2 limit 1), 'n', u.n, 'c', (select count(*) from posts p)) as o from users u");
+        assert_eq!(probes, ["SELECT (SELECT p.title FROM posts p WHERE p.id = u.id), (SELECT 1 UNION SELECT 2 LIMIT 1), u.n FROM users u", "SELECT count(*) FROM posts p"]);
+        assert_eq!(columns, [(0, object(&[("a", leaf(0)), ("b", leaf(1)), ("n", leaf(2)), ("c", Shape::Column { probe: 1, index: 0 })]))]);
+        // One that may aggregate the outer query's rows has a probe of its own, which the server would refuse beside a bare column.
+        let (probes, _) = planned("select (select json_object('t', p.title, 'm', (select max(p.id)), 's', (select x.title from posts x where x.id = p.id)) from posts p limit 1) as o from users u");
+        assert_eq!(probes, ["SELECT p.title, (SELECT x.title FROM posts x WHERE x.id = p.id) FROM posts p", "SELECT (SELECT max(p.id)) FROM posts p"]);
+        // As a result column it is the server's own answer, which takes no probe.
+        assert_eq!(planned("select (select p.title from posts p where p.id = u.id) as a from users u"), (vec![], vec![]));
+    }
+
+    #[test]
     fn subquery_items_are_planned_and_left_out_of_the_outer_probe() {
         let q = query("select u.id, u.name, (select count(*) from posts p where p.user_id = u.id) as n, (select p.id from posts p where p.user_id = u.id limit 1) as first from users u where u.id = ?");
         let plan = plan(&q, &Columns::new());
@@ -2690,6 +2648,7 @@ mod tests {
             "select (select count(length(name) + length(title)) from posts) as n from users u",
             "select (select coalesce(json_arrayagg(title), json_array()) from posts) as titles from users u",
             "select (select group_concat(title order by name) from posts) as n from users u",
+            "select (select count(case when title is null then 1 end) from posts) as n from users u",
             // A derived table's or a WITH query's columns, by its alias or by the names it gives them.
             "select (select coalesce(json_arrayagg(json_object('id', p.id, 'title', p.title)), json_array()) from (select id, title from posts order by id desc limit 5) p) as recent from users u",
             "select (select ifnull(json_arrayagg(p.id), json_array()) from (select id from posts) p) as ids from users u",
@@ -2728,7 +2687,6 @@ mod tests {
             "with Recent as (select name from posts) select (select count(name) from recent) as n from users u",
             "select (select count(title) from app.posts) as n from users u",
             // A part of the call this does not read.
-            "select (select count(case when title is null then 1 end) from posts) as n from users u",
             "select (select group_concat(name order by title) from posts) as n from users u",
         ] {
             assert!(!kept(sql), "{sql}");
@@ -2752,7 +2710,7 @@ mod tests {
         probe("select (with r as (select id from posts) select count(id) from r) as n", &format!("{posts}SELECT count(id) FROM r"), None);
         probe("select (with r as (select id from posts) select count(id) from r) as n from users u", &format!("{posts}SELECT count(id) FROM r"), Some(&format!("SELECT reylo_probe.* FROM users u, LATERAL ({posts}SELECT count(id) AS a0 FROM r) AS reylo_probe")));
         probe("with o as (select 1 as a) select (with r as (select id from posts) select count(id) from r, o) as n", "WITH o AS (SELECT 1 AS a), r AS (SELECT id FROM posts) SELECT count(id) FROM r, o", None);
-        probe("select (with a as (select id from posts) select (with b as (select id from a) select count(id) from b)) as n", "WITH a AS (SELECT id FROM posts), b AS (SELECT id FROM a) SELECT count(id) FROM b", None);
+        probe("select (with a as (select id from posts) select json_object('n', (with b as (select id from a) select count(id) from b))) as o", "WITH a AS (SELECT id FROM posts), b AS (SELECT id FROM a) SELECT count(id) FROM b", None);
         probe("select (with r as (select id from posts) select count(id) from (select id from r) d) as n", &format!("{posts}SELECT count(id) FROM (SELECT id FROM r) d"), None);
         // Sibling subqueries each carry their own.
         assert_eq!(
@@ -2898,7 +2856,7 @@ mod tests {
             let texts = |p: &[Probe]| p.iter().map(|p| (p.sql.replace("[0]", ""), p.wider.as_ref().map(|w| w.replace("[0]", "")))).collect::<Vec<_>>();
             assert_eq!(texts(&with.probes[..values]), texts(&without.probes), "{sql}");
             assert!(!with.sources.is_empty() && without.sources.is_empty(), "{sql}");
-            assert_eq!((&with.columns, &with.shared, &with.booleans, &with.either, &with.aggregates), (&without.columns, &without.shared, &without.booleans, &without.either, &without.aggregates), "{sql}");
+            assert_eq!((&with.columns, &with.shared, &with.truths, &with.aggregates), (&without.columns, &without.shared, &without.truths, &without.aggregates), "{sql}");
         }
     }
 

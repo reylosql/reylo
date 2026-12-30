@@ -346,6 +346,10 @@ test("SQL Server: each parameter is bound as the server typed it, and comes back
     assert.deepEqual(plain(await on(db.pool).run(q, values)), { id: 3 });
     const back = await built(root, "back", "select big, label, title, raw, uid, day, at, stamp from t where id = :id");
     assert.deepEqual(plain(await on(db.pool).run(back, { id: 3 })), { big: 9223372036854775807n, label: values.label, title: values.title, raw: { bytes: [1, 2, 3] }, uid: "00000000-0000-0000-0000-000000000001", day: "9999-12-31", at: "00:00:00.001", stamp: "2026-01-02T03:04:05.1234567" });
+    // A time finer than its column is rounded into it by the server, where tedious would round the last moment of a day past its end.
+    assert.deepEqual(plain(await on(db.pool).run(q, { ...values, id: 4, label: "midnight", at: "23:59:59.9999999" })), { id: 4 });
+    const own = (await db.pool.request().query("select convert(char(12), cast(cast('23:59:59.9999999' as time(7)) as time(3)), 114) as at")).recordset[0].at;
+    assert.equal(((await on(db.pool).run(back, { id: 4 })) as { at: string }).at, own);
     // A datetimeoffset keeps the offset it was given on any tedious, read here as numbers and text.
     const offset = await built(root, "offset", "select datepart(tz, zoned) as tz, cast(cast(zoned as datetime2(3)) as nvarchar(30)) as local from t where id = :id");
     assert.deepEqual(plain(await on(db.pool).run(offset, { id: 3 })), { tz: -420, local: "2026-01-02 03:04:05.123" });
@@ -367,6 +371,15 @@ test("SQL Server: each parameter is bound as the server typed it, and comes back
     await assert.rejects(async () => on(db.pool).run(q, { ...values, id: 4, stamp: "2026-02-30T03:04:05" }), /Parameter "stamp" is a SQL Server datetime2, and "2026-02-30T03:04:05" is not its text/);
     await assert.rejects(async () => on(db.pool).run(q, { ...values, id: 4, zoned: "2026-02-30T03:04:05Z" }), /Parameter "zoned" is a SQL Server datetimeoffset, and "2026-02-30T03:04:05Z" is not its text/);
     await assert.rejects(async () => on(db.pool).run(q, { ...values, id: 4, zoned: "2026-01-02T03:04:05+05:60" }), /Parameter "zoned" is a SQL Server datetimeoffset/);
+    // A time finer than its `::type` is cut to it, where SQL Server's CAST would round each of these up: a datetime to the 300th of a second it holds, and a smalldatetime to its minute.
+    const late = "2026-10-20T23:59:59.9996";
+    const cut = await built(root, "cut", "select convert(varchar(30), :a::datetime2(3), 126) as a, convert(varchar(30), :b::datetime, 126) as b, convert(varchar(30), :c::smalldatetime, 126) as c, convert(varchar(30), :d::time(0), 114) as d, convert(varchar(40), :e::datetimeoffset(3), 127) as e");
+    assert.deepEqual(plain(await on(db.pool).run(cut, { a: late, b: late, c: late, d: "23:59:59.6", e: `${late}Z` })), { a: "2026-10-20T23:59:59.999", b: "2026-10-20T23:59:59.997", c: "2026-10-20T23:59:00", d: "23:59:59", e: "2026-10-20T23:59:59.999Z" });
+    // One a datetime holds is itself, named by its nearest millisecond or by the digits a datetime2 keeps of it.
+    const tick = await built(root, "tick", "select convert(varchar(30), :a::datetime, 126) as a, convert(varchar(30), :b::datetime, 126) as b, convert(varchar(30), :c::datetime, 126) as c, convert(varchar(30), :d::datetime, 126) as d");
+    const day = "2026-10-20T10:00:00";
+    assert.deepEqual(plain(await on(db.pool).run(tick, { a: `${day}.0066667`, b: `${day}.0033333`, c: `${day}.99666667`, d: `${day}.0066` })), { a: `${day}.007`, b: `${day}.003`, c: `${day}.997`, d: `${day}.003` });
+    await assert.rejects(async () => on(db.pool).run(cut, { a: late, b: late, c: "2026-10-20T23:59:99.5", d: "23:59:59", e: `${late}Z` }), /Parameter "c" is a SQL Server (?:small)?datetime2?, and "2026-10-20T23:59:99\.5" is not its text/);
     const leap = await built(root, "leap", "select cast(:day as date) as day");
     assert.deepEqual(plain(await on(db.pool).run(leap, { day: "2024-02-29" })), { day: "2024-02-29" });
     // A text or binary value longer than its column is the server's to meet: no match, or error 2628 on a write
@@ -388,6 +401,71 @@ test("SQL Server: each parameter is bound as the server typed it, and comes back
     await assert.rejects(async () => on(db.pool).run(bySmall, { small: -1.5 }), /Parameter "small" is a SQL Server integer, which takes a whole number; got -1\.5\./);
     // A time's text that is none is refused before anything is sent.
     await assert.rejects(async () => on(db.pool).run(q, { ...values, id: 4, day: "tomorrow" }), /Parameter "day" is a SQL Server date, and "tomorrow" is not its text/);
+  } finally {
+    await db.drop();
+  }
+});
+
+test("SQL Server: a time finer than the column it is compared with is compared as it is", { skip: sqlserverLive, timeout: 120_000 }, async () => {
+  const db = await sqlserverDatabase("reylo_sqlserver_times", "create table times (at time(3) not null, stamp datetime2(3) not null, zoned datetimeoffset(3) not null, legacy datetime not null, minute smalldatetime not null)");
+  try {
+    const root = project(db.url);
+    const held = { at: "12:00:00.123", stamp: "2026-01-02T12:00:00.123", zoned: "2026-01-02T12:00:00.123+02:00", legacy: "2026-01-02T12:00:00.123", minute: "2026-01-02T12:00:00" };
+    const finer = { at: "12:00:00.1234", stamp: "2026-01-02T12:00:00.1234", zoned: "2026-01-02T12:00:00.1234+02:00", legacy: "2026-01-02T12:00:00.1234", minute: "2026-01-02T12:00:45" };
+    const insert = await built(root, "insert", "insert into times (at, stamp, zoned, legacy, minute) values (:at, :stamp, :zoned, :legacy, :minute)");
+    await on(db.pool).run(insert, held);
+    // A datetime holds no .124 either, whose nearest is the .123 stored.
+    for (const [column, value] of [...Object.entries(finer), ["legacy", "2026-01-02T12:00:00.124"]] as [keyof typeof finer, string][]) {
+      const equal = await built(root, `equal_${column}`, `select count(*) as n from times where ${column} = :v`);
+      const before = await built(root, `before_${column}`, `select count(*) as n from times where ${column} < :v`);
+      const count = async (q: typeof equal, v: string) => ((await on(db.pool).run(q, { v })) as { n: number }).n;
+      assert.deepEqual([await count(equal, held[column]), await count(before, held[column])], [1, 0], `${column}, the value it holds`);
+      assert.deepEqual([await count(equal, value), await count(before, value)], [0, 1], `${column}, a finer one`);
+    }
+    // One it is written to rounds it by the server's own rule: a smalldatetime to the nearest minute.
+    await on(db.pool).run(insert, { ...held, minute: "2026-01-02T12:00:45" });
+    assert.deepEqual((await db.pool.request().query("select convert(char(16), minute, 120) as minute from times order by minute")).recordset.map((r: { minute: string }) => r.minute), ["2026-01-02 12:00", "2026-01-02 12:01"]);
+  } finally {
+    await db.drop();
+  }
+});
+
+test("SQL Server: a finer time keeps its parameter's type where a wider one would change the result, or arithmetic would refuse it", { skip: sqlserverLive, timeout: 120_000 }, async () => {
+  const db = await sqlserverDatabase("reylo_sqlserver_held_times", "create table times (id int not null, at time(3) not null, stamp datetime2(3) not null, legacy datetime not null, minute smalldatetime not null)");
+  try {
+    const root = project(db.url);
+    await db.pool.request().batch("insert times values (1, '12:00:00.123', '2026-01-02T12:00:00.123', '2026-01-02T12:00:00.003', '2026-01-02T12:00:00')");
+    const finer = { at: "13:00:00.1239", stamp: "2026-01-03T12:00:00.1239", legacy: "2026-01-03T23:59:59.999", minute: "2026-01-03T12:00:45" };
+    // Each cut to its type, never rounded up, as a `datetime` of .999 would be to the next day.
+    const cut = { at: "13:00:00.123", stamp: "2026-01-03T12:00:00.123", legacy: "2026-01-03T23:59:59.997", minute: "2026-01-03T12:00:00" };
+    const held = { at: "12:00:00.123", stamp: "2026-01-02T12:00:00.123", legacy: "2026-01-02T12:00:00.003", minute: "2026-01-02T12:00:00" };
+    for (const column of Object.keys(finer) as (keyof typeof finer)[]) {
+      const either = await built(root, `either_${column}`, `select coalesce(${column}, :v) as v from times`);
+      // The server gives a parameter beside a time(3) or a datetime2(3) 7 digits there, and so the result.
+      assert.deepEqual(plain(await on(db.pool).run(either, { v: finer[column] })), [{ v: held[column] + (column === "at" || column === "stamp" ? "0000" : "") }], `${column}, in a coalesce`);
+      const both = await built(root, `both_${column}`, `select ${column} as v, 0 as n from times union all select :v, 1 order by n`);
+      assert.deepEqual(plain(await on(db.pool).run(both, { v: finer[column] })), [{ v: held[column], n: 0 }, { v: cut[column], n: 1 }], `${column}, in a union`);
+      // A driver given the text alone would declare it as text, which the server rounds.
+      assert.throws(() => both["~standard"].query.encode({ v: finer[column] }), /how a parameter of it is declared, depends on its input/);
+      // A parameter alone in a comparison there is still compared as it is.
+      const mixed = await built(root, `mixed_${column}`, `select coalesce(${column}, :v) as v from times where ${column} < :after`);
+      assert.equal(((await on(db.pool).run(mixed, { v: finer[column], after: { at: "12:00:00.1239", stamp: "2026-01-02T12:00:00.1239", legacy: "2026-01-02T12:00:00.004", minute: "2026-01-02T12:00:45" }[column] })) as unknown[]).length, 1, `${column}, compared beside it`);
+    }
+    // A comparison with no space before the parameter, under a hint, and a variable's value are its own uses.
+    const glued = await built(root, "glued", "select id from times where legacy<:v option (recompile)");
+    assert.deepEqual(plain(await on(db.pool).run(glued, { v: "2026-01-02T12:00:00.004" })), [{ id: 1 }]);
+    const set = await built(root, "set", "declare @d smalldatetime; set @d = :v; select convert(char(16), @d, 120) as at");
+    assert.deepEqual(plain(await on(db.pool).run(set, { v: "2026-01-02T12:00:45" })), { at: "2026-01-02 12:01" });
+    // However long its fraction, held to its type or compared.
+    const long = await built(root, "long", "select 0 as n, legacy as v from times where stamp < :after union all select 1, :v order by n");
+    assert.deepEqual(plain(await on(db.pool).run(long, { v: "2026-01-02T12:00:00.9999999999", after: "2026-01-02T12:00:00.1230000001" })), [{ n: 1, v: "2026-01-02T12:00:00.997" }]);
+    for (const column of ["legacy", "minute"] as const) {
+      const since = await built(root, `since_${column}`, `select id from times where ${column} > :v - 1`);
+      assert.deepEqual(plain(await on(db.pool).run(since, { v: { legacy: "2026-01-03T12:00:00.001", minute: "2026-01-03T11:59:45" }[column] })), [{ id: 1 }], `${column}, in arithmetic`);
+    }
+    const once = await built(root, "once", "insert into times (id, at, stamp, legacy, minute) select 2, :at, :stamp, :legacy, :minute where not exists (select 1 from times where id = 2)");
+    await on(db.pool).run(once, { at: held.at, stamp: held.stamp, legacy: held.legacy, minute: "2026-01-02T12:00:45" });
+    assert.equal((await db.pool.request().query("select convert(char(16), minute, 120) as minute from times where id = 2")).recordset[0].minute, "2026-01-02 12:01");
   } finally {
     await db.drop();
   }
@@ -461,9 +539,10 @@ test("SQL Server: a longer parameter cannot change the result's type, even in a 
     // The outer JSON stays nvarchar(max) even when an inner int becomes bigint.
     const nested = await built(root, "nested", "select (select datalength(:term + N'x') as bytes for json path) as doc");
     assert.throws(() => nested["~standard"].query.encode({ term: "a" }), /how a parameter of it is declared, depends on its input/);
-    const unparsed = await built(root, "unparsed", start + "t.id" + from + "where title = :term option (recompile)");
+    // The parser reads no `!<`, so the server's describe alone tells these two apart (batch.rs holds it to that).
+    const unparsed = await built(root, "unparsed", start + "t.id" + from + "where title = :term and 1 !< 0");
     assert.deepEqual(unparsed["~standard"].query.encode({ term: "llo" }), ["llo"]);
-    const changing = await built(root, "changing", start + "datalength(:term + N'x') as bytes" + from + "option (recompile)");
+    const changing = await built(root, "changing", start + "datalength(:term + N'x') as bytes" + from + "where 1 !< 0");
     assert.throws(() => changing["~standard"].query.encode({ term: "llo" }), /how a parameter of it is declared, depends on its input/);
     const mixed = await built(root, "mixed", start + "datalength(:b + N'y') as bytes" + from + "where t.title = :a");
     await assert.rejects(async () => on(db.pool).run(mixed, { a: "a", b: x + "y" }), /Parameter "b".*nvarchar\(4000\)/);
@@ -518,8 +597,8 @@ test("SQL Server: the JSON for json and json_object build is typed as what they 
     // ISNULL already preserves an embedded array on SQL Server 2022, without an aggregate.
     const wrapped = await built(root, "wrapped_prices", "select json_object('prices': isnull(json_array(price), '[]')) as doc from t order by id");
     assert.deepEqual(plain(await on(db.pool).run(wrapped)), [{ doc: { prices: ["922337203685477.5807"] } }, { doc: { prices: [] } }]);
-    const unsafe = await built(root, "wrapped_ids", "select json_object('ids': isnull(json_array(big), '[]')) as doc from t order by id");
-    await assert.rejects(async () => on(db.pool).run(unsafe, {}), /Column "doc" holds, inside its JSON at \/ids\/0, the integer .*past 2\^53 - 1/);
+    const wide = await built(root, "wrapped_ids", "select json_object('ids': isnull(json_array(big), '[]')) as doc from t order by id");
+    assert.deepEqual(((plain(await on(db.pool).run(wide, {}))) as { doc: { ids: bigint[] } }[]).map(({ doc }) => doc.ids), (await db.pool.request().query("select cast(big as varchar(20)) as big from t order by id")).recordset.map(({ big }: { big: string | null }) => (big === null ? [] : [BigInt(big)])));
     // SQL Server 2025 adds JSON_OBJECTAGG and JSON_ARRAYAGG. As with FOR JSON, the server sends its digits as text.
     const version = await db.pool.request().query("select cast(serverproperty('ProductMajorVersion') as int) as major");
     if (version.recordset[0].major >= 17) {
@@ -552,7 +631,7 @@ test("SQL Server: the JSON for json and json_object build is typed as what they 
       const empty = await built(root, "empty", maps + " where id < 0");
       assert.deepEqual(plain(await on(db.pool).run(empty)), { amounts: null, present: null });
       const wide = await built(root, "wide", "select json_objectagg(id : big) as quantities from t");
-      await assert.rejects(async () => on(db.pool).run(wide), /at \/1, the integer 9007199254740992/);
+      assert.equal((await on(db.pool).run(wide)).quantities["1"], 9007199254740993n);
       const arrays = "select json_arrayagg(price order by id) as prices, json_arrayagg(label order by id null on null) as labels from t";
       const groupedArrays = "select flag, json_arrayagg(json_object('id': id, 'price': price) order by id) as items from t group by flag order by flag";
       const declared = await declarations(root, { "arrays.sql": arrays, "grouped.sql": groupedArrays });
@@ -571,7 +650,7 @@ test("SQL Server: the JSON for json and json_object build is typed as what they 
       const outerArrays = await built(root, "outer_arrays", "select a.id, (select json_arrayagg(a.price)) as prices from t a group by a.id order by a.id");
       assert.deepEqual(plain(await on(db.pool).run(outerArrays)), [{ id: 1, prices: ["922337203685477.5807"] }, { id: 2, prices: [] }]);
       const big = await built(root, "big", "select json_arrayagg(big order by id) as ids from t");
-      await assert.rejects(async () => on(db.pool).run(big, {}), /Column "ids" holds, inside its JSON at \/0, the integer .*past 2\^53 - 1/);
+      assert.equal((await on(db.pool).run(big, {})).ids[0], 9007199254740993n);
       const arrayDefaults = await built(root, "array_defaults", `select json_arrayagg(isnull(json_array(price), '[]') order by id) as prices,
         json_arrayagg(coalesce(json_array(id), '[]') order by id) as strings from t`);
       assert.deepEqual(plain(await on(db.pool).run(arrayDefaults)), { prices: [["922337203685477.5807"], []], strings: ["[1]", "[2]"] });

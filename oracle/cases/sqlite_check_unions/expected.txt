@@ -9,9 +9,9 @@ insert_rows.sql: none (a: int64, first: string(UTF-8, ill-formed, 'open' | 'paid
 insert_triggered.sql: none (id: int64, s: string(UTF-8, ill-formed)?) -> {  }
 insert_view.sql: none (id: unknown, state: unknown) -> {  }
 insert_view_returning.sql: at_most_one () -> { state: unknown? }
-json_choice.sql: many () -> { doc: json { s: 'open' | 'paid' | 'n/a' } }
-json_group.sql: one () -> { docs: json ({ status: 'open' | 'paid' })[] }
-json_object.sql: many () -> { doc: json { status: 'open' | 'paid', tier: ('free' | 'pro')?, kind: 'order' } }
+json_choice.sql: many () -> { doc: json { s: string(UTF-8, ill-formed) } }
+json_group.sql: one () -> { docs: json ({ status: TEXT(UTF-8, ill-formed, 'open' | 'paid') })[] }
+json_object.sql: many () -> { doc: json { status: TEXT(UTF-8, ill-formed, 'open' | 'paid'), tier: varchar(10)(UTF-8, ill-formed, 'free' | 'pro')?, kind: string(UTF-8, ill-formed, 'order') } }
 left_join.sql: many () -> { id: INTEGER, status: TEXT(UTF-8, ill-formed, 'open' | 'paid')? }
 left_join_view.sql: many () -> { id: INTEGER, state: TEXT(UTF-8, ill-formed, 'open')? }
 loose_columns.sql: many () -> { nocase: TEXT(string(UTF-8, ill-formed) | bytes)?, rtrimmed: TEXT(string(UTF-8, ill-formed) | bytes)?, cast_down: TEXT(string(UTF-8, ill-formed) | bytes)?, compared: TEXT(string(UTF-8, ill-formed) | bytes)? }

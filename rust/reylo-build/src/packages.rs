@@ -6,7 +6,7 @@
 use crate::analysis::{version, Version};
 use crate::{Enabled, Overrides};
 use proc_macro2::Span;
-use reylo_engine_core::config::RustCodecs;
+use reylo_engine_core::config::Project;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -44,9 +44,9 @@ impl TargetFeatures {
         Self { known, possible: None }
     }
 
-    /// A statement's module, in the crates its project's `rust.codecs` picks among those enabled.
-    pub(crate) fn module(self, dialect: crate::Dialect, driver: crate::Driver, analysis: &Value, codecs: RustCodecs, shared: bool) -> Result<crate::Generated, String> {
-        let render = |enabled: Enabled| enabled.features(enabled, codecs).on(driver).module(dialect, analysis, Span::call_site(), &Overrides::default(), shared).map_err(|e| e.to_string());
+    /// A statement's module, as its project asks: `rust.codecs` picks among the crates enabled.
+    pub(crate) fn module(self, dialect: crate::Dialect, driver: crate::Driver, analysis: &Value, project: &Project, shared: bool) -> Result<crate::Generated, String> {
+        let render = |enabled: Enabled| enabled.features(enabled, project).on(driver).module(dialect, analysis, Span::call_site(), &Overrides::default(), shared).map_err(|e| e.to_string());
         let result = render(self.known);
         if let Some(possible) = self.possible {
             let same = match (&result, render(possible)) {
@@ -315,7 +315,7 @@ mod tests {
     fn used_in(file: &str, own: &serde_json::Value, build: &[&str]) -> Features {
         let own = asked_features(own);
         let on = Enabled::named(build);
-        on.features(own.features(Path::new("/app"), Some(&Path::new("/app").join(file)), on), RustCodecs::default())
+        on.features(own.features(Path::new("/app"), Some(&Path::new("/app").join(file)), on), &Project::default())
     }
 
     fn used(own: &serde_json::Value, build: &[&str]) -> Features {
@@ -341,7 +341,7 @@ mod tests {
         // A crate that turns on none of a family takes what the build has, as before.
         assert!(used(&package(&["postgres"], none), ALL).jiff);
         // No manifest to read, as outside Cargo.
-        assert!(Enabled::named(ALL).features(Own::default().features(Path::new("/app"), None, Enabled::named(ALL)), RustCodecs::default()).jiff);
+        assert!(Enabled::named(ALL).features(Own::default().features(Path::new("/app"), None, Enabled::named(ALL)), &Project::default()).jiff);
         // One crate of each family is nothing to settle, so no manifest is read.
         assert!(Enabled::named(ALL).ambiguous() && !Enabled::named(&["jiff", "bigdecimal", "ipnet", "uuid"]).ambiguous());
     }
@@ -374,7 +374,7 @@ mod tests {
         for (library, dates) in [("chrono", Dates::Chrono), ("time", Dates::Time), ("chrono", Dates::Chrono)] {
             std::fs::write(dir.join("Cargo.toml"), format!("[package]\nname = \"kept\"\nversion = \"0.0.0\"\nedition = \"2021\"\n[dependencies]\nreylo = {{ version = \"0\", features = [\"{library}\"] }}\n")).unwrap();
             for _ in 0..2 {
-                assert_eq!(on.features(own(&dir).features(&dir, None, on), RustCodecs::default()).options.dates, Some(dates), "{library}");
+                assert_eq!(on.features(own(&dir).features(&dir, None, on), &Project::default()).options.dates, Some(dates), "{library}");
             }
         }
         std::fs::remove_dir_all(&dir).unwrap();

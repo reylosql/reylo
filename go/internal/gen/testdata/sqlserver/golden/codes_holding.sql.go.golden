@@ -24,7 +24,7 @@ type CodesHoldingRow struct {
 
 // Run runs the statement and returns every row.
 func (q CodesHoldingQuery) Run(ctx context.Context, db DBTX) ([]CodesHoldingRow, error) {
-	rows, err := db.QueryContext(ctx, "exec sp_executesql @statement, @types, @p_1 = @p_1, @p_2 = @p_2 /* codes_holding.sql */", reyloDeclared(codesHoldingSQL, reyloVarChar(10, &q.Code), reyloVarChar(40, &q.Place))...)
+	rows, err := db.QueryContext(ctx, "exec sp_executesql @statement, @types, @p_1 = @p_1, @p_2 = @p_2", reyloDeclared(codesHoldingSQL, reyloVarChar(10, &q.Code), reyloVarChar(40, &q.Place))...)
 	if err != nil {
 		return nil, err
 	}
@@ -33,7 +33,7 @@ func (q CodesHoldingQuery) Run(ctx context.Context, db DBTX) ([]CodesHoldingRow,
 
 // All runs the statement and yields its rows as they arrive.
 func (q CodesHoldingQuery) All(ctx context.Context, db DBTX) iter.Seq2[CodesHoldingRow, error] {
-	return reyloEach(ctx, db, "exec sp_executesql @statement, @types, @p_1 = @p_1, @p_2 = @p_2 /* codes_holding.sql */", reyloDeclared(codesHoldingSQL, reyloVarChar(10, &q.Code), reyloVarChar(40, &q.Place)), scanCodesHoldingRow)
+	return reyloEach(ctx, db, "exec sp_executesql @statement, @types, @p_1 = @p_1, @p_2 = @p_2", reyloDeclared(codesHoldingSQL, reyloVarChar(10, &q.Code), reyloVarChar(40, &q.Place)), scanCodesHoldingRow)
 }
 
 func scanCodesHoldingRow(rows *sql.Rows) (r CodesHoldingRow, err error) {

@@ -301,7 +301,7 @@ function methods(kind: Kind, level: Level): any {
         const { signal } = options;
         try {
           placed(q, params, options);
-          const bound = encode(q, params, level.client);
+          const bound = encode(q, params);
           Object.assign(bound, { signal, trace });
           return materialize(q, await inTurn(level, (level.parent ? !kind.pipelines : !!kind.serial?.(level.client, q, bound)) || !!q.before, async () => {
             let sent = false;
@@ -330,6 +330,8 @@ function methods(kind: Kind, level: Level): any {
     );
   const transaction = <T>(f: (tx: any) => Promise<T>, trying?: Options): Promise<T> => kept(inTurn(level, true, () => open(kind, level, f, !!trying), trying?.signal, !trying || !!level.parent));
   return {
+    // What reylo/better-auth reads: the database, and whether a transaction can stay open.
+    "~kind": kind,
     run: (query: unknown, params?: unknown, options?: Options) => run(query, params, options),
     async try(query: unknown, params?: unknown, options?: Options) {
       try {
@@ -451,7 +453,7 @@ export async function batched(d: Driver, client: Client, { statement, run, rows 
     if (!item?.query) throw new TypeError("batch() takes queries with their parameters bound, as query.bindParams(params) returns them.");
     const q = statementOf(item.query, d);
     try {
-      const values = encode(q, item.params, client);
+      const values = encode(q, item.params);
       return { ...item, q, values, statement: statement(q, values) };
     } catch (error) {
       throw named(q, error);
@@ -538,6 +540,7 @@ function syncMethods(kind: SyncKind, client: Client, level: SyncLevel): any {
       }
     });
   return {
+    "~kind": kind,
     run,
     try(query: unknown, params?: unknown) {
       try {

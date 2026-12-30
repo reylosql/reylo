@@ -6,7 +6,7 @@ import (
 	"context"
 )
 
-const insertUsersRowsSQL = "insert into users (`email`, `name`, `bio`, `avatar`, `tags`, `role`) SELECT `users`.`email`, `users`.`name`, `users`.`bio`, `users`.`avatar`, `users`.`tags`, `users`.`role` FROM (SELECT `reylo.j`.`reylo.n`, `reylo.j`.`email` COLLATE utf8mb4_0900_ai_ci AS `email`, `reylo.j`.`name` COLLATE utf8mb4_0900_ai_ci AS `name`, `reylo.j`.`bio` COLLATE utf8mb4_0900_ai_ci AS `bio`, UNHEX(`reylo.j`.`avatar`) AS `avatar`, `reylo.j`.`tags` AS `tags`, `reylo.j`.`role` AS `role` FROM JSON_TABLE(?, '$[*]' COLUMNS (`reylo.n` FOR ORDINALITY, `email` varchar(255) CHARACTER SET utf8mb4 PATH '$.\"email\"' ERROR ON ERROR, `name` varchar(100) CHARACTER SET utf8mb4 PATH '$.\"name\"' ERROR ON ERROR, `bio` text CHARACTER SET utf8mb4 PATH '$.\"bio\"' ERROR ON ERROR, `avatar` longtext PATH '$.\"avatar\"' ERROR ON ERROR, `tags` set('a','b','c') CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci PATH '$.\"tags\"' ERROR ON ERROR, `role` enum('admin','member') CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci PATH '$.\"role\"' ERROR ON ERROR)) AS `reylo.j`) AS `users` ORDER BY `users`.`reylo.n`"
+const insertUsersRowsSQL = "insert into users (`email`, `name`, `bio`, `avatar`, `tags`, `role`) SELECT `users`.`email`, `users`.`name`, `users`.`bio`, `users`.`avatar`, `users`.`tags`, `users`.`role` FROM (SELECT `reylo.j`.`reylo.n`, `reylo.j`.`email` COLLATE utf8mb4_0900_ai_ci AS `email`, `reylo.j`.`name` COLLATE utf8mb4_0900_ai_ci AS `name`, `reylo.j`.`bio` COLLATE utf8mb4_0900_ai_ci AS `bio`, UNHEX(`reylo.j`.`avatar`) AS `avatar`, `reylo.j`.`tags` AS `tags`, `reylo.j`.`role` AS `role` FROM JSON_TABLE(?, '$[*]' COLUMNS (`reylo.n` FOR ORDINALITY, `email` varchar(255) CHARACTER SET utf8mb4 PATH '$.\"email\"' ERROR ON ERROR, `name` varchar(100) CHARACTER SET utf8mb4 PATH '$.\"name\"' ERROR ON ERROR, `bio` text CHARACTER SET utf8mb4 PATH '$.\"bio\"' ERROR ON ERROR, `avatar` longtext PATH '$.\"avatar\"' ERROR ON ERROR, `tags` set('a','b','c') CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci PATH '$.\"tags\"' ERROR ON ERROR, `role` enum('admin','member') CHARACTER SET utf8mb4 COLLATE utf8mb4_0900_ai_ci PATH '$.\"role\"' ERROR ON ERROR)) AS `reylo.j` WHERE CASE WHEN `reylo.j`.`email` COLLATE utf8mb4_0900_ai_ci IS NOT NULL AND `reylo.j`.`name` COLLATE utf8mb4_0900_ai_ci IS NOT NULL AND `reylo.j`.`role` IS NOT NULL THEN 1 WHEN EXP(1000 + `reylo.j`.`reylo.n`) THEN NULL END) AS `users` ORDER BY `users`.`reylo.n`"
 
 // InsertUsersRowsQuery is the statement in insert_users_rows.sql, with its parameters.
 type InsertUsersRowsQuery struct {
@@ -55,7 +55,7 @@ func (r InsertUsersRowsUser) reyloMembers() []reyloMember {
 
 // Run runs the statement and returns the number of rows it changed.
 func (q InsertUsersRowsQuery) Run(ctx context.Context, db DBTX) (int64, error) {
-	res, err := db.ExecContext(ctx, insertUsersRowsSQL, reyloRowsArg("insert_users_rows.sql: parameter :users", reyloOrEmpty(q.Users), false))
+	res, err := db.ExecContext(ctx, insertUsersRowsSQL, reyloNamed("insert_users_rows.sql: parameter :users", reyloRowsArg(reyloOrEmpty(q.Users), false)))
 	if err != nil {
 		return 0, err
 	}

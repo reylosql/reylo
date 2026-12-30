@@ -19,6 +19,7 @@
 // Its dates and times come back as Dates read in UTC (the pool's `options.useUTC`, on by default)
 // and become their text, to the column's scale.
 import type { AnyClient } from "./definition.ts";
+import { cutFraction } from "./engine-type.ts";
 import { readBigInteger, readDecimal } from "./sqlserver-values.ts";
 import { refuseAt, rowBy, rowsOf, sent, type Bound, type Driver, type Read, type Statement } from "./statement.ts";
 import { DecodeError, describe } from "./values.ts";
@@ -28,11 +29,11 @@ type Q = Statement<"sqlserver">;
 /**
  * A placeholder's SQL type, its length or precision, and its scale. Of a text or a binary one,
  * `held` says a longer declaration could change the result's type, so a value past the length is
- * refused; and `page` its code page, by name where it writes a character in one byte, or 2 where
+ * refused, or 2 of a time, a finer value cut; and `page` its code page, by name where it writes a character in one byte, or 2 where
  * the engine can't name it and a character takes as many bytes as in UTF-8 at most. Without it, one
  * writes UTF-8 or UTF-16.
  */
-export type Declared = readonly [type: string, size?: number | undefined, scale?: number | undefined, held?: 1 | undefined, page?: string | 2 | undefined];
+export type Declared = readonly [type: string, size?: number | undefined, scale?: number | undefined, held?: 1 | 2 | undefined, page?: string | 2 | undefined];
 
 /** The `TYPES` of `mssql`: each SQL type's factory, `Decimal(precision, scale)`, by its name in any case. */
 type Types = Readonly<Record<string, ((...args: number[]) => unknown) | undefined>> & { readonly MAX?: number };
@@ -119,10 +120,10 @@ async function onMssql(types: Types, lowBytes: boolean, c: AnyClient, request: A
   for (const [i, value] of values.entries()) {
     const v = DECIMAL.test(declare[i]?.[0] ?? "") && typeof value === "string" ? plain(value) : value;
     const wide = widened(declare[i], v);
-    const d = wide && (floatKeeps(v as string, wide) || going(await writesDecimals(c))) ? wide : declare[i];
+    const [d, bound] = wide && (floatKeeps(v as string, wide) || going(await writesDecimals(c))) ? [wide, v] : timed(declare[i], v);
     if (d && DECIMAL.test(d[0]) && typeof v === "string" && !floatKeeps(v, d) && !going(await writesDecimals(c))) refuseAt(q, i, `a SQL Server ${d[0]}, which tedious would write as ${parseFloat(v)}: Reylo binds its exact text, which tedious writes with the pool's options.decimalAsString set to true.`);
     if (lowBytes && d && PAGED.test(d[0]) && typeof v === "string" && !lowBytesKeep(v, d[4])) refuseAt(q, i, `text for a SQL Server ${d[0]} with a character that mssql before version 8 writes as another: upgrade it, to 11 or later.`);
-    inputs.push(d ? [typed(types, d, v, (why) => refuseAt(q, i, why), measured[i]), bindable(d[0], v, (why) => refuseAt(q, i, why))] : [bindable("", v)]);
+    inputs.push(d ? [typed(types, d, v, (why) => refuseAt(q, i, why), measured[i]), bindable(d[0], bound, (why) => refuseAt(q, i, why))] : [bindable("", v)]);
   }
   inputs.forEach((input, i) => request.input(`p_${i + 1}`, ...input));
   const result = await ask(request, sent(q, bound.text));
@@ -154,11 +155,11 @@ function typed(types: Types, [type, size, scale, held, page]: Declared, v: unkno
 }
 
 const pad = (n: number, width = 2) => String(n).padStart(width, "0");
-const DAY = "([+-]?\\d{4,6})-(\\d\\d)-(\\d\\d)", CLOCK = "(\\d\\d):(\\d\\d):(\\d\\d)(?:\\.(\\d{1,9}))?";
+const DAY = "([+-]?\\d{4,6})-(\\d\\d)-(\\d\\d)", CLOCK = "(\\d\\d):(\\d\\d):(\\d\\d)(?:\\.(\\d+))?";
 /** The text of each type of date and time. */
 const timeText = (type: string) => (type === "date" ? `${DAY}()()()()` : type === "time" ? `()()()${CLOCK}` : /^(?:small)?datetime2?$/.test(type) ? `${DAY}[T ]${CLOCK}` : type === "datetimeoffset" ? `${DAY}[T ]${CLOCK}\\s*(?:Z|([+-])(\\d\\d):?(\\d\\d))` : undefined);
 
-/** A value as tedious binds its type: a date's or a time's text as a Date, and bytes as a plain Buffer over them, which `mssql`'s valueOf() makes no stream of. */
+/** A value as tedious binds its type: a date's or a time's text as a Date, cut to the 7 digits the server keeps at most, and bytes as a plain Buffer over them, which `mssql`'s valueOf() makes no stream of. */
 function bindable(type: string, v: any, refuse?: (why: string) => never): unknown {
   const { Buffer } = globalThis as { Buffer?: { from(buffer: ArrayBufferLike, offset: number, length: number): Uint8Array } };
   if (v instanceof Uint8Array && Buffer) return Buffer.from(v.buffer, v.byteOffset, v.byteLength);
@@ -227,6 +228,24 @@ function widened(d: Declared | undefined, v: unknown): Declared | undefined {
   // With a digit to spare, which round() may carry into.
   const places = Math.max(part, Math.min(scale, 37 - whole));
   return ["decimal", Math.min(Math.max(whole, holds) + 1 + places, 38), places];
+}
+
+/**
+ * A time's type and its text as it is bound. A finer one than its type holds, which tedious would
+ * round or cut, goes as a type that holds it: a column it is compared with is then compared with the
+ * value itself, by the same index, and one it is written to rounds it by the server's own rule. Where
+ * the wider type would be a result's, or arithmetic would refuse it (`held`), it is cut to its type.
+ * A `datetime` holds each 300th of a second and is read as its nearest millisecond, which ends in 0, 3
+ * or 7 and names it again only as a `datetime`.
+ */
+function timed(d: Declared | undefined, v: unknown): readonly [Declared | undefined, unknown] {
+  const [type, scale, , held] = d ?? [""];
+  if (!type.includes("time") || typeof v !== "string") return [d, v];
+  const part = /:\d\d\.(\d*[1-9])/.exec(v)?.[1] ?? "", legacy = type === "datetime";
+  if (type === "smalldatetime" ? !part && !/:\d\d:(?!00)/.test(v) : legacy ? /^(\d\d?|\d\d[37])?$/.test(part) : part.length <= scale!) return [d, v];
+  if (!held) return [[type.replace(/^(small)?datetime$/, "datetime2"), 7], v];
+  // tedious cuts a smalldatetime to its minute itself.
+  return [d, v.replace(/\.(\d+)/, (_, fraction: string) => `.${cutFraction(fraction, scale!, legacy)}`)];
 }
 
 /**

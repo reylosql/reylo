@@ -1,0 +1,1 @@
+select r.id, r.doc from :docs::rows(id int not null, doc json('{"type": "object", "properties": {"size": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20}, "tag": {"type": "string", "pattern": "^[a-z]+$"}}, "required": ["tag"], "additionalProperties": false}') not null, note json('{"type": "string", "maxLength": 3}')) as r order by r.id

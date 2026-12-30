@@ -22,10 +22,11 @@
 //! - `Row`, one row, each field typed from the column's type descriptor (`spec/`): a nullable
 //!   column `Option<T>`, an array whose elements may be NULL `Vec<Option<T>>`, a
 //!   `json_build_object` a struct of its fields; none for a write that returns no rows;
-//! - `SQL`, the statement as it is sent;
+//! - `SQL`, the statement, without the comment it is sent with;
 //! - an enum per database enum the statement reads or binds, and a struct per JSON object it builds.
 
 mod names;
+mod sqlcommenter;
 mod tokio_postgres;
 mod types;
 #[cfg(feature = "analyze")]
@@ -75,7 +76,7 @@ use proc_macro2::{Span, TokenStream};
 use quote::{format_ident, quote, quote_spanned};
 use reylo_engine_core::api::{Column, Param};
 #[doc(hidden)]
-pub use reylo_engine_core::config::RustCodecs;
+pub use reylo_engine_core::config::{Project, RustCodecs};
 use serde_json::Value;
 use std::collections::BTreeSet;
 use syn::Ident;
@@ -233,6 +234,8 @@ pub struct Features {
     pub sqlx_durations: bool,
     /// What the project file asks for, which an error names where its feature is off.
     pub codecs: RustCodecs,
+    /// Whether a Postgres array is typed with any number of dimensions, as its `allow_nested_arrays` says.
+    pub nested_arrays: bool,
 }
 
 /// Whether an analysis holds a duration anywhere, the one date or time sqlx has a type of its own for.
@@ -319,7 +322,8 @@ impl Enabled {
     /// `rust.codecs` names, and only that one, so that a feature left off is an error at the value rather
     /// than another crate's type; else the first the crate itself turns on, `own`, so that its types stay
     /// the same whatever else is built with it; else the first that is on.
-    pub fn features(self, own: Enabled, codecs: RustCodecs) -> Features {
+    pub fn features(self, own: Enabled, project: &Project) -> Features {
+        let codecs = project.rust.codecs;
         let pick = |family: &[&'static str], asked: Option<&'static str>| match asked {
             Some(name) => Some(name).filter(|name| self.has(name)),
             None => own.first(family).filter(|name| self.has(name)).or_else(|| self.first(family)),
@@ -340,13 +344,13 @@ impl Enabled {
             sqlx_0_8: self.has("sqlx_0_8"),
             driver: Driver::default(),
         };
-        Features { options, jiff: dates == Some("jiff"), sqlx_durations: false, codecs }
+        Features { options, jiff: dates == Some("jiff"), sqlx_durations: false, codecs, nested_arrays: project.allow_nested_arrays == Some(true) }
     }
 }
 
 impl From<Options> for Features {
     fn from(options: Options) -> Self {
-        Features { options, jiff: false, sqlx_durations: false, codecs: RustCodecs::default() }
+        Features { options, jiff: false, sqlx_durations: false, codecs: RustCodecs::default(), nested_arrays: false }
     }
 }
 
@@ -425,11 +429,29 @@ fn arguments(args: &Arguments, params: &[Param], positional: bool, span: Span) -
     Ok(fields)
 }
 
+/// Whether a MySQL statement has a `||` outside its strings, names and comments, as the session that typed it reads
+/// them. sqlx sets `PIPES_AS_CONCAT` on each connection it opens, so the statement would run as another than the one
+/// the database typed.
+fn has_pipes(analysis: &Value) -> bool {
+    use reylo_engine_core::lex::{lex_mysql, MysqlText, Named};
+    let sql = analysis["rewritten"]["sql"].as_str().unwrap_or_default();
+    // Recorded where another session would read the statement otherwise.
+    let mode = &analysis["sqlMode"];
+    let session = MysqlText { backslash_escapes: mode["backslashEscapes"] != false, ansi_quotes: mode["ansiQuotes"] == true };
+    let Ok(lexed) = lex_mysql(sql, Named::Dialect, session) else { return sql.contains("||") };
+    let starts = std::iter::once(0).chain(lexed.opaque.iter().map(|&(_, end)| end));
+    let ends = lexed.opaque.iter().map(|&(start, _)| start).chain([sql.len()]);
+    starts.zip(ends).any(|(start, end)| sql[start..end].contains("||"))
+}
+
 fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: Span, overrides: &Overrides, target: Target<'_>) -> syn::Result<Generated> {
     let options = features.options;
     if let Some(diagnostics) = analysis["diagnostics"].as_array().filter(|d| !d.is_empty()) {
         let messages: Vec<&str> = diagnostics.iter().filter_map(|d| d["message"].as_str()).collect();
         return Err(syn::Error::new(span, messages.join("\n")));
+    }
+    if dialect == Dialect::Mysql && has_pipes(analysis) {
+        return Err(syn::Error::new(span, "the statement has a `||`, which is OR to MySQL and joins strings on the connections sqlx opens: write `or`, or `concat(a, b)`"));
     }
     let positional = analysis["style"] == "positional";
     let expression = matches!(target, Target::Expression(..));
@@ -440,8 +462,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
     let columns: Vec<Column> = serde_json::from_value(analysis["columns"].clone()).map_err(|_| read("columns"))?;
     let params: Vec<Param> = serde_json::from_value(analysis["params"].clone()).map_err(|_| read("params"))?;
     let domains = serde_json::from_value(analysis.get("domains").cloned().unwrap_or(Value::Null)).unwrap_or_default();
-    // `/// One user, by id.`: rustdoc reads each line after the space a written comment leaves.
-    let doc = analysis["comment"].as_str().map(|c| format!(" {}", c.replace('\n', "\n "))).map(|c| quote!(#[doc = #c]));
+    let doc = names::docs(analysis["comment"].as_str());
     let mut types = Types::with_features(dialect, features, domains, span, matches!(target, Target::Shared));
     let mut conversions = Conversions::default();
     let mut column_traits = Vec::new();
@@ -539,11 +560,8 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         } else {
             (shape.ty(), quote!(#local))
         };
-        let (attrs, vis) = match own {
-            Some(own) => (own.attrs.clone(), own.vis.clone()),
-            None => (Vec::new(), syn::parse_quote!(pub)),
-        };
-        fields.push(quote!(#(#attrs)* #vis #field: #ty));
+        let (attrs, vis) = field_attrs(own, column.comment.as_deref());
+        fields.push(quote!(#attrs #vis #field: #ty));
         values.push(quote!(#field: #value));
         if !by_field {
             gets.push(read);
@@ -583,14 +601,17 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
             })?
         };
         let (shape, borrowed) = types.param(&param.ty, param.nullable, &param.name)?;
-        if matches!(shape.innermost().1, types::Leaf::Composite) {
-            return Err(syn::Error::new(span, types.whole_row(&param.ty, &param.name)));
-        }
         if expression && matches!(shape.innermost().1, types::Leaf::Structured { .. }) {
             return Err(syn::Error::new(span, format!("use `#[reylo::sqlx::sql]` for the structured parameter `{}` so its input type has a name", param.name)));
         }
         let own = params_partial.and_then(|p| p.fields.iter().find(|f| f.name == param.name));
+        let check = types.json_check(param, own.is_some());
         let this = quote!(&self.#field);
+        // What a JSON value is bound in: sqlx's own wrapper, or on tokio-postgres reylo's.
+        let json = if on_tokio { types.json_writer(&param.ty) } else { quote!(::reylo::sqlx::types::Json) };
+        let name = &param.name;
+        // What a cast MySQL makes itself holds, past which it would round the value.
+        let limit = param.cast.as_ref().filter(|cast| dialect == Dialect::Mysql && types::cuts(&param.ty, cast)).and_then(|_| types.limit(&param.ty));
         let (ty, encode) = match own {
             Some(own) => {
                 let written = &own.ty;
@@ -620,7 +641,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
                         let index = declared_count;
                         declared_count += 1;
                         let text = types.takes_label(&param.ty);
-                        let (item, codec) = declared_param(index, param, &shape, borrowed, text, on_tokio.then(|| types.json_writer(&param.ty)), &types.rules(&param.ty));
+                        let (item, codec) = declared_param(index, param, &shape, borrowed, text, check.as_ref(), &json);
                         if let Some(codec) = codec {
                             vector_binds = true;
                             halfvec_binds |= codec == types::Codec::HalfVector;
@@ -637,8 +658,10 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
                 // Repeated placeholders bind once per occurrence. Only sqlx 0.9 can take
                 // a reference to the field without borrowing it for the life of a stream.
                 let encode = match shape.innermost().1 {
-                    _ if on_tokio => shape.tokio_write(this, &types.json_writer(&param.ty)),
-                    types::Leaf::Plain | types::Leaf::Json(_) if expression => match uses.get(&param.name).copied() {
+                    _ if check.is_some() => shape.encode_leaves(this, &|_, _, v| check.as_ref().map(|check| check.value(v, &json)).unwrap_or_default()),
+                    _ if on_tokio => shape.tokio_write(this, &|v| quote!(#json(::reylo::__private::written(#name, #v)))),
+                    types::Leaf::Json(Some(_)) => shape.encode_leaves(this, &|_, _, v| quote!(#json(::reylo::__private::written(#name, #v)))),
+                    types::Leaf::Plain | types::Leaf::Json(_) if expression && limit.is_none() && !shape.nests() => match uses.get(&param.name).copied() {
                         Some(2..) if options.sqlx_0_8 => shape.encode(this),
                         Some(2..) => this,
                         _ => quote!(self.#field),
@@ -648,16 +671,29 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
                 (shape.ty(), encode)
             }
         };
-        let (attrs, vis) = match own {
-            Some(own) => (own.attrs.clone(), own.vis.clone()),
-            None => (Vec::new(), syn::parse_quote!(pub)),
+        let encode = match limit {
+            Some(limit) => quote!(::reylo::__private::fit_param(#name, #limit, #encode)),
+            None => encode,
         };
-        param_fields.push(quote!(#(#attrs)* #vis #field: #ty));
+        let (attrs, vis) = field_attrs(own, param.comment.as_deref());
+        param_fields.push(quote!(#attrs #vis #field: #ty));
         if on_tokio {
             param_types.insert(param.name.clone(), types.pg_type(&param.ty)?);
         }
         encodes.insert(param.name.clone(), encode);
     }
+    let text = analysis["rewritten"]["sql"].as_str().unwrap_or_default().to_string();
+    // The statement as it is sent, with the file it is in where the project has it named.
+    let sent = analysis["source"].as_str().map(|source| sqlcommenter::tagged(&text, source, dialect));
+    let statement = if sent.is_some() { quote!(__REYLO_SENT) } else { quote!(SQL) };
+    let sent = sent.map(|sent| quote!(const __REYLO_SENT: &str = #sent;));
+    let insert = (dialect == Dialect::Mysql).then(|| mysql_insert(analysis, &text, &params, params_partial)).flatten();
+    let rewritten = insert.and_then(|(name, insert)| {
+        // The rows are written once: the statement takes the columns they give, then binds them.
+        let rows = encodes.insert(name, quote!(&__reylo_rows))?;
+        let sql = if options.sqlx_0_8 { quote!(&__reylo_sql) } else { quote!(::reylo::sqlx::AssertSqlSafe(__reylo_sql)) };
+        Some((quote!(let __reylo_rows = #rows; let __reylo_sql = #insert.sql(#statement, &__reylo_rows)?;), sql))
+    });
     // Bound in the order the rewritten statement numbers them, a parameter written twice bound twice.
     let mut binds = Vec::new();
     let mut made = Vec::new();
@@ -675,18 +711,18 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         binds.push(quote!(.bind(#encode)));
     }
 
-    let text = analysis["rewritten"]["sql"].as_str().unwrap_or_default().to_string();
+    let (before, sql) = rewritten.unwrap_or_else(|| (quote!(), statement.clone()));
     let cardinality = analysis["cardinality"].as_str();
     let (decode, methods) = if on_tokio {
-        tokio_postgres::Runs { columns: &column_types, reads: &gets, values: &values, made: &made, args: &binds, cardinality, expression, borrows }.tokens()
+        tokio_postgres::Runs { columns: &column_types, reads: &gets, values: &values, made: &made, args: &binds, statement: &statement, cardinality, expression, borrows }.tokens()
     } else {
-        let query = quote!(::reylo::sqlx::query::<#db>(SQL) #(#binds)*);
+        let query = quote!(::reylo::sqlx::query::<#db>(#sql) #(#binds)*);
         // sqlx 0.8 binds a borrowed value for the life of the query, so a stream of rows lives no longer
         // than the text it was given.
         let outlives = (borrows && (!expression || options.sqlx_0_8)).then(|| quote!('a: 'e,));
         let receiver = if expression { quote!(self) } else { quote!(&self) };
         let (out, run, stream) = if columns.is_empty() {
-            (quote!(u64), quote!(::core::result::Result::Ok(#query.execute(db).await?.rows_affected())), quote!())
+            (quote!(u64), quote!(#before ::core::result::Result::Ok(#query.execute(db).await?.rows_affected())), quote!())
         } else {
             match cardinality {
                 Some("one") => (quote!(Row), quote!(__reylo_decode(&::reylo::__private::exactly_one(#query.fetch(db), SQL).await?)), quote!()),
@@ -774,7 +810,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
     let nested = &finished.items;
     let converts = &conversions.tokens;
     let vector_binds = vector_binds.then(|| vector_bind_items(halfvec_binds));
-    let vector_wire = finished.vector_wire.then(|| vector_wire_items(finished.halfvec_wire));
+    let vector_wire = finished.vector_wire.then(|| vector_wire_items(finished.halfvec_wire, features.nested_arrays));
     let declared_items = (!declared.is_empty()).then(declared_items);
     let tokens = quote! {
         #(#nested)*
@@ -784,8 +820,10 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         #vector_wire
         #declared_items
         #(#declared)*
-        /// The statement as it is sent, its parameters written as the database's own placeholders.
+        /// The statement, its parameters written as the database's own placeholders.
+        #[allow(dead_code)]
         pub const SQL: &str = #text;
+        #sent
         #doc
         #params_decl
         /// The query, built from its parameters and run with `run`: another name for `Params`,
@@ -809,6 +847,53 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         })(#(#values),*));
     }
     Ok(Generated { tokens, shared: finished.shared })
+}
+
+/// The parameter whose rows a MySQL insert writes, where one of its members may be left out for its
+/// column's default, and the insert (`reylo::__private::Insert`), which writes the statement again with
+/// the columns a call gives: MySQL has no default to name inside a `select`, where Postgres's and
+/// SQLite's statements hold a copy of it. A struct the module writes gives every member that may be null.
+fn mysql_insert(analysis: &Value, text: &str, params: &[Param], declared: Option<&Partial>) -> Option<(String, TokenStream)> {
+    use reylo_engine_core::types::Kind;
+    let insert = analysis["structured"].as_array()?.first()?;
+    let name = insert["name"].as_str()?;
+    let (many, fields) = match &params.iter().find(|p| p.name == name)?.ty.kind {
+        Kind::Struct(s) => (false, &s.fields),
+        Kind::Array(a) => match &a.element.ty.kind {
+            Kind::Struct(s) => (true, &s.fields),
+            _ => return None,
+        },
+        _ => return None,
+    };
+    let own = declared.is_some_and(|p| p.fields.iter().any(|f| f.name == name));
+    if !fields.iter().any(|f| f.optional && (own || !f.nullable)) {
+        return None;
+    }
+    let members = fields.iter().map(|f| {
+        let (name, optional) = (&f.name, f.optional);
+        quote!((#name, #optional))
+    });
+    // The last first, so that a list written again moves none that is still to be.
+    let mut lists: Vec<reylo_engine_core::structured::List> = serde_json::from_value(insert["lists"].clone()).ok()?;
+    lists.sort_by_key(|list| std::cmp::Reverse(list.start));
+    debug_assert!(lists.iter().all(|list| text.get(list.start..list.end) == Some(&list.entries.join(", "))), "{lists:?} in {text}");
+    let lists = lists.iter().map(|list| {
+        let (start, end, entries) = (proc_macro2::Literal::usize_unsuffixed(list.start), proc_macro2::Literal::usize_unsuffixed(list.end), &list.entries);
+        quote!((#start, #end, &[#(#entries),*]))
+    });
+    Some((name.to_string(), quote!(::reylo::__private::Insert { name: #name, many: #many, members: &[#(#members),*], lists: &[#(#lists),*] })))
+}
+
+/// What a field of `Row` or `Params` carries before its name: the crate's own attributes where it
+/// declares the field, else the comment the database keeps on its column.
+fn field_attrs(own: Option<&PartialField>, comment: Option<&str>) -> (TokenStream, syn::Visibility) {
+    match own {
+        Some(own) => {
+            let attrs = &own.attrs;
+            (quote!(#(#attrs)*), own.vis.clone())
+        }
+        None => (names::docs(comment), syn::parse_quote!(pub)),
+    }
 }
 
 /// The functions between the module's enums and the crate's own: one each way per pair, each an
@@ -928,12 +1013,24 @@ fn vector_bind_items(halfvec: bool) -> TokenStream {
 /// The serializer helper for a `pgvector::Vector` or `pgvector::HalfVector` field inside a
 /// generated `::row`/`::rows` struct, emitted against the crate's own `pgvector` since `reylo`
 /// depends on no version of it and cannot rely on `pgvector`'s optional `serde` feature.
-fn vector_wire_items(halfvec: bool) -> TokenStream {
+fn vector_wire_items(halfvec: bool, nested: bool) -> TokenStream {
     let halfvec = halfvec.then(|| {
         quote! {
             impl __ReyloPgVectorWire for ::pgvector::HalfVector {
                 fn serialize_wire<S: ::reylo::serde::Serializer>(&self, s: S) -> ::core::result::Result<S::Ok, S::Error> {
                     ::reylo::__private::pg_f16_vector(&self.to_vec(), s)
+                }
+            }
+        }
+    });
+    let nested = nested.then(|| {
+        quote! {
+            impl<T: __ReyloPgVectorWire> __ReyloPgVectorWire for ::reylo::Nested<T> {
+                fn serialize_wire<S: ::reylo::serde::Serializer>(&self, s: S) -> ::core::result::Result<S::Ok, S::Error> {
+                    match self {
+                        ::reylo::Nested::List(v) => v.serialize_wire(s),
+                        ::reylo::Nested::Item(v) => v.serialize_wire(s),
+                    }
                 }
             }
         }
@@ -950,6 +1047,7 @@ fn vector_wire_items(halfvec: bool) -> TokenStream {
             }
         }
         #halfvec
+        #nested
         impl<T: __ReyloPgVectorWire> __ReyloPgVectorWire for ::core::option::Option<T> {
             fn serialize_wire<S: ::reylo::serde::Serializer>(&self, s: S) -> ::core::result::Result<S::Ok, S::Error> {
                 match self {
@@ -1111,7 +1209,7 @@ fn column_refusal(column: &Column, ty: &TokenStream, uuid: Option<&str>) -> Toke
 /// JSON takes any value serde writes, as sqlx's `Json`; a cidr converts into its network type
 /// and is declared a cidr; a vector or a halfvec goes through reylo's codec. With the codec the
 /// parameter's kind takes, for `vector_bind_items`.
-fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: bool, text: bool, json: Option<TokenStream>, rules: &[TokenStream]) -> (TokenStream, Option<types::Codec>) {
+fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: bool, text: bool, check: Option<&types::JsonCheck>, json: &TokenStream) -> (TokenStream, Option<types::Codec>) {
     let ident = format_ident!("__ReyloParam{}", index);
     let (ty, leaf) = shape.innermost();
     let ty = if borrowed { quote!(::std::string::String) } else { ty.clone() };
@@ -1146,18 +1244,28 @@ fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: b
             };
             (accepts, Some(*codec), body)
         }
-        types::Leaf::Json(_) => {
-            // The wrapper of the value, sqlx's own or on tokio-postgres reylo's.
-            let json = json.unwrap_or_else(|| quote!(::reylo::sqlx::types::Json));
+        types::Leaf::Json(_) if check.is_some() => {
+            let value = check.map(|check| check.value(quote!(self), json));
             let body = quote! {
-                impl<T: ::core::clone::Clone + ::reylo::serde::Serialize> #ident for T {
-                    type Bound = #json<T>;
+                impl<T: ::reylo::serde::Serialize> #ident for T {
+                    type Bound = #json<::reylo::__private::Checked>;
                     fn bound(&self) -> Self::Bound {
-                        #json(::core::clone::Clone::clone(self))
+                        #value
                     }
                 }
             };
-            ("a `Clone` value serde writes".to_string(), None, body)
+            ("a value serde writes".to_string(), None, body)
+        }
+        types::Leaf::Json(_) => {
+            let body = quote! {
+                impl<T: ::reylo::serde::Serialize> #ident for T {
+                    type Bound = #json<::reylo::__private::Checked>;
+                    fn bound(&self) -> Self::Bound {
+                        #json(::reylo::__private::written(#name, self))
+                    }
+                }
+            };
+            ("a value serde writes".to_string(), None, body)
         }
         types::Leaf::Declared(wrapper) => {
             let body = quote! {
@@ -1182,22 +1290,24 @@ fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: b
             (format!("a `Clone` type that converts into `{shown}`"), None, body)
         }
         types::Leaf::Structured { many: false } => {
+            let text = check.map_or_else(|| quote!(::reylo::__private::json_text(self)), |check| check.value(quote!(self), json));
             let body = quote! {
                 impl<T: ::reylo::serde::Serialize> #ident for T {
                     type Bound = ::reylo::__private::JsonText;
                     fn bound(&self) -> Self::Bound {
-                        ::reylo::__private::own_rows(#name, false, &[#(#rules),*], self)
+                        #text
                     }
                 }
             };
             ("a value serde writes".to_string(), None, body)
         }
         types::Leaf::Structured { many: true } => {
+            let text = check.map_or_else(|| quote!(::reylo::__private::json_text(self)), |check| check.value(quote!(self), json));
             let body = quote! {
                 impl<T: ::reylo::serde::Serialize> #ident for ::std::vec::Vec<T> {
                     type Bound = ::reylo::__private::JsonText;
                     fn bound(&self) -> Self::Bound {
-                        ::reylo::__private::own_rows(#name, true, &[#(#rules),*], self)
+                        #text
                     }
                 }
             };
@@ -1285,15 +1395,15 @@ fn bind_declared(index: usize, name: &str, shape: &types::Shape, v: TokenStream,
     let maybe = |inner: TokenStream| quote!((&&__ReyloAt(#v)).reylo_at().map(|v| #inner));
     match shape {
         types::Shape::Option(s) => maybe(bind_declared(index, name, s, quote!(v), depth, items, text)),
-        types::Shape::Vec(element) => {
+        types::Shape::Vec(element) | types::Shape::Nested(element) => {
             let array = format_ident!("__ReyloArray{}_{}", index, depth);
-            items.push(nesting(index, name, depth, true));
+            items.push(nesting(index, name, depth, shape));
             let inner = bind_declared(index, name, element, quote!(v), depth + 1, items, text);
             let element = match &**element {
                 types::Shape::Option(_) => inner,
                 _ => quote!((&&__ReyloAt(v)).reylo_at().map(|v| #inner)),
             };
-            quote!(#array::items(#v).iter().map(|v| #element).collect::<::std::vec::Vec<_>>())
+            each(shape, quote!(#array::items(#v)), element)
         }
         // Text keeps the field's own conversion before falling back to an enum label.
         types::Shape::Leaf { .. } if text => {
@@ -1317,13 +1427,13 @@ fn enum_of(index: usize, name: &str, shape: &types::Shape, written: &syn::Type, 
     loop {
         match level {
             types::Shape::Option(inner) => {
-                items.push(nesting(index, name, depth, false));
+                items.push(nesting(index, name, depth, level));
                 let option = format_ident!("__ReyloOption{}_{}", index, depth);
                 ty = quote!(<#ty as #option>::Inner);
                 level = inner;
             }
-            types::Shape::Vec(inner) => {
-                items.push(nesting(index, name, depth, true));
+            types::Shape::Vec(inner) | types::Shape::Nested(inner) => {
+                items.push(nesting(index, name, depth, level));
                 let array = format_ident!("__ReyloArray{}_{}", index, depth);
                 ty = quote!(<#ty as #array>::Item);
                 level = inner;
@@ -1337,22 +1447,37 @@ fn enum_of(index: usize, name: &str, shape: &types::Shape, written: &syn::Type, 
     syn::parse_quote!(#alias)
 }
 
-/// The trait a field's array (`array`) or `Option` at `depth` of the parameter `name` is read through,
+/// Each element of the array `items`, of `shape`, as `element` binds it from `v`.
+fn each(shape: &types::Shape, items: TokenStream, element: TokenStream) -> TokenStream {
+    match shape {
+        types::Shape::Nested(_) => quote!(::reylo::__private::BindNested(::reylo::__private::nest_ref(#items, &mut |v| #element))),
+        _ => quote!(#items.iter().map(|v| #element).collect::<::std::vec::Vec<_>>()),
+    }
+}
+
+/// The trait a field's array or `Option` at `depth` of the parameter `name`, of `shape` there, is read through,
 /// which a value of another shape fails with the parameter's message.
-fn nesting(index: usize, name: &str, depth: usize, array: bool) -> TokenStream {
-    if array {
+fn nesting(index: usize, name: &str, depth: usize, shape: &types::Shape) -> TokenStream {
+    let array = match shape {
+        types::Shape::Vec(_) => Some(("is an array, and takes a `Vec`", quote!(T))),
+        types::Shape::Nested(_) => Some(("is an array of any number of dimensions, and takes a `Vec<reylo::Nested<…>>`", quote!(::reylo::Nested<T>))),
+        types::Shape::Option(_) | types::Shape::Leaf { .. } => None,
+    };
+    if let Some((takes, held)) = array {
         let ident = format_ident!("__ReyloArray{}_{}", index, depth);
-        let message = type_mismatch(format!("the parameter `{name}` is an array, and takes a `Vec`, not"));
+        let message = type_mismatch(format!("the parameter `{name}` {takes}, not"));
         quote! {
             #[doc(hidden)]
             #[diagnostic::on_unimplemented(message = #message)]
             trait #ident {
                 type Item;
-                fn items(&self) -> &[Self::Item];
+                type Held;
+                fn items(&self) -> &[Self::Held];
             }
-            impl<T> #ident for ::std::vec::Vec<T> {
+            impl<T> #ident for ::std::vec::Vec<#held> {
                 type Item = T;
-                fn items(&self) -> &[T] {
+                type Held = #held;
+                fn items(&self) -> &[#held] {
                     self
                 }
             }
@@ -1386,10 +1511,10 @@ fn bind_shape(index: usize, shape: &types::Shape, v: TokenStream, depth: usize, 
             let inner = bind_shape(index, inner, quote!(v), depth + 1, convert);
             quote!(#option::value(#v).map(|v| #inner))
         }
-        types::Shape::Vec(inner) => {
+        types::Shape::Vec(inner) | types::Shape::Nested(inner) => {
             let array = format_ident!("__ReyloArray{}_{}", index, depth);
             let inner = bind_shape(index, inner, quote!(v), depth + 1, convert);
-            quote!(#array::items(#v).iter().map(|v| #inner).collect::<::std::vec::Vec<_>>())
+            each(shape, quote!(#array::items(#v)), inner)
         }
         types::Shape::Leaf { .. } => convert(v),
     }
@@ -1486,6 +1611,26 @@ mod tests {
     }
 
     #[test]
+    fn a_mysql_statement_with_pipes_is_refused() {
+        let has_pipes = |sql: &str, mode: serde_json::Value| super::has_pipes(&serde_json::json!({ "rewritten": { "sql": sql }, "sqlMode": mode }));
+        for sql in ["select a || b as c from t", "select id from t where a||?", "select '' || 'x'"] {
+            assert!(has_pipes(sql, serde_json::json!(null)), "{sql}");
+        }
+        for sql in ["select a or b as c from t", "select '||', `||` from t -- a || b", "select 1 | 2 /* || */"] {
+            assert!(!has_pipes(sql, serde_json::json!(null)), "{sql}");
+        }
+        // A backslash that ends a string escapes its quote, but in a session with NO_BACKSLASH_ESCAPES.
+        let path = r"update t set a = 1 || 0 where path = 'C:\' or path = ' || '";
+        assert!(has_pipes(path, serde_json::json!({ "backslashEscapes": false, "ansiQuotes": false })));
+        assert!(!has_pipes(r"select 'C:\' as path, '||' as c", serde_json::json!({ "backslashEscapes": false, "ansiQuotes": false })));
+        assert!(!has_pipes(r"select '\' || ' as c", serde_json::json!({ "backslashEscapes": true, "ansiQuotes": false })));
+        let analysis = serde_json::json!({ "style": "named", "columns": [], "params": [], "rewritten": { "sql": "update t set a = b || c", "order": [] } });
+        let module = |dialect| super::Features::from(super::Options::default()).module(dialect, &analysis, Span::call_site(), &super::Overrides::default(), false);
+        assert!(module(super::Dialect::Mysql).err().unwrap().to_string().contains("write `or`, or `concat(a, b)`"));
+        assert!(module(super::Dialect::Sqlite).is_ok());
+    }
+
+    #[test]
     fn a_keyword_column_is_an_error_not_a_panic() {
         for name in ["self", "Self", "super", "crate", "_", "", "1st", "a-b"] {
             assert!(field_ident(name, Span::call_site()).is_err(), "{name}");
@@ -1541,13 +1686,37 @@ mod tests {
         }
     }
 
+    /// What the database says of a column is the doc comment of the field that holds it, at any depth and
+    /// on the parameter written to it. A field the crate declares keeps its own.
+    #[test]
+    fn a_columns_comment_is_its_fields_doc() {
+        let column = |name: &str, comment: &str| serde_json::json!({ "name": name, "type": { "kind": "string", "label": "text" }, "nullable": true, "comment": comment });
+        let home = serde_json::json!({ "name": "home", "type": { "kind": "struct", "label": "public.address", "fields": [column("street", "House and street")] } });
+        let input = serde_json::json!({ "name": "input", "type": { "kind": "struct", "fields": [column("nickname", "Shown in the app")] } });
+        let analysis = serde_json::json!({
+            "comment": "Users, newest first.\nOne page of them.",
+            "columns": [column("bio", "Shown on the profile"), home],
+            "params": [column("bio", "Up to 200 letters"), input],
+            "rewritten": { "sql": "select 1", "order": ["bio", "input"] }
+        });
+        let module = |overrides: &super::Overrides| super::module(super::Dialect::Postgres, super::Options::default(), &analysis, Span::call_site(), overrides, false).unwrap().tokens.to_string().replace(' ', "");
+        let whole = module(&Default::default());
+        for doc in ["Users,newestfirst.\"]#[doc=\"Onepageofthem.", "Shownontheprofile\"]pubbio", "Upto200letters\"]pubbio", "Houseandstreet\"]", "Shownintheapp\"]"] {
+            assert!(whole.contains(&format!("#[doc=\"{doc}")), "{doc}: {whole}");
+        }
+        let fields = vec![super::PartialField { name: "bio".into(), attrs: vec![syn::parse_quote!(#[doc = "Mine"])], vis: syn::parse_quote!(pub), ty: syn::parse_quote!(Option<crate::Bio>) }];
+        let own = module(&super::Overrides { row: Some(super::RowOverride::Partial(super::Partial { attrs: Vec::new(), vis: syn::parse_quote!(pub), fields, span: Span::call_site() })), ..Default::default() });
+        assert!(own.contains("#[doc=\"Mine\"]pubbio") && !own.contains("Shownontheprofile"), "{own}");
+    }
+
     /// The module of `params`, each with the type written beside it in the crate's own `Params`.
     fn declared(params: serde_json::Value, written: &[(&str, &str)]) -> String {
         let names: Vec<serde_json::Value> = params.as_array().unwrap().iter().map(|p| p["name"].clone()).collect();
         let analysis = serde_json::json!({ "columns": [], "params": params, "rewritten": { "sql": "select 1", "order": names } });
         let fields = written.iter().map(|(name, ty)| super::PartialField { name: name.to_string(), attrs: Vec::new(), vis: syn::parse_quote!(pub), ty: syn::parse_str(ty).unwrap() }).collect();
         let overrides = super::Overrides { params: Some(super::Partial { attrs: Vec::new(), vis: syn::parse_quote!(pub), fields, span: Span::call_site() }), ..Default::default() };
-        super::module(super::Dialect::Postgres, super::Options::default(), &analysis, Span::call_site(), &overrides, false).unwrap().tokens.to_string().replace(' ', "")
+        let options = super::Options { dates: Some(super::Dates::Chrono), decimals: Some(super::Decimals::RustDecimal), ..Default::default() };
+        super::module(super::Dialect::Postgres, options, &analysis, Span::call_site(), &overrides, false).unwrap().tokens.to_string().replace(' ', "")
     }
 
     /// A declared field is bound as the parameter's own type, which its value converts into, each
@@ -1564,7 +1733,7 @@ mod tests {
         // Each into the Rust type the module writes, text into a `String`, and JSON as sqlx's `Json`.
         assert!(module.contains("trait__ReyloParam0{typeBound;fnbound(&self)->Self::Bound;}"), "{module}");
         assert!(module.contains("impl<T:::core::clone::Clone+::core::convert::Into<i32>>__ReyloParam0forT{typeBound=i32;"), "{module}");
-        assert!(module.contains("impl<T:::core::clone::Clone+::reylo::serde::Serialize>__ReyloParam2forT{typeBound=::reylo::sqlx::types::Json<T>;"), "{module}");
+        assert!(module.contains("impl<T:::reylo::serde::Serialize>__ReyloParam2forT{typeBound=::reylo::sqlx::types::Json<::reylo::__private::Checked>;"), "{module}");
         // An array is bound as one whatever the field's spelling, each element an `Option` or a value.
         assert!(module.contains(".bind(__ReyloArray1_0::items(&self.names).iter().map(|v|(&&__ReyloAt(v)).reylo_at().map(|v|(&&__ReyloText1(v)).reylo_text())).collect::<::std::vec::Vec<_>>())"), "{module}");
         assert!(module.contains(".bind((&&__ReyloText3(&self.title)).reylo_text())"), "{module}");
@@ -1615,6 +1784,45 @@ mod tests {
         assert!(overridden.contains("theparameter`events`isalistofrows,andtakesa`Vec`ofvaluesserdewrites,not`{Self}`"), "{overridden}");
         assert!(overridden.contains("impl<T:::reylo::serde::Serialize>__ReyloParam1forT{typeBound=::reylo::__private::JsonText;"), "{overridden}");
         assert!(overridden.contains("theparameter`one`isarow,andtakesavalueserdewrites,not`{Self}`"), "{overridden}");
+    }
+
+    /// A member's value past what its column list writes for it is refused or cut as the member is written,
+    /// and so is one MySQL casts itself.
+    #[test]
+    fn a_value_is_held_to_the_type_written_for_it() {
+        let price = serde_json::json!({ "kind": "decimal", "precision": 12, "min_scale": 2, "max_scale": 2, "label": "numeric" });
+        let at = serde_json::json!({ "kind": "instant", "tick": "1/1000", "label": "timestamptz" });
+        let line = serde_json::json!({ "kind": "struct", "label": "line_item", "fields": [{ "name": "price", "type": price, "nullable": true }] });
+        let row = serde_json::json!({ "kind": "struct", "fields": [
+            { "name": "at", "type": at },
+            { "name": "prices", "type": { "kind": "array", "element": { "type": price, "nullable": true }, "label": "_numeric" }, "nullable": true, "optional": true },
+            { "name": "line", "type": line },
+            { "name": "seen", "type": { "kind": "instant", "tick": "1/1000000", "label": "timestamptz" } }
+        ] });
+        let params = serde_json::json!([{ "name": "events", "type": { "kind": "array", "element": { "type": row } } }]);
+        let analysis = |params: &serde_json::Value| serde_json::json!({ "columns": [], "params": params, "rewritten": { "sql": "select 1", "order": [params[0]["name"]] } });
+        let options = super::Options { dates: Some(super::Dates::Chrono), decimals: Some(super::Decimals::RustDecimal), ..Default::default() };
+        let module = |dialect, params: &serde_json::Value| super::module(dialect, options, &analysis(params), Span::call_site(), &super::Overrides::default(), false).unwrap().tokens.to_string().replace(' ', "");
+        let digits = "::reylo::__private::Limit::Digits{precision:12u32,scale:2i32}";
+        let fraction = "::reylo::__private::Limit::Fraction(3u32)";
+        let written = module(super::Dialect::Postgres, &params);
+        for (key, limit) in [("at", fraction), ("prices", digits), ("price", digits)] {
+            assert!(written.contains(&format!("::reylo::__private::pg_wire(&::reylo::__private::fit_member::<_,S::Error>(\"{key}\",{limit},value)?,serializer)")), "{key}: {written}");
+        }
+        assert!(!written.contains("fit_member::<_,S::Error>(\"seen\""), "{written}");
+        let own = declared(params, &[("events", "Vec<crate::MyEvent>")]);
+        assert!(own.contains(&format!("(\"at\",::reylo::__private::Rule::Fits({fraction}))")), "{own}");
+        assert!(own.contains(&format!("(\"line\",::reylo::__private::Rule::Fits(::reylo::__private::Limit::Fields(&[(\"price\",{digits})])))")), "{own}");
+        // Its keys, a row value's too, are those the column list writes.
+        let any = "::reylo::__private::Names::Any";
+        let keys = format!("held_rows(\"events\",true,&::reylo::__private::Names::Fields(&[(\"at\",{any}),(\"prices\",{any}),(\"line\",::reylo::__private::Names::Fields(&[(\"price\",{any})])),(\"seen\",{any})]),");
+        assert!(own.contains(&keys), "{own}");
+
+        let cast = serde_json::json!([{ "name": "price", "type": { "kind": "decimal", "precision": 12, "min_scale": 2, "max_scale": 2, "label": "decimal" }, "cast": "decimal(12,2)" }]);
+        assert!(module(super::Dialect::Mysql, &cast).contains(&format!(".bind(::reylo::__private::fit_param(\"price\",{digits},::core::clone::Clone::clone(&self.price)))")), "{}", module(super::Dialect::Mysql, &cast));
+        // Compared with a column of that type, a value finer than it is no mistake.
+        let compared = serde_json::json!([{ "name": "price", "type": cast[0]["type"] }]);
+        assert!(!module(super::Dialect::Mysql, &compared).contains("fit_param"));
     }
 
     /// Of the fallible conversions, a declared field takes one: a UUID from the bytes or the text that

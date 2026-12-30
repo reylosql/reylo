@@ -1,0 +1,38 @@
+371 exact, 35 refused, 0 wrong, 4 of JSON with no schema, 10 writes of a value whose read is refused
+
+refused | varchar_bin | every value | A column list says what each key holds: its type and `not null`. `collate` belongs to the table's definition. | member
+refused | date | '0000-00-00' | unexpected null; try decoding as an `Option` | column
+refused | date | '0000-00-00' | the JSON at v holds "0000-00-00", which NaiveDate can't: write it as text (`cast(x as char)`) to keep it | json
+refused | date | '2026-00-00' | server returned invalid date: 2026/0/0 | column
+refused | date | '2026-00-00' | the JSON at v holds "2026-00-00", which NaiveDate can't: write it as text (`cast(x as char)`) to keep it | json
+refused | datetime_6 | '0000-00-00 00:00:00' | unexpected null; try decoding as an `Option` | column
+refused | datetime_6 | '0000-00-00 00:00:00' | the JSON at v holds "0000-00-00 00:00:00.000000", which NaiveDateTime can't: write it as text (`cast(x as char)`) to keep it | json
+refused | timestamp_6 | '0000-00-00 00:00:00' | unexpected null; try decoding as an `Option` | column
+refused | timestamp_6 | '0000-00-00 00:00:00' | the JSON at v holds "0000-00-00 00:00:00.000000", which DateTime<Utc> can't: write it as text (`cast(x as char)`) to keep it | json
+refused | json | 'null' | the member v holds JSON's null, which the database reads as NULL inside rows: pass None where it may be NULL, or bind the value as a parameter of its own | member
+schemaless | json | json_object('d', cast('1.10' as decimal(10,2))) | {"d": 1.10} was stored as {"d": 1.1} | column, param, member, json
+refused | tinyint_1 | 5 | the column holds 5, which is neither 0 nor 1: read it as a number (`x + 0`) to keep it | column
+refused | tinyint_1 | 5 | the JSON at v holds "5", which bool can't: write it as text (`cast(x as char)`) to keep it | json
+refused | float | 3.4028234663852886e38 | error returned from database: 1264 (22003): Out of range value for column 'v' at row 1 | member
+refused | varchar_4 | 'ABCD ' | the member v holds 4 characters, and this one has 5 | member
+refused | varchar_4 | 'ABCD ' | the parameter v holds 4 characters, and this one has 5 | cast
+refused | varchar_4 | 'ABCDE' | the member v holds 4 characters, and this one has 5 | member
+refused | varchar_4 | 'ABCDE' | the parameter v holds 4 characters, and this one has 5 | cast
+refused | char_4 | 'ABCD ' | the member v holds 4 characters, and this one has 5 | member
+refused | char_4 | 'ABCD ' | the parameter v holds 4 characters, and this one has 5 | cast
+refused | char_4 | 'ABCDE' | the member v holds 4 characters, and this one has 5 | member
+refused | char_4 | 'ABCDE' | the parameter v holds 4 characters, and this one has 5 | cast
+refused | tinytext | repeat('a', 256) | error returned from database: 1406 (22001): Data too long for column 'v' at row 1 | member
+refused | nvarchar_4 | 'ABCD ' | the member v holds 4 characters, and this one has 5 | member
+refused | varbinary_2 | 0x010203 | the member v holds 2 bytes, and this one has 3 | member
+refused | varbinary_2 | 0x010203 | the parameter v holds 2 bytes, and this one has 3 | cast
+refused | binary_2 | 0x010203 | the member v holds exactly 2 bytes, and this one has 3 | member
+refused | binary_2 | 0x010203 | the parameter v holds exactly 2 bytes, and this one has 3 | cast
+refused | binary_2 | 0x01 | the member v holds exactly 2 bytes, and this one has 1 | member
+refused | binary_2 | 0x01 | the parameter v holds exactly 2 bytes, and this one has 1 | cast
+refused | decimal_6_2 | '1.505' | the member v keeps 2 digits after the point, so 1.505 would be rounded | member
+refused | decimal_6_2 | '1.505' | the parameter v keeps 2 digits after the point, so 1.505 would be rounded | cast
+refused | decimal_6_2 | '10000' | the member v holds 6 digits, 2 of them after the point, so 10000 is too large | member
+refused | decimal_6_2 | '10000' | the parameter v holds 6 digits, 2 of them after the point, so 10000 is too large | cast
+refused | decimal_bare | '0.5' | the member v keeps 0 digits after the point, so 0.5 would be rounded | member
+refused | decimal_bare | '0.5' | the parameter v keeps 0 digits after the point, so 0.5 would be rounded | cast

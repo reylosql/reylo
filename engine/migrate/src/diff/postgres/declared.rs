@@ -11,7 +11,7 @@
 //! declares in a way this does not follow (renamed, or altered after it is declared, or under a
 //! search_path of its own) keeps the server's rendering, which the shadow check still covers.
 
-use super::{bare, parse_column, render_column, AROUND, SEP};
+use super::{bare, parse_column, render_column, Builtin, AROUND, SEP};
 use crate::diff::{Kind, Schema};
 pub(super) use crate::sql::pg_object_name as object_name;
 use syntax::postgres::protobuf::{self, node::Node as N, AlterDomainType as Ad, AlterTableType as At, ConstrType, ObjectType};
@@ -73,17 +73,86 @@ fn find(node: &impl serde::Serialize, kind: &str) -> Vec<serde_json::Value> {
     out
 }
 
-/// The names a SQL function's body gives, by what each is of, each with its schema where it's written.
-#[derive(Default)]
-struct BodyNames {
-    routines: Vec<Vec<String>>,
-    relations: Vec<Vec<String>>,
-    types: Vec<Vec<String>>,
+/// What a name in a statement is of.
+#[derive(Clone, Copy, PartialEq)]
+enum Of {
+    Relation,
+    Type,
+    Routine,
+    Collation,
+    OperatorClass,
+}
+
+/// A name a statement gives: what it's of, its parts, its schema among them where it's written, and
+/// its place in the text, 0 where the tree gives none.
+type Name = (Of, Vec<String>, usize);
+
+/// Every name in a parsed statement, as JSON, but those that mean one of its WITH queries, `with`
+/// being those in scope.
+fn names_in(v: &serde_json::Value, with: &[String], out: &mut Vec<Name>) {
+    let map = match v {
+        serde_json::Value::Object(map) => map,
+        serde_json::Value::Array(items) => return items.iter().for_each(|v| names_in(v, with, out)),
+        _ => return,
+    };
+    let text = |v: &serde_json::Value| v.as_str().filter(|s| !s.is_empty()).map(String::from);
+    let list = |v: &serde_json::Value| v.as_array().map(|l| l.iter().filter_map(|n| text(n.pointer("/node/String/sval")?)).collect::<Vec<_>>());
+    let at = map.get("location").and_then(|l| l.as_u64()).unwrap_or(0) as usize;
+    out.extend(map.get("funcname").and_then(list).map(|n| (Of::Routine, n, at)));
+    if let Some(mut name) = map.get("names").filter(|_| map.contains_key("typmods")).and_then(list) {
+        // `users.id%type` is the type of a table's column.
+        let of = if map.get("pct_type") == Some(&true.into()) { Of::Relation } else { Of::Type };
+        if of == Of::Relation {
+            name.pop();
+        }
+        out.push((of, name, at));
+    }
+    for (key, of) in [("collname", Of::Collation), ("collation", Of::Collation), ("opclass", Of::OperatorClass)] {
+        out.extend(map.get(key).and_then(list).map(|n| (of, n, 0)));
+    }
+    if let Some(name) = map.get("relname").and_then(text) {
+        let schema = map.get("schemaname").and_then(text);
+        if schema.is_some() || !with.contains(&name) {
+            out.push((Of::Relation, schema.into_iter().chain([name]).collect(), at));
+        }
+    }
+    // A WITH query sees those before it, or every one where they are recursive, and the statement
+    // sees them all.
+    let mut with = with.to_vec();
+    if let Some(queries) = map.get("with_clause").and_then(|w| w["ctes"].as_array()) {
+        let name = |q: &serde_json::Value| q.pointer("/node/CommonTableExpr/ctename").and_then(text).unwrap_or_default();
+        let recursive = map["with_clause"]["recursive"] == true;
+        if recursive {
+            with.extend(queries.iter().map(name));
+        }
+        for q in queries {
+            names_in(q, &with, out);
+            if !recursive {
+                with.push(name(q));
+            }
+        }
+    }
+    // What `for update of` names is a table of the FROM as it's known there, never with a schema.
+    map.iter().filter(|(k, _)| !["with_clause", "locked_rels"].contains(&k.as_str())).for_each(|(_, v)| names_in(v, &with, out));
+}
+
+/// The strings a statement gives a function or casts to an object's id, each as the name it would be
+/// with no schema, and whether it's surely one (`nextval('tickets')`, `'users'::regclass`): a function
+/// may take any other for an object too (`pg_relation_size('users')`).
+fn names_by_string(node: &impl serde::Serialize) -> Vec<(String, bool)> {
+    let last = |names: &serde_json::Value| names.as_array().and_then(|l| l.last()?.pointer("/node/String/sval")?.as_str().map(String::from)).unwrap_or_default();
+    let name = |arg: &serde_json::Value| arg.pointer("/node/AConst/val/Sval/sval")?.as_str().map(|s| if s.starts_with('"') { super::unquoted(s) } else { s.split('(').next().unwrap_or_default().trim().to_lowercase() }).filter(|s| !s.contains('.'));
+    let casts = find(node, "TypeCast").into_iter().filter(|c| last(&c["type_name"]["names"]).starts_with("reg")).filter_map(|c| Some((name(&c["arg"])?, true)));
+    let given = find(node, "FuncCall").into_iter().flat_map(|c| {
+        let sure = ["nextval", "currval", "setval"].contains(&last(&c["funcname"]).as_str());
+        c["args"].as_array().into_iter().flatten().filter_map(|arg| Some((name(arg)?, sure))).collect::<Vec<_>>()
+    });
+    casts.chain(given).collect()
 }
 
 /// What the body of the function `f` names, where the server keeps the body as text, so that it
 /// records nothing of it: none of a body in another language, or one the server parses (`begin atomic`).
-fn body_names(f: &protobuf::CreateFunctionStmt) -> Option<BodyNames> {
+fn body_names(f: &protobuf::CreateFunctionStmt) -> Option<Vec<Name>> {
     // The language is a string, and the body a list of one.
     let option = |name: &str| {
         f.options.iter().find_map(|o| match &o.node {
@@ -97,24 +166,8 @@ fn body_names(f: &protobuf::CreateFunctionStmt) -> Option<BodyNames> {
     if !option("language")?.eq_ignore_ascii_case("sql") {
         return None;
     }
-    fn walk(v: &serde_json::Value, out: &mut BodyNames) {
-        match v {
-            serde_json::Value::Object(map) => {
-                let text = |v: &serde_json::Value| v.as_str().filter(|s| !s.is_empty()).map(String::from);
-                let list = |v: &serde_json::Value| v.as_array().map(|l| l.iter().filter_map(|n| text(n.pointer("/node/String/sval")?)).collect::<Vec<_>>());
-                out.routines.extend(map.get("funcname").and_then(list));
-                out.types.extend(map.get("names").filter(|_| map.contains_key("typmods")).and_then(list));
-                if let Some(name) = map.get("relname").and_then(text) {
-                    out.relations.push(map.get("schemaname").and_then(text).into_iter().chain([name]).collect());
-                }
-                map.values().for_each(|v| walk(v, out));
-            }
-            serde_json::Value::Array(items) => items.iter().for_each(|v| walk(v, out)),
-            _ => {}
-        }
-    }
-    let mut out = BodyNames::default();
-    walk(&serde_json::to_value(&syntax::postgres::parse(&option("as")?, 0).ok()?.protobuf).ok()?, &mut out);
+    let mut out = Vec::new();
+    names_in(&serde_json::to_value(&syntax::postgres::parse(&option("as")?, 0).ok()?.protobuf).ok()?, &[], &mut out);
     Some(out)
 }
 
@@ -183,15 +236,20 @@ fn id_arguments(rest: &str) -> Vec<String> {
     out
 }
 
-/// The statement's text in the file, its leading and trailing comments left out.
-fn source(sql: &str, raw: &protobuf::RawStmt) -> Option<String> {
+/// The statement's place in the file, its leading and trailing comments left out.
+fn source(sql: &str, raw: &protobuf::RawStmt) -> Option<std::ops::Range<usize>> {
     let start = raw.stmt_location.max(0) as usize;
     let end = if raw.stmt_len == 0 { sql.len() } else { start + raw.stmt_len as usize };
-    let text = sql.get(start..end)?;
-    let tokens = syntax::postgres::scan_tokens(text).ok()?.tokens;
+    let tokens = syntax::postgres::scan_tokens(sql.get(start..end)?).ok()?.tokens;
     let code: Vec<&protobuf::ScanToken> = tokens.iter().filter(|t| t.token != protobuf::Token::SqlComment as i32 && t.token != protobuf::Token::CComment as i32).collect();
     let (first, last) = (code.first()?, code.last()?);
-    text.get(first.start as usize..last.end as usize).map(String::from)
+    Some(start + first.start as usize..start + last.end as usize)
+}
+
+/// The schemas a search_path names, in order, as the server reads its text: `$user` for the one named
+/// after the role.
+pub(super) fn path_names(path: &str) -> Vec<String> {
+    path.split(',').map(str::trim).filter(|s| !s.is_empty() && *s != "\"\"").map(|s| s.strip_prefix('"').and_then(|s| s.strip_suffix('"')).map_or_else(|| s.to_lowercase(), |s| s.replace("\"\"", "\""))).collect()
 }
 
 /// What `schema.sql` declares, keyed by the reader's object ids.
@@ -235,7 +293,7 @@ pub(crate) fn path_set(statement: &N, base: &[String]) -> Option<Vec<String>> {
                 let name = call["funcname"].as_array().and_then(|f| f.last()).and_then(|f| f.pointer("/node/String/sval")).and_then(|v| v.as_str());
                 let args = call["args"].as_array().cloned().unwrap_or_default();
                 let arg = |k: usize| args.get(k).and_then(|a| a.pointer("/node/AConst/val/Sval/sval")).and_then(|v| v.as_str()).map(String::from);
-                (name == Some("set_config") && arg(0).as_deref() == Some("search_path")).then(|| arg(1).unwrap_or_default().split(',').map(|s| s.trim().trim_matches('"').to_string()).filter(|s| !s.is_empty()).collect())
+                (name == Some("set_config") && arg(0).as_deref() == Some("search_path")).then(|| path_names(&arg(1).unwrap_or_default()))
             })
             .next_back(),
         _ => None,
@@ -252,6 +310,8 @@ struct Reader<'a> {
     given: BTreeSet<String>,
     /// The tables, columns, views, domains and functions the file has made so far.
     made: BTreeSet<String>,
+    /// pg_catalog's names, where the text is taken with each name's schema: none where as written.
+    in_full: Option<&'a Builtin>,
 }
 
 impl Reader<'_> {
@@ -298,26 +358,95 @@ impl Reader<'_> {
         Some((q, r.relname.clone()))
     }
 
-    fn statement(&mut self, id: String, text: Option<String>) {
-        match text {
-            Some(text) if self.trusted() && self.exists(&id) => {
-                self.out.statements.insert(id, text);
+    /// `text`, which reads as `grammar`, as the plan writes it: as it is, or with the schema of each
+    /// name in it the path finds. None where the text doesn't say which that is, or has no place for
+    /// it that is known (`nextval('tickets')`, a collation), and the server's rendering does.
+    fn written(&self, text: String, grammar: &str) -> Option<String> {
+        use crate::sql::TokenKind::{Quoted, Word};
+        let Some(builtin) = self.in_full else { return Some(text) };
+        let parsed = syntax::postgres::parse(grammar, 0).ok()?.protobuf;
+        let holds = |of: Of, name: &String, s: &String| {
+            let q = qualified(s, name);
+            let one_of = |kinds: &[&str]| kinds.iter().any(|k| self.exists(&format!("{k} {q}")));
+            let begins = |id: String| self.schema.objects.range(id.clone()..).next().is_some_and(|(k, _)| k.starts_with(&id));
+            match of {
+                Of::Relation => one_of(&["table", "view", "sequence"]),
+                Of::Type => one_of(&["type", "table", "view"]),
+                Of::Routine => begins(format!("function {q}(")),
+                Of::Collation => one_of(&["collation"]),
+                Of::OperatorClass => begins(format!("operator class {q} using ")),
             }
-            _ => {
-                self.out.statements.remove(&id);
-            }
+        };
+        if names_by_string(&parsed).iter().any(|(name, sure)| *sure || self.path.iter().any(|s| [Of::Relation, Of::Type, Of::Routine].into_iter().any(|of| holds(of, name, s)))) {
+            return None;
         }
+        let tokens = crate::sql::tokenize(&text, crate::Dialect::Postgres);
+        let mut found = Vec::new();
+        names_in(&serde_json::to_value(&parsed).ok()?, &[], &mut found);
+        // Two names have their place in the tokens alone: a function or a domain it creates, which is
+        // made in the first schema of the path, and a trigger's function.
+        let after = |words: &[&str], skip: usize| tokens.iter().position(|t| words.contains(&t.upper().as_str())).and_then(|k| tokens.get(k + skip)).map(|t| t.start);
+        let mut schemas: BTreeMap<usize, &String> = BTreeMap::new();
+        for raw in &parsed.stmts {
+            let made = match raw.stmt.as_deref().and_then(|n| n.node.as_ref()) {
+                Some(N::CreateFunctionStmt(f)) => {
+                    found.retain(|(of, _, at)| *of != Of::Routine || *at != 0);
+                    after(&["FUNCTION", "PROCEDURE"], 1).filter(|_| f.funcname.len() == 1)
+                }
+                Some(N::CreateDomainStmt(d)) if d.domainname.len() == 1 => after(&["DOMAIN"], 1),
+                Some(N::CreateTrigStmt(_)) => {
+                    let called = tokens.iter().rposition(|t| t.upper() == "EXECUTE").and_then(|k| tokens.get(k + 2)).map(|t| t.start);
+                    found.iter_mut().filter(|(of, _, at)| *of == Of::Routine && *at == 0).for_each(|n| n.2 = called.unwrap_or(0));
+                    None
+                }
+                _ => None,
+            };
+            schemas.extend(made.zip(self.path.first()));
+        }
+        for (of, parts, at) in &found {
+            let [name] = parts.as_slice() else { continue };
+            // pg_catalog's type is the one a name means before any other schema's.
+            if *of == Of::Type && builtin.types.contains(name) {
+                continue;
+            }
+            let mut holding = self.path.iter().filter(|s| holds(*of, name, *s));
+            let Some(schema) = holding.next() else { continue };
+            // Where two schemas of the path have one of the name, or pg_catalog a function, which it
+            // meant is the server's to say: a call's by its arguments, a table's by which was there.
+            if *at == 0 || holding.next().is_some() || *of == Of::Routine && builtin.functions.contains(name) {
+                return None;
+            }
+            let there = tokens.iter().find(|t| t.start == *at).is_some_and(|t| match t.kind {
+                Word => t.text.to_lowercase() == *name,
+                Quoted => super::unquoted(&t.text) == *name,
+                _ => false,
+            });
+            if !there {
+                return None;
+            }
+            schemas.insert(*at, schema);
+        }
+        let mut out = text;
+        for (at, schema) in schemas.into_iter().rev() {
+            out.insert_str(at, &format!("{}.", quote_ident(schema)));
+        }
+        Some(out)
+    }
+
+    /// Takes the statement `text`, with the text the grammar reads it as, as what makes `id`.
+    fn statement(&mut self, id: String, text: Option<(String, String)>) {
+        match text.filter(|_| self.trusted() && self.exists(&id)).and_then(|(text, grammar)| self.written(text, &grammar)) {
+            Some(text) => self.out.statements.insert(id, text),
+            None => self.out.statements.remove(&id),
+        };
     }
 
     fn expression(&mut self, key: String, node: Option<&Node>) {
-        match node.and_then(expression) {
-            Some(text) if self.trusted() => {
-                self.out.expressions.insert(key, text);
-            }
-            _ => {
-                self.out.expressions.remove(&key);
-            }
-        }
+        let select = node.and_then(expression).filter(|_| self.trusted()).map(|text| format!("SELECT {text}"));
+        match select.and_then(|sql| self.written(sql.clone(), &sql)?.strip_prefix("SELECT ").map(String::from)) {
+            Some(text) => self.out.expressions.insert(key, text),
+            None => self.out.expressions.remove(&key),
+        };
     }
 
     /// The first name Postgres would give an unnamed object that the schema has.
@@ -419,18 +548,21 @@ impl Reader<'_> {
         };
         let under = |prefix: String| self.made.range(prefix.clone()..).take_while(move |id| id.starts_with(&prefix)).cloned();
         let mut out = BTreeSet::new();
-        for q in named.routines.iter().flat_map(|parts| found(parts)) {
-            out.extend(under(format!("function {q}(")));
+        for (of, q) in named.iter().flat_map(|(of, parts, _)| found(parts).into_iter().map(move |q| (*of, q))) {
+            match of {
+                Of::Routine => out.extend(under(format!("function {q}("))),
+                Of::Relation => {
+                    out.extend(["table", "view"].map(|kind| format!("{kind} {q}")).into_iter().filter(|id| self.made.contains(id)));
+                    out.extend(under(format!("column {q}.")));
+                }
+                Of::Type => out.extend([format!("type {q}")].into_iter().filter(|id| self.made.contains(id))),
+                Of::Collation | Of::OperatorClass => {}
+            }
         }
-        for q in named.relations.iter().flat_map(|parts| found(parts)) {
-            out.extend(["table", "view"].map(|kind| format!("{kind} {q}")).into_iter().filter(|id| self.made.contains(id)));
-            out.extend(under(format!("column {q}.")));
-        }
-        out.extend(named.types.iter().flat_map(|parts| found(parts)).map(|q| format!("type {q}")).filter(|id| self.made.contains(id)));
         out
     }
 
-    fn function(&mut self, f: &protobuf::CreateFunctionStmt, text: Option<String>) {
+    fn function(&mut self, f: &protobuf::CreateFunctionStmt, text: Option<(String, String)>) {
         let (parts, parameters) = (&names(&f.funcname), &f.parameters);
         let Some(schema) = (if parts.len() >= 2 { Some(parts[parts.len() - 2].clone()) } else { self.creation("") }) else { return };
         let name = parts.last().cloned().unwrap_or_default();
@@ -525,9 +657,9 @@ impl Reader<'_> {
         self.expression(key, c.raw_expr.as_deref());
     }
 
-    fn read(&mut self, sql: &str, raw: &protobuf::RawStmt) {
+    fn read(&mut self, sql: &str, grammar: &str, raw: &protobuf::RawStmt) {
         let Some(node) = raw.stmt.as_deref().and_then(|n| n.node.as_ref()) else { return };
-        let text = || source(sql, raw);
+        let text = || source(sql, raw).and_then(|at| Some((sql.get(at.clone())?.to_string(), grammar.get(at)?.to_string())));
         if let Some(path) = path_set(node, &self.base) {
             self.path = path;
             self.keep_existing();
@@ -628,7 +760,7 @@ impl Reader<'_> {
                     let mut named = i.as_ref().clone();
                     named.idxname = name;
                     named.concurrent = false;
-                    Node { node: Some(N::IndexStmt(Box::new(named))) }.deparse(syntax::postgres::DeparseOptions::default()).ok()
+                    Node { node: Some(N::IndexStmt(Box::new(named))) }.deparse(syntax::postgres::DeparseOptions::default()).ok().map(|sql| (sql.clone(), sql))
                 } else {
                     text()
                 };
@@ -786,15 +918,16 @@ impl Reader<'_> {
 
 /// What `sql` declares of `schema`, under the search_path `base` (the schemas that exist in it).
 /// `grammar` is the same text as Postgres's parser reads it, each statement at its place in `sql`.
-pub(super) fn read(schema: &Schema, sql: &str, grammar: &str, base: &[String]) -> Declared {
-    let mut reader = Reader { schema, path: base.to_vec(), base: base.to_vec(), out: Declared::default(), given: BTreeSet::new(), made: BTreeSet::new() };
+/// With `in_full`, pg_catalog's names, the text is taken with each other name's schema.
+pub(super) fn read(schema: &Schema, sql: &str, grammar: &str, base: &[String], in_full: Option<&Builtin>) -> Declared {
+    let mut reader = Reader { schema, path: base.to_vec(), base: base.to_vec(), out: Declared::default(), given: BTreeSet::new(), made: BTreeSet::new(), in_full };
     reader.keep_existing();
     reader.base = reader.path.clone();
     // The tree is read and dropped a level at a time.
     syntax::postgres::on_deep_stack(|| {
         if let Ok(parsed) = syntax::postgres::parse(grammar, 0) {
             for raw in &parsed.protobuf.stmts {
-                reader.read(sql, raw);
+                reader.read(sql, grammar, raw);
             }
         }
     });
@@ -1029,7 +1162,7 @@ mod tests {
             create view v as select x from t;
             set search_path = other, public;
             create view w as select x from t;";
-        let d = read(&schema, sql, sql, &["public".to_string()]);
+        let d = read(&schema, sql, sql, &["public".to_string()], None);
         assert_eq!(d.expressions.get("check constraint public.t.t_x_check").map(String::as_str), Some("x > 0"));
         assert_eq!(d.expressions.get("check constraint public.t.t_x_check1").map(String::as_str), Some("x < 9"));
         assert_eq!(d.statements.get("index public.t_x_idx").map(String::as_str), Some("CREATE INDEX t_x_idx ON t USING btree (x)"));
@@ -1040,12 +1173,60 @@ mod tests {
         assert!(!d.statements.contains_key("view other.w"));
     }
 
+    /// Every place a statement names something, each name with the schema the path finds it in, and the
+    /// rest of the text as it was.
+    #[test]
+    fn takes_a_declaration_with_its_names_in_full() {
+        let mut schema = Schema::default();
+        for id in ["table public.log", "type public.mode", "collation public.nocase", "operator class public.ops using btree", "schema public", "schema app", "table public.t", "table public.both", "table app.both", "table public.u", "table public.\"Odd\"", "column public.t.x", "type public.mood", "type public.d", "sequence public.s", "function public.f(integer)", "function app.f(text)", "function public.g()", "function public.lower(mood)", "view public.v", "index public.i", "trigger public.t.g", "policy public.t.p", "rule public.t.r", "publication pub"] {
+            schema.add(crate::diff::Object { id: id.into(), create: vec!["rendered".into()], ..Default::default() });
+        }
+        let names = |list: &[&str]| list.iter().map(|n| n.to_string()).collect::<BTreeSet<_>>();
+        let builtin = Builtin { relations: names(&["pg_class"]), types: names(&["text", "trigger", "int4"]), functions: names(&["lower", "log", "mode", "now", "count"]) };
+        let path = ["public".to_string(), "app".to_string()];
+        let read = |sql: &str| read(&schema, sql, sql, &path, Some(&builtin));
+        let whole = |id: &str, sql: &str, full: &str| assert_eq!(read(sql).statements.get(id).map(String::as_str), Some(full), "{sql}");
+        whole("view public.v", "create  view v as\n  select t.x, count(u.y) from t -- all\n  join \"Odd\" u on true;", "create  view public.v as\n  select t.x, count(u.y) from public.t -- all\n  join public.\"Odd\" u on true");
+        // A WITH query hides a table of its name only where it is in scope.
+        whole("view public.v", "create view v as with t as (select x from t) select 1 from t, u", "create view public.v as with t as (select x from public.t) select 1 from t, public.u");
+        whole("view public.v", "create view v as with recursive t as (select 1 union select 2 from t) select (select 1 from t) from u", "create view public.v as with recursive t as (select 1 union select 2 from t) select (select 1 from t) from public.u");
+        whole("view public.v", "create view app.v2 as select 1; create view v as select 'mood', mood 'ok', null::mood[] from app.t, only u", "create view public.v as select 'mood', public.mood 'ok', null::public.mood[] from app.t, only public.u");
+        // A function of pg_catalog's has the name of neither a table nor an enum of the project's.
+        whole("view public.v", "create view v as select null::mode from log", "create view public.v as select null::public.mode from public.log");
+        whole("view public.v", "create view v as select t.x from t, u as k for update of t, k", "create view public.v as select t.x from public.t, public.u as k for update of t, k");
+        whole("function public.f(integer)", "create function f(a u.y%type) returns text language sql as 'select 1'", "create function public.f(a public.u.y%type) returns text language sql as 'select 1'");
+        whole("index public.i", "create index i on t (g(), x)", "create index i on public.t (public.g(), x)");
+        whole("function public.g()", "create or replace function g() returns setof u language sql as $$ select * from u $$", "create or replace function public.g() returns setof public.u language sql as $$ select * from u $$");
+        whole("trigger public.t.g", "create trigger g after insert on t for each row execute procedure g('t')", "create trigger g after insert on public.t for each row execute procedure public.g('t')");
+        whole("policy public.t.p", "create policy p on t using (x in (select 1 from u))", "create policy p on public.t using (x in (select 1 from public.u))");
+        whole("rule public.t.r", "create rule r as on insert to t do also insert into u values (new.x)", "create rule r as on insert to public.t do also insert into public.u values (new.x)");
+        whole("publication pub", "create publication pub for table t, u (x)", "create publication pub for table public.t, public.u (x)");
+        whole("type public.d", "create domain d as text default g()", "create domain public.d as text default public.g()");
+        assert_eq!(read("create table t (x bigint default g() check (x > g()))").expressions.values().collect::<Vec<_>>(), ["public.g()"]);
+        // What the text doesn't settle is the rendering's: a name two schemas have, a name in a string,
+        // and a collation.
+        for sql in ["create view v as select f(1)", "create view v as select 1 from both", "create view v as select pg_relation_size('t')", "create view v as select '\"Odd\"'::regclass", "create view v as select lower('x')", "create view v as select nextval('t_x_seq')", "create view v as select 't_pkey'::regclass", "create view v as select 't'::regclass", "create view v as select t.x collate nocase from t"] {
+            assert_eq!(read(sql).statements.get("view public.v"), None, "{sql}");
+        }
+        assert_eq!(read("create index i on t (x collate nocase)").statements.get("index public.i"), None);
+        assert_eq!(read("create index i on t (x ops)").statements.get("index public.i"), None);
+        whole("view public.v", "create view v as select count('users'), 't'::text from t where x = 't'", "create view public.v as select count('users'), 't'::text from public.t where x = 't'");
+        whole("view public.v", "create view v as select nextval('public.s')", "create view public.v as select nextval('public.s')");
+    }
+
+    #[test]
+    fn reads_a_search_path_as_the_server_does() {
+        assert_eq!(path_names(r#""$user", public"#), ["$user", "public"]);
+        assert_eq!(path_names(r#"$user,App, "My ""App""" ,"""#), ["$user", "app", "My \"App\""]);
+        assert!(path_names("").is_empty() && path_names("\"\"").is_empty());
+    }
+
     #[test]
     fn keeps_a_statement_without_its_comments() {
         let sql = "-- the users\ncreate view v as select 1; /* after */ -- tail\n create index i on t (x) -- why\n;";
         let parsed = syntax::postgres::parse(sql, 0).unwrap();
-        assert_eq!(source(sql, &parsed.protobuf.stmts[0]).unwrap(), "create view v as select 1");
-        assert_eq!(source(sql, &parsed.protobuf.stmts[1]).unwrap(), "create index i on t (x)");
+        assert_eq!(&sql[source(sql, &parsed.protobuf.stmts[0]).unwrap()], "create view v as select 1");
+        assert_eq!(&sql[source(sql, &parsed.protobuf.stmts[1]).unwrap()], "create index i on t (x)");
         assert_eq!(id_arguments("integer,\"a,b\",numeric)"), ["integer", "\"a,b\"", "numeric"]);
     }
 }

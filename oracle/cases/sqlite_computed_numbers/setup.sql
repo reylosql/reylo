@@ -3,7 +3,7 @@
 -- s + 0, is an INTEGER. A REAL on either side of an operator makes it a REAL, and coalesce, CASE
 -- and max hand back each value's own storage class, a parameter's being the type its other
 -- arguments give it, those past the one coalesce reaches included. abs converts nothing: text gives a REAL, and an
--- INTEGER stays one. The table is not STRICT, so the NUMERIC column d, the column v with no type
+-- INTEGER stays one. A cast to NUMERIC gives a number whatever it is given, text and bytes the one they begin with. The table is not STRICT, so the NUMERIC column d, the column v with no type
 -- and the BLOB column b hold either.
 create table t (id integer primary key, n integer not null, x real not null, s text, d decimal(10, 2), v, b blob);
 insert into t values (1, 9007199254740993, 1.5, '9007199254740993', 9007199254740993, 9007199254740993, 9007199254740993), (2, -3, -2.5, '2.5', 1.25, 2.5, x'01'), (3, 4, 4.0, 'abc', 'abc', 'abc', 'abc');

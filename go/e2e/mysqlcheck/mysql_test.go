@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"cloud.google.com/go/civil"
-	_ "github.com/go-sql-driver/mysql"
+	driver "github.com/go-sql-driver/mysql"
 	"github.com/shopspring/decimal"
 
 	"github.com/reylosql/reylo/go/e2e/dsn"
@@ -91,10 +91,10 @@ func mysqlRun(t *testing.T, dsn string) {
 		j, _ := json.Marshal(p2)
 		t.Fatalf("profile b: %s %v", j, err)
 	}
-	// Inside a document, each value is the JSON MySQL writes there: a TIME's text there is MySQL's own,
-	// which keeps no more than a day of it (-838:59:59 is "-06:59:59.000000").
+	// Inside a document, each value has its column's type, though MySQL before 9.5 writes a TIME's hours
+	// modulo 32 there (-838:59:59 is "-06:59:59.000000").
 	j, err := mysqldb.JSONValuesQuery{ID: list[0].ID}.Run(ctx, db)
-	if err != nil || j.Doc.Balance != "12.50" || *j.Doc.Tags != "a,c" || j.Doc.Avatar == nil || *j.Doc.Score != 1.5 || j.Doc.Wake == nil || j.Doc.Created == "" {
+	if err != nil || j.Doc.Balance != "12.50" || len(j.Doc.Tags) != 2 || j.Doc.Tags[1] != mysqldb.JSONValuesTagC || !bytes.Equal(j.Doc.Avatar, []byte{0, 255}) || *j.Doc.Score != 1.5 || j.Doc.Wake == nil || !j.Doc.Created.Equal(a.CreatedAt) {
 		b, _ := json.Marshal(j)
 		t.Fatalf("json values %s %v", b, err)
 	}
@@ -121,6 +121,12 @@ func mysqlRun(t *testing.T, dsn string) {
 		t.Fatal(err)
 	} else if n, err := (mysqldb.InsertEventsQuery{Events: []mysqldb.InsertEventsEvent{{Payload: e.Payload}}}).Run(ctx, db); err != nil || n != 1 {
 		t.Fatalf("insert events: %d %v", n, err)
+	}
+	// A key with a field of its own is given there or nowhere, whether or not the field is set.
+	twice := mysqldb.InsertEventsEvent{}
+	twice.Payload.Kind, twice.Payload.AdditionalProperties = mysqldb.EventPayloadKindKey, map[string]json.RawMessage{"x": json.RawMessage(`"seven"`)}
+	if _, err := (mysqldb.InsertEventsQuery{Events: []mysqldb.InsertEventsEvent{twice}}).Run(ctx, db); err == nil || !strings.Contains(err.Error(), `AdditionalProperties holds the key "x", which has a field of its own`) {
+		t.Fatalf("a key given beside its field: %v", err)
 	}
 	var same bool
 	if err := db.QueryRowContext(ctx, "select a.payload = b.payload and a.payload = c.payload from events a, events b, events c where a.id = 1 and b.id = 2 and c.id = 3").Scan(&same); err != nil || !same {
@@ -221,6 +227,61 @@ func mysqlRun(t *testing.T, dsn string) {
 func TestMySQL(t *testing.T) { mysqlRun(t, dsn.MySQL(os.Getenv("MYSQL_URL"), "")) }
 func TestMySQLParseTime(t *testing.T) {
 	mysqlRun(t, dsn.MySQL(os.Getenv("MYSQL_URL"), "parseTime=true"))
+}
+
+// Writing the parameters into the statement's text, as a program behind a proxy that prepares nothing does.
+func TestMySQLInterpolated(t *testing.T) {
+	mysqlRun(t, dsn.MySQL(os.Getenv("MYSQL_URL"), "interpolateParams=true"))
+}
+
+// TestErrors is the errors a program tells apart: a row more than a statement can return, the database's own, and
+// a context's.
+func TestErrors(t *testing.T) {
+	ctx := t.Context()
+	db, err := sql.Open("mysql", dsn.MySQL(os.Getenv("MYSQL_URL"), ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := (mysqldb.InsertUserQuery{Email: "e@x", Name: "E", Role: mysqldb.InsertUserRoleAdmin, Balance: "1"}).Run(ctx, conn); err != nil {
+		t.Fatal(err)
+	}
+	defer db.Exec("delete from users where email = 'e@x'")
+	list, err := mysqldb.ListUsersQuery{}.Run(ctx, conn)
+	if err != nil || len(list) == 0 {
+		t.Fatal(list, err)
+	}
+	_, err = mysqldb.InsertUserQuery{Email: "e@x", Name: "E", Role: mysqldb.InsertUserRoleAdmin, Balance: "1"}.Run(ctx, conn)
+	if own := (*driver.MySQLError)(nil); !errors.As(err, &own) || own.Number != 1062 {
+		t.Errorf("an email twice: %v", err)
+	}
+	// A TINYINT(1) holds any number of its width, and only 1 and 0 are truth values.
+	if _, err := conn.ExecContext(ctx, "update users set active = 5 where id = ?", list[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := (mysqldb.GetUserQuery{ID: list[0].ID}).Run(ctx, conn); err == nil || !strings.Contains(err.Error(), `"active"`) {
+		t.Errorf("an active of 5 read as %+v %v", r, err)
+	}
+	if _, err := conn.ExecContext(ctx, "update users set active = 1 where id = ?", list[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	// A temporary table hides the one of its name, and has no key.
+	if _, err := conn.ExecContext(ctx, "create temporary table users as select u.* from users u, (select 1 union all select 2) twice"); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := (mysqldb.GetUserQuery{ID: list[0].ID}).Run(ctx, conn); !errors.Is(err, mysqldb.ErrTooManyRows) {
+		t.Errorf("two rows read as %+v %v", r, err)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := (mysqldb.CountUsersQuery{}).Run(canceled, conn); !errors.Is(err, context.Canceled) {
+		t.Errorf("canceled: %v", err)
+	}
 }
 
 // TestJSONInt reads each form a JSON document writes an integer in, and refuses a number that is none.
@@ -324,5 +385,99 @@ func TestRowMembers(t *testing.T) {
 	}
 	if r, err := (mysqlcodecs.GetInvoiceQuery{ID: 2}).Run(ctx, db); err != nil || !r.Total.Equal(total) || !r.Discount.Equal(total) {
 		t.Errorf("read %+v %v", r, err)
+	}
+}
+
+// TestSpans writes a duration finer than a TIME holds, which is cut to the microsecond and never rounded up.
+func TestSpans(t *testing.T) {
+	ctx := t.Context()
+	db, err := sql.Open("mysql", dsn.MySQL(os.Getenv("MYSQL_URL"), ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(ctx, "insert into users (email, name, wake) values ('span@x', 'S', '00:00:01')"); err != nil {
+		t.Fatal(err)
+	}
+	defer db.ExecContext(context.Background(), "delete from users where email = 'span@x'")
+	for span, want := range map[time.Duration]int{time.Second - 1: 0, time.Second: 1, time.Second + 1: 1} {
+		if rows, err := (mysqldb.UsersAwakeQuery{Span: span}).Run(ctx, db); err != nil || len(rows) != want {
+			t.Errorf("%v: %v %v, want %d", span, rows, err, want)
+		}
+	}
+}
+
+// TestBits writes and reads a BIT as the integer its bits make, and a BIT(1) as a truth value.
+func TestBits(t *testing.T) {
+	ctx := t.Context()
+	for _, options := range []string{"", "interpolateParams=true"} {
+		db, err := sql.Open("mysql", dsn.MySQL(os.Getenv("MYSQL_URL"), options))
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer db.Close()
+		if _, err := db.ExecContext(ctx, "truncate switches"); err != nil {
+			t.Fatal(err)
+		}
+		for i, q := range []mysqldb.InsertSwitchQuery{{Lit: true, Mask: ptr(uint64(0xaaa)), Full: math.MaxUint64}, {Full: 1}, {Lit: true, Mask: ptr(uint64(0)), Full: 1 << 63}} {
+			q.ID = int32(i)
+			if _, err := q.Run(ctx, db); err != nil {
+				t.Fatal(err)
+			}
+			r, err := mysqldb.GetSwitchQuery{ID: q.ID}.Run(ctx, db)
+			if err != nil || r.Lit != q.Lit || (r.Mask == nil) != (q.Mask == nil) || r.Mask != nil && *r.Mask != *q.Mask || r.Full != q.Full {
+				t.Fatalf("read %+v %v", r, err)
+			}
+			if _, err := (mysqldb.InsertSwitchesQuery{Switches: []mysqldb.InsertSwitchesSwitch{{ID: r.ID + 10, Lit: r.Lit, Mask: r.Mask, Full: r.Full}}}).Run(ctx, db); err != nil {
+				t.Fatal(err)
+			}
+			var same bool
+			if err := db.QueryRowContext(ctx, "select (a.lit, a.full) = (b.lit, b.full) and a.mask <=> b.mask from switches a, switches b where a.id = ? and b.id = a.id + 10", r.ID).Scan(&same); err != nil || !same {
+				t.Errorf("%+v was stored otherwise as a row's member %v", r, err)
+			}
+		}
+		// The largest of a BIT is a number once the statement makes the column one.
+		if r, err := (mysqldb.SwitchesMostQuery{}).Run(ctx, db); err != nil || *r.Lit != 1 || r.Mask != 0xaaa || *r.Most != 0xaaa {
+			t.Errorf("read %+v %v", r, err)
+		}
+	}
+}
+
+// TestGeometry writes and reads geometries as MySQL's own bytes, their SRID and their WKB.
+func TestGeometry(t *testing.T) {
+	ctx := t.Context()
+	db, err := sql.Open("mysql", dsn.MySQL(os.Getenv("MYSQL_URL"), ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	if _, err := db.ExecContext(ctx, "truncate places"); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.ExecContext(ctx, "insert into places values (1, st_geomfromtext('POINT(52.5 13.4)', 4326), st_geomfromtext('POLYGON((0 0,1 0,1 1,0 0))'))"); err != nil {
+		t.Fatal(err)
+	}
+	r, err := mysqldb.GetPlaceQuery{ID: 1}.Run(ctx, db)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (mysqldb.InsertPlaceQuery{ID: 2, Spot: r.Spot, Area: r.Area}).Run(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (mysqldb.InsertPlacesQuery{Places: []mysqldb.InsertPlacesPlace{{ID: 3, Spot: r.Spot, Area: r.Area}, {ID: 4, Spot: r.Spot}}}).Run(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	var spots, areas, none int
+	if err := db.QueryRowContext(ctx, "select sum(st_astext(spot) = 'POINT(52.5 13.4)' and st_srid(spot) = 4326), sum(area = st_geomfromtext('POLYGON((0 0,1 0,1 1,0 0))')), sum(area is null) from places").Scan(&spots, &areas, &none); err != nil || spots != 4 || areas != 3 || none != 1 {
+		t.Errorf("%d spots, %d areas and %d with none %v", spots, areas, none, err)
+	}
+	if r, err := (mysqldb.GetPlaceQuery{ID: 4}).Run(ctx, db); err != nil || r.Area != nil {
+		t.Errorf("read %+v %v", r, err)
+	}
+	// Bytes that are no geometry, and nil, are errors.
+	for _, spot := range [][]byte{{1, 2}, nil} {
+		if _, err := (mysqldb.InsertPlaceQuery{ID: 5, Spot: spot}).Run(ctx, db); err == nil || !strings.Contains(err.Error(), "Cannot get geometry object") {
+			t.Errorf("%x: %v", spot, err)
+		}
 	}
 }

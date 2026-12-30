@@ -343,7 +343,7 @@ const rows = await db.run(events);
 select kind, payload from events
 ```
 
-JSON your query builds is typed from what you put in it. That covers the `build_object`, `build_array`, `agg`, and `object_agg` functions, and `to_jsonb` of a whole row. It also covers built `jsonb` objects edited with `||` or `- 'key'`:
+JSON your query builds is typed from what you put in it. That covers the `build_object`, `build_array`, `agg`, and `object_agg` functions, and `to_json` or `to_jsonb` of a whole row or one value. An array's is `Json`. It also covers built `jsonb` objects edited with `||` or `- 'key'`:
 
 `main.ts`:
 
@@ -510,41 +510,39 @@ What changes inside JSON:
 
 **Values inside a document**
 
-Inside JSON, a `numeric` keeps its exact digits as a string, or uses your [`decimal` codec](https://reylo.dev/docs/configuration#jscodecs). Other values can differ from a plain column:
+Inside JSON, a value is what its column would be, with your [codecs](https://reylo.dev/docs/configuration#jscodecs) applied. So a `timestamptz` is in UTC, and a range is an object of its bounds. These values differ:
 
 | Value | Inside JSON |
 | --- | --- |
-| A 64-bit integer past 2^53 | an error naming its column, since `JSON.parse` rounds it |
-| An integer past 2^53 in a column a JSON Schema `CHECK` holds | the same error; read its digits with `payload ->> 'big'` |
+| A date, a `bytea`, a range, or a `vector` that shares a key with other text, as in two branches of a `case` | the text Postgres writes |
+| An integer that shares a key with a `bigint` | a `bigint` too: `5` is `5n` |
+| An integer past 2^53 in a column a JSON Schema `CHECK` holds, with no `format` | an error naming its column, since `JSON.parse` rounds it; read its digits with `payload ->> 'big'` |
 | A number past 2^53 where such an integer may stand too, as in two members of a `oneOf` | the same error, since it may be that integer rounded |
-| A 64-bit integer beside a float | an error naming its column for magnitudes from 2^53 through 2^63, either sign, since it may be that integer rounded; cast to text to read it exactly |
+| A `bigint` that shares a key with a float | a `number`, as the float is, or an error naming its column from 2^53 through 2^63, either sign, where it may be rounded; cast it to text to read it exactly |
 | A number that shares a key with a `numeric`, as `'value', 5` in one branch of a `case` and `'value', price` in another | its digits too: `5` is `"5"` |
 | A `numeric` that shares a key with untyped JSON, or under a `decimal` codec with another object's plain text | a number, or an error naming its column where that wouldn't keep its digits; cast it to text to read it exactly |
-| A number with more digits than JavaScript keeps, in untyped JSON such as `to_jsonb(price)`, or where a JSON Schema says `"number"` | rounded by `JSON.parse`; cast it to text to read every digit |
-| `timestamptz` | the session's time zone, not UTC |
-| `bytea` | its text in `bytea_output`, hex by default (octal escapes under `escape`) |
-| `oid` | text |
-| `interval` | Postgres's own text |
-| A year outside 1–9999 | Postgres's own year |
+| A number with more digits than JavaScript keeps, in untyped JSON, or where a JSON Schema says `"number"` | rounded by `JSON.parse`; cast it to text to read every digit |
 | PostGIS `geometry` | GeoJSON, without M coordinates, rounded to 15 decimal places |
-| A type with no JSON cast, such as `vector` | its text |
-| A non-finite float | the text `"NaN"`, `"Infinity"`, or `"-Infinity"` |
+| `-0` in a `jsonb` | `0`; a `json` keeps the sign |
 
-- `jsonb_build_object('n', 9007199254740993::bigint)` → `throws TypeError`
-- `jsonb_build_object('n', 9007199254740993::bigint::text)` → `{ n: "9007199254740993" }`
+- `jsonb_build_object('n', 9007199254740993::bigint)` → `{ n: 9007199254740993n }`
+- `to_json(9007199254740993::bigint)` → `9007199254740993n`
 - `jsonb_build_object('n', 9007199254740993::numeric)` → `{ n: "9007199254740993" }`
 - `jsonb_build_object('n', 12.50::numeric)` → `{ n: "12.50" }`
 - `json_array(jsonb_build_object('n', 12.50::numeric), null::numeric, 2.5::numeric absent on null)` → `[{ n: "12.50" }, "2.5"]`
 - `json_array(jsonb_build_object('n', 12.50::float8), null::float8, 2.5::float8 absent on null)` → `[{ n: 12.5 }, 2.5]`
-- `json_array(jsonb_build_object('n', 9007199254740993::bigint), null::bigint, 1::bigint absent on null)` → `throws TypeError`
-- `jsonb_build_object('at', '2026-10-20 08:00:00+00'::timestamptz)` → `{ at: "2026-10-20T01:00:00-07:00" }`
-- `jsonb_build_object('b', '\x0102ff'::bytea)` → `{ b: "\\x0102ff" }`
-- `jsonb_build_object('d', '1 day 02:03:04'::interval)` → `{ d: "1 day 02:03:04" }`
-- `jsonb_build_object('d', '0002-06-01 BC'::date)` → `{ d: "0002-06-01 BC" }`
+- `json_array(jsonb_build_object('n', 9007199254740993::bigint), null::bigint, 1::bigint absent on null)` → `[{ n: 9007199254740993n }, 1n]`
+- `jsonb_build_object('at', '2026-10-20 08:00:00+00'::timestamptz)` → `{ at: "2026-10-20T08:00:00.000000Z" }`
+- `jsonb_build_object('b', '\x0102ff'::bytea)` → `{ b: Uint8Array.of(1, 2, 255) }`
+- `jsonb_build_object('r', int4range(1, 5))` → `{ r: { lower: 1, upper: 5, bounds: "[)" } }`
+- `jsonb_build_object('m', 1234.5::money)` → `{ m: "1234.50" }`
+- `jsonb_build_object('d', '1 day 02:03:04'::interval)` → `{ d: "P1DT2H3M4S" }`
+- `jsonb_build_object('d', '0002-06-01 BC'::date)` → `{ d: "-000001-06-01" }`
 - `json_build_object('u', row(1, 'Ada'))` → `{ u: { f1: 1, f2: "Ada" } }`
-- `json_build_object('o', 7::oid)` → `{ o: "7" }`
+- `jsonb_build_object('p', point(1.5, -2))` → `{ p: { x: 1.5, y: -2 } }`
+- `jsonb_build_object('x', 'NaN'::float8)` → `{ x: NaN }`
 - `json_build_object('g', 'POINT(1 2)'::geometry)` → `{ g: { type: "Point", coordinates: [1, 2] } }`
-- `json_build_object('v', '[1,2.5]'::vector)` → `{ v: "[1,2.5]" }`
+- `json_build_object('v', '[1,2.5]'::vector)` → `{ v: [1, 2.5] }`
 
 **PostGIS geometry inside JSON**
 
@@ -581,7 +579,7 @@ group by u.id
 // Params
 void
 // Returns
-{ summary: { name: string; orders: number } }[]
+{ summary: { name: string; orders: bigint } }[]
 ```
 
 **Aggregates over no rows**
@@ -667,6 +665,43 @@ returning id
 // Returns
 { id: Id<bigint, "public.events.id"> }
 ```
+
+**Formats in a schema**
+
+An integer whose schema says `int64` or `uint64` is a `bigint`:
+
+```sql
+-- Schema
+create extension if not exists pg_jsonschema;
+
+create table payments (
+  id bigserial primary key,
+  receipt jsonb not null check (jsonb_matches_schema('{
+    "type": "object",
+    "properties": {
+      "order_id": { "type": "integer", "format": "int64" },
+      "paid_at": { "type": "string", "format": "date-time" }
+    },
+    "required": ["order_id", "paid_at"],
+    "additionalProperties": false
+  }', receipt))
+);
+```
+
+Postgres:
+
+```sql
+select receipt from payments
+```
+
+```ts
+// Params
+void
+// Returns
+{ receipt: { order_id: bigint; paid_at: string } }[]
+```
+
+Text such as `date-time` is a string until you set [its codec](https://reylo.dev/docs/configuration#jscodecs). Postgres doesn't check a `format`, so a codec throws on text it can't read. The error names the column and the place in the document.
 
 **Values read from the column**
 
@@ -770,15 +805,15 @@ Most other uses are typed `Json`, such as a key given as a parameter, another ex
 Postgres:
 
 ```sql
-select payload || '{"seen": true}' as merged, to_jsonb(kind) as k
+select payload || '{"seen": true}' as merged, payload -> :key as value
 from events
 ```
 
 ```ts
 // Params
-void
+{ key: string }
 // Returns
-{ merged: Json; k: Json }[]
+{ merged: Json; value: Json }[]
 ```
 
 **Changing a JSON Schema check**
@@ -832,7 +867,7 @@ void
     kind: "daily";
     version: 2;
     final: true;
-    orders: number;
+    orders: bigint;
   };
 }
 ```
@@ -959,7 +994,7 @@ An enum is typed as the union of its labels. So is a `text` column with a `CHECK
 
 - **Integers.** With `check (rating in (1, 2, 3))`, a column is a union of those numbers in a result. A parameter written to it is still a `number`.
 
-- **Narrowing.** A `where` like `kind = 'click'` narrows an enum or a checked column to the values it keeps. Inside JSON your query builds, a value keeps them all, unless a `case` branch leaves only one.
+- **Narrowing.** A `where` like `kind = 'click'` narrows an enum or a checked column to the values it keeps. Inside JSON your query builds, an enum keeps them all, unless the `where` or a `case` branch leaves only one.
 
 - **Parameters.** A parameter compared with a checked column takes its values too, as in `kind = :kind`, `kind in (:a, :b)`, or `kind = any(:kinds)`. It takes any string if you also use it for something else in the query, compare it by order (`kind > :kind`), or cast it as `:kind::text`.
 
@@ -971,7 +1006,7 @@ A domain over `jsonb` with a JSON Schema `CHECK` is typed by its schema. A `CHEC
 
 ### Row values and geometric types
 
-A row value of a table or a composite type comes back as an object of its fields. So does a geometric type. A `point` is `{ x, y }`, and a `circle` is `{ center, radius }`. A parameter of either takes the same object.
+A row value of a table or a composite type comes back as an object of its fields. So does a geometric type. A `point` is `{ x, y }`, and a `circle` is `{ center, radius }`.
 
 `main.ts`:
 
@@ -1005,6 +1040,17 @@ join users u on u.id = o.user_id
 ```
 
 Fields are matched by name, so two databases can declare a type's fields in a different order. Restart your app after a migration that reorders them.
+
+A geometric parameter takes the same object. A parameter can't be a row value, since Postgres reads its fields by position. Pass it in a [`::row(…)`](https://reylo.dev/docs/typescript/inference#structured-parameters), which goes by name:
+
+`move_customer.sql`:
+
+```sql
+-- create type address as (street text, city text)
+update customers set home = input.home
+from :input::row(home address not null) as input
+where id = :id
+```
 
 Two fields of one row can't share a name, since JavaScript keeps only one of them. Rename one.
 
@@ -1164,7 +1210,8 @@ A parameter accepts the same values `.run()` returns for its type. You can pass 
 | `text`, `varchar` a `CHECK` limits to a list | the union of the list, written into the column or compared with it by `=`, `<>`, or `in`, with no cast |
 | pgvector's `vector`, `halfvec` | `number[]` |
 | `hstore` | an object whose values are strings or `null` |
-| A row value, a geometric type, a range | the object `.run()` returns for it |
+| A geometric type, a range | the object `.run()` returns for it |
+| A row value, as a `::row(…)` member | an object of its fields |
 
 How dates and times go in:
 
@@ -1424,7 +1471,7 @@ const user = await db.run(getUser, { id: 1 });
 
 Bun.sql prepares each statement once per connection. To keep a query with [optional filters](https://reylo.dev/docs/typescript/dynamic-queries) on its indexes, set `plan_cache_mode`.
 
-Use Bun 1.4.4 or later. Reylo decodes the bytes itself there, so each type comes back as on the other drivers. Before 1.4.4, Bun loses a timestamp's microseconds and dates before 1 AD. It fails on some arrays, such as an `int4[]` with a `NULL`. It also parses JSON itself, so a `numeric` inside JSON throws unless cast to `text`.
+Use Bun 1.4.4 or later. Reylo decodes the bytes itself there, so each type comes back as on the other drivers. Before 1.4.4, Bun loses a timestamp's microseconds and dates before 1 AD. It fails on some arrays, such as an `int4[]` with a `NULL`. It also parses JSON itself, so a `numeric` or an integer past 2^53 inside JSON throws unless cast to `text`.
 
 ### PGlite
 
@@ -1685,6 +1732,7 @@ What Reylo can't type on Postgres, and what to do instead:
 | A `begin atomic` function named like the table it reads, with an argument named like one of that table's columns, such as `orgs(id int)`. It's typed from its declared `returns` too | Give the table an alias in the function's body |
 | Postgres doesn't track an array's dimensions, so Reylo types one. With more, `.run()` throws, in a column, a row value's field, or JSON your query builds | Read it as JSON with `to_jsonb(column)`, or `to_jsonb((column).field)` for a field. Or set [`allow_nested_arrays: true`](https://reylo.dev/docs/configuration#allow_nested_arrays) |
 | Whether an array's elements are `null` | Give an array column `check (array_position(tags, null) is null)`, and remove `null` elements from any other array before passing it back in |
+| A parameter can't be a row value of a table or a composite type, such as `:home::address`. Postgres reads its fields by position | Pass it in a `::row(…)`, such as `:input::row(home address)`, and write `input.home` |
 | A row without field names, such as `row(…)`, comes back as text | Cast it to a composite type, or select it from a subquery that names its columns |
 | A materialized view holds the rows of its last `refresh`. Every column is nullable, and only its own unique indexes are keys | Create a unique index on it. Wrap a column that is never null in `coalesce` |
 | An `insert`, `update`, or `merge` through a view, or to a table with an `instead` rule. The row it writes need not pass the view's `where`, so its `returning` columns are nullable | Write to the table itself |

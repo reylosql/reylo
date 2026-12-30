@@ -35,7 +35,8 @@ export type Type =
   | OpaqueType
   | UnknownType
   | RefType
-  | NeverType;
+  | NeverType
+  | JsonEncodedType;
 
 /** What every type may carry. */
 export interface Base {
@@ -347,13 +348,20 @@ export interface SortKey {
   nulls: "first" | "last";
 }
 
-/** A JSON value: the JSON itself, which a reader parses as it is. `schema` is a JSON Schema every value satisfies, whose `$schema` names the draft it is read by: of a document a statement builds, the JSON its database writes there; of a column a CHECK holds to a schema, that schema. With no `schema`, any JSON, whose numbers may have any length. */
+/** JSON the statement didn't write value by value, which a reader parses as it is: a stored column's, a parameter's, a constant's, a part read out of another, or a document whose parts the source can't follow. `schema` is a JSON Schema every value satisfies, whose `$schema` names the draft it is read by, as that of a column a CHECK holds to a schema. With no `schema`, any JSON, whose numbers may have any length. A document a statement builds out of SQL values is `json_encoded`. */
 export interface JsonType extends Base {
   kind: "json";
   schema?: { $schema: string; [keyword: string]: unknown; };
 }
 
-/** One of several types: each value is one of them. Its members are in the source's order, which is the order a reader tries them in, so a value two members hold is the first one's. A union whose values say which member they are is a `tagged_union`. */
+/** A JSON document a statement builds out of SQL values, as `json_agg(…)` does. `value` is what was written into it, in the format's own types: a value inside has the type the same expression has as a column. How the source spells it as JSON is no part of the type, and a reader knows it by the database and the type. */
+export interface JsonEncodedType extends Base {
+  kind: "json_encoded";
+  /** Where it may be null, the document may be JSON's `null`. No `json_encoded` stands anywhere in it: a document inside a document is its own `value`, in place. */
+  value: Slot;
+}
+
+/** One of several types: each value is one of them. Its members are in the source's order, which is the order a reader tries them in, so a value two members hold is the first one's, but inside a `json_encoded`, whose JSON doesn't say which member a value came from. A union whose values say which member they are is a `tagged_union`. */
 export interface UnionType extends Base {
   kind: "union";
   members: Type[];
@@ -479,10 +487,10 @@ export interface Diagnostic {
   code?: string;
 }
 
-/** Where a type is used: a column, a parameter, a struct's field, an array's element, a tuple's element, a map's key or value, a tagged union's alternative. Whether a value may be null is the slot's to say, never the type's, so one type reads the same at every use. A union's members, an intersection's, an enum's type and a range's subtype are bare types, since a value stands at none of them. */
+/** Where a type is used: a column, a parameter, a struct's field, an array's element, a tuple's element, a map's key or value, a tagged union's alternative, what a JSON document was written from. Whether a value may be null is the slot's to say, never the type's, so one type reads the same at every use. A union's members, an intersection's, an enum's type and a range's subtype are bare types, since a value stands at none of them. */
 export interface Slot {
   type: Type;
-  /** The value may be null, whatever the type's values, bounds or label say. On a parameter, the statement accepts null. */
+  /** The value may be null, whatever the type's values, bounds or label say. On a parameter, the statement accepts null; inside a `json_encoded`, the value may be JSON's `null`. */
   nullable?: true;
 }
 

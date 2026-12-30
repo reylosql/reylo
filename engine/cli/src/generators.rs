@@ -10,7 +10,7 @@
 use crate::analyze::{check, failed_at, Session};
 use crate::problems;
 use reylo_engine::project::{self, Project};
-use reylo_engine_core::config::{builtin_commands, BUILTIN_GENERATORS};
+use reylo_engine_core::config::BUILTIN_GENERATORS;
 use reylo_engine::schema::{self, SchemaDescriptor};
 use reylo_engine::Failure;
 use reylo_engine_core::api::Analysis;
@@ -166,7 +166,7 @@ pub fn run(selected_names: &[String], paths: &[String], url: Option<String>, adh
                 .as_deref()
                 .map(|p| shown(&cwd, p))
                 .unwrap_or_else(|| ".reylo.yaml".to_string());
-            eprintln!("reylo generate: no generators configured under `generators:` in {file}; run {}, or pass -- <command> (reylo generate --help)", builtin_commands("or"));
+            eprintln!("reylo generate: no generators configured under `generators:` in {file}; run {}, or pass -- <command> (reylo generate --help)", builtins("or"));
             return 2;
         }
         project
@@ -224,6 +224,15 @@ fn available_generators(project: &Project) -> String {
     }
 }
 
+/// The built-in generators' commands, as `reylo generate:typescript or reylo generate:rust-sqlx`. Blood's
+/// has its own help, and is listed once its docs are.
+pub(crate) fn builtins(conjunction: &str) -> String {
+    let listed: Vec<_> = BUILTIN_GENERATORS.iter().filter(|name| **name != "blood").collect();
+    let (last, others) = listed.split_last().expect("a built-in generator");
+    let commands: Vec<_> = others.iter().map(|name| format!("reylo generate:{name}")).collect();
+    format!("{} {conjunction} reylo generate:{last}", commands.join(", "))
+}
+
 /// Refuses a generator whose command runs `reylo` with no built-in generator after it, or a built-in
 /// other than as `[reylo, generate:<name>, ...]`, as through `npx`: its output would be read as a
 /// JSON-RPC reply. `label` names it, as `generator \`queries\``.
@@ -232,7 +241,7 @@ fn check_builtin(label: &str, command: &[String]) -> Result<(), String> {
     match command {
         [reylo, rest @ ..] if reylo == "reylo" => match rest.first() {
             Some(sub) if is_builtin(sub) => Ok(()),
-            sub => Err(format!("{label} runs `reylo{}`, which is no generator: a generator that runs reylo runs {}", sub.map(|s| format!(" {s}")).unwrap_or_default(), builtin_commands("or"))),
+            sub => Err(format!("{label} runs `reylo{}`, which is no generator: a generator that runs reylo runs {}", sub.map(|s| format!(" {s}")).unwrap_or_default(), builtins("or"))),
         },
         _ => {
             let is_reylo = |arg: &str| matches!(Path::new(arg).file_name().and_then(|n| n.to_str()), Some("reylo" | "reylo.exe"));
