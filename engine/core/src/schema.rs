@@ -8,7 +8,9 @@
 //! the database already serialized into a JSON document ([`SchemaOptions::in_json`]) is the JSON
 //! that database's writer wrote ([`written`]): on Postgres `int8` and `numeric` as JSON numbers
 //! and `bytea` as its text (`\x…` hex by default), on MySQL a `DATETIME` with a space and binary
-//! data as `base64:type15:…`. A value the writer writes no JSON for that a type states (a SQLite
+//! data as `base64:type15:…`. There a format is the standard's name (JSON Schema's, or the OpenAPI
+//! registry's) where the text is the standard's own, and otherwise the database's and its type's,
+//! `postgres-timestamptz` or `mysql-datetime` ([`own_text`]). A value the writer writes no JSON for that a type states (a SQLite
 //! blob, which it reads as JSONB) refuses the statement ([`refused`]).
 
 use crate::dialect::Dialect;
@@ -204,7 +206,7 @@ fn in_document(ty: &Type, dialect: Dialect) -> Inside {
         Dialect::Postgres => match &ty.kind {
             // A type the format structures, a geometric type among them, or one Postgres has no
             // cast to JSON for: its text.
-            _ if postgres_text_in_json(ty) => Written(text_of(ty)),
+            _ if postgres_text_in_json(ty) => Written(own_text(dialect, bare_name(ty))),
             // An hstore is an object of its keys, each value text or null.
             Kind::Map(_) if bare_name(ty) == "hstore" => Written(json!({"type": "object", "additionalProperties": {"type": ["string", "null"]}})),
             // A curve or a polyhedral surface, which GeoJSON has no form for: PostGIS's cast to JSON
@@ -236,11 +238,16 @@ fn in_document(ty: &Type, dialect: Dialect) -> Inside {
             // minutes and its seconds where they aren't zero (its hours in three digits as far as a
             // POSIX zone's summer reaches, `+168:59`); an infinity as its text; a time as its
             // type's text; a UUID in lowercase. No RFC 3339 form writes all of them.
-            Kind::Date(d) => Written(beside_infinity(postgres_text(&format!("^{PG_DATE}( BC)?$")), d.infinity)),
-            Kind::DateTime(d) => Written(beside_infinity(postgres_text(&format!("^{PG_DATE}T{PG_TIME}( BC)?$")), d.infinity)),
-            Kind::Instant(i) => Written(beside_infinity(postgres_text(&format!("^{PG_DATE}T{PG_TIME}[+-][0-9]{{2,3}}:[0-9]{{2}}(:[0-9]{{2}})?( BC)?$")), i.infinity)),
-            Kind::Time(t) if t.offset => Written(postgres_text(&format!("^{PG_TIME}[+-][0-9]{{2,3}}(:[0-9]{{2}}(:[0-9]{{2}})?)?$"))),
-            Kind::Time(_) => Written(postgres_text(&format!("^{PG_TIME}$"))),
+            Kind::Date(d) => Written(own_form(dialect, "date", &or_infinity(&format!("{PG_DATE}( BC)?"), d.infinity))),
+            Kind::DateTime(d) => Written(own_form(dialect, "timestamp", &or_infinity(&format!("{PG_DATE}T{PG_TIME}( BC)?"), d.infinity))),
+            Kind::Instant(i) => Written(own_form(dialect, "timestamptz", &or_infinity(&format!("{PG_DATE}T{PG_TIME}[+-][0-9]{{2,3}}:[0-9]{{2}}(:[0-9]{{2}})?( BC)?"), i.infinity))),
+            Kind::Time(t) if t.offset => Written(own_form(dialect, "timetz", &format!("^{PG_TIME}[+-][0-9]{{2,3}}(:[0-9]{{2}}(:[0-9]{{2}})?)?$"))),
+            Kind::Time(_) => Written(own_form(dialect, "time", &format!("^{PG_TIME}$"))),
+            // An interval in the session's `intervalstyle`, a MAC address, XML, and a range of
+            // Postgres's own: the type's text. A range a schema defines is named by no format.
+            Kind::Duration(_) => Written(own_text(dialect, "interval")),
+            Kind::Bytes(_) | Kind::Xml(_) => Written(own_text(dialect, bare_name(ty))),
+            Kind::Range(_) | Kind::Multirange(_) if !matches!(builtin_name(ty), "" | "record") && !builtin_name(ty).contains('.') => Written(own_text(dialect, builtin_name(ty))),
             Kind::Uuid(_) => Written(json!({"type": "string", "format": "uuid", "pattern": "^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"})),
             _ => Parts,
         },
@@ -251,15 +258,17 @@ fn in_document(ty: &Type, dialect: Dialect) -> Inside {
             _ if mysql_unconverted(ty) => Refused("MySQL writes text in a UTF-16 or UTF-32 character set into a JSON document as its bytes, which loses every character past ASCII: convert it first, as in CONVERT(name USING utf8mb4)".into()),
             // A SET is its members joined by commas.
             Kind::Array(a) if a.distinct && ty.label.as_deref() == Some("set") => Written(json!({"type": "string"})),
-            // Binary data, a BIT among it, is its protocol type and its base64.
-            Kind::Bytes(_) => Written(mysql_binary()),
-            Kind::Array(_) if builtin_name(ty) == "bit" => Written(mysql_binary()),
-            // A DATETIME or a TIMESTAMP with a space and its fraction, which RFC 3339's `date-time` refuses.
-            Kind::Instant(_) | Kind::DateTime(_) => Written(json!({"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?$"})),
+            // Binary data, a BIT among it, is its protocol type and its base64, `base64:type15:AQI=`.
+            Kind::Bytes(_) => Written(own_form(dialect, if ty.label.is_some() { bare_name(ty) } else { "blob" }, MYSQL_BINARY)),
+            Kind::Array(_) if builtin_name(ty) == "bit" => Written(own_form(dialect, "bit", MYSQL_BINARY)),
+            // A DATETIME or a TIMESTAMP with a space and its fraction, which RFC 3339's `date-time`
+            // refuses. A TIMESTAMP is in the session's zone, which its text leaves out.
+            Kind::DateTime(_) => Written(own_form(dialect, "datetime", MYSQL_DATETIME)),
+            Kind::Instant(_) => Written(own_form(dialect, "timestamp", MYSQL_DATETIME)),
             // A TIME, which runs past a day, with its fraction.
-            Kind::Time(_) | Kind::Duration(_) => Written(json!({"type": "string", "pattern": "^-?[0-9]{2,}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?$"})),
-            // A DATE as its text, a zero date among them.
-            Kind::Date(_) => Written(json!({"type": "string", "pattern": "^[0-9]{4}-[0-9]{2}-[0-9]{2}$"})),
+            Kind::Time(_) | Kind::Duration(_) => Written(own_form(dialect, "time", "^-?[0-9]{2,}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?$")),
+            // A DATE as its text, a zero date among them, which is no RFC 3339 date.
+            Kind::Date(_) => Written(own_form(dialect, "date", "^[0-9]{4}-[0-9]{2}-[0-9]{2}$")),
             Kind::Geometry(_) => Written(geojson()),
             Kind::Float(f) => Written(json!({"type": "number", "format": if f.exponent_bits <= 8 { "float" } else { "double" }})),
             Kind::Decimal(_) => Written(json!({"type": "number", "format": "decimal"})),
@@ -273,6 +282,12 @@ fn in_document(ty: &Type, dialect: Dialect) -> Inside {
         // `x'01'`, and as text that isn't JSON for many others.
         Dialect::Sqlite => match &ty.kind {
             Kind::Float(_) | Kind::Decimal(_) => Written(json!({"type": "number"})),
+            // A 64-bit column's value, which SQLite holds to no integer: a REAL it could not store as
+            // one stays a number. A client reads it as the 64-bit integer its type names.
+            Kind::Union(_) if sqlite_int8_declared(builtin_name(ty)) => Written(json!({"type": "number", "format": "int64"})),
+            // Any other integer is SQLite's own INTEGER, of up to 64 bits as well, and no client's
+            // 64-bit integer by its type's name.
+            Kind::Integer(_) if !sqlite_int8_declared(builtin_name(ty)) => Written(json!({"type": "integer", "format": "sqlite-integer"})),
             Kind::Bytes(_) => Refused("SQLite reads a blob inside a JSON document as JSONB, which writes another value or text that isn't JSON: write hex(value) for its bytes, or json(value) for a column that holds JSONB".into()),
             Kind::Integer(_) | Kind::Boolean(_) | Kind::String(_) | Kind::Null | Kind::Never | Kind::Unknown => Parts,
             Kind::Enum(_) | Kind::Literal(_) | Kind::Array(_) | Kind::Tuple(_) | Kind::Struct(_) | Kind::Json(_) | Kind::Table(_) | Kind::Union(_) | Kind::Intersection(_) | Kind::TaggedUnion(_) => Parts,
@@ -281,6 +296,10 @@ fn in_document(ty: &Type, dialect: Dialect) -> Inside {
         Dialect::Sqlserver => match &ty.kind {
             // A uniqueidentifier in upper case.
             Kind::Uuid(_) => Written(json!({"type": "string", "format": "uuid", "pattern": "^[0-9A-F]{8}(-[0-9A-F]{4}){3}-[0-9A-F]{12}$"})),
+            // A date and time, and a time, as RFC 3339 writes one without an offset, which the
+            // OpenAPI registry names. A DATE and a DATETIMEOFFSET are RFC 3339's own.
+            Kind::DateTime(_) => Written(json!({"type": "string", "format": "date-time-local"})),
+            Kind::Time(_) => Written(json!({"type": "string", "format": "time-local"})),
             // A float of 16 significant digits, and a real of 8, a digit short of what each needs
             // to be read back as itself: a number, of no float's width.
             Kind::Float(_) => Written(json!({"type": "number", "$comment": "rounded to 16 significant digits, a real to 8"})),
@@ -375,15 +394,37 @@ pub fn refused(ty: &Type, dialect: Dialect, bases: &impl Fn(&str) -> Option<Stri
 const PG_DATE: &str = "[0-9]{4,}-[0-9]{2}-[0-9]{2}";
 const PG_TIME: &str = "[0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?";
 
-/// Text of the form a pattern matches.
-fn postgres_text(pattern: &str) -> Value {
-    json!({"type": "string", "pattern": pattern})
+/// MySQL's text of a DATETIME or a TIMESTAMP, and of binary data, inside a document.
+const MYSQL_DATETIME: &str = "^[0-9]{4}-[0-9]{2}-[0-9]{2} [0-9]{2}:[0-9]{2}:[0-9]{2}(\\.[0-9]+)?$";
+const MYSQL_BINARY: &str = "^base64:type[0-9]+:";
+
+/// Text only `dialect` writes, for a value of its type `name`: the format's name is the two, since
+/// one type's name is another text on another database (`date`, `time`, `timestamp`), and neither
+/// may be the standard's that the name alone would say.
+fn own_text(dialect: Dialect, name: &str) -> Value {
+    json!({"type": "string", "format": format!("{}-{name}", dialect.name())})
 }
 
-/// A date's or a timestamp's text and, beside it, infinity, which Postgres writes as `infinity`
-/// or `-infinity`.
-fn beside_infinity(text: Value, infinity: bool) -> Value {
-    if infinity { json!({"anyOf": [text, {"enum": ["infinity", "-infinity"]}]}) } else { text }
+/// The same, of the form `pattern` matches.
+fn own_form(dialect: Dialect, name: &str, pattern: &str) -> Value {
+    let mut text = own_text(dialect, name);
+    text["pattern"] = json!(pattern);
+    text
+}
+
+/// The pattern of a Postgres date's or a timestamp's text, `infinity` or `-infinity` where it may be.
+fn or_infinity(form: &str, infinity: bool) -> String {
+    if infinity { format!("^({form}|-?infinity)$") } else { format!("^{form}$") }
+}
+
+/// Whether a type SQLite declares names a 64-bit integer: `BIGINT`, `INT8` or `UNSIGNED BIG INT`, the
+/// names SQLite's own documentation lists for one, in any case, with any spacing between words and
+/// a size after it ignored (`bigint(20)`, as a MySQL dump writes it). `INTEGER`, `INT` and the
+/// other integer names are SQLite's INTEGER, a `number`; so is the rowid, whatever its alias is
+/// declared, since only `INTEGER PRIMARY KEY` is one.
+pub fn sqlite_int8_declared(declared: &str) -> bool {
+    let base = declared.split('(').next().unwrap_or("").split_whitespace().map(str::to_ascii_lowercase).collect::<Vec<_>>().join(" ");
+    matches!(base.as_str(), "bigint" | "int8" | "unsigned big int")
 }
 
 /// A GeoJSON geometry, as PostGIS and MySQL write a spatial value inside a document.
@@ -395,11 +436,6 @@ fn geojson() -> Value {
         "additionalProperties": false,
         "$comment": "a GeoJSON geometry"
     })
-}
-
-/// Binary data as MySQL writes it inside a document: `base64:type15:AQI=`, the number its protocol type.
-fn mysql_binary() -> Value {
-    json!({"type": "string", "pattern": "^base64:type[0-9]+:", "$comment": "binary data, as base64:type<n>:<base64>"})
 }
 
 /// A number's schema, and beside it the text a non-finite value is written as.
@@ -433,7 +469,8 @@ fn width_format(i: &IntegerType) -> Option<&'static str> {
 /// (`{ id: int64, name?: string }`, and `*: T` for its others), an array's items (`string[]`,
 /// `[int32, string]`), a union (`number | 'NaN'`), a value that may be null with `?`, an integer by
 /// its width's format (`int64`, `uint8`), else by its bounds where they are a width's and else by
-/// them, a format or a pattern in parentheses, and any JSON as `any`.
+/// them, a format of a database's own by itself (`postgres-timestamptz`), any other or a pattern in
+/// parentheses, and any JSON as `any`.
 pub fn short(schema: &Value) -> String {
     let m = match schema {
         Value::Bool(false) => return "never".into(),
@@ -473,10 +510,16 @@ fn maybe_null(parts: Vec<String>, null: bool) -> String {
     }
 }
 
+/// Whether a format is a database's own ([`own_text`]).
+fn is_own(format: &str) -> bool {
+    [Dialect::Postgres, Dialect::Mysql, Dialect::Sqlite].iter().any(|d| format.strip_prefix(d.name()).is_some_and(|name| name.starts_with('-')))
+}
+
 /// One of a schema's JSON types in short ([`short`]).
 fn kind_short(kind: &str, m: &Map<String, Value>) -> String {
     let format = m.get("format").and_then(Value::as_str);
     match kind {
+        "string" | "integer" if format.is_some_and(is_own) => format.unwrap_or_default().into(),
         "string" => match (format, m.get("pattern").and_then(Value::as_str)) {
             (_, Some(pattern)) => format!("string(/{pattern}/)"),
             (Some(format), None) => format!("string({format})"),
