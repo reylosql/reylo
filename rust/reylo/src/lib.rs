@@ -193,14 +193,69 @@ pub mod __private {
         })
     }
 
+    /// Where a row holds the statement's column number `index` of `columns`. A `*` returns its table's
+    /// columns in the table's own order, which can be another on the database the app runs on, with
+    /// others added since.
+    pub fn column_at<R: sqlx::Row>(row: &R, index: usize, columns: &[&str]) -> sqlx::Result<usize> {
+        place(names(row), index, columns).ok_or_else(|| sqlx::Error::ColumnNotFound(columns[index].to_string()))
+    }
+
+    fn names<R: sqlx::Row>(row: &R) -> impl Iterator<Item = &str> + Clone {
+        row.columns().iter().map(sqlx::Column::name)
+    }
+
+    /// Where a row whose columns are named `row` holds column number `index` of `columns`; none where it
+    /// has no such column. A name the statement gives to none of its columns is the driver's own for an
+    /// expression, which is where the statement has it.
+    fn place<'r>(mut row: impl Iterator<Item = &'r str> + Clone, index: usize, columns: &[&str]) -> Option<usize> {
+        let here = row.clone().nth(index);
+        if here == Some(columns[index]) {
+            return Some(index);
+        }
+        row.position(|name| name == columns[index]).or_else(|| here.filter(|name| !columns.contains(name)).map(|_| index))
+    }
+
     /// A failed read of the column at a place in the row, under the column's name.
-    pub fn named(error: sqlx::Error, columns: &[&str]) -> sqlx::Error {
+    pub fn named<R: sqlx::Row>(row: &R, error: sqlx::Error, columns: &[&str]) -> sqlx::Error {
+        under_name(names(row), error, columns)
+    }
+
+    fn under_name<'r>(mut row: impl Iterator<Item = &'r str>, error: sqlx::Error, columns: &[&str]) -> sqlx::Error {
         match error {
             sqlx::Error::ColumnDecode { index, source } => {
-                let name = index.parse::<usize>().ok().and_then(|at| columns.get(at)).map(|name| name.to_string());
-                sqlx::Error::ColumnDecode { index: name.unwrap_or(index), source }
+                let name = index.parse::<usize>().ok().and_then(|at| {
+                    let here = row.nth(at)?;
+                    columns.iter().find(|name| **name == here).or(columns.get(at))
+                });
+                sqlx::Error::ColumnDecode { index: name.map_or(index, |name| name.to_string()), source }
             }
             error => error,
+        }
+    }
+
+    /// The fields of a Postgres row value in the order its statement was typed with, each that is a row
+    /// value itself, or an array of one, with its own.
+    #[cfg(feature = "postgres")]
+    pub struct PgFields(pub &'static [(&'static str, Option<&'static PgFields>)]);
+
+    /// Refuses a row value whose fields are in another order on this database: Postgres sends them by
+    /// position alone, so two of one type would trade places. An anonymous record names no fields.
+    #[cfg(feature = "postgres")]
+    pub fn same_fields(ty: &sqlx::postgres::PgTypeInfo, expected: &PgFields) -> Result<(), sqlx::error::BoxDynError> {
+        use sqlx::postgres::PgTypeKind;
+        match ty.kind() {
+            PgTypeKind::Domain(base) => same_fields(base, expected),
+            PgTypeKind::Array(element) => same_fields(element, expected),
+            PgTypeKind::Composite(fields) => {
+                if !fields.iter().map(|(name, _)| name.as_str()).eq(expected.0.iter().map(|(name, _)| *name)) {
+                    let here = fields.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ");
+                    let typed = expected.0.iter().map(|(name, _)| *name).collect::<Vec<_>>().join(", ");
+                    let name = sqlx::TypeInfo::name(ty);
+                    return Err(format!("{name} is ({here}) on this database, and ({typed}) on the one this query was typed with. Postgres sends a row's fields by position: select its columns, or to_jsonb(…), which names them").into());
+                }
+                fields.iter().zip(expected.0).filter_map(|((_, ty), (_, inner))| inner.map(|inner| (ty, inner))).try_for_each(|(ty, inner)| same_fields(ty, inner))
+            }
+            _ => Ok(()),
         }
     }
 
@@ -328,18 +383,35 @@ pub mod __private {
 
     #[cfg(test)]
     mod tests {
-        use super::{casts_into, label_hash, named, same_text};
+        use super::{casts_into, label_hash, place, same_text, under_name};
         use crate::sqlx;
 
         #[test]
         fn a_failed_read_names_its_column_and_keeps_its_cause() {
             let failed = |index: &str| sqlx::Error::ColumnDecode { index: index.into(), source: Box::new(std::fmt::Error) };
-            let index = |error| match named(error, &["id", "2"]) {
+            let row = ["id", "2"];
+            let index = |error| match under_name(row.into_iter(), error, &["id", "2"]) {
                 sqlx::Error::ColumnDecode { index, source } if source.is::<std::fmt::Error>() => index,
                 other => panic!("{other}"),
             };
             assert_eq!([index(failed("0")), index(failed("1")), index(failed("7")), index(failed("role"))], ["id", "2", "7", "role"]);
-            assert!(matches!(named(sqlx::Error::RowNotFound, &["id"]), sqlx::Error::RowNotFound));
+            assert!(matches!(under_name(row.into_iter(), sqlx::Error::RowNotFound, &["id"]), sqlx::Error::RowNotFound));
+            // The name of the column that was read, where the row has it elsewhere.
+            let moved = under_name(["added", "id"].into_iter(), failed("1"), &["id", "2"]);
+            assert!(matches!(moved, sqlx::Error::ColumnDecode { index, .. } if index == "id"));
+        }
+
+        #[test]
+        fn a_column_is_found_by_its_name_wherever_the_row_has_it() {
+            let columns = ["id", "given", "family"];
+            let at = |row: &[&str]| [0, 1, 2].map(|index| place(row.iter().copied(), index, &columns));
+            assert_eq!(at(&["id", "given", "family"]), [Some(0), Some(1), Some(2)]);
+            assert_eq!(at(&["family", "added", "given", "id"]), [Some(3), Some(2), Some(0)]);
+            // One the table no longer has is never the column that took its place.
+            assert_eq!(at(&["id", "family"]), [Some(0), None, Some(1)]);
+            // A driver's own name for an expression, and two columns of one name, are read where they stand.
+            assert_eq!(place(["?1 + 1", "id"].into_iter(), 0, &[":n + 1", "id"]), Some(0));
+            assert_eq!([0, 1].map(|index| place(["id", "id"].into_iter(), index, &["id", "id"])), [Some(0), Some(1)]);
         }
 
         #[test]

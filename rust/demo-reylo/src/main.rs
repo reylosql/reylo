@@ -72,6 +72,18 @@ async fn inline(pool: &sqlx::PgPool) -> sqlx::Result<()> {
     tx.rollback().await
 }
 
+#[reylo::sql("select * from contacts order by id")]
+mod all_contacts {}
+
+#[reylo::sql("select c as entry from contacts c")]
+mod contact_rows {}
+
+#[reylo::sql("select array_agg(c) as entries from contacts c")]
+mod contact_arrays {}
+
+#[reylo::sql("select d as card from cards d")]
+mod card_rows {}
+
 #[tokio::main]
 async fn main() -> Result<(), sqlx::Error> {
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL names the demo database");
@@ -661,5 +673,36 @@ async fn main() -> Result<(), sqlx::Error> {
     assert!(error.contains(r#"column id: the column holds 2 bytes, and a UUID is 16, in the query `select id, legacy_id from links`"#), "{error}");
     tx.rollback().await?;
     println!("35. uuids       {link:?}, {error}");
+
+    // A table whose columns another database holds in another order. `select *` is read by the columns'
+    // names, and a row value, whose fields Postgres sends by position alone, is refused.
+    {
+        use sqlx::Connection;
+        let mut conn = sqlx::PgConnection::connect(&url).await?;
+        let entry = contact_rows::Query.run(&mut conn).await?.remove(0).entry;
+        let card = card_rows::Query.run(&mut conn).await?.remove(0).card;
+        assert_eq!((&*entry.given, &*entry.family), ("Ada", "Lovelace"));
+        assert_eq!((card.holder.given.as_deref(), card.holder.family.as_deref()), (Some("Ada"), Some("Lovelace")));
+        conn.close().await?;
+
+        let mut conn = sqlx::PgConnection::connect(&url).await?;
+        sqlx::raw_sql("create temp table contacts (id int primary key, family text not null, given text not null); insert into contacts values (1, 'Lovelace', 'Ada'); create temp table cards (id int primary key, holder contacts not null); insert into cards values (1, (1, 'Lovelace', 'Ada'))").execute(&mut conn).await?;
+        let contact = all_contacts::Query.run(&mut conn).await?.remove(0);
+        assert_eq!((contact.id, &*contact.given, &*contact.family), (1, "Ada", "Lovelace"));
+        for error in [
+            contact_rows::Query.run(&mut conn).await.unwrap_err().to_string(),
+            contact_arrays::Query.run(&mut conn).await.unwrap_err().to_string(),
+            card_rows::Query.run(&mut conn).await.unwrap_err().to_string(),
+        ] {
+            assert!(error.contains("contacts is (id, family, given) on this database, and (id, given, family) on the one this query was typed with"), "{error}");
+        }
+        sqlx::raw_sql("alter table contacts add column added text").execute(&mut conn).await?;
+        let contact = reylo::query!("select * from contacts where id = 1").run(&mut conn).await?.expect("ada");
+        assert_eq!((&*contact.given, &*contact.family), ("Ada", "Lovelace"));
+        sqlx::raw_sql("alter table contacts drop column given").execute(&mut conn).await?;
+        let error = reylo::query!("select * from contacts limit 1").run(&mut conn).await.unwrap_err().to_string();
+        assert_eq!(error, "no column found for name: given");
+        println!("36. order       {contact:?}, {error}");
+    }
     Ok(())
 }

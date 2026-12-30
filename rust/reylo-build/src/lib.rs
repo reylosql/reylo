@@ -423,11 +423,12 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         let shape = types.column(column.whole.as_ref().unwrap_or(&column.ty), column.nullable, &column.name)?;
         let decode = shape.decode_ty();
         let index = proc_macro2::Literal::usize_unsuffixed(i);
+        let place = quote!(::reylo::__private::column_at(row, #index, __REYLO_COLUMNS)?);
         let local = format_ident!("__reylo_{}", i);
         // A Postgres array is checked by its element, through its domains (`reylo::__private::array`).
         let get = match (dialect, shape.element_decode_ty()) {
-            (Dialect::Postgres, Some(element)) => quote!(::reylo::__private::array::<#decode, #element>(row, #index)?),
-            _ => quote!(::reylo::sqlx::Row::try_get::<#decode, _>(row, #index)?),
+            (Dialect::Postgres, Some(element)) => quote!(::reylo::__private::array::<#decode, #element>(row, #place)?),
+            _ => quote!(::reylo::sqlx::Row::try_get::<#decode, _>(row, #place)?),
         };
         let mut read = quote!(let #local = #get;);
         if !shape.decoded_as_is() {
@@ -445,7 +446,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         let mut convert = |at: Span| {
             let ident = format_ident!("__ReyloColumn{}", i, span = at);
             if by_field {
-                column_traits.push(column_or_uuid(&ident, column, &shape.ty(), dialect, &db_row, &index, quote!(#read ::core::result::Result::Ok(#local))));
+                column_traits.push(column_or_uuid(&ident, column, &shape.ty(), dialect, &db_row, &place, quote!(#read ::core::result::Result::Ok(#local))));
                 let row = quote!(row);
                 quote_spanned!(at=> #ident::__reylo_from(#row)?)
             } else {
@@ -635,13 +636,14 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         let names = columns.iter().map(|c| &c.name);
         // sqlx names a column it can't read by its place in the row.
         quote! {
+            const __REYLO_COLUMNS: &[&str] = &[#(#names),*];
             #[allow(clippy::useless_conversion)]
             fn __reylo_decode(row: &#db_row) -> ::core::result::Result<Row, ::reylo::sqlx::Error> {
                 let read = || -> ::core::result::Result<Row, ::reylo::sqlx::Error> {
                     #(#gets)*
                     ::core::result::Result::Ok(Row { #(#values,)* })
                 };
-                read().map_err(|error| ::reylo::__private::named(error, &[#(#names),*]))
+                read().map_err(|error| ::reylo::__private::named(row, error, __REYLO_COLUMNS))
             }
         }
     });
@@ -932,7 +934,7 @@ fn column_into(ident: &Ident, column: &Column, ty: &TokenStream, needs_feature: 
 /// take to overlap: a field's type picks the one that holds for it, since no bytes and no text convert
 /// into a `Uuid` with `Into`. A SQLite column stores either form whatever its declared type, as sqlx
 /// writes a `Uuid`'s bytes into a `TEXT` column, so there the value is read as it is stored.
-fn column_or_uuid(ident: &Ident, column: &Column, ty: &TokenStream, dialect: Dialect, db_row: &TokenStream, index: &proc_macro2::Literal, read: TokenStream) -> TokenStream {
+fn column_or_uuid(ident: &Ident, column: &Column, ty: &TokenStream, dialect: Dialect, db_row: &TokenStream, place: &TokenStream, read: TokenStream) -> TokenStream {
     let refusal = column_refusal(column, ty, Some(""));
     let name = &column.name;
     let one = quote!(::reylo::__private::Uuid);
@@ -941,7 +943,7 @@ fn column_or_uuid(ident: &Ident, column: &Column, ty: &TokenStream, dialect: Dia
         Dialect::Sqlite => {
             let stored = quote!(::reylo::__private::StoredUuid);
             let stored = if column.nullable { quote!(::core::option::Option<#stored>) } else { stored };
-            quote!(::reylo::sqlx::Row::try_get::<#stored, _>(row, #index))
+            quote!(::reylo::sqlx::Row::try_get::<#stored, _>(row, #place))
         }
         _ => quote!(<Self as #ident<#one>>::__reylo_read(row)),
     };
@@ -1531,7 +1533,7 @@ mod tests {
         let one = "::reylo::__private::Uuid";
         let read_as = format!("<Selfas__ReyloColumn0<{one}>>::__reylo_read(row)");
         // SQLite stores bytes or text in a column of either, so its value is read as it is stored.
-        let stored = "::reylo::sqlx::Row::try_get::<::reylo::__private::StoredUuid,_>(row,0)";
+        let stored = "::reylo::sqlx::Row::try_get::<::reylo::__private::StoredUuid,_>(row,::reylo::__private::column_at(row,0,__REYLO_COLUMNS)?)";
         for (dialect, ty, held) in [(super::Dialect::Mysql, &bytes, &*read_as), (super::Dialect::Postgres, &text, &read_as), (super::Dialect::Sqlite, &bytes, stored), (super::Dialect::Sqlite, &text, stored), (super::Dialect::Sqlite, &literal, stored)] {
             let module = read(dialect, true, ty.clone(), false);
             assert!(module.contains(&format!("impl__ReyloColumn0<{one}>for{one}{{")) && module.contains(&format!("impl__ReyloColumn0<{one}>for::core::option::Option<{one}>{{")), "{module}");
