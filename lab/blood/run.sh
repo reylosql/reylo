@@ -1,7 +1,7 @@
 #!/usr/bin/env bash
 # Writes the packages' queries and runs their tests: `run.sh` on a throwaway Postgres with pgvector,
-# BLOG_SERVER, whose databases for them are dropped and made again. `run.sh --check` compares what is committed, each
-# package's lock included, without writing it.
+# BLOG_SERVER, whose databases for them are dropped and made again. `run.sh --check` holds each package's lock to the one
+# committed.
 set -euo pipefail
 cd "$(dirname "$0")"
 reylo="${REYLO_ENGINE_PATH:-reylo}" blood="${BLOOD:-blood}"
@@ -9,11 +9,11 @@ server="${BLOG_SERVER:-postgres://postgres@127.0.0.1:25432}"
 # No zone but the values' own reaches one: the process has a zone the server's sessions don't.
 export TZ=Asia/Kolkata
 
-# generate <package> <url> [--check]: its queries in one module, and each in a module of its own too,
+# generate <package> <url>: its queries in one module, and each in a module of its own too,
 # which compiles only with every helper that query calls.
 generate() {
     local package="$1" url="$2" query name
-    "$reylo" generate:blood "$package/queries" --out "$package/queries.blood" --url "$url" "${@:3}"
+    "$reylo" generate:blood "$package/queries" --out "$package/queries.blood" --url "$url"
     rm -f "$package"/alone_*.blood
     for query in "$package"/queries/*.sql; do
         name="alone_$(basename "$query" .sql)"
@@ -26,11 +26,11 @@ for package in blog codecs names; do
     psql -q "$server/postgres" -c "drop database if exists reylo_blood_$package" -c "create database reylo_blood_$package"
     psql -q -v ON_ERROR_STOP=1 "$url" -f "$package/schema.sql"
     export "$(tr '[:lower:]' '[:upper:]' <<<"$package")_URL=$url"
-    generate "$package" "$url" "$@"
+    generate "$package" "$url"
 done
 shop="$(mktemp -d)/shop.db"
 python3 -c 'import sqlite3, sys; sqlite3.connect(sys.argv[1]).executescript(open("shop/schema.sql").read())' "$shop"
-generate shop "sqlite:$shop" "$@"
+generate shop "sqlite:$shop"
 
 # lock [--check]: the package's lock, written anew, which --check holds to the one committed.
 lock() {

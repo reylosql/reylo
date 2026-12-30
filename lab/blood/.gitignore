@@ -1,2 +1,4 @@
 .blood/
 alone_*.blood
+# Written by run.sh, as a project's own is before each build.
+queries.blood
