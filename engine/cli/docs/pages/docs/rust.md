@@ -692,6 +692,7 @@ What Reylo for Rust can't do yet, and what to do instead:
 | A Postgres multirange column or parameter. sqlx can't prepare one | Cast it with `::text`, or read it as `array(select unnest(col))` |
 | A Postgres array of two or more dimensions. Setting `allow_nested_arrays` doesn't change this | Read it as JSON with `to_jsonb(col)` |
 | A `NULL` inside an array parameter | Take the rows in a `::rows(…)` |
+| The `\|\|` operator on MySQL. It's `OR` to the server, and joins strings on sqlx's connections | Write `or` or `concat(a, b)` |
 | A JSON key that's missing and one that's `null` are both `None` | Read the column as text |
 | A decimal inside JSON whose shape Reylo infers | Cast it to text inside the JSON |
 

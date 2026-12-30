@@ -301,6 +301,8 @@ is not and or xor || true false
 
 The `||` operator joins strings instead where your `sql_mode` has `PIPES_AS_CONCAT`.
 
+In Rust, a statement with `||` fails to compile, since sqlx turns that mode on. Write `or` or `concat(a, b)`.
+
 - `'Ada' LIKE 'B%'` → `false`
 - `IF(1 = 1, TRUE, FALSE)` → `true`
 
