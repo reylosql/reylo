@@ -580,7 +580,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     let bits = match &parsed {
         Some(Statement::Query(q)) => bit_results(q, &raw, views.as_ref(), host)?,
         // In an unread query, any column it computes as a BIT may hold a BIT's digits
-        // ([`BIT_DIGITS`]), and where it calls IF or CASE, any column of a type such a call over a
+        // ([`computed_bit`]), and where it calls IF or CASE, any column of a type such a call over a
         // BIT prepares as may hold the BIT's bytes.
         _ if unread => {
             let branched = branches(sql, lexed);
@@ -624,10 +624,8 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
             let computed = truths.get(position).copied().unwrap_or(false);
             let ty = if computed && !ty.is_json() {
                 Type::boolean()
-            } else if flag_width(c) && !flag_column(c, views.as_ref()) {
-                crate::mysql_types::unflagged(ty)
             } else {
-                ty
+                unflagged(c, ty, views.as_ref())
             };
             let (not_null, shape) = never_null[position];
             let ty = match shape.and_then(|i| proven.shaped[i].as_ref()) {
@@ -2041,28 +2039,11 @@ pub(crate) fn reads_only(e: &Expr, own: &mut dyn FnMut(&[ast::Ident]) -> bool) -
 /// the others in another, not grouped. Where the server does not prepare one, none of its results
 /// is known not to be a BIT.
 ///
-/// So are the columns that call one of [`BIT_DIGITS`] and are prepared as a BIT: the value is the
-/// BIT's number in decimal digits, `65` for `b'01000001'` (measured on 8.4.11).
-///
-/// And so is a BIT that a view, a derived table or a WITH query computes, read as a column, by
-/// name or through a wildcard: it holds the BIT's bytes (`max`) or its digits (`coalesce`) by what
-/// computes it there, which the prepare does not say. The prepare names no schema for it, where it
-/// names the table's for a table's own column read the same way.
+/// So is any other BIT the statement computes, here or in a view, a derived table or a WITH query
+/// ([`computed_bit`]).
 fn bit_results(q: &Query, raw: &MysqlDescribe, views: Option<&Views>, host: &Host) -> Lazy<Vec<usize>> {
     const BIT: u32 = 16;
-    /// Whether `e` reads a column and computes nothing.
-    fn reads_column(e: &Expr) -> bool {
-        match e {
-            Expr::Nested(inner) => reads_column(inner),
-            Expr::Identifier(_) | Expr::CompoundIdentifier(_) => true,
-            _ => false,
-        }
-    }
-    // A host that reports no schema says only whether the column names a table that is no view.
-    let computed_elsewhere = |i: usize| {
-        let c = &raw.columns[i];
-        c.r#type == BIT && !c.schema.as_deref().map_or_else(|| table_column(c, views), |schema| !schema.is_empty())
-    };
+    let computed = |i: usize| computed_bit(&raw.columns[i], views);
     /// The results of an IF or a CASE, through the ones that are an IF or a CASE themselves;
     /// false where `e` is neither.
     fn results<'e>(e: &'e Expr, out: &mut Vec<&'e Expr>) -> bool {
@@ -2101,19 +2082,19 @@ fn bit_results(q: &Query, raw: &MysqlDescribe, views: Option<&Views>, host: &Hos
     let SetExpr::Select(select) = q.body.as_ref() else { return Some(Vec::new()) };
     if select.projection.len() != raw.columns.len() {
         // A wildcard's columns, which the select list's own expressions are not told from.
-        return Some((0..raw.columns.len()).filter(|&i| computed_elsewhere(i)).collect());
+        return Some((0..raw.columns.len()).filter(|&i| computed(i)).collect());
     }
     let mut found: Vec<(usize, &Expr)> = Vec::new();
     let mut bits: Vec<usize> = Vec::new();
     for (i, item) in select.projection.iter().enumerate() {
         let (SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }) = item else {
             // A wildcard of one column.
-            if computed_elsewhere(i) {
+            if computed(i) {
                 bits.push(i);
             }
             continue;
         };
-        if raw.columns[i].r#type == BIT && (bit_digits(e) || reads_column(e) && computed_elsewhere(i)) {
+        if computed(i) {
             bits.push(i);
             continue;
         }
@@ -2153,17 +2134,16 @@ fn bit_results(q: &Query, raw: &MysqlDescribe, views: Option<&Views>, host: &Hos
     Some(bits)
 }
 
-/// The functions that, given BITs alone, are prepared as a BIT and return the decimal digits of its
-/// number, where `max`, `min`, `nullif` and a subquery return its bytes (measured on 8.4.11).
-pub(crate) const BIT_DIGITS: &[&str] = &["coalesce", "ifnull", "greatest", "least", "any_value"];
-
-/// Whether `e` calls one of [`BIT_DIGITS`].
-pub(crate) fn bit_digits(e: &Expr) -> bool {
-    match e {
-        Expr::Nested(inner) => bit_digits(inner),
-        Expr::Function(f) => BIT_DIGITS.contains(&builtin(f).as_str()),
-        _ => false,
-    }
+/// Whether a result column is a BIT the statement computes, which MySQL gives as the BIT's bytes or as
+/// its number in decimal digits, `65` for `b'01000001'`: the digits where `coalesce` or a window
+/// function makes it, where the query keeps what any other expression makes (`nullif`, a scalar
+/// subquery) in a temporary table, to sort or group its rows or to compute a window, and where it groups
+/// the `max` or the `min` of a column it reads through a view, a derived table or a WITH query (measured on
+/// 8.4.11). The prepare names no schema for one, where it names the table's for a table's own column,
+/// read through a view, a derived table or a WITH query too. A host that reports no schema says only
+/// whether the column names a table that is no view.
+fn computed_bit(c: &crate::api::MysqlColumn, views: Option<&Views>) -> bool {
+    c.r#type == 16 && !c.schema.as_deref().map_or_else(|| table_column(c, views), |schema| !schema.is_empty())
 }
 
 /// Whether the statement's code, outside its strings, names and comments, calls IF or writes a
@@ -3068,6 +3048,12 @@ fn settle(sql: &str, lexed: &Lexed, rewritten: &lex::Rewritten, parsed: Option<&
         .collect()
 }
 
+/// `ty`, a value's by [`settle`] or its definition, with what its width says where it is a table's own
+/// column alone: any other value one digit or one bit wide is a TINYINT, or bits of no known number.
+fn unflagged(c: &crate::api::MysqlColumn, ty: Type, views: Option<&Views>) -> Type {
+    if flag_width(c) && !flag_column(c, views) { crate::mysql_types::unflagged(ty) } else { ty }
+}
+
 /// Whether a GROUP BY inside parentheses rolls up: a subquery's, a derived table's or a WITH
 /// query's, as `code`, the text outside strings, names and comments, says. The word ROLLUP is
 /// read wherever it stands, so a bare name `rollup` counts too.
@@ -3631,11 +3617,11 @@ fn resolve(shape: &Shape, outcomes: &[Option<MysqlDescribe>], plan: &crate::mysq
         Shape::Record { values, non_null, .. } => (crate::shape::record(child(values)), *non_null),
         Shape::Column { probe, index } => match outcomes.get(*probe).and_then(|o| o.as_ref()).and_then(|o| o.columns.get(*index)) {
             Some(c) if plan.booleans.contains(&(*probe, *index)) => (narrowed(Type::boolean(), *probe, *index), flagged(c)),
-            // A BIT's digits, written as a BIT's bytes ([`BIT_DIGITS`]).
-            Some(c) if c.r#type == 16 && plan.digits.contains(&(*probe, *index)) => (Type::unknown(), flagged(c)),
+            // A BIT's bytes or its digits, written as a BIT's bytes ([`computed_bit`]).
+            Some(c) if computed_bit(c, Some(views)) => (Type::unknown(), flagged(c)),
             // A truth value is an integer to the server, so no other type is in doubt.
             Some(c) => {
-                let ty = defined_type(c, Some(views), None);
+                let ty = unflagged(c, defined_type(c, Some(views), None), Some(views));
                 // Text MySQL writes as its bytes, which core's table of JSON writers refuses: the
                 // engine's session sets no `character_set_results`, so the prepare names each
                 // value's own character set, an expression's and a view's column's alike.

@@ -455,24 +455,24 @@ What changes inside JSON:
 
 **Values inside a document**
 
-Inside JSON, a `bigint`, a `numeric`, a date, and a time have the type a column does, with your [codecs](/docs/configuration#jscodecs) applied. Other values can differ:
+Inside JSON, a value has the type its column does, with your [codecs](/docs/configuration#jscodecs) applied. So a `bytea` is a `Uint8Array`, and a range is an object of its bounds. These values differ:
 
 | Value | Inside JSON |
 | --- | --- |
 | A date or a time with no codec | Postgres's own text, such as `1 day 02:03:04` |
 | A `timestamptz` with no codec | the session's time zone, not UTC |
-| A date or a time that shares a key with other text, as in two branches of a `case` | a string, even with a codec |
-| A number that shares a key with a `bigint` | a `bigint` too: `5` is `5n` |
+| A date, a `bytea`, a range, or a `vector` that shares a key with other text, as in two branches of a `case` | the text Postgres writes |
+| An integer that shares a key with a `bigint` | a `bigint` too: `5` is `5n` |
 | An integer past 2^53 in a column a JSON Schema `CHECK` holds, with no `format` | an error naming its column, since `JSON.parse` rounds it; read its digits with `payload ->> 'big'` |
 | A number past 2^53 where such an integer may stand too, as in two members of a `oneOf` | the same error, since it may be that integer rounded |
-| A 64-bit integer beside a float | an error naming its column for magnitudes from 2^53 through 2^63, either sign, since it may be that integer rounded; cast to text to read it exactly |
+| A `bigint` that shares a key with a float | a `number`, as the float is, or an error naming its column from 2^53 through 2^63, either sign, where it may be rounded; cast it to text to read it exactly |
 | A number that shares a key with a `numeric`, as `'value', 5` in one branch of a `case` and `'value', price` in another | its digits too: `5` is `"5"` |
 | A `numeric` that shares a key with untyped JSON, or under a `decimal` codec with another object's plain text | a number, or an error naming its column where that wouldn't keep its digits; cast it to text to read it exactly |
 | A number with more digits than JavaScript keeps, in untyped JSON, or where a JSON Schema says `"number"` | rounded by `JSON.parse`; cast it to text to read every digit |
-| `bytea` | its text in `bytea_output`, hex by default (octal escapes under `escape`) |
 | `oid` | text |
+| `point`, `box`, `circle`, and the other geometric types | Postgres's own text, such as `"(1.5,-2)"` |
 | PostGIS `geometry` | GeoJSON, without M coordinates, rounded to 15 decimal places |
-| A type with no JSON cast, such as `vector` | its text |
+| A range type made with `create type` | its text |
 | A non-finite float | the text `"NaN"`, `"Infinity"`, or `"-Infinity"` |
 
 <Pairs>
@@ -486,13 +486,15 @@ Inside JSON, a `bigint`, a `numeric`, a date, and a time have the type a column 
 - `json_array(jsonb_build_object('n', 12.50::float8), null::float8, 2.5::float8 absent on null)` → `[{ n: 12.5 }, 2.5]`
 - `json_array(jsonb_build_object('n', 9007199254740993::bigint), null::bigint, 1::bigint absent on null)` → `[{ n: 9007199254740993n }, 1n]`
 - `jsonb_build_object('at', '2026-10-20 08:00:00+00'::timestamptz)` → `{ at: "2026-10-20T01:00:00-07:00" }`
-- `jsonb_build_object('b', '\x0102ff'::bytea)` → `{ b: "\\x0102ff" }`
+- `jsonb_build_object('b', '\x0102ff'::bytea)` → `{ b: Uint8Array.of(1, 2, 255) }`
+- `jsonb_build_object('r', int4range(1, 5))` → `{ r: { lower: 1, upper: 5, bounds: "[)" } }`
+- `jsonb_build_object('m', 1234.5::money)` → `{ m: "1234.50" }`
 - `jsonb_build_object('d', '1 day 02:03:04'::interval)` → `{ d: "1 day 02:03:04" }`
 - `jsonb_build_object('d', '0002-06-01 BC'::date)` → `{ d: "0002-06-01 BC" }`
 - `json_build_object('u', row(1, 'Ada'))` → `{ u: { f1: 1, f2: "Ada" } }`
 - `json_build_object('o', 7::oid)` → `{ o: "7" }`
 - `json_build_object('g', 'POINT(1 2)'::geometry)` → `{ g: { type: "Point", coordinates: [1, 2] } }`
-- `json_build_object('v', '[1,2.5]'::vector)` → `{ v: "[1,2.5]" }`
+- `json_build_object('v', '[1,2.5]'::vector)` → `{ v: [1, 2.5] }`
 
 </Pairs>
 

@@ -7,7 +7,7 @@
 //! layout, and the cardinality applied). It reads the analysis as JSON, as the content mapper reads
 //! it, and `tests/analyze-typescript.test.ts` holds its output to theirs.
 
-use crate::ts_module::{self, is_decimal_leaf, json_numbers, json_plan_codecs, parts_of, schema_numbers, Reads};
+use crate::ts_module::{self, is_codec_leaf, is_decimal_leaf, json_numbers, parts_of, schema_numbers, Reads};
 use regex::Regex;
 use reylo_engine_core::config;
 use reylo_engine_core::dialect::Dialect;
@@ -661,15 +661,67 @@ pub(crate) fn leaf_codec(t: &Value, dialect: Dialect, codecs: &Value) -> Option<
 }
 
 /// The codec of text inside a JSON document whose schema gives it `format`, that of a column of the
-/// type the format names (src/codecs.ts, `textCodec`). None where the project leaves the family a
-/// string, or the format names no family.
-pub(crate) fn text_codec(format: Option<&str>, dialect: Dialect, codecs: &Value) -> Option<&'static str> {
+/// type the format names (src/codecs.ts, `textCodec`), or for text of a type whose column gives
+/// another value, the column's own reading. None where the project leaves the family a string, or the
+/// format names no family.
+pub(crate) fn text_codec(format: Option<&str>, dialect: Dialect, codecs: &Value) -> Option<Value> {
+    if let Some(ty) = column_of(format?, dialect) {
+        let (column, codec) = (column_kind(&ty, dialect), ts_module::plan_of(&ty, dialect, codecs, false));
+        if column == "text" && codec.is_none() {
+            return None;
+        }
+        let mut at = Map::new();
+        at.insert("column".into(), column.into());
+        at.extend(codec.map(|codec| ("codec".to_string(), codec)));
+        return Some(at.into());
+    }
     let family = match format? {
         // A `date-time` keeps an offset, as SQL Server's datetimeoffset does.
         "date-time" if dialect == Dialect::Sqlserver => "zoned_datetime",
         format => text_family(format)?,
     };
-    codecs.get(family).and_then(Value::as_str).filter(|v| *v != "string").map(|_| family)
+    codecs.get(family).and_then(Value::as_str).filter(|v| *v != "string").map(|_| family.into())
+}
+
+/// The type of the column whose text a format names, where the column's reader or a codec gives
+/// another value (src/codecs.ts, `columnOf`).
+fn column_of(format: &str, dialect: Dialect) -> Option<Value> {
+    let bytes = || json!({ "kind": "bytes" });
+    match dialect {
+        Dialect::Sqlserver => (format == "byte").then(bytes),
+        Dialect::Mysql => match format.strip_prefix("mysql-")? {
+            "bit(1)" => Some(json!({ "kind": "array", "label": "bit", "element": { "type": { "kind": "boolean" } }, "size": { "exact": 1 } })),
+            "bit" => Some(json!({ "kind": "array", "label": "bit", "element": { "type": { "kind": "boolean" } } })),
+            "binary" | "varbinary" | "tinyblob" | "blob" | "mediumblob" | "longblob" => Some(bytes()),
+            _ => None,
+        },
+        Dialect::Postgres if format == "bytea" => Some(bytes()),
+        Dialect::Postgres => {
+            let name = format.strip_prefix("postgres-")?;
+            let vector = |bits: u8, mantissa: u8| json!({ "kind": "array", "label": name, "element": { "type": { "kind": "float", "exponent_bits": bits, "mantissa_bits": mantissa } } });
+            Some(match name {
+                "money" => json!({ "kind": "opaque", "label": name }),
+                "inet" | "cidr" => json!({ "kind": "union", "label": name, "members": [{ "kind": "string", "format": "ipv4" }, { "kind": "string", "format": "ipv6" }] }),
+                "vector" => vector(8, 23),
+                "halfvec" => vector(5, 10),
+                _ => {
+                    let range = name.strip_suffix("range")?;
+                    let (range, kind) = range.strip_suffix("multi").map_or((range, "range"), |range| (range, "multirange"));
+                    let subtype = match range {
+                        "int4" => json!({ "kind": "integer", "bits": 32 }),
+                        "int8" => json!({ "kind": "integer", "bits": 64 }),
+                        "num" => json!({ "kind": "decimal" }),
+                        "ts" => json!({ "kind": "datetime" }),
+                        "tstz" => json!({ "kind": "instant" }),
+                        "date" => json!({ "kind": "date" }),
+                        _ => return None,
+                    };
+                    json!({ "kind": kind, "label": name, "subtype": subtype })
+                }
+            })
+        }
+        Dialect::Sqlite | Dialect::Clickhouse => None,
+    }
 }
 
 /// The family of a date's, a time's or a duration's text, by its format (src/codecs.ts, `FORMATS`).
@@ -847,7 +899,7 @@ pub(crate) fn render_type(t: &Value, dialect: Dialect, codecs: &Value) -> String
                 None => JSON_TYPE.into(),
                 Some(_) => {
                     let at = json_decimal(dialect, codecs);
-                    schema_type(&schema_of(t), false, false, json_numbers(t, Reads { dialect, decimal: at.as_deref(), codecs }).as_ref())
+                    schema_type(&schema_of(t), false, false, json_numbers(t, Reads { dialect, decimal: at.as_deref(), codecs, input: false }).as_ref())
                 }
             };
         }
@@ -912,7 +964,7 @@ pub(crate) fn json_decimal(dialect: Dialect, codecs: &Value) -> Option<String> {
 
 /// A type no `Json` holds, anywhere in one: a BigInt's, a Temporal value's, a library's class, or the
 /// `unknown` of a signature over any; not a key of such a name (src/render.ts, `BEYOND_JSON`).
-static BEYOND_JSON: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?:^|[ (<\[.])(?:bigint|unknown|-?[0-9]+n)(?:$|[ ;,)>\]\[]|\?[,\]])|\bTemporal\.|import\(""#).unwrap());
+static BEYOND_JSON: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?:^|[ (<\[.])(?:bigint|unknown|Uint8Array|Float(?:16|32)Array|-?[0-9]+n)(?:$|[ ;,)>\]\[]|\?[,\]])|\bTemporal\.|import\(""#).unwrap());
 
 /// The type of a number where a plan reads a decimal: its digits, or what the decimal's codec gives
 /// (src/render.ts, `decimalType`). None where it reads none.
@@ -926,11 +978,26 @@ fn reads_big_int(at: Option<&Value>) -> bool {
     at.is_some_and(|at| parts_of(at).into_iter().any(|at| at == "bigint"))
 }
 
-/// The type of text a plan gives a codec, none where it leaves it as it is (src/render.ts, `textType`).
+/// The type of text a plan reads, none where it leaves it as it is (src/render.ts, `textType`).
 fn text_type(at: Option<&Value>) -> Option<String> {
-    let mut codecs = Vec::new();
-    parts_of(at?).into_iter().filter(|at| at.is_string()).for_each(|at| json_plan_codecs(at, &mut codecs));
-    codecs.into_iter().find(|at| !is_decimal_leaf(at)).map(|at| codec_type_of(at).into())
+    parts_of(at?).into_iter().find_map(|at| match at {
+        Value::String(codec) => (is_codec_leaf(codec) && !is_decimal_leaf(codec)).then(|| codec_type_of(codec).into()),
+        at => Some(column_type(at["column"].as_str()?, at.get("codec"))),
+    })
+}
+
+/// The type of a column's own value, by its kind and its codecs, as [`render_type`] gives the
+/// column's (src/render.ts, `columnType`): a range's by its bounds', which one codec reads both.
+fn column_type(column: &str, codec: Option<&Value>) -> String {
+    let range = codec.map(|codec| codec.get("array").unwrap_or(codec));
+    let of = range.and_then(|range| range.get("fields").map_or(Some(range), |fields| fields.get("lower"))).and_then(Value::as_str);
+    let (kind, subtype) = column.split_once(':').map_or(("", column), |(kind, subtype)| (kind, subtype));
+    let ty = of.map_or_else(|| kind_type(subtype), |of| codec_type_of(of).into());
+    match kind {
+        "range" => range_of(&ty, false),
+        "multirange" => format!("({})[]", range_of(&ty, false)),
+        _ => ty,
+    }
 }
 
 /// What a plan reads at an array's position `i`, or past every one it lists; an array in one that
@@ -1257,7 +1324,7 @@ fn param_type(t: &Value, dialect: Dialect, in_row: bool, members: Option<&Value>
             None => JSON_INPUT_TYPE.into(),
             Some(_) => {
                 let schema = schema_of(t);
-                schema_type(&schema, false, true, schema_numbers(&schema, Reads { dialect, decimal: None, codecs }).as_ref())
+                schema_type(&schema, false, true, schema_numbers(&schema, Reads { dialect, decimal: None, codecs, input: true }).as_ref())
             }
         };
     }

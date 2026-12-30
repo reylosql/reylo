@@ -9,7 +9,7 @@ import { cloneJson, validate, withDefaults, type describes, type Format } from "
 import type { Check } from "./checks.ts";
 import { prepareRows, rowsOf, variant, type Members, type Structured } from "./rows.ts";
 import { required, type Read, type Write } from "./statement.ts";
-import { exactJson, needsReading, numbersInJson, ParameterError, type JsonCodec, type JsonNumbers } from "./values.ts";
+import { exactJson, needsReading, numbersInJson, ParameterError, type JsonCodec, type JsonNumbers, type Kind } from "./values.ts";
 
 /** A document from its text with its numbers' texts, where it holds a decimal. `parsed` says the driver read it itself. */
 export const readExactJson = (v: any, _?: string, parsed?: boolean, holder?: object, key?: string | number): unknown => (typeof v === "string" && !parsed ? exactJson(v, holder, key) : v);
@@ -29,6 +29,13 @@ const planned = (read: Read, plan: JsonNumbers, matches: Matches | undefined, co
 export const numbersReader = (read: Read, plan: JsonNumbers, matches?: Matches): Read => planned(read, plan, matches);
 /** The same, each decimal and each date's and time's text as `js.codecs` gives a column's. */
 export const codedNumbersReader = (read: Read, plan: JsonNumbers, libraries?: Libraries, matches?: Matches): Read => planned(read, plan, matches, (column) => (codec, text, where = "") => decodeCodec(codec as Codec, text, column, libraries, where));
+/** The same, and text of a type whose column gives another value as the column's is read: by the one of `readers` of its kind, none where the text is the value a codec takes, and then by its codecs. */
+export const columnNumbersReader = (read: Read, plan: JsonNumbers, readers: Readonly<Record<Kind, Read | undefined>>, libraries?: Libraries, matches?: Matches): Read =>
+  planned(read, plan, matches, (column) => (at, text, where = "") => {
+    if (typeof at === "string") return decodeCodec(at as Codec, text, column, libraries, where);
+    const own = readers[at.column], v = own ? own(text, column) : text;
+    return at.codec === undefined ? v : decodePlan(at.codec, v, column, libraries, where);
+  });
 
 /** A column's value as `js.codecs` gives its family. */
 export const codedReader = (read: Read | undefined, plan: Plan, libraries?: Libraries): Read => (v, column, exact) => decodePlan(plan, read ? read(v, column, exact) : v, column, libraries);
