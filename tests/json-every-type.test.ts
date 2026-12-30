@@ -50,9 +50,9 @@ function project(url: string, driver: string, coded: boolean): string {
   writeFileSync(join(root, "package.json"), "{}");
   writeFileSync(join(root, ".env"), `DATABASE_URL=${url}\n`);
   if (coded) writeFileSync(join(root, ".reylo.yaml"), `js:\n  codecs:\n${Object.entries(CODECS).map(([key, type]) => `    ${key}: ${type}\n`).join("")}`);
-  mkdirSync(join(root, "node_modules"));
+  mkdirSync(join(root, "node_modules", "@types"), { recursive: true });
   if (driver) symlinkSync(join(DRIVERS, driver), join(root, "node_modules", driver));
-  for (const library of ["decimal.js", "ip-address"]) symlinkSync(fileURLToPath(new URL(`../node_modules/${library}`, import.meta.url)), join(root, "node_modules", library));
+  for (const library of ["decimal.js", "ip-address", "@types/geojson"]) symlinkSync(fileURLToPath(new URL(`../node_modules/${library}`, import.meta.url)), join(root, "node_modules", library));
   return root;
 }
 

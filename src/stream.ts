@@ -71,7 +71,7 @@ export const streaming = (driver: Driver, client: AnyClient, lend: (q: Statement
     // An abort gives the connection back at once, though the loop's own code may be anywhere.
     const abort = () => void (on && !asking && close());
     try {
-      const bound = encode(q, params, client);
+      const bound = encode(q, params);
       on = await lend(q, signal);
       signal?.addEventListener("abort", abort, { once: true });
       await q.before?.(async (text) => (await ask(text)).rows[0]![0], client, bound);

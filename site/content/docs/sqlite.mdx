@@ -532,7 +532,7 @@ What changes inside JSON:
 
 **Values inside a document**
 
-Inside JSON, a value is what its column would be. Only `-0.0` differs, since SQLite writes it as `0.0`:
+Inside JSON, a value is what its column would be. SQLite writes `-0.0` as `0.0`. In a column with no type, an integer past 2^53 is rounded:
 
 <Pairs>
 
@@ -1193,7 +1193,7 @@ What Reylo can't type on SQLite, and what to do instead:
 
 | Limit | Instead |
 | --- | --- |
-| SQLite doesn't enforce declared types outside a `STRICT` table, so Reylo's types there are optimistic. If a query returns a value of another kind as it is, `.run()` throws. Inside JSON the query builds, the value is returned as it is, unless its column is a `BIGINT`. A function of it, such as `ceil()` or `substr()`, can return `NULL` where Reylo types a value | Make tables `strict` where you can |
+| SQLite doesn't enforce declared types outside a `STRICT` table, so Reylo's types there are optimistic. If a query returns a value of another kind as it is, `.run()` throws. Inside JSON the query builds, the value is returned as it is, unless its column is a `BIGINT` or a `BOOLEAN`. A function of it, such as `ceil()` or `substr()`, can return `NULL` where Reylo types a value | Make tables `strict` where you can |
 | A `rows(…)` or `row(…)` member with a backslash or a double quote in its name is an error. SQLite before 3.47, as in libSQL, reads a double quote's member from another key. MySQL can misread either character | Rename the member, and for an insert its column |
 | A `rows(…)` or `row(…)` member with a name that starts with `reylo.` (in any case) is an error. The prefix is reserved for Reylo's own columns and tables | Rename the member, and for an insert its column |
 | Rows a `check` never tested. That's any row written under `pragma ignore_check_constraints`, and on libSQL, any row already there when `alter table … alter column` adds the check. A column the check makes non-null can still hold a `NULL`. A column it limits to a list, or to one `typeof()`, can hold something else | Look for them with `pragma integrity_check` |

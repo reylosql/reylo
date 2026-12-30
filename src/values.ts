@@ -1568,8 +1568,8 @@ function setKey(row: Record<string, unknown>, name: string, v: unknown): void {
   else row[name] = v;
 }
 
-// The text Postgres's input functions read, for a value Reylo writes as text itself: a row value,
-// a geometric type and a range, from the object `.run()` returns for them.
+// The text Postgres's input functions read, for a value Reylo writes as text itself: a geometric
+// type and a range, from the object `.run()` returns for them.
 
 /** A number as float8's input reads it: `Infinity`, `-Infinity` and `NaN` as JavaScript writes them, and -0 with its sign. */
 const floatText = (n: number): string => (Object.is(n, -0) ? "-0" : String(n));
@@ -1639,12 +1639,12 @@ function rangeText(t: Extract<EngineType, { kind: "range" | "multirange" }>, v: 
   return `${(bounds as string)[0]}${bound("lower")},${bound("upper")}${(bounds as string)[1]}`;
 }
 
-/** A value inside an array's or a row value's text: quoted, with each quote and backslash escaped. */
+/** A value inside an array's or a range's text: quoted, with each quote and backslash escaped. */
 const quoted = (text: string) => `"${text.replace(/["\\]/g, "\\$&")}"`;
 
 /**
- * A value of the Postgres type `t` as the text its input function reads: a row value from an
- * object of its fields, a geometric type from its object, and each part of either as a parameter
+ * A value of the Postgres type `t` as the text its input function reads: a geometric type from its
+ * object, a range from its bounds, an array from its elements, and each part of either as a parameter
  * of its type takes it (binary data as `\x` and its hex, a date or a timestamp with its year as
  * Postgres writes it, an interval from its ISO 8601 text, JSON from its value). `fail` says why
  * `v` is not such a value, after "is".
@@ -1654,21 +1654,8 @@ export function postgresLiteral(t: EngineType, v: unknown, fail: (message: strin
   const shape = geometric(t);
   if (shape !== undefined) return geometricText(shape, v) ?? fail(`a ${shape}, ${TS_TYPE[shape]}; got ${describe(v)}.`);
   const kind = columnKind(t, "postgres");
-  if (t.kind === "struct" && isRowKind(kind)) {
-    const name = t.label ?? "a row value";
-    const fields = namedFields(t);
-    if (!isObject(v)) return fail(`${name}, an object of its fields (${fields.map((f) => f.name).join(", ")}); got ${describe(v)}.`);
-    const names = new Set(fields.map((f) => f.name));
-    const extra = Object.keys(v).find((key) => !names.has(key));
-    if (extra !== undefined) fail(`${name}, which has no field ${JSON.stringify(extra)}; its fields are ${fields.map((f) => f.name).join(", ")}.`);
-    // A field left out, or undefined, is NULL, as an empty field is in the text; a `never` field
-    // admits neither null nor any value, and may be omitted only when optional.
-    return `(${fields.map((f) => {
-      const field = Object.prototype.hasOwnProperty.call(v, f.name) ? v[f.name] : undefined;
-      if (field === undefined ? f.type.kind !== "never" || f.optional : field === null && f.type.kind !== "never") return "";
-      return quoted(postgresLiteral(f.type, field, (message) => fail(`${name}, whose field ${JSON.stringify(f.name)} is ${message}`)));
-    }).join(",")})`;
-  }
+  // Read by its fields' order, which another database may have otherwise. The engine refuses a parameter of one.
+  if (t.kind === "struct") return fail(`a row value of ${t.label ?? "no type"}, which Postgres reads by position: take it in a ::row, which goes by its fields' names.`);
   if (t.kind === "range") return rangeText(t, v, fail);
   if (t.kind === "multirange") {
     if (!Array.isArray(v)) return fail(`${bareName(t) || "a multirange"}, an array of ranges; got ${describe(v)}.`);

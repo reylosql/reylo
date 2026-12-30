@@ -490,10 +490,11 @@ fn value_type(e: &Expr, names: Names) -> Option<ValueType> {
             match &v.value {
                 V::SingleQuotedString(_) => "varchar",
                 V::NationalStringLiteral(_) => "nvarchar",
+                // A hex literal (`crate::batch::parse`).
+                V::Number(n, _) if n.starts_with("0x") => "varbinary",
                 V::Number(n, _) if n.contains(['e', 'E']) => "float",
                 V::Number(n, _) if n.contains('.') => "numeric",
                 V::Number(_, _) => "int",
-                V::HexStringLiteral(_) => "varbinary",
                 _ => return None,
             }
             .into(),
@@ -872,7 +873,7 @@ mod tests {
         assert_eq!(typed("select id from t where k = cast(1 as float)", &[&k], None), Cardinality::Many);
         // `CONVERT` is a cast, and `HASHBYTES` a `varbinary`, over values fixed for the statement.
         let hash = [("hash", "binary")];
-        for value in ["hashbytes('SHA2_256', @p_1)", "convert(varbinary(32), @p_1, 2)", "try_convert(binary(32), hashbytes('MD5', @p_1))"] {
+        for value in ["0x0E", "hashbytes('SHA2_256', @p_1)", "convert(varbinary(32), @p_1, 2)", "try_convert(binary(32), hashbytes('MD5', @p_1))"] {
             assert_eq!(typed(&format!("select id from t where hash = {value}"), &[&hash], None), Cardinality::AtMostOne, "{value}");
         }
         for value in ["convert(int, @p_1)", "hashbytes('SHA2_256', other)", "convert(varbinary(32), other, 2)", "convert(varbinary(16), newid())", "dbo.hashbytes(@p_1)"] {

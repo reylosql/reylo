@@ -2070,7 +2070,7 @@ pub(crate) fn reads_only(e: &Expr, own: &mut dyn FnMut(&[ast::Ident]) -> bool) -
 /// is known not to be a BIT.
 ///
 /// So is any other BIT the statement computes, here or in a view, a derived table or a WITH query
-/// ([`computed_bit`]), but the largest or the smallest of a column ([`extreme`]).
+/// ([`computed_bit`]).
 fn bit_results(q: &Query, raw: &MysqlDescribe, views: Option<&Views>, host: &Host) -> Lazy<Vec<usize>> {
     const BIT: u32 = 16;
     let computed = |i: usize| computed_bit(&raw.columns[i], views);
@@ -2124,7 +2124,7 @@ fn bit_results(q: &Query, raw: &MysqlDescribe, views: Option<&Views>, host: &Hos
             }
             continue;
         };
-        if computed(i) && !extreme(e) {
+        if computed(i) {
             bits.push(i);
             continue;
         }
@@ -2166,23 +2166,14 @@ fn bit_results(q: &Query, raw: &MysqlDescribe, views: Option<&Views>, host: &Hos
 
 /// Whether a result column is a BIT the statement computes, which MySQL gives as the BIT's bytes or as
 /// its number in decimal digits, `65` for `b'01000001'`: the digits where `coalesce` or a window
-/// function makes it, and where the query keeps what any other expression makes (`nullif`, a scalar
-/// subquery) in a temporary table, to sort or group its rows or to compute a window (measured on
+/// function makes it, where the query keeps what any other expression makes (`nullif`, a scalar
+/// subquery) in a temporary table, to sort or group its rows or to compute a window, and where it groups
+/// the `max` or the `min` of a column it reads through a view, a derived table or a WITH query (measured on
 /// 8.4.11). The prepare names no schema for one, where it names the table's for a table's own column,
 /// read through a view, a derived table or a WITH query too. A host that reports no schema says only
 /// whether the column names a table that is no view.
 fn computed_bit(c: &crate::api::MysqlColumn, views: Option<&Views>) -> bool {
     c.r#type == 16 && !c.schema.as_deref().map_or_else(|| table_column(c, views), |schema| !schema.is_empty())
-}
-
-/// Whether `e` is the largest or the smallest of a column's values, which MySQL gives a BIT's bytes for
-/// wherever it stands, as it does for the column.
-pub(crate) fn extreme(e: &Expr) -> bool {
-    match e {
-        Expr::Nested(inner) => extreme(inner),
-        Expr::Function(f) => f.over.is_none() && matches!(builtin(f).as_str(), "max" | "min") && call_args(f).0.first().is_some_and(|e| matches!(e, Expr::Identifier(_) | Expr::CompoundIdentifier(_))),
-        _ => false,
-    }
 }
 
 /// Whether the statement's code, outside its strings, names and comments, calls IF or writes a
@@ -3672,7 +3663,7 @@ fn resolve(shape: &Shape, leaves: &Leaves, inside: bool) -> (Type, bool) {
         Shape::Column { probe, index } => match outcomes.get(*probe).and_then(|o| o.as_ref()).and_then(|o| o.columns.get(*index)) {
             Some(c) if plan.truths.contains(&(*probe, *index)) => (narrowed(Type::boolean(), *probe, *index), flagged(c)),
             // A BIT's bytes or its digits, written as a BIT's bytes ([`computed_bit`]).
-            Some(c) if computed_bit(c, Some(views)) && !plan.extremes.contains(&(*probe, *index)) => (Type::unknown(), flagged(c)),
+            Some(c) if computed_bit(c, Some(views)) => (Type::unknown(), flagged(c)),
             Some(c) => {
                 let at = |of: &[Vec<Option<Type>>]| of.get(*probe).and_then(|l| l.get(*index)).cloned().flatten();
                 let ty = at(labels).unwrap_or_else(|| unflagged(c, defined_type(c, Some(views), None), Some(views)));

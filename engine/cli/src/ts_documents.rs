@@ -117,7 +117,8 @@ fn scalar(t: &Value, reads: Reads<'_>) -> Value {
         "decimal" => return either(leaf("number", json!({ "decimal": true }), None), non_finite(json!({ "decimal": true }))),
         // A SQLite column, by what a client reads its declared type as: a REAL it could not store as an INTEGER stays a number.
         "union" if dialect == Dialect::Sqlite => match column.as_str() {
-            "bool" => return truth(),
+            // A table that isn't STRICT stores the text 'true' in a BOOLEAN column as text.
+            "bool" => return either(truth(), Some(leaf("string", json!({ "reads": { "column": "bool" } }), None))),
             "int8" => return leaf("number", json!({ "wide": true, "reads": "integer" }), None),
             "float" => return leaf("number", json!({ "fraction": true }), None),
             "int" => return leaf("number", json!({ "reads": "integer" }), None),

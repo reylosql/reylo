@@ -10,7 +10,7 @@ create_table.sql: none () -> {  }
 delete_all.sql: none () -> {  }
 describe.sql: many () -> { Field: varchar?, Type: text?, Null: varchar?, Key: enum?, Default: text?, Extra: varchar? }
 do_statement.sql: none () -> {  }
-double_quoted_key.sql: many () -> { o: json { id: int32, name: string } }
+double_quoted_key.sql: many () -> { o: json { id: int, name: varchar(≤20) } }
 double_quoted_string.sql: at_most_one () -> { id: int }
 drop_table.sql: none () -> {  }
 empty_second.sql: at_most_one (id: int32) -> { id: int }
@@ -69,7 +69,7 @@ unknown_table.sql: many () -> {  } !! reylo6: Table 'reylo_oracle_mysql_statemen
 update_all.sql: none () -> {  }
 use_database.sql: many () -> {  } !! reylo6: This command is not supported in the prepared statement protocol yet (ER_UNSUPPORTED_PS), so if it is a migration or a schema file, leave it out of the type check with "exclude" in tsconfig.json, as in "exclude": ["db/**"].
 user_variable_read.sql: at_most_one (id: int32) -> { x: unknown?, id: int }
-values_statement.sql: many () -> { column_0: bigint | int, column_1: varchar('a' | 'b') }
+values_statement.sql: many () -> { column_0: bigint(1 | 2), column_1: varchar('a' | 'b') }
 window_named.sql: many () -> { id: int, r: bigint }
 with_recursive_cte.sql: many () -> { i: bigint | int }
 with_statement.sql: many () -> { id: int }

@@ -79,7 +79,7 @@ const BUDGET: Record<string, readonly [minified: number, gzipped: number]> = {
   "libsql": [22800, 9900],
   "mariadb": [20800, 9000],
   "mariadb-hyperdrive": [22900, 10000],
-  "mssql": [24300, 10500],
+  "mssql": [24600, 10600],
   "mysql2": [20600, 9000],
   "mysql2-hyperdrive": [23000, 10000],
   "neon": [16500, 7400],
@@ -126,7 +126,7 @@ const DRIVER: Record<string, RegExp> = {
 };
 /** Text only a statement of some types, or a feature an app imports, brings. */
 const PIECE: Record<string, RegExp> = {
-  "money": /not the C locale's form/, "a row value": /whose field/, "a range": /is a bound, never null/, "pgvector": /pgvector/, "a date": /DateStyle/, "the live database's catalog": /pg_catalog\.pg_attribute/,
+  "money": /not the C locale's form/, "a range": /is a bound, never null/, "pgvector": /pgvector/, "a date": /DateStyle/, "the live database's catalog": /pg_catalog\.pg_attribute/,
   "js.codecs": /Temporal/, "JSON Schema": /multipleOf/, "clauses": /reylo_query/,
 };
 const held = (text: string, parts: Record<string, RegExp>) => Object.entries(parts).flatMap(([part, marker]) => (marker.test(text) ? [part] : []));

@@ -90,7 +90,7 @@ test("a geometric type is an object of its fields, declared and decoded alike, a
   }
 });
 
-test("a Postgres row value is an object of its fields, each decoded and bound as a column of its type is", () => {
+test("a Postgres row value is an object of its fields, each decoded as a column of its type is", () => {
   const address = record([field("street", pg("text"), true), field("zip", pg("int4"), true), field("tags", array(pg("text")), true), field("at", pg("timestamptz"), true), field("spot", pg("point"), true), field("boxes", array(pg("box")), true)], "public.address");
   const kind = columnKind(address, "postgres");
   assert.equal(kind, '("public.address",["street","text"],["zip","int"],["tags","text[]"],["at","timestamptz"],["spot","point"],["boxes","box[]",";"])');
@@ -103,21 +103,8 @@ test("a Postgres row value is an object of its fields, each decoded and bound as
   assert.deepEqual(parseRow("()", 1), [null]);
   assert.deepEqual(textDecoder(`${kind}[]`)(`{${JSON.stringify(text)},NULL}`), [value, null]);
   assert.equal(renderType(address, "postgres"), "{ street: string | null; zip: number | null; tags: (string | null)[] | null; at: string | null; spot: { x: number; y: number } | null; boxes: ({ high: { x: number; y: number }; low: { x: number; y: number } } | null)[] | null }");
-  // Back as the text record_in reads: every field quoted, NULL empty, and a field left out NULL.
-  const literal = postgresLiteral(address, { ...value, tags: ["a", null], boxes: [{ high: { x: 3, y: 4 }, low: { x: 1, y: 2 } }] }, (m) => assert.fail(m));
-  assert.equal(literal, String.raw`("1 \"Main\", St","12345","{\"a\",NULL}","2026-10-20T08:00:00.000000Z","(1,2)","{\"(3,4),(1,2)\"}")`);
-  assert.equal(postgresLiteral(address, { zip: 1 }, (m) => assert.fail(m)), '(,"1",,,,)');
-  const refuse = (v: unknown, expected: RegExp) => assert.throws(() => postgresLiteral(address, v, (m) => { throw new TypeError(m); }), expected);
-  refuse("(x,1)", /^TypeError: public\.address, an object of its fields \(street, zip, tags, at, spot, boxes\); got "\(x,1\)"\.$/);
-  refuse({ stret: "x" }, /^TypeError: public\.address, which has no field "stret"; its fields are street, zip, tags, at, spot, boxes\.$/);
-  refuse({ spot: "(1,2)" }, /^TypeError: public\.address, whose field "spot" is a point, \{ x: number; y: number \}; got "\(1,2\)"\.$/);
-  // A composite with a `never` field refuses explicit null and any value; omission follows `optional`.
-  const optNever = record([field("a", pg("int4")), field("b", { kind: "never" }, false, true)], "public.opt_never");
-  assert.equal(postgresLiteral(optNever, { a: 1 }, (m) => assert.fail(m)), '("1",)');
-  assert.throws(() => postgresLiteral(optNever, { a: 1, b: null }, (m) => { throw new TypeError(m); }), /whose field "b" is never, which holds no value; got null/);
-  assert.throws(() => postgresLiteral(optNever, { a: 1, b: "x" }, (m) => { throw new TypeError(m); }), /whose field "b" is never, which holds no value; got "x"/);
-  const reqNever = record([field("a", pg("int4")), field("b", { kind: "never" })], "public.req_never");
-  assert.throws(() => postgresLiteral(reqNever, { a: 1 }, (m) => { throw new TypeError(m); }), /whose field "b" is never, which holds no value; got undefined/);
+  // Its text would go by the fields' places, so none is written.
+  assert.throws(() => postgresLiteral(address, value, (m) => { throw new TypeError(m); }), /^TypeError: a row value of public\.address, which Postgres reads by position: take it in a ::row, which goes by its fields' names\.$/);
 });
 
 test("a range is an object of its bounds and their brackets, each bound in its subtype's form, and goes back as the text it came from", () => {

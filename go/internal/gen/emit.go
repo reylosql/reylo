@@ -138,7 +138,7 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 	if p.target == pgx {
 		// What asks the connection something before the statement runs on it.
 		asks := ""
-		if rows := compositesIn(slices.Concat(q.desc.Params, slots)...); len(rows) > 0 {
+		if rows := compositesIn(slots...); len(rows) > 0 {
 			asks = "reyloRows{" + quoted(rows) + "}"
 		}
 		if slices.ContainsFunc(q.desc.Params, p.holdsMoney) {
@@ -477,8 +477,7 @@ func (m *mapper) bind(s Slot, goType, field string) string {
 	}
 	if m.wired(t) {
 		m.pkg.uses["reyloArg"] = true
-		arg := fmt.Sprintf("reyloArg(%s, %s)", field, m.writeAs(t, goType))
-		return m.row(s, arg)
+		return fmt.Sprintf("reyloArg(%s, %s)", field, m.writeAs(t, goType))
 	}
 	switch {
 	case t.Kind == "json" && strings.TrimPrefix(goType, "*") != "json.RawMessage" && nullable:
@@ -500,7 +499,7 @@ func (m *mapper) bind(s Slot, goType, field string) string {
 			}
 			doc = fmt.Sprintf("reyloRowArg(%q, %s)", where, field)
 		}
-		return m.row(s, doc)
+		return doc
 	}
 	if c := m.pkg.codec(t); strings.HasPrefix(c, civilPath+".") {
 		if m.pkg.dialect != "sqlserver" && c == civilPath+".Date" {
@@ -673,16 +672,6 @@ func (m *mapper) sqlMember(t *Type, goType, field string) string {
 // t has one: MySQL takes a number for the label at its place, and drops one it doesn't know with a warning.
 func (m *mapper) checkLabels(goType string, t *Type) {
 	m.pkg.labels[m.pkg.canonical(strings.TrimLeft(goType, "*[]"))] = t.Values
-}
-
-// row is a parameter's bound value arg, told which composite types it holds, whose fields the database is
-// asked for before it is sent.
-func (m *mapper) row(s Slot, arg string) string {
-	labels := compositesIn(s)
-	if m.pkg.target != pgx || len(labels) == 0 {
-		return arg
-	}
-	return fmt.Sprintf("reyloRow{%q, %s, []string{%s}}", fmt.Sprintf("%s: parameter :%s", m.file.source, s.Name), arg, quoted(labels))
 }
 
 // quoted is names as Go strings, joined by commas.

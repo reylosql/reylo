@@ -227,8 +227,6 @@ fn in_document(ty: &Type, dialect: Dialect) -> Inside {
             // PostGIS writes a geometry through its cast to JSON, as GeoJSON: a TIN as a
             // GeometryCollection and a triangle as a Polygon.
             Kind::Geometry(_) if bare_name(ty) == "geometry" => Written(geojson()),
-            // A row whose columns were not read (a subquery's): an object of them.
-            Kind::Opaque if bare_name(ty) == "record" => Written(json!({"type": "object"})),
             // An object of any keys the statement builds.
             Kind::Map(_) if ty.label.is_none() => Parts,
             // An extension's type of no form the engine knows, which may have a cast to JSON, and a
@@ -1214,7 +1212,6 @@ mod tests {
         assert_eq!(Type::bytes().named("macaddr").json_schema(IN_JSON), json!({"type": "string"}));
         assert_eq!(Type::new(Kind::Duration(crate::types::DurationType { max: None, tick: None, infinity: true })).named("interval").json_schema(IN_JSON), json!({"type": "string"}));
         // A row whose columns were not read is an object of them; two keys of one name keep the last.
-        assert_eq!(Type::opaque("record").json_schema(IN_JSON), json!({"type": "object"}));
         let twice = Type::structure(vec![field("x", Type::string(), false), field("x", Type::integer(32), true)]);
         assert_eq!(twice.json_schema(IN_JSON)["properties"]["x"]["anyOf"][1], json!({"type": "null"}));
         assert_eq!(twice.json_schema(IN_JSON)["required"], json!(["x"]));

@@ -28,6 +28,6 @@ star.sql: at_most_one (org: int32, id: int32) -> { org_id: int, id: int, name: v
 star_keys.sql: at_most_one (org: int32, id: int32) -> { org_id: int, id: int, name: varchar(≤20), seats: int }
 star_keys_left.sql: many (org: int32, id: int32) -> { org_id: int, id: int, name: varchar(≤20), email: varchar(≤20)? }
 subquery.sql: at_most_one (org: int32, id: int32) -> { name: varchar(≤20), n: bigint }
-view.sql: at_most_one (org: int32, id: int32) -> { name: varchar, seats: int }
-view_that_merges.sql: at_most_one (org: int32, id: int32) -> { name: varchar, seats: int | bigint }
+view.sql: at_most_one (org: int32, id: int32) -> { name: varchar(≤20), seats: int }
+view_that_merges.sql: at_most_one (org: int32, id: int32) -> { name: varchar(≤20), seats: int }
 with_query.sql: at_most_one (org: int32, id: int32) -> { name: varchar(≤20) }

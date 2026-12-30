@@ -63,6 +63,6 @@ subquery_row.sql: at_most_one (id: int32) -> { role: varchar(≤10) }
 union_key.sql: many (id: int32) -> { id: int, ci: varchar? }
 union_mixed.sql: many (id: int32) -> { id: int, ci: varchar? }
 union_padded.sql: at_most_one (id: int32) -> { id: int }
-viewed.sql: at_most_one (id: int32) -> { id: int, k: int | bigint }
-viewed_bin.sql: many (id: int32) -> { id: int, k: int | bigint }
+viewed.sql: at_most_one (id: int32) -> { id: int, k: int }
+viewed_bin.sql: many (id: int32) -> { id: int, k: int }
 with_query.sql: at_most_one (id: int32) -> { id: int, k: int }

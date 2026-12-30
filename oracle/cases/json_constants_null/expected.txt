@@ -1,20 +1,20 @@
-aggregates.sql: one () -> { texts: jsonb null[]?, held: jsonb { *: null }?, kept: json null[]?, docs: jsonb ({ id: int32, none: null })[]? }
-casts.sql: one () -> { kept: jsonb { int: null, text: null, numeric: null, bool: null, varchar: null, collated: null }, others: jsonb { cut: string?, date: postgres-date?, jsonb: any, null: any, code: string?, chosen: 1? } }
-discriminated.sql: many () -> { method: jsonb { kind: 'card', last4: string?, iban: null } | { kind: 'bank', last4: null, iban: string? } }
-edited.sql: many () -> { doc: jsonb { a: 1, code: null }, less: jsonb { b: null }, filled: jsonb { a: int32? } }
-fallback.sql: many () -> { next: jsonb { n: int32 } | { n: null } }
-left_out.sql: many () -> { stripped: jsonb { b: 1, c: {} }, items: jsonb { a: [1, null] }, object: jsonb { b: int32, c: { d: null } }, empty: json {}, written: json { a: null } }
-left_out_aggregates.sql: one () -> { items: json never[]?, strict: jsonb never[]?, held: jsonb {}?, standard: json {}?, stripped: jsonb {}? }
-left_out_branches.sql: many () -> { method: jsonb { kind: 'card', last4?: string } | { kind: 'bank' } }
-left_out_items.sql: many () -> { one: json [1], none: json never[], some: json int32[], id: json [int32] }
-left_out_repeated.sql: many () -> { last: jsonb, nested: jsonb { in: any }, absent: jsonb }
-not_null.sql: many () -> { method: jsonb { kind: 'card', code: string } | { kind: 'bank', code: null }, doc: jsonb { id: int32, code: string } | { id: int32, code: null } }
-of_column.sql: many () -> { doc: jsonb { n: null }, whole: jsonb { n: null }, n: int4?, bare: text(¬NUL)? }
-param.sql: many (1: int4, 2: text(¬NUL), 3: text(¬NUL)) -> { doc: jsonb { a: int32?, b: any, c: string?, none: null } }
-rollup.sql: many () -> { doc: jsonb { kind: string?, none: null, n: int64? }? }
-same_keys.sql: many () -> { doc: jsonb { id: int32, last4: string? }, first: jsonb { n: int32? }, nested: jsonb { kind: string, of: [int32?] } }
-scalar_case.sql: many () -> { doc: jsonb { never: null, some: int32?, state: 'on'?, first: int32? } }
-tested.sql: one () -> { filtered: jsonb null[]?, collated: jsonb ({ a: null })[]? }
-three_kinds.sql: many () -> { method: jsonb { kind: 'card', last4: string? } | { kind: 'bank' | 'cash', last4: null } }
-through_with.sql: many () -> { method: jsonb { kind: 'card', last4: string? } | { kind: 'bank', last4: null }, nested: jsonb { of: { kind: 'card', last4: string? } | { kind: 'bank', last4: null } } }
-tuple.sql: many () -> { pair: jsonb [1, null], list: json [null, int32], lone: jsonb [null], kept: json [1, null] }
+aggregates.sql: one () -> { texts: jsonb null?[]?, held: jsonb map(string => null?)?, kept: json null?[]?, docs: jsonb ({ id: int4, none: null? })[]? }
+casts.sql: one () -> { kept: jsonb { int: null?, text: null?, numeric: null?, bool: null?, varchar: null?, collated: null? }, others: jsonb { cut: varchar(≤2, ¬NUL)?, date: date?, jsonb: jsonb?, null: jsonb?, code: text(¬NUL)?, chosen: int4(1)? } }
+discriminated.sql: many () -> { method: jsonb { kind: text(¬NUL, 'card'), last4: text(¬NUL)?, iban: null? } | { kind: text(¬NUL, 'bank'), last4: null?, iban: text(¬NUL)? } }
+edited.sql: many () -> { doc: jsonb { a: int4(1), code: null? }, less: jsonb { b: null? }, filled: jsonb { a: int4? } }
+fallback.sql: many () -> { next: jsonb { n: int4 } | { n: null? } }
+left_out.sql: many () -> { stripped: jsonb { b: int4(1), c: {  } }, items: jsonb { a: (int4(1), null?) }, object: jsonb { b: int4, c: { d: null? } }, empty: json {  }, written: json { a: null? } }
+left_out_aggregates.sql: one () -> { items: json never[]?, strict: jsonb never[]?, held: jsonb {  }?, standard: json {  }?, stripped: jsonb {  }? }
+left_out_branches.sql: many () -> { method: jsonb { kind: text(¬NUL, 'card'), last4?: text(¬NUL) } | { kind: text(¬NUL, 'bank') } }
+left_out_items.sql: many () -> { one: json (int4(1)), none: json never[], some: json int4[..2], id: json (int4) }
+left_out_repeated.sql: many () -> { last: jsonb, nested: jsonb { in: json? }, absent: jsonb }
+not_null.sql: many () -> { method: jsonb { kind: text(¬NUL, 'card'), code: text(¬NUL) } | { kind: text(¬NUL, 'bank'), code: null? }, doc: jsonb { id: int4, code: text(¬NUL) } | { id: int4, code: null? } }
+of_column.sql: many () -> { doc: jsonb { n: null? }, whole: jsonb { n: null? }, n: int4?, bare: text(¬NUL)? }
+param.sql: many (1: int4, 2: text(¬NUL), 3: text(¬NUL)) -> { doc: jsonb { a: int4?, b: json?, c: text(¬NUL)?, none: null? } }
+rollup.sql: many () -> { doc: jsonb { kind: text(¬NUL)?, none: null?, n: int8? }? }
+same_keys.sql: many () -> { doc: jsonb { id: int4, last4: text(¬NUL)? }, first: jsonb { n: int4? }, nested: jsonb { kind: text(¬NUL), of: (int4?) } }
+scalar_case.sql: many () -> { doc: jsonb { never: null?, some: int4?, state: text(¬NUL, 'on')?, first: int4? } }
+tested.sql: one () -> { filtered: jsonb null?[]?, collated: jsonb ({ a: null? })[]? }
+three_kinds.sql: many () -> { method: jsonb { kind: text(¬NUL, 'card'), last4: text(¬NUL)? } | { kind: text(¬NUL, 'bank' | 'cash'), last4: null? } }
+through_with.sql: many () -> { method: jsonb { kind: text(¬NUL, 'card'), last4: text(¬NUL)? } | { kind: text(¬NUL, 'bank'), last4: null? }, nested: jsonb { of: { kind: text(¬NUL, 'card'), last4: text(¬NUL)? } | { kind: text(¬NUL, 'bank'), last4: null? } } }
+tuple.sql: many () -> { pair: jsonb (int4(1), null?), list: json (null?, int4), lone: jsonb (null?), kept: json (int4(1), null?) }

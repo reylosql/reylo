@@ -1,28 +1,28 @@
-arrayagg_over_groups.sql: many () -> { o: json number(decimal)[] }
-beside_columns.sql: many () -> { store: int, total: decimal, o: json { total: number(decimal), ids: int32[] } }
-beside_wildcard.sql: many () -> { id: int, name: varchar(≤20), o: json { total: number(decimal), paid: number(decimal)? } }
-bits.sql: many () -> { o: json { b: mysql-bit, any: uint64 } }
+arrayagg_over_groups.sql: many () -> { o: json decimal[] }
+beside_columns.sql: many () -> { store: int, total: decimal, o: json { total: decimal, ids: int[] } }
+beside_wildcard.sql: many () -> { id: int, name: varchar(≤20), o: json { total: decimal, paid: decimal? } }
+bits.sql: many () -> { o: json { b: bit(boolean[4]), any: bigint } }
 derived.sql: many () -> { o: json? }
-distinct_argument.sql: many () -> { o: json { kinds: number(decimal), paid: number(decimal)? } }
-expression_argument.sql: many () -> { o: json { value: number(decimal), next: int64? } }
-grouped.sql: many () -> { o: json { total: number(decimal), mean: number(decimal), low: mysql-datetime, high: number(double), paid: number(decimal)?, n: int64 } }
-guarded.sql: many () -> { o: json { paid: number(decimal), total: number(decimal) } }
-having_row.sql: at_most_one () -> { o: json { total: number(decimal), paid: number(decimal)? } }
-having_value.sql: many () -> { o: json { paid: number(decimal), top: number(decimal) } }
-json_null.sql: many () -> { o: json { d: any } }
-left_joined.sql: many () -> { o: json { name: string, total: number(decimal)?, last: mysql-datetime? } }
-left_joined_tested.sql: many () -> { o: json { name: string, total: number(decimal) } }
-merged_constant.sql: many () -> { o: json { m: int32? } }
-nested.sql: many () -> { o: json { range: { low: int32, high: int32 }, ids: ({ id: int32, amt: number(decimal)? })[] } }
-no_from.sql: one () -> { o: json { n: number(decimal), x: null } }
+distinct_argument.sql: many () -> { o: json { kinds: decimal, paid: decimal? } }
+expression_argument.sql: many () -> { o: json { value: decimal, next: bigint? } }
+grouped.sql: many () -> { o: json { total: decimal, mean: decimal, low: datetime, high: double, paid: decimal?, n: bigint } }
+guarded.sql: many () -> { o: json { paid: decimal, total: decimal } }
+having_row.sql: at_most_one () -> { o: json { total: decimal, paid: decimal? } }
+having_value.sql: many () -> { o: json { paid: decimal, top: decimal } }
+json_null.sql: many () -> { o: json { d: json? } }
+left_joined.sql: many () -> { o: json { name: varchar(≤20), total: decimal?, last: datetime? } }
+left_joined_tested.sql: many () -> { o: json { name: varchar(≤20), total: decimal } }
+merged_constant.sql: many () -> { o: json { m: int | bigint? } }
+nested.sql: many () -> { o: json { range: { low: int | bigint, high: int | bigint }, ids: ({ id: int, amt: decimal(12,2)? })[] } }
+no_from.sql: one () -> { o: json { n: decimal, x: null? } }
 outer_aggregate.sql: many () -> { o: json? }
-parameter.sql: many (p: int32) -> { o: json { p: int64?, total: number(decimal) } }
-rollup.sql: many () -> { o: json { store: int32?, total: number(decimal)? } }
-scalar_subquery.sql: many () -> { id: int, o: json { total: number(decimal)? } }
-scalar_subquery_grouped.sql: many () -> { id: int, o: json { total: number(decimal)? }? }
-ungrouped.sql: one () -> { o: json { total: number(decimal)? } }
+parameter.sql: many (p: int32) -> { o: json { p: bigint?, total: decimal } }
+rollup.sql: many () -> { o: json { store: int?, total: decimal? } }
+scalar_subquery.sql: many () -> { id: int, o: json { total: decimal? } }
+scalar_subquery_grouped.sql: many () -> { id: int, o: json { total: decimal? }? }
+ungrouped.sql: one () -> { o: json { total: decimal? } }
 union_arms.sql: many () -> { o: json? }
-volatile_view.sql: many () -> { o: json { paid: number(decimal)? } }
-where_tested.sql: many () -> { o: json { paid: number(decimal) } }
-window.sql: many () -> { o: json { running: number(decimal)?, own: number(decimal) } }
+volatile_view.sql: many () -> { o: json { paid: decimal? } }
+where_tested.sql: many () -> { o: json { paid: decimal } }
+window.sql: many () -> { o: json { running: decimal?, own: decimal } }
 with_left_joined.sql: many () -> { id: int, o: json? }

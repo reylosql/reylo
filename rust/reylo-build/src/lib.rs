@@ -550,9 +550,6 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
             })?
         };
         let (shape, borrowed) = types.param(&param.ty, param.nullable, &param.name)?;
-        if matches!(shape.innermost().1, types::Leaf::Composite) {
-            return Err(syn::Error::new(span, types.whole_row(&param.ty, &param.name)));
-        }
         if expression && matches!(shape.innermost().1, types::Leaf::Structured { .. }) {
             return Err(syn::Error::new(span, format!("use `#[reylo::sqlx::sql]` for the structured parameter `{}` so its input type has a name", param.name)));
         }

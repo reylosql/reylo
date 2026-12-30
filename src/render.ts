@@ -267,7 +267,8 @@ function scalar(t: EngineType, reads: Reads): unknown {
     // A SQLite column, by what a client reads its declared type as: a REAL it could not store as an INTEGER stays a number.
     case "union":
       if (dialect !== "sqlite") break;
-      if (kind === "bool") return truth();
+      // A table that isn't STRICT stores the text 'true' in a BOOLEAN column as text.
+      if (kind === "bool") return { anyOf: [truth(), leaf("string", { reads: { column: kind } })] };
       if (kind === "int8") return leaf("number", { wide: true, reads: "integer" });
       if (kind === "float") return leaf("number", { fraction: true });
       if (kind === "int") return leaf("number", { reads: "integer" });
@@ -849,9 +850,7 @@ export function renderParamType(t: EngineType, dialect: Dialect = "postgres", in
     const record = t.kind === "struct" ? t : t.kind === "array" && t.element.type.kind === "struct" ? t.element.type : undefined;
     if (record !== undefined) {
       const fields = namedFields(record).map((f) => {
-        // A JSON array inside a member is read as one more dimension, so a jsonb[] member's element is any JSON but an array (src/rows.ts).
-        const element = f.type.kind === "array" && dialect === "postgres" && columnKind(f.type, dialect) === "json[]" && f.type.element.type.kind === "json" ? f.type.element.type : undefined;
-        const type = element ? `(Exclude<${renderParamType(element, dialect, true, undefined, codecs)}, readonly unknown[]> | null)[]` : renderParamType(f.type, dialect, true, undefined, codecs);
+        const type = renderParamType(f.type, dialect, true, undefined, codecs);
         return `${ident(f.name)}${f.optional ? "?" : ""}: ${f.nullable ? orNull(type) : type}`;
       });
       const row = fields.length ? `{ ${fields.join("; ")} }` : "Record<never, never>";

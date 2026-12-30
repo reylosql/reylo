@@ -15,7 +15,7 @@ import { engine as loadEngine, type EngineIo } from "../src/engine.ts";
 import { marksOf, sqlModule } from "../src/loader.ts";
 import { connect, createServer, type AddressInfo, type Socket } from "node:net";
 import { closeSessions, DRIVERS, driver, handWritten, MODULE, MYSQL, mysqlDatabase, mysqlLive, pgLive, plain, postgresDatabase, sqliteWasm } from "./helpers.ts";
-import { bunSql, mariadbPool, mariadbRows, mysql2Pool, mysqlRows, neonSql, pgPool, pgPromise, postgresJsSql, rowType } from "./stand-ins.ts";
+import { bunSql, mariadbPool, mariadbRows, mysql2Pool, mysqlRows, neonSql, pgPool, pgPromise, postgresJsSql } from "./stand-ins.ts";
 
 // Each fake client records what execute handed it and answers the way its driver does; the
 // driver behaviour each one copies was checked against the real package (lab/driver-matrix).
@@ -234,13 +234,19 @@ test("a JSON parameter's NaN, infinities and -0 go in as each database's JSON re
   assert.equal(seen.length, 2);
 });
 
-test("postgres: a json field of a row value holds -0 and refuses NaN and the infinities as a JSON parameter does, and a value of no type the run time knows keeps -0", async () => {
+test("postgres: a row value is refused, which Postgres reads by position, and a value of no type the run time knows keeps -0", async () => {
   const seen: unknown[][] = [];
-  const client = pgPool(async (text: string, values?: unknown[]) => rowType(text, "event", ["id", "meta"]) ?? (seen.push(values!), { rows: [] }));
-  const q: QueryModule<"postgres"> = { dialect: "postgres", sql: "select :e::event, :u", params: ["e", "u"], inputs: { e: { type: record([field("id", pgType("int4")), field("meta", pgType("jsonb"))], "public.event") }, u: { type: { kind: "unknown" } } } };
-  await execute(client, q, { e: { id: 1, meta: { z: -0 } }, u: -0 });
-  assert.deepEqual(seen, [[String.raw`("1","{\"z\":-0}")`, "-0"]]);
-  await assert.rejects(Promise.resolve().then(() => execute(client, q, { e: { id: 1, meta: { score: Infinity } }, u: 0 })), /Infinity, which JSON holds no number for/);
+  const client = pgPool(async (_: string, values?: unknown[]) => (seen.push(values!), { rows: [] }));
+  const unknown: QueryModule<"postgres"> = { dialect: "postgres", sql: "select :u", params: ["u"], inputs: { u: { type: { kind: "unknown" } } } };
+  await execute(client, unknown, { u: -0 });
+  assert.deepEqual(seen, [["-0"]]);
+  // The engine refuses one, so only a query defined by hand can say it takes one.
+  const event = record([field("id", pgType("int4"))], "public.event");
+  for (const type of [event, array(event)]) {
+    const q: QueryModule<"postgres"> = { dialect: "postgres", sql: "select :e", params: ["e"], inputs: { e: { type } } };
+    await assert.rejects(Promise.resolve().then(() => execute(client, q, { e: type === event ? { id: 1 } : [{ id: 1 }] })), /row value of public\.event, which Postgres reads by position: take it in a ::row/);
+  }
+  assert.equal(seen.length, 1);
 });
 
 test("NaN and the infinities go only where the database holds them: MySQL holds neither, SQLite no NaN, which its drivers bind as NULL, and a Postgres numeric with a precision no infinity", async () => {
@@ -522,19 +528,19 @@ test("postgres: an array parameter tells its levels from its elements by the ele
   await assert.rejects(execute(client as never, q, { v: [[null, null], [[1], [2]]], s: [], g: [], m: [], b: [], i: [], j: [] }) as Promise<unknown>, /Parameter "v" is an array whose elements may not be null, and the element at \[0\]\[0\] is/);
 });
 
-test("postgres: a float of -0 goes as the text -0, which pg, postgres.js, PGlite and Neon would write as 0, alone and inside an array, a vector or a row value; every other float as the number it is", async () => {
+test("postgres: a float of -0 goes as the text -0, which pg, postgres.js, PGlite and Neon would write as 0, alone and inside an array or a vector; every other float as the number it is", async () => {
   const seen: unknown[][] = [];
-  const client = pgPool(async (text, values) => rowType(text, "embedding", ["v"]) ?? (seen.push(values), { rows: [] }));
+  const client = pgPool(async (text, values) => (seen.push(values), { rows: [] }));
   const floats: QueryModule<"postgres"> = {
     dialect: "postgres",
-    sql: "select :f8::float8, :f4::float4, :a::float8[], :v::vector, :vs::vector[], :e::embedding, :n::int",
-    params: ["f8", "f4", "a", "v", "vs", "e", "n"],
-    inputs: { f8: { type: pgType("float8") }, f4: { type: pgType("float4") }, a: { type: array(pgType("float8")) }, v: { type: pgType("vector") }, vs: { type: array(pgType("vector")) }, e: { type: record([field("v", pgType("vector"))], "public.embedding") }, n: { type: pgType("int4") } },
+    sql: "select :f8::float8, :f4::float4, :a::float8[], :v::vector, :vs::vector[], :n::int",
+    params: ["f8", "f4", "a", "v", "vs", "n"],
+    inputs: { f8: { type: pgType("float8") }, f4: { type: pgType("float4") }, a: { type: array(pgType("float8")) }, v: { type: pgType("vector") }, vs: { type: array(pgType("vector")) }, n: { type: pgType("int4") } },
   };
-  await execute(client, floats, { f8: -0, f4: -0, a: [[-0, 1.5], [0, -0]], v: [1, -0], vs: [[-0]], e: { v: [-0, 2] }, n: -0 });
-  assert.deepEqual(seen, [["-0", "-0", '{{"-0","1.5"},{"0","-0"}}', "[1,-0]", '{"[-0]"}', '("[-0,2]")', -0]]);
-  await execute(client, floats, { f8: 1.5, f4: 0, a: [2.5, 0], v: [0.5, 0], vs: [[1e-7]], e: { v: [3] }, n: 0 });
-  assert.deepEqual(seen.at(-1), [1.5, 0, '{"2.5","0"}', "[0.5,0]", '{"[1e-7]"}', '("[3]")', 0]);
+  await execute(client, floats, { f8: -0, f4: -0, a: [[-0, 1.5], [0, -0]], v: [1, -0], vs: [[-0]], n: -0 });
+  assert.deepEqual(seen, [["-0", "-0", '{{"-0","1.5"},{"0","-0"}}', "[1,-0]", '{"[-0]"}', -0]]);
+  await execute(client, floats, { f8: 1.5, f4: 0, a: [2.5, 0], v: [0.5, 0], vs: [[1e-7]], n: 0 });
+  assert.deepEqual(seen.at(-1), [1.5, 0, '{"2.5","0"}', "[0.5,0]", '{"[1e-7]"}', 0]);
 });
 
 test("postgres: an hstore parameter takes an object of its keys, written as the text hstore reads; an array of them as an array of those texts", async () => {
