@@ -88,8 +88,8 @@ fn write_halfvec(values: &[f16], buf: &mut Vec<u8>) -> Result<(), BoxDynError> {
     Ok(())
 }
 
-/// The text sqlx reads some results in: `[1,2.5,-3]`, which pgvector writes as the shortest text that reads
-/// back as the same f32, or as the same half, which an f32 holds exactly.
+// The text sqlx reads some results in: `[1,2.5,-3]`, which pgvector writes as the shortest text that reads
+// back as the same f32, or as the same half, which an f32 holds exactly.
 on_sqlx!(PgVector, "vector", "_vector", |text| Ok(PgVector(parse(text, "vector")?)));
 on_sqlx!(PgHalfVector, "halfvec", "_halfvec", |text| Ok(PgHalfVector(halves(text)?)));
 on_sqlx!(PgVectorText, "vector", "_vector");

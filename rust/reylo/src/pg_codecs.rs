@@ -12,11 +12,11 @@ use std::fmt::Write as _;
 /// their text form, which `$text` does; one with none is only bound.
 #[cfg(feature = "_sqlx")]
 macro_rules! on_sqlx {
-    ($([$($generic:tt)*])? $ty:ty, $ty_is:expr, $array:expr, |$text:ident| $read:expr) => {
-        $crate::pg_codecs::on_sqlx!($([$($generic)*])? $ty, $ty_is, $array);
+    ([$($generic:tt)*] $ty:ty, $ty_is:expr, $array:expr, |$text:ident| $read:expr) => {
+        $crate::pg_codecs::on_sqlx!([$($generic)*] $ty, $ty_is, $array);
         const _: () = {
             use crate::sqlx::postgres::{PgValueFormat, PgValueRef, Postgres};
-            impl<'r, $($($generic)*)?> crate::sqlx::Decode<'r, Postgres> for $ty {
+            impl<'r, $($generic)*> crate::sqlx::Decode<'r, Postgres> for $ty {
                 fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
                     match value.format() {
                         PgValueFormat::Binary => Self::decode_pg_binary(value.as_bytes()?, 0),
@@ -29,14 +29,14 @@ macro_rules! on_sqlx {
             }
         };
     };
-    ($([$($generic:tt)*])? $ty:ty, $ty_is:expr, $array:expr) => {
+    ([$($generic:tt)*] $ty:ty, $ty_is:expr, $array:expr) => {
         const _: () = {
             use crate::pg_binary::unwrap_domain;
             use crate::pg_codecs::Named;
             use crate::sqlx::postgres::{PgArgumentBuffer, PgHasArrayType, PgTypeInfo, PgTypeKind, Postgres};
             use crate::sqlx::{encode::IsNull, Encode, Type};
 
-            impl$(<$($generic)*>)? Type<Postgres> for $ty {
+            impl<$($generic)*> Type<Postgres> for $ty {
                 fn type_info() -> PgTypeInfo {
                     Named::one(&$ty_is)
                 }
@@ -44,7 +44,7 @@ macro_rules! on_sqlx {
                     Named::is(&$ty_is, unwrap_domain(ty))
                 }
             }
-            impl$(<$($generic)*>)? PgHasArrayType for $ty {
+            impl<$($generic)*> PgHasArrayType for $ty {
                 fn array_type_info() -> PgTypeInfo {
                     Named::array(&$ty_is, $array)
                 }
@@ -53,12 +53,15 @@ macro_rules! on_sqlx {
                     Named::is_array(&$ty_is, $array, ty) || matches!(ty.kind(), PgTypeKind::Array(of) if Self::compatible(of))
                 }
             }
-            impl$(<$($generic)*>)? Encode<'_, Postgres> for $ty {
+            impl<$($generic)*> Encode<'_, Postgres> for $ty {
                 fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
                     self.write_pg(PgType::OTHER, buf).map(|()| IsNull::No)
                 }
             }
         };
+    };
+    ($($codec:tt)*) => {
+        $crate::pg_codecs::on_sqlx!([] $($codec)*);
     };
 }
 #[cfg(not(feature = "_sqlx"))]

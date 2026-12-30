@@ -288,7 +288,8 @@ mod on_sqlx {
     select p.oid, p.typbasetype, p.typelem, a.names, a.types from t join pg_catalog.pg_type p on p.oid = t.oid cross join lateral (
       select coalesce(array_agg(a.attname::text order by a.attnum), '{}') as names, coalesce(array_agg(a.atttypid order by a.attnum), '{}') as types
       from pg_catalog.pg_attribute a where p.typrelid <> 0 and a.attrelid = p.typrelid and a.attnum > 0 and not a.attisdropped
-    ) a";
+    ) a
+    order by p.oid = $1::regtype desc";
         type Known = (Oid, Oid, Oid, Vec<String>, Vec<Oid>);
         let rows: Vec<Known> = sqlx::query_as(SQL).bind(name).fetch_all(db).await?;
         fn live(types: &HashMap<u32, &Known>, id: u32) -> Live {
@@ -300,7 +301,7 @@ mod on_sqlx {
             }
         }
         let types = rows.iter().map(|row| (row.0 .0, row)).collect();
-        // A union gives the type itself first.
+        // The type itself is the first.
         Ok(rows.first().map_or(Live::Other, |first| live(&types, first.0 .0)))
     }
 

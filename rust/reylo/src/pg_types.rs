@@ -31,6 +31,43 @@ pub struct PgRange<T> {
     pub end: Bound<T>,
 }
 
+impl<T> From<(Bound<T>, Bound<T>)> for PgRange<T> {
+    fn from((start, end): (Bound<T>, Bound<T>)) -> Self {
+        PgRange { start, end }
+    }
+}
+
+impl<T> From<std::ops::Range<T>> for PgRange<T> {
+    fn from(range: std::ops::Range<T>) -> Self {
+        PgRange { start: Bound::Included(range.start), end: Bound::Excluded(range.end) }
+    }
+}
+
+impl<T> From<std::ops::RangeFrom<T>> for PgRange<T> {
+    fn from(range: std::ops::RangeFrom<T>) -> Self {
+        PgRange { start: Bound::Included(range.start), end: Bound::Unbounded }
+    }
+}
+
+impl<T> From<std::ops::RangeInclusive<T>> for PgRange<T> {
+    fn from(range: std::ops::RangeInclusive<T>) -> Self {
+        let (start, end) = range.into_inner();
+        PgRange { start: Bound::Included(start), end: Bound::Included(end) }
+    }
+}
+
+impl<T> From<std::ops::RangeTo<T>> for PgRange<T> {
+    fn from(range: std::ops::RangeTo<T>) -> Self {
+        PgRange { start: Bound::Unbounded, end: Bound::Excluded(range.end) }
+    }
+}
+
+impl<T> From<std::ops::RangeToInclusive<T>> for PgRange<T> {
+    fn from(range: std::ops::RangeToInclusive<T>) -> Self {
+        PgRange { start: Bound::Unbounded, end: Bound::Included(range.end) }
+    }
+}
+
 /// A `point`.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub struct PgPoint {

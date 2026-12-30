@@ -278,7 +278,7 @@ impl Places {
     /// Finds each of the statement's columns in the first of its rows, by name, and holds it to its type.
     fn find(row: &Row, columns: &[Column]) -> Result<Places> {
         let found = row.columns();
-        let places = crate::find(found.iter().map(|column| column.name()), columns.iter().map(|column| column.name)).map_err(|(name, why)| column(name, why))?;
+        let places = crate::find(found.iter().map(|column| column.name()), columns.iter().map(|column| column.name)).map_err(|(name, why)| column(&name, why.unwrap_or("this database's result has no column of this name")))?;
         let places = Places(places);
         for (i, typed) in columns.iter().enumerate() {
             let ty = found[places.at(i)].type_();

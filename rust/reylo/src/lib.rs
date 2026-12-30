@@ -52,7 +52,8 @@ pub use exact::Exact;
 pub use row_order::PgSession;
 
 /// A value's error, as both drivers take one.
-type BoxError = Box<dyn std::error::Error + Send + Sync>;
+#[doc(hidden)]
+pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
 /// Queries on tokio-postgres 0.7: `reylo::tokio_postgres::query!` and `#[reylo::tokio_postgres::sql]`, as
 /// `reylo::sqlx`'s run on sqlx.
@@ -458,6 +459,7 @@ pub mod __private {
     }
 
     /// [`rows`] of a statement that first asks something of the database.
+    #[cfg(feature = "_sqlx")]
     pub fn rows_after<'e, T: Send + 'e>(rows: impl std::future::Future<Output = sqlx::Result<BoxStream<'e, sqlx::Result<T>>>> + Send + 'e) -> BoxStream<'e, sqlx::Result<T>> {
         Box::pin(futures_util::TryFutureExt::try_flatten_stream(rows))
     }
