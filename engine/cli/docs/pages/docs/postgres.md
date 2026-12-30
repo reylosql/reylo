@@ -117,7 +117,7 @@ In TypeScript, `.run()` returns the same value for a type on every driver. The e
 
 **Rust**
 
-In Rust, `#[reylo::sql]` writes these types:
+In Rust, `#[reylo::sqlx::sql]` writes these types:
 
 | SQL type | Rust |
 | --- | --- |
@@ -1003,6 +1003,8 @@ select o.id, u as buyer, point(1.5, -2) as pin
 from orders o
 join users u on u.id = o.user_id
 ```
+
+Fields are matched by name, so two databases can declare a type's fields in a different order. Restart your app after a migration that reorders them.
 
 Two fields of one row can't share a name, since JavaScript keeps only one of them. Rename one.
 

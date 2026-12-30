@@ -4,7 +4,7 @@ package db
 
 import (
 	"context"
-	"encoding/json"
+	"time"
 )
 
 const insertInvoicesSQL = "insert into invoices (`id`, `total`, `discount`, `due`, `sent_at`, `seen_at`) SELECT `invoices`.`id`, `invoices`.`total`, `invoices`.`discount`, `invoices`.`due`, `invoices`.`sent_at`, `invoices`.`seen_at` FROM (SELECT `reylo.j`.`reylo.n`, `reylo.j`.`id` AS `id`, `reylo.j`.`total` AS `total`, `reylo.j`.`discount` AS `discount`, `reylo.j`.`due` AS `due`, `reylo.j`.`sent_at` AS `sent_at`, `reylo.j`.`seen_at` AS `seen_at` FROM JSON_TABLE(?, '$[*]' COLUMNS (`reylo.n` FOR ORDINALITY, `id` bigint PATH '$.\"id\"' ERROR ON ERROR, `total` decimal(20,2) PATH '$.\"total\"' ERROR ON ERROR, `discount` decimal(20,2) PATH '$.\"discount\"' ERROR ON ERROR, `due` date PATH '$.\"due\"' ERROR ON ERROR, `sent_at` datetime(6) PATH '$.\"sent_at\"' ERROR ON ERROR, `seen_at` timestamp(6) PATH '$.\"seen_at\"' ERROR ON ERROR)) AS `reylo.j`) AS `invoices` ORDER BY `invoices`.`reylo.n`"
@@ -16,17 +16,28 @@ type InsertInvoicesQuery struct {
 
 // InsertInvoicesInvoice is each element of the parameter :invoices.
 type InsertInvoicesInvoice struct {
-	ID       int64        `json:"id"`
-	Total    json.Number  `json:"total"`
-	Discount *json.Number `json:"discount"`
-	Due      string       `json:"due"`
-	SentAt   string       `json:"sent_at"`
-	SeenAt   string       `json:"seen_at"`
+	ID       int64     `json:"id"`
+	Total    string    `json:"total"`
+	Discount *string   `json:"discount"`
+	Due      time.Time `json:"due"`
+	SentAt   string    `json:"sent_at"`
+	SeenAt   string    `json:"seen_at"`
+}
+
+func (r InsertInvoicesInvoice) reyloMembers() []reyloMember {
+	return []reyloMember{
+		{name: "id", value: r.ID},
+		{name: "total", value: r.Total},
+		{name: "discount", value: r.Discount, null: true},
+		{name: "due", value: reyloDayText(r.Due)},
+		{name: "sent_at", value: r.SentAt},
+		{name: "seen_at", value: r.SeenAt},
+	}
 }
 
 // Run runs the statement and returns the number of rows it changed.
 func (q InsertInvoicesQuery) Run(ctx context.Context, db DBTX) (int64, error) {
-	res, err := db.ExecContext(ctx, insertInvoicesSQL, reyloJSONArg(reyloOrEmpty(q.Invoices)))
+	res, err := db.ExecContext(ctx, insertInvoicesSQL, reyloRowsArg("insert_invoices.sql: parameter :invoices", reyloOrEmpty(q.Invoices), false))
 	if err != nil {
 		return 0, err
 	}

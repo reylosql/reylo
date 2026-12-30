@@ -35,17 +35,18 @@ type InsertInvoiceQuery struct {
 
 // Run runs the statement and returns the number of rows it changed.
 func (q InsertInvoiceQuery) Run(ctx context.Context, db DBTX) (int64, error) {
-	tag, err := db.Exec(ctx, insertInvoiceSQL, q.ID, q.Total, q.Discount, reyloOrEmpty(q.Parts), reyloWallClockArg(q.Due), reyloWallClockArg(q.Paid), reyloWallClockArg(q.SentAt), q.SeenAt, q.Opens, q.Term, q.Grace, q.IP, q.Net)
+	tag, err := db.Exec(ctx, insertInvoiceSQL, q.ID, q.Total, q.Discount, reyloOrEmpty(q.Parts), reyloWallClockArg(q.Due), reyloWallClockArg(q.Paid), reyloWallClockArg(q.SentAt), q.SeenAt, q.Opens, reyloArg(q.Term, reyloWriteInterval), reyloArg(q.Grace, reyloOrNull(reyloWriteInterval)), q.IP, q.Net)
 	if err != nil {
 		return 0, err
 	}
 	return tag.RowsAffected(), nil
 }
 
-// Queue adds the statement to a batch. Its result is there once the batch's results are closed.
+// Queue adds the statement to a batch. Its result is there once the batch's results are closed. pgx reads
+// the parameters as it sends the batch, so change nothing they point to before then.
 func (q InsertInvoiceQuery) Queue(b *pgx.Batch) *Queued[int64] {
 	r := new(Queued[int64])
-	b.Queue(insertInvoiceSQL, q.ID, q.Total, q.Discount, reyloOrEmpty(q.Parts), reyloWallClockArg(q.Due), reyloWallClockArg(q.Paid), reyloWallClockArg(q.SentAt), q.SeenAt, q.Opens, q.Term, q.Grace, q.IP, q.Net).Exec(func(tag pgconn.CommandTag) error {
+	b.Queue(insertInvoiceSQL, q.ID, q.Total, q.Discount, reyloOrEmpty(q.Parts), reyloWallClockArg(q.Due), reyloWallClockArg(q.Paid), reyloWallClockArg(q.SentAt), q.SeenAt, q.Opens, reyloArg(q.Term, reyloWriteInterval), reyloArg(q.Grace, reyloOrNull(reyloWriteInterval)), q.IP, q.Net).Exec(func(tag pgconn.CommandTag) error {
 		r.value, r.done = tag.RowsAffected(), true
 		return nil
 	})

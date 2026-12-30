@@ -6,7 +6,6 @@ import (
 	"context"
 	"database/sql"
 	"fmt"
-	"time"
 
 	"cloud.google.com/go/civil"
 	"github.com/shopspring/decimal"
@@ -30,7 +29,7 @@ type GetInvoiceRow struct {
 	Paid     *civil.Date      `json:"paid"`
 	SentAt   civil.DateTime   `json:"sent_at"`
 	OpenedAt *civil.DateTime  `json:"opened_at"`
-	SeenAt   time.Time        `json:"seen_at"`
+	SeenAt   civil.DateTime   `json:"seen_at"`
 	Doc      GetInvoiceDoc    `json:"doc"`
 }
 
@@ -52,7 +51,7 @@ func (q GetInvoiceQuery) Run(ctx context.Context, db DBTX) (*GetInvoiceRow, erro
 }
 
 func scanGetInvoiceRow(rows *sql.Rows) (r GetInvoiceRow, err error) {
-	if err = reyloScanNamed(rows, []string{"id", "total", "discount", "due", "paid", "sent_at", "opened_at", "seen_at", "doc"}, &r.ID, &r.Total, &r.Discount, &r.Due, &r.Paid, reyloScanInto(&r.SentAt, reyloParseCivilDateTime), reyloScanIntoNull(&r.OpenedAt, reyloParseCivilDateTime), reyloScanInto(&r.SeenAt, reyloParseTime), reyloScanInto(&r.Doc, reyloParseJSON[GetInvoiceDoc])); err != nil {
+	if err = reyloScanNamed(rows, []string{"id", "total", "discount", "due", "paid", "sent_at", "opened_at", "seen_at", "doc"}, &r.ID, &r.Total, &r.Discount, reyloScanInto(&r.Due, reyloParseCivilDate), reyloScanIntoNull(&r.Paid, reyloParseCivilDate), reyloScanInto(&r.SentAt, reyloParseCivilDateTime), reyloScanIntoNull(&r.OpenedAt, reyloParseCivilDateTime), reyloScanInto(&r.SeenAt, reyloParseCivilDateTime), reyloScanInto(&r.Doc, reyloParseJSON[GetInvoiceDoc])); err != nil {
 		err = fmt.Errorf("get_invoice.sql: %w", err)
 	}
 	return

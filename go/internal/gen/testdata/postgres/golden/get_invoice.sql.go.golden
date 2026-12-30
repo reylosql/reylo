@@ -57,7 +57,8 @@ func (q GetInvoiceQuery) Run(ctx context.Context, db DBTX) (*GetInvoiceRow, erro
 	return reyloAtMostOne(rows, scanGetInvoiceRow)
 }
 
-// Queue adds the statement to a batch. Its result is there once the batch's results are closed.
+// Queue adds the statement to a batch. Its result is there once the batch's results are closed. pgx reads
+// the parameters as it sends the batch, so change nothing they point to before then.
 func (q GetInvoiceQuery) Queue(b *pgx.Batch) *Queued[*GetInvoiceRow] {
 	r := new(Queued[*GetInvoiceRow])
 	b.Queue(getInvoiceSQL, q.ID).Query(func(rows pgx.Rows) error {
@@ -69,7 +70,7 @@ func (q GetInvoiceQuery) Queue(b *pgx.Batch) *Queued[*GetInvoiceRow] {
 }
 
 func scanGetInvoiceRow(row pgx.CollectableRow) (r GetInvoiceRow, err error) {
-	if err = reyloScanFields(row, []string{"id", "total", "discount", "parts", "due", "paid", "sent_at", "seen_at", "opens", "term", "grace", "ip", "net", "doc"}, &r.ID, &r.Total, &r.Discount, reyloFlat(&r.Parts), &r.Due, &r.Paid, &r.SentAt, &r.SeenAt, &r.Opens, &r.Term, &r.Grace, &r.IP, &r.Net, reyloScanInto(&r.Doc, reyloParseJSON[GetInvoiceDoc])); err != nil {
+	if err = reyloScanFields(row, []string{"id", "total", "discount", "parts", "due", "paid", "sent_at", "seen_at", "opens", "term", "grace", "ip", "net", "doc"}, &r.ID, &r.Total, &r.Discount, reyloFlat(&r.Parts), &r.Due, &r.Paid, &r.SentAt, &r.SeenAt, &r.Opens, reyloScanAs(&r.Term, reyloReadInterval), reyloScanAs(&r.Grace, reyloOrNil(reyloReadInterval)), &r.IP, &r.Net, reyloScanInto(&r.Doc, reyloParseJSON[GetInvoiceDoc])); err != nil {
 		err = fmt.Errorf("get_invoice.sql: %w", err)
 	}
 	return
