@@ -255,7 +255,7 @@ returning u.id, u.name, u.email
 
 </InferenceCard>
 
-For one optional field, use [a nullable parameter](/docs/typescript/inference#nullable-parameters) with `coalesce(:name::nullable(text), name)`. For `createMany` or batched upserts, unpack a JSON array with `jsonb_to_recordset()` for [bulk inserts](/docs?example=bulk-inserts#inference).
+For one optional field, use [a nullable parameter](/docs/typescript/inference#nullable-parameters) with `coalesce(:name::nullable(text), name)`. For `createMany` or batched upserts, unpack a JSON array with `jsonb_to_recordset()` for [bulk inserts](/docs/typescript/inference#bulk-inserts).
 
 ### Quick reference
 

@@ -238,7 +238,7 @@
       }
     },
     "create_users.sql": {
-      "159fd94cf81cd5ec": {
+      "3a652b554ac769f6": {
         "descriptor": {
           "params": [
             {
@@ -261,7 +261,53 @@
                       }
                     },
                     "required": [
-                      "name"
+                      "name",
+                      "email"
+                    ],
+                    "additionalProperties": true
+                  },
+                  "$schema": "https://json-schema.org/draft/2020-12/schema"
+                },
+                "label": "jsonb"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "none",
+            "columns": []
+          }
+        },
+        "rust": {
+          "params": "Query { users: Json<Vec<UsersItem>> }\n\npub struct UsersItem {\n    pub name: String,\n    pub email: Option<String>,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}",
+          "returns": "u64"
+        }
+      },
+      "6fd4a954ec732df1": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "users",
+              "type": {
+                "kind": "json",
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "email": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "name",
+                      "email"
                     ],
                     "additionalProperties": true
                   },
@@ -289,6 +335,62 @@
         "rust": {
           "params": "Query { users: Json<Vec<UsersItem>> }\n\npub struct UsersItem {\n    pub name: String,\n    pub email: Option<String>,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}",
           "returns": "Vec<{ id: i32 }>"
+        }
+      },
+      "c471ec474d5922aa": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "users",
+              "type": {
+                "kind": "array",
+                "element": {
+                  "type": {
+                    "kind": "struct",
+                    "fields": [
+                      {
+                        "name": "name",
+                        "type": {
+                          "kind": "string",
+                          "code_points": [
+                            [
+                              1,
+                              1114111
+                            ]
+                          ],
+                          "label": "text"
+                        }
+                      },
+                      {
+                        "name": "email",
+                        "type": {
+                          "kind": "string",
+                          "code_points": [
+                            [
+                              1,
+                              1114111
+                            ]
+                          ],
+                          "label": "text"
+                        },
+                        "nullable": true,
+                        "optional": true
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "none",
+            "columns": []
+          }
+        },
+        "rust": {
+          "params": "Query { users: Vec<User> }\n\npub struct User {\n    pub name: String,\n    pub email: Option<String>,\n}",
+          "returns": "u64"
         }
       }
     },
@@ -4038,7 +4140,51 @@
       }
     },
     "create_users.sql": {
-      "05b19db9ee7b07a7": {
+      "0ff73847a072d666": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "users",
+              "type": {
+                "kind": "array",
+                "element": {
+                  "type": {
+                    "kind": "struct",
+                    "fields": [
+                      {
+                        "name": "name",
+                        "type": {
+                          "kind": "string",
+                          "label": "text"
+                        }
+                      },
+                      {
+                        "name": "email",
+                        "type": {
+                          "kind": "string",
+                          "label": "varchar"
+                        },
+                        "nullable": true,
+                        "optional": true
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "none",
+            "columns": []
+          }
+        },
+        "rust": {
+          "params": "Query { users: Vec<User> }\n\npub struct User {\n    pub name: String,\n    pub email: Option<String>,\n}",
+          "returns": "u64"
+        }
+      },
+      "5761d6eaf2e91dbb": {
         "descriptor": {
           "params": [
             {
@@ -4061,7 +4207,8 @@
                       }
                     },
                     "required": [
-                      "name"
+                      "name",
+                      "email"
                     ],
                     "additionalProperties": true
                   },
@@ -5804,7 +5951,7 @@
       }
     },
     "create_users.sql": {
-      "8304e463c82bd1a0": {
+      "4482d57ad3260457": {
         "descriptor": {
           "params": [
             {
@@ -5827,7 +5974,8 @@
                       }
                     },
                     "required": [
-                      "name"
+                      "name",
+                      "email"
                     ],
                     "additionalProperties": true
                   },
@@ -5855,6 +6003,97 @@
         "rust": {
           "params": "Query { users: Json<Vec<UsersItem>> }\n\npub struct UsersItem {\n    pub name: String,\n    pub email: Option<String>,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}",
           "returns": "Vec<{ id: i64 }>"
+        }
+      },
+      "44c4f7894f53a6e0": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "users",
+              "type": {
+                "kind": "json",
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "email": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "name",
+                      "email"
+                    ],
+                    "additionalProperties": true
+                  },
+                  "$schema": "https://json-schema.org/draft/2020-12/schema"
+                },
+                "label": "json"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "none",
+            "columns": []
+          }
+        },
+        "rust": {
+          "params": "Query { users: Json<Vec<UsersItem>> }\n\npub struct UsersItem {\n    pub name: String,\n    pub email: Option<String>,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}",
+          "returns": "u64"
+        }
+      },
+      "c471ec474d5922aa": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "users",
+              "type": {
+                "kind": "array",
+                "element": {
+                  "type": {
+                    "kind": "struct",
+                    "fields": [
+                      {
+                        "name": "name",
+                        "type": {
+                          "kind": "string",
+                          "encoding": "UTF-8",
+                          "ill_formed": true
+                        }
+                      },
+                      {
+                        "name": "email",
+                        "type": {
+                          "kind": "string",
+                          "encoding": "UTF-8",
+                          "ill_formed": true
+                        },
+                        "nullable": true,
+                        "optional": true
+                      }
+                    ]
+                  }
+                }
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "none",
+            "columns": []
+          }
+        },
+        "rust": {
+          "params": "Query { users: Vec<User> }\n\npub struct User {\n    pub name: String,\n    pub email: Option<String>,\n}",
+          "returns": "u64"
         }
       }
     },
@@ -7637,7 +7876,7 @@
       }
     },
     "create_users.sql": {
-      "74f5ab5f2b96eacf": {
+      "4cb798e4e36c6d32": {
         "descriptor": {
           "params": [
             {
@@ -7660,7 +7899,52 @@
                       }
                     },
                     "required": [
-                      "name"
+                      "name",
+                      "email"
+                    ],
+                    "additionalProperties": true
+                  },
+                  "$schema": "https://json-schema.org/draft/2020-12/schema"
+                },
+                "label": "json"
+              }
+            }
+          ],
+          "result": {
+            "kind": "table",
+            "cardinality": "none",
+            "columns": []
+          }
+        },
+        "rust": {
+          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
+        }
+      },
+      "93f393f620811af7": {
+        "descriptor": {
+          "params": [
+            {
+              "name": "users",
+              "type": {
+                "kind": "json",
+                "schema": {
+                  "type": "array",
+                  "items": {
+                    "type": "object",
+                    "properties": {
+                      "name": {
+                        "type": "string"
+                      },
+                      "email": {
+                        "type": [
+                          "string",
+                          "null"
+                        ]
+                      }
+                    },
+                    "required": [
+                      "name",
+                      "email"
                     ],
                     "additionalProperties": true
                   },
