@@ -285,6 +285,7 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path) -> 
         Some(name) => (format!("offline ({name} in the environment)"), project::missing_offline(name, &relative_posix(&project_root, &cache_dir))),
         None => ("no database URL is set".to_string(), project.missing_url()),
     };
+    let named = offline.and_then(|_| project.unread_dialect());
     // A command the URL runs may take a while, and wait on a person.
     if url_runs_command && runner.given_url.is_none() {
         carried = None;
@@ -308,7 +309,7 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path) -> 
         None if require_live => return Err(vec![format!("{where_file}: REYLO_REQUIRE_LIVE=1: {missing_url}")]),
         None => {
             carried = None;
-            let Some((d, entry)) = offline_any_dialect(&cache_dir, &sql) else {
+            let Some((d, entry)) = offline_any_dialect(&cache_dir, &sql, named) else {
                 return Err(vec![format!("{where_file}: {missing_url}")]);
             };
             warn_unverified(&mut runner.warned_unverified, &no_url, &project_root, &cache_dir, &entry);
@@ -654,12 +655,17 @@ fn statement_key(dialect: Dialect, sql: &str) -> String {
     sha256_hex(&payload)[..32].to_string()
 }
 
-fn offline_any_dialect(cache_dir: &Path, sql: &str) -> Option<(Dialect, Value)> {
+/// The entry a build with no URL reads: the best of any database's, and of those that typed the
+/// statement, one of the dialect `named`, the URL's that an offline build leaves unread.
+fn offline_any_dialect(cache_dir: &Path, sql: &str, named: Option<Dialect>) -> Option<(Dialect, Value)> {
     let queries_dir = cache_dir.join("queries");
     [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql, Dialect::Clickhouse, Dialect::Sqlserver]
         .into_iter()
         .filter_map(|dialect| Some((dialect, newest_entry(&queries_dir, &statement_key(dialect, sql))?)))
-        .max_by_key(|(_, entry)| rank(entry))
+        .max_by_key(|(dialect, entry)| {
+            let (typed, at) = rank(entry);
+            (typed, Some(*dialect) == named, at)
+        })
 }
 
 fn cache_server_id(dialect: Dialect, url: &str, base: &Path) -> String {

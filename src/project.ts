@@ -232,9 +232,10 @@ const CACHED_READ = 32;
 /**
  * The dialects the entries in the project's cache record (src/analyze.ts), which name the
  * database where no URL does: a build with no URL reads them. A few entries are read, which a
- * project's are all of one dialect unless its database changed.
+ * project's are all of one dialect unless its database changed. With `named`, the dialect of a URL
+ * left unread, that one alone where any entry is of it.
  */
-function cachedDialects(cache: string): Dialect[] {
+function cachedDialects(cache: string, named?: Dialect): Dialect[] {
   const dir = join(cache, "queries");
   let names: string[];
   try {
@@ -243,12 +244,13 @@ function cachedDialects(cache: string): Dialect[] {
     return [];
   }
   const found = new Set<Dialect>();
-  for (const name of names.slice(0, CACHED_READ)) {
+  for (const name of named ? names : names.slice(0, CACHED_READ)) {
     try {
       const { dialect } = JSON.parse(readFileSync(join(dir, name), "utf8")) as { dialect?: unknown };
+      if (named && dialect === named) return [named];
       if (dialect === "postgres" || dialect === "mysql" || dialect === "sqlite" || dialect === "clickhouse" || dialect === "sqlserver") found.add(dialect);
     } catch {}
-    if (found.size > 1) break;
+    if (!named && found.size > 1) break;
   }
   return [...found];
 }
@@ -659,11 +661,12 @@ function offlineSwitch(env: Record<string, string | undefined>): boolean {
  * (src/engine.ts, `anyEngine`), and where reylo has none to run a project file is the project's error.
  * With `urlGiven`, a caller has named its own database, so the project's connection is left unread,
  * and neither a command in `direct_url` nor a variable it names can fail; with `url`, that database
- * is the project's, its source named in messages as `url.source` names it. The project is looked for
+ * is the project's, its source named in messages as `url.source` names it. With `live`, the caller
+ * reads the database alone and no cache, so `REYLO_OFFLINE` says nothing to it. The project is looked for
  * from `from`, the directory of the `.sql` file it is for (default `base`), and messages name its
  * files from `base`, which a caller gives as the file's package.
  */
-export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, base: string, env: Record<string, string | undefined> = process.env, options: { urlGiven?: boolean; url?: { value: string; source: string }; from?: string; inputs?: BuildInputs } = {}): ResolvedProject {
+export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, base: string, env: Record<string, string | undefined> = process.env, options: { urlGiven?: boolean; url?: { value: string; source: string }; live?: boolean; from?: string; inputs?: BuildInputs } = {}): ResolvedProject {
   const given = options.urlGiven || options.url !== undefined;
   const from = options.from ?? base;
   const file = findProjectFile(from, env);
@@ -760,7 +763,7 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, bas
   // never read it, so a deploy inside that command still reaches the project's database.
   const shadow = given ? undefined : env[ANALYSIS_URL] || undefined;
   // Offline the project's own is left unread too, so that no command in it runs.
-  const offline = !given && !shadow && offlineSwitch(env);
+  const offline = !given && !shadow && !options.live && offlineSwitch(env);
   const written = given || shadow || offline ? undefined : config.direct_url;
   let refreshUrl: (() => string | undefined) | undefined;
   if (written !== undefined) {
@@ -843,10 +846,10 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, bas
   // No URL names the database: the entries of the cache, which a build with no URL reads
   // (src/analyze.ts), do where they are all of one dialect.
   const cache = join(resolve(root, (typeCheckReads("dir") ? config.dir : undefined) ?? "reylo"), ".cache");
-  const cached = url ? [] : cachedDialects(cache);
+  // Offline, the URL left unread names it, where its scheme takes no command to know.
+  const named = offline ? dialectOf(interpolate(config.direct_url ?? "${DATABASE_URL}", (name) => lookup(name)?.value).value) : undefined;
+  const cached = url ? [] : cachedDialects(cache, named);
   if (cached.length === 1) dialect = cached[0];
-  // Of several, the one the URL left unread names, where its scheme takes no command to know.
-  else if (offline) dialect = dialectOf(interpolate(config.direct_url ?? "${DATABASE_URL}", (name) => lookup(name)?.value).value);
   const live = env.REYLO_REQUIRE_LIVE;
   if (live !== undefined && live !== "0" && live !== "1") error ??= "REYLO_REQUIRE_LIVE must be 0 or 1.";
   if (offline && live === "1") error ??= "REYLO_REQUIRE_LIVE=1 conflicts with REYLO_OFFLINE: unset the offline switch to check the database.";

@@ -23,8 +23,7 @@ export async function analyze(input: AnalyzeInput): Promise<StatementDescriptor>
   if (typeof sql !== "string" || (given !== undefined && typeof given !== "string")) throw new TypeError("analyze takes { sql, url? }, each a string");
   const cwd = process.cwd();
   // With a URL named, the project's own connection is never read, nor a command in it run.
-  // It reads no cache, so an offline build's switch, which may be set beside it, says nothing here.
-  const project = resolveProject(await anyEngine(), cwd, { ...process.env, REYLO_OFFLINE: undefined }, { urlGiven: given !== undefined });
+  const project = resolveProject(await anyEngine(), cwd, process.env, { urlGiven: given !== undefined, live: true });
   if (project.error) throw new Error(project.error);
   const url = given ?? project.url;
   if (!url) throw new Error(project.missingUrl);

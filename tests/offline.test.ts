@@ -13,7 +13,7 @@ import reylo from "../src/esbuild.ts";
 import { analyze as descriptorOf } from "../src/index.ts";
 import { Session } from "../src/analyze.ts";
 import { sqlModule } from "../src/loader.ts";
-import { closeSessions, ROOT } from "./helpers.ts";
+import { closeSessions, pgLive, postgresDatabase, ROOT } from "./helpers.ts";
 
 const SELECT = "select id, name from users where id = :id\n";
 const MISSING = "Offline (REYLO_OFFLINE in the environment), and reylo/.cache has no analysis of this statement: build once where the database can be reached, with offline builds off";
@@ -90,7 +90,8 @@ test("REYLO_OFFLINE, 1 or true in any case, reads the saved analysis and never t
 test("where the cache holds two databases' entries, the URL left unread names the one an offline build reads", async () => {
   const root = project();
   assert.ok((await analyze(root, { DATABASE_URL: "file:./app.db" })).ok);
-  writeFileSync(join(root, "reylo", ".cache", "queries", "0-0.json"), JSON.stringify({ dialect: "postgres" }));
+  // More of the other's than are read for the dialect where no URL names one, and listed first.
+  for (let i = 0; i < 40; i++) writeFileSync(join(root, "reylo", ".cache", "queries", `0-${i}.json`), JSON.stringify({ dialect: "postgres" }));
   const saved = async (env: Record<string, string>) => {
     const outcome = await analyze(root, env);
     assert.ok(outcome.ok && outcome.unverified);
@@ -100,6 +101,27 @@ test("where the cache holds two databases' entries, the URL left unread names th
   for (const url of ["${DB_URL}", "${UNSET:-file:./empty.db}", "file:./$(echo empty).db"]) {
     writeFileSync(join(root, ".reylo.yaml"), `direct_url: ${url}\n`);
     await saved({ REYLO_OFFLINE: "1" });
+  }
+});
+
+test("a query both databases typed is the unread URL's, in generated code as in a build", { skip: pgLive }, async () => {
+  const root = project();
+  const pg = await postgresDatabase("offline");
+  try {
+    writeFileSync(join(root, "answer.sql"), "select 123 as answer\n");
+    const sqlite = { DATABASE_URL: "file:./app.db" }, postgres = { DATABASE_URL: pg.url };
+    for (const env of [sqlite, postgres]) assert.ok((await analyze(root, env, "select 123 as answer\n")).ok);
+    for (const [env, dialect] of [[sqlite, "sqlite"], [postgres, "postgres"]] as const) {
+      const offline = { ...env, REYLO_OFFLINE: "1" };
+      const r = spawnSync(process.execPath, [join(ROOT, "src", "cli.ts"), "generate:typescript", "answer.sql", "--out", "queries.ts"], { cwd: root, encoding: "utf8", env: { ...ENV, ...offline } });
+      assert.equal(r.status, 0, r.stderr);
+      assert.match(readFileSync(join(root, "queries.ts"), "utf8"), new RegExp(`, "${dialect}", answer\\.QueryError>`));
+      const session = await Session.open(root, offline);
+      assert.equal(session.project.dialect, dialect);
+      await session.close();
+    }
+  } finally {
+    await pg.drop();
   }
 });
 

@@ -467,6 +467,17 @@ impl Project {
         }
     }
 
+    /// The dialect the type check's URL names, where its scheme takes no command to know, for a
+    /// build that leaves the URL unread ([`Project::offline`]).
+    #[doc(hidden)]
+    pub fn unread_dialect(&self) -> Option<Dialect> {
+        let url = match &self.config.direct_url {
+            Some(written) => self.substitute(written, &mut Vec::new(), &mut Vec::new()),
+            None => self.found("DATABASE_URL")?.0,
+        };
+        dialect_of(&url)
+    }
+
     /// Whether `direct_url` runs a command, which [`Project::type_check_url`] runs again when the
     /// database refuses the login, as a short-lived token's command must; never where an analysis reads
     /// a dry run's shadow.

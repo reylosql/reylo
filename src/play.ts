@@ -10,9 +10,10 @@ import { createRequire } from "node:module";
 import { dirname, extname, join, sep } from "node:path";
 import { styleText } from "node:util";
 import { Session } from "./analyze.ts";
-import type { Dialect } from "./engine.ts";
+import { anyEngine, type Dialect } from "./engine.ts";
 import { catalog, CATALOG_QUERIES, type Catalog } from "./play-catalog.ts";
 import { playResult, type PlayResult } from "./play-result.ts";
+import { resolveProject } from "./project.ts";
 
 export const PLAY_USAGE = `Usage: reylo play [--port <n>] [--no-open]
 
@@ -134,8 +135,7 @@ function pageDir(cwd: string): string | undefined {
 
 /** The project's database, the one its type check reads; a project that names none is refused. */
 async function openBackend(cwd: string, env: Record<string, string | undefined>): Promise<Backend> {
-  // It types what is written as it is written, which no cache holds, so an offline build's switch says nothing here.
-  const session = await Session.open(cwd, { ...env, REYLO_OFFLINE: undefined });
+  const session = await Session.openResolved(resolveProject(await anyEngine(), cwd, env, { live: true }), cwd, env);
   const { project } = session;
   if (project.error || !project.url) {
     await session.close();
