@@ -680,10 +680,10 @@ type reyloList struct {
 
 // reyloLeavingOut is an insert without the columns its rows leave out, which take their defaults. One insert writes
 // every row, so a column left out of one is left out of all.
-func reyloLeavingOut[T interface{ reyloMembers() []reyloMember }](parameter, sql string, lists []reyloList, rows ...T) (string, error) {
+func reyloLeavingOut[T interface{ reyloAbsent() []reyloMember }](parameter, sql string, lists []reyloList, rows ...T) (string, error) {
 	var first []reyloMember
 	for i, row := range rows {
-		members := row.reyloMembers()
+		members := row.reyloAbsent()
 		if i == 0 {
 			first = members
 		}

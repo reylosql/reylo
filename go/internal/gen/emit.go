@@ -734,9 +734,11 @@ func (m *mapper) held(s Slot, arg string) string {
 func (m *mapper) member(s Slot, goType, field string, composite bool) string {
 	given := field
 	switch {
+	case s.Type.Kind == "json" && admitsNull(s.Type.Schema):
+		// A nil one is a JSON null.
 	case !s.Nullable && (isSlice(goType) || isMap(goType)):
 		field = m.orEmpty(goType, field)
-	case strings.HasPrefix(goType, "*") && !(s.Type.Kind == "json" && admitsNull(s.Type.Schema)):
+	case strings.HasPrefix(goType, "*"):
 		field = m.filled(goType[1:], field)
 	}
 	value := field
@@ -837,7 +839,10 @@ func (m *mapper) sqlMember(t *Type, goType, field string) string {
 	case t.Kind == "bytes" || t.Kind == "geometry":
 		return use("reyloHex")
 	case isSet(t):
-		m.checkLabels(goType, t.Element.Type)
+		m.checkLabels(base, t.Element.Type)
+		if base != goType {
+			field = use("reyloListOf")
+		}
 		return use("reyloLabels")
 	case t.Kind == "duration":
 		return use("reyloMySQLTimeArg")

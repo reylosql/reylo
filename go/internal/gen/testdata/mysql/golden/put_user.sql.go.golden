@@ -37,6 +37,15 @@ func (r PutUserUser) reyloMembers() []reyloMember {
 	}
 }
 
+// reyloAbsent is the row's members with none of their values, which say what it leaves out.
+func (r PutUserUser) reyloAbsent() []reyloMember {
+	return []reyloMember{
+		{name: "name"},
+		{name: "email"},
+		{name: "role", absent: r.Role == nil},
+	}
+}
+
 // putUserUserLists is where the statement names each member of the parameter :user.
 var putUserUserLists = []reyloList{
 	{51, 95, []string{"`user`.`name`", "`user`.`email`", "`user`.`role`"}},

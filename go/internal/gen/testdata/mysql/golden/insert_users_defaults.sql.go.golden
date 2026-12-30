@@ -43,6 +43,18 @@ func (r InsertUsersDefaultsUser) reyloMembers() []reyloMember {
 	}
 }
 
+// reyloAbsent is the row's members with none of their values, which say what it leaves out.
+func (r InsertUsersDefaultsUser) reyloAbsent() []reyloMember {
+	return []reyloMember{
+		{name: "email"},
+		{name: "name"},
+		{name: "bio"},
+		{name: "role", absent: r.Role == nil},
+		{name: "active", absent: r.Active == nil},
+		{name: "balance", absent: r.Balance == nil},
+	}
+}
+
 // insertUsersDefaultsUsersLists is where the statement names each member of the parameter :users.
 var insertUsersDefaultsUsersLists = []reyloList{
 	{79, 178, []string{"`users`.`email`", "`users`.`name`", "`users`.`bio`", "`users`.`role`", "`users`.`active`", "`users`.`balance`"}},

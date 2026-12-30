@@ -74,3 +74,34 @@ func TestDefaults(t *testing.T) {
 		})
 	}
 }
+
+// TestDefaultsOfEach leaves out, and gives, a member of each kind that a pointer to a nil slice may be.
+func TestDefaultsOfEach(t *testing.T) {
+	db, err := sql.Open("mysql", dsn.MySQL(os.Getenv("MYSQL_URL"), ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	tx, err := db.BeginTx(t.Context(), nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer tx.Rollback()
+	perks, none, at := []mysqldb.InsertMembersPerk{"c", "a"}, []mysqldb.InsertMembersPerk{}, "2026-05-06 07:08:09"
+	code, scores, notes := []byte{0, 0xff}, []int64{}, []string{"n"}
+	for want, m := range map[string]mysqldb.InsertMembersMember{
+		"left@x a,b 636F6465 [1] - 2026-01-02 03:04:05":   {Email: "left@x"},
+		"given@x a,c 00FF [] [\"n\"] 2026-05-06 07:08:09": {Email: "given@x", Perks: &perks, Code: &code, Scores: &scores, Notes: notes, At: &at},
+		"none@x  636F6465 [1] - 2026-01-02 03:04:05":      {Email: "none@x", Perks: &none},
+		"nil@x   [] - 2026-01-02 03:04:05":                {Email: "nil@x", Perks: new([]mysqldb.InsertMembersPerk), Code: new([]byte), Scores: new([]int64)},
+	} {
+		if n, err := (mysqldb.InsertMembersQuery{Members: []mysqldb.InsertMembersMember{m}}).Run(t.Context(), tx); err != nil || n != 1 {
+			t.Errorf("%s: %d %v", m.Email, n, err)
+			continue
+		}
+		var got string
+		if err := tx.QueryRow("select concat_ws(' ', email, perks, hex(code), scores, ifnull(notes, '-'), at) from members where email = ?", m.Email).Scan(&got); err != nil || got != want {
+			t.Errorf("%s: stored %q, not %q (%v)", m.Email, got, want, err)
+		}
+	}
+}

@@ -739,6 +739,17 @@ func (m *mapper) structType(fields []Slot, others *Slot, at place) (string, erro
 		fmt.Fprintf(&b, "\nfunc (r %s) reyloMembers() []reyloMember {\n\treturn []reyloMember{\n%s\t}\n}\n", goName, &members)
 		shape.WriteString(m.pkg.canonical(members.String()))
 		m.pkg.uses["reyloDocument"] = true
+		if leaves := func(f Slot) bool { return f.Optional && !f.Nullable }; m.pkg.dialect == "mysql" && slices.ContainsFunc(fields, leaves) {
+			fmt.Fprintf(&b, "\n// reyloAbsent is the row's members with none of their values, which say what it leaves out.\nfunc (r %s) reyloAbsent() []reyloMember {\n\treturn []reyloMember{\n", goName)
+			for _, f := range fields {
+				absent := ""
+				if leaves(f) {
+					absent = fmt.Sprintf(", absent: r.%s == nil", exported(f.Name))
+				}
+				fmt.Fprintf(&b, "\t\t{name: %q%s},\n", f.Name, absent)
+			}
+			b.WriteString("\t}\n}\n")
+		}
 	}
 	decl := b.String()
 	if first := m.pkg.share(at.name, shape.String(), goName); first != "" {

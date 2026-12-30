@@ -1057,6 +1057,14 @@ func (d *reyloDocument) value(v any) error {
 	return reyloReplaced(d.Bytes()[start:], v)
 }
 
+// reyloFill is a pointer to a list, an empty one where it points to nil, which is no null.
+func reyloFill[S ~[]E, E any](s *S) *S {
+	if s != nil && *s == nil {
+		return &S{}
+	}
+	return s
+}
+
 // reyloGiven is a JSON parameter's text, or the default its cast's schema gives it where it's nil.
 func reyloGiven(schema func() *reyloSchema, arg any) any {
 	if arg == nil {
@@ -1192,10 +1200,10 @@ type reyloList struct {
 
 // reyloLeavingOut is an insert without the columns its rows leave out, which take their defaults. One insert writes
 // every row, so a column left out of one is left out of all.
-func reyloLeavingOut[T interface{ reyloMembers() []reyloMember }](parameter, sql string, lists []reyloList, rows ...T) (string, error) {
+func reyloLeavingOut[T interface{ reyloAbsent() []reyloMember }](parameter, sql string, lists []reyloList, rows ...T) (string, error) {
 	var first []reyloMember
 	for i, row := range rows {
-		members := row.reyloMembers()
+		members := row.reyloAbsent()
 		if i == 0 {
 			first = members
 		}
@@ -1225,6 +1233,14 @@ func reyloLeavingOut[T interface{ reyloMembers() []reyloMember }](parameter, sql
 		sql = sql[:list.start] + strings.Join(kept, ", ") + sql[list.end:]
 	}
 	return sql, nil
+}
+
+// reyloListOf is the list a pointer holds, or nil for a nil one.
+func reyloListOf[T any](list *[]T) []T {
+	if list == nil {
+		return nil
+	}
+	return *list
 }
 
 // reyloMicros cuts a time to the microsecond, the finest MySQL holds, which rounds a finer one:
@@ -1604,6 +1620,14 @@ func (label GetUserRole) known() bool {
 }
 
 func (label GetUserTag) known() bool {
+	switch label {
+	case "a", "b", "c":
+		return true
+	}
+	return false
+}
+
+func (label InsertMembersPerk) known() bool {
 	switch label {
 	case "a", "b", "c":
 		return true
