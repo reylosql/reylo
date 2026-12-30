@@ -622,7 +622,13 @@ fn parts(ty: ColumnType, data: &ColumnData<'static>) -> Read<Option<Parts>> {
 #[cfg(any(feature = "chrono", feature = "_time"))]
 fn moment<T: Moment>(ty: ColumnType, data: &ColumnData<'static>) -> Read<Option<T>> {
     let Some(parts) = parts(ty, data)? else { return Ok(None) };
-    T::of(parts).map(Some).map_or_else(|| retyped(ty), Ok)
+    // Whether it takes a value with these parts at all.
+    let any = Parts { date: parts.date.map(|_| (2000, 1, 1)), clock: parts.clock.map(|_| (0, 0, 0, 0)), east: parts.east.map(|_| 0) };
+    match T::of(parts) {
+        None if T::of(any).is_some() => Err("the value is out of its Rust type's range: read the column as text (`convert(varchar(40), x, 126)`) to keep it".into()),
+        None => retyped(ty),
+        read => Ok(read),
+    }
 }
 
 /// A value as text, as the command line's own client writes one for a migration's run: a `bit` as `1` or `0`,

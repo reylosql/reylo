@@ -15,8 +15,8 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
-/** A type, its values as SQL, the text two values of it are compared by, and how a Rust value `v` goes into a parameter. */
-type Case = { type: string; values: string[]; text?: string; pass?: string; without?: ("param" | "json" | "column")[]; from?: string; within?: string[] };
+/** A type, its values as SQL, the text two values of it are compared by, the text of the one a document holds where that is another, and how a Rust value `v` goes into a parameter. */
+type Case = { type: string; values: string[]; text?: string; held?: string; pass?: string; without?: ("param" | "json" | "column")[]; from?: string; within?: string[] };
 
 const bytes = "convert(varchar(max), convert(varbinary(max), v), 2)";
 const everyByte = `0x${Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0")).join("")}`;
@@ -27,7 +27,8 @@ const cases: Record<string, Case> = {
   int: { type: "int", values: ["-2147483648", "2147483647"] },
   bigint: { type: "bigint", values: ["-9223372036854775808", "9223372036854775807", "9007199254740993"] },
   real: { type: "real", text: "convert(varchar(40), v, 3)", values: ["0.1", "3.4028235e38", "1.17549435e-38", "-0e0", "16777217"] },
-  float: { type: "float", text: "convert(varchar(40), v, 3)", values: ["0.1", "1.7976931348623157e308", "2.2250738585072014e-308", "-0e0", "0.9073038322028689", "1.2345678901234567e-9"] },
+  // SQL Server writes 16 digits of one inside JSON.
+  float: { type: "float", text: "convert(varchar(40), v, 3)", held: "convert(varchar(40), cast(json_value((select v for json path, without_array_wrapper), '$.v') as float), 3)", values: ["0.1", "1.7976931348623157e308", "2.2250738585072014e-308", "-0e0", "0.9073038322028689", "1.2345678901234567e-9"] },
   decimal: { type: "decimal(38,10)", values: ["0", "-1.5", "9999999999999999999999999999.9999999999", "7922816251426433759354395033.5"] },
   decimal_small: { type: "decimal(38,38)", values: ["0.00000000000000000000000000000000000001", "0.1234567890123456789012345678", "-0.1"] },
   numeric: { type: "numeric(10,2)", values: ["0.10", "-99999999.99"] },
@@ -159,7 +160,7 @@ const functions = Object.entries(cases).map(([k, c]) => {
         Ok(row) => { let result = ${goes("row.unwrap().v")}; ${c.from ? "" : `say("column", result.clone()); `}${has(write) ? `say(${literal(write)}, result);` : ""} }
         ${failed("column", has(write) ? `say(${literal(write)}, Err("unheld: ".into()));` : "")}
     }
-    ${has("json") ? `match (queries::${k}_json::Query { id }).run(db).await { Ok(row) => { let result = ${goes("row.doc.unwrap().remove(0).v")}; say("json", result); } ${failed("json")} }` : ""}
+    ${has("json") ? `${c.held ? `let text = one(db, &format!(${literal(`select ${c.held} from t_${k} where id = {id}`)})).await;\n    ` : ""}match (queries::${k}_json::Query { id }).run(db).await { Ok(row) => { let result = ${goes("row.doc.unwrap().remove(0).v")}; say("json", result); } ${failed("json")} }` : ""}
 }`;
 });
 writeFileSync(
