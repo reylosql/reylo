@@ -217,32 +217,38 @@ impl Asked {
 pub struct Own {
     normal: Asked,
     development: Asked,
+    /// Of the build script's own code.
+    build: Asked,
     /// The manifests that say so, the package's and its workspace's, for Cargo to watch: it doesn't count
     /// the features a package asks of a dependency among the package's own inputs.
     pub manifests: Vec<PathBuf>,
 }
 
 impl Own {
-    /// Whether the package may turn on a date library itself, for any of its code. One whose manifest cargo
-    /// can't read may.
-    pub fn dates(&self) -> bool {
-        self.manifests.is_empty() || [self.normal, self.development].iter().any(|asked| asked.known.or(asked.possible).dates())
+    /// Whether the package may turn on a date library itself for the code in `file`. One whose manifest
+    /// cargo can't read may.
+    pub fn dates(&self, package: &Path, file: Option<&Path>) -> bool {
+        let asked: &[Asked] = if place(package, file).as_deref() == Some("build.rs") { &[self.build] } else { &[self.normal, self.development] };
+        self.manifests.is_empty() || asked.iter().any(|asked| asked.known.or(asked.possible).dates())
     }
 
     /// The crates the manifest turns on for the code in `file`, in a build that has `on`. A family is left
     /// out where the manifest alone doesn't settle its crate ([`Asked::settled`]).
     pub fn features(&self, package: &Path, file: Option<&Path>, on: Enabled) -> Enabled {
         let (normal, development) = (self.normal.settled(on), self.development.settled(on));
-        let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        let file = file.map(real).and_then(|f| f.strip_prefix(real(package)).ok()?.iter().next()?.to_str().map(String::from));
-        match file.as_deref() {
+        match place(package, file).as_deref() {
             Some("tests" | "benches" | "examples") => development,
-            // Built with the build-dependencies' features, which are read for no statement here.
-            Some("build.rs") => Enabled::default(),
+            Some("build.rs") => self.build.settled(on),
             // A unit test in src/ may name a crate only the dev-dependencies turn on.
             _ => normal.filled(development),
         }
     }
+}
+
+/// The first part of `file`'s path in the package: `src`, `tests`, `build.rs`.
+fn place(package: &Path, file: Option<&Path>) -> Option<String> {
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    real(file?).strip_prefix(real(package)).ok()?.iter().next()?.to_str().map(String::from)
 }
 
 /// What the manifest of the package at `package` says ([`Own`]), for a macro, whose own features are the
@@ -264,20 +270,24 @@ pub fn own(package: &Path) -> Own {
 
 fn read_own(manifest: &Path) -> Option<Own> {
     let metadata = cargo_metadata(manifest)?;
-    let (normal, development) = asked_features(package_in(&metadata, manifest)?);
+    let own = asked_features(package_in(&metadata, manifest)?);
     let root = metadata["workspace_root"].as_str().map(|root| Path::new(root).join("Cargo.toml"));
     let mut manifests = vec![manifest.to_path_buf()];
     manifests.extend(root.filter(|root| root.canonicalize().ok() != manifest.canonicalize().ok()));
-    Some(Own { normal, development, manifests })
+    Some(Own { manifests, ..own })
 }
 
-fn asked_features(own: &Value) -> (Asked, Asked) {
-    let reylo: Vec<&Value> = own["dependencies"].as_array().into_iter().flatten().filter(|d| d["name"] == "reylo" && d["kind"] != "build").collect();
-    let forwarded = forwarded_features(own, &reylo);
-    // Without the platform, which cargo would have to be asked for beside the build it is running.
-    let (normal, development) = declared_features(own, false, reylo, None);
-    let asked = |target: TargetFeatures| Asked { known: target.known, possible: target.possible.unwrap_or_default().or(forwarded) };
-    (asked(normal), asked(development))
+fn asked_features(own: &Value) -> Own {
+    let (build, reylo): (Vec<&Value>, Vec<&Value>) = own["dependencies"].as_array().into_iter().flatten().filter(|d| d["name"] == "reylo").partition(|d| d["kind"] == "build");
+    let asked = |reylo: Vec<&Value>| {
+        let forwarded = forwarded_features(own, &reylo);
+        // Without the platform, which cargo would have to be asked for beside the build it is running.
+        let (normal, development) = declared_features(own, false, reylo, None);
+        let asked = |target: TargetFeatures| Asked { known: target.known, possible: target.possible.unwrap_or_default().or(forwarded) };
+        (asked(normal), asked(development))
+    };
+    let (normal, development) = asked(reylo);
+    Own { normal, development, build: asked(build).0, manifests: Vec::new() }
 }
 
 /// `cargo metadata` of the workspace `manifest` is in, without its dependencies' own: the cargo
@@ -303,8 +313,7 @@ mod tests {
 
     /// What a macro in `file` uses in a crate whose manifest is `own`, in a build whose crates turn on `build`.
     fn used_in(file: &str, own: &serde_json::Value, build: &[&str]) -> Features {
-        let (normal, development) = asked_features(own);
-        let own = Own { normal, development, manifests: Vec::new() };
+        let own = asked_features(own);
         let on = Enabled::named(build);
         on.features(own.features(Path::new("/app"), Some(&Path::new("/app").join(file)), on), RustCodecs::default())
     }
@@ -339,15 +348,16 @@ mod tests {
 
     #[test]
     fn a_crate_that_asks_for_no_date_library_is_told_from_one_that_may() {
-        let dates = |own: serde_json::Value| {
-            let (normal, development) = asked_features(&own);
-            Own { normal, development, manifests: vec!["Cargo.toml".into()] }.dates()
-        };
+        let dates_in = |file: &str, own: &serde_json::Value| Own { manifests: vec!["Cargo.toml".into()], ..asked_features(own) }.dates(Path::new("/app"), Some(&Path::new("/app").join(file)));
+        let dates = |own: serde_json::Value| dates_in("src/main.rs", &own);
         let none = serde_json::json!({});
         assert!(!dates(package(&["postgres", "rust_decimal"], none.clone())));
         assert!(dates(package(&["jiff"], none.clone())) && dates(package(&["time"], none)));
         assert!(dates(package(&["postgres"], serde_json::json!({ "modern": ["reylo/jiff"] }))));
-        assert!(Own::default().dates());
+        assert!(Own::default().dates(Path::new("/app"), None));
+        // A build script's code is built with the build-dependencies, and no other code is.
+        let build = |features: &[&str]| serde_json::json!({ "dependencies": [{ "name": "reylo", "kind": null, "features": ["postgres"] }, { "name": "reylo", "kind": "build", "features": features }] });
+        assert!(dates_in("build.rs", &build(&["jiff"])) && !dates_in("src/main.rs", &build(&["jiff"])) && !dates_in("build.rs", &build(&["postgres"])));
         let jiff = Enabled::named(&["jiff", "uuid"]);
         assert!(jiff.needs_own(true) && !jiff.needs_own(false) && !Enabled::named(&["chrono"]).needs_own(true));
         // In a parameter's array, and in none of a statement's.
@@ -386,15 +396,18 @@ mod tests {
     }
 
     #[test]
-    fn tests_use_the_dev_dependencies_crates_and_a_build_script_the_builds() {
+    fn tests_use_the_dev_dependencies_crates_and_a_build_script_the_build_dependencies() {
         let dev = |normal: &[&str]| serde_json::json!({ "dependencies": [
             { "name": "reylo", "kind": null, "features": normal },
-            { "name": "reylo", "kind": "dev", "features": ["chrono"] }
+            { "name": "reylo", "kind": "dev", "features": ["chrono"] },
+            { "name": "reylo", "kind": "build", "features": ["bigdecimal"] }
         ] });
         let time = dev(&["time"]);
         assert_eq!(used_in("src/lib.rs", &time, ALL).options.dates, Some(Dates::Time));
         assert_eq!(used_in("tests/dates.rs", &time, ALL).options.dates, Some(Dates::Chrono));
-        assert!(used_in("build.rs", &time, ALL).jiff);
+        // One that names no date library takes the build's.
+        let build = used_in("build.rs", &time, ALL);
+        assert_eq!((build.jiff, build.options.decimals), (true, Some(Decimals::BigDecimal)));
         // A unit test in src/, where only the dev-dependencies name a date library.
         assert_eq!(used_in("src/lib.rs", &dev(&["postgres"]), ALL).options.dates, Some(Dates::Chrono));
     }

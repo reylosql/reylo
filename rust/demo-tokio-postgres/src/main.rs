@@ -307,12 +307,30 @@ async fn row_values() -> Result<(), Failure> {
     let refused = echo_contacts::Query { contact: ada(), contacts: vec![] }.run(&tx).await.unwrap_err();
     let why = std::error::Error::source(&refused).and_then(|e| e.source()).map(|e| e.to_string()).unwrap_or_default();
     assert!(why.contains("the fields of contacts were (id, given, family) when the query was typed, and are (id, nickname, family) on this database"), "{refused:?}");
-    println!("row values: read and written by their fields' names, and refused where one is gone");
+    drop(tx);
+    // On a connection of its own, since the driver keeps a type it has looked up.
+    let mut client = connect(&url()).await?;
+    let tx = client.transaction().await?;
+    // An int4's four bytes are another number as a float4's.
+    tx.batch_execute("alter table contacts alter column id type float4").await?;
+    let retyped = contact_rows::Query.run(&tx).await.unwrap_err().to_string();
+    assert!(retyped.contains("the field id of contacts has another type than when the query was typed"), "{retyped}");
+    println!("row values: read and written by their fields' names, and refused where one is gone or of another type");
     Ok(())
 }
 
-async fn count_moods(client: &Client) -> Result<(), reylo::tokio_postgres::Error> {
-    list_things::Query.run(client).await.map(drop)
+/// Each kind of query spawned, whose future is the runtime's to move between threads.
+async fn spawned() -> Result<(), Failure> {
+    let client = std::sync::Arc::new(connect(&url()).await?);
+    let (one, many, streamed) = (client.clone(), client.clone(), client);
+    let ada = echo_contacts::Contacts { id: Some(1), given: Some("Ada".into()), family: Some("Lovelace".into()) };
+    let echoed = tokio::spawn(async move { echo_contacts::Query { contact: ada, contacts: vec![] }.run(&*one).await });
+    let listed = tokio::spawn(async move { list_things::Query.run(&*many).await });
+    let read = tokio::spawn(async move { list_things::Query.stream(&*streamed).try_collect::<Vec<_>>().await });
+    assert_eq!(echoed.await??.contact.id, Some(1));
+    assert_eq!((listed.await??.len(), read.await??.len()), (2, 2));
+    println!("spawned: a query of each kind");
+    Ok(())
 }
 
 /// The crate's other queries, on sqlx: each is written with its own driver's macros, so having both on
@@ -344,5 +362,6 @@ async fn main() -> Result<(), Failure> {
     #[cfg(feature = "both")]
     both().await?;
     row_values().await?;
+    spawned().await?;
     enum_rows().await
 }

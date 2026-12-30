@@ -118,7 +118,9 @@ In Rust, `#[reylo::sqlx::sql]` writes these types:
 | `GEOMETRY` | `Vec<u8>` |
 | `VECTOR` | `Vec<f32>` (sqlx 0.9; on sqlx 0.8, cast to `binary`) |
 
-The decimal and date types come from the [features you turn on](/docs/rust#install). Keep sqlx's UTC session default for `TIMESTAMP`. Any other session shifts the time without sending an offset, and sqlx assumes UTC.
+The decimal and date types come from the [features you turn on](/docs/rust#install). A `rust_decimal::Decimal` holds about 28 digits. A `DECIMAL` with more fails when the row is read, so pick `bigdecimal` for those.
+
+Keep sqlx's UTC session default for `TIMESTAMP`. Any other session shifts the time without sending an offset, and sqlx assumes UTC.
 
 </LanguagePanel>
 </LanguagePanels>
@@ -694,6 +696,8 @@ select id from orders where placed_at > :since
 </Rules>
 
 A `BINARY`, `VARBINARY`, or `BLOB` parameter takes only a `Uint8Array`. It rejects base64 or hex text, which MySQL would store as the text's own bytes. Decode the text into a `Uint8Array` first.
+
+In an upsert with `::rows(…)`, a binary column already holds the bytes. Write `on duplicate key update data = p.data`, without `unhex()`.
 
 - A JSON parameter is sent as JSON, so a string is stored as a JSON string. A `'{"a":1}'` becomes `"{\"a\":1}"`.
 - MySQL reads JSON as a document only when it's written to a column, passed to a JSON function, or cast. Anywhere else, as in `json_set(doc, '$.name', :name)`, it would store the text as a string. There, the query is a type error until you cast the parameter: `:name::json`.

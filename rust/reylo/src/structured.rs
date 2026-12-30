@@ -84,6 +84,36 @@ pub fn json_not_null<T: Serialize, S: Serializer>(name: &str, value: &T, seriali
     serialize_raw(&text, serializer)
 }
 
+/// A SET's labels joined by commas, as MySQL gives them, none for NULL.
+#[doc(hidden)]
+pub trait SetText {
+    fn set_text(&self) -> Option<&str>;
+}
+
+impl SetText for String {
+    fn set_text(&self) -> Option<&str> {
+        Some(self)
+    }
+}
+
+impl SetText for Option<String> {
+    fn set_text(&self) -> Option<&str> {
+        self.as_deref()
+    }
+}
+
+/// Writes the SET member `name`, and refuses a label its column lacks, which MySQL leaves out inside rows with
+/// no error.
+#[doc(hidden)]
+pub fn set_of_labels<T: SetText, S: Serializer>(name: &str, labels: &[&str], value: &T, serializer: S) -> Result<S::Ok, S::Error> {
+    let text = value.set_text();
+    let other = text.filter(|text| !text.is_empty()).and_then(|text| text.split(',').find(|label| !labels.contains(label)));
+    if let Some(other) = other {
+        return Err(serde::ser::Error::custom(format!("the member {name} is a SET of {}, and holds {other:?}", labels.iter().map(|label| format!("{label:?}")).collect::<Vec<_>>().join(", "))));
+    }
+    text.serialize(serializer)
+}
+
 /// How a field of a `::row(…)` or `::rows(…)` struct is written inside the JSON parameter for a
 /// dialect `M`. Composes automatically over `Option<T>` and `Vec<T>`.
 #[doc(hidden)]

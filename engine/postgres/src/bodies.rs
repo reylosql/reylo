@@ -50,9 +50,26 @@ use serde_json::{json, Map, Value};
 use std::collections::HashSet;
 use syntax::postgres::protobuf::{node::Node as N, CommonTableExpr, CteMaterialize, Node};
 
+/// Whether the function `p`, a `security definer`'s, finds names by another path than its caller's: it runs
+/// as its owner, whose own schema `"$user"` names, and who passes over each schema of the path it may
+/// not use. One the caller passes over is told by its name in the setting, which may be part of another's
+/// and then says yes for nothing.
+macro_rules! definer_path {
+    () => {
+        "p.prosecdef AND pg_catalog.pg_get_userbyid(p.proowner) OPERATOR(pg_catalog.<>) CURRENT_USER \
+      AND EXISTS (SELECT 1 FROM pg_catalog.pg_namespace u, pg_catalog.current_setting('search_path'::pg_catalog.text) AS path(names) WHERE \
+        CASE WHEN u.nspname OPERATOR(pg_catalog.=) ANY (ARRAY[CURRENT_USER, pg_catalog.pg_get_userbyid(p.proowner)]) AND path.names OPERATOR(pg_catalog.~~) '%$user%'::pg_catalog.text THEN true \
+          WHEN u.nspname OPERATOR(pg_catalog.=) ANY (pg_catalog.current_schemas(false)) THEN NOT pg_catalog.has_schema_privilege(p.proowner, u.oid, 'USAGE'::pg_catalog.text) \
+          ELSE path.names OPERATOR(pg_catalog.~~*) pg_catalog.textcat(pg_catalog.textcat('%'::pg_catalog.text, u.nspname::pg_catalog.text), '%'::pg_catalog.text) \
+            AND pg_catalog.has_schema_privilege(p.proowner, u.oid, 'USAGE'::pg_catalog.text) AND NOT pg_catalog.has_schema_privilege(u.oid, 'USAGE'::pg_catalog.text) END)"
+    };
+}
+pub(crate) use definer_path;
+
 /// `$1` is a `text[]` of function names: one row per function of each name, built-ins included,
-/// since which overloads are in scope decides whether a call's function is known.
-pub const BODIES_QUERY: &str = "SELECT p.proname::pg_catalog.text, n.nspname::pg_catalog.text, pg_catalog.pg_function_is_visible(p.oid), \
+/// since which overloads are in scope decides whether a call's function is known. The last column is
+/// [`definer_path`].
+pub const BODIES_QUERY: &str = concat!("SELECT p.proname::pg_catalog.text, n.nspname::pg_catalog.text, pg_catalog.pg_function_is_visible(p.oid), \
     l.lanname OPERATOR(pg_catalog.=) 'sql'::pg_catalog.name, p.prokind::pg_catalog.text, p.prosrc, \
     CASE WHEN p.prosqlbody IS NOT NULL THEN pg_catalog.pg_get_function_sqlbody(p.oid) END, \
     p.proretset, p.proisstrict, p.proconfig, p.prosupport::pg_catalog.oid OPERATOR(pg_catalog.<>) 0::pg_catalog.oid, \
@@ -75,10 +92,10 @@ pub const BODIES_QUERY: &str = "SELECT p.proname::pg_catalog.text, n.nspname::pg
       JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) p.proargtypes[i] ORDER BY i), \
     ARRAY(SELECT t.typname::pg_catalog.text FROM pg_catalog.generate_series(0, p.pronargs::pg_catalog.int4 OPERATOR(pg_catalog.-) 1) AS i \
       JOIN pg_catalog.pg_type t ON t.oid OPERATOR(pg_catalog.=) p.proargtypes[i] ORDER BY i), \
-    p.prosecdef \
+    p.prosecdef, ", definer_path!(), " \
     FROM pg_catalog.pg_proc p JOIN pg_catalog.pg_namespace n ON n.oid OPERATOR(pg_catalog.=) p.pronamespace \
     JOIN pg_catalog.pg_language l ON l.oid OPERATOR(pg_catalog.=) p.prolang JOIN pg_catalog.pg_type r ON r.oid OPERATOR(pg_catalog.=) p.prorettype \
-    WHERE p.proname::pg_catalog.text OPERATOR(pg_catalog.=) ANY ($1::pg_catalog.text[])";
+    WHERE p.proname::pg_catalog.text OPERATOR(pg_catalog.=) ANY ($1::pg_catalog.text[])");
 
 /// How many levels of calls are read: a function's body reading a function is one more. A call past
 /// the last stays a call.
@@ -112,7 +129,8 @@ struct Function {
     atomic: Option<String>,
     set: bool,
     strict: bool,
-    /// What it sets for its run (`SET search_path = …`), as `name=value`.
+    /// What it sets for its run (`SET search_path = …`), as `name=value`, and `search_path="$user"`
+    /// where it finds names as its owner does and not as its caller ([`definer_path`]).
     settings: Vec<String>,
     volatile: bool,
     security_definer: bool,
@@ -190,7 +208,7 @@ impl Function {
             atomic: text(6),
             set: flag(7),
             strict: flag(8),
-            settings: strings(9).unwrap_or_default(),
+            settings: strings(9).unwrap_or_default().into_iter().chain(flag(32).then(|| "search_path=\"$user\"".to_string())).collect(),
             volatile: text(28).as_deref() == Some("v"),
             security_definer: flag(31),
             one_value: outputs.len() == 1 && kind != "c",

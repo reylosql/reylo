@@ -355,10 +355,14 @@ mod mysql {
         }
     }
 
-    /// The value of a DECIMAL's text, which has a zero for each place the column does and the value doesn't.
+    /// The value of a DECIMAL's text, which has a zero for each place the column does and the value doesn't, and a
+    /// ZEROFILL one's before it too.
     #[cfg(feature = "rust_decimal")]
     pub(super) fn decimal(text: &str) -> Result<rust_decimal::Decimal, BoxDynError> {
-        let digits = |text: &str| if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.').to_owned() } else { text.to_owned() };
+        let digits = |text: &str| {
+            let text = text.trim_start_matches('-').trim_start_matches('0');
+            if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.').to_owned() } else { text.to_owned() }
+        };
         let read = text.parse::<rust_decimal::Decimal>().ok().filter(|read| digits(&read.to_string()) == digits(text));
         read.ok_or_else(|| "the value is out of rust_decimal's range: read the column as text (`cast(x as char)`) to keep it".into())
     }
@@ -408,6 +412,7 @@ mod mysql_tests {
         assert_eq!(read("0.000000000000000000000000000010"), Err(()));
         assert_eq!(read("12345678901234567890.123456789000000000000000000000"), Ok("12345678901234567890.123456789".into()));
         assert_eq!(read("12345678901234567890123456789012345.123456789012345678901234567890"), Err(()));
+        assert_eq!((read("00000012.50"), read("00000000.00"), read("-0.10")), (Ok("12.5".into()), Ok("0".into()), Ok("-0.1".into())));
         assert_eq!((read("120"), read("79228162514264337593543950335.00")), (Ok("120".into()), Ok("79228162514264337593543950335".into())));
     }
 }

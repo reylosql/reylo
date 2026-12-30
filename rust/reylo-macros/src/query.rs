@@ -253,9 +253,9 @@ fn features(driver: Driver, codecs: RustCodecs, duration: bool, span: proc_macro
 fn features_of(codecs: RustCodecs, duration: bool, span: proc_macro2::Span) -> Features {
     let on = enabled();
     let Some(own) = own(duration) else { return on.features(on, codecs) };
-    let krate = std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default();
-    let features = on.features(own.features(std::path::Path::new(&krate), span.unwrap().local_file().as_deref(), on), codecs);
-    Features { sqlx_durations: codecs.dates.is_none() && !own.dates(), ..features }
+    let (krate, file) = (std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default(), span.unwrap().local_file());
+    let (krate, file) = (std::path::Path::new(&krate), file.as_deref());
+    Features { sqlx_durations: codecs.dates.is_none() && !own.dates(krate, file), ..on.features(own.features(krate, file, on), codecs) }
 }
 
 pub(crate) fn reflect(attr: TokenStream, item: TokenStream) -> TokenStream {

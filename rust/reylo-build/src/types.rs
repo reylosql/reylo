@@ -1235,10 +1235,10 @@ impl Types {
                 enc_writes.push(quote!(enc.encode(#enc_val)?;));
             }
             init_fields.push(quote!(#field: #local));
-            let key = &f.name;
+            let (key, id) = (&f.name, proc_macro2::Literal::u32_unsuffixed(self.built_in(&f.ty)));
             order.push(match shape.innermost() {
-                (inner, Leaf::Composite) => quote!((#key, ::core::option::Option::Some(&<#inner>::__REYLO_FIELDS))),
-                _ => quote!((#key, ::core::option::Option::None)),
+                (inner, Leaf::Composite) => quote!((#key, #id, ::core::option::Option::Some(&<#inner>::__REYLO_FIELDS))),
+                _ => quote!((#key, #id, ::core::option::Option::None)),
             });
         }
         let (comp_serialize, comp_compares) = (self.serialize, self.compares);
@@ -1754,8 +1754,9 @@ impl Types {
                 shape.ty()
             };
             let key = &f.name;
-            if !f.nullable && !f.optional && matches!(self.based(field_ty).kind, Kind::Json(_)) {
-                fields.push(self.json_field(key, &field, &ty));
+            if let Some((bound, call)) = self.member_check(f) {
+                let writer = self.checked_writer(bound, call);
+                fields.push(quote!(#[serde(rename = #key, serialize_with = #writer)] pub #field: #ty));
                 continue;
             }
             fields.push(self.wire_field(field_ty, key, &field, &ty, omit));
@@ -1773,24 +1774,39 @@ impl Types {
         Ok(ident)
     }
 
-    /// A JSON member declared `not null`. Every database reads JSON's own null inside the rows as SQL NULL,
-    /// which such a member can't be: a write fails on it, and a join drops its row.
-    fn json_field(&mut self, key: &str, field: &Ident, ty: &TokenStream2) -> TokenStream2 {
-        let writer = match self.codec_wrappers.get(&format!("json:{key}")) {
-            Some(writer) => writer.clone(),
-            None => {
-                let writer = format_ident!("__reylo_json_{}", self.codec_wrappers.len());
-                self.items.push(quote! {
-                    fn #writer<T: ::reylo::serde::Serialize, S: ::reylo::serde::Serializer>(value: &T, serializer: S) -> ::core::result::Result<S::Ok, S::Error> {
-                        ::reylo::__private::json_not_null(#key, value, serializer)
-                    }
-                });
-                self.codec_wrappers.insert(format!("json:{key}"), writer.clone());
-                writer
+    /// What a member's value is checked by as it is written, where the database would change it without an
+    /// error: the function's bound on the value, and its call.
+    fn member_check(&self, f: &reylo_engine_core::types::Field) -> Option<(TokenStream2, TokenStream2)> {
+        let key = &f.name;
+        let ty = self.based(&f.ty);
+        match &ty.kind {
+            // Every database reads JSON's own null inside the rows as SQL NULL, which a member declared
+            // `not null` can't be: a write fails on it, and a join drops its row.
+            Kind::Json(_) if !f.nullable && !f.optional => Some((quote!(::reylo::serde::Serialize), quote!(json_not_null(#key, value, serializer)))),
+            // Inside rows, MySQL leaves out a label the SET lacks.
+            Kind::Array(set) if self.dialect == Dialect::Mysql && ty.label.as_deref() == Some("set") => {
+                let (Kind::Enum(of) | Kind::Literal(of)) = &set.element.ty.kind else { return None };
+                let labels = of.values.iter().map(|label| &label.value);
+                Some((quote!(::reylo::__private::SetText), quote!(set_of_labels(#key, &[#(#labels),*], value, serializer))))
             }
-        };
-        let path = writer.to_string();
-        quote!(#[serde(rename = #key, serialize_with = #path)] pub #field: #ty)
+            _ => None,
+        }
+    }
+
+    /// The function that writes a member by its check.
+    fn checked_writer(&mut self, bound: TokenStream2, call: TokenStream2) -> String {
+        let key = call.to_string();
+        if let Some(writer) = self.codec_wrappers.get(&key) {
+            return writer.to_string();
+        }
+        let writer = format_ident!("__reylo_member_{}", self.codec_wrappers.len());
+        self.items.push(quote! {
+            fn #writer<T: #bound, S: ::reylo::serde::Serializer>(value: &T, serializer: S) -> ::core::result::Result<S::Ok, S::Error> {
+                ::reylo::__private::#call
+            }
+        });
+        self.codec_wrappers.insert(key, writer.clone());
+        writer.to_string()
     }
 
     fn wire_field(&mut self, t: &Type, key: &str, field: &Ident, ty: &TokenStream2, omit: bool) -> TokenStream2 {
@@ -3358,7 +3374,7 @@ mod tests {
             Field::new("raw", Type::bytes().named("blob"), false),
             Field::new("at", Type::new(Kind::Instant(Default::default())).named("timestamp"), false),
             Field::new("spot", Type::new(Kind::Geometry(Default::default())).named("point"), false),
-            Field::new("tags", Type::new(Kind::Array(reylo_engine_core::types::ArrayType { distinct: true, ..reylo_engine_core::types::ArrayType::of(Slot::non_null(Type::string_of(vec!["a".into()]))) })).named("set"), false),
+            Field::new("tags", Type::new(Kind::Array(reylo_engine_core::types::ArrayType { distinct: true, ..reylo_engine_core::types::ArrayType::of(Slot::non_null(Type::string_of(vec!["a".into(), "b".into()]))) })).named("set"), false),
         ]);
         let mut types = Types::new(Dialect::Mysql, on, BTreeMap::new(), Span::call_site(), false);
         let (shape, _) = types.param(&mysql_ok, false, "user").unwrap();
@@ -3370,7 +3386,8 @@ mod tests {
         assert!(all.contains("#[serde(rename=\"at\",serialize_with=\"::reylo::__private::mysql_wire\")]pubat:::reylo::sqlx::types::chrono::DateTime<::reylo::sqlx::types::chrono::Utc>"), "{all}");
         // A geometry is its bytes, in hexadecimal as binary data is, and a SET its labels as text.
         assert!(all.contains("#[serde(rename=\"spot\",serialize_with=\"::reylo::__private::mysql_wire\")]pubspot:::std::vec::Vec<u8>"), "{all}");
-        assert!(all.contains("#[serde(rename=\"tags\")]pubtags:::std::string::String"), "{all}");
+        assert!(all.contains("::reylo::__private::set_of_labels(\"tags\",&[\"a\",\"b\"],value,serializer)"), "{all}");
+        assert!(all.contains("#[serde(rename=\"tags\",serialize_with=\"__reylo_member_0\")]pubtags:::std::string::String"), "{all}");
 
         let mysql_opt = Type::array(Slot::non_null(Type::structure(vec![
             Field { optional: true, ..Field::new("status", Type::string().named("varchar"), false) },

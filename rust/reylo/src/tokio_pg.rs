@@ -10,7 +10,7 @@
 //! has them on that database.
 
 use crate::pg_binary::{PgBinary, PgType, PgWrite};
-use crate::row_order::{Live, PgFields};
+use crate::row_order::{same_form, Live, PgFields};
 use crate::{BoxError, UnexpectedRow};
 use futures_util::{StreamExt, TryFutureExt, TryStreamExt};
 use std::fmt;
@@ -244,13 +244,6 @@ fn base(mut ty: &Type) -> &Type {
         ty = over;
     }
     ty
-}
-
-/// Whether two built-in types' values have one meaning and one binary form: texts, the two JSON types, whose
-/// readers tell them apart, addresses and bit strings.
-fn same_form(a: u32, b: u32) -> bool {
-    const FORMS: [&[u32]; 4] = [&[25, 1043, 1042, 19, 705], &[114, 3802], &[869, 650], &[1560, 1562]];
-    a == b || FORMS.iter().any(|form| form.contains(&a) && form.contains(&b))
 }
 
 /// Where a row holds each of its statement's columns.

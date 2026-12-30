@@ -132,6 +132,12 @@ impl Types {
         Ok(pg_type(&name, array))
     }
 
+    /// The id of `t`, or 0 for one that isn't built in.
+    pub(crate) fn built_in(&self, t: &Type) -> u32 {
+        let id = |(name, array): (String, bool)| ids(&name).map(|(own, of)| if array { of } else { own });
+        self.sql_name(t).and_then(id).unwrap_or(0)
+    }
+
     /// `reylo::__private::tokio::Column` of the column `name` of `t`: what the row is held to before it is
     /// read. A column arrives as its domain's base type.
     pub(crate) fn tokio_column(&self, name: &str, t: &Type) -> syn::Result<TokenStream2> {

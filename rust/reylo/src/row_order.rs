@@ -7,13 +7,27 @@
 use crate::pg_binary::PgBinary;
 use crate::BoxError as BoxDynError;
 
-/// A row value's fields in the order its statement was typed with, each that is a row value itself, or an
-/// array of one, with its own.
-pub struct PgFields(pub &'static [(&'static str, Option<&'static PgFields>)]);
+/// A row value's fields in the order its statement was typed with: each one's name, its type's id where that is
+/// built in, else 0, and its own fields where it is a row value itself, or an array of one.
+pub struct PgFields(pub &'static [(&'static str, u32, Option<&'static PgFields>)]);
+
+/// Whether a value of the built-in type `live` is read as one of the type `typed`. One that isn't built in says
+/// nothing here: it may be a domain over it.
+fn held(live: u32, typed: u32) -> bool {
+    const BUILT_IN: std::ops::Range<u32> = 1..10_000;
+    typed == 0 || !BUILT_IN.contains(&live) || same_form(live, typed)
+}
+
+/// Whether two built-in types' values have one meaning and one binary form: texts, the two JSON types, whose
+/// readers tell them apart, addresses and bit strings, and an array of each.
+pub(crate) fn same_form(a: u32, b: u32) -> bool {
+    const FORMS: [&[u32]; 8] = [&[25, 1043, 1042, 19, 705], &[114, 3802], &[869, 650], &[1560, 1562], &[1009, 1015, 1014, 1003], &[199, 3807], &[1041, 651], &[1561, 1563]];
+    a == b || FORMS.iter().any(|form| form.contains(&a) && form.contains(&b))
+}
 
 impl std::fmt::Display for PgFields {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        list(f, self.0.iter().map(|(name, of)| (*name, of.map(|of| of as &dyn std::fmt::Display))))
+        list(f, self.0.iter().map(|(name, _, of)| (*name, of.map(|of| of as &dyn std::fmt::Display))))
     }
 }
 
@@ -72,9 +86,10 @@ impl Live {
     /// since is passed over.
     pub(crate) fn read_as(&self, typed: &PgFields) -> Option<Order> {
         self.arrange(|fields| {
-            let field = |(name, of): &(&str, Option<&PgFields>)| {
+            let field = |(name, typed, of): &(&str, u32, Option<&PgFields>)| {
                 let at = fields.iter().position(|(here, _, _)| here == name)?;
                 let (_, id, ty) = &fields[at];
+                held(*id, *typed).then_some(())?;
                 Some((at, *id, of.map_or(Some(Order::Same), |of| ty.read_as(of))?))
             };
             typed.0.iter().map(field).collect()
@@ -85,10 +100,20 @@ impl Live {
     pub(crate) fn write_from(&self, typed: &PgFields) -> Option<Order> {
         self.arrange(|fields| {
             let field = |(here, id, ty): &(String, u32, Live)| {
-                let at = typed.0.iter().position(|(name, _)| here == name)?;
-                Some((at, *id, typed.0[at].1.map_or(Some(Order::Same), |of| ty.write_from(of))?))
+                let at = typed.0.iter().position(|(name, _, _)| here == name)?;
+                held(*id, typed.0[at].1).then_some(())?;
+                Some((at, *id, typed.0[at].2.map_or(Some(Order::Same), |of| ty.write_from(of))?))
             };
             (fields.len() == typed.0.len()).then(|| fields.iter().map(field).collect())?
+        })
+    }
+
+    /// The first field of `typed`'s that is there as another built-in type.
+    fn retyped(&self, typed: &PgFields) -> Option<&'static str> {
+        let Some(Live::Row(fields)) = self.row() else { return None };
+        typed.0.iter().find_map(|(name, typed, of)| {
+            let (_, id, ty) = fields.iter().find(|(here, _, _)| here == name)?;
+            if held(*id, *typed) { of.and_then(|of| ty.retyped(of)) } else { Some(*name) }
         })
     }
 
@@ -190,6 +215,9 @@ pub(crate) fn write_row(live: &Live, name: &str, typed: &PgFields, bytes: &[u8])
 }
 
 fn other_fields(name: &str, typed: &PgFields, live: &Live) -> String {
+    if let Some(field) = live.retyped(typed) {
+        return format!("the field {field} of {name} has another type than when the query was typed: build again on this database's schema");
+    }
     format!("the fields of {name} were {typed} when the query was typed, and are {live} on this database: build again on this database's schema")
 }
 
@@ -201,6 +229,7 @@ mod on_sqlx {
     use crate::sqlx::postgres::types::Oid;
     use crate::sqlx::postgres::{PgArgumentBuffer, PgConnection, PgPool, PgTypeInfo, PgTypeKind, Postgres};
     use crate::sqlx::{self, Column, Encode, Executor, Statement, Type};
+    use futures_util::future::BoxFuture;
     use std::collections::HashMap;
 
     fn live_of(ty: &PgTypeInfo) -> Live {
@@ -218,7 +247,7 @@ mod on_sqlx {
         match ty.kind() {
             PgTypeKind::Domain(ty) | PgTypeKind::Array(ty) => in_order(ty, typed),
             PgTypeKind::Composite(fields) => {
-                fields.len() == typed.0.len() && fields.iter().zip(typed.0).all(|((here, ty), (name, of))| here.as_str() == *name && of.is_none_or(|of| in_order(ty, of)))
+                fields.len() == typed.0.len() && fields.iter().zip(typed.0).all(|((here, ty), (name, id, of))| here.as_str() == *name && held(ty.oid().map_or(0, |oid| oid.0), *id) && of.is_none_or(|of| in_order(ty, of)))
             }
             // An unnamed record says nothing of its fields' names.
             _ => true,
@@ -259,19 +288,22 @@ mod on_sqlx {
     }
 
     /// The order the parameter `param` is written in, a value of the type `name`, on the database `db` is on.
-    /// `null` is a statement that returns a NULL of the type.
-    pub async fn row_order<'c, C: PgSession<'c>>(db: &mut C, null: &'static str, name: &'static str, typed: &PgFields, param: &str) -> sqlx::Result<Order> {
-        #[cfg(feature = "sqlx_0_9")]
-        let null = sqlx::SqlSafeStr::into_sql_str(null);
-        // sqlx keeps a statement it has prepared, and the types in it, for as long as the connection is open.
-        let statement = db.lend().prepare(null).await?;
-        let kept = statement.columns().first().map_or(Live::Other, |column| live_of(column.type_info()));
-        if let Some(order) = kept.write_from(typed) {
-            return Ok(order);
-        }
-        // One it can't be written as may have been put right since, so the catalog says what it is now.
-        let live = in_catalog(db.lend(), name).await?;
-        live.write_from(typed).ok_or_else(|| sqlx::Error::Encode(format!("the parameter {param} can't be written: {}", other_fields(name.trim_end_matches("[]"), typed, &live)).into()))
+    /// `null` is a statement that returns a NULL of the type. Boxed, so that a spawned query's future, which
+    /// holds this one, is `Send` whatever `C`'s lifetime.
+    pub fn row_order<'a, 'c: 'a, C: PgSession<'c> + 'a>(db: &'a mut C, null: &'static str, name: &'static str, typed: &'static PgFields, param: &'static str) -> BoxFuture<'a, sqlx::Result<Order>> {
+        Box::pin(async move {
+            #[cfg(feature = "sqlx_0_9")]
+            let null = sqlx::SqlSafeStr::into_sql_str(null);
+            // sqlx keeps a statement it has prepared, and the types in it, for as long as the connection is open.
+            let statement = db.lend().prepare(null).await?;
+            let kept = statement.columns().first().map_or(Live::Other, |column| live_of(column.type_info()));
+            if let Some(order) = kept.write_from(typed) {
+                return Ok(order);
+            }
+            // One it can't be written as may have been put right since, so the catalog says what it is now.
+            let live = in_catalog(db.lend(), name).await?;
+            live.write_from(typed).ok_or_else(|| sqlx::Error::Encode(format!("the parameter {param} can't be written: {}", other_fields(name.trim_end_matches("[]"), typed, &live)).into()))
+        })
     }
 
     /// The type `name` as the catalog has it now.
@@ -350,8 +382,8 @@ pub use on_sqlx::{read_row, row_order, row_value, PgRowValue, PgSession};
 mod tests {
     use super::*;
 
-    const NAME: PgFields = PgFields(&[("given", None), ("family", None)]);
-    const CARD: PgFields = PgFields(&[("main", Some(&NAME)), ("n", None), ("others", Some(&NAME))]);
+    const NAME: PgFields = PgFields(&[("given", 25, None), ("family", 25, None)]);
+    const CARD: PgFields = PgFields(&[("main", 0, Some(&NAME)), ("n", 23, None), ("others", 0, Some(&NAME))]);
 
     fn row(fields: Vec<(&str, u32, Live)>) -> Live {
         Live::Row(fields.into_iter().map(|(name, id, ty)| (name.into(), id, ty)).collect())
@@ -399,6 +431,15 @@ mod tests {
         let each = Live::Array(20000, Box::new(name()));
         assert_eq!(written(each.write_from(&NAME).unwrap(), &array(0, &[Some(record(&ada))])), array(20000, &[Some(turned(ada))]));
         assert_eq!(written(each.write_from(&NAME).unwrap(), &[0; 12]), [&[0; 8][..], &20000u32.to_be_bytes()].concat());
+    }
+
+    #[test]
+    fn a_field_of_another_type_is_refused_by_its_name() {
+        // An int4's four bytes, which a float4 would read as another number.
+        let card = |n| row(vec![("main", 20000, row(vec![("family", 1043, Live::Other), ("given", 25, Live::Other)])), ("n", n, Live::Other), ("others", 20001, Live::Array(20000, Box::new(row(vec![("family", 25, Live::Other), ("given", 25, Live::Other)]))))]);
+        assert!(card(23).read_as(&CARD).is_some() && card(23).write_from(&CARD).is_some() && card(20002).read_as(&CARD).is_some());
+        assert!(card(700).read_as(&CARD).is_none() && card(700).write_from(&CARD).is_none());
+        assert_eq!(other_fields("card", &CARD, &card(700)), "the field n of card has another type than when the query was typed: build again on this database's schema");
     }
 
     #[test]
