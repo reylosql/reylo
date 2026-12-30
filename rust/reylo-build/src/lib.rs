@@ -431,11 +431,12 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         let shape = types.column(column.whole.as_ref().unwrap_or(&column.ty), column.nullable, &column.name)?;
         let decode = shape.decode_ty();
         let index = proc_macro2::Literal::usize_unsuffixed(i);
+        let place = quote!(places.at(#index));
         let local = format_ident!("__reylo_{}", i);
         // A Postgres array is checked by its element, through its domains (`reylo::__private::array`).
         let get = match (dialect, shape.element_decode_ty()) {
-            (Dialect::Postgres, Some(element)) => quote!(::reylo::__private::array::<#decode, #element>(row, #index)?),
-            _ => quote!(::reylo::sqlx::Row::try_get::<#decode, _>(row, #index)?),
+            (Dialect::Postgres, Some(element)) => quote!(::reylo::__private::array::<#decode, #element>(row, #place)?),
+            _ => quote!(::reylo::sqlx::Row::try_get::<#decode, _>(row, #place)?),
         };
         let mut read = quote!(let #local = #get;);
         if !shape.decoded_as_is() {
@@ -453,8 +454,8 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         let mut convert = |at: Span| {
             let ident = format_ident!("__ReyloColumn{}", i, span = at);
             if by_field {
-                column_traits.push(column_or_uuid(&ident, column, &shape.ty(), dialect, &db_row, &index, quote!(#read ::core::result::Result::Ok(#local))));
-                let row = quote!(row);
+                column_traits.push(column_or_uuid(&ident, column, &shape.ty(), dialect, &db_row, &place, quote!(#read ::core::result::Result::Ok(#local))));
+                let row = quote!(row, &places);
                 quote_spanned!(at=> #ident::__reylo_from(#row)?)
             } else {
                 column_traits.push(column_into(&ident, column, &shape.ty(), holds_uuid));
@@ -646,10 +647,11 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
             #[allow(clippy::useless_conversion)]
             fn __reylo_decode(row: &#db_row) -> ::core::result::Result<Row, ::reylo::sqlx::Error> {
                 let read = || -> ::core::result::Result<Row, ::reylo::sqlx::Error> {
+                    let places = ::reylo::__private::places(row, &[#(#names),*])?;
                     #(#gets)*
                     ::core::result::Result::Ok(Row { #(#values,)* })
                 };
-                read().map_err(|error| ::reylo::__private::named(error, &[#(#names),*]))
+                read().map_err(|error| ::reylo::__private::named(row, error))
             }
         }
     });
@@ -942,7 +944,7 @@ fn column_into(ident: &Ident, column: &Column, ty: &TokenStream, needs_feature: 
 /// take to overlap: a field's type picks the one that holds for it, since no bytes and no text convert
 /// into a `Uuid` with `Into`. A SQLite column stores either form whatever its declared type, as sqlx
 /// writes a `Uuid`'s bytes into a `TEXT` column, so there the value is read as it is stored.
-fn column_or_uuid(ident: &Ident, column: &Column, ty: &TokenStream, dialect: Dialect, db_row: &TokenStream, index: &proc_macro2::Literal, read: TokenStream) -> TokenStream {
+fn column_or_uuid(ident: &Ident, column: &Column, ty: &TokenStream, dialect: Dialect, db_row: &TokenStream, place: &TokenStream, read: TokenStream) -> TokenStream {
     let refusal = column_refusal(column, ty, Some(""));
     let name = &column.name;
     let one = quote!(::reylo::__private::Uuid);
@@ -951,9 +953,9 @@ fn column_or_uuid(ident: &Ident, column: &Column, ty: &TokenStream, dialect: Dia
         Dialect::Sqlite => {
             let stored = quote!(::reylo::__private::StoredUuid);
             let stored = if column.nullable { quote!(::core::option::Option<#stored>) } else { stored };
-            quote!(::reylo::sqlx::Row::try_get::<#stored, _>(row, #index))
+            quote!(::reylo::sqlx::Row::try_get::<#stored, _>(row, #place))
         }
-        _ => quote!(<Self as #ident<#one>>::__reylo_read(row)),
+        _ => quote!(<Self as #ident<#one>>::__reylo_read(row, places)),
     };
     let uuid = quote!(::reylo::__private::uuid(#held, #name, SQL));
     let impls = if column.nullable {
@@ -965,7 +967,7 @@ fn column_or_uuid(ident: &Ident, column: &Column, ty: &TokenStream, dialect: Dia
         quote! {
             #[diagnostic::do_not_recommend]
             impl #ident<#one> for #field {
-                fn __reylo_from(row: &#db_row) -> ::reylo::sqlx::Result<Self> {
+                fn __reylo_from(row: &#db_row, places: &::reylo::__private::Places) -> ::reylo::sqlx::Result<Self> {
                     #uuid
                 }
             }
@@ -974,18 +976,18 @@ fn column_or_uuid(ident: &Ident, column: &Column, ty: &TokenStream, dialect: Dia
     quote! {
         #refusal
         trait #ident<__Via>: ::core::marker::Sized {
-            fn __reylo_read(row: &#db_row) -> ::reylo::sqlx::Result<#ty> {
+            fn __reylo_read(row: &#db_row, places: &::reylo::__private::Places) -> ::reylo::sqlx::Result<#ty> {
                 #read
             }
-            fn __reylo_from(row: &#db_row) -> ::reylo::sqlx::Result<Self>;
+            fn __reylo_from(row: &#db_row, places: &::reylo::__private::Places) -> ::reylo::sqlx::Result<Self>;
         }
         #[diagnostic::do_not_recommend]
         impl<__Field> #ident<()> for __Field
         where
             #ty: ::core::convert::Into<__Field>,
         {
-            fn __reylo_from(row: &#db_row) -> ::reylo::sqlx::Result<__Field> {
-                ::core::result::Result::Ok(::core::convert::Into::into(<Self as #ident<()>>::__reylo_read(row)?))
+            fn __reylo_from(row: &#db_row, places: &::reylo::__private::Places) -> ::reylo::sqlx::Result<__Field> {
+                ::core::result::Result::Ok(::core::convert::Into::into(<Self as #ident<()>>::__reylo_read(row, places)?))
             }
         }
         #(#impls)*
@@ -1539,13 +1541,13 @@ mod tests {
         // `select '019a…' as id`: one text the statement writes, whose Rust type is a text's.
         let literal = serde_json::json!({ "kind": "literal", "type": { "kind": "string" }, "value": "019a6b2c-3d4e-7f80-9a1b-2c3d4e5f6071" });
         let one = "::reylo::__private::Uuid";
-        let read_as = format!("<Selfas__ReyloColumn0<{one}>>::__reylo_read(row)");
+        let read_as = format!("<Selfas__ReyloColumn0<{one}>>::__reylo_read(row,places)");
         // SQLite stores bytes or text in a column of either, so its value is read as it is stored.
-        let stored = "::reylo::sqlx::Row::try_get::<::reylo::__private::StoredUuid,_>(row,0)";
+        let stored = "::reylo::sqlx::Row::try_get::<::reylo::__private::StoredUuid,_>(row,places.at(0))";
         for (dialect, ty, held) in [(super::Dialect::Mysql, &bytes, &*read_as), (super::Dialect::Postgres, &text, &read_as), (super::Dialect::Sqlite, &bytes, stored), (super::Dialect::Sqlite, &text, stored), (super::Dialect::Sqlite, &literal, stored)] {
             let module = read(dialect, true, ty.clone(), false);
             assert!(module.contains(&format!("impl__ReyloColumn0<{one}>for{one}{{")) && module.contains(&format!("impl__ReyloColumn0<{one}>for::core::option::Option<{one}>{{")), "{module}");
-            assert!(module.contains(&format!("::reylo::__private::uuid({held},\"id\",SQL)")) && module.contains("Row{id:__ReyloColumn0::__reylo_from(row)?,}"), "{module}");
+            assert!(module.contains(&format!("::reylo::__private::uuid({held},\"id\",SQL)")) && module.contains("Row{id:__ReyloColumn0::__reylo_from(row,&places)?,}"), "{module}");
             // sqlx 0.8 has a `Uuid` only with its own feature, which a crate that reads none leaves off.
             assert!(!module.contains("sqlx::types::Uuid"), "{module}");
             // A column that may be NULL needs an `Option`.
