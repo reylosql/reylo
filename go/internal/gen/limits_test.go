@@ -1,6 +1,9 @@
 package gen
 
-import "testing"
+import (
+	"strings"
+	"testing"
+)
 
 // TestSeconds reads how many digits of a second a type keeps off its smallest step.
 func TestSeconds(t *testing.T) {
@@ -13,5 +16,31 @@ func TestSeconds(t *testing.T) {
 		if got := (&Type{Kind: c.kind, Tick: c.tick}).seconds(); got != c.want {
 			t.Errorf("a %s of %q keeps %d digits, not %d", c.kind, c.tick, got, c.want)
 		}
+	}
+}
+
+// TestCodePages holds a cast to a varchar to its code page, and to ASCII in one of two bytes, which the engine doesn't
+// name and whose texts' length it leaves out.
+func TestCodePages(t *testing.T) {
+	four := int64(4)
+	for _, c := range []struct {
+		of   Type
+		want string
+	}{
+		{Type{Encoding: "windows-1252", Size: &Size{Unit: "byte", Max: &four}}, `reyloInPage(reyloPagewindows1252, reyloTextHeld(4, false, "characters", &q.V))`},
+		{Type{Encoding: "UTF-8", Size: &Size{Unit: "byte", Max: &four}}, `V", reyloTextHeld(4, false, "bytes", &q.V), `},
+		{Type{}, `reyloInPage("", reyloTextHeld(4, false, "bytes", &q.V))`},
+	} {
+		c.of.Kind, c.of.Label = "string", "varchar"
+		p := newPkg("db", sqlLib)
+		p.dialect = "sqlserver"
+		m := &mapper{pkg: p, file: newFile("q.sql"), query: "Q"}
+		got, err := m.declare(Slot{Name: "V", Type: &c.of, Cast: true, Written: "varchar(4)"}, "string", "q.V", "q.V")
+		if err != nil || !strings.Contains(got, c.want) {
+			t.Errorf("%q: %s %v, not %s", c.of.Encoding, got, err, c.want)
+		}
+	}
+	if !strings.ContainsRune(codePages["windows-1252"], '€') || strings.ContainsRune(codePages["windows-1252"], '李') {
+		t.Error(codePages["windows-1252"])
 	}
 }

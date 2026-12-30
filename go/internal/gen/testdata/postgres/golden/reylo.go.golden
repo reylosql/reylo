@@ -27,6 +27,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
 
 	"github.com/google/uuid"
@@ -161,7 +162,7 @@ func (v *Address) reyloRead(at reyloAt, format int16, src []byte) error {
 func (v Address) reyloMembers() []reyloMember {
 	return []reyloMember{
 		{name: "street", value: v.Street, null: true},
-		{name: "zip", value: v.Zip, null: true},
+		{name: "zip", value: reyloArg(v.Zip, reyloHeldTo(10, false, "characters", reyloTextOf[*string]("text"))), null: true},
 		{name: "moods", value: v.Moods, null: true},
 		{name: "at", value: reyloObjectOrNull(reyloObjectOf[Geo])(v.At), null: true},
 		{name: "seen", value: reyloArg(v.Seen, reyloTextOf[*time.Time]("timestamptz")), null: true},
@@ -272,6 +273,26 @@ func (v Reading) reyloMembers() []reyloMember {
 	}
 }
 
+// Shelf is the composite public.shelf.
+type Shelf struct {
+	Spot  *string   `json:"spot"`
+	Codes []*string `json:"codes"`
+}
+
+func (v *Shelf) reyloRead(at reyloAt, format int16, src []byte) error {
+	return reyloReadRecord("public.shelf", at, format, src,
+		reyloField("spot", &v.Spot, reyloAs[*string]("text")),
+		reyloField("codes", &v.Codes, reyloReadList(reyloAs[*string]("text"))),
+	)
+}
+
+func (v Shelf) reyloMembers() []reyloMember {
+	return []reyloMember{
+		{name: "spot", value: reyloArg(v.Spot, reyloHeldTo(4, false, "characters", reyloTextOf[*string]("text"))), null: true},
+		{name: "codes", value: reyloArg(v.Codes, reyloWriteList(reyloHeldTo(4, false, "characters", reyloTextOf[*string]("text")))), null: true},
+	}
+}
+
 // reyloComposites are the composite types this package uses, as the database it was generated on has
 // them: each one's name, its fields in order, and those that hold another.
 var reyloComposites = map[string]reyloComposite{
@@ -279,6 +300,7 @@ var reyloComposites = map[string]reyloComposite{
 	"public.customers": {"customers", []string{"id", "home", "other", "past", "moods", "wishes", "embedding", "half", "docs", "stays", "mac", "macs", "emails"}, map[string]string{"home": "public.address", "other": "public.address", "past": "public.address"}},
 	"public.geo":       {"geo", []string{"lat", "lng"}, nil},
 	"public.reading":   {"reading", []string{"level", "taken"}, nil},
+	"public.shelf":     {"shelf", []string{"spot", "codes"}, nil},
 }
 
 // JSONInt is an integer inside a JSON document that a JSON Schema calls one, which may be written 1.0 or
@@ -1383,6 +1405,42 @@ func reyloHeldMember(schema func() *reyloSchema, v any) any {
 	return json.RawMessage(text)
 }
 
+// reyloHeldTo writes text as write does, or is an error where the type of its member doesn't hold it whole.
+func reyloHeldTo[T any](n int, exactly bool, unit string, write func(T) (*string, error)) func(T) (*string, error) {
+	return func(v T) (*string, error) {
+		s, err := write(v)
+		if err == nil && s != nil {
+			err = reyloHolds(n, exactly, unit, *s)
+		}
+		return s, err
+	}
+}
+
+// reyloHolds is why a type of n characters, bytes or UTF-16 units, or of exactly n, doesn't hold a value whole. A
+// database cuts spaces past them, and in a cast anything, and reports nothing.
+func reyloHolds(n int, exactly bool, unit, v string) error {
+	count, only := len(v), "at most"
+	switch unit {
+	case "characters":
+		count = utf8.RuneCountInString(v)
+	case "UTF-16 units":
+		count = 0
+		for _, r := range v {
+			count += utf16.RuneLen(r)
+		}
+	}
+	if exactly {
+		only = "exactly"
+	}
+	if count == 1 {
+		unit = strings.TrimSuffix(unit, "s")
+	}
+	if count > n || exactly && count < n {
+		return fmt.Errorf("it has %d %s, and its type takes %s %d", count, unit, only, n)
+	}
+	return nil
+}
+
 // reyloInJSON reads a value in a document as read does its column's text.
 func reyloInJSON[T any](read func(int16, []byte, *T) error) func(*T, []byte) error {
 	return func(dst *T, b []byte) error {
@@ -1684,6 +1742,20 @@ func reyloObjectsOf[T any](of func(T) any) func([]T) any {
 	}
 }
 
+var reyloOctal = regexp.MustCompile("^[\\\\][23][0-7][0-7]$")
+
+// reyloOneByte writes Postgres's "char" as write does, or is an error for more than the one byte it keeps, which text
+// as \200 is too.
+func reyloOneByte[T any](write func(T) (*string, error)) func(T) (*string, error) {
+	return func(v T) (*string, error) {
+		s, err := write(v)
+		if err == nil && s != nil && !reyloOctal.MatchString(*s) {
+			err = reyloHolds(1, false, "bytes", *s)
+		}
+		return s, err
+	}
+}
+
 // reyloOrEmpty is s, or an empty slice for nil, which a parameter that takes no null binds as empty.
 func reyloOrEmpty[S ~[]E, E any](s S) S {
 	if s == nil {
@@ -1973,6 +2045,65 @@ func reyloReadRecord(label string, at reyloAt, format int16, src []byte, fields 
 		return fmt.Errorf("reylo: a value of %s has the fields (%s) here, where %s were expected: run reylo generate again on this database's schema", label, strings.Join(names, ", "), reyloBuilt(label))
 	}
 	return nil
+}
+
+// reyloReadText reads a value of a type Go has none for as its text, of a type named as Postgres names it.
+func reyloReadText(name string) func(int16, []byte, *string) error {
+	return func(format int16, src []byte, dst *string) error {
+		if src == nil {
+			return errors.New("reylo: NULL read into a string inferred never to be NULL")
+		}
+		if name == "char" {
+			// Its one byte, or that byte as a character where pgx read it: a zero for none, and one past ASCII
+			// in octal, as Postgres writes it.
+			one := []rune(string(src))
+			if len(src) == 1 {
+				one[0] = rune(src[0])
+			}
+			if *dst = strings.Trim(string(src), "\x00"); len(one) == 1 && one[0] > 127 {
+				*dst = fmt.Sprintf("\\%03o", one[0])
+			}
+			return nil
+		}
+		if name == "tsvector" {
+			// pgx may write a quote in a word after a backslash, where Postgres writes the quote twice.
+			defer func() { *dst = strings.NewReplacer("\\\\", "\\\\", "\\'", "''").Replace(*dst) }()
+		}
+		if format == pgtype.TextFormatCode {
+			*dst = string(src)
+			return nil
+		}
+		if strings.HasSuffix(name, "sparsevec") && len(src) >= 12 {
+			// How many numbers it has, how many aren't zero, four bytes unused, the place of each and the numbers.
+			n := int(binary.BigEndian.Uint32(src[4:]))
+			if len(src) != 12+8*n {
+				return fmt.Errorf("reylo: can't read %d bytes as a sparsevec", len(src))
+			}
+			texts := make([]string, n)
+			for i := range n {
+				at, number := binary.BigEndian.Uint32(src[12+4*i:]), math.Float32frombits(binary.BigEndian.Uint32(src[12+4*(n+i):]))
+				texts[i] = fmt.Sprintf("%d:%s", at+1, strconv.FormatFloat(float64(number), 'g', -1, 32))
+			}
+			*dst = fmt.Sprintf("{%s}/%d", strings.Join(texts, ","), binary.BigEndian.Uint32(src))
+			return nil
+		}
+		m := reyloMaps.Get().(*pgtype.Map)
+		defer reyloMaps.Put(m)
+		t, ok := m.TypeForName(name)
+		if !ok {
+			return fmt.Errorf("reylo: %s arrived in binary, which nothing here reads: cast it to text in the statement", name)
+		}
+		v, err := t.Codec.DecodeDatabaseSQLValue(m, t.OID, format, src)
+		switch b := v.(type) {
+		case []byte:
+			v = string(b)
+		case int64:
+			// As in reyloScanAs.
+			v = uint64(b)
+		}
+		*dst = fmt.Sprint(v)
+		return err
+	}
 }
 
 // reyloReadVector reads pgvector's vector or halfvec, nil for a null.

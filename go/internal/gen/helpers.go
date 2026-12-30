@@ -2371,6 +2371,109 @@ func reyloCutText(text string, digits int) string {
 	return text[:keep] + text[end:]
 }
 `},
+	"reyloHolds": {imports: []string{"fmt", "strings", "unicode/utf16", "unicode/utf8"}, src: `// reyloHolds is why a type of n characters, bytes or UTF-16 units, or of exactly n, doesn't hold a value whole. A
+// database cuts spaces past them, and in a cast anything, and reports nothing.
+func reyloHolds(n int, exactly bool, unit, v string) error {
+	count, only := len(v), "at most"
+	switch unit {
+	case "characters":
+		count = utf8.RuneCountInString(v)
+	case "UTF-16 units":
+		count = 0
+		for _, r := range v {
+			count += utf16.RuneLen(r)
+		}
+	}
+	if exactly {
+		only = "exactly"
+	}
+	if count == 1 {
+		unit = strings.TrimSuffix(unit, "s")
+	}
+	if count > n || exactly && count < n {
+		return fmt.Errorf("it has %d %s, and its type takes %s %d", count, unit, only, n)
+	}
+	return nil
+}
+`},
+	"reyloHeldTo": {needs: []string{"reyloHolds"}, src: `// reyloHeldTo writes text as write does, or is an error where the type of its member doesn't hold it whole.
+func reyloHeldTo[T any](n int, exactly bool, unit string, write func(T) (*string, error)) func(T) (*string, error) {
+	return func(v T) (*string, error) {
+		s, err := write(v)
+		if err == nil && s != nil {
+			err = reyloHolds(n, exactly, unit, *s)
+		}
+		return s, err
+	}
+}
+`},
+	"reyloOneByte": {imports: []string{"regexp"}, needs: []string{"reyloHolds"}, src: `var reyloOctal = regexp.MustCompile("^[\\\\][23][0-7][0-7]$")
+
+// reyloOneByte writes Postgres's "char" as write does, or is an error for more than the one byte it keeps, which text
+// as \200 is too.
+func reyloOneByte[T any](write func(T) (*string, error)) func(T) (*string, error) {
+	return func(v T) (*string, error) {
+		s, err := write(v)
+		if err == nil && s != nil && !reyloOctal.MatchString(*s) {
+			err = reyloHolds(1, false, "bytes", *s)
+		}
+		return s, err
+	}
+}
+`},
+	"reyloTextHeld": {needs: []string{"reyloHolds", "reyloUnwritten"}, src: `// reyloTextHeld is text as it is sent, or an error where the type written for it doesn't hold it whole.
+func reyloTextHeld(n int, exactly bool, unit string, v *string) any {
+	if v == nil {
+		return nil
+	}
+	if err := reyloHolds(n, exactly, unit, *v); err != nil {
+		return reyloUnwritten{err}
+	}
+	return *v
+}
+`},
+	"reyloBytesHeld": {needs: []string{"reyloHolds", "reyloUnwritten"}, src: `// reyloBytesHeld is bytes as they are sent, or an error where the type written for them doesn't hold them whole.
+func reyloBytesHeld[T []byte | *[]byte](n int, exactly bool, unit string, v T) any {
+	b, given := any(v).([]byte)
+	if p, _ := any(v).(*[]byte); p != nil {
+		b, given = *p, true
+	}
+	if given && b != nil {
+		if err := reyloHolds(n, exactly, unit, string(b)); err != nil {
+			return reyloUnwritten{err}
+		}
+	}
+	return v
+}
+`},
+	"reyloHexHeld": {needs: []string{"reyloBytesHeld", "reyloHex"}, src: `// reyloHexHeld is a member's bytes in hexadecimal, or an error where its type doesn't hold them whole.
+func reyloHexHeld[T []byte | *[]byte](n int, exactly bool, unit string, v T) any {
+	if held, refused := reyloBytesHeld(n, exactly, unit, v).(reyloUnwritten); refused {
+		return held
+	}
+	return reyloHex(v)
+}
+`},
+	"reyloInPage": {imports: []string{"fmt", "strings", "unicode/utf8"}, needs: []string{"reyloUnwritten"}, src: `// reyloInPage is text as it is sent, or an error for a character past ASCII that a varchar's code page, whose are page,
+// doesn't have: SQL Server writes a ? for it, or one that looks like it, and reports nothing.
+func reyloInPage(page string, held any) any {
+	text, _ := held.(string)
+	for _, c := range text {
+		if c >= utf8.RuneSelf && !strings.ContainsRune(page, c) {
+			return reyloUnwritten{fmt.Errorf("it has the character %c, which its type may not have in the database's code page: cast it as nvarchar", c)}
+		}
+	}
+	return held
+}
+`},
+	"reyloCastHeld": {needs: []string{"reyloDeclared", "reyloNamed", "reyloUnwritten"}, src: `// reyloCastHeld is p, or an error that names the parameter where held is one: SQL Server's cast would cut the value.
+func reyloCastHeld(parameter string, held any, p reyloParam) reyloParam {
+	if _, refused := held.(reyloUnwritten); refused {
+		p.value = reyloNamed(parameter, held)
+	}
+	return p
+}
+`},
 	"reyloWithin": {needs: []string{"reyloKeeps"}, src: `// reyloWithin writes a decimal as write does, or is an error where the type of its member would round it.
 func reyloWithin[T any](whole, scale int, write func(T) (*string, error)) func(T) (*string, error) {
 	return func(v T) (*string, error) {
