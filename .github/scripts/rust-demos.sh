@@ -184,6 +184,14 @@ grep -q 'get_user.sql changed after its module was written' "${RUNNER_TEMP:-/tmp
 mv "${RUNNER_TEMP:-/tmp}/get_user.sql" "$query"
 echo '::endgroup::'
 
+echo '::group::examples/rust, the project the docs point to'
+# On the workspace's own versions, since the example commits no lockfile.
+psql "$pg" -v ON_ERROR_STOP=1 -q -c 'drop database if exists rust_example' -c 'create database rust_example'
+psql "$server/rust_example" -v ON_ERROR_STOP=1 -q -f examples/rust/setup.sql
+cp Cargo.lock examples/rust/Cargo.lock
+for run in run test; do DATABASE_URL="$server/rust_example" cargo "$run" -q --manifest-path examples/rust/Cargo.toml; done
+echo '::endgroup::'
+
 echo '::group::a refused statement fails the build where it is written'
 # The macro's error names the line and column inside the string, since rustc underlines the whole string.
 queries=rust/demo-reylo/src/queries.rs

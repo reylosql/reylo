@@ -6,7 +6,7 @@ on:
   push:
     branches:
       - main
-  # A pull request that changes only Markdown, the docs site or the examples runs none of this: Vercel's build of the site checks the site (its type check, links, headings and routes, and that the captured types are current), play.yml builds reylo play's page from it, and no job here reads an example. The site's files that the loader's tests or the package build read otherwise still run it: its install, the published type descriptor schema and the CLI pages the CLI's help is held to, the notice the engine's packages carry, engine/syntax/NOTICE.md, and the bundled CLI docs snapshot under engine/cli/docs/.
+  # A pull request that changes only Markdown, the docs site or the examples runs none of this: Vercel's build of the site checks the site (its type check, links, headings and routes, and that the captured types are current), play.yml builds reylo play's page from it, and no job here reads an example but Rust's, which the crates' job builds and runs. The site's files that the loader's tests or the package build read otherwise still run it: its install, the published type descriptor schema and the CLI pages the CLI's help is held to, the notice the engine's packages carry, engine/syntax/NOTICE.md, and the bundled CLI docs snapshot under engine/cli/docs/.
   pull_request:
     branches:
       - main
@@ -18,6 +18,7 @@ on:
       - engine/syntax/NOTICE.md
       - engine/cli/docs/**
       - "!examples/**"
+      - examples/rust/**
       - "!site/**"
       - site/package.json
       - site/pnpm-lock.yaml
@@ -136,7 +137,7 @@ jobs:
               # The Rust crate's types, which the playground's engine prints too (its `rust` export).
               rust/reylo-build/*) rust=true binary=true playground=true ;;
               # The Rust crate, whose generator the binary's reylo generate runs.
-              rust/*) rust=true binary=true ;;
+              rust/* | examples/rust/*) rust=true binary=true ;;
               oracle/cases/* | oracle/overloads.txt) postgres=true ;;
               go/*) go=true ;;
             esac

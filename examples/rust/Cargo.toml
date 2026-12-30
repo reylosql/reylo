@@ -1,0 +1,15 @@
+[package]
+name = "reylo-example-rust"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Its own workspace, apart from the repository's.
+[workspace]
+
+[dependencies]
+dotenvy = "0.15"
+jiff = "1"
+reylo = { path = "../../rust/reylo", features = ["jiff"] }
+sqlx = { version = "0.9", features = ["postgres", "runtime-tokio"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
