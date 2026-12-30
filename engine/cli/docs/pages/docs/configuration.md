@@ -399,7 +399,7 @@ Some codecs need extra setup:
 
 - **Decimals.** Install the library beside the `.sql` file, and use its package name. For big.js, also install `@types/big.js`. In decimal.js, arithmetic rounds to 20 significant digits unless you raise its `precision`.
 - **Temporal.** Needs a runtime with a global `Temporal`. If your project installs `temporal-spec`, load its global types yourself.
-- **Offsets.** A `datetimeoffset` comes back with its offset as the time zone, such as `+05:30`. A parameter in a named zone is rejected, since the column keeps only the offset. Pass `value.withTimeZone(value.offset)`.
+- **Offsets.** A `datetimeoffset` parameter in a named zone is rejected, since the column keeps only the offset. Pass `value.withTimeZone(value.offset)`. Reading one [waits on the driver](https://reylo.dev/docs/sqlserver#dates-and-times), and gives its offset as the time zone, such as `+05:30`.
 - **Vectors.** Typed as `Float32Array`, or `Float16Array` for a `halfvec`. A `halfvec` needs a runtime with a global `Float16Array`.
 - **Geometries.** Install `@types/geojson`. The SRID is in `srid`. If a parameter has no `srid`, it takes the SRID of the table column it's written to or compared with. In `::rows(…)`, set it on each value.
 - **Network addresses.** Install ip-address. Typed as its `Address4` or `Address6`.

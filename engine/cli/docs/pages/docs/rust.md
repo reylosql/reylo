@@ -212,7 +212,7 @@ let other = reylo::sqlx::query!("select name from users where id = :id", id = id
 - **Enum parameters.** An inline `query!` can't name its own enum, but `#[reylo::sqlx::sql]` with declared `Params` can. Import `reylo::Enum`. Then pass `kind.cast()` for an enum parameter, or `kind.label()` for text.
 - **Results.** Calling `.run()` returns `Row`, `Option<Row>`, `Vec<Row>`, or a `u64` count of affected rows. A query that returns many rows also has `.stream(&pool)`.
 - **Local row types.** Each `reylo::sqlx::query!` defines its own row type. Use `#[reylo::sqlx::sql]` to return a named `Row` from a function, supply custom types, or add an `impl` block.
-- **Structured inputs.** A parameter that's a `::row(…)` or `::rows(…)`, a Postgres composite, or a typed JSON object needs `#[reylo::sqlx::sql]`. A `query!` call can't name its generated type.
+- **Structured inputs.** A parameter that's a `::row(…)` or `::rows(…)`, or a typed JSON object, needs `#[reylo::sqlx::sql]`. A `query!` call can't name its generated type.
 
 ## Named modules
 
@@ -287,6 +287,12 @@ let published = posts_by_publication::Query { status: Publication::Published }.r
 
 A type that doesn't convert fails to compile, and the error names the parameter. A JSON parameter takes any value serde writes.
 
+A parameter can't be a Postgres row value, such as `:user::users`, since Postgres reads its fields by position. Take it in a `::row`, which matches them by name:
+
+```sql
+select input.owner from :input::row(owner users) as input
+```
+
 ### Results
 
 What `.run()` returns follows the statement's cardinality:
@@ -352,8 +358,6 @@ let mut tx = pool.begin().await?;
 let user = get_user::Query { id: 1 }.run(&mut *tx).await?;
 tx.commit().await?;
 ```
-
-A query with a Postgres composite parameter runs on a pool or a connection, not on every `sqlx::PgExecutor`. In a generic function, take an `impl reylo::PgSession<'_>` for it. A composite's fields are matched by name. Restart your app after a migration that reorders them.
 
 ### Streams
 

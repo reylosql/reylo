@@ -3312,6 +3312,8 @@ mod tests {
         let mut types = Types::new(Dialect::Postgres, on, domains, Span::call_site(), false);
         let c1 = types.column(&named_comp, false, "addr").unwrap();
         let c2 = types.column(&anon_record, false, "buyer").unwrap();
+        let refused = types.whole_row(&Type::array(Slot::nullable(named_comp)), "homes");
+        assert!(refused.contains("the parameter `homes` is a row value of public.address") && refused.contains("`from :input::row(homes public.address[]) as input`"), "{refused}");
         let finished = types.finish(&BTreeSet::new()).unwrap();
         assert_eq!(normal(finished.named(c1.ty())), "Address");
         assert_eq!(normal(finished.named(c2.ty())), "Buyer");
