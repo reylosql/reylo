@@ -95,34 +95,36 @@ func reyloCHDay(raw time.Time) (time.Time, error) {
 	"reyloCHCivilDay": {imports: []string{"time", civilPath}, src: `// reyloCHCivilDay is a date, which clickhouse-go gives at midnight in the machine's zone.
 func reyloCHCivilDay(raw time.Time) (civil.Date, error) { return civil.DateOf(raw), nil }
 `},
-	"reyloCHInstant": {imports: []string{"errors", "math", "time"}, src: `// reyloCHInstant reads a DateTime64 of digits after its seconds, in UTC. clickhouse-go counts its nanoseconds in 64 bits,
+	"reyloCHInstant": {imports: []string{"errors", "math", "time"}, src: `// reyloCHInverses are the inverses modulo 2^64 of 5^9, 5^8 and so on to 5^0.
+var reyloCHInverses = [...]uint64{10252389860571520109, 14368461155438497313, 16502073556063831717, 8723391485480952121, 6723469279985657373, 15170602326218735249, 2066035336255469781, 10330176681277348905, 14757395258967641293, 1}
+
+// reyloCHInstant reads a DateTime64 of digits after its seconds, in UTC. clickhouse-go counts its nanoseconds in 64 bits,
 // which wrap for a time before 1677 or after 2262 (https://github.com/ClickHouse/ch-go/issues/1322). The count was
 // multiplied by a power of 10, so dividing by its powers of 5 modulo 2^64 gives back all but the count's highest
 // bits, and the years ClickHouse has, 0 to 9999, say those.
 func reyloCHInstant(digits int) func(time.Time) (time.Time, error) {
-	twos, second, inverse := 9-digits, int64(math.Pow10(digits)), uint64(1)
-	odd := uint64(math.Pow(5, float64(twos)))
-	for range 6 {
-		inverse *= 2 - odd*inverse
+	const first, last = -62167219200, 253402300799
+	twos, tick := 9-digits, int64(1)
+	for range twos {
+		tick *= 10
 	}
-	first, last := time.Date(0, 1, 1, 0, 0, 0, 0, time.UTC).Unix(), time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC).Unix()
 	return func(raw time.Time) (v time.Time, err error) {
-		low := int64(uint64(raw.UnixNano())>>twos*inverse<<twos) >> twos
-		ticks := []int64{low}
+		low := int64(uint64(raw.UnixNano())>>twos*reyloCHInverses[digits]<<twos) >> twos
+		ticks := [3]int64{low, low, low}
 		switch {
 		case twos == 1:
-			ticks = append(ticks, low^math.MinInt64)
+			ticks[1] = low ^ math.MinInt64
 		case twos > 1:
-			ticks = append(ticks, low-1<<(64-twos), low+1<<(64-twos))
+			ticks[1], ticks[2] = low-1<<(64-twos), low+1<<(64-twos)
 		}
 		found := 0
-		for _, n := range ticks {
-			seconds, rest := n/second, n%second
+		for i, n := range ticks {
+			seconds, rest := n/(1e9/tick), n%(1e9/tick)
 			if rest < 0 {
-				seconds, rest = seconds-1, rest+second
+				seconds, rest = seconds-1, rest+1e9/tick
 			}
-			if seconds >= first && seconds <= last {
-				v = time.Unix(seconds, rest*int64(math.Pow10(twos))).UTC()
+			if seconds >= first && seconds <= last && (i == 0 || n != low) {
+				v = time.Unix(seconds, rest*tick).UTC()
 				found++
 			}
 		}
@@ -150,7 +152,7 @@ func reyloCHLabelOf[T ~string](raw string) (T, error) { return T(raw), nil }
 	"reyloCHDecimalString": {imports: []string{"github.com/shopspring/decimal"}, src: `// reyloCHDecimalString is a decimal's exact text.
 func reyloCHDecimalString(raw decimal.Decimal) (string, error) { return raw.String(), nil }
 `},
-	"reyloCHBigOf": {imports: []string{"math/big"}, src: `// reyloCHBigOf is a wide integer of a tuple's.
+	"reyloCHBigOf": {imports: []string{"math/big"}, src: `// reyloCHBigOf is a wide integer inside another value.
 func reyloCHBigOf(raw big.Int) (*big.Int, error) { return &raw, nil }
 `},
 	"reyloCHVariantOf": {imports: []string{"fmt", "github.com/ClickHouse/clickhouse-go/v2/lib/chcol", "strings"}, needs: []string{"reyloCHShape"}, src: `// reyloCHVariantOf reads a Variant's value by the type it is of, nil for a null.
@@ -249,7 +251,7 @@ func reyloCHBig(bits uint, unsigned, nullable bool) func(*big.Int, bool) (string
 		case v == nil && nullable:
 			return reyloCHNull(top), nil
 		case v == nil:
-			return "", errors.New("it is nil, and takes no null")
+			return "", errors.New("null, which it takes none of")
 		}
 		first, end := new(big.Int), new(big.Int).Lsh(big.NewInt(1), bits)
 		if !unsigned {
@@ -300,7 +302,7 @@ func reyloCHQuoted(text string, top bool) string {
 	return func(v netip.Addr, top bool) (string, error) {
 		switch {
 		case !v.IsValid():
-			return "", errors.New("it is the zero netip.Addr, which is no address")
+			return "", errors.New("null, which it takes none of")
 		case v.Is4() != four:
 			return "", fmt.Errorf("%s is no address of its type", v)
 		case v.Zone() != "":
@@ -318,6 +320,16 @@ func reyloCHString(v string, top bool) (string, error) {
 		return v, nil
 	}
 	return "'" + strings.ReplaceAll(v, "'", "\\'") + "'", nil
+}
+`},
+	"reyloCHFixed": {imports: []string{"fmt"}, needs: []string{"reyloCHString"}, src: `// reyloCHFixed writes a FixedString of n bytes. ClickHouse adds zero bytes to a shorter one, which is then another.
+func reyloCHFixed(n int) func(string, bool) (string, error) {
+	return func(v string, top bool) (string, error) {
+		if len(v) != n {
+			return "", fmt.Errorf("it has %d bytes, and its type takes exactly %d", len(v), n)
+		}
+		return reyloCHString(v, top)
+	}
 }
 `},
 	"reyloCHLabel": {imports: []string{"fmt", "slices"}, needs: []string{"reyloCHString"}, src: `// reyloCHLabel writes an enum's label, or is an error for one it doesn't have.
@@ -420,20 +432,20 @@ func reyloCHMap[K comparable, V any](key func(K, bool) (string, error), value fu
 	}
 }
 `},
-	"reyloCHColumns": {imports: []string{"fmt", "github.com/ClickHouse/clickhouse-go/v2/lib/driver", "slices"}, needs: []string{"reyloCHShape"}, src: `// reyloCHColumn is a column's name and the shape of its type.
+	"reyloCHColumns": {imports: []string{"fmt", "github.com/ClickHouse/clickhouse-go/v2/lib/driver", "reflect", "slices"}, needs: []string{"reyloCHShape"}, src: `// reyloCHColumn is a column's name and the shape of its type.
 type reyloCHColumn struct{ name, shape string }
 
 // reyloCHRows are rows whose Scan fills columns by their names, wherever a select * has them.
 type reyloCHRows struct {
 	driver.Rows
 	places []int // the place of each column read
-	n      int   // how many there are
 }
 
 func (r *reyloCHRows) Scan(dest ...any) error {
-	all := make([]any, r.n)
-	for i := range all {
-		all[i] = new(any)
+	types := r.ColumnTypes()
+	all := make([]any, len(types))
+	for i, t := range types {
+		all[i] = reflect.New(t.ScanType()).Interface()
 	}
 	for i, at := range r.places {
 		all[at] = dest[i]
@@ -467,10 +479,10 @@ func reyloCHColumns(rows driver.Rows, want []reyloCHColumn) (driver.Rows, error)
 	if inPlace {
 		return rows, nil
 	}
-	return &reyloCHRows{rows, places, len(names)}, nil
+	return &reyloCHRows{rows, places}, nil
 }
 `},
-	"reyloCHShape": {imports: []string{"regexp", "strconv", "strings"}, src: `var reyloCHToken = regexp.MustCompile("\x60(?:[^\x60\\\\]|\\\\.)*\x60|'(?:[^'\\\\]|\\\\.)*'|[A-Za-z_0-9.]+|[(),=-]")
+	"reyloCHShape": {imports: []string{"regexp", "slices", "strconv", "strings"}, src: `var reyloCHToken = regexp.MustCompile("\x60(?:[^\x60\\\\]|\\\\.)*\x60|'(?:[^'\\\\]|\\\\.)*'|[A-Za-z_0-9.]+|[(),=-]")
 
 // reyloCHShape is a type's text without what its Go type doesn't turn on: an enum's labels, a decimal's digits, a time's
 // zone, and LowCardinality.
@@ -513,6 +525,10 @@ func reyloCHShape(name string) string {
 				if next() != "," {
 					break
 				}
+			}
+			if outer == "Tuple" && len(parts) > 0 && parts[0][0] == '"' {
+				// A struct's fields are filled by name, in any order.
+				slices.Sort(parts)
 			}
 			switch inner := strings.Join(parts, ", "); outer {
 			case "LowCardinality":

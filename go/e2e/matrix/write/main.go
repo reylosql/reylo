@@ -18,6 +18,7 @@ import (
 	"slices"
 	"strings"
 
+	_ "github.com/ClickHouse/clickhouse-go/v2"
 	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
 	_ "github.com/microsoft/go-mssqldb"
@@ -121,6 +122,9 @@ func databases(ctx context.Context, d *matrix.Dialect, server string) (string, e
 		case "mysql":
 			u = with(server, name)
 			driver, admin, source, drop = "mysql", dsn.MySQL(with(server, ""), ""), dsn.MySQL(u, "multiStatements=true"), "drop database if exists "+name
+		case "clickhouse":
+			u = "clickhouse+" + strings.TrimPrefix(with(server, name), "clickhouse+")
+			driver, admin, source, drop = "clickhouse", strings.TrimPrefix(with(server, "default"), "clickhouse+"), strings.TrimPrefix(u, "clickhouse+"), "drop database if exists "+name
 		case "sqlserver":
 			u = with(server, name)
 			driver, admin, source, drop = "sqlserver", dsn.SQLServer(with(server, "master")), dsn.SQLServer(u), "if db_id('"+name+"') is not null begin alter database "+name+" set single_user with rollback immediate; drop database "+name+" end"
@@ -136,7 +140,14 @@ func databases(ctx context.Context, d *matrix.Dialect, server string) (string, e
 		if d.Name == "mysql" && !vectors(ctx, source) {
 			d.Cases = slices.DeleteFunc(d.Cases, func(c matrix.Case) bool { return c.Name == "vector" })
 		}
-		if err := run(ctx, driver, source, d.Schema()); err != nil {
+		var schema []string
+		if d.Tables == nil {
+			schema = []string{d.Schema()}
+		}
+		for i := 0; d.Tables != nil && i < len(d.Cases); i++ {
+			schema = append(schema, d.Tables(d.Cases[i])...)
+		}
+		if err := run(ctx, driver, source, schema...); err != nil {
 			return "", err
 		}
 	}
@@ -151,7 +162,7 @@ func run(ctx context.Context, driver, source string, statements ...string) error
 	defer db.Close()
 	for _, s := range statements {
 		if _, err := db.ExecContext(ctx, s); err != nil {
-			return err
+			return fmt.Errorf("%w\n%.300s", err, s)
 		}
 	}
 	return nil

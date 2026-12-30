@@ -33,8 +33,8 @@ type OrderPlacesRow struct {
 	Areas  orb.MultiPolygon   `json:"areas"`
 }
 
-// OrderPlacesExtra is the object in the column extra, the same type as InsertPlaceExtra.
-type OrderPlacesExtra = InsertPlaceExtra
+// OrderPlacesExtra is the object in the column extra, the same type as GetOrderExtra.
+type OrderPlacesExtra = GetOrderExtra
 
 func readOrderPlacesExtra(raw []any) (v OrderPlacesExtra, err error) {
 	if len(raw) != 2 {
@@ -49,11 +49,8 @@ func readOrderPlacesExtra(raw []any) (v OrderPlacesExtra, err error) {
 	return v, nil
 }
 
-// OrderPlacesEither is the object in the column either.
-type OrderPlacesEither struct {
-	UInt64 *uint64 `json:"UInt64"`
-	String *string `json:"String"`
-}
+// OrderPlacesEither is the object in the column either, the same type as GetOrderEither.
+type OrderPlacesEither = GetOrderEither
 
 // OrderPlacesPair is each element of the column pairs.
 type OrderPlacesPair struct {

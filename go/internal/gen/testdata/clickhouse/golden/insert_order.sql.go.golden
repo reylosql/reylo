@@ -23,19 +23,16 @@ type InsertOrderQuery struct {
 }
 
 // InsertOrderStatus is one of the values its column allows.
-type InsertOrderStatus string
+// It is the same type as GetOrderStatus.
+type InsertOrderStatus = GetOrderStatus
 
 const (
 	InsertOrderStatusPaid         InsertOrderStatus = "paid"
 	InsertOrderStatusRefundedOnce InsertOrderStatus = "refunded, once"
 )
 
-// InsertOrderItem is each element of the parameter :items.
-type InsertOrderItem struct {
-	Sku      string  `json:"sku"`
-	Quantity uint32  `json:"quantity"`
-	Note     *string `json:"note"`
-}
+// InsertOrderItem is each element of the parameter :items, the same type as GetOrderItem.
+type InsertOrderItem = GetOrderItem
 
 func writeInsertOrderItem(v InsertOrderItem, top bool) (string, error) {
 	return reyloCHTuple(

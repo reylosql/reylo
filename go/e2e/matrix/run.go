@@ -163,11 +163,12 @@ func (d *Dialect) check(t *testing.T, conn Conn, mode string, e Entry, r *result
 		return *s, err
 	}
 	if e.Write != nil {
-		if err := unset(ctx, conn, e); err != nil {
+		if err := d.unset(ctx, conn, e); err != nil {
 			t.Errorf("%s: a %s with no value, as %s: %v", e.Codecs, c.Type, p.Name, err)
 		}
 		if by, ok := d.Finer[c.Name]; ok && p.Name == "compared" {
-			if err := finer(ctx, conn, e, by); err != nil {
+			table, _, _ := strings.Cut(p.Got, ".")
+			if err := d.finer(ctx, conn, e, table, by); err != nil {
 				t.Errorf("%s: a %s: %v", e.Codecs, c.Type, err)
 			}
 		}
@@ -220,8 +221,13 @@ func (d *Dialect) check(t *testing.T, conn Conn, mode string, e Entry, r *result
 				wrong("read %q, not %q, %v", v, own, err)
 			}
 		}
+		if d.Own != nil && p.Name == "column" {
+			if err := d.Own(c, v, func(column string) (string, error) { return text(column, "in_"+c.Name, id) }); err != nil {
+				wrong("%v", err)
+			}
+		}
 		nn, stored, _ := strings.Cut(p.Got, ".")
-		if err := conn.Exec(ctx, "delete from "+nn); err != nil {
+		if err := conn.Exec(ctx, d.empty(nn)); err != nil {
 			t.Fatal(err)
 		}
 		n, err := run(ctx, e.Write, conn.DB, func(q reflect.Value) error { return give(q, id, v, row) })
@@ -264,9 +270,17 @@ func (d *Dialect) check(t *testing.T, conn Conn, mode string, e Entry, r *result
 	}
 }
 
+// empty is the statement that deletes a table's rows.
+func (d *Dialect) empty(table string) string {
+	if d.Name == "clickhouse" {
+		return "truncate table " + table
+	}
+	return "delete from " + table
+}
+
 // finer compares a column with a time just past the one it holds, which it can't hold itself, and says what matched:
 // one rounded to the column first would.
-func finer(ctx context.Context, conn Conn, e Entry, by time.Duration) error {
+func (d *Dialect) finer(ctx context.Context, conn Conn, e Entry, table string, by time.Duration) error {
 	row, err := run(ctx, e.Read, conn.DB, func(q reflect.Value) error { set(q.FieldByName("ID"), 1); return nil })
 	if err != nil {
 		return err
@@ -281,19 +295,25 @@ func finer(ctx context.Context, conn Conn, e Entry, by time.Duration) error {
 	default:
 		return nil
 	}
-	n, err := run(ctx, e.Write, conn.DB, func(q reflect.Value) error {
+	if err := conn.Exec(ctx, d.empty(table)); err != nil {
+		return err
+	}
+	_, err = run(ctx, e.Write, conn.DB, func(q reflect.Value) error {
 		set(q.FieldByName("ID"), 1)
 		return put(q.FieldByName("V"), reflect.ValueOf(past))
 	})
-	if err != nil || n.Int() != 0 {
-		return fmt.Errorf("compared with %v, which it doesn't hold, %v rows matched, %v", past, n, err)
+	if err != nil {
+		return fmt.Errorf("compared with %v, which it doesn't hold: %v", past, err)
+	}
+	if stored, err := conn.Text(ctx, "select 'a row' from "+table); err == nil {
+		return fmt.Errorf("compared with %v, which it doesn't hold, %s matched", past, *stored)
 	}
 	return nil
 }
 
 // unset gives a parameter that takes no null a Go value that is one without being nil, as a pgtype value that isn't
 // Valid is, alone or in a list, and says how it isn't refused by the parameter's name.
-func unset(ctx context.Context, conn Conn, e Entry) error {
+func (d *Dialect) unset(ctx context.Context, conn Conn, e Entry) error {
 	null := func(t reflect.Type) bool {
 		_, valid := t.FieldByName("Valid")
 		return valid || t.PkgPath() == "net/netip" || t.PkgPath() == "net"
@@ -307,7 +327,7 @@ func unset(ctx context.Context, conn Conn, e Entry) error {
 				return errNull
 			case v.Kind() == reflect.Struct && null(v.Type()) || v.Type().PkgPath() == "net":
 				found = true
-			case v.Kind() == reflect.Slice && (v.Type().Elem().Kind() == reflect.Slice || v.Type().Elem().Kind() == reflect.Struct && null(v.Type().Elem())):
+			case v.Kind() == reflect.Slice && (d.Name != "clickhouse" && v.Type().Elem().Kind() == reflect.Slice || v.Type().Elem().Kind() == reflect.Struct && null(v.Type().Elem())):
 				found = true
 				v.Set(reflect.MakeSlice(v.Type(), 1, 1))
 			}
@@ -344,7 +364,7 @@ func run(ctx context.Context, query, db any, fill func(reflect.Value) error) (re
 		return reflect.Value{}, err
 	}
 	out := q.MethodByName("Run").Call([]reflect.Value{reflect.ValueOf(ctx), reflect.ValueOf(db)})
-	err, _ := out[1].Interface().(error)
+	err, _ := out[len(out)-1].Interface().(error)
 	return out[0], err
 }
 
@@ -387,6 +407,30 @@ func put(dst, v reflect.Value) error {
 	switch {
 	case v.Type().AssignableTo(dst.Type()):
 		dst.Set(v)
+	case generated(v.Type()) && generated(dst.Type()):
+		// A tuple's struct, which each statement has its own of.
+		for i := range v.NumField() {
+			if err := put(dst.FieldByName(v.Type().Field(i).Name), v.Field(i)); err != nil {
+				return err
+			}
+		}
+	case generated(v.Type()) && !pointer:
+		// A Variant's, with a pointer for each type, one of them set.
+		for i := range v.NumField() {
+			if f := v.Field(i); !f.IsNil() {
+				return put(dst, f.Elem())
+			}
+		}
+		return errNull
+	case v.Kind() == reflect.Map && dst.Kind() == reflect.Map:
+		dst.Set(reflect.MakeMap(dst.Type()))
+		for _, k := range v.MapKeys() {
+			key, value := reflect.New(dst.Type().Key()).Elem(), reflect.New(dst.Type().Elem()).Elem()
+			if err := errors.Join(put(key, k), put(value, v.MapIndex(k))); err != nil {
+				return err
+			}
+			dst.SetMapIndex(key, value)
+		}
 	case held && v.IsNil() && (pointer || dst.Kind() == reflect.Slice):
 		// Nil, which a slice that takes no null stores as an empty one.
 	case held && v.IsNil():
@@ -431,6 +475,11 @@ func put(dst, v reflect.Value) error {
 		return typeError{v.Type(), dst.Type()}
 	}
 	return nil
+}
+
+// generated says whether a type is a struct of the generated code's own.
+func generated(t reflect.Type) bool {
+	return t.Kind() == reflect.Struct && strings.Contains(t.PkgPath(), "/matrixdb/")
 }
 
 // nulls says how a row's lists differ from x and a null, in v, and from a null and x, in w: of one dimension, or both

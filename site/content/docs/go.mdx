@@ -72,8 +72,7 @@ To use Reylo in Go, you need:
   - **MySQL** 8.0.38 or later
   - **SQLite**
   - **SQL Server** 2019 or later
-
-ClickHouse is not supported by the Go generators yet.
+  - **ClickHouse** 25.11 or later
 
 <div className="dk-steps">
 
@@ -94,7 +93,7 @@ Every other `reylo` [CLI](/docs/reylo/cli) command runs through `go tool reylo` 
 Put `.reylo.yaml` and `.env` beside `go.mod`:
 
 ```sh title=".env"
-# or mysql://…, sqlite:./app.db, sqlserver://…
+# or mysql://…, sqlite:./app.db, sqlserver://…, clickhouse+http://…
 DATABASE_URL=postgres://postgres@localhost:5432/app
 ```
 
@@ -120,6 +119,7 @@ Pick the generator for your database:
 | --- | --- | --- |
 | `go-pgx` | Postgres | pgx v5.7 or later: `*pgxpool.Pool`, `*pgx.Conn`, or `pgx.Tx` |
 | `go-sql` | MySQL, SQLite, and SQL Server | `database/sql`: `*sql.DB`, `*sql.Tx`, or `*sql.Conn` |
+| `go-clickhouse` | ClickHouse | clickhouse-go v2: what `clickhouse.Open` returns |
 
 Put the directive in any `.go` file of the package holding your `.sql` files:
 
@@ -131,6 +131,12 @@ package db
 
 ```go tab="MySQL / SQLite / SQL Server (go-sql)" title="db/doc.go"
 //go:generate go tool reylo generate go-sql
+
+package db
+```
+
+```go tab="ClickHouse (go-clickhouse)" title="db/doc.go"
+//go:generate go tool reylo generate go-clickhouse
 
 package db
 ```
@@ -317,7 +323,7 @@ The return signature of `.Run()` matches the statement's inferred cardinality:
 | Exactly one row | `(<Name>Row, error)` |
 | At most one row | `(*<Name>Row, error)`, `nil` when no row matches |
 | Any number of rows | `([]<Name>Row, error)`, plus `.All()` (`iter.Seq2[<Name>Row, error]`) |
-| No rows | `(int64, error)`, the number of rows changed |
+| No rows | `(int64, error)`, the number of rows changed, or `error` alone on `go-clickhouse` |
 
 Each cardinality produces a matching `.Run()` signature:
 
@@ -337,7 +343,7 @@ func (q SetRoleQuery) Run(ctx context.Context, db DBTX) (int64, error)
 
 Every row field gets a `json` tag with its SQL column name. A column's comment becomes a Go doc comment.
 
-Columns of a `select *` are matched by name, so their order can differ between databases. A single-row query that returns more rows fails with `ErrTooManyRows`. That's pgx's error on `go-pgx`, and the generated package's own on `go-sql`.
+Columns of a `select *` are matched by name, so their order can differ between databases. A single-row query that returns more rows fails with `ErrTooManyRows`. That's pgx's error on `go-pgx`, and the generated package's own elsewhere.
 
 ### Streaming
 
@@ -738,14 +744,14 @@ Name a type by its import path. These are the choices:
 
 | Codec | Default | Other types |
 | --- | --- | --- |
-| `decimal` | `pgtype.Numeric`, or `string` on `go-sql` | `github.com/shopspring/decimal.Decimal`, `string` |
+| `decimal` | `pgtype.Numeric`, `string` on `go-sql`, or `decimal.Decimal` on `go-clickhouse` | `github.com/shopspring/decimal.Decimal`, `string` |
 | `uuid` | `github.com/google/uuid.UUID` | `uuid.UUID`, from Go 1.27's standard library |
 | `date` | `time.Time` | `cloud.google.com/go/civil.Date`, `github.com/jackc/pgx/v5/pgtype.Date` |
 | `time` | `pgtype.Time`, or `string` on SQL Server | `cloud.google.com/go/civil.Time` |
 | `datetime` | `time.Time` | `cloud.google.com/go/civil.DateTime`, `github.com/jackc/pgx/v5/pgtype.Timestamp` |
 | `instant` | `time.Time` | `github.com/jackc/pgx/v5/pgtype.Timestamptz` |
 | `duration` | `pgtype.Interval` | `time.Duration` |
-| `inet` | `net/netip.Prefix` | `net/netip.Addr` |
+| `inet` | `net/netip.Prefix`, or `net/netip.Addr` on `go-clickhouse` | `net/netip.Addr` |
 
 A value the type can't hold returns an error that names the column, such as `NaN` for a `decimal.Decimal`. The `pgtype` choices hold Postgres's `infinity`, and work on `go-pgx` only.
 
@@ -772,6 +778,61 @@ SQLite compares dates and UUIDs as they're stored, so cast those parameters to w
 
 ```sql title="db/orders_since.sql"
 select id from orders where placed_on >= cast(:since as text)
+```
+
+### ClickHouse types [#clickhouse]
+
+ClickHouse's types follow the table above, plus these:
+
+| ClickHouse type | Go type |
+| --- | --- |
+| `Int128`, `Int256`, `UInt128`, `UInt256` | `*big.Int` |
+| `Decimal` | `decimal.Decimal` (`github.com/shopspring/decimal`) |
+| `String`, `FixedString` | `string`, holding any bytes |
+| `IPv4`, `IPv6` | `netip.Addr` |
+| `Date`, `Date32` | `time.Time`, midnight in UTC |
+| `DateTime`, `DateTime64` | `time.Time` in UTC, whatever the column's zone |
+| `Array(T)` | Slice |
+| `Map(K, V)` | `map[K]V`; a key that comes twice is an error when read |
+| `Tuple(a T, b U)` | Struct with those fields |
+| `Tuple(T, U)` | Struct with fields `X1` and `X2` |
+| `Variant(T, U)` | Struct with a pointer for each type, one of them set |
+| `Point`, `Ring`, `Polygon`, and the other geometric types | `orb.Point`, `orb.Ring`, `orb.Polygon`, and so on (`github.com/paulmach/orb`) |
+
+Each parameter takes the type written for it:
+
+```sql title="db/add_order.sql" dialect="clickhouse"
+insert into orders (id, total, placed_at, items)
+values (
+  {id:UInt64},
+  {total:Decimal(12, 2)},
+  {placed_at:DateTime64(3, 'UTC')},
+  {items:Array(Tuple(sku String, quantity UInt32))}
+)
+```
+
+A list of tuples is a slice of structs:
+
+```go
+err := db.AddOrderQuery{
+	ID:       7,
+	Total:    decimal.RequireFromString("12.50"),
+	PlacedAt: time.Now(),
+	Items:    []db.AddOrderItem{{Sku: "A1", Quantity: 2}},
+}.Run(ctx, conn)
+```
+
+A value the type can't hold is an error that names the parameter, where ClickHouse would store another one:
+
+```
+add_order.sql: parameter :total: it has 3 digits after the point, and its type keeps 2
+```
+
+To set ClickHouse's settings for one query, pass them in its context:
+
+```go
+fast := clickhouse.Context(ctx, clickhouse.WithSettings(clickhouse.Settings{"max_execution_time": 5}))
+stats, err := db.OrderStatsQuery{UserID: 1}.Run(fast, conn)
 ```
 
 ### Inside JSON
@@ -802,6 +863,11 @@ These fail generation:
 | --- | --- |
 | A Postgres row with no declared type, such as `row(1, 'a')` | Select its fields, or cast it to a composite type |
 | Non-`SET` array columns on `go-sql` | Cast to text or JSON in SQL |
+| A ClickHouse `Map` inside another value, holding tuples, or keyed by an address | `x::Array(Tuple(key K, value V))` |
+| A ClickHouse tuple with no names that holds a tuple or is in one | Name its elements: `x::Tuple(a UInt8, b String)` |
+| A `Nullable(Tuple)` column | Select its elements: `x.a` |
+| A `Variant` that may hold a list or a tuple | Select one of its types: `x.String` |
+| A `Variant` parameter | Pass the type it holds, and cast it in SQL |
 | A cast's `pattern` with a lookahead, a lookbehind, or a backreference | Check the value first, and leave the pattern out of the cast |
 
 To read nested Postgres arrays, set [`allow_nested_arrays`](/docs/configuration#allow_nested_arrays) to `true`. Every array is then a `pgtype.Array[T]`, which holds its dimensions.
@@ -814,6 +880,7 @@ Tested Go drivers by database:
 - **MySQL (`go-sql`):** `github.com/go-sql-driver/mysql` v1.9 or later, with and without `parseTime`
 - **SQLite (`go-sql`):** `modernc.org/sqlite` v1.38 or later, `github.com/mattn/go-sqlite3`, and `github.com/ncruces/go-sqlite3`
 - **SQL Server (`go-sql`):** `github.com/microsoft/go-mssqldb` v1.7.2 or later
+- **ClickHouse (`go-clickhouse`):** `github.com/ClickHouse/clickhouse-go/v2` OLDEST or later, over its native protocol or HTTP
 
 Open a pool or `*sql.DB` as usual and pass it to `.Run()`:
 
@@ -877,6 +944,21 @@ defer sqlDB.Close()
 user, err := db.GetUserQuery{ID: 1}.Run(ctx, sqlDB)
 ```
 
+```go tab="ClickHouse"
+import "github.com/ClickHouse/clickhouse-go/v2"
+
+conn, err := clickhouse.Open(&clickhouse.Options{
+	Addr: []string{"localhost:9000"},
+	Auth: clickhouse.Auth{Database: "app", Username: "default", Password: "secret"},
+})
+if err != nil {
+	return err
+}
+defer conn.Close()
+
+user, err := db.GetUserQuery{ID: 1}.Run(ctx, conn)
+```
+
 Driver details to keep in mind:
 
 - **MySQL timestamps:** MySQL returns `TIMESTAMP` in the session time zone, while `go-sql-driver/mysql` defaults `loc` to UTC. Set `loc=UTC&time_zone=%27%2B00%3A00%27` in your DSN so `time.Time` holds the stored instant. In a `loc` with daylight saving, the driver misreads a `DATETIME` in the hour the clocks skip.
@@ -884,3 +966,5 @@ Driver details to keep in mind:
 - **SQLite dates as text:** Select `cast(day as blob)` to get the stored text as `[]byte`. Some drivers turn `cast(day as text)` into a `time.Time`, and reading that row fails.
 - **SQLite dates as numbers:** Select `cast(day as integer)`. Some drivers otherwise read any number as Unix time, so `20260102` becomes a day in 1970.
 - **SQL Server UUIDs:** Generated code reads `uniqueidentifier` in SQL Server's mixed-endian byte order, `go-mssqldb`'s default. Leave `guid conversion` off.
+- **ClickHouse times before 1970:** ClickHouse misreads a time in the second before 1970 unless its type names UTC, as `DateTime64(3, 'UTC')` does. Passing one to any other type is an error.
+- **ClickHouse `DateTime64(8)`:** The driver gives two times 2,922 years apart as one. Reading a time before 1970 or after 2922 at that precision is an error, so select it as `toString(x)`.

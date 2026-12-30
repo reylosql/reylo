@@ -532,11 +532,27 @@ jobs:
           --health-interval 3s
           --health-timeout 10s
           --health-retries 60
+      clickhouse:
+        image: clickhouse/clickhouse-server:26.8
+        env:
+          CLICKHOUSE_PASSWORD: reylo
+          CLICKHOUSE_DEFAULT_ACCESS_MANAGEMENT: "1"
+        ports:
+          - 28123:8123
+          - 29000:9000
+        options: >-
+          --ulimit nofile=262144:262144
+          --health-cmd "clickhouse-client --password reylo --query 'select 1'"
+          --health-interval 2s
+          --health-timeout 5s
+          --health-retries 60
     env:
       REYLO_TEST_PG: postgres://postgres@127.0.0.1:25432/postgres
       REYLO_TEST_MYSQL: mysql://root@127.0.0.1:23306
       REYLO_TEST_MYSQL_9: mysql://root@127.0.0.1:23309
       REYLO_TEST_SQLSERVER: sqlserver://sa:Rx-${{ github.run_id }}-pw@127.0.0.1:14333/master?encrypt=true&trustServerCertificate=true
+      REYLO_TEST_CLICKHOUSE: http://default:reylo@127.0.0.1:28123
+      REYLO_TEST_CLICKHOUSE_NATIVE: 127.0.0.1:29000
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:

@@ -6,6 +6,7 @@ package matrix
 
 import (
 	"fmt"
+	"reflect"
 	"slices"
 	"strings"
 	"time"
@@ -40,9 +41,11 @@ type Dialect struct {
 	Columns         func(Case) string // the columns of a case's table beside its id
 	Row             func(c Case, value string, null bool) string
 	Places          func(Case) []Place
-	Text            func(c Case, column string) string // a column as text that tells one value from another
-	Written         string                             // a column, %s, as the text a caller would write
-	Finer           map[string]time.Duration           // cases whose column keeps less than a time of their type, and what to add to a value for one it can't hold
+	Text            func(c Case, column string) string                                            // a column as text that tells one value from another
+	Written         string                                                                        // a column, %s, as the text a caller would write
+	Finer           map[string]time.Duration                                                      // cases whose column keeps less than a time of their type, and what to add to a value for one it can't hold
+	Tables          func(Case) []string                                                           // the statements that make a case's tables, where they aren't Schema's
+	Own             func(c Case, v reflect.Value, text func(column string) (string, error)) error // how a value read differs from what its column holds, by the column's text
 }
 
 // Database is the name of a mode's database.
@@ -67,7 +70,7 @@ type Entry struct {
 }
 
 // Dialects are the databases.
-var Dialects = map[string]*Dialect{"postgres": postgres, "mysql": mysql, "sqlite": sqlite, "sqlserver": sqlserver}
+var Dialects = map[string]*Dialect{"postgres": postgres, "mysql": mysql, "sqlite": sqlite, "sqlserver": sqlserver, "clickhouse": clickhouse}
 
 // Schema makes a case's tables: in_ holds its values, each its own row, and the statements write to
 // nn_, whose v takes no null, and out_.

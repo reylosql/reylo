@@ -120,19 +120,23 @@ func reyloCloseRows(rows driver.Rows, err *error) {
 	}
 }
 
-// reyloEach runs a statement and yields its rows as they arrive, then its error, if any.
+// reyloEach runs a statement and yields its rows as they arrive, then its error, if any. It cancels a statement whose
+// loop ends early, since closing its rows would read the rest of them.
 func reyloEach[T any](ctx context.Context, db DBTX, file, query string, columns []reyloCHColumn, params []reyloCHText, scan func(driver.Rows) (T, error)) iter.Seq2[T, error] {
 	return func(yield func(T, error) bool) {
 		var zero T
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
 		rows, err := reyloQuery(ctx, db, file, query, columns, params...)
 		if err != nil {
 			yield(zero, err)
 			return
 		}
-		defer rows.Close()
 		for rows.Next() {
 			r, err := scan(rows)
 			if !yield(r, err) || err != nil {
+				cancel()
+				rows.Close()
 				return
 			}
 		}
@@ -160,6 +164,9 @@ func (m *mapper) clickhouseSlot(s Slot, at place) (string, error) {
 	r, err := m.clickhouseReading(s.Type, at)
 	if err != nil {
 		return "", err
+	}
+	if s.Nullable && !at.param && clickhouseTupled(s.Type) {
+		return "", fmt.Errorf("%s is a Nullable(Tuple), which clickhouse-go can't read yet: select its elements, as x.a", at.where)
 	}
 	if s.Nullable && r.typ != "*big.Int" && s.Type.Kind != "union" {
 		if r.read != "" {
@@ -290,12 +297,12 @@ func (m *mapper) clickhouseUnnamed(t *Type, at place) (r reading, err error) {
 	}
 	var fills strings.Builder
 	for i, f := range fields {
-		if k := f.Type.Kind; k == "tuple" || k == "struct" || k == "union" || k == "array" && f.Type.Element.Type.Kind != "boolean" && !clickhouseScalar(f.Type.Element.Type) {
-			return r, fmt.Errorf("%s holds a list of lists or of tuples, or another tuple, and its elements have no names, so clickhouse-go loses part of it: name them in the statement, as x::Tuple(a UInt8, b String)", at.where)
+		if clickhouseTupled(f.Type) {
+			return r, fmt.Errorf("%s holds another tuple, and its elements have no names, so clickhouse-go loses part of it: name them in the statement, as x::Tuple(a UInt8, b Tuple(c String))", at.where)
 		}
 		one := m.reads[fmt.Sprintf("%s's key %q", at.where, f.Name)]
 		m.file.imports["fmt"] = true
-		fmt.Fprintf(&fills, "\tif v.%s, err = %s(raw[%d]); err != nil {\n\t\treturn v, fmt.Errorf(\"%d: %%w\", err)\n\t}\n", exported(f.Name), m.clickhouseAny(one), i, i+1)
+		fmt.Fprintf(&fills, "\tif v.%s, err = %s(raw[%d]); err != nil {\n\t\treturn v, fmt.Errorf(\"%d: %%w\", err)\n\t}\n", exported(f.Name), m.clickhouseAny(one, f.Nullable), i, i+1)
 	}
 	read := "read" + name
 	if err := m.pkg.declare(read, m.file.source); err != nil {
@@ -311,8 +318,21 @@ func clickhouseScalar(t *Type) bool {
 	return t.Kind != "array" && t.Kind != "tuple" && t.Kind != "struct" && t.Kind != "union"
 }
 
-// clickhouseAny is the function that reads a value clickhouse-go gives as any.
-func (m *mapper) clickhouseAny(r reading) string {
+// clickhouseTupled says whether a type is a tuple, but for a geometry's, or holds one. clickhouse-go fills a struct for
+// a column's, or for one in a list or in a tuple with names, and gives any other as a map of any.
+func clickhouseTupled(t *Type) bool {
+	if _, ok := orbTypes[t.Label]; ok {
+		return false
+	}
+	return t.Kind == "tuple" || t.Kind == "struct" || t.Kind == "array" && clickhouseTupled(t.Element.Type)
+}
+
+// clickhouseAny is the function that reads a value clickhouse-go gives as any, a big.Int and no pointer to one where it
+// takes no null.
+func (m *mapper) clickhouseAny(r reading, nullable bool) string {
+	if r.raw == "*big.Int" && !nullable {
+		r.raw, r.read = "big.Int", m.helper("reyloCHBigOf")
+	}
 	if r.read == "" {
 		return m.helper("reyloCHAs") + "[" + r.raw + "]"
 	}
@@ -342,9 +362,9 @@ func (m *mapper) clickhouseVariant(t *Type, at place) (r reading, err error) {
 			return r, err
 		}
 		if one.typ == "*big.Int" {
-			return r, fmt.Errorf("%s is a Variant that may hold %s, which has no Go type inside one yet: select it alone, as x.%s", at.where, f.Name, f.Name)
+			one.typ, one.raw = "big.Int", "big.Int"
 		}
-		kinds = append(kinds, fmt.Sprintf("%q: %s(func(v *%s) **%s { return &v.%s }, %s)", clickhouseShape(Slot{Type: f.Type}), "reyloCHInto", name, one.typ, exported(f.Name), m.clickhouseAny(one)))
+		kinds = append(kinds, fmt.Sprintf("%q: %s(func(v *%s) **%s { return &v.%s }, %s)", clickhouseShape(Slot{Type: f.Type}), "reyloCHInto", name, one.typ, exported(f.Name), m.clickhouseAny(one, true)))
 	}
 	m.file.imports["github.com/ClickHouse/clickhouse-go/v2/lib/chcol"] = true
 	return reading{"*" + name, "chcol.Variant", fmt.Sprintf("%s(map[string]func(*%s, any) error{%s})", m.helper("reyloCHVariantOf"), name, strings.Join(kinds, ", "))}, nil
@@ -366,19 +386,17 @@ func isMapType(t *Type) bool { return t != nil && t.Kind == "array" && t.Label =
 // clickhouseMap is how a Map is read: entry by entry, since it may hold a key twice, which a Go map can't.
 func (m *mapper) clickhouseMap(t *Type, at place) (r reading, err error) {
 	var parts [2]reading
+	var reads [2]string
 	for i, f := range t.Element.Type.Fields {
 		if parts[i], err = m.clickhouseElement(f, at.element("each "+f.Name)); err != nil {
 			return r, err
 		}
-	}
-	key, value := parts[0], parts[1]
-	read := func(p reading) string {
-		if p.read == "" {
-			return m.helper("reyloCHAs") + "[" + p.raw + "]"
+		if !at.param && (clickhouseTupled(f.Type) || i == 0 && strings.HasPrefix(f.Type.Format, "ipv")) {
+			return r, fmt.Errorf("%s is a Map keyed by an address, or that holds a tuple, which clickhouse-go can't read whole: cast it in the statement, as x::Array(Tuple(key K, value V))", at.where)
 		}
-		return fmt.Sprintf("%s(%s)", m.helper("reyloCHThen"), p.read)
+		reads[i] = m.clickhouseAny(parts[i], f.Nullable)
 	}
-	return reading{"map[" + key.typ + "]" + value.typ, "reyloCHEntries", fmt.Sprintf("%s(%s, %s)", m.helper("reyloCHMapOf"), read(key), read(value))}, nil
+	return reading{"map[" + parts[0].typ + "]" + parts[1].typ, "reyloCHEntries", fmt.Sprintf("%s(%s, %s)", m.helper("reyloCHMapOf"), reads[0], reads[1])}, nil
 }
 
 // clickhouseScan is a row's scan on clickhouse-go: each column into the type it fills, then into the row's field.
@@ -473,6 +491,7 @@ func clickhouseShape(s Slot) string {
 		for i, f := range t.Fields {
 			fields[i] = strconv.Quote(f.Name) + " " + clickhouseShape(f)
 		}
+		slices.Sort(fields)
 		shape = "Tuple(" + strings.Join(fields, ", ") + ")"
 	}
 	if s.Nullable {
@@ -578,6 +597,9 @@ func (m *mapper) clickhouseWriter(s Slot, goType, where string) (string, error) 
 	case "string":
 		if t.Format != "" {
 			return fmt.Sprintf("%s(%t)", m.helper("reyloCHIP"), t.Format == "ipv4"), nil
+		}
+		if t.Size != nil && t.Size.Exact != nil {
+			return fmt.Sprintf("%s(%d)", m.helper("reyloCHFixed"), *t.Size.Exact), nil
 		}
 		return m.helper("reyloCHString"), nil
 	case "enum":

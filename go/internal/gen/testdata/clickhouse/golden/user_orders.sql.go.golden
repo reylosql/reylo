@@ -36,16 +36,16 @@ type UserOrdersRow struct {
 }
 
 // UserOrdersStatus is one of the values its column allows.
-// It is the same type as InsertOrderStatus.
-type UserOrdersStatus = InsertOrderStatus
+// It is the same type as GetOrderStatus.
+type UserOrdersStatus = GetOrderStatus
 
 const (
 	UserOrdersStatusPaid         UserOrdersStatus = "paid"
 	UserOrdersStatusRefundedOnce UserOrdersStatus = "refunded, once"
 )
 
-// UserOrdersItem is each element of the column items, the same type as InsertOrderItem.
-type UserOrdersItem = InsertOrderItem
+// UserOrdersItem is each element of the column items, the same type as GetOrderItem.
+type UserOrdersItem = GetOrderItem
 
 // userOrdersItemRaw is what clickhouse-go fills for a UserOrdersItem.
 type userOrdersItemRaw struct {
@@ -67,7 +67,7 @@ var userOrdersColumns = []reyloCHColumn{
 	{"total", "Decimal"},
 	{"placed_at", "DateTime64(6)"},
 	{"status", "Enum16"},
-	{"items", "Array(Tuple(\"sku\" String, \"quantity\" UInt32, \"note\" Nullable(String)))"},
+	{"items", "Array(Tuple(\"note\" Nullable(String), \"quantity\" UInt32, \"sku\" String))"},
 	{"lines.sku", "Array(String)"},
 	{"lines.price", "Array(Decimal)"},
 }

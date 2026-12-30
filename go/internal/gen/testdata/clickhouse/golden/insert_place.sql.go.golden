@@ -19,11 +19,8 @@ type InsertPlaceQuery struct {
 	Either *string
 }
 
-// InsertPlaceExtra is the object in the parameter :extra.
-type InsertPlaceExtra struct {
-	X1 uint8  `json:"1"`
-	X2 string `json:"2"`
-}
+// InsertPlaceExtra is the object in the parameter :extra, the same type as GetOrderExtra.
+type InsertPlaceExtra = GetOrderExtra
 
 func writeInsertPlaceExtra(v InsertPlaceExtra, top bool) (string, error) {
 	return reyloCHTuple(

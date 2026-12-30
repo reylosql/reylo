@@ -1,6 +1,6 @@
-// Command reylo runs Reylo in a Go module. `reylo generate go-pgx` and `reylo generate go-sql` write
-// each .sql file's Go code, and every other command runs the reylo engine binary of this module's
-// version.
+// Command reylo runs Reylo in a Go module. `reylo generate go-pgx`, `reylo generate go-sql` and
+// `reylo generate go-clickhouse` write each .sql file's Go code, and every other command runs the
+// reylo engine binary of this module's version.
 //
 // Pin it in go.mod and run it through the go command:
 //

@@ -2,6 +2,7 @@
 # Generates Go code for each dialect's statements in ../internal/gen/testdata, on a database made
 # from its schema, and runs the checks on the drivers people use. A dialect whose URL is unset
 # (REYLO_TEST_PG, REYLO_TEST_MYSQL, REYLO_TEST_SQLSERVER, REYLO_TEST_CLICKHOUSE) is skipped, and so is a check of it;
+# ClickHouse's native protocol is reached at REYLO_TEST_CLICKHOUSE_NATIVE, its host and port.
 # REYLO_GO_E2E_ALL=1 refuses a skip, as CI runs it. SQLite always runs. The matrix (matrix/) runs every
 # type of a dialect in every place a value can be, MySQL's on REYLO_TEST_MYSQL_9 where that is set, since
 # an older server has no VECTOR.
@@ -65,6 +66,7 @@ matrix sqlite "" ./matrix/modernc ./matrix/mattn ./matrix/ncruces
 if [ -n "${PG_GIS_URL:-}" ]; then matrix postgres "$REYLO_TEST_PG" ./matrix/postgres; fi
 if [ -n "${MYSQL_URL:-}" ]; then matrix mysql "${REYLO_TEST_MYSQL_9:-$REYLO_TEST_MYSQL}" ./matrix/mysql; fi
 if [ -n "${SQLSERVER_URL:-}" ]; then matrix sqlserver "$REYLO_TEST_SQLSERVER" ./matrix/sqlserver; fi
+if [ -n "${CLICKHOUSE_URL:-}" ]; then matrix clickhouse "$REYLO_TEST_CLICKHOUSE" ./matrix/clickhouse; fi
 for w in "${writers[@]}"; do wait "$w"; done
 go vet ./alone/... "${packages[@]}"
 go test -count=1 "${packages[@]}"
@@ -72,10 +74,11 @@ if [ -d pgdb ]; then go test -race -count=1 -run TestConcurrent ./pgcheck; fi
 # The oldest of each driver ../README.md names, and the newest pgvector-go that takes that pgx.
 cp go.mod oldest.mod && cp go.sum oldest.sum
 go get -modfile=oldest.mod github.com/jackc/pgx/v5@v5.7.0 github.com/pgvector/pgvector-go@v0.2.3 \
-  github.com/go-sql-driver/mysql@v1.9.0 github.com/microsoft/go-mssqldb@v1.7.2 modernc.org/sqlite@v1.38.0
+  github.com/go-sql-driver/mysql@v1.9.0 github.com/microsoft/go-mssqldb@v1.7.2 modernc.org/sqlite@v1.38.0 \
+  github.com/ClickHouse/clickhouse-go/v2@OLDEST
 older=()
 for p in "${packages[@]}"; do
   # Those of the two SQLite drivers that take minutes to compile are left out.
-  case $p in ./pgcheck | ./mysqlcheck | ./mssqlcheck | ./moderncsql | ./matrix/*) [[ $p == */mattn || $p == */ncruces ]] || older+=("$p") ;; esac
+  case $p in ./pgcheck | ./mysqlcheck | ./mssqlcheck | ./clickhousecheck | ./moderncsql | ./matrix/*) [[ $p == */mattn || $p == */ncruces ]] || older+=("$p") ;; esac
 done
 REYLO_GO_OLDEST=1 go test -modfile=oldest.mod -count=1 "${older[@]}"

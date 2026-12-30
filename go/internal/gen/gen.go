@@ -1,6 +1,7 @@
 // Package gen writes Go code for .sql files: for each statement, a struct of its parameters whose
 // Run method returns its rows, typed from what the reylo engine infers on the database. go-pgx
-// writes Postgres's statements for pgx, and go-sql the other databases' for database/sql.
+// writes Postgres's statements for pgx, go-sql those of MySQL, SQLite and SQL Server for database/sql,
+// and go-clickhouse ClickHouse's for clickhouse-go.
 package gen
 
 import (
@@ -25,15 +26,15 @@ import (
 	"github.com/reylosql/reylo/go/internal/engine"
 )
 
-const usage = `Usage: reylo generate <go-pgx | go-sql> [paths] [--url <url>]
+const usage = `Usage: reylo generate <go-pgx | go-sql | go-clickhouse> [paths] [--url <url>]
 
 Writes a <name>.sql.go beside each .sql file, in the package of its directory, and a reylo.go
 with what the package's statements share: go-pgx for Postgres on pgx, go-sql for MySQL, SQLite
-and SQL Server on database/sql. A path is a directory (its .sql files), a directory followed by
-/... (every directory under it that holds .sql files, but the project's reylo/, which holds its
-schema and migrations), or a .sql file, which stands for its
-directory, since a package's files are written together; with none, the current directory, as
-//go:generate runs it:
+and SQL Server on database/sql, go-clickhouse for ClickHouse on clickhouse-go. A path is a
+directory (its .sql files), a directory followed by /... (every directory under it that holds
+.sql files, but the project's reylo/, which holds its schema and migrations), or a .sql file,
+which stands for its directory, since a package's files are written together; with none, the
+current directory, as //go:generate runs it:
 
 	//go:generate go tool reylo generate go-pgx
 
@@ -44,7 +45,7 @@ DATABASE_URL, from the environment or the .env files.
 // Targets names the generators by the name reylo generate takes.
 var Targets = []string{string(pgx), string(sqlLib), string(chLib)}
 
-// Main runs `reylo generate go-pgx` or `reylo generate go-sql` and returns its exit code.
+// Main runs `reylo generate` with one of Targets and returns its exit code.
 func Main(name string, args []string, stdout, stderr io.Writer) int {
 	t := target(name)
 	cmd := "reylo generate " + name

@@ -11,6 +11,7 @@ import (
 	"math/big"
 	"net"
 	"net/netip"
+	"reflect"
 	"regexp"
 	"slices"
 	"strconv"
@@ -138,19 +139,23 @@ func reyloCloseRows(rows driver.Rows, err *error) {
 	}
 }
 
-// reyloEach runs a statement and yields its rows as they arrive, then its error, if any.
+// reyloEach runs a statement and yields its rows as they arrive, then its error, if any. It cancels a statement whose
+// loop ends early, since closing its rows would read the rest of them.
 func reyloEach[T any](ctx context.Context, db DBTX, file, query string, columns []reyloCHColumn, params []reyloCHText, scan func(driver.Rows) (T, error)) iter.Seq2[T, error] {
 	return func(yield func(T, error) bool) {
 		var zero T
+		ctx, cancel := context.WithCancel(ctx)
+		defer cancel()
 		rows, err := reyloQuery(ctx, db, file, query, columns, params...)
 		if err != nil {
 			yield(zero, err)
 			return
 		}
-		defer rows.Close()
 		for rows.Next() {
 			r, err := scan(rows)
 			if !yield(r, err) || err != nil {
+				cancel()
+				rows.Close()
 				return
 			}
 		}
@@ -193,7 +198,7 @@ func reyloCHBig(bits uint, unsigned, nullable bool) func(*big.Int, bool) (string
 		case v == nil && nullable:
 			return reyloCHNull(top), nil
 		case v == nil:
-			return "", errors.New("it is nil, and takes no null")
+			return "", errors.New("null, which it takes none of")
 		}
 		first, end := new(big.Int), new(big.Int).Lsh(big.NewInt(1), bits)
 		if !unsigned {
@@ -228,13 +233,13 @@ type reyloCHColumn struct{ name, shape string }
 type reyloCHRows struct {
 	driver.Rows
 	places []int // the place of each column read
-	n      int   // how many there are
 }
 
 func (r *reyloCHRows) Scan(dest ...any) error {
-	all := make([]any, r.n)
-	for i := range all {
-		all[i] = new(any)
+	types := r.ColumnTypes()
+	all := make([]any, len(types))
+	for i, t := range types {
+		all[i] = reflect.New(t.ScanType()).Interface()
 	}
 	for i, at := range r.places {
 		all[at] = dest[i]
@@ -268,7 +273,7 @@ func reyloCHColumns(rows driver.Rows, want []reyloCHColumn) (driver.Rows, error)
 	if inPlace {
 		return rows, nil
 	}
-	return &reyloCHRows{rows, places, len(names)}, nil
+	return &reyloCHRows{rows, places}, nil
 }
 
 // reyloCHDate writes a date, the value's own wall clock's, or is an error for one its type doesn't hold, which
@@ -305,6 +310,16 @@ func reyloCHField[T any](name string, v T, write func(T, bool) (string, error)) 
 	return reyloCHText{name, text, err}
 }
 
+// reyloCHFixed writes a FixedString of n bytes. ClickHouse adds zero bytes to a shorter one, which is then another.
+func reyloCHFixed(n int) func(string, bool) (string, error) {
+	return func(v string, top bool) (string, error) {
+		if len(v) != n {
+			return "", fmt.Errorf("it has %d bytes, and its type takes exactly %d", len(v), n)
+		}
+		return reyloCHString(v, top)
+	}
+}
+
 func reyloCHFloat[T float32 | float64](v T, _ bool) (string, error) {
 	bits := 64
 	if _, ok := any(v).(float32); ok {
@@ -317,7 +332,7 @@ func reyloCHIP(four bool) func(netip.Addr, bool) (string, error) {
 	return func(v netip.Addr, top bool) (string, error) {
 		switch {
 		case !v.IsValid():
-			return "", errors.New("it is the zero netip.Addr, which is no address")
+			return "", errors.New("null, which it takes none of")
 		case v.Is4() != four:
 			return "", fmt.Errorf("%s is no address of its type", v)
 		case v.Zone() != "":
@@ -327,34 +342,36 @@ func reyloCHIP(four bool) func(netip.Addr, bool) (string, error) {
 	}
 }
 
+// reyloCHInverses are the inverses modulo 2^64 of 5^9, 5^8 and so on to 5^0.
+var reyloCHInverses = [...]uint64{10252389860571520109, 14368461155438497313, 16502073556063831717, 8723391485480952121, 6723469279985657373, 15170602326218735249, 2066035336255469781, 10330176681277348905, 14757395258967641293, 1}
+
 // reyloCHInstant reads a DateTime64 of digits after its seconds, in UTC. clickhouse-go counts its nanoseconds in 64 bits,
 // which wrap for a time before 1677 or after 2262 (https://github.com/ClickHouse/ch-go/issues/1322). The count was
 // multiplied by a power of 10, so dividing by its powers of 5 modulo 2^64 gives back all but the count's highest
 // bits, and the years ClickHouse has, 0 to 9999, say those.
 func reyloCHInstant(digits int) func(time.Time) (time.Time, error) {
-	twos, second, inverse := 9-digits, int64(math.Pow10(digits)), uint64(1)
-	odd := uint64(math.Pow(5, float64(twos)))
-	for range 6 {
-		inverse *= 2 - odd*inverse
+	const first, last = -62167219200, 253402300799
+	twos, tick := 9-digits, int64(1)
+	for range twos {
+		tick *= 10
 	}
-	first, last := time.Date(0, 1, 1, 0, 0, 0, 0, time.UTC).Unix(), time.Date(9999, 12, 31, 23, 59, 59, 0, time.UTC).Unix()
 	return func(raw time.Time) (v time.Time, err error) {
-		low := int64(uint64(raw.UnixNano())>>twos*inverse<<twos) >> twos
-		ticks := []int64{low}
+		low := int64(uint64(raw.UnixNano())>>twos*reyloCHInverses[digits]<<twos) >> twos
+		ticks := [3]int64{low, low, low}
 		switch {
 		case twos == 1:
-			ticks = append(ticks, low^math.MinInt64)
+			ticks[1] = low ^ math.MinInt64
 		case twos > 1:
-			ticks = append(ticks, low-1<<(64-twos), low+1<<(64-twos))
+			ticks[1], ticks[2] = low-1<<(64-twos), low+1<<(64-twos)
 		}
 		found := 0
-		for _, n := range ticks {
-			seconds, rest := n/second, n%second
+		for i, n := range ticks {
+			seconds, rest := n/(1e9/tick), n%(1e9/tick)
 			if rest < 0 {
-				seconds, rest = seconds-1, rest+second
+				seconds, rest = seconds-1, rest+1e9/tick
 			}
-			if seconds >= first && seconds <= last {
-				v = time.Unix(seconds, rest*int64(math.Pow10(twos))).UTC()
+			if seconds >= first && seconds <= last && (i == 0 || n != low) {
+				v = time.Unix(seconds, rest*tick).UTC()
 				found++
 			}
 		}
@@ -548,6 +565,10 @@ func reyloCHShape(name string) string {
 				if next() != "," {
 					break
 				}
+			}
+			if outer == "Tuple" && len(parts) > 0 && parts[0][0] == '"' {
+				// A struct's fields are filled by name, in any order.
+				slices.Sort(parts)
 			}
 			switch inner := strings.Join(parts, ", "); outer {
 			case "LowCardinality":

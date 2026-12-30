@@ -54,7 +54,7 @@ func TestTrip(t *testing.T) {
 			if err := u.Run(ctx, db); err != nil {
 				t.Fatal(err)
 			}
-			if err := (clickhousedb.InsertUserQuery{ID: 2, Role: "admin", IP: u.IP, Joined: time.Unix(0, 0).UTC(), CreatedAt: time.Date(2299, 12, 31, 23, 59, 59, 999e6, time.UTC), Huge: new(big.Int)}).Run(ctx, db); err != nil {
+			if err := (clickhousedb.InsertUserQuery{ID: 2, Role: "admin", Code: "usd\x00", IP: u.IP, Joined: time.Unix(0, 0).UTC(), CreatedAt: time.Date(2299, 12, 31, 23, 59, 59, 999e6, time.UTC), Huge: new(big.Int)}).Run(ctx, db); err != nil {
 				t.Fatal(err)
 			}
 			r, err := clickhousedb.GetUserQuery{ID: u.ID}.Run(ctx, db)
@@ -99,6 +99,11 @@ func TestTrip(t *testing.T) {
 					t.Fatal(err)
 				}
 			}
+			// A context's own settings stay beside the parameters.
+			few := clickhouse.Context(ctx, clickhouse.WithSettings(clickhouse.Settings{"max_result_rows": 1, "result_overflow_mode": "throw"}))
+			if _, err := (clickhousedb.UserOrdersQuery{UserID: 7, Since: time.Unix(0, 0), Statuses: []clickhousedb.UserOrdersStatus{"paid", "refunded, once"}}).Run(few, db); err == nil || !strings.Contains(err.Error(), "max rows: 1") {
+				t.Errorf("a context's settings: %v", err)
+			}
 			if s, err := (clickhousedb.OrderStatsQuery{UserID: 7}).Run(ctx, db); err != nil || s.N != 3 || n != 2 {
 				t.Errorf("%+v %v, %d streamed", s, err, n)
 			}
@@ -109,9 +114,9 @@ func TestTrip(t *testing.T) {
 				"parameter :created_at: 2300-01-01T00:00:00Z is not from":              func(q *clickhousedb.InsertUserQuery) { q.CreatedAt = time.Date(2300, 1, 1, 0, 0, 0, 0, time.UTC) },
 				"parameter :seen_at: 1969-12-31T23:59:59Z is not from":                 func(q *clickhousedb.InsertUserQuery) { q.SeenAt = ptr(time.Unix(-1, 0)) },
 				"parameter :huge: -1 is past its type's integers":                      func(q *clickhousedb.InsertUserQuery) { q.Huge = big.NewInt(-1) },
-				"parameter :huge: it is nil":                                           func(q *clickhousedb.InsertUserQuery) { q.Huge = nil },
+				"parameter :huge: null, which it takes none of":                        func(q *clickhousedb.InsertUserQuery) { q.Huge = nil },
 				"parameter :ip: ::1 is no address of its type":                         func(q *clickhousedb.InsertUserQuery) { q.IP = netip.IPv6Loopback() },
-				"FixedString": func(q *clickhousedb.InsertUserQuery) { q.Code = "abcde" },
+				"parameter :code: it has 3 bytes, and its type takes exactly 4":        func(q *clickhousedb.InsertUserQuery) { q.Code = "usd" },
 			} {
 				q := u
 				change(&q)

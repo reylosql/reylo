@@ -26,6 +26,7 @@ The database is `--url`, else the project file's `direct_url`, else `DATABASE_UR
 | --- | --- | --- |
 | `go-pgx` | Postgres | pgx v5.7 or later: a `*pgxpool.Pool`, a `*pgx.Conn` or a `pgx.Tx` |
 | `go-sql` | MySQL, SQLite, SQL Server | `database/sql`: a `*sql.DB`, a `*sql.Tx` or a `*sql.Conn` |
+| `go-clickhouse` | ClickHouse | clickhouse-go v2's own interface: what `clickhouse.Open` returns |
 
 ## What it writes
 
@@ -40,7 +41,7 @@ Beside each `get_user.sql`, a `get_user.sql.go` with:
 | Exactly one row | `(GetUserRow, error)` |
 | At most one row | `(*GetUserRow, error)`, nil when there's none |
 | Any number of rows | `([]GetUserRow, error)`, and `All`, an `iter.Seq2` that streams them |
-| No rows | `(int64, error)`, the rows it changed |
+| No rows | `(int64, error)`, the rows it changed; `error` alone with `go-clickhouse`, since ClickHouse reports no count |
 
 - With `go-pgx`, `Queue`, which adds the statement to a `*pgx.Batch` and returns its typed result once the batch's results are closed.
 
@@ -133,6 +134,35 @@ A parameter for a date or a UUID needs a cast to what the column holds, since SQ
 select id from orders where placed_on >= cast(:since as text)
 ```
 
+### ClickHouse
+
+| ClickHouse type | Go |
+| --- | --- |
+| `Int8` to `Int64`, `UInt8` to `UInt64` | `int8` to `int64`, `uint8` to `uint64` |
+| `Int128`, `Int256`, `UInt128`, `UInt256` | `*big.Int` |
+| `Float32`, `BFloat16`; `Float64` | `float32`; `float64` |
+| `Decimal` | `decimal.Decimal` (github.com/shopspring/decimal) |
+| `Bool` | `bool` |
+| `String`, `FixedString` | `string`, of any bytes |
+| `UUID` | `uuid.UUID` (github.com/google/uuid) |
+| `IPv4`, `IPv6` | `netip.Addr` |
+| `Date`, `Date32` | `time.Time` at midnight UTC, bound as the value's own day whatever its zone |
+| `DateTime`, `DateTime64` | `time.Time`, in UTC whatever zone the column names |
+| `Enum8`, `Enum16` | a `string` type with a constant per label |
+| `Array(T)`, `Map(K, V)` | a slice, a `map[K]V` |
+| `Tuple` | a struct, whose fields are `X1`, `X2` and so on where its elements have no names |
+| `Variant` | a pointer to a struct with a pointer for each type, one of them set, and nil for a null |
+| `Point`, `Ring`, `LineString`, `MultiLineString`, `Polygon`, `MultiPolygon` | the type of that name in github.com/paulmach/orb |
+| `Nullable(T)`, `LowCardinality(T)` | a pointer; what `T` is |
+
+- **A parameter is sent as text of the type written for it**, `{total:Decimal(12, 2)}`, and held to that type first, since ClickHouse wraps, cuts or misreads a value its type can't hold and reports no error. A finer time is cut, never rounded up.
+- **A column is matched by name and held to its type.** One that is another type than when the code was generated is an error, but for an enum's labels, a decimal's digits, a time's zone and `LowCardinality`.
+- **A `Map` that holds a key twice** is an error when it's read, since a Go map can't. Read it as `x::Array(Tuple(key K, value V))`.
+- **What clickhouse-go can't read whole** stops the run, and says what to write instead: a `Map` inside another value, holding a tuple or keyed by an address; a tuple with no names that holds a tuple or is in one; a `Nullable(Tuple)`; a `Variant` that may hold a list or a tuple. A `Variant` can't be a parameter: pass the type it holds, and cast it in the statement.
+- **A `DateTime64(8)`** before 1970 or after 2922 is an error when it's read, since clickhouse-go gives another time for each. Select it as `toString(x)`.
+- **A time in the second before 1970** is an error for a parameter whose type doesn't name UTC, as `DateTime64(3, 'UTC')` does. ClickHouse would lose its sign.
+- **A query's settings** go in its context, by `clickhouse.Context(ctx, clickhouse.WithSettings(…))`.
+
 ### Choosing a type
 
 Under `go.codecs` in the project file, a family of values takes another Go type, named by its import path as `go doc` takes it:
@@ -146,7 +176,7 @@ go:
 
 | Family | Instead of | Takes |
 | --- | --- | --- |
-| `decimal` | `pgtype.Numeric`, `string` | `github.com/shopspring/decimal.Decimal`, `string` |
+| `decimal` | `pgtype.Numeric`, `string`, ClickHouse's `decimal.Decimal` | `github.com/shopspring/decimal.Decimal`, `string` |
 | `uuid` | `github.com/google/uuid.UUID` | `uuid.UUID` |
 | `date` | `time.Time` | `cloud.google.com/go/civil.Date`, `github.com/jackc/pgx/v5/pgtype.Date` |
 | `time` | `pgtype.Time`, `string` | `cloud.google.com/go/civil.Time` |
@@ -193,6 +223,7 @@ On MySQL, every row of a call leaves out the same `?` members, since one insert 
 | MySQL | go-sql-driver/mysql v1.9 or later, with and without `parseTime` and `interpolateParams` |
 | SQLite | modernc.org/sqlite v1.38 or later, mattn/go-sqlite3, ncruces/go-sqlite3 |
 | SQL Server | microsoft/go-mssqldb v1.7.2 or later |
+| ClickHouse | ClickHouse/clickhouse-go/v2 OLDEST or later, over its native protocol or HTTP |
 
 - MySQL's `TIMESTAMP` comes back in the session's time zone, and go-sql-driver/mysql reads and writes a time in its `loc`: set both to UTC (`loc=UTC&time_zone=%27%2B00%3A00%27` in the DSN; `loc` is UTC by default) for the `time.Time` to be the instant the column holds.
 - With another `loc`, set `parseTime=true` too, or a `datetime` is read as UTC and written in `loc`. The driver still reads a `datetime` in the hour that daylight saving skips there, or repeats, as another instant, which UTC has none of.
@@ -225,5 +256,3 @@ Set `sqlcommenter: false` in `.reylo.yaml` to leave it out.
 ## Status
 
 A preview: the generated API may change before its release. `internal/gen`'s tests compare the code written for each dialect's statements in `internal/gen/testdata` with its golden files; `e2e/run.sh` generates that code on live databases and runs it on each driver above, the oldest version included. It also writes and reads back every type of each database in every place a value can be: `e2e/matrix/refused/` lists each value the code refuses, and every other one comes back exactly.
-
-ClickHouse isn't there yet.
