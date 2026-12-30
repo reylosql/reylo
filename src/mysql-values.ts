@@ -50,7 +50,7 @@ export const writeValue: Write = (v, name) => (typeof v === "number" && !Number.
  * writes values into the statement would quote: a LIMIT refuses one, and arithmetic reads it as a
  * DOUBLE. A fraction stays the DOUBLE it is.
  */
-export const writeInteger: Write = (v, name, bound) => (Number.isInteger(v) || (typeof v === "string" && /^-?\d+$/.test(v)) ? BigInt(v as number | string) : writeValue(v, name, bound));
+export const writeInteger: Write = (v, name, bound) => (/^-?\d+$/.test(v as string) ? BigInt(v as string) : writeValue(v, name, bound));
 
 /** A JSON value as its text. One the statement takes no NULL for is given null here, which is JSON's null. */
 export const writeDocument: Write = (v, name) => (v === undefined ? refuse(name, "is missing, and the statement takes no null for it.") : (writeJson(v, "mysql", (why) => refuse(name, why)) ?? null));

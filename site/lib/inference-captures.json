@@ -5843,6 +5843,7 @@
               "type": {
                 "kind": "integer",
                 "bits": 64,
+                "unsigned": true,
                 "label": "bigint"
               }
             }
@@ -5865,7 +5866,7 @@
           }
         },
         "rust": {
-          "params": "Query { after: i32, n: i64 }",
+          "params": "Query { after: i32, n: u64 }",
           "returns": "Vec<{ name: String }>"
         }
       }
