@@ -14,7 +14,7 @@ test "a row is one, maybe one, or many, as its statement returns" {
         let pool = sql.pg.Pool.open_url(url())?
         defer pool.close()
         provide { sql.pg.Pooled(pool) } {
-            sql.exec_script("delete from posts; delete from users where email = 'ada@example.com'")?
+            sql.exec_script("delete from posts where user_id in (select id from users where email = 'ada@example.com'); delete from users where email = 'ada@example.com'")?
             let made = blog.queries.add_user(email: "ada@example.com", name: "Ada \"$$1\" \\ é", bio: .None)?
             let .Some(user) = blog.queries.get_user(id: made.id)? else { assert false; return }
             assert user.name == "Ada \"$$1\" \\ é"
