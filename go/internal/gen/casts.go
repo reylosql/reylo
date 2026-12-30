@@ -47,33 +47,42 @@ func init() {
 		h := helper{needs: needs[strings.TrimSuffix(e.Name(), ".go")]}
 		start := int(f.Name.End())
 		for _, d := range f.Decls {
-			switch d := d.(type) {
-			case *ast.FuncDecl:
-				if d.Recv == nil {
-					checkNames = append(checkNames, d.Name.Name)
-				}
-			case *ast.GenDecl:
-				if d.Tok == token.IMPORT {
-					start = int(d.End())
-				}
+			if d, ok := d.(*ast.GenDecl); ok && d.Tok == token.IMPORT {
+				start = int(d.End())
 				for _, spec := range d.Specs {
-					switch spec := spec.(type) {
-					case *ast.ImportSpec:
-						imported, _ := strconv.Unquote(spec.Path.Value)
-						h.imports = append(h.imports, imported)
-					case *ast.TypeSpec:
-						checkNames = append(checkNames, spec.Name.Name)
-					case *ast.ValueSpec:
-						for _, name := range spec.Names {
-							checkNames = append(checkNames, name.Name)
-						}
+					imported, _ := strconv.Unquote(spec.(*ast.ImportSpec).Path.Value)
+					h.imports = append(h.imports, imported)
+				}
+			}
+		}
+		checkNames = append(checkNames, declared(f)...)
+		h.src = strings.TrimLeft(string(src[start-1:]), "\n")
+		helpers["checks/"+strings.TrimSuffix(e.Name(), ".go")] = h
+	}
+}
+
+// declared is each name a file declares, a method's aside.
+func declared(f *ast.File) (names []string) {
+	for _, d := range f.Decls {
+		switch d := d.(type) {
+		case *ast.FuncDecl:
+			if d.Recv == nil {
+				names = append(names, d.Name.Name)
+			}
+		case *ast.GenDecl:
+			for _, spec := range d.Specs {
+				switch spec := spec.(type) {
+				case *ast.TypeSpec:
+					names = append(names, spec.Name.Name)
+				case *ast.ValueSpec:
+					for _, name := range spec.Names {
+						names = append(names, name.Name)
 					}
 				}
 			}
 		}
-		h.src = strings.TrimLeft(string(src[start-1:]), "\n")
-		helpers["checks/"+strings.TrimSuffix(e.Name(), ".go")] = h
 	}
+	return names
 }
 
 // casts declares the schemas a parameter's casts write that say more than its Go type does, the parameter's own

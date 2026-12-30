@@ -6,8 +6,8 @@ import (
 )
 
 var (
-	reyloMailbox = regexp.MustCompile("^(?:[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:[.][A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*|\"(?:[\\x20\\x21\\x23-\\x5b\\x5d-\\x7e]|\\\\[\\x20-\\x7e])*\")$")
-	reyloLabel   = regexp.MustCompile("^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$")
+	reyloMailbox   = regexp.MustCompile("^(?:[A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+(?:[.][A-Za-z0-9!#$%&'*+/=?^_`{|}~-]+)*|\"(?:[\\x20\\x21\\x23-\\x5b\\x5d-\\x7e]|\\\\[\\x20-\\x7e])*\")$")
+	reyloMailLabel = regexp.MustCompile("^[A-Za-z0-9](?:[A-Za-z0-9-]*[A-Za-z0-9])?$")
 )
 
 // reyloIsEmail says whether text is RFC 5321's address, in ASCII.
@@ -25,7 +25,7 @@ func reyloIsEmail(text string) bool {
 		return reyloIsIPv4(literal)
 	}
 	for _, label := range strings.Split(domain, ".") {
-		if len(label) > 63 || !reyloLabel.MatchString(label) {
+		if len(label) > 63 || !reyloMailLabel.MatchString(label) {
 			return false
 		}
 	}

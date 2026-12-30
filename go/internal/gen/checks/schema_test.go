@@ -87,7 +87,7 @@ func TestNumbers(t *testing.T) {
 		{"0.3", "0.1", true}, {"0.35", "0.1", false}, {"1e1000000000", "0.3", false}, {"3e1000000000", "0.3", true}, {"0", "7", true}, {"-14", "7", true}, {"1", "3", false}, {"5", "0", false},
 		{"1e-3", "5e-4", true}, {"12", "1e1", false}, {"1.5", "1e-1000000000", true}, {"1e-1000000000", "1", false}, {long, "7", true}, {long, "13", false}, {"64", "128", false}, {"6.4e2", "128", true},
 	} {
-		if got := reyloDecimalOf(json.Number(c.n)).multipleOf(reyloDecimalOf(json.Number(c.by))); got != c.want {
+		if got := reyloNumberOf(json.Number(c.n)).multipleOf(reyloNumberOf(json.Number(c.by))); got != c.want {
 			t.Errorf("%.20s is a multiple of %s: %t", c.n, c.by, got)
 		}
 	}

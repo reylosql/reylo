@@ -504,7 +504,7 @@ func (s *reyloSchema) check(schema, v any, path string, gather bool) (map[string
 			return 0, false
 		}
 		most, err := strconv.Atoi(string(n))
-		if d := reyloDecimalOf(n); err != nil && d.point < 19 {
+		if d := reyloNumberOf(n); err != nil && d.point < 19 {
 			most, _ = strconv.Atoi(d.digits + strings.Repeat("0", max(0, d.point-len(d.digits))))
 		} else if err != nil {
 			most = math.MaxInt
@@ -523,7 +523,7 @@ func (s *reyloSchema) check(schema, v any, path string, gather bool) (map[string
 	}
 	switch value := v.(type) {
 	case json.Number:
-		if by, ok := of.at["multipleOf"].(json.Number); ok && !reyloDecimalOf(value).multipleOf(reyloDecimalOf(by)) {
+		if by, ok := of.at["multipleOf"].(json.Number); ok && !reyloNumberOf(value).multipleOf(reyloNumberOf(by)) {
 			return fail("must be a multiple of %s", by)
 		}
 		if most, ok := of.at["maximum"].(json.Number); ok && reyloCompare(value, most) > 0 {
@@ -739,7 +739,7 @@ func reyloIsA(typ string, v any) bool {
 		return typ == "object"
 	case json.Number:
 		if typ == "integer" {
-			d := reyloDecimalOf(v)
+			d := reyloNumberOf(v)
 			return len(d.digits) <= d.point
 		}
 		return typ == "number"
@@ -747,15 +747,15 @@ func reyloIsA(typ string, v any) bool {
 	return false
 }
 
-// reyloDecimal is a number's exact value: its digits, with no zero before or after them, and how many of them, or
+// reyloNumber is a number's exact value: its digits, with no zero before or after them, and how many of them, or
 // of zeros after them, come before the point. A number of a huge exponent takes no more room than its text.
-type reyloDecimal struct {
+type reyloNumber struct {
 	negative bool
 	digits   string
 	point    int
 }
 
-func reyloDecimalOf(n json.Number) reyloDecimal {
+func reyloNumberOf(n json.Number) reyloNumber {
 	text, negative := strings.CutPrefix(string(n), "-")
 	number, exponent := text, 0
 	if at := strings.IndexAny(text, "eE"); at >= 0 {
@@ -771,17 +771,17 @@ func reyloDecimalOf(n json.Number) reyloDecimal {
 	whole, fraction, _ := strings.Cut(number, ".")
 	digits := whole + fraction
 	significant := strings.TrimLeft(digits, "0")
-	d := reyloDecimal{negative, strings.TrimRight(significant, "0"), len(whole) - (len(digits) - len(significant)) + exponent}
+	d := reyloNumber{negative, strings.TrimRight(significant, "0"), len(whole) - (len(digits) - len(significant)) + exponent}
 	if d.digits == "" {
-		return reyloDecimal{}
+		return reyloNumber{}
 	}
 	return d
 }
 
 // reyloCompare is less than, equal to or more than 0, as a is of b.
 func reyloCompare(a, b json.Number) int {
-	x, y := reyloDecimalOf(a), reyloDecimalOf(b)
-	sign := func(d reyloDecimal) int {
+	x, y := reyloNumberOf(a), reyloNumberOf(b)
+	sign := func(d reyloNumber) int {
 		switch {
 		case d.digits == "":
 			return 0
@@ -797,7 +797,7 @@ func reyloCompare(a, b json.Number) int {
 }
 
 // multipleOf says whether d is by times an integer.
-func (d reyloDecimal) multipleOf(by reyloDecimal) bool {
+func (d reyloNumber) multipleOf(by reyloNumber) bool {
 	if d.digits == "" || by.digits == "" {
 		return d.digits == "" && by.digits != ""
 	}
@@ -827,7 +827,7 @@ func reyloSame(a, b any) bool {
 	switch a := a.(type) {
 	case json.Number:
 		b, ok := b.(json.Number)
-		return ok && (a == b || reyloDecimalOf(a) == reyloDecimalOf(b))
+		return ok && (a == b || reyloNumberOf(a) == reyloNumberOf(b))
 	case []any:
 		b, ok := b.([]any)
 		return ok && slices.EqualFunc(a, b, reyloSame)
@@ -846,7 +846,7 @@ func reyloSame(a, b any) bool {
 func reyloCanonical(v any) string {
 	switch v := v.(type) {
 	case json.Number:
-		d := reyloDecimalOf(v)
+		d := reyloNumberOf(v)
 		sign := ""
 		if d.negative {
 			sign = "-"
