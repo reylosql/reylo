@@ -75,6 +75,18 @@ fi
 grep -q 'does not exist (42P01)' "${RUNNER_TEMP:-/tmp}/empty.log" || { cat "${RUNNER_TEMP:-/tmp}/empty.log"; exit 1; }
 # Its refusals are cached too, newer than the analyses, which an offline build still reads.
 REYLO_OFFLINE=1 DATABASE_URL="$server/rust_demo_empty" REYLO_ANALYSIS_KEY=offline demo_fresh false
+# Its types are its own manifest's, chrono's, where another crate in the build turns on jiff too, and an
+# edit to that manifest or its workspace's expands the macros again.
+demo_beside_jiff() {
+  DATABASE_URL="$server/rust_demo" cargo build -q -p demo-reylo --features live,reylo/jiff --message-format=json |
+    jq -es --argjson fresh "$1" '[.[] | select(.reason == "compiler-artifact" and .target.name == "demo-reylo") | .fresh] == [$fresh]'
+}
+demo_beside_jiff false
+demo_beside_jiff true
+for manifest in rust/demo-reylo/Cargo.toml Cargo.toml; do
+  touch "$manifest"
+  demo_beside_jiff false
+done
 echo '::endgroup::'
 echo '::group::demo-docs, the docs site'"'"'s snippets'
 DATABASE_URL="$server/rust_docs" MIGRATE_URL="$server/rust_docs_migrate" cargo run -q -p demo-docs --features live
@@ -88,6 +100,21 @@ DATABASE_URL="$server/rust_jiff" cargo run -q -p demo-jiff --features live --bin
 # The cached analysis still gives jiff's types where another dependency enables chrono.
 env -u DATABASE_URL REYLO_OFFLINE=1 cargo build -q -p demo-jiff --features live,reylo/chrono --bin demo-jiff
 DATABASE_URL="$mysql/rust_jiff" cargo run -q -p demo-jiff --features live-mysql --bin demo-jiff-mysql
+# The project file picks among the date libraries that are on, and an edit to it expands the macros again.
+jiff_picks=$(mktemp -d)
+jiff_picked() {
+  REYLO_CONFIG="$jiff_picks/.reylo.yaml" DATABASE_URL="$server/rust_jiff" cargo build -q -p demo-jiff --features live,reylo/chrono --bin demo-jiff "$@"
+}
+printf 'rust:\n  codecs:\n    dates: jiff\n' > "$jiff_picks/.reylo.yaml"
+jiff_picked
+jiff_picked --message-format=json | jq -es '[.[] | select(.reason == "compiler-artifact" and .target.name == "demo-jiff") | .fresh] == [true]'
+printf 'rust:\n  codecs:\n    dates: chrono\n' > "$jiff_picks/.reylo.yaml"
+if jiff_picked 2> "$jiff_picks/error"; then
+  echo 'an edit to rust.codecs left the macros on jiff' >&2
+  exit 1
+fi
+grep -q 'DateTime<Utc>' "$jiff_picks/error" || { cat "$jiff_picks/error"; exit 1; }
+rm -rf "$jiff_picks"
 echo '::endgroup::'
 echo '::group::demo-sqlite, on SQLite'
 DATABASE_URL=sqlite:demo.db cargo run -q -p demo-sqlite --features live --bin demo-sqlite
@@ -221,7 +248,7 @@ jq -es '
   [.[] | select(.reason == "compiler-message") | .message | select(.level == "error")] as $errors |
   any($errors[]; .message | contains("Named and positional parameters cannot be mixed")) and
   any($errors[]; .message | contains("could not determine data type of parameter $2")) and
-  any($errors[]; .message | contains("use `#[reylo::sql]` for the structured parameter `addrs`")) and
+  any($errors[]; .message | contains("use `#[reylo::sqlx::sql]` for the structured parameter `addrs`")) and
   any($errors[]; .message | contains("use a simple placeholder such as `:id` and pass `id = user.id`")) and
   any($errors[]; .message | contains("use a simple placeholder such as `:id` and set `id: user.id` in `Query`")) and
   ([$errors[] | select(.code.code == "E0308" or (.message | contains("column \"nme\" does not exist (42703)") or contains("omit the argument") or contains("without a name"))) |

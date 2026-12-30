@@ -4,6 +4,7 @@ package db
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -29,7 +30,8 @@ func (q UserAvatarQuery) Run(ctx context.Context, db DBTX) (*UserAvatarRow, erro
 	return reyloAtMostOne(rows, scanUserAvatarRow)
 }
 
-// Queue adds the statement to a batch. Its result is there once the batch's results are closed.
+// Queue adds the statement to a batch. Its result is there once the batch's results are closed. pgx reads
+// the parameters as it sends the batch, so change nothing they point to before then.
 func (q UserAvatarQuery) Queue(b *pgx.Batch) *Queued[*UserAvatarRow] {
 	r := new(Queued[*UserAvatarRow])
 	b.Queue(userAvatarSQL, q.ID).Query(func(rows pgx.Rows) error {
@@ -41,6 +43,8 @@ func (q UserAvatarQuery) Queue(b *pgx.Batch) *Queued[*UserAvatarRow] {
 }
 
 func scanUserAvatarRow(row pgx.CollectableRow) (r UserAvatarRow, err error) {
-	err = row.Scan(&r.Avatar)
+	if err = row.Scan(&r.Avatar); err != nil {
+		err = fmt.Errorf("user_avatar.sql: %w", err)
+	}
 	return
 }

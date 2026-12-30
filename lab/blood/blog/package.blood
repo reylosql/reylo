@@ -1,0 +1,17 @@
+Package {
+    name: "blog"
+    entry: "blog.main"
+    toolchain: "0.0.26"
+    caps: [.Clock, .Fs, .Net, .Random, .Env, .Stdio]
+    test_caps: [.Clock, .Fs, .Net, .Random, .Env, .Stdio]
+    deps: [
+        Dep { name: "decimal", source: .Blood, caps: [] }
+        Dep { name: "sql", source: .Blood, caps: [.Clock] }
+        Dep { name: "sql.pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }
+    ]
+    grants: [
+        Grant { via: ["sql.pg", "pg"], caps: [.Clock, .Fs, .Net, .Random] }
+        Grant { via: ["sql.pg", "tls"], caps: [.Fs] }
+        Grant { via: ["sql.pg", "pg", "tls.io"], caps: [.Fs, .Net] }
+    ]
+}

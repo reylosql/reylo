@@ -1,0 +1,10 @@
+go:
+  codecs:
+    decimal: string
+    uuid: github.com/google/uuid.UUID
+    date: github.com/jackc/pgx/v5/pgtype.Date
+    time: string
+    datetime: github.com/jackc/pgx/v5/pgtype.Timestamp
+    instant: time.Time
+    duration: github.com/jackc/pgx/v5/pgtype.Interval
+    inet: net/netip.Prefix

@@ -33,7 +33,7 @@ import { arrayWriter, writeDate, writeInterval } from "./postgres-values.ts";
 import type { Write } from "./statement.ts";
 import { columnKind, DecodeError, describe, elementKind, isoYear, ParameterError, sameDecimal, vectorText, type Dialect } from "./values.ts";
 
-/** The `js.codecs` section as the engine parses it (engine/core/src/config.rs). */
+/** The `js.codecs` section as the engine parses it (engine/core/src/codecs.rs). */
 export type Codecs = {
   readonly decimal?: "string" | "number" | DecimalLibrary;
   readonly bytes?: "Uint8Array" | "string";
@@ -41,11 +41,12 @@ export type Codecs = {
   readonly time?: "string" | "Temporal.PlainTime";
   readonly datetime?: "string" | "Temporal.PlainDateTime";
   readonly instant?: "string" | "Temporal.Instant";
+  readonly zoned_datetime?: "string" | "Temporal.ZonedDateTime";
   readonly duration?: "string" | "Temporal.Duration";
   readonly set?: "Set" | "Array";
-  readonly vector?: "TypedArray";
+  readonly vector?: "Array" | "TypedArray";
   readonly geometry?: "GeoJSON";
-  readonly inet?: "ip-address";
+  readonly inet?: "string" | "ip-address";
 };
 
 type Family = keyof Codecs;
@@ -54,9 +55,7 @@ type Family = keyof Codecs;
 export type DecimalLibrary = "decimal.js" | "bignumber.js" | "big.js";
 
 /**
- * Each decimal library's class, as its package's types export it by name (a default import is a
- * CommonJS namespace to TypeScript under `nodenext`), and the package that holds its types where
- * it ships none. The run time calls only what every version since years back has: the constructor
+ * Each decimal library's class, and the package that holds its types where it ships none. The run time calls only what every version since years back has: the constructor
  * from a string, `toFixed()`, `isFinite()` and `isZero()`.
  */
 export const DECIMAL_LIBRARIES: Readonly<Record<DecimalLibrary, { readonly type: string; readonly types?: string }>> = {
@@ -66,7 +65,7 @@ export const DECIMAL_LIBRARIES: Readonly<Record<DecimalLibrary, { readonly type:
 };
 
 /** A codec at one position: its family, and the type it gives where the family has more than one besides its default. */
-export type Codec = "decimal:number" | `decimal:${DecimalLibrary}` | "bytes:string" | "date" | "time" | "datetime" | "instant" | "duration" | "set:array" | "vector:float32" | "vector:float16" | "geometry" | "inet:ip-address";
+export type Codec = "decimal:number" | `decimal:${DecimalLibrary}` | "bytes:string" | "date" | "time" | "datetime" | "instant" | "zoned_datetime" | "duration" | "set:array" | "vector:float32" | "vector:float16" | "geometry" | "inet:ip-address";
 
 /**
  * Where a value's codecs stand: a codec for the value itself, or the parts that hold one, an
@@ -84,18 +83,28 @@ export type Plan =
 /** How a database writes a geometry, which its plan names: PostGIS hex EWKB, MySQL's SRID and WKB. */
 export type GeometryFormat = "postgres" | "mysql";
 
+/**
+ * The instances of a package's class, given the package's own type: one whose default export is the
+ * class, or that is the class itself (`export =`). bignumber.js's declarations are the one or the
+ * other by its version and the importing file's module format, and export the class by name in only
+ * some of them.
+ */
+export type Instance<M> = M extends { default: new (...args: any) => infer V } ? V : M extends new (...args: any) => infer V ? V : never;
+
 /** The TypeScript type of a value under each codec, which a parameter of it takes too; a SET's array is of its members' type (src/render.ts). */
 export const CODEC_TYPE: Readonly<Record<Codec, string>> = {
   "decimal:number": "number",
-  // Imported from the `.sql` file's own place, so it is the app's install of the library.
+  // Imported from the `.sql` file's own place, so it is the app's install of the library, by the
+  // class's name, since a default import is a CommonJS package's namespace to TypeScript under `nodenext`.
   "decimal:decimal.js": `import("decimal.js").Decimal`,
-  "decimal:bignumber.js": `import("bignumber.js").BigNumber`,
+  "decimal:bignumber.js": `import("reylo/module").Instance<typeof import("bignumber.js")>`,
   "decimal:big.js": `import("big.js").Big`,
   "bytes:string": "string",
   date: "Temporal.PlainDate",
   time: "Temporal.PlainTime",
   datetime: "Temporal.PlainDateTime",
   instant: "Temporal.Instant",
+  zoned_datetime: "Temporal.ZonedDateTime",
   duration: "Temporal.Duration",
   "set:array": "string[]",
   "vector:float32": "Float32Array",
@@ -105,10 +114,10 @@ export const CODEC_TYPE: Readonly<Record<Codec, string>> = {
   "inet:ip-address": `import("ip-address").Address4 | import("ip-address").Address6`,
 };
 
-type TemporalName = "PlainDate" | "PlainTime" | "PlainDateTime" | "Instant" | "Duration";
+type TemporalName = "PlainDate" | "PlainTime" | "PlainDateTime" | "Instant" | "ZonedDateTime" | "Duration";
 
 /** The Temporal class of each codec that gives one, as `Object.prototype.toString` names its values. */
-const TEMPORAL: Partial<Readonly<Record<Codec, TemporalName>>> = { date: "PlainDate", time: "PlainTime", datetime: "PlainDateTime", instant: "Instant", duration: "Duration" };
+const TEMPORAL: Partial<Readonly<Record<Codec, TemporalName>>> = { date: "PlainDate", time: "PlainTime", datetime: "PlainDateTime", instant: "Instant", zoned_datetime: "ZonedDateTime", duration: "Duration" };
 
 /** The family each codec belongs to, which its setting is named by. */
 const FAMILY: Readonly<Record<Codec, Family>> = {
@@ -121,6 +130,7 @@ const FAMILY: Readonly<Record<Codec, Family>> = {
   time: "time",
   datetime: "datetime",
   instant: "instant",
+  zoned_datetime: "zoned_datetime",
   duration: "duration",
   "set:array": "set",
   "vector:float32": "vector",
@@ -129,19 +139,25 @@ const FAMILY: Readonly<Record<Codec, Family>> = {
   "inet:ip-address": "inet",
 };
 
+const isAddress = (t: EngineType): boolean => (t.kind === "union" ? t.members.every(isAddress) : t.kind === "string" && (t.format === "ipv4" || t.format === "ipv6"));
+
 /**
  * The family of a value of type `t` that is no array, struct, map or tagged union, from the value
  * it is decoded to (src/values.ts, `columnKind`) and, where that does not say, its descriptor: a
  * duration (MySQL's `TIME` among them) and a time of day with no zone (a `timetz` is none). An
- * instant that keeps an offset or a region per value is none, since a `Temporal.Instant` keeps the
- * moment alone. SQLite has no date or time type, and enforces no declared type that names one
+ * instant that keeps an offset per value is of a family of its own, since a `Temporal.Instant`
+ * keeps the moment alone. SQLite has no date or time type, and enforces no declared type that names one
  * outside a STRICT table, which can declare none, so no SQLite value is of a date's family: a
  * column declared `DATETIME` may hold Unix time as well as text.
  */
 function family(t: EngineType, dialect: Dialect): Family | undefined {
   if (t.kind === "duration") return "duration";
+  // SQL Server's datetimeoffset.
+  if (t.kind === "zoned_datetime") return "zoned_datetime";
   // pgvector's vectors and MySQL's VECTOR, each a one-dimensional array of non-null floats.
   if (t.kind === "array" && (dialect === "postgres" ? ["vector", "halfvec"] : dialect === "mysql" ? ["vector"] : []).includes(bareName(t))) return "vector";
+  // ClickHouse's IPv4 and IPv6, each an address alone, and a Variant of the two.
+  if (dialect === "clickhouse" && isAddress(t)) return "inet";
   // Postgres's network addresses, each an address and its prefix.
   if (dialect === "postgres" && t.kind === "union" && (bareName(t) === "inet" || bareName(t) === "cidr")) return "inet";
   // PostGIS's geometry and geography, and MySQL's GEOMETRY.
@@ -158,7 +174,7 @@ function family(t: EngineType, dialect: Dialect): Family | undefined {
     case "timestamp":
       return "datetime";
     case "timestamptz":
-      return t.kind === "zoned_datetime" ? undefined : "instant";
+      return "instant";
     case "text":
       return t.kind === "time" && !t.offset ? "time" : undefined;
     case "set":
@@ -271,12 +287,15 @@ export function planLibraries(plan: Plan, into = new Set<Library>()): Set<Librar
 type DecimalValue = { toFixed(): string; isFinite?(): boolean; isZero?(): boolean };
 /** A decimal library's class, which the module imports: decimal.js's and bignumber.js's tell their own values from others by a static check, which holds across two copies of the package. */
 export type DecimalClass = (new (text: string) => DecimalValue) & { isDecimal?(v: unknown): boolean; isBigNumber?(v: unknown): boolean };
+/** The class as a default import gives it: itself, or a module that holds it as its default, which is how TypeScript types a CommonJS package in an ES module (`"module": "nodenext"`). */
+type DecimalImport = DecimalClass | { readonly default: DecimalClass };
+const classOf = (given: DecimalImport | undefined): DecimalClass | undefined => (given as { readonly default?: DecimalClass } | undefined)?.default ?? (given as DecimalClass | undefined);
 /** ip-address's module, which the module imports whole: its two classes. */
 export type IpAddress = { Address4: new (text: string) => AddressValue; Address6: new (text: string) => AddressValue };
 /** An ip-address value: its text as given, the prefix after a slash included, and its prefix's length. */
 type AddressValue = { address: string; subnetMask: number; correctForm(): string };
 /** The classes a module's codecs build values with, which it imports from the app's install: `decimal`, the class of `js.codecs.decimal`'s library, and `inet`, ip-address's module. */
-export type Libraries = { readonly decimal?: DecimalClass; readonly inet?: IpAddress; /** The `TYPES` of the app's `mssql`, which a SQL Server module imports to bind each parameter as its type (src/drivers-sqlserver.ts). */ readonly mssql?: unknown };
+export type Libraries = { readonly decimal?: DecimalImport; readonly inet?: IpAddress; /** The `TYPES` of the app's `mssql`, which a SQL Server module imports to bind each parameter as its type (src/drivers-sqlserver.ts). */ readonly mssql?: unknown };
 
 /** A decimal library's codec's package. */
 const libraryOf = (codec: Codec) => codec.slice("decimal:".length) as DecimalLibrary;
@@ -286,7 +305,7 @@ const shown = (text: string) => (text.length > 40 ? `${text.slice(0, 20)}…${te
 
 /** The class a module's codec builds its values with, which the module was built to import. */
 function decimalClass(codec: Codec, libraries: Libraries | undefined, name: string, what: "Column" | "Parameter"): DecimalClass {
-  const cls = libraries?.decimal;
+  const cls = classOf(libraries?.decimal);
   if (cls === undefined) throw new (what === "Column" ? DecodeError : ParameterError)(`${what} "${name}" is a ${DECIMAL_LIBRARIES[libraryOf(codec)].type} by js.codecs.decimal in the project file, and this query's module imports no ${libraryOf(codec)}: build it again.`);
   return cls;
 }
@@ -370,6 +389,7 @@ const SHAPE: Partial<Record<Codec, RegExp>> = /* @__PURE__ */ (() => {
     date: new RegExp(`^${day}$`),
     time: new RegExp(`^${clock}$`),
     datetime: new RegExp(`^${day}[T ]${clock}$`),
+    zoned_datetime: new RegExp(`^${day}[T ]${clock}(?:Z|[+-]\\d\\d:\\d\\d)$`),
     instant: new RegExp(`^${day}[T ]${clock}(?:Z|[+-]\\d\\d(?::?\\d\\d)?)$`, "i"),
   };
 })();
@@ -380,7 +400,7 @@ export function decodeCodec(codec: Codec, v: unknown, column: string, libraries?
   // A vector is an array of numbers itself, its float32 or float16 values as the server stores
   // them, which its typed array holds exactly; any other array is a level of vectors, which in a
   // Postgres array of any depth may hold only nulls.
-  if (VECTOR_CLASS[codec] !== undefined && Array.isArray(v)) return v.every((e) => typeof e === "number") ? vectorClass(codec, column, "Column").from(v as number[]) : v.map((e) => decodeCodec(codec, e, column, libraries));
+  if (VECTOR_CLASS[codec] !== undefined && Array.isArray(v)) return v.every((e) => typeof e === "number") ? vectorClass(codec, column, "Column").from(codec === "vector:float32" ? v.map(float32) : v) : v.map((e) => decodeCodec(codec, e, column, libraries));
   if (Array.isArray(v)) return v.map((e) => decodeCodec(codec, e, column, libraries));
   switch (codec) {
     case "set:array":
@@ -420,6 +440,8 @@ export function decodeCodec(codec: Codec, v: unknown, column: string, libraries?
       const text = codec === "duration" ? isoDuration(v) : codec === "time" ? v : isoDate(v);
       if (SHAPE[codec]?.test(text) === false) throw refuse(JSON.stringify(v));
       try {
+        // The offset the value was written with is its time zone.
+        if (codec === "zoned_datetime") return temporal.from(`${text}[${text.endsWith("Z") ? "+00:00" : text.slice(-6)}]`);
         return temporal.from(text);
       } catch (e) {
         if (e instanceof RangeError) throw refuse(JSON.stringify(v));
@@ -436,6 +458,21 @@ function nestsArray(plan: Plan): boolean {
 
 /** The typed array of each vector codec, as `Object.prototype.toString` names its values. */
 const VECTOR_CLASS: Partial<Readonly<Record<Codec, "Float32Array" | "Float16Array">>> = { "vector:float32": "Float32Array", "vector:float16": "Float16Array" };
+
+/**
+ * The 32-bit float whose text, its shortest digits, read as the double `d`. The nearest one to `d` is
+ * another where `d` is midway between two (7.038531e-26 is): then its digits say which side they are on.
+ */
+export function float32(d: number): number {
+  if (d < 0) return -float32(-d);
+  const near = Math.fround(d), other = 2 * d - near;
+  if (near === d || !Number.isFinite(near) || Math.fround(other) !== other) return near;
+  const [exact, power] = d.toExponential(40).split("e") as [string, string], [digits, at] = d.toExponential().split("e") as [string, string];
+  const text = (digits.includes(".") ? digits : `${digits}.`).padEnd(exact.length, "0");
+  if (power === at && text === exact) return near;
+  const above = power === at ? text > exact : Number(at) > Number(power);
+  return above === other > near ? other : near;
+}
 
 /** The global typed array a vector codec builds: a runtime without `Float16Array` (before Node 24) is told which setting needs it. */
 function vectorClass(codec: Codec, name: string, what: "Column" | "Parameter"): { from(values: ArrayLike<number>): unknown } {
@@ -489,6 +526,16 @@ function mysqlTime(v: { sign: number; years: number; months: number; weeks: numb
   return `${v.sign < 0 ? "-" : ""}${Math.floor(seconds / 3600)}:${pad(Math.floor(seconds / 60) % 60)}:${pad(seconds % 60)}${fraction && `.${fraction}`}`;
 }
 
+/** A number's digits with no exponent, which Reylo's check of a ClickHouse decimal refuses: `1e-7` is `0.0000001`. */
+function digitsOf(n: number): string {
+  const text = String(n);
+  const m = /^(-?)(\d)(?:\.(\d+))?e([+-]\d+)$/.exec(text);
+  if (m === null) return text;
+  const digits = `${m[2]}${m[3] ?? ""}`;
+  const exponent = +m[4]!;
+  return `${m[1]}${exponent < 0 ? `0.${"0".repeat(-exponent - 1)}${digits}` : digits.padEnd(exponent + 1, "0")}`;
+}
+
 /** A decimal's text, which on MySQL may be no NaN or infinity: a DECIMAL holds neither, and MySQL reads the text `NaN` as 0 with a warning. */
 function decimalText(text: string, name: string, dialect: Dialect): string {
   if (dialect === "mysql" && !/^[+-]?\d/.test(text)) throw new ParameterError(`Parameter "${name}" is ${text}, which MySQL holds no value for.`);
@@ -522,7 +569,7 @@ export function encodeCodec(codec: Codec, v: unknown, name: string, dialect: Dia
   switch (codec) {
     case "decimal:number":
       if (typeof v !== "number") throw refuse("a number");
-      return decimalText(String(v), name, dialect);
+      return decimalText(digitsOf(v), name, dialect);
     case "inet:ip-address": {
       // Its text as given, which Postgres reads with its prefix: a value of the module's copy of
       // ip-address, or another's, told by its fields.
@@ -537,7 +584,7 @@ export function encodeCodec(codec: Codec, v: unknown, name: string, dialect: Dia
     case "decimal:big.js": {
       // `toFixed()` with no digits writes every digit with no exponent, whatever the library's
       // display settings, where `toString()` writes 1e+40.
-      if (!isDecimalValue(codec, libraries?.decimal, v)) throw refuse(`a ${DECIMAL_LIBRARIES[libraryOf(codec)].type} from ${libraryOf(codec)}`);
+      if (!isDecimalValue(codec, classOf(libraries?.decimal), v)) throw refuse(`a ${DECIMAL_LIBRARIES[libraryOf(codec)].type} from ${libraryOf(codec)}`);
       return decimalText(v.toFixed(), name, dialect);
     }
     case "bytes:string": {
@@ -547,12 +594,18 @@ export function encodeCodec(codec: Codec, v: unknown, name: string, dialect: Dia
     default: {
       const cls = TEMPORAL[codec]!;
       if (tag(v) !== `[object Temporal.${cls}]`) throw refuse(`a Temporal.${cls}`);
-      // Postgres and MySQL keep microseconds at most, and would round what is past them.
-      if ((dialect === "postgres" || dialect === "mysql") && pastMicroseconds(codec, v)) {
-        throw new ParameterError(`Parameter "${name}" holds ${String(v)}, a Temporal.${cls} past the microsecond, which ${dialect === "mysql" ? "MySQL" : "Postgres"} would round. Round it first: .round({ smallestUnit: "microsecond" }).`);
+      // A clock is finer than the database (`Temporal.Now` gives nanoseconds), so a time is cut to
+      // what its type can keep, as other clients cut it: Postgres would round it, and one within a
+      // microsecond of midnight up to `24:00:00`.
+      const kept = (text: string) => (dialect === "sqlserver" ? text.replace(/(\.\d{7})\d+/, "$1") : dialect === "postgres" || dialect === "mysql" ? text.replace(/(\.\d{6})\d+/, "$1") : text);
+      if (codec === "zoned_datetime") {
+        const z = v as { calendarId: string; timeZoneId: string; offset: string; toString(options: object): string };
+        if (z.calendarId !== "iso8601") throw new ParameterError(`Parameter "${name}" is in the calendar ${z.calendarId}, which its database keeps nothing of: pass .withCalendar("iso8601").`);
+        if (!/^(?:[+-]|UTC$)/.test(z.timeZoneId)) throw new ParameterError(`Parameter "${name}" is in the time zone ${z.timeZoneId}, and its database keeps the offset alone: pass .withTimeZone(value.offset) to keep ${z.offset}.`);
+        return kept(z.toString({ timeZoneName: "never" }));
       }
       if (codec === "duration" && dialect === "mysql") return mysqlTime(v as Parameters<typeof mysqlTime>[0], () => refuse("a Temporal.Duration a MySQL TIME holds, of days and less and within ±838:59:59"));
-      const text = String(v);
+      const text = kept(String(v));
       return dialect === "sqlite" && codec === "datetime" ? text.replace("T", " ") : text;
     }
   }
@@ -604,14 +657,6 @@ function encodeGeometry(plan: { geometry: GeometryFormat; srid: number }, v: unk
   }
 }
 
-/** Whether a Temporal value of `codec` holds a part of a second finer than a microsecond. */
-function pastMicroseconds(codec: Codec, v: unknown): boolean {
-  const t = v as { epochNanoseconds?: bigint; nanosecond?: number; nanoseconds?: number };
-  if (codec === "instant") return t.epochNanoseconds! % BigInt(1000) !== BigInt(0);
-  if (codec === "datetime" || codec === "time") return t.nanosecond !== 0;
-  return codec === "duration" && t.nanoseconds! % 1000 !== 0;
-}
-
 /** The writer of a value bound where no statement gives it a type: its codecs', then the one a parameter of its type has (src/resolve-postgres.ts, src/resolve-mysql.ts). */
 function writerOf({ plan, kind }: Binding, dialect: Dialect): Write {
   const element = elementKind(kind);
@@ -635,7 +680,7 @@ export const codecRuntime = { bindingOf, writerOf };
  * and the type a parameter of each has on each database where a column takes the codec: what a
  * clause (src/clauses.ts) binds such a value as, through the path a parameter of a statement
  * takes. tests/codecs.test.ts holds each to `leafCodec`. SQLite has no column of these types, and
- * MySQL keeps no instant (its TIMESTAMP is the session's wall-clock time), no time of day (its
+ * MySQL keeps no instant (its TIMESTAMP is the session's wall-clock time), no offset, no time of day (its
  * TIME is a duration) and no network address.
  */
 export const CLASS_TYPES: Readonly<Partial<Record<Codec, Readonly<Partial<Record<Dialect, EngineType>>>>>> = /* @__PURE__ */ (() => ({
@@ -643,6 +688,7 @@ export const CLASS_TYPES: Readonly<Partial<Record<Codec, Readonly<Partial<Record
   time: { postgres: { kind: "time", label: "time" } },
   datetime: { postgres: { kind: "datetime", label: "timestamp" }, mysql: { kind: "datetime", label: "datetime" } },
   instant: { postgres: { kind: "instant", label: "timestamptz" } },
+  zoned_datetime: {},
   duration: { postgres: { kind: "duration", label: "interval" }, mysql: { kind: "duration", label: "time" } },
   ...Object.fromEntries((["decimal.js", "bignumber.js", "big.js"] as const).map((library) => [`decimal:${library}`, { postgres: { kind: "decimal", label: "numeric" }, mysql: { kind: "decimal", label: "decimal" } }])),
   "vector:float32": {

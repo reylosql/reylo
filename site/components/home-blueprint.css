@@ -1,10 +1,10 @@
 /* ── Homepage blueprint layout (components/home-landing.tsx) ──────────────────
    Full-page architectural blueprint layout over a centered sentence-and-visual scroll and closing
    CTA: sticky announcement banner above the nav, continuous 1024px (16 × 64px exact) vertical rails
-   with `+` crosshairs, glowing yellow beat indices, and an open glowing emblem hero over a 64px
+   with `+` crosshairs, glowing yellow beat indices, and a hero of words and code over a 64px
    drafting grid. Whole-pixel line heights throughout; zero scroll listeners. */
 
-/* Smooth anchor scrolling for Explore inference / Explore migrations when motion is allowed. */
+/* Smooth anchor scrolling when motion is allowed. */
 @media (prefers-reduced-motion: no-preference) {
   html:has(.rh-bp-page) {
     scroll-behavior: smooth;
@@ -296,8 +296,6 @@
 .rh-xhair-tr { top: -6px; right: -6px; }
 .rh-xhair-bl { bottom: -6px; left: -6px; }
 .rh-xhair-br { bottom: -6px; right: -6px; }
-.rh-xhair-tc { top: -6px; left: calc(50% - 6px); }
-.rh-xhair-bc { bottom: -6px; left: calc(50% - 6px); }
 
 /* Blueprint hero cell — background layers clip inside .rh-bp-bg so the top `+` crosshairs sit
    cleanly on the nav-to-rail intersection without clipping. */
@@ -346,6 +344,196 @@
 
 .rh-bp-hero .rh-hero-actions {
   margin-top: 2rem;
+}
+
+/* ── Homepage hero: the words, and one window of code ──
+   The window is as tall as its taller language (components/inference-examples.css, .rh-langs-stack),
+   so choosing the other moves nothing. get_author.sql hangs over its lower corner by `--rh-out`,
+   three characters, and by one line of code. */
+.rh-bp-hero.rh-hero {
+  --rh-code: 0.90625rem;
+  --rh-lh: 1.5rem;
+  --rh-bar: 2.375rem;
+  --rh-x: 1rem;
+  --rh-y: 1.125rem;
+  --rh-sql-lines: 5;
+  --rh-sql-h: calc(var(--rh-bar) + 2 * var(--rh-y) + var(--rh-sql-lines) * var(--rh-lh) + 2px);
+  --rh-out: 1.625rem;
+  padding: 4rem 1.75rem 4.25rem;
+}
+
+.rh-hero-grid {
+  position: relative;
+  z-index: 1;
+  display: grid;
+  grid-template-columns: minmax(0, 1fr);
+  justify-items: center;
+}
+
+.rh-hero-h1 {
+  margin: 0;
+  font-size: 3.5rem;
+  font-weight: 560;
+  line-height: 3.75rem;
+  letter-spacing: -0.035em;
+  white-space: nowrap;
+  color: var(--color-fd-headings);
+}
+
+.rh-hero-h1 br {
+  display: none;
+}
+
+.rh-hero-code {
+  width: min(100%, 35rem);
+  min-width: 0;
+  margin-top: 2.5rem;
+  padding: 0 var(--rh-out) var(--rh-lh) 0;
+  text-align: left;
+}
+
+.rh-hero-win .ml-bar,
+.rh-hero-win .rh-hero-tabs {
+  height: var(--rh-bar);
+}
+
+/* The install tabs' look (home-landing.css, .rh-install-labels), the first label over the code's edge. */
+.rh-hero-win .rh-hero-tabs {
+  display: flex;
+  align-items: center;
+  gap: 2px;
+  margin: 0;
+  padding: 0 0.375rem;
+  border-bottom: 1px solid var(--ml-win-border);
+  background: var(--reylo-plate-bar);
+}
+
+.rh-hero-tabs [role='tab'] {
+  /* 5px/4px centres Geist Mono in the tab at this bar's height (ink-align.mjs: +0.19px). */
+  padding: 5px 10px 4px;
+  border: 0;
+  border-radius: 0;
+  background: transparent;
+  font: 500 0.75rem/1rem var(--font-code);
+  color: var(--color-fd-muted-foreground);
+  white-space: nowrap;
+  cursor: pointer;
+  transition: color 120ms, background-color 120ms;
+}
+
+.rh-hero-tabs [role='tab']:hover {
+  color: var(--color-fd-foreground);
+}
+
+.rh-hero-tabs [role='tab'][data-state='active'] {
+  background: var(--reylo-tab-on-bg);
+  color: var(--reylo-tab-on-fg);
+}
+
+.rh-hero-tabs [role='tab']:focus-visible {
+  outline: 2px solid var(--color-fd-ring);
+  outline-offset: 1px;
+}
+
+.rh-hero-win .rh-code {
+  padding: 0;
+  font: 400 var(--rh-code) / var(--rh-lh) var(--font-code);
+  overflow: visible;
+}
+
+.rh-hero-win .rh-hero-narrow {
+  display: none;
+}
+
+.rh-hero-call {
+  padding: var(--rh-y) var(--rh-x) 1.25rem;
+}
+
+/* Room for the .sql file, less the line it hangs below the window. */
+.rh-hero-call:has(+ .rh-hero-sql) {
+  padding-bottom: calc(var(--rh-sql-h) - var(--rh-lh) + 1.25rem);
+}
+
+/* The type opens under `author`, `--rh-at` characters in. */
+.rh-hero-call .rh-hero-type {
+  width: max-content;
+  max-width: 100%;
+  margin: 4px 0 0 calc(var(--rh-at) * 1ch - 0.875rem - 1px);
+  padding: 0.5rem 0.875rem;
+  border: 1px solid var(--ml-win-pop-border);
+  background: var(--ml-win-pop);
+  box-shadow: var(--ml-win-pop-shadow);
+}
+
+.rh-hero-win .rh-hero-sql {
+  position: absolute;
+  z-index: 4;
+  right: calc(-1 * var(--rh-out) - 1px);
+  bottom: calc(-1 * var(--rh-lh) - 1px);
+  left: 3.25rem;
+}
+
+.rh-hero-sql > .rh-code.rh-code {
+  padding: var(--rh-y) var(--rh-x);
+}
+
+.rh-hero .rh-hero-actions {
+  margin-top: 2.25rem;
+}
+
+@media (min-width: 1100px) {
+  .rh-hero-grid {
+    grid-template-columns: 25.25rem minmax(0, 1fr);
+    grid-template-rows: minmax(0, 1fr) auto auto auto minmax(0, 1fr);
+    column-gap: 1.5rem;
+    justify-items: start;
+    text-align: left;
+  }
+
+  .rh-hero-grid > .rh-hero-h1 {
+    grid-area: 2 / 1;
+    font-size: 4.25rem;
+    line-height: 4.5rem;
+  }
+
+  .rh-hero-h1 br {
+    display: inline;
+  }
+
+  .rh-hero-grid > .rh-bp-tagline {
+    grid-area: 3 / 1;
+    max-width: 20rem;
+    margin: 1.5rem 0 0;
+    font-size: 1.125rem;
+  }
+
+  .rh-hero-grid > .rh-hero-actions {
+    grid-area: 4 / 1;
+    justify-self: stretch;
+  }
+
+  .rh-hero-grid > .rh-hero-code {
+    grid-area: 1 / 2 / 6 / 3;
+    align-self: center;
+    width: 100%;
+    margin: 0;
+  }
+
+  .rh-hero .rh-hero-actions .ml-big {
+    flex-direction: column;
+    align-items: stretch;
+    gap: 0.75rem;
+  }
+
+  .rh-hero .rh-hero-actions .ml-cmd {
+    gap: 0.5rem;
+    padding: 0 0.375rem 0 0.875rem;
+    font-size: 0.75rem;
+  }
+
+  .rh-hero .rh-hero-actions .ml-docs {
+    align-self: flex-start;
+  }
 }
 
 /* ── Database logo strip directly under the hero ── */
@@ -416,7 +604,7 @@
   scroll-margin-top: 2.75rem;
 }
 
-/* Upper-left beat index (`01`–`13`): signature Reylo lightsaber yellow with warm glow. */
+/* Upper-left beat index (`01`–`11`): signature Reylo lightsaber yellow with warm glow. */
 .rh-bp-index {
   position: absolute;
   top: 1.25rem;
@@ -434,35 +622,6 @@
     0 0 6px rgb(255 212 59 / 0.72),
     0 0 16px rgb(255 184 0 / 0.5),
     0 0 28px rgb(255 184 0 / 0.24);
-}
-
-/* Prominent TypeScript | Rust section switcher centered above Beat 02's H2. */
-.rh-beat-lang {
-  margin-bottom: 1.5rem;
-}
-
-.rh-beat-lang .dk-variant-switch [role='tablist'] {
-  gap: 2px;
-  padding: 3px;
-  border-radius: 0;
-  background: var(--reylo-plate-bar);
-}
-
-.rh-beat-lang .dk-variant-switch [role='tab'] {
-  /* 5px/6px lifts Geist Mono 0.5px inside the 0px tab (ink-align.mjs: 0.00px). */
-  padding: 5px 14px 6px;
-  border-radius: 0;
-  font: 500 0.8125rem/1rem var(--font-code);
-}
-
-.dark .rh-beat-lang .dk-variant-switch [role='tablist'] {
-  background: var(--reylo-plate-bar);
-}
-
-.dark .rh-beat-lang .dk-variant-switch [role='tab'][data-state='active'],
-.dark .rh-beat-lang .dk-variant-switch:not(:has([role='tab'][data-state='active'])) [role='tab']:first-child {
-  color: var(--reylo-tab-on-fg);
-  background: var(--reylo-tab-on-bg);
 }
 
 .rh-beat-head {
@@ -504,18 +663,6 @@
 
 .rh-bp-beat.rh-beat-wide .rh-visual {
   max-width: 100%;
-}
-
-.rh-bp-beat.rh-beat-flush {
-  padding: 4.25rem 0 0;
-}
-
-.rh-bp-beat.rh-beat-flush .rh-beat-head {
-  padding: 0 3rem;
-}
-
-.rh-bp-beat.rh-beat-flush .rh-visual {
-  margin-top: 3rem;
 }
 
 .rh-bp-page .rh-bp-end.ml-end {
@@ -583,261 +730,6 @@
 
 .rh-bp-page .ml-foot {
   border-top: 0;
-}
-
-/* Keep Beat 01's 13-word overview sentence on two balanced lines above the split blueprint cells. */
-#overview .rh-beat-head {
-  max-width: 50rem;
-}
-
-/* ── Beat 01: Corner-ticked blueprint split cells (Reylo Engine + Reylo Migrate) ── */
-.rh-ov-grid {
-  position: relative;
-  display: grid;
-  grid-template-columns: repeat(2, minmax(0, 1fr));
-  width: 100%;
-  border-top: 1px solid var(--color-fd-border);
-  text-align: left;
-}
-
-.rh-ov-card {
-  position: relative;
-  display: grid;
-  grid-template-rows: subgrid;
-  grid-row: span 4;
-  min-width: 0;
-  max-width: 100%;
-  text-decoration: none;
-  color: inherit;
-  transition: background-color 160ms;
-}
-
-.rh-ov-card:first-of-type {
-  border-right: 1px solid var(--color-fd-border);
-}
-
-/* Luminous yellow top drafting seam on hover. */
-.rh-ov-card::before {
-  content: '';
-  position: absolute;
-  top: -1px;
-  left: 0;
-  right: 0;
-  height: 1px;
-  background: linear-gradient(90deg, transparent, var(--dk-accent), transparent);
-  opacity: 0;
-  transition: opacity 180ms;
-  pointer-events: none;
-  z-index: 2;
-}
-
-.rh-ov-card:hover {
-  background: color-mix(in oklab, var(--color-fd-card) 55%, transparent);
-}
-
-.rh-ov-card:hover::before {
-  opacity: 1;
-}
-
-.rh-ov-card:focus-visible,
-.rh-ov-card:has(.rh-ov-stretched:focus-visible) {
-  outline: 2px solid var(--dk-accent);
-  outline-offset: -2px;
-}
-
-.rh-ov-card:hover .rh-ov-arrow {
-  transform: translateY(2px);
-}
-
-.rh-ov-top {
-  display: flex;
-  align-items: center;
-  justify-content: space-between;
-  gap: 0.75rem;
-  padding: 1.875rem 2rem 0;
-}
-
-.rh-ov-lang {
-  position: relative;
-  z-index: 2;
-  margin-left: auto;
-  flex: none;
-}
-
-.rh-ov-title {
-  margin: 0;
-  display: inline-flex;
-  align-items: center;
-  gap: 0.6875rem;
-  font-size: 1.25rem;
-  font-weight: 600;
-  line-height: 1.625rem;
-  letter-spacing: -0.02em;
-  color: var(--color-fd-headings);
-}
-
-.rh-ov-title svg {
-  flex: none;
-  color: hsl(38 86% 34%);
-  translate: 0 -0.5px;
-}
-
-.dark .rh-ov-title svg {
-  color: #fbc40e;
-  filter: drop-shadow(0 0 6px rgb(255 200 31 / 0.45));
-}
-
-.rh-prod-svg-reylo {
-  width: 1.375rem;
-  height: 0.8125rem;
-}
-
-.rh-prod-svg-migrate {
-  width: 1.1875rem;
-  height: 1.1875rem;
-}
-
-.rh-ov-tag {
-  font-family: var(--font-code);
-  font-size: 0.6875rem;
-  font-weight: 500;
-  line-height: 1rem;
-  letter-spacing: 0.08em;
-  color: var(--color-fd-muted-foreground);
-  opacity: 0.7;
-  user-select: none;
-}
-
-.rh-ov-body {
-  margin: 0;
-  padding: 0.75rem 2rem 1.5rem;
-  font-size: 0.9375rem;
-  line-height: 1.5rem;
-  color: var(--color-fd-muted-foreground);
-}
-
-.rh-ov-body code {
-  font-family: var(--font-code);
-  font-size: 0.88em;
-  padding: 0.1em 0.34em;
-  border-radius: 0.1875rem;
-  background: color-mix(in oklab, var(--color-fd-foreground) 8%, transparent);
-  color: var(--color-fd-foreground);
-  white-space: nowrap;
-}
-
-/* Inset 0px drafting code plate accented with 6px L-corner brackets that light up yellow on hover. */
-.rh-ov-code-wrap {
-  min-width: 0;
-  padding: 0 2rem;
-}
-
-.rh-ov-code-box {
-  position: relative;
-  border: 1px solid var(--color-fd-border);
-  border-radius: 0;
-  background: hsl(0 0% 97%);
-  transition: border-color 160ms;
-}
-
-.dark .rh-ov-code-box {
-  background: #09090c;
-}
-
-.rh-ov-tick {
-  position: absolute;
-  width: 6px;
-  height: 6px;
-  pointer-events: none;
-  border-color: var(--color-fd-muted-foreground);
-  opacity: 0.72;
-  transition: border-color 160ms, opacity 160ms;
-}
-
-.rh-ov-card:hover .rh-ov-tick {
-  border-color: hsl(39 94% 40%);
-  opacity: 1;
-}
-
-.dark .rh-ov-card:hover .rh-ov-tick {
-  border-color: var(--dk-accent);
-}
-
-.rh-ov-tick-tl { top: -1px; left: -1px; border-top: 1.5px solid; border-left: 1.5px solid; }
-.rh-ov-tick-tr { top: -1px; right: -1px; border-top: 1.5px solid; border-right: 1.5px solid; }
-.rh-ov-tick-bl { bottom: -1px; left: -1px; border-bottom: 1.5px solid; border-left: 1.5px solid; }
-.rh-ov-tick-br { bottom: -1px; right: -1px; border-bottom: 1.5px solid; border-right: 1.5px solid; }
-
-/* Follows light/dark theme with Shiki's github-light / github-dark token palette. */
-.rh-ov-code {
-  margin: 0;
-  padding: 0.9375rem 1.125rem;
-  font: 400 0.765625rem/1.375rem var(--font-code);
-  color: #24292e;
-  overflow-x: auto;
-  max-width: 100%;
-}
-
-.rh-ov-code .rh-pk-kw { color: #d73a49; }
-.rh-ov-code .rh-pk-fn { color: #6f42c1; }
-.rh-ov-code .rh-pk-str { color: #032f62; }
-.rh-ov-code .rh-pk-num { color: #005cc5; }
-.rh-ov-code .rh-pk-ok { color: #22863a; }
-.rh-ov-code .rh-pk-mu { color: #6a737d; }
-
-.dark .rh-ov-code {
-  color: #e6edf3;
-}
-
-.dark .rh-ov-code .rh-pk-kw { color: #f97583; }
-.dark .rh-ov-code .rh-pk-fn { color: #79b8ff; }
-.dark .rh-ov-code .rh-pk-str { color: #9ecbff; }
-.dark .rh-ov-code .rh-pk-num { color: #79b8ff; }
-.dark .rh-ov-code .rh-pk-ok { color: #85e89d; }
-.dark .rh-ov-code .rh-pk-mu { color: #8b949e; }
-
-.rh-ov-line {
-  display: block;
-  white-space: pre;
-}
-
-.rh-ov-foot {
-  display: flex;
-  align-items: center;
-  padding: 1.25rem 2rem 1.75rem;
-}
-
-.rh-ov-cta {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.4375rem;
-  font: 500 0.84375rem/1.25rem var(--font-text);
-  color: hsl(0 0% 8%);
-  text-decoration: none;
-}
-
-.rh-ov-stretched::after {
-  content: '';
-  position: absolute;
-  inset: 0;
-  z-index: 1;
-}
-
-.dark .rh-ov-cta {
-  color: #ffd43b;
-}
-
-.rh-ov-arrow {
-  flex: none;
-  width: 0.875rem;
-  height: 0.875rem;
-  fill: none;
-  stroke: currentColor;
-  stroke-width: 1.75;
-  stroke-linecap: round;
-  stroke-linejoin: round;
-  translate: 0 0.25px;
-  transition: transform 140ms;
 }
 
 /* ── Unboxed visual adaptations inside single-column beats ── */
@@ -1001,7 +893,7 @@
   left: calc(1.5rem + var(--rh-col) * 1ch - 0.875rem - 1px);
 }
 
-/* Beat 05: TypeScript diagnostic body and Rust cargo build terminal error. */
+/* The diagnostics beat: TypeScript diagnostic body and Rust cargo build terminal error. */
 .rh-error-ts {
   position: relative;
 }
@@ -1068,28 +960,6 @@
   }
 }
 
-@media (max-width: 799px) {
-  .rh-ov-grid {
-    grid-template-columns: minmax(0, 1fr);
-  }
-
-  .rh-ov-card {
-    display: flex;
-    flex-direction: column;
-    grid-row: auto;
-  }
-
-  .rh-ov-card:first-of-type {
-    border-right: 0;
-    border-bottom: 1px solid var(--color-fd-border);
-  }
-
-  .rh-xhair-tc,
-  .rh-xhair-bc {
-    display: none;
-  }
-}
-
 @media (max-width: 699px) {
   .rh-top-banner-link {
     padding: 0.4375rem 0.875rem;
@@ -1133,18 +1003,6 @@
     padding: 3.5rem 1.125rem 3.25rem;
   }
 
-  .rh-bp-beat.rh-beat-flush {
-    padding: 3.5rem 0 0;
-  }
-
-  .rh-bp-beat.rh-beat-flush .rh-beat-head {
-    padding-inline: 1.125rem;
-  }
-
-  .rh-bp-beat.rh-beat-flush .rh-visual {
-    margin-top: 2.25rem;
-  }
-
   .rh-bp-page .rh-bp-end.ml-end {
     padding: 4.5rem 1.25rem 5rem;
   }
@@ -1152,29 +1010,6 @@
   .rh-bp-index {
     top: 0.75rem;
     left: 1rem;
-  }
-
-  .rh-ov-top,
-  .rh-ov-body,
-  .rh-ov-code-wrap,
-  .rh-ov-foot {
-    padding-inline: 1.25rem;
-  }
-
-  .rh-ov-title {
-    font-size: 1.0625rem;
-    line-height: 1.375rem;
-    white-space: nowrap;
-  }
-
-  .rh-ov-lang .dk-variant-switch [role='tab'] {
-    padding: 4px 6px 3px;
-  }
-
-  .rh-ov-code {
-    padding: 0.8125rem 0.75rem;
-    font-size: clamp(0.625rem, 2.65vw, 0.75rem);
-    line-height: 1.25rem;
   }
 
   .rh-lang-win-body > .rh-code {
@@ -1262,5 +1097,68 @@
 
   .rh-bp-page .rh-import .ml-under {
     margin-left: 0;
+  }
+}
+
+@media (max-width: 699px) {
+  /* As large as the longest line, 41 characters, allows: 12px at 390px wide. */
+  .rh-bp-hero.rh-hero {
+    --rh-code: clamp(0.5625rem, calc((100vw - 5.875rem) / 24.6), 0.8125rem);
+    --rh-lh: 1.25rem;
+    --rh-bar: 2.125rem;
+    --rh-x: 0.8125rem;
+    --rh-y: 0.625rem;
+    --rh-sql-lines: 6;
+    --rh-out: 1rem;
+    padding: 1.75rem 0.75rem;
+  }
+
+  .rh-hero-h1 {
+    font-size: clamp(1.75rem, 9.4vw, 2.5rem);
+    line-height: 2.625rem;
+  }
+
+  .rh-hero .rh-bp-tagline {
+    margin-top: 0.625rem;
+    font-size: 0.9375rem;
+    line-height: 1.375rem;
+  }
+
+  .rh-hero-code {
+    width: 100%;
+    margin-top: 1.25rem;
+  }
+
+  .rh-hero-win .rh-hero-wide {
+    display: none;
+  }
+
+  .rh-hero-win .rh-hero-narrow {
+    display: block;
+  }
+
+  .rh-hero-win .rh-hero-tabs {
+    padding-inline: 0.1875rem;
+  }
+
+  .rh-hero-call {
+    padding-bottom: 0.75rem;
+  }
+
+  .rh-hero-call:has(+ .rh-hero-sql) {
+    padding-bottom: calc(var(--rh-sql-h) - var(--rh-lh) + 0.75rem);
+  }
+
+  .rh-hero-call .rh-hero-type {
+    margin-left: 0;
+    padding: 0.375rem 0.75rem;
+  }
+
+  .rh-hero-win .rh-hero-sql {
+    left: 1.5rem;
+  }
+
+  .rh-hero .rh-hero-actions {
+    margin-top: 1.25rem;
   }
 }

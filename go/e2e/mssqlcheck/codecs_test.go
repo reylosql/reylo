@@ -1,0 +1,98 @@
+package mssqlcheck
+
+import (
+	"database/sql"
+	"os"
+	"strings"
+	"testing"
+	"time"
+	"uuid"
+
+	"cloud.google.com/go/civil"
+	guuid "github.com/google/uuid"
+	"github.com/shopspring/decimal"
+
+	"github.com/reylosql/reylo/go/e2e/dsn"
+	"github.com/reylosql/reylo/go/e2e/mssqlcodecs"
+	"github.com/reylosql/reylo/go/e2e/mssqldb"
+)
+
+func open(t *testing.T) *sql.DB {
+	db, err := sql.Open("sqlserver", dsn.SQLServer(os.Getenv("SQLSERVER_URL")))
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { db.Close() })
+	if _, err := db.ExecContext(t.Context(), "delete from invoices"); err != nil {
+		t.Fatal(err)
+	}
+	return db
+}
+
+// TestTimes writes and reads a time of day as its text.
+func TestTimes(t *testing.T) {
+	ctx, db := t.Context(), open(t)
+	closes := "17:30:00"
+	q := mssqldb.InsertInvoiceQuery{ID: guuid.New(), Total: "1.50", Due: time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC), SentAt: time.Date(2026, 12, 29, 0, 0, 0, 0, time.UTC), Opens: "09:00:00.1234567", Closes: &closes}
+	if _, err := q.Run(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := (mssqldb.GetInvoiceQuery{ID: q.ID}).Run(ctx, db); err != nil || r == nil || r.Opens != q.Opens || *r.Closes != closes {
+		t.Fatalf("times %+v %v", r, err)
+	}
+	// SQL Server would pass over an offset, and take no text for midnight. A finer time is cut to what it holds.
+	for _, opens := range []string{"09:00:00+02:00", "2026-12-29", ""} {
+		bad := q
+		bad.ID, bad.Opens = guuid.New(), opens
+		if _, err := bad.Run(ctx, db); err == nil || !strings.Contains(err.Error(), "is no time of day's text") {
+			t.Errorf("%q: %v", opens, err)
+		}
+	}
+	q.ID, q.Opens = guuid.New(), "23:59:59.999999999"
+	if _, err := q.Run(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := (mssqldb.GetInvoiceQuery{ID: q.ID}).Run(ctx, db); err != nil || r.Opens != "23:59:59.9999999" {
+		t.Errorf("times %+v %v", r, err)
+	}
+}
+
+// TestCodecs writes and reads the same table as the Go types codecs.yaml names.
+func TestCodecs(t *testing.T) {
+	ctx, db := t.Context(), open(t)
+	date := civil.Date{Year: 2026, Month: 12, Day: 29}
+	noon := civil.Time{Hour: 12, Nanosecond: 123456700}
+	discount, opened, closes := decimal.RequireFromString("-0.0001"), civil.DateTime{Date: date, Time: civil.Time{Hour: 9, Minute: 30}}, civil.Time{Hour: 17}
+	full := mssqlcodecs.InsertInvoiceQuery{ID: uuid.New(), Total: decimal.RequireFromString("123456789012345678.75"), Discount: &discount, Due: date, Paid: &date, SentAt: civil.DateTime{Date: date, Time: noon}, OpenedAt: &opened, Opens: noon, Closes: &closes}
+	if n, err := full.Run(ctx, db); err != nil || n != 1 {
+		t.Fatalf("insert %d %v", n, err)
+	}
+	r, err := mssqlcodecs.GetInvoiceQuery{ID: full.ID}.Run(ctx, db)
+	if err != nil || r == nil || r.ID != full.ID || !r.Total.Equal(full.Total) || !r.Discount.Equal(discount) || r.Due != date || *r.Paid != date || r.SentAt != full.SentAt || *r.OpenedAt != opened || r.Opens != noon || *r.Closes != closes {
+		t.Fatalf("read %+v %v", r, err)
+	}
+	if d := r.Doc; d.ID != full.ID || !d.Total.Equal(full.Total) || !d.Discount.Equal(discount) || d.Due != "2026-12-29" {
+		t.Fatalf("document %+v", d)
+	}
+	// The UUID is the one SQL Server writes as text.
+	var text string
+	if err := db.QueryRowContext(ctx, "select convert(nvarchar(36), id) from invoices").Scan(&text); err != nil || !strings.EqualFold(text, full.ID.String()) {
+		t.Fatalf("id %s is %s in SQL Server %v", full.ID, text, err)
+	}
+	one := mssqlcodecs.InsertInvoiceQuery{ID: uuid.New(), Total: r.Doc.Total, Due: r.Due, SentAt: r.SentAt, Opens: r.Opens}
+	if _, err := one.Run(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := (mssqlcodecs.GetInvoiceQuery{ID: one.ID}).Run(ctx, db); err != nil || r.Discount != nil || r.Paid != nil || r.OpenedAt != nil || r.Closes != nil || r.Doc.Discount != nil {
+		t.Fatalf("nulls %+v %v", r, err)
+	}
+	// A date no calendar holds is an error, not the one after it, and so are the zero date and one past
+	// SQL Server's last.
+	for _, due := range []civil.Date{{Year: 2026, Month: 2, Day: 30}, {}, {Year: 10000, Month: 1, Day: 1}} {
+		bad := one
+		bad.ID, bad.Due = uuid.New(), due
+		if _, err := bad.Run(ctx, db); err == nil || !strings.Contains(err.Error(), "is no civil.Date") {
+			t.Errorf("%v: %v", due, err)
+		}
+	}
+}

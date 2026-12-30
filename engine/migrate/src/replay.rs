@@ -233,6 +233,10 @@ impl<'s> Shadows<'s> {
             let result = self.after(l, pg_cron, result).await?;
             let lane = &mut self.lanes[l];
             if let Err(e) = result {
+                // The shadow's server went away, which says nothing of the step.
+                if e.is_unreachable() {
+                    return Err(e);
+                }
                 // The rest was never run: the lane goes on from the failure, as a shadow does.
                 lane.caching = false;
                 lane.steps.truncate(i + 1);
@@ -276,7 +280,7 @@ impl<'s> Shadows<'s> {
                 self.lanes[l].shadow = Some(self.server.unname_for_pg_cron(shadow).await?);
                 Ok(result)
             }
-            PgCron::Refused(why) => Ok(result.map_err(|e| if !e.message.contains("cron") { e } else { Error::new(format!("{}\npg_cron can only be created in the database cron.database_name names, or one named {}, and the shadow database couldn't take that name: {why}", e.message, crate::db::PG_CRON_NAME)) })),
+            PgCron::Refused(why) => Ok(result.map_err(|e| if !e.message.contains("cron") { e } else { let message = format!("{}\npg_cron can only be created in the database cron.database_name names, or one named {}, and the shadow database couldn't take that name: {why}", e.message, crate::db::PG_CRON_NAME); e.reworded(message) })),
         }
     }
 

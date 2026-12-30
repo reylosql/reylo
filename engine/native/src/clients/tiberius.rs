@@ -98,10 +98,15 @@ fn failed<T>(e: ::tiberius::error::Error, sql: &str) -> Result<Result<T, DbError
         // The connection's failure, or the client's own, as a value it can't read, over a connection
         // that goes on.
         other => {
-            let kind = if matches!(other, ::tiberius::error::Error::Io { .. } | ::tiberius::error::Error::Tls(_)) { Kind::Lost } else { Kind::Host };
+            let kind = if lost(&other) { Kind::Lost } else { Kind::Host };
             Err(HostError::new(kind, format!("the query failed before the server's answer was read: {other}\n    {sql}")))
         }
     }
+}
+
+/// Whether `e` is the connection's.
+pub fn lost(e: &::tiberius::error::Error) -> bool {
+    matches!(e, ::tiberius::error::Error::Io { .. } | ::tiberius::error::Error::Tls(_))
 }
 
 /// An error the server raised, by its number, or answered as a describe's row: the statement's, which

@@ -112,7 +112,7 @@ test("the migration commands and reylo run are the binary's, with their output a
   const other = join(root, "other.db");
   // A SQLite file that isn't there is refused, never made, as the migrations' commands refuse it.
   const absent = reylo(root, ["run", `--url=sqlite:${other}`, "create table here (id integer)"]);
-  assert.equal(absent.status, 1);
+  assert.equal(absent.status, 2);
   assert.match(absent.out + absent.err, /There's no SQLite database at /);
   assert.ok(!existsSync(other));
   new DatabaseSync(other).close();
@@ -449,11 +449,20 @@ test("a schema migrate.schema declares takes schema.sql's place, its commands ru
   assert.equal(dry.status, 1, dry.err + dry.out);
   assert.match(dry.out, /The schema is ahead of the migrations/);
   assert.ok(existsSync(ran));
-  // The schema has one source: a schema.sql beside the key is refused by every command.
-  writeFileSync(join(root, "reylo", "schema.sql"), "");
-  const both = reylo(root, ["migrate", "status"]);
-  assert.notEqual(both.status, 0);
-  assert.match(both.err + both.out, /\.reylo\.yaml sets migrate\.schema, and reylo\/schema\.sql is here too/);
+  // A schema.sql the key doesn't read is refused by every command, since no migration would make its tables.
+  writeFileSync(join(root, "reylo", "schema.sql"), "create table tags (id integer primary key);\n");
+  const beside = reylo(root, ["migrate", "status"]);
+  assert.notEqual(beside.status, 0);
+  assert.match(beside.err + beside.out, /\.reylo\.yaml sets migrate\.schema, which doesn't name reylo\/schema\.sql: add that path/);
+  // One it does read is part of the schema.
+  writeFileSync(join(root, ".reylo.yaml"), "migrate:\n  schema: $(echo ran > ran && cat schema/tables.sql schema/generated.sql ./reylo/schema.sql)\n");
+  const tags = reylo(root, ["migrate", "new", "add_tags"]);
+  assert.equal(tags.status, 0, tags.err + tags.out);
+  assert.match(tags.out, /added table tags/);
+  const ran2 = reylo(root, ["migrate", "dev"]);
+  assert.equal(ran2.status, 0, ran2.err + ran2.out);
+  const matches = reylo(root, ["migrate", "status"]);
+  assert.equal(matches.status, 0, matches.err + matches.out);
   rmSync(join(root, "reylo", "schema.sql"));
   // A command that fails, or prints nothing, is said so, by the key that runs it.
   writeFileSync(join(root, ".reylo.yaml"), "migrate:\n  schema: $(cat schema/missing.sql)\n");

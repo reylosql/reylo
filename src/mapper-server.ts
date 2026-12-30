@@ -9,7 +9,7 @@ import { serve } from "./rpc.ts";
 import { anyEngine, DIAGNOSTIC, type Lexed } from "./engine.ts";
 import { moduleTypes, queryErrorType, withinFile } from "./module-types.ts";
 import { queryModule, queryModuleAt, UNTYPED } from "./query-module.ts";
-import { decimalLibraryProblem, geojsonTypesProblem, libraryProblem, ownershipCandidates, packageDir, projectMarkers, projectRoot, refusalOf, PROJECT_FILE, PROJECT_FILES, resolveProject, type ResolvedProject } from "./project.ts";
+import { decimalLibraryProblem, geojsonTypesProblem, libraryProblem, ownershipCandidates, ownTemporal, packageDir, projectMarkers, projectRoot, refusalOf, PROJECT_FILE, PROJECT_FILES, resolveProject, type ResolvedProject } from "./project.ts";
 import { ignoreCache, Session, writeCache } from "./analyze.ts";
 import { docComment, leadingComment, statementAfter, withoutMark } from "./doc-comment.ts";
 import { reportDiagnostics, type MapperDiagnostic } from "./mapper-diagnostics.ts";
@@ -382,7 +382,7 @@ export function mapperHandlers(): MapperHandlers {
       const emit = (compiled: string | undefined, paramsType: string, rowType: string, cardinality: string | undefined, names: string[], queryError = queryErrorType(dialect, undefined), columns?: string, ordered = false, keys: Key[] = []) => {
         const written = statementAfter(withoutMark(sql), leading);
         const notes = outcome.ok ? [...(outcome.analysis.notes ?? []), ...(outcome.unverified ? [`reylo: ${outcome.unverified}`] : [])].join("\n\n") : undefined;
-        const { text, rows } = queryModuleAt({ fileName: p.fileName, params: paramsType, row: rowType, cardinality, dialect, queryError, doc: docComment(leading.prose, written, notes), texts: { sql: compiled, raw: sql, names, sqlDoc: docComment("", compiled?.trim(), "", "  ") }, columns, ordered });
+        const { text, rows } = queryModuleAt({ fileName: p.fileName, params: paramsType, row: rowType, cardinality, dialect, queryError, ownTemporal: `${paramsType} ${rowType}`.includes("Temporal.") && ownTemporal(dirname(p.fileName)), doc: docComment(leading.prose, written, notes), texts: { sql: compiled, raw: sql, names, sqlDoc: docComment("", compiled?.trim(), "", "  ") }, columns, ordered });
         // The row's keys in both its types, the exported `Row` and the query's, which `.run()` gives
         // (src/intellisense.ts).
         const keyed = rowKeys(text, rows, keys, outcome.ok ? outcome.analysis.places : undefined, size);
@@ -398,22 +398,17 @@ export function mapperHandlers(): MapperHandlers {
       // the docs site's playground shares (src/module-types.ts).
       const types = moduleTypes(sql, analysis, dialect, lexed, project.resolved, project.projectFile);
       diagnostics.push(...types.diagnostics.map((d) => diag(size, d.code === DIAGNOSTIC.refused ? refusalOf(project.resolved, outcome.unverified, d.message) : d.message, d.start, d.length, d.code)));
-      // A decimal library the declared types name is the app's install beside the file, which the
-      // project file can name before the app installs it.
+      // A library the declared types name is the app's install beside the file, which the project
+      // file can name before the app installs it: a decimal library, ip-address, and @types/geojson,
+      // which holds a geometry's. A column's comment names none.
       const { codecs } = project.resolved;
-      const library = codecs.decimal;
-      if (library !== undefined && library !== "string" && library !== "number" && [types.params, types.row, types.columns ?? ""].some((t) => t.includes(`import("${library}")`))) {
-        const missing = decimalLibraryProblem(codecs, dirname(p.fileName));
-        if (missing) diagnostics.push(diag(size, missing, 0, 1, DIAGNOSTIC.project));
-      }
-      // So is ip-address, a network address's.
-      if (codecs.inet === "ip-address" && [types.params, types.row, types.columns ?? ""].some((t) => t.includes(`import("ip-address")`))) {
-        const missing = libraryProblem("ip-address", dirname(p.fileName));
-        if (missing) diagnostics.push(diag(size, missing, 0, 1, DIAGNOSTIC.project));
-      }
-      // So is the GeoJSON a geometry's type names, which @types/geojson holds.
-      if (codecs.geometry !== undefined && [types.params, types.row, types.columns ?? ""].some((t) => t.includes(`import("geojson")`))) {
-        const missing = geojsonTypesProblem(dirname(p.fileName));
+      const declared = [types.params, types.row, types.columns ?? ""].map((t) => t.replace(/"(?:[^"\\]|\\.)*"|\/\*[\s\S]*?\*\//g, (m) => (m.startsWith('"') ? m : ""))).join("\n");
+      for (const [library, problem] of [
+        [codecs.decimal, () => decimalLibraryProblem(codecs, dirname(p.fileName))],
+        [codecs.inet, () => libraryProblem("ip-address", dirname(p.fileName))],
+        [codecs.geometry && "geojson", () => geojsonTypesProblem(dirname(p.fileName))],
+      ] as const) {
+        const missing = library !== undefined && declared.includes(`import("${library}")`) ? problem() : undefined;
         if (missing) diagnostics.push(diag(size, missing, 0, 1, DIAGNOSTIC.project));
       }
       // The compiled statement, without the comment naming its file, which the run time adds where

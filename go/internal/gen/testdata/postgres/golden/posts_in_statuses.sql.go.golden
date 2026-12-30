@@ -4,6 +4,7 @@ package db
 
 import (
 	"context"
+	"fmt"
 	"iter"
 
 	"github.com/jackc/pgx/v5"
@@ -23,7 +24,8 @@ type PostsInStatusesRow struct {
 }
 
 // PostsInStatusesStatus is one of the values its column allows.
-type PostsInStatusesStatus string
+// It is the same type as ListPostsStatus.
+type PostsInStatusesStatus = ListPostsStatus
 
 const (
 	PostsInStatusesStatusDraft     PostsInStatusesStatus = "draft"
@@ -44,7 +46,8 @@ func (q PostsInStatusesQuery) All(ctx context.Context, db DBTX) iter.Seq2[PostsI
 	return reyloEach(ctx, db, postsInStatusesSQL, []any{reyloOrEmpty(q.Statuses)}, scanPostsInStatusesRow)
 }
 
-// Queue adds the statement to a batch. Its result is there once the batch's results are closed.
+// Queue adds the statement to a batch. Its result is there once the batch's results are closed. pgx reads
+// the parameters as it sends the batch, so change nothing they point to before then.
 func (q PostsInStatusesQuery) Queue(b *pgx.Batch) *Queued[[]PostsInStatusesRow] {
 	r := new(Queued[[]PostsInStatusesRow])
 	b.Queue(postsInStatusesSQL, reyloOrEmpty(q.Statuses)).Query(func(rows pgx.Rows) error {
@@ -56,6 +59,8 @@ func (q PostsInStatusesQuery) Queue(b *pgx.Batch) *Queued[[]PostsInStatusesRow] 
 }
 
 func scanPostsInStatusesRow(row pgx.CollectableRow) (r PostsInStatusesRow, err error) {
-	err = row.Scan(&r.ID, &r.Status)
+	if err = row.Scan(&r.ID, &r.Status); err != nil {
+		err = fmt.Errorf("posts_in_statuses.sql: %w", err)
+	}
 	return
 }

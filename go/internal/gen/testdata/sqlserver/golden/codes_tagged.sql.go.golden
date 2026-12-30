@@ -5,6 +5,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"iter"
 	"time"
 )
@@ -38,6 +39,8 @@ func (q CodesTaggedQuery) All(ctx context.Context, db DBTX) iter.Seq2[CodesTagge
 }
 
 func scanCodesTaggedRow(rows *sql.Rows) (r CodesTaggedRow, err error) {
-	err = rows.Scan(&r.ID)
+	if err = rows.Scan(&r.ID); err != nil {
+		err = fmt.Errorf("codes_tagged.sql: %w", err)
+	}
 	return
 }

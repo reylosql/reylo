@@ -79,7 +79,7 @@ impl Local {
         let rc = unsafe { reylo_libsql_open(path.as_ptr(), &mut db) };
         let local = Local { db };
         if rc != SQLITE_OK {
-            return Err(local.error());
+            return Err(local.error().lost(true));
         }
         Ok(local)
     }

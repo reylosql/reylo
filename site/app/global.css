@@ -55,7 +55,7 @@
   /* Architectural drafting-plate surfaces and 6px corner-bracket tones (shared with Darjeeling). */
   --dk-plate: hsl(0 0% 97%);
   --dk-plate-bar: hsl(0 0% 94.5%);
-  --dk-tick: var(--color-fd-muted-foreground);
+  --dk-tick: color-mix(in srgb, var(--color-fd-muted-foreground) 55%, var(--color-fd-background));
   --dk-tick-hover: hsl(39 94% 40%);
   --reylo-plate: var(--dk-plate);
   --reylo-plate-bar: var(--dk-plate-bar);
@@ -95,7 +95,7 @@
 
   --dk-plate: #09090c;
   --dk-plate-bar: #111115;
-  --dk-tick: var(--color-fd-muted-foreground);
+  --dk-tick: color-mix(in srgb, var(--color-fd-muted-foreground) 55%, var(--color-fd-background));
   --dk-tick-hover: var(--dk-accent);
   --reylo-plate: var(--dk-plate);
   --reylo-plate-bar: var(--dk-plate-bar);
@@ -3380,4 +3380,10 @@ html:not(.dark) pre code span[style*='--shiki-light:#E36209'] {
 /* Terminal icon vertical alignment inside .ml-bar (>_ strokes sit low against ~/app; lift 1.125px). */
 .ml-bar svg.ml-term-icon {
   translate: 0 -1.125px;
+}
+
+/* A tab is two columns wide, as a code line's hanging indent is. At the browser's four, the first tab of
+   a Go block lost two columns to that indent, so its levels were uneven. */
+#nd-page pre {
+  tab-size: 2;
 }

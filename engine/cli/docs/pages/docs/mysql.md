@@ -83,7 +83,7 @@ In TypeScript, `.run()` returns the same value for a type on every driver. The e
 
 **Rust**
 
-In Rust, `#[reylo::sql]` writes these types:
+In Rust, `#[reylo::sqlx::sql]` writes these types:
 
 | SQL type | Rust |
 | --- | --- |
@@ -99,7 +99,7 @@ In Rust, `#[reylo::sql]` writes these types:
 | `DATE` | `jiff::civil::Date`, `chrono::NaiveDate`, or `time::Date` |
 | `DATETIME` | `jiff::civil::DateTime`, `chrono::NaiveDateTime`, or `time::PrimitiveDateTime` |
 | `TIMESTAMP` | `jiff::Timestamp`, `chrono::DateTime<Utc>`, or `time::OffsetDateTime` |
-| `TIME` | sqlx's `MySqlTime` |
+| `TIME` | `jiff::SignedDuration`, or sqlx's `MySqlTime` with `chrono` or `time` |
 | `JSON` | `serde_json::Value` |
 | `JSON` a JSON Schema `CHECK` holds | sqlx's `Json` of what the schema admits |
 | `json_object(…)`, `json_arrayagg(…)`, `json_objectagg(…)` | sqlx's `Json` of what it builds (`BTreeMap<String, V>` for `json_objectagg`) |
@@ -248,7 +248,7 @@ where id = uuid_to_bin(:id)
 In Rust, Reylo can convert it for you. Turn on its `uuid` feature, and declare the parameter and the field as a `Uuid`:
 
 ```rust
-#[reylo::sql("select id, user_name from sessions where id = :id")]
+#[reylo::sqlx::sql("select id, user_name from sessions where id = :id")]
 pub mod get_session {
     pub struct Params { pub id: uuid::Uuid }
     pub struct Row { pub id: uuid::Uuid }
@@ -609,7 +609,7 @@ Under `INSERT IGNORE`, or outside strict mode, MySQL stores `''` in an `ENUM` fo
 
 ### Vectors
 
-A `VECTOR`, new in MySQL 9, comes back as a `number[]` of 32-bit floats. A vector parameter takes a `number[]`, and rejects `NaN` and infinities before the query runs.
+A `VECTOR`, new in MySQL 9, comes back as a `number[]` of 32-bit floats. A vector parameter takes a `number[]`, and rejects `NaN` and infinities before the query runs. For a bulk insert, write the member as `vector(1536)` in [`::rows(…)`](https://reylo.dev/docs/typescript/inference#structured-parameters).
 
 - `STRING_TO_VECTOR('[1, 2.5, 0.1]')` → `[1, 2.5, 0.10000000149011612]`
 
@@ -1060,7 +1060,7 @@ What Reylo can't type on MySQL, and what to do instead:
 | A query MySQL reads otherwise than Reylo's parser, by its `sql_mode` (`count (x)` without `IGNORE_SPACE`, `not` under `HIGH_NOT_PRECEDENCE`) or by a `SET_VAR` hint | None. Reylo keeps MySQL's types, every column can be null, and it has no row counts or JSON shapes |
 | A `rows(…)` or `row(…)` text member read in a non-`utf8mb4` database uses that database's charset. Characters outside it raise an error | Name the charset in the member's type: `b text character set utf8mb4` |
 | A `/*! … */` comment is an error, since MySQL runs it as SQL | Write it as plain SQL |
-| `with … insert`, which MySQL 8.4 rejects | Put the `with` after `insert into … (…)`, as in [Bulk inserts](https://reylo.dev/docs?example=bulk-inserts#inference) |
+| `with … insert`, which MySQL 8.4 rejects | Put the `with` after `insert into … (…)`, as in [Bulk inserts](https://reylo.dev/docs/typescript/inference#bulk-inserts) |
 | A chain of more than 2,000 operators, as in `a or b or …` or `union all`, or a query nested past 200 levels | None. Reylo falls back to MySQL's own types, with any number of rows and every column nullable. The query's hover says why |
 | A statement other than a query, such as `create index` or `show tables` | None. It returns nothing, or rows whose columns are all nullable, as MySQL reports |
 | `explain` and `call`, whose rows MySQL describes only once they run | None. Each is an error |

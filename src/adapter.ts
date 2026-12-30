@@ -301,14 +301,14 @@ function methods(kind: Kind, level: Level): any {
         const { signal } = options;
         try {
           placed(q, params, options);
-          const bound = encode(q, params);
+          const bound = encode(q, params, level.client);
           Object.assign(bound, { signal, trace });
           return materialize(q, await inTurn(level, (level.parent ? !kind.pipelines : !!kind.serial?.(level.client, q, bound)) || !!q.before, async () => {
             let sent = false;
             try {
               if (signal?.aborted) throw signal.reason;
               const { client } = level;
-              const before = q.before?.(asked(driver, client), client), ready = kind.guard?.(!!before);
+              const before = q.before?.(asked(driver, client), client, bound), ready = kind.guard?.(!!before);
               if (before) await before;
               for (let wait; (wait = ready?.()); ) await wait;
               if (signal?.aborted) throw signal.reason;
@@ -330,6 +330,8 @@ function methods(kind: Kind, level: Level): any {
     );
   const transaction = <T>(f: (tx: any) => Promise<T>, trying?: Options): Promise<T> => kept(inTurn(level, true, () => open(kind, level, f, !!trying), trying?.signal, !trying || !!level.parent));
   return {
+    // What reylo/better-auth reads: the database, and whether a transaction can stay open.
+    "~kind": kind,
     run: (query: unknown, params?: unknown, options?: Options) => run(query, params, options),
     async try(query: unknown, params?: unknown, options?: Options) {
       try {
@@ -451,7 +453,7 @@ export async function batched(d: Driver, client: Client, { statement, run, rows 
     if (!item?.query) throw new TypeError("batch() takes queries with their parameters bound, as query.bindParams(params) returns them.");
     const q = statementOf(item.query, d);
     try {
-      const values = encode(q, item.params);
+      const values = encode(q, item.params, client);
       return { ...item, q, values, statement: statement(q, values) };
     } catch (error) {
       throw named(q, error);
@@ -461,7 +463,16 @@ export async function batched(d: Driver, client: Client, { statement, run, rows 
   // Sent when the first query's result is read, inside its trace. An error before the commit fails the batch, so each query's trace reports it.
   let all: Promise<readonly unknown[]> | undefined;
   const sent = async () => {
-    for (const { q } of items) await q.before?.(asked(d, client), client);
+    for (const item of items) {
+      if (!item.q.before) continue;
+      try {
+        await item.q.before(asked(d, client), client, item.values);
+        // Its values may have been written again.
+        item.statement = statement(item.q, item.values);
+      } catch (error) {
+        throw named(item.q, error);
+      }
+    }
     return run(items.map((item) => item.statement));
   };
   return Promise.all(
@@ -529,6 +540,7 @@ function syncMethods(kind: SyncKind, client: Client, level: SyncLevel): any {
       }
     });
   return {
+    "~kind": kind,
     run,
     try(query: unknown, params?: unknown) {
       try {

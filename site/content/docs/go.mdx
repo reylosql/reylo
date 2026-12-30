@@ -1,0 +1,830 @@
+---
+title: Usage with Go
+description: Typed SQL in Go. Generate Go structs and query methods from .sql files against your live database, on pgx or database/sql.
+---
+
+<p className="dk-subheader">Typed SQL in Go, inferred from your live database</p>
+
+<Callout title="Preview">
+
+This page is a draft for the next release. In v0.13.0, SQLite needs `STRICT` tables, and many of the types below aren't there yet.
+
+</Callout>
+
+Reylo generates typed Go for each `.sql` file from your database:
+
+```sql title="db/get_user.sql"
+-- One user, by id.
+select id, email, name, bio, role, created_at from users where id = :id
+```
+
+Add a `//go:generate` directive and run `go generate ./...`, then call the query:
+
+```go title="main.go"
+//go:generate go tool reylo generate go-pgx ./db
+
+// user: *db.GetUserRow (nil when no row matches)
+user, err := db.GetUserQuery{ID: 1}.Run(ctx, pool)
+```
+
+Each `.sql` file gets a params struct, a row struct, and a `.Run()` method shaped by its cardinality. The generated code runs directly on pgx v5 or `database/sql`.
+
+The examples below run against this Postgres schema:
+
+<Details summary="View the schema behind the examples" id="schema">
+
+```sql file="schema.sql" dialect="postgres"
+create type user_role as enum ('admin', 'member');
+
+create table users (
+  id bigint generated always as identity primary key,
+  email text not null unique,
+  name text not null,
+  bio text,
+  role user_role not null default 'member',
+  created_at timestamptz not null default now(),
+  avatar bytea,
+  tags text[] not null default '{new}'
+);
+comment on column users.bio is 'Shown on the profile page';
+
+create table posts (
+  id bigint generated always as identity primary key,
+  user_id bigint not null references users(id),
+  title text not null,
+  status text not null check (status in ('draft', 'published')),
+  tags text[] not null default '{}',
+  score real,
+  published_at timestamptz
+);
+create index on posts (user_id);
+```
+
+</Details>
+
+## Setup
+
+To use Reylo in Go, you need:
+
+- **Go 1.24 or later**, for `go tool` and `iter.Seq2`.
+- **A running dev database.** Reylo connects to it during `go generate` to infer every query's types:
+  - **Postgres** 14 to 19
+  - **MySQL** 8.0.38 or later
+  - **SQLite**
+  - **SQL Server** 2019 or later
+
+ClickHouse is not supported by the Go generators yet.
+
+<div className="dk-steps">
+
+### Install
+
+Add the Reylo tool to `go.mod`:
+
+```sh
+go get -tool github.com/reylosql/reylo/go/cmd/reylo
+```
+
+On first run, `go tool reylo` downloads the matching `reylo` engine binary once. It checks the archive against the release's `SHA256SUMS` and caches it. Set `REYLO_ENGINE_PATH` to use a local binary of the same version instead.
+
+Every other `reylo` [CLI](/docs/reylo/cli) command runs through `go tool reylo` too, such as `go tool reylo migrate`.
+
+### Database
+
+Put `.reylo.yaml` and `.env` beside `go.mod`:
+
+```sh title=".env"
+# or mysql://…, sqlite:./app.db, sqlserver://…
+DATABASE_URL=postgres://postgres@localhost:5432/app
+```
+
+You can set [`direct_url`](/docs/configuration#direct_url) in `.reylo.yaml` instead:
+
+```yaml title=".reylo.yaml"
+direct_url: postgres://postgres@localhost:5432/app
+```
+
+Reylo uses the first of these it finds:
+
+1. The `--url` flag
+2. `direct_url` in `.reylo.yaml`
+3. `DATABASE_URL` in your environment or `.env`
+
+A `.sql` file uses the nearest `.reylo.yaml` at or above it. To query two databases, put each one's queries in a folder with its own `.reylo.yaml`.
+
+### Generate
+
+Pick the generator for your database:
+
+| Generator | Databases | Runs on |
+| --- | --- | --- |
+| `go-pgx` | Postgres | pgx v5.7 or later: `*pgxpool.Pool`, `*pgx.Conn`, or `pgx.Tx` |
+| `go-sql` | MySQL, SQLite, and SQL Server | `database/sql`: `*sql.DB`, `*sql.Tx`, or `*sql.Conn` |
+
+Put the directive in any `.go` file of the package holding your `.sql` files:
+
+```go tab="Postgres (go-pgx)" title="db/doc.go"
+//go:generate go tool reylo generate go-pgx
+
+package db
+```
+
+```go tab="MySQL / SQLite / SQL Server (go-sql)" title="db/doc.go"
+//go:generate go tool reylo generate go-sql
+
+package db
+```
+
+Run `go generate` and `go mod tidy`:
+
+```terminal
+$ go generate ./...
+reylo generate go-pgx: 8 statements in 1 package, 9 files changed
+$ go mod tidy
+```
+
+Running `go mod tidy` adds the packages the generated code imports. That includes `github.com/jackc/pgx/v5` for `go-pgx`, and `github.com/google/uuid` when a statement uses UUIDs.
+
+You can also run the generator directly on a directory, a `.sql` file, or a recursive `./...` tree:
+
+```sh
+go tool reylo generate go-pgx ./db
+go tool reylo generate go-pgx ./...
+go tool reylo generate go-pgx ./db --url "$DATABASE_URL"
+```
+
+Naming a single `.sql` file regenerates its entire package. A `./...` search skips your `reylo/` directory and follows Go's standard `./...` exclusions, including nested `go.mod` modules.
+
+</div>
+
+## What it writes
+
+Each `.sql` file gets a sibling `<name>.sql.go` file, plus one shared `reylo.go` per package:
+
+```text
+db/
+  doc.go              //go:generate go tool reylo generate go-pgx
+  get_user.sql        your query
+  get_user.sql.go     GetUserQuery, GetUserRow, Run, Queue
+  list_posts.sql      your query
+  list_posts.sql.go   ListPostsQuery, ListPostsRow, Run, All, Queue
+  reylo.go            DBTX, package enums, shared helpers
+```
+
+For `db/get_user.sql`, Reylo writes `db/get_user.sql.go`:
+
+```go title="db/get_user.sql.go"
+// Code generated by reylo generate go-pgx from get_user.sql. DO NOT EDIT.
+
+package db
+
+import (
+	"context"
+	"fmt"
+	"time"
+
+	"github.com/jackc/pgx/v5"
+)
+
+const getUserSQL = `-- One user, by id.
+select id, email, name, bio, role, created_at from users where id = $1`
+
+// GetUserQuery is the statement in get_user.sql, with its parameters.
+//
+// One user, by id.
+type GetUserQuery struct {
+	ID int64
+}
+
+// GetUserRow is one row of GetUserQuery.
+type GetUserRow struct {
+	ID    int64  `json:"id"`
+	Email string `json:"email"`
+	Name  string `json:"name"`
+	// Shown on the profile page
+	Bio       *string   `json:"bio"`
+	Role      UserRole  `json:"role"`
+	CreatedAt time.Time `json:"created_at"`
+}
+
+// Run runs the statement and returns its row, or nil when it finds none.
+func (q GetUserQuery) Run(ctx context.Context, db DBTX) (*GetUserRow, error) {
+	rows, err := db.Query(ctx, getUserSQL, q.ID)
+	if err != nil {
+		return nil, err
+	}
+	return reyloAtMostOne(rows, scanGetUserRow)
+}
+
+// Queue adds the statement to a batch. Its result is there once the batch's results are closed.
+func (q GetUserQuery) Queue(b *pgx.Batch) *Queued[*GetUserRow] {
+	r := new(Queued[*GetUserRow])
+	b.Queue(getUserSQL, q.ID).Query(func(rows pgx.Rows) error {
+		r.value, r.err = reyloAtMostOne(rows, scanGetUserRow)
+		r.done = true
+		return r.err
+	})
+	return r
+}
+
+func scanGetUserRow(row pgx.CollectableRow) (r GetUserRow, err error) {
+	if err = row.Scan(&r.ID, &r.Email, &r.Name, &r.Bio, &r.Role, &r.CreatedAt); err != nil {
+		err = fmt.Errorf("get_user.sql: %w", err)
+	}
+	return
+}
+```
+
+### Parameters
+
+Each parameter becomes an exported field on the query struct. Names follow Go initialisms: `user_id` becomes `UserID`, and `ids` becomes `IDs`.
+
+Cast a parameter with `nullable(…)` to accept `nil`:
+
+```sql title="db/list_posts.sql"
+select p.id, p.title, p.status, p.tags, p.score, u.name as author
+from posts p
+left join users u on u.id = p.user_id
+where p.user_id = coalesce(:user_id::nullable(bigint), p.user_id)
+order by p.id
+```
+
+The generated query struct uses a pointer for `UserID`:
+
+```go title="db/list_posts.sql.go"
+// ListPostsQuery is the statement in list_posts.sql, with its parameters.
+type ListPostsQuery struct {
+	UserID *int64
+}
+```
+
+Structured `::row(…)` and `::rows(…)` parameters generate a struct for each row element:
+
+```sql title="db/insert_users.sql"
+insert into users :users::rows(
+  email text not null,
+  name text not null,
+  bio text,
+  avatar bytea,
+  role? user_role not null,
+  tags? text[] not null
+)
+returning id
+```
+
+Optional `?` members carry `omitempty`, so a `nil` pointer omits the key and lets the column default apply:
+
+```go title="db/insert_users.sql.go"
+// InsertUsersQuery is the statement in insert_users.sql, with its parameters.
+type InsertUsersQuery struct {
+	Users []InsertUsersUser
+}
+
+// InsertUsersUser is each element of the parameter :users.
+type InsertUsersUser struct {
+	Email  string     `json:"email"`
+	Name   string     `json:"name"`
+	Bio    *string    `json:"bio"`
+	Avatar []byte     `json:"avatar"`
+	Role   *UserRole  `json:"role,omitempty"`
+	Tags   *[]string  `json:"tags,omitempty"`
+}
+```
+
+Each field has the type a parameter of its own would, so values read from one query go straight into another's rows. On MySQL, a `DATETIME` or `TIMESTAMP` field is a `string`; [choose](#choosing-types) `civil.DateTime` to change that.
+
+Passing a `nil` slice for a non-null array or `::rows(…)` parameter binds an empty array. On MySQL, `go-sql` rejects `?` members because omitting a key requires rewriting the statement per call.
+
+### Results
+
+The return signature of `.Run()` matches the statement's inferred cardinality:
+
+| The statement returns | `.Run()` returns |
+| --- | --- |
+| Exactly one row | `(<Name>Row, error)` |
+| At most one row | `(*<Name>Row, error)`, `nil` when no row matches |
+| Any number of rows | `([]<Name>Row, error)`, plus `.All()` (`iter.Seq2[<Name>Row, error]`) |
+| No rows | `(int64, error)`, the number of rows changed |
+
+Each cardinality produces a matching `.Run()` signature:
+
+```go
+// count_users.sql — select count(*) as total from users
+func (q CountUsersQuery) Run(ctx context.Context, db DBTX) (CountUsersRow, error)
+
+// get_user.sql — where id = :id
+func (q GetUserQuery) Run(ctx context.Context, db DBTX) (*GetUserRow, error)
+
+// list_posts.sql — multiple rows
+func (q ListPostsQuery) Run(ctx context.Context, db DBTX) ([]ListPostsRow, error)
+
+// set_role.sql — update users set role = :role where id = :id
+func (q SetRoleQuery) Run(ctx context.Context, db DBTX) (int64, error)
+```
+
+Every row field gets a `json` tag with its SQL column name. A column's comment becomes a Go doc comment.
+
+Columns of a `select *` are matched by name, so their order can differ between databases. A single-row query that returns more rows fails with `ErrTooManyRows`. That's pgx's error on `go-pgx`, and the generated package's own on `go-sql`.
+
+### Streaming
+
+Statements that return any number of rows also get an `.All()` method returning `iter.Seq2[<Name>Row, error]`:
+
+```go
+for row, err := range (db.UsersByIDsQuery{IDs: []int64{1, 2}}).All(ctx, pool) {
+	if err != nil {
+		return err
+	}
+	fmt.Println(row.Name)
+}
+```
+
+Rows stream as they arrive and close automatically when iteration ends.
+
+### Batches
+
+With `go-pgx`, `.Queue()` adds a query to a `*pgx.Batch` and returns a typed `*Queued[T]` handle:
+
+```go
+var batch pgx.Batch
+set := db.SetRoleQuery{Role: db.UserRoleMember, ID: 2}.Queue(&batch)
+get := db.GetUserQuery{ID: 2}.Queue(&batch)
+count := db.CountUsersQuery{}.Queue(&batch)
+
+if err := pool.SendBatch(ctx, &batch).Close(); err != nil {
+	return err
+}
+
+changed, err := set.Result() // int64
+user, err := get.Result()    // *db.GetUserRow
+total, err := count.Result() // db.CountUsersRow
+```
+
+Calling `.Result()` before the batch closes returns `ErrNotRun`. The same happens if an earlier statement in the batch failed.
+
+### Transactions
+
+The shared `reylo.go` defines a `DBTX` interface that both pools and transactions implement:
+
+```go tab="Postgres (go-pgx)"
+tx, err := pool.Begin(ctx)
+if err != nil {
+	return err
+}
+defer tx.Rollback(ctx)
+
+if _, err := (db.SetRoleQuery{Role: db.UserRoleAdmin, ID: 1}).Run(ctx, tx); err != nil {
+	return err
+}
+return tx.Commit(ctx)
+```
+
+```go tab="database/sql (go-sql)"
+tx, err := sqlDB.BeginTx(ctx, nil)
+if err != nil {
+	return err
+}
+defer tx.Rollback()
+
+if _, err := (db.GetUserQuery{ID: 1}).Run(ctx, tx); err != nil {
+	return err
+}
+return tx.Commit()
+```
+
+### Enums
+
+Postgres enum types are declared once per package in `reylo.go`, so every query in the package shares one Go type:
+
+```go title="db/reylo.go"
+// UserRole is the database enum public.user_role.
+type UserRole string
+
+const (
+	UserRoleAdmin  UserRole = "admin"
+	UserRoleMember UserRole = "member"
+)
+```
+
+A `CHECK` value list, a MySQL `ENUM`, or an enum inside JSON is declared beside its statement:
+
+```go title="db/list_posts.sql.go"
+// ListPostsStatus is one of the values its column allows.
+type ListPostsStatus string
+
+const (
+	ListPostsStatusDraft     ListPostsStatus = "draft"
+	ListPostsStatusPublished ListPostsStatus = "published"
+)
+```
+
+On Postgres and SQLite, a text parameter compared with a checked column takes the column's type:
+
+```sql title="db/posts_by_status.sql"
+select id, title, status
+from posts
+where user_id = :user_id and status = :status
+```
+
+A status you read goes straight back in. To pass a plain `string`, convert it:
+
+```go
+posts, err := db.PostsByStatusQuery{
+	UserID: 1,
+	Status: db.PostsByStatusStatus(s),
+}.Run(ctx, pool)
+```
+
+### Composite types
+
+A Postgres composite type becomes a struct in `reylo.go`, shared by the whole package:
+
+```sql title="schema.sql"
+create type address as (street text, city text, zip text);
+
+create table customers (
+  id bigint generated always as identity primary key,
+  name text not null,
+  home address not null
+);
+```
+
+Any field of a composite may be null, so each one is a pointer:
+
+```go title="db/reylo.go"
+// Address is the composite public.address.
+type Address struct {
+	Street *string `json:"street"`
+	City   *string `json:"city"`
+	Zip    *string `json:"zip"`
+}
+```
+
+Pass the same struct as a parameter:
+
+```sql title="db/move_customer.sql"
+update customers set home = :home where id = :id
+```
+
+You don't need to register the type with pgx. Arrays of composites and arrays of enums work too.
+
+A table's whole row works the same way. This one's struct is `Customers`:
+
+```sql title="db/customer_row.sql"
+select c as customer from customers c where c.id = :id
+```
+
+Fields are matched by name, so they can be in another order on another database.
+
+### JSON
+
+JSON built in SQL becomes Go structs, read with `encoding/json`:
+
+```sql title="db/user_with_posts.sql"
+select u.id,
+       json_build_object('name', u.name, 'role', u.role) as profile,
+       coalesce((
+         select json_agg(
+           json_build_object('id', p.id, 'title', p.title, 'published_at', p.published_at)
+           order by p.id
+         )
+         from posts p where p.user_id = u.id
+       ), '[]') as posts
+from users u
+where u.email = :email
+```
+
+Reylo writes the row struct along with each nested object and enum:
+
+```go title="db/user_with_posts.sql.go"
+// UserWithPostsRow is one row of UserWithPostsQuery.
+type UserWithPostsRow struct {
+	ID      int64                `json:"id"`
+	Profile UserWithPostsProfile `json:"profile"`
+	Posts   []UserWithPostsPost  `json:"posts"`
+}
+
+// UserWithPostsRole is one of the values its column allows.
+type UserWithPostsRole string
+
+const (
+	UserWithPostsRoleAdmin  UserWithPostsRole = "admin"
+	UserWithPostsRoleMember UserWithPostsRole = "member"
+)
+
+// UserWithPostsProfile is the object in the column profile.
+type UserWithPostsProfile struct {
+	Name string            `json:"name"`
+	Role UserWithPostsRole `json:"role"`
+}
+
+// UserWithPostsPost is each element of the column posts.
+type UserWithPostsPost struct {
+	ID          int64     `json:"id"`
+	Title       string    `json:"title"`
+	PublishedAt *JSONTime `json:"published_at"`
+}
+```
+
+A column with a JSON Schema `CHECK` becomes a struct too. On Postgres, `pg_jsonschema` is one extension that can run the check:
+
+```sql title="schema.sql"
+create extension if not exists pg_jsonschema;
+
+alter table customers add column settings jsonb not null
+  check (jsonb_matches_schema('{
+    "type": "object",
+    "properties": {
+      "theme": { "enum": ["light", "dark"] },
+      "page_size": { "type": "integer" }
+    },
+    "required": ["theme"]
+  }', settings));
+```
+
+JSON Schema allows extra keys unless you set `additionalProperties` to `false`. The struct keeps them in a map and writes them back:
+
+```go title="db/get_customer.sql.go"
+// GetCustomerSettings is the object in the column settings.
+type GetCustomerSettings struct {
+	Theme    GetCustomerTheme `json:"theme"`
+	PageSize *JSONInt         `json:"page_size,omitzero"`
+	// AdditionalProperties holds the keys the fields above don't name.
+	AdditionalProperties map[string]json.RawMessage `json:"-"`
+}
+```
+
+A parameter for that column takes the same struct.
+
+A key that may be missing or `null` is a `JSONOptional`, so a partial update can tell them apart:
+
+```sql title="db/patch_user.sql"
+with input as (
+  select :patch::jsonb('{
+    "type": "object",
+    "properties": {
+      "name": { "type": "string" },
+      "bio": { "type": ["string", "null"] }
+    },
+    "additionalProperties": false
+  }') as patch
+)
+update users u
+set (name, bio) = (
+  select p.name, p.bio
+  from input, jsonb_populate_record(u, input.patch) p
+)
+where u.id = :id
+```
+
+Leave a key out to keep its column, or set `Null` to clear it:
+
+```go
+_, err := db.PatchUserQuery{
+	ID:    1,
+	Patch: db.PatchUserPatch{Bio: db.JSONOptional[string]{Null: true}},
+}.Run(ctx, pool)
+```
+
+These stay `json.RawMessage`:
+
+- JSON with no schema
+- Unions of objects or arrays
+- Objects that allow extra keys and have a key Go can't name, such as `last,first`
+
+### Shared types
+
+When two queries use the same type, it's one Go type. What you read from one goes into the other:
+
+```go
+customer, err := db.GetCustomerQuery{ID: 1}.Run(ctx, pool)
+if err != nil || customer == nil {
+	return err
+}
+
+customer.Settings.Theme = db.GetCustomerThemeDark
+_, err = db.SetSettingsQuery{ID: 1, Settings: customer.Settings}.Run(ctx, pool)
+```
+
+Each query still gets its own name for the type, as an alias:
+
+```go title="db/set_settings.sql.go"
+// SetSettingsSettings is the object in the parameter :settings, the same type as GetCustomerSettings.
+type SetSettingsSettings = GetCustomerSettings
+```
+
+### Errors and cleanup
+
+If any statement fails analysis, the generator prints the database error at its location and writes nothing:
+
+```terminal
+$ go generate ./...
+db/get_user.sql:1:12 - error: column "nme" does not exist (42703)
+
+1 select id, nme from users where id = :id
+             ~~~
+reylo generate go-pgx: wrote nothing, since a statement has an error
+```
+
+How generated files stay clean:
+
+- **Deleted queries:** Removing a `.sql` file deletes its `.sql.go` on the next run. Once no `.sql` files remain, `reylo.go` is removed too.
+- **Hand-written files:** Any `.sql.go` or `reylo.go` without the `// Code generated by reylo generate` header is never overwritten or deleted. The run stops and asks you to rename it.
+
+In CI, re-run generation against your test database and fail on any diff:
+
+```sh
+go generate ./... && git diff --exit-code
+```
+
+## Types
+
+Nullable values become pointers like `*string`. Slices, `json.RawMessage`, and `any` use `nil` for SQL `NULL` instead. Unsupported types stop generation and ask for a SQL cast.
+
+| Database type | Go type |
+| --- | --- |
+| Integers | `int8` to `int64`, `uint8` to `uint64` for unsigned ones |
+| Floats | `float32`, `float64` |
+| Text | `string` |
+| `boolean`, `bit` (SQL Server) | `bool` |
+| `bit` (MySQL) | `bool` for `bit(1)`, `uint64` when wider |
+| Binary | `[]byte` |
+| `uuid`, `uniqueidentifier` | `uuid.UUID` (`github.com/google/uuid`) |
+| Timestamp with time zone | `time.Time`; Postgres `infinity` errors when read |
+| Date or timestamp without time zone | `time.Time`, wall clock in UTC regardless of driver zone |
+| `datetime`, `timestamp` (MySQL) | `time.Time` in the driver's `loc`, UTC by default |
+| `numeric`, `decimal`, `money` | `pgtype.Numeric` on `go-pgx`; exact text as `string` on `go-sql` |
+| `interval` (Postgres) | `pgtype.Interval` |
+| `time` (Postgres) | `pgtype.Time` |
+| `time` (MySQL) | `time.Duration` |
+| `time` (SQL Server), `timetz` (Postgres) | `string` |
+| Range or multirange (Postgres) | `pgtype.Range[T]` or `pgtype.Multirange[pgtype.Range[T]]`, such as `pgtype.Range[time.Time]` for `tstzrange` |
+| `inet`, `cidr` (Postgres) | `netip.Prefix` |
+| `macaddr`, `macaddr8` (Postgres) | `net.HardwareAddr` |
+| Enum or `CHECK` value list | Named `string` type with a constant per value |
+| `set` (MySQL) | Slice of a named `string` type with a constant per member |
+| Array (Postgres) | Slice; column elements are pointers where they may be null |
+| Composite type or a table's whole row (Postgres) | Struct named after it |
+| `vector` (pgvector, MySQL), `halfvec` | `[]float32` |
+| `geometry`, `geography` (PostGIS), `geometry` (MySQL) | `[]byte`, in the database's own encoding |
+| Built JSON, or JSON with a JSON Schema `CHECK` | Generated struct, slice, map, or scalar via `encoding/json` |
+| Untyped JSON | `json.RawMessage` |
+| Uninferable column | `any`, or `json.RawMessage` inside JSON |
+
+### Choosing types
+
+Set `go.codecs` in `.reylo.yaml` to use other Go types:
+
+```yaml title=".reylo.yaml"
+go:
+  codecs:
+    decimal: github.com/shopspring/decimal.Decimal
+    date: cloud.google.com/go/civil.Date
+```
+
+Name a type by its import path. These are the choices:
+
+| Codec | Default | Other types |
+| --- | --- | --- |
+| `decimal` | `pgtype.Numeric`, or `string` on `go-sql` | `github.com/shopspring/decimal.Decimal`, `string` |
+| `uuid` | `github.com/google/uuid.UUID` | `uuid.UUID`, from Go 1.27's standard library |
+| `date` | `time.Time` | `cloud.google.com/go/civil.Date`, `github.com/jackc/pgx/v5/pgtype.Date` |
+| `time` | `pgtype.Time`, or `string` on SQL Server | `cloud.google.com/go/civil.Time` |
+| `datetime` | `time.Time` | `cloud.google.com/go/civil.DateTime`, `github.com/jackc/pgx/v5/pgtype.Timestamp` |
+| `instant` | `time.Time` | `github.com/jackc/pgx/v5/pgtype.Timestamptz` |
+| `duration` | `pgtype.Interval` | `time.Duration` |
+| `inet` | `net/netip.Prefix` | `net/netip.Addr` |
+
+A value the type can't hold returns an error that names the column, such as `NaN` for a `decimal.Decimal`. The `pgtype` choices hold Postgres's `infinity`, and work on `go-pgx` only.
+
+### SQLite columns
+
+A `STRICT` table's columns follow the table above. In any other table, the declared type decides:
+
+| Declared type | Go type |
+| --- | --- |
+| `INTEGER`, `BIGINT`, or any name with `INT` | `int64` |
+| `TEXT`, `VARCHAR`, or any name with `CHAR`, `CLOB`, or `TEXT` | `string` |
+| `REAL`, `FLOAT`, `DOUBLE` | `float64` |
+| `BLOB` | `[]byte` |
+| `BOOLEAN`, `BOOL` | `bool` |
+| `DATE`, `DATETIME`, `TIMESTAMP`, `TIMESTAMPTZ` | `time.Time`, in UTC where the text has no offset |
+| `UUID` | `uuid.UUID`, from its text or its 16 bytes |
+| `NUMERIC`, `DECIMAL`, `JSON`, or any other name | Cast it in SQL, such as `cast(price as real)` |
+
+Reading a value that doesn't fit its column's type returns an error.
+
+SQLite compares dates and UUIDs as they're stored, so cast those parameters to what the column holds:
+
+```sql title="db/orders_since.sql"
+select id from orders where placed_on >= cast(:since as text)
+```
+
+### Inside JSON
+
+Values inside JSON documents follow the JSON each database writes:
+
+| Value inside JSON | Go type |
+| --- | --- |
+| Postgres `timestamptz` | `JSONTime` (in `reylo.go`, embeds `time.Time` and writes the instant back in UTC) |
+| SQL Server `datetimeoffset` | `time.Time` |
+| Date, time, timestamp without a time zone, interval, range, `money`, or network address | `string` |
+| `uuid` | `uuid.UUID` |
+| `numeric` or `decimal` | `pgtype.Numeric` on `go-pgx`; `json.Number` on `go-sql` |
+| Key that may be missing or `null` | `JSONOptional[T]` (in `reylo.go`) |
+| JSON Schema `integer` | `JSONInt` (in `reylo.go`, an `int64` that also reads `1.0`) |
+| JSON Schema `number` | `JSONFloat` (in `reylo.go`, a `float64`) |
+| Number that may be an integer or a float, such as a SQLite `BIGINT` column | `json.Number` |
+| Float that may be `NaN` or infinite | `JSONFloat` (in `reylo.go`, handles Postgres `"NaN"` and `"Infinity"`) |
+| Postgres `bytea` | `JSONBytes` (in `reylo.go`, decodes `\x` hex and escape text) |
+| SQLite `BOOLEAN`, date, `UUID`, or `NUMERIC` column | `json.RawMessage`; cast it in SQL for a Go type |
+| Enum (including Postgres enum columns) | Statement-local `string` type named after its key |
+
+### Unsupported types
+
+These fail generation:
+
+| Unsupported type | Instead |
+| --- | --- |
+| Postgres bit strings, geometric types like `point`, full-text types, and range types of your own | Cast to `text` in SQL |
+| Non-`SET` array columns on `go-sql` | Cast to text or JSON in SQL |
+| Optional `?` members in `::row(…)` or `::rows(…)` on MySQL | Pass every key and omit `?` |
+
+## Drivers
+
+Tested Go drivers by database:
+
+- **Postgres (`go-pgx`):** `github.com/jackc/pgx/v5`
+- **MySQL (`go-sql`):** `github.com/go-sql-driver/mysql`, with and without `parseTime`
+- **SQLite (`go-sql`):** `modernc.org/sqlite`, `github.com/mattn/go-sqlite3`, and `github.com/ncruces/go-sqlite3`
+- **SQL Server (`go-sql`):** `github.com/microsoft/go-mssqldb`
+
+Open a pool or `*sql.DB` as usual and pass it to `.Run()`:
+
+```go tab="Postgres (pgx)"
+import "github.com/jackc/pgx/v5/pgxpool"
+
+pool, err := pgxpool.New(ctx, os.Getenv("DATABASE_URL"))
+if err != nil {
+	return err
+}
+defer pool.Close()
+
+user, err := db.GetUserQuery{ID: 1}.Run(ctx, pool)
+```
+
+```go tab="MySQL"
+import (
+	"database/sql"
+
+	_ "github.com/go-sql-driver/mysql"
+)
+
+sqlDB, err := sql.Open("mysql", "root@tcp(127.0.0.1:3306)/app?loc=UTC&time_zone=%27%2B00%3A00%27")
+if err != nil {
+	return err
+}
+defer sqlDB.Close()
+
+user, err := db.GetUserQuery{ID: 1}.Run(ctx, sqlDB)
+```
+
+```go tab="SQLite"
+import (
+	"database/sql"
+
+	_ "modernc.org/sqlite" // or github.com/mattn/go-sqlite3, github.com/ncruces/go-sqlite3/driver
+)
+
+sqlDB, err := sql.Open("sqlite", "app.db")
+if err != nil {
+	return err
+}
+defer sqlDB.Close()
+
+user, err := db.GetUserQuery{ID: 1}.Run(ctx, sqlDB)
+```
+
+```go tab="SQL Server"
+import (
+	"database/sql"
+
+	_ "github.com/microsoft/go-mssqldb"
+)
+
+sqlDB, err := sql.Open("sqlserver", "sqlserver://sa:secret@localhost:1433?database=app")
+if err != nil {
+	return err
+}
+defer sqlDB.Close()
+
+user, err := db.GetUserQuery{ID: 1}.Run(ctx, sqlDB)
+```
+
+Driver details to keep in mind:
+
+- **MySQL timestamps:** MySQL returns `TIMESTAMP` in the session time zone, while `go-sql-driver/mysql` defaults `loc` to UTC. Set `loc=UTC&time_zone=%27%2B00%3A00%27` in your DSN so `time.Time` holds the stored instant. In a `loc` with daylight saving, the driver misreads a `DATETIME` in the hour the clocks skip.
+- **MySQL `FLOAT`:** MySQL writes `FLOAT` with six significant digits on its text protocol, which `go-sql-driver/mysql` uses for statements without parameters.
+- **SQLite dates as text:** Select `cast(day as blob)` to get the stored text as `[]byte`. Some drivers turn `cast(day as text)` into a `time.Time`, and reading that row fails.
+- **SQLite dates as numbers:** Select `cast(day as integer)`. Some drivers otherwise read any number as Unix time, so `20260102` becomes a day in 1970.
+- **SQL Server UUIDs:** Generated code reads `uniqueidentifier` in SQL Server's mixed-endian byte order, `go-mssqldb`'s default. Leave `guid conversion` off.

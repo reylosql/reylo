@@ -5,6 +5,7 @@ import (
 	"encoding/json"
 	"math"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -25,7 +26,7 @@ func TestPgx(t *testing.T) {
 		t.Fatal(err)
 	}
 	bio := "hi"
-	avatar := pgdb.JSONBytes{0x00, 0xff, '\\', '0'}
+	avatar := []byte{0x00, 0xff, '\\', '0'}
 	admin := pgdb.UserRoleAdmin
 	// A timestamptz member is written in UTC, so an offset with seconds keeps its instant, and to the
 	// microsecond, as pgx binds a parameter.
@@ -34,7 +35,7 @@ func TestPgx(t *testing.T) {
 		t.Fatal(err)
 	}
 	created := time.Date(1950, 1, 1, 0, 0, 0, 123456789, monrovia)
-	ids, err := pgdb.InsertUsersQuery{Users: []pgdb.InsertUsersUser{{Email: "a@x", Name: "Ada", Bio: &bio, Avatar: &avatar, Role: &admin, Tags: &[]string{}, CreatedAt: &pgdb.JSONTime{Time: created}}, {Email: "b@x", Name: "Bob"}}}.Run(ctx, pool)
+	ids, err := pgdb.InsertUsersQuery{Users: []pgdb.InsertUsersUser{{Email: "a@x", Name: "Ada", Bio: &bio, Avatar: avatar, Role: &admin, Tags: &[]string{}, CreatedAt: &created}, {Email: "b@x", Name: "Bob"}}}.Run(ctx, pool)
 	if err != nil || len(ids) != 2 {
 		t.Fatalf("insert %v %v", ids, err)
 	}
@@ -49,11 +50,16 @@ func TestPgx(t *testing.T) {
 	if a, err := (pgdb.UserAvatarQuery{ID: ids[0].ID}).Run(ctx, pool); err != nil || string(a.Avatar) != "\x00\xff\\0" {
 		t.Fatalf("avatar %v %v", a, err)
 	}
+	for want, user := range map[string]pgdb.InsertUsersUser{"member name: text that isn't valid UTF-8": {Email: "u@x", Name: "\xff"}, "member tags: text that isn't valid UTF-8": {Email: "u@x", Tags: &[]string{"\xff"}}} {
+		if _, err := (pgdb.InsertUsersQuery{Users: []pgdb.InsertUsersUser{{Email: "\ufffd@x"}, user}}).Run(ctx, pool); err == nil || !strings.Contains(err.Error(), "insert_users.sql: parameter :users: row 2: "+want) {
+			t.Errorf("%+v was written, %v", user, err)
+		}
+	}
 	if none, err := (pgdb.InsertUsersQuery{}).Run(ctx, pool); err != nil || len(none) != 0 {
 		t.Fatalf("insert none %v %v", none, err)
 	}
 	// Inside a document, each value is the JSON Postgres writes there.
-	j, err := pgdb.JSONValuesQuery{Label: json.RawMessage(`"{\"admin\":true}"`), ID: ids[0].ID}.Run(ctx, pool)
+	j, err := pgdb.JSONValuesQuery{Label: `{"admin":true}`, ID: ids[0].ID}.Run(ctx, pool)
 	if err != nil || !math.IsNaN(float64(j.Doc.N)) || !math.IsInf(float64(j.Doc.I), -1) || j.Doc.F != 1.5 || string(j.Doc.B) != "\x00\xff" || j.Doc.Iv != "1 day 02:00:00" || j.Doc.IP != "10.0.0.1" || j.Doc.T != "Ada" || string(j.Name) != `"Ada"` || string(j.Label) != `"{\"admin\":true}"` {
 		t.Fatalf("json values %+v %v", j, err)
 	}
@@ -96,6 +102,10 @@ func TestPgx(t *testing.T) {
 	in, err := pgdb.PostsInStatusesQuery{Statuses: []pgdb.PostsInStatusesStatus{pgdb.PostsInStatusesStatusDraft, published}}.Run(ctx, pool)
 	if err != nil || len(in) != 1 || in[0].Status != published {
 		t.Fatalf("posts in statuses %v %v", in, err)
+	}
+	// The statuses of two statements are one type.
+	if one, err := (pgdb.PostsByStatusQuery{Status: in[0].Status}).Run(ctx, pool); err != nil || len(one) != 1 {
+		t.Fatalf("posts by another statement's status %v %v", one, err)
 	}
 	// A key a document leaves out where its value is null is nil, and left out again when written.
 	for i, want := range []string{`{"name":"Ada","bio":"hi","latest":{"title":"P1"}}`, `{"name":"Bob"}`} {
@@ -156,7 +166,7 @@ func TestPgx(t *testing.T) {
 	}
 	// A member before the year 1 is written with BC, and one past 9999 with its five digits.
 	bc, far := time.Date(-43, 3, 15, 12, 0, 0, 0, time.UTC), time.Date(12026, 1, 1, 0, 0, 0, 0, time.UTC)
-	more, err := pgdb.InsertUsersQuery{Users: []pgdb.InsertUsersUser{{Email: "c@x", Name: "Cy", CreatedAt: &pgdb.JSONTime{Time: bc}}, {Email: "d@x", Name: "Di", CreatedAt: &pgdb.JSONTime{Time: far}}}}.Run(ctx, pool)
+	more, err := pgdb.InsertUsersQuery{Users: []pgdb.InsertUsersUser{{Email: "c@x", Name: "Cy", CreatedAt: &bc}, {Email: "d@x", Name: "Di", CreatedAt: &far}}}.Run(ctx, pool)
 	if err != nil || len(more) != 2 {
 		t.Fatalf("insert bc and far %v %v", more, err)
 	}
@@ -164,5 +174,12 @@ func TestPgx(t *testing.T) {
 		if u, err := (pgdb.GetUserQuery{ID: more[i].ID}).Run(ctx, pool); err != nil || u == nil || !u.CreatedAt.Equal(want) {
 			t.Fatalf("user %d's created_at %v %v, want %v", i, u, err, want)
 		}
+	}
+	// A value the row's type can't hold is an error that names the statement, and the column where pgx does.
+	if _, err := pool.Exec(ctx, "update users set created_at = 'infinity' where id = $1", more[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := (pgdb.GetUserQuery{ID: more[0].ID}).Run(ctx, pool); err == nil || !strings.HasPrefix(err.Error(), "get_user.sql: ") || !strings.Contains(err.Error(), "created_at") && !strings.Contains(err.Error(), "dest[5]: ") {
+		t.Fatalf("an infinite created_at %v", err)
 	}
 }

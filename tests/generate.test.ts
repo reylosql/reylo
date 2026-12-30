@@ -1,4 +1,4 @@
-// `reylo generate:typescript` (engine/cli/src/ts_generate.rs): every .sql file the paths name as
+// `reylo generate:typescript` (engine/cli/src/generate.rs): every .sql file the paths name as
 // one TypeScript module, which type-checks with no content mapper and runs with no build step of Reylo's.
 import { test } from "node:test";
 import assert from "node:assert/strict";
@@ -18,10 +18,11 @@ const CLI = join(ROOT, "src", "cli.ts");
 const TSC = join(ROOT, "node_modules", "typescript", "bin", "tsc");
 const ENV = { PATH: process.env.PATH, ...(process.env.REYLO_ENGINE_PATH ? { REYLO_ENGINE_PATH: process.env.REYLO_ENGINE_PATH } : {}) };
 
-/** A package that reaches reylo through its node_modules, with `files` written in it and, where `sqlite` is given, a SQLite database its `.env` names, made by that script. */
+/** A package, of npm and of Blood, that reaches reylo through its node_modules, with `files` written in it and, where `sqlite` is given, a SQLite database its `.env` names, made by that script. */
 function project(files: Record<string, string>, options: { sqlite?: string; env?: string; drivers?: string[] } = {}): string {
   const root = realpathSync(mkdtempSync(join(tmpdir(), "reylo-generate-")));
   writeFileSync(join(root, "package.json"), `{ "type": "module" }`);
+  writeFileSync(join(root, "package.blood"), `Package {\n    name: "app"\n}\n`);
   mkdirSync(join(root, "node_modules"));
   symlinkSync(ROOT, join(root, "node_modules", "reylo"));
   for (const driver of options.drivers ?? []) symlinkSync(join(DRIVERS, driver), join(root, "node_modules", driver));
@@ -39,9 +40,9 @@ function project(files: Record<string, string>, options: { sqlite?: string; env?
   return root;
 }
 
-/** `tsc` over the project's `.ts` files with no content mapper, as TypeScript 5 and 6 read the module: what it prints. */
-function typecheck(root: string): string {
-  writeFileSync(join(root, "tsconfig.json"), JSON.stringify({ compilerOptions: { target: "esnext", module: "nodenext", strict: true, noEmit: true, skipLibCheck: true, allowImportingTsExtensions: true, erasableSyntaxOnly: true, verbatimModuleSyntax: true, noUnusedLocals: true, typeRoots: [join(ROOT, "node_modules", "@types")], types: ["node"] }, include: ["**/*.ts"], exclude: ["node_modules"] }));
+/** `tsc` over the project's `.ts` files with no content mapper, as TypeScript 5 and 6 read the module: what it prints. `options` are set over its own. */
+function typecheck(root: string, options: object = {}): string {
+  writeFileSync(join(root, "tsconfig.json"), JSON.stringify({ compilerOptions: { target: "esnext", module: "nodenext", strict: true, noEmit: true, skipLibCheck: true, allowImportingTsExtensions: true, erasableSyntaxOnly: true, verbatimModuleSyntax: true, noUnusedLocals: true, typeRoots: [join(ROOT, "node_modules", "@types")], types: ["node"], ...options }, include: ["**/*.ts"], exclude: ["node_modules"] }));
   const r = spawnSync(process.execPath, [TSC, "-p", "tsconfig.json", "--pretty", "false"], { cwd: root, encoding: "utf8" });
   return (r.stdout + r.stderr).trim();
 }
@@ -204,7 +205,7 @@ test("reylo generate:typescript --url types the queries by the database it names
   assert.equal(params("own.ts"), '{ id: Id<number, "main.users.id"> }');
   // A file --url names that is not there is that database, unreachable: never the project's analysis.
   const missing = reylo(root, ["generate:typescript", "src", "--out", "missing.ts", "--url", "file:stagng.db"]);
-  assert.equal(missing.status, 1, missing.out);
+  assert.equal(missing.status, 2, missing.out);
   assert.equal(existsSync(join(root, "missing.ts")), false);
   for (const flag of [["--url", "file:other.db"], ["--url=file:./other.db"]]) {
     const r = reylo(join(root, "other"), ["generate:typescript", "../src", "--out", "../named.ts", ...flag]);
@@ -272,13 +273,13 @@ test("in the cache Rust and TypeScript share, an offline build reads the databas
   const offline = { REYLO_OFFLINE: "1", DATABASE_URL: "file:./empty.db" };
   // An error alone is the answer.
   refused(generate("rust-sqlx", { DATABASE_URL: "file:./empty.db" }));
+  for (const env of [offline, {}]) refused(generate("typescript", env));
   refused(generate("rust-sqlx", offline));
-  refused(generate("typescript", {}));
   const typed = () => {
-    const rust = generate("rust-sqlx", offline);
-    assert.equal(rust.status, 0, rust.err);
-    const typescript = generate("typescript", {});
-    assert.equal(typescript.status, 0, typescript.err);
+    for (const [generator, env] of [["rust-sqlx", offline], ["typescript", offline], ["typescript", {}]] as const) {
+      const r = generate(generator, env);
+      assert.equal(r.status, 0, r.err);
+    }
   };
   assert.equal(generate("rust-sqlx", { DATABASE_URL: "file:./app.db" }).status, 0);
   typed();
@@ -303,6 +304,37 @@ test("in the cache Rust and TypeScript share, an offline build reads the databas
   refused(generate("rust-sqlx", { DATABASE_URL: "file:./app.db" }));
   refused(generate("rust-sqlx", offline));
   refused(generate("typescript", {}));
+});
+
+test("under REYLO_OFFLINE both generators read reylo/.cache/ alone, and fail on a query it holds nothing of", () => {
+  const root = project({ "Cargo.toml": '[package]\nname = "app"\nversion = "0.1.0"\n', "q/get_user.sql": "select id, name from users where id = :id\n" }, { sqlite: SQLITE });
+  // A URL whose resolving would fail, and run a command first.
+  const unread = "direct_url: file:$(echo ran > ran)${UNSET}\n";
+  const offline = { ...ENV, REYLO_OFFLINE: "True" };
+  for (const [command, out] of [["generate:typescript", "out.ts"], ["generate:rust-sqlx", "out.rs"]] as const) {
+    const run = (env: NodeJS.ProcessEnv, ...more: string[]) => reylo(root, [command, "q", "--out", out, ...more], env);
+    rmSync(join(root, "reylo"), { recursive: true, force: true });
+    writeFileSync(join(root, ".reylo.yaml"), unread);
+    const missing = run(offline);
+    assert.equal(missing.status, 1);
+    assert.equal(missing.err, "✗ q/get_user.sql: Offline (REYLO_OFFLINE in the environment), and reylo/.cache has no analysis of this statement: build once where the database can be reached, with offline builds off\n");
+    const both = run({ ...offline, REYLO_REQUIRE_LIVE: "1" });
+    assert.equal(both.status, 1);
+    assert.match(both.err, /^✗ q\/get_user\.sql: REYLO_REQUIRE_LIVE=1 conflicts with REYLO_OFFLINE/);
+    assert.equal(existsSync(join(root, out)), false);
+    // The database --url names is asked, and its analysis saved.
+    const live = run(offline, "--url", "file:./app.db");
+    assert.equal(live.status, 0, live.err);
+    const saved = run(offline);
+    assert.deepEqual([saved.status, saved.out], [0, `» No change to ${out}\n`]);
+    assert.match(saved.err, /^reylo: offline \(REYLO_OFFLINE in the environment\); building from reylo\/\.cache\/, analyzed \d{4}-\d\d-\d\d\n$/);
+    assert.equal(existsSync(join(root, "ran")), false);
+    // sqlx's own switch is Rust's alone.
+    writeFileSync(join(root, ".reylo.yaml"), "direct_url: file:./empty.db\n");
+    new DatabaseSync(join(root, "empty.db")).close();
+    const sqlx = run({ ...ENV, SQLX_OFFLINE: "true" });
+    assert.equal(sqlx.status, command === "generate:typescript" ? 1 : 0, sqlx.err);
+  }
 });
 
 test("each .sql file's project is its own directory's, in reylo generate:rust-sqlx and reylo generate:typescript, and a folder's own project file is read", () => {
@@ -470,6 +502,55 @@ test("Postgres: a codec's library is found where the module imports it, not only
   }
 });
 
+test("Postgres: a file whose decimals are a library's type-checks in an ES module and a CommonJS one, under Node's resolution and a bundler's", { skip: pgLive }, async () => {
+  const { url, drop } = await postgresDatabase("generate_libraries", "create table prices (id int primary key, price numeric(20,2) not null)");
+  try {
+    for (const [library, cls] of [["decimal.js", "Decimal"], ["bignumber.js", "BigNumber"], ["big.js", "Big"]] as const) {
+      const root = project({
+        ".env": `DATABASE_URL=${url}\n`,
+        ".reylo.yaml": `js:\n  codecs:\n    decimal: ${library}\n`,
+        "sql/get_price.sql": "select price, json_build_object('price', price) as doc from prices where price > :min\n",
+        // The value `.run()` returns is the library's own class, and the parameter takes one.
+        "src/app.ts": `import Library from "${library}";\nimport { getPrice } from "./queries.ts";\ndeclare const row: getPrice.Row;\nexport const text: string = row.price.toFixed(2) + row.doc.price.toFixed(2);\nexport const params: getPrice.Params = { min: row.price };\nexport type Class = typeof Library;\n// @ts-expect-error the class, not any\nexport const never: ${cls === "Big" ? "number" : "string"} = row.price;\n`,
+      });
+      for (const name of [library, "@types/big.js"]) {
+        mkdirSync(dirname(join(root, "node_modules", name)), { recursive: true });
+        symlinkSync(join(ROOT, "node_modules", name), join(root, "node_modules", name));
+      }
+      const run = reylo(root, ["generate:typescript", "sql", "--out", "src/queries.ts"]);
+      assert.equal(run.status, 0, run.err);
+      for (const type of ["module", "commonjs"]) {
+        writeFileSync(join(root, "package.json"), JSON.stringify({ type }));
+        for (const module of [{ module: "nodenext" }, { module: "preserve" }]) assert.equal(typecheck(root, { ...module, verbatimModuleSyntax: false, esModuleInterop: true }), "", `${library} in a ${type} package, ${module.module}`);
+      }
+    }
+  } finally {
+    await closeSessions();
+    await drop();
+  }
+});
+
+test("Postgres: a file that names Temporal or Float16Array type-checks in a project whose lib leaves them out", { skip: pgLive }, async () => {
+  const { url, drop } = await postgresDatabase("generate_libs", "create table events (id int primary key, at timestamptz not null, day date not null)");
+  try {
+    const root = project({ ".env": `DATABASE_URL=${url}\n`, ".reylo.yaml": "js:\n  codecs:\n    instant: Temporal.Instant\n", "sql/get_event.sql": "select at from events where id = :id\n", "plain/get_day.sql": "select day from events where id = :id\n" });
+    assert.equal(reylo(root, ["generate:typescript", "sql", "--out", "src/queries.ts"]).status, 0);
+    assert.match(readFileSync(join(root, "src", "queries.ts"), "utf8"), /^\/\/ Written by .*\n\/\/ @ts-ignore: .*\n\/\/\/ <reference lib="esnext\.temporal" \/>\nexport \{\};\nimport /);
+    assert.equal(typecheck(root, { lib: ["es2024"] }), "");
+    // Nor one of a project that may declare its own, whose types would clash with the lib's.
+    mkdirSync(join(root, "node_modules", "temporal-spec"), { recursive: true });
+    writeFileSync(join(root, "node_modules", "temporal-spec", "package.json"), JSON.stringify({ name: "temporal-spec", version: "1.0.1" }));
+    assert.equal(reylo(root, ["generate:typescript", "sql", "--out", "src/own.ts"]).status, 0);
+    assert.doesNotMatch(readFileSync(join(root, "src", "own.ts"), "utf8"), /<reference|@ts-ignore/);
+    // One that names neither references no lib.
+    assert.equal(reylo(root, ["generate:typescript", "plain", "--out", "src/plain.ts"]).status, 0);
+    assert.doesNotMatch(readFileSync(join(root, "src", "plain.ts"), "utf8"), /<reference/);
+  } finally {
+    await closeSessions();
+    await drop();
+  }
+});
+
 test("reylo generate:typescript marks definitions pure so bundlers drop unused queries, and compiles with declarations", async () => {
   const root = project(
     {
@@ -535,9 +616,9 @@ test("reylo generate:typescript omits EXPLAIN scan notes while keeping them in t
   assert.match(offlineText, /Statement nests past the analysis depth limit\./);
 });
 
-const GENERATORS = [["generate:typescript", "src/queries.ts"], ["generate:rust-sqlx", "src/queries.rs"]] as const;
+const GENERATORS = [["generate:typescript", "src/queries.ts"], ["generate:rust-sqlx", "src/queries.rs"], ["generate:blood", "src/queries.blood"]] as const;
 
-test("both generators require a live database only when requested", () => {
+test("every built-in generator requires a live database only when requested", () => {
   const root = project({ "src/q.sql": "select id from users" }, { sqlite: SQLITE });
   const strict = { ...ENV, REYLO_REQUIRE_LIVE: "1" };
   for (const [command, out] of GENERATORS) {
@@ -554,7 +635,8 @@ test("both generators require a live database only when requested", () => {
       const args = [command, "src", "--out", out];
       rmSync(join(root, out));
       const failed = reylo(root, args, strict);
-      assert.equal(failed.status, 1, failed.err);
+      // The file is gone, which is a database that can't be reached; with no URL, none was tried.
+      assert.equal(failed.status, file === "app.db" ? 2 : 1, failed.err);
       assert.match(failed.err, /REYLO_REQUIRE_LIVE/);
       assert.equal(existsSync(join(root, out)), false);
       const offline = reylo(root, args);
@@ -615,6 +697,7 @@ test("the type check and the generators open the SQLite file the app opens, wher
     db.close();
   }
   writeFileSync(join(real, "package.json"), "{}");
+  writeFileSync(join(real, "package.blood"), `Package { name: "proj" }\n`);
   writeFileSync(join(real, "src", "q.sql"), "select * from places\n");
   // Two absolute paths, whose `..` is as each URL below writes it.
   const beside = join(base, "a", "shared.db");
@@ -768,4 +851,68 @@ test("a generators: entry whose command is a built-in runs it beside the other g
   const typo = reylo(root, ["generate"]);
   assert.equal(typo.status, 2);
   assert.match(typo.err, /generator `ts` runs `reylo generate:typescipt`, which is no generator: a generator that runs reylo runs reylo generate:typescript or reylo generate:rust-sqlx/);
+});
+
+test("reylo generate:blood writes a function for each query, over Blood's sql package", () => {
+  const files = {
+    "db/get_user.sql": "-- A user, by id.\nselect id, name, bio, kind from users where id = :id\n",
+    "db/find-users.sql": "select id from users where name = :term or bio = :term",
+    "db/rename.sql": "update users set name = :name where id = :id",
+    "db/add.sql": "insert into users (name, kind) values (:name, :kind) returning id",
+  };
+  const root = project(files, { sqlite: "create table users (id integer primary key, name text not null, bio text, kind text not null default 'free' check (kind in ('free', 'pro')))" });
+  const args = ["generate:blood", "db", "--out", "db/queries.blood"];
+  const run = reylo(root, args);
+  assert.equal(run.status, 0, run.err);
+  const text = readFileSync(join(root, "db", "queries.blood"), "utf8");
+  assert.match(text, /^\/\/ Written by `reylo generate:blood`\.\nnamespace app\.queries\n/);
+  assert.match(text, /pub struct GetUserRow \{\n    pub id: i64,\n    pub name: str,\n    pub bio: Option<str>,\n    pub kind: Kind,\n\}/);
+  // One enum for a column's values, whichever queries have it.
+  assert.equal(text.match(/pub enum Kind \{/g)?.length, 1);
+  assert.match(text, /\/\/\/ A user, by id\.\n\/\/\/\n\/\/\/ `db\/get_user\.sql`\npub fn get_user\(p: GetUserParams\) -> Option<GetUserRow> needs \{ sql\.Db \} fails \{ sql\.Error, Unreadable \} \{/);
+  // SQLite's `?` is bound once for each place it is written.
+  assert.match(text, /pub fn find_users\(p: FindUsersParams\) -> Vec<FindUsersRow>[^]*?reylo_read\("db\/find-users\.sql", reylo_rows\(\.Query, "[^"]*", \[sql\.text\(p\.term\.to_owned\(\)\), sql\.text\(p\.term\.to_owned\(\)\)\]\)\?\)\?/);
+  assert.match(text, /pub fn rename\(p: RenameParams\) -> i64 [^]*?\.exec\(\[sql\.text\(p\.name\.to_owned\(\)\), sql\.int\(p\.id\)\]\)\?/);
+  assert.match(text, /pub fn add\(p: AddParams\) -> AddRow [^]*?reylo_one\("db\/add\.sql", reylo_rows\(\.Returning, /);
+  assert.match(text, /priv fn reylo_at\(/);
+  assert.doesNotMatch(text, /reylo_timestamp/);
+
+  // --check compares, and writes nothing.
+  assert.equal(reylo(root, [...args, "--check"]).status, 0);
+  writeFileSync(join(root, "db", "rename.sql"), "update users set name = :name");
+  const stale = reylo(root, [...args, "--check"]);
+  assert.equal(stale.status, 1);
+  assert.match(stale.err, /db\/queries\.blood: missing or out of date/);
+  assert.equal(readFileSync(join(root, "db", "queries.blood"), "utf8"), text);
+
+  // A parameter nothing types is refused, at its place, unless the project allows it.
+  writeFileSync(join(root, "db", "echo.sql"), "select :said as said");
+  const untyped = reylo(root, args);
+  assert.equal(untyped.status, 1);
+  assert.match(untyped.err, /db\/echo\.sql:1:8: Nothing in the statement gives the parameter :said a type; cast it, as in :said::text, or set allow_untyped_params: true in \.reylo\.yaml\./);
+  rmSync(join(root, "db", "echo.sql"));
+
+  // `blood.codecs` in the project file picks a family's type, and a file written before is out of date.
+  assert.equal(reylo(root, args).status, 0);
+  writeFileSync(join(root, "db", "when.sql"), "select date('now') as day, json('1') as any_json from users");
+  writeFileSync(join(root, ".reylo.yaml"), "blood:\n  codecs:\n    json: str\n");
+  assert.equal(reylo(root, [...args, "--check"]).status, 1);
+  assert.equal(reylo(root, args).status, 0);
+  assert.match(readFileSync(join(root, "db", "queries.blood"), "utf8"), /pub any_json: (Option<)?str>?,/);
+  writeFileSync(join(root, ".reylo.yaml"), "blood:\n  codecs:\n    decimal: f64\n");
+  const unknown = reylo(root, args);
+  assert.notEqual(unknown.status, 0);
+  assert.match(unknown.err, /decimal/);
+  rmSync(join(root, ".reylo.yaml"));
+
+  // A file it did not write is left alone, and a file outside a package needs a namespace.
+  writeFileSync(join(root, "db", "queries.blood"), "namespace app.queries\n");
+  assert.match(reylo(root, args).err, /did not write this file/);
+  rmSync(join(root, "package.blood"));
+  const unnamed = reylo(root, args);
+  assert.equal(unnamed.status, 2);
+  assert.match(unnamed.err, /--namespace/);
+  const named = reylo(root, ["generate:blood", "db", "--out", "db/other.blood", "--namespace=shop.db"]);
+  assert.equal(named.status, 0, named.err);
+  assert.match(readFileSync(join(root, "db", "other.blood"), "utf8"), /\nnamespace shop\.db\n/);
 });

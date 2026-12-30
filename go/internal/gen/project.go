@@ -14,10 +14,10 @@ import (
 )
 
 // manifests are the files that make a directory a project's root: a JavaScript package's, a Rust
-// crate's or a Go module's. The engine (MANIFESTS in engine/native/src/project.rs) and the type
+// crate's, a Go module's or a Blood package's. The engine (MANIFESTS in engine/native/src/project.rs) and the type
 // check (MANIFESTS in src/project.ts) keep the same list, and all three are held to
 // engine/native/src/project-cases.json.
-var manifests = []string{"package.json", "Cargo.toml", "go.mod"}
+var manifests = []string{"package.json", "Cargo.toml", "go.mod", "package.blood"}
 
 var projectFiles = []string{".reylo.yaml", ".reylo.yml"}
 
@@ -41,14 +41,24 @@ type projects struct {
 	// without. A search that read its files would read its migrations as queries, so it is refused
 	// if it reads any (untoldFor).
 	of map[string]resolved
-	// dir reads a project file's text as the engine does, its variables read from the environment
-	// and the .env files it names beside root: its dir, nil where it names none, and whether the file
-	// is one the engine reads.
-	dir func(text, root string) (*string, bool, error)
+	// read reads a project file's text as the engine does, its variables read from the environment
+	// and the .env files it names beside root: its settings, and whether the file is one the engine
+	// reads.
+	read func(text, root string) (settings, bool, error)
+}
+
+// settings are what the generators read of a project file: its dir, nil where it names none, and the
+// Go types it names.
+type settings struct {
+	Dir *string `json:"dir"`
+	Go  struct {
+		Codecs Codecs `json:"codecs"`
+	} `json:"go"`
+	Unset map[string][]string `json:"unset"`
 }
 
 func newProjects() *projects {
-	p := &projects{of: map[string]resolved{}, dir: engineDir}
+	p := &projects{of: map[string]resolved{}, read: engineSettings}
 	if c := os.Getenv("REYLO_CONFIG"); c != "" {
 		p.config, _ = filepath.Abs(c)
 	}
@@ -159,30 +169,50 @@ func (p *projects) isReyloDir(dir string) (bool, error) {
 	return err == nil && home == dir, err
 }
 
-// resolved is a project's Reylo directory, or why it can't be told (projects.of).
+// resolved is a project's Reylo directory and its Go types, or why they can't be told (projects.of).
 type resolved struct {
-	dir string
-	err error
+	dir    string
+	codecs Codecs
+	err    error
 }
 
 // home is the Reylo directory of the project the directory from belongs to, "" for none; an
 // unsetError where it can't be told.
 func (p *projects) home(from string) (string, error) {
+	h, err := p.resolve(from)
+	return h.dir, err
+}
+
+// codecs are the Go types the project of the queries in dir names.
+func (p *projects) codecs(dir string) (Codecs, error) {
+	abs, err := filepath.Abs(dir)
+	if err != nil {
+		return Codecs{}, err
+	}
+	h, err := p.resolve(abs)
+	if u := (*unsetError)(nil); errors.As(err, &u) && u.key == "dir" {
+		// The rest of the file is read.
+		err = nil
+	}
+	return h.codecs, err
+}
+
+// resolve reads the project the directory from belongs to, once.
+func (p *projects) resolve(from string) (resolved, error) {
 	file, key := p.key(from)
 	if key == "" {
-		return "", nil
+		return resolved{}, nil
 	}
 	h, ok := p.of[key]
 	if !ok {
-		dir, err := p.reyloDir(file, from)
+		h = p.readProject(file, from)
 		var u *unsetError
-		if err != nil && !errors.As(err, &u) {
-			return "", err
+		if h.err != nil && !errors.As(h.err, &u) {
+			return h, h.err
 		}
-		h = resolved{dir, err}
 		p.of[key] = h
 	}
-	return h.dir, h.err
+	return h, h.err
 }
 
 // key is the project file of the project the directory from belongs to ("" for none), and the key
@@ -206,35 +236,39 @@ func (p *projects) untoldFor(dir string) error {
 	return err
 }
 
-// reyloDir is the Reylo directory of the project whose file is file ("" for none) found from from:
-// beside the project file, else its package's manifest, named by the file's dir, else reylo. A
+// readProject reads the project whose file is file ("" for none), found from from. Its Reylo directory
+// is beside the project file, else its package's manifest, named by the file's dir, else reylo. A
 // project file the engine doesn't read, one that can't be read, or one beside another of the other
 // name, names none, as its project then has no files of its own to leave out.
-func (p *projects) reyloDir(file, from string) (string, error) {
+func (p *projects) readProject(file, from string) resolved {
 	root, name := p.root(from, file), "reylo"
+	var h resolved
 	if file != "" {
 		if p.config == "" && exists(filepath.Join(root, projectFiles[0])) && exists(filepath.Join(root, projectFiles[1])) {
-			return "", nil
+			return h
 		}
 		text, err := os.ReadFile(file)
 		if err != nil {
-			return "", nil
+			return h
 		}
-		dir, read, err := p.dir(string(text), root)
+		read, ok, err := p.read(string(text), root)
+		h.codecs = read.Go.Codecs
 		if err != nil {
-			return "", fmt.Errorf("%s: %w", file, err)
+			h.err = fmt.Errorf("%s: %w", file, err)
+			return h
 		}
-		if !read {
-			return "", nil
+		if !ok {
+			return h
 		}
-		if dir != nil {
-			name = *dir
+		if read.Dir != nil {
+			name = *read.Dir
 		}
 	}
-	if filepath.IsAbs(name) {
-		return filepath.Clean(name), nil
+	if !filepath.IsAbs(name) {
+		name = filepath.Join(root, name)
 	}
-	return filepath.Join(root, name), nil
+	h.dir = filepath.Clean(name)
+	return h
 }
 
 // root is the directory a relative path in the project of from, whose project file is file ("" for
@@ -252,7 +286,7 @@ func (p *projects) root(from, file string) string {
 
 // unsetError is the refusal of a project file that names a variable nothing sets, which a search
 // raises only once it reads a file of that project (untoldFor).
-type unsetError struct{ message string }
+type unsetError struct{ key, message string }
 
 func (e *unsetError) Error() string { return e.message }
 
@@ -270,18 +304,18 @@ func refused(key string, names, envFiles []string) error {
 		named[i] = "${" + n + "}"
 	}
 	if key == "env" {
-		return &unsetError{fmt.Sprintf("\"env\" names %s, which the environment does not set", strings.Join(named, ", "))}
+		return &unsetError{key, fmt.Sprintf("\"env\" names %s, which the environment does not set", strings.Join(named, ", "))}
 	}
-	return &unsetError{fmt.Sprintf("\"%s\" names %s, which neither the environment nor %s sets", key, strings.Join(named, ", "), strings.Join(envFiles, " nor "))}
+	return &unsetError{key, fmt.Sprintf("\"%s\" names %s, which neither the environment nor %s sets", key, strings.Join(named, ", "), strings.Join(envFiles, " nor "))}
 }
 
-// engineDir reads a project file's dir through the engine's envFiles and config requests, as the
+// engineSettings reads a project file through the engine's envFiles and config requests, as the
 // engine reads it itself (Project::resolve_from in engine/native/src/project.rs): its variables from
 // the environment, then the .env files it names beside root, the first to set one winning, which the
 // env key itself names from the environment alone. A file the engine can't read without a variable
 // nothing sets, or a dir that names one, is refused, as the engine refuses it, since a search that
 // went on would read the project's migrations as queries; any other file it can't read names no dir.
-func engineDir(text, root string) (*string, bool, error) {
+func engineSettings(text, root string) (settings, bool, error) {
 	environment := map[string]string{}
 	for _, pair := range os.Environ() {
 		if name, value, ok := strings.Cut(pair, "="); ok && name != "" {
@@ -306,13 +340,13 @@ func engineDir(text, root string) (*string, bool, error) {
 		} `json:"error"`
 	}
 	if err := ask(map[string]any{"op": "envFiles", "text": text, "environment": environment}, &listed); err != nil {
-		return nil, false, err
+		return settings{}, false, err
 	}
 	if u := listed.Error.Unset; u != nil {
-		return nil, false, refused(u.Key, u.Names, nil)
+		return settings{}, false, refused(u.Key, u.Names, nil)
 	}
 	if listed.Status != "envFiles" {
-		return nil, false, nil
+		return settings{}, false, nil
 	}
 	envFiles := []string{".env.local", ".env"}
 	if listed.Env != nil {
@@ -331,23 +365,20 @@ func engineDir(text, root string) (*string, bool, error) {
 		}
 	}
 	var answer struct {
-		Status string `json:"status"`
-		Config struct {
-			Dir   *string             `json:"dir"`
-			Unset map[string][]string `json:"unset"`
-		} `json:"config"`
-		Error struct {
+		Status string   `json:"status"`
+		Config settings `json:"config"`
+		Error  struct {
 			Unset *unset `json:"unset"`
 		} `json:"error"`
 	}
 	if err := ask(map[string]any{"op": "config", "text": text, "environment": environment, "files": files}, &answer); err != nil {
-		return nil, false, err
+		return settings{}, false, err
 	}
 	if u := answer.Error.Unset; u != nil {
-		return nil, false, refused(u.Key, u.Names, envFiles)
+		return settings{}, false, refused(u.Key, u.Names, envFiles)
 	}
 	if names := answer.Config.Unset["dir"]; len(names) > 0 {
-		return nil, false, refused("dir", names, envFiles)
+		return answer.Config, false, refused("dir", names, envFiles)
 	}
-	return answer.Config.Dir, answer.Status == "config", nil
+	return answer.Config, answer.Status == "config", nil
 }

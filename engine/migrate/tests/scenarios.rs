@@ -1078,6 +1078,31 @@ async fn status_shows_what_ran_what_is_pending_and_what_changed(mut p: P) {
     assert_eq!(p.history().await, ["20261027100000_a.sql", "20261027110000_b.sql"]);
 }
 
+/// A database's name may hold an `@`, which a URL's path takes unescaped: once connected, the heading
+/// names the server and the database the run is on, and never what follows the `@` as its host.
+#[test]
+fn a_heading_names_a_database_whose_name_holds_an_at() {
+    on_a_main_threads_stack(|| async {
+        for d in [Dialect::Postgres, Dialect::Mysql] {
+            let Some(mut p) = P::new(d).await else { continue };
+            let (own, name) = (p.url.clone(), format!("{}@pr-1", p.name));
+            let (q, template) = if d == Dialect::Postgres { ('"', " template template0") } else { ('`', "") };
+            let mut admin = Db::connect(&own, &p.dir).await.unwrap();
+            admin.exec(&format!("create database {q}{name}{q}{template}")).await.unwrap();
+            p.url = with_database(&own, &name);
+            p.file("20261027100000_a.sql", "create table a (id int);");
+            let on = with_database(&reylo_migrate::db::connected_url(&own), &name);
+            assert_eq!(p.migrate().await, 0, "{}", p.peek());
+            assert!(p.output().contains(&format!("Applying to {on}\n")), "{on}: {}", p.peek());
+            p.status().await;
+            assert!(p.output().contains(&format!("Migrations on {on}\n")), "{on}: {}", p.peek());
+            forget(&p.url).await;
+            admin.exec(&format!("drop database {q}{name}{q}")).await.unwrap();
+            admin.close().await;
+        }
+    });
+}
+
 async fn lock_writes_the_lock_from_what_a_database_ran(mut p: P) {
     let int = p.t.int;
     p.linear();
@@ -2188,7 +2213,7 @@ async fn a_hotfix_that_cannot_move_ahead_is_undone_then_deployed(mut p: P) {
     }
     // The lead names this database, which a command without --url may not reach, as every command
     // shows one: with no credential or option, which a log keeps.
-    assert!(out.contains(&format!("Undo it on {} ", reylo_migrate::db::shown_url(&p.url))) || out.contains(&format!("Undo it on {},", reylo_migrate::db::shown_url(&p.url))), "{out}");
+    assert!(out.contains(&format!("Undo it on {} ", reylo_migrate::db::connected_url(&p.url))) || out.contains(&format!("Undo it on {},", reylo_migrate::db::connected_url(&p.url))), "{out}");
     assert_eq!(p.locked(), [a, t, wider]);
     assert_eq!(p.history().await, [a]);
     assert_eq!(p.dry_run().await, 1);
@@ -3869,7 +3894,7 @@ async fn a_run_cut_off_goes_on_where_its_schema_is_unchanged(mut p: P) {
     let cut_off = async |p: &mut P, last: &str, next: &str| {
         if p.d == Dialect::Postgres {
             p.file(next, "select pg_terminate_backend(pg_backend_pid());");
-            assert_eq!(p.migrate().await, 1, "{}", p.peek());
+            assert_eq!(p.migrate().await, 2, "{}", p.peek());
             std::fs::remove_file(migrations.join(next)).unwrap();
         } else {
             assert_eq!(p.migrate().await, 0, "{}", p.peek());
@@ -10055,10 +10080,10 @@ mod adversarial {
         assert_has!(said.join("\n"), r"^» Using (pg_dump output|the database's dump) instead of Reylo's SQL\n  No shadow database can be made to check Reylo's own SQL for it: [\s\S]+shadow_url[\s\S]*$");
         // A shadow_url that answers nothing, and one whose role can't create a database either.
         let nowhere = if p.d == Dialect::Postgres { "postgres://postgres@127.0.0.1:1/none" } else { "mysql://root@127.0.0.1:1/none" };
-        for shadow_url in [nowhere.to_string(), p.url.clone()] {
+        for (shadow_url, code) in [(nowhere.to_string(), 2), (p.url.clone(), 1)] {
             let mut said = Vec::new();
             let result = reylo_migrate::db_introspect(&Options { shadow_url: Some(shadow_url.clone()), ..p.opts() }, &[], &mut |l: &str| said.push(l.to_string())).await;
-            assert!(matches!(result, Ok(Err(1))), "{shadow_url}: {}", said.join("\n"));
+            assert!(matches!(result, Ok(Err(c)) if c == code), "{shadow_url}: {}", said.join("\n"));
             assert_has!(said.join("\n"), r"^✗ Reylo can't create a shadow database on shadow_url's server\n  [\s\S]+\n  Reylo checks its SQL on a shadow database before printing it\.\n  Check that the server is running and its role can create databases, or point shadow_url in \.reylo\.yaml at one that can\.\n\nNothing was changed\.$");
         }
         p.schema("create table users (id int primary key);");
@@ -16133,7 +16158,7 @@ fn reylo_run_refuses_a_file_that_is_not_there() {
         let url = format!("sqlite:{}", p.dir.join("prod.sqlitee").display());
         let items = [("create".to_string(), "create table audit (seen timestamp)".to_string())];
         let code = p.run(async |o, log| reylo_migrate::run_sql(&reylo_migrate::Options { url: url.clone(), ..o.clone() }, &items, log).await).await;
-        assert_eq!(code, 1, "{}", p.peek());
+        assert_eq!(code, 2, "{}", p.peek());
         assert_has!(p.output(), r"✗ There's no SQLite database at [^\n]*\n\nNothing was changed\.");
         assert!(!p.dir.join("prod.sqlitee").exists(), "a file was made");
     })

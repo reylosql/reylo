@@ -221,6 +221,8 @@ test("a codec parameter takes its codec's type alone, bound as the text or bytes
   // A SET's array binds as the Set the run time writes as MySQL's text.
   assert.deepEqual(encodeCodec("set:array", ["a", "c"], "tags", "mysql"), new Set(["a", "c"]));
   assert.equal(encodeCodec("decimal:number", 19.5, "price", "postgres"), "19.5");
+  // A number JavaScript writes with an exponent goes as its digits.
+  for (const [n, digits] of [[1e-7, "0.0000001"], [-1.25e-9, "-0.00000000125"], [1e21, "1000000000000000000000"], [1.5e22, "15000000000000000000000"]] as const) assert.equal(encodeCodec("decimal:number", n, "price", "clickhouse"), digits);
   // A Postgres numeric holds NaN and the infinities; a MySQL DECIMAL none, and MySQL reads the text NaN as 0.
   assert.equal(encodeCodec("decimal:number", NaN, "price", "postgres"), "NaN");
   for (const v of [NaN, Infinity, -Infinity]) assert.throws(() => encodeCodec("decimal:number", v, "price", "mysql"), new RegExp(`^TypeError: Parameter "price" is ${v}, which MySQL holds no value for\\.$`));
@@ -251,12 +253,55 @@ test("a codec parameter takes its codec's type alone, bound as the text or bytes
   // MySQL clips a TIME past its range without an error.
   refused("duration", Temporal.Duration.from({ hours: 839 }), /within ±838:59:59/, "mysql");
   refused("duration", Temporal.Duration.from({ hours: -838, minutes: -59, seconds: -59, milliseconds: -1 }), /within ±838:59:59/, "mysql");
-  // A part of a second Postgres and MySQL would round away.
-  const fine = Temporal.Instant.from("2026-10-20T08:00:00.123456789Z");
-  refused("instant", fine, /^Parameter "p" holds 2026-10-20T08:00:00\.123456789Z, a Temporal\.Instant past the microsecond, which Postgres would round\. Round it first/);
-  refused("datetime", Temporal.PlainDateTime.from("2026-10-20T10:00:00.0000001"), /past the microsecond, which MySQL would round/, "mysql");
-  refused("duration", Temporal.Duration.from("PT0.0000005S"), /a Temporal\.Duration past the microsecond/);
-  assert.equal(encodeCodec("time", Temporal.PlainTime.from("10:00:00.123456"), "t", "postgres"), "10:00:00.123456");
+  // A clock's time is finer than the database keeps, and is cut to it: Postgres would round it, up to `24:00:00` just before midnight.
+  const cut = (codec: Codec, v: unknown, dialect: "postgres" | "mysql" | "sqlserver" = "postgres") => encodeCodec(codec, v, "p", dialect);
+  assert.equal(cut("instant", Temporal.Instant.from("2026-10-20T08:00:00.123456789Z")), "2026-10-20T08:00:00.123456Z");
+  assert.equal(cut("datetime", Temporal.PlainDateTime.from("2026-10-20T10:00:00.9999999"), "mysql"), "2026-10-20T10:00:00.999999");
+  assert.equal(cut("time", Temporal.PlainTime.from("23:59:59.999999999")), "23:59:59.999999");
+  assert.equal(cut("duration", Temporal.Duration.from("PT1.0000015S")), "PT1.000001S");
+  assert.equal(cut("duration", Temporal.Duration.from("PT1.0000015S"), "mysql"), "0:00:01.000001");
+  assert.equal(cut("time", Temporal.PlainTime.from("10:00:00.123456")), "10:00:00.123456");
+  assert.equal(cut("datetime", Temporal.PlainDateTime.from("2026-10-20T10:00:00.1234567"), "sqlserver"), "2026-10-20T10:00:00.1234567");
+  assert.equal(cut("time", Temporal.PlainTime.from("10:00:00.123456789"), "sqlserver"), "10:00:00.1234567");
+  assert.equal(cut("zoned_datetime", Temporal.ZonedDateTime.from("2026-10-20T10:00:00.123456789+05:30[+05:30]"), "sqlserver"), "2026-10-20T10:00:00.1234567+05:30");
+});
+
+test("a datetimeoffset is a Temporal.ZonedDateTime in the offset it was written with, and a parameter keeps its offset or is refused", () => {
+  const datetimeoffset = { kind: "zoned_datetime", tick: "1/10000000", offset_only: true, label: "datetimeoffset" } as EngineType;
+  const codecs: Codecs = { zoned_datetime: "Temporal.ZonedDateTime" };
+  assert.equal(leafCodec(datetimeoffset, "sqlserver", codecs), "zoned_datetime");
+  assert.equal(leafCodec(datetimeoffset, "sqlserver", { instant: "Temporal.Instant" }), undefined);
+  assert.equal(renderType(datetimeoffset, "sqlserver", codecs), "Temporal.ZonedDateTime");
+  const text = "2026-10-20T10:00:00.1234567+05:30";
+  const at = decodeCodec("zoned_datetime", text, "placed_at") as { timeZoneId: string };
+  assert.ok(at instanceof Temporal.ZonedDateTime);
+  assert.equal(at.timeZoneId, "+05:30");
+  assert.equal(encodeCodec("zoned_datetime", at, "at", "sqlserver"), text);
+  // UTC is an offset of zero, and any other zone's name is more than the column keeps.
+  assert.equal(encodeCodec("zoned_datetime", Temporal.ZonedDateTime.from("2026-10-20T10:00:00[UTC]"), "at", "sqlserver"), "2026-10-20T10:00:00+00:00");
+  assert.throws(() => encodeCodec("zoned_datetime", Temporal.ZonedDateTime.from("2026-10-20T10:00:00[America/New_York]"), "at", "sqlserver"), /^TypeError: Parameter "at" is in the time zone America\/New_York, and its database keeps the offset alone: pass \.withTimeZone\(value\.offset\) to keep -04:00\.$/);
+  assert.throws(() => encodeCodec("zoned_datetime", (at as unknown as Temporal.ZonedDateTime).withCalendar("japanese"), "at", "sqlserver"), /^TypeError: Parameter "at" is in the calendar japanese, which its database keeps nothing of: pass \.withCalendar\("iso8601"\)\.$/);
+  assert.throws(() => decodeCodec("zoned_datetime", "2026-10-20T10:00:00", "placed_at"), /which no Temporal\.ZonedDateTime holds/);
+});
+
+test("ClickHouse: an IPv4 is ip-address's Address4 and an IPv6 its Address6, at every position", async () => {
+  const [v4, v6] = (["ipv4", "ipv6"] as const).map((format) => ({ kind: "string", format, label: format === "ipv4" ? "IPv4" : "IPv6" }) as EngineType);
+  const codecs: Codecs = { inet: "ip-address" };
+  assert.equal(renderType(v4!, "clickhouse", codecs), `import("ip-address").Address4`);
+  assert.equal(renderParamType(v6!, "clickhouse", false, undefined, codecs), `import("ip-address").Address6`);
+  assert.equal(renderType({ kind: "array", element: { type: v4! } } as EngineType, "clickhouse", codecs), `import("ip-address").Address4[]`);
+  assert.equal(renderType(v4!, "clickhouse", { inet: "string" }), "string");
+  // A Variant of the two is either, and of an address and other text neither.
+  const variant = (...members: EngineType[]) => ({ kind: "union", members, label: "Variant" }) as EngineType;
+  assert.equal(leafCodec(variant(v4!, v6!), "clickhouse", codecs), "inet:ip-address");
+  assert.equal(renderType(variant(v4!, v6!), "clickhouse", codecs), `import("ip-address").Address4 | import("ip-address").Address6`);
+  assert.equal(leafCodec(variant(v4!, { kind: "string", label: "String" } as EngineType), "clickhouse", codecs), undefined);
+  // Another database's text of such a format is no address.
+  assert.equal(leafCodec(v4!, "postgres", codecs), undefined);
+  const inet = await import("ip-address");
+  const mapped = decodeCodec("inet:ip-address", "::ffff:203.0.113.7", "ip", { inet }) as { address: string };
+  assert.ok(mapped instanceof inet.Address6);
+  assert.equal(encodeCodec("inet:ip-address", mapped, "ip", "clickhouse", { inet }), "::ffff:203.0.113.7");
 });
 
 test("a value whose class is a codec's type names its codec, and binds as a parameter of it on each database with a column of it", async () => {
@@ -266,6 +311,7 @@ test("a value whose class is a codec's type names its codec, and binds as a para
     time: { time: "Temporal.PlainTime" },
     datetime: { datetime: "Temporal.PlainDateTime" },
     instant: { instant: "Temporal.Instant" },
+    zoned_datetime: { zoned_datetime: "Temporal.ZonedDateTime" },
     duration: { duration: "Temporal.Duration" },
     "decimal:decimal.js": { decimal: "decimal.js" },
     "decimal:bignumber.js": { decimal: "bignumber.js" },
@@ -306,6 +352,7 @@ test("a value whose class is a codec's type names its codec, and binds as a para
   // MySQL keeps no instant, time of day or network address, and SQLite no column of any of these types: the value is named for the error.
   assert.equal(codecRuntime.bindingOf(Temporal.Instant.from("2026-10-20T10:00:00Z"), "mysql"), "a Temporal.Instant");
   assert.equal(codecRuntime.bindingOf(new Address4("10.0.0.0/8"), "mysql"), "a network address from ip-address");
+  assert.equal(codecRuntime.bindingOf(Temporal.ZonedDateTime.from("2026-10-20T10:00:00+05:30[+05:30]"), "postgres"), "a Temporal.ZonedDateTime");
   assert.equal(codecRuntime.bindingOf(new Decimal("1.5"), "sqlite"), "a Decimal from decimal.js");
   assert.deepEqual(codecRuntime.bindingOf(Temporal.Duration.from("PT1H"), "mysql"), { plan: "duration", type: CLASS_TYPES.duration!.mysql, kind: "text", cast: ["", ""] });
   // What no codec's class is binds as it is or is refused as it is.
@@ -435,9 +482,11 @@ test("a decimal library's class is a decimal's type at every position outside JS
   for (const [library, , type] of LIBRARIES) {
     const codecs: Codecs = { decimal: library };
     for (const [t, dialect] of [[pg("numeric"), "postgres"], [my("decimal"), "mysql"]] as const) assert.equal(leafCodec(t, dialect, codecs), `decimal:${library}`);
-    assert.equal(renderType(pg("numeric"), "postgres", codecs), `import("${library}").${type}`);
-    assert.equal(renderParamType(pg("numeric"), "postgres", false, undefined, codecs), `import("${library}").${type}`);
-    assert.equal(renderType(array(pg("numeric")), "postgres", codecs), `(import("${library}").${type} | null)[]`);
+    // bignumber.js's declarations export its class by name in only some versions and module formats.
+    const written = library === "bignumber.js" ? `import("reylo/module").Instance<typeof import("bignumber.js")>` : `import("${library}").${type}`;
+    assert.equal(renderType(pg("numeric"), "postgres", codecs), written);
+    assert.equal(renderParamType(pg("numeric"), "postgres", false, undefined, codecs), written);
+    assert.equal(renderType(array(pg("numeric")), "postgres", codecs), `(${written} | null)[]`);
     assert.deepEqual([...planLibraries({ array: { fields: { n: `decimal:${library}`, at: "instant" } } })], [library]);
   }
 });
@@ -517,7 +566,7 @@ test("run gives a decimal library's values and binds them back, on a real driver
 });
 
 test("a project whose js.codecs.decimal names a library types each decimal as its class and imports it into each module that holds one", { skip: pgLive }, async () => {
-  const own = await postgresDatabase("reylo_decimal_libs", "create table items (id int8 primary key, price numeric(30,10) not null, name text not null, fee money not null); insert into items values (1, 12345678901234567890.0123456789, 'a', 1234.5);");
+  const own = await postgresDatabase("reylo_decimal_libs", "create table items (id int8 primary key, price numeric(30,10) not null, name text not null, fee money not null); comment on column items.name is 'Not import(\"decimal.js\")'; insert into items values (1, 12345678901234567890.0123456789, 'a', 1234.5);");
   const root = (library: string, install: string[]) => {
     const dir = mkdtempSync(join(tmpdir(), "reylo-decimal-libs-"));
     writeFileSync(join(dir, "package.json"), "{}");
@@ -575,7 +624,11 @@ test("a project whose js.codecs.decimal names a library types each decimal as it
       ["big.js", ["big.js"], "js.codecs.decimal is big.js in the project file, which ships no types of its own: install @types/big.js beside it (npm install --save-dev @types/big.js)."],
     ] as const) {
       const bare = root(library, [...install]);
-      const got = (await transform(bare, { "get.sql": get }))["get.sql"]!.diagnostics;
+      // A column's comment that names the library's type asks for no install.
+      const { "get.sql": priced, "names.sql": named } = await transform(bare, { "get.sql": get, "names.sql": "select name from items" });
+      assert.match(named!.text, /Not import\("decimal\.js"\)/);
+      assert.deepEqual(named!.diagnostics, []);
+      const got = priced!.diagnostics;
       assert.deepEqual(got.map((d) => [d.messageText, d.code]), [[message, 11]]);
       await assert.rejects(sqlModule(join(bare, "get.sql"), get), (e: Error) => e.message === `${join(bare, "get.sql")}: ${message}`);
     }
@@ -646,6 +699,10 @@ test("a vector's typed array holds the floats the server stores, and a parameter
   // pgvector prints each float32 as its shortest text, which reads back as the stored float.
   const read = decodeCodec("vector:float32", [0.1, 1.5, -2], "embedding") as Float32Array;
   assert.ok(read instanceof Float32Array);
+  // Each is the float whose text it was, where the nearest to that text as a double is another: 7.038531e-26 is midway between two.
+  const [below, above] = new Float32Array(new Uint32Array([0x15ae43fd, 0x15ae43fe]).buffer);
+  assert.deepEqual([...(decodeCodec("vector:float32", [7.038531e-26, -7.038531e-26, 16777217, 0], "embedding") as Float32Array)], [below, -below!, 16777216, 0]);
+  assert.equal(Math.fround(7.038531e-26), above);
   assert.deepEqual([...read], [Math.fround(0.1), 1.5, -2]);
   const half = decodeCodec("vector:float16", [0.099975586, 1.5], "embedding") as Float16Array;
   assert.ok(half instanceof Float16Array);
@@ -912,6 +969,9 @@ test("ClickHouse: a decimal, a date and an instant take their codecs, declared, 
     await on(own.client).run(insert, { id: 2, price: 0.5, day: Temporal.PlainDate.from("2026-12-08"), at: Temporal.Instant.from("2026-12-08T10:00:00.5Z") });
     const stored = await (await own.client.query({ query: "SELECT toString(price) AS price, toString(day) AS day, toString(at) AS at FROM events WHERE id = 2", format: "JSONEachRow" })).json();
     assert.deepEqual(stored, [{ price: "0.5", day: "2026-12-08", at: "2026-12-08 10:00:00.500" }]);
+    // A small number goes in as it comes back.
+    const { query: small } = await codecModule(dir, "small", "SELECT {n:Decimal(38, 10)} AS n");
+    assert.deepEqual(await on(own.client).run(small, { n: 1e-7 }), { n: 1e-7 });
   } finally {
     for (const session of Session.opened()) await session.close();
     await own.drop();

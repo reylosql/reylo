@@ -95,7 +95,7 @@ jobs:
       - uses: dtolnay/rust-toolchain@stable
       # your migrations, or a schema file
       - run: psql "$DATABASE_URL" -v ON_ERROR_STOP=1 -f schema.sql
-      # each #[reylo::sql] reads the database as the crate compiles
+      # each #[reylo::sqlx::sql] reads the database as the crate compiles
       - run: cargo build
       - run: cargo test
 ```
@@ -271,6 +271,12 @@ Which entries Reylo reads depends on your URL (`direct_url` comes before `DATABA
 - **No URL set:** Reylo reads the newest compatible entry for each statement, so entries may come from different databases. A cached error counts only if no database accepted the statement.
 - **Unreachable server:** If a server's URL is unreachable, Reylo reads only the entries cached for that same database.
 - **Missing SQLite file:** Reylo tries that file's entry first, then the newest compatible entry from another path. If you pass `--url` to the CLI, it doesn't try other paths.
+
+To read only `reylo/.cache/`, even when your database is reachable, export `REYLO_OFFLINE=1`. It's the same variable for TypeScript and Rust. Set it in the process environment, not in `.env` or `.reylo.yaml`:
+
+```sh
+REYLO_OFFLINE=1 npm run build
+```
 
 A fresh host has no `reylo/.cache/`, since git ignores it. There, [run the build on a deploy dry run](https://reylo.dev/docs/deployment#build-before-migrate) instead.
 

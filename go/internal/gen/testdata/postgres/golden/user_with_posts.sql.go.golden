@@ -4,6 +4,7 @@ package db
 
 import (
 	"context"
+	"fmt"
 
 	"github.com/jackc/pgx/v5"
 )
@@ -57,7 +58,8 @@ func (q UserWithPostsQuery) Run(ctx context.Context, db DBTX) (*UserWithPostsRow
 	return reyloAtMostOne(rows, scanUserWithPostsRow)
 }
 
-// Queue adds the statement to a batch. Its result is there once the batch's results are closed.
+// Queue adds the statement to a batch. Its result is there once the batch's results are closed. pgx reads
+// the parameters as it sends the batch, so change nothing they point to before then.
 func (q UserWithPostsQuery) Queue(b *pgx.Batch) *Queued[*UserWithPostsRow] {
 	r := new(Queued[*UserWithPostsRow])
 	b.Queue(userWithPostsSQL, q.Email).Query(func(rows pgx.Rows) error {
@@ -69,6 +71,8 @@ func (q UserWithPostsQuery) Queue(b *pgx.Batch) *Queued[*UserWithPostsRow] {
 }
 
 func scanUserWithPostsRow(row pgx.CollectableRow) (r UserWithPostsRow, err error) {
-	err = row.Scan(&r.ID, reyloScanInto(&r.Profile, reyloParseJSON[UserWithPostsProfile]), reyloScanInto(&r.Posts, reyloParseJSON[[]UserWithPostsPost]))
+	if err = row.Scan(&r.ID, reyloScanInto(&r.Profile, reyloParseJSON[UserWithPostsProfile]), reyloScanInto(&r.Posts, reyloParseJSON[[]UserWithPostsPost])); err != nil {
+		err = fmt.Errorf("user_with_posts.sql: %w", err)
+	}
 	return
 }

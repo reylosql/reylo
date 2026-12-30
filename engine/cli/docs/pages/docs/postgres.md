@@ -117,7 +117,7 @@ In TypeScript, `.run()` returns the same value for a type on every driver. The e
 
 **Rust**
 
-In Rust, `#[reylo::sql]` writes these types:
+In Rust, `#[reylo::sqlx::sql]` writes these types:
 
 | SQL type | Rust |
 | --- | --- |
@@ -133,7 +133,7 @@ In Rust, `#[reylo::sql]` writes these types:
 | `timestamptz` | `jiff::Timestamp`, `chrono::DateTime<Utc>`, or `time::OffsetDateTime` |
 | `time` | `jiff::civil::Time`, `chrono::NaiveTime`, or `time::Time` |
 | `timetz` | sqlx's `PgTimeTz<jiff::civil::Time, jiff::tz::Offset>` |
-| `interval` | sqlx's `PgInterval` |
+| `interval` | `jiff::Span`, or sqlx's `PgInterval` with `chrono` or `time` |
 | `json`, `jsonb` | `serde_json::Value` |
 | `json`, `jsonb` a JSON Schema `CHECK` holds | sqlx's `Json` of what the schema admits |
 | JSON the statement builds (`jsonb_build_object`, `jsonb_agg`, `jsonb_object_agg`) | sqlx's `Json` of what it builds (`BTreeMap<String, V>` for `jsonb_object_agg`) |
@@ -568,11 +568,20 @@ A 4D point drops its M coordinate. For full precision, use `ST_AsGeoJSON` with 1
 
 Inside built JSON, put an aggregate beside plain columns wherever the `GROUP BY` allows it. With `group by 1`, or a select-list name, the object's values are `Json`.
 
+Postgres:
+
 ```sql
 select jsonb_build_object('name', u.name, 'orders', count(o.id)) as summary
 from users u
 left join orders o on o.user_id = u.id
 group by u.id
+```
+
+```ts
+// Params
+void
+// Returns
+{ summary: { name: string; orders: number } }[]
 ```
 
 **Aggregates over no rows**
@@ -601,9 +610,18 @@ A JSON null stays an item. Without a `group by`, the three aggregates return one
 
 Under `absent on null`, `json_object` leaves out its own null keys. A nested object keeps its nulls:
 
+Postgres:
+
 ```sql
 select json_object('name': name, 'email': email absent on null) as contact
 from users
+```
+
+```ts
+// Params
+void
+// Returns
+{ contact: { name: string; email?: string } }[]
 ```
 
 A null in an array stays, whichever you use:
@@ -628,10 +646,26 @@ From Postgres 16, `JSON_OBJECTAGG(tag : cost)` and `json[b]_object_agg_{strict,u
 
 Use the column as it is, and it keeps its schema's type. That includes views, subqueries, built JSON, whole rows, and parameters written to it.
 
+Postgres:
+
 ```sql
 insert into events (kind, payload)
 values (:kind, :payload)
 returning id
+```
+
+```ts
+// Params
+{
+  kind: "click" | "key";
+  payload: {
+    x?: number | bigint;
+    y?: number | bigint;
+    code?: string;
+  };
+}
+// Returns
+{ id: Id<bigint, "public.events.id"> }
 ```
 
 **Values read from the column**
@@ -639,6 +673,7 @@ returning id
 Read a value by literal keys and array indexes, and the schema types it. It's non-null where `required` and `minItems` guarantee it:
 
 ```sql
+-- Schema
 create extension if not exists pg_jsonschema;
 
 create table orders (
@@ -666,6 +701,8 @@ create table orders (
 );
 ```
 
+Postgres:
+
 ```sql
 select
   details['items'][0] as first_item,
@@ -674,11 +711,27 @@ select
 from orders
 ```
 
+```ts
+// Params
+void
+// Returns
+{
+  first_item: {
+    sku: string;
+    qty: number;
+    size: "S" | "M" | "L";
+  };
+  last_size: "S" | "M" | "L";
+  second_size: "S" | "M" | "L" | null;
+}[]
+```
+
 The `extract_path` functions, such as `jsonb_extract_path_text(details, 'items', '0', 'sku')`, are typed the same way.
 
 On a `json` column, a path to an optional key is `Json`. The column keeps both copies of a repeated key, and a path can read the one the check didn't validate. To keep the type, chain `->` or use `jsonb`:
 
 ```sql
+-- Schema
 create extension if not exists pg_jsonschema;
 
 create table imports (
@@ -695,19 +748,37 @@ create table imports (
 );
 ```
 
+Postgres:
+
 ```sql
 select raw #> '{shop,region}' as by_path,
   raw -> 'shop' -> 'region' as by_arrows
 from imports
 ```
 
+```ts
+// Params
+void
+// Returns
+{ by_path: Json; by_arrows: "eu" | "us" | null }[]
+```
+
 **Where it doesn't**
 
 Most other uses are typed `Json`, such as a key given as a parameter, another expression on the column, or a column under a `union`.
 
+Postgres:
+
 ```sql
 select payload || '{"seen": true}' as merged, to_jsonb(kind) as k
 from events
+```
+
+```ts
+// Params
+void
+// Returns
+{ merged: Json; k: Json }[]
 ```
 
 **Changing a JSON Schema check**
@@ -740,6 +811,8 @@ The inferred types stay the same. Switching an existing column to a domain rewri
 
 Text, numbers, booleans, and `null` you write into JSON are typed as themselves. A `numeric` like `1.50` is still a `string`.
 
+Postgres:
+
 ```sql
 select jsonb_build_object(
   'kind', 'daily',
@@ -750,9 +823,25 @@ select jsonb_build_object(
 from orders
 ```
 
+```ts
+// Params
+void
+// Returns
+{
+  report: {
+    kind: "daily";
+    version: 2;
+    final: true;
+    orders: number;
+  };
+}
+```
+
 **Through a `with` query or a subquery**
 
 JSON built in a `with` query or subquery keeps its type when selected, nested, or defaulted with `coalesce(…, '[]')`. Through a `union`, or a `*` over a join that merges columns with `using`, it becomes `Json`.
+
+Postgres:
 
 ```sql
 with totals as (
@@ -765,9 +854,18 @@ from users u
 join totals t on t.user_id = u.id
 ```
 
+```ts
+// Params
+void
+// Returns
+{ name: string; totals: string[] }[]
+```
+
 **Through a `case` or `coalesce`**
 
 A `case` or `coalesce` whose values all build JSON infers a union of their shapes. A `null` branch or a missing `else` makes it nullable. Mixing in a stored or literal JSON value leaves it `Json`.
+
+Postgres:
 
 ```sql
 select u.name,
@@ -782,6 +880,16 @@ select u.name,
     jsonb_build_object('joined', u.created_at)
   ) as activity
 from users u
+```
+
+```ts
+// Params
+void
+// Returns
+{
+  name: string;
+  activity: { last_order: string } | { joined: string };
+}[]
 ```
 
 Reylo reads these JSON Schema validators, each by the keywords and draft it enforces:
@@ -895,6 +1003,8 @@ select o.id, u as buyer, point(1.5, -2) as pin
 from orders o
 join users u on u.id = o.user_id
 ```
+
+Fields are matched by name, so two databases can declare a type's fields in a different order. Restart your app after a migration that reorders them.
 
 Two fields of one row can't share a name, since JavaScript keeps only one of them. Rename one.
 
@@ -1128,19 +1238,41 @@ A parameter accepts `null` in two places. Such a parameter is optional in `.run(
 
 A cast to `nullable(type)` makes the parameter that type or `null`.
 
+Postgres:
+
 ```sql
 select id, name
 from users
 where role = coalesce(:role::nullable(user_role), role)
 ```
 
+```ts
+// Params
+{ role?: "admin" | "member" | null }
+// Returns
+{ id: Id<number, "public.users.id">; name: string }[]
+```
+
 **Written to a nullable column**
 
 Written directly into a column that accepts `NULL`, with no cast. A column accepts it unless it's `NOT NULL`, its domain is `not null`, or a `check (… is not null)` covers it. It also refuses `NULL` if that makes a `NOT NULL` generated column `NULL`, like `nu + 1`.
 
+Postgres:
+
 ```sql
 insert into orders (user_id, total, ships_on)
 values (:user_id, :total, :ships_on)
+```
+
+```ts
+// Params
+{
+  user_id: Id<number, "public.users.id">;
+  total: string;
+  ships_on?: string | null;
+}
+// Returns
+void
 ```
 
 Any other cast sets the parameter's whole type, so `:email::text` never accepts `null`. Neither `coalesce` nor a null test makes a parameter nullable. A `nullable(…)` parameter written to a column that refuses `null` is an error.
@@ -1566,6 +1698,8 @@ Each recipe replaces application code with one statement.
 
 To write each column only where it's still null, use `coalesce` in one statement. Two callers can't overwrite each other, and `returning` says what the row holds now:
 
+Postgres:
+
 ```sql
 update orders
 set ships_on = coalesce(ships_on, :ships_on::date),
@@ -1574,9 +1708,26 @@ where id = :id and (ships_on is null or receipt is null)
 returning id, ships_on, receipt
 ```
 
+```ts
+// Params
+{
+  ships_on: string;
+  receipt: Uint8Array;
+  id: Id<number | bigint | string, "public.orders.id">;
+}
+// Returns
+{
+  id: Id<bigint, "public.orders.id">;
+  ships_on: string;
+  receipt: Uint8Array;
+} | null
+```
+
 ### Buckets with no gaps
 
 To count by day with a row for each empty day, join a `generate_series` to the counts:
+
+Postgres:
 
 ```sql
 select
@@ -1591,6 +1742,13 @@ left join orders o
   on o.placed_at >= day and o.placed_at < day + '1 day'
 group by day
 order by day
+```
+
+```ts
+// Params
+{ from: string; to: string }
+// Returns
+{ day: string; orders: number }[]
 ```
 
 ### An enum's labels as a type

@@ -67,7 +67,7 @@ Dates and times are ISO 8601 strings, never a `Date`, so they keep [full precisi
 | `timestamptz` | `jiff::Timestamp`, `chrono::DateTime<Utc>`, or `time::OffsetDateTime` |
 | `time` | `jiff::civil::Time`, `chrono::NaiveTime`, or `time::Time` |
 | `timetz` | sqlx's `PgTimeTz<jiff::civil::Time, jiff::tz::Offset>` |
-| `interval` | sqlx's `PgInterval` |
+| `interval` | `jiff::Span`, or sqlx's `PgInterval` with `chrono` or `time` |
 | `json`, `jsonb` | `serde_json::Value`, or sqlx's `Json` of a struct |
 | `bytea` | `Vec<u8>` |
 | `inet`, `cidr` | `ipnetwork::IpNetwork`, or `ipnet::IpNet` |
@@ -127,7 +127,7 @@ Dates and times are ISO 8601 strings, never a `Date`, so they keep [full precisi
 | `DATE` | `jiff::civil::Date`, `chrono::NaiveDate`, or `time::Date` |
 | `DATETIME` | `jiff::civil::DateTime`, `chrono::NaiveDateTime`, or `time::PrimitiveDateTime` |
 | `TIMESTAMP` | `jiff::Timestamp`, `chrono::DateTime<Utc>`, or `time::OffsetDateTime` |
-| `TIME` | sqlx's `MySqlTime` |
+| `TIME` | `jiff::SignedDuration`, or sqlx's `MySqlTime` with `chrono` or `time` |
 | `JSON` | `serde_json::Value`, or sqlx's `Json` of a struct |
 | `BINARY`, `VARBINARY`, `BLOB` | `Vec<u8>` |
 | `BIT` wider than 1 | `u64` |
@@ -1745,7 +1745,7 @@ On Postgres, writing `where id = any(:ids)` without a cast types each element wi
 
 ## Bulk inserts
 
-Use [structured parameters](/docs/typescript/inference#structured-parameters) for shorter bulk inserts on Postgres, MySQL, and SQLite. For JSON Schema validation or SQL Server, pass the rows as one [JSON parameter](/docs/typescript/inference#json-parameters):
+Insert an array of objects with one query:
 
 <InferenceCard>
 
@@ -1753,14 +1753,13 @@ Use [structured parameters](/docs/typescript/inference#structured-parameters) fo
 with input as (
   select :users::jsonb('{
     "type": "array",
-    "maxItems": 1000,
     "items": {
       "type": "object",
       "properties": {
         "name": { "type": "string" },
-        "email": { "type": ["string", "null"], "format": "email" }
+        "email": { "type": ["string", "null"] }
       },
-      "required": ["name"]
+      "required": ["name", "email"]
     }
   }') as users
 )
@@ -1775,14 +1774,13 @@ insert into users (name, email)
 with input as (
   select :users::json('{
     "type": "array",
-    "maxItems": 1000,
     "items": {
       "type": "object",
       "properties": {
         "name": { "type": "string" },
-        "email": { "type": ["string", "null"], "format": "email" }
+        "email": { "type": ["string", "null"] }
       },
-      "required": ["name"]
+      "required": ["name", "email"]
     }
   }') as users
 )
@@ -1797,14 +1795,13 @@ from input, json_table(input.users, '$[*]' columns (
 with input as (
   select :users::json('{
     "type": "array",
-    "maxItems": 1000,
     "items": {
       "type": "object",
       "properties": {
         "name": { "type": "string" },
-        "email": { "type": ["string", "null"], "format": "email" }
+        "email": { "type": ["string", "null"] }
       },
-      "required": ["name"]
+      "required": ["name", "email"]
     }
   }') as users
 )
@@ -1814,19 +1811,17 @@ from input, json_each(input.users) as u
 returning id
 ```
 
-
 ```sql file="create_users.sql" dialect="sqlserver"
 with input as (
   select @users::json('{
     "type": "array",
-    "maxItems": 1000,
     "items": {
       "type": "object",
       "properties": {
         "name": { "type": "string" },
-        "email": { "type": ["string", "null"], "format": "email" }
+        "email": { "type": ["string", "null"] }
       },
-      "required": ["name"]
+      "required": ["name", "email"]
     }
   }') as users
 )

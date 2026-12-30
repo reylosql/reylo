@@ -1,20 +1,21 @@
-//! `reylo generate:typescript`: every `.sql` file the paths name, written into one TypeScript
-//! module of an export each, using the same module emitter (`crate::ts_module`) as every JS
-//! bundler and the same TypeScript type renderer (`crate::typescript`) as `reylo analyze`.
+//! The live and cached statement reader shared by the built-in generators, and the TypeScript
+//! generator, which uses the same module emitter (`crate::ts_module`) as every JS bundler and
+//! the same TypeScript type renderer (`crate::typescript`) as `reylo analyze`.
 
 use crate::analyze::{Lease, Session, SessionKey, Sessions};
 use crate::ts_module::{compiled_text, marks_of, module_imports, module_libraries, place, raw_argument, ModuleInput};
-use crate::ts_packages::{geojson_types_problem, library_problem, normalize_path, package_dir_or_self, relative_posix};
+use crate::ts_packages::{geojson_types_problem, library_problem, normalize_path, own_temporal, package_dir_or_self, relative_posix};
 use crate::ts_pieces::{module_statement, FORMAT};
 use crate::typescript::{
     analysis_with_bases, cardinality_type, export_name, full_doc_comment, full_module_types, items, js_string,
-    leading_comment, reylo_import, standard_query, statement_after, strip_comments, without_mark, TypeOptions, RESERVED, UNTYPED,
+    leading_comment, lib_references, reylo_import, standard_query, statement_after, strip_comments, without_mark, TypeOptions, RESERVED, UNTYPED,
 };
 use reylo_build::generate::{cacheable, forget_entry, matching, needs_recheck, newest_entry, rank, read_entry, write_entry};
 use reylo_engine::project::{self, Project};
 use reylo_engine::{Failure, Program};
 use reylo_engine_core::dialect::Dialect;
 use reylo_migrate::commands::paint;
+use reylo_migrate::terminal::Stream;
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::{BTreeMap, HashMap, HashSet};
@@ -39,7 +40,8 @@ expanded by Reylo.
 
 The module imports reylo's run time and needs no build step or content mapper.
 Run its queries on the adapter for your driver, such as reylo/adapters/pg.
-Exits with 1 when any statement fails, writing nothing.";
+Exits with 1 when any statement fails, and with 2 when the database can't be
+reached and reylo/.cache/ holds no analysis from before. Either writes nothing.";
 
 /// The first line of the file the generator writes, checked before overwriting an existing file.
 const MARK: &str = "// Written by `reylo generate:typescript`";
@@ -47,7 +49,7 @@ const MARK: &str = "// Written by `reylo generate:typescript`";
 const OLD_MARKS: [&str; 2] = ["// Written by `reylo generate -g typescript`", "// Written by `reylo generate typescript`"];
 
 /// `reylo generate:typescript`, from `engine/cli/src/lib.rs`.
-pub(crate) fn run(paths: &[String], out: Option<&str>, url: Option<&str>) -> i32 {
+pub(crate) fn run_typescript(paths: &[String], out: Option<&str>, url: Option<&str>) -> i32 {
     if paths.is_empty() {
         return usage("name the .sql files, the directories or a glob to read, as 'src/**/*.sql'");
     }
@@ -78,12 +80,25 @@ pub(crate) fn run(paths: &[String], out: Option<&str>, url: Option<&str>) -> i32
             }
             0
         }
-        Err(errors) => {
+        Err(Stopped { errors, unreachable }) => {
             for line in errors {
-                eprintln!("{} {line}", paint("bold red", "✗"));
+                eprintln!("{} {line}", Stream::Stderr.paint("bold red", "✗"));
             }
-            1
+            if unreachable { 2 } else { 1 }
         }
+    }
+}
+
+/// What stopped a generation: each message, and whether a database gave no answer for one of them,
+/// where the command exits with 2.
+pub(crate) struct Stopped {
+    pub(crate) errors: Vec<String>,
+    pub(crate) unreachable: bool,
+}
+
+impl From<Vec<String>> for Stopped {
+    fn from(errors: Vec<String>) -> Stopped {
+        Stopped { errors, unreachable: false }
     }
 }
 
@@ -92,7 +107,7 @@ fn usage(message: &str) -> i32 {
     2
 }
 
-fn named_url(url: &str, cwd: &Path) -> Result<String, String> {
+pub(crate) fn named_url(url: &str, cwd: &Path) -> Result<String, String> {
     let Some(dialect) = project::dialect_of(url) else {
         return Err("--url names no database Reylo reads: it reads postgres://, postgresql://, mysql://, sqlserver://, file: and sqlite: URLs, SQL Server's ADO.NET connection strings (Server=…;Database=…), and for ClickHouse clickhouse+http:// or clickhouse+https://".into());
     };
@@ -116,8 +131,8 @@ struct GeneratedQuery {
     geojson: bool,
 }
 
-/// Pooled database sessions + project cache for one `reylo generate:typescript` run.
-struct Runner {
+/// Pooled database sessions and project cache for one run of a built-in generator.
+pub(crate) struct Runner {
     cwd: PathBuf,
     env: HashMap<String, String>,
     given_url: Option<String>,
@@ -128,6 +143,8 @@ struct Runner {
     /// ([`Lease`]). Every other query lets it go ([`query_of`]).
     lease: Option<(SessionKey, Lease)>,
     warned_unverified: HashSet<String>,
+    /// Whether a query's database gave no answer, and the cache held none for it.
+    pub(crate) unreachable: bool,
 }
 
 /// A schema read never outlives the session that read it.
@@ -138,16 +155,16 @@ struct Cached {
 }
 
 impl Runner {
-    fn new(cwd: PathBuf, given_url: Option<String>) -> Self {
+    pub(crate) fn new(cwd: PathBuf, given_url: Option<String>) -> Self {
         let env: HashMap<String, String> = std::env::vars_os()
             .map(|(k, v)| (k.to_string_lossy().into_owned(), v.to_string_lossy().into_owned()))
             .collect();
-        Runner { cwd, env, given_url, projects: HashMap::new(), sessions: Sessions::default(), lease: None, warned_unverified: HashSet::new() }
+        Runner { cwd, env, given_url, projects: HashMap::new(), sessions: Sessions::default(), lease: None, warned_unverified: HashSet::new(), unreachable: false }
     }
 }
 
 /// Generates the single TypeScript module for `inputs` at `out`, returning `Ok(changed)`.
-async fn generate(inputs: &[String], out: &Path, base: &Path, url: Option<&str>) -> Result<bool, Vec<String>> {
+async fn generate(inputs: &[String], out: &Path, base: &Path, url: Option<&str>) -> Result<bool, Stopped> {
     let found = reylo_build::files::gather(inputs, base)?;
     let mut errors: Vec<String> = Vec::new();
     let mut named: BTreeMap<String, PathBuf> = BTreeMap::new();
@@ -167,7 +184,7 @@ async fn generate(inputs: &[String], out: &Path, base: &Path, url: Option<&str>)
         }
     }
     if !errors.is_empty() {
-        return Err(errors);
+        return Err(errors.into());
     }
 
     let mut runner = Runner::new(base.to_path_buf(), url.map(str::to_string));
@@ -180,7 +197,7 @@ async fn generate(inputs: &[String], out: &Path, base: &Path, url: Option<&str>)
     }
     runner.lease = None;
     if !errors.is_empty() {
-        return Err(errors);
+        return Err(Stopped { errors, unreachable: runner.unreachable });
     }
 
     let decimal_imports: HashSet<&str> = queries
@@ -189,7 +206,7 @@ async fn generate(inputs: &[String], out: &Path, base: &Path, url: Option<&str>)
         .filter(|i| i.starts_with("import ReyloDecimal "))
         .collect();
     if decimal_imports.len() > 1 {
-        return Err(vec!["the queries' projects name different decimal libraries in js.codecs.decimal: generate each project's queries into a file of its own".into()]);
+        return Err(vec!["the queries' projects name different decimal libraries in js.codecs.decimal: generate each project's queries into a file of its own".into()].into());
     }
 
     let out_dir = out.parent().unwrap_or(base);
@@ -214,7 +231,7 @@ async fn generate(inputs: &[String], out: &Path, base: &Path, url: Option<&str>)
     }
     if !problems.is_empty() {
         let out_shown = relative_posix(base, out);
-        return Err(problems.into_iter().map(|p| format!("{out_shown}: {p}")).collect());
+        return Err(problems.into_iter().map(|p| format!("{out_shown}: {p}")).collect::<Vec<_>>().into());
     }
 
     let out_pkg = package_dir_or_self(out_dir, &runner.env);
@@ -238,9 +255,18 @@ async fn generate(inputs: &[String], out: &Path, base: &Path, url: Option<&str>)
     }
     let mut lines: Vec<String> = vec![
         format!("{MARK} from {}: edit the queries and run it again, never this file.", from.join(", ")),
-        r#"import * as reylo from "reylo/module";"#.to_string(),
-        reylo_import(&all_type_refs),
     ];
+    let libs = lib_references(&all_type_refs, own_temporal(out_dir));
+    if !libs.is_empty() {
+        // A TypeScript older than these libs refuses a reference to one, where the project declares
+        // what they hold itself. The refusal is ignored, and with it any on the next line that is no
+        // comment, so that line is an empty one.
+        lines.push("// @ts-ignore: before TypeScript 6, declare these globals in your project".to_string());
+        lines.extend(libs);
+        lines.push("export {};".to_string());
+    }
+    lines.push(r#"import * as reylo from "reylo/module";"#.to_string());
+    lines.push(reylo_import(&all_type_refs));
     for imp in unique_imports {
         lines.push(imp.to_string());
     }
@@ -249,10 +275,23 @@ async fn generate(inputs: &[String], out: &Path, base: &Path, url: Option<&str>)
     }
     lines.push(String::new());
     let text = lines.join("\n");
-    write_output(out, &text, &relative_posix(base, out))
+    Ok(write_output(out, &text, &relative_posix(base, out))?)
 }
 
 async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path) -> Result<GeneratedQuery, Vec<String>> {
+    let any = |_: Dialect| Ok(());
+    read(runner, any, file, base, |project, dialect, sql, analysis| typescript(project, dialect, sql, analysis, name, file, base)).await
+}
+
+/// Reads one `.sql` file's analysis, live or from `reylo/.cache/`, and renders it. `accepts` says
+/// whether the generator writes code for a dialect, asked before its database is reached.
+pub(crate) async fn read<T>(
+    runner: &mut Runner,
+    accepts: impl Fn(Dialect) -> Result<(), String>,
+    file: &Path,
+    base: &Path,
+    render: impl FnOnce(&Project, Dialect, String, Value) -> Result<T, Vec<String>>,
+) -> Result<T, Vec<String>> {
     // The connection the last query analyzed through passes to this one only where this one reads
     // the same database, and back to the runner only from a query that analyzed its statement
     // through it and is written: one that finds its statement cached or reads no database lets it
@@ -270,15 +309,17 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path) -> 
     // Extract project settings we need before mutably borrowing `runner.sessions`.
     let project_root = project.root.clone();
     let package = project.package.clone();
-    let project_file_shown = project.file.as_deref().map(|f| relative_posix(base, f)).unwrap_or_else(|| ".reylo.yaml".into());
     let cache_dir = project.home().map_err(|msg| vec![format!("{where_file}: {msg}")])?.join(".cache");
-    let options = TypeOptions::new(&project.config);
-    let strict_params = project.strict_params();
-    let sqlcommenter = project.config.sqlcommenter.unwrap_or(true);
-    let has_geometry_codec = project.config.js.codecs.geometry.is_some();
+    let accepted = |dialect: Dialect| accepts(dialect).map_err(|why| vec![format!("{where_file}: {why}")]);
     let url_runs_command = project.url_runs_command();
-    let missing_url = project.missing_url();
     let require_live = project.require_live().map_err(|msg| vec![format!("{where_file}: {msg}")])?;
+    // Not sqlx's own switch, which says nothing of a build in TypeScript.
+    let offline = if runner.given_url.is_some() { None } else { project.offline(&["REYLO_OFFLINE"]).map_err(|msg| vec![format!("{where_file}: {msg}")])? };
+    let (no_url, missing_url) = match offline {
+        Some(name) => (format!("offline ({name} in the environment)"), project::missing_offline(name, &relative_posix(&project_root, &cache_dir))),
+        None => ("no database URL is set".to_string(), project.missing_url()),
+    };
+    let named = offline.and_then(|_| project.unread_dialect());
     // A command the URL runs may take a while, and wait on a person.
     if url_runs_command && runner.given_url.is_none() {
         carried = None;
@@ -286,6 +327,9 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path) -> 
 
     let (resolved_url, url_source, given) = if let Some(u) = &runner.given_url {
         (Some(u.clone()), "--url".to_string(), true)
+    } else if offline.is_some() {
+        // Left unread, so that no command in `direct_url` runs.
+        (None, String::new(), false)
     } else {
         match project.analysis_url() {
             Ok(Some((u, src))) if !u.is_empty() => (Some(u), src, false),
@@ -299,10 +343,11 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path) -> 
         None if require_live => return Err(vec![format!("{where_file}: REYLO_REQUIRE_LIVE=1: {missing_url}")]),
         None => {
             carried = None;
-            let Some((d, entry)) = offline_any_dialect(&cache_dir, &sql) else {
+            let Some((d, entry)) = offline_any_dialect(&cache_dir, &sql, named) else {
                 return Err(vec![format!("{where_file}: {missing_url}")]);
             };
-            warn_unverified(&mut runner.warned_unverified, "no database URL is set", &project_root, &cache_dir, &entry);
+            accepted(d)?;
+            warn_unverified(&mut runner.warned_unverified, &no_url, &project_root, &cache_dir, &entry);
             (d, entry["analysis"].clone())
         }
         Some(url) => {
@@ -315,6 +360,7 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path) -> 
                     return Err(vec![format!("{where_file}: Cannot read the SQLite URL {url} ({url_source}): {why}.")]);
                 }
             }
+            accepted(dialect)?;
             let session_key = SessionKey::new(url.clone(), dialect, &url_base, project, given);
             // Another database's connection is let go before this one's session opens.
             let mut lease = carried.take().filter(|(leased, _)| *leased == session_key).map_or_else(Lease::default, |(_, lease)| lease);
@@ -443,26 +489,45 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path) -> 
                     }
                 }
             };
+            let opened = cached.opened.is_ok();
             // A query that analyzed passes its connection on, until the window is done.
             carried = (analyzed && lease.continues()).then_some((session_key, lease));
             match analysis_result {
                 Ok(val) => (dialect, val),
                 Err(Failure::Unreachable(why)) if require_live => {
+                    runner.unreachable = true;
                     let reason = cannot_connect(dialect, &url, &url_base, &url_source, &why);
                     return Err(vec![format!("{where_file}: REYLO_REQUIRE_LIVE=1: {reason}")]);
                 }
                 Err(Failure::Unreachable(why)) => {
                     match offline_fallback(runner, &cache_dir, &project_root, dialect, &url, &url_base, &url_source, given, &sql, &where_file, &why) {
                         Ok(val) => (dialect, val),
-                        Err(err) => return Err(vec![err]),
+                        Err(err) => {
+                            runner.unreachable = true;
+                            return Err(vec![err]);
+                        }
                     }
                 }
-                Err(other) => return Err(vec![format!("{where_file}: {other}")]),
+                Err(other) => {
+                    runner.unreachable |= !opened || other.unreachable();
+                    return Err(vec![format!("{where_file}: {other}")]);
+                }
             }
         }
     };
 
     let analysis = analysis_with_bases(&raw_analysis);
+    let project = runner.projects[dir].as_ref().expect("resolved above");
+    let query = render(project, dialect, sql, analysis)?;
+    runner.lease = carried;
+    Ok(query)
+}
+
+fn typescript(
+    project: &Project, dialect: Dialect, sql: String, analysis: Value,
+    name: &str, file: &Path, base: &Path,
+) -> Result<GeneratedQuery, Vec<String>> {
+    let where_file = relative_posix(base, file);
     if let Some(d) = items(&analysis["diagnostics"]).iter().find(|d| matches!(d["code"].as_u64(), Some(20 | 21))) {
         return Err(vec![format!("{where_file}: {}", d["message"].as_str().unwrap_or_default())]);
     }
@@ -471,6 +536,13 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path) -> 
         return Err(vec![format!("{where_file}:{}: {}", place(&sql, start), d["message"].as_str().unwrap_or_default())]);
     }
 
+    let dir = file.parent().unwrap_or(base);
+    let project_root = &project.root;
+    let project_file_shown = project.file.as_deref().map(|f| relative_posix(base, f)).unwrap_or_else(|| ".reylo.yaml".into());
+    let options = TypeOptions::new(&project.config);
+    let strict_params = project.strict_params();
+    let sqlcommenter = project.config.sqlcommenter.unwrap_or(true);
+    let has_geometry_codec = project.config.js.codecs.geometry.is_some();
     let (params, placeholders): (Vec<String>, Vec<(String, usize, usize)>) = if dialect == Dialect::Mysql {
         let p_names: Vec<String> = items(&analysis["params"]).iter().map(|p| p["name"].as_str().unwrap_or_default().to_string()).collect();
         let order = items(&analysis["rewritten"]["order"]);
@@ -503,7 +575,7 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path) -> 
 
     let compiled = compiled_text(&analysis);
     let marks = marks_of(&analysis, &compiled, dialect);
-    let source = relative_posix(&project_root, file);
+    let source = relative_posix(project_root, file);
     let input = ModuleInput {
         analysis: &analysis,
         raw: &sql,
@@ -588,7 +660,6 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path) -> 
             .any(|t| strip_comments(t, false).contains(r#"import("geojson")"#));
 
     let type_list = vec![types.params, types.row, types.columns.unwrap_or_default(), count];
-    runner.lease = carried;
     Ok(GeneratedQuery {
         text: export_lines.join("\n"),
         types: type_list,
@@ -645,12 +716,17 @@ fn statement_key(dialect: Dialect, sql: &str) -> String {
     sha256_hex(&payload)[..32].to_string()
 }
 
-fn offline_any_dialect(cache_dir: &Path, sql: &str) -> Option<(Dialect, Value)> {
+/// The entry a build with no URL reads: the best of any database's, and of those that typed the
+/// statement, one of the dialect `named`, the URL's that an offline build leaves unread.
+fn offline_any_dialect(cache_dir: &Path, sql: &str, named: Option<Dialect>) -> Option<(Dialect, Value)> {
     let queries_dir = cache_dir.join("queries");
     [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql, Dialect::Clickhouse, Dialect::Sqlserver]
         .into_iter()
         .filter_map(|dialect| Some((dialect, newest_entry(&queries_dir, &statement_key(dialect, sql))?)))
-        .max_by_key(|(_, entry)| rank(entry))
+        .max_by_key(|(dialect, entry)| {
+            let (typed, at) = rank(entry);
+            (typed, Some(*dialect) == named, at)
+        })
 }
 
 fn cache_server_id(dialect: Dialect, url: &str, base: &Path) -> String {

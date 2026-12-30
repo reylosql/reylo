@@ -2,8 +2,8 @@
 // the runtime hook — and one cache they share: `reylo/.cache/` in the project
 // file, one entry per statement and server. The cache is only for speed. An entry records the
 // current and previous schemas; while the database answers, an unseen schema is analyzed live,
-// and while it does not, or no URL names it, the entries are used as they are, so a build that
-// cannot reach the database runs on what an earlier type check or build wrote.
+// and while it does not, no URL names it, or `REYLO_OFFLINE` is on, the entries are used as they are,
+// so a build that cannot reach the database runs on what an earlier type check or build wrote.
 import { existsSync, mkdirSync, readdirSync, readFileSync, renameSync, rmdirSync, rmSync, statSync, writeFileSync } from "node:fs";
 import { createHash } from "node:crypto";
 import { dirname, join, relative } from "node:path";
@@ -431,10 +431,11 @@ export class Session {
     const project = options.project && !options.project.error ? options.project : this.project;
     if (this.project.error) return { ok: false, message: this.project.error, code: DIAGNOSTIC.project };
     const canRead = options.store !== false && !options.force;
-    // With no URL, `reylo/.cache/` answers as it does where the database cannot be reached (the dialect
+    // With no URL, or offline, `reylo/.cache/` answers as it does where the database cannot be reached (the dialect
     // is the one its entries record, src/project.ts), and a statement it lacks needs a URL.
     if (!this.project.url) {
       if (project.requireLive) return { ok: false, message: `REYLO_REQUIRE_LIVE=1: ${project.missingUrl}`, code: DIAGNOSTIC.noDatabase };
+      if (project.offline && this.#engine instanceof MissingEngine) return { ok: false, message: this.#engine.message, code: DIAGNOSTIC.project };
       const hit = canRead && !(this.#engine instanceof MissingEngine) ? this.#offlineEntry(sql) : undefined;
       return hit ? { ok: true, analysis: hit.entry.analysis, source: "cache", entry: hit.file, unverified: this.#unverified(hit.entry, undefined, project) } : { ok: false, message: project.missingUrl, code: DIAGNOSTIC.noDatabase };
     }
@@ -624,6 +625,7 @@ export class Session {
 
   /** Reads the schema's fingerprint again now, however recent the last read; whether it changed. */
   async recheck(): Promise<boolean> {
+    if (!this.project.url) return false;
     const before = this.#schema?.value;
     // A forced check must start after the analysis that requested it, not join an older read.
     if (this.#schemaPending) await this.#schemaPending;
@@ -636,7 +638,7 @@ export class Session {
    * (`Outcome.unverified`): why the database was not asked, and the day the entry was written.
    */
   #unverified(entry: Entry, why?: string, project = this.project): string {
-    const found = this.project.url ? this.cannotConnect(why, project) : "no database URL is set";
+    const found = this.project.url ? this.cannotConnect(why, project) : this.project.offline ? "offline (REYLO_OFFLINE in the environment)" : "no database URL is set";
     const at = entry.analyzedAt ?? entry.at;
     const date = new Date(at);
     const day = Number.isFinite(date.getTime()) ? `, analyzed ${date.toISOString().slice(0, 10)}` : "";

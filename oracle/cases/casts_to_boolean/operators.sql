@@ -1,0 +1,1 @@
+select not alarm as n, alarm and true as a, alarm or false as o, alarm is true as sure, not booked as b, not (id = 1) as known, json_build_object('n', not alarm, 'known', not (id = 1)) as j from rooms

@@ -5,6 +5,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"fmt"
 )
 
 const codeByCodeSQL = `select id, code from codes where code = @p_1`
@@ -30,6 +31,8 @@ func (q CodeByCodeQuery) Run(ctx context.Context, db DBTX) (*CodeByCodeRow, erro
 }
 
 func scanCodeByCodeRow(rows *sql.Rows) (r CodeByCodeRow, err error) {
-	err = rows.Scan(&r.ID, &r.Code)
+	if err = rows.Scan(&r.ID, &r.Code); err != nil {
+		err = fmt.Errorf("code_by_code.sql: %w", err)
+	}
 	return
 }

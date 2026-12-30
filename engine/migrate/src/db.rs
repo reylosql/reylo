@@ -90,12 +90,22 @@ pub enum Db {
     Host(Box<dyn Session>),
 }
 
+/// Why no connection to a database could be opened, which is no answer of the database's whatever
+/// the reason ([`reylo_engine::Failure::unreachable`]).
+#[cfg(feature = "cli")]
+fn unopened(failure: reylo_engine::Failure) -> Error {
+    Error::unreachable(failure.to_string())
+}
+
 #[cfg(feature = "cli")]
 pub(crate) fn sqlserver_error(e: tiberius::error::Error) -> Error {
+    // SQL Server ends the connection after an error of severity 20 or more, as a shutdown's.
+    let lost = reylo_engine::clients::tiberius::lost(&e) || matches!(&e, tiberius::error::Error::Server(t) if t.class() >= 20);
     match e {
         tiberius::error::Error::Server(t) => Error { message: t.message().to_string(), code: Some(t.code().to_string()), fields: None },
         other => Error::new(other.to_string()),
     }
+    .lost(lost)
 }
 
 /// A binary value as text: its bytes in hexadecimal after `\x`, as Postgres writes a `bytea`, so
@@ -189,7 +199,7 @@ async fn sqlserver_rows(client: &mut reylo_engine::sqlserver::Conn, sql: &str) -
 /// A connection to the SQL Server database a URL names, as the engine opens one.
 #[cfg(feature = "cli")]
 pub(crate) async fn open_sqlserver(url: &str) -> Result<reylo_engine::sqlserver::Conn, Error> {
-    reylo_engine::sqlserver::open(url).await.map(|(client, _)| client).map_err(|failure| Error::new(failure.to_string()))
+    reylo_engine::sqlserver::open(url).await.map(|(client, _)| client).map_err(unopened)
 }
 
 /// A SQL Server name in brackets, `]` doubled.
@@ -504,6 +514,7 @@ fn set_sql_mode(mode: &str) -> String {
 
 #[cfg(feature = "cli")]
 pub(crate) fn pg_error(e: tokio_postgres::Error) -> Error {
+    let lost = reylo_engine::clients::tokio_postgres::lost(&e);
     match e.as_db_error() {
         Some(d) => {
             let mut message = d.message().to_string();
@@ -519,14 +530,17 @@ pub(crate) fn pg_error(e: tokio_postgres::Error) -> Error {
         }
         None => Error::new(e.to_string()),
     }
+    .lost(lost)
 }
 
 #[cfg(feature = "cli")]
 pub(crate) fn mysql_error(e: mysql_async::Error) -> Error {
+    let lost = reylo_engine::clients::mysql_async::lost(&e);
     match e {
         mysql_async::Error::Server(s) => Error { message: s.message, code: Some(s.code.to_string()), fields: None },
         other => Error::new(other.to_string()),
     }
+    .lost(lost)
 }
 
 /// `name`, a libc locale, as `known` (a server's locale names) spells it: itself, else one that differs
@@ -785,7 +799,7 @@ fn mysql_row(row: &mysql_async::Row) -> Row {
 /// failure messages), without the server version it reports.
 #[cfg(feature = "cli")]
 pub(crate) async fn open_postgres(url: &str) -> Result<tokio_postgres::Client, Error> {
-    let client = reylo_engine::postgres::open(url).await.map(|(client, _)| client).map_err(|failure| Error::new(failure.to_string()))?;
+    let client = reylo_engine::postgres::open(url).await.map(|(client, _)| client).map_err(unopened)?;
     let exclude = crate::exclude::current();
     if crate::exclude::may_leave_out_partitions(&exclude) {
         let rows = client.query(&crate::exclude::pg_partitions_left_out_alone(), &[]).await.map_err(pg_error)?;
@@ -800,7 +814,7 @@ pub(crate) async fn open_postgres(url: &str) -> Result<tokio_postgres::Client, E
 /// A connection to the MySQL database a URL names, as the engine opens one.
 #[cfg(feature = "cli")]
 pub(crate) async fn open_mysql(url: &str) -> Result<mysql_async::Conn, Error> {
-    reylo_engine::mysql::open(url).await.map(|(conn, _)| conn).map_err(|failure| Error::new(failure.to_string()))
+    reylo_engine::mysql::open(url).await.map(|(conn, _)| conn).map_err(unopened)
 }
 
 /// A script without the byte order mark an editor may open a file with, which is no part of its
@@ -852,7 +866,7 @@ impl Db {
                 if crate::turso::holds_own_sql(&path) {
                     return Ok(Db::Host(Box::new(crate::turso::Host::open(&path, base, None).await?)));
                 }
-                Ok(Db::Sqlite(rusqlite::Connection::open(path).map_err(sqlite_error)?))
+                Ok(Db::Sqlite(rusqlite::Connection::open(path).map_err(|e| sqlite_error(e).lost(true))?))
             }
             Dialect::Sqlserver => Ok(Db::Sqlserver(Box::new(open_sqlserver(url).await?))),
         }
@@ -865,7 +879,7 @@ impl Db {
             let path = sqlite_path(url, base)?;
             if !crate::turso::holds_own_sql(&path) {
                 let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX | rusqlite::OpenFlags::SQLITE_OPEN_URI;
-                return Ok(Db::Sqlite(rusqlite::Connection::open_with_flags(path, flags).map_err(sqlite_error)?));
+                return Ok(Db::Sqlite(rusqlite::Connection::open_with_flags(path, flags).map_err(|e| sqlite_error(e).lost(true))?));
             }
         }
         Db::connect(url, base).await
@@ -1586,11 +1600,26 @@ pub fn with_database(url: &str, name: &str) -> String {
 /// host and port, the database, and the settings of its query that say where a connection goes
 /// (`host`, `hostaddr`, `port`, `dbname`, `database`, `user` and `options`, by which a server or a
 /// pooler may send one URL somewhere another of the same host and database isn't), as written; no
-/// password, token or other setting. Whatever is before the last `@` ahead of the query is taken for
-/// the login, or where none stands there, the first one after it, as a password holding a `?` would
-/// leave it: hiding too much shows no secret, and a login that may hold a password's `/` or `?` shows
-/// no user. A SQLite file's URL holds none, and is shown whole: an `@` in it is part of the file's name.
+/// password, token or other setting. A SQLite file's URL holds none, and is shown whole: an `@` in it
+/// is part of the file's name.
+///
+/// It is for a URL no connection has been opened through, which may be mistyped: whatever is before the
+/// last `@` ahead of the query is taken for the login, or where none stands there, the first one after
+/// it, as a password holding a `?` would leave it: hiding too much shows no secret, and a login that may
+/// hold a password's `/` or `?` shows no user. Where an `@` past the first `/` may be the password's or
+/// the database's, it shows nothing past the scheme. [`connected_url`] shows a URL that connected.
 pub fn shown_url(url: &str) -> String {
+    heading_url(url, false)
+}
+
+/// [`shown_url`] of a URL a connection has been opened through, which leaves no doubt of its parts: the
+/// server its driver read took the login its driver read ([`host_start`]), so an `@` past those is the
+/// database's.
+pub fn connected_url(url: &str) -> String {
+    heading_url(url, true)
+}
+
+fn heading_url(url: &str, connected: bool) -> String {
     const ROUTING: [&str; 7] = ["host", "hostaddr", "port", "dbname", "database", "user", "options"];
     // A SQL Server connection, in either spelling, as the engine shows it.
     if matches!(crate::Dialect::of_url(url), Ok(crate::Dialect::Sqlserver)) {
@@ -1605,10 +1634,18 @@ pub fn shown_url(url: &str) -> String {
     // An `@` past a `?` but before the query's first setting ends a login whose password holds the
     // `?`, and shows nothing past its scheme.
     let first_setting = rest.get(before_query.len() + 1..).map(|q| &q[..q.find(['=', '&']).unwrap_or(q.len())]);
-    if first_setting.is_some_and(|s| s.contains('@')) {
+    if !connected && first_setting.is_some_and(|s| s.contains('@')) {
         return format!("{scheme}://…");
     }
     let (user, rest) = match before_query.rfind('@') {
+        _ if connected => {
+            let start = host_start(rest);
+            let user = rest[..start.saturating_sub(1)].split(':').next().unwrap_or_default();
+            (if user.contains('#') { "" } else { user }, &rest[start..])
+        }
+        // A `/` ahead of the last `@` is a password's only where what stands before it is no host and
+        // port. Anything else may be a host, and the `@` its database's.
+        Some(at) if rest[..at].split_once('/').is_some_and(|(authority, _)| authority.contains('@') || !looks_like_login(authority)) => return format!("{scheme}://…"),
         Some(at) => {
             let login = &rest[..at];
             let user = login.split(':').next().unwrap_or_default();
@@ -1892,7 +1929,10 @@ async fn platform_ddl(target: &mut Db, url: &str, version: i64, schemas: &[Strin
         let alterer = crate::diff::alterer(target).await?;
         Ok::<_, Error>((unread, crate::diff::plan(&crate::diff::Schema::default(), &platform, alterer.as_ref())))
     };
-    let (unread, plan) = read.await.map_err(|e| Error::new(format!("couldn't read the platform's schemas {}: {e}", schemas.join(", "))))?;
+    let (unread, plan) = read.await.map_err(|e| {
+        let message = format!("couldn't read the platform's schemas {}: {e}", schemas.join(", "));
+        e.reworded(message)
+    })?;
     let mut note = None;
     if !unread.is_empty() {
         let major = version / 10000;
@@ -2667,18 +2707,19 @@ impl Server {
                 // The maintenance connection: `postgres`, else `template1`, since `create database`
                 // cannot run in the database it creates beside.
                 let mut admin = None;
-                let mut last = String::new();
+                let mut last = Error::new(String::new());
                 for db in ["postgres", "template1"] {
                     match crate::db::open_postgres(&with_database(server_url, db)).await {
                         Ok(client) => {
                             admin = Some(client);
                             break;
                         }
-                        Err(e) => last = e.message,
+                        Err(e) => last = e,
                     }
                 }
                 let Some(admin) = admin else {
-                    return Err(Error::new(format!("couldn't connect to the postgres or template1 database to create a shadow database: {last}")));
+                    let message = format!("couldn't connect to the postgres or template1 database to create a shadow database: {last}");
+                    return Err(last.reworded(message));
                 };
                 let version: i64 = target.rows("select current_setting('server_version_num') as v").await?.first().and_then(|r| r.first()?.parse().ok()).unwrap_or(0);
                 // The locale provider is Postgres 15's, and the locale `datlocale` from 17 and
@@ -3771,6 +3812,21 @@ mod url_tests {
         assert_eq!(shown_url("postgres://admin:20261209?Zq@host/app"), "postgres://…");
         assert_eq!(shown_url("postgres://u:x@LongSecretTail?z@host/app"), "postgres://…");
         assert_eq!(shown_url("sqlserver://h:1433;database=app;user=a@b;password=S3cret"), "sqlserver://…");
+        // An @ past the first / may be a database's or a password's until the URL has connected.
+        for (url, connected) in [
+            ("postgres://app:pw@localhost:57433/shop@pr-1", "postgres://app@localhost:57433/shop@pr-1"),
+            ("mysql://app:pw@localhost:57434/billing@pr-1", "mysql://app@localhost:57434/billing@pr-1"),
+            ("postgres://localhost:57434/shop@pr-1", "postgres://localhost:57434/shop@pr-1"),
+            ("postgres://localhost/shop@pr-1?options=a@b", "postgres://localhost/shop@pr-1?options=a@b"),
+        ] {
+            assert_eq!((shown_url(url).split_once("://").unwrap().1, connected_url(url).as_str()), ("…", connected));
+        }
+        assert_eq!(shown_url("postgres://u:x@Long/Secret@host/app"), "postgres://…");
+        // Any other URL is shown alike before and after.
+        for url in ["postgres://app:pw@localhost:57434/shop%40pr-1", "postgres://u:p@ss@host/app", "postgres://u@/app?host=/var/run/postgresql&port=5433", "postgres://host/db?user=me@tenant&password=S3cret", "postgres://[::1]:5432/app?application_name=ci@main", "mysql://h/app#frag?database=x", "sqlite://team@prod.db", "Server=h;Password=S3cret"] {
+            assert_eq!(connected_url(url), shown_url(url));
+        }
+        assert_eq!(connected_url("postgres://app:pw@localhost:57434/shop%40pr-1"), "postgres://app@localhost:57434/shop%40pr-1");
         // An ADO.NET connection string shows its server, database and user, and no password.
         assert_eq!(shown_url("Server=tcp:h,1433;Initial Catalog=app;User ID=sa;Password=S3cret;Encrypt=true"), "Server=h,1433;Database=app;User ID=sa");
         assert_eq!(shown_url("Server=h;Password=S3cret;Bogus=1"), "Server=h");

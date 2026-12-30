@@ -4,6 +4,7 @@ package db
 
 import (
 	"context"
+	"fmt"
 	"iter"
 
 	"github.com/jackc/pgx/v5"
@@ -52,7 +53,8 @@ func (q ListPostsQuery) All(ctx context.Context, db DBTX) iter.Seq2[ListPostsRow
 	return reyloEach(ctx, db, listPostsSQL, []any{q.UserID}, scanListPostsRow)
 }
 
-// Queue adds the statement to a batch. Its result is there once the batch's results are closed.
+// Queue adds the statement to a batch. Its result is there once the batch's results are closed. pgx reads
+// the parameters as it sends the batch, so change nothing they point to before then.
 func (q ListPostsQuery) Queue(b *pgx.Batch) *Queued[[]ListPostsRow] {
 	r := new(Queued[[]ListPostsRow])
 	b.Queue(listPostsSQL, q.UserID).Query(func(rows pgx.Rows) error {
@@ -64,6 +66,8 @@ func (q ListPostsQuery) Queue(b *pgx.Batch) *Queued[[]ListPostsRow] {
 }
 
 func scanListPostsRow(row pgx.CollectableRow) (r ListPostsRow, err error) {
-	err = row.Scan(&r.ID, &r.Title, &r.Status, &r.Tags, &r.Score, &r.Author)
+	if err = row.Scan(&r.ID, &r.Title, &r.Status, reyloFlat(&r.Tags), &r.Score, &r.Author); err != nil {
+		err = fmt.Errorf("list_posts.sql: %w", err)
+	}
 	return
 }

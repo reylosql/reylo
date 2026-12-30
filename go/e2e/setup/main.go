@@ -9,6 +9,9 @@ import (
 	"net/url"
 	"os"
 	"path/filepath"
+	"regexp"
+	"slices"
+	"strings"
 
 	_ "github.com/go-sql-driver/mysql"
 	_ "github.com/jackc/pgx/v5/stdlib"
@@ -28,6 +31,20 @@ func main() {
 		u = with(u, "/"+name)
 		run(ctx, open("pgx", u), schema("postgres"))
 		fmt.Printf("PG_URL=%q\n", u)
+		// The same types and tables with their fields in another order.
+		run(ctx, admin, "drop database if exists "+name+"_moved with (force)", "create database "+name+"_moved")
+		u = with(u, "/"+name+"_moved")
+		run(ctx, open("pgx", u), moved(schema("postgres")))
+		fmt.Printf("PG_MOVED_URL=%q\n", u)
+		// PostGIS, where the server has it.
+		var postgis bool
+		check(admin.QueryRowContext(ctx, "select exists (select from pg_available_extensions where name = 'postgis')").Scan(&postgis))
+		if postgis {
+			run(ctx, admin, "drop database if exists "+name+"_postgis with (force)", "create database "+name+"_postgis")
+			u = with(u, "/"+name+"_postgis")
+			run(ctx, open("pgx", u), schema("postgis"))
+			fmt.Printf("PG_GIS_URL=%q\n", u)
+		}
 	}
 	if u := os.Getenv("REYLO_TEST_MYSQL"); u != "" {
 		admin := open("mysql", dsn.MySQL(with(u, "/"), "multiStatements=true"))
@@ -67,6 +84,16 @@ func schema(dialect string) string {
 	b, err := os.ReadFile(filepath.Join("..", "internal", "gen", "testdata", dialect, "schema.sql"))
 	check(err)
 	return string(b)
+}
+
+// moved is a schema with the fields of each composite type, and the columns of customers, turned round.
+func moved(schema string) string {
+	return regexp.MustCompile(`(?s)create (?:type \w+ as|table customers) \((.*?)\n?\);`).ReplaceAllStringFunc(schema, func(create string) string {
+		open, end := strings.Index(create, "("), strings.LastIndex(create, ")")
+		fields := regexp.MustCompile(`,\s+`).Split(strings.TrimSpace(create[open+1:end]), -1)
+		slices.Reverse(fields)
+		return create[:open+1] + strings.Join(fields, ", ") + ");"
+	})
 }
 
 // with is the URL u with the path p, its database.

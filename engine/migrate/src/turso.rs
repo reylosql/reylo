@@ -276,7 +276,7 @@ impl Engine {
                 Ok(connection) => return Ok(Engine { experimental, through: Through::Library(turso, connection) }),
                 Err(e) => match feature_needed(&e).filter(|f| wanted.is_none() && !experimental.contains(f)) {
                     Some(feature) => experimental.push(feature),
-                    None => return Err(refused(format!("Turso {} couldn't open the file: {}", locked.version, unbuilt(e)))),
+                    None => return Err(refused(format!("Turso {} couldn't open the file: {}", locked.version, unbuilt(e))).lost(true)),
                 },
             }
         }
@@ -307,7 +307,7 @@ impl Engine {
             Ok(ready) if ready.get("ready").is_some() => serde_json::from_value(ready["experimental"].clone()).unwrap_or_default(),
             Ok(_) => return Err(refused("the runtime answered nothing")),
             Err((e, true)) => return Err(missing(format!("the project has none ({e}): install @tursodatabase/database in the project"))),
-            Err((e, false)) => return Err(refused(&format!("it couldn't open the file: {e}"))),
+            Err((e, false)) => return Err(refused(&format!("it couldn't open the file: {e}")).lost(true)),
         };
         Ok(Engine { experimental, through: Through::Node(runtime) })
     }

@@ -5,6 +5,7 @@ package db
 import (
 	"context"
 	"database/sql"
+	"fmt"
 	"iter"
 	"time"
 )
@@ -24,7 +25,8 @@ type UsersByRoleRow struct {
 }
 
 // UsersByRoleRole is one of the values its column allows.
-type UsersByRoleRole string
+// It is the same type as GetUserRole.
+type UsersByRoleRole = GetUserRole
 
 const (
 	UsersByRoleRoleAdmin  UsersByRoleRole = "admin"
@@ -32,7 +34,8 @@ const (
 )
 
 // UsersByRoleTag is one of the values its column allows.
-type UsersByRoleTag string
+// It is the same type as GetUserTag.
+type UsersByRoleTag = GetUserTag
 
 const (
 	UsersByRoleTagA UsersByRoleTag = "a"
@@ -42,7 +45,7 @@ const (
 
 // Run runs the statement and returns every row.
 func (q UsersByRoleQuery) Run(ctx context.Context, db DBTX) ([]UsersByRoleRow, error) {
-	rows, err := db.QueryContext(ctx, usersByRoleSQL, q.Role, reyloWallClockText(q.Since, "2006-01-02 15:04:05.999999"))
+	rows, err := db.QueryContext(ctx, usersByRoleSQL, reyloLabel(q.Role), reyloMicros(q.Since))
 	if err != nil {
 		return nil, err
 	}
@@ -51,10 +54,12 @@ func (q UsersByRoleQuery) Run(ctx context.Context, db DBTX) ([]UsersByRoleRow, e
 
 // All runs the statement and yields its rows as they arrive.
 func (q UsersByRoleQuery) All(ctx context.Context, db DBTX) iter.Seq2[UsersByRoleRow, error] {
-	return reyloEach(ctx, db, usersByRoleSQL, []any{q.Role, reyloWallClockText(q.Since, "2006-01-02 15:04:05.999999")}, scanUsersByRoleRow)
+	return reyloEach(ctx, db, usersByRoleSQL, []any{reyloLabel(q.Role), reyloMicros(q.Since)}, scanUsersByRoleRow)
 }
 
 func scanUsersByRoleRow(rows *sql.Rows) (r UsersByRoleRow, err error) {
-	err = rows.Scan(&r.ID, reyloScanOrNil(&r.Tags, reyloParseSet[[]UsersByRoleTag]))
+	if err = rows.Scan(&r.ID, reyloScanOrNil(&r.Tags, reyloParseSet[[]UsersByRoleTag])); err != nil {
+		err = fmt.Errorf("users_by_role.sql: %w", err)
+	}
 	return
 }

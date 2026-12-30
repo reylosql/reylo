@@ -560,8 +560,8 @@ test("Postgres: a clause binds a value of a codec's type as a parameter of that 
     assert.deepEqual(await ids(where`${q.$price} < ${new Decimal("10")}`), [1]);
     // A value inside a sort binds the same way.
     assert.deepEqual((await on(db).run(q.extend(orderBy`abs(extract(epoch from ${q.$starts_at} - ${Temporal.Instant.from("2026-06-01T00:00:00Z")}))`, limit(1)))).map((r) => r.id), [2]);
-    // A value Postgres would round is refused, as a statement's parameter of its type is.
-    await assert.rejects(async () => on(db).run(q.extend(where`${q.$starts_at} > ${Temporal.Instant.from("2026-01-01T00:00:00.000000001Z")}`)), /a Temporal\.Instant past the microsecond, which Postgres would round/);
+    // A clock's nanoseconds are cut to the microsecond Postgres keeps, as in a statement's parameter of its type.
+    assert.deepEqual(await ids(where`${q.$starts_at} < ${Temporal.Now.instant()}`), await ids(where`${q.$starts_at} < now()`));
   } finally {
     await closeSessions();
     await drop();

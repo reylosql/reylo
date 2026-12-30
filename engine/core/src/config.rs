@@ -13,13 +13,14 @@
 //! and `rest` sections, which the importer does not read, are accepted as they are, and a top-level
 //! `$schema` (the JSON Schema an editor validates the file against) is ignored.
 
+pub use crate::codecs::*;
 use crate::substitute;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
 /// The built-in generators, each the command `reylo generate:<name>`, which a `generators:` entry runs
 /// when its command is `[reylo, generate:<name>, ...]`.
-pub const BUILTIN_GENERATORS: &[&str] = &["typescript", "rust-sqlx"];
+pub const BUILTIN_GENERATORS: &[&str] = &["typescript", "rust-sqlx", "blood"];
 
 pub type Project = ProjectSettings<Migrate>;
 
@@ -72,6 +73,15 @@ pub struct ProjectSettings<M: Default + PartialEq> {
     /// How the importer represents values in JavaScript and TypeScript.
     #[serde(default, skip_serializing_if = "Js::is_empty")]
     pub js: Js,
+    /// How `reylo generate go-pgx` and `go-sql` represent values in Go.
+    #[serde(default, skip_serializing_if = "Go::is_empty")]
+    pub go: Go,
+    /// How the Rust macros and generated modules represent values.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub rust: Rust,
+    /// How `reylo generate:blood` represents values in Blood.
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub blood: Blood,
     /// Reylo Migrate's settings.
     #[serde(default, skip_serializing_if = "is_default")]
     pub migrate: M,
@@ -108,7 +118,7 @@ pub struct Variables<'a> {
 #[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
 #[serde(deny_unknown_fields)]
 pub struct Js {
-    #[serde(default, skip_serializing_if = "Codecs::is_empty")]
+    #[serde(default, skip_serializing_if = "is_default")]
     pub codecs: Codecs,
     /// Whether TypeScript distinguishes IDs by their primary key. On when absent.
     #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
@@ -117,8 +127,38 @@ pub struct Js {
 
 impl Js {
     fn is_empty(&self) -> bool {
-        self.codecs.is_empty() && self.brand_ids.is_none()
+        is_default(&self.codecs) && self.brand_ids.is_none()
     }
+}
+
+/// `reylo generate:blood`'s settings.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Blood {
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub codecs: BloodCodecs,
+}
+
+/// The Go generators' settings.
+#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Go {
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub codecs: GoCodecs,
+}
+
+impl Go {
+    fn is_empty(&self) -> bool {
+        is_default(&self.codecs)
+    }
+}
+
+/// The Rust crate's settings.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Deserialize, Serialize)]
+#[serde(deny_unknown_fields)]
+pub struct Rust {
+    #[serde(default, skip_serializing_if = "is_default")]
+    pub codecs: RustCodecs,
 }
 
 // The CLI reads one extra key. Keep the other fields identical and deserialize them
@@ -279,149 +319,6 @@ impl Exclude {
     }
 }
 
-/// Each family of values and the TypeScript type `.run()` returns its values as, and takes its
-/// parameters as. A family is a kind of the type descriptor format (spec/index.ts), and a family
-/// left out keeps its default, the first value of its type here; every other value is exact, or
-/// refuses a value it cannot hold. A 64-bit integer has none: a bigint is its one exact type.
-#[derive(Debug, Clone, Default, PartialEq, Deserialize, Serialize)]
-#[serde(deny_unknown_fields)]
-pub struct Codecs {
-    /// An exact decimal: Postgres's `numeric` and MySQL's `DECIMAL`. A `number` refuses
-    /// a value a double cannot hold; a decimal library, named by its package, is that library's
-    /// value, from the app's own install.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub decimal: Option<DecimalCodec>,
-    /// Bytes: Postgres's `bytea`, MySQL's `BINARY`, `VARBINARY` and `BLOB`, and SQLite's
-    /// `BLOB`. A `string` is their base64.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub bytes: Option<BytesCodec>,
-    /// A date: `date` and MySQL's `DATE`. SQLite has no date type, and enforces no declared
-    /// type that names one, so no SQLite column takes this codec, nor `time`'s or `datetime`'s.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub date: Option<DateCodec>,
-    /// A time of day with no zone: Postgres's `time`. One that keeps its offset (`timetz`)
-    /// keeps its text.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub time: Option<TimeCodec>,
-    /// A date and time of day as a wall clock reads, with no zone: Postgres's `timestamp`,
-    /// MySQL's `DATETIME` and `TIMESTAMP`.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub datetime: Option<DateTimeCodec>,
-    /// An instant: Postgres's `timestamptz`.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub instant: Option<InstantCodec>,
-    /// A duration: Postgres's `interval`, MySQL's `TIME`. A
-    /// `Temporal.Duration` refuses one whose parts differ in sign, which it cannot hold.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub duration: Option<DurationCodec>,
-    /// A set of members: MySQL's `SET`, a `Set` by default, or an `Array` of its members.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub set: Option<SetCodec>,
-    /// A vector of floats: pgvector's `vector` and `halfvec` and MySQL's `VECTOR`, an array of
-    /// numbers by default, or a `TypedArray`: a `Float32Array`, and for a `halfvec` a
-    /// `Float16Array`.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub vector: Option<VectorCodec>,
-    /// A geometry: PostGIS's `geometry` and `geography`, and MySQL's `GEOMETRY`.
-    /// `GeoJSON` is a GeoJSON geometry, with its SRID as an `srid` member.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub geometry: Option<GeometryCodec>,
-    /// A network address: Postgres's `inet` and `cidr`. `ip-address` is that library's
-    /// `Address4` or `Address6`, from the app's own install.
-    #[serde(default, skip_serializing_if = "Option::is_none", deserialize_with = "typed")]
-    pub inet: Option<InetCodec>,
-}
-
-impl Codecs {
-    fn is_empty(&self) -> bool {
-        *self == Codecs::default()
-    }
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-pub enum DecimalCodec {
-    #[serde(rename = "string")]
-    String,
-    #[serde(rename = "number")]
-    Number,
-    #[serde(rename = "decimal.js")]
-    DecimalJs,
-    #[serde(rename = "bignumber.js")]
-    BigNumberJs,
-    #[serde(rename = "big.js")]
-    BigJs,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-pub enum BytesCodec {
-    Uint8Array,
-    #[serde(rename = "string")]
-    String,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-pub enum DateCodec {
-    #[serde(rename = "string")]
-    String,
-    #[serde(rename = "Temporal.PlainDate")]
-    Temporal,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-pub enum TimeCodec {
-    #[serde(rename = "string")]
-    String,
-    #[serde(rename = "Temporal.PlainTime")]
-    Temporal,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-pub enum DateTimeCodec {
-    #[serde(rename = "string")]
-    String,
-    #[serde(rename = "Temporal.PlainDateTime")]
-    Temporal,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-pub enum InstantCodec {
-    #[serde(rename = "string")]
-    String,
-    #[serde(rename = "Temporal.Instant")]
-    Temporal,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-pub enum DurationCodec {
-    #[serde(rename = "string")]
-    String,
-    #[serde(rename = "Temporal.Duration")]
-    Temporal,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-pub enum SetCodec {
-    Set,
-    Array,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-pub enum VectorCodec {
-    TypedArray,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-pub enum GeometryCodec {
-    #[serde(rename = "GeoJSON")]
-    GeoJson,
-}
-
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Deserialize, Serialize)]
-pub enum InetCodec {
-    #[serde(rename = "ip-address")]
-    IpAddress,
-}
-
 /// Why the file does not parse, at byte offsets in its text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
 pub struct ConfigError {
@@ -505,6 +402,22 @@ pub fn env_files(text: &str, environment: &HashMap<String, String>) -> Result<Op
     Ok(Some(read))
 }
 
+/// The values of the keys that take a database's URL, as the file writes them.
+#[doc(hidden)]
+pub fn written_urls(text: &str) -> Result<Vec<String>, ConfigError> {
+    #[derive(Deserialize)]
+    struct Urls {
+        url: Option<String>,
+        direct_url: Option<String>,
+        shadow_url: Option<String>,
+    }
+    if blank(text) {
+        return Ok(Vec::new());
+    }
+    let (masked, Urls { url, direct_url, shadow_url }) = Masked::parse::<Urls>(text, Variables::default())?;
+    Ok([url, direct_url, shadow_url].into_iter().flatten().map(|url| masked.written(&url)).collect())
+}
+
 /// The error for a value the file can't be read without, which needs the variables `names`.
 fn unset_error(key: &str, names: &[String], start: usize, end: usize) -> ConfigError {
     let named = names.iter().map(|n| format!("${{{n}}}")).collect::<Vec<_>>().join(", ");
@@ -539,9 +452,20 @@ fn error(text: &str, start: usize, message: &str) -> ConfigError {
     } else if message.contains("unknown field `drivers`,") {
         "unknown field `drivers`: a query runs on the adapter its app imports, such as reylo/adapters/pg, so a bundle holds that driver's code alone; delete it".to_string()
     } else {
-        message.to_string()
+        crate::codecs::only(message).unwrap_or(message).to_string()
     };
-    ConfigError { message, start, end, unset: None }
+    ConfigError { message: in_yaml(message), start, end, unset: None }
+}
+
+/// The message with what the file takes in place of the Rust type serde names, which a project never
+/// sees: a struct is read from a mapping, and an enum from one of its names.
+fn in_yaml(message: String) -> String {
+    for (rust, yaml) in [(", expected struct ", "a mapping"), (", expected enum ", "a string")] {
+        if let Some((found, _)) = message.split_once(rust) {
+            return format!("{found}, expected {yaml}");
+        }
+    }
+    message
 }
 
 /// What a key that isn't text says when its value needs a variable nothing sets; the variables are
@@ -695,7 +619,7 @@ fn substituted(s: &str, open: char, close: char, get: &dyn Fn(&str) -> Option<St
 
 /// A key's value that isn't text, read as its type; where it is text that holds a variable, the
 /// variable's value is read as that type ([`held`]).
-fn typed<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(d: D) -> Result<Option<T>, D::Error> {
+pub(crate) fn typed<'de, D: Deserializer<'de>, T: serde::de::DeserializeOwned>(d: D) -> Result<Option<T>, D::Error> {
     d.deserialize_any(Typed::<T> { environment_only: false, of: std::marker::PhantomData })
 }
 
@@ -1108,6 +1032,12 @@ mod tests {
         );
         // A default spelled out is a setting like any other; an empty section reads back as none.
         assert_eq!(serde_json::to_value(parse("js:\n  codecs:\n    set: Set\n    bytes: Uint8Array\n").unwrap()).unwrap(), serde_json::json!({ "js": { "codecs": { "set": "Set", "bytes": "Uint8Array" } } }));
+        let blood = parse("blood:\n  codecs:\n    decimal: decimal.Decimal\n    instant: str\n").unwrap();
+        assert_eq!(serde_json::to_value(&blood).unwrap(), serde_json::json!({ "blood": { "codecs": { "decimal": "decimal.Decimal", "instant": "str" } } }));
+        for refused in ["blood:\n  codecs:\n    decimal: f64\n", "blood:\n  codecs:\n    bytes: str\n", "blood:\n  codec: {}\n"] {
+            assert!(parse(refused).is_err(), "{refused}");
+        }
+        assert_eq!(parse("blood:\n  codecs:\n    bytes: str\n").unwrap_err().message, "binary data is always a `Vec<u8>` in Blood, so it takes no codec");
         assert_eq!(serde_json::to_value(parse("js:\n  codecs: {}\n").unwrap()).unwrap(), serde_json::json!({}));
         // The drivers a query's module held were named there once.
         assert_eq!(parse("js:\n  drivers: [d1, node:sqlite]\n").unwrap_err().message, "unknown field `drivers`: a query runs on the adapter its app imports, such as reylo/adapters/pg, so a bundle holds that driver's code alone; delete it");
@@ -1122,8 +1052,21 @@ mod tests {
         let p = parse("js:\n  codecs:\n    vector: TypedArray\n    geometry: GeoJSON\n    inet: ip-address\n").unwrap();
         assert_eq!((p.js.codecs.vector, p.js.codecs.geometry, p.js.codecs.inet), (Some(VectorCodec::TypedArray), Some(GeometryCodec::GeoJson), Some(InetCodec::IpAddress)));
         assert_eq!(serde_json::to_value(&p).unwrap(), serde_json::json!({ "js": { "codecs": { "vector": "TypedArray", "geometry": "GeoJSON", "inet": "ip-address" } } }));
+        // Every family names its default too, but a geometry, whose default is its database's own encoding.
+        let p = parse("js:\n  codecs:\n    vector: Array\n    inet: string\n    zoned_datetime: Temporal.ZonedDateTime\n").unwrap();
+        assert_eq!((p.js.codecs.vector, p.js.codecs.inet, p.js.codecs.zoned_datetime), (Some(VectorCodec::Array), Some(InetCodec::String), Some(ZonedDateTimeCodec::Temporal)));
         let e = parse("js:\n  codecs:\n    vector: Float32Array\n").unwrap_err();
-        assert!(e.message.contains("unknown variant `Float32Array`, expected `TypedArray`"), "{}", e.message);
+        assert!(e.message.contains("unknown variant `Float32Array`, expected `Array` or `TypedArray`"), "{}", e.message);
+        // A value of the wrong kind is told what the file takes, never the Rust type it is read as.
+        for (text, says) in [
+            ("js:\n  codecs:\n    date: 5\n", "js.codecs.date: invalid type: integer `5`, expected a string"),
+            ("go:\n  codecs:\n    uuid: [a]\n", "go.codecs.uuid: invalid type: sequence, expected a string"),
+            ("js: 5\n", "js: invalid type: integer `5`, expected a mapping"),
+            ("rust:\n  codecs: jiff\n", "rust.codecs: invalid type: string \"jiff\", expected a mapping"),
+        ] {
+            let e = parse(text).unwrap_err();
+            assert_eq!(e.message, says, "{text}");
+        }
         let e = parse("js:\n  codecs:\n    decimal: Decimal\n").unwrap_err();
         assert!(e.message.contains("unknown variant `Decimal`, expected one of `string`, `number`, `decimal.js`, `bignumber.js`, `big.js`"), "{}", e.message);
         let e = parse("js:\n  codecs:\n    instant: Date\n").unwrap_err();
@@ -1137,6 +1080,68 @@ mod tests {
         assert!(e.message.contains("unknown field `local_datetime`"), "{}", e.message);
         let e = parse("js:\n  decode: {}\n").unwrap_err();
         assert!(e.message.contains("unknown field `decode`, expected `codecs` or `brand_ids`"), "{}", e.message);
+    }
+
+    #[test]
+    fn a_kind_a_language_has_one_type_for_is_refused_by_name() {
+        for (language, kind, says) in [("js", "uuid", "a UUID is always a `string` in TypeScript"), ("go", "geometry", "a geometry is always its database's own bytes in Go"), ("go", "zoned_datetime", "is always a `time.Time` in Go"), ("rust", "bytes", "binary data is always a `Vec<u8>` in Rust")] {
+            let text = format!("{language}:\n  codecs:\n    {kind}: string\n");
+            let e = parse(&text).unwrap_err();
+            assert!(e.message.contains(says) && !e.message.contains("unknown field"), "{}", e.message);
+            assert_eq!(&text[e.start..e.end], kind);
+        }
+        // Another key's suggestions are the kinds that take a type.
+        for (language, takes, not) in [("js", "zoned_datetime", "uuid"), ("go", "uuid", "bytes"), ("rust", "dates", "duration")] {
+            let e = parse(&format!("{language}:\n  codecs:\n    interval: x\n")).unwrap_err();
+            assert!(e.message.contains(&format!("`{takes}`")) && !e.message.contains(&format!("`{not}`")), "{}", e.message);
+        }
+    }
+
+    #[test]
+    fn go_codecs_name_a_go_type_per_family() {
+        let text = "go:\n  codecs:\n    decimal: github.com/shopspring/decimal.Decimal\n    uuid: uuid.UUID\n    duration: time.Duration\n    inet: net/netip.Addr\n";
+        assert_eq!(
+            serde_json::to_value(parse(text).unwrap()).unwrap(),
+            serde_json::json!({ "go": { "codecs": { "decimal": "github.com/shopspring/decimal.Decimal", "uuid": "uuid.UUID", "duration": "time.Duration", "inet": "net/netip.Addr" } } })
+        );
+        assert_eq!(serde_json::to_value(parse("go:\n  codecs: {}\n").unwrap()).unwrap(), serde_json::json!({}));
+        // A type is one of a family's own: no other import path, and no short name, which two packages share.
+        for (family, refused) in [("decimal", "decimal.Decimal"), ("decimal", "float64"), ("uuid", "example.com/ids.ID"), ("date", "string"), ("inet", "netip.Addr")] {
+            let e = parse(&format!("go:\n  codecs:\n    {family}: {refused}\n")).unwrap_err();
+            assert!(e.message.contains(&format!("unknown variant `{refused}`, expected ")), "{}", e.message);
+        }
+        assert!(parse("go:\n  codecs:\n    bytes: string\n").unwrap_err().message.contains("binary data is always a `[]byte` in Go, so it takes no codec"));
+        assert!(parse("go:\n  types: {}\n").unwrap_err().message.contains("unknown field `types`, expected `codecs`"));
+    }
+
+    #[test]
+    fn rust_codecs_name_a_crate_per_family() {
+        let p = parse("rust:\n  codecs:\n    dates: chrono\n    decimal: bigdecimal\n    inet: ipnet\n").unwrap();
+        assert_eq!(p.rust.codecs, RustCodecs { dates: Some(RustDates::Chrono), decimal: Some(RustDecimal::BigDecimal), inet: Some(RustInet::IpNet), ..Default::default() });
+        assert_eq!(serde_json::to_value(&p).unwrap(), serde_json::json!({ "rust": { "codecs": { "dates": "chrono", "decimal": "bigdecimal", "inet": "ipnet" } } }));
+        for (text, dates) in [("jiff", RustDates::Jiff), ("chrono", RustDates::Chrono), ("time", RustDates::Time)] {
+            assert_eq!(parse(&format!("rust:\n  codecs:\n    dates: {text}\n")).unwrap().rust.codecs.dates, Some(dates));
+        }
+        assert_eq!(parse("rust:\n  codecs: { decimal: rust_decimal, inet: ipnetwork }\n").unwrap().rust.codecs, RustCodecs { decimal: Some(RustDecimal::RustDecimal), inet: Some(RustInet::IpNetwork), ..Default::default() });
+        assert_eq!(serde_json::to_value(parse("rust:\n  codecs: {}\n").unwrap()).unwrap(), serde_json::json!({}));
+        // No path to a type of the project's own, and no family of another language's.
+        for (text, says) in [
+            ("dates: crate::Day", "unknown variant `crate::Day`, expected one of `jiff`, `chrono`, `time`"),
+            ("decimal: rust_decimal::Decimal", "unknown variant `rust_decimal::Decimal`, expected `rust_decimal` or `bigdecimal`"),
+            ("uuid: crate::Key", "a UUID is always a `uuid::Uuid` in Rust, so it takes no codec"),
+            ("instant: jiff", "Rust takes one library for every date and time: name it as `dates`"),
+            ("interval: jiff", "unknown field `interval`"),
+        ] {
+            let e = parse(&format!("rust:\n  codecs:\n    {text}\n")).unwrap_err();
+            assert!(e.message.contains(says), "{}", e.message);
+        }
+        let read = |text: &str, set: &[(&str, &str)]| {
+            let set: HashMap<String, String> = set.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            read(text, Variables { environment: Some(&set), files: None })
+        };
+        let text = "rust:\n  codecs:\n    dates: ${DATES}\n";
+        assert_eq!(read(text, &[("DATES", "time")]).unwrap().rust.codecs.dates, Some(RustDates::Time));
+        assert_eq!(read(text, &[]).unwrap_err().unset.unwrap().key, "rust.codecs.dates");
     }
 
     #[test]

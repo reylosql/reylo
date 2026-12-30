@@ -1,14 +1,14 @@
 # Reylo
 
-Compile-time SQL type inference for Rust and sqlx. Write one-shot queries inline with `reylo::query!`, or attach `#[reylo::sql]` to a module for named, reusable query types:
+Compile-time SQL type inference for Rust and sqlx. Write one-shot queries inline with `reylo::sqlx::query!`, or attach `#[reylo::sqlx::sql]` to a module for named, reusable query types:
 
 ```rust
 let id: i32 = 1;
-let user = reylo::query!("select name from users where id = $1", id)
+let user = reylo::sqlx::query!("select name from users where id = $1", id)
     .run(&pool)
     .await?;
 
-#[reylo::sql("select id, name, email from users where id = :id::int")]
+#[reylo::sqlx::sql("select id, name, email from users where id = :id::int")]
 pub mod get_user {}
 
 // user: Option<get_user::Row>
@@ -45,7 +45,7 @@ Enable optional features for the databases and types your queries use:
 | Macros | `macros` (default): `query!`, `#[sql]`, and `#[reflect]` |
 | Migrations | `migrate` (default) |
 
-When multiple date features are enabled, `jiff` takes precedence over `chrono`, then `time`. To name types like `jiff::Timestamp` directly in app code, add the dependency:
+When your crate's `Cargo.toml` enables multiple date features, `jiff` takes precedence over `chrono`, then `time`. Other crates in the workspace don't change that, unless your crate has an optional feature that enables another one. To pick a library yourself, set [`rust.codecs`](https://reylo.dev/docs/configuration#rustcodecs) in `.reylo.yaml`. To name types like `jiff::Timestamp` directly in app code, add the dependency:
 
 ```sh
 cargo add jiff@1

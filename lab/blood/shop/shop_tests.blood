@@ -1,0 +1,117 @@
+namespace shop.tests
+
+// The queries of `queries/`, as `reylo generate:blood` writes them, on Blood's own SQLite.
+priv const SCHEMA: str = r#"create table customers (id integer primary key, email text not null unique, name text not null, tier text not null default 'free' check (tier in ('free', 'pro')), avatar blob, prefs text);
+create table orders (id integer primary key, customer_id integer not null references customers (id), total real not null, paid integer not null default 0, placed_at text not null default current_timestamp);
+insert into customers (email, name, tier) values ('ada@example.com', 'Ada', 'pro'), ('bob@example.com', 'Bob', 'free');
+insert into orders (customer_id, total, paid) values (1, 19.5, 1), (1, 4.25, 0);
+create table visits (id integer primary key, at datetime not null default current_timestamp, day date, seen timestamptz, checked date check (typeof(checked) = 'text'));
+insert into visits values (1, '2026-01-02 03:04:05', '2026-01-02', '2026-01-02T03:04:05Z', '2026-01-03'), (2, 1767323045, null, null, '2026-01-04');
+create table files (id integer primary key, raw blob not null, price numeric, weight real, token uuid);
+create table events (id integer primary key, payload text not null);
+"#
+
+test "SQLite queries read and write" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script(SCHEMA)?
+        let .Some(ada) = shop.queries.get_customer(id: 1)? else { assert false; return }
+        assert ada.email == "ada@example.com"
+        assert ada.tier == .Pro
+        assert ada.avatar is .None
+        assert shop.queries.get_customer(id: 9)? is .None
+        let order = shop.queries.add_order(customer_id: 2, total: 3.5)?
+        assert order.id == 3
+        assert shop.queries.mark_paid(id: order.id)? == 1
+        // A parameter written twice is bound twice.
+        let found = shop.queries.search_customers(term: "%bob%")?
+        assert found.len() == 1
+        assert found[0].name == "Bob"
+        let totals = shop.queries.order_totals()?
+        assert totals.len() == 2
+        assert totals[0].total == .Some(23.75)
+        assert shop.queries.set_tier(tier: ada.tier, id: 2)? == 1
+        let added = shop.queries.add_orders(orders: [.{ customer_id: 2, total: 1.5, paid: .None }, .{ customer_id: 2, total: 2.5, paid: .Some(1) }])?
+        assert added == 2
+        // A column declared a date reads as one, and a number in it is refused.
+        let .Some(visit) = shop.queries.get_visit(id: 1)? else { assert false; return }
+        assert "${visit.at}" == "2026-01-02T03:04:05"
+        assert visit.day == .Some(std.time.parse_date("2026-01-02")?)
+        assert visit.seen == .Some(std.time.parse_rfc3339("2026-01-02T03:04:05Z")?)
+        assert std.time.format_date(visit.checked) == "2026-01-03"
+        let read = try { let _ = shop.queries.get_visit(id: 2)?; "read" } catch { shop.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
+        assert read == "at can't hold 1767323045"
+        // An offset without its colon is no form SQLite's own functions read.
+        sql.exec_script("update visits set seen = '2026-01-02 03:04:05+0530' where id = 1")?
+        let offset = try { let _ = shop.queries.get_visit(id: 1)?; "read" } catch { shop.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
+        assert offset == "seen can't hold 2026-01-02 03:04:05+0530"
+        sql.exec_script("update visits set seen = '2026-01-02T03:04:05Z', day = '2026年01月02日' where id = 1")?
+        let other = try { let _ = shop.queries.get_visit(id: 1)?; "read" } catch { shop.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
+        assert other == "day can't hold 2026年01月02日"
+        sql.exec_script("update visits set day = '2026-01-02' where id = 1")?
+        // Sent, a date is the text its column holds.
+        assert shop.queries.visits_on(day: "2026-01-03")?.len() == 1
+        assert shop.queries.add_visits(visits: [.{ at: "2026-02-02 01:02:03", day: .None, checked: "2026-02-02" }])? == 1
+        let .Some(added) = shop.queries.get_visit(id: 3)? else { assert false; return }
+        assert "${added.at}" == "2026-02-02T01:02:03"
+        let .Some(full) = shop.queries.order_with_customer(id: 1)? else { assert false; return }
+        assert full.customer.name == "Ada"
+        assert full.customer.tier == .Pro
+    }
+}
+
+test "a row is read by its columns' names, whatever order the table has them in" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        let expected: Vec<shop.queries.ListPeopleRow> = [.{ id: 1, given: "A", family: "B" }]
+        for table in [
+            "id integer primary key, given text not null, family text not null",
+            "id integer primary key, family text not null, given text not null",
+            "family text not null, extra text, given text not null, id integer primary key",
+        ] {
+            sql.exec_script("drop table if exists people; create table people (${table}); insert into people (id, given, family) values (1, 'A', 'B')")?
+            assert shop.queries.list_people()? == expected
+        }
+        sql.exec_script("drop table people; create table people (id integer primary key, nickname text not null, family text not null); insert into people values (1, 'C', 'B')")?
+        let read = try { let _ = shop.queries.list_people()?; "read" } catch { shop.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
+        assert read == "given is not in the result"
+    }
+}
+
+test "rows hold bytes, any number, and an infinity" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script(SCHEMA)?
+        let zero: f64 = 0.0
+        assert shop.queries.add_files(files: [
+            .{ id: 1, raw: [0u8, 255u8], price: .Some(sql.real(1.5)), weight: .Some(1.0 / zero), token: .Some("0190D8C4-5B1C-7C3E-9B1A-1D2E3F405060") },
+            .{ id: 2, raw: [], price: .Some(sql.int(3)), weight: .None, token: .None },
+        ])? == 2
+        let files = shop.queries.list_files()?
+        assert files[0].raw == [0u8, 255u8] && files[1].raw.len() == 0
+        assert files[0].price == sql.real(1.5) && files[1].price == sql.int(3)
+        assert files[0].weight == .Some(1.0 / zero) && files[1].weight is .None
+        let half: f64 = 0.5
+        for (price, weight, refused) in [(sql.bytes([1u8]), half, "price can't hold bytes, which a row has no form for"), (sql.int(1), zero / zero, "weight can't hold NaN")] {
+            let said = try { let _ = shop.queries.add_files(files: [.{ id: 3, raw: [], price: .Some(price.clone()), weight: .Some(weight), token: .None }])?; "sent" } catch { shop.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
+            assert said == refused
+        }
+        // A UUID is read from its text or its bytes.
+        sql.exec_script("update files set token = x'0190d8c45b1c7c3e9b1a1d2e3f405060' where id = 2")?
+        let tokens = shop.queries.list_files()?
+        assert tokens[0].token == .Some(std.Uuid.parse("0190d8c4-5b1c-7c3e-9b1a-1d2e3f405060")?) && tokens[1].token == tokens[0].token
+    }
+}
+
+test "a value sent is one the cast's JSON Schema takes" {
+    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+        sql.exec_script(SCHEMA)?
+        let zero: f64 = 0.0
+        assert shop.queries.add_event(click: .{ x: 1, at: .None, button: .None })? == 1
+        assert shop.queries.add_events(events: [.{ payload: .{ x: 2, at: .Some(1.5), button: .Some(.Left) } }])? == 1
+        let events = shop.queries.list_events()?
+        assert events[0].payload == "{\"x\":1,\"at\":null}"
+        assert events[1].payload == "{\"x\":2,\"at\":1.5,\"button\":\"left\"}"
+        let alone = try { let _ = shop.queries.add_event(click: .{ x: 1, at: .Some(zero / zero), button: .None })?; "sent" } catch { shop.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
+        assert alone == "click can't hold NaN or an infinity, which JSON has no form for"
+        let listed = try { let _ = shop.queries.add_events(events: [.{ payload: .{ x: 1, at: .Some(1.0 / zero), button: .None } }])?; "sent" } catch { shop.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
+        assert listed == "payload can't hold NaN or an infinity, which JSON has no form for"
+    }
+}

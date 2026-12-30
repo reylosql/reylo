@@ -1,4 +1,4 @@
-import { SHOW_RUST } from './languages.ts';
+import { SHOW_GO, SHOW_RUST } from './languages.ts';
 
 export type DocsProduct = 'reylo' | 'migrate';
 
@@ -104,20 +104,22 @@ const typescriptItems: PageListEntry[] = [
   { title: 'Primitives', href: '/docs/typescript/primitives' },
   { title: 'Inference', href: '/docs/typescript/inference' },
   { title: 'Dynamic queries', href: '/docs/typescript/dynamic-queries', badge: 'Preview' },
+  { title: 'Codegen', href: '/docs/typescript/codegen' },
   { title: 'Observability', href: '/docs/typescript/observability' },
 ];
 
 const reyloItems: PageListItem[] = [
   { title: 'Intro', href: introUrl },
   {
-    title: SHOW_RUST ? 'Usage with TypeScript' : 'Usage',
+    title: SHOW_RUST || SHOW_GO ? 'Usage with TypeScript' : 'Usage',
     href: '/docs/typescript',
     items: typescriptItems,
   },
   ...(SHOW_RUST ? [{ title: 'Usage with Rust', href: '/docs/rust' }] : []),
+  ...(SHOW_GO ? [{ title: 'Usage with Go', href: '/docs/go', badge: 'Preview' }] : []),
   { title: 'LSP', href: '/docs/lsp' },
   { title: 'Linting', href: '/docs/linting' },
-  { title: 'Codegen', href: '/docs/codegen' },
+  { title: 'Generators', href: '/docs/codegen' },
   { title: 'CLI', href: '/docs/reylo/cli' },
   { title: 'Configuration', href: '/docs/configuration', chip: '.reylo.yaml' },
   {

@@ -51,15 +51,19 @@ type Type struct {
 	Infinity     bool        `json:"infinity"`
 	NaN          bool        `json:"nan"`
 	Distinct     bool        `json:"distinct"`
+	Offset       bool        `json:"offset"`   // whether each time of day keeps a UTC offset beside it
 	Encoding     string      `json:"encoding"` // a string's character set, where it isn't any Unicode text
 	Size         *Size       `json:"size"`     // how many elements an array holds, or characters or bytes a string or bytes do
 	Element      *Slot       `json:"element"`
 	Of           *Type       `json:"type"` // an enum's: the kind its values are
+	Subtype      *Type       `json:"-"`    // a range's: the type of its bounds
 	Fields       []Slot      `json:"fields"`
 	Values       []EnumValue `json:"values"`
 	// A JSON value's: the JSON Schema every value satisfies, of a document a statement builds the
 	// JSON its database writes there. Without one, any JSON.
 	Schema json.RawMessage `json:"schema"`
+	// Whether the type is a SQLite column's declaration's (readDeclared), to which no value is held.
+	declared bool
 }
 
 // Size is how many elements, characters or bytes a value holds: exactly Exact, or at most Max, where known.
@@ -73,11 +77,17 @@ type EnumValue struct {
 	Name  string `json:"name"`
 }
 
-// UnmarshalJSON reads a literal as the enum of its one value, by which every reader reads it.
+// UnmarshalJSON reads a literal as the enum of its one value, by which every reader reads it, and the subtype
+// of a range, which is a name in a geometry.
 func (t *Type) UnmarshalJSON(data []byte) error {
 	type plain Type
 	if err := json.Unmarshal(data, (*plain)(t)); err != nil {
 		return err
+	}
+	if t.Kind == "range" || t.Kind == "multirange" {
+		return json.Unmarshal(data, &struct {
+			Subtype **Type `json:"subtype"`
+		}{&t.Subtype})
 	}
 	if t.Kind != "literal" {
 		return nil

@@ -1,10 +1,12 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
+import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
 import { existsSync, mkdirSync, mkdtempSync, readFileSync, realpathSync, rmSync, symlinkSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { basename, dirname, join, relative, sep } from "node:path";
 import { engine } from "../src/engine.ts";
+import { nativeBinary } from "../src/native.ts";
 import { connectionStringValue, dialectOf, findProjectFile, interpolate, MANIFESTS, OWN_CONFIG, ownershipCandidates, packageDir, projectMarkers, readEnvFile, resolveProject, sqliteName, sqlitePath, sqliteTarget, sqliteUrl, urlQuery } from "../src/project.ts";
 import { projectFileReader } from "../src/migrate-host.ts";
 import { Session } from "../src/analyze.ts";
@@ -443,6 +445,46 @@ test("a command's variables are its shell's, from the environment and the env fi
   const text = tree({ "package.json": "{}", ".reylo.yaml": "direct_url: postgres://app:${DB_PASSWORD}@h/app\n", ".env": "DB_PASSWORD=$(touch pwned)\n" });
   assert.equal(resolveProject(e, text, {}).url, "postgres://app:$(touch pwned)@h/app");
   assert.equal(existsSync(join(text, "pwned")), false);
+});
+
+// What each printed to stderr, its paths shortened, and what the message gives of it.
+const CRASHES: Record<string, [stderr: string, said: string]> = {
+  "a .sql file Node imports with no preload": [
+    `node:internal/modules/esm/get_format:243\n  throw new ERR_UNKNOWN_FILE_EXTENSION(ext, filepath);\n        ^\n\nTypeError [ERR_UNKNOWN_FILE_EXTENSION]: Unknown file extension ".sql" for /app/users.sql\n    at Object.getFileProtocolModuleFormat [as file:] (node:internal/modules/esm/get_format:243:9) {\n  code: 'ERR_UNKNOWN_FILE_EXTENSION'\n}\n\nNode.js v26.13.1\n`,
+    'TypeError [ERR_UNKNOWN_FILE_EXTENSION]: Unknown file extension ".sql" for /app/users.sql. Add --import reylo/register to the command',
+  ],
+  "Node, after a warning": [
+    `(node:71) ExperimentalWarning: SQLite is an experimental feature and might change at any time\n(Use \`node --trace-warnings ...\` to show where the warning was created)\nfile:///app/db.mjs:4\n  error: new Error("unused"),\n         ^\n\nError: no database for this branch.\n    at file:///app/db.mjs:4:7 {\n  [cause]: Error: inner\n}\n`,
+    "Error: no database for this branch",
+  ],
+  "Node, where a command it ran failed": [
+    `Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?\nnode:internal/errors:999\n  const err = new Error(message);\n              ^\n\nError: Command failed: docker compose up\n    at genericNodeError (node:internal/errors:999:15)\n`,
+    "Cannot connect to the Docker daemon at unix:///var/run/docker.sock. Is the docker daemon running?",
+  ],
+  "Node, where it read the stderr of a command it ran": [
+    `node:internal/errors:999\n  const err = new Error(message);\n              ^\n\nError: Command failed: cat seed.sql\ncat: seed.sql: No such file or directory\n\n    at genericNodeError (node:internal/errors:999:15)\n`,
+    "cat: seed.sql: No such file or directory",
+  ],
+  "Bun": [`3 | throw new TypeError("a: b")\n          ^\nTypeError: a: b\n      at /app/db.ts:3:11\n\nBun v1.4.3 (macOS arm64)\n`, "TypeError: a: b"],
+  "Bun, from the system": [`1 | readFileSync("seed.sql")\n    ^\nENOENT: no such file or directory, open 'seed.sql'\n    path: "seed.sql",\n`, "ENOENT: no such file or directory, open 'seed.sql'"],
+  "Bun, where a command it ran failed": [`cat: seed.sql: No such file or directory\n1 | await $\`cat seed.sql\`\n           ^\nShellError: Failed with exit code 1\n`, "cat: seed.sql: No such file or directory"],
+  "Python": [`Traceback (most recent call last):\n  File "/app/db.py", line 9, in <module>\n    connect()\npsycopg.errors.ConnectionException: connection refused\n`, "psycopg.errors.ConnectionException: connection refused"],
+  "Python, where a command it ran failed": [`cat: seed.sql: No such file or directory\nTraceback (most recent call last):\n  File "/app/db.py", line 2, in <module>\nsubprocess.CalledProcessError: Command ['cat', 'seed.sql'] returned non-zero exit status 1.\n`, "cat: seed.sql: No such file or directory"],
+  "sh": ["sh: op: command not found\n", "sh: op: command not found"],
+  "psql": [`psql: error: connection to server at "127.0.0.1", port 1 failed: Connection refused\n\tIs the server running on that host and accepting TCP/IP connections?\n`, 'psql: error: connection to server at "127.0.0.1", port 1 failed: Connection refused'],
+  "psql, after a notice": [`psql:a.sql:1: NOTICE:  extension "citext" already exists, skipping\npsql:a.sql:2: ERROR:  relation "users" does not exist\n`, 'psql:a.sql:2: ERROR:  relation "users" does not exist'],
+  "usage after the reason": ["\nunknown flag: --bogus\n\nUsage:  docker ps [OPTIONS]\n", "unknown flag: --bogus"],
+  "a long line": [`Error: ${"x".repeat(400)}\n`, `Error: ${"x".repeat(293)}`],
+};
+
+test("a command that crashes is an error that gives its reason, the same from the type check and the binary", { skip: posixShell }, async () => {
+  const e = await engine("postgres");
+  for (const [name, [stderr, said]] of Object.entries(CRASHES)) {
+    const root = tree({ "package.json": "{}", ".reylo.yaml": "direct_url: $(cat stderr.txt >&2; exit 1)\n", "stderr.txt": stderr, "q.sql": "select 1 as one" });
+    const error = `.reylo.yaml: "direct_url" runs \`cat stderr.txt >&2; exit 1\`, which exited with code 1: ${said}.`;
+    assert.equal(resolveProject(e, root, {}).error, error, name);
+    assert.equal(spawnSync(nativeBinary(), ["analyze", "q.sql"], { cwd: root, encoding: "utf8", env: { PATH: process.env.PATH } }).stderr, `reylo analyze: ${error}\n`, name);
+  }
 });
 
 test("a command that fails, prints nothing or is left open is an error that names it, and runs nothing more", { skip: posixShell }, async () => {

@@ -87,7 +87,7 @@ export const arrayWriter = (write?: Write, delim?: string, element: Kind = "text
   const level = (a: unknown[], path: string): unknown[] =>
     Array.from(a, (e, i) => {
       const at = `${path}[${i}]`;
-      if (e === null || e === undefined) return refuse(name, `is an array whose elements may not be null, and the element at ${at} is. Leave it out of the array.`);
+      if (e === null || e === undefined) return refuse(name, `is an array whose elements may not be null, and the element at ${at} is. Filter it out, or to write rows that hold nulls, pass one array of objects: as JSON, read with jsonb_to_recordset, or with ::rows(…).`);
       return Array.isArray(e) && isLevel(element, e) ? level(e, at) : write ? write(e, name + at, part) : e;
     });
   return arrayLiteral(level(v, ""), delim);

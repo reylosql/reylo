@@ -1,0 +1,1 @@
+insert into customers :customers::rows(id bigint not null, home address not null, other address, past address[] not null, moods mood[] not null, wishes mood[], embedding vector(3) not null, half halfvec(3), stays interval[] not null, mac macaddr, macs macaddr8[], emails email[] not null)

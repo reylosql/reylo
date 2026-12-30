@@ -12,7 +12,7 @@ use regex::Regex;
 use reylo_engine_core::config;
 use reylo_engine_core::dialect::Dialect;
 use serde_json::{json, Map, Value};
-use std::collections::HashMap;
+use std::collections::{HashMap, HashSet};
 use std::sync::LazyLock;
 
 /// The column the types are laid out within.
@@ -410,7 +410,7 @@ fn sqlite_declared_kind(declared: &str) -> String {
 
 const GEOMETRIC: [&str; 7] = ["point", "line", "lseg", "box", "path", "polygon", "circle"];
 
-fn geometric(t: &Value) -> Option<&str> {
+pub(crate) fn geometric(t: &Value) -> Option<&str> {
     label(t).filter(|l| GEOMETRIC.contains(l))
 }
 
@@ -569,14 +569,10 @@ fn kind_type(kind: &str) -> String {
     dedupe(parts).join(" | ")
 }
 
-fn dedupe(parts: Vec<String>) -> Vec<String> {
-    let mut kept: Vec<String> = Vec::new();
-    for part in parts {
-        if !kept.contains(&part) {
-            kept.push(part);
-        }
-    }
-    kept
+fn dedupe(mut parts: Vec<String>) -> Vec<String> {
+    let mut seen = HashSet::new();
+    parts.retain(|part| seen.insert(part.clone()));
+    parts
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -586,13 +582,14 @@ fn codec_type_of(codec: &str) -> &'static str {
     match codec {
         "decimal:number" => "number",
         "decimal:decimal.js" => r#"import("decimal.js").Decimal"#,
-        "decimal:bignumber.js" => r#"import("bignumber.js").BigNumber"#,
+        "decimal:bignumber.js" => r#"import("reylo/module").Instance<typeof import("bignumber.js")>"#,
         "decimal:big.js" => r#"import("big.js").Big"#,
         "bytes:string" => "string",
         "date" => "Temporal.PlainDate",
         "time" => "Temporal.PlainTime",
         "datetime" => "Temporal.PlainDateTime",
         "instant" => "Temporal.Instant",
+        "zoned_datetime" => "Temporal.ZonedDateTime",
         "duration" => "Temporal.Duration",
         "set:array" => "string[]",
         "vector:float32" => "Float32Array",
@@ -603,10 +600,25 @@ fn codec_type_of(codec: &str) -> &'static str {
     }
 }
 
+/// Whether every value of `t` is a ClickHouse IPv4 or IPv6, a Variant of the two included.
+fn is_address(t: &Value) -> bool {
+    match kind(t) {
+        "union" => items(&t["members"]).iter().all(is_address),
+        "string" => matches!(t["format"].as_str(), Some("ipv4" | "ipv6")),
+        _ => false,
+    }
+}
+
 /// The family of a value of type `t` that is no array, struct, map or tagged union.
 fn family(t: &Value, dialect: Dialect) -> Option<&'static str> {
     if kind(t) == "duration" {
         return Some("duration");
+    }
+    if kind(t) == "zoned_datetime" {
+        return Some("zoned_datetime");
+    }
+    if dialect == Dialect::Clickhouse && is_address(t) {
+        return Some("inet");
     }
     let name = bare_name(t);
     if kind(t) == "array" && (dialect == Dialect::Postgres && (name == "vector" || name == "halfvec") || dialect == Dialect::Mysql && name == "vector") {
@@ -623,7 +635,7 @@ fn family(t: &Value, dialect: Dialect) -> Option<&'static str> {
         "bytes" => Some("bytes"),
         "date" => Some("date"),
         "timestamp" => Some("datetime"),
-        "timestamptz" => (kind(t) != "zoned_datetime").then_some("instant"),
+        "timestamptz" => Some("instant"),
         "text" => (kind(t) == "time" && !truthy(t.get("offset"))).then_some("time"),
         "set" => Some("set"),
         _ => None,
@@ -670,6 +682,10 @@ fn codec_type(codec: &str, t: &Value, member: &dyn Fn(&Value) -> String, input: 
     if codec == "geometry" {
         let shape = if kind(t) == "geometry" { t["subtype"].as_str().and_then(geojson_type) } else { None };
         return format!(r#"import("geojson").{} & {{ srid{}: number }}"#, shape.unwrap_or("Geometry"), if input { "?" } else { "" });
+    }
+    // A ClickHouse IPv4 or IPv6 is the one or the other.
+    if codec == "inet:ip-address" && kind(t) == "string" {
+        return format!(r#"import("ip-address").Address{}"#, if t["format"] == "ipv4" { 4 } else { 6 });
     }
     if codec == "set:array" && kind(t) == "array" && is_mysql_set(t) {
         let element = member(&t["element"]["type"]);
@@ -1072,7 +1088,7 @@ fn literal_of(part: &str, primitive: &str) -> bool {
 /// `"infinity"` Postgres writes beside a date's text), and `never` adds nothing.
 fn union(parts: Vec<String>) -> String {
     // Each member once, where a part is a union itself: a member an earlier part has is left out.
-    let mut seen: Vec<&str> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
     let mut kept: Vec<String> = Vec::new();
     for part in &parts {
         let fresh: Vec<&str> = members_of(part).into_iter().filter(|member| !seen.contains(member)).collect();
@@ -1084,7 +1100,8 @@ fn union(parts: Vec<String>) -> String {
     if kept.iter().any(|p| p == JSON_TYPE) {
         return JSON_TYPE.into();
     }
-    let absorbed = |p: &str| ["string", "number", "boolean"].iter().any(|primitive| kept.iter().any(|k| k == primitive) && literal_of(p, primitive));
+    let primitives: Vec<&str> = ["string", "number", "boolean"].into_iter().filter(|primitive| kept.iter().any(|k| k == primitive)).collect();
+    let absorbed = |p: &str| primitives.iter().any(|primitive| literal_of(p, primitive));
     let real: Vec<String> = kept.iter().filter(|p| *p != "never" && !absorbed(p)).cloned().collect();
     if real.is_empty() {
         "never".into()
@@ -1274,7 +1291,8 @@ fn param_type(t: &Value, dialect: Dialect, in_row: bool, members: Option<&Value>
         }
         if kind.ends_with("[]") {
             let element = render_param_type(&t["element"]["type"], dialect, in_row, None, codecs);
-            let inner = if in_row && self::kind(&t["element"]["type"]) != "never" { or_null(&element) } else { element };
+            // A MySQL VECTOR's floats are never null.
+            let inner = if in_row && dialect != Dialect::Mysql && self::kind(&t["element"]["type"]) != "never" { or_null(&element) } else { element };
             let element = match element_key {
                 Some(key) => id_type(&inner, key),
                 None => inner,
@@ -1537,6 +1555,18 @@ pub(crate) fn strip_comments(text: &str, blank_strings: bool) -> String {
     out
 }
 
+static FLOAT16: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bFloat16Array\b").unwrap());
+static TEMPORAL: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"\bTemporal\.").unwrap());
+
+/// The TypeScript libs that declare the globals `types` name, which a project's own `lib` may leave
+/// out; never Temporal's where `own_temporal` says the project may declare it itself
+/// (src/query-module.ts, `libReferences`).
+pub(crate) fn lib_references(types: &[&str], own_temporal: bool) -> Vec<String> {
+    let text = strip_comments(&types.join("\n"), true);
+    let named = |of: &LazyLock<Regex>| of.is_match(&text);
+    [(!own_temporal && named(&TEMPORAL), "esnext.temporal"), (named(&FLOAT16), "es2025.float16")].into_iter().filter(|(named, _)| *named).map(|(_, lib)| format!(r#"/// <reference lib="{lib}" />"#)).collect()
+}
+
 /// The statement and module both declare Id locally. Only type references
 /// count, so callers first strip comments and string literals.
 fn id_declaration(text: &str) -> Option<&'static str> {
@@ -1694,6 +1724,27 @@ pub(crate) struct FullModuleTypes {
     pub(crate) columns: Option<String>,
 }
 
+/// An error for each parameter nothing in the statement types, at its first use.
+pub(crate) fn untyped_params(sql: &str, analysis: &Value, placeholders: &[(String, usize, usize)], project_file: &str) -> Vec<FileDiagnostic> {
+    let bytes = sql.as_bytes();
+    let mut diagnostics = Vec::new();
+    for q in items(&analysis["params"]) {
+        if kind(&q["type"]) != "unknown" {
+            continue;
+        }
+        let qname = q["name"].as_str().unwrap_or_default();
+        let at = placeholders.iter().find(|(n, _, _)| n == qname);
+        let span = match at {
+            Some((_, s, e)) => String::from_utf8_lossy(&bytes[(*s).min(bytes.len())..(*e).min(bytes.len())]).into_owned(),
+            None => format!(":{qname}"),
+        };
+        let written_ph = strip_mysql_cast(&span);
+        let message = format!("Nothing in the statement gives the parameter {written_ph} a type; cast it, as in {written_ph}::text, or set allow_untyped_params: true in {project_file}.");
+        diagnostics.push(FileDiagnostic { message, start: at.map_or(0, |(_, s, _)| *s) });
+    }
+    diagnostics
+}
+
 /// The full module types and diagnostics of a statement (src/module-types.ts, `moduleTypes`).
 pub(crate) fn full_module_types(
     sql: &str,
@@ -1714,21 +1765,7 @@ pub(crate) fn full_module_types(
         })
         .collect();
     if strict_params && diagnostics.is_empty() {
-        let bytes = sql.as_bytes();
-        for q in items(&analysis["params"]) {
-            if kind(&q["type"]) != "unknown" {
-                continue;
-            }
-            let qname = q["name"].as_str().unwrap_or_default();
-            let at = placeholders.iter().find(|(n, _, _)| n == qname);
-            let span = match at {
-                Some((_, s, e)) => String::from_utf8_lossy(&bytes[(*s).min(bytes.len())..(*e).min(bytes.len())]).into_owned(),
-                None => format!(":{qname}"),
-            };
-            let written_ph = strip_mysql_cast(&span);
-            let message = format!("Nothing in the statement gives the parameter {written_ph} a type; cast it, as in {written_ph}::text, or set allow_untyped_params: true in {project_file}.");
-            diagnostics.push(FileDiagnostic { message, start: at.map_or(0, |(_, s, _)| *s) });
-        }
+        diagnostics = untyped_params(sql, &analysis, placeholders, project_file);
     }
     let cardinality = match analysis["cardinality"].as_str().unwrap_or("many") {
         "at_most_one" => "maybeOne",
