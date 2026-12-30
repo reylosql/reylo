@@ -6025,6 +6025,20 @@ fn under_casts(node: &Node) -> &Node {
 /// What [`answering`] reads beneath an expression.
 fn reaching(node: &Node, strict: bool) -> Vec<Strict> {
     let answering = |arg: &Node| answering_with(arg, strict);
+    if strict {
+        // Each argument as the call takes it: a variadic call's, which the server prints as one
+        // `ARRAY[…]`, is an array no NULL in it makes NULL, and the walk ends at it.
+        let given: Vec<&Node> = match node.node.as_ref() {
+            Some(NodeEnum::AExpr(e)) if e.kind == protobuf::AExprKind::AexprOp as i32 => e.lexpr.iter().chain(&e.rexpr).map(|o| &**o).collect(),
+            Some(NodeEnum::FuncCall(f)) => f.args.iter().collect(),
+            Some(NodeEnum::NamedArgExpr(n)) => n.arg.as_deref().into_iter().collect(),
+            Some(NodeEnum::TypeCast(t)) => t.arg.as_deref().into_iter().collect(),
+            _ => Vec::new(),
+        };
+        if !given.is_empty() {
+            return given.into_iter().flat_map(answering).collect();
+        }
+    }
     match node.node.as_ref() {
         Some(NodeEnum::ColumnRef(c)) => {
             let fields: Option<Vec<String>> = c.fields.iter().map(|f| match f.node.as_ref() {
@@ -6034,18 +6048,12 @@ fn reaching(node: &Node, strict: bool) -> Vec<Strict> {
             fields.map(|column| vec![Strict { column, expr: None, calls: Vec::new() }]).unwrap_or_default()
         }
         Some(NodeEnum::AExpr(e)) if e.kind == protobuf::AExprKind::AexprOp as i32 => {
-            if strict {
-                return e.lexpr.iter().chain(e.rexpr.iter()).flat_map(|o| answering(o)).collect();
-            }
             let Some(op) = builtin_name(&e.name).filter(|o| POSTGRES_STRICT_OPERATORS.contains(&o.as_str())) else { return Vec::new() };
             let operands: Vec<Node> = e.lexpr.iter().chain(e.rexpr.iter()).map(|o| (**o).clone()).collect();
             let kind = if e.lexpr.is_some() { Kind::Infix } else { Kind::Prefix };
             operands.iter().flat_map(answering).map(|f| f.calling(kind, &op, operands.clone())).collect()
         }
         Some(NodeEnum::FuncCall(f)) if f.over.is_none() && f.agg_filter.is_none() && !f.agg_star && !f.agg_distinct && !f.func_variadic && f.agg_order.is_empty() => {
-            if strict {
-                return f.args.iter().flat_map(answering).collect();
-            }
             let Some(name) = builtin_name(&f.funcname).filter(|n| POSTGRES_STRICT.contains(&n.as_str())) else { return Vec::new() };
             f.args.iter().flat_map(answering).map(|s| s.calling(Kind::Function, &name, f.args.clone())).collect()
         }
@@ -6072,9 +6080,6 @@ fn reaching(node: &Node, strict: bool) -> Vec<Strict> {
                 .collect()
         }
         Some(NodeEnum::TypeCast(t)) => {
-            if strict {
-                return t.arg.as_deref().map(answering).unwrap_or_default();
-            }
             match (builtin_cast(t), t.arg.as_deref()) {
                 (Some((target, _)), Some(arg)) => answering(arg)
                     .into_iter()

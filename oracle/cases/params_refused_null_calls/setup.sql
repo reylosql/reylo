@@ -19,3 +19,6 @@ create type status as enum ('open', 'closed');
 create function status_label(status) returns text language sql immutable as $$ select case when $1 = 'open'::status then 'Open' when $1 = 'closed'::status then 'Closed' else 'Unknown' end $$;
 create cast (status as text) with function status_label(status) as assignment;
 create table tickets (id int primary key, status status, label text generated always as (status) stored not null);
+-- However its argument is given: `glue` is NULL for a NULL array given whole, as `tags` is, and
+-- `make_interval` for the NULL a name gives it, as `days` is.
+create table trials (id int primary key, tags text[], days int, glued text generated always as (glue(variadic tags)) stored not null, length interval generated always as (make_interval(days => days)) stored not null);
