@@ -242,6 +242,10 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 	case "boolean":
 		return "bool", nil
 	case "integer":
+		if t.Label == "tinyint(1)" && !at.inJSON && m.pkg.dialect == "mysql" {
+			// What MySQL calls a BOOLEAN. The driver refuses a number that is neither 1 nor 0.
+			return "bool", nil
+		}
 		bits := t.Bits
 		// An integer of no stated width, or past 64 bits, has no Go integer.
 		if bits > 64 || bits == 0 {

@@ -686,7 +686,7 @@ Nullable values become pointers like `*string`. Slices, `json.RawMessage`, and `
 | Integers | `int8` to `int64`, `uint8` to `uint64` for unsigned ones |
 | Floats | `float32`, `float64` |
 | Text | `string` |
-| `boolean`, `bit` (SQL Server) | `bool` |
+| `boolean`, `tinyint(1)` (MySQL), `bit` (SQL Server) | `bool` |
 | `bit` (MySQL) | `bool` for `bit(1)`, `uint64` when wider |
 | Binary | `[]byte` |
 | `uuid`, `uniqueidentifier` | `uuid.UUID` (`github.com/google/uuid`) |

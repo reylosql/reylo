@@ -254,6 +254,16 @@ func TestErrors(t *testing.T) {
 	if own := (*driver.MySQLError)(nil); !errors.As(err, &own) || own.Number != 1062 {
 		t.Errorf("an email twice: %v", err)
 	}
+	// A TINYINT(1) holds any number of its width, and only 1 and 0 are truth values.
+	if _, err := conn.ExecContext(ctx, "update users set active = 5 where id = ?", list[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := (mysqldb.GetUserQuery{ID: list[0].ID}).Run(ctx, conn); err == nil || !strings.Contains(err.Error(), `"active"`) {
+		t.Errorf("an active of 5 read as %+v %v", r, err)
+	}
+	if _, err := conn.ExecContext(ctx, "update users set active = 1 where id = ?", list[0].ID); err != nil {
+		t.Fatal(err)
+	}
 	// A temporary table hides the one of its name, and has no key.
 	if _, err := conn.ExecContext(ctx, "create temporary table users as select u.* from users u, (select 1 union all select 2) twice"); err != nil {
 		t.Fatal(err)
