@@ -221,10 +221,6 @@ pub struct Own {
 }
 
 impl Own {
-    fn versions(&self) -> Vec<Version> {
-        self.manifests.iter().map(|manifest| version(manifest)).collect()
-    }
-
     /// The crates the manifest turns on for the code in `file`, in a build that has `on`. A family is left
     /// out where the manifest alone doesn't settle its crate ([`Asked::settled`]).
     pub fn features(&self, package: &Path, file: Option<&Path>, on: Enabled) -> Enabled {
@@ -246,12 +242,15 @@ impl Own {
 pub fn own(package: &Path) -> Own {
     static OWN: Mutex<Vec<(PathBuf, Instant, Vec<Version>, Own)>> = Mutex::new(Vec::new());
     let mut held = OWN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    held.retain(|(dir, at, was, own)| dir != package || if own.manifests.is_empty() { at.elapsed() < UNREAD_TTL } else { own.versions() == *was });
+    held.retain(|(dir, at, was, own)| dir != package || if own.manifests.is_empty() { at.elapsed() < UNREAD_TTL } else { own.manifests.iter().map(|path| version(path)).eq(was.iter().copied()) });
     if let Some((_, _, _, own)) = held.iter().find(|(dir, _, _, _)| dir == package) {
         return own.clone();
     }
+    // As they were before the read, so that one edited while cargo reads it is read again.
+    let before: BTreeMap<PathBuf, Version> = package.ancestors().map(|dir| dir.join("Cargo.toml")).map(|path| { let was = version(&path); (path, was) }).collect();
     let own = read_own(&package.join("Cargo.toml")).unwrap_or_default();
-    held.push((package.to_path_buf(), Instant::now(), own.versions(), own.clone()));
+    let versions = own.manifests.iter().map(|path| before.get(path).copied().unwrap_or_else(|| version(path))).collect();
+    held.push((package.to_path_buf(), Instant::now(), versions, own.clone()));
     own
 }
 
@@ -328,6 +327,21 @@ mod tests {
         assert!(Enabled::named(ALL).features(Own::default().features(Path::new("/app"), None, Enabled::named(ALL))).jiff);
         // One crate of each family is nothing to settle, so no manifest is read.
         assert!(Enabled::named(ALL).ambiguous() && !Enabled::named(&["jiff", "bigdecimal", "ipnet", "uuid"]).ambiguous());
+    }
+
+    #[test]
+    fn a_manifest_is_read_again_once_it_changes() {
+        let dir = std::env::temp_dir().join(format!("reylo-build-manifest-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "").unwrap();
+        let on = Enabled::named(ALL);
+        for (library, dates) in [("chrono", Dates::Chrono), ("time", Dates::Time), ("chrono", Dates::Chrono)] {
+            std::fs::write(dir.join("Cargo.toml"), format!("[package]\nname = \"kept\"\nversion = \"0.0.0\"\nedition = \"2021\"\n[dependencies]\nreylo = {{ version = \"0\", features = [\"{library}\"] }}\n")).unwrap();
+            for _ in 0..2 {
+                assert_eq!(on.features(own(&dir).features(&dir, None, on)).options.dates, Some(dates), "{library}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

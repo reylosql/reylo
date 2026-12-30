@@ -399,11 +399,13 @@ impl Project {
         Ok(Project { file, root, package, cwd: cwd.to_path_buf(), config, migrate_allow, env_files, env_file_values, markers, env })
     }
 
-    /// Whether `other` read the same settings from the same files, so that one's database URL is the
-    /// other's, but for what the process's own environment says.
+    /// Whether the database URL of `other` is this project's: the same settings and env files, and the
+    /// same values in the environment for the variables the URL names. What else a command in
+    /// `direct_url` may read is not compared.
     #[doc(hidden)]
-    pub fn reads_alike(&self, other: &Project) -> bool {
-        self.file == other.file && self.config == other.config && self.env_files == other.env_files && self.env_file_values == other.env_file_values
+    pub fn same_url(&self, other: &Project) -> bool {
+        let named = |project: &Project| substitute::substitute(project.config.direct_url.as_deref().unwrap_or("${DATABASE_URL}"), &|name| project.env.get(name).cloned());
+        self.file == other.file && self.config == other.config && self.env_files == other.env_files && self.env_file_values == other.env_file_values && named(self) == named(other)
     }
 
     /// The process's environment the project was read with.

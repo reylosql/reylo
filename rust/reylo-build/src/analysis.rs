@@ -269,17 +269,20 @@ struct Kept {
     project: Arc<Project>,
 }
 
-/// A file's version: when it was written, its length and its place on the disk, which a file put in
-/// its place changes; none where there is no file.
-pub(crate) type Version = Option<(Option<SystemTime>, u64, u64)>;
+/// A file's version: when it was written, its length and, on Unix, its inode and when that last changed,
+/// as a new file in its place or other permissions change it; none where there is no file.
+pub(crate) type Version = Option<(Option<SystemTime>, u64, [i64; 3])>;
 
 pub(crate) fn version(path: &Path) -> Version {
     let file = std::fs::metadata(path).ok()?;
     #[cfg(unix)]
-    let place = std::os::unix::fs::MetadataExt::ino(&file);
+    let inode = {
+        use std::os::unix::fs::MetadataExt;
+        [file.ino() as i64, file.ctime(), file.ctime_nsec()]
+    };
     #[cfg(not(unix))]
-    let place = 0;
-    Some((file.modified().ok(), file.len(), place))
+    let inode = [0; 3];
+    Some((file.modified().ok(), file.len(), inode))
 }
 
 /// The project of the `.sql` files in `dir`, as `reylo analyze` resolves it (`reylo_engine::project`),
@@ -355,11 +358,11 @@ fn locate(project: &Arc<Project>, given: Option<&str>) -> Result<Located, String
     if let Some(name) = offline.filter(|_| require_live) {
         return Err(format!("REYLO_REQUIRE_LIVE=1 conflicts with {name}: unset the offline switch to check the database."));
     }
-    // The URL may run a command, so it is kept per project, for every directory of one, while the
-    // project's files say the same.
+    // The URL may run a command, so it is kept per project, for every directory of one, while its
+    // files and variables say the same.
     let mut held = LOCATED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
     if let Some((_, _, located)) = held.iter().find(|(p, at, l)| {
-        !overridden && p.root == project.root && l.offline == offline && l.require_live == require_live && at.elapsed() < URL_TTL && p.reads_alike(project)
+        !overridden && p.root == project.root && l.offline == offline && l.require_live == require_live && at.elapsed() < URL_TTL && p.same_url(project)
     }) {
         return Ok(located.clone());
     }
@@ -908,6 +911,9 @@ mod tests {
         let shadow = "postgres://u@ci/temporary";
         assert_eq!(locate(None, &[forced[0], ("REYLO_ANALYSIS_URL", shadow)]).unwrap().url.as_deref(), Some(shadow));
         assert_eq!(locate(None, &[]).unwrap().url.as_deref(), dev);
+        // Two crates of one project in an editor's macro server, where a build script sets each its own.
+        assert_eq!(locate(None, &[("DATABASE_URL", "postgres://u@crate/app")]).unwrap().url.as_deref(), Some("postgres://u@crate/app"));
+        assert_eq!(locate(None, &[]).unwrap().url.as_deref(), dev);
         let live = ("REYLO_REQUIRE_LIVE", "1");
         let online = locate(None, &[live, forced[0], ("REYLO_OFFLINE", "false")]).unwrap();
         assert!(online.require_live);
@@ -964,20 +970,38 @@ mod tests {
             is("and unset", &[], "postgres://u@repo/app");
             write(".env", "DATABASE_URL=postgres://u@other/app\n");
             is("an env file edited", &[], "postgres://u@other/app");
+            write(".env.new", "DATABASE_URL=postgres://u@ether/app\n");
+            std::fs::rename(repo.join(".env.new"), repo.join(".env")).unwrap();
+            is("another of its length in its place", &[], "postgres://u@ether/app");
             write(".env.local", "DATABASE_URL=postgres://u@local/app\n");
             is("an env file that was missing", &[], "postgres://u@local/app");
             write(".reylo.yaml", "direct_url: postgres://u@written/app\n");
             is("the project file edited", &[], "postgres://u@written/app");
+            write("named.yaml", "direct_url: postgres://u@named/app\n");
+            let named = [("REYLO_CONFIG", "../named.yaml")];
+            is("another project file named", &named, "postgres://u@named/app");
+            write("named.yaml", "direct_url: ${NAMED}\n");
+            let set = |value| [named[0], ("NAMED", value)];
+            is("and edited", &set("postgres://u@one/app"), "postgres://u@one/app");
+            is("a variable it names", &set("postgres://u@two/app"), "postgres://u@two/app");
             write("app/.env", "DATABASE_URL=postgres://u@crate/app\n");
             write("app/reylo/schema.sql", "");
             is("a nearer project, by its schema", &[], "postgres://u@crate/app");
+            write("app/src/reports/.env", "DATABASE_URL=postgres://u@package/app\n");
+            write("app/src/reports/reylo/schema.sql", "");
+            is("a schema in no package", &[], "postgres://u@crate/app");
+            write("app/src/reports/package.json", "{}");
+            is("which a manifest makes one", &[], "postgres://u@package/app");
             write("app/src/reports/.reylo.yaml", "direct_url: postgres://u@folder/app\n");
             is("a nearer one, by its project file", &[], "postgres://u@folder/app");
             // A refusal is not kept, so its repair is seen.
             write("app/src/reports/.reylo.yaml", "direct_url: [\n");
             assert!(find(code, &[]).is_err());
             std::fs::remove_file(folder.join(".reylo.yaml")).unwrap();
+            is("a refusal repaired", &[], "postgres://u@package/app");
+            std::fs::remove_file(folder.join("package.json")).unwrap();
             is("the nearest removed", &[], "postgres://u@crate/app");
+            std::fs::remove_dir_all(folder.join("reylo")).unwrap();
             std::fs::remove_dir_all(krate.join("reylo")).unwrap();
             is("and the next", &[], "postgres://u@written/app");
             std::fs::remove_file(repo.join(".env.local")).unwrap();
