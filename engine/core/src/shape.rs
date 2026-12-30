@@ -110,14 +110,15 @@ fn settled_inside(slot: Slot) -> Slot {
 }
 
 /// A type inside a document, those inside it spelled already: one of no known type is any JSON, and
-/// so is a union with any JSON in it; a row whose fields no one knows, which a column gives as text,
-/// is an object of any keys; an array of no positions is a list; and text names no encoding JSON's
+/// so is a union with any JSON in it; of what a column gives as text and Postgres writes otherwise, a
+/// row whose fields no one knows is an object of any keys and a catalog's vector any JSON, its list; an array of no positions is a list; and text names no encoding JSON's
 /// own text doesn't have, as the text a statement was refused for does.
 fn spelled(ty: Type) -> Type {
     match ty.kind {
         Kind::Unknown => Type::json(),
         Kind::Union(union) if ty.label.is_none() => if union.members.iter().any(Type::is_any_json) { Type::json() } else { Type::union(union.members) },
         Kind::Opaque if ty.label.as_deref() == Some("record") => record(Slot::nullable(Type::json())),
+        Kind::Opaque if matches!(ty.label.as_deref(), Some("int2vector" | "oidvector")) => Type::json(),
         Kind::Struct(of) => last_of_each_name(of).map_or_else(Type::json, |of| Type { kind: Kind::Struct(of), ..ty }),
         Kind::Tuple(of) if of.elements.is_empty() && of.optional_elements.is_empty() => of.rest.map_or_else(empty_array, |rest| Type::array(*rest)),
         Kind::String(text) if text.names_encoding_alone() => Type { kind: Kind::String(StringType { encoding: None, ..text }), ..ty },
@@ -310,6 +311,7 @@ mod tests {
         assert_eq!(built(row()).short(), "jsonb map(string => json?)");
         assert_eq!(built(object(&[("rows", Type::array(Slot::nullable(row())))])).short(), "jsonb { rows: map(string => json?)?[] }");
         assert_eq!(settled(row()), row());
+        assert_eq!(built(object(&[("keys", Type::opaque("int2vector")), ("path", Type::opaque("ltree"))])).short(), "jsonb { keys: json?, path: ltree }");
         // An array of no positions is a list, a lone null may be null, and text is JSON's own.
         let none = |rest: Option<Slot>| built(Kind::Tuple(TupleType { rest: rest.map(Box::new), ..TupleType::default() }).into());
         assert_eq!(none(None), built(empty_array()));
