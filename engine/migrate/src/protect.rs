@@ -404,7 +404,8 @@ impl Copy {
                 Some(at)
             } else {
                 let named = any(last(at))?;
-                match (1..select).find(|&k| depths[k] == 0 && (matches!(word(k - 1), "WITH" | "RECURSIVE") || symbol(k - 1, ",")) && any(k).as_deref() == Some(named.as_str())) {
+                // A name with its schema is a table's, never a query's.
+                match (1..select).find(|&k| last(at) == at && depths[k] == 0 && (matches!(word(k - 1), "WITH" | "RECURSIVE") || symbol(k - 1, ",")) && any(k).as_deref() == Some(named.as_str())) {
                     // One that names its own columns may give another's under the table's.
                     Some(k) => Some((k + 1..select).find(|&k| !matches!(word(k), "AS" | "NOT" | "MATERIALIZED")).filter(|&j| j > k + 1 && j < at)?),
                     None => {
@@ -669,6 +670,9 @@ mod tests {
             assert_eq!(leaves(d, &sql, users(&whole)), ["table users"], "{with}");
         }
         assert_eq!(leaves(d, &rebuilt("select *").replace("from users;", "from 'users';"), users(&whole)), [""; 0]);
+        let named = |with: &str, from: &str| format!("create table _users (id integer, email text, nick text); with {with} insert into _users select id, email, nick from {from}; drop table users; alter table _users rename to users;");
+        assert_eq!(leaves(d, &named("posts as (select id from users)", "main.posts"), users(&whole)), ["table users"]);
+        assert_eq!(leaves(d, &named("users as (select * from main.users)", "users"), users(&whole)), [""; 0]);
         for from in ["select id, title as email, key as nick from posts where id in (select id from users)", "select p.id, u.email, u.nick from posts p join users u on u.id = p.id", "select id, users as email, key as nick from posts"] {
             let sql = format!("create table _users (id integer, email text, nick text); insert into _users (id, email, nick) {from}; drop table users; alter table _users rename to users;");
             assert_eq!(leaves(d, &sql, users(&whole)), ["table users"], "{from}");
