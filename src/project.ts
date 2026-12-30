@@ -583,6 +583,27 @@ function windowsShell(): { binary: string } | { error: string } {
   }
 }
 
+/** A line that opens with an error's name, a program's before it or not: `TypeError [ERR_X]: …`, `ENOENT: …`, `psql:a.sql:1: ERROR: …`. */
+const ERROR_LINE = /^(?:\S+: )?(?:[\w.$]*(?:[Ee]rror|Exception)|E[A-Z]+)(?: \[\w+\])?: (.*)/;
+
+/**
+ * Why a command failed, off its stderr: the first line that names an error, since a crash in Node,
+ * Bun or Python opens with where it happened, else the first line. One that says only that a
+ * command of its own failed gives way to what that command printed: the line after it where the
+ * script read that command's stderr, else the first. At most 300 characters, as a command can print
+ * a password. `command_error` in engine/native/src/project.rs reads the same.
+ */
+function commandError(stderr: string): string | undefined {
+  const lines = stderr.split(/\r?\n/).filter((line) => line.trim());
+  const errors = lines.flatMap((line, i) => {
+    const said = ERROR_LINE.exec(line)?.[1];
+    return said === undefined ? [] : [{ line, after: lines[i + 1] ?? "", command: /^Command | exit /.test(said) }];
+  });
+  const why = errors.find((e) => !e.command)?.line ?? (errors[0] && /^\S/.test(errors[0].after) ? errors[0].after : lines[0]);
+  const said = why?.trim().slice(0, 300).replace(/\.$/, "");
+  return said?.includes('Unknown file extension ".sql"') ? `${said}. Add --import reylo/register to the command` : said;
+}
+
 /** What a command in `direct_url` of the project file `file` prints, its trailing newlines dropped, or why it printed nothing usable. */
 function commandOutput(command: string, file: string, cwd: string, env: Record<string, string>, fresh: boolean): { value: string } | { error: string } {
   const key = `${cwd}\0${command}\0${JSON.stringify(Object.entries(env).sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0)))}`;
@@ -601,7 +622,7 @@ function commandOutput(command: string, file: string, cwd: string, env: Record<s
   const run = shell ? spawnSync(shell.binary, ["shell", "-c", command], options) : spawnSync(command, { ...options, shell: true });
   // Another command's refusal, from a run inside this one, is given whole, for the run outside to know its own by.
   const lines = run.stderr?.split(/\r?\n/).map((line) => line.trim()) ?? [];
-  const said = lines.find((line) => line.includes(ENDLESS) || line.includes(TOO_DEEP))?.replace(/\.$/, "") ?? lines.find(Boolean)?.slice(0, 300);
+  const said = lines.find((line) => line.includes(ENDLESS) || line.includes(TOO_DEEP))?.replace(/\.$/, "") ?? commandError(run.stderr ?? "");
   let outcome: { value: string } | { error: string };
   if (run.error) {
     const timedOut = (run.error as NodeJS.ErrnoException).code === "ETIMEDOUT";
