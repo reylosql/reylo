@@ -323,7 +323,9 @@ Pass a plain value or an ID of the right type. Composite and alternate unique ke
 
 ### Decimals
 
-SQLite has no decimal type. A `NUMERIC` or `DECIMAL` column holds whatever was stored, so it's typed `number | string`. Store exact amounts as integers of the smallest unit, as in `orders.total_cents`. Here it holds 1250 and 1251:
+SQLite has no decimal type. A `NUMERIC` or `DECIMAL` column holds whatever was stored, so it's typed `number | string`.
+
+To get a `number`, write `cast(price as numeric)`. Store exact amounts as integers of the smallest unit, as in `orders.total_cents`. Here it holds 1250 and 1251:
 
 <Pairs>
 

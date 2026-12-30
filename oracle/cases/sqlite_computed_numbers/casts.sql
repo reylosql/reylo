@@ -1,0 +1,1 @@
+select cast(s as numeric) as a, cast(d as decimal(10, 2)) as b, cast(b as numeric) as c, cast(v as date) as d, cast(n as numeric) as e, coalesce(cast(s as numeric), 0) as f, json_object('n', cast(s as numeric)) as g from t order by id
