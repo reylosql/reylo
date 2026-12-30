@@ -5,7 +5,7 @@ import { engine } from "../src/engine.ts";
 import type { ModuleInput } from "../src/loader.ts";
 import { withBases, type EngineType } from "../src/engine-type.ts";
 import { jsonNumbers } from "../src/render.ts";
-import { array, checked, field, pg, record } from "./descriptors.ts";
+import { array, checked, field, my, pg, record } from "./descriptors.ts";
 import { codeOf, columnsOf, inputOf, piecesOf, type Param } from "./emitted.ts";
 
 // Statements' analyses as the engine gave them, each with the project's settings, and the module a
@@ -55,6 +55,9 @@ test("a Postgres module imports the piece each of its columns and parameters nee
   assert.deepEqual(await pieces([], [rows(pg("money"))]), ["checkPlain", "moneyCheck", "rowsWriter", "writeJsonText"]);
   assert.deepEqual(await pieces([], [rows(array(pg("int8")))]), ["checkArray", "checkInteger", "rowsWriter", "writeJsonText"]);
   assert.deepEqual(await pieces([], [rows(pg("point"))]), ["checkAny", "rowsWriter", "writeJsonText"]);
+  assert.deepEqual(await pieces([], [rows(pg("inet"))]), ["checkPlain", "rowsWriter", "writeJsonText"]);
+  assert.deepEqual(await piecesOf({ dialect: "mysql", params: [{ name: "p", ...rows(my("set")) }] }), ["checkSet", "rowsWriter"]);
+  assert.deepEqual(await piecesOf({ dialect: "mysql", params: [{ name: "p", ...rows({ kind: "geometry", label: "point" }) }] }), ["checkBytes", "rowsWriter"]);
   // A column a later one of its name hides from the row keeps its reader, which a Standard Query's columns hand over by place.
   assert.deepEqual(await piecesOf({ dialect: "postgres", columns: [{ name: "v", type: array(pg("int4")) }, { name: "v", type: pg("text") }] }), ["arrayReader", "readNumber"]);
 });
