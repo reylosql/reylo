@@ -32,6 +32,7 @@ fn command(driver: Driver) -> &'static str {
         Driver::Sqlx => "reylo generate:rust-sqlx",
         Driver::TokioPostgres => "reylo generate:rust-tokio-postgres",
         Driver::Tiberius => "reylo generate:rust-tiberius",
+        Driver::Clickhouse => "reylo generate:rust-clickhouse",
     }
 }
 
@@ -42,7 +43,7 @@ fn mark(driver: Driver) -> String {
 
 /// Whether the generator wrote `text`, for any driver, so that a crate can move from one to another.
 fn ours(text: &str) -> bool {
-    [Driver::Sqlx, Driver::TokioPostgres, Driver::Tiberius].into_iter().any(|driver| text.starts_with(&mark(driver))) || OLD_MARKS.iter().any(|mark| text.starts_with(mark))
+    [Driver::Sqlx, Driver::TokioPostgres, Driver::Tiberius, Driver::Clickhouse].into_iter().any(|driver| text.starts_with(&mark(driver))) || OLD_MARKS.iter().any(|mark| text.starts_with(mark))
 }
 
 /// The headers earlier versions wrote, still accepted when writing over a file.
@@ -113,6 +114,11 @@ pub fn rust_tokio_postgres() -> Generator {
 /// The modules of tiberius queries, as `#[reylo::tiberius::sql]` writes them.
 pub fn rust_tiberius() -> Generator {
     Generator { driver: Driver::Tiberius, ..Generator::default() }
+}
+
+/// The modules of queries on the `clickhouse` crate, as `#[reylo::clickhouse::sql]` writes them.
+pub fn rust_clickhouse() -> Generator {
+    Generator { driver: Driver::Clickhouse, ..Generator::default() }
 }
 
 impl Generator {
@@ -354,7 +360,7 @@ fn project_dir(file: &Path) -> &Path {
 /// One statement's module as `reylo analyze --format rust` prints it: the items its `.rs` file
 /// would hold, without the check that reads its `.sql` file, which a module printed has no path to.
 pub fn module_text(dialect: crate::Dialect, options: TargetFeatures, project: &Project, analysis: &Value) -> Result<String, String> {
-    let generated = options.module(dialect, Driver::Sqlx, analysis, project, false)?;
+    let generated = options.module(dialect, Driver::of(dialect).unwrap_or_default(), analysis, project, false)?;
     let mut file: syn::File = syn::parse2(generated.tokens).map_err(|e| format!("the generated module does not parse: {e}"))?;
     crate::readable::readable(&mut file);
     Ok(prettyplease::unparse(&file))

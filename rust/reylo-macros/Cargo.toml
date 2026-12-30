@@ -44,6 +44,8 @@ sqlx_0_8 = []
 sqlx = []
 tokio_postgres = []
 tiberius = []
+# The clickhouse crate's, which runs ClickHouse's alone, so it builds the engine and client too.
+clickhouse = ["reylo-build?/clickhouse"]
 
 [dependencies]
 # The statement's analysis, and the module's items from it.

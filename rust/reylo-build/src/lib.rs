@@ -9,7 +9,7 @@
 //! }
 //! ```
 //!
-//! The public API is `rust_sqlx()`, `rust_tokio_postgres()`, `rust_tiberius()` and what each returns. Every other item is hidden from
+//! The public API is `rust_sqlx()`, `rust_tokio_postgres()`, `rust_tiberius()`, `rust_clickhouse()` and what each returns. Every other item is hidden from
 //! these docs: it belongs to Reylo's own crates and can change in any release.
 //!
 //! Each statement's module holds:
@@ -27,6 +27,7 @@
 
 mod names;
 mod sqlcommenter;
+mod clickhouse;
 mod tiberius;
 mod tokio_postgres;
 mod types;
@@ -55,7 +56,7 @@ pub mod generate;
 #[cfg(feature = "generate")]
 mod builder;
 #[cfg(feature = "generate")]
-pub use builder::{rust_sqlx, rust_tiberius, rust_tokio_postgres, RustSqlx, RustTiberius, RustTokioPostgres};
+pub use builder::{rust_clickhouse, rust_sqlx, rust_tiberius, rust_tokio_postgres, RustClickhouse, RustSqlx, RustTiberius, RustTokioPostgres};
 
 /// Where a statement's byte stands in the string literal that holds it.
 #[doc(hidden)]
@@ -90,18 +91,19 @@ pub enum Dialect {
     Sqlite,
     Mysql,
     Sqlserver,
+    Clickhouse,
 }
 
 impl Dialect {
-    /// The engine's database as the crate's, or why the crate types none of its statements.
-    pub fn of_engine(dialect: reylo_engine_core::dialect::Dialect) -> Result<Dialect, String> {
+    /// The engine's database as the crate's.
+    pub fn of_engine(dialect: reylo_engine_core::dialect::Dialect) -> Dialect {
         use reylo_engine_core::dialect::Dialect as Engine;
         match dialect {
-            Engine::Postgres => Ok(Dialect::Postgres),
-            Engine::Sqlite => Ok(Dialect::Sqlite),
-            Engine::Mysql => Ok(Dialect::Mysql),
-            Engine::Sqlserver => Ok(Dialect::Sqlserver),
-            Engine::Clickhouse => Err(format!("the Rust crate has no {} driver yet", dialect.title())),
+            Engine::Postgres => Dialect::Postgres,
+            Engine::Sqlite => Dialect::Sqlite,
+            Engine::Mysql => Dialect::Mysql,
+            Engine::Sqlserver => Dialect::Sqlserver,
+            Engine::Clickhouse => Dialect::Clickhouse,
         }
     }
 }
@@ -140,17 +142,30 @@ pub enum Driver {
     TokioPostgres,
     /// SQL Server alone.
     Tiberius,
+    /// ClickHouse alone, on the crate of its name.
+    Clickhouse,
 }
 
 impl Driver {
+    /// The one driver `dialect`'s statements run on, where it has one of its own.
+    pub(crate) fn of(dialect: Dialect) -> Option<Driver> {
+        match dialect {
+            Dialect::Sqlserver => Some(Driver::Tiberius),
+            Dialect::Clickhouse => Some(Driver::Clickhouse),
+            Dialect::Postgres | Dialect::Mysql | Dialect::Sqlite => None,
+        }
+    }
+
     /// Why a statement of `dialect` doesn't run on the driver, where it doesn't.
     fn refuses(self, dialect: Dialect) -> Option<&'static str> {
         match (self, dialect) {
-            (Driver::TokioPostgres, Dialect::Postgres) | (Driver::Tiberius, Dialect::Sqlserver) => None,
-            (Driver::Sqlx | Driver::TokioPostgres, Dialect::Sqlserver) => Some("sqlx and tokio-postgres have no SQL Server driver: use reylo::tiberius::query! or #[reylo::tiberius::sql]"),
+            (Driver::TokioPostgres, Dialect::Postgres) | (Driver::Tiberius, Dialect::Sqlserver) | (Driver::Clickhouse, Dialect::Clickhouse) => None,
+            (_, Dialect::Clickhouse) => Some("ClickHouse's queries run on the clickhouse crate: use reylo::clickhouse::query! or #[reylo::clickhouse::sql]"),
+            (_, Dialect::Sqlserver) => Some("SQL Server's queries run on tiberius: use reylo::tiberius::query! or #[reylo::tiberius::sql]"),
             (Driver::Sqlx, _) => None,
             (Driver::TokioPostgres, _) => Some("reylo::tokio_postgres runs Postgres's queries alone: use reylo::sqlx::query! or #[reylo::sqlx::sql]"),
             (Driver::Tiberius, _) => Some("reylo::tiberius runs SQL Server's queries alone: use reylo::sqlx::query! or #[reylo::sqlx::sql]"),
+            (Driver::Clickhouse, _) => Some("reylo::clickhouse runs ClickHouse's queries alone: use reylo::sqlx::query! or #[reylo::sqlx::sql]"),
         }
     }
 }
@@ -498,12 +513,14 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
     }
     let on_tokio = options.driver == Driver::TokioPostgres;
     let on_tds = options.driver == Driver::Tiberius;
+    let on_ch = options.driver == Driver::Clickhouse;
     if let Some(why) = options.driver.refuses(dialect) {
         return Err(syn::Error::new(span, why));
     }
     let (db, db_row) = match dialect {
         _ if on_tokio => (quote!(), quote!(::reylo::__private::tokio::Row)),
         Dialect::Sqlserver => (quote!(), quote!(::reylo::__private::tds::Row)),
+        Dialect::Clickhouse => (quote!(), quote!()),
         Dialect::Postgres => (quote!(::reylo::sqlx::Postgres), quote!(::reylo::sqlx::postgres::PgRow)),
         Dialect::Sqlite => (quote!(::reylo::sqlx::Sqlite), quote!(::reylo::sqlx::sqlite::SqliteRow)),
         Dialect::Mysql => (quote!(::reylo::sqlx::MySql), quote!(::reylo::sqlx::mysql::MySqlRow)),
@@ -516,6 +533,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         RowFrom { row: db_row.clone(), places: quote!(::reylo::__private::Places), result: quote!(::reylo::sqlx::Result), uuid: quote!(::reylo::__private::uuid) }
     };
     let mut column_types = Vec::new();
+    let (mut ch_types, mut ch_locals) = (Vec::new(), Vec::new());
     let mut fields = Vec::new();
     let mut gets = Vec::new();
     let mut values = Vec::new();
@@ -539,6 +557,10 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
             column_types.push(types.tokio_column(&column.name, column.whole.as_ref().unwrap_or(&column.ty))?);
         } else if on_tds {
             read = shape.tds_read(&local, &index);
+        } else if on_ch {
+            // The decoder reads each column in the order the server has them.
+            ch_types.push(shape.ty());
+            ch_locals.push(local.clone());
         } else if !shape.decoded_as_is() {
             let decoded = shape.decode(quote!(#local), &column.name);
             // Typed, since a vector converts into the field's type with `From`, which the crate's
@@ -550,7 +572,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         let holds_uuid = shape.holds_uuid(&column.ty);
         // A field the crate declares may be the UUID such a column holds, which the field's type
         // says, so the trait reads the column itself.
-        let by_field = (whole_row || own.is_some()) && holds_uuid && options.uuid;
+        let by_field = (whole_row || own.is_some()) && holds_uuid && options.uuid && !on_ch;
         let mut convert = |at: Span| {
             let ident = format_ident!("__ReyloColumn{}", i, span = at);
             if by_field {
@@ -558,7 +580,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
                 let row = if on_tokio || on_tds { quote!(row, places) } else { quote!(row, &places) };
                 quote_spanned!(at=> #ident::__reylo_from(#row)?)
             } else {
-                column_traits.push(column_into(&ident, column, &shape.ty(), holds_uuid));
+                column_traits.push(column_into(&ident, column, &shape.ty(), holds_uuid && !on_ch));
                 quote_spanned!(at=> #ident::__reylo_from(#local))
             }
         };
@@ -596,6 +618,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
     if let Some(p) = params_partial {
         check_names(p, params.iter().map(|p| p.name.as_str()), "parameter", "a parameter of the statement")?;
     }
+    let ch_declared = if on_ch { clickhouse::declared(analysis) } else { Default::default() };
     let mut param_fields = Vec::new();
     let mut vector_binds = false;
     let mut halfvec_binds = false;
@@ -635,6 +658,8 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
             Driver::Sqlx => quote!(::reylo::sqlx::types::Json),
             Driver::TokioPostgres => types.json_writer(&param.ty),
             Driver::Tiberius => quote!(::reylo::__private::tds::TdsJson),
+            // ClickHouse declares no parameter as JSON.
+            Driver::Clickhouse => quote!(),
         };
         let name = &param.name;
         // What a cast MySQL makes itself holds, past which it would round the value.
@@ -677,7 +702,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
                         bind_declared(index, &param.name, &shape, this, 0, &mut declared, text)
                     }
                 };
-                (quote!(#written), encode)
+                (quote!(#written), if on_ch { quote!(&#encode) } else { encode })
             }
             None => {
                 borrows |= borrowed;
@@ -686,6 +711,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
                 // a reference to the field without borrowing it for the life of a stream.
                 let encode = match shape.innermost().1 {
                     _ if check.is_some() => shape.encode_leaves(this, &|_, _, v| check.as_ref().map(|check| check.value(v, &json)).unwrap_or_default()),
+                    _ if on_ch => this,
                     _ if on_tokio => shape.tokio_write(this, &|v| quote!(#json(::reylo::__private::written(#name, #v)))),
                     _ if on_tds => shape.tds_write(this, &|v| quote!(#json(::reylo::__private::written(#name, #v)))),
                     types::Leaf::Json(Some(_)) => shape.encode_leaves(this, &|_, _, v| quote!(#json(::reylo::__private::written(#name, #v)))),
@@ -709,6 +735,10 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
             Driver::Sqlx => {}
             Driver::TokioPostgres => drop(param_types.insert(param.name.clone(), types.pg_type(&param.ty)?)),
             Driver::Tiberius => drop(param_types.insert(param.name.clone(), types.declared(param)?)),
+            Driver::Clickhouse => {
+                let ty = ch_declared.get(&param.name).ok_or_else(|| read("placeholders"))?;
+                param_types.insert(param.name.clone(), quote!(#ty));
+            }
         }
         encodes.insert(param.name.clone(), encode);
     }
@@ -732,6 +762,11 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
             let field = field_ident(name, span).map(|f| quote!(#f)).unwrap_or_default();
             quote!(::core::clone::Clone::clone(&self.#field))
         });
+        if on_ch {
+            let ty = &param_types[name];
+            binds.push(quote!(::reylo::__private::ch::Arg::new(#name, #ty, #encode)));
+            continue;
+        }
         if on_tokio || on_tds {
             let driver = if on_tokio { quote!(tokio) } else { quote!(tds) };
             let (value, ty) = (format_ident!("__reylo_bind_{}", made.len()), &param_types[name]);
@@ -749,6 +784,9 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
     } else if on_tds {
         let columns: Vec<_> = columns.iter().map(|column| column.name.as_str()).collect();
         tiberius::Runs { columns: &columns, reads: &gets, values: &values, made: &made, args: &binds, statement: &statement, cardinality, expression, borrows }.tokens()
+    } else if on_ch {
+        let columns: Vec<_> = columns.iter().map(|column| column.name.as_str()).collect();
+        clickhouse::Runs { columns: &columns, types: &ch_types, locals: &ch_locals, values: &values, args: &binds, statement: &statement, cardinality, expression }.tokens()
     } else {
         let query = quote!(::reylo::sqlx::query::<#db>(#sql) #(#binds)*);
         // sqlx 0.8 binds a borrowed value for the life of the query, so a stream of rows lives no longer
@@ -1215,7 +1253,7 @@ fn column_or_uuid(ident: &Ident, column: &Column, ty: &TokenStream, dialect: Dia
 /// What the compiler says of a field `column`, of the Rust type `ty`, does not convert into. `uuid` is
 /// what a `Uuid` field needs, where the column may hold one.
 fn column_refusal(column: &Column, ty: &TokenStream, uuid: Option<&str>) -> TokenStream {
-    let shown = ty.to_string().replace(' ', "").replace("::reylo::sqlx::types::", "").replace("::reylo::tokio_postgres::types::", "").replace("::reylo::tiberius::types::", "").replace("::std::string::", "").replace("::std::vec::", "").replace("::core::option::", "");
+    let shown = ty.to_string().replace(' ', "").replace("::reylo::sqlx::types::", "").replace("::reylo::tokio_postgres::types::", "").replace("::reylo::tiberius::types::", "").replace("::reylo::clickhouse::types::", "").replace("::std::string::", "").replace("::std::vec::", "").replace("::core::option::", "");
     // A type the module itself declares (a built JSON object's struct) is named only once the
     // module's names are settled, after this message is written: say the column's own type instead.
     let reads = if shown.contains("__reylo") { format!("is {}", column.ty.label.as_deref().map_or_else(|| column.ty.short(), String::from)) } else { format!("reads as `{shown}`") };
@@ -1247,7 +1285,7 @@ fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: b
     let ident = format_ident!("__ReyloParam{}", index);
     let (ty, leaf) = shape.innermost();
     let ty = if borrowed { quote!(::std::string::String) } else { ty.clone() };
-    let shown = ty.to_string().replace(' ', "").replace("::reylo::sqlx::types::", "").replace("::reylo::tokio_postgres::types::", "").replace("::reylo::tiberius::types::", "").replace("::std::string::", "").replace("::std::vec::", "");
+    let shown = ty.to_string().replace(' ', "").replace("::reylo::sqlx::types::", "").replace("::reylo::tokio_postgres::types::", "").replace("::reylo::tiberius::types::", "").replace("::reylo::clickhouse::types::", "").replace("::std::string::", "").replace("::std::vec::", "");
     // An array type by its element's name, as Postgres writes it: `_text` as `text[]`.
     let sql = match leaf {
         types::Leaf::Structured { many: true } => "a list of rows".to_string(),
@@ -1641,7 +1679,7 @@ mod tests {
             }
             hidden = line == "#[doc(hidden)]" || hidden && (line.starts_with("#[") || line.starts_with("///"));
         }
-        assert_eq!(shown, ["pub use builder::{rust_sqlx, rust_tiberius, rust_tokio_postgres, RustSqlx, RustTiberius, RustTokioPostgres};"], "mark an item for Reylo's own crates #[doc(hidden)]");
+        assert_eq!(shown, ["pub use builder::{rust_clickhouse, rust_sqlx, rust_tiberius, rust_tokio_postgres, RustClickhouse, RustSqlx, RustTiberius, RustTokioPostgres};"], "mark an item for Reylo's own crates #[doc(hidden)]");
     }
 
     #[test]

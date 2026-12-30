@@ -75,6 +75,7 @@ impl Types {
             Dialect::Mysql => quote!(::reylo::__private::document::MySql),
             Dialect::Sqlite => quote!(::reylo::__private::document::Sqlite),
             Dialect::Sqlserver => quote!(::reylo::__private::document::SqlServer),
+            Dialect::Clickhouse => unreachable!("ClickHouse's statements build no JSON"),
         }
     }
 

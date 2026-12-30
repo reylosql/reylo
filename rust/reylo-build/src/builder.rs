@@ -50,6 +50,18 @@ pub fn rust_tiberius() -> RustTiberius {
     RustTiberius(crate::generate::rust_tiberius().in_build_script())
 }
 
+/// The modules of queries on the `clickhouse` crate, as `#[reylo::clickhouse::sql]` writes them, for a build script:
+///
+/// ```no_run
+/// // build.rs
+/// fn main() {
+///     reylo_build::rust_clickhouse().input("src/queries").out("queries.rs").run();
+/// }
+/// ```
+pub fn rust_clickhouse() -> RustClickhouse {
+    RustClickhouse(crate::generate::rust_clickhouse().in_build_script())
+}
+
 macro_rules! build_script {
     ($name:ident, $made_by:literal) => {
         /// The `.sql` files a build script reads and the file it writes. Made by
@@ -84,3 +96,4 @@ macro_rules! build_script {
 build_script!(RustSqlx, "[`rust_sqlx`].");
 build_script!(RustTokioPostgres, "[`rust_tokio_postgres`].");
 build_script!(RustTiberius, "[`rust_tiberius`].");
+build_script!(RustClickhouse, "[`rust_clickhouse`].");

@@ -22,6 +22,7 @@ postgres = ["analyze", "reylo-engine/postgres", "dep:tokio-postgres"]
 mysql = ["analyze", "reylo-engine/mysql", "dep:mysql_async"]
 sqlite = ["analyze", "reylo-engine/sqlite", "dep:rusqlite"]
 sqlserver = ["analyze", "reylo-engine/sqlserver"]
+clickhouse = ["analyze", "reylo-engine/clickhouse"]
 # The modules written to files, by `reylo generate:rust-sqlx` or a build script: the inputs found, the
 # items formatted as Rust source.
 generate = ["analyze", "dep:glob", "shown"]

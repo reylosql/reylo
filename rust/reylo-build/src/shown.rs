@@ -21,10 +21,11 @@ pub struct Shown {
 }
 
 /// The Rust types of a statement of `dialect`, from its analysis (the engine's `Analysis`, as JSON),
-/// or the message the attribute fails with: for a database the crate types none of, why.
+/// or the message the attribute fails with.
 pub fn shown(dialect: reylo_engine_core::dialect::Dialect, analysis: &Value) -> Result<Shown, String> {
-    let dialect = Dialect::of_engine(dialect)?;
-    let features = crate::Features { jiff: true, ..OPTIONS.into() };
+    let dialect = Dialect::of_engine(dialect);
+    let options = Options { driver: Driver::of(dialect).unwrap_or_default(), ..OPTIONS };
+    let features = crate::Features { jiff: true, ..options.into() };
     let tokens = features.module(dialect, analysis, Span::call_site(), &crate::Overrides::default(), false).map_err(|e| e.to_string())?.tokens;
     let file = syn::parse2(tokens).map_err(|e| format!("the generated items do not parse: {e}"))?;
     let (params, returns) = split(file)?;

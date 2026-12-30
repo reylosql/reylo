@@ -24,6 +24,7 @@ use reylo_engine_core::types::{BytesType, Kind, Slot, StringType, StructType, Ty
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
+mod clickhouse;
 mod documents;
 
 /// How a value at the bottom of a column's or a parameter's type is read and written.
@@ -691,7 +692,7 @@ impl Types {
         let t: &Type = &based;
         // A structured parameter (`::row(…)` or `::rows(…)`): an unlabeled `Kind::Struct`, or an
         // unlabeled array of one, serialized to JSON text and bound as one parameter.
-        if t.label.is_none() {
+        if t.label.is_none() && self.dialect != Dialect::Clickhouse {
             match &t.kind {
                 Kind::Struct(s) => {
                     let ident = self.row_struct(s, label)?;
@@ -729,6 +730,7 @@ impl Types {
             // Postgres's single-byte internal `"char"` (OID 18) and `citext` bind through their
             // own codecs (`PgChar`, `PgCiText`), not `TEXT`, so `"char"` keeps OID 18 and `citext`
             // keeps case-insensitive operator resolution (`citext_eq` rather than `texteq`).
+            (_, Dialect::Clickhouse) => t.label.as_deref() == Some("String") && matches!(t.kind, Kind::String(_)),
             (Kind::String(_), Dialect::Postgres) if t.label.as_deref() == Some("char") || t.label.as_deref().map(bare) == Some("citext") => false,
             (Kind::String(_), _) => true,
             // A list of one text value stays text; a list of more is an enum, a Postgres enum type too.
@@ -747,6 +749,9 @@ impl Types {
             if self.nests(t) && holds.label == t.label && matches!(holds.kind, Kind::Array(_)) {
                 return self.value(&holds, label, at);
             }
+        }
+        if self.dialect == Dialect::Clickhouse {
+            return self.clickhouse(t, label, at);
         }
         if at == Use::Inside {
             return self.inside(t, label);
@@ -843,6 +848,7 @@ impl Types {
             Dialect::Sqlite => self.sqlite(t, label, at)?,
             Dialect::Mysql => self.mysql(t, label)?,
             Dialect::Sqlserver => self.sqlserver(t, label)?,
+            Dialect::Clickhouse => unreachable!("its types are read above"),
         };
         let leaf = match (at, leaf) {
             (Use::Param, Leaf::Plain) if self.dialect == Dialect::Postgres && !self.on_tokio() && t.label.as_deref() == Some("cidr") => Leaf::Declared(quote!(::reylo::__private::PgCidr)),
@@ -1299,6 +1305,7 @@ impl Types {
             Driver::Sqlx => quote!(::reylo::sqlx::types),
             Driver::TokioPostgres => quote!(::reylo::tokio_postgres::types),
             Driver::Tiberius => quote!(::reylo::tiberius::types),
+            Driver::Clickhouse => quote!(::reylo::clickhouse::types),
         }
     }
 
@@ -2133,8 +2140,8 @@ impl Types {
                     || is_bit1;
                 needs.then_some("::reylo::__private::mysql_wire")
             }
-            // It takes no rows, whose members this writes.
-            Dialect::Sqlserver => None,
+            // Neither takes rows, whose members this writes.
+            Dialect::Sqlserver | Dialect::Clickhouse => None,
             Dialect::Sqlite => {
                 let needs = match &t.kind {
                     Kind::Bytes(_) | Kind::Float(_) => true,
@@ -2298,6 +2305,7 @@ impl Types {
         let text = match self.dialect {
             Dialect::Mysql => "cast(x as char)",
             Dialect::Sqlserver => "cast(x as varchar(40))",
+            Dialect::Clickhouse => "toString(x)",
             Dialect::Postgres | Dialect::Sqlite => "x::text",
         };
         syn::Error::new(self.span, format!("{label} holds a decimal inside JSON, where serde_json rounds one: cast it to text there, as `{text}`"))
@@ -2517,6 +2525,7 @@ impl Types {
         let (integer, text) = match self.dialect {
             Dialect::Mysql => ("signed", "char"),
             Dialect::Sqlserver => ("bigint", "nvarchar(max)"),
+            Dialect::Clickhouse => ("Int64", "String"),
             Dialect::Postgres | Dialect::Sqlite => ("integer", "text"),
         };
         syn::Error::new(self.span, format!("{label} may hold a value of any type: cast it in the statement to the one it holds, as `cast({label} as {integer})`, or `cast({label} as {text})` for a date or other text"))

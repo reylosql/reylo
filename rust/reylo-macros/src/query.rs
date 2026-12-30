@@ -401,7 +401,7 @@ fn expand_enum(project: &Arc<Found>, at: &LitStr, mut item: ItemEnum) -> syn::Re
         Dialect::Postgres => reylo_build::text_impls(ident, &quote!(Postgres)),
         Dialect::Mysql => reylo_build::text_impls(ident, &quote!(MySql)),
         Dialect::Sqlite => reylo_build::text_impls(ident, &quote!(Sqlite)),
-        Dialect::Sqlserver => quote!(),
+        Dialect::Sqlserver | Dialect::Clickhouse => quote!(),
     };
     Ok(quote!(#item #trait_impl #sqlx))
 }

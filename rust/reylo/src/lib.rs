@@ -44,6 +44,8 @@ mod pg_types;
 mod row_order;
 #[cfg(feature = "tokio_postgres_0_7")]
 mod tokio_pg;
+#[cfg(feature = "clickhouse_0_15")]
+mod ch;
 #[cfg(feature = "tiberius_0_13")]
 mod tds;
 mod finite;
@@ -137,10 +139,36 @@ pub mod tiberius {
     }
 }
 
+/// ClickHouse's queries on the `clickhouse` crate 0.15: `reylo::clickhouse::query!` and
+/// `#[reylo::clickhouse::sql]`, each `.run(&client)` on a `clickhouse::Client`.
+#[cfg(feature = "clickhouse_0_15")]
+pub mod clickhouse {
+    pub use crate::ch::{Error, Result};
+    pub use ::clickhouse::Client;
+    #[cfg(feature = "macros")]
+    pub use reylo_macros::{query_clickhouse as query, sql_clickhouse as sql};
+
+    /// The types a query's fields have beside the standard library's: the crate's own of 256 bits, and those of
+    /// the crates reylo's features turn on.
+    pub mod types {
+        #[cfg(feature = "bigdecimal")]
+        pub use ::bigdecimal::BigDecimal;
+        #[cfg(feature = "chrono")]
+        pub use ::chrono;
+        pub use ::clickhouse::types::{Int256, UInt256};
+        #[cfg(feature = "rust_decimal")]
+        pub use ::rust_decimal::Decimal;
+        #[cfg(feature = "_time")]
+        pub use ::time;
+        #[cfg(feature = "uuid")]
+        pub use ::uuid::Uuid;
+    }
+}
+
 #[cfg(all(feature = "sqlx_0_9", feature = "sqlx_0_8"))]
 compile_error!("reylo's sqlx_0_9 and sqlx_0_8 features are both on: turn on the one of the sqlx the crate runs on, with `default-features = false` for sqlx_0_8");
-#[cfg(not(any(feature = "sqlx_0_9", feature = "sqlx_0_8", feature = "tokio_postgres_0_7", feature = "tiberius_0_13")))]
-compile_error!("reylo needs the feature of the driver the crate runs on: sqlx_0_9 (a default feature), sqlx_0_8, tokio_postgres_0_7 or tiberius_0_13");
+#[cfg(not(any(feature = "sqlx_0_9", feature = "sqlx_0_8", feature = "tokio_postgres_0_7", feature = "tiberius_0_13", feature = "clickhouse_0_15")))]
+compile_error!("reylo needs the feature of the driver the crate runs on: sqlx_0_9 (a default feature), sqlx_0_8, tokio_postgres_0_7, tiberius_0_13 or clickhouse_0_15");
 #[cfg(all(feature = "tiberius_0_13", not(feature = "sqlserver")))]
 compile_error!("reylo's tiberius_0_13 feature runs SQL Server's queries: turn the sqlserver feature on");
 #[cfg(all(feature = "sqlserver", not(feature = "tiberius_0_13")))]
@@ -408,6 +436,12 @@ pub mod __private {
         pub use crate::tds::uuid;
         pub use crate::tds::{affected, at_most_one, exactly_one, many, stream, Arg, Declared, Places, Result, Sent, TdsJson, TdsLabel, Zoned};
         pub use ::tiberius::Row;
+    }
+    /// The clickhouse crate's half of what the expansion names.
+    #[cfg(feature = "clickhouse_0_15")]
+    pub mod ch {
+        pub use crate::ch::{at_most_one, exactly_one, many, none, other_member, read, stream, takes, takes_variant, variant, write};
+        pub use crate::ch::{Arg, ChRead, ChWrite, Field, Input, Members, Result, Sent, Stop, Text, Ty};
     }
     pub use crate::BoxError;
     pub use futures_core::stream::BoxStream;

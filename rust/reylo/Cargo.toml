@@ -28,6 +28,9 @@ tokio-postgres = { version = "0.7.17", default-features = false, optional = true
 tiberius = { version = "0.13", default-features = false, features = ["tds73"], optional = true }
 # The channel a migration run's statements reach a borrowed client through.
 tokio = { version = "1", default-features = false, features = ["sync"], optional = true }
+# The clickhouse crate, which ClickHouse's queries run on, over HTTP: the app picks its TLS and compression. 0.15.3
+# is the first that sends a parameter in the request's body, whatever its length.
+clickhouse = { version = "0.15.3", default-features = false, optional = true }
 serde = { version = "1", features = ["derive"] }
 # Without float_roundtrip, a number inside JSON can be read as the `f64` beside its own.
 serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
@@ -77,6 +80,9 @@ tokio_postgres_0_7 = ["dep:tokio-postgres", "dep:tokio", "reylo-macros?/tokio_po
 # tiberius 0.13, for SQL Server alone, with macros of its own too: `reylo::tiberius::query!` and
 # `#[reylo::tiberius::sql]`.
 tiberius_0_13 = ["dep:tiberius", "dep:tokio", "reylo-macros?/tiberius"]
+# The clickhouse crate's 0.15 releases, for ClickHouse alone, with macros of its own too:
+# `reylo::clickhouse::query!` and `#[reylo::clickhouse::sql]`.
+clickhouse_0_15 = ["dep:clickhouse", "reylo-macros?/clickhouse"]
 # `reylo::query!`, `#[reylo::sql]` and `#[reylo::reflect]`, which type a statement as the crate
 # compiles: each database's feature builds its engine and client into them.
 macros = ["dep:reylo-macros", "reylo-macros/query"]

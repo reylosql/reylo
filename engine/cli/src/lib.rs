@@ -81,6 +81,10 @@ Commands:
   generate:rust-tiberius   Write queries into one Rust file for tiberius
     --out <file>           The .rs file to write
     --url <url>            Use this database instead of the project's
+  generate:rust-clickhouse
+                           Write queries into one Rust file for the clickhouse crate
+    --out <file>           The .rs file to write
+    --url <url>            Use this database instead of the project's
   lsp                      Serve the language server for .sql files
     --dialect <name>       The dialect of files whose project names no database
     --allow-url-command    Run a $(command) in direct_url
@@ -156,6 +160,17 @@ tiberius, as #[reylo::tiberius::sql] expands them, typed by the project's SQL
 Server database, or the one --url names. Reads src/ when no paths are given.
 Exits with 1 when any statement fails, and with 2 when the database can't be
 reached and reylo/.cache/ holds no analysis from before. Either writes
+nothing.";
+
+pub(crate) const RUST_CLICKHOUSE_USAGE: &str = "Usage: reylo generate:rust-clickhouse
+                      [<file.sql | directory | 'glob'> ...]
+                      --out <file.rs> [--url <url>]
+
+Writes every .sql file's module into one Rust file: Query, Row and .run() on
+the clickhouse crate, as #[reylo::clickhouse::sql] expands them, typed by the
+project's ClickHouse server, or the one --url names. Reads src/ when no paths
+are given. Exits with 1 when any statement fails, and with 2 when the server
+can't be reached and reylo/.cache/ holds no analysis from before. Either writes
 nothing.";
 
 const RUN_USAGE: &str = "Usage: reylo run \"<sql>\"… [--file <path>]… [--format <format>]
@@ -873,6 +888,7 @@ pub(crate) fn builtin_command(name: &str, args: &[String]) -> i32 {
         "rust-sqlx" => RUST_SQLX_USAGE,
         "rust-tokio-postgres" => RUST_TOKIO_POSTGRES_USAGE,
         "rust-tiberius" => RUST_TIBERIUS_USAGE,
+        "rust-clickhouse" => RUST_CLICKHOUSE_USAGE,
         "blood" => blood::USAGE,
         _ => {
             eprintln!("reylo: unknown command {command}: the built-in generators are {}", generators::builtins("and"));
@@ -938,6 +954,7 @@ pub(crate) fn builtin_command(name: &str, args: &[String]) -> i32 {
     let generator = match name {
         "rust-tokio-postgres" => reylo_build::generate::rust_tokio_postgres(),
         "rust-tiberius" => reylo_build::generate::rust_tiberius(),
+        "rust-clickhouse" => reylo_build::generate::rust_clickhouse(),
         _ => reylo_build::generate::rust_sqlx(),
     };
     let mut builder = generator.out(out_file);

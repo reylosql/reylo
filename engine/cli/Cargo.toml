@@ -23,7 +23,7 @@ syntax.workspace = true
 reylo-engine = { workspace = true, features = ["postgres", "mysql", "sqlite", "clickhouse", "sqlserver"] }
 reylo-migrate = { workspace = true, features = ["cli"] }
 # reylo generate: each .sql file's module, and the .sql files a path, a directory or a glob names.
-reylo-build = { workspace = true, features = ["generate", "postgres", "mysql", "sqlite", "sqlserver"] }
+reylo-build = { workspace = true, features = ["generate", "postgres", "mysql", "sqlite", "sqlserver", "clickhouse"] }
 regex = "1"
 # In a Rust project that locks another version of the `reylo` crate, that version's release binary,
 # fetched over HTTPS once, checked against the release's SHA256SUMS and unpacked (src/matched.rs).

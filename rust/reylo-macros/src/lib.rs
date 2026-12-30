@@ -81,6 +81,20 @@ pub fn sql_tiberius(attr: TokenStream, item: TokenStream) -> TokenStream {
     query::module(attr, item, reylo_build::Driver::Tiberius)
 }
 
+/// `reylo::query!`, run on the `clickhouse` crate: `reylo::clickhouse::query!`.
+#[cfg(all(feature = "query", feature = "clickhouse"))]
+#[proc_macro]
+pub fn query_clickhouse(input: TokenStream) -> TokenStream {
+    query::inline(input, reylo_build::Driver::Clickhouse)
+}
+
+/// `#[reylo::sql]`, run on the `clickhouse` crate: `#[reylo::clickhouse::sql]`.
+#[cfg(all(feature = "query", feature = "clickhouse"))]
+#[proc_macro_attribute]
+pub fn sql_clickhouse(attr: TokenStream, item: TokenStream) -> TokenStream {
+    query::module(attr, item, reylo_build::Driver::Clickhouse)
+}
+
 /// A statement, typed by the database at compile time: `#[reylo::sql("select …")] pub mod get_user {}`.
 #[cfg(feature = "query")]
 #[proc_macro_attribute]
