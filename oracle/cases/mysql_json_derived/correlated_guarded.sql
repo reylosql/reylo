@@ -1,0 +1,1 @@
+select u.id, (select coalesce(json_arrayagg(q.j), json_array()) from (select json_object('id', p.id, 'at', p.created_at) as j from posts p where p.user_id = u.id order by p.id limit 2) q) as latest from users u

@@ -129,18 +129,43 @@ pub fn plan_apart(q: &Query, columns: &Columns) -> Plan {
     planned(q, columns, true).unwrap_or_default()
 }
 
+/// Whether a query may aggregate with no GROUP BY, and so return its one row over no rows
+/// ([`Builder::over_no_rows`]), by the columns of the tables it reads, which `ask` gives where its text does not
+/// say whose each aggregate in it is.
+pub(crate) fn may_total(q: &Query, ask: impl FnOnce(&[String]) -> Option<Columns>) -> Option<bool> {
+    let SetExpr::Select(select) = q.body.as_ref() else { return Some(false) };
+    let may = |columns: &Columns| {
+        let mut b = Builder::over(q, select, columns, false);
+        b.over_no_rows(0, q);
+        (b.rowless.contains(&0), b.wanted)
+    };
+    Some(match may(&Columns::new()) {
+        (true, wanted) if !wanted.is_empty() => may(&ask(&wanted)?).0,
+        (may, _) => may,
+    })
+}
+
+/// Whether one of the tables a query reads has a column of a name, by the columns `ask` gives of those its text does
+/// not list.
+pub(crate) fn reads_column(q: &Query, name: &str, ask: impl FnOnce(&[String]) -> Option<Columns>) -> Option<bool> {
+    let SetExpr::Select(select) = q.body.as_ref() else { return Some(false) };
+    let has = |columns: &Columns| {
+        let mut b = Builder::over(q, select, columns, false);
+        let tables = b.tables(&select.from);
+        (matches!(b.holds(&[name.to_string()], &tables), Holds::Yes { .. }), b.wanted)
+    };
+    Some(match has(&Columns::new()) {
+        (false, wanted) if !wanted.is_empty() => has(&ask(&wanted)?).0,
+        (has, _) => has,
+    })
+}
+
 /// A statement's plan, its select items `apart` or not.
 fn planned(q: &Query, columns: &Columns, apart: bool) -> Option<Plan> {
     let SetExpr::Select(select) = q.body.as_ref() else { return None };
     // A probe of a statement read materialized is read so too ([`crate::mysql_derived`]).
     let hint = if crate::mysql_derived::is_materialized(q) { crate::mysql_derived::hint() } else { String::new() };
-    let has_rows = crate::mysql_nulls::input(select).rows;
-    let top = Level { ctx: 0, from: select.from.clone(), with: q.with.clone(), windows: select.named_window.clone(), tested: select.selection.clone(), given: Vec::new() };
-    // A statement that groups or aggregates keeps every expression of its select list outside an
-    // aggregate's arguments valid under its GROUP BY, which a probe of them carries ([`group_of`]).
-    let groups = group_of(select).into_iter().map(|g| (0, g)).collect();
-    let rolled = usize::from(crate::mysql_nulls::rolls_up(&select.group_by));
-    let mut b = Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), truths: Vec::new(), aggregates: Vec::new(), follows: Vec::new(), members: Vec::new(), member_items: Vec::new(), sources: Vec::new(), split: false, has_rows, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), rowless: HashSet::new(), aggregated: HashSet::new(), nulled_rows: Vec::new(), branches: crate::mysql_branches::MAX, position: Position::Column, apart, in_tuple: false, in_choice: false, place: 0 };
+    let mut b = Builder::over(q, select, columns, apart);
     b.over_no_rows(0, q);
     let mut columns = Vec::new();
     for (place, item) in select.projection.iter().enumerate() {
@@ -159,13 +184,14 @@ fn planned(q: &Query, columns: &Columns, apart: bool) -> Option<Plan> {
             continue;
         }
         let kind = core(expr);
+        let guard = guards_column(expr);
         let subquery = matches!(expr, Expr::Subquery(_));
-        if kind.is_none() && !subquery {
+        if kind.is_none() && !subquery && !guard {
             continue;
         }
         // An item read as a constructor only for the choices in it, whose values do not all build,
         // is one value, which nothing plans.
-        let Some(shape) = b.attempt(|b| Some(b.walk(expr)).filter(|shape| kind != Some(Core::Choice) || subquery || builds(shape))) else { continue };
+        let Some(shape) = b.attempt(|b| Some(b.walk(expr)).filter(|shape| if guard { chooses(shape) } else { kind != Some(Core::Choice) || subquery || builds(shape) })) else { continue };
         if shape != Shape::Unknown {
             columns.push((place, shape));
         }
@@ -695,7 +721,18 @@ struct Mark {
     leaves: [usize; 4],
 }
 
-impl Builder<'_> {
+impl<'a> Builder<'a> {
+    /// Where a statement's plan starts, its select items `apart` or not ([`plan_apart`]).
+    fn over(q: &Query, select: &ast::Select, columns: &'a Columns, apart: bool) -> Builder<'a> {
+        let has_rows = crate::mysql_nulls::input(select).rows;
+        let top = Level { ctx: 0, from: select.from.clone(), with: q.with.clone(), windows: select.named_window.clone(), tested: select.selection.clone(), given: Vec::new() };
+        // A statement that groups or aggregates keeps every expression of its select list outside an
+        // aggregate's arguments valid under its GROUP BY, which a probe of them carries ([`group_of`]).
+        let groups = group_of(select).into_iter().map(|g| (0, g)).collect();
+        let rolled = usize::from(crate::mysql_nulls::rolls_up(&select.group_by));
+        Builder { stack: vec![top], columns, ctes: with_names(q), rebound: crate::mysql_derived::rebound(q), wanted: Vec::new(), next_ctx: 0, drafts: Vec::new(), truths: Vec::new(), aggregates: Vec::new(), follows: Vec::new(), members: Vec::new(), member_items: Vec::new(), sources: Vec::new(), split: false, has_rows, groups, in_aggregate: 0, in_window: 0, rolled, rollups: (rolled > 0).then_some(0).into_iter().collect(), rowless: HashSet::new(), aggregated: HashSet::new(), nulled_rows: Vec::new(), branches: crate::mysql_branches::MAX, position: Position::Column, apart, in_tuple: false, in_choice: false, place: 0 }
+    }
+
     /// Whether an aggregate call in the select list of a subquery over `from` is that subquery's
     /// own, for certain. An aggregate belongs to the innermost query one of the columns it reads
     /// comes from, so one over columns of an outer query alone is that query's, and the subquery
@@ -991,7 +1028,7 @@ impl Builder<'_> {
                         // A NULL before the first value is no value.
                         let nulls = args.iter().take_while(|a| is_null(a)).count();
                         let Some((first, rest)) = args[nulls..].split_first() else { return self.leaf(e) };
-                        let Some(kind) = core(first) else { return self.leaf(e) };
+                        let Some(kind) = core(first) else { return self.guarded_column(e).unwrap_or_else(|| self.leaf(e)) };
                         // A first value that is a constructor only for the choices in it, or after a
                         // NULL, leaves the whole one value, as any other first value does, unless it
                         // builds, and where it may be NULL, unless what follows it builds too.
@@ -1252,7 +1289,11 @@ impl Builder<'_> {
         let name = ast::ObjectName(vec![ast::ObjectNamePart::Identifier(ast::Ident::new("json_object"))]);
         let empty = Expr::Function(ast::Function { name, args: call(Vec::new()), ..f.clone() });
         let args = std::iter::once(&empty).chain(fallbacks.iter().copied()).map(|a| FunctionArg::Unnamed(FunctionArgExpr::Expr(a.clone()))).collect();
-        let guard = Expr::Function(ast::Function { args: call(args), ..f.clone() });
+        self.asked(Expr::Function(ast::Function { args: call(args), ..f.clone() }), shape)
+    }
+
+    /// `shape` where the server types `guard` as JSON, which a probe of it says.
+    fn asked(&mut self, guard: Expr, shape: Shape) -> Shape {
         let grouped = self.in_aggregate == 0
             && match self.groups.contains_key(&self.stack[self.stack.len() - 1].ctx) {
                 true => crate::mysql::has_aggregate(&guard),
@@ -1355,6 +1396,23 @@ impl Builder<'_> {
         });
         self.in_choice = around;
         shape
+    }
+
+    /// `coalesce(d.x, …)` of a column, as one a left join leaves NULL is, and values after it that each build JSON:
+    /// the document the column holds, which the query that writes it types ([`crate::mysql_labels`]), or the first
+    /// of those that is not NULL. MySQL types the guard as text where the column is no JSON, which the guard's own
+    /// probe says inside a document, and the statement's column at the top.
+    fn guarded_column(&mut self, e: &Expr) -> Option<Shape> {
+        let Expr::Function(f) = e else { return None };
+        // A cast parses the text, which may then be any JSON.
+        let values = args(f).filter(|_| guards_column(e) && self.position != Position::Cast)?;
+        let (first, rest) = values.split_first()?;
+        let split = self.branches_split(e);
+        self.attempt(|b| {
+            let first = b.walk_split(first, split);
+            let shape = b.coalesced(&first, rest, split)?;
+            Some(if b.position == Position::Column { shape } else { b.asked(e.clone(), shape) })
+        })
     }
 
     /// `walk` where each of `given` is TRUE of the row the walk reads.
@@ -1690,9 +1748,39 @@ fn never_null(shape: &Shape) -> bool {
 /// arguments give it, and a value read as it is may be any JSON or none.
 fn builds(shape: &Shape) -> bool {
     match shape {
-        Shape::Object { .. } | Shape::Array { .. } | Shape::Record { .. } | Shape::Tuple { .. } | Shape::Choice { .. } => true,
+        Shape::Object { .. } | Shape::Array { .. } | Shape::Record { .. } | Shape::Tuple { .. } => true,
+        // One of a column is JSON only where that column is ([`Builder::guarded_column`]).
+        Shape::Choice { arms, .. } => arms.iter().all(builds),
         Shape::Nullable(inner) => builds(inner),
         _ => false,
+    }
+}
+
+/// Whether a shape is a choice, alone or where it may be NULL.
+fn chooses(shape: &Shape) -> bool {
+    match shape {
+        Shape::Nullable(inner) => chooses(inner),
+        _ => matches!(shape, Shape::Choice { .. }),
+    }
+}
+
+/// Whether an expression is a `coalesce` or an `ifnull` of a column and values after it that may each build JSON, but
+/// for the NULL ones ([`Builder::guarded_column`]).
+fn guards_column(e: &Expr) -> bool {
+    match e {
+        Expr::Nested(inner) => guards_column(inner),
+        Expr::Function(f) if matches!(name(f).as_str(), "coalesce" | "ifnull") => {
+            args(f).is_some_and(|values| matches!(values.as_slice(), [first, rest @ ..] if names_column(first) && !rest.iter().all(|value| is_null(value)) && rest.iter().all(|value| is_null(value) || may_build(value))))
+        }
+        _ => false,
+    }
+}
+
+/// Whether an expression is a column, and no variable.
+fn names_column(e: &Expr) -> bool {
+    match e {
+        Expr::Nested(inner) => names_column(inner),
+        _ => !crate::mysql::is_variable(e) && crate::mysql_names::column_reference(e).is_some(),
     }
 }
 
@@ -2325,6 +2413,10 @@ mod tests {
         assert!(matches!(shape("json_object('k', coalesce((select coalesce(json_arrayagg(p.id), '[]') from posts p where p.user_id = u.id group by p.user_id), json_array()))"), Some(Shape::Object { fields, .. }) if matches!(&fields[0].1, Shape::Guarded { shape, .. } if matches!(**shape, Shape::Array { non_null: true, .. }))));
         // A subquery that may find no row nulls a guard as it does a constructor.
         assert!(matches!(shape("json_object('k', (select coalesce(json_object('id', p.id), '{}') from posts p where p.user_id = u.id))"), Some(Shape::Object { fields, .. }) if matches!(&fields[0].1, Shape::Guarded { shape, .. } if matches!(**shape, Shape::Object { non_null: false, .. }))));
+        // One of a column and values that build JSON is JSON where the column is, which its own probe says.
+        assert!(matches!(shape("json_object('k', coalesce(u.doc, json_array()))"), Some(Shape::Object { fields, .. }) if matches!(&fields[0].1, Shape::Guarded { shape, parsed: false, .. } if matches!(**shape, Shape::Choice { first: true, .. }))));
+        assert!(matches!(shape("coalesce(u.doc, json_array())"), Some(Shape::Choice { first: true, .. })));
+        assert_eq!(shape("coalesce(u.doc, '[]')"), None);
         // A guard over anything else is one value, of the type the server gives the whole call.
         let plan = plan(&query("select json_object('n', coalesce(u.n, 'none'), 'j', cast(u.name as json), 't', cast(u.id = 1 as json)) as o from users u"), &Columns::new());
         assert_eq!(plan.probes[0].sql, "SELECT coalesce(u.n, 'none'), CAST(u.name AS JSON), u.id = 1 FROM users u");

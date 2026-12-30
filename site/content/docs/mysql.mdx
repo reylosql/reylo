@@ -372,6 +372,7 @@ What to know about built JSON:
 - **Duplicate keys.** Passing one to `json_object()` is a type error.
 - **Aggregates.** Inside `json_object`, put an aggregate beside the query's columns wherever its `group by` allows. With `group by u.id`, `json_object('name', u.name, 'posts', count(*))` is `{ name: string; posts: bigint }`.
 - **Nested `JSON` columns.** One may be `null`, even when `NOT NULL`, since JSON has a `null` of its own.
+- **Subqueries.** It keeps its type through a subquery in `from`, a `with` query, a `lateral` one, or a view.
 
 A schema's type carries through `json_arrayagg`:
 

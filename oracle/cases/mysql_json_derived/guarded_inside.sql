@@ -1,0 +1,1 @@
+select u.id, json_object('name', u.name, 'posts', coalesce(c.posts, json_array()), 'raw', c.posts) as doc from users u left join (select user_id, json_arrayagg(json_object('id', id, 'score', score)) as posts from posts group by user_id) c on c.user_id = u.id

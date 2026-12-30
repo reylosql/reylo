@@ -1,0 +1,1 @@
+select u.id, c.latest from users u left join lateral (select json_arrayagg(json_object('label', q.label)) as latest from (select p.id, a.label from posts p left join (select id, user_id, coalesce(note, title) as label from posts) a on a.id = p.id + 1 where p.user_id = u.id order by p.id desc limit 5) q) c on true

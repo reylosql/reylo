@@ -1,0 +1,1 @@
+select u.id, (select json_object('post', p.id, 'label', a.label) from posts p left join (select id, user_id, coalesce(note, title) as label from posts) a on a.id = p.id + 1 and a.user_id = u.id where p.user_id = u.id order by p.id desc limit 1) as doc from users u
