@@ -695,6 +695,8 @@ select id from orders where placed_at > :since
 
 A `BINARY`, `VARBINARY`, or `BLOB` parameter takes only a `Uint8Array`. It rejects base64 or hex text, which MySQL would store as the text's own bytes. Decode the text into a `Uint8Array` first.
 
+In an upsert with `::rows(…)`, a binary column already holds the bytes. Write `on duplicate key update data = p.data`, without `unhex()`.
+
 - A JSON parameter is sent as JSON, so a string is stored as a JSON string. A `'{"a":1}'` becomes `"{\"a\":1}"`.
 - MySQL reads JSON as a document only when it's written to a column, passed to a JSON function, or cast. Anywhere else, as in `json_set(doc, '$.name', :name)`, it would store the text as a string. There, the query is a type error until you cast the parameter: `:name::json`.
 - Where the query takes no null for a JSON parameter, `null` is JSON's `null`. To keep `doc` when you pass `null`, write `coalesce(:doc::nullable(json), doc)`.

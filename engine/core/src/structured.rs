@@ -1413,12 +1413,15 @@ fn binary(m: &Member, dialect: Dialect) -> bool {
     }
 }
 
-/// How a MySQL `VECTOR` or geometry member is read, since JSON_TABLE has no column that holds either:
-/// the type of its JSON_TABLE's column, and the SQL that reads the member from `column`. A geometry is
-/// its bytes in hexadecimal, as binary data is. A vector is the JSON array of its floats, and one
-/// longer than the member's type goes to TO_VECTOR as text it refuses in every mode: MySQL stores a
-/// vector longer than its column as an empty one where a write is not strict, as under IGNORE.
+/// How a MySQL member is read where JSON_TABLE has no column that holds its value: the type of its
+/// JSON_TABLE's column, and the SQL that reads the member from `column`. Binary data and a geometry
+/// are their bytes in hexadecimal. A vector is the JSON array of its floats, and one longer than the
+/// member's type goes to TO_VECTOR as text it refuses in every mode: MySQL stores a vector longer than
+/// its column as an empty one where a write is not strict, as under IGNORE.
 fn carried(m: &Member, dialect: Dialect, server: &Server, column: &str) -> Option<(&'static str, String)> {
+    if dialect == Dialect::Mysql && binary(m, dialect) {
+        return Some(("longtext", format!("UNHEX({column})")));
+    }
     if dialect != Dialect::Mysql || m.schema.is_some() || server.mariadb {
         return None;
     }
@@ -1697,7 +1700,6 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
         Dialect::Sqlserver => unreachable!("SQL Server refuses rows(…) and row(…) before the pass reads them (analyze)"),
         Dialect::Clickhouse => unreachable!("ClickHouse's parameters carry their types, so its engine never runs this pass"),
         Dialect::Mysql => {
-            // A binary member is read as its hexadecimal text and decoded with UNHEX().
             // A text member a read selects is declared in the database's character set, so that a
             // character the set lacks is an error rather than a `?` (a column with none takes the
             // connection's), and in its collation, which picks an ENUM's or a SET's label; one whose
@@ -1736,8 +1738,6 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                     }
                     let ty = if m.schema.is_some() {
                         json_type(m, dialect)
-                    } else if binary(m, dialect) {
-                        "longtext".to_string()
                     } else if let Some((ty, _)) = carried(m, dialect, server, "") {
                         ty.to_string()
                     } else if let Some((charset, collation)) = own(m).filter(|_| read) {
@@ -1756,14 +1756,12 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                 }
                 w.push(&format!(")) AS {alias}"));
             };
-            // What the query reads of a member: binary data decoded, and on MariaDB, whose JSON
-            // is text, a JSON null as SQL NULL rather than the text `null` (a JSON string "null"
-            // is the text `"null"`, so nothing else reads as it).
+            // What the query reads of a member: on MariaDB, whose JSON is text, a JSON null as SQL
+            // NULL rather than the text `null` (a JSON string "null" is the text `"null"`, so nothing
+            // else reads as it).
             let value = |m: &Member, alias: &str| {
                 let column = format!("{alias}.{}", q(&m.name));
-                if binary(m, dialect) {
-                    format!("UNHEX({column})")
-                } else if m.schema.is_some() && server.mariadb {
+                if m.schema.is_some() && server.mariadb {
                     format!("NULLIF({column}, 'null')")
                 } else {
                     column
@@ -1778,10 +1776,8 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                 // into it. An ENUM's or a SET's column takes the table's column's own character set
                 // and collation instead (`stored_in`): JSON_TABLE keeps the first label its column's
                 // collation holds equal to the value, `m` for `M` in one that ignores case.
-                // A vector and a geometry are decoded here, so ON DUPLICATE KEY UPDATE reads each as
-                // its column does. Every other member passes through as the JSON_TABLE reads it, and
-                // is decoded in the list the insert writes, so ON DUPLICATE KEY UPDATE sees it as it
-                // always has.
+                // Binary data, a vector and a geometry are decoded here, so ON DUPLICATE KEY UPDATE
+                // reads each as its column does.
                 w.push("(");
                 w.list(ms.iter().map(|m| q(&m.name)).collect(), &mut lists);
                 w.push(") SELECT ");
@@ -3117,11 +3113,12 @@ mod tests {
             expand(sql, find(sql, Dialect::Mysql, &mysql_8()).unwrap(), Dialect::Mysql, &mysql_8()).sql,
             "select r.v from (SELECT TO_VECTOR(IF(JSON_LENGTH(`reylo.j`.`v`) > 2048, 'longer than vector(2048)', CAST(`reylo.j`.`v` AS CHAR))) AS `v`, UNHEX(`reylo.j`.`g`) AS `g` FROM JSON_TABLE(:p, '$[*]' COLUMNS (`v` json PATH '$.\"v\"' ERROR ON ERROR, `g` longtext PATH '$.\"g\"' ERROR ON ERROR)) AS `reylo.j`) AS r"
         );
-        // A binary member is decoded in the list the insert writes, so ON DUPLICATE KEY UPDATE sees
-        // its text, as it always has.
-        let sql = "insert into t :p::rows(id int not null, b varbinary(8)) on duplicate key update b = unhex(p.b)";
-        let binary = expand(sql, find(sql, Dialect::Mysql, &mysql_8()).unwrap(), Dialect::Mysql, &mysql_8()).sql;
-        assert!(binary.contains("SELECT `p`.`id`, UNHEX(`p`.`b`) FROM (SELECT `reylo.j`.`reylo.n`, `reylo.j`.`id` AS `id`, `reylo.j`.`b` AS `b` FROM"), "{binary}");
+        // And so is binary data, on MariaDB too, so ON DUPLICATE KEY UPDATE stores its bytes and not their text.
+        let sql = "insert into t :p::rows(id int not null, b varbinary(8)) on duplicate key update b = p.b";
+        for server in [mysql_8(), mariadb()] {
+            let binary = expand(sql, find(sql, Dialect::Mysql, &server).unwrap(), Dialect::Mysql, &server).sql;
+            assert!(binary.contains("SELECT `p`.`id`, `p`.`b` FROM (SELECT `reylo.j`.`reylo.n`, `reylo.j`.`id` AS `id`, UNHEX(`reylo.j`.`b`) AS `b` FROM"), "{binary}");
+        }
     }
 
     #[test]

@@ -8,6 +8,7 @@ import { mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
+import { reylo as reyloPg } from "../src/adapters/pg.ts";
 import { sqlModule } from "../src/loader.ts";
 import { defineQuery, type QueryTrace } from "../src/index.ts";
 import { MODULE as STATEMENT } from "../src/query-internals.ts";
@@ -295,6 +296,115 @@ test("postgres: a table whose columns are in another order than the build's is r
     await promise.$pool.end();
     await js.end();
     await js3.end();
+    await lite.close();
+    await closeSessions();
+    await own.drop();
+    await other.drop();
+  }
+});
+
+test("postgres: a row value is written in the live type's order of fields, or refused where none or two are its own, on pg, pg-promise, postgres.js and PGlite", { skip: pgLive, timeout: 60_000 }, async () => {
+  // Fields of one type each, so that Postgres takes them in either order; a table named by a keyword; and a type that holds others.
+  const schema = (contacts: string, user: string, card: string) => `create table contacts (${contacts}); create table "user" (${user}); create type "Card" as (${card}); create type short as (a text, b text); create type twice as (a text, b text); create type gone as (a text, b text)`;
+  const own = await postgresDatabase("reylo_written_built", `${schema("given text, family text", "a text, b text", "main contacts, others contacts[], n int, tags text[]")}; create type unsure as (a text, b text); create type parcel as (note text, data jsonb, raw bytea, more jsonb); create type moved as (a text, b text); create table logs (entry moved)`);
+  const running = `${schema("family text, given text", "b text, a text", "n int, tags text[], others contacts[], main contacts")};
+    alter type gone rename attribute b to c; create type parcel as (raw bytea, data jsonb, more jsonb, note text); create type elsewhere as (b text, a text); create table logs (entry elsewhere); create schema api; create type api.gone as (b text, a text); create type api.twice as (b text, a text); create type unsure as (b text, a text); create type api.unsure as (a text, b text); create type api.short as (a text); create schema auth; create table auth.contacts (id int, family text, given text)`;
+  const other = await postgresDatabase("reylo_written_running", running);
+  const root = mkdtempSync(join(tmpdir(), "reylo-written-"));
+  writeFileSync(join(root, "package.json"), "{}");
+  writeFileSync(join(root, ".env"), `DATABASE_URL=${own.url}\n`);
+  const build = async (name: string, sql: string) => {
+    writeFileSync(join(root, `${name}.sql`), sql);
+    const { code } = await sqlModule(join(root, `${name}.sql`), sql);
+    writeFileSync(join(root, `${name}.mjs`), code.replace(`from "reylo/module"`, `from ${JSON.stringify(MODULE)}`));
+    return await imported(join(root, `${name}.mjs`));
+  };
+  const one = await build("one", "select to_jsonb(:c::contacts) as doc");
+  const list = await build("list", "select to_jsonb(:cs::contacts[]) as doc");
+  const card = await build("card", `select to_jsonb(:card::"Card") as doc`);
+  const members = await build("members", "select to_jsonb(r.c) as doc, to_jsonb(r.cs) as docs from :r::rows(c contacts, cs contacts[]) as r");
+  const keyword = await build("keyword", `select to_jsonb(:u::"user") as doc`);
+  const short = await build("short", "select to_jsonb(:s::short) as doc");
+  const twice = await build("twice", "select to_jsonb(:t::twice) as doc");
+  const unsure = await build("unsure", "select to_jsonb(:u::unsure) as doc");
+  const parcel = await build("parcel", "select to_jsonb(:p::parcel) as doc");
+  const moved = await build("moved", "insert into logs (entry) values (:e)");
+  const gone = await build("gone", "select to_jsonb(:g::gone) as doc");
+  const ada = { given: "Ada", family: "Lovelace" }, mary = { given: "Mary", family: "Somerville" };
+  const cards = { main: ada, others: [mary, ada], n: 1, tags: ["a"] };
+  const pg = driver("pg");
+  const { PGlite } = driver("@electric-sql/pglite");
+  const client = new pg.Client({ connectionString: other.url });
+  await client.connect();
+  const pool = new pg.Pool({ connectionString: other.url, max: 1 });
+  const promise = driver("pg-promise")()(other.url);
+  const js = driver("postgres")(other.url, { max: 1 });
+  const lite = new PGlite();
+  await lite.exec(running);
+  /** The catalog queries `db` sends while `run` does. */
+  const asks = async (run: () => Promise<unknown>) => {
+    let n = 0;
+    const query = client.query;
+    client.query = function (this: unknown, ...args: any[]) {
+      n += +/recursive t\(oid\)/.test(args[0]?.text ?? args[0]);
+      return query.apply(this, args);
+    };
+    try {
+      await run();
+    } finally {
+      delete client.query;
+    }
+    return n;
+  };
+  try {
+    assert.equal(await asks(() => on(client).run(one, { c: ada })), 1);
+    assert.equal(await asks(() => on(client).run(list, { cs: [ada] })), 0);
+    for (const db of [client, pool, promise, js, lite]) {
+      for (let run = 0; run < 2; run++) {
+        assert.deepEqual(await on(db).run(one, { c: ada }), { doc: ada });
+        assert.deepEqual(await on(db).run(list, { cs: [ada, mary] }), { doc: [ada, mary] });
+        assert.deepEqual(await on(db).run(card, { card: cards }), { doc: cards });
+        assert.deepEqual(await on(db).run(members, { r: [{ c: ada, cs: [mary] }] }), [{ doc: ada, docs: [mary] }]);
+        // A name only quotes keep from being a keyword, and a type whose namesake has other fields.
+        assert.deepEqual(await on(db).run(keyword, { u: { a: "1", b: "2" } }), { doc: { a: "1", b: "2" } });
+        assert.deepEqual(await on(db).run(short, { s: { a: "1", b: "2" } }), { doc: { a: "1", b: "2" } });
+        // One as it was built, whatever a namesake in another schema is.
+        assert.deepEqual(await on(db).run(twice, { t: { a: "1", b: "2" } }), { doc: { a: "1", b: "2" } });
+        // One no longer in the order it was built in, where a namesake still is; one that has lost a field, which a namesake has; and one renamed, whose fields the column's type may order otherwise.
+        await assert.rejects(async () => on(db).run(unsure, { u: { a: "1", b: "2" } }), /^TypeError: unsure\.sql: Parameter "u" is a row value, .* types named unsure that order them differently: \((?:a, b\) and \(b, a|b, a\) and \(a, b)\)\./);
+        await assert.rejects(async () => on(db).run(gone, { g: { a: "1", b: "2" } }), /^TypeError: gone\.sql: Parameter "g" is a row value of public\.gone, whose fields were \(a, b\) when the query was built\. In this database they are \(a, c\)\./);
+        await assert.rejects(async () => on(db).run(moved, { e: { a: "1", b: "2" } }), /^TypeError: moved\.sql: Parameter "e" is a row value of public\.moved, .* there is no type named moved\./);
+      }
+      // A value that is none of the type is refused as ever.
+      await assert.rejects(async () => on(db).run(one, { c: { given: 1n, nick: "x" } } as never), /Parameter "c" is public\.contacts, which has no field "nick"/);
+    }
+    // A refusal lasts no longer than its cause.
+    await client.query("drop type api.unsure");
+    assert.deepEqual(await on(client).run(unsure, { u: { a: "1", b: "2" } }), { doc: { a: "1", b: "2" } });
+    // The first call on a client asks before it writes, and writes what it was given, not what the app made of it since.
+    const fresh = new pg.Pool({ connectionString: other.url, max: 2 });
+    try {
+      const given = { ...ada }, raw = Uint8Array.of(1, 2), data = (JSON as unknown as { rawJSON(text: string): unknown }).rawJSON("1.50");
+      const calls = [on(fresh).run(one, { c: given }), on(fresh).run(card, { card: { ...cards, main: given } }), on(fresh).run(parcel, { p: { note: "n", data, raw, more: Buffer.from([4]) } })];
+      given.given = "Grace";
+      raw[0] = 9;
+      assert.deepEqual(await Promise.all(calls), [{ doc: ada }, { doc: cards }, { doc: { raw: "\\x0102", data: 1.5, more: { type: "Buffer", data: [4] }, note: "n" } }]);
+    } finally {
+      await fresh.end();
+    }
+    // Inside a transaction, and through a cursor, each on a client that has asked nothing.
+    assert.deepEqual(await js.begin((tx: unknown) => on(tx).run(one, { c: ada })), { doc: ada });
+    const cursors = new pg.Pool({ connectionString: other.url, max: 1 });
+    try {
+      assert.deepEqual(await Array.fromAsync(reyloPg(cursors).stream(members, { r: [{ c: ada, cs: [mary] }] })), [{ doc: ada, docs: [mary] }]);
+    } finally {
+      await cursors.end();
+    }
+  } finally {
+    await client.end();
+    await pool.end();
+    await promise.$pool.end();
+    await js.end();
     await lite.close();
     await closeSessions();
     await own.drop();

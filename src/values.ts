@@ -565,7 +565,7 @@ function jsonOf(key: string, value: unknown, at: string, number: (n: number | bi
 }
 
 /** A value `JSON.rawJSON()` made, which JSON.stringify writes as its text. */
-function isRawJson(v: unknown): v is { rawJSON: string } {
+export function isRawJson(v: unknown): v is { rawJSON: string } {
   const is = (JSON as { isRawJSON?: (v: unknown) => boolean }).isRawJSON;
   return typeof is === "function" && is(v);
 }
@@ -687,7 +687,7 @@ function sqliteDeclaredKind(declared: string): Kind {
 /** Postgres's built-in geometric types, which the type descriptor structures as records (`lseg` and `polygon` as arrays of points) and names with no schema, as it names every built-in type. */
 const GEOMETRIC: ReadonlySet<string> = new Set<Geometric>(["point", "line", "lseg", "box", "path", "polygon", "circle"]);
 /** The geometric type a descriptor is, by its whole name: a created type of the same name is named with its schema. */
-const geometric = (t: EngineType): Geometric | undefined => ("label" in t && t.label !== undefined && GEOMETRIC.has(t.label) ? (t.label as Geometric) : undefined);
+export const geometric = (t: EngineType): Geometric | undefined => ("label" in t && t.label !== undefined && GEOMETRIC.has(t.label) ? (t.label as Geometric) : undefined);
 
 /**
  * A Postgres row value's kind: `(…)`, each field `[name, kind]`, and an array field's delimiter third

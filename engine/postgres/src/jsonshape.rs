@@ -3165,11 +3165,7 @@ fn alternative(shape: &Shape) -> bool {
 /// Whether a cast is to `json` or `jsonb` itself: `x::jsonb[]` is an array of them, and a type of
 /// either name in another schema is somebody else's.
 fn casts_to_json(t: &protobuf::TypeCast) -> bool {
-    t.type_name
-        .as_ref()
-        .filter(|tn| tn.array_bounds.is_empty())
-        .and_then(|tn| crate::infer::builtin_name(&tn.names))
-        .is_some_and(|n| n == "json" || n == "jsonb")
+    t.type_name.as_ref().and_then(crate::infer::scalar_name).is_some_and(|n| n == "json" || n == "jsonb")
 }
 
 /// The `u` of `u.*`, a whole row by its alias.

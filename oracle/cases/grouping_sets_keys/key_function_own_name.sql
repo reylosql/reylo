@@ -1,0 +1,1 @@
+select coalesce(tag, 'none') as k, count(*) as n, json_build_object('k', coalesce(tag, 'none')) as j from g cross join jsonb_array_elements_text('["a", "b"]') as tag group by rollup (coalesce(value, 'none'))
