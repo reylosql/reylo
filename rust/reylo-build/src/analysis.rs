@@ -388,9 +388,12 @@ fn project_in(code: bool, from: &Path, cwd: &Path, env: HashMap<String, String>)
 }
 
 /// `analysis` with the file its statement is in, which each statement is sent with unless the project file
-/// says `sqlcommenter: false`.
-pub fn sourced(project: &Found, mut analysis: Value, file: &Path) -> Value {
-    if project.config.sqlcommenter.unwrap_or(true) {
+/// says `sqlcommenter: false`. A file outside the project and the crate at `krate` is another crate's, whose macro
+/// holds the statement, and its path is this machine's alone.
+pub fn sourced(project: &Found, mut analysis: Value, file: &Path, krate: &Path) -> Value {
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.into());
+    let ours = [&project.root, krate].into_iter().any(|dir| real(file).starts_with(real(dir)));
+    if ours && project.config.sqlcommenter.unwrap_or(true) {
         analysis["source"] = source(&project.root, file).into();
     }
     analysis

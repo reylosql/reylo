@@ -203,10 +203,10 @@ fn analyze(project: &Arc<Found>, sql: &LitStr) -> syn::Result<(Dialect, serde_js
         let each = diagnostics.iter().map(|d| (d["message"].as_str().unwrap_or("the statement cannot be analyzed"), d["start"].as_u64().map_or(0, |s| s as usize)));
         return Err(refused(sql, each));
     }
-    // The compiler names no file for a literal another macro made.
-    let analysis = match sql.span().unwrap().local_file() {
-        Some(file) => reylo_build::analysis::sourced(project, analysis, &file),
-        None => analysis,
+    // The compiler names no file for some of the literals another macro makes.
+    let analysis = match (sql.span().unwrap().local_file(), std::env::var_os("CARGO_MANIFEST_DIR")) {
+        (Some(file), Some(krate)) => reylo_build::analysis::sourced(project, analysis, &file, krate.as_ref()),
+        _ => analysis,
     };
     Ok((dialect, analysis))
 }

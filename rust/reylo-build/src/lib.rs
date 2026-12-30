@@ -22,7 +22,7 @@
 //! - `Row`, one row, each field typed from the column's type descriptor (`spec/`): a nullable
 //!   column `Option<T>`, an array whose elements may be NULL `Vec<Option<T>>`, a
 //!   `json_build_object` a struct of its fields; none for a write that returns no rows;
-//! - `SQL`, the statement as it is sent;
+//! - `SQL`, the statement, without the comment it is sent with;
 //! - an enum per database enum the statement reads or binds, and a struct per JSON object it builds.
 
 mod names;
@@ -619,7 +619,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
     let insert = (dialect == Dialect::Mysql).then(|| mysql_insert(analysis, &text, &params, params_partial)).flatten();
     let rewritten = insert.and_then(|(name, insert)| {
         // The rows are written once: the statement takes the columns they give, then binds them.
-        let rows = encodes.insert(name, quote!(__reylo_rows))?;
+        let rows = encodes.insert(name, quote!(&__reylo_rows))?;
         let sql = if options.sqlx_0_8 { quote!(&__reylo_sql) } else { quote!(::reylo::sqlx::AssertSqlSafe(__reylo_sql)) };
         Some((quote!(let __reylo_rows = #rows; let __reylo_sql = #insert.sql(#statement, &__reylo_rows)?;), sql))
     });
@@ -731,7 +731,8 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         #vector_wire
         #declared_items
         #(#declared)*
-        /// The statement as it is sent, its parameters written as the database's own placeholders.
+        /// The statement, its parameters written as the database's own placeholders.
+        #[allow(dead_code)]
         pub const SQL: &str = #text;
         #sent
         #doc

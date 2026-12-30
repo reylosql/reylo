@@ -257,8 +257,8 @@ fn module(file: &Path, shown: &str, base: &Path, options: &mut BTreeMap<PathBuf,
     let sql = std::fs::read_to_string(file).map_err(|e| format!("{shown}: cannot read it: {e}"))?;
     let project = analysis::project(project_dir(file), base).map_err(|message| format!("{shown}: {message}"))?;
     let (dialect, analysis) = analysis::analyze_in(&project, &sql, url).map_err(|why| analysis::Unanalyzed { message: format!("{shown}: {why}"), ..why })?;
-    let analysis = analysis::sourced(&project, analysis, file);
     let package = package_dir(file);
+    let analysis = analysis::sourced(&project, analysis, file, &package);
     if let Some(diagnostics) = analysis["diagnostics"].as_array().filter(|d| !d.is_empty()) {
         return Err(diagnostics.iter().map(|d| diagnostic(shown, &sql, d)).collect::<Vec<_>>().join("\n").into());
     }

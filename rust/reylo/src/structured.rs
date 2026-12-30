@@ -128,6 +128,8 @@ pub enum Rule {
     NotNull { optional: bool },
     /// A MySQL SET's labels, any other of which the database leaves out.
     Set(&'static [&'static str]),
+    /// None but its name: the database passes over a key no member has.
+    Any,
 }
 
 /// The structured parameter `name` as [`json_text`] writes it, of the crate's own type, each of `members` held
@@ -138,6 +140,9 @@ pub fn own_rows<T: Serialize + ?Sized>(name: &str, many: bool, members: &[(&str,
         let text = serde_json::to_string(value).map_err(|e| e.to_string())?;
         let rows = rows_of(&text, many).map_err(|e| e.to_string())?;
         for (i, row) in rows.iter().enumerate() {
+            if let Some(other) = row.keys().find(|key| !members.iter().any(|(member, _)| member == key)) {
+                return Err(format!("row {} has {other:?}, which the column list doesn't name", i + 1));
+            }
             for (member, rule) in members {
                 let value = row.get(*member).map(|value| value.get());
                 match rule {
@@ -148,7 +153,7 @@ pub fn own_rows<T: Serialize + ?Sized>(name: &str, many: bool, members: &[(&str,
                         let text: Option<String> = value.and_then(|value| serde_json::from_str(value).ok());
                         set_of_labels(member, labels, &text, serde_json::value::Serializer).map_err(|e| e.to_string())?;
                     }
-                    Rule::NotNull { .. } => {}
+                    Rule::NotNull { .. } | Rule::Any => {}
                 }
             }
         }

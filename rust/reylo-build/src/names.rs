@@ -14,27 +14,21 @@ use proc_macro2::TokenStream;
 use quote::quote;
 use std::collections::HashMap;
 
-/// A comment the statement or the database holds, as the item's doc comment, a `///` to a line.
-/// `cargo test` runs a line four spaces in, or a fence of no language, as a Rust example, so the
-/// one is moved out and the other is marked as text.
+/// A comment the statement or the database holds, as the item's doc comment, a `///` to a line. `cargo test`
+/// runs the Markdown code in one as Rust, so a comment that may hold some, which takes four spaces in a row, a
+/// tab or a fence, is left out while it looks for tests.
 pub fn docs(comment: Option<&str>) -> TokenStream {
-    let text = comment.unwrap_or_default().replace("\r\n", "\n").replace('\r', "\n");
-    let mut fenced = false;
-    let lines = text.trim_matches('\n').trim_end().split('\n').map(|line| {
-        let (line, bare) = (line.trim_end(), line.trim());
-        let fence = bare.starts_with("```") || bare.starts_with("~~~");
-        let opens = fence && !fenced;
-        fenced ^= fence;
-        match bare {
-            "" => String::new(),
-            "```" | "~~~" if opens => format!(" {bare}text"),
-            _ if !fenced && line.len() - line.trim_start().len() > 3 => format!(" {bare}"),
-            _ => format!(" {line}"),
-        }
-    });
-    match text.trim() {
-        "" => TokenStream::new(),
-        _ => quote!(#(#[doc = #lines])*),
+    // A character that turns the text's direction is an error in Rust's source.
+    let turns = |c: char| matches!(c, '\u{202A}'..='\u{202E}' | '\u{2066}'..='\u{2069}');
+    let text = comment.unwrap_or_default().replace("\r\n", "\n").replace('\r', "\n").replace(turns, "");
+    if text.trim().is_empty() {
+        return TokenStream::new();
+    }
+    let lines = text.trim_matches('\n').trim_end().split('\n').map(|line| if line.trim().is_empty() { String::new() } else { format!(" {}", line.trim_end()) });
+    if ["    ", "\t", "```", "~~~"].iter().any(|code| text.contains(code)) {
+        quote!(#[cfg_attr(not(doctest), #(doc = #lines),*)])
+    } else {
+        quote!(#(#[doc = #lines])*)
     }
 }
 
@@ -151,7 +145,12 @@ mod tests {
         };
         assert_eq!(printed("One user, by id."), "/// One user, by id.\nstruct S;\n");
         assert_eq!(printed("A\r\n\rB */ */\n"), "/// A\n///\n/// B */ */\nstruct S;\n");
-        assert_eq!(printed("As in:\n\n    a < b\n\n```\na\n    b\n```\n```sql\nselect 1\n```"), "/// As in:\n///\n/// a < b\n///\n/// ```text\n/// a\n///     b\n/// ```\n/// ```sql\n/// select 1\n/// ```\nstruct S;\n");
+        assert_eq!(printed("Left\u{202E} to right"), "/// Left to right\nstruct S;\n");
+        // What Markdown reads as code, wherever it stands, is no test.
+        for code in ["As in:\n\n    a < b", "One of:\n\n\tactive", "- ```\n  a\n  ```", "-     draft", "~~~\na\n~~~"] {
+            let printed = printed(code);
+            assert!(printed.starts_with("#[cfg_attr(") && printed.contains("not(doctest)"), "{printed}");
+        }
         assert_eq!(printed(" \n"), "struct S;\n");
         assert!(docs(None).is_empty());
     }

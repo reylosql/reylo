@@ -1635,6 +1635,8 @@ impl Types {
             }
             if let Some(labels) = self.set_labels(&f.ty) {
                 rules.push(quote!((#key, ::reylo::__private::Rule::Set(&[#(#labels),*]))));
+            } else if f.nullable {
+                rules.push(quote!((#key, ::reylo::__private::Rule::Any)));
             }
         }
         rules
