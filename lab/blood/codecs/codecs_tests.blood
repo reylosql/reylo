@@ -52,10 +52,10 @@ test "text holds what Blood's own types refuse" {
             sql.exec_script("update readings set total = 1234567890123456789012345678901234567890")?
             let long = try { let _ = codecs.queries.find_reading(id: id)?; "read" } catch { codecs.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
             assert long == "total can't hold 1234567890123456789012345678901234567890"
-            // Inside JSON too, where Blood's own reader of one rounds.
+            // Inside JSON too, by the same reader.
             sql.exec_script("update readings set total = 0.12345678901234567890123456789012")?
             let nested = try { let _ = codecs.queries.reading_doc(id: id)?; "read" } catch { codecs.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
-            assert nested == "doc can't hold the 46 bytes it has"
+            assert nested == "doc.total can't hold 0.12345678901234567890123456789012"
             sql.exec_script("update readings set total = 'NaN'")?
             let nan = try { let _ = codecs.queries.find_reading(id: id)?; "read" } catch { codecs.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
             assert nan == "total can't hold NaN"

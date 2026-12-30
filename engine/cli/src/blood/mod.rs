@@ -203,8 +203,6 @@ struct Module {
     written: Option<Value>,
     /// Whether the JSON being written holds an `f64`, whose NaN and infinities JSON has no form for.
     floats: bool,
-    /// Whether the JSON being written holds a decimal, which is checked before it is read.
-    decimals: bool,
 }
 
 impl Module {
@@ -214,7 +212,7 @@ impl Module {
         }
         match self.defined.get(name) {
             Some(same) if *same == definition => {}
-            Some(_) => return Err(format!("two types would be named {name}: rename one of the files")),
+            Some(_) => return Err(format!("two types would be named {name}: rename one of the files, or alias the column")),
             None => {
                 self.defined.insert(name.into(), definition.clone());
                 self.own.push(definition);
@@ -237,7 +235,7 @@ impl Module {
         for param in params {
             let raw = param["name"].as_str().unwrap_or_default();
             let id = field(raw).ok_or_else(|| format!("name the parameter {raw:?} with letters, digits and _"))?;
-            let ty = self.param(dialect, param, &format!("{title}{}", pascal(raw).unwrap_or_default()))?;
+            let ty = self.param(dialect, param, &format!("{title}{}", titled(raw)))?;
             let (spelled, bind) = ty.param(param, &format!("p.{id}"));
             fields.push(format!("{}    pub {id}: {spelled},\n", comment(param)));
             // What refuses a value names the query and the parameter.
@@ -304,7 +302,7 @@ impl Module {
             if !seen.insert(id.clone()) {
                 return Err(format!("two columns are named {raw}: alias one"));
             }
-            let ty = self.column(dialect, column, &format!("{title}{}", pascal(raw).unwrap_or_default()))?;
+            let ty = self.column(dialect, column, &format!("{title}{}", titled(raw)))?;
             fields.push_str(&format!("{}    pub {id}: {},\n", comment(column), ty.name(column)));
             reads.push_str(&format!("            {id}: {},\n", ty.read(column, &format!("r.vals[reylo_at(map, {slot}, mut seen)]"))));
             names.push(literal(raw));
@@ -312,7 +310,7 @@ impl Module {
         let row = format!("{title}Row");
         self.define(&row, format!("@derive(Eq, Show)\npub struct {row} {{\n{fields}}}\n"))?;
         Ok(format!(
-            "impl ReyloRow for {row} {{\n    fn columns() -> Vec<str> {{ [{}] }}\n    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails {{ sql.Error }} {{\n        {row} {{\n{reads}        }}\n    }}\n}}\n\n",
+            "impl ReyloRow for {row} {{\n    fn columns() -> Vec<str> {{ [{}] }}\n    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails {{ sql.Error, ReyloMisread }} {{\n        {row} {{\n{reads}        }}\n    }}\n}}\n\n",
             names.join(", ")
         ))
     }
@@ -343,7 +341,7 @@ fn helpers(body: &str) -> (String, String) {
         .split("\n\n")
         .map(|text| {
             let named = |kind: &str| text.find(kind).map(|at| &text[at + kind.len()..]);
-            let rest = ["priv fn ", "priv trait ", "pub struct ", "impl std.Show for "].into_iter().find_map(named).expect("each helper is one of these");
+            let rest = ["priv fn ", "priv trait ", "priv struct ", "pub struct ", "impl std.Show for "].into_iter().find_map(named).expect("each helper is one of these");
             (rest.split(['(', '<', ' ']).next().unwrap_or_default(), text)
         })
         .collect();
@@ -381,6 +379,22 @@ fn identifier(name: &str) -> bool {
 /// A column's or a parameter's own name as a field's.
 fn field(name: &str) -> Option<String> {
     identifier(name).then(|| if KEYWORDS.contains(&name) { format!("r#{name}") } else { name.to_string() })
+}
+
+/// A name no alias changes, a JSON key's or a `::rows(…)` member's, as a field that isn't one of
+/// `seen`, and without what marks a keyword: a character Blood's names can't hold is `_` in it.
+fn plain(name: &str, seen: &mut BTreeSet<String>) -> Option<(String, String)> {
+    let mut plain: String = name.chars().map(|c| if c.is_ascii_alphanumeric() { c } else { '_' }).collect();
+    if plain.starts_with(|c: char| c.is_ascii_digit()) {
+        plain.insert(0, '_');
+    }
+    let id = field(&plain).filter(|_| plain.contains(|c| c != '_'))?;
+    seen.insert(id.clone()).then_some((id, plain))
+}
+
+/// A field's name as the end of its type's: `_1` is no word, so it stays as it is.
+fn titled(name: &str) -> String {
+    pascal(name).unwrap_or_else(|| name.to_string())
 }
 
 fn pascal(raw: &str) -> Option<String> {
@@ -451,6 +465,18 @@ mod tests {
         assert_eq!(snake("GetUser").as_deref(), Some("get_user"));
         assert_eq!(snake("get-user").as_deref(), Some("get_user"));
         assert_eq!(snake("match").as_deref(), Some("r#match"));
+    }
+
+    #[test]
+    fn a_name_no_alias_changes_is_one_field_or_refused() {
+        let mut seen = BTreeSet::new();
+        let mut named = |name| plain(name, &mut seen).map(|(id, _)| id);
+        assert_eq!(named("two words").as_deref(), Some("two_words"));
+        assert_eq!(named("two_words"), None);
+        assert_eq!(named("2nd").as_deref(), Some("_2nd"));
+        assert_eq!(named("type").as_deref(), Some("r#type"));
+        assert_eq!(named("日本"), None);
+        assert_eq!((titled("_1").as_str(), titled("two_words").as_str()), ("_1", "TwoWords"));
     }
 
     #[test]

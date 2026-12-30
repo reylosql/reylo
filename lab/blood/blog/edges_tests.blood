@@ -73,7 +73,40 @@ test "a label added to an enum since is refused, in a column and in JSON" {
             let flat = try { let _ = blog.queries.get_user(id: id)?; "read" } catch { blog.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
             assert flat == "role can't hold owner"
             let nested = try { let _ = blog.queries.user_with_posts(email: "owner@example.com")?; "read" } catch { blog.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
-            assert nested.starts_with("profile can't hold")
+            assert nested == "profile.role can't hold owner"
+        }
+    }
+}
+
+test "a value in JSON the query builds is its column's, and one that can't be is named by its place" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.exec_script("""
+                delete from posts where user_id in (select id from users where email = 'doc@example.com'); delete from users where email = 'doc@example.com';
+                insert into users (email, name, role) values ('doc@example.com', 'Doc', 'admin');
+                insert into posts (user_id, title, status, published_at) select id, t, 'draft', p from users, (values ('One', '2026-02-03 04:05:06.123456+00'::timestamptz), ('Two', null)) as v (t, p) where email = 'doc@example.com' order by t;
+            """)?
+            let .Some(user) = blog.queries.user_with_posts(email: "doc@example.com")? else { assert false; return }
+            let posts = blog.queries.posts_by_user(user_id: user.id)?
+            assert user.profile.role == blog.queries.UserRole.Admin
+            assert [p.id for p in user.posts] == [p.id for p in posts]
+            assert user.posts[0].published_at == .Some(std.time.parse_rfc3339("2026-02-03T04:05:06.123456Z")?)
+            assert user.posts[1].published_at is .None
+            // An object of any keys, a list of a type for each place, a key left out, and bytes in either of Postgres's forms.
+            for form in ["hex", "escape"] {
+                sql.exec_script("set bytea_output = ${form}")?
+                let .Some(doc) = blog.queries.doc_shapes(email: "doc@example.com")? else { assert false; return }
+                assert doc.filled.bio is .None && doc.filled.name == "Doc"
+                assert doc.pair == (user.id, "doc@example.com")
+                assert doc.titles is .Some(titles) && titles.len() == 2 && titles.get_cloned("Two") == .Some(blog.queries.DocShapesTitlesValue.Draft)
+                assert doc.odd.raw == [0u8, 255u8, 92u8] && doc.odd.share.to_str().starts_with("1.25")
+            }
+            sql.exec_script("reset bytea_output")?
+            sql.exec_script("update posts set published_at = 'infinity' where title = 'Two' and user_id in (select id from users where email = 'doc@example.com')")?
+            let refused = try { let _ = blog.queries.user_with_posts(email: "doc@example.com")?; "read" } catch { blog.queries.Unreadable { query, column, why } => "${blog.queries.Unreadable { query, column, why }}", _ => "sql" }
+            assert refused == "queries/user_with_posts.sql: posts[1].published_at can't hold infinity"
         }
     }
 }
@@ -118,6 +151,71 @@ test "lists of boxes, bytes and JSON, and a time finer than Postgres keeps" {
             // The schema a cast writes is held by the type, as the statement sent leaves it out.
             assert blog.queries.add_click(id: 3, click: .{ x: 7, at: .Some(0.5), button: .Some(.Right) })? == 1
             assert sql"select doc::text from notes where id = 3".scalar<str>()? == "{\"x\": 7, \"at\": 0.5, \"button\": \"right\"}"
+        }
+    }
+}
+
+test "a value past its column's length is refused, never cut" {
+    provide { std.sys.Host } {
+        let pool = sql.pg.Pool.open_url(url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.exec_script("truncate codes")?
+            // Postgres's own rule for a number: rounded to the column's scale, and refused past its precision.
+            let fits = decimal.Decimal.parse_exact("999.994")?
+            let over = decimal.Decimal.parse_exact("999.995")?
+            // A vector's length is its parameter's type, and a row's is a list of any length.
+            let dims = [1f32, 2f32, 3f32]
+            for (id, short, fixed, amount, bits, kept) in [
+                (1i32, "abc", "a", fits, "101", "(abc,\"a  \",999.99,101,\"[1,2,3]\")"),
+                (2i32, "abcd", "abc", fits, "101", ""),
+                (3i32, "abc", "abcd", fits, "101", ""),
+                (4i32, "abc", "abc", over, "101", ""),
+                (5i32, "abc", "abc", fits, "1010", ""),
+                (6i32, "abc", "abc", fits, "10", ""),
+            ] {
+                let one = try { blog.queries.add_code(id: id, short: short, fixed: fixed, amount: amount, bits: bits, dims: dims)? } catch { _ => 0i64 }
+                let many = try { blog.queries.add_codes(codes: [.{ id: id + 100, short: short.clone(), fixed: fixed.clone(), amount, bits: bits.clone(), dims: [1f32, 2f32, 3f32] }])? } catch { _ => 0i64 }
+                assert (one, many) == if kept == "" { (0i64, 0i64) } else { (1i64, 1i64) }
+                for at in [id, id + 100] {
+                    let stored = blog.queries.code_text(id: at)?
+                    if kept == "" { assert stored is .None } else { assert stored is .Some(row) && row.kept == kept }
+                }
+            }
+            let long = try { blog.queries.add_codes(codes: [.{ id: 200, short: "abc", fixed: "abc", amount: fits, bits: "101", dims: [1f32, 2f32, 3f32, 4f32] }])? } catch { _ => 0i64 }
+            assert long == 0 && blog.queries.code_text(id: 200)? is .None
+        }
+    }
+}
+
+priv fn kept_names(from: i64) -> Vec<str> needs { sql.Db } {
+    [kept_name(n) for n in from..from + 32]
+}
+
+priv fn kept_name(n: i64) -> str needs { sql.Db } {
+    let email = "at-once-$n@example.com"
+    try {
+        let name = "Name $n"
+        let made = blog.queries.add_user(email: email, name: name, bio: .Some("Bio $n"))?
+        match blog.queries.get_user(id: made.id)? { .Some(user) => "${user.name}, ${user.bio.unwrap_or("no bio")}", .None => "no row" }
+    } catch { blog.queries.Unreadable { why, .. } => why, e => "$e" }
+}
+
+test "calls made at once each keep their own values" {
+    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+        let pool = sql.pg.Pool.open_url(url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.exec_script("delete from users where email like 'at-once-%'")?
+            let (one, two, three) = scope {
+                let a = fork { kept_names(0) }
+                let b = fork { kept_names(100) }
+                let c = fork { kept_names(200) }
+                (a.join_ok(), b.join_ok(), c.join_ok())
+            }
+            for (from, read) in [(0i64, one), (100i64, two), (200i64, three)] {
+                assert read == ["Name $n, Bio $n" for n in from..from + 32]
+            }
         }
     }
 }

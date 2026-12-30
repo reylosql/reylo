@@ -89,9 +89,14 @@ test "rows hold bytes, any number, and an infinity" {
         assert files[0].price == sql.real(1.5) && files[1].price == sql.int(3)
         assert files[0].weight == .Some(1.0 / zero) && files[1].weight is .None
         let half: f64 = 0.5
-        for (price, weight, refused) in [(sql.bytes([1u8]), half, "price can't hold bytes, which a row has no form for"), (sql.int(1), zero / zero, "weight can't hold NaN")] {
+        for (price, weight, refused) in [(sql.bytes([1u8]), half, "price can't hold bytes, which a row has no form for"), (sql.int(1), zero / zero, "weight can't hold NaN, which SQLite keeps as NULL"), (sql.real(zero / zero), half, "price can't hold NaN, which SQLite keeps as NULL")] {
             let said = try { let _ = shop.queries.add_files(files: [.{ id: 3, raw: [], price: .Some(price.clone()), weight: .Some(weight), token: .None }])?; "sent" } catch { shop.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
             assert said == refused
+        }
+        for (price, weight, said) in [(sql.real(1.0 / zero), -1.0 / zero, "1"), (sql.bytes([1u8]), half, "1"), (sql.int(1), zero / zero, "weight can't hold NaN, which SQLite keeps as NULL"), (sql.real(zero / zero), half, "price can't hold NaN, which SQLite keeps as NULL")] {
+            let sent = try { "${shop.queries.add_file(id: 4, raw: [], price: price, weight: .Some(weight))?}" } catch { shop.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
+            assert sent == said
+            sql.exec_script("delete from files where id = 4")?
         }
         // A UUID is read from its text or its bytes.
         sql.exec_script("update files set token = x'0190d8c45b1c7c3e9b1a1d2e3f405060' where id = 2")?

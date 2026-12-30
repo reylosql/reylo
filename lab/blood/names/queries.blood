@@ -1,0 +1,783 @@
+// Written by `reylo generate:blood`.
+namespace names.queries
+
+/// A result that isn't what its query was generated for, as after the database changed, or a value a
+/// parameter can't send. It shows as `queries/invoice.sql: day can't hold infinity`.
+@derive(Eq)
+pub struct Unreadable {
+    pub query: str,
+    /// The column, with the place in a document the query builds, as `posts[3].at`, or nothing where
+    /// the rows themselves are wrong.
+    pub column: str,
+    pub why: str,
+}
+
+impl std.Show for Unreadable {
+    fn show(x: Self, mut s: str) {
+        s.push(x.query)
+        s.push(": ")
+        if x.column != "" {
+            s.push(x.column)
+            s.push(" ")
+        }
+        s.push(x.why)
+    }
+}
+
+/// Postgres's enum `public."日本"`.
+@derive(Copy, Eq, Show)
+pub enum A {
+    Value1,
+}
+
+/// The value as the database has it.
+pub fn A.label(v: A) -> str {
+    match v {
+        .Value1 => "はい",
+    }
+}
+
+impl sql.FromVal for A {
+    fn from_val(v: sql.Val) -> Self fails { sql.Error } {
+        let .Some(s) = v.as_str() else { fail sql.Error.Decode }
+        match s {
+            "はい" => .Value1,
+            _ => fail sql.Error.Decode,
+        }
+    }
+}
+
+impl sql.ToVal for A {
+    fn to_val(v: Self) -> sql.Val fails { sql.Error } { sql.text(v.label()) }
+}
+
+/// Postgres's enum `public."日本"`.
+@derive(Copy, Eq, Show)
+pub enum Name {
+    Value1,
+}
+
+/// The value as the database has it.
+pub fn Name.label(v: Name) -> str {
+    match v {
+        .Value1 => "はい",
+    }
+}
+
+impl sql.FromVal for Name {
+    fn from_val(v: sql.Val) -> Self fails { sql.Error } {
+        let .Some(s) = v.as_str() else { fail sql.Error.Decode }
+        match s {
+            "はい" => .Value1,
+            _ => fail sql.Error.Decode,
+        }
+    }
+}
+
+impl sql.ToVal for Name {
+    fn to_val(v: Self) -> sql.Val fails { sql.Error } { sql.text(v.label()) }
+}
+
+/// Postgres's enum `public.option`.
+@derive(Copy, Eq, Show)
+pub enum OptionValue {
+    Value1,
+    Type,
+    Some,
+    Value4,
+    TwoWords,
+    TwoWords2,
+    Value7,
+}
+
+/// The value as the database has it.
+pub fn OptionValue.label(v: OptionValue) -> str {
+    match v {
+        .Value1 => "",
+        .Type => "type",
+        .Some => "Some",
+        .Value4 => "é",
+        .TwoWords => "two words",
+        .TwoWords2 => "two_words",
+        .Value7 => "2nd",
+    }
+}
+
+impl sql.FromVal for OptionValue {
+    fn from_val(v: sql.Val) -> Self fails { sql.Error } {
+        let .Some(s) = v.as_str() else { fail sql.Error.Decode }
+        match s {
+            "" => .Value1,
+            "type" => .Type,
+            "Some" => .Some,
+            "é" => .Value4,
+            "two words" => .TwoWords,
+            "two_words" => .TwoWords2,
+            "2nd" => .Value7,
+            _ => fail sql.Error.Decode,
+        }
+    }
+}
+
+impl sql.ToVal for OptionValue {
+    fn to_val(v: Self) -> sql.Val fails { sql.Error } { sql.text(v.label()) }
+}
+
+/// Postgres's enum `public.unreadable`.
+@derive(Copy, Eq, Show)
+pub enum UnreadableValue {
+    Why,
+}
+
+/// The value as the database has it.
+pub fn UnreadableValue.label(v: UnreadableValue) -> str {
+    match v {
+        .Why => "why",
+    }
+}
+
+impl sql.FromVal for UnreadableValue {
+    fn from_val(v: sql.Val) -> Self fails { sql.Error } {
+        let .Some(s) = v.as_str() else { fail sql.Error.Decode }
+        match s {
+            "why" => .Why,
+            _ => fail sql.Error.Decode,
+        }
+    }
+}
+
+impl sql.ToVal for UnreadableValue {
+    fn to_val(v: Self) -> sql.Val fails { sql.Error } { sql.text(v.label()) }
+}
+
+/// Postgres's enum `public."UserRole"`.
+@derive(Copy, Eq, Show)
+pub enum UserRole {
+    Admin,
+    User,
+}
+
+/// The value as the database has it.
+pub fn UserRole.label(v: UserRole) -> str {
+    match v {
+        .Admin => "ADMIN",
+        .User => "user",
+    }
+}
+
+impl sql.FromVal for UserRole {
+    fn from_val(v: sql.Val) -> Self fails { sql.Error } {
+        let .Some(s) = v.as_str() else { fail sql.Error.Decode }
+        match s {
+            "ADMIN" => .Admin,
+            "user" => .User,
+            _ => fail sql.Error.Decode,
+        }
+    }
+}
+
+impl sql.ToVal for UserRole {
+    fn to_val(v: Self) -> sql.Val fails { sql.Error } { sql.text(v.label()) }
+}
+
+/// Postgres's enum `public.vec`.
+@derive(Copy, Eq, Show)
+pub enum VecValue {
+    None,
+}
+
+/// The value as the database has it.
+pub fn VecValue.label(v: VecValue) -> str {
+    match v {
+        .None => "none",
+    }
+}
+
+impl sql.FromVal for VecValue {
+    fn from_val(v: sql.Val) -> Self fails { sql.Error } {
+        let .Some(s) = v.as_str() else { fail sql.Error.Decode }
+        match s {
+            "none" => .None,
+            _ => fail sql.Error.Decode,
+        }
+    }
+}
+
+impl sql.ToVal for VecValue {
+    fn to_val(v: Self) -> sql.Val fails { sql.Error } { sql.text(v.label()) }
+}
+
+pub struct DecimalParams {
+    pub id: i32,
+}
+
+@derive(Eq, Show)
+pub struct DecimalDoc_1 {
+    pub r#fn: str,
+}
+
+priv fn DecimalDoc_1.read(v: std.json.Value) -> Result<DecimalDoc_1, ReyloMisread> {
+    try {
+        DecimalDoc_1 {
+            r#fn: reylo_key(v, "fn") { v => reylo_leaf(v) { c => try { sql.FromVal.from_val(c)? } } }?,
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub struct DecimalDoc {
+    pub r#type: str,
+    pub r#self: OptionValue,
+    pub two_words: str,
+    pub _2nd: Option<str>,
+    pub na_ve: Option<str>,
+    pub r: Option<str>,
+    pub _1: DecimalDoc_1,
+}
+
+priv fn DecimalDoc.read(v: std.json.Value) -> Result<DecimalDoc, ReyloMisread> {
+    try {
+        DecimalDoc {
+            r#type: reylo_key(v, "type") { v => reylo_leaf(v) { c => try { sql.FromVal.from_val(c)? } } }?,
+            r#self: reylo_key(v, "self") { v => reylo_leaf(v) { c => try { sql.FromVal.from_val(c)? } } }?,
+            two_words: reylo_key(v, "two words") { v => reylo_leaf(v) { c => try { sql.FromVal.from_val(c)? } } }?,
+            _2nd: reylo_key(v, "2nd") { v => reylo_null(v) { v => reylo_leaf(v) { c => try { sql.FromVal.from_val(c)? } } } }?,
+            na_ve: reylo_key(v, "naïve") { v => reylo_null(v) { v => reylo_leaf(v) { c => try { sql.FromVal.from_val(c)? } } } }?,
+            r: reylo_key(v, "r") { v => reylo_null(v) { v => reylo_leaf(v) { c => try { sql.FromVal.from_val(c)? } } } }?,
+            _1: reylo_key(v, "_1", DecimalDoc_1.read)?,
+        }
+    }
+}
+
+@derive(Eq, Show)
+pub struct DecimalRow {
+    pub doc: DecimalDoc,
+}
+
+impl ReyloRow for DecimalRow {
+    fn columns() -> Vec<str> { ["doc"] }
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error, ReyloMisread } {
+        DecimalRow {
+            doc: reylo_built(r.vals[reylo_at(map, 0, mut seen)], DecimalDoc.read)?,
+        }
+    }
+}
+
+/// `queries/decimal.sql`
+pub fn decimal(p: DecimalParams) -> Option<DecimalRow> needs { sql.Db } fails { sql.Error, Unreadable } {
+    reylo_at_most_one("queries/decimal.sql", reylo_rows(.Query, r#"select json_build_object('type', fn, 'self', self, 'two words', "two words", '2nd', "2nd", 'naïve', "日本", 'r', r, '_1', json_build_object('fn', fn)) as doc from "type" where id = $1"#, [sql.text("${p.id}")])?)?
+}
+
+pub struct OneParams {
+    pub query: view Option<str>,
+    pub why: i32,
+}
+
+@derive(Eq, Show)
+pub struct OneRow {
+    pub id: i32,
+    pub r: Option<str>,
+}
+
+impl ReyloRow for OneRow {
+    fn columns() -> Vec<str> { ["id", "r"] }
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error, ReyloMisread } {
+        OneRow {
+            id: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
+            r: sql.FromVal.from_val(r.vals[reylo_at(map, 1, mut seen)])?,
+        }
+    }
+}
+
+/// `queries/one.sql`
+pub fn one(p: OneParams) -> Option<OneRow> needs { sql.Db } fails { sql.Error, Unreadable } {
+    reylo_at_most_one("queries/one.sql", reylo_rows(.Returning, r#"update "type" set r = $1 where id = $2 returning id, r"#, [match p.query { .Some(v) => sql.text(v.clone()), .None => sql.null() }, sql.text("${p.why}")])?)?
+}
+
+pub struct OptionParams {
+    pub v: i32,
+    pub a: A,
+}
+
+@derive(Eq, Show)
+pub struct OptionRow {
+    pub id: i32,
+    pub name: Option<Name>,
+}
+
+impl ReyloRow for OptionRow {
+    fn columns() -> Vec<str> { ["id", "name"] }
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error, ReyloMisread } {
+        OptionRow {
+            id: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
+            name: sql.FromVal.from_val(r.vals[reylo_at(map, 1, mut seen)])?,
+        }
+    }
+}
+
+/// `queries/option.sql`
+pub fn option(p: OptionParams) -> Vec<OptionRow> needs { sql.Db } fails { sql.Error, Unreadable } {
+    reylo_read("queries/option.sql", reylo_rows(.Query, r#"select id, "日本" as name from "type" where "é" = $1 or "日本" = $2 order by id"#, [sql.text("${p.v}"), sql.text(p.a.label())])?)?
+}
+
+pub struct SelfParams {
+    pub r#type: OptionValue,
+    pub r#fn: VecValue,
+}
+
+@derive(Eq, Show)
+pub struct SelfRow {
+    pub id: i32,
+    pub r#self: OptionValue,
+}
+
+impl ReyloRow for SelfRow {
+    fn columns() -> Vec<str> { ["id", "self"] }
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error, ReyloMisread } {
+        SelfRow {
+            id: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
+            r#self: sql.FromVal.from_val(r.vals[reylo_at(map, 1, mut seen)])?,
+        }
+    }
+}
+
+/// `queries/self.sql`
+pub fn r#self(p: SelfParams) -> Vec<SelfRow> needs { sql.Db } fails { sql.Error, Unreadable } {
+    reylo_read("queries/self.sql", reylo_rows(.Query, r#"select id, self from "type" where self = $1 and view = $2 order by id"#, [sql.text(p.r#type.label()), sql.text(p.r#fn.label())])?)?
+}
+
+pub struct TypeParams {
+    pub r#self: i32,
+}
+
+@derive(Eq, Show)
+pub struct TypeRow {
+    pub id: i32,
+    /// one line
+    /// another
+    /// pub fn injected() {}
+    /// */ """ ${x}
+    pub r#fn: str,
+    pub r#self: OptionValue,
+    pub r#view: VecValue,
+    pub e: Option<i32>,
+    pub name: Option<Name>,
+    pub words: str,
+    pub r: Option<str>,
+    pub map: Option<i32>,
+    pub seen: Option<i32>,
+    pub sql: UnreadableValue,
+}
+
+impl ReyloRow for TypeRow {
+    fn columns() -> Vec<str> { ["id", "fn", "self", "view", "e", "name", "words", "r", "map", "seen", "sql"] }
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error, ReyloMisread } {
+        TypeRow {
+            id: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
+            r#fn: sql.FromVal.from_val(r.vals[reylo_at(map, 1, mut seen)])?,
+            r#self: sql.FromVal.from_val(r.vals[reylo_at(map, 2, mut seen)])?,
+            r#view: sql.FromVal.from_val(r.vals[reylo_at(map, 3, mut seen)])?,
+            e: sql.FromVal.from_val(r.vals[reylo_at(map, 4, mut seen)])?,
+            name: sql.FromVal.from_val(r.vals[reylo_at(map, 5, mut seen)])?,
+            words: sql.FromVal.from_val(r.vals[reylo_at(map, 6, mut seen)])?,
+            r: sql.FromVal.from_val(r.vals[reylo_at(map, 7, mut seen)])?,
+            map: sql.FromVal.from_val(r.vals[reylo_at(map, 8, mut seen)])?,
+            seen: sql.FromVal.from_val(r.vals[reylo_at(map, 9, mut seen)])?,
+            sql: sql.FromVal.from_val(r.vals[reylo_at(map, 10, mut seen)])?,
+        }
+    }
+}
+
+/// every name Blood or its module has
+/// "quoted" ${x} \ and */
+///
+/// `queries/type.sql`
+pub fn r#type(p: TypeParams) -> Option<TypeRow> needs { sql.Db } fails { sql.Error, Unreadable } {
+    reylo_at_most_one("queries/type.sql", reylo_rows(.Query, r#"-- every name Blood or its module has
+-- "quoted" ${x} \ and */
+select id, fn, self, view, "é" as e, "日本" as name, "two words" as words, r, map, seen, sql from "type" where id = $1;"#, [sql.text("${p.r#self}")])?)?
+}
+
+pub struct ReadParams {
+    pub column: UnreadableValue,
+}
+
+@derive(Eq, Show)
+pub struct ReadRow {
+    pub id: i32,
+    pub sql: UnreadableValue,
+}
+
+impl ReyloRow for ReadRow {
+    fn columns() -> Vec<str> { ["id", "sql"] }
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error, ReyloMisread } {
+        ReadRow {
+            id: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
+            sql: sql.FromVal.from_val(r.vals[reylo_at(map, 1, mut seen)])?,
+        }
+    }
+}
+
+/// `queries/read.sql`
+pub fn read(p: ReadParams) -> Vec<ReadRow> needs { sql.Db } fails { sql.Error, Unreadable } {
+    reylo_read("queries/read.sql", reylo_rows(.Query, r#"select id, sql from "type" where sql = $1"#, [sql.text(p.column.label())])?)?
+}
+
+pub struct RolesParams {
+    pub role: UserRole,
+    pub roles: [UserRole],
+}
+
+@derive(Eq, Show)
+pub struct RolesRow {
+    pub id: i32,
+    pub userRole: UserRole,
+    pub roles: Vec<Option<UserRole>>,
+}
+
+impl ReyloRow for RolesRow {
+    fn columns() -> Vec<str> { ["id", "userRole", "roles"] }
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error, ReyloMisread } {
+        RolesRow {
+            id: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
+            userRole: sql.FromVal.from_val(r.vals[reylo_at(map, 1, mut seen)])?,
+            roles: [sql.FromVal.from_val(e)? for e in reylo_elements(r.vals[reylo_at(map, 2, mut seen)], ',')?],
+        }
+    }
+}
+
+/// `queries/roles.sql`
+pub fn roles(p: RolesParams) -> Vec<RolesRow> needs { sql.Db } fails { sql.Error, Unreadable } {
+    reylo_read("queries/roles.sql", reylo_rows(.Query, r#"select id, "userRole", roles from "type" where "userRole" = $1 and roles && $2::"UserRole"[] order by id"#, [sql.text(p.role.label()), sql.text(reylo_array_text([Option.Some(e.label()) for e in p.roles], ","))])?)?
+}
+
+pub struct RowsRowsItem {
+    pub id: i32,
+    pub r#fn: str,
+    pub r#self: OptionValue,
+    pub r#view: VecValue,
+    pub two_words: str,
+    pub _2nd: Option<str>,
+    pub sql: UnreadableValue,
+}
+
+priv fn RowsRowsItem.json(v: RowsRowsItem) -> str {
+    reylo_object([
+        ("id", Option.Some(std.json.encode("${v.id}"))),
+        ("fn", Option.Some(std.json.encode(v.r#fn.clone()))),
+        ("self", Option.Some(std.json.encode(v.r#self.label()))),
+        ("view", Option.Some(std.json.encode(v.r#view.label()))),
+        ("two words", Option.Some(std.json.encode(v.two_words.clone()))),
+        ("2nd", match v._2nd { .Some(x) => Option.Some(std.json.encode(x.clone())), .None => .None }),
+        ("sql", Option.Some(std.json.encode(v.sql.label()))),
+    ])
+}
+
+pub struct RowsParams {
+    pub rows: [RowsRowsItem],
+}
+
+/// `queries/rows.sql`
+pub fn rows(p: RowsParams) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.frag(r#"insert into "type" ("id", "fn", "self", "view", "two words", "2nd", "sql") SELECT "rows"."id", "rows"."fn", "rows"."self", "rows"."view", "rows"."two words", "rows"."2nd", "rows"."sql" FROM ROWS FROM (json_to_recordset($1::json) AS ("id" int, "fn" text, "self" option, "view" vec, "two words" text, "2nd" text, "sql" unreadable)) WITH ORDINALITY AS "rows"("id", "fn", "self", "view", "two words", "2nd", "sql", "reylo.n") ORDER BY "rows"."reylo.n""#).prepare()?.exec([sql.text(reylo_list([e.json() for e in p.rows]))])?
+}
+
+pub struct SqlParams {
+    pub sql: [i32],
+}
+
+@derive(Eq, Show)
+pub struct SqlRow {
+    pub r#type: i32,
+    /// one line
+    /// another
+    /// pub fn injected() {}
+    /// */ """ ${x}
+    pub std: str,
+    pub decimal: str,
+}
+
+impl ReyloRow for SqlRow {
+    fn columns() -> Vec<str> { ["type", "std", "decimal"] }
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error, ReyloMisread } {
+        SqlRow {
+            r#type: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
+            std: sql.FromVal.from_val(r.vals[reylo_at(map, 1, mut seen)])?,
+            decimal: sql.FromVal.from_val(r.vals[reylo_at(map, 2, mut seen)])?,
+        }
+    }
+}
+
+/// `queries/sql.sql`
+pub fn sql(p: SqlParams) -> Vec<SqlRow> needs { sql.Db } fails { sql.Error, Unreadable } {
+    reylo_read("queries/sql.sql", reylo_rows(.Query, r#"select id as "type", fn as std, "two words" as decimal from "type" where id = any($1) order by id"#, [sql.text(reylo_array_text([Option.Some("${e}") for e in p.sql], ","))])?)?
+}
+
+pub struct StdParams {
+    pub std: view str,
+    pub r: view str,
+}
+
+@derive(Eq, Show)
+pub struct StdRow {
+    pub id: i32,
+}
+
+impl ReyloRow for StdRow {
+    fn columns() -> Vec<str> { ["id"] }
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error, ReyloMisread } {
+        StdRow {
+            id: sql.FromVal.from_val(r.vals[reylo_at(map, 0, mut seen)])?,
+        }
+    }
+}
+
+/// `queries/std.sql`
+pub fn std(p: StdParams) -> Vec<StdRow> needs { sql.Db } fails { sql.Error, Unreadable } {
+    reylo_read("queries/std.sql", reylo_rows(.Query, r#"select id from "type" where fn = $1 or r = $2 order by id"#, [sql.text(p.std.to_owned()), sql.text(p.r.to_owned())])?)?
+}
+
+/// A query's row: its columns' names, and its reader, which notes the column it is at in `seen`.
+priv trait ReyloRow {
+    fn columns() -> Vec<str>
+    fn read(r: sql.Record, map: [u32], mut seen: u64) -> Self fails { sql.Error, ReyloMisread }
+}
+
+/// Where in a document a value can't be read, as `[3].at`, and why.
+priv struct ReyloMisread { at: str, why: str }
+
+/// The statement as Reylo analyzed it, prepared once a connection.
+priv fn reylo_rows(kind: sql.BatchKind, text: str, values: [sql.Val]) -> sql.Rows needs { sql.Db } fails { sql.Error } {
+    let statement = sql.frag(text).prepare()?
+    match sql.Db.run(.Auto, kind, statement.sql(), values, statement.id())? {
+        .Rows { rows } => move rows,
+        .Exec { .. } => fail sql.Error.Internal,
+    }
+}
+
+/// Every row. A column is found by its name, wherever the result has it.
+priv fn reylo_read<T: ReyloRow>(query: str, rows: sql.Rows) -> Vec<T> fails { Unreadable } {
+    let out: Vec<T> = []
+    if rows.items.len() == 0 { return out }
+    let columns = T.columns()
+    let map: Vec<u32> = []
+    for column in columns {
+        let at = [i.to_u32() for i in 0..rows.columns.len() if rows.columns[i] == column]
+        if at.len() != 1 {
+            let why = if at.len() == 0 { "is not in the result" } else { "is in the result more than once" }
+            fail Unreadable { query: query.clone(), column: column.clone(), why }
+        }
+        map.push(at[0])
+    }
+    for row in rows.items {
+        let seen: u64 = 0
+        out.push(try { T.read(row, map.view_of(), mut seen)? } catch {
+            ReyloMisread { at, why } => fail Unreadable { query: query.clone(), column: "${columns[seen]}$at", why },
+            _ => fail Unreadable { query: query.clone(), column: columns[seen].clone(), why: reylo_why(row.vals[map[seen].to_u64()]) },
+        })
+    }
+    out
+}
+
+priv fn reylo_at_most_one<T: ReyloRow>(query: str, rows: sql.Rows) -> Option<T> fails { Unreadable } {
+    let n = rows.items.len()
+    if n > 1 { fail Unreadable { query: query.clone(), column: "", why: "$n rows came back, where one at most was possible" } }
+    let read = reylo_read<T>(query, rows)?
+    for row in move read { return .Some(row) }
+    .None
+}
+
+/// Where the cell of a column sits, noted as the one being read.
+priv fn reylo_at(map: [u32], slot: u64, mut seen: u64) -> u64 {
+    seen = slot
+    map[slot].to_u64()
+}
+
+priv fn reylo_why(v: sql.Val) -> str {
+    match v {
+        .Null => "can't be null",
+        .Bool(b) => "can't hold $b",
+        .Int(i) => "can't hold $i",
+        .Real(x) => "can't hold $x",
+        .Text(s) => if s.len() <= 40 { "can't hold $s" } else { "can't hold the ${s.len()} bytes it has" },
+        .Bytes(b) => "can't hold the ${b.len()} bytes it has",
+        _ => "can't hold its value",
+    }
+}
+
+/// The text of a value the driver hands over as Postgres writes it.
+priv fn reylo_text(v: sql.Val) -> str fails { sql.Error } {
+    let .Some(s) = v.as_str() else { fail sql.Error.Decode }
+    s.to_owned()
+}
+
+/// Half a surrogate pair is a character to a `json` column alone, and none to Blood, whose reader
+/// would put another there.
+priv fn reylo_surrogates(s: str) fails { sql.Error } {
+    let b: [u8] = s
+    let i: u64 = 0
+    while i < b.len() {
+        if b[i] != '\\' {
+            i += 1
+            continue
+        }
+        let first = reylo_unit(b, i)
+        if first >= 0xdc00 && first < 0xe000 { fail sql.Error.Decode }
+        if first >= 0xd800 && first < 0xdc00 {
+            let second = reylo_unit(b, i + 6)
+            if second < 0xdc00 || second >= 0xe000 { fail sql.Error.Decode }
+            i += 6
+        }
+        i += if first == 0 { 2 } else { 6 }
+    }
+}
+
+/// The code of the `\u1234` at `i`, or 0.
+priv fn reylo_unit(b: [u8], i: u64) -> u32 {
+    if i + 6 > b.len() || b[i] != '\\' || b[i + 1] != 'u' { return 0 }
+    let code: u32 = 0
+    for k in i + 2..i + 6 {
+        let .Some(digit) = std.enc.hex_nibble(b[k]) else { return 0 }
+        code = code * 16 + digit.to_u32()
+    }
+    code
+}
+
+/// The elements of a one-dimensional Postgres array, each null or its text. A comma is between
+/// them, but for a few types, such as PostGIS's.
+priv fn reylo_elements(v: sql.Val, delimiter: u8) -> Vec<sql.Val> fails { sql.Error } {
+    let s = reylo_text(v)?
+    let b: [u8] = s
+    let n = b.len()
+    let out: Vec<sql.Val> = []
+    if n < 2 || b[0] != '{' || b[n - 1] != '}' { fail sql.Error.Decode }
+    if n == 2 { return out }
+    let i: u64 = 1
+    while i < n {
+        let item: Vec<u8> = []
+        let quoted = b[i] == '"'
+        if quoted {
+            i += 1
+            while i < n && b[i] != '"' {
+                if b[i] == '\\' { i += 1 }
+                if i >= n { fail sql.Error.Decode }
+                item.push(b[i])
+                i += 1
+            }
+            i += 1
+        } else {
+            if b[i] == '{' { fail sql.Error.Decode }
+            while i < n - 1 && b[i] != delimiter {
+                item.push(b[i])
+                i += 1
+            }
+        }
+        if i >= n || (b[i] != delimiter && i != n - 1) { fail sql.Error.Decode }
+        let text = try { std.bytes.to_str(item.view_of())? } catch { std.Malformed { .. } => fail sql.Error.Decode }
+        out.push(if !quoted && text == "NULL" { .Null } else { .Text(text) })
+        i += 1
+    }
+    out
+}
+
+/// Postgres reads a quoted element back exactly, whatever it holds.
+priv fn reylo_array_text(items: Vec<Option<str>>, delimiter: str) -> str {
+    let out = "{"
+    let first = true
+    for item in items {
+        if !first { out.push(delimiter) }
+        first = false
+        match item {
+            .None => out.push("NULL"),
+            .Some(s) => {
+                out.push("\"")
+                out.push(s.replace("\\", "\\\\").replace("\"", "\\\""))
+                out.push("\"")
+            }
+        }
+    }
+    out.push("}")
+    out
+}
+
+/// A JSON object of the members given, each a key and its JSON, or nothing where it is left out.
+priv fn reylo_object(members: Vec<(str, Option<str>)>) -> str {
+    let out = "{"
+    let first = true
+    for member in members {
+        if member.1 is .Some(json) {
+            if !first { out.push(",") }
+            first = false
+            out.push(std.json.encode(member.0))
+            out.push(":")
+            out.push(json)
+        }
+    }
+    out.push("}")
+    out
+}
+
+priv fn reylo_list(items: Vec<str>) -> str {
+    let out = "["
+    let first = true
+    for item in items {
+        if !first { out.push(",") }
+        first = false
+        out.push(item)
+    }
+    out.push("]")
+    out
+}
+
+/// A document the statement built.
+priv fn reylo_built<T>(cell: sql.Val, read: |std.json.Value| -> Result<T, ReyloMisread>) -> T fails { sql.Error, ReyloMisread } {
+    let s = reylo_text(cell)?
+    if s.contains("\\ud") || s.contains("\\uD") { reylo_surrogates(s)? }
+    let json = try { std.json.Value.parse(s)? } catch { std.json.Bad { .. } => fail sql.Error.Decode }
+    read(json)?
+}
+
+/// A value Postgres wrote into a document as text, which it has in an array of its type.
+priv fn reylo_leaf<T>(v: std.json.Value, read: |sql.Val| -> Result<T, sql.Error>) -> Result<T, ReyloMisread> {
+    let .Str { value } = v else { return reylo_other(v) }
+    reylo_scalar(.Text(value.clone()), read)
+}
+
+/// What a value of another kind than its type's is refused with.
+priv fn reylo_other<T>(v: std.json.Value) -> Result<T, ReyloMisread> {
+    .Err(ReyloMisread { at: "", why: match v {
+        .Null => "can't be null",
+        .List { .. } | .Object { .. } => "can't hold a list or an object",
+        _ => "can't hold ${v.encode()}, which isn't JSON of its type",
+    } })
+}
+
+priv fn reylo_scalar<T>(cell: sql.Val, read: |sql.Val| -> Result<T, sql.Error>) -> Result<T, ReyloMisread> {
+    match read(cell) {
+        .Ok(x) => .Ok(x),
+        .Err(_) => .Err(ReyloMisread { at: "", why: reylo_why(cell) }),
+    }
+}
+
+/// The value under a key: the last, where a `json` has it twice.
+priv fn reylo_key<T>(o: std.json.Value, key: str, read: |std.json.Value| -> Result<T, ReyloMisread>) -> T fails { ReyloMisread } {
+    let .Some(x) = reylo_maybe(o, key, read)? else { fail ReyloMisread { at: ".$key", why: "is missing" } }
+    x
+}
+
+priv fn reylo_maybe<T>(o: std.json.Value, key: str, read: |std.json.Value| -> Result<T, ReyloMisread>) -> Option<T> fails { ReyloMisread } {
+    if !o.is_object() { fail ReyloMisread { at: "", why: "isn't an object" } }
+    let .Some(v) = o.get_view(key) else { return .None }
+    match read(v) {
+        .Ok(x) => .Some(x),
+        .Err(e) => fail ReyloMisread { at: ".$key${e.at}", why: e.why.clone() },
+    }
+}
+
+priv fn reylo_null<T>(v: std.json.Value, read: |std.json.Value| -> Result<T, ReyloMisread>) -> Result<Option<T>, ReyloMisread> {
+    if v.is_null() { return .Ok(.None) }
+    match read(v) {
+        .Ok(x) => .Ok(.Some(x)),
+        .Err(e) => .Err(e),
+    }
+}

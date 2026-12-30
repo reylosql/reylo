@@ -29,6 +29,9 @@ test "a row is one, maybe one, or many, as its statement returns" {
             assert posts[0].status == .Draft
             assert posts[0].tags == [.Some("a"), .None, .Some("b,c")]
             assert posts[1].tags.len() == 0
+            // A test for one value leaves the column the type it has in every query.
+            assert [d.status for d in blog.queries.list_drafts(role: .Member)?].contains(blog.queries.Status.Draft)
+            assert [d.role for d in blog.queries.list_drafts(role: .Member)?].contains(blog.queries.UserRole.Member)
             assert blog.queries.publish_post(id: posts[0].id)? == 1
             assert blog.queries.publish_post(id: -1)? == 0
             // The JSON a statement builds is a struct.
