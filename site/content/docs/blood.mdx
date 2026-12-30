@@ -379,7 +379,7 @@ A value its type can't hold is refused, never rounded or cut:
 | SQLite's `numeric`, `decimal`, or no type | `sql.Val` |
 | Any other Postgres type, such as `interval`, `inet`, or `geometry` | `str`, Postgres's own text |
 
-A time finer than a microsecond is cut when it's sent to Postgres.
+A time finer than its type is cut when it's sent to Postgres.
 
 To read arrays of arrays, set [`allow_nested_arrays`](/docs/configuration#allow_nested_arrays) to `true`. An array of integers is then this:
 
