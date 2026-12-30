@@ -14,7 +14,8 @@ import { reylo as reyloSqlite, type Transaction as SqliteTransaction } from "../
 import { reylo as reyloPg, type Client as PgClient, type Transaction as PgTransaction } from "../src/adapters/pg.ts";
 import { defineQuery, TransactionError, type PostgresQueryError, type Query, type QueryColumns, type SqliteQueryError } from "../src/index.ts";
 import type { Dialect } from "../src/definition.ts";
-import { pg as postgresType } from "./descriptors.ts";
+import { columnKind } from "../src/values.ts";
+import { field, pg as postgresType, record } from "./descriptors.ts";
 import { driver, mysqlDatabase, mysqlLive, PG, pgLive, postgresDatabase, sqliteWasm, DRIVERS } from "./helpers.ts";
 
 // What every adapter's transaction() holds, on the real driver and a live database, each row read
@@ -615,6 +616,39 @@ test("pg: a money parameter's locale check cannot carry an insert past rollback"
       assert.deepEqual(await own.rows(), []);
       await on.run(pay, { m: "2.00" });
       assert.deepEqual(await own.rows(), ["$2.00"]);
+    });
+  } finally {
+    await own.close();
+  }
+});
+
+test("pg: the question a row value's fields are asked by cannot carry an insert past rollback, and a value bound twice is written in their order at both places", { skip: pgLive }, async () => {
+  const own = await named("pg").open(), type = record([field("a", postgresType("text")), field("b", postgresType("text"))], "public.pair");
+  const add = defineQuery<{ p: { a: string; b: string } }, never, "none", "postgres">({
+    dialect: "postgres", sql: "insert into t values (1, ($1::pair).a || ($2::pair).a)", params: ["p", "p"], cardinality: "none",
+    inputs: { p: { type, kind: columnKind(type, "postgres"), nullable: false } }, columns: [], source: "pair.sql",
+  });
+  try {
+    assert.ok(typeof own.held === "function");
+    await own.held(async (client, say) => {
+      await say("create type pair as (b text, a text)");
+      // As a client before pg 8.18, whose status the guard learns by asking.
+      client.getTransactionStatus = undefined;
+      const on = reyloPg(client);
+      await say("begin");
+      const refused = assert.rejects(on.run(add, { p: { a: "A", b: "B" } }), TransactionError);
+      await say("rollback");
+      await refused;
+      assert.deepEqual(await own.rows(), []);
+      // Once the order is known there is no round trip.
+      await say("begin");
+      const sent = on.run(add, { p: { a: "A", b: "B" } });
+      await say("rollback");
+      await sent;
+      assert.deepEqual(await own.rows(), []);
+      // The pool has asked nothing yet.
+      await reyloPg(own.client).run(add, { p: { a: "A", b: "B" } });
+      assert.deepEqual(await own.rows(), ["AA"]);
     });
   } finally {
     await own.close();

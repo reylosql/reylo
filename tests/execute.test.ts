@@ -15,7 +15,7 @@ import { engine as loadEngine, type EngineIo } from "../src/engine.ts";
 import { marksOf, sqlModule } from "../src/loader.ts";
 import { connect, createServer, type AddressInfo, type Socket } from "node:net";
 import { closeSessions, DRIVERS, driver, handWritten, MODULE, MYSQL, mysqlDatabase, mysqlLive, pgLive, plain, postgresDatabase, sqliteWasm } from "./helpers.ts";
-import { bunSql, mariadbPool, mariadbRows, mysql2Pool, mysqlRows, neonSql, noRowTypes, pgPool, pgPromise, postgresJsSql } from "./stand-ins.ts";
+import { bunSql, mariadbPool, mariadbRows, mysql2Pool, mysqlRows, neonSql, pgPool, pgPromise, postgresJsSql, rowType } from "./stand-ins.ts";
 
 // Each fake client records what execute handed it and answers the way its driver does; the
 // driver behaviour each one copies was checked against the real package (lab/driver-matrix).
@@ -236,7 +236,7 @@ test("a JSON parameter's NaN, infinities and -0 go in as each database's JSON re
 
 test("postgres: a json field of a row value holds -0 and refuses NaN and the infinities as a JSON parameter does, and a value of no type the run time knows keeps -0", async () => {
   const seen: unknown[][] = [];
-  const client = pgPool(async (text: string, values?: unknown[]) => noRowTypes(text) ?? (seen.push(values!), { rows: [] }));
+  const client = pgPool(async (text: string, values?: unknown[]) => rowType(text, "event", ["id", "meta"]) ?? (seen.push(values!), { rows: [] }));
   const q: QueryModule<"postgres"> = { dialect: "postgres", sql: "select :e::event, :u", params: ["e", "u"], inputs: { e: { type: record([field("id", pgType("int4")), field("meta", pgType("jsonb"))], "public.event") }, u: { type: { kind: "unknown" } } } };
   await execute(client, q, { e: { id: 1, meta: { z: -0 } }, u: -0 });
   assert.deepEqual(seen, [[String.raw`("1","{\"z\":-0}")`, "-0"]]);
@@ -524,7 +524,7 @@ test("postgres: an array parameter tells its levels from its elements by the ele
 
 test("postgres: a float of -0 goes as the text -0, which pg, postgres.js, PGlite and Neon would write as 0, alone and inside an array, a vector or a row value; every other float as the number it is", async () => {
   const seen: unknown[][] = [];
-  const client = pgPool(async (text, values) => noRowTypes(text) ?? (seen.push(values), { rows: [] }));
+  const client = pgPool(async (text, values) => rowType(text, "embedding", ["v"]) ?? (seen.push(values), { rows: [] }));
   const floats: QueryModule<"postgres"> = {
     dialect: "postgres",
     sql: "select :f8::float8, :f4::float4, :a::float8[], :v::vector, :vs::vector[], :e::embedding, :n::int",

@@ -897,7 +897,7 @@ from orders o
 join users u on u.id = o.user_id
 ```
 
-Fields are matched by name, so two databases can declare a type's fields in a different order.
+Fields are matched by name, so two databases can declare a type's fields in a different order. Restart your app after a migration that reorders them.
 
 Two fields of one row can't share a name, since JavaScript keeps only one of them. Rename one.
 

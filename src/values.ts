@@ -565,7 +565,7 @@ function jsonOf(key: string, value: unknown, at: string, number: (n: number | bi
 }
 
 /** A value `JSON.rawJSON()` made, which JSON.stringify writes as its text. */
-function isRawJson(v: unknown): v is { rawJSON: string } {
+export function isRawJson(v: unknown): v is { rawJSON: string } {
   const is = (JSON as { isRawJSON?: (v: unknown) => boolean }).isRawJSON;
   return typeof is === "function" && is(v);
 }

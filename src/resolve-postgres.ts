@@ -78,12 +78,16 @@ export function resolvePostgres(q: Module): Statement<"postgres"> {
   const { columns, inputs = {} } = q;
   const money = Object.keys(inputs).find((name) => holdsMoney(inputs[name]!.type));
   const check = money === undefined ? undefined : moneyCheck(money);
+  const rows = new Set(Object.keys(inputs).filter((name) => holdsRow(inputs[name]!.type)));
+  const statement = resolved(q, { writerOf, ordered, json: writeJsonText, untyped: (v, _, bound) => ((bound.given ??= []).push(bound.values.length), v) });
   return {
-    ...resolved(q, { writerOf, ordered, json: writeJsonText, untyped: (v, _, bound) => ((bound.given ??= []).push(bound.values.length), v) }),
+    ...statement,
+    // A row value, which may be written again once the client is asked, is written at each of its places.
+    params: statement.params.map((p) => (typeof p === "number" && rows.has((statement.params[p] as readonly [string])[0]) ? statement.params[p]! : p)),
     // Without a client to ask (a Standard Query), a row value's fields are in the order they were built in.
     read: columns?.map((_, i) => wrapped(q, i, readerOf(q, i), readExactJson)),
     live: !columns ? liveColumns : columns.some(([, kind]) => isRowKind(elementKind(kind))) ? liveRows(columns, q.nestedArrays, columns.map((_, i) => (read) => wrapped(q, i, read, readExactJson)!)) : undefined,
-    before: Object.values(inputs).some(({ type }) => holdsRow(type)) ? rowOrder(check) : check,
+    before: rows.size ? rowOrder(check) : check,
     // A kind names no one type: any its values are read alike as stands for it.
     oids: columns?.map(([, kind]) => OIDS.get(kind)),
   };

@@ -6,7 +6,7 @@
 import { bareName, namedFields, type EngineType } from "./engine-type.ts";
 import { clientOf } from "./postgres-rare.ts";
 import type { Bound, Statement, Write } from "./statement.ts";
-import { geometric } from "./values.ts";
+import { geometric, isRawJson } from "./values.ts";
 import { refuse } from "./writers.ts";
 
 /** A type the catalog has: its name and its schema, the type its values are made of (an array's elements, a domain's base, a range's bounds; 0 for none), and a row type's fields by name and type, in order. */
@@ -20,9 +20,9 @@ const catalogOf = (key: object): Catalog => {
   return catalog;
 };
 
-/** Every row type of `names`, in any schema, and every type its fields lead to, as one JSON text. */
+/** Every row type of `names`, or domain over one, in any schema, and every type its fields lead to, as one JSON text. */
 const catalogSql = (names: readonly string[]): string => `with recursive t(oid) as (
-  select oid from pg_catalog.pg_type where typtype = 'c' and typname in (${names.map((name) => `'${name.replace(/'/g, "''")}'`).join(", ")})
+  select oid from pg_catalog.pg_type where typtype in ('c', 'd') and typname in (${names.map((name) => `'${name.replace(/'/g, "''")}'`).join(", ")})
   union
   select n.oid from t join pg_catalog.pg_type p on p.oid = t.oid cross join lateral (
     select a.atttypid from pg_catalog.pg_attribute a where p.typrelid <> 0 and a.attrelid = p.typrelid and a.attnum > 0 and not a.attisdropped
@@ -92,24 +92,24 @@ function asIn(types: Catalog["types"], t: EngineType, oid: number): EngineType |
  * `t` with each row value's fields in the live database's order. While the type the query was built
  * on orders them as it did, so is the value written. Otherwise it is written in the order every row
  * type of the name with those fields gives them, whatever its schema, since a `search_path` may find
- * another than the build's did; and refused (`fail`) where two of them differ or none has those
- * fields, as it can't be written without a guess. A type of no name the database has keeps its order.
+ * another than the build's did; and refused (`fail`) where two of them differ, where none has those
+ * fields, or where the type itself has others, as it can't be written without a guess.
  */
 function live(types: Catalog["types"], t: EngineType, fail: (why: string) => never): EngineType {
   if (t.kind !== "struct" || geometric(t) !== undefined) return within(t, (inner) => live(types, inner, fail))!;
   if (t.label === undefined) return { ...t, fields: t.fields.map((f) => ({ ...f, type: live(types, f.type, fail) })) };
-  const name = bareName(t), schema = schemaOf(t.label), named = [...types].filter(([, [n, , , fields]]) => fields && n === name);
+  const name = bareName(t), schema = schemaOf(t.label), named = [...types].filter(([oid, [n]]) => n === name && rowOf(types, oid));
   const own = named.find(([, [, n]]) => n === schema), same = own && asIn(types, t, own[0]);
-  if (!named.length || (same && said(same) === said(t))) return t;
+  if (same && said(same) === said(t)) return t;
   const found = named.flatMap(([oid]) => asIn(types, t, oid) ?? []), orders = [...new Set(found.map(said))];
-  if (!found.length) fail(`is a row value of ${t.label}, whose fields were ${said(t)} when the query was built, and are ${saidLive(types, (own ?? named[0]!)[0])} in this database. Build the query on this database's schema.`);
+  if (!found.length || (own && !same)) fail(`is a row value of ${t.label}, whose fields were ${said(t)} when the query was built. In this database ${named.length ? `they are ${saidLive(types, (own ?? named[0]!)[0])}` : `there is no type named ${name}`}. Build the query on this database's schema.`);
   if (orders.length > 1) fail(`is a row value, which Postgres reads by its fields' order, and this database has types named ${name} that order them differently: ${orders.join(" and ")}. Give them one order, or pass the value as JSON, read by its fields' names with jsonb_populate_record(null::${t.label}, …).`);
   return found[0]!;
 }
 
-/** A value with its arrays and plain objects copied, so that what the app makes of it after a call is not sent. */
+/** A value with its arrays, bytes and plain objects copied, so that what the app makes of it after a call is not sent. */
 const copied = (v: unknown): unknown =>
-  Array.isArray(v) ? v.map(copied) : v !== null && typeof v === "object" && [Object.prototype, null].includes(Object.getPrototypeOf(v)) ? Object.fromEntries(Object.entries(v).map(([k, e]) => [k, copied(e)])) : v;
+  Array.isArray(v) ? v.map(copied) : v instanceof Uint8Array ? Uint8Array.from(v) : isRawJson(v) ? v : v !== null && typeof v === "object" && [Object.prototype, null].includes(Object.getPrototypeOf(v)) ? Object.fromEntries(Object.entries(v).map(([k, e]) => [k, copied(e)])) : v;
 
 /**
  * The writer of a parameter that holds a row value: the one `make` gives of its type with the row
@@ -134,7 +134,7 @@ export const orderedWriter = (type: EngineType, make: (type: EngineType) => Writ
           if (catalogs.get(key) === catalog) catalogs.delete(key);
           return refuse(name, why);
         });
-        if (names.every((n) => catalog.names.has(n))) catalog.ordered.set(type, ordered);
+        catalog.ordered.set(type, ordered);
       }
       return writer(ordered)(v, name, on);
     };
@@ -161,12 +161,12 @@ export const rowOrder = (first?: NonNullable<Statement["before"]>): NonNullable<
     return undefined;
   }
   return (async () => {
-    await asked;
+    // Sent at once where nothing comes first, so that the app's own rollback stays behind it.
+    if (asked) await asked;
     const unread = missing();
     if (unread.length) {
-      for (const [oid, ...type] of JSON.parse((await ask(catalogSql(unread))) as string) as [number, ...Known][]) types.set(oid, type);
-      // A name the database has no row type of is asked again, since a migration may yet create it.
-      for (const [name, , , fields] of types.values()) if (fields && unread.includes(name)) names.add(name);
+      for (const [oid, ...type] of JSON.parse(((await ask(catalogSql(unread))) as string | undefined) ?? "[]") as [number, ...Known][]) types.set(oid, type);
+      for (const name of unread) names.add(name);
     }
     again();
   })();

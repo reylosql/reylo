@@ -10,7 +10,7 @@ import { prepareRows as prepare, rowsOf, variant, type Members, type RowsType } 
 import { ParameterError, writeJson } from "../src/values.ts";
 import { array, checked, field, lite, my, pg, record } from "./descriptors.ts";
 import { on } from "./run.ts";
-import { noRowTypes, pgPool } from "./stand-ins.ts";
+import { pgPool, rowType } from "./stand-ins.ts";
 
 const prepareRows = (name: string, type: RowsType, value: unknown, dialect: Dialect, inserted: boolean) => prepare(name, type, value, dialect, inserted, type.fields.map((f) => checkFor(f.type, dialect, f.schema)));
 
@@ -385,7 +385,7 @@ test("ordinary query binding refuses values in never slots before the driver see
     db.close();
   }
   const seen: unknown[][] = [];
-  const stubPg = pgPool(async (text, values) => noRowTypes(text) ?? (seen.push(values), { rows: [{ ok: 1 }] }));
+  const stubPg = pgPool(async (text, values) => rowType(text, "box", ["a", "b"]) ?? (seen.push(values), { rows: [{ ok: 1 }] }));
   const pgNeverArray = defineQuery<{ xs: never[] }, { ok: number }, "one", "postgres">({
     dialect: "postgres",
     sql: "select 1 as ok where $1::text[] = '{}'",

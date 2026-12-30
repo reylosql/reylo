@@ -306,9 +306,9 @@ test("postgres: a table whose columns are in another order than the build's is r
 test("postgres: a row value is written in the live type's order of fields, or refused where none or two are its own, on pg, pg-promise, postgres.js and PGlite", { skip: pgLive, timeout: 60_000 }, async () => {
   // Fields of one type each, so that Postgres takes them in either order; a table named by a keyword; and a type that holds others.
   const schema = (contacts: string, user: string, card: string) => `create table contacts (${contacts}); create table "user" (${user}); create type "Card" as (${card}); create type short as (a text, b text); create type twice as (a text, b text); create type gone as (a text, b text)`;
-  const own = await postgresDatabase("reylo_written_built", `${schema("given text, family text", "a text, b text", "main contacts, others contacts[], n int, tags text[]")}; create type unsure as (a text, b text)`);
+  const own = await postgresDatabase("reylo_written_built", `${schema("given text, family text", "a text, b text", "main contacts, others contacts[], n int, tags text[]")}; create type unsure as (a text, b text); create type parcel as (note text, data jsonb, raw bytea); create type moved as (a text, b text); create table logs (entry moved)`);
   const running = `${schema("family text, given text", "b text, a text", "n int, tags text[], others contacts[], main contacts")};
-    alter type gone rename attribute b to c; create schema api; create type api.twice as (b text, a text); create type unsure as (b text, a text); create type api.unsure as (a text, b text); create type api.short as (a text); create schema auth; create table auth.contacts (id int, family text, given text)`;
+    alter type gone rename attribute b to c; create type parcel as (raw bytea, data jsonb, note text); create type elsewhere as (b text, a text); create table logs (entry elsewhere); create schema api; create type api.gone as (b text, a text); create type api.twice as (b text, a text); create type unsure as (b text, a text); create type api.unsure as (a text, b text); create type api.short as (a text); create schema auth; create table auth.contacts (id int, family text, given text)`;
   const other = await postgresDatabase("reylo_written_running", running);
   const root = mkdtempSync(join(tmpdir(), "reylo-written-"));
   writeFileSync(join(root, "package.json"), "{}");
@@ -327,6 +327,8 @@ test("postgres: a row value is written in the live type's order of fields, or re
   const short = await build("short", "select to_jsonb(:s::short) as doc");
   const twice = await build("twice", "select to_jsonb(:t::twice) as doc");
   const unsure = await build("unsure", "select to_jsonb(:u::unsure) as doc");
+  const parcel = await build("parcel", "select to_jsonb(:p::parcel) as doc");
+  const moved = await build("moved", "insert into logs (entry) values (:e)");
   const gone = await build("gone", "select to_jsonb(:g::gone) as doc");
   const ada = { given: "Ada", family: "Lovelace" }, mary = { given: "Mary", family: "Somerville" };
   const cards = { main: ada, others: [mary, ada], n: 1, tags: ["a"] };
@@ -368,9 +370,10 @@ test("postgres: a row value is written in the live type's order of fields, or re
         assert.deepEqual(await on(db).run(short, { s: { a: "1", b: "2" } }), { doc: { a: "1", b: "2" } });
         // One as it was built, whatever a namesake in another schema is.
         assert.deepEqual(await on(db).run(twice, { t: { a: "1", b: "2" } }), { doc: { a: "1", b: "2" } });
-        // One no longer in the order it was built in, where a namesake still is, and one that has lost a field.
+        // One no longer in the order it was built in, where a namesake still is; one that has lost a field, which a namesake has; and one renamed, whose fields the column's type may order otherwise.
         await assert.rejects(async () => on(db).run(unsure, { u: { a: "1", b: "2" } }), /^TypeError: unsure\.sql: Parameter "u" is a row value, .* types named unsure that order them differently: \((?:a, b\) and \(b, a|b, a\) and \(a, b)\)\./);
-        await assert.rejects(async () => on(db).run(gone, { g: { a: "1", b: "2" } }), /^TypeError: gone\.sql: Parameter "g" is a row value of public\.gone, whose fields were \(a, b\) when the query was built, and are \(a, c\) in this database\./);
+        await assert.rejects(async () => on(db).run(gone, { g: { a: "1", b: "2" } }), /^TypeError: gone\.sql: Parameter "g" is a row value of public\.gone, whose fields were \(a, b\) when the query was built\. In this database they are \(a, c\)\./);
+        await assert.rejects(async () => on(db).run(moved, { e: { a: "1", b: "2" } }), /^TypeError: moved\.sql: Parameter "e" is a row value of public\.moved, .* there is no type named moved\./);
       }
       // A value that is none of the type is refused as ever.
       await assert.rejects(async () => on(db).run(one, { c: { given: 1n, nick: "x" } } as never), /Parameter "c" is public\.contacts, which has no field "nick"/);
@@ -381,9 +384,11 @@ test("postgres: a row value is written in the live type's order of fields, or re
     // The first call on a client asks before it writes, and writes what it was given, not what the app made of it since.
     const fresh = new pg.Pool({ connectionString: other.url, max: 2 });
     try {
-      const given = { ...ada }, calls = [on(fresh).run(one, { c: given }), on(fresh).run(card, { card: { ...cards, main: given } })];
+      const given = { ...ada }, raw = Uint8Array.of(1, 2), data = (JSON as unknown as { rawJSON(text: string): unknown }).rawJSON("1.50");
+      const calls = [on(fresh).run(one, { c: given }), on(fresh).run(card, { card: { ...cards, main: given } }), on(fresh).run(parcel, { p: { note: "n", data, raw } })];
       given.given = "Grace";
-      assert.deepEqual(await Promise.all(calls), [{ doc: ada }, { doc: cards }]);
+      raw[0] = 9;
+      assert.deepEqual(await Promise.all(calls), [{ doc: ada }, { doc: cards }, { doc: { raw: "\\x0102", data: 1.5, note: "n" } }]);
     } finally {
       await fresh.end();
     }
