@@ -661,7 +661,7 @@ fn analyze_here(sql: &str, host: &Host) -> Lazy<Analysis> {
     })?;
     let refused = row_value_diagnostics(sql, &analysis.params);
     analysis.diagnostics.extend(refused);
-    Ok(analysis)
+    Some(analysis)
 }
 
 /// Each parameter that is a row value. Postgres reads one by its fields' order, which the database a statement
