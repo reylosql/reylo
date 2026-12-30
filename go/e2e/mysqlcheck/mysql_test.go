@@ -143,6 +143,17 @@ func mysqlRun(t *testing.T, dsn string) {
 			t.Fatalf("%s's avatar was written as %x %v, want %x", email, avatar, err, want)
 		}
 	}
+	// An upsert stores the bytes of the row it was given over the ones there.
+	other := mysqldb.JSONBytes{0xff, 0, 0x10}
+	if _, err := (mysqldb.UpsertUsersRowsQuery{Users: []mysqldb.UpsertUsersRowsUser{{Email: "c@x", Name: "Cy", Avatar: &other}, {Email: "d@x", Name: "Di", Avatar: &bulkAvatar}}}).Run(ctx, db); err != nil {
+		t.Fatalf("upsert rows: %v", err)
+	}
+	for email, want := range map[string][]byte{"c@x": other, "d@x": bulkAvatar} {
+		var avatar []byte
+		if err := db.QueryRowContext(ctx, "select avatar from users where email = ?", email).Scan(&avatar); err != nil || !bytes.Equal(avatar, want) {
+			t.Fatalf("%s's avatar was updated to %x %v, want %x", email, avatar, err, want)
+		}
+	}
 	// A SET member takes a slice of its labels, as a column gives them, and refuses one it doesn't have.
 	type tags = []mysqldb.InsertUsersRowsTag
 	for i, c := range []struct {

@@ -55,10 +55,11 @@ fn queries() -> Vec<(&'static str, String)> {
 /// polymorphic argument. A query that needs another adds it here once it is checked to be so:
 /// `unnest`, `array_agg`, `cardinality`, `array_length`, `to_jsonb` and the like take any type, and
 /// an overload of narrower types created in `pg_catalog` would be the closer match.
-const FUNCTIONS: [&str; 42] = [
+const FUNCTIONS: [&str; 44] = [
     "bit_or",
     "bool_or",
     "count",
+    "current_schemas",
     "current_setting",
     "float4out",
     "format_type",
@@ -78,6 +79,7 @@ const FUNCTIONS: [&str; 42] = [
     "pg_get_indexdef",
     "pg_get_ruledef",
     "pg_get_serial_sequence",
+    "pg_get_userbyid",
     "pg_get_viewdef",
     "pg_operator_is_visible",
     "pg_table_is_visible",
@@ -322,7 +324,6 @@ const UNFINGERPRINTED_FUNCTIONS: &[(&str, &str)] = &[
     ("pg_catalog.json_agg", "an aggregate of the values read"),
     ("pg_catalog.to_jsonb", "an index's row as JSON, for the one column (`indnullsnotdistinct`) a server before 15 lacks, which pg_get_indexdef writes"),
     ("pg_catalog.replace", "a name quoted"),
-    ("pg_catalog.textcat", "names joined"),
     ("pg_catalog.oidout", "an oid written as text"),
     ("pg_catalog.quote_literal", "a value written as a literal"),
     ("pg_catalog.regexp_matches", "a pattern matched in text"),

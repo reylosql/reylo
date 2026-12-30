@@ -1,0 +1,4 @@
+caller.sql: many () -> { rate: int4 }
+definer.sql: many () -> { rate: int4? }
+definer_public.sql: many () -> { id: int4 } key (id)
+own.sql: many () -> { rate: int4 }

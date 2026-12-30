@@ -83,6 +83,14 @@ fn folder(span: proc_macro2::Span) -> syn::Result<(PathBuf, PathBuf)> {
     Ok((krate.clone(), folder.unwrap_or(krate)))
 }
 
+/// Items that name each file to Cargo, as `include_str!` does, in functions nothing calls, whose text
+/// rustc writes to no output: a manifest can name a private registry or hold a token in a git
+/// dependency's URL, and a project file may hold more than the settings the macros read.
+fn watched(files: impl IntoIterator<Item = PathBuf>) -> TokenStream2 {
+    let files = files.into_iter().map(|path| path.to_string_lossy().into_owned());
+    quote!(#(const _: fn() = || { let _ = ::core::include_bytes!(#files); };)*)
+}
+
 fn migrations() -> syn::Result<TokenStream2> {
     let span = proc_macro2::Span::call_site();
     let (krate, folder) = folder(span)?;
@@ -130,8 +138,10 @@ fn migrations() -> syn::Result<TokenStream2> {
         included(home.join("schema.sql"))
     };
     // Compile in the exclusions alone: the project file can hold a database password.
-    let (exclude, _) = embedded::exclude(&project).map_err(|e| syn::Error::new(span, e))?;
+    let (exclude, settings) = embedded::exclude(&project).map_err(|e| syn::Error::new(span, e))?;
+    let settings = watched(settings);
     Ok(quote!({
+        #settings
         ::reylo::migrate::Migrator::__new(#shown, &[#(#files),*], #lock, #schema, #exclude)
     }))
 }

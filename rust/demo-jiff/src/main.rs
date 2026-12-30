@@ -4,7 +4,7 @@
 
 use jiff::civil::{Date, DateTime, Time};
 use jiff::tz::Offset;
-use jiff::Timestamp;
+use jiff::{Span, Timestamp};
 use reylo::sqlx::postgres::types::PgTimeTz;
 use std::ops::Bound;
 
@@ -22,6 +22,12 @@ mod echo_ranges {}
 
 #[reylo::sql("insert into events (id, day, starts, local, at, clock, during, days) select e.id, e.day, e.starts, e.local, e.at, '00:00+00', tstzrange(e.at, null), array[e.day] from :events::rows(id int not null, day date not null, starts time not null, local timestamp not null, at timestamptz not null) as e")]
 mod insert_events {}
+
+#[reylo::sql("select '1 year 2 mons 3 days 04:05:06.000007'::interval as stored, :bound::interval as bound, (:list::interval[])[1] as first")]
+mod intervals {}
+
+#[reylo::sql("select '1 mon -1 day'::interval as mixed")]
+mod mixed_signs {}
 
 #[reylo::sql("select 'infinity'::timestamptz as at")]
 mod infinity {}
@@ -110,11 +116,19 @@ async fn main() -> Result<(), sqlx::Error> {
     assert_eq!(stored_1999, bound_1999);
     println!("4. ::rows       {inserted} inserted, {} {}", stored.day, stored.local);
 
+    let bound = Span::new().weeks(1).days(1).milliseconds(1500);
+    let intervals = intervals::Query { bound, list: vec![-bound] }.run(&pool).await?;
+    let spans: (Span, Span, Option<Span>) = (intervals.stored, intervals.bound, intervals.first);
+    assert_eq!((spans.0.to_string(), spans.1.to_string(), spans.2.unwrap().to_string()), ("P14M3DT4H5M6.000007S".into(), "P8DT1.5S".into(), "-P8DT1.5S".into()));
+    let error = mixed_signs::Query.run(&pool).await.expect_err("no Span holds a month less a day").to_string();
+    assert!(error.contains("mixed") && error.contains("differ in sign"), "{error}");
+    println!("5. intervals    {} {}", spans.0, spans.1);
+
     // A value jiff can't hold is an error naming it, never a panic or another value.
     let error = infinity::Query.run(&pool).await.expect_err("infinity is no jiff Timestamp").to_string();
     assert!(error.contains("infinity is no Rust date or time"), "{error}");
     let error = past_jiff::Query.run(&pool).await.expect_err("10000-01-01 is past jiff's range").to_string();
     assert!(error.contains("out of jiff's range"), "{error}");
-    println!("5. refused      infinity and the year 10000");
+    println!("6. refused      infinity and the year 10000");
     Ok(())
 }
