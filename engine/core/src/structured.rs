@@ -2059,7 +2059,7 @@ pub(crate) fn reading<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, 
 /// gives a column declared as a member is written, where its describe of the expansion says less
 /// (a MySQL BIT, truth value or ENUM, a SQLite BOOLEAN), and None elsewhere; `bare` is the analysis
 /// of the author's statement that only reports the diagnostics it is given.
-pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inner: &dyn Fn(&str, &[String], &[(usize, usize)]) -> Lazy<Analysis>, declared: &dyn Fn(&str) -> Option<Type>, bare: &dyn Fn(Vec<Diagnostic>) -> Analysis) -> Lazy<Analysis> {
+pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inner: &dyn Fn(&str, &[String], &[(usize, usize)]) -> Lazy<Analysis>, declared: &dyn Fn(&str, bool) -> Option<Type>, bare: &dyn Fn(Vec<Diagnostic>) -> Analysis) -> Lazy<Analysis> {
     let refused = |e: DescriptorError| Some(bare(vec![Diagnostic { message: e.message, start: e.start, length: e.end - e.start, code: CODE, server_code: None }]));
     // Where the modes of a MySQL session read the statement's strings apart, its own decides which
     // casts are Reylo's. Where it would not say, none is, and the analysis reports why.
@@ -2198,7 +2198,7 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
                     Some((_, after)) => after.rsplit_once(" AS ").and_then(|(_, to)| to.strip_suffix(')')),
                     None => Some(cast.written.as_str()),
                 };
-                if let Some(ty) = to.filter(|_| dialect == Dialect::Mysql).and_then(declared) {
+                if let Some(ty) = to.filter(|_| dialect == Dialect::Mysql).and_then(|to| declared(to, false)) {
                     p.ty = ty;
                 }
                 if dialect == Dialect::Sqlite && sqlite_cast(&cast.written) == Some("NUMERIC") {
@@ -2255,7 +2255,7 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
                     }
                     // Written to its column a member is bound as it is, and read anywhere else it is cast.
                     None if dialect == Dialect::Sqlite && f.table.is_none() && sqlite_cast(&m.ty) == Some("NUMERIC") => sqlite_number(),
-                    None => declared(&m.ty).or_else(|| probe.columns.get(k).map(|c| c.ty.clone())).unwrap_or_else(Type::unknown),
+                    None => declared(&m.ty, f.table.is_some()).or_else(|| probe.columns.get(k).map(|c| c.ty.clone())).unwrap_or_else(Type::unknown),
                 },
                 nullable: !m.not_null,
                 optional: m.omittable(),
@@ -3504,7 +3504,7 @@ mod tests {
                 seen.borrow_mut().push(s.to_string());
                 Some(crate::analysis::bare_of(s, dialect, Vec::new()))
             };
-            if let Some(a) = analyze(sql, dialect, &host, &inner, &|_| None, &|d| crate::analysis::bare_of(sql, dialect, d)) {
+            if let Some(a) = analyze(sql, dialect, &host, &inner, &|_, _| None, &|d| crate::analysis::bare_of(sql, dialect, d)) {
                 return (a, seen.into_inner());
             }
             for need in host.needs() {
@@ -3576,7 +3576,7 @@ mod tests {
                     }
                     Some(a)
                 };
-                if let Some(a) = analyze(sql, Dialect::Mysql, &host, &inner, &|_| None, &|d| crate::analysis::bare_of(sql, Dialect::Mysql, d)) {
+                if let Some(a) = analyze(sql, Dialect::Mysql, &host, &inner, &|_, _| None, &|d| crate::analysis::bare_of(sql, Dialect::Mysql, d)) {
                     return a;
                 }
                 for need in host.needs() {
