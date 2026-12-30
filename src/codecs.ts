@@ -34,7 +34,7 @@ import { arrayWriter, writeDate, writeInterval } from "./postgres-values.ts";
 import type { Write } from "./statement.ts";
 import { columnKind, DecodeError, describe, duration, elementKind, isoYear, ParameterError, sameDecimal, textDecoder, vectorText, type Decoder, type Dialect, type JsonColumn, type JsonText, type Kind } from "./values.ts";
 
-/** The `js.codecs` section as the engine parses it (engine/core/src/config.rs). */
+/** The `js.codecs` section as the engine parses it (engine/core/src/codecs.rs). */
 export type Codecs = {
   readonly decimal?: "string" | "number" | DecimalLibrary;
   readonly bytes?: "Uint8Array" | "string";

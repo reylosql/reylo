@@ -12,6 +12,7 @@ outer_joined.sql: many () -> { id: int4, a: bool?, b: bool? } key (id)
 param.sql: many (1: text(¬NUL), 2: int4) -> { a: bool, b: bool }
 plain.sql: many () -> { a: bool, b: bool, c: bool, d: bool, e: bool }
 returning.sql: many () -> { id: int4, a: bool?, e: bool }
+returning_rows.sql: many () -> { j: json { name: string, has: boolean, in: boolean?, out: boolean?, case: int32? }, e: bool }
 rows.sql: many () -> { a: bool, b: bool?, c: bool? }
 tested.sql: many () -> { a: bool }
 unions.sql: many () -> { a: bool?, b: bool?, c: bool, d: bool? }
