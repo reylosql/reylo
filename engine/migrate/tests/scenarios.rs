@@ -788,6 +788,7 @@ for_each_dialect!(
     a_protected_database_refuses_the_development_commands,
     a_protected_database_refuses_a_drop_its_migration_does_not_state,
     a_protected_database_takes_the_migrations_new_writes,
+    a_protected_database_sees_each_databases_own_drops,
 );
 
 async fn protect(p: &mut P) -> i32 {
@@ -919,6 +920,58 @@ async fn a_protected_database_takes_the_migrations_new_writes(mut p: P) {
     assert_eq!(p.rows("select full_name from users").await[0].text("full_name"), "ada");
     assert!(p.try_rows("select nick from users").await.is_err());
     assert!(p.try_rows("select id from tags").await.is_err());
+}
+
+/// The forms a drop takes on one database alone, and what holds rows there beside a plain table.
+async fn a_protected_database_sees_each_databases_own_drops(mut p: P) {
+    let (id, text) = (p.t.id, p.t.text);
+    let turso = p.server.is_some();
+    let start = [("users", format!("create table users (id {id}, nick {text});")), ("tags", format!("create table tags (id {id}, label {text});"))];
+    let own: Vec<(&str, &str)> = match p.d {
+        Dialect::Postgres => vec![("events", "create table events (id int, payload text) partition by range (id);\ncreate table events_1 partition of events for values from (1) to (10);")],
+        Dialect::Sqlserver => vec![("audited", "create table audited (id int primary key, note nvarchar(50), a datetime2 generated always as row start not null, b datetime2 generated always as row end not null, period for system_time (a, b)) with (system_versioning = on (history_table = dbo.audited_history));")],
+        Dialect::Sqlite if !turso => vec![("notes", "create virtual table notes using fts5(title, body);")],
+        _ => vec![],
+    };
+    for (i, (name, sql)) in start.iter().map(|(n, s)| (*n, s.as_str())).chain(own).enumerate() {
+        std::fs::write(p.dir.join("migrations").join(format!("2026102710000{i}_{name}.sql")), sql).unwrap();
+    }
+    assert_eq!(p.migrate().await, 0, "{}", p.peek());
+    p.exec("insert into users (nick) values ('a')").await;
+    assert_eq!(protect(&mut p).await, 0, "{}", p.peek());
+    if p.d == Dialect::Postgres {
+        // The mark is the database's, whatever the project leaves out of its schema.
+        p.exclude.schemas = vec!["public".into()];
+        assert_eq!(p.run(async |o, log| reylo_migrate::db_wipe(o, false, log).await).await, 1, "{}", p.peek());
+        p.exclude.schemas = vec![];
+    }
+    let rebuilt = format!("create table _users (id {id}, nick {text});\ninsert into _users (id, nick) select id, nick from users;\ndrop table users;\nalter table _users rename to users;\n");
+    let drops: Vec<(String, &str)> = match p.d {
+        Dialect::Postgres => vec![("alter table events detach partition events_1;\nalter table events_1 drop column payload;".into(), "the column events_1.payload"), (format!("create temp table kept as select id, nick from users;\ndrop table users;"), "the table users")],
+        Dialect::Mysql => vec![("drop tables tags;".into(), "the table tags"), ("alter table users rename to people, drop column nick;".into(), "the column users.nick")],
+        Dialect::Sqlserver => vec![("drop table dbo.tags\ncommit".into(), "the table tags"), ("alter table audited set (system_versioning = off);\ndrop table audited_history;".into(), "the table audited_history")],
+        Dialect::Sqlite => {
+            let mut drops = vec![("drop table 'tags';".to_string(), "the table tags"), (format!("{rebuilt}alter table users drop column nick;"), "the column users.nick")];
+            if !turso {
+                drops.push(("drop table notes;".into(), "the table notes"));
+            }
+            drops
+        }
+    };
+    for (sql, what) in drops {
+        std::fs::write(p.dir.join("migrations").join("20261027120000_loss.sql"), &sql).unwrap();
+        p.output();
+        assert_eq!(p.migrate().await, 1, "{sql}\n{}", p.peek());
+        assert_has!(p.output(), &format!(r"✗ Migration 20261027120000_loss.sql drops {what}, and this database is protected"));
+        assert_eq!(p.rows("select nick from users").await[0].text("nick"), "a");
+        assert_eq!(p.rows("select label from tags").await.len(), 0);
+    }
+    // One it ends with itself, whole, keeps every row.
+    if p.d == Dialect::Sqlite {
+        std::fs::write(p.dir.join("migrations").join("20261027120000_loss.sql"), &rebuilt).unwrap();
+        assert_eq!(p.migrate().await, 0, "{}", p.peek());
+        assert_eq!(p.rows("select nick from users").await[0].text("nick"), "a");
+    }
 }
 
 mod a_protected_database_sees_a_drop_no_statement_names {

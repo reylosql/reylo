@@ -868,8 +868,8 @@ Before you protect a database, know what comes with it:
 
 - **Upgrade Reylo wherever you deploy from.** An older version reads the table as a change made by hand, and refuses to deploy.
 - **Copies are protected too.** A Neon branch or a restored backup has the same table. Drop it there to use the copy for development.
-- **Changed rows aren't covered.** A migration's own `delete`, `truncate`, or type change still runs. So does anything you send with `reylo run`.
-- **Indirect drops depend on the database.** Postgres and SQL Server catch one made by a cascade or a dynamic statement. MySQL, SQLite, and Aurora DSQL catch only the drops a migration spells out.
+- **Changed rows aren't covered.** A migration's own `delete`, `truncate`, or type change still runs, and so does dropping a MySQL partition. Neither is anything you send with `reylo run`.
+- **Indirect drops depend on the database.** On MySQL and Aurora DSQL, Reylo catches only the drops a migration spells out. Elsewhere it also catches one made by a cascade or a dynamic statement.
 
 ### `introspect`
 

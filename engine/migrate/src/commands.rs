@@ -1878,8 +1878,8 @@ const UNSTATED: &str = "reylo-unstated-drop";
 /// Runs `m`, with its row where `record` says; on SQLite, `applied` is how many applied rows the
 /// history holds as the deploy last read it, which a history read again before the migration runs
 /// must still hold. Where `states` gives the texts a protected database's migration may state its
-/// drops in, one it doesn't state fails it before it commits, on a database that [keeps
-/// ids](crate::protect::keeps_ids); elsewhere the deploy read its statements before this.
+/// drops in, one it doesn't state fails it before it commits, where the database [can be asked by
+/// then](crate::protect::asks_after); elsewhere the deploy read its statements before this.
 async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, applied: Option<usize>, states: Option<&[String]>) -> Result<(), Ran> {
     let d = db.dialect();
     if db.is_dsql() {
@@ -2005,7 +2005,7 @@ async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, appl
             }
         }
         let held = match states {
-            Some(states) if crate::protect::keeps_ids(db) => Some((states, crate::protect::stored(db).await?)),
+            Some(states) if crate::protect::asks_after(db) => Some((states, crate::protect::stored(db).await?)),
             _ => None,
         };
         committed = db.script_or_wait(&m.sql).await?;
@@ -6384,10 +6384,10 @@ fn change_texts(m: &Migration, files: &[Migration]) -> Vec<String> {
     std::iter::once(m).chain(files.iter().filter(|f| before.contains(&f.name) || after.contains(&f.name))).map(|f| f.sql.clone()).collect()
 }
 
-/// What `m`'s statements drop of a protected database that none of `states` says, where the database
-/// can't be asked within the migration's transaction ([`crate::protect::keeps_ids`]).
+/// What `m`'s statements drop of a protected database that none of `states` says, where they are read
+/// before they run ([`crate::protect::reads_first`]).
 async fn read_unstated(db: &mut Db, m: &Migration, states: &[String]) -> Result<Vec<String>, Error> {
-    if crate::protect::keeps_ids(db) {
+    if !crate::protect::reads_first(db, &m.sql) {
         return Ok(vec![]);
     }
     let held = crate::protect::stored(db).await?;
@@ -7988,7 +7988,9 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
     let mut change = crate::lint::Change::new(crate::lint::read(shadows.db(lane), true).await?);
     let files: Vec<Migration> = if protected { ran.iter().chain(pending).cloned().collect() } else { vec![] };
     for (k, m) in pending.iter().enumerate() {
-        let held = if protected { Some(crate::protect::stored(shadows.db(lane)).await?) } else { None };
+        // As the deploy will find it: by the statements before they run, or by what they leave.
+        let states = change_texts(m, &files);
+        let (held, mut unstated) = if protected { (crate::protect::stored(shadows.db(lane)).await?, read_unstated(shadows.db(lane), m, &states).await?) } else { (vec![], vec![]) };
         let watched = match run_on(shadows, lane, &mut locks, m).await? {
             Ok(found) => found,
             // The check already ran each pending migration, so one that fails here failed for the
@@ -8011,14 +8013,10 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
             None => watched,
         };
         let names = name_changes(&m.sql, d);
-        // As the deploy will find it: by what the shadow no longer holds, or by the statements.
-        let mut unstated = match held {
-            Some(held) => {
-                let left = if crate::protect::keeps_ids(shadows.db(lane)) { Some(crate::protect::stored(shadows.db(lane)).await?) } else { None };
-                crate::protect::unstated(&m.sql, d, &held, left.as_deref(), &change_texts(m, &files))
-            }
-            None => vec![],
-        };
+        if protected && unstated.is_empty() && crate::protect::asks_after(shadows.db(lane)) {
+            let left = crate::protect::stored(shadows.db(lane)).await?;
+            unstated = crate::protect::unstated(&m.sql, d, &held, Some(&left), &states);
+        }
         let mut rebuilt = Vec::new();
         for (locks, shaped) in [(watched.hazards, true), (watched.told, false)] {
             out.extend(locks.into_iter().map(|h| (m.name.clone(), Finding { unsaid: Some((h.table, shaped)).filter(|(t, _)| watched.unsaid.contains(t)), ..Finding::said(h.what) })));
@@ -8427,7 +8425,7 @@ pub(crate) fn name_changes(sql: &str, d: Dialect) -> Vec<NameChange> {
             k
         };
         match (up.first().map(String::as_str), up.get(1).map(String::as_str)) {
-            (Some("DROP"), Some("TABLE")) => {
+            (Some("DROP"), Some("TABLE" | "TABLES")) => {
                 let mut k = skip(2);
                 while let Some((name, next)) = name_at(k) {
                     changes.push(NameChange { table: name, column: None, new: None });
@@ -8437,7 +8435,7 @@ pub(crate) fn name_changes(sql: &str, d: Dialect) -> Vec<NameChange> {
                     k = next + 1;
                 }
             }
-            (Some("RENAME"), Some("TABLE")) => {
+            (Some("RENAME"), Some("TABLE" | "TABLES")) => {
                 let mut k = 2;
                 while let Some((table, next)) = name_at(k) {
                     let Some(((_, new), end)) = name_at(next + 1) else { break };
@@ -8464,9 +8462,16 @@ pub(crate) fn name_changes(sql: &str, d: Dialect) -> Vec<NameChange> {
                         starts.push(j + 1);
                     }
                 }
+                // SQL Server's `drop column a, b` says it once.
+                let mut dropping = false;
+                let first = changes.len();
                 for a in starts {
                     let word = |i| up.get(i).map(String::as_str);
                     let name = |i| name_at(i).map(|((_, n), _)| n);
+                    if d == Dialect::Sqlserver && dropping && word(a) != Some("CONSTRAINT") {
+                        changes.extend(name(if word(a) == Some("COLUMN") { a + 1 } else { a }).map(|column| NameChange { table: table.clone(), column: Some(column), new: None }));
+                        continue;
+                    }
                     let c = if word(a + 1) == Some("COLUMN") { a + 2 } else { a + 1 };
                     let rename = match word(a) {
                         Some("RENAME") => match word(a + 1) {
@@ -8495,9 +8500,14 @@ pub(crate) fn name_changes(sql: &str, d: Dialect) -> Vec<NameChange> {
                     let mut c = a + 1;
                     match up.get(c).map(String::as_str) {
                         Some("COLUMN") => c += 1,
-                        Some("CONSTRAINT" | "INDEX" | "KEY" | "PRIMARY" | "FOREIGN" | "CHECK" | "PARTITION" | "DEFAULT" | "IDENTITY" | "EXPRESSION" | "NOT") | None => continue,
+                        Some("CONSTRAINT") | None => continue,
+                        // A constraint's name alone on SQL Server, and on the others a column may be
+                        // named `key`.
+                        Some(_) if d == Dialect::Sqlserver => continue,
+                        Some("INDEX" | "KEY" | "PRIMARY" | "FOREIGN" | "CHECK" | "PARTITION") if d == Dialect::Mysql => continue,
                         _ => {}
                     }
+                    dropping = true;
                     while matches!(up.get(c).map(String::as_str), Some("IF" | "EXISTS")) {
                         c += 1;
                     }
@@ -8505,6 +8515,8 @@ pub(crate) fn name_changes(sql: &str, d: Dialect) -> Vec<NameChange> {
                         changes.push(NameChange { table: table.clone(), column: Some(column), new: None });
                     }
                 }
+                // Each action names the table and its columns as they were before the statement.
+                changes[first..].sort_by_key(|c| (c.column.is_none(), c.new.is_some()));
             }
             _ => {}
         }
@@ -8628,7 +8640,9 @@ fn columns_added(sql: &str, d: Dialect) -> Vec<((String, String), bool)> {
 /// A name as a statement or the catalog writes it, as the database keeps it: unquoted, a quoted
 /// one's doubled quotes made one; an unquoted Postgres name lowercased, as Postgres folds it.
 fn unquoted(name: &str, d: Dialect) -> String {
-    for q in ['"', '`'] {
+    // SQLite takes a string where a name goes.
+    let quotes: &[char] = if d == Dialect::Sqlite { &['"', '`', '\''] } else { &['"', '`'] };
+    for &q in quotes {
         if name.len() >= 2 && name.starts_with(q) && name.ends_with(q) {
             return name[1..name.len() - 1].replace(&format!("{q}{q}"), &q.to_string());
         }
@@ -8823,8 +8837,13 @@ pub(crate) fn rows_carried(sql: &str, d: Dialect) -> Option<Carried> {
                         holds.insert(table, None);
                         holds.insert(to, rows);
                     }
-                    // Any other change to a table whose rows a copy holds may change their values.
+                    // Any other change to a table whose rows a copy holds may change their values, and one
+                    // under the copied table's own name may drop a column of them.
                     _ => {
+                        if let Some(Some((_, Some(had)))) = holds.get_mut(&table) {
+                            let gone: Vec<String> = name_changes(&s.text, d).into_iter().filter(|c| c.new.is_none()).filter_map(|c| c.column).map(|c| folded(&c, d)).collect();
+                            had.retain(|c| !gone.contains(c));
+                        }
                         if holds.get(&table).is_some_and(|r| r.as_ref().is_some_and(|(origin, _)| *origin != table)) {
                             holds.insert(table, None);
                         }
