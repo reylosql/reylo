@@ -31,7 +31,7 @@ const CASTS = {
   "casts.sql": "select :a::int as a, :b::bigint unsigned as b, :c::numeric(10,2) as c, :d::double precision as d, :e::date as e, :f::time as f, :g::datetime as g, :h::varbinary(4) as h, :i::varchar(5) as i, :j::uuid as j from users limit :n::int\n",
   "where.sql": "select name from users where id = :id::bigint and name like concat(:prefix::text, '%')\n",
 };
-const CAST_TYPES = /export type Params = \{ a: number; b: number; c: string; d: number; e: string; f: string; g: string; h: Uint8Array; i: string; j: string; n: number \}/;
+const CAST_TYPES = /export type Params = \{ a: number; b: number \| bigint \| string; c: string; d: number; e: string; f: string; g: string; h: Uint8Array; i: string; j: string; n: number \}/;
 
 /** A JSON cast without a schema types its parameter as JSON, which is no `unknown`, so it is never flagged; the TypeScript type of any JSON value is `unknown` all the same. */
 async function jsonCast(url: string, json: string, driver?: string) {

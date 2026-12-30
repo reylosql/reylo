@@ -10,7 +10,7 @@ monthly_running.sql: many () -> { month: varchar?, running: decimal }
 named_window.sql: many () -> { total: decimal, last_title: varchar }
 named_window_framed.sql: many () -> { ahead: decimal? }
 nullable_argument.sql: many () -> { total: double?, last_note: varchar? }
-param_offsets.sql: many (1: int32, 2: int32) -> { around: decimal }
+param_offsets.sql: many (1: bigint, 2: bigint) -> { around: decimal }
 partition_max.sql: many () -> { last_title: varchar }
 partition_sum.sql: many () -> { total: decimal }
 plain_sum.sql: one () -> { total: decimal? }
