@@ -1507,7 +1507,7 @@ mod tests {
     fn dates_and_times_are_read_and_written_by_their_days_and_seconds() {
         use ::chrono::{DateTime, NaiveDate, Utc};
         assert_eq!(read::<NaiveDate>("Date32", &(-25_567i32).to_le_bytes()).to_string(), "1900-01-01");
-        assert_eq!(read::<DateTime<Utc>>("DateTime64(3)", &(-1i64).to_le_bytes()).to_rfc3339(), "1969-12-31T23:59:59.999+00:00");
+        assert_eq!(read::<DateTime<Utc>>("DateTime64(3)", &(-1i64).to_le_bytes()).to_string(), "1969-12-31 23:59:59.999 UTC");
         let day = NaiveDate::from_ymd_opt(2299, 12, 31).unwrap();
         assert_eq!((text("Date32", &day), text("Array(Date32)", &vec![day]), text("Date", &day).is_err()), (Ok("2299-12-31".into()), Ok("['2299-12-31']".into()), true));
     }
