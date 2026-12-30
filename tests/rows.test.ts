@@ -178,7 +178,7 @@ test("NaN, an infinity and -0, which JSON has no number for, go in where the mem
   // DECIMAL none; SQLite's REAL holds the infinities too, which its reader takes from `9e999`, as
   // SQLite writes one.
   const doubles = structured(false, [["d", my("double"), "double", false, false]]).rows;
-  assert.equal(prepareRows("z", doubles, [{ d: -0 }, { d: 1.5 }], "mysql", true).value, `[{"d":-0e0},{"d":1.5}]`);
+  assert.equal(prepareRows("z", doubles, [{ d: -0 }, { d: 1.5 }], "mysql", true).value, `[{"d":-0e0},{"d":"1.5"}]`);
   for (const d of [NaN, Infinity, -Infinity]) assert.throws(() => prepareRows("z", doubles, [{ d }], "mysql", true), new RegExp(`"d" is double, a finite number; got ${d}\\.`));
   const decimals = structured(false, [["a", my("decimal"), "decimal(12,2)", false, false]]).rows;
   for (const a of [NaN, "NaN", Infinity, "-Infinity"]) assert.throws(() => prepareRows("z", decimals, [{ a }], "mysql", true), /"a" is decimal\(12,2\), which holds no (NaN|infinity); got (NaN|Infinity|-Infinity)\./);

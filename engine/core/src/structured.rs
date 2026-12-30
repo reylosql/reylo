@@ -2809,7 +2809,9 @@ fn type_differs(m: &crate::api::Member, c: &TableColumn, dialect: Dialect) -> Op
             if m.schema.is_some() {
                 return (!c.base.eq_ignore_ascii_case("json")).then(|| "a `json(…)` member writes a JSON column.".to_string());
             }
-            (mysql_type(&m.written) != mysql_type(&c.written)).then(|| advice.to_string())
+            // The catalog writes a character past U+FFFF, as in an ENUM's label, as `?`.
+            let written: String = mysql_type(&m.written).chars().map(|c| if c > '\u{ffff}' { '?' } else { c }).collect();
+            (written != mysql_type(&c.written)).then(|| advice.to_string())
         }
         Dialect::Sqlserver => None,
         Dialect::Clickhouse => None,
