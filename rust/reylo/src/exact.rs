@@ -513,12 +513,15 @@ mod sqlite {
     /// A column declared BOOLEAN: 0 or 1. sqlx reads any other number as the integer SQLite makes of it, and refuses text and bytes itself.
     impl<'r> Decode<'r, Sqlite> for Exact<bool> {
         fn decode(value: SqliteValueRef<'r>) -> Result<Self, BoxDynError> {
-            let number = <f64 as Decode<Sqlite>>::decode(value)?;
-            if number == 0.0 || number == 1.0 {
-                return Ok(Exact(number == 1.0));
-            }
-            let kind = if number.fract() == 0.0 { "integer" } else { "real" };
-            Err(format!("the column holds {number}, which is neither 0 nor 1: read it as a number (`cast(x as {kind})`) to keep it").into())
+            // Each as it is stored: an integer past 2^53 is no f64, and a real past 2^63 no integer.
+            let (read, number, kind) = if value.type_info().name() == "REAL" {
+                let number = <f64 as Decode<Sqlite>>::decode(value)?;
+                ((number == 0.0 || number == 1.0).then_some(number == 1.0), number.to_string(), "real")
+            } else {
+                let number = <i64 as Decode<Sqlite>>::decode(value)?;
+                (matches!(number, 0 | 1).then_some(number == 1), number.to_string(), "integer")
+            };
+            read.map(Exact).ok_or_else(|| format!("the column holds {number}, which is neither 0 nor 1: read it as a number (`cast(x as {kind})`) to keep it").into())
         }
     }
 
