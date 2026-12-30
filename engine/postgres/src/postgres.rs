@@ -378,7 +378,8 @@ pub const RELATION_COLUMNS_QUERY: RelationQuery = RelationQuery::new(concat!(
 ///   every type it takes; `any` is an argument type every type is taken to convert to; `total` an infix
 ///   operator of an extension's, with its argument types, that is NULL only for a NULL: a strict one a
 ///   btree operator family orders by, or the negator of one, whose NULL an index would refuse, or one
-///   that runs a function of the server's own, as citext's LIKE does; `base`
+///   that runs a function of the server's own, as citext's LIKE does, which the search path finds and no
+///   other operator of the name takes a domain over its types before; `base`
 ///   is such an argument type that is a domain (the fourth column) beside its base type (the
 ///   fifth), which is the type the server reports a column of the domain as.
 /// - `key`: a type of a user's (the fourth column) that a column of a unique index has, and
@@ -529,8 +530,10 @@ pub const TRUST_QUERY: &str = "WITH RECURSIVE \
     AND EXISTS (SELECT 1 FROM pg_catalog.pg_depend d WHERE d.classid OPERATOR(pg_catalog.=) '2617'::pg_catalog.oid AND d.objid OPERATOR(pg_catalog.=) o.oid AND d.deptype OPERATOR(pg_catalog.=) 'e'::pg_catalog.\"char\") \
     AND (l.lanname OPERATOR(pg_catalog.=) 'internal'::pg_catalog.name OR (l.lanname OPERATOR(pg_catalog.=) 'c'::pg_catalog.name AND EXISTS (SELECT 1 FROM pg_catalog.pg_amop m \
       WHERE m.amopopr OPERATOR(pg_catalog.=) ANY (ARRAY[o.oid, o.oprnegate::pg_catalog.oid]) AND m.amopmethod OPERATOR(pg_catalog.=) '403'::pg_catalog.oid))) \
-    AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_operator x WHERE x.oprname OPERATOR(pg_catalog.=) o.oprname AND x.oprleft OPERATOR(pg_catalog.=) o.oprleft AND x.oprright OPERATOR(pg_catalog.=) o.oprright \
-      AND x.oid OPERATOR(pg_catalog.<>) o.oid) \
+    AND pg_catalog.pg_operator_is_visible(o.oid) \
+    AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_operator x LEFT JOIN bases l ON l.t OPERATOR(pg_catalog.=) x.oprleft LEFT JOIN bases r ON r.t OPERATOR(pg_catalog.=) x.oprright \
+      WHERE x.oprname OPERATOR(pg_catalog.=) o.oprname AND x.oid OPERATOR(pg_catalog.<>) o.oid \
+      AND coalesce(l.b, x.oprleft) OPERATOR(pg_catalog.=) o.oprleft AND coalesce(r.b, x.oprright) OPERATOR(pg_catalog.=) o.oprright) \
     UNION ALL SELECT 'base', NULL, NULL, g.u::pg_catalog.int8, g.b::pg_catalog.int8 FROM targets g WHERE g.u OPERATOR(pg_catalog.<>) g.b \
     UNION ALL SELECT 'key', NULL, NULL, y.c::pg_catalog.int8, (CASE WHEN y.r IS NOT NULL AND NOT EXISTS (SELECT 1 FROM pg_catalog.pg_index i \
         CROSS JOIN LATERAL pg_catalog.generate_series(0, i.indnkeyatts OPERATOR(pg_catalog.-) 1) AS k(n) \
@@ -2418,11 +2421,16 @@ impl<'a> Engine<'a> {
             });
         }
         let mut outcomes: Vec<Option<jsonshape::Outcome>> = Vec::with_capacity(plan.probes.len());
-        for (((text, one), present), given) in described.into_iter().zip(present).zip(given) {
-            let Some(Some(d)) = one else {
+        for ((((text, one), present), given), unsure) in described.into_iter().zip(present).zip(given).zip(&plan.unsure) {
+            let Some(Some(mut d)) = one else {
                 outcomes.push(None);
                 continue;
             };
+            for &at in unsure {
+                if let Some(column) = d.columns.get_mut(at) {
+                    column.nullable_items = Some(true);
+                }
+            }
             let present = present.filter(|p| p.columns.len() == d.columns.len()).map(|p| p.columns.iter().map(|c| c.nullable).collect());
             // The probe described, which may be the wider one: its FROMs around hold the outer joins
             // that can null a row the narrow one reads.

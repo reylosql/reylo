@@ -10,6 +10,7 @@ plain.sql: many () -> { a: boolean, b: boolean, c: boolean, e: boolean }
 quantified.sql: many () -> { a: bigint | int, b: bigint | int, c: bigint | int? }
 rolled_up.sql: many () -> { a: boolean?, n: bigint }
 rows.sql: many () -> { a: boolean? }
+set_operations.sql: many () -> { a: boolean?, b: boolean?, c: boolean?, d: boolean, e: boolean }
 tested.sql: many () -> { a: boolean? }
 unions.sql: many () -> { a: boolean, b: boolean? }
 with_query.sql: many () -> { a: boolean, b: boolean? }

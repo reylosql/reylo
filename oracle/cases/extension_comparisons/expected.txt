@@ -1,4 +1,5 @@
-citext.sql: many (1: public.citext(¬NUL)) -> { e: bool, n: bool, l: bool, g: bool?, s: bool, k: bool?, t: bool?, tl: bool?, p: bool }
+citext.sql: many (1: public.citext(¬NUL)) -> { e: bool, l: bool, g: bool?, s: bool, k: bool?, t: bool?, tl: bool?, p: bool }
+domains.sql: many () -> { n: bool?, l: bool?, e: bool, i: bool? }
 is_distinct.sql: many () -> { d: bool, n: bool, h: bool? }
 joined.sql: many () -> { id: int4, nick: public.citext(¬NUL) }
 json.sql: many () -> { j: json { mine: boolean, listed: boolean, in: boolean?, all: boolean } }

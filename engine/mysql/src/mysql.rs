@@ -1290,7 +1290,8 @@ fn branch_flags(q: &Query, definitions: &crate::mysql_nulls::Views, host: &Host)
 /// The columns of `q` that are `x IN (SELECT …)`, or `x op ANY` or `ALL (SELECT …)`, under a NOT or not, and
 /// never NULL, by position. MySQL flags every one as nullable. It is true or false over no rows, and NULL only
 /// where a comparison of `x` with a value of the subquery is: what a query of that comparison over `q`'s rows
-/// and the subquery's says.
+/// and the subquery's says. Over an INTERSECT or an EXCEPT, it is NULL beside a NULL of any of its
+/// SELECTs, which the values they leave don't show.
 fn compared_flags(q: &Query, count: Option<usize>, views: &Views, host: &Host, dialect: &SessionDialect, depth: usize) -> Lazy<Vec<usize>> {
     const ARM: &str = "reylo_arm";
     fn compared(e: &Expr) -> Option<(&Expr, ast::BinaryOperator, &Query)> {
@@ -1304,6 +1305,13 @@ fn compared_flags(q: &Query, count: Option<usize>, views: &Views, host: &Host, d
             _ => None,
         }
     }
+    fn united(body: &SetExpr) -> bool {
+        match body {
+            SetExpr::SetOperation { left, op, right, .. } => *op == ast::SetOperator::Union && united(left) && united(right),
+            SetExpr::Query(q) => united(&q.body),
+            _ => true,
+        }
+    }
     let SetExpr::Select(select) = q.body.as_ref() else { return Some(Vec::new()) };
     let widths = widths(q);
     if depth >= MAX_DERIVED_DEPTH || crate::mysql_nulls::rolls_up(&select.group_by) || widths.len() != select.projection.len() {
@@ -1313,7 +1321,7 @@ fn compared_flags(q: &Query, count: Option<usize>, views: &Views, host: &Host, d
     let mut pending = false;
     let mut found = Vec::new();
     for (item, place) in select.projection.iter().zip(places) {
-        let Some((x, op, subquery)) = item_expr(item).and_then(compared).filter(|(x, ..)| crate::mysql_branches::reads_one_row(x)) else { continue };
+        let Some((x, op, subquery)) = item_expr(item).and_then(compared).filter(|(x, _, subquery)| crate::mysql_branches::reads_one_row(x) && united(&subquery.body)) else { continue };
         let value = Expr::CompoundIdentifier(vec![ast::Ident::new(ARM), ast::Ident::new("value")]);
         let comparison = Expr::BinaryOp { left: Box::new(Expr::Nested(Box::new(x.clone()))), op, right: Box::new(value) };
         let mut probe = crate::mysql_branches::reading(q, [&comparison], &[]);

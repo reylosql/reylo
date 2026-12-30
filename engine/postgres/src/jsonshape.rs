@@ -97,6 +97,10 @@ pub struct Plan {
     /// without it, for where the server takes it in neither form: a test may read a query around it, by
     /// a name the wider form reads as two columns.
     pub plain: Vec<Option<Probe>>,
+    /// Per probe, the columns whose value may hold a NULL the probe never reads, which only matters inside
+    /// an array it builds: a grouping set's (`ARRAY[a]` under `ROLLUP (a)`), a row's the statement may not
+    /// have, or a set's that ran out.
+    pub unsure: Vec<Vec<usize>>,
 }
 
 impl Plan {
@@ -406,7 +410,8 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, edit
         .collect();
     let held = builder.drafts.iter().map(|d| d.held).collect();
     let plain = builder.drafts.iter().map(|d| Some(probe(&Draft { filter: d.plain.clone()?, ..d.clone() }))).collect();
-    Plan { columns, probes, present, held, plain }
+    let unsure = builder.drafts.into_iter().map(|d| d.unsure).collect();
+    Plan { columns, probes, present, held, plain, unsure }
 }
 
 /// Turn one shape plus its probes' describes into the column's type.
@@ -757,6 +762,8 @@ struct Draft {
     /// Whether every aggregate they call belongs to a query every group of which holds a row
     /// ([`Plan::held`]).
     held: bool,
+    /// The places in `items` of [`Plan::unsure`].
+    unsure: Vec<usize>,
     /// For values whose windows read what their calls alone do not, the probe the calls alone belong
     /// in, which they are read apart from ([`Builder::leaf`]).
     home: Option<Box<Draft>>,
@@ -1096,6 +1103,7 @@ impl Builder<'_> {
         self.drafts.truncate(mark.drafts);
         for (draft, items) in self.drafts.iter_mut().zip(mark.items) {
             draft.items.truncate(items);
+            draft.unsure.retain(|&at| at < items);
         }
     }
 
@@ -1581,9 +1589,14 @@ impl Builder<'_> {
         };
         let index = self.drafts[probe].items.len();
         let in_step = self.stack[depth].lockstep && crate::infer::set_calls(&expr, self.trust) > 0;
+        // A column is NULL whole, and what else reads one may hold its NULL inside.
+        let nulled = missing || in_step || self.nulled_by_grouping();
+        if nulled && !matches!(expr.node, Some(NodeEnum::ColumnRef(_))) {
+            self.drafts[probe].unsure.push(index);
+        }
         self.drafts[probe].items.push(expr);
         let shape = Shape::Column { probe, index };
-        if missing || in_step || self.nulled_by_grouping() {
+        if nulled {
             Shape::Nullable(Box::new(shape))
         } else {
             shape
@@ -1886,7 +1899,7 @@ impl Builder<'_> {
         let (from, wider) = if from.is_empty() && !wider.is_empty() { (wider, None) } else { (from, Some(wider)) };
         let wider = wider.filter(|w| w.len() != from.len());
         let inner = inner.filter(|_| wider.is_some());
-        Draft { ctx, row, from, filter, plain, wider, inner, grouped: false, aggregates: false, held: false, home: None, widened: false, items: Vec::new() }
+        Draft { ctx, row, from, filter, plain, wider, inner, grouped: false, aggregates: false, held: false, home: None, widened: false, items: Vec::new(), unsure: Vec::new() }
     }
 
     /// A probe to describe. A statement has as many as the contexts and the whole rows it writes, so
