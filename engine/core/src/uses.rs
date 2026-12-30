@@ -421,8 +421,6 @@ fn bound_as(narrowest: &Type, bound: &Type, dialect: Dialect) -> Option<Type> {
         _ if declared => None,
         _ if std::mem::discriminant(&narrowest.kind) == std::mem::discriminant(&bound.kind) && narrowest.label == bound.label => Some(narrowest.clone()),
         (Kind::String(_), Kind::String(_)) => Some(Type { label: bound.label.clone(), ..narrowest.clone() }),
-        // A number of either kind, where the statement reads it first as the REAL that would serve.
-        (Kind::Union(_), Kind::Float(_)) if one_storage(narrowest, bound, dialect) => Some(narrowest.clone()),
         // The statement's own reading of the parameter names it.
         _ if one_storage(narrowest, bound, dialect) => Some(bound.clone()),
         _ => None,
@@ -517,14 +515,13 @@ fn sized_within(a: &Param, b: &Param) -> bool {
 
 /// Whether SQLite stores every value of `a` where it stores `b`'s, whatever each is declared: a DATE
 /// and a DATETIME both hold any value a NUMERIC column does, and one a CHECK keeps to a single kind of
-/// value holds what a column of that kind does. A parameter an INTEGER or a REAL would serve is typed a
-/// REAL under no name, so one cast to NUMERIC, a number of either kind, serves there too. Elsewhere a name decides what a value becomes, as
+/// value holds what a column of that kind does. A cast to NUMERIC, a number of either kind under no
+/// name, keeps an INTEGER and a REAL as they are. Elsewhere a name decides what a value becomes, as
 /// Postgres's `cidr` drops the host bits an `inet` keeps.
 fn one_storage(a: &Type, b: &Type, dialect: Dialect) -> bool {
     let holds = |b: &Type| matches!(&b.kind, Kind::Union(any) if a.members().iter().all(|kept| any.members.iter().any(|m| m.kind == kept.kind)));
-    let stored = matches!(a.kind, Kind::Union(_)) || of_numeric_affinity(a);
-    let serves = b.label.is_none() && matches!(b.kind, Kind::Float(_)) && a.kind == crate::structured::sqlite_number().kind;
-    dialect == Dialect::Sqlite && (serves || stored && (a.kind == b.kind || holds(b)))
+    let stored = matches!(a.kind, Kind::Union(_)) || of_numeric_affinity(a) || b.label.is_none();
+    dialect == Dialect::Sqlite && stored && (a.kind == b.kind || holds(b))
 }
 
 /// Whether a SQLite type is a value of a column of NUMERIC affinity, which stores any kind of value:
