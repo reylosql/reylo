@@ -1242,11 +1242,14 @@ fn prove_here(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host
 }
 
 /// A probe's text as the engine reads it: under the WHERE of the query its values stand in too
-/// ([`crate::mysql_shape::Plan::tested`]), which the server is never asked with.
+/// ([`crate::mysql_shape::Plan::tested`]), which the server is never asked with, and so never refuses for a name it
+/// takes for two columns.
 fn read_under(plan: &crate::mysql_shape::Plan, at: usize, sql: &str, dialect: &SessionDialect) -> Option<Query> {
     let Statement::Query(mut probe) = parse(dialect, sql).ok()?.pop()? else { return None };
-    if let (Some(Some(tested)), SetExpr::Select(select)) = (plan.tested.get(at), probe.body.as_mut()) {
-        select.selection = crate::mysql_branches::all(select.selection.take().into_iter().chain([tested.clone()]));
+    let wide = plan.probes.get(at).into_iter().chain(plan.plain.iter().filter(|(given, _)| *given == at).map(|(_, plain)| plain)).any(|probe| probe.wider.as_deref() == Some(sql));
+    let tested = plan.tested.get(at).cloned().flatten().and_then(|tested| if wide { crate::mysql_shape::qualified(&tested) } else { Some(tested) });
+    if let SetExpr::Select(select) = probe.body.as_mut() {
+        select.selection = crate::mysql_branches::all(select.selection.take().into_iter().chain(tested));
     }
     Some(*probe)
 }

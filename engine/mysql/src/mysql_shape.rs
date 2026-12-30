@@ -54,7 +54,8 @@ pub struct Plan {
     /// columns.
     pub plain: Vec<(usize, Probe)>,
     /// Per probe of values, the WHERE of the query they stand in, which no probe asks for: it leaves out some
-    /// of the values an expression is one of.
+    /// of the values an expression is one of. A probe's wider form, whose FROM is that of the queries around it
+    /// too, reads only what is certain to name its own tables there ([`qualified`]).
     pub tested: Vec<Option<Expr>>,
     /// The leaves found never NULL, whatever the server flags them.
     pub never_null: HashSet<(usize, usize)>,
@@ -319,6 +320,12 @@ pub fn outer_probe(q: &Query) -> Option<(String, Vec<usize>)> {
     }
     let with = q.with.as_ref().map(|w| format!("{w} ")).unwrap_or_default();
     Some((format!("{with}{probe}"), kept))
+}
+
+/// The conditions a WHERE joins by AND that name every column they read with its table, and no other: a bare name
+/// is the innermost query's that has it, which a FROM that holds two queries' tables does not say.
+pub(crate) fn qualified(tested: &Expr) -> Option<Expr> {
+    crate::mysql_branches::all(crate::mysql_keys::conjuncts(tested).into_iter().filter(|e| crate::mysql::reads_only(e, &mut |column| column.len() > 1)).cloned())
 }
 
 /// The columns an expression reads, each as its parts; false where the expression has a part this
@@ -1560,6 +1567,8 @@ impl Builder<'_> {
         });
         let sound = sound || wrap.as_ref().is_some_and(|w| !w.inner_with.is_empty());
         wider.extend(from.iter().cloned().map(|t| if depth == 0 || wrap.is_some() { t } else { lateral(t) }));
+        // Beside the tables of a query around it, a bare name of its WHERE may read as one of theirs.
+        let tested = tested.filter(|_| wrap.is_none()).and_then(|tested| if from.is_empty() { qualified(&tested) } else { Some(tested) });
         // A subquery with no `FROM` of its own only ever resolves against the enclosing one.
         let (from, wider) = match (from.is_empty() && !wider.is_empty(), sound) {
             (true, true) => (wider, None),
@@ -1569,7 +1578,7 @@ impl Builder<'_> {
         };
         let wider = wider.filter(|w| w.len() != from.len());
         let wrap = wrap.filter(|_| wider.is_some());
-        Some(Draft { ctx, with, from, windows, wider, tested: tested.filter(|_| wrap.is_none()), wrap, given: Vec::new(), grouped: false, windowed: false, in_tuple: self.in_tuple, in_choice: self.in_choice, place: self.place, shared: false, items: Vec::new() })
+        Some(Draft { ctx, with, from, windows, wider, tested, wrap, given: Vec::new(), grouped: false, windowed: false, in_tuple: self.in_tuple, in_choice: self.in_choice, place: self.place, shared: false, items: Vec::new() })
     }
 }
 
@@ -2529,6 +2538,15 @@ mod tests {
         let plan = plan(&query("select json_object('id', u.id, 'name', u.name, 'id', u.email) as o from users u"), &Columns::new());
         let fields = vec![("id".to_string(), Shape::Column { probe: 0, index: 0 }), ("name".to_string(), Shape::Column { probe: 0, index: 1 }), ("id".to_string(), Shape::Column { probe: 0, index: 2 })];
         assert_eq!(plan.columns, vec![(0, Shape::Object { fields, non_null: true, skips_nulls: false })]);
+    }
+
+    #[test]
+    fn a_where_beside_another_querys_tables_keeps_what_names_its_own() {
+        let kept = |tested: &str| qualified(&crate::mysql::parse_expr(tested).unwrap()).map(|e| e.to_string());
+        assert_eq!(kept("status = 'open'"), None);
+        assert_eq!(kept("l.status = 'open' and (status = 'void' and o.live = 1)").as_deref(), Some("(l.status = 'open') AND (o.live = 1)"));
+        assert_eq!(kept("l.status = 'open' or status = 'void'"), None);
+        assert_eq!(kept("exists (select 1 from t)"), None);
     }
 
     #[test]
