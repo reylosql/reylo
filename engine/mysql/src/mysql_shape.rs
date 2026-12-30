@@ -1188,7 +1188,7 @@ impl Builder<'_> {
 
     /// Whether the query `ctx` may aggregate with no GROUP BY, and so return one row over no rows, into
     /// [`Builder::rowless`]: its select list or HAVING calls an aggregate ([`crate::mysql::lone_aggregate`]),
-    /// or an item of either names one that is no scalar subquery's own ([`Builder::own_aggregates`]),
+    /// or an expression of its own ([`crate::mysql::aggregating`]) names one that is no scalar subquery's own ([`Builder::own_aggregates`]),
     /// as an aggregate of the query's own inside a subquery is. Whether it surely does, into
     /// [`Builder::aggregated`]: by a call outside every window's, at its level or in a query inside
     /// it that the call belongs to ([`crate::mysql::hides_aggregate`]).
@@ -1198,7 +1198,7 @@ impl Builder<'_> {
         if !keys.is_empty() || !modifiers.is_empty() {
             return;
         }
-        let parts = || select.projection.iter().filter_map(crate::mysql::item_expr).chain(select.having.as_ref());
+        let parts = || crate::mysql::aggregating(select);
         // What a query hides in a query inside it matters only to a window call's arguments, so only a
         // query that calls one asks, and the columns it may need are asked for no other.
         let columns = self.columns;
@@ -1947,11 +1947,12 @@ pub(crate) fn aggregates_in(text: &str) -> (usize, bool) {
     (crate::mysql::AGGREGATES.iter().map(calls).sum(), text.contains(" over ") || text.contains(" over("))
 }
 
-/// How many calls of an aggregate over a window (`count(*) over ()`) an expression makes, outside its
-/// subqueries.
+/// How many calls of an aggregate over a window (`count(*) over ()`) an expression makes, one in the
+/// select list of its subqueries among them.
 fn window_aggregates(e: &Expr) -> usize {
     let parts = match e {
         Expr::Function(f) => crate::mysql::call_args(f).0,
+        Expr::Subquery(q) => q.body.as_select().map(|s| s.projection.iter().filter_map(crate::mysql::item_expr).collect()).unwrap_or_default(),
         _ => crate::mysql::operands(e).unwrap_or_default(),
     };
     let own = matches!(e, Expr::Function(f) if f.over.is_some() && crate::mysql::AGGREGATES.contains(&name(f).as_str()));
@@ -2140,6 +2141,8 @@ mod tests {
         // An aggregate over a window is none of the query's, but for one its window is ordered by.
         assert_eq!(fields("select json_object('id', id, 'n', count(*) over ()) as o from users"), pairs(&[("id", false), ("n", false)]));
         assert_eq!(fields("select json_object('id', any_value(id), 'n', sum(count(*)) over ()) as o from users"), pairs(&[("id", true), ("n", false)]));
+        assert_eq!(fields("select json_object('id', id, 'n', (select max(p.id) over () from posts p limit 1)) as o from users"), pairs(&[("id", false), ("n", false)]));
+        assert_eq!(fields("select json_object('id', any_value(u.id), 'n', count(*) over w) as o from users u window w as (order by (select max(u.id) from posts p limit 1))"), pairs(&[("id", true), ("n", false)]));
         // A window reads that row too, where an aggregate's argument reads rows that are there.
         let items = |sql: &str| match plan(&query(sql), &Columns::new()).columns.pop() {
             Some((_, Shape::Object { fields, .. })) => fields.into_iter().filter_map(|(_, s)| if let Shape::Array { items, .. } = s { Some(matches!(*items, Shape::Nullable(_))) } else { None }).collect::<Vec<_>>(),

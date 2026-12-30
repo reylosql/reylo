@@ -1629,8 +1629,15 @@ pub(crate) fn operands(e: &Expr) -> Option<Vec<&Expr>> {
     })
 }
 
-/// Whether a SELECT with no GROUP BY is an aggregate by a call written in a query nested in its
-/// select list or its HAVING: MySQL aggregates a call in the query block it is written in unless
+/// The expressions a call that aggregates a SELECT may stand in: its select list, its HAVING, and what its
+/// WINDOW clause partitions and orders by.
+pub(crate) fn aggregating(s: &Select) -> impl Iterator<Item = &Expr> {
+    let specs = s.named_window.iter().filter_map(|w| if let ast::NamedWindowExpr::WindowSpec(spec) = &w.1 { Some(spec) } else { None });
+    s.projection.iter().filter_map(item_expr).chain(&s.having).chain(specs.flat_map(|spec| spec.partition_by.iter().chain(spec.order_by.iter().map(|o| &o.expr))))
+}
+
+/// Whether a SELECT with no GROUP BY is an aggregate by a call written in a query nested in one of
+/// the expressions that may hold one ([`aggregating`]): MySQL aggregates a call in the query block it is written in unless
 /// every column its arguments read (inside a subquery among them, every one that subquery's own
 /// FROM does not bind) is bound outside that block, and one is; it then belongs to the innermost
 /// block that binds one. A LATERAL derived table's own block takes the FROM it stands in as its
@@ -1646,13 +1653,13 @@ pub(crate) fn hides_aggregate(q: &Query, columns: &crate::mysql_shape::Columns, 
     if !matches!(&s.group_by, GroupByExpr::Expressions(keys, modifiers) if keys.is_empty() && modifiers.is_empty()) {
         return false;
     }
-    // A list and a HAVING whose text names no aggregate hide none.
-    if !s.projection.iter().filter_map(item_expr).chain(s.having.iter()).any(|e| crate::mysql_shape::aggregates_in(&e.to_string()).0 > 0) {
+    // Expressions whose text names no aggregate hide none.
+    if !aggregating(s).any(|e| crate::mysql_shape::aggregates_in(&e.to_string()).0 > 0) {
         return false;
     }
     let ctes = q.with.iter().flat_map(|w| w.cte_tables.iter().map(cte_columns)).collect();
     let mut owners = Owners { columns, levels: vec![Vec::new()], ctes, wanted: Vec::new(), reading: None, found: false };
-    for e in s.projection.iter().filter_map(item_expr).chain(s.having.iter()) {
+    for e in aggregating(s) {
         owners.expr(e);
     }
     wanted.extend(owners.wanted);
