@@ -8,7 +8,8 @@
 //!   (`select @n = count(*) …`) nor fills a table (`select … into`), a write with an `output` that
 //!   fills no table, or an `exec`, whose procedure's result the engine has no statement of;
 //! - the result always comes where its statement is at the batch's top level, after no `return`;
-//!   elsewhere, in a branch or a loop, it may not come, so a row count of one is at most one;
+//!   elsewhere, in a branch, a loop, a `catch`, or a `try` whose `catch` doesn't end in a `throw`, it may
+//!   not come, so a row count of one is at most one;
 //! - its rules read it where no `set` before it turns off an option they rest on (`ansi_warnings`,
 //!   `arithabort`, `concat_null_yields_null`, `ansi_nulls`, or `ansi_defaults`, which turns the
 //!   first and the last off with it), and no statement the engine does not
@@ -21,7 +22,7 @@
 
 use std::any::TypeId;
 
-use sqlparser::ast::{ConditionalStatements, DataType, GranteesType, OutputClause, Query, SelectItem, Set, SetSessionParamKind, Statement};
+use sqlparser::ast::{ConditionalStatements, DataType, GranteesType, OutputClause, Query, SelectItem, Set, SetSessionParamKind, Statement, TransactionModifier};
 use sqlparser::dialect::{Dialect, MsSqlDialect};
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError, ParserOptions};
@@ -359,8 +360,12 @@ pub fn read(statements: &[Statement]) -> Read<'_> {
 /// The statements' result statements, into `w`, and the most result sets a run of them may return.
 fn visit<'a>(statements: &'a [Statement], conditional: bool, w: &mut Walk<'a>) -> usize {
     let mut per_run = 0;
-    for statement in statements {
+    // sqlparser reads a `begin try` and its `end try` as statements beside those between them. Whether each open one's
+    // may go unrun with no error.
+    let mut open: Vec<bool> = Vec::new();
+    for (i, statement) in statements.iter().enumerate() {
         let before = w.results.len();
+        let conditional = conditional || open.contains(&true);
         match statement {
             Statement::If(i) => {
                 let mut most = 0;
@@ -376,6 +381,11 @@ fn visit<'a>(statements: &'a [Statement], conditional: bool, w: &mut Walk<'a>) -
                     per_run += 2;
                 }
                 per_run += visit(after, conditional, w);
+            }
+            Statement::StartTransaction { modifier: Some(TransactionModifier::Try), .. } => open.push(!rethrows(&statements[i + 1..])),
+            Statement::StartTransaction { modifier: Some(TransactionModifier::Catch), .. } => open.push(true),
+            Statement::Commit { end: true, modifier: Some(_), .. } => {
+                open.pop();
             }
             // `begin … end` with no `transaction` is a block; `begin transaction` starts one.
             Statement::StartTransaction { statements, transaction: None, .. } => per_run += visit(statements, conditional, w),
@@ -423,6 +433,24 @@ fn visit<'a>(statements: &'a [Statement], conditional: bool, w: &mut Walk<'a>) -
         }
     }
     per_run
+}
+
+/// Whether the `catch` of the `try` that `rest` starts inside raises an error whenever it runs, by a `throw` of its own.
+fn rethrows(rest: &[Statement]) -> bool {
+    let (mut depth, mut caught) = (1, false);
+    for statement in rest {
+        match statement {
+            Statement::StartTransaction { modifier: Some(TransactionModifier::Try | TransactionModifier::Catch), .. } => {
+                caught |= depth == 0;
+                depth += 1;
+            }
+            Statement::Commit { end: true, modifier: Some(_), .. } if depth > 0 => depth -= 1,
+            Statement::Throw(_) if caught && depth == 1 => return true,
+            _ if caught && (depth == 0 || flatten(std::slice::from_ref(statement)).iter().any(|s| matches!(s, Statement::Return(_)))) => return false,
+            _ => {}
+        }
+    }
+    false
 }
 
 /// Every statement of the batch, those in its blocks (`if`, `while`, `begin … end`) included, in
@@ -518,6 +546,15 @@ mod tests {
         // A branch's result may not come; a `return` before one makes it so too.
         assert_eq!(results("if @f = 1 select id from orders")[0].1, false);
         assert_eq!(results("if @f = 1 return; select id from orders")[0].1, false);
+        // A `catch` runs only where its `try` fails, which then ends before its result does.
+        let sure = |sql: &str| results(sql).iter().map(|found| found.1).collect::<Vec<_>>();
+        assert_eq!(sure("begin try insert into t (a) values (1) end try begin catch select error_number() as code end catch"), [false]);
+        assert_eq!(sure("begin try update t set a = 1 output inserted.a where id = 1 end try begin catch print 'no' end catch"), [false]);
+        assert_eq!(sure("begin try begin tran; update t set a = 1 output inserted.a where id = 1; commit end try begin catch if @@trancount > 0 rollback; throw; end catch"), [true]);
+        assert_eq!(sure("begin try update t set a = 1 output inserted.a end try begin catch if @f = 1 throw; end catch"), [false]);
+        assert_eq!(sure("begin try update t set a = 1 output inserted.a end try begin catch if @f = 1 return; throw; end catch"), [false]);
+        assert_eq!(sure("begin try begin try select 1 as a end try begin catch throw; end catch end try begin catch print 'no' end catch"), [false]);
+        assert_eq!(sure("begin try print 'x' end try begin catch print 'no' end catch; select 1 as a"), [true]);
         // An option the rules rest on, turned off, stops them reading the statement.
         assert_eq!(results("set ansi_warnings off; select n + 1 as m from t")[0].2, false);
         assert_eq!(results("set ansi_defaults off; select max(n) as m from t where n = @p having count(*) > 0")[0].2, false);
