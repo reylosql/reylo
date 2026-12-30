@@ -7,7 +7,7 @@
 import { asList, bareName, holdsWholeArrays, isMysqlBits, isMysqlSet, namedFields, type EngineType, type JsonSchema } from "./engine-type.ts";
 import { formats } from "./json-formats.ts";
 import { validate, withDefaults, type Format } from "./json-schema.ts";
-import { bitsInteger, columnKind, delimiterOf, describe, geometric, given, hstoreText, isLevel, ParameterError, postgresInterval, postgresLiteral, postgresYear, RawJson as Raw, vectorText, wideInteger, writeJson, zoned } from "./values.ts";
+import { bitsInteger, columnKind, delimiterOf, describe, EMPTY_LEVEL, geometric, given, hstoreText, isLevel, ParameterError, postgresInterval, postgresLiteral, postgresYear, RawJson as Raw, vectorText, wideInteger, writeJson, zoned } from "./values.ts";
 
 type Dialect = "postgres" | "mysql" | "sqlite" | "clickhouse" | "sqlserver";
 type Fail = (message: string) => never;
@@ -217,6 +217,7 @@ export const checkArray = (element: Check): Check => function list(type, written
   if (!Array.isArray(v)) return fail(`is ${written}, an array; got ${describe(v)}.`);
   return v.map((e, i) => {
     if (e === null) return null;
+    if (Array.isArray(e) && !e.length) return fail(`is ${EMPTY_LEVEL}: element ${i + 1}.`);
     const at = (message: string) => fail(`element ${i + 1} ${message}`);
     return Array.isArray(e) ? list(type, written, e, dialect, at) : element((type as EngineType & { kind: "array" }).element.type, elementOf(written), e, dialect, at);
   });
@@ -439,6 +440,7 @@ export const checkAny: Check = (type, written, v, dialect, fail) => {
           return Array.isArray(checked) && inner.kind === "array" ? wholeText(inner, checked) : checked;
         }
         const level = dialect === "postgres" && Array.isArray(e) && isLevel(each, e);
+        if (level && !e.length) return fail(`is ${EMPTY_LEVEL}: element ${i + 1}.`);
         return checkAny(level ? type : inner, level ? written : element, e, dialect, at);
       });
     }

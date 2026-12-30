@@ -31,6 +31,17 @@ pub fn binding(d: &Described) -> Option<(u32, &'static str)> {
     }
 }
 
+/// How many digits of a second a date and time type is declared with, where it takes any: 3 for a
+/// `datetime`, though it holds not every one, and none for a `smalldatetime`, which holds no second.
+pub fn digits(d: &Described) -> Option<u32> {
+    match base_name(&d.name).as_str() {
+        "time" | "datetime2" | "datetimeoffset" => Some(d.scale),
+        "datetime" => Some(3),
+        "smalldatetime" => Some(0),
+        _ => None,
+    }
+}
+
 /// The type a describe reports, labelled with its name without arguments (`decimal`).
 pub fn of(d: &Described) -> Type {
     let base = base_name(&d.name);

@@ -421,6 +421,45 @@ test("SQL Server: a time finer than the column it is compared with is compared a
   }
 });
 
+test("SQL Server: a finer time keeps its parameter's type where a wider one would change the result, or arithmetic would refuse it", { skip: sqlserverLive, timeout: 120_000 }, async () => {
+  const db = await sqlserverDatabase("reylo_sqlserver_held_times", "create table times (id int not null, at time(3) not null, stamp datetime2(3) not null, legacy datetime not null, minute smalldatetime not null)");
+  try {
+    const root = project(db.url);
+    await db.pool.request().batch("insert times values (1, '12:00:00.123', '2026-01-02T12:00:00.123', '2026-01-02T12:00:00.003', '2026-01-02T12:00:00')");
+    const finer = { at: "13:00:00.1239", stamp: "2026-01-03T12:00:00.1239", legacy: "2026-01-03T23:59:59.999", minute: "2026-01-03T12:00:45" };
+    // Each cut to its type, never rounded up, as a `datetime` of .999 would be to the next day.
+    const cut = { at: "13:00:00.123", stamp: "2026-01-03T12:00:00.123", legacy: "2026-01-03T23:59:59.997", minute: "2026-01-03T12:00:00" };
+    const held = { at: "12:00:00.123", stamp: "2026-01-02T12:00:00.123", legacy: "2026-01-02T12:00:00.003", minute: "2026-01-02T12:00:00" };
+    for (const column of Object.keys(finer) as (keyof typeof finer)[]) {
+      const either = await built(root, `either_${column}`, `select coalesce(${column}, :v) as v from times`);
+      // The server gives a parameter beside a time(3) or a datetime2(3) 7 digits there, and so the result.
+      assert.deepEqual(plain(await on(db.pool).run(either, { v: finer[column] })), [{ v: held[column] + (column === "at" || column === "stamp" ? "0000" : "") }], `${column}, in a coalesce`);
+      const both = await built(root, `both_${column}`, `select ${column} as v, 0 as n from times union all select :v, 1 order by n`);
+      assert.deepEqual(plain(await on(db.pool).run(both, { v: finer[column] })), [{ v: held[column], n: 0 }, { v: cut[column], n: 1 }], `${column}, in a union`);
+      // A driver given the text alone would declare it as text, which the server rounds.
+      assert.throws(() => both["~standard"].query.encode({ v: finer[column] }), /how a parameter of it is declared, depends on its input/);
+      // A parameter alone in a comparison there is still compared as it is.
+      const mixed = await built(root, `mixed_${column}`, `select coalesce(${column}, :v) as v from times where ${column} < :after`);
+      assert.equal(((await on(db.pool).run(mixed, { v: finer[column], after: { at: "12:00:00.1239", stamp: "2026-01-02T12:00:00.1239", legacy: "2026-01-02T12:00:00.004", minute: "2026-01-02T12:00:45" }[column] })) as unknown[]).length, 1, `${column}, compared beside it`);
+    }
+    // A comparison with no space before the parameter, under a hint, and a variable's value are its own uses.
+    const glued = await built(root, "glued", "select id from times where legacy<:v option (recompile)");
+    assert.deepEqual(plain(await on(db.pool).run(glued, { v: "2026-01-02T12:00:00.004" })), [{ id: 1 }]);
+    const set = await built(root, "set", "declare @d smalldatetime; set @d = :v; select convert(char(16), @d, 120) as at");
+    assert.deepEqual(plain(await on(db.pool).run(set, { v: "2026-01-02T12:00:45" })), { at: "2026-01-02 12:01" });
+    await assert.rejects(async () => on(db.pool).run(await built(root, "long", "select coalesce(legacy, :v) as v from times"), { v: "2026-01-02T12:00:00.1234567891" }), /is not its text/);
+    for (const column of ["legacy", "minute"] as const) {
+      const since = await built(root, `since_${column}`, `select id from times where ${column} > :v - 1`);
+      assert.deepEqual(plain(await on(db.pool).run(since, { v: { legacy: "2026-01-03T12:00:00.001", minute: "2026-01-03T11:59:45" }[column] })), [{ id: 1 }], `${column}, in arithmetic`);
+    }
+    const once = await built(root, "once", "insert into times (id, at, stamp, legacy, minute) select 2, :at, :stamp, :legacy, :minute where not exists (select 1 from times where id = 2)");
+    await on(db.pool).run(once, { at: held.at, stamp: held.stamp, legacy: held.legacy, minute: "2026-01-02T12:00:45" });
+    assert.equal((await db.pool.request().query("select convert(char(16), minute, 120) as minute from times where id = 2")).recordset[0].minute, "2026-01-02 12:01");
+  } finally {
+    await db.drop();
+  }
+});
+
 test("SQL Server: a longer parameter cannot change the result's type, even in a batch that writes", { skip: sqlserverLive, timeout: 120_000 }, async () => {
   const db = await sqlserverDatabase("reylo_sqlserver_lengths", SCHEMA);
   try {
@@ -489,9 +528,10 @@ test("SQL Server: a longer parameter cannot change the result's type, even in a 
     // The outer JSON stays nvarchar(max) even when an inner int becomes bigint.
     const nested = await built(root, "nested", "select (select datalength(:term + N'x') as bytes for json path) as doc");
     assert.throws(() => nested["~standard"].query.encode({ term: "a" }), /how a parameter of it is declared, depends on its input/);
-    const unparsed = await built(root, "unparsed", start + "t.id" + from + "where title = :term option (recompile)");
+    // The parser reads no `!<`, so the server's describe alone tells these two apart (batch.rs holds it to that).
+    const unparsed = await built(root, "unparsed", start + "t.id" + from + "where title = :term and 1 !< 0");
     assert.deepEqual(unparsed["~standard"].query.encode({ term: "llo" }), ["llo"]);
-    const changing = await built(root, "changing", start + "datalength(:term + N'x') as bytes" + from + "option (recompile)");
+    const changing = await built(root, "changing", start + "datalength(:term + N'x') as bytes" + from + "where 1 !< 0");
     assert.throws(() => changing["~standard"].query.encode({ term: "llo" }), /how a parameter of it is declared, depends on its input/);
     const mixed = await built(root, "mixed", start + "datalength(:b + N'y') as bytes" + from + "where t.title = :a");
     await assert.rejects(async () => on(db.pool).run(mixed, { a: "a", b: x + "y" }), /Parameter "b".*nvarchar\(4000\)/);

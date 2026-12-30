@@ -55,7 +55,10 @@ function declared({ type: t, bindLength }: Inputs[string]): Declared | undefined
     case "time":
     case "datetime2":
     case "datetimeoffset":
-      return [name, scale];
+      return bindLength === undefined ? [name, scale] : [name, scale, undefined, 2];
+    case "datetime":
+    case "smalldatetime":
+      return bindLength === undefined ? [name] : [name, undefined, undefined, 2];
     // A name is an nvarchar, and a JSON parameter its text, which the statement reads as an nvarchar(max).
     case "sysname":
     case "nchar":
@@ -72,7 +75,7 @@ function declared({ type: t, bindLength }: Inputs[string]): Declared | undefined
     case "jsonb":
       return ["nvarchar"];
   }
-  return /^(?:bit|(?:tiny|small|big)?int|(?:small)?money|float|real|ntext|image|uniqueidentifier|date|(?:small)?datetime|xml)$/.test(name) ? [name] : undefined;
+  return /^(?:bit|(?:tiny|small|big)?int|(?:small)?money|float|real|ntext|image|uniqueidentifier|date|xml)$/.test(name) ? [name] : undefined;
 }
 
 /** The statement `q` defines. */
