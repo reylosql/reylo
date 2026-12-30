@@ -514,6 +514,12 @@ func (m *mapper) bind(s Slot, goType, field string) string {
 		return field
 	}
 	switch {
+	case t.Kind == "enum" && t.Label == "enum":
+		m.checkLabels(goType, t)
+		if strings.HasPrefix(goType, "*") {
+			return use("reyloLabelOrNull", field)
+		}
+		return use("reyloLabel", field)
 	case t.Kind == "date" && m.pkg.dialect == "mysql":
 		// MySQL's driver would move it to the zone its DSN names first, and so to another day.
 		return use("reyloDayText", field)
@@ -526,7 +532,8 @@ func (m *mapper) bind(s Slot, goType, field string) string {
 	case t.Kind == "uuid":
 		return use("reyloUUIDArg", field)
 	case isSet(t):
-		return use("reyloSetArg", field)
+		m.checkLabels(goType, t.Element.Type)
+		return use("reyloLabels", field)
 	case isVector(t):
 		return use("reyloVectorText", field)
 	}
@@ -536,10 +543,14 @@ func (m *mapper) bind(s Slot, goType, field string) string {
 // member is a member of a row parameter: its name in the JSON the statement reads the row from, its value as
 // that JSON writes it, and what a null there means.
 func (m *mapper) member(s Slot, goType, field string) string {
-	required, label := !s.Nullable && !s.Optional, ""
-	if required && strings.HasPrefix(goType, "[]") {
+	given, label := field, ""
+	switch {
+	case !s.Nullable && strings.HasPrefix(goType, "[]"):
 		m.pkg.uses["reyloOrEmpty"] = true
 		field = "reyloOrEmpty(" + field + ")"
+	case strings.HasPrefix(goType, "*[]"):
+		m.pkg.uses["reyloFill"] = true
+		field = "reyloFill(" + field + ")"
 	}
 	value := field
 	if m.pkg.target == pgx {
@@ -548,23 +559,22 @@ func (m *mapper) member(s Slot, goType, field string) string {
 		}
 		if t := valueKind(s.Type); !plainJSON(t, strings.TrimPrefix(goType, "*")) {
 			m.pkg.uses["reyloArg"] = true
+			write := m.writeAs(t, goType)
 			if strings.HasPrefix(goType, "*[]") {
-				// A list left out, which one that is empty isn't.
-				m.pkg.uses["reyloOrNull"], m.pkg.uses["reyloFilled"] = true, true
-				value = fmt.Sprintf("reyloArg(%s, reyloOrNull(reyloFilled(%s)))", field, m.writeAs(t, goType[1:]))
-			} else {
-				value = fmt.Sprintf("reyloArg(%s, %s)", field, m.writeAs(t, goType))
+				m.pkg.uses["reyloOrNull"] = true
+				write = "reyloOrNull(" + m.writeAs(t, goType[1:]) + ")"
 			}
+			value = fmt.Sprintf("reyloArg(%s, %s)", field, write)
 		}
 	} else {
 		value = m.sqlMember(s.Type, goType, field)
 	}
 	out := fmt.Sprintf("{name: %q, value: %s", s.Name, value)
 	switch {
-	case s.Optional && !s.Nullable:
-		out += ", optional: true"
-	case !required:
+	case s.Nullable:
 		out += ", null: true"
+	case s.Optional:
+		out += ", absent: " + given + " == nil"
 	}
 	if label != "" {
 		out += fmt.Sprintf(", label: %q", label)
@@ -572,11 +582,17 @@ func (m *mapper) member(s Slot, goType, field string) string {
 	return out + "}"
 }
 
-// plainJSON says whether encoding/json writes a value of t as Postgres reads a member of its type.
+// plainJSON says whether encoding/json writes a value of t as Postgres reads a member of its type: a value of
+// a kind JSON has, one that goes as its text, or a list of those. Postgres reads such a list's elements one at
+// a time, whatever its type puts between them in its own text.
 func plainJSON(t *Type, goType string) bool {
 	switch t.Kind {
 	case "integer", "boolean", "string", "enum", "uuid", "json":
 		return true
+	case "array":
+		if e := t.Element; e != nil && e.Type != nil && strings.HasPrefix(goType, "[]") {
+			return plainJSON(valueKind(e.Type), goType[2:])
+		}
 	}
 	return goType == "string"
 }
@@ -595,13 +611,19 @@ func (m *mapper) sqlMember(t *Type, goType, field string) string {
 	t = valueKind(t)
 	base := strings.TrimPrefix(goType, "*")
 	switch {
+	case t.Kind == "enum" && t.Label == "enum":
+		m.checkLabels(goType, t)
+		if strings.HasPrefix(goType, "*") {
+			return use("reyloLabelOrNull")
+		}
+		return use("reyloLabel")
 	case base == "string" || base == "json.RawMessage" || t.Kind == "json":
 		return field
 	case t.Kind == "bytes":
 		return use("reyloHex")
 	case isSet(t):
-		m.pkg.labels[m.pkg.canonical(strings.TrimPrefix(goType, "[]"))] = t.Element.Type.Values
-		return use("reyloSetMember")
+		m.checkLabels(goType, t.Element.Type)
+		return use("reyloLabels")
 	case t.Kind == "duration":
 		return use("reyloMySQLTimeArg")
 	case t.Kind == "float" && m.pkg.dialect == "sqlite":
@@ -614,6 +636,12 @@ func (m *mapper) sqlMember(t *Type, goType, field string) string {
 		return use("reyloCivilMicros")
 	}
 	return field
+}
+
+// checkLabels gives goType, a type of labels, a pointer to one or a list of them, the method that says whether
+// t has one: MySQL takes a number for the label at its place, and drops one it doesn't know with a warning.
+func (m *mapper) checkLabels(goType string, t *Type) {
+	m.pkg.labels[m.pkg.canonical(strings.TrimLeft(goType, "*[]"))] = t.Values
 }
 
 // row is a parameter's bound value arg, told which composite types it holds, whose fields the database is

@@ -50,6 +50,11 @@ func TestPgx(t *testing.T) {
 	if a, err := (pgdb.UserAvatarQuery{ID: ids[0].ID}).Run(ctx, pool); err != nil || string(a.Avatar) != "\x00\xff\\0" {
 		t.Fatalf("avatar %v %v", a, err)
 	}
+	for want, user := range map[string]pgdb.InsertUsersUser{"member name: text that isn't valid UTF-8": {Email: "u@x", Name: "\xff"}, "member tags: text that isn't valid UTF-8": {Email: "u@x", Tags: &[]string{"\xff"}}} {
+		if _, err := (pgdb.InsertUsersQuery{Users: []pgdb.InsertUsersUser{{Email: "\ufffd@x"}, user}}).Run(ctx, pool); err == nil || !strings.Contains(err.Error(), "insert_users.sql: parameter :users: row 2: "+want) {
+			t.Errorf("%+v was written, %v", user, err)
+		}
+	}
 	if none, err := (pgdb.InsertUsersQuery{}).Run(ctx, pool); err != nil || len(none) != 0 {
 		t.Fatalf("insert none %v %v", none, err)
 	}

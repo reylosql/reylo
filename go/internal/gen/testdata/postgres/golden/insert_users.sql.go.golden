@@ -41,9 +41,9 @@ func (r InsertUsersUser) reyloMembers() []reyloMember {
 		{name: "name", value: r.Name},
 		{name: "bio", value: r.Bio, null: true},
 		{name: "avatar", value: reyloArg(r.Avatar, reyloTextOf[[]byte]("bytea")), null: true},
-		{name: "role", value: r.Role, optional: true},
-		{name: "tags", value: reyloArg(r.Tags, reyloOrNull(reyloFilled(reyloWriteList(reyloTextOf[string]("text"))))), optional: true},
-		{name: "created_at", value: reyloArg(r.CreatedAt, reyloTextOf[*time.Time]("timestamptz")), optional: true},
+		{name: "role", value: r.Role, absent: r.Role == nil},
+		{name: "tags", value: reyloFill(r.Tags), absent: r.Tags == nil},
+		{name: "created_at", value: reyloArg(r.CreatedAt, reyloTextOf[*time.Time]("timestamptz")), absent: r.CreatedAt == nil},
 	}
 }
 

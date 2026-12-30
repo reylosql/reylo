@@ -40,14 +40,14 @@ func (r InsertCustomersCustomer) reyloMembers() []reyloMember {
 		{name: "home", value: reyloArg(r.Home, reyloWriteComposite[Address]), label: "public.address"},
 		{name: "other", value: reyloArg(r.Other, reyloOrNull(reyloWriteComposite[Address])), null: true, label: "public.address"},
 		{name: "past", value: reyloArg(reyloOrEmpty(r.Past), reyloWriteList(reyloWriteComposite[Address])), label: "public.address"},
-		{name: "moods", value: reyloArg(reyloOrEmpty(r.Moods), reyloWriteList(reyloTextOf[Mood]("text")))},
-		{name: "wishes", value: reyloArg(r.Wishes, reyloWriteList(reyloTextOf[Mood]("text"))), null: true},
+		{name: "moods", value: reyloOrEmpty(r.Moods)},
+		{name: "wishes", value: r.Wishes, null: true},
 		{name: "embedding", value: reyloArg(reyloOrEmpty(r.Embedding), reyloWriteVector)},
 		{name: "half", value: reyloArg(r.Half, reyloWriteVector), null: true},
 		{name: "stays", value: reyloArg(reyloOrEmpty(r.Stays), reyloWriteList(reyloTextOf[time.Duration]("interval")))},
 		{name: "mac", value: reyloArg(r.Mac, reyloTextOf[*net.HardwareAddr]("macaddr")), null: true},
 		{name: "macs", value: reyloArg(r.Macs, reyloWriteList(reyloTextOf[net.HardwareAddr]("macaddr8"))), null: true},
-		{name: "emails", value: reyloArg(reyloOrEmpty(r.Emails), reyloWriteList(reyloTextOf[string]("text")))},
+		{name: "emails", value: reyloOrEmpty(r.Emails)},
 	}
 }
 

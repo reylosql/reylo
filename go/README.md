@@ -88,7 +88,7 @@ A value that may be null is a pointer; a slice or raw JSON is nil for null, and 
 | `inet`, `cidr` (Postgres) | `netip.Prefix` |
 | `macaddr`, `macaddr8` (Postgres) | `net.HardwareAddr` |
 | an enum, a `CHECK` that lists values | a `string` type with a constant per value: a Postgres enum type's is declared once per package, a column's or JSON field's beside its statement |
-| `set` (MySQL) | a slice of a `string` type with a constant per member |
+| `enum`, `set` (MySQL) | a `string` type with a constant per label, and a slice of one. A label the column doesn't have is an error before the statement runs, since MySQL reads one that is a number as the label at that place |
 | an array (Postgres) | a slice, `[]UserRole` for an enum's; a column's elements are pointers where they may be null |
 | a composite type, a table's whole row (Postgres) | a struct named after it, once per package, whose fields are nil where they're null |
 | `vector` (pgvector, MySQL), `halfvec` | `[]float32` |
@@ -168,9 +168,8 @@ Inside a JSON document, a value uses the JSON representation its database writes
 A member of a `::row(…)` or `::rows(…)` parameter has the type a parameter of its own has, the project's `go.codecs` included, so what a statement reads goes into another's rows as it is.
 
 - **A member that may be null** is nil for NULL, and one with a `?` is left out for its column's default.
-- **A nil slice** for a member that takes no null is an empty one. Any other null there, such as an unset `pgtype.Numeric` or a JSON document that is `null`, is an error that names the row and the member.
+- **A nil slice** for a member that takes no null is an empty one. Any other null there, such as an unset `pgtype.Numeric` or a JSON document that is `null`, is an error that names the row and the member, and so is text that isn't valid UTF-8.
 - **A MySQL `datetime` or `timestamp` member** is a `string`, since only the driver knows the zone its DSN names. Set `datetime: cloud.google.com/go/civil.DateTime` to use a `civil.DateTime`.
-- **A MySQL `set` member** is a slice of its labels. One the column doesn't have is an error before the statement runs.
 - **A Postgres member of a type with no Go type**, such as a range, is its text.
 
 On MySQL, `go-sql` stops at a `?` member, since leaving a key out needs per-call SQL.
@@ -180,7 +179,7 @@ On MySQL, `go-sql` stops at a `?` member, since leaving a key out needs per-call
 `go-sql`'s code is checked on go-sql-driver/mysql (with and without `parseTime`), modernc.org/sqlite, mattn/go-sqlite3, ncruces/go-sqlite3 and microsoft/go-mssqldb; `go-pgx`'s on pgx v5.
 
 - MySQL's `TIMESTAMP` comes back in the session's time zone, and go-sql-driver/mysql reads and writes a time in its `loc`: set both to UTC (`loc=UTC&time_zone=%27%2B00%3A00%27` in the DSN; `loc` is UTC by default) for the `time.Time` to be the instant the column holds.
-- With another `loc`, set `parseTime=true` too, or a `datetime` is read as UTC and written in `loc`. The driver still reads a `datetime` in the hour that daylight saving skips there as another hour, which UTC has none of.
+- With another `loc`, set `parseTime=true` too, or a `datetime` is read as UTC and written in `loc`. The driver still reads a `datetime` in the hour that daylight saving skips there, or repeats, as another instant, which UTC has none of.
 - MySQL writes a `FLOAT` with six significant digits on its text protocol, which go-sql-driver/mysql uses for a statement with no parameters.
 - For a SQLite date column that holds numbers, use `cast(placed_on as integer)`. mattn/go-sqlite3 and ncruces/go-sqlite3 otherwise read any number as a time, so a year or a compact date such as `20260102` comes back as a wrong date.
 - Leave mattn/go-sqlite3's `_loc` and modernc.org/sqlite's `_timezone` unset, so that a SQLite date with no offset is read in UTC.

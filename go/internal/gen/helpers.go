@@ -432,13 +432,53 @@ func reyloParseJSON[T any](src any) (T, error) {
 	return v, err
 }
 `},
-	"reyloJSONArg": {imports: []string{"encoding/json"}, needs: []string{"reyloUnwritten"}, src: `// reyloJSONArg binds a value as its JSON text, nil as JSON's null.
+	"reyloJSONArg": {imports: []string{"encoding/json"}, needs: []string{"reyloUnwritten", "reyloReplaced"}, src: `// reyloJSONArg binds a value as its JSON text, nil as JSON's null.
 func reyloJSONArg(v any) any {
 	b, err := json.Marshal(v)
+	if err == nil {
+		err = reyloReplaced(b, v)
+	}
 	if err != nil {
 		return reyloUnwritten{err}
 	}
 	return string(b)
+}
+`},
+	"reyloReplaced": {imports: []string{"bytes", "errors", "reflect", "unicode/utf8"}, src: `// reyloReplaced says whether the JSON of v has another text than v: encoding/json writes U+FFFD in place of
+// each byte that isn't UTF-8.
+func reyloReplaced(b []byte, v any) error {
+	if !bytes.Contains(b, []byte("\ufffd")) && !bytes.Contains(b, []byte("\\ufffd")) || !reyloInvalid(reflect.ValueOf(v)) {
+		return nil
+	}
+	return errors.New("text that isn't valid UTF-8")
+}
+
+func reyloInvalid(v reflect.Value) bool {
+	switch v.Kind() {
+	case reflect.String:
+		return !utf8.ValidString(v.String())
+	case reflect.Pointer, reflect.Interface:
+		return !v.IsNil() && reyloInvalid(v.Elem())
+	case reflect.Struct:
+		for i := range v.NumField() {
+			if reyloInvalid(v.Field(i)) {
+				return true
+			}
+		}
+	case reflect.Slice:
+		for i := range v.Len() {
+			if reyloInvalid(v.Index(i)) {
+				return true
+			}
+		}
+	case reflect.Map:
+		for _, key := range v.MapKeys() {
+			if reyloInvalid(key) || reyloInvalid(v.MapIndex(key)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 `},
 	"reyloJSONOrNull": {imports: []string{"reflect"}, needs: []string{"reyloJSONArg"}, src: `// reyloJSONOrNull binds a value as its JSON text, or SQL NULL for a nil pointer, slice or map: an
@@ -454,16 +494,14 @@ func reyloJSONOrNull(v any) any {
 type reyloUnwritten struct{ err error }
 
 func (u reyloUnwritten) Value() (driver.Value, error) { return nil, u.err }
-
-func (u reyloUnwritten) MarshalJSON() ([]byte, error) { return nil, u.err }
 `},
-	"reyloDocument": {imports: []string{"bytes", "encoding/json", "errors", "fmt"}, needs: []string{"reyloUnwritten"}, src: `// reyloMember is a member of a row: its value as JSON writes it, and what a null there is: a null of its
-// own, the member left out for its default, or an error.
+	"reyloDocument": {imports: []string{"bytes", "encoding/json", "errors", "fmt"}, needs: []string{"reyloUnwritten", "reyloReplaced"}, src: `// reyloMember is a member of a row, its value as JSON writes it.
 type reyloMember struct {
-	name           string
-	value          any
-	null, optional bool
-	label          string // the composite type whose text the value is
+	name   string
+	value  any
+	null   bool   // whether it may be null
+	absent bool   // whether the row leaves it out, for its column's default
+	label  string // the composite type whose text the value is
 }
 
 // reyloDocument is a ::row(…) or ::rows(…) parameter, which the statement reads from JSON.
@@ -505,21 +543,26 @@ func (d reyloDocument) text(ordered func(label, text string) (*string, error)) (
 		return nil, nil
 	}
 	var b bytes.Buffer
-	json := json.NewEncoder(&b)
-	json.SetEscapeHTML(false)
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	var keys []string // each member's name as JSON has it, the same in every row
 	b.WriteByte('[')
 	for i, row := range d.rows {
 		if i > 0 {
 			b.WriteByte(',')
 		}
 		b.WriteByte('{')
-		comma := ""
-		for _, m := range row {
-			where := func(err error) error {
-				if len(d.rows) > 1 {
-					return fmt.Errorf("%s: row %d: member %s: %w", d.parameter, i+1, m.name, err)
+		first := true
+		for j, m := range row {
+			if len(keys) == j {
+				key, err := json.Marshal(m.name)
+				if err != nil {
+					return nil, err
 				}
-				return fmt.Errorf("%s: member %s: %w", d.parameter, m.name, err)
+				keys = append(keys, string(key)+":")
+			}
+			if m.absent {
+				continue
 			}
 			if text, ok := m.value.(*string); ok && text != nil && m.label != "" && ordered != nil {
 				inOrder, err := ordered(m.label, *text)
@@ -528,24 +571,27 @@ func (d reyloDocument) text(ordered func(label, text string) (*string, error)) (
 				}
 				m.value = inOrder
 			}
-			before := b.Len()
-			b.WriteString(comma)
-			if err := json.Encode(m.name); err != nil {
-				return nil, where(err)
+			if !first {
+				b.WriteByte(',')
 			}
-			b.WriteByte(':')
+			first = false
+			b.WriteString(keys[j])
 			start := b.Len()
-			if err := json.Encode(m.value); err != nil {
-				return nil, where(err)
+			var err error
+			if u, ok := m.value.(reyloUnwritten); ok {
+				err = u.err
+			} else {
+				err = enc.Encode(m.value)
 			}
-			if string(bytes.TrimSpace(b.Bytes()[start:])) == "null" && !m.null {
-				if !m.optional {
-					return nil, where(errors.New("null, which it takes none of"))
-				}
-				b.Truncate(before)
-				continue
+			if err == nil {
+				err = reyloReplaced(b.Bytes()[start:], m.value)
 			}
-			comma = ","
+			if err == nil && !m.null && string(bytes.TrimSpace(b.Bytes()[start:])) == "null" {
+				err = errors.New("null, which it takes none of")
+			}
+			if err != nil {
+				return nil, fmt.Errorf("%s: row %d: member %s: %w", d.parameter, i+1, m.name, err)
+			}
 		}
 		b.WriteByte('}')
 	}
@@ -557,16 +603,46 @@ func (d reyloDocument) text(ordered func(label, text string) (*string, error)) (
 }
 `},
 	"reyloHex": {imports: []string{"encoding/hex"}, src: `// reyloHex is a member's bytes in hexadecimal, which the statement decodes, or nil for a null.
-func reyloHex(v []byte) any {
-	if v == nil {
-		return nil
+func reyloHex[T []byte | *[]byte](v T) any {
+	switch v := any(v).(type) {
+	case []byte:
+		if v != nil {
+			return hex.EncodeToString(v)
+		}
+	case *[]byte:
+		if v != nil {
+			return hex.EncodeToString(*v)
+		}
 	}
-	return hex.EncodeToString(v)
+	return nil
 }
 `},
-	"reyloSetMember": {imports: []string{"fmt", "strings"}, needs: []string{"reyloUnwritten"}, src: `// reyloSetMember is a member's SET, its labels joined by commas, or nil for a null. MySQL drops a label the
-// SET doesn't have there, and reads a number as the labels its bits pick, so such a one is an error.
-func reyloSetMember[E interface {
+	"reyloLabel": {imports: []string{"fmt"}, needs: []string{"reyloUnwritten"}, src: `// reyloLabel is an ENUM's label. MySQL reads a number that is no label as the label at its place, so one the
+// ENUM doesn't have is an error.
+func reyloLabel[E interface {
+	~string
+	known() bool
+}](label E) any {
+	if !label.known() {
+		return reyloUnwritten{fmt.Errorf("the ENUM has no label %q", label)}
+	}
+	return string(label)
+}
+`},
+	"reyloLabelOrNull": {needs: []string{"reyloLabel"}, src: `// reyloLabelOrNull is an ENUM's label, or nil for a nil pointer.
+func reyloLabelOrNull[E interface {
+	~string
+	known() bool
+}](label *E) any {
+	if label == nil {
+		return nil
+	}
+	return reyloLabel(*label)
+}
+`},
+	"reyloLabels": {imports: []string{"fmt", "strings"}, needs: []string{"reyloUnwritten"}, src: `// reyloLabels is a SET's labels, joined by commas, or nil for a null. MySQL reads a number as the labels its
+// bits pick, so one the SET doesn't have is an error.
+func reyloLabels[E interface {
 	~string
 	known() bool
 }](labels []E) any {
@@ -599,9 +675,12 @@ func reyloSQLiteReal(v *float64) any {
 	return *v
 }
 `},
-	"reyloFilled": {needs: []string{"reyloOrEmpty"}, src: `// reyloFilled writes a list that may not be null, a nil one as an empty one.
-func reyloFilled[S ~[]E, E any](write func(S) (*string, error)) func(S) (*string, error) {
-	return func(v S) (*string, error) { return write(reyloOrEmpty(v)) }
+	"reyloFill": {src: `// reyloFill is a pointer to a list, an empty one where it points to nil, which is no null.
+func reyloFill[S ~[]E, E any](s *S) *S {
+	if s != nil && *s == nil {
+		return &S{}
+	}
+	return s
 }
 `},
 	"reyloDayText": {imports: []string{"time"}, src: `// reyloDayText binds a date as the text of the value's own day, or nil for a nil pointer.
@@ -1268,18 +1347,6 @@ func reyloParseSet[S ~[]E, E ~string](src any) (S, error) {
 		out = append(out, E(m))
 	}
 	return out, nil
-}
-`},
-	"reyloSetArg": {imports: []string{"strings"}, src: `// reyloSetArg binds MySQL's SET as its members joined by commas, or NULL for nil.
-func reyloSetArg[S ~[]E, E ~string](v S) any {
-	if v == nil {
-		return nil
-	}
-	parts := make([]string, len(v))
-	for i, m := range v {
-		parts[i] = string(m)
-	}
-	return strings.Join(parts, ",")
 }
 `},
 	"reyloParseSQLServerUUID": {imports: []string{"fmt", googleUUID}, src: `// reyloParseSQLServerUUID reads a UUID: SQL Server's driver gives a uniqueidentifier's 16 bytes in SQL Server's

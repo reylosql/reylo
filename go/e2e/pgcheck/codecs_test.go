@@ -168,6 +168,29 @@ func TestExactTypes(t *testing.T) {
 	}
 }
 
+// TestListModes passes a list of days in a zone far from UTC, each as its own day, in each of pgx's modes.
+func TestListModes(t *testing.T) {
+	zone := time.FixedZone("", 13*3600)
+	for name, mode := range modes {
+		config, err := pgx.ParseConfig(os.Getenv("PG_URL"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		config.DefaultQueryExecMode = mode
+		conn, err := pgx.ConnectConfig(t.Context(), config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		defer conn.Close(context.Background())
+		day, at := time.Date(2026, 1, 2, 0, 0, 0, 0, zone), time.Date(2026, 1, 2, 3, 4, 5, 6000, zone)
+		id := guuid.MustParse("6f9619ff-8b86-d011-b42d-00c04fc964ff")
+		r, err := pgdb.InvoiceListsQuery{Days: []time.Time{day}, Times: []time.Time{at}, IDs: []guuid.UUID{id}}.Run(t.Context(), conn)
+		if err != nil || r.Days != "{2026-01-02}" || r.Times != `{"2026-01-02 03:04:05.000006"}` || r.IDs != "{"+id.String()+"}" {
+			t.Errorf("%s: %+v %v", name, r, err)
+		}
+	}
+}
+
 // sameInvoice checks that a statement's rows parameter stored what a statement's parameters did.
 func sameInvoice(t *testing.T, conn *pgx.Conn, one, member any) {
 	t.Helper()

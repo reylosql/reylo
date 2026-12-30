@@ -114,8 +114,14 @@ func mysqlRun(t *testing.T, dsn string) {
 			t.Fatal(err)
 		}
 	}
+	// And as a row's member, which has the column's own type.
+	if e, err := (mysqldb.EventPayloadQuery{ID: 1}).Run(ctx, db); err != nil {
+		t.Fatal(err)
+	} else if n, err := (mysqldb.InsertEventsQuery{Events: []mysqldb.InsertEventsEvent{{Payload: e.Payload}}}).Run(ctx, db); err != nil || n != 1 {
+		t.Fatalf("insert events: %d %v", n, err)
+	}
 	var same bool
-	if err := db.QueryRowContext(ctx, "select a.payload = b.payload from events a, events b where a.id = 1 and b.id = 2").Scan(&same); err != nil || !same {
+	if err := db.QueryRowContext(ctx, "select a.payload = b.payload and a.payload = c.payload from events a, events b, events c where a.id = 1 and b.id = 2 and c.id = 3").Scan(&same); err != nil || !same {
 		t.Fatalf("written back as %s (%v)", doc, err)
 	}
 	// A date given in a zone east of UTC is its own day, not UTC's.
@@ -128,7 +134,7 @@ func mysqlRun(t *testing.T, dsn string) {
 	}
 	// A rows parameter binds as the JSON MySQL's JSON_TABLE reads.
 	bulkBio, bulkAvatar := "bulk", []byte{0, 0xff, 0xaa}
-	if n, err := (mysqldb.InsertUsersRowsQuery{Users: []mysqldb.InsertUsersRowsUser{{Email: "c@x", Name: "Cy", Bio: &bulkBio, Avatar: bulkAvatar}, {Email: "d@x", Name: "Di"}}}).Run(ctx, db); err != nil || n != 2 {
+	if n, err := (mysqldb.InsertUsersRowsQuery{Users: []mysqldb.InsertUsersRowsUser{{Email: "c@x", Name: "Cy", Bio: &bulkBio, Avatar: bulkAvatar, Role: "admin"}, {Email: "d@x", Name: "Di", Role: "member"}}}).Run(ctx, db); err != nil || n != 2 {
 		t.Fatalf("insert rows: %d %v", n, err)
 	}
 	for email, want := range map[string][]byte{"c@x": bulkAvatar, "d@x": nil} {
@@ -144,7 +150,7 @@ func mysqlRun(t *testing.T, dsn string) {
 		want any
 	}{{tags{"c", mysqldb.InsertUsersRowsTagA}, "a,c"}, {tags{}, ""}, {nil, nil}, {tags{"a", "z"}, "z"}, {tags{"1"}, "1"}, {tags{"a,b"}, "a,b"}} {
 		email := fmt.Sprintf("tags%d@x", i)
-		n, err := mysqldb.InsertUsersRowsQuery{Users: []mysqldb.InsertUsersRowsUser{{Email: email, Name: "T", Tags: c.tags}}}.Run(ctx, db)
+		n, err := mysqldb.InsertUsersRowsQuery{Users: []mysqldb.InsertUsersRowsUser{{Email: email, Name: "T", Tags: c.tags, Role: "member"}}}.Run(ctx, db)
 		if i > 2 {
 			if err == nil || !strings.Contains(err.Error(), fmt.Sprintf("%q", c.want)) {
 				t.Errorf("tags %q: %d %v", c.tags, n, err)
@@ -164,6 +170,18 @@ func mysqlRun(t *testing.T, dsn string) {
 		if _, err := db.ExecContext(ctx, "delete from users where email = ?", email); err != nil {
 			t.Fatal(err)
 		}
+	}
+	// And so does an ENUM's, which MySQL would read a number for as the label at its place.
+	for _, role := range []mysqldb.InsertUsersRowsRole{"1", "", "owner"} {
+		if n, err := (mysqldb.InsertUsersRowsQuery{Users: []mysqldb.InsertUsersRowsUser{{Email: "r@x", Name: "R", Role: role}}}).Run(ctx, db); err == nil || !strings.Contains(err.Error(), fmt.Sprintf("member role: the ENUM has no label %q", role)) {
+			t.Errorf("%d users inserted as %q, %v", n, role, err)
+		}
+		if n, err := (mysqldb.InsertUserQuery{Email: "r@x", Name: "R", Role: mysqldb.InsertUserRole(role)}).Run(ctx, db); err == nil || !strings.Contains(err.Error(), "the ENUM has no label") {
+			t.Errorf("%d users inserted as %q, %v", n, role, err)
+		}
+	}
+	if _, err := (mysqldb.InsertUsersRowsQuery{Users: []mysqldb.InsertUsersRowsUser{{Email: "r@x", Name: "a\xffb", Role: "admin"}}}).Run(ctx, db); err == nil || !strings.Contains(err.Error(), "member name: text that isn't valid UTF-8") {
+		t.Errorf("text that isn't UTF-8 was written, %v", err)
 	}
 	if n, err := (mysqldb.InsertUsersRowsQuery{}).Run(ctx, db); err != nil || n != 0 {
 		t.Fatalf("insert no rows: %d %v", n, err)

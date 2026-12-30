@@ -14,6 +14,9 @@ import (
 	"github.com/reylosql/reylo/go/e2e/pgdb"
 )
 
+// modes are the ways pgx runs a statement. A connection through PgBouncer uses exec or simple.
+var modes = map[string]pgx.QueryExecMode{"cached": pgx.QueryExecModeCacheStatement, "described": pgx.QueryExecModeCacheDescribe, "exec": pgx.QueryExecModeExec, "simple": pgx.QueryExecModeSimpleProtocol}
+
 // asks counts the times a connection is asked how its types order their fields.
 type asks int
 
@@ -52,7 +55,7 @@ func moved(t *testing.T, mode pgx.QueryExecMode, n *asks) pgx.Tx {
 // TestRowsByName passes and reads a table's whole row, and a member of a ::rows parameter, by the names of
 // their fields.
 func TestRowsByName(t *testing.T) {
-	for name, mode := range map[string]pgx.QueryExecMode{"cached": pgx.QueryExecModeCacheStatement, "described": pgx.QueryExecModeCacheDescribe, "exec": pgx.QueryExecModeExec, "simple": pgx.QueryExecModeSimpleProtocol} {
+	for name, mode := range modes {
 		t.Run(name, func(t *testing.T) {
 			ctx, n := t.Context(), asks(0)
 			tx := moved(t, mode, &n)

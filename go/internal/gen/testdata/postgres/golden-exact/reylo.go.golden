@@ -22,6 +22,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5"
@@ -312,13 +313,13 @@ func reyloByName(columns, names []string, targets []any, skip any) ([]any, error
 	return placed, nil
 }
 
-// reyloMember is a member of a row: its value as JSON writes it, and what a null there is: a null of its
-// own, the member left out for its default, or an error.
+// reyloMember is a member of a row, its value as JSON writes it.
 type reyloMember struct {
-	name           string
-	value          any
-	null, optional bool
-	label          string // the composite type whose text the value is
+	name   string
+	value  any
+	null   bool   // whether it may be null
+	absent bool   // whether the row leaves it out, for its column's default
+	label  string // the composite type whose text the value is
 }
 
 // reyloDocument is a ::row(…) or ::rows(…) parameter, which the statement reads from JSON.
@@ -360,21 +361,26 @@ func (d reyloDocument) text(ordered func(label, text string) (*string, error)) (
 		return nil, nil
 	}
 	var b bytes.Buffer
-	json := json.NewEncoder(&b)
-	json.SetEscapeHTML(false)
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	var keys []string // each member's name as JSON has it, the same in every row
 	b.WriteByte('[')
 	for i, row := range d.rows {
 		if i > 0 {
 			b.WriteByte(',')
 		}
 		b.WriteByte('{')
-		comma := ""
-		for _, m := range row {
-			where := func(err error) error {
-				if len(d.rows) > 1 {
-					return fmt.Errorf("%s: row %d: member %s: %w", d.parameter, i+1, m.name, err)
+		first := true
+		for j, m := range row {
+			if len(keys) == j {
+				key, err := json.Marshal(m.name)
+				if err != nil {
+					return nil, err
 				}
-				return fmt.Errorf("%s: member %s: %w", d.parameter, m.name, err)
+				keys = append(keys, string(key)+":")
+			}
+			if m.absent {
+				continue
 			}
 			if text, ok := m.value.(*string); ok && text != nil && m.label != "" && ordered != nil {
 				inOrder, err := ordered(m.label, *text)
@@ -383,24 +389,27 @@ func (d reyloDocument) text(ordered func(label, text string) (*string, error)) (
 				}
 				m.value = inOrder
 			}
-			before := b.Len()
-			b.WriteString(comma)
-			if err := json.Encode(m.name); err != nil {
-				return nil, where(err)
+			if !first {
+				b.WriteByte(',')
 			}
-			b.WriteByte(':')
+			first = false
+			b.WriteString(keys[j])
 			start := b.Len()
-			if err := json.Encode(m.value); err != nil {
-				return nil, where(err)
+			var err error
+			if u, ok := m.value.(reyloUnwritten); ok {
+				err = u.err
+			} else {
+				err = enc.Encode(m.value)
 			}
-			if string(bytes.TrimSpace(b.Bytes()[start:])) == "null" && !m.null {
-				if !m.optional {
-					return nil, where(errors.New("null, which it takes none of"))
-				}
-				b.Truncate(before)
-				continue
+			if err == nil {
+				err = reyloReplaced(b.Bytes()[start:], m.value)
 			}
-			comma = ","
+			if err == nil && !m.null && string(bytes.TrimSpace(b.Bytes()[start:])) == "null" {
+				err = errors.New("null, which it takes none of")
+			}
+			if err != nil {
+				return nil, fmt.Errorf("%s: row %d: member %s: %w", d.parameter, i+1, m.name, err)
+			}
 		}
 		b.WriteByte('}')
 	}
@@ -683,6 +692,43 @@ func reyloReadVector(format int16, src []byte, dst *[]float32) error {
 	}
 	*dst = v
 	return nil
+}
+
+// reyloReplaced says whether the JSON of v has another text than v: encoding/json writes U+FFFD in place of
+// each byte that isn't UTF-8.
+func reyloReplaced(b []byte, v any) error {
+	if !bytes.Contains(b, []byte("\ufffd")) && !bytes.Contains(b, []byte("\\ufffd")) || !reyloInvalid(reflect.ValueOf(v)) {
+		return nil
+	}
+	return errors.New("text that isn't valid UTF-8")
+}
+
+func reyloInvalid(v reflect.Value) bool {
+	switch v.Kind() {
+	case reflect.String:
+		return !utf8.ValidString(v.String())
+	case reflect.Pointer, reflect.Interface:
+		return !v.IsNil() && reyloInvalid(v.Elem())
+	case reflect.Struct:
+		for i := range v.NumField() {
+			if reyloInvalid(v.Field(i)) {
+				return true
+			}
+		}
+	case reflect.Slice:
+		for i := range v.Len() {
+			if reyloInvalid(v.Index(i)) {
+				return true
+			}
+		}
+	case reflect.Map:
+		for _, key := range v.MapKeys() {
+			if reyloInvalid(key) || reyloInvalid(v.MapIndex(key)) {
+				return true
+			}
+		}
+	}
+	return false
 }
 
 // reyloRows names the composite types among a statement's parameters and columns. pgx hands it the
@@ -1098,8 +1144,6 @@ func reyloTextOf[T any](name string) func(T) (*string, error) {
 type reyloUnwritten struct{ err error }
 
 func (u reyloUnwritten) Value() (driver.Value, error) { return nil, u.err }
-
-func (u reyloUnwritten) MarshalJSON() ([]byte, error) { return nil, u.err }
 
 // reyloVectorText writes a vector as the text of its numbers, [1,2.5], or a null for nil.
 func reyloVectorText(v []float32) *string {

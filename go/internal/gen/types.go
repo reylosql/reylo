@@ -31,7 +31,7 @@ type pkg struct {
 	uses       map[string]bool        // helpers reylo.go declares, by name
 	shapes     map[string]string      // the first type declared of each shape a name takes (share)
 	first      map[string]string      // each type that is another's alias, and that other
-	labels     map[string][]EnumValue // each type whose values a row's SET checks, by Go name
+	labels     map[string][]EnumValue // each type of a MySQL ENUM's or SET's labels a statement writes, by Go name
 	composites map[string]*composite  // by Go name
 	imports    map[string]bool        // what the types reylo.go declares import
 	names      map[string]string      // each name the package declares, and what declares it
@@ -46,7 +46,7 @@ func newPkg(name string, t target) *pkg {
 	} else {
 		shared = append(shared, "ErrTooManyRows", "reyloExactlyOne", "reyloCollect", "reyloCloseRows")
 	}
-	shared = append(shared, "reyloParam", "reyloRefused", "reyloMaps", "reyloUnwritten", "reyloComposites", "reyloComposite", "reyloRow", "reyloDatabase", "reyloType", "reyloAt", "reyloColumn", "reyloTypesSQL", "reyloReader", "reyloKey", "reyloAsk", "reyloBuilt", "reyloMember", "reyloRowsOf", "reyloRowOf")
+	shared = append(shared, "reyloParam", "reyloRefused", "reyloMaps", "reyloUnwritten", "reyloComposites", "reyloComposite", "reyloRow", "reyloDatabase", "reyloType", "reyloAt", "reyloColumn", "reyloTypesSQL", "reyloReader", "reyloKey", "reyloAsk", "reyloBuilt", "reyloMember", "reyloRowsOf", "reyloRowOf", "reyloInvalid")
 	for h := range helpers {
 		shared = append(shared, h)
 	}
@@ -303,7 +303,7 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		}
 		// A parameter has the type a column of its schema does, so that a value read goes back in.
 		inner := at
-		inner.inJSON, inner.written, inner.param = true, at.written || at.param, false
+		inner.inJSON, inner.written, inner.param, inner.member = true, at.written || at.param, false, false
 		return m.schemaType(t.Schema, inner)
 	case "unknown":
 		if at.param {
@@ -780,11 +780,15 @@ func enumDecl(e *enum, names map[string]string, by string) string {
 	return b.String()
 }
 
-// labelChecks declares, for each type whose values reyloSetMember checks, the method it asks: here, since a
+// labelChecks declares, for each type whose labels reyloLabel or reyloLabels checks, the method it asks: here, since a
 // type two statements share takes a method once.
 func labelChecks(p *pkg) string {
 	var b strings.Builder
 	for _, name := range slices.Sorted(maps.Keys(p.labels)) {
+		if len(p.labels[name]) == 0 {
+			fmt.Fprintf(&b, "\n// known is true for any label: the database didn't say which there are.\nfunc (label %s) known() bool { return true }\n", name)
+			continue
+		}
 		fmt.Fprintf(&b, "\nfunc (label %s) known() bool {\n\tswitch label {\n\tcase %s:\n\t\treturn true\n\t}\n\treturn false\n}\n", name, quotedValues(p.labels[name]))
 	}
 	return b.String()

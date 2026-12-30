@@ -154,7 +154,7 @@ func TestRowParameterMembers(t *testing.T) {
 		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "bytes"}, Nullable: true}, `[]byte {name: "x", value: reyloArg(r.X, reyloTextOf[[]byte]("bytea")), null: true}`},
 		{"mysql", Codecs{}, Slot{Type: bit(8)}, `uint64 {name: "x", value: r.X}`},
 		{"mysql", Codecs{}, Slot{Type: bit(1), Nullable: true}, `*bool {name: "x", value: r.X, null: true}`},
-		{"mysql", Codecs{}, Slot{Type: set(labels...), Nullable: true}, `[]QX {name: "x", value: reyloSetMember(r.X), null: true}`},
+		{"mysql", Codecs{}, Slot{Type: set(labels...), Nullable: true}, `[]QX {name: "x", value: reyloLabels(r.X), null: true}`},
 		{"mysql", Codecs{}, Slot{Type: set()}, `string {name: "x", value: r.X}`},
 		{"mysql", Codecs{}, Slot{Type: &Type{Kind: "decimal"}}, `string {name: "x", value: r.X}`},
 		{"mysql", Codecs{}, Slot{Type: &Type{Kind: "date"}}, `time.Time {name: "x", value: reyloDayText(r.X)}`},
@@ -164,7 +164,13 @@ func TestRowParameterMembers(t *testing.T) {
 		{"sqlite", Codecs{}, Slot{Type: &Type{Kind: "float"}}, `float64 {name: "x", value: reyloSQLiteReal(&r.X)}`},
 		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "date", Label: "date"}}, `time.Time {name: "x", value: reyloArg(r.X, reyloTextOf[time.Time]("date"))}`},
 		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "union", Label: "inet"}, Nullable: true}, `*netip.Prefix {name: "x", value: reyloArg(r.X, reyloTextOf[*netip.Prefix]("inet")), null: true}`},
-		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "array", Label: "_text", Element: &Slot{Type: &Type{Kind: "string", Label: "text"}, Nullable: true}}, Optional: true}, `*[]string {name: "x", value: reyloArg(r.X, reyloOrNull(reyloFilled(reyloWriteList(reyloTextOf[string]("text"))))), optional: true}`},
+		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "array", Label: "_text", Element: &Slot{Type: &Type{Kind: "string", Label: "text"}, Nullable: true}}, Optional: true}, `*[]string {name: "x", value: reyloFill(r.X), absent: r.X == nil}`},
+		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "array", Label: "_box", Element: &Slot{Type: &Type{Kind: "struct", Label: "box"}, Nullable: true}}}, `[]string {name: "x", value: reyloOrEmpty(r.X)}`},
+		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "array", Label: "_date", Element: &Slot{Type: &Type{Kind: "date", Label: "date"}, Nullable: true}}, Optional: true}, `*[]time.Time {name: "x", value: reyloArg(reyloFill(r.X), reyloOrNull(reyloWriteList(reyloTextOf[time.Time]("date")))), absent: r.X == nil}`},
+		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "decimal", Label: "numeric"}, Optional: true}, `*pgtype.Numeric {name: "x", value: reyloArg(r.X, reyloTextOf[*pgtype.Numeric]("numeric")), absent: r.X == nil}`},
+		{"sqlite", Codecs{}, Slot{Type: &Type{Kind: "bytes"}, Optional: true}, `*[]byte {name: "x", value: reyloHex(reyloFill(r.X)), absent: r.X == nil}`},
+		{"sqlite", Codecs{}, Slot{Type: &Type{Kind: "json", Schema: []byte(`{"type":"array","items":{"type":"string"}}`)}, Optional: true}, `*[]string {name: "x", value: reyloFill(r.X), absent: r.X == nil}`},
+		{"mysql", Codecs{}, Slot{Type: &Type{Kind: "enum", Label: "enum", Of: &Type{Kind: "string"}, Values: labels}}, `QX {name: "x", value: reyloLabel(r.X)}`},
 		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "struct", Label: "public.geo", Fields: []Slot{{Name: "lat", Type: &Type{Kind: "float"}, Nullable: true}}}}, `Geo {name: "x", value: reyloArg(r.X, reyloWriteComposite[Geo]), label: "public.geo"}`},
 		// A type with no Go type of its own goes as its text.
 		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "range", Label: "daterange"}}, `string {name: "x", value: r.X}`},
@@ -189,7 +195,7 @@ func TestRowParameterMembers(t *testing.T) {
 		if got := strings.TrimSpace(field) + " " + member; got != c.want {
 			t.Errorf("%s:\n got %s\nwant %s", c.dialect, got, c.want)
 		}
-		if isSet(c.slot.Type) && !p.uses["reyloSetMember"] != (labelChecks(p) == "") {
+		if isSet(c.slot.Type) && !p.uses["reyloLabels"] != (labelChecks(p) == "") {
 			t.Errorf("the labels' check is\n%s", labelChecks(p))
 		}
 	}

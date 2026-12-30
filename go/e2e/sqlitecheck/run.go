@@ -160,6 +160,19 @@ func Run(t *testing.T, driver string) {
 			t.Fatalf("%s's avatar was written as %x %v, want %x", email, avatar, err, want)
 		}
 	}
+	// A ? member left out takes its column's default, which an empty one isn't.
+	empty, half := []byte(nil), 0.5
+	if n, err := (sqlitedb.InsertFilesQuery{Files: []sqlitedb.InsertFilesFile{{ID: 1}, {ID: 2, Body: &empty, Size: &half}}}).Run(ctx, db); err != nil || n != 2 {
+		t.Fatalf("insert files: %d %v", n, err)
+	}
+	var files string
+	if err := db.QueryRowContext(ctx, "select group_concat(quote(body) || ' ' || size, ', ' order by id) from files").Scan(&files); err != nil || files != "X'00' 1.5, X'' 0.5" {
+		t.Fatalf("files %s %v", files, err)
+	}
+	nan := math.NaN()
+	if _, err := (sqlitedb.InsertFilesQuery{Files: []sqlitedb.InsertFilesFile{{ID: 3, Size: &nan}}}).Run(ctx, db); err == nil || !strings.Contains(err.Error(), "insert_files.sql: parameter :files: row 1: member size: SQLite holds no NaN") {
+		t.Fatalf("a NaN was written, %v", err)
+	}
 	if _, err := (sqlitedb.InsertUserQuery{Email: "a@x", Name: "dup", Role: "admin"}).Run(ctx, db); err == nil {
 		t.Fatal("a duplicate email inserted")
 	}

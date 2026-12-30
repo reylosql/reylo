@@ -12,10 +12,12 @@ import (
 	"errors"
 	"fmt"
 	"iter"
+	"reflect"
 	"slices"
 	"strconv"
 	"strings"
 	"time"
+	"unicode/utf8"
 )
 
 // DBTX is what this package's statements run on: *sql.DB, *sql.Tx and *sql.Conn all have these
@@ -197,13 +199,13 @@ type reyloDiscard struct{}
 
 func (reyloDiscard) Scan(any) error { return nil }
 
-// reyloMember is a member of a row: its value as JSON writes it, and what a null there is: a null of its
-// own, the member left out for its default, or an error.
+// reyloMember is a member of a row, its value as JSON writes it.
 type reyloMember struct {
-	name           string
-	value          any
-	null, optional bool
-	label          string // the composite type whose text the value is
+	name   string
+	value  any
+	null   bool   // whether it may be null
+	absent bool   // whether the row leaves it out, for its column's default
+	label  string // the composite type whose text the value is
 }
 
 // reyloDocument is a ::row(…) or ::rows(…) parameter, which the statement reads from JSON.
@@ -245,21 +247,26 @@ func (d reyloDocument) text(ordered func(label, text string) (*string, error)) (
 		return nil, nil
 	}
 	var b bytes.Buffer
-	json := json.NewEncoder(&b)
-	json.SetEscapeHTML(false)
+	enc := json.NewEncoder(&b)
+	enc.SetEscapeHTML(false)
+	var keys []string // each member's name as JSON has it, the same in every row
 	b.WriteByte('[')
 	for i, row := range d.rows {
 		if i > 0 {
 			b.WriteByte(',')
 		}
 		b.WriteByte('{')
-		comma := ""
-		for _, m := range row {
-			where := func(err error) error {
-				if len(d.rows) > 1 {
-					return fmt.Errorf("%s: row %d: member %s: %w", d.parameter, i+1, m.name, err)
+		first := true
+		for j, m := range row {
+			if len(keys) == j {
+				key, err := json.Marshal(m.name)
+				if err != nil {
+					return nil, err
 				}
-				return fmt.Errorf("%s: member %s: %w", d.parameter, m.name, err)
+				keys = append(keys, string(key)+":")
+			}
+			if m.absent {
+				continue
 			}
 			if text, ok := m.value.(*string); ok && text != nil && m.label != "" && ordered != nil {
 				inOrder, err := ordered(m.label, *text)
@@ -268,24 +275,27 @@ func (d reyloDocument) text(ordered func(label, text string) (*string, error)) (
 				}
 				m.value = inOrder
 			}
-			before := b.Len()
-			b.WriteString(comma)
-			if err := json.Encode(m.name); err != nil {
-				return nil, where(err)
+			if !first {
+				b.WriteByte(',')
 			}
-			b.WriteByte(':')
+			first = false
+			b.WriteString(keys[j])
 			start := b.Len()
-			if err := json.Encode(m.value); err != nil {
-				return nil, where(err)
+			var err error
+			if u, ok := m.value.(reyloUnwritten); ok {
+				err = u.err
+			} else {
+				err = enc.Encode(m.value)
 			}
-			if string(bytes.TrimSpace(b.Bytes()[start:])) == "null" && !m.null {
-				if !m.optional {
-					return nil, where(errors.New("null, which it takes none of"))
-				}
-				b.Truncate(before)
-				continue
+			if err == nil {
+				err = reyloReplaced(b.Bytes()[start:], m.value)
 			}
-			comma = ","
+			if err == nil && !m.null && string(bytes.TrimSpace(b.Bytes()[start:])) == "null" {
+				err = errors.New("null, which it takes none of")
+			}
+			if err != nil {
+				return nil, fmt.Errorf("%s: row %d: member %s: %w", d.parameter, i+1, m.name, err)
+			}
 		}
 		b.WriteByte('}')
 	}
@@ -297,11 +307,49 @@ func (d reyloDocument) text(ordered func(label, text string) (*string, error)) (
 }
 
 // reyloHex is a member's bytes in hexadecimal, which the statement decodes, or nil for a null.
-func reyloHex(v []byte) any {
-	if v == nil {
+func reyloHex[T []byte | *[]byte](v T) any {
+	switch v := any(v).(type) {
+	case []byte:
+		if v != nil {
+			return hex.EncodeToString(v)
+		}
+	case *[]byte:
+		if v != nil {
+			return hex.EncodeToString(*v)
+		}
+	}
+	return nil
+}
+
+// reyloLabel is an ENUM's label. MySQL reads a number that is no label as the label at its place, so one the
+// ENUM doesn't have is an error.
+func reyloLabel[E interface {
+	~string
+	known() bool
+}](label E) any {
+	if !label.known() {
+		return reyloUnwritten{fmt.Errorf("the ENUM has no label %q", label)}
+	}
+	return string(label)
+}
+
+// reyloLabels is a SET's labels, joined by commas, or nil for a null. MySQL reads a number as the labels its
+// bits pick, so one the SET doesn't have is an error.
+func reyloLabels[E interface {
+	~string
+	known() bool
+}](labels []E) any {
+	if labels == nil {
 		return nil
 	}
-	return hex.EncodeToString(v)
+	parts := make([]string, len(labels))
+	for i, label := range labels {
+		if !label.known() {
+			return reyloUnwritten{fmt.Errorf("the SET has no label %q", label)}
+		}
+		parts[i] = string(label)
+	}
+	return strings.Join(parts, ",")
 }
 
 // reyloMicros cuts a time to the microsecond, the finest MySQL holds, which rounds a finer one:
@@ -445,6 +493,43 @@ func reyloReadObject[V any](b []byte, rest *map[string]V, fields map[string]any)
 	return nil
 }
 
+// reyloReplaced says whether the JSON of v has another text than v: encoding/json writes U+FFFD in place of
+// each byte that isn't UTF-8.
+func reyloReplaced(b []byte, v any) error {
+	if !bytes.Contains(b, []byte("\ufffd")) && !bytes.Contains(b, []byte("\\ufffd")) || !reyloInvalid(reflect.ValueOf(v)) {
+		return nil
+	}
+	return errors.New("text that isn't valid UTF-8")
+}
+
+func reyloInvalid(v reflect.Value) bool {
+	switch v.Kind() {
+	case reflect.String:
+		return !utf8.ValidString(v.String())
+	case reflect.Pointer, reflect.Interface:
+		return !v.IsNil() && reyloInvalid(v.Elem())
+	case reflect.Struct:
+		for i := range v.NumField() {
+			if reyloInvalid(v.Field(i)) {
+				return true
+			}
+		}
+	case reflect.Slice:
+		for i := range v.Len() {
+			if reyloInvalid(v.Index(i)) {
+				return true
+			}
+		}
+	case reflect.Map:
+		for _, key := range v.MapKeys() {
+			if reyloInvalid(key) || reyloInvalid(v.MapIndex(key)) {
+				return true
+			}
+		}
+	}
+	return false
+}
+
 // reyloScanFunc is a column's destination in a row's Scan that reads the driver's value itself.
 type reyloScanFunc func(src any) error
 
@@ -511,25 +596,6 @@ func reyloScanOrNil[T any](dst *T, read func(any) (T, error)) sql.Scanner {
 	})
 }
 
-// reyloSetMember is a member's SET, its labels joined by commas, or nil for a null. MySQL drops a label the
-// SET doesn't have there, and reads a number as the labels its bits pick, so such a one is an error.
-func reyloSetMember[E interface {
-	~string
-	known() bool
-}](labels []E) any {
-	if labels == nil {
-		return nil
-	}
-	parts := make([]string, len(labels))
-	for i, label := range labels {
-		if !label.known() {
-			return reyloUnwritten{fmt.Errorf("the SET has no label %q", label)}
-		}
-		parts[i] = string(label)
-	}
-	return strings.Join(parts, ",")
-}
-
 // reyloText is the text a driver gives a value as.
 func reyloText(src any) (string, error) {
 	switch v := src.(type) {
@@ -545,8 +611,6 @@ func reyloText(src any) (string, error) {
 type reyloUnwritten struct{ err error }
 
 func (u reyloUnwritten) Value() (driver.Value, error) { return nil, u.err }
-
-func (u reyloUnwritten) MarshalJSON() ([]byte, error) { return nil, u.err }
 
 // reyloWriteObject writes a struct's fields and the keys of rest as one JSON object.
 func reyloWriteObject[V any](fields any, rest map[string]V) ([]byte, error) {
@@ -569,6 +633,14 @@ func reyloWriteObject[V any](fields any, rest map[string]V) ([]byte, error) {
 		object[key] = value
 	}
 	return json.Marshal(object)
+}
+
+func (label GetUserRole) known() bool {
+	switch label {
+	case "admin", "member":
+		return true
+	}
+	return false
 }
 
 func (label GetUserTag) known() bool {

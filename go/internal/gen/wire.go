@@ -28,9 +28,10 @@ func (m *mapper) wired(t *Type) bool {
 	}
 	e := t.Element.Type
 	// An array of a type the database defines, whose label its schema qualifies, of the one built-in's
-	// pgx leaves out, or of JSON. And one of a Go type pgx doesn't know, which it can't write where it asks the
-	// server for no types, as a connection through PgBouncer has it do.
-	return strings.Contains(e.Label, ".") || e.Label == "macaddr8" || e.Kind == "json" || e.Kind == "uuid" || m.pkg.codec(e) == shopspring || m.wired(e)
+	// pgx leaves out, or of JSON. And one that pgx can't write where it asks the server for no types, as a
+	// connection through PgBouncer has it do: of a Go type it doesn't know, or of time.Time for a date or a time
+	// with no zone, which it takes for an instant there and moves to UTC.
+	return strings.Contains(e.Label, ".") || e.Label == "macaddr8" || e.Kind == "json" || e.Kind == "uuid" || m.pkg.codec(e) == shopspring || (e.Kind == "date" || e.Kind == "datetime") && m.pkg.codec(e) == "time.Time" || m.wired(e)
 }
 
 // civil says whether t is a date or a time read as one of package civil's: a time finer than the database's,
@@ -161,7 +162,7 @@ func (m *mapper) compositeType(t *Type, at place) (string, error) {
 	m.file.imports = m.pkg.imports
 	defer func() { m.file.imports = imports }()
 	// A field is the same type in a parameter as in a column, so that a value read goes back in.
-	at.param = false
+	at.param, at.member = false, false
 	var fields, read, write strings.Builder
 	seen := map[string]string{}
 	c := &composite{label: t.Label, inner: map[string]string{}}
