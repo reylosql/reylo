@@ -299,7 +299,7 @@ The type you write for a field limits its value. A number finer than `total deci
 insert_invoices.sql: parameter :invoices: row 1: member total: it has 3 digits after the point, and its type keeps 2
 ```
 
-A time finer than `sent_at datetime(3)` is cut to it, never rounded up. On MySQL and SQL Server, casts such as `:total::decimal(12, 2)` do the same.
+So is text longer than `tag varchar(4)`, trailing spaces included, and bytes that aren't exactly a `binary(4)`'s four. A time finer than `sent_at datetime(3)` is cut to it, never rounded up. On MySQL and SQL Server, casts such as `:total::decimal(12, 2)` do the same.
 
 For a parameter that takes no null:
 

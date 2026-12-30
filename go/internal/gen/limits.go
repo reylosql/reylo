@@ -49,7 +49,7 @@ func (m *mapper) holds(t *Type) string {
 	if n == 0 || t.Kind != "string" && t.Kind != "bytes" || t.hardware() != "" {
 		return ""
 	}
-	return fmt.Sprintf("%d, %t, %q", n, t.Kind == "bytes" && t.Label == "binary", unit)
+	return fmt.Sprintf("%d, %t, %q", n, t.Kind == "bytes" && t.Size.Exact != nil, unit)
 }
 
 // oneByte says whether a type is Postgres's "char".
