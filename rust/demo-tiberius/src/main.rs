@@ -70,7 +70,8 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let ada = get_user::Query { id: 1 }.run(&mut client).await?.expect("ada");
     let (id, name, email): (i32, &String, &Option<String>) = (ada.id, &ada.name, &ada.email);
     assert_eq!((id, name.as_str(), email.as_deref(), ada.active), (1, "Ada 😀", Some("ada@example.com"), true));
-    assert!(matches!(ada.status, get_user::Status::Active));
+    // Text whatever its CHECK lists, since 'active ' passes that too.
+    assert_eq!(ada.status, "active");
     assert_eq!(ada.token.map(|token| token.to_string()).as_deref(), Some("6f9619ff-8b86-d011-b42d-00c04fc964ff"));
     assert_eq!(ada.created_at, date(2026, 10, 20).at(10, 0, 0, 123_000_000));
     assert!(get_user::Query { id: 99 }.run(&mut client).await?.is_none());
@@ -113,7 +114,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     client.simple_query("if @@trancount > 0 rollback").await?.into_results().await?;
     assert_eq!(get_user::Query { id: added.id }.run(&mut client).await?.map(|user| user.id), None);
 
-    let active: Vec<i32> = with_status::Query { status: with_status::Status::Active, like: "ada%" }.stream(&mut client).map_ok(|row| row.id).try_collect().await?;
+    let active: Vec<i32> = with_status::Query { status: "active", like: "ada%" }.stream(&mut client).map_ok(|row| row.id).try_collect().await?;
     assert_eq!(active, [1]);
 
     let nested = with_orders::Query { id: 1 }.run(&mut client).await?.expect("ada");
@@ -122,7 +123,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!(first.placed_at, order.placed_at);
 
     let id = 2;
-    let bob = query!("select name, email from users where id = @id", id).run(&mut client).await?.expect("bob");
+    let bob = query!("select name, email from users where id = @id").run(&mut client).await?.expect("bob");
     assert_eq!((bob.name.as_str(), bob.email), ("Bob", None));
     println!("tiberius: {} orders, {name}", orders.len());
     Ok(())

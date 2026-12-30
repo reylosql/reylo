@@ -141,10 +141,6 @@ pub mod tiberius {
 compile_error!("reylo's sqlx_0_9 and sqlx_0_8 features are both on: turn on the one of the sqlx the crate runs on, with `default-features = false` for sqlx_0_8");
 #[cfg(not(any(feature = "sqlx_0_9", feature = "sqlx_0_8", feature = "tokio_postgres_0_7", feature = "tiberius_0_13")))]
 compile_error!("reylo needs the feature of the driver the crate runs on: sqlx_0_9 (a default feature), sqlx_0_8, tokio_postgres_0_7 or tiberius_0_13");
-#[cfg(all(feature = "tiberius_0_13", not(feature = "sqlserver")))]
-compile_error!("reylo's tiberius_0_13 feature runs SQL Server's queries: turn the sqlserver feature on");
-#[cfg(all(feature = "sqlserver", not(feature = "tiberius_0_13")))]
-compile_error!("reylo's sqlserver feature runs on tiberius: turn on tiberius_0_13");
 #[cfg(all(feature = "tokio_postgres_0_7", not(feature = "postgres")))]
 compile_error!("reylo's tokio_postgres_0_7 feature runs Postgres's queries: turn the postgres feature on");
 #[cfg(all(any(feature = "mysql", feature = "sqlite"), not(feature = "_sqlx")))]

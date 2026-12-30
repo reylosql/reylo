@@ -70,7 +70,7 @@ cargo add tokio-postgres@0.7
 ```
 
 ```sh tab="tiberius"
-cargo add reylo --no-default-features --features tiberius_0_13,sqlserver,macros,migrate,jiff,uuid
+cargo add reylo --no-default-features --features tiberius_0_13,macros,migrate,jiff,uuid
 cargo add tiberius@0.13 --no-default-features --features tds73,rustls
 ```
 
@@ -80,8 +80,8 @@ Reylo's features choose the driver, the database, and the Rust types the macros 
 features = [
   "sqlx_0_9",      # the default; or "sqlx_0_8"
   "tokio_postgres_0_7",  # in place of sqlx, or beside it
-  "tiberius_0_13",       # for SQL Server
-  "postgres",      # the default; or "mysql", "sqlite", or "sqlserver"
+  "tiberius_0_13",       # for SQL Server, whose feature it is too
+  "postgres",      # the default; or "mysql" or "sqlite"
   "jiff",          # dates and times as jiff's types; or "chrono" or "time"
   "uuid",          # uuid as uuid::Uuid
   "rust_decimal",  # numeric as rust_decimal::Decimal; or "bigdecimal"
@@ -758,7 +758,7 @@ client.simple_query("commit").await?.into_results().await?;
 | `binary`, `varbinary`, `image`, `rowversion` | `Vec<u8>` |
 | `uniqueidentifier` | `Uuid` |
 | `date`, `time`, `datetime2` | `jiff::civil::Date`, `Time`, `DateTime` |
-| `datetimeoffset` | `jiff::Zoned`, in the offset it was written in |
+| `datetimeoffset` | `jiff::ZonedDateTime`, in the offset it was written in |
 | A `for json` subquery | a struct, or a `Vec` of them |
 
 A `money` past 549,755,813,887 is an error, because tiberius reads it as a float. Select it with `cast(x as decimal(19, 4))`.

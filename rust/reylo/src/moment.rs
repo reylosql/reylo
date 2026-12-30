@@ -4,13 +4,13 @@
 
 /// The parts of a date's or a time's text.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
-pub(crate) struct Parts {
+pub struct Parts {
     /// The year, with 0 the one before 1, the month and the day.
-    pub(crate) date: Option<(i32, u8, u8)>,
+    pub date: Option<(i32, u8, u8)>,
     /// The hour, minute, second and nanosecond.
-    pub(crate) clock: Option<(u8, u8, u8, u32)>,
+    pub clock: Option<(u8, u8, u8, u32)>,
     /// The seconds its zone is east of UTC.
-    pub(crate) east: Option<i32>,
+    pub east: Option<i32>,
 }
 
 /// A crate's date or time, made of exactly the parts it has.
@@ -27,7 +27,7 @@ pub(crate) fn number(text: &str, width: usize) -> Option<u32> {
 /// A date's or a time's text as Postgres, MySQL and SQL Server write one: `2026-10-20`, `10:00:00.123456`, both with a
 /// space or a `T` between, a year of more digits, ` BC` after one before the year 1, and an offset of
 /// hours, minutes and seconds.
-#[cfg(any(feature = "postgres", feature = "mysql", feature = "sqlserver"))]
+#[cfg(any(feature = "postgres", feature = "mysql", feature = "tiberius_0_13"))]
 pub(crate) fn iso(text: &str) -> Option<Parts> {
     let (text, bc) = text.strip_suffix(" BC").map_or((text, false), |text| (text, true));
     let (date, clock) = match text.split_once([' ', 'T']) {

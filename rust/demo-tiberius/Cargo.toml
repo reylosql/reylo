@@ -14,7 +14,7 @@ path = "src/main.rs"
 required-features = ["live"]
 
 [dependencies]
-reylo = { workspace = true, features = ["tiberius_0_13", "macros", "sqlserver", "uuid", "jiff", "rust_decimal"] }
+reylo = { workspace = true, features = ["tiberius_0_13", "macros", "uuid", "jiff", "rust_decimal"] }
 tiberius = { version = "0.13", default-features = false, features = ["tds73", "rustls"] }
 tokio = { version = "1", features = ["macros", "net", "rt-multi-thread"] }
 tokio-util = { version = "0.7", features = ["compat"] }

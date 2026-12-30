@@ -472,7 +472,7 @@ fn hex(digits: &str) -> Option<Vec<u8>> {
 }
 
 /// Bytes from their digits in base 64, which MySQL breaks into lines.
-#[cfg(any(feature = "mysql", feature = "sqlserver"))]
+#[cfg(any(feature = "mysql", feature = "tiberius_0_13"))]
 fn base64_bytes(text: &str) -> Option<Vec<u8>> {
     let digits = text.bytes().filter(|b| !b.is_ascii_whitespace() && *b != b'=').map(|b| match b {
         b'A'..=b'Z' => Some(b - b'A'),
@@ -491,7 +491,7 @@ fn base64_bytes(text: &str) -> Option<Vec<u8>> {
 }
 
 /// The dates and times of each crate from their ISO text.
-#[cfg(all(any(feature = "postgres", feature = "mysql", feature = "sqlserver"), any(feature = "chrono", feature = "_time")))]
+#[cfg(all(any(feature = "postgres", feature = "mysql", feature = "tiberius_0_13"), any(feature = "chrono", feature = "_time")))]
 macro_rules! moments {
     ($db:ty, |$parts:ident| $of:expr, $($ty:ty),* $(,)?) => {$(
         impl Text<$db> for $ty {
@@ -1178,7 +1178,7 @@ mod sqlite {
 }
 
 /// What `for json` writes.
-#[cfg(feature = "sqlserver")]
+#[cfg(feature = "tiberius_0_13")]
 mod sqlserver {
     use super::{base64_bytes, SqlServer, Text};
 
@@ -1239,7 +1239,7 @@ mod sqlserver {
         #[cfg(all(feature = "jiff", feature = "tiberius_0_13"))]
         #[test]
         fn an_offset_of_zero_is_utc() {
-            let read = |text: &str| <crate::tds::Zoned<::jiff::Zoned> as Text<SqlServer>>::read(text).map(|at| at.to_string());
+            let read = |text: &str| <crate::tds::Zoned<::jiff::ZonedDateTime> as Text<SqlServer>>::read(text).map(|at| at.to_string());
             assert_eq!(read("2026-10-20T10:00:00.1234567-07:00").as_deref(), Some("2026-10-20T10:00:00.1234567-07:00[-07:00]"));
             assert_eq!(read("2026-10-20T10:00:00Z").as_deref(), Some("2026-10-20T10:00:00+00:00[UTC]"));
         }

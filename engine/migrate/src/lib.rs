@@ -20,6 +20,7 @@
 // Without the `cli` feature, much of what the commands share is used by none of the two that remain.
 #![cfg_attr(not(feature = "cli"), allow(dead_code, unused_imports))]
 
+pub mod asked;
 pub mod cache;
 pub mod catalog;
 pub mod commands;

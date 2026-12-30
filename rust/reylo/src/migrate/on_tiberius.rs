@@ -1,12 +1,12 @@
 //! `reylo::tiberius::migrate!()`: a run on a client the app connected, which it leaves open.
 
 use super::{deployed, Command, Error, Status};
-use futures_util::{future, FutureExt};
+use futures_util::future;
+use reylo_migrate::asked::{self, Ask};
 use reylo_migrate::commands::HostRun;
-use reylo_migrate::db::{Answer, Db, Row, Session};
+use reylo_migrate::db::Row;
 use reylo_migrate::Dialect;
 use tiberius::Client;
-use tokio::sync::{mpsc, oneshot};
 
 /// The project's migrations, its lock and its `schema.sql`, as `reylo::tiberius::migrate!()` compiled them
 /// into the crate.
@@ -56,10 +56,10 @@ impl Migrator {
         let who = rows(client, "select original_login() as name, db_name() as [database]").await.map_err(|e| Error::of(failed(e)))?;
         let who = who.first().ok_or_else(|| Error::new("reylo::tiberius::migrate!(): the server didn't say which database this is".into()))?;
         let options = self.0.options(format!("sqlserver://{}@/{}", who.text("name"), who.text("database")));
-        let (asks, mut asked) = mpsc::channel::<Ask>(1);
+        let (db, mut asked) = asked::session(Dialect::Sqlserver);
         let run = async {
             // Dropped once the run is done, which ends the loop below.
-            let mut db = Db::Host(Box::new(Asks(asks)));
+            let mut db = db;
             let run = match command {
                 Command::Deploy => reylo_migrate::deploy_on_host(&mut db, &options).await,
                 Command::Status => reylo_migrate::status_on_host(&mut db, &options).await,
@@ -71,9 +71,9 @@ impl Migrator {
             run
         };
         let answers = async {
-            while let Some(ask) = asked.recv().await {
-                let answer = ask.on(client).await.map_err(failed);
-                let _ = ask.answer.send(answer);
+            while let Some(ask) = asked.next().await {
+                let answer = answered(client, &ask).await.map_err(failed);
+                ask.answer(answer);
             }
         };
         let (run, ()) = future::join(run, answers).await;
@@ -81,20 +81,11 @@ impl Migrator {
     }
 }
 
-/// A statement of the run's, with where its answer goes. The engine's session is an owned value, where the
-/// client is borrowed, so its statements reach the client through a channel the same future reads.
-struct Ask {
-    sql: String,
-    params: Option<Vec<String>>,
-    answer: oneshot::Sender<Result<Vec<Row>, reylo_migrate::Error>>,
-}
-
-impl Ask {
-    async fn on<S: Stream>(&self, client: &mut Client<S>) -> tiberius::Result<Vec<Row>> {
-        let Some(params) = &self.params else { return rows(client, &self.sql).await };
-        let params: Vec<&dyn tiberius::ToSql> = params.iter().map(|param| param as &dyn tiberius::ToSql).collect();
-        client.execute(self.sql.as_str(), &params).await.map(|_| Vec::new())
-    }
+/// Runs a statement of the run's.
+async fn answered<S: Stream>(client: &mut Client<S>, ask: &Ask) -> tiberius::Result<Vec<Row>> {
+    let Some(params) = &ask.params else { return rows(client, &ask.sql).await };
+    let params: Vec<&dyn tiberius::ToSql> = params.iter().map(|param| param as &dyn tiberius::ToSql).collect();
+    client.execute(ask.sql.as_str(), &params).await.map(|_| Vec::new())
 }
 
 /// The rows of every result set of a batch, each value as text.
@@ -113,35 +104,5 @@ fn failed(e: tiberius::error::Error) -> reylo_migrate::Error {
     match &e {
         tiberius::error::Error::Server(token) => reylo_migrate::Error { message: token.message().to_string(), code: Some(token.code().to_string()), fields: None },
         _ => reylo_migrate::Error { message: e.to_string(), code: None, fields: None },
-    }
-}
-
-/// The run's session, whose every statement is an [`Ask`].
-struct Asks(mpsc::Sender<Ask>);
-
-impl Asks {
-    fn ask(&self, sql: &str, params: Option<&[&str]>) -> Answer<'_, Vec<Row>> {
-        let (answer, answered) = oneshot::channel();
-        let ask = Ask { sql: sql.into(), params: params.map(|params| params.iter().map(|param| param.to_string()).collect()), answer };
-        Box::pin(async move {
-            // What answers is polled beside the run, and outlives it.
-            let _ = self.0.send(ask).await;
-            answered.await.unwrap_or_else(|_| Err(reylo_migrate::Error { message: "the run's connection is gone".into(), code: None, fields: None }))
-        })
-    }
-}
-
-impl Session for Asks {
-    fn dialect(&self) -> Dialect {
-        Dialect::Sqlserver
-    }
-    fn rows<'a>(&'a mut self, sql: &'a str) -> Answer<'a, Vec<Row>> {
-        self.ask(sql, None)
-    }
-    fn exec<'a>(&'a mut self, sql: &'a str) -> Answer<'a, ()> {
-        Box::pin(self.ask(sql, None).map(|answer| answer.map(drop)))
-    }
-    fn exec_with<'a>(&'a mut self, sql: &'a str, params: &'a [&'a str]) -> Answer<'a, ()> {
-        Box::pin(self.ask(sql, Some(params)).map(|answer| answer.map(drop)))
     }
 }

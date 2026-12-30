@@ -187,7 +187,9 @@ impl Dialect {
 
     /// The build's error for a database whose feature is off.
     fn off(self) -> String {
-        format!("the database URL names {}, and reylo's {} feature is off: turn it on in Cargo.toml, as `reylo = {{ version = \"…\", features = [\"{}\"] }}`", self.title(), self.name(), self.name())
+        // SQL Server's is its driver's.
+        let feature = if self == Dialect::Sqlserver { "tiberius_0_13" } else { self.name() };
+        format!("the database URL names {}, and reylo's {feature} feature is off: turn it on in Cargo.toml, as `reylo = {{ version = \"…\", features = [\"{feature}\"] }}`", self.title())
     }
 
     fn title(self) -> &'static str {
