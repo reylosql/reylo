@@ -954,15 +954,15 @@ test("MySQL: each type's value goes back in as a member as `.run()` returned it,
     const root = memberProject("", "mysql2");
     // ON DUPLICATE KEY UPDATE reads each member as its column does, and a member left out or null is NULL.
     const vec = Number.parseInt(v) >= 9;
-    await own.db.query(`create table kept (id int primary key, bits bit(12), at point, tags set('a','b')${vec ? ", emb vector(3)" : ""})`);
-    const columns = `id int not null, bits bit(12), at point, tags set('a','b')${vec ? ", emb vector(3)" : ""}`;
-    const upsert = await built(root, own.url, "upsert", `insert into kept :r::rows(${columns}) as n on duplicate key update bits = n.bits, at = n.at, tags = n.tags${vec ? ", emb = n.emb" : ""}`);
+    await own.db.query(`create table kept (id int primary key, bits bit(12), at point, tags set('a','b'), var varbinary(8), pad binary(3), big blob, txt varchar(8) character set binary${vec ? ", emb vector(3)" : ""})`);
+    const columns = `id int not null, bits bit(12), at point, tags set('a','b'), var varbinary(8), pad binary(3), big blob, txt varchar(8) character set binary${vec ? ", emb vector(3)" : ""}`;
+    const upsert = await built(root, own.url, "upsert", `insert into kept :r::rows(${columns}) as n on duplicate key update bits = n.bits, at = n.at, tags = n.tags, var = n.var, pad = n.pad, big = n.big, txt = n.txt${vec ? ", emb = n.emb" : ""}`);
     const point = (x: number) => { const bytes = new Uint8Array(25), at = new DataView(bytes.buffer); bytes[4] = 1; bytes[5] = 1; at.setFloat64(9, x, true); at.setFloat64(17, 2, true); return bytes; };
-    const given = (id: number, x: number) => ({ id, bits: Uint8Array.of(0x0a, 0xa0 + x), at: point(x), tags: new Set(["b"]), ...(vec ? { emb: [x, 0.5, -1] } : {}) });
+    const given = (id: number, x: number) => ({ id, bits: Uint8Array.of(0x0a, 0xa0 + x), at: point(x), tags: new Set(["b"]), var: Uint8Array.of(0, 255, x), pad: Uint8Array.of(x, 0, 1), big: new Uint8Array(), txt: Uint8Array.of(0xaa), ...(vec ? { emb: [x, 0.5, -1] } : {}) });
     await on(own.db).run(upsert, { r: [given(1, 1), given(2, 2)] });
-    await on(own.db).run(upsert, { r: [given(1, 7), { ...given(2, 2), bits: null, at: null, tags: null, ...(vec ? { emb: null } : {}) }] });
-    const kept = await own.rows(`select id, hex(bits) as bits, st_astext(at) as at, cast(tags as char) as tags${vec ? ", vector_to_string(emb) as emb" : ""} from kept order by id`);
-    assert.deepEqual(kept, [{ id: 1, bits: "AA7", at: "POINT(7 2)", tags: "b", ...(vec ? { emb: "[7.00000e+00,5.00000e-01,-1.00000e+00]" } : {}) }, { id: 2, bits: null, at: null, tags: null, ...(vec ? { emb: null } : {}) }]);
+    await on(own.db).run(upsert, { r: [given(1, 7), { ...given(2, 2), bits: null, at: null, tags: null, var: null, pad: null, big: null, txt: null, ...(vec ? { emb: null } : {}) }] });
+    const kept = await own.rows(`select id, hex(bits) as bits, st_astext(at) as at, cast(tags as char) as tags, hex(var) as var, hex(pad) as pad, hex(big) as big, hex(txt) as txt${vec ? ", vector_to_string(emb) as emb" : ""} from kept order by id`);
+    assert.deepEqual(kept, [{ id: 1, bits: "AA7", at: "POINT(7 2)", tags: "b", var: "00FF07", pad: "070001", big: "", txt: "AA", ...(vec ? { emb: "[7.00000e+00,5.00000e-01,-1.00000e+00]" } : {}) }, { id: 2, bits: null, at: null, tags: null, var: null, pad: null, big: null, txt: null, ...(vec ? { emb: null } : {}) }]);
     // A vector longer than its member stores no row, whatever its place, its write's mode and the language that sent it: the statement refuses what TypeScript's own check would.
     if (vec) {
       await own.db.query("create table long_ones (id int primary key, emb vector(3))");
