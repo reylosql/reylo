@@ -15,7 +15,7 @@ export type Pass = { param?: string | { jiff: string; chrono: string }; member?:
  * GeoJSON (`geojson`), and `kept` is SQL over the column for a value the
  * database itself writes otherwise there, `{json}` the kind of JSON.
  */
-export type Case = { type: string; values: string[]; pass?: Pass; check?: string; text?: string; without?: ("param" | "member")[]; shown?: string[]; through?: string; schemaless?: true; from?: string; within?: string[]; built?: "text" | "geojson"; kept?: string };
+export type Case = { type: string; values: string[]; pass?: Pass; check?: string; text?: string; without?: ("param" | "member" | "cast")[]; shown?: string[]; through?: string; schemaless?: true; from?: string; within?: string[]; built?: "text" | "geojson"; kept?: string };
 
 const everyByte = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0")).join("");
 /** Text is borrowed in a parameter, and owned in a row. */
@@ -170,6 +170,15 @@ export const mysql: Record<string, Case> = {
   varchar_bin: { type: "varchar(20) collate utf8mb4_bin", values: ["'Ab'"], text: hex, pass: text },
   varchar_latin1: { type: "varchar(20) character set latin1", values: ["'é'"], text: hex, pass: text },
   text_ascii: { type: "text character set ascii", values: ["'ab'"], text: hex, pass: text },
+  decimal_6_2: { type: "decimal(6,2)", from: "decimal(65,30)", values: ["'1.5'", "'-9999.99'", "'1.505'", "'10000'"], within: ["1.50", "-9999.99", "", ""] },
+  decimal_bare: { type: "decimal", from: "decimal(65,30)", values: ["'9999999999'", "'0.5'"], within: ["9999999999", ""] },
+  datetime_3: { type: "datetime(3)", from: "datetime(6)", values: ["'2026-12-31 23:59:59.9996'", "'1999-12-31 23:59:59.999999'"], within: ["2026-12-31 23:59:59.999", "1999-12-31 23:59:59.999"] },
+  // As a member it keeps whole seconds, and as a cast all six digits.
+  datetime_bare: { type: "datetime", from: "datetime(6)", values: ["'2026-12-31 23:59:59.9996'"], within: ["2026-12-31 23:59:59"], without: ["cast"] },
+  timestamp_3: { type: "timestamp(3)", from: "timestamp(6)", values: ["'2026-12-31 23:59:59.9996'"], within: ["2026-12-31 23:59:59.999"], without: ["cast"] },
+  // MySQL reads the text 10:05:20 as a date where it takes it for one.
+  time_3: { type: "time(3)", from: "time(6)", values: ["'-23:59:59.9996'", "'-00:00:00.0009'", "'10:05:20'"], within: ["-23:59:59.999", "00:00:00.000", "10:05:20.000"] },
+  time_bare: { type: "time", from: "time(6)", values: ["'10:05:20.9'"], within: ["10:05:20"] },
 };
 
 export const sqlite: Record<string, Case> = {

@@ -4,7 +4,7 @@
 // statement uses.
 import { decodeCodec, decodePlan, encodePlan, type Codec, type Libraries, type Plan } from "./codecs.ts";
 import type { Dialect } from "./definition.ts";
-import type { EngineType, JsonSchema } from "./engine-type.ts";
+import { cutTime, type EngineType, type JsonSchema } from "./engine-type.ts";
 import { cloneJson, validate, withDefaults, type describes, type Format } from "./json-schema.ts";
 import type { Check } from "./checks.ts";
 import { prepareRows, rowsOf, variant, type Members, type Structured } from "./rows.ts";
@@ -85,18 +85,12 @@ export const rowsWriter = (dialect: Dialect, type: EngineType, members: Members,
   };
 };
 
-/** The text of a time cut to the digits a MySQL cast keeps, which would round it, the last moment of a day up to the next: none in a `time`, and 6 in a `datetime`, unless the cast says how many. */
-const cutTo = (cast: string, text: string): string => {
-  const [, type, digits = type === "time" ? 0 : 6] = /^(time|datetime|timestamp)(?:\s*\(\s*(\d+)\s*\))?$/.exec(cast) ?? [];
-  return type === undefined ? text : text.replace(/\.(\d+)(?=\s*$)/, (_, part: string) => (+digits === 0 ? "" : `.${part.slice(0, +digits)}`));
-};
-
-/** A parameter cast with `::` on a database whose own cast changes a value it can't read, checked against the type as written. */
+/** A parameter cast with `::` on a database whose own cast changes a value it can't read, checked against the type as written, and a time finer than it cut to it. */
 export const castWriter = (dialect: Dialect, check: Check, cast: string, type: EngineType, write?: Write): Write => (v, name, bound) => {
   if (v !== null && v !== undefined)
     check(type, cast, v, dialect, (message) => {
       throw new ParameterError(`Parameter "${name}" ${message}`);
     });
-  if (dialect === "mysql" && typeof v === "string") v = cutTo(cast, v);
+  if (typeof v === "string") v = cutTime(type, v);
   return write ? write(v, name, bound) : v;
 };

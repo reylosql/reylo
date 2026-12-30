@@ -948,7 +948,7 @@ fn descriptor(ty: &Ty, declared: Option<&str>, computed: bool, exact: bool) -> T
             (None, "blob") => Type::bytes(),
             (None, "numeric") => stored("numeric").named("NUMERIC"),
             // A number SQLite computes from what may be either, named by no declared type.
-            (None, "number") => Type::union(vec![int64(), real()]),
+            (None, "number") => reylo_engine_core::structured::sqlite_number(),
             _ => Type::unknown(),
         },
         Ty::Object { .. } | Ty::List { .. } | Ty::Tuple { .. } | Ty::Record { .. } | Ty::Choice { .. } => Type::json_of(crate::types::Slot::non_null(content(ty))),

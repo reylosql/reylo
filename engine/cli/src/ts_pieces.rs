@@ -547,10 +547,10 @@ fn declared(input: &Value) -> Option<String> {
     Some(
         match name.as_str() {
             "decimal" | "numeric" => json!([name, t["precision"].as_u64().unwrap_or(18), t["max_scale"].as_u64().unwrap_or(0)]),
-            // A time held to its type is marked 2.
+            // A time held to its type is marked 2, but for a cast one, which its writer has cut to it.
             "time" | "datetime2" | "datetimeoffset" | "datetime" | "smalldatetime" => {
                 let digits = (!name.ends_with("datetime")).then(|| scale().to_string());
-                return sparse(vec![Some(js_string(&name)), digits, None, (!input["bindLength"].is_null()).then(|| "2".to_string())]);
+                return sparse(vec![Some(js_string(&name)), digits, None, (!input["bindLength"].is_null() && input["cast"].is_null()).then(|| "2".to_string())]);
             }
             // A name is an nvarchar, and a JSON parameter its text, which the statement reads as an nvarchar(max).
             "sysname" | "nchar" | "nvarchar" | "char" | "varchar" | "binary" | "varbinary" => {

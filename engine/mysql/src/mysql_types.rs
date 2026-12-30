@@ -102,8 +102,22 @@ pub(crate) fn labels(column_type: &str) -> Option<Vec<String>> {
 /// prepare's describe of the expansion's JSON_TABLE column says less: a BIT, of no known type where
 /// a derived table computes it ([`crate::mysql`]), a truth value (`bool`, `boolean`, `tinyint(1)`),
 /// which it describes as a TINYINT, an ENUM and a SET, which it describes as text without their
-/// labels, and a VECTOR and a geometry, which JSON_TABLE has no column of. None for every other type.
+/// labels, a VECTOR and a geometry, which JSON_TABLE has no column of, and a decimal's precision and
+/// scale and the digits a time keeps after its seconds, which it leaves out. A cast's type is read by
+/// the same names, since the prepare says a DATETIME of the parameter of one to a TIME. None for every
+/// other type.
 pub(crate) fn member_type(written: &str) -> Option<Type> {
+    let named = crate::structured::mysql_type(written);
+    let (base, limits) = named.split_once('(').unwrap_or((&named, ""));
+    let limits: Vec<u32> = limits.split([',', ')']).map_while(|n| n.parse().ok()).collect();
+    let kept = limits.first().copied().unwrap_or(0);
+    match (base, limits.as_slice()) {
+        ("decimal", &[precision, scale]) => return Some(decimal().with_scale(precision, scale as i32)),
+        ("datetime", _) => return Some(datetime().with_digits(kept)),
+        ("timestamp", _) => return Some(of(7, 0, 0, None).with_digits(kept)),
+        ("time", _) => return Some(time().with_digits(kept)),
+        _ => {}
+    }
     let t: String = written.chars().filter(|c| !c.is_ascii_whitespace()).collect::<String>().to_ascii_lowercase();
     if t == "bit" {
         return Some(bits(Some(1)));
@@ -302,38 +316,11 @@ pub(crate) fn declared(ty: Type, c: &MysqlColumn, charset: Option<&str>) -> Type
 }
 
 /// A DATETIME, a TIMESTAMP or a TIME with the fractional digits the prepare reports, a stored column's or an
-/// expression's alike, since the server writes a value's text with as many: one of p digits ticks by 10^-p, and
-/// a `TIMESTAMP`'s latest value is cut to them (`2038-01-19T03:14:07.999Z` at 3).
+/// expression's alike, since the server writes a value's text with as many.
 pub(crate) fn timed(ty: Type, c: &MysqlColumn) -> Type {
-    let Some(digits) = c.decimals.filter(|&d| d <= 6) else { return ty };
-    let kind = match ty.kind {
-        Kind::DateTime(dt) => Kind::DateTime(DateTimeType { tick: Some(tick(digits)), ..dt }),
-        Kind::Instant(instant) => Kind::Instant(InstantType { tick: Some(tick(digits)), bounds: Bounds { max: instant.bounds.max.map(|max| cut(&max, digits)), ..instant.bounds }, ..instant }),
-        Kind::Duration(duration) => Kind::Duration(DurationType { tick: Some(tick(digits)), ..duration }),
-        kind => kind,
-    };
-    Type { kind, ..ty }
-}
-
-/// The smallest step of a time of `digits` fractional digits, in lowest terms: `"1/1000"` for 3,
-/// `"1"` for none.
-fn tick(digits: u32) -> String {
-    match digits {
-        0 => "1".to_string(),
-        d => format!("1/{}", 10u64.pow(d)),
-    }
-}
-
-/// An instant's text with its fraction cut to `digits` (`2038-01-19T03:14:07.999999Z` to
-/// `…07.999Z` at 3, `…07Z` at 0).
-fn cut(text: &str, digits: u32) -> String {
-    match text.split_once('.') {
-        Some((whole, fraction)) => {
-            let zone = fraction.trim_start_matches(|c: char| c.is_ascii_digit());
-            let kept = &fraction[..(digits as usize).min(fraction.len() - zone.len())];
-            if kept.is_empty() { format!("{whole}{zone}") } else { format!("{whole}.{kept}{zone}") }
-        }
-        None => text.to_string(),
+    match c.decimals.filter(|&d| d <= 6) {
+        Some(digits) => ty.with_digits(digits),
+        None => ty,
     }
 }
 
@@ -513,6 +500,24 @@ mod tests {
         assert_eq!(label(member_type("ENUM('a')")), Some("enum".into()));
         assert_eq!(member_type("enum('new','done') character set utf8mb4"), Some(enumeration(Some(vec!["new".into(), "done".into()]))));
         assert_eq!(member_type("SET('a', 'b') collate utf8mb4_bin"), Some(set_of(Some(vec!["a".into(), "b".into()]))));
+        // A decimal's precision and scale, and a time's digits, as a column of the type has them.
+        let states = |written: &str| {
+            let t = serde_json::to_value(member_type(written).unwrap()).unwrap();
+            (t["label"].as_str().unwrap().to_string(), ["precision", "max_scale", "tick", "max"].iter().filter_map(|k| t.get(*k)).map(|v| v.to_string().replace('"', "")).collect::<Vec<_>>().join(" "))
+        };
+        for (written, label, limits) in [
+            ("DECIMAL(12, 2)", "decimal", "12 2"),
+            ("numeric(5) unsigned", "decimal", "5 0"),
+            ("dec", "decimal", "10 0"),
+            ("datetime", "datetime", "1"),
+            ("DATETIME (3)", "datetime", "1/1000"),
+            ("timestamp(6)", "timestamp", "1/1000000 2038-01-19T03:14:07.999999Z"),
+            ("timestamp(3)", "timestamp", "1/1000 2038-01-19T03:14:07.999Z"),
+            ("timestamp", "timestamp", "1 2038-01-19T03:14:07Z"),
+            ("time(1)", "time", "1/10 PT838H59M59S"),
+        ] {
+            assert_eq!(states(written), (label.to_string(), limits.to_string()), "{written}");
+        }
         for vector in ["vector", "VECTOR (3)"] {
             assert_eq!(member_type(vector), Some(Type::array(Slot::non_null(Type::single())).named("vector")), "{vector}");
         }

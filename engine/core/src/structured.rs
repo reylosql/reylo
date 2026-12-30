@@ -60,7 +60,7 @@ use crate::api::{Analysis, Describe, Diagnostic, Scope, UpdateRead};
 use crate::dialect::Dialect;
 use crate::host::{as_bool, as_str, Host, Lazy};
 use crate::lex;
-use crate::types::{Field, IntegerType, Kind, Slot, Type};
+use crate::types::{Field, FloatType, IntegerType, Kind, Slot, Type};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -209,6 +209,13 @@ fn sqlite_cast(written: &str) -> Option<&'static str> {
         ("BLOB", base) if base != "blob" => None,
         (t, _) => Some(t),
     }
+}
+
+/// What SQLite's `CAST(… AS NUMERIC)` keeps of the value it is given: an integer or a float. Text and
+/// bytes it reads as the number they begin with, `'abc'` as 0.
+pub fn sqlite_number() -> Type {
+    let real = FloatType { exponent_bits: 11, mantissa_bits: 52, infinity: true, ..FloatType::default() };
+    Type::union(vec![Type::integer(64), Type::new(Kind::Float(real))])
 }
 
 /// The server's version, which names MariaDB, and the database's character set and collation.
@@ -530,6 +537,7 @@ fn cast_around(written: &str, dialect: Dialect, spot: Spot, server: &Server) -> 
     match base {
         b if integer_type(b) && b.ends_with("unsigned") => cast("UNSIGNED"),
         b if integer_type(b) => cast("SIGNED"),
+        "real" | "float4" | "float8" | "double" | "double precision" | "date" if !modifiers.is_empty() => Err(format!("{db}'s CAST to `{base}` takes no digits: write `::{base}`, not `::{written}`.")),
         "numeric" | "decimal" | "dec" | "fixed" => cast(&format!("DECIMAL{modifiers}")),
         "float" if !modifiers.is_empty() => cast(if single_float(written, modifiers)? { "FLOAT" } else { "DOUBLE" }),
         // A bare `float` is Postgres's double precision, MySQL's DOUBLE.
@@ -542,7 +550,8 @@ fn cast_around(written: &str, dialect: Dialect, spot: Spot, server: &Server) -> 
         // and the run time still checks the value is a string that fits.
         b if mysql_text(b) => Ok(None),
         "date" => cast("DATE"),
-        "time" => cast(&format!("TIME{modifiers}")),
+        // MySQL takes the parameter of a cast to TIME for a DATETIME, and reads the text `10:05:20` as a date.
+        "time" => Ok(Some(("CAST(CAST(".to_string(), format!(" AS CHAR) AS TIME{modifiers})")))),
         "timestamp" | "datetime" => cast(&if modifiers.is_empty() { "DATETIME(6)".to_string() } else { format!("DATETIME{modifiers}") }),
         // MariaDB has no `CAST(… AS JSON)`; JSON_COMPACT() reads the text as JSON.
         "json" | "jsonb" if server.mariadb => Ok(Some(("JSON_COMPACT(".to_string(), ")".to_string()))),
@@ -587,6 +596,10 @@ fn sqlserver_cast(written: &str) -> Result<Option<(String, String)>, String> {
     };
     let sized = |name: &str, default: &str| cast(&format!("{name}{}", if modifiers.is_empty() { default } else { modifiers }));
     match base {
+        "datetime" | "smalldatetime" if !modifiers.is_empty() => Err(format!("SQL Server's `{base}` takes no precision: write `::datetime2{modifiers}`, or `::{base}`.")),
+        "tinyint" | "smallint" | "int2" | "int" | "int4" | "integer" | "bigint" | "int8" | "money" | "smallmoney" | "date" | "uniqueidentifier" | "uuid" | "real" | "float4" | "float8" | "double" | "double precision" | "bit" | "bool" | "boolean" | "text" | "ntext" if !modifiers.is_empty() => {
+            Err(format!("SQL Server's cast to `{base}` takes no length or precision: write `::{base}`, not `::{written}`."))
+        }
         "tinyint" => cast("tinyint"),
         "smallint" | "int2" => cast("smallint"),
         "int" | "int4" | "integer" => cast("int"),
@@ -2179,6 +2192,22 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
                 if let Some(integer) = written_integer(&cast.written).filter(|_| dialect == Dialect::Mysql) {
                     p.ty = integer;
                 }
+                // Nor does it say what a decimal or a time is cast to, and MariaDB's says nothing.
+                // A window frame's bound is the bare placeholder, of the type written.
+                let to = match &cast.around {
+                    Some((_, after)) => after.rsplit_once(" AS ").and_then(|(_, to)| to.strip_suffix(')')),
+                    None => Some(cast.written.as_str()),
+                };
+                if let Some(ty) = to.filter(|_| dialect == Dialect::Mysql).and_then(declared) {
+                    p.ty = ty;
+                }
+                if dialect == Dialect::Sqlite && sqlite_cast(&cast.written) == Some("NUMERIC") {
+                    p.ty = sqlite_number();
+                }
+                // SQL Server's CAST rounds a time finer than its type, so the parameter is held to it.
+                if dialect == Dialect::Sqlserver {
+                    p.bind_length = p.bind_length.or_else(|| p.ty.second_digits());
+                }
                 // SQLite's `json(?)` takes JSON text, and the parameter is a JSON value, written
                 // as its text as every MySQL and SQLite JSON parameter is.
                 // MariaDB's JSON_COMPACT(?) takes it as text too, and SQL Server's nvarchar(max).
@@ -2224,6 +2253,8 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
                         let ty = if dialect == Dialect::Mysql { mysql_type(&m.ty) } else { m.ty.clone() };
                         Type::bytes().named(ty.split('(').next().unwrap_or(&ty).trim())
                     }
+                    // Written to its column a member is bound as it is, and read anywhere else it is cast.
+                    None if dialect == Dialect::Sqlite && f.table.is_none() && sqlite_cast(&m.ty) == Some("NUMERIC") => sqlite_number(),
                     None => declared(&m.ty).or_else(|| probe.columns.get(k).map(|c| c.ty.clone())).unwrap_or_else(Type::unknown),
                 },
                 nullable: !m.not_null,
@@ -2777,7 +2808,7 @@ fn modifiers(written: &str) -> String {
 
 /// A MySQL type in one spelling: `integer` is `int`, `boolean` is `tinyint(1)`, `numeric` is
 /// `decimal(10,0)`, an integer's display width (but `tinyint(1)`'s) and a fraction of `(0)` go.
-fn mysql_type(written: &str) -> String {
+pub fn mysql_type(written: &str) -> String {
     let mut t: String = written.to_ascii_lowercase().split_whitespace().collect::<Vec<_>>().join(" ");
     t = t.replace(" (", "(").replace("( ", "(").replace(" )", ")").replace(", ", ",").replace(" ,", ",");
     for (from, to) in [("character varying", "varchar"), ("char varying", "varchar"), ("double precision", "double"), ("character", "char"), ("integer", "int"), ("numeric", "decimal"), ("fixed", "decimal"), ("geometrycollection", "geomcollection")] {
@@ -2807,6 +2838,10 @@ fn mysql_type(written: &str) -> String {
                 t = format!("decimal({p},0){tail}");
             }
         }
+    }
+    // A precision of 0 is the default one.
+    if let Some(tail) = t.strip_prefix("decimal(0,0)") {
+        t = format!("decimal(10,0){tail}");
     }
     for int in ["tinyint", "smallint", "mediumint", "int", "bigint"] {
         if let Some(rest) = t.strip_prefix(&format!("{int}(")) {
@@ -3384,12 +3419,25 @@ mod tests {
     }
 
     #[test]
+    fn a_cast_keeps_the_digits_it_is_written_with_or_says_the_type_takes_none() {
+        let to = |written: &str, dialect: Dialect| cast_around(written, dialect, Spot::Expression, &Server::default()).map(|around| around.map(|(_, after)| after));
+        assert_eq!(to("datetime2(3)", Dialect::Sqlserver), Ok(Some(" AS datetime2(3))".into())));
+        assert_eq!(to("datetime", Dialect::Sqlserver), Ok(Some(" AS datetime)".into())));
+        assert_eq!(to("datetime(3)", Dialect::Sqlserver), Err("SQL Server's `datetime` takes no precision: write `::datetime2(3)`, or `::datetime`.".into()));
+        assert_eq!(to("int(11)", Dialect::Sqlserver), Err("SQL Server's cast to `int` takes no length or precision: write `::int`, not `::int(11)`.".into()));
+        assert_eq!(to("datetime(3)", Dialect::Mysql), Ok(Some(" AS DATETIME(3))".into())));
+        assert_eq!(to("time(3)", Dialect::Mysql), Ok(Some(" AS CHAR) AS TIME(3))".into())));
+        assert_eq!(to("double(8,2)", Dialect::Mysql), Err("MySQL's CAST to `double` takes no digits: write `::double`, not `::double(8,2)`.".into()));
+    }
+
+    #[test]
     fn types_compare_in_one_spelling() {
         assert_eq!(mysql_type("INTEGER"), "int");
         assert_eq!(mysql_type("int(11)"), "int");
         assert_eq!(mysql_type("bigint(20) unsigned"), "bigint unsigned");
         assert_eq!(mysql_type("boolean"), "tinyint(1)");
         assert_eq!(mysql_type("tinyint(1)"), "tinyint(1)");
+        assert_eq!((mysql_type("numeric(0)"), mysql_type("DECIMAL (0, 0) unsigned")), ("decimal(10,0)".into(), "decimal(10,0) unsigned".into()));
         assert_eq!(mysql_type("bit"), "bit(1)");
         assert_eq!(mysql_type("BIT (8)"), "bit(8)");
         assert_eq!(mysql_type("GeometryCollection"), "geomcollection");

@@ -44,7 +44,7 @@ const setup: string[] = [];
 for (const [k, c] of Object.entries(cases)) {
   setup.push(`create table t_${k} (id int primary key, v ${columnOf(c)})`);
   if (dialect === "postgres") setup.push(`create type pair_${k} as (n int, v ${c.type})`, `create table p_${k} (id int primary key, pair pair_${k} not null)`);
-  else setup.push(`create table w_${k} (id integer primary key ${dialect === "mysql" ? "auto_increment" : ""}, v ${columnOf(c)})`);
+  else setup.push(`create table w_${k} (id integer primary key ${dialect === "mysql" ? "auto_increment" : ""}, v ${columnOf({ ...c, from: undefined })})`);
   c.values.forEach((value, i) => {
     setup.push(`insert into t_${k} values (${i + 1}, ${dialect === "postgres" ? `${quote(value)}::${c.from ?? c.type}` : value})`);
     if (dialect === "postgres" && !c.from) setup.push(`insert into p_${k} select id, row(1, v)::pair_${k} from t_${k} where id = ${i + 1}`);
@@ -71,10 +71,15 @@ const statements = new Map<string, string>();
 for (const [k, c] of Object.entries(cases)) {
   const add = (place: string, sql: string) => statements.set(`${k}_${place}`, sql);
   if (c.from) {
-    add("source", `select v from t_${k} where id = :id::int`);
-    add("record_member", `select ((input.pair).v)::text as text from :input::row(pair pair_${k} not null) as input`);
-    add("member", `select v::text as text from :input::row(v ${c.type} not null)`);
-    add("member_array", `select v[1]::text as text from :input::row(v ${c.type}[] not null)`);
+    add("source", `select v from t_${k} where id = :id${dialect === "postgres" ? "::int" : ""}`);
+    if (dialect === "postgres") {
+      add("record_member", `select ((input.pair).v)::text as text from :input::row(pair pair_${k} not null) as input`);
+      add("member", `select v::text as text from :input::row(v ${c.type} not null)`);
+      add("member_array", `select v[1]::text as text from :input::row(v ${c.type}[] not null)`);
+    } else {
+      add("member", `insert into w_${k} (v) select v from :input::row(v ${c.type} not null)`);
+      if (!c.without?.includes("cast")) add("cast", `insert into w_${k} (v) values (:v::${c.type})`);
+    }
   } else if (dialect === "postgres") {
     add("column", `select v, v::text || '' as text from t_${k} where id = :id::int`);
     if (c.through) add("through", `select ${c.through} as v, v::text || '' as text from t_${k} where id = :id::int`);
@@ -148,13 +153,13 @@ for (const [k, c] of Object.entries(cases)) {
   // What the database has for the value, and for what each parameter makes of a Rust value `v` of it.
   const textOf = (v: string) => (dialect === "postgres" ? `${v}::text` : `cast(${dialect === "sqlite" ? `typeof(${v}) || ' ' || quote(${v})` : (c.text ?? "v").replace(/\bv\b/g, () => v)} as ${dialect === "mysql" ? "char" : "text"})`);
   const text = textOf("v");
-  const stored = (done: string) => `match ${done} { Ok(_) => same(&text, sqlx::query_scalar(${literal(`select ${text} from w_${k} order by id desc limit 1`)}).fetch_one(db).await), Err(e) => Err(e.to_string()) }`;
   const check = c.from ? "fits" : "same";
+  const stored = (done: string) => `match ${done} { Ok(_) => ${check}(&text, sqlx::query_scalar(${literal(`select ${text} from w_${k} order by id desc limit 1`)}).fetch_one(db).await), Err(e) => ${c.from ? "fits(&text, Err(e))" : "Err(e.to_string())"} }`;
   const input = (place: string, member: string) => one(place, `input: ${at(place)}::Input { ${member} }`);
   const pair = (v: string) => `${check}(&text, ${input("record_member", `pair: ${at("record_member")}::Pair${pascal(k)} { n: Some(1), v: Some(${v}) }`)}.map(|r| r.map(|r| r.text.text()).text()))`;
   const writers: Record<string, string> = dialect === "postgres"
     ? { param: `same(&text, ${one("param", `v: ${param}`)}.map(|r| r.text.text()))`, member: `${check}(&text, ${input("member", `v: ${member}`)}.map(|r| r.map(|r| r.text.text()).text()))`, record_member: pair(member), member_array: `${check}(&text, ${input("member_array", `v: vec![Some(${member})]`)}.map(|r| r.map(|r| r.text.text()).text()))` }
-    : { param: stored(one("param", `v: ${param}`)), member: stored(input("member", `v: ${member}`)) };
+    : { param: stored(one("param", `v: ${param}`)), member: stored(input("member", `v: ${member}`)), cast: stored(one("cast", `v: ${param}`)) };
   const writes = Object.entries(writers).filter(([place]) => has(place));
   // A read that is refused leaves the places its value would be written to with none.
   const errors = (read: string, to: string[] = []) => `Err(e) => { say(${literal(read)}, Err(e.to_string())); ${to.map((place) => `say(${literal(place)}, Err("unheld: ".into()));`).join(" ")} }`;

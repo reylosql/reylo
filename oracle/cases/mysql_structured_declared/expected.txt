@@ -1,3 +1,4 @@
 by_keys.sql: many (keys: ({ done: tinyint(1), status: enum('new' | 'it''s done' | 'gone') })[]) -> { id: int }
 insert_tasks.sql: none (rows: ({ id: int, done: tinyint(1), status: enum('new' | 'it''s done' | 'gone') })[]) -> {  }
+priced.sql: many (rows: ({ price: decimal(12,2), whole: decimal(10,0), at: datetime })[], least: decimal(5,1)) -> { price: decimal, whole: decimal?, at: datetime? }
 read_back.sql: many (keys: ({ done: tinyint(1), status: enum('new' | 'it''s done' | 'gone'), tags?: set{string('a' | 'b')}? })[]) -> { done: tinyint(1)?, status: varchar?, tags: varchar? }

@@ -4,8 +4,8 @@
 // Postgres and SQLite the statement holds each such default, copied from the catalog, so it is one
 // text whatever keys the rows give; on MySQL an insert's column lists are
 // written again without the keys a call leaves out, so every row of a call gives the same keys.
-// Nothing here changes a value: a value the database would round, truncate or read in a zone
-// nobody chose is refused.
+// A value the database would round, truncate or read in a zone nobody chose is refused, and none is
+// changed but a time finer than its member's type, which is cut to it (src/checks.ts).
 import type { Check } from "./checks.ts";
 import { namedFields, type EngineType, type JsonSchema } from "./engine-type.ts";
 import type { Marks } from "./definition.ts";

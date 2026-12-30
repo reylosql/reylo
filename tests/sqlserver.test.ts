@@ -371,6 +371,15 @@ test("SQL Server: each parameter is bound as the server typed it, and comes back
     await assert.rejects(async () => on(db.pool).run(q, { ...values, id: 4, stamp: "2026-02-30T03:04:05" }), /Parameter "stamp" is a SQL Server datetime2, and "2026-02-30T03:04:05" is not its text/);
     await assert.rejects(async () => on(db.pool).run(q, { ...values, id: 4, zoned: "2026-02-30T03:04:05Z" }), /Parameter "zoned" is a SQL Server datetimeoffset, and "2026-02-30T03:04:05Z" is not its text/);
     await assert.rejects(async () => on(db.pool).run(q, { ...values, id: 4, zoned: "2026-01-02T03:04:05+05:60" }), /Parameter "zoned" is a SQL Server datetimeoffset/);
+    // A time finer than its `::type` is cut to it, where SQL Server's CAST would round each of these up: a datetime to the 300th of a second it holds, and a smalldatetime to its minute.
+    const late = "2026-10-20T23:59:59.9996";
+    const cut = await built(root, "cut", "select convert(varchar(30), :a::datetime2(3), 126) as a, convert(varchar(30), :b::datetime, 126) as b, convert(varchar(30), :c::smalldatetime, 126) as c, convert(varchar(30), :d::time(0), 114) as d, convert(varchar(40), :e::datetimeoffset(3), 127) as e");
+    assert.deepEqual(plain(await on(db.pool).run(cut, { a: late, b: late, c: late, d: "23:59:59.6", e: `${late}Z` })), { a: "2026-10-20T23:59:59.999", b: "2026-10-20T23:59:59.997", c: "2026-10-20T23:59:00", d: "23:59:59", e: "2026-10-20T23:59:59.999Z" });
+    // One a datetime holds is itself, named by its nearest millisecond or by the digits a datetime2 keeps of it.
+    const tick = await built(root, "tick", "select convert(varchar(30), :a::datetime, 126) as a, convert(varchar(30), :b::datetime, 126) as b, convert(varchar(30), :c::datetime, 126) as c, convert(varchar(30), :d::datetime, 126) as d");
+    const day = "2026-10-20T10:00:00";
+    assert.deepEqual(plain(await on(db.pool).run(tick, { a: `${day}.0066667`, b: `${day}.0033333`, c: `${day}.99666667`, d: `${day}.0066` })), { a: `${day}.007`, b: `${day}.003`, c: `${day}.997`, d: `${day}.003` });
+    await assert.rejects(async () => on(db.pool).run(cut, { a: late, b: late, c: "2026-10-20T23:59:99.5", d: "23:59:59", e: `${late}Z` }), /Parameter "c" is a SQL Server (?:small)?datetime2?, and "2026-10-20T23:59:99\.5" is not its text/);
     const leap = await built(root, "leap", "select cast(:day as date) as day");
     assert.deepEqual(plain(await on(db.pool).run(leap, { day: "2024-02-29" })), { day: "2024-02-29" });
     // A text or binary value longer than its column is the server's to meet: no match, or error 2628 on a write
@@ -447,7 +456,9 @@ test("SQL Server: a finer time keeps its parameter's type where a wider one woul
     assert.deepEqual(plain(await on(db.pool).run(glued, { v: "2026-01-02T12:00:00.004" })), [{ id: 1 }]);
     const set = await built(root, "set", "declare @d smalldatetime; set @d = :v; select convert(char(16), @d, 120) as at");
     assert.deepEqual(plain(await on(db.pool).run(set, { v: "2026-01-02T12:00:45" })), { at: "2026-01-02 12:01" });
-    await assert.rejects(async () => on(db.pool).run(await built(root, "long", "select coalesce(legacy, :v) as v from times"), { v: "2026-01-02T12:00:00.1234567891" }), /is not its text/);
+    // However long its fraction, held to its type or compared.
+    const long = await built(root, "long", "select 0 as n, legacy as v from times where stamp < :after union all select 1, :v order by n");
+    assert.deepEqual(plain(await on(db.pool).run(long, { v: "2026-01-02T12:00:00.9999999999", after: "2026-01-02T12:00:00.1230000001" })), [{ n: 1, v: "2026-01-02T12:00:00.997" }]);
     for (const column of ["legacy", "minute"] as const) {
       const since = await built(root, `since_${column}`, `select id from times where ${column} > :v - 1`);
       assert.deepEqual(plain(await on(db.pool).run(since, { v: { legacy: "2026-01-03T12:00:00.001", minute: "2026-01-03T11:59:45" }[column] })), [{ id: 1 }], `${column}, in arithmetic`);

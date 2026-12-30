@@ -19,6 +19,7 @@
 // Its dates and times come back as Dates read in UTC (the pool's `options.useUTC`, on by default)
 // and become their text, to the column's scale.
 import type { AnyClient } from "./definition.ts";
+import { cutFraction } from "./engine-type.ts";
 import { readBigInteger, readDecimal } from "./sqlserver-values.ts";
 import { refuseAt, rowBy, rowsOf, sent, type Bound, type Driver, type Read, type Statement } from "./statement.ts";
 import { DecodeError, describe } from "./values.ts";
@@ -154,7 +155,7 @@ function typed(types: Types, [type, size, scale, held, page]: Declared, v: unkno
 }
 
 const pad = (n: number, width = 2) => String(n).padStart(width, "0");
-const DAY = "([+-]?\\d{4,6})-(\\d\\d)-(\\d\\d)", CLOCK = "(\\d\\d):(\\d\\d):(\\d\\d)(?:\\.(\\d{1,9}))?";
+const DAY = "([+-]?\\d{4,6})-(\\d\\d)-(\\d\\d)", CLOCK = "(\\d\\d):(\\d\\d):(\\d\\d)(?:\\.(\\d+))?";
 /** The text of each type of date and time. */
 const timeText = (type: string) => (type === "date" ? `${DAY}()()()()` : type === "time" ? `()()()${CLOCK}` : /^(?:small)?datetime2?$/.test(type) ? `${DAY}[T ]${CLOCK}` : type === "datetimeoffset" ? `${DAY}[T ]${CLOCK}\\s*(?:Z|([+-])(\\d\\d):?(\\d\\d))` : undefined);
 
@@ -244,7 +245,7 @@ function timed(d: Declared | undefined, v: unknown): readonly [Declared | undefi
   if (type === "smalldatetime" ? !part && !/:\d\d:(?!00)/.test(v) : legacy ? /^(\d\d?|\d\d[37])?$/.test(part) : part.length <= scale!) return [d, v];
   if (!held) return [[type.replace(/^(small)?datetime$/, "datetime2"), 7], v];
   // tedious cuts a smalldatetime to its minute itself.
-  return [d, v.replace(/\.\d{1,9}(?!\d)/, legacy ? `.${part.slice(0, 2)}${"0003333777"[+part[2]!]}` : `.${part.slice(0, scale) || 0}`)];
+  return [d, v.replace(/\.(\d+)/, (_, fraction: string) => `.${cutFraction(fraction, scale!, legacy)}`)];
 }
 
 /**

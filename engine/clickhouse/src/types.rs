@@ -14,6 +14,7 @@
 //! is never typed with a value it could not decode: the semi-structured types (`JSON`, `Dynamic`),
 //! an aggregate function's state, the intervals and the times of day.
 
+use reylo_engine_core::limits::tick;
 use reylo_engine_core::types::{Bounds, DateType, DecimalType, Field, FloatType, InstantType, Kind, Size, SizeUnit, Slot, StringType, TupleType, Type};
 
 /// A type as ClickHouse names it: its name, and the arguments in its parentheses.
@@ -698,15 +699,6 @@ fn text(size: Option<Size>) -> Type {
 
 fn float(exponent_bits: u32, mantissa_bits: u32) -> Type {
     Type::new(Kind::Float(FloatType { exponent_bits, mantissa_bits, infinity: true, nan: true, ..FloatType::default() }))
-}
-
-/// The smallest step of a time with `scale` digits after the second, in lowest terms.
-fn tick(scale: u32) -> String {
-    if scale == 0 {
-        "1".into()
-    } else {
-        format!("1/{}", 10u64.pow(scale.min(9)))
-    }
 }
 
 /// The instants every release reads a `DateTime64` parameter of `digits` as written: 1900 to 2299,

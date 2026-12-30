@@ -60,6 +60,36 @@ export function bareName(t: Type): string {
   return last.startsWith('"') ? last.slice(1, -1).replaceAll('""', '"') : last;
 }
 
+/** The digits a time keeps after its seconds, from its tick: 3 of `1/1000`, none of `1`. Undefined where its step is no such fraction, and for a type with none. */
+export function secondDigits(t: Type): number | undefined {
+  const { tick } = t as { tick?: string };
+  return tick === "1" ? 0 : tick?.startsWith("1/1") ? tick.length - 3 : undefined;
+}
+
+/**
+ * A time's fraction cut to `digits`, which a database rounds a finer one to, the last moment of a day
+ * up to the next. `legacy` is SQL Server's `datetime`, which holds each 300th of a second and names it
+ * by its nearest millisecond, .003 or .007, or by its first digits, .0066667.
+ */
+export function cutFraction(fraction: string, digits: number, legacy?: boolean): string {
+  const past = fraction.slice(2);
+  return legacy && past ? fraction.slice(0, 2) + (/^6*[7-9]/.test(past) ? 7 : past < "3" ? 0 : 3) : fraction.slice(0, digits) || "0";
+}
+
+/** A clock's fraction, after its seconds: those a colon stands before, or the last of 6 digits or 14 with none. */
+const CLOCK = /(:\d\d?|(?:^|[T\s])(?:\d{8})?\d{6})\.(\d+)/i;
+/** A length of time's, after its seconds alone, never an hour's or a day's: with a colon before them, their unit after, or in a last number of no unit. */
+const LENGTH = /(:\d\d?|\d?(?=\.\d+\s*s)|(?:^|\s)[-+]?\d*(?=\.\d+\s*$))\.(\d+)/i;
+
+/** A time's text cut to the step its type keeps; any other type's is as it was, an interval's of minutes or longer too, which Postgres cuts itself. */
+export function cutTime(t: Type, text: string): string {
+  const { tick } = t as { tick?: string }, legacy = tick === "1/300", digits = legacy ? 3 : secondDigits(t);
+  if (tick === "60" && t.kind === "datetime") return text.replace(/(:\d\d):[0-5]\d(?:\.\d+)?/, "$1:00");
+  if (digits === undefined) return text;
+  // One cut to nothing keeps its point: Postgres reads 1:30.0 as minutes and seconds, and 1:30 as hours and minutes.
+  return text.replace(t.kind === "duration" ? LENGTH : CLOCK, (_, whole: string, fraction: string) => `${whole}.${cutFraction(fraction, digits, legacy)}`);
+}
+
 /** Whether a type is a MySQL `SET`: an array of its members, each at most once, which `.run()` returns as a `Set`. */
 export function isMysqlSet(t: Type): boolean {
   return t.kind === "array" && t.distinct === true && t.label === "set";

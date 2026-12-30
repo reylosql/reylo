@@ -858,7 +858,7 @@ SQLite has no `::` casts, so Reylo turns `:p::type` into SQLite's `CAST`. It als
 | `::boolean` | An error, since SQLite has no boolean. Pass 1 or 0 and write `::integer` |
 | An array, such as `::text[]` | An error, since SQLite has no arrays |
 
-The check rejects a non-integer for `::int`, and any value outside SQLite's 64-bit range.
+The check rejects a non-integer for `::int`, text for `::real` and `::numeric`, and any integer outside SQLite's 64-bit range.
 
 Where a `from` or `join` reads it, a date, time, or UUID member of `::rows(…)` is cast to `TEXT` too, so it takes a `string`. For Unix time, write the member as `integer`. Right after `insert into`, it takes whatever its column stores.
 
