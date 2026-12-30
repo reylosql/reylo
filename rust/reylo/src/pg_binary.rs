@@ -162,7 +162,7 @@ impl PgBinary for Oid {
 /// JSON/JSONB binary payload: `jsonb` prefixes UTF-8 JSON with version byte `0x01`, which can
 /// never start a valid JSON value (`json` sends raw UTF-8 with no prefix). Checking for `0x01`
 /// works for `json`, `jsonb`, and domains over either.
-fn json_payload(bytes: &[u8]) -> &[u8] {
+pub(crate) fn json_payload(bytes: &[u8]) -> &[u8] {
     if bytes.first() == Some(&1) { &bytes[1..] } else { bytes }
 }
 

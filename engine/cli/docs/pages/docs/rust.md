@@ -450,29 +450,38 @@ A JSON object the statement builds is a struct of its fields, in sqlx's `Json`:
 
 ```rust
 #[reylo::sqlx::sql("
-    select json_build_object('id', u.id, 'name', u.name) as author
+    select json_build_object('id', u.id, 'name', u.name, 'since', u.created_at) as author
     from users u where u.id = :id::int
 ")]
 pub mod author_json {}
 
 let row = author_json::Query { id: 1 }.run(&pool).await?.expect("ada");
-// author: author_json::Author { id: i32, name: String }
+// author: author_json::Author { id: i32, name: String, since: Timestamp }
 let author = row.author.0;
 ```
 
+A value inside has the type its column has, and is read exactly: a `numeric` keeps every digit, a `bytea` is its bytes, and a table row is the struct its column would be. One its Rust type can't hold is an error that says where it is, such as `posts[3].published_at`.
+
 In a list, the struct for one element takes the singular name, so `posts` holds `Post` structs. If the query already has another `Post`, the element is named after the list instead, as `PostsItem`.
+
+A few values differ from a column's:
+
+| Inside JSON | Rust |
+| --- | --- |
+| A list built with `json_build_array` | a tuple, such as `(i32, String)` |
+| A key several types may share, as in two branches of a `case` | the type that holds them all, else `serde_json::Value` |
+| A number that may be an integer or a float, such as SQLite's `sum()` | `serde_json::Number` |
+| A PostGIS or MySQL geometry | its GeoJSON, a `serde_json::Value` |
+| A Postgres `regclass` and the other `reg` types | the name, a `String` |
 
 A JSON column with a JSON Schema `CHECK` is typed by what the schema admits, in sqlx's `Json` too:
 
 - An object becomes a struct of its properties. Optional properties use `Option`, and unnamed keys collect into `additional_properties`.
 - An integer is an `i64`, or the width its `format` names (`int32` is an `i32`). Values it can't represent, such as `1.0` or out-of-range integers, fail `.run()`.
 - A `number` is an `f64`, so `9007199254740993` reads as the nearest `f64`, and `1e400` fails.
+- A `number` of the `format` `decimal` fails to compile, because no Rust float holds one exactly. Cast it to text inside the JSON.
 
-How other JSON reads:
-
-- **Numbers that may be an integer or a float** become `serde_json::Number`, which keeps whichever was written. Examples are a SQLite `BIGINT` column (which may hold a `REAL`) and `sum()`.
-- **Any other JSON** becomes `serde_json::Value`, including unions like string-or-number.
-- **Decimals** fail to compile in JSON whose shape Reylo infers, because no Rust float holds one exactly. That's true even if you read the JSON as `serde_json::Value`, narrow the decimal to listed values, or have Postgres's `"NaN"` text beside it. JSON Reylo can't type does compile, and `serde_json` rounds its decimals to `f64`. In either case, cast decimals to text inside the JSON.
+Any other JSON is a `serde_json::Value`, whose decimals `serde_json` rounds to an `f64`.
 
 ### Errors
 
