@@ -261,8 +261,9 @@ test("an error of the SQL's own is a 1, whatever it says of a connection", { ski
 test("on MySQL, a connection lost while a migration runs is a 2, and the next deploy stops at it with a 1", { skip: mysqlLive }, async () => {
   const mysql = await mysqlDatabase("unreachable");
   try {
-    const root = await waiting(mysql.url, "create table more (id int primary key comment 'cut here');\n");
-    const deploy = await reylo(root, ["migrate", "deploy"], { DATABASE_URL: await cutting(mysql.url) });
+    const root = await waiting(mysql.url, "create table more (id int primary key);\n");
+    // The statement itself, a query's packet, and not the row before it that says the migration started, whose text holds it too.
+    const deploy = await reylo(root, ["migrate", "deploy"], { DATABASE_URL: await cutting(mysql.url, "\x03create table more") });
     assert.equal(deploy.status, 2, deploy.out);
     const again = await reylo(root, ["migrate", "deploy"], { DATABASE_URL: mysql.url });
     assert.equal(again.status, 1, again.out);
