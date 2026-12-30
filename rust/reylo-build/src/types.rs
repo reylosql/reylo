@@ -1064,11 +1064,14 @@ impl Types {
     /// value by its fields' order, which another database may have otherwise, where a member of `::row` goes as
     /// JSON, by their names.
     pub(crate) fn whole_row(&self, t: &Type, name: &str) -> String {
-        let mut of = self.based(t);
-        let mut lists = String::new();
+        // A domain keeps its own name, whose checks the value is held to.
+        let (mut of, mut lists) = (t, String::new());
         while let Kind::Array(a) = &of.kind {
+            if of.label.as_deref().is_some_and(|name| self.domains.contains_key(name)) {
+                break;
+            }
             lists.push_str("[]");
-            of = Cow::Owned(self.based(&a.element.ty).into_owned());
+            of = &a.element.ty;
         }
         let row = of.label.as_deref().unwrap_or("record");
         let member = if name.starts_with(|c: char| c.is_ascii_digit()) { "value" } else { name };
@@ -1583,12 +1586,7 @@ impl Types {
                 shape.ty()
             };
             let key = &f.name;
-            if let Some((bound, call)) = self.member_check(f) {
-                let writer = self.checked_writer(bound, call);
-                fields.push(quote!(#[serde(rename = #key, serialize_with = #writer)] pub #field: #ty));
-                continue;
-            }
-            fields.push(self.wire_field(field_ty, key, &field, &ty, omit));
+            fields.push(self.wire_field(field_ty, key, &field, &ty, f.nullable || f.optional, omit));
         }
         let base = names::type_name(label);
         let ident = self.name(base.clone(), format!("{base}Input"));
@@ -1603,47 +1601,71 @@ impl Types {
         Ok(ident)
     }
 
-    /// What a member's value is checked by as it is written, where the database would change it without an
-    /// error: the function's bound on the value, and its call.
-    fn member_check(&self, f: &reylo_engine_core::types::Field) -> Option<(TokenStream2, TokenStream2)> {
-        let key = &f.name;
-        let ty = self.based(&f.ty);
-        match &ty.kind {
-            // Every database reads JSON's own null inside the rows as SQL NULL, which a member declared
-            // `not null` can't be: a write fails on it, and a join drops its row.
-            Kind::Json(_) if !f.nullable && !f.optional => Some((quote!(::reylo::serde::Serialize), quote!(json_not_null(#key, value, serializer)))),
-            // Inside rows, MySQL leaves out a label the SET lacks.
-            Kind::Array(set) if self.dialect == Dialect::Mysql && ty.label.as_deref() == Some("set") => {
-                let (Kind::Enum(of) | Kind::Literal(of)) = &set.element.ty.kind else { return None };
-                let labels = of.values.iter().map(|label| &label.value);
-                Some((quote!(::reylo::__private::SetText), quote!(set_of_labels(#key, &[#(#labels),*], value, serializer))))
+    /// The function that writes the member or composite field `key` of `t` and refuses a value the database would
+    /// change without an error, for a field that is an `Option` where it is `nullable`.
+    fn checked_writer(&mut self, t: &Type, key: &str, nullable: bool) -> Option<String> {
+        let (value, bound, call) = match (&self.based(t).kind, nullable) {
+            // Every database reads JSON's own null inside the rows as SQL NULL, and the statement passes over a
+            // row where a member declared `not null` is NULL.
+            (Kind::Json(_), true) => (quote!(::core::option::Option<T>), quote!(::reylo::serde::Serialize), quote!(json_member(#key, value.as_ref(), serializer))),
+            (Kind::Json(_), false) => (quote!(T), quote!(::reylo::serde::Serialize), quote!(json_member(#key, ::core::option::Option::Some(value), serializer))),
+            _ => {
+                let labels = self.set_labels(t)?;
+                (quote!(T), quote!(::reylo::__private::SetText), quote!(set_of_labels(#key, &[#(#labels),*], value, serializer)))
             }
-            _ => None,
-        }
-    }
-
-    /// The function that writes a member by its check.
-    fn checked_writer(&mut self, bound: TokenStream2, call: TokenStream2) -> String {
-        let key = call.to_string();
-        if let Some(writer) = self.codec_wrappers.get(&key) {
-            return writer.to_string();
+        };
+        let kept = call.to_string();
+        if let Some(writer) = self.codec_wrappers.get(&kept) {
+            return Some(writer.to_string());
         }
         let writer = format_ident!("__reylo_member_{}", self.codec_wrappers.len());
         self.items.push(quote! {
-            fn #writer<T: #bound, S: ::reylo::serde::Serializer>(value: &T, serializer: S) -> ::core::result::Result<S::Ok, S::Error> {
+            fn #writer<T: #bound, S: ::reylo::serde::Serializer>(value: &#value, serializer: S) -> ::core::result::Result<S::Ok, S::Error> {
                 ::reylo::__private::#call
             }
         });
-        self.codec_wrappers.insert(key, writer.clone());
-        writer.to_string()
+        self.codec_wrappers.insert(kept, writer.clone());
+        Some(writer.to_string())
     }
 
-    fn wire_field(&mut self, t: &Type, key: &str, field: &Ident, ty: &TokenStream2, omit: bool) -> TokenStream2 {
+    /// A MySQL SET's labels: one the SET lacks, MySQL leaves out of a row.
+    fn set_labels(&self, t: &Type) -> Option<Vec<String>> {
+        let t = self.based(t);
+        let Kind::Array(set) = &t.kind else { return None };
+        let (Kind::Enum(of) | Kind::Literal(of)) = &set.element.ty.kind else { return None };
+        (self.dialect == Dialect::Mysql && t.label.as_deref() == Some("set")).then(|| of.values.iter().map(|label| label.value.clone()).collect())
+    }
+
+    /// `reylo::__private::Rule` of each member of the structured parameter of `t`, for a row type of the
+    /// crate's own.
+    pub(crate) fn rules(&self, t: &Type) -> Vec<TokenStream2> {
+        let fields = match &t.kind {
+            Kind::Struct(s) => &s.fields,
+            Kind::Array(a) => match &a.element.ty.kind {
+                Kind::Struct(s) => &s.fields,
+                _ => return Vec::new(),
+            },
+            _ => return Vec::new(),
+        };
+        let mut rules = Vec::new();
+        for f in fields {
+            let (key, optional) = (&f.name, f.optional);
+            if !f.nullable {
+                rules.push(quote!((#key, ::reylo::__private::Rule::NotNull { optional: #optional })));
+            }
+            if let Some(labels) = self.set_labels(&f.ty) {
+                rules.push(quote!((#key, ::reylo::__private::Rule::Set(&[#(#labels),*]))));
+            }
+        }
+        rules
+    }
+
+    fn wire_field(&mut self, t: &Type, key: &str, field: &Ident, ty: &TokenStream2, nullable: bool, omit: bool) -> TokenStream2 {
         let mut attrs = vec![quote!(rename = #key)];
         if omit {
             attrs.push(quote!(skip_serializing_if = "::core::option::Option::is_none"));
         }
-        if let Some(path) = self.field_wire(t) {
+        if let Some(path) = self.checked_writer(t, key, nullable).or_else(|| self.field_wire(t).map(String::from)) {
             attrs.push(quote!(serialize_with = #path));
         }
         quote!(#[serde(#(#attrs),*)] pub #field: #ty)
@@ -1656,7 +1678,7 @@ impl Types {
         let Some(decls) = composite.wire_fields.take() else { return true };
         let ident = composite.ident.clone();
         let fields = s.fields.iter().zip(decls)
-            .map(|(f, (key, field, ty))| self.wire_field(&f.ty, &key, &field, &ty, false))
+            .map(|(f, (key, field, ty))| self.wire_field(&f.ty, &key, &field, &ty, f.nullable, false))
             .collect::<Vec<_>>();
         self.items.push(quote! {
             impl ::reylo::__private::Wire<::reylo::__private::PgWire> for #ident {
@@ -3312,6 +3334,8 @@ mod tests {
         let mut types = Types::new(Dialect::Postgres, on, domains, Span::call_site(), false);
         let c1 = types.column(&named_comp, false, "addr").unwrap();
         let c2 = types.column(&anon_record, false, "buyer").unwrap();
+        let refused = types.whole_row(&Type::array(Slot::nullable(named_comp.clone().named("public.home"))), "homes");
+        assert!(refused.contains("`from :input::row(homes public.home[]) as input`"), "{refused}");
         let refused = types.whole_row(&Type::array(Slot::nullable(named_comp)), "homes");
         assert!(refused.contains("the parameter `homes` is a row value of public.address") && refused.contains("`from :input::row(homes public.address[]) as input`"), "{refused}");
         let finished = types.finish(&BTreeSet::new()).unwrap();

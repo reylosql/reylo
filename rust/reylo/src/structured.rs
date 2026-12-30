@@ -60,15 +60,54 @@ where
     }
 }
 
-/// Writes the JSON member `name`, declared `not null`, and refuses JSON's own null, which the database would
-/// read as SQL NULL.
+/// Writes the JSON member `name`, none for NULL, and refuses JSON's own null, which the database would read as
+/// SQL NULL.
 #[doc(hidden)]
-pub fn json_not_null<T: Serialize, S: Serializer>(name: &str, value: &T, serializer: S) -> Result<S::Ok, S::Error> {
+pub fn json_member<T: Serialize, S: Serializer>(name: &str, value: Option<&T>, serializer: S) -> Result<S::Ok, S::Error> {
+    let Some(value) = value else { return serializer.serialize_none() };
     let text = serde_json::to_string(value).map_err(serde::ser::Error::custom)?;
     if text == "null" {
-        return Err(serde::ser::Error::custom(format!("the member {name} is not null, and holds JSON's null, which the database reads as NULL inside rows: drop `not null` from it, or bind the value as a parameter of its own")));
+        return Err(serde::ser::Error::custom(format!("the member {name} holds JSON's null, which the database reads as NULL inside rows: pass None where it may be NULL, or bind the value as a parameter of its own")));
     }
     serialize_raw(&text, serializer)
+}
+
+/// What a crate's own row type is held to, which the generated one is by its fields' types.
+#[doc(hidden)]
+pub enum Rule {
+    /// Declared `not null`, and whether a row may leave it out, for its column's default. The statement passes
+    /// over a row where one is NULL, taking it that none is.
+    NotNull { optional: bool },
+    /// A MySQL SET's labels, any other of which the database leaves out.
+    Set(&'static [&'static str]),
+}
+
+/// The structured parameter `name` as [`json_text`] writes it, of the crate's own type, each of `members` held
+/// to its rule in every row.
+#[doc(hidden)]
+pub fn own_rows<T: Serialize + ?Sized>(name: &str, members: &[(&str, Rule)], value: &T) -> JsonText {
+    type Row<'a> = std::collections::HashMap<String, &'a serde_json::value::RawValue>;
+    let check = || {
+        let text = serde_json::to_string(value).map_err(|e| e.to_string())?;
+        let rows: Vec<Row> = if text.starts_with('[') { serde_json::from_str(&text) } else { serde_json::from_str(&text).map(|row| vec![row]) }.map_err(|e| e.to_string())?;
+        for (i, row) in rows.iter().enumerate() {
+            for (member, rule) in members {
+                let value = row.get(*member).map(|value| value.get());
+                match rule {
+                    Rule::NotNull { optional } if value == Some("null") || value.is_none() && !optional => {
+                        return Err(format!("row {} has no {member}, which is declared `not null`", i + 1));
+                    }
+                    Rule::Set(labels) => {
+                        let text: Option<String> = value.and_then(|value| serde_json::from_str(value).ok());
+                        set_of_labels(member, labels, &text, serde_json::value::Serializer).map_err(|e| e.to_string())?;
+                    }
+                    Rule::NotNull { .. } => {}
+                }
+            }
+        }
+        Ok(text)
+    };
+    JsonText(check().map_err(|why: String| format!("the parameter {name}: {why}")))
 }
 
 /// A SET's labels joined by commas, as MySQL gives them, none for NULL.

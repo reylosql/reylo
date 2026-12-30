@@ -93,6 +93,16 @@ mod echo_flagged {}
 #[reylo::sql("select r.id, r.doc from :rows::rows(id int not null, doc jsonb not null, note jsonb) as r")]
 mod json_rows {}
 
+#[reylo::sql("select r.home from :rows::rows(home mailing_address not null) as r")]
+mod home_rows {}
+
+#[reylo::sql("select r.id, r.doc from :rows::rows(id int not null, doc jsonb not null, note jsonb) as r")]
+mod own_rows {
+    pub struct Params {
+        pub rows: Vec<serde_json::Value>,
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), sqlx::Error> {
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL names the demo database");
@@ -624,9 +634,23 @@ async fn main() -> Result<(), sqlx::Error> {
     // A JSON null in a member declared `not null` is refused by the member's name: Postgres would read it as
     // NULL, and drop the row.
     let row = |doc| json_rows::RowInput { id: 1, doc, note: None };
+    let refused = "holds JSON's null, which the database reads as NULL inside rows";
     assert_eq!(json_rows::Query { rows: vec![row(serde_json::json!([null]))] }.run(&pool).await?.len(), 1);
-    let refused = json_rows::Query { rows: vec![row(serde_json::Value::Null)] }.run(&pool).await.unwrap_err().to_string();
-    assert!(refused.contains("the member doc is not null, and holds JSON's null"), "{refused}");
+    let error = json_rows::Query { rows: vec![row(serde_json::Value::Null)] }.run(&pool).await.unwrap_err().to_string();
+    assert!(error.contains(&format!("the member doc {refused}")), "{error}");
+    // So is one in a member, or a composite's field, that may be NULL: it would come back as NULL.
+    let error = json_rows::Query { rows: vec![json_rows::RowInput { note: Some(serde_json::Value::Null), ..row(serde_json::json!(1)) }] }.run(&pool).await.unwrap_err().to_string();
+    assert!(error.contains(&format!("the member note {refused}")), "{error}");
+    let homeless = home_rows::MailingAddress { street: None, zip: None, meta: Some(serde_json::Value::Null), email: None, mood: None };
+    let error = home_rows::Query { rows: vec![home_rows::RowInput { home: homeless }] }.run(&pool).await.unwrap_err().to_string();
+    assert!(error.contains(&format!("the member meta {refused}")), "{error}");
+    // A row type of the crate's own is held to the same.
+    let own = |row| own_rows::Query { rows: vec![serde_json::json!({ "id": 1, "doc": {} }), row] };
+    assert_eq!(own(serde_json::json!({ "id": 2, "doc": [] })).run(&pool).await?.len(), 2);
+    for row in [serde_json::json!({ "id": 2, "doc": null }), serde_json::json!({ "id": 2 })] {
+        let error = own(row).run(&pool).await.unwrap_err().to_string();
+        assert!(error.contains("the parameter rows: row 2 has no doc, which is declared `not null`"), "{error}");
+    }
 
     // Extra types inside `::rows(…)`, including a multirange bound via JSON text.
     let ex_rows = read_extra_rows::Query {
