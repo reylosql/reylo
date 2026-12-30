@@ -1,5 +1,5 @@
 {
-  "about": "Statements with the comment naming their file, as each language's queries are sent: read by tests/sqlcommenter.test.ts and go/internal/gen/sqlcommenter_test.go.",
+  "about": "Statements with the comment naming their file, as each language's queries are sent: read by tests/sqlcommenter.test.ts, go/internal/gen/sqlcommenter_test.go and engine/cli/src/blood/mod.rs.",
   "cases": [
     { "why": "at the end, its slash encoded", "sql": "select 1", "file": "queries/get_user.sql", "sent": "select 1 /*file='queries%2Fget_user.sql'*/" },
     { "why": "after no line break the file ends with", "sql": "select 1\n", "file": "queries/get_user.sql", "sent": "select 1 /*file='queries%2Fget_user.sql'*/" },

@@ -1,0 +1,1 @@
+select array[[1, 2], [3, 4]] as cells, array[[box '(3,4),(1,2)'], [null::box]] as boxes, (select array_agg(cells) from grids where id = 1) as rows, (select array_agg(array['a', null, id::text]) from grids where id < 0) as words
