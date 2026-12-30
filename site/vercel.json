@@ -2,6 +2,8 @@
   "$schema": "https://openapi.vercel.sh/vercel.json",
   "framework": null,
   "buildCommand": "pnpm run build",
+  "ignoreCommand": "sh scripts/skip-vercel-build.sh . ../src ../spec ../examples ../skills ../README.md ../package.json",
+  "git": { "deploymentEnabled": { "main": false } },
   "outputDirectory": "build/client",
   "functions": {
     "api/sections.mjs": {
