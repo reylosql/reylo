@@ -2375,9 +2375,23 @@
       }
     },
     "pg_json_any.sql": {
-      "0048a29042ec121d": {
+      "ca2177fd6ee4b7b8": {
         "descriptor": {
-          "params": [],
+          "params": [
+            {
+              "name": "key",
+              "type": {
+                "kind": "string",
+                "code_points": [
+                  [
+                    1,
+                    1114111
+                  ]
+                ],
+                "label": "text"
+              }
+            }
+          ],
           "result": {
             "kind": "table",
             "cardinality": "many",
@@ -2390,26 +2404,19 @@
                 }
               },
               {
-                "name": "k",
+                "name": "value",
                 "type": {
                   "kind": "json",
-                  "schema": {
-                    "type": "string",
-                    "enum": [
-                      "click",
-                      "key"
-                    ],
-                    "$schema": "https://json-schema.org/draft/2020-12/schema"
-                  },
                   "label": "jsonb"
-                }
+                },
+                "nullable": true
               }
             ]
           }
         },
         "rust": {
-          "params": "pub struct Query;",
-          "returns": "Vec<{ merged: serde_json::Value, k: Json<String> }>"
+          "params": "Query { key: &'a str }",
+          "returns": "Vec<{\n    merged: serde_json::Value,\n    value: Option<serde_json::Value>,\n}>"
         }
       }
     },
