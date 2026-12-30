@@ -19,7 +19,7 @@ use crate::lex::{self, Lexed, Target};
 use crate::sqlite_tree::{self as tree, From, Node, Sel, TableInfo, Tree};
 use crate::types::{Cardinality, Field, FloatType, Kind, StatementKind, StringType, TupleType, Type};
 use reylo_engine_core::implied::{self, excluded, held, implied, passing, Condition};
-use reylo_engine_core::literal::{any_of, narrow, narrow_inside, same_values, told, Held, Literal};
+use reylo_engine_core::literal::{any_of, narrow, narrow_inside, same_values, Held, Literal};
 use reylo_engine_core::schema::sqlite_int8_declared;
 
 /// What the analysis reasons in: a value's storage class by the affinity name SQLite gives it
@@ -3325,14 +3325,11 @@ impl Analyzer<'_> {
         let value = |x: &Node| {
             let f = self.json_fact(x, scope);
             let nullable = nullable_in_json(&f);
-            let taken = !self.level.borrow().taken.tests.is_empty();
-            let left = taken.then(|| {
-                let around = self.tested.replace(true);
-                let left = self.values(x, scope);
-                self.tested.set(around);
-                left
-            });
-            match told(self.values(x, scope), left.flatten()) {
+            // A result column's values, which the WHERE of the select it stands in leaves out some of.
+            let around = self.tested.replace(true);
+            let values = self.values(x, scope);
+            self.tested.set(around);
+            match values {
                 Some(values) => {
                     let nullable = nullable || values.is_empty();
                     (Ty::Constant { of: Box::new(f.ty), values }, nullable)
