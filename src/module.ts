@@ -81,6 +81,7 @@ export {
   writeDocument as mssqlWriteDocument,
   writeNumber as mssqlWriteNumber,
   writeWhole as mssqlWriteWhole,
+  writtenTimeReader as mssqlWrittenTimeReader,
 } from "./sqlserver-values.ts";
 
 /** A module or a file another version of reylo wrote, which this one would run wrong. */

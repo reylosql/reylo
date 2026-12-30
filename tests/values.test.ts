@@ -5,6 +5,7 @@ import { execute, type QueryModule } from "./run.ts";
 import { renderParamType, renderType } from "../src/render.ts";
 import * as pieces from "../src/module.ts";
 import { writtenTimeReader, writtenTimestampReader } from "../src/mysql-values.ts";
+import { writtenTimeReader as mssqlTimeReader } from "../src/sqlserver-values.ts";
 import { textOf } from "../src/postgres-values.ts";
 import { columnKind, DecodeError, duration, hstore, hstoreText, instant, kindType, money, numbersInJson, parseRow, postgresInterval, postgresLiteral, postgresYear, RawJson, scalarKind, textDecoder, withinDimensions, utf8, writeJson } from "../src/values.ts";
 import { withBases, type EngineType } from "../src/engine-type.ts";
@@ -1085,4 +1086,10 @@ test("MySQL: a date and time inside a document has the digits its type has, and 
   assert.deepEqual([0, 2, 6].map((digits) => writtenTimeReader(digits)("-838:59:59.250000", "took")), ["-838:59:59", "-838:59:59.25", "-838:59:59.250000"]);
   // Read once more, as a document read again is, a value is itself.
   for (const read of [whole!, millis!]) assert.equal(read(read(at, "at"), "at"), read(at, "at"));
+});
+
+test("SQL Server: a date and time inside a document has the digits its type has, and a zero offset's, as a column of it has", () => {
+  const read = (digits: number, text: string) => mssqlTimeReader(digits)(text, "at");
+  assert.deepEqual([read(7, "10:00:00"), read(3, "10:00:00.120"), read(0, "10:00:00")], ["10:00:00.0000000", "10:00:00.120", "10:00:00"]);
+  assert.deepEqual([read(3, "2026-10-20T10:00:00"), read(3, "2026-10-20T10:00:00Z"), read(0, "2026-10-20T10:00:00Z"), read(3, "2026-10-20T10:00:00.5-07:00")], ["2026-10-20T10:00:00.000", "2026-10-20T10:00:00.000+00:00", "2026-10-20T10:00:00+00:00", "2026-10-20T10:00:00.5-07:00"]);
 });

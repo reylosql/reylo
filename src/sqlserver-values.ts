@@ -17,6 +17,13 @@ export const readDecimal: Read = (v, name) => {
 /** The bytes a document holds as SQL Server writes them there, in base64. */
 export const readWrittenBytes: Read = (v) => bytesOf(v, "base64");
 
+/** A date and time or a time a document holds, where SQL Server leaves out a fraction of zeros and writes a zero offset as `Z`: with the `digits` its type has, and `+00:00`, as a column has them. */
+export const writtenTimeReader = (digits: number): Read => (v: string) => {
+  const end = v.charCodeAt(2) === 58 ? 8 : 19;
+  const text = digits === 0 || v.charCodeAt(end) === 46 ? v : `${v.slice(0, end)}.${"0".repeat(digits)}${v.slice(end)}`;
+  return text.endsWith("Z") ? `${text.slice(0, -1)}+00:00` : text;
+};
+
 /** A document from its text: one the statement built with `for json`, or a `json` column. */
 export const readDocument: Read = (v) => (typeof v === "string" ? JSON.parse(v) : v);
 
