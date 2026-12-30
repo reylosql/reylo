@@ -86,6 +86,15 @@ test("SQLite: a cast is SQLite's own, a date's to TEXT, JSON's through json(), a
     const least = await built(root, url, "least", "select id from priced where (:v::numeric is null or price >= :v) order by id");
     assert.deepEqual(plain(await on(db).run(least.query, { v: 2 })), [{ id: 2 }]);
     await assert.rejects(async () => on(db).run(least.query, { v: "2" }), /Parameter "v" is numeric; got "2"/);
+    // Beside a use that reads it as a REAL, whichever is written first, it is one: an INTEGER past 2^53 would come back rounded.
+    for (const [name, where] of [["cast_first", "(:v::numeric is null or cast(price as numeric) >= :v)"], ["bare_first", "cast(price as numeric) >= :v and :v::numeric > 0"]] as const) {
+      const either = await built(root, url, name, `select cast(price as numeric) as price from priced where ${where} order by id`);
+      assert.deepEqual(plain(await on(db).run(either.query, { v: 2 })), [{ price: 3 }], name);
+      await assert.rejects(async () => on(db).run(either.query, { v: 9007199254740993n }), /Parameter "v" is numeric, a number other than NaN/, name);
+    }
+    // Beside both a cast and the column that holds any kind of value.
+    const between = await built(root, url, "between", "select id from priced where :v::numeric is null or (price >= :v and cast(price as numeric) <= :v) order by id");
+    assert.deepEqual(plain(await on(db).run(between.query, { v: 1.5 })), [{ id: 1 }]);
     // Written straight to its column, a member is bound as it is, and the column keeps what it can't convert.
     const kept = await built(root, url, "kept", "insert into priced :rows::rows(id integer not null, price numeric)");
     await on(db).run(kept.query, { rows: [{ id: 9, price: "abc" }] });
