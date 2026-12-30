@@ -5,7 +5,7 @@ composite.sql: many () -> { home: public.address{ street: text(¬NUL)?, zip: var
 expressions.sql: many () -> { up: text(¬NUL), same: varchar(≤20, ¬NUL), doubled: numeric?, first_tag: varchar(≤8, ¬NUL)?, top: text(¬NUL) }
 intervals.sql: many () -> { span: interval?, months: interval?, days: interval?, hours: interval?, minutes: interval?, tenths: interval? }
 view.sql: many () -> { name: varchar(≤20, ¬NUL), price: numeric(10,2)?, tags: varchar(≤8, ¬NUL)?[]? }
-written.sql: none (id: int4, name: varchar(≤20, ¬NUL), code: bpchar(=5, ¬NUL), price: numeric(10,2)?, whole: numeric(5,0)?, at: timestamp?, at_tz: timestamptz?, tenths: interval?, flags: bit(boolean[7])?, tags: varchar(≤8, ¬NUL)?[]?) -> {  }
+written.sql: none (id: int4, name: varchar(≤20, ¬NUL), code: bpchar(=5, ¬NUL), price: numeric(10,2)?, whole: numeric(5,0)?, at: timestamp?, at_tz: timestamptz?, tenths: interval?, flags: bit(boolean[7])?, tags: varchar(≤8, ¬NUL)[]?) -> {  }
 written_cast.sql: none (id: int4, name: text(¬NUL), code: bpchar(=5, ¬NUL), price: numeric, new_price: numeric(10,2)?) -> {  }
 written_select.sql: none (id: int4, name: varchar(≤20, ¬NUL), code: bpchar(=5, ¬NUL), price: numeric(10,2)?) -> {  }
 written_update.sql: none (name: varchar(≤20, ¬NUL), price: numeric(10,2)?, bits: varbit(boolean[..5])?, id: int4) -> {  }

@@ -257,7 +257,13 @@ pub fn session_error(e: &::tokio_postgres::Error) -> Option<HostError> {
 /// A catalog query's error where it is not the session's ([`session_error`]): the query's own, `what`
 /// saying how it failed, with the query under it.
 pub fn query_error(e: &::tokio_postgres::Error, what: &str, sql: &str) -> HostError {
-    session_error(e).unwrap_or_else(|| HostError { code: e.as_db_error().map(|d| d.code().code().to_string()), ..HostError::new(Kind::Catalog, format!("catalog query {what}: {}\n    {sql}", pg_message(e))) })
+    session_error(e).unwrap_or_else(|| HostError { code: e.as_db_error().map(|d| d.code().code().to_string()), ..HostError::new(catalog_kind(e), format!("catalog query {what}: {}\n    {sql}", pg_message(e))) })
+}
+
+/// What the failure of a read of the catalog is where it is not the session's ([`session_error`]):
+/// the read's own, or the connection's.
+pub(crate) fn catalog_kind(e: &::tokio_postgres::Error) -> Kind {
+    if lost(e) { Kind::Lost } else { Kind::Catalog }
 }
 
 /// The rows of a catalog query over `client`, its statement taken from `prepared` where there is one.
@@ -426,6 +432,18 @@ pub(crate) fn shared(e: &::tokio_postgres::Error) -> HostError {
 /// connection-exception class 08.
 pub fn ended(e: &::tokio_postgres::Error) -> bool {
     e.as_db_error().is_some_and(|d| matches!(d.parsed_severity(), Some(Severity::Fatal | Severity::Panic)) || d.code().code().starts_with("08"))
+}
+
+/// Whether `e` says the connection is gone, for a client that runs SQL of any kind, as a migration's:
+/// the server ended the session, or the client lost it. A class 08 error that isn't fatal is a
+/// statement's own there, as one that reads a foreign server that can't be reached raises, and
+/// `transaction_timeout` (25P04), which ends the session, is a limit the statement ran past. Nor is
+/// the connection gone where the client refused to send the text, which holds a NUL.
+pub fn lost(e: &::tokio_postgres::Error) -> bool {
+    match e.as_db_error() {
+        Some(d) => matches!(d.parsed_severity(), Some(Severity::Fatal | Severity::Panic)) && d.code().code() != "25P04",
+        None => e.is_closed() || std::error::Error::source(e).and_then(|cause| cause.downcast_ref::<std::io::Error>()).is_some_and(|io| io.kind() != std::io::ErrorKind::InvalidInput),
+    }
 }
 
 fn pg_message(e: &::tokio_postgres::Error) -> String {

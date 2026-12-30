@@ -75,25 +75,18 @@ pub fn migrate(input: TokenStream) -> TokenStream {
     migrations().unwrap_or_else(|e| e.to_compile_error()).into()
 }
 
-/// The crate's directory, and the one its project is read from for the code at `span`: the crate's
-/// too, or a folder below it with configuration of its own that the code's file is in, as a `.sql`
-/// file there reads it. `REYLO_CONFIG` names one project for the whole crate.
-fn project_dir(span: proc_macro2::Span) -> syn::Result<(PathBuf, PathBuf)> {
+/// The crate's directory, and the folder of the source file that holds the code at `span`, its links
+/// resolved: the crate's where the compiler names no file.
+fn folder(span: proc_macro2::Span) -> syn::Result<(PathBuf, PathBuf)> {
     let krate = std::env::var("CARGO_MANIFEST_DIR").map(PathBuf::from).map_err(|_| syn::Error::new(span, "CARGO_MANIFEST_DIR is not set"))?;
-    let env: std::collections::HashMap<String, String> = std::env::vars().collect();
-    let folder = || {
-        let file = span.unwrap().local_file()?.canonicalize().ok()?;
-        let dir = reylo_engine::project::configured_dir(file.parent()?, &env)?;
-        let below = dir.strip_prefix(krate.canonicalize().ok()?).ok()?;
-        (!below.as_os_str().is_empty()).then(|| krate.join(below))
-    };
-    let dir = if env.get("REYLO_CONFIG").is_none_or(|file| file.is_empty()) { folder() } else { None };
-    Ok((krate.clone(), dir.unwrap_or(krate)))
+    let folder = span.unwrap().local_file().and_then(|file| Some(file.canonicalize().ok()?.parent()?.to_path_buf()));
+    Ok((krate.clone(), folder.unwrap_or(krate)))
 }
 
 fn migrations() -> syn::Result<TokenStream2> {
     let span = proc_macro2::Span::call_site();
-    let (_, project) = project_dir(span)?;
+    let (krate, folder) = folder(span)?;
+    let project = embedded::code_dir(&krate, &folder, &std::env::vars().collect());
     let (root, home) = embedded::home(&project).map_err(|e| syn::Error::new(span, e))?;
     // As messages show the project's paths, `reylo/migrations` on every platform.
     let shown = home.strip_prefix(&root).unwrap_or(&home).to_string_lossy().replace('\\', "/");

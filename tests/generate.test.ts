@@ -204,7 +204,7 @@ test("reylo generate:typescript --url types the queries by the database it names
   assert.equal(params("own.ts"), '{ id: Id<number, "main.users.id"> }');
   // A file --url names that is not there is that database, unreachable: never the project's analysis.
   const missing = reylo(root, ["generate:typescript", "src", "--out", "missing.ts", "--url", "file:stagng.db"]);
-  assert.equal(missing.status, 1, missing.out);
+  assert.equal(missing.status, 2, missing.out);
   assert.equal(existsSync(join(root, "missing.ts")), false);
   for (const flag of [["--url", "file:other.db"], ["--url=file:./other.db"]]) {
     const r = reylo(join(root, "other"), ["generate:typescript", "../src", "--out", "../named.ts", ...flag]);
@@ -272,13 +272,13 @@ test("in the cache Rust and TypeScript share, an offline build reads the databas
   const offline = { REYLO_OFFLINE: "1", DATABASE_URL: "file:./empty.db" };
   // An error alone is the answer.
   refused(generate("rust-sqlx", { DATABASE_URL: "file:./empty.db" }));
+  for (const env of [offline, {}]) refused(generate("typescript", env));
   refused(generate("rust-sqlx", offline));
-  refused(generate("typescript", {}));
   const typed = () => {
-    const rust = generate("rust-sqlx", offline);
-    assert.equal(rust.status, 0, rust.err);
-    const typescript = generate("typescript", {});
-    assert.equal(typescript.status, 0, typescript.err);
+    for (const [generator, env] of [["rust-sqlx", offline], ["typescript", offline], ["typescript", {}]] as const) {
+      const r = generate(generator, env);
+      assert.equal(r.status, 0, r.err);
+    }
   };
   assert.equal(generate("rust-sqlx", { DATABASE_URL: "file:./app.db" }).status, 0);
   typed();
@@ -303,6 +303,37 @@ test("in the cache Rust and TypeScript share, an offline build reads the databas
   refused(generate("rust-sqlx", { DATABASE_URL: "file:./app.db" }));
   refused(generate("rust-sqlx", offline));
   refused(generate("typescript", {}));
+});
+
+test("under REYLO_OFFLINE both generators read reylo/.cache/ alone, and fail on a query it holds nothing of", () => {
+  const root = project({ "Cargo.toml": '[package]\nname = "app"\nversion = "0.1.0"\n', "q/get_user.sql": "select id, name from users where id = :id\n" }, { sqlite: SQLITE });
+  // A URL whose resolving would fail, and run a command first.
+  const unread = "direct_url: file:$(echo ran > ran)${UNSET}\n";
+  const offline = { ...ENV, REYLO_OFFLINE: "True" };
+  for (const [command, out] of [["generate:typescript", "out.ts"], ["generate:rust-sqlx", "out.rs"]] as const) {
+    const run = (env: NodeJS.ProcessEnv, ...more: string[]) => reylo(root, [command, "q", "--out", out, ...more], env);
+    rmSync(join(root, "reylo"), { recursive: true, force: true });
+    writeFileSync(join(root, ".reylo.yaml"), unread);
+    const missing = run(offline);
+    assert.equal(missing.status, 1);
+    assert.equal(missing.err, "✗ q/get_user.sql: Offline (REYLO_OFFLINE in the environment), and reylo/.cache has no analysis of this statement: build once where the database can be reached, with offline builds off\n");
+    const both = run({ ...offline, REYLO_REQUIRE_LIVE: "1" });
+    assert.equal(both.status, 1);
+    assert.match(both.err, /^✗ q\/get_user\.sql: REYLO_REQUIRE_LIVE=1 conflicts with REYLO_OFFLINE/);
+    assert.equal(existsSync(join(root, out)), false);
+    // The database --url names is asked, and its analysis saved.
+    const live = run(offline, "--url", "file:./app.db");
+    assert.equal(live.status, 0, live.err);
+    const saved = run(offline);
+    assert.deepEqual([saved.status, saved.out], [0, `» No change to ${out}\n`]);
+    assert.match(saved.err, /^reylo: offline \(REYLO_OFFLINE in the environment\); building from reylo\/\.cache\/, analyzed \d{4}-\d\d-\d\d\n$/);
+    assert.equal(existsSync(join(root, "ran")), false);
+    // sqlx's own switch is Rust's alone.
+    writeFileSync(join(root, ".reylo.yaml"), "direct_url: file:./empty.db\n");
+    new DatabaseSync(join(root, "empty.db")).close();
+    const sqlx = run({ ...ENV, SQLX_OFFLINE: "true" });
+    assert.equal(sqlx.status, command === "generate:typescript" ? 1 : 0, sqlx.err);
+  }
 });
 
 test("each .sql file's project is its own directory's, in reylo generate:rust-sqlx and reylo generate:typescript, and a folder's own project file is read", () => {
@@ -582,7 +613,8 @@ test("both generators require a live database only when requested", () => {
       const args = [command, "src", "--out", out];
       rmSync(join(root, out));
       const failed = reylo(root, args, strict);
-      assert.equal(failed.status, 1, failed.err);
+      // The file is gone, which is a database that can't be reached; with no URL, none was tried.
+      assert.equal(failed.status, file === "app.db" ? 2 : 1, failed.err);
       assert.match(failed.err, /REYLO_REQUIRE_LIVE/);
       assert.equal(existsSync(join(root, out)), false);
       const offline = reylo(root, args);

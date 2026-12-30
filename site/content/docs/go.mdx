@@ -551,17 +551,20 @@ A parameter for that column takes the same struct.
 A key that may be missing or `null` is a `JSONOptional`, so a partial update can tell them apart:
 
 ```sql title="db/patch_user.sql"
-update users u
-set (name, bio) = (
-  select p.name, p.bio
-  from jsonb_populate_record(u, :patch::jsonb('{
+with input as (
+  select :patch::jsonb('{
     "type": "object",
     "properties": {
       "name": { "type": "string" },
       "bio": { "type": ["string", "null"] }
     },
     "additionalProperties": false
-  }')) p
+  }') as patch
+)
+update users u
+set (name, bio) = (
+  select p.name, p.bio
+  from input, jsonb_populate_record(u, input.patch) p
 )
 where u.id = :id
 ```

@@ -35,3 +35,6 @@ insert into posts (author_id, title) values (1, 'hello'), (1, 'again');
 insert into settings values (1, '{"theme": "dark", "font_size": 14, "tabs": ["a"]}'), (2, '{"theme": "light", "font_size": 12}');
 create table places (id int primary key, pin point not null, shape geometry);
 insert into places values (1, ST_GeomFromText('POINT(1.5 -2)'), ST_GeomFromText('LINESTRING(0 0, 1 1)'));
+
+-- A table whose columns another database holds in another order.
+create table contacts (id int primary key, given varchar(50) not null, family varchar(50) not null);

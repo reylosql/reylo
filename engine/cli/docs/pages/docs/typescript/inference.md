@@ -243,7 +243,7 @@ A few rules:
 
 - **SQL `NULL` vs JSON `null`:** For a non-nullable parameter, `null` is passed as JSON `null`, if the schema allows `"null"`. To make it optional and pass SQL `NULL`, wrap the cast in `nullable(…)`, as in `:meta::nullable(jsonb('{…}'))`.
 - **Inferred column schemas on Postgres:** A parameter written to a column with a [JSON Schema `CHECK` constraint](https://reylo.dev/docs/postgres#json) takes that schema. No cast needed.
-- **More schema forms:** See [nested objects and formats](https://reylo.dev/docs/typescript/inference?example=typed-json), [`oneOf` unions](https://reylo.dev/docs/typescript/inference?example=oneof), and [JSON bulk inserts](https://reylo.dev/docs/typescript/inference?example=bulk-inserts).
+- **More schema forms:** See [nested objects and formats](https://reylo.dev/docs/typescript/inference?example=typed-json), [`oneOf` unions](https://reylo.dev/docs/typescript/inference?example=oneof), and [bulk inserts](https://reylo.dev/docs/typescript/inference#bulk-inserts).
 
 Syntax and compiled SQL vary by database:
 
@@ -255,70 +255,199 @@ Syntax and compiled SQL vary by database:
 | SQL Server | `@p::json('{…}')` | `CAST(@p_1 AS nvarchar(max))` |
 | ClickHouse | Not supported | Use typed parameters like `{p:String}` |
 
-## Structured parameters
+## Bulk inserts
 
-To pass an array of objects, cast a parameter to `::rows(…)`. For one object, use `::row(…)`. Put it right after `insert into <table>`, and Reylo writes the column list for you:
-
-**main.ts (Postgres)**:
+To insert many rows, pass an array of objects as one [JSON parameter](https://reylo.dev/docs/typescript/inference#json-parameters):
 
 ```ts
-import addUsers from "./add_users.sql";
+import createUsers from "./create_users.sql";
 
-const created = await db.run(addUsers, {
-  users: [
-    { name: "Ada", email: "ada@example.com", role: "admin" },
-    { name: "Grace" }, // role takes its database default; email stores NULL
-    { name: "Linus", email: null }, // explicit null stores NULL
-  ],
-});
-```
-
-**main.ts (MySQL)**:
-
-```ts
-import addUsers from "./add_users.sql";
-
-// every row passes the same keys; omitting role uses its database default
-await db.run(addUsers, {
+await db.run(createUsers, {
   users: [
     { name: "Ada", email: "ada@example.com" },
-    { name: "Linus", email: null }, // explicit null stores NULL
+    { name: "Grace", email: null },
   ],
 });
 ```
 
-**main.ts (SQLite)**:
+In the query, unpack the array into rows:
+
+Postgres:
+
+```sql
+with input as (
+  select :users::jsonb('{
+    "type": "array",
+    "items": {
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "email": { "type": ["string", "null"] }
+      },
+      "required": ["name", "email"]
+    }
+  }') as users
+)
+insert into users (name, email)
+select u.name, u.email
+from input, jsonb_to_recordset(input.users) as u(name text, email text)
+```
+
+```ts
+// Params
+{ users: { name: string; email: string | null }[] }
+// Returns
+void
+```
+
+MySQL:
+
+```sql
+insert into users (name, email)
+with input as (
+  select :users::json('{
+    "type": "array",
+    "items": {
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "email": { "type": ["string", "null"] }
+      },
+      "required": ["name", "email"]
+    }
+  }') as users
+)
+select u.name, u.email
+from input, json_table(input.users, '$[*]' columns (
+  name text path '$.name',
+  email varchar(255) path '$.email'
+)) as u
+```
+
+```ts
+// Params
+{ users: { name: string; email: string | null }[] }
+// Returns
+void
+```
+
+SQLite:
+
+```sql
+with input as (
+  select :users::json('{
+    "type": "array",
+    "items": {
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "email": { "type": ["string", "null"] }
+      },
+      "required": ["name", "email"]
+    }
+  }') as users
+)
+insert into users (name, email)
+select u.value ->> 'name', u.value ->> 'email'
+from input, json_each(input.users) as u
+```
+
+```ts
+// Params
+{ users: { name: string; email: string | null }[] }
+// Returns
+void
+```
+
+SQL Server:
+
+```sql
+with input as (
+  select @users::json('{
+    "type": "array",
+    "items": {
+      "type": "object",
+      "properties": {
+        "name": { "type": "string" },
+        "email": { "type": ["string", "null"] }
+      },
+      "required": ["name", "email"]
+    }
+  }') as users
+)
+insert into users (name, email)
+select u.name, u.email
+from input cross apply openjson(input.users) with (
+  name nvarchar(100) '$.name',
+  email nvarchar(255) '$.email'
+) as u
+```
+
+```ts
+// Params
+{ users: { name: string; email: string | null }[] }
+// Returns
+void
+```
+
+As shorthand, cast the parameter to `::rows(…)`. The call stays the same:
+
+Postgres and SQLite:
+
+```sql
+insert into users :users::rows(name text not null, email text)
+```
+
+```ts
+// Params
+{ users: readonly { name: string; email?: string | null }[] }
+// Returns
+void
+```
+
+MySQL:
+
+```sql
+insert into users :users::rows(name text not null, email varchar(255))
+```
+
+```ts
+// Params
+{ users: readonly { name: string; email?: string | null }[] }
+// Returns
+void
+```
+
+## Structured parameters
+
+Cast a parameter to `::rows(…)` for an array of objects, or `::row(…)` for one object. Mark a member with `?`, and a row that leaves it out takes the column's default:
+
+`main.ts`:
 
 ```ts
 import addUsers from "./add_users.sql";
 
-const created = await db.run(addUsers, {
-  users: [
-    { name: "Ada", email: "ada@example.com", role: "admin" },
-    { name: "Grace" }, // role takes its database default; email stores NULL
-    { name: "Linus", email: null }, // explicit null stores NULL
-  ],
+await db.run(addUsers, {
+  users: [{ name: "Ada" }, { name: "Grace" }], // role takes its default
 });
 ```
 
 **add_users.sql (Postgres)**:
 
 ```sql
-insert into users :users::rows(name text not null, email text, role? user_role not null)
-returning id, name, email, role
+insert into users :users::rows(name text not null, role? user_role not null)
 ```
 
 **add_users.sql (MySQL)**:
 
 ```sql
-insert into users :users::rows(name text not null, email varchar(255), role? enum('admin', 'member') not null)
+insert into users :users::rows(name text not null, role? enum('admin', 'member') not null)
 ```
 
 **add_users.sql (SQLite)**:
 
 ```sql
-insert into users :users::rows(name text not null, email text, role? text not null)
-returning id, name, email, role
+insert into users :users::rows(name text not null, role? text not null)
 ```
 
 Write each member as `name[?] type [not null]`. The type can be a [JSON Schema cast](https://reylo.dev/docs/typescript/inference#json-parameters) like `jsonb('…')`:
@@ -379,4 +508,4 @@ Support and per-row defaults vary by database:
 | --- | --- |
 | Postgres, SQLite | Supported. Rows can omit different keys. One static statement applies the database defaults, checked for freshness |
 | MySQL | Supported. Every row in one insert batch must pass the same keys, or `.run()` throws a `TypeError` |
-| SQL Server, ClickHouse | Not supported (a type error). On SQL Server, use [JSON Schema bulk inserts](https://reylo.dev/docs/typescript/inference?example=bulk-inserts) |
+| SQL Server, ClickHouse | Not supported (a type error). On SQL Server, use a [JSON parameter](https://reylo.dev/docs/typescript/inference#bulk-inserts) |

@@ -3894,7 +3894,7 @@ async fn a_run_cut_off_goes_on_where_its_schema_is_unchanged(mut p: P) {
     let cut_off = async |p: &mut P, last: &str, next: &str| {
         if p.d == Dialect::Postgres {
             p.file(next, "select pg_terminate_backend(pg_backend_pid());");
-            assert_eq!(p.migrate().await, 1, "{}", p.peek());
+            assert_eq!(p.migrate().await, 2, "{}", p.peek());
             std::fs::remove_file(migrations.join(next)).unwrap();
         } else {
             assert_eq!(p.migrate().await, 0, "{}", p.peek());
@@ -10080,10 +10080,10 @@ mod adversarial {
         assert_has!(said.join("\n"), r"^» Using (pg_dump output|the database's dump) instead of Reylo's SQL\n  No shadow database can be made to check Reylo's own SQL for it: [\s\S]+shadow_url[\s\S]*$");
         // A shadow_url that answers nothing, and one whose role can't create a database either.
         let nowhere = if p.d == Dialect::Postgres { "postgres://postgres@127.0.0.1:1/none" } else { "mysql://root@127.0.0.1:1/none" };
-        for shadow_url in [nowhere.to_string(), p.url.clone()] {
+        for (shadow_url, code) in [(nowhere.to_string(), 2), (p.url.clone(), 1)] {
             let mut said = Vec::new();
             let result = reylo_migrate::db_introspect(&Options { shadow_url: Some(shadow_url.clone()), ..p.opts() }, &[], &mut |l: &str| said.push(l.to_string())).await;
-            assert!(matches!(result, Ok(Err(1))), "{shadow_url}: {}", said.join("\n"));
+            assert!(matches!(result, Ok(Err(c)) if c == code), "{shadow_url}: {}", said.join("\n"));
             assert_has!(said.join("\n"), r"^✗ Reylo can't create a shadow database on shadow_url's server\n  [\s\S]+\n  Reylo checks its SQL on a shadow database before printing it\.\n  Check that the server is running and its role can create databases, or point shadow_url in \.reylo\.yaml at one that can\.\n\nNothing was changed\.$");
         }
         p.schema("create table users (id int primary key);");
@@ -16158,7 +16158,7 @@ fn reylo_run_refuses_a_file_that_is_not_there() {
         let url = format!("sqlite:{}", p.dir.join("prod.sqlitee").display());
         let items = [("create".to_string(), "create table audit (seen timestamp)".to_string())];
         let code = p.run(async |o, log| reylo_migrate::run_sql(&reylo_migrate::Options { url: url.clone(), ..o.clone() }, &items, log).await).await;
-        assert_eq!(code, 1, "{}", p.peek());
+        assert_eq!(code, 2, "{}", p.peek());
         assert_has!(p.output(), r"✗ There's no SQLite database at [^\n]*\n\nNothing was changed\.");
         assert!(!p.dir.join("prod.sqlitee").exists(), "a file was made");
     })

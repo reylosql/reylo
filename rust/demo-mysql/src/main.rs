@@ -115,6 +115,9 @@ mod swapped {
     }
 }
 
+#[reylo::sql("select * from contacts")]
+mod all_contacts {}
+
 #[tokio::main]
 async fn main() -> Result<(), sqlx::Error> {
     let pool = sqlx::MySqlPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL names the demo database")).await?;
@@ -252,5 +255,15 @@ async fn main() -> Result<(), sqlx::Error> {
     assert_eq!(swapped::Query { id: &id.to_string() }.run(&mut *tx).await?.id, Some(id));
     tx.rollback().await?;
     println!("14. uuids       {error}");
+
+    // `select *` on a database that holds the table's columns in another order, with one more.
+    {
+        use sqlx::Connection;
+        let mut conn = sqlx::MySqlConnection::connect(&std::env::var("DATABASE_URL").expect("read above")).await?;
+        sqlx::raw_sql("create temporary table contacts (id int primary key, family varchar(50) not null, given varchar(50) not null, added varchar(50)); insert into contacts values (1, 'Lovelace', 'Ada', null)").execute(&mut conn).await?;
+        let contact = all_contacts::Query.run(&mut conn).await?.remove(0);
+        assert_eq!((contact.id, &*contact.given, &*contact.family), (1, "Ada", "Lovelace"));
+        println!("15. order       {contact:?}");
+    }
     Ok(())
 }
