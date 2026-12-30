@@ -7,5 +7,5 @@ delete_hits.sql: none (page: varchar) -> {  }
 insert_hit.sql: none (page: varchar(≤20)) -> {  }
 insert_user.sql: none (name: varchar(≤20)) -> {  }
 insert_user_with_key.sql: none (id: int, name: varchar(≤20)) -> {  }
-read_hit.sql: at_most_one (id: int32) -> { id: int, page: varchar(≤20), n: int }
+read_hit.sql: at_most_one (id: int) -> { id: int, page: varchar(≤20), n: int }
 update_hits.sql: none (page: varchar) -> {  }
