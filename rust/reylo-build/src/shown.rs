@@ -4,13 +4,13 @@
 //! example) and the docs site's /play (its WebAssembly component, engine/wasip2) both print them
 //! here.
 
-use crate::{Dates, Decimals, Dialect, Options};
+use crate::{Dates, Decimals, Dialect, Driver, Options};
 use proc_macro2::Span;
 use quote::ToTokens;
 use serde_json::Value;
 
 /// Base sqlx options. The docs and playground also enable jiff, as in the install example.
-pub const OPTIONS: Options = Options { dates: Some(Dates::Chrono), uuid: true, decimals: Some(Decimals::RustDecimal), pgvector: false, networks: None, mac_address: false, bit_vec: false, sqlx_0_8: false };
+pub const OPTIONS: Options = Options { dates: Some(Dates::Chrono), uuid: true, decimals: Some(Decimals::RustDecimal), pgvector: false, networks: None, mac_address: false, bit_vec: false, sqlx_0_8: false, driver: Driver::Sqlx };
 
 /// A statement's parameters, `Query { id: i32 }`, and what `.run()` returns, each followed by the
 /// items it names.

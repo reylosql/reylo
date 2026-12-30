@@ -50,14 +50,28 @@ mod query;
 #[cfg(feature = "query")]
 #[proc_macro]
 pub fn query(input: TokenStream) -> TokenStream {
-    query::inline(input)
+    query::inline(input, reylo_build::Driver::Sqlx)
+}
+
+/// `reylo::query!`, run on tokio-postgres: `reylo::tokio_postgres::query!`.
+#[cfg(all(feature = "query", feature = "tokio_postgres"))]
+#[proc_macro]
+pub fn query_tokio_postgres(input: TokenStream) -> TokenStream {
+    query::inline(input, reylo_build::Driver::TokioPostgres)
+}
+
+/// `#[reylo::sql]`, run on tokio-postgres: `#[reylo::tokio_postgres::sql]`.
+#[cfg(all(feature = "query", feature = "tokio_postgres"))]
+#[proc_macro_attribute]
+pub fn sql_tokio_postgres(attr: TokenStream, item: TokenStream) -> TokenStream {
+    query::module(attr, item, reylo_build::Driver::TokioPostgres)
 }
 
 /// A statement, typed by the database at compile time: `#[reylo::sql("select …")] pub mod get_user {}`.
 #[cfg(feature = "query")]
 #[proc_macro_attribute]
 pub fn sql(attr: TokenStream, item: TokenStream) -> TokenStream {
-    query::module(attr, item)
+    query::module(attr, item, reylo_build::Driver::Sqlx)
 }
 
 /// The project's migrations, its lock and its `schema.sql`, compiled into the crate:

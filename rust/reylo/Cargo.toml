@@ -22,6 +22,8 @@ sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio
 # sqlx 0.8 turns those on in its own sqlx, the same crate, as it does for its own code; json is one
 # of sqlx's default features.
 sqlx08 = { package = "sqlx", version = "0.8", default-features = false, features = ["runtime-tokio"], optional = true }
+# tokio-postgres, which Postgres's queries run on in place of sqlx, or beside it.
+tokio-postgres = { version = "0.7.17", default-features = false, features = ["with-serde_json-1"], optional = true }
 serde = { version = "1", features = ["derive"] }
 serde_json = { version = "1", features = ["raw_value"] }
 # The rows a statement returns, read one at a time: `.run()` stops at a second row its
@@ -56,8 +58,11 @@ tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
 [features]
 default = ["sqlx_0_9", "postgres", "macros", "migrate"]
 # The sqlx the queries run on, one of the two: its 0.9 releases, or its 0.8 releases.
-sqlx_0_9 = ["dep:sqlx"]
-sqlx_0_8 = ["dep:sqlx08", "reylo-macros?/sqlx_0_8"]
+sqlx_0_9 = ["dep:sqlx", "reylo-macros?/sqlx"]
+sqlx_0_8 = ["dep:sqlx08", "reylo-macros?/sqlx", "reylo-macros?/sqlx_0_8"]
+# tokio-postgres 0.7, for Postgres alone: in place of sqlx, or beside it, since its queries are written
+# with macros of its own, `reylo::tokio_postgres::query!` and `#[reylo::tokio_postgres::sql]`.
+tokio_postgres_0_7 = ["dep:tokio-postgres", "reylo-macros?/tokio_postgres"]
 # `reylo::query!`, `#[reylo::sql]` and `#[reylo::reflect]`, which type a statement as the crate
 # compiles: each database's feature builds its engine and client into them.
 macros = ["dep:reylo-macros", "reylo-macros/query"]
@@ -75,7 +80,7 @@ chrono = ["dep:chrono", "sqlx?/chrono", "reylo-macros?/chrono"]
 time = ["_time", "reylo-macros?/time"]
 jiff = ["dep:jiff", "_time", "reylo-macros?/jiff"]
 _time = ["dep:time", "sqlx?/time"]
-uuid = ["dep:uuid", "sqlx?/uuid", "reylo-macros?/uuid"]
+uuid = ["dep:uuid", "sqlx?/uuid", "tokio-postgres?/with-uuid-1", "reylo-macros?/uuid"]
 rust_decimal = ["dep:rust_decimal", "sqlx?/rust_decimal", "sqlx08?/rust_decimal", "reylo-macros?/rust_decimal"]
 bigdecimal = ["dep:bigdecimal", "sqlx?/bigdecimal", "sqlx08?/bigdecimal", "reylo-macros?/bigdecimal"]
 # pgvector's `vector` and `halfvec` as the crate's own `pgvector::Vector` and `pgvector::HalfVector`

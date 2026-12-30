@@ -3,7 +3,7 @@
 
 use reylo_build::analysis::Found;
 use reylo_build::packages::Own;
-use reylo_build::{Dialect, Enabled, Features, Overrides, Partial, PartialField, RowOverride, RustCodecs};
+use reylo_build::{Dialect, Driver, Enabled, Features, Overrides, Partial, PartialField, RowOverride, RustCodecs};
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
@@ -12,7 +12,7 @@ use std::sync::Arc;
 use syn::ext::IdentExt;
 use syn::{Item, ItemEnum, ItemMod, LitStr, UseTree};
 
-pub(crate) fn inline(input: TokenStream) -> TokenStream {
+pub(crate) fn inline(input: TokenStream, driver: Driver) -> TokenStream {
     use syn::parse::{Parse, Parser};
     let parse = |input: syn::parse::ParseStream| {
         let sql: LitStr = input.parse()?;
@@ -23,7 +23,7 @@ pub(crate) fn inline(input: TokenStream) -> TokenStream {
         let project = project(sql.span())?;
         let (dialect, analysis) = analyze(&project, &sql)?;
         let duration = reylo_build::holds_duration(&analysis);
-        features(project.config.rust.codecs, duration, sql.span()).expression(dialect, &analysis, sql.span(), &args, query_inputs(Some(&project), duration))
+        features(driver, project.config.rust.codecs, duration, sql.span()).expression(dialect, &analysis, sql.span(), &args, query_inputs(Some(&project), duration))
     };
     parse.parse(input).unwrap_or_else(|e| {
         let error = e.to_compile_error();
@@ -31,13 +31,13 @@ pub(crate) fn inline(input: TokenStream) -> TokenStream {
     }).into()
 }
 
-pub(crate) fn module(attr: TokenStream, item: TokenStream) -> TokenStream {
+pub(crate) fn module(attr: TokenStream, item: TokenStream, driver: Driver) -> TokenStream {
     let sql = syn::parse_macro_input!(attr as LitStr);
     let module = syn::parse_macro_input!(item as ItemMod);
-    expand(&sql, module).into()
+    expand(&sql, module, driver).into()
 }
 
-fn expand(sql: &LitStr, module: ItemMod) -> TokenStream2 {
+fn expand(sql: &LitStr, module: ItemMod, driver: Driver) -> TokenStream2 {
     let ItemMod { attrs, vis, ident, content, .. } = module;
     let Some((_, mut own)) = content else {
         return syn::Error::new(ident.span(), format!("write the module with braces, `mod {ident} {{}}`: the query's types go inside it")).to_compile_error();
@@ -52,7 +52,7 @@ fn expand(sql: &LitStr, module: ItemMod) -> TokenStream2 {
     // Where the statement cannot be typed, its error stands at the statement, and empty stand-ins
     // for the two structs keep the crate's own items in the module from adding errors of their own.
     let project = project(sql.span());
-    let (body, duration) = project.clone().and_then(|project| items(&project, sql, &overrides)).unwrap_or_else(|e| {
+    let (body, duration) = project.clone().and_then(|project| items(&project, sql, &overrides, driver)).unwrap_or_else(|e| {
         let error = e.to_compile_error();
         let stand_ins = reylo_build::stand_ins(&overrides);
         (quote!(#error #stand_ins), false)
@@ -188,11 +188,11 @@ fn item_name(item: &Item) -> Option<String> {
 }
 
 /// The module's items, and whether its statement holds a duration.
-fn items(project: &Arc<Found>, sql: &LitStr, overrides: &Overrides) -> syn::Result<(TokenStream2, bool)> {
+fn items(project: &Arc<Found>, sql: &LitStr, overrides: &Overrides, driver: Driver) -> syn::Result<(TokenStream2, bool)> {
     let span = sql.span();
     let (dialect, analysis) = analyze(project, sql)?;
     let duration = reylo_build::holds_duration(&analysis);
-    Ok((features(project.config.rust.codecs, duration, span).module(dialect, &analysis, span, overrides, false)?.tokens, duration))
+    Ok((features(driver, project.config.rust.codecs, duration, span).module(dialect, &analysis, span, overrides, false)?.tokens, duration))
 }
 
 /// The analysis of the statement `sql`: the engine's diagnostics as errors at the literal, each placed
@@ -246,7 +246,13 @@ fn own(duration: bool) -> Option<Own> {
 
 /// The crates the expansion at `span` uses: those the project's `rust.codecs` names, else this crate's
 /// own, where the build has two for one kind of value, or jiff for a `duration`.
-fn features(codecs: RustCodecs, duration: bool, span: proc_macro2::Span) -> Features {
+fn features(driver: Driver, codecs: RustCodecs, duration: bool, span: proc_macro2::Span) -> Features {
+    let mut features = features_of(codecs, duration, span);
+    features.options.driver = driver;
+    features
+}
+
+fn features_of(codecs: RustCodecs, duration: bool, span: proc_macro2::Span) -> Features {
     let on = enabled();
     let Some(own) = own(duration) else { return on.features(on, codecs) };
     let krate = std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default();
@@ -385,7 +391,10 @@ fn expand_enum(project: &Arc<Found>, at: &LitStr, mut item: ItemEnum) -> syn::Re
 
     let ident = &item.ident;
     let trait_impl = reylo_build::enum_impl(ident, &type_name, &values);
-    let sqlx = if is_type {
+    // A query on tokio-postgres reads and binds any `reylo::Enum`.
+    let sqlx = if !cfg!(feature = "sqlx") {
+        quote!()
+    } else if is_type {
         reylo_build::postgres_impls(ident, &type_name)
     } else {
         let db = match dialect {

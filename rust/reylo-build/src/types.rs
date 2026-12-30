@@ -16,7 +16,7 @@
 //! ([`Types::finish`]).
 
 use crate::names;
-use crate::{Dates, Decimals, Dialect, Features, Networks, Options};
+use crate::{Dates, Decimals, Dialect, Driver, Features, Networks, Options};
 use proc_macro2::{Ident, Span, TokenStream as TokenStream2, TokenTree};
 use quote::{format_ident, quote};
 use reylo_engine_core::config::{RustCodecs, RustDates};
@@ -700,7 +700,7 @@ impl Types {
 
     /// An array sqlx decodes as a `Vec` of its elements: one the statement builds, or a Postgres
     /// array type (`_int4`); not a type that is an array only in its values, as pgvector's `vector`.
-    fn plain_array(&self, t: &Type) -> bool {
+    pub(crate) fn plain_array(&self, t: &Type) -> bool {
         match t.label.as_deref() {
             None => true,
             // `_int4`, and `public."_ResourceKind"` for a type whose name is quoted.
@@ -1042,7 +1042,7 @@ impl Types {
 
     /// A Postgres enum type, as against text whose values a CHECK or a constant lists: an enum
     /// type is named by its schema, where a domain is already named by its base ([`Types::based`]).
-    fn is_postgres_enum(&self, t: &Type) -> bool {
+    pub(crate) fn is_postgres_enum(&self, t: &Type) -> bool {
         matches!(&t.kind, Kind::Enum(_) | Kind::Literal(_)) && self.dialect == Dialect::Postgres && t.label.as_deref().is_some_and(|n| n.contains('.'))
     }
 
@@ -1051,11 +1051,16 @@ impl Types {
     /// address, a vector, a geometric type, an enum type, an array type) is its base's, with its
     /// base's codec, and the domain's checks run in the database. Every value passes through here,
     /// an array's elements included, before its name is read.
-    fn based<'t>(&self, t: &'t Type) -> Cow<'t, Type> {
+    pub(crate) fn based<'t>(&self, t: &'t Type) -> Cow<'t, Type> {
         match t.label.as_deref().and_then(|name| self.domains.get(name)) {
             Some(base) => Cow::Owned(Type { label: Some(base.clone()), ..t.clone() }),
             None => Cow::Borrowed(t),
         }
+    }
+
+    /// Where the statement stands, for an error.
+    pub(crate) fn span(&self) -> Span {
+        self.span
     }
 
     /// An item's stand-in name, until [`Types::finish`] names it.
@@ -1102,6 +1107,7 @@ impl Types {
                     self.shared_enums.push(SharedEnum { qualified: name.clone(), schema: module, name: base, tokens: postgres_enum_tokens(&shared_name, &name, &values) });
                 }
             }
+            None if self.options.driver == Driver::TokioPostgres => self.items.push(enum_tokens(&ident, &name, &values, quote!())),
             None => self.items.push(postgres_enum_tokens(&ident, &name, &values)),
         }
         let reference = EnumRef { ident, labels: values };
@@ -1770,6 +1776,7 @@ impl Types {
             None => None,
         };
         Ok(match ty {
+            Some(ty) if self.options.driver == Driver::TokioPostgres => (quote!(::reylo::tokio_postgres::types::Json<#ty>), Leaf::Json(Some(ty))),
             Some(ty) => (quote!(::reylo::sqlx::types::Json<#ty>), Leaf::Json(Some(ty))),
             None => (quote!(::reylo::serde_json::Value), Leaf::Json(None)),
         })
@@ -1952,7 +1959,9 @@ impl Types {
     }
 
     fn uuid(&self, label: &str) -> syn::Result<TokenStream2> {
-        if self.options.uuid {
+        if self.options.uuid && self.options.driver == Driver::TokioPostgres {
+            Ok(quote!(::reylo::__private::Uuid))
+        } else if self.options.uuid {
             Ok(quote!(::reylo::sqlx::types::Uuid))
         } else {
             Err(syn::Error::new(self.span, format!("{label} is a uuid: enable reylo's uuid feature")))
@@ -3085,6 +3094,7 @@ mod tests {
             mac_address: true,
             bit_vec: true,
             sqlx_0_8: false,
+            driver: Driver::Sqlx,
         };
         let normal = |t: TokenStream2| t.to_string().replace(' ', "");
 
@@ -3263,6 +3273,7 @@ mod tests {
             mac_address: true,
             bit_vec: true,
             sqlx_0_8: false,
+            driver: Driver::Sqlx,
         };
         let normal = |t: TokenStream2| t.to_string().replace(' ', "");
 

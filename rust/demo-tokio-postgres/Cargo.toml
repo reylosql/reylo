@@ -1,0 +1,26 @@
+[package]
+name = "demo-tokio-postgres"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Its statements are typed against the demo's database as it compiles, as demo-reylo's are.
+[features]
+live = []
+# sqlx on beside tokio-postgres, for queries written with its macros.
+both = ["reylo/sqlx_0_9", "dep:sqlx"]
+
+[[bin]]
+name = "demo-tokio-postgres"
+path = "src/main.rs"
+required-features = ["live"]
+
+[dependencies]
+reylo = { workspace = true, features = ["tokio_postgres_0_7", "macros", "postgres", "uuid"] }
+tokio-postgres = "0.7.19"
+deadpool-postgres = { version = "0.14", features = ["rt_tokio_1"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio", "json", "uuid"], optional = true }
+serde_json = "1"
+uuid = "1"
+futures-util = { version = "0.3", default-features = false, features = ["std", "async-await-macro"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }

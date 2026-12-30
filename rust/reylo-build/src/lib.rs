@@ -26,6 +26,7 @@
 //! - an enum per database enum the statement reads or binds, and a struct per JSON object it builds.
 
 mod names;
+mod tokio_postgres;
 mod types;
 #[cfg(feature = "analyze")]
 mod cache;
@@ -126,6 +127,16 @@ pub enum Networks {
     IpNet,
 }
 
+/// The driver the items run a query on, which the macro's path names.
+#[doc(hidden)]
+#[derive(Clone, Copy, PartialEq, Eq, Debug, Default)]
+pub enum Driver {
+    #[default]
+    Sqlx,
+    /// Postgres alone.
+    TokioPostgres,
+}
+
 /// The crates the generated items may name beside sqlx, each enabled in `reylo` by the feature of
 /// the same name. A statement whose types need one that is off fails, saying which to enable.
 #[doc(hidden)]
@@ -142,6 +153,7 @@ pub struct Options {
     /// Whether the crate runs on `reylo`'s `sqlx_0_8` feature (sqlx 0.8), where MySQL's `0xf2`
     /// `VECTOR` column type is rejected before any decoder runs.
     pub sqlx_0_8: bool,
+    pub driver: Driver,
 }
 
 /// What the query's module, as the crate wrote it, holds in place of the generated items.
@@ -326,6 +338,7 @@ impl Enabled {
             mac_address: self.has("mac_address"),
             bit_vec: self.has("bit-vec"),
             sqlx_0_8: self.has("sqlx_0_8"),
+            driver: Driver::default(),
         };
         Features { options, jiff: dates == Some("jiff"), sqlx_durations: false, codecs }
     }
@@ -445,11 +458,19 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         Dialect::Sqlite => (quote!(::reylo::sqlx::Sqlite), quote!(::reylo::sqlx::sqlite::SqliteRow)),
         Dialect::Mysql => (quote!(::reylo::sqlx::MySql), quote!(::reylo::sqlx::mysql::MySqlRow)),
     };
+    let on_tokio = options.driver == Driver::TokioPostgres;
+    if on_tokio && dialect != Dialect::Postgres {
+        return Err(syn::Error::new(span, "reylo::tokio_postgres runs Postgres's queries alone: use reylo::query! or #[reylo::sql], which run on sqlx"));
+    }
+    let mut tokio_reads = Vec::new();
     let mut fields = Vec::new();
     let mut gets = Vec::new();
     let mut values = Vec::new();
     for (i, column) in columns.iter().enumerate() {
         let field = field_ident(&column.name, span)?;
+        if on_tokio && types.tokio_type(column.whole.as_ref().unwrap_or(&column.ty)).is_none() {
+            return Err(types.no_tokio(&column.ty, &column.name));
+        }
         // An enum is named after its column, so it lists what the column holds in every query, not what
         // this one's WHERE leaves of it.
         let shape = types.column(column.whole.as_ref().unwrap_or(&column.ty), column.nullable, &column.name)?;
@@ -474,7 +495,12 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         let holds_uuid = shape.holds_uuid(&column.ty);
         // A field the crate declares may be the UUID such a column holds, which the field's type
         // says, so the trait reads the column itself.
-        let by_field = (whole_row || own.is_some()) && holds_uuid && options.uuid;
+        let by_field = (whole_row || own.is_some()) && holds_uuid && options.uuid && !on_tokio;
+        if on_tokio {
+            let (read_ty, value) = shape.tokio_read(quote!(v));
+            let ty = shape.ty();
+            tokio_reads.push(quote!(let #local: #ty = { let v = ::reylo::__private::tokio::get::<#read_ty>(row, #index)?; #value };));
+        }
         let mut convert = |at: Span| {
             let ident = format_ident!("__ReyloColumn{}", i, span = at);
             if by_field {
@@ -529,6 +555,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
     let mut declared = Vec::new();
     let mut declared_count = 0;
     let mut encodes = std::collections::HashMap::new();
+    let mut tokio_binds = std::collections::HashMap::new();
     let mut borrows = false;
     let order: Vec<String> = analysis["rewritten"]["order"].as_array().cloned().unwrap_or_default().iter().filter_map(|v| v.as_str().map(String::from)).collect();
     let mut uses = std::collections::HashMap::new();
@@ -549,12 +576,17 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
                 syn::Error::new(span, format!("the parameter `{}` is not a Rust identifier: use a simple placeholder such as `:id` and {binding}", param.name))
             })?
         };
+        let declared_as = types.tokio_type(&param.ty);
+        if on_tokio && declared_as.is_none() {
+            return Err(types.no_tokio(&param.ty, &format!(":{}", param.name)));
+        }
         let (shape, borrowed) = types.param(&param.ty, param.nullable, &param.name)?;
         if expression && matches!(shape.innermost().1, types::Leaf::Structured { .. } | types::Leaf::Composite) {
             return Err(syn::Error::new(span, format!("use `#[reylo::sqlx::sql]` for the structured parameter `{}` so its input type has a name", param.name)));
         }
         let own = params_partial.and_then(|p| p.fields.iter().find(|f| f.name == param.name));
         let this = quote!(&self.#field);
+        let mut tokio_value = shape.tokio_bound(this.clone());
         let (ty, encode) = match own {
             Some(own) => {
                 let written = &own.ty;
@@ -572,6 +604,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
                             types::Leaf::Label => quote!(<#ty as ::reylo::Enum>::label(#from(#v))),
                             _ => quote!(#from(#v)),
                         };
+                        tokio_value = Some(bind_shape(index, &shape, this.clone(), 0, &|v| quote!(::reylo::__private::tokio::Label(#from(#v)))));
                         bind_shape(index, &shape, this, 0, &convert)
                     }
                     // Any other field the crate declares is bound as the parameter's own type, which
@@ -583,13 +616,15 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
                         let index = declared_count;
                         declared_count += 1;
                         let text = types.takes_label(&param.ty);
-                        let (item, codec) = declared_param(index, param, &shape, borrowed, text);
+                        let (item, codec) = declared_param(index, param, &shape, borrowed, text, options.driver);
                         if let Some(codec) = codec {
                             vector_binds = true;
                             halfvec_binds |= codec == types::Codec::HalfVector;
                         }
                         declared.push(item);
-                        bind_declared(index, &param.name, &shape, this, 0, &mut declared, text)
+                        let bound = bind_declared(index, &param.name, &shape, this, 0, &mut declared, text);
+                        tokio_value = Some(bound.clone());
+                        bound
                     }
                 };
                 (quote!(#written), encode)
@@ -615,6 +650,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
             None => (Vec::new(), syn::parse_quote!(pub)),
         };
         param_fields.push(quote!(#(#attrs)* #vis #field: #ty));
+        tokio_binds.insert(param.name.clone(), (field.clone(), tokio_value, declared_as));
         encodes.insert(param.name.clone(), encode);
     }
     // Bound in the order the rewritten statement numbers them, a parameter written twice bound twice.
@@ -664,10 +700,22 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
             ),
         }
     };
-    let decode = (!columns.is_empty()).then(|| {
-        let names = columns.iter().map(|c| &c.name);
+    let on_tokio = on_tokio.then(|| {
+        let order: Vec<_> = order
+            .iter()
+            .filter_map(|name| {
+                let (field, value, declared) = tokio_binds.get(name)?;
+                Some((field.clone(), tokio_postgres::Bound { value: value.clone(), declared: declared.clone()? }))
+            })
+            .collect();
+        tokio_postgres::items(cardinality, &tokio_reads, &values, &order)
+    });
+    let names = columns.iter().map(|c| &c.name);
+    let decode = if let Some(items) = &on_tokio {
+        Some(items.decode.clone())
+    } else {
         // sqlx names a column it can't read by its place in the row.
-        quote! {
+        (!columns.is_empty()).then(|| quote! {
             #[allow(clippy::useless_conversion)]
             fn __reylo_decode(row: &#db_row) -> ::core::result::Result<Row, ::reylo::sqlx::Error> {
                 let read = || -> ::core::result::Result<Row, ::reylo::sqlx::Error> {
@@ -677,8 +725,8 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
                 };
                 read().map_err(|error| ::reylo::__private::named(row, error))
             }
-        }
-    });
+        })
+    };
 
     let row = match (&overrides.row, columns.is_empty()) {
         (_, true) | (Some(RowOverride::Whole), _) => quote!(),
@@ -717,6 +765,19 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
     let vector_binds = vector_binds.then(|| vector_bind_items(halfvec_binds));
     let vector_wire = finished.vector_wire.then(|| vector_wire_items(finished.halfvec_wire));
     let declared_items = (!declared.is_empty()).then(declared_items);
+    let methods = match &on_tokio {
+        Some(items) => items.methods(&out, expression, borrows),
+        None => quote! {
+            /// Runs the statement on a pool, a connection or a transaction.
+            pub async fn run<'e, E>(#receiver, db: E) -> ::reylo::sqlx::Result<#out>
+            where
+                E: ::reylo::sqlx::Executor<'e, Database = #db>,
+            {
+                #run
+            }
+            #stream
+        },
+    };
     let tokens = quote! {
         #(#nested)*
         #(#converts)*
@@ -735,14 +796,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         #row
         #decode
         impl #lifetime Params #lifetime {
-            /// Runs the statement on a pool, a connection or a transaction.
-            pub async fn run<'e, E>(#receiver, db: E) -> ::reylo::sqlx::Result<#out>
-            where
-                E: ::reylo::sqlx::Executor<'e, Database = #db>,
-            {
-                #run
-            }
-            #stream
+            #methods
         }
     };
     let mut tokens = finished.named(tokens);
@@ -1049,7 +1103,7 @@ fn column_refusal(column: &Column, ty: &TokenStream, uuid: Option<&str>) -> Toke
 /// JSON takes any value serde writes, as sqlx's `Json`; a cidr converts into its network type
 /// and is declared a cidr; a vector or a halfvec goes through reylo's codec. With the codec the
 /// parameter's kind takes, for `vector_bind_items`.
-fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: bool, text: bool) -> (TokenStream, Option<types::Codec>) {
+fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: bool, text: bool, driver: Driver) -> (TokenStream, Option<types::Codec>) {
     let ident = format_ident!("__ReyloParam{}", index);
     let (ty, leaf) = shape.innermost();
     let ty = if borrowed { quote!(::std::string::String) } else { ty.clone() };
@@ -1084,11 +1138,15 @@ fn declared_param(index: usize, param: &Param, shape: &types::Shape, borrowed: b
             (accepts, Some(*codec), body)
         }
         types::Leaf::Json(_) => {
+            let json = match driver {
+                Driver::Sqlx => quote!(::reylo::sqlx::types::Json),
+                Driver::TokioPostgres => quote!(::reylo::tokio_postgres::types::Json),
+            };
             let body = quote! {
                 impl<T: ::core::clone::Clone + ::reylo::serde::Serialize> #ident for T {
-                    type Bound = ::reylo::sqlx::types::Json<T>;
+                    type Bound = #json<T>;
                     fn bound(&self) -> Self::Bound {
-                        ::reylo::sqlx::types::Json(::core::clone::Clone::clone(self))
+                        #json(::core::clone::Clone::clone(self))
                     }
                 }
             };
