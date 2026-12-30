@@ -54,6 +54,8 @@ export {
   writeInteger as mysqlWriteInteger,
   writeValue as mysqlWriteValue,
   writeVector as mysqlWriteVector,
+  writtenTimeReader as mysqlWrittenTimeReader,
+  writtenTimestampReader as mysqlWrittenTimestampReader,
 } from "./mysql-values.ts";
 
 // SQLite.

@@ -4,6 +4,7 @@ import { DatabaseSync } from "node:sqlite";
 import { execute, type QueryModule } from "./run.ts";
 import { renderParamType, renderType } from "../src/render.ts";
 import * as pieces from "../src/module.ts";
+import { writtenTimeReader, writtenTimestampReader } from "../src/mysql-values.ts";
 import { textOf } from "../src/postgres-values.ts";
 import { columnKind, DecodeError, duration, hstore, hstoreText, instant, kindType, money, numbersInJson, parseRow, postgresInterval, postgresLiteral, postgresYear, RawJson, scalarKind, textDecoder, withinDimensions, utf8, writeJson } from "../src/values.ts";
 import { withBases, type EngineType } from "../src/engine-type.ts";
@@ -1075,4 +1076,13 @@ test("a driver's own array of JSON keeps its levels, each JSON value still its t
 test("bytes as text keep a leading U+FEFF, as the server's text has it, with a Buffer or without", () => {
   const bytes = Uint8Array.of(0xef, 0xbb, 0xbf, 0x61);
   for (const v of [Buffer.from(bytes), bytes]) assert.equal(utf8(v), "\uFEFFa");
+});
+
+test("MySQL: a date and time inside a document has the digits its type has, and its T, as a column of it has", () => {
+  const [whole, millis, micros] = [0, 3, 6].map(writtenTimestampReader);
+  const at = "2026-10-20 10:00:00.120000";
+  assert.deepEqual([whole!(at, "at"), millis!(at, "at"), micros!(at, "at")], ["2026-10-20T10:00:00", "2026-10-20T10:00:00.120", "2026-10-20T10:00:00.120000"]);
+  assert.deepEqual([0, 2, 6].map((digits) => writtenTimeReader(digits)("-838:59:59.250000", "took")), ["-838:59:59", "-838:59:59.25", "-838:59:59.250000"]);
+  // Read once more, as a document read again is, a value is itself.
+  for (const read of [whole!, millis!]) assert.equal(read(read(at, "at"), "at"), read(at, "at"));
 });
