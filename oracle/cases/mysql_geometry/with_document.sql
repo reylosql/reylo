@@ -1,1 +1,1 @@
-with w as (select id, loc as spot, area from places) select d.spot, d.area, json_object('spot', d.spot, 'area', d.area) as o, (select json_arrayagg(w.spot) from w) as l from (select spot, area from w) d
+with w as (select id, loc as spot, area from places) select d.spot, d.area, json_object('spot', d.spot, 'area', d.area) as o, json_array((select w.spot from w where w.id = d.id), d.spot) as l from (select id, spot, area from w) d
