@@ -1,6 +1,7 @@
 aggregated.sql: many () -> { a: bool?, b: bool? }
 captured.sql: many () -> { a: bool?, b: bool, c: bool? }
 grouped.sql: many () -> { a: bool?, count: int8 }
+grouped_exists.sql: many () -> { j: json { n: int32, count: int64 } }
 grouped_total.sql: many () -> { a: bool?, count: int8 }
 inside.sql: many () -> { a: bool, b: bool, c: bool, d: int4(1 | 2) }
 json.sql: many () -> { j: json { has: boolean, none: boolean, in: boolean, edited: boolean?, ids: int32[], maybe: int32?[] } }
@@ -12,7 +13,7 @@ outer_joined.sql: many () -> { id: int4, a: bool?, b: bool? } key (id)
 param.sql: many (1: text(¬NUL), 2: int4) -> { a: bool, b: bool }
 plain.sql: many () -> { a: bool, b: bool, c: bool, d: bool, e: bool }
 returning.sql: many () -> { id: int4, a: bool?, e: bool }
-returning_rows.sql: many () -> { j: json { name: string, has: boolean, in: boolean?, out: boolean?, case: int32? }, e: bool }
+returning_rows.sql: many () -> { j: json { name: string, has: boolean, in: any, case: int32?, alias: string }, e: bool }
 rows.sql: many () -> { a: bool, b: bool?, c: bool? }
 tested.sql: many () -> { a: bool }
 unions.sql: many () -> { a: bool?, b: bool?, c: bool, d: bool? }

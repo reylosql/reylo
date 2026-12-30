@@ -2355,7 +2355,7 @@ impl<'a> Engine<'a> {
         if let (true, Some(trust), Some(columns)) = (self.pinned.get(), trust, columns) {
             self.prewarmed.borrow_mut().insert(sql.to_string());
             for edited in [false, true].into_iter().filter(|edited| !edited || jsonshape::holds_edit(sql)) {
-                for probe in jsonshape::plan(sql, Dialect::Postgres, trust, columns, edited).statements() {
+                for probe in jsonshape::plan(sql, Dialect::Postgres, trust, columns, edited, false).statements() {
                     self.prewarm_probe(&probe.sql, trust);
                 }
             }
@@ -2374,39 +2374,18 @@ impl<'a> Engine<'a> {
     /// The JSON shapes `sql`'s own constructors build, with the describes of the probes they read
     /// and the JSON each probe column reads from a WITH query or a derived table ([`Engine::built`]).
     fn shapes(&self, sql: &str, trust: &Trust, columns: &Columns, params: &[u32], depth: usize) -> Lazy<(jsonshape::Plan, Vec<Option<jsonshape::Outcome>>)> {
-        let plan = jsonshape::plan(sql, Dialect::Postgres, trust, columns, self.edited.get());
-        let mut pending = false;
-        // Each statement the JSON is read through is a query of its own, allowed what one is: a
-        // column's are never another's, nor those that settle the statement's other columns.
-        let limits = self.limits.get();
-        let queries = plan.statements().filter(|p| !self.probed.borrow().contains(&p.sql)).count();
-        self.limits.set(Limits { probes: limits.probes + QUERY_PROBES * queries, calls: limits.calls + QUERY_PROBE_CALLS * queries });
-        let mut described = Vec::with_capacity(plan.probes.len());
-        // Whether each was described by what holds in a branch of a CASE.
-        let mut given = Vec::with_capacity(plan.probes.len());
-        for ((probe, plain), &held) in plan.probes.iter().zip(&plan.plain).zip(&plan.held) {
-            // A bare name read as an item's whole row may be a column of a FROM around it, which the narrow probe leaves out: such a probe is read over every FROM around it.
-            let around_first = probe.wider.is_some() && infer::whole_row_names(&probe.sql).is_none_or(|names| !names.is_empty());
-            fn forms(probe: &jsonshape::Probe, wide: bool) -> impl Iterator<Item = &str> {
-                Some(probe.sql.as_str()).filter(|_| !wide).into_iter().chain(probe.wider.as_deref())
-            }
-            let mut one = ("", Some(None));
-            let mut holds = false;
-            for (branch, sql) in forms(probe, around_first).map(|sql| (plain.is_some(), sql)).chain(plain.iter().flat_map(|plain| forms(plain, around_first)).map(|sql| (false, sql))) {
-                (holds, one) = (branch, (sql, self.draft(sql, trust, held)));
-                if !matches!(one.1, Some(None)) {
-                    break;
-                }
-            }
-            pending |= one.1.is_none();
-            described.push(one);
-            given.push(holds);
+        let mut plan = jsonshape::plan(sql, Dialect::Postgres, trust, columns, self.edited.get(), false);
+        // The server refuses a probe for one value it holds, which says nothing of the others there.
+        if self.drafts(&plan, trust).iter().zip(&plan.shared).any(|((_, one, _), shared)| *shared && matches!(one, Some(None))) {
+            plan = jsonshape::plan(sql, Dialect::Postgres, trust, columns, self.edited.get(), true);
         }
+        let described = self.drafts(&plan, trust);
+        let mut pending = described.iter().any(|(_, one, _)| one.is_none());
         // A whole row an outer join may null is read again with the row there, over the same
         // `FROM` its probe was described over, for the fields an object that exists holds: after
         // every probe, since a field without it is only less precise.
         let mut present = Vec::with_capacity(plan.probes.len());
-        for (i, (probe, (text, one))) in plan.probes.iter().zip(&described).enumerate() {
+        for (i, (probe, (text, one, _))) in plan.probes.iter().zip(&described).enumerate() {
             let read = match (plan.present.get(i).and_then(Option::as_ref), one) {
                 (Some(read), Some(Some(_))) => if *text == probe.sql { Some(read.sql.as_str()) } else { read.wider.as_deref() },
                 _ => None,
@@ -2421,7 +2400,7 @@ impl<'a> Engine<'a> {
             });
         }
         let mut outcomes: Vec<Option<jsonshape::Outcome>> = Vec::with_capacity(plan.probes.len());
-        for ((((text, one), present), given), (unsure, written)) in described.into_iter().zip(present).zip(given).zip(plan.unsure.iter().zip(&plan.written)) {
+        for (((text, one, given), present), (unsure, written)) in described.into_iter().zip(present).zip(plan.unsure.iter().zip(&plan.written)) {
             let Some(Some(mut d)) = one else {
                 outcomes.push(None);
                 continue;
@@ -2461,6 +2440,32 @@ impl<'a> Engine<'a> {
             return None;
         }
         Some((plan, outcomes))
+    }
+
+    /// Per probe of `plan`, the text that was described, its describe, and whether that is what holds in a
+    /// branch of a CASE.
+    fn drafts<'p>(&self, plan: &'p jsonshape::Plan, trust: &Trust) -> Vec<(&'p str, Lazy<Option<DescribedStatement>>, bool)> {
+        // Each statement the JSON is read through is a query of its own, allowed what one is: a
+        // column's are never another's, nor those that settle the statement's other columns.
+        let limits = self.limits.get();
+        let queries = plan.statements().filter(|p| !self.probed.borrow().contains(&p.sql)).count();
+        self.limits.set(Limits { probes: limits.probes + QUERY_PROBES * queries, calls: limits.calls + QUERY_PROBE_CALLS * queries });
+        let read = |((probe, plain), &held): ((&'p jsonshape::Probe, &'p Option<jsonshape::Probe>), &bool)| {
+            // A bare name read as an item's whole row may be a column of a FROM around it, which the narrow probe leaves out: such a probe is read over every FROM around it.
+            let around_first = probe.wider.is_some() && infer::whole_row_names(&probe.sql).is_none_or(|names| !names.is_empty());
+            fn forms(probe: &jsonshape::Probe, wide: bool) -> impl Iterator<Item = &str> {
+                Some(probe.sql.as_str()).filter(|_| !wide).into_iter().chain(probe.wider.as_deref())
+            }
+            let mut one = ("", Some(None), false);
+            for (branch, sql) in forms(probe, around_first).map(|sql| (plain.is_some(), sql)).chain(plain.iter().flat_map(|plain| forms(plain, around_first)).map(|sql| (false, sql))) {
+                one = (sql, self.draft(sql, trust, held), branch);
+                if !matches!(one.1, Some(None)) {
+                    break;
+                }
+            }
+            one
+        };
+        plan.probes.iter().zip(&plan.plain).zip(&plan.held).map(read).collect()
     }
 
     /// Per column of `sql`, described as `described`, the JSON a WITH query or a derived table
