@@ -144,8 +144,10 @@ export const checkText: Check = (type, written, v, dialect, fail) => {
   // Postgres writes a "char" past ASCII as its byte in octal.
   if (dialect === "postgres" && type.kind === "string" && type.label === "char" && /^\\[0-3][0-7]{2}$/.test(v)) return v;
   const { most, unit } = sizeOf(type, written, dialect), single = /^(?:windows-|IBM)/.test((type as { encoding?: string }).encoding ?? "");
+  // No text has more characters than UTF-16 code units.
+  if (most === undefined || (unit !== "byte" && v.length <= most)) return v;
   const held = unit === undefined ? [...v].length : unit === "code_unit" || single ? v.length : utf8Length(v);
-  if (most !== undefined && held > most) fail(`is ${written}, at most ${most} ${unit === undefined ? "characters" : unit === "byte" ? "bytes" : "UTF-16 code units"}; got ${held}, which the database would refuse or cut.`);
+  if (held > most) fail(`is ${written}, at most ${most} ${unit === undefined ? "characters" : unit === "byte" ? "bytes" : "UTF-16 code units"}; got ${held}, which the database would refuse or cut.`);
   return v;
 };
 
