@@ -95,7 +95,7 @@ test "a value in JSON the query builds is its column's, and one that can't be is
             assert user.posts[0].published_at == .Some(std.time.parse_rfc3339("2026-02-03T04:05:06.123456Z")?)
             assert user.posts[1].published_at is .None
             sql.exec_script("update posts set published_at = 'infinity' where title = 'Two' and user_id in (select id from users where email = 'doc@example.com')")?
-            let refused = try { let _ = blog.queries.user_with_posts(email: "doc@example.com")?; "read" } catch { e @ blog.queries.Unreadable { .. } => "$e", _ => "sql" }
+            let refused = try { let _ = blog.queries.user_with_posts(email: "doc@example.com")?; "read" } catch { blog.queries.Unreadable { query, column, why } => "${blog.queries.Unreadable { query, column, why }}", _ => "sql" }
             assert refused == "queries/user_with_posts.sql: posts[1].published_at can't hold infinity"
         }
     }

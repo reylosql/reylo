@@ -212,7 +212,7 @@ impl Module {
         }
         match self.defined.get(name) {
             Some(same) if *same == definition => {}
-            Some(_) => return Err(format!("two types would be named {name}: rename one of the files")),
+            Some(_) => return Err(format!("two types would be named {name}: rename one of the files, or alias the column")),
             None => {
                 self.defined.insert(name.into(), definition.clone());
                 self.own.push(definition);

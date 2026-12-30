@@ -95,7 +95,7 @@ impl Ty {
 
     pub(super) fn read(&self, of: &Value, value: &str) -> String {
         let nullable = of["nullable"] == true;
-        if self.blood == "sql.Val" {
+        if self.blood == "sql.Val" && !matches!(self.read, Read::Built(_)) {
             return format!("{value}.clone()");
         }
         match &self.read {
@@ -189,12 +189,12 @@ fn leaf(dialect: Dialect, ty: &Ty) -> Result<(String, Reader), String> {
         _ => ("reylo_cell", Some(&ty.read)),
     };
     let one = match read {
-        Some(_) if ty.blood == "sql.Val" => "c.clone()".into(),
-        Some(Read::FromVal) => "sql.FromVal.from_val(c)?".into(),
-        Some(Read::By(helper)) => format!("{helper}(c)?"),
+        Some(_) if ty.blood == "sql.Val" => ".Ok(c.clone())".into(),
+        Some(Read::FromVal) => "try { sql.FromVal.from_val(c)? }".into(),
+        Some(Read::By(helper)) => format!("try {{ {helper}(c)? }}"),
         _ => return Err("no Blood type for a value in the JSON it builds: cast it to text".into()),
     };
-    Ok((ty.blood.clone(), Reader::Over(format!("{cell}(v) {{ c => try {{ {one} }} }}"))))
+    Ok((ty.blood.clone(), Reader::Over(format!("{cell}(v) {{ c => {one} }}"))))
 }
 
 fn postgres(t: &Value, codecs: &BloodCodecs) -> Ty {
@@ -516,6 +516,11 @@ impl Module {
             }
             // One label a test of the statement left, or the only one there is: the type doesn't say.
             "literal" if enum_type(t).is_some() => leaf(dialect, &self::text())?,
+            // Two objects of one document can each list values of their own under one key.
+            "enum" if kind(&t["type"]) == "string" => {
+                let ty = self.enumeration(t, column).or_else(|why| if enum_type(t).is_some() { Err(why) } else { self.enumeration(t, own) })?;
+                leaf(dialect, &ty)?
+            }
             _ => {
                 let ty = self.ty(dialect, t, own, column)?;
                 leaf(dialect, &ty)?
@@ -563,10 +568,9 @@ impl Module {
             fields.push_str(&format!("{}    pub {id}: {ty},\n", comment(slot)));
             reads.push_str(&format!("            {id}: {read}?,\n"));
         }
-        self.define(
-            name,
-            format!("@derive(Eq, Show)\npub struct {name} {{\n{fields}}}\n\npriv fn {name}.read(v: std.json.Value) -> Result<{name}, ReyloMisread> {{\n    try {{\n        {name} {{\n{reads}        }}\n    }}\n}}\n"),
-        )?;
+        // Blood refuses a `try` nothing fails in.
+        let read = if reads.is_empty() { format!("    .Ok({name} {{}})\n") } else { format!("    try {{\n        {name} {{\n{reads}        }}\n    }}\n") };
+        self.define(name, format!("@derive(Eq, Show)\npub struct {name} {{\n{fields}}}\n\npriv fn {name}.read(v: std.json.Value) -> Result<{name}, ReyloMisread> {{\n{read}}}\n"))?;
         Ok((name.into(), Reader::Named(format!("{name}.read"))))
     }
 
@@ -895,7 +899,7 @@ mod tests {
             json!({"kind": "array", "label": "public.vector", "element": {"type": {"kind": "float", "mantissa_bits": 23}}}),
             json!({"kind": "struct", "label": "point", "fields": []}),
         ] {
-            for codecs in [BloodCodecs::default(), own.clone()] {
+            for codecs in [BloodCodecs::default(), own] {
                 let mut module = Module { codecs, ..Default::default() };
                 let column = module.ty(Dialect::Postgres, &t, "GetDoc", "doc").unwrap().blood;
                 assert_eq!(built(&mut module, Dialect::Postgres, json!({"type": t})).0, column, "{t}");
@@ -904,7 +908,7 @@ mod tests {
         }
         let lite = |label: &str| built(&mut Module::default(), Dialect::Sqlite, json!({"type": {"kind": "union", "label": label}}));
         assert_eq!(lite("timestamptz"), ("std.time.Timestamp".into(), "reylo_built(v) { v => reylo_cell(v) { c => try { reylo_timestamp(c)? } } }?".into()));
-        assert_eq!(lite("NUMERIC"), ("sql.Val".into(), "reylo_built(v) { v => reylo_cell(v) { c => try { c.clone() } } }?".into()));
+        assert_eq!(lite("NUMERIC"), ("sql.Val".into(), "reylo_built(v) { v => reylo_cell(v) { c => .Ok(c.clone()) } }?".into()));
     }
 
     #[test]
@@ -938,6 +942,13 @@ mod tests {
             assert!(item.contains(&format!("    pub {field}\n")), "{field} in {item}");
         }
         assert!(item.contains("            two_words: reylo_key(v, \"two words\") { v => reylo_null(v) { v => reylo_leaf(v) { c => try { sql.FromVal.from_val(c)? } } } }?,\n"), "{item}");
+        // One key's values in two objects are two enums where they differ.
+        let state = |values: &[&str]| json!({"name": "state", "type": checked(values)});
+        let nested = json!({"type": {"kind": "struct", "fields": [state(&["a", "b"]), {"name": "inner", "type": {"kind": "struct", "fields": [state(&["c", "d"])]}}, {"name": "same", "type": {"kind": "struct", "fields": [state(&["a", "b"])]}}]}});
+        let mut module = Module::default();
+        built(&mut module, Dialect::Postgres, nested);
+        assert!(module.defined["GetDoc"].contains("pub state: State,") && module.defined["GetDocSame"].contains("pub state: State,"));
+        assert!(module.defined["GetDocInner"].contains("pub state: GetDocInnerState,"), "{}", module.defined["GetDocInner"]);
         // SQL's NULL and JSON's null are one `.None`.
         let either = json!({"name": "doc", "nullable": true, "type": {"kind": "json_encoded", "value": {"nullable": true, "type": int}}});
         let ty = module.column(Dialect::Postgres, &either, "GetDoc").unwrap();
