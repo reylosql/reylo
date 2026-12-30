@@ -9,6 +9,15 @@ The docs are for a reader who skims. They read a short sentence, look at the exa
 
 The model is [zod.dev](https://zod.dev): one short sentence, then the example.
 
+## Before adding anything
+
+A true sentence isn't reason enough to add it. Put every addition through these in order, and leave it out at the first one it fails:
+
+1. **Is it already answered?** Search `site/content/` for the subject, and this skill for a rule on how to write it. If a reader could work it out from an example that's there, it's documented.
+2. **Is it about Reylo?** SQL's own traps, how a `tsconfig.json` is laid out, and how a project starts its app are the reader's to know.
+3. **Would most readers of that page meet it?** One project's trouble isn't enough. A clearer error message, or a line in that setup's example README, usually fixes it better.
+4. **Is the example code to copy?** The first example on a subject shows people what Reylo looks like, so it's the form to recommend, never a workaround.
+
 ## Sentences
 
 **Short, with one idea each.** Zod's docs have a median sentence of 11 words, and nine in ten under 20. Reylo's are held to the same. A sentence with two clauses, a parenthetical and a trailing qualifier is three sentences that haven't been split yet: split it at its joints.
@@ -67,6 +76,8 @@ Cut each of these on sight. None carries a fact.
 - **The minimum that makes its point.** A config example shows the key it's about. Every extra key is a question the reader has to answer.
 - **Alternatives are tabs**, never stacked blocks: install methods, package managers, drivers, dialects. Write them with `tab="…"` on each fence.
 - **The plain command, then the flag**, in one block: `reylo db push`, then `reylo db push --watch`.
+- **A query that reads a JSON parameter takes it in a `with`:** `with input as (select :users::jsonb('{…}') as users)`, so the schema stands apart from the statement. On MySQL the `with` goes after `insert into … (…)`.
+- **Many rows are one array of objects**, never an array for each column. Every row has the same keys, so the same call works on every database.
 - **Postgres first.** A dialect switch starts on Postgres and changes only when the reader picks another.
 - **Node runs a script.** An example that runs a TypeScript file runs it with Node (`node scripts/gen-zod.ts`), which runs TypeScript itself; never with Bun or another runtime, except on the page or tab about that runtime.
 
