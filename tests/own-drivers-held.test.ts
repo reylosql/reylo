@@ -116,6 +116,18 @@ for (const { name, skip, open } of databases) {
     }
   });
 
+  on("closing waits for what is choosing between the primary and a replica", async (_, url) => {
+    const all: any = defineQuery({ dialect: name, source: "all.sql", sql: "select 1 as one union all select 2", params: [], marks: [], columns: [["one", "int"]], readOnly: true } as never);
+    const asks: ((sql: any) => Promise<number>)[] = [async (sql) => (await sql.run(all)).length, async (sql) => (await sql.try(all)).value.length, async (sql) => { let rows = 0; for await (const _ of sql.stream(all)) rows++; return rows; }, async (sql) => (await sql.transaction({ readOnly: true }, (tx: any) => tx.run(all))).length];
+    await Promise.all([false, true].flatMap((staleReads) => [false, true].flatMap((warm) => ["end", "close"].flatMap((how) => asks.map(async (ask, i) => {
+      const options = { replicas: [url], staleReads }, sql: any = pg ? new Postgres(url, options) : new Mysql(url, options);
+      if (warm) await sql.run(all);
+      const asked = ask(sql), closed = sql[how]();
+      assert.equal(await asked.catch((error: Error) => error.message), 2, `${how}, ${warm ? "warm" : "cold"}, ${staleReads ? "stale" : "checked"}, ${i}`);
+      await closed;
+    })))));
+  });
+
   on("a reserved connection is itself after a transaction on it", async (sql) => {
     using r = await sql.reserve();
     await r.transaction(async (tx: any) => {

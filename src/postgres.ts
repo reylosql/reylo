@@ -248,12 +248,19 @@ function open(...args: any[]): Database {
     };
     return { client, lease, methods: { ...steady(adapt(kind, client)), stream: streamed(client) } };
   });
-  const { end, close } = c;
-  c.end = (o: unknown) => held(() => [end.call(c, o), ...standbys.map((r) => r.client["end"](silent(r) ? { timeout: 0 } : o))]).finally(() => quiet.forEach((stop) => stop()));
-  c.close = () => held(() => [close.call(c), ...standbys.map((r) => r.client["close"]())]);
+  const { end, close } = c, choosing = new Set<Promise<void>>();
+  /** Once every call that is choosing a server has one, or `timeout` seconds are up. */
+  const settled = async (timeout?: number): Promise<void> => {
+    const { promise: late, resolve } = Promise.withResolvers<void>(), timer = timeout === undefined ? undefined : setTimeout(resolve, timeout * 1000);
+    await Promise.race([Promise.all(choosing), late]);
+    clearTimeout(timer);
+  };
+  const after = <T>(f: () => T, timeout?: number) => (choosing.size ? settled(timeout).then(f) : f());
+  c.end = (o?: { timeout?: number }) => held(() => [after(() => end.call(c, o), o?.timeout), ...standbys.map((r) => after(() => r.client["end"](silent(r) ? { timeout: 0 } : o), o?.timeout))]).finally(() => quiet.forEach((stop) => stop()));
+  c.close = () => held(() => [after(() => close.call(c)), ...standbys.map((r) => after(() => r.client["close"]()))]);
   if (Symbol.asyncDispose) Reflect.set(c, Symbol.asyncDispose, () => c.end());
   for (const { client } of standbys) beginning(client);
-  return dress(c, standbys.length ? replicated(c, primary, standbys, progress, staleReads) : primary);
+  return dress(c, standbys.length ? replicated(c, primary, standbys, progress, staleReads, choosing) : primary);
 }
 
 type Custom = Record<string, postgres.PostgresType>;

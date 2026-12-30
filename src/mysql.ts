@@ -442,6 +442,7 @@ function open(...args: any[]): Database {
     return client(at);
   });
   let ending: Promise<void> | undefined;
+  const choosing = new Set<Promise<void>>();
   const open = () => {
     if (ending) throw new Error("Pool is closed.");
   };
@@ -450,7 +451,7 @@ function open(...args: any[]): Database {
     ending?.catch(() => {}) ??
     (ending = held(() => [
       (async () => {
-        const busy = () => [...under, ...asking, ...standbys.flatMap((r) => [...r.asking])];
+        const busy = () => [...under, ...choosing, ...asking, ...standbys.flatMap((r) => [...r.asking])];
         for (let all = busy(); all.length; all = busy()) await Promise.all(all);
         await Promise.all([pool["end"](), ...standbys.map((r) => r.client["end"]())]);
       })(),
@@ -471,7 +472,7 @@ function open(...args: any[]): Database {
     for (const key of Reflect.ownKeys(back)) Object.defineProperty(own, key, { value: back[key], configurable: true });
     return own;
   };
-  const root = transactions(standbys.length ? replicated(pool, primary, standbys, progress, staleReads) : primary, false, OPTIONS, halt, new Scope(false));
+  const root = transactions(standbys.length ? replicated(pool, primary, standbys, progress, staleReads, choosing) : primary, false, OPTIONS, halt, new Scope(false));
   return callable(pool as object, tagOfPool(pool, server, during), {
     ...root,
     transaction: async (...args: any[]) => {
@@ -488,11 +489,7 @@ function open(...args: any[]): Database {
     }])),
     stream: (...args: any[]) => {
       open();
-      const rows = root.stream(...args), { next } = rows;
-      let asked = false;
-      // Its first row waits for a server to be chosen, before there is a connection that is out.
-      rows.next = () => (asked ? next.call(rows) : ((asked = true), during(next.call(rows))));
-      return rows;
+      return root.stream(...args);
     },
     reserve,
     end,
