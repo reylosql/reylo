@@ -15,7 +15,7 @@ import { spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 
-/** A type, its values as SQL, the text two values of it are compared by, the text of the one a document holds where that is another, and how a Rust value `v` goes into a parameter. */
+/** A type, its values as SQL, the text two values of it are compared by, the number a document writes where that is another, and how a Rust value `v` goes into a parameter. */
 type Case = { type: string; values: string[]; text?: string; held?: string; pass?: string; without?: ("param" | "json" | "column")[]; from?: string; within?: string[] };
 
 const bytes = "convert(varchar(max), convert(varbinary(max), v), 2)";
@@ -28,7 +28,7 @@ const cases: Record<string, Case> = {
   bigint: { type: "bigint", values: ["-9223372036854775808", "9223372036854775807", "9007199254740993"] },
   real: { type: "real", text: "convert(varchar(40), v, 3)", values: ["0.1", "3.4028235e38", "1.17549435e-38", "-0e0", "16777217"] },
   // SQL Server writes 16 digits of one inside JSON.
-  float: { type: "float", text: "convert(varchar(40), v, 3)", held: "convert(varchar(40), try_cast(json_value((select v for json path, without_array_wrapper), '$.v') as float), 3)", values: ["0.1", "1.7976931348623157e308", "2.2250738585072014e-308", "-0e0", "0.9073038322028689", "1.2345678901234567e-9"] },
+  float: { type: "float", text: "convert(varchar(40), v, 3)", held: "json_value((select v for json path, without_array_wrapper), '$.v')", values: ["0.1", "1.7976931348623157e308", "2.2250738585072014e-308", "-0e0", "0.9073038322028689", "1.2345678901234567e-9"] },
   decimal: { type: "decimal(38,10)", values: ["0", "-1.5", "9999999999999999999999999999.9999999999", "7922816251426433759354395033.5"] },
   decimal_small: { type: "decimal(38,38)", values: ["0.00000000000000000000000000000000000001", "0.1234567890123456789012345678", "-0.1"] },
   numeric: { type: "numeric(10,2)", values: ["0.10", "-99999999.99"] },
@@ -175,7 +175,9 @@ async fn one(db: &mut Db, sql: &str) -> String {
     row.get::<&str, _>(0).unwrap_or("NULL").to_string()
 }
 fn same(want: &str, got: String) -> Result<(), String> {
-    if got == want { Ok(()) } else { Err(format!("wrong: {want} was stored as {got}")) }
+    // A document's number may have fewer digits than the server's text of the double it is.
+    let number = |text: &str| text.parse::<f64>().ok().map(f64::to_bits);
+    if got == want || want.contains('e') && number(&got) == number(want) { Ok(()) } else { Err(format!("wrong: {want} was stored as {got}")) }
 }
 /// One a cast doesn't hold is refused, and any other's refusal is its reason.
 fn refused(want: &str, e: reylo::tiberius::Error) -> Result<(), String> {
