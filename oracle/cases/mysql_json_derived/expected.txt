@@ -10,13 +10,17 @@ enum_through_views.sql: many () -> { id: int, badge: json { role: enum('admin' |
 flagged_wrongly.sql: many () -> { doc: json?, nested: json? }
 given.sql: many (given: varchar) -> { doc: json { id: bigint, given: varchar? } }
 guarded.sql: many () -> { id: int, posts: json ({ id: bigint, at: datetime })[] }
+guarded_beside_count.sql: many () -> { id: int, doc: json { posts: bigint, role: { role: enum('admin' | 'member') } | {  } } }
+guarded_by_null.sql: many () -> { id: bigint, doc: json { user: int | bigint, at: datetime, note: varchar? } }
 guarded_by_object.sql: many () -> { id: int, last: json { kind: varchar('some'), n: bigint } | { kind: varchar('none') } }
 guarded_by_stored.sql: many () -> { id: int, posts: json? }
 guarded_by_text.sql: many () -> { id: int, posts: text }
+guarded_in_view.sql: many () -> { id: int, card: json { totals: map(string => decimal(20,2)) }? }
 guarded_inside.sql: many () -> { id: int, doc: json { name: varchar(≤20), posts: ({ id: bigint, score: decimal(20,2) })[], raw: ({ id: bigint, score: decimal(20,2) })[]? } }
 guarded_listed.sql: many () -> { id: int, totals: json map(string => decimal(20,2)), inside: json { totals: map(string => decimal(20,2)) } }
 guarded_map.sql: many () -> { id: int, scores: json map(string => decimal(20,2)) }
 guarded_no_document.sql: many () -> { id: bigint, alone: text, inside: json { note: string }, asked: json { role: text? } }
+guarded_rolled_up.sql: many () -> { user_id: int | bigint?, doc: json { n: bigint?, totals: map(string => decimal(20,2))? } }
 guarded_schema.sql: many () -> { id: int, alone: json, inside: json { payload: json? } }
 guarded_stored.sql: many () -> { id: int, prefs: json, same: json }
 guarded_text_after.sql: many () -> { id: int, doc: json { x: string } }
@@ -29,6 +33,7 @@ lateral_beside_total.sql: many () -> { id: int, n: bigint, sample: json { title:
 lateral_beside_total_best.sql: many () -> { id: int, n: bigint, doc: json { title: varchar?, best: decimal? }? }
 lateral_counts.sql: many () -> { id: int, doc: json { id: bigint, siblings: bigint }?, total: decimal? }
 lateral_grouped_by_alias.sql: many () -> { id: int, doc: json { total: decimal? }? }
+lateral_grouped_by_column.sql: many () -> { id: int, doc: json { title: varchar(≤20), total: decimal? }? }
 lateral_grouped_by_position.sql: many () -> { id: int, doc: json { title: varchar(≤20), total: decimal? }? }
 lateral_grouped_by_rollup.sql: many () -> { id: int | bigint, doc: json? }
 lateral_guarded.sql: many () -> { id: int, posts: json ({ id: bigint, by: enum('admin' | 'member') })[], raw: json ({ id: bigint, by: enum('admin' | 'member') })[]? }

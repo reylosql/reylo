@@ -12,6 +12,7 @@ create view cards as select user_id, json_object('totals', by_title) as card fro
 create view feed as select posts.id, json_object('post', posts.id, 'label', labels.label) as doc from posts left join labels on labels.id = posts.id + 1;
 create view roles as select id, role from users;
 create view badges as select id, json_object('role', role) as badge from roles;
+create view guards as select users.id, json_object('totals', coalesce(totals.by_title, json_object())) as card from users left join totals on totals.user_id = users.id;
 insert into users values (1, 'Ada', 'admin', '{"theme": "dark"}'), (2, 'Bo', 'member', null), (3, 'Cy', 'member', 'null');
 insert into posts values (9007199254740993, 1, 'first', 123456789012345678.90, '2026-01-02 03:04:05', null), (2, 1, 'second', 0.10, '2026-01-03 03:04:05', 'late'), (3, 2, 'third', -1.00, '2026-01-04 03:04:05', '');
 insert into events values (1, 1, '{"kind": "a"}'), (2, 9, '{"kind": "b"}');

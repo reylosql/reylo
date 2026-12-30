@@ -513,14 +513,16 @@ fn lateral_item(inner: &Query, listed: &[String], name: &str, host: &Host) -> La
     }
     let Some(item) = at.and_then(|at| select.projection.get(at)) else { return Some(None) };
     let mut alone = Select { projection: vec![item.clone()], ..select.as_ref().clone() };
+    let ask = |tables: &[String]| crate::mysql::table_columns(host, tables);
     // What a query groups by says nothing of its types but the keys a ROLLUP nulls. One that names an item, by its
-    // position or its alias, is that item.
+    // position, or by its alias where no table it reads has such a column, is that item.
     let GroupByExpr::Expressions(keys, modifiers) = &mut alone.group_by else { return Some(None) };
     if !modifiers.is_empty() {
         return Some(None);
     }
     for key in keys {
         let at = match key {
+            Expr::Identifier(named) if crate::mysql_shape::reads_column(inner, &named.value, ask)? => None,
             Expr::Identifier(named) => select.projection.iter().position(|item| matches!(item, SelectItem::ExprWithAlias { alias, .. } if same_column(&alias.value, &named.value))),
             _ => crate::mysql::output_position(key).and_then(|place| place.checked_sub(1)),
         };
@@ -534,7 +536,7 @@ fn lateral_item(inner: &Query, listed: &[String], name: &str, host: &Host) -> La
     let surely = crate::mysql::lone_aggregate(select);
     alone.having = counted().filter(|_| surely);
     let alone = Query { body: Box::new(SetExpr::Select(Box::new(alone))), order_by: None, ..inner.clone() };
-    let may = |q: &Query| crate::mysql_shape::may_total(q, |tables| crate::mysql::table_columns(host, tables));
+    let may = |q: &Query| crate::mysql_shape::may_total(q, ask);
     Some((surely || !may(inner)? || may(&alone)?).then_some(alone))
 }
 

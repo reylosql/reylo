@@ -145,6 +145,21 @@ pub(crate) fn may_total(q: &Query, ask: impl FnOnce(&[String]) -> Option<Columns
     })
 }
 
+/// Whether one of the tables a query reads has a column of a name, by the columns `ask` gives of those its text does
+/// not list.
+pub(crate) fn reads_column(q: &Query, name: &str, ask: impl FnOnce(&[String]) -> Option<Columns>) -> Option<bool> {
+    let SetExpr::Select(select) = q.body.as_ref() else { return Some(false) };
+    let has = |columns: &Columns| {
+        let mut b = Builder::over(q, select, columns, false);
+        let tables = b.tables(&select.from);
+        (matches!(b.holds(&[name.to_string()], &tables), Holds::Yes { .. }), b.wanted)
+    };
+    Some(match has(&Columns::new()) {
+        (false, wanted) if !wanted.is_empty() => has(&ask(&wanted)?).0,
+        (has, _) => has,
+    })
+}
+
 /// A statement's plan, its select items `apart` or not.
 fn planned(q: &Query, columns: &Columns, apart: bool) -> Option<Plan> {
     let SetExpr::Select(select) = q.body.as_ref() else { return None };
@@ -1274,7 +1289,11 @@ impl<'a> Builder<'a> {
         let name = ast::ObjectName(vec![ast::ObjectNamePart::Identifier(ast::Ident::new("json_object"))]);
         let empty = Expr::Function(ast::Function { name, args: call(Vec::new()), ..f.clone() });
         let args = std::iter::once(&empty).chain(fallbacks.iter().copied()).map(|a| FunctionArg::Unnamed(FunctionArgExpr::Expr(a.clone()))).collect();
-        let guard = Expr::Function(ast::Function { args: call(args), ..f.clone() });
+        self.asked(Expr::Function(ast::Function { args: call(args), ..f.clone() }), shape)
+    }
+
+    /// `shape` where the server types `guard` as JSON, which a probe of it says.
+    fn asked(&mut self, guard: Expr, shape: Shape) -> Shape {
         let grouped = self.in_aggregate == 0
             && match self.groups.contains_key(&self.stack[self.stack.len() - 1].ctx) {
                 true => crate::mysql::has_aggregate(&guard),
@@ -1392,11 +1411,7 @@ impl<'a> Builder<'a> {
         self.attempt(|b| {
             let first = b.walk_split(first, split);
             let shape = b.coalesced(&first, rest, split)?;
-            if b.position == Position::Column {
-                return Some(shape);
-            }
-            let Shape::Column { probe, index } = b.leaf(e) else { return None };
-            Some(Shape::Guarded { shape: Box::new(shape), probe, index, parsed: false })
+            Some(if b.position == Position::Column { shape } else { b.asked(e.clone(), shape) })
         })
     }
 
@@ -1749,15 +1764,23 @@ fn chooses(shape: &Shape) -> bool {
     }
 }
 
-/// Whether an expression is a `coalesce` or an `ifnull` of a column and values after it that may each build JSON
-/// ([`Builder::guarded_column`]).
+/// Whether an expression is a `coalesce` or an `ifnull` of a column and values after it that may each build JSON, but
+/// for the NULL ones ([`Builder::guarded_column`]).
 fn guards_column(e: &Expr) -> bool {
     match e {
         Expr::Nested(inner) => guards_column(inner),
         Expr::Function(f) if matches!(name(f).as_str(), "coalesce" | "ifnull") => {
-            args(f).is_some_and(|values| matches!(values.as_slice(), [first, rest @ ..] if !rest.is_empty() && crate::mysql_nulls::column(first).is_some() && rest.iter().all(|value| is_null(value) || may_build(value))))
+            args(f).is_some_and(|values| matches!(values.as_slice(), [first, rest @ ..] if names_column(first) && !rest.iter().all(|value| is_null(value)) && rest.iter().all(|value| is_null(value) || may_build(value))))
         }
         _ => false,
+    }
+}
+
+/// Whether an expression is a column, and no variable.
+fn names_column(e: &Expr) -> bool {
+    match e {
+        Expr::Nested(inner) => names_column(inner),
+        _ => !crate::mysql::is_variable(e) && crate::mysql_names::column_reference(e).is_some(),
     }
 }
 
