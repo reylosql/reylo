@@ -730,7 +730,7 @@ async fn main() -> Result<(), sqlx::Error> {
             let card = echo_contacts::Cards { id: Some(7), holder: Some(contact.clone()) };
             let input = echo_contacts::Input { contact: Some(contact.clone()), contacts: Some(vec![Some(contact)]), card: Some(card) };
             let echoed = echo_contacts::Query { input }.run(&mut *tx).await?;
-            let echoed = [&echoed.contact, &echoed.contacts, &echoed.card].map(|doc| serde_json::to_value(doc).expect("JSON"));
+            let echoed = [serde_json::to_value(&echoed.contact), serde_json::to_value(&echoed.contacts), serde_json::to_value(&echoed.card)].map(|doc| doc.expect("JSON"));
             assert_eq!(echoed, [ada.clone(), serde_json::json!([ada]), serde_json::json!({ "id": 7, "holder": ada })]);
             tx.rollback().await?;
         }
