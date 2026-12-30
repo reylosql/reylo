@@ -1,4 +1,4 @@
-add.sql: at_most_one (id: int4, dims: public.cube, spot: public.earth?, span: public.seg?, isbn13: public.isbn13, issn: public.issn?, ismn: public.ismn?, upc: public.upc?, blob: public.lo?, ref: oid?) -> { id: int4, dims: public.cube, spot: public.cube?, span: public.seg?, isbn13: public.isbn13, issn: public.issn?, ismn: public.ismn?, upc: public.upc?, blob: oid?, ref: oid? }
+add.sql: at_most_one (id: int4, dims: public.cube, spot: public.cube?, span: public.seg?, isbn13: public.isbn13, issn: public.issn?, ismn: public.ismn?, upc: public.upc?, blob: oid?, ref: oid?) -> { id: int4, dims: public.cube, spot: public.cube?, span: public.seg?, isbn13: public.isbn13, issn: public.issn?, ismn: public.ismn?, upc: public.upc?, blob: oid?, ref: oid? }
 by_ean.sql: many (eans: public.ean13[]) -> { id: int4, ean: public.ean13?, upc: public.upc? } key (id)
 by_isbn.sql: many (isbn: public.isbn13) -> { id: int4, printed: text(¬NUL), weak: bool?, valid: bool?, fixed: public.isbn13? } key (id)
 by_ref.sql: many (ref: oid, blob: oid) -> { id: int4, blob: oid?, ref: oid? } key (id)

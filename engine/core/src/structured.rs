@@ -1600,25 +1600,25 @@ fn text_qualified(m: &Member) -> bool {
 /// object into a row value by its keys, and passes over one the type has no field for, as where a migration
 /// renamed or dropped it since the statement was built. A statement that names each field is refused instead. A
 /// type's fields are named once.
-fn row_fields(found: &Found, columns: &[crate::api::Column], domains: &std::collections::BTreeMap<String, String>) -> Vec<String> {
-    fn add(of: String, ty: &Type, domains: &std::collections::BTreeMap<String, String>, seen: &mut std::collections::HashSet<Option<String>>, out: &mut Vec<String>) {
+fn row_fields(found: &Found, columns: &[crate::api::Column]) -> Vec<String> {
+    fn add(of: String, ty: &Type, seen: &mut std::collections::HashSet<Option<String>>, out: &mut Vec<String>) {
         match &ty.kind {
-            Kind::Struct(row) if ty.is_row_value(domains) && seen.insert(ty.label.clone()) => {
+            Kind::Struct(row) if ty.is_row_value() && seen.insert(ty.label.clone()) => {
                 for f in &row.fields {
                     let (field, before) = (format!("({of}.{})", quote(&f.name, Dialect::Postgres)), out.len());
-                    add(field.clone(), &f.ty, domains, seen, out);
+                    add(field.clone(), &f.ty, seen, out);
                     if out.len() == before {
                         out.push(field);
                     }
                 }
             }
-            Kind::Array(array) => add(format!("({of}[1])"), &array.element.ty, domains, seen, out),
+            Kind::Array(array) => add(format!("({of}[1])"), &array.element.ty, seen, out),
             _ => {}
         }
     }
     let (mut seen, mut out) = (std::collections::HashSet::new(), Vec::new());
     for (m, c) in found.members.iter().zip(columns).filter(|(m, _)| m.schema.is_none()) {
-        add(format!("(NULL::{})", m.ty), &c.ty, domains, &mut seen, &mut out);
+        add(format!("(NULL::{})", m.ty), &c.ty, &mut seen, &mut out);
     }
     out
 }
@@ -2130,7 +2130,7 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
     if dialect == Dialect::Postgres {
         for (f, (_, probe)) in found.iter_mut().zip(&probes) {
             if let Some(probe) = probe {
-                f.fields = row_fields(f, &probe.columns, &probe.domains);
+                f.fields = row_fields(f, &probe.columns);
             }
         }
     }
@@ -2272,13 +2272,8 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
             .collect();
         // The column list against the table: only once the database took every type.
         if probe.diagnostics.is_empty() {
-            analysis.diagnostics.extend(check_table(f, sql, &fields, table, &probe.domains, dialect));
+            analysis.diagnostics.extend(check_table(f, sql, &fields, table, dialect));
             analysis.diagnostics.extend(read_left_out(f, sql, table, &analysis.update_reads));
-        }
-        // The domains the members' types name, with their bases, as a parameter's own are: the run
-        // time reads a member by its base (an array of a domain over an array holds whole arrays).
-        for (domain, base) in &probe.domains {
-            analysis.domains.entry(domain.clone()).or_insert_with(|| base.clone());
         }
         if let Some(p) = analysis.params.iter_mut().find(|p| p.name == f.name) {
             p.members = f.members.iter().map(|m| crate::api::Member { written: m.ty.clone(), schema: m.schema.clone() }).collect();
@@ -2685,9 +2680,7 @@ fn column_of<'a>(columns: &'a [TableColumn], name: &str, dialect: Dialect) -> Op
 /// that may hold NULL, a key the caller may leave out to a column with a default, every column
 /// that needs a value is in the list, and each member's type is its column's, so that the run
 /// time's checks are the column's own (the descriptor is explicit and checked against the table).
-/// `domains` maps each domain the probe's types name to its base type, which the catalog's
-/// columns are read by.
-fn check_table(f: &Found, sql: &str, fields: &[Field], columns: &[TableColumn], domains: &std::collections::BTreeMap<String, String>, dialect: Dialect) -> Vec<Diagnostic> {
+fn check_table(f: &Found, sql: &str, fields: &[Field], columns: &[TableColumn], dialect: Dialect) -> Vec<Diagnostic> {
     let Some((ts, te)) = f.table else { return Vec::new() };
     if columns.is_empty() {
         return Vec::new();
@@ -2717,7 +2710,7 @@ fn check_table(f: &Found, sql: &str, fields: &[Field], columns: &[TableColumn], 
         } else if m.optional && !c.has_default {
             at(m.name_span, format!("`{}?` lets a row leave the key out, but {table}.{} has no default, so such a row would fail: drop the `?`, or give the column a default.", m.name, c.name));
         }
-        if let Some(message) = type_differs(m, field, c, domains, dialect) {
+        if let Some(message) = type_differs(m, field, c, dialect) {
             at(m.type_span, format!("{table}.{} is {}, and the column list says {}: {message}", c.name, c.written, m.ty));
         }
     }
@@ -2755,7 +2748,7 @@ fn read_left_out(f: &Found, sql: &str, columns: &[TableColumn], reads: &[UpdateR
 }
 
 /// Why a member's type is not its column's, if it is not.
-fn type_differs(m: &Member, field: &Field, c: &TableColumn, domains: &std::collections::BTreeMap<String, String>, dialect: Dialect) -> Option<String> {
+fn type_differs(m: &Member, field: &Field, c: &TableColumn, dialect: Dialect) -> Option<String> {
     let advice = "a column list writes each column's own type, so that the checks the run time makes are the column's.";
     match dialect {
         Dialect::Postgres => {
@@ -2764,7 +2757,7 @@ fn type_differs(m: &Member, field: &Field, c: &TableColumn, domains: &std::colle
             let base = match (&field.ty.kind, &field.ty.label) {
                 (Kind::Json(_), _) => m.ty.clone(),
                 (Kind::Struct(_) | Kind::Unknown, _) | (_, None) => return None,
-                (_, Some(name)) => split_name(domains.get(name).unwrap_or(name)).1,
+                (_, Some(name)) => split_name(name).1,
             };
             (base != c.base || !same_modifiers(&m.ty, &c.written, dialect)).then(|| advice.to_string())
         }
@@ -3634,7 +3627,7 @@ mod tests {
             .map(|r| TableColumn { name: r[0].as_str().unwrap().into(), base: "text".into(), written: "text".into(), not_null: r[3] == true, has_default: false, generated: false, always: false, default: None, inherited: r[9] == true, collation: None })
             .collect();
         let fields: Vec<Field> = found[0].members.iter().map(|m| Field { optional: m.omittable(), ..Field::new(m.name.clone(), Type::string().named("text"), !m.not_null) }).collect();
-        let d = check_table(&found[0], sql, &fields, &columns, &Default::default(), Dialect::Postgres);
+        let d = check_table(&found[0], sql, &fields, &columns, Dialect::Postgres);
         assert_eq!(d.len(), 1, "{d:?}");
         assert!(d[0].message.starts_with("v.note is a column of a view with no default of its own"), "{}", d[0].message);
     }
@@ -3647,15 +3640,11 @@ mod tests {
         let columns = vec![column("d", "text", "text"), column("s", "Status", "\"Status\"")];
         let named = |name: &str| Type::string().named(name);
         let fields: Vec<Field> = vec![
-            Field::new("d", named("public.dom_t"), false),
+            Field::new("d", named("text"), false),
             Field::new("s", named("public.\"Status\""), false),
         ];
-        let domains = std::collections::BTreeMap::from([("public.dom_t".to_string(), "text".to_string())]);
-        let d = check_table(&found[0], sql, &fields, &columns, &domains, Dialect::Postgres);
+        let d = check_table(&found[0], sql, &fields, &columns, Dialect::Postgres);
         assert!(d.is_empty(), "{d:?}");
-        // Without the domain's base, the member's type is another type than the column's.
-        let d = check_table(&found[0], sql, &fields, &columns, &Default::default(), Dialect::Postgres);
-        assert_eq!(d.len(), 1, "{d:?}");
     }
 
 }

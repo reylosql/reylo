@@ -3,7 +3,7 @@ import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { engine } from "../src/engine.ts";
 import type { ModuleInput } from "../src/loader.ts";
-import { withBases, type EngineType } from "../src/engine-type.ts";
+import type { EngineType } from "../src/engine-type.ts";
 import { jsonNumbers } from "../src/render.ts";
 import { array, built, field, my, oneOf, pg, places, record } from "./descriptors.ts";
 import { codeOf, columnsOf, inputOf, piecesOf, type Param } from "./emitted.ts";
@@ -51,7 +51,7 @@ test("a Postgres module imports the piece each of its columns and parameters nee
   assert.deepEqual(await pieces([], holding(pair)), ["checkAny", "rowsWriter", "writeJsonText"]);
   assert.deepEqual(await pieces([], holding(record([field("m", pg("money"))], "public.priced"))), ["checkAny", "moneyCheck", "rowsWriter", "writeJsonText"]);
   // An array of a domain over an array type is written as each element's own literal.
-  const ints = withBases(array(array(pg("int4"), true, "public.ints"), true, "public._ints"), { "public.ints": "_int4" });
+  const ints = array(array(pg("int4"), true, "_int4"), true, "public._ints");
   assert.deepEqual(await pieces([], [{ type: ints }]), ["wholeArrayWriter"]);
   // A structured parameter is written by its members' checks, and its money after the session's locale is checked.
   const rows = (type: EngineType) => ({ type: array(record([field("amount", type)])), members: [{ written: "amount" }] });

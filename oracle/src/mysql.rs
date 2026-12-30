@@ -1746,7 +1746,7 @@ fn json_contradiction(ty: &Value, json: &Value, nullable: bool) -> Option<String
     if json.is_null() && nullable {
         return None;
     }
-    crate::seed::json_contradiction(&ty, json, "", crate::seed::Writer::of(reylo_engine_core::dialect::Dialect::Mysql))
+    crate::seed::json_contradiction(&ty, json, "", reylo_engine_core::dialect::Dialect::Mysql)
 }
 
 #[cfg(test)]

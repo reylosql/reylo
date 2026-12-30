@@ -1141,7 +1141,7 @@ pub async fn check(client: &Client, statements: &[(String, String, Value)], time
                             }
                             // The delimiter the catalog gives the array type, by its name without its schema.
                             let delimiter = col["type"]["label"].as_str().map(|n| n.rsplit('.').next().unwrap_or(n).trim_matches('"')).and_then(|t| delimiters.get(t)).copied().unwrap_or(',');
-                            if let Some(why) = contradiction_written(&col["type"], value.unwrap_or_default(), col["nullable"].as_bool().unwrap_or(false), delimiter, Writer { dialect: Dialect::Postgres, domains: &analysis["domains"] }) {
+                            if let Some(why) = contradiction_written(&col["type"], value.unwrap_or_default(), col["nullable"].as_bool().unwrap_or(false), delimiter, Dialect::Postgres) {
                                 problems.push(format!("{file}: column {name} {why} with ({shown})"));
                             }
                         }
@@ -1244,26 +1244,11 @@ fn one_key_repeats<'r>(key: &[Value], columns: &[Value], rows: impl Iterator<Ite
 /// `delimiter`, or a null where JSON a statement built typed a value. A JSON `null` at the top is
 /// the column's null to the run time, so it contradicts a column typed non-null.
 pub(crate) fn contradiction(ty: &Value, text: &str, nullable: bool, delimiter: char) -> Option<String> {
-    contradiction_written(ty, text, nullable, delimiter, Writer::of(Dialect::Postgres))
+    contradiction_written(ty, text, nullable, delimiter, Dialect::Postgres)
 }
 
-/// What spells the documents a statement builds: its database, and the base type of each domain
-/// their types name (an analysis's `domains`), which Postgres writes a domain's value as.
-#[derive(Clone, Copy)]
-pub(crate) struct Writer<'a> {
-    pub dialect: Dialect,
-    pub domains: &'a Value,
-}
-
-impl Writer<'static> {
-    /// A database's own, where no type is a domain.
-    pub(crate) fn of(dialect: Dialect) -> Writer<'static> {
-        Writer { dialect, domains: &Value::Null }
-    }
-}
-
-/// [`contradiction`], where a document in the value is one `writer` spelled.
-pub(crate) fn contradiction_written(ty: &Value, text: &str, nullable: bool, delimiter: char, writer: Writer) -> Option<String> {
+/// [`contradiction`], where a document in the value is one `dialect` spelled.
+pub(crate) fn contradiction_written(ty: &Value, text: &str, nullable: bool, delimiter: char, dialect: Dialect) -> Option<String> {
     let whole: Type = serde_json::from_value(ty.clone()).ok()?;
     // An enum's values, from an enum type, a CHECK list or a literal: the value is one of them,
     // and of the type they are of.
@@ -1313,7 +1298,7 @@ pub(crate) fn contradiction_written(ty: &Value, text: &str, nullable: bool, deli
                 .or_else(|| (!innermost.element.nullable && array_has_null(text, delimiter)).then(|| "typed with non-null elements holds a NULL element".to_string()))
                 .or_else(|| array.distinct.then(|| repeated(&array_elements(text, delimiter)?)).flatten())
                 .or_else(|| match &innermost.element.ty.kind {
-                    Kind::JsonEncoded(built) => array_elements(text, delimiter)?.iter().filter(|e| *e != "NULL").find_map(|e| document_contradiction(&built.value, &document(unquoted(e).as_bytes()).ok()??, "", writer)),
+                    Kind::JsonEncoded(built) => array_elements(text, delimiter)?.iter().filter(|e| *e != "NULL").find_map(|e| document_contradiction(&built.value, &document(unquoted(e).as_bytes()).ok()??, "", dialect)),
                     _ => None,
                 })
         }
@@ -1327,7 +1312,7 @@ pub(crate) fn contradiction_written(ty: &Value, text: &str, nullable: bool, deli
             if json.is_null() && nullable {
                 return None;
             }
-            json_contradiction(&ty, &json, "", writer)
+            json_contradiction(&ty, &json, "", dialect)
         }
         // PostGIS prints a geometry or a geography as the hex of its extended WKB.
         Kind::Geometry(geometry) => geometry_contradiction(geometry, None, &unhex(text)?),
@@ -1660,6 +1645,11 @@ fn depth_contradiction(ty: &Type, text: &str) -> Option<String> {
             break;
         }
         levels += 1;
+        // An array of a domain over an array type (`ints[]`) holds each whole, in quotes, with a depth of its own: its
+        // element's name is another's, where a level a statement builds over an array bears that array's.
+        if array.element.ty.label.is_some() && array.element.ty.label != at.label {
+            break;
+        }
         at = &array.element.ty;
     }
     (depth < levels).then(|| format!("typed with {levels} dimensions holds {depth}"))
@@ -1745,9 +1735,9 @@ fn unquoted(element: &str) -> String {
 
 /// Why JSON contradicts its type, if it does, from `path`: a document what the statement wrote into
 /// it ([`document_contradiction`]), and any other the schema a CHECK holds it to.
-pub(crate) fn json_contradiction(ty: &Type, json: &Value, path: &str, writer: Writer) -> Option<String> {
+pub(crate) fn json_contradiction(ty: &Type, json: &Value, path: &str, dialect: Dialect) -> Option<String> {
     match &ty.kind {
-        Kind::JsonEncoded(built) => document_contradiction(&built.value, json, path, writer),
+        Kind::JsonEncoded(built) => document_contradiction(&built.value, json, path, dialect),
         _ => schema_contradiction(&ty.schema().unwrap_or(Value::Bool(true)), json, path),
     }
 }
@@ -1755,21 +1745,19 @@ pub(crate) fn json_contradiction(ty: &Type, json: &Value, path: &str, writer: Wr
 /// Why a document contradicts `value`, what its type says was written into it, if it does: a value
 /// its database spells otherwise ([`crate::written::written`]), or one a column of the
 /// type would not hold ([`leaf_contradiction`]).
-fn document_contradiction(value: &Slot, json: &Value, path: &str, writer: Writer) -> Option<String> {
-    let base = |name: &str| writer.domains[name].as_str().map(str::to_string);
-    let value = Slot { ty: value.ty.clone().renamed(&base), nullable: value.nullable };
-    schema_contradiction(&crate::written::written(&value, writer.dialect), json, path).or_else(|| leaf_contradiction(&value.ty, json, path, writer))
+fn document_contradiction(value: &Slot, json: &Value, path: &str, dialect: Dialect) -> Option<String> {
+    schema_contradiction(&crate::written::written(value, dialect), json, path).or_else(|| leaf_contradiction(&value.ty, json, path, dialect))
 }
 
 /// Why a value inside a document is one no column of its type holds, if it is, by the rules a column's
 /// value is held to that no spelling says: a text's length, a number's bounds and digits, a moment's
 /// tick, an array's size. A value of a union may be any member's, since JSON doesn't say which.
-fn leaf_contradiction(ty: &Type, json: &Value, path: &str, writer: Writer) -> Option<String> {
-    let inside = |ty: &Type, json: &Value, step: String| leaf_contradiction(ty, json, &format!("{path}{step}"), writer);
+fn leaf_contradiction(ty: &Type, json: &Value, path: &str, dialect: Dialect) -> Option<String> {
+    let inside = |ty: &Type, json: &Value, step: String| leaf_contradiction(ty, json, &format!("{path}{step}"), dialect);
     let at = |why: String| format!("{why} at {}", if path.is_empty() { "the top" } else { path });
     match (&ty.kind, json) {
         (Kind::Union(union), _) if ty.label.is_none() => {
-            let reasons: Vec<Option<String>> = union.members.iter().map(|m| document_contradiction(&Slot::non_null(m.clone()), json, path, writer)).collect();
+            let reasons: Vec<Option<String>> = union.members.iter().map(|m| document_contradiction(&Slot::non_null(m.clone()), json, path, dialect)).collect();
             if json.is_null() || reasons.iter().any(Option::is_none) { None } else { reasons.into_iter().flatten().next() }
         }
         (Kind::Struct(object), Value::Object(fields)) => fields.iter().find_map(|(key, v)| {
@@ -1787,9 +1775,9 @@ fn leaf_contradiction(ty: &Type, json: &Value, path: &str, writer: Writer) -> Op
             .and_then(|size| length_contradiction(size, items.len() as u64, "elements").map(at))
             .or_else(|| items.iter().enumerate().find_map(|(i, v)| inside(&array.element.ty, v, format!("[{i}]")))),
         // Postgres writes a type of no form the format has as its text, and a client reads it as its column's.
-        (Kind::Opaque, _) if writer.dialect == Dialect::Postgres && !json.is_null() && !json.is_string() => Some(at(format!("holds {json}, typed {} as its text is", ty.short()))),
-        (_, Value::String(text)) => scalar_contradiction(ty.base(), text, writer.dialect).map(at),
-        (_, Value::Number(number)) => scalar_contradiction(ty.base(), &number.to_string(), writer.dialect).map(at),
+        (Kind::Opaque, _) if dialect == Dialect::Postgres && !json.is_null() && !json.is_string() => Some(at(format!("holds {json}, typed {} as its text is", ty.short()))),
+        (_, Value::String(text)) => scalar_contradiction(ty.base(), text, dialect).map(at),
+        (_, Value::Number(number)) => scalar_contradiction(ty.base(), &number.to_string(), dialect).map(at),
         _ => None,
     }
 }
@@ -2508,7 +2496,7 @@ fn built_contradiction(ty: &Value, value: &rusqlite::types::Value) -> Option<Str
     let ty: Type = serde_json::from_value(ty.clone()).ok()?;
     let rusqlite::types::Value::Text(text) = value else { return Some(format!("typed as built JSON holds {value:?}, which is no text")) };
     match document(text.as_bytes()) {
-        Ok(json) => json_contradiction(&ty, &json?, "", Writer::of(Dialect::Sqlite)),
+        Ok(json) => json_contradiction(&ty, &json?, "", Dialect::Sqlite),
         Err(why) => Some(format!("typed as built JSON holds {why}")),
     }
 }
@@ -2901,21 +2889,21 @@ mod tests {
         // A Postgres array is written with as many levels as its value has, which `.run()` refuses past its type's one.
         let ints = json!({"kind": "array", "label": "_int4", "element": {"type": {"kind": "integer", "bits": 32, "label": "int4"}}});
         assert_eq!(contradiction(&written(ints.clone()), "[[1, 2], [3, 4]]", false, ','), None);
-        assert!(contradiction_written(&written(ints), "[[1, 2]]", false, ',', Writer::of(Dialect::Sqlserver)).is_some());
+        assert!(contradiction_written(&written(ints), "[[1, 2]]", false, ',', Dialect::Sqlserver).is_some());
         // Each document of an array of them is held to its own type.
         let many = json!({"kind": "array", "label": "_jsonb", "element": {"nullable": true, "type": written(list)}});
         assert_eq!(contradiction(&many, r#"{"[1, 2]",NULL}"#, false, ','), None);
         assert_eq!(contradiction(&many, r#"{"[\"1\"]"}"#, false, ',').as_deref(), Some(r#"holds "1" at [0], typed int64"#));
-        // A leaf is held to what a column of its type holds, and a domain is spelled as its base.
-        let holds = |ty: Value, text: &str| contradiction_written(&written(ty), text, false, ',', Writer { dialect: Dialect::Postgres, domains: &json!({"public.spot": "point"}) });
+        // A leaf is held to what a column of its type holds.
+        let holds = |ty: Value, text: &str| contradiction_written(&written(ty), text, false, ',', Dialect::Postgres);
         assert_eq!(holds(json!({"kind": "string", "size": {"max": 2}, "label": "varchar"}), r#""ab""#), None);
         assert!(holds(json!({"kind": "string", "size": {"max": 2}, "label": "varchar"}), r#""abc""#).is_some());
         assert!(holds(json!({"kind": "decimal", "precision": 4, "max_scale": 2, "label": "numeric"}), "12.345").is_some());
         assert!(holds(json!({"kind": "instant", "tick": "1", "label": "timestamptz"}), r#""2026-01-01T12:00:00.5+00:00""#).is_some());
         assert!(holds(json!({"kind": "array", "size": {"max": 1}, "element": {"type": int8}}), "[1, 2]").is_some());
         let spot = json!({"kind": "struct", "label": "public.spot", "fields": [{"name": "x", "type": int8}, {"name": "y", "type": int8}]});
-        assert_eq!(holds(spot.clone(), r#""(1,2)""#), None);
-        assert!(contradiction(&written(spot), r#""(1,2)""#, false, ',').is_some());
+        assert!(holds(spot.clone(), r#""(1,2)""#).is_some());
+        assert_eq!(holds(json!({"kind": "struct", "label": "point", "fields": spot["fields"]}), r#""(1,2)""#), None);
         // A bit string is its text.
         let bits = json!({"kind": "array", "label": "bit", "element": {"type": {"kind": "boolean"}}});
         assert_eq!(contradiction(&written(bits.clone()), r#""101""#, false, ','), None);
@@ -2925,7 +2913,7 @@ mod tests {
     #[test]
     fn a_leaf_inside_a_document_is_of_the_form_its_database_writes_its_type_in() {
         let postgres = Dialect::Postgres;
-        let holds = |ty: &Value, value: Value, dialect| json_contradiction(&serde_json::from_value(written(ty.clone())).unwrap(), &value, "", Writer::of(dialect)).is_none();
+        let holds = |ty: &Value, value: Value, dialect| json_contradiction(&serde_json::from_value(written(ty.clone())).unwrap(), &value, "", dialect).is_none();
         let int4 = json!({"kind": "integer", "bits": 32, "label": "int4"});
         assert!(holds(&int4, json!(1), postgres) && holds(&int4, json!(-2147483648), postgres));
         for bad in [json!(1.5), json!(1.0), json!("1"), json!(2147483648i64)] {

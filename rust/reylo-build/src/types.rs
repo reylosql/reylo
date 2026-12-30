@@ -21,7 +21,6 @@ use proc_macro2::{Ident, Span, TokenStream as TokenStream2, TokenTree};
 use quote::{format_ident, quote};
 use reylo_engine_core::config::{RustCodecs, RustDates};
 use reylo_engine_core::types::{Kind, Slot, Type};
-use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
 mod documents;
@@ -481,8 +480,6 @@ pub struct Types {
     jiff_durations: bool,
     /// The crates the project file asks for, for the error where one's feature is off.
     codecs: RustCodecs,
-    /// Each domain the statement's types are named by, with its base type's name.
-    domains: BTreeMap<String, String>,
     span: Span,
     /// Whether a Postgres enum type is declared once for a whole generated file, rather than here.
     shared: bool,
@@ -508,13 +505,13 @@ pub struct Types {
 }
 
 impl Types {
-    pub fn new(dialect: Dialect, options: Options, domains: BTreeMap<String, String>, span: Span, shared: bool) -> Types {
-        Self::with_features(dialect, options.into(), domains, span, shared)
+    pub fn new(dialect: Dialect, options: Options, span: Span, shared: bool) -> Types {
+        Self::with_features(dialect, options.into(), span, shared)
     }
 
-    pub(crate) fn with_features(dialect: Dialect, features: Features, domains: BTreeMap<String, String>, span: Span, shared: bool) -> Types {
+    pub(crate) fn with_features(dialect: Dialect, features: Features, span: Span, shared: bool) -> Types {
         let Features { options, jiff, sqlx_durations, codecs } = features;
-        Types { dialect, options, jiff, jiff_durations: jiff && !sqlx_durations, codecs, domains, span, shared, items: Vec::new(), shared_enums: Vec::new(), enums: HashMap::new(), composites: HashMap::new(), objects: HashMap::new(), apart: BTreeSet::new(), codec_wrappers: HashMap::new(), named: Vec::new(), serialize: true, compares: true, vector_wire: false, halfvec_wire: false }
+        Types { dialect, options, jiff, jiff_durations: jiff && !sqlx_durations, codecs, span, shared, items: Vec::new(), shared_enums: Vec::new(), enums: HashMap::new(), composites: HashMap::new(), objects: HashMap::new(), apart: BTreeSet::new(), codec_wrappers: HashMap::new(), named: Vec::new(), serialize: true, compares: true, vector_wire: false, halfvec_wire: false }
     }
 
     /// The items, each named: a name another item, `Row`, `Params`, `Query` or one of `taken` (the
@@ -573,8 +570,6 @@ impl Types {
     }
 
     fn param_value(&mut self, t: &Type, label: &str) -> syn::Result<Shape> {
-        let based = self.based(t);
-        let t: &Type = &based;
         // A structured parameter (`::row(…)` or `::rows(…)`): an unlabeled `Kind::Struct`, or an
         // unlabeled array of one, serialized to JSON text and bound as one parameter.
         if t.label.is_none() {
@@ -601,16 +596,14 @@ impl Types {
         if self.is_string(t) {
             return true;
         }
-        let based = self.based(t);
-        match &based.kind {
-            Kind::Array(a) => self.plain_array(&based) && self.is_string(&a.element.ty),
+        match &t.kind {
+            Kind::Array(a) => self.plain_array(t) && self.is_string(&a.element.ty),
             _ => false,
         }
     }
 
     /// Whether the type's values are text, so that a parameter of it takes a `&str`.
     fn is_string(&self, t: &Type) -> bool {
-        let t = &*self.based(t);
         match (&t.kind, self.dialect) {
             // Postgres's single-byte internal `"char"` (OID 18) and `citext` bind through their
             // own codecs (`PgChar`, `PgCiText`), not `TEXT`, so `"char"` keeps OID 18 and `citext`
@@ -625,8 +618,6 @@ impl Types {
     }
 
     fn value(&mut self, t: &Type, label: &Place, at: Use) -> syn::Result<Shape> {
-        let based = self.based(t);
-        let t: &Type = &based;
         if at == Use::Inside {
             return self.inside(t, label);
         }
@@ -1078,21 +1069,9 @@ impl Types {
     }
 
     /// A Postgres enum type, as against text whose values a CHECK or a constant lists: an enum
-    /// type is named by its schema, where a domain is already named by its base ([`Types::based`]).
+    /// type is named by its schema, where a domain is named by its base.
     fn is_postgres_enum(&self, t: &Type) -> bool {
         matches!(&t.kind, Kind::Enum(_) | Kind::Literal(_)) && self.dialect == Dialect::Postgres && t.label.as_deref().is_some_and(|n| n.contains('.'))
-    }
-
-    /// `t` named by its base type where it is a domain, which the analysis maps to its base: a
-    /// domain is its base's values under its own name, so every type picked by its name (a network
-    /// address, a vector, a geometric type, an enum type, an array type) is its base's, with its
-    /// base's codec, and the domain's checks run in the database. Every value passes through here,
-    /// an array's elements included, before its name is read.
-    fn based<'t>(&self, t: &'t Type) -> Cow<'t, Type> {
-        match t.label.as_deref().and_then(|name| self.domains.get(name)) {
-            Some(base) => Cow::Owned(Type { label: Some(base.clone()), ..t.clone() }),
-            None => Cow::Borrowed(t),
-        }
     }
 
     /// An item's stand-in name, until [`Types::finish`] names it.
@@ -1618,7 +1597,7 @@ impl Types {
     /// The function that writes the member or composite field `key` of `t` and refuses a value the database would
     /// change without an error, for a field that is an `Option` where it is `nullable`.
     fn checked_writer(&mut self, t: &Type, key: &str, nullable: bool) -> Option<String> {
-        let (value, bound, call) = match (&self.based(t).kind, nullable) {
+        let (value, bound, call) = match (&t.kind, nullable) {
             // Every database reads JSON's own null inside the rows as SQL NULL, and the statement passes over a
             // row where a member declared `not null` is NULL.
             (Kind::Json(_), true) => (quote!(::core::option::Option<T>), quote!(::reylo::serde::Serialize), quote!(json_member(#key, value.as_ref(), serializer))),
@@ -1708,7 +1687,6 @@ impl Types {
 
     /// A MySQL SET's labels: one the SET lacks, MySQL leaves out of a row.
     fn set_labels(&self, t: &Type) -> Option<Vec<String>> {
-        let t = self.based(t);
         let Kind::Array(set) = &t.kind else { return None };
         let (Kind::Enum(of) | Kind::Literal(of)) = &set.element.ty.kind else { return None };
         (self.dialect == Dialect::Mysql && t.label.as_deref() == Some("set")).then(|| of.values.iter().map(|label| label.value.clone()).collect())
@@ -1780,11 +1758,9 @@ impl Types {
     /// The `serialize_with` function a field of a `::row`/`::rows` struct needs so its JSON matches
     /// what the database's JSON reader expects, or `None` where default `serde::Serialize` matches.
     fn field_wire(&mut self, t: &Type) -> Option<&'static str> {
-        let based = self.based(t);
-        let t: &Type = &based;
         if let Kind::Array(a) = &t.kind {
             if self.plain_array(t) {
-                let elem = self.based(&a.element.ty);
+                let elem = &a.element.ty;
                 if self.dialect == Dialect::Postgres && matches!(elem.kind, Kind::Json(_)) {
                     return Some("::reylo::__private::pg_json_array_wire");
                 }
@@ -2577,7 +2553,7 @@ mod tests {
     /// writes), as its Rust type and the items it declares, each as Rust source.
     fn checked(schema: serde_json::Value) -> (String, Vec<String>) {
         let t = Type { kind: Kind::Json(JsonType { schema: Some(schema) }), label: Some("jsonb".into()), comment: None, title: None, ext: None };
-        let mut types = Types::new(Dialect::Postgres, Options::default(), BTreeMap::new(), Span::call_site(), false);
+        let mut types = Types::new(Dialect::Postgres, Options::default(), Span::call_site(), false);
         let shape = types.column(&t, false, "prefs").unwrap();
         let finished = types.finish(&BTreeSet::new()).unwrap();
         let normal = |t: TokenStream2| t.to_string().replace(' ', "");
@@ -2668,7 +2644,7 @@ mod tests {
     /// A column of `t` on `dialect`, as its Rust type and whether the row can derive `Serialize`;
     /// or the error.
     fn column(dialect: Dialect, t: Type) -> Result<(String, bool), String> {
-        let mut types = Types::new(dialect, Options::default(), BTreeMap::new(), Span::call_site(), false);
+        let mut types = Types::new(dialect, Options::default(), Span::call_site(), false);
         let shape = types.column(&t, false, "c").map_err(|e| e.to_string())?;
         Ok((shape.ty().to_string().replace(' ', ""), types.serialize))
     }
@@ -2679,7 +2655,7 @@ mod tests {
         assert_eq!(column(Dialect::Postgres, point().named("point")), Ok(("::reylo::sqlx::postgres::types::PgPoint".into(), false)));
         assert_eq!(column(Dialect::Postgres, Type::array(reylo_engine_core::types::Slot::non_null(point().named("point"))).named("polygon")), Ok(("::reylo::sqlx::postgres::types::PgPolygon".into(), false)));
         // A composite type a schema names `point` is a generated composite struct, not `PgPoint`.
-        let mut types = Types::new(Dialect::Postgres, Options::default(), BTreeMap::new(), Span::call_site(), false);
+        let mut types = Types::new(Dialect::Postgres, Options::default(), Span::call_site(), false);
         let shape = types.column(&point().named("public.point"), false, "c").unwrap();
         let finished = types.finish(&BTreeSet::new()).unwrap();
         assert_eq!(finished.named(shape.ty()).to_string(), "Point");
@@ -2714,13 +2690,13 @@ mod tests {
     fn a_vector_is_pgvectors_behind_its_feature() {
         use reylo_engine_core::types::Slot;
         let vector = Type::array(Slot::non_null(Type::single())).named("extensions.vector");
-        let mut types = Types::new(Dialect::Postgres, Options { pgvector: true, ..Options::default() }, BTreeMap::new(), Span::call_site(), false);
+        let mut types = Types::new(Dialect::Postgres, Options { pgvector: true, ..Options::default() }, Span::call_site(), false);
         let shape = types.column(&vector, false, "embedding").unwrap();
         assert_eq!((shape.ty().to_string().replace(' ', ""), types.serialize), ("::pgvector::Vector".to_string(), false));
         assert!(column(Dialect::Postgres, vector).unwrap_err().contains("enable reylo's pgvector feature"));
         // A halfvec, the pgvector crate's `HalfVector`, bound through reylo's codec too.
         let half = Type::array(Slot::non_null(Type::float(5, 10))).named("public.halfvec");
-        let mut types = Types::new(Dialect::Postgres, Options { pgvector: true, ..Options::default() }, BTreeMap::new(), Span::call_site(), false);
+        let mut types = Types::new(Dialect::Postgres, Options { pgvector: true, ..Options::default() }, Span::call_site(), false);
         let shape = types.column(&half, true, "embedding").unwrap();
         assert_eq!((shape.ty().to_string().replace(' ', ""), types.serialize), ("::core::option::Option<::pgvector::HalfVector>".to_string(), false));
         assert_eq!(shape.decode_ty().to_string().replace(' ', ""), "::core::option::Option<::reylo::__private::PgHalfVector>");
@@ -2733,7 +2709,7 @@ mod tests {
     /// A column of `t` on `dialect` under `options`, as its Rust type and whether the row can derive
     /// `Serialize`; or the error.
     fn column_with(dialect: Dialect, options: impl Into<Features>, t: &Type) -> Result<(String, bool), String> {
-        let mut types = Types::with_features(dialect, options.into(), BTreeMap::new(), Span::call_site(), false);
+        let mut types = Types::with_features(dialect, options.into(), Span::call_site(), false);
         let shape = types.column(t, false, "c").map_err(|e| e.to_string())?;
         Ok((shape.ty().to_string().replace(' ', ""), types.serialize))
     }
@@ -2781,7 +2757,7 @@ mod tests {
         assert_eq!(column_with(Dialect::Postgres, asked(RustDates::Chrono), &interval.clone().named("interval")), Ok(("::reylo::sqlx::postgres::types::PgInterval".into(), false)));
         assert_eq!(column_with(Dialect::Sqlite, Options::default(), &text).unwrap().0, "::std::string::String");
         for (t, compares) in [(&instant, true), (&interval.named("interval"), false)] {
-            let mut types = Types::with_features(Dialect::Postgres, jiff, BTreeMap::new(), Span::call_site(), false);
+            let mut types = Types::with_features(Dialect::Postgres, jiff, Span::call_site(), false);
             types.param(t, false, "p").unwrap();
             assert!(types.compares);
             types.column(t, false, "c").unwrap();
@@ -2789,7 +2765,7 @@ mod tests {
         }
 
         // A column decodes through the codec, and a parameter, an array's elements included, binds through it.
-        let mut types = Types::with_features(Dialect::Postgres, jiff, BTreeMap::new(), Span::call_site(), false);
+        let mut types = Types::with_features(Dialect::Postgres, jiff, Span::call_site(), false);
         let column = types.column(&instant, true, "at").unwrap();
         assert_eq!(normal(column.decode_ty()), "::core::option::Option<::reylo::__private::Jiff<::reylo::__private::jiff::Timestamp>>");
         let (param, _) = types.param(&Type::array(Slot::non_null(date.clone())).named("_date"), false, "days").unwrap();
@@ -2805,7 +2781,7 @@ mod tests {
         assert!(all.contains("decode_pg_range::<::reylo::__private::Jiff<::reylo::__private::jiff::Timestamp>>"), "{all}");
 
         // The public constructor still infers Options for callers passing Default::default().
-        let mut none = Types::new(Dialect::Postgres, Default::default(), BTreeMap::new(), Span::call_site(), false);
+        let mut none = Types::new(Dialect::Postgres, Default::default(), Span::call_site(), false);
         assert!(none.column(&date, false, "day").err().unwrap().to_string().contains("enable reylo's jiff, time or chrono feature"));
     }
 
@@ -2826,7 +2802,7 @@ mod tests {
         assert_eq!(column_with(Dialect::Postgres, ipnet, &inets).unwrap().0, "::std::vec::Vec<::core::option::Option<::reylo::sqlx::types::ipnet::IpNet>>");
         assert!(column_with(Dialect::Postgres, ipnet, &Type::opaque("public.inet")).unwrap_err().contains("no Rust type for public.inet"));
         // A cidr parameter is declared a cidr, its value the field's as it is, and an inet one is bound as it is.
-        let mut types = Types::new(Dialect::Postgres, ipnet, BTreeMap::new(), Span::call_site(), false);
+        let mut types = Types::new(Dialect::Postgres, ipnet, Span::call_site(), false);
         let (net, _) = types.param(&cidr, true, "net").unwrap();
         assert!(net.declared() && net.decoded_as_is());
         assert_eq!(net.ty().to_string().replace(' ', ""), "::core::option::Option<::reylo::sqlx::types::ipnet::IpNet>");
@@ -2840,10 +2816,9 @@ mod tests {
         assert!(!types.column(&cidr, false, "net").unwrap().declared());
     }
 
-    /// Each type picked by its name, behind a domain, as a column, a parameter and an array's
-    /// element: the domain's base's Rust type, decode type and binding.
+    /// Each type picked by its name, as a column, a parameter and an array's element.
     #[test]
-    fn a_domain_is_typed_as_its_base_wherever_a_type_is_picked_by_name() {
+    fn a_type_picked_by_name_is_typed_in_every_place() {
         use reylo_engine_core::types::{Field, MapType, Slot};
         let on = Options { pgvector: true, networks: Some(Networks::IpNet), mac_address: true, bit_vec: true, ..Options::default() };
         let point = || Type::structure(vec![Field::new("x", Type::double(), false), Field::new("y", Type::double(), false)]);
@@ -2870,8 +2845,8 @@ mod tests {
             ("public.mood", Type::string_of(vec!["ok".into(), "sad".into()])),
         ];
         // A column, a parameter and an array parameter's element, each as its type, decode type and binding.
-        let typed = |domains: BTreeMap<String, String>, t: Type| {
-            let mut types = Types::new(Dialect::Postgres, on, domains, Span::call_site(), false);
+        let typed = |t: Type| {
+            let mut types = Types::new(Dialect::Postgres, on, Span::call_site(), false);
             let column = types.column(&t, false, "c").map(|s| (s.ty().to_string(), s.decode_ty().to_string())).map_err(|e| e.to_string());
             let param = types.param(&t, true, "p").map(|(s, _)| (s.ty().to_string(), s.encode(quote!(&self.p)).to_string())).map_err(|e| e.to_string());
             let array = Type::array(Slot::nullable(t)).named("public._d");
@@ -2881,16 +2856,14 @@ mod tests {
             (column, param, element, elements, types.serialize)
         };
         for (base, ty) in bases {
-            let domain = BTreeMap::from([("public.d".to_string(), base.to_string())]);
-            let by_base = typed(BTreeMap::new(), ty.clone().named(base));
+            let by_base = typed(ty.named(base));
             assert!(by_base.0.is_ok() && by_base.1.is_ok() && by_base.2.is_ok() && by_base.3.as_ref().is_ok_and(|(_, e)| e.is_some()), "{base}: {by_base:?}");
-            assert_eq!(typed(domain, ty.named("public.d")), by_base, "a domain over {base}");
         }
-        // A cidr behind a domain is still bound declared a cidr.
-        let cidr = typed(BTreeMap::from([("public.d".to_string(), "cidr".to_string())]), net().named("public.d"));
+        // A cidr is bound declared one.
+        let cidr = typed(net().named("cidr"));
         assert!(cidr.1.unwrap().1.contains("PgCidr") && cidr.2.unwrap().1.contains("PgCidr"));
-        // A name the analysis maps to no base is its own, never its name without a schema.
-        assert!(typed(BTreeMap::new(), net().named("public.inet")).0.unwrap_err().contains("no Rust type for public.inet"));
+        // A name is its own, never its name without a schema.
+        assert!(typed(net().named("public.inet")).0.unwrap_err().contains("no Rust type for public.inet"));
     }
 
     #[test]
@@ -2918,7 +2891,7 @@ mod tests {
     fn an_array_parameters_elements_are_never_null() {
         use reylo_engine_core::types::Slot;
         let ints = Type::array(Slot::nullable(Type::integer(32))).named("_int4");
-        let mut types = Types::new(Dialect::Postgres, Options::default(), BTreeMap::new(), Span::call_site(), false);
+        let mut types = Types::new(Dialect::Postgres, Options::default(), Span::call_site(), false);
         assert_eq!(types.param(&ints, false, "skip").unwrap().0.ty().to_string().replace(' ', ""), "::std::vec::Vec<i32>");
         assert_eq!(types.column(&ints, false, "ids").unwrap().ty().to_string().replace(' ', ""), "::std::vec::Vec<::core::option::Option<i32>>");
     }
@@ -2936,7 +2909,7 @@ mod tests {
         let documents = |schema: serde_json::Value| document(json!({ "type": "array", "items": schema }));
         // Each column's type, then the items they need.
         let named = |columns: &[(&str, Type)]| -> (Vec<String>, Vec<String>) {
-            let mut types = Types::new(Dialect::Postgres, Options::default(), BTreeMap::new(), Span::call_site(), false);
+            let mut types = Types::new(Dialect::Postgres, Options::default(), Span::call_site(), false);
             let shapes: Vec<_> = columns.iter().map(|(name, t)| types.column(t, false, name).unwrap()).collect();
             let finished = types.finish(&BTreeSet::new()).unwrap();
             let shown = shapes.iter().map(|s| finished.named(s.ty()).to_string().replace(' ', "").replace("::std::vec::", "").replace("::reylo::sqlx::types::", "")).collect();
@@ -2978,12 +2951,12 @@ mod tests {
     #[test]
     fn a_quoted_enum_type_is_named_and_found_unquoted() {
         let t = Type::string_of(vec!["MOVIE".into(), "BOOK".into()]).named("public.\"ResourceKind\"");
-        let mut types = Types::new(Dialect::Postgres, Options::default(), BTreeMap::new(), Span::call_site(), false);
+        let mut types = Types::new(Dialect::Postgres, Options::default(), Span::call_site(), false);
         let shape = types.column(&t, false, "kind").unwrap();
         let finished = types.finish(&BTreeSet::new()).unwrap();
         assert_eq!(finished.named(shape.ty()).to_string(), "ResourceKind");
         let kinds = Type::array(reylo_engine_core::types::Slot::nullable(t.clone())).named("public.\"_ResourceKind\"");
-        let mut types = Types::new(Dialect::Postgres, Options::default(), BTreeMap::new(), Span::call_site(), false);
+        let mut types = Types::new(Dialect::Postgres, Options::default(), Span::call_site(), false);
         let shape = types.column(&kinds, false, "kinds").unwrap();
         let finished = types.finish(&BTreeSet::new()).unwrap();
         assert_eq!(finished.named(shape.ty()).to_string().replace(' ', ""), "::std::vec::Vec<::core::option::Option<ResourceKind>>");
@@ -3019,7 +2992,7 @@ mod tests {
             assert!(error.contains(casts), "{error}");
         }
         // A parameter is written with a colon, and a row's member by its type there.
-        let mut types = Types::new(Dialect::Sqlite, Options::default(), BTreeMap::new(), Span::call_site(), false);
+        let mut types = Types::new(Dialect::Sqlite, Options::default(), Span::call_site(), false);
         let mut param = |t: &Type, name: &str| types.param(t, false, name).map(|(s, _)| s.ty().to_string()).map_err(|e| e.to_string());
         assert!(param(&declared("DATE"), "since").unwrap_err().contains("as `cast(:since as text)`, or `cast(:since as integer)`"));
         assert!(param(&declared("DATE"), "1").unwrap_err().contains("as `cast(?1 as text)`"));
@@ -3031,7 +3004,7 @@ mod tests {
     #[test]
     fn a_sqlite_column_declared_a_date_is_the_date_feature_s_type_and_a_parameter_is_not() {
         let declared = |name: &str| Type::union(vec![Type::integer(64), Type::double(), Type::string()]).named(name);
-        let types = |dates: Option<Dates>, jiff: bool| Types::with_features(Dialect::Sqlite, Features { options: Options { dates, ..Default::default() }, jiff, ..Default::default() }, BTreeMap::new(), Span::call_site(), false);
+        let types = |dates: Option<Dates>, jiff: bool| Types::with_features(Dialect::Sqlite, Features { options: Options { dates, ..Default::default() }, jiff, ..Default::default() }, Span::call_site(), false);
         for (names, chrono, time, jiff) in [
             (&["DATE", "date"][..], "NaiveDate", "Date", "civil::Date"),
             (&["TIME", "time(3)", "time without time zone"], "NaiveTime", "Time", "civil::Time"),
@@ -3065,7 +3038,7 @@ mod tests {
     #[test]
     fn a_sqlite_column_declared_a_uuid_is_one_and_a_parameter_is_where_a_check_keeps_its_bytes() {
         let any = |name: &str| Type::union(vec![Type::integer(64), Type::double(), Type::string(), Type::bytes()]).named(name);
-        let types = |uuid: bool| Types::new(Dialect::Sqlite, Options { uuid, ..Default::default() }, BTreeMap::new(), Span::call_site(), false);
+        let types = |uuid: bool| Types::new(Dialect::Sqlite, Options { uuid, ..Default::default() }, Span::call_site(), false);
         let plain = |t: TokenStream2| t.to_string().replace(' ', "");
         let read = |t: &Type| types(true).column(t, false, "id").map(|s| (plain(s.ty()), plain(s.decode_ty()))).map_err(|e| e.to_string());
         let uuid = "::reylo::sqlx::types::Uuid".to_string();
@@ -3173,7 +3146,7 @@ mod tests {
             Field::new("font-size", Type::integer(32).named("int4"), false),
         ];
         let rows = Type::array(Slot::non_null(Type::structure(fields)));
-        let mut types = Types::new(Dialect::Postgres, on, BTreeMap::new(), Span::call_site(), false);
+        let mut types = Types::new(Dialect::Postgres, on, Span::call_site(), false);
         let (shape, borrowed) = types.param(&rows, false, "events").unwrap();
         assert!(!borrowed);
         let finished = types.finish(&BTreeSet::new()).unwrap();
@@ -3204,7 +3177,7 @@ mod tests {
 
         // Parameter named `rows` singularizes to `Row`, which collides with reserved `Row` and uses `RowInput`.
         let one = Type::array(Slot::non_null(Type::structure(vec![Field::new("id", Type::integer(32).named("int4"), false)])));
-        let mut types = Types::new(Dialect::Postgres, on, BTreeMap::new(), Span::call_site(), false);
+        let mut types = Types::new(Dialect::Postgres, on, Span::call_site(), false);
         let (shape, _) = types.param(&one, false, "rows").unwrap();
         let finished = types.finish(&BTreeSet::new()).unwrap();
         assert_eq!(normal(finished.named(shape.ty())), "::std::vec::Vec<RowInput>");
@@ -3216,7 +3189,7 @@ mod tests {
             Field::new("data", Type::union(vec![Type::bytes(), Type::string()]).named("BLOB"), true),
             Field::new("score", Type::double(), false),
         ])));
-        let mut types = Types::new(Dialect::Sqlite, Options::default(), BTreeMap::new(), Span::call_site(), false);
+        let mut types = Types::new(Dialect::Sqlite, Options::default(), Span::call_site(), false);
         types.param(&sqlite_rows, false, "items").unwrap();
         let finished = types.finish(&BTreeSet::new()).unwrap();
         let all: String = finished.items.iter().map(|t| normal(t.clone())).collect();
@@ -3234,7 +3207,7 @@ mod tests {
             Field::new("spot", Type::new(Kind::Geometry(Default::default())).named("point"), false),
             Field::new("tags", Type::new(Kind::Array(reylo_engine_core::types::ArrayType { distinct: true, ..reylo_engine_core::types::ArrayType::of(Slot::non_null(Type::string_of(vec!["a".into(), "b".into()]))) })).named("set"), false),
         ]);
-        let mut types = Types::new(Dialect::Mysql, on, BTreeMap::new(), Span::call_site(), false);
+        let mut types = Types::new(Dialect::Mysql, on, Span::call_site(), false);
         let (shape, _) = types.param(&mysql_ok, false, "user").unwrap();
         let finished = types.finish(&BTreeSet::new()).unwrap();
         assert_eq!(normal(finished.named(shape.ty())), "User");
@@ -3250,18 +3223,18 @@ mod tests {
         let mysql_opt = Type::array(Slot::non_null(Type::structure(vec![
             Field { optional: true, ..Field::new("status", Type::string().named("varchar"), false) },
         ])));
-        let mut types = Types::new(Dialect::Mysql, on, BTreeMap::new(), Span::call_site(), false);
+        let mut types = Types::new(Dialect::Mysql, on, Span::call_site(), false);
         types.param(&mysql_opt, false, "users").unwrap();
         let all: String = types.finish(&BTreeSet::new()).unwrap().items.iter().map(|t| normal(t.clone())).collect();
         assert!(all.contains("#[serde(rename=\"status\",skip_serializing_if=\"::core::option::Option::is_none\")]pubstatus:::core::option::Option<::std::string::String>"), "{all}");
 
         // Colliding field names and unnameable keys are refused.
         let collide = Type::structure(vec![Field::new("a-b", Type::string(), false), Field::new("a_b", Type::string(), false)]);
-        let mut types = Types::new(Dialect::Postgres, on, BTreeMap::new(), Span::call_site(), false);
+        let mut types = Types::new(Dialect::Postgres, on, Span::call_site(), false);
         assert!(types.param(&collide, false, "row").err().unwrap().to_string().contains("both the Rust field a_b"));
 
         let bad_key = Type::structure(vec![Field::new("self", Type::string(), false)]);
-        let mut types = Types::new(Dialect::Postgres, on, BTreeMap::new(), Span::call_site(), false);
+        let mut types = Types::new(Dialect::Postgres, on, Span::call_site(), false);
         assert!(types.param(&bad_key, false, "row").err().unwrap().to_string().contains("no Rust field name"));
 
         // Postgres jsonb[] inside ::rows preserves nullable elements and uses pg_json_array_wire.
@@ -3269,7 +3242,7 @@ mod tests {
             Field::new("tags", Type::array(Slot::nullable(Type::string().named("text"))).named("_text"), false),
             Field::new("docs", Type::array(Slot::nullable(Type::json().named("jsonb"))).named("_jsonb"), true),
         ])));
-        let mut types = Types::new(Dialect::Postgres, on, BTreeMap::new(), Span::call_site(), false);
+        let mut types = Types::new(Dialect::Postgres, on, Span::call_site(), false);
         types.param(&pg_json_arr, false, "items").unwrap();
         let finished = types.finish(&BTreeSet::new()).unwrap();
         let all: String = finished.items.iter().map(|t| normal(t.clone())).collect();
@@ -3280,7 +3253,7 @@ mod tests {
         let sqlite_bool_rows = Type::array(Slot::non_null(Type::structure(vec![
             Field { optional: true, ..Field::new("active", Type::union(vec![Type::integer(64), Type::double(), Type::string(), Type::bytes()]).named("boolean"), false) },
         ])));
-        let mut types = Types::new(Dialect::Sqlite, Options::default(), BTreeMap::new(), Span::call_site(), false);
+        let mut types = Types::new(Dialect::Sqlite, Options::default(), Span::call_site(), false);
         types.param(&sqlite_bool_rows, false, "users").unwrap();
         let finished = types.finish(&BTreeSet::new()).unwrap();
         let all: String = finished.items.iter().map(|t| normal(t.clone())).collect();
@@ -3298,7 +3271,7 @@ mod tests {
             Field::new("flags", bit(8), true),
             Field::new("status", Type::string_of(vec!["new".into(), "gone".into()]).named("enum"), false),
         ])));
-        let mut types = Types::new(Dialect::Mysql, on, BTreeMap::new(), Span::call_site(), false);
+        let mut types = Types::new(Dialect::Mysql, on, Span::call_site(), false);
         types.param(&mysql_probe_rows, false, "users").unwrap();
         let finished = types.finish(&BTreeSet::new()).unwrap();
         let all: String = finished.items.iter().map(|t| normal(t.clone())).collect();
@@ -3344,7 +3317,7 @@ mod tests {
         assert!(column_with(Dialect::Postgres, on, &int4mr).unwrap_err().contains("pg_type.typtype = 'm'"));
 
         let mr_rows = Type::array(Slot::non_null(Type::structure(vec![Field::new("spans", int4mr, false)])));
-        let mut types = Types::new(Dialect::Postgres, on, BTreeMap::new(), Span::call_site(), false);
+        let mut types = Types::new(Dialect::Postgres, on, Span::call_site(), false);
         types.param(&mr_rows, false, "rows").unwrap();
         let finished = types.finish(&BTreeSet::new()).unwrap();
         let all: String = finished.items.iter().map(|t| normal(t.clone())).collect();
@@ -3353,7 +3326,7 @@ mod tests {
         // Custom range emits hidden codec wrapper; custom multirange column is refused clearly.
         let floatrange = Type::new(Kind::Range(RangeType { subtype: Box::new(Type::double().named("float8")) })).named("public.floatrange");
         let floatmr = Type::new(Kind::Multirange(RangeType { subtype: Box::new(Type::double().named("float8")) })).named("public.floatmultirange");
-        let mut types = Types::new(Dialect::Postgres, on, BTreeMap::new(), Span::call_site(), false);
+        let mut types = Types::new(Dialect::Postgres, on, Span::call_site(), false);
         let r_shape = types.column(&floatrange, false, "r").unwrap();
         assert!(types.column(&floatmr, false, "mr").err().unwrap().to_string().contains("pg_type.typtype = 'm'"));
         let finished = types.finish(&BTreeSet::new()).unwrap();
@@ -3365,12 +3338,11 @@ mod tests {
         let named_comp = Type::structure(vec![
             Field::new("street", Type::string().named("varchar"), false),
             Field::new("meta", Type::json().named("json"), true),
-            Field::new("email", Type::string().named("public.email"), false),
+            Field::new("email", Type::string().named("text"), false),
         ])
         .named("public.address");
         let anon_record = Type::structure(vec![Field::new("id", Type::integer(32).named("int4"), false)]).named("record");
-        let domains = BTreeMap::from([("public.email".into(), "text".into())]);
-        let mut types = Types::new(Dialect::Postgres, on, domains, Span::call_site(), false);
+        let mut types = Types::new(Dialect::Postgres, on, Span::call_site(), false);
         let c1 = types.column(&named_comp, false, "addr").unwrap();
         let c2 = types.column(&anon_record, false, "buyer").unwrap();
         let finished = types.finish(&BTreeSet::new()).unwrap();
@@ -3403,17 +3375,14 @@ mod tests {
         assert_eq!(column_with(Dialect::Postgres, on, &Type::new(Kind::Geometry(GeometryType::default())).named("public.geography")), Ok(("::std::vec::Vec<u8>".into(), true)));
         assert_eq!(column_with(Dialect::Postgres, on, &Type::array(Slot::non_null(Type::single())).named("public.sparsevec")), Ok(("::std::string::String".into(), true)));
 
-        // Scalar `citext` and domains over `citext` bind through a schema-qualified codec wrapper
+        // Scalar `citext`, a domain over it too, binds through a schema-qualified codec wrapper
         // (not `&str` / TEXT) so Postgres picks `citext_eq` even when the extension schema is off
         // `search_path`.
-        let citext_domains = BTreeMap::from([("public.ci_email".into(), "ext.citext".into())]);
-        let mut types = Types::new(Dialect::Postgres, on, citext_domains, Span::call_site(), false);
+        let mut types = Types::new(Dialect::Postgres, on, Span::call_site(), false);
         let (ci_shape, ci_borrowed) = types.param(&Type::string().named("ext.citext"), false, "ci").unwrap();
-        let (dom_shape, dom_borrowed) = types.param(&Type::string().named("public.ci_email"), false, "email").unwrap();
-        assert!(!ci_borrowed && !dom_borrowed);
+        assert!(!ci_borrowed);
         assert_eq!(normal(ci_shape.ty()), "::std::string::String");
         assert!(normal(ci_shape.encode(quote!(&self.ci))).contains("__ReyloCiText0("));
-        assert!(normal(dom_shape.encode(quote!(&self.email))).contains("__ReyloCiText0("));
         let finished = types.finish(&BTreeSet::new()).unwrap();
         let all: String = finished.items.iter().map(|t| normal(t.clone())).collect();
         assert!(all.contains(r#"with_name("\"ext\".\"citext\"")"#) && all.contains(r#"array_of("\"ext\".\"citext\"")"#), "{all}");
