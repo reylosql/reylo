@@ -41,7 +41,7 @@ pub fn postgres_text_in_json(ty: &Type) -> bool {
     match &ty.kind {
         Kind::Opaque => true,
         Kind::Integer(_) => name == "oid",
-        Kind::Geometry(_) => name != "geometry",
+        Kind::Geometry(_) => name == "geography",
         Kind::Array(_) if matches!(name, "vector" | "halfvec" | "sparsevec") => true,
         Kind::Array(_) | Kind::Struct(_) | Kind::Union(_) => ty.label.as_deref().is_some_and(|label| POSTGRES_STRUCTURES.contains(&label)),
         _ => false,

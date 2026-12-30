@@ -1598,7 +1598,7 @@ impl Type {
     /// What of the type a document spells otherwise, at any depth, where it is a value inside one that is
     /// `nullable` or not ([`crate::shape::settled`] gives each the spelling rule 7 holds it to).
     fn misspelled_in_document(&self, nullable: bool) -> Option<&'static str> {
-        if !nullable && self.members().iter().any(crate::shape::may_be_json_null) {
+        if !nullable && crate::shape::may_be_json_null(self) {
             return Some("inside a document, a json is nullable unless its schema refuses null");
         }
         match &self.kind {

@@ -105,13 +105,22 @@ pub fn settled(ty: Type) -> Type {
 /// A slot inside a document ([`settled`]), which may be null where its type holds null itself.
 fn settled_inside(slot: Slot) -> Slot {
     let ty = spelled(slot.ty.map_slots(&settled_inside));
-    Slot { nullable: slot.nullable || matches!(ty.kind, Kind::Null) || ty.members().iter().any(may_be_json_null), ty }
+    Slot { nullable: slot.nullable || matches!(ty.kind, Kind::Null) || may_be_json_null(&ty), ty }
 }
 
 /// Whether a value of the type may be JSON's null, which a document holds as a null whatever keeps SQL's
-/// out of the column it comes from: JSON the statement did not build, unless its schema refuses null.
+/// out of the column it comes from: JSON the statement did not build, unless its schema refuses null, or a
+/// value of no known type, alone or as one of several.
 pub fn may_be_json_null(ty: &Type) -> bool {
-    matches!(ty.kind, Kind::Json(_)) && ty.schema().is_none_or(|schema| crate::schema_type::admits(&schema, &serde_json::Value::Null))
+    ty.members().iter().any(|ty| ty.is_unknown() || (matches!(ty.kind, Kind::Json(_)) && ty.schema().is_none_or(|schema| crate::schema_type::admits(&schema, &serde_json::Value::Null))))
+}
+
+/// A type inside a document with each slot in it nullable where its value may be JSON's null.
+fn null_told(ty: Type) -> Type {
+    ty.map_slots(&|slot| {
+        let ty = null_told(slot.ty);
+        Slot { nullable: slot.nullable || may_be_json_null(&ty), ty }
+    })
 }
 
 /// A type inside a document, those inside it spelled already: one of no known type is any JSON, which a
@@ -162,13 +171,15 @@ pub fn empty_array() -> Type {
 /// `{ kind: 'card' | 'bank', id: int4 }`, and `{ n: 0 }` beside `{ n: int4 }` is the second. One that
 /// is always null in a place is another's only where that holds all it does: `{ n: null }` beside
 /// `{ n: int4? }` is the second, and `{ kind: 'bank', n: null }` stays apart from
-/// `{ kind: 'card', n: int4? }`, since its kind says that it has no `n`.
+/// `{ kind: 'card', n: int4? }`, since its kind says that it has no `n`. A place that holds any JSON may be
+/// null in each ([`may_be_json_null`]), so no two differ by whether the column it comes from may be.
 pub fn one_of(members: Vec<Type>) -> Type {
     let mut kept: Vec<Type> = Vec::with_capacity(members.len());
     for member in members.iter().flat_map(|m| if m.label.is_none() { m.members() } else { std::slice::from_ref(m) }) {
-        match kept.iter().enumerate().find_map(|(at, known)| Some((at, joined(known, member).or_else(|| wider(known, member))?))) {
+        let member = null_told(member.clone());
+        match kept.iter().enumerate().find_map(|(at, known)| Some((at, joined(known, &member).or_else(|| wider(known, &member))?))) {
             Some((at, ty)) => kept[at] = ty,
-            None => kept.push(member.clone()),
+            None => kept.push(member),
         }
     }
     Type::union(kept)
@@ -399,6 +410,14 @@ mod tests {
         assert_eq!(shown(&[object(&[("last4", Type::string())]), Type::structure(vec![Field::new("last4", Type::null(), true)])]), "{ last4: string } | { last4: null? }");
         assert_eq!(shown(&[Type::array(Slot::nullable(Type::null())), Type::array(Slot::nullable(int.clone()))]), "int32?[]");
         assert_eq!(shown(&[Type::null(), int.clone(), Type::null()]), "int32");
+        // A place that holds any JSON may be null in each, whether the column it comes from may be or not.
+        let holds = |k: &str, ty: Type, nullable: bool| Type::structure(vec![Field::new("kind", text(k), false), Field::new("data", ty, nullable)]);
+        for any in [Type::json(), Type::unknown(), Type::union(vec![int.clone(), Type::json()])] {
+            let merged = one_of(vec![holds("a", any.clone(), false), holds("b", any.clone(), true)]);
+            assert_eq!(merged, Type::structure(vec![Field::new("kind", one_of(vec![text("a"), text("b")]), false), Field::new("data", any, true)]));
+        }
+        let checked = Type::json_schema_of(serde_json::json!({"type": "string"}));
+        assert_eq!(one_of(vec![holds("a", checked.clone(), false), holds("b", checked, true)]).members().len(), 2);
         // Both booleans are the boolean, and what each joins to is a valid type.
         let flag = |b: bool| object(&[("ok", narrow(&Type::boolean(), &[Literal::Boolean(b)]).unwrap())]);
         assert_eq!(shown(&[flag(true), flag(false)]), "{ ok: boolean }");

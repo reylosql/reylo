@@ -1119,10 +1119,11 @@ impl Builder<'_> {
         aggregates_in(&e.to_string()).1 || self.own_aggregates(e) > 0
     }
 
-    /// How many aggregate calls an expression's text names, but for those of a scalar subquery
-    /// that are all that subquery's own ([`Builder::keeps_its_aggregates`]).
+    /// How many aggregate calls an expression's text names, but for those over a window, which give
+    /// each row a value, and those of a scalar subquery that are all that subquery's own
+    /// ([`Builder::keeps_its_aggregates`]).
     fn own_aggregates(&mut self, e: &Expr) -> usize {
-        let mut calls = aggregates_in(&e.to_string()).0;
+        let mut calls = aggregates_in(&e.to_string()).0.saturating_sub(window_aggregates(e));
         let mut inner = Vec::new();
         subqueries(e, &mut inner);
         for q in inner {
@@ -1941,6 +1942,17 @@ pub(crate) fn aggregates_in(text: &str) -> (usize, bool) {
     (crate::mysql::AGGREGATES.iter().map(calls).sum(), text.contains(" over ") || text.contains(" over("))
 }
 
+/// How many calls of an aggregate over a window (`count(*) over ()`) an expression makes, outside its
+/// subqueries.
+fn window_aggregates(e: &Expr) -> usize {
+    let parts = match e {
+        Expr::Function(f) => crate::mysql::call_args(f).0,
+        _ => crate::mysql::operands(e).unwrap_or_default(),
+    };
+    let own = matches!(e, Expr::Function(f) if f.over.is_some() && crate::mysql::AGGREGATES.contains(&name(f).as_str()));
+    usize::from(own) + parts.into_iter().map(window_aggregates).sum::<usize>()
+}
+
 /// The scalar subqueries among an expression's parts, as far as the walk reads; it does not
 /// look inside one.
 fn subqueries<'e>(e: &'e Expr, out: &mut Vec<&'e Query>) {
@@ -2120,6 +2132,9 @@ mod tests {
         // Under a GROUP BY every group has a row; a window function is no aggregate.
         assert_eq!(fields("select json_object('name', name, 'n', count(*)) as o from users group by name"), pairs(&[("name", false), ("n", false)]));
         assert_eq!(fields("select json_object('id', id, 'r', row_number() over ()) as o from users"), pairs(&[("id", false), ("r", false)]));
+        // An aggregate over a window is none of the query's, but for one its window is ordered by.
+        assert_eq!(fields("select json_object('id', id, 'n', count(*) over ()) as o from users"), pairs(&[("id", false), ("n", false)]));
+        assert_eq!(fields("select json_object('id', any_value(id), 'n', sum(count(*)) over ()) as o from users"), pairs(&[("id", true), ("n", false)]));
         // A window reads that row too, where an aggregate's argument reads rows that are there.
         let items = |sql: &str| match plan(&query(sql), &Columns::new()).columns.pop() {
             Some((_, Shape::Object { fields, .. })) => fields.into_iter().filter_map(|(_, s)| if let Shape::Array { items, .. } = s { Some(matches!(*items, Shape::Nullable(_))) } else { None }).collect::<Vec<_>>(),
