@@ -29,8 +29,8 @@ nested.sql: many () -> { doc: json { label: varchar(≤20), pair: (int, decimal(
 nested_tuple.sql: many () -> { doc: json (int, (varchar(≤20), (decimal(30,12), bigint?))) }
 nulls.sql: many () -> { doc: json (null?, int | bigint?, int | bigint?, decimal(30,12), json?, json?) }
 outer_join.sql: many () -> { doc: json (int, varchar(≤20)?, decimal(30,12)?, boolean) }
-param_cast.sql: many (amount: decimal, flag: int32) -> { doc: json (decimal?, bigint?) }
-params.sql: at_most_one (item: varchar, n: int32) -> { doc: json (varchar?, bigint | double | decimal?, decimal(30,12)) }
+param_cast.sql: many (amount: decimal, flag: bigint) -> { doc: json (decimal?, bigint?) }
+params.sql: at_most_one (item: varchar, n: bigint) -> { doc: json (varchar?, bigint | double | decimal?, decimal(30,12)) }
 rollup_column.sql: many () -> { doc: json (varchar(≤20)?, bigint?) }
 rollup_fallback.sql: many () -> { doc: json never[] | (varchar(≤20)?)? }
 rollup_key.sql: many () -> { doc: json (varchar(≤20)?, decimal(30,12)?)? }

@@ -13,7 +13,7 @@ list.sql: many () -> { doc: json { prices: ({ price: decimal(30,12) })[], qty: b
 one_object.sql: many () -> { doc: json { rank: bigint, price: decimal(30,12), qty: bigint? } }
 outer_aggregate_definition.sql: many () -> { doc: json { region: varchar? }, n: bigint? }
 outer_join.sql: many () -> { doc: json { rank: bigint, manager: varchar(≤20)?, price: decimal(30,12) } }
-parameter_in_window.sql: many (1: int32) -> { doc: json { total: decimal?, price: decimal(30,12)? } }
+parameter_in_window.sql: many (1: bigint) -> { doc: json { total: decimal?, price: decimal(30,12)? } }
 rollup.sql: many () -> { doc: json { region: varchar(≤20)?, rank: bigint? } }
 running_total.sql: many () -> { doc: json { total: decimal?, share: decimal?, price: decimal(30,12)? } }
 same_name_inside.sql: many () -> { doc: json { outer: bigint, inner: bigint?, price: decimal(30,12)? } }

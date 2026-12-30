@@ -7,7 +7,7 @@ choice_undone_beside.sql: many () -> { discarded: json?, kept: json { x: text('p
 coalesce_unread.sql: many () -> { o: json { v: int }, kept: json { x: varchar?, p: json 'pro' | 'free' } }
 coalesced.sql: many () -> { o: json { k: json 'open' | 'closed'? } | { p: text('pro' | 'free') } }
 derived.sql: many () -> { kind: text? }
-extract.sql: at_most_one (id: int32) -> { kind: json 'open' | 'closed' | 'pending', id: json integer }
+extract.sql: at_most_one (id: int) -> { kind: json 'open' | 'closed' | 'pending', id: json integer }
 grouped.sql: many () -> { customers: json (json { plan: 'pro' | 'free', id: integer, prefs?: boolean[] })[], kind: text('open' | 'closed' | 'pending') }
 nulls.sql: many () -> { blank: json null, blank_text: text, label: json string??, label_text: text?, item: json { sku: integer, *: any }??, sku: json integer? }
 outer_join.sql: many () -> { kind: json 'open' | 'closed' | 'pending'?, o: json { k: text('open' | 'closed' | 'pending')? } }

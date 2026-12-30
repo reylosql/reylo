@@ -16,7 +16,7 @@ merged_constant.sql: many () -> { o: json { m: int | bigint? } }
 nested.sql: many () -> { o: json { range: { low: int | bigint, high: int | bigint }, ids: ({ id: int, amt: decimal(12,2)? })[] } }
 no_from.sql: one () -> { o: json { n: decimal, x: null? } }
 outer_aggregate.sql: many () -> { o: json? }
-parameter.sql: many (p: int32) -> { o: json { p: bigint?, total: decimal } }
+parameter.sql: many (p: bigint) -> { o: json { p: bigint?, total: decimal } }
 rollup.sql: many () -> { o: json { store: int?, total: decimal? } }
 scalar_subquery.sql: many () -> { id: int, o: json { total: decimal? } }
 scalar_subquery_grouped.sql: many () -> { id: int, o: json { total: decimal? }? }

@@ -1,14 +1,14 @@
-bigint_abs_scan.sql: many (b: int32) -> { id: int }
-bigint_arithmetic.sql: many (id: int32) -> { id: bigint }
-bigint_arithmetic_scan.sql: many (b: int32) -> { id: int }
-bigint_div_scan.sql: at_most_one (b: int32) -> { id: int }
+bigint_abs_scan.sql: many (b: bigint) -> { id: int }
+bigint_arithmetic.sql: many (id: bigint) -> { id: bigint }
+bigint_arithmetic_scan.sql: many (b: bigint) -> { id: int }
+bigint_div_scan.sql: at_most_one (b: bigint) -> { id: int }
 bigint_float_literal.sql: at_most_one () -> { id: bigint }
 bigint_param.sql: at_most_one (id: bigint) -> { id: bigint }
 bigint_param_scan.sql: at_most_one (id: bigint) -> { id: bigint }
 bigint_unsigned.sql: at_most_one (u: bigint) -> { u: bigint }
 bigint_unsigned_scan.sql: at_most_one (u: bigint) -> { u: bigint }
 binary_param.sql: at_most_one (fixed: varbinary) -> { fixed: binary(=2) }
-bit64_arithmetic.sql: many (n: int32) -> { bits64: bit(boolean[64]) }
+bit64_arithmetic.sql: many (n: bigint) -> { bits64: bit(boolean[64]) }
 bit64_float.sql: many () -> { bits64: bit(boolean[64]) }
 bit64_param.sql: many (bits: bit(boolean[64])) -> { bits64: bit(boolean[64]) }
 bit64_scan.sql: many (bits: bit(boolean[64])) -> { bits64: bit(boolean[64]) }
@@ -39,20 +39,20 @@ collation_mb3_bin_cast_lower.sql: many (c: varchar) -> { id: int }
 collation_pad.sql: at_most_one (v: varchar) -> { pad: varchar(≤20) }
 collation_pad_scan.sql: at_most_one (v: varchar) -> { pad: varchar(≤20) }
 column_of_another_collation.sql: many (x: varchar) -> { bin: varchar(≤20) }
-composite_both.sql: at_most_one (tenant: int32, slug: varchar) -> { id: int }
-composite_first.sql: many (tenant: int32) -> { id: int }
-composite_mixed_class.sql: many (tenant: int32) -> { id: int }
+composite_both.sql: at_most_one (tenant: int, slug: varchar) -> { id: int }
+composite_first.sql: many (tenant: int) -> { id: int }
+composite_mixed_class.sql: many (tenant: int) -> { id: int }
 composite_second.sql: many (slug: varchar) -> { id: int }
 date_number.sql: at_most_one () -> { day: date }
 date_param.sql: at_most_one (day: date) -> { day: date }
 date_scan.sql: at_most_one (day: date) -> { day: date }
 date_zero.sql: at_most_one () -> { day: date }
-datetime_arithmetic.sql: at_most_one (n: int32) -> { at: datetime }
+datetime_arithmetic.sql: at_most_one (n: bigint) -> { at: datetime }
 datetime_concat.sql: at_most_one (a: varchar, b: varchar) -> { at: datetime }
 datetime_micro.sql: at_most_one (at: datetime) -> { at6: datetime }
 datetime_micro_decimal.sql: many () -> { at6: datetime }
 datetime_micro_double.sql: many () -> { at6: datetime }
-datetime_micro_number.sql: many (n: int32) -> { at6: datetime }
+datetime_micro_number.sql: many (n: bigint) -> { at6: datetime }
 datetime_micro_scan.sql: at_most_one (at: datetime) -> { at6: datetime }
 datetime_now.sql: many () -> { at: datetime }
 datetime_number.sql: at_most_one () -> { at: datetime }
@@ -63,8 +63,8 @@ datetime_pipes.sql: many (at: datetime) -> { at: datetime }
 datetime_string.sql: at_most_one () -> { at: datetime }
 datetime_sysdate.sql: many () -> { at: datetime }
 datetime_text_function.sql: at_most_one (s: varchar) -> { at: datetime }
-decimal_arithmetic.sql: many (amount: int32) -> { amount: decimal(30,20) }
-decimal_arithmetic_scan.sql: many (d: int32) -> { id: int }
+decimal_arithmetic.sql: many (amount: bigint) -> { amount: decimal(30,20) }
+decimal_arithmetic_scan.sql: many (d: bigint) -> { id: int }
 decimal_float_literal.sql: at_most_one () -> { amount: decimal(30,20) }
 decimal_float_small.sql: at_most_one () -> { amount: decimal(30,20) }
 decimal_param.sql: at_most_one (amount: decimal) -> { amount: decimal(30,20) }
@@ -86,73 +86,73 @@ float_scan.sql: at_most_one (f: double) -> { f: float }
 function_of_another_collation.sql: many (x: varchar) -> { latin: varchar(≤20, windows-1252) }
 functional_key.sql: many (email: varchar) -> { id: int }
 functional_key_column.sql: many (email: varchar) -> { id: int }
-in_one_value.sql: at_most_one (id: int32) -> { name: varchar(≤20) }
-in_paren_subquery.sql: many (b: int32) -> { a: int }
-int_abs.sql: at_most_one (id: int32) -> { id: int }
-int_alias.sql: at_most_one (id: int32) -> { id: int }
-int_and_more.sql: at_most_one (id: int32, skip: varchar) -> { id: int, name: varchar(≤20) }
-int_arithmetic.sql: at_most_one (id: int32) -> { id: int }
-int_arithmetic_scan.sql: at_most_one (i: int32) -> { id: int }
-int_between.sql: many (lo: int32, hi: int32) -> { id: int }
+in_one_value.sql: at_most_one (id: int) -> { name: varchar(≤20) }
+in_paren_subquery.sql: many (b: bigint) -> { a: int }
+int_abs.sql: at_most_one (id: bigint) -> { id: int }
+int_alias.sql: at_most_one (id: int) -> { id: int }
+int_and_more.sql: at_most_one (id: int, skip: varchar) -> { id: int, name: varchar(≤20) }
+int_arithmetic.sql: at_most_one (id: bigint) -> { id: int }
+int_arithmetic_scan.sql: at_most_one (i: bigint) -> { id: int }
+int_between.sql: many (lo: int, hi: int) -> { id: int }
 int_cast_char.sql: many (id: varchar) -> { id: int }
-int_cast_signed.sql: at_most_one (id: int32) -> { id: int }
-int_coalesce.sql: many (a: int32, b: int32) -> { id: int }
+int_cast_signed.sql: at_most_one (id: int) -> { id: int }
+int_coalesce.sql: many (a: bigint, b: bigint) -> { id: int }
 int_date_literal.sql: many () -> { id: int }
 int_decimal_literal.sql: at_most_one () -> { id: int }
-int_distinct.sql: at_most_one (id: int32) -> { name: varchar(≤20) }
-int_div.sql: at_most_one (a: int32, b: int32) -> { id: int }
-int_division.sql: at_most_one (a: int32, b: int32) -> { id: int }
-int_double_ampersand.sql: at_most_one (id: int32) -> { id: int }
+int_distinct.sql: at_most_one (id: int) -> { name: varchar(≤20) }
+int_div.sql: at_most_one (a: bigint, b: bigint) -> { id: int }
+int_division.sql: at_most_one (a: bigint, b: bigint) -> { id: int }
+int_double_ampersand.sql: at_most_one (id: int) -> { id: int }
 int_float_literal.sql: at_most_one () -> { id: int }
-int_for_update.sql: at_most_one (id: int32) -> { id: int }
+int_for_update.sql: at_most_one (id: int) -> { id: int }
 int_hex_literal.sql: many () -> { id: int }
-int_in.sql: at_most_one (id: int32) -> { id: int }
-int_in_two.sql: many (a: int32, b: int32) -> { id: int }
-int_invisible_key.sql: at_most_one (id: int32) -> { id: int, at: timestamp }
-int_is_true.sql: many (id: int32) -> { id: int }
+int_in.sql: at_most_one (id: int) -> { id: int }
+int_in_two.sql: many (a: int, b: int) -> { id: int }
+int_invisible_key.sql: at_most_one (id: int) -> { id: int, at: timestamp }
+int_is_true.sql: many (id: bigint) -> { id: int }
 int_length.sql: at_most_one (s: varchar) -> { id: int }
 int_literal.sql: at_most_one () -> { id: int }
 int_lower.sql: many (s: varchar) -> { id: int }
-int_negated.sql: at_most_one (id: int32) -> { id: int }
-int_nested.sql: at_most_one (id: int32) -> { id: int }
-int_not.sql: many (id: int32) -> { id: int }
-int_null_safe.sql: many (id: int32) -> { id: int }
-int_or.sql: many (id: int32, name: varchar) -> { id: int }
-int_param.sql: at_most_one (id: int32) -> { id: int, name: varchar(≤20) }
-int_param_reversed.sql: at_most_one (id: int32) -> { id: int, name: varchar(≤20) }
-int_param_scan.sql: at_most_one (id: int32) -> { id: int, name: varchar(≤20) }
-int_pipes.sql: many (id: int32) -> { id: int }
+int_negated.sql: at_most_one (id: bigint) -> { id: int }
+int_nested.sql: at_most_one (id: int) -> { id: int }
+int_not.sql: many (id: int) -> { id: int }
+int_null_safe.sql: many (id: int) -> { id: int }
+int_or.sql: many (id: int, name: varchar) -> { id: int }
+int_param.sql: at_most_one (id: int) -> { id: int, name: varchar(≤20) }
+int_param_reversed.sql: at_most_one (id: int) -> { id: int, name: varchar(≤20) }
+int_param_scan.sql: at_most_one (id: int) -> { id: int, name: varchar(≤20) }
+int_pipes.sql: many (id: int) -> { id: int }
 int_product.sql: at_most_one (id: decimal) -> { id: int }
 int_rand.sql: many () -> { id: int }
 int_round.sql: at_most_one (x: decimal) -> { id: int }
 int_string_literal.sql: many () -> { id: int }
-int_table_name.sql: at_most_one (id: int32) -> { id: int }
+int_table_name.sql: at_most_one (id: int) -> { id: int }
 int_true.sql: at_most_one () -> { id: int }
-int_twice.sql: at_most_one (a: int32, b: int32) -> { id: int }
-int_view.sql: at_most_one (id: int32) -> { id: int }
-int_xor.sql: many (id: int32) -> { id: int }
+int_twice.sql: at_most_one (a: int, b: int) -> { id: int }
+int_view.sql: at_most_one (id: int) -> { id: int }
+int_xor.sql: many (id: int) -> { id: int }
 prefix_key.sql: at_most_one (name: varchar) -> { name: varchar(≤20) }
 prefix_key_scan.sql: at_most_one (name: varchar) -> { name: varchar(≤20) }
-row_equal.sql: at_most_one (tenant: int32, slug: varchar) -> { id: int }
-row_in_one_row.sql: many (tenant: int32, slug: varchar) -> { id: int }
+row_equal.sql: at_most_one (tenant: bigint, slug: varchar) -> { id: int }
+row_in_one_row.sql: many (tenant: bigint, slug: varchar) -> { id: int }
 row_in_one_row_temporal.sql: many () -> { a: datetime }
-row_in_paren_subquery.sql: many (v: int32) -> { v: int? }
-row_in_subquery.sql: at_most_one (id: int32) -> { id: int }
+row_in_paren_subquery.sql: many (v: bigint) -> { v: int? }
+row_in_subquery.sql: at_most_one (id: bigint) -> { id: int }
 row_in_subquery_many.sql: many (name: varchar) -> { id: int }
-row_in_subquery_numbers.sql: at_most_one (a: int32, b: int32) -> { v: int? }
-row_in_subquery_numbers_many.sql: many (a: int32) -> { v: int? }
-row_subquery.sql: at_most_one (id: int32) -> { id: int }
+row_in_subquery_numbers.sql: at_most_one (a: bigint, b: bigint) -> { v: int? }
+row_in_subquery_numbers_many.sql: many (a: bigint) -> { v: int? }
+row_subquery.sql: at_most_one (id: bigint) -> { id: int }
 row_subquery_correlated.sql: many () -> { id: int }
-row_subquery_numbers.sql: at_most_one (a: int32, b: int32) -> { v: int? }
+row_subquery_numbers.sql: at_most_one (a: bigint, b: bigint) -> { v: int? }
 row_subquery_ordered_by_correlated.sql: many () -> { a: int }
 set_param.sql: at_most_one (flags: set{string('x' | 'y')}) -> { flags: set{string('x' | 'y')} }
 set_scan.sql: at_most_one (flags: set{string('x' | 'y')}) -> { flags: set{string('x' | 'y')} }
 system_variable_key.sql: many () -> { id: int }
 text_abs.sql: many (n: varchar) -> { id: int }
-text_arithmetic.sql: many (n: int32) -> { id: int }
+text_arithmetic.sql: many (n: bigint) -> { id: int }
 text_cast_binary.sql: at_most_one (e: varbinary) -> { id: int }
 text_cast_char.sql: many (e: unknown) -> {  } !! reylo6: Illegal mix of collations (utf8mb4_0900_ai_ci,IMPLICIT) and (utf8mb4_unicode_ci,IMPLICIT) for operation '=' (ER_CANT_AGGREGATE_2COLLATIONS)
-text_cast_signed.sql: many (e: int32) -> { id: int }
+text_cast_signed.sql: many (e: bigint) -> { id: int }
 text_collate.sql: many (e: varchar) -> { id: int }
 text_concat.sql: at_most_one (a: varchar, b: varchar) -> { id: int }
 text_from_base64.sql: at_most_one (e: varchar) -> { id: int }
@@ -177,8 +177,8 @@ time_micro_scan.sql: at_most_one (t: time) -> { t6: time }
 time_number.sql: at_most_one () -> { t: time }
 time_param.sql: at_most_one (t: time) -> { t: time }
 time_scan.sql: at_most_one (t: time) -> { t: time }
-timestamp_in_composite.sql: many (tenant: int32, at: datetime) -> { tenant: int, at: timestamp }
-timestamp_in_composite_scan.sql: many (tenant: int32, at: datetime) -> { tenant: int, at: timestamp }
+timestamp_in_composite.sql: many (tenant: int, at: datetime) -> { tenant: int, at: timestamp }
+timestamp_in_composite_scan.sql: many (tenant: int, at: datetime) -> { tenant: int, at: timestamp }
 timestamp_invisible_key.sql: many (at: datetime) -> { id: int, at: timestamp }
 timestamp_param.sql: many (ts: datetime) -> { ts: timestamp }
 timestamp_param_scan.sql: many (ts: datetime) -> { ts: timestamp }

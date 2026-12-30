@@ -1,11 +1,11 @@
-call_commented.sql: one (n: int32) -> { n: int | bigint | double | decimal? }
-call_quoted.sql: one (n: int32) -> { n: int | bigint? }
-call_tax.sql: one (n: int32) -> { n: int | bigint | double | decimal? }
-delete_alias_of_bans.sql: none (id: int32) -> {  }
-delete_alias_of_users.sql: none (id: int32) -> {  }
-delete_banned.sql: none (id: int32) -> {  }
-delete_bans.sql: none (id: int32) -> {  }
-delete_user.sql: none (id: int32) -> {  }
+call_commented.sql: one (n: bigint) -> { n: int | bigint | double | decimal? }
+call_quoted.sql: one (n: bigint) -> { n: int | bigint? }
+call_tax.sql: one (n: bigint) -> { n: int | bigint | double | decimal? }
+delete_alias_of_bans.sql: none (id: int) -> {  }
+delete_alias_of_users.sql: none (id: int) -> {  }
+delete_banned.sql: none (id: int) -> {  }
+delete_bans.sql: none (id: int) -> {  }
+delete_user.sql: none (id: int) -> {  }
 insert_audited.sql: none (id: int) -> {  }
 insert_decimal.sql: none () -> {  }
 insert_decimal_view.sql: none () -> {  }
@@ -19,11 +19,11 @@ insert_post.sql: none (id: int, user_id: int, title: varchar(≤20)) -> {  }
 insert_slug.sql: none (id: int, user_id: int, title: varchar) -> {  }
 insert_user.sql: none (id: int, email: varchar(≤20), age: int?) -> {  }
 replace_user.sql: none (id: int, email: varchar(≤20), age: int?) -> {  }
-select_2fa.sql: one (n: int32) -> { ok: int | bigint | double | decimal? }
+select_2fa.sql: one (n: bigint) -> { ok: int | bigint | double | decimal? }
 select_group_concat_view.sql: one () -> { ids: text? }
 select_recursive.sql: many () -> { x: varchar? }
 select_recursive_view.sql: many () -> { echo: varchar? }
 select_taxed.sql: many () -> { id: int, taxed: int | bigint? }
-select_view.sql: at_most_one (id: int32) -> { id: int, email: varchar(≤20) }
+select_view.sql: at_most_one (id: int) -> { id: int, email: varchar(≤20) }
 select_window_view.sql: many () -> { rn: bigint }
 upsert_user.sql: none (id: int, email: varchar(≤20), age: int?) -> {  }

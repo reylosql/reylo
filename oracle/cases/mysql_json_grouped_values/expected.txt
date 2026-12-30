@@ -102,7 +102,7 @@ rowless_latest_derived.sql: many () -> { id: int, o: json { total: bigint, lates
 rowless_latest_joined.sql: many () -> { id: int, o: json { total: bigint, latest: { id: int, title: varchar(≤20), by: varchar(≤20), reply: varchar(≤20)?, author: varchar(≤20) }? } }
 rowless_mid_one_row_sub.sql: one () -> { o: json { n: bigint, s: { c: bigint, k: varchar? }? } }
 rowless_strings.sql: one () -> { o: json { k: varchar?, c: varchar('count(*)'), a: int[]? } }
-rowless_uncorrelated_sub.sql: one () -> { o: json? }
+rowless_uncorrelated_sub.sql: one () -> { o: json { e: boolean, s: int | bigint?, n: bigint, k: varchar? } }
 rowless_window.sql: one () -> { o: json { r: bigint, l: bigint | int?, n: bigint, f: varchar? } }
 sibling_rollup_then_plain.sql: many () -> { id: int | bigint, a: json { t: varchar(≤20)?, c: bigint? }?, b: json { t: varchar(≤20), a: int[] }? }
 single_row_stats.sql: one () -> { o: json { vs: double?, ss: double?, sd: double?, v: double?, ba: bigint }? }

@@ -36,7 +36,7 @@ json_functions.sql: many () -> { a: json?, b: json?, c: text?, merged: json?, ch
 json_objectagg.sql: one () -> { by_name: json map(string => int)? }
 json_table_column.sql: many () -> { a: int?, o: json { a: int? } }
 many_constructors.sql: many () -> { a: json { a: int }, b: json { b: int }, c: json { c: int }, d: json { d: int }?, e: json { e: int }?, f: json { f: int }?, g: json { g: int }?, h: json { h: int }?, i: json { i: int }?, j: json { j: int }?, k: json { k: int }? }
-nested_fetch.sql: at_most_one (id: int32) -> { id: int, posts: json ({ id: int, title: varchar(≤20), tag: varchar(≤20)? })[], meta: json { email: varchar(≤40)?, flag: tinyint(1) } }
+nested_fetch.sql: at_most_one (id: int) -> { id: int, posts: json ({ id: int, title: varchar(≤20), tag: varchar(≤20)? })[], meta: json { email: varchar(≤40)?, flag: tinyint(1) } }
 nested_fetch_empty.sql: many () -> { id: int, posts: json ({ id: int, title: varchar(≤20) })[] }
 nested_fetch_grouped.sql: many () -> { id: int, posts: json int[]? }
 nested_fetch_having.sql: many () -> { id: int, posts: json int[]? }
@@ -100,9 +100,9 @@ object_nested.sql: many () -> { o: json { user: { id: int, name: varchar(≤20) 
 object_null_literal_field.sql: many () -> { o: json { a: null?, b: bigint?, c: int | bigint? } }
 object_odd_arguments.sql: many () -> { o: json { a: int, b: varchar(≤20) }, none: json {  } }
 object_outer_aggregate.sql: many () -> { doc: json? }
-object_placeholder.sql: at_most_one (n: int32, s: varchar, id: int32) -> { o: json { n: bigint | double | decimal?, s: varchar?, id: int } }
+object_placeholder.sql: at_most_one (n: bigint, s: varchar, id: int) -> { o: json { n: bigint | double | decimal?, s: varchar?, id: int } }
 object_placeholder_beside_with.sql: many (tag: varchar) -> { o: json { id: int, title: varchar(≤20), tag: varchar? }? }
-object_placeholder_passed.sql: many (p: decimal, q: decimal, r: varchar, d: date, n: int32, m: int32, t: time) -> { o: json { a: bigint | double | decimal | string?, b: bigint | double | decimal | string?, c: varchar?, d: string | date | datetime | time?, e: bigint | double | decimal | string?, f: bigint | double | decimal?, g: json? } }
+object_placeholder_passed.sql: many (p: decimal, q: decimal, r: varchar, d: date, n: bigint, m: bigint, t: time) -> { o: json { a: bigint | double | decimal | string?, b: bigint | double | decimal | string?, c: varchar?, d: string | date | datetime | time?, e: bigint | double | decimal | string?, f: bigint | double | decimal?, g: json? } }
 object_right_join.sql: many () -> { o: json { user: int?, post: int } }
 object_through_function.sql: many () -> { merged: json?, inserted: json? }
 object_truth_all_aggregated.sql: one () -> { o: json { c: boolean?, n: bigint, l: boolean(true), t: boolean, both: boolean? } }

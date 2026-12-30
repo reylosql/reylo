@@ -13,15 +13,15 @@ merged_accented.sql: many () -> { s: enum('on' | 'off' | 'auto' | 'manual'), Ét
 merged_column.sql: many () -> { tag: json integer?, l: json string?, r: json integer?, one: bigint(1) }
 merged_left.sql: many () -> { tag: json string?, one: bigint(1) }
 nested_join.sql: many () -> { doc: json { name: string, tags?: string[], kind: 'a' | 'b', *: any }, payload: json { type: 'click', x: number } | { type: 'key', key: string }?, kind: text? }
-one_value_twice.sql: none (doc: json, id: int32) -> {  }
+one_value_twice.sql: none (doc: json, id: int) -> {  }
 outer_joined.sql: many () -> { doc: json { name: string, tags?: string[], kind: 'a' | 'b', *: any }, payload: json { type: 'click', x: number } | { type: 'key', key: string }?, either_one: json }
 pairs.sql: many () -> { p: json [string, integer]? }
 refs.sql: many () -> { a: json?, b: json string? }
 repeated_key.sql: many () -> { dup: json }
 repeated_key_constructor.sql: many () -> { o: json { d: json? } }
-star_beside_subquery.sql: many (n: int32) -> { id: int, doc: json integer?, other: json string?, state: enum('on' | 'off'), mode: enum('auto' | 'manual') }
+star_beside_subquery.sql: many (n: bigint) -> { id: int, doc: json integer?, other: json string?, state: enum('on' | 'off'), mode: enum('auto' | 'manual') }
 star_beside_view.sql: many () -> { id: int, doc: json integer?, other: json string?, state: enum('on' | 'off'), mode: enum('auto' | 'manual'), n: bigint }
-tagged.sql: at_most_one (id: int32) -> { payload: json { type: 'click', x: number } | { type: 'key', key: string }? }
+tagged.sql: at_most_one (id: int) -> { payload: json { type: 'click', x: number } | { type: 'key', key: string }? }
 tuple.sql: many () -> { o: json (json { name: string, tags?: string[], kind: 'a' | 'b', *: any }, (json { type: 'click', x: number } | { type: 'key', key: string }?)[]?) }
 two_stars.sql: many () -> { id: int, doc: json { name: string, tags?: string[], kind: 'a' | 'b', *: any }, alt: json?, owner: int, mark: json boolean?, level: enum('low' | 'high') }
 two_stars_around.sql: many () -> { id: int, doc: json, alt: json?, size: bigint?, owner: int, mark: json?, level: enum('low' | 'high') }

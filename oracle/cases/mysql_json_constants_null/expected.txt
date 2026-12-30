@@ -5,7 +5,7 @@ fallback.sql: many () -> { next: json { n: int } | { n: null? } }
 if_choice.sql: many () -> { method: json { kind: varchar('card'), last4: varchar(≤20)? } | { kind: varchar('bank'), last4: null? } }
 not_null.sql: many () -> { method: json { kind: varchar('card'), code: varchar(≤20) } | { kind: varchar('bank'), code: null? }, doc: json { id: int, code: varchar(≤20) } | { id: int, code: null? } }
 of_column.sql: many () -> { doc: json { n: null? }, n: unknown?, bare: unknown? }
-param.sql: many (1: int32, 2: varchar) -> { doc: json { a: bigint?, b: varchar?, none: null? } }
+param.sql: many (1: bigint, 2: varchar) -> { doc: json { a: bigint?, b: varchar?, none: null? } }
 rollup.sql: many () -> { doc: json { kind: varchar(≤20)?, none: null?, n: bigint? } }
 same_keys.sql: many () -> { doc: json { id: int, last4: varchar(≤20)? }, first: json { n: varchar(≤20)? }, nested: json { kind: varchar(≤20), of: (varchar(≤20)?) } }
 scalar_case.sql: many () -> { doc: json { never: null?, some: int | bigint?, state: varchar('on')?, first: int | bigint?, if: int | bigint? } }
