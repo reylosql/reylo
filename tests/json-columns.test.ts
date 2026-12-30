@@ -64,8 +64,11 @@ test("Postgres: a value inside JSON is the value a column of its type is, in eve
   await client.connect();
   const keys = ["id", "at", "wall", "day", "clock", "span", "price", "days", "small"];
   const pairs = keys.map((key) => `'${key}', ${key}`).join(", ");
+  // `to_json` of one value, a document that is no object. An array through it is JSON of any type.
+  const lone = keys.filter((key) => key !== "days");
   const statements = {
     each: `select ${keys.join(", ")}, json_build_object(${pairs}) as doc, jsonb_build_object(${pairs}) as docb, to_jsonb(m) as whole, json_build_array(json_build_object(${pairs})) as docs, (select m) as nested from moments m order by small\n`,
+    lone: `select ${lone.join(", ")}, ${lone.map((key) => `to_json(${key}) as ${key}_json, to_jsonb(${key}) as ${key}_jsonb`).join(", ")} from moments m order by small\n`,
     all: `select jsonb_agg(m order by small) as rows, jsonb_object_agg(small, id) filter (where small is not null) as ids, count(*) as n, jsonb_build_object('n', count(*)) as counted from moments m\n`,
     endless: `select jsonb_build_object('list', jsonb_build_array(at)) as doc from endless\n`,
     text: `select jsonb_build_object('id', id::int, 'at', at::text) as doc from moments where small = 1\n`,
@@ -81,6 +84,8 @@ test("Postgres: a value inside JSON is the value a column of its type is, in eve
     const declared = await declarations(root, files);
     const type = `{ id: bigint; at: Temporal.Instant | null; wall: Temporal.PlainDateTime | null; day: Temporal.PlainDate | null; clock: Temporal.PlainTime | null; span: Temporal.Duration | null; price: string | null; days: (Temporal.PlainDate | null)[] | null; small: number | null }`;
     assert.ok(row(declared["each.sql"]!).startsWith(`{ ${type.slice(2, -2)}; doc: ${type}; docb: ${type}; whole: ${type}; docs: [${type}]`), row(declared["each.sql"]!));
+    const alone = type.slice(2, -2).split("; ").filter((column) => !column.startsWith("days:"));
+    assert.equal(row(declared["lone.sql"]!), `{ ${alone.join("; ")}; ${alone.flatMap((column) => [column.replace(":", "_json:"), column.replace(":", "_jsonb:")]).join("; ")} }`);
     assert.equal(row(declared["all.sql"]!), `{ rows: ${type}[] | null; ids: { [key: string]: bigint } | null; n: bigint; counted: { n: bigint } }`);
     assert.equal(row(declared["text.sql"]!), "{ doc: { id: number; at: string | null } }[]".slice(0, -2));
     await closeSessions();
@@ -96,6 +101,7 @@ test("Postgres: a value inside JSON is the value a column of its type is, in eve
         assert.deepEqual(shown(row.docs), [columns[i]]);
       }
       assert.deepEqual([columns[0].id, columns[0].at, columns[1].id, columns[1].at, columns[1].day, columns[2].id, columns[3].span], [1n, "Temporal.Instant 2026-12-29T22:30:00.123456Z", 9007199254740993n, "Temporal.Instant 1880-01-01T00:00:00Z", "Temporal.PlainDate -000043-03-15", 9223372036854775807n, "Temporal.Duration -PT838H59M59S"]);
+      for (const values of (await on(db).run(q.lone!)) as any[]) for (const key of lone) for (const at of ["json", "jsonb"]) assert.deepEqual(shown(values[`${key}_${at}`]), shown(values[key]), `${key}_${at}`);
       const all = (await on(db).run(q.all!)) as any;
       assert.deepEqual(shown(all.rows), columns);
       assert.deepEqual([all.ids, all.n, all.counted], [{ 1: 1n, 2: 9007199254740993n, 3: 9223372036854775807n }, 4n, { n: 4n }]);

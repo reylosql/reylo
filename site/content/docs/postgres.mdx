@@ -347,7 +347,7 @@ const rows = await db.run(events);
 select kind, payload from events
 ```
 
-JSON your query builds is typed from what you put in it. That covers the `build_object`, `build_array`, `agg`, and `object_agg` functions, and `to_jsonb` of a whole row. It also covers built `jsonb` objects edited with `||` or `- 'key'`:
+JSON your query builds is typed from what you put in it. That covers the `build_object`, `build_array`, `agg`, and `object_agg` functions, and `to_json` or `to_jsonb` of a whole row or one value. It also covers built `jsonb` objects edited with `||` or `- 'key'`:
 
 ```ts twoslash tab="main.ts"
 import orderSummaries from "./pg_order_summaries.sql";
@@ -479,6 +479,7 @@ Inside JSON, a `bigint`, a `numeric`, a date, and a time have the type a column 
 
 - `jsonb_build_object('n', 9007199254740993::bigint)` → `{ n: 9007199254740993n }`
 - `jsonb_build_object('n', 7::bigint::int)` → `{ n: 7 }`
+- `to_json(9007199254740993::bigint)` → `9007199254740993n`
 - `jsonb_build_object('n', 9007199254740993::numeric)` → `{ n: "9007199254740993" }`
 - `jsonb_build_object('n', 12.50::numeric)` → `{ n: "12.50" }`
 - `json_array(jsonb_build_object('n', 12.50::numeric), null::numeric, 2.5::numeric absent on null)` → `[{ n: "12.50" }, "2.5"]`

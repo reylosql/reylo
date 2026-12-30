@@ -316,11 +316,11 @@ test("Postgres: a numeric inside JSON is its exact digits, a string, as a numeri
   await client.connect();
   try {
     const declared = await declarations(root, { "doc.sql": doc });
-    assert.deepEqual(types(declared["doc.sql"]!).slice(-1), ["export type Row = { id: Id<number, \"public.prices.id\">; amount: string; doc: { amount: string; total: string | null }; b: { amounts: string[] }; alone: number | \"NaN\" | \"Infinity\" | \"-Infinity\" };"]);
+    assert.deepEqual(types(declared["doc.sql"]!).slice(-1), ["export type Row = { id: Id<number, \"public.prices.id\">; amount: string; doc: { amount: string; total: string | null }; b: { amounts: string[] }; alone: string };"]);
     await closeSessions();
     const read = await built(root, "doc", doc);
     const expected = [
-      { id: 1, amount: "1.23456789012345678901", doc: { amount: "1.23456789012345678901", total: "12.50000000000000000000" }, b: { amounts: ["1.23456789012345678901"] }, alone: 1.2345678901234568 },
+      { id: 1, amount: "1.23456789012345678901", doc: { amount: "1.23456789012345678901", total: "12.50000000000000000000" }, b: { amounts: ["1.23456789012345678901"] }, alone: "1.23456789012345678901" },
       { id: 2, amount: "NaN", doc: { amount: "NaN", total: null }, b: { amounts: ["NaN"] }, alone: "NaN" },
     ];
     for (const db of [own.sql, client]) assert.deepEqual(((await on(db).run(read)) as object[]).map((row) => ({ ...row })), expected);
