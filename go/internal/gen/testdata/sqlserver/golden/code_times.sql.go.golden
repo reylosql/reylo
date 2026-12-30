@@ -33,7 +33,7 @@ type CodeTimesRow struct {
 
 // Run runs the statement and returns every row.
 func (q CodeTimesQuery) Run(ctx context.Context, db DBTX) ([]CodeTimesRow, error) {
-	rows, err := db.QueryContext(ctx, "exec sp_executesql @statement, @types, @p_1 = @p_1, @p_2 = @p_2, @p_3 = @p_3, @p_4 = @p_4", reyloDeclared(codeTimesSQL, reyloParam{"int", q.ID}, reyloKeptTime("datetime", 3, reyloWallClockArg(q.At)), reyloKeptTime("smalldatetime", 0, reyloWallClockArg(q.Minute)), reyloKeptTime("time(3)", 3, reyloNamed("code_times.sql: parameter :clock", reyloClockArg(&q.Clock))))...)
+	rows, err := db.QueryContext(ctx, "exec sp_executesql @statement, @types, @p_1 = @p_1, @p_2 = @p_2, @p_3 = @p_3, @p_4 = @p_4", reyloDeclared(codeTimesSQL, reyloParam{"int", q.ID}, reyloKeptTime("datetime", 3, reyloNamed("code_times.sql: parameter :at", reyloYears(reyloWallClockArg(q.At)))), reyloKeptTime("smalldatetime", 0, reyloNamed("code_times.sql: parameter :minute", reyloYears(reyloWallClockArg(q.Minute)))), reyloKeptTime("time(3)", 3, reyloNamed("code_times.sql: parameter :clock", reyloClockArg(&q.Clock))))...)
 	if err != nil {
 		return nil, err
 	}
@@ -42,7 +42,7 @@ func (q CodeTimesQuery) Run(ctx context.Context, db DBTX) ([]CodeTimesRow, error
 
 // All runs the statement and yields its rows as they arrive.
 func (q CodeTimesQuery) All(ctx context.Context, db DBTX) iter.Seq2[CodeTimesRow, error] {
-	return reyloEach(ctx, db, "exec sp_executesql @statement, @types, @p_1 = @p_1, @p_2 = @p_2, @p_3 = @p_3, @p_4 = @p_4", reyloDeclared(codeTimesSQL, reyloParam{"int", q.ID}, reyloKeptTime("datetime", 3, reyloWallClockArg(q.At)), reyloKeptTime("smalldatetime", 0, reyloWallClockArg(q.Minute)), reyloKeptTime("time(3)", 3, reyloNamed("code_times.sql: parameter :clock", reyloClockArg(&q.Clock)))), scanCodeTimesRow)
+	return reyloEach(ctx, db, "exec sp_executesql @statement, @types, @p_1 = @p_1, @p_2 = @p_2, @p_3 = @p_3, @p_4 = @p_4", reyloDeclared(codeTimesSQL, reyloParam{"int", q.ID}, reyloKeptTime("datetime", 3, reyloNamed("code_times.sql: parameter :at", reyloYears(reyloWallClockArg(q.At)))), reyloKeptTime("smalldatetime", 0, reyloNamed("code_times.sql: parameter :minute", reyloYears(reyloWallClockArg(q.Minute)))), reyloKeptTime("time(3)", 3, reyloNamed("code_times.sql: parameter :clock", reyloClockArg(&q.Clock)))), scanCodeTimesRow)
 }
 
 func scanCodeTimesRow(rows *sql.Rows) (r CodeTimesRow, err error) {

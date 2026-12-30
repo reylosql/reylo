@@ -329,9 +329,9 @@ func selectAll(t *testing.T, ctx context.Context, db *sql.DB) {
 // numbers gives a cast and a row's member to numeric what they take, an integer or a float exactly, and what SQLite
 // would read as the number it begins with, which is refused by name.
 func numbers(t *testing.T, ctx context.Context, db *sql.DB) {
-	for given, want := range map[json.Number]string{"9223372036854775807": "integer 9223372036854775807", "-3": "integer -3", "1.0": "real 1.0", "1.5": "real 1.5", "0.1": "real 0.1", "-1.20e2": "real -120.0", "1e300": "real 1e+300", "9e999": "real 9e999"} {
+	for given, want := range map[json.Number]string{"9223372036854775807": "integer 9223372036854775807", "-3": "integer -3", "1.0": "real 1.0", "1.5": "real 1.5", "0.1": "real 0.1", "-1.20e2": "real -120.0", "1e300": "real 1e+300", "9e999": "real 9e999", "-9.0e+999": "real -9e999", "638.46659378257107": "real 638.4665937825711", "-502010097070004992.000": "real -5.02010097070005e+17", "0.000": "real 0.0"} {
 		r, err := sqlitedb.CastNumberQuery{N: given}.Run(ctx, db)
-		if err != nil || r.Maybe != nil || r.N == nil || r.Kind+" "+r.N.String() != want {
+		if err != nil || r.Maybe != nil || r.Kind+" "+r.N.String() != want {
 			t.Errorf("%s: %+v %v", given, r, err)
 		}
 		rows, err := sqlitedb.InsertPricesQuery{Prices: []sqlitedb.InsertPricesPrice{{ID: 1, Price: &given}, {ID: 2}}}.Run(ctx, db)

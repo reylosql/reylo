@@ -16,6 +16,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 	"unicode/utf16"
 	"uuid"
 
@@ -229,14 +230,6 @@ func reyloDeclared(statement string, params ...reyloParam) []any {
 	for i, p := range params {
 		name := fmt.Sprintf("p_%d", i+1)
 		types[i] = "@" + name + " " + p.typ
-		t, ok := p.value.(time.Time)
-		if v, _ := p.value.(*time.Time); v != nil {
-			t, ok = *v, true
-		}
-		if ok && (min(t.Year(), t.UTC().Year()) < 1 || max(t.Year(), t.UTC().Year()) > 9999) {
-			// go-mssqldb would send the first or the last instant SQL Server has for it.
-			p.value = reyloUnwritten{fmt.Errorf("the year of %v is not from 1 to 9999, as SQL Server's are", t)}
-		}
 		args = append(args, sql.Named(name, p.value))
 	}
 	args[1] = sql.Named("types", strings.Join(types, ", "))
@@ -251,8 +244,13 @@ func (reyloDiscard) Scan(any) error { return nil }
 // reyloKeeps is why a decimal type with up to whole digits before the point and scale after it doesn't keep a number.
 // Text that is none, as NaN is, is the database's to judge.
 func reyloKeeps(text string, whole, scale int) error {
-	// Postgres reads 1_000 and 0x1F too.
-	number, exponent := strings.ReplaceAll(strings.TrimSpace(text), "_", ""), 0
+	// Postgres reads 1_000 and 0x1F too, and SQL Server's money $1,000.
+	number, exponent := strings.Map(func(c rune) rune {
+		if c == '_' || c == ',' || unicode.Is(unicode.Sc, c) {
+			return -1
+		}
+		return c
+	}, strings.TrimSpace(text)), 0
 	if number != "" && (number[0] == '+' || number[0] == '-') {
 		number = number[1:]
 	}

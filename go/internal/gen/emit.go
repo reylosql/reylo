@@ -708,6 +708,10 @@ func (m *mapper) written(s Slot, goType, field string) string {
 		return use("reyloTimeArg", cut(field))
 	case t.Kind == "decimal" && m.pkg.dialect == "mysql" && s.Cast && m.limited(t):
 		return m.keptText(t, m.asText(t, goType, field))
+	case m.pkg.dialect == "sqlserver" && (t.Kind == "date" || t.Kind == "datetime"):
+		return use("reyloYears", use("reyloWallClockArg", field))
+	case m.pkg.dialect == "sqlserver" && t.Kind == "zoned_datetime":
+		return use("reyloYears", field)
 	case t.Kind == "date" || t.Kind == "datetime":
 		return use("reyloWallClockArg", field)
 	case t.Kind == "duration":

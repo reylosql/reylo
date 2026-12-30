@@ -38,9 +38,15 @@ func TestLimits(t *testing.T) {
 			}
 			at := "2026-12-31 23:59:59.999999"
 			// MySQL takes a point between any two numbers of a date and time, and a fraction after twelve digits.
-			for given, want := range map[string]string{at: "2026-12-31 23:59:59", "2026-01-02 03.04.05": "2026-01-02 03:04:05", "2026.01.02 03:04:05.9": "2026-01-02 03:04:05", "20260102030405.999999": "2026-01-02 03:04:05", "2026-01-02": "2026-01-02 00:00:00"} {
+			for given, want := range map[string]string{at: "2026-12-31 23:59:59", "2026-01-02 03.04.05": "2026-01-02 03:04:05", "2026.01.02 03:04:05.9": "2026-01-02 03:04:05", "20260102030405.999999": "2026-01-02 03:04:05", "26010203045.999999": "2026-01-02 03:04:05", "20260102030405.999999+00:00": "", "2026-01-02": "2026-01-02 00:00:00"} {
 				if _, err := (mysqldb.InsertMembersQuery{Members: []mysqldb.InsertMembersMember{{Email: given, At: &given}}}).Run(t.Context(), tx); err != nil {
 					t.Fatal(err)
+				}
+				if want == "" {
+					// In the session's time zone.
+					if err := tx.QueryRow("select cast(cast('2026-01-02 03:04:05+00:00' as datetime) as char)").Scan(&want); err != nil {
+						t.Fatal(err)
+					}
 				}
 				var stored string
 				if err := tx.QueryRow("select cast(at as char) from members where email = '" + given + "'").Scan(&stored); err != nil || stored != want {

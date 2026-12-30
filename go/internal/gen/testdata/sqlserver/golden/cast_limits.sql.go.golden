@@ -33,7 +33,7 @@ type CastLimitsRow struct {
 
 // Run runs the statement and returns its one row.
 func (q CastLimitsQuery) Run(ctx context.Context, db DBTX) (CastLimitsRow, error) {
-	rows, err := db.QueryContext(ctx, "exec sp_executesql @statement, @types, @p_1 = @p_1, @p_2 = @p_2, @p_3 = @p_3, @p_4 = @p_4, @p_5 = @p_5, @p_6 = @p_6", reyloDeclared(castLimitsSQL, reyloParam{"decimal(6, 2)", reyloNamed("cast_limits.sql: parameter :total", reyloValueWithin(4, 2, &q.Total))}, reyloKeptTime("datetime2(3)", 3, reyloWallClockArg(q.At)), reyloKeptTime("datetime", 3, reyloWallClockArg(q.Legacy)), reyloKeptTime("smalldatetime", 0, reyloWallClockArg(q.Minute)), reyloKeptTime("time(0)", 0, reyloNamed("cast_limits.sql: parameter :opens", reyloClockArg(&q.Opens))), reyloParam{"money", reyloNamed("cast_limits.sql: parameter :price", reyloValueWithin(15, 4, &q.Price))})...)
+	rows, err := db.QueryContext(ctx, "exec sp_executesql @statement, @types, @p_1 = @p_1, @p_2 = @p_2, @p_3 = @p_3, @p_4 = @p_4, @p_5 = @p_5, @p_6 = @p_6", reyloDeclared(castLimitsSQL, reyloParam{"decimal(6, 2)", reyloNamed("cast_limits.sql: parameter :total", reyloValueWithin(4, 2, &q.Total))}, reyloKeptTime("datetime2(3)", 3, reyloNamed("cast_limits.sql: parameter :at", reyloYears(reyloWallClockArg(q.At)))), reyloKeptTime("datetime", 3, reyloNamed("cast_limits.sql: parameter :legacy", reyloYears(reyloWallClockArg(q.Legacy)))), reyloKeptTime("smalldatetime", 0, reyloNamed("cast_limits.sql: parameter :minute", reyloYears(reyloWallClockArg(q.Minute)))), reyloKeptTime("time(0)", 0, reyloNamed("cast_limits.sql: parameter :opens", reyloClockArg(&q.Opens))), reyloParam{"money", reyloNamed("cast_limits.sql: parameter :price", reyloValueWithin(15, 4, &q.Price))})...)
 	if err != nil {
 		return CastLimitsRow{}, err
 	}

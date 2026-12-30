@@ -24,6 +24,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 	"uuid"
 
@@ -516,8 +517,13 @@ func reyloIsNil(v any) bool {
 // reyloKeeps is why a decimal type with up to whole digits before the point and scale after it doesn't keep a number.
 // Text that is none, as NaN is, is the database's to judge.
 func reyloKeeps(text string, whole, scale int) error {
-	// Postgres reads 1_000 and 0x1F too.
-	number, exponent := strings.ReplaceAll(strings.TrimSpace(text), "_", ""), 0
+	// Postgres reads 1_000 and 0x1F too, and SQL Server's money $1,000.
+	number, exponent := strings.Map(func(c rune) rune {
+		if c == '_' || c == ',' || unicode.Is(unicode.Sc, c) {
+			return -1
+		}
+		return c
+	}, strings.TrimSpace(text)), 0
 	if number != "" && (number[0] == '+' || number[0] == '-') {
 		number = number[1:]
 	}

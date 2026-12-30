@@ -161,13 +161,16 @@ func TestCastLimits(t *testing.T) {
 	for _, given := range []time.Time{time.Date(10000, 1, 1, 0, 0, 0, 0, time.UTC), time.Date(0, 12, 31, 0, 0, 0, 0, time.UTC)} {
 		past := q
 		past.Total, past.At = "1", given
-		if _, err := past.Run(ctx, db); err == nil || !strings.Contains(err.Error(), "is not from 1 to 9999") {
+		if _, err := past.Run(ctx, db); err == nil || !strings.Contains(err.Error(), "cast_limits.sql: parameter :at: the year of ") {
 			t.Errorf("%v: %v", given, err)
 		}
 	}
-	q.Total, q.Price = "1", "1.20646"
-	if _, err := q.Run(ctx, db); err == nil || !strings.Contains(err.Error(), "parameter :price: it has 5 digits after the point, and its type keeps 4") {
-		t.Errorf("a money finer than its type: %v", err)
+	q.Total = "1"
+	for _, price := range []string{"1.20646", "$1,000.55555"} {
+		q.Price = price
+		if _, err := q.Run(ctx, db); err == nil || !strings.Contains(err.Error(), "parameter :price: it has 5 digits after the point, and its type keeps 4") {
+			t.Errorf("a money of %s: %v", price, err)
+		}
 	}
 	coded := mssqlcodecs.CastLimitsQuery{Total: decimal.RequireFromString("9999.99"), At: civil.DateTimeOf(last), Legacy: civil.DateTimeOf(last), Minute: civil.DateTimeOf(last), Opens: civil.TimeOf(last), Price: decimal.RequireFromString("-1.2064")}
 	cr, err := coded.Run(ctx, db)

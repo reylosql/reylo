@@ -19,7 +19,7 @@ type CastNumberQuery struct {
 
 // CastNumberRow is one row of CastNumberQuery.
 type CastNumberRow struct {
-	N     *json.Number `json:"n"`
+	N     json.Number  `json:"n"`
 	Kind  string       `json:"kind"`
 	Maybe *json.Number `json:"maybe"`
 }
@@ -34,7 +34,7 @@ func (q CastNumberQuery) Run(ctx context.Context, db DBTX) (CastNumberRow, error
 }
 
 func scanCastNumberRow(rows *sql.Rows) (r CastNumberRow, err error) {
-	if err = rows.Scan(reyloScanIntoNull(&r.N, reyloParseNumber), reyloScanInto(&r.Kind, reyloText), reyloScanIntoNull(&r.Maybe, reyloParseNumber)); err != nil {
+	if err = rows.Scan(reyloScanInto(&r.N, reyloParseNumber), reyloScanInto(&r.Kind, reyloText), reyloScanIntoNull(&r.Maybe, reyloParseNumber)); err != nil {
 		err = fmt.Errorf("cast_number.sql: %w", err)
 	}
 	return

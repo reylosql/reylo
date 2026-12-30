@@ -23,6 +23,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode"
 	"unicode/utf8"
 )
 
@@ -1178,8 +1179,13 @@ func reyloJSONOrNull(v any) any {
 // reyloKeeps is why a decimal type with up to whole digits before the point and scale after it doesn't keep a number.
 // Text that is none, as NaN is, is the database's to judge.
 func reyloKeeps(text string, whole, scale int) error {
-	// Postgres reads 1_000 and 0x1F too.
-	number, exponent := strings.ReplaceAll(strings.TrimSpace(text), "_", ""), 0
+	// Postgres reads 1_000 and 0x1F too, and SQL Server's money $1,000.
+	number, exponent := strings.Map(func(c rune) rune {
+		if c == '_' || c == ',' || unicode.Is(unicode.Sc, c) {
+			return -1
+		}
+		return c
+	}, strings.TrimSpace(text)), 0
 	if number != "" && (number[0] == '+' || number[0] == '-') {
 		number = number[1:]
 	}
@@ -1656,15 +1662,20 @@ func (u reyloUnwritten) Value() (driver.Value, error) { return nil, u.err }
 func (u reyloUnwritten) GoString() string { return "a value" }
 
 // reyloValueCut is the text of MySQL's date and time as it is sent, cut to the digits of a second that its type keeps.
-// Their point follows six numbers, or one or two of twelve digits or more, since MySQL takes a point between any two.
+// Their point follows six numbers, or one or two of eleven digits or more, since MySQL takes a point between any two.
 func reyloValueCut(digits int, v *string) any {
 	if v == nil {
 		return nil
 	}
 	numbers, count, within := 0, 0, false
 	for i, c := range *v {
-		if c == '.' && (numbers >= 6 || numbers <= 2 && count >= 12) {
-			return (*v)[:i] + reyloCutText((*v)[i:], digits)
+		if c == '.' && (numbers >= 6 || numbers <= 2 && count >= 11) {
+			fraction := reyloCutText((*v)[i:], digits)
+			if digits == 0 {
+				// A point, since MySQL reads no offset right after eleven digits or more.
+				fraction = ".0" + fraction
+			}
+			return (*v)[:i] + fraction
 		}
 		digit := c >= '0' && c <= '9'
 		if digit {

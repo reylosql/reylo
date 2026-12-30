@@ -289,6 +289,19 @@ func reyloWallClockArg[T time.Time | *time.Time](v T) any {
 	return time.Date(t.Year(), t.Month(), t.Day(), t.Hour(), t.Minute(), t.Second(), t.Nanosecond(), time.UTC)
 }
 `},
+	"reyloYears": {imports: []string{"fmt", "time"}, needs: []string{"reyloUnwritten"}, src: `// reyloYears is a time as SQL Server takes it, or an error for a year it doesn't have, there or in UTC: go-mssqldb
+// would send the first or the last instant it does.
+func reyloYears(v any) any {
+	t, ok := v.(time.Time)
+	if p, _ := v.(*time.Time); p != nil {
+		t, ok = *p, true
+	}
+	if ok && (min(t.Year(), t.UTC().Year()) < 1 || max(t.Year(), t.UTC().Year()) > 9999) {
+		return reyloUnwritten{fmt.Errorf("the year of %v is not from 1 to 9999, as SQL Server's are", t)}
+	}
+	return v
+}
+`},
 	"reyloParseClock": {imports: []string{"time"}, needs: []string{"reyloText"}, src: `// reyloParseClock reads a time of day as its text: go-mssqldb gives it as a time.Time.
 func reyloParseClock(src any) (string, error) {
 	if t, ok := src.(time.Time); ok {
@@ -335,20 +348,17 @@ func reyloCivilArg[T civil.Date | civil.Time | civil.DateTime](v *T) any {
 	return at.In(time.UTC)
 }
 `},
-	"reyloSQLiteNumber": {imports: []string{"encoding/json", "fmt", "math", "regexp", "strconv", "strings"}, src: `var reyloSQLiteNumberForm = regexp.MustCompile("^-?(0|[1-9][0-9]*)([.][0-9]+)?([eE][+-]?[0-9]+)?$")
+	"reyloSQLiteNumber": {imports: []string{"encoding/json", "fmt", "math", "math/big", "regexp", "strconv", "strings"}, src: `var reyloSQLiteNumberForm = regexp.MustCompile("^-?(0|[1-9][0-9]*)([.][0-9]+)?([eE][+-]?[0-9]+)?$")
 
-// reyloSQLiteNumber is SQLite's integer or float that a number's text is, or an error where it has none: SQLite reads any
-// other text as the number it begins with, "abc" as 0. An infinity is 9e999, as SQLite writes it in JSON.
+// reyloSQLiteNumber is SQLite's integer or float that a number's text is, or an error where it has none: SQLite reads
+// any other text as the number it begins with, "abc" as 0. It writes a float in JSON with up to 17 digits, which name
+// that float alone, and an infinity as one past every float.
 func reyloSQLiteNumber(v json.Number) (any, error) {
 	text := string(v)
-	switch {
-	case !reyloSQLiteNumberForm.MatchString(text):
+	if !reyloSQLiteNumberForm.MatchString(text) {
 		return nil, fmt.Errorf("%q is no number", text)
-	case text == "9e999":
-		return math.Inf(1), nil
-	case text == "-9e999":
-		return math.Inf(-1), nil
-	case !strings.ContainsAny(text, ".eE"):
+	}
+	if !strings.ContainsAny(text, ".eE") {
 		n, err := strconv.ParseInt(text, 10, 64)
 		if err != nil {
 			return nil, fmt.Errorf("%s is past SQLite's integers, of 64 bits", text)
@@ -356,22 +366,32 @@ func reyloSQLiteNumber(v json.Number) (any, error) {
 		return n, nil
 	}
 	f, err := strconv.ParseFloat(text, 64)
-	if err != nil || reyloSQLiteDigits(text) != reyloSQLiteDigits(strconv.FormatFloat(f, 'e', -1, 64)) {
-		return nil, fmt.Errorf("%s has more digits than SQLite's floats, of 64 bits", text)
+	digits, power := reyloSQLiteDigits(text)
+	kept, at := reyloSQLiteDigits(strconv.FormatFloat(f, 'e', -1, 64))
+	normal := math.Abs(f) >= 0x1p-1022 && !math.IsInf(f, 0)
+	switch {
+	case err == nil && (digits == kept && power == at || normal && len(digits) <= 17):
+		return f, nil
+	case digits == "9" && power == 1000:
+		return f, nil
+	case err == nil && normal:
+		if exact, ok := new(big.Rat).SetString(text); ok && exact.Cmp(new(big.Rat).SetFloat64(f)) == 0 {
+			return f, nil
+		}
 	}
-	return f, nil
+	return nil, fmt.Errorf("%s has more digits than SQLite's floats, of 64 bits", text)
 }
 
 // reyloSQLiteDigits is a number's digits and where its point stands, the same for every way to write it.
-func reyloSQLiteDigits(text string) string {
+func reyloSQLiteDigits(text string) (string, int) {
 	mantissa, exponent, _ := strings.Cut(strings.ToLower(strings.TrimPrefix(text, "-")), "e")
 	whole, fraction, _ := strings.Cut(mantissa, ".")
 	digits := strings.TrimLeft(whole+fraction, "0")
 	if digits == "" {
-		return "0"
+		return "", 0
 	}
 	power, _ := strconv.Atoi(exponent)
-	return fmt.Sprintf("%se%d", strings.TrimRight(digits, "0"), power+len(digits)-len(fraction))
+	return strings.TrimRight(digits, "0"), power + len(digits) - len(fraction)
 }
 `},
 	"reyloSQLiteNumberArg": {imports: []string{"encoding/json"}, needs: []string{"reyloSQLiteNumber", "reyloUnwritten"}, src: `// reyloSQLiteNumberArg binds a number as the integer or the float it is, or nil for a nil pointer.
@@ -2217,7 +2237,7 @@ func reyloUUIDArg[T uuid.UUID | *uuid.UUID](v T) any {
 	return nil
 }
 `},
-	"reyloDeclared": {imports: []string{"database/sql", "fmt", "strings", "time"}, needs: []string{"reyloUnwritten"}, src: `// reyloParam is a parameter's value and the type SQL Server is told it has.
+	"reyloDeclared": {imports: []string{"database/sql", "fmt", "strings"}, src: `// reyloParam is a parameter's value and the type SQL Server is told it has.
 type reyloParam struct {
 	typ   string
 	value any
@@ -2232,14 +2252,6 @@ func reyloDeclared(statement string, params ...reyloParam) []any {
 	for i, p := range params {
 		name := fmt.Sprintf("p_%d", i+1)
 		types[i] = "@" + name + " " + p.typ
-		t, ok := p.value.(time.Time)
-		if v, _ := p.value.(*time.Time); v != nil {
-			t, ok = *v, true
-		}
-		if ok && (min(t.Year(), t.UTC().Year()) < 1 || max(t.Year(), t.UTC().Year()) > 9999) {
-			// go-mssqldb would send the first or the last instant SQL Server has for it.
-			p.value = reyloUnwritten{fmt.Errorf("the year of %v is not from 1 to 9999, as SQL Server's are", t)}
-		}
 		args = append(args, sql.Named(name, p.value))
 	}
 	args[1] = sql.Named("types", strings.Join(types, ", "))
@@ -2333,11 +2345,16 @@ func reyloDateTime(typ string, v any) reyloParam {
 	return reyloParam{typ, t}
 }
 `},
-	"reyloKeeps": {imports: []string{"fmt", "math/big", "strconv", "strings"}, src: `// reyloKeeps is why a decimal type with up to whole digits before the point and scale after it doesn't keep a number.
+	"reyloKeeps": {imports: []string{"fmt", "math/big", "strconv", "strings", "unicode"}, src: `// reyloKeeps is why a decimal type with up to whole digits before the point and scale after it doesn't keep a number.
 // Text that is none, as NaN is, is the database's to judge.
 func reyloKeeps(text string, whole, scale int) error {
-	// Postgres reads 1_000 and 0x1F too.
-	number, exponent := strings.ReplaceAll(strings.TrimSpace(text), "_", ""), 0
+	// Postgres reads 1_000 and 0x1F too, and SQL Server's money $1,000.
+	number, exponent := strings.Map(func(c rune) rune {
+		if c == '_' || c == ',' || unicode.Is(unicode.Sc, c) {
+			return -1
+		}
+		return c
+	}, strings.TrimSpace(text)), 0
 	if number != "" && (number[0] == '+' || number[0] == '-') {
 		number = number[1:]
 	}
@@ -2438,15 +2455,20 @@ func reyloValueWithin(whole, scale int, v *string) any {
 }
 `},
 	"reyloValueCut": {needs: []string{"reyloCutText"}, src: `// reyloValueCut is the text of MySQL's date and time as it is sent, cut to the digits of a second that its type keeps.
-// Their point follows six numbers, or one or two of twelve digits or more, since MySQL takes a point between any two.
+// Their point follows six numbers, or one or two of eleven digits or more, since MySQL takes a point between any two.
 func reyloValueCut(digits int, v *string) any {
 	if v == nil {
 		return nil
 	}
 	numbers, count, within := 0, 0, false
 	for i, c := range *v {
-		if c == '.' && (numbers >= 6 || numbers <= 2 && count >= 12) {
-			return (*v)[:i] + reyloCutText((*v)[i:], digits)
+		if c == '.' && (numbers >= 6 || numbers <= 2 && count >= 11) {
+			fraction := reyloCutText((*v)[i:], digits)
+			if digits == 0 {
+				// A point, since MySQL reads no offset right after eleven digits or more.
+				fraction = ".0" + fraction
+			}
+			return (*v)[:i] + fraction
 		}
 		digit := c >= '0' && c <= '9'
 		if digit {
