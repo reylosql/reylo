@@ -296,13 +296,15 @@ function test(database: "postgres" | "sqlite", setting: Setting, kind: Kind, dir
   // string there, so its text is compared.
   const json = field("DocumentRow", "doc") === "str" ? "doc.doc" : "std.json.encode(doc.doc)";
   const built = `json_build_object('v', v, 'w', w, 'n', n)`;
-  const texts = kind.name === "jsonb" || setting === "text" || field("DocumentDoc", "v") === "decimal.Decimal";
+  const decimals = field("DocumentDoc", "v") === "decimal.Decimal";
+  const texts = kind.name === "jsonb" || setting === "text" || decimals;
   const equal = !pg
-    ? ["v", "w", "n"].map((key) => same(`json_extract(\${json}, '$$.${key}')`, key)).join(" and ")
+    ? // An extracted value is SQL's, which a missing key and a null share, and a truth value and its number.
+      ["v", "w", "n"].map((key) => `json_type(\${json}, '$$.${key}') is json_type(json_object('k', ${key}), '$$.k') and ${same(`json_extract(\${json}, '$$.${key}')`, key)}`).join(" and ")
     : kind.name === "json"
       ? `replace(\${json}, ' ', '') = replace(${built}::text, ' ', '')`
       : texts
-        ? ["v", "w", "n"].map((key) => `\${json}::jsonb->>'${key}' is not distinct from ${built}::jsonb->>'${key}'`).join(" and ")
+        ? ["v", "w", "n"].map((key) => `jsonb_exists(\${json}::jsonb, '${key}') and ${decimals ? "" : `jsonb_typeof(\${json}::jsonb->'${key}') = jsonb_typeof(${built}::jsonb->'${key}') and `}\${json}::jsonb->>'${key}' is not distinct from ${built}::jsonb->>'${key}'`).join(" and ")
         : `\${json}::jsonb = ${built}::jsonb`;
   const document = kind.statements.document === undefined ? "" : `\n        ${call("document", "document", `id: ${id("id")}`, `
             let .Some(doc) = done else { ${say("document", "wrong\\tno row")}; continue }
