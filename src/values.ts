@@ -931,6 +931,7 @@ export function columnKind(t: EngineType, dialect: Dialect): Kind {
       return `${columnKind(t.element.type, dialect)}[]`;
     }
     case "json":
+    case "json_encoded":
       return "json";
     case "date":
       return "date";
