@@ -1622,11 +1622,17 @@ impl Types {
     }
 
     /// The `reylo::__private::Limit` of a value of `t`, or of each element or bound of one: a decimal's digits,
-    /// and a time's where it keeps fewer than a microsecond's six. SQLite holds a value to neither.
+    /// and a time's where it keeps fewer than the microsecond's six every time is written with. SQLite holds a
+    /// value to neither.
     pub(crate) fn limit(&self, t: &Type) -> Option<TokenStream2> {
+        self.limit_under(t, 6)
+    }
+
+    /// [`Types::limit`], a time's where it keeps fewer digits than `written`.
+    fn limit_under(&self, t: &Type, written: u32) -> Option<TokenStream2> {
         let tick = match &t.kind {
-            Kind::Array(a) => return self.limit(&a.element.ty),
-            Kind::Range(r) | Kind::Multirange(r) => return self.limit(&r.subtype),
+            Kind::Array(a) => return self.limit_under(&a.element.ty, written),
+            Kind::Range(r) | Kind::Multirange(r) => return self.limit_under(&r.subtype, written),
             Kind::Decimal(d) if self.dialect != Dialect::Sqlite => {
                 let (precision, scale) = (d.precision?, d.max_scale?);
                 return Some(quote!(::reylo::__private::Limit::Digits { precision: #precision, scale: #scale }));
@@ -1643,10 +1649,11 @@ impl Types {
             None if tick.as_deref() == Some("1") => 0,
             None => return None,
         };
-        (self.dialect != Dialect::Sqlite && digits < 6).then(|| quote!(::reylo::__private::Limit::Fraction(#digits)))
+        (self.dialect != Dialect::Sqlite && digits < written).then(|| quote!(::reylo::__private::Limit::Fraction(#digits)))
     }
 
-    /// [`Types::limit`] of a member of a crate's own row type, whose composites reylo doesn't write.
+    /// [`Types::limit`] of a member of a crate's own row type, whose composites reylo doesn't write and whose
+    /// times may have a clock's nine digits. A range is text there, its bounds' decimals among them.
     fn own_limit(&self, t: &Type) -> Option<TokenStream2> {
         match &t.kind {
             Kind::Array(a) => self.own_limit(&a.element.ty),
@@ -1654,7 +1661,8 @@ impl Types {
                 let fields: Vec<_> = s.fields.iter().filter_map(|f| self.own_limit(&f.ty).map(|limit| (&f.name, limit))).map(|(name, limit)| quote!((#name, #limit))).collect();
                 (!fields.is_empty()).then(|| quote!(::reylo::__private::Limit::Fields(&[#(#fields),*])))
             }
-            _ => self.limit(t),
+            Kind::Range(r) | Kind::Multirange(r) if matches!(r.subtype.kind, Kind::Decimal(_)) => None,
+            _ => self.limit_under(t, 9),
         }
     }
 

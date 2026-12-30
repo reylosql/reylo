@@ -24,25 +24,29 @@ pub enum Limit {
 /// A value of a type whose limits a statement can write.
 #[doc(hidden)]
 pub trait Fit: Sized {
+    /// The type it is sent as: its own, or sqlx's for a value of jiff's.
+    type Sent;
     /// The value within `limit`, or what the type keeps that this one is past.
-    fn fit(self, limit: Limit) -> Result<Self, String>;
+    fn fit(self, limit: Limit) -> Result<Self::Sent, String>;
 }
 
 impl<T: Fit> Fit for Option<T> {
-    fn fit(self, limit: Limit) -> Result<Self, String> {
+    type Sent = Option<T::Sent>;
+    fn fit(self, limit: Limit) -> Result<Self::Sent, String> {
         self.map(|v| v.fit(limit)).transpose()
     }
 }
 
 impl<T: Fit> Fit for Vec<T> {
-    fn fit(self, limit: Limit) -> Result<Self, String> {
+    type Sent = Vec<T::Sent>;
+    fn fit(self, limit: Limit) -> Result<Self::Sent, String> {
         self.into_iter().map(|v| v.fit(limit)).collect()
     }
 }
 
 /// The member `name` of a structured parameter, within `limit`.
 #[doc(hidden)]
-pub fn fit_member<T: Fit + Clone, E: serde::ser::Error>(name: &str, limit: Limit, value: &T) -> Result<T, E> {
+pub fn fit_member<T: Fit + Clone, E: serde::ser::Error>(name: &str, limit: Limit, value: &T) -> Result<T::Sent, E> {
     value.clone().fit(limit).map_err(|why| E::custom(format!("the member {name} {why}")))
 }
 
@@ -52,7 +56,7 @@ pub struct Fitted<T>(Result<T, String>);
 
 /// The parameter `name`, within `limit`.
 #[doc(hidden)]
-pub fn fit_param<T: Fit>(name: &str, limit: Limit, value: T) -> Fitted<T> {
+pub fn fit_param<T: Fit>(name: &str, limit: Limit, value: T) -> Fitted<T::Sent> {
     Fitted(value.fit(limit).map_err(|why| format!("the parameter {name} {why}")))
 }
 
@@ -80,27 +84,31 @@ impl<'q, DB: sqlx::Database, T: sqlx::Encode<'q, DB>> sqlx::Encode<'q, DB> for F
 }
 
 /// Refuses the decimal `text` where a type of `precision` digits, `scale` of them after the point, would
-/// round it or can't hold it. Text that is no plain decimal, as `NaN`, is left to the database.
+/// round it or can't hold it, and text whose digits it can't count. `NaN` and the infinities are the database's
+/// to take.
 fn digits(text: &str, precision: u32, scale: i32) -> Result<(), String> {
     let unsigned = text.trim_start_matches(['+', '-']);
     let (number, exponent) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, "0"));
     let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
-    let (Ok(exponent), true) = (exponent.parse::<i64>(), whole.bytes().chain(fraction.bytes()).all(|b| b.is_ascii_digit())) else { return Ok(()) };
+    let (Ok(exponent), true) = (exponent.parse::<i64>(), whole.bytes().chain(fraction.bytes()).all(|b| b.is_ascii_digit())) else {
+        let special = ["nan", "inf", "infinity"].iter().any(|name| unsigned.eq_ignore_ascii_case(name));
+        return if special { Ok(()) } else { Err(format!("holds {text}, which is no plain decimal, as 12.5 is")) };
+    };
     let written = format!("{whole}{fraction}");
     let kept = written.trim_start_matches('0');
     // How many digits stand before the point, fewer than none where zeros follow it.
-    let before = whole.len() as i64 + exponent - (written.len() - kept.len()) as i64;
-    let after = kept.trim_end_matches('0').len() as i64 - before;
-    let scale = i64::from(scale);
+    let before = whole.len() as i128 + i128::from(exponent) - (written.len() - kept.len()) as i128;
+    let after = kept.trim_end_matches('0').len() as i128 - before;
+    let scale = i128::from(scale);
     // As one would write it: a decimal read from a wide column has zeros to its scale.
     let text = if number.contains('.') && number.len() == unsigned.len() { text.trim_end_matches('0').trim_end_matches('.') } else { text };
-    let count = |n: i64| if n == 1 { "1 digit".to_string() } else { format!("{n} digits") };
+    let count = |n: i128| if n == 1 { "1 digit".to_string() } else { format!("{n} digits") };
     if kept.is_empty() {
         Ok(())
     } else if after > scale {
         Err(format!("keeps {} after the point, so {text} would be rounded", count(scale)))
-    } else if before > i64::from(precision) - scale {
-        Err(format!("holds {}, {scale} of them after the point, so {text} is too large", count(i64::from(precision))))
+    } else if before > i128::from(precision) - scale {
+        Err(format!("holds {}, {scale} of them after the point, so {text} is too large", count(i128::from(precision))))
     } else {
         Ok(())
     }
@@ -117,6 +125,7 @@ fn cut(nanoseconds: u32, digits: u32) -> u32 {
 macro_rules! fits {
     ($ty:ty, digits) => {
         impl Fit for $ty {
+            type Sent = Self;
             fn fit(self, limit: Limit) -> Result<Self, String> {
                 match limit {
                     Limit::Digits { precision, scale } => digits(&self.to_string(), precision, scale).map(|()| self),
@@ -127,6 +136,7 @@ macro_rules! fits {
     };
     ($ty:ty, |$value:ident, $digits:ident| $cut:expr) => {
         impl Fit for $ty {
+            type Sent = Self;
             fn fit(self, limit: Limit) -> Result<Self, String> {
                 let $value = self;
                 match limit {
@@ -164,23 +174,19 @@ mod with_time {
     fits!(OffsetDateTime, |v, digits| v.replace_nanosecond(cut(v.nanosecond(), digits)).map_err(|e| e.to_string()));
 }
 
-/// jiff's values, each as the value of sqlx's it converts to.
+/// jiff's values, each sent as the value of sqlx's it converts to.
 #[cfg(feature = "jiff")]
 mod with_jiff {
     use super::{Fit, Limit};
     use crate::jiff_codec::{Jiff, ViaTime};
 
-    fn via_time<T: ViaTime<Time: Fit>>(value: T, limit: Limit) -> Result<T, String> {
-        let time = value.to_time().map_err(|e| e.to_string())?.fit(limit)?;
-        T::from_time(time).map_err(|e| e.to_string())
-    }
-
     macro_rules! fits_via_time {
         ($($ty:ty),+) => {
             $(
                 impl Fit for $ty {
-                    fn fit(self, limit: Limit) -> Result<Self, String> {
-                        via_time(self, limit)
+                    type Sent = <$ty as ViaTime>::Time;
+                    fn fit(self, limit: Limit) -> Result<Self::Sent, String> {
+                        Jiff(self).fit(limit)
                     }
                 }
             )+
@@ -189,13 +195,14 @@ mod with_jiff {
 
     fits_via_time!(::jiff::civil::Time, ::jiff::civil::DateTime, ::jiff::Timestamp);
     #[cfg(feature = "postgres")]
-    fits_via_time!(::jiff::Span);
+    fits_via_time!(::jiff::Span, crate::sqlx::postgres::types::PgTimeTz<::jiff::civil::Time, ::jiff::tz::Offset>);
     #[cfg(feature = "mysql")]
     fits_via_time!(::jiff::SignedDuration);
 
-    impl<T: Fit> Fit for Jiff<T> {
-        fn fit(self, limit: Limit) -> Result<Self, String> {
-            self.0.fit(limit).map(Jiff)
+    impl<T: ViaTime<Time: Fit>> Fit for Jiff<T> {
+        type Sent = <T::Time as Fit>::Sent;
+        fn fit(self, limit: Limit) -> Result<Self::Sent, String> {
+            self.0.to_time().map_err(|e| e.to_string())?.fit(limit)
         }
     }
 }
@@ -203,12 +210,11 @@ mod with_jiff {
 #[cfg(feature = "postgres")]
 mod with_postgres {
     use super::{Fit, Limit};
-    #[cfg(any(feature = "chrono", feature = "_time"))]
-    use crate::sqlx::postgres::types::PgTimeTz;
     use crate::sqlx::postgres::types::{PgInterval, PgRange};
     use std::ops::Bound;
 
     impl Fit for PgInterval {
+        type Sent = Self;
         fn fit(self, limit: Limit) -> Result<Self, String> {
             // The two that stand for the infinities, which have no fraction to cut.
             let infinite = [(i32::MAX, i32::MAX, i64::MAX), (i32::MIN, i32::MIN, i64::MIN)].contains(&(self.months, self.days, self.microseconds));
@@ -220,14 +226,24 @@ mod with_postgres {
     }
 
     #[cfg(any(feature = "chrono", feature = "_time"))]
-    impl<T: Fit, O> Fit for PgTimeTz<T, O> {
-        fn fit(self, limit: Limit) -> Result<Self, String> {
-            Ok(PgTimeTz { time: self.time.fit(limit)?, offset: self.offset })
-        }
+    macro_rules! fits_by_its_time {
+        ($time:ty, $offset:ty) => {
+            impl Fit for crate::sqlx::postgres::types::PgTimeTz<$time, $offset> {
+                type Sent = Self;
+                fn fit(self, limit: Limit) -> Result<Self, String> {
+                    Ok(Self { time: self.time.fit(limit)?, offset: self.offset })
+                }
+            }
+        };
     }
+    #[cfg(feature = "chrono")]
+    fits_by_its_time!(::chrono::NaiveTime, ::chrono::FixedOffset);
+    #[cfg(feature = "_time")]
+    fits_by_its_time!(::time::Time, ::time::UtcOffset);
 
     impl<T: Fit> Fit for PgRange<T> {
-        fn fit(self, limit: Limit) -> Result<Self, String> {
+        type Sent = PgRange<T::Sent>;
+        fn fit(self, limit: Limit) -> Result<Self::Sent, String> {
             let bound = |bound| {
                 Ok::<_, String>(match bound {
                     Bound::Included(v) => Bound::Included(T::fit(v, limit)?),
@@ -242,6 +258,7 @@ mod with_postgres {
 
 #[cfg(feature = "mysql")]
 impl Fit for sqlx::mysql::types::MySqlTime {
+    type Sent = Self;
     fn fit(self, limit: Limit) -> Result<Self, String> {
         use sqlx::mysql::types::{MySqlTime, MySqlTimeError};
         let Limit::Fraction(digits) = limit else { return Ok(self) };
@@ -278,30 +295,50 @@ pub(crate) fn fit_json(text: &str, limit: Limit) -> Result<Cow<'_, str>, String>
         }
         (Some(b'"'), Limit::Fraction(kept)) => {
             let written: String = serde_json::from_str(text).map_err(read)?;
-            Ok(match cut_text(&written, kept as usize) {
+            Ok(match cut_text(&written, kept as usize)? {
                 Some(cut) => serde_json::to_string(&cut).map_err(read)?.into(),
                 None => text.into(),
             })
         }
+        // An interval in seconds.
+        (Some(b'-' | b'0'..=b'9'), Limit::Fraction(kept)) => Ok(cut_text(text, kept as usize)?.map_or(text.into(), Cow::Owned)),
         (Some(b'"'), Limit::Digits { precision, scale }) => {
             let written: String = serde_json::from_str(text).map_err(read)?;
             digits(written.trim(), precision, scale).map(|()| text.into())
         }
-        (Some(b'-' | b'0'..=b'9'), Limit::Digits { precision, scale }) => digits(text, precision, scale).map(|()| text.into()),
+        // As text, since MySQL reads a number inside JSON as a double.
+        (Some(b'-' | b'0'..=b'9'), Limit::Digits { precision, scale }) => digits(text, precision, scale).map(|()| format!("\"{text}\"").into()),
         _ => Ok(text.into()),
     }
 }
 
-/// A time's text with the fraction of its seconds cut to `kept` digits, where it holds more: a clock's
-/// (`23:59:59.9996`) or an ISO 8601 duration's (`PT1.9996S`).
-fn cut_text(text: &str, kept: usize) -> Option<String> {
-    let (whole, rest) = text.split_once('.')?;
-    let (fraction, after) = rest.split_at(rest.bytes().take_while(u8::is_ascii_digit).count());
-    let seconds = after.starts_with('S') || whole.len() > 3 && whole.as_bytes()[whole.len() - 3] == b':';
-    (seconds && fraction.len() > kept).then(|| match &fraction[..kept] {
-        "" => format!("{whole}{after}"),
-        kept => format!("{whole}.{kept}{after}"),
-    })
+/// A time's text with each fraction of a second in it cut to `kept` digits, where one holds more: a clock's
+/// (`23:59:59.9996`), an ISO 8601 duration's (`PT1.9996S`) or a bare number of seconds. Any other fraction of as
+/// many digits, as one of a day, is refused.
+fn cut_text(text: &str, kept: usize) -> Result<Option<String>, String> {
+    let digit = |b: &u8| b.is_ascii_digit();
+    let (mut cut, mut rest) = (String::new(), text);
+    while let Some((before, after)) = rest.split_once('.') {
+        let (fraction, next) = after.split_at(after.bytes().take_while(digit).count());
+        cut.push_str(before);
+        if fraction.len() <= kept || fraction[kept..].bytes().all(|b| b == b'0') {
+            cut.push('.');
+            cut.push_str(fraction);
+        } else {
+            let clock = matches!(before.as_bytes(), [.., b':', a, b] if digit(a) && digit(b));
+            let bare = next.is_empty() && before.trim_start_matches(['+', '-']).bytes().all(|b| digit(&b));
+            if !clock && !bare && !next.starts_with('S') {
+                return Err(format!("keeps {kept} digits of a second, to which {text} can't be cut: write its seconds as 00:00:01.5"));
+            }
+            if kept > 0 {
+                cut.push('.');
+                cut.push_str(&fraction[..kept]);
+            }
+        }
+        rest = next;
+    }
+    cut.push_str(rest);
+    Ok((cut != text).then_some(cut))
 }
 
 #[cfg(test)]
@@ -311,7 +348,7 @@ mod tests {
     #[test]
     fn a_decimal_one_digit_past_its_type_is_refused() {
         let held = |text: &str, precision, scale| digits(text, precision, scale);
-        for text in ["9999999999.99", "-9999999999.99", "0.010", "1.500000", "0", "-0.00", "1e9", "12E-2", "NaN", "Infinity", "0.0000e5"] {
+        for text in ["9999999999.99", "-9999999999.99", "0.010", "1.500000", "0", "-0.00", "1e9", "12E-2", "NaN", "-Infinity", "0.0000e5", "0e9223372036854775807", "1e-0"] {
             assert_eq!(held(text, 12, 2), Ok(()), "{text}");
         }
         for text in ["1.005", "-0.001", "1e-3", "0.30000000000000004"] {
@@ -321,6 +358,10 @@ mod tests {
             assert_eq!(held(text, 12, 2), Err(format!("holds 12 digits, 2 of them after the point, so {text} is too large")));
         }
         assert_eq!(held("10000000000.000", 12, 2), held("10000000000", 12, 2));
+        assert!(held("1e9223372036854775807", 12, 2).is_err() && held("1e-9223372036854775808", 12, 2).is_err());
+        for text in ["{1.005,2}", "1_000.005", "12,5", "1e99999999999999999999"] {
+            assert_eq!(held(text, 12, 2), Err(format!("holds {text}, which is no plain decimal, as 12.5 is")));
+        }
         // A scale past the precision, and one below zero, which Postgres 15 takes.
         assert_eq!((held("0.0099", 2, 4), held("0.0100", 2, 4).is_err()), (Ok(()), true));
         assert_eq!((held("99900", 3, -2), held("150", 3, -2).is_err(), held("100000", 3, -2).is_err()), (Ok(()), true, true));
@@ -331,7 +372,7 @@ mod tests {
     fn the_json_a_crates_own_type_writes_is_held_to_the_same_limits() {
         let sent = |json: &str, limit| fit_json(json, limit).map(Cow::into_owned);
         let cents = Limit::Digits { precision: 6, scale: 2 };
-        assert_eq!(sent(r#"["1.10",2.2,null]"#, cents).unwrap(), r#"["1.10",2.2,null]"#);
+        assert_eq!(sent(r#"["1.10",2.2,null]"#, cents).unwrap(), r#"["1.10","2.2",null]"#);
         assert!(sent(r#"["1.10",[2.225]]"#, cents).unwrap_err().ends_with("so 2.225 would be rounded"));
         let millis = Limit::Fraction(3);
         for (given, kept) in [
@@ -340,13 +381,21 @@ mod tests {
             ("23:59:59.9996", "23:59:59.999"),
             ("PT1.9996S", "PT1.999S"),
             ("23:59:59.5", "23:59:59.5"),
-            ("1.99999 days", "1.99999 days"),
+            ("2026.12.31 23:59:59.9996", "2026.12.31 23:59:59.999"),
+            ("PT0.5M1.9996S", "PT0.5M1.999S"),
+            ("[2026-12-31 23:59:59.9996,2027-01-01 00:00:00.0006)", "[2026-12-31 23:59:59.999,2027-01-01 00:00:00.000)"),
+            ("-1.999600000", "-1.999"),
+            ("1.500000000", "1.500000000"),
+            ("1.5 days", "1.5 days"),
         ] {
             assert_eq!(sent(&format!("[\"{given}\"]"), millis).unwrap(), format!("[\"{kept}\"]"));
         }
-        assert_eq!(sent("\"23:59:59.9996\"", Limit::Fraction(0)).unwrap(), "\"23:59:59\"");
+        assert_eq!((sent("\"23:59:59.9996\"", Limit::Fraction(0)), sent("1.9996", millis)), (Ok("\"23:59:59\"".into()), Ok("1.999".into())));
+        for text in ["1.99999 days", "20261231T235959.9996"] {
+            assert_eq!(sent(&format!("\"{text}\""), millis), Err(format!("keeps 3 digits of a second, to which {text} can't be cut: write its seconds as 00:00:01.5")));
+        }
         let line = Limit::Fields(&[("at", Limit::Fraction(0)), ("price", Limit::Digits { precision: 4, scale: 1 })]);
-        assert_eq!(sent(r#"{"at":"00:00:01.5","n":1.55,"price":2.5}"#, line).unwrap(), r#"{"at":"00:00:01","n":1.55,"price":2.5}"#);
+        assert_eq!(sent(r#"{"at":"00:00:01.5","n":1.55,"price":2.5}"#, line).unwrap(), r#"{"at":"00:00:01","n":1.55,"price":"2.5"}"#);
         assert_eq!(sent(r#"{"price":2.55}"#, line).unwrap_err(), "holds a price that keeps 1 digit after the point, so 2.55 would be rounded");
     }
 
@@ -367,9 +416,9 @@ mod tests {
     fn a_jiff_time_is_cut_to_an_earlier_one() {
         use ::jiff::civil::date;
         let last = date(1999, 12, 31).at(23, 59, 59, 999_999_999);
-        assert_eq!(last.fit(Limit::Fraction(3)), Ok(date(1999, 12, 31).at(23, 59, 59, 999_000_000)));
+        assert_eq!(last.fit(Limit::Fraction(3)).unwrap().to_string(), "1999-12-31 23:59:59.999");
         let instant = ::jiff::tz::Offset::UTC.to_timestamp(last).unwrap();
-        assert_eq!(vec![Some(instant), None].fit(Limit::Fraction(0)).unwrap()[0].unwrap().to_string(), "1999-12-31T23:59:59Z");
+        assert_eq!(vec![Some(instant), None].fit(Limit::Fraction(0)).unwrap()[0].unwrap().unix_timestamp_nanos(), 946_684_799_000_000_000);
     }
 
     #[cfg(feature = "postgres")]
