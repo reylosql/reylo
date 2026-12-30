@@ -357,7 +357,7 @@ Codecs reject values their type can't hold. The error names the column:
 - With big.js, a `numeric` can't be `NaN` or infinite.
 - GeoJSON rejects geometries with M coordinates or curves.
 
-Parameters take the codec's type too. Codecs also apply to nested values, such as array elements or a row value's fields. Inside JSON built by the query, only `decimal` applies. Other values keep their JSON type.
+Parameters take the codec's type too. A time finer than the database keeps, such as `Temporal.Now.instant()`, is cut to its precision. Codecs also apply to nested values, such as array elements or a row value's fields. Inside JSON built by the query, only `decimal` applies. Other values keep their JSON type.
 
 Some codecs need extra setup:
 

@@ -122,7 +122,7 @@ async function onMssql(types: Types, lowBytes: boolean, c: AnyClient, request: A
     const d = wide && (floatKeeps(v as string, wide) || going(await writesDecimals(c))) ? wide : declare[i];
     if (d && DECIMAL.test(d[0]) && typeof v === "string" && !floatKeeps(v, d) && !going(await writesDecimals(c))) refuseAt(q, i, `a SQL Server ${d[0]}, which tedious would write as ${parseFloat(v)}: Reylo binds its exact text, which tedious writes with the pool's options.decimalAsString set to true.`);
     if (lowBytes && d && PAGED.test(d[0]) && typeof v === "string" && !lowBytesKeep(v, d[4])) refuseAt(q, i, `text for a SQL Server ${d[0]} with a character that mssql before version 8 writes as another: upgrade it, to 11 or later.`);
-    inputs.push(d ? [typed(types, d, v, (why) => refuseAt(q, i, why), measured[i]), bindable(d[0], v, (why) => refuseAt(q, i, why))] : [bindable("", v)]);
+    inputs.push(d ? [typed(types, d, v, (why) => refuseAt(q, i, why), measured[i]), bindable(d[0], v, (why) => refuseAt(q, i, why), d[1])] : [bindable("", v)]);
   }
   inputs.forEach((input, i) => request.input(`p_${i + 1}`, ...input));
   const result = await ask(request, sent(q, bound.text));
@@ -158,15 +158,15 @@ const DAY = "([+-]?\\d{4,6})-(\\d\\d)-(\\d\\d)", CLOCK = "(\\d\\d):(\\d\\d):(\\d
 /** The text of each type of date and time. */
 const timeText = (type: string) => (type === "date" ? `${DAY}()()()()` : type === "time" ? `()()()${CLOCK}` : /^(?:small)?datetime2?$/.test(type) ? `${DAY}[T ]${CLOCK}` : type === "datetimeoffset" ? `${DAY}[T ]${CLOCK}\\s*(?:Z|([+-])(\\d\\d):?(\\d\\d))` : undefined);
 
-/** A value as tedious binds its type: a date's or a time's text as a Date, and bytes as a plain Buffer over them, which `mssql`'s valueOf() makes no stream of. */
-function bindable(type: string, v: any, refuse?: (why: string) => never): unknown {
+/** A value as tedious binds its type: a date's or a time's text as a Date, cut to the digits `scale` of its type, since tedious rounds, the last moment of a day past its end, and bytes as a plain Buffer over them, which `mssql`'s valueOf() makes no stream of. */
+function bindable(type: string, v: any, refuse?: (why: string) => never, scale = 7): unknown {
   const { Buffer } = globalThis as { Buffer?: { from(buffer: ArrayBufferLike, offset: number, length: number): Uint8Array } };
   if (v instanceof Uint8Array && Buffer) return Buffer.from(v.buffer, v.byteOffset, v.byteLength);
   const pattern = typeof v === "string" ? timeText(type) : undefined;
   if (!pattern) return v;
   const bad = () => refuse!(`a SQL Server ${type}, and ${JSON.stringify(v)} is not its text.`);
   const [, y, mo, d, h, m, s, fraction = "", sign, oh, om] = new RegExp(`^${pattern}$`, "i").exec(v) ?? bad();
-  const digits = fraction.padEnd(7, "0"), fields = [+(y || 1970), +(mo || 1), +(d || 1), +h!, +m!, +s!] as const;
+  const digits = fraction.slice(0, scale).padEnd(7, "0"), fields = [+(y || 1970), +(mo || 1), +(d || 1), +h!, +m!, +s!] as const;
   const at = new Date(0);
   at.setUTCFullYear(fields[0], fields[1] - 1, fields[2]);
   at.setUTCHours(fields[3], fields[4], fields[5], +digits.slice(0, 3));
