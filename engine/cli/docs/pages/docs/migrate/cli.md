@@ -6,7 +6,7 @@ Reylo Migrate is two groups of commands, one for migrations and one for a develo
 
 Some commands only run in development:
 
-> **Development only.** The `migrate dev`, `db push`, `db reset`, and `db wipe` commands refuse to run in CI. That's anywhere `CI` is set to anything but `false`, `0`, or an empty value.
+> **Development only.** The `migrate dev`, `db push`, `db reset`, and `db wipe` commands refuse to run in CI. That's anywhere `CI` is set to anything but `false`, `0`, or an empty value. They refuse a [protected database](https://reylo.dev/docs/migrate/cli#protect) too.
 
 ## `reylo migrate`
 
@@ -679,6 +679,7 @@ Commands:
     --watch                Push again on each save
   reset                    Rebuild this database from the migrations
   wipe                     Delete every row, keeping the schema
+  protect                  Refuse dev commands and unstated drops here
   introspect               Print this database's schema as SQL
     --schema <name>        A schema to read; repeat for more (Postgres; all by
                            default)
@@ -799,6 +800,60 @@ $ reylo db wipe
 ✓ Deleted every row of 2 tables on postgres://localhost:5432/app
 » The schema and migration history stay
 ```
+
+### `protect`
+
+Guards a database against development commands and accidental drops. Run it once, on production:
+
+```terminal
+$ reylo db protect --url $PROD_URL
+✓ Protected postgres://db.example.com/app
+» Development commands refuse this database, and a deploy refuses a drop its migration doesn't state
+```
+
+The `migrate dev`, `db push`, `db reset`, and `db wipe` commands then refuse it, whatever flags you pass:
+
+```terminal
+$ reylo db reset
+✗ This database is protected, and reylo db reset is for development databases
+
+Nothing was changed.
+```
+
+A deploy still runs your migrations. One that drops a table or column has to say so in its file:
+
+```terminal
+$ reylo migrate deploy
+Applying to postgres://db.example.com/app
+  ✗ 20261104150000_drop_bio.sql  not applied
+
+✗ Migration 20261104150000_drop_bio.sql drops the column users.bio, and this database is protected
+  If it's meant to, say so at the top of the file, then deploy again:
+    -- loses data: users.bio
+    reylo migrate deploy
+```
+
+Running `reylo migrate new` with `--drop` writes that line for you. A dry run refuses the same migrations.
+
+The mark is a table named `__protected`, so any tool can check for it:
+
+```sql
+-- what reylo db protect runs
+create table __protected (note text not null primary key);
+
+-- optional: shown with each refusal
+insert into __protected values ('Production, ask the platform team');
+
+-- takes the protection off
+drop table __protected;
+```
+
+Before you protect a database, know what comes with it:
+
+- **Upgrade Reylo wherever you deploy from.** An older version reads the table as a change made by hand, and refuses to deploy.
+- **Copies are protected too.** A Neon branch or a restored backup has the same table. Drop it there to use the copy for development.
+- **Changed rows aren't covered.** A migration's own `delete`, `truncate`, or type change still runs, and so does dropping a MySQL partition. Neither is anything you send with `reylo run`.
+- **Indirect drops depend on the database.** On MySQL and Aurora DSQL, Reylo catches only the drops a migration spells out. Elsewhere it also catches one made by a cascade or a dynamic statement.
 
 ### `introspect`
 

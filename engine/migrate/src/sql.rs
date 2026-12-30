@@ -186,9 +186,20 @@ pub fn tokenize_on(sql: &str, dialect: Dialect, server: u64) -> Vec<Token> {
     lex_on(sql, dialect, Some(server)).0
 }
 
+/// What a migration's file states in its comments, one `-- <key>: <value>` line each: the rules it
+/// allows, the tables it blocks writes to. Reylo writes each at the file's top, and one is read
+/// wherever it stands, since a `set` a person adds goes above it.
+pub(crate) fn stated<'a>(sql: &'a str, key: &str, d: Dialect) -> Vec<&'a str> {
+    line_comments(sql, d).into_iter().filter_map(|l| l.strip_prefix("-- ")?.strip_prefix(key)?.strip_prefix(':')).map(str::trim).collect()
+}
+
+/// The line that states it.
+pub(crate) fn stating(key: &str, value: &str) -> String {
+    format!("-- {key}: {value}")
+}
+
 /// Each line comment of `sql`, from its `--` to its line's end: what [`tokenize`] leaves out, so never
 /// text in a string, a body in dollar quotes or a block comment.
-#[cfg(feature = "cli")]
 pub(crate) fn line_comments(sql: &str, dialect: Dialect) -> Vec<&str> {
     let (b, rules) = (sql.as_bytes(), dialect.rules());
     let tokens = tokenize(sql, dialect);
@@ -470,7 +481,7 @@ pub fn batch_runs(sql: &str) -> Vec<(String, u32)> {
 
 /// A SQL Server batch that a `create` (or `create or alter`, or `alter`) of a procedure, a function,
 /// a trigger or a view opens: its body is the rest of the batch.
-fn whole_batch(tokens: &[Token]) -> bool {
+pub(crate) fn whole_batch(tokens: &[Token]) -> bool {
     let words: Vec<String> = tokens.iter().take(4).map(Token::upper).collect();
     let at = match words.as_slice() {
         [first, or, alter, ..] if first == "CREATE" && or == "OR" && alter == "ALTER" => 3,
