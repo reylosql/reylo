@@ -136,12 +136,18 @@ fn names_in(v: &serde_json::Value, with: &[String], out: &mut Vec<Name>) {
     map.iter().filter(|(k, _)| !["with_clause", "locked_rels"].contains(&k.as_str())).for_each(|(_, v)| names_in(v, &with, out));
 }
 
-/// The strings a statement casts or gives a function, as the name each would be with no schema: the
-/// server may take one for the object of the name (`'users'::regclass`, `nextval('tickets')`).
-fn names_by_string(node: &impl serde::Serialize) -> Vec<String> {
-    let casts = find(node, "TypeCast").into_iter().map(|c| c["arg"].clone());
-    let given = find(node, "FuncCall").into_iter().flat_map(|c| c["args"].as_array().cloned().unwrap_or_default());
-    casts.chain(given).filter_map(|arg| arg.pointer("/node/AConst/val/Sval/sval")?.as_str().map(|s| if s.starts_with('"') { super::unquoted(s) } else { s.split('(').next().unwrap_or_default().trim().to_lowercase() })).collect()
+/// The strings a statement gives a function or casts to an object's id, each as the name it would be
+/// with no schema, and whether it's surely one (`nextval('tickets')`, `'users'::regclass`): a function
+/// may take any other for an object too (`pg_relation_size('users')`).
+fn names_by_string(node: &impl serde::Serialize) -> Vec<(String, bool)> {
+    let last = |names: &serde_json::Value| names.as_array().and_then(|l| l.last()?.pointer("/node/String/sval")?.as_str().map(String::from)).unwrap_or_default();
+    let name = |arg: &serde_json::Value| arg.pointer("/node/AConst/val/Sval/sval")?.as_str().map(|s| if s.starts_with('"') { super::unquoted(s) } else { s.split('(').next().unwrap_or_default().trim().to_lowercase() }).filter(|s| !s.contains('.'));
+    let casts = find(node, "TypeCast").into_iter().filter(|c| last(&c["type_name"]["names"]).starts_with("reg")).filter_map(|c| Some((name(&c["arg"])?, true)));
+    let given = find(node, "FuncCall").into_iter().flat_map(|c| {
+        let sure = ["nextval", "currval", "setval"].contains(&last(&c["funcname"]).as_str());
+        c["args"].as_array().into_iter().flatten().filter_map(|arg| Some((name(arg)?, sure))).collect::<Vec<_>>()
+    });
+    casts.chain(given).collect()
 }
 
 /// What the body of the function `f` names, where the server keeps the body as text, so that it
@@ -371,7 +377,7 @@ impl Reader<'_> {
                 Of::OperatorClass => begins(format!("operator class {q} using ")),
             }
         };
-        if names_by_string(&parsed).iter().any(|name| self.path.iter().any(|s| [Of::Relation, Of::Type, Of::Routine].into_iter().any(|of| holds(of, name, s)))) {
+        if names_by_string(&parsed).iter().any(|(name, sure)| *sure || self.path.iter().any(|s| [Of::Relation, Of::Type, Of::Routine].into_iter().any(|of| holds(of, name, s)))) {
             return None;
         }
         let tokens = crate::sql::tokenize(&text, crate::Dialect::Postgres);
@@ -1199,12 +1205,12 @@ mod tests {
         assert_eq!(read("create table t (x bigint default g() check (x > g()))").expressions.values().collect::<Vec<_>>(), ["public.g()"]);
         // What the text doesn't settle is the rendering's: a name two schemas have, a name in a string,
         // and a collation.
-        for sql in ["create view v as select f(1)", "create view v as select 1 from both", "create view v as select pg_relation_size('t')", "create view v as select '\"Odd\"'::regclass", "create view v as select lower('x')", "create view v as select nextval('s')", "create view v as select 't'::regclass", "create view v as select t.x collate nocase from t"] {
+        for sql in ["create view v as select f(1)", "create view v as select 1 from both", "create view v as select pg_relation_size('t')", "create view v as select '\"Odd\"'::regclass", "create view v as select lower('x')", "create view v as select nextval('t_x_seq')", "create view v as select 't_pkey'::regclass", "create view v as select 't'::regclass", "create view v as select t.x collate nocase from t"] {
             assert_eq!(read(sql).statements.get("view public.v"), None, "{sql}");
         }
         assert_eq!(read("create index i on t (x collate nocase)").statements.get("index public.i"), None);
         assert_eq!(read("create index i on t (x ops)").statements.get("index public.i"), None);
-        whole("view public.v", "create view v as select count('users') from t where x = 't'", "create view public.v as select count('users') from public.t where x = 't'");
+        whole("view public.v", "create view v as select count('users'), 't'::text from t where x = 't'", "create view public.v as select count('users'), 't'::text from public.t where x = 't'");
         whole("view public.v", "create view v as select nextval('public.s')", "create view public.v as select nextval('public.s')");
     }
 
