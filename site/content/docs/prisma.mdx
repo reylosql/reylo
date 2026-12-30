@@ -237,17 +237,20 @@ To update only the fields a request sends, merge a JSON patch with `jsonb_popula
 <InferenceCard>
 
 ```sql file="update_user.sql" dialect="postgres"
-update users u
-set (name, email) = (
-  select p.name, p.email
-  from jsonb_populate_record(u, :patch::jsonb('{
+with input as (
+  select :patch::jsonb('{
     "type": "object",
     "properties": {
       "name": { "type": ["string", "null"] },
       "email": { "type": "string" }
     },
     "additionalProperties": false
-  }')) p
+  }') as patch
+)
+update users u
+set (name, email) = (
+  select p.name, p.email
+  from input, jsonb_populate_record(u, input.patch) p
 )
 where u.id = :id
 returning u.id, u.name, u.email
