@@ -481,7 +481,7 @@ pub fn batch_runs(sql: &str) -> Vec<(String, u32)> {
 
 /// A SQL Server batch that a `create` (or `create or alter`, or `alter`) of a procedure, a function,
 /// a trigger or a view opens: its body is the rest of the batch.
-fn whole_batch(tokens: &[Token]) -> bool {
+pub(crate) fn whole_batch(tokens: &[Token]) -> bool {
     let words: Vec<String> = tokens.iter().take(4).map(Token::upper).collect();
     let at = match words.as_slice() {
         [first, or, alter, ..] if first == "CREATE" && or == "OR" && alter == "ALTER" => 3,

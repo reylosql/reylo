@@ -52,8 +52,8 @@ pub(crate) struct Table {
     name: String,
     /// Whether its name alone means it, on this connection.
     bare: bool,
-    /// The tables whose drop it goes with: the one it is a partition of or inherits from, keeps the
-    /// history of, or on SQLite holds the rows of, as a virtual table's own tables do.
+    /// The tables whose drop it goes with: the one it is a partition of or inherits from, or keeps the
+    /// history of.
     parents: Vec<String>,
     /// Whether its rows are its own, not another table's: a full-text index of a table's text
     /// (`content='notes'`) holds none.
@@ -172,32 +172,27 @@ async fn tables(db: &mut Db, only: &str) -> Result<Vec<Table>, Error> {
         }
     };
     let mut out: Vec<Table> = Vec::new();
-    let mut kinds: BTreeMap<String, String> = BTreeMap::new();
-    for r in &rows {
+    // SQLite takes any table named as a virtual one's own (`docs_content`) for one. Those it keeps go
+    // with it; one a full-text table reads its text from, or named as one it doesn't keep, is the project's.
+    let contents: Vec<(String, String)> = rows.iter().filter_map(|r| Some((r.text("t").to_lowercase(), content(r.get("module")?)?))).collect();
+    let project = |r: &crate::db::Row| r.text("kind") != "shadow" || contents.iter().any(|(index, text)| *text == r.text("t").to_lowercase() || format!("{index}_content") == r.text("t").to_lowercase());
+    for r in rows.iter().filter(|r| r.get("kind").is_none() || project(r)) {
         if out.last().is_none_or(|t| t.id != r.text("id")) {
             let parents = r.get("parents").map(|p| p.split(',').map(String::from).collect()).unwrap_or_default();
-            kinds.insert(r.text("id").into(), r.text("kind").into());
-            out.push(Table { id: r.text("id").into(), schema: r.text("s").into(), name: r.text("t").into(), bare: r.flag("bare"), parents, own: !r.get("module").is_some_and(indexes_another), columns: vec![] });
+            out.push(Table { id: r.text("id").into(), schema: r.text("s").into(), name: r.text("t").into(), bare: r.flag("bare"), parents, own: r.get("module").and_then(content).is_none_or(|text| text.is_empty()), columns: vec![] });
         }
         if let (Some(table), Some(id)) = (out.last_mut(), r.get("cid")) {
             table.columns.push(Column { id: id.into(), name: r.text("c").into(), stored: r.flag("own"), inherited: r.flag("inherited") });
         }
     }
-    // SQLite takes any table named as a virtual one's own (`docs_content`) for one, so it is that one's
-    // only as far as it goes with it.
-    let of_kind = |kind: &str| kinds.iter().filter(|(_, k)| *k == kind).map(|(id, _)| id.clone()).collect::<Vec<_>>();
-    let (virtuals, shadows) = (of_kind("virtual"), of_kind("shadow"));
-    for t in out.iter_mut().filter(|t| shadows.contains(&t.id)) {
-        t.parents = virtuals.iter().filter(|v| t.id.to_lowercase().starts_with(&format!("{}_", v.to_lowercase()))).cloned().collect();
-    }
     Ok(out)
 }
 
-/// Whether the text of a full-text table says another table holds its rows: `content='notes'`, and
-/// not `content=''`, which keeps the index alone.
-fn indexes_another(sql: &str) -> bool {
+/// The table a full-text table's text says holds its rows (`content='notes'`), in lowercase: empty for
+/// one that keeps an index alone (`content=''`), and None for one that keeps its own.
+fn content(sql: &str) -> Option<String> {
     let tokens = crate::sql::tokenize(sql, Dialect::Sqlite);
-    tokens.windows(3).any(|w| w[0].upper() == "CONTENT" && w[1].text == "=" && !unquoted(&w[2].text, Dialect::Sqlite).is_empty())
+    tokens.windows(3).find(|w| w[0].upper() == "CONTENT" && w[1].text == "=").map(|w| unquoted(&w[2].text, Dialect::Sqlite).to_lowercase())
 }
 
 /// A table dropped, or a column of one.
@@ -249,9 +244,9 @@ struct Holder {
 /// once they ran, what they don't account for there is dropped too, however they say it.
 ///
 /// SQLite changes a table by copying its rows into a new one that takes its name, so there a table
-/// dropped is still there where one its rows were [`copied`] into ends under its name, but for the
-/// columns the copy doesn't read. Which rows it copies, and what it makes of their values, is a change
-/// to rows.
+/// dropped is still there where one its rows were copied into ([`Copy`]) ends under its name, but for
+/// the columns the copy leaves out. Which rows it copies, and what it makes of a column's values, is a
+/// change to rows.
 fn read(sql: &str, d: Dialect, before: &[Table], after: Option<&[Table]>) -> Vec<Drop> {
     use crate::sql::TokenKind;
     let mut now: Vec<Holder> = before
@@ -261,9 +256,11 @@ fn read(sql: &str, d: Dialect, before: &[Table], after: Option<&[Table]>) -> Vec
         .collect();
     let (mut out, mut dropped) = (Vec::new(), Vec::new());
     let drop_of = |h: &Holder, column: Option<String>| Drop { of: h.of, column, then: (before[h.of].schema.clone(), h.name.clone(), before[h.of].bare) };
+    // The columns the table of that name ends with, which an insert that names none fills in order.
+    let end = |of: usize| after.and_then(|after| after.iter().find(|t| folded(&t.name, d) == folded(&before[of].name, d))).map(|t| t.columns.iter().filter(|c| c.stored).map(|c| folded(&c.name, d)).collect::<Vec<_>>()).unwrap_or_default();
     for s in crate::sql::split_statements(&apart(sql, d), d) {
         if let Some(copy) = (d == Dialect::Sqlite).then(|| Copy::of(&s)).flatten() {
-            let made: Vec<Holder> = now.iter().filter(|h| h.name == copy.from).map(|h| Holder { name: copy.into.clone(), of: h.of, columns: copy.holds(&h.columns), copy: true }).collect();
+            let made: Vec<Holder> = now.iter().filter(|h| h.name == copy.from).map(|h| Holder { name: copy.into.clone(), of: h.of, columns: copy.holds(&h.columns, end(h.of)), copy: true }).collect();
             for made in made {
                 match now.iter_mut().find(|h| h.copy && h.name == made.name && h.of == made.of) {
                     Some(h) => h.columns.extend(made.columns),
@@ -329,26 +326,29 @@ fn read(sql: &str, d: Dialect, before: &[Table], after: Option<&[Table]>) -> Vec
             Some(Some(t)) => out.extend(h.columns.iter().filter(|(here, _)| !t.columns.iter().any(|o| folded(&o.name, d) == *here)).map(|(_, had)| drop_of(h, Some(had.clone())))),
         }
     }
-    // A virtual table's own tables go with it, and one that holds no rows loses none.
-    let gone: BTreeSet<&str> = out.iter().filter(|x| x.column.is_none()).map(|x| before[x.of].id.as_str()).collect();
-    let goes_with = |t: &Table| t.parents.iter().any(|p| gone.contains(p.as_str()));
-    let own: Vec<bool> = out.iter().map(|x| before[x.of].own && !(d == Dialect::Sqlite && goes_with(&before[x.of]))).collect();
-    let mut own = own.into_iter();
-    out.retain(|_| own.next().unwrap_or(true));
+    out.retain(|x| before[x.of].own);
     out
 }
 
 /// A SQLite statement that copies a table's rows into another: `insert into x (a, b) select a, b from t`,
-/// or `create table x as select a, b as c from t`. The table is the one its `from` opens with, each of
-/// whose rows it reads, whatever it joins to them.
+/// or `create table x as select a, b as c from t`. The table is the one its `from` opens with, itself or
+/// through a query there or in a `with`, each of whose rows it may read, whatever it joins to them.
 struct Copy {
     into: String,
     from: String,
-    /// What each column it writes is read from: the names of the table's columns in its term, None for
-    /// every column (`*`); and the name it is written under, where the statement gives one.
-    terms: Vec<(Option<Vec<String>>, Option<String>)>,
+    terms: Vec<Term>,
     /// The columns it says it writes.
     list: Vec<String>,
+    /// Whether it makes the table it writes, whose columns take the terms' names.
+    makes: bool,
+}
+
+/// One term of a copy's `select`.
+enum Term {
+    /// Every column of the table's.
+    Every,
+    /// Another: the table's column it is, where it is one alone, and the name it is given.
+    One(Option<String>, Option<String>),
 }
 
 impl Copy {
@@ -369,7 +369,7 @@ impl Copy {
                 at
             })
             .collect();
-        let find = |from: usize, w: &str| (from..t.len()).find(|&k| depths[k] == 0 && up[k] == w);
+        let find = |from: usize, w: &str, deep: i32| (from..t.len()).take_while(|&k| depths[k] >= deep).find(|&k| depths[k] == deep && up[k] == w && !(w == "FROM" && word(k.wrapping_sub(1)) == "DISTINCT"));
         // A dotted name's last part, from token `k`.
         let last = |mut k: usize| {
             while symbol(k + 1, ".") {
@@ -377,59 +377,81 @@ impl Copy {
             }
             k
         };
-        let (into, select) = match word(0) {
-            "INSERT" | "REPLACE" => {
-                let into = last(find(0, "INTO")? + 1);
-                (into, find(into, "SELECT")?)
-            }
-            "CREATE" => {
-                let made = (find(1, "TABLE")? + 1..t.len()).find(|&k| !matches!(word(k), "IF" | "NOT" | "EXISTS"))?;
-                let into = last(made);
-                (into, find(into, "AS").map(|k| k + 1).filter(|&k| word(k) == "SELECT")?)
-            }
+        let makes = word(0) == "CREATE";
+        let into = match word(0) {
+            "INSERT" | "REPLACE" | "WITH" => last(find(0, "INTO", 0)? + 1),
+            "CREATE" => last((find(1, "TABLE", 0)? + 1..t.len()).find(|&k| !matches!(word(k), "IF" | "NOT" | "EXISTS"))?),
             _ => return None,
         };
-        let list: Vec<String> = if symbol(into + 1, "(") { (into + 2..select).take_while(|&k| !symbol(k, ")")).filter_map(name).collect() } else { vec![] };
-        let open = find(select, "FROM")?;
-        let from = last(open + 1);
+        let select = find(into, "SELECT", 0)?;
+        let list: Vec<String> = if !makes && symbol(into + 1, "(") { (into + 2..select).take_while(|&k| !symbol(k, ")")).filter_map(name).collect() } else { vec![] };
+        let open = find(select, "FROM", 0)?;
+        // The table a `from` opens with, through a query in its place or one a `with` names.
+        let mut at = open + 1;
+        let mut from = None;
+        for _ in 0..t.len() {
+            let inner = if symbol(at, "(") {
+                Some(at)
+            } else {
+                let named = name(last(at))?;
+                let with = (1..t.len()).find(|&k| name(k).as_deref() == Some(named.as_str()) && depths[k] == 0 && (matches!(word(k - 1), "WITH" | "RECURSIVE") || symbol(k - 1, ",")) && word(k + 1) == "AS" && symbol(k + 2, "("));
+                match with.filter(|&k| k + 2 < at) {
+                    Some(k) => Some(k + 2),
+                    None => {
+                        from = Some(named);
+                        None
+                    }
+                }
+            };
+            let Some(paren) = inner else { break };
+            at = find(paren + 1, "FROM", depths[paren] + 1)? + 1;
+        }
         const AFTER: &[&str] = &["WHERE", "ORDER", "GROUP", "LIMIT", "LEFT", "RIGHT", "FULL", "INNER", "OUTER", "CROSS", "NATURAL", "JOIN", "ON", "UNION", "EXCEPT", "INTERSECT", "HAVING", "WINDOW", "RETURNING", "INDEXED", "NOT"];
-        let alias = if word(from + 1) == "AS" { name(from + 2) } else { name(from + 1).filter(|_| !AFTER.contains(&word(from + 1))) };
-        let called = alias.or_else(|| name(from))?;
+        // What the terms call it: its alias, else its name.
+        let source = if symbol(open + 1, "(") { (open + 2..t.len()).find(|&k| depths[k] == 0)? } else { last(open + 1) };
+        let alias = if word(source + 1) == "AS" { name(source + 2) } else { name(source + 1).filter(|_| !AFTER.contains(&word(source + 1))) };
+        let called = alias.or_else(|| name(source));
         let start = select + 1 + usize::from(matches!(word(select + 1), "DISTINCT" | "ALL"));
         let mut terms = Vec::new();
         for term in (start..open).collect::<Vec<_>>().split(|&k| depths[k] == 0 && symbol(k, ",")) {
-            // A name with another table's before it is that table's; without one, SQLite refuses a name two hold.
-            let ours = |k: usize| !symbol(k.wrapping_sub(1), ".") || name(k - 2).as_deref() == Some(called.as_str());
-            let Some(&end) = term.last() else { continue };
-            if symbol(end, "*") && matches!(term.len(), 1 | 3) {
-                terms.push((if ours(end) { None } else { Some(vec![]) }, None));
-                continue;
-            }
-            // A function's name, a type cast to and the name the term is given are no column's.
-            let reads = term.iter().filter(|&&k| !symbol(k + 1, "(") && !symbol(k + 1, ".") && word(k - 1) != "AS" && ours(k)).filter_map(|&k| name(k)).collect();
-            let plain = matches!(term.len(), 1 | 3) && term.len() == 1 + 2 * usize::from(symbol(end.wrapping_sub(1), "."));
-            let given = term.iter().find(|&&k| depths[k] == 0 && word(k) == "AS").and_then(|&k| name(k + 1)).or_else(|| name(end).filter(|_| plain));
-            terms.push((Some(reads), given));
+            let &[first, ..] = term else { continue };
+            // Its own, or another's: without a table before it, SQLite refuses a name two tables hold.
+            let end = last(first);
+            let ours = end == first || name(end - 2) == called;
+            let rest = first + term.len() - end - 1;
+            let given = match rest {
+                0 => None,
+                1 => name(end + 1),
+                2 if word(end + 1) == "AS" => name(end + 2),
+                _ => term.iter().rev().find(|&&k| depths[k] == 0 && word(k) == "AS").and_then(|&k| name(k + 1)),
+            };
+            let alone = rest == 0 || (rest == 1 && given.is_some()) || (rest == 2 && word(end + 1) == "AS");
+            terms.push(match alone && ours {
+                true if symbol(end, "*") => Term::Every,
+                true => Term::One(name(end), given.or_else(|| name(end))),
+                false => Term::One(None, given.or_else(|| name(end).filter(|_| rest == 0))),
+            });
         }
-        Some(Copy { into: name(into)?, from: name(from)?, terms, list })
+        // The table's name may be a string, as anywhere SQLite takes one.
+        Some(Copy { into: folded(&unquoted(&t.get(into)?.text, d), d), from: from?, terms, list, makes })
     }
 
-    /// The columns written that hold one of `columns`, the table's as [`Holder::columns`] gives them.
-    fn holds(&self, columns: &[(String, String)]) -> Vec<(String, String)> {
-        let mut each: Vec<(Vec<&str>, Option<&str>)> = Vec::new();
-        for (reads, given) in &self.terms {
-            match reads {
-                Some(reads) => each.push((reads.iter().map(String::as_str).collect(), given.as_deref())),
-                None => each.extend(columns.iter().map(|(here, _)| (vec![here.as_str()], Some(here.as_str())))),
+    /// The columns written that keep one of `columns`, the table's as [`Holder::columns`] gives them:
+    /// one under its name, whatever is written there, and one that is that column alone, under any.
+    /// `end` is what the table written ends with, in order.
+    fn holds(&self, columns: &[(String, String)], end: Vec<String>) -> Vec<(String, String)> {
+        let mut each: Vec<(Option<&str>, Option<&str>)> = Vec::new();
+        for term in &self.terms {
+            match term {
+                Term::Every => each.extend(columns.iter().map(|(here, _)| (Some(here.as_str()), Some(here.as_str())))),
+                Term::One(column, given) => each.push((column.as_deref(), given.as_deref())),
             }
         }
-        let placed = self.list.len() == each.len();
+        let list = if self.list.is_empty() && !self.makes { &end } else { &self.list };
         let mut out = Vec::new();
-        for (i, (reads, given)) in each.iter().enumerate() {
-            for (here, had) in columns.iter().filter(|(here, _)| reads.contains(&here.as_str())) {
-                let to = if placed { self.list[i].as_str() } else { given.unwrap_or(here) };
-                out.push((to.to_string(), had.clone()));
-            }
+        for (i, (column, given)) in each.iter().enumerate() {
+            let Some(to) = (if list.len() == each.len() { Some(list[i].as_str()) } else { *given }) else { continue };
+            out.extend(columns.iter().filter(|(here, _)| here == to || Some(here.as_str()) == *column).map(|(_, had)| (to.to_string(), had.clone())));
         }
         out
     }
@@ -437,21 +459,28 @@ impl Copy {
 
 /// `sql`'s `drop table` and `alter table` statements on SQL Server, whose statements need no semicolon
 /// between them, and may stand in a block: each from its first word to the next statement's, or the end.
-/// Every other database's statements as they are.
+/// What a procedure's body says is said when it is called, not here. Every other database's statements
+/// as they are.
 fn apart(sql: &str, d: Dialect) -> String {
     if d != Dialect::Sqlserver {
         return sql.to_string();
     }
     const OPENS: &[&str] = &["DROP", "ALTER", "CREATE", "INSERT", "UPDATE", "DELETE", "MERGE", "TRUNCATE", "SELECT", "DECLARE", "EXEC", "EXECUTE", "IF", "BEGIN", "END", "COMMIT", "ROLLBACK", "PRINT", "THROW", "GO"];
-    let tokens = crate::sql::tokenize(sql, d);
     let mut out = String::new();
-    for (k, pair) in tokens.windows(2).enumerate().filter(|(_, w)| matches!(w[0].upper().as_str(), "DROP" | "ALTER") && w[1].upper() == "TABLE") {
-        // An action of the same `alter table` may open with a word that opens a statement too.
-        let action = |j: usize| matches!(tokens[j].upper().as_str(), "DROP" | "ALTER") && pair[0].upper() == "ALTER" && tokens.get(j + 1).is_some_and(|t| matches!(t.upper().as_str(), "COLUMN" | "CONSTRAINT" | "PERIOD" | "IF"));
-        let guard = |j: usize| tokens[j].upper() == "IF" && tokens.get(j + 1).is_some_and(|t| t.upper() == "EXISTS");
-        let end = (k + 2..tokens.len()).find(|&j| tokens[j].text == ";" || (OPENS.contains(&tokens[j].upper().as_str()) && !action(j) && !guard(j)));
-        out.push_str(&sql[pair[0].start..end.map_or(sql.len(), |j| tokens[j].start)]);
-        out.push_str(";\n");
+    for s in crate::sql::split_statements(sql, d).iter().filter(|s| !crate::sql::whole_batch(&s.tokens)) {
+        let t = &s.tokens;
+        let word = |k: usize| t.get(k).map(crate::sql::Token::upper).unwrap_or_default();
+        for k in (0..t.len()).filter(|&k| matches!(word(k).as_str(), "DROP" | "ALTER") && word(k + 1) == "TABLE") {
+            // An action of the same `alter table`, and `if exists`, open with a word that opens a statement too.
+            let within = |j: usize| match word(j).as_str() {
+                "DROP" | "ALTER" => word(k) == "ALTER" && matches!(word(j + 1).as_str(), "COLUMN" | "CONSTRAINT" | "PERIOD" | "IF"),
+                "IF" => word(j + 1) == "EXISTS",
+                _ => false,
+            };
+            let end = (k + 2..t.len()).find(|&j| t[j].text == ";" || (OPENS.contains(&word(j).as_str()) && !within(j))).unwrap_or(t.len());
+            out.push_str(&sql[t[k].start..t[end - 1].end]);
+            out.push_str(";\n");
+        }
     }
     out
 }
@@ -480,6 +509,8 @@ pub(crate) fn unstated(sql: &str, d: Dialect, before: &[Table], after: Option<&[
         let said = tables.iter().flatten().any(|table| {
             let column = x.column.as_ref().map(|c| table.iter().copied().chain([c.as_str()]).collect::<Vec<_>>());
             lines.iter().any(|line| names(line, table) || column.as_ref().is_some_and(|c| names(line, c)))
+                // One made again with none of its columns is said by them all.
+                || (x.column.is_none() && !t.columns.is_empty() && t.columns.iter().filter(|c| c.stored).all(|c| lines.iter().any(|line| names(line, &table.iter().copied().chain([c.name.as_str()]).collect::<Vec<_>>()))))
         });
         let name = [(!t.bare).then_some(&t.schema), Some(&t.name), x.column.as_ref()].into_iter().flatten().map(|p| quoted(p, d)).collect::<Vec<_>>().join(".");
         let what = format!("{} {name}", if x.column.is_some() { "column" } else { "table" });
@@ -565,6 +596,7 @@ mod tests {
         assert_eq!(reads(d, "alter table users drop constraint nick"), [""; 0]);
         assert_eq!(reads(d, "drop table if exists users\nalter table posts drop column if exists title, column key"), ["column posts.title", "column posts.key", "table users"]);
         assert_eq!(reads(d, "begin try\n  drop table users\n  commit\nend try begin catch rollback; throw; end catch"), ["table users"]);
+        assert_eq!(reads(d, "create or alter procedure tidy as begin\n  begin tran; drop table users; commit\nend"), [""; 0]);
         assert_eq!(reads(d, "alter table posts drop column title\nupdate users set email = '', nick = ''\ncommit"), ["column posts.title"]);
     }
 
@@ -603,11 +635,20 @@ mod tests {
             assert_eq!(leaves(d, &rebuilt(copy), users(&whole)), [""; 0], "{copy}");
         }
         assert_eq!(leaves(d, &rebuilt("(id, email) select id, email"), users(&whole)), ["column users.nick"]);
-        assert_eq!(leaves(d, &rebuilt("(id) select count(*)"), users(&whole)), ["column users.id", "column users.email", "column users.nick"]);
-        // A name in a term that is no column of the table's: a function's, a type's, the term's own, another table's.
-        for term in ["nick(id)", "cast(id as nick)", "id as nick", "p.nick"] {
-            let sql = rebuilt(&format!("(id, email, nick) select u.id, u.email, {term}")).replace("from users;", "from users u left join posts p on p.id = u.id;");
-            assert_eq!(leaves(d, &sql, users(&whole)), ["column users.nick"], "{term}");
+        assert_eq!(leaves(d, &rebuilt("(id) select count(*)"), users(&whole)), ["column users.email", "column users.nick"]);
+        // Under another name, only the column alone is kept: not one an expression reads or is named for,
+        // nor another table's.
+        for term in ["nick(u.id)", "cast(u.id as nick)", "u.id as nick", "p.nick", "coalesce(u.nick, u.email)", "u.nick is not null", "(select nick from posts)"] {
+            let sql = rebuilt(&format!("(id, email, handle) select u.id, u.email, {term}")).replace("from users;", "from users u left join posts p on p.id = u.id;");
+            assert_eq!(leaves(d, &sql, users(&["id", "email", "handle"])), ["column users.nick"], "{term}");
+        }
+        for term in ["nick", "u.nick", "u.nick as n", "nick n"] {
+            let sql = rebuilt(&format!("(id, email, handle) select u.id, u.email, {term}")).replace("from users;", "from users as u left join posts p on p.id = u.id;");
+            assert_eq!(leaves(d, &sql, users(&["id", "email", "handle"])), [""; 0], "{term}");
+        }
+        // The rows read through a query, as to keep one of each.
+        for copy in ["insert into _users (id, email, nick) select id, email, nick from (select *, row_number() over (partition by email order by id) as n from users) where n = 1", "with u as (select * from users where id > 0) insert into _users select id, email, nick from u", "insert into '_users' select id, lower(email) as e, email is distinct from nick from users"] {
+            assert_eq!(leaves(d, &format!("create table _users (id integer, email text, nick text); {copy}; drop table users; alter table _users rename to users;"), users(&whole)), [""; 0], "{copy}");
         }
         // Nor is a table read that the `from` doesn't open with.
         for from in ["select id, title as email, key as nick from posts where id in (select id from users)", "select p.id, u.email, u.nick from posts p join users u on u.id = p.id", "select id, users as email, key as nick from posts"] {
@@ -621,6 +662,7 @@ mod tests {
         // A column renamed with it, by the copy or beside it, and one dropped from it after.
         assert_eq!(leaves(d, &rebuilt("(id, email, handle) select id, email, nick"), users(&["id", "email", "handle"])), [""; 0]);
         assert_eq!(leaves(d, &rebuilt("(id, email, handle) select *"), users(&["id", "email", "handle"])), [""; 0]);
+        assert_eq!(leaves(d, &rebuilt("select *"), users(&["id", "email", "handle"])), [""; 0]);
         assert_eq!(leaves(d, "create table _users as select id, email, nick as handle from users; drop table users; alter table _users rename to users;", users(&["id", "email", "handle"])), [""; 0]);
         assert_eq!(leaves(d, &format!("{}alter table users rename column nick to handle;", rebuilt("(id, email, nick) select id, email, nick")), users(&["id", "email", "handle"])), [""; 0]);
         assert_eq!(leaves(d, &format!("alter table users rename column nick to handle; {}", rebuilt("(id, email, handle) select id, email, handle")), users(&["id", "email", "handle"])), [""; 0]);
@@ -636,22 +678,24 @@ mod tests {
     }
 
     #[test]
-    fn a_virtual_tables_own_tables_go_with_it() {
-        let own = |name: &str, of: &str| Table { parents: vec![of.into()], ..table(name, &["id", "block"]) };
+    fn a_full_text_table_says_whose_rows_it_holds() {
+        assert_eq!(content("create virtual table f using fts5(title, /* the text */ content = \"Notes\")").as_deref(), Some("notes"));
+        assert_eq!(content("create virtual table f using fts5(title, content='')").as_deref(), Some(""));
+        assert_eq!(content("create virtual table f using fts5(content, tokenize = 'porter')"), None);
+        // One that indexes another's rows loses none of its own.
         let mut index = table("docs", &[]);
         index.own = false;
-        // `docs_content` is the project's own, which SQLite takes for the index's by its name.
-        let before = [table("notes", &[]), own("notes_data", "public.notes"), index, own("docs_data", "public.docs"), own("docs_content", "public.docs")];
-        let lost = |after: &[usize]| {
-            let after: Vec<Table> = after.iter().map(|&i| before[i].clone()).collect();
-            unstated("", Dialect::Sqlite, &before, Some(&after), &[])
-        };
-        assert_eq!(lost(&[0, 1, 2, 3, 4]), [""; 0]);
-        assert_eq!(lost(&[2, 3, 4]), ["table notes"]);
-        assert_eq!(lost(&[0, 1, 4]), [""; 0]);
-        assert_eq!(lost(&[0, 1, 2, 3]), ["table docs_content"]);
-        assert!(indexes_another("create virtual table f using fts5(title, /* the text */ content = \"notes\")"));
-        assert!(!indexes_another("create virtual table f using fts5(content, tokenize = 'porter')") && !indexes_another("create virtual table f using fts5(title, content='')"));
+        let before = [index, table("docs_content", &["id"])];
+        assert_eq!(unstated("drop table docs;", Dialect::Sqlite, &before, Some(&before[1..]), &[]), [""; 0]);
+        assert_eq!(unstated("drop table docs; drop table docs_content;", Dialect::Sqlite, &before, Some(&[]), &[]), ["table docs_content"]);
+    }
+
+    #[test]
+    fn a_table_made_again_with_none_of_its_columns_is_said_by_them_all() {
+        let d = Dialect::Sqlite;
+        let sql = |lines: &str| format!("{lines}\ncreate table _users (a integer); drop table users; alter table _users rename to users;");
+        assert_eq!(leaves(d, &sql("-- loses data: users.id\n-- loses data: users.email\n-- loses data: users.nick"), vec![table("users", &["a"])]), [""; 0]);
+        assert_eq!(leaves(d, &sql("-- loses data: users.id\n-- loses data: users.nick"), vec![table("users", &["a"])]), ["table users"]);
     }
 
     #[test]

@@ -996,7 +996,9 @@ async fn a_protected_database_sees_each_databases_own_drops(mut p: P) {
     }
     // One SQLite rebuilds keeps its rows, whatever the file changes of them on the way.
     if p.d == Dialect::Sqlite {
-        std::fs::write(p.dir.join("migrations").join("20261027120000_loss.sql"), format!("update users set nick = 'a' where nick is null;\n{rebuilt}")).unwrap();
+        // A full-text table renamed takes its own tables with it, which are SQLite's to name.
+        let renamed = if turso { "" } else { "alter table notes rename to pages;\n" };
+        std::fs::write(p.dir.join("migrations").join("20261027120000_loss.sql"), format!("{renamed}update users set nick = 'a' where nick is null;\n{rebuilt}")).unwrap();
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
         assert_eq!(p.rows("select nick from users").await[0].text("nick"), "a");
     }
