@@ -429,7 +429,8 @@ fn snake(stem: &str) -> Option<String> {
 const SPACE: [char; 6] = [' ', '\t', '\n', '\r', '\x0c', '\x0b'];
 
 /// The statement with a sqlcommenter comment naming its file, as every language's has it
-/// (`src/sqlcommenter.ts`): at its end, or on SQLite, which names a column after its text, at its start.
+/// (`src/sqlcommenter.ts`, all held to `tests/sqlcommenter-cases.json`): at its end, or on SQLite, which names a column
+/// after its text, and ClickHouse at its start.
 fn commented(text: &str, source: &str, dialect: Dialect) -> String {
     let mut file = String::new();
     for b in source.bytes() {
@@ -441,13 +442,13 @@ fn commented(text: &str, source: &str, dialect: Dialect) -> String {
         }
     }
     let tag = format!("/*file='{file}'*/");
-    if dialect == Dialect::Sqlite {
+    if matches!(dialect, Dialect::Sqlite | Dialect::Clickhouse) {
         return format!("{tag} {text}");
     }
     let body = text.trim_end_matches(|c| c == ';' || SPACE.contains(&c));
     let semicolon = if text[body.len()..].contains(';') { ";" } else { "" };
     // A line comment on the last line would take the tag in.
-    let line = if body.lines().last().is_some_and(|last| last.contains("--")) { "\n" } else { " " };
+    let line = if body.lines().last().is_some_and(|last| last.contains("--") || last.contains('#')) { "\n" } else { " " };
     format!("{body}{line}{tag}{semicolon}")
 }
 
@@ -521,11 +522,13 @@ mod tests {
     }
 
     #[test]
-    fn a_statement_ends_with_its_file_s_name_as_every_language_s_does() {
-        let pg = |text: &str| commented(text, "queries/get user's.sql", Dialect::Postgres);
-        assert_eq!(pg("select 1;\n"), "select 1 /*file='queries%2Fget%20user\\'s.sql'*/;");
-        assert_eq!(pg("select 1 -- one"), "select 1 -- one\n/*file='queries%2Fget%20user\\'s.sql'*/");
-        assert_eq!(commented("select 1", "q.sql", Dialect::Sqlite), "/*file='q.sql'*/ select 1");
+    fn a_statement_names_its_file_as_every_language_s_does() {
+        let cases = std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../tests/sqlcommenter-cases.json")).unwrap();
+        for case in items(&serde_json::from_str::<Value>(&cases).unwrap()["cases"]) {
+            let text = |key: &str| case[key].as_str().unwrap_or_default();
+            let dialect = [Dialect::Mysql, Dialect::Sqlite, Dialect::Sqlserver, Dialect::Clickhouse].into_iter().find(|d| d.name() == text("dialect")).unwrap_or(Dialect::Postgres);
+            assert_eq!(commented(text("sql"), text("file"), dialect), text("sent"), "{}", text("why"));
+        }
     }
 
     #[test]
