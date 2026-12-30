@@ -1,0 +1,1 @@
+select json_build_object('n', case when exists (select 1 from posts where author_id = p.id) then p.id else 0 end, 'count', count(*)) as j from people p group by case when exists (select 1 from posts where author_id = p.id) then p.id else 0 end

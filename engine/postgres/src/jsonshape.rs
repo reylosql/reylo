@@ -105,6 +105,8 @@ pub struct Plan {
     /// is a Postgres array: an array's type says nothing of how many dimensions it has, and either
     /// function is how a statement reads one of several.
     pub written: Vec<Vec<usize>>,
+    /// Per probe, whether it reads several values.
+    pub shared: Vec<bool>,
 }
 
 impl Plan {
@@ -157,9 +159,11 @@ pub struct Resolved {
 /// Read one rewritten statement's JSON constructors. Nothing runs against the database here;
 /// the probes come back as text for the build to describe. With `edited`, an object a jsonb `||` or
 /// `-` edits ([`edits`]), or whose null keys are left out ([`stripped_arg`], `ABSENT ON NULL`), is
-/// read as the object it makes, and without, as the one value it is ([`holds_edit`]).
-pub fn plan(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, edited: bool) -> Plan {
-    crate::stack::run(|| plan_with(sql, dialect, trust, columns, edited, false))
+/// read as the object it makes, and without, as the one value it is ([`holds_edit`]). Values that read
+/// the same rows share a probe, or with `apart` each has one of its own, for where the server refuses
+/// one they share: one value it can't read there costs the others their types.
+pub fn plan(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, edited: bool, apart: bool) -> Plan {
+    crate::stack::run(|| plan_with(sql, dialect, trust, columns, edited, apart, false))
 }
 
 /// Whether `sql` may hold an edit of an object ([`plan`]), which reads its shapes twice: without the
@@ -307,16 +311,16 @@ pub fn probes_ahead(sql: &str) -> Vec<Probe> {
 }
 
 fn probes_ahead_here(sql: &str) -> Vec<Probe> {
-    let plan = |edited| plan_with(sql, Dialect::Postgres, &Trust::default(), &Columns::default(), edited, true);
+    let plan = |edited| plan_with(sql, Dialect::Postgres, &Trust::default(), &Columns::default(), edited, false, true);
     let edited = holds_edit(sql).then(|| plan(true));
     std::iter::once(plan(false)).chain(edited).flat_map(|p| p.statements().cloned().collect::<Vec<_>>()).collect()
 }
 
-fn plan_with(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, edited: bool, ahead: bool) -> Plan {
-    kept_beside("jsonshape::plan", sql, &(dialect, trust.clone(), columns.clone(), edited, ahead), || plan_here(sql, dialect, trust, columns, edited, ahead)).as_ref().clone()
+fn plan_with(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, edited: bool, apart: bool, ahead: bool) -> Plan {
+    kept_beside("jsonshape::plan", sql, &(dialect, trust.clone(), columns.clone(), edited, apart, ahead), || plan_here(sql, dialect, trust, columns, edited, apart, ahead)).as_ref().clone()
 }
 
-fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, edited: bool, ahead: bool) -> Plan {
+fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, edited: bool, apart: bool, ahead: bool) -> Plan {
     let Ok(parsed) = crate::stack::view(sql) else { return Plan::default() };
     let version = parsed.protobuf.version;
     let Some(top) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) else {
@@ -362,7 +366,7 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, edit
     let lockstep = crate::infer::targets_lockstep(top, targets, statement, dialect, trust);
     let rows = Rows::of(top);
     let two_rows = rows.as_ref().is_some_and(|rows| rows.names_one(targets));
-    let mut builder = Builder { stack: vec![Frame { nonempty, windows, lockstep, ..Frame::new(0, from, filter) }], dialect, trust, columns, withs, rows, edited, ahead, next_ctx: 0, drafts: Vec::new(), groups: group.into_iter().map(|g| (0, g)).collect(), opened: HashMap::new(), in_aggregate: 0, grouping_sets, under_aggregate: false, branches: if two_rows { 0 } else { crate::branches::MAX }, laterals: 0, fields, untested };
+    let mut builder = Builder { stack: vec![Frame { nonempty, windows, lockstep, ..Frame::new(0, from, filter) }], dialect, trust, columns, withs, rows, edited, apart, ahead, next_ctx: 0, drafts: Vec::new(), groups: group.into_iter().map(|g| (0, g)).collect(), opened: HashMap::new(), in_aggregate: 0, grouping_sets, under_aggregate: false, branches: if two_rows { 0 } else { crate::branches::MAX }, laterals: 0, fields, untested };
     let mut columns: Vec<(usize, Shape)> = Vec::new();
     for (place, target) in targets.iter().enumerate() {
         let Some(NodeEnum::ResTarget(rt)) = target.node.as_ref() else { continue };
@@ -414,8 +418,9 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, edit
         .collect();
     let held = builder.drafts.iter().map(|d| d.held).collect();
     let plain = builder.drafts.iter().map(|d| Some(probe(&Draft { filter: d.plain.clone()?, ..d.clone() }))).collect();
+    let shared = builder.drafts.iter().map(|d| d.items.len() > 1).collect();
     let (unsure, written) = builder.drafts.into_iter().map(|d| (d.unsure, d.written)).unzip();
-    Plan { columns, probes, present, held, plain, unsure, written }
+    Plan { columns, probes, present, held, plain, unsure, written, shared }
 }
 
 /// Turn one shape plus its probes' describes into the column's type.
@@ -664,6 +669,8 @@ struct Builder<'a> {
     edited: bool,
     /// Planning ahead of the columns: every probe they could allow is drafted.
     ahead: bool,
+    /// Whether each value has a probe of its own ([`plan`]).
+    apart: bool,
     next_ctx: usize,
     drafts: Vec<Draft>,
     /// For each query that groups or aggregates, by its context id, its GROUP BY (empty for one
@@ -1547,13 +1554,14 @@ impl Builder<'_> {
         let depth = self.stack.len() - 1;
         let inline = crate::infer::windows_inline(expr, &self.stack[depth].windows);
         let (named, expr) = (expr, inline.as_ref().unwrap_or(expr));
-        // EXISTS is true or false whatever its subquery reads: a placeholder, or a row no probe has.
-        let expr = &without_exists(expr);
+        // EXISTS is true or false whatever its subquery reads, a placeholder or a RETURNING's old and new
+        // rows included, which no probe has.
+        let told = (self.rows.is_some() || contains_param(expr)).then(|| without_exists(expr));
+        let expr = told.as_ref().unwrap_or(expr);
         // A probe binds nothing, so an expression reading a placeholder cannot go in one, nor can one
-        // that calls a function over a window in a place none is written in, nor one whose subquery reads
-        // a RETURNING's old or new row. `x IN (SELECT …)` is true or false like EXISTS, or NULL.
-        let unread = |rows: &Rows| qualifiers(&rows.rewrite(expr, &|name| self.no_column(name)).0).iter().any(|name| rows.whole(name).is_some());
-        if contains_param(expr) || (!self.stack[depth].windows.is_empty() && names_window(expr)) || self.rows.as_ref().is_some_and(unread) {
+        // that calls a function over a window in a place none is written in. `x IN (SELECT …)` is true or
+        // false like EXISTS, or NULL.
+        if contains_param(expr) || (!self.stack[depth].windows.is_empty() && names_window(expr)) {
             return if tests_subquery(expr) { force_nullable(self.leaf(&exists_nothing())) } else { Shape::Unknown };
         }
         // An expression of a query's own outside its aggregates' arguments may aggregate, so it
@@ -1566,9 +1574,8 @@ impl Builder<'_> {
             let mut draft = Draft { grouped, aggregates, held, ..self.drafted(&read_over, None, given) };
             // A bare name the probe over this FROM alone would read as something else is read over
             // this FROM and every one around it, as one: a column there is a column before an item's
-            // row, as in the statement. So is a value that names an item of one around, apart from
-            // those read over this FROM alone, whose bare names two items may show there.
-            if self.renamed_in_probe(expr, depth) || (draft.wider.is_some() && self.reads_around(expr, depth)) {
+            // row, as in the statement.
+            if self.renamed_in_probe(expr, depth) {
                 draft.from = draft.wider.take()?;
                 draft.widened = true;
             }
@@ -1584,7 +1591,7 @@ impl Builder<'_> {
         // may read the FROMs around its query too ([`Draft::wider`]), whose names the GROUP BY may then
         // read otherwise, or which the value may read a column of. There it has a probe of its own, so
         // that it costs no other value its type; anywhere else its probe carries the GROUP BY.
-        if wanted.aggregates && !grouped && self.reads_beside_aggregates(expr) && (wanted.wider.is_some() || wanted.widened || !self.groups.contains_key(self.opened.get(&wanted.ctx).unwrap_or(&wanted.ctx))) {
+        if wanted.aggregates && !grouped && self.reads_beside_aggregates(expr) && (wanted.wider.is_some() || !self.groups.contains_key(self.opened.get(&wanted.ctx).unwrap_or(&wanted.ctx))) {
             wanted.ctx = self.apart(wanted.ctx);
         }
         // A RETURNING's old and new rows are no relation a probe can select from: the expression
@@ -1595,7 +1602,7 @@ impl Builder<'_> {
             None => (expr.clone(), false),
         };
         // Values whose probes would read the same FROM, narrowed the same way, share one.
-        let probe = match self.drafts.iter().position(|d| d.shares(&wanted)) {
+        let probe = match self.drafts.iter().position(|d| !self.apart && d.shares(&wanted)) {
             Some(i) => i,
             None => self.push_draft(wanted),
         };
@@ -1699,20 +1706,6 @@ impl Builder<'_> {
         // An aggregate's FILTER reads the same FROM again, which is no FROM around it.
         let around: Vec<Level> = self.stack[..at].iter().zip(&self.withs).filter(|(f, _)| f.from != *from).map(|(f, withs)| Level::of(&f.from, withs, self.columns)).collect();
         names.iter().any(|n| !here.shows(n) && around.iter().any(|l| !l.lacks(n)))
-    }
-
-    /// Whether `expr` qualifies a name by an item of a FROM around the one at `at`, and by none of that
-    /// FROM's own (`p.id` in a subquery over `posts`), which a probe over that FROM alone cannot read.
-    fn reads_around(&self, expr: &Node, at: usize) -> bool {
-        if at == 0 || self.stack[at].from.is_empty() {
-            return false;
-        }
-        let names = qualifiers(expr);
-        let level = |at: usize| Level::of(&self.stack[at].from, &self.withs[at], self.columns);
-        !names.is_empty() && {
-            let (here, around): (Level, Vec<Level>) = (level(at), (0..at).map(level).collect());
-            names.iter().any(|name| here.names(name) == Some(false) && around.iter().any(|l| l.names(name) == Some(true)))
-        }
     }
 
     /// Whether `expr` is a bare name that is no column but the whole row of an item whose row is of
@@ -3333,25 +3326,6 @@ fn tests_subquery(expr: &Node) -> bool {
     }
 }
 
-/// The first name of each qualified one in an expression, its subqueries' included.
-fn qualifiers(expr: &Node) -> Vec<String> {
-    fn walk(v: &Value, out: &mut Vec<String>) {
-        match v {
-            Value::Object(map) => map.iter().for_each(|(key, child)| match child.get("fields").and_then(Value::as_array) {
-                Some(fields) if key == "ColumnRef" => out.extend(fields.first().filter(|_| fields.len() > 1).and_then(|f| f.pointer("/node/String/sval")?.as_str()).map(String::from)),
-                _ => walk(child, out),
-            }),
-            Value::Array(items) => items.iter().for_each(|i| walk(i, out)),
-            _ => {}
-        }
-    }
-    let mut out = Vec::new();
-    if let Ok(tree) = serde_json::to_value(expr) {
-        walk(&tree, &mut out);
-    }
-    out
-}
-
 /// Whether an expression calls a function over a window by a name, outside its subqueries, whose
 /// windows are their own.
 fn names_window(expr: &Node) -> bool {
@@ -3375,7 +3349,7 @@ mod tests {
 
     fn shapes(sql: &str) -> Plan {
         let columns: Columns = [("users", vec!["id", "email", "name", "doc"]), ("posts", vec!["id", "author_id", "title", "body"]), ("comments", vec!["id", "post_id", "body", "created_at"])].into_iter().collect();
-        plan(sql, Dialect::Postgres, &Trust::default(), &columns, false)
+        plan(sql, Dialect::Postgres, &Trust::default(), &columns, false, false)
     }
 
     #[test]
@@ -3528,7 +3502,7 @@ mod tests {
         // A drafted FROM may hold that query's, whose aggregate the GROUP BY beside it never groups.
         let columns: Columns = [("posts", vec!["id", "author_id", "title", "body"])].into_iter().collect();
         let drafted = Trust { drafted: Some(false), ..Trust::default() };
-        let drafted = plan("SELECT jsonb_build_object('titles', (SELECT jsonb_agg(p.title))) AS o FROM posts p GROUP BY p.author_id", Dialect::Postgres, &drafted, &columns, false);
+        let drafted = plan("SELECT jsonb_build_object('titles', (SELECT jsonb_agg(p.title))) AS o FROM posts p GROUP BY p.author_id", Dialect::Postgres, &drafted, &columns, false, false);
         assert!(matches!(&drafted.columns[0].1, Shape::Object { fields, .. } if matches!(fields[0].1, Shape::Array { non_null: false, .. })), "{:?}", drafted.columns);
     }
 
@@ -3591,15 +3565,17 @@ mod tests {
         // In a subquery it may read a column of the query around, which the subquery's GROUP BY does not
         // hold, so it has a probe of its own there too.
         let p = shapes("SELECT (SELECT jsonb_build_object('n', count(*), 'sums', jsonb_agg(max(c.id) + p.id) OVER (), 'top', jsonb_agg(max(c.id)) OVER ()) FROM comments c GROUP BY c.post_id LIMIT 1) AS o FROM posts p");
-        assert_eq!(p.probes.iter().map(|q| q.sql.as_str()).collect::<Vec<_>>(), ["SELECT count(*) AS a0 FROM comments c GROUP BY c.post_id", "SELECT max(c.id) + p.id AS a0 FROM posts p, comments c GROUP BY c.post_id", "SELECT max(c.id) AS a0 FROM comments c"]);
+        assert_eq!(p.probes.iter().map(|q| q.sql.as_str()).collect::<Vec<_>>(), ["SELECT count(*) AS a0 FROM comments c GROUP BY c.post_id", "SELECT max(c.id) + p.id AS a0 FROM comments c GROUP BY c.post_id", "SELECT max(c.id) AS a0 FROM comments c"]);
     }
 
-    /// A value that names an item of a FROM around its query is read over both, apart from the query's own
-    /// values: beside them a bare name both FROMs show, as `id`, would be refused, and cost each its type.
+    /// Beside another's, a value the server refuses costs both their types: apart, each has a probe.
     #[test]
-    fn a_value_of_a_from_around_is_probed_apart() {
-        let p = shapes("SELECT (SELECT jsonb_agg(jsonb_build_object('id', id, 'team', p.name, 'in', p.id IN (SELECT author_id FROM posts), 'title', c.title)) FROM comments c) AS j FROM people p");
-        assert_eq!(p.probes.iter().map(|q| q.sql.as_str()).collect::<Vec<_>>(), ["SELECT id AS a0, c.title AS a1 FROM comments c", "SELECT p.name AS a0, p.id IN (SELECT author_id FROM posts) AS a1 FROM people p, comments c"]);
+    fn values_are_probed_apart_after_a_refusal() {
+        let sql = "SELECT (SELECT jsonb_agg(jsonb_build_object('id', id, 'name', u.name)) FROM comments c) AS j FROM users u";
+        let columns: Columns = [("users", vec!["id", "name"]), ("comments", vec!["id"])].into_iter().collect();
+        let probes = |apart: bool| plan(sql, Dialect::Postgres, &Trust::default(), &columns, false, apart).probes.into_iter().map(|p| p.sql).collect::<Vec<_>>();
+        assert_eq!(probes(false), ["SELECT id AS a0, u.name AS a1 FROM comments c"]);
+        assert_eq!(probes(true), ["SELECT id AS a0 FROM comments c", "SELECT u.name AS a0 FROM comments c"]);
     }
 
     #[test]
@@ -3620,7 +3596,7 @@ mod tests {
         // grouped by its GROUP BY, and in a probe apart from the subquery's bare column.
         assert_eq!(
             probes("SELECT (SELECT jsonb_build_object('title', p.title, 'name', max(u.name)) FROM posts p GROUP BY p.title LIMIT 1) AS j FROM users u"),
-            vec!["SELECT p.title AS a0 FROM posts p", "SELECT max(u.name) AS a0 FROM users u, posts p"]
+            vec!["SELECT p.title AS a0 FROM posts p", "SELECT max(u.name) AS a0 FROM posts p"]
         );
         // Inside a subquery that groups, every group has a row.
         let p = shapes("SELECT (SELECT jsonb_build_object('titles', jsonb_agg(p.title)) FROM users u JOIN posts p ON p.author_id = u.id GROUP BY u.id LIMIT 1) AS j");
@@ -3916,7 +3892,7 @@ mod tests {
         assert!(!whole("SELECT to_jsonb(p) AS o FROM posts p"));
         // A user's function of an aggregate's name is not one.
         let trust = Trust { shadowed: ["count".to_string()].into_iter().collect(), ..Trust::default() };
-        let p = plan("SELECT json_build_object('n', (SELECT count(*) FROM posts)) AS o FROM users u", Dialect::Postgres, &trust, &Columns::default(), false);
+        let p = plan("SELECT json_build_object('n', (SELECT count(*) FROM posts)) AS o FROM users u", Dialect::Postgres, &trust, &Columns::default(), false, false);
         let Shape::Object { fields, .. } = &p.columns[0].1 else { panic!() };
         assert!(matches!(fields[0].1, Shape::Nullable(_)));
     }
@@ -4075,15 +4051,15 @@ mod tests {
             "SELECT jsonb_agg_strict(u.name) AS o FROM users u",
             "SELECT jsonb_object_agg(u.id, u.name) AS o FROM users u",
         ] {
-            assert!(leaf(&plan(sql, Dialect::Postgres, &trust, &columns, false)), "{sql}");
+            assert!(leaf(&plan(sql, Dialect::Postgres, &trust, &columns, false, false)), "{sql}");
         }
         // SQL/JSON's aggregate is the built-in by its oid, whatever a user defined of its name.
         for sql in ["SELECT JSON_ARRAYAGG(u.name) AS o FROM users u", "SELECT JSON_ARRAYAGG(u.name NULL ON NULL RETURNING jsonb) AS o FROM users u"] {
-            assert!(matches!(plan(sql, Dialect::Postgres, &trust, &columns, false).columns[0].1, Shape::Array { .. }), "{sql}");
+            assert!(matches!(plan(sql, Dialect::Postgres, &trust, &columns, false, false).columns[0].1, Shape::Array { .. }), "{sql}");
         }
         assert!(crate::infer::postgres_function_names().contains(&"jsonb_agg_strict"));
         // The subquery is one row by an aggregate only where the name is the built-in's.
-        let p = plan("SELECT json_build_object('o', (SELECT coalesce(json_agg(u.name), '[]') FROM users u)) AS o", Dialect::Postgres, &trust, &columns, false);
+        let p = plan("SELECT json_build_object('o', (SELECT coalesce(json_agg(u.name), '[]') FROM users u)) AS o", Dialect::Postgres, &trust, &columns, false, false);
         assert!(matches!(&p.columns[0].1, Shape::Object { fields, .. } if matches!(fields[0].1, Shape::Nullable(_))), "{:?}", p.columns);
         assert!(crate::infer::postgres_function_names().contains(&"jsonb_build_object"));
         // So is a cast to a type of JSON's name in another schema: what it holds is that type's.
@@ -4625,7 +4601,7 @@ mod tests {
     /// The shapes with the statement's edits of objects read ([`holds_edit`]).
     fn edited(sql: &str) -> Plan {
         let columns: Columns = [("users", vec!["id", "email", "name", "doc"]), ("posts", vec!["id", "author_id", "title", "body"])].into_iter().collect();
-        plan(sql, Dialect::Postgres, &Trust::default(), &columns, true)
+        plan(sql, Dialect::Postgres, &Trust::default(), &columns, true, false)
     }
 
     #[test]
@@ -4702,7 +4678,7 @@ mod tests {
             ("to_jsonb", "SELECT to_jsonb(u) - 'doc' AS o FROM users u"),
         ] {
             let trust = Trust { shadowed: [name.to_string()].into_iter().collect(), ..Trust::default() };
-            let p = plan(sql, Dialect::Postgres, &trust, &columns, true);
+            let p = plan(sql, Dialect::Postgres, &trust, &columns, true, false);
             assert!(p.columns.is_empty(), "{name}: {sql}: {:?}", p.columns);
         }
         // An edit is a value a choice may take, where the edits are read.
@@ -4881,7 +4857,7 @@ mod tests {
         // A name a user has also defined may be theirs.
         let trust = Trust { shadowed: ["jsonb_strip_nulls".to_string()].into_iter().collect(), ..Trust::default() };
         let columns: Columns = [("users", vec!["id", "name"])].into_iter().collect();
-        assert!(plan("SELECT jsonb_strip_nulls(jsonb_build_object('id', u.id)) AS o FROM users u", Dialect::Postgres, &trust, &columns, false).columns.is_empty());
+        assert!(plan("SELECT jsonb_strip_nulls(jsonb_build_object('id', u.id)) AS o FROM users u", Dialect::Postgres, &trust, &columns, false, false).columns.is_empty());
     }
 
     #[test]
