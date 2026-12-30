@@ -4,10 +4,10 @@
 /** How the Rust value `v` a column gave goes into a parameter of its type, where that isn't `v.clone()`. */
 export type Pass = { param?: string; member?: string; element?: string };
 /**
- * A type and its values. `check` is its column's, `text` the text MySQL compares two values of it by, and a
- * `readOnly` one is a parameter of plain text, which says nothing of the type.
+ * A type and its values. `check` is its column's, `text` the text MySQL compares two values of it by, and
+ * `without` the places SQLite takes the value as plain text, which says nothing of its type.
  */
-export type Case = { type: string; values: string[]; pass?: Pass; check?: string; text?: string; readOnly?: true };
+export type Case = { type: string; values: string[]; pass?: Pass; check?: string; text?: string; without?: ("param" | "member")[] };
 
 const everyByte = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0")).join("");
 /** Text is borrowed in a parameter, and owned in a row. */
@@ -15,7 +15,7 @@ const text: Pass = { param: "&v" };
 /** Each statement has an enum of its own. */
 const cast: Pass = { param: "Enum::cast(v)", member: "Enum::cast(v)", element: "Enum::cast(v)" };
 /** The statement reads the parameter as text, whatever the column it came from lists. */
-const label: Pass = { param: "Enum::label(&v)", member: "Enum::label(&v).to_string()", element: "Enum::label(&v).to_string()" };
+const label: Pass = { param: "Enum::label(v)", member: "Enum::label(v).to_string()" };
 
 export const postgres: Record<string, Case> = {
   numeric: { type: "numeric", values: ["0", "-0.10", "1234567890123456.123456789012", "79228162514264337593543950335", "79228162514264337593543950336", "1e-28", "1e-29", "0.1234567890123456789012345678", "0.12345678901234567890123456789", "1.500", "NaN", "Infinity", "-Infinity", "1e400"] },
@@ -151,13 +151,13 @@ export const sqlite: Record<string, Case> = {
   text: { type: "text", values: ["''", "'é😀'"], pass: text },
   blob: { type: "blob", values: ["x''", "x'00ff'"] },
   boolean: { type: "boolean", values: ["1", "0", "5"] },
-  date: { type: "date", values: ["'2026-12-29'", "'0001-01-01'", "20000", "'nope'"], readOnly: true },
-  time: { type: "time", values: ["'12:34'", "'23:59:59.999999'", "'24:00:00'"], readOnly: true },
-  datetime: { type: "datetime", values: ["'2026-12-29 12:00:00'", "'2026-12-29T12:00:00.123456Z'", "1797843600"], readOnly: true },
-  timestamp: { type: "timestamp", values: ["'2026-12-29 12:00:00'"], readOnly: true },
-  timestamptz: { type: "timestamptz", values: ["'2026-12-29T18:37:47+01:00'", "'2026-12-29 12:00:00'"], readOnly: true },
-  uuid_bytes: { type: "uuid", check: "typeof(v) = 'blob'", values: ["x'019a6b2c3d4e7f809a1b2c3d4e5f6071'"] },
-  uuid_text: { type: "uuid", check: "typeof(v) = 'text'", values: ["'019a6b2c-3d4e-7f80-9a1b-2c3d4e5f6071'"], readOnly: true },
-  text_list: { type: "text", check: "v in ('a', 'b')", values: ["'a'"], pass: cast },
+  date: { type: "date", values: ["'2026-12-29'", "'0001-01-01'", "20000", "'nope'"], without: ["param", "member"] },
+  time: { type: "time", values: ["'12:34'", "'23:59:59.999999'", "'24:00:00'"], without: ["param", "member"] },
+  datetime: { type: "datetime", values: ["'2026-12-29 12:00:00'", "'2026-12-29T12:00:00.123456Z'", "1797843600"], without: ["param", "member"] },
+  timestamp: { type: "timestamp", values: ["'2026-12-29 12:00:00'"], without: ["param", "member"] },
+  timestamptz: { type: "timestamptz", values: ["'2026-12-29T18:37:47+01:00'", "'2026-12-29 12:00:00'"], without: ["param", "member"] },
+  uuid_bytes: { type: "uuid", check: "typeof(v) = 'blob'", values: ["x'019a6b2c3d4e7f809a1b2c3d4e5f6071'"], without: ["member"] },
+  uuid_text: { type: "uuid", check: "typeof(v) = 'text'", values: ["'019a6b2c-3d4e-7f80-9a1b-2c3d4e5f6071'"], without: ["param", "member"] },
+  text_list: { type: "text", check: "v in ('a', 'b')", values: ["'a'"], pass: { ...label, param: cast.param } },
   json: { type: "text", check: "json_valid(v)", values: [`'{"a": 1.0}'`], pass: text },
 };

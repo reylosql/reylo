@@ -78,8 +78,8 @@ for (const [k, c] of Object.entries(cases)) {
     add("json", `select jsonb_build_object('v', v) as doc, jsonb_build_object('v', v)::text as text from t_${k} where id = :id::int`);
   } else {
     add("column", `select v from t_${k} where id = :id`);
-    if (!c.readOnly) add("param", `insert into w_${k} (v) values (:v)`);
-    if (!c.readOnly) add("member", `insert into w_${k} (v) select v from :input::row(v ${c.type} not null)`);
+    if (!c.without?.includes("param")) add("param", `insert into w_${k} (v) values (:v)`);
+    if (!c.without?.includes("member")) add("member", `insert into w_${k} (v) select v from :input::row(v ${c.type} not null)`);
     if (dialect === "mysql") add("json", `select json_object('v', v) as doc from t_${k} where id = :id`);
   }
 }
