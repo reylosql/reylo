@@ -58,6 +58,8 @@ export type ResolvedProject = {
   cache: string;
   /** Never fall back to analyses that couldn't be checked against a live database. */
   requireLive: boolean;
+  /** Whether every type is read from `reylo/.cache/` and the database never asked: `REYLO_OFFLINE` is on, whose reading leaves `url` undefined. */
+  offline: boolean;
   dialect: Dialect;
   /** Whether a parameter the statement does not type is an error rather than `unknown`: true unless the file says `allow_untyped_params: true`. */
   strictParams: boolean;
@@ -94,7 +96,7 @@ export type ResolvedProject = {
   schemaDeclared: boolean;
   /** That the file sets `url`, which Reylo does not read, and no `direct_url`: said once per project, never an error. */
   notice: string | undefined;
-  /** What the project is told when it has no connection: where to set one. */
+  /** What a statement with no analysis is told when the project has no connection: where to set one, or that the build is offline. */
   missingUrl: string;
 };
 
@@ -644,6 +646,15 @@ function commandOutput(command: string, file: string, cwd: string, env: Record<s
 export const ANALYSIS_URL = "REYLO_ANALYSIS_URL";
 
 /**
+ * Whether `REYLO_OFFLINE` has a build read `reylo/.cache/` alone and never the database: 1, or true in
+ * any case, as a Rust build reads it (`offline` in engine/native/src/project.rs). Only the process
+ * environment sets it, never a `.env` file.
+ */
+function offlineSwitch(env: Record<string, string | undefined>): boolean {
+  return env.REYLO_OFFLINE === "1" || env.REYLO_OFFLINE?.toLowerCase() === "true";
+}
+
+/**
  * The project the directory `from` belongs to. `engine` reads the project file: any database's engine does
  * (src/engine.ts, `anyEngine`), and where reylo has none to run a project file is the project's error.
  * With `urlGiven`, a caller has named its own database, so the project's connection is left unread,
@@ -741,14 +752,16 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, bas
   // The env files it read, and where the project file is or would go, so a .env elsewhere shows why it was not read.
   const read = envFiles.map(shown);
   const files = read.length ? `, ${read.length > 1 ? `${read.slice(0, -1).join(", ")} or ` : ""}${read.at(-1)}` : "";
-  const missingUrl = urlAlone
+  const noUrl = urlAlone
     ? `No database URL: ${shown(file!)} sets url, which Reylo does not read; set direct_url there, or DATABASE_URL in the environment${files}.${hint(["DATABASE_URL"])}`
     : `No database URL: set DATABASE_URL in the environment${files}, or "direct_url" in ${shown(file ?? join(root, PROJECT_FILE))}.${hint(["DATABASE_URL"])}`;
   // Inside `reylo migrate deploy --dry-run -- <command>`, every analysis the command runs reads the
   // shadow database it runs on, which it names in REYLO_ANALYSIS_URL. The migrations' own commands
   // never read it, so a deploy inside that command still reaches the project's database.
   const shadow = given ? undefined : env[ANALYSIS_URL] || undefined;
-  const written = given || shadow ? undefined : config.direct_url;
+  // Offline the project's own is left unread too, so that no command in it runs.
+  const offline = !given && !shadow && offlineSwitch(env);
+  const written = given || shadow || offline ? undefined : config.direct_url;
   let refreshUrl: (() => string | undefined) | undefined;
   if (written !== undefined) {
     const missing: string[] = [];
@@ -808,7 +821,7 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, bas
   } else if (options.url) {
     url = options.url.value;
     urlSource = options.url.source;
-  } else if (!given) {
+  } else if (!given && !offline) {
     const hit = lookup("DATABASE_URL");
     url = hit?.value;
     if (hit) urlSource = hit.source;
@@ -832,9 +845,15 @@ export function resolveProject(engine: Pick<Engine, "call"> | MissingEngine, bas
   const cache = join(resolve(root, (typeCheckReads("dir") ? config.dir : undefined) ?? "reylo"), ".cache");
   const cached = url ? [] : cachedDialects(cache);
   if (cached.length === 1) dialect = cached[0];
+  // Of several, the one the URL left unread names.
+  else if (offline) dialect = dialectOf(config.direct_url ?? lookup("DATABASE_URL")?.value ?? "");
   const live = env.REYLO_REQUIRE_LIVE;
   if (live !== undefined && live !== "0" && live !== "1") error ??= "REYLO_REQUIRE_LIVE must be 0 or 1.";
-  return { file, root, package: own ?? root, cache, requireLive: live === "1", dialect: dialect ?? "postgres", strictParams: !(config.allow_untyped_params ?? false), allowNestedArrays: config.allow_nested_arrays ?? false, brandIds: config.js?.brand_ids ?? true, sqlcommenter: config.sqlcommenter ?? true, codecs: config.js?.codecs ?? {}, url, urlSource, refreshUrl, watched, error, unread, ...(config.migrate?.exclude !== undefined && { exclude: config.migrate.exclude }), schemaDeclared: config.migrate?.schema !== undefined, notice, missingUrl, need };
+  if (offline && live === "1") error ??= "REYLO_REQUIRE_LIVE=1 conflicts with REYLO_OFFLINE: unset the offline switch to check the database.";
+  const missingUrl = offline
+    ? `Offline (REYLO_OFFLINE in the environment), and ${relative(root, cache).replaceAll("\\", "/")} has no analysis of this statement: build once where the database can be reached, with offline builds off`
+    : noUrl;
+  return { file, root, package: own ?? root, cache, requireLive: live === "1", offline, dialect: dialect ?? "postgres", strictParams: !(config.allow_untyped_params ?? false), allowNestedArrays: config.allow_nested_arrays ?? false, brandIds: config.js?.brand_ids ?? true, sqlcommenter: config.sqlcommenter ?? true, codecs: config.js?.codecs ?? {}, url, urlSource, refreshUrl, watched, error, unread, ...(config.migrate?.exclude !== undefined && { exclude: config.migrate.exclude }), schemaDeclared: config.migrate?.schema !== undefined, notice, missingUrl, need };
 }
 
 /**

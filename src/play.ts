@@ -134,7 +134,8 @@ function pageDir(cwd: string): string | undefined {
 
 /** The project's database, the one its type check reads; a project that names none is refused. */
 async function openBackend(cwd: string, env: Record<string, string | undefined>): Promise<Backend> {
-  const session = await Session.open(cwd, env);
+  // It types what is written as it is written, which no cache holds, so an offline build's switch says nothing here.
+  const session = await Session.open(cwd, { ...env, REYLO_OFFLINE: undefined });
   const { project } = session;
   if (project.error || !project.url) {
     await session.close();

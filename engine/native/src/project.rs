@@ -108,6 +108,12 @@ pub struct Project {
 /// command's analyses alone (`reylo_migrate::commands::ANALYSIS_URL`).
 pub const ANALYSIS_URL: &str = "REYLO_ANALYSIS_URL";
 
+/// What a build with the switch `name` on ([`Project::offline`]) says of a statement `cache` holds no analysis of.
+#[doc(hidden)]
+pub fn missing_offline(name: &str, cache: &str) -> String {
+    format!("Offline ({name} in the environment), and {cache} has no analysis of this statement: build once where the database can be reached, with offline builds off")
+}
+
 /// Whether `dir` is the home directory, `HOME` (`USERPROFILE` on Windows), as written or with its links resolved, since the working directory has them resolved.
 pub fn is_home(dir: &Path, env: &HashMap<String, String>) -> bool {
     let home = env.get(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).filter(|h| !h.is_empty()).map(PathBuf::from);
@@ -440,6 +446,24 @@ impl Project {
             None | Some("0") => Ok(false),
             Some("1") => Ok(true),
             _ => Err("REYLO_REQUIRE_LIVE must be 0 or 1.".into()),
+        }
+    }
+
+    /// Which of `names`, the switches for a build that reads `reylo/.cache/` alone and never the
+    /// database, is on: the first that isn't empty decides, on where it is 1, or true in any case.
+    /// Only the process environment sets one: a project may commit sqlx's in its `.env` file, and
+    /// Cargo doesn't track edits to that file for macros. A dry run's shadow is read whatever they
+    /// say. A caller given a URL of its own never asks.
+    #[doc(hidden)]
+    pub fn offline(&self, names: &[&'static str]) -> Result<Option<&'static str>, String> {
+        let set = |name: &str| self.env.get(name).filter(|value| !value.is_empty());
+        if set(ANALYSIS_URL).is_some() {
+            return Ok(None);
+        }
+        let on = names.iter().find_map(|name| Some((*name, set(name)?))).filter(|(_, value)| *value == "1" || value.eq_ignore_ascii_case("true"));
+        match on {
+            Some((name, _)) if self.require_live()? => Err(format!("REYLO_REQUIRE_LIVE=1 conflicts with {name}: unset the offline switch to check the database.")),
+            on => Ok(on.map(|(name, _)| name)),
         }
     }
 
@@ -1186,6 +1210,35 @@ mod tests {
         let copies: Vec<String> = (0..NESTED_COMMANDS).map(|n| format!("direct_url /copy-{n}/.reylo.yaml")).collect();
         assert!(inside(&copies[1..], false).command_env("direct_url").is_ok());
         assert_eq!(inside(&copies, false).command_env("direct_url").unwrap_err(), TOO_DEEP);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_first_offline_switch_with_a_value_decides() {
+        let dir = std::env::temp_dir().join(format!("reylo-offline-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // An env file sets neither.
+        std::fs::write(dir.join(".env"), "REYLO_OFFLINE=1\nSQLX_OFFLINE=1\n").unwrap();
+        let names = ["REYLO_OFFLINE", "SQLX_OFFLINE"];
+        let offline = |own: &str, alias: &str, more: &[(&str, &str)]| {
+            let env = [("REYLO_OFFLINE", own), ("SQLX_OFFLINE", alias)].iter().chain(more).map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            Project::resolve(&dir, env).unwrap().offline(&names)
+        };
+        for (own, alias, expected) in [
+            ("TRUE", "false", Some("REYLO_OFFLINE")),
+            ("1", "", Some("REYLO_OFFLINE")),
+            ("", "True", Some("SQLX_OFFLINE")),
+            ("false", "true", None),
+            ("0", "1", None),
+            ("", "yes", None),
+            ("", "", None),
+        ] {
+            assert_eq!(offline(own, alias, &[]), Ok(expected), "{own:?} {alias:?}");
+        }
+        let live = ("REYLO_REQUIRE_LIVE", "1");
+        assert!(offline("", "1", &[live]).unwrap_err().starts_with("REYLO_REQUIRE_LIVE=1 conflicts with SQLX_OFFLINE"));
+        assert_eq!(offline("0", "1", &[live]), Ok(None));
+        assert_eq!(offline("1", "", &[live, (ANALYSIS_URL, "postgres://u@prod/shadow")]), Ok(None));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

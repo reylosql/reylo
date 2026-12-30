@@ -278,8 +278,13 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path) -> 
     let sqlcommenter = project.config.sqlcommenter.unwrap_or(true);
     let has_geometry_codec = project.config.js.codecs.geometry.is_some();
     let url_runs_command = project.url_runs_command();
-    let missing_url = project.missing_url();
     let require_live = project.require_live().map_err(|msg| vec![format!("{where_file}: {msg}")])?;
+    // Not sqlx's own switch, which says nothing of a build in TypeScript.
+    let offline = if runner.given_url.is_some() { None } else { project.offline(&["REYLO_OFFLINE"]).map_err(|msg| vec![format!("{where_file}: {msg}")])? };
+    let (no_url, missing_url) = match offline {
+        Some(name) => (format!("offline ({name} in the environment)"), project::missing_offline(name, &relative_posix(&project_root, &cache_dir))),
+        None => ("no database URL is set".to_string(), project.missing_url()),
+    };
     // A command the URL runs may take a while, and wait on a person.
     if url_runs_command && runner.given_url.is_none() {
         carried = None;
@@ -287,6 +292,9 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path) -> 
 
     let (resolved_url, url_source, given) = if let Some(u) = &runner.given_url {
         (Some(u.clone()), "--url".to_string(), true)
+    } else if offline.is_some() {
+        // Left unread, so that no command in `direct_url` runs.
+        (None, String::new(), false)
     } else {
         match project.analysis_url() {
             Ok(Some((u, src))) if !u.is_empty() => (Some(u), src, false),
@@ -303,7 +311,7 @@ async fn query_of(runner: &mut Runner, name: &str, file: &Path, base: &Path) -> 
             let Some((d, entry)) = offline_any_dialect(&cache_dir, &sql) else {
                 return Err(vec![format!("{where_file}: {missing_url}")]);
             };
-            warn_unverified(&mut runner.warned_unverified, "no database URL is set", &project_root, &cache_dir, &entry);
+            warn_unverified(&mut runner.warned_unverified, &no_url, &project_root, &cache_dir, &entry);
             (d, entry["analysis"].clone())
         }
         Some(url) => {
