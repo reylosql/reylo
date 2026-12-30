@@ -11,7 +11,7 @@
 //!   subquery returns at most one row, and `root('r')` wraps the whole in `{"r": …}`. Over no
 //!   rows the subquery is NULL, which `isnull(…, '[]')` turns into an empty array.
 //! - Inside it, a column that is itself a `for json` subquery, a `json_object` or `json_array`, or
-//!   `json_query(…)` of one, is written as the JSON it holds; any other text as a string.
+//!   `json_query(…)` or `json_modify(…)`, is written as the JSON it holds; any other text as a string.
 //! - `for json auto` is read as `path` where its `FROM` is one table and no name has a dot; with
 //!   joins it nests each joined table's rows, which is left untyped.
 //! - `json_object('k': v, …)` writes a NULL value as `null`, unless `absent on null` leaves its
@@ -267,6 +267,8 @@ impl Builder<'_> {
                             _ => Some(Json::Any { nullable: true }),
                         }
                     }
+                    // The document it leaves, whatever it changed, or NULL.
+                    "json_modify" if !top => Some(Json::Any { nullable: true }),
                     // `isnull(subquery, '[]')`: the empty document in place of the NULL over no
                     // rows. The empty object has none of the keys. Inside a document `coalesce`'s
                     // result is text, written as a value.
