@@ -41,17 +41,7 @@ func (m *mapper) declare(s Slot, goType, field, bound string) (string, error) {
 	if t.Kind == "enum" && t.Of != nil {
 		t = t.Of
 	}
-	// A text parameter as a *string, nil for NULL.
-	text := field
-	if !strings.HasPrefix(goType, "*") {
-		text = "&" + field
-	}
-	switch {
-	case m.pkg.codec(t) == shopspring:
-		text = use("reyloDecimalText") + "(" + text + ")"
-	case strings.TrimPrefix(goType, "*") != "string":
-		text = "(*string)(" + text + ")"
-	}
+	text := m.asText(t, goType, field)
 	// A result takes the type it has, or a cast gives it one.
 	digits := t.seconds()
 	if s.Length != nil {
@@ -78,11 +68,15 @@ func (m *mapper) declare(s Slot, goType, field, bound string) (string, error) {
 		return param(t.Label), nil
 	case "decimal", "numeric":
 		if s.Cast {
-			bound = m.named(s, goType, field, m.keptValue(t, text))
+			bound = m.named(s, goType, field, m.keptText(t, text))
 			return param(fmt.Sprintf("%s(%d, %d)", t.Label, t.Precision, t.Scale)), nil
 		}
 		return fmt.Sprintf("%s(%q, %d, %d, %s)", use("reyloDecimal"), fmt.Sprintf("%s(%d, %d)", t.Label, t.Precision, t.Scale), t.Precision-t.Scale, t.Scale, text), nil
 	case "money", "smallmoney":
+		if s.Cast {
+			bound = m.named(s, goType, field, m.keptText(t, text))
+			return param(t.Label), nil
+		}
 		// It holds only part of the numbers with as many digits as its largest.
 		return fmt.Sprintf("%s(%q, %d, %d, %s)", use("reyloDecimal"), t.Label, t.Precision-t.Scale-1, t.Scale, text), nil
 	case "date", "datetime", "smalldatetime":

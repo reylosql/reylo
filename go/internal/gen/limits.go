@@ -56,15 +56,32 @@ func (m *mapper) kept(t *Type, write string) string {
 	return fmt.Sprintf("reyloCut(%d, %s)", t.seconds(), write)
 }
 
-// keptValue is a value of a limited type as database/sql takes it, held to what the type keeps.
-func (m *mapper) keptValue(t *Type, value string) string {
-	if t = valueKind(t); !m.limited(t) {
-		return value
+// keptText is a decimal's text, a *string, as database/sql takes it, held to what the type keeps.
+func (m *mapper) keptText(t *Type, text string) string {
+	m.pkg.uses["reyloValueWithin"] = true
+	return fmt.Sprintf("reyloValueWithin(%d, %d, %s)", t.Precision-t.Scale, t.Scale, text)
+}
+
+// digits is how many digits of a second a time is cut to on MySQL: what its type keeps where that is the parameter's
+// own, or the most MySQL does.
+func (t *Type) digits(own bool) int {
+	if n := t.seconds(); own && n >= 0 {
+		return n
 	}
-	if t.Kind == "decimal" {
-		m.pkg.uses["reyloValueWithin"] = true
-		return fmt.Sprintf("reyloValueWithin(%d, %d, %s)", t.Precision-t.Scale, t.Scale, value)
+	return 6
+}
+
+// asText is a value whose Go type is a string, or a decimal's, as a *string that is nil for a null.
+func (m *mapper) asText(t *Type, goType, field string) string {
+	if !strings.HasPrefix(goType, "*") {
+		field = "&" + field
 	}
-	m.pkg.uses["reyloValueCut"] = true
-	return fmt.Sprintf("reyloValueCut(%d, %s)", t.seconds(), value)
+	switch {
+	case m.pkg.codec(t) == shopspring:
+		m.pkg.uses["reyloDecimalText"] = true
+		return "reyloDecimalText(" + field + ")"
+	case strings.TrimPrefix(goType, "*") != "string":
+		return "(*string)(" + field + ")"
+	}
+	return field
 }

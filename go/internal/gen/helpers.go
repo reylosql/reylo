@@ -376,9 +376,9 @@ func reyloParseMySQLTime(src any) (time.Duration, error) {
 	return d, nil
 }
 `},
-	"reyloMySQLTimeArg": {imports: []string{"fmt", "time"}, src: `// reyloMySQLTimeArg writes a duration as MySQL's TIME, [-]H:MM:SS.ffffff, cut to the microsecond,
-// the finest MySQL holds, or nil for a nil pointer.
-func reyloMySQLTimeArg[T time.Duration | *time.Duration](v T) any {
+	"reyloMySQLTimeArg": {imports: []string{"fmt", "math", "time"}, src: `// reyloMySQLTimeArg writes a duration as MySQL's TIME, [-]H:MM:SS.ffffff, cut to digits of a second, 6 where its
+// type keeps no fewer, or nil for a nil pointer.
+func reyloMySQLTimeArg[T time.Duration | *time.Duration](digits int, v T) any {
 	var d time.Duration
 	switch v := any(v).(type) {
 	case time.Duration:
@@ -393,7 +393,7 @@ func reyloMySQLTimeArg[T time.Duration | *time.Duration](v T) any {
 	if d < 0 {
 		sign, d = "-", -d
 	}
-	d = d.Truncate(time.Microsecond)
+	d = d.Truncate(time.Duration(math.Pow10(9 - digits)))
 	return fmt.Sprintf("%s%d:%02d:%02d.%06d", sign, d/time.Hour, d/time.Minute%60, d/time.Second%60, d%time.Second/time.Microsecond)
 }
 `},
@@ -926,15 +926,16 @@ func reyloDayText[T time.Time | *time.Time](v T) any {
 	return nil
 }
 `},
-	"reyloMicros": {imports: []string{"time"}, src: `// reyloMicros cuts a time to the microsecond, the finest MySQL holds, which rounds a finer one:
+	"reyloTimeArg": {imports: []string{"math", "time"}, src: `// reyloTimeArg cuts a time to digits of a second, 6 where its type keeps no fewer, since MySQL rounds a finer one:
 // 23:59:59.999999999 up to the next day. The driver writes it in the zone its DSN names, UTC by default.
-func reyloMicros[T time.Time | *time.Time](v T) any {
+func reyloTimeArg[T time.Time | *time.Time](digits int, v T) any {
+	keep := time.Duration(math.Pow10(9 - digits))
 	switch v := any(v).(type) {
 	case time.Time:
-		return v.Truncate(time.Microsecond)
+		return v.Truncate(keep)
 	case *time.Time:
 		if v != nil {
-			return v.Truncate(time.Microsecond)
+			return v.Truncate(keep)
 		}
 	}
 	return nil
@@ -1957,18 +1958,19 @@ func reyloWriteCivil[T civil.Date | civil.Time | civil.DateTime](v T) (*string, 
 	return &s, nil
 }
 `},
-	"reyloCivilMicros": {imports: []string{civilPath}, src: `// reyloCivilMicros cuts a time to the microsecond, the finest MySQL holds, which rounds a finer one:
-// 23:59:59.999999999 up to the next day.
-func reyloCivilMicros[T civil.Time | civil.DateTime](v *T) any {
+	"reyloCivilTimeArg": {imports: []string{civilPath, "math"}, src: `// reyloCivilTimeArg cuts a time to digits of a second, 6 on MySQL where its type keeps no fewer, since it rounds a
+// finer one: 23:59:59.999999999 up to the next day.
+func reyloCivilTimeArg[T civil.Time | civil.DateTime](digits int, v *T) any {
 	if v == nil {
 		return nil
 	}
+	keep := int(math.Pow10(9 - digits))
 	switch v := any(*v).(type) {
 	case civil.Time:
-		v.Nanosecond -= v.Nanosecond % 1000
+		v.Nanosecond -= v.Nanosecond % keep
 		return v
 	case civil.DateTime:
-		v.Time.Nanosecond -= v.Time.Nanosecond % 1000
+		v.Time.Nanosecond -= v.Time.Nanosecond % keep
 		return v
 	}
 	return nil
@@ -2132,7 +2134,7 @@ func reyloUUIDArg[T uuid.UUID | *uuid.UUID](v T) any {
 	return nil
 }
 `},
-	"reyloDeclared": {imports: []string{"database/sql", "fmt", "strings"}, src: `// reyloParam is a parameter's value and the type SQL Server is told it has.
+	"reyloDeclared": {imports: []string{"database/sql", "fmt", "strings", "time"}, needs: []string{"reyloUnwritten"}, src: `// reyloParam is a parameter's value and the type SQL Server is told it has.
 type reyloParam struct {
 	typ   string
 	value any
@@ -2147,6 +2149,14 @@ func reyloDeclared(statement string, params ...reyloParam) []any {
 	for i, p := range params {
 		name := fmt.Sprintf("p_%d", i+1)
 		types[i] = "@" + name + " " + p.typ
+		t, ok := p.value.(time.Time)
+		if v, _ := p.value.(*time.Time); v != nil {
+			t, ok = *v, true
+		}
+		if ok && (min(t.Year(), t.UTC().Year()) < 1 || max(t.Year(), t.UTC().Year()) > 9999) {
+			// go-mssqldb would send the first or the last instant SQL Server has for it.
+			p.value = reyloUnwritten{fmt.Errorf("the year of %v is not from 1 to 9999, as SQL Server's are", t)}
+		}
 		args = append(args, sql.Named(name, p.value))
 	}
 	args[1] = sql.Named("types", strings.Join(types, ", "))
@@ -2224,16 +2234,14 @@ func reyloDateTime(typ string, v any) reyloParam {
 		return reyloParam{typ, v}
 	}
 	held := false
-	switch {
-	case t.Year() > 9999:
-		// go-mssqldb sends the last instant of 9999 for it.
-	case typ == "date":
+	switch typ {
+	case "date":
 		held = t.Equal(t.Truncate(24 * time.Hour))
-	case typ == "datetime":
+	case "datetime":
 		// Its ticks are 1/300 of a second, which go-mssqldb reads to the millisecond: .000, .003 and .007.
 		tick := t.Nanosecond() / 1e6 % 10
 		held = t.Year() >= 1753 && t.Nanosecond()%1e6 == 0 && (tick == 0 || tick == 3 || tick == 7)
-	case typ == "smalldatetime":
+	case "smalldatetime":
 		held = t.Year() >= 1900 && t.Before(time.Date(2079, 6, 7, 0, 0, 0, 0, time.UTC)) && t.Equal(t.Truncate(time.Minute))
 	}
 	if !held {
@@ -2242,10 +2250,21 @@ func reyloDateTime(typ string, v any) reyloParam {
 	return reyloParam{typ, t}
 }
 `},
-	"reyloKeeps": {imports: []string{"fmt", "strconv", "strings"}, src: `// reyloKeeps is why a decimal type with up to whole digits before the point and scale after it doesn't keep a number.
+	"reyloKeeps": {imports: []string{"fmt", "math/big", "strconv", "strings"}, src: `// reyloKeeps is why a decimal type with up to whole digits before the point and scale after it doesn't keep a number.
 // Text that is none, as NaN is, is the database's to judge.
 func reyloKeeps(text string, whole, scale int) error {
-	number, exponent := strings.TrimSpace(text), 0
+	// Postgres reads 1_000 and 0x1F too.
+	number, exponent := strings.ReplaceAll(strings.TrimSpace(text), "_", ""), 0
+	if number != "" && (number[0] == '+' || number[0] == '-') {
+		number = number[1:]
+	}
+	if len(number) > 1 && number[0] == '0' && strings.ContainsRune("xXoObB", rune(number[1])) {
+		n, ok := new(big.Int).SetString(number, 0)
+		if !ok {
+			return nil
+		}
+		number = n.String()
+	}
 	if at := strings.IndexAny(number, "eE"); at >= 0 {
 		var err error
 		if exponent, err = strconv.Atoi(number[at+1:]); err != nil {
@@ -2253,7 +2272,7 @@ func reyloKeeps(text string, whole, scale int) error {
 		}
 		number = number[:at]
 	}
-	before, after, _ := strings.Cut(strings.TrimLeft(number, "+-"), ".")
+	before, after, _ := strings.Cut(number, ".")
 	digits := before + after
 	if strings.Trim(digits, "0123456789") != "" {
 		return nil
@@ -2263,10 +2282,14 @@ func reyloKeeps(text string, whole, scale int) error {
 	if significant = strings.TrimRight(significant, "0"); significant == "" {
 		return nil
 	}
-	if after := len(significant) - point; after > scale {
+	switch after := len(significant) - point; {
+	case after > scale && scale < 0:
+		return fmt.Errorf("it is no multiple of 1e%d, as its type's numbers are", -scale)
+	case after > scale:
 		return fmt.Errorf("it has %d digits after the point, and its type keeps %d", after, scale)
-	}
-	if point > whole {
+	case point > whole && whole < 0:
+		return fmt.Errorf("it is not under 1e%d, as its type's numbers are", whole)
+	case point > whole:
 		return fmt.Errorf("it has %d digits before the point, and its type takes %d", point, whole)
 	}
 	return nil
@@ -2321,36 +2344,37 @@ func reyloCut[T any](digits int, write func(T) (*string, error)) func(T) (*strin
 }
 `},
 	"reyloValueWithin": {needs: []string{"reyloKeeps", "reyloUnwritten"}, src: `// reyloValueWithin is a decimal's text as it is sent, or an error where the type written for it would round it.
-func reyloValueWithin(whole, scale int, v any) any {
-	text, ok := v.(string)
-	if s, is := v.(*string); is && s != nil {
-		text, ok = *s, true
+func reyloValueWithin(whole, scale int, v *string) any {
+	if v == nil {
+		return nil
 	}
-	if ok {
-		if err := reyloKeeps(text, whole, scale); err != nil {
-			return reyloUnwritten{err}
-		}
+	if err := reyloKeeps(*v, whole, scale); err != nil {
+		return reyloUnwritten{err}
 	}
-	return v
+	return *v
 }
 `},
-	"reyloValueCut": {imports: []string{"math", "time"}, needs: []string{"reyloCutText"}, src: `// reyloValueCut is a time as it is sent, cut to the digits of a second that the type written for it keeps.
-func reyloValueCut(digits int, v any) any {
-	switch t := v.(type) {
-	case string:
-		return reyloCutText(t, digits)
-	case *string:
-		if t != nil {
-			return reyloCutText(*t, digits)
-		}
-	case time.Time:
-		return t.Truncate(time.Duration(math.Pow10(9 - digits)))
-	case *time.Time:
-		if t != nil {
-			return t.Truncate(time.Duration(math.Pow10(9 - digits)))
-		}
+	"reyloValueCut": {needs: []string{"reyloCutText"}, src: `// reyloValueCut is the text of MySQL's date and time as it is sent, cut to the digits of a second that its type keeps.
+// Their point follows six numbers, or one or two of twelve digits or more, since MySQL takes a point between any two.
+func reyloValueCut(digits int, v *string) any {
+	if v == nil {
+		return nil
 	}
-	return v
+	numbers, count, within := 0, 0, false
+	for i, c := range *v {
+		if c == '.' && (numbers >= 6 || numbers <= 2 && count >= 12) {
+			return (*v)[:i] + reyloCutText((*v)[i:], digits)
+		}
+		digit := c >= '0' && c <= '9'
+		if digit {
+			count++
+			if !within {
+				numbers++
+			}
+		}
+		within = digit
+	}
+	return *v
 }
 `},
 	"reyloKeptTime": {imports: []string{"math", "strings", "time"}, needs: []string{"reyloDeclared"}, src: `// reyloKeptTime declares a time as the type the statement gives it, which a result takes or arithmetic needs, with a

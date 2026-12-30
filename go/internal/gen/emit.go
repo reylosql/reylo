@@ -481,11 +481,7 @@ func (m *mapper) reader(t *Type, goType string) string {
 
 // bind is the value a parameter is bound as, whose errors name it.
 func (m *mapper) bind(s Slot, goType, field string) string {
-	value := m.written(s, goType, field)
-	if s.Cast && m.pkg.dialect == "mysql" {
-		value = m.keptValue(s.Type, value)
-	}
-	return m.named(s, goType, field, value)
+	return m.named(s, goType, field, m.written(s, goType, field))
 }
 
 // named is a parameter's bound value arg, whose error names it: a value one of reylo.go's writers can't
@@ -638,6 +634,7 @@ func (m *mapper) written(s Slot, goType, field string) string {
 	if t == nil {
 		return field
 	}
+	cut := func(arg string) string { return fmt.Sprintf("%d, %s", t.digits(s.Cast), arg) }
 	if (isSlice(goType) || isMap(goType)) && !nullable && !(t.Kind == "json" && admitsNull(t.Schema)) {
 		field = m.orEmpty(goType, field)
 	}
@@ -676,7 +673,7 @@ func (m *mapper) written(s Slot, goType, field string) string {
 			field = "&" + field
 		}
 		if m.pkg.dialect != "sqlserver" {
-			return use("reyloCivilMicros", field)
+			return use("reyloCivilTimeArg", cut(field))
 		}
 		return use("reyloCivilArg", field)
 	}
@@ -703,11 +700,13 @@ func (m *mapper) written(s Slot, goType, field string) string {
 		// MySQL's driver would move it to the zone its DSN names first, and so to another day.
 		return use("reyloDayText", field)
 	case (t.Kind == "datetime" || t.Kind == "instant") && m.pkg.dialect == "mysql":
-		return use("reyloMicros", field)
+		return use("reyloTimeArg", cut(field))
+	case t.Kind == "decimal" && m.pkg.dialect == "mysql" && s.Cast && m.limited(t):
+		return m.keptText(t, m.asText(t, goType, field))
 	case t.Kind == "date" || t.Kind == "datetime":
 		return use("reyloWallClockArg", field)
 	case t.Kind == "duration":
-		return use("reyloMySQLTimeArg", field)
+		return use("reyloMySQLTimeArg", cut(field))
 	case t.Kind == "uuid":
 		return use("reyloUUIDArg", field)
 	case isSet(t):
@@ -759,8 +758,8 @@ func (m *mapper) member(s Slot, goType, field string, composite bool) string {
 			m.own = false
 			value = fmt.Sprintf("reyloArg(%s, %s)", field, write)
 		}
-	} else if value = m.sqlMember(s.Type, goType, field); m.pkg.dialect == "mysql" {
-		value = m.keptValue(s.Type, value)
+	} else {
+		value = m.sqlMember(s.Type, goType, field)
 	}
 	if !composite {
 		value = m.noNulls(s.Type, goType, given, value)
@@ -831,6 +830,10 @@ func (m *mapper) sqlMember(t *Type, goType, field string) string {
 		}
 	}
 	t = valueKind(t)
+	cut := func(name string) string {
+		field = fmt.Sprintf("%d, %s", t.digits(true), field)
+		return use(name)
+	}
 	base := strings.TrimPrefix(goType, "*")
 	switch {
 	case t.Kind == "enum" && t.Label == "enum":
@@ -839,6 +842,11 @@ func (m *mapper) sqlMember(t *Type, goType, field string) string {
 			return use("reyloLabelOrNull")
 		}
 		return use("reyloLabel")
+	case t.Kind == "decimal" && m.pkg.dialect == "mysql" && m.limited(t):
+		return m.keptText(t, m.asText(t, goType, field))
+	case base == "string" && t.seconds() >= 0 && m.pkg.dialect == "mysql":
+		pointer()
+		return cut("reyloValueCut")
 	case base == "string" || base == "json.RawMessage" || t.Kind == "json":
 		return field
 	case t.Kind == "bytes" || t.Kind == "geometry":
@@ -850,7 +858,7 @@ func (m *mapper) sqlMember(t *Type, goType, field string) string {
 		}
 		return use("reyloLabels")
 	case t.Kind == "duration":
-		return use("reyloMySQLTimeArg")
+		return cut("reyloMySQLTimeArg")
 	case t.Kind == "float" && m.pkg.dialect == "sqlite":
 		pointer()
 		return use("reyloSQLiteReal")
@@ -862,7 +870,7 @@ func (m *mapper) sqlMember(t *Type, goType, field string) string {
 		return use("reyloDayText")
 	case base == "civil.DateTime":
 		pointer()
-		return use("reyloCivilMicros")
+		return cut("reyloCivilTimeArg")
 	}
 	return field
 }

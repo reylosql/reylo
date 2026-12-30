@@ -1522,7 +1522,18 @@ func reyloJSONOrNull(v any) any {
 // reyloKeeps is why a decimal type with up to whole digits before the point and scale after it doesn't keep a number.
 // Text that is none, as NaN is, is the database's to judge.
 func reyloKeeps(text string, whole, scale int) error {
-	number, exponent := strings.TrimSpace(text), 0
+	// Postgres reads 1_000 and 0x1F too.
+	number, exponent := strings.ReplaceAll(strings.TrimSpace(text), "_", ""), 0
+	if number != "" && (number[0] == '+' || number[0] == '-') {
+		number = number[1:]
+	}
+	if len(number) > 1 && number[0] == '0' && strings.ContainsRune("xXoObB", rune(number[1])) {
+		n, ok := new(big.Int).SetString(number, 0)
+		if !ok {
+			return nil
+		}
+		number = n.String()
+	}
 	if at := strings.IndexAny(number, "eE"); at >= 0 {
 		var err error
 		if exponent, err = strconv.Atoi(number[at+1:]); err != nil {
@@ -1530,7 +1541,7 @@ func reyloKeeps(text string, whole, scale int) error {
 		}
 		number = number[:at]
 	}
-	before, after, _ := strings.Cut(strings.TrimLeft(number, "+-"), ".")
+	before, after, _ := strings.Cut(number, ".")
 	digits := before + after
 	if strings.Trim(digits, "0123456789") != "" {
 		return nil
@@ -1540,10 +1551,14 @@ func reyloKeeps(text string, whole, scale int) error {
 	if significant = strings.TrimRight(significant, "0"); significant == "" {
 		return nil
 	}
-	if after := len(significant) - point; after > scale {
+	switch after := len(significant) - point; {
+	case after > scale && scale < 0:
+		return fmt.Errorf("it is no multiple of 1e%d, as its type's numbers are", -scale)
+	case after > scale:
 		return fmt.Errorf("it has %d digits after the point, and its type keeps %d", after, scale)
-	}
-	if point > whole {
+	case point > whole && whole < 0:
+		return fmt.Errorf("it is not under 1e%d, as its type's numbers are", whole)
+	case point > whole:
 		return fmt.Errorf("it has %d digits before the point, and its type takes %d", point, whole)
 	}
 	return nil

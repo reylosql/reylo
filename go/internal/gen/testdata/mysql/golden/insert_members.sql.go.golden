@@ -42,7 +42,7 @@ func (r InsertMembersMember) reyloMembers() []reyloMember {
 		{name: "code", value: reyloHex(reyloFill(r.Code)), absent: r.Code == nil},
 		{name: "scores", value: reyloFill(r.Scores), absent: r.Scores == nil},
 		{name: "notes", value: reyloHeldMember(insertMembersMembersNotesSchema, r.Notes), null: true},
-		{name: "at", value: r.At, absent: r.At == nil},
+		{name: "at", value: reyloValueCut(0, r.At), absent: r.At == nil},
 	}
 }
 

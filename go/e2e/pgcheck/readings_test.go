@@ -78,6 +78,14 @@ func TestMemberLimits(t *testing.T) {
 			t.Errorf("%s: %v", name, err)
 		}
 	}
+	// Postgres 16 and later read more than decimal digits.
+	wide := pgexact.InsertCustomerReadingsReading{ID: 9}
+	for total, want := range map[string]string{"1_0.0_05": "it has 3 digits after the point", "0x2710": "it has 5 digits before the point", "1.5e-0_3": "it has 4 digits after the point"} {
+		wide.Total = total
+		if _, err := (pgexact.InsertCustomerReadingsQuery{Readings: []pgexact.InsertCustomerReadingsReading{wide}}).Run(ctx, conn); err == nil || !strings.Contains(err.Error(), "row 1: member total: "+want) {
+			t.Errorf("a decimal of %s: %v", total, err)
+		}
+	}
 	// NaN is a number the type holds.
 	row.ID, row.Total = 4, pgtype.Numeric{NaN: true, Valid: true}
 	if _, err := (pgdb.InsertCustomerReadingsQuery{Readings: []pgdb.InsertCustomerReadingsReading{row}}).Run(ctx, conn); err != nil {
