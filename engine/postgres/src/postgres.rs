@@ -20,7 +20,7 @@ use crate::levels::Columns;
 use crate::lex::{self, Lexed, Rewritten, Target};
 use crate::pgtypes::{not_null_rows, TypeRegistry, RELATION_TYPES_QUERY, TYPE_QUERY};
 use crate::returning::{self, Rows};
-use crate::types::{Cardinality, CheckFacts, DescribedColumn, DescribedStatement, Kind as TyKind, NonFinite, StatementKind, Type};
+use crate::types::{Cardinality, CheckFacts, DescribedColumn, DescribedStatement, Kind as TyKind, NonFinite, StatementKind, Type, GEOMETRIC};
 use reylo_engine_core::literal::{told, Held, Literal};
 use syntax::postgres::protobuf::node::Node as NodeEnum;
 use reylo_engine_core::kept::kept;
@@ -671,9 +671,58 @@ fn analyze_here(sql: &str, host: &Host) -> Lazy<Analysis> {
     let typing = crate::uses::Typing::Shared(&analyze::converted_at);
     // Every analysis of this round reads the session from the same answers.
     let session = Session::default();
-    crate::uses::analyze(sql, Dialect::Postgres, host, typing, &|sql| {
+    let mut analysis = crate::uses::analyze(sql, Dialect::Postgres, host, typing, &|sql| {
         crate::structured::analyze(sql, Dialect::Postgres, host, &|sql, marked, _| analyze_plain(sql, host, marked, &session), &|_| None, &|diagnostics| bare_of(sql, Dialect::Postgres, diagnostics))
-    })
+    })?;
+    let refused = row_value_diagnostics(sql, &analysis);
+    analysis.diagnostics.extend(refused);
+    Some(analysis)
+}
+
+/// Each parameter that is a row value. Postgres reads one by its fields' order, which the database a statement
+/// runs on may have otherwise than this one, so no language takes one: a member of a `::row` is read by name.
+/// Inside a range, or an array of arrays, one is read by its order even there.
+fn row_value_diagnostics(sql: &str, analysis: &Analysis) -> Vec<Diagnostic> {
+    let (params, domains) = (&analysis.params, &analysis.domains);
+    let Ok(lexed) = lex::lex(sql, Dialect::Postgres) else { return Vec::new() };
+    let numbered = |name: &str| name.starts_with(|c: char| c.is_ascii_digit());
+    // A parameter's name in the row, and as the statement then reads it.
+    let member = |name: &str| if numbered(name) { format!("value_{name}") } else { name.rsplit('.').next().unwrap_or(name).to_string() };
+    let read = |name: &str| if name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') { format!("input.{name}") } else { format!("input.\"{name}\"") };
+    // One row takes them all.
+    let row: Vec<String> = params.iter().filter(|p| !read_from_text(&p.ty, domains)).filter_map(|p| Some(format!("{} {}", member(&p.name), row_value(&p.ty, domains)?))).collect();
+    let row = row.join(", ");
+    let insert = analysis.kind == Some(StatementKind::Insert) && sql.to_ascii_lowercase().contains("values");
+    let mut out = Vec::new();
+    for param in params {
+        let Some(at) = lexed.placeholders.iter().find(|p| p.name == param.name) else { continue };
+        let written = &sql[at.start..at.end];
+        let mut refuse = |message: String| out.push(diag(message, at.start, at.end - at.start, crate::structured::CODE));
+        let in_text = |what: String, row: String| format!("{what} is {row}, which holds a row value inside a range or an array of arrays, where Postgres reads it by position. Take it as jsonb, and build the value in the statement.");
+        if let Some(of) = row_value(&param.ty, domains) {
+            refuse(if read_from_text(&param.ty, domains) {
+                in_text(format!("The parameter {written}"), of)
+            } else {
+                format!(
+                    "The parameter {written} is a row value of {of}, which Postgres reads by position. Take it as a member of a ::row, which goes by its fields' names: {}read \"from :input::row({row}) as input\", and write {} in its place.{}",
+                    if numbered(&param.name) { "name the statement's parameters, " } else { "" },
+                    read(&member(&param.name)),
+                    if insert { " An insert then takes \"select …\" for its \"values (…)\"." } else { "" }
+                )
+            });
+            continue;
+        }
+        let rows = match &param.ty.kind {
+            TyKind::Array(rows) => &rows.element.ty.kind,
+            row => row,
+        };
+        if let TyKind::Struct(row) = rows {
+            for (f, of) in row.fields.iter().filter(|f| read_from_text(&f.ty, domains)).filter_map(|f| Some((f, row_value(&f.ty, domains)?))) {
+                refuse(in_text(format!("The member {} of {written}", f.name), of));
+            }
+        }
+    }
+    out
 }
 
 /// One engine's whole run of a statement ([`Engine::run`]), and what it found beside the analysis.
@@ -1557,7 +1606,7 @@ impl<'a> Engine<'a> {
             false => HashMap::new(),
         };
         let bare_numbers: HashSet<i32> = parsed.as_ref().map(|p| p.bare.iter().map(|(n, _, _)| *n).collect()).unwrap_or_default();
-        let params = lexed
+        let params: Vec<Param> = lexed
             .params
             .iter()
             .enumerate()
@@ -1609,7 +1658,6 @@ impl<'a> Engine<'a> {
                 Param { nullable, comment, delimiter: registry.delimiter(o), compared: compared.remove(&(i as i32 + 1)), ..Param::new(name.clone(), strict_items(facts.apply(with_document(with_values(ty, values.as_deref(), registry.holds_strings(o)), document.as_ref())))) }
             })
             .collect();
-
         // Row count.
         let (cardinality, reason) = self.cardinality(&rewritten.sql, &lex::first_word(sql, lexed, Dialect::Postgres), parsed.as_ref(), &described, &trust, &catalog);
         let unique = result_keys(&rewritten.sql, parsed.as_ref(), &cardinality, &columns, &trust, &catalog);
@@ -6543,6 +6591,33 @@ fn named_as(mut ty: Type, type_oid: u32, registry: &TypeRegistry) -> Type {
     ty
 }
 
+/// The row type a value of `ty` is of, or holds in an array or a range, as a cast names `ty`.
+fn row_value(ty: &Type, domains: &BTreeMap<String, String>) -> Option<String> {
+    let label = ty.label.as_deref();
+    match &ty.kind {
+        TyKind::Struct(_) => label.filter(|_| ty.is_row_value(domains)).map(String::from),
+        TyKind::Array(array) => {
+            let element = row_value(&array.element.ty, domains)?;
+            // An array type's own name is its element's after a `_`; any other is a domain's.
+            Some(label.filter(|label| !label.rsplit('.').next().is_some_and(|name| name.trim_start_matches('"').starts_with('_'))).map_or_else(|| format!("{element}[]"), String::from))
+        }
+        TyKind::Range(range) | TyKind::Multirange(range) => row_value(&range.subtype, domains).and(label.map(String::from)),
+        _ => None,
+    }
+}
+
+/// Whether a value of `ty` holds a row value that Postgres reads from its text wherever it is: in a range, or in an
+/// array whose elements are arrays, of a domain over one.
+fn read_from_text(ty: &Type, domains: &BTreeMap<String, String>) -> bool {
+    match &ty.kind {
+        TyKind::Struct(row) => row.fields.iter().any(|f| read_from_text(&f.ty, domains)),
+        TyKind::Array(array) if matches!(array.element.ty.kind, TyKind::Array(_)) => row_value(&array.element.ty, domains).is_some(),
+        TyKind::Array(array) => read_from_text(&array.element.ty, domains),
+        TyKind::Range(_) | TyKind::Multirange(_) => row_value(ty, domains).is_some(),
+        _ => false,
+    }
+}
+
 /// Whether a value of `ty` is told apart from another by its value alone, so that a key of it
 /// identifies a row. Not an array: Postgres's equality compares where its index starts
 /// (`'[0:1]={1,2}'` is not `'{1,2}'`), which is no part of its value, so two arrays the database
@@ -6550,7 +6625,7 @@ fn named_as(mut ty: Type, type_oid: u32, registry: &TypeRegistry) -> Type {
 fn identifies(ty: &Type) -> bool {
     match &ty.kind {
         TyKind::Json(_) | TyKind::Unknown | TyKind::Array(_) => false,
-        TyKind::Struct(_) => matches!(ty.label.as_deref(), Some("point" | "line" | "lseg" | "box" | "path" | "polygon" | "circle")),
+        TyKind::Struct(_) => ty.label.as_deref().is_some_and(|label| GEOMETRIC.contains(&label)),
         TyKind::Opaque => ty.label.as_deref() != Some("record"),
         _ => true,
     }

@@ -522,14 +522,13 @@ test("Postgres: an omitted numeric scale agrees with zero in a column list and a
   }
 });
 
-test("Postgres: json[] and jsonb[] members take lists of documents, not a schema", { skip: pgLive }, async () => {
+test("Postgres: a required JSON array member can be empty or contain nulls and nested documents", { skip: pgLive }, async () => {
   const own = await postgresDatabase("reylo_docs", "create table archive (docs jsonb[] not null, copies json[])");
   const root = project("postgres");
   try {
     const insert = await built(root, own.url, "insert_docs", "insert into archive :items::rows(docs jsonb[] not null, copies json[])");
-    const docs = [{ a: [1] }, "[2]", null, false];
+    const docs = [{ a: [1] }, [1, 2], null, false];
     await on(own.sql).run(insert, { items: [{ docs, copies: docs }, { docs: [] }] });
-    await assert.rejects(async () => on(own.sql).run(insert, { items: [{ docs: [[1, 2]] }] }), /element 1 is a JSON array/);
     const rows = await own.sql`select to_jsonb(docs) as docs, to_jsonb(copies) as copies, docs[3] is null as missing from archive order by cardinality(docs)`;
     assert.deepEqual(plain(rows), [{ docs: [], copies: null, missing: true }, { docs, copies: docs, missing: true }]);
   } finally {
@@ -548,23 +547,23 @@ test("Postgres: a rows member of an array of whole arrays, or of segments and in
   await client.connect();
   try {
     // Postgres reads a JSON array inside a member as one more dimension, so a whole array goes as its text.
-    await sql.unsafe(`create domain ints as int4[]; create type pair as (a int4, b text); create domain pairs as pair[]; create domain spans as int4range[]; create domain bigs as int8[];
-      create table g (id int4 primary key, tags ints[], duos pairs[], spans spans[], bigs bigs[], segs lseg[], cells int4[])`);
-    const insert = await built(root, url.href, "insert_g", "insert into g :g::rows(id int4 not null, tags ints[], duos pairs[], spans spans[], bigs bigs[], segs lseg[], cells int4[])");
+    await sql.unsafe(`create domain ints as int4[]; create domain spans as int4range[]; create domain bigs as int8[];
+      create table g (id int4 primary key, tags ints[], spans spans[], bigs bigs[], segs lseg[], cells int4[], docs jsonb[], raws json[])`);
+    const insert = await built(root, url.href, "insert_g", "insert into g :g::rows(id int4 not null, tags ints[], spans spans[], bigs bigs[], segs lseg[], cells int4[], docs jsonb[], raws json[])");
     const seg = [{ x: 0, y: 0 }, { x: 1, y: 1 }];
     let id = 0;
     for (const db of [sql, client]) {
       await on(db).run(insert, {
         g: [
-          { id: ++id, tags: [[1, 2], [[3]], null], duos: [[{ a: 1, b: "x,y" }]], spans: [[{ lower: 1, upper: 3, bounds: "[)" }, { empty: true }]], bigs: [["\u00a01\u00a0", 9007199254740993n]], segs: [[seg], [null]], cells: [[[1, 2]], [[3, null]]] },
-          { id: ++id, tags: [null, [4]], duos: null, spans: null, bigs: null, segs: [seg], cells: [5] },
+          { id: ++id, tags: [[1, 2], [[3]], null], spans: [[{ lower: 1, upper: 3, bounds: "[)" }, { empty: true }]], bigs: [["\u00a01\u00a0", 9007199254740993n]], segs: [[seg], [null]], cells: [[[1, 2]], [[3, null]]], docs: [[1, 2], [], { a: ["\""] }, null], raws: [[[1]], "x"] },
+          { id: ++id, tags: [null, [4]], spans: null, bigs: null, segs: [seg], cells: [5] },
         ],
       });
     }
-    const text = await sql.unsafe("select id, tags::text, duos::text, spans::text, bigs::text, segs::text, cells::text from g order by id");
+    const text = await sql.unsafe("select id, tags::text, spans::text, bigs::text, segs::text, cells::text, docs::text, raws::text from g order by id");
     const want = [
-      { tags: '{"{1,2}","{{3}}",NULL}', duos: '{"{\\"(1,\\\\\\"x,y\\\\\\")\\"}"}', spans: '{"{\\"[1,3)\\",empty}"}', bigs: '{"{1,9007199254740993}"}', segs: '{{"[(0,0),(1,1)]"},{NULL}}', cells: "{{{1,2}},{{3,NULL}}}" },
-      { tags: '{NULL,"{4}"}', duos: null, spans: null, bigs: null, segs: '{"[(0,0),(1,1)]"}', cells: "{5}" },
+      { tags: '{"{1,2}","{{3}}",NULL}', spans: '{"{\\"[1,3)\\",empty}"}', bigs: '{"{1,9007199254740993}"}', segs: '{{"[(0,0),(1,1)]"},{NULL}}', cells: "{{{1,2}},{{3,NULL}}}", docs: String.raw`{"[1, 2]",[],"{\"a\": [\"\\\"\"]}",NULL}`, raws: String.raw`{[[1]],"\"x\""}` },
+      { tags: '{NULL,"{4}"}', spans: null, bigs: null, segs: '{"[(0,0),(1,1)]"}', cells: "{5}", docs: null, raws: null },
     ];
     assert.deepEqual(plain(text), [1, 2, 3, 4].map((n) => ({ id: n, ...want[(n - 1) % 2]! })));
   } finally {

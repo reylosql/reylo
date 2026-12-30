@@ -126,6 +126,8 @@ pub struct Found {
     /// as a whole where the run time writes the lists again per call instead (MySQL)
     /// ([`copies`]).
     pub copied: Option<Vec<Option<String>>>,
+    /// On Postgres, each field of the row values its members hold, as SQL that names it ([`row_fields`]).
+    pub fields: Vec<String>,
 }
 
 /// A `::type` cast on a dialect that has no `::`: the type as written, and the text the expansion
@@ -629,7 +631,7 @@ fn find_as(sql: &str, dialect: Dialect, server: &Server, text: lex::MysqlText) -
         }
         if let Some((jsonb, paren, _)) = json_cast_at(sql, p.end) {
             let (cast, close) = json_cast(sql, &sql[p.start..p.end], jsonb, paren)?;
-            found.push(Found { name: p.name.clone(), placeholder: (p.start, p.end), one: false, members: Vec::new(), region: (p.start, close + 1), head: (p.start, p.end), alias: None, insert: false, table: None, json: Some(cast), plain: None, nullable: false, copied: None });
+            found.push(Found { name: p.name.clone(), placeholder: (p.start, p.end), one: false, members: Vec::new(), region: (p.start, close + 1), head: (p.start, p.end), alias: None, insert: false, table: None, json: Some(cast), plain: None, nullable: false, copied: None, fields: Vec::new() });
             continue;
         }
         let Some((one, paren, word_end)) = cast_at(sql, p.end) else {
@@ -637,7 +639,7 @@ fn find_as(sql: &str, dialect: Dialect, server: &Server, text: lex::MysqlText) -
             if !reads_casts(dialect) {
                 if let Some((written, end)) = plain_cast_at(sql, p.end) {
                     let around = cast_around(&written, dialect, spot(sql, p.start, end, &lexed.opaque), server).map_err(|message| DescriptorError { message, start: p.end, end })?;
-                    found.push(Found { name: p.name.clone(), placeholder: (p.start, p.end), one: false, members: Vec::new(), region: (p.start, end), head: (p.start, end), alias: None, insert: false, table: None, json: None, plain: Some(PlainCast { written, around }), nullable: false, copied: None });
+                    found.push(Found { name: p.name.clone(), placeholder: (p.start, p.end), one: false, members: Vec::new(), region: (p.start, end), head: (p.start, end), alias: None, insert: false, table: None, json: None, plain: Some(PlainCast { written, around }), nullable: false, copied: None, fields: Vec::new() });
                 }
             }
             continue;
@@ -715,7 +717,7 @@ fn find_as(sql: &str, dialect: Dialect, server: &Server, text: lex::MysqlText) -
                 );
             }
         }
-        found.push(Found { name: p.name.clone(), placeholder: (p.start, p.end), one, members, region, head: (p.start, word_end), alias, insert, table, json: None, plain: None, nullable: false, copied: None });
+        found.push(Found { name: p.name.clone(), placeholder: (p.start, p.end), one, members, region, head: (p.start, word_end), alias, insert, table, json: None, plain: None, nullable: false, copied: None, fields: Vec::new() });
     }
     Ok(found)
 }
@@ -755,7 +757,7 @@ fn nullable_found(sql: &str, p: &lex::Placeholder, paren: usize, dialect: Dialec
     }
     let (_, close) = descriptor_text(sql, paren)?;
     let end = sql[..close].trim_end().len().max(start);
-    let mut f = Found { name: p.name.clone(), placeholder: (p.start, p.end), one: false, members: Vec::new(), region: (p.start, close + 1), head: (p.start, close + 1), alias: None, insert: false, table: None, json: None, plain: None, nullable: true, copied: None };
+    let mut f = Found { name: p.name.clone(), placeholder: (p.start, p.end), one: false, members: Vec::new(), region: (p.start, close + 1), head: (p.start, close + 1), alias: None, insert: false, table: None, json: None, plain: None, nullable: true, copied: None, fields: Vec::new() };
     if start == end {
         return error(format!("{takes}."), paren, close + 1);
     }
@@ -1101,13 +1103,14 @@ fn members(text: &Text, whole: (usize, usize)) -> Result<Vec<Member>, Descriptor
             return error(message, t.start, t.end);
         }
         let head = lower(type_first);
-        let call = matches!(rest.get(1), Some(Token { tok: Tok::Punct('('), .. }));
-        if (head == "rows" || head == "row") && call {
+        if (head == "rows" || head == "row") && matches!(rest.get(1), Some(Token { tok: Tok::Punct('('), .. })) {
             return error("A nested row or rows member is not built yet: nested writes wait until Reylo takes multi-statement or Postgres-only forms.", type_span.0, type_span.1);
         }
-        let (ty, schema) = if (head == "json" || head == "jsonb") && call {
-            match &rest[2..] {
-                [Token { tok: Tok::Str(text), .. }, Token { tok: Tok::Punct(')'), .. }] => match serde_json::from_str::<Value>(text) {
+        // An array of JSON is a type as any other.
+        let array = matches!(rest.get(1), Some(Token { tok: Tok::Punct('['), .. }));
+        let (ty, schema) = if (head == "json" || head == "jsonb") && rest.len() > 1 && !array {
+            match (&rest.get(1).map(|t| &t.tok), rest.get(2).map(|t| &t.tok), rest.get(3).map(|t| &t.tok), rest.len()) {
+                (Some(Tok::Punct('(')), Some(Tok::Str(text)), Some(Tok::Punct(')')), 4) => match serde_json::from_str::<Value>(text) {
                     Ok(schema) if schema.get("default").is_some() => {
                         return error(format!("A key the row leaves out takes its column's default, by omission: `{name}`'s schema cannot give it one. Write `{name}?` with `not null` for a column that has a default."), rest[2].start, rest[2].end)
                     }
@@ -1563,6 +1566,33 @@ fn text_qualified(m: &Member) -> bool {
     !rest.trim().is_empty()
 }
 
+/// Each field of the row values the members hold, at any depth, as SQL that names it. Postgres reads a JSON
+/// object into a row value by its keys, and passes over one the type has no field for, as where a migration
+/// renamed or dropped it since the statement was built. A statement that names each field is refused instead. A
+/// type's fields are named once.
+fn row_fields(found: &Found, columns: &[crate::api::Column], domains: &std::collections::BTreeMap<String, String>) -> Vec<String> {
+    fn add(of: String, ty: &Type, domains: &std::collections::BTreeMap<String, String>, seen: &mut std::collections::HashSet<Option<String>>, out: &mut Vec<String>) {
+        match &ty.kind {
+            Kind::Struct(row) if ty.is_row_value(domains) && seen.insert(ty.label.clone()) => {
+                for f in &row.fields {
+                    let (field, before) = (format!("({of}.{})", quote(&f.name, Dialect::Postgres)), out.len());
+                    add(field.clone(), &f.ty, domains, seen, out);
+                    if out.len() == before {
+                        out.push(field);
+                    }
+                }
+            }
+            Kind::Array(array) => add(format!("({of}[1])"), &array.element.ty, domains, seen, out),
+            _ => {}
+        }
+    }
+    let (mut seen, mut out) = (std::collections::HashSet::new(), Vec::new());
+    for (m, c) in found.members.iter().zip(columns).filter(|(m, _)| m.schema.is_none()) {
+        add(format!("(NULL::{})", m.ty), &c.ty, domains, &mut seen, &mut out);
+    }
+    out
+}
+
 /// What the expansion writes for `found`, standing where the author put it.
 pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server) -> Lowered {
     // A typed JSON parameter is the dialect's JSON parameter, its schema left out: Postgres
@@ -1603,14 +1633,26 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                     w.member(k, &format!("{} {}", q(&m.name), m.ty));
                 }
             };
+            // The parameter, beside the fields it is written with (`row_fields`), in a branch that Postgres
+            // checks as it reads the statement and drops as it plans it.
+            let document = |w: &mut Writer, ty: &str| {
+                if found.fields.is_empty() {
+                    w.placeholder(placeholder);
+                    w.push(&format!("::{ty}"));
+                } else {
+                    w.push("CASE WHEN TRUE THEN ");
+                    w.placeholder(placeholder);
+                    w.push(&format!("::{ty} ELSE to_{ty}(ROW({})) END", found.fields.join(", ")));
+                }
+            };
             // The rows are read as `json`, which Postgres only validates, rather than `jsonb`, which
             // it parses into a tree with every object's keys sorted: on 10,000 rows of 16 columns
             // that parse alone took 32 ms against 7, and the insert 63 ms against 91 end to end.
             // The values read are the same for every type; a `json` member keeps the text as sent.
             let reader = |w: &mut Writer| {
                 w.push(if found.one { "json_to_record(" } else { "json_to_recordset(" });
-                w.placeholder(placeholder);
-                w.push("::json)");
+                document(w, "json");
+                w.push(")");
             };
             if found.insert {
                 let copies = (0..ms.len()).any(|k| copied_at(found, k).is_some());
@@ -1622,8 +1664,8 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                 if found.one && copies {
                     // The object itself, which the key tests read.
                     w.push(" FROM (SELECT ");
-                    w.placeholder(placeholder);
-                    w.push(&format!("::jsonb AS \"reylo.v\") AS \"reylo.e\", jsonb_to_record(\"reylo.e\".\"reylo.v\") AS {alias}("));
+                    document(&mut w, "jsonb");
+                    w.push(&format!(" AS \"reylo.v\") AS \"reylo.e\", jsonb_to_record(\"reylo.e\".\"reylo.v\") AS {alias}("));
                     coldefs(&mut w);
                     w.push(")");
                 } else if found.one {
@@ -1648,8 +1690,8 @@ pub fn lower(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
                     // again for each key, as `json` would (106 ms against 141 for 10,000 rows).
                     // The element's number decides the order the rows are inserted in.
                     w.push(" FROM jsonb_array_elements(");
-                    w.placeholder(placeholder);
-                    w.push(&format!("::jsonb) WITH ORDINALITY AS \"reylo.e\"(\"reylo.v\", \"reylo.n\"), jsonb_to_record(\"reylo.e\".\"reylo.v\") AS {alias}("));
+                    document(&mut w, "jsonb");
+                    w.push(&format!(") WITH ORDINALITY AS \"reylo.e\"(\"reylo.v\", \"reylo.n\"), jsonb_to_record(\"reylo.e\".\"reylo.v\") AS {alias}("));
                     coldefs(&mut w);
                     w.push(") ORDER BY \"reylo.e\".\"reylo.n\"");
                 }
@@ -2052,6 +2094,14 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
         }
         for (f, c) in found.iter_mut().zip(&columns) {
             f.copied = copies(f, c, dialect);
+        }
+    }
+    // On Postgres a member that holds a row value names its fields, a round later too.
+    if dialect == Dialect::Postgres {
+        for (f, (_, probe)) in found.iter_mut().zip(&probes) {
+            if let Some(probe) = probe {
+                f.fields = row_fields(f, &probe.columns, &probe.domains);
+            }
         }
     }
     // On MySQL an insert's ENUM or SET is declared as the column it is stored in, a round later too.
@@ -2993,6 +3043,9 @@ mod tests {
         let sql = "select e.id from :events::rows(id int8 not null, note text) e";
         let e = expand(sql, find(sql, Dialect::Postgres, &Server::default()).unwrap(), Dialect::Postgres, &Server::default());
         assert_eq!(e.sql, "select e.id from (SELECT \"reylo.r\".\"id\", \"reylo.r\".\"note\" FROM json_to_recordset(:events::json) AS \"reylo.r\"(\"id\" int8, \"note\" text) WHERE CASE WHEN ROW(\"reylo.r\".\"id\") IS NOT NULL THEN TRUE WHEN pg_catalog.concat('null for a not null member of :events')::boolean THEN NULL END) AS e");
+        let sql = "select e.docs from :events::rows(docs jsonb[], raws json[]) e";
+        let e = expand(sql, find(sql, Dialect::Postgres, &Server::default()).unwrap(), Dialect::Postgres, &Server::default());
+        assert_eq!(e.sql, "select e.docs from json_to_recordset(:events::json) AS e(\"docs\" jsonb[], \"raws\" json[])");
         let sql = "select * from :events::rows(note text)";
         let e = expand(sql, find(sql, Dialect::Postgres, &Server::default()).unwrap(), Dialect::Postgres, &Server::default());
         assert_eq!(e.sql, "select * from json_to_recordset(:events::json) AS \"events\"(\"note\" text)");
