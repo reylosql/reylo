@@ -25,7 +25,7 @@ const KINDS: [&str; 13] = [
     "zoned_datetime",
     // Postgres `interval`, MySQL `TIME`.
     "duration",
-    // Postgres `bytea`, MySQL `BINARY`, `VARBINARY` and `BLOB`, SQLite `BLOB`, SQL Server `binary`, `varbinary`, `image` and `rowversion`.
+    // Postgres `bytea`, MySQL `BINARY`, `VARBINARY` and `BLOB`, and in TypeScript a `BIT` wider than 1, SQLite `BLOB`, SQL Server `binary`, `varbinary`, `image` and `rowversion`.
     "bytes",
     // MySQL `SET`.
     "set",
