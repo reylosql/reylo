@@ -116,8 +116,8 @@ pub struct AddSampleParams {
     pub clock: std.time.TimeOfDay,
     pub civil: std.time.DateTime,
     pub at: std.time.Timestamp,
-    pub roles: [Option<UserRole>],
-    pub counts: [Option<i32>],
+    pub roles: [UserRole],
+    pub counts: [i32],
     pub span: view str,
     pub note: view Option<str>,
     pub settings: view std.json.Value,
@@ -139,8 +139,8 @@ pub fn add_sample(p: AddSampleParams) -> i64 needs { sql.Db } fails { sql.Error 
         sql.text(reylo_time_text(p.clock)),
         sql.text(reylo_datetime_text(p.civil)),
         sql.text("${reylo_datetime_text(std.time.utc(p.at))}Z"),
-        sql.text(reylo_array_text([match e { .Some(v) => Option.Some(v.label()), .None => .None } for e in p.roles], ",")),
-        sql.text(reylo_array_text([match e { .Some(v) => Option.Some("${v}"), .None => .None } for e in p.counts], ",")),
+        sql.text(reylo_array_text([Option.Some(e.label()) for e in p.roles], ",")),
+        sql.text(reylo_array_text([Option.Some("${e}") for e in p.counts], ",")),
         sql.text(p.span.to_owned()),
         match p.note { .Some(v) => sql.text(v.clone()), .None => sql.null() },
         sql.text(std.json.encode(p.settings)),
@@ -151,9 +151,9 @@ pub fn add_sample(p: AddSampleParams) -> i64 needs { sql.Db } fails { sql.Error 
 pub struct AddShapeParams {
     pub id: i32,
     pub centre: view str,
-    pub boxes: [Option<str>],
-    pub raws: [Option<Vec<u8>>],
-    pub docs: [Option<std.json.Value>],
+    pub boxes: [str],
+    pub raws: [Vec<u8>],
+    pub docs: [std.json.Value],
     pub paid: decimal.Decimal,
     pub closes: std.time.TimeOfDay,
     pub seen: std.time.Timestamp,
@@ -164,13 +164,44 @@ pub fn add_shape(p: AddShapeParams) -> i64 needs { sql.Db } fails { sql.Error } 
     sql.frag(r#"insert into shapes values ($1, $2, $3, $4, $5, $6, $7, $8)"#).prepare()?.exec([
         sql.text("${p.id}"),
         sql.text(p.centre.to_owned()),
-        sql.text(reylo_array_text([match e { .Some(v) => Option.Some(v.clone()), .None => .None } for e in p.boxes], ";")),
-        sql.text(reylo_array_text([match e { .Some(v) => Option.Some(reylo_hex(v)), .None => .None } for e in p.raws], ",")),
-        sql.text(reylo_array_text([match e { .Some(v) => Option.Some(std.json.encode(v)), .None => .None } for e in p.docs], ",")),
+        sql.text(reylo_array_text([Option.Some(e.clone()) for e in p.boxes], ";")),
+        sql.text(reylo_array_text([Option.Some(reylo_hex(e)) for e in p.raws], ",")),
+        sql.text(reylo_array_text([Option.Some(std.json.encode(e)) for e in p.docs], ",")),
         sql.text(reylo_money_text(p.paid)),
         sql.text(reylo_time_text(p.closes)),
         sql.text("${reylo_datetime_text(std.time.utc(p.seen))}Z"),
     ])?
+}
+
+pub struct AddShapesShapesItem {
+    pub id: i32,
+    pub centre: str,
+    pub boxes: Vec<Option<str>>,
+    pub raws: Vec<Option<Vec<u8>>>,
+    pub paid: decimal.Decimal,
+    pub closes: std.time.TimeOfDay,
+    pub seen: std.time.Timestamp,
+}
+
+priv fn AddShapesShapesItem.json(v: AddShapesShapesItem) -> str {
+    reylo_object([
+        ("id", Option.Some(std.json.encode("${v.id}"))),
+        ("centre", Option.Some(std.json.encode(v.centre.clone()))),
+        ("boxes", Option.Some(std.json.encode(reylo_array_text([match e { .Some(v) => Option.Some(v.clone()), .None => .None } for e in v.boxes], ";")))),
+        ("raws", Option.Some(std.json.encode(reylo_array_text([match e { .Some(v) => Option.Some(reylo_hex(v)), .None => .None } for e in v.raws], ",")))),
+        ("paid", Option.Some(std.json.encode(reylo_money_text(v.paid)))),
+        ("closes", Option.Some(std.json.encode(reylo_time_text(v.closes)))),
+        ("seen", Option.Some(std.json.encode("${reylo_datetime_text(std.time.utc(v.seen))}Z"))),
+    ])
+}
+
+pub struct AddShapesParams {
+    pub shapes: [AddShapesShapesItem],
+}
+
+/// `queries/add_shapes.sql`
+pub fn add_shapes(p: AddShapesParams) -> i64 needs { sql.Db } fails { sql.Error } {
+    sql.frag(r#"insert into shapes ("id", "centre", "boxes", "raws", "paid", "closes", "seen") SELECT "shapes"."id", "shapes"."centre", "shapes"."boxes", "shapes"."raws", "shapes"."paid", "shapes"."closes", "shapes"."seen" FROM ROWS FROM (json_to_recordset($1::json) AS ("id" integer, "centre" point, "boxes" box[], "raws" bytea[], "paid" money, "closes" time, "seen" timestamptz)) WITH ORDINALITY AS "shapes"("id", "centre", "boxes", "raws", "paid", "closes", "seen", "reylo.n") ORDER BY "shapes"."reylo.n""#).prepare()?.exec([sql.text(reylo_list([e.json() for e in p.shapes]))])?
 }
 
 pub struct AddUserParams {
@@ -922,9 +953,11 @@ priv fn reylo_money(v: sql.Val) -> decimal.Decimal fails { sql.Error } {
     try { decimal.Decimal.parse_exact("$sign$amount")? } catch { _ => fail sql.Error.Decode }
 }
 
-/// `$0,0001234.50`: a locale with another symbol, or where a comma starts the cents, refuses it.
+/// `$0,0001234.0`: a locale with another symbol, or where a comma starts the cents, refuses it, the
+/// second for its point, which every amount has.
 priv fn reylo_money_text(d: decimal.Decimal) -> str {
     let s = d.to_str()
+    if !s.contains(".") { s.push(".0") }
     if s.starts_with("-") { "-$$0,000${s[1..s.len()]}" } else { "$$0,000$s" }
 }
 
