@@ -299,7 +299,7 @@ mod postgres {
         use super::*;
         use Nested::{Item, List};
 
-        /// On tokio-postgres, and on sqlx, which writes the same.
+        /// On tokio-postgres, and on sqlx, which writes the same but for an empty array, of one dimension there.
         fn sent(list: Vec<Nested<i32>>) -> Result<Vec<u8>, String> {
             let mut out = Vec::new();
             let written = BindNested(list.clone()).write_pg(PgType::array(1007, 23), &mut out).map(|_| out).map_err(|e| e.to_string());
@@ -308,7 +308,10 @@ mod postgres {
                 use crate::sqlx::Encode;
                 let mut buf = crate::sqlx::postgres::PgArgumentBuffer::default();
                 let bound = BindNested(list).encode_by_ref(&mut buf).map(|_| buf.to_vec()).map_err(|e| e.to_string());
-                assert_eq!(written, bound);
+                match (&written, &bound) {
+                    (Ok(written), Ok(bound)) if written[..4] == [0; 4] => assert!(PgNested::<i32, i32>::decode_pg_binary(bound, 0).unwrap().0.is_empty()),
+                    _ => assert_eq!(written, bound),
+                }
             }
             written
         }
