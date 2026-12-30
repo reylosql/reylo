@@ -218,7 +218,7 @@ fn call(agent: &ureq::Agent, host: &str, region: &str, method: &str, path: &str,
     };
     let mut response = sent.map_err(|e| Error::unreachable(format!("couldn't reach the DSQL API: {e}")))?;
     let status = response.status().as_u16();
-    let text = response.body_mut().read_to_string().unwrap_or_default();
+    let text = response.body_mut().read_to_string().map_err(|e| Error::unreachable(format!("couldn't read the DSQL API's answer: {e}")))?;
     let value: serde_json::Value = serde_json::from_str(&text).unwrap_or(serde_json::Value::Null);
     if !(200..300).contains(&status) {
         let message = value.get("message").or_else(|| value.get("Message")).and_then(|m| m.as_str()).unwrap_or(text.as_str());

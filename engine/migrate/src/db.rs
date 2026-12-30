@@ -535,13 +535,12 @@ pub(crate) fn pg_error(e: tokio_postgres::Error) -> Error {
 
 #[cfg(feature = "cli")]
 pub(crate) fn mysql_error(e: mysql_async::Error) -> Error {
+    let lost = reylo_engine::clients::mysql_async::lost(&e);
     match e {
-        // The server says it is ending the session before it does (`ER_SERVER_SHUTDOWN`,
-        // `ER_SESSION_WAS_KILLED`, `ER_CLIENT_INTERACTION_TIMEOUT`), and a proxy that still answers
-        // says it lost the server behind it (`CR_SERVER_GONE_ERROR`, `CR_SERVER_LOST`).
-        mysql_async::Error::Server(s) => Error { message: s.message, code: Some(s.code.to_string()), fields: None }.lost(matches!(s.code, 1053 | 3169 | 4031 | 2006 | 2013)),
-        other => Error::new(other.to_string()).lost(reylo_engine::clients::mysql_async::lost(&other)),
+        mysql_async::Error::Server(s) => Error { message: s.message, code: Some(s.code.to_string()), fields: None },
+        other => Error::new(other.to_string()),
     }
+    .lost(lost)
 }
 
 /// `name`, a libc locale, as `known` (a server's locale names) spells it: itself, else one that differs
@@ -589,9 +588,7 @@ fn mysql_create_refused(code: u16, message: &str) -> Option<bool> {
 pub(crate) fn sqlite_error(e: rusqlite::Error) -> Error {
     // Busy, as a host's driver names it too, which a run waits on as on a lock.
     let busy = matches!(&e, rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::DatabaseBusy);
-    // A file that can't be opened, as one whose directory isn't there or that another account owns.
-    let unopened = matches!(&e, rusqlite::Error::SqliteFailure(f, _) if f.code == rusqlite::ErrorCode::CannotOpen);
-    Error { message: e.to_string(), code: busy.then(|| "SQLITE_BUSY".into()), fields: None }.lost(unopened)
+    Error { message: e.to_string(), code: busy.then(|| "SQLITE_BUSY".into()), fields: None }
 }
 
 /// The statements of a SQLite script, each ended where SQLite's own reading ends it: at the first `;`
@@ -869,7 +866,7 @@ impl Db {
                 if crate::turso::holds_own_sql(&path) {
                     return Ok(Db::Host(Box::new(crate::turso::Host::open(&path, base, None).await?)));
                 }
-                Ok(Db::Sqlite(rusqlite::Connection::open(path).map_err(sqlite_error)?))
+                Ok(Db::Sqlite(rusqlite::Connection::open(path).map_err(|e| sqlite_error(e).lost(true))?))
             }
             Dialect::Sqlserver => Ok(Db::Sqlserver(Box::new(open_sqlserver(url).await?))),
         }
@@ -882,7 +879,7 @@ impl Db {
             let path = sqlite_path(url, base)?;
             if !crate::turso::holds_own_sql(&path) {
                 let flags = rusqlite::OpenFlags::SQLITE_OPEN_READ_ONLY | rusqlite::OpenFlags::SQLITE_OPEN_NO_MUTEX | rusqlite::OpenFlags::SQLITE_OPEN_URI;
-                return Ok(Db::Sqlite(rusqlite::Connection::open_with_flags(path, flags).map_err(sqlite_error)?));
+                return Ok(Db::Sqlite(rusqlite::Connection::open_with_flags(path, flags).map_err(|e| sqlite_error(e).lost(true))?));
             }
         }
         Db::connect(url, base).await

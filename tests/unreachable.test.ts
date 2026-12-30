@@ -167,6 +167,8 @@ test("what the database or the files answer stays a 1", async () => {
     const run = await reylo(root, args, env);
     assert.equal(run.status, 1, `${args.join(" ")}: ${run.out}`);
   }
+  // A file the SQL names that can't be opened is the SQL's, over a database that is open.
+  assert.equal((await reylo(root, ["run", "vacuum into 'missing/backup.db'"], env)).status, 1);
   // No database was tried: there's no URL, it names no database Reylo migrates, or the build is offline by choice.
   for (const url of ["", "redis://127.0.0.1/0"]) {
     const run = await reylo(project(), ["migrate", "status"], { DATABASE_URL: url });
@@ -239,6 +241,17 @@ test("a dry run that loses this database while it reads its rows is a 2, never a
     assert.equal(cut.status, 2, cut.out);
   } finally {
     await pg.drop();
+  }
+});
+
+test("a generator that loses the database as it reads the schema is a 2", { skip: pgLive || mysqlLive }, async () => {
+  const [pg, mysql] = [await postgresDatabase("unreachable_schema"), await mysqlDatabase("unreachable_schema")];
+  try {
+    for (const url of [await cutting(pg.url, "pg_class"), await cutting(mysql.url, "information_schema")]) {
+      await unanswered(url, [["generate:typescript", "src", "--out", "src/queries.ts"], ["generate:rust-sqlx", "src", "--out", "src/queries.rs"]]);
+    }
+  } finally {
+    await Promise.all([pg.drop(), mysql.drop()]);
   }
 });
 

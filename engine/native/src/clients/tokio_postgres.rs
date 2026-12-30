@@ -257,7 +257,13 @@ pub fn session_error(e: &::tokio_postgres::Error) -> Option<HostError> {
 /// A catalog query's error where it is not the session's ([`session_error`]): the query's own, `what`
 /// saying how it failed, with the query under it.
 pub fn query_error(e: &::tokio_postgres::Error, what: &str, sql: &str) -> HostError {
-    session_error(e).unwrap_or_else(|| HostError { code: e.as_db_error().map(|d| d.code().code().to_string()), ..HostError::new(Kind::Catalog, format!("catalog query {what}: {}\n    {sql}", pg_message(e))) })
+    session_error(e).unwrap_or_else(|| HostError { code: e.as_db_error().map(|d| d.code().code().to_string()), ..HostError::new(catalog_kind(e), format!("catalog query {what}: {}\n    {sql}", pg_message(e))) })
+}
+
+/// What the failure of a read of the catalog is where it is not the session's ([`session_error`]):
+/// the read's own, or the connection's.
+pub(crate) fn catalog_kind(e: &::tokio_postgres::Error) -> Kind {
+    if lost(e) { Kind::Lost } else { Kind::Catalog }
 }
 
 /// The rows of a catalog query over `client`, its statement taken from `prepared` where there is one.

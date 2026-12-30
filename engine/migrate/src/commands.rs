@@ -6289,7 +6289,7 @@ async fn deploy_once(db: &mut Db, opts: &Options, log: Log<'_>, applied: &mut Ve
                 crate::locks::Says::MayHaveRun(e) => {
                     // Marked started, as a run cut off leaves it, so that every later deploy stops at it.
                     let _ = insert_row(db, m, false, None).await;
-                    Some(("failed", deploy_failure(m, &e, d, false, false, false), e))
+                    Some(("failed", deploy_failure(m, &e, d, false, false), e))
                 }
             };
             if let Some((what, problem, e)) = stopped {
@@ -6318,7 +6318,7 @@ async fn deploy_once(db: &mut Db, opts: &Options, log: Log<'_>, applied: &mut Ve
                 let ran: Vec<String> = history.iter().filter(|r| r.applied).map(|r| r.name.clone()).chain(applied.iter().filter(|a| a["state"] == "applied").filter_map(|a| a["name"].as_str().map(String::from)).filter(|n| !history.iter().any(|r| r.applied && &r.name == n))).collect();
                 let problem = match if started { None } else { rows_failure(db, opts, m, &f, &ran, &plan.pending).await } {
                     Some(problem) => problem,
-                    None => deploy_failure(m, &f.error, d, started, f.undone, holds_with_a_row(db)),
+                    None => deploy_failure(m, &f.error, d, started, f.undone),
                 };
                 print_problems(&[problem], log);
                 code = f.error.exit();
@@ -7032,9 +7032,8 @@ fn would_block_problem(m: &Migration, e: &Error, tables: &[String]) -> Problem {
 /// A migration deploy ran that failed: its error, what of it may be in place, and what to do next.
 /// Where nothing of it is in place ([`run_undone`]), nor of its row, it is said to have rolled back,
 /// and to be fixed and run again; elsewhere, where its change or its row may be in place, the dry run
-/// says which. `row` is whether a row holds the database for the run ([`holds_with_a_row`]), which a
-/// run that lost its connection can't delete.
-fn deploy_failure(m: &Migration, e: &Error, d: Dialect, started: bool, undone: bool, row: bool) -> Problem {
+/// says which.
+fn deploy_failure(m: &Migration, e: &Error, d: Dialect, started: bool, undone: bool) -> Problem {
     let problem = Problem::new("migration-failed", format!("The migration {} failed", m.name)).note(&e.message);
     if started {
         return problem
@@ -7052,11 +7051,9 @@ fn deploy_failure(m: &Migration, e: &Error, d: Dialect, started: bool, undone: b
     }
     // Lost while the file and its row ran in one transaction, which may have committed.
     if e.is_unreachable() {
-        let problem = Problem { title: format!("The connection was lost while running {}", m.name), ..problem }.note("It was either applied whole or not at all, and the migration history records which.");
-        return match row {
-            true => problem.fix("Once the database answers, free it from this run, then deploy again to pick up from there", &["reylo migrate release", "reylo migrate deploy"]),
-            false => problem.fix("Once the database answers, deploy again to pick up from there", &["reylo migrate deploy"]),
-        };
+        return Problem { title: format!("The connection was lost while running {}", m.name), ..problem }
+            .note("It was either applied whole or not at all, and the migration history records which.")
+            .fix("Once the database answers, deploy again to pick up from there", &["reylo migrate deploy"]);
     }
     let problem = Problem { title: format!("The migration {} failed and was rolled back", m.name), ..problem }.note("Nothing was recorded, so the next deploy runs it again.");
     // Stopped rather than refused, by a lock another session held (`LOCK_HELD`), or by Postgres
@@ -16528,7 +16525,7 @@ mod tests {
         let m = Migration { name: "20261027110000_b.sql".into(), time: "20261027110000".into(), path: "b.sql".into(), sql: String::new() };
         let advice = |d: Dialect, code: &str| {
             let e = Error { code: Some(code.into()), ..Error::new("stopped".into()) };
-            deploy_failure(&m, &e, d, false, true, false).fixes.into_iter().map(|(lead, _)| lead).collect::<Vec<_>>()
+            deploy_failure(&m, &e, d, false, true).fixes.into_iter().map(|(lead, _)| lead).collect::<Vec<_>>()
         };
         // A lock wait the run gave up on, on every dialect.
         for d in [Dialect::Postgres, Dialect::Sqlite, Dialect::Sqlserver] {
@@ -16539,10 +16536,9 @@ mod tests {
         assert_eq!(advice(Dialect::Postgres, "25P04"), ["Raise the limit or stop the cancel, then deploy again"]);
         // Any other failure is the file's.
         assert_eq!(advice(Dialect::Postgres, "42601")[0], "Fix the file, update the lock, then deploy again");
-        // A connection lost is neither, and a row that holds the database for the run outlives it.
-        let lost = |row| deploy_failure(&m, &Error::unreachable("connection closed".into()), Dialect::Sqlite, false, true, row).fixes.remove(0).1;
-        assert_eq!(lost(false), ["reylo migrate deploy"]);
-        assert_eq!(lost(true), ["reylo migrate release", "reylo migrate deploy"]);
+        // A connection lost is neither.
+        let lost = deploy_failure(&m, &Error::unreachable("connection closed".into()), Dialect::Sqlite, false, true);
+        assert_eq!(lost.fixes, [("Once the database answers, deploy again to pick up from there".to_string(), vec!["reylo migrate deploy".to_string()])]);
     }
 
     #[test]

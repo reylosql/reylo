@@ -58,7 +58,7 @@ $ reylo run 'alter table users add column bio text'
 ✓ alter table users add column bio text
 ```
 
-Pass `--url` to target another database. It exits 1 when a statement fails, and 2 when it can't reach the database.
+Pass `--url` to target another database. It exits 1 when a statement fails, and 2 when it can't reach the database. If the connection drops partway, earlier statements may have run.
 
 A statement that returns rows prints them, up to 50:
 

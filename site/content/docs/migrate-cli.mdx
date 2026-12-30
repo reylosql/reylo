@@ -878,7 +878,7 @@ If `deploy` loses its connection, some migrations may have run. The next deploy 
 
 - **On Postgres, SQLite, and SQL Server,** it runs the rest.
 - **On MySQL,** it runs the rest too, unless one was cut off partway. Then it exits `1` until you [settle it](/docs/migrate/mysql#interrupted-deploys-and-executable-comments).
-- **On Aurora DSQL and Turso Cloud,** it exits `1` until you run [`reylo migrate release`](#release).
+- **On Aurora DSQL and Turso Cloud,** it may exit `1` because the lost run still holds the database. Once no other deploy is running, free it with [`reylo migrate release`](#release).
 
 With `--json`, the code is also in `exit`. With `deploy --dry-run -- <command>`, the code is your command's once it runs.
 
