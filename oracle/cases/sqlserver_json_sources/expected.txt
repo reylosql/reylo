@@ -1,9 +1,12 @@
+beside_json.sql: many () -> { list: json (decimal(20,2) | json?)[], pair: json (decimal(20,2), json?) }
+chosen.sql: many () -> { doc: json { filled?: json?, chosen?: json?, text?: nvarchar(UTF-16, ill-formed), filled_text?: nvarchar(UTF-16, ill-formed) }? }
 hex_literals.sql: many () -> { doc: json { id: int, total: decimal(20,2), code: varbinary(≤8), mark: varbinary(≤2), longer?: varbinary(≤9) }? }
 in_constructors.sql: many () -> { doc: json { derived: json?, stored: nvarchar(≤200 units, UTF-16, ill-formed)?, one: json?, name: nvarchar(≤200 units, UTF-16, ill-formed)? } }
 modified.sql: many () -> { doc: json { id: int, meta?: json?, tagged?: json? }? }
 modified_in_constructors.sql: many () -> { doc: json { id: int, meta: json?, text: nvarchar(≤200 units, UTF-16, ill-formed)? }, list: json json?[], alone: nvarchar(UTF-16, ill-formed)? }
-passed_on.sql: many () -> { docs: json ({ doc?: json?, filled?: json?, same?: json?, first?: json?, text?: nvarchar(UTF-16, ill-formed), one?: json? })[]? }
+passed_on.sql: many () -> { docs: json ({ doc?: json?, filled?: json?, same?: json?, first?: json?, text?: json?, one?: json? })[]? }
 through_derived.sql: many () -> { docs: json ({ doc?: json?, id: int })[]? }
+through_query.sql: many () -> { docs: json ({ part?: json?, name?: nvarchar(≤200 units, UTF-16, ill-formed), filled?: json? })[]? }
 through_union.sql: many () -> { docs: json ({ doc?: json? })[]? }
 through_views.sql: many () -> { docs: json ({ doc?: json?, text?: nvarchar(≤200 units, UTF-16, ill-formed), loud?: nvarchar(≤200 units, UTF-16, ill-formed), renamed?: json?, called?: json? })[]? }
 through_with.sql: many () -> { docs: json ({ doc?: json?, id: int })[]? }

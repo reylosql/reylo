@@ -456,7 +456,7 @@ How Reylo infers nested JSON shapes:
 - **A name with dots** nests its last part in objects named by the others, as in `o.total as [amount.value]`.
 - **One object** instead of an array comes from `without_array_wrapper`, if the subquery returns at most one row, as with `top 1`. A `root('name')` wraps the whole in an object with that key.
 - **Inside a document**, a nested `for json` subquery is written as the JSON it builds. So are `json_query(…)`, `json_modify(…)`, and `isnull(…, '[]')` of one, and SQL Server 2022's `json_object` and `json_array`. Any other text is a string. So is a `without_array_wrapper` subquery there, or `isnull` of one, unless `json_query(…)` wraps it.
-- **A document from elsewhere.** An `nvarchar(max)` column of a view, a derived table, or a `with` query may hold a document, so inside another it's typed as any JSON.
+- **A document from elsewhere.** An `nvarchar(max)` or `nvarchar(4000)` column of a view, a derived table, or a `with` query may hold a document, and so may a computed column. Inside another document it's typed as any JSON. For a string, cast it to a shorter type, as in `cast(name as nvarchar(200))`.
 - **Values in a document** have the type their column does, with your [codecs](/docs/configuration#jscodecs) applied.
 - **Text and numbers you write** keep their column's type, as they do outside JSON. So `'kind': 'card'` is `{ kind: string }`.
 - **A `case` or `iif`** is text, even if every branch builds JSON. At the top it's a `string`, and inside a document it's written as one.
