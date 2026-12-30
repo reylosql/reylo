@@ -1,0 +1,1 @@
+select (select 1, 2) in (select 1, null) as a, (id, name) in (select author_id, title from posts) as b, (id, name) not in (select author_id, editor_id from posts) as c, (select 1, null) = (select 1, 2) as d, (select id, name) = (select 1, 'ann') as e from people

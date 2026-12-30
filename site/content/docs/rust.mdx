@@ -280,6 +280,12 @@ let published = posts_by_publication::Query { status: Publication::Published }.r
 
 A type that doesn't convert fails to compile, and the error names the parameter. A JSON parameter takes any value serde writes.
 
+A parameter can't be a Postgres row value, such as `:user::users`, since Postgres reads its fields by position. Take it in a `::row`, which matches them by name:
+
+```sql
+select input.owner from :input::row(owner users) as input
+```
+
 ### Results
 
 What `.run()` returns follows the statement's cardinality:

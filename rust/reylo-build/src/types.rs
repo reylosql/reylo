@@ -1060,6 +1060,24 @@ impl Types {
         }
     }
 
+    /// Why the parameter `name` of type `t`, a row type's or an array of one, is refused: Postgres reads a row
+    /// value by its fields' order, which another database may have otherwise, where a member of `::row` goes as
+    /// JSON, by their names.
+    pub(crate) fn whole_row(&self, t: &Type, name: &str) -> String {
+        // A domain keeps its own name, whose checks the value is held to.
+        let (mut of, mut lists) = (t, String::new());
+        while let Kind::Array(a) = &of.kind {
+            if of.label.as_deref().is_some_and(|name| self.domains.contains_key(name)) {
+                break;
+            }
+            lists.push_str("[]");
+            of = &a.element.ty;
+        }
+        let row = of.label.as_deref().unwrap_or("record");
+        let member = if name.starts_with(|c: char| c.is_ascii_digit()) { "value" } else { name };
+        format!("the parameter `{name}` is a row value of {row}, which Postgres reads by position: take it in a `::row`, which goes by its fields' names, with `from :input::row({member} {row}{lists}) as input`, and use `input.{member}`")
+    }
+
     /// An item's stand-in name, until [`Types::finish`] names it.
     fn name(&mut self, base: String, fallback: String) -> Ident {
         self.name_or_singular(base, fallback, None)
@@ -3316,6 +3334,10 @@ mod tests {
         let mut types = Types::new(Dialect::Postgres, on, domains, Span::call_site(), false);
         let c1 = types.column(&named_comp, false, "addr").unwrap();
         let c2 = types.column(&anon_record, false, "buyer").unwrap();
+        let refused = types.whole_row(&Type::array(Slot::nullable(named_comp.clone().named("public.home"))), "homes");
+        assert!(refused.contains("`from :input::row(homes public.home[]) as input`"), "{refused}");
+        let refused = types.whole_row(&Type::array(Slot::nullable(named_comp)), "homes");
+        assert!(refused.contains("the parameter `homes` is a row value of public.address") && refused.contains("`from :input::row(homes public.address[]) as input`"), "{refused}");
         let finished = types.finish(&BTreeSet::new()).unwrap();
         assert_eq!(normal(finished.named(c1.ty())), "Address");
         assert_eq!(normal(finished.named(c2.ty())), "Buyer");

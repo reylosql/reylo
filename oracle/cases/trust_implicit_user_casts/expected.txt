@@ -9,7 +9,7 @@ length_column.sql: many () -> { v: int4? }
 like_cast.sql: one () -> { v: bool? }
 like_column.sql: many () -> { v: bool? }
 mixed_numbers.sql: many () -> { rounded: numeric, widest: numeric }
-pass_through.sql: one () -> { a: (public.boxed{ v: int4? })[]?, j: jsonb?, n: int8 }
+pass_through.sql: one () -> { a: (public.boxed{ v: int4? })[]?, j: jsonb int32?, n: int8 }
 repeat_column.sql: many () -> { v: text(¬NUL)? }
 replace_cast.sql: one () -> { v: text(¬NUL)? }
 replace_column.sql: many () -> { v: text(¬NUL)? }
