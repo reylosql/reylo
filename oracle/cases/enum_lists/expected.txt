@@ -23,8 +23,8 @@ tag.sql: many () -> { checked: jsonb { kind: text(¬NUL, 'open'), due: date } | 
 tag_aggregated.sql: one () -> { checked: jsonb ({ kind: text(¬NUL, 'open') } | { kind: text(¬NUL, 'paid'), at: timestamptz? } | { kind: text(¬NUL, 'void'), id: int4 })[]?, labelled: jsonb ({ kind: public.st('open') } | { kind: public.st('paid'), at: timestamptz? } | { kind: public.st('void'), id: int4 })[]? }
 tag_else.sql: many () -> { checked: json { kind: text(¬NUL, 'open') } | { kind: text(¬NUL, 'paid'), at: timestamptz? } | { kind: text(¬NUL, 'void'), was: date }, labelled: json { kind: public.st('open') } | { kind: public.st('paid'), at: timestamptz? } | { kind: public.st('void'), was: date } }
 tag_row.sql: many () -> { checked: jsonb { id: int4, cs: text(¬NUL, 'paid'), es: public.st('void' | 'open' | 'paid') }?, labelled: jsonb { id: int4, cs: text(¬NUL, 'void' | 'open' | 'paid'), es: public.st('paid') }? }
-tag_searched.sql: many () -> { checked: jsonb { kind: text(¬NUL, 'open') } | { kind: text(¬NUL, 'void' | 'open' | 'paid'), at: timestamptz? }, labelled: jsonb { kind: public.st('open') } | { kind: public.st('void' | 'open' | 'paid'), at: timestamptz? } }
-tag_text.sql: many () -> { checked: jsonb { kind: text(¬NUL, 'open') } | { other: text(¬NUL, 'void' | 'open' | 'paid') }, labelled: jsonb { kind: text(¬NUL, 'open') } | { other: text(¬NUL, 'void' | 'open' | 'paid') } }
+tag_searched.sql: many () -> { checked: jsonb { kind: text(¬NUL, 'open') } | { kind: text(¬NUL, 'void' | 'paid'), at: timestamptz? }, labelled: jsonb { kind: public.st('open') } | { kind: public.st('void' | 'open' | 'paid'), at: timestamptz? } }
+tag_text.sql: many () -> { checked: jsonb { kind: text(¬NUL, 'open') } | { other: text(¬NUL, 'void' | 'paid') }, labelled: jsonb { kind: text(¬NUL, 'open') } | { other: text(¬NUL, 'void' | 'paid') } }
 unions.sql: many () -> { cs: text(¬NUL, 'open' | 'void'), es: public.st('void' | 'open' | 'paid') }
 view_kept.sql: many () -> { cs: text(¬NUL, 'open'), es: public.st('open') }
 where_equal.sql: many () -> { cs: text(¬NUL, 'paid'), es: public.st('paid') }

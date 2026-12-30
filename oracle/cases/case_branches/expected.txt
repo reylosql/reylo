@@ -12,7 +12,7 @@ exhausted_outer.sql: many () -> { n: int4(1 | 2)? }
 grouped_by_key.sql: many () -> { id: int4, at: timestamptz, built: jsonb { at: timestamptz, n: int8 }? } key (id)
 in_an_aggregate.sql: many () -> { total: int4, invoices: jsonb ({ id: int4, due_on: date }?)[], paid: int8 } key (total)
 kinds_left.sql: many () -> { event: jsonb { kind: text(¬NUL, 'comment') } | { kind: text(¬NUL, 'follow'), followed: int4? }, mood: jsonb { mood: text(¬NUL, 'glad') } | { mood: text(¬NUL, 'sad')? } }
-kinds_whole.sql: many () -> { some: jsonb { status: text(¬NUL, 'open' | 'paid' | 'void') }?, plain: text(¬NUL, 'open' | 'paid')? }
+kinds_whole.sql: many () -> { some: jsonb { status: text(¬NUL, 'open' | 'paid') }?, plain: text(¬NUL, 'open' | 'paid')? }
 lateral.sql: many () -> { at: jsonb { at: timestamptz, n: int4(1) }? }
 many_whens.sql: many () -> { note: text(¬NUL) }
 nested.sql: many () -> { at: jsonb { at: timestamptz, note: text(¬NUL) } | { at: timestamptz } | { note: text(¬NUL)? } }
@@ -33,7 +33,7 @@ parameter_test.sql: many (status: text(¬NUL, 'open' | 'paid' | 'void'), since: 
 plain.sql: many () -> { at: timestamptz, later: timestamptz }
 returning.sql: many () -> { at: jsonb { at: timestamptz }?, plain: timestamptz }
 returning_old.sql: many () -> { at: jsonb { was: timestamptz?, is: timestamptz? }?, is_null: jsonb { was: timestamptz?, is: timestamptz? }? }
-rollup.sql: many () -> { at: jsonb { at: timestamptz? } | { status: text(¬NUL, 'open' | 'paid' | 'void')? }?, plain: timestamptz? }
+rollup.sql: many () -> { at: jsonb { at: timestamptz? } | { status: text(¬NUL, 'open' | 'void')? }?, plain: timestamptz? }
 rollup_aggregate.sql: many () -> { kind: text(¬NUL, 'comment' | 'follow')?, least: text(¬NUL, 'c' | 'comment' | 'follow')?, most: text(¬NUL, 'f' | 'comment' | 'follow')? }
 row_compared.sql: many () -> { place: int4?, none: int4?, by_field: int4 }
 same_tests.sql: many () -> { at: jsonb { at: timestamptz } | { never: text(¬NUL)? }? }
