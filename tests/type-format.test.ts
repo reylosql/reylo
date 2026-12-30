@@ -45,6 +45,9 @@ test("formatType keeps number literals, as a JSON Schema's enum or const writes 
   const row = '{ columns: "auto" | 1 | 2 | -0.5 | 1e+21; version: 2 }';
   assert.equal(formatType(row, Infinity), row);
   assert.equal(formatType(row, 44), '{\n  columns: "auto" | 1 | 2 | -0.5 | 1e+21;\n  version: 2;\n}');
+  // A 64-bit integer's is a BigInt's.
+  assert.equal(formatType("{ kind: 1n | -20n; n: 2 }", 100), "{ kind: 1n | -20n; n: 2 }");
+  assert.equal(formatType("{ version: 2n; kinds: (1n | 2n)[] }", 26), "{\n  version: 2n;\n  kinds: (1n | 2n)[];\n}");
 });
 
 test("formatType reads tuples, as a JSON Schema's prefixItems writes them", () => {

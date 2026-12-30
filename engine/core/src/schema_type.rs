@@ -4,18 +4,20 @@
 //!
 //! The validator decides which values reach the column, so the type is a superset of the values
 //! it accepts: a keyword narrows the type only where the validator enforces it, under the draft it
-//! applies ([`Validator`]). A keyword that only checks (`minLength`, `pattern`, `format`,
-//! `uniqueItems`, the dependencies, `contains`) narrows nothing, and so does a keyword whose effect
-//! no type can state exactly (`not` of anything but whole JSON types). Where a reading is in doubt
+//! applies ([`Validator`]). A keyword that only checks (`minLength`, `pattern`, `uniqueItems`, the
+//! dependencies, `contains`) narrows nothing, and so does a keyword whose effect no type can state
+//! exactly (`not` of anything but whole JSON types). A `format` narrows nothing either, since few
+//! validators check one, but says what a value is meant to be read as, so the type keeps the ones a
+//! client has a type for ([`declared`]), wherever every value there is of one. Where a reading is in doubt
 //! — an unknown draft, a reference that does not resolve, a schema too deep or too large to read —
 //! the type is any value, which every value fits. Where the validator may apply one of several
 //! drafts, the type is the union of each draft's reading.
 //!
 //! The answer is JSON Schema again, in a small canonical vocabulary that every printer of Reylo's
 //! reads ([`type_schema`]): `true`, `false`, `{}`, `type` (one name or a list), `enum`, `anyOf`, an
-//! array's `prefixItems`, `items` and `minItems`, and an object's `properties`, `required` and
+//! array's `prefixItems`, `items` and `minItems`, an object's `properties`, `required` and
 //! `additionalProperties`, which is always stated, so that `true` there says the object may hold
-//! other keys. [`admits`] checks a value against it.
+//! other keys, and a `format`. [`admits`] checks a value against it.
 
 use serde_json::{json, Map, Number, Value};
 use std::cell::Cell;
@@ -366,12 +368,42 @@ enum Lits<T> {
     Some(Vec<T>),
 }
 
-/// Which numbers: none, all of them or the integers among them, or these.
+/// Which numbers: none, all of each of these kinds, no one of which holds another ([`Numbers::holds`]),
+/// or these.
 #[derive(Debug, Clone, PartialEq)]
 enum Num {
     No,
-    All { integer: bool },
+    All(Vec<Numbers>),
     Some(Vec<Number>),
+}
+
+/// Every number or every integer, of the `format` a schema declares for them where it does
+/// ([`declared`]).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+struct Numbers {
+    integer: bool,
+    format: Option<&'static str>,
+}
+
+impl Numbers {
+    const ANY: Numbers = Numbers { integer: false, format: None };
+    const INTEGERS: Numbers = Numbers { integer: true, format: None };
+
+    /// Whether each of `other` is one of these, and read as it is there: a 64-bit integer beside
+    /// other numbers is one a client must not round, so it stays apart from them.
+    fn holds(self, other: Numbers) -> bool {
+        self.format == other.format && (!self.integer || other.integer)
+    }
+
+    /// Whether `n` is one of these, and of their format.
+    fn admits(self, n: &Number) -> bool {
+        let whole = || n.as_f64().filter(|f| f.fract() == 0.0);
+        match self.format {
+            Some("int64") => n.is_i64() || !n.is_u64() && whole().is_some_and(|f| f.abs() < 9_223_372_036_854_775_808.0),
+            Some("uint64") => n.is_u64() || !n.is_i64() && whole().is_some_and(|f| (0.0..18_446_744_073_709_551_616.0).contains(&f)),
+            _ => !self.integer || is_integer(n),
+        }
+    }
 }
 
 /// Which arrays or objects: all of them, or a union of shapes (none where it is empty).
@@ -388,8 +420,35 @@ struct Ty {
     boolean: Lits<bool>,
     number: Num,
     string: Lits<String>,
+    /// The format a schema declares for the strings ([`declared`]), where they are all of them.
+    text: Option<&'static str>,
     arrays: Shapes<Arr>,
     objects: Shapes<Obj>,
+}
+
+/// The formats kept of a value of the JSON type `kind`, each one a client may have a type for: JSON
+/// Schema's own of an instant, a date and a duration, and the OpenAPI registry's of a date and time
+/// and a time with no offset and of a 64-bit integer. JSON Schema's `time` is one with an offset,
+/// which no client's type of a time of day holds.
+fn declared(kind: &str, format: &str) -> Option<&'static str> {
+    let formats: &[&'static str] = match kind {
+        "string" => &["date-time", "date-time-local", "date", "time-local", "duration"],
+        "integer" => &["int64", "uint64"],
+        _ => &[],
+    };
+    formats.iter().copied().find(|f| *f == format)
+}
+
+/// The format of a union of text of two: the one both have, and none where they differ, since a
+/// value of the union may be of either.
+fn format_union(a: Option<&'static str>, b: Option<&'static str>) -> Option<&'static str> {
+    a.filter(|_| a == b)
+}
+
+/// The format of values that two schemas hold: the one either declares, and none where they
+/// declare two.
+fn format_and(a: Option<&'static str>, b: Option<&'static str>) -> Option<&'static str> {
+    if a.is_some() && b.is_some() { format_union(a, b) } else { a.or(b) }
 }
 
 /// Arrays whose element `i` is `prefix[i]`, or `rest` past the prefix, and which hold at least
@@ -423,8 +482,8 @@ impl Clone for Ty {
         if !spend(1 + self.number.steps() + self.string.steps()) {
             return Ty::any();
         }
-        let Ty { null, boolean, number, string, arrays, objects } = self;
-        Ty { null: *null, boolean: boolean.clone(), number: number.clone(), string: string.clone(), arrays: arrays.clone(), objects: objects.clone() }
+        let Ty { null, boolean, number, string, text, arrays, objects } = self;
+        Ty { null: *null, boolean: boolean.clone(), number: number.clone(), string: string.clone(), text: *text, arrays: arrays.clone(), objects: objects.clone() }
     }
 }
 
@@ -438,19 +497,42 @@ impl Num {
     fn steps(&self) -> usize {
         if let Num::Some(list) = self { list_steps(list) } else { 0 }
     }
+
+    fn all(kind: Numbers) -> Num {
+        Num::All(vec![kind])
+    }
+
+    /// Every number of any of `kinds`, each that another holds left out.
+    fn union(kinds: impl Iterator<Item = Numbers>) -> Num {
+        let mut kept: Vec<Numbers> = Vec::new();
+        for kind in kinds {
+            if !kept.iter().any(|k| k.holds(kind)) {
+                kept.retain(|k| !kind.holds(*k));
+                kept.push(kind);
+            }
+        }
+        kept.sort();
+        Num::All(kept)
+    }
+
+    /// Whether every number is one of these.
+    fn is_any(&self) -> bool {
+        matches!(self, Num::All(kinds) if kinds.contains(&Numbers::ANY))
+    }
 }
 
 impl Ty {
     fn any() -> Ty {
-        Ty { null: true, boolean: Lits::All, number: Num::All { integer: false }, string: Lits::All, arrays: Shapes::All, objects: Shapes::All }
+        Ty { null: true, boolean: Lits::All, number: Num::all(Numbers::ANY), string: Lits::All, text: None, arrays: Shapes::All, objects: Shapes::All }
     }
 
     fn never() -> Ty {
-        Ty { null: false, boolean: Lits::No, number: Num::No, string: Lits::No, arrays: Shapes::Some(Vec::new()), objects: Shapes::Some(Vec::new()) }
+        Ty { null: false, boolean: Lits::No, number: Num::No, string: Lits::No, text: None, arrays: Shapes::Some(Vec::new()), objects: Shapes::Some(Vec::new()) }
     }
 
     fn is_any(&self) -> bool {
-        *self == Ty::any()
+        // Any number is one whatever format is declared for some beside it.
+        self.number.is_any() && self.null && self.boolean == Lits::All && self.string == Lits::All && self.text.is_none() && self.arrays == Shapes::All && self.objects == Shapes::All
     }
 
     fn is_never(&self) -> bool {
@@ -463,8 +545,8 @@ impl Ty {
         Some(match name {
             "null" => Ty { null: true, ..none },
             "boolean" => Ty { boolean: Lits::All, ..none },
-            "integer" => Ty { number: Num::All { integer: true }, ..none },
-            "number" => Ty { number: Num::All { integer: false }, ..none },
+            "integer" => Ty { number: Num::all(Numbers::INTEGERS), ..none },
+            "number" => Ty { number: Num::all(Numbers::ANY), ..none },
             "string" => Ty { string: Lits::All, ..none },
             "array" => Ty { arrays: Shapes::All, ..none },
             "object" => Ty { objects: Shapes::All, ..none },
@@ -510,7 +592,7 @@ impl Ty {
     /// the complement of anything finer is no set a type states.
     fn complement(&self) -> Option<Ty> {
         let whole = matches!(self.boolean, Lits::No | Lits::All)
-            && matches!(self.number, Num::No | Num::All { integer: false })
+            && (self.number == Num::No || self.number.is_any())
             && matches!(self.string, Lits::No | Lits::All)
             && matches!(&self.arrays, Shapes::All) | matches!(&self.arrays, Shapes::Some(v) if v.is_empty())
             && matches!(&self.objects, Shapes::All) | matches!(&self.objects, Shapes::Some(v) if v.is_empty());
@@ -520,8 +602,9 @@ impl Ty {
         Some(Ty {
             null: !self.null,
             boolean: if self.boolean == Lits::All { Lits::No } else { Lits::All },
-            number: if self.number == Num::No { Num::All { integer: false } } else { Num::No },
+            number: if self.number == Num::No { Num::all(Numbers::ANY) } else { Num::No },
             string: if self.string == Lits::All { Lits::No } else { Lits::All },
+            text: None,
             arrays: if self.arrays == Shapes::All { Shapes::Some(Vec::new()) } else { Shapes::All },
             objects: if self.objects == Shapes::All { Shapes::Some(Vec::new()) } else { Shapes::All },
         })
@@ -536,6 +619,12 @@ impl Ty {
             boolean: lits_union(&self.boolean, &other.boolean),
             number: num_union(&self.number, &other.number),
             string: lits_union(&self.string, &other.string),
+            // The strings of one alone keep its format.
+            text: match (&self.string, &other.string) {
+                (Lits::No, _) => other.text,
+                (_, Lits::No) => self.text,
+                _ => format_union(self.text, other.text),
+            },
             arrays: shapes_union(&self.arrays, &other.arrays, Arr::widen, Arr::holds),
             objects: shapes_union(&self.objects, &other.objects, |_| Shapes::All, Obj::holds),
         }
@@ -550,6 +639,7 @@ impl Ty {
             boolean: lits_and(&self.boolean, &other.boolean),
             number: num_and(&self.number, &other.number),
             string: lits_and(&self.string, &other.string),
+            text: format_and(self.text, other.text).filter(|_| self.string == Lits::All && other.string == Lits::All),
             arrays: shapes_and(&self.arrays, &other.arrays, Arr::and),
             objects: shapes_and(&self.objects, &other.objects, Obj::and),
         }
@@ -591,12 +681,16 @@ fn lits_and<T: Literal + Eq + Hash>(a: &Lits<T>, b: &Lits<T>) -> Lits<T> {
 
 fn num_union(a: &Num, b: &Num) -> Num {
     if !spend(a.steps() + b.steps()) {
-        return Num::All { integer: false };
+        return Num::all(Numbers::ANY);
     }
     match (a, b) {
         (Num::No, x) | (x, Num::No) => x.clone(),
-        (Num::All { integer: i }, Num::All { integer: j }) => Num::All { integer: *i && *j },
-        (Num::All { integer }, Num::Some(l)) | (Num::Some(l), Num::All { integer }) => Num::All { integer: *integer && l.iter().all(is_integer) },
+        (Num::All(x), Num::All(y)) => Num::union(x.iter().chain(y).copied()),
+        // A listed number none of the kinds holds is one of its own kind.
+        (Num::All(kinds), Num::Some(l)) | (Num::Some(l), Num::All(kinds)) => {
+            let beside = l.iter().filter(|n| !kinds.iter().any(|kind| kind.admits(n))).map(|n| if is_integer(n) { Numbers::INTEGERS } else { Numbers::ANY });
+            Num::union(kinds.iter().copied().chain(beside))
+        }
         (Num::Some(x), Num::Some(y)) => {
             let held = holding(x);
             Num::Some(x.iter().chain(y.iter().filter(|v| !held(v))).cloned().collect())
@@ -607,12 +701,12 @@ fn num_union(a: &Num, b: &Num) -> Num {
 fn num_and(a: &Num, b: &Num) -> Num {
     let kept = |l: Vec<Number>| if l.is_empty() { Num::No } else { Num::Some(l) };
     if !spend(a.steps() + b.steps()) {
-        return Num::All { integer: false };
+        return Num::all(Numbers::ANY);
     }
     match (a, b) {
         (Num::No, _) | (_, Num::No) => Num::No,
-        (Num::All { integer: i }, Num::All { integer: j }) => Num::All { integer: *i || *j },
-        (Num::All { integer }, Num::Some(l)) | (Num::Some(l), Num::All { integer }) => kept(l.iter().filter(|n| !*integer || is_integer(n)).cloned().collect()),
+        (Num::All(x), Num::All(y)) => Num::union(x.iter().flat_map(|p| y.iter().map(|q| Numbers { integer: p.integer || q.integer, format: format_and(p.format, q.format) }))),
+        (Num::All(kinds), Num::Some(l)) | (Num::Some(l), Num::All(kinds)) => kept(l.iter().filter(|n| kinds.iter().any(|kind| !kind.integer || is_integer(n))).cloned().collect()),
         (Num::Some(x), Num::Some(y)) => {
             let held = holding(y);
             kept(x.iter().filter(|v| held(v)).cloned().collect())
@@ -664,8 +758,10 @@ fn shapes_union<S: Clone + PartialEq>(a: &Shapes<S>, b: &Shapes<S>, widen: impl 
     Shapes::Some(out)
 }
 
-/// Whether every value of `b` is one of `a`'s, as far as the structure shows; `false` where it
-/// cannot tell.
+/// Whether every value of `b` is one of `a`'s, and read as it is there, as far as the structure
+/// shows; `false` where it cannot tell. Text of no format is read as it stands, so `a`'s may be read
+/// by a format only where `b`'s is by the same one, and a number of a format stays apart from one of
+/// none ([`Numbers::holds`]).
 fn holds(a: &Ty, b: &Ty) -> bool {
     if !spend(1) {
         return false;
@@ -682,8 +778,8 @@ fn holds(a: &Ty, b: &Ty) -> bool {
     }
     let numbers = match (&a.number, &b.number) {
         (_, Num::No) => true,
-        (Num::All { integer: i }, Num::All { integer: j }) => !*i || *j,
-        (Num::All { integer }, Num::Some(l)) => !*integer || l.iter().all(is_integer),
+        (Num::All(x), Num::All(y)) => y.iter().all(|q| x.iter().any(|p| p.holds(*q))),
+        (Num::All(kinds), Num::Some(l)) => l.iter().all(|n| kinds.iter().any(|kind| kind.format.is_none() && kind.admits(n))),
         (Num::Some(x), Num::Some(y)) => spend(x.len() + y.len()) && y.iter().all(holding(x)),
         _ => false,
     };
@@ -697,7 +793,8 @@ fn holds(a: &Ty, b: &Ty) -> bool {
         (Shapes::Some(_), Shapes::All) => false,
         (Shapes::Some(x), Shapes::Some(y)) => y.iter().all(|q| x.iter().any(|p| Obj::holds(p, q))),
     };
-    (a.null || !b.null) && lits(&a.boolean, &b.boolean) && numbers && lits(&a.string, &b.string) && shapes(&a.arrays, &b.arrays) && objects
+    let text = a.text.is_none() || a.text == b.text || b.string == Lits::No;
+    (a.null || !b.null) && lits(&a.boolean, &b.boolean) && numbers && lits(&a.string, &b.string) && text && shapes(&a.arrays, &b.arrays) && objects
 }
 
 /// The intersection of two sets of shapes, member by member. One that would take too many pairs
@@ -997,7 +1094,7 @@ impl<'a> Reader<'a> {
         };
         let and = |acc: &mut Ty, t: Ty| *acc = acc.and(&t);
         if let Some(t) = map.get("type") {
-            and(&mut acc, types(t));
+            and(&mut acc, types(t, map.get("format").and_then(Value::as_str)));
         }
         if let Some(Value::Array(values)) = map.get("enum").filter(|v| v.as_array().is_some_and(|a| !a.is_empty())) {
             and(&mut acc, Ty::literals(values, depth));
@@ -1212,10 +1309,21 @@ fn subschemas(map: &Map<String, Value>) -> Vec<&Value> {
     out
 }
 
-fn types(t: &Value) -> Ty {
+/// The values of a `type`, one name or a list, of the `format` beside it where the type keeps it
+/// ([`declared`]).
+fn types(t: &Value, format: Option<&str>) -> Ty {
+    let kind = |name: &str| {
+        let mut ty = Ty::kind(name)?;
+        let format = format.and_then(|f| declared(name, f));
+        match &mut ty.number {
+            Num::All(kinds) => kinds.iter_mut().for_each(|kind| kind.format = format),
+            _ => ty.text = format,
+        }
+        Some(ty)
+    };
     match t {
-        Value::String(name) => Ty::kind(name).unwrap_or_else(Ty::any),
-        Value::Array(names) if !names.is_empty() => names.iter().try_fold(Ty::never(), |acc, n| Some(acc.union(&Ty::kind(n.as_str()?)?))).unwrap_or_else(Ty::any),
+        Value::String(name) => kind(name).unwrap_or_else(Ty::any),
+        Value::Array(names) if !names.is_empty() => names.iter().try_fold(Ty::never(), |acc, n| Some(acc.union(&kind(n.as_str()?)?))).unwrap_or_else(Ty::any),
         _ => Ty::any(),
     }
 }
@@ -1389,19 +1497,20 @@ fn emit(ty: &Ty) -> Value {
     // arrays, the objects, and null last, as in `"auto" | number | { w: number } | null`. Types
     // side by side are one `type` list.
     let mut literals: Vec<Value> = Vec::new();
-    let mut scalars: Vec<&str> = Vec::new();
+    let mut scalars: Vec<Member> = Vec::new();
+    let of = |kind, format: Option<&'static str>| format.map_or_else(|| Member::Types(vec![kind]), |format| Member::Formatted(vec![kind], format));
     match &ty.string {
-        Lits::All => scalars.push("string"),
+        Lits::All => scalars.push(of("string", ty.text)),
         Lits::Some(values) => literals.extend(values.iter().map(|s| json!(s))),
         Lits::No => {}
     }
     match &ty.number {
-        Num::All { integer } => scalars.push(if *integer { "integer" } else { "number" }),
+        Num::All(kinds) => scalars.extend(kinds.iter().map(|kind| of(if kind.integer { "integer" } else { "number" }, kind.format))),
         Num::Some(values) => literals.extend(values.iter().map(|n| Value::Number(n.clone()))),
         Num::No => {}
     }
     match &ty.boolean {
-        Lits::All => scalars.push("boolean"),
+        Lits::All => scalars.push(of("boolean", None)),
         Lits::Some(values) => literals.extend(values.iter().map(|b| json!(b))),
         Lits::No => {}
     }
@@ -1409,9 +1518,7 @@ fn emit(ty: &Ty) -> Value {
     if !literals.is_empty() {
         members.push(Member::Enum(literals));
     }
-    if !scalars.is_empty() {
-        members.push(Member::Types(scalars));
-    }
+    members.extend(scalars);
     match &ty.arrays {
         Shapes::All => members.push(Member::Types(vec!["array"])),
         Shapes::Some(shapes) => members.extend(shapes.iter().map(|a| Member::Shape(emit_array(a)))),
@@ -1432,7 +1539,7 @@ fn emit(ty: &Ty) -> Value {
     if ty.null {
         match members.last_mut() {
             Some(Member::Enum(values)) => values.push(Value::Null),
-            Some(Member::Types(types)) => types.push("null"),
+            Some(Member::Types(types) | Member::Formatted(types, _)) => types.push("null"),
             _ => members.push(Member::Types(vec!["null"])),
         }
     }
@@ -1448,15 +1555,18 @@ fn emit(ty: &Ty) -> Value {
 enum Member {
     Enum(Vec<Value>),
     Types(Vec<&'static str>),
+    /// One type, null beside it or not, of the format the schema declares for it.
+    Formatted(Vec<&'static str>, &'static str),
     Shape(Value),
 }
 
 impl Member {
     fn emit(self) -> Value {
+        let listed = |types: Vec<&str>| if types.len() == 1 { json!(types[0]) } else { json!(types) };
         match self {
             Member::Enum(values) => json!({ "enum": values }),
-            Member::Types(types) if types.len() == 1 => json!({ "type": types[0] }),
-            Member::Types(types) => json!({ "type": types }),
+            Member::Types(types) => json!({ "type": listed(types) }),
+            Member::Formatted(types, format) => json!({ "type": listed(types), "format": format }),
             Member::Shape(shape) => shape,
         }
     }
@@ -1715,10 +1825,12 @@ fn at_read(schema: &Value, read: &Read) -> Option<(Value, bool)> {
             _ => found = false,
         }
     }
-    match scalars.as_slice() {
-        [] => {}
-        [one] => values.push(json!({ "type": one })),
-        _ => values.push(json!({ "type": scalars })),
+    if !scalars.is_empty() {
+        let mut itself = json!({ "type": if let [one] = scalars.as_slice() { json!(one) } else { json!(scalars) } });
+        if let Some(format) = map.get("format") {
+            itself["format"] = format.clone();
+        }
+        values.push(itself);
     }
     Some((any_of(values), found))
 }
@@ -1768,6 +1880,39 @@ fn any_of(members: Vec<Value>) -> Value {
         1 => kept.pop().unwrap_or(Value::Bool(false)),
         _ => json!({ "anyOf": kept }),
     }
+}
+
+/// The one schema that canonical schemas alike but for their formats are, with each format any of them
+/// declares and the others don't gainsay: a format only says what a client gives, the JSON it is
+/// written as being the same. `None` where they differ in anything else.
+pub fn alike<'a>(schemas: impl IntoIterator<Item = &'a Value>) -> Option<Value> {
+    /// Two maps of the same keys but for `apart`, each value `of` the two.
+    fn zipped(a: &Map<String, Value>, b: &Map<String, Value>, apart: Option<&str>, of: impl Fn(&str, &Value, &Value) -> Option<Value>) -> Option<Map<String, Value>> {
+        let named = |m: &Map<String, Value>| m.keys().filter(|key| Some(key.as_str()) != apart).count();
+        if named(a) != named(b) {
+            return None;
+        }
+        a.iter().filter(|(key, _)| Some(key.as_str()) != apart).map(|(key, v)| Some((key.clone(), of(key, v, b.get(key)?)?))).collect()
+    }
+    fn joint(a: &Value, b: &Value) -> Option<Value> {
+        let (Value::Object(x), Value::Object(y)) = (a, b) else { return (a == b).then(|| a.clone()) };
+        let mut out = zipped(x, y, Some("format"), |key, a, b| match (key, a, b) {
+            // A key here is a value's own, whatever its name.
+            ("properties" | "patternProperties", Value::Object(a), Value::Object(b)) => zipped(a, b, None, |_, a, b| joint(a, b)).map(Value::Object),
+            ("anyOf" | "prefixItems", Value::Array(a), Value::Array(b)) if a.len() == b.len() => a.iter().zip(b).map(|(a, b)| joint(a, b)).collect(),
+            ("items" | "additionalProperties" | "not", ..) => joint(a, b),
+            _ => (a == b).then(|| a.clone()),
+        })?;
+        let format = match (x.get("format"), y.get("format")) {
+            (Some(f), Some(g)) => (f == g).then_some(f),
+            (f, g) => f.or(g),
+        };
+        out.extend(format.map(|f| ("format".to_string(), f.clone())));
+        Some(Value::Object(out))
+    }
+    let mut schemas = schemas.into_iter();
+    let first = schemas.next()?.clone();
+    schemas.try_fold(first, |joined, schema| joint(&joined, schema))
 }
 
 /// Whether `value` is one of the values a canonical schema ([`type_schema`]) admits.
@@ -1839,6 +1984,92 @@ mod tests {
     fn a_plain_object() {
         let schema = json!({"type": "object", "properties": {"name": {"type": "string"}, "age": {"type": ["integer", "null"]}}, "required": ["name"]});
         assert_eq!(ty(schema), json!({"type": "object", "properties": {"name": {"type": "string"}, "age": {"type": ["integer", "null"]}}, "required": ["name"], "additionalProperties": true}));
+    }
+
+    #[test]
+    fn a_declared_format_is_kept_where_every_value_there_is_of_it() {
+        let declared = |ty: Value, format: &str| json!({"type": ty, "format": format});
+        let of = |ty: &str, format: &str| json!({"type": ty, "format": format});
+        for format in ["date-time", "date-time-local", "date", "time-local", "duration"] {
+            assert_eq!(ty(of("string", format)), declared(json!("string"), format));
+        }
+        assert_eq!(ty(json!({"type": ["integer", "null"], "format": "int64", "minimum": 0})), declared(json!(["integer", "null"]), "int64"));
+        assert_eq!(ty(of("integer", "uint64")), declared(json!("integer"), "uint64"));
+        // One no client has a type for, one of another JSON type, and one beside no type.
+        for (kind, format) in [("string", "email"), ("string", "uuid"), ("string", "time"), ("string", "int64"), ("integer", "int32"), ("integer", "date"), ("number", "int64")] {
+            assert_eq!(ty(of(kind, format)), json!({"type": kind}), "{format}");
+        }
+        assert_eq!(ty(json!({"format": "date-time"})), json!({}));
+        // Beside another JSON type, which it says nothing of.
+        assert_eq!(ty(json!({"type": ["string", "integer", "boolean", "null"], "format": "int64"})), json!({"anyOf": [{"type": "string"}, declared(json!("integer"), "int64"), {"type": ["boolean", "null"]}]}));
+        // A union keeps it where each of its strings is of it, and values both schemas hold where either declares it.
+        let (instant, text) = (of("string", "date-time"), json!({"type": "string"}));
+        assert_eq!(ty(json!({"anyOf": [instant, {"type": "string", "format": "date-time", "minLength": 3}, {"type": "null"}]})), declared(json!(["string", "null"]), "date-time"));
+        for other in [text.clone(), of("string", "date"), json!({"const": "never"})] {
+            assert_eq!(ty(json!({"anyOf": [instant, other]})), text, "{other}");
+        }
+        assert_eq!(ty(json!({"allOf": [text, instant]})), declared(json!("string"), "date-time"));
+        assert_eq!(ty(json!({"allOf": [of("string", "date"), instant]})), text);
+        assert_eq!(ty(json!({"type": "string", "format": "date-time", "enum": ["a"]})), json!({"enum": ["a"]}));
+        // An object whose value is of any text holds one whose value is of a format, and not the other way round.
+        let object = |at: &Value| json!({"type": "object", "properties": {"at": at}, "required": ["at"], "additionalProperties": false});
+        for members in [[&instant, &text], [&text, &instant]] {
+            assert_eq!(ty(json!({"anyOf": members.map(object)})), object(&text));
+        }
+        assert_eq!(ty(json!({"anyOf": [object(&instant), object(&of("string", "date"))]}))["anyOf"].as_array().unwrap().len(), 2);
+    }
+
+    #[test]
+    fn a_read_keeps_the_format_of_what_it_reads() {
+        let doc = ty(json!({"type": "object", "properties": {"id": {"type": "integer", "format": "int64"}, "at": {"type": ["string", "null"], "format": "date-time"}}, "required": ["id"]}));
+        let id = json!({"type": "integer", "format": "int64"});
+        assert_eq!(at_steps(&doc, &[JsonStep::Key("id".into())], true, true), Some((id.clone(), true)));
+        // A scalar of jsonb reads as the one element of an array.
+        assert_eq!(at_steps(&doc, &[JsonStep::Key("id".into()), JsonStep::Element(0)], true, true), Some((id, true)));
+        assert_eq!(at_steps(&doc, &[JsonStep::Key("at".into())], true, true), Some((json!({"type": ["string", "null"], "format": "date-time"}), false)));
+    }
+
+    #[test]
+    fn schemas_alike_but_for_their_formats_are_one_with_every_format() {
+        let object = |at: Value, id: Value| ty(json!({"type": "object", "properties": {"at": at, "id": id}}));
+        let (text, instant, date) = (json!({"type": "string"}), json!({"type": "string", "format": "date-time"}), json!({"type": "string", "format": "date"}));
+        let (integer, int64) = (json!({"type": "integer"}), json!({"type": "integer", "format": "int64"}));
+        let all = object(instant.clone(), int64.clone());
+        for (a, b) in [(object(instant.clone(), integer.clone()), object(text.clone(), int64.clone())), (object(text.clone(), integer.clone()), all.clone()), (all.clone(), all.clone())] {
+            assert_eq!(alike([&a, &b]), Some(all.clone()));
+            assert_eq!(alike([&b, &a]), Some(all.clone()));
+        }
+        // Text of two formats is read by neither.
+        assert_eq!(alike([&object(instant, int64.clone()), &object(date, int64)]), Some(object(text.clone(), json!({"type": "integer", "format": "int64"}))));
+        // A key named `format` is a value like any other.
+        let named = |v: &Value| ty(json!({"type": "object", "properties": {"format": v}}));
+        assert_eq!(alike([&named(&integer), &named(&text)]), None);
+        for (a, b) in [(ty(text.clone()), ty(integer.clone())), (object(text.clone(), integer.clone()), ty(json!({"type": "object", "properties": {"at": text}}))), (json!({"enum": ["a"]}), json!({"enum": ["a", "b"]}))] {
+            assert_eq!(alike([&a, &b]), None);
+        }
+    }
+
+    #[test]
+    fn a_64_bit_integer_stays_apart_from_the_other_numbers_beside_it() {
+        let (number, integer) = (json!({"type": "number"}), json!({"type": "integer"}));
+        let (int64, uint64) = (json!({"type": "integer", "format": "int64"}), json!({"type": "integer", "format": "uint64"}));
+        for (members, apart) in [([&number, &int64], [&number, &int64]), ([&int64, &integer], [&integer, &int64]), ([&uint64, &int64], [&int64, &uint64])] {
+            assert_eq!(ty(json!({"anyOf": members})), json!({"anyOf": apart}));
+        }
+        assert_eq!(ty(json!({"anyOf": [int64, integer, number]})), json!({"anyOf": [number, int64]}));
+        // A listed number is one of them where it is of their format.
+        assert_eq!(ty(json!({"anyOf": [int64, {"enum": [-1, 2.0]}]})), int64);
+        assert_eq!(ty(json!({"anyOf": [uint64, {"const": -1}]})), json!({"anyOf": [integer, uint64]}));
+        assert_eq!(ty(json!({"anyOf": [int64, {"const": 0.5}]})), json!({"anyOf": [number, int64]}));
+        // So is an object of one from an object of the other, and a list.
+        let object = |v: &Value| json!({"type": "object", "properties": {"v": v}, "required": ["v"], "additionalProperties": false});
+        let list = |v: &Value| json!({"type": "array", "items": v});
+        for of in [&object as &dyn Fn(&Value) -> Value, &list] {
+            assert_eq!(ty(json!({"anyOf": [of(&number), of(&int64)]})), json!({"anyOf": [of(&number), of(&int64)]}));
+        }
+        // Values both schemas hold are of the format, and any JSON beside one is any JSON.
+        assert_eq!(ty(json!({"allOf": [{"anyOf": [number, int64]}, integer]})), json!({"anyOf": [integer, int64]}));
+        assert_eq!(ty(json!({"anyOf": [int64, {}]})), json!({}));
     }
 
     #[test]

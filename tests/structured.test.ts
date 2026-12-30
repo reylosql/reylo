@@ -733,12 +733,10 @@ select value ->> '$.lead', value ->> '$.amount' from json_each(:rounds::json('{
     // A number past 2^53 - 1 may already be another one: 9007199254740995 is 9007199254740996 by the time `.run()` sees it.
     await assert.rejects(async () => on(db).run(q, { rounds: [{ amount: 9007199254740995 }] }), /Parameter "rounds" at \/0\/amount must be integer, and 9007199254740996 is past 2\^53 - 1, where a number stops being exact, so pass it as a BigInt/);
     assert.deepEqual(db.prepare("select cast(amount as text) as amount from rounds order by id").all().map((r) => r.amount), ["9007199254740993", "-9223372036854775808", "5"]);
-    // Inside JSON the statement builds, a 64-bit integer within 2^53 - 1 is a number, and one past it is refused rather than rounded.
+    // Inside JSON the statement builds, a BIGINT column's value is a BigInt, as it is selected as a column.
     const nested = await built(root, url, "nested_rounds", "select json_group_array(json_object('id', id, 'amount', amount)) as rounds from rounds where id in (select value from json_each(:ids::json('{\"type\": \"array\", \"items\": {\"type\": \"integer\"}}')))");
-    assert.deepEqual({ ...(await on(db).run(nested, { ids: [3] })) }, { rounds: [{ id: 3, amount: 5 }] });
-    await assert.rejects(async () => on(db).run(nested, { ids: [3, 1] }), /Column "rounds" holds, inside its JSON at \/0\/amount, the integer 9007199254740992, which is past 2\^53 - 1, where JSON\.parse rounds a number/);
-    assert.throws(() => on(db).run(nested, { ids: [2] }), /inside its JSON at \/0\/amount, the integer -9223372036854775808/);
-    // The same value selected as a column comes back exact.
+    assert.deepEqual({ ...(await on(db).run(nested, { ids: [3] })) }, { rounds: [{ id: 3, amount: 5n }] });
+    assert.deepEqual({ ...(await on(db).run(nested, { ids: [1, 2] })) }, { rounds: [{ id: 1, amount: 9007199254740993n }, { id: 2, amount: -9223372036854775808n }] });
     const flat = await built(root, url, "flat_rounds", "select amount from rounds where id = 1");
     assert.deepEqual({ ...(await on(db).run(flat)) }, { amount: 9007199254740993n });
   } finally {

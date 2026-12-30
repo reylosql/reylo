@@ -13,7 +13,7 @@ type Node =
   | { kind: "readonly"; of: Node };
 
 // Keep strings and doc comments whole: a bracket inside either never opens or closes a generic.
-const TOKEN = /\/\*\*[\s\S]*?\*\/|"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?|[A-Za-z_$][\w$]*(<)?|\.\.\.|\[\]|[{}()[\]|;:?,]|(\S)/g;
+const TOKEN = /\/\*\*[\s\S]*?\*\/|"(?:[^"\\]|\\.)*"|-?\d+(?:\.\d+)?(?:[eE][+-]?\d+)?n?|[A-Za-z_$][\w$]*(<)?|\.\.\.|\[\]|[{}()[\]|;:?,]|(\S)/g;
 
 /** A generic is one name, with its arguments exactly as the renderer wrote them. */
 function tokenize(text: string): string[] {
