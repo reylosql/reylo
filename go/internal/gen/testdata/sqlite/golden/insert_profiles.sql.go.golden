@@ -9,7 +9,7 @@ import (
 	"iter"
 )
 
-const insertProfilesSQL = `insert into profiles ("姓名", "-") SELECT "reylo.e".value ->> '$."姓名"', "reylo.e".value ->> '$."-"' FROM json_each(?) AS "reylo.e" WHERE true ORDER BY "reylo.e".key
+const insertProfilesSQL = `insert into profiles ("姓名", "-") SELECT coalesce("reylo.e".value ->> '$."姓名"', json('null for a not null member')), coalesce("reylo.e".value ->> '$."-"', json('null for a not null member')) FROM json_each(?) AS "reylo.e" WHERE true ORDER BY "reylo.e".key
 returning "姓名", "-", json_object('姓名', "姓名", '-', "-") as profile`
 
 // InsertProfilesQuery is the statement in insert_profiles.sql, with its parameters.

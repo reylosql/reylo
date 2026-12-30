@@ -6,7 +6,7 @@ import (
 	"context"
 )
 
-const insertPlacesSQL = "insert into places (`id`, `spot`, `area`) SELECT `places`.`id`, `places`.`spot`, `places`.`area` FROM (SELECT `reylo.j`.`reylo.n`, `reylo.j`.`id` AS `id`, UNHEX(`reylo.j`.`spot`) AS `spot`, UNHEX(`reylo.j`.`area`) AS `area` FROM JSON_TABLE(?, '$[*]' COLUMNS (`reylo.n` FOR ORDINALITY, `id` int PATH '$.\"id\"' ERROR ON ERROR, `spot` longtext PATH '$.\"spot\"' ERROR ON ERROR, `area` longtext PATH '$.\"area\"' ERROR ON ERROR)) AS `reylo.j`) AS `places` ORDER BY `places`.`reylo.n`"
+const insertPlacesSQL = "insert into places (`id`, `spot`, `area`) SELECT `places`.`id`, `places`.`spot`, `places`.`area` FROM (SELECT `reylo.j`.`reylo.n`, `reylo.j`.`id` AS `id`, UNHEX(`reylo.j`.`spot`) AS `spot`, UNHEX(`reylo.j`.`area`) AS `area` FROM JSON_TABLE(?, '$[*]' COLUMNS (`reylo.n` FOR ORDINALITY, `id` int PATH '$.\"id\"' ERROR ON ERROR, `spot` longtext PATH '$.\"spot\"' ERROR ON ERROR, `area` longtext PATH '$.\"area\"' ERROR ON ERROR)) AS `reylo.j` WHERE CASE WHEN `reylo.j`.`id` IS NOT NULL AND UNHEX(`reylo.j`.`spot`) IS NOT NULL THEN 1 WHEN EXP(1000 + `reylo.j`.`reylo.n`) THEN NULL END) AS `places` ORDER BY `places`.`reylo.n`"
 
 // InsertPlacesQuery is the statement in insert_places.sql, with its parameters.
 type InsertPlacesQuery struct {
