@@ -10,6 +10,13 @@ mod names_and_titles {}
 #[reylo::sql("select count(*) as n from users")]
 mod count_users {}
 
+/// MySQL sends each of these as an INT or a BIGINT, by how it runs the statement.
+#[reylo::sql("select author_id, max(id) as newest from posts group by author_id")]
+mod newest_posts {}
+
+#[reylo::sql("select 1 as place, id from posts union select 2, 9 order by place, id")]
+mod ranked {}
+
 #[reylo::sql("select coalesce(nickname, name) as display from users order by id")]
 mod display_names {}
 
@@ -172,6 +179,11 @@ async fn main() -> Result<(), sqlx::Error> {
 
     let n: i64 = count_users::Query.run(&pool).await?.n;
     println!("2. count(*)     {n}");
+
+    let newest = newest_posts::Query.run(&pool).await?;
+    let ranked: Vec<i64> = ranked::Query.run(&pool).await?.into_iter().map(|row| row.place).collect();
+    let id: i64 = newest[0].newest;
+    assert_eq!((id, ranked), (2, vec![1, 1, 2]));
 
     let rows = display_names::Query.run(&pool).await?;
     let display: &String = &rows[1].display;
