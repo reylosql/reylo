@@ -191,11 +191,11 @@ test("Postgres: every type on its docs page is inside JSON what it is as a colum
   const extensions = ["vector", "hstore", "ltree", "citext", "postgis"], there = new Set<string>((await own.sql`select name from pg_available_extensions`).map((r: any) => r.name));
   const needs = (type: string) => (/^(?:vector|halfvec|sparsevec)/.test(type) ? "vector" : /^geo(?:metry|graphy)/.test(type) ? "postgis" : extensions.includes(type) ? type : undefined);
   const columns = Object.assign({}, ...Object.values(POSTGRES)) as Record<string, readonly [string, ...string[]]>;
-  // CI's server has every extension, so that no type is left out there.
-  if (process.env.CI && process.platform === "linux") assert.deepEqual(extensions.filter((extension) => !there.has(extension)), []);
   const names = Object.keys(columns).filter((name) => { const extension = needs(columns[name]![0]); return extension === undefined || there.has(extension); });
   const pg = driver("pg"), client = new pg.Client({ connectionString: own.url });
   try {
+    // The server of CI's workflow has every extension, so that no type is left out there.
+    if (process.env.GITHUB_ACTIONS && process.platform === "linux") assert.deepEqual(extensions.filter((extension) => !there.has(extension)), []);
     await client.connect();
     await own.sql.unsafe(`${extensions.filter((e) => there.has(e)).map((e) => `create extension ${e};`).join(" ")}
     create type mood as enum ('ok', 'sad'); create domain positive as int check (value > 0); create domain birthday as date;
