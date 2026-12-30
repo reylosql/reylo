@@ -647,16 +647,18 @@ Nullable values become pointers like `*string`. Slices, `json.RawMessage`, and `
 | Floats | `float32`, `float64` |
 | Text | `string` |
 | `boolean`, `bit` (SQL Server) | `bool` |
+| `bit` (MySQL) | `bool` for `bit(1)`, `uint64` when wider |
 | Binary | `[]byte` |
 | `uuid`, `uniqueidentifier` | `uuid.UUID` (`github.com/google/uuid`) |
 | Timestamp with time zone | `time.Time`; Postgres `infinity` errors when read |
 | Date or timestamp without time zone | `time.Time`, wall clock in UTC regardless of driver zone |
 | `datetime`, `timestamp` (MySQL) | `time.Time` in the driver's `loc`, UTC by default |
-| `numeric`, `decimal`, `money` (SQL Server) | `pgtype.Numeric` on `go-pgx`; exact text as `string` on `go-sql` |
+| `numeric`, `decimal`, `money` | `pgtype.Numeric` on `go-pgx`; exact text as `string` on `go-sql` |
 | `interval` (Postgres) | `pgtype.Interval` |
 | `time` (Postgres) | `pgtype.Time` |
 | `time` (MySQL) | `time.Duration` |
-| `time` (SQL Server) | `string` |
+| `time` (SQL Server), `timetz` (Postgres) | `string` |
+| Range or multirange (Postgres) | `pgtype.Range[T]` or `pgtype.Multirange[pgtype.Range[T]]`, such as `pgtype.Range[time.Time]` for `tstzrange` |
 | `inet`, `cidr` (Postgres) | `netip.Prefix` |
 | `macaddr`, `macaddr8` (Postgres) | `net.HardwareAddr` |
 | Enum or `CHECK` value list | Named `string` type with a constant per value |
@@ -664,6 +666,7 @@ Nullable values become pointers like `*string`. Slices, `json.RawMessage`, and `
 | Array (Postgres) | Slice; column elements are pointers where they may be null |
 | Composite type or a table's whole row (Postgres) | Struct named after it |
 | `vector` (pgvector, MySQL), `halfvec` | `[]float32` |
+| `geometry`, `geography` (PostGIS), `geometry` (MySQL) | `[]byte`, in the database's own encoding |
 | Built JSON, or JSON with a JSON Schema `CHECK` | Generated struct, slice, map, or scalar via `encoding/json` |
 | Untyped JSON | `json.RawMessage` |
 | Uninferable column | `any`, or `json.RawMessage` inside JSON |
@@ -725,12 +728,12 @@ Values inside JSON documents follow the JSON each database writes:
 | --- | --- |
 | Postgres `timestamptz` | `JSONTime` (in `reylo.go`, embeds `time.Time` and writes the instant back in UTC) |
 | SQL Server `datetimeoffset` | `time.Time` |
-| Date, time, timestamp without a time zone, interval, or network address | `string` |
+| Date, time, timestamp without a time zone, interval, range, `money`, or network address | `string` |
 | `uuid` | `uuid.UUID` |
 | `numeric` or `decimal` | `pgtype.Numeric` on `go-pgx`; `json.Number` on `go-sql` |
 | Key that may be missing or `null` | `JSONOptional[T]` (in `reylo.go`) |
-| JSON Schema `integer` | `JSONInt` (in `reylo.go`, an `int64` that also reads `1.0`) |
-| JSON Schema `number` | `JSONFloat` (in `reylo.go`, a `float64`) |
+| JSON Schema `integer` | `JSONInt` (in `reylo.go`, an `int64` that also reads `1.0`), or `int64` and `uint64` with that `format`, which don't read `1.0` |
+| JSON Schema `number` | `float64`, or `JSONFloat` on SQLite, whose JSON can hold an infinity |
 | Number that may be an integer or a float, such as a SQLite `BIGINT` column | `json.Number` |
 | Float that may be `NaN` or infinite | `JSONFloat` (in `reylo.go`, handles Postgres `"NaN"` and `"Infinity"`) |
 | Postgres `bytea` | `JSONBytes` (in `reylo.go`, decodes `\x` hex and escape text) |
@@ -743,9 +746,16 @@ These fail generation:
 
 | Unsupported type | Instead |
 | --- | --- |
-| Postgres bit strings, ranges, geometries, full-text types, and `money` | Cast to `text` in SQL |
+| Postgres bit strings, geometric types like `point`, full-text types, and range types of your own | Cast to `text` in SQL |
 | Non-`SET` array columns on `go-sql` | Cast to text or JSON in SQL |
 | Optional `?` members in `::row(…)` or `::rows(…)` on MySQL | Pass every key and omit `?` |
+
+A `::jsonb('{…}')` cast types its parameter, but Go doesn't check these keywords yet:
+
+| Keyword | Instead |
+| --- | --- |
+| `minimum`, `pattern`, `maxItems`, and other limits | Check the value first, or put a `CHECK` on the column |
+| `default` | Set the field |
 
 ## Drivers
 

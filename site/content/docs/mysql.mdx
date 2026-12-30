@@ -118,7 +118,9 @@ In Rust, `#[reylo::sqlx::sql]` writes these types:
 | `GEOMETRY` | `Vec<u8>` |
 | `VECTOR` | `Vec<f32>` (sqlx 0.9; on sqlx 0.8, cast to `binary`) |
 
-The decimal and date types come from the [features you turn on](/docs/rust#install). Keep sqlx's UTC session default for `TIMESTAMP`. Any other session shifts the time without sending an offset, and sqlx assumes UTC.
+The decimal and date types come from the [features you turn on](/docs/rust#install). A `rust_decimal::Decimal` holds about 28 digits. A `DECIMAL` with more fails when the row is read, so pick `bigdecimal` for those.
+
+Keep sqlx's UTC session default for `TIMESTAMP`. Any other session shifts the time without sending an offset, and sqlx assumes UTC.
 
 </LanguagePanel>
 </LanguagePanels>
@@ -386,25 +388,26 @@ What changes inside JSON:
 
 **Values inside a document**
 
-Numbers and dates can differ from a plain column:
+A `BIGINT`, a `DECIMAL`, a date, and a time have the type a column does, with your [codecs](/docs/configuration#jscodecs) applied. Other values can differ:
 
-- **`DECIMAL`.** Keeps its exact digits as a string, or uses your [`decimal` codec](/docs/configuration#jscodecs). A number that shares a key with one, as in two branches of a `CASE`, is its digits too: `5` is `"5"`.
+- **Numbers that share a key.** In two branches of a `CASE`, a number beside a `DECIMAL` is its digits too: `5` is `"5"`. Beside a `BIGINT`, an integer is a `bigint` too: `5n`.
 - **`DECIMAL` beside untyped JSON.** If it shares a key with untyped JSON, it's a number. The same goes under a `decimal` codec, beside another object's plain text. Where a number wouldn't keep its digits, Reylo throws an error naming the column. Cast it to text.
-- **`BIGINT` past 2^53.** Throws an error naming its column, since `JSON.parse` rounds it. So does an integer in a column a JSON Schema `CHECK` holds. Read its digits with `payload ->> '$.big'`.
+- **Integers a JSON Schema `CHECK` holds.** One past 2^53 throws an error naming its column, since `JSON.parse` rounds it. Give it `"format": "int64"` for a `bigint`, or read its digits with `payload ->> '$.big'`.
 - **Integers beside a `DOUBLE`.** Where a `BIGINT` shares a place with a `DOUBLE`, as in two members of a `oneOf`, magnitudes of 2^53–2^63 throw. For a `BIGINT UNSIGNED` or a schema's integer, it's 2^53–2^64. Cast to text.
 - **Long numbers.** A number with more digits than JavaScript keeps is rounded in untyped JSON, and where a JSON Schema says `"number"`. Cast it to text.
-- **Dates and booleans.** A `DATETIME` is MySQL's text. A boolean may be `true` or `1`.
+- **Dates and times.** With no codec, each is MySQL's own text. One that shares a key with other text is a string, even with a codec.
+- **Booleans.** One may be `true` or `1n`.
 
 What each returns:
 
 <Pairs>
 
 - `json_object('n', CAST(1.50 AS DECIMAL(10,2)))` → `{ n: "1.50" }`
-- `json_object('n', CAST(9007199254740993 AS SIGNED))` → `throws TypeError`
+- `json_object('n', CAST(9007199254740993 AS SIGNED))` → `{ n: 9007199254740993n }`
 - `CAST('{"n": 9007199254740993}' AS JSON)` → `{ n: 9007199254740992 }`
 - `json_object('at', CAST('2026-10-20 10:00:00' AS DATETIME))` → `{ at: "2026-10-20 10:00:00.000000" }`
 - `json_object('b', 1 = 1)` → `{ b: true }`
-- `json_object('b', max(1 = 1))` → `{ b: 1 }`
+- `json_object('b', max(1 = 1))` → `{ b: 1n }`
 
 </Pairs>
 

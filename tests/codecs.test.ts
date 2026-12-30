@@ -105,7 +105,7 @@ test("a plan follows every part of a value Reylo decodes, and stops at JSON", ()
   // A tagged union's value, by the alternative its tag names.
   const tagged = { kind: "tagged_union", alternatives: [{ tag: "at", type: pg("timestamptz"), nullable: true }, { tag: "s", type: pg("text"), nullable: true }] } as EngineType;
   assert.deepEqual(planOf(tagged, "postgres", every), { tags: { at: "instant" } });
-  // JSON is the database's, and a value with no codec in it has no plan.
+  // A value inside JSON is read by the plan of its document (`jsonNumbers`), and a value with no codec in it has no plan.
   assert.equal(planOf({ kind: "json", schema: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "string", format: "date-time" } }, "postgres", every), undefined);
   assert.equal(planOf(pg("point"), "postgres", every), undefined);
   assert.equal(planOf(array(pg("text")), "postgres", every), undefined);
@@ -118,8 +118,9 @@ test("a codec position is declared its codec's type, through every part Reylo de
   // A SET's array is of its members' type.
   assert.equal(renderType(my("set"), "mysql", every), "string[]");
   assert.equal(renderType({ ...my("set"), element: { type: { kind: "enum", type: { kind: "string" }, values: [{ value: "a" }, { value: "b" }] } } } as EngineType, "mysql", every), '("a" | "b")[]');
-  // Inside JSON the database writes the value, which keeps JSON's type.
-  assert.equal(renderType({ kind: "json", schema: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "string", format: "date-time" } }, "postgres", every), "string");
+  // Inside JSON, text of a format that names a type is that type's, and any other keeps JSON's.
+  const inJson = (format: string) => renderType({ kind: "json", schema: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "string", format } }, "postgres", every);
+  assert.deepEqual(["date-time", "postgres-timestamptz", "postgres-timetz", "bytea"].map(inJson), ["Temporal.Instant", "Temporal.Instant", "string", "string"]);
   assert.equal(renderParamType(my("set"), "mysql", false, undefined, every), "string[]");
   assert.equal(renderParamType(array(pg("date")), "postgres", false, undefined, every), "Temporal.PlainDate[]");
   assert.equal(renderParamType(pg("numeric"), "postgres", false, undefined, every), "number");
@@ -253,15 +254,17 @@ test("a codec parameter takes its codec's type alone, bound as the text or bytes
   // MySQL clips a TIME past its range without an error.
   refused("duration", Temporal.Duration.from({ hours: 839 }), /within ±838:59:59/, "mysql");
   refused("duration", Temporal.Duration.from({ hours: -838, minutes: -59, seconds: -59, milliseconds: -1 }), /within ±838:59:59/, "mysql");
-  // A part of a second Postgres and MySQL would round away.
-  const fine = Temporal.Instant.from("2026-10-20T08:00:00.123456789Z");
-  refused("instant", fine, /^Parameter "p" holds 2026-10-20T08:00:00\.123456789Z, a Temporal\.Instant past the microsecond, which Postgres would round\. Round it first/);
-  refused("datetime", Temporal.PlainDateTime.from("2026-10-20T10:00:00.0000001"), /past the microsecond, which MySQL would round/, "mysql");
-  refused("duration", Temporal.Duration.from("PT0.0000005S"), /a Temporal\.Duration past the microsecond/);
-  assert.equal(encodeCodec("time", Temporal.PlainTime.from("10:00:00.123456"), "t", "postgres"), "10:00:00.123456");
-  // SQL Server keeps 100 nanoseconds, and would cut what is past them.
-  assert.equal(encodeCodec("datetime", Temporal.PlainDateTime.from("2026-10-20T10:00:00.1234567"), "at", "sqlserver"), "2026-10-20T10:00:00.1234567");
-  assert.throws(() => encodeCodec("time", Temporal.PlainTime.from("10:00:00.123456789"), "t", "sqlserver"), /^TypeError: Parameter "t" holds 10:00:00\.123456789, a Temporal\.PlainTime past 100 nanoseconds, which SQL Server would cut\. Round it first/);
+  // A clock's time is finer than the database keeps, and is cut to it: Postgres would round it, up to `24:00:00` just before midnight.
+  const cut = (codec: Codec, v: unknown, dialect: "postgres" | "mysql" | "sqlserver" = "postgres") => encodeCodec(codec, v, "p", dialect);
+  assert.equal(cut("instant", Temporal.Instant.from("2026-10-20T08:00:00.123456789Z")), "2026-10-20T08:00:00.123456Z");
+  assert.equal(cut("datetime", Temporal.PlainDateTime.from("2026-10-20T10:00:00.9999999"), "mysql"), "2026-10-20T10:00:00.999999");
+  assert.equal(cut("time", Temporal.PlainTime.from("23:59:59.999999999")), "23:59:59.999999");
+  assert.equal(cut("duration", Temporal.Duration.from("PT1.0000015S")), "PT1.000001S");
+  assert.equal(cut("duration", Temporal.Duration.from("PT1.0000015S"), "mysql"), "0:00:01.000001");
+  assert.equal(cut("time", Temporal.PlainTime.from("10:00:00.123456")), "10:00:00.123456");
+  assert.equal(cut("datetime", Temporal.PlainDateTime.from("2026-10-20T10:00:00.1234567"), "sqlserver"), "2026-10-20T10:00:00.1234567");
+  assert.equal(cut("time", Temporal.PlainTime.from("10:00:00.123456789"), "sqlserver"), "10:00:00.1234567");
+  assert.equal(cut("zoned_datetime", Temporal.ZonedDateTime.from("2026-10-20T10:00:00.123456789+05:30[+05:30]"), "sqlserver"), "2026-10-20T10:00:00.1234567+05:30");
 });
 
 test("a datetimeoffset is a Temporal.ZonedDateTime in the offset it was written with, and a parameter keeps its offset or is refused", () => {
@@ -697,6 +700,10 @@ test("a vector's typed array holds the floats the server stores, and a parameter
   // pgvector prints each float32 as its shortest text, which reads back as the stored float.
   const read = decodeCodec("vector:float32", [0.1, 1.5, -2], "embedding") as Float32Array;
   assert.ok(read instanceof Float32Array);
+  // Each is the float whose text it was, where the nearest to that text as a double is another: 7.038531e-26 is midway between two.
+  const [below, above] = new Float32Array(new Uint32Array([0x15ae43fd, 0x15ae43fe]).buffer);
+  assert.deepEqual([...(decodeCodec("vector:float32", [7.038531e-26, -7.038531e-26, 16777217, 0], "embedding") as Float32Array)], [below, -below!, 16777216, 0]);
+  assert.equal(Math.fround(7.038531e-26), above);
   assert.deepEqual([...read], [Math.fround(0.1), 1.5, -2]);
   const half = decodeCodec("vector:float16", [0.099975586, 1.5], "embedding") as Float16Array;
   assert.ok(half instanceof Float16Array);

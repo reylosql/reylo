@@ -18,7 +18,7 @@ import { readSqlFile } from "./sql-text.ts";
 import { dirname, join, relative, sep } from "node:path";
 import { anyEngine, MissingEngine, REYLO_VERSION, type Engine } from "./engine.ts";
 import { projectFileReader, type DeployFiles } from "./migrate-host.ts";
-import { projectMarkers, resolveProject } from "./project.ts";
+import { projectMarkers, resolveProject, urlParts } from "./project.ts";
 import type { Migration } from "./migrate.ts";
 import { canonical, normalized } from "./migration-text.ts";
 
@@ -170,16 +170,19 @@ async function projectEngine(): Promise<Pick<Engine, "call"> | MissingEngine> {
 }
 
 /**
- * The refusal of a `schema.sql` beside the project file's `migrate.schema`, as every migration command
- * refuses it (`declared` in engine/cli/src/lib.rs), so that the schema has one source. A bundle runs
- * none of the key's commands, as a deploy runs none: it holds no schema to check, and the lock's
- * checksum of it is held by the commands of development and CI.
+ * The refusal of a `schema.sql` beside a `migrate.schema` that doesn't read it, as every migration
+ * command refuses it, since no migration would make its tables: the rule and the words of
+ * `unread_schema` in engine/native/src/project.rs. A bundle runs none of the key's commands, as a
+ * deploy runs none: it holds no schema to check, and the lock's checksum of it is held by the
+ * commands of development and CI.
  */
-function declaredBeside(project: { root: string; file: string | undefined; schemaDeclared: boolean }, schemaPath: string): string | undefined {
-  if (!project.schemaDeclared || !existsSync(schemaPath)) return undefined;
-  const shown = (p: string) => relative(project.root, p).split(sep).join("/");
-  const file = project.file === undefined ? ".reylo.yaml" : shown(project.file);
-  return `${file} sets migrate.schema, and ${shown(schemaPath)} is here too: the schema is declared in one place, so delete ${shown(schemaPath)}, or take migrate.schema out of ${file}`;
+function declaredBeside({ root, file, schemaDeclared }: { root: string; file: string | undefined; schemaDeclared: string | undefined }, schemaPath: string): string | undefined {
+  if (schemaDeclared === undefined || !existsSync(schemaPath)) return undefined;
+  const shown = (p: string) => relative(root, p).split(sep).join("/"), schema = shown(schemaPath), settings = file === undefined ? ".reylo.yaml" : shown(file);
+  const parts = urlParts(schemaDeclared), end = "[\\s\"'`()<>;|&=]", reads = new RegExp(`(?:^|${end})(?:\\./)*${RegExp.escape(schema)}(?:$|${end})`);
+  // A command left open is refused as the setting is read.
+  if (!Array.isArray(parts) || parts.some((part) => "command" in part && reads.test(part.command.replaceAll("\\", "/")))) return undefined;
+  return `${settings} sets migrate.schema, which doesn't name ${schema}: add that path to its command, delete the file, or take migrate.schema out of ${settings}`;
 }
 
 /** A path as one word of a shell command, quoted where a shell would split or read it, as `reylo migrate` writes one (`shell_word` in engine/migrate/src/commands.rs). */
@@ -275,8 +278,8 @@ export async function projectMigrations(root: string, env: Record<string, string
       const error = drafts.length === 1 ? refusal(`The lock doesn't list ${drafts[0]} yet`, "  Run it in development to lock it:", dev) : refusal(`The lock doesn't list ${drafts.length} migrations yet`, ...drafts.map((d) => `    ${d}`), "  Run them in development to lock them:", dev);
       return { dirs, error, watched: [...watched, ...migrations.map((n) => join(migrationsDir, n))] };
     }
-    // The checksum of schema.sql from when the migrations last reached it, which a deploy holds it to (`stamp`).
-    const schemaSum = read.schema;
+    // The checksum of schema.sql from when the migrations last reached it, which a deploy holds it to (`stamp`). What `migrate.schema` declares is more than that file, even where it reads it.
+    const schemaSum = project.schemaDeclared === undefined ? read.schema : undefined;
     if (schemaSum !== undefined && existsSync(schemaPath) && schemaChecksum(entries.at(-1)?.sum ?? "", readSqlFile(schemaPath)) !== schemaSum) {
       const error = refusal("The schema changed since the lock was written", `  The lock holds a checksum of ${shown}/schema.sql from when the migrations last matched it.`, "  If the schema changed, write and run a migration:", "    reylo migrate new <name>", dev, "  If only formatting or comments changed, update the lock:", dev);
       return { dirs, error, watched: [...watched, ...names.map((n) => join(migrationsDir, n))] };
@@ -326,7 +329,7 @@ export async function projectFiles(root: string, reader?: Pick<Engine, "call">, 
     }
   }
   return {
-    files: { files, ...(existsSync(lockPath) && { lock: readFileSync(lockPath, "utf8") }), ...(existsSync(schemaPath) && { schema: readSqlFile(schemaPath) }), ...(existsSync(oldPath) && { oldLock: true }), ...(project.exclude !== undefined && { exclude: project.exclude }) },
+    files: { files, ...(existsSync(lockPath) && { lock: readFileSync(lockPath, "utf8") }), ...(project.schemaDeclared === undefined && existsSync(schemaPath) && { schema: readSqlFile(schemaPath) }), ...(existsSync(oldPath) && { oldLock: true }), ...(project.exclude !== undefined && { exclude: project.exclude }) },
     watched: [...watched, ...names.map((name) => join(migrationsDir, name))],
     dirs,
   };

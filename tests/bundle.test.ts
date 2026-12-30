@@ -68,7 +68,7 @@ const app = async (adapter: string) =>
 /** The most bytes each adapter's bundle of one query has, minified, and then gzipped, where a hundred or so are the difference between one zlib and another. */
 const BUDGET: Record<string, readonly [minified: number, gzipped: number]> = {
   "better-sqlite3": [19000, 8300],
-  "bun-sql": [34200, 14300],
+  "bun-sql": [34200, 14400],
   "bun-sqlite": [19000, 8300],
   "clickhouse": [40400, 15900],
   "d1": [22000, 9500],
@@ -79,7 +79,7 @@ const BUDGET: Record<string, readonly [minified: number, gzipped: number]> = {
   "libsql": [22800, 9900],
   "mariadb": [20800, 9000],
   "mariadb-hyperdrive": [22900, 10000],
-  "mssql": [24300, 10500],
+  "mssql": [24600, 10600],
   "mysql2": [20600, 9000],
   "mysql2-hyperdrive": [23000, 10000],
   "neon": [16500, 7400],
@@ -164,7 +164,7 @@ test("a bundle holds the reader and the writer of a type where a query has it, a
 });
 
 test("a file of the run time leaves nothing in a bundle that uses nothing of it", async () => {
-  const { metafile } = await build({ entryPoints: [...Object.values(ALIAS), join(ROOT, "src", "effect.ts")], bundle: true, platform: "node", format: "esm", write: false, outdir: "out", metafile: true, external: ["mssql", "effect", "effect/*"], logLevel: "silent" });
+  const { metafile } = await build({ entryPoints: [...Object.values(ALIAS), join(ROOT, "src", "effect.ts"), join(ROOT, "src", "better-auth.ts")], bundle: true, platform: "node", format: "esm", write: false, outdir: "out", metafile: true, external: ["mssql", "effect", "effect/*", "better-auth", "better-auth/*"], logLevel: "silent" });
   // An app imports an adapter's own file for its one export, and each reads its database's errors.
   const files = Object.keys(metafile.inputs).filter((path) => path.startsWith("src/") && !path.startsWith("src/adapters/") && path !== "src/query-error.ts");
   assert.ok(files.length > 30);

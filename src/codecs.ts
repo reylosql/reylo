@@ -4,10 +4,10 @@
 // Reylo decodes itself: a row's columns, an array's elements, a Postgres row value's fields, a
 // ClickHouse tuple's elements, by name or by place, and a map's pairs, a tagged union's value, a
 // structured parameter's members. A ClickHouse Variant takes a codec only where every member is of
-// its family, since its decoded value no longer says which member it is. A value inside a JSON
-// document the statement builds is the document's, and keeps the type JSON gives it, but for a
-// decimal, whose digits the run time reads from the document's text and gives the decimal codec
-// (src/values.ts, `numbersInJson`). Every codec is exact or
+// its family, since its decoded value no longer says which member it is. Inside a JSON document a
+// decimal, and a date's or a time's text, takes the codec a column of its type does, by the `format`
+// its schema gives it (`textCodec`; src/values.ts, `numbersInJson`); any other value keeps the type
+// JSON gives it. Every codec is exact or
 // refuses a value it cannot hold: a number refuses a decimal a double does not hold, and a Temporal
 // class refuses what no Temporal value is (`infinity`, MySQL's zero date, Postgres's `24:00:00`, an
 // interval whose parts differ in sign). A 64-bit integer has no codec: a bigint is its one exact
@@ -31,9 +31,9 @@ import { bareName, namedFields, type EngineType } from "./engine-type.ts";
 import { fromHex, fromWkb, toHex, toWkb, type Geometry } from "./geojson.ts";
 import { arrayWriter, writeDate, writeInterval } from "./postgres-values.ts";
 import type { Write } from "./statement.ts";
-import { columnKind, DecodeError, describe, elementKind, isoYear, ParameterError, sameDecimal, vectorText, type Dialect } from "./values.ts";
+import { columnKind, DecodeError, describe, duration, elementKind, isoYear, ParameterError, sameDecimal, vectorText, type Dialect, type JsonText } from "./values.ts";
 
-/** The `js.codecs` section as the engine parses it (engine/core/src/config.rs). */
+/** The `js.codecs` section as the engine parses it (engine/core/src/codecs.rs). */
 export type Codecs = {
   readonly decimal?: "string" | "number" | DecimalLibrary;
   readonly bytes?: "Uint8Array" | "string";
@@ -210,6 +210,38 @@ export function leafCodec(t: EngineType, dialect: Dialect, codecs: Codecs): Code
 }
 
 /**
+ * The codec of text inside a JSON document whose schema gives it `format`, that of a column of the
+ * type the format names: a database's own type (engine/core/src/schema.rs, `own_text`), or the one
+ * JSON Schema's name or the OpenAPI registry's means. A `date-time` keeps an offset, as SQL Server's
+ * datetimeoffset does, and is an instant on any other database. A time with an offset, `time` or
+ * `postgres-timetz`, is of no family. Undefined where the project leaves the family a string.
+ */
+export function textCodec(format: unknown, dialect: Dialect, codecs: Codecs): JsonText | undefined {
+  const named = typeof format === "string" && Object.hasOwn(FORMATS, format) ? FORMATS[format]! : undefined;
+  const f = format === "date-time" && dialect === "sqlserver" ? "zoned_datetime" : named;
+  return f !== undefined && codecs[f] !== undefined && codecs[f] !== "string" ? f : undefined;
+}
+/** Whether a format is one of a date's, a time's or a duration's text (`textCodec`). */
+export const isMoment = (format: string): boolean => Object.hasOwn(FORMATS, format);
+const FORMATS: Readonly<Record<string, JsonText>> = {
+  "date-time": "instant",
+  "date-time-local": "datetime",
+  date: "date",
+  "time-local": "time",
+  duration: "duration",
+  "postgres-timestamptz": "instant",
+  "postgres-timestamp": "datetime",
+  "postgres-date": "date",
+  "postgres-time": "time",
+  "postgres-interval": "duration",
+  // A TIMESTAMP is the session's wall-clock time, and a TIME runs past a day, as a column's do.
+  "mysql-timestamp": "datetime",
+  "mysql-datetime": "datetime",
+  "mysql-date": "date",
+  "mysql-time": "duration",
+};
+
+/**
  * Where the codecs of a value of type `t` stand, following the parts of it Reylo decodes itself
  * (`param`: a parameter's, whose structured members are fields too); undefined where none does.
  */
@@ -370,14 +402,6 @@ function isoDate(text: string): string {
   return `${isoYear(year)}${m[2]}`;
 }
 
-/** MySQL's TIME, `-838:59:59.000000` to `838:59:59.000000`, as an ISO 8601 duration; any other text as it is. */
-function isoDuration(text: string): string {
-  const m = /^(-)?(\d+):(\d\d):(\d\d)(\.\d+)?$/.exec(text);
-  if (m === null) return text;
-  const fraction = (m[5] ?? "").replace(/\.?0+$/, "");
-  return `${m[1] ?? ""}PT${+m[2]!}H${+m[3]!}M${+m[4]!}${fraction}S`;
-}
-
 // The whole text each Temporal codec reads. Temporal's own parsers take more, and change it
 // without an error (measured on Node 26.11: `23:59:60` is read as `23:59:59`, `08:00:00+02:00` as
 // `08:00:00`, `2016-12-31T10:00` as the date `2016-12-31`, `20161231` as a date), so a value the
@@ -390,17 +414,18 @@ const SHAPE: Partial<Record<Codec, RegExp>> = /* @__PURE__ */ (() => {
     time: new RegExp(`^${clock}$`),
     datetime: new RegExp(`^${day}[T ]${clock}$`),
     zoned_datetime: new RegExp(`^${day}[T ]${clock}(?:Z|[+-]\\d\\d:\\d\\d)$`),
-    instant: new RegExp(`^${day}[T ]${clock}(?:Z|[+-]\\d\\d(?::?\\d\\d)?)$`, "i"),
+    // An offset of before standard time has seconds, which Postgres writes inside a document.
+    instant: new RegExp(`^${day}[T ]${clock}(?:Z|[+-]\\d\\d(?::?\\d\\d(?::[0-5]\\d)?)?)$`, "i"),
   };
 })();
 
-/** The value a position of `codec` holds, from the one src/values.ts decoded; null stays null, and an array is decoded element by element. `libraries`: the classes the module imports. */
-export function decodeCodec(codec: Codec, v: unknown, column: string, libraries?: Libraries): unknown {
+/** The value a position of `codec` holds, from the one src/values.ts decoded; null stays null, and an array is decoded element by element. `libraries`: the classes the module imports. `inside`: the text stands inside the column's JSON, there, which an error names. */
+export function decodeCodec(codec: Codec, v: unknown, column: string, libraries?: Libraries, inside?: string): unknown {
   if (v === null || v === undefined) return v;
   // A vector is an array of numbers itself, its float32 or float16 values as the server stores
   // them, which its typed array holds exactly; any other array is a level of vectors, which in a
   // Postgres array of any depth may hold only nulls.
-  if (VECTOR_CLASS[codec] !== undefined && Array.isArray(v)) return v.every((e) => typeof e === "number") ? vectorClass(codec, column, "Column").from(v as number[]) : v.map((e) => decodeCodec(codec, e, column, libraries));
+  if (VECTOR_CLASS[codec] !== undefined && Array.isArray(v)) return v.every((e) => typeof e === "number") ? vectorClass(codec, column, "Column").from(codec === "vector:float32" ? v.map(float32) : v) : v.map((e) => decodeCodec(codec, e, column, libraries));
   if (Array.isArray(v)) return v.map((e) => decodeCodec(codec, e, column, libraries));
   switch (codec) {
     case "set:array":
@@ -434,11 +459,14 @@ export function decodeCodec(codec: Codec, v: unknown, column: string, libraries?
     default: {
       const cls = TEMPORAL[codec]!;
       const refuse = (shown: string) =>
-        new DecodeError(`Column "${column}" holds ${shown}, which no Temporal.${cls} holds (js.codecs.${FAMILY[codec]} is Temporal.${cls} in the project file). Map it in the statement (nullif(${column}, 'infinity')), or cast it to text (${column}::text) to read it as it is.`);
+        new DecodeError(`Column "${column}" holds${inside === undefined ? "" : `, inside its JSON${inside},`} ${shown}, which no Temporal.${cls} holds (js.codecs.${FAMILY[codec]} is Temporal.${cls} in the project file). ${inside === undefined ? `Map it in the statement (nullif(${column}, 'infinity')), or cast it to text (${column}::text)` : "Write it into the document as text (a cast to text), or read it out of a stored one with ->>,"} to read it as it is.`);
       if (typeof v !== "string") throw refuse(describe(v));
       const temporal = temporalClass(codec, column, "Column");
-      const text = codec === "duration" ? isoDuration(v) : codec === "time" ? v : isoDate(v);
-      if (SHAPE[codec]?.test(text) === false) throw refuse(JSON.stringify(v));
+      // A MySQL TIME's text is one an interval's may be, and a Postgres column's interval is ISO 8601's already.
+      let text = codec === "duration" ? duration(v) : v;
+      const shape = SHAPE[codec];
+      // Nearly every date is of the shape already, and only one of another year is written again.
+      if (shape?.test(text) === false && !shape.test((text = isoDate(v)))) throw refuse(JSON.stringify(v));
       try {
         // The offset the value was written with is its time zone.
         if (codec === "zoned_datetime") return temporal.from(`${text}[${text.endsWith("Z") ? "+00:00" : text.slice(-6)}]`);
@@ -458,6 +486,21 @@ function nestsArray(plan: Plan): boolean {
 
 /** The typed array of each vector codec, as `Object.prototype.toString` names its values. */
 const VECTOR_CLASS: Partial<Readonly<Record<Codec, "Float32Array" | "Float16Array">>> = { "vector:float32": "Float32Array", "vector:float16": "Float16Array" };
+
+/**
+ * The 32-bit float whose text, its shortest digits, read as the double `d`. The nearest one to `d` is
+ * another where `d` is midway between two (7.038531e-26 is): then its digits say which side they are on.
+ */
+export function float32(d: number): number {
+  if (d < 0) return -float32(-d);
+  const near = Math.fround(d), other = 2 * d - near;
+  if (near === d || !Number.isFinite(near) || Math.fround(other) !== other) return near;
+  const [exact, power] = d.toExponential(40).split("e") as [string, string], [digits, at] = d.toExponential().split("e") as [string, string];
+  const text = (digits.includes(".") ? digits : `${digits}.`).padEnd(exact.length, "0");
+  if (power === at && text === exact) return near;
+  const above = power === at ? text > exact : Number(at) > Number(power);
+  return above === other > near ? other : near;
+}
 
 /** The global typed array a vector codec builds: a runtime without `Float16Array` (before Node 24) is told which setting needs it. */
 function vectorClass(codec: Codec, name: string, what: "Column" | "Parameter"): { from(values: ArrayLike<number>): unknown } {
@@ -579,22 +622,18 @@ export function encodeCodec(codec: Codec, v: unknown, name: string, dialect: Dia
     default: {
       const cls = TEMPORAL[codec]!;
       if (tag(v) !== `[object Temporal.${cls}]`) throw refuse(`a Temporal.${cls}`);
-      // Postgres and MySQL keep microseconds at most, and would round what is past them.
-      // SQL Server keeps tenths of one, and would cut the rest.
-      if ((dialect === "postgres" || dialect === "mysql") && finerThan(codec, v, 1000)) {
-        throw new ParameterError(`Parameter "${name}" holds ${String(v)}, a Temporal.${cls} past the microsecond, which ${dialect === "mysql" ? "MySQL" : "Postgres"} would round. Round it first: .round({ smallestUnit: "microsecond" }).`);
-      }
-      if (dialect === "sqlserver" && finerThan(codec, v, 100)) {
-        throw new ParameterError(`Parameter "${name}" holds ${String(v)}, a Temporal.${cls} past 100 nanoseconds, which SQL Server would cut. Round it first: .round({ smallestUnit: "microsecond" }).`);
-      }
+      // A clock is finer than the database (`Temporal.Now` gives nanoseconds), so a time is cut to
+      // what its type can keep, as other clients cut it: Postgres would round it, and one within a
+      // microsecond of midnight up to `24:00:00`.
+      const kept = (text: string) => (dialect === "sqlserver" ? text.replace(/(\.\d{7})\d+/, "$1") : dialect === "postgres" || dialect === "mysql" ? text.replace(/(\.\d{6})\d+/, "$1") : text);
       if (codec === "zoned_datetime") {
         const z = v as { calendarId: string; timeZoneId: string; offset: string; toString(options: object): string };
         if (z.calendarId !== "iso8601") throw new ParameterError(`Parameter "${name}" is in the calendar ${z.calendarId}, which its database keeps nothing of: pass .withCalendar("iso8601").`);
         if (!/^(?:[+-]|UTC$)/.test(z.timeZoneId)) throw new ParameterError(`Parameter "${name}" is in the time zone ${z.timeZoneId}, and its database keeps the offset alone: pass .withTimeZone(value.offset) to keep ${z.offset}.`);
-        return z.toString({ timeZoneName: "never" });
+        return kept(z.toString({ timeZoneName: "never" }));
       }
       if (codec === "duration" && dialect === "mysql") return mysqlTime(v as Parameters<typeof mysqlTime>[0], () => refuse("a Temporal.Duration a MySQL TIME holds, of days and less and within ±838:59:59"));
-      const text = String(v);
+      const text = kept(String(v));
       return dialect === "sqlite" && codec === "datetime" ? text.replace("T", " ") : text;
     }
   }
@@ -644,14 +683,6 @@ function encodeGeometry(plan: { geometry: GeometryFormat; srid: number }, v: unk
       return out;
     }
   }
-}
-
-/** Whether a Temporal value of `codec` holds a part of a second finer than `tick`, in nanoseconds, a microsecond at most. */
-function finerThan(codec: Codec, v: unknown, tick: number): boolean {
-  const t = v as { epochNanoseconds?: bigint; nanosecond?: number; nanoseconds?: number };
-  if (codec === "instant") return t.epochNanoseconds! % BigInt(tick) !== BigInt(0);
-  if (codec === "datetime" || codec === "zoned_datetime" || codec === "time") return t.nanosecond! % tick !== 0;
-  return codec === "duration" && t.nanoseconds! % tick !== 0;
 }
 
 /** The writer of a value bound where no statement gives it a type: its codecs', then the one a parameter of its type has (src/resolve-postgres.ts, src/resolve-mysql.ts). */

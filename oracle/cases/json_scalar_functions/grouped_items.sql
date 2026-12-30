@@ -1,0 +1,1 @@
+select to_json(array[id, 1]) as a, json_build_object('v', array[id, 1], 'n', array[array[id]], 't', tags) as j, array_to_json(array[id]) as b, json_build_object('s', array(select id from things t where t.id > 0)) as s from things group by rollup (id, tags)

@@ -29,7 +29,7 @@ use crate::dialect::Dialect;
 use crate::host::{Host, Lazy};
 use crate::lex::{Lexed, Style};
 use crate::literal::{narrow, same_values, Literal};
-use crate::types::{ArrayType, IntegerType, Kind, Slot, StringType, Type};
+use crate::types::{ArrayType, IntegerType, JsonType, Kind, Slot, StringType, Type};
 use std::collections::{HashMap, HashSet};
 
 /// The diagnostic code of a use of a parameter whose type no other use's fits inside, nor it in theirs.
@@ -256,10 +256,11 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
         // and a typed JSON parameter's schema and whether it may be left out. A use typed with the
         // others takes their one type, and no null.
         let typed: Vec<Option<Param>> = uses.iter().map(|&k| if converting[k] { own(k).cloned() } else { Some(Param { nullable: false, ..param.clone() }) }).collect();
-        let typed: Vec<(usize, Param)> = uses.iter().zip(typed).filter_map(|(&k, p)| Some((k, p?))).collect();
+        let mut typed: Vec<(usize, Param)> = uses.iter().zip(typed).filter_map(|(&k, p)| Some((k, p?))).collect();
         if typed.is_empty() {
             continue;
         }
+        one_document(&mut typed);
         // The parameter takes the narrowest of its uses' types, the one whose values every other
         // use takes, and null only where every use does. Two uses where neither type holds the
         // other's values have no such type, and the later of them is an error. SQLite's columns of
@@ -379,6 +380,21 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
         Typing::Shared(_) => whole.diagnostics.clone(),
     };
     Analysis { params, diagnostics, ..whole }
+}
+
+/// Gives uses that are JSON of one schema but for its formats, as two columns' CHECKs may declare them,
+/// that schema with the formats of each: a value is given once, and is the same JSON at every use.
+fn one_document(uses: &mut [(usize, Param)]) {
+    let schemas = uses.iter().map(|(_, p)| match &p.ty.kind {
+        Kind::Json(JsonType { content: None, schema: Some(schema) }) => Some(schema),
+        _ => None,
+    });
+    let Some(schema) = schemas.collect::<Option<Vec<_>>>().and_then(crate::schema_type::alike) else { return };
+    for (_, p) in uses {
+        if let Kind::Json(document) = &mut p.ty.kind {
+            document.schema = Some(schema.clone());
+        }
+    }
 }
 
 /// The type `bound`, which the database binds a parameter as, limited to the values of `narrowest`,

@@ -23,11 +23,11 @@ bare_own_total.sql: many () -> { n: float(11,52) }
 bare_own_using.sql: many () -> { n: int64 }
 bare_own_with.sql: many () -> { n: int64 }
 no_column.sql: many () -> { n: int64 }
-owner_grouped.sql: many () -> { name: TEXT(string(UTF-8, ill-formed) | bytes), doc: json { n: int64 }? }
+owner_grouped.sql: many () -> { name: TEXT(string(UTF-8, ill-formed) | bytes), doc: json { n: sqlite-integer }? }
 owner_having_other.sql: one () -> { doc: json { t: string? }? }
-owner_middle.sql: many () -> { doc: json { n: int64? }? }
-owner_over_grouped.sql: one () -> { doc: json { n: int64? }? }
-owner_own_grouped.sql: many () -> { doc: json { n: int64, t: string } }
-owner_through_from.sql: one () -> { doc: json { n: int64? }? }
-owner_two_levels.sql: one () -> { doc: json { n: int64? }? }
+owner_middle.sql: many () -> { doc: json { n: sqlite-integer? }? }
+owner_over_grouped.sql: one () -> { doc: json { n: sqlite-integer? }? }
+owner_own_grouped.sql: many () -> { doc: json { n: sqlite-integer, t: string } }
+owner_through_from.sql: one () -> { doc: json { n: sqlite-integer? }? }
+owner_two_levels.sql: one () -> { doc: json { n: sqlite-integer? }? }
 qualified_outer_json.sql: one () -> { names: json string[]? }

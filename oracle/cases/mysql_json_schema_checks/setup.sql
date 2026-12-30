@@ -34,3 +34,9 @@ create view swapped as select id, other as doc, doc as other, mode as state, sta
 -- A table that shares no column's name with the others, so that a wildcard of it can stand beside theirs.
 create table marks (owner int primary key, mark json, level enum('low','high') not null, check (json_schema_valid('{"type":"boolean"}', mark)));
 insert into marks values (1, 'true', 'low'), (2, 'false', 'high');
+-- A 64-bit integer beside other numbers stays apart from them, since a client must not round it.
+create table wide (id int primary key, n json not null, check (json_schema_valid('{"type":"object","properties":{"amount":{"anyOf":[{"type":"number"},{"type":"integer","format":"int64"}]},"key":{"anyOf":[{"type":"integer"},{"type":"integer","format":"int64"}]}},"required":["amount","key"]}', n)));
+insert into wide values (1, '{"amount": 1.5, "key": 9007199254740993}'), (2, '{"amount": 9007199254740993, "key": -1}');
+-- Two CHECKs of one schema but for its formats: a parameter written to both has the formats of each.
+create table copies (id int primary key, a json not null, b json not null, check (json_schema_valid('{"type":"object","properties":{"at":{"type":"string","format":"date-time"},"customer":{"type":"integer"}},"required":["at","customer"]}', a)), check (json_schema_valid('{"type":"object","properties":{"at":{"type":"string"},"customer":{"type":"integer","format":"int64"}},"required":["at","customer"]}', b)));
+insert into copies values (1, '{"at": "2026-12-29T00:00:00Z", "customer": 1}', '{"at": "noon", "customer": 9007199254740993}');
