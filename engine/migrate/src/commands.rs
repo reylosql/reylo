@@ -7988,6 +7988,9 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
     let mut out = Vec::new();
     let mut change = crate::lint::Change::new(crate::lint::read(shadows.db(lane), true).await?);
     let files: Vec<Migration> = if protected { ran.iter().chain(pending).cloned().collect() } else { vec![] };
+    // What the database holds that no migration makes (the mark, a partition an app made), whose drop
+    // the shadow can't show.
+    let beyond = if protected { crate::protect::beyond(d, crate::protect::stored(target).await?, &crate::protect::stored(shadows.db(lane)).await?) } else { vec![] };
     for (k, m) in pending.iter().enumerate() {
         // As the deploy will find it: by the statements before they run, or by what they leave.
         let states = change_texts(m, &files);
@@ -8018,6 +8021,9 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
             // Read whole: the shadow is the run's own, and the migration has committed there.
             let left = crate::protect::stored(shadows.db(lane)).await?;
             unstated = crate::protect::unstated(&m.sql, d, &held, Some(&left), &states);
+        }
+        if protected {
+            unstated.extend(crate::protect::unstated(&m.sql, d, &beyond, None, &states));
         }
         let mut rebuilt = Vec::new();
         for (locks, shaped) in [(watched.hazards, true), (watched.told, false)] {
@@ -8421,7 +8427,8 @@ pub(crate) fn name_changes(sql: &str, d: Dialect) -> Vec<NameChange> {
             Some(((schema, unquoted(&t.get(end)?.text, d)), end + 1))
         };
         let skip = |mut k: usize| {
-            while matches!(up.get(k).map(String::as_str), Some("ONLY" | "IF" | "EXISTS" | "TEMPORARY")) {
+            // A table may be named `only` elsewhere, and `temporary` anywhere.
+            while matches!(up.get(k).map(String::as_str), Some("IF" | "EXISTS")) || (d == Dialect::Postgres && up.get(k).map(String::as_str) == Some("ONLY")) {
                 k += 1;
             }
             k

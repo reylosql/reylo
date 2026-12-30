@@ -56,7 +56,7 @@ pub(crate) struct Table {
     /// history of.
     parents: Vec<String>,
     /// Whether its rows are its own, not another table's: a full-text index of a table's text
-    /// (`content='notes'`) holds none.
+    /// (`content='notes'`) holds none. One whose aren't loses nothing by its drop.
     own: bool,
     columns: Vec<Column>,
 }
@@ -114,6 +114,14 @@ pub(crate) async fn left(db: &mut Db, before: &[Table]) -> Result<Vec<Table>, Er
     let mut out = tables(db, &format!("c.oid in ({HELD})")).await?;
     out.extend(before.iter().filter(|t| !held.contains(&t.id)).cloned());
     Ok(out)
+}
+
+/// `theirs`, a database's tables, as those of them `shadow` lacks: the rest are there for what a name
+/// means, and lose nothing. A MySQL table's schema is its database, which a shadow's is not.
+#[cfg(feature = "cli")]
+pub(crate) fn beyond(d: Dialect, theirs: Vec<Table>, shadow: &[Table]) -> Vec<Table> {
+    let there = |t: &Table| shadow.iter().any(|s| s.name == t.name && (d == Dialect::Mysql || s.schema == t.schema));
+    theirs.into_iter().map(|t| Table { own: t.own && !there(&t), ..t }).collect()
 }
 
 /// The tables [`stored`] gives, on Postgres those that meet the condition `only` on their `pg_class` row `c`.
@@ -359,6 +367,8 @@ impl Copy {
         let up: Vec<String> = t.iter().map(|x| x.upper()).collect();
         let word = |k: usize| up.get(k).map(String::as_str).unwrap_or_default();
         let name = |k: usize| t.get(k).filter(|x| matches!(x.kind, TokenKind::Word | TokenKind::Quoted)).map(|x| folded(&unquoted(&x.text, d), d));
+        // A table's name may be a string, as anywhere SQLite takes one.
+        let any = |k: usize| t.get(k).map(|x| folded(&unquoted(&x.text, d), d));
         let symbol = |k: usize, c: &str| t.get(k).is_some_and(|x| x.kind == TokenKind::Symbol && x.text == c);
         let mut depth = 0i32;
         let depths: Vec<i32> = (0..t.len())
@@ -393,10 +403,10 @@ impl Copy {
             let inner = if symbol(at, "(") {
                 Some(at)
             } else {
-                let named = name(last(at))?;
-                let with = (1..t.len()).find(|&k| name(k).as_deref() == Some(named.as_str()) && depths[k] == 0 && (matches!(word(k - 1), "WITH" | "RECURSIVE") || symbol(k - 1, ",")) && word(k + 1) == "AS" && symbol(k + 2, "("));
-                match with.filter(|&k| k + 2 < at) {
-                    Some(k) => Some(k + 2),
+                let named = any(last(at))?;
+                match (1..select).find(|&k| depths[k] == 0 && (matches!(word(k - 1), "WITH" | "RECURSIVE") || symbol(k - 1, ",")) && any(k).as_deref() == Some(named.as_str())) {
+                    // One that names its own columns may give another's under the table's.
+                    Some(k) => Some((k + 1..select).find(|&k| !matches!(word(k), "AS" | "NOT" | "MATERIALIZED")).filter(|&j| j > k + 1 && j < at)?),
                     None => {
                         from = Some(named);
                         None
@@ -410,7 +420,7 @@ impl Copy {
         // What the terms call it: its alias, else its name.
         let source = if symbol(open + 1, "(") { (open + 2..t.len()).find(|&k| depths[k] == 0)? } else { last(open + 1) };
         let alias = if word(source + 1) == "AS" { name(source + 2) } else { name(source + 1).filter(|_| !AFTER.contains(&word(source + 1))) };
-        let called = alias.or_else(|| name(source));
+        let called = alias.or_else(|| any(source));
         let start = select + 1 + usize::from(matches!(word(select + 1), "DISTINCT" | "ALL"));
         let mut terms = Vec::new();
         for term in (start..open).collect::<Vec<_>>().split(|&k| depths[k] == 0 && symbol(k, ",")) {
@@ -432,8 +442,7 @@ impl Copy {
                 false => Term::One(None, given.or_else(|| name(end).filter(|_| rest == 0))),
             });
         }
-        // The table's name may be a string, as anywhere SQLite takes one.
-        Some(Copy { into: folded(&unquoted(&t.get(into)?.text, d), d), from: from?, terms, list, makes })
+        Some(Copy { into: any(into)?, from: from?, terms, list, makes })
     }
 
     /// The columns written that keep one of `columns`, the table's as [`Holder::columns`] gives them:
@@ -586,6 +595,10 @@ mod tests {
         assert_eq!(reads(d, "alter table users rename column email to nick, drop column nick;"), ["column users.nick"]);
         assert_eq!(reads(d, "alter table posts drop key title;"), [""; 0]);
         assert_eq!(reads(d, "drop temporary table users;"), [""; 0]);
+        for name in ["temporary", "only"] {
+            let sql = format!("alter table {name} drop column id; drop table {name};");
+            assert_eq!(unstated(&sql, d, &[table(name, &["id", "note"])], None, &[]), [format!("column {name}.id"), format!("table {name}")]);
+        }
     }
 
     #[test]
@@ -650,7 +663,12 @@ mod tests {
         for copy in ["insert into _users (id, email, nick) select id, email, nick from (select *, row_number() over (partition by email order by id) as n from users) where n = 1", "with u as (select * from users where id > 0) insert into _users select id, email, nick from u", "insert into '_users' select id, lower(email) as e, email is distinct from nick from users"] {
             assert_eq!(leaves(d, &format!("create table _users (id integer, email text, nick text); {copy}; drop table users; alter table _users rename to users;"), users(&whole)), [""; 0], "{copy}");
         }
-        // Nor is a table read that the `from` doesn't open with.
+        // Nor is a table read that the `from` doesn't open with, or a query that takes its name.
+        for with in ["users as (select * from posts)", "users(id, email, nick) as (select id, title, key from posts)", "users as materialized (select id, title as email, key as nick from posts)"] {
+            let sql = format!("create table _users (id integer, email text, nick text); with {with} insert into _users select id, email, nick from users; drop table users; alter table _users rename to users;");
+            assert_eq!(leaves(d, &sql, users(&whole)), ["table users"], "{with}");
+        }
+        assert_eq!(leaves(d, &rebuilt("select *").replace("from users;", "from 'users';"), users(&whole)), [""; 0]);
         for from in ["select id, title as email, key as nick from posts where id in (select id from users)", "select p.id, u.email, u.nick from posts p join users u on u.id = p.id", "select id, users as email, key as nick from posts"] {
             let sql = format!("create table _users (id integer, email text, nick text); insert into _users (id, email, nick) {from}; drop table users; alter table _users rename to users;");
             assert_eq!(leaves(d, &sql, users(&whole)), ["table users"], "{from}");

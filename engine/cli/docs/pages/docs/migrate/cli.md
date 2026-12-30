@@ -679,6 +679,7 @@ Commands:
     --watch                Push again on each save
   reset                    Rebuild this database from the migrations
   wipe                     Delete every row, keeping the schema
+  protect                  Refuse dev commands and unstated drops here
   introspect               Print this database's schema as SQL
     --schema <name>        A schema to read; repeat for more (Postgres; all by
                            default)

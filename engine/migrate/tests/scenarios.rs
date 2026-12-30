@@ -872,6 +872,13 @@ async fn a_protected_database_refuses_a_drop_its_migration_does_not_state(mut p:
     assert_eq!(p.history().await.last().map(String::as_str), Some("20261027120000_posts.sql"));
     refuses(&mut p, "20261027130000_tags.sql", "drop table tags;", "the table tags", "tags").await;
     refuses(&mut p, "20261027130000_tags.sql", "-- loses data: users\ndrop table tags;", "the table tags", "tags").await;
+    // The mark is no migration's to make, and as much a table to lose: a dry run says so too.
+    p.file("20261027130000_unmark.sql", "drop table if exists __protected;");
+    for code in [p.dry_run().await, p.migrate().await] {
+        assert_eq!(code, 1, "{}", p.peek());
+        assert_has!(p.peek(), r"✗ Migration 20261027130000_unmark.sql drops the table __protected, and this database is protected");
+    }
+    std::fs::remove_file(p.dir.join("migrations/20261027130000_unmark.sql")).unwrap();
     // Said, it runs; and a comment is no part of what the lock holds, so saying it breaks no lock.
     let nick = "20261027130000_nick.sql";
     p.file(nick, "alter table users drop column nick;");
