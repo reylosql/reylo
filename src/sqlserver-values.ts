@@ -18,7 +18,7 @@ export const readDecimal: Read = (v, name) => {
 export const readWrittenBytes: Read = (v) => bytesOf(v, "base64");
 
 /** A date and time or a time a document holds, where SQL Server leaves out a fraction of zeros and writes a zero offset as `Z`: with the `digits` its type has, and `+00:00`, as a column has them. */
-export const writtenTimeReader = (digits: number): Read => (v: string) => {
+export const readWrittenTime = (v: string, _?: string, digits = 0): string => {
   const end = v.charCodeAt(2) === 58 ? 8 : 19;
   const text = digits === 0 || v.charCodeAt(end) === 46 ? v : `${v.slice(0, end)}.${"0".repeat(digits)}${v.slice(end)}`;
   return text.endsWith("Z") ? `${text.slice(0, -1)}+00:00` : text;

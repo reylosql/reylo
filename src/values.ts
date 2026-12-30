@@ -96,9 +96,11 @@ export type JsonText = "instant" | "zoned_datetime" | "datetime" | "date" | "tim
  * A value inside a JSON value that a column of its type gives as another value than the JSON, read as
  * that column's is: by the reader of the column's kind (src/pieces.ts, `columnNumbersReader`), and then the
  * codecs `js.codecs` gives the column (src/codecs.ts, `textCodec`). It is text there, or `of` a number or a
- * truth value, as MySQL and SQLite write the one for the other.
+ * truth value, as MySQL and SQLite write the one for the other, or an object, as a geometry's GeoJSON is.
+ * `digits` are those of a second's fraction the column's type has, where the database writes others: MySQL
+ * always writes six, and SQL Server none of a fraction that is zero.
  */
-export type JsonColumn = { readonly column: Kind; readonly codec?: Plan; readonly of?: "number" | "boolean" };
+export type JsonColumn = { readonly column: Kind; readonly codec?: Plan; readonly of?: "number" | "boolean" | "object"; readonly digits?: number };
 
 /** The text Postgres writes inside a document for a decimal's NaN and infinities, which a decimal column's text is too. */
 export const NON_FINITE_TEXT: readonly string[] = ["NaN", "Infinity", "-Infinity"];
@@ -109,7 +111,7 @@ export const partsOf = (at: JsonNumbers): readonly JsonNumbers[] => (typeof at =
 /** The kind of a value, as a plan's readings tell them apart: a number or text, an array, an object. */
 const kindOf = (v: unknown) => (v === null || typeof v !== "object" ? "leaf" : Array.isArray(v) ? "items" : "keys");
 /** Whether a reading is of values of `kind`. */
-const readsKind = (at: JsonNumbers, kind: string) => (typeof at === "string" || "column" in at ? kind === "leaf" : kind in at);
+const readsKind = (at: JsonNumbers, kind: string) => (typeof at === "string" || "column" in at ? kind === (isColumn(at) && at.of === "object" ? "keys" : "leaf") : kind in at);
 
 export const isDecimal = (at: JsonNumbers | false | null | undefined): at is JsonDecimal => typeof at === "string" && (at === "decimal" || at.startsWith("decimal:"));
 
@@ -265,7 +267,7 @@ class Refused {
   readonly value: any;
   readonly at: JsonNumbers;
   readonly path: string[] = [];
-  constructor(value: string | number | boolean, at: JsonNumbers) {
+  constructor(value: string | number | boolean | object, at: JsonNumbers) {
     this.value = value;
     this.at = at;
   }
@@ -278,7 +280,7 @@ class Refused {
  */
 const WIDEST = { integer: 9223372036854775808, unsigned: 18446744073709551616, unbounded: Infinity };
 
-/** How a value's text inside a document, or the number or the truth value it is, becomes the value its codec gives it (src/codecs.ts, `decodeCodec`) or its column's reader does, an error naming `where` in the document it stands. */
+/** How a value's text inside a document, or the number, the truth value or the object it is, becomes the value its codec gives it (src/codecs.ts, `decodeCodec`) or its column's reader does, an error naming `where` in the document it stands. */
 export type JsonCodec = (at: JsonLeaf, written: any, where?: string) => unknown;
 /** A reading by a codec or by a column's reader. */
 export type JsonLeaf = JsonDecimal | JsonText | JsonColumn;
@@ -424,7 +426,7 @@ const writtenAs = (at: JsonText | JsonColumn) => (typeof at === "string" ? "stri
 
 /** A value of the JSON type `written` as its codec or its column's reader gives it, one that refuses it left to be refused with its place. */
 const readLeaf = (written: string, reader: LeafReader): Step => (holder, key, v, column) => {
-  if (typeof v !== written) return false;
+  if (typeof v !== written || (written === "object" && kindOf(v) !== "keys")) return false;
   try {
     const value = reader(v, column);
     return value !== v && !put(holder, key, value);
@@ -534,7 +536,7 @@ function read(v: unknown, at: JsonNumbers, walk: Walk, holder: object | undefine
     else return v;
     return at === "decimal" ? text : coded(text, at, walk);
   }
-  if (typeof at === "string" || "column" in at) return typeof v === writtenAs(at) ? coded(v as string | number | boolean, at, walk) : v;
+  if (typeof at === "string" || "column" in at) return typeof v === writtenAs(at) && (typeof v !== "object" || kindOf(v) === "keys") ? coded(v as string | number | boolean | object, at, walk) : v;
   if (v === null || typeof v !== "object") return v;
   if ("items" in at) {
     if (!Array.isArray(v)) return v;
@@ -582,7 +584,7 @@ function read(v: unknown, at: JsonNumbers, walk: Walk, holder: object | undefine
 }
 
 /** A value's text, or the value as the database wrote it, as the codec or the column's reader at `at` gives it, refused with its place where that refuses it. */
-function coded(written: string | number | boolean, at: JsonLeaf, walk: Walk): unknown {
+function coded(written: string | number | boolean | object, at: JsonLeaf, walk: Walk): unknown {
   if (walk.codec === undefined) return written;
   try {
     return walk.codec(at, written);
