@@ -76,7 +76,7 @@ func (d *Dialect) Schema() string {
 	b.WriteString(d.Before)
 	for _, c := range d.Cases {
 		strict := ""
-		if d.Name == "sqlite" && c.Kind != "declared" {
+		if d.Name == "sqlite" && c.Kind != "declared" && c.Kind != "number" {
 			strict = " strict"
 		}
 		if d.Name == "postgres" {
