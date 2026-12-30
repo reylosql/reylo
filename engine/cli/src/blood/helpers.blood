@@ -498,7 +498,9 @@ priv fn reylo_within(s: str, most: u64, query: str, column: str) -> str fails { 
 
 /// Text of `most` bytes or fewer, which Postgres's `name` and `"char"` would cut.
 priv fn reylo_within_bytes(s: str, most: u64, query: str, column: str) -> str fails { Unreadable } {
-    if s.len() > most { fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold ${s.len()} bytes: its type has $most at most" } }
+    // Postgres writes a `"char"` past ASCII as `\\303`.
+    let code: Option<u32> = if most == 1 && s.len() == 4 && s.starts_with("\\") { try { std.num.parse_u32(s[1..4])? } } else { .None }
+    if s.len() > most && code is .None { fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold ${s.len()} bytes: its type has $most at most" } }
     s.clone()
 }
 
@@ -549,66 +551,134 @@ priv fn reylo_cut(s: str, digits: u64) -> str {
     "${s[0..i + 1 + digits]}${s[end..n]}"
 }
 
-/// A time an app writes as text, cut the same way, and refused where no `:` says which fraction is a second's. One of
-/// an hour or a longer unit is none, where the type holds it whole.
-priv fn reylo_cut_text(s: str, digits: u64, query: str, column: str) -> str fails { Unreadable } {
-    if !s.contains(":") {
-        let past: Option<u64> = .None
-        let b: [u8] = s
-        for i in 0..b.len() {
-            if b[i] == '.' { past = if reylo_whole(s, i + 1, digits) { .None } else { .Some(0) } } else if past is .Some(d) {
-                if b[i] < '0' || b[i] > '9' { past = .None } else if d == digits {
-                    fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold $s: its type has $digits digits of a second" }
-                } else { past = .Some(d + 1) }
-            }
+/// A time an app writes as text, cut the same way. One run together, as `040506.5`, is refused where it's finer, and so is
+/// a zone where the type has none and Postgres would drop it.
+priv fn reylo_cut_text(s: str, digits: u64, zoned: bool, query: str, column: str) -> str fails { Unreadable } {
+    let b: [u8] = s
+    let n = b.len()
+    let run: u64 = 0
+    for i in 0..n {
+        if run > 4 && reylo_finer(b, i, digits) {
+            fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold $s: its type has $digits digits of a second" }
         }
+        run = if b[i] >= '0' && b[i] <= '9' { run + 1 } else { 0 }
+    }
+    if !zoned {
+        let i = s.find(":") ?? n
+        while i < n && (b[i] == ':' || b[i] == '.' || b[i] >= '0' && b[i] <= '9') { i += 1 }
+        let rest = s[i..n].clone().lower()
+        for word in ["am", "pm", "ad", "bc", " "] { rest = rest.replace(word, "") }
+        if rest != "" || s.contains("+") { fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold $s: its type has no zone" } }
     }
     reylo_cut(s, digits)
 }
 
-/// Whether the fraction at `at` is an hour's, a day's or a week's that `digits` of a second hold whole, as `1.5 hours`'s is.
-priv fn reylo_whole(s: str, at: u64, digits: u64) -> bool {
-    let b: [u8] = s
-    let i = at
-    let part: u64 = 0
-    while i < b.len() && i < at + 9 && b[i] >= '0' && b[i] <= '9' {
-        part = part * 10 + (b[i] - '0').to_u64()
+/// Whether there's a fraction at `point` with a digit past the first `digits` that isn't zero.
+priv fn reylo_finer(b: [u8], point: u64, digits: u64) -> bool {
+    if point >= b.len() || b[point] != '.' { return false }
+    let i = point + 1
+    while i < b.len() && b[i] >= '0' && b[i] <= '9' {
+        if i > point + digits && b[i] != '0' { return true }
         i += 1
     }
-    let finer = (i - at).saturating_sub(digits)
-    while i < b.len() && b[i] == ' ' { i += 1 }
-    if i == b.len() { return false }
-    let seconds: u64 = match b[i] { 'h' | 'H' => 3600, 'd' | 'D' => 86400, 'w' | 'W' => 604800, _ => return false }
-    let step: u64 = 1
-    for _ in 0..finer { step *= 10 }
-    part * seconds % step == 0
+    false
 }
 
-/// An amount of `money`, which Postgres would round to its two decimals. One grouped or written another way is
-/// Postgres's to read.
-priv fn reylo_money_within(s: str, query: str, column: str) -> str fails { Unreadable } {
+/// A date an app writes as text, whose time of day Postgres would drop.
+priv fn reylo_day_text(s: str, query: str, column: str) -> str fails { Unreadable } {
+    if s.contains(":") { fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold $s: a date has no time of day" } }
+    s.clone()
+}
+
+/// A length of time an app writes as text. A clock's fraction, as in `04:05:06.5`, is cut. Any other number goes where it
+/// and its unit are a whole count of what the type holds, and is refused where Postgres would round it.
+priv fn reylo_span(s: str, digits: u64, query: str, column: str) -> str fails { Unreadable } {
     let b: [u8] = s
-    let past: Option<u64> = .None
-    let finer = false
-    for i in 0..b.len() {
-        // A comma after it makes the point a group's, as in `1.234,56`.
-        if b[i] == '.' || b[i] == ',' {
-            past = if b[i] == '.' { .Some(0) } else { .None }
-            finer = false
-        } else if past is .Some(d) {
-            if b[i] < '0' || b[i] > '9' { break }
-            if d >= 2 && b[i] != '0' { finer = true }
-            past = .Some(d + 1)
+    let n = b.len()
+    let step: u64 = 1
+    for _ in digits..6 { step *= 10 }
+    // ISO 8601's units are a letter each, whose `M` is a month before the `T` and a minute after it.
+    let iso = s.trim().starts_with("P")
+    let clock = !iso
+    let out = s.clone()
+    let i: u64 = 0
+    while i < n {
+        if b[i] == 'T' { clock = true }
+        if (b[i] < '0' || b[i] > '9') && b[i] != '.' { i += 1; continue }
+        let count: u64 = 0
+        let colon = false
+        while i < n && (b[i] == ':' || b[i] >= '0' && b[i] <= '9') {
+            if b[i] == ':' { colon = true } else { count = (count * 10 + (b[i] - '0').to_u64()) % 1000000 }
+            i += 1
+        }
+        let point = i
+        let part: u64 = 0
+        let scale: u64 = 1
+        if i < n && b[i] == '.' {
+            i += 1
+            while i < n && b[i] >= '0' && b[i] <= '9' {
+                if i <= point + 6 {
+                    part = part * 10 + (b[i] - '0').to_u64()
+                    scale *= 10
+                }
+                i += 1
+            }
+        }
+        if colon {
+            if reylo_finer(b, point, digits) { out = "${s[0..point]}.${if digits == 0 { "0" } else { s[point + 1..point + 1 + digits].clone() }}${s[i..n]}" }
+            continue
+        }
+        let from = i
+        while !iso && from < n && b[from] == ' ' { from += 1 }
+        let to = from
+        while to < n && (b[to] >= 'a' && b[to] <= 'z' || b[to] >= 'A' && b[to] <= 'Z') && !(iso && (to > from || b[to] == 'T')) { to += 1 }
+        // Microseconds in one, where a month's fraction counts as 30 days and a year's in months.
+        let size: Option<u64> = match s[from..to].clone().lower() {
+            "us" | "usec" | "usecs" | "microsecond" | "microseconds" => .Some(1),
+            "ms" | "msec" | "msecs" | "millisecond" | "milliseconds" => .Some(1000),
+            "" | "s" | "sec" | "secs" | "second" | "seconds" => .Some(1000000),
+            "m" if clock => .Some(60000000),
+            "min" | "mins" | "minute" | "minutes" => .Some(60000000),
+            "h" | "hr" | "hrs" | "hour" | "hours" => .Some(3600000000),
+            "d" | "day" | "days" => .Some(86400000000),
+            "w" | "week" | "weeks" => .Some(604800000000),
+            "m" | "mon" | "mons" | "month" | "months" => .Some(2592000000000),
+            "y" | "yr" | "yrs" | "year" | "years" if part * 12 % scale == 0 => .Some(0),
+            "decade" | "decades" | "century" | "centuries" | "millennium" | "millennia" if part == 0 => .Some(0),
+            _ => .None,
+        }
+        let whole = if size is .Some(one) { count * one % step == 0 && part * one % (scale * step) == 0 } else { false }
+        if !whole || reylo_finer(b, point, 6) {
+            fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold $s whole: its type has $digits digits of a second" }
         }
     }
-    if finer { fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold $s: money has two decimals" } }
+    out
+}
+
+/// An amount of `money` an app writes as text. Postgres reads it as the server's locale writes one, and rounds what is past
+/// its decimals, so its last separator is the one before them.
+priv fn reylo_money_within(s: str, query: str, column: str) -> str fails { Unreadable } {
+    let b: [u8] = s
+    let last: Option<u64> = .None
+    let group: u64 = 3
+    let count: u64 = 0
+    for i in 0..b.len() {
+        if b[i] == '.' || b[i] == ',' {
+            if last is .Some(at) && b[at] == '.' && count != 3 { group = 0 }
+            last = .Some(i)
+            count = 0
+        } else if b[i] >= '0' && b[i] <= '9' { count += 1 }
+    }
+    if last is .Some(_) && (count == 0 || count > 2) || group == 0 {
+        fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold $s: write its two decimals last, as in 1,234.50" }
+    }
     s.clone()
 }
 
 /// The same of a decimal.
 priv fn reylo_money_held(d: decimal.Decimal, query: str, column: str) -> decimal.Decimal fails { Unreadable } {
     let s = d.to_str()
-    let _ = reylo_money_within(s, query, column)?
+    if reylo_finer(s, s.find(".") ?? s.len(), 2) { fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold $s: money has two decimals" } }
     d
 }
 

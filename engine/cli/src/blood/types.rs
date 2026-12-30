@@ -326,8 +326,10 @@ fn held_to(t: &Value, ty: Ty) -> Ty {
                 format!("\"${{@.ns / {} * {unit}}} microseconds\"", 1000 * unit)
             }
             (digits, true) => format!("reylo_cut({text}, {digits})"),
-            (digits, false) => format!("reylo_cut_text({text}, {digits}, ~)?"),
+            (digits, false) if kind(t) == "duration" => format!("reylo_span({text}, {digits}, ~)?"),
+            (digits, false) => format!("reylo_cut_text({text}, {digits}, {}, ~)?", kind(t) == "instant" || t["offset"] == true),
         },
+        ("date", _) if !own => format!("reylo_day_text({text}, ~)?"),
         _ => return ty,
     };
     Ty { json: Some(format!("std.json.encode({text})")), text: Some(text), ..ty }
@@ -545,18 +547,18 @@ impl Module {
                 // A list of a composite type's values, in a row that is JSON.
                 if let (true, "struct", None, Some(json)) = (self.member, kind(&t["element"]["type"]), &element.text, &element.json) {
                     let one = if nullable { format!("match e {{ .Some(v) => {}, .None => \"null\" }}", json.replace('@', "v")) } else { json.replace('@', "e") };
-                    return Ok(Ty::new(&format!("Vec<{}>", element.name(&t["element"])), Read::FromVal, "").with_json(&format!("reylo_list([{one} for e in @])")));
+                    return Ok(Ty::new(&format!("Vec<{}>", element.name(slot)), Read::FromVal, "").with_json(&format!("reylo_list([{one} for e in @])")));
                 }
                 let Some(text) = &element.text else { return Err("no Blood type for its elements: build a list with json_agg".into()) };
                 let one = |e: &str| if nullable { format!("match {e} {{ .Some(v) => Option.Some({}), .None => .None }}", text.replace('@', "v")) } else { format!("Option.Some({})", text.replace('@', e)) };
                 // Blood refuses a `try` nothing fails in.
                 let given = |one: String| if one.contains(")?") { format!("try {{ {one} }}") } else { format!(".Ok({one})") };
-                let delimiter = delimiter_of(&t["element"]["type"]).unwrap_or(",");
+                let delimiter = delimiter_of(&slot["type"]).unwrap_or(",");
                 // An array of JSON has one dimension, since JSON writes a list in it as an array's own.
                 let nested = self.nested && kind(&t["element"]["type"]) != "json" && element.element.as_ref().is_some_and(|read| read.once("c").is_some());
                 let (list, name) = match nested {
-                    true => (format!("reylo_nested_text(@, \"{delimiter}\", ~, {{ x => {} }})?", given(one("x"))), format!("Vec<Nested<{}>>", element.name(&t["element"]))),
-                    false => (format!("reylo_array_text([{} for e in @], \"{delimiter}\")", one("e")), format!("Vec<{}>", element.name(&t["element"]))),
+                    true => (format!("reylo_nested_text(@, \"{delimiter}\", ~, {{ x => {} }})?", given(one("x"))), format!("Vec<Nested<{}>>", element.name(slot))),
+                    false => (format!("reylo_array_text([{} for e in @], \"{delimiter}\")", one("e")), format!("Vec<{}>", element.name(slot))),
                 };
                 let json = format!("std.json.encode({list})");
                 Ty::new(&name, Read::Elements { element: Box::new(element), nullable, delimiter, nested }, &format!("sql.text({list})")).with_json(&json)
@@ -1364,12 +1366,14 @@ mod tests {
         assert_eq!(of(own(), &json!({"kind": "decimal", "label": "numeric"})), "std.json.encode(@.to_str())");
         assert_eq!(of(own(), &at("1/1000")), "std.json.encode(reylo_cut(\"${reylo_datetime_text(std.time.utc(@))}Z\", 3))");
         assert_eq!(of(own(), &at("1/1000000")), "std.json.encode(\"${reylo_datetime_text(std.time.utc(@))}Z\")");
-        assert_eq!(of(text(), &at("1")), "std.json.encode(reylo_cut_text(@.clone(), 0, ~)?)");
+        assert_eq!(of(text(), &at("1")), "std.json.encode(reylo_cut_text(@.clone(), 0, true, ~)?)");
+        assert_eq!(of(own(), &json!({"kind": "duration", "label": "interval", "tick": "1"})), "std.json.encode(reylo_span(@.clone(), 0, ~)?)");
+        assert_eq!(of(BloodCodecs { date: Some(BloodDate::Text), ..Default::default() }, &json!({"kind": "date"})), "std.json.encode(reylo_day_text(@.clone(), ~)?)");
         assert_eq!(of(text(), &json!({"kind": "duration", "label": "interval", "tick": "1/1000"})), "std.json.encode(\"${@.ns / 1000000 * 1000} microseconds\")");
         let list = json!({"kind": "array", "label": "_numeric", "element": {"type": numeric}});
         assert_eq!(of(own(), &list), "std.json.encode(reylo_nested_text(@, \",\", ~, { x => try { Option.Some(reylo_scaled(x.to_str(), 5, 2, ~)?) } })?)");
         let range = json!({"kind": "range", "label": "tstzrange", "subtype": at("1/1000000")});
-        assert_eq!(of(text(), &range), "std.json.encode(reylo_range_sent(@, { x => try { reylo_cut_text(x.clone(), 6, ~)? } })?)");
+        assert_eq!(of(text(), &range), "std.json.encode(reylo_range_sent(@, { x => try { reylo_cut_text(x.clone(), 6, true, ~)? } })?)");
         // A range's bound has its own type's precision, a domain's where it is one.
         let bounds = |kind: &str| json!({"kind": kind, "label": "public.prices", "subtype": numeric});
         assert_eq!(of(own(), &bounds("range")), "std.json.encode(reylo_range_sent(@, { x => try { reylo_scaled(x.to_str(), 5, 2, ~)? } })?)");
@@ -1390,6 +1394,10 @@ mod tests {
         let row = list("_int4", json!({"kind": "integer", "bits": 32, "label": "int4"}));
         let of = |nested: bool, t: &Value| Module { nested, ..Default::default() }.ty(Dialect::Postgres, t, "Cells", "cells").map(|ty| ty.blood);
         assert_eq!(of(true, &list("_int4", list("_int4", row.clone()))).unwrap(), "Vec<Nested<i32>>");
+        // What is null, and what separates two, are the innermost values' to say.
+        let holes = list("_box", json!({"kind": "array", "label": "_box", "element": {"type": {"kind": "struct", "label": "box", "fields": []}, "nullable": true}}));
+        let boxes = Module { nested: true, ..Default::default() }.ty(Dialect::Postgres, &holes, "Cells", "cells").unwrap();
+        assert_eq!((boxes.blood.as_str(), boxes.read(&json!({}), "v").contains("reylo_nested(v, ';'")), ("Vec<Nested<Option<str>>>", true));
         assert!(of(false, &list("_int4", row.clone())).unwrap_err().contains("allow_nested_arrays"));
         // An array of a domain's lists holds each as a value.
         assert!(of(true, &list("public._ints", row)).is_err());

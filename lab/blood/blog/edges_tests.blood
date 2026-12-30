@@ -321,7 +321,13 @@ test "a length of time, money and a range's bounds are never rounded" {
             // The struct read is the one sent.
             assert kept.gear == fits.gear
             assert lapped(.{ id: 2, lap: "1.5 hours", gear: kept.gear, ..fits.clone() }) == "sent"
-            assert lapped(.{ id: 3, lap: "1.0001 hours", ..fits.clone() }) == "lap can't hold 1.0001 hours: its type has 0 digits of a second"
+            for lap in ["1500 ms", "1.0001 hours", "0.9 seconds"] { assert lapped(.{ id: 3, lap: lap.clone(), ..fits.clone() }) == "lap can't hold $lap whole: its type has 0 digits of a second" }
+            for lap in ["1.5 minutes", "PT90S", "2 days 90000 ms"] {
+                assert lapped(.{ id: 3, lap: lap.clone(), ..fits.clone() }) == "sent"
+                let .Some(whole) = blog.queries.get_lap(id: 3)? else { assert false; return }
+                assert whole.lap % 86400 == 90
+                sql.exec_script("delete from laps where id = 3")?
+            }
             assert lapped(.{ id: 3, paid: decimal.Decimal.parse_exact("19.995")?, ..fits.clone() }) == "paid can't hold 19.995: money has two decimals"
             assert lapped(.{ id: 3, price: .Span { lower: .Included(decimal.Decimal.parse_exact("1.001")?), upper: .Open }, ..fits.clone() }) == "price can't hold 1.001: its type has a precision of 10 and a scale of 2"
         }

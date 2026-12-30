@@ -89,6 +89,9 @@ test "an array holds arrays where the project allows it" {
             let built = codecs.queries.built_grids()?
             assert built.cells == [.List([.Item(1), .Item(2)]), .List([.Item(3), .Item(4)])]
             assert built.words is .None
+            let boxes: Vec<codecs.queries.Nested<Option<str>>> = [.List([.Item(.Some("(3,4),(1,2)"))]), .List([.Item(.None)])]
+            assert built.boxes == boxes
+            assert built.rows == .Some([.List(read)])
             // An array of JSON has one dimension, whatever lists it holds.
             assert flat.docs == [.Some("[1, 2]"), .Some("3")] && flat.doc.docs == ["[1,2]", "3"]
         }

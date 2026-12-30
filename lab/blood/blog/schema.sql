@@ -38,4 +38,5 @@ create domain price as numeric(10, 2);
 create type pricerange as range (subtype = price);
 create type spanrange as range (subtype = interval);
 create type gear as (name text, docs jsonb[]);
-create table laps (id integer primary key, lap interval(0) not null, paid money not null, price pricerange not null, span spanrange, gear gear);
+create domain usd as money;
+create table laps (id integer primary key, lap interval(0) not null, paid usd not null, price pricerange not null, span spanrange, gear gear);
