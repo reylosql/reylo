@@ -252,7 +252,7 @@ func TestSchemaType(t *testing.T) {
 		{pgx, `{"anyOf": [{"type": "number", "format": "decimal"}, {"enum": ["NaN"]}]}`, "pgtype.Numeric"},
 		{sqlLib, `{"type": "number", "format": "decimal"}`, "json.Number"},
 		{sqlLib, `{"type": "number", "format": "double"}`, "float64"},
-		{sqlLib, `{"type": "number"}`, "JSONFloat"},
+		{sqlLib, `{"type": "number"}`, "float64"},
 		{pgx, `{"anyOf": [{"type": "string"}, {"not": {}}]}`, "string"},
 		{sqlLib, `{"anyOf": [{"type": "integer", "format": "int64"}, {"type": "number"}]}`, "json.Number"},
 		{sqlLib, `{"type": "integer", "format": "uint64", "minimum": 0}`, "uint64"},
@@ -273,7 +273,7 @@ func TestSchemaType(t *testing.T) {
 		// A constant a statement writes into a document is read as its type.
 		{pgx, `{"type": "integer", "format": "int32", "enum": [1]}`, "int32"},
 		{pgx, `{"type": "number", "format": "double", "enum": [1]}`, "float64"},
-		{sqlLib, `{"type": "number", "enum": [1]}`, "JSONFloat"},
+		{sqlLib, `{"type": "number", "enum": [1]}`, "float64"},
 		// One that is always null has no Go type of its own.
 		{pgx, `{"type": "null"}`, "json.RawMessage"},
 		{sqlLib, `{"type": "array", "items": {"type": "null"}}`, "[]json.RawMessage"},
@@ -286,7 +286,7 @@ func TestSchemaType(t *testing.T) {
 		{pgx, `{"type": "object", "properties": {"a": {"type": "string"}}, "additionalProperties": true}`, "QC"},
 		{pgx, `{"type": "object", "additionalProperties": true}`, "map[string]json.RawMessage"},
 		{pgx, `{"enum": [1, 2]}`, "JSONInt"},
-		{pgx, `{"enum": [1, 2.5]}`, "JSONFloat"},
+		{pgx, `{"enum": [1, 2.5]}`, "float64"},
 		// Keys Go has no field for: two that are one name, one no tag holds, and a method's name.
 		{pgx, `{"type": "object", "properties": {"type": {}, "@type": {}}, "additionalProperties": true}`, "json.RawMessage"},
 		{pgx, `{"type": "object", "properties": {"👍": {}}, "additionalProperties": true}`, "json.RawMessage"},

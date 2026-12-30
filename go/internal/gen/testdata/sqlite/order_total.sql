@@ -1,0 +1,1 @@
+select json_object('total', total) as doc, cast(json_extract(:p::json('{"type": "object", "properties": {"total": {"type": "number"}}, "required": ["total"], "additionalProperties": false}'), '$.total') as real) as back from orders where id = :id
