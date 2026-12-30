@@ -6,6 +6,7 @@ cast_then_bare.sql: many (least: float(11,52)) -> { id: INTEGER, least: int64 | 
 casts.sql: many () -> { a: int64 | float(11,52)?, b: int64 | float(11,52)?, c: int64 | float(11,52)?, d: int64 | float(11,52)?, e: int64 | float(11,52), f: int64 | float(11,52), g: json { n: (sqlite-integer | number)? } }
 coalesce_column.sql: many (p: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)) -> { c: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes) }
 coalesce_parameter.sql: many (p: float(11,52), q: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)) -> { c: float(11,52) }
+column_and_cast.sql: many (v: float(11,52)) -> { id: INTEGER }
 in_json.sql: many () -> { doc: json { n: sqlite-integer, m: sqlite-integer } }
 mixed.sql: many () -> { a: int64, b: int64 | float(11,52), c: int64 | float(11,52), d: int64 | float(11,52) }
 parameter.sql: many (p: float(11,52)) -> { n: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes) }

@@ -92,6 +92,9 @@ test("SQLite: a cast is SQLite's own, a date's to TEXT, JSON's through json(), a
       assert.deepEqual(plain(await on(db).run(either.query, { v: 2 })), [{ price: 3 }], name);
       await assert.rejects(async () => on(db).run(either.query, { v: 9007199254740993n }), /Parameter "v" is numeric, a number other than NaN/, name);
     }
+    // Beside both a cast and the column that holds any kind of value.
+    const between = await built(root, url, "between", "select id from priced where :v::numeric is null or (price >= :v and cast(price as numeric) <= :v) order by id");
+    assert.deepEqual(plain(await on(db).run(between.query, { v: 1.5 })), [{ id: 1 }]);
     // Written straight to its column, a member is bound as it is, and the column keeps what it can't convert.
     const kept = await built(root, url, "kept", "insert into priced :rows::rows(id integer not null, price numeric)");
     await on(db).run(kept.query, { rows: [{ id: 9, price: "abc" }] });
