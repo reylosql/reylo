@@ -479,6 +479,9 @@ function holdsNested(v: unknown): boolean {
 function read(v: unknown, at: JsonNumbers, walk: Walk, holder: object | undefined, key: string): unknown {
   if (typeof at === "object" && "either" in at) {
     const kind = kindOf(v);
+    // All the text at a place is read by one reading, whose value, a number too, is none of the others'.
+    const text = typeof v === "string" ? at.either.find(isText) : undefined;
+    if (text !== undefined) return read(v, text, walk, holder, key);
     // Asked before a reading below turns the document's decimals into text.
     const outer = walk.nests;
     if (at.nested) walk.nests = holdsNested(v) && at.nested.some((schema) => walk.matches!(schema, v));
