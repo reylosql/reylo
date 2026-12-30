@@ -1587,7 +1587,7 @@ impl<'a> Engine<'a> {
                 let mut noted = written_to[i].iter().map(|(rel, att)| comments.written.get(&(*rel, *att)));
                 let first = noted.next().flatten();
                 let comment = first.filter(|c| noted.all(|other| other == Some(*c))).cloned();
-                Param { nullable, comment, delimiter: registry.delimiter(o), compared: compared.remove(&(i as i32 + 1)), ..Param::new(name.clone(), facts.apply(with_document(with_values(ty, values.as_deref(), registry.holds_strings(o)), document.as_ref()))) }
+                Param { nullable, comment, delimiter: registry.delimiter(o), compared: compared.remove(&(i as i32 + 1)), ..Param::new(name.clone(), strict_items(facts.apply(with_document(with_values(ty, values.as_deref(), registry.holds_strings(o)), document.as_ref())))) }
             })
             .collect();
 
@@ -1718,7 +1718,7 @@ impl<'a> Engine<'a> {
         }
         let registry = self.registry.borrow();
         let columns: Vec<Column> = raw.columns.iter().map(|c| Column { delimiter: registry.delimiter(c.oid), ..Column::new(c.name.clone(), registry.render(c.oid), true) }).collect();
-        let params = lexed.params.iter().zip(&raw.params).map(|(name, &o)| Param { delimiter: registry.delimiter(o), ..Param::new(name.clone(), registry.render(o)) }).collect();
+        let params = lexed.params.iter().zip(&raw.params).map(|(name, &o)| Param { delimiter: registry.delimiter(o), ..Param::new(name.clone(), strict_items(registry.render(o))) }).collect();
         // A CALL returns its OUT parameters' values as one row, and a procedure with none no row.
         let call = crate::stack::view(&rewritten.sql)
             .is_ok_and(|parsed| matches!(parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()), Some(NodeEnum::CallStmt(_))));
@@ -4501,6 +4501,17 @@ fn own_provenance(sql: &str, parsed: Option<&Parsed>, count: usize) -> Vec<bool>
     out
 }
 
+/// A parameter's type, whose array takes no null item, as every frontend types one and `.run()`
+/// checks: a NULL in `= any(:ids)` matches nothing. An array in a member of a row takes them.
+fn strict_items(mut ty: Type) -> Type {
+    let mut at = &mut ty;
+    while let TyKind::Array(a) = &mut at.kind {
+        a.element.nullable = false;
+        at = &mut a.element.ty;
+    }
+    ty
+}
+
 /// Mark the arrays of `described` whose elements a CHECK keeps non-null ([`check_items`]): a bare
 /// read of the column, by its own provenance ([`own_columns`]). After [`Engine::refine`], which
 /// says what the statement's SQL says of an array's elements, and knows nothing of a CHECK.
@@ -7222,7 +7233,7 @@ mod tests {
         };
         // Written whole and bare, by an INSERT's VALUES, the SELECT that feeds an INSERT, and an
         // UPDATE's SET: the column's modifier, an array's for its elements.
-        let modified = "name: varchar(≤20, ¬NUL), price: numeric(10,2), tags: varchar(≤8, ¬NUL)?[]";
+        let modified = "name: varchar(≤20, ¬NUL), price: numeric(10,2), tags: varchar(≤8, ¬NUL)[]";
         assert_eq!(shown("INSERT INTO items (name, price, tags) VALUES (:name, :price, :tags)", &[1043, 1700, 1015]), modified);
         assert_eq!(shown("INSERT INTO items (name, price, tags) SELECT :name, :price, :tags", &[1043, 1700, 1015]), modified);
         assert_eq!(shown("UPDATE items SET name = :name, price = :price, tags = :tags WHERE id = :id", &[1043, 1700, 1015, 23]), format!("{modified}, id: int4"));

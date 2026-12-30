@@ -1122,6 +1122,7 @@ impl Types {
         let mut bin_reads = Vec::with_capacity(s.fields.len());
         let mut text_reads = Vec::with_capacity(s.fields.len());
         let mut enc_writes = Vec::with_capacity(s.fields.len());
+        let mut order = Vec::with_capacity(s.fields.len());
         let mut init_fields = Vec::with_capacity(s.fields.len());
         for (idx, f) in s.fields.iter().enumerate() {
             let field = json_key_ident(&f.name).ok_or_else(|| syn::Error::new(self.span, format!("{label}'s field {:?} is no Rust field name: rename it", f.name)))?;
@@ -1167,6 +1168,11 @@ impl Types {
             let enc_val = self.pg_composite_encode_field(&f.ty, &shape, quote!(&self.#field));
             enc_writes.push(quote!(enc.encode(#enc_val)?;));
             init_fields.push(quote!(#field: #local));
+            let key = &f.name;
+            order.push(match shape.innermost() {
+                (inner, Leaf::Composite) => quote!((#key, ::core::option::Option::Some(&<#inner>::__REYLO_FIELDS))),
+                _ => quote!((#key, ::core::option::Option::None)),
+            });
         }
         let comp_serialize = self.serialize;
         self.serialize = parent_serialize && comp_serialize;
@@ -1264,6 +1270,9 @@ impl Types {
             #[derive(::core::fmt::Debug, ::core::clone::Clone, ::core::cmp::PartialEq)]
             #serialize_derive
             pub struct #ident { #(#fields_tokens,)* }
+            impl #ident {
+                const __REYLO_FIELDS: ::reylo::__private::PgFields = ::reylo::__private::PgFields(&[#(#order),*]);
+            }
             #type_impls
             impl ::reylo::__private::PgBinary for #ident {
                 #[allow(unused_mut, unused_variables)]
@@ -1277,7 +1286,11 @@ impl Types {
                 #[allow(unused_mut, unused_variables)]
                 fn decode(value: ::reylo::sqlx::postgres::PgValueRef<'r>) -> ::core::result::Result<Self, ::reylo::sqlx::error::BoxDynError> {
                     match value.format() {
-                        ::reylo::sqlx::postgres::PgValueFormat::Binary => <Self as ::reylo::__private::PgBinary>::decode_pg_binary(value.as_bytes()?, 0),
+                        ::reylo::sqlx::postgres::PgValueFormat::Binary => {
+                            ::reylo::__private::same_fields(&::reylo::sqlx::ValueRef::type_info(&value), &Self::__REYLO_FIELDS)?;
+                            <Self as ::reylo::__private::PgBinary>::decode_pg_binary(value.as_bytes()?, 0)
+                        }
+                        // sqlx gives a value inside a text array or row no type to read the names of.
                         ::reylo::sqlx::postgres::PgValueFormat::Text => {
                             let mut dec = ::reylo::sqlx::postgres::types::PgRecordDecoder::new(value)?;
                             #(#text_reads)*

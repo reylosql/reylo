@@ -3,10 +3,12 @@
 
 use reylo_build::packages::Own;
 use reylo_build::{Dialect, Enabled, Features, Overrides, Partial, PartialField, RowOverride};
+use reylo_engine::project::Project;
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
+use std::sync::Arc;
 use syn::ext::IdentExt;
 use syn::{Item, ItemEnum, ItemMod, LitStr, UseTree};
 
@@ -18,8 +20,9 @@ pub(crate) fn inline(input: TokenStream) -> TokenStream {
             input.parse::<syn::Token![,]>()?;
         }
         let args = input.parse_terminated(syn::Expr::parse, syn::Token![,])?;
-        let (dialect, analysis) = analyze(&sql, &sql.value())?;
-        features(sql.span()).expression(dialect, &analysis, sql.span(), &args, query_inputs(sql.span()))
+        let project = project(sql.span())?;
+        let (dialect, analysis) = analyze(&project, &sql)?;
+        features(sql.span()).expression(dialect, &analysis, sql.span(), &args, query_inputs(Some(&project)))
     };
     parse.parse(input).unwrap_or_else(|e| {
         let error = e.to_compile_error();
@@ -47,12 +50,13 @@ fn expand(sql: &LitStr, module: ItemMod) -> TokenStream2 {
     };
     // Where the statement cannot be typed, its error stands at the statement, and empty stand-ins
     // for the two structs keep the crate's own items in the module from adding errors of their own.
-    let body = items(sql, &overrides).unwrap_or_else(|e| {
+    let project = project(sql.span());
+    let body = project.clone().and_then(|project| items(&project, sql, &overrides)).unwrap_or_else(|e| {
         let error = e.to_compile_error();
         let stand_ins = reylo_build::stand_ins(&overrides);
         quote!(#error #stand_ins)
     });
-    let inputs = query_inputs(sql.span());
+    let inputs = query_inputs(project.as_ref().ok());
     quote! {
         #(#attrs)*
         #vis mod #ident {
@@ -65,9 +69,15 @@ fn expand(sql: &LitStr, module: ItemMod) -> TokenStream2 {
     }
 }
 
+/// The project of the code at `span`, which an expansion looks up once.
+fn project(span: proc_macro2::Span) -> syn::Result<Arc<Project>> {
+    let (krate, folder) = crate::folder(span)?;
+    reylo_build::analysis::code_project(&folder, &krate).map_err(|message| syn::Error::new(span, message))
+}
+
 /// Both forms of query have the same Cargo dependencies.
-fn query_inputs(span: proc_macro2::Span) -> TokenStream2 {
-    let tracked = tracked(span);
+fn query_inputs(project: Option<&Arc<Project>>) -> TokenStream2 {
+    let tracked = project.map(|project| tracked(project)).unwrap_or_default();
     let key = analysis_key();
     let manifests = own().map(|own| own.manifests).unwrap_or_default();
     let manifests = manifests.iter().map(|path| path.to_string_lossy());
@@ -83,8 +93,8 @@ fn query_inputs(span: proc_macro2::Span) -> TokenStream2 {
 /// Include only the schema and lock. A build script can watch paths alone, but `include_str!`
 /// puts their contents in the expansion, and both the project file and any of the env files it
 /// names can hold credentials.
-fn tracked(span: proc_macro2::Span) -> Vec<LitStr> {
-    let Ok((_, home)) = crate::project_dir(span).and_then(|(_, project)| reylo_build::analysis::home(&project).map_err(|e| syn::Error::new(span, e))) else { return Vec::new() };
+fn tracked(project: &Project) -> Vec<LitStr> {
+    let Ok(home) = project.home() else { return Vec::new() };
     [home.join("schema.sql"), home.join("reylo.lock")]
         .into_iter()
         .filter(|path| path.is_file())
@@ -178,21 +188,19 @@ fn item_name(item: &Item) -> Option<String> {
     Some(ident.unraw().to_string())
 }
 
-fn items(sql: &LitStr, overrides: &Overrides) -> syn::Result<TokenStream2> {
+fn items(project: &Arc<Project>, sql: &LitStr, overrides: &Overrides) -> syn::Result<TokenStream2> {
     let span = sql.span();
-    let (dialect, analysis) = analyze(sql, &sql.value())?;
+    let (dialect, analysis) = analyze(project, sql)?;
     Ok(features(span).module(dialect, &analysis, span, overrides, false)?.tokens)
 }
 
-/// The analysis of `text`, which the literal `at` holds: the engine's diagnostics as errors at the
-/// literal, each placed inside it.
-fn analyze(at: &LitStr, text: &str) -> syn::Result<(Dialect, serde_json::Value)> {
-    let span = at.span();
-    let (krate, project) = crate::project_dir(span)?;
-    let (dialect, analysis) = reylo_build::analysis::analyze_on(&project, &krate, text, None).map_err(|message| syn::Error::new(span, message))?;
+/// The analysis of the statement `sql`: the engine's diagnostics as errors at the literal, each placed
+/// inside it.
+fn analyze(project: &Arc<Project>, sql: &LitStr) -> syn::Result<(Dialect, serde_json::Value)> {
+    let (dialect, analysis) = reylo_build::analysis::analyze_in(project, &sql.value(), None).map_err(|message| syn::Error::new(sql.span(), message))?;
     if let Some(diagnostics) = analysis["diagnostics"].as_array().filter(|d| !d.is_empty()) {
         let each = diagnostics.iter().map(|d| (d["message"].as_str().unwrap_or("the statement cannot be analyzed"), d["start"].as_u64().map_or(0, |s| s as usize)));
-        return Err(refused(at, each));
+        return Err(refused(sql, each));
     }
     Ok((dialect, analysis))
 }
@@ -291,9 +299,8 @@ enum Lookup {
     Refused(Vec<String>),
 }
 
-fn lookup(at: &LitStr, sql: &str) -> syn::Result<Lookup> {
-    let (krate, project) = crate::project_dir(at.span())?;
-    let (dialect, analysis) = reylo_build::analysis::analyze_on(&project, &krate, sql, None).map_err(|message| syn::Error::new(at.span(), message))?;
+fn lookup(project: &Arc<Project>, at: &LitStr, sql: &str) -> syn::Result<Lookup> {
+    let (dialect, analysis) = reylo_build::analysis::analyze_in(project, sql, None).map_err(|message| syn::Error::new(at.span(), message))?;
     if let Some(diagnostics) = analysis["diagnostics"].as_array().filter(|d| !d.is_empty()) {
         return Ok(Lookup::Refused(diagnostics.iter().map(|d| d["message"].as_str().unwrap_or("the statement cannot be analyzed").to_string()).collect()));
     }
@@ -310,8 +317,9 @@ fn expand_enum(at: &LitStr, mut item: ItemEnum) -> syn::Result<TokenStream2> {
     }
     // The name as a type, then as a column; a type wins where the name is both.
     let path = at.value();
-    let as_type = lookup(at, &format!("select cast(null as {path}) as value"));
-    let as_column = path.rsplit_once('.').map(|(table, column)| lookup(at, &format!("select {column} as value from {table}")));
+    let project = project(at.span())?;
+    let as_type = lookup(&project, at, &format!("select cast(null as {path}) as value"));
+    let as_column = path.rsplit_once('.').map(|(table, column)| lookup(&project, at, &format!("select {column} as value from {table}")));
     let (dialect, analysis) = match (as_type, as_column) {
         (Ok(Lookup::Found(dialect, analysis)), _) | (_, Some(Ok(Lookup::Found(dialect, analysis)))) => (dialect, analysis),
         (Err(e), _) | (_, Some(Err(e))) => return Err(e),

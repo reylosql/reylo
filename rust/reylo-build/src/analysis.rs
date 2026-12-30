@@ -18,12 +18,13 @@
 
 use crate::cache::{cacheable, fails, forget_entry, matching, newest_entry, rank, read_entry, write_entry, ENTRY_VERSION};
 use crate::Dialect;
+use reylo_engine::project::Project;
 use reylo_engine::{AnswerCache, Schema};
 use serde_json::{json, Value};
 use sha2::{Digest, Sha256};
 use std::collections::HashMap;
 use std::path::{Path, PathBuf};
-use std::sync::{Mutex, MutexGuard};
+use std::sync::{Arc, Mutex, MutexGuard};
 #[cfg(any(feature = "postgres", feature = "mysql"))]
 use std::sync::OnceLock;
 use std::time::{Duration, Instant, SystemTime};
@@ -215,7 +216,12 @@ pub fn analyze(dir: &Path, sql: &str) -> Result<(Dialect, Value), Unanalyzed> {
 /// database `url` names in place of the project's, whose own is then never read:
 /// `reylo generate:rust-sqlx --url`.
 pub fn analyze_on(dir: &Path, cwd: &Path, sql: &str, url: Option<&str>) -> Result<(Dialect, Value), Unanalyzed> {
-    let (dialect, mut analysis) = recorded(dir, cwd, sql, url)?;
+    analyze_in(&project(dir, cwd)?, sql, url)
+}
+
+/// [`analyze_on`], in a project already found.
+pub fn analyze_in(project: &Arc<Project>, sql: &str, url: Option<&str>) -> Result<(Dialect, Value), Unanalyzed> {
+    let (dialect, mut analysis) = recorded(project, sql, url)?;
     if let Some(diagnostics) = analysis["diagnostics"].as_array_mut() {
         diagnostics.retain(fails);
     }
@@ -223,8 +229,8 @@ pub fn analyze_on(dir: &Path, cwd: &Path, sql: &str, url: Option<&str>) -> Resul
 }
 
 /// The analysis of `sql` as `reylo/.cache/` records it, and the database it is for.
-fn recorded(dir: &Path, cwd: &Path, sql: &str, url: Option<&str>) -> Result<(Dialect, Value), Unanalyzed> {
-    let located = locate(dir, cwd, url)?;
+fn recorded(project: &Arc<Project>, sql: &str, url: Option<&str>) -> Result<(Dialect, Value), Unanalyzed> {
+    let located = locate(project, url)?;
     let queries = located.cache.join("queries");
     let Some(url) = located.url.clone() else {
         if located.require_live {
@@ -288,7 +294,82 @@ struct Located {
     given: bool,
 }
 
-static LOCATED: Mutex<Vec<(PathBuf, Instant, Located)>> = Mutex::new(Vec::new());
+static LOCATED: Mutex<Vec<(Arc<Project>, Instant, Located)>> = Mutex::new(Vec::new());
+
+/// A project, and what it was found from: the environment, which it holds, each path that decided
+/// which project it is, with whether it was there, and each file read, with its version.
+struct Kept {
+    code: bool,
+    from: PathBuf,
+    cwd: PathBuf,
+    decided: Vec<(PathBuf, bool)>,
+    read: Vec<(PathBuf, Version)>,
+    project: Arc<Project>,
+}
+
+/// A file's version: when it was written, its length and, on Unix, its inode and when that last changed,
+/// as a new file in its place or other permissions change it; none where there is no file.
+pub(crate) type Version = Option<(Option<SystemTime>, u64, [i64; 3])>;
+
+pub(crate) fn version(path: &Path) -> Version {
+    let file = std::fs::metadata(path).ok()?;
+    #[cfg(unix)]
+    let inode = {
+        use std::os::unix::fs::MetadataExt;
+        [file.ino() as i64, file.ctime(), file.ctime_nsec()]
+    };
+    #[cfg(not(unix))]
+    let inode = [0; 3];
+    Some((file.modified().ok(), file.len(), inode))
+}
+
+/// The project of the `.sql` files in `dir`, as `reylo analyze` resolves it (`reylo_engine::project`),
+/// with a relative `REYLO_CONFIG` and the paths in messages read from `cwd`. A crate asks for each of
+/// its statements in turn, so a project is kept while the environment and every file that decided it
+/// are as they were, those that weren't there included: an edit is seen by the next statement, in an
+/// editor's macro server too.
+pub fn project(dir: &Path, cwd: &Path) -> Result<Arc<Project>, String> {
+    project_in(false, dir, cwd, std::env::vars().collect())
+}
+
+/// [`project`], for the Rust sources in `folder`, its links resolved, in the crate at `krate`
+/// ([`reylo_engine::project::embedded::code_dir`]).
+pub fn code_project(folder: &Path, krate: &Path) -> Result<Arc<Project>, String> {
+    project_in(true, folder, krate, std::env::vars().collect())
+}
+
+fn project_in(code: bool, from: &Path, cwd: &Path, env: HashMap<String, String>) -> Result<Arc<Project>, String> {
+    static KEPT: Mutex<Vec<Kept>> = Mutex::new(Vec::new());
+    let mut kept = KEPT.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
+    if let Some(at) = kept.iter().position(|k| k.code == code && k.from == from && k.cwd == cwd) {
+        let k = &kept[at];
+        if *k.project.environment() == env && k.decided.iter().all(|(path, there)| path.exists() == *there) && k.read.iter().all(|(path, was)| version(path) == *was) {
+            return Ok(k.project.clone());
+        }
+        kept.swap_remove(at);
+    }
+    let find = || {
+        let dir = if code { reylo_engine::project::embedded::code_dir(cwd, from, &env) } else { from.to_path_buf() };
+        let mut deciding = reylo_engine::project::deciding(&dir, &env);
+        if code {
+            deciding.extend(reylo_engine::project::deciding(from, &env));
+        }
+        deciding.sort();
+        deciding.dedup();
+        let project = Project::resolve_from(&dir, cwd, env.clone())?;
+        let decided: Vec<_> = deciding.into_iter().map(|path| { let there = path.exists(); (path, there) }).collect();
+        let read: Vec<_> = project.file.iter().chain(project.env_files()).map(|path| (path.clone(), version(path))).collect();
+        Ok::<_, String>((project, decided, read))
+    };
+    // Twice, so that a project is kept only where it was read between two looks at its files that agree.
+    let (_, decided, read) = find()?;
+    let (project, decided_since, read_since) = find()?;
+    let project = Arc::new(project);
+    if decided == decided_since && read == read_since {
+        kept.push(Kept { code, from: from.to_path_buf(), cwd: cwd.to_path_buf(), decided, read, project: project.clone() });
+    }
+    Ok(project)
+}
 
 const OFFLINE: [&str; 2] = ["REYLO_OFFLINE", "SQLX_OFFLINE"];
 
@@ -296,25 +377,18 @@ const OFFLINE: [&str; 2] = ["REYLO_OFFLINE", "SQLX_OFFLINE"];
 #[doc(hidden)]
 pub const BUILD_ENV: [&str; 4] = ["REYLO_ANALYSIS_KEY", "REYLO_REQUIRE_LIVE", OFFLINE[0], OFFLINE[1]];
 
-/// The project of the directory `dir`: the nearest `.reylo.yaml`, its
-/// `direct_url`, the `.env` files and `DATABASE_URL`, resolved as `reylo analyze` resolves them
-/// (`reylo_engine::project`).
-fn locate(dir: &Path, cwd: &Path, given: Option<&str>) -> Result<Located, String> {
-    locate_in(dir, cwd, given, std::env::vars().collect())
-}
-
-fn locate_in(dir: &Path, cwd: &Path, given: Option<&str>, env: HashMap<String, String>) -> Result<Located, String> {
+/// Where the project's analyses are read and kept, and its database: its `direct_url`, else
+/// `DATABASE_URL`, unless the caller names another.
+fn locate(project: &Arc<Project>, given: Option<&str>) -> Result<Located, String> {
     // Neither an explicit URL nor a migration's shadow may read or replace the project's saved URL.
-    let overridden = given.is_some() || env.get(reylo_engine::project::ANALYSIS_URL).is_some_and(|url| !url.is_empty());
-    // Resolving the project reads files and runs nothing; its URL, which may run a command, is kept
-    // per project, so every directory of one project shares it.
-    let project = reylo_engine::project::Project::resolve_from(dir, cwd, env)?;
+    let overridden = given.is_some() || project.environment().get(reylo_engine::project::ANALYSIS_URL).is_some_and(|url| !url.is_empty());
     let require_live = project.require_live()?;
     let offline = if given.is_some() { None } else { project.offline(&OFFLINE)? };
-    let key = project.root.clone();
+    // The URL may run a command, so it is kept per project, for every directory of one, while its
+    // files and variables say the same.
     let mut held = LOCATED.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    if let Some((_, _, located)) = held.iter().find(|(m, at, l)| {
-        !overridden && *m == key && l.offline == offline && l.require_live == require_live && at.elapsed() < URL_TTL
+    if let Some((_, _, located)) = held.iter().find(|(p, at, l)| {
+        !overridden && p.root == project.root && l.offline == offline && l.require_live == require_live && at.elapsed() < URL_TTL && p.same_url(project)
     }) {
         return Ok(located.clone());
     }
@@ -344,8 +418,8 @@ fn locate_in(dir: &Path, cwd: &Path, given: Option<&str>, env: HashMap<String, S
     if overridden {
         return Ok(located);
     }
-    held.retain(|(m, _, _)| *m != key);
-    held.push((key, Instant::now(), located.clone()));
+    held.retain(|(p, _, _)| p.root != project.root);
+    held.push((project.clone(), Instant::now(), located.clone()));
     Ok(located)
 }
 
@@ -356,7 +430,7 @@ pub use reylo_engine::project::embedded::{declares_schema, exclude, home, old_lo
 /// to Cargo so that a change to one runs it again: the project file, the `.env` files, and the
 /// schema and migrations in the project's `reylo/` directory, each where it exists.
 pub fn watched(dir: &Path, cwd: &Path) -> Vec<PathBuf> {
-    let Ok(project) = reylo_engine::project::Project::resolve_from(dir, cwd, std::env::vars().collect()) else { return Vec::new() };
+    let Ok(project) = project(dir, cwd) else { return Vec::new() };
     // A `dir` that names a variable nothing sets has no files of its own yet; its build is refused, and runs again once a file that may set it changes.
     let own = project.home().map(|home| [home.join("schema.sql"), home.join("migrations"), home.join("reylo.lock")]).into_iter().flatten();
     project.file.iter().cloned().chain(project.env_files().iter().cloned()).chain(own).filter(|p| p.exists()).collect()
@@ -820,6 +894,7 @@ fn sha256(text: &str) -> String {
 mod tests {
     use super::{exclude, home, newest_entry, offline_entry, old_lock, place, read_entry, sha256, unverified_line, utc_day, ENTRY_VERSION};
     use serde_json::json;
+    use std::sync::Arc;
 
     #[cfg(any(feature = "postgres", feature = "mysql"))]
     #[test]
@@ -837,7 +912,7 @@ mod tests {
         std::fs::create_dir_all(&root).unwrap();
         std::fs::write(root.join(".env"), "DATABASE_URL=postgres://u@dev/app\nSQLX_OFFLINE=true\nREYLO_OFFLINE=1\n").unwrap();
         let locate = |given: Option<&str>, pairs: &[(&str, &str)]| {
-            super::locate_in(&root, &root, given, pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect())
+            super::locate(&super::project_in(false, &root, &root, pairs.iter().map(|(k, v)| (k.to_string(), v.to_string())).collect())?, given)
         };
         // An env file supplies the URL, never the switches. The same process may switch modes
         // repeatedly within the URL's lifetime, including between the two sources of a warning.
@@ -854,6 +929,9 @@ mod tests {
         assert_eq!(locate(other, &forced).unwrap().url.as_deref(), other);
         let shadow = "postgres://u@ci/temporary";
         assert_eq!(locate(None, &[forced[0], ("REYLO_ANALYSIS_URL", shadow)]).unwrap().url.as_deref(), Some(shadow));
+        assert_eq!(locate(None, &[]).unwrap().url.as_deref(), dev);
+        // Two crates of one project in an editor's macro server, where a build script sets each its own.
+        assert_eq!(locate(None, &[("DATABASE_URL", "postgres://u@crate/app")]).unwrap().url.as_deref(), Some("postgres://u@crate/app"));
         assert_eq!(locate(None, &[]).unwrap().url.as_deref(), dev);
         let live = ("REYLO_REQUIRE_LIVE", "1");
         let online = locate(None, &[live, forced[0], ("REYLO_OFFLINE", "false")]).unwrap();
@@ -873,6 +951,87 @@ mod tests {
         assert_eq!(locate(None, &[forced[0], ("REYLO_REQUIRE_LIVE", "true")]).err().unwrap(), "REYLO_REQUIRE_LIVE must be 0 or 1.");
         assert!(locate(None, &[]).err().unwrap().contains("UNSET_TEST_URL"));
         std::fs::remove_dir_all(&root).unwrap();
+    }
+
+    #[test]
+    fn a_project_is_kept_until_what_decided_it_changes() {
+        let repo = std::env::temp_dir().join(format!("reylo-build-kept-project-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&repo);
+        let krate = repo.join("app");
+        let folder = krate.join("src/reports");
+        std::fs::create_dir_all(&folder).unwrap();
+        let repo = repo.canonicalize().unwrap();
+        let (krate, folder) = (repo.join("app"), repo.join("app/src/reports"));
+        let write = |path: &str, text: &str| {
+            let path = repo.join(path);
+            std::fs::create_dir_all(path.parent().unwrap()).unwrap();
+            std::fs::write(path, text).unwrap();
+        };
+        write("app/Cargo.toml", "");
+        write(".reylo.yaml", "direct_url: ${DATABASE_URL}\n");
+        write(".env", "DATABASE_URL=postgres://u@repo/app\n");
+        // The repository is the last directory looked in, whatever the machine has above it.
+        let home = repo.parent().unwrap().to_string_lossy().into_owned();
+        let find = |code: bool, more: &[(&str, &str)]| {
+            let env = more.iter().chain([&(if cfg!(windows) { "USERPROFILE" } else { "HOME" }, home.as_str())]).map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            super::project_in(code, &folder, &krate, env)
+        };
+        for code in [true, false] {
+            let mut last = find(code, &[]).unwrap();
+            let mut is = |step: &str, more: &[(&str, &str)], url: &str| {
+                let project = find(code, more).unwrap_or_else(|e| panic!("{step}: {e}"));
+                assert!(!Arc::ptr_eq(&project, &last), "{step}, {code}: kept");
+                assert_eq!(super::locate(&project, None).unwrap().url.as_deref(), Some(url), "{step}, {code}");
+                last = find(code, more).unwrap();
+                assert!(Arc::ptr_eq(&project, &last), "{step}, {code}: not kept");
+            };
+            is("a variable set", &[("REYLO_ANALYSIS_URL", "postgres://u@shadow/app")], "postgres://u@shadow/app");
+            is("and unset", &[], "postgres://u@repo/app");
+            write(".env", "DATABASE_URL=postgres://u@other/app\n");
+            is("an env file edited", &[], "postgres://u@other/app");
+            write(".env.new", "DATABASE_URL=postgres://u@ether/app\n");
+            std::fs::rename(repo.join(".env.new"), repo.join(".env")).unwrap();
+            is("another of its length in its place", &[], "postgres://u@ether/app");
+            write(".env.local", "DATABASE_URL=postgres://u@local/app\nSERVER=local\n");
+            is("an env file that was missing", &[], "postgres://u@local/app");
+            write(".reylo.yaml", "direct_url: postgres://u@written/app\n");
+            is("the project file edited", &[], "postgres://u@written/app");
+            write("named.yaml", "direct_url: postgres://u@named/app\n");
+            let named = [("REYLO_CONFIG", "../named.yaml")];
+            is("another project file named", &named, "postgres://u@named/app");
+            write("named.yaml", "direct_url: ${NAMED}\n");
+            let set = |value| [named[0], ("NAMED", value)];
+            is("and edited", &set("postgres://u@one/app"), "postgres://u@one/app");
+            is("a variable it names", &set("postgres://u@two/app"), "postgres://u@two/app");
+            write("named.yaml", "direct_url: ${UNSET_TEST_URL:-postgres://u@${SERVER}/${NAMED}}\n");
+            is("a fallback that reads an env file too", &set("one"), "postgres://u@local/one");
+            is("and a variable in it", &set("two"), "postgres://u@local/two");
+            write("app/.env", "DATABASE_URL=postgres://u@crate/app\n");
+            write("app/reylo/schema.sql", "");
+            is("a nearer project, by its schema", &[], "postgres://u@crate/app");
+            write("app/src/reports/.env", "DATABASE_URL=postgres://u@package/app\n");
+            write("app/src/reports/reylo/schema.sql", "");
+            is("a schema in no package", &[], "postgres://u@crate/app");
+            write("app/src/reports/package.json", "{}");
+            is("which a manifest makes one", &[], "postgres://u@package/app");
+            write("app/src/reports/.reylo.yaml", "direct_url: postgres://u@folder/app\n");
+            is("a nearer one, by its project file", &[], "postgres://u@folder/app");
+            // A refusal is not kept, so its repair is seen.
+            write("app/src/reports/.reylo.yaml", "direct_url: [\n");
+            assert!(find(code, &[]).is_err());
+            std::fs::remove_file(folder.join(".reylo.yaml")).unwrap();
+            is("a refusal repaired", &[], "postgres://u@package/app");
+            std::fs::remove_file(folder.join("package.json")).unwrap();
+            is("the nearest removed", &[], "postgres://u@crate/app");
+            std::fs::remove_dir_all(folder.join("reylo")).unwrap();
+            std::fs::remove_dir_all(krate.join("reylo")).unwrap();
+            is("and the next", &[], "postgres://u@written/app");
+            std::fs::remove_file(repo.join(".env.local")).unwrap();
+            write(".env", "DATABASE_URL=postgres://u@repo/app\n");
+            write(".reylo.yaml", "direct_url: ${DATABASE_URL}\n");
+            is("everything as it was", &[], "postgres://u@repo/app");
+        }
+        std::fs::remove_dir_all(&repo).unwrap();
     }
 
     #[test]
@@ -1131,7 +1290,7 @@ mod tests {
             std::fs::create_dir_all(&dir).unwrap();
             std::fs::write(dir.join(".reylo.yaml"), "direct_url: file:./app.db\n").unwrap();
             let env = require_live.then(|| ("REYLO_REQUIRE_LIVE".to_string(), "1".to_string())).into_iter().collect();
-            let located = super::locate_in(&dir, &dir, None, env).unwrap();
+            let located = super::locate(&super::project_in(false, &dir, &dir, env).unwrap(), None).unwrap();
             assert_eq!(located.require_live, require_live);
             let target = reylo_engine::project::sqlite_target(located.url.as_ref().unwrap(), &located.root).unwrap();
             let session = super::Session { url: target, require_live, conn: None, schema: None, answers: super::AnswerCache::default() };

@@ -749,18 +749,14 @@
   width: 6px;
   height: 6px;
   pointer-events: none;
-  border-color: var(--color-fd-muted-foreground);
+  color: var(--reylo-tick);
   opacity: 0.72;
-  transition: border-color 160ms, opacity 160ms;
+  transition: color 160ms, opacity 160ms;
 }
 
 .rh-ov-card:hover .rh-ov-tick {
-  border-color: hsl(39 94% 40%);
+  color: var(--reylo-tick-hover);
   opacity: 1;
-}
-
-.dark .rh-ov-card:hover .rh-ov-tick {
-  border-color: var(--dk-accent);
 }
 
 .rh-ov-tick-tl { top: -1px; left: -1px; border-top: 1.5px solid; border-left: 1.5px solid; }

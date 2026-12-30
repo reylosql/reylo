@@ -174,6 +174,21 @@ pub fn configured_dir(from: &Path, env: &HashMap<String, String>) -> Option<Path
     searched(from, env).pop().filter(|dir| configured(dir)).map(Path::to_path_buf)
 }
 
+/// Every path whose being there or not decides which project `from` belongs to ([`project_dir`]) and
+/// its package, whether or not it is there now: a host that keeps a project keeps it while each is as it
+/// was, and the project file and the env files it read ([`Project::file`], [`Project::env_files`]) too.
+#[doc(hidden)]
+pub fn deciding(from: &Path, env: &HashMap<String, String>) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = searched(from, env).into_iter().flat_map(|dir| MANIFESTS.iter().chain(OWN_CONFIG).map(move |name| dir.join(name))).collect();
+    for dir in ancestors(from, env) {
+        paths.extend(MANIFESTS.iter().map(|name| dir.join(name)));
+        if is_package(dir) {
+            break;
+        }
+    }
+    paths
+}
+
 /// The directory whose project `from` belongs to: the nearest one with configuration of its own
 /// ([`configured_dir`]), so that a folder with a project file has its own database, and a
 /// workspace package with none takes its repository's; else the nearest package; `None` outside both.
@@ -388,6 +403,21 @@ impl Project {
         let env_file_values = env_file_values.unwrap_or_else(|| env_files.iter().map(|p| read_env_file(p)).collect());
         let markers = if env.get("REYLO_CONFIG").is_none_or(|f| f.is_empty()) { searched(from, &env).into_iter().flat_map(own_config).collect() } else { Vec::new() };
         Ok(Project { file, root, package, cwd: cwd.to_path_buf(), config, migrate_allow, env_files, env_file_values, markers, env })
+    }
+
+    /// Whether the database URL of `other` is this project's: the same settings and env files, and the
+    /// same values for the variables the URL names. What else a command in `direct_url` may read is
+    /// not compared.
+    #[doc(hidden)]
+    pub fn same_url(&self, other: &Project) -> bool {
+        let named = |project: &Project| substitute::substitute(project.config.direct_url.as_deref().unwrap_or("${DATABASE_URL}"), &|name| project.found(name).map(|(value, _)| value));
+        self.file == other.file && self.config == other.config && self.env_files == other.env_files && self.env_file_values == other.env_file_values && named(self) == named(other)
+    }
+
+    /// The process's environment the project was read with.
+    #[doc(hidden)]
+    pub fn environment(&self) -> &HashMap<String, String> {
+        &self.env
     }
 
     /// The `.env` files the project reads, in the order a variable is looked up in them.
