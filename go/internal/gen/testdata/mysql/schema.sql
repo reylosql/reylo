@@ -63,3 +63,9 @@ create table members (
   notes json,
   at datetime not null default '2026-01-02 03:04:05'
 );
+create table meters (
+  id int not null,
+  room smallint not null,
+  pulses int unsigned not null,
+  total bigint unsigned not null
+);
