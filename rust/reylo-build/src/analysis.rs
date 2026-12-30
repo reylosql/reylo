@@ -387,6 +387,24 @@ fn project_in(code: bool, from: &Path, cwd: &Path, env: HashMap<String, String>)
     Ok(project)
 }
 
+/// `analysis` with the file its statement is in, which each statement is sent with unless the project file
+/// says `sqlcommenter: false`.
+pub fn sourced(project: &Found, mut analysis: Value, file: &Path) -> Value {
+    if project.config.sqlcommenter.unwrap_or(true) {
+        analysis["source"] = source(&project.root, file).into();
+    }
+    analysis
+}
+
+/// `file` from the project's `root`, written with `/`.
+fn source(root: &Path, file: &Path) -> String {
+    let (root, file) = (root.canonicalize().unwrap_or_else(|_| root.into()), file.canonicalize().unwrap_or_else(|_| file.into()));
+    let shared = root.components().zip(file.components()).take_while(|(a, b)| a == b).count();
+    let up = root.components().skip(shared).map(|_| std::path::Component::ParentDir);
+    let parts: Vec<_> = up.chain(file.components().skip(shared)).map(|part| part.as_os_str().to_string_lossy()).collect();
+    parts.join("/")
+}
+
 const OFFLINE: [&str; 2] = ["REYLO_OFFLINE", "SQLX_OFFLINE"];
 
 /// Cargo records these values, never the URL. Both the macros and build scripts must track them.
@@ -908,7 +926,7 @@ fn sha256(text: &str) -> String {
 
 #[cfg(test)]
 mod tests {
-    use super::{exclude, home, newest_entry, offline_entry, old_lock, place, read_entry, sha256, unverified_line, utc_day, ENTRY_VERSION};
+    use super::{exclude, home, newest_entry, offline_entry, old_lock, place, read_entry, sha256, source, unverified_line, utc_day, Path, ENTRY_VERSION};
     use serde_json::json;
     use std::sync::Arc;
 
@@ -1511,6 +1529,12 @@ mod tests {
         std::fs::write(home.join("reylo.lock"), "migrations:\n").unwrap();
         assert_eq!(old_lock(&home, "reylo"), None);
         std::fs::remove_dir_all(&home).unwrap();
+    }
+
+    #[test]
+    fn a_statements_file_is_named_from_the_projects_root() {
+        assert_eq!(source(Path::new("/app/a"), Path::new("/app/a/src/q.sql")), "src/q.sql");
+        assert_eq!(source(Path::new("/app/a"), Path::new("/app/b/q.sql")), "../b/q.sql");
     }
 
     #[test]

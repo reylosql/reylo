@@ -51,6 +51,10 @@ async fn inline(pool: &sqlx::PgPool) -> sqlx::Result<()> {
     let name = reylo::query!("select $1::jsonb ->> 'name' as name", doc).run(pool).await?.name;
     assert_eq!(name.as_deref(), Some("ada"));
 
+    // Each statement is sent with the file it is in, which the project file's `sqlcommenter` turns off.
+    let sent = reylo::query!("select current_query() as text").run(pool).await?.text;
+    assert_eq!(sent.as_deref(), Some("select current_query() as text /*file='src%2Fmain.rs'*/"));
+
     let mut conn = pool.acquire().await?;
     let post = reylo::query!("select status, case when id = 1 then 'ok' else 'sad' end as mood from posts where id = :id").run(&mut *conn).await?.expect("post");
     assert_eq!(post.status.label(), "draft");

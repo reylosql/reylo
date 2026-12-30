@@ -26,6 +26,7 @@
 //! - an enum per database enum the statement reads or binds, and a struct per JSON object it builds.
 
 mod names;
+mod sqlcommenter;
 mod types;
 #[cfg(feature = "analyze")]
 mod cache;
@@ -611,12 +612,16 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         encodes.insert(param.name.clone(), encode);
     }
     let text = analysis["rewritten"]["sql"].as_str().unwrap_or_default().to_string();
+    // The statement as it is sent, with the file it is in where the project has it named.
+    let sent = analysis["source"].as_str().map(|source| sqlcommenter::tagged(&text, source, dialect));
+    let statement = if sent.is_some() { quote!(__REYLO_SENT) } else { quote!(SQL) };
+    let sent = sent.map(|sent| quote!(const __REYLO_SENT: &str = #sent;));
     let insert = (dialect == Dialect::Mysql).then(|| mysql_insert(analysis, &text, &params, params_partial)).flatten();
     let rewritten = insert.and_then(|(name, insert)| {
         // The rows are written once: the statement takes the columns they give, then binds them.
         let rows = encodes.insert(name, quote!(__reylo_rows))?;
         let sql = if options.sqlx_0_8 { quote!(&__reylo_sql) } else { quote!(::reylo::sqlx::AssertSqlSafe(__reylo_sql)) };
-        Some((quote!(let __reylo_rows = #rows; let __reylo_sql = #insert.sql(SQL, &__reylo_rows)?;), sql))
+        Some((quote!(let __reylo_rows = #rows; let __reylo_sql = #insert.sql(#statement, &__reylo_rows)?;), sql))
     });
     // Bound in the order the rewritten statement numbers them, a parameter written twice bound twice.
     let mut binds = Vec::new();
@@ -628,7 +633,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         binds.push(quote!(.bind(#encode)));
     }
 
-    let (before, sql) = rewritten.unwrap_or_else(|| (quote!(), quote!(SQL)));
+    let (before, sql) = rewritten.unwrap_or_else(|| (quote!(), statement));
     let query = quote!(::reylo::sqlx::query::<#db>(#sql) #(#binds)*);
     let cardinality = analysis["cardinality"].as_str();
     // sqlx 0.8 binds a borrowed value for the life of the query, so a stream of rows lives no longer
@@ -728,6 +733,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         #(#declared)*
         /// The statement as it is sent, its parameters written as the database's own placeholders.
         pub const SQL: &str = #text;
+        #sent
         #doc
         #params_decl
         /// The query, built from its parameters and run with `run`: another name for `Params`,
