@@ -86,6 +86,12 @@ test("SQLite: a cast is SQLite's own, a date's to TEXT, JSON's through json(), a
     const least = await built(root, url, "least", "select id from priced where (:v::numeric is null or price >= :v) order by id");
     assert.deepEqual(plain(await on(db).run(least.query, { v: 2 })), [{ id: 2 }]);
     await assert.rejects(async () => on(db).run(least.query, { v: "2" }), /Parameter "v" is numeric; got "2"/);
+    // Whichever is written first, and beside a cast to it, where a REAL alone would serve.
+    for (const [name, where] of [["cast_first", "(:v::numeric is null or cast(price as numeric) >= :v)"], ["bare_first", "cast(price as numeric) >= :v and :v::numeric > 0"]] as const) {
+      const either = await built(root, url, name, `select cast(price as numeric) as price from priced where ${where} order by id`);
+      assert.deepEqual(plain(await on(db).run(either.query, { v: 2 })), [{ price: 3 }], name);
+      assert.deepEqual(plain(await on(db).run(either.query, { v: 2n })), [{ price: 3 }], name);
+    }
     // Written straight to its column, a member is bound as it is, and the column keeps what it can't convert.
     const kept = await built(root, url, "kept", "insert into priced :rows::rows(id integer not null, price numeric)");
     await on(db).run(kept.query, { rows: [{ id: 9, price: "abc" }] });
