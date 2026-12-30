@@ -141,6 +141,7 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     // ([`crate::levels`]), the unique keys of the tables its row count turns on
     // ([`crate::cardinality`]), and the columns of the table it writes ([`crate::params`]).
     let widenable = std::cell::LazyCell::new(|| crate::params::widenable(statements.as_deref().unwrap_or_default(), &rewritten));
+    let alone = std::cell::LazyCell::new(|| crate::params::standing_alone(statements.as_deref().unwrap_or_default(), &rewritten));
     let wider = wider_declarations(&deduced, |i| !widenable.contains(&rewritten.order[i]));
     let mut unchanged = !wider.is_empty();
     // Compare every describe the result depends on, including the values inside a JSON
@@ -261,7 +262,10 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         .map(|(i, name)| {
             let declared = deduced.get(i).and_then(Option::as_ref);
             let ty = declared.map_or_else(Type::unknown, crate::types::of);
-            let bind_length = declared.and_then(crate::types::binding).map(|(length, _)| length).filter(|_| !columns.is_empty() && !unchanged && !widenable.contains(name));
+            let bind_length = match declared.and_then(crate::types::digits) {
+                Some(digits) => Some(digits).filter(|_| !alone.contains(name)),
+                None => declared.and_then(crate::types::binding).map(|(length, _)| length).filter(|_| !columns.is_empty() && !unchanged && !widenable.contains(name)),
+            };
             Param { nullable: nullable.contains(name), bind_length, ..Param::new(name.clone(), ty) }
         })
         .collect();

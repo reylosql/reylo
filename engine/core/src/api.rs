@@ -226,8 +226,8 @@ pub struct Param {
     /// cannot read into 0, so the run time checks the parameter's value against its type.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub cast: Option<String>,
-    /// SQL Server's declared length where binding a longer value could change a result's type.
-    /// UTF-16 code units for Unicode text, bytes otherwise.
+    /// SQL Server's declared length where binding a longer value could change a result's type, or be
+    /// refused. UTF-16 code units for Unicode text, a second's digits for a time, bytes otherwise.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub bind_length: Option<u32>,
     /// What separates the elements of an array parameter's text, where the element type's
