@@ -1,0 +1,14 @@
+as_column.sql: many () -> { id: int, o: json { big: bigint?, next: bigint? }? }
+beside_aggregate.sql: one () -> { o: json? }
+beside_hidden_aggregate.sql: many () -> { o: json { name: varchar(≤20)?, posts: { t: varchar(≤20), most: int | bigint?, none: bigint? }? } }
+beside_tests.sql: many () -> { o: json { all: int | bigint?, exists: boolean, in: boolean? } }
+computed.sql: many () -> { o: json { truth: boolean?, sum: decimal?, later: datetime?, word: varchar('on')?, around: bigint, same: bigint?, compared: json? } }
+every_type.sql: many () -> { name: varchar?, flag: tinyint?, one: unknown?, score: decimal?, ratio: double?, born: date?, seen: datetime?, stamp: timestamp?, at: time?, doc: json?, raw: varbinary?, kind: char?, bits: unknown?, y: year?, big: bigint?, ubig: bigint?, tags: char?, o: json { name: varchar?, flag: smallint?, one: json?, score: decimal?, ratio: double?, born: date?, seen: datetime?, stamp: timestamp?, at: time?, doc: json?, raw: varbinary?, kind: char?, bits: json?, y: year?, big: bigint?, ubig: bigint?, tags: char? } }
+in_lists.sql: many () -> { a: json (bigint?, datetime?), l: json decimal?[]?, m: json map(string => bigint?) }
+limited.sql: many () -> { o: json { big: bigint?, score: decimal?, none: bigint? }, score: decimal? }
+nested.sql: many () -> { o: json { posts: ({ title: varchar(≤20), big: bigint?, outer: decimal(20,2)?, deep: decimal? })[]? } }
+of_outer_aggregate.sql: many () -> { o: json { own: decimal? } }
+picked.sql: many () -> { o: json { any: bigint?, first: decimal?, most: bigint?, seen: datetime? } }
+rollup.sql: many () -> { id: int | bigint?, o: json { n: bigint?, big: bigint? } }
+through_view.sql: many () -> { o: json { big: bigint?, kind: char?, flag: smallint?, seen: datetime? }, flag: tinyint?, kind: char? }
+union.sql: many () -> { big: bigint?, o: json { big: bigint?, mixed: decimal? } }

@@ -44,11 +44,11 @@ loose_truth_beside_agg_no_group.sql: many () -> { o: json { t: boolean?, b: bool
 mid_having_agg.sql: one () -> { o: json { k: int?, c: bigint }? }
 mid_having_agg_expr.sql: one () -> { o: json { k: varchar?, c: bigint }? }
 multi_rollup.sql: many () -> { id: int | bigint?, o: json { t: varchar(≤20)?, k: int?, a: ({ p: int?, u: int? }?)[]?, i: { q: int?, k2: int?, pt: varchar(≤20)? }? }? }
-nested_agg_mid_sub.sql: one () -> { o: json { m: json?, t: varchar(≤20)?, x: varchar? }? }
+nested_agg_mid_sub.sql: one () -> { o: json { m: int | bigint?, t: varchar(≤20)?, x: varchar? }? }
 nested_agg_top.sql: many () -> { o: json? }
 nested_two_rowless.sql: one () -> { o: json { n: bigint, s: { c: bigint, t: { k: varchar(≤20)? }? }? } }
 over_corr_mid.sql: one () -> { o: json { n: bigint, s: { c: bigint, w: bigint }? } }
-over_corr_plain_col_mid.sql: one () -> { o: json { n: bigint, w: json? } }
+over_corr_plain_col_mid.sql: one () -> { o: json { n: bigint, w: bigint? } }
 over_corr_top.sql: one () -> { o: json? }
 over_corr_top_item.sql: one () -> { n: bigint, o: json? }
 r_loose_arrayagg_outer.sql: many () -> { id: int | bigint?, o: json { a: ({ k: varchar(≤20)?, p: int? }?)[] }? }
