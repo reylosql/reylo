@@ -71,3 +71,13 @@ create table customers (
   macs macaddr8[],
   emails email[] not null default '{}'
 );
+create table bookings (
+  id bigint primary key,
+  during tstzrange not null,
+  days daterange,
+  free nummultirange not null default '{}',
+  seats int4range[] not null default '{}',
+  price money not null,
+  extras money[] not null default '{}',
+  opens timetz
+);

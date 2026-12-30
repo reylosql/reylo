@@ -1046,7 +1046,7 @@ mod tests {
 
     #[test]
     fn a_kind_a_language_has_one_type_for_is_refused_by_name() {
-        for (language, kind, says) in [("js", "uuid", "a UUID is always a `string` in TypeScript"), ("go", "geometry", "a geometry has no Go type yet"), ("go", "zoned_datetime", "is always a `time.Time` in Go"), ("rust", "bytes", "binary data is always a `Vec<u8>` in Rust")] {
+        for (language, kind, says) in [("js", "uuid", "a UUID is always a `string` in TypeScript"), ("go", "geometry", "a geometry is always its database's own bytes in Go"), ("go", "zoned_datetime", "is always a `time.Time` in Go"), ("rust", "bytes", "binary data is always a `Vec<u8>` in Rust")] {
             let text = format!("{language}:\n  codecs:\n    {kind}: string\n");
             let e = parse(&text).unwrap_err();
             assert!(e.message.contains(says) && !e.message.contains("unknown field"), "{}", e.message);

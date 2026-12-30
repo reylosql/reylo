@@ -135,8 +135,19 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 		}
 	}
 
-	if rows := compositesIn(slices.Concat(q.desc.Params, slots)...); p.target == pgx && len(rows) > 0 {
-		args = append([]string{"reyloRows{" + quoted(rows) + "}"}, args...)
+	if p.target == pgx {
+		// What asks the connection something before the statement runs on it.
+		asks := ""
+		if rows := compositesIn(slices.Concat(q.desc.Params, slots)...); len(rows) > 0 {
+			asks = "reyloRows{" + quoted(rows) + "}"
+		}
+		if slices.ContainsFunc(q.desc.Params, p.holdsMoney) {
+			p.uses["reyloMoney"] = true
+			asks = "reyloMoney{" + asks + "}"
+		}
+		if asks != "" {
+			args = append([]string{asks}, args...)
+		}
 	}
 
 	var body string
@@ -334,7 +345,7 @@ var selectsAll = regexp.MustCompile(`(?im)(?:[^(/\s]|\*/)\s*\*\s*(?:\z|[,;)]|--|
 func (m *mapper) scan(c column) string {
 	dst := "&r." + c.field
 	base := strings.TrimPrefix(c.typ, "*")
-	if m.pkg.target == pgx && m.civil(c.slot.Type) {
+	if t := valueKind(c.slot.Type); m.pkg.target == pgx && t != nil && (m.civil(t) || isRange(t)) {
 		return dst
 	}
 	if m.wired(c.slot.Type) {
@@ -407,24 +418,21 @@ func (m *mapper) reader(t *Type, goType string) string {
 	}
 	switch m.pkg.codec(t) {
 	case civilPath + ".Date":
-		if m.pkg.dialect == "mysql" {
-			return "reyloParseCivilDate"
-		}
-		return ""
+		return "reyloParseCivilDate"
 	case civilPath + ".DateTime":
 		return "reyloParseCivilDateTime"
 	case civilPath + ".Time":
 		return "reyloParseCivilTime"
 	}
 	switch {
-	case m.pkg.dialect == "mysql" && t.Kind == "date":
+	case t.Kind == "date":
 		return "reyloParseDate"
 	case m.pkg.dialect == "mysql" && t.Kind == "datetime":
 		// In the zone the driver's DSN names, as it writes one.
 		return "reyloParseTime"
 	}
 	switch t.Kind {
-	case "date", "datetime":
+	case "datetime":
 		return "reyloParseWallClock"
 	case "time":
 		return "reyloParseClock"
@@ -439,6 +447,10 @@ func (m *mapper) reader(t *Type, goType string) string {
 		return "reyloParseRaw"
 	}
 	switch {
+	case m.pkg.dialect == "mysql" && t.Label == "bit" && goType == "bool":
+		return "reyloParseBit"
+	case m.pkg.dialect == "mysql" && t.Label == "bit":
+		return "reyloParseBits"
 	case isSet(t):
 		return "reyloParseSet"
 	case isVector(t):
@@ -460,7 +472,7 @@ func (m *mapper) bind(s Slot, goType, field string) string {
 	if t == nil {
 		return field
 	}
-	if strings.HasPrefix(goType, "[]") && !nullable && !(t.Kind == "json" && admitsNull(t.Schema)) {
+	if isSlice(goType) && !nullable && !(t.Kind == "json" && admitsNull(t.Schema)) {
 		field = use("reyloOrEmpty", field)
 	}
 	if m.wired(t) {
@@ -542,10 +554,10 @@ func (m *mapper) bind(s Slot, goType, field string) string {
 func (m *mapper) member(s Slot, goType, field string) string {
 	given := field
 	switch {
-	case !s.Nullable && strings.HasPrefix(goType, "[]"):
+	case !s.Nullable && isSlice(goType):
 		m.pkg.uses["reyloOrEmpty"] = true
 		field = "reyloOrEmpty(" + field + ")"
-	case strings.HasPrefix(goType, "*[]"):
+	case strings.HasPrefix(goType, "*") && isSlice(goType[1:]):
 		m.pkg.uses["reyloFill"] = true
 		field = "reyloFill(" + field + ")"
 	}
@@ -556,7 +568,7 @@ func (m *mapper) member(s Slot, goType, field string) string {
 		} else if t := valueKind(s.Type); !plainJSON(t, strings.TrimPrefix(goType, "*")) {
 			m.pkg.uses["reyloArg"] = true
 			write := m.writeAs(t, goType)
-			if strings.HasPrefix(goType, "*[]") {
+			if strings.HasPrefix(goType, "*") && isSlice(goType[1:]) {
 				m.pkg.uses["reyloOrNull"] = true
 				write = "reyloOrNull(" + m.writeAs(t, goType[1:]) + ")"
 			}
@@ -609,7 +621,7 @@ func plainJSON(t *Type, goType string) bool {
 			return plainJSON(valueKind(e.Type), goType[2:])
 		}
 	}
-	return goType == "string"
+	return goType == "string" && t.Label != "money" && t.Kind != "time"
 }
 
 // sqlMember is a member's value on MySQL or SQLite.
@@ -634,7 +646,7 @@ func (m *mapper) sqlMember(t *Type, goType, field string) string {
 		return use("reyloLabel")
 	case base == "string" || base == "json.RawMessage" || t.Kind == "json":
 		return field
-	case t.Kind == "bytes":
+	case t.Kind == "bytes" || t.Kind == "geometry":
 		return use("reyloHex")
 	case isSet(t):
 		m.checkLabels(goType, t.Element.Type)

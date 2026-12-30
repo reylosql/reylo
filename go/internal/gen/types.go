@@ -46,7 +46,7 @@ func newPkg(name string, t target) *pkg {
 	} else {
 		shared = append(shared, "ErrTooManyRows", "reyloExactlyOne", "reyloCollect", "reyloCloseRows")
 	}
-	shared = append(shared, "reyloParam", "reyloRefused", "reyloMaps", "reyloUnwritten", "reyloComposites", "reyloComposite", "reyloRow", "reyloDatabase", "reyloType", "reyloAt", "reyloColumn", "reyloTypesSQL", "reyloReader", "reyloKey", "reyloAsk", "reyloBuilt", "reyloMember", "reyloObject", "reyloObjects", "reyloNewDocument", "reyloRowsArg", "reyloRowArg", "reyloInvalid")
+	shared = append(shared, "reyloParam", "reyloRefused", "reyloMaps", "reyloUnwritten", "reyloComposites", "reyloComposite", "reyloRow", "reyloDatabase", "reyloType", "reyloAt", "reyloColumn", "reyloTypesSQL", "reyloReader", "reyloKey", "reyloAsk", "reyloBuilt", "reyloMember", "reyloObject", "reyloObjects", "reyloNewDocument", "reyloRowsArg", "reyloRowArg", "reyloInvalid", "reyloMoneyText", "reyloCents", "reyloClockForm")
 	for h := range helpers {
 		shared = append(shared, h)
 	}
@@ -187,10 +187,15 @@ func (m *mapper) slotType(s Slot, at place) (string, error) {
 		return "", err
 	}
 	nullable := s.Nullable || s.Optional || s.Type != nil && s.Type.Kind == "json" && admitsNull(s.Type.Schema)
-	if nullable && !strings.HasPrefix(t, "[]") && t != "json.RawMessage" && t != "any" {
+	if nullable && !isSlice(t) && t != "json.RawMessage" && t != "any" {
 		return "*" + t, nil
 	}
 	return t, nil
+}
+
+// isSlice says whether a Go type is a slice, whose nil is the null.
+func isSlice(goType string) bool {
+	return strings.HasPrefix(goType, "[]") || strings.HasPrefix(goType, "pgtype.Multirange[")
 }
 
 func (m *mapper) goType(t *Type, at place) (string, error) {
@@ -199,6 +204,14 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 	}
 	if t.Kind == "never" {
 		return "", fmt.Errorf("%s is never, which holds no value and has no Go type", at.where)
+	}
+	if t.Kind == "array" && t.Label == "bit" && !at.inJSON && m.pkg.dialect == "mysql" {
+		// The integer its bits make, a BIT(1) as a truth value. What the statement computes may have more bits
+		// than MySQL says, and no size.
+		if t.Size != nil && t.Size.Exact != nil && *t.Size.Exact == 1 {
+			return "bool", nil
+		}
+		return "uint64", nil
 	}
 	if at.member {
 		if g, err := m.memberType(t, at); g != "" || err != nil {
@@ -209,7 +222,7 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		if g, ok := m.inDocument(t); ok {
 			return g, nil
 		}
-	} else if m.pkg.target == pgx && postgresText(t) && t.Kind != "integer" && t.Label != "inet" && t.Label != "cidr" && !isVector(t) {
+	} else if m.pkg.target == pgx && postgresText(t) && t.Kind != "integer" && t.Kind != "geometry" && t.Label != "inet" && t.Label != "cidr" && !isVector(t) && !m.pkg.money(t) {
 		// pgx has no codec for most of these, or one that fills its own types alone.
 		if at.member {
 			return "string", nil
@@ -291,6 +304,20 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 			return "", err
 		}
 		return "[]" + inner, nil
+	case "range", "multirange":
+		// pgx knows Postgres's own alone.
+		if m.pkg.target != pgx || t.Subtype == nil || strings.Contains(t.Label, ".") {
+			break
+		}
+		bound, err := m.goType(t.Subtype, at.inside(at.name, "each bound of "+at.where))
+		if err != nil {
+			return "", err
+		}
+		m.file.imports[pgtypePath] = true
+		if t.Kind == "multirange" {
+			return "pgtype.Multirange[pgtype.Range[" + bound + "]]", nil
+		}
+		return "pgtype.Range[" + bound + "]", nil
 	case "struct":
 		// A row parameter's fields travel as JSON, which the statement reads back into its columns.
 		inner := at
@@ -328,6 +355,12 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		}
 		return "", undecided(t, at)
 	}
+	if m.pkg.dialect == "sqlserver" && (t.Label == "geometry" || t.Label == "geography") {
+		if at.param {
+			return "", fmt.Errorf("%s is %s, a CLR type: pass its bytes, as %s::STGeomFromWKB(:%s, 4326) with the SRID its column has", at.where, t.Label, t.Label, at.name)
+		}
+		return "", fmt.Errorf("%s is %s, a CLR type: select its bytes, as %s.STAsBinary(), or its text, as %[3]s.ToString()", at.where, t.Label, at.name)
+	}
 	label := t.Label
 	if label == "" {
 		label = t.Kind
@@ -343,17 +376,10 @@ func (m *mapper) memberType(t *Type, at place) (string, error) {
 	}
 	switch {
 	case t.Kind == "array" && t.Label == "bit":
-		// The integer its bits make, which MySQL reads into the BIT from JSON, a BIT(1) as a truth value.
-		if t.Size != nil && t.Size.Exact != nil && *t.Size.Exact == 1 {
-			return "bool", nil
-		}
 		return "uint64", nil
 	case isSet(t) && (t.Element == nil || t.Element.Type == nil || len(t.Element.Type.Values) == 0):
 		// A SET whose labels nothing says, joined by commas.
 		return "string", nil
-	case t.Kind == "geometry":
-		// The statement reads its bytes in hexadecimal, and other text there as NULL.
-		return "", fmt.Errorf("%s is a MySQL geometry, which has no Go type: declare it as text and read it with st_geomfromtext in the statement", at.where)
 	case (t.Kind == "datetime" || t.Kind == "instant") && m.pkg.codec(t) == "time.Time":
 		// MySQL's driver writes a time.Time in the zone its DSN names, which nothing here knows.
 		return "string", nil
@@ -617,7 +643,7 @@ func (m *mapper) structType(fields []Slot, others *Slot, at place) (string, erro
 			if m.pkg.dialect == "mysql" {
 				return "", fmt.Errorf("%s's member %s? takes its column's default where a row leaves it out, which on MySQL needs the statement written again for each call: give every row the key, and write the member without ?", at.where, f.Name)
 			}
-			if strings.HasPrefix(ft, "[]") {
+			if isSlice(ft) {
 				// omitempty leaves out an empty slice too, which a row gives to mean an empty array.
 				ft = "*" + ft
 			}

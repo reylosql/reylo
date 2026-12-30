@@ -3,7 +3,7 @@ go:
     decimal: string
     uuid: github.com/google/uuid.UUID
     date: github.com/jackc/pgx/v5/pgtype.Date
-    time: github.com/jackc/pgx/v5/pgtype.Time
+    time: string
     datetime: github.com/jackc/pgx/v5/pgtype.Timestamp
     instant: time.Time
     duration: github.com/jackc/pgx/v5/pgtype.Interval

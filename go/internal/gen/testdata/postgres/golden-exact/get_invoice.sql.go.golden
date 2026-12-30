@@ -32,7 +32,7 @@ type GetInvoiceRow struct {
 	Paid     *pgtype.Date     `json:"paid"`
 	SentAt   pgtype.Timestamp `json:"sent_at"`
 	SeenAt   time.Time        `json:"seen_at"`
-	Opens    *pgtype.Time     `json:"opens"`
+	Opens    *string          `json:"opens"`
 	Term     pgtype.Interval  `json:"term"`
 	Grace    *pgtype.Interval `json:"grace"`
 	IP       netip.Prefix     `json:"ip"`
@@ -70,7 +70,7 @@ func (q GetInvoiceQuery) Queue(b *pgx.Batch) *Queued[*GetInvoiceRow] {
 }
 
 func scanGetInvoiceRow(row pgx.CollectableRow) (r GetInvoiceRow, err error) {
-	if err = reyloScanFields(row, []string{"id", "total", "discount", "parts", "due", "paid", "sent_at", "seen_at", "opens", "term", "grace", "ip", "net", "doc"}, &r.ID, &r.Total, &r.Discount, reyloFlat(&r.Parts), &r.Due, &r.Paid, &r.SentAt, &r.SeenAt, &r.Opens, reyloScanAs(&r.Term, reyloReadInterval), reyloScanAs(&r.Grace, reyloOrNil(reyloReadInterval)), &r.IP, &r.Net, reyloScanInto(&r.Doc, reyloParseJSON[GetInvoiceDoc])); err != nil {
+	if err = reyloScanFields(row, []string{"id", "total", "discount", "parts", "due", "paid", "sent_at", "seen_at", "opens", "term", "grace", "ip", "net", "doc"}, &r.ID, &r.Total, &r.Discount, reyloFlat(&r.Parts), &r.Due, &r.Paid, &r.SentAt, &r.SeenAt, reyloScanAs(&r.Opens, reyloOrNil(reyloReadClock)), reyloScanAs(&r.Term, reyloReadInterval), reyloScanAs(&r.Grace, reyloOrNil(reyloReadInterval)), &r.IP, &r.Net, reyloScanInto(&r.Doc, reyloParseJSON[GetInvoiceDoc])); err != nil {
 		err = fmt.Errorf("get_invoice.sql: %w", err)
 	}
 	return

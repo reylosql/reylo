@@ -20,7 +20,7 @@ func (m *mapper) wired(t *Type) bool {
 	if m.pkg.target != pgx || t == nil {
 		return false
 	}
-	if isVector(t) || isComposite(t) || m.civil(t) || t.Kind == "duration" || t.Kind == "time" && m.pkg.codec(t) == "string" {
+	if isVector(t) || isComposite(t) || m.civil(t) || m.pkg.money(t) || isRange(t) || t.Kind == "geometry" || t.Kind == "duration" || t.Kind == "time" && m.pkg.codec(t) == "string" {
 		return true
 	}
 	if t.Kind != "array" || t.Element == nil || t.Element.Type == nil || postgresText(t) {
@@ -31,12 +31,18 @@ func (m *mapper) wired(t *Type) bool {
 	// pgx leaves out, or of JSON. And one that pgx can't write where it asks the server for no types, as a
 	// connection through PgBouncer has it do: of a Go type it doesn't know, or of time.Time for a date or a time
 	// with no zone, which it takes for an instant there and moves to UTC.
-	return strings.Contains(e.Label, ".") || e.Label == "macaddr8" || e.Kind == "json" || e.Kind == "uuid" || m.pkg.codec(e) == shopspring || (e.Kind == "date" || e.Kind == "datetime") && m.pkg.codec(e) == "time.Time" || m.wired(e)
+	return strings.Contains(e.Label, ".") || e.Label == "macaddr8" || e.Label == "timetz" || e.Kind == "json" || e.Kind == "uuid" || m.pkg.codec(e) == shopspring || (e.Kind == "date" || e.Kind == "datetime") && m.pkg.codec(e) == "time.Time" || m.wired(e)
 }
 
 // civil says whether t is a date or a time read as one of package civil's: a time finer than the database's,
 // or a year before 1, written another way there.
 func (m *mapper) civil(t *Type) bool { return strings.HasPrefix(m.pkg.codec(t), civilPath+".") }
+
+// isRange says whether t is one of Postgres's own ranges or multiranges, which pgx reads itself and can't
+// write from each Go type a bound has.
+func isRange(t *Type) bool {
+	return (t.Kind == "range" || t.Kind == "multirange") && !strings.Contains(t.Label, ".")
+}
 
 // nested says whether t is an array of arrays, whose text or bytes the readers here take for one array's.
 func nested(t *Type) bool {
@@ -237,14 +243,14 @@ func unchecked(t *Type) *Type {
 // is told comes from at.
 func (m *mapper) readAs(t *Type, typ, at string) string {
 	return m.wire(t, typ, at, "reyloAs", map[string]string{
-		"null": "reyloOrNil", "vector": "reyloReadVector", "composite": "reyloReadComposite", "json": "reyloReadJSON", "duration": "reyloReadDuration", "interval": "reyloReadInterval", "clock": "reyloReadClock", "list": "reyloReadList",
+		"null": "reyloOrNil", "geometry": "reyloReadGeometry", "colons": "reyloReadColons", "vector": "reyloReadVector", "composite": "reyloReadComposite", "json": "reyloReadJSON", "duration": "reyloReadDuration", "interval": "reyloReadInterval", "clock": "reyloReadClock", "money": "reyloReadMoney", "list": "reyloReadList",
 	})
 }
 
 // writeAs is the writer of a value of t from typ as the text Postgres reads, nil for a null.
 func (m *mapper) writeAs(t *Type, typ string) string {
 	return m.wire(t, typ, "", "reyloTextOf", map[string]string{
-		"null": "reyloOrNull", "vector": "reyloWriteVector", "composite": "reyloWriteComposite", "json": "reyloWriteJSON", "interval": "reyloWriteInterval", "civil": "reyloWriteCivil", "list": "reyloWriteList",
+		"null": "reyloOrNull", "geometry": "reyloWriteGeometry", "colons": "reyloWriteColons", "vector": "reyloWriteVector", "composite": "reyloWriteComposite", "json": "reyloWriteJSON", "interval": "reyloWriteInterval", "civil": "reyloWriteCivil", "money": "reyloWriteMoney", "range": "reyloWriteRange", "multirange": "reyloWriteMultirange", "list": "reyloWriteList",
 	})
 }
 
@@ -258,6 +264,11 @@ func (m *mapper) wire(t *Type, typ, at, known string, kinds map[string]string) s
 	t = valueKind(t)
 	kind, base := "", strings.TrimPrefix(typ, "*")
 	switch {
+	case t.Kind == "geometry":
+		kind = "geometry"
+	case t.Kind == "array" && t.Element.Type.Kind == "geometry":
+		// PostGIS puts a colon between an array's elements.
+		kind = "colons"
 	case isVector(t):
 		kind = "vector"
 	case isComposite(t):
@@ -272,11 +283,23 @@ func (m *mapper) wire(t *Type, typ, at, known string, kinds map[string]string) s
 		kind = "interval"
 	case m.civil(t):
 		kind = "civil"
-	case t.Kind == "time" && base == "string":
+	case t.Kind == "time" && base == "string" && !t.Offset:
 		kind = "clock"
+	case m.pkg.money(t):
+		kind = "money"
+	case isRange(t):
+		kind = t.Kind
 	}
 	if kinds[kind] == "" {
 		m.pkg.uses[known] = true
+		if known == "reyloTextOf" && base == "string" && t.Kind == "time" {
+			m.pkg.uses["reyloWriteClock"] = true
+			value := fmt.Sprintf("reyloWriteClock(%t)", t.Offset)
+			if base != typ {
+				return use("null") + "(" + value + ")"
+			}
+			return value
+		}
 		if known == "reyloTextOf" && base == "string" {
 			// Its text already, whatever its type.
 			return fmt.Sprintf("%s[%s](%q)", known, typ, "text")
@@ -287,12 +310,19 @@ func (m *mapper) wire(t *Type, typ, at, known string, kinds map[string]string) s
 	case "json":
 		// A nil document is a null.
 		return use("json") + "[" + typ + "]"
-	case "list":
-		return use("list") + "(" + m.wire(t.Element.Type, strings.TrimPrefix(typ, "[]"), at, known, kinds) + ")"
+	case "list", "colons":
+		return use(kind) + "(" + m.wire(t.Element.Type, strings.TrimPrefix(typ, "[]"), at, known, kinds) + ")"
 	}
 	value := use(kind)
 	if kind == "composite" || kind == "civil" {
 		value += "[" + base + "]"
+	}
+	if kind == "money" {
+		value += "(" + m.wire(&Type{Kind: "decimal", Label: "numeric"}, base, at, known, kinds) + ")"
+	}
+	if isRange(t) {
+		bound := base[strings.LastIndex(base, "Range[")+len("Range[") : strings.Index(base, "]")]
+		value += "(" + m.wire(t.Subtype, bound, at, known, kinds) + ")"
 	}
 	if kind == "composite" && at != "" {
 		value += "(" + at + ")"
@@ -305,7 +335,12 @@ func (m *mapper) wire(t *Type, typ, at, known string, kinds map[string]string) s
 
 // pgxName is the name pgx knows a type by that reads and writes t's values as Postgres sends them.
 func pgxName(t *Type) string {
+	if isRange(t) {
+		return t.Label
+	}
 	switch t.Label {
+	case "timetz":
+		return "text"
 	case "inet", "cidr", "oid", "macaddr", "macaddr8":
 		return t.Label
 	}
