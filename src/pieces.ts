@@ -66,10 +66,10 @@ const cutTo = (cast: string, text: string): string => {
 
 /** A parameter cast with `::` on a database whose own cast changes a value it can't read, checked against the type as written. */
 export const castWriter = (dialect: Dialect, check: Check, cast: string, type: EngineType, write?: Write): Write => (v, name, bound) => {
-  if (dialect === "mysql" && typeof v === "string") v = cutTo(cast, v);
   if (v !== null && v !== undefined)
     check(type, cast, v, dialect, (message) => {
       throw new ParameterError(`Parameter "${name}" ${message}`);
     });
+  if (dialect === "mysql" && typeof v === "string") v = cutTo(cast, v);
   return write ? write(v, name, bound) : v;
 };

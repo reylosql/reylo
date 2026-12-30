@@ -127,7 +127,10 @@ test("MySQL: a cast is MySQL's own, LIMIT and a text cast take the bare placehol
     const [[rounded]] = await db.query("select cast(cast('2026-10-20 23:59:59.9996' as datetime(3)) as char) as at");
     assert.deepEqual({ ...rounded }, { at: "2026-10-21 00:00:00.000" });
     const fine = await built(root, url.href, "fine", "select :at::datetime(3) as at, :micro::datetime as micro, :t::time as t");
-    assert.deepEqual({ ...(await on(db).run(fine.query, { at: "2026-10-20 23:59:59.9996", micro: "2026-10-20T23:59:59.9999996", t: "23:59:59.9" })) }, { at: "2026-10-20 23:59:59.999", micro: "2026-10-20 23:59:59.999999", t: "23:59:59" });
+    assert.deepEqual({ ...(await on(db).run(fine.query, { at: "2026-10-20 23:59:59.9996", micro: "2026-10-20T23:59:59.9999996", t: "23:59:59.9" })) }, { at: "2026-10-20T23:59:59.999", micro: "2026-10-20T23:59:59.999999", t: "23:59:59" });
+    // A fraction with no seconds before it is no time's, whatever the cast keeps.
+    await assert.rejects(async () => on(db).run(fine.query, { at: "2026-10-20 23:59:59", micro: "2026-10-20.5", t: "23:59" }), /Parameter "micro" is datetime, as text like/);
+    await assert.rejects(async () => on(db).run(fine.query, { at: "2026-10-20 23:59:59", micro: "2026-10-20", t: "23:59.5" }), /Parameter "t" is time, as text like "19:06:48"/);
     const doc = await built(root, url.href, "doc", "select json_extract(:doc::json, '$.a') as a, :id::bigint unsigned as id");
     assert.equal(doc.text, "select json_extract(CAST(? AS JSON), '$.a') as a, CAST(? AS UNSIGNED) as id");
     assert.deepEqual({ ...(await on(db).run(doc.query, { doc: { a: [1, 2] }, id: 7 })) }, { a: [1, 2], id: 7n });

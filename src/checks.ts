@@ -324,7 +324,7 @@ export const checkIntegerCast: Check = (_, written, v, dialect, fail) => {
 
 /**
  * A date, a time of day or both, as text MySQL's CAST reads without changing it; it turns other
- * text into NULL, an impossible date included. A fraction finer than the type keeps is cut before
+ * text into NULL, an impossible date included. A fraction finer than the type keeps is cut after
  * (src/pieces.ts, `castWriter`).
  */
 export const checkClockCast: Check = (_, written, v, __, fail) => {
