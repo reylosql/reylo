@@ -2142,7 +2142,7 @@ mod tests {
         assert_eq!(fields("select json_object('id', id, 'n', count(*) over ()) as o from users"), pairs(&[("id", false), ("n", false)]));
         assert_eq!(fields("select json_object('id', any_value(id), 'n', sum(count(*)) over ()) as o from users"), pairs(&[("id", true), ("n", false)]));
         assert_eq!(fields("select json_object('id', id, 'n', (select max(p.id) over () from posts p limit 1)) as o from users"), pairs(&[("id", false), ("n", false)]));
-        assert_eq!(fields("select json_object('id', any_value(u.id), 'n', count(*) over w) as o from users u window w as (order by (select max(u.id) from posts p limit 1))"), pairs(&[("id", true), ("n", false)]));
+        assert_eq!(fields("select json_object('id', any_value(u.id), 'n', count(*) over w) as o from users u window w as (order by (select max(u.id) from posts p limit 1))"), pairs(&[("id", true), ("n", true)]));
         // A window reads that row too, where an aggregate's argument reads rows that are there.
         let items = |sql: &str| match plan(&query(sql), &Columns::new()).columns.pop() {
             Some((_, Shape::Object { fields, .. })) => fields.into_iter().filter_map(|(_, s)| if let Shape::Array { items, .. } = s { Some(matches!(*items, Shape::Nullable(_))) } else { None }).collect::<Vec<_>>(),
@@ -2170,7 +2170,7 @@ mod tests {
         let probes = |sql: &str| plan(&query(sql), &Columns::new()).probes.into_iter().map(|p| p.sql).collect::<Vec<_>>();
         assert_eq!(
             probes("select json_object('n', rank() over w, 'm', sum(u.n) over (v rows ? preceding)) as a, json_object('id', u.id) as b from users u window w as (order by u.id), v as (w)"),
-            ["SELECT rank() OVER w, sum(u.n) OVER (v ROWS ? PRECEDING), u.id FROM users u WINDOW w AS (ORDER BY u.id), v AS (w)"]
+            ["SELECT rank() OVER w, sum(u.n) OVER (v ROWS ? PRECEDING), u.n, u.id FROM users u WINDOW w AS (ORDER BY u.id), v AS (w)"]
         );
         // A subquery's own clause, and of any clause only what the values name: a call in a CASE, a
         // window another copies, and no column of a window's name, nor a window of a query inside.
