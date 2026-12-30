@@ -137,11 +137,12 @@ func newFile(source string) *file { return &file{source: source, imports: map[st
 
 // mapper writes the Go type of each slot of one statement.
 type mapper struct {
-	pkg   *pkg
-	file  *file
-	query string              // the statement's Go name, which names its nested types
-	lists []list              // the types of the values its parameters, columns and fields allow
-	casts map[string][]string // the schemas the parameter being written is held to, its members' by name
+	pkg       *pkg
+	file      *file
+	query     string              // the statement's Go name, which names its nested types
+	statement string              // what gives the text of a call's statement, where that isn't one constant (leavingOut)
+	lists     []list              // the types of the values its parameters, columns and fields allow
+	casts     map[string][]string // the schemas the parameter being written is held to, its members' by name
 }
 
 // list is the type of the values one name of a statement allows, before a number told it from
@@ -573,9 +574,6 @@ func (m *mapper) structType(fields []Slot, others *Slot, at place) (string, erro
 		if leftOut && at.param {
 			// A `?` member, not null with a default: nil leaves the key out, so the default applies. A
 			// member that may be null is nil for NULL.
-			if m.pkg.dialect == "mysql" {
-				return "", fmt.Errorf("%s's member %s? takes its column's default where a row leaves it out, which on MySQL needs the statement written again for each call: give every row the key, and write the member without ?", at.where, f.Name)
-			}
 			if isSlice(ft) {
 				// omitempty leaves out an empty slice too, which a row gives to mean an empty array.
 				ft = "*" + ft
@@ -618,6 +616,17 @@ func (m *mapper) structType(fields []Slot, others *Slot, at place) (string, erro
 		fmt.Fprintf(&b, "\nfunc (r %s) reyloMembers() []reyloMember {\n\treturn []reyloMember{\n%s\t}\n}\n", goName, &members)
 		shape.WriteString(m.pkg.canonical(members.String()))
 		m.pkg.uses["reyloDocument"] = true
+		if leaves := func(f Slot) bool { return f.Optional && !f.Nullable }; m.pkg.dialect == "mysql" && slices.ContainsFunc(fields, leaves) {
+			fmt.Fprintf(&b, "\n// reyloAbsent is the row's members with none of their values, which say what it leaves out.\nfunc (r %s) reyloAbsent() []reyloMember {\n\treturn []reyloMember{\n", goName)
+			for _, f := range fields {
+				absent := ""
+				if leaves(f) {
+					absent = fmt.Sprintf(", absent: r.%s == nil", exported(f.Name))
+				}
+				fmt.Fprintf(&b, "\t\t{name: %q%s},\n", f.Name, absent)
+			}
+			b.WriteString("\t}\n}\n")
+		}
 	}
 	if at.built {
 		name := unexported(goName) + "Keys"

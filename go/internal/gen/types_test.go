@@ -136,7 +136,7 @@ func TestColumnTypes(t *testing.T) {
 		{sqlLib, "mysql", &Type{Kind: "integer", Bits: 128}, "column \"c\" is integer, which has no Go type"},
 		{sqlLib, "mysql", &Type{Kind: "never"}, "column \"c\" is never, which holds no value and has no Go type"},
 		{sqlLib, "mysql", &Type{Kind: "struct", Fields: []Slot{{Name: "spot", Type: &Type{Kind: "geometry", Label: "point"}}}}, "QC"},
-		{sqlLib, "mysql", &Type{Kind: "struct", Fields: []Slot{{Name: "role", Type: &Type{Kind: "string"}, Optional: true}}}, "column \"c\"'s member role? takes its column's default"},
+		{sqlLib, "mysql", &Type{Kind: "struct", Fields: []Slot{{Name: "role", Type: &Type{Kind: "string"}, Optional: true}}}, "QC"},
 	} {
 		p := newPkg("db", c.target)
 		p.dialect = c.dialect
@@ -206,6 +206,9 @@ func TestRowParameterMembers(t *testing.T) {
 		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "json", Schema: []byte(`{"type": "object"}`)}}, `map[string]json.RawMessage {name: "x", value: reyloOrEmptyMap(r.X)}`},
 		{"mysql", Codecs{}, Slot{Type: &Type{Kind: "json", Schema: []byte(`{"type": "object"}`)}, Nullable: true}, `*map[string]json.RawMessage {name: "x", value: reyloFillMap(r.X), null: true}`},
 		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "json", Schema: []byte(`{"type": "object"}`)}, Optional: true}, `*map[string]json.RawMessage {name: "x", value: reyloFillMap(r.X), absent: r.X == nil}`},
+		// JSON whose schema takes a null writes one, which a row refuses, since the database would read NULL.
+		{"sqlite", Codecs{}, Slot{Type: &Type{Kind: "json", Schema: []byte(`{"type": ["object", "null"]}`)}}, `*map[string]json.RawMessage {name: "x", value: r.X}`},
+		{"sqlite", Codecs{}, Slot{Type: &Type{Kind: "json", Schema: []byte(`{"anyOf": [{"type": "array", "items": {"type": "integer"}}, {"type": "null"}]}`)}}, `[]int64 {name: "x", value: r.X}`},
 		// A type with no Go type of its own goes as its text.
 		{"postgres", Codecs{}, Slot{Type: &Type{Kind: "range", Label: "public.floatrange"}}, `string {name: "x", value: r.X}`},
 	} {
