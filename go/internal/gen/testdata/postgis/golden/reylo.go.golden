@@ -426,7 +426,7 @@ func reyloRowsArg[T interface{ reyloMembers() []reyloMember }](rows []T, nullabl
 // reyloScanAs fills a field of a type pgx knows only once the program registers it, which arrives as text
 // until then and in its binary form after.
 func reyloScanAs[T any](dst *T, read func(format int16, src []byte, dst *T) error) sql.Scanner {
-	return reyloScanFunc(func(src any) error {
+	return reyloScanText(func(src any) error {
 		switch v := src.(type) {
 		case nil:
 			return read(pgtype.TextFormatCode, nil, dst)
@@ -445,8 +445,8 @@ func reyloScanAs[T any](dst *T, read func(format int16, src []byte, dst *T) erro
 				return read(pgtype.TextFormatCode, []byte(fmt.Sprint(v)), dst)
 			}
 		case int64:
-			// An xid's or a cid's number.
-			return read(pgtype.TextFormatCode, strconv.AppendInt(nil, v, 10), dst)
+			// An xid's or a cid's number, which is never negative: older versions of pgx wrap a large xid8's.
+			return read(pgtype.TextFormatCode, strconv.AppendUint(nil, uint64(v), 10), dst)
 		}
 		return fmt.Errorf("reylo: pgx gave %T where a value's own text or bytes were expected", src)
 	})
@@ -466,10 +466,18 @@ func reyloScanFields(row pgx.CollectableRow, names []string, targets ...any) err
 	return row.Scan(targets...)
 }
 
-// reyloScanFunc is a column's destination in a row's Scan that reads the driver's value itself.
-type reyloScanFunc func(src any) error
+// reyloScanText is reyloScanFunc for a value pgx is to give as Postgres's text wherever it arrives as that, and
+// not as what pgx makes of it.
+type reyloScanText func(src any) error
 
-func (f reyloScanFunc) Scan(src any) error { return f(src) }
+func (f reyloScanText) Scan(src any) error { return f(src) }
+
+func (f reyloScanText) ScanText(v pgtype.Text) error {
+	if !v.Valid {
+		return f(nil)
+	}
+	return f(v.String)
+}
 
 // reyloUnwritten is a parameter that couldn't be written, or a member of one, which fails the statement.
 type reyloUnwritten struct{ err error }

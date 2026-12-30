@@ -162,6 +162,16 @@ func (d *Dialect) check(t *testing.T, conn Conn, mode string, e Entry, r *result
 		}
 		return *s, err
 	}
+	if e.Write != nil {
+		if err := unset(ctx, conn, e); err != nil {
+			t.Errorf("%s: a %s with no value, as %s: %v", e.Codecs, c.Type, p.Name, err)
+		}
+		if by, ok := d.Finer[c.Name]; ok && p.Name == "compared" {
+			if err := finer(ctx, conn, e, by); err != nil {
+				t.Errorf("%s: a %s: %v", e.Codecs, c.Type, err)
+			}
+		}
+	}
 	for i, value := range c.Values {
 		id := i + 1
 		wrong := func(format string, a ...any) {
@@ -199,6 +209,12 @@ func (d *Dialect) check(t *testing.T, conn Conn, mode string, e Entry, r *result
 		want, err := text(d.Text(c, p.Want), "in_"+c.Name, id)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if v.Kind() == reflect.String && d.Name == "postgres" && c.Kind == "" {
+			// What a write can hide: Postgres reads an xid8 of -1 as its largest.
+			if own, err := text(fmt.Sprintf(d.Written, p.Want), "in_"+c.Name, id); err != nil || own != v.String() {
+				wrong("read %q, not %q, %v", v, own, err)
+			}
 		}
 		nn, stored, _ := strings.Cut(p.Got, ".")
 		if err := conn.Exec(ctx, "delete from "+nn); err != nil {
@@ -242,6 +258,79 @@ func (d *Dialect) check(t *testing.T, conn Conn, mode string, e Entry, r *result
 		r.exact++
 		r.Unlock()
 	}
+}
+
+// finer compares a column with a time just past the one it holds, which it can't hold itself, and says what matched:
+// one rounded to the column first would.
+func finer(ctx context.Context, conn Conn, e Entry, by time.Duration) error {
+	row, err := run(ctx, e.Read, conn.DB, func(q reflect.Value) error { set(q.FieldByName("ID"), 1); return nil })
+	if err != nil {
+		return err
+	}
+	var past any
+	switch v := reflect.Indirect(row).FieldByName("V").Interface().(type) {
+	case time.Time:
+		past = v.Add(by)
+	case string:
+		// A time of day's text, to the millisecond.
+		past = v + "4"
+	default:
+		return nil
+	}
+	n, err := run(ctx, e.Write, conn.DB, func(q reflect.Value) error {
+		set(q.FieldByName("ID"), 1)
+		return put(q.FieldByName("V"), reflect.ValueOf(past))
+	})
+	if err != nil || n.Int() != 0 {
+		return fmt.Errorf("compared with %v, which it doesn't hold, %v rows matched, %v", past, n, err)
+	}
+	return nil
+}
+
+// unset gives a parameter that takes no null a Go value that is one without being nil, as a pgtype value that isn't
+// Valid is, alone or in a list, and says how it isn't refused by the parameter's name.
+func unset(ctx context.Context, conn Conn, e Entry) error {
+	null := func(t reflect.Type) bool {
+		_, valid := t.FieldByName("Valid")
+		return valid || t.PkgPath() == "net/netip" || t.PkgPath() == "net"
+	}
+	try := func(at func(q reflect.Value) reflect.Value) error {
+		found := false
+		_, err := run(ctx, e.Write, conn.DB, func(q reflect.Value) error {
+			v := at(q)
+			switch {
+			case !v.IsValid() || v.Kind() == reflect.Pointer:
+				return errNull
+			case v.Kind() == reflect.Struct && null(v.Type()) || v.Type().PkgPath() == "net":
+				found = true
+			case v.Kind() == reflect.Slice && (v.Type().Elem().Kind() == reflect.Slice || v.Type().Elem().Kind() == reflect.Struct && null(v.Type().Elem())):
+				found = true
+				v.Set(reflect.MakeSlice(v.Type(), 1, 1))
+			}
+			if !found {
+				return errNull
+			}
+			return nil
+		})
+		if found && (err == nil || !strings.Contains(err.Error(), "_write.sql: parameter :") || !strings.Contains(err.Error(), " null")) {
+			return fmt.Errorf("%s was given as a null, with the error %v", e.Place, err)
+		}
+		return nil
+	}
+	member := func(name string) func(q reflect.Value) reflect.Value {
+		return func(q reflect.Value) reflect.Value {
+			p := q.FieldByName("P")
+			if !p.IsValid() {
+				return q.FieldByName(name)
+			}
+			if p.Kind() == reflect.Slice {
+				p.Set(reflect.MakeSlice(p.Type(), 1, 1))
+				p = p.Index(0)
+			}
+			return p.FieldByName(name)
+		}
+	}
+	return errors.Join(try(member("V")), try(member("A")))
 }
 
 // run calls a query's Run with its fields set.

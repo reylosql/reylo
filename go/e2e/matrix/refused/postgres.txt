@@ -3,14 +3,12 @@
 defaults | date | -infinity | any array column compared composite composites nullable row rows rowscomposites
 defaults | date | infinity | any array column compared composite composites nullable row rows rowscomposites
 defaults | daterange | [2026-01-01,infinity] | any array column compared composite composites nullable row rows rowscomposites
-defaults | onechar | \200 | column[exec simple] compared[exec simple] nullable[exec simple] row[exec simple] rows[exec simple]
 defaults | reals | * | any array column(write) composite composites empty nullable(write) rows rowscomposites
 defaults | regclass | pg_class | any(another type) compared(another type)
 defaults | timestamp | -infinity | any array column compared composite composites nullable row rows rowscomposites
 defaults | timestamp | infinity | any array column compared composite composites nullable row rows rowscomposites
 defaults | timestamptz | -infinity | any array column compared composite composites json nullable row rows rowscomposites
 defaults | timestamptz | infinity | any array column compared composite composites json nullable row rows rowscomposites
-exact | onechar | \200 | column[exec simple] compared[exec simple] nullable[exec simple] row[exec simple] rows[exec simple]
 exact | reals | * | any array column(write) composite composites empty nullable(write) rows rowscomposites
 exact | regclass | pg_class | any(another type) compared(another type)
 exact | timestamptz | -infinity | any array column compared composite composites json nullable row rows rowscomposites
@@ -40,7 +38,6 @@ library | numeric | -Infinity | any array column compared composite composites j
 library | numeric | Infinity | any array column compared composite composites json nullable row rows rowscomposites
 library | numeric | NaN | any array column compared composite composites json nullable row rows rowscomposites
 library | numrange | [NaN,NaN] | any array column compared composite composites nullable row rows rowscomposites
-library | onechar | \200 | column[exec simple] compared[exec simple] nullable[exec simple] row[exec simple] rows[exec simple]
 library | reals | * | any array column(write) composite composites empty nullable(write) rows rowscomposites
 library | regclass | pg_class | any(another type) compared(another type)
 library | spans | [-infinity,infinity] | any array column compared composite composites row rows rowscomposites
@@ -71,10 +68,7 @@ nested | hstore |  | dimensions
 nested | hstore | "a"=>"1", "b"=>NULL, "c \"d\""=>"e, f" | dimensions
 nested | nummultirange | {[1.5,2.5),[3,4)} | dimensions
 nested | nummultirange | {} | dimensions
-nested | onechar | \200 | column[exec simple] compared[exec simple] nullable[exec simple] row[exec simple] rows[exec simple]
-nested | reals | * | any(write) array(write) column(write) composite composites dimensions(write) empty(write) nullable(write) rowscomposites
-nested | reals | {0.1,-2} | any array dimensions rows
-nested | reals | {} | any array dimensions rows
+nested | reals | * | any array column(write) composite composites dimensions empty nullable(write) rows rowscomposites
 nested | regclass | pg_class | any(another type) compared(another type)
 nested | temps_set | {[1.5,2.5),[3,4)} | dimensions
 nested | temps_set | {} | dimensions

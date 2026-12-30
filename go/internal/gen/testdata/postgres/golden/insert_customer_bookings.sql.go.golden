@@ -4,6 +4,7 @@ package db
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -36,9 +37,9 @@ func (r InsertCustomerBookingsBooking) reyloMembers() []reyloMember {
 		{name: "during", value: reyloArg(r.During, reyloWriteRange(reyloTextOf[time.Time]("timestamptz")))},
 		{name: "days", value: reyloArg(r.Days, reyloOrNull(reyloWriteRange(reyloTextOf[time.Time]("date")))), null: true},
 		{name: "free", value: reyloArg(reyloOrEmpty(r.Free), reyloWriteMultirange(reyloTextOf[pgtype.Numeric]("numeric")))},
-		{name: "seats", value: reyloArg(reyloOrEmpty(r.Seats), reyloWriteList(reyloWriteRange(reyloTextOf[int32]("int4"))))},
+		{name: "seats", value: reyloNoNulls(slices.IndexFunc(r.Seats, func(v pgtype.Range[int32]) bool { return !v.Valid }), reyloArg(reyloOrEmpty(r.Seats), reyloWriteList(reyloWriteRange(reyloTextOf[int32]("int4")))))},
 		{name: "price", value: reyloArg(r.Price, reyloWriteMoney(reyloTextOf[pgtype.Numeric]("numeric")))},
-		{name: "extras", value: reyloArg(reyloOrEmpty(r.Extras), reyloWriteList(reyloWriteMoney(reyloTextOf[pgtype.Numeric]("numeric"))))},
+		{name: "extras", value: reyloNoNulls(slices.IndexFunc(r.Extras, func(v pgtype.Numeric) bool { return !v.Valid }), reyloArg(reyloOrEmpty(r.Extras), reyloWriteList(reyloWriteMoney(reyloTextOf[pgtype.Numeric]("numeric")))))},
 		{name: "opens", value: reyloArg(r.Opens, reyloOrNull(reyloWriteClock(true))), null: true},
 	}
 }

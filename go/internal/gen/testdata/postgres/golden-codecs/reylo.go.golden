@@ -522,12 +522,12 @@ func reyloNoNulls(null int, v any) any {
 	return v
 }
 
-// reyloNotNull is reyloNamed for a parameter that takes no null, which a value that isn't valid is.
-func reyloNotNull(parameter string, valid bool, v any) any {
+// reyloNotNull is a value as it is sent, or an error where it isn't valid, which is a null, and none is taken.
+func reyloNotNull(valid bool, v any) any {
 	if _, ok := v.(reyloUnwritten); !ok && !valid {
-		return reyloUnwritten{fmt.Errorf("%s: null, which it takes none of", parameter)}
+		return reyloUnwritten{errors.New("null, which it takes none of")}
 	}
-	return reyloNamed(parameter, v)
+	return v
 }
 
 // reyloObjectOf is a composite as a row's JSON has it.
@@ -1225,7 +1225,7 @@ func reyloRowsArg[T interface{ reyloMembers() []reyloMember }](rows []T, nullabl
 // reyloScanAs fills a field of a type pgx knows only once the program registers it, which arrives as text
 // until then and in its binary form after.
 func reyloScanAs[T any](dst *T, read func(format int16, src []byte, dst *T) error) sql.Scanner {
-	return reyloScanFunc(func(src any) error {
+	return reyloScanText(func(src any) error {
 		switch v := src.(type) {
 		case nil:
 			return read(pgtype.TextFormatCode, nil, dst)
@@ -1244,8 +1244,8 @@ func reyloScanAs[T any](dst *T, read func(format int16, src []byte, dst *T) erro
 				return read(pgtype.TextFormatCode, []byte(fmt.Sprint(v)), dst)
 			}
 		case int64:
-			// An xid's or a cid's number.
-			return read(pgtype.TextFormatCode, strconv.AppendInt(nil, v, 10), dst)
+			// An xid's or a cid's number, which is never negative: older versions of pgx wrap a large xid8's.
+			return read(pgtype.TextFormatCode, strconv.AppendUint(nil, uint64(v), 10), dst)
 		}
 		return fmt.Errorf("reylo: pgx gave %T where a value's own text or bytes were expected", src)
 	})
@@ -1283,6 +1283,19 @@ func reyloScanInto[T any](dst *T, read func(any) (T, error)) sql.Scanner {
 		*dst = v
 		return nil
 	})
+}
+
+// reyloScanText is reyloScanFunc for a value pgx is to give as Postgres's text wherever it arrives as that, and
+// not as what pgx makes of it.
+type reyloScanText func(src any) error
+
+func (f reyloScanText) Scan(src any) error { return f(src) }
+
+func (f reyloScanText) ScanText(v pgtype.Text) error {
+	if !v.Valid {
+		return f(nil)
+	}
+	return f(v.String)
 }
 
 // reyloText is the text a driver gives a value as.

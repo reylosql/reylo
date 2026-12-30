@@ -289,14 +289,10 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 			// database/sql reads no array but MySQL's SET, whose members it splits.
 			break
 		}
-		if m.wired(t) && !at.inJSON && nested(t) && !m.pkg.deep(t) {
+		if m.wired(t) && !at.inJSON && nested(t) {
 			return "", fmt.Errorf("%s is an array of arrays, which has no Go type here: read it as JSON, with to_jsonb(...) in the statement", at.where)
 		}
 		el := *t.Element
-		deep := m.pkg.deep(t)
-		for deep && el.Type != nil && m.pkg.deep(el.Type) && el.Type.Element != nil {
-			el = *el.Type.Element
-		}
 		if at.param {
 			// A slice bound as a parameter holds no nulls.
 			el.Nullable = false
@@ -305,12 +301,15 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 		if err != nil {
 			return "", err
 		}
-		if deep {
+		if m.pkg.deep(t) {
 			m.file.imports[pgtypePath] = true
 			return "pgtype.Array[" + inner + "]", nil
 		}
 		return "[]" + inner, nil
 	case "range", "multirange":
+		if c := compositeIn(t.Subtype); m.pkg.target == pgx && c != nil {
+			return "", fmt.Errorf("%s is a range of the composite %s, whose fields another database may order otherwise: cast it to text in the statement", at.where, c.Label)
+		}
 		if m.pkg.target != pgx || t.Subtype == nil {
 			break
 		}
@@ -547,7 +546,7 @@ func pgxType(t *Type) string {
 	switch {
 	case pgxTypes[t.Label] != "":
 		return t.Label
-	case t.Kind == "array" && strings.Contains(t.Label, ".") && !strings.Contains(t.Label, "._") && t.Element != nil && !t.Element.Nullable && t.Element.Type != nil && t.Element.Type.Kind == "boolean":
+	case listDomain(t) && t.Element.Type.Kind == "boolean":
 		return "varbit"
 	}
 	return ""
@@ -705,7 +704,7 @@ func (m *mapper) structType(fields []Slot, others *Slot, at place) (string, erro
 		fmt.Fprintf(&b, "\t%s %s %s\n", field, ft, tag)
 		fmt.Fprintf(&shape, "%s %s %s\n", field, m.pkg.canonical(ft), tag)
 		if at.member {
-			fmt.Fprintf(&members, "\t\t%s,\n", m.member(f, ft, "r."+field))
+			fmt.Fprintf(&members, "\t\t%s,\n", m.member(f, ft, "r."+field, false))
 		}
 	}
 	if others != nil {

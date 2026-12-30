@@ -462,39 +462,34 @@ func (m *mapper) reader(t *Type, goType string) string {
 
 // bind is the value a parameter is bound as, whose errors name it.
 func (m *mapper) bind(s Slot, goType, field string) string {
-	arg := m.written(s, goType, field)
-	if m.pkg.target == pgx {
-		if labels := compositesIn(s); len(labels) > 0 {
-			// Told which composite types it holds, whose fields the database is asked for before it is sent.
-			return fmt.Sprintf("reyloRow{%q, %s, []string{%s}}", fmt.Sprintf("%s: parameter :%s", m.file.source, s.Name), arg, quoted(labels))
-		}
-	}
-	return m.named(s, goType, field, arg)
+	return m.named(s, goType, field, m.written(s, goType, field))
 }
 
 // named is a parameter's bound value arg, whose error names it: a value one of reylo.go's writers can't
 // write, or a null for a parameter that takes none. A pgtype value that isn't Valid is a null, as a zero
 // netip.Prefix or Addr is, and pgx would send either as one.
 func (m *mapper) named(s Slot, goType, field, arg string) string {
-	use := func(name string) string {
-		m.pkg.uses[name] = true
-		return name
-	}
 	where := strconv.Quote(fmt.Sprintf("%s: parameter :%s", m.file.source, s.Name))
 	arg = m.noNulls(s.Type, goType, field, arg)
 	if v := valid(goType, field); v != "" {
-		return fmt.Sprintf("%s(%s, %s, %s)", use("reyloNotNull"), where, v, arg)
+		m.pkg.uses["reyloNotNull"] = true
+		arg = fmt.Sprintf("reyloNotNull(%s, %s)", v, arg)
+	}
+	if labels := compositesIn(s); m.pkg.target == pgx && len(labels) > 0 {
+		// Told which composite types it holds, whose fields the database is asked for before it is sent.
+		return fmt.Sprintf("reyloRow{%s, %s, []string{%s}}", where, arg, quoted(labels))
 	}
 	if writer, _, ok := strings.Cut(arg, "("); ok && refuses(writer) {
-		return fmt.Sprintf("%s(%s, %s)", use("reyloNamed"), where, arg)
+		m.pkg.uses["reyloNamed"] = true
+		return fmt.Sprintf("reyloNamed(%s, %s)", where, arg)
 	}
 	return arg
 }
 
 // noNulls is a Postgres array's bound value arg, or an error where one of its elements is a null, a nil slice
-// among them, and none can be: a parameter's of its own, where a row member's may be.
+// among them: a parameter's list, or a row member's, takes none.
 func (m *mapper) noNulls(t *Type, goType, field, arg string) string {
-	if t = valueKind(t); m.pkg.target != pgx || t == nil || t.Kind != "array" || t.Element == nil || t.Element.Nullable {
+	if t = valueKind(t); m.pkg.target != pgx || t == nil || t.Kind != "array" {
 		return arg
 	}
 	list, pointer := strings.CutPrefix(goType, "*")
@@ -649,9 +644,9 @@ func (m *mapper) written(s Slot, goType, field string) string {
 	return field
 }
 
-// member is a member of a row parameter: its name in the JSON the statement reads the row from, its value as
-// that JSON writes it, and what a null there means.
-func (m *mapper) member(s Slot, goType, field string) string {
+// member is a member of a row parameter, or of a composite in one: its name in the JSON the statement reads the row
+// from, its value as that JSON writes it, and what a null there means. A list in a composite may hold a null.
+func (m *mapper) member(s Slot, goType, field string, composite bool) string {
 	given := field
 	switch {
 	case !s.Nullable && isSlice(goType):
@@ -680,7 +675,10 @@ func (m *mapper) member(s Slot, goType, field string) string {
 	} else {
 		value = m.sqlMember(s.Type, goType, field)
 	}
-	out := fmt.Sprintf("{name: %q, value: %s", s.Name, m.noNulls(s.Type, goType, given, value))
+	if !composite {
+		value = m.noNulls(s.Type, goType, given, value)
+	}
+	out := fmt.Sprintf("{name: %q, value: %s", s.Name, value)
 	switch {
 	case s.Nullable:
 		out += ", null: true"
@@ -701,18 +699,14 @@ func (m *mapper) objectOf(t *Type, goType string) string {
 		return use("reyloObjectOrNull") + "(" + m.objectOf(t, held) + ")"
 	}
 	if element, ok := strings.CutPrefix(goType, "pgtype.Array["); ok {
-		leaf := t.Element.Type
-		for m.pkg.deep(leaf) {
-			leaf = leaf.Element.Type
-		}
-		return use("reyloObjectsIn") + "(" + m.objectOf(leaf, strings.TrimSuffix(element, "]")) + ")"
+		return use("reyloObjectsIn") + "(" + m.objectOf(t.Element.Type, strings.TrimSuffix(element, "]")) + ")"
 	}
 	if element, ok := strings.CutPrefix(goType, "[]"); ok {
 		return use("reyloObjectsOf") + "(" + m.objectOf(t.Element.Type, element) + ")"
 	}
 	if c := m.pkg.composites[goType]; c.members == "" {
 		for _, f := range c.slots {
-			c.members += "\t\t" + m.member(f.Slot, f.goType, "v."+f.field) + ",\n"
+			c.members += "\t\t" + m.member(f.Slot, f.goType, "v."+f.field, true) + ",\n"
 		}
 	}
 	return use("reyloObjectOf") + "[" + goType + "]"

@@ -8,12 +8,13 @@ import (
 	"fmt"
 	"slices"
 	"strings"
+	"time"
 )
 
 // Case is a type and values of it.
 type Case struct {
 	Name string
-	Kind string // decimal, whose text may lose a trailing zero, unequal, which = can't compare, or a kind a dialect's Text asks about
+	Kind string // decimal, whose text may lose a trailing zero, unequal, which = can't compare, padded, whose text loses its last spaces, or a kind a dialect's Text asks about
 	Type string
 	// Values are the values' text on Postgres, and SQL expressions elsewhere.
 	Values []string
@@ -41,6 +42,7 @@ type Dialect struct {
 	Places          func(Case) []Place
 	Text            func(c Case, column string) string // a column as text that tells one value from another
 	Written         string                             // a column, %s, as the text a caller would write
+	Finer           map[string]time.Duration           // cases whose column keeps less than a time of their type, and what to add to a value for one it can't hold
 }
 
 // Database is the name of a mode's database.
@@ -109,7 +111,7 @@ const (
 )
 
 var postgres = &Dialect{
-	Name: "postgres", Generator: "go-pgx", Written: "(%s)::text", Modes: []string{"cached", "described", "exec", "registered", "simple"},
+	Name: "postgres", Generator: "go-pgx", Finer: map[string]time.Duration{"seconds": time.Millisecond}, Written: "(%s)::text", Modes: []string{"cached", "described", "exec", "registered", "simple"},
 	Before: `create extension if not exists vector;
 create extension if not exists postgis;
 create domain price as numeric check (value > 0);
@@ -124,6 +126,8 @@ create type spans as range (subtype = interval);
 create type xids as range (subtype = xid8);
 create domain dtemps as temps;
 create domain reals as real[];
+create domain "Flag" as boolean;
+create domain "Score" as real;
 create domain flags as varbit(9);
 create domain embedding as vector(2);
 create extension if not exists hstore;
@@ -138,7 +142,7 @@ create extension if not exists citext;
 		{"double", "", "double precision", []string{"0.1", "-0", "1.7976931348623157e308", "5e-324", "NaN", "Infinity"}},
 		{"bool", "", "boolean", []string{"true", "false"}},
 		{"text", "", "text", []string{"", "NULL", `{"a", b\}`, "日本\n\t'\"\u00a0 "}},
-		{"char", "", "char(3)", []string{"a", "abc"}},
+		{"char", "padded", "char(3)", []string{"a", "abc"}},
 		{"numeric", "decimal", "numeric", []string{"0", "-0.00", "1.50", "12345678901234567890.0123456789", "0.00000000000000000001", "99999999999999999999999999999999999999", "1e130", "NaN", "Infinity", "-Infinity", "100", "-7e20"}},
 		{"cents", "decimal", "numeric(10,2)", []string{"0.10", "-99999999.99", "NaN"}},
 		{"money", "decimal", "money", []string{"0", "1234.50", "-0.05", "92233720368547758.07", "-92233720368547758.08"}},
@@ -148,6 +152,7 @@ create extension if not exists citext;
 		{"timetz", "", "timetz", []string{"10:00:00+02", "23:59:59.999999-15:59", "24:00:00+00"}},
 		{"timestamp", "", "timestamp", []string{"2026-02-03 04:05:06.123456", "0044-03-15 12:00:00 BC", "12345-01-01 00:00:00", "294276-12-31 23:59:59.999999", "infinity", "-infinity", "1969-12-31 23:59:59.999999", "2026-03-08 02:30:00", "0001-01-01 00:00:00"}},
 		{"timestamptz", "", "timestamptz", []string{"2026-02-03 04:05:06.123456+00", "0044-03-15 12:00:00+00 BC", "12345-01-01 00:00:00+00", "294276-12-31 23:59:59.999999+00", "infinity", "-infinity", "1969-12-31 23:59:59.999999+00", "2026-03-08 07:30:00+00", "0001-01-01 00:00:00+00"}},
+		{"seconds", "", "timestamptz(0)", []string{"2026-02-03 04:05:06+00"}},
 		{"interval", "", "interval", []string{"0", "1 mon 2 days 03:04:05.5", "-1 mon 2 days", "1 mon -2 days -00:00:00.000001", "178000000 years", "26:04:05", "-00:00:00.000001", "2562047:47:16.854775", "2562048:00:00", "infinity", "-infinity"}},
 		{"bytea", "", "bytea", []string{`\x`, `\x00ff10`, `\x5c5c27220a`}},
 		{"macaddr", "", "macaddr", []string{"08:00:2b:01:02:03", "00:00:00:00:00:00"}},
@@ -173,6 +178,8 @@ create extension if not exists citext;
 		{"nummultirange", "decimal", "nummultirange", []string{"{[1.5,2.5),[3,4)}", "{}"}},
 		{"temps", "", "temps", []string{"[1.5,2.5)", "empty", "(,Infinity]"}},
 		{"temps_set", "", "temps_set", []string{"{[1.5,2.5),[3,4)}", "{}"}},
+		{"quoted_flag", "", `"Flag"`, []string{"true", "false"}},
+		{"quoted_score", "", `"Score"`, []string{"0.1", "-2"}},
 		{"moneys", "decimal", "moneys", []string{"[1.50,2)", "empty"}},
 		{"spans", "", "spans", []string{"[1 day,1 mon 2 days)", "[-infinity,infinity]", "[01:00:00,)"}},
 		{"xids", "", "xids", []string{"[5,18446744073709551615)"}},
@@ -276,7 +283,7 @@ func singly(c Case, document, as string) []Place {
 }
 
 var mysql = &Dialect{
-	Name: "mysql", Generator: "go-sql", Written: "cast(%s as char)", Modes: []string{"text", "parsed", "interpolated"}, Columns: plainColumns, Row: plainRow,
+	Name: "mysql", Generator: "go-sql", Finer: map[string]time.Duration{"datetime": time.Millisecond}, Written: "cast(%s as char)", Modes: []string{"text", "parsed", "interpolated"}, Columns: plainColumns, Row: plainRow,
 	Cases: []Case{
 		{"tinyint", "", "tinyint", []string{"-128", "127"}},
 		{"ubigint", "", "bigint unsigned", []string{"0", "18446744073709551615"}},
@@ -353,7 +360,8 @@ var sqlite = &Dialect{
 }
 
 var sqlserver = &Dialect{
-	Name: "sqlserver", Generator: "go-sql", Written: "convert(nvarchar(200), %s, 126)", Modes: []string{"declared"}, Columns: plainColumns, Row: plainRow,
+	Name: "sqlserver", Generator: "go-sql",
+	Finer: map[string]time.Duration{"smalldatetime": 45 * time.Second, "datetime": time.Millisecond, "time3": 0, "datetime23": 400 * time.Microsecond, "offset3": 400 * time.Microsecond}, Written: "convert(nvarchar(200), %s, 126)", Modes: []string{"declared"}, Columns: plainColumns, Row: plainRow,
 	Cases: []Case{
 		{"tinyint", "", "tinyint", []string{"0", "255"}},
 		{"bigint", "", "bigint", []string{"-9223372036854775808", "9223372036854775807"}},
@@ -369,6 +377,9 @@ var sqlserver = &Dialect{
 		{"uuid", "", "uniqueidentifier", []string{"'6F9619FF-8B86-D011-B42D-00C04FC964FF'", "'00000000-0000-0000-0000-000000000000'"}},
 		{"date", "time", "date", []string{"'2026-02-03'", "'0001-01-01'", "'9999-12-31'", "'2026-03-08'"}},
 		{"time7", "time", "time(7)", []string{"'10:00:00.1234567'", "'00:00:00'", "'23:59:59.9999999'"}},
+		{"time3", "time", "time(3)", []string{"'10:00:00.123'"}},
+		{"datetime23", "time", "datetime2(3)", []string{"'2026-02-03T04:05:06.123'"}},
+		{"offset3", "time", "datetimeoffset(3)", []string{"'2026-02-03T04:05:06.123+05:30'"}},
 		{"time0", "time", "time(0)", []string{"'10:00:00'"}},
 		{"datetime2", "time", "datetime2(7)", []string{"'2026-02-03T04:05:06.1234567'", "'0001-01-01T00:00:00'", "'9999-12-31T23:59:59.9999999'", "'2026-03-08T02:30:00'"}},
 		{"datetime", "time", "datetime", []string{"'2026-02-03T04:05:06.123'", "'1753-01-01T00:00:00'", "'9999-12-31T23:59:59.997'"}},

@@ -77,18 +77,23 @@ func isVector(t *Type) bool {
 	if t.Kind != "array" {
 		return false
 	}
-	schema := strings.LastIndex(t.Label, ".") + 1
-	bare := t.Label[schema:]
-	domain := schema > 0 && !strings.HasPrefix(bare, "_") && bare != "sparsevec" && t.Element != nil && !t.Element.Nullable && t.Element.Type != nil && t.Element.Type.Kind == "float" && t.Element.Type.MantissaBits <= 23
+	_, bare := unqualified(t.Label)
+	domain := listDomain(t) && bare != "sparsevec" && t.Element.Type.Kind == "float" && t.Element.Type.MantissaBits <= 23
 	return bare == "vector" || bare == "halfvec" || domain
+}
+
+// listDomain says whether t is a domain whose values are lists that hold no null, by its label: an array's own
+// starts with an underscore.
+func listDomain(t *Type) bool {
+	schema, bare := unqualified(t.Label)
+	return t.Kind == "array" && schema != "" && !strings.HasPrefix(bare, "_") && t.Element != nil && !t.Element.Nullable && t.Element.Type != nil
 }
 
 // either is what t may be, as a parameter of its own that is a domain over a vector, or a bit string, of no size, or
 // over an array of floats or booleans: a parameter's elements are no null in any, so that the format says the same
 // of the two. "" where it's one.
 func either(t *Type) string {
-	bare := t.Label[strings.LastIndex(t.Label, ".")+1:]
-	if t.Kind != "array" || bare == t.Label || strings.HasPrefix(bare, "_") || t.Size != nil || t.Element == nil || t.Element.Nullable || t.Element.Type == nil || postgresText(t) {
+	if !listDomain(t) || t.Size != nil || postgresText(t) {
 		return ""
 	}
 	switch e := t.Element.Type; {
@@ -366,11 +371,7 @@ func (m *mapper) wire(t *Type, typ, at, known string, kinds map[string]string) s
 	value := use(kind)
 	switch kind {
 	case "array":
-		element := t.Element.Type
-		for m.pkg.deep(element) {
-			element = element.Element.Type
-		}
-		value += "(" + m.wire(element, strings.TrimSuffix(strings.TrimPrefix(base, "pgtype.Array["), "]"), at, known, kinds) + ")"
+		value += "(" + m.wire(t.Element.Type, strings.TrimSuffix(strings.TrimPrefix(base, "pgtype.Array["), "]"), at, known, kinds) + ")"
 	case "text":
 		value += "(" + strconv.Quote(t.Label) + ")"
 	}

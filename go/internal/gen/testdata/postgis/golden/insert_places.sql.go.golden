@@ -4,6 +4,7 @@ package db
 
 import (
 	"context"
+	"slices"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -31,7 +32,7 @@ func (r InsertPlacesPlace) reyloMembers() []reyloMember {
 		{name: "name", value: r.Name},
 		{name: "spot", value: reyloArg(reyloOrEmpty(r.Spot), reyloWriteGeometry)},
 		{name: "area", value: reyloArg(r.Area, reyloWriteGeometry), null: true},
-		{name: "stops", value: reyloArg(reyloOrEmpty(r.Stops), reyloWriteJoined(":", reyloWriteGeometry))},
+		{name: "stops", value: reyloNoNulls(slices.IndexFunc(r.Stops, func(v []byte) bool { return v == nil }), reyloArg(reyloOrEmpty(r.Stops), reyloWriteJoined(":", reyloWriteGeometry)))},
 	}
 }
 

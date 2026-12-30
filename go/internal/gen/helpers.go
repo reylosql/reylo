@@ -507,12 +507,12 @@ func reyloNamed(parameter string, v any) any {
 	return v
 }
 `},
-	"reyloNotNull": {imports: []string{"fmt"}, needs: []string{"reyloNamed"}, src: `// reyloNotNull is reyloNamed for a parameter that takes no null, which a value that isn't valid is.
-func reyloNotNull(parameter string, valid bool, v any) any {
+	"reyloNotNull": {imports: []string{"errors"}, needs: []string{"reyloUnwritten"}, src: `// reyloNotNull is a value as it is sent, or an error where it isn't valid, which is a null, and none is taken.
+func reyloNotNull(valid bool, v any) any {
 	if _, ok := v.(reyloUnwritten); !ok && !valid {
-		return reyloUnwritten{fmt.Errorf("%s: null, which it takes none of", parameter)}
+		return reyloUnwritten{errors.New("null, which it takes none of")}
 	}
-	return reyloNamed(parameter, v)
+	return v
 }
 `},
 	"reyloListOf": {src: `// reyloListOf is the list a pointer holds, or nil for a nil one.
@@ -684,7 +684,9 @@ func reyloObjectsIn[T any](of func(T) any) func(pgtype.Array[T]) any {
 			objects[i] = of(v)
 		}
 		for _, d := range a.Dims {
-			if held *= d.Length; d.LowerBound > 1 || d.LowerBound < 0 {
+			if held *= d.Length; d.Length < 0 {
+				return reyloUnwritten{errors.New("an array with a dimension below 0")}
+			} else if d.LowerBound != 1 {
 				return reyloUnwritten{errors.New("an array of composites whose index starts elsewhere than at 1, which a row can't say")}
 			}
 		}
@@ -960,10 +962,23 @@ func reyloParseMySQLVector(src any) ([]float32, error) {
 	return v, nil
 }
 `},
-	"reyloScanAs": {imports: []string{"database/sql", "fmt", "strconv", pgtypePath}, needs: []string{"reyloScanFunc"}, src: `// reyloScanAs fills a field of a type pgx knows only once the program registers it, which arrives as text
+	"reyloScanText": {imports: []string{pgtypePath}, src: `// reyloScanText is reyloScanFunc for a value pgx is to give as Postgres's text wherever it arrives as that, and
+// not as what pgx makes of it.
+type reyloScanText func(src any) error
+
+func (f reyloScanText) Scan(src any) error { return f(src) }
+
+func (f reyloScanText) ScanText(v pgtype.Text) error {
+	if !v.Valid {
+		return f(nil)
+	}
+	return f(v.String)
+}
+`},
+	"reyloScanAs": {imports: []string{"database/sql", "fmt", "strconv", pgtypePath}, needs: []string{"reyloScanText"}, src: `// reyloScanAs fills a field of a type pgx knows only once the program registers it, which arrives as text
 // until then and in its binary form after.
 func reyloScanAs[T any](dst *T, read func(format int16, src []byte, dst *T) error) sql.Scanner {
-	return reyloScanFunc(func(src any) error {
+	return reyloScanText(func(src any) error {
 		switch v := src.(type) {
 		case nil:
 			return read(pgtype.TextFormatCode, nil, dst)
@@ -982,8 +997,8 @@ func reyloScanAs[T any](dst *T, read func(format int16, src []byte, dst *T) erro
 				return read(pgtype.TextFormatCode, []byte(fmt.Sprint(v)), dst)
 			}
 		case int64:
-			// An xid's or a cid's number.
-			return read(pgtype.TextFormatCode, strconv.AppendInt(nil, v, 10), dst)
+			// An xid's or a cid's number, which is never negative: older versions of pgx wrap a large xid8's.
+			return read(pgtype.TextFormatCode, strconv.AppendUint(nil, uint64(v), 10), dst)
 		}
 		return fmt.Errorf("reylo: pgx gave %T where a value's own text or bytes were expected", src)
 	})
@@ -1546,7 +1561,9 @@ func reyloWriteArray[T any](write func(T) (*string, error)) func(pgtype.Array[T]
 		}
 		held := int32(1)
 		for _, d := range texts.Dims {
-			held *= d.Length
+			if held *= d.Length; d.Length < 0 {
+				return nil, fmt.Errorf("the array has a dimension of %d", d.Length)
+			}
 		}
 		if len(texts.Dims) > 0 && int(held) != len(v.Elements) {
 			return nil, fmt.Errorf("the array's dimensions hold %d elements, and it has %d", held, len(v.Elements))
@@ -1637,8 +1654,12 @@ func reyloReadText(name string) func(int16, []byte, *string) error {
 			return fmt.Errorf("reylo: %s arrived in binary, which nothing here reads: cast it to text in the statement", name)
 		}
 		v, err := t.Codec.DecodeDatabaseSQLValue(m, t.OID, format, src)
-		if b, ok := v.([]byte); ok {
+		switch b := v.(type) {
+		case []byte:
 			v = string(b)
+		case int64:
+			// As in reyloScanAs.
+			v = uint64(b)
 		}
 		*dst = fmt.Sprint(v)
 		return err

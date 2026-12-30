@@ -110,7 +110,7 @@ func (p *pkg) money(t *Type) bool { return p.target == pgx && t.Kind == "opaque"
 // holdsMoney says whether s holds money at any depth.
 func (p *pkg) holdsMoney(s Slot) bool {
 	t := s.Type
-	return t != nil && (p.money(t) || t.Subtype != nil && p.money(t.Subtype) || slices.ContainsFunc(t.Fields, p.holdsMoney) || t.Element != nil && p.holdsMoney(*t.Element))
+	return t != nil && (p.money(t) || t.Subtype != nil && p.holdsMoney(Slot{Type: t.Subtype}) || slices.ContainsFunc(t.Fields, p.holdsMoney) || t.Element != nil && p.holdsMoney(*t.Element))
 }
 
 // named is a type's name in the file's code, from its import path and its name, the import taken.

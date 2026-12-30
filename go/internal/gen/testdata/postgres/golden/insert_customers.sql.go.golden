@@ -5,6 +5,7 @@ package db
 import (
 	"context"
 	"net"
+	"slices"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -44,9 +45,9 @@ func (r InsertCustomersCustomer) reyloMembers() []reyloMember {
 		{name: "wishes", value: r.Wishes, null: true},
 		{name: "embedding", value: reyloArg(reyloOrEmpty(r.Embedding), reyloWriteVector)},
 		{name: "half", value: reyloArg(r.Half, reyloWriteVector), null: true},
-		{name: "stays", value: reyloArg(reyloOrEmpty(r.Stays), reyloWriteList(reyloWriteInterval))},
+		{name: "stays", value: reyloNoNulls(slices.IndexFunc(r.Stays, func(v pgtype.Interval) bool { return !v.Valid }), reyloArg(reyloOrEmpty(r.Stays), reyloWriteList(reyloWriteInterval)))},
 		{name: "mac", value: reyloArg(r.Mac, reyloTextOf[*net.HardwareAddr]("macaddr")), null: true},
-		{name: "macs", value: reyloArg(r.Macs, reyloWriteList(reyloTextOf[net.HardwareAddr]("macaddr8"))), null: true},
+		{name: "macs", value: reyloNoNulls(slices.IndexFunc(r.Macs, func(v net.HardwareAddr) bool { return v == nil }), reyloArg(r.Macs, reyloWriteList(reyloTextOf[net.HardwareAddr]("macaddr8")))), null: true},
 		{name: "emails", value: reyloOrEmpty(r.Emails)},
 	}
 }
