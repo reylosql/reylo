@@ -901,25 +901,37 @@ async fn a_protected_database_takes_the_migrations_new_writes(mut p: P) {
     assert_eq!(p.migrate().await, 0, "{}", p.peek());
     p.exec("insert into users (name, nick, age) values ('ada', 'a', 36)").await;
     // Each as it is written, in as many files as the database's transactions take: a table rebuilt
-    // whole on SQLite, a rename, and two drops with a check, whose losses one file states.
+    // whole on SQLite, a rename, two drops with a check, whose losses one file states, a column renamed
+    // as its table is rebuilt, and a table renamed with a column of it dropped, said by its new name.
     let steps = [
         ("check", schema(&format!("name {text}, nick {text}, age {int}, check (age > 0)"), &format!("create table tags (id {id});")), ""),
         ("rename", schema(&format!("full_name {text}, nick {text}, age {int}, check (age > 0)"), &format!("create table tags (id {id});")), "--rename users.name=full_name"),
         ("tidy", schema(&format!("full_name {text}, age {int}, check (age > 1)"), ""), "--drop users.nick,tags"),
+        ("years", schema(&format!("full_name {text}, years {int}, check (years > 2)"), ""), "--rename users.age=years"),
+        ("people", schema(&format!("years {int}, check (years > 2)"), "").replace("users", "people"), "--rename users=people --drop users.full_name"),
     ];
     for (name, sql, flags) in steps {
         p.schema(&sql);
         let mut choices = choices_of(flags);
         choices.blocking = true;
         p.output();
-        assert_eq!(p.run(async |o, log| reylo_migrate::create(o, name, &choices, log).await).await, 0, "{}", p.peek());
+        let code = p.run(async |o, log| reylo_migrate::create(o, name, &choices, log).await).await;
+        assert_eq!(code, 0, "{}\n{}", p.peek(), std::fs::read_to_string(p.dir.join("migrations").join(p.files().last().unwrap())).unwrap());
         assert_eq!(p.dry_run().await, 0, "{}", p.peek());
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
-        assert_eq!(p.rows("select age from users").await[0].text("age"), "36");
+        let (table, column) = match name {
+            "people" => ("people", "years"),
+            "years" => ("users", "years"),
+            _ => ("users", "age"),
+        };
+        assert_eq!(p.rows(&format!("select {column} from {table}")).await[0].text(column), "36");
+        if name == "tidy" {
+            assert_eq!(p.rows("select full_name from users").await[0].text("full_name"), "ada");
+            assert!(p.try_rows("select nick from users").await.is_err());
+            assert!(p.try_rows("select id from tags").await.is_err());
+        }
     }
-    assert_eq!(p.rows("select full_name from users").await[0].text("full_name"), "ada");
-    assert!(p.try_rows("select nick from users").await.is_err());
-    assert!(p.try_rows("select id from tags").await.is_err());
+    assert!(p.try_rows("select full_name from people").await.is_err());
 }
 
 /// The forms a drop takes on one database alone, and what holds rows there beside a plain table.
@@ -966,9 +978,23 @@ async fn a_protected_database_sees_each_databases_own_drops(mut p: P) {
         assert_eq!(p.rows("select nick from users").await[0].text("nick"), "a");
         assert_eq!(p.rows("select label from tags").await.len(), 0);
     }
-    // One it ends with itself, whole, keeps every row.
+    // Another session's drop, while the migration runs, is none of the migration's.
+    if p.d == Dialect::Postgres {
+        p.exclude.tables = vec!["public.stray".into()];
+        p.exec("create table stray (id int)").await;
+        p.file("20261027120000_loss.sql", "select pg_sleep(2);\ncreate table posts (id int primary key);");
+        let mut other = Db::open(&p.opts()).await.unwrap();
+        let dropped = async {
+            tokio::time::sleep(std::time::Duration::from_secs(1)).await;
+            other.exec("drop table stray").await.unwrap();
+        };
+        let (code, ()) = tokio::join!(p.migrate(), dropped);
+        assert_eq!(code, 0, "{}", p.peek());
+        assert!(p.try_rows("select id from stray").await.is_err());
+    }
+    // One SQLite rebuilds keeps its rows, whatever the file changes of them on the way.
     if p.d == Dialect::Sqlite {
-        std::fs::write(p.dir.join("migrations").join("20261027120000_loss.sql"), &rebuilt).unwrap();
+        std::fs::write(p.dir.join("migrations").join("20261027120000_loss.sql"), format!("update users set nick = 'a' where nick is null;\n{rebuilt}")).unwrap();
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
         assert_eq!(p.rows("select nick from users").await[0].text("nick"), "a");
     }
@@ -15643,6 +15669,8 @@ create trigger kids_note after insert on kids begin update parents set name = na
         let made = p.files().into_iter().find(|f| f.ends_with("_v2.sql")).unwrap();
         let sql = std::fs::read_to_string(p.dir.join("migrations").join(&made)).unwrap();
         assert!(sql.contains("drop table notes") && !sql.contains("__turso"), "{sql}");
+        // Nor are they the project's to lose, on a protected database.
+        assert_eq!(protect(&mut p).await, 0, "{}", p.peek());
         assert_eq!(p.migrate().await, 0, "{}", p.peek());
         assert_eq!(turso_tables(&p).await, ["events 1 0", "posts 1 0", "tags 1 0"]);
         // A run that fails partway still leaves each table it made with a sequence.
@@ -15664,6 +15692,7 @@ create trigger kids_note after insert on kids begin update parents set name = na
         p.exec("insert into articles (body) values ('d')").await;
         assert_eq!(p.rows("select max(id) as n from articles").await[0].text("n"), "4");
         // Wiped, each sequence starts again, as `sqlite_sequence` does.
+        p.exec("drop table __protected").await;
         p.exec("update \"__turso_internal_seq___turso_internal_autoincrement_articles\" set value = 4, is_called = 1").await;
         assert_eq!(p.run(async |o, log| reylo_migrate::db_wipe(o, false, log).await).await, 0, "{}", p.peek());
         assert_eq!(turso_tables(&p).await, ["articles 1 0", "events 1 0", "tags 1 0"]);
@@ -15731,6 +15760,7 @@ create trigger kids_note after insert on kids begin update parents set name = na
         assert!(p.try_rows("insert into docs (id, emb) values (2, null) returning id").await.is_err(), "the column is not null");
         let sql = introspect(&p.opts()).await;
         assert!(sql.contains("libsql_vector_idx") && !sql.contains("_shadow"), "{sql}");
+        assert_eq!(protect(&mut p).await, 0, "{}", p.peek());
     }
 
     /// A database that ran a migration of libSQL's own SQL stays libSQL's on a branch whose files

@@ -3,7 +3,7 @@
 //! loses. The mark is the table's being there, in any schema, so that any tool can read it and nothing
 //! has to parse it; a row's `note` is for the person who meets the refusal.
 
-use crate::commands::{folded, name_changes, name_parts, rows_carried};
+use crate::commands::{folded, name_changes, name_parts, unquoted};
 use crate::db::Db;
 use crate::{Dialect, Error};
 use reylo_engine_core::history::PROTECTED_TABLE;
@@ -46,6 +46,7 @@ pub(crate) fn ddl(d: Dialect, table: &str) -> String {
 }
 
 /// A table a database holds, by what a drop is told by.
+#[derive(Clone)]
 pub(crate) struct Table {
     /// What stays the same as it is renamed: Postgres's oid, SQL Server's object id. Elsewhere, its name.
     id: String,
@@ -53,12 +54,13 @@ pub(crate) struct Table {
     name: String,
     /// Whether its name alone means it, on this connection.
     bare: bool,
-    /// The tables whose drop it goes with: the one it is a partition of or inherits from, or keeps the
-    /// history of.
+    /// The tables whose drop it goes with: the one it is a partition of or inherits from, keeps the
+    /// history of, or on SQLite holds the rows of, as a virtual table's own tables do.
     parents: Vec<String>,
     columns: Vec<Column>,
 }
 
+#[derive(Clone)]
 struct Column {
     id: String,
     name: String,
@@ -91,24 +93,44 @@ fn keeps_ids(d: Dialect) -> bool {
     matches!(d, Dialect::Postgres | Dialect::Sqlserver)
 }
 
-/// The tables `db` holds, but those a migration tool or an extension keeps. The mark is among them:
-/// a migration that takes it off says so.
+/// The tables `db` holds, but those a migration tool or an extension keeps: what the project's own
+/// `migrate.exclude` names holds rows as any other does. The mark is among them, so a migration that
+/// takes it off says so.
 pub(crate) async fn stored(db: &mut Db) -> Result<Vec<Table>, Error> {
-    let column = match db.dialect() {
-        Dialect::Postgres => "c.relname",
-        Dialect::Mysql => "t.table_name",
-        Dialect::Sqlite => "name",
-        Dialect::Sqlserver => "t.name",
-    };
-    let kept = format!("({} or lower({column}) = '{PROTECTED_TABLE}')", crate::catalog::not_history(column));
+    crate::exclude::scope(Default::default(), tables(db, "true")).await
+}
+
+/// The tables `db` holds once a migration has run in its transaction, which has yet to commit. On
+/// Postgres a drop holds its table locked until then, so a table the transaction doesn't hold so is as
+/// it was in `before`, whatever another session did to it meanwhile; and those it does are few to read
+/// while they are locked.
+pub(crate) async fn left(db: &mut Db, before: &[Table]) -> Result<Vec<Table>, Error> {
+    if db.dialect() != Dialect::Postgres {
+        return stored(db).await;
+    }
+    const HELD: &str = "select l.relation from pg_locks l where l.pid = pg_backend_pid() and l.locktype = 'relation' and l.mode = 'AccessExclusiveLock' and l.granted";
+    let held: BTreeSet<String> = db.rows(&format!("select h.relation::text as id from ({HELD}) h")).await?.iter().map(|r| r.text("id").to_string()).collect();
+    let mut out = tables(db, &format!("c.oid in ({HELD})")).await?;
+    out.extend(before.iter().filter(|t| !held.contains(&t.id)).cloned());
+    Ok(out)
+}
+
+/// The tables [`stored`] gives, on Postgres those that meet the condition `only` on their `pg_class` row `c`.
+async fn tables(db: &mut Db, only: &str) -> Result<Vec<Table>, Error> {
+    let marked = |column: &str| format!("({} or lower({column}) = '{PROTECTED_TABLE}')", crate::catalog::not_history(column));
     let rows = match db.dialect() {
         Dialect::Postgres => {
+            // Aurora DSQL has no table that inherits from another, and isn't asked what this reads elsewhere.
+            let (bare, parents) = match db.is_dsql() {
+                true => ("n.nspname = current_schema()", "null"),
+                false => ("pg_table_is_visible(c.oid)", "(select string_agg(i.inhparent::text, ',') from pg_inherits i where i.inhrelid = c.oid)"),
+            };
             db.rows(&format!(
-                "select c.oid::text as id, n.nspname as s, c.relname as t, pg_table_is_visible(c.oid)::text as bare,
-                   (select string_agg(i.inhparent::text, ',') from pg_inherits i where i.inhrelid = c.oid) as parents,
+                "select c.oid::text as id, n.nspname as s, c.relname as t, ({bare})::text as bare, {parents} as parents,
                    a.attnum::text as cid, a.attname as c, (a.attgenerated = '')::text as own, (a.attinhcount > 0)::text as inherited
                  from pg_class c join pg_namespace n on n.oid = c.relnamespace left join pg_attribute a on a.attrelid = c.oid and a.attnum > 0 and not a.attisdropped
-                 where c.relkind in ('r', 'p') and n.nspname not in ('pg_catalog', 'information_schema') and n.nspname not like 'pg\\_temp%' and {kept} and {} order by n.nspname, c.relname, a.attnum",
+                 where {only} and c.relkind in ('r', 'p') and n.nspname not in ('pg_catalog', 'information_schema') and n.nspname not like 'pg\\_temp%' and {} and {} order by n.nspname, c.relname, c.oid, a.attnum",
+                marked("c.relname"),
                 crate::catalog::not_extension("pg_class", "c")
             ))
             .await?
@@ -117,7 +139,8 @@ pub(crate) async fn stored(db: &mut Db) -> Result<Vec<Table>, Error> {
             db.rows(&format!(
                 "select t.table_name as id, t.table_schema as s, t.table_name as t, 'true' as bare, null as parents, c.column_name as cid, c.column_name as c, case when coalesce(c.generation_expression, '') = '' then 'true' else 'false' end as own, 'false' as inherited
                  from information_schema.tables t join information_schema.columns c on c.table_schema = t.table_schema and c.table_name = t.table_name
-                 where t.table_schema = database() and t.table_type = 'BASE TABLE' and {kept} order by t.table_name, c.ordinal_position"
+                 where t.table_schema = database() and t.table_type = 'BASE TABLE' and {} order by t.table_name, c.ordinal_position",
+                marked("t.table_name")
             ))
             .await?
         }
@@ -126,23 +149,27 @@ pub(crate) async fn stored(db: &mut Db) -> Result<Vec<Table>, Error> {
                 "select cast(t.object_id as varchar(20)) as id, s.name as s, t.name as t, case when s.name = schema_name() then 'true' else 'false' end as bare, cast(m.object_id as varchar(20)) as parents,
                    cast(c.column_id as varchar(20)) as cid, c.name as c, case when c.is_computed = 1 then 'false' else 'true' end as own, case when m.object_id is null then 'false' else 'true' end as inherited
                  from sys.tables t join sys.schemas s on s.schema_id = t.schema_id join sys.columns c on c.object_id = t.object_id left join sys.tables m on m.history_table_id = t.object_id
-                 where t.is_ms_shipped = 0 and {kept} order by s.name, t.name, c.column_id"
+                 where t.is_ms_shipped = 0 and {} order by s.name, t.name, c.column_id",
+                marked("t.name")
             ))
             .await?
         }
-        // A virtual table's shadow tables go with it, and one whose rows are another table's (`content=`)
-        // holds none of its own.
+        // One statement, since a libSQL server answers each over the network. A virtual table's columns
+        // are its module's to say, which this connection may not have; one whose rows are another
+        // table's (`content=`) holds none of its own.
         Dialect::Sqlite => {
             static ELSEWHERE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r#"(?i)[(,]\s*content\s*=\s*['"`\[]?\w"#).expect("a valid pattern"));
-            let tables = db.rows(&format!("select name, type, (select sql from sqlite_schema s where s.type = 'table' and s.name = l.name) as sql from pragma_table_list l where schema = 'main' and type in ('table', 'virtual') and name not like 'sqlite\\_%' escape '\\' and {kept} order by name")).await?;
-            let mut out = Vec::new();
-            for r in tables.iter().filter(|r| r.text("type") != "virtual" || !ELSEWHERE.is_match(r.text("sql"))) {
-                let name = r.text("name").to_string();
-                let columns = db.rows(&format!("select name, hidden from pragma_table_xinfo({})", crate::db::literal(&name))).await?;
-                let columns = columns.iter().map(|r| Column { id: r.text("name").into(), name: r.text("name").into(), stored: r.text("hidden") == "0", inherited: false }).collect();
-                out.push(Table { id: name.clone(), schema: "main".into(), name, bare: true, parents: vec![], columns });
-            }
-            return Ok(out);
+            let rows = db
+                .rows(&format!(
+                    "select l.name as id, 'main' as s, l.name as t, 'true' as bare, case when l.type = 'shadow' then 'a virtual table' end as parents, x.name as cid, x.name as c, case when x.hidden = 0 then 'true' else 'false' end as own, 'false' as inherited,
+                       case when l.type = 'virtual' then (select v.sql from sqlite_schema v where v.type = 'table' and v.name = l.name) end as module
+                     from (select name, type from pragma_table_list where schema = 'main' and type in ('table', 'virtual', 'shadow') and ({} or lower(name) = '{PROTECTED_TABLE}')) l
+                       left join pragma_table_xinfo(case when l.type <> 'virtual' then l.name end) x on true
+                     order by l.name, x.cid",
+                    crate::catalog::sqlite_project("name")
+                ))
+                .await?;
+            rows.into_iter().filter(|r| !r.get("module").is_some_and(|sql| ELSEWHERE.is_match(sql))).collect()
         }
     };
     let mut out: Vec<Table> = Vec::new();
@@ -158,64 +185,176 @@ pub(crate) async fn stored(db: &mut Db) -> Result<Vec<Table>, Error> {
     Ok(out)
 }
 
-/// A table dropped, or a column of one, as an index into the tables and a name.
-type Drop = (usize, Option<String>);
+/// A table dropped, or a column of one.
+struct Drop {
+    /// Which of the tables the database held.
+    of: usize,
+    column: Option<String>,
+    /// The table's schema and name as it was dropped, which the migration may have changed first.
+    then: (String, String),
+}
 
 /// What the catalog no longer has of `before`, by its ids.
 fn gone(before: &[Table], after: &[Table]) -> Vec<Drop> {
-    let after: BTreeMap<&str, BTreeSet<&str>> = after.iter().map(|t| (t.id.as_str(), t.columns.iter().map(|c| c.id.as_str()).collect())).collect();
-    let missing = |t: &Table, c: &Column| after.get(t.id.as_str()).is_some_and(|now| !now.contains(c.id.as_str()));
+    let after: BTreeMap<&str, &Table> = after.iter().map(|t| (t.id.as_str(), t)).collect();
+    let missing = |t: &Table, c: &Column| after.get(t.id.as_str()).is_some_and(|now| !now.columns.iter().any(|o| o.id == c.id));
     let parents = |t: &Table| before.iter().filter(|p| t.parents.contains(&p.id)).collect::<Vec<_>>();
     let mut out = Vec::new();
-    for (i, t) in before.iter().enumerate() {
-        if !after.contains_key(t.id.as_str()) {
+    for (of, t) in before.iter().enumerate() {
+        let Some(now) = after.get(t.id.as_str()) else {
             // One that goes with its parent is the parent's drop.
             if !parents(t).iter().any(|p| !after.contains_key(p.id.as_str())) {
-                out.push((i, None));
+                out.push(Drop { of, column: None, then: (t.schema.clone(), t.name.clone()) });
             }
             continue;
-        }
+        };
         for c in t.columns.iter().filter(|c| c.stored && missing(t, c)) {
             // So is a column its parent lost; but one of a table detached first is its own.
             if !(c.inherited && parents(t).iter().any(|p| !after.contains_key(p.id.as_str()) || p.columns.iter().any(|o| o.name == c.name && missing(p, o)))) {
-                out.push((i, Some(c.name.clone())));
+                out.push(Drop { of, column: Some(c.name.clone()), then: (now.schema.clone(), now.name.clone()) });
             }
         }
     }
     out
 }
 
+/// A table that holds the rows of one the database held, as the statements so far leave it.
+struct Holder {
+    name: String,
+    of: usize,
+    /// Each column of that table's it holds, by the name it has here.
+    columns: BTreeMap<String, String>,
+    /// Whether a statement copied the rows here, rather than the table being the one that was there.
+    copy: bool,
+}
+
 /// What the statements of `sql` drop of `before`, each name followed through the renames ahead of it:
 /// a table the migration made itself is none of the database's. Where `after` is what the catalog holds
 /// once they ran, what they don't account for there is dropped too, however they say it.
+///
+/// SQLite changes a table by copying its rows into a new one that takes its name, so there a table
+/// dropped is still there where one its rows were copied into ends under its name, but for the
+/// columns no copy names. Which rows were copied, or what became of their values, is a change to rows.
 fn read(sql: &str, d: Dialect, before: &[Table], after: Option<&[Table]>) -> Vec<Drop> {
-    // Each table by the name it has now, and each of its columns by its name now and the one it had.
-    let mut now: Vec<(String, usize, BTreeMap<String, String>)> = before.iter().enumerate().map(|(i, t)| (folded(&t.name, d), i, t.columns.iter().filter(|c| c.stored).map(|c| (folded(&c.name, d), c.name.clone())).collect())).collect();
-    let mut out = Vec::new();
-    for change in name_changes(&apart(sql, d), d) {
-        let (schema, name) = (change.table.0.map(|s| folded(&s, d)), folded(&change.table.1, d));
-        let is = |(n, i, _): &(String, usize, _)| *n == name && schema.as_ref().is_none_or(|s| *s == folded(&before[*i].schema, d));
-        let Some(at) = now.iter().position(|t| is(t) && (schema.is_some() || before[t.1].bare)).or_else(|| now.iter().position(is)) else { continue };
-        match (change.column.map(|c| folded(&c, d)), change.new) {
-            (None, Some(new)) => now[at].0 = folded(&new, d),
-            (None, None) => out.push((now.remove(at).1, None)),
-            (Some(column), new) => {
-                let Some(had) = now[at].2.remove(&column) else { continue };
-                match new {
-                    Some(new) => drop(now[at].2.insert(folded(&new, d), had)),
-                    None => out.push((now[at].1, Some(had))),
+    let mut now: Vec<Holder> = before
+        .iter()
+        .enumerate()
+        .filter(|(_, t)| d != Dialect::Sqlite || t.parents.is_empty())
+        .map(|(of, t)| Holder { name: folded(&t.name, d), of, columns: t.columns.iter().filter(|c| c.stored).map(|c| (folded(&c.name, d), c.name.clone())).collect(), copy: false })
+        .collect();
+    let (mut out, mut dropped) = (Vec::new(), Vec::new());
+    let drop_of = |h: &Holder, column: Option<String>| Drop { of: h.of, column, then: (before[h.of].schema.clone(), h.name.clone()) };
+    for s in crate::sql::split_statements(&apart(sql, d), d) {
+        if d == Dialect::Sqlite {
+            for held in copied(&s, &now) {
+                match now.iter_mut().find(|h| h.copy && h.name == held.name && h.of == held.of) {
+                    Some(h) => h.columns.extend(held.columns),
+                    None => now.push(held),
                 }
             }
         }
+        for change in name_changes(&s.text, d) {
+            let (schema, name) = (change.table.0.map(|s| folded(&s, d)), folded(&change.table.1, d));
+            let is = |h: &Holder| h.name == name && schema.as_ref().is_none_or(|s| *s == folded(&before[h.of].schema, d));
+            // A name with no schema is the table it means here, where there is one.
+            let bare = schema.is_none() && now.iter().any(|h| is(h) && before[h.of].bare);
+            let (hit, rest): (Vec<Holder>, Vec<Holder>) = std::mem::take(&mut now).into_iter().partition(|h| is(h) && (!bare || before[h.of].bare));
+            now = rest;
+            for mut h in hit {
+                match (change.column.as_ref().map(|c| folded(c, d)), &change.new) {
+                    (None, Some(new)) => h.name = folded(new, d),
+                    (None, None) => {
+                        if !h.copy {
+                            dropped.push(h);
+                        }
+                        continue;
+                    }
+                    (Some(column), new) => match (h.columns.remove(&column), new) {
+                        (Some(had), Some(new)) => std::mem::drop(h.columns.insert(folded(new, d), had)),
+                        (Some(had), None) if !h.copy => out.push(drop_of(&h, Some(had))),
+                        _ => {}
+                    },
+                }
+                now.push(h);
+            }
+        }
     }
-    let Some(after) = after else { return out };
-    for (name, i, columns) in now {
-        match after.iter().find(|t| folded(&t.name, d) == name) {
-            None => out.push((i, None)),
-            Some(t) => out.extend(columns.into_iter().filter(|(c, _)| !t.columns.iter().any(|o| folded(&o.name, d) == *c)).map(|(_, had)| (i, Some(had)))),
+    // Each table the catalog doesn't show as the statements leave it.
+    let there = |name: &str| after.map(|after| after.iter().find(|t| folded(&t.name, d) == name));
+    for h in dropped {
+        let own = folded(&before[h.of].name, d);
+        let kept = now.iter().find(|k| k.copy && k.of == h.of && (k.name == h.name || k.name == own)).filter(|k| there(&k.name).is_none_or(|t| t.is_some()));
+        let Some(kept) = kept else {
+            out.push(drop_of(&h, None));
+            continue;
+        };
+        let end = there(&kept.name).flatten();
+        let holds = |had: &String| kept.columns.iter().any(|(name, c)| c == had && end.is_none_or(|t| t.columns.iter().any(|o| folded(&o.name, d) == *name)));
+        // One made a generated column under its name has its values given again.
+        let computed = |name: &String| end.is_some_and(|t| t.columns.iter().any(|o| !o.stored && folded(&o.name, d) == *name));
+        out.extend(h.columns.iter().filter(|(name, had)| !holds(had) && !computed(name)).map(|(_, had)| drop_of(&h, Some(had.clone()))));
+    }
+    for h in now.iter().filter(|h| !h.copy) {
+        match there(&h.name) {
+            None => {}
+            Some(None) => out.push(drop_of(h, None)),
+            Some(Some(t)) => out.extend(h.columns.iter().filter(|(name, _)| !t.columns.iter().any(|o| folded(&o.name, d) == **name)).map(|(_, had)| drop_of(h, Some(had.clone())))),
         }
     }
     out
+}
+
+/// The tables of `now` a SQLite statement copies rows of into another, each as what that one then holds:
+/// `insert into x (a, b) select a, b from t`, or `create table x as select * from t`.
+fn copied(s: &crate::sql::Statement, now: &[Holder]) -> Vec<Holder> {
+    use crate::sql::TokenKind;
+    let d = Dialect::Sqlite;
+    let t = &s.tokens;
+    let up: Vec<String> = t.iter().map(|x| x.upper()).collect();
+    let name = |k: usize| t.get(k).filter(|x| matches!(x.kind, TokenKind::Word | TokenKind::Quoted)).map(|x| folded(&unquoted(&x.text, d), d));
+    let symbol = |k: usize, c: &str| t.get(k).is_some_and(|x| x.kind == TokenKind::Symbol && x.text == c);
+    let mut depth = 0i32;
+    let depths: Vec<i32> = (0..t.len())
+        .map(|k| {
+            depth -= i32::from(symbol(k, ")"));
+            let at = depth;
+            depth += i32::from(symbol(k, "("));
+            at
+        })
+        .collect();
+    let find = |from: usize, word: &str| (from..t.len()).find(|&k| depths[k] == 0 && up[k] == word);
+    let into = match up.first().map(String::as_str) {
+        Some("CREATE") if find(1, "AS").is_some() => find(1, "TABLE").and_then(|k| (k + 1..t.len()).find(|&k| !matches!(up[k].as_str(), "IF" | "NOT" | "EXISTS"))),
+        Some("INSERT" | "REPLACE" | "WITH") => find(0, "INTO").map(|k| k + 1),
+        _ => None,
+    };
+    let Some(mut k) = into else { return vec![] };
+    while symbol(k + 1, ".") {
+        k += 2;
+    }
+    let Some(to) = name(k) else { return vec![] };
+    let Some(select) = find(k, "SELECT") else { return vec![] };
+    let list: Vec<String> = if symbol(k + 1, "(") { (k + 2..select).take_while(|&k| !symbol(k, ")")).filter_map(name).collect() } else { vec![] };
+    let end = find(select, "FROM").unwrap_or(t.len());
+    let mut terms: Vec<Vec<usize>> = vec![vec![]];
+    for k in select + 1..end {
+        match depths[k] == 0 && symbol(k, ",") {
+            true => terms.push(vec![]),
+            false => terms.last_mut().expect("one at least").push(k),
+        }
+    }
+    let every = terms.iter().any(|term| term.last().is_some_and(|&k| symbol(k, "*")) && matches!(term.len(), 1 | 3));
+    now.iter()
+        .filter(|h| (0..t.len()).any(|j| j != k && name(j).as_deref() == Some(h.name.as_str())))
+        .map(|h| {
+            let columns = h.columns.iter().filter_map(|(column, had)| {
+                let at = terms.iter().position(|term| term.iter().any(|&k| name(k).as_deref() == Some(column.as_str())));
+                let here = at.and_then(|at| list.get(at).filter(|_| list.len() == terms.len()).cloned());
+                (at.is_some() || every).then(|| (here.unwrap_or_else(|| column.clone()), had.clone()))
+            });
+            Holder { name: to.clone(), of: h.of, columns: columns.collect(), copy: true }
+        })
+        .collect()
 }
 
 /// `sql` with a semicolon before each `drop table` and `alter table` on SQL Server, whose statements
@@ -235,51 +374,31 @@ fn apart(sql: &str, d: Dialect) -> String {
 
 /// What a migration drops that `texts`, its own file and those written with it, don't say it loses,
 /// each as `table users` or `column users.nick`: `before` is what the database held, and `after`,
-/// where it [is asked](asks_after), what it holds once the migration has run. A table whose rows its
-/// statements copy whole into another, as SQLite changes one, is dropped but for what the copy leaves out.
+/// where it [is asked](asks_after), what it holds once the migration has run.
 pub(crate) fn unstated(sql: &str, d: Dialect, before: &[Table], after: Option<&[Table]>, texts: &[String]) -> Vec<String> {
-    let dropped = match after {
+    let lost = match after {
         Some(after) if keeps_ids(d) => gone(before, after),
         after => read(sql, d, before, after),
     };
-    if dropped.is_empty() {
-        return vec![];
-    }
-    let whole = |t: &Table| format!("{}.{}", folded(&t.schema, d), folded(&t.name, d));
-    let named = |t: &Table, name: &str| name == whole(t) || (t.bare && name == folded(&t.name, d));
-    // Each table's columns that a copy the database ends with holds: one dropped since, or temporary, holds none.
-    let copies: Vec<(String, Vec<String>)> = rows_carried(sql, d).map_or(vec![], |c| {
-        let held = |by: &str, columns: Vec<String>| match after {
-            Some(after) => after.iter().find(|t| named(t, by)).map(|t| columns.into_iter().filter(|c| t.columns.iter().any(|o| folded(&o.name, d) == *c)).collect()),
-            None => (!c.temporary.contains(by)).then_some(columns),
-        };
-        c.holds.iter().filter_map(|(by, rows)| rows.clone().and_then(|(of, columns)| Some((of, held(by, columns?)?)))).collect()
-    });
-    let mut lost: Vec<Drop> = Vec::new();
-    for (i, column) in dropped {
-        let t = &before[i];
-        let copies: Vec<&Vec<String>> = copies.iter().filter(|(of, _)| column.is_none() && named(t, of)).map(|(_, columns)| columns).collect();
-        if copies.is_empty() {
-            lost.push((i, column));
-        } else {
-            lost.extend(t.columns.iter().filter(|c| c.stored && !copies.iter().any(|has| has.contains(&folded(&c.name, d)))).map(|c| (i, Some(c.name.clone()))));
-        }
-    }
-    let stated: Vec<Vec<String>> = texts.iter().flat_map(|sql| crate::sql::stated(sql, LOSES, d)).map(|line| name_parts(line, d).iter().map(|p| folded(p, d)).collect()).collect();
-    // A name with no schema is the table it means here, or the only one of that name.
-    let says = |parts: &[String], t: &Table| match parts {
-        [name] => *name == folded(&t.name, d) && (t.bare || before.iter().filter(|o| folded(&o.name, d) == *name).count() == 1),
-        [_, _] => parts.join(".") == whole(t),
-        _ => false,
+    let lines: Vec<&str> = texts.iter().flat_map(|sql| crate::sql::stated(sql, LOSES, d)).collect();
+    // A line names it by its parts, or as a plan writes a name, whose dots may be its own.
+    let names = |line: &str, parts: &[&str]| {
+        let same = |text: &str| folded(line, d) == folded(text, d);
+        same(&parts.join(".")) || same(&parts.iter().map(|p| quoted(p, d)).collect::<Vec<_>>().join(".")) || name_parts(line, d).iter().map(|p| folded(p, d)).eq(parts.iter().map(|p| folded(p, d)))
     };
     let mut out: Vec<String> = Vec::new();
-    for (i, column) in lost {
-        let t = &before[i];
-        let said = stated.iter().any(|parts| {
-            says(parts, t) || matches!((&column, parts.split_last()), (Some(c), Some((last, table))) if *last == folded(c, d) && says(table, t))
+    for x in lost {
+        let t = &before[x.of];
+        // A name with no schema is the table it means here, or the only one of that name.
+        let alone = t.bare || before.iter().filter(|o| folded(&o.name, d) == folded(&t.name, d)).count() == 1;
+        let (schema, name) = (x.then.0.as_str(), x.then.1.as_str());
+        let tables = [alone.then(|| vec![t.name.as_str()]), Some(vec![t.schema.as_str(), t.name.as_str()]), t.bare.then(|| vec![name]), Some(vec![schema, name])];
+        let said = tables.iter().flatten().any(|table| {
+            let column = x.column.as_ref().map(|c| table.iter().copied().chain([c.as_str()]).collect::<Vec<_>>());
+            lines.iter().any(|line| names(line, table) || column.as_ref().is_some_and(|c| names(line, c)))
         });
-        let name = [(!t.bare).then_some(&t.schema), Some(&t.name), column.as_ref()].into_iter().flatten().map(|p| quoted(p, d)).collect::<Vec<_>>().join(".");
-        let what = format!("{} {name}", if column.is_some() { "column" } else { "table" });
+        let name = [(!t.bare).then_some(&t.schema), Some(&t.name), x.column.as_ref()].into_iter().flatten().map(|p| quoted(p, d)).collect::<Vec<_>>().join(".");
+        let what = format!("{} {name}", if x.column.is_some() { "column" } else { "table" });
         if !said && !out.contains(&what) {
             out.push(what);
         }
@@ -351,6 +470,7 @@ mod tests {
         assert_eq!(reads(d, "alter table users rename to people, drop column nick;"), ["column users.nick"]);
         assert_eq!(reads(d, "alter table users rename column email to nick, drop column nick;"), ["column users.nick"]);
         assert_eq!(reads(d, "alter table posts drop key title;"), [""; 0]);
+        assert_eq!(reads(d, "drop temporary table users;"), [""; 0]);
     }
 
     #[test]
@@ -387,20 +507,59 @@ mod tests {
     }
 
     #[test]
-    fn a_table_copied_whole_is_dropped_but_for_what_the_copy_leaves_out() {
+    fn a_table_sqlite_rebuilds_is_dropped_but_for_the_columns_no_copy_names() {
         let d = Dialect::Sqlite;
-        let rebuilt = |columns: &str| format!("create table _users (id integer, email text, nick text); insert into _users ({columns}) select {columns} from users; drop table users; alter table _users rename to users;");
-        let users = || vec![table("users", &["id", "email", "nick"])];
-        assert_eq!(leaves(d, &rebuilt("id, email, nick"), users()), [""; 0]);
-        assert_eq!(leaves(d, &rebuilt("id, email"), users()), ["column users.nick"]);
-        // The copy loses a column of its own once it has the name.
-        assert_eq!(leaves(d, &format!("{}alter table users drop column nick;", rebuilt("id, email, nick")), vec![table("users", &["id", "email"])]), ["column users.nick"]);
-        assert_eq!(leaves(d, "alter table users rename to old; create table users (id integer, email text, nick text); insert into users (id, email, nick) select id, email, nick from old; drop table old;", users()), [""; 0]);
-        // A copy the database doesn't end with keeps nothing: a temporary one, or one dropped too.
-        for kept in ["create temp table kept as", "create table temp.kept as", "create table kept as"] {
-            assert_eq!(leaves(d, &format!("{kept} select id, email, nick from users; drop table users;"), vec![]), ["table users"]);
+        let rebuilt = |copy: &str| format!("create table _users (id integer, email text, nick text); insert into _users {copy} from users; drop table users; alter table _users rename to users;");
+        let users = |columns: &[&str]| vec![table("users", columns)];
+        let whole = ["id", "email", "nick"];
+        for copy in ["(id, email, nick) select id, email, nick", "select *", "select users.*", "(id, email, nick) select id, lower(email), coalesce(nick, '')"] {
+            assert_eq!(leaves(d, &rebuilt(copy), users(&whole)), [""; 0], "{copy}");
         }
-        assert_eq!(leaves(d, "create table kept as select id, email, nick from users; drop table users;", vec![table("kept", &["id", "email", "nick"])]), [""; 0]);
+        assert_eq!(leaves(d, &rebuilt("(id, email) select id, email"), users(&whole)), ["column users.nick"]);
+        assert_eq!(leaves(d, &rebuilt("(id) select count(*)"), users(&whole)), ["column users.email", "column users.id", "column users.nick"]);
+        // Around it: a backfill, a copy read through a query, and a table set aside under another name.
+        assert_eq!(leaves(d, &format!("update users set nick = '' where nick is null; {}", rebuilt("(id, email, nick) select id, email, nick")), users(&whole)), [""; 0]);
+        assert_eq!(leaves(d, "create table _users (id integer, email text, nick text); with u as (select * from users) insert into _users (id, email, nick) select id, email, nick from u; drop table users; alter table _users rename to users;", users(&whole)), [""; 0]);
+        assert_eq!(leaves(d, "alter table users rename to old; create table users (id integer, email text, nick text); insert into users (id, email, nick) select id, email, nick from old; drop table old;", users(&whole)), [""; 0]);
+        // A column renamed with it, by the copy or beside it, and one dropped from it after.
+        assert_eq!(leaves(d, &rebuilt("(id, email, handle) select id, email, nick"), users(&["id", "email", "handle"])), [""; 0]);
+        assert_eq!(leaves(d, &format!("{}alter table users rename column nick to handle;", rebuilt("(id, email, nick) select id, email, nick")), users(&["id", "email", "handle"])), [""; 0]);
+        assert_eq!(leaves(d, &format!("alter table users rename column nick to handle; {}", rebuilt("(id, email, handle) select id, email, handle")), users(&["id", "email", "handle"])), [""; 0]);
+        assert_eq!(leaves(d, &format!("{}alter table users drop column nick;", rebuilt("(id, email, nick) select id, email, nick")), users(&["id", "email"])), ["column users.nick"]);
+        // Made a generated column, it is still there.
+        let mut made = users(&whole);
+        made[0].columns[2].stored = false;
+        assert_eq!(leaves(d, &rebuilt("(id, email) select id, email"), made), [""; 0]);
+        // Rows kept only under another name, for a while or for good, leave the table dropped.
+        for kept in ["create temp table kept as", "create table kept as"] {
+            assert_eq!(leaves(d, &format!("{kept} select id, email, nick from users; drop table users;"), vec![table("kept", &whole)]), ["table users"]);
+        }
+    }
+
+    #[test]
+    fn a_table_renamed_first_is_named_either_way() {
+        for (d, after) in [(Dialect::Sqlite, None), (Dialect::Postgres, Some("people"))] {
+            let sql = |line: &str| format!("-- loses data: {line}\nalter table users rename to people; alter table people drop column nick;");
+            let mut now = table("people", &["id", "email"]);
+            now.id = after.map_or("public.people", |_| "public.users").into();
+            for line in ["people.nick", "users.nick", "people", "public.people.nick"] {
+                assert_eq!(leaves(d, &sql(line), vec![now.clone()]), [""; 0], "{line}");
+            }
+            assert_eq!(leaves(d, &sql("posts"), vec![now]), ["column users.nick"]);
+        }
+    }
+
+    #[test]
+    fn a_name_with_dots_in_it_is_said_as_a_plan_writes_it() {
+        for (d, lines) in [(Dialect::Sqlite, ["prices.unit.price", r#"prices."unit.price""#]), (Dialect::Mysql, ["prices.unit.price", "prices.`unit.price`"]), (Dialect::Sqlserver, ["prices.unit.price", "prices.[unit.price]"])] {
+            let before = [table("prices", &["id", "unit.price"])];
+            let after = [table("prices", &["id"])];
+            for line in lines {
+                let sql = format!("-- loses data: {line}\nalter table prices drop column {};", quoted("unit.price", d));
+                let after = (d != Dialect::Mysql).then_some(after.as_slice());
+                assert_eq!(unstated(&sql, d, &before, after, std::slice::from_ref(&sql)), [""; 0], "{line}");
+            }
+        }
     }
 
     #[test]
@@ -410,8 +569,6 @@ mod tests {
         assert_eq!(lost("-- loses data: users", &[table("audit.log", &["id"])]), ["table audit.users"]);
         assert_eq!(lost("-- loses data: log", &[table("audit.users", &["id"]), table("users", &["id"])]), [""; 0]);
         assert_eq!(lines(&lost("", &[])), ["-- loses data: audit.users", "-- loses data: users", "-- loses data: audit.log"]);
-        // A copy of one is none of the other's.
-        assert_eq!(lost("create table kept as select id from users; drop table audit.users;", &[table("users", &["id"]), table("audit.log", &["id"]), table("kept", &["id"])]), ["table audit.users"]);
     }
 
     #[test]

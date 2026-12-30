@@ -2041,7 +2041,7 @@ async fn run_once(db: &mut Db, m: &Migration, record: Option<&SchemaStamp>, appl
             crate::catalog::keep_turso_sequences(db).await?;
         }
         if let Some((states, held)) = &held {
-            let left = crate::protect::stored(db).await?;
+            let left = crate::protect::left(db, held).await?;
             let unstated = crate::protect::unstated(&m.sql, d, held, Some(&left), states);
             if !unstated.is_empty() {
                 return Err(Ran::Failed(Error { code: Some(UNSTATED.into()), ..Error::new(unstated.join("\n")) }));
@@ -7303,9 +7303,10 @@ async fn dry_run_on(opts: &Options, command: Option<&[String]>, made: &mut Vec<P
     // `migrate new` asked of both when it wrote the file, which says what was accepted. A drop
     // written by hand says what it does; a lock doesn't, so the dry run fails on one the file
     // doesn't say. And the rows here that a constraint it adds refuses, which fail it.
-    let protected = crate::protect::mark(&mut db).await?;
+    let mut protected = None;
     let findings = match &result {
         Ok(plan) if plan.ok() && !plan.pending.is_empty() => {
+            protected = crate::protect::mark(&mut db).await?;
             let texts: Vec<&str> = plan.ran.iter().chain(&plan.pending).map(|f| f.sql.as_str()).collect();
             let mut shadows = Shadows::new(&mut server, &opts.url, &opts.root, &opts.cache, &texts).await;
             let found = pending_findings(&mut shadows, &mut db, &plan.ran, &plan.pending, protected.is_some()).await;
@@ -8014,6 +8015,7 @@ async fn pending_findings(shadows: &mut Shadows<'_>, target: &mut Db, ran: &[Mig
         };
         let names = name_changes(&m.sql, d);
         if protected && unstated.is_empty() && crate::protect::asks_after(shadows.db(lane)) {
+            // Read whole: the shadow is the run's own, and the migration has committed there.
             let left = crate::protect::stored(shadows.db(lane)).await?;
             unstated = crate::protect::unstated(&m.sql, d, &held, Some(&left), &states);
         }
@@ -8475,7 +8477,8 @@ pub(crate) fn name_changes(sql: &str, d: Dialect) -> Vec<NameChange> {
                     let c = if word(a + 1) == Some("COLUMN") { a + 2 } else { a + 1 };
                     let rename = match word(a) {
                         Some("RENAME") => match word(a + 1) {
-                            Some("CONSTRAINT" | "INDEX" | "KEY") | None => continue,
+                            Some("CONSTRAINT") | None => continue,
+                            Some("INDEX" | "KEY") if d == Dialect::Mysql => continue,
                             Some("TO" | "AS") => Some((None, name(a + 2))),
                             Some(_) if word(c + 1) == Some("TO") => Some((name(c), name(c + 2))),
                             Some(_) => Some((None, name(a + 1))),
@@ -8639,7 +8642,7 @@ fn columns_added(sql: &str, d: Dialect) -> Vec<((String, String), bool)> {
 
 /// A name as a statement or the catalog writes it, as the database keeps it: unquoted, a quoted
 /// one's doubled quotes made one; an unquoted Postgres name lowercased, as Postgres folds it.
-fn unquoted(name: &str, d: Dialect) -> String {
+pub(crate) fn unquoted(name: &str, d: Dialect) -> String {
     // SQLite takes a string where a name goes.
     let quotes: &[char] = if d == Dialect::Sqlite { &['"', '`', '\''] } else { &['"', '`'] };
     for &q in quotes {
@@ -8695,40 +8698,12 @@ pub(crate) fn name_parts(name: &str, d: Dialect) -> Vec<String> {
 /// column out, a table made again empty, or a statement whose words don't say what it writes keeps nothing.
 #[cfg(feature = "cli")]
 fn rows_kept(sql: &str, d: Dialect, columns: &dyn Fn(&str) -> Vec<String>) -> Vec<String> {
-    let Some(carried) = rows_carried(sql, d) else { return Vec::new() };
-    carried
-        .dropped
-        .into_iter()
-        .filter(|t| match carried.holds.get(t).cloned().unwrap_or_else(|| Some((t.clone(), None))) {
-            Some((origin, had)) => origin == *t && had.is_none_or(|had| columns(t).iter().all(|c| had.contains(c))),
-            None => false,
-        })
-        .collect()
-}
-
-/// Whose rows a table holds, by name, and which of their columns (None for all).
-type Holding = Option<(String, Option<Vec<String>>)>;
-
-/// Where a migration's statements leave the rows of the tables a database holds ([`rows_kept`]).
-pub(crate) struct Carried {
-    /// The tables it drops, in order.
-    #[cfg_attr(not(feature = "cli"), allow(dead_code))]
-    dropped: Vec<String>,
-    /// Whose rows each table the statements name holds at the end: none for one dropped, or made and
-    /// not filled by a whole copy.
-    pub holds: BTreeMap<String, Holding>,
-    /// The temporary tables it makes, whose rows end with the session.
-    pub temporary: BTreeSet<String>,
-}
-
-/// Follows the rows of each table through `sql`'s statements; None where one's words don't say what
-/// it writes.
-pub(crate) fn rows_carried(sql: &str, d: Dialect) -> Option<Carried> {
     use crate::sql::TokenKind;
-    // A table holds its own rows until a statement says otherwise.
-    let mut temporary = BTreeSet::new();
-    let mut holds: BTreeMap<String, Holding> = BTreeMap::new();
-    let of = |holds: &BTreeMap<String, Holding>, name: &str| holds.get(name).cloned().unwrap_or_else(|| Some((name.to_string(), None)));
+    // Whose rows each table holds so far, by name, and which of their columns (None for all): its own
+    // until a statement says otherwise, none for one made or dropped.
+    type Rows = Option<(String, Option<Vec<String>>)>;
+    let mut holds: BTreeMap<String, Rows> = BTreeMap::new();
+    let of = |holds: &BTreeMap<String, Rows>, name: &str| holds.get(name).cloned().unwrap_or_else(|| Some((name.to_string(), None)));
     let mut dropped: Vec<String> = Vec::new();
     for s in split_statements(sql, d) {
         let t = &s.tokens;
@@ -8782,13 +8757,13 @@ pub(crate) fn rows_carried(sql: &str, d: Dialect) -> Option<Carried> {
             (next >= t.len() || (symbol(next, ";") && next + 1 == t.len())).then_some((table, list))
         };
         // Rows copied from `from`'s, with the columns `list` names of them.
-        let copied = |holds: &BTreeMap<String, Holding>, from: &str, list: Vec<String>| -> Holding {
+        let copied = |holds: &BTreeMap<String, Rows>, from: &str, list: Vec<String>| -> Rows {
             let (origin, had) = of(holds, from)?;
             Some((origin, Some(list.into_iter().filter(|c| had.as_ref().is_none_or(|h| h.contains(c))).collect())))
         };
         match (up.first().map(String::as_str), up.get(1).map(String::as_str)) {
             (Some("INSERT"), Some("INTO")) => {
-                let Some((into, k)) = name_at(2) else { return None };
+                let Some((into, k)) = name_at(2) else { return Vec::new() };
                 // Into an empty table, a whole copy of the columns it names holds the rows it reads;
                 // anything else mixes them, or leaves them out.
                 let rows = match (symbol(k, "(").then(|| names_at(k + 1, &|j| symbol(j, ")"))).flatten(), of(&holds, &into)) {
@@ -8802,10 +8777,7 @@ pub(crate) fn rows_carried(sql: &str, d: Dialect) -> Option<Carried> {
                 // One made only where none is, and so perhaps not made, holds what it held.
                 let guarded = up.get(at).map(String::as_str) == Some("IF");
                 let k = (at..t.len()).find(|&j| !matches!(up[j].as_str(), "IF" | "NOT" | "EXISTS")).unwrap_or(at);
-                let Some((made, next)) = name_at(k) else { return None };
-                if up[..at].iter().any(|w| matches!(w.as_str(), "TEMP" | "TEMPORARY")) {
-                    temporary.insert(made.clone());
-                }
+                let Some((made, next)) = name_at(k) else { return Vec::new() };
                 let rows = (!guarded && up.get(next).map(String::as_str) == Some("AS")).then(|| whole(next + 1)).flatten().and_then(|(from, list)| copied(&holds, &from, list));
                 holds.insert(made, rows);
             }
@@ -8827,7 +8799,7 @@ pub(crate) fn rows_carried(sql: &str, d: Dialect) -> Option<Carried> {
                 let Some((table, k)) = name_at(k) else { continue };
                 match (up.get(k).map(String::as_str), up.get(k + 1).map(String::as_str)) {
                     (Some("RENAME"), Some("TO")) => {
-                        let Some((to, _)) = name_at(k + 2) else { return None };
+                        let Some((to, _)) = name_at(k + 2) else { return Vec::new() };
                         // A table renamed stays in its schema.
                         let to = match table.rsplit_once('.') {
                             Some((schema, _)) if !to.contains('.') => format!("{schema}.{to}"),
@@ -8837,13 +8809,8 @@ pub(crate) fn rows_carried(sql: &str, d: Dialect) -> Option<Carried> {
                         holds.insert(table, None);
                         holds.insert(to, rows);
                     }
-                    // Any other change to a table whose rows a copy holds may change their values, and one
-                    // under the copied table's own name may drop a column of them.
+                    // Any other change to a table whose rows a copy holds may change their values.
                     _ => {
-                        if let Some(Some((_, Some(had)))) = holds.get_mut(&table) {
-                            let gone: Vec<String> = name_changes(&s.text, d).into_iter().filter(|c| c.new.is_none()).filter_map(|c| c.column).map(|c| folded(&c, d)).collect();
-                            had.retain(|c| !gone.contains(c));
-                        }
                         if holds.get(&table).is_some_and(|r| r.as_ref().is_some_and(|(origin, _)| *origin != table)) {
                             holds.insert(table, None);
                         }
@@ -8860,12 +8827,18 @@ pub(crate) fn rows_carried(sql: &str, d: Dialect) -> Option<Carried> {
                         holds.insert(parts.join("."), None);
                     }
                 }
-                None => return None,
+                None => return Vec::new(),
             },
             _ => {}
         }
     }
-    Some(Carried { dropped, holds, temporary })
+    dropped
+        .into_iter()
+        .filter(|t| match of(&holds, t) {
+            Some((origin, had)) => origin == *t && had.is_none_or(|had| columns(t).iter().all(|c| had.contains(c))),
+            None => false,
+        })
+        .collect()
 }
 
 /// The tables and columns a migration's statements rename, by their old names as the database keeps
@@ -9413,7 +9386,7 @@ impl Write {
 /// may update or delete rows, which a foreign key's cascade follows. None where its words don't say
 /// what it writes: a `with`, a `merge`, a `do` block, a `call`, a `copy`, a write to several tables
 /// at once, a `truncate … cascade`.
-#[cfg_attr(not(feature = "cli"), allow(dead_code))]
+#[cfg(feature = "cli")]
 #[derive(Debug, PartialEq)]
 struct Written {
     tables: Vec<(String, Option<Vec<String>>)>,
@@ -9425,7 +9398,7 @@ struct Written {
 }
 
 /// The columns a statement that changes data may fill with their defaults.
-#[cfg_attr(not(feature = "cli"), allow(dead_code))]
+#[cfg(feature = "cli")]
 #[derive(Debug, PartialEq)]
 enum Fills {
     /// None: an update that sets no column to `default`, a delete.
@@ -9436,6 +9409,7 @@ enum Fills {
     Any,
 }
 
+#[cfg(feature = "cli")]
 fn written(s: &crate::sql::Statement, d: Dialect) -> Option<Written> {
     use crate::sql::TokenKind;
     let t = &s.tokens;
