@@ -3596,10 +3596,10 @@ fn resolve(shape: &Shape, leaves: &Leaves, inside: bool) -> (Type, bool) {
         let (ty, non_null) = resolve(s, leaves, true);
         Slot::new(ty, !non_null)
     };
-    // The server's flag, or what the statement's groups say of an aggregate, or the flag of the
+    // The server's flag, or what the statement's groups and tests say of a value, or either of the
     // argument a call is as NULL as.
-    let argument = |leaf: (usize, usize)| plan.follows.iter().find(|(call, _)| *call == leaf).and_then(|(_, (probe, index))| outcomes.get(*probe)?.as_ref()?.columns.get(*index));
-    let flagged = |c: &crate::api::MysqlColumn| c.flags & 1 != 0 || matches!(shape, Shape::Column { probe, index } if plan.never_null.contains(&(*probe, *index)) || argument((*probe, *index)).is_some_and(|c| c.flags & 1 != 0));
+    let proven = |leaf: (usize, usize)| plan.never_null.contains(&leaf) || outcomes.get(leaf.0).and_then(|o| o.as_ref()?.columns.get(leaf.1)).is_some_and(|c| c.flags & 1 != 0);
+    let flagged = |c: &crate::api::MysqlColumn| c.flags & 1 != 0 || matches!(shape, Shape::Column { probe, index } if proven((*probe, *index)) || plan.follows.iter().any(|(call, argument)| *call == (*probe, *index) && proven(*argument)));
     // A value inside the document, narrowed to the ones its expression holds.
     let narrowed = |ty: Type, probe: usize, index: usize| match values.get(probe).and_then(|items| items.get(index)?.as_deref()) {
         Some(held) if inside => reylo_engine_core::literal::narrow_inside(&ty, held).unwrap_or(ty),

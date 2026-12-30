@@ -59,8 +59,9 @@ pub struct Plan {
     pub tested: Vec<Option<Expr>>,
     /// The leaves found never NULL, whatever the server flags them.
     pub never_null: HashSet<(usize, usize)>,
-    /// The leaves that are a call as NULL as its argument ([`crate::mysql_nulls::followed`]), each
-    /// with the leaf of that argument, a column.
+    /// The leaves that are a call as NULL as its argument ([`crate::mysql_nulls::followed`], and an
+    /// aggregate over a window that holds the row, [`crate::mysql_nulls::windowed`]), each with the leaf
+    /// of that argument, a column.
     pub follows: Vec<((usize, usize), (usize, usize))>,
     /// The tables whose columns the plan needed and `columns` did not have: with them it may
     /// read a subquery's aggregate over a bare column as the subquery's own. The probes do not
@@ -1414,7 +1415,11 @@ impl Builder<'_> {
         }
         // Only a column is asked for beside the call: the server may refuse another argument outside
         // the call a GROUP BY names, and with it the types of the values the probe asks for.
-        let argument = crate::mysql_nulls::followed(e).map(crate::mysql_nulls::strip).filter(|argument| crate::mysql_nulls::column(argument).is_some());
+        let windowed = match crate::mysql_nulls::windowed(e, &self.stack[self.stack.len() - 1].windows) {
+            Some(crate::mysql_nulls::Windowed::Follows(argument)) => Some(argument),
+            _ => None,
+        };
+        let argument = crate::mysql_nulls::followed(e).or(windowed).map(crate::mysql_nulls::strip).filter(|argument| crate::mysql_nulls::column(argument).is_some());
         if let Some(Shape::Column { probe: from, index: at }) = argument.map(|argument| self.leaf(argument)) {
             self.follows.push(((probe, index), (from, at)));
         }
