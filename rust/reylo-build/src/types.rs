@@ -19,6 +19,7 @@ use crate::names;
 use crate::{Dates, Decimals, Dialect, Features, Networks, Options};
 use proc_macro2::{Ident, Span, TokenStream as TokenStream2, TokenTree};
 use quote::{format_ident, quote};
+use reylo_engine_core::config::{RustCodecs, RustDates};
 use reylo_engine_core::types::{Kind, Type};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
@@ -397,6 +398,7 @@ struct Named {
 struct Composite {
     ident: Ident,
     serialize: bool,
+    compares: bool,
     /// Take the field declarations once, if a structured parameter needs a wire serializer.
     wire_fields: Option<Vec<(String, Ident, TokenStream2)>>,
 }
@@ -450,6 +452,10 @@ pub struct Types {
     dialect: Dialect,
     options: Options,
     jiff: bool,
+    /// Whether a duration is jiff's too ([`Features::sqlx_durations`]).
+    jiff_durations: bool,
+    /// The crates the project file asks for, for the error where one's feature is off.
+    codecs: RustCodecs,
     /// Each domain the statement's types are named by, with its base type's name.
     domains: BTreeMap<String, String>,
     span: Span,
@@ -466,6 +472,8 @@ pub struct Types {
     named: Vec<Named>,
     /// Whether every type written so far has a serde form, so the row can derive `Serialize`.
     pub serialize: bool,
+    /// Whether every type written so far has `==`, so the row can derive `PartialEq`.
+    pub compares: bool,
     vector_wire: bool,
     halfvec_wire: bool,
 }
@@ -476,8 +484,8 @@ impl Types {
     }
 
     pub(crate) fn with_features(dialect: Dialect, features: Features, domains: BTreeMap<String, String>, span: Span, shared: bool) -> Types {
-        let Features { options, jiff } = features;
-        Types { dialect, options, jiff, domains, span, shared, items: Vec::new(), shared_enums: Vec::new(), enums: HashMap::new(), composites: HashMap::new(), codec_wrappers: HashMap::new(), named: Vec::new(), serialize: true, vector_wire: false, halfvec_wire: false }
+        let Features { options, jiff, sqlx_durations, codecs } = features;
+        Types { dialect, options, jiff, jiff_durations: jiff && !sqlx_durations, codecs, domains, span, shared, items: Vec::new(), shared_enums: Vec::new(), enums: HashMap::new(), composites: HashMap::new(), codec_wrappers: HashMap::new(), named: Vec::new(), serialize: true, compares: true, vector_wire: false, halfvec_wire: false }
     }
 
     /// The items, each named: a name another item, `Row`, `Params`, `Query` or one of `taken` (the
@@ -525,13 +533,13 @@ impl Types {
     /// A parameter's Rust type, `Option` where it may be null; text is borrowed, a `&'a str`.
     pub fn param(&mut self, t: &Type, nullable: bool, label: &str) -> syn::Result<(Shape, bool)> {
         // Whether the row derives `Serialize` turns on its columns alone.
-        let serialize = self.serialize;
+        let (serialize, compares) = (self.serialize, self.compares);
         let (shape, borrowed) = if self.is_string(t) {
             (Shape::Leaf { ty: quote!(&'a str), leaf: Leaf::Plain, enumeration: None }, true)
         } else {
             (self.param_value(t, label)?, false)
         };
-        self.serialize = serialize;
+        (self.serialize, self.compares) = (serialize, compares);
         Ok((if nullable { Shape::Option(Box::new(shape)) } else { shape }, borrowed))
     }
 
@@ -775,6 +783,12 @@ impl Types {
             Kind::DateTime(_) => self.date_type(label, quote!(NaiveDateTime), quote!(PrimitiveDateTime), quote!(civil::DateTime), Leaf::Exact)?,
             Kind::Instant(_) => self.date_type(label, quote!(DateTime<::reylo::sqlx::types::chrono::Utc>), quote!(OffsetDateTime), quote!(Timestamp), Leaf::Exact)?,
             // Its months, days and microseconds, as the server sends them.
+            Kind::Duration(_) if self.jiff_is_off() => return Err(self.no_dates(label)),
+            Kind::Duration(_) if self.jiff_durations => {
+                // Two spans can be one length, written in other units, so jiff compares none with `==`.
+                self.compares = false;
+                via_jiff(quote!(::reylo::__private::jiff::Span))
+            }
             Kind::Duration(_) => {
                 self.serialize = false;
                 (quote!(::reylo::sqlx::postgres::types::PgInterval), Leaf::Plain)
@@ -903,7 +917,14 @@ impl Types {
             Kind::Integer(_) => (quote!(i64), Leaf::Plain),
             Kind::Float(_) => (quote!(f64), Leaf::Plain),
             // One declared a date, which a CHECK keeps to text, is a date still.
-            Kind::String(_) => t.label.as_deref().filter(|_| at == Use::Column).and_then(|declared| self.sqlite_date(label, declared)).unwrap_or((quote!(::std::string::String), Leaf::Plain)),
+            Kind::String(_) => match t.label.as_deref().filter(|declared| at == Use::Column && sqlite_date_types(declared).is_some()) {
+                Some(declared) => match self.sqlite_date(label, declared) {
+                    Some(date) => date,
+                    None if self.codecs.dates.is_some() => return Err(self.no_dates(label)),
+                    None => (quote!(::std::string::String), Leaf::Plain),
+                },
+                None => (quote!(::std::string::String), Leaf::Plain),
+            },
             Kind::Enum(e) | Kind::Literal(e) => self.sqlite(&e.ty, place, at)?,
             Kind::Bytes(_) => (quote!(::std::vec::Vec<u8>), Leaf::Plain),
             Kind::Json(j) => self.json_column(j, place)?,
@@ -1006,6 +1027,8 @@ impl Types {
             Kind::DateTime(_) => self.date_type(label, quote!(NaiveDateTime), quote!(PrimitiveDateTime), quote!(civil::DateTime), Leaf::Plain)?,
             Kind::Instant(_) => self.date_type(label, quote!(DateTime<::reylo::sqlx::types::chrono::Utc>), quote!(OffsetDateTime), quote!(Timestamp), Leaf::Plain)?,
             // A TIME is a signed duration up to 838 hours.
+            Kind::Duration(_) if self.jiff_is_off() => return Err(self.no_dates(label)),
+            Kind::Duration(_) if self.jiff_durations => via_jiff(quote!(::reylo::__private::jiff::SignedDuration)),
             Kind::Duration(_) => {
                 self.serialize = false;
                 (quote!(::reylo::sqlx::mysql::types::MySqlTime), Leaf::Plain)
@@ -1110,18 +1133,20 @@ impl Types {
         let key = Self::composite_key(t, s);
         if let Some(composite) = self.composites.get(&key) {
             self.serialize &= composite.serialize;
+            self.compares &= composite.compares;
             return Ok(composite.ident.clone());
         }
         if let Some(p) = s.patterns.first() {
             return Err(syn::Error::new(self.span, format!("{label} has a pattern field {:?}, which no Rust struct field names", p.pattern)));
         }
-        let parent_serialize = self.serialize;
-        self.serialize = true;
+        let (parent_serialize, parent_compares) = (self.serialize, self.compares);
+        (self.serialize, self.compares) = (true, true);
         let mut seen: HashMap<String, String> = HashMap::new();
         let mut decl_fields = Vec::with_capacity(s.fields.len());
         let mut bin_reads = Vec::with_capacity(s.fields.len());
         let mut text_reads = Vec::with_capacity(s.fields.len());
         let mut enc_writes = Vec::with_capacity(s.fields.len());
+        let mut order = Vec::with_capacity(s.fields.len());
         let mut init_fields = Vec::with_capacity(s.fields.len());
         for (idx, f) in s.fields.iter().enumerate() {
             let field = json_key_ident(&f.name).ok_or_else(|| syn::Error::new(self.span, format!("{label}'s field {:?} is no Rust field name: rename it", f.name)))?;
@@ -1167,9 +1192,14 @@ impl Types {
             let enc_val = self.pg_composite_encode_field(&f.ty, &shape, quote!(&self.#field));
             enc_writes.push(quote!(enc.encode(#enc_val)?;));
             init_fields.push(quote!(#field: #local));
+            let key = &f.name;
+            order.push(match shape.innermost() {
+                (inner, Leaf::Composite) => quote!((#key, ::core::option::Option::Some(&<#inner>::__REYLO_FIELDS))),
+                _ => quote!((#key, ::core::option::Option::None)),
+            });
         }
-        let comp_serialize = self.serialize;
-        self.serialize = parent_serialize && comp_serialize;
+        let (comp_serialize, comp_compares) = (self.serialize, self.compares);
+        (self.serialize, self.compares) = (parent_serialize && comp_serialize, parent_compares && comp_compares);
 
         // A subquery whole-row is labeled `"record"` (anonymous, OID 2249); named composites and
         // table rows carry their schema-qualified SQL name.
@@ -1206,6 +1236,7 @@ impl Types {
                 }
             })
             .collect();
+        let compares_derive = comp_compares.then(|| quote!(#[derive(::core::cmp::PartialEq)]));
         let serialize_derive = comp_serialize.then(|| quote!(#[derive(::reylo::serde::Serialize)] #[serde(crate = "::reylo::serde")]));
 
         let type_impls = match named_sql {
@@ -1261,9 +1292,13 @@ impl Types {
         };
 
         self.items.push(quote! {
-            #[derive(::core::fmt::Debug, ::core::clone::Clone, ::core::cmp::PartialEq)]
+            #[derive(::core::fmt::Debug, ::core::clone::Clone)]
+            #compares_derive
             #serialize_derive
             pub struct #ident { #(#fields_tokens,)* }
+            impl #ident {
+                const __REYLO_FIELDS: ::reylo::__private::PgFields = ::reylo::__private::PgFields(&[#(#order),*]);
+            }
             #type_impls
             impl ::reylo::__private::PgBinary for #ident {
                 #[allow(unused_mut, unused_variables)]
@@ -1277,7 +1312,11 @@ impl Types {
                 #[allow(unused_mut, unused_variables)]
                 fn decode(value: ::reylo::sqlx::postgres::PgValueRef<'r>) -> ::core::result::Result<Self, ::reylo::sqlx::error::BoxDynError> {
                     match value.format() {
-                        ::reylo::sqlx::postgres::PgValueFormat::Binary => <Self as ::reylo::__private::PgBinary>::decode_pg_binary(value.as_bytes()?, 0),
+                        ::reylo::sqlx::postgres::PgValueFormat::Binary => {
+                            ::reylo::__private::same_fields(&::reylo::sqlx::ValueRef::type_info(&value), &Self::__REYLO_FIELDS)?;
+                            <Self as ::reylo::__private::PgBinary>::decode_pg_binary(value.as_bytes()?, 0)
+                        }
+                        // sqlx gives a value inside a text array or row no type to read the names of.
                         ::reylo::sqlx::postgres::PgValueFormat::Text => {
                             let mut dec = ::reylo::sqlx::postgres::types::PgRecordDecoder::new(value)?;
                             #(#text_reads)*
@@ -1296,7 +1335,7 @@ impl Types {
                 }
             }
         });
-        self.composites.insert(key, Composite { ident: ident.clone(), serialize: comp_serialize, wire_fields: Some(decl_fields) });
+        self.composites.insert(key, Composite { ident: ident.clone(), serialize: comp_serialize, compares: comp_compares, wire_fields: Some(decl_fields) });
         Ok(ident)
     }
 
@@ -1565,6 +1604,7 @@ impl Types {
             return Err(syn::Error::new(self.span, format!("{label} has a pattern field {:?}, which no Rust struct field names", p.pattern)));
         }
         let mut seen: HashMap<String, String> = HashMap::new();
+        let parent_compares = std::mem::replace(&mut self.compares, true);
         let mut fields = Vec::with_capacity(s.fields.len());
         for f in &s.fields {
             let field = json_key_ident(&f.name).ok_or_else(|| syn::Error::new(self.span, format!("{label}'s member {:?} is no Rust field name: rename it", f.name)))?;
@@ -1591,8 +1631,11 @@ impl Types {
         }
         let base = names::type_name(label);
         let ident = self.name(base.clone(), format!("{base}Input"));
+        let compares = self.compares.then(|| quote!(#[derive(::core::cmp::PartialEq)]));
+        self.compares &= parent_compares;
         self.items.push(quote!(
-            #[derive(::core::fmt::Debug, ::core::clone::Clone, ::core::cmp::PartialEq, ::reylo::serde::Serialize)]
+            #[derive(::core::fmt::Debug, ::core::clone::Clone, ::reylo::serde::Serialize)]
+            #compares
             #[serde(crate = "::reylo::serde")]
             pub struct #ident { #(#fields,)* }
         ));
@@ -1863,7 +1906,7 @@ impl Types {
         match self.options.decimals {
             Some(Decimals::RustDecimal) => Ok(quote!(::reylo::sqlx::types::Decimal)),
             Some(Decimals::BigDecimal) => Ok(quote!(::reylo::sqlx::types::BigDecimal)),
-            None => Err(syn::Error::new(self.span, format!("{label} is a decimal: enable reylo's rust_decimal or bigdecimal feature"))),
+            None => Err(self.off(label, "a decimal", "decimal", self.codecs.decimal.map(|c| c.name()), "rust_decimal or bigdecimal")),
         }
     }
 
@@ -1885,7 +1928,7 @@ impl Types {
                 Ok(quote!(::reylo::sqlx::types::ipnetwork::IpNetwork))
             }
             Some(Networks::IpNet) => Ok(quote!(::reylo::sqlx::types::ipnet::IpNet)),
-            None => Err(syn::Error::new(self.span, format!("{label} is a network address: enable reylo's ipnetwork or ipnet feature"))),
+            None => Err(self.off(label, "a network address", "inet", self.codecs.inet.map(|c| c.name()), "ipnetwork or ipnet")),
         }
     }
 
@@ -1927,8 +1970,23 @@ impl Types {
         }
     }
 
+    /// Whether the project file asks for jiff's types and its feature is off: jiff alone has a type for a
+    /// duration, which any other library leaves to sqlx.
+    fn jiff_is_off(&self) -> bool {
+        self.codecs.dates == Some(RustDates::Jiff) && !self.jiff
+    }
+
     fn no_dates(&self, label: &str) -> syn::Error {
-        syn::Error::new(self.span, format!("{label} is a date or time: enable reylo's jiff, time or chrono feature"))
+        self.off(label, "a date or time", "dates", self.codecs.dates.map(|c| c.name()), "jiff, time or chrono")
+    }
+
+    /// A value whose crate no feature turns on: which feature to enable, the one the project file's
+    /// `rust.codecs` names alone where it names one.
+    fn off(&self, label: &str, what: &str, family: &str, asked: Option<&str>, any: &str) -> syn::Error {
+        syn::Error::new(self.span, match asked {
+            Some(krate) => format!("{label} is {what}, which the project file reads as {krate}'s (rust.codecs.{family}): enable reylo's {krate} feature"),
+            None => format!("{label} is {what}: enable reylo's {any} feature"),
+        })
     }
 
     /// A value SQLite stores as any kind, whatever its column is declared, with the casts to what one
@@ -1962,7 +2020,7 @@ impl Types {
             // An insert takes a member of its column's affinity alone, which a select's need not have.
             Use::StructField => format!("; an insert selects such rows, as `insert into t ({written}) select {written} from :rows::rows({written} …)`"),
             // Reached for a date column only where no feature reads it ([`Types::sqlite_date`]).
-            Use::Column if sqlite_date_types(declared).is_some() => "; reylo's jiff, chrono or time feature reads its text with no cast".to_string(),
+            Use::Column if sqlite_date_types(declared).is_some() => format!("; reylo's {} feature reads its text with no cast", self.codecs.dates.map_or("jiff, chrono or time", |c| c.name())),
             Use::Column if name == "UUID" => "; reylo's uuid feature reads either with no cast".to_string(),
             Use::Param if name == "UUID" => "; a `check (typeof(…) = 'blob')` on the column types it with no cast".to_string(),
             _ => String::new(),
@@ -2606,7 +2664,7 @@ mod tests {
     #[test]
     fn dates_are_jiffs_types_behind_its_feature_read_and_bound_through_its_codec() {
         use reylo_engine_core::types::{RangeType, Slot, TimeType};
-        let jiff = Features { options: Options { dates: Some(Dates::Chrono), ..Options::default() }, jiff: true };
+        let jiff = Features { jiff: true, ..Options::default().into() };
         let normal = |t: TokenStream2| t.to_string().replace(' ', "");
         let date = Type::new(Kind::Date(Default::default())).named("date");
         let time = Type::new(Kind::Time(TimeType::default())).named("time");
@@ -2624,6 +2682,34 @@ mod tests {
         }
         let mysql_instant = Type::new(Kind::Instant(Default::default())).named("timestamp");
         assert_eq!(column_with(Dialect::Mysql, jiff, &mysql_instant), Ok(("::reylo::__private::jiff::Timestamp".into(), true)));
+
+        // An interval's months, days and time are a span's, and a MySQL TIME's hours a duration's. jiff
+        // gives a span no `==`, and a row that holds one goes without.
+        let interval = Type::new(Kind::Duration(reylo_engine_core::types::DurationType { max: None, tick: None, infinity: false }));
+        assert_eq!(column_with(Dialect::Postgres, jiff, &interval.clone().named("interval")), Ok(("::reylo::__private::jiff::Span".into(), true)));
+        assert_eq!(column_with(Dialect::Mysql, jiff, &interval.clone().named("time")), Ok(("::reylo::__private::jiff::SignedDuration".into(), true)));
+        assert_eq!(column_with(Dialect::Postgres, Options::default(), &interval.clone().named("interval")), Ok(("::reylo::sqlx::postgres::types::PgInterval".into(), false)));
+        // Where another crate in the build turned jiff on, the durations of one that asks for no date library
+        // stay what they are when it is built alone.
+        let siblings = Features { sqlx_durations: true, ..jiff };
+        assert_eq!(column_with(Dialect::Postgres, siblings, &interval.clone().named("interval")), Ok(("::reylo::sqlx::postgres::types::PgInterval".into(), false)));
+        assert_eq!(column_with(Dialect::Mysql, siblings, &interval.clone().named("time")), Ok(("::reylo::sqlx::mysql::types::MySqlTime".into(), false)));
+        assert_eq!(column_with(Dialect::Postgres, siblings, &instant), column_with(Dialect::Postgres, jiff, &instant));
+        // A library asked for whose feature is off is never swapped for sqlx's own type, or for text.
+        let asked = |dates| Features { codecs: RustCodecs { dates: Some(dates), ..Default::default() }, ..Options::default().into() };
+        let text = Type::string().named("DATE");
+        for (dialect, t) in [(Dialect::Postgres, interval.clone().named("interval")), (Dialect::Mysql, interval.clone().named("time")), (Dialect::Sqlite, text.clone())] {
+            assert!(column_with(dialect, asked(RustDates::Jiff), &t).unwrap_err().ends_with("enable reylo's jiff feature"), "{dialect:?}");
+        }
+        assert_eq!(column_with(Dialect::Postgres, asked(RustDates::Chrono), &interval.clone().named("interval")), Ok(("::reylo::sqlx::postgres::types::PgInterval".into(), false)));
+        assert_eq!(column_with(Dialect::Sqlite, Options::default(), &text).unwrap().0, "::std::string::String");
+        for (t, compares) in [(&instant, true), (&interval.named("interval"), false)] {
+            let mut types = Types::with_features(Dialect::Postgres, jiff, BTreeMap::new(), Span::call_site(), false);
+            types.param(t, false, "p").unwrap();
+            assert!(types.compares);
+            types.column(t, false, "c").unwrap();
+            assert_eq!(types.compares, compares);
+        }
 
         // A column decodes through the codec, and a parameter, an array's elements included, binds through it.
         let mut types = Types::with_features(Dialect::Postgres, jiff, BTreeMap::new(), Span::call_site(), false);
@@ -2889,7 +2975,7 @@ mod tests {
     #[test]
     fn a_sqlite_column_declared_a_date_is_the_date_feature_s_type_and_a_parameter_is_not() {
         let declared = |name: &str| Type::union(vec![Type::integer(64), Type::double(), Type::string()]).named(name);
-        let types = |dates: Option<Dates>, jiff: bool| Types::with_features(Dialect::Sqlite, Features { options: Options { dates, ..Default::default() }, jiff }, BTreeMap::new(), Span::call_site(), false);
+        let types = |dates: Option<Dates>, jiff: bool| Types::with_features(Dialect::Sqlite, Features { options: Options { dates, ..Default::default() }, jiff, ..Default::default() }, BTreeMap::new(), Span::call_site(), false);
         for (names, chrono, time, jiff) in [
             (&["DATE", "date"][..], "NaiveDate", "Date", "civil::Date"),
             (&["TIME", "time(3)", "time without time zone"], "NaiveTime", "Time", "civil::Time"),

@@ -108,6 +108,12 @@ pub struct Project {
 /// command's analyses alone (`reylo_migrate::commands::ANALYSIS_URL`).
 pub const ANALYSIS_URL: &str = "REYLO_ANALYSIS_URL";
 
+/// What a build with the switch `name` on ([`Project::offline`]) says of a statement `cache` holds no analysis of.
+#[doc(hidden)]
+pub fn missing_offline(name: &str, cache: &str) -> String {
+    format!("Offline ({name} in the environment), and {cache} has no analysis of this statement: build once where the database can be reached, with offline builds off")
+}
+
 /// Whether `dir` is the home directory, `HOME` (`USERPROFILE` on Windows), as written or with its links resolved, since the working directory has them resolved.
 pub fn is_home(dir: &Path, env: &HashMap<String, String>) -> bool {
     let home = env.get(if cfg!(windows) { "USERPROFILE" } else { "HOME" }).filter(|h| !h.is_empty()).map(PathBuf::from);
@@ -166,6 +172,21 @@ fn searched<'a>(from: &'a Path, env: &HashMap<String, String>) -> Vec<&'a Path> 
 /// The nearest directory at or above `from` with configuration of its own ([`OWN_CONFIG`]).
 pub fn configured_dir(from: &Path, env: &HashMap<String, String>) -> Option<PathBuf> {
     searched(from, env).pop().filter(|dir| configured(dir)).map(Path::to_path_buf)
+}
+
+/// Every path whose being there or not decides which project `from` belongs to ([`project_dir`]) and
+/// its package, whether or not it is there now: a host that keeps a project keeps it while each is as it
+/// was, and the project file and the env files it read ([`Project::file`], [`Project::env_files`]) too.
+#[doc(hidden)]
+pub fn deciding(from: &Path, env: &HashMap<String, String>) -> Vec<PathBuf> {
+    let mut paths: Vec<PathBuf> = searched(from, env).into_iter().flat_map(|dir| MANIFESTS.iter().chain(OWN_CONFIG).map(move |name| dir.join(name))).collect();
+    for dir in ancestors(from, env) {
+        paths.extend(MANIFESTS.iter().map(|name| dir.join(name)));
+        if is_package(dir) {
+            break;
+        }
+    }
+    paths
 }
 
 /// The directory whose project `from` belongs to: the nearest one with configuration of its own
@@ -384,6 +405,21 @@ impl Project {
         Ok(Project { file, root, package, cwd: cwd.to_path_buf(), config, migrate_allow, env_files, env_file_values, markers, env })
     }
 
+    /// Whether the database URL of `other` is this project's: the same settings and env files, and the
+    /// same values for the variables the URL names. What else a command in `direct_url` may read is
+    /// not compared.
+    #[doc(hidden)]
+    pub fn same_url(&self, other: &Project) -> bool {
+        let named = |project: &Project| substitute::substitute(project.config.direct_url.as_deref().unwrap_or("${DATABASE_URL}"), &|name| project.found(name).map(|(value, _)| value));
+        self.file == other.file && self.config == other.config && self.env_files == other.env_files && self.env_file_values == other.env_file_values && named(self) == named(other)
+    }
+
+    /// The process's environment the project was read with.
+    #[doc(hidden)]
+    pub fn environment(&self) -> &HashMap<String, String> {
+        &self.env
+    }
+
     /// The `.env` files the project reads, in the order a variable is looked up in them.
     pub fn env_files(&self) -> &[PathBuf] {
         &self.env_files
@@ -441,6 +477,35 @@ impl Project {
             Some("1") => Ok(true),
             _ => Err("REYLO_REQUIRE_LIVE must be 0 or 1.".into()),
         }
+    }
+
+    /// Which of `names`, the switches for a build that reads `reylo/.cache/` alone and never the
+    /// database, is on: the first that isn't empty decides, on where it is 1, or true in any case.
+    /// Only the process environment sets one: a project may commit sqlx's in its `.env` file, and
+    /// Cargo doesn't track edits to that file for macros. A dry run's shadow is read whatever they
+    /// say. A caller given a URL of its own never asks.
+    #[doc(hidden)]
+    pub fn offline(&self, names: &[&'static str]) -> Result<Option<&'static str>, String> {
+        let set = |name: &str| self.env.get(name).filter(|value| !value.is_empty());
+        if set(ANALYSIS_URL).is_some() {
+            return Ok(None);
+        }
+        let on = names.iter().find_map(|name| Some((*name, set(name)?))).filter(|(_, value)| *value == "1" || value.eq_ignore_ascii_case("true"));
+        match on {
+            Some((name, _)) if self.require_live()? => Err(format!("REYLO_REQUIRE_LIVE=1 conflicts with {name}: unset the offline switch to check the database.")),
+            on => Ok(on.map(|(name, _)| name)),
+        }
+    }
+
+    /// The dialect the type check's URL names, where its scheme takes no command to know, for a
+    /// build that leaves the URL unread ([`Project::offline`]).
+    #[doc(hidden)]
+    pub fn unread_dialect(&self) -> Option<Dialect> {
+        let url = match &self.config.direct_url {
+            Some(written) => self.substitute(written, &mut Vec::new(), &mut Vec::new()),
+            None => self.found("DATABASE_URL")?.0,
+        };
+        dialect_of(&url)
     }
 
     /// Whether `direct_url` runs a command, which [`Project::type_check_url`] runs again when the
@@ -1186,6 +1251,35 @@ mod tests {
         let copies: Vec<String> = (0..NESTED_COMMANDS).map(|n| format!("direct_url /copy-{n}/.reylo.yaml")).collect();
         assert!(inside(&copies[1..], false).command_env("direct_url").is_ok());
         assert_eq!(inside(&copies, false).command_env("direct_url").unwrap_err(), TOO_DEEP);
+        std::fs::remove_dir_all(&dir).unwrap();
+    }
+
+    #[test]
+    fn the_first_offline_switch_with_a_value_decides() {
+        let dir = std::env::temp_dir().join(format!("reylo-offline-{}", std::process::id()));
+        std::fs::create_dir_all(&dir).unwrap();
+        // An env file sets neither.
+        std::fs::write(dir.join(".env"), "REYLO_OFFLINE=1\nSQLX_OFFLINE=1\n").unwrap();
+        let names = ["REYLO_OFFLINE", "SQLX_OFFLINE"];
+        let offline = |own: &str, alias: &str, more: &[(&str, &str)]| {
+            let env = [("REYLO_OFFLINE", own), ("SQLX_OFFLINE", alias)].iter().chain(more).map(|(k, v)| (k.to_string(), v.to_string())).collect();
+            Project::resolve(&dir, env).unwrap().offline(&names)
+        };
+        for (own, alias, expected) in [
+            ("TRUE", "false", Some("REYLO_OFFLINE")),
+            ("1", "", Some("REYLO_OFFLINE")),
+            ("", "True", Some("SQLX_OFFLINE")),
+            ("false", "true", None),
+            ("0", "1", None),
+            ("", "yes", None),
+            ("", "", None),
+        ] {
+            assert_eq!(offline(own, alias, &[]), Ok(expected), "{own:?} {alias:?}");
+        }
+        let live = ("REYLO_REQUIRE_LIVE", "1");
+        assert!(offline("", "1", &[live]).unwrap_err().starts_with("REYLO_REQUIRE_LIVE=1 conflicts with SQLX_OFFLINE"));
+        assert_eq!(offline("0", "1", &[live]), Ok(None));
+        assert_eq!(offline("1", "", &[live, (ANALYSIS_URL, "postgres://u@prod/shadow")]), Ok(None));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 

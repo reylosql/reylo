@@ -112,7 +112,7 @@ test("the migration commands and reylo run are the binary's, with their output a
   const other = join(root, "other.db");
   // A SQLite file that isn't there is refused, never made, as the migrations' commands refuse it.
   const absent = reylo(root, ["run", `--url=sqlite:${other}`, "create table here (id integer)"]);
-  assert.equal(absent.status, 1);
+  assert.equal(absent.status, 2);
   assert.match(absent.out + absent.err, /There's no SQLite database at /);
   assert.ok(!existsSync(other));
   new DatabaseSync(other).close();
@@ -552,14 +552,14 @@ test("reylo generate runs the generators .reylo.yaml configures, and each built-
   assert.match(help.out, /\n {4}queries: \[reylo, generate:typescript, src\/queries, --out, src\/queries\.ts\]\n/);
   const bare = reylo(project(), ["generate"]);
   assert.equal(bare.status, 2);
-  assert.match(bare.err, /^reylo generate: no generators configured under `generators:` in .*; run reylo generate:typescript, reylo generate:rust-sqlx or reylo generate:blood, or pass -- <command>/);
+  assert.match(bare.err, /^reylo generate: no generators configured under `generators:` in .*; run reylo generate:typescript or reylo generate:rust-sqlx, or pass -- <command>/);
   const unknown = reylo(project(), ["generate", "-g", "kotlin"]);
   assert.equal(unknown.status, 2);
   assert.equal(unknown.err, "reylo generate: no generator kotlin: use a name configured under `generators:` in .reylo.yaml (reylo generate --help)\n");
   // The spellings before each built-in was its own command say what replaced them.
   const oldTs = reylo(project(), ["generate", "typescript", ".", "--out", "q.ts"]);
   assert.equal(oldTs.status, 2);
-  assert.match(oldTs.err, /--out is a flag of reylo generate:typescript, reylo generate:rust-sqlx and reylo generate:blood/);
+  assert.match(oldTs.err, /--out is a flag of reylo generate:typescript and reylo generate:rust-sqlx/);
   const positional = reylo(project(), ["generate", "typescript", "."]);
   assert.equal(positional.status, 2);
   assert.match(positional.err, /`reylo generate typescript` is now `reylo generate:typescript`/);
@@ -578,7 +578,7 @@ test("reylo generate runs the generators .reylo.yaml configures, and each built-
   assert.equal(rust.err, "reylo generate:rust-sqlx: name the file to write with --out, as --out src/queries.rs (reylo generate:rust-sqlx --help)\n");
   const kotlin = reylo(project(), ["generate:kotlin"]);
   assert.equal(kotlin.status, 2);
-  assert.equal(kotlin.err, "reylo: unknown command reylo generate:kotlin: the built-in generators are reylo generate:typescript, reylo generate:rust-sqlx and reylo generate:blood\n");
+  assert.equal(kotlin.err, "reylo: unknown command reylo generate:kotlin: the built-in generators are reylo generate:typescript and reylo generate:rust-sqlx\n");
 });
 
 test("reylo play is the playground's server, in JavaScript", () => {

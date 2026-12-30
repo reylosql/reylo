@@ -3,8 +3,10 @@
 //! and a macro's says too much: Cargo builds one `reylo-macros` for every crate in the build, with the
 //! features of them all.
 
+use crate::analysis::{version, Version};
 use crate::{Enabled, Overrides};
 use proc_macro2::Span;
+use reylo_engine_core::config::RustCodecs;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
@@ -42,8 +44,9 @@ impl TargetFeatures {
         Self { known, possible: None }
     }
 
-    pub(crate) fn module(self, dialect: crate::Dialect, analysis: &Value, shared: bool) -> Result<crate::Generated, String> {
-        let render = |enabled: Enabled| enabled.features(enabled).module(dialect, analysis, Span::call_site(), &Overrides::default(), shared).map_err(|e| e.to_string());
+    /// A statement's module, in the crates its project's `rust.codecs` picks among those enabled.
+    pub(crate) fn module(self, dialect: crate::Dialect, analysis: &Value, codecs: RustCodecs, shared: bool) -> Result<crate::Generated, String> {
+        let render = |enabled: Enabled| enabled.features(enabled, codecs).module(dialect, analysis, Span::call_site(), &Overrides::default(), shared).map_err(|e| e.to_string());
         let result = render(self.known);
         if let Some(possible) = self.possible {
             let same = match (&result, render(possible)) {
@@ -190,8 +193,8 @@ fn package_in<'m>(metadata: &'m Value, manifest: &Path) -> Option<&'m Value> {
     metadata["packages"].as_array().into_iter().flatten().find(|p| p["manifest_path"].as_str().is_some_and(same))
 }
 
-/// How long a manifest's features are kept: rust-analyzer's macro server outlives an edit to one.
-const OWN_TTL: Duration = Duration::from_secs(10);
+/// How long to go without asking cargo again of a manifest it couldn't read.
+const UNREAD_TTL: Duration = Duration::from_secs(10);
 
 /// The crates a manifest turns on in `reylo`, and those it may: through one of the package's own
 /// features, whose state no macro is told, or for some build targets.
@@ -214,58 +217,77 @@ impl Asked {
 pub struct Own {
     normal: Asked,
     development: Asked,
+    /// Of the build script's own code.
+    build: Asked,
     /// The manifests that say so, the package's and its workspace's, for Cargo to watch: it doesn't count
     /// the features a package asks of a dependency among the package's own inputs.
     pub manifests: Vec<PathBuf>,
 }
 
 impl Own {
+    /// Whether the package may turn on a date library itself for the code in `file`. One whose manifest
+    /// cargo can't read may.
+    pub fn dates(&self, package: &Path, file: Option<&Path>) -> bool {
+        let asked: &[Asked] = if place(package, file).as_deref() == Some("build.rs") { &[self.build] } else { &[self.normal, self.development] };
+        self.manifests.is_empty() || asked.iter().any(|asked| asked.known.or(asked.possible).dates())
+    }
+
     /// The crates the manifest turns on for the code in `file`, in a build that has `on`. A family is left
     /// out where the manifest alone doesn't settle its crate ([`Asked::settled`]).
     pub fn features(&self, package: &Path, file: Option<&Path>, on: Enabled) -> Enabled {
         let (normal, development) = (self.normal.settled(on), self.development.settled(on));
-        let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-        let file = file.map(real).and_then(|f| f.strip_prefix(real(package)).ok()?.iter().next()?.to_str().map(String::from));
-        match file.as_deref() {
+        match place(package, file).as_deref() {
             Some("tests" | "benches" | "examples") => development,
-            // Built with the build-dependencies' features, which are read for no statement here.
-            Some("build.rs") => Enabled::default(),
+            Some("build.rs") => self.build.settled(on),
             // A unit test in src/ may name a crate only the dev-dependencies turn on.
             _ => normal.filled(development),
         }
     }
 }
 
+/// The first part of `file`'s path in the package: `src`, `tests`, `build.rs`.
+fn place(package: &Path, file: Option<&Path>) -> Option<String> {
+    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
+    real(file?).strip_prefix(real(package)).ok()?.iter().next()?.to_str().map(String::from)
+}
+
 /// What the manifest of the package at `package` says ([`Own`]), for a macro, whose own features are the
-/// whole build's; nothing where cargo can't read it.
+/// whole build's; nothing where cargo can't read it. Kept while the manifests that say so are as they were.
 pub fn own(package: &Path) -> Own {
-    static OWN: Mutex<Vec<(PathBuf, Instant, Own)>> = Mutex::new(Vec::new());
+    static OWN: Mutex<Vec<(PathBuf, Instant, Vec<Version>, Own)>> = Mutex::new(Vec::new());
     let mut held = OWN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    held.retain(|(_, at, _)| at.elapsed() < OWN_TTL);
-    if let Some((_, _, own)) = held.iter().find(|(dir, _, _)| dir == package) {
+    held.retain(|(dir, at, was, own)| dir != package || if own.manifests.is_empty() { at.elapsed() < UNREAD_TTL } else { own.manifests.iter().map(|path| version(path)).eq(was.iter().copied()) });
+    if let Some((_, _, _, own)) = held.iter().find(|(dir, _, _, _)| dir == package) {
         return own.clone();
     }
+    // As they were before the read, so that one edited while cargo reads it is read again.
+    let before: BTreeMap<PathBuf, Version> = package.ancestors().map(|dir| dir.join("Cargo.toml")).map(|path| { let was = version(&path); (path, was) }).collect();
     let own = read_own(&package.join("Cargo.toml")).unwrap_or_default();
-    held.push((package.to_path_buf(), Instant::now(), own.clone()));
+    let versions = own.manifests.iter().map(|path| before.get(path).copied().unwrap_or_else(|| version(path))).collect();
+    held.push((package.to_path_buf(), Instant::now(), versions, own.clone()));
     own
 }
 
 fn read_own(manifest: &Path) -> Option<Own> {
     let metadata = cargo_metadata(manifest)?;
-    let (normal, development) = asked_features(package_in(&metadata, manifest)?);
+    let own = asked_features(package_in(&metadata, manifest)?);
     let root = metadata["workspace_root"].as_str().map(|root| Path::new(root).join("Cargo.toml"));
     let mut manifests = vec![manifest.to_path_buf()];
     manifests.extend(root.filter(|root| root.canonicalize().ok() != manifest.canonicalize().ok()));
-    Some(Own { normal, development, manifests })
+    Some(Own { manifests, ..own })
 }
 
-fn asked_features(own: &Value) -> (Asked, Asked) {
-    let reylo: Vec<&Value> = own["dependencies"].as_array().into_iter().flatten().filter(|d| d["name"] == "reylo" && d["kind"] != "build").collect();
-    let forwarded = forwarded_features(own, &reylo);
-    // Without the platform, which cargo would have to be asked for beside the build it is running.
-    let (normal, development) = declared_features(own, false, reylo, None);
-    let asked = |target: TargetFeatures| Asked { known: target.known, possible: target.possible.unwrap_or_default().or(forwarded) };
-    (asked(normal), asked(development))
+fn asked_features(own: &Value) -> Own {
+    let (build, reylo): (Vec<&Value>, Vec<&Value>) = own["dependencies"].as_array().into_iter().flatten().filter(|d| d["name"] == "reylo").partition(|d| d["kind"] == "build");
+    let asked = |reylo: Vec<&Value>| {
+        let forwarded = forwarded_features(own, &reylo);
+        // Without the platform, which cargo would have to be asked for beside the build it is running.
+        let (normal, development) = declared_features(own, false, reylo, None);
+        let asked = |target: TargetFeatures| Asked { known: target.known, possible: target.possible.unwrap_or_default().or(forwarded) };
+        (asked(normal), asked(development))
+    };
+    let (normal, development) = asked(reylo);
+    Own { normal, development, build: asked(build).0, manifests: Vec::new() }
 }
 
 /// `cargo metadata` of the workspace `manifest` is in, without its dependencies' own: the cargo
@@ -291,10 +313,9 @@ mod tests {
 
     /// What a macro in `file` uses in a crate whose manifest is `own`, in a build whose crates turn on `build`.
     fn used_in(file: &str, own: &serde_json::Value, build: &[&str]) -> Features {
-        let (normal, development) = asked_features(own);
-        let own = Own { normal, development, manifests: Vec::new() };
+        let own = asked_features(own);
         let on = Enabled::named(build);
-        on.features(own.features(Path::new("/app"), Some(&Path::new("/app").join(file)), on))
+        on.features(own.features(Path::new("/app"), Some(&Path::new("/app").join(file)), on), RustCodecs::default())
     }
 
     fn used(own: &serde_json::Value, build: &[&str]) -> Features {
@@ -320,9 +341,43 @@ mod tests {
         // A crate that turns on none of a family takes what the build has, as before.
         assert!(used(&package(&["postgres"], none), ALL).jiff);
         // No manifest to read, as outside Cargo.
-        assert!(Enabled::named(ALL).features(Own::default().features(Path::new("/app"), None, Enabled::named(ALL))).jiff);
+        assert!(Enabled::named(ALL).features(Own::default().features(Path::new("/app"), None, Enabled::named(ALL)), RustCodecs::default()).jiff);
         // One crate of each family is nothing to settle, so no manifest is read.
         assert!(Enabled::named(ALL).ambiguous() && !Enabled::named(&["jiff", "bigdecimal", "ipnet", "uuid"]).ambiguous());
+    }
+
+    #[test]
+    fn a_crate_that_asks_for_no_date_library_is_told_from_one_that_may() {
+        let dates_in = |file: &str, own: &serde_json::Value| Own { manifests: vec!["Cargo.toml".into()], ..asked_features(own) }.dates(Path::new("/app"), Some(&Path::new("/app").join(file)));
+        let dates = |own: serde_json::Value| dates_in("src/main.rs", &own);
+        let none = serde_json::json!({});
+        assert!(!dates(package(&["postgres", "rust_decimal"], none.clone())));
+        assert!(dates(package(&["jiff"], none.clone())) && dates(package(&["time"], none)));
+        assert!(dates(package(&["postgres"], serde_json::json!({ "modern": ["reylo/jiff"] }))));
+        assert!(Own::default().dates(Path::new("/app"), None));
+        // A build script's code is built with the build-dependencies, and no other code is.
+        let build = |features: &[&str]| serde_json::json!({ "dependencies": [{ "name": "reylo", "kind": null, "features": ["postgres"] }, { "name": "reylo", "kind": "build", "features": features }] });
+        assert!(dates_in("build.rs", &build(&["jiff"])) && !dates_in("src/main.rs", &build(&["jiff"])) && !dates_in("build.rs", &build(&["postgres"])));
+        let jiff = Enabled::named(&["jiff", "uuid"]);
+        assert!(jiff.needs_own(true) && !jiff.needs_own(false) && !Enabled::named(&["chrono"]).needs_own(true));
+        // In a parameter's array, and in none of a statement's.
+        assert!(crate::holds_duration(&serde_json::json!({ "params": [{ "type": { "kind": "array", "element": { "type": { "kind": "duration" } } } }] })));
+        assert!(!crate::holds_duration(&serde_json::json!({ "columns": [{ "name": "duration", "type": { "kind": "integer" } }] })));
+    }
+
+    #[test]
+    fn a_manifest_is_read_again_once_it_changes() {
+        let dir = std::env::temp_dir().join(format!("reylo-build-manifest-{}", std::process::id()));
+        std::fs::create_dir_all(dir.join("src")).unwrap();
+        std::fs::write(dir.join("src/lib.rs"), "").unwrap();
+        let on = Enabled::named(ALL);
+        for (library, dates) in [("chrono", Dates::Chrono), ("time", Dates::Time), ("chrono", Dates::Chrono)] {
+            std::fs::write(dir.join("Cargo.toml"), format!("[package]\nname = \"kept\"\nversion = \"0.0.0\"\nedition = \"2021\"\n[dependencies]\nreylo = {{ version = \"0\", features = [\"{library}\"] }}\n")).unwrap();
+            for _ in 0..2 {
+                assert_eq!(on.features(own(&dir).features(&dir, None, on), RustCodecs::default()).options.dates, Some(dates), "{library}");
+            }
+        }
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
@@ -341,15 +396,18 @@ mod tests {
     }
 
     #[test]
-    fn tests_use_the_dev_dependencies_crates_and_a_build_script_the_builds() {
+    fn tests_use_the_dev_dependencies_crates_and_a_build_script_the_build_dependencies() {
         let dev = |normal: &[&str]| serde_json::json!({ "dependencies": [
             { "name": "reylo", "kind": null, "features": normal },
-            { "name": "reylo", "kind": "dev", "features": ["chrono"] }
+            { "name": "reylo", "kind": "dev", "features": ["chrono"] },
+            { "name": "reylo", "kind": "build", "features": ["bigdecimal"] }
         ] });
         let time = dev(&["time"]);
         assert_eq!(used_in("src/lib.rs", &time, ALL).options.dates, Some(Dates::Time));
         assert_eq!(used_in("tests/dates.rs", &time, ALL).options.dates, Some(Dates::Chrono));
-        assert!(used_in("build.rs", &time, ALL).jiff);
+        // One that names no date library takes the build's.
+        let build = used_in("build.rs", &time, ALL);
+        assert_eq!((build.jiff, build.options.decimals), (true, Some(Decimals::BigDecimal)));
         // A unit test in src/, where only the dev-dependencies name a date library.
         assert_eq!(used_in("src/lib.rs", &dev(&["postgres"]), ALL).options.dates, Some(Dates::Chrono));
     }

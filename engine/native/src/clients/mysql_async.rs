@@ -239,6 +239,7 @@ impl AsyncAnswerer<Describe> for Answers<'_> {
                 // such a lock: the interruption is the server's, and says nothing of the statement
                 // either, so nothing is kept as its error.
                 Err(::mysql_async::Error::Server(e)) if e.code == QUERY_INTERRUPTED => Err(HostError::new(Kind::Transient, format!("The server interrupted the analysis of this statement: {} ({})", e.message, e.code)).code(e.code.to_string())),
+                Err(e @ ::mysql_async::Error::Server(_)) if lost(&e) => Err(failed(e, |m| format!("The server ended the session: {m}"))),
                 // Any other error that is not the statement's, as a deadlock, the server's memory, its
                 // limit on prepared statements or a Vitess tablet not serving: the next analysis asks again.
                 Err(::mysql_async::Error::Server(e)) if !server_errors::mysql(e.code, Some(&e.state), Some(&e.message)) => Err(HostError::new(Kind::Transient, format!("The server failed the analysis of this statement for a reason of its own, so run it again: {} ({})", e.message, e.code)).code(e.code.to_string())),
@@ -300,14 +301,20 @@ pub fn lock(e: &::mysql_async::Error) -> Option<HostError> {
 /// server never saw it, and goes on answering.
 pub fn failed(e: ::mysql_async::Error, worded: impl FnOnce(String) -> String) -> HostError {
     lock(&e).unwrap_or_else(|| match &e {
-        ::mysql_async::Error::Server(s) => HostError::new(Kind::Catalog, worded(message(&e))).code(s.code.to_string()),
+        ::mysql_async::Error::Server(s) => HostError::new(if lost(&e) { Kind::Ended } else { Kind::Catalog }, worded(message(&e))).code(s.code.to_string()),
         _ => HostError::new(if lost(&e) { Kind::Lost } else { Kind::Host }, worded(message(&e))),
     })
 }
 
-/// Whether `e` is the connection's: one that failed, or that the client had closed already.
-pub(crate) fn lost(e: &::mysql_async::Error) -> bool {
-    matches!(e, ::mysql_async::Error::Io(_) | ::mysql_async::Error::Driver(DriverError::ConnectionClosed))
+/// Whether `e` is the connection's: one that failed, or that the client had closed already; or the
+/// server's as it ends the session (`ER_SERVER_SHUTDOWN`, `ER_SESSION_WAS_KILLED`,
+/// `ER_CLIENT_INTERACTION_TIMEOUT`), or a proxy's that lost the server behind it
+/// (`CR_SERVER_GONE_ERROR`, `CR_SERVER_LOST`).
+pub fn lost(e: &::mysql_async::Error) -> bool {
+    match e {
+        ::mysql_async::Error::Server(s) => matches!(s.code, 1053 | 3169 | 4031 | 2006 | 2013),
+        e => matches!(e, ::mysql_async::Error::Io(_) | ::mysql_async::Error::Driver(DriverError::ConnectionClosed)),
+    }
 }
 
 /// A catalog query with its values written into the text: each `?` in turn, a string as every

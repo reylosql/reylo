@@ -405,6 +405,30 @@ Typed arrays and addresses turn into objects in JSON. To send one, spread the ar
 
 64-bit integers are always `bigint`, the only type that holds them exactly. For a `number`, cast in the query, as in `count(*)::int`.
 
+## `rust.codecs` (preview)
+
+The Rust library for each family of values, in results and parameters:
+
+`.reylo.yaml`:
+
+```yaml
+rust:
+  codecs:
+    dates: chrono  # or jiff, time
+    decimal: bigdecimal  # or rust_decimal
+    inet: ipnet  # or ipnetwork
+```
+
+Each family covers these types:
+
+| Family | Types |
+| --- | --- |
+| `dates` | dates, times, timestamps, and ranges of them, plus intervals with `jiff` |
+| `decimal` | `numeric` in Postgres, `DECIMAL` in MySQL |
+| `inet` | `inet` and `cidr` in Postgres |
+
+A library also needs its [feature](https://reylo.dev/docs/rust#install) in `Cargo.toml`. If the feature is off, a query that reads such a value fails to compile. Families you leave out use the library your crate turns on.
+
 ## `generators` (preview)
 
 Third-party code generators, run by [`reylo generate`](https://reylo.dev/docs/codegen). Map each name to a command and its arguments:

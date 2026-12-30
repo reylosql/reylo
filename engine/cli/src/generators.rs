@@ -224,9 +224,11 @@ fn available_generators(project: &Project) -> String {
     }
 }
 
-/// The built-in generators' commands, as `reylo generate:typescript or reylo generate:blood`.
+/// The built-in generators' commands, as `reylo generate:typescript or reylo generate:rust-sqlx`. Blood's
+/// has its own help, and is listed once its docs are.
 pub(crate) fn builtins(conjunction: &str) -> String {
-    let (last, others) = BUILTIN_GENERATORS.split_last().expect("a built-in generator");
+    let listed: Vec<_> = BUILTIN_GENERATORS.iter().filter(|name| **name != "blood").collect();
+    let (last, others) = listed.split_last().expect("a built-in generator");
     let commands: Vec<_> = others.iter().map(|name| format!("reylo generate:{name}")).collect();
     format!("{} {conjunction} reylo generate:{last}", commands.join(", "))
 }
@@ -372,11 +374,15 @@ async fn run_all(project: &Project, cwd: &Path, env: &HashMap<String, String>, u
     // NDJSON JSON-RPC 2.0 on stdio, with the analysis made when the first of those runs.
     let child_env = project.resolved_env();
     let root_str = project.root.to_string_lossy().into_owned();
-    let mut failed = false;
+    // The highest of the generators' codes: 2, a database that can't be reached, says more than 1.
+    let mut code = 0;
     let mut prepared: Option<Result<(DialectVersion, Vec<QueryEntry>, SchemaDescriptor), i32>> = None;
     for target in selected {
         if builtin(target.command).is_some() {
-            failed |= run_builtin(target, builtin_url, project.file.as_deref()) != 0;
+            code = code.max(match run_builtin(target, builtin_url, project.file.as_deref()) {
+                known @ (0 | 2) => known,
+                _ => 1,
+            });
             continue;
         }
         if prepared.is_none() {
@@ -431,13 +437,13 @@ async fn run_all(project: &Project, cwd: &Path, env: &HashMap<String, String>, u
                     Some(name) => eprintln!("{} {name}: {message}", Stream::Stderr.paint("bold red", "✗")),
                     None => eprintln!("{} {message}", Stream::Stderr.paint("bold red", "✗")),
                 }
-                failed = true;
+                code = code.max(1);
             }
         }
     }
     match prepared {
-        Some(Err(code)) => code,
-        _ => i32::from(failed),
+        Some(Err(failed)) => code.max(failed),
+        _ => code,
     }
 }
 
