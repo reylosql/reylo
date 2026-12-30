@@ -238,9 +238,11 @@ test("each union of JSON alternatives is read alike in both, key by key and posi
   // Documents of the keys and the places those unions name, each number one that a wrong reader rounds, and
   // text a vector and a range each write, and bytes.
   const numbers = ["9007199254740993", "1234567890123456.123456789012", "2", `"NaN"`, "null", `"[1,2]"`, `"AP8="`];
+  const keysOf = (of: any): string[] => (of === null || typeof of !== "object" ? [] : [...(Array.isArray(of.fields) ? of.fields.map((f: any) => f.name) : []), ...Object.keys(of.properties ?? {}), ...Object.values(of).flatMap(keysOf)]);
+  assert.ok(new Set(unions.flatMap((u) => keysOf(u.type))).size > 90);
   const documents = unions.flatMap(({ type }) => {
-    const keys = [...new Set([...JSON.stringify(type).matchAll(/"(\w+)":\{(?="|\})/g)].map((m) => m[1]!))].filter((k) => !["schema", "items", "properties", "additionalProperties"].includes(k));
-    return numbers.flatMap((n) => [`[${n}, [${n}]]`, `[[[${n}]], ["a"]]`, `{"k": ${n}}`, ...keys.flatMap((k) => [`{"${k}": ${n}}`, `[{"${k}": ${n}}, {"${k}": [${n}]}]`, `[{"${k}": {"${k}": ${n}}}]`, `[{"${k}": 2}, [2, ${n}], ${n}]`, `{"${k}": [[${n}], {"${k}": ${n}}]}`])]);
+    const keys = [...new Set(keysOf(type))];
+    return numbers.flatMap((n) => [`[${n}, [${n}]]`, `[[[${n}]], ["a"]]`, `{"k": ${n}}`, ...keys.map((key) => JSON.stringify(key)).flatMap((k) => [`{${k}: ${n}}`, `[{${k}: ${n}}, {${k}: [${n}]}]`, `[{${k}: {${k}: ${n}}}]`, `[{${k}: 2}, [2, ${n}], ${n}]`, `{${k}: [[${n}], {${k}: ${n}}]}`])]);
   });
   for (const of of alike.values()) await agree({ dialect: of[0]!.dialect, codecs: of[0]!.codecs, columns: columnsOf(of.map((u) => u.type)), params: [] }, [...new Set(documents)]);
 });

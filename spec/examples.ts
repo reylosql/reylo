@@ -4,7 +4,7 @@
  * Those of Postgres, MySQL, SQLite and SQL Server are what Reylo's engine writes: `tests/spec-examples.test.ts` runs each one's setup and statement on its database and compares every field the example shows, all but the server's version. Reylo runs no Oracle or DuckDB, so those are written by hand. `nub run typedefs` copies every example into `examples.json`, which the engine's own tests read.
  */
 
-import type { FloatType, InstantType, IntegerType, StructType, StatementDescriptor, StringType } from "./index.ts";
+import type { DecimalType, FloatType, InstantType, IntegerType, StructType, StatementDescriptor, StringType } from "./index.ts";
 
 /** One example: a statement on one database, the schema it reads, and what introspecting it gives. */
 export interface Example {
@@ -21,6 +21,9 @@ export interface Example {
 const int8: IntegerType = { kind: "integer", bits: 64, label: "int8" };
 /** Postgres's text, which holds every character but NUL. */
 const pg_text: StringType = { kind: "string", code_points: [[1, 1114111]], label: "text" };
+
+/** Postgres's numeric(10,2). */
+const cents: DecimalType = { kind: "decimal", precision: 10, min_scale: 2, max_scale: 2, nan: true, label: "numeric" };
 
 /** A first example, on Postgres: one user, by id. The statement's leading comment is its `comment`, and `sql` is the statement as the database runs it, with Postgres's own placeholders. */
 export const first_example: Example = {
@@ -332,6 +335,49 @@ export const sqlserver_json_column: Example = {
                     ],
                   },
                 },
+              },
+            },
+          },
+        },
+      ],
+    },
+  },
+};
+
+/** Postgres: a pair whose items each have a type of their own, a list with no items, an object of the keys its rows give, and one of two objects, which `kind` tells apart. */
+export const json_document: Example = {
+  database: "postgres",
+  setup: "create table payments (id int primary key, last4 text, iban text not null, amount numeric(10,2) not null)",
+  statement:
+    "select json_build_object('pair', json_build_array(id, amount), 'tags', json_build_array(), 'amounts', (select json_object_agg(p.id, p.amount) from payments p), 'method', case when last4 is null then json_build_object('kind', 'bank', 'iban', iban) else json_build_object('kind', 'card', 'last4', last4) end) as doc from payments",
+  descriptor: {
+    result: {
+      kind: "table",
+      cardinality: "many",
+      columns: [
+        {
+          name: "doc",
+          type: {
+            kind: "json_encoded",
+            label: "json",
+            value: {
+              type: {
+                kind: "struct",
+                fields: [
+                  { name: "pair", type: { kind: "tuple", elements: [{ type: { kind: "integer", bits: 32, label: "int4" } }, { type: cents }] } },
+                  { name: "tags", type: { kind: "array", element: { type: { kind: "never" } } } },
+                  { name: "amounts", nullable: true, type: { kind: "map", key: { type: { kind: "string" } }, value: { type: cents } } },
+                  {
+                    name: "method",
+                    type: {
+                      kind: "union",
+                      members: [
+                        { kind: "struct", fields: [{ name: "kind", type: { kind: "literal", type: pg_text, value: "bank" } }, { name: "iban", type: pg_text }] },
+                        { kind: "struct", fields: [{ name: "kind", type: { kind: "literal", type: pg_text, value: "card" } }, { name: "last4", type: pg_text }] },
+                      ],
+                    },
+                  },
+                ],
               },
             },
           },

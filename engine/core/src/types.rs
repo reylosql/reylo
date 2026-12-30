@@ -1069,7 +1069,7 @@ impl StatementDescriptor {
             if matches!(p.ty.kind, Kind::Never) && p.nullable {
                 return Err(format!("parameter {}: the never kind stands only in a non-nullable slot; a slot that holds only null is the null kind", p.name));
             }
-            if p.ty.builds_document() {
+            if p.ty.builds_document(&self.types) {
                 return Err(format!("parameter {}: only a result holds a document the statement builds", p.name));
             }
             p.ty.check().map_err(|why| format!("parameter {}: {why}", p.name))?;
@@ -1096,6 +1096,9 @@ impl StatementDescriptor {
         }
         if let Some(target) = refs.iter().find(|target| type_name(target).is_none_or(|name| !self.types.contains_key(name))) {
             return Err(format!("{target} names no type of the descriptor's types"));
+        }
+        if self.params.iter().map(|p| &p.ty).chain([&self.result.0]).chain(self.types.values()).any(|ty| ty.nests_document(&self.types)) {
+            return Err("a document inside a document is its own value, in place, through a ref too".into());
         }
         for start in self.types.keys() {
             let (mut stack, mut seen) = (vec![start.clone()], std::collections::HashSet::new());
@@ -1572,14 +1575,32 @@ impl Type {
         matches!(&self.kind, Kind::Json(json) if json.schema.is_none())
     }
 
-    /// Whether the type holds a document a statement builds, at any depth.
-    fn builds_document(&self) -> bool {
-        matches!(self.kind, Kind::JsonEncoded(_)) || self.inner().into_iter().any(Type::builds_document)
+    /// Whether the type holds a document a statement builds, at any depth, `types` those its refs name.
+    pub fn builds_document(&self, types: &std::collections::BTreeMap<String, Type>) -> bool {
+        fn walk<'t>(ty: &'t Type, types: &'t std::collections::BTreeMap<String, Type>, seen: &mut std::collections::HashSet<&'t str>) -> bool {
+            match &ty.kind {
+                Kind::JsonEncoded(_) => true,
+                Kind::Ref(r) => type_name(&r.target).is_some_and(|name| seen.insert(name) && types.get(name).is_some_and(|ty| walk(ty, types, seen))),
+                _ => ty.inner().into_iter().any(|ty| walk(ty, types, seen)),
+            }
+        }
+        walk(self, types, &mut std::collections::HashSet::new())
     }
 
-    /// What of the type a document spells otherwise, at any depth, where it is a value inside one
-    /// ([`crate::shape::settled`] gives each the spelling rule 7 holds it to).
-    fn misspelled_in_document(&self) -> Option<&'static str> {
+    /// Whether a document in the type holds another, `types` those its refs name.
+    fn nests_document(&self, types: &std::collections::BTreeMap<String, Type>) -> bool {
+        match &self.kind {
+            Kind::JsonEncoded(document) => document.value.ty.builds_document(types),
+            _ => self.inner().into_iter().any(|ty| ty.nests_document(types)),
+        }
+    }
+
+    /// What of the type a document spells otherwise, at any depth, where it is a value inside one that is
+    /// `nullable` or not ([`crate::shape::settled`] gives each the spelling rule 7 holds it to).
+    fn misspelled_in_document(&self, nullable: bool) -> Option<&'static str> {
+        if !nullable && self.members().iter().any(crate::shape::may_be_json_null) {
+            return Some("inside a document, a json is nullable unless its schema refuses null");
+        }
         match &self.kind {
             Kind::JsonEncoded(_) => return Some("a document inside a document is its own value, in place"),
             Kind::Unknown => return Some("inside a document, a value of no known type is a json"),
@@ -1587,7 +1608,14 @@ impl Type {
             Kind::Struct(s) if s.fields.iter().enumerate().any(|(i, f)| s.fields[..i].iter().any(|before| before.name == f.name)) => return Some("inside a document, a struct names each key once"),
             _ => {}
         }
-        self.inner().into_iter().find_map(Type::misspelled_in_document)
+        match &self.kind {
+            Kind::Array(a) => a.element.ty.misspelled_in_document(a.element.nullable),
+            Kind::Tuple(t) => t.elements.iter().chain(&t.optional_elements).chain(t.rest.as_deref()).find_map(|s| s.ty.misspelled_in_document(s.nullable)),
+            Kind::Struct(s) => s.fields.iter().map(|f| (&f.ty, f.nullable)).chain(s.extra.as_deref().map(|e| (&e.ty, e.nullable))).find_map(|(ty, nullable)| ty.misspelled_in_document(nullable)),
+            Kind::Map(m) => m.value.ty.misspelled_in_document(m.value.nullable),
+            // A bare type's null is the slot's it stands in.
+            _ => self.inner().into_iter().find_map(|ty| ty.misspelled_in_document(true)),
+        }
     }
 
     /// The type with each name inside it, its own included, that `rename` answers for replaced
@@ -2108,7 +2136,7 @@ impl Type {
                 if matches!(j.value.ty.kind, Kind::Json(_)) {
                     return fail("a document that is nothing but JSON is that json".into());
                 }
-                if let Some(why) = j.value.ty.misspelled_in_document() {
+                if let Some(why) = j.value.ty.misspelled_in_document(j.value.nullable) {
                     return fail(why.into());
                 }
                 slot(&j.value, "<json>")?;
@@ -3214,6 +3242,31 @@ mod tests {
             json!({"kind": "never", "comment": "Impossible"}),
         ] {
             assert!(read(bad.clone()).check().is_err(), "{bad}");
+        }
+        // A document stands in a result alone, and in no other, through a ref too.
+        let document = |value: Value| json!({"kind": "json_encoded", "value": {"type": value}});
+        let whole = json!({"doc": document(json!({"kind": "boolean"}))});
+        let named = json!({"kind": "ref", "ref": "#/types/doc"});
+        descriptor(whole.clone(), named.clone()).check().unwrap();
+        for (types, column) in [(json!({}), document(document(json!({"kind": "boolean"})))), (whole.clone(), document(json!({"kind": "array", "element": {"type": named}})))] {
+            assert!(descriptor(types, column).check().unwrap_err().contains("a document inside a document"));
+        }
+        for (types, ty) in [(json!({}), whole["doc"].clone()), (whole.clone(), named.clone()), (whole, json!({"kind": "array", "element": {"type": named}}))] {
+            let mut given = descriptor(types, json!({"kind": "string"}));
+            given.params.push(Param { name: "p".into(), ty: serde_json::from_value(ty).unwrap(), nullable: false, optional: false, comment: None });
+            assert!(given.check().unwrap_err().contains("only a result holds a document"));
+        }
+        // Inside one, JSON of no schema stands once in a union, and in a slot that says it may be null.
+        let any = json!({"kind": "json"});
+        let slot = |nullable: bool, ty: Value| json!({"kind": "json_encoded", "value": {"type": {"kind": "struct", "fields": [{"name": "k", "type": ty, "nullable": nullable}]}}});
+        let either = json!({"kind": "union", "members": [{"kind": "integer", "bits": 32}, any]});
+        for good in [slot(true, any.clone()), slot(true, either.clone()), slot(false, json!({"kind": "json", "schema": {"$schema": "https://json-schema.org/draft/2020-12/schema", "type": "string"}}))] {
+            read(good).check().unwrap();
+        }
+        let twice = json!({"kind": "union", "members": [{"kind": "json", "label": "json"}, {"kind": "json", "label": "jsonb"}]});
+        for (bad, why) in [(slot(false, any), "nullable unless"), (slot(false, either), "nullable unless"), (slot(true, twice), "one json with no schema")] {
+            let refused = read(bad).check().unwrap_err();
+            assert!(refused.contains(why), "{refused}");
         }
         // The result is checked as the table it is.
         assert!(descriptor(json!({}), json!({"kind": "string"})).check().is_ok());

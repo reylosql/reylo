@@ -23,7 +23,7 @@ fn of(ty: &Type, dialect: Dialect) -> Value {
         Dialect::Sqlite => by_sqlite(ty),
         Dialect::Sqlserver => by_sqlserver(ty),
         // The engine types no document ClickHouse builds.
-        Dialect::Clickhouse => Some(json!({})),
+        Dialect::Clickhouse => Some(Value::Bool(false)),
     };
     own.unwrap_or_else(|| by_every(ty, dialect))
 }
@@ -61,9 +61,11 @@ fn by_postgres(ty: &Type) -> Option<Value> {
         Kind::Instant(i) => form(&or_infinity(&format!("{PG_DATE}T{PG_TIME}[+-][0-9]{{2,3}}:[0-9]{{2}}(:[0-9]{{2}})?( BC)?"), i.infinity)),
         Kind::Time(t) if t.offset => form(&format!("^{PG_TIME}[+-][0-9]{{2,3}}(:[0-9]{{2}}(:[0-9]{{2}})?)?$")),
         Kind::Time(_) => form(&format!("^{PG_TIME}$")),
-        // An interval in the session's `intervalstyle`, bytes in its `bytea_output` (`\x` and hex by
-        // default, octal escapes under `escape`), a MAC address, XML and a range: the type's text.
-        Kind::Duration(_) | Kind::Bytes(_) | Kind::Xml(_) | Kind::Range(_) | Kind::Multirange(_) => text(),
+        Kind::Bytes(_) if matches!(name, "macaddr" | "macaddr8") => form("^[0-9a-f]{2}(:[0-9a-f]{2}){5,7}$"),
+        // Hex, as the oracle's sessions have it: octal escapes under `bytea_output = escape`.
+        Kind::Bytes(_) => form(r"^\\x([0-9a-f]{2})*$"),
+        // An interval in the session's `intervalstyle`, XML and a range: the type's text.
+        Kind::Duration(_) | Kind::Xml(_) | Kind::Range(_) | Kind::Multirange(_) => text(),
         Kind::Uuid(_) => form("^[0-9a-f]{8}(-[0-9a-f]{4}){3}-[0-9a-f]{12}$"),
         _ => return None,
     })
@@ -83,6 +85,8 @@ fn by_mysql(ty: &Type) -> Option<Value> {
         // argument of another type that `coalesce` picks beside binary ones is written as its own type
         // is, so no pattern holds of what a binary expression writes.
         Kind::Array(_) if ty.label.as_deref() == Some("bit") => form("^base64:type[0-9]+:"),
+        // The server refuses a VECTOR there.
+        Kind::Array(_) if ty.label.as_deref() == Some("vector") => Value::Bool(false),
         Kind::Bytes(_) => text(),
         // A truth value the server computes, as `true` or as 1, by the function that gives it.
         Kind::Boolean(_) => json!({"anyOf": [{"type": "boolean"}, truth_number()]}),
@@ -160,8 +164,8 @@ fn by_every(ty: &Type, dialect: Dialect) -> Value {
         Kind::Json(_) => ty.schema().unwrap_or_else(|| json!({})),
         Kind::Null => json!({"type": "null"}),
         Kind::Never => Value::Bool(false),
-        // Any other is a kind no database writes there.
-        _ => json!({}),
+        // Any other is a kind this database writes nowhere there.
+        _ => Value::Bool(false),
     }
 }
 
@@ -257,7 +261,10 @@ mod tests {
             // An ENUM may hold the empty string it lists nowhere, but not where a test left it one label.
             (Mysql, &label(&["b", "a"]), vec![json!("a"), json!("")], vec![json!("c")]),
             (Mysql, &label(&["a"]), vec![json!("a")], vec![json!("")]),
-            (Clickhouse, &float8, vec![json!("1.5"), json!({})], vec![]),
+            (Postgres, &Type::bytes(), vec![json!(r"\x0102"), json!(r"\x")], vec![json!("AQI="), json!(r"\x1")]),
+            // A kind the database has no type of, and a database the engine reads no document of.
+            (Sqlite, &Type::uuid(), vec![], vec![json!("0190f7a0-1111-7222-8333-444455556666")]),
+            (Clickhouse, &float8, vec![], vec![json!(1.5)]),
         ] {
             for json in good {
                 assert!(writes(dialect, ty, json.clone()), "{dialect:?} {}: {json}", ty.short());
@@ -266,6 +273,47 @@ mod tests {
                 assert!(!writes(dialect, ty, json.clone()), "{dialect:?} {}: {json}", ty.short());
             }
         }
+    }
+
+    /// The README's table of what each database writes, for whoever writes a reader: each JSON in a cell is
+    /// one this module has for the row's type.
+    #[test]
+    fn the_formats_readme_lists_what_each_database_writes() {
+        let readme = include_str!("../../spec/README.md");
+        let rows: Vec<Vec<&str>> = readme.lines().skip_while(|l| !l.starts_with("| Inside a document |")).skip(2).take_while(|l| l.starts_with('|')).map(|l| l.trim_matches('|').split('|').map(str::trim).collect()).collect();
+        let float = json!({"kind": "float", "exponent_bits": 11, "mantissa_bits": 52, "infinity": true, "nan": true});
+        for row in &rows {
+            let kind = row[0].split('`').nth(1).unwrap();
+            let ty: Type = serde_json::from_value(match row[0] {
+                "`integer`" => json!({"kind": "integer", "bits": 64}),
+                "`integer` labelled `oid`" => json!({"kind": "integer", "bits": 32, "unsigned": true, "label": "oid"}),
+                "`float`" => float.clone(),
+                "`decimal`" => json!({"kind": "decimal", "infinity": true, "nan": true}),
+                "`bytes` labelled `macaddr`" => json!({"kind": "bytes", "label": "macaddr"}),
+                "`date`" => json!({"kind": "date", "infinity": true}),
+                "`datetime`" | "`instant`" => json!({"kind": kind, "infinity": true, "tick": "1/1000000"}),
+                "`time`" | "`zoned_datetime`" | "`duration`" => json!({"kind": kind, "tick": "1/1000000"}),
+                "`time` with an `offset`" => json!({"kind": "time", "tick": "1/1000000", "offset": true}),
+                "`array` labelled `bit`" => json!({"kind": "array", "label": "bit", "element": {"type": {"kind": "boolean"}}}),
+                "`array` labelled `set`" => json!({"kind": "array", "label": "set", "distinct": true, "element": {"type": {"kind": "string"}}}),
+                "`array` labelled `vector`" => json!({"kind": "array", "label": "vector", "element": {"type": float}}),
+                "`struct` labelled `point`, or another geometric type" => json!({"kind": "struct", "label": "point", "fields": [{"name": "x", "type": float}, {"name": "y", "type": float}]}),
+                "`union` labelled `inet` or `cidr`" => json!({"kind": "union", "label": "inet", "members": [{"kind": "string"}, {"kind": "bytes"}]}),
+                "`range`" | "`multirange`" => json!({"kind": kind, "subtype": {"kind": "integer", "bits": 32}}),
+                "`geometry`" => json!({"kind": "geometry", "label": "geometry"}),
+                "`map` labelled `hstore`" => json!({"kind": "map", "label": "hstore", "key": {"type": {"kind": "string"}}, "value": {"type": {"kind": "string"}, "nullable": true}}),
+                "`opaque`" => json!({"kind": "opaque", "label": "ltree"}),
+                _ => json!({"kind": kind}),
+            })
+            .unwrap();
+            for (cell, dialect) in row[1..].iter().zip([Dialect::Postgres, Dialect::Mysql, Dialect::Sqlite, Dialect::Sqlserver]) {
+                for written in cell.split('`').skip(1).step_by(2) {
+                    let json: Value = serde_json::from_str(written).unwrap_or_else(|e| panic!("{written}: {e}"));
+                    assert!(writes(dialect, &ty, json), "{dialect:?} {}: {written}", row[0]);
+                }
+            }
+        }
+        assert!(rows.len() > 25, "{rows:?}");
     }
 
     #[test]

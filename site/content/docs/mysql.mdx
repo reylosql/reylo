@@ -390,7 +390,7 @@ What changes inside JSON:
 
 Inside JSON, a value is what its column would be, with your [codecs](/docs/configuration#jscodecs) applied. These values differ:
 
-- **Numbers that share a key.** In two branches of a `CASE`, a number beside a `DECIMAL` is its digits too: `5` is `"5"`. Beside a `BIGINT`, an integer is a `bigint` too: `5n`.
+- **Numbers that share a key.** In two branches of a `CASE`, a number beside a `DECIMAL` is its digits too: `5` is `"5"`. Beside a `BIGINT`, an integer is a `bigint` too: `5n`. A boolean beside a number may be `1` or `0`.
 - **`DECIMAL` beside untyped JSON.** If it shares a key with untyped JSON, it's a number. The same goes under a `decimal` codec, beside another object's plain text. Where a number wouldn't keep its digits, Reylo throws an error naming the column. Cast it to text.
 - **Integers a JSON Schema `CHECK` holds.** One past 2^53 throws an error naming its column, since `JSON.parse` rounds it. Give it `"format": "int64"` for a `bigint`, or read its digits with `payload ->> '$.big'`.
 - **Integers beside a `DOUBLE`.** Where a `BIGINT` shares a place with a `DOUBLE`, as in two members of a `oneOf`, magnitudes of 2^53–2^63 throw. For a `BIGINT UNSIGNED` or a schema's integer, it's 2^53–2^64. Cast to text.

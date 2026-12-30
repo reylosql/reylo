@@ -1,6 +1,9 @@
 package gen
 
 import (
+	"maps"
+	"os"
+	"regexp"
 	"strconv"
 	"strings"
 	"testing"
@@ -12,6 +15,25 @@ func TestEnumSuffixes(t *testing.T) {
 		if !strings.Contains(decl, want) {
 			t.Errorf("missing %s in:\n%s", want, decl)
 		}
+	}
+}
+
+// TestPostgresStructures holds the types Postgres writes inside JSON as text to the engine's own list.
+func TestPostgresStructures(t *testing.T) {
+	source, err := os.ReadFile("../../../engine/core/src/schema.rs")
+	if err != nil {
+		t.Fatal(err)
+	}
+	list := regexp.MustCompile(`POSTGRES_STRUCTURES: \[&str; \d+\] = \[([^\]]+)\]`).FindSubmatch(source)
+	if list == nil {
+		t.Fatal("the engine's list is not where it was")
+	}
+	engine := map[string]bool{}
+	for _, name := range strings.Split(string(list[1]), ", ") {
+		engine[strings.Trim(name, `"`)] = true
+	}
+	if !maps.Equal(engine, postgresStructures) {
+		t.Errorf("the engine lists %v, and the generator %v", engine, postgresStructures)
 	}
 }
 
