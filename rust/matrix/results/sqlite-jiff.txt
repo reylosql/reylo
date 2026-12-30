@@ -1,0 +1,7 @@
+55 exact, 4 refused, 2 wrong
+
+wrong | boolean | 5 | integer 5 was stored as integer 1 | param, member
+refused | date | 20000 | the column holds a number here, which may count seconds, milliseconds or days: where every row holds one, read it as `cast(x as integer)`, or `cast(x as real)` where it has a fraction, and else as `cast(x as text)` | column
+refused | date | 'nope' | the column holds "nope", which is no date, as `2026-10-20`: read it as text (`cast(x as text)`) to keep it | column
+refused | time | '24:00:00' | the column holds "24:00:00", which is no time of day, as `12:00:00`: read it as text (`cast(x as text)`) to keep it | column
+refused | datetime | 1797843600 | the column holds a number here, which may count seconds, milliseconds or days: where every row holds one, read it as `cast(x as integer)`, or `cast(x as real)` where it has a fraction, and else as `cast(x as text)` | column

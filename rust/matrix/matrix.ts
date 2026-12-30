@@ -132,7 +132,8 @@ for (const [k, c] of Object.entries(cases)) {
   const has = (place: string) => statements.has(`${k}_${place}`);
   if (!has("column")) continue;
   const at = (place: string) => `queries::${k}_${place}`;
-  const { param = "v.clone()", member = "v.clone()", element = "v" } = c.pass ?? {};
+  const { param: given = "v.clone()", member = "v.clone()", element = "v" } = c.pass ?? {};
+  const param = typeof given === "string" ? given : given[chrono ? "chrono" : "jiff"];
   const lines: string[] = [];
   if (dialect === "postgres") {
     lines.push(`let row = match (${at("column")}::Query { id }).run(db).await { Ok(row) => row.unwrap(), Err(e) => { say("column", Err(e.to_string())); return } };`, `let (v, text) = (row.v, row.text.text());`, `say("column", Ok(()));`);
