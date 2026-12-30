@@ -141,6 +141,7 @@ type mapper struct {
 	file      *file
 	query     string              // the statement's Go name, which names its nested types
 	statement string              // what gives the text of a call's statement, where that isn't one constant (leavingOut)
+	own       bool                // whether what is written is a row's member, whose type is the value's own (limits.go)
 	lists     []list              // the types of the values its parameters, columns and fields allow
 	casts     map[string][]string // the schemas the parameter being written is held to, its members' by name
 }
@@ -364,6 +365,9 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 	if at.member && m.pkg.target == pgx {
 		// Its text, which Postgres reads a member of any type from.
 		return "string", nil
+	}
+	if m.pkg.dialect == "sqlite" && t.number() {
+		return m.file.named("encoding/json.Number"), nil
 	}
 	if m.pkg.dialect == "sqlite" && t.Kind == "union" {
 		if at.member {

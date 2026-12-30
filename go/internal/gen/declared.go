@@ -3,6 +3,7 @@ package gen
 import (
 	"fmt"
 	"regexp"
+	"slices"
 	"strings"
 )
 
@@ -109,6 +110,11 @@ func sqliteAffinity(declared string) string {
 		return "real"
 	}
 	return "numeric"
+}
+
+// number says whether a type is an integer or a float by its value, as SQLite's NUMERIC cast gives.
+func (t *Type) number() bool {
+	return t.Kind == "union" && len(t.Members) > 0 && !slices.ContainsFunc(t.Members, func(one *Type) bool { return one.Kind != "integer" && one.Kind != "float" })
 }
 
 // undecided refuses a SQLite value whose declared type doesn't say what it holds, with the casts to

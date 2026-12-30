@@ -7,13 +7,15 @@ import (
 
 // line is what the engine prints of a statement for this generator (Format::Generator in engine/cli/src/analyze.rs): its
 // file, its descriptor, and by a parameter's name the JSON Schemas its casts write, the lists of a MySQL insert that
-// name its members, and the length SQL Server gave it where a wider one could change a result.
+// name its members, the length SQL Server gave it where a wider one could change a result, and the type of a cast that
+// Reylo expands.
 type line struct {
 	File       string                `json:"file"`
 	Descriptor Descriptor            `json:"descriptor"`
 	Casts      map[string][]JSONCast `json:"casts"`
 	Lists      map[string][]List     `json:"lists"`
 	Lengths    map[string]int        `json:"bind_lengths"`
+	Types      map[string]string     `json:"cast_types"`
 }
 
 // Descriptor is one statement's type descriptor, as `reylo analyze --format json` prints it
@@ -120,6 +122,8 @@ type Slot struct {
 	Lists []List `json:"-"`
 	// A SQL Server parameter's, whose own type a result takes: how many digits of a second a time has (line.Lengths).
 	Length *int `json:"-"`
+	// A parameter's of MySQL or SQL Server: whether its ::type is a cast that Reylo expands (line.Types).
+	Cast bool `json:"-"`
 }
 
 // List is a part of a statement, from its byte Start to End, that holds an entry for each member of a row.
@@ -144,6 +148,7 @@ type Type struct {
 	Precision    int         `json:"precision"` // a decimal's digits, and how many follow the point
 	Scale        int         `json:"max_scale"`
 	MantissaBits int         `json:"mantissa_bits"`
+	Tick         string      `json:"tick"` // a time's smallest step, in seconds: 1, or 1/1000
 	Infinity     bool        `json:"infinity"`
 	NaN          bool        `json:"nan"`
 	Distinct     bool        `json:"distinct"`

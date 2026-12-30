@@ -108,6 +108,7 @@ An array of an enum type, a composite type and a vector need no `LoadTypes` or `
 - **A composite's fields** are read and written by name, so a type or a table with its fields in another order works the same. Postgres sends them by position, so each connection is asked for their order once, before the first statement that reads one. A type that has lost or renamed a field is an error. A parameter can't be one: take it as a member of a `::row(…)`, which goes by name. Open new connections after a migration that changes one, with `pool.Reset()`: an open connection keeps the order it was told.
 - **Postgres's `money`** is read and written in the C locale's form, `$1,234.56`, which en_US shares. In a session with another `lc_monetary`, reading one or passing one is an error (the session is asked before each statement that passes one, a round trip more), and so is passing one finer than a cent.
 - **A Postgres array of two or more dimensions** is an error when the row is read. Set `allow_nested_arrays: true` in `.reylo.yaml` to have every array column and parameter as a `pgtype.Array[T]`, which holds its dimensions. A `box[]` and a PostGIS array keep one.
+- **A type written for a parameter is its own**, on a member of a `::row(…)` or `::rows(…)` and in a cast Reylo expands, which is MySQL's and SQL Server's. A decimal finer than it, or with more whole digits, is an error that names it, and a finer time is cut, never rounded up. That goes for an array's elements and a composite's fields, and a Postgres domain is read as its base type. A parameter stored straight in a column and a `::` cast on Postgres go by the database's own rounding.
 - **A parameter nothing types** stops the run. With `allow_untyped_params: true` it's an `any`.
 
 Outside a `STRICT` table, a SQLite column is read as the type it's declared:
@@ -124,6 +125,8 @@ Outside a `STRICT` table, a SQLite column is read as the type it's declared:
 | `NUMERIC`, `DECIMAL`, `JSON`, and any other name | an error that asks for a cast, such as `cast(price as real)` |
 
 A value the type can't hold is an error that names the column. A `check` on `typeof(…)` settles a column whose declaration doesn't, as `check (typeof(price) = 'integer')` does for a `NUMERIC` one.
+
+A number that may be an integer or a float, as `sum(price)` and `price + 0` are, is a `json.Number`. So is a parameter written `:price::numeric`, and a member written `price numeric` that a `from` reads: any text but an integer's or a float's is an error that names it, where SQLite would read `abc` as 0.
 
 A parameter for a date or a UUID needs a cast to what the column holds, since SQLite compares its text as written and each driver writes a `time.Time` its own way:
 
@@ -203,6 +206,7 @@ On MySQL, every row of a call leaves out the same `?` members, since one insert 
 - Leave mattn/go-sqlite3's `_loc` and modernc.org/sqlite's `_timezone` unset, so that a SQLite date with no offset is read in UTC.
 - mattn/go-sqlite3 reads any number above 0 in a `BOOLEAN` column as true, and any other as false. With the other two drivers, a number that isn't 1 or 0 is an error.
 - SQLite drivers can return `time.Time` even for `cast(day as text)`. The read fails rather than guessing the original text. To read the bytes, use `select cast(day as blob) as day from visits`.
+- On SQL Server, a `time.Time` whose year isn't from 1 to 9999 is an error. go-mssqldb would send the first or the last instant it has.
 - A `uniqueidentifier` is read in SQL Server's byte order, go-mssqldb's default: leave its `guid conversion` option off.
 - On SQL Server, a statement with parameters runs through `sp_executesql`, which declares each one as the type Reylo inferred. A lookup by a `varchar` key then uses its index. Text past ASCII still goes as `nvarchar`. A wrapper that logs queries sees the call, which names the `.sql` file, and finds the statement in its first argument.
 

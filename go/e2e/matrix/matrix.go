@@ -76,7 +76,7 @@ func (d *Dialect) Schema() string {
 	b.WriteString(d.Before)
 	for _, c := range d.Cases {
 		strict := ""
-		if d.Name == "sqlite" && c.Kind != "declared" {
+		if d.Name == "sqlite" && c.Kind != "declared" && c.Kind != "number" {
 			strict = " strict"
 		}
 		if d.Name == "postgres" {
@@ -359,6 +359,7 @@ var sqlite = &Dialect{
 		{"byteuuids", "declared", "uuid", []string{"x'6f9619ff8b86d011b42d00c04fc964ff'"}},
 		{"bools", "declared", "boolean", []string{"1", "0"}},
 		{"decimals", "declared", "decimal(10,2)", []string{"1.5", "100"}},
+		{"numbers", "number", "numeric", []string{"1.5", "100", "9223372036854775807", "-0.1", "-9e999"}},
 	},
 	Codecs: []Codecs{
 		{Name: "defaults"},
@@ -368,6 +369,17 @@ var sqlite = &Dialect{
 	Text:    func(_ Case, column string) string { return fmt.Sprintf("typeof(%s) || ' ' || quote(%[1]s)", column) },
 	Places: func(c Case) []Place {
 		places := singly(c, "json_object('x', v, 'y', w)", "json_group_array", "")
+		if c.Kind == "number" {
+			// What is computed from such a column is a number, and so is a parameter of its type.
+			for i, p := range places {
+				places[i].Read = strings.NewReplacer(" v as v", " v + 0 as v", " w as v", " w + 0 as v", "v as x", "v + 0 as x", "w as y", "w + 0 as y", "'x', v,", "'x', v + 0,", "'y', w)", "'y', w + 0)", "(i.v)", "(i.v + 0)").Replace(p.Read)
+				given := ":v::numeric"
+				if p.Name == "nullable" {
+					given = ":v::nullable(numeric)"
+				}
+				places[i].Write = strings.ReplaceAll(p.Write, ":v", given)
+			}
+		}
 		if c.Kind == "declared" {
 			// Such a parameter is given as what the column holds, by a cast to it.
 			as := map[bool]string{true: "blob", false: "text"}[c.Name == "byteuuids"]

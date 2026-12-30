@@ -10,6 +10,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -185,6 +186,7 @@ func Run(t *testing.T, driver string) {
 		t.Fatal("a duplicate email inserted")
 	}
 	t.Run("select all", func(t *testing.T) { selectAll(t, ctx, db) })
+	t.Run("numbers", func(t *testing.T) { numbers(t, ctx, db) })
 }
 
 // orders checks a table that isn't STRICT, whose columns are read as the types they are declared.
@@ -321,6 +323,35 @@ func selectAll(t *testing.T, ctx context.Context, db *sql.DB) {
 	cancel()
 	if _, err := (sqlitedb.CountUsersQuery{}).Run(canceled, conn); err == nil {
 		t.Fatal("ran on a canceled context")
+	}
+}
+
+// numbers gives a cast and a row's member to numeric what they take, an integer or a float exactly, and what SQLite
+// would read as the number it begins with, which is refused by name.
+func numbers(t *testing.T, ctx context.Context, db *sql.DB) {
+	for given, want := range map[json.Number]string{"9223372036854775807": "integer 9223372036854775807", "-3": "integer -3", "1.0": "real 1.0", "1.5": "real 1.5", "0.1": "real 0.1", "-1.20e2": "real -120.0", "1e300": "real 1e+300", "9e999": "real 9e999", "-9.0e+999": "real -9e999", "638.46659378257107": "real 638.4665937825711", "-502010097070004992.000": "real -5.02010097070005e+17", "0.000": "real 0.0"} {
+		r, err := sqlitedb.CastNumberQuery{N: given}.Run(ctx, db)
+		if err != nil || r.Maybe != nil || r.Kind+" "+r.N.String() != want {
+			t.Errorf("%s: %+v %v", given, r, err)
+		}
+		rows, err := sqlitedb.InsertPricesQuery{Prices: []sqlitedb.InsertPricesPrice{{ID: 1, Price: &given}, {ID: 2}}}.Run(ctx, db)
+		if err != nil || len(rows) != 2 || rows[0].Price == nil || rows[1].Price != nil {
+			t.Errorf("%s in a row: %+v %v", given, rows, err)
+			continue
+		}
+		// The column's affinity makes a float with no fraction an integer.
+		stored, _ := strconv.ParseFloat(rows[0].Price.String(), 64)
+		if sent, _ := strconv.ParseFloat(given.String(), 64); stored != sent {
+			t.Errorf("%s is stored as %s", given, *rows[0].Price)
+		}
+	}
+	for given, want := range map[json.Number]string{"abc": "is no number", "10:05:20": "is no number", "": "is no number", " 1": "is no number", "0x10": "is no number", "9223372036854775808": "is past SQLite's integers", "12345678901234567890.123": "has more digits than SQLite's floats", "1e400": "has more digits than SQLite's floats", "1e-999999999999": "has more digits", "9007199254740993.0": "has more digits"} {
+		if _, err := (sqlitedb.CastNumberQuery{N: given}).Run(ctx, db); err == nil || !strings.Contains(err.Error(), "cast_number.sql: parameter :n: ") || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: %v", given, err)
+		}
+		if _, err := (sqlitedb.InsertPricesQuery{Prices: []sqlitedb.InsertPricesPrice{{ID: 1, Price: &given}}}).Run(ctx, db); err == nil || !strings.Contains(err.Error(), "parameter :prices: row 1: member price: ") || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q in a row: %v", given, err)
+		}
 	}
 }
 
