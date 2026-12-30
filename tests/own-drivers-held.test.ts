@@ -10,6 +10,7 @@ import { DatabaseSync as Sqlite } from "../src/sqlite.ts";
 import { Database as Mysql } from "../src/mysql.ts";
 import { Database as Postgres } from "../src/postgres.ts";
 import { mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT } from "./helpers.ts";
+import { refusingPrepares } from "./mysql-stand-in.ts";
 
 // What a transaction, a stream and a reserved connection of Reylo's own drivers do beside one
 // another on one connection, and where the app leaves one open.
@@ -163,6 +164,44 @@ for (const { name, skip, open } of databases) {
       assert.ok(performance.now() - from < 900);
     } finally {
       mute.close();
+    }
+  });
+
+  on("a client that ends sees through every call it took, however many are choosing", async (_, url) => {
+    const all: any = defineQuery({ dialect: name, source: "all.sql", sql: "select 1 as one union all select 2", params: [], marks: [], columns: [["one", "int"]], readOnly: true } as never);
+    for (const options of [{}, one]) {
+      const sql: any = pg ? new Postgres(url, { replicas: [url], ...options }) : new Mysql(url, { replicas: [url], ...options });
+      const read = async () => { let rows = 0; for await (const _ of sql.stream(all)) rows++, await sleep(5); return rows; };
+      const asked = Promise.allSettled([read(), sql.run(all), read(), sql.transaction({ readOnly: true }, async (tx: any) => (await tx.run(all)).length), sql.run(all)]);
+      await sql.end();
+      assert.deepEqual((await asked).map((one: any) => (Array.isArray(one.value) ? one.value.length : (one.value ?? one.reason.message))), [2, 2, 2, 2, 2]);
+    }
+  });
+
+  on("a replica that falls silent holds up no end", async (_, url) => {
+    const at = new URL(url), to = Number(at.port), sockets = new Set<{ destroy(): void }>();
+    let silent = false;
+    const proxy = createServer((client) => {
+      const server = connect(to, at.hostname);
+      sockets.add(client).add(server);
+      client.on("data", (d) => silent || server.write(d)).on("error", () => {}).on("close", () => server.destroy());
+      server.on("data", (d) => silent || client.write(d)).on("error", () => {}).on("close", () => client.destroy());
+    }).listen(0, "127.0.0.1");
+    await new Promise((done) => proxy.once("listening", done));
+    at.port = String((proxy.address() as AddressInfo).port);
+    const all: any = defineQuery({ dialect: name, source: "all.sql", sql: "select 1 as one", params: [], marks: [], columns: [["one", "int"]], readOnly: true } as never), options = { replicas: [at.href], staleReads: true };
+    try {
+      const sql: any = pg ? new Postgres(url, { ...options, staleReads: false, cancel_timeout: 1 }) : new Mysql(url, options);
+      if (pg) await sql.run(all);
+      silent = pg;
+      const asked = sql.run(all);
+      await sleep(20);
+      const ended = sql.end().then(() => "ended");
+      assert.equal((await asked).length, 1);
+      assert.equal(await Promise.race([ended, sleep(6000, "still open")]), "ended");
+    } finally {
+      for (const socket of sockets) socket.destroy();
+      proxy.close();
     }
   });
 
@@ -490,6 +529,22 @@ test("mysql: closing waits for a stream that is choosing its server, and for no 
     else await rows.return();
     assert.equal(await Promise.race([closed, sleep(3000, "still open")]), "closed");
   }
+});
+
+test("mysql: closing waits for a statement the server refused to prepare, which then goes as text", { skip: mysqlLive, timeout: 10_000 }, async (t) => {
+  const { sql: other, url, close } = await databases[1]!.open(), proxy = await refusingPrepares(url), at = new URL(url);
+  t.after(async () => { await proxy.close(); await close(); });
+  at.port = String(proxy.port);
+  const add: any = defineQuery({ dialect: "mysql", source: "add.sql", sql: "insert into t values (?, 'a')", params: ["id"], marks: [[22, 23]], columns: [], cardinality: "none" } as never);
+  let id = 0;
+  for (const write of [(sql: any) => sql.run(add, { id: ++id }), (sql: any) => sql.try(add, { id: ++id }), (sql: any) => sql`insert into t values (${++id}, 'a')`]) {
+    const sql: any = new Mysql(at.href, { replicas: [url] });
+    await sql.query("select 1");
+    const put = write(sql).then((r: unknown) => r);
+    await sql.close();
+    await put;
+  }
+  assert.equal((await other`select id from t`).length, 3);
 });
 
 test("mysql: a stream on a connection that died fails", { skip: mysqlLive, timeout: 10_000 }, async (t) => {

@@ -196,7 +196,8 @@ function dress(c: AnyClient, methods: any): any {
  * is flushed, a moment later: the server names no commit that has yet to be.
  */
 const progress: Progress = {
-  position: async (primary) => (await primary.unsafe("select (case current_setting('synchronous_commit') when 'off' then pg_current_wal_insert_lsn() else pg_current_wal_flush_lsn() end)::text as at", [], { prepare: true }))[0]?.at,
+  // Sent at once, so that it runs before what is asked of the primary after it.
+  position: async (primary) => (await primary.unsafe("select (case current_setting('synchronous_commit') when 'off' then pg_current_wal_insert_lsn() else pg_current_wal_flush_lsn() end)::text as at", [], { prepare: true }).execute())[0]?.at,
   async reached(c, position) {
     // Sent together, in one round trip. Each is told to start, since a query of postgres.js's waits to be awaited, and what follows would go first.
     const wait = c["unsafe"](`do $$ declare until timestamptz := clock_timestamp() + interval '${WAIT_MS} milliseconds'; begin while pg_last_wal_replay_lsn() < '${position}'::pg_lsn and clock_timestamp() < until loop perform pg_sleep(0.001); end loop; end $$`).execute();
@@ -227,7 +228,11 @@ const leasing = (client: AnyClient): (() => Promise<Lease>) => {
   const reserve = client["reserve"].bind(client);
   return async () => {
     const own = await reserve();
-    return { client: own, methods: adapt(kind, own), release: () => own.release() };
+    return { client: own, methods: adapt(kind, own), release(broken) {
+      // One that says nothing is closed once it leaves a cancel unanswered too.
+      if (broken) Promise.resolve(own.cancel?.()).catch(() => {});
+      own.release();
+    } };
   };
 };
 
@@ -257,16 +262,16 @@ function open(...args: any[]): Database {
   c.end = (o?: unknown) => {
     choosing.ended = true;
     // postgres.js takes nothing new from here on, but for what a connection it has already lent runs.
-    if (choosing.calls.size && !choosing.last) {
-      choosing.last = last();
+    for (const call of choosing.calls) {
+      if (call.last) continue;
+      const own = (call.last = last());
       // Past its deadline, an end leaves it none.
-      choosing.last.catch(() => {});
-      void Promise.all(choosing.calls).then(() => choosing.last).then((own) => own!.release()).catch(() => {});
+      own.then((own) => call.over.then(() => own.release())).catch(() => {});
     }
     return held(() => pools.map(({ client, end }, i) => end.call(client, i && silent(standbys[i - 1]!) ? { timeout: 0 } : o))).finally(() => quiet.forEach((stop) => stop()));
   };
   // It ends no pool: a connection opened after it stays open.
-  c.close = () => held(() => [Promise.all(choosing.calls).then(() => Promise.all(pools.map(({ client, close }) => close.call(client))))]);
+  c.close = () => held(() => [Promise.all([...choosing.calls].map(({ over }) => over)).then(() => Promise.all(pools.map(({ client, close }) => close.call(client))))]);
   if (Symbol.asyncDispose) Reflect.set(c, Symbol.asyncDispose, () => c.end());
   for (const { client } of standbys) beginning(client);
   return dress(c, standbys.length ? replicated(c, primary, standbys, progress, staleReads, choosing) : primary);

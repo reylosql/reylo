@@ -67,17 +67,22 @@ function shared<T>(ask: () => Promise<T>): () => Promise<T> {
 /** Whether a replica was last found to answer nothing, so that nobody waits for it to close. */
 export const silent = (r: { skipUntil?: number }): boolean => (r.skipUntil ?? 0) > performance.now();
 
-/** The calls that have yet to find their server, which neither the primary's pool nor a replica's has heard of. A client that ends takes no more of them, and sees these through. */
+/** A call that has yet to find its server. */
+export type Choice = {
+  /** Settles once it is done choosing. */
+  readonly over: Promise<void>;
+  done(): void;
+  /** A connection of the primary's for it alone, where the primary's pool takes nothing new since the client is ending. */
+  last?: Promise<Lease>;
+};
+/** The calls neither the primary's pool nor a replica's has heard of. A client that ends takes no more of them, and sees these through. */
 export class Choosing {
-  readonly calls = new Set<Promise<void>>();
+  readonly calls = new Set<Choice>();
   ended = false;
-  /** The primary's last connection, where its pool takes nothing new once it is ending: what these calls send the primary runs on it. */
-  last: Promise<Lease> | undefined;
-  /** Notes a call, and gives what notes that it is done choosing. */
-  enter(): () => void {
-    const { promise, resolve } = Promise.withResolvers<void>();
-    this.calls.add(promise);
-    return () => void (this.calls.delete(promise), resolve());
+  enter(): Choice {
+    const { promise: over, resolve } = Promise.withResolvers<void>(), call: Choice = { over, done: () => void (this.calls.delete(call), resolve()) };
+    this.calls.add(call);
+    return call;
   }
 }
 
@@ -92,9 +97,14 @@ export function replicated(client: AnyClient, primary: Methods, replicas: readon
     }
     return undefined;
   };
-  /** Calls the primary, at once where its pool still takes it. */
-  const main = <T>(f: (methods: Methods, client: AnyClient) => T): T | Promise<T> => (choosing.last ? choosing.last.then((own) => f(own.methods, own.client)) : f(primary, client));
-  const position = shared(async () => await main((_, client) => progress.position(client)).catch(() => undefined));
+  /** Sends a call to the primary, whose pool has heard of it from here on: given a connection too, it could wait for one that its own holds. */
+  const main = <T>(call: Choice, f: (methods: Methods) => T): T | Promise<T> => {
+    if (call.last) return call.last.then((own) => f(own.methods));
+    const sent = f(primary);
+    call.done();
+    return sent;
+  };
+  const position = shared(() => progress.position(client).catch(() => undefined));
   const known = async (signal?: AbortSignal): Promise<string | undefined> => {
     const at = await checkedOut(position(), signal, () => {});
     if (at === undefined && !choosing.ended) warn("The primary does not say how far it has written, so Reylo can't tell whether a replica holds every committed row, and every read runs on the primary. Pass staleReads: true to read replicas that may trail it.");
@@ -108,14 +118,14 @@ export function replicated(client: AnyClient, primary: Methods, replicas: readon
   };
   /** Whether a call goes to a replica where one can take it. One already aborted asks no server anything. */
   const reads = (readOnly: unknown, signal?: AbortSignal): boolean => readOnly === true && !signal?.aborted && !choosing.ended;
-  const read = async (method: "run" | "try", query: unknown, params?: unknown, options?: { signal?: AbortSignal }) => {
+  const read = async (call: Choice, method: "run" | "try", query: unknown, params?: unknown, options?: { signal?: AbortSignal }) => {
     const on = async (methods: Methods) => {
       const result = await methods[method](query, params, options);
       // try() hands an error back, one of the replica's own too.
       if (method === "try" && REFUSED.has(codeOf(result.error))) throw result.error;
       return result;
     };
-    const here = () => main((methods) => methods[method](query, params, options)), r = pick();
+    const here = () => main(call, (methods) => methods[method](query, params, options)), r = pick();
     if (!r) return here();
     try {
       if (stale) return await on(r.methods);
@@ -142,16 +152,16 @@ export function replicated(client: AnyClient, primary: Methods, replicas: readon
     }
     return here();
   };
-  const seenThrough = async <T>(f: () => Promise<T>): Promise<T> => {
-    const done = choosing.enter();
+  const seenThrough = async <T>(f: (call: Choice) => Promise<T>): Promise<T> => {
+    const call = choosing.enter();
     try {
-      return await f();
+      return await f(call);
     } finally {
-      done();
+      call.done();
     }
   };
   const one = (method: "run" | "try") => async (query: any, params?: unknown, options?: { signal?: AbortSignal }) =>
-    reads(query?.readOnly, options?.signal) ? seenThrough(() => read(method, query, params, options)) : primary[method](query, params, options);
+    reads(query?.readOnly, options?.signal) ? seenThrough((call) => read(call, method, query, params, options)) : primary[method](query, params, options);
   /** A connection of a replica's that holds every committed row, or undefined where none does. */
   const ready = async (signal?: AbortSignal): Promise<Lease | undefined> => {
     const r = pick(), at = r && !stale ? await known(signal) : undefined;
@@ -170,7 +180,7 @@ export function replicated(client: AnyClient, primary: Methods, replicas: readon
   };
   type Body = (tx: any) => unknown;
   type How = { readOnly?: boolean; signal?: AbortSignal };
-  const readTransaction = async (f: Body, start: How) => {
+  const readTransaction = async (call: Choice, f: Body, start: How) => {
     const c = await ready(start.signal);
     if (c) {
       let begun = false, lost = false;
@@ -183,26 +193,26 @@ export function replicated(client: AnyClient, primary: Methods, replicas: readon
         c.release(lost);
       }
     }
-    return main((methods) => methods["transaction"](f, start));
+    return main(call, (methods) => methods["transaction"](f, start));
   };
   /** One that only reads runs whole on a replica. Its callback runs once: nothing it did is done again on the primary. */
-  const transaction = async (f: Body, start?: How) => (reads(start?.readOnly, start?.signal) ? seenThrough(() => readTransaction(f, start!)) : primary["transaction"](f, start));
+  const transaction = async (f: Body, start?: How) => (reads(start?.readOnly, start?.signal) ? seenThrough((call) => readTransaction(call, f, start!)) : primary["transaction"](f, start));
   /** A statement written in place says nothing of whether it writes, so its rows come from the primary. */
   const stream = async function* (query: any, ...rest: unknown[]) {
     const signal = (rest[1] as { signal?: AbortSignal } | undefined)?.signal;
     if (!reads(query?.readOnly, signal)) return yield* primary["stream"](query, ...rest);
-    const done = choosing.enter();
+    const call = choosing.enter();
     let c: Lease | undefined, given = false, whole = false;
-    const give = (broken: boolean) => void (given || ((given = true), c?.release(broken), done()));
+    const give = (broken: boolean) => void (given || ((given = true), c?.release(broken), call.done()));
     // The loop may be between two rows, and never ask for the next. The stream hears of it first, and stops what runs.
     const abort = () => queueMicrotask(() => give(true));
     try {
       c = await ready(signal);
-      const last = c ? undefined : choosing.last, rows = (c ?? (await last))?.methods["stream"](query, ...rest) ?? primary["stream"](query, ...rest);
+      const last = c ? undefined : call.last, rows = (c ?? (await last))?.methods["stream"](query, ...rest) ?? primary["stream"](query, ...rest);
       signal?.addEventListener("abort", abort, { once: true });
       // Asked for before anything else happens, so that its server has heard of it.
       let next = rows.next();
-      if (!last) done();
+      if (!last) call.done();
       try {
         for (let row = await next; !row.done; row = await next) {
           yield row.value;
