@@ -76,6 +76,11 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 			return nil, fmt.Errorf("the parameter :%s is the Go field %s, which is a method of %s: rename it", prm.Name, field, queryName)
 		}
 		seen[field] = prm.Name
+		casts, err := m.castSchemas(prm)
+		if err != nil {
+			return nil, err
+		}
+		m.casts = casts
 		t, err := m.slotType(prm, place{name: prm.Name, where: fmt.Sprintf("parameter :%s", prm.Name), param: true})
 		if err != nil {
 			return nil, err
@@ -535,11 +540,29 @@ func negated(test string) string {
 	return "!" + test
 }
 
-// orEmpty is a list for a parameter that takes no null: an empty one for nil.
+// orEmpty is a list or a map for a parameter that takes no null: an empty one for nil.
 func (m *mapper) orEmpty(goType, field string) string {
 	name := "reyloOrEmpty"
-	if goType == hstore {
+	switch {
+	case goType == hstore:
 		name = "reyloOrEmptyHstore"
+	case isMap(goType):
+		name = "reyloOrEmptyMap"
+	}
+	m.pkg.uses[name] = true
+	return name + "(" + field + ")"
+}
+
+// filled is a pointer to a goType, to an empty one where that is a list or a map and the pointer is to a nil one.
+func (m *mapper) filled(goType, field string) string {
+	name := "reyloFill"
+	switch {
+	case goType == hstore:
+		name = "reyloFillHstore"
+	case isMap(goType):
+		name = "reyloFillMap"
+	case !isSlice(goType):
+		return field
 	}
 	m.pkg.uses[name] = true
 	return name + "(" + field + ")"
@@ -576,8 +599,11 @@ func (m *mapper) written(s Slot, goType, field string) string {
 	if t == nil {
 		return field
 	}
-	if isSlice(goType) && !nullable && !(t.Kind == "json" && admitsNull(t.Schema)) {
+	if (isSlice(goType) || isMap(goType)) && !nullable && !(t.Kind == "json" && admitsNull(t.Schema)) {
 		field = m.orEmpty(goType, field)
+	}
+	if list, ok := strings.CutPrefix(goType, "*"); ok && t.Kind == "json" && !admitsNull(t.Schema) {
+		field = m.filled(list, field)
 	}
 	if m.wired(t) {
 		m.pkg.uses["reyloArg"] = true
@@ -585,13 +611,13 @@ func (m *mapper) written(s Slot, goType, field string) string {
 	}
 	switch {
 	case t.Kind == "json" && strings.TrimPrefix(goType, "*") != "json.RawMessage" && nullable:
-		return use("reyloJSONOrNull", field)
+		return m.held(s, use("reyloJSONOrNull", field))
 	case t.Kind == "json" && strings.TrimPrefix(goType, "*") != "json.RawMessage":
-		return use("reyloJSONArg", field)
+		return m.held(s, use("reyloJSONArg", field))
 	case t.Kind == "json" && nullable:
-		return use("reyloRawOrNull", field)
+		return m.held(s, use("reyloRawOrNull", field))
 	case t.Kind == "json":
-		return use("reyloRawArg", field)
+		return m.held(s, use("reyloRawArg", field))
 	case structured(t):
 		// A row parameter's rows, which the statement reads from JSON.
 		if t.Kind == "struct" {
@@ -654,20 +680,29 @@ func (m *mapper) written(s Slot, goType, field string) string {
 	return field
 }
 
+// held is a JSON parameter's text arg, held to the schemas its casts write.
+func (m *mapper) held(s Slot, arg string) string {
+	for i, schema := range m.casts[""] {
+		if i == 0 && s.Optional && !s.Nullable {
+			// One left out has the default its schema gives it.
+			m.pkg.uses["reyloGiven"] = true
+			arg = fmt.Sprintf("reyloGiven(%s, %s)", schema, arg)
+		}
+		m.pkg.uses["reyloHeld"] = true
+		arg = fmt.Sprintf("reyloHeld(%s, %s)", schema, arg)
+	}
+	return arg
+}
+
 // member is a member of a row parameter, or of a composite in one: its name in the JSON the statement reads the row
 // from, its value as that JSON writes it, and what a null there means. A list in a composite may hold a null.
 func (m *mapper) member(s Slot, goType, field string, composite bool) string {
 	given := field
 	switch {
-	case !s.Nullable && isSlice(goType):
+	case !s.Nullable && (isSlice(goType) || isMap(goType)):
 		field = m.orEmpty(goType, field)
-	case strings.HasPrefix(goType, "*") && isSlice(goType[1:]):
-		fill := "reyloFill"
-		if goType[1:] == hstore {
-			fill = "reyloFillHstore"
-		}
-		m.pkg.uses[fill] = true
-		field = fill + "(" + field + ")"
+	case strings.HasPrefix(goType, "*"):
+		field = m.filled(goType[1:], field)
 	}
 	value := field
 	if m.pkg.target == pgx {
@@ -687,6 +722,10 @@ func (m *mapper) member(s Slot, goType, field string, composite bool) string {
 	}
 	if !composite {
 		value = m.noNulls(s.Type, goType, given, value)
+		for _, schema := range m.casts[s.Name] {
+			m.pkg.uses["reyloHeldMember"] = true
+			value = fmt.Sprintf("reyloHeldMember(%s, %s)", schema, value)
+		}
 	}
 	out := fmt.Sprintf("{name: %q, value: %s", s.Name, value)
 	switch {

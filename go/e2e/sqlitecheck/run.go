@@ -35,6 +35,7 @@ func Run(t *testing.T, driver string) {
 	if _, err := db.ExecContext(ctx, string(schema)); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("checks", func(t *testing.T) { checks(t, ctx, db) })
 	t.Run("date as text", func(t *testing.T) {
 		if _, err := db.ExecContext(ctx, "insert into visits default values"); err != nil {
 			t.Fatal(err)
@@ -71,7 +72,7 @@ func Run(t *testing.T, driver string) {
 		}
 	})
 	t.Run("checked dates", func(t *testing.T) { checkedDates(t, ctx, db) })
-	t.Run("ordinary table", func(t *testing.T) { orders(t, ctx, db) })
+	t.Run("ordinary table", func(t *testing.T) { orders(t, ctx, db, driver) })
 	t.Run("chosen types", func(t *testing.T) { codedOrders(t, ctx, db) })
 	profiles, err := sqlitedb.InsertProfilesQuery{Profiles: []sqlitedb.InsertProfilesProfile{{X姓名: "Han", X: "dash"}}}.Run(ctx, db)
 	if err != nil || len(profiles) != 1 {
@@ -187,7 +188,7 @@ func Run(t *testing.T, driver string) {
 }
 
 // orders checks a table that isn't STRICT, whose columns are read as the types they are declared.
-func orders(t *testing.T, ctx context.Context, db *sql.DB) {
+func orders(t *testing.T, ctx context.Context, db *sql.DB, driver string) {
 	quantity, gift, price, shipped, updated := int64(1)<<53+1, true, 12.5, "2026-01-02 03:04:05", "2026-01-02T03:04:05+02:00"
 	id := uuid.New()
 	full := sqlitedb.InsertOrderQuery{UserID: 1 << 60, Code: "A1", Quantity: &quantity, Total: 9.75, Paid: true, Gift: &gift, Label: []byte{0, 255}, Ref: id.String(), PlacedOn: "2026-01-02", ShippedAt: &shipped, UpdatedAt: &updated, Price: &price}
@@ -211,10 +212,9 @@ func orders(t *testing.T, ctx context.Context, db *sql.DB) {
 	if rows, err := (sqlitedb.PaidOrdersQuery{Paid: true, Code: "A1", Since: "2026-01-01"}).Run(ctx, db); err != nil || len(rows) != 1 || !rows[0].Latest.Equal(at.Truncate(24*time.Hour)) {
 		t.Fatalf("paid orders %v %v", rows, err)
 	}
-	// A UUID may be stored as its bytes or in braces, a truth value as any number above 0, and a real
-	// may be infinite.
+	// A UUID may be stored as its bytes or in braces, and a real may be infinite.
 	for _, ref := range []any{id[:], "{" + id.String() + "}"} {
-		if _, err := db.ExecContext(ctx, "update orders set ref = ?, gift = 2, total = 9e999 where id = ?", ref, a.ID); err != nil {
+		if _, err := db.ExecContext(ctx, "update orders set ref = ?, gift = 1, total = 9e999 where id = ?", ref, a.ID); err != nil {
 			t.Fatal(err)
 		}
 		// An infinity is a number past float64's range in a document, both ways, and JSON has no NaN.
@@ -231,10 +231,15 @@ func orders(t *testing.T, ctx context.Context, db *sql.DB) {
 		}
 	}
 	// A value of another kind is an error that names the column.
-	for _, set := range []string{
+	flags := []string{"paid = 5", "paid = -1"}
+	if driver == "sqlite3" {
+		// mattn/go-sqlite3 gives any number as a truth value.
+		flags = nil
+	}
+	for _, set := range append(flags,
 		"quantity = 'many'", "quantity = 1.5", "quantity = x'3432'", "total = 'free'", "total = '0x1p+4'", "total = 'NaN'", "total = x'31'", "paid = 'perhaps'", "label = 'text'",
-		"ref = 'no-uuid'", "ref = 7", "ref = 'x" + id.String() + "y'", "placed_on = 'someday'", "placed_on = ''", "shipped_at = 'later'", "updated_at = 1767323045", "updated_at = '2026-01-02 m=later'",
-	} {
+		"ref = 'no-uuid'", "ref = 7", "ref = 'x"+id.String()+"y'", "placed_on = 'someday'", "placed_on = ''", "shipped_at = 'later'", "updated_at = 1767323045", "updated_at = '2026-01-02 m=later'",
+	) {
 		if _, err := db.ExecContext(ctx, "update orders set quantity = 1, total = 1, paid = 1, label = x'00', ref = ?, placed_on = '2026-01-02', shipped_at = null, updated_at = null where id = ?", id.String(), a.ID); err != nil {
 			t.Fatal(err)
 		}

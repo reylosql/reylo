@@ -1,0 +1,1 @@
+select :limits::jsonb('{"type": "object", "properties": {"size": {"type": "integer", "minimum": 1, "maximum": 100, "default": 20}, "tag": {"type": "string", "pattern": "^[a-z]+$"}}, "required": ["tag"], "additionalProperties": false}') as limits

@@ -585,6 +585,31 @@ _, err := db.PatchUserQuery{
 }.Run(ctx, pool)
 ```
 
+Reylo checks each value against its cast's schema before the statement runs, and fills in a `default`:
+
+```sql title="db/record_click.sql"
+insert into events (kind, payload)
+values ('click', :payload::jsonb('{
+  "type": "object",
+  "properties": {
+    "x": { "type": "integer", "minimum": 0 },
+    "y": { "type": "integer", "minimum": 0 },
+    "button": { "type": "string", "default": "left" }
+  },
+  "required": ["x", "y"],
+  "additionalProperties": false
+}'))
+```
+
+An unset `Button` is stored as `left`, and a value out of range is an error:
+
+```go
+_, err := db.RecordClickQuery{
+	Payload: db.RecordClickPayload{X: 10, Y: -1},
+}.Run(ctx, pool)
+// … record_click.sql: parameter :payload: /y must be at least 0
+```
+
 These stay `json.RawMessage`:
 
 - JSON with no schema
@@ -653,7 +678,7 @@ Nullable values become pointers like `*string`. Slices, `json.RawMessage`, and `
 | Integers | `int8` to `int64`, `uint8` to `uint64` for unsigned ones |
 | Floats | `float32`, `float64` |
 | Text | `string` |
-| `boolean`, `bit` (SQL Server) | `bool` |
+| `boolean`, `tinyint(1)` (MySQL), `bit` (SQL Server) | `bool` |
 | `bit` (MySQL) | `bool` for `bit(1)`, `uint64` when wider |
 | Binary | `[]byte` |
 | `uuid`, `uniqueidentifier` | `uuid.UUID` (`github.com/google/uuid`) |
@@ -763,15 +788,9 @@ These fail generation:
 | A Postgres row with no declared type, such as `row(1, 'a')` | Select its fields, or cast it to a composite type |
 | Non-`SET` array columns on `go-sql` | Cast to text or JSON in SQL |
 | Optional `?` members in `::row(…)` or `::rows(…)` on MySQL | Pass every key and omit `?` |
+| A cast's `pattern` with a lookahead, a lookbehind, or a backreference | Check the value first, and leave the pattern out of the cast |
 
 To read nested Postgres arrays, set [`allow_nested_arrays`](/docs/configuration#allow_nested_arrays) to `true`. Every array is then a `pgtype.Array[T]`, which holds its dimensions.
-
-A `::jsonb('{…}')` cast types its parameter, but Go doesn't check these keywords yet:
-
-| Keyword | Instead |
-| --- | --- |
-| `minimum`, `pattern`, `maxItems`, and other limits | Check the value first, or put a `CHECK` on the column |
-| `default` | Set the field |
 
 ## Drivers
 

@@ -34,7 +34,7 @@ type GetUserRow struct {
 	Balance   string          `json:"balance"`
 	Score     *float64        `json:"score"`
 	Ratio     *float32        `json:"ratio"`
-	Active    int8            `json:"active"`
+	Active    bool            `json:"active"`
 	Avatar    []byte          `json:"avatar"`
 	Born      *time.Time      `json:"born"`
 	CreatedAt time.Time       `json:"created_at"`

@@ -50,6 +50,7 @@ func newPkg(name string, t target) *pkg {
 	for h := range helpers {
 		shared = append(shared, h)
 	}
+	shared = append(shared, checkNames...)
 	for _, n := range shared {
 		p.names[n] = "reylo.go"
 	}
@@ -138,8 +139,9 @@ func newFile(source string) *file { return &file{source: source, imports: map[st
 type mapper struct {
 	pkg   *pkg
 	file  *file
-	query string // the statement's Go name, which names its nested types
-	lists []list // the types of the values its parameters, columns and fields allow
+	query string              // the statement's Go name, which names its nested types
+	lists []list              // the types of the values its parameters, columns and fields allow
+	casts map[string][]string // the schemas the parameter being written is held to, its members' by name
 }
 
 // list is the type of the values one name of a statement allows, before a number told it from
@@ -199,6 +201,9 @@ func isSlice(goType string) bool {
 	return strings.HasPrefix(goType, "[]") || strings.HasPrefix(goType, "pgtype.Multirange[") || goType == hstore
 }
 
+// isMap says whether a Go type is a map, as a JSON object of no known keys is.
+func isMap(goType string) bool { return strings.HasPrefix(goType, "map[") }
+
 func (m *mapper) goType(t *Type, at place) (string, error) {
 	if t == nil {
 		return "", fmt.Errorf("%s has no type", at.where)
@@ -250,6 +255,10 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 	case "boolean":
 		return "bool", nil
 	case "integer":
+		if t.Label == "tinyint(1)" && !t.Unsigned && m.pkg.dialect == "mysql" {
+			// What MySQL calls a BOOLEAN, which is signed. The driver refuses a number that is neither 1 nor 0.
+			return "bool", nil
+		}
 		bits := t.Bits
 		// An integer of no stated width, or past 64 bits, has no Go integer.
 		if bits > 64 || bits == 0 {
