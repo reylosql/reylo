@@ -375,7 +375,7 @@ func TestBits(t *testing.T) {
 				t.Errorf("%+v was stored otherwise as a row's member %v", r, err)
 			}
 		}
-		// Bits the statement computes are of no known number.
+		// The largest of a BIT is a number once the statement makes the column one.
 		if r, err := (mysqldb.SwitchesMostQuery{}).Run(ctx, db); err != nil || *r.Lit != 1 || r.Mask != 0xaaa || *r.Most != 0xaaa {
 			t.Errorf("read %+v %v", r, err)
 		}

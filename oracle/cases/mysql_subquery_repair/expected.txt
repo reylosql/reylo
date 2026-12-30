@@ -34,7 +34,7 @@ subquery_union.sql: many () -> { id: int, n: bigint }
 subquery_where_false.sql: many () -> { id: int, n: bigint, m: int | bigint? }
 subquery_wildcard.sql: many () -> { id: int?, name: varchar(≤20)?, email: varchar(≤40)?, score: int?, n: bigint }
 subquery_with_cte.sql: many () -> { id: int, name: varchar(≤20), n: bigint }
-subquery_with_key.sql: at_most_one (id: int32) -> { id: int, name: varchar(≤20), n: bigint }
+subquery_with_key.sql: at_most_one (id: int) -> { id: int, name: varchar(≤20), n: bigint }
 subquery_with_left_join.sql: many () -> { id: int, post: int?, title: varchar(≤20)?, n: bigint }
 subquery_with_right_join.sql: many () -> { id: int?, post: int, n: bigint }
 sum_subquery.sql: many () -> { id: int, total: decimal? }

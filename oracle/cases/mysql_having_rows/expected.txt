@@ -20,7 +20,7 @@ no_from_where.sql: one () -> { n: decimal?, j: json bigint(1)[]? }
 null_input.sql: at_most_one () -> { best: decimal?, ids: json int[] }
 null_test.sql: many () -> { store: int, best: decimal? }
 other_column.sql: many () -> { store: int, total: decimal? }
-parameters.sql: at_most_one (a: int32, b: int32) -> { best: bigint? }
+parameters.sql: at_most_one (a: bigint, b: bigint) -> { best: bigint? }
 rebound_with.sql: many () -> { id: int, best: bigint | int? }
 rollup.sql: many () -> { store: int | bigint?, total: decimal?, ids: json int[]? }
 rows_either_arm.sql: at_most_one () -> { total: decimal, ids: json int[] }

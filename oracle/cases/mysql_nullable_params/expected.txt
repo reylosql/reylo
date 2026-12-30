@@ -4,7 +4,7 @@ guard_derived.sql: many (tag: varchar) -> { id: int, tag: text? }
 guard_nullable.sql: many (q: varchar?) -> { id: int }
 guard_other_column.sql: many (name: varchar) -> { id: int }
 guard_with.sql: many (name: varchar) -> { id: int, name: text? }
-guard_with_alias.sql: many (min: int32) -> { id: int }
+guard_with_alias.sql: many (min: bigint) -> { id: int }
 guard_with_columns.sql: many (q: varchar) -> { id: int }
 insert_positions.sql: none (id: int, name: varchar(≤20), email: varchar(≤40)?, bio: varchar(≤40)?) -> {  }
 insert_rows.sql: none (n1: varchar(≤20), e1: varchar(≤40)?, n2: varchar(≤20), e2: varchar(≤40)?) -> {  }
@@ -17,9 +17,9 @@ isnull_call.sql: many (p: varchar) -> { id: int, missing: boolean }
 null_safe.sql: many (email: varchar) -> { id: int }
 replace_parenthesized.sql: none (name: varchar(≤20), email: varchar(≤40)?, bio: varchar(≤40)?) -> {  }
 replace_values.sql: none (id: int, name: varchar(≤20), bio: varchar) -> {  }
-update_aliased.sql: none (bio: varchar(≤40)?, id: int32) -> {  }
-update_expression.sql: none (email: varchar, id: int32) -> {  }
-update_join.sql: none (bio: varchar(≤40)?, title: varchar(≤40), tag: varchar(≤20)?, id: int32) -> {  }
-update_join_tag.sql: none (email: varchar(≤40)?, title: varchar(≤40), tag: varchar(≤20)?, id: int32) -> {  }
-update_set.sql: none (email: varchar(≤40)?, name: varchar(≤20), id: int32) -> {  }
+update_aliased.sql: none (bio: varchar(≤40)?, id: int) -> {  }
+update_expression.sql: none (email: varchar, id: int) -> {  }
+update_join.sql: none (bio: varchar(≤40)?, title: varchar(≤40), tag: varchar(≤20)?, id: int) -> {  }
+update_join_tag.sql: none (email: varchar(≤40)?, title: varchar(≤40), tag: varchar(≤20)?, id: int) -> {  }
+update_set.sql: none (email: varchar(≤40)?, name: varchar(≤20), id: int) -> {  }
 upsert_update_list.sql: none (name: varchar(≤20), email: varchar(≤40)?, bio: varchar(≤40)?, again: varchar(≤20)) -> {  }

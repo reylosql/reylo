@@ -5,7 +5,7 @@ comparisons.sql: many () -> { eq: boolean?, ne: boolean?, lt: boolean?, nse: boo
 expressions_over_flags.sql: many () -> { zero: bigint | int, most: tinyint, plus: bigint | int?, either: tinyint? }
 not_truth_values.sql: many () -> { one: bigint(1), five: bigint(5), cs: bigint(1 | 0), mixed: bigint | int?, plus: bigint | int? }
 passed_through.sql: many () -> { co: boolean, ifn: boolean?, iff: boolean?, cs: boolean?, ni: boolean?, sub: boolean?, ex: boolean }
-placeholders.sql: many (n: int32, m: int32, s: varchar, p: int32) -> { eq: boolean?, listed: boolean?, lk: boolean?, co: boolean? }
+placeholders.sql: many (n: bigint, m: bigint, s: varchar, p: bigint) -> { eq: boolean?, listed: boolean?, lk: boolean?, co: boolean? }
 rollup.sql: many () -> { same: boolean?, n: bigint }
 through_derived.sql: many () -> { x: tinyint(1)?, y: bigint | int? }
 through_view.sql: many () -> { done: tinyint(1), same: bigint | int? }
