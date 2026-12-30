@@ -1,0 +1,1 @@
+select (select json_agg(json_build_object('id', id, 'self', p.id in (select author_id from posts), 'around', p.name, 'has', exists (select 1 from posts o where o.editor_id = q.id), 'in', q.id in (select editor_id from posts))) from people q) as l, (select json_agg(json_build_object('id', id, 'same', q.name = p.name)) from people q where q.team_id = p.team_id) as m from people p

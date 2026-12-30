@@ -1,0 +1,1 @@
+select to_json(tags) as a, to_jsonb(tags) as b, array_to_json(tags) as c, to_json(scores) as d, to_jsonb(grid) as e, to_json(array[id, 2]) as f, to_json(array(select title from things)) as g from things

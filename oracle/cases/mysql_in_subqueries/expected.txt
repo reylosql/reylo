@@ -1,0 +1,17 @@
+aggregated.sql: many () -> { a: boolean?, b: boolean }
+captured.sql: many () -> { a: boolean?, b: boolean, c: boolean? }
+grouped.sql: many () -> { a: boolean?, n: bigint }
+json.sql: many () -> { j: json { has: boolean, none: boolean, in: boolean?, edited: boolean? } }
+named_value.sql: many () -> { a: boolean, b: boolean? }
+null_test.sql: many () -> { a: boolean?, b: boolean? }
+null_values.sql: many () -> { a: boolean?, b: boolean?, c: boolean?, d: boolean? }
+outer_joined.sql: many () -> { id: int, a: boolean?, b: boolean? }
+param.sql: many (1: varchar) -> { a: boolean }
+plain.sql: many () -> { a: boolean, b: boolean, c: boolean, e: boolean }
+quantified.sql: many () -> { a: bigint | int, b: bigint | int, c: bigint | int? }
+rolled_up.sql: many () -> { a: boolean?, n: bigint }
+rows.sql: many () -> { a: boolean? }
+set_operations.sql: many () -> { a: boolean?, b: boolean?, c: boolean?, d: boolean, e: boolean }
+tested.sql: many () -> { a: boolean? }
+unions.sql: many () -> { a: boolean, b: boolean? }
+with_query.sql: many () -> { a: boolean, b: boolean? }
