@@ -125,6 +125,12 @@ pub fn json_rest<S: Serializer>(named: &[&str], rest: &serde_json::Map<String, s
     }
 }
 
+/// Reads a key its object may leave out: `Some` of whatever is there, so that a `null` isn't taken for a key left out.
+#[doc(hidden)]
+pub fn given<'de, D: serde::Deserializer<'de>, T: serde::Deserialize<'de>>(value: D) -> Result<Option<T>, D::Error> {
+    T::deserialize(value).map(Some)
+}
+
 /// Writes the JSON member `name`, none for NULL, and refuses JSON's own null, which the database would read as
 /// SQL NULL.
 #[doc(hidden)]
