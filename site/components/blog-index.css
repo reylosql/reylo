@@ -157,7 +157,7 @@
   inset: -1px;
   pointer-events: none;
   z-index: 3;
-  color: hsl(0 0% 63%);
+  color: hsl(0 0% 37%); /* --reylo-tick's dark value: this plate is dark in both themes */
   opacity: 0.72;
   transition: color 160ms, opacity 160ms;
   background: var(--dk-corner-marks);
