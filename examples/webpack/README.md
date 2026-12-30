@@ -1,6 +1,6 @@
 # Reylo example: webpack
 
-A small Node HTTP server that imports `.sql` files as typed queries and runs them on MySQL through mysql2, bundled by webpack 5 into one ES module, `dist/server.mjs`, that runs with `node` and no preload. It is the setup of [webpack](https://reylo.dev/#setup-webpack) in the docs.
+A small Node HTTP server that imports `.sql` files as typed queries and runs them on MySQL with Reylo's client, bundled by webpack 5 into one ES module, `dist/server.mjs`, that runs with `node` and no preload. It is the setup of [webpack](https://reylo.dev/#setup-webpack) in the docs.
 
 ## Run it
 
@@ -29,13 +29,13 @@ $ curl -X POST -d '{"user_id":2,"title":"From bob"}' localhost:3000/posts
 {"id":"3"}
 ```
 
-The route `/users/99` answers 404, and the `POST` 201. Each `POST` adds a post; `nub run setup` starts over. A `DATABASE_URL` in the environment wins over `.env`. The bundle `dist/server.mjs` carries mysql2 and Reylo's run time, so it runs from any directory, without `node_modules`.
+The route `/users/99` answers 404, and the `POST` 201. Each `POST` adds a post; `nub run setup` starts over. A `DATABASE_URL` in the environment wins over `.env`. The bundle `dist/server.mjs` carries Reylo's client and run time, so it runs from any directory, without `node_modules`.
 
 Misspell a column in `queries/get_user.sql` and run `nub run typecheck` again: the error names the file, such as `queries/get_user.sql(1,1): error reylo6: Unknown column 'nmae' in 'field list' (ER_BAD_FIELD_ERROR)`. MySQL reports no position for a prepare error, so the error covers the whole statement. The build, `nub run build`, fails on it too, with `queries/get_user.sql:1:1: Unknown column 'nmae' in 'field list' (ER_BAD_FIELD_ERROR)`.
 
 ## How Reylo is wired in
 
-- In `package.json`, `reylo` is a dependency, because each `.sql` module imports its run time, which webpack bundles into `dist/server.mjs`. The `typescript` 7.1 package is a dev dependency, used by the type check, and `reylo` brings the engine that analyzes each statement for the machine, which the type check and the build use. The `mysql2` package is the driver the app runs the queries with; the type check and the build read the schema over the engine's own connection.
+- In `package.json`, `reylo` is a dependency, because each `.sql` module imports its run time, which webpack bundles into `dist/server.mjs`. The `typescript` 7.1 package is a dev dependency, used by the type check, and `reylo` brings the engine that analyzes each statement for the machine, which the type check and the build use.
 - In `webpack.config.mjs`, `rule()` from `reylo/webpack` turns each `.sql` import into a module that runs the statement, and bundles your migrations when the app calls `migrate`. The loader analyzes the statement at build time, against the database `DATABASE_URL` names, so the bundle needs neither the database's schema nor a preload when it runs. The rest of the file is webpack's own setup for a Node server: `target: "node24"`, `output.module` for an ES module, and swc-loader for TypeScript.
 - In the `package.json` scripts, `typecheck` is `tsc --noEmit --runExternalCode`, the flag that lets `tsc` run the content mapper. The `build` script is `webpack`, which needs nothing from Reylo but the rule. The `start` script is `node --env-file-if-exists=.env dist/server.mjs`, with no preload. The `dev` script runs the sources with `node --watch --env-file-if-exists=.env --import reylo/register src/server.ts`: Node strips the types, `--import reylo/register` turns each `.sql` import into a module as Node loads it, and `--watch` restarts on a change to a `.sql` file too.
 - In `tsconfig.json`, `contentMappers` names `reylo`, whose package lists the extensions it takes: `.sql`, which types each import from the database, and the project file, `.reylo.yaml` or `.reylo.yml`. The `include` option is `src`, `queries` and `setup.ts`, so every query is checked, imported or not, and `setup.sql`, a script rather than one query, stays out. The options `verbatimModuleSyntax` and `erasableSyntaxOnly` keep the sources to what Node's type stripping runs in `dev`.
@@ -45,7 +45,7 @@ Misspell a column in `queries/get_user.sql` and run `nub run typecheck` again: t
 
 ## In your own project
 
-- Install from npm instead of the `link:` dependencies: `npm install reylo mysql2` and `npm install -D typescript`.
+- Install from npm instead of the `link:` dependencies: `npm install reylo` and `npm install -D typescript`.
 
 ## Notes
 

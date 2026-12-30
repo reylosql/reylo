@@ -8,9 +8,6 @@ importers:
 
   .:
     dependencies:
-      postgres:
-        specifier: ^4.2.0
-        version: 4.2.0
       reylo:
         specifier: link:../../dist/reylo
         version: link:../../dist/reylo
@@ -29,11 +26,6 @@ packages:
 
   '@emnapi/core@2.0.0-beta.2':
     resolution: {integrity: sha512-MzCVoWtcg4Pm2B3je5mMvYMvj3MmBKw+fU7vbsJc9/iT8ip6/eYIHo/Dsm/mr+wsHB6SEyJDuxB09Yy6r/8+4A==}
-    peerDependencies:
-      '@emnapi/runtime': '*'
-    peerDependenciesMeta:
-      '@emnapi/runtime':
-        optional: true
 
   '@emnapi/runtime@2.0.0-beta.2':
     resolution: {integrity: sha512-JcrSPzPvZuNZvJqPTF9Fw25LbOJ8avzFVlaf2grmH4Cku0oGP47tRgqPZadcfj3YoZMHkFVnCYFbQM8I+i5QEw==}
@@ -139,11 +131,6 @@ packages:
     resolution: {integrity: sha512-bBl1MB2gF26PSPy3CiDLiv+A6JGI546WbsDR34LfKAywSGeBeQXaDanoDG6QdZDJs53M1QyJir5MTKTu1n4ptA==}
     engines: {node: ^20.19.0 || ^22.13.0 || >=23.5.0}
     cpu: [wasm32]
-    peerDependencies:
-      '@oxc-project/types': '*'
-    peerDependenciesMeta:
-      '@oxc-project/types':
-        optional: true
 
   '@rolldown/binding-win32-arm64-msvc@1.3.3':
     resolution: {integrity: sha512-6rZur0hyen4LPhOxWIg7az1YX+Eo8Vvauc0D6lFYGK/QCvN+1XpnB8aFe3jQc/PBUGIReJJnLX3sS8h33/5v7A==}
@@ -292,10 +279,6 @@ packages:
     cpu: [x64]
     os: [win32]
 
-  postgres@4.2.0:
-    resolution: {integrity: sha512-9/HKJPaDuY7bhg97y8aYcTaF9hNAXGu85Fo/TNGnPkVoTGZWLsJNcLmhjv291K4mxC4glRdsfsbV42986JbntQ==}
-    engines: {node: '>=18'}
-
   rolldown@1.3.3:
     resolution: {integrity: sha512-ksB1g74e7haRy02OYm4lOQAlr6sK6hBpAY5R+YC30Gkv4L1COwF6M9umBAYAPxWpGow6Vr+IXtyDjH9fq7A+Zg==}
     engines: {node: ^20.19.0 || >=22.12.0}
@@ -314,12 +297,10 @@ packages:
 
 snapshots:
 
-  '@emnapi/core@2.0.0-beta.2(@emnapi/runtime@2.0.0-beta.2)':
+  '@emnapi/core@2.0.0-beta.2':
     dependencies:
       '@emnapi/wasi-threads': 2.2.0
       tslib: 2.9.1
-    optionalDependencies:
-      '@emnapi/runtime': 2.0.0-beta.2
     optional: true
 
   '@emnapi/runtime@2.0.0-beta.2':
@@ -332,9 +313,9 @@ snapshots:
       tslib: 2.9.1
     optional: true
 
-  '@napi-rs/wasm-runtime@1.2.6(@emnapi/core@2.0.0-beta.2(@emnapi/runtime@2.0.0-beta.2))(@emnapi/runtime@2.0.0-beta.2)':
+  '@napi-rs/wasm-runtime@1.2.6(@emnapi/core@2.0.0-beta.2)(@emnapi/runtime@2.0.0-beta.2)':
     dependencies:
-      '@emnapi/core': 2.0.0-beta.2(@emnapi/runtime@2.0.0-beta.2)
+      '@emnapi/core': 2.0.0-beta.2
       '@emnapi/runtime': 2.0.0-beta.2
       '@tybys/wasm-util': 0.10.5
     optional: true
@@ -380,13 +361,11 @@ snapshots:
   '@rolldown/binding-openharmony-arm64@1.3.3':
     optional: true
 
-  '@rolldown/binding-wasm32-wasi@1.3.3(@oxc-project/types@0.159.0)':
+  '@rolldown/binding-wasm32-wasi@1.3.3':
     dependencies:
-      '@emnapi/core': 2.0.0-beta.2(@emnapi/runtime@2.0.0-beta.2)
+      '@emnapi/core': 2.0.0-beta.2
       '@emnapi/runtime': 2.0.0-beta.2
-      '@napi-rs/wasm-runtime': 1.2.6(@emnapi/core@2.0.0-beta.2(@emnapi/runtime@2.0.0-beta.2))(@emnapi/runtime@2.0.0-beta.2)
-    optionalDependencies:
-      '@oxc-project/types': 0.159.0
+      '@napi-rs/wasm-runtime': 1.2.6(@emnapi/core@2.0.0-beta.2)(@emnapi/runtime@2.0.0-beta.2)
     optional: true
 
   '@rolldown/binding-win32-arm64-msvc@1.3.3':
@@ -469,8 +448,6 @@ snapshots:
   '@typescript/typescript-win32-x64@7.1.2':
     optional: true
 
-  postgres@4.2.0: {}
-
   rolldown@1.3.3:
     dependencies:
       '@oxc-project/types': 0.159.0
@@ -489,7 +466,7 @@ snapshots:
       '@rolldown/binding-linux-x64-gnu': 1.3.3
       '@rolldown/binding-linux-x64-musl': 1.3.3
       '@rolldown/binding-openharmony-arm64': 1.3.3
-      '@rolldown/binding-wasm32-wasi': 1.3.3(@oxc-project/types@0.159.0)
+      '@rolldown/binding-wasm32-wasi': 1.3.3
       '@rolldown/binding-win32-arm64-msvc': 1.3.3
       '@rolldown/binding-win32-x64-msvc': 1.3.3
 

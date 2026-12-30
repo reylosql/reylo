@@ -126,6 +126,14 @@ export declare namespace StandardQueryV1 {
     : [input: StandardTypedV1.InferInput<Q>];
 }
 
+/** What a Standard Query takes, and for one of Reylo's own more arguments than any call has. TypeScript names every signature a call's arguments fit the number of, so an error in a call of a Reylo query is then of the one signature that is for it. */
+type Others<Q extends StandardTypedV1> = Q extends { readonly bindParams: unknown } ? [never, never, never, never] : StandardQueryV1.InferArgs<Q>;
+/** What runs a Standard Query of any tool's: Reylo's own drivers (src/postgres.ts). `Now` is of a database that answers at once. */
+export interface RunsStandard<D extends Dialect, Now = false> {
+  /** Runs a Standard Query, which another tool may have made, and gives back its output. */
+  run<Q extends StandardQueryV1<any, any, D>>(query: Q, ...input: Others<Q>): Now extends true ? StandardTypedV1.InferOutput<Q> : Promise<StandardTypedV1.InferOutput<Q>>;
+}
+
 /** The query members of a statement: the encode and the decode its adapters run, with no driver between them. */
 export function standardQuery<D extends Dialect>(q: Statement<D>): StandardQueryV1.Query<any, D> {
   const of = q.source ? `${q.source}: ` : "", postgres = q.dialect === "postgres", names = columnNames(q);
