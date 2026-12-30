@@ -505,7 +505,7 @@ priv fn reylo_within_bytes(s: str, most: u64, query: str, column: str) -> str fa
 }
 
 /// A decimal's text, held to the precision and the scale its member is written with, which Postgres
-/// would round it to. A NaN and what is no number are Postgres's to take or refuse.
+/// would round it to. A NaN and an infinity are Postgres's to take or refuse.
 priv fn reylo_scaled(s: str, precision: i64, scale: i64, query: str, column: str) -> str fails { Unreadable } {
     let t = s.trim()
     let b: [u8] = t
@@ -527,8 +527,11 @@ priv fn reylo_scaled(s: str, precision: i64, scale: i64, query: str, column: str
         i += 1
     }
     if i < n {
-        if b[i] != 'e' && b[i] != 'E' { return s.clone() }
-        power += try { std.num.parse_i64(t[i + 1..n].clone())? } catch { _ => return s.clone() }
+        let word = t.lower().replace("-", "").replace("+", "")
+        if word == "nan" || word == "inf" || word == "infinity" { return s.clone() }
+        let ten: Option<i64> = if b[i] == 'e' || b[i] == 'E' { try { std.num.parse_i64(t[i + 1..n].clone())? } } else { .None }
+        let .Some(by) = ten else { fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold $s: write it as 1234.5" } }
+        power += by
     }
     if digits > 0 && (power + zeros < -scale || digits + zeros + power > precision - scale) {
         fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold $s: its type has a precision of $precision and a scale of $scale" }
@@ -625,32 +628,26 @@ priv fn reylo_span(s: str, digits: u64, query: str, column: str) -> str fails { 
     while end < n && b[end] >= '0' && b[end] <= '9' { end += 1 }
     let held = point == n || point > 2 && b[point - 3] == ':' && !s[end..n].contains(".")
     if digits < 6 { for unit in ["ms", "us", "milli", "micro"] { if s.lower().contains(unit) { held = false } } }
+    // An exponent hides one, as in `15e-1`.
+    for i in 1..n { if (b[i] == 'e' || b[i] == 'E') && b[i - 1] >= '0' && b[i - 1] <= '9' { held = false } }
     if !held { fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold $s: write it as 1 day 02:03:04.5" } }
     // One cut to whole seconds keeps its point: `59:59.0` is minutes and seconds, and `59:59` hours and minutes.
     if end <= point + 1 + digits { s.clone() } else { "${s[0..point]}.${if digits == 0 { "0" } else { s[point + 1..point + 1 + digits].clone() }}${s[end..n]}" }
 }
 
-/// An amount of `money` an app writes as text. Postgres reads it as the server's locale writes one, and rounds what is past
-/// its decimals, so its last separator is the one before them.
+/// An amount of `money` an app writes as text, in the form of the C locale and those like it. A server of another refuses
+/// that for its symbol, where some would read `1,99` or `19.95` as a hundred times as much.
 priv fn reylo_money_within(s: str, query: str, column: str) -> str fails { Unreadable } {
     let b: [u8] = s
-    let last: Option<u64> = .None
-    let group: u64 = 3
-    let count: u64 = 0
-    for i in 0..b.len() {
-        if b[i] == '.' || b[i] == ',' {
-            if last is .Some(at) && b[at] == '.' && count != 3 { group = 0 }
-            last = .Some(i)
-            count = 0
-        } else if b[i] >= '0' && b[i] <= '9' { count += 1 }
-    }
-    if last is .Some(_) && (count == 0 || count > 2) || group == 0 {
-        fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold $s: write its two decimals last, as in 1,234.50" }
-    }
+    let n = b.len()
+    let at: u64 = if s.starts_with("-") { 1 } else { 0 }
+    let held = n > at + 4 && b[at] == '$' && b[n - 3] == '.' && b[at + 1] != ','
+    for i in at + 1..n { if i + 3 != n && (b[i] < '0' || b[i] > '9') && (b[i] != ',' || i + 3 > n) { held = false } }
+    if !held { fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold $s: write it as $$1,234.50" } }
     s.clone()
 }
 
-/// The same of a decimal.
+/// A decimal sent as `money`, which has two decimals.
 priv fn reylo_money_held(d: decimal.Decimal, query: str, column: str) -> decimal.Decimal fails { Unreadable } {
     let s = d.to_str()
     if reylo_finer(s, s.find(".") ?? s.len(), 2) { fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold $s: money has two decimals" } }
