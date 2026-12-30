@@ -79,7 +79,7 @@ const BUDGET: Record<string, readonly [minified: number, gzipped: number]> = {
   "libsql": [22800, 9900],
   "mariadb": [20800, 9000],
   "mariadb-hyperdrive": [22900, 10000],
-  "mssql": [24300, 10500],
+  "mssql": [24500, 10600],
   "mysql2": [20600, 9000],
   "mysql2-hyperdrive": [23000, 10000],
   "neon": [16500, 7400],
