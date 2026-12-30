@@ -1,8 +1,8 @@
 columns_listed.sql: many () -> { label: varchar(≤10), id: int, fixed: bigint | int }
 decimal_constant.sql: at_most_one () -> { n: bigint }
 derived_key_after_star.sql: many (label: varchar) -> { id: int }
-derived_key_before_star.sql: at_most_one (k: int32) -> { label: varchar(≤10) }
-derived_key_parenthesized.sql: at_most_one (id: int32) -> { n: bigint }
+derived_key_before_star.sql: at_most_one (k: int) -> { label: varchar(≤10) }
+derived_key_parenthesized.sql: at_most_one (id: int) -> { n: bigint }
 derived_star.sql: many () -> { id: int }
 negative_constant.sql: at_most_one () -> { n: bigint }
 odbc_escape.sql: many () -> { label: varchar(≤10), id: int }

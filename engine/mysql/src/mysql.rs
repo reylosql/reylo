@@ -444,7 +444,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
             .iter()
             .map(|name| {
                 let ty = match places.get(name.as_str()).and_then(|&i| raw.params.get(i)) {
-                    Some(p) => param_type(p.r#type, p.charset),
+                    Some(p) => param_type(p.r#type, p.flags, p.charset),
                     None => Type::unknown(),
                 };
                 Param::new(name.clone(), ty)
@@ -675,7 +675,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         .map(|name| {
             let index = places.get(name.as_str()).copied();
             let described = index.and_then(|i| raw.params.get(i));
-            let ty = described.map_or_else(Type::unknown, |p| param_type(p.r#type, p.charset));
+            let ty = described.map_or_else(Type::unknown, |p| param_type(p.r#type, p.flags, p.charset));
             // Only an integer or a BIT context is narrowed: those are the ones the prepare describes alike for every column. So are
             // an ENUM's and a SET's, which the prepare describes as a string, the text a label and members are bound as.
             let labelled = |t: &Type| matches!(&t.kind, TyKind::Array(a) if a.distinct) || matches!(&t.kind, TyKind::Enum(_) | TyKind::Literal(_));
@@ -3578,15 +3578,16 @@ fn nulls_written(sql: &str, options: syntax::mysql::Options, null: &str) -> Opti
 }
 
 /// A parameter's type from the server's context guess. Every integer context comes back as
-/// LONGLONG, whatever the column's width, so an integer parameter is a plain number (the run
-/// time's parameter types widen it to the BIGINT and TINYINT(1) values a row returns). A YEAR
+/// LONGLONG, whatever the column's width, so an integer parameter is a BIGINT, UNSIGNED where
+/// the server says so, as beside an unsigned expression or in a LIMIT, where no column
+/// the statement names says less ([`crate::mysql_params::declared`]). A YEAR
 /// context stays a YEAR, which reads the number 0 as 0000 and its text as 2000, so the run time
 /// binds it as a number. A BIT context comes back as BIT with the length 64, whatever the
 /// column's, and a BIT(1) column is a truth value where a row holds it, so the parameter is either.
-fn param_type(code: u32, charset: u32) -> Type {
+fn param_type(code: u32, flags: u32, charset: u32) -> Type {
     match code {
         13 => crate::mysql_types::of(13, 0, charset, None),
-        1 | 2 | 3 | 8 | 9 => Type::integer(32),
+        1 | 2 | 3 | 8 | 9 => crate::mysql_types::of(8, flags, 0, None),
         16 => Type::union(vec![Type::boolean(), crate::mysql_types::bits(None)]),
         _ => crate::mysql_types::of(code, 0, charset, None),
     }
@@ -5707,12 +5708,21 @@ pub(crate) mod tests {
     }
 
     #[test]
+    fn an_integer_parameter_no_column_places_keeps_the_servers_sign() {
+        // MySQL 8.4 describes a LIMIT's with the flags 160, UNSIGNED (32) among them, and a comparison's with 128.
+        let described = json!({ "columns": [{ "name": "id", "type": 3, "flags": 1 }], "params": [{ "type": 8, "flags": 128 }, { "type": 8, "flags": 160 }] });
+        let (analysis, _) = analyzed("select id from users where big + 1 = :next limit :n", described, "STRICT_TRANS_TABLES");
+        let unsigned: Vec<bool> = analysis.params.iter().map(|p| matches!(&p.ty.kind, TyKind::Integer(i) if i.unsigned && i.bits == Some(64))).collect();
+        assert_eq!(unsigned, [false, true]);
+    }
+
+    #[test]
     fn a_bit_context_parameter_is_a_truth_value_or_bytes() {
         // MySQL 8.4 describes `bit1 = ?` as BIT (16) of length 64, a BIT(1) column's and a BIT(8)'s alike.
         let described = json!({ "columns": [{ "name": "id", "type": 3, "flags": 1 }], "params": [{ "type": 16 }, { "type": 253, "charset": 63 }, { "type": 8 }] });
         let (analysis, _) = analyzed("select id from users where bit1 = :b and raw = :r and big = :n", described, "STRICT_TRANS_TABLES");
         let types: Vec<String> = analysis.params.iter().map(|p| format!("{}={}", p.name, p.ty.short())).collect();
-        assert_eq!(types, ["b=boolean | bit(boolean[])", "r=varbinary", "n=int32"]);
+        assert_eq!(types, ["b=boolean | bit(boolean[])", "r=varbinary", "n=bigint"]);
     }
 
     #[test]

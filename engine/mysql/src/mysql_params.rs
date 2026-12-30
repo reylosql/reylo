@@ -71,7 +71,7 @@ pub(crate) fn prefetch(statement: &Statement, names: &Names, host: &Host) {
 fn typed_tables(statement: &Statement, names: &Names) -> Vec<String> {
     let mut tables = written_tables(&typed_targets(statement, names));
     tables.extend(written_tables(&filled(statement, names, Fill::Bare)));
-    tables.extend(traced(statement).into_iter().flat_map(|traced| traced.from).map(|(_, table)| table.to_string()));
+    tables.extend(traced_source(statement).into_iter().flat_map(|traced| traced.from).map(|(_, table)| table.to_string()));
     tables.sort();
     tables.dedup();
     tables
@@ -119,6 +119,19 @@ impl Traced<'_> {
 /// column of that table, as it does for a view's column under a wildcard ([`Traced::origin`]); an
 /// expression has no origin.
 pub(crate) fn traced(statement: &Statement) -> Option<Traced<'_>> {
+    let Statement::Query(q) = statement else { return None };
+    traced_query(q)
+}
+
+/// [`traced`], or the same of the query that feeds an INSERT, whose tables are read alike.
+fn traced_source(statement: &Statement) -> Option<Traced<'_>> {
+    match statement {
+        Statement::Insert(insert) => insert.source.as_deref().and_then(traced_query),
+        _ => traced(statement),
+    }
+}
+
+fn traced_query(q: &Query) -> Option<Traced<'_>> {
     fn factors<'s>(factor: &'s TableFactor, out: &mut Vec<(&'s str, &'s str)>) -> Option<()> {
         match factor {
             TableFactor::Table { name, alias, args: None, .. } => {
@@ -135,7 +148,6 @@ pub(crate) fn traced(statement: &Statement) -> Option<Traced<'_>> {
         }
         Some(())
     }
-    let Statement::Query(q) = statement else { return None };
     if q.with.is_some() {
         return None;
     }
@@ -175,8 +187,8 @@ pub(crate) struct Typed {
     pub tables: mysql_tables::Tables,
 }
 
-/// The type a column's definition gives where a prepare says less of it: a BIGINT's 64 bits, a
-/// TINYINT(1)'s the integer a client reads as a truth value, a BIT's its width in bits, an ENUM's
+/// The type a column's definition gives where a prepare says less of it: an integer's width and
+/// whether it is UNSIGNED, a TINYINT(1)'s the integer a client reads as a truth value, a BIT's its width in bits, an ENUM's
 /// one of its labels, a SET's its members, each one of its labels, which the prepare types as text,
 /// and a spatial column's shape and SRID, which the prepare describes as any geometry. A view's
 /// column declares no shape: MySQL lists the one an expression declares (`ST_MakeEnvelope` a
@@ -187,8 +199,12 @@ pub(crate) fn declared(table: &Table, column: &Column) -> Option<crate::types::T
     // An ENUM's and a SET's labels keep their case.
     let labels = || crate::mysql_types::labels(&column.column_type);
     match mysql_tables::data_type(&written).as_str() {
-        "bigint" => Some(crate::mysql_types::of(8, unsigned, 0, None)),
         "tinyint" if written.starts_with("tinyint(1)") => Some(crate::mysql_types::of(1, unsigned, 0, Some(1))),
+        "tinyint" => Some(crate::mysql_types::of(1, unsigned, 0, None)),
+        "smallint" => Some(crate::mysql_types::of(2, unsigned, 0, None)),
+        "mediumint" => Some(crate::mysql_types::of(9, unsigned, 0, None)),
+        "int" => Some(crate::mysql_types::of(3, unsigned, 0, None)),
+        "bigint" => Some(crate::mysql_types::of(8, unsigned, 0, None)),
         "bit" => Some(crate::mysql_types::bits(written.split_once('(').and_then(|(_, rest)| rest.split(')').next()).and_then(|n| n.trim().parse().ok()))),
         "enum" => Some(crate::mysql_types::enumeration(labels())),
         "set" => Some(crate::mysql_types::set_of(labels())),
@@ -199,9 +215,9 @@ pub(crate) fn declared(table: &Table, column: &Column) -> Option<crate::types::T
 
 /// The type of each parameter whose column the statement names directly, where it differs from
 /// what MySQL's prepare says: the server describes every integer context as a BIGINT and a BIT
-/// context as BIT(64), whatever the column, so a parameter written to or compared with a BIGINT
-/// column is `int8`, one with a TINYINT(1) or BIT(1) column, which a row returns as a truth
-/// value, `bool|int4`, and one with a wider BIT column `bytea` ([`declared`]). A row's value then
+/// context as BIT(64), whatever the column, so a parameter written to or compared with an integer
+/// column is an integer of its width, one with a TINYINT(1) or BIT(1) column, which a row returns
+/// as a truth value, that column's, and one with a wider BIT column its bits ([`declared`]). A row's value then
 /// goes back in as a parameter of its type (the round-trip rule). A parameter whose
 /// columns disagree keeps the prepare's type. And the comments of those columns, for their doc
 /// comments.
@@ -313,7 +329,7 @@ fn compared(statement: &Statement, names: &Names, mode: Compare) -> Vec<(String,
     }
     // A bare name over a join takes the columns of every table in it, which only a SELECT whose
     // columns are traced to its tables reads whatever its parameters ([`typed_tables`]).
-    if traced(statement).is_none() {
+    if traced_source(statement).is_none() {
         out.retain(|(_, _, target)| !matches!(target, Target::Among(..)));
     }
     out
@@ -325,7 +341,7 @@ fn delete_sources(delete: &ast::Delete) -> &[TableWithJoins] {
     delete.using.as_deref().unwrap_or(from)
 }
 
-/// The comparisons of an UPDATE's or a DELETE's WHERE, which sees `ctes`, the WITH queries a WITH
+/// The comparisons of an UPDATE's or a DELETE's WHERE, or of the query that feeds an INSERT, which sees `ctes`, the WITH queries a WITH
 /// clause before it names: those are never tables.
 fn compared_write<'a>(statement: &'a Statement, ctes: &[Cte<'a>], names: &Names, mode: Compare, out: &mut Vec<(String, String, Target)>) {
     match statement {
@@ -333,6 +349,11 @@ fn compared_write<'a>(statement: &'a Statement, ctes: &[Cte<'a>], names: &Names,
         Statement::Delete(delete) => {
             let from = delete_sources(delete);
             compared_select(&from.iter().collect::<Vec<_>>(), delete.selection.iter().collect(), None, ctes, false, names, mode, out);
+        }
+        Statement::Insert(insert) => {
+            if let Some(source) = &insert.source {
+                compared_query(source, ctes, false, names, mode, out);
+            }
         }
         _ => {}
     }
@@ -840,7 +861,7 @@ fn filled(statement: &Statement, names: &Names, fill: Fill) -> Vec<(String, Stri
                 return out;
             }
             let target_at = |i: usize| if columns.is_empty() { Some(Target::Position(i)) } else { columns.get(i).map(|c| Target::Name(c.clone())) };
-            match insert.source.as_ref().filter(|q| q.with.is_none()).map(|q| q.body.as_ref()) {
+            match insert.source.as_ref().map(|q| q.body.as_ref()) {
                 Some(SetExpr::Values(values)) => {
                     for row in &values.rows {
                         for (i, value) in row.content.iter().enumerate() {
@@ -1449,6 +1470,7 @@ mod tests {
         assert_eq!(param_ids("select id from posts where writer <> :a and id not in (:p, :q) and not (id = :r)"), [p("a", &author), p("p", &post), p("q", &post), p("r", &post)]);
         // Written whole: VALUES by name and by place, past an INVISIBLE column, SET, and ON DUPLICATE KEY UPDATE.
         assert_eq!(param_ids("insert into posts (writer, id) values (:a, :p)"), [p("a", &author), p("p", &post)]);
+        assert_eq!(param_ids("insert into drafts (id, writer) select id, writer from posts where id = :p and writer = :a and note = :x"), [p("p", &post), p("a", &author), p("x", &None)]);
         assert_eq!(param_ids("insert into drafts values (:d, :a)"), [p("d", &Some("drafts.id".into())), p("a", &author)]);
         assert_eq!(param_ids("insert into posts set id = :p on duplicate key update writer = :a"), [p("p", &post), p("a", &author)]);
         assert_eq!(param_ids("update posts set writer = :a where id = :p"), [p("a", &author), p("p", &post)]);
@@ -1516,27 +1538,33 @@ mod tests {
     fn a_parameter_written_to_or_compared_with_a_column_takes_the_values_its_rows_return() {
         let p = |name: &str, ty: &str| (name.to_string(), ty.to_string());
         // A BIGINT column's rows are BigInts, a TINYINT(1)'s and a BIT(1)'s truth values, a wider BIT's bytes.
-        assert_eq!(param_types("select id from t where big = :b and flag = :f and id = :i and small = :s", 8), [p("b", "bigint"), p("f", "tinyint(1)"), p("i", "int32"), p("s", "int32")]);
+        assert_eq!(param_types("select id from t where big = :b and flag = :f and id = :i and small = :s", 8), [p("b", "bigint"), p("f", "tinyint(1)"), p("i", "int"), p("s", "tinyint")]);
         assert_eq!(param_types("select id from t where bit1 = :one and bits = :eight", 16), [p("one", "bit(boolean[1])"), p("eight", "bit(boolean[8])")]);
         // Either side of a comparison, IN, BETWEEN, under NOT and OR, and a qualified column of a join.
         assert_eq!(param_types("select t.id from t join u on u.id = t.id where :b < t.big or not (u.id in (:x, :y)) and t.big between :lo and :hi", 8), [p("b", "bigint"), p("x", "bigint"), p("y", "bigint"), p("lo", "bigint"), p("hi", "bigint")]);
         // A bare column of a join is ambiguous, and a column whose two uses disagree keeps the prepare's type.
-        assert_eq!(param_types("select t.id from t join u on u.id = t.id where big = :b", 8), [p("b", "int32")]);
-        assert_eq!(param_types("select t.id from t, u where t.big = :b and u.big = :b2 and t.id = :c and u.id = :c2", 8), [p("b", "bigint"), p("b2", "int32"), p("c", "int32"), p("c2", "bigint")]);
+        assert_eq!(param_types("select t.id from t join u on u.id = t.id where big = :b", 8), [p("b", "bigint")]);
+        assert_eq!(param_types("select t.id from t, u where t.big = :b and u.big = :b2 and t.id = :c and u.id = :c2", 8), [p("b", "bigint"), p("b2", "int"), p("c", "int"), p("c2", "bigint")]);
         // Written whole: VALUES by name and by place (the INVISIBLE column is no place), and an UPDATE's SET and WHERE.
         assert_eq!(param_types("insert into t (big, flag) values (:b, :f)", 8), [p("b", "bigint"), p("f", "tinyint(1)")]);
-        assert_eq!(param_types("insert into t values (:i, :b, :f, :s, :one, :eight)", 8), [p("i", "int32"), p("b", "bigint"), p("f", "tinyint(1)"), p("s", "int32"), p("one", "bit(boolean[1])"), p("eight", "bit(boolean[8])")]);
+        assert_eq!(param_types("insert into t values (:i, :b, :f, :s, :one, :eight)", 8), [p("i", "int"), p("b", "bigint"), p("f", "tinyint(1)"), p("s", "tinyint"), p("one", "bit(boolean[1])"), p("eight", "bit(boolean[8])")]);
         assert_eq!(param_types("update t set flag = :f where big = :b", 8), [p("f", "tinyint(1)"), p("b", "bigint")]);
         assert_eq!(param_types("delete from t where big = :b", 8), [p("b", "bigint")]);
-        // An expression of the column is not the column: `big + 1` is the prepare's.
-        assert_eq!(param_types("select id from t where big + 1 = :b limit :n", 8), [p("b", "int32"), p("n", "int32")]);
+        // The query that feeds an INSERT is read as any other: its WHERE, its joins' ON clauses and its WITH queries.
+        assert_eq!(param_types("insert into u (id, big) select id, big from t where big = :b and small in (:x, :y)", 8), [p("b", "bigint"), p("x", "tinyint"), p("y", "tinyint")]);
+        assert_eq!(param_types("replace into u (id) with s as (select id from t where flag = :f) select t.id from t join s on s.id = t.id and t.id > :i", 8), [p("f", "tinyint(1)"), p("i", "int")]);
+        // A bare name over a join is the one table's that has it, and a parameter the SELECT writes is its column's, WITH or none.
+        assert_eq!(param_types("insert into u (id, big) select t.id, :w from t join u on u.id = t.id where flag = :f", 8), [p("w", "int"), p("f", "tinyint(1)")]);
+        assert_eq!(param_types("insert into t (id, small) with s as (select id from u) select id, :s from s", 8), [p("s", "tinyint")]);
+        // An expression of the column is not the column: `big + 1` is the prepare's, a BIGINT.
+        assert_eq!(param_types("select id from t where big + 1 = :b limit :n", 8), [p("b", "bigint"), p("n", "bigint")]);
         // A HAVING reads a bare name as the select list's alias first, and an alias of anything but
         // the column itself is no column.
-        assert_eq!(param_types("select count(*) as big from t having big = :b", 8), [p("b", "int32")]);
-        assert_eq!(param_types("select id as Flag from t having flag = :f", 8), [p("f", "int32")]);
+        assert_eq!(param_types("select count(*) as big from t having big = :b", 8), [p("b", "bigint")]);
+        assert_eq!(param_types("select id as Flag from t having flag = :f", 8), [p("f", "bigint")]);
         assert_eq!(param_types("select big from t having big = :b", 8), [p("b", "bigint")]);
         assert_eq!(param_types("select t.big as big from t having big = :b", 8), [p("b", "bigint")]);
-        assert_eq!(param_types("select count(*) as big from t where big = :w having big > :h", 8), [p("w", "bigint"), p("h", "int32")]);
+        assert_eq!(param_types("select count(*) as big from t where big = :w having big > :h", 8), [p("w", "bigint"), p("h", "bigint")]);
     }
 
     /// The tables `sql` reads and writes, as [`super::tables`] names them.
