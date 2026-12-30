@@ -10,6 +10,7 @@ import (
 	"testing"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgtype"
 	"github.com/pgvector/pgvector-go"
 	pgxvec "github.com/pgvector/pgvector-go/pgx"
@@ -85,6 +86,13 @@ func TestPlain(t *testing.T) {
 					t.Errorf("%v was written as %s and read as %v %v", v, b, back, err)
 				}
 			}
+			// A document may write one with an exponent.
+			for text, want := range map[string]float64{"1e3": 1000, "1.5E+3": 1500, "15e-3": 0.015, "-1.25e1": -12.5, "0e5": 0, "1e-7": 1e-7, "12345678901234567890e-1": 0, "1e999999": 0} {
+				var v pgplain.JSONExact
+				if err := json.Unmarshal([]byte(text), &v); want == 0 && text != "0e5" && err == nil || (want != 0 || text == "0e5") && (err != nil || float64(v) != want) {
+					t.Errorf("%s was read as %v %v", text, v, err)
+				}
+			}
 			// Text a database would take for another value is an error, and a fraction finer than it holds is cut.
 			for want, change := range map[string]func(q *pgplain.InsertInvoiceQuery){
 				`"2026-12-29T10:11:12+02:00" is no datetime's text`: func(q *pgplain.InsertInvoiceQuery) { q.SentAt = "2026-12-29T10:11:12+02:00" },
@@ -129,13 +137,31 @@ func TestPlain(t *testing.T) {
 			if err := conn.QueryRow(ctx, "select a.home = b.home and a.embedding = b.embedding and a.half = b.half from customers a, customers b where a.id = 1 and b.id = 2").Scan(&same); err != nil || !same {
 				t.Errorf("a row's members were stored as other values %v", err)
 			}
-			// The same on a connection that registered pgvector-go's types.
-			if err := pgxvec.RegisterTypes(ctx, conn); err != nil {
-				t.Fatal(err)
-			}
-			again, err := pgplain.GetCustomerQuery{ID: 2}.Run(ctx, conn)
-			if err != nil || !reflect.DeepEqual(again.Embedding, c.Embedding) || !reflect.DeepEqual(again.Half, c.Half) {
-				t.Errorf("read %+v %v", again, err)
+			// The same on a connection that registered pgvector's types as their own bytes, and then as pgvector-go's.
+			for registered, register := range map[string]func() error{
+				"bytes": func() error {
+					if mode == pgx.QueryExecModeExec || mode == pgx.QueryExecModeSimpleProtocol {
+						// Postgres sends text here, which pgx's bytea codec takes for hexadecimal.
+						return nil
+					}
+					for _, name := range []string{"vector", "halfvec"} {
+						var oid uint32
+						if err := conn.QueryRow(ctx, "select $1::text::regtype::oid", name).Scan(&oid); err != nil {
+							return err
+						}
+						conn.TypeMap().RegisterType(&pgtype.Type{Name: name, OID: oid, Codec: pgtype.ByteaCodec{}})
+					}
+					return nil
+				},
+				"pgvector-go": func() error { return pgxvec.RegisterTypes(ctx, conn) },
+			} {
+				if err := register(); err != nil {
+					t.Fatal(err)
+				}
+				again, err := pgplain.GetCustomerQuery{ID: 2}.Run(ctx, conn)
+				if err != nil || !reflect.DeepEqual(again.Embedding, c.Embedding) || !reflect.DeepEqual(again.Half, c.Half) {
+					t.Errorf("%s: read %+v %v", registered, again, err)
+				}
 			}
 			c.ID = 3
 			if _, err := c.Run(ctx, conn); err != nil {

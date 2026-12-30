@@ -1402,7 +1402,17 @@ func reyloExact(text string) (float64, error) {
 		if strings.HasPrefix(s, "-") {
 			sign, s = "-", s[1:]
 		}
+		s, exponent, _ := strings.Cut(strings.ToLower(s), "e")
 		whole, fraction, _ := strings.Cut(s, ".")
+		if n, _ := strconv.Atoi(exponent); n != 0 && n > -400 && n < 400 {
+			// 1.5e3 as 1500, and 15e-3 as 0.015.
+			all, point := whole+fraction, len(whole)+n
+			if point < 0 {
+				all, point = strings.Repeat("0", -point)+all, 0
+			}
+			all += strings.Repeat("0", max(0, point-len(all)))
+			whole, fraction = all[:point], all[point:]
+		}
 		whole, fraction = strings.TrimLeft(whole, "0"), strings.TrimRight(fraction, "0")
 		if whole+fraction == "" {
 			sign = ""
@@ -1669,7 +1679,7 @@ func reyloStampTime(v *string, layouts ...string) any {
 	return reyloUnwritten{fmt.Errorf("reylo: %q is no text of the form %s", *v, layouts[0])}
 }
 `},
-	"reyloReadPgvector": {imports: []string{"fmt", pgtypePath}, needs: []string{"reyloReadVector"}, src: `// reyloReadPgvector reads one of pgvector-go's vectors.
+	"reyloReadPgvector": {imports: []string{pgtypePath}, needs: []string{"reyloReadVector", "reyloWriteVector"}, src: `// reyloReadPgvector reads one of pgvector-go's vectors.
 func reyloReadPgvector[T any, P interface {
 	*T
 	Scan(src any) error
@@ -1682,11 +1692,11 @@ func reyloReadPgvector[T any, P interface {
 		if err := reyloReadVector(format, src, &v); err != nil {
 			return err
 		}
-		if dst, ok := any(dst).(interface{ SetSlice([]float32) }); ok {
-			dst.SetSlice(v)
-			return nil
+		text, err := reyloWriteVector(v)
+		if err != nil {
+			return err
 		}
-		return fmt.Errorf("reylo: can't read a %T in its binary form", *dst)
+		src = []byte(*text)
 	}
 	return P(dst).Scan(string(src))
 }
