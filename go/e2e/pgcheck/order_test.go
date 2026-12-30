@@ -201,7 +201,7 @@ func TestConcurrent(t *testing.T) {
 	if _, err := pool.Exec(ctx, "truncate customers"); err != nil {
 		t.Fatal(err)
 	}
-	full := pgdb.InsertCustomerQuery{ID: 1, Home: pgdb.Address{Street: ptr("Main"), Zip: ptr("1"), Moods: []*pgdb.Mood{ptr(pgdb.MoodSad)}, Photo: []byte{0, 255}}, Moods: []pgdb.Mood{pgdb.MoodSad}, Embedding: []float32{1, 2, 3}, Emails: []string{"a@b"}}
+	full := pgdb.InsertCustomerQuery{ID: 1, Input: pgdb.InsertCustomerInput{Home: pgdb.Address{Street: ptr("Main"), Zip: ptr("1"), Moods: []*pgdb.Mood{ptr(pgdb.MoodSad)}, Photo: []byte{0, 255}}}, Moods: []pgdb.Mood{pgdb.MoodSad}, Embedding: []float32{1, 2, 3}, Emails: []string{"a@b"}}
 	if _, err := full.Run(ctx, pool); err != nil {
 		t.Fatal(err)
 	}
