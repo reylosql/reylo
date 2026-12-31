@@ -208,7 +208,10 @@ On MySQL, every row of a call leaves out the same `?` members, since one insert 
 - SQLite drivers can return `time.Time` even for `cast(day as text)`. The read fails rather than guessing the original text. To read the bytes, use `select cast(day as blob) as day from visits`.
 - On SQL Server, a `time.Time` whose year isn't from 1 to 9999 is an error. go-mssqldb would send the first or the last instant it has.
 - A `uniqueidentifier` is read in SQL Server's byte order, go-mssqldb's default: leave its `guid conversion` option off.
-- On SQL Server, a statement with parameters runs through `sp_executesql`, which declares each one as the type Reylo inferred. A lookup by a `varchar` key then uses its index. Text past ASCII still goes as `nvarchar`. A wrapper that logs queries sees the call, which names the `.sql` file, and finds the statement in its first argument.
+- On SQL Server, a statement with parameters runs through `sp_executesql`, which declares each one as the type Reylo inferred. A lookup by a `varchar` key then uses its index. A wrapper that logs queries sees the call, which names the `.sql` file, and finds the statement in its first argument.
+- A `varchar` parameter on SQL Server takes the characters in the database's code page. Any other, such as `李` in a Latin1 database, is an error: keep such text in an `nvarchar` column. A search such as `name like '%' + :q + '%'` takes a `varchar` too, whatever the column, and `N'%' + :q + N'%'` an `nvarchar`.
+- For a `varchar` column whose collation has another code page than the database's, a `_UTF8` one among them, write `:name::nvarchar(40)`. SQL Server otherwise writes the nearest character that page has, or a `?`, and looks for that one. On a Japanese, Chinese or Korean code page, which Reylo doesn't check yet, text past ASCII goes as `nvarchar`.
+- The rows a write changed are go-mssqldb's count on SQL Server, which adds up the whole batch: a trigger's writes count too, and so does each `declare @name … = …`.
 
 ### Query comments
 
@@ -225,6 +228,7 @@ Set `sqlcommenter: false` in `.reylo.yaml` to leave it out.
 - **A value that can't be sent** is an error that names its parameter, and nothing runs: `insert_user.sql: parameter :profile: json: unsupported value: NaN`.
 - **A null for a parameter that takes none** is one too, such as an unset `pgtype.Numeric` or `netip.Prefix`, one of those in a list, or a `NaN` on SQLite, which would store it as NULL.
 - **A value that can't be read** names its statement and its column.
+- **A second result set** on SQL Server is an error. A trigger that selects sends its rows before the statement's own. The statement has run by then, so roll back or don't run it again.
 - **The database's own errors** are the driver's, so `errors.As` finds a `*pgconn.PgError`.
 
 ## Status
