@@ -1,8 +1,9 @@
 // The values rust/matrix/matrix.ts sends through Reylo's Rust: for each type, the ones at its edges and the
 // ones a Rust type is known to lack, each as the database's own text or SQL.
 
-/** How the Rust value `v` a column gave goes into a parameter of its type, where that isn't `v.clone()`. */
-export type Pass = { param?: string; member?: string; element?: string; built?: string };
+/** How the Rust value `v` a column gave goes into a parameter of its type, where that isn't `v.clone()`, and into
+ * one a condition compares with the column (`where`), where that is of another type. */
+export type Pass = { param?: string; member?: string; element?: string; built?: string; where?: string };
 /**
  * A type and its values. `check` is its column's, `text` the text MySQL compares two values of it by, and
  * `without` the places SQLite takes the value as plain text, which says nothing of its type, and `shown` what each
@@ -171,7 +172,7 @@ export const mysql: Record<string, Case> = {
   int_unsigned: { type: "int unsigned", values: ["4294967295"] },
   bigint: { type: "bigint", values: ["-9223372036854775808"] },
   bigint_unsigned: { type: "bigint unsigned", values: ["18446744073709551615"] },
-  float: { type: "float", values: ["0.1", "3.4028234663852886e38", "-0e0", "1.1754943508222875e-38", "16777217", "0.90730383", "1.2345679e-9"], text: "cast(v as double)" },
+  float: { type: "float", values: ["0.1", "3.4028234663852886e38", "-0e0", "1.1754943508222875e-38", "16777217", "0.90730383", "1.2345679e-9"], text: "cast(v as double)", pass: { where: "f64::from(v)" } },
   double: { type: "double", values: ["0.1", "1.7976931348623157e308", "-0e0", "2.2250738585072014e-308", "0.9073038322028689", "1.2345678901234567e-9", "123456789.12345679"] },
   varchar: { type: "varchar(20)", values: ["''", "'é😀'", "'ab '"], text: hex, pass: text },
   char: { type: "char(5)", values: ["'ab'"], text: hex, pass: text },

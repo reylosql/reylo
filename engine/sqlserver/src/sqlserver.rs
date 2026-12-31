@@ -323,7 +323,7 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         order: Vec::new(),
         ordered: false,
         outer: match statements.as_deref() {
-            Some([Statement::Query(q)]) => outer(q),
+            Some([Statement::Query(q)]) if !crate::batch::hinted(&rewritten.sql) => outer(q),
             _ => None,
         },
         value: false,
@@ -489,7 +489,7 @@ fn go_line(sql: &str, lexed: &Lexed) -> Option<usize> {
 }
 
 /// What about a query a query written around it would undo or could not take: its outermost ORDER BY, and its TOP,
-/// OFFSET or FETCH. None for one that ends with FOR JSON or FOR XML, whose rows are one document's.
+/// OFFSET or FETCH. None for one that ends with FOR JSON or FOR XML, which no query around it takes.
 fn outer(q: &Query) -> Option<Outer> {
     let own = Outer { order: q.order_by.is_some(), limit: q.limit_clause.is_some() || q.fetch.is_some(), ..Outer::default() };
     match q.body.as_ref() {

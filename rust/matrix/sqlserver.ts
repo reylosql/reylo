@@ -16,7 +16,7 @@ import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node
 import path from "node:path";
 
 /** A type, its values as SQL, the text two values of it are compared by, the number a document writes where that is another, and how a Rust value `v` goes into a parameter. */
-type Case = { type: string; values: string[]; text?: string; held?: string; pass?: string; without?: ("param" | "json" | "column")[]; from?: string; within?: string[] };
+type Case = { type: string; values: string[]; text?: string; held?: string; pass?: string; without?: ("param" | "json" | "column" | "where")[]; from?: string; within?: string[] };
 
 const bytes = "convert(varchar(max), convert(varbinary(max), v), 2)";
 const everyByte = `0x${Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0")).join("")}`;
@@ -50,13 +50,13 @@ const cases: Record<string, Case> = {
   nchar: { type: "nchar(5)", text: bytes, values: ["N'é😀'"], pass: "&v" },
   nvarchar: { type: "nvarchar(20)", text: bytes, values: ["N''", "N'é😀'", "N'a\"\\ '"], pass: "&v" },
   nvarchar_max: { type: "nvarchar(max)", text: bytes, values: ["replicate(cast(N'é' as nvarchar(max)), 5000)"], pass: "&v" },
-  text: { type: "text", text: "convert(varchar(max), v)", values: ["'ab'"], pass: "&v", without: ["json"] },
-  ntext: { type: "ntext", text: "convert(nvarchar(max), v)", values: ["N'é'"], pass: "&v", without: ["json"] },
+  text: { type: "text", text: "convert(varchar(max), v)", values: ["'ab'"], pass: "&v", without: ["json", "where"] },
+  ntext: { type: "ntext", text: "convert(nvarchar(max), v)", values: ["N'é'"], pass: "&v", without: ["json", "where"] },
   binary: { type: "binary(4)", text: bytes, values: ["0x00ff10aa", "0x01"] },
   varbinary: { type: "varbinary(300)", text: bytes, values: ["0x", "0x00ff10", everyByte] },
   varbinary_max: { type: "varbinary(max)", text: bytes, values: ["convert(varbinary(max), replicate(cast('a' as varchar(max)), 9000))"] },
-  image: { type: "image", text: "convert(varchar(max), convert(varbinary(max), v), 2)", values: ["0x00ff"], without: ["json"] },
-  xml: { type: "xml", text: "convert(nvarchar(max), v)", values: ["N'<a b=\"1\">é</a>'", "N'x<b/>'"], without: ["param"] },
+  image: { type: "image", text: "convert(varchar(max), convert(varbinary(max), v), 2)", values: ["0x00ff"], without: ["json", "where"] },
+  xml: { type: "xml", text: "convert(nvarchar(max), v)", values: ["N'<a b=\"1\">é</a>'", "N'x<b/>'"], without: ["param", "where"] },
   // What a cast keeps: a time is cut to it, and a decimal it would round is refused.
   decimal_6_2: { type: "decimal(6,2)", from: "decimal(38,10)", values: ["1.5", "-9999.99", "1.505", "10000"], within: ["1.50", "-9999.99", "", ""] },
   datetime2_kept: { type: "datetime2(3)", text: "convert(varchar(40), v, 126)", from: "datetime2", values: ["'2026-12-31T23:59:59.9996'", "'1999-12-31T23:59:59.9999999'"], within: ["2026-12-31T23:59:59.999", "1999-12-31T23:59:59.999"] },
@@ -92,13 +92,15 @@ run("rust_matrix", Object.entries(cases).flatMap(([k, c]) => [
 // A statement for each place, each a file of its own.
 const statements = new Map<string, string>();
 for (const [k, c] of Object.entries(cases)) {
-  const add = (place: "column" | "param" | "json" | "cast", sql: string) => place !== "cast" && c.without?.includes(place) || statements.set(`${k}_${place}`, sql);
+  const add = (place: "column" | "param" | "json" | "list" | "where" | "cast", sql: string) => place !== "cast" && c.without?.includes(place as "where") || statements.set(`${k}_${place}`, sql);
   add("column", `select v from t_${k} where id = @id`);
   if (c.from) {
     add("cast", `insert into w_${k} (v) values (:v::${c.type})`);
     continue;
   }
   add("param", `insert into w_${k} (v) values (@v)`);
+  add("list", `select id, v from t_${k}`);
+  add("where", `select id from t_${k} where v = @v`);
   add("json", `select (select v from t_${k} where id = @id for json path) as doc`);
 }
 const fileOf = (statement: string) => path.join(app, "sql", `${statement}.sql`);
@@ -106,7 +108,7 @@ for (const [statement, sql] of statements) writeFileSync(fileOf(statement), `${s
 
 // The crate, whose features pick the Rust types.
 writeFileSync(path.join(app, "src/main.rs"), "fn main() {}\n");
-const features = ["tiberius_0_13", "uuid", ...(chrono ? ["chrono", "bigdecimal"] : ["jiff", "rust_decimal"])];
+const features = ["tiberius_0_13", "macros", "uuid", ...(chrono ? ["chrono", "bigdecimal"] : ["jiff", "rust_decimal"])];
 writeFileSync(
   path.join(app, "Cargo.toml"),
   `[package]
@@ -160,6 +162,14 @@ const functions = Object.entries(cases).map(([k, c]) => {
         Ok(row) => { let result = ${goes("row.unwrap().v")}; ${c.from ? "" : `say("column", result.clone()); `}${has(write) ? `say(${literal(write)}, result);` : ""} }
         ${failed("column", has(write) ? `say(${literal(write)}, Err("unheld: ".into()));` : "")}
     }
+    ${has("list") ? `if let Ok(row) = (queries::${k}_column::Query { id }).run(db).await {
+        let v = row.unwrap().v;
+        let list = queries::${k}_list::query!();
+        say("list", match queries::${k}_list::filter!(list, "id = @id", id = id).run(db).await { Ok(rows) if rows.iter().map(|r| format!("{:?}", r.v)).eq([format!("{v:?}")]) => Ok(()), Ok(rows) => Err(format!("wrong: {v:?} was read as {:?}", rows.iter().map(|r| &r.v).collect::<Vec<_>>())), Err(e) => Err(e.to_string()) });
+        ${has("where") ? `let plain = { let v = v.clone(); (queries::${k}_where::Query { v: ${c.pass ?? "v"} }).run(db).await.map(|rows| rows.iter().map(|r| r.id).collect::<std::collections::BTreeSet<_>>()).map_err(|e| e.to_string()) };
+        let found = queries::${k}_list::filter!(list, "v = @v", v = ${c.pass ?? "v"}).run(db).await.map(|rows| rows.iter().map(|r| r.id).collect::<std::collections::BTreeSet<_>>()).map_err(|e| e.to_string());
+        say("where", if plain == found { plain.map(|_| ()) } else { Err(format!("wrong: a statement finds {plain:?}, and a filter {found:?}")) });` : ""}
+    } else { say("list", Err("unheld: ".into())); ${has("where") ? `say("where", Err("unheld: ".into()));` : ""} }` : ""}
     ${has("json") ? `${c.held ? `let text = one(db, &format!(${literal(`select ${c.held} from t_${k} where id = {id}`)})).await;\n    ` : ""}match (queries::${k}_json::Query { id }).run(db).await { Ok(row) => { let result = ${goes("row.doc.unwrap().remove(0).v")}; say("json", result); } ${failed("json")} }` : ""}
 }`;
 });
@@ -203,14 +213,14 @@ ${Object.entries(cases).flatMap(([k, c]) => c.values.map((value, i) => `    case
 );
 const at = new URL(url.replace(/^\w+:/, "http:"));
 const server = `jdbc:sqlserver://${at.hostname}:${at.port};databaseName=rust_matrix;user=${decodeURIComponent(at.username)};password=${decodeURIComponent(at.password)};encrypt=true;trustServerCertificate=true`;
-const ran = spawnSync("cargo", ["run", "-q"], { cwd: app, encoding: "utf8", maxBuffer: 1 << 28, env: { ...process.env, TZ: "Pacific/Apia", MATRIX_SERVER: server, CARGO_TARGET_DIR: path.join(root, "target", "rust-matrix", "target-sqlserver") } });
+const ran = spawnSync("cargo", ["run", "-q"], { cwd: app, encoding: "utf8", maxBuffer: 1 << 28, env: { ...process.env, DATABASE_URL: url, TZ: "Pacific/Apia", MATRIX_SERVER: server, CARGO_TARGET_DIR: path.join(root, "target", "rust-matrix", "target-sqlserver") } });
 for (const line of ran.stdout.split("\n").filter(Boolean)) outcomes.push({ ...JSON.parse(line), times: 1 });
 if (ran.status !== 0) throw new Error(`the program failed:\n${ran.stderr.slice(-6000)}`);
 
 // A value a statement takes and the program never sent there is wrong.
 const sent = new Set(outcomes.map((o) => `${o.type}_${o.place} ${o.value}`));
 for (const [k, c] of Object.entries(cases)) {
-  for (const place of c.from ? ["cast"] : ["column", "param", "json"]) {
+  for (const place of c.from ? ["cast"] : ["column", "param", "json", "list", "where"]) {
     if (!statements.has(`${k}_${place}`)) continue;
     for (const value of c.values) if (!sent.has(`${k}_${place} ${shown(value)}`)) outcomes.push({ type: k, value, place, result: "wrong", why: "it didn't run", times: 1 });
   }

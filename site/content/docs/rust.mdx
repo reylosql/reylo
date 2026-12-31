@@ -319,12 +319,6 @@ let published = posts_by_publication::Query { status: Publication::Published }.r
 
 A type that doesn't convert fails to compile, and the error names the parameter. A JSON parameter takes any value serde writes. So does a `::row` or a `::rows`, as long as the column list names each of its fields.
 
-A parameter can't be a Postgres row value, such as `:user::users`, since Postgres reads its fields by position. Take it in a `::row`, which matches them by name:
-
-```sql
-select input.owner from :input::row(owner users) as input
-```
-
 A member holds only what its type does. A decimal finer than `numeric(12,2)` or a text longer than `varchar(40)` is an error, and a time finer than `timestamptz(3)` is cut.
 
 A parameter can't be a Postgres row value, such as `:user::users`, since Postgres reads its fields by position. Take it in a `::row`, which matches them by name:
@@ -414,6 +408,81 @@ while let Some(post) = posts.try_next().await? {
     println!("{}", post.title);
 }
 ```
+
+### Dynamic queries [preview] [#dynamic-queries]
+
+To filter, sort, or page a list as it runs, start it with its module's `query!`:
+
+```rust
+#[reylo::sql("select id, title, published_at from posts where user_id = :user_id")]
+pub mod posts {}
+
+let mut posts = posts::query!(user_id = 3);
+if let Some(term) = term {
+    posts = posts::filter!("title ilike :term", term = format!("%{term}%"));
+}
+posts = posts::order_by!("published_at desc nulls last");
+
+let total = posts.count().run(&pool).await?;
+let rows = posts.limit(20).offset(40).run(&pool).await?;
+```
+
+Write filters and sorts in your database's SQL, over the columns the query returns. The database checks each one as your crate compiles:
+
+```text
+error: column "titel" does not exist (42703)
+  --> src/main.rs:6:28
+   |
+ 6 |     posts = posts::filter!("titel ilike :term", term = term);
+   |                            ^^^^^^^^^^^^^^^^^^^
+```
+
+Each call returns a new query and leaves the old one unchanged:
+
+```rust
+let drafts = posts::filter!("published_at is null");
+let everything = posts.run(&pool).await?; // still unfiltered
+```
+
+A filter goes on the variable named after the module. To filter another one, pass it first:
+
+```rust
+let untitled = posts::filter!(drafts, "title = ''");
+```
+
+Filters are joined with `and`, and sorts apply in order. To let a request choose a sort, write each one out:
+
+```rust
+posts = match sort {
+    Sort::Title => posts::order_by!("title"),
+    Sort::Newest => posts::order_by!("id desc"),
+};
+```
+
+Values are bound as parameters. Your statement runs unchanged inside another one, so the database still uses your indexes:
+
+```sql
+select * from (
+select id, title, published_at from posts where user_id = $1
+) reylo_query where (title ilike $2) order by published_at desc nulls last limit $3 offset $4
+```
+
+To pass a query to a function, name its type with the module's `List`:
+
+```rust
+fn published(posts: &posts::List) -> posts::List {
+    posts::filter!("published_at is not null")
+}
+```
+
+Rules for a query you filter:
+
+- **Lists only.** It returns any number of rows, and writes and locks none.
+- **No outer `order by` or `limit`.** Leave them out of the statement, and add them with `order_by!` and `.limit()`.
+- **Unique column names.** Give two columns of one name an `as`.
+- **Counts before pages.** Call `.count()` before `.limit()` or `.offset()`. A page's count is an error.
+- **ClickHouse values.** Write each one's type, as in `"title ilike {term:String}"`.
+- **One crate.** The macros work only in the crate that holds the module. Other crates can take its `List` and call its methods.
 
 ### Enums
 
@@ -945,7 +1014,7 @@ The crate compiles the file like any other Rust, with no proc macro and no datab
 cargo add reylo --no-default-features --features sqlx_0_9,postgres
 ```
 
-Keep `migrate` only if you call `reylo::migrate!()`. A `build.rs` script that uses `reylo-build` still compiles the analysis engine, even with `macros` off.
+Keep `macros` if you [filter a query](#dynamic-queries) at run time, since your database checks each filter as the crate compiles. Keep `migrate` only if you call `reylo::migrate!()`. A `build.rs` script that uses `reylo-build` still compiles the analysis engine, even with `macros` off.
 
 ### Inputs
 

@@ -938,6 +938,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         #params_decl
         /// The query, built from its parameters and run with `run`: another name for `Params`,
         /// so that `get_user::Query { id: 2 }.run(&pool)` reads as the query it runs.
+        #[allow(unused_imports)]
         pub use Params as Query;
         #row
         #decode

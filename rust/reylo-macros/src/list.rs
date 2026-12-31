@@ -176,7 +176,7 @@ fn checked(kind: Kind, query: &Query, text: &LitStr, args: &syn::punctuated::Pun
         let place = |d: &serde_json::Value| d["start"].as_u64().and_then(|at| (at as usize).checked_sub(clause.start)).filter(|at| *at < end).unwrap_or(0);
         return Err(refused(text, diagnostics.iter().map(|d| (d["message"].as_str().unwrap_or("the clause cannot be analyzed"), place(d)))));
     }
-    // SQLite and an old mode of MySQL's let a sort hold an aggregate, which makes one row of them all.
+    // MySQL without its ONLY_FULL_GROUP_BY lets a sort hold an aggregate, which makes one row of them all.
     if kind == Kind::OrderBy && analysis["cardinality"] != "many" {
         return Err(failed("this sort holds an aggregate, which makes one row of the query's: sort by its columns".into()));
     }

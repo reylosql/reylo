@@ -152,12 +152,16 @@ for (const [k, c] of Object.entries(cases)) {
     statements.set(`${k}_${place}_write`, place === "column" ? `insert into out_${k} (id, v) values ({id:UInt32}, ${given})` : `insert into out_${k} (id, ${p.column}) select {id:UInt32}, ${given}`);
   }
 }
+for (const [k, c] of Object.entries(cases)) {
+  statements.set(`${k}_list_read`, `select id, v from in_${k}`);
+  statements.set(`${k}_where_read`, `select id from in_${k} where v = {v:${c.type}}`);
+}
 const fileOf = (statement: string) => path.join(app, "sql", `${statement}.sql`);
 for (const [statement, sql] of statements) writeFileSync(fileOf(statement), `${sql}\n`);
 
 // The crate, whose features pick the Rust types.
 writeFileSync(path.join(app, "src/main.rs"), "fn main() {}\n");
-const features = ["clickhouse_0_15", "uuid", ...(chrono ? ["chrono", "bigdecimal"] : ["jiff", "rust_decimal"])];
+const features = ["clickhouse_0_15", "macros", "uuid", ...(chrono ? ["chrono", "bigdecimal"] : ["jiff", "rust_decimal"])];
 writeFileSync(
   path.join(app, "Cargo.toml"),
   `[package]
@@ -195,6 +199,22 @@ for (;;) {
 const modules = new Map(readFileSync(path.join(app, "src/queries.rs"), "utf8").split(/^pub mod /m).slice(1).map((text) => [/^\w+/.exec(text)![0], text] as const));
 const literal = (text: string) => JSON.stringify(text);
 const shown = (value: string) => (value.length > 60 ? `${value.slice(0, 57)}…` : value);
+// A row read through a filter is the row, and a value a filter takes is the one a statement does.
+const filters = Object.entries(cases).filter(([k]) => statements.has(`${k}_column_read`)).map(([k, c]) => {
+  const ids = "map(|rows| rows.iter().map(|r| r.id).collect::<std::collections::BTreeSet<_>>()).map_err(|e| e.to_string())";
+  const given = c.type === "String" ? "&v" : "v", plain = enumerated(c) ? "reylo::Enum::cast(v)" : given;
+  const takes = statements.has(`${k}_where_read`);
+  return `async fn ${k}_filtered(db: &Client, id: u32, value: &str) {
+    let say = |place: &str, result: Result<(), String>| say(${literal(k)}, value, place, result);
+    let Ok(row) = (queries::${k}_column_read::Query { id }).run(db).await else { say("list read", Err("unheld: ".into())); ${takes ? `say("where read", Err("unheld: ".into()));` : ""} return };
+    let v = row.unwrap().v;
+    let list = queries::${k}_list_read::query!();
+    say("list read", match queries::${k}_list_read::filter!(list, "id = {id:UInt32}", id = id).run(db).await { Ok(rows) if rows.iter().map(|r| format!("{:?}", r.v)).eq([format!("{v:?}")]) => Ok(()), Ok(rows) => Err(format!("wrong: {v:?} was read as {:?}", rows.iter().map(|r| &r.v).collect::<Vec<_>>())), Err(e) => Err(e.to_string()) });
+    ${takes ? `let plain = { let v = v.clone(); (queries::${k}_where_read::Query { v: ${plain} }).run(db).await.${ids} };
+    let found = queries::${k}_list_read::filter!(list, ${literal(`v = {v:${c.type}}`)}, v = ${given}).run(db).await.${ids};
+    say("where read", if plain == found { plain.map(|_| ()) } else { Err(format!("wrong: a statement finds {plain:?}, and a filter {found:?}")) });` : ""}
+}`;
+});
 const functions = Object.entries(cases).flatMap(([k, c]) =>
   Object.entries(places(c)).flatMap(([place, p], nth) => {
     const [read, write] = [`${k}_${place}_read`, `${k}_${place}_write`];
@@ -245,23 +265,24 @@ fn say(kind: &str, value: &str, place: &str, result: Result<(), String>) {
     let (result, why) = match result { Ok(()) => ("exact", String::new()), Err(why) if why.starts_with("wrong: ") => ("wrong", why[7..].to_string()), Err(why) if why.starts_with("unheld: ") => ("unheld", String::new()), Err(why) => ("refused", why) };
     println!("{}", serde_json::json!({ "type": kind, "value": value, "place": place, "result": result, "why": why }));
 }
-${functions.join("\n")}
+${[...functions, ...filters].join("\n")}
 #[tokio::main]
 async fn main() {
     let of = |name: &str| std::env::var(name).unwrap();
     let db = &Client::default().with_url(of("MATRIX_SERVER")).with_user(of("MATRIX_USER")).with_password(of("MATRIX_PASSWORD")).with_database("rust_matrix");
 ${Object.entries(cases).flatMap(([k, c]) => Object.keys(places(c)).filter((place) => statements.has(`${k}_${place}_read`)).flatMap((place) => c.values.map((value, i) => `    ${k}_${place}(db, ${i + 1}, ${literal(shown(value))}).await;`))).join("\n")}
+${Object.entries(cases).filter(([k]) => statements.has(`${k}_column_read`)).flatMap(([k, c]) => c.values.map((value, i) => `    ${k}_filtered(db, ${i + 1}, ${literal(shown(value))}).await;`)).join("\n")}
 }
 `,
 );
-const ran = spawnSync("cargo", ["run", "-q"], { cwd: app, encoding: "utf8", maxBuffer: 1 << 28, env: { ...process.env, TZ: "Pacific/Apia", MATRIX_SERVER: server.origin, MATRIX_USER: user, MATRIX_PASSWORD: password, CARGO_TARGET_DIR: path.join(root, "target", "rust-matrix", "target-clickhouse") } });
+const ran = spawnSync("cargo", ["run", "-q"], { cwd: app, encoding: "utf8", maxBuffer: 1 << 28, env: { ...process.env, DATABASE_URL: `clickhouse+http://${server.username}:${server.password}@${server.host}/rust_matrix`, TZ: "Pacific/Apia", MATRIX_SERVER: server.origin, MATRIX_USER: user, MATRIX_PASSWORD: password, CARGO_TARGET_DIR: path.join(root, "target", "rust-matrix", "target-clickhouse") } });
 for (const line of ran.stdout.split("\n").filter(Boolean)) outcomes.push({ ...JSON.parse(line), times: 1 });
 if (ran.status !== 0) throw new Error(`the program failed:\n${ran.stderr.slice(0, 3000)}\n…\n${ran.stderr.slice(-3000)}`);
 
 // A value a statement takes and the program never sent there is wrong.
 const sent = new Set(outcomes.map((o) => `${o.type} ${o.place} ${o.value}`));
 for (const [k, c] of Object.entries(cases)) {
-  for (const place of Object.keys(places(c)).flatMap((place) => [`${place} read`, `${place} write`])) {
+  for (const place of Object.keys(places(c)).flatMap((place) => [`${place} read`, `${place} write`]).concat("list read", "where read")) {
     if (!statements.has(`${k}_${place.replace(" ", "_")}`)) continue;
     for (const value of c.values) if (!sent.has(`${k} ${place} ${shown(value)}`)) outcomes.push({ type: k, value, place, result: "wrong", why: "it didn't run", times: 1 });
   }

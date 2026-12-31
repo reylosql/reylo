@@ -7,6 +7,7 @@ use reylo::Enum;
 use sqlx::PgPool;
 
 mod arrays;
+mod dynamic;
 
 // The intro (index.mdx).
 #[reylo::sql("
@@ -127,6 +128,7 @@ pub mod published {}
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let pool = PgPool::connect(&std::env::var("DATABASE_URL")?).await?;
+    dynamic::run(&pool).await?;
 
     // author: Option<get_author::Row>
     let author: Option<get_author::Row> = get_author::Query { id: 1 }.run(&pool).await?;

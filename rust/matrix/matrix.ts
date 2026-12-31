@@ -91,6 +91,7 @@ for (const [k, c] of Object.entries(cases)) {
     }
   } else if (dialect === "postgres") {
     add("column", `select v, v::text || '' as text from t_${k} where id = :id::int`);
+    add("list", `select id, ${c.through ?? "v"} as v from t_${k}`);
     if (c.through) add("through", `select ${c.through} as v, v::text || '' as text from t_${k} where id = :id::int`);
     add("param", `select (:v::${c.type})::text as text`);
     add("array", `select array[v, null] as v, array[v]::text as text from t_${k} where id = :id::int`);
@@ -110,6 +111,8 @@ for (const [k, c] of Object.entries(cases)) {
     }
   } else {
     add("column", `select v from t_${k} where id = :id`);
+    add("list", `select id, v from t_${k}`);
+    if (!c.without?.includes("param")) add("where", `select id from t_${k} where v = :v`);
     if (!c.without?.includes("param")) add("param", `insert into w_${k} (v) values (:v)`);
     if (!c.without?.includes("member")) add("member", `insert into w_${k} (v) select v from :input::row(v ${c.type} not null)`);
     add("json", `select json_object('v', v) as doc from t_${k} where id = :id`);
@@ -120,7 +123,7 @@ for (const [statement, sql] of statements) writeFileSync(fileOf(statement), `${s
 // The crate, whose features pick the Rust types: cargo names them only for one with a program.
 writeFileSync(path.join(app, "src/main.rs"), "fn main() {}\n");
 const libraries = chrono ? ["chrono", "bigdecimal", "ipnet"] : ["jiff", "rust_decimal", "ipnetwork"];
-const features = [tokio ? "tokio_postgres_0_7" : `sqlx_${sqlx.replace(".", "_")}`, dialect!, "uuid", ...(dialect === "postgres" ? [...libraries, "mac_address", "bit-vec", "pgvector"] : libraries.slice(0, 2))];
+const features = [tokio ? "tokio_postgres_0_7" : `sqlx_${sqlx.replace(".", "_")}`, dialect!, "macros", "uuid", ...(dialect === "postgres" ? [...libraries, "mac_address", "bit-vec", "pgvector"] : libraries.slice(0, 2))];
 writeFileSync(
   path.join(app, "Cargo.toml"),
   `[package]
@@ -198,6 +201,21 @@ for (const [k, c] of Object.entries(cases)) {
     ? `match [${c.shown.map(literal).join(", ")}][id as usize - 1] { shown if shown == v.to_string() => Ok(()), shown => Err(format!("wrong: {shown} was read as {v}")) }`
     : "written.iter().find(|(_, result)| result.is_ok()).unwrap_or(&written[0]).1.clone()";
   reads.push(`match ${one(source, "id")} { Ok(row) => { let v = row.unwrap().v; let written: Vec<(&str, Result<(), String>)> = vec![${writes.map(([place, write]) => `(${literal(place)}, { let v = v.clone(); ${write} })`).join(", ")}]; say(${literal(source)}, ${read}); for (place, result) in written { say(place, result); } } ${errors(source, writes.map(([place]) => place))} }`);
+  // A row read through a filter is the row, and a value a filter takes is the one a statement does.
+  if (has("list")) {
+    // The filter's own enum takes one of another statement's as it is.
+    const compared = c.pass?.where ?? param, given = compared === "Enum::cast(v)" ? "v" : compared;
+    const ids = `map(|rows| rows.iter().map(|r| format!("{:?}", r.id)).collect::<std::collections::BTreeSet<_>>()).map_err(|e| e.to_string())`;
+    const filter = dialect === "postgres"
+      ? `match ${at("list")}::filter!(list, ${literal(`id = :id and (:v::${c.type})::text || '' = :text || ''`)}, id = id, v = ${given}, text = &text).count().run(db).await { Ok(1) => Ok(()), Ok(_) => Err(format!("wrong: a filter took {text} as another")), Err(e) => Err(e.to_string()) }`
+      : `{ let plain = { let v = v.clone(); (${at("where")}::Query { v: ${compared} }).run(db).await.${ids} };
+        let found = ${at("list")}::filter!(list, "v = :v", v = ${given}).run(db).await.${ids};
+        if plain == found { plain.map(|_| ()) } else { Err(format!("wrong: a statement finds {plain:?}, and a filter {found:?}")) } }`;
+    const takes = dialect === "postgres" ? has("param") : has("where");
+    reads.push(`if let Ok(row) = ${one(source, "id")} { let v = row.unwrap().v; let list = ${at("list")}::query!();
+      say("list", match ${at("list")}::filter!(list, "id = :id", id = id).run(db).await { Ok(rows) if rows.iter().map(|r| seen(&r.v)).eq([seen(&v)]) => Ok(()), Ok(rows) => Err(format!("wrong: {v:?} was read as {:?}", rows.iter().map(|r| &r.v).collect::<Vec<_>>())), Err(e) => Err(e.to_string()) });
+      ${takes ? `say("where", ${filter});` : ""} } else { say("list", Err("unheld: ".into())); ${takes ? `say("where", Err("unheld: ".into()));` : ""} }`);
+  }
   // An array's and a row value's go back through a parameter of the same type.
   for (const [place, to, write] of [
     ["array", "array_param", `same(&row.text.text(), ${one("array_param", `v: vec![${element}]`)}.map(|r| r.text.text()))`],
@@ -276,6 +294,8 @@ writeFileSync(
 #![allow(unused, clippy::all)]
 mod queries;
 use reylo::{Enum, Nested};
+// A map prints its keys in any order.
+fn seen<T: std::fmt::Debug>(v: &T) -> Vec<String> { let text = format!("{v:?}"); let mut parts: Vec<String> = text.trim_matches(['{', '}']).split(", ").map(Into::into).collect(); if text.starts_with('{') { parts.sort() } parts }
 fn two<T>(list: Vec<T>) -> [T; 2] { list.try_into().ok().expect("two of them") }
 ${dialect === "postgres" ? `fn inner<T>(mut lists: Vec<Nested<Option<T>>>) -> T {
     let Some(Nested::List(line)) = lists.pop() else { panic!("its list") };
