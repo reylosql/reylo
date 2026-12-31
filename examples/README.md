@@ -19,7 +19,7 @@ One complete, working project for each setup the [docs](https://reylo.dev/#setup
 | [jest](./jest) | `reylo/jest` ([Jest](https://reylo.dev/#setup-jest)) | SQLite, better-sqlite3 | Jest, in an ES module run and a CommonJS run |
 | [cloudflare-workers](./cloudflare-workers) | `reylo/vite` beside the Cloudflare Vite plugin | SQLite, Cloudflare D1 (the local database wrangler keeps) and a Durable Object's own database | a Worker in workerd: `vite dev`, the build and `vite preview`, Vitest inside workerd, and `wrangler deploy --dry-run`, all without a Cloudflare account |
 | [clickhouse](./clickhouse) | `node --import reylo/register`, on [ClickHouse](https://reylo.dev/docs/clickhouse) | ClickHouse, `@clickhouse/client` | a script, and tests with Node's test runner |
-| [rust](./rust) | `#[reylo::sqlx::sql]` ([Rust](https://reylo.dev/docs/rust)) | Postgres, sqlx | a program, and tests with `cargo test` |
+| [rust](./rust) | `#[reylo::sql]` ([Rust](https://reylo.dev/docs/rust)) | Postgres, sqlx | a program, and tests with `cargo test` |
 
 ## Queries
 
