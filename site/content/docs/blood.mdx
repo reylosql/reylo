@@ -260,10 +260,22 @@ let drafts = posts.filter(sql"published_at is null")
 let everything = posts.run()? // still unfiltered
 ```
 
-Write them in your database's SQL, over the columns the query returns. Every value is a bound parameter, and an enum goes in as it is:
+Write them in your database's SQL, over the columns the query returns. Every `$name` is a bound value, and an enum goes in as it is:
 
 ```blood
 posts = posts.filter(sql"status = $status")
+```
+
+A value goes outside the quotes. For the last 30 days, multiply:
+
+```blood
+posts = posts.filter(sql"published_at > now() - $days * interval '1 day'")
+```
+
+To name a column as it runs, use `sql.ident`:
+
+```blood
+posts = posts.order_by(sql"${sql.ident(column)} desc")
 ```
 
 Pass a list with Blood's `sql.list`:
@@ -272,12 +284,14 @@ Pass a list with Blood's `sql.list`:
 posts = posts.filter(sql"id in ${sql.list(ids)}")
 ```
 
-Give a time as text, since Blood's `sql` package binds no times:
+Give a time, a decimal, or a UUID as text, since Blood's `sql` package binds none of them:
 
 ```blood
 let since = std.time.format_rfc3339(from)
 posts = posts.filter(sql"published_at >= $since")
 ```
+
+SQLite compares times as text, so write one there as its column does.
 
 To let a request choose a sort, write each one out:
 
