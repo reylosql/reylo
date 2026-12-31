@@ -695,6 +695,8 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
                 (Some(p), Some(column)) if labelled(column) && matches!(p.r#type, 15 | 253 | 254) => column.clone(),
                 // So is a spatial column's shape and SRID, which the prepare describes as any geometry.
                 (Some(_), Some(column)) if matches!(column.kind, TyKind::Geometry(_)) && matches!(ty.kind, TyKind::Geometry(_)) => column.clone(),
+                // And so is a TIMESTAMP, which it describes as a DATETIME.
+                (Some(_), Some(column)) if matches!(column.kind, TyKind::Instant(_)) && matches!(ty.kind, TyKind::DateTime(_)) => column.clone(),
                 _ => ty,
             };
             // Written bare and whole to a column, it takes the column's definition, which the prepare

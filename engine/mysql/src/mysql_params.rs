@@ -213,6 +213,12 @@ pub(crate) fn declared(table: &Table, column: &Column) -> Option<crate::types::T
     }
 }
 
+/// A TIMESTAMP column's type for a parameter, the instant a row gives, which the prepare describes as
+/// it does a DATETIME: to the microsecond whatever the column keeps, since a comparison rounds neither.
+fn instant(column: &Column) -> Option<crate::types::Type> {
+    (mysql_tables::data_type(&column.column_type.to_ascii_lowercase()) == "timestamp").then(|| crate::mysql_types::of(7, 0, 0, None))
+}
+
 /// The type of each parameter whose column the statement names directly, where it differs from
 /// what MySQL's prepare says: the server describes every integer context as a BIGINT and a BIT
 /// context as BIT(64), whatever the column, so a parameter written to or compared with an integer
@@ -243,7 +249,7 @@ pub(crate) fn typed(statement: &Statement, names: &Names, host: &Host) -> Lazy<T
         // A column nothing narrows, or one the statement names that the table lacks, keeps the prepare's type.
         // So does a SET whose labels aren't known: MySQL compares one with a text's members in the text's order,
         // and only the labels say which is the column's.
-        let ty = column.and_then(|(table, column)| declared(table, column)).filter(|ty| *ty != crate::mysql_types::set());
+        let ty = column.and_then(|(table, column)| declared(table, column).or_else(|| instant(column))).filter(|ty| *ty != crate::mysql_types::set());
         let comment = column.and_then(|(_, column)| column.comment());
         found.entry(param.clone()).and_modify(|seen| if *seen != ty { *seen = None }).or_insert(ty);
         noted.entry(param).and_modify(|seen| if *seen != comment { *seen = None }).or_insert(comment);
