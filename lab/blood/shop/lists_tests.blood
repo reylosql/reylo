@@ -1,0 +1,42 @@
+namespace shop.lists
+
+// A list's query filtered, sorted and paged as the program runs, on Blood's own SQLite.
+priv const SCHEMA: str = r#"create table customers (id integer primary key, email text not null unique, name text not null, tier text not null default 'free' check (tier in ('free', 'pro')), avatar blob, prefs text);
+create table orders (id integer primary key, customer_id integer not null references customers (id), total real not null, paid integer not null default 0, placed_at text not null default current_timestamp);
+insert into customers (email, name, tier) values ('ada@example.com', 'Ada', 'pro'), ('bob@example.com', 'it''s $1 ? 100%', 'free');
+insert into orders (customer_id, total, paid) values (1, 19.5, 1), (1, 4.25, 0), (2, 0.5, 0), (2, 7, 1);
+"#
+
+priv fn ids(l: shop.queries.List<shop.queries.FindOrdersRow>) -> str needs { sql.Db } {
+    try { std.text.join(["${o.id}" for o in l.run()?], ",") } catch { shop.queries.Unreadable { column, why, .. } => if column == "" { why } else { "$column $why" }, e => "$e" }
+}
+
+test "a list is filtered, sorted, paged and counted" {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
+        sql.exec_script(SCHEMA)?
+        let orders = shop.queries.find_orders_query(least: 1.0)
+        let by_id = orders.order_by(sql"id")
+        assert shop.queries.find_orders(least: 1.0)?.len() == 3 && orders.count()? == 3
+        let (paid, pro, five) = (1i64, shop.queries.Tier.Pro, 5.0f64)
+        // The statement writes its first column as `ID`, and the table as `id`.
+        assert ids(by_id) == "1,2,4" && ids(by_id.filter(sql"paid = $paid")) == "1,4" && ids(by_id.filter(sql"tier = $pro")) == "1,2"
+        assert ids(by_id.filter(sql"id = 1 or id = 2").filter(sql"id = 2 or id = 4")) == "2"
+        for (text, found) in [("it's $$1 ? 100%", "4"), ("' or 1 = 1 --", "")] { assert ids(orders.filter(sql"\"group\" = $text")) == found }
+        assert ids(by_id.filter(sql"id in ${sql.list([1i64, 3i64, 4i64])}")) == "1,4"
+        assert ids(orders.order_by(sql"tier").order_by(sql"total desc")) == "4,1,2"
+        assert ids(by_id.limit(1).offset(1)) == "2" && ids(by_id.offset(1)) == "2,4" && ids(by_id.limit(0)) == "" && ids(by_id.limit(18446744073709551615)) == "1,2,4"
+        assert by_id.filter(sql"total > $five").count()? == 2
+        assert ids(orders.filter(sql"id > 0 -- all").order_by(sql"id desc -- last first").limit(2)) == "4,2"
+        for open in [sql"\"group\" = 'a", sql"id > 0 /* all"] { assert ids(orders.filter(open).order_by(sql"id").limit(1)).starts_with("Error.Syntax") }
+        let column = "total"
+        assert ids(orders.order_by(sql"$column desc")) == "can't sort by a value, which is the same for every row: write the column in the SQL"
+        assert ids(orders.order_by(sql"${sql.ident(column)}")) == "2,4,1"
+        // Blood's SQLite reads no unknown name in quotes as text.
+        for wrong in [sql"totel > 1", sql"\"totel\" > 1", sql"id = 1; delete from orders"] { assert ids(orders.filter(wrong)).starts_with("Error.") }
+        assert shop.queries.find_orders(least: 0.0)?.len() == 4
+        // What a parameter can't hold is said as the query runs.
+        let never = shop.queries.find_orders_query(least: 0.0 / 0.0).filter(sql"id = 1")
+        assert ids(never) == "least can't hold NaN, which SQLite keeps as NULL"
+        assert by_id.sql()?.starts_with("/*file='queries%2Ffind_orders.sql'*/ select * from (\nselect o.ID") && by_id.sql()?.ends_with("where o.total >= ?\n) \"find_orders\" ORDER BY id")
+    }
+}

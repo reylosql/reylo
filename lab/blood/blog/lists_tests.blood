@@ -1,0 +1,82 @@
+namespace blog.lists
+
+// A list's query filtered, sorted and paged as the program runs, on a live Postgres.
+priv fn url() -> str needs { std.sys.Env } { std.sys.Env.var("BLOG_URL") ?? "" }
+
+priv fn titles(l: blog.queries.List<blog.queries.FindPostsRow>) -> str needs { sql.Db } {
+    try { std.text.join([p.title.clone() for p in l.run()?], ",") } catch { blog.queries.Unreadable { why, .. } => why, e => "$e" }
+}
+
+test "a list is filtered, sorted, paged and counted" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
+        let pool = sql.pg.Pool.open_url(url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.exec_script("delete from posts where user_id in (select id from users where email like '%@lists.example.com'); delete from users where email like '%@lists.example.com'")?
+            let ada = blog.queries.add_user(email: "ada@lists.example.com", name: "Ada", bio: .None)?.id
+            let bob = blog.queries.add_user(email: "bob@lists.example.com", name: "Bob", bio: .None)?.id
+            let _ = sql"insert into posts (user_id, title, status, tags, published_at) values ($ada, 'a', 'draft', array['x'], null), ($ada, 'b', 'published', array['x', 'y'], '2026-01-02T03:04:05Z'), ($ada, 'c', 'published', '{}', '2026-02-03T04:05:06Z'), ($ada, 'it''s $$1 ? 100%', 'draft', '{}', null), ($bob, 'other', 'draft', '{}', null)".exec()?
+            let posts = blog.queries.find_posts_query(user_id: ada)
+            let by_id = posts.order_by(sql"id")
+            assert blog.queries.find_posts(user_id: ada)?.len() == 4
+            assert posts.run()?.len() == 4 && posts.count()? == 4
+            assert titles(by_id) == "a,b,c,it's $$1 ? 100%"
+            // The values of each filter follow the statement's own, in the order they're given.
+            let (x, draft) = ("x", blog.queries.Status.Draft)
+            assert titles(by_id.filter(sql"$x = any(tags)").filter(sql"status = $draft")) == "a"
+            assert titles(by_id.filter(sql"status = $draft").filter(sql"$x = any(tags)")) == "a"
+            assert titles(by_id.filter(sql"title = 'a' or title = 'b'").filter(sql"title = 'b' or title = 'c'")) == "b"
+            // A list is unchanged by what is made of it.
+            let published = by_id.filter(sql"published_at is not null")
+            let _ = published.filter(sql"title = 'c'").limit(1)
+            assert titles(published) == "b,c" && titles(by_id.filter(sql"title = 'a'")) == "a"
+            assert titles(posts.order_by(sql"published_at desc nulls last").order_by(sql"title desc")) == "c,b,it's $$1 ? 100%,a"
+            // A value is only ever a value.
+            for (text, found) in [("it's $$1 ? 100%", "it's $$1 ? 100%"), ("' or true --", ""), ("a' or 'a' = 'a", ""), ("\\' or true --", "")] {
+                assert titles(posts.filter(sql"title = $text")) == found
+            }
+            assert titles(posts.filter(sql"title = 'it''s $$1 ? 100%' and user_id_is is null")) == "Error.Usage"
+            let since = std.time.format_rfc3339(std.time.parse_rfc3339("2026-02-01T00:00:00Z")?)
+            assert titles(posts.filter(sql"published_at >= $since::timestamptz")) == "c"
+            let role = blog.queries.UserRole.Member
+            assert posts.filter(sql"role = $role").count()? == 4
+            let wanted = ["a", "c"]
+            assert titles(by_id.filter(sql"title in ${sql.list(wanted)}")) == "a,c"
+            assert titles(by_id.filter(sql"title in ${sql.list(Vec.new<str>())}")) == "Error.Usage"
+            let nothing: Option<str> = .None
+            assert titles(by_id.filter(sql"published_at is not distinct from $nothing::timestamptz")) == "a,it's $$1 ? 100%"
+            assert titles(by_id.filter(sql.opt(nothing, |t| sql"title = $t"))) == "a,b,c,it's $$1 ? 100%"
+            assert titles(by_id.filter(sql"\"order\" = 'Ada' and exists (select 1 from users where id = $ada and find_posts.title = 'b')")) == "b"
+            // Pages.
+            assert titles(by_id.limit(2).offset(1)) == "b,c" && titles(by_id.offset(3)) == "it's $$1 ? 100%" && titles(by_id.limit(0)) == ""
+            assert titles(by_id.limit(18446744073709551615).offset(1)) == "b,c,it's $$1 ? 100%"
+            assert published.count()? == 2 && published.filter(sql"title = $x").count()? == 0
+            let paged = try { "${published.limit(1).count()?}" } catch { blog.queries.Unreadable { why, .. } => why, _ => "sql" }
+            assert paged == "can't count a page: call .count() before .limit() and .offset()"
+            // A comment ends with its line, and what is left open is refused rather than read as less.
+            assert titles(posts.filter(sql"title < 'd' -- the first few").order_by(sql"title desc -- last first").limit(2)) == "c,b"
+            for open in [sql"title = 'a", sql"title = \"a", sql"true /* all", sql"title = $$$$a", sql"title = $$t$$a"] {
+                assert titles(posts.filter(open).order_by(sql"id").limit(1)).starts_with("Error.Syntax")
+            }
+            // A column's name as a value would sort nothing.
+            let (column, wrong) = ("title", "titel")
+            for by in [sql"$column", sql"$column desc", sql"id, $column nulls last", sql" $column , id"] {
+                assert titles(posts.order_by(by)) == "can't sort by a value, which is the same for every row: write the column in the SQL"
+            }
+            assert titles(posts.order_by(sql"${sql.ident(column)} desc")) == "it's $$1 ? 100%,c,b,a"
+            assert titles(posts.order_by(sql"case when title = $column then 0 else 1 end, coalesce(title, $column, 'x')")) == "a,b,c,it's $$1 ? 100%"
+            assert titles(posts.order_by(sql"${sql.ident(wrong)}")) == "Error.Usage"
+            // The database's own words, and the connection is as it was.
+            assert sql.pg.Pg.last_server_error() is .Some(said) && said.message.contains("\"titel\" does not exist")
+            let sent = by_id.filter(sql"title = $x").sql()?
+            assert sent.starts_with("select * from (\n-- A user's posts, to filter as the program runs.\nwith own as (select * from posts where user_id = $$1)\n")
+            assert sent.ends_with("\njoin users u on u.id = own.user_id\n) \"find_posts\" WHERE title = $$2 ORDER BY id /*file='queries%2Ffind_posts.sql'*/")
+            sql.tx { tx =>
+                provide { sql.InTx(tx.id()) } {
+                    let _ = sql"update posts set title = 'z' where title = 'a' and user_id = $ada".exec()?
+                    assert titles(by_id.limit(1)) == "z"
+                }
+            }?
+        }
+    }
+}

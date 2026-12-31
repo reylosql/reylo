@@ -121,9 +121,9 @@ test "a value sent is one the cast's JSON Schema takes" {
         assert events[0].payload == "{\"x\":1,\"at\":null}"
         assert events[1].payload == "{\"x\":2,\"at\":1.5,\"button\":\"left\"}"
         let alone = try { let _ = shop.queries.add_event(click: .{ x: 1, at: .Some(zero / zero), button: .None })?; "sent" } catch { shop.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
-        assert alone == "click can't hold NaN or an infinity, which JSON has no form for"
+        assert alone == "click can't hold NaN or an infinity, which JSON has no form for, nor a null written as .Set: write .Clear"
         let listed = try { let _ = shop.queries.add_events(events: [.{ payload: .{ x: 1, at: .Some(1.0 / zero), button: .None } }])?; "sent" } catch { shop.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
-        assert listed == "payload can't hold NaN or an infinity, which JSON has no form for"
+        assert listed == "payload can't hold NaN or an infinity, which JSON has no form for, nor a null written as .Set: write .Clear"
     }
 }
 
