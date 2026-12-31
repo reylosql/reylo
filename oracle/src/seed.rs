@@ -660,7 +660,7 @@ async fn bind(client: &Client, sql: &str, analysis: &Value, known: &mut HashMap<
             continue;
         }
         let mut values: Vec<String> = accepted_pool(client, column, Scenario::Edges).await?.into_iter().filter(|v| v != "NULL" || nullable).collect();
-        if let Some(row) = structured_sample(p) {
+        if let Some(row) = json_sample(p) {
             values.insert(0, quote(&row));
         }
         if let Some(fresh) = fresh_value(column, 900_000) {
@@ -676,9 +676,10 @@ async fn bind(client: &Client, sql: &str, analysis: &Value, known: &mut HashMap<
     Ok(Ok(Bound { casts: types.into_iter().map(|t| t.ty).collect(), pools, described: Some(statement.columns().len()) }))
 }
 
-/// Give a structured parameter a nonempty example with the right keys. A generic
-/// JSON object can miss every required member, and an empty array tests no row.
-pub(crate) fn structured_sample(param: &Value) -> Option<String> {
+/// An example of a structured parameter, with the right keys, or of a JSON one its type holds to a
+/// schema, as the JSON text it is sent as. A generic JSON object can miss every required member, and an
+/// empty array tests no row.
+pub(crate) fn json_sample(param: &Value) -> Option<String> {
     fn sample(ty: &Type) -> Value {
         match &ty.kind {
             Kind::Struct(row) => Value::Object(row.fields.iter().map(|f| (f.name.clone(), sample(&f.ty))).collect()),
@@ -690,12 +691,39 @@ pub(crate) fn structured_sample(param: &Value) -> Option<String> {
             Kind::String(_) => Value::from("a"),
             Kind::Boolean(_) => Value::from(true),
             Kind::Bytes(_) => Value::from("01"),
+            Kind::Json(_) => admitted(&ty.schema().unwrap_or(Value::Bool(true))),
             _ => ty.list().and_then(|list| list.texts().next()).map(Value::from).unwrap_or_else(|| Value::from(1)),
         }
     }
-    param.get("members")?;
     let ty: Type = serde_json::from_value(param["type"].clone()).ok()?;
-    Some(sample(&ty).to_string())
+    (param.get("members").is_some() || ty.schema().is_some()).then(|| sample(&ty).to_string())
+}
+
+/// A value a canonical schema admits, with no key and no element it may leave out, but for a list of more
+/// elements than a sample is worth, which the database refuses.
+fn admitted(schema: &Value) -> Value {
+    if let Some(first) = schema["enum"].as_array().and_then(|values| values.first()) {
+        return first.clone();
+    }
+    if let Some(first) = schema["anyOf"].as_array().and_then(|members| members.first()) {
+        return admitted(first);
+    }
+    let kind = schema["type"].as_array().and_then(|kinds| kinds.first()).unwrap_or(&schema["type"]);
+    match kind.as_str() {
+        Some("object") => {
+            let of = |key: &str| schema["properties"].get(key).unwrap_or(&schema["additionalProperties"]);
+            Value::Object(schema["required"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|key| (key.to_string(), admitted(of(key)))).collect())
+        }
+        Some("array") => {
+            let of = |at: usize| schema["prefixItems"].get(at).unwrap_or(&schema["items"]);
+            (0..schema["minItems"].as_u64().unwrap_or(0).min(8) as usize).map(|at| admitted(of(at))).collect()
+        }
+        Some("string") if schema["format"] == "date-time" => Value::from("2026-01-01T00:00:00Z"),
+        Some("string") => Value::from("a"),
+        Some("boolean") => Value::from(true),
+        Some("null") => Value::Null,
+        _ => Value::from(1),
+    }
 }
 
 /// The strings a parameter's type lists, the only ones a caller may pass, so that a write a CHECK
@@ -2230,7 +2258,7 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                         let declared = sqlite_declared(&p["type"]);
                         let declared = declared.as_str();
                         let mut values = sqlite_pool(declared, Scenario::Edges, false);
-                        if let Some(row) = structured_sample(p) {
+                        if let Some(row) = json_sample(p) {
                             values.insert(0, rusqlite::types::Value::Text(row));
                         }
                         if declared == "text" {

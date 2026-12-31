@@ -243,6 +243,11 @@ pub struct Param {
     /// nothing else: what its type is limited to once every use is read ([`crate::uses`]).
     #[serde(skip)]
     pub compared: Option<Vec<crate::literal::Literal>>,
+    /// The JSON column the parameter is written to whole (`orders.details`), or the table its rows are
+    /// inserted into, whose checks its type takes where each of its uses is such a write
+    /// ([`crate::uses`]).
+    #[serde(skip)]
+    pub stored: Option<String>,
 }
 
 /// A structured parameter's member as its column list writes it.
@@ -262,7 +267,7 @@ pub struct Member {
 impl Param {
     /// A parameter of `ty`, with nothing else known of it.
     pub fn new(name: impl Into<String>, ty: Type) -> Param {
-        Param { name: name.into(), ty, identity: None, nullable: false, optional: false, comment: None, schema: None, cast: None, bind_length: None, delimiter: None, members: Vec::new(), compared: None }
+        Param { name: name.into(), ty, identity: None, nullable: false, optional: false, comment: None, schema: None, cast: None, bind_length: None, delimiter: None, members: Vec::new(), compared: None, stored: None }
     }
 
     /// The parameter as the format writes it.

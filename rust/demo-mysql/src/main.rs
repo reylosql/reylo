@@ -54,6 +54,12 @@ mod set_nickname {}
 #[reylo::sql("select prefs from settings where user_id = :id")]
 mod get_prefs {}
 
+#[reylo::sql("update settings set prefs = :prefs where user_id = :id")]
+mod set_prefs {}
+
+#[reylo::sql("insert into settings :given::rows(user_id bigint unsigned not null, prefs json not null) on duplicate key update prefs = given.prefs")]
+mod put_settings {}
+
 /// A parameter written twice, bound at each `?`.
 #[reylo::sql("select p.title from posts p join users u on u.id = p.author_id where p.author_id = :author and u.id = :author order by p.id")]
 mod author_posts {}
@@ -299,6 +305,19 @@ async fn main() -> Result<(), sqlx::Error> {
         let accent: &Option<Option<String>> = &prefs.accent;
         assert_eq!((accent, reylo::serde_json::to_value(&prefs).unwrap().get("accent").map(|v| v.is_null())), (&want, want.as_ref().map(|_| true)));
     }
+
+    // The column written: a struct of what the schema admits, as it is read.
+    let mut tx = pool.begin().await?;
+    let prefs = set_prefs::Prefs { theme: "dark".into(), font_size: 16, tabs: None, accent: Some(None) };
+    assert_eq!(set_prefs::Query { prefs: reylo::sqlx::types::Json(prefs), id: 2 }.run(&mut *tx).await?, 1);
+    let written = get_prefs::Query { id: 2 }.run(&mut *tx).await?.expect("bob").prefs.0;
+    assert_eq!((written.theme.as_str(), written.font_size, written.tabs, written.accent), ("dark", 16, None, Some(None)));
+    // And as a row's member.
+    let prefs = put_settings::Prefs { theme: "light".into(), font_size: 9, tabs: Some(vec!["b".into()]), accent: None };
+    put_settings::Query { given: vec![put_settings::Given { user_id: 2, prefs }] }.run(&mut *tx).await?;
+    let written = get_prefs::Query { id: 2 }.run(&mut *tx).await?.expect("bob").prefs.0;
+    assert_eq!((written.theme.as_str(), written.font_size, written.tabs, written.accent), ("light", 9, Some(vec!["b".to_string()]), None));
+    tx.rollback().await?;
 
     // A JSON parameter is held to the schema in its cast before it is sent.
     let sized = |size| echo_size::Query { prefs: reylo::sqlx::types::Json(echo_size::Prefs { size, theme: None }) };

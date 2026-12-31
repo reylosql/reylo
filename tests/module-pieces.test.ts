@@ -236,6 +236,15 @@ test("each type is checked alike in both as a structured parameter's member and 
   }
 });
 
+test("a parameter's module leaves out the schema its column's CHECK gives its type, which nothing reads at run time", async () => {
+  const json = checked({ type: "object", properties: { status: { enum: ["open"] } } });
+  const params: Param[] = [{ name: "doc", type: json, cast: "json" }, { name: "row", type: record([field("v", json)]), members: [{ written: "json" }] }, { name: "rows", type: array(record([field("v", json)]), false), members: [{ written: "json" }] }];
+  for (const dialect of ["postgres", "mysql"] as const) {
+    assert.doesNotMatch((await imported(inputOf({ dialect, columns: [], params }))).code, /status/);
+    await agree({ dialect, columns: [], params });
+  }
+});
+
 test("each union of JSON alternatives is read alike in both, key by key and position by position", async () => {
   type Union = { dialect: Dialect; codecs: Codecs; type: EngineType };
   const unions: Union[] = JSON.parse(readFileSync(new URL("./json-union-plans.json", import.meta.url), "utf8"));

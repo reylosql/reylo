@@ -451,6 +451,22 @@ fn check(p: &mut Pieces<'_>, t: &Value, dialect: Dialect, schema: Option<&Value>
     }
 }
 
+/// A parameter's type as its writer reads it: a JSON value's, a row's member's included, without the schema
+/// only its declaration shows, which nothing checks at run time.
+fn written_type(t: &Value) -> Value {
+    let bare = |t: &mut Value| {
+        if let Some(json) = t.as_object_mut().filter(|t| t.get("kind").is_some_and(|kind| kind == "json")) {
+            json.remove("schema");
+        }
+    };
+    let mut written = t.clone();
+    bare(&mut written);
+    let record = if kind(t) == "array" { &mut written["element"]["type"] } else { &mut written };
+    let fields = record.get_mut("fields").and_then(Value::as_array_mut);
+    fields.into_iter().flatten().for_each(|field| bare(&mut field["type"]));
+    written
+}
+
 /// The checks of a structured parameter's members, in their order.
 fn member_checks(p: &mut Pieces<'_>, t: &Value, members: &Value, dialect: Dialect) -> String {
     let record = if kind(t) == "array" { &t["element"]["type"] } else { t };
@@ -496,12 +512,12 @@ fn param(p: &mut Pieces<'_>, m: &ModuleInput<'_>, name: &str, input: Option<&Val
     if let Some(members) = input.get("members") {
         let json = if m.dialect == Dialect::Postgres { or_none(json_writer(p, m.dialect)) } else { NONE.into() };
         let checks = member_checks(p, t, members, m.dialect);
-        write = Some(p.call("rowsWriter", &[dialect.clone(), literal(t), literal(members), checks, json, or_none(structured)]));
+        write = Some(p.call("rowsWriter", &[dialect.clone(), literal(&written_type(t)), literal(members), checks, json, or_none(structured)]));
     } else {
         write = writer(p, m.dialect, input);
         if let Some(cast) = input.get("cast").and_then(Value::as_str) {
             let check = cast_check(p, cast, t, m.dialect);
-            write = Some(p.call("castWriter", &[dialect.clone(), check, js_string(cast), literal(t), or_none(write)]));
+            write = Some(p.call("castWriter", &[dialect.clone(), check, js_string(cast), literal(&written_type(t)), or_none(write)]));
         }
     }
     if let Some(codec) = input.get("codec") {

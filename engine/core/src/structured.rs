@@ -2023,6 +2023,26 @@ pub fn probe(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
 
 const PROBE: &str = "SELECT * FROM ";
 
+/// The insert of `found`'s JSON members alone, each a parameter of its own ([`alone`]), whose types say
+/// what the CHECKs of the columns they are written to take. `None` where no member is JSON without a
+/// schema of its own, and on a database that has no JSON column a CHECK holds to one (MariaDB's is text).
+fn stored_alone(found: &Found, sql: &str, dialect: Dialect, server: &Server) -> Option<String> {
+    let checks = match dialect {
+        Dialect::Postgres => true,
+        Dialect::Mysql => !server.mariadb,
+        Dialect::Sqlite | Dialect::Sqlserver | Dialect::Clickhouse => false,
+    };
+    let (start, end) = found.table.filter(|_| found.insert && checks)?;
+    let json = |m: &Member| m.schema.is_none() && matches!(m.ty.to_ascii_lowercase().as_str(), "json" | "jsonb");
+    let (names, values): (Vec<String>, Vec<String>) = found.members.iter().enumerate().filter(|(_, m)| json(m)).map(|(k, m)| (quote(&m.name, dialect), format!(":{}", alone(k)))).unzip();
+    (!names.is_empty()).then(|| format!("INSERT INTO {} ({}) VALUES ({})", &sql[start..end], names.join(", "), values.join(", ")))
+}
+
+/// The name of the parameter the member at `k` is in [`stored_alone`].
+fn alone(k: usize) -> String {
+    format!("m{k}")
+}
+
 /// What the analysis keeps of a structured parameter in insert position beside its type: the
 /// lists of the rewritten statement that the run time writes again for a call that leaves keys
 /// out, as offsets into it.
@@ -2134,6 +2154,9 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
             (lowered, inner(&text, &[], &[(0, text.len())]))
         })
         .collect();
+    // What the column each JSON member is inserted into takes, where a CHECK holds it to a JSON Schema: what a
+    // parameter written there on its own does.
+    let stored: Vec<Lazy<Analysis>> = found.iter().map(|f| stored_alone(f, sql, dialect, &server).map_or_else(|| Some(bare(Vec::new())), |text| inner(&text, &[], &[]))).collect();
     let tables: Vec<Lazy<Vec<TableColumn>>> = found.iter().map(|f| table_columns(f, sql, dialect, &server, host)).collect();
     // On Postgres and SQLite an insert whose rows may leave keys out copies each such column's
     // default into the statement, which is then one text for every call, whatever keys its rows
@@ -2174,6 +2197,7 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
     for (lowered, a) in probes {
         probed.push((lowered, a?));
     }
+    let stored = stored.into_iter().collect::<Option<Vec<_>>>()?;
     if !copying {
         for t in tables {
             columns.push(t?);
@@ -2191,7 +2215,7 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
         (r.start, r.end) = (expanded.to_author(r.start).0, expanded.to_author(r.end - 1).1);
     }
 
-    for ((f, (lowered, probe)), table) in expanded.found.iter().zip(&probed).zip(&columns) {
+    for (((f, (lowered, probe)), table), stored) in expanded.found.iter().zip(&probed).zip(&columns).zip(&stored) {
         if f.nullable {
             if let Some(p) = analysis.params.iter_mut().find(|p| p.name == f.name) {
                 p.nullable = true;
@@ -2289,7 +2313,11 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
                     None if dialect == Dialect::Sqlite && f.table.is_none() && sqlite_cast(&m.ty) == Some("NUMERIC") => sqlite_number(),
                     None => {
                         let ty = declared(&m.ty, f.table.is_some()).or_else(|| probe.columns.get(k).map(|c| c.ty.clone())).unwrap_or_else(Type::unknown);
-                        if dialect == Dialect::Mysql { of_length(ty, &m.ty) } else { ty }
+                        let ty = if dialect == Dialect::Mysql { of_length(ty, &m.ty) } else { ty };
+                        // A `not null` member takes no JSON null either, whatever its column's schema admits.
+                        let column = stored.params.iter().find(|p| p.name == alone(k)).and_then(|p| p.ty.schema());
+                        let column = if m.not_null { column.map(|schema| crate::schema_type::non_null(&schema)) } else { column };
+                        ty.with_document(column.as_ref())
                     }
                 },
                 nullable: !m.not_null,
@@ -2313,6 +2341,7 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
             let row = Type::structure(fields);
             p.ty = if f.one { row } else { Type::array(Slot::non_null(row)) };
             p.nullable = false;
+            p.stored = f.table.filter(|_| f.insert).map(|(start, end)| sql[start..end].to_string());
         }
     }
 
