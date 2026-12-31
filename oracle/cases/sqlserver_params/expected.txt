@@ -2,6 +2,9 @@ between.sql: many (low: decimal(38,19), high: decimal(38,19)) -> { id: bigint }
 cast_param.sql: one (n: int, s: nvarchar(≤20 units, UTF-16, ill-formed)) -> { next: int?, s: nvarchar(≤20 units, UTF-16, ill-formed)? }
 casts.sql: one (n: int, d: decimal(10,2), t: nvarchar(UTF-16, ill-formed), b: bit, ts: datetimeoffset(offset), u: uniqueidentifier) -> { next: int?, twice: decimal(12,2)?, label: nvarchar(UTF-16, ill-formed)?, flag: bit?, at: datetimeoffset(offset)?, id: uniqueidentifier? }
 compare.sql: many (min: decimal(38,19), before: datetimeoffset(offset), status: varchar(≤10 bytes, windows-1252)) -> { id: bigint }
+compound_fallback.sql: many (after: bigint, price: decimal(38,19)) -> { total: decimal(12,2) }
+compound_tax.sql: many (tax: numeric) -> { credit: money(19,4, -922337203685477.5808..922337203685477.5807)? }
+compound_times.sql: at_most_one (rate: decimal, id: bigint) -> { id: bigint, total: decimal(12,2) }
 computed.sql: many (rate: numeric) -> { id: bigint, taxed: numeric?, whole: decimal, rounded: decimal(12,2)? }
 computed_cast.sql: many (rate: unknown) -> {  } !! reylo3: The parameter :rate is decimal(38, 19) here and numeric at its first use: select it once in a with and read it from there.
 computed_column.sql: many (price: decimal(38,19)) -> { id: bigint, price: decimal(38,19), twice: decimal(14,2) }

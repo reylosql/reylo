@@ -1083,6 +1083,9 @@ test("SQL Server: what is computed from a decimal parameter has the digits it ha
     assert.equal(await text("out", "cast(round(cast(37295.41 as money) - cast(37295.41 as money) / (1 + :tax), 2) as decimal(18, 2))", { id: 1, tax: "0.0725" }), "2521.13");
 
     assert.equal(await text("said", either("cast(:rate as decimal(12, 5))"), { id: 1, rate: "1.08347" }), "158.55");
+    // A compound assignment is read as the value it gives.
+    await db.pool.request().batch("update fx set total = 0 where id = 1");
+    assert.deepEqual(await on(db.pool).run(await built(root, "adds_either", "update fx set total += isnull(case when id = 2 then :r end, amount) output cast(inserted.total as varchar(20)) as total where id = :id"), { id: 1, r: "9.99" }), { total: "146.34" });
     // As a money, a rate leaves the product 4 decimals, which round() then rounds again.
     assert.equal(await text("money", "cast(round(cast(2124.64 as money) * :rate, 2) as decimal(18, 2))", { id: 1, rate: "0.639" }), "1357.64");
     // An int's ten digits are factors too, and a quotient that is one keeps its digits.
