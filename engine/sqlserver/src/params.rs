@@ -481,8 +481,9 @@ struct Flow {
     unnamed: Vec<Part>,
     /// Whether a table gives other names to the columns of a `*`, so that any may be under any name.
     renamed: bool,
-    /// The tables each name in a FROM stands for.
+    /// The tables each name in a FROM stands for, and those that also have another's columns, by a `*`.
     tables: HashMap<String, HashSet<String>>,
+    passing: HashSet<String>,
 }
 
 /// A name in an expression, and whether a product there takes it.
@@ -511,6 +512,7 @@ impl Flow {
                 // A `*` puts columns before others that no item counts.
                 let counted = !select.projection.iter().any(|i| matches!(i, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)));
                 self.renamed |= given.is_some() && !counted;
+                self.passing.extend(table.filter(|_| !counted).map(str::to_string));
                 for (i, item) in select.projection.iter().enumerate() {
                     let (e, own) = match item {
                         SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias.value.to_lowercase())),
@@ -554,7 +556,7 @@ impl Flow {
             if reached.insert(name) {
                 let (table, column) = name;
                 let of = |t: &Option<String>| match (table.as_ref().and_then(|table| self.tables.get(table)), t) {
-                    (Some(tables), Some(t)) => tables.contains(t),
+                    (Some(tables), Some(t)) => tables.contains(t) || !tables.is_disjoint(&self.passing),
                     _ => true,
                 };
                 next.extend(self.columns.get(column).into_iter().flatten().filter(|(t, _)| of(t)).map(|(_, p)| p).filter(through).map(|p| &p.name));
@@ -868,6 +870,7 @@ mod tests {
         assert_eq!(multiplied("with p(x, y) as (select :a, :b) select a * p.x, p.y from t cross join p cross join (values (:c, :d)) v(m, n) where 1 < a * v.n"), "a d");
         assert_eq!(multiplied("with p as (select a as x from t union all select :a) select x * 2 from p"), "a");
         assert_eq!(multiplied("with p as (select :a as x), q(y) as (select * from p) select a * q.y from t cross join q"), "a");
+        assert_eq!(multiplied("with p as (select :a as x), q as (select p.* from p) select a * r.x from t cross join q as r"), "a");
         assert_eq!(multiplied("select :a / 100.0 as x into #p; insert into t (a) select :b / 3.0; update t set a = :c / 3.0, b = b * p.x from (select :d / 100.0 as x) p"), "a d");
         assert_eq!(multiplied("select :a as a, a * 2, (select max(b) + :b from t) from t where exists (select :c + 1)"), "");
         // Where the type is another value's too, or the text is taken, by the same names.
