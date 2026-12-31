@@ -421,7 +421,7 @@ How Reylo types a batch:
 
 - **Parameters** are the `@name`s the batch doesn't declare, as in `sp_executesql`. Here `@days` is one, and `@since` is a variable. An argument's name in an `exec`, as in `exec dbo.find_user @id = @id`, belongs to the procedure.
 - **The result** comes from the statement that returns rows: a `select`, or a write with `output`. SQL Server types it across every path through the batch. Reylo narrows its nullability and cardinality as for a single statement. A variable the batch declares counts as one value of its type, so `where id = @key` matches a key as a parameter does.
-- **A result in a branch** of an `if`, or after a `return`, may not come. One row becomes at most one. If each branch of an `if` returns rows, the types are SQL Server's alone.
+- **A result in a branch** of an `if`, in a `catch`, or after a `return`, may not come. One row becomes at most one. So does one in a `try`, unless its `catch` always raises: with `throw`, after a `;`, or with `raiserror` at severity 11 or higher. If each branch of an `if` returns rows, the types are SQL Server's alone.
 - **An `exec`** is typed by its procedure's first result set, and returns an array.
 - **A batch returns one result set.** A file whose batch may return two is an error. If a procedure returns a second, `.run()` throws.
 - **Session options** such as `set ansi_warnings off` turn off Reylo's extra rules. Statements after one keep SQL Server's types alone.
