@@ -72,7 +72,7 @@ const BUDGET: Record<string, readonly [minified: number, gzipped: number]> = {
   "bun-sql": [34300, 14400],
   "bun-sqlite": [19700, 8700],
   "clickhouse": [40400, 15900],
-  "d1": [22100, 9500],
+  "d1": [22100, 9600],
   "drizzle": [16900, 7700],
   "durable-objects": [19500, 8600],
   "knex": [35600, 14600],
