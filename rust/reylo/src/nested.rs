@@ -120,7 +120,7 @@ fn shared(mut inner: impl Iterator<Item = Result<Vec<usize>, &'static str>>) -> 
 /// Refuses the member `name` of a row where no Postgres array is as its lists are.
 #[doc(hidden)]
 pub fn even<T: Lists, E: serde::ser::Error>(name: &str, value: &T) -> Result<(), E> {
-    value.dimensions().map(|_| ()).map_err(|why| E::custom(format!("the member {name}: {why}")))
+    value.dimensions().map(|_| ()).map_err(|why| E::custom(format!("the member {name} can't be sent: {why}")))
 }
 
 /// [`even`], of the JSON a crate's own type writes for an array.

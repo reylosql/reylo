@@ -55,8 +55,8 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 		card = q.desc.Result.Cardinality
 		slots = q.desc.Result.Columns
 	}
-	if p.codecs.Nested && p.target == pgx {
-		for _, s := range slices.Concat(slots, q.desc.Params) {
+	for _, s := range slices.Concat(slots, q.desc.Params) {
+		if s.Type.widen(); p.codecs.Nested && p.target == pgx {
 			s.Type.flatten()
 		}
 	}

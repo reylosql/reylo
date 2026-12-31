@@ -10,8 +10,8 @@ correlated_outer_nullable.sql: many () -> { v: json { x: { k: json 'open' | 'clo
 correlated_two_levels.sql: many () -> { v: json { x: { y: { k: json 'open' | 'closed'?, m: json? }? }? } }
 derived_in_subquery.sql: many () -> { v: json { x: { k: json? }? } }
 derived_named_like_table.sql: many () -> { v: json { x: { k: json? }? }, w: json { k: json? } }
-derived_outer.sql: many () -> { k: text?, o: json? }
-derived_plain.sql: many () -> { k: text, o: json? }
+derived_outer.sql: many () -> { k: text?, o: json { k: json 'open' | 'closed' }? }
+derived_plain.sql: many () -> { k: text, o: json { k: json 'open' | 'closed' } }
 distinct_limit.sql: at_most_one () -> { k: text('open' | 'closed') }
 drafts.sql: many () -> { ak: text, az: text?, bk: text, ck: text('a' | 'b'), o: json { a: json?, b: json?, c: json 'a' | 'b' } }
 escapes.sql: many () -> { k: text('' | ' a ' | 'null' | 'tab\there' | 'q"uote' | 'é' | '😀' | 'x\u{1}y' | 'back\\slash'), j: json '' | ' a ' | 'null' | 'tab	here' | 'q"uote' | 'é' | '😀' | 'xy' | 'back\slash', u: text('' | ' a ' | 'null' | 'tab\there' | 'q"uote' | 'é' | '😀' | 'x\u{1}y' | 'back\\slash'), o: json { k: text('' | ' a ' | 'null' | 'tab\there' | 'q"uote' | 'é' | '😀' | 'x\u{1}y' | 'back\\slash') } }
@@ -46,7 +46,7 @@ subquery_outer_unqualified.sql: many () -> { v: json { x: { k: json 'open' | 'cl
 subquery_outer_unqualified_nullable.sql: many () -> { v: json { x: { k: json 'open' | 'closed'? }? } }
 subquery_shadow_unqualified.sql: many () -> { v: json { x: { k: json? }? } }
 two_tables.sql: many () -> { ka: text('open' | 'closed'), kb: text('z')?, o: json { a: json 'open' | 'closed', b: json 'z'? } }
-union_arms.sql: many () -> { k: text?, o: json? }
+union_arms.sql: many () -> { k: text?, o: json { k: json 'open' | 'closed' } | { k: varchar('zzz') }? }
 union_paren.sql: many () -> { k: text? }
 update_where.sql: none (k: text) -> {  }
 using_json_left.sql: many () -> { k: text('z'), o: json { k: json 'z' } }

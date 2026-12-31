@@ -56,7 +56,7 @@ test("a Postgres module imports the piece each of its columns and parameters nee
   // A structured parameter is written by its members' checks, and its money after the session's locale is checked.
   const rows = (type: EngineType) => ({ type: array(record([field("amount", type)])), members: [{ written: "amount" }] });
   assert.deepEqual(await pieces([], [rows(pg("text"))]), ["checkText", "rowsWriter", "writeJsonText"]);
-  assert.deepEqual(await pieces([], [rows(pg("money"))]), ["checkPlain", "moneyCheck", "rowsWriter", "writeJsonText"]);
+  assert.deepEqual(await pieces([], [rows(pg("money"))]), ["checkDecimal", "moneyCheck", "rowsWriter", "writeJsonText"]);
   assert.deepEqual(await pieces([], [rows(array(pg("int8")))]), ["checkArray", "checkInteger", "rowsWriter", "writeJsonText"]);
   assert.deepEqual(await pieces([], [rows(pg("point"))]), ["checkAny", "rowsWriter", "writeJsonText"]);
   assert.deepEqual(await pieces([], [rows(pg("inet"))]), ["checkPlain", "rowsWriter", "writeJsonText"]);

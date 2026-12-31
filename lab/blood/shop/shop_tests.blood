@@ -12,7 +12,7 @@ create table events (id integer primary key, payload text not null);
 "#
 
 test "SQLite queries read and write" {
-    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
         sql.exec_script(SCHEMA)?
         let .Some(ada) = shop.queries.get_customer(id: 1)? else { assert false; return }
         assert ada.email == "ada@example.com"
@@ -60,7 +60,7 @@ test "SQLite queries read and write" {
 }
 
 test "a row is read by its columns' names, whatever order the table has them in" {
-    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
         let expected: Vec<shop.queries.ListPeopleRow> = [.{ id: 1, given: "A", family: "B" }]
         for table in [
             "id integer primary key, given text not null, family text not null",
@@ -77,7 +77,7 @@ test "a row is read by its columns' names, whatever order the table has them in"
 }
 
 test "rows hold bytes, any number, and an infinity" {
-    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
         sql.exec_script(SCHEMA)?
         let zero: f64 = 0.0
         assert shop.queries.add_files(files: [
@@ -98,6 +98,10 @@ test "rows hold bytes, any number, and an infinity" {
             assert sent == said
             sql.exec_script("delete from files where id = 4")?
         }
+        // A value a statement needs is no null.
+        let none = try { let _ = shop.queries.files_under(max: sql.null())?; "sent" } catch { shop.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
+        assert none == "max can't be null"
+        assert shop.queries.files_under(max: sql.int(1000000))?.len() > 0
         // A UUID is read from its text or its bytes.
         sql.exec_script("update files set token = x'0190d8c45b1c7c3e9b1a1d2e3f405060' where id = 2")?
         let tokens = shop.queries.list_files()?
@@ -106,7 +110,7 @@ test "rows hold bytes, any number, and an infinity" {
 }
 
 test "a value sent is one the cast's JSON Schema takes" {
-    provide { std.sys.Clock.Live, sql.sqlite.Memory } {
+    provide { std.sys.Clock.Live, std.sys.Random.Live, sql.sqlite.Memory } {
         sql.exec_script(SCHEMA)?
         let zero: f64 = 0.0
         assert shop.queries.add_event(click: .{ x: 1, at: .None, button: .None })? == 1

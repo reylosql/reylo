@@ -1813,9 +1813,9 @@ mod tests {
         let own = declared(params, &[("events", "Vec<crate::MyEvent>")]);
         assert!(own.contains(&format!("(\"at\",::reylo::__private::Rule::Fits({fraction}))")), "{own}");
         assert!(own.contains(&format!("(\"line\",::reylo::__private::Rule::Fits(::reylo::__private::Limit::Fields(&[(\"price\",{digits})])))")), "{own}");
-        // Its keys, a row value's too, are those the column list writes.
-        let any = "::reylo::__private::Names::Any";
-        let keys = format!("held_rows(\"events\",true,&::reylo::__private::Names::Fields(&[(\"at\",{any}),(\"prices\",{any}),(\"line\",::reylo::__private::Names::Fields(&[(\"price\",{any})])),(\"seen\",{any})]),");
+        // Its keys, a row value's too, are those the column list writes, and its arrays' lists of one length.
+        let any = "::reylo::__private::Form::Any";
+        let keys = format!("held_rows(\"events\",true,&::reylo::__private::Form::Fields(&[(\"at\",{any}),(\"prices\",::reylo::__private::Form::Array(&{any})),(\"line\",::reylo::__private::Form::Fields(&[(\"price\",{any})])),(\"seen\",{any})]),");
         assert!(own.contains(&keys), "{own}");
 
         let cast = serde_json::json!([{ "name": "price", "type": { "kind": "decimal", "precision": 12, "min_scale": 2, "max_scale": 2, "label": "decimal" }, "cast": "decimal(12,2)" }]);

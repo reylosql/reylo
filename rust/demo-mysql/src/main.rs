@@ -2,13 +2,20 @@
 //! `DATABASE_URL` names, which `schema.sql` fills. Each `let` names the type the macro gave, so
 //! building this crate is the check; running it shows the rows.
 
-use sqlx::types::Uuid;
+use sqlx::types::{Decimal, Uuid};
 
 #[reylo::sql("select u.name, p.title from users u left join posts p on p.author_id = u.id order by u.name, p.id")]
 mod names_and_titles {}
 
 #[reylo::sql("select count(*) as n from users")]
 mod count_users {}
+
+/// MySQL sends each of these as an INT or a BIGINT, by how it runs the statement.
+#[reylo::sql("select author_id, max(id) as newest from posts group by author_id")]
+mod newest_posts {}
+
+#[reylo::sql("select 1 as place, id from posts union select 2, 9 order by place, id")]
+mod ranked {}
 
 #[reylo::sql("select coalesce(nickname, name) as display from users order by id")]
 mod display_names {}
@@ -78,6 +85,33 @@ mod insert_and_count {
 
 #[reylo::sql("select r.days as days from :rows::rows(days set('mon', 'tue', 'wed')) as r")]
 mod set_rows {}
+
+/// A double, a float and a decimal, each of which MySQL may read as a neighbor from a number in JSON.
+#[reylo::sql("select r.id as id, r.x as x, r.y as y, r.n as n from :rows::rows(id int not null, x double not null, y float not null, n decimal(20, 18) not null) as r order by r.id")]
+mod numbers {}
+#[reylo::sql("select r.x as x, r.y as y, r.n as n from :rows::rows(id int not null, x double not null, y float not null, n decimal(20, 18) not null) as r order by r.id")]
+mod own_numbers {
+    pub struct Params {
+        pub rows: Vec<crate::Numbers>,
+    }
+}
+
+/// A row of the crate's own, whose numbers serde writes as numbers.
+#[derive(reylo::serde::Serialize)]
+#[serde(crate = "reylo::serde")]
+pub struct Numbers {
+    id: i32,
+    x: f64,
+    y: f32,
+    n: Decimal,
+}
+
+#[reylo::sql("select r.f as f from :rows::rows(f float(10, 2) not null) as r")]
+mod own_scaled {
+    pub struct Params {
+        pub rows: Vec<reylo::serde_json::Value>,
+    }
+}
 
 #[reylo::sql("select r.days as days from :rows::rows(days set('mon', 'tue', 'wed')) as r")]
 mod own_shifts {
@@ -173,6 +207,11 @@ async fn main() -> Result<(), sqlx::Error> {
     let n: i64 = count_users::Query.run(&pool).await?.n;
     println!("2. count(*)     {n}");
 
+    let newest = newest_posts::Query.run(&pool).await?;
+    let ranked: Vec<i64> = ranked::Query.run(&pool).await?.into_iter().map(|row| row.place).collect();
+    let id: i64 = newest[0].newest;
+    assert_eq!((id, ranked), (2, vec![1, 1, 2]));
+
     let rows = display_names::Query.run(&pool).await?;
     let display: &String = &rows[1].display;
     println!("3. coalesce     {rows:?} ({display})");
@@ -193,7 +232,7 @@ async fn main() -> Result<(), sqlx::Error> {
     let (active, status, born, since, flags): (bool, user_details::Status, Option<reylo::sqlx::types::chrono::NaiveDate>, Option<u16>, Option<u64>) = (ada.active, ada.status, ada.born, ada.since, ada.flags);
     let joined: reylo::sqlx::types::chrono::DateTime<reylo::sqlx::types::chrono::Utc> = ada.joined;
     let span: Option<reylo::sqlx::mysql::types::MySqlTime> = ada.span;
-    let balance: reylo::sqlx::types::Decimal = ada.balance;
+    let balance: Decimal = ada.balance;
     // A DECIMAL of more digits than a Decimal holds is an error, where sqlx's own decoder rounds it.
     let wide = reylo::query!("select cast('12345678901234567890.12' as decimal(65, 30)) as wide").run(&pool).await?.wide;
     assert!(format!("{wide:?}").contains("12345678901234567890.12"), "{wide:?}");
@@ -216,6 +255,32 @@ async fn main() -> Result<(), sqlx::Error> {
     assert!(refused.contains(r#"the member days is a SET of "mon", "tue", "wed", and holds "friday""#), "{refused}");
     let own = own_shifts::Query { rows: vec![reylo::serde_json::json!({ "days": "mon,friday" })] }.run(&pool).await.unwrap_err().to_string();
     assert!(own.contains(r#"the member days is a SET of "mon", "tue", "wed", and holds "friday""#), "{own}");
+
+    // Doubles of every size, floats and decimals inside rows, each stored as it is, in the generated type and the crate's own.
+    let mut bits = 0x9E37_79B9_7F4A_7C15u64;
+    let mut random = |scale: f64| {
+        bits ^= bits << 13;
+        bits ^= bits >> 7;
+        bits ^= bits << 17;
+        (bits >> 11) as f64 / (1u64 << 53) as f64 * scale
+    };
+    let sent: Vec<(f64, f32, Decimal)> = (0..600).map(|i| {
+        let x = random([1.0, 1e-9, 1e12, 1e300, 1e-300, -1.0][i % 6]);
+        (x, random(1.0) as f32, Decimal::from_str_exact(&format!("{:.16}", random(1.0))).unwrap())
+    }).chain([(-0.0, -0.0, Decimal::ONE), (f64::MAX, f32::MAX, Decimal::ZERO), (f64::MIN_POSITIVE, f32::MIN_POSITIVE, Decimal::ONE)]).collect();
+    let same = |i: usize, x: f64, y: f32, n: Decimal| {
+        let want = sent[i];
+        assert_eq!((x.to_bits(), y.to_bits(), n), (want.0.to_bits(), want.1.to_bits(), want.2), "row {i}: {x:e} and {:e}", want.0);
+    };
+    let rows = sent.iter().zip(0..).map(|(&(x, y, n), id)| numbers::RowInput { id, x, y, n }).collect();
+    let read = numbers::Query { rows }.run(&pool).await?;
+    assert_eq!(read.len(), sent.len());
+    read.iter().enumerate().for_each(|(i, row)| same(i, row.x.unwrap(), row.y.unwrap(), row.n.unwrap()));
+    let rows = sent.iter().zip(0..).map(|(&(x, y, n), id)| Numbers { id, x, y, n }).collect();
+    own_numbers::Query { rows }.run(&pool).await?.iter().enumerate().for_each(|(i, row)| same(i, row.x.unwrap(), row.y.unwrap(), row.n.unwrap()));
+
+    let scaled = own_scaled::Query { rows: vec![reylo::serde_json::json!({ "f": 0.015 })] }.run(&pool).await?;
+    assert_eq!(scaled[0].f, Some(0.02));
 
     // Writes, in a transaction that is rolled back: each returns how many rows it wrote.
     let mut tx = pool.begin().await?;

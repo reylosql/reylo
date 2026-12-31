@@ -13,7 +13,9 @@
 
 use crate::api::{Answer, Answers, Asks, DbError, Describe, Need, Reading, Rows, Scope};
 use serde_json::Value;
+use std::any::Any;
 use std::cell::{Cell, RefCell};
+use std::collections::HashMap;
 use std::sync::Arc;
 
 pub struct Host<'a, D> {
@@ -30,7 +32,12 @@ pub struct Host<'a, D> {
     room: Cell<usize>,
     /// What the request asks of its statement ([`Asks`]).
     asks: Asks,
+    /// What this round has worked out since it asked for something ([`Host::settled`]).
+    round: RefCell<HashMap<(&'static str, String), Vec<Worked>>>,
 }
+
+/// What a round works out of one text, by what it turns on beside it: none where it waits on an answer.
+type Worked = (Box<dyn Any>, Option<Arc<dyn Any + Send + Sync>>);
 
 /// What a host holds beyond the answers it gave, read where a lookup would record its need, with
 /// whether the round may take one more: the answer, and whether this round takes it for the first
@@ -48,7 +55,7 @@ impl<'a, D: Describe> Host<'a, D> {
     /// A host that also reads what `held` holds, for as many lookups as its room, for a request
     /// that asks what `asks` asks.
     pub(crate) fn holding(answers: &'a Answers<D>, held: Option<(Holding<'a, D>, usize)>, asks: Asks) -> Host<'a, D> {
-        Host { answers, held: held.map(|(held, _)| held), needs: RefCell::new(Vec::new()), taken: Cell::new(0), room: Cell::new(held.map_or(0, |(_, room)| room)), asks }
+        Host { answers, held: held.map(|(held, _)| held), needs: RefCell::new(Vec::new()), taken: Cell::new(0), room: Cell::new(held.map_or(0, |(_, room)| room)), asks, round: RefCell::default() }
     }
 
     /// What the request asks of its statement: its whole analysis, or the columns of its result
@@ -68,7 +75,7 @@ impl<'a, D: Describe> Host<'a, D> {
     pub fn on_engine_stack<T: Send>(&self, f: impl FnOnce(&Host<'_, D>) -> T + Send) -> T {
         let (answers, held, taken, room, asks) = (self.answers, self.held, self.taken.get(), self.room.get(), self.asks);
         let (value, needs, taken, room) = crate::stack::run(move || {
-            let host = Host { answers, held, needs: RefCell::new(Vec::new()), taken: Cell::new(taken), room: Cell::new(room), asks };
+            let host = Host { answers, held, needs: RefCell::new(Vec::new()), taken: Cell::new(taken), room: Cell::new(room), asks, round: RefCell::default() };
             let value = f(&host);
             (value, host.needs.into_inner(), host.taken.get(), host.room.get())
         });
@@ -91,17 +98,26 @@ impl<'a, D: Describe> Host<'a, D> {
     /// What `settle` works out once everything it asks is answered, made once in a statement's replay:
     /// its answers stay as they are from round to round, so what they settled in one round they
     /// settle in the next ([`crate::kept`]). `settling` is its name, and `text` and `beside` are all
-    /// it turns on beside the answers and the request. Nothing is kept of a round that has asked
-    /// for anything yet, since what a lookup left unanswered may have been read as unknown.
+    /// it turns on beside the answers and the request. Nothing is kept past a round that has asked
+    /// for anything yet, since what a lookup left unanswered may have been read as unknown; within
+    /// it, a lookup is answered or not as it was before, and so is what it settled.
     pub fn settled<K: PartialEq + Clone + Send + 'static, T: Send + Sync + 'static>(&self, settling: &'static str, text: &str, beside: &K, settle: impl FnOnce() -> Lazy<T>) -> Lazy<Arc<T>> {
         if let Some(settled) = crate::kept::settled(settling, text, beside) {
             return Some(settled);
         }
-        let settled = Arc::new(settle()?);
-        if !self.pending() {
-            crate::kept::settle(settling, text, beside, &settled);
+        let place = (settling, text.to_string());
+        if let Some((_, worked)) = self.round.borrow().get(&place).and_then(|all| all.iter().find(|(of, _)| of.downcast_ref::<K>() == Some(beside))) {
+            return worked.clone()?.downcast().ok();
         }
-        Some(settled)
+        let settled = settle().map(Arc::new);
+        match &settled {
+            Some(settled) if !self.pending() => crate::kept::settle(settling, text, beside, settled),
+            _ => {
+                let worked = settled.clone().map(|settled| settled as Arc<dyn Any + Send + Sync>);
+                self.round.borrow_mut().entry(place).or_default().push((Box::new(beside.clone()), worked));
+            }
+        }
+        settled
     }
 
     /// How many lookups took a held answer first, a `query_each` counting once.

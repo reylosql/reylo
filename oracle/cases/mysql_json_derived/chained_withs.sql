@@ -1,0 +1,1 @@
+with a as (select user_id, json_object('n', count(*)) as d from posts group by user_id), b as (select user_id, json_object('a', d) as d from a), c as (select user_id, json_array(d, d) as d from b), e as (select user_id, json_object('c', d) as d from c) select u.id, coalesce(e.d, json_object('c', null)) as d from users u left join e on e.user_id = u.id
