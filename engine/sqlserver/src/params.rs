@@ -8,7 +8,7 @@ use crate::api::Scope;
 use crate::host::{as_str, Host, Lazy};
 use reylo_engine_core::host::as_bool;
 use serde_json::{json, Value};
-use sqlparser::ast::{Assignment, AssignmentTarget, DeclareAssignment, Expr, MergeAction, MergeInsertExpr, MergeInsertKind, MergeUpdateExpr, MergeUpdateKind, ObjectName, ObjectNamePart, Select, SelectItem, Set, SetExpr, Statement, TableFactor, TableObject, UpdateTableFromKind, Visit, Visitor};
+use sqlparser::ast::{Assignment, AssignmentTarget, DeclareAssignment, Expr, MergeAction, MergeInsertExpr, MergeInsertKind, MergeUpdateExpr, MergeUpdateKind, ObjectName, ObjectNamePart, Query, Select, SelectItem, Set, SetExpr, Statement, TableFactor, TableObject, UpdateTableFromKind, Visit, Visitor};
 use sqlparser::tokenizer::Location;
 use std::collections::HashSet;
 use std::ops::ControlFlow;
@@ -429,60 +429,88 @@ fn alone_at(statements: &[Statement]) -> HashSet<Location> {
 }
 
 /// The parameters whose digits, as SQL Server describes them, serve every use: it stands alone
-/// ([`standing_alone`]), or is a dividend whose quotient no product takes, which has more digits so. Any
-/// other may be multiplied, out of sight in a call, a WITH's column or a batch the parser can't read, and
-/// the digits it is described with then leave the product few of its own.
+/// ([`standing_alone`]), or is a dividend whose quotient goes into no product, which has more digits so.
+/// Any other may be multiplied, out of sight in a call, a WITH's column or a batch the parser can't read,
+/// and the digits it is described with then leave the product few of its own.
 pub fn told(statements: &[Statement], rewritten: &crate::lex::Rewritten) -> HashSet<String> {
-    use sqlparser::ast::BinaryOperator::{Divide, Minus, Modulo, Multiply, Plus};
+    use sqlparser::ast::BinaryOperator::{Divide, Multiply};
 
     #[derive(Default)]
-    struct Quotients {
-        dividends: HashSet<Location>,
-        factors: HashSet<Location>,
+    struct Dividends {
+        locations: HashSet<Location>,
+        /// How many products, and queries whose columns another reads, are around what is visited.
+        within: i32,
     }
-    impl Quotients {
-        fn multiplied(&mut self, e: &Expr) {
-            match e {
-                Expr::Identifier(i) => {
-                    self.factors.insert(i.span.start);
-                }
-                Expr::Nested(e) | Expr::UnaryOp { expr: e, .. } => self.multiplied(e),
-                Expr::BinaryOp { op: Plus | Minus | Multiply | Divide | Modulo, left, right } => {
-                    self.multiplied(left);
-                    self.multiplied(right);
-                }
-                _ => {}
-            }
-        }
-    }
-    impl Visitor for Quotients {
+    impl Visitor for Dividends {
         type Break = ();
+
+        fn pre_visit_statement(&mut self, s: &Statement) -> ControlFlow<()> {
+            self.within -= i32::from(answers(s));
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_statement(&mut self, s: &Statement) -> ControlFlow<()> {
+            self.within += i32::from(answers(s));
+            ControlFlow::Continue(())
+        }
+
+        fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            self.within += 1;
+            ControlFlow::Continue(())
+        }
+
+        fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
+            self.within -= 1;
+            ControlFlow::Continue(())
+        }
 
         fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
             match e {
-                Expr::BinaryOp { op: Multiply, .. } => self.multiplied(e),
-                Expr::BinaryOp { op: Divide, left, .. } => {
+                Expr::BinaryOp { op: Multiply, .. } => self.within += 1,
+                Expr::BinaryOp { op: Divide, left, .. } if self.within <= 0 => {
                     let mut dividend = left.as_ref();
-                    while let Expr::Nested(inner) = dividend {
-                        dividend = inner;
+                    while let Expr::Nested(e) | Expr::UnaryOp { expr: e, .. } = dividend {
+                        dividend = e;
                     }
                     if let Expr::Identifier(i) = dividend {
-                        self.dividends.insert(i.span.start);
+                        self.locations.insert(i.span.start);
                     }
                 }
                 _ => {}
             }
             ControlFlow::Continue(())
         }
+
+        fn post_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+            self.within -= i32::from(matches!(e, Expr::BinaryOp { op: Multiply, .. }));
+            ControlFlow::Continue(())
+        }
     }
 
-    let mut quotients = Quotients::default();
+    let mut dividends = Dividends::default();
     for statement in statements {
-        let _ = statement.visit(&mut quotients);
+        let _ = statement.visit(&mut dividends);
     }
     let mut told = alone_at(statements);
-    told.extend(quotients.dividends.difference(&quotients.factors));
+    told.extend(dividends.locations);
     used_only_at(&told, rewritten)
+}
+
+/// Whether the statement's own query is its answer, or what it inserts, so that no other reads its
+/// columns: a SELECT … INTO makes a table of them.
+fn answers(s: &Statement) -> bool {
+    fn makes_a_table(body: &SetExpr) -> bool {
+        match unwrapped(body) {
+            SetExpr::Select(select) => select.into.is_some(),
+            SetExpr::SetOperation { left, .. } => makes_a_table(left),
+            _ => false,
+        }
+    }
+    match s {
+        Statement::Query(q) => !makes_a_table(&q.body),
+        Statement::Insert(_) => true,
+        _ => false,
+    }
 }
 
 /// The parameters every use of which is at one of `locations`. Each occurrence is matched by position,
@@ -608,6 +636,10 @@ mod tests {
         assert_eq!(names("select a * isnull(:a, 1.0), a * case when b = 1 then :b else 1 end, abs(:c), a * (select :d) from t"), "");
         assert_eq!(names("with p as (select :a as x) select a * p.x from t cross join p where a in (:b, 1)"), "b");
         assert_eq!(names("update t set a = :a, b = b * :b, c = c + :c where d <= :d"), "a d");
+        // A quotient goes into a product wherever it is, and a column may go into one anywhere.
+        assert_eq!(names("select a * (1 + isnull(:a / 100.0, 0)), a * case when b = 1 then :b / 100.0 end, (select :c / 100.0) * a, isnull(-:d / a, b), :e / 3.0 / 2 from t"), "d e");
+        assert_eq!(names("with p as (select :a / 100.0 as x) select a * p.x, :b / 3.0 from t cross join p union all select :c / 3.0, 1"), "b c");
+        assert_eq!(names("select :a / 100.0 as x into #p; insert into t (a) select :b / 3.0; update t set a = :c / 3.0, b = b * p.x from (select :d / 100.0 as x) p"), "b c");
     }
 
     #[test]

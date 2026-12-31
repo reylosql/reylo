@@ -1060,6 +1060,7 @@ test("SQL Server: what is computed from a decimal parameter has the digits it ha
     assert.deepEqual((await db.pool.request().query("select cast(total as varchar(20)) as total from fx order by id")).recordset.map((r: { total: string }) => r.total), ["158.55", "451.47"]);
     // Where the product is out of sight of the parameter, in a call, a named column or an assignment that multiplies.
     for (const [name, rate] of Object.entries({ call: "isnull(:rate, 1.0)", rounded: "round(:rate, 5)", named: "(select p.x from (select :rate as x) p)" })) assert.equal(await text(`in_${name}`, `cast(round(amount * ${rate}, 2) as decimal(18, 2))`, { id: 1, rate: "1.08347" }), "158.55", name);
+    for (const [name, rate] of Object.entries({ call: "isnull(:pct / 100.0, 0)", conditional: "case when amount > 0 then :pct / 100.0 else 0 end", named: "(select p.x from (select :pct / 100.0 as x) p)" })) assert.equal(await text(`divided_in_${name}`, `cast(round(amount * (1 + ${rate}), 2) as decimal(18, 2))`, { id: 1, pct: "8.347" }), "158.55", name);
     await db.pool.request().batch("update fx set total = amount where id = 1");
     await on(db.pool).run(await built(root, "times", "update fx set total *= :rate where id = :id"), { id: 1, rate: "1.08347" });
     assert.equal((await db.pool.request().query("select cast(total as varchar(20)) as total from fx where id = 1")).recordset[0].total, "158.55");
@@ -1070,6 +1071,7 @@ test("SQL Server: what is computed from a decimal parameter has the digits it ha
     assert.equal(await text("monthly", "cast(round(cast(1234567.89 as decimal(18, 2)) * (:apr / 12.0), 2) as decimal(18, 2))", { id: 1, apr: "0.05" }), "5144.03");
     // A quotient alone keeps its digits too.
     assert.equal(await text("third", "cast(:v / 3.0 as decimal(20, 15))", { id: 1, v: "100" }), "33.333333333333333");
+    assert.equal(await text("minus_third", "cast(-:v / 3.0 as decimal(20, 15))", { id: 1, v: "1000" }), "-333.333333333333333");
   } finally {
     await db.drop();
   }
