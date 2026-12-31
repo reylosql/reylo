@@ -146,7 +146,7 @@ fn asked<'a>(args: &'a [String], names: &[&str]) -> Result<Asked<'a>, String> {
         } else if arg.starts_with('-') {
             unknown = unknown.or(Some(at));
             let flag = arg.split('=').next().unwrap_or_default();
-            if matches!(flag, "--file" | "-f" | "--format") {
+            if SQL_FLAGS.contains(&flag) {
                 sql_flag = true;
                 if flag == arg {
                     rest.next();
@@ -179,7 +179,7 @@ fn asked<'a>(args: &'a [String], names: &[&str]) -> Result<Asked<'a>, String> {
     let script_before = |at: usize| before[..at].iter().rfind(|arg| is_script(arg));
     if let Some(at) = unknown {
         let flag = before[at].split('=').next().unwrap_or_default();
-        if sql_flag && script_before(at).is_none() {
+        if SQL_FLAGS.contains(&flag) && script_before(at).is_none() {
             return Err(format!("{flag} is a flag of reylo sql, which runs SQL (reylo sql --help)"));
         }
         return Err(match script_before(at) {
@@ -199,6 +199,9 @@ fn asked<'a>(args: &'a [String], names: &[&str]) -> Result<Asked<'a>, String> {
     }
     Ok(if calls.is_empty() { Asked::List } else { Asked::Scripts { calls, url } })
 }
+
+/// The flags of `reylo sql`, each of which takes a value.
+const SQL_FLAGS: [&str; 3] = ["--file", "-f", "--format"];
 
 /// The words a statement opens with, on any database, by which SQL given to this command is told
 /// from a script's name mistyped: anything else is refused, since a database may run the name of a
@@ -420,6 +423,7 @@ mod tests {
         assert_eq!(read(&["src/billing"], &names).unwrap_err(), "no script src/billing: use lint, zod. For SQL, use reylo sql");
         assert_eq!(read(&["vacuum"], &names).unwrap_err(), "no script vacuum: use lint, zod. For SQL, use reylo sql");
         assert_eq!(read(&["zdo", "--file", "seed.sql"], &names).unwrap_err(), "--file is a flag of reylo sql, which runs SQL (reylo sql --help)");
+        assert_eq!(read(&["--verbose", "--format", "json", "lint"], &names).unwrap_err(), "unknown option --verbose (reylo run --help)");
         assert_eq!(read(&["vacuum --full"], &names).unwrap_err(), "no script vacuum: use lint, zod. For SQL, use reylo sql");
         assert_eq!(read(&["zod --name it's"], &names).unwrap_err(), "' is never closed in the arguments of zod");
         assert_eq!(read(&["zod"], &[]).unwrap_err(), "no script zod: name one under `scripts:` in .reylo.yaml, or pass -- <command>. For SQL, use reylo sql");

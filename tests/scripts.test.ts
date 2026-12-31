@@ -308,7 +308,7 @@ test("Postgres: a script is handed each read's conditions, from the cache too", 
 test("MySQL: a script is handed the same analysis cold and cached", { skip: mysqlLive }, async () => {
   const db = await mysqlDatabase("reylo_scripts", "create table users (id bigint unsigned auto_increment primary key, email varchar(255) not null, status enum('a', 'b') not null, nick varchar(20) not null default '')");
   try {
-    const { queries } = alike(db.url, { "a.sql": "select id, status from users where email = :email", "b.sql": "insert into users (email, status) values (:email, :status)", "c.sql": "insert into users :rows::rows(email varchar(255) not null, status varchar(1) not null, nick? varchar(20) not null)" });
+    const { queries } = alike(db.url, { "a.sql": "select id, status from users where email = :email", "b.sql": "insert into users (email, status) values (:email, :status)", "c.sql": "insert into users :rows::rows(email varchar(255) not null, status enum('a', 'b') not null, nick? varchar(20) not null)" });
     assert.deepEqual(queries.map((q) => q.dynamic), [undefined, undefined, true]);
   } finally {
     await db.drop();
