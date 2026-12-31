@@ -14,7 +14,7 @@
 //! type.
 
 use crate::packages::{crate_options, package_dir, PackageOptions, TargetFeatures};
-use reylo_engine::project::manifest::cargo_metadata;
+use reylo_engine::project::manifest::{self, cargo_metadata};
 use crate::{analysis, files, Driver, SharedEnum};
 use proc_macro2::{Span, TokenStream, TokenTree};
 use quote::quote;
@@ -258,9 +258,8 @@ fn default_inputs(cwd: &Path) -> Result<Vec<String>, Error> {
     let Some(manifest) = cwd.ancestors().map(|d| d.join("Cargo.toml")).find(|m| m.is_file()) else {
         return Err(Error::new("no Cargo.toml here or above: name the .sql files, the directories or a glob to read".into()));
     };
-    let text = std::fs::read_to_string(&manifest).unwrap_or_default();
     let dir = manifest.parent().unwrap_or(cwd);
-    if text.lines().any(|line| line.trim() == "[package]") {
+    if manifest::read(&manifest).is_some() {
         return Ok(vec![dir.join("src").to_string_lossy().into_owned()]);
     }
     let metadata = cargo_metadata(&manifest).ok_or_else(|| Error::new(format!("cannot read the members of the workspace {}: name the .sql files, the directories or a glob to read", manifest.display())))?;

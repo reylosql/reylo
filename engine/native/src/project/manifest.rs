@@ -44,7 +44,7 @@ pub fn read(manifest: &Path) -> Option<(Value, Vec<PathBuf>)> {
             }
         }
     }
-    let package = json!({ "manifest_path": manifest, "dependencies": dependencies, "features": own["features"] });
+    let package = json!({ "name": own["package"]["name"], "manifest_path": manifest, "dependencies": dependencies, "features": own["features"] });
     Some((package, std::iter::once(manifest.clone()).chain(root).collect()))
 }
 
