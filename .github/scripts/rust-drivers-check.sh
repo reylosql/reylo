@@ -69,6 +69,16 @@ db = [\"reylo/tokio_postgres_0_7\"]
 reylo = { $reylo, default-features = false, features = [\"postgres\", \"macros\", \"migrate\"] }
 $tokio" "$on_tokio"
 
+# As a crate that also builds for wasm takes what only its server needs.
+crate tokio-on-some-targets "[target.'cfg(not(target_arch = \"wasm32\"))'.dependencies]
+reylo = { $reylo, features = [\"tokio_postgres_0_7\"] }
+$tokio" "$on_tokio"
+
+# A library with the name of a build script's crate.
+crate build-script-tools "[dependencies]
+reylo = { $reylo, features = [\"tokio_postgres_0_7\"] }
+$tokio" "$on_tokio"
+
 # The code runs on sqlx, whatever its tests do.
 crate tokio-in-the-tests "[dependencies]
 reylo = { $reylo }
@@ -116,13 +126,14 @@ reylo = { $reylo }" "$on_tokio
 pub enum Mood {}"
 echo 'fn main() {}' > "$work/tokio-with-an-enum/build.rs"
 
-# In the directory of a workspace it is no member of, as a vendored crate is.
-crate a-package-of-no-workspace "[dependencies]
+# In the directory of a workspace it is no member of, as a vendored crate is, and takes its dependencies from, as one
+# of a workspace whose other members weren't copied does.
+crate a-package-of-another-workspace "[dependencies]
 store = { path = \"../../rust-drivers-vendor/store\" }" 'pub use store::run;'
 vendor="$(dirname "$work")/rust-drivers-vendor"
 rm -rf "$vendor" && mkdir -p "$vendor/store/src" "$vendor/store/reylo/migrations"
-printf '[workspace]\nmembers = []\n' > "$vendor/Cargo.toml"
-printf '[package]\nname = "store"\nversion = "0.0.0"\nedition = "2021"\n\n[dependencies]\nreylo = { %s, features = ["tokio_postgres_0_7"] }\n%s\n' "$reylo" "$tokio" > "$vendor/store/Cargo.toml"
+printf '[workspace]\nmembers = ["not-copied"]\n\n[workspace.dependencies]\nreylo = { %s, features = ["tokio_postgres_0_7"] }\n%s\n' "$reylo" "$tokio" > "$vendor/Cargo.toml"
+printf '[package]\nname = "store"\nversion = "0.0.0"\nedition = "2021"\n\n[dependencies]\nreylo.workspace = true\ntokio-postgres.workspace = true\n' > "$vendor/store/Cargo.toml"
 echo "$on_tokio" > "$vendor/store/src/lib.rs"
 
 # Each driver by its name; `reylo::migrate!()` stays on sqlx.
@@ -166,7 +177,7 @@ psql "$DATABASE_URL" -qc "drop type if exists driver_mood" -c "create type drive
 trap 'psql "$DATABASE_URL" -qc "drop type if exists driver_mood"' EXIT
 cargo check --quiet --workspace --all-targets
 # Alone, one that leaves the default features on has both in its build as well, and one that doesn't has its own.
-for alone in tokio-beside-the-defaults tokio-alone sqlx-of-reylos-own; do cargo check --quiet -p "$alone"; done
+for alone in tokio-beside-the-defaults tokio-on-some-targets tokio-alone sqlx-of-reylos-own; do cargo check --quiet -p "$alone"; done
 
 # refused <name> <dependencies and features> <src/lib.rs> <what the error says>
 refused() {

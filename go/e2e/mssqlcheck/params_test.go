@@ -4,6 +4,9 @@ import (
 	"slices"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/google/uuid"
 
 	"github.com/reylosql/reylo/go/e2e/mssqldb"
 )
@@ -118,13 +121,22 @@ func TestLongDecimals(t *testing.T) {
 	}
 }
 
-// TestRate keeps every digit of a decimal's product with a parameter: with 6 decimals, 158.5549998 would round to 158.56.
+// TestRate keeps every digit of a decimal's product with a parameter: with 6 decimals, 158.5549998 would round to
+// 158.56, and as a money 0.639 would make 2124.64 a cent more.
 func TestRate(t *testing.T) {
 	ctx, db := t.Context(), open(t)
 	for rate, want := range map[string]string{"1.08347": "158.55", "1": "146.34", "-0.5": "-73.17", "0.0000000000000001": "0.00"} {
-		if total, err := (mssqldb.AtRateQuery{Rate: rate}).Run(ctx, db); err != nil || total.Total == nil || *total.Total != want {
-			t.Errorf("at %s: %+v %v, want %s", rate, total, err, want)
+		r, err := (mssqldb.AtRateQuery{Rate: rate, Adjusted: rate, Fee: "0.639"}).Run(ctx, db)
+		if err != nil || r.Total == nil || *r.Total != want || r.Adjusted != want || r.Fee == nil || *r.Fee != "1357.64" {
+			t.Errorf("at %s: %+v %v, want %s", rate, r, err, want)
 		}
+	}
+	q := mssqldb.InsertInvoiceQuery{ID: uuid.New(), Total: "146.34", Due: time.Now(), SentAt: time.Now(), Opens: "09:00:00"}
+	if _, err := q.Run(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := (mssqldb.ScaleInvoiceQuery{Rate: "1.08347", ID: q.ID}).Run(ctx, db); err != nil || r == nil || r.Total != "158.55" {
+		t.Errorf("scaled to %+v %v, want 158.55", r, err)
 	}
 }
 
