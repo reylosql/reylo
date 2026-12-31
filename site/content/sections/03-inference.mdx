@@ -207,7 +207,7 @@ Dates and times are ISO 8601 strings, never a `Date`, so they keep [full precisi
 </LanguagePanel>
 <LanguagePanel value="Rust">
 
-The Rust crate has no ClickHouse support yet: sqlx has no ClickHouse driver.
+The Rust crate doesn't support ClickHouse yet.
 
 </LanguagePanel>
 </LanguagePanels>
@@ -237,7 +237,21 @@ The Rust crate has no ClickHouse support yet: sqlx has no ClickHouse driver.
 </LanguagePanel>
 <LanguagePanel value="Rust">
 
-The Rust crate has no SQL Server support yet: sqlx has no SQL Server driver.
+| SQL type | Rust |
+| --- | --- |
+| `tinyint`, `smallint`, `int`, `count(*)` | `u8`, `i16`, `i32`, `i32` |
+| `bigint`, `count_big(*)` | `i64` |
+| `bit` | `bool` |
+| `decimal`, `numeric`, `money`, `smallmoney` | `rust_decimal::Decimal` or `bigdecimal::BigDecimal` |
+| `real`, `float` | `f32`, `f64` |
+| `char`, `varchar`, `nchar`, `nvarchar`, `text`, `ntext`, `xml` | `String` |
+| `binary`, `varbinary`, `image`, `rowversion` | `Vec<u8>` |
+| `uniqueidentifier` | `uuid::Uuid` |
+| `date` | `jiff::civil::Date`, `chrono::NaiveDate`, or `time::Date` |
+| `time` | `jiff::civil::Time`, `chrono::NaiveTime`, or `time::Time` |
+| `datetime2`, `datetime`, `smalldatetime` | `jiff::civil::DateTime`, `chrono::NaiveDateTime`, or `time::PrimitiveDateTime` |
+| `datetimeoffset` | `jiff::ZonedDateTime`, `chrono::DateTime<FixedOffset>`, or `time::OffsetDateTime` |
+| A `for json` subquery | a struct the module holds, or a `Vec` of them |
 
 </LanguagePanel>
 </LanguagePanels>
