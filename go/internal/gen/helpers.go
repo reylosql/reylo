@@ -1006,6 +1006,30 @@ func reyloSQLiteReal(v *float64) any {
 	return *v
 }
 `},
+	"reyloEachPrepared": {imports: []string{"context", "database/sql", "iter"}, src: `// reyloEachPrepared is reyloEach for a statement that is prepared first.
+func reyloEachPrepared[T any](ctx context.Context, db DBTX, query string, args []any, scan func(*sql.Rows) (T, error)) iter.Seq2[T, error] {
+	return func(yield func(T, error) bool) {
+		stmt, err := db.PrepareContext(ctx, query)
+		if err != nil {
+			var zero T
+			yield(zero, err)
+			return
+		}
+		defer stmt.Close()
+		reyloEach(ctx, reyloPrepared{db, stmt}, query, args, scan)(yield)
+	}
+}
+
+// reyloPrepared runs a statement in place of its text.
+type reyloPrepared struct {
+	DBTX
+	stmt *sql.Stmt
+}
+
+func (p reyloPrepared) QueryContext(ctx context.Context, _ string, args ...any) (*sql.Rows, error) {
+	return p.stmt.QueryContext(ctx, args...)
+}
+`},
 	"reyloMySQLFloat": {imports: []string{"fmt", "math", "strconv"}, needs: []string{"reyloUnwritten"}, src: `// reyloMySQLFloat is a member's float as the text of its digits, which MySQL reads exactly: it reads some of JSON's
 // numbers as the float beside theirs.
 func reyloMySQLFloat[T float32 | float64](v *T) any {

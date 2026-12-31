@@ -9,7 +9,7 @@ import { defineQuery, TransactionError } from "../src/index.ts";
 import { DatabaseSync as Sqlite } from "../src/sqlite.ts";
 import { Database as Mysql } from "../src/mysql.ts";
 import { Database as Postgres } from "../src/postgres.ts";
-import { mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT } from "./helpers.ts";
+import { mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT, until } from "./helpers.ts";
 import { refusingPrepares } from "./mysql-stand-in.ts";
 
 // What a transaction, a stream and a reserved connection of Reylo's own drivers do beside one
@@ -133,8 +133,7 @@ for (const { name, skip, open } of databases) {
       assert.equal(await answer, 2, `${how}, ${warm ? "warm" : "cold"}, ${staleReads ? "stale" : "checked"}, ${i}`);
     })))));
     // Nothing is left open on either server.
-    await sleep(100);
-    assert.equal(await others(), before);
+    assert.equal(await until(others, before), before);
   });
 
   on("a client with a replica that ends takes nothing new, and sees through what it took", async (_, url) => {

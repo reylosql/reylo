@@ -1531,6 +1531,58 @@ test("mysql: through a server that refuses prepared statements, a built statemen
   }
 });
 
+test("mysql: a DECIMAL and a TIME are read as their types on every driver, one that writes values into the text too: a product is exact, and a comparison finds its own rows alone", { skip: mariadbLive }, async () => {
+  const own = await mysqlDatabase("reylo_execute_typed", "create table orders (id int primary key, price decimal(10,2) not null, big decimal(20,0) not null, at datetime not null, total decimal(10,2), share decimal(12,6))");
+  const proxy = await refusingPrepares(MYSQL!);
+  const u = new URL(MYSQL!);
+  const at = (port: number) => ({ host: "127.0.0.1", port, user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: new URL(own.url).pathname.slice(1) });
+  const mysql2 = driver("mysql2/promise"), mariadb = driver("mariadb"), { format } = driver("@planetscale/database");
+  const clients: [string, () => Promise<any>][] = [
+    ["mysql2", () => mysql2.createConnection(at(Number(u.port)))],
+    ["mariadb", () => mariadb.createConnection(at(Number(u.port)))],
+    ["mysql2 through its Hyperdrive adapter", async () => through(await mysql2.createConnection(at(proxy.port)), "mysql2-hyperdrive")],
+    ["mariadb through its Hyperdrive adapter", async () => through(await mariadb.createConnection(at(proxy.port)), "mariadb-hyperdrive")],
+    // The statement PlanetScale's client writes, sent as it would go.
+    ["PlanetScale", async () => {
+      const conn = await mysql2.createConnection({ ...at(Number(u.port)), rowsAsArray: true });
+      const execute = async (sql: string, values: unknown[]) => {
+        const [rows, fields] = await conn.query(format(sql, values));
+        return { rows: Array.isArray(rows) ? rows : [], fields: (fields ?? []).map((f: { name: string }) => ({ name: f.name, type: "INT32" })) };
+      };
+      return { execute, end: () => conn.end() };
+    }],
+  ];
+  try {
+    const total = await builtModule(own.url, "total", "update orders set total = round(price * :rate, 2)\n");
+    const share = await builtModule(own.url, "share", "update orders set share = round(:amount / price, 6)\n");
+    const among = await builtModule(own.url, "among", "select id from orders where big in (:a, :b) order by id\n");
+    const timed = await builtModule(own.url, "timed", "select id from orders where time(at) = :t and :t < time'101:00:00' order by id\n");
+    for (const [name, open] of clients) {
+      const client = await open();
+      try {
+        await own.db.query("replace into orders values (1, 1.50, 9007199254740993, '2026-01-02 23:59:59', null, null), (2, 1.90, 9007199254740992, '2026-01-02 10:00:00', null, null)");
+        // As text, 0.15 makes MySQL multiply doubles: 0.22 and 0.28.
+        for (const rate of ["0.15", "1.5e-1", " 0.15 "]) {
+          await on(client).run(total, { rate });
+          assert.deepEqual((await own.rows("select total from orders order by id")).map((r: { total?: string }) => r.total), ["0.23", "0.29"], `${name}, ${rate}`);
+        }
+        // As the literal 1, a quotient would have 4 decimals.
+        await on(client).run(share, { amount: "1" });
+        assert.deepEqual((await own.rows("select share from orders order by id")).map((r: { share?: string }) => r.share), ["0.666667", "0.526316"], name);
+        // Text that is no decimal stays an error, one that would do for a time too.
+        await assert.rejects(async () => on(client).run(total, { rate: "12:30:00" }), /Truncated incorrect|Incorrect DECIMAL|Incorrect decimal/i, name);
+        assert.deepEqual(plain((await on(client).run(among, { a: "9007199254740992", b: "-5.5" })) as object[]), [{ id: 2 }], name);
+        for (const t of ["23:59:59", "23:59:59.000000"]) assert.deepEqual(plain((await on(client).run(timed, { t })) as object[]), [{ id: 1 }], `${name}, ${t}`);
+      } finally {
+        await client.end();
+      }
+    }
+  } finally {
+    await proxy.close();
+    await own.drop();
+  }
+});
+
 test("mysql: a BIT of any width goes in as it came out, on mysql2 and mariadb and through a server that refuses prepared statements: a comparison finds its row, and a structured parameter, an insert and an update store its bits, and mysql2's execute() refuses one of 2^53 or more", { skip: mariadbLive }, async () => {
   const own = await mysqlDatabase("reylo_execute_bits", "create table bits (id int primary key, b8 bit(8), b64 bit(64))");
   const proxy = await refusingPrepares(MYSQL!);
