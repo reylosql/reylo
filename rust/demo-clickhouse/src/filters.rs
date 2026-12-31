@@ -14,13 +14,18 @@ pub async fn run(client: &Client) -> Result<(), Box<dyn std::error::Error>> {
     let found = people::filter!("name like {name:String} and id > {least:UInt64} or {name:String} = 'x'", name = "%", least = 1);
     assert_eq!((ids(&found.run(client).await?), found.count().run(client).await?), (vec![2], 1));
     let role = people::Role::Admin;
-    let tagged = people::filter!("role = {role:Enum8('admin' = 1, 'member' = 2)} and hasAll(tags, {tags:Array(String)})", tags = vec!["a".into(), "b'c".into()]);
+    let tagged = people::filter!("role = {role:Enum8('admin' = 1, 'member' = 2)} and hasAll(tags, {tags:Array(String)})", tags = ["a", "b'c"]);
     assert_eq!(ids(&tagged.run(client).await?), [1]);
     let newest = people::order_by!("id desc");
     assert_eq!((ids(&newest.limit(1).run(client).await?), ids(&newest.offset(1).run(client).await?)), (vec![2], vec![1]));
     assert_eq!((ids(&newest.limit(1).offset(1).run(client).await?), newest.limit(0).run(client).await?.len()), (vec![1], 0));
+    // Each of the server's comments ends with its clause.
+    let noted = people::order_by!(people::filter!("id > 0 // everyone"), "id desc # newest first");
+    assert_eq!(ids(&noted.limit(1).run(client).await?), [2]);
     let streamed: Vec<people::Row> = newest.limit(5).stream(client).try_collect().await?;
     assert_eq!(ids(&streamed), [2, 1]);
+    // A subquery's own column, and the row's by the module.
+    assert_eq!(ids(&people::filter!("people.id in (select user_id from orders)").run(client).await?), [1]);
     println!("filtered: {}", found.sql());
     Ok(())
 }

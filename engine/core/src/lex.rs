@@ -518,7 +518,7 @@ pub fn body_end(sql: &str, dialect: Dialect, text: Option<MysqlText>) -> Option<
     let trimmed = sql.trim_end_matches(|c: char| c.is_ascii() && space(c as u8)).len();
     // MySQL runs what a comment opening `/*!` holds, which is so a part of the statement.
     let runs = |text: &str| dialect == Dialect::Mysql && (text.starts_with("/*!") || text.starts_with("/*M!"));
-    let comment = |text: &str| text.starts_with("--") || text.starts_with("/*") && !runs(text) || dialect == Dialect::Mysql && text.starts_with('#');
+    let comment = |text: &str| is_comment(text) && !runs(text);
     let mut end = trimmed;
     loop {
         while end > 0 && space(b[end - 1]) {
@@ -539,14 +539,13 @@ pub fn body_end(sql: &str, dialect: Dialect, text: Option<MysqlText>) -> Option<
 
 /// Where the query a leading `with` names its tables for starts, as a byte offset; none where the statement leads
 /// with no `with`, or does not lex. SQL Server takes a `with` only at the start of a statement, so a query written
-/// around one that has it goes after it.
+/// around one that has it goes after it. Semicolons before it, as a T-SQL script's `;with` has, are its own.
 pub fn with_end(sql: &str, dialect: Dialect) -> Option<usize> {
     let lexed = lex_with(sql, dialect, Named::Dialect).ok()?;
-    let comment = |text: &str| text.starts_with("--") || text.starts_with("/*");
     // Past the whitespace and comments at `at`.
     let next = |mut at: usize| loop {
         at += sql[at..].len() - sql[at..].trim_start().len();
-        match lexed.opaque.iter().find(|&&(start, end)| start == at && comment(&sql[start..end])) {
+        match lexed.opaque.iter().find(|&&(start, end)| start == at && is_comment(&sql[start..end])) {
             Some(&(_, end)) => at = end,
             None => break at,
         }
@@ -555,7 +554,11 @@ pub fn with_end(sql: &str, dialect: Dialect) -> Option<usize> {
         let rest = sql[at..].as_bytes();
         rest.len() > word.len() && rest[..word.len()].eq_ignore_ascii_case(word.as_bytes()) && !(rest[word.len()].is_ascii_alphanumeric() || matches!(rest[word.len()], b'_' | b'$' | b'#' | b'@' | 0x80..))
     };
-    if !word(next(0), "with") {
+    let mut first = next(0);
+    while sql[first..].starts_with(';') {
+        first = next(first + 1);
+    }
+    if !word(first, "with") {
         return None;
     }
     let mut depth = 0;
@@ -2053,6 +2056,12 @@ mod tests {
         // A string ending in a backslash ends there where the session's mode has NO_BACKSLASH_ESCAPES.
         let plain = MysqlText { backslash_escapes: false, ansi_quotes: false };
         assert_eq!(body_end("select '\\' as t;", Dialect::Mysql, Some(plain)).map(|at| &"select '\\' as t;"[..at]), Some("select '\\' as t"));
+        // Whatever a dialect reads as a comment ends no statement, but for MySQL's `/*!`, whose text it runs.
+        for dialect in [Dialect::Postgres, Dialect::Sqlite, Dialect::Mysql, Dialect::Clickhouse] {
+            for comment in crate::lexical::Corpus::load().on(dialect).flat_map(|(_, reading)| &reading.comments).filter(|comment| !comment.starts_with("/*!") && !comment.starts_with("/*M!")) {
+                assert_eq!(end(&format!("select 1 {comment}"), dialect), Some("select 1"), "{dialect:?} {comment:?}");
+            }
+        }
     }
 
     #[test]
@@ -2061,6 +2070,7 @@ mod tests {
         assert_eq!(query("with a as (select 1 as n) select n from a"), Some("select n from a"));
         assert_eq!(query("-- posts\nWITH a (n) AS (select (1)), [with (] (n) as (select ')') /* (then) */\nselect 1"), Some("select 1"));
         assert_eq!(query("with xmlnamespaces ('u' as ns), a as (select 1 as n) (select n from a) union all select 2"), Some("(select n from a) union all select 2"));
+        assert_eq!(query(";with a as (select 1 as n) select n from a"), Some("select n from a"));
         assert_eq!([query("select 1 as n"), query("with_total"), query("select * from t with (nolock)"), query("with a as (select 1"), query("")], [None; 5]);
     }
 }

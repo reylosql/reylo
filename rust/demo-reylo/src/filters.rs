@@ -21,8 +21,52 @@ mod own_posts {
     use super::Post as Row;
 }
 
+/// No query's, whatever each module names its own.
+#[allow(dead_code)]
+struct Params;
+
 #[reylo::sql("with named as (select id, name from users where name like :name) select id, name from named")]
 mod r#type {}
+
+/// Macros of the crate's own, which a module's own items call as they are.
+mod authored {
+    use reylo::{query, sql};
+
+    macro_rules! filter {
+        ($title:expr) => {
+            $title.starts_with('h')
+        };
+    }
+
+    pub struct List(pub Vec<String>);
+
+    #[sql("select id, title, author_id from posts")]
+    pub mod posts {
+        impl Row {
+            pub async fn author(&self, pool: &sqlx::PgPool) -> Result<Option<String>, sqlx::Error> {
+                let user = query!("select name from users where id = $1", self.author_id).run(pool).await?;
+                Ok(user.filter(|_| filter!(self.title)).map(|user| user.name))
+            }
+        }
+
+        impl From<Vec<Row>> for List {
+            fn from(rows: Vec<Row>) -> Self {
+                List(rows.into_iter().map(|row| row.title).collect())
+            }
+        }
+    }
+}
+
+/// A module written twice at one place.
+macro_rules! twice {
+    ($($name:ident)*) => {$(
+        mod $name {
+            #[reylo::sql("select id from posts")]
+            pub mod all {}
+        }
+    )*};
+}
+twice!(first second);
 
 /// As an app would write it: each filter only where the request has one.
 async fn search(pool: &sqlx::PgPool, author: i32, title: Option<&str>, status: Option<posts::Status>, newest: bool) -> Result<Vec<i32>, sqlx::Error> {
@@ -36,6 +80,14 @@ async fn search(pool: &sqlx::PgPool, author: i32, title: Option<&str>, status: O
     posts = if newest { posts::order_by!("id desc") } else { posts::order_by!("title, id") };
     Ok(posts.run(pool).await?.into_iter().map(|post| post.id).collect())
 }
+
+/// A list keeps its text, so it outlives what it was made from.
+fn named(like: String, nickname: Option<&str>) -> (r#type::List, nicknames::List) {
+    (r#type::query!(name = &like), nicknames::query!(nickname))
+}
+
+#[reylo::sql("select id, nickname from users where nickname is not distinct from :nickname::nullable(text)")]
+mod nicknames {}
 
 /// A filter of its own, on a query another function made.
 fn after(posts: &posts::List, id: i32) -> posts::List {
@@ -73,7 +125,7 @@ pub async fn run(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
     let either = posts::filter!("title = :author or title = :other or :author is null", author = "hello", other = format!("ag{}", "ain"));
     let either = posts::filter!(either, "id > :id -- as written", id = 1);
     assert_eq!(
-        either.sql().split_once(") reylo_query ").expect("the query around it").1.split(" /*").next(),
+        either.sql().split_once(") \"posts\" ").expect("the query around it").1.split(" /*").next(),
         Some("where (title = $2 or title = $3 or $2 is null) and (id > $4)")
     );
     assert_eq!(either.run(pool).await?.len(), 1);
@@ -91,6 +143,18 @@ pub async fn run(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
     assert_eq!(own[0].title, "hello");
     let r#type = r#type::query!(name = "a%");
     assert_eq!(r#type::filter!("id = 1").run(pool).await?[0].name, "ada");
+    let (names, nicknames) = named(String::from("b%"), None);
+    assert_eq!((names.run(pool).await?[0].name.as_str(), nicknames.count().run(pool).await?), ("bob", 1));
+    // Each list of texts, and a value cast as another query's parameter takes it.
+    let titles = ["hello", "again"];
+    assert_eq!(posts::filter!("title = any(:titles)").count().run(pool).await?, 2);
+    assert_eq!(posts::filter!("title = any(:titles)", titles = &vec![String::from("hello")]).count().run(pool).await?, 1);
+    let status = posts::Status::Draft;
+    assert_eq!(posts::filter!("status = :status", status = status.cast()).count().run(pool).await?, 2);
+    // A subquery names the row by the module, as a column of its own may have the same name.
+    let first = posts::filter!("not exists (select from posts p where p.id < posts.id)");
+    assert_eq!(first.run(pool).await?.iter().map(|post| post.id).collect::<Vec<_>>(), [1]);
+    assert_eq!(r#type::filter!(names, r#""type".id = 2"#).count().run(pool).await?, 1);
     let moods = vec![posts::Mood::Ok];
     assert_eq!(posts::filter!("mood = any(:moods)").count().run(pool).await?, 2);
 
@@ -111,6 +175,11 @@ pub async fn run(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
     let first = page.limit(5).offset(0);
     assert_eq!((first.run(pool).await?.len(), first.run(pool).await?.len()), (2, 2));
     assert!(posts.limit(0).run(pool).await?.is_empty());
+    let authored = authored::posts::order_by!(authored::posts::Query {}.__list(), "id").limit(1).run(pool).await?;
+    assert_eq!(authored[0].author(pool).await?.as_deref(), Some("ada"));
+    assert_eq!(authored::List::from(authored).0, ["hello"]);
+    let (all, others) = (first::all::query!(), second::all::query!());
+    assert_eq!((first::all::filter!(all, "id > 1").run(pool).await?.len(), second::all::filter!(others, "id > 0").run(pool).await?.len()), (1, 2));
     println!("filtered: {either:?}");
     Ok(())
 }

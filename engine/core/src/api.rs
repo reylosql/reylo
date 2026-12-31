@@ -323,7 +323,7 @@ impl Column {
 
 /// What about a query a query written around it, which filters, sorts and pages its rows, would
 /// undo or could not take: an ORDER BY at its outermost level, whose order the query around it need
-/// not keep; a LIMIT, OFFSET or FETCH there, which would page the rows before the query around it
+/// not keep, though the rows a DISTINCT ON keeps by it stay the same; a LIMIT, OFFSET or FETCH there, which would page the rows before the query around it
 /// filters them; a locking clause, which would lock every row before the query around it filters
 /// and pages them; and a data-modifying WITH, which a database takes only at the top of a statement.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
@@ -331,6 +331,9 @@ pub struct Outer {
     /// It ends with an ORDER BY.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub order: bool,
+    /// That ORDER BY says which row of each group a DISTINCT ON or a LIMIT BY keeps.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub picks: bool,
     /// It ends with a LIMIT, an OFFSET or a FETCH.
     #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub limit: bool,

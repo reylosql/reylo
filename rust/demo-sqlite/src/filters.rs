@@ -12,6 +12,8 @@ pub async fn run(pool: &sqlx::SqlitePool) -> Result<(), sqlx::Error> {
     let found = people::order_by!(found, "name desc");
     assert_eq!(names(&found.run(pool).await?), ["bob", "ada"]);
     assert_eq!(people::filter!("id > :least", least = 1).count().run(pool).await?, 1);
+    // By another prefix than its query's.
+    assert_eq!(people::filter!("id > @least and name = @name", least = 1, name = "bob").count().run(pool).await?, 1);
     let sorted = people::order_by!("id");
     assert_eq!(names(&sorted.offset(1).run(pool).await?), ["bob"]);
     assert!(sorted.limit(0).run(pool).await?.is_empty());
@@ -21,6 +23,8 @@ pub async fn run(pool: &sqlx::SqlitePool) -> Result<(), sqlx::Error> {
     let streamed: Vec<people::Row> = one.stream(pool).try_collect().await?;
     assert_eq!(names(&streamed), ["bob"]);
     assert_eq!(people.run(pool).await?.len(), 2);
+    // A subquery names the row by the module.
+    assert_eq!(names(&people::filter!("not exists (select 1 from users u where u.id < people.id)").run(pool).await?), ["ada"]);
     println!("filtered        {}", one.sql());
     Ok(())
 }

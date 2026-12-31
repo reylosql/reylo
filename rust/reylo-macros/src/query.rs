@@ -10,7 +10,8 @@ use reylo_build::{Dialect, Driver, Enabled, Features, Overrides, Partial, Partia
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 use syn::ext::IdentExt;
 use syn::{Item, ItemEnum, ItemMod, LitStr, UseTree};
 
@@ -77,7 +78,14 @@ fn expand(sql: &LitStr, module: ItemMod, driver: Option<Driver>) -> TokenStream2
 fn queryable(sql: &LitStr, module: &syn::Ident) -> Queryable {
     let at = module.span().unwrap();
     let krate = |name: &str| std::env::var(name).unwrap_or_default();
-    let place = [krate("CARGO_PKG_NAME"), krate("CARGO_PKG_VERSION"), krate("CARGO_CRATE_NAME"), at.file(), at.line().to_string(), at.column().to_string(), sql.value()];
+    let mut place = vec![krate("CARGO_PKG_NAME"), krate("CARGO_PKG_VERSION"), krate("CARGO_CRATE_NAME"), krate("CARGO_BIN_NAME"), at.file(), at.line().to_string(), at.column().to_string(), sql.value()];
+    // A file two modules include, and a module a macro writes twice, are each at one place.
+    static MADE: Mutex<BTreeMap<Vec<String>, usize>> = Mutex::new(BTreeMap::new());
+    if let Ok(mut made) = MADE.lock() {
+        let made = made.entry(place.clone()).or_default();
+        *made += 1;
+        place.push(made.to_string());
+    }
     Queryable::new(module.to_string(), Some(sql.clone()), String::new(), &place)
 }
 
@@ -116,6 +124,7 @@ fn tracked(project: &Found) -> Vec<LitStr> {
 /// them: a partial `Row` or `Params` struct. The names of the rest are left to them.
 fn overrides(own: &mut Vec<Item>) -> syn::Result<Overrides> {
     let mut found = Overrides::default();
+    own.iter().for_each(|item| used(quote!(#item), &mut found.used));
     let mut kept = Vec::new();
     for item in std::mem::take(own) {
         match &item {
@@ -141,6 +150,7 @@ fn overrides(own: &mut Vec<Item>) -> syn::Result<Overrides> {
                 use_names(&u.tree, &mut names);
                 for name in names {
                     claim(&mut found, &name, &item)?;
+                    found.used.insert(name);
                 }
             }
             other => {
@@ -153,6 +163,25 @@ fn overrides(own: &mut Vec<Item>) -> syn::Result<Overrides> {
     }
     *own = kept;
     Ok(found)
+}
+
+/// The macros the module's own items call by a name alone, and `List` where they name it, which are ones around it.
+fn used(tokens: TokenStream2, out: &mut BTreeSet<String>) {
+    use proc_macro2::TokenTree;
+    let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+    let is = |at: usize, c: char| matches!(tokens.get(at), Some(TokenTree::Punct(p)) if p.as_char() == c);
+    for (i, token) in tokens.iter().enumerate() {
+        match token {
+            TokenTree::Group(group) => used(group.stream(), out),
+            TokenTree::Ident(name) if i == 0 || !is(i - 1, ':') || i == 1 || !is(i - 2, ':') => {
+                let called = is(i + 1, '!') && matches!(tokens.get(i + 2), Some(TokenTree::Group(_)));
+                if called || name == "List" {
+                    out.insert(name.to_string());
+                }
+            }
+            _ => {}
+        }
+    }
 }
 
 /// Records that the module's own item `item` takes `name`: `Row` makes the crate's struct the row.

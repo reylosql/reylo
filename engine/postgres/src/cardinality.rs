@@ -3460,7 +3460,7 @@ fn ordered_select(s: &SelectStmt, trust: &Trust, catalog: &Catalog, columns: &[(
 }
 
 /// What about a SELECT a query written around it would undo or could not take
-/// ([`reylo_engine_core::api::Outer`]): its outermost sort clause, its LIMIT or OFFSET (a FETCH is
+/// ([`reylo_engine_core::api::Outer`]): its outermost sort clause, and whether a DISTINCT ON keeps rows by it, its LIMIT or OFFSET (a FETCH is
 /// parsed as a LIMIT), a lock anywhere in it (`locks`, the parse's own reading: a WITH's or a
 /// subquery's lock takes rows before a query around it filters them too), and a WITH query that
 /// writes. None for any other statement, one that does not parse, and one whose locks were not read,
@@ -3473,7 +3473,7 @@ pub fn outer(sql: &str, locks: Option<bool>) -> Option<reylo_engine_core::api::O
             Some(NodeEnum::CommonTableExpr(cte)) => !matches!(cte.ctequery.as_deref().and_then(|q| q.node.as_ref()), Some(NodeEnum::SelectStmt(_))),
             _ => false,
         }));
-        Some(reylo_engine_core::api::Outer { order: !s.sort_clause.is_empty(), limit: s.limit_count.is_some() || s.limit_offset.is_some(), lock: locks || !s.locking_clause.is_empty(), writes, ..Default::default() })
+        Some(reylo_engine_core::api::Outer { order: !s.sort_clause.is_empty(), picks: !s.sort_clause.is_empty() && s.distinct_clause.iter().any(|key| key.node.is_some()), limit: s.limit_count.is_some() || s.limit_offset.is_some(), lock: locks || !s.locking_clause.is_empty(), writes, ..Default::default() })
     })
 }
 

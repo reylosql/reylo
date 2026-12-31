@@ -187,6 +187,7 @@ impl Runs<'_> {
         });
         let methods = quote! {
             /// Runs the statement on a `tiberius::Client`.
+            #[allow(dead_code)]
             pub async fn run<C>(#receiver, db: &mut C) -> #tds::Result<#out>
             where
                 C: ::reylo::tiberius::Connection,

@@ -203,6 +203,9 @@ pub struct Overrides {
     pub params: Option<Partial>,
     /// The names of the crate's own items in the module, which the generated ones leave to them.
     pub taken: BTreeSet<String>,
+    /// The names those items have from outside the module: each a `use` brings in, each macro they call and `List`,
+    /// which the module's macros and its `List` leave to them.
+    pub used: BTreeSet<String>,
     /// What the module's own macros go by.
     pub queryable: Option<clauses::Queryable>,
 }
@@ -405,9 +408,9 @@ impl Features {
         Ok(generate_items(dialect, self, analysis, span, &Overrides::default(), Target::Expression(args, inputs))?.tokens)
     }
 
-    /// A clause of a query, from the analysis of the statement that checks it.
-    pub fn clause(self, dialect: Dialect, clause: &clauses::Clause, analysis: &Value, span: Span, args: &Arguments, inputs: TokenStream) -> syn::Result<TokenStream> {
-        Ok(generate_items(dialect, self, analysis, span, &Overrides::default(), Target::Clause(clause, args, inputs))?.tokens)
+    /// A clause of the query `id`, from the analysis of the statement that checks it.
+    pub fn clause(self, dialect: Dialect, (clause, id): (&clauses::Clause, &TokenStream), analysis: &Value, span: Span, args: &Arguments, inputs: TokenStream) -> syn::Result<TokenStream> {
+        Ok(generate_items(dialect, self, analysis, span, &Overrides::default(), Target::Clause(clause, id, args, inputs))?.tokens)
     }
 }
 
@@ -417,7 +420,7 @@ enum Target<'a> {
     Module,
     Shared,
     Expression(&'a Arguments, TokenStream),
-    Clause(&'a clauses::Clause, &'a Arguments, TokenStream),
+    Clause(&'a clauses::Clause, &'a TokenStream, &'a Arguments, TokenStream),
 }
 
 /// The same items in a block of their own. Leave the arguments outside the module and
@@ -471,6 +474,23 @@ fn arguments(args: &Arguments, params: &[Param], positional: bool, span: Span) -
         }
     }
     Ok(fields)
+}
+
+/// `value` as the text a list or a clause keeps, an error about it standing where it is written.
+#[doc(hidden)]
+pub fn kept_text(value: TokenStream) -> TokenStream {
+    let at = value.clone().into_iter().next().map_or_else(Span::call_site, |token| token.span());
+    quote_spanned!(at=> ::reylo::__private::ClauseText::text(#value))
+}
+
+/// [`kept_text`] of one that may be null, whose `None` alone says nothing of its type.
+#[doc(hidden)]
+pub fn kept_text_or_null(value: TokenStream) -> TokenStream {
+    if value.to_string() == "None" {
+        return quote!(::core::option::Option::None);
+    }
+    let text = kept_text(quote!(text));
+    quote!(::core::option::Option::map(#value, |text| #text))
 }
 
 /// Whether a MySQL statement has a `||` outside its strings, names and comments, as the session that typed it reads
@@ -648,7 +668,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
     let mut encodes = std::collections::HashMap::new();
     let mut param_types = std::collections::HashMap::new();
     let mut shapes = Vec::new();
-    let mut declared_fields = Vec::new();
+    let mut list_fields = Vec::new();
     let mut borrows = false;
     let mut uses = std::collections::HashMap::new();
     if expression {
@@ -669,8 +689,9 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
             })?
         };
         let (shape, borrowed) = types.param(&param.ty, param.nullable, &param.name)?;
-        // A clause outlives the call that makes it, so it keeps its text.
-        let (shape, borrowed) = if borrowed && matches!(target, Target::Clause(..)) { (shape.owned_text(), false) } else { (shape, borrowed) };
+        // A clause outlives the call that makes it, so it keeps its text, as a list does its query's.
+        let kept = borrowed.then(|| shape.owned_text());
+        let (shape, borrowed) = if matches!(target, Target::Clause(..)) { (kept.clone().unwrap_or(shape), false) } else { (shape, borrowed) };
         if inline && matches!(shape.innermost().1, types::Leaf::Structured { .. }) {
             return Err(syn::Error::new(span, format!("use `#[reylo::sql]` for the structured parameter `{}` so its input type has a name", param.name)));
         }
@@ -755,8 +776,10 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         };
         let (attrs, vis) = field_attrs(own, param.comment.as_deref());
         param_fields.push(quote!(#attrs #vis #field: #ty));
+        let text = own.is_none().then_some(()).and(kept).map(|kept| (kept.ty(), matches!(kept, types::Shape::Option(_))));
+        let (kept, text) = text.map_or_else(|| (ty.clone(), None), |(kept, null)| (kept, Some(null)));
         shapes.push((field.to_string(), shape));
-        declared_fields.push((field, ty));
+        list_fields.push(clauses::Field { name: field, kept, text });
         match options.driver {
             Driver::Sqlx => {}
             Driver::TokioPostgres => drop(param_types.insert(param.name.clone(), types.pg_type(&param.ty)?)),
@@ -863,6 +886,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         });
         let methods = quote! {
             /// Runs the statement on a pool, a connection or a transaction.
+            #[allow(dead_code)]
             pub async fn run<'e, E>(#receiver, db: E) -> ::reylo::sqlx::Result<#out>
             where
                 E: ::reylo::sqlx::Executor<'e, Database = #db>,
@@ -893,10 +917,10 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         }
     };
     let lifetime = borrows.then(|| quote!(<'a>));
-    let bound = clauses::Values { dialect, driver: options.driver, made: &made, args: &binds, lifetime: lifetime.clone() };
+    let bound = clauses::Values { dialect, driver: options.driver, made: &made, args: &binds };
     // A clause runs with its query alone.
     let (decode, methods, clause) = match &target {
-        Target::Clause(clause, ..) => (None, quote!(), Some(bound.clause(clause, analysis).ok_or_else(|| read("text"))?)),
+        Target::Clause(clause, id, ..) => (None, quote!(), Some(bound.clause(clause, id, analysis).ok_or_else(|| read("text"))?)),
         _ => (decode, quote!(impl #lifetime Params #lifetime { #methods }), None),
     };
     let params_decl = match params_partial {
@@ -926,11 +950,11 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
     };
     let queryable = overrides.queryable.as_ref().map(|query| {
         if let Some(rows) = single {
-            return query.refused(&format!("it returns {rows}, so run it as {}::Query", query.name));
+            return query.refused(&format!("it returns {rows}, so run it as {}::Query", query.name), &overrides.used);
         }
         let source = analysis["source"].as_str().map_or_else(String::new, |source| format!(" {}", sqlcommenter::comment(source)));
-        let names_list = !overrides.taken.contains("List") && !finished.has("List");
-        clauses::Module { query, values: bound, analysis, columns: &columns, fields: &declared_fields, statement: &statement, source, names_list }.items()
+        let names_list = !overrides.taken.contains("List") && !overrides.used.contains("List") && !finished.has("List");
+        clauses::Module { query, values: bound, analysis, columns: &columns, fields: &list_fields, statement: &statement, source, names_list, used: &overrides.used }.items()
     });
     let tokens = quote! {
         #(#nested)*
@@ -949,7 +973,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         /// The query, built from its parameters and run with `run`: another name for `Params`,
         /// so that `get_user::Query { id: 2 }.run(&pool)` reads as the query it runs.
         #[allow(unused_imports)]
-        pub use Params as Query;
+        pub use self::Params as Query;
         #row
         #decode
         #methods
@@ -959,7 +983,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
     let mut tokens = finished.named(tokens);
     let called = match target {
         Target::Expression(args, inputs) => Some((args, inputs, quote!())),
-        Target::Clause(_, args, inputs) => Some((args, inputs, quote!(.clause()))),
+        Target::Clause(_, _, args, inputs) => Some((args, inputs, quote!(.clause()))),
         Target::Module | Target::Shared => None,
     };
     if let Some((args, inputs, called)) = called {
@@ -969,10 +993,15 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
                 let Some((_, shape)) = shapes.iter().find(|(name, _)| field == name) else { continue };
                 // An enum of the clause's own takes each value of the query's, or of the crate's, by its text.
                 if shape.enumeration().is_some() {
-                    *value = shape.map_leaves(value.clone(), &|v| quote!(::reylo::Enum::cast(#v)));
+                    // One already cast, as another query's parameter takes it, has no type to be cast from.
+                    let uncast = syn::parse2::<syn::ExprMethodCall>(value.clone()).ok().filter(|call| call.method == "cast" && call.args.is_empty() && call.turbofish.is_none());
+                    let given = uncast.map_or_else(|| value.clone(), |call| { let receiver = &call.receiver; quote!(#receiver) });
+                    *value = shape.map_leaves(given, &|v| quote!(::reylo::Enum::cast(#v)));
                 } else if shape.is_text() {
+                    *value = if matches!(shape, types::Shape::Option(_)) { kept_text_or_null(value.clone()) } else { kept_text(value.clone()) };
+                } else if matches!(shape, types::Shape::Vec(inner) if matches!(**inner, types::Shape::Leaf { .. }) && inner.is_text()) {
                     let at = value.clone().into_iter().next().map_or(span, |token| token.span());
-                    *value = shape.map_leaves(value.clone(), &|v| quote_spanned!(at=> ::reylo::__private::ClauseText::text(#v)));
+                    *value = quote_spanned!(at=> ::reylo::__private::ClauseTexts::texts(#value));
                 }
             }
         }
@@ -1710,7 +1739,7 @@ fn check_names<'a>(own: &Partial, known: impl Iterator<Item = &'a str>, what: &s
 #[doc(hidden)]
 pub fn stand_ins(overrides: &Overrides) -> TokenStream {
     let row = (!matches!(overrides.row, Some(RowOverride::Whole))).then(|| quote!(pub struct Row {}));
-    quote!(pub struct Params {} pub use Params as Query; #row)
+    quote!(pub struct Params {} pub use self::Params as Query; #row)
 }
 
 /// A column's or a parameter's name as a Rust field.

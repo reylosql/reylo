@@ -186,7 +186,7 @@ function assemble(q: Statement, given: readonly Clause[]): Statement {
   // query; a module without it holds another statement, or was built before reylo said.
   if (outer === undefined) refuse(`${subject} where Reylo read its statement as a query, and this one is not. A query defined by hand passes outer: {} with defineQuery, where its statement ends with no order by, no limit and no lock.`);
   if (outer!.limit) refuse(`${counts ? subject : "A query takes limit() and offset()"} where its statement doesn't page its rows itself, and this one ends with its own limit: leave the limit out of the file.`);
-  if (outer!.order) refuse(`${subject} where its statement doesn't sort its rows itself, and this one ends with its own order by, which a query around it need not keep: leave the order by out of the file.`);
+  if (outer!.order) refuse(`${subject} where its statement doesn't sort its rows itself, and this one ends with its own order by, which a query around it need not keep: ${outer!.picks ? "put the statement in a from of its own, since its distinct on keeps rows by that order" : "leave the order by out of the file"}.`);
   if (outer!.lock) refuse(`${subject} where its statement locks no rows, and this one locks the rows it reads, every one before ${counts ? "the count counts" : "the clauses filter"} them.`);
   if (outer!.writes) refuse(`${subject} where its statement only reads, and this one writes in its with, which a database takes only at the top of a statement.`);
   if (oneValue(query)) refuse(`${subject} over its columns, and this statement returns one value per row, a column it gives no name: name it with \`as\`.`);

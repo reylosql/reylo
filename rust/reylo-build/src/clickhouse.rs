@@ -63,6 +63,7 @@ impl Runs<'_> {
         if columns.is_empty() {
             let run = quote! {
                 /// Runs the statement. ClickHouse doesn't say how many rows it wrote.
+                #[allow(dead_code)]
                 pub async fn run(#receiver, db: &::reylo::clickhouse::Client) -> #ch::Result<()> {
                     #ch::none(db, #sent).await
                 }
@@ -98,6 +99,7 @@ impl Runs<'_> {
         });
         let methods = quote! {
             /// Runs the statement on a `clickhouse::Client`.
+            #[allow(dead_code)]
             pub async fn run(#receiver, db: &::reylo::clickhouse::Client) -> #ch::Result<#out> {
                 #ch::#run(db, #sent, __REYLO_COLUMNS, __reylo_decode).await
             }

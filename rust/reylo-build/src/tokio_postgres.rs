@@ -300,6 +300,7 @@ impl Runs<'_> {
         });
         let methods = quote! {
             /// Runs the statement on a `tokio_postgres::Client` or `Transaction`.
+            #[allow(dead_code)]
             pub async fn run<C>(#receiver, db: &C) -> ::reylo::__private::tokio::Result<#out>
             where
                 C: ::reylo::tokio_postgres::Connection,

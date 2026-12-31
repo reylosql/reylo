@@ -3,7 +3,7 @@
 use crate::Db;
 use futures_util::TryStreamExt;
 
-#[reylo::sql("with placed as (select id, user_id, total, note, placed_at from orders) select p.id, p.total, p.note, u.name from placed p join users u on u.id = p.user_id where u.id = @user;")]
+#[reylo::sql(";with placed as (select id, user_id, total, note, placed_at from orders) select p.id, p.total, p.note, u.name from placed p join users u on u.id = p.user_id where u.id = @user;")]
 pub mod orders {}
 
 pub async fn run(client: &mut Db) -> Result<(), Box<dyn std::error::Error>> {
@@ -17,9 +17,16 @@ pub async fn run(client: &mut Db) -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!((ids(&newest.limit(1).run(client).await?), ids(&newest.offset(1).run(client).await?)), (vec![2], vec![1]));
     assert_eq!((ids(&newest.limit(1).offset(1).run(client).await?), newest.limit(0).offset(1).run(client).await?.len()), (vec![1], 0));
     assert_eq!((orders.offset(1).run(client).await?.len(), orders.offset(5).limit(1).run(client).await?.len()), (1, 0));
+    // A page's tie-break by a column the request sorts by, which SQL Server takes once.
+    let tied = orders::order_by!(newest, "total, orders.id");
+    assert_eq!((ids(&tied.limit(1).run(client).await?), ids(&orders::order_by!(tied, "[ID] desc, total desc").run(client).await?)), (vec![2], vec![2, 1]));
+    // By either prefix, whichever its query has.
+    assert_eq!(ids(&orders::filter!("name like :name and id > :user", name = "Ada%", user = 1).run(client).await?), [2]);
     let noted = orders::filter!("case when note is null then 0 else 1 end = @noted", noted = 1);
     let streamed: Vec<orders::Row> = noted.limit(5).stream(client).try_collect().await?;
     assert_eq!(streamed[0].note.as_deref(), Some("a \"quote\""));
+    // A subquery names the row by the module.
+    assert_eq!(ids(&orders::filter!("not exists (select 1 from orders o where o.id < orders.id)").run(client).await?), [1]);
     let refused = newest.limit(1).count().run(client).await.unwrap_err();
     assert!(refused.to_string().contains("before .limit() and .offset()"), "{refused}");
     println!("filtered: {}", found.sql());

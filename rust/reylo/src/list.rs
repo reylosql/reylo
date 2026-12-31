@@ -1,5 +1,5 @@
 //! [`List`], a query whose rows a call filters, sorts and pages at run time: the statement as it is written,
-//! inside one of Reylo's (`select * from (…) reylo_query where … order by … limit …`). Each clause is SQL the
+//! inside one of Reylo's (`select * from (…) "posts" where … order by … limit …`). Each clause is SQL the
 //! database checked as the crate compiled, around this statement, and its values are bound. How each driver
 //! binds and runs one is a module of its own.
 
@@ -72,6 +72,8 @@ pub struct Statement {
     pub with: &'static str,
     /// The rest of it, up to its last token.
     pub body: &'static str,
+    /// The name the rows have in the query around it, the module's, in the database's quotes.
+    pub name: &'static str,
     /// The whole of it, as the query alone sends it.
     pub sent: &'static str,
     /// The comment that names its file, or nothing.
@@ -92,6 +94,25 @@ pub trait Listed<D: Lists>: Binds<D> {
 #[doc(hidden)]
 pub struct Of<const ID: u64>;
 
+/// The query `id` of a generated file, in the crate that holds it, `krate` and `program` as Cargo names it: a package's
+/// library and its program may each hold the file.
+#[doc(hidden)]
+pub const fn here(id: u64, krate: Option<&str>, program: Option<&str>) -> u64 {
+    const fn hash(mut hash: u64, name: Option<&str>) -> u64 {
+        let name = match name {
+            Some(name) => name.as_bytes(),
+            None => &[],
+        };
+        let mut i = 0;
+        while i < name.len() {
+            hash = (hash ^ name[i] as u64).wrapping_mul(0x0100_0000_01b3);
+            i += 1;
+        }
+        hash.wrapping_mul(0x0100_0000_01b3)
+    }
+    hash(hash(id, krate), program)
+}
+
 /// What the module of the query `Self` makes its parameters of: the module's `query!` has no path of its own to it.
 #[doc(hidden)]
 pub trait Starts<Params, Values> {
@@ -107,9 +128,9 @@ pub trait Starts<Params, Values> {
 pub trait ClauseOf<Id> {}
 impl<const ID: u64> ClauseOf<Of<ID>> for Of<ID> {}
 
-/// A value a clause binds as text.
+/// A value a list's query or a clause of its keeps as text.
 #[doc(hidden)]
-#[diagnostic::on_unimplemented(message = "the clause compares this value with text, and it is `{Self}`", label = "pass a `&str` or a `String`")]
+#[diagnostic::on_unimplemented(message = "this value goes to a text parameter, and it is `{Self}`", label = "pass a `&str` or a `String`")]
 pub trait ClauseText {
     fn text(self) -> String;
 }
@@ -121,8 +142,23 @@ impl<T: AsRef<str>> ClauseText for T {
     }
 }
 
-/// The text of a clause up to each placeholder's number, with which of its values stands there.
-type Pieces = &'static [(&'static str, usize)];
+/// Values one keeps as a list of texts.
+#[doc(hidden)]
+#[diagnostic::on_unimplemented(message = "this value goes to a parameter that is a list of texts, and it is `{Self}`", label = "pass a list of `&str` or `String`")]
+pub trait ClauseTexts {
+    fn texts(self) -> Vec<String>;
+}
+
+#[diagnostic::do_not_recommend]
+impl<T: IntoIterator<Item: AsRef<str>>> ClauseTexts for T {
+    fn texts(self) -> Vec<String> {
+        self.into_iter().map(|text| text.as_ref().into()).collect()
+    }
+}
+
+/// A part of a clause: the column it is, for an item of a sort on SQL Server, or nothing; its text up to each
+/// placeholder's number, with which of the clause's values stands there; and the text after the last.
+type Part = (&'static str, &'static [(&'static str, usize)], &'static str);
 
 /// A clause of the query `Id`, from its module's `filter!` or `order_by!`.
 #[doc(hidden)]
@@ -132,15 +168,13 @@ pub struct Clause<D: Lists, Id> {
 }
 
 impl<D: Lists, Id> Clause<D, Id> {
-    pub fn new(pieces: Pieces, rest: &'static str, count: usize, values: impl Binds<D> + Send + Sync + 'static) -> Self {
-        Clause { held: Held { pieces, rest, count, values: Arc::new(values) }, of: PhantomData }
+    pub fn new(parts: &'static [Part], count: usize, values: impl Binds<D> + Send + Sync + 'static) -> Self {
+        Clause { held: Held { parts, count, values: Arc::new(values) }, of: PhantomData }
     }
 }
 
 struct Held<D: Lists> {
-    pieces: Pieces,
-    /// The text after the last.
-    rest: &'static str,
+    parts: &'static [Part],
     count: usize,
     values: Arc<dyn Binds<D> + Send + Sync>,
 }
@@ -189,7 +223,7 @@ impl<D: Lists, Params: Listed<D>> Query<D, Params> {
     }
 
     fn sql(&self, run: For) -> String {
-        let Statement { with, body, sent, source, values } = Params::STATEMENT;
+        let Statement { with, body, name, sent, source, values } = Params::STATEMENT;
         let dialect = D::DIALECT;
         let (sorts, (limit, offset)) = (self.sorts(run), self.page(run));
         if run == For::Rows && self.filters.is_empty() && sorts.is_empty() && limit.or(offset).is_none() {
@@ -210,24 +244,34 @@ impl<D: Lists, Params: Listed<D>> Query<D, Params> {
         }
         sql.push_str(" from (\n");
         sql.push_str(body);
-        sql.push_str("\n) reylo_query");
+        sql.push_str("\n) ");
+        sql.push_str(name);
         let mut taken = values;
-        let mut write = |sql: &mut String, clause: &Held<D>| {
-            for (text, value) in clause.pieces {
+        let write = |sql: &mut String, taken: usize, (_, pieces, rest): &Part| {
+            for (text, value) in *pieces {
                 sql.push_str(text);
                 dialect.number(sql, taken + value + 1);
             }
-            sql.push_str(clause.rest);
-            taken += clause.count;
+            sql.push_str(rest);
         };
         for (i, filter) in self.filters.iter().enumerate() {
             sql.push_str(if i == 0 { " where (" } else { " and (" });
-            write(&mut sql, filter);
+            filter.parts.iter().for_each(|part| write(&mut sql, taken, part));
             sql.push(')');
+            taken += filter.count;
         }
-        for (i, sort) in sorts.iter().enumerate() {
-            sql.push_str(if i == 0 { " order by " } else { ", " });
-            write(&mut sql, sort);
+        let mut sorted = Vec::new();
+        for sort in sorts {
+            for part in sort.parts {
+                // SQL Server refuses a column it sorts by already, which would sort nothing more.
+                if !part.0.is_empty() && sorted.contains(&part.0) {
+                    continue;
+                }
+                sql.push_str(if sorted.is_empty() { " order by " } else { ", " });
+                write(&mut sql, taken, part);
+                sorted.push(part.0);
+            }
+            taken += sort.count;
         }
         if dialect == Dialect::SqlServer {
             if offset.is_some() {
@@ -425,6 +469,7 @@ mod tests {
                 const STATEMENT: Statement = Statement {
                     with: if matches!(Dialect::$name, Dialect::SqlServer) { "with a as (select 1 as n) " } else { "" },
                     body: "select n from a",
+                    name: "\"posts\"",
                     sent: "select n from a;",
                     source: " /*file='a.sql'*/",
                     values: 1,
@@ -438,7 +483,7 @@ mod tests {
     where
         Vec<i64>: Binds<D>,
     {
-        Clause::new(before, rest, values.len(), values)
+        Clause::new(Box::leak(Box::new([("", before, rest)])), values.len(), values)
     }
 
     /// The statement and its values.
@@ -459,15 +504,26 @@ mod tests {
         let found = posts.__filter(clause(&[("n > $", 1), (" or n < $", 0), (" or n = $", 1)], "", vec![7, 8]));
         let sorted = found.__order_by(clause(&[("n = $", 0)], " desc", vec![9])).__filter(clause(&[], "n is not null", vec![])).__order_by(clause(&[], "n", vec![]));
         assert_eq!(sent(&posts), ("select n from a;".into(), vec![3]));
-        assert_eq!(sent(&found), ("select * from (\nselect n from a\n) reylo_query where (n > $3 or n < $2 or n = $3) /*file='a.sql'*/".into(), vec![3, 7, 8]));
+        assert_eq!(sent(&found), ("select * from (\nselect n from a\n) \"posts\" where (n > $3 or n < $2 or n = $3) /*file='a.sql'*/".into(), vec![3, 7, 8]));
         let (sql, values) = sent(&sorted.limit(20).offset(40));
-        assert!(sql.ends_with(") reylo_query where (n > $3 or n < $2 or n = $3) and (n is not null) order by n = $4 desc, n limit $5 offset $6 /*file='a.sql'*/"), "{sql}");
+        assert!(sql.ends_with(") \"posts\" where (n > $3 or n < $2 or n = $3) and (n is not null) order by n = $4 desc, n limit $5 offset $6 /*file='a.sql'*/"), "{sql}");
         assert_eq!(values, [3, 7, 8, 9, 20, 40]);
         // A count has no use for a sort, and none of a page.
         let count = sorted.count();
-        assert_eq!(count.sql(), "select count(*) as reylo_count from (\nselect n from a\n) reylo_query where (n > $3 or n < $2 or n = $3) and (n is not null) /*file='a.sql'*/");
+        assert_eq!(count.sql(), "select count(*) as reylo_count from (\nselect n from a\n) \"posts\" where (n > $3 or n < $2 or n = $3) and (n is not null) /*file='a.sql'*/");
         assert_eq!(count.arguments().unwrap(), [3, 7, 8]);
         assert!(count.refused().is_none() && sorted.limit(1).count().refused().is_some() && sorted.offset(0).count().refused().is_some());
+    }
+
+    #[test]
+    fn sql_server_sorts_by_a_column_once() {
+        let posts: List<SqlServer, _, ()> = List::__new(vec![3], ());
+        let sort = |parts, values: Vec<i64>| Clause::<SqlServer, Of<1>>::new(parts, values.len(), values);
+        let newest = posts.__order_by(sort(&[("at", &[], "at desc"), ("", &[(" n + @p_", 0)], "")], vec![7]));
+        let tied = newest.__order_by(sort(&[("id", &[], "id"), ("at", &[], " at")], vec![])).__order_by(sort(&[("", &[("n + @p_", 0)], "")], vec![8])).__order_by(sort(&[("id", &[], "id desc")], vec![]));
+        let (sql, values) = sent(&tied.limit(5));
+        assert!(sql.ends_with(" order by at desc,  n + @p_2, id, n + @p_3 /*file='a.sql'*/"), "{sql}");
+        assert_eq!(values, [3, 7, 8, 5]);
     }
 
     #[test]
@@ -480,17 +536,17 @@ mod tests {
             let pages = [all.limit(5), all.offset(6), all.limit(5).offset(6), sorted.limit(5), sorted.offset(6).limit(5), sorted.offset(6).limit(0)];
             pages.iter().map(sent).map(|(sql, values)| format!("{} {values:?}", sql.replace("\nselect n from a\n", "…").replace(" /*file='a.sql'*/", ""))).collect()
         }
-        assert_eq!(pages::<Postgres>(List::__new(vec![3], ()))[..3], ["select * from (…) reylo_query limit $2 [3, 5]", "select * from (…) reylo_query offset $2 [3, 6]", "select * from (…) reylo_query limit $2 offset $3 [3, 5, 6]"]);
-        assert_eq!(pages::<MySql>(List::__new(vec![3], ()))[..3], ["select * from (…) reylo_query limit ? [3, 5]", "select * from (…) reylo_query limit 18446744073709551615 offset ? [3, 6]", "select * from (…) reylo_query limit ? offset ? [3, 5, 6]"]);
-        assert_eq!(pages::<Sqlite>(List::__new(vec![3], ()))[1..3], ["select * from (…) reylo_query limit -1 offset ?2 [3, 6]", "select * from (…) reylo_query limit ?2 offset ?3 [3, 5, 6]"]);
-        assert_eq!(pages::<ClickHouse>(List::__new(vec![3], ()))[1..4], ["select * from (…) reylo_query offset {reylo_2:UInt64} [3, 6]", "select * from (…) reylo_query limit {reylo_2:UInt64} offset {reylo_3:UInt64} [3, 5, 6]", "select * from (…) reylo_query order by n limit {reylo_2:UInt64} [3, 5]"]);
+        assert_eq!(pages::<Postgres>(List::__new(vec![3], ()))[..3], ["select * from (…) \"posts\" limit $2 [3, 5]", "select * from (…) \"posts\" offset $2 [3, 6]", "select * from (…) \"posts\" limit $2 offset $3 [3, 5, 6]"]);
+        assert_eq!(pages::<MySql>(List::__new(vec![3], ()))[..3], ["select * from (…) \"posts\" limit ? [3, 5]", "select * from (…) \"posts\" limit 18446744073709551615 offset ? [3, 6]", "select * from (…) \"posts\" limit ? offset ? [3, 5, 6]"]);
+        assert_eq!(pages::<Sqlite>(List::__new(vec![3], ()))[1..3], ["select * from (…) \"posts\" limit -1 offset ?2 [3, 6]", "select * from (…) \"posts\" limit ?2 offset ?3 [3, 5, 6]"]);
+        assert_eq!(pages::<ClickHouse>(List::__new(vec![3], ()))[1..4], ["select * from (…) \"posts\" offset {reylo_2:UInt64} [3, 6]", "select * from (…) \"posts\" limit {reylo_2:UInt64} offset {reylo_3:UInt64} [3, 5, 6]", "select * from (…) \"posts\" order by n limit {reylo_2:UInt64} [3, 5]"]);
         assert_eq!(pages::<SqlServer>(List::__new(vec![3], ())), [
-            "with a as (select 1 as n) select top (@p_2) * from (…) reylo_query [3, 5]",
-            "with a as (select 1 as n) select * from (…) reylo_query order by (select null) offset @p_2 rows [3, 6]",
-            "with a as (select 1 as n) select * from (…) reylo_query order by (select null) offset @p_3 rows fetch next @p_2 rows only [3, 5, 6]",
-            "with a as (select 1 as n) select top (@p_2) * from (…) reylo_query order by n [3, 5]",
-            "with a as (select 1 as n) select * from (…) reylo_query order by n offset @p_3 rows fetch next @p_2 rows only [3, 5, 6]",
-            "with a as (select 1 as n) select top (@p_2) * from (…) reylo_query order by n [3, 0]",
+            "with a as (select 1 as n) select top (@p_2) * from (…) \"posts\" [3, 5]",
+            "with a as (select 1 as n) select * from (…) \"posts\" order by (select null) offset @p_2 rows [3, 6]",
+            "with a as (select 1 as n) select * from (…) \"posts\" order by (select null) offset @p_3 rows fetch next @p_2 rows only [3, 5, 6]",
+            "with a as (select 1 as n) select top (@p_2) * from (…) \"posts\" order by n [3, 5]",
+            "with a as (select 1 as n) select * from (…) \"posts\" order by n offset @p_3 rows fetch next @p_2 rows only [3, 5, 6]",
+            "with a as (select 1 as n) select top (@p_2) * from (…) \"posts\" order by n [3, 0]",
         ]);
     }
 }

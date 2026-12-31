@@ -24,6 +24,8 @@ pub async fn run(pool: &sqlx::MySqlPool) -> Result<(), sqlx::Error> {
     let status = people::Status::New;
     assert_eq!(people::filter!("status = :status and balance = :balance", balance = Default::default()).count().run(pool).await?, 2);
     assert_eq!(people.run(pool).await?.len(), 2);
+    // A subquery names the row by the module.
+    assert_eq!(names(&people::filter!("not exists (select 1 from users u where u.id < people.id)").run(pool).await?), ["ada"]);
     println!("filtered        {}", one.sql());
     Ok(())
 }

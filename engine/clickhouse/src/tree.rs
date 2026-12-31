@@ -843,7 +843,7 @@ impl<'a> Tree<'a> {
     pub(crate) fn outer(&self) -> Option<Outer> {
         let has = |name: &str| self.section(0, name).is_some();
         match self.kind(0) {
-            "QUERY" => Some(Outer { order: has("ORDER BY"), limit: has("LIMIT") || has("OFFSET"), ..Outer::default() }),
+            "QUERY" => Some(Outer { order: has("ORDER BY"), picks: has("ORDER BY") && has("LIMIT BY"), limit: has("LIMIT") || has("OFFSET"), ..Outer::default() }),
             "UNION" => Some(Outer::default()),
             _ => None,
         }

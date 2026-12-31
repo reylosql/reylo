@@ -470,6 +470,12 @@ Values are bound as parameters. As in `reylo::query!`, `:ids` takes the local `i
 posts = posts::filter!("id = any(:ids)", ids = vec![1, 2, 3]);
 ```
 
+In a subquery, the module's name stands for the row being filtered:
+
+```rust
+posts = posts::filter!("exists (select 1 from comments c where c.post_id = posts.id)");
+```
+
 A query's enums implement `Deserialize`, so a request can hold them:
 
 ```rust
@@ -486,7 +492,7 @@ Your statement runs unchanged inside another one, so the database still uses you
 select * from (
   select id, title, status, published_at from posts
   where user_id = $1
-) reylo_query
+) "posts"
 where (title ilike $2)
 order by published_at desc nulls last
 limit $3 offset $4
@@ -503,11 +509,12 @@ fn published(posts: &posts::List) -> posts::List {
 Rules for a query you filter:
 
 - **Lists only.** It returns any number of rows, and writes and locks none.
-- **Same columns.** A filter can't change what the statement selects or groups by.
+- **Filters run last.** They see the rows the statement returns, after its `group by`, `distinct` and window functions.
 - **No outer `order by` or `limit`.** Leave them out of the statement, and add them with `order_by!` and `.limit()`.
 - **Unique column names.** Give two columns of one name an `as`.
 - **Counts before pages.** Call `.count()` before `.limit()` or `.offset()`. A page's count is an error.
 - **ClickHouse values.** Write each one's type, as in `"title ilike {term:String}"`.
+- **Methods in the module.** Call `reylo::query!` there by its full path. A bare `query!` leaves the module without its own.
 - **Module names.** Don't name a module after your crate or a dependency, or Rust calls its macros ambiguous.
 - **One crate.** The macros work only in the crate that holds the module. Other crates can take its `List` and call its methods.
 

@@ -424,20 +424,17 @@ mod on_sqlx {
 }
 
 /// The macros of a module whose query returns a list, `query!`, `filter!` and `order_by!`, from what it goes by: the
-/// first token is a `$` for theirs. A query a clause can't go around has a reason in its place.
+/// first token is a `$` for theirs, and the last ones say which of them it has, each with a name of Reylo's own. A
+/// query a clause can't go around has a reason in its place.
 #[doc(hidden)]
 #[macro_export]
 macro_rules! __reylo_queryable {
-    ($d:tt $query:tt) => {
+    ($d:tt $query:tt $(($own:ident $kind:ident))*) => {$(
         #[allow(unused_macros)]
-        macro_rules! __reylo_query { ($d($d given:tt)*) => { $crate::__private::list!(query $query $d($d given)*) } }
-        #[allow(unused_macros)]
-        macro_rules! __reylo_filter { ($d($d given:tt)*) => { $crate::__private::list!(filter $query $d($d given)*) } }
-        #[allow(unused_macros)]
-        macro_rules! __reylo_order_by { ($d($d given:tt)*) => { $crate::__private::list!(order_by $query $d($d given)*) } }
+        macro_rules! $own { ($d($d given:tt)*) => { $crate::__private::list!($kind $query $d($d given)*) } }
         #[allow(unused_imports)]
-        pub(crate) use { __reylo_filter as filter, __reylo_order_by as order_by, __reylo_query as query };
-    };
+        pub(crate) use $own as $kind;
+    )*};
 }
 
 /// A generated module's macros in a crate with none.
@@ -481,7 +478,7 @@ pub mod __private {
     pub use futures_core::stream::BoxStream;
     pub use crate::document;
     pub use crate::enums::read_label;
-    pub use crate::list::{Binds, Clause, ClauseOf, ClauseText, Listed, Lists, Of, Starts, Statement};
+    pub use crate::list::{here, Binds, Clause, ClauseOf, ClauseText, ClauseTexts, Listed, Lists, Of, Starts, Statement};
     pub use crate::__reylo_queryable as queryable;
     #[cfg(not(feature = "macros"))]
     pub use crate::__reylo_list as list;

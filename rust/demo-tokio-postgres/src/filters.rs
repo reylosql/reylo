@@ -14,7 +14,8 @@ pub async fn run(client: &mut tokio_postgres::Client) -> Result<(), Failure> {
     assert!(things::filter!("mood = :mood").count().run(client).await? >= 1);
     let moods = vec![mood];
     let found = things::filter!("mood = any(:moods) or :id = id or id = :id", id = 2);
-    assert_eq!(found.sql().split_once(") reylo_query ").expect("the query around it").1.split(" /*").next(), Some("where (mood = any($2) or $3 = id or id = $3)"));
+    assert_eq!(found.sql().split_once(") \"things\" ").expect("the query around it").1.split(" /*").next(), Some("where (mood = any($2) or $3 = id or id = $3)"));
+    assert_eq!(things::filter!("not exists (select from things t where t.id < things.id)").count().run(client).await?, 1);
     let sorted = things::order_by!(found, "id desc");
     let ids = |rows: Vec<things::Row>| rows.into_iter().map(|row| row.id).collect::<Vec<_>>();
     let all = ids(sorted.run(client).await?);
