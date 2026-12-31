@@ -429,45 +429,69 @@ fn alone_at(statements: &[Statement]) -> HashSet<Location> {
 }
 
 /// The parameters whose digits, as SQL Server describes them, serve every use: it stands alone
-/// ([`standing_alone`]), or is a dividend whose quotient goes into no product, which has more digits so.
-/// Any other may be multiplied, out of sight in a call, a WITH's column or a batch the parser can't read,
-/// and the digits it is described with then leave the product few of its own.
+/// ([`standing_alone`]), or is a dividend whose quotient is in no product and in no column another query
+/// reads, which has more digits so. Any other may be multiplied, out of sight in a call, a WITH's column
+/// or a batch the parser can't read, and the digits it is described with then leave the product few of
+/// its own.
 pub fn told(statements: &[Statement], rewritten: &crate::lex::Rewritten) -> HashSet<String> {
     use sqlparser::ast::BinaryOperator::{Divide, Multiply};
 
     #[derive(Default)]
     struct Dividends {
         locations: HashSet<Location>,
-        /// How many products, and queries whose columns another reads, are around what is visited.
-        within: i32,
+        /// How many products are around what is visited.
+        products: usize,
+        /// The query each statement answers with, or inserts, whose columns no other reads.
+        outermost: HashSet<*const Query>,
+        /// What the columns of every other query are made of.
+        named: HashSet<Location>,
+    }
+    impl Dividends {
+        fn name(&mut self, columns: &impl Visit) {
+            let _ = sqlparser::ast::visit_expressions(columns, |e| {
+                if let Expr::Identifier(i) = e {
+                    self.named.insert(i.span.start);
+                }
+                ControlFlow::<()>::Continue(())
+            });
+        }
+
+        fn name_columns(&mut self, body: &SetExpr) {
+            match body {
+                SetExpr::Select(select) => self.name(&select.projection),
+                SetExpr::Values(values) => self.name(values),
+                SetExpr::SetOperation { left, right, .. } => {
+                    self.name_columns(left);
+                    self.name_columns(right);
+                }
+                _ => {}
+            }
+        }
     }
     impl Visitor for Dividends {
         type Break = ();
 
         fn pre_visit_statement(&mut self, s: &Statement) -> ControlFlow<()> {
-            self.within -= i32::from(answers(s));
+            let outermost = match s {
+                Statement::Query(q) => Some(q).filter(|q| !makes_a_table(&q.body)),
+                Statement::Insert(i) => i.source.as_ref(),
+                _ => None,
+            };
+            self.outermost.extend(outermost.map(|q| std::ptr::from_ref::<Query>(q)));
             ControlFlow::Continue(())
         }
 
-        fn post_visit_statement(&mut self, s: &Statement) -> ControlFlow<()> {
-            self.within += i32::from(answers(s));
-            ControlFlow::Continue(())
-        }
-
-        fn pre_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
-            self.within += 1;
-            ControlFlow::Continue(())
-        }
-
-        fn post_visit_query(&mut self, _: &Query) -> ControlFlow<()> {
-            self.within -= 1;
+        fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
+            if !self.outermost.contains(&std::ptr::from_ref(q)) {
+                self.name_columns(&q.body);
+            }
             ControlFlow::Continue(())
         }
 
         fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
             match e {
-                Expr::BinaryOp { op: Multiply, .. } => self.within += 1,
-                Expr::BinaryOp { op: Divide, left, .. } if self.within <= 0 => {
+                Expr::BinaryOp { op: Multiply, .. } => self.products += 1,
+                Expr::BinaryOp { op: Divide, left, .. } if self.products == 0 => {
                     let mut dividend = left.as_ref();
                     while let Expr::Nested(e) | Expr::UnaryOp { expr: e, .. } = dividend {
                         dividend = e;
@@ -482,7 +506,7 @@ pub fn told(statements: &[Statement], rewritten: &crate::lex::Rewritten) -> Hash
         }
 
         fn post_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
-            self.within -= i32::from(matches!(e, Expr::BinaryOp { op: Multiply, .. }));
+            self.products -= usize::from(matches!(e, Expr::BinaryOp { op: Multiply, .. }));
             ControlFlow::Continue(())
         }
     }
@@ -492,23 +516,15 @@ pub fn told(statements: &[Statement], rewritten: &crate::lex::Rewritten) -> Hash
         let _ = statement.visit(&mut dividends);
     }
     let mut told = alone_at(statements);
-    told.extend(dividends.locations);
+    told.extend(dividends.locations.difference(&dividends.named));
     used_only_at(&told, rewritten)
 }
 
-/// Whether the statement's own query is its answer, or what it inserts, so that no other reads its
-/// columns: a SELECT … INTO makes a table of them.
-fn answers(s: &Statement) -> bool {
-    fn makes_a_table(body: &SetExpr) -> bool {
-        match unwrapped(body) {
-            SetExpr::Select(select) => select.into.is_some(),
-            SetExpr::SetOperation { left, .. } => makes_a_table(left),
-            _ => false,
-        }
-    }
-    match s {
-        Statement::Query(q) => !makes_a_table(&q.body),
-        Statement::Insert(_) => true,
+/// Whether a query makes a table of its columns, as a SELECT … INTO does.
+fn makes_a_table(body: &SetExpr) -> bool {
+    match unwrapped(body) {
+        SetExpr::Select(select) => select.into.is_some(),
+        SetExpr::SetOperation { left, .. } => makes_a_table(left),
         _ => false,
     }
 }
@@ -640,6 +656,8 @@ mod tests {
         assert_eq!(names("select a * (1 + isnull(:a / 100.0, 0)), a * case when b = 1 then :b / 100.0 end, (select :c / 100.0) * a, isnull(-:d / a, b), :e / 3.0 / 2 from t"), "d e");
         assert_eq!(names("with p as (select :a / 100.0 as x) select a * p.x, :b / 3.0 from t cross join p union all select :c / 3.0, 1"), "b c");
         assert_eq!(names("select :a / 100.0 as x into #p; insert into t (a) select :b / 3.0; update t set a = :c / 3.0, b = b * p.x from (select :d / 100.0 as x) p"), "b c");
+        assert_eq!(names("insert into t (a) output round(inserted.a * (1 + :a / 100.0), 2) select :b / 3.0; select a * v.x from t cross join (values (:c / 100.0)) v(x)"), "b");
+        assert_eq!(names("select :a / 3.0 where exists (select 1 from t where a < :a / 3.0)"), "a");
     }
 
     #[test]

@@ -1064,6 +1064,8 @@ test("SQL Server: what is computed from a decimal parameter has the digits it ha
     await db.pool.request().batch("update fx set total = amount where id = 1");
     await on(db.pool).run(await built(root, "times", "update fx set total *= :rate where id = :id"), { id: 1, rate: "1.08347" });
     assert.equal((await db.pool.request().query("select cast(total as varchar(20)) as total from fx where id = 1")).recordset[0].total, "158.55");
+    const inserted = await built(root, "inserted", "insert into fx (id, amount, unit, cash) output cast(cast(round(inserted.amount * (1 + :pct / 100.0), 2) as decimal(18, 2)) as varchar(20)) as cents values (:id, 146.34, 146.34, 146.34)");
+    assert.deepEqual(await on(db.pool).run(inserted, { id: 3, pct: "8.347" }), { cents: "158.55" });
     // As a money, a rate leaves the product 4 decimals, which round() then rounds again.
     assert.equal(await text("money", "cast(round(cast(2124.64 as money) * :rate, 2) as decimal(18, 2))", { id: 1, rate: "0.639" }), "1357.64");
     // An int's ten digits are factors too, and a quotient that is one keeps its digits.
