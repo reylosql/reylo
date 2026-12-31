@@ -196,13 +196,13 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     };
     // The server calls a parameter it multiplies a numeric(38,19), or a decimal, whatever is sent, which
     // leaves the product 6 decimals: it is a decimal of no fixed digits, sent with its own. What is
-    // computed from one has 38 digits here, at least 6 of them decimals, and others when it runs.
+    // computed from one has 38 digits here, whatever is added to it, and others when it runs.
     let factors = crate::params::factors(statements.as_deref().unwrap_or_default(), &rewritten);
     let factor = |i: usize, d: &Described| (d.precision, d.scale) == (38, 19) && factors.contains(&rewritten.order[i]);
     let multiplies = deduced.iter().enumerate().any(|(i, d)| d.as_ref().is_some_and(|d| factor(i, d)));
     let described_column = |row: &Vec<Value>| {
         let mut c = described_column(row);
-        if multiplies && !c.stored && c.ty.precision == 38 && c.ty.scale >= 6 && matches!(crate::types::base_name(&c.ty.name).as_str(), "decimal" | "numeric") {
+        if multiplies && !c.stored && c.ty.precision == 38 && matches!(crate::types::base_name(&c.ty.name).as_str(), "decimal" | "numeric") {
             c.ty.precision = 0;
         }
         c
