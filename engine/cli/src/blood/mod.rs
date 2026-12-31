@@ -243,7 +243,7 @@ impl Module {
         for param in params {
             let raw = param["name"].as_str().unwrap_or_default();
             let id = field(raw).ok_or_else(|| format!("name the parameter {raw:?} with letters, digits and _"))?;
-            let ty = self.param(dialect, param, &format!("{title}{}", titled(raw)))?;
+            let ty = self.param(dialect, param, &part(&title, raw))?;
             let (spelled, bind) = ty.param(param, &format!("p.{id}"));
             fields.push(format!("{}    pub {id}: {spelled},\n", comment(param)));
             // What refuses a value names the query and the parameter.
@@ -311,7 +311,7 @@ impl Module {
             if !seen.insert(id.clone()) {
                 return Err(format!("two columns are named {raw}: alias one"));
             }
-            let ty = self.column(dialect, column, &format!("{title}{}", titled(raw)))?;
+            let ty = self.column(dialect, column, &part(title, raw))?;
             fields.push_str(&format!("{}    pub {id}: {},\n", comment(column), ty.name(column)));
             reads.push_str(&format!("            {id}: {},\n", ty.read(column, &format!("r.vals[reylo_at(map, {slot}, mut seen)]"))));
             names.push(literal(raw));
@@ -400,6 +400,14 @@ fn plain(name: &str, seen: &mut BTreeSet<String>) -> Option<(String, String)> {
     }
     let id = field(&plain).filter(|_| plain.contains(|c| c != '_'))?;
     seen.insert(id.clone()).then_some((id, plain))
+}
+
+/// The type of a query's parameter or column, whose name its row's and its parameters' own types have first.
+fn part(title: &str, raw: &str) -> String {
+    match titled(raw).as_str() {
+        own @ ("Row" | "Params") => format!("{title}{own}Value"),
+        own => format!("{title}{own}"),
+    }
 }
 
 /// A field's name as the end of its type's: `_1` is no word, so it stays as it is.
