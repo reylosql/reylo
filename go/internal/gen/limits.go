@@ -6,8 +6,9 @@ import (
 )
 
 // A type that a statement writes for a parameter, on a row's member or in a cast that Reylo expands, is the
-// parameter's own. A number it would round is refused, and a time finer than it is cut to it, never rounded up. A
-// column that a parameter of its own is stored in rounds by the database's rule, and nothing here asks it.
+// parameter's own. A number it would round is refused, and so is text or bytes longer than it, and a time finer than
+// it is cut to it, never rounded up. A column that a parameter of its own is stored in rounds by the database's rule,
+// and nothing here asks it.
 
 // seconds is how many digits of a second a time type keeps, or -1 for a type that isn't one or doesn't say.
 func (t *Type) seconds() int {
@@ -27,8 +28,37 @@ func (t *Type) seconds() int {
 	return -1
 }
 
-// limited says whether a type, or an array's element, keeps less than a value of its kind may hold: a decimal of a
-// stated size, or a time of fewer digits than its database's finest.
+// holds is how much text or bytes a type holds, as the arguments of reyloHolds: how many, whether it takes no fewer, and
+// in what unit. It is "" for a type that states none.
+func (m *mapper) holds(t *Type) string {
+	n, unit := t.length(), "characters"
+	switch {
+	case m.pkg.dialect == "sqlite":
+		// Which keeps text whole whatever length its type states.
+		return ""
+	case m.pkg.dialect == "postgres" && t.Label == "name":
+		n, unit = 63, "bytes"
+	case t.Kind == "bytes":
+		unit = "bytes"
+	case t.Size != nil && t.Size.Unit == "code_unit":
+		unit = "UTF-16 units"
+	case t.Size != nil && t.Size.Unit == "byte" && (t.Encoding == "" || t.Encoding == "UTF-8"):
+		// Any other of SQL Server's code pages that states a length keeps a character in one byte.
+		unit = "bytes"
+	}
+	if n == 0 || t.Kind != "string" && t.Kind != "bytes" || t.hardware() != "" {
+		return ""
+	}
+	return fmt.Sprintf("%d, %t, %q", n, t.Kind == "bytes" && t.Size.Exact != nil, unit)
+}
+
+// oneByte says whether a type is Postgres's "char".
+func (m *mapper) oneByte(t *Type) bool {
+	return m.pkg.dialect == "postgres" && t.Kind == "string" && t.Label == "char"
+}
+
+// limited says whether a type, or an array's element, keeps less than a value of its kind may hold: a decimal, text or
+// bytes of a stated size, or a time of fewer digits than its database's finest.
 func (m *mapper) limited(t *Type) bool {
 	if t = valueKind(t); t == nil {
 		return false
@@ -40,7 +70,7 @@ func (m *mapper) limited(t *Type) bool {
 	if m.pkg.dialect == "sqlserver" {
 		finest = 7
 	}
-	return t.Kind == "decimal" && t.Precision > 0 && !m.pkg.money(t) || t.seconds() >= 0 && t.seconds() < finest
+	return m.holds(t) != "" || m.oneByte(t) || t.Kind == "decimal" && t.Precision > 0 && !m.pkg.money(t) || t.seconds() >= 0 && t.seconds() < finest
 }
 
 // kept is write, a writer of a limited type's text on Postgres, held to what the type keeps.
@@ -48,12 +78,30 @@ func (m *mapper) kept(t *Type, write string) string {
 	if t = valueKind(t); t.Kind == "array" || !m.limited(t) {
 		return write
 	}
+	if m.oneByte(t) {
+		m.pkg.uses["reyloOneByte"] = true
+		return "reyloOneByte(" + write + ")"
+	}
+	if holds := m.holds(t); holds != "" {
+		m.pkg.uses["reyloHeldTo"] = true
+		return fmt.Sprintf("reyloHeldTo(%s, %s)", holds, write)
+	}
 	if t.Kind == "decimal" {
 		m.pkg.uses["reyloWithin"] = true
 		return fmt.Sprintf("reyloWithin(%d, %d, %s)", t.Precision-t.Scale, t.Scale, write)
 	}
 	m.pkg.uses["reyloCut"] = true
 	return fmt.Sprintf("reyloCut(%d, %s)", t.seconds(), write)
+}
+
+// heldWhole is text or bytes as database/sql takes them, or an error where t doesn't hold them whole.
+func (m *mapper) heldWhole(t *Type, goType, field string) string {
+	name := "reyloBytesHeld"
+	if t.Kind == "string" {
+		name, field = "reyloTextHeld", m.asText(t, goType, field)
+	}
+	m.pkg.uses[name] = true
+	return fmt.Sprintf("%s(%s, %s)", name, m.holds(t), field)
 }
 
 // keptText is a decimal's text, a *string, as database/sql takes it, held to what the type keeps.

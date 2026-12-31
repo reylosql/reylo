@@ -22,8 +22,8 @@ type UpsertUsersRowsUser struct {
 
 func (r UpsertUsersRowsUser) reyloMembers() []reyloMember {
 	return []reyloMember{
-		{name: "email", value: r.Email},
-		{name: "name", value: r.Name},
+		{name: "email", value: reyloTextHeld(255, false, "characters", &r.Email)},
+		{name: "name", value: reyloTextHeld(100, false, "characters", &r.Name)},
 		{name: "avatar", value: reyloHex(r.Avatar), null: true},
 	}
 }
