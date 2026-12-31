@@ -141,6 +141,18 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
             }
         }
     };
+    // The server calls a parameter it computes with a numeric(38,19), or a decimal, whatever is sent, which
+    // leaves a product 6 decimals, or a money, which leaves it 4. But for one its digits serve, it is a
+    // decimal of no fixed digits, sent with its own. What is computed from one has 38 digits here, whatever
+    // is added to it, and others when it runs.
+    let told = crate::params::told(statements.as_deref().unwrap_or_default(), &rewritten);
+    let mut deduced = deduced;
+    for (d, name) in deduced.iter_mut().zip(&rewritten.order) {
+        if let Some(d) = d.as_mut().filter(|d| !told.contains(name) && matches!(crate::types::base_name(&d.name).as_str(), "money" | "smallmoney")) {
+            *d = Described { name: "numeric(38, 19)".into(), precision: 38, scale: 19, ..d.clone() };
+        }
+    }
+    let deduced = deduced;
     let declared = declarations(&deduced).map_or(Value::Null, Value::from);
     // The second round, asked at once: the statement's result, the probe of the columns its
     // computed columns read ([`crate::nulls`]), whose its subqueries' aggregates are
@@ -194,15 +206,11 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         Some(p) => Some(p?),
         None => None,
     };
-    // The server calls a parameter it multiplies a numeric(38,19), or a decimal, whatever is sent, which
-    // leaves the product 6 decimals: it is a decimal of no fixed digits, sent with its own. What is
-    // computed from one has 38 digits here, whatever is added to it, and others when it runs.
-    let factors = crate::params::factors(statements.as_deref().unwrap_or_default(), &rewritten);
-    let factor = |i: usize, d: &Described| (d.precision, d.scale) == (38, 19) && factors.contains(&rewritten.order[i]);
-    let multiplies = deduced.iter().enumerate().any(|(i, d)| d.as_ref().is_some_and(|d| factor(i, d)));
+    let free = |i: usize, d: &Described| (d.precision, d.scale) == (38, 19) && !told.contains(&rewritten.order[i]);
+    let computes = deduced.iter().enumerate().any(|(i, d)| d.as_ref().is_some_and(|d| free(i, d)));
     let described_column = |row: &Vec<Value>| {
         let mut c = described_column(row);
-        if multiplies && !c.stored && c.ty.precision == 38 && matches!(crate::types::base_name(&c.ty.name).as_str(), "decimal" | "numeric") {
+        if computes && !c.stored && c.ty.precision == 38 && matches!(crate::types::base_name(&c.ty.name).as_str(), "decimal" | "numeric") {
             c.ty.precision = 0;
         }
         c
@@ -280,7 +288,7 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         .enumerate()
         .map(|(i, name)| {
             let declared = deduced.get(i).and_then(Option::as_ref);
-            let ty = declared.map_or_else(Type::unknown, |d| crate::types::of(&if factor(i, d) { Described { precision: 0, ..d.clone() } } else { d.clone() }));
+            let ty = declared.map_or_else(Type::unknown, |d| crate::types::of(&if free(i, d) { Described { precision: 0, ..d.clone() } } else { d.clone() }));
             let bind_length = match declared.and_then(crate::types::digits) {
                 Some(digits) => Some(digits).filter(|_| !alone.contains(name)),
                 None => declared.and_then(crate::types::binding).map(|(length, _)| length).filter(|_| !columns.is_empty() && !unchanged && !widenable.contains(name)),

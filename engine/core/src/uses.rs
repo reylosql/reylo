@@ -262,12 +262,13 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
         }
         one_document(&mut typed);
         // SQL Server has two names for one type, `decimal` and `numeric`, and calls a parameter it can't tell
-        // the digits of a (38, 19) of either, but for one it multiplies, a decimal of no fixed digits. A use
-        // that is cast has the cast's type.
+        // the digits of a (38, 19) of either, or a money beside one, but for one it multiplies, a decimal of no
+        // fixed digits. A use that is cast has the cast's type.
         if let (Dialect::Sqlserver, Kind::Decimal(d)) = (dialect, &param.ty.kind) {
-            let untold = |k: &Kind| matches!(k, Kind::Decimal(d) if d.precision.is_none() || (d.precision, d.max_scale) == (Some(38), Some(19)));
+            let money = |t: &Type| matches!(t.label.as_deref(), Some("money" | "smallmoney"));
+            let untold = |t: &Type| money(t) || matches!(&t.kind, Kind::Decimal(d) if d.precision.is_none() || (d.precision, d.max_scale) == (Some(38), Some(19)));
             let any = d.precision.is_none();
-            typed.iter_mut().filter(|(_, p)| p.cast.is_none() && (p.ty.kind == param.ty.kind || any && untold(&p.ty.kind))).for_each(|(_, p)| p.ty = param.ty.clone());
+            typed.iter_mut().filter(|(_, p)| p.cast.is_none() && (p.ty.kind == param.ty.kind || any && untold(&p.ty))).for_each(|(_, p)| p.ty = param.ty.clone());
         }
         // The parameter takes the narrowest of its uses' types, the one whose values every other
         // use takes, and null only where every use does. Two uses where neither type holds the

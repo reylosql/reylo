@@ -324,6 +324,11 @@ pub fn widenable(statements: &[Statement], rewritten: &crate::lex::Rewritten) ->
 /// result's own expression the wider type would be the result's (`coalesce(at, @p)`), and in an
 /// arithmetic one, inside a predicate too, the server refuses it (`@p - 1`), so neither is one.
 pub fn standing_alone(statements: &[Statement], rewritten: &crate::lex::Rewritten) -> HashSet<String> {
+    used_only_at(&alone_at(statements), rewritten)
+}
+
+/// Where a value stands alone ([`standing_alone`]).
+fn alone_at(statements: &[Statement]) -> HashSet<Location> {
     use sqlparser::ast::BinaryOperator::{Eq, Gt, GtEq, Lt, LtEq, NotEq};
 
     #[derive(Default)]
@@ -420,47 +425,64 @@ pub fn standing_alone(statements: &[Statement], rewritten: &crate::lex::Rewritte
     for statement in statements {
         let _ = statement.visit(&mut alone);
     }
-    used_only_at(&alone.locations, rewritten)
+    alone.locations
 }
 
-/// The parameters some use of which is part of a product, a factor itself (`amount * @p`) or arithmetic
-/// that makes one (`amount * (@p / 100.0)`).
-pub fn factors(statements: &[Statement], rewritten: &crate::lex::Rewritten) -> HashSet<String> {
+/// The parameters whose digits, as SQL Server describes them, serve every use: it stands alone
+/// ([`standing_alone`]), or is a dividend whose quotient no product takes, which has more digits so. Any
+/// other may be multiplied, out of sight in a call, a WITH's column or a batch the parser can't read, and
+/// the digits it is described with then leave the product few of its own.
+pub fn told(statements: &[Statement], rewritten: &crate::lex::Rewritten) -> HashSet<String> {
     use sqlparser::ast::BinaryOperator::{Divide, Minus, Modulo, Multiply, Plus};
 
     #[derive(Default)]
-    struct Factors(HashSet<Location>);
-    impl Factors {
-        fn mark(&mut self, e: &Expr) {
+    struct Quotients {
+        dividends: HashSet<Location>,
+        factors: HashSet<Location>,
+    }
+    impl Quotients {
+        fn multiplied(&mut self, e: &Expr) {
             match e {
                 Expr::Identifier(i) => {
-                    self.0.insert(i.span.start);
+                    self.factors.insert(i.span.start);
                 }
-                Expr::Nested(e) | Expr::UnaryOp { expr: e, .. } => self.mark(e),
+                Expr::Nested(e) | Expr::UnaryOp { expr: e, .. } => self.multiplied(e),
                 Expr::BinaryOp { op: Plus | Minus | Multiply | Divide | Modulo, left, right } => {
-                    self.mark(left);
-                    self.mark(right);
+                    self.multiplied(left);
+                    self.multiplied(right);
                 }
                 _ => {}
             }
         }
     }
-    impl Visitor for Factors {
+    impl Visitor for Quotients {
         type Break = ();
 
         fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
-            if let Expr::BinaryOp { op: Multiply, .. } = e {
-                self.mark(e);
+            match e {
+                Expr::BinaryOp { op: Multiply, .. } => self.multiplied(e),
+                Expr::BinaryOp { op: Divide, left, .. } => {
+                    let mut dividend = left.as_ref();
+                    while let Expr::Nested(inner) = dividend {
+                        dividend = inner;
+                    }
+                    if let Expr::Identifier(i) = dividend {
+                        self.dividends.insert(i.span.start);
+                    }
+                }
+                _ => {}
             }
             ControlFlow::Continue(())
         }
     }
 
-    let mut factors = Factors::default();
+    let mut quotients = Quotients::default();
     for statement in statements {
-        let _ = statement.visit(&mut factors);
+        let _ = statement.visit(&mut quotients);
     }
-    uses(rewritten).into_iter().filter(|(at, _)| factors.0.contains(at)).map(|(_, name)| name.to_string()).collect()
+    let mut told = alone_at(statements);
+    told.extend(quotients.dividends.difference(&quotients.factors));
+    used_only_at(&told, rewritten)
 }
 
 /// The parameters every use of which is at one of `locations`. Each occurrence is matched by position,
@@ -574,13 +596,18 @@ mod tests {
     }
 
     #[test]
-    fn a_parameter_that_makes_a_product_is_a_factor() {
+    fn a_parameter_that_may_be_multiplied_is_not_told() {
         use crate::lex::{lex, rewrite, Target};
-        let sql = "select round(a * :a, 2), a * (:b / 100.0), -(:c) * a, a / :d, :e + 1, isnull(a * coalesce(:f, 1), 0) from t where a * 2 > :g and b = (select sum(x * :h) from u)";
-        let rewritten = rewrite(sql, &lex(sql, crate::dialect::Dialect::Sqlserver).unwrap(), Target::AtNumbered);
-        let mut names: Vec<_> = factors(&crate::batch::parse(&rewritten.sql).unwrap(), &rewritten).into_iter().collect();
-        names.sort();
-        assert_eq!(names.join(" "), "a b c h");
+        let names = |sql: &str| {
+            let rewritten = rewrite(sql, &lex(sql, crate::dialect::Dialect::Sqlserver).unwrap(), Target::AtNumbered);
+            let mut names: Vec<_> = told(&crate::batch::parse(&rewritten.sql).unwrap_or_default(), &rewritten).into_iter().collect();
+            names.sort();
+            names.join(" ")
+        };
+        assert_eq!(names("select a / :a, (:b) / a, a * (:c / 100.0), isnull(:d / a, 0), a * :e from t where a > :f and a * 2 between :g and :h and a = :i and a * :i > 1"), "b d f g h");
+        assert_eq!(names("select a * isnull(:a, 1.0), a * case when b = 1 then :b else 1 end, abs(:c), a * (select :d) from t"), "");
+        assert_eq!(names("with p as (select :a as x) select a * p.x from t cross join p where a in (:b, 1)"), "b");
+        assert_eq!(names("update t set a = :a, b = b * :b, c = c + :c where d <= :d"), "a d");
     }
 
     #[test]

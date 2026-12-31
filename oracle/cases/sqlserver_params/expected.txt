@@ -4,7 +4,10 @@ casts.sql: one (n: int, d: decimal(10,2), t: nvarchar(UTF-16, ill-formed), b: bi
 compare.sql: many (min: decimal(38,19), before: datetimeoffset(offset), status: varchar(≤10 bytes, windows-1252)) -> { id: bigint }
 computed.sql: many (rate: numeric) -> { id: bigint, taxed: numeric?, whole: decimal, rounded: decimal(12,2)? }
 computed_cast.sql: many (rate: unknown) -> {  } !! reylo3: The parameter :rate is decimal(38, 19) here and numeric at its first use: select it once in a with and read it from there.
+computed_dividend.sql: many (budget: numeric(38,19), least: decimal(38,19)) -> { id: bigint, share: numeric(38,17)?, every: decimal(38,2) }
+computed_hidden.sql: many (rate: numeric, other: numeric) -> { id: bigint, taxed: numeric?, adjusted: numeric, every: decimal }
 computed_json.sql: many (rate: numeric) -> { id: bigint, doc: json { gross?: numeric, net: decimal(12,2) }? }
+computed_money.sql: many (rate: numeric) -> { id: int, fee: numeric, owed: money(19,4, -922337203685477.5808..922337203685477.5807) }
 computed_sum.sql: many (rate: numeric) -> { id: bigint, gross: numeric?, every: numeric? }
 dates.sql: many (day: date, moment: datetimeoffset(offset)) -> { id: bigint }
 in_list.sql: many (a: int, b: int) -> { id: int }
