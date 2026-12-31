@@ -293,6 +293,12 @@ async fn main() -> Result<(), sqlx::Error> {
     let (theme, font_size, tabs): (&String, i64, &Option<Vec<String>>) = (&prefs.theme, prefs.font_size, &prefs.tabs);
     assert_eq!((theme.as_str(), font_size, tabs), ("light", 12, &None));
     println!("10. json schema {:?}", prefs.0);
+    // A key left out, and one that is null, each written back as it was read.
+    for (id, want) in [(1, Some(None)), (2, None)] {
+        let prefs = get_prefs::Query { id }.run(&pool).await?.expect("a user").prefs.0;
+        let accent: &Option<Option<String>> = &prefs.accent;
+        assert_eq!((accent, reylo::serde_json::to_value(&prefs).unwrap().get("accent").map(|v| v.is_null())), (&want, want.as_ref().map(|_| true)));
+    }
 
     // A JSON parameter is held to the schema in its cast before it is sent.
     let sized = |size| echo_size::Query { prefs: reylo::sqlx::types::Json(echo_size::Prefs { size, theme: None }) };
