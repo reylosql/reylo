@@ -276,10 +276,10 @@ test("ClickHouse: a clause's value is bound as a parameter of its type in a file
     // Inside a tuple and a map, too.
     assert.equal(await counted(coded.extend(where`id = 1 and ${{ a: new Decimal("9.99"), b: 1 }}::Tuple(a Decimal(10, 2), b UInt8).a = price`)), 1);
     assert.equal(await counted(coded.extend(where`id = 1 and ${[{ key: "k", value: new Decimal("9.99") }]}::Map(String, Decimal(10, 2))['k'] = price`)), 1);
-    // Each other name the server reads a type by is the type it says, but for the ones Reylo writes no value of.
+    // Each other name the server reads a type by is the type it says, but for a Geometry, which Reylo writes no value of.
     const names = ((await (await db.client.query({ query: "select name, alias_to from system.data_type_families where alias_to <> ''", format: "JSONEachRow" })).json()) as { name: string; alias_to: string }[]).filter(({ name }) => /^\w+(?: (?:precision|varying|unsigned))?$/i.test(name));
     const argued: Record<string, string> = { Decimal: "(10, 2)", FixedString: "(4)", Enum: "('a')" };
-    const misread = names.map(({ name, alias_to }) => [name, alias_to, ownType(`${name}${argued[alias_to] ?? ""}`)?.name]).filter(([, own, read]) => own !== read && !(own === "Enum" && read === "Enum8"));
+    const misread = names.map(({ name, alias_to }) => [name, alias_to, ownType(`${name}${argued[alias_to] ?? ""}`)?.name]).filter(([, own, read]) => own !== read && own !== "Geometry" && !(own === "Enum" && read === "Enum8"));
     assert.deepEqual(misread, []);
     // A type ClickHouse has none of is refused before anything is sent.
     await assert.rejects(async () => on(db.client).run(posts.extend(where`id = ${1}::Strin`), {}), /Parameter "with_filter_1" has the ClickHouse type Strin, which Reylo does not write; got 1\./);

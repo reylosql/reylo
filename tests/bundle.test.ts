@@ -81,7 +81,7 @@ const BUDGET: Record<string, readonly [minified: number, gzipped: number]> = {
   "mariadb": [20800, 9100],
   "mariadb-hyperdrive": [23400, 10300],
   // With what reads the type beside a clause's value.
-  "mssql": [35000, 14400],
+  "mssql": [35300, 14600],
   "mysql2": [21100, 9400],
   "mysql2-hyperdrive": [23700, 10400],
   "neon": [16600, 7400],
