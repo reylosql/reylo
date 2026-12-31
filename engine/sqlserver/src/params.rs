@@ -443,12 +443,11 @@ pub struct Digits {
 
 /// What a statement does with each parameter that decides its [`Digits`], by its own name and by that of
 /// each column of a WITH or a derived table it is in, wherever a name is read. A cast has digits of its
-/// own, so nothing goes through one. Of a batch the parser can't read (`total *= @p`), all that is known is
-/// whether it has a `*`.
+/// own, so nothing goes through one. Nothing is known of a batch the parser can't read (`total *= @p`),
+/// where a product with few digits would be wrong without an error, so each is taken for multiplied.
 pub fn digits(statements: Option<&[Statement]>, rewritten: &crate::lex::Rewritten) -> Digits {
     let Some(statements) = statements else {
-        let multiplied = if rewritten.sql.contains('*') { rewritten.order.iter().cloned().collect() } else { HashSet::new() };
-        return Digits { multiplied, kept: HashSet::new() };
+        return Digits { multiplied: rewritten.order.iter().cloned().collect(), kept: HashSet::new() };
     };
     let mut flow = Flow { alone: alone_at(statements), ..Flow::default() };
     for statement in statements {
@@ -474,6 +473,8 @@ struct Flow {
     /// with none here.
     columns: HashMap<String, Vec<String>>,
     unnamed: Vec<String>,
+    /// Whether a table gives other names to the columns of a `*`, so that any may be under any name.
+    renamed: bool,
 }
 
 impl Flow {
@@ -490,6 +491,7 @@ impl Flow {
             SetExpr::Select(select) => {
                 // A `*` puts columns before others that no item counts.
                 let counted = !select.projection.iter().any(|i| matches!(i, SelectItem::Wildcard(_) | SelectItem::QualifiedWildcard(..)));
+                self.renamed |= given.is_some() && !counted;
                 for (i, item) in select.projection.iter().enumerate() {
                     let (e, own) = match item {
                         SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias.value.to_lowercase())),
@@ -522,7 +524,8 @@ impl Flow {
     /// Each name a value read by one of `names` may be computed from.
     fn reached<'a>(&'a self, names: &'a HashSet<String>) -> HashSet<&'a str> {
         let mut reached: HashSet<&str> = HashSet::new();
-        let mut next: Vec<&String> = if names.is_empty() { Vec::new() } else { names.iter().chain(&self.unnamed).collect() };
+        let renamed = self.columns.values().flatten().filter(|_| self.renamed);
+        let mut next: Vec<&String> = if names.is_empty() { Vec::new() } else { names.iter().chain(&self.unnamed).chain(renamed).collect() };
         while let Some(name) = next.pop() {
             if reached.insert(name) {
                 next.extend(self.columns.get(name).into_iter().flatten());
@@ -797,12 +800,13 @@ mod tests {
         assert_eq!(multiplied("select cast(a * :a as decimal(9, 2)), a * cast(:b / 3.0 as decimal(9, 6)), convert(decimal(9, 2), a * :c) * :d from t"), "a c d");
         assert_eq!(multiplied("update t set a = :a, b = b * :b, c = c + :c where d <= :d"), "b");
         assert_eq!(multiplied("insert into t (a) output round(inserted.a * (1 + :a / 100.0), 2) select :b / 3.0"), "a");
-        // Of a batch the parser can't read, whether it multiplies is all there is.
-        assert_eq!((multiplied("update t set a *= :a"), multiplied("update t set a += :a")), ("a".into(), String::new()));
+        // Nothing is known of a batch the parser can't read.
+        assert_eq!(multiplied("update t set a += b - b / (1 + :a)"), "a");
         // By the columns that hold them, however they are named.
         assert_eq!(multiplied("with p as (select :a as x, :b as y, a * 2 as z from t), q as (select x as w, y from p) select a * q.W, y from t cross join q"), "a");
         assert_eq!(multiplied("with p(x, y) as (select :a, :b) select a * p.x, p.y from t cross join p cross join (values (:c, :d)) v(m, n) where 1 < a * v.n"), "a d");
         assert_eq!(multiplied("with p as (select a as x from t union all select :a) select x * 2 from p"), "a");
+        assert_eq!(multiplied("with p as (select :a as x), q(y) as (select * from p) select a * q.y from t cross join q"), "a");
         assert_eq!(multiplied("select :a / 100.0 as x into #p; insert into t (a) select :b / 3.0; update t set a = :c / 3.0, b = b * p.x from (select :d / 100.0 as x) p"), "a d");
         assert_eq!(multiplied("select :a as a, a * 2, (select max(b) + :b from t) from t where exists (select :c + 1)"), "");
         // Where the type is another value's too, or the text is taken, by the same names.

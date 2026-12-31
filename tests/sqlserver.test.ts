@@ -1064,6 +1064,9 @@ test("SQL Server: what is computed from a decimal parameter has the digits it ha
     await db.pool.request().batch("update fx set total = amount where id = 1");
     await on(db.pool).run(await built(root, "times", "update fx set total *= :rate where id = :id"), { id: 1, rate: "1.08347" });
     assert.equal((await db.pool.request().query("select cast(total as varchar(20)) as total from fx where id = 1")).recordset[0].total, "158.55");
+    await db.pool.request().batch("update fx set total = 0 where id = 1");
+    await on(db.pool).run(await built(root, "adds", "update fx set total += round(cast(37295.41 as money) - cast(37295.41 as money) / (1 + :tax), 2) where id = :id"), { id: 1, tax: "0.0725" });
+    assert.equal((await db.pool.request().query("select cast(total as varchar(20)) as total from fx where id = 1")).recordset[0].total, "2521.13");
     const inserted = await built(root, "inserted", "insert into fx (id, amount, unit, cash) output cast(cast(round(inserted.amount * (1 + :pct / 100.0), 2) as decimal(18, 2)) as varchar(20)) as cents values (:id, 146.34, 146.34, 146.34)");
     assert.deepEqual(await on(db.pool).run(inserted, { id: 3, pct: "8.347" }), { cents: "158.55" });
     // One no product takes leaves room for the value isnull() gives its type to, and a money's text stays a money's.
