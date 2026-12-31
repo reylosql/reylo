@@ -1,6 +1,5 @@
-//! Procedural macros for `reylo`. Write one-shot queries inline with `reylo::sqlx::query!("…", args)`,
-//! or `reylo::query!`, its short name, as `#[reylo::sql]` is `#[reylo::sqlx::sql]`'s.
-//! Both query macros share the same analysis, offline cache and result shapes.
+//! Procedural macros for `reylo`. Write one-shot queries inline with `reylo::query!("…", args)`, which shares its
+//! analysis, offline cache and result shapes with the attribute `#[reylo::sql]`.
 //!
 //! The attribute `#[reylo::sql("… where id = :id")] pub mod get_user {}` analyzes the
 //! statement with Reylo's engine at compile time and fills the module with:

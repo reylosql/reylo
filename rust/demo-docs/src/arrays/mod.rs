@@ -2,13 +2,13 @@
 
 use reylo::Nested;
 
-#[reylo::sqlx::sql("select cells from grids where id = :id::int")]
+#[reylo::sql("select cells from grids where id = :id::int")]
 pub mod get_grid {}
 
-#[reylo::sqlx::sql("insert into grids (cells) values (:cells::int[])")]
+#[reylo::sql("insert into grids (cells) values (:cells::int[])")]
 pub mod add_grid {}
 
-#[reylo::sqlx::sql("insert into grids :grids::rows(cells int[] not null) returning cells")]
+#[reylo::sql("insert into grids :grids::rows(cells int[] not null) returning cells")]
 pub mod add_grids {}
 
 /// A row type of the crate's own.
@@ -17,14 +17,14 @@ pub struct Cells {
     pub cells: Vec<Nested<Option<i32>>>,
 }
 
-#[reylo::sqlx::sql("insert into grids :grids::rows(cells int[] not null) returning cells")]
+#[reylo::sql("insert into grids :grids::rows(cells int[] not null) returning cells")]
 pub mod add_cells {
     pub struct Params {
         pub grids: Vec<crate::arrays::Cells>,
     }
 }
 
-#[reylo::sqlx::sql("select tags from :input::row(tags text[] not null)")]
+#[reylo::sql("select tags from :input::row(tags text[] not null)")]
 pub mod tags {}
 
 /// One whose array is inside a composite.
@@ -33,7 +33,7 @@ pub struct Book {
     pub sheets: Vec<Cells>,
 }
 
-#[reylo::sqlx::sql("select (sheets[1]).cells as cells from :input::row(sheets sheet[] not null)")]
+#[reylo::sql("select (sheets[1]).cells as cells from :input::row(sheets sheet[] not null)")]
 pub mod first_sheet {
     pub struct Params {
         pub input: crate::arrays::Book,

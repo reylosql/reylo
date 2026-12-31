@@ -1,6 +1,7 @@
 //! The docs site's snippets for tokio-postgres (rust.mdx, migrate-usage.mdx), as the pages write them.
 
-use reylo::tokio_postgres::{Prepared, query, sql};
+use reylo::tokio_postgres::Prepared;
+use reylo::{query, sql};
 use tokio_postgres::{Client, NoTls};
 
 #[sql("select id, name, email from users where id = :id")]
@@ -44,9 +45,9 @@ pub async fn run(client: &Client, url: &str) -> Result<(), super::Failure> {
     let mut config: tokio_postgres::Config = url.parse()?;
     let (mut client, connection) = config.dbname("rust_tokio_migrate").connect(NoTls).await?;
     tokio::spawn(connection);
-    let ran = reylo::tokio_postgres::migrate!().run(&mut client).await?;
+    let ran = reylo::migrate!().run(&mut client).await?;
     assert_eq!(ran, ["20260101000000_notes.sql"]);
-    assert!(reylo::tokio_postgres::migrate!().status(&mut client).await?.is_current());
+    assert!(reylo::migrate!().status(&mut client).await?.is_current());
     println!("the docs' snippets, and the demo's migrations: ok");
     Ok(())
 }
