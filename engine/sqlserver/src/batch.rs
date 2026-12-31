@@ -22,7 +22,7 @@
 
 use std::any::TypeId;
 
-use sqlparser::ast::{ConditionalStatements, DataType, Expr, GranteesType, OutputClause, Query, SelectItem, Set, SetSessionParamKind, Statement, TransactionModifier, Value};
+use sqlparser::ast::{BinaryOperator, ConditionalStatements, DataType, Expr, GranteesType, OutputClause, Query, SelectItem, Set, SetSessionParamKind, Statement, TransactionModifier, Value};
 use sqlparser::dialect::{Dialect, MsSqlDialect};
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError, ParserOptions};
@@ -159,6 +159,38 @@ impl Dialect for TSql {
     fn get_next_precedence(&self, parser: &Parser) -> Option<Result<u8, ParserError>> {
         MsSqlDialect {}.get_next_precedence(parser)
     }
+    /// The value a compound assignment gives its column ([`compound_assignments`]): `total + (…)`.
+    fn parse_prefix(&self, parser: &mut Parser) -> Option<Result<Expr, ParserError>> {
+        if !parser.consume_token(&compound()) {
+            return None;
+        }
+        let mut value = || {
+            let target = parser.parse_subexpr(u8::MAX)?;
+            let op = operator(&parser.next_token().token).ok_or_else(|| ParserError::ParserError("no compound assignment".into()))?;
+            Ok(Expr::BinaryOp { left: Box::new(target), op, right: Box::new(Expr::Nested(Box::new(parser.parse_expr()?))) })
+        };
+        Some(value())
+    }
+}
+
+/// The token [`compound_assignments`] puts before the value of one, which no T-SQL holds.
+fn compound() -> Token {
+    Token::CustomBinaryOperator("compound assignment".into())
+}
+
+/// The operator of a compound assignment, `+=` to `^=`.
+fn operator(t: &Token) -> Option<BinaryOperator> {
+    Some(match t {
+        Token::Plus => BinaryOperator::Plus,
+        Token::Minus => BinaryOperator::Minus,
+        Token::Mul => BinaryOperator::Multiply,
+        Token::Div => BinaryOperator::Divide,
+        Token::Mod => BinaryOperator::Modulo,
+        Token::Ampersand => BinaryOperator::BitwiseAnd,
+        Token::Pipe => BinaryOperator::BitwiseOr,
+        Token::Caret => BinaryOperator::BitwiseXor,
+        _ => return None,
+    })
 }
 
 /// The batch's statements, as T-SQL takes them, with or without a `;` after each. sqlparser 0.63
@@ -175,6 +207,7 @@ pub fn parse(sql: &str) -> Option<Vec<Statement>> {
     openjson_paths(&mut tokens);
     hex_literals(&mut tokens);
     end_bare_statements(&mut tokens);
+    compound_assignments(&mut tokens);
     // Each try that stops for a `;` adds one, before a token that had none, so the tries are bounded.
     for _ in 0..=tokens.len() {
         let mut options = ParserOptions::new();
@@ -325,6 +358,28 @@ fn end_bare_statements(tokens: &mut Vec<TokenWithSpan>) {
             }
         }
         i += 1;
+    }
+}
+
+/// `total *= a + b` gives `total` the value of `total * (a + b)`, in an UPDATE, a MERGE, a SET and a SELECT.
+/// sqlparser reads no compound assignment, so one becomes the other, whose end the parser finds
+/// ([`TSql::parse_prefix`]).
+fn compound_assignments(tokens: &mut Vec<TokenWithSpan>) {
+    let mut i = 1;
+    while i + 1 < tokens.len() {
+        if operator(&tokens[i].token).is_none() || tokens[i + 1].token != Token::Eq {
+            i += 1;
+            continue;
+        }
+        // The column's name, with its table's, or a variable's.
+        let end = (0..i).rev().find(|&k| !matches!(tokens[k].token, Token::Whitespace(_))).map_or(0, |k| k + 1);
+        let start = (0..end).rev().take_while(|&k| matches!(tokens[k].token, Token::Word(_) | Token::Period)).last().unwrap_or(end);
+        let target: Vec<TokenWithSpan> = tokens[start..end].to_vec();
+        let op = std::mem::replace(&mut tokens[i], TokenWithSpan::wrap(Token::Eq));
+        let value = [TokenWithSpan::wrap(compound())].into_iter().chain(target).chain([op]);
+        let added = value.clone().count();
+        tokens.splice(i + 1..i + 2, value);
+        i += added + 1;
     }
 }
 
@@ -642,6 +697,20 @@ mod tests {
         // `select @n = 1` assigns a variable, where `[@n]` is an alias like any other.
         assert_eq!(per_run("select @n = 1; select 3 as other"), 1);
         assert_eq!(per_run("select 1 as [@result] union all select 2; select 3 as other"), 2);
+    }
+
+    #[test]
+    fn reads_a_compound_assignment_as_the_value_it_gives() {
+        let read = |sql: &str| parse(sql).unwrap_or_else(|| panic!("{sql} is not read")).iter().map(ToString::to_string).collect::<Vec<_>>().join("; ");
+        assert_eq!(
+            read("update t set a += 1, t.[b] *= @p + 2 , c -= case when a > 1 then 2 else 3 end, d |= 4 output inserted.a from t where id = 1"),
+            "UPDATE t SET a = a + (1), t.[b] = t.[b] * (@p + 2), c = c - (CASE WHEN a > 1 THEN 2 ELSE 3 END), d = d | (4) OUTPUT inserted.a FROM t WHERE id = 1"
+        );
+        // sqlparser writes `select @n = 1` as `SELECT 1 AS @n`.
+        assert_eq!(read("declare @n int = 1 set @n += 2 select @n /= a from t select @n as n"), "DECLARE @n INT = 1; SET @n = @n + (2); SELECT @n / (a) AS @n FROM t; SELECT @n AS n");
+        assert_eq!(read("merge t using s on t.id = s.id when matched then update set a %= s.a, t.b ^= 1;"), "MERGE t USING s ON t.id = s.id WHEN MATCHED THEN UPDATE SET a = a % (s.a), t.b = t.b ^ (1)");
+        // A comparison and a string that look like one are as they were.
+        assert_eq!(read("select a from t where a>=1 and b = '*='"), "SELECT a FROM t WHERE a >= 1 AND b = '*='");
     }
 
     #[test]
