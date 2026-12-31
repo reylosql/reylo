@@ -13,6 +13,9 @@ pub async fn run(client: &Client) -> Result<(), Box<dyn std::error::Error>> {
     let ids = |rows: &[people::Row]| rows.iter().map(|row| row.id).collect::<Vec<_>>();
     let people = people::query!(least = 1);
     assert_eq!((people.run(client).await?.len(), people.count().run(client).await?), (2, 2));
+    // A count beside its page, neither of them kept.
+    let (total, page) = tokio::try_join!(people.count().run(client), people.limit(1).run(client))?;
+    assert_eq!((total, page.len()), (2, 1));
     // A value is the filter's own, whatever the query names its own.
     let found = people::filter!("name like {name:String} and id > {least:UInt64} or {name:String} = 'x'", name = "%", least = 1);
     assert_eq!((ids(&found.run(client).await?), found.count().run(client).await?), (vec![2], 1));

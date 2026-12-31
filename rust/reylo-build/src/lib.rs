@@ -953,7 +953,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
             return query.refused(&format!("it returns {rows}, so run it as {}::Query", query.name), &overrides.used);
         }
         let source = analysis["source"].as_str().map_or_else(String::new, |source| format!(" {}", sqlcommenter::comment(source)));
-        let names_list = !overrides.taken.contains("List") && !finished.has("List");
+        let names_list = !overrides.taken.contains("List") && !overrides.used.contains("List") && !finished.has("List");
         clauses::Module { query, values: bound, analysis, columns: &columns, fields: &list_fields, statement: &statement, source, names_list, used: &overrides.used }.items()
     });
     let tokens = quote! {

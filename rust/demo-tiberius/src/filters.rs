@@ -27,7 +27,9 @@ pub async fn run(client: &mut Db) -> Result<(), Box<dyn std::error::Error>> {
     let tied = orders::order_by!(newest, "total, orders.id");
     let commented = orders::order_by!("(ID) -- newest, first
         desc, lower(name)");
-    assert_eq!(ids(&orders::order_by!(commented, "lower(name) desc, 1").run(client).await?), [2, 1]);
+    assert_eq!(ids(&orders::order_by!(commented, "LOWER( orders.[Name] ) desc, 1").run(client).await?), [2, 1]);
+    let counted = orders.count().run(client);
+    assert_eq!(counted.await?, 2);
     let by_user = by_user::query!(UserId = UserId(1).0);
     assert_eq!(by_user::filter!("id > 1").count().run(client).await?, 1);
     assert_eq!((ids(&tied.limit(1).run(client).await?), ids(&orders::order_by!(tied, "[ID] desc, total desc").run(client).await?)), (vec![2], vec![2, 1]));

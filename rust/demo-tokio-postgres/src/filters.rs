@@ -20,6 +20,9 @@ pub async fn run(client: &mut tokio_postgres::Client) -> Result<(), Failure> {
     let ids = |rows: Vec<things::Row>| rows.into_iter().map(|row| row.id).collect::<Vec<_>>();
     let all = ids(sorted.run(client).await?);
     assert_eq!((all.len() as u64, all[0] > all[1]), (sorted.count().run(client).await?, true));
+    // A count beside its page, neither of them kept.
+    let (total, page) = tokio::try_join!(sorted.count().run(client), sorted.limit(1).run(client))?;
+    assert_eq!((total, page.len()), (all.len() as u64, 1));
     // On a transaction, as a stream that outlives the chain, and as a task of its own.
     let transaction = client.transaction().await?;
     assert_eq!(ids(sorted.offset(1).limit(1).stream(&transaction).try_collect().await?), all[1..2]);

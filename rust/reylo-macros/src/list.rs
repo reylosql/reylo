@@ -250,6 +250,8 @@ fn in_file(file: &LitStr) -> syn::Result<(Arc<Found>, String)> {
     use std::path::{Component, Path};
     let failed = |message: String| syn::Error::new(Span::call_site(), message);
     let (krate, folder) = crate::folder(file.span())?;
+    // Named from its crate, which is all an editor says of where the code is.
+    let folder = folder.ancestors().find(|dir| dir.join("Cargo.toml").is_file()).unwrap_or(&folder).to_path_buf();
     let file = file.value();
     // Part by part, since Windows reads no `..` in a path with its links resolved.
     let path = Path::new(&file).components().fold(folder, |mut path, part| {

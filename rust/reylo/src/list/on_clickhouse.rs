@@ -5,6 +5,7 @@ use super::{Count, Dialect, Listed, Lists, List};
 use crate::ch::{many, stream, Arg, ChRead, Decode, Error, Field, Members, Read, Result, Sent};
 use ::clickhouse::Client;
 use futures_core::stream::BoxStream;
+use std::future::Future;
 
 /// The `clickhouse` crate, as a list names it.
 pub struct ClickHouse;
@@ -28,9 +29,10 @@ fn sent(sql: String, args: Vec<Arg>, values: usize) -> Sent {
 
 impl<Params: Listed<ClickHouse>, Row> List<ClickHouse, Params, Row> {
     /// Runs the query on a `clickhouse::Client`.
-    pub async fn run(&self, db: &Client) -> Result<Vec<Row>> {
+    pub fn run<'e>(&self, db: &'e Client) -> impl Future<Output = Result<Vec<Row>>> + use<'e, Params, Row> {
         let (fields, decode) = self.read;
-        many(db, sent(self.sql(), self.arguments(rows).unwrap_or_default(), Params::STATEMENT.values), fields, decode).await
+        let sent = sent(self.sql(), self.arguments(rows).unwrap_or_default(), Params::STATEMENT.values);
+        async move { many(db, sent, fields, decode).await }
     }
 
     /// Runs the query and hands its rows on one at a time, as they arrive.
@@ -45,10 +47,7 @@ impl<Params: Listed<ClickHouse>, Row> List<ClickHouse, Params, Row> {
 
 impl<Params: Listed<ClickHouse>> Count<ClickHouse, Params> {
     /// Counts the rows, on a `clickhouse::Client`.
-    pub async fn run(&self, db: &Client) -> Result<u64> {
-        if let Some(why) = self.refused() {
-            return Err(Error::Query(why));
-        }
+    pub fn run<'e>(&self, db: &'e Client) -> impl Future<Output = Result<u64>> + use<'e, Params> {
         const FIELDS: &[Field] = &[("reylo_count", <u64 as ChRead>::takes)];
         fn count(row: &mut Members<'_, '_, '_>) -> Read<u64> {
             let mut held = None;
@@ -60,7 +59,13 @@ impl<Params: Listed<ClickHouse>> Count<ClickHouse, Params> {
             }
             row.held(held, 0)
         }
-        let counted = many(db, sent(self.sql(), self.arguments().unwrap_or_default(), Params::STATEMENT.values), FIELDS, count).await?;
-        counted.first().copied().ok_or(Error::RowNotFound)
+        let (refused, sent) = (self.refused(), sent(self.sql(), self.arguments().unwrap_or_default(), Params::STATEMENT.values));
+        async move {
+            if let Some(why) = refused {
+                return Err(Error::Query(why));
+            }
+            let counted = many(db, sent, FIELDS, count).await?;
+            counted.first().copied().ok_or(Error::RowNotFound)
+        }
     }
 }

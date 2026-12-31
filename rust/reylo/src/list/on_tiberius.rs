@@ -3,6 +3,7 @@
 use super::{Count, Dialect, Listed, Lists, List};
 use crate::tds::{command, every, stream, Arg, Bound, Connection, Decode, Declared, Error, Result};
 use futures_core::stream::BoxStream;
+use std::future::Future;
 
 /// tiberius, as a list names it.
 pub struct Tiberius;
@@ -20,12 +21,13 @@ fn rows(to: &mut Vec<Bound>, rows: i64) -> std::result::Result<(), crate::BoxErr
 
 impl<Params: Listed<Tiberius>, Row> List<Tiberius, Params, Row> {
     /// Runs the query on a `tiberius::Client`.
-    pub async fn run<C>(&self, db: &mut C) -> Result<Vec<Row>>
+    pub fn run<'e, C>(&self, db: &'e mut C) -> impl Future<Output = Result<Vec<Row>>> + use<'e, C, Params, Row>
     where
         C: Connection,
     {
         let (columns, decode) = self.read;
-        every(db, command(self.sql(), self.arguments(rows).unwrap_or_default())?, columns, decode).await
+        let command = command(self.sql(), self.arguments(rows).unwrap_or_default());
+        async move { every(db, command?, columns, decode).await }
     }
 
     /// Runs the query and hands its rows on one at a time, as they arrive.
@@ -41,14 +43,17 @@ impl<Params: Listed<Tiberius>, Row> List<Tiberius, Params, Row> {
 
 impl<Params: Listed<Tiberius>> Count<Tiberius, Params> {
     /// Counts the rows, on a `tiberius::Client`.
-    pub async fn run<C>(&self, db: &mut C) -> Result<u64>
+    pub fn run<'e, C>(&self, db: &'e mut C) -> impl Future<Output = Result<u64>> + use<'e, C, Params>
     where
         C: Connection,
     {
-        if let Some(why) = self.refused() {
-            return Err(Error::Query(why));
+        let (refused, command) = (self.refused(), command(self.sql(), self.arguments().unwrap_or_default()));
+        async move {
+            if let Some(why) = refused {
+                return Err(Error::Query(why));
+            }
+            let counted = every(db, command?, &["reylo_count"], |row, places| places.read::<i64>(row, 0)).await?;
+            counted.first().map(|count| count.unsigned_abs()).ok_or(Error::RowNotFound)
         }
-        let counted = every(db, command(self.sql(), self.arguments().unwrap_or_default())?, &["reylo_count"], |row, places| places.read::<i64>(row, 0)).await?;
-        counted.first().map(|count| count.unsigned_abs()).ok_or(Error::RowNotFound)
     }
 }

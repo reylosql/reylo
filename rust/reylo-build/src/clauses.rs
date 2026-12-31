@@ -220,45 +220,63 @@ fn items(dialect: Dialect, text: &str) -> Option<Vec<&str>> {
 /// What the item of a T-SQL sort sorts by, one text for each way to write it: the column it is, else its expression.
 /// Nothing for one that takes a value, which no other item is the same as.
 fn sorts_by(item: &str, columns: &[&str]) -> Option<String> {
-    let lexed = lex(item, of(Dialect::Sqlserver)).ok().filter(|lexed| lexed.placeholders.is_empty())?;
-    let (mut text, mut at) = (String::new(), 0);
-    for &(start, end) in lexed.opaque.iter().filter(|(start, _)| is_comment(&item[*start..])) {
-        text = text + &item[at..start] + " ";
-        at = end;
+    let mut read = words(item)?;
+    if read.len() > 1 && read.last().is_some_and(|last| ["asc", "desc"].iter().any(|direction| last.eq_ignore_ascii_case(direction))) {
+        read.pop();
     }
-    text += &item[at..];
-    let mut by = text.trim();
-    for direction in ["asc", "desc"] {
-        let Some((before, last)) = by.len().checked_sub(direction.len()).and_then(|at| by.split_at_checked(at)) else { continue };
-        if last.eq_ignore_ascii_case(direction) && before.ends_with(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '"')) {
-            by = before.trim_end();
-            break;
+    // Outside a subquery, whose tables have names of their own, each name is a column's, a function's or a keyword's, in
+    // any case.
+    let alone = !read.iter().any(|word| word.eq_ignore_ascii_case("select"));
+    let mut by: Vec<String> = Vec::new();
+    for (i, &word) in read.iter().enumerate() {
+        let name = word.trim_matches(['[', ']', '"']);
+        // As written first, where the database tells names apart by case.
+        let column = columns.iter().find(|column| **column == name).or_else(|| columns.iter().find(|column| column.to_lowercase() == name.to_lowercase()));
+        match column.filter(|_| alone && read.get(i + 1) != Some(&"(")) {
+            Some(column) => {
+                if by.last().is_some_and(|last| last == ".") {
+                    by.truncate(by.len().saturating_sub(2));
+                }
+                by.push(column.to_string());
+            }
+            None if alone && !word.starts_with(['\'', '[', '"']) => by.push(word.to_lowercase()),
+            None => by.push(word.to_string()),
         }
     }
-    let whole = |inner: &&str| lex(inner, of(Dialect::Sqlserver)).is_ok_and(|lexed| escapes(inner, &lexed).is_none());
-    while let Some(inner) = by.strip_prefix('(').and_then(|by| by.strip_suffix(')')).filter(whole) {
-        by = inner.trim();
+    let mut by = &by[..];
+    while let Some((open, rest)) = by.split_first().filter(|(open, _)| *open == "(") {
+        let mut depth = 1;
+        let closes = rest.iter().position(|word| {
+            depth += i32::from(word == open) - i32::from(word == ")");
+            depth == 0
+        });
+        match closes {
+            Some(end) if end + 1 == rest.len() => by = &rest[..end],
+            _ => break,
+        }
     }
-    let counted = by.parse::<usize>().ok().and_then(|n| columns.get(n.checked_sub(1)?).copied());
-    Some(counted.or_else(|| column_of(by, columns)).unwrap_or(by).to_string())
+    let counted = by.first().filter(|_| by.len() == 1).and_then(|n| columns.get(n.parse::<usize>().ok()?.checked_sub(1)?));
+    Some(counted.map_or_else(|| by.join(" "), |column| column.to_string()))
 }
 
-/// Which of `columns` a T-SQL name is: `id`, `posts.id`, `[id]`.
-fn column_of<'c>(name: &str, columns: &[&'c str]) -> Option<&'c str> {
-    let mut rest = name;
-    loop {
-        let quoted = |close| rest[1..].find(close).map(|end| (&rest[1..=end], &rest[end + 2..]));
-        let (name, after) = match rest.chars().next()? {
-            '[' => quoted(']')?,
-            '"' => quoted('"')?,
-            _ => rest.split_at(rest.find(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '$' | '#' | '@')).unwrap_or(rest.len())),
+/// The names, strings and signs of a T-SQL expression, without its spaces and comments; nothing where it takes a value.
+fn words(text: &str) -> Option<Vec<&str>> {
+    let lexed = lex(text, of(Dialect::Sqlserver)).ok().filter(|lexed| lexed.placeholders.is_empty())?;
+    let named = |c: char| c.is_alphanumeric() || matches!(c, '_' | '$' | '#' | '@');
+    let (mut words, mut at) = (Vec::new(), 0);
+    while let Some(c) = text[at..].chars().next() {
+        let quoted = lexed.opaque.iter().find(|(start, end)| *start == at && end > start);
+        let end = match quoted {
+            Some((_, end)) => *end,
+            None if named(c) => text[at..].find(|c| !named(c)).map_or(text.len(), |length| at + length),
+            None => at + c.len_utf8(),
         };
-        if after.is_empty() {
-            // As written, where the database tells names apart by case.
-            return columns.iter().find(|column| **column == name).or_else(|| columns.iter().find(|column| column.to_lowercase() == name.to_lowercase())).copied();
+        if !c.is_whitespace() && !(quoted.is_some() && is_comment(&text[at..end])) {
+            words.push(&text[at..end]);
         }
-        rest = after.trim_start().strip_prefix('.')?.trim_start();
+        at = end;
     }
+    Some(words)
 }
 
 impl Clause {
@@ -582,8 +600,16 @@ mod tests {
         assert_eq!(pieces(Dialect::Clickhouse, Target::Braced, &clause.replace(":x", "{x:Array(String)}").replace(":y", "{y: Array(String)}")), ("a = {reylo_#0:Array(String)} or a > {reylo_#1:Array(String)} or {reylo_#0".into(), ":Array(String)} is null".into()));
         // SQL Server's sorts have a part to each item, with what it sorts by.
         let sort = clause_of_a_sort("[ID] desc, posts.title , iif(id > @x, 1, 2), id + @y desc, lower(id)");
-        assert_eq!(sort, [("id", "[ID] desc"), ("title", " posts.title "), ("", " iif(id > @p_#0, 1, 2)"), ("", " id + @p_#1 desc"), ("lower(id)", " lower(id)")].map(|(by, text)| (by.to_string(), text.to_string())));
-        for (item, by) in [("id /* a, b */ desc", "id"), ("-- newest\n id DESC", "id"), ("((posts.[Id])) asc", "id"), ("2 desc", "title"), ("(id) + (1)", "(id) + (1)"), ("[id]desc", "id"), ("iddesc", "iddesc"), ("title collate Latin1_General_BIN desc", "title collate Latin1_General_BIN")] {
+        assert_eq!(sort, [("id", "[ID] desc"), ("title", " posts.title "), ("", " iif(id > @p_#0, 1, 2)"), ("", " id + @p_#1 desc"), ("lower ( id )", " lower(id)")].map(|(by, text)| (by.to_string(), text.to_string())));
+        for (item, by) in [
+            ("id /* a, b */ desc", "id"), ("-- newest\n id DESC", "id"), ("((posts.[Id])) asc", "id"), ("2 desc", "title"), ("[id]desc", "id"), ("iddesc", "iddesc"),
+            ("(id) + (1)", "( id ) + ( 1 )"), ("title collate Latin1_General_BIN desc", "title collate latin1_general_bin"),
+            // One expression, however it is spaced and capitalized.
+            ("LOWER( posts.Title )", "lower ( title )"), ("lower(/* its title */ [title])", "lower ( title )"),
+            ("case when ID\n is null then 'A' else title end desc", "case when id is null then 'A' else title end"),
+            // Another table's names keep their case.
+            ("(select max(c.Id) from C c where c.post = posts.id)", "select max ( c . Id ) from C c where c . post = posts . id"),
+        ] {
             assert_eq!(sorts_by(item, &["id", "title"]).as_deref(), Some(by), "{item}");
         }
         // A string that holds what stands before a clause is the clause's own.

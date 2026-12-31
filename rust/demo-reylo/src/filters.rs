@@ -52,6 +52,24 @@ mod authored {
             }
         }
     }
+
+    /// A type of the crate's own, by the name each module gives its list.
+    pub struct List<T>(pub Vec<T>);
+
+    #[sql("select id from posts")]
+    pub mod ids {
+        pub fn all(rows: Vec<Row>) -> List<i32> {
+            List(rows.into_iter().map(|row| row.id).collect())
+        }
+    }
+
+    #[sql("select id from posts where id > :least")]
+    pub mod later {
+        /// With the module's own `query!`, though this one's `use` names another.
+        pub fn after(least: i32) -> List {
+            query!(least)
+        }
+    }
 }
 
 /// A module written twice at one place.
@@ -126,6 +144,9 @@ pub async fn run(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
         Some("where (title = $2 or title = $3 or $2 is null) and (id > $4)")
     );
     assert_eq!(either.run(pool).await?.len(), 1);
+    // A count beside its page, neither of them kept.
+    let (total, page) = tokio::try_join!(posts.count().run(pool), posts.limit(1).run(pool))?;
+    assert_eq!((total, page.len()), (2, 1));
     // As one chain, whose rows outlive it, and a value from a list of borrowed text.
     let mut found = Vec::new();
     for word in ["hello", "nothing"].iter() {
@@ -174,6 +195,7 @@ pub async fn run(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
     assert!(posts.limit(0).run(pool).await?.is_empty());
     let authored = authored::posts::order_by!(authored::posts::Query {}.__list(), "id").limit(1).run(pool).await?;
     assert_eq!(authored[0].author(pool).await?.as_deref(), Some("ada"));
+    assert_eq!(authored::ids::all(authored::ids::Query {}.run(pool).await?).0.len() as u64, authored::later::after(0).count().run(pool).await?);
     assert_eq!(posts::newest(&posts).limit(1).run(pool).await?[0].id, 2);
     let (all, others) = (first::all::query!(), second::all::query!());
     assert_eq!((first::all::filter!(all, "id > 1").run(pool).await?.len(), second::all::filter!(others, "id > 0").run(pool).await?.len()), (1, 2));

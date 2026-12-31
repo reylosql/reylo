@@ -124,7 +124,9 @@ fn tracked(project: &Found) -> Vec<LitStr> {
 /// them: a partial `Row` or `Params` struct. The names of the rest are left to them.
 fn overrides(own: &mut Vec<Item>) -> syn::Result<Overrides> {
     let mut found = Overrides::default();
-    own.iter().for_each(|item| used(quote!(#item), &mut found.used));
+    for item in own.iter_mut() {
+        *item = syn::parse2(resolved(quote!(#item), &mut found.used))?;
+    }
     let mut kept = Vec::new();
     for item in std::mem::take(own) {
         match &item {
@@ -165,28 +167,45 @@ fn overrides(own: &mut Vec<Item>) -> syn::Result<Overrides> {
     Ok(found)
 }
 
-/// The macros named as the module's own that its items call and mean another of, by a name alone: `reylo::query!`, which
-/// takes a string, and any `filter!` or `order_by!` that takes none.
-fn used(tokens: TokenStream2, out: &mut BTreeSet<String>) {
-    use proc_macro2::TokenTree;
+/// `tokens` of the module's items, with each call of its own `query!`, `filter!` and `order_by!` by the name it is defined
+/// by, since a glob import may bring another of theirs. Into `others` go the names of the module's own that they use
+/// alone and mean another of: `reylo::query!`, which takes a string, any `filter!` or `order_by!` that takes none, and a
+/// `List` with generics or a constructor.
+fn resolved(tokens: TokenStream2, others: &mut BTreeSet<String>) -> TokenStream2 {
+    use proc_macro2::{Delimiter, Group, TokenTree};
     let tokens: Vec<TokenTree> = tokens.into_iter().collect();
     let is = |at: Option<usize>, c: char| matches!(at.and_then(|at| tokens.get(at)), Some(TokenTree::Punct(p)) if p.as_char() == c);
-    for (i, token) in tokens.iter().enumerate() {
-        match token {
-            TokenTree::Group(group) => used(group.stream(), out),
-            TokenTree::Ident(name) if is(Some(i + 1), '!') && !(is(i.checked_sub(1), ':') && is(i.checked_sub(2), ':')) => {
-                let Some(TokenTree::Group(given)) = tokens.get(i + 2) else { continue };
-                let given: Vec<TokenTree> = given.stream().into_iter().collect();
-                let text = |at: usize| matches!(given.get(at), Some(TokenTree::Literal(text)) if syn::parse_str::<LitStr>(&text.to_string()).is_ok());
-                let on = given.iter().position(|token| matches!(token, TokenTree::Punct(p) if p.as_char() == ','));
-                let other = if name == "query" { text(0) } else { !text(0) && !on.is_some_and(|comma| text(comma + 1)) };
-                if other {
-                    out.insert(name.to_string());
-                }
-            }
-            _ => {}
+    let given = |at: usize| match tokens.get(at) {
+        Some(TokenTree::Group(given)) => Some(given),
+        _ => None,
+    };
+    let resolved = tokens.iter().enumerate().map(|(i, token)| match token {
+        TokenTree::Group(group) => {
+            let mut inner = Group::new(group.delimiter(), resolved(group.stream(), others));
+            inner.set_span(group.span());
+            inner.into()
         }
-    }
+        TokenTree::Ident(name) if is(i.checked_sub(1), ':') && is(i.checked_sub(2), ':') => name.clone().into(),
+        TokenTree::Ident(name) if (name == "query" || name == "filter" || name == "order_by") && is(Some(i + 1), '!') && given(i + 2).is_some() => {
+            let given: Vec<TokenTree> = given(i + 2).into_iter().flat_map(Group::stream).collect();
+            let text = |at: usize| matches!(given.get(at), Some(TokenTree::Literal(text)) if syn::parse_str::<LitStr>(&text.to_string()).is_ok());
+            let on = given.iter().position(|token| matches!(token, TokenTree::Punct(p) if p.as_char() == ','));
+            let other = if name == "query" { text(0) } else { !text(0) && !on.is_some_and(|comma| text(comma + 1)) };
+            if other {
+                others.insert(name.to_string());
+                return name.clone().into();
+            }
+            syn::Ident::new(&format!("__reylo_{name}"), name.span()).into()
+        }
+        TokenTree::Ident(name) if name == "List" => {
+            if is(Some(i + 1), '<') || is(Some(i + 1), ':') && is(Some(i + 2), ':') || given(i + 1).is_some_and(|given| given.delimiter() == Delimiter::Parenthesis) {
+                others.insert(name.to_string());
+            }
+            name.clone().into()
+        }
+        other => other.clone(),
+    });
+    resolved.collect()
 }
 
 /// Records that the module's own item `item` takes `name`: `Row` makes the crate's struct the row.
@@ -490,13 +509,14 @@ mod tests {
     fn a_module_leaves_a_name_to_a_macro_of_another() {
         let left = |items: TokenStream2| {
             let mut out = BTreeSet::new();
-            used(items, &mut out);
-            ["query", "filter", "order_by"].into_iter().filter(|name| out.contains(*name)).collect::<Vec<_>>()
+            let named = resolved(items, &mut out).to_string().matches("__reylo_").count();
+            (out.into_iter().collect::<Vec<_>>().join(" "), named)
         };
-        assert_eq!(left(quote!(fn a(id: i32) { Row { user: query!("select 1 as n", id) } })), ["query"]);
-        assert_eq!(left(quote!(fn a() { filter!(self.title); order_by!() })), ["filter", "order_by"]);
-        // The module's own, and one with a path.
-        assert!(left(quote!(fn a(posts: &List) { filter!(posts, r#"id > 1"#); order_by!("id"); query!(id = 1); query!() })).is_empty());
-        assert!(left(quote!(fn a(filter: i32) { reylo::query!("select 1 as n"); if filter != (1) { super::filter!(1) } })).is_empty());
+        assert_eq!(left(quote!(fn a(id: i32) { Row { user: query!("select 1 as n", id) } })), ("query".into(), 0));
+        assert_eq!(left(quote!(fn a() { filter!(self.title); order_by!() })), ("filter order_by".into(), 0));
+        assert_eq!(left(quote!(fn a(rows: Vec<Row>) -> List<Row> { List(rows) })), ("List".into(), 0));
+        // The module's own, by the names it defines them by, and one with a path.
+        assert_eq!(left(quote!(fn a(posts: &List) -> Option<List> { filter!(posts, r#"id > 1"#); order_by!("id"); query!(id = 1); query!() })), (String::new(), 4));
+        assert_eq!(left(quote!(fn a(filter: i32) { reylo::query!("select 1 as n"); if filter != (1) { super::filter!(1) } })), (String::new(), 0));
     }
 }
