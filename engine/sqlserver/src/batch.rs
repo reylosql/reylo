@@ -294,31 +294,26 @@ fn hex_literals(tokens: &mut [TokenWithSpan]) {
     }
 }
 
-/// A `;` after each `return` that a statement follows, which returns no value, and after each `throw` with none.
-///
-/// Where no `;` ends the statement before it, SQL Server takes a `throw` for a name, as a transaction's in
-/// `rollback transaction throw`, and raises nothing: that one is read as a statement that doesn't either.
+/// A `;` after each `return` that a statement follows, which returns no value, and after each `throw` with none before
+/// an `end`. A `throw` right after `transaction` is the transaction's name to SQL Server, which raises nothing, so it goes.
 fn end_bare_statements(tokens: &mut Vec<TokenWithSpan>) {
     let word = |t: &Token, of: &[Keyword]| matches!(t, Token::Word(w) if w.quote_style.is_none() && of.contains(&w.keyword));
-    // The last token before this one that is no space or comment.
-    let mut before: Option<Token> = None;
+    let space = |t: &TokenWithSpan| matches!(t.token, Token::Whitespace(_));
+    let mut names = false;
+    tokens.retain(|t| {
+        let named = names && word(&t.token, &[Keyword::THROW]);
+        if !space(t) {
+            names = word(&t.token, &[Keyword::TRAN, Keyword::TRANSACTION]);
+        }
+        !named
+    });
+    let bare: [(Keyword, &[Keyword]); 2] = [(Keyword::RETURN, STATEMENT_WORDS), (Keyword::THROW, &[Keyword::END])];
     let mut i = 0;
     while i < tokens.len() {
-        let next = tokens[i + 1..].iter().map(|t| &t.token).find(|t| !matches!(t, Token::Whitespace(_)));
-        if word(&tokens[i].token, &[Keyword::RETURN]) && next.is_some_and(|t| word(t, STATEMENT_WORDS)) {
-            tokens.insert(i + 1, TokenWithSpan::wrap(Token::SemiColon));
-        } else if word(&tokens[i].token, &[Keyword::THROW]) && next.is_none_or(|t| *t == Token::SemiColon || word(t, &[Keyword::END])) {
-            let ended = next == Some(&Token::SemiColon);
-            if !before.as_ref().is_none_or(|t| *t == Token::SemiColon || word(t, &[Keyword::CATCH, Keyword::BEGIN, Keyword::ELSE])) {
-                tokens.splice(i..=i, [Token::make_keyword("PRINT"), Token::SingleQuotedString(String::new())].map(TokenWithSpan::wrap));
-                i += 1;
-            }
-            if !ended {
+        for (bare, before) in bare {
+            if word(&tokens[i].token, &[bare]) && tokens[i + 1..].iter().find(|t| !space(t)).is_some_and(|t| word(&t.token, before)) {
                 tokens.insert(i + 1, TokenWithSpan::wrap(Token::SemiColon));
             }
-        }
-        if !matches!(tokens[i].token, Token::Whitespace(_)) {
-            before = Some(tokens[i].token.clone());
         }
         i += 1;
     }
@@ -472,10 +467,15 @@ fn rethrows(rest: &[&Statement]) -> bool {
                 caught |= depth == 0;
                 depth += 1;
             }
-            Statement::Commit { end: true, modifier: Some(_), .. } if depth > 0 => depth -= 1,
+            Statement::Commit { end: true, modifier: Some(_), .. } => {
+                depth -= 1;
+                if caught && depth == 0 {
+                    return false;
+                }
+            }
             Statement::Throw(_) if caught && depth == 1 => return true,
             Statement::RaisError { severity, .. } if caught && depth == 1 && error(severity) => return true,
-            _ if caught && (depth == 0 || flatten(std::slice::from_ref(statement)).iter().any(|s| matches!(s, Statement::Return(_)))) => return false,
+            _ if caught && flatten(std::slice::from_ref(statement)).iter().any(|s| matches!(s, Statement::Return(_))) => return false,
             _ => {}
         }
     }
@@ -583,11 +583,15 @@ mod tests {
         assert_eq!(sure("begin try update t set a = 1 output inserted.a end try begin catch if @f = 1 throw; end catch"), [false]);
         assert_eq!(sure("begin try update t set a = 1 output inserted.a end try begin catch if @f = 1 return; throw; end catch"), [false]);
         assert_eq!(sure("begin try begin try select 1 as a end try begin catch throw; end catch end try begin catch print 'no' end catch"), [false]);
+        // Of two tries, each is held to its own `catch`.
+        assert_eq!(sure("begin try update t set a = 1 output inserted.a end try begin catch print 'no' end catch begin try print 'x' end try begin catch throw; end catch"), [false]);
         // SQL Server takes a `throw` for the transaction's or the column's name where no `;` is before it.
         for (catch, raises) in [
             ("throw", true),
             ("throw 50000, 'no', 1", true),
             ("rollback transaction throw;", false),
+            ("if error_number() <> 2627 throw;", false),
+            ("if @@trancount > 0 rollback tran; throw;", true),
             ("select @m = error_message() throw;", false),
             ("print 'no'; throw", true),
             ("raiserror('no', 16, 1);", true),
@@ -597,6 +601,9 @@ mod tests {
         ] {
             assert_eq!(sure(&format!("begin try update t set a = 1 output inserted.a end try begin catch {catch} end catch")), [raises], "{catch}");
         }
+        // Anywhere else it is a name like any other.
+        assert_eq!(results("select 1 as throw;")[0].0, "SELECT 1 AS throw");
+        assert_eq!(results("select throw from throw where throw = 1;")[0].0, "SELECT throw FROM throw WHERE throw = 1");
         // A loop of one statement ends before the `try` after it.
         let nested = "begin try while @n < 3 set @n = @n + 1 begin try insert into log (n) values (@n) end try begin catch print 'no' end catch; update t set a = 1 output inserted.a end try begin catch print 'no' end catch";
         assert_eq!(sure(nested), [false]);

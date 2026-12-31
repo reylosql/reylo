@@ -503,7 +503,7 @@ fn cast_around(written: &str, dialect: Dialect, spot: Spot, server: &Server) -> 
         return Err(format!("{db} has no arrays: `::{written}` cannot be written as its cast."));
     }
     if let Some(base) = written.strip_suffix("(max)") {
-        return Err(format!("{db} has no `max` length: write `::{base}`, not `::{written}`."));
+        return Err(format!("{db} has no `max` length: write `::{}`, not `::{written}`.", if base.ends_with("binary") { "blob" } else { "text" }));
     }
     // A float's precision is 1 to 53 bits wherever the cast stands, a bare placeholder's included.
     if let Some(k) = written.find('(').filter(|&k| &written[..k] == "float") {
@@ -3048,6 +3048,7 @@ mod tests {
         assert_eq!(casts, [Some(("text".to_string(), None)), Some(("char(3)".to_string(), None)), Some(("character varying".to_string(), None)), Some(("uuid".to_string(), None))]);
         assert!(err("select :p::bool", Dialect::Mysql).contains("no boolean type"));
         assert!(err("select :p::timestamptz", Dialect::Mysql).contains("drops the zone"));
+        assert!(err("select :p::nvarchar(max)", Dialect::Mysql).contains("write `::text`") && err("select :p::varbinary(max)", Dialect::Sqlite).contains("write `::blob`"));
         assert!(err("select :p::interval", Dialect::Mysql).contains("has no type for `::interval`"));
         assert!(err("select :p::int[]", Dialect::Mysql).contains("no arrays"));
         assert!(err("select 1 from t limit :n::text", Dialect::Mysql).contains("take an integer"));
