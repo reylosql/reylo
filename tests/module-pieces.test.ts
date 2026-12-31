@@ -245,7 +245,7 @@ test("a parameter's module leaves out the schema or the list its column's CHECK 
     await agree({ dialect, columns: [], params });
   }
   // A list of one, of several, and of an array's elements. Any text goes to the database, whose CHECK refuses it.
-  const listed = (text: EngineType) => [["open"], ["open", "shipped"]].map((values) => ({ kind: values.length === 1 ? "literal" : "enum", type: text, values: values.map((value) => ({ value })) }) as EngineType);
+  const listed = (type: EngineType): EngineType[] => [{ kind: "literal", type, value: "open" }, { kind: "enum", type, values: [{ value: "open" }, { value: "shipped" }] }];
   for (const [dialect, text] of [["postgres", pg("text")], ["sqlite", lite("text")]] as const) {
     const params = listed(text).flatMap((type, i) => row(type, `text_${i}`));
     if (dialect === "postgres") params.push(...row(array(listed(text)[1]!, false), "text[]"));
