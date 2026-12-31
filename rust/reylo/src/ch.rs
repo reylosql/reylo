@@ -61,8 +61,18 @@ impl std::error::Error for Error {
 
 impl From<::clickhouse::error::Error> for Error {
     fn from(e: ::clickhouse::error::Error) -> Self {
-        Error::ClickHouse(e)
+        Error::ClickHouse(match e {
+            ::clickhouse::error::Error::BadResponse(text) => ::clickhouse::error::Error::BadResponse(said(&text).to_string()),
+            e => e,
+        })
     }
+}
+
+/// The server's message in the answer of a statement that failed, `Code: 395. DB::Exception: …`: a compressed one
+/// that never began to arrive has the rows the server had ready before it.
+fn said(answer: &str) -> &str {
+    let begins = |at: &usize| answer[*at..].trim_start_matches("Code: ").trim_start_matches(|c: char| c.is_ascii_digit()).starts_with(". DB::");
+    answer.match_indices("Code: ").map(|(at, _)| at).find(begins).map_or(answer, |at| &answer[at..])
 }
 
 fn column(name: &str, source: impl Into<BoxError>) -> Error {
@@ -1667,6 +1677,9 @@ mod tests {
             assert_eq!(sound(&whole[..end]), if end == 5 { 4 } else { end.min(5) }, "{end}");
         }
         assert_eq!((cut_off(&whole).as_deref(), cut_off(&whole[..47]).as_deref(), cut_off(b"rows\r\n__exce")), (Some("Code: 395. DB::Exception: No."), Some("Code: 3…"), None));
+        // One whose rows never left the server.
+        assert_eq!(said("\u{1}\u{1}n\u{5}UInt8\u{0}Code: 1\u{1}Code: 395. DB::Exception: No. Code: 1. DB::Exception"), "Code: 395. DB::Exception: No. Code: 1. DB::Exception");
+        assert_eq!(said("Code: 516"), "Code: 516");
         // A text that holds the marker is the result's own, unless it ends the way an error does.
         let text = b"a\r\n__exception__\r\nrnywyenlaeqynhmu\r\nb";
         assert_eq!((sound(text), failure(text), failure(FAILED)), (1, None, None));
