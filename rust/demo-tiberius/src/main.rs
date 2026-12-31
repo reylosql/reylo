@@ -38,6 +38,10 @@ mod exactly {}
 #[sql("select :at::datetime2(3) as at, :total::decimal(6,2) as total, :old::datetime as old")]
 mod kept {}
 
+/// A time finer than the column's, which goes with every digit, so a row just before it isn't found.
+#[sql("select q.id from (values (1, cast('2026-01-02T12:00:00.003' as datetime))) as q (id, placed) where q.placed >= :from and q.placed < dateadd(hour, 1, :from)")]
+mod within_the_hour {}
+
 #[sql("select u.id, (select o.id, o.total, o.placed_at, o.receipt, o.ships_on from orders o where o.user_id = u.id order by o.id for json path) as orders from users u where u.id = @id")]
 mod with_orders {}
 
@@ -128,6 +132,10 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let kept = kept::Query { at: date(2026, 10, 20).at(23, 59, 59, 999_999_999), total: decimal("1.50"), old: date(2026, 10, 20).at(23, 59, 59, 999_999_999) }.run(&mut client).await?;
     assert_eq!((kept.at, kept.total, kept.old), (Some(date(2026, 10, 20).at(23, 59, 59, 999_000_000)), Some(decimal("1.50")), Some(date(2026, 10, 20).at(23, 59, 59, 997_000_000))));
+    for (nanoseconds, rows) in [(2_100_000, 1), (4_500_000, 0)] {
+        let found = within_the_hour::Query { from: date(2026, 1, 2).at(12, 0, 0, nanoseconds) }.run(&mut client).await?;
+        assert_eq!(found.into_iter().count(), rows);
+    }
     let refused = kept::Query { at: date(2026, 10, 20).at(0, 0, 0, 0), total: decimal("1.505"), old: date(2026, 10, 20).at(0, 0, 0, 0) }.run(&mut client).await.unwrap_err();
     assert_eq!(refused.to_string(), "the parameter total: it keeps 2 digits after the point, so 1.505 would be rounded");
 
