@@ -674,7 +674,7 @@ let user = reylo::sqlx::query!("select name from users where id = :id").run(&poo
 let user = reylo::tokio_postgres::query!("select name from users where id = :id").run(&client).await?;
 ```
 
-Without a name, the query fails to compile, and the error says which names to use. The attribute takes them too, as `#[reylo::sqlx::sql]` and `#[reylo::tokio_postgres::sql]`. Your `Cargo.toml` alone decides, whatever the rest of the workspace depends on.
+Without a name, the query fails to compile, and the error says which names to use. The attribute takes them too, as `#[reylo::sqlx::sql]` and `#[reylo::tokio_postgres::sql]`. Your crate's own `Cargo.toml` decides, not the rest of the workspace. If one of its features picks the driver, name the driver too.
 
 ### Data types
 

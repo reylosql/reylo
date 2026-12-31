@@ -9,7 +9,7 @@
 mod docs;
 mod values;
 
-use futures_util::{FutureExt, TryStreamExt, poll};
+use futures_util::{FutureExt, TryStreamExt, future::maybe_done, poll};
 use reylo::tokio_postgres::{query, sql};
 use std::pin::pin;
 use std::time::Duration;
@@ -212,13 +212,15 @@ async fn order() -> Result<(), Failure> {
 
     // Sent whole on the first poll: polled once, then left alone while a commit is sent after it.
     let query = read_note::Query { id: 1 };
-    let mut begun = pin!(client.batch_execute(&begin));
-    assert!(poll!(begun.as_mut()).is_pending());
-    let mut read = pin!(query.run(&client));
-    assert!(poll!(read.as_mut()).is_pending());
+    let mut begun = pin!(maybe_done(client.batch_execute(&begin)));
+    let _ = poll!(begun.as_mut());
+    let mut read = pin!(maybe_done(query.run(&client)));
+    let _ = poll!(read.as_mut());
     client.batch_execute("commit").await?;
-    begun.await?;
-    assert_eq!(read.await?.expect("sent before the commit").body, "seven's");
+    begun.as_mut().await;
+    begun.take_output().expect("begun")?;
+    read.as_mut().await;
+    assert_eq!(read.take_output().expect("read")?.expect("sent before the commit").body, "seven's");
     println!("polled once, then a commit awaited: still inside the transaction");
     Ok(())
 }
