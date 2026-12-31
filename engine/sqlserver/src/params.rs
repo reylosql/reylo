@@ -428,7 +428,7 @@ fn alone_at(statements: &[Statement]) -> HashSet<Location> {
     alone.locations
 }
 
-/// How a decimal parameter may be declared whose digits SQL Server can't tell. It describes one as a
+/// How a parameter in arithmetic may be declared, whose digits SQL Server can't tell. It describes one as a
 /// numeric(38,19), or as a money beside one.
 #[derive(Debug, Default, PartialEq)]
 pub struct Digits {
@@ -440,6 +440,9 @@ pub struct Digits {
     /// text longer than it has room for, so it is declared as described. A product's type has the other
     /// factor's room too (`isnull(price * (1 - @p), price)`), but its text still has its value's digits.
     pub kept: HashSet<String>,
+    /// Those in arithmetic whose type another value takes, in a product there or not. Beside an `int`, SQL
+    /// Server calls one an `int` too, and the other value loses its decimals.
+    pub guessed: HashSet<String>,
 }
 
 /// What a statement does with each parameter that decides its [`Digits`], by its own name and by that of
@@ -448,7 +451,7 @@ pub struct Digits {
 /// where a product with few digits would be wrong without an error, so each is taken for multiplied.
 pub fn digits(statements: Option<&[Statement]>, rewritten: &crate::lex::Rewritten) -> Digits {
     let Some(statements) = statements else {
-        return Digits { multiplied: rewritten.order.iter().cloned().collect(), kept: HashSet::new() };
+        return Digits { multiplied: rewritten.order.iter().cloned().collect(), ..Digits::default() };
     };
     // The rows an OUTPUT reads are the written table's, and no other's here.
     let tables = ["inserted", "deleted"].map(|rows| (rows.to_string(), HashSet::new())).into();
@@ -459,7 +462,8 @@ pub fn digits(statements: Option<&[Statement]>, rewritten: &crate::lex::Rewritte
     let parameters = |reached: HashSet<&Name>| -> HashSet<String> { rewritten.order.iter().enumerate().filter(|(i, _)| reached.contains(&(None, format!("@p_{}", i + 1)))).map(|(_, name)| name.clone()).collect() };
     let mut kept = parameters(flow.reached(&flow.written, true));
     kept.extend(parameters(flow.reached(&flow.lent, false)));
-    Digits { multiplied: parameters(flow.reached(&flow.multiplied, true)), kept }
+    let guessed = &parameters(flow.reached(&flow.computed, true)) & &parameters(flow.reached(&flow.taken, true));
+    Digits { multiplied: parameters(flow.reached(&flow.multiplied, true)), kept, guessed }
 }
 
 /// A parameter's or a column's name, lowercased, after its table's where it has one.
@@ -469,12 +473,15 @@ type Name = (Option<String>, String);
 struct Flow {
     /// Where a value stands alone, whose digits are no result's ([`standing_alone`]).
     alone: HashSet<Location>,
-    /// How many products are around what is visited, and around each cast that is.
+    /// How many products, and how much arithmetic, are around what is visited, and around each cast that is.
     products: usize,
-    casts: Vec<usize>,
-    /// The names in a product, or that divide.
+    arithmetic: usize,
+    casts: Vec<(usize, usize)>,
+    /// The names in a product, or that divide, and those in any arithmetic.
     multiplied: HashSet<Name>,
-    /// Those whose type another value takes, outside any product there, and those whose text is taken.
+    computed: HashSet<Name>,
+    /// Those whose type another value takes, those outside any product there, and those whose text is taken.
+    taken: HashSet<Name>,
     lent: HashSet<Name>,
     written: HashSet<Name>,
     /// Each column of a WITH, a derived table or a SELECT … INTO by its name, with its table and a name in
@@ -505,6 +512,15 @@ impl Flow {
 
     fn names(&self, e: &Expr) -> impl Iterator<Item = Name> {
         self.parts(e).into_iter().map(|p| p.name)
+    }
+
+    /// `other` takes the type of `value`, whose names' digits always leave room for one before the point.
+    fn take(&mut self, value: &Expr, other: &Expr) {
+        if !one_digit(other) {
+            let parts = self.parts(value);
+            self.lent.extend(parts.iter().filter(|p| !p.multiplied).map(|p| p.name.clone()));
+            self.taken.extend(parts.into_iter().map(|p| p.name));
+        }
     }
 
     /// The columns of a query read as a table, by the names the table gives them where it gives any.
@@ -606,26 +622,30 @@ impl Visitor for Flow {
     }
 
     fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
-        use sqlparser::ast::BinaryOperator::{Divide, Multiply};
+        use sqlparser::ast::BinaryOperator::{Divide, Minus, Modulo, Multiply, Plus};
         if let Some((value, ty)) = cast(e) {
             let ty = ty.to_string().to_lowercase();
             if ty.contains("char") || ty.contains("text") {
                 self.written.extend(self.names(value));
             }
-            self.casts.push(std::mem::take(&mut self.products));
+            self.casts.push((std::mem::take(&mut self.products), std::mem::take(&mut self.arithmetic)));
         }
+        self.arithmetic += usize::from(matches!(e, Expr::BinaryOp { op: Plus | Minus | Multiply | Divide | Modulo, .. }));
         match e {
             Expr::BinaryOp { op: Multiply, .. } => self.products += 1,
             Expr::BinaryOp { op: Divide, right, .. } => self.multiplied.extend(self.names(right)),
             Expr::Function(f) => match (crate::nulls::name_of(f).as_str(), crate::nulls::args(f).as_slice()) {
-                ("isnull", [value, other]) if !computed_from_parameters(value) && !one_digit(other) => self.lent.extend(self.parts(value).into_iter().filter(|p| !p.multiplied).map(|p| p.name)),
-                ("lag" | "lead", [value, _, other]) if !one_digit(other) => self.lent.extend(self.parts(value).into_iter().filter(|p| !p.multiplied).map(|p| p.name)),
+                ("isnull", [value, other]) if !computed_from_parameters(value) => self.take(value, other),
+                ("lag" | "lead", [value, _, other]) => self.take(value, other),
                 ("concat" | "concat_ws" | "string_agg", values) => values.iter().for_each(|value| self.written.extend(self.names(value))),
                 _ => {}
             },
             _ => {
-                if self.products > 0 {
-                    self.multiplied.extend(named(e).filter(|name| !stands_alone(name, &self.alone)).map(|(_, name)| name));
+                if let Some((_, name)) = named(e).filter(|name| self.arithmetic > 0 && !stands_alone(name, &self.alone)) {
+                    if self.products > 0 {
+                        self.multiplied.insert(name.clone());
+                    }
+                    self.computed.insert(name);
                 }
             }
         }
@@ -633,10 +653,12 @@ impl Visitor for Flow {
     }
 
     fn post_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+        use sqlparser::ast::BinaryOperator::{Divide, Minus, Modulo, Multiply, Plus};
         if cast(e).is_some() {
-            self.products = self.casts.pop().unwrap_or_default();
+            (self.products, self.arithmetic) = self.casts.pop().unwrap_or_default();
         }
-        self.products -= usize::from(matches!(e, Expr::BinaryOp { op: sqlparser::ast::BinaryOperator::Multiply, .. }));
+        self.products -= usize::from(matches!(e, Expr::BinaryOp { op: Multiply, .. }));
+        self.arithmetic -= usize::from(matches!(e, Expr::BinaryOp { op: Plus | Minus | Multiply | Divide | Modulo, .. }));
         ControlFlow::Continue(())
     }
 }
@@ -865,7 +887,7 @@ mod tests {
         use crate::lex::{lex, rewrite, Target};
         let read = |sql: &str| {
             let rewritten = rewrite(sql, &lex(sql, crate::dialect::Dialect::Sqlserver).unwrap(), Target::AtNumbered);
-            let Digits { multiplied, kept } = digits(crate::batch::parse(&rewritten.sql).as_deref(), &rewritten);
+            let Digits { multiplied, kept, .. } = digits(crate::batch::parse(&rewritten.sql).as_deref(), &rewritten);
             let list = |names: HashSet<String>| {
                 let mut names: Vec<_> = names.into_iter().collect();
                 names.sort();
@@ -904,6 +926,21 @@ mod tests {
         assert_eq!(both("merge t using (select 1 as id, :a as price) s on s.id = t.id when matched then update set price = s.price output inserted.price * 2;"), (String::new(), String::new()));
         assert_eq!(both("with p as (select :a as x, :b as y) select q.x * t.y from p as q cross join t"), ("a".into(), String::new()));
         assert_eq!(both("select convert(varchar(12), a + :a), concat('$', a * :b), cast(cast(a * :c as decimal(9, 2)) as nvarchar(12)) from t"), ("b c".into(), "a b".into()));
+    }
+
+    #[test]
+    fn a_parameter_in_arithmetic_may_be_called_what_another_value_is_not() {
+        use crate::lex::{lex, rewrite, Target};
+        let guessed = |sql: &str| {
+            let rewritten = rewrite(sql, &lex(sql, crate::dialect::Dialect::Sqlserver).unwrap(), Target::AtNumbered);
+            let mut names: Vec<_> = digits(crate::batch::parse(&rewritten.sql).as_deref(), &rewritten).guessed.into_iter().collect();
+            names.sort();
+            names.join(" ")
+        };
+        assert_eq!(guessed("select isnull(case when b = 1 then :a end, a) * b, isnull(b + :b, a), isnull(b * :c, a), lag(b - :d, 1, a) over (order by b) from t"), "a b c d");
+        assert_eq!(guessed("with p as (select isnull(case when b = 1 then :a end, a) as unit, b from t) select unit * b from p"), "a");
+        // The type is the other value's own, taken by none, or a cast's.
+        assert_eq!(guessed("select isnull(case when b = 1 then :a end, a), isnull(b * :b, 0), isnull(:c, a) * b, b * :d, isnull(cast(:e as decimal(9, 2)), a) * b from t"), "");
     }
 
     #[test]
