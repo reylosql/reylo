@@ -6,7 +6,7 @@ import (
 	"context"
 )
 
-const insertUserSQL = `insert into users (email, name, bio, role, balance) values (?, ?, ?, ?, ?)`
+const insertUserSQL = `insert into users (email, name, bio, role, balance) values (?, ?, ?, ?, ?) /*?*/`
 
 // InsertUserQuery is the statement in insert_user.sql, with its parameters.
 type InsertUserQuery struct {

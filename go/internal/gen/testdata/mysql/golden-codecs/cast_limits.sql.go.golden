@@ -12,7 +12,7 @@ import (
 	"github.com/shopspring/decimal"
 )
 
-const castLimitsSQL = `select CAST(? AS DECIMAL(6,2)) as total, CAST(? AS DATETIME(3)) as at, CAST(? AS DATETIME(6)) as bare, CAST(CAST(? AS CHAR) AS TIME(1)) as span`
+const castLimitsSQL = `select CAST(? AS DECIMAL(6,2)) as total, CAST(? AS DATETIME(3)) as at, CAST(? AS DATETIME(6)) as bare, CAST(CAST(? AS CHAR) AS TIME(1)) as span /*?*/`
 
 // CastLimitsQuery is the statement in cast_limits.sql, with its parameters.
 type CastLimitsQuery struct {

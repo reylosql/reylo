@@ -223,6 +223,8 @@ select id, name from users where id = $1 /*file='db%2Fget_user.sql'*/
 
 Set `sqlcommenter: false` in `.reylo.yaml` to leave it out.
 
+On MySQL, a statement with a decimal, float or time parameter also ends with `/*?*/`, whatever that setting. It has go-sql-driver/mysql prepare the statement even with `interpolateParams=true`. Written into the text, the value would be in quotes, and MySQL would compute with a double or compare it as text.
+
 ### Errors
 
 - **A value that can't be sent** is an error that names its parameter, and nothing runs: `insert_user.sql: parameter :profile: json: unsupported value: NaN`.

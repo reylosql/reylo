@@ -8,7 +8,7 @@ import (
 )
 
 const insertInvoiceSQL = `insert into invoices (id, total, discount, due, paid, sent_at, opened_at, seen_at)
-values (?, ?, ?, ?, ?, ?, ?, ?)`
+values (?, ?, ?, ?, ?, ?, ?, ?) /*?*/`
 
 // InsertInvoiceQuery is the statement in insert_invoice.sql, with its parameters.
 type InsertInvoiceQuery struct {

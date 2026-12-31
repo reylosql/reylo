@@ -385,14 +385,18 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 	}
 	if t.Kind == "union" && t.Label == "" && m.pkg.dialect == "mysql" {
 		var kinds []string
+		cast := "signed"
 		for _, one := range t.Members {
+			if one.Kind == "decimal" {
+				cast = "decimal(20, 2)"
+			}
 			if one.Unsigned {
 				kinds = append(kinds, one.Label+" unsigned")
 			} else {
 				kinds = append(kinds, one.Label)
 			}
 		}
-		return "", fmt.Errorf("%s is %s, by how MySQL runs the statement, and no Go type holds each: cast it to one, as cast(x as signed)", at.where, strings.Join(kinds, " or "))
+		return "", fmt.Errorf("%s is %s, by how MySQL runs the statement, and no Go type holds each: cast it to one, as cast(x as %s)", at.where, strings.Join(kinds, " or "), cast)
 	}
 	label := t.Label
 	if label == "" {
