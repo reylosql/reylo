@@ -157,7 +157,7 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     let both = deduced.iter().enumerate().find(|(i, d)| d.as_ref().is_some_and(|d| free(*i, d)) && digits.kept.contains(&rewritten.order[*i]));
     if let Some(p) = both.and_then(|(i, _)| lexed.placeholders.iter().find(|p| p.name == rewritten.order[i])) {
         let written = &sql[p.start..p.end];
-        let message = format!("SQL Server can't tell how many digits {written} has, and the result depends on it: {written} goes into a product or divides, and its type is also another value's, in isnull or lag, or its text is taken. Cast it to the digits it has, as in cast({written} as decimal(12, 4)).");
+        let message = format!("SQL Server can't tell how many digits {written} has, and the result depends on it: {written} goes into a product or divides, and its type is also another value's, in isnull or lag, or its text is taken. Cast each use to the digits it has, as in {written}::decimal(12, 4).");
         return refuse(vec![Diagnostic { message, start: p.start, length: p.end - p.start, code: 6, server_code: None }]);
     }
     let declared = declarations(&deduced).map_or(Value::Null, Value::from);

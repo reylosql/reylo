@@ -1071,6 +1071,7 @@ test("SQL Server: what is computed from a decimal parameter has the digits it ha
     assert.deepEqual(await on(db.pool).run(inserted, { id: 3, pct: "8.347" }), { cents: "158.55" });
     // One no product takes leaves room for the value isnull() gives its type to, and a money's text stays a money's.
     assert.equal(await text("either", "cast(isnull(case when id = 2 then :x end, amount) as decimal(18, 2))", { id: 1, x: "9.99" }), "146.34");
+    assert.equal(await text("discounted", "cast(isnull(amount * (1 - :pct), amount) as decimal(18, 3))", { id: 1, pct: "0.1" }), "131.706");
     assert.equal(await text("joined", "cast((select isnull(s.x, amount) from (select 1 as n) o left join (select :x as x) s on fx.id = 2) as decimal(18, 2)) + cast(unit * 0 as decimal(18, 2))", { id: 1, x: "9.99" }), "146.34");
     assert.equal(await text("plus", "concat('$', cash + :x)", { id: 1, x: "5.25" }), "$151.59");
     // Where a product takes that value, no digits serve both, so the statement says them.

@@ -437,12 +437,13 @@ pub struct Digits {
     pub multiplied: HashSet<String>,
     /// Those whose type is another value's too, as `isnull` gives its first argument's to its second, or
     /// whose text is taken. Its value's digits may leave the other no room before the point, or make the
-    /// text longer than it has room for, so it is declared as described.
+    /// text longer than it has room for, so it is declared as described. A product's type has the other
+    /// factor's room too (`isnull(price * (1 - @p), price)`), but its text still has its value's digits.
     pub kept: HashSet<String>,
 }
 
 /// What a statement does with each parameter that decides its [`Digits`], by its own name and by that of
-/// each column of a WITH or a derived table it is in, wherever a name is read. A cast has digits of its
+/// each column of a WITH or a derived table it is in, wherever one is read. A cast has digits of its
 /// own, so nothing goes through one. Nothing is known of a batch the parser can't read (`total *= @p`),
 /// where a product with few digits would be wrong without an error, so each is taken for multiplied.
 pub fn digits(statements: Option<&[Statement]>, rewritten: &crate::lex::Rewritten) -> Digits {
@@ -453,12 +454,14 @@ pub fn digits(statements: Option<&[Statement]>, rewritten: &crate::lex::Rewritte
     for statement in statements {
         let _ = statement.visit(&mut flow);
     }
-    let parameters = |names: &HashSet<String>| {
-        let reached = flow.reached(names);
-        rewritten.order.iter().enumerate().filter(|(i, _)| reached.contains(format!("@p_{}", i + 1).as_str())).map(|(_, name)| name.clone()).collect()
-    };
-    Digits { multiplied: parameters(&flow.multiplied), kept: parameters(&flow.kept) }
+    let parameters = |reached: HashSet<&Name>| -> HashSet<String> { rewritten.order.iter().enumerate().filter(|(i, _)| reached.contains(&(None, format!("@p_{}", i + 1)))).map(|(_, name)| name.clone()).collect() };
+    let mut kept = parameters(flow.reached(&flow.written, true));
+    kept.extend(parameters(flow.reached(&flow.lent, false)));
+    Digits { multiplied: parameters(flow.reached(&flow.multiplied, true)), kept }
 }
+
+/// A parameter's or a column's name, lowercased, after its table's where it has one.
+type Name = (Option<String>, String);
 
 #[derive(Default)]
 struct Flow {
@@ -467,25 +470,41 @@ struct Flow {
     /// How many products are around what is visited, and around each cast that is.
     products: usize,
     casts: Vec<usize>,
-    multiplied: HashSet<String>,
-    kept: HashSet<String>,
-    /// The names in each column of a WITH, a derived table or a SELECT … INTO, by the column's, and in those
-    /// with none here.
-    columns: HashMap<String, Vec<String>>,
-    unnamed: Vec<String>,
+    /// The names in a product, or that divide.
+    multiplied: HashSet<Name>,
+    /// Those whose type another value takes, outside any product there, and those whose text is taken.
+    lent: HashSet<Name>,
+    written: HashSet<Name>,
+    /// Each column of a WITH, a derived table or a SELECT … INTO by its name, with its table and a name in
+    /// it, and those with no name here.
+    columns: HashMap<String, Vec<(Option<String>, Part)>>,
+    unnamed: Vec<Part>,
     /// Whether a table gives other names to the columns of a `*`, so that any may be under any name.
     renamed: bool,
+    /// The tables each name in a FROM stands for.
+    tables: HashMap<String, HashSet<String>>,
+}
+
+/// A name in an expression, and whether a product there takes it.
+#[derive(Clone)]
+struct Part {
+    name: Name,
+    multiplied: bool,
 }
 
 impl Flow {
-    fn names(&self, e: &Expr) -> Vec<String> {
-        let mut names = Names { alone: &self.alone, casts: 0, found: Vec::new() };
-        let _ = e.visit(&mut names);
-        names.found
+    fn parts(&self, e: &Expr) -> Vec<Part> {
+        let mut parts = Parts { alone: &self.alone, products: 0, casts: 0, divisors: HashSet::new(), found: Vec::new() };
+        let _ = e.visit(&mut parts);
+        parts.found
+    }
+
+    fn names(&self, e: &Expr) -> impl Iterator<Item = Name> {
+        self.parts(e).into_iter().map(|p| p.name)
     }
 
     /// The columns of a query read as a table, by the names the table gives them where it gives any.
-    fn read(&mut self, body: &SetExpr, given: Option<&[TableAliasColumnDef]>) {
+    fn read(&mut self, table: Option<&str>, body: &SetExpr, given: Option<&[TableAliasColumnDef]>) {
         let place = |i: usize| given.and_then(|names| names.get(i)).map(|c| c.name.value.to_lowercase());
         match body {
             SetExpr::Select(select) => {
@@ -495,40 +514,50 @@ impl Flow {
                 for (i, item) in select.projection.iter().enumerate() {
                     let (e, own) = match item {
                         SelectItem::ExprWithAlias { expr, alias } => (expr, Some(alias.value.to_lowercase())),
-                        SelectItem::UnnamedExpr(e) => (e, named(e).map(|(_, name)| name).filter(|name| !name.starts_with('@'))),
+                        SelectItem::UnnamedExpr(e) => (e, named(e).map(|(_, (_, name))| name).filter(|name| !name.starts_with('@'))),
                         _ => continue,
                     };
                     let column = if given.is_some() { place(i).filter(|_| counted) } else { own };
-                    self.column(column, e);
+                    self.column(table, column, e);
                 }
             }
-            SetExpr::Values(values) => values.rows.iter().for_each(|row| row.content.iter().enumerate().for_each(|(i, e)| self.column(place(i), e))),
+            SetExpr::Values(values) => values.rows.iter().for_each(|row| row.content.iter().enumerate().for_each(|(i, e)| self.column(table, place(i), e))),
             SetExpr::SetOperation { left, right, .. } => {
-                self.read(left, given);
+                self.read(table, left, given);
                 // Its columns have the names of the left's.
-                self.read(right, Some(given.unwrap_or_default()));
+                self.read(table, right, Some(given.unwrap_or_default()));
             }
-            SetExpr::Query(q) => self.read(&q.body, given),
+            SetExpr::Query(q) => self.read(table, &q.body, given),
             _ => {}
         }
     }
 
-    fn column(&mut self, name: Option<String>, e: &Expr) {
-        let names = self.names(e);
+    fn column(&mut self, table: Option<&str>, name: Option<String>, e: &Expr) {
+        let parts = self.parts(e);
         match name {
-            Some(name) => self.columns.entry(name).or_default().extend(names),
-            None => self.unnamed.extend(names),
+            Some(name) => self.columns.entry(name).or_default().extend(parts.into_iter().map(|p| (table.map(str::to_string), p))),
+            None => self.unnamed.extend(parts),
         }
     }
 
-    /// Each name a value read by one of `names` may be computed from.
-    fn reached<'a>(&'a self, names: &'a HashSet<String>) -> HashSet<&'a str> {
-        let mut reached: HashSet<&str> = HashSet::new();
-        let renamed = self.columns.values().flatten().filter(|_| self.renamed);
-        let mut next: Vec<&String> = if names.is_empty() { Vec::new() } else { names.iter().chain(&self.unnamed).chain(renamed).collect() };
+    /// Each name a value read by one of `names` may be computed from, through the products of the columns it
+    /// is read from or not.
+    fn reached<'a>(&'a self, names: &'a HashSet<Name>, products: bool) -> HashSet<&'a Name> {
+        let mut reached = HashSet::new();
+        if names.is_empty() {
+            return reached;
+        }
+        let through = |p: &&Part| products || !p.multiplied;
+        let anywhere = self.columns.values().flatten().filter(|_| self.renamed).map(|(_, p)| p).chain(&self.unnamed);
+        let mut next: Vec<&Name> = names.iter().chain(anywhere.filter(through).map(|p| &p.name)).collect();
         while let Some(name) = next.pop() {
             if reached.insert(name) {
-                next.extend(self.columns.get(name).into_iter().flatten());
+                let (table, column) = name;
+                let of = |t: &Option<String>| match (table.as_ref().and_then(|table| self.tables.get(table)), t) {
+                    (Some(tables), Some(t)) => tables.contains(t),
+                    _ => true,
+                };
+                next.extend(self.columns.get(column).into_iter().flatten().filter(|(t, _)| of(t)).map(|(_, p)| p).filter(through).map(|p| &p.name));
             }
         }
         reached
@@ -541,7 +570,7 @@ impl Visitor for Flow {
     fn pre_visit_statement(&mut self, s: &Statement) -> ControlFlow<()> {
         if let Statement::Query(q) = s {
             if makes_a_table(&q.body) {
-                self.read(&q.body, None);
+                self.read(None, &q.body, None);
             }
         }
         ControlFlow::Continue(())
@@ -549,14 +578,24 @@ impl Visitor for Flow {
 
     fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
         for cte in q.with.iter().flat_map(|with| &with.cte_tables) {
-            self.read(&cte.query.body, given(Some(&cte.alias)));
+            self.read(Some(&cte.alias.name.value.to_lowercase()), &cte.query.body, given(Some(&cte.alias)));
         }
         ControlFlow::Continue(())
     }
 
     fn pre_visit_table_factor(&mut self, t: &TableFactor) -> ControlFlow<()> {
-        if let TableFactor::Derived { subquery, alias, .. } = t {
-            self.read(&subquery.body, given(alias.as_ref()));
+        let (table, alias) = match t {
+            TableFactor::Derived { subquery, alias, .. } => {
+                let table = alias.as_ref().map(|a| a.name.value.to_lowercase());
+                self.read(table.as_deref(), &subquery.body, given(alias.as_ref()));
+                (table, alias)
+            }
+            TableFactor::Table { name, alias, .. } => (name.0.last().and_then(ObjectNamePart::as_ident).map(|name| name.value.to_lowercase()), alias),
+            _ => return ControlFlow::Continue(()),
+        };
+        if let Some(table) = table {
+            let name = alias.as_ref().map_or_else(|| table.clone(), |a| a.name.value.to_lowercase());
+            self.tables.entry(name).or_default().insert(table);
         }
         ControlFlow::Continue(())
     }
@@ -566,7 +605,7 @@ impl Visitor for Flow {
         if let Some((value, ty)) = cast(e) {
             let ty = ty.to_string().to_lowercase();
             if ty.contains("char") || ty.contains("text") {
-                self.kept.extend(self.names(value));
+                self.written.extend(self.names(value));
             }
             self.casts.push(std::mem::take(&mut self.products));
         }
@@ -574,14 +613,14 @@ impl Visitor for Flow {
             Expr::BinaryOp { op: Multiply, .. } => self.products += 1,
             Expr::BinaryOp { op: Divide, right, .. } => self.multiplied.extend(self.names(right)),
             Expr::Function(f) => match (crate::nulls::name_of(f).as_str(), crate::nulls::args(f).as_slice()) {
-                ("isnull", [value, other]) if !computed_from_parameters(value) && !one_digit(other) => self.kept.extend(self.names(value)),
-                ("lag" | "lead", [value, _, other]) if !one_digit(other) => self.kept.extend(self.names(value)),
-                ("concat" | "concat_ws" | "string_agg", values) => values.iter().for_each(|value| self.kept.extend(self.names(value))),
+                ("isnull", [value, other]) if !computed_from_parameters(value) && !one_digit(other) => self.lent.extend(self.parts(value).into_iter().filter(|p| !p.multiplied).map(|p| p.name)),
+                ("lag" | "lead", [value, _, other]) if !one_digit(other) => self.lent.extend(self.parts(value).into_iter().filter(|p| !p.multiplied).map(|p| p.name)),
+                ("concat" | "concat_ws" | "string_agg", values) => values.iter().for_each(|value| self.written.extend(self.names(value))),
                 _ => {}
             },
             _ => {
-                if let Some((_, name)) = named(e).filter(|(at, _)| self.products > 0 && !self.alone.contains(at)) {
-                    self.multiplied.insert(name);
+                if self.products > 0 {
+                    self.multiplied.extend(named(e).filter(|name| !stands_alone(name, &self.alone)).map(|(_, name)| name));
                 }
             }
         }
@@ -598,25 +637,47 @@ impl Visitor for Flow {
 }
 
 /// The names in an expression, outside its casts, whose digits may be the result's.
-struct Names<'a> {
+struct Parts<'a> {
     alone: &'a HashSet<Location>,
+    products: usize,
     casts: usize,
-    found: Vec<String>,
+    /// Where each name in a divisor is.
+    divisors: HashSet<Location>,
+    found: Vec<Part>,
 }
 
-impl Visitor for Names<'_> {
+impl Visitor for Parts<'_> {
     type Break = ();
 
     fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+        use sqlparser::ast::BinaryOperator::{Divide, Multiply};
         self.casts += usize::from(cast(e).is_some());
-        self.found.extend(named(e).filter(|(at, _)| self.casts == 0 && !self.alone.contains(at)).map(|(_, name)| name));
+        match e {
+            Expr::BinaryOp { op: Multiply, .. } => self.products += 1,
+            Expr::BinaryOp { op: Divide, right, .. } => {
+                let _ = sqlparser::ast::visit_expressions(right.as_ref(), |e| {
+                    self.divisors.extend(named(e).map(|(at, _)| at));
+                    ControlFlow::<()>::Continue(())
+                });
+            }
+            _ => {}
+        }
+        if let Some(name) = named(e).filter(|name| self.casts == 0 && !stands_alone(name, self.alone)) {
+            self.found.push(Part { multiplied: self.products > 0 || self.divisors.contains(&name.0), name: name.1 });
+        }
         ControlFlow::Continue(())
     }
 
     fn post_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
         self.casts -= usize::from(cast(e).is_some());
+        self.products -= usize::from(matches!(e, Expr::BinaryOp { op: sqlparser::ast::BinaryOperator::Multiply, .. }));
         ControlFlow::Continue(())
     }
+}
+
+/// Whether a parameter's value stands alone there. A column's is read for what it is made of all the same.
+fn stands_alone((at, (_, name)): &(Location, Name), alone: &HashSet<Location>) -> bool {
+    name.starts_with('@') && alone.contains(at)
 }
 
 /// The names a table gives its columns, where it gives any.
@@ -624,14 +685,14 @@ fn given(alias: Option<&TableAlias>) -> Option<&[TableAliasColumnDef]> {
     alias.map(|a| a.columns.as_slice()).filter(|columns| !columns.is_empty())
 }
 
-/// A parameter's or a column's name, lowercased and without its table, and where it is.
-fn named(e: &Expr) -> Option<(Location, String)> {
-    let name = match e {
-        Expr::Identifier(name) => name,
-        Expr::CompoundIdentifier(parts) => parts.last()?,
+/// The name an expression is, and where it is.
+fn named(e: &Expr) -> Option<(Location, Name)> {
+    let (table, name) = match e {
+        Expr::Identifier(name) => (None, name),
+        Expr::CompoundIdentifier(parts) => (parts.iter().rev().nth(1).map(|table| table.value.to_lowercase()), parts.last()?),
         _ => return None,
     };
-    Some((name.span.start, name.value.to_lowercase()))
+    Some((name.span.start, (table, name.value.to_lowercase())))
 }
 
 fn cast(e: &Expr) -> Option<(&Expr, &DataType)> {
@@ -815,6 +876,12 @@ mod tests {
         assert_eq!(both("select isnull(case when b = 1 then :a / 100.0 end, (0)) * a, isnull(:b, c) * a, isnull(a * :c, 1.0) from t"), ("a b c".into(), String::new()));
         assert_eq!(both("select isnull(s.p, a), a * b from t left join (select 7 as id, :a as p) s on s.id = t.id"), (String::new(), "a".into()));
         assert_eq!(both("select isnull(s.p, a) * b, lag(case when b = 1 then :b end, 1, a) over (order by b) from t left join (select 7 as id, :a as p) s on s.id = t.id"), ("a".into(), "a b".into()));
+        // A product has the other factor's room, but as much text as the value makes.
+        assert_eq!(both("select isnull(a * (1 - :a), a), isnull(b / :b, a), isnull(p.x, a) from t cross join (select a * :c as x from t) p"), ("a b c".into(), String::new()));
+        assert_eq!(both("with p as (select a + :a as total, a * :b as net from t) select convert(varchar(12), total), total * 2, concat('$', p.net) from p"), ("a b".into(), "a b".into()));
+        // A name with its table is that table's alone.
+        assert_eq!(both("select isnull(s.price, t.price), t.price * t.qty from t left join (select :a as price) s on 1 = 1"), (String::new(), "a".into()));
+        assert_eq!(both("with p as (select :a as x, :b as y) select q.x * t.y from p as q cross join t"), ("a".into(), String::new()));
         assert_eq!(both("select convert(varchar(12), a + :a), concat('$', a * :b), cast(cast(a * :c as decimal(9, 2)) as nvarchar(12)) from t"), ("b c".into(), "a b".into()));
     }
 
