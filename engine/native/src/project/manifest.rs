@@ -1,37 +1,61 @@
-//! A Rust crate's own manifest, as Cargo reads it: what it turns on in `reylo`, which Cargo builds once for every
-//! crate of a build, with the features of them all.
+//! A Rust crate's own manifest: what it turns on in `reylo`, which Cargo builds once for every crate of a build, with
+//! the features of them all.
 
-use serde_json::Value;
-use std::path::{Path, PathBuf};
+use serde_json::{json, Value};
+use std::path::{Component, Path, PathBuf};
+
+/// What the package at `manifest` says of its dependencies and features, in the form of `cargo metadata`, and the
+/// manifests that say so: its own, and its workspace's where it takes a dependency from there. Cargo isn't asked, as
+/// it refuses to describe some of the packages it builds, such as one vendored in a workspace's directory.
+pub fn read(manifest: &Path) -> Option<(Value, Vec<PathBuf>)> {
+    let table = |path: &Path| toml::from_str::<Value>(&std::fs::read_to_string(path).ok()?).ok();
+    let own = table(manifest).filter(|own| own["package"].is_object())?;
+    // A path with `..` in it doesn't name the directories above the file.
+    let manifest = if manifest.components().any(|part| part == Component::ParentDir) { manifest.canonicalize() } else { std::path::absolute(manifest) }.ok()?;
+    // Its workspace is its own, the one it names, or the nearest above it.
+    let workspace = std::cell::LazyCell::new(|| {
+        let dir = manifest.parent()?;
+        let rooted = |path: PathBuf| table(&path).filter(|root| root["workspace"].is_object()).map(|root| (path, root));
+        match own["package"]["workspace"].as_str() {
+            Some(root) => rooted(dir.join(root).join("Cargo.toml")),
+            None => dir.ancestors().find_map(|dir| rooted(dir.join("Cargo.toml"))),
+        }
+    });
+    let mut dependencies = Vec::new();
+    let mut root = None;
+    let targets = own["target"].as_object().into_iter().flatten().map(|(target, tables)| (Some(target), tables));
+    for (target, tables) in std::iter::once((None, &own)).chain(targets) {
+        for (kind, names) in [(None, ["dependencies"; 2]), (Some("dev"), ["dev-dependencies", "dev_dependencies"]), (Some("build"), ["build-dependencies", "build_dependencies"])] {
+            for (key, given) in names.iter().find_map(|name| tables[name].as_object()).into_iter().flatten() {
+                let shared = if given["workspace"] == true {
+                    let (path, workspace) = workspace.as_ref()?;
+                    root = Some(path.clone()).filter(|path| *path != manifest);
+                    Some(workspace["workspace"]["dependencies"].get(key)?)
+                } else {
+                    None
+                };
+                let both = || shared.into_iter().chain([given]);
+                let name = both().find_map(|of| of["package"].as_str()).unwrap_or(key);
+                let features: Vec<&Value> = both().filter_map(|of| of["features"].as_array()).flatten().collect();
+                // A member may turn on the default features its workspace leaves off, and not the other way around.
+                let defaults = |of: &Value| of.get("default-features").or(of.get("default_features")).and_then(Value::as_bool);
+                let defaults = shared.map_or(defaults(given) != Some(false), |shared| defaults(shared) != Some(false) || defaults(given) == Some(true));
+                dependencies.push(json!({ "name": name, "rename": (name != key).then_some(key), "kind": kind, "target": target, "uses_default_features": defaults, "features": features }));
+            }
+        }
+    }
+    let package = json!({ "manifest_path": manifest, "dependencies": dependencies, "features": own["features"] });
+    Some((package, std::iter::once(manifest.clone()).chain(root).collect()))
+}
+
+/// The manifest of the package a macro is expanded in, whose directory is `package`: a script of one file is its own.
+pub fn compiled(package: &Path) -> PathBuf {
+    std::env::var_os("CARGO_MANIFEST_PATH").map(PathBuf::from).filter(|path| path.parent() == Some(package)).unwrap_or_else(|| package.join("Cargo.toml"))
+}
 
 /// `cargo metadata` of the workspace `manifest` is in, without its dependencies' own: the cargo
 /// running a build script, else the one on the PATH.
 pub fn cargo_metadata(manifest: &Path) -> Option<Value> {
-    metadata(manifest).or_else(|| outside(manifest))
-}
-
-/// The metadata of a package that lies in a workspace's directory and is no member of it, such as a vendored one, which
-/// Cargo builds and refuses to describe there: read through a link from a directory with no workspace above it.
-#[cfg(unix)]
-fn outside(manifest: &Path) -> Option<Value> {
-    use std::hash::{Hash, Hasher};
-    let package = manifest.parent()?.canonicalize().ok()?;
-    let mut name = std::hash::DefaultHasher::new();
-    (&package, std::process::id(), std::thread::current().id()).hash(&mut name);
-    let link = std::env::temp_dir().join(format!("reylo-package-{:016x}", name.finish()));
-    std::os::unix::fs::symlink(&package, &link).ok()?;
-    let read = metadata(&link.join("Cargo.toml"));
-    let _ = std::fs::remove_file(&link);
-    // By its own path, since the link is gone.
-    serde_json::from_str(&read?.to_string().replace(link.to_str()?, package.to_str()?)).ok()
-}
-
-#[cfg(not(unix))]
-fn outside(_: &Path) -> Option<Value> {
-    None
-}
-
-fn metadata(manifest: &Path) -> Option<Value> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let output = std::process::Command::new(cargo).args(["metadata", "--no-deps", "--format-version", "1", "--offline", "--manifest-path"]).arg(manifest).stderr(std::process::Stdio::null()).output().ok()?;
     output.status.success().then(|| serde_json::from_slice(&output.stdout).ok()).flatten()
@@ -43,11 +67,9 @@ pub fn package_in<'m>(metadata: &'m Value, manifest: &Path) -> Option<&'m Value>
     metadata["packages"].as_array().into_iter().flatten().find(|p| p["manifest_path"].as_str().is_some_and(same))
 }
 
-/// The manifests that say what the package at `manifest` depends on: its own, and its workspace's.
-pub fn manifests(metadata: &Value, manifest: &Path) -> Vec<PathBuf> {
-    let root = metadata["workspace_root"].as_str().map(|root| Path::new(root).join("Cargo.toml"));
-    let root = root.filter(|root| root.is_file() && root.canonicalize().ok() != manifest.canonicalize().ok());
-    std::iter::once(manifest.to_path_buf()).chain(root).collect()
+/// Whether a build that has one of `reylo` has them all: those for some targets alone are for the same ones.
+pub fn together(reylo: &[&Value]) -> bool {
+    reylo.iter().all(|dependency| dependency["target"] == reylo[0]["target"])
 }
 
 /// The features the package `own` turns on in its dependencies `reylo`. In its build script those its features
@@ -103,14 +125,24 @@ pub fn forwarded<'v>(own: &'v Value, reylo: &[&Value]) -> Vec<&'v str> {
 /// may be anywhere, Cargo's own word goes first: it names a build script's crate, and gives a test and a bench a
 /// directory for their files.
 pub fn place(package: &Path, file: Option<&Path>) -> Option<String> {
-    if std::env::var("CARGO_CRATE_NAME").is_ok_and(|name| name.starts_with("build_script_")) {
+    let named = |variable: &str| std::env::var(variable).ok();
+    let krate = named("CARGO_CRATE_NAME").unwrap_or_default();
+    let is = |name: &str| name.replace('-', "_") == krate;
+    // A library or a binary may have a build script's name, or a test's.
+    let own = named("CARGO_BIN_NAME").is_some() || named("CARGO_PKG_NAME").is_some_and(|name| is(&name));
+    if krate.starts_with("build_script_") && !own {
         return Some("build.rs".into());
     }
-    if std::env::var_os("CARGO_TARGET_TMPDIR").is_some() {
+    if named("CARGO_TARGET_TMPDIR").is_some() {
         return Some("tests".into());
     }
+    let Some(file) = file else {
+        // An editor names no file: a test, a bench or an example is a crate named for its own.
+        let holds = |dir: &&str| std::fs::read_dir(package.join(dir)).is_ok_and(|files| files.flatten().any(|file| file.path().file_stem().is_some_and(|name| is(&name.to_string_lossy()))));
+        return ["tests", "benches", "examples"].into_iter().filter(|_| !own).find(holds).map(String::from);
+    };
     let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    real(file?).strip_prefix(real(package)).ok()?.iter().next()?.to_str().map(String::from)
+    real(file).strip_prefix(real(package)).ok()?.iter().next()?.to_str().map(String::from)
 }
 
 /// A driver Reylo's queries run on.
@@ -160,7 +192,7 @@ impl Drivers {
         let code = if code.is_empty() { development.clone() } else { code };
         let has_sqlx = |kinds: &[Value]| dependencies.iter().any(|d| d["name"] == "sqlx" && kinds.contains(&d["kind"]));
         let asks = |reylo: &[&Value], has_sqlx: bool| {
-            let everywhere: Vec<&Value> = reylo.iter().copied().filter(|d| !d["target"].is_string()).collect();
+            let everywhere: Vec<&Value> = reylo.iter().copied().filter(|d| !d["target"].is_string() || together(reylo)).collect();
             let on = features(own, false, &everywhere);
             let may = [features(own, false, reylo), forwarded(own, reylo)].concat();
             let by_default = reylo.iter().any(|d| d["uses_default_features"] != false) || on.contains(&"default");
@@ -231,10 +263,80 @@ mod tests {
         ] {
             assert_eq!(only(&own(dependencies.clone(), features.clone()), "src/main.rs"), driver, "{dependencies:?} {features}");
         }
-        // One on some build targets alone may be off here.
-        let windows = json!({ "name": "reylo", "kind": null, "uses_default_features": false, "features": [tokio], "target": "cfg(windows)" });
-        assert_eq!(only(&own(vec![reylo(true, &[]), sqlx.clone(), windows], json!({})), "src/main.rs"), None);
+        // One on some build targets alone may be off here, but where the code has no other.
+        let windows = |defaults: bool| json!({ "name": "reylo", "kind": null, "uses_default_features": defaults, "features": [tokio], "target": "cfg(windows)" });
+        assert_eq!(only(&own(vec![reylo(true, &[]), sqlx.clone(), windows(false)], json!({})), "src/main.rs"), None);
+        assert_eq!(only(&own(vec![windows(true)], json!({})), "src/main.rs"), Some(Driver::TokioPostgres));
         assert_eq!(only(&json!(null), "src/main.rs"), None);
+    }
+
+    /// The dependencies and features a package's metadata names, in one order.
+    fn said(own: &Value) -> (Vec<String>, Value) {
+        let mut dependencies: Vec<String> = own["dependencies"].as_array().unwrap().iter().map(|d| {
+            let mut features: Vec<&str> = d["features"].as_array().unwrap().iter().filter_map(Value::as_str).collect();
+            features.sort();
+            features.dedup();
+            format!("{} {} {} {} {} {features:?}", d["name"], d["rename"], d["kind"], d["target"], d["uses_default_features"])
+        }).collect();
+        dependencies.sort();
+        (dependencies, own["features"].clone())
+    }
+
+    #[test]
+    fn a_manifest_is_read_as_cargo_reads_it() {
+        let dir = std::env::temp_dir().canonicalize().unwrap().join(format!("reylo-manifest-{}", std::process::id()));
+        let write = |path: &str, text: &str| {
+            std::fs::create_dir_all(dir.join(path).join("src")).unwrap();
+            std::fs::write(dir.join(path).join("src/lib.rs"), "").unwrap();
+            std::fs::write(dir.join(path).join("Cargo.toml"), text).unwrap();
+        };
+        let package = |name: &str, rest: &str| format!("[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2021\"\n{rest}");
+        write("", "[workspace]\nmembers = [\"every\", \"named\"]\n[workspace.dependencies]\nreylo = { version = \"0\", features = [\"chrono\"] }\nplain = \"1\"\nbare = { version = \"1\", default-features = false }\nold = { version = \"1\", default_features = false }\nalias = { package = \"reylo\", version = \"0\" }\n");
+        write("every", &package("every", r#"
+[features]
+default = ["db"]
+db = ["reylo/uuid"]
+[dependencies]
+reylo = { workspace = true, features = ["tokio_postgres_0_7"] }
+plain = { workspace = true, default-features = false }
+bare = { workspace = true, default-features = true }
+old.workspace = true
+alias.workspace = true
+text = "1"
+off = { version = "1", default-features = false }
+[dependencies.renamed]
+package = "reylo"
+version = "0"
+features = ["jiff"]
+[dev-dependencies]
+bare.workspace = true
+[build-dependencies]
+reylo = "0"
+[target.'cfg(windows)'.dependencies]
+reylo = { version = "0", features = ["time"] }
+[target.x86_64-unknown-linux-gnu.dev-dependencies]
+plain.workspace = true
+"#));
+        write("named", &package("named", "workspace = \"..\"\n[dependencies]\nreylo.workspace = true\n"));
+        for (name, manifests) in [("every", 2), ("named", 2)] {
+            let manifest = dir.join(name).join("Cargo.toml");
+            let (own, by) = read(&manifest).unwrap();
+            let cargo = cargo_metadata(&manifest).unwrap();
+            let cargo = said(package_in(&cargo, &manifest).unwrap());
+            assert_eq!(said(&own).0, cargo.0, "{name}");
+            assert!(own["features"].as_object().into_iter().flatten().all(|(feature, on)| cargo.1[feature] == *on), "{name}");
+            assert_eq!(by.len(), manifests, "{name}");
+        }
+        // What cargo won't describe: a package no member of the workspace it is in, one of whose members isn't here.
+        write("", "[workspace]\nmembers = [\"gone\"]\n[workspace.dependencies]\nreylo = { version = \"0\", features = [\"tokio_postgres_0_7\"] }\n");
+        write("vendored", &package("vendored", "[dependencies]\nreylo.workspace = true\n"));
+        let manifest = dir.join("vendored/Cargo.toml");
+        assert!(cargo_metadata(&manifest).is_none());
+        let (own, by) = read(&manifest).unwrap();
+        assert_eq!(only(&own, "src/lib.rs"), Some(Driver::TokioPostgres));
+        assert_eq!(by, [manifest, dir.join("Cargo.toml")]);
+        assert!(read(&dir.join("Cargo.toml")).is_none() && read(&dir.join("none/Cargo.toml")).is_none());
+        std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]

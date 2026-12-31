@@ -17,7 +17,7 @@ default = ["generate", "postgres"]
 # A statement's analysis, read from the project's database or from reylo/.cache/: the project file and
 # the cache. Each database's engine and client come with the feature of its name, as `reylo`'s
 # features of the same names.
-analyze = ["dep:reylo-engine", "dep:sha2", "dep:tokio"]
+analyze = ["dep:reylo-engine", "reylo-engine/manifest", "dep:sha2", "dep:tokio"]
 postgres = ["analyze", "reylo-engine/postgres", "dep:tokio-postgres"]
 mysql = ["analyze", "reylo-engine/mysql", "dep:mysql_async"]
 sqlite = ["analyze", "reylo-engine/sqlite", "dep:rusqlite"]
