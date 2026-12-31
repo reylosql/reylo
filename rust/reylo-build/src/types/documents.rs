@@ -44,6 +44,10 @@ impl Shape {
                 let inner = s.reader();
                 quote!(#document::List<#inner>)
             }
+            Shape::Nested(s) => {
+                let inner = s.reader();
+                quote!(#document::List<#document::Nested<#inner>>)
+            }
         }
     }
 
@@ -89,7 +93,11 @@ impl Types {
                 Ok(if null { Shape::Option(Box::new(shape)) } else { shape })
             }
             Kind::Union(u) if t.label.is_none() => self.one_of(&u.members, t, place),
-            Kind::Array(a) if self.plain_array(t) => Ok(Shape::Vec(Box::new(self.slot(&a.element.ty, a.element.nullable, &place.item())?))),
+            Kind::Array(a) if self.plain_array(t) => {
+                let element = Box::new(self.slot(&a.element.ty, a.element.nullable, &place.item())?);
+                // JSON writes an element that is a whole array as it does a list of the next dimension.
+                Ok(if self.nests(t) && !self.of_whole_arrays(t) { Shape::Nested(element) } else { Shape::Vec(element) })
+            }
             Kind::Tuple(tuple) => self.tuple(tuple, t, place),
             Kind::Struct(s) if !(postgres && postgres_text_in_json(t)) => self.object(t, s, place),
             Kind::Map(m) if t.label.is_none() => {
@@ -197,12 +205,8 @@ impl Types {
         let ident = self.name_at(place, "Object");
         let fields = s.fields.iter().zip(&idents).zip(&shapes).map(|((f, field), shape)| {
             let (key, ty) = (&f.name, shape.ty());
-            // A key the object may leave out reads as None, and None leaves it out.
-            let (ty, left_out) = match (f.optional, shape) {
-                (true, Shape::Option(_)) => (ty, quote!(, skip_serializing_if = "::core::option::Option::is_none")),
-                (true, _) => (quote!(::core::option::Option<#ty>), quote!(, skip_serializing_if = "::core::option::Option::is_none")),
-                (false, _) => (ty, quote!()),
-            };
+            // A key the object may leave out reads as None, and None leaves it out. One that is null is there.
+            let (ty, left_out) = if f.optional { (quote!(::core::option::Option<#ty>), quote!(, skip_serializing_if = "::core::option::Option::is_none")) } else { (ty, quote!()) };
             let attribute = self.serialize.then(|| quote!(#[serde(rename = #key #left_out)]));
             let docs = names::docs(f.comment.as_deref());
             quote!(#docs #attribute pub #field: #ty)
@@ -263,11 +267,7 @@ impl Types {
         let locals: Vec<_> = (0..fields.len()).map(|i| format_ident!("__f_{i}")).collect();
         let reads = fields.iter().zip(&locals).zip(shapes).map(|((f, local), shape)| {
             let (key, reader) = (&f.name, shape.reader());
-            let value = quote!(json.value::<#db, #reader>(#key)?);
-            match (f.optional, shape) {
-                (true, Shape::Option(_)) => quote!(#key => #local = #value),
-                _ => quote!(#key => #local = ::core::option::Option::Some(#value)),
-            }
+            quote!(#key => #local = ::core::option::Option::Some(json.value::<#db, #reader>(#key)?))
         });
         let held = fields.iter().zip(&locals).zip(idents).map(|((f, local), field)| {
             let key = &f.name;
@@ -303,7 +303,8 @@ impl Types {
                 return self.value(&Kind::Tuple(TupleType { elements, optional_elements: vec![], rest: None }).into(), place, Use::Inside);
             }
             let Slot { ty, nullable } = merged(lists.iter().flatten());
-            return Ok(Shape::Vec(Box::new(self.slot(&ty, nullable, &place.item())?)));
+            let element = Box::new(self.slot(&ty, nullable, &place.item())?);
+            return Ok(if members.iter().all(|m| self.nests(m) && !self.of_whole_arrays(m)) { Shape::Nested(element) } else { Shape::Vec(element) });
         }
         if let Some(objects) = members.iter().map(|m| self.fields(m)).collect::<Option<Vec<_>>>() {
             let mut fields: Vec<Field> = Vec::new();
@@ -506,12 +507,12 @@ mod tests {
         assert!(items.contains(r#""at-utc"=>__f_1=Option::Some(json.value::<sqlx::Postgres,Maybe<Scalar<chrono::NaiveDate>>>("at-utc")?)"#), "{items}");
         assert!(items.contains(r#"Ok(Doc{id:json.held(__f_0,"id")?,at_utc:json.held(__f_1,"at-utc")?,})"#), "{items}");
         assert!(items.contains("#[derive(::core::cmp::PartialEq)]"), "{items}");
-        // One that may be left out is an Option, whether or not it may be null too.
+        // One that may be left out is an Option, of an Option where it may be null too.
         let mut fields = vec![Field::new("a", Type::string(), false), Field::new("b", Type::string(), true)];
         fields.iter_mut().for_each(|f| f.optional = true);
         fields[0].comment = Some("As the database has it.".into());
         let (_, _, items) = built(Dialect::Mysql, options.clone(), Slot::non_null(Type::structure(fields))).unwrap();
-        assert!(items.contains(r#"skip_serializing_if="Option::is_none")]puba:Option<String>"#) && items.contains(r#"skip_serializing_if="Option::is_none")]pubb:Option<String>"#), "{items}");
+        assert!(items.contains(r#"skip_serializing_if="Option::is_none")]puba:Option<String>"#) && items.contains(r#"skip_serializing_if="Option::is_none")]pubb:Option<Option<String>>"#), "{items}");
         assert!(items.contains("Ok(Docs{a:__f_0,b:__f_1,})"), "{items}");
         assert!(items.contains("#[doc=\"Asthedatabasehasit.\"]#[serde(rename=\"a\""), "{items}");
         let tuple = |n: u32| Type::new(Kind::Tuple(TupleType { elements: (0..n).map(|i| Slot::new(Type::integer(32), i == 1)).collect(), optional_elements: vec![], rest: None }));
@@ -621,13 +622,13 @@ mod tests {
         assert_eq!(value(Dialect::Sqlite, declared("INTEGER")), pair("i64", "Scalar<i64>"));
         assert_eq!(value(Dialect::Sqlite, declared("BOOLEAN")), pair("bool", "Scalar<bool>"));
         assert_eq!(value(Dialect::Sqlite, declared("DECIMAL(10,2)")), pair("serde_json::Value", ""));
-        // Objects are one struct of every key, and lists one list, each place by the same rule.
+        // Objects are one struct of every key, a key one of them lacks being left out, and lists one list, each place by the same rule.
         let comment = object(&[("kind", Type::string(), false), ("n", int4(), false), ("body", Type::string(), true)]);
         let follow = object(&[("kind", Type::string(), false), ("n", int8(), false)]);
         let list = |t: Type| Type::array(Slot::non_null(t));
         let (ty, _, items) = built(Dialect::Postgres, Options::default(), Slot::non_null(of(vec![list(comment), list(follow)]))).unwrap();
         assert_eq!(ty, "Json<Vec<Doc>>");
-        for field in ["pubkind:String,", "pubn:i64,", "pubbody:Option<String>,"] {
+        for field in ["pubkind:String,", "pubn:i64,", "pubbody:Option<Option<String>>,"] {
             assert!(items.contains(field), "{field}: {items}");
         }
     }

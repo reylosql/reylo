@@ -2238,10 +2238,14 @@ func reyloSized(typ string, n, length int, value any) reyloParam {
 	"reyloVarBinary": {needs: []string{"reyloSized"}, src: `// reyloVarBinary declares bytes of a column that holds up to n.
 func reyloVarBinary(n int, v []byte) reyloParam { return reyloSized("varbinary", n, len(v), v) }
 `},
-	"reyloNVarChar": {imports: []string{"unicode/utf16"}, needs: []string{"reyloSized"}, src: `// reyloNVarChar declares text of a column that holds up to n UTF-16 code units.
-func reyloNVarChar(n int, v *string) reyloParam {
+	"reyloNVarChar": {imports: []string{"errors", "unicode/utf16", "unicode/utf8"}, needs: []string{"reyloSized", "reyloNamed"}, src: `// reyloNVarChar declares text of a column that holds up to n UTF-16 code units. For text that isn't valid UTF-8,
+// some of which go-mssqldb would replace, it is an error that names the parameter.
+func reyloNVarChar(parameter string, n int, v *string) reyloParam {
 	if v == nil {
 		return reyloSized("nvarchar", n, 0, nil)
+	}
+	if !utf8.ValidString(*v) {
+		return reyloParam{"nvarchar(max)", reyloNamed(parameter, reyloUnwritten{errors.New("it isn't valid UTF-8")})}
 	}
 	length := 0
 	for _, r := range *v {
@@ -2250,38 +2254,75 @@ func reyloNVarChar(n int, v *string) reyloParam {
 	return reyloSized("nvarchar", n, length, *v)
 }
 `},
-	"reyloDecimal": {imports: []string{"fmt", "strings"}, needs: []string{"reyloNVarChar"}, src: `// reyloDecimal declares a decimal as the type the statement gives it, which holds whole digits before the
+	"reyloDecimal": {imports: []string{"fmt", "strings"}, needs: []string{"reyloNVarChar", "reyloKeeps", "reyloNamed"}, src: `// reyloDecimal declares a decimal as the type the statement gives it, which holds whole digits before the
 // point and scale after it. For one that type would round or refuse, it is widened to hold the value, so
-// that it is compared as the number it is, with a digit to spare, which round() may carry into.
-func reyloDecimal(typ string, whole, scale int, v *string) reyloParam {
+// that it is compared as the number it is, with a digit to spare, which round() may carry into. One of more
+// digits than any decimal holds is an error that names the parameter.
+func reyloDecimal(parameter, typ string, whole, scale int, v *string) reyloParam {
 	if v == nil {
 		return reyloParam{typ, nil}
 	}
-	before, after, _ := strings.Cut(strings.TrimLeft(strings.Trim(*v, " "), "+-"), ".")
+	text := strings.TrimSpace(*v)
+	before, after, _ := strings.Cut(strings.TrimLeft(text, "+-"), ".")
 	before, after = strings.TrimLeft(before, "0"), strings.TrimRight(after, "0")
-	if len(before)+len(after) > 38 || strings.Trim(before+after, "0123456789") != "" {
-		return reyloNVarChar(4000, v)
+	if strings.Trim(before+after, "0123456789") != "" {
+		// Text such as $1,000, which SQL Server reads itself: it refuses too large a one, and rounds too fine a one.
+		if err := reyloKeeps(text, 38, scale); err != nil {
+			return reyloParam{typ, reyloNamed(parameter, reyloUnwritten{err})}
+		}
+		return reyloNVarChar(parameter, 4000, &text)
+	}
+	if digits := len(before) + len(after); digits > 38 {
+		return reyloParam{typ, reyloNamed(parameter, reyloUnwritten{fmt.Errorf("it has %d digits, and SQL Server's decimals hold 38", digits)})}
 	}
 	if len(before) > whole || len(after) > scale {
 		scale = max(len(after), min(scale, 37-len(before)))
 		typ = fmt.Sprintf("decimal(%d, %d)", min(max(len(before), whole)+1+scale, 38), scale)
 	}
-	return reyloParam{typ, *v}
+	return reyloParam{typ, text}
 }
 `},
-	"reyloVarChar": {imports: []string{"unicode/utf8"}, needs: []string{"reyloNVarChar"}, src: `// reyloVarChar declares text of a column that holds up to n bytes. Text past ASCII goes as an nvarchar,
-// since a varchar parameter is in the database's code page, which may not be the column's.
-func reyloVarChar(n int, v *string) reyloParam {
+	"reyloVarChar": {imports: []string{"unicode/utf8"}, needs: []string{"reyloSized", "reyloInPage", "reyloNamed"}, src: `// reyloVarChar declares text of a column that holds up to n bytes, in the database's code page, whose characters past
+// ASCII are page. For any other character it is an error that names the parameter. An nvarchar would hold it, but
+// SQL Server compares one with a varchar column by other rules, and cuts what the two make together at 4000 characters.
+func reyloVarChar(parameter, page string, n int, v *string) reyloParam {
+	if v == nil {
+		return reyloSized("varchar", n, 0, nil)
+	}
+	length := utf8.RuneCountInString(*v)
+	if length > 4000 {
+		// What a varchar(8000) is added to is cut at 8000 bytes without an error, and a varchar(max)'s isn't.
+		n = 0
+	}
+	return reyloSized("varchar", n, length, reyloNamed(parameter, reyloInPage(page, *v)))
+}
+`},
+	"reyloVarCharUTF8": {imports: []string{"errors", "unicode/utf8"}, needs: []string{"reyloSized", "reyloNamed"}, src: `// reyloVarCharUTF8 is reyloVarChar for a database whose code page is UTF-8, which has every character.
+func reyloVarCharUTF8(parameter string, n int, v *string) reyloParam {
+	if v == nil {
+		return reyloSized("varchar", n, 0, nil)
+	}
+	if !utf8.ValidString(*v) {
+		return reyloParam{"varchar(max)", reyloNamed(parameter, reyloUnwritten{errors.New("it isn't valid UTF-8")})}
+	}
+	if len(*v) > 4000 {
+		n = 0
+	}
+	return reyloSized("varchar", n, len(*v), *v)
+}
+`},
+	"reyloVarCharUnnamed": {imports: []string{"unicode/utf8"}, needs: []string{"reyloNVarChar"}, src: `// reyloVarCharUnnamed declares text of a column that holds up to n bytes, in a code page of two bytes, as Japanese's,
+// whose characters aren't known here. Text past ASCII goes as an nvarchar, which holds it all.
+func reyloVarCharUnnamed(parameter string, n int, v *string) reyloParam {
 	if v == nil {
 		return reyloSized("varchar", n, 0, nil)
 	}
 	for i := range len(*v) {
 		if (*v)[i] >= utf8.RuneSelf {
-			return reyloNVarChar(4000, v)
+			return reyloNVarChar(parameter, 4000, v)
 		}
 	}
 	if len(*v) > 4000 {
-		// What a varchar(8000) is added to is cut at 8000 bytes without an error, and a varchar(max)'s isn't.
 		n = 0
 	}
 	return reyloSized("varchar", n, len(*v), *v)
@@ -2476,7 +2517,7 @@ func reyloInPage(page string, held any) any {
 	text, _ := held.(string)
 	for _, c := range text {
 		if c >= utf8.RuneSelf && !strings.ContainsRune(page, c) {
-			return reyloUnwritten{fmt.Errorf("it has the character %c, which its type may not have in the database's code page: cast it as nvarchar", c)}
+			return reyloUnwritten{fmt.Errorf("it has the character %c, which a varchar may not have in the database's code page: cast it as nvarchar", c)}
 		}
 	}
 	return held

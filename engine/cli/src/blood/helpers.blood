@@ -278,6 +278,18 @@ priv fn reylo_duration(v: sql.Val) -> std.time.Duration fails { sql.Error } {
     } catch { _ => fail sql.Error.Decode }
 }
 
+/// A span of time as hours, minutes and seconds, to `digits` of one, what is finer cut. Postgres 14 reads no count of
+/// microseconds past 2147483647.
+priv fn reylo_hours(d: std.time.Duration, digits: u64) -> str {
+    let all = d.ns.unsigned_abs() / 1000
+    let seconds = all / 1000000
+    let micros = "${1000000 + all % 1000000}"
+    let text = reylo_cut("${reylo_two(seconds / 3600)}:${reylo_two(seconds / 60 % 60)}:${reylo_two(seconds % 60)}.${micros[1..7]}", digits)
+    if d.ns < 0 { "-$text" } else { text }
+}
+
+priv fn reylo_two(n: u64) -> str { if n < 10 { "0$n" } else { "$n" } }
+
 priv fn reylo_ip(v: sql.Val) -> std.sys.IpAddr fails { sql.Error } {
     let s = reylo_text(v)?
     try { std.sys.IpAddr.parse(s)? } catch { std.Malformed { .. } => fail sql.Error.Decode }
@@ -531,7 +543,8 @@ priv fn reylo_scaled(s: str, precision: i64, scale: i64, query: str, column: str
         if word == "nan" || word == "inf" || word == "infinity" { return s.clone() }
         let ten: Option<i64> = if b[i] == 'e' || b[i] == 'E' { try { std.num.parse_i64(t[i + 1..n].clone())? } } else { .None }
         let .Some(by) = ten else { fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold $s: write it as 1234.5" } }
-        power += by
+        // Further than any numeric goes, and near enough that the sums below hold it.
+        power += std.num.min(std.num.max(by, -1000000), 1000000)
     }
     if digits > 0 && (power + zeros < -scale || digits + zeros + power > precision - scale) {
         fail Unreadable { query: query.clone(), column: column.clone(), why: "can't hold $s: its type has a precision of $precision and a scale of $scale" }

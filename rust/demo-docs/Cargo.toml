@@ -21,6 +21,7 @@ required-features = ["live"]
 reylo = { workspace = true, features = ["sqlx_0_9", "macros", "postgres", "migrate", "jiff", "uuid"] }
 jiff = { version = "1", default-features = false, features = ["std"] }
 sqlx = { version = "0.9", default-features = false, features = ["postgres", "runtime-tokio", "tls-rustls", "json"] }
+serde = { version = "1", features = ["derive"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 futures-util = { version = "0.3", default-features = false }
 uuid = { version = "1", default-features = false, features = ["std"] }

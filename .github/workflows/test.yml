@@ -140,8 +140,8 @@ jobs:
               rust/reylo-build/*) rust=true binary=true playground=true ;;
               # The Rust crate, whose generator the binary's reylo generate runs.
               rust/* | examples/rust/*) rust=true binary=true ;;
-              # The suite the ports of the JSON Schema check are held to.
-              lab/json-schema-suite/run.ts | .github/scripts/json-schema-suite.sh) rust=true go=true ;;
+              # The suite Rust's port of the JSON Schema check is held to. The go job, which every run has, runs Go's.
+              lab/json-schema-suite/run.ts | .github/scripts/json-schema-suite.sh) rust=true ;;
               oracle/cases/* | oracle/overloads.txt) postgres=true ;;
               go/*) go=true ;;
               lab/blood/*) blood=true ;;
