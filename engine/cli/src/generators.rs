@@ -20,7 +20,7 @@ use reylo_migrate::commands::paint;
 use reylo_migrate::terminal::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -532,7 +532,6 @@ async fn prepare(project: &Project, dialect: Dialect, url: &str, given: bool, ba
 
     // 1. Analyze every query first; abort before invoking generators if any query fails.
     let mut queries = Vec::with_capacity(sql_paths.len());
-    let mut referenced_domains: BTreeMap<String, String> = BTreeMap::new();
     let mut has_errors = false;
     let mut reported = problems::Report::new(Stream::Stderr);
     for path in sql_paths {
@@ -566,9 +565,6 @@ async fn prepare(project: &Project, dialect: Dialect, url: &str, given: bool, ba
             has_errors = true;
             continue;
         }
-        for (domain, base) in &analysis.domains {
-            referenced_domains.entry(domain.clone()).or_insert_with(|| base.clone());
-        }
         let (text, bind) = match build_query_text_and_bind(dialect, &analysis, &descriptor) {
             Ok(pair) => pair,
             Err(message) => {
@@ -590,19 +586,13 @@ async fn prepare(project: &Project, dialect: Dialect, url: &str, given: bool, ba
     queries.sort_by(|a, b| a.file.cmp(&b.file));
 
     // 2. Introspect the schema once and share it across every generator.
-    let mut schema = match read_schema(&mut session).await {
+    let schema = match read_schema(&mut session).await {
         Ok(schema) => schema,
         Err(failure) => {
             eprintln!("reylo generate: cannot read database schema: {failure}");
             return Err(2);
         }
     };
-    if let Session::Postgres(pg) = &mut session {
-        if let Err(failure) = schema::merge_postgres_domains(pg, &mut schema, &referenced_domains).await {
-            eprintln!("reylo generate: cannot read referenced domains: {failure}");
-            return Err(2);
-        }
-    }
 
     Ok((dialect_version, queries, schema))
 }

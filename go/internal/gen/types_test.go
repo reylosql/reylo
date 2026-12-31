@@ -597,7 +597,7 @@ func TestStoredRow(t *testing.T) {
 		{Name: "doc", Type: &Type{Kind: "json", Label: "jsonb", Schema: []byte(`{"type":"object","properties":{"id":{"type":"string","format":"uuid"}}}`)}, Nullable: true},
 		{Name: "theme", Type: &Type{Kind: "enum", Of: &Type{Kind: "string", Label: "text"}, Values: []EnumValue{{Value: "dark"}}}, Nullable: true},
 		{Name: "all", Type: &Type{Kind: "array", Label: "_text", Element: &Slot{Type: &Type{Kind: "enum", Of: &Type{Kind: "string", Label: "text"}, Values: []EnumValue{{Value: "dark"}}}, Nullable: true}}, Nullable: true},
-		{Name: "place", Type: &Type{Kind: "array", Label: "public.place", Element: &Slot{Type: &Type{Kind: "float", MantissaBits: 23}}}, Nullable: true},
+		{Name: "place", Type: &Type{Kind: "array", Label: "public.vector", Element: &Slot{Type: &Type{Kind: "float", MantissaBits: 23}}}, Nullable: true},
 	}}
 	p := newPkg("db", pgx)
 	p.dialect = "postgres"

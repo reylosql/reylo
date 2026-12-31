@@ -267,7 +267,7 @@ What goes in these fields:
 
 - **Enforced checks.** Bounds, value lists, lengths, and JSON Schemas from `CHECK` constraints become part of `column.type`.
 - **Unvalidated checks.** These have `not_valid: true`, and appear only in `table.checks`. They're Postgres's `NOT VALID`, SQL Server's `is_not_trusted`, and MySQL's `NOT ENFORCED`.
-- **Postgres named types.** Every named type you define is in `schema.types`, including domains your queries reference. Each domain has its resolved `base` type.
+- **Postgres named types.** Every named type you define is in `schema.types`. Each domain has its resolved `base` type.
 - **Dialect definitions.** The `definition` of a routine, trigger, or policy is the dialect's own SQL or a summary, not portable DDL. It's left out when it isn't available, as with an encrypted SQL Server module or a MySQL routine you lack privileges on.
 
 ### Dialect availability
