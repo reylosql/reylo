@@ -152,8 +152,8 @@ export function standardQuery<D extends Dialect>(q: Statement<D>): StandardQuery
     encode(input = {}) {
       if (!mapped) unmapped();
       const { text, values } = encode(q, input);
-      // A structured insert's text names the keys its input carries, and SQL Server's driver declares each parameter, whose length a result's type may follow.
-      if (text !== q.sql || q.declare?.some((d) => typeof d === "object" && d[3])) throw new TypeError(`${of}This statement's text, or how a parameter of it is declared, depends on its input, so an adapter runs it, not a Standard Query.`);
+      // A structured insert's text names the keys its input carries, and SQL Server's driver declares each parameter, whose length a result's type may follow, and checks a clause's value by the type beside it, which the text doesn't hold.
+      if (text !== q.sql || q.declare?.some((d) => typeof d === "string" || d?.[3])) throw new TypeError(`${of}This statement's text, or how a parameter of it is declared, depends on its input, so an adapter runs it, not a Standard Query.`);
       // A number the input holds goes as one: a driver a Standard Query runs on may bind no BigInt.
       const given = (v: unknown, i: number): unknown => {
         const at = q.params[i]!, [name] = (typeof at === "number" ? q.params[at] : at) as readonly [string];

@@ -131,9 +131,9 @@ function made(text: string): Cast {
       const most = length(8000);
       return of({ kind: "bytes", ...(most && { size: { max: most } }) }, checkBytes, writeBytes, "varbinary", most);
     }
+    // The driver binds one as text, which no cast around it reads as XML.
     case "xml":
-      plain();
-      return of({ kind: "xml" }, checkPlain, (v) => v, "xml");
+      return refuse(`A clause takes XML as its text on SQL Server: write \`cast(\${value}::nvarchar as xml)\`, not \`::${written}\`.`);
     // Its writer would be in every bundle.
     case "json":
     case "jsonb":

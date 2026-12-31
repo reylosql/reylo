@@ -263,11 +263,13 @@ function assemble(q: Statement, given: readonly Clause[]): Statement {
   const closed = (fragment: string, stage: string): string => {
     const read = readText(fragment, dialect);
     for (let at = fragment.indexOf(STAND_IN); at !== -1; at = fragment.indexOf(STAND_IN, at + 1)) {
-      if (!read.code[at]) reject(`A ${stage} binds a value inside a string, a quoted name or a comment, where it would be text: write the value outside the quotes, as \`like \${"%" + text + "%"}\`.`);
+      if (!read.code[at]) reject(`A ${stage} binds a value inside a string, a quoted name or a comment, where it would be text: write the value outside the quotes, as \`like \${"%" + text + "%"}${tsql ? "::nvarchar(200)" : clickhouse ? "::String" : ""}\`.`);
     }
     if (read.end === "open") reject(`A ${stage} leaves a string, a quoted name or a comment open: close it within the fragment.`);
     return read.end === "line" ? `${fragment}\n` : fragment;
   };
+  // The refusal of the first value with no type, said once each fragment is read: one in quotes is told of the quotes.
+  let untyped: string | undefined;
   // A fragment's SQL: its text as written, a column as its name, a nested fragment as its own SQL,
   // and any other value bound. A value left undefined is the app's to leave out with its clause.
   const write = ({ strings, args }: Pieces, stage: string): string => {
@@ -292,10 +294,10 @@ function assemble(q: Statement, given: readonly Clause[]): Statement {
         const binding = query.codecRuntime?.bindingOf?.(v, dialect);
         if (typed) {
           const type = typeAt(after);
-          if (!type) return refuse(`A ${stage} binds its value ${i + 1} with no type, which ${tsql ? "SQL Server" : "ClickHouse"} is told of every value: write the type after it, as \`\${value}::${tsql ? "nvarchar(200)" : "String"}\`.`);
-          after = after.slice(type[0].length);
+          if (!type) untyped ??= `A ${stage} binds its value ${i + 1} with no type, which ${tsql ? "SQL Server" : "ClickHouse"} is told of every value: write the type after it, as \`\${value}::${tsql ? "nvarchar(200)" : "String"}\`.`;
+          else after = after.slice(type[0].length);
           // The driver writes the value as its type takes it.
-          out += bind(v, `${stage}.${i + 1}`, typeof binding === "object" ? query.codecRuntime!.writerOf(binding, dialect) : undefined, undefined, type[1]);
+          out += bind(v, `${stage}.${i + 1}`, typeof binding === "object" ? query.codecRuntime!.writerOf(binding, dialect) : undefined, undefined, type?.[1]);
         } else if (typeof binding === "object") out += bind(v, `${stage}.${i + 1}`, query.codecRuntime!.writerOf(binding, dialect), binding.cast);
         else {
           const what = binding ?? unbindable(v, dialect);
@@ -337,7 +339,8 @@ function assemble(q: Statement, given: readonly Clause[]): Statement {
       if (sortKeys(sort, dialect).some((key) => key === STAND_IN)) reject("A sort binds a value as a whole sort key, which is the same for every row and sorts nothing: sort by a column, or choose a sql fragment by the value.");
       return sort;
     });
-  if (sorts.length) text += ` order by ${(tsql ? unrepeated(sorts) : sorts).join(", ")}`;
+  if (untyped !== undefined) refuse(untyped);
+  if (sorts.length) text += ` order by ${(tsql ? unrepeated(sorts, [...names]) : sorts).join(", ")}`;
   if (tsql) {
     if (offsetted !== undefined && !top) text += `${sorts.length ? "" : " order by (select null)"} offset ${bindRows(offsetted, "offset")} rows${limited === undefined ? "" : ` fetch next ${bindRows(limited, "limit")} rows only`}`;
   } else {
@@ -386,7 +389,7 @@ function assemble(q: Statement, given: readonly Clause[]): Statement {
 
 /** The type written after a value, `::nvarchar(200)` or `::Array(Nullable(String))`, as a statement's own cast is read (engine/core/src/structured.rs, `plain_type_at`), with the text up to its end. */
 function typeAt(text: string): readonly [written: string, type: string] | undefined {
-  const name = /^\s*::\s*(double\s+precision|character\s+varying|[a-z_]\w*)/i.exec(text);
+  const name = /^\s*::\s*(double\s+precision|character\s+varying|[a-z_]\w*(?:\s+unsigned\b)?)/i.exec(text);
   if (!name) return undefined;
   const start = name[0].length;
   let end = start;
@@ -557,15 +560,41 @@ function sortItems(sort: string, dialect: Dialect): { text: string; code: string
 /** A sort's keys, each without its direction and where its NULLs sort, and without what isn't code. */
 export const sortKeys = (sort: string, dialect: Dialect): string[] => sortItems(sort, dialect).map(({ code }) => code.replace(/(\s+(asc|desc))?(\s+nulls\s+(first|last))?\s*$/i, "").trim());
 
-/** SQL Server's sorts, without a column or an expression they sort by already, which it refuses and which would sort nothing more. */
-function unrepeated(sorts: readonly string[]): string[] {
+/** SQL Server's sorts, without one that sorts by what an earlier one does already, which it refuses and which would sort nothing more. */
+function unrepeated(sorts: readonly string[], columns: readonly string[]): string[] {
   const seen = new Set<string>();
   return sorts.flatMap((sort) => sortItems(sort, "sqlserver")).flatMap(({ text }) => {
-    const by = text.trim().replace(/\s+(?:asc|desc)$/i, "");
-    const [, bracketed, quoted, plain] = /^(?:reylo_query\s*\.\s*)?(?:\[((?:[^\]]|\]\])+)\]|"((?:[^"]|"")+)"|([\p{L}_#@][\p{L}\p{N}_$#@]*))$/iu.exec(by) ?? [];
-    const key = (bracketed?.replaceAll("]]", "]") ?? quoted?.replaceAll('""', '"') ?? plain)?.toLowerCase() ?? ` ${by}`;
     // Two that bind a value may bind two.
-    if (!by.includes(STAND_IN) && seen.size === seen.add(key).size) return [];
+    if (!text.includes(STAND_IN) && seen.size === seen.add(sortsBy(text, columns)).size) return [];
     return [text.trimStart()];
   });
+}
+
+/** What the item of a T-SQL sort sorts by, one text for each way to write it, as the server compares two: the column it is, by its name or its number, else its expression without its comments, its direction and the parentheses around it. engine/core/tests/sqlserver-sorts.json holds it and Rust's (rust/reylo-build/src/clauses.rs, `sorts_by`) to the same answers. */
+export function sortsBy(item: string, columns: readonly string[]): string {
+  let text = "", at = 0;
+  for (const [from, to] of readText(item, "sqlserver").comments) {
+    text += `${item.slice(at, from)} `;
+    at = to;
+  }
+  const words = (text + item.slice(at)).match(/'(?:[^']|'')*'|\[(?:[^\]]|\]\])*\]|"(?:[^"]|"")*"|[\p{L}\p{N}_$#@]+|\S/gu) ?? [];
+  if (words.length > 1 && /^(?:asc|desc)$/i.test(words.at(-1)!)) words.pop();
+  // In a subquery, whose tables have columns of their own, a name may be another's.
+  const alone = !words.some((word) => /^select$/i.test(word));
+  const by: string[] = [];
+  words.forEach((word, i) => {
+    const name = word[0] === "[" ? word.slice(1, -1).replaceAll("]]", "]") : word[0] === '"' ? word.slice(1, -1).replaceAll('""', '"') : word;
+    const column = alone && words[i + 1] !== "(" ? (columns.find((c) => c === name) ?? columns.find((c) => c.toLowerCase() === name.toLowerCase())) : undefined;
+    if (column === undefined) by.push(alone && !/^['["]/.test(word) ? word.toLowerCase() : word);
+    else {
+      if (by.at(-1) === ".") by.length -= 2;
+      by.push(`[${column}]`);
+    }
+  });
+  for (let depth = 0; by[0] === "(" && by.findIndex((word) => (depth += word === "(" ? 1 : word === ")" ? -1 : 0) === 0) === by.length - 1; depth = 0) {
+    by.shift();
+    by.pop();
+  }
+  const counted = by.length === 1 ? columns[Number(by[0]) - 1] : undefined;
+  return counted === undefined ? by.join(" ") : `[${counted}]`;
 }

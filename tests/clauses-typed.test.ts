@@ -5,6 +5,7 @@ import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Session } from "../src/analyze.ts";
 import { count, defineQuery, limit, offset, orderBy, sql, where } from "../src/index.ts";
+import { ownType } from "../src/clickhouse-types.ts";
 import { sqlModule } from "../src/loader.ts";
 import { Decimal } from "decimal.js";
 import { MODULE as STATEMENT } from "../src/query-internals.ts";
@@ -68,6 +69,11 @@ test("SQL Server and ClickHouse: a clause writes each value's type after it, and
   assert.equal(count(ms.extend(where`${ms.$id} > ${1}::int`)).sql, "select cast(count_big(*) as float) as count from (\nselect id, title, n from posts\n) reylo_query where (reylo_query.[id] > @p_1)");
   assert.throws(() => ms.extend(where`${ms.$id} > ${1}`), /^TypeError: posts\.sql: A filter binds its value 2 with no type, which SQL Server is told of every value: write the type after it, as `\$\{value\}::nvarchar\(200\)`\.$/);
   assert.throws(() => ch.extend(where`${ch.$id} > ${1} and ${2}::int = 2`), /posts\.sql: A filter binds its value 2 with no type, which ClickHouse is told of every value: write the type after it, as `\$\{value\}::String`\.$/);
+  // One in quotes is told of the quotes, not of a type to write inside them.
+  assert.throws(() => ms.extend(where`${ms.$title} like '%${"x"}%'`), /write the value outside the quotes, as `like \$\{"%" \+ text \+ "%"\}::nvarchar\(200\)`\.$/);
+  assert.throws(() => ch.extend(where`${ch.$title} like '%${"x"}%'`), /write the value outside the quotes, as `like \$\{"%" \+ text \+ "%"\}::String`\.$/);
+  // A Standard Query's driver is told neither the type nor the check of a clause's value.
+  assert.throws(() => (ms.extend(where`${ms.$id} > ${"abc"}::int`) as any)["~standard"].query.encode({}), /depends on its input, so an adapter runs it/);
   // Outside a string or a name alone, as on any database.
   assert.throws(() => ms.extend(where`${ms.$title} = '${"x"}::int'`), /binds a value inside a string/);
   assert.throws(() => ms.extend(where`[a]]${"x"}::int] = 1`), /binds a value inside a string, a quoted name/);
@@ -79,6 +85,9 @@ test("SQL Server and ClickHouse: a clause writes each value's type after it, and
   assert.equal(sorted(orderBy`${ms.$id} desc`, orderBy`ID, "title", [TITLE] desc`, orderBy`lower(title), lower(title) desc`), 'reylo_query.[id] desc, "title", lower(title)');
   assert.equal(sorted(orderBy`iif(title = 'a, b', 1, 2)`, orderBy`iif(title = 'a, c', 1, 2)`), "iif(title = 'a, b', 1, 2), iif(title = 'a, c', 1, 2)");
   assert.equal(sorted(orderBy`abs(id - ${1}::int)`, orderBy`abs(id - ${2}::int)`), "abs(id - @p_1), abs(id - @p_2)");
+  assert.equal(sorted(orderBy`${ms.$id} desc -- newest\n`, orderBy`/* a tie */ (${ms.$id}), 1 desc, reylo_query.[ID]`), "reylo_query.[id] desc -- newest\n");
+  assert.equal(sorted(orderBy`case when title is null then 1 else 0 end`, orderBy`CASE WHEN [title] IS NULL\n THEN 1 ELSE 0 END, lower( title )`, orderBy`Lower(reylo_query.${sql`title`})`), "case when title is null then 1 else 0 end, lower( title )");
+  assert.equal(sorted(orderBy`iif(title = 'a', 1, 2), (select max(n) from t)`, orderBy`iif(title = 'A', 1, 2), (select max(N) from t)`), "iif(title = 'a', 1, 2), (select max(n) from t), iif(title = 'A', 1, 2), (select max(N) from t)");
   // A `with` stays in front, and each placeholder's place with it.
   const text = "with p as (select id from posts where id > @p_1) select id from p where id < @p_2";
   const led = defineQuery<{ a: number; b: number }, { id: number }, "many", "sqlserver">({ dialect: "sqlserver", sql: "", text, order: ["a", "b"], params: ["a", "b"], marks: [[text.indexOf("@p_1"), text.indexOf("@p_1") + 4], [text.indexOf("@p_2"), text.indexOf("@p_2") + 4]], inputs: {}, columns: [["id", "int"]], cardinality: "many", outer: { with: text.indexOf("select id from p ") } });
@@ -98,7 +107,7 @@ test("SQL Server: clauses filter, sort, page and count a query's rows", { skip: 
   const db = await sqlserverDatabase("reylo_clauses", TSQL, { decimalAsString: true });
   try {
     const built = project(db.url), run = (q: any, params: object = {}) => on(db.pool).run(q, params) as Promise<any>;
-    for (const statement of ["select id, title, score from posts where team_id = :team", ";with mine as (select * from posts where team_id = :team) -- a note\nselect id, title, score from mine;", "select id, title, score from posts where team_id = :team union all select id, title, score from posts where 1 = 0"]) {
+    for (const statement of ["select id, title, score from posts where team_id = :team", ";with mine as (select * from posts where team_id = :team) -- a note\nselect id, title, score from mine;", "; select id, title, score from posts where team_id = :team", "select id, title, score from posts where team_id = :team union all select id, title, score from posts where 1 = 0"]) {
       const q = await built(statement), ids = async (v: any) => (await run(v, { team: 1 })).map((r: { id: number }) => r.id);
       const some = q.extend(where`${q.$title} like ${"%a%"}::nvarchar(200)`);
       assert.deepEqual((await ids(some)).sort(), [1, 2]);
@@ -117,6 +126,7 @@ test("SQL Server: clauses filter, sort, page and count a query's rows", { skip: 
     await assert.rejects(async () => run((await built("select id from posts order by id")).extend(limit(1))), /ends with its own order by/);
     await assert.rejects(async () => run((await built("select top 5 id from posts")).extend(limit(1))), /ends with its own limit/);
     await assert.rejects(async () => run((await built("select id, title from posts option (recompile)")).extend(limit(1))), /where Reylo read its statement as a query, and this one is not/);
+    await assert.rejects(async () => run((await built("with old as (select top 1 id from posts order by id) delete from old output deleted.id")).extend(limit(1))), /where Reylo read its statement as a query, and this one is not/);
     await assert.rejects(async () => run((await built("select id, lower(title) from posts")).extend(limit(1))), /it returns one with none: name it with `as`/);
   } finally {
     await db.drop();
@@ -177,6 +187,7 @@ test("SQL Server: a clause's value is bound as a parameter cast to its type in a
     if (T) assert.equal(await counted(coded.extend(where`day = ${T.PlainDate.from("2026-01-02")}::date and made = ${T.PlainDateTime.from("2026-01-02T03:04:05.123")}::datetime2(3)`)), 1);
     // JSON goes as its text.
     assert.equal(await counted(posts.extend(where`json_value(${JSON.stringify({ a: "beta" })}::nvarchar, '$.a') = title`)), 1);
+    assert.throws(() => sqlserverCast("xml"), /write `cast\(\$\{value\}::nvarchar as xml\)`/);
     assert.throws(() => sqlserverCast("json"), /write `\$\{JSON\.stringify\(value\)\}::nvarchar`/);
   } finally {
     await db.drop();
@@ -209,6 +220,7 @@ test("ClickHouse: clauses filter, sort, page and count a query's rows", { skip: 
     }
     await assert.rejects(async () => run((await built("select id from posts order by id")).extend(limit(1))), /ends with its own order by/);
     await assert.rejects(async () => run((await built("select id from posts limit 5")).extend(limit(1))), /ends with its own limit/);
+    await assert.rejects(async () => run((await built("select id from posts settings additional_result_filter = 'id > 2'")).extend(limit(1))), /where Reylo read its statement as a query, and this one is not/);
     // A parameter of the file's under the name a clause's value would have keeps its own.
     const named = await built("select id from posts where id > {with_filter_1:UInt32}");
     assert.deepEqual((await run(named.extend(where`${3}::UInt32 >= id`), { with_filter_1: 1 })).map((r: { id: number }) => r.id).sort(), [2, 3]);
@@ -222,18 +234,18 @@ test("ClickHouse: a clause's value is bound as a parameter of its type in a file
   try {
     const built = project(db.url), posts = await built("select * from posts");
     const cases: [filter: string, types: string[], values: unknown[]][] = [
-      ["id = ?", ["UInt32", "UInt8", "Int64", "Nullable(UInt32)", "String"], [1, 2n, "1", 300, -1, 1.5]],
+      ["id = ?", ["UInt32", "UInt8", "Int64", "int", "BIGINT", "Nullable(integer)", "Nullable(UInt32)", "String"], [1, 2n, "1", 300, -1, 1.5]],
       ["big = ?", ["UInt64"], [18446744073709551615n, "18446744073709551615", 5, 2n ** 64n]],
-      ["title = ?", ["String", "LowCardinality(String)", "FixedString(4)", "Nullable(String)"], ["alpha 日本", "beta", "", "\\", 5]],
-      ["price = ?", ["Decimal(10, 2)", "Decimal(10,1)", "Decimal32(2)", "Float64"], ["9.99", 9.99, 10, "9.999", NaN]],
-      ["at = ?", ["DateTime64(3)", "DateTime64(3, 'Asia/Tokyo')", "DateTime"], ["2026-01-01T18:04:05.123Z", "2026-01-02 03:04:05.123", new Date(0)]],
-      ["day = ?", ["Date", "Date32"], ["2026-01-02", "2026-02-30"]],
-      ["live = ?", ["Bool"], [true, false, 1]],
-      ["kind = ?", ["Enum8('a' = 1, 'b,(' = 2)", "String"], ["a", "b,(", "c"]],
+      ["title = ?", ["String", "varchar(20)", "text", "character varying(8)", "LowCardinality(String)", "FixedString(4)", "Nullable(String)"], ["alpha 日本", "beta", "", "\\", 5]],
+      ["price = ?", ["Decimal(10, 2)", "decimal(10, 2)", "NUMERIC(10,1)", "Decimal(10,1)", "Decimal32(2)", "Float64", "double precision"], ["9.99", 9.99, 10, "9.999", NaN]],
+      ["at = ?", ["DateTime64(3)", "DateTime64(3, 'Asia/Tokyo')", "DateTime", "timestamp", "datetime64(3)"], ["2026-01-01T18:04:05.123Z", "2026-01-02 03:04:05.123", new Date(0)]],
+      ["day = ?", ["Date", "Date32", "date"], ["2026-01-02", "2026-02-30"]],
+      ["live = ?", ["Bool", "boolean"], [true, false, 1]],
+      ["kind = ?", ["Enum8('a' = 1, 'b,(' = 2)", "Enum('a', 'b,(')", "String"], ["a", "b,(", "c"]],
       ["ref = ?", ["UUID"], ["6f9619ff-8b86-d011-b42d-00c04fc964ff", "nope"]],
       ["hasAny(tags, ?)", ["Array(String)", "Array(Nullable(String))"], [["x"], ["it's", "z"], [], [null], "x", ["y", 5]]],
       ["pair = ?", ["Tuple(a UInt8, b String)", "Tuple(UInt8, String)"], [{ a: 1, b: "x" }, [1, "x"], { a: 1 }]],
-      ["id in ?", ["Array(UInt32)", "Array(Array(UInt32))"], [[1, 3], []]],
+      ["id in ?", ["Array(UInt32)", "Array(int)", "Array(Array(UInt32))"], [[1, 3], []]],
     ];
     let same = 0;
     const wrong: unknown[] = [];
@@ -261,6 +273,14 @@ test("ClickHouse: a clause's value is bound as a parameter of its type in a file
     const counted = (q: any) => outcome(() => on(db.client).run(count(q) as any, {}));
     assert.equal(await counted(coded.extend(where`price = ${new Decimal("9.99")}::Decimal(10, 2) and has(${[new Decimal("9.99")]}::Array(Decimal(10, 2)), assumeNotNull(price))`)), 1);
     if (T) assert.equal(await counted(coded.extend(where`day in ${[T.PlainDate.from("2026-01-02")]}::Array(Date)`)), 2);
+    // Inside a tuple and a map, too.
+    assert.equal(await counted(coded.extend(where`id = 1 and ${{ a: new Decimal("9.99"), b: 1 }}::Tuple(a Decimal(10, 2), b UInt8).a = price`)), 1);
+    assert.equal(await counted(coded.extend(where`id = 1 and ${[{ key: "k", value: new Decimal("9.99") }]}::Map(String, Decimal(10, 2))['k'] = price`)), 1);
+    // Each other name the server reads a type by is the type it says, but for the ones Reylo writes no value of.
+    const names = ((await (await db.client.query({ query: "select name, alias_to from system.data_type_families where alias_to <> ''", format: "JSONEachRow" })).json()) as { name: string; alias_to: string }[]).filter(({ name }) => /^\w+(?: (?:precision|varying|unsigned))?$/i.test(name));
+    const argued: Record<string, string> = { Decimal: "(10, 2)", FixedString: "(4)", Enum: "('a')" };
+    const misread = names.map(({ name, alias_to }) => [name, alias_to, ownType(`${name}${argued[alias_to] ?? ""}`)?.name]).filter(([, own, read]) => own !== read && !(own === "Enum" && read === "Enum8"));
+    assert.deepEqual(misread, []);
     // A type ClickHouse has none of is refused before anything is sent.
     await assert.rejects(async () => on(db.client).run(posts.extend(where`id = ${1}::Strin`), {}), /Parameter "with_filter_1" has the ClickHouse type Strin, which Reylo does not write; got 1\./);
   } finally {

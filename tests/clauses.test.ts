@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { count, defineQuery, limit, offset, orderBy, sql, where, type Query, type QueryColumns } from "../src/index.ts";
 import * as clausesEntry from "../src/clauses.ts";
-import { readMode, type Clause } from "../src/clauses-core.ts";
+import { readMode, sortsBy, type Clause } from "../src/clauses-core.ts";
 import { sqlModule } from "../src/loader.ts";
 import { MODULE as STATEMENT } from "../src/query-internals.ts";
 import type { Statement } from "../src/statement.ts";
@@ -418,6 +418,13 @@ test("clauses read a fragment's strings, quoted names and comments as each datab
       }
     }
   }
+});
+
+test("SQL Server's sorts by one thing are told apart from others as Rust's are, however each is written", async () => {
+  const { columns, same } = JSON.parse(await readFile(new URL("../engine/core/tests/sqlserver-sorts.json", import.meta.url), "utf8")) as { columns: string[]; same: string[][] };
+  const by = same.map((items) => new Set(items.map((item) => sortsBy(item.replace("ROWS", "reylo_query"), columns))));
+  assert.deepEqual(by.filter((texts) => texts.size !== 1).map((texts) => [...texts]), []);
+  assert.equal(new Set(by.flatMap((texts) => [...texts])).size, same.length);
 });
 
 test("clauses' placeholders are marked where they are written, not inside a column's name", () => {
