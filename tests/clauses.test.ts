@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -16,6 +16,7 @@ import { query, readNumber } from "../src/module.ts";
 import { ParameterError } from "../src/values.ts";
 import { Decimal } from "decimal.js";
 import { closeSessions, MODULE, mysqlDatabase, mysqlLive, pgLive, plain, postgresDatabase } from "./helpers.ts";
+import { reylo as reyloD1 } from "../src/adapters/d1.ts";
 import { on, onSync } from "./run.ts";
 
 /** A query with its `$` columns, as an import or `defineQuery` gives one. */
@@ -175,11 +176,27 @@ test("clauses filter, sort, page and count a SQLite query's rows, and a filter r
   assert.deepEqual(columns(q.extend(where`${q.$points} > ${7}`)), columns(q));
   // The file's statement runs as written, inside the query the clauses write.
   const v = q.extend(where`${q.$points} > ${7}`, orderBy`${q.$points} asc`, limit(20));
-  assert.equal(v.sql, 'select * from (\nselect id, title, points, author from posts where team_id = ?\n) reylo_query where (reylo_query."points" > ?) order by reylo_query."points" asc limit ?');
+  assert.equal(v.sql, 'select reylo_query."id" as "id", reylo_query."title" as "title", reylo_query."points" as "points", reylo_query."author" as "author" from (\nselect id, title, points, author from posts where team_id = ?\n) reylo_query where (reylo_query."points" > ?) order by reylo_query."points" asc limit ?');
   const plan = (db.prepare(`explain query plan ${v.sql}`).all(1, 7, 20) as { detail: string }[]).map((r) => r.detail);
   assert.deepEqual(plan, ["SEARCH posts USING INDEX posts_team_points (team_id=? AND points>?)"]);
   // An offset with no limit pages to the end.
   assert.match(q.extend(offset(2)).sql, / limit -1 offset \?$/);
+  db.close();
+});
+
+test("clauses read a SQLite column the statement writes in another case than its table", async () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec("create table posts (Id integer primary key, Title text not null)");
+  db.exec("insert into posts values (1, 'a'), (2, 'b')");
+  // SQLite names the first column Id for the statement, and ID for a query around it.
+  const q = defineQuery<{}, { Id: number; Title: string }, "many", "sqlite">({ dialect: "sqlite", sql: "select p.ID, p.title from posts p", params: [], columns: [["Id", "int"], ["Title", "text"]], cardinality: "many", outer: {} });
+  const sorted = q.extend(where`${q.$Id} > ${0}`, orderBy`${q.$Title} desc`);
+  const rows = [{ Id: 2, Title: "b" }, { Id: 1, Title: "a" }];
+  assert.deepEqual(plain(await on(db).run(sorted)), rows);
+  assert.deepEqual(await on(db).run(count(sorted)), 2);
+  // A client that gives each row as an object by name.
+  const d1 = { prepare: (text: string) => ({ bind: (...values: SQLInputValue[]) => ({ all: async () => ({ results: db.prepare(text).all(...values) }) }) }), batch: async () => [], exec: async () => {} };
+  assert.deepEqual(await reyloD1(d1 as never).run(sorted), rows);
   db.close();
 });
 

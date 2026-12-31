@@ -229,7 +229,10 @@ function assemble(q: Statement, given: readonly Clause[]): Statement {
   // A count is a number on every driver: Postgres and MySQL count in a 64-bit integer, which their
   // drivers read as a bigint, so it is read as a double, exact far past any count of rows.
   const counted = dialect === "postgres" ? "count(*)::float8" : dialect === "mysql" ? "cast(count(*) as double)" : "count(*)";
-  const opening = counting ? `select ${counted} as count from (\n` : "select * from (\n";
+  // SQLite names a column as its table does, but as the statement writes it inside a query, whose letters
+  // can differ in case (`select ID` of a column `id`), so there the query names each one itself.
+  const listed = dialect === "sqlite" ? [...names].map((n) => `reylo_query.${quote(n)} as ${quote(n)}`).join(", ") : "*";
+  const opening = `select ${counting ? `${counted} as count` : listed} from (\n`;
   let text = `${opening}${inner}\n) reylo_query`;
   const marks: (readonly [number, number])[] = query.marks?.map(([start, end]) => [start + opening.length, end + opening.length] as const) ?? [];
   const params: Param[] = [...query.params];
