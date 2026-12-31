@@ -599,8 +599,12 @@ impl Module {
     /// values in another order, whose type has the same lines.
     fn share(&mut self, name: &str, text: String) -> bool {
         if let Some(same) = self.shared.get(name) {
-            let lines = |text: &str| text.lines().map(String::from).collect::<BTreeSet<_>>();
-            return *same == text || lines(same) == lines(&text);
+            let sorted = |text: &str| {
+                let mut lines: Vec<String> = text.lines().map(String::from).collect();
+                lines.sort_unstable();
+                lines
+            };
+            return *same == text || sorted(same) == sorted(&text);
         }
         if self.defined.contains_key(name) {
             return false;
