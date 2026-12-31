@@ -355,7 +355,6 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         read_only: statements.as_deref().is_some_and(crate::reads::only_reads),
         notes: Vec::new(),
         tables: None,
-        domains: Default::default(),
         does: None,
         places: Default::default(),
         update_reads: Vec::new(),

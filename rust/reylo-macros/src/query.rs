@@ -350,8 +350,7 @@ fn expand_enum(project: &Arc<Found>, at: &LitStr, mut item: ItemEnum) -> syn::Re
     let ty = &analysis["columns"][0]["type"];
     let values: Vec<String> = ty["values"].as_array().into_iter().flatten().filter_map(|v| v["value"].as_str().map(String::from)).collect();
     let label = ty["label"].as_str().unwrap_or_default();
-    let domains = analysis.get("domains").and_then(|d| d.as_object());
-    let is_type = dialect == Dialect::Postgres && label.contains('.') && !domains.is_some_and(|d| d.contains_key(label));
+    let is_type = dialect == Dialect::Postgres && label.contains('.');
     let type_name = if is_type { label.to_string() } else { String::new() };
 
     // The variants: the values' names, the crate's own checked against them.

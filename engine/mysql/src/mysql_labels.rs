@@ -139,7 +139,7 @@ pub(crate) fn columns(q: &Query, raw: &MysqlDescribe, views: Option<&Views>, hos
             // One that would be refused where the statement writes it, whose query may be a view's, is any JSON.
             Some(Labels::Document(ty)) if c.r#type == JSON => {
                 let ty = Type { label: Some("json".into()), ..crate::mysql_types::document(ty) };
-                let refused = crate::analysis::repeated_field(&ty).is_some() || reylo_engine_core::schema::refused(&ty, crate::dialect::Dialect::Mysql, &|_| None).is_some();
+                let refused = crate::analysis::repeated_field(&ty).is_some() || reylo_engine_core::schema::refused(&ty, crate::dialect::Dialect::Mysql).is_some();
                 (!refused).then_some(ty)
             }
             _ => None,

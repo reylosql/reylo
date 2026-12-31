@@ -5,7 +5,7 @@ defaults | date | infinity | any array column compared composite composites json
 defaults | daterange | [2026-01-01,infinity] | any array column compared composite composites json jsonlist jsonrow jsonvalue nullable nulls row rows rowscomposites
 defaults | geography | * | json(as JSON) jsonlist(as JSON) jsonrow(as JSON) jsonvalue(as JSON)
 defaults | geometry | * | json(as JSON) jsonlist(as JSON) jsonrow(as JSON) jsonvalue(as JSON)
-defaults | reals | * | any array column(write) composite composites empty json jsonrow jsonvalue(as JSON) nullable(write) nulls rows rowscomposites
+defaults | reals | * | any array composite composites empty json jsonrow jsonvalue(as JSON) nulls rows rowscomposites
 defaults | regclass | pg_class | any(another type) compared(another type)
 defaults | timestamp | -infinity | any array column compared composite composites json jsonlist jsonrow jsonvalue nullable nulls row rows rowscomposites
 defaults | timestamp | infinity | any array column compared composite composites json jsonlist jsonrow jsonvalue nullable nulls row rows rowscomposites
@@ -13,7 +13,7 @@ defaults | timestamptz | -infinity | any array column compared composite composi
 defaults | timestamptz | infinity | any array column compared composite composites json jsonlist jsonrow jsonvalue nullable nulls row rows rowscomposites
 exact | geography | * | json(as JSON) jsonlist(as JSON) jsonrow(as JSON) jsonvalue(as JSON)
 exact | geometry | * | json(as JSON) jsonlist(as JSON) jsonrow(as JSON) jsonvalue(as JSON)
-exact | reals | * | any array column(write) composite composites empty json jsonrow jsonvalue(as JSON) nullable(write) nulls rows rowscomposites
+exact | reals | * | any array composite composites empty json jsonrow jsonvalue(as JSON) nulls rows rowscomposites
 exact | regclass | pg_class | any(another type) compared(another type)
 exact | timestamptz | -infinity | any array column compared composite composites json jsonlist jsonrow jsonvalue nullable nulls row rows rowscomposites
 exact | timestamptz | infinity | any array column compared composite composites json jsonlist jsonrow jsonvalue nullable nulls row rows rowscomposites
@@ -44,7 +44,7 @@ library | numeric | -Infinity | any array column compared composite composites j
 library | numeric | Infinity | any array column compared composite composites json jsonlist jsonrow jsonvalue nullable nulls row rows rowscomposites
 library | numeric | NaN | any array column compared composite composites json jsonlist jsonrow jsonvalue nullable nulls row rows rowscomposites
 library | numrange | [NaN,NaN] | any array column compared composite composites json jsonlist jsonrow jsonvalue nullable nulls row rows rowscomposites
-library | reals | * | any array column(write) composite composites empty json jsonrow jsonvalue(as JSON) nullable(write) nulls rows rowscomposites
+library | reals | * | any array composite composites empty json jsonrow jsonvalue(as JSON) nulls rows rowscomposites
 library | regclass | pg_class | any(another type) compared(another type)
 library | spans | [-infinity,infinity] | any array column compared composite composites json jsonlist jsonrow jsonvalue nullable nulls row rows rowscomposites
 library | spans | [1 day,1 mon 2 days) | any array column compared composite composites json jsonlist jsonrow jsonvalue nulls row rows rowscomposites
@@ -64,7 +64,7 @@ nested | geometry | LINESTRING M (1 2 3, 4 5 6) | built dimensions jsondimension
 nested | geometry | POINT EMPTY | built dimensions jsondimensions nulldimensions
 nested | geometry | POINT Z (1 2 3) | built dimensions jsondimensions nulldimensions
 nested | geometry | SRID=4326;POINT(1 2) | built dimensions jsondimensions nulldimensions
-nested | reals | * | any array built column(write) composite composites dimensions empty json jsondimensions jsonrow jsonvalue(as JSON) nullable(write) nulldimensions nulls rows rowscomposites
+nested | reals | * | any array built composite composites dimensions empty json jsondimensions jsonrow jsonvalue(as JSON) nulldimensions nulls rows rowscomposites
 nested | regclass | pg_class | any(another type) compared(another type)
 nested | timestamp | -infinity | any array built column compared composite composites dimensions json jsondimensions jsonlist jsonrow jsonvalue nullable nulldimensions nulls row rows rowscomposites
 nested | timestamp | infinity | any array built column compared composite composites dimensions json jsondimensions jsonlist jsonrow jsonvalue nullable nulldimensions nulls row rows rowscomposites

@@ -5,7 +5,7 @@ concatenated.sql: many () -> { id: int4 } key (id)
 delete_using.sql: many () -> { id: int4 }
 derived.sql: many () -> { id: int4 } key (id)
 derived_collate.sql: many () -> { id: int4 } key (id)
-domain_cast.sql: many (x: public.ci_text(¬NUL)) -> { id: int4 } key (id)
+domain_cast.sql: many (x: text(¬NUL)) -> { id: int4 } key (id)
 domain_column.sql: many () -> { id: int4 } key (id)
 domain_function.sql: many () -> { id: int4 } key (id)
 domain_literal.sql: many () -> { id: int4 } key (id)
