@@ -349,6 +349,10 @@ pub struct Outer {
     /// reads a block comment left open to the end of the text. Absent where only whitespace follows.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub end: Option<usize>,
+    /// Where in the rewritten statement the query its leading `with` names tables for starts, as a byte offset, on SQL
+    /// Server ([`crate::lex::with_end`]): a query written around the statement goes after its `with`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub with: Option<usize>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -553,6 +557,7 @@ fn finish(analysis: &mut Analysis, sql: &str, dialect: Dialect) {
     }
     if let Some(outer) = analysis.outer.as_mut() {
         outer.end = crate::lex::body_end(&analysis.rewritten.sql, dialect, analysis.sql_mode);
+        outer.with = if dialect == Dialect::Sqlserver { crate::lex::with_end(&analysis.rewritten.sql, dialect) } else { None };
     }
     #[cfg(feature = "reading")]
     {

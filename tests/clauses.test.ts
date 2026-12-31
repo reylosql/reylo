@@ -212,12 +212,10 @@ test("a query takes clauses where it returns any number of rows and leaves sorti
   assert.throws(() => define("insert into posts select * from posts where team_id = :team_id returning id, title, points, author", { cardinality: "many" }).extend(limit(1)), /where Reylo read its statement as a query, and this one is not/);
   // Two columns of one name can't be read by name from outside.
   assert.throws(() => define("select p.id, q.id from posts p, posts q where p.team_id = :team_id", { cardinality: "many", outer: {}, columns: [["id", "int"], ["id", "int"]] }).extend(limit(1)), /returns two named "id": name one with `as`\./);
-  // Only Postgres, MySQL and SQLite take clauses and a count, whose placeholders and paging Reylo writes.
-  const onSqlServer = defineQuery<{}, { id: number }, "many", "sqlserver">({ dialect: "sqlserver", sql: "select id from posts", params: [], columns: [["id", "int"]], cardinality: "many", outer: {}, source: "posts.sql" });
-  // @ts-expect-error A SQL Server query takes no clauses.
-  assert.throws(() => onSqlServer.extend(limit(1)), /^TypeError: posts\.sql: A query takes clauses on Postgres, MySQL and SQLite, whose placeholders and paging Reylo writes, and this is a SQL Server statement\.$/);
-  // @ts-expect-error A SQL Server query has no count.
-  assert.throws(() => count(onSqlServer), /^TypeError: posts\.sql: count\(\) takes a query on Postgres, MySQL and SQLite, whose placeholders and paging Reylo writes, and this is a SQL Server statement\.$/);
+  // SQL Server reads a derived table's columns by name too, in any case, and refuses one with none.
+  const onSqlServer = (columns: [string, string][]) => defineQuery<{}, { id: number }, "many", "sqlserver">({ dialect: "sqlserver", sql: "select id, n from posts", params: [], columns: columns as never, cardinality: "many", outer: {}, source: "posts.sql" });
+  assert.throws(() => onSqlServer([["id", "int"], ["ID", "int"]]).extend(limit(1)), /returns two named "id" and "ID": name one with `as`\./);
+  assert.throws(() => count(onSqlServer([["id", "int"], ["", "int"]])), /posts\.sql: count\(\) takes a query over its columns by name, and it returns one with none: name it with `as`\./);
 });
 
 test("clauses filter, sort, page and count a Postgres query's rows", { skip: pgLive }, async () => {
@@ -397,7 +395,7 @@ test("clauses read a fragment's strings, quoted names and comments as each datab
   const corpus = JSON.parse(await readFile(new URL("../engine/core/tests/lexical.json", import.meta.url), "utf8")) as { cases: { about: string; text: string; readings: Partial<Record<string, { comments?: string[] }>> }[] };
   let held = 0;
   for (const c of corpus.cases) {
-    for (const dialect of ["postgres", "mysql", "sqlite"] as const) {
+    for (const dialect of ["postgres", "mysql", "sqlite", "sqlserver", "clickhouse"] as const) {
       const comments = c.readings[dialect]?.comments;
       if (comments === undefined) continue;
       const read = readMode(c.text, dialect, true);
@@ -409,13 +407,13 @@ test("clauses read a fragment's strings, quoted names and comments as each datab
   // Every placeholder the engine finds is code to the reader, outside any string, name or comment.
   const params = corpus.cases as { about: string; text: string; readings: Partial<Record<string, { params?: string[] }>> }[];
   for (const c of params) {
-    for (const dialect of ["postgres", "mysql", "sqlite"] as const) {
+    for (const dialect of ["postgres", "mysql", "sqlite", "sqlserver", "clickhouse"] as const) {
       const names = c.readings[dialect]?.params;
       if (names === undefined) continue;
       const { code } = readMode(c.text, dialect, true);
       for (const name of new Set(names)) {
-        // A placeholder is written `:name`, or in a dialect's own form, as SQLite's `$name` and `@name`.
-        const at = [...c.text.matchAll(new RegExp(`[:$@]${name}(?![\\p{L}\\p{N}_])`, "gu"))].map((m) => m.index!);
+        // A placeholder is written `:name`, or in a dialect's own form, as SQLite's `$name` and `@name` and ClickHouse's `{name:Type}`.
+        const at = [...c.text.matchAll(new RegExp(`${dialect === "clickhouse" ? "[:{][^\\p{L}\\p{N}_]*" : "[:$@]"}${name}(?![\\p{L}\\p{N}_])`, "gu"))].map((m) => m.index!);
         assert.ok(at.some((i) => code[i]), `${dialect}: ${c.about}: the placeholder ${name} is code`);
       }
     }

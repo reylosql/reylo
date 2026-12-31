@@ -21,6 +21,7 @@
 import type { AnyClient } from "./definition.ts";
 import { cutFraction } from "./engine-type.ts";
 import { readBigInteger, readDecimal } from "./sqlserver-values.ts";
+import { sqlserverCast } from "./sqlserver-casts.ts";
 import { refuseAt, rowBy, rowsOf, sent, type Bound, type Driver, type Read, type Statement } from "./statement.ts";
 import { DecodeError, describe, utf8Length } from "./values.ts";
 
@@ -78,7 +79,13 @@ async function onMssql(types: Types, lowBytes: boolean, c: AnyClient, request: A
   while (at && !at.config?.options) at = at.parent;
   if (at?.config.options.useUTC === false) throw new TypeError("Reylo reads SQL Server's dates and times in UTC, and this pool reads them in the process's time zone: create it with options.useUTC left on, its default.");
   const { signal } = bound, values = [...bound.values];
-  const declare = (q.declare ?? []) as readonly (Declared | undefined)[];
+  // A clause's value is written here, as the type beside it says.
+  const declare = (q.declare ?? []).map((type, i): Declared | undefined => {
+    if (typeof type !== "string") return type;
+    const at = q.params[i] as readonly [string], { declared, write } = sqlserverCast(type);
+    if (values[i] !== null) values[i] = write(values[i], at[0], bound);
+    return declared;
+  });
   const going = <T>(v: T): T => {
     if (signal?.aborted) throw signal.reason;
     return v;
