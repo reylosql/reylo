@@ -11,6 +11,8 @@ insert_identity.sql: one (total: decimal(10,2)) -> { id: int? }
 option_text.sql: many () -> { doubled: decimal(12,2), msg: nvarchar(≤100 units, UTF-16, ill-formed)? }
 options_off.sql: many () -> { doubled: decimal(12,2)? }
 return_early.sql: at_most_one (flag: int, id: int) -> { id: int, note: nvarchar(≤50 units, UTF-16, ill-formed)? }
+select_compound.sql: one () -> { total: decimal(12,2)? }
+set_compound.sql: one (by: int) -> { n: int? }
 table_variable.sql: many (min: decimal(38,19)) -> { id: int, total: decimal(10,2) }
 temp_table.sql: many () -> {  } !! reylo6: The metadata could not be determined because statement 'insert #t values (1)' uses a temp table.  Metadata discovery only supports temp tables when analyzing a single-statement batch. SQL Server describes no batch that fills a temporary table: use a table variable, as in declare @t table (id int).
 total_of_variable.sql: one () -> { since: int?, n: int, doc: json { since: int?, n: int } }
