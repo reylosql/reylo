@@ -74,7 +74,8 @@ fn reserved(parser: &Parser) -> bool {
 
 /// sqlparser's SQL Server dialect, with T-SQL's reserved keywords never an alias written without
 /// `as` ([`RESERVED`]). It reports the SQL Server dialect's type, so every check the parser makes for
-/// that dialect holds, and answers every other question as that dialect does.
+/// that dialect holds, and answers every other question as that dialect does. THROW, which that dialect
+/// never takes for an alias, is no reserved keyword: a `throw` after a select item or a table is its name.
 #[derive(Debug)]
 struct TSql;
 
@@ -83,10 +84,10 @@ impl Dialect for TSql {
         TypeId::of::<MsSqlDialect>()
     }
     fn is_select_item_alias(&self, explicit: bool, kw: &Keyword, parser: &mut Parser) -> bool {
-        (explicit || !reserved(parser)) && MsSqlDialect {}.is_select_item_alias(explicit, kw, parser)
+        *kw == Keyword::THROW || (explicit || !reserved(parser)) && MsSqlDialect {}.is_select_item_alias(explicit, kw, parser)
     }
     fn is_table_factor_alias(&self, explicit: bool, kw: &Keyword, parser: &mut Parser) -> bool {
-        (explicit || !reserved(parser)) && MsSqlDialect {}.is_table_factor_alias(explicit, kw, parser)
+        *kw == Keyword::THROW || (explicit || !reserved(parser)) && MsSqlDialect {}.is_table_factor_alias(explicit, kw, parser)
     }
     // Every other method the SQL Server dialect has of its own, as it answers it.
     fn is_delimited_identifier_start(&self, ch: char) -> bool {
@@ -592,7 +593,8 @@ mod tests {
             ("rollback transaction throw;", false),
             ("if error_number() <> 2627 throw;", false),
             ("if @@trancount > 0 rollback tran; throw;", true),
-            ("select @m = error_message() throw;", false),
+            ("insert into log (msg) select error_message() throw;", false),
+            ("select @n = count(*) from log throw;", false),
             ("print 'no'; throw", true),
             ("raiserror('no', 16, 1);", true),
             ("raiserror('no', 10, 1);", false),
