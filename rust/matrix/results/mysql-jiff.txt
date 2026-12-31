@@ -1,4 +1,4 @@
-363 exact, 39 refused, 0 wrong, 4 of JSON with no schema, 14 writes of a value whose read is refused
+384 exact, 38 refused, 0 wrong, 4 of JSON with no schema, 14 writes of a value whose read is refused
 
 refused | varchar_bin | every value | A column list says what each key holds: its type and `not null`. `collate` belongs to the table's definition. | member
 refused | decimal | '12345678901234567890123456789012345.12345678901234567890... | the value is out of rust_decimal's range: read the column as text (`cast(x as char)`) to keep it | column
@@ -17,7 +17,6 @@ refused | json | 'null' | the member v holds JSON's null, which the database rea
 schemaless | json | json_object('d', cast('1.10' as decimal(10,2))) | {"d": 1.10} was stored as {"d": 1.1} | column, param, member, json
 refused | tinyint_1 | 5 | the column holds 5, which is neither 0 nor 1: read it as a number (`x + 0`) to keep it | column
 refused | tinyint_1 | 5 | the JSON at v holds "5", which bool can't: write it as text (`cast(x as char)`) to keep it | json
-refused | float | 3.4028234663852886e38 | error returned from database: 1264 (22003): Out of range value for column 'v' at row 1 | member
 refused | varchar_4 | 'ABCD ' | the member v holds 4 characters, and this one has 5 | member
 refused | varchar_4 | 'ABCD ' | the parameter v holds 4 characters, and this one has 5 | cast
 refused | varchar_4 | 'ABCDE' | the member v holds 4 characters, and this one has 5 | member

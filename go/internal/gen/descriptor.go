@@ -2,6 +2,7 @@ package gen
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 )
 
@@ -46,6 +47,20 @@ func (d Descriptor) sent() string {
 		return sql
 	}
 	return commented(sql, d.tag, d.Dialect.Name)
+}
+
+// prepares says whether a statement is prepared before it runs, whatever the driver does with one that isn't: with its
+// interpolateParams, go-sql-driver/mysql writes the values into the text.
+func (d Descriptor) prepares() bool {
+	return d.Dialect.Name == "mysql" && slices.ContainsFunc(d.Params, misread)
+}
+
+// misread says whether MySQL may read a parameter as another value once the driver has written it into a text. It
+// writes a decimal or a time in quotes, which arithmetic and an IN read as a double, and a comparison as text, and 5.0
+// as the integer 5.
+func misread(s Slot) bool {
+	t := valueKind(s.Type)
+	return t != nil && (t.Kind == "decimal" || t.Kind == "float" || t.Kind == "duration")
 }
 
 // untailed is a SQLite statement without the semicolon that ends it and what follows, which is comments and
@@ -122,8 +137,9 @@ type Slot struct {
 	Lists []List `json:"-"`
 	// A SQL Server parameter's, whose own type a result takes: how many digits of a second a time has (line.Lengths).
 	Length *int `json:"-"`
-	// A parameter's of MySQL or SQL Server: whether its ::type is a cast that Reylo expands (line.Types).
-	Cast bool `json:"-"`
+	// A parameter's of MySQL or SQL Server: whether its ::type is a cast that Reylo expands, and that type (line.Types).
+	Cast    bool   `json:"-"`
+	Written string `json:"-"`
 }
 
 // List is a part of a statement, from its byte Start to End, that holds an entry for each member of a row.
@@ -191,8 +207,57 @@ func (t *Type) flatten() {
 	}
 }
 
+// integer is the narrowest integer type that holds each value of a union of integers, or nil for another type, or where
+// none of 64 bits does.
+func (t *Type) integer() *Type {
+	if t.Kind != "union" || len(t.Members) == 0 {
+		return nil
+	}
+	var signed, unsigned int // the widest of each
+	for _, one := range t.Members {
+		if one = valueKind(one); one == nil || one.Kind != "integer" || one.Bits < 1 || one.Bits > 64 {
+			return nil
+		}
+		if one.Unsigned {
+			unsigned = max(unsigned, one.Bits)
+		} else {
+			signed = max(signed, one.Bits)
+		}
+	}
+	switch {
+	case signed == 0:
+		return &Type{Kind: "integer", Bits: unsigned, Unsigned: true}
+	case 2*unsigned <= 64:
+		// A signed type of twice an unsigned one's width holds it.
+		return &Type{Kind: "integer", Bits: max(signed, 2*unsigned)}
+	}
+	return nil
+}
+
+// widen makes each union of integers in t the integer type that holds them. MySQL sends max(id) of an INT as an INT or
+// as a BIGINT, by how it runs the statement.
+func (t *Type) widen() {
+	if t == nil {
+		return
+	}
+	if one := t.integer(); one != nil && t.Label == "" && !t.declared {
+		*t = *one
+		return
+	}
+	if t.Element != nil {
+		t.Element.Type.widen()
+	}
+	if t.Value != nil {
+		t.Value.Type.widen()
+	}
+	for _, f := range t.Fields {
+		f.Type.widen()
+	}
+}
+
 // Size is how many elements, characters or bytes a value holds: exactly Exact, or at most Max, where known.
 type Size struct {
+	Unit  string `json:"unit"` // byte or code_unit, else characters of text and bytes of bytes
 	Exact *int64 `json:"exact"`
 	Max   *int64 `json:"max"`
 }

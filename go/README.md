@@ -69,7 +69,7 @@ A value that may be null is a pointer; a slice or raw JSON is nil for null, and 
 
 | Database type | Go |
 | --- | --- |
-| integers | `int8` to `int64`, `uint8` to `uint64` for unsigned ones |
+| integers | `int8` to `int64`, `uint8` to `uint64` for unsigned ones. A MySQL column that comes as one of two by how the server runs the statement, as `max(id)` does, has the one that holds both |
 | floats | `float32`, `float64` |
 | text | `string` |
 | `boolean`, `tinyint(1)` (MySQL), `bit` (SQL Server) | `bool` |
@@ -108,7 +108,7 @@ An array of an enum type, a composite type and a vector need no `LoadTypes` or `
 - **A composite's fields** are read and written by name, so a type or a table with its fields in another order works the same. Postgres sends them by position, so each connection is asked for their order once, before the first statement that reads one. A type that has lost or renamed a field is an error. A parameter can't be one: take it as a member of a `::row(…)`, which goes by name. Open new connections after a migration that changes one, with `pool.Reset()`: an open connection keeps the order it was told.
 - **Postgres's `money`** is read and written in the C locale's form, `$1,234.56`, which en_US shares. In a session with another `lc_monetary`, reading one or passing one is an error (the session is asked before each statement that passes one, a round trip more), and so is passing one finer than a cent.
 - **A Postgres array of two or more dimensions** is an error when the row is read. Set `allow_nested_arrays: true` in `.reylo.yaml` to have every array column and parameter as a `pgtype.Array[T]`, which holds its dimensions. A `box[]` and a PostGIS array keep one.
-- **A type written for a parameter is its own**, on a member of a `::row(…)` or `::rows(…)` and in a cast Reylo expands, which is MySQL's and SQL Server's. A decimal finer than it, or with more whole digits, is an error that names it, and a finer time is cut, never rounded up. That goes for an array's elements and a composite's fields, and a Postgres domain is read as its base type. A parameter stored straight in a column and a `::` cast on Postgres go by the database's own rounding.
+- **A type written for a parameter is its own**, on a member of a `::row(…)` or `::rows(…)` and in a cast Reylo expands, which is MySQL's and SQL Server's. A decimal finer than it, or with more whole digits, is an error that names it, and a finer time is cut, never rounded up. Text or bytes longer than it are an error, a trailing space included, and so are bytes shorter than a `binary(n)`, where the database would cut or pad them and report nothing. So is a character that the code page of a SQL Server `varchar(n)` cast may not have, which it would write as a `?`. MySQL drops the spaces a `char(n)` ends in, as the type does. That goes for an array's elements and a composite's fields, and a Postgres domain is read as its base type. A parameter stored straight in a column and a `::` cast on Postgres go by the database's own rounding.
 - **A parameter nothing types** stops the run. With `allow_untyped_params: true` it's an `any`.
 
 Outside a `STRICT` table, a SQLite column is read as the type it's declared:
@@ -202,13 +202,17 @@ On MySQL, every row of a call leaves out the same `?` members, since one insert 
 - MySQL's `TIMESTAMP` comes back in the session's time zone, and go-sql-driver/mysql reads and writes a time in its `loc`: set both to UTC (`loc=UTC&time_zone=%27%2B00%3A00%27` in the DSN; `loc` is UTC by default) for the `time.Time` to be the instant the column holds.
 - With another `loc`, set `parseTime=true` too, or a `datetime` is read as UTC and written in `loc`. The driver still reads a `datetime` in the hour that daylight saving skips there, or repeats, as another instant, which UTC has none of.
 - MySQL writes a `FLOAT` with six significant digits on its text protocol, which go-sql-driver/mysql uses for a statement with no parameters.
+- On MySQL, a statement with a decimal, float or time parameter is prepared before it runs, even with `interpolateParams=true`. The driver would otherwise write a decimal or a time in quotes, which MySQL computes with as a double or compares as text, and the float `5.0` as the integer `5`. So `DBTX` has `PrepareContext` there.
 - For a SQLite date column that holds numbers, use `cast(placed_on as integer)`. mattn/go-sqlite3 and ncruces/go-sqlite3 otherwise read any number as a time, so a year or a compact date such as `20260102` comes back as a wrong date.
 - Leave mattn/go-sqlite3's `_loc` and modernc.org/sqlite's `_timezone` unset, so that a SQLite date with no offset is read in UTC.
 - mattn/go-sqlite3 reads any number above 0 in a `BOOLEAN` column as true, and any other as false. With the other two drivers, a number that isn't 1 or 0 is an error.
 - SQLite drivers can return `time.Time` even for `cast(day as text)`. The read fails rather than guessing the original text. To read the bytes, use `select cast(day as blob) as day from visits`.
 - On SQL Server, a `time.Time` whose year isn't from 1 to 9999 is an error. go-mssqldb would send the first or the last instant it has.
 - A `uniqueidentifier` is read in SQL Server's byte order, go-mssqldb's default: leave its `guid conversion` option off.
-- On SQL Server, a statement with parameters runs through `sp_executesql`, which declares each one as the type Reylo inferred. A lookup by a `varchar` key then uses its index. Text past ASCII still goes as `nvarchar`. A wrapper that logs queries sees the call, which names the `.sql` file, and finds the statement in its first argument.
+- On SQL Server, a statement with parameters runs through `sp_executesql`, which declares each one as the type Reylo inferred. A lookup by a `varchar` key then uses its index. A wrapper that logs queries sees the call, which names the `.sql` file, and finds the statement in its first argument.
+- A `varchar` parameter on SQL Server takes the characters in the database's code page. Any other, such as `李` in a Latin1 database, is an error: keep such text in an `nvarchar` column. A search such as `name like '%' + :q + '%'` takes a `varchar` too, whatever the column, and `N'%' + :q + N'%'` an `nvarchar`.
+- For a `varchar` column whose collation has another code page than the database's, a `_UTF8` one among them, write `:name::nvarchar(40)`. SQL Server otherwise writes the nearest character that page has, or a `?`, and looks for that one. On a Japanese, Chinese or Korean code page, which Reylo doesn't check yet, text past ASCII goes as `nvarchar`.
+- The rows a write changed are go-mssqldb's count on SQL Server, which adds up the whole batch: a trigger's writes count too, and so does each `declare @name … = …`.
 
 ### Query comments
 
@@ -225,6 +229,7 @@ Set `sqlcommenter: false` in `.reylo.yaml` to leave it out.
 - **A value that can't be sent** is an error that names its parameter, and nothing runs: `insert_user.sql: parameter :profile: json: unsupported value: NaN`.
 - **A null for a parameter that takes none** is one too, such as an unset `pgtype.Numeric` or `netip.Prefix`, one of those in a list, or a `NaN` on SQLite, which would store it as NULL.
 - **A value that can't be read** names its statement and its column.
+- **A second result set** on SQL Server is an error. A trigger that selects sends its rows before the statement's own. The statement has run by then, so roll back or don't run it again.
 - **The database's own errors** are the driver's, so `errors.As` finds a `*pgconn.PgError`.
 
 ## Status

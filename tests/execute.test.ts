@@ -13,8 +13,8 @@ import { existsSync, mkdtempSync, writeFileSync } from "node:fs";
 import { tmpdir } from "node:os";
 import { engine as loadEngine, type EngineIo } from "../src/engine.ts";
 import { marksOf, sqlModule } from "../src/loader.ts";
-import { connect, createServer, type AddressInfo, type Socket } from "node:net";
 import { closeSessions, DRIVERS, driver, handWritten, MODULE, MYSQL, mysqlDatabase, mysqlLive, pgLive, plain, postgresDatabase, sqliteWasm } from "./helpers.ts";
+import { refusingPrepares } from "./mysql-stand-in.ts";
 import { bunSql, mariadbPool, mariadbRows, mysql2Pool, mysqlRows, neonSql, pgPool, pgPromise, postgresJsSql } from "./stand-ins.ts";
 
 // Each fake client records what execute handed it and answers the way its driver does; the
@@ -805,49 +805,11 @@ test("mysql: a BIT wider than one bit is bound as the integer its bits make, a n
   await assert.rejects(async () => execute(pool, bits64, { b: new Uint8Array(65536).fill(1), n: 1 }), /is a BIT\(64\), and its bytes hold more than 64 bits/);
 });
 
-// A proxy in front of the test MySQL that refuses prepared statements as Cloudflare Hyperdrive does:
-// a client's command is a packet with sequence id 0, and COM_STMT_PREPARE (0x16) gets an error
-// packet with Hyperdrive's message. Clients connect without TLS, so the proxy reads their packets.
-async function refusingPrepares(): Promise<{ port: number; close(): Promise<void> }> {
-  const u = new URL(MYSQL!);
-  const sockets = new Set<Socket>();
-  const proxy = createServer((client) => {
-    const upstream = connect(Number(u.port), u.hostname);
-    sockets.add(client).add(upstream);
-    let pending = Buffer.alloc(0);
-    upstream.on("data", (d) => client.write(d));
-    client.on("data", (d: Buffer) => {
-      pending = Buffer.concat([pending, d]);
-      while (pending.length >= 4 && pending.length >= 4 + pending.readUIntLE(0, 3)) {
-        const packet = pending.subarray(0, 4 + pending.readUIntLE(0, 3));
-        pending = pending.subarray(packet.length);
-        if (packet[3] !== 0 || packet[4] !== 0x16) {
-          upstream.write(packet);
-          continue;
-        }
-        const payload = Buffer.concat([Buffer.from([0xff, 0x2b, 0x05]), Buffer.from("#HY000Hyperdrive does not currently support MySQL COM_STMT_PREPARE messages")]);
-        const head = Buffer.alloc(4);
-        head.writeUIntLE(payload.length, 0, 3);
-        head[3] = 1;
-        client.write(Buffer.concat([head, payload]));
-      }
-    });
-    const end = () => (client.destroy(), upstream.destroy());
-    client.on("close", end).on("error", end);
-    upstream.on("close", end).on("error", end);
-  });
-  await new Promise<void>((done) => proxy.listen(0, "127.0.0.1", done));
-  return {
-    port: (proxy.address() as AddressInfo).port,
-    close: () => new Promise<void>((done) => (sockets.forEach((s) => s.destroy()), proxy.close(() => done()))),
-  };
-}
-
 const mariadbLive = mysqlLive || (!existsSync(join(DRIVERS, "mariadb")) && "lab/drivers is not installed");
 
 test("mysql: through a server that refuses prepared statements, as Cloudflare Hyperdrive does, mysql2 and mariadb run on their Hyperdrive adapters, in either sql_mode, and the ordinary ones name those", { skip: mariadbLive }, async () => {
   const own = await mysqlDatabase("reylo_execute_refusing", "create table users (id int primary key, name text not null); insert into users values (1, 'Ada'), (2, 'C:\\\\dir\\\\ it''s')");
-  const proxy = await refusingPrepares();
+  const proxy = await refusingPrepares(MYSQL!);
   const u = new URL(MYSQL!);
   const connection = { host: "127.0.0.1", port: proxy.port, user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: new URL(own.url).pathname.slice(1) };
   const q: QueryModule<"mysql"> = { dialect: "mysql", sql: "select name from users where id = :id", params: ["id"] };
@@ -974,7 +936,7 @@ function mariadbShapes(connection: Record<string, unknown>, hyperdrive = false):
 test("mysql: where the server refuses prepared statements, as Cloudflare Hyperdrive does, mariadb stores a value as given whatever a stored routine has left the server reporting of the session's sql_mode, since Reylo writes each value for the sql_mode the session reads", { skip: mariadbLive }, async () => {
   const own = await mysqlDatabase("reylo_execute_mariadb_mode", "create table t (id int primary key, s varchar(80)); create procedure escapes_nothing() set session sql_mode = concat(@@session.sql_mode, ',NO_BACKSLASH_ESCAPES'); create procedure escapes() set session sql_mode = replace(@@session.sql_mode, 'NO_BACKSLASH_ESCAPES', '')");
   const u = new URL(MYSQL!);
-  const proxy = await refusingPrepares();
+  const proxy = await refusingPrepares(MYSQL!);
   const connection = { host: "127.0.0.1", port: proxy.port, user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: new URL(own.url).pathname.slice(1) };
   const ins: QueryModule<"mysql"> = { dialect: "mysql", sql: "insert into t (id, s) values (:id, :s)", params: ["id", "s"] };
   // Each routine leaves the server reporting the other sql_mode than the session's. Written for the
@@ -1128,7 +1090,7 @@ test("mysql: through reylo/adapters/mariadb-hyperdrive, mariadb's query() gets e
 test("mysql: where the server refuses prepared statements, as Cloudflare Hyperdrive does, mariadb runs a statement whose build read its strings under NO_BACKSLASH_ESCAPES on a session that reads them so, with its value at its own placeholder, where the driver's own scan would write the value into one of its strings", { skip: mariadbLive }, async () => {
   const own = await mysqlDatabase("reylo_execute_mariadb_scan", "create table t (id int primary key); create procedure escapes() set session sql_mode = replace(@@session.sql_mode, 'NO_BACKSLASH_ESCAPES', '')");
   const u = new URL(MYSQL!);
-  const proxy = await refusingPrepares();
+  const proxy = await refusingPrepares(MYSQL!);
   const connection = { host: "127.0.0.1", port: proxy.port, user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: new URL(own.url).pathname.slice(1) };
   try {
     // The driver alone, on a session that reads the statement as its build did, runs the value as
@@ -1166,7 +1128,7 @@ test("mysql: where the server refuses prepared statements, as Cloudflare Hyperdr
 test("mysql: where the server refuses prepared statements, as Cloudflare Hyperdrive does, mariadb runs each value at the placeholder its build found, where the driver's own scan of the text would write it into a string or a comment, and it would run as SQL", { skip: mariadbLive }, async () => {
   const own = await mysqlDatabase("reylo_execute_mariadb_scanned", "create table t (id int primary key, note varchar(8), owner varchar(8), name varchar(8)); insert into t values (1, 'ソ', 'x? ', 'a'), (2, 'ソ', 'y', 'b'); create procedure escapes_nothing() set session sql_mode = concat(@@session.sql_mode, ',NO_BACKSLASH_ESCAPES')");
   const u = new URL(MYSQL!);
-  const proxy = await refusingPrepares();
+  const proxy = await refusingPrepares(MYSQL!);
   const connection = { host: "127.0.0.1", port: proxy.port, user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: new URL(own.url).pathname.slice(1) };
   // The driver's scan reads past the byte after a placeholder, so it never sees this comment open,
   // finds `why?`, and takes the quote in `it's` to open a string that hides the second placeholder.
@@ -1218,7 +1180,7 @@ test("mysql: where the server refuses prepared statements, as Cloudflare Hyperdr
 test("mysql: where the server refuses prepared statements, as Cloudflare Hyperdrive does, mariadb refuses a value holding a character outside ASCII where it writes text in another charset than the session reads, as after SET NAMES on a server that reports no change of charset", { skip: mariadbLive }, async () => {
   const own = await mysqlDatabase("reylo_execute_mariadb_encoder", "create table t (id int primary key, s varbinary(80))");
   const u = new URL(MYSQL!);
-  const proxy = await refusingPrepares();
+  const proxy = await refusingPrepares(MYSQL!);
   const connection = { host: "127.0.0.1", port: proxy.port, user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: new URL(own.url).pathname.slice(1) };
   const ins: QueryModule<"mysql"> = { dialect: "mysql", sql: "insert into t (id, s) values (:id, :s)", params: ["id", "s"] };
   // SJIS writes ソ as 0x83 0x5c, which a session in UTF-8 reads as a byte and a backslash: that
@@ -1250,7 +1212,7 @@ test("mysql: where the server refuses prepared statements, as Cloudflare Hyperdr
 test("mysql: where the server refuses prepared statements, as Cloudflare Hyperdrive does, a run on mariadb that reads the session first reads it as the runs called before it leave it", { skip: mariadbLive }, async () => {
   const own = await mysqlDatabase("reylo_execute_mariadb_answered", "create table t (id int primary key, s varchar(80))");
   const u = new URL(MYSQL!);
-  const proxy = await refusingPrepares();
+  const proxy = await refusingPrepares(MYSQL!);
   const connection = { host: "127.0.0.1", port: proxy.port, user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: new URL(own.url).pathname.slice(1) };
   const escapesNothing: QueryModule<"mysql"> = { dialect: "mysql", sql: "set session sql_mode = 'NO_BACKSLASH_ESCAPES'", params: [] };
   const ins: QueryModule<"mysql"> = { dialect: "mysql", sql: "insert into t (id, s) values (:id, :s)", params: ["id", "s"] };
@@ -1298,7 +1260,7 @@ test("mysql: PlanetScale, which writes an array as a list of values, refuses one
 test("mysql: where the server refuses prepared statements, as Cloudflare Hyperdrive does, a run on mariadb whose session needs no read hands the driver its statement before anything is awaited, so the connection's own rollback() called next follows it", { skip: mariadbLive }, async () => {
   const own = await mysqlDatabase("reylo_execute_mariadb_rollback", "create table t (id int primary key, s varchar(80))");
   const u = new URL(MYSQL!);
-  const proxy = await refusingPrepares();
+  const proxy = await refusingPrepares(MYSQL!);
   const connection = { host: "127.0.0.1", port: proxy.port, user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: new URL(own.url).pathname.slice(1) };
   const ins: QueryModule<"mysql"> = { dialect: "mysql", sql: "insert into t (id, s) values (:id, :s)", params: ["id", "s"] };
   const conn = through(await driver("mariadb").createConnection(connection), "mariadb-hyperdrive");
@@ -1329,7 +1291,7 @@ test("mysql: on mariadb's query(), a query defined by hand with values needs the
 test("mysql: where the server refuses prepared statements, as Cloudflare Hyperdrive does, a run on mariadb that reads the session first keeps its turn, so a run called after it on the same connection does not overtake it", { skip: mariadbLive }, async () => {
   const own = await mysqlDatabase("reylo_execute_mariadb_turn", "create table t (id int primary key, s varchar(80))");
   const u = new URL(MYSQL!);
-  const proxy = await refusingPrepares();
+  const proxy = await refusingPrepares(MYSQL!);
   const connection = { host: "127.0.0.1", port: proxy.port, user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: new URL(own.url).pathname.slice(1) };
   const ins: QueryModule<"mysql"> = { dialect: "mysql", sql: "insert into t (id, s) values (:id, :s)", params: ["id", "s"] };
   const all: QueryModule<"mysql"> = { dialect: "mysql", sql: "select s from t", params: [] };
@@ -1356,7 +1318,7 @@ test("mysql: where the server refuses prepared statements, as Cloudflare Hyperdr
 test("mysql: where the server refuses prepared statements, as Cloudflare Hyperdrive does, mariadb, which writes each value into the statement, refuses one holding a character outside ASCII on a connection whose charset is not UTF-8, which could write it with a quote's or a backslash's byte", { skip: mariadbLive }, async () => {
   const own = await mysqlDatabase("reylo_execute_mariadb_charset", "create table t (id int primary key, s varchar(80))");
   const u = new URL(MYSQL!);
-  const proxy = await refusingPrepares();
+  const proxy = await refusingPrepares(MYSQL!);
   const connection = { host: "127.0.0.1", port: proxy.port, user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: new URL(own.url).pathname.slice(1) };
   const ins: QueryModule<"mysql"> = { dialect: "mysql", sql: "insert into t (id, s) values (:id, :s)", params: ["id", "s"] };
   // latin1 keeps a character's low byte, so Ŝ is a backslash's, which would end the literal and add a row.
@@ -1396,7 +1358,7 @@ test("mysql: where the server refuses prepared statements, as Cloudflare Hyperdr
 test("mysql: where the server refuses prepared statements, as Cloudflare Hyperdrive does, mariadb stores bytes as given on a connection whose charset reads a byte of 0x80 or above and a backslash after it as one character, since Reylo writes them as hex", { skip: mariadbLive }, async () => {
   const own = await mysqlDatabase("reylo_execute_mariadb_bytes", "create table t (id int primary key, b varbinary(80), s varchar(80))");
   const u = new URL(MYSQL!);
-  const proxy = await refusingPrepares();
+  const proxy = await refusingPrepares(MYSQL!);
   const connection = { host: "127.0.0.1", port: proxy.port, user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: new URL(own.url).pathname.slice(1) };
   const ins: QueryModule<"mysql"> = { dialect: "mysql", sql: "insert into t (id, b, s) values (:id, :b, :s)", params: ["id", "b", "s"] };
   // 0xe0 begins a character in each of these charsets, whose second byte may be a backslash's.
@@ -1493,7 +1455,7 @@ test("mysql: where values are written into the text, they are written only on a 
 });
 
 test("mysql: through a server that refuses prepared statements, a statement whose strings each sql_mode reads otherwise runs only on a session that reads them as its build did", { skip: mysqlLive }, async () => {
-  const proxy = await refusingPrepares();
+  const proxy = await refusingPrepares(MYSQL!);
   const u = new URL(MYSQL!);
   const client = through(await driver("mysql2/promise").createConnection({ host: "127.0.0.1", port: proxy.port, user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password) }), "mysql2-hyperdrive");
   const attack = "' or 1=1 -- ";
@@ -1551,7 +1513,7 @@ async function builtModule(url: string, name: string, raw: string): Promise<AnyQ
 
 test("mysql: through a server that refuses prepared statements, a built statement's values go in at the engine's places, inside what a cast, a JSON parameter or a structured parameter wraps, a structured insert's lists written again", { skip: mysqlLive }, async () => {
   const own = await mysqlDatabase("reylo_execute_marks", "create table accounts (id int auto_increment primary key, name varchar(9) not null, role varchar(9) not null default 'user')");
-  const proxy = await refusingPrepares();
+  const proxy = await refusingPrepares(MYSQL!);
   const u = new URL(MYSQL!);
   const client = through(await driver("mysql2/promise").createConnection({ host: "127.0.0.1", port: proxy.port, user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: new URL(own.url).pathname.slice(1) }), "mysql2-hyperdrive");
   try {
@@ -1569,9 +1531,61 @@ test("mysql: through a server that refuses prepared statements, a built statemen
   }
 });
 
+test("mysql: a DECIMAL and a TIME are read as their types on every driver, one that writes values into the text too: a product is exact, and a comparison finds its own rows alone", { skip: mariadbLive }, async () => {
+  const own = await mysqlDatabase("reylo_execute_typed", "create table orders (id int primary key, price decimal(10,2) not null, big decimal(20,0) not null, at datetime not null, total decimal(10,2), share decimal(12,6))");
+  const proxy = await refusingPrepares(MYSQL!);
+  const u = new URL(MYSQL!);
+  const at = (port: number) => ({ host: "127.0.0.1", port, user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: new URL(own.url).pathname.slice(1) });
+  const mysql2 = driver("mysql2/promise"), mariadb = driver("mariadb"), { format } = driver("@planetscale/database");
+  const clients: [string, () => Promise<any>][] = [
+    ["mysql2", () => mysql2.createConnection(at(Number(u.port)))],
+    ["mariadb", () => mariadb.createConnection(at(Number(u.port)))],
+    ["mysql2 through its Hyperdrive adapter", async () => through(await mysql2.createConnection(at(proxy.port)), "mysql2-hyperdrive")],
+    ["mariadb through its Hyperdrive adapter", async () => through(await mariadb.createConnection(at(proxy.port)), "mariadb-hyperdrive")],
+    // The statement PlanetScale's client writes, sent as it would go.
+    ["PlanetScale", async () => {
+      const conn = await mysql2.createConnection({ ...at(Number(u.port)), rowsAsArray: true });
+      const execute = async (sql: string, values: unknown[]) => {
+        const [rows, fields] = await conn.query(format(sql, values));
+        return { rows: Array.isArray(rows) ? rows : [], fields: (fields ?? []).map((f: { name: string }) => ({ name: f.name, type: "INT32" })) };
+      };
+      return { execute, end: () => conn.end() };
+    }],
+  ];
+  try {
+    const total = await builtModule(own.url, "total", "update orders set total = round(price * :rate, 2)\n");
+    const share = await builtModule(own.url, "share", "update orders set share = round(:amount / price, 6)\n");
+    const among = await builtModule(own.url, "among", "select id from orders where big in (:a, :b) order by id\n");
+    const timed = await builtModule(own.url, "timed", "select id from orders where time(at) = :t and :t < time'101:00:00' order by id\n");
+    for (const [name, open] of clients) {
+      const client = await open();
+      try {
+        await own.db.query("replace into orders values (1, 1.50, 9007199254740993, '2026-01-02 23:59:59', null, null), (2, 1.90, 9007199254740992, '2026-01-02 10:00:00', null, null)");
+        // As text, 0.15 makes MySQL multiply doubles: 0.22 and 0.28.
+        for (const rate of ["0.15", "1.5e-1", " 0.15 "]) {
+          await on(client).run(total, { rate });
+          assert.deepEqual((await own.rows("select total from orders order by id")).map((r: { total?: string }) => r.total), ["0.23", "0.29"], `${name}, ${rate}`);
+        }
+        // As the literal 1, a quotient would have 4 decimals.
+        await on(client).run(share, { amount: "1" });
+        assert.deepEqual((await own.rows("select share from orders order by id")).map((r: { share?: string }) => r.share), ["0.666667", "0.526316"], name);
+        // Text that is no decimal stays an error, one that would do for a time too.
+        await assert.rejects(async () => on(client).run(total, { rate: "12:30:00" }), /Truncated incorrect|Incorrect DECIMAL|Incorrect decimal/i, name);
+        assert.deepEqual(plain((await on(client).run(among, { a: "9007199254740992", b: "-5.5" })) as object[]), [{ id: 2 }], name);
+        for (const t of ["23:59:59", "23:59:59.000000"]) assert.deepEqual(plain((await on(client).run(timed, { t })) as object[]), [{ id: 1 }], `${name}, ${t}`);
+      } finally {
+        await client.end();
+      }
+    }
+  } finally {
+    await proxy.close();
+    await own.drop();
+  }
+});
+
 test("mysql: a BIT of any width goes in as it came out, on mysql2 and mariadb and through a server that refuses prepared statements: a comparison finds its row, and a structured parameter, an insert and an update store its bits, and mysql2's execute() refuses one of 2^53 or more", { skip: mariadbLive }, async () => {
   const own = await mysqlDatabase("reylo_execute_bits", "create table bits (id int primary key, b8 bit(8), b64 bit(64))");
-  const proxy = await refusingPrepares();
+  const proxy = await refusingPrepares(MYSQL!);
   const u = new URL(MYSQL!);
   const at = (port: number) => ({ host: "127.0.0.1", port, user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: new URL(own.url).pathname.slice(1) });
   // Each row's BIT(8) and BIT(64): a byte's top bit set, and 2^53 and past it, where a number stops being exact.

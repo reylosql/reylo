@@ -2,7 +2,7 @@ namespace blog.tests
 
 // What a database holds that the generated types don't: each is refused, never read as another value.
 test "a row is read by its columns' names, whatever order the table has them in" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
         let base = url()?
         for (schema, columns, given) in [
             ("moved", "id integer primary key, family text not null, given text not null", "given"),
@@ -22,7 +22,7 @@ test "a row is read by its columns' names, whatever order the table has them in"
 }
 
 test "a table changed under a prepared statement is read anew, or refused" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
         let at = "${url()?}?options=-csearch_path%3Dchanged"
         let pool = sql.pg.Pool.open_url(at)?
         defer pool.close()
@@ -40,7 +40,7 @@ test "a table changed under a prepared statement is read anew, or refused" {
 }
 
 test "a date or a number the type can't hold is refused" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
         let pool = sql.pg.Pool.open_url(url())?
         defer pool.close()
         provide { sql.pg.Pooled(pool) } {
@@ -63,7 +63,7 @@ test "a date or a number the type can't hold is refused" {
 }
 
 test "a label added to an enum since is refused, in a column and in JSON" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
         let pool = sql.pg.Pool.open_url(url())?
         defer pool.close()
         provide { sql.pg.Pooled(pool) } {
@@ -79,7 +79,7 @@ test "a label added to an enum since is refused, in a column and in JSON" {
 }
 
 test "a value in JSON the query builds is its column's, and one that can't be is named by its place" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
         let pool = sql.pg.Pool.open_url(url())?
         defer pool.close()
         provide { sql.pg.Pooled(pool) } {
@@ -112,7 +112,7 @@ test "a value in JSON the query builds is its column's, and one that can't be is
 }
 
 test "lists of boxes, bytes and JSON, and a time finer than Postgres keeps" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
         let pool = sql.pg.Pool.open_url(url())?
         defer pool.close()
         provide { sql.pg.Pooled(pool) } {
@@ -156,14 +156,16 @@ test "lists of boxes, bytes and JSON, and a time finer than Postgres keeps" {
 }
 
 test "a value past its column's length is refused, never cut" {
-    provide { std.sys.Host } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
         let pool = sql.pg.Pool.open_url(url())?
         defer pool.close()
         provide { sql.pg.Pooled(pool) } {
             sql.exec_script("truncate codes")?
-            // Postgres's own rule for a number: rounded to the column's scale, and refused past its precision.
+            // Postgres's own rule for a parameter's number: rounded to the column's scale, and refused past its
+            // precision. A row's member is refused where it would be rounded, so it is sent as it is kept.
             let fits = decimal.Decimal.parse_exact("999.994")?
             let over = decimal.Decimal.parse_exact("999.995")?
+            let held = decimal.Decimal.parse_exact("999.99")?
             // A vector's length is its parameter's type, and a row's is a list of any length.
             let dims = [1f32, 2f32, 3f32]
             for (id, short, fixed, amount, bits, kept) in [
@@ -175,14 +177,14 @@ test "a value past its column's length is refused, never cut" {
                 (6i32, "abc", "abc", fits, "10", ""),
             ] {
                 let one = try { blog.queries.add_code(id: id, short: short, fixed: fixed, amount: amount, bits: bits, dims: dims)? } catch { _ => 0i64 }
-                let many = try { blog.queries.add_codes(codes: [.{ id: id + 100, short: short.clone(), fixed: fixed.clone(), amount, bits: bits.clone(), dims: [1f32, 2f32, 3f32] }])? } catch { _ => 0i64 }
+                let many = try { blog.queries.add_codes(codes: [.{ id: id + 100, short: short.clone(), fixed: fixed.clone(), amount: if id == 4 { over } else { held }, bits: bits.clone(), dims: [1f32, 2f32, 3f32] }])? } catch { _ => 0i64 }
                 assert (one, many) == if kept == "" { (0i64, 0i64) } else { (1i64, 1i64) }
                 for at in [id, id + 100] {
                     let stored = blog.queries.code_text(id: at)?
                     if kept == "" { assert stored is .None } else { assert stored is .Some(row) && row.kept == kept }
                 }
             }
-            let long = try { blog.queries.add_codes(codes: [.{ id: 200, short: "abc", fixed: "abc", amount: fits, bits: "101", dims: [1f32, 2f32, 3f32, 4f32] }])? } catch { _ => 0i64 }
+            let long = try { blog.queries.add_codes(codes: [.{ id: 200, short: "abc", fixed: "abc", amount: held, bits: "101", dims: [1f32, 2f32, 3f32, 4f32] }])? } catch { _ => 0i64 }
             assert long == 0 && blog.queries.code_text(id: 200)? is .None
         }
     }
@@ -202,7 +204,7 @@ priv fn kept_name(n: i64) -> str needs { sql.Db } {
 }
 
 test "calls made at once each keep their own values" {
-    provide { std.sys.Host, std.tasks.Tasks = std.tasks.PoolTasks } {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled, std.tasks.Tasks = std.tasks.PoolTasks } {
         let pool = sql.pg.Pool.open_url(url())?
         defer pool.close()
         provide { sql.pg.Pooled(pool) } {
@@ -216,6 +218,160 @@ test "calls made at once each keep their own values" {
             for (from, read) in [(0i64, one), (100i64, two), (200i64, three)] {
                 assert read == ["Name $n, Bio $n" for n in from..from + 32]
             }
+        }
+    }
+}
+
+test "a composite is a struct by its fields' names, and a range has its bounds" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
+        let pool = sql.pg.Pool.open_url(url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            // The type's fields in another order than the module was written for.
+            sql.exec_script("""
+                drop schema if exists elsewhere cascade; create schema elsewhere; set search_path = elsewhere, public;
+                create type address as ("two words" text, prefs jsonb, since date, zip integer, street text);
+                create table places (id integer primary key, home address, others address[] not null default '{}', open tstzrange not null, seats int4multirange not null, days daterange[] not null default '{}');
+            """)?
+            let since = std.time.parse_date("2026-01-02")?
+            let home = blog.queries.Address { street: .Some("1 \"Main\", (x)"), zip: .Some(-7), since: .Some(since), two_words: .None, prefs: .Some(std.json.Value.parse("[null, 1.10]")?) }
+            let from = std.time.parse_rfc3339("2026-01-01T00:00:00.5Z")?
+            let open: blog.queries.Range<std.time.Timestamp> = .Span { lower: .Included(from), upper: .Open }
+            let days: Vec<Option<blog.queries.Range<std.time.Date>>> = [.Some(.Span { lower: .Included(since), upper: .Excluded(std.time.parse_date("2026-02-01")?) }), .None, .Some(.Empty)]
+            let seats: Vec<blog.queries.Range<i32>> = [.Span { lower: .Included(1), upper: .Excluded(3) }, .Span { lower: .Included(5), upper: .Excluded(7) }]
+            let sent = blog.queries.add_places(places: [
+                .{ id: 1, home: .Some(home.clone()), others: [.Some(home.clone()), .None], open: open.clone(), seats: seats.clone(), days: days.clone() },
+                .{ id: 2, home: .None, others: [], open: .Empty, seats: [], days: [] },
+            ])?
+            assert sent == 2
+            let .Some(place) = blog.queries.get_place(id: 1)? else { assert false; return }
+            assert place.home == .Some(home.clone())
+            assert place.other == .Some(home.clone()) && place.count == .Some(2)
+            assert place.open == open && place.seats == seats && place.days == days
+            let .Some(bare) = blog.queries.get_place(id: 2)? else { assert false; return }
+            assert bare.home is .None && bare.other is .None && bare.open == .Empty && bare.seats.len() == 0
+            let found = blog.queries.places_open(during: .Span { lower: .Open, upper: .Included(from) }, seat: 6)?
+            assert [f.id for f in found] == [1]
+            assert found[0].doc.open == open && found[0].doc.seats == seats
+            sql.exec_script("drop schema elsewhere cascade; reset search_path")?
+            // A composite in a composite, and a list of them, are the same struct both ways.
+            sql.exec_script("truncate contacts")?
+            let who = blog.queries.Contact { name: .Some("Ada"), home: .Some(home.clone()), past: .Some([.None, .Some(home.clone())]) }
+            assert blog.queries.add_contacts(contacts: [.{ id: 1, who: .Some(who.clone()) }, .{ id: 2, who: .None }])? == 2
+            let .Some(contact) = blog.queries.get_contact(id: 1)? else { assert false; return }
+            assert contact.who == .Some(who.clone())
+            // A row would store JSON's null as SQL's, so it is refused by its whole name.
+            let unkept = blog.queries.Contact { past: .Some([.Some(blog.queries.Address { prefs: .Some(std.json.Value.Null), ..home })]), ..who.clone() }
+            let refused = try { let _ = blog.queries.add_contacts(contacts: [.{ id: 3, who: .Some(unkept) }])?; "sent" } catch { blog.queries.Unreadable { query, column, why } => "$query: $column $why", _ => "sql" }
+            assert refused == "queries/add_contacts.sql: who.past.prefs can't be JSON's null, which a row would store as NULL"
+            // A table's row has the table's own types, whatever another table of its name has.
+            sql.exec_script("delete from posts where user_id in (select id from users where email = 'whole@example.com'); delete from users where email = 'whole@example.com'; with u as (insert into users (email, name) values ('whole@example.com', 'Whole') returning id) insert into posts (user_id, title, status) select id, 'One', 'draft' from u")?
+            let rows = blog.queries.whole_rows(email: "whole@example.com")?
+            let .Some(posts) = rows.posts else { assert false; return }
+            assert [p.status for p in posts] == [blog.queries.WholeRowsPostsItemStatus.Draft]
+            let .Some(contacts) = rows.contacts else { assert false; return }
+            assert contacts[0].who == .Some(who.clone()) && contacts[1].who is .None && rows.archived is .Some(_)
+            let .Some(unnamed) = rows.unnamed else { assert false; return }
+            assert unnamed.len() == 1 && unnamed[0].row is .Some(_)
+        }
+    }
+}
+
+priv fn refusal(row: blog.queries.AddExactsExactsItem) -> str needs { sql.Db } {
+    try { let _ = blog.queries.add_exacts(exacts: [row.clone()])?; "sent" } catch { blog.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
+}
+
+test "a row's text is refused past its type's size, where Postgres would cut its spaces" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
+        let pool = sql.pg.Pool.open_url(url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let kept = blog.queries.read_tags(rows: [.{ tag: "ABC ", tags: [.Some("é😀 a"), .None] }])?
+            assert kept[0].tag == "ABC "
+            assert kept[0].tags == [.Some("é😀 a"), .None]
+            for (tag, inner, said) in [("ABCD ", "a", "tag can't hold 5 characters: its type has 4 at most"), ("a", "ABCD ", "tags can't hold 5 characters: its type has 4 at most")] {
+                let read = try { let _ = blog.queries.read_tags(rows: [.{ tag: tag.clone(), tags: [.Some(inner.clone())] }])?; "sent" } catch { blog.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
+                assert read == said
+            }
+        }
+    }
+}
+
+priv fn lapped(row: blog.queries.AddLapsLapsItem) -> str needs { sql.Db } {
+    try { let _ = blog.queries.add_laps(laps: [row.clone()])?; "sent" } catch { blog.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
+}
+
+test "a length of time, money and a range's bounds are never rounded" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
+        let pool = sql.pg.Pool.open_url(url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.exec_script("truncate laps")?
+            let docs: Vec<Option<std.json.Value>> = [.Some(std.json.Value.parse("[1, 2]")?), .None]
+            let fits = blog.queries.AddLapsLapsItem {
+                id: 1, lap: "59:59.5", paid: decimal.Decimal.parse_exact("19.99")?, price: .Span { lower: .Included(decimal.Decimal.parse_exact("1.00")?), upper: .Excluded(decimal.Decimal.parse_exact("9.95")?) },
+                span: .Some(.Span { lower: .Included("00:00:00"), upper: .Excluded("00:00:00.9999996") }), gear: .Some(blog.queries.Gear { name: .Some("rope"), docs: .Some(docs) }),
+            }
+            assert lapped(fits) == "sent"
+            let .Some(kept) = blog.queries.get_lap(id: 1)? else { assert false; return }
+            // Cut to whole seconds, `59:59` would be hours and minutes.
+            assert kept.lap == 3599
+            assert kept.price == fits.price
+            assert kept.span == .Some(.Span { lower: .Included("00:00:00"), upper: .Excluded("00:00:00.999999") })
+            // The struct read is the one sent.
+            assert kept.gear == fits.gear
+            assert lapped(.{ id: 2, lap: "90 minutes", gear: kept.gear, ..fits.clone() }) == "sent"
+            for lap in ["1500 ms", "1.0001 hours", "0.9 seconds"] { assert lapped(.{ id: 3, lap: lap.clone(), ..fits.clone() }) == "lap can't hold $lap: write it as 1 day 02:03:04.5" }
+            for lap in ["90 seconds", "PT90S", "2 days 00:01:30"] {
+                assert lapped(.{ id: 3, lap: lap.clone(), ..fits.clone() }) == "sent"
+                let .Some(whole) = blog.queries.get_lap(id: 3)? else { assert false; return }
+                assert whole.lap % 86400 == 90
+                sql.exec_script("delete from laps where id = 3")?
+            }
+            assert lapped(.{ id: 3, paid: decimal.Decimal.parse_exact("19.995")?, ..fits.clone() }) == "paid can't hold 19.995: money has two decimals"
+            assert lapped(.{ id: 3, price: .Span { lower: .Included(decimal.Decimal.parse_exact("1.001")?), upper: .Open }, ..fits.clone() }) == "price can't hold 1.001: its type has a precision of 10 and a scale of 2"
+        }
+    }
+}
+
+test "a row's member is refused or cut where its type would round it" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
+        let pool = sql.pg.Pool.open_url(url())?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.exec_script("truncate exacts")?
+            let at = std.time.parse_rfc3339("2026-12-31T23:59:59.9996Z")?
+            let fits = blog.queries.AddExactsExactsItem {
+                id: 1, amount: decimal.Decimal.parse_exact("999.99")?, amounts: [.Some(decimal.Decimal.parse_exact("-1.2")?), .Some(decimal.Decimal.parse_exact("0")?), .None], at: at, clock: std.time.utc(at).time,
+                span: "1 day 00:00:01.9996", part: .Some(blog.queries.Priced { amount: .Some(decimal.Decimal.parse_exact("1.230")?), at: .Some(std.time.utc(at)), fee: .Some(decimal.Decimal.parse_exact("9")?) }),
+            }
+            assert blog.queries.add_exacts(exacts: [fits.clone()])? == 1
+            let kept = sql"select concat_ws(' ', amount, amounts, extract(epoch from at), clock, extract(epoch from span), part) from exacts".scalar<str>()?
+            assert kept == r#"999.99 {-1.20,0.00,NULL} 1798761599.999000 23:59:59 86401.999000 (1.23,"2026-12-31 23:59:59",9.00)"#
+            let past = "can't hold 1.235: its type has a precision of 5 and a scale of 2"
+            assert refusal(.{ amount: decimal.Decimal.parse_exact("1.235")?, ..fits.clone() }) == "amount $past"
+            assert refusal(.{ amounts: [.Some(decimal.Decimal.parse_exact("1")?), .Some(decimal.Decimal.parse_exact("1.235")?)], ..fits.clone() }) == "amounts $past"
+            assert refusal(.{ part: .Some(blog.queries.Priced { amount: .Some(decimal.Decimal.parse_exact("1.235")?), at: .None, fee: .None }), ..fits.clone() }) == "part.amount $past"
+            assert refusal(.{ part: .Some(blog.queries.Priced { amount: .None, at: .None, fee: .Some(decimal.Decimal.parse_exact("1.235")?) }), ..fits.clone() }) == "part.fee $past"
+            assert refusal(.{ amount: decimal.Decimal.parse_exact("1000")?, ..fits.clone() }) == "amount can't hold 1000: its type has a precision of 5 and a scale of 2"
+            assert refusal(.{ span: "1.9996 seconds", ..fits.clone() }) == "span can't hold 1.9996 seconds: write it as 1 day 02:03:04.5"
+        }
+    }
+}
+
+test "a null in a row is stored as one, whatever the column's default" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
+        let pool = sql.pg.Pool.open_url(url()?)?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.exec_script("delete from tasks")?
+            let bare = blog.queries.add_task(row: .{ id: 1, title: .None, priority: .None })?
+            // Only a member written `title?` takes the default.
+            assert bare.title == "untitled" && bare.priority is .None
+            assert blog.queries.add_task(row: .{ id: 2, title: .Some("b"), priority: .Some(4) })?.priority == .Some(4)
+            // Two queries list one column's values in another order.
+            let .Some(second) = blog.queries.task_urgency(id: 2)? else { assert false; return }
+            assert [task.urgency for task in blog.queries.low_tasks(most: 4)?] == [second.urgency]
         }
     }
 }

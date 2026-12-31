@@ -49,8 +49,8 @@ function declared({ type: t, bindLength, cast }: Inputs[string]): Declared | und
   switch (name) {
     case "decimal":
     case "numeric": {
-      const { precision = 18, max_scale = 0 } = t as { precision?: number; max_scale?: number };
-      return [name, precision, max_scale];
+      const { precision, max_scale = 0 } = t as { precision?: number; max_scale?: number };
+      return precision === undefined ? [name] : [name, precision, max_scale];
     }
     case "time":
     case "datetime2":

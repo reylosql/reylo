@@ -116,7 +116,7 @@ Reylo follows [SQLite's affinity rules](https://sqlite.org/datatype3.html#determ
 ```ts twoslash tab="main.ts"
 import loose from "./lite_loose.sql";
 
-const rows = await db.run(loose);
+const rows = await sql.run(loose);
 //    ^?
 ```
 
@@ -250,7 +250,7 @@ A column declared `BIGINT`, `INT8`, or `UNSIGNED BIG INT` comes back as a JavaSc
 ```ts twoslash tab="main.ts"
 import userOrders from "./lite_user_orders.sql";
 
-const rows = await db.run(userOrders);
+const rows = await sql.run(userOrders);
 //    ^?
 ```
 
@@ -309,7 +309,7 @@ In TypeScript, an unambiguous foreign key takes the ID type of its primary key:
 ```ts twoslash tab="main.ts"
 import orders from "./lite_orders_by_user.sql";
 
-const rows = await db.run(orders, { user: 42 });
+const rows = await sql.run(orders, { user: 42 });
 //    ^?
 ```
 
@@ -341,7 +341,7 @@ SQLite has no date or time type. A date is whatever you store, typed by its colu
 ```ts twoslash tab="main.ts"
 import orderDates from "./lite_order_dates.sql";
 
-const order = await db.run(orderDates, { id: 1 });
+const order = await sql.run(orderDates, { id: 1 });
 //    ^?
 ```
 
@@ -464,7 +464,7 @@ SQLite has no boolean type, and a comparison returns 1 or 0. Reylo types every c
 ```ts twoslash tab="main.ts"
 import userFlags from "./lite_user_flags.sql";
 
-const rows = await db.run(userFlags);
+const rows = await sql.run(userFlags);
 //    ^?
 ```
 
@@ -515,7 +515,7 @@ SQLite has no JSON type and no JSON Schema check. A stored document is `TEXT`, t
 ```ts twoslash tab="main.ts"
 import orderSummaries from "./lite_order_summaries.sql";
 
-const rows = await db.run(orderSummaries);
+const rows = await sql.run(orderSummaries);
 //    ^?
 ```
 
@@ -881,6 +881,8 @@ Most drivers give the extended code, such as `SQLITE_CONSTRAINT_UNIQUE`. The `sq
 Reylo narrows the error type when the query fires no trigger. A unique, not-null, or `STRICT` violation names only the tables and columns it writes. A `CHECK` isn't narrowed, since SQLite's catalog doesn't name it.
 
 ## Drivers
+
+Reylo's [client](/docs/typescript/client) for SQLite runs on `node:sqlite`, on Node and Bun. To use a client you already have, pass it to its adapter.
 
 Reylo decodes its query results itself. Your connection's settings don't affect Reylo's queries, or the reverse. The type check needs no driver. It reads your schema from the database file.
 

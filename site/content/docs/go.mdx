@@ -299,7 +299,7 @@ The type you write for a field limits its value. A number finer than `total deci
 insert_invoices.sql: parameter :invoices: row 1: member total: it has 3 digits after the point, and its type keeps 2
 ```
 
-A time finer than `sent_at datetime(3)` is cut to it, never rounded up. On MySQL and SQL Server, casts such as `:total::decimal(12, 2)` do the same.
+So is text longer than `tag varchar(4)`, trailing spaces included, and bytes that aren't exactly a `binary(4)`'s four. A time finer than `sent_at datetime(3)` is cut to it, never rounded up. On MySQL and SQL Server, casts such as `:total::decimal(12, 2)` do the same.
 
 For a parameter that takes no null:
 
@@ -881,4 +881,5 @@ Driver details to keep in mind:
 - **MySQL `FLOAT`:** MySQL writes `FLOAT` with six significant digits on its text protocol, which `go-sql-driver/mysql` uses for statements without parameters.
 - **SQLite dates as text:** Select `cast(day as blob)` to get the stored text as `[]byte`. Some drivers turn `cast(day as text)` into a `time.Time`, and reading that row fails.
 - **SQLite dates as numbers:** Select `cast(day as integer)`. Some drivers otherwise read any number as Unix time, so `20260102` becomes a day in 1970.
+- **SQL Server `varchar`:** A character the database's code page lacks is an error, such as `李` in a Latin1 database. Keep such text in an `nvarchar` column. If a column's collation has another code page than the database's, cast its parameter, as in `:name::nvarchar(40)`.
 - **SQL Server UUIDs:** Generated code reads `uniqueidentifier` in SQL Server's mixed-endian byte order, `go-mssqldb`'s default. Leave `guid conversion` off.

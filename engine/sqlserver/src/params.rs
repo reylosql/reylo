@@ -517,6 +517,46 @@ fn values_of<'a>(body: &'a SetExpr, rows: &mut Vec<Option<Vec<&'a Expr>>>) {
     }
 }
 
+/// The parameters some use of which is part of a product, a factor itself (`amount * @p`) or arithmetic
+/// that makes one (`amount * (@p / 100.0)`).
+pub fn factors(statements: &[Statement], rewritten: &crate::lex::Rewritten) -> HashSet<String> {
+    use sqlparser::ast::BinaryOperator::{Divide, Minus, Modulo, Multiply, Plus};
+
+    #[derive(Default)]
+    struct Factors(HashSet<Location>);
+    impl Factors {
+        fn mark(&mut self, e: &Expr) {
+            match e {
+                Expr::Identifier(i) => {
+                    self.0.insert(i.span.start);
+                }
+                Expr::Nested(e) | Expr::UnaryOp { expr: e, .. } => self.mark(e),
+                Expr::BinaryOp { op: Plus | Minus | Multiply | Divide | Modulo, left, right } => {
+                    self.mark(left);
+                    self.mark(right);
+                }
+                _ => {}
+            }
+        }
+    }
+    impl Visitor for Factors {
+        type Break = ();
+
+        fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+            if let Expr::BinaryOp { op: Multiply, .. } = e {
+                self.mark(e);
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    let mut factors = Factors::default();
+    for statement in statements {
+        let _ = statement.visit(&mut factors);
+    }
+    uses(rewritten).into_iter().filter(|(at, _)| factors.0.contains(at)).map(|(_, name)| name.to_string()).collect()
+}
+
 /// The parameters every use of which is at one of `locations`. Each occurrence is matched by position,
 /// not by name: a batch can also declare locals like @p_01.
 fn used_only_at(locations: &HashSet<Location>, rewritten: &crate::lex::Rewritten) -> HashSet<String> {
@@ -642,6 +682,16 @@ mod tests {
         assert_eq!(names("select id from (select id, at from t union all select :a, (:b)) q(id, at) where at = :c"), "a b");
         assert_eq!(names("select t.id from t join (values (1, :a, at), (:b, :c, :d)) q(id, x, y) on t.at = q.x"), "d");
         assert_eq!(names("select t.id from t join (select * from u union all select 1, :a) q on t.at = q.at"), "a");
+    }
+
+    #[test]
+    fn a_parameter_that_makes_a_product_is_a_factor() {
+        use crate::lex::{lex, rewrite, Target};
+        let sql = "select round(a * :a, 2), a * (:b / 100.0), -(:c) * a, a / :d, :e + 1, isnull(a * coalesce(:f, 1), 0) from t where a * 2 > :g and b = (select sum(x * :h) from u)";
+        let rewritten = rewrite(sql, &lex(sql, crate::dialect::Dialect::Sqlserver).unwrap(), Target::AtNumbered);
+        let mut names: Vec<_> = factors(&crate::batch::parse(&rewritten.sql).unwrap(), &rewritten).into_iter().collect();
+        names.sort();
+        assert_eq!(names.join(" "), "a b c h");
     }
 
     #[test]

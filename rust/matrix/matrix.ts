@@ -29,7 +29,9 @@ const name = `${dialect}-${chrono ? "chrono" : "jiff"}`;
 const app = path.join(root, "target", "rust-matrix", `${name}-${sqlx}`);
 const reylo = process.env.REYLO_ENGINE_PATH ?? path.join(root, "target/debug/reylo");
 rmSync(path.join(app, "sql"), { recursive: true, force: true });
-for (const dir of ["sql", "src"]) mkdirSync(path.join(app, dir), { recursive: true });
+for (const dir of ["sql/nested", "src"]) mkdirSync(path.join(app, dir), { recursive: true });
+// The arrays of more than one dimension, in a project of their own that types them so.
+writeFileSync(path.join(app, "sql/nested/.reylo.yaml"), "allow_nested_arrays: true\n");
 
 // The database: a table for each type, with a row for each value.
 const quote = (text: string) => `'${text.replaceAll("'", "''")}'`;
@@ -43,7 +45,7 @@ const columnOf = (c: Case) => `${c.from ?? c.type} not null${c.check ? ` check (
 const setup: string[] = [];
 for (const [k, c] of Object.entries(cases)) {
   setup.push(`create table t_${k} (id int primary key, v ${columnOf(c)})`);
-  if (dialect === "postgres") setup.push(`create type pair_${k} as (n int, v ${c.type})`, `create table p_${k} (id int primary key, pair pair_${k} not null)`);
+  if (dialect === "postgres") setup.push(`create type pair_${k} as (n int, v ${c.type})`, `create table p_${k} (id int primary key, pair pair_${k} not null)`, `create type grid_${k} as (n int, vs ${c.type}[])`);
   else setup.push(`create table w_${k} (id integer primary key ${dialect === "mysql" ? "auto_increment" : ""}, v ${columnOf({ ...c, from: undefined })})`);
   c.values.forEach((value, i) => {
     setup.push(`insert into t_${k} values (${i + 1}, ${dialect === "postgres" ? `${quote(value)}::${c.from ?? c.type}` : value})`);
@@ -68,6 +70,7 @@ if (dialect === "postgres") {
 
 // A statement for each place, each a file of its own.
 const statements = new Map<string, string>();
+const fileOf = (statement: string) => path.join(app, "sql", /_nested(?:_[a-z]+)*$/.test(statement) ? "nested" : ".", `${statement}.sql`);
 for (const [k, c] of Object.entries(cases)) {
   const add = (place: string, sql: string) => statements.set(`${k}_${place}`, sql);
   if (c.from) {
@@ -76,6 +79,7 @@ for (const [k, c] of Object.entries(cases)) {
       add("record_member", `select ((input.pair).v)::text as text from :input::row(pair pair_${k} not null) as input`);
       add("member", `select v::text as text from :input::row(v ${c.type} not null)`);
       add("member_array", `select v[1]::text as text from :input::row(v ${c.type}[] not null)`);
+      add("nested_member", `select v[1][1]::text as text from :input::row(v ${c.type}[] not null)`);
     } else {
       add("member", `insert into w_${k} (v) select v from :input::row(v ${c.type} not null)`);
       if (!c.without?.includes("cast")) add("cast", `insert into w_${k} (v) values (:v::${c.type})`);
@@ -90,6 +94,15 @@ for (const [k, c] of Object.entries(cases)) {
     add("record_member", `select ((input.pair).v)::text as text from :input::row(pair pair_${k} not null) as input`);
     add("member", `select v::text as text from :input::row(v ${c.type} not null)`);
     for (const json of ["json", "jsonb"]) add(json, `select ${json}_build_object('v', v) as doc, ${json}_build_object('v', v)::text as text from t_${k} where id = :id::int`);
+    // An array of JSON has one dimension whatever the setting, and is in `array` above.
+    if (!/^jsonb?$/.test(c.type)) {
+      add("nested", `select array[array[v, null], array[null, v]] as v, array[array[v], array[v]]::text as text from t_${k} where id = :id::int`);
+      add("nested_param", `select (:v::${c.type}[])::text as text`);
+      add("nested_record", `select row(1, array[array[v, null]])::grid_${k} as grid, array[array[v, null]]::text as text from t_${k} where id = :id::int`);
+      add("nested_record_member", `select ((input.grid).vs)::text as text from :input::row(grid grid_${k} not null) as input`);
+      add("nested_member", `select ${c.through ? "v[1][1]" : "v"}::text as text from :input::row(v ${c.type}[] not null)`);
+      add("nested_json", `select jsonb_build_object('v', array[array[v, null]]) as doc, jsonb_build_object('v', array[array[v, null]])::text as text from t_${k} where id = :id::int`);
+    }
   } else {
     add("column", `select v from t_${k} where id = :id`);
     if (!c.without?.includes("param")) add("param", `insert into w_${k} (v) values (:v)`);
@@ -97,7 +110,7 @@ for (const [k, c] of Object.entries(cases)) {
     add("json", `select json_object('v', v) as doc from t_${k} where id = :id`);
   }
 }
-for (const [file, sql] of statements) writeFileSync(path.join(app, "sql", `${file}.sql`), `${sql}\n`);
+for (const [statement, sql] of statements) writeFileSync(fileOf(statement), `${sql}\n`);
 
 // The crate, whose features pick the Rust types: cargo names them only for one with a program.
 writeFileSync(path.join(app, "src/main.rs"), "fn main() {}\n");
@@ -129,13 +142,13 @@ const typeOf = (file: string) => Object.keys(cases).filter((k) => file.startsWit
 for (;;) {
   const run = spawnSync(reylo, ["generate:rust-sqlx", "sql", "--out", "src/queries.rs"], { cwd: app, encoding: "utf8", env: { ...process.env, DATABASE_URL: url } });
   if (run.status === 0) break;
-  const refused = [...`${run.stdout}${run.stderr}`.matchAll(/sql\/(\w+)\.sql(?::\d+:\d+)?(?: - error)?: (.*)/g)].filter(([, file]) => statements.delete(file!));
+  const refused = [...`${run.stdout}${run.stderr}`.matchAll(/sql\/(?:nested\/)?(\w+)\.sql(?::\d+:\d+)?(?: - error)?: (.*)/g)].filter(([, file]) => statements.delete(file!));
   if (/enable reylo's/.test(`${run.stdout}${run.stderr}`)) throw new Error(`a library is off:\n${run.stdout}${run.stderr}`);
   if (!refused.length) throw new Error(`reylo generate failed:\n${run.stdout}${run.stderr}`);
   for (const [, file, why] of refused) {
     const type = typeOf(file!);
     outcomes.push({ type, value: "every value", place: file!.slice(type.length + 1), result: "refused", why: why!, times: cases[type]!.values.length });
-    rmSync(path.join(app, "sql", `${file}.sql`));
+    rmSync(fileOf(file!));
   }
 }
 
@@ -158,9 +171,10 @@ for (const [k, c] of Object.entries(cases)) {
   const input = (place: string, member: string) => one(place, `input: ${at(place)}::Input { ${member} }`);
   const pair = (v: string) => `${check}(&text, ${input("record_member", `pair: ${at("record_member")}::Pair${pascal(k)} { n: Some(1), v: Some(${v}) }`)}.map(|r| r.map(|r| r.text.text()).text()))`;
   const writers: Record<string, string> = dialect === "postgres"
-    ? { param: `same(&text, ${one("param", `v: ${param}`)}.map(|r| r.text.text()))`, member: `${check}(&text, ${input("member", `v: ${member}`)}.map(|r| r.map(|r| r.text.text()).text()))`, record_member: pair(member), member_array: `${check}(&text, ${input("member_array", `v: vec![Some(${member})]`)}.map(|r| r.map(|r| r.text.text()).text()))` }
+    ? { param: `same(&text, ${one("param", `v: ${param}`)}.map(|r| r.text.text()))`, member: `${check}(&text, ${input("member", `v: ${member}`)}.map(|r| r.map(|r| r.text.text()).text()))`, record_member: pair(member), member_array: `${check}(&text, ${input("member_array", `v: vec![Some(${member})]`)}.map(|r| r.map(|r| r.text.text()).text()))`, nested_member: `${check}(&text, ${input("nested_member", `v: vec![vec![Some(${member})].into()]`)}.map(|r| r.map(|r| r.text.text()).text()))` }
     : { param: stored(one("param", `v: ${param}`)), member: stored(input("member", `v: ${member}`)), cast: stored(one("cast", `v: ${param}`)) };
-  const writes = Object.entries(writers).filter(([place]) => has(place));
+  // A nested member goes back with the array it came in, but where no such array is read.
+  const writes = Object.entries(writers).filter(([place]) => has(place) && (c.from || c.through || place !== "nested_member"));
   // A read that is refused leaves the places its value would be written to with none.
   const errors = (read: string, to: string[] = []) => `Err(e) => { say(${literal(read)}, Err(e.to_string())); ${to.map((place) => `say(${literal(place)}, Err("unheld: ".into()));`).join(" ")} }`;
   if (c.from) {
@@ -190,21 +204,33 @@ for (const [k, c] of Object.entries(cases)) {
     const v = place === "array" ? `let [Some(v), None] = <[_; 2]>::try_from(row.v).ok().unwrap() else { panic!("its elements") };` : "assert_eq!(row.pair.n, Some(1)); let v = row.pair.v.unwrap();";
     reads.push(`match ${one(place, "id")} { Ok(row) => { let row = row.unwrap(); ${v} let result = ${write}; ${place === "array" ? `say("array_param", result.clone()); ` : ""}say(${literal(place)}, result); } ${errors(place, place === "array" ? [to] : [])} }`);
   }
+  // As are an array's of two dimensions, alone and in a row value, with a NULL in each line.
+  if (has("nested") !== has("nested_param") || has("nested_record") !== has("nested_record_member")) throw new Error(`nothing says whether a ${k} is read as it is in an array of two dimensions`);
+  if (has("nested")) {
+    reads.push(`match ${one("nested", "id")} { Ok(row) => { let row = row.unwrap(); let [Nested::List(first), Nested::List(second)] = two(row.v) else { panic!("its lists") }; let ([Nested::Item(Some(v)), Nested::Item(None)], [Nested::Item(None), Nested::Item(Some(w))]) = (two(first), two(second)) else { panic!("its elements") }; let (first, second) = (${element}, { let v = w; ${element} }); let result = same(&row.text.text(), ${one("nested_param", "v: vec![vec![first].into(), vec![second].into()]")}.map(|r| r.text.text())); say("nested_param", result.clone()); say("nested", result); } ${errors("nested", ["nested_param"])} }`);
+  }
+  if (has("nested_record")) {
+    const grid = `grid: ${at("nested_record_member")}::Grid${pascal(k)} { n: Some(1), vs: Some(vec![vec![Some(${element}), None].into()]) }`;
+    reads.push(`match ${one("nested_record", "id")} { Ok(row) => { let row = row.unwrap(); let text = row.text.text(); assert_eq!(row.grid.n, Some(1)); let Ok([Nested::List(line)]) = <[_; 1]>::try_from(row.grid.vs.unwrap()) else { panic!("its list") }; let [Nested::Item(Some(v)), Nested::Item(None)] = two(line) else { panic!("its elements") }; let given = v.clone(); let result = same(&text, ${input("nested_record_member", grid)}.map(|r| r.map(|r| r.text.text()).text())); say("nested_record_member", result.clone()); say("nested_record", result); let v = given; say("nested_member", same(&text, ${input("nested_member", `v: vec![vec![Some(${element}), None].into()]`)}.map(|r| r.map(|r| r.text.text()).text()))); } ${errors("nested_record", ["nested_record_member", "nested_member"])} }`);
+  }
   // A value inside JSON the statement builds goes back through a parameter too, as its column's does.
-  for (const place of ["json", "jsonb"].filter(has)) {
+  for (const place of ["json", "jsonb", "nested_json"].filter(has)) {
+    const held = place === "nested_json" ? "inner(row.doc.0.v)" : "row.doc.0.v";
     const compared = dialect === "postgres"
       ? `let text = row.text.text(); let same = sqlx::query_scalar::<_, bool>("select $1::jsonb = $2::jsonb").bind(&back).bind(&text).fetch_one(db).await.unwrap();`
       : `let text: String = sqlx::query_scalar(${literal(`select cast(json_object('v', v) as char) from t_${k} where id = ?`)}).bind(id).fetch_one(db).await.unwrap(); let same = serde_json::from_str::<serde_json::Value>(&text).unwrap() == serde_json::from_str::<serde_json::Value>(&back).unwrap();`;
-    const { built } = c.pass ?? {};
-    const goes = writes.filter(([to]) => to !== "record_member" && !(built && to === "param")).map(([to, write]) => (built ? write.replace(member, () => built) : write));
+    // One in an array is the array's element there too.
+    const inside = c.pass?.built ?? (place === "nested_json" ? element : undefined);
+    const alone = writes.filter(([to]) => to === "member" || to === "param");
+    const goes = alone.filter(([to]) => !(inside && to === "param" && has("member"))).map(([to, write]) => (inside && to === "member" ? write.replace(member, () => inside) : write));
     const result = c.built === "text"
-      ? "same(&text, Ok(row.doc.0.v))"
+      ? `same(&text, Ok(${held}))`
       : c.built === "geojson"
         ? `{ let back = serde_json::to_string(&row.doc).unwrap(); ${compared} if same { Ok(()) } else { Err(format!("wrong: {text} came back as {back}")) } }`
         : c.shown
-          ? `{ let v = row.doc.0.v; ${read} }`
-          : `{ let v = row.doc.0.v; let written: Vec<(&str, Result<(), String>)> = vec![${goes.map((write) => `("", { let v = v.clone(); ${write} })`).join(", ")}]; ${read} }`;
-    const kept = c.kept ? `let text: String = sqlx::query_scalar(${literal(`select ${textOf(c.kept.replaceAll("{json}", place))} from t_${k} where id = ${bound}`)}).bind(id).fetch_one(db).await.unwrap(); ` : "";
+          ? `{ let v = ${held}; ${read} }`
+          : `{ let v = ${held}; let written: Vec<(&str, Result<(), String>)> = vec![${goes.map((write) => `("", { let v = v.clone(); ${write} })`).join(", ")}]; ${read} }`;
+    const kept = c.kept ? `let text: String = sqlx::query_scalar(${literal(`select ${textOf(c.kept.replaceAll("{json}", place === "nested_json" ? "jsonb" : place))} from t_${k} where id = ${bound}`)}).bind(id).fetch_one(db).await.unwrap(); ` : "";
     reads.push(`match ${one(place, "id")} { Ok(row) => { let row = row.unwrap(); ${kept}let result = ${result}; say(${literal(place)}, result); } ${errors(place)} }`);
   }
   functions.push(`async fn case_${k}(db: &Pool, id: Id, value: &str) {
@@ -222,7 +248,13 @@ writeFileSync(
   `// Written by rust/matrix/matrix.ts.
 #![allow(unused, clippy::all)]
 mod queries;
-use reylo::Enum;
+use reylo::{Enum, Nested};
+fn two<T>(list: Vec<T>) -> [T; 2] { list.try_into().ok().expect("two of them") }
+${dialect === "postgres" ? `fn inner<T>(mut lists: Vec<Nested<Option<T>>>) -> T {
+    let Some(Nested::List(line)) = lists.pop() else { panic!("its list") };
+    let [Nested::Item(Some(v)), Nested::Item(None)] = two(line) else { panic!("its elements") };
+    v
+}` : ""}
 type Pool = sqlx::${pool};
 type Id = ${dialect === "sqlite" ? "i64" : "i32"};
 trait Text { fn text(self) -> String; }

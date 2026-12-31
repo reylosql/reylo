@@ -20,7 +20,7 @@ use crate::{Dates, Decimals, Dialect, Features, Networks, Options};
 use proc_macro2::{Ident, Span, TokenStream as TokenStream2, TokenTree};
 use quote::{format_ident, quote};
 use reylo_engine_core::config::{RustCodecs, RustDates};
-use reylo_engine_core::types::{BytesType, IntegerType, Kind, Slot, StringType, Type};
+use reylo_engine_core::types::{BytesType, IntegerType, Kind, Slot, StringType, StructType, Type};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
 
@@ -103,6 +103,8 @@ pub enum Shape {
     Leaf { ty: TokenStream2, leaf: Leaf, enumeration: Option<EnumRef> },
     Option(Box<Shape>),
     Vec(Box<Shape>),
+    /// An array of any number of dimensions, of what it holds at the innermost: a `Vec` of `reylo::Nested`.
+    Nested(Box<Shape>),
 }
 
 impl Shape {
@@ -130,6 +132,10 @@ impl Shape {
                 let t = s.ty();
                 quote!(::std::vec::Vec<#t>)
             }
+            Shape::Nested(s) => {
+                let t = s.ty();
+                quote!(::std::vec::Vec<::reylo::Nested<#t>>)
+            }
         }
     }
 
@@ -149,6 +155,7 @@ impl Shape {
                 let t = s.decode_ty();
                 quote!(::std::vec::Vec<#t>)
             }
+            Shape::Nested(_) => self.pg_binary(quote!(v)).0,
         }
     }
 
@@ -156,7 +163,7 @@ impl Shape {
     pub fn innermost(&self) -> (&TokenStream2, &Leaf) {
         match self {
             Shape::Leaf { ty, leaf, .. } => (ty, leaf),
-            Shape::Option(s) | Shape::Vec(s) => s.innermost(),
+            Shape::Option(s) | Shape::Vec(s) | Shape::Nested(s) => s.innermost(),
         }
     }
 
@@ -166,7 +173,17 @@ impl Shape {
         match self {
             Shape::Vec(element) => Some(element.decode_ty()),
             Shape::Option(s) => s.element_decode_ty(),
-            Shape::Leaf { .. } => None,
+            // Its decode type checks its element itself.
+            Shape::Leaf { .. } | Shape::Nested(_) => None,
+        }
+    }
+
+    /// Whether the value is, or may be, an array of any number of dimensions.
+    pub fn nests(&self) -> bool {
+        match self {
+            Shape::Leaf { .. } => false,
+            Shape::Option(s) | Shape::Vec(s) => s.nests(),
+            Shape::Nested(_) => true,
         }
     }
 
@@ -174,7 +191,7 @@ impl Shape {
     pub fn enumeration(&self) -> Option<&EnumRef> {
         match self {
             Shape::Leaf { enumeration, .. } => enumeration.as_ref(),
-            Shape::Option(s) | Shape::Vec(s) => s.enumeration(),
+            Shape::Option(s) | Shape::Vec(s) | Shape::Nested(s) => s.enumeration(),
         }
     }
 
@@ -183,7 +200,7 @@ impl Shape {
         match self {
             Shape::Leaf { leaf: Leaf::Via(codec), .. } => Some(*codec),
             Shape::Leaf { .. } => None,
-            Shape::Option(s) | Shape::Vec(s) => s.bound_via(),
+            Shape::Option(s) | Shape::Vec(s) | Shape::Nested(s) => s.bound_via(),
         }
     }
 
@@ -191,7 +208,7 @@ impl Shape {
     pub fn declared(&self) -> bool {
         match self {
             Shape::Leaf { leaf, .. } => matches!(leaf, Leaf::Declared(_)),
-            Shape::Option(s) | Shape::Vec(s) => s.declared(),
+            Shape::Option(s) | Shape::Vec(s) | Shape::Nested(s) => s.declared(),
         }
     }
 
@@ -200,6 +217,7 @@ impl Shape {
         match self {
             Shape::Leaf { leaf, .. } => matches!(leaf, Leaf::Plain | Leaf::Composite | Leaf::Json(_) | Leaf::Declared(_)),
             Shape::Option(s) | Shape::Vec(s) => s.decoded_as_is(),
+            Shape::Nested(_) => false,
         }
     }
 
@@ -224,6 +242,7 @@ impl Shape {
                 let inner = s.decode(quote!(v), column);
                 quote!({ let mut out = ::std::vec::Vec::new(); for v in #v { out.push(#inner); } out })
             }
+            Shape::Nested(_) => self.pg_binary(v).1,
         }
     }
 
@@ -246,6 +265,10 @@ impl Shape {
                 let inner = s.encode_leaves(quote!(v), f);
                 quote!((#v).iter().map(|v| #inner).collect::<::std::vec::Vec<_>>())
             }
+            Shape::Nested(s) => {
+                let inner = s.encode_leaves(quote!(v), f);
+                quote!(::reylo::__private::BindNested(::reylo::__private::nest_ref(#v, &mut |v| #inner)))
+            }
         }
     }
 
@@ -260,6 +283,10 @@ impl Shape {
             Shape::Vec(s) => {
                 let inner = s.map_leaves(quote!(v), f);
                 quote!(#v.into_iter().map(|v| #inner).collect::<::std::vec::Vec<_>>())
+            }
+            Shape::Nested(s) => {
+                let inner = s.map_leaves(quote!(v), f);
+                quote!(::reylo::__private::nest(#v, &mut |v| #inner))
             }
         }
     }
@@ -297,6 +324,20 @@ impl Shape {
                     (quote!(::reylo::__private::PgBinaryArray<#el_ty>), mapped)
                 }
             },
+            Shape::Nested(inner) => {
+                let (element, codec) = match inner.as_ref() {
+                    Shape::Option(element) => (element.as_ref(), quote!(PgOptNested)),
+                    element => (element, quote!(PgNested)),
+                };
+                let (ty, unwrapped) = element.pg_binary(quote!(e));
+                let mapped = match (inner.as_ref(), unwrapped.to_string() == "e") {
+                    (_, true) => quote!(#v.0),
+                    (Shape::Option(_), false) => quote!(::reylo::__private::nest(#v.0, &mut |e: ::core::option::Option<#ty>| e.map(|e| #unwrapped))),
+                    (_, false) => quote!(::reylo::__private::nest(#v.0, &mut |e: #ty| #unwrapped)),
+                };
+                let known = element.decode_ty();
+                (quote!(::reylo::__private::#codec<#ty, #known>), mapped)
+            }
             Shape::Option(inner) => {
                 let (inner_ty, inner_unwrap) = inner.pg_binary(quote!(o));
                 let mapped = if inner_unwrap.to_string() == "o" {
@@ -316,6 +357,10 @@ impl Shape {
             Shape::Leaf { .. } => Ok(written.clone()),
             Shape::Option(s) => s.leaf_of(&generic_arg(written, "Option", name, "may be null: write its type as `Option<…>`")?, name),
             Shape::Vec(s) => s.leaf_of(&generic_arg(written, "Vec", name, "is an array: write its type as `Vec<…>`")?, name),
+            Shape::Nested(s) => {
+                let hint = "is an array of any number of dimensions: write its type as `Vec<reylo::Nested<…>>`";
+                s.leaf_of(&generic_arg(&generic_arg(written, "Vec", name, hint)?, "Nested", name, hint)?, name)
+            }
         }
     }
 }
@@ -349,6 +394,60 @@ fn encode_leaf_default(leaf: &Leaf, ty: &TokenStream2, v: TokenStream2) -> Token
         Leaf::Structured { .. } => quote!(::reylo::__private::json_text(#v)),
         _ => quote!(::core::clone::Clone::clone(#v)),
     }
+}
+
+/// How a parameter's JSON is checked as it is written, where its type doesn't hold what the statement says of it.
+pub(crate) struct JsonCheck {
+    name: String,
+    of: Checks,
+}
+
+enum Checks {
+    /// Against the parameter's own JSON Schema, by the item that holds it.
+    Schema(Ident),
+    /// Each member by its `reylo::__private::Rule`, and the row by its `reylo::__private::Form`, of one row or
+    /// `many`.
+    Members { many: bool, form: TokenStream2, rules: Vec<TokenStream2> },
+}
+
+impl JsonCheck {
+    /// What is bound for `v`, a reference to the parameter's value.
+    pub fn value(&self, v: TokenStream2) -> TokenStream2 {
+        let name = &self.name;
+        match &self.of {
+            Checks::Schema(schema) => quote!(::reylo::sqlx::types::Json(::reylo::__private::checked(#name, &#schema, #v))),
+            Checks::Members { many, form, rules } => quote!(::reylo::__private::held_rows(#name, #many, &#form, &[#(#rules),*], #v)),
+        }
+    }
+}
+
+/// Whether the Rust type generated for a value of `schema` holds each of its rules by itself.
+fn holds(schema: &serde_json::Value) -> bool {
+    let serde_json::Value::Object(m) = schema else { return *schema == serde_json::Value::Bool(true) };
+    let kinds = match m.get("type") {
+        Some(serde_json::Value::Array(kinds)) => kinds.iter().filter_map(|k| k.as_str()).collect(),
+        kind => kind.and_then(|k| k.as_str()).into_iter().collect::<Vec<_>>(),
+    };
+    // No Rust type holds a null alone.
+    let kinds: Vec<&str> = kinds.into_iter().filter(|k| *k != "null").collect();
+    let named = m.get("properties").and_then(|p| p.as_object()).filter(|p| !p.is_empty());
+    m.iter().all(|(key, rule)| match key.as_str() {
+        "$schema" | "$comment" | "title" | "description" | "examples" | "deprecated" | "readOnly" | "writeOnly" => true,
+        "type" => kinds.len() == 1,
+        "format" => kinds == ["integer"] && matches!(rule.as_str(), Some("int8" | "uint8" | "int16" | "uint16" | "int32" | "uint32" | "int64" | "uint64")),
+        // A key that is no Rust name, or two that read as one, leave the object any JSON.
+        "properties" if kinds == ["object"] => {
+            let mut idents = BTreeSet::new();
+            named.into_iter().flatten().all(|(key, of)| holds(of) && json_key_ident(key).is_some_and(|ident| idents.insert(ident.to_string())))
+        }
+        "required" => named.is_some() && kinds == ["object"],
+        "items" => kinds == ["array"] && holds(rule),
+        "additionalProperties" if kinds == ["object"] => match rule {
+            serde_json::Value::Bool(allowed) => *allowed || named.is_some(),
+            of => named.is_none() && holds(of),
+        },
+        _ => false,
+    })
 }
 
 /// `X` in `written` as `Outer<X>`, or the error that says how to write it.
@@ -497,6 +596,8 @@ pub struct Types {
     jiff_durations: bool,
     /// The crates the project file asks for, for the error where one's feature is off.
     codecs: RustCodecs,
+    /// Whether a Postgres array is typed with any number of dimensions.
+    nested_arrays: bool,
     /// Each domain the statement's types are named by, with its base type's name.
     domains: BTreeMap<String, String>,
     span: Span,
@@ -529,8 +630,9 @@ impl Types {
     }
 
     pub(crate) fn with_features(dialect: Dialect, features: Features, domains: BTreeMap<String, String>, span: Span, shared: bool) -> Types {
-        let Features { options, jiff, sqlx_durations, codecs } = features;
-        Types { dialect, options, jiff, jiff_durations: jiff && !sqlx_durations, codecs, domains, span, shared, items: Vec::new(), shared_enums: Vec::new(), enums: HashMap::new(), composites: HashMap::new(), objects: HashMap::new(), apart: BTreeSet::new(), codec_wrappers: HashMap::new(), named: Vec::new(), serialize: true, compares: true, vector_wire: false, halfvec_wire: false }
+        let Features { options, jiff, sqlx_durations, codecs, nested_arrays } = features;
+        let nested_arrays = nested_arrays && dialect == Dialect::Postgres;
+        Types { dialect, options, jiff, jiff_durations: jiff && !sqlx_durations, codecs, nested_arrays, domains, span, shared, items: Vec::new(), shared_enums: Vec::new(), enums: HashMap::new(), composites: HashMap::new(), objects: HashMap::new(), apart: BTreeSet::new(), codec_wrappers: HashMap::new(), named: Vec::new(), serialize: true, compares: true, vector_wire: false, halfvec_wire: false }
     }
 
     /// The items, each named: a name another item, `Row`, `Params`, `Query` or one of `taken` (the
@@ -643,6 +745,13 @@ impl Types {
     fn value(&mut self, t: &Type, label: &Place, at: Use) -> syn::Result<Shape> {
         let based = self.based(t);
         let t: &Type = &based;
+        // A level the statement builds over an array (`array_agg(tags)`) is another dimension of it.
+        if let Kind::Array(a) = &t.kind {
+            let holds = self.based(&a.element.ty);
+            if self.nests(t) && holds.label == t.label && matches!(holds.kind, Kind::Array(_)) {
+                return self.value(&holds, label, at);
+            }
+        }
         if at == Use::Inside {
             return self.inside(t, label);
         }
@@ -670,13 +779,23 @@ impl Types {
         }
         if let Kind::Array(a) = &t.kind {
             if self.plain_array(t) {
+                if (at != Use::Column || !self.nested_arrays) && self.of_whole_arrays(t) {
+                    // The domain's own name, in quotes where it needs them.
+                    let element = a.element.ty.label.as_deref().unwrap_or_default();
+                    if at == Use::Column {
+                        return Err(syn::Error::new(self.span, format!("{label} is an array of {element}, a domain over an array, which is an array of arrays: set `allow_nested_arrays: true` in .reylo.yaml to read it, or cast it to `text` where it's selected")));
+                    }
+                    let instead = if at == Use::Param { format!("pass it as text, `:{label}::text::{element}[]`") } else { format!("declare it `text`, and cast it where the statement reads it, `{label}::{element}[]`") };
+                    return Err(syn::Error::new(self.span, format!("{label} is an array of {element}, a domain over an array, which can't be sent as it is: {instead}")));
+                }
                 let element = self.value(&a.element.ty, &label.element(), at)?;
                 // A standalone array parameter's elements are never NULL, as TypeScript's are not:
                 // a NULL element in `<> all(…)` or `not in (…)` matches no row. Inside a
                 // `::row`/`::rows` struct (`Use::StructField`), the member models a column value
                 // whose array may hold NULL elements.
                 let nullable = a.element.nullable && at != Use::Param;
-                return Ok(Shape::Vec(Box::new(if nullable { Shape::Option(Box::new(element)) } else { element })));
+                let element = Box::new(if nullable { Shape::Option(Box::new(element)) } else { element });
+                return Ok(if self.nests(t) { Shape::Nested(element) } else { Shape::Vec(element) });
             }
         }
         // Inside a `::row`/`::rows` struct, a JSON member is already serialized as JSON: its inner
@@ -747,6 +866,22 @@ impl Types {
             Kind::Union(_) => self.dialect == Dialect::Sqlite && self.is_string(base),
             _ => false,
         }
+    }
+
+    /// Whether each element of an array is a whole array of its own, as of a domain over an array type: a level a
+    /// statement builds over an array bears that array's own name.
+    fn of_whole_arrays(&self, t: &Type) -> bool {
+        let t = self.based(t);
+        let Kind::Array(a) = &t.kind else { return false };
+        let element = self.based(&a.element.ty);
+        t.label.is_some() && self.plain_array(&t) && element.label.is_some() && matches!(element.kind, Kind::Array(_)) && self.plain_array(&element) && element.label != t.label
+    }
+
+    /// Whether a plain array has any number of dimensions. One of JSON has one, whatever the project says: a
+    /// document that is an array can't be told from another.
+    fn nests(&self, t: &Type) -> bool {
+        let Kind::Array(a) = &t.kind else { return false };
+        self.nested_arrays && t.label.is_some() && self.plain_array(t) && !matches!(self.based(&a.element.ty).kind, Kind::Json(_) | Kind::JsonEncoded(_))
     }
 
     /// An array sqlx decodes as a `Vec` of its elements: one the statement builds, or a Postgres
@@ -1193,13 +1328,13 @@ impl Types {
         reference
     }
 
-    fn composite_key(t: &Type, s: &reylo_engine_core::types::StructType) -> String {
+    fn composite_key(t: &Type, s: &StructType) -> String {
         format!("{:?}\0{}", t.label, serde_json::to_string(s).unwrap_or_default())
     }
 
     /// A Postgres composite type, table row, or anonymous `ROW(…)` record as a generated Rust
     /// struct implementing sqlx's `Type`, `PgHasArrayType`, `Decode`, and `PgBinary`.
-    fn pg_composite(&mut self, t: &Type, s: &reylo_engine_core::types::StructType, label: &Place) -> syn::Result<Ident> {
+    fn pg_composite(&mut self, t: &Type, s: &StructType, label: &Place) -> syn::Result<Ident> {
         let key = Self::composite_key(t, s);
         if let Some(composite) = self.composites.get(&key) {
             self.serialize &= composite.serialize;
@@ -1358,6 +1493,7 @@ impl Types {
             }
             #type_impls
             impl ::reylo::__private::PgBinary for #ident {
+                const FIELDS: ::core::option::Option<&'static ::reylo::__private::PgFields> = ::core::option::Option::Some(&Self::__REYLO_FIELDS);
                 #[allow(unused_mut, unused_variables)]
                 fn decode_pg_binary(bytes: &[u8], _oid: u32) -> ::core::result::Result<Self, ::reylo::sqlx::error::BoxDynError> {
                     let mut rec = ::reylo::__private::PgBinaryRecord::new(bytes, #field_count)?;
@@ -1599,7 +1735,7 @@ impl Types {
     /// A `::row(…)` or `::rows(…)` parameter's struct: one field per member of `s`, with `rename`
     /// keeping the SQL key, `skip_serializing_if` omitting a `?` non-null default when `None`, and
     /// `serialize_with` where the dialect's JSON reader expects a specific wire form.
-    fn row_struct(&mut self, s: &reylo_engine_core::types::StructType, label: &str) -> syn::Result<Ident> {
+    fn row_struct(&mut self, s: &StructType, label: &str) -> syn::Result<Ident> {
         if let Some(p) = s.patterns.first() {
             return Err(syn::Error::new(self.span, format!("{label} has a pattern field {:?}, which no Rust struct field names", p.pattern)));
         }
@@ -1666,18 +1802,25 @@ impl Types {
     }
 
     /// The function that writes the member or composite field `key` of `t`, of the Rust type `ty`, within what
-    /// `t` holds, where the database would round a value past it.
+    /// `t` holds, where the database would round a value past it, and an array of any number of dimensions where
+    /// its lists make one.
     fn fitted_writer(&mut self, t: &Type, key: &str, ty: &TokenStream2) -> Option<String> {
-        let limit = self.limit(t)?;
+        let (limit, nests) = (self.limit(t), self.nests(&self.based(t)));
+        if limit.is_none() && !nests {
+            return None;
+        }
         let write: syn::Path = syn::parse_str(self.field_wire(t).unwrap_or("::reylo::serde::Serialize::serialize")).ok()?;
-        let kept = quote!(#key #limit #ty).to_string();
+        let kept = quote!(#key #limit #nests #ty).to_string();
         if let Some(writer) = self.codec_wrappers.get(&kept) {
             return Some(writer.to_string());
         }
         let writer = format_ident!("__reylo_member_{}", self.codec_wrappers.len());
+        let even = nests.then(|| quote!(::reylo::__private::even::<_, S::Error>(#key, value)?;));
+        let value = limit.map_or_else(|| quote!(value), |limit| quote!(&::reylo::__private::fit_member::<_, S::Error>(#key, #limit, value)?));
         self.items.push(quote! {
             fn #writer<S: ::reylo::serde::Serializer>(value: &#ty, serializer: S) -> ::core::result::Result<S::Ok, S::Error> {
-                #write(&::reylo::__private::fit_member::<_, S::Error>(#key, #limit, value)?, serializer)
+                #even
+                #write(#value, serializer)
             }
         });
         self.codec_wrappers.insert(kept, writer.clone());
@@ -1752,39 +1895,13 @@ impl Types {
         (self.dialect == Dialect::Mysql && t.label.as_deref() == Some("set")).then(|| of.values.iter().map(|label| label.value.clone()).collect())
     }
 
-    /// `reylo::__private::Rule` of each member of the structured parameter of `t`, for a row type of the
-    /// crate's own.
-    pub(crate) fn rules(&self, t: &Type) -> Vec<TokenStream2> {
-        let fields = match &t.kind {
-            Kind::Struct(s) => &s.fields,
-            Kind::Array(a) => match &a.element.ty.kind {
-                Kind::Struct(s) => &s.fields,
-                _ => return Vec::new(),
-            },
-            _ => return Vec::new(),
-        };
-        let mut rules = Vec::new();
-        for f in fields {
-            let (key, optional) = (&f.name, f.optional);
-            if !f.nullable {
-                rules.push(quote!((#key, ::reylo::__private::Rule::NotNull { optional: #optional })));
-            }
-            if let Some(labels) = self.set_labels(&f.ty) {
-                rules.push(quote!((#key, ::reylo::__private::Rule::Set(&[#(#labels),*]))));
-            }
-            if let Some(limit) = self.own_limit(&f.ty) {
-                rules.push(quote!((#key, ::reylo::__private::Rule::Fits(#limit))));
-            }
-        }
-        rules
-    }
-
     fn wire_field(&mut self, t: &Type, key: &str, field: &Ident, ty: &TokenStream2, nullable: bool, omit: bool) -> TokenStream2 {
         let mut attrs = vec![quote!(rename = #key)];
         if omit {
             attrs.push(quote!(skip_serializing_if = "::core::option::Option::is_none"));
         }
-        if let Some(path) = self.checked_writer(t, key, nullable).or_else(|| self.fitted_writer(t, key, ty)).or_else(|| self.field_wire(t).map(String::from)) {
+        let whole = self.of_whole_arrays(t).then(|| "::reylo::__private::whole_arrays".to_string());
+        if let Some(path) = whole.or_else(|| self.checked_writer(t, key, nullable)).or_else(|| self.fitted_writer(t, key, ty)).or_else(|| self.field_wire(t).map(String::from)) {
             attrs.push(quote!(serialize_with = #path));
         }
         quote!(#[serde(#(#attrs),*)] pub #field: #ty)
@@ -1792,7 +1909,7 @@ impl Types {
 
     /// A composite can double as a result column. A remote derive applies the same field
     /// serializers as a top-level row without changing the composite's ordinary JSON.
-    fn pg_composite_wire(&mut self, t: &Type, s: &reylo_engine_core::types::StructType) -> bool {
+    fn pg_composite_wire(&mut self, t: &Type, s: &StructType) -> bool {
         let Some(composite) = self.composites.get_mut(&Self::composite_key(t, s)) else { return false };
         if std::mem::replace(&mut composite.wired, true) {
             return true;
@@ -1913,6 +2030,78 @@ impl Types {
         })
     }
 
+    /// How the value of `param` is checked: against a JSON Schema its statement writes, where it has a rule its
+    /// type doesn't hold, and in a row type `own` to the crate, each member against its declaration.
+    pub(crate) fn json_check(&mut self, param: &reylo_engine_core::api::Param, own: bool) -> Option<JsonCheck> {
+        let name = param.name.clone();
+        if let Some(schema) = &param.schema {
+            return self.json_schema(schema, own).map(|schema| JsonCheck { name, of: Checks::Schema(schema) });
+        }
+        let (many, row) = match &param.ty.kind {
+            Kind::Array(rows) if param.ty.label.is_none() => (true, &rows.element.ty),
+            _ => (false, &param.ty),
+        };
+        let Kind::Struct(row) = (if row.label.is_none() { &row.kind } else { return None }) else { return None };
+        let mut rules = Vec::new();
+        for (i, f) in row.fields.iter().enumerate() {
+            let (key, optional) = (&f.name, f.optional);
+            if own && !f.nullable {
+                rules.push(quote!((#key, ::reylo::__private::Rule::NotNull { optional: #optional })));
+            }
+            if let Some(labels) = self.set_labels(&f.ty).filter(|_| own) {
+                rules.push(quote!((#key, ::reylo::__private::Rule::Set(&[#(#labels),*]))));
+            }
+            if own && self.dialect == Dialect::Mysql && matches!(f.ty.kind, Kind::Float(_) | Kind::Decimal(_)) {
+                let narrows = matches!(&f.ty.kind, Kind::Float(float) if float.mantissa_bits <= 23);
+                rules.push(quote!((#key, ::reylo::__private::Rule::Digits { narrows: #narrows })));
+            }
+            if let Some(limit) = self.own_limit(&f.ty).filter(|_| own) {
+                rules.push(quote!((#key, ::reylo::__private::Rule::Fits(#limit))));
+            }
+            if let Some(schema) = param.members.get(i).and_then(|member| member.schema.as_ref()).and_then(|schema| self.json_schema(schema, own)) {
+                rules.push(quote!((#key, ::reylo::__private::Rule::Schema(&#schema))));
+            }
+        }
+        let form = if own { self.fields_form(row) } else { quote!(::reylo::__private::Form::Any) };
+        (own || !rules.is_empty()).then_some(JsonCheck { name, of: Checks::Members { many, form, rules } })
+    }
+
+    /// `reylo::__private::Form` of a row or a row value.
+    fn fields_form(&self, row: &StructType) -> TokenStream2 {
+        let fields = row.fields.iter().map(|f| {
+            let (name, form) = (&f.name, self.form(&f.ty));
+            quote!((#name, #form))
+        });
+        quote!(::reylo::__private::Form::Fields(&[#(#fields),*]))
+    }
+
+    /// `reylo::__private::Form` of a value inside one.
+    fn form(&self, t: &Type) -> TokenStream2 {
+        let t = self.based(t);
+        match &t.kind {
+            Kind::Struct(s) => self.fields_form(s),
+            // One of JSON has one dimension, whose values may be lists of their own.
+            Kind::Array(a) if self.dialect == Dialect::Postgres && self.plain_array(&t) && !matches!(self.based(&a.element.ty).kind, Kind::Json(_) | Kind::JsonEncoded(_)) => {
+                let of = self.form(&a.element.ty);
+                quote!(::reylo::__private::Form::Array(&#of))
+            }
+            _ => quote!(::reylo::__private::Form::Any),
+        }
+    }
+
+    /// The item that holds `schema`, where the type a value of it is sent from doesn't hold it: one `own` to the
+    /// crate may hold anything.
+    fn json_schema(&mut self, schema: &serde_json::Value, own: bool) -> Option<Ident> {
+        let any = matches!(schema, serde_json::Value::Bool(true)) || schema.as_object().is_some_and(|m| m.is_empty());
+        if any || !own && holds(schema) {
+            return None;
+        }
+        let ident = format_ident!("__REYLO_SCHEMA_{}", self.items.len());
+        let text = schema.to_string();
+        self.items.push(quote!(static #ident: ::reylo::__private::JsonSchema = ::reylo::__private::JsonSchema::new(#text);));
+        Some(ident)
+    }
+
     /// The Rust type of the values a canonical JSON Schema admits (the vocabulary
     /// `schema_type::type_schema` writes), as serde reads them, `Option` where one may be null:
     /// `None` where only `serde_json::Value` holds them all, as a union of several kinds or a
@@ -2024,12 +2213,12 @@ impl Types {
             }
             let (inner, null) = self.schema_parts(property, &label.inside(key))?.unwrap_or_else(|| (quote!(::reylo::serde_json::Value), false));
             let docs = names::docs(property.get("description").and_then(|d| d.as_str()));
+            let ty = if null { quote!(::core::option::Option<#inner>) } else { inner };
             fields.push(if required.contains(key.as_str()) {
-                let ty = if null { quote!(::core::option::Option<#inner>) } else { inner };
                 quote!(#docs #[serde(rename = #key)] pub #field: #ty)
             } else {
-                // A key the object may leave out reads as None, and None leaves it out.
-                quote!(#docs #[serde(rename = #key, default, skip_serializing_if = "::core::option::Option::is_none")] pub #field: ::core::option::Option<#inner>)
+                // A key the object may leave out reads as None, and None leaves it out. One that is null is there.
+                quote!(#docs #[serde(rename = #key, default, deserialize_with = "::reylo::__private::given", skip_serializing_if = "::core::option::Option::is_none")] pub #field: ::core::option::Option<#ty>)
             });
         }
         if !closed {
@@ -2039,7 +2228,14 @@ impl Types {
                 rest.push('_');
             }
             let rest = format_ident!("{}", rest);
-            fields.push(quote!(#[serde(flatten)] pub #rest: ::reylo::serde_json::Map<::std::string::String, ::reylo::serde_json::Value>));
+            let (writer, named) = (format_ident!("__reylo_rest_{}", self.items.len()), properties.keys());
+            self.items.push(quote! {
+                fn #writer<S: ::reylo::serde::Serializer>(rest: &::reylo::serde_json::Map<::std::string::String, ::reylo::serde_json::Value>, serializer: S) -> ::core::result::Result<S::Ok, S::Error> {
+                    ::reylo::__private::json_rest(&[#(#named),*], rest, serializer)
+                }
+            });
+            let writer = writer.to_string();
+            fields.push(quote!(#[serde(flatten, serialize_with = #writer)] pub #rest: ::reylo::serde_json::Map<::std::string::String, ::reylo::serde_json::Value>));
         }
         let ident = self.name_at(label, "Object");
         self.items.push(quote!(
@@ -2640,15 +2836,17 @@ mod tests {
         let (_, items) = checked(json!({ "type": "object", "properties": { "last4": { "type": "null" }, "gone": { "type": "array", "items": { "type": "null" } } }, "required": ["last4", "gone"], "additionalProperties": false }));
         assert!(items[0].contains("#[serde(rename=\"last4\")]publast4:::reylo::serde_json::Value"), "{}", items[0]);
         assert!(items[0].contains("pubgone:::std::vec::Vec<::reylo::serde_json::Value>"), "{}", items[0]);
-        // Left out, or null: the one Option either way.
-        assert!(item.contains("#[serde(rename=\"tab-width\",default,skip_serializing_if=\"::core::option::Option::is_none\")]pubtab_width:::core::option::Option<i64>"), "{item}");
+        // Left out is the outer Option, and null the inner one.
+        assert!(item.contains("#[serde(rename=\"tab-width\",default,deserialize_with=\"::reylo::__private::given\",skip_serializing_if=\"::core::option::Option::is_none\")]pubtab_width:::core::option::Option<::core::option::Option<i64>>"), "{item}");
         assert!(!item.contains("additional_properties"), "{item}");
     }
 
     #[test]
     fn an_object_that_admits_other_keys_keeps_them() {
         let (_, items) = checked(json!({ "type": "object", "properties": { "a": { "type": "string" } }, "required": ["a"], "additionalProperties": true }));
-        assert!(items[0].contains("#[serde(flatten)]pubadditional_properties:::reylo::serde_json::Map<::std::string::String,::reylo::serde_json::Value>"), "{}", items[0]);
+        // Any key but the one it has a field for.
+        assert!(items[0].contains("::reylo::__private::json_rest(&[\"a\"],rest,serializer)"), "{}", items[0]);
+        assert!(items[1].contains("#[serde(flatten,serialize_with=\"__reylo_rest_0\")]pubadditional_properties:::reylo::serde_json::Map<::std::string::String,::reylo::serde_json::Value>"), "{}", items[1]);
     }
 
     #[test]
@@ -2878,6 +3076,45 @@ mod tests {
         assert!(!types.column(&cidr, false, "net").unwrap().declared());
     }
 
+    #[test]
+    fn a_postgres_array_nests_where_the_project_says() {
+        use reylo_engine_core::types::Slot;
+        let list = |of: Type, name: &str| Type::array(Slot::nullable(of)).named(name);
+        let ints = || list(Type::integer(32).named("int4"), "_int4");
+        let on = Features { nested_arrays: true, ..Options::default().into() };
+        let shown = |t: &Type| column_with(Dialect::Postgres, on, t).unwrap().0.replace("::std::vec::", "").replace("::core::option::", "").replace("::reylo::", "");
+        assert_eq!(shown(&ints()), "Vec<Nested<Option<i32>>>");
+        // A dimension the statement adds bears the array's own name, and a domain over an array another's.
+        assert_eq!(shown(&list(ints(), "_int4")), "Vec<Nested<Option<i32>>>");
+        assert_eq!(shown(&list(ints(), "public._ints")), "Vec<Nested<Option<Vec<Nested<Option<i32>>>>>>");
+        assert_eq!(shown(&list(Type::json().named("jsonb"), "_jsonb")), "Vec<Option<serde_json::Value>>");
+        // One inside JSON the statement builds, but for a list JSON itself makes, and one whose elements are lists
+        // there as another dimension's are.
+        let built = |t: Type| shown(&Type::json_of(Slot::non_null(t))).replace("sqlx::types::", "");
+        assert_eq!([built(ints()), built(list(ints(), "_int4"))], ["Json<Vec<Nested<Option<i32>>>>"; 2]);
+        assert_eq!(built(Type::array(Slot::non_null(ints()))), "Json<Vec<Vec<Nested<Option<i32>>>>>");
+        assert_eq!(built(list(ints(), "public._ints")), "Json<Vec<Option<Vec<Nested<Option<i32>>>>>>");
+        let mut types = Types::with_features(Dialect::Postgres, on, BTreeMap::new(), Span::call_site(), false);
+        let mut param = |t: &Type| types.param(t, false, "p").unwrap().0.ty().to_string().replace(' ', "").replace("::std::vec::", "").replace("::reylo::", "");
+        assert_eq!(param(&ints()), "Vec<Nested<i32>>");
+        // Arrays of a domain over an array are read, and neither bound as they are nor written in a row.
+        for on in [on, Options::default().into()] {
+            let mut types = Types::with_features(Dialect::Postgres, on, BTreeMap::from([("public.ints".into(), "_int4".into()), (r#"public."SmallInts""#.into(), "_int4".into())]), Span::call_site(), false);
+            let whole = list(ints().named("public.ints"), "public._ints");
+            // Read where arrays may nest.
+            let read = types.column(&whole, false, "c").map(drop).map_err(|e| e.to_string());
+            assert!(if types.nested_arrays { read.is_ok() } else { read.is_err_and(|e| e.contains("`allow_nested_arrays: true`")) });
+            let refused = types.param(&whole, false, "p").err().expect("a refusal").to_string();
+            assert!(refused.ends_with("pass it as text, `:p::text::public.ints[]`"), "{refused}");
+            let quoted = list(ints().named(r#"public."SmallInts""#), r#"public."_SmallInts""#);
+            let refused = types.param(&quoted, false, "p").err().expect("a refusal").to_string();
+            assert!(refused.ends_with(r#"pass it as text, `:p::text::public."SmallInts"[]`"#), "{refused}");
+            let row = Type::structure(vec![reylo_engine_core::types::Field::new("cells", whole, false)]);
+            let refused = types.param(&row, false, "r").err().expect("a refusal").to_string();
+            assert!(refused.ends_with("declare it `text`, and cast it where the statement reads it, `cells::public.ints[]`"), "{refused}");
+        }
+    }
+
     /// Each type picked by its name, behind a domain, as a column, a parameter and an array's
     /// element: the domain's base's Rust type, decode type and binding.
     #[test]
@@ -2920,9 +3157,17 @@ mod tests {
         };
         for (base, ty) in bases {
             let domain = BTreeMap::from([("public.d".to_string(), base.to_string())]);
-            let by_base = typed(BTreeMap::new(), ty.clone().named(base));
-            assert!(by_base.0.is_ok() && by_base.1.is_ok() && by_base.2.is_ok() && by_base.3.as_ref().is_ok_and(|(_, e)| e.is_some()), "{base}: {by_base:?}");
-            assert_eq!(typed(domain, ty.named("public.d")), by_base, "a domain over {base}");
+            let mut by_base = typed(BTreeMap::new(), ty.clone().named(base));
+            // An array of whole arrays is neither read nor bound here.
+            let whole = base == "_int4";
+            assert!(by_base.0.is_ok() && by_base.1.is_ok() && by_base.2.is_ok() != whole && by_base.3.as_ref().is_ok_and(|(_, e)| e.is_some()) != whole, "{base}: {by_base:?}");
+            let by_domain = typed(domain, ty.named("public.d"));
+            if whole {
+                // Whose errors name the domain.
+                assert!(by_domain.2.as_ref().is_err_and(|e| e.contains("`:e::text::public.d[]`")) && by_domain.3.as_ref().is_err_and(|e| e.contains("an array of public.d")), "{by_domain:?}");
+                (by_base.2, by_base.3) = (by_domain.2.clone(), by_domain.3.clone());
+            }
+            assert_eq!(by_domain, by_base, "a domain over {base}");
         }
         // A cidr behind a domain is still bound declared a cidr.
         let cidr = typed(BTreeMap::from([("public.d".to_string(), "cidr".to_string())]), net().named("public.d"));
@@ -3475,5 +3720,45 @@ mod tests {
         let on_08 = Options { sqlx_0_8: true, ..on };
         let err = column_with(Dialect::Mysql, on_08, &mysql_vec).unwrap_err();
         assert!(err.contains("sqlx 0.9") && err.contains("0xf2"), "{err}");
+    }
+
+    /// A schema whose every rule the generated type holds needs no check as its value is sent.
+    #[test]
+    fn a_json_schema_is_checked_where_its_rust_type_does_not_hold_it() {
+        use serde_json::json;
+        for schema in [
+            json!(true),
+            json!({}),
+            json!({ "type": "integer" }),
+            json!({ "type": ["integer", "null"], "format": "int32", "description": "a count" }),
+            json!({ "type": "array", "items": { "type": "string" } }),
+            json!({ "type": "object", "properties": { "n": { "type": "number" } }, "required": ["n"], "additionalProperties": false }),
+            json!({ "type": "object", "additionalProperties": { "type": "boolean" } }),
+        ] {
+            assert!(holds(&schema), "{schema}");
+        }
+        for schema in [
+            json!(false),
+            json!({ "type": "integer", "minimum": 1 }),
+            json!({ "type": "null" }),
+            json!({ "type": "array", "items": { "type": ["null"] } }),
+            json!({ "type": ["integer", "string"] }),
+            json!({ "type": "string", "format": "date" }),
+            json!({ "type": "string", "enum": ["a", "b"] }),
+            json!({ "type": "array", "items": { "type": "string", "pattern": "^a" } }),
+            json!({ "type": "object", "properties": { "role": { "type": "string", "default": "member" } } }),
+            json!({ "type": "object", "properties": { "a-b": {}, "a_b": {} } }),
+            json!({ "type": "object", "properties": { "a": {} }, "additionalProperties": { "type": "string" } }),
+            json!({ "properties": { "a": {} } }),
+        ] {
+            assert!(!holds(&schema), "{schema}");
+        }
+        let check = |schema, own| {
+            let param = reylo_engine_core::api::Param { schema: Some(schema), ..reylo_engine_core::api::Param::new("p", Type::json().named("jsonb")) };
+            Types::new(Dialect::Postgres, Options::default(), BTreeMap::new(), Span::call_site(), false).json_check(&param, own).is_some()
+        };
+        assert!(!check(json!({ "type": "integer" }), false) && check(json!({ "type": "integer", "minimum": 1 }), false));
+        // A type of the crate's own may hold anything.
+        assert!(check(json!({ "type": "integer" }), true) && !check(json!({}), true));
     }
 }

@@ -372,7 +372,11 @@ fn mysql_writer(p: &mut Pieces<'_>, t: &Value, k: &str) -> String {
         "date" | "timestamp" => p.name("writeWallClock"),
         "bytes" => p.name("writeBytes"),
         "unknown" => p.name("mysqlWriteAny"),
-        _ => p.name("mysqlWriteValue"),
+        _ => p.name(match kind(t) {
+            "decimal" => "mysqlWriteDecimal",
+            "duration" => "mysqlWriteTime",
+            _ => "mysqlWriteValue",
+        }),
     }
 }
 
@@ -424,7 +428,7 @@ fn own_check(p: &mut Pieces<'_>, t: &Value, dialect: Dialect) -> Option<String> 
         "integer" if dialect == Dialect::Sqlite || !t["bits"].is_null() => "checkInteger",
         _ => match column_kind(t, dialect).as_str() {
             "float" => "checkFloat",
-            "decimal" => "checkDecimal",
+            "decimal" | "money" => "checkDecimal",
             "bool" => "checkBoolean",
             "text" if kind(t) == "string" => "checkText",
             "timestamptz" => "checkInstant",
@@ -546,7 +550,7 @@ fn declared(input: &Value) -> Option<String> {
     let one = json!([name]);
     Some(
         match name.as_str() {
-            "decimal" | "numeric" => json!([name, t["precision"].as_u64().unwrap_or(18), t["max_scale"].as_u64().unwrap_or(0)]),
+            "decimal" | "numeric" => t["precision"].as_u64().map_or_else(|| json!([name]), |precision| json!([name, precision, t["max_scale"].as_u64().unwrap_or(0)])),
             // A time held to its type is marked 2, but for a cast one, which its writer has cut to it.
             "time" | "datetime2" | "datetimeoffset" | "datetime" | "smalldatetime" => {
                 let digits = (!name.ends_with("datetime")).then(|| scale().to_string());

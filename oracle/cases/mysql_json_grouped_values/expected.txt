@@ -22,9 +22,9 @@ arrayagg_ungrouped_sub.sql: one () -> { o: json { a: int?[]?, m: int | bigint?, 
 case_coalesce.sql: one () -> { o: json { k: varchar?, c: bigint, a: int[], z: varchar? }? }
 correlated_on_sub.sql: many () -> { o: json { m: int | bigint?, c: bigint, x: varchar? }? }
 correlated_on_ungrouped.sql: many () -> { o: json { m: int | bigint?, c: bigint, a: int[]? } }
-cte_grouped.sql: many () -> { id: int, o: json? }
-derived_carrier.sql: at_most_one () -> { o: json? }
-derived_grouped_left.sql: many () -> { id: int, o: json? }
+cte_grouped.sql: many () -> { id: int, o: json { n: bigint, m: int | bigint, a: int[], t: boolean }? }
+derived_carrier.sql: at_most_one () -> { o: json { a: int[], m: int | bigint?, k: varchar? }? }
+derived_grouped_left.sql: many () -> { id: int, o: json { n: bigint, m: int | bigint, a: int[], k: varchar? }? }
 derived_sub.sql: one () -> { o: json { m: int | bigint?, a: int?[], k: varchar? }? }
 distinct_sub.sql: one () -> { o: json { c: bigint, g: text?, m: int | bigint? }? }
 e_having_outer_agg.sql: many () -> { o: json? }
@@ -53,8 +53,8 @@ r_arrayagg_outer_col_expr.sql: many () -> { id: int | bigint?, o: json { a: bigi
 r_arrayagg_outer_col_ungrouped.sql: many () -> { id: int | bigint?, o: json { a: ({ k: int?, p: int? }?)[]? }? }
 r_arrayagg_rowless_outer_col.sql: one () -> { o: json { n: bigint, a: ({ k: varchar?, p: int })[]? } }
 r_arrayagg_sub_in_arg.sql: many () -> { id: int | bigint?, o: json ({ k: int? }?)[]? }
-r_cte_rollup_json.sql: many () -> { o: json? }
-r_derived_rollup_json.sql: many () -> { o: json? }
+r_cte_rollup_json.sql: many () -> { o: json { t: varchar(≤20)?, c: bigint? } }
+r_derived_rollup_json.sql: many () -> { o: json { t: varchar(≤20)?, c: bigint? } }
 r_derived_rollup_read_by_sub.sql: many () -> { o: json { k: varchar?, c: bigint }? }
 r_truth_rollup.sql: many () -> { o: json { t: boolean?, b: boolean?, c: boolean?, l: boolean(true)? } }
 r_two_levels.sql: many () -> { id: int | bigint?, o: json { o: { k: int?, t: boolean? }? }? }

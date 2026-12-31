@@ -2,7 +2,7 @@
 //! `DATABASE_URL` names, which `schema.sql` fills. Each `let` names the type the macro gave, so
 //! building this crate is the check; running it shows the rows.
 
-use sqlx::types::Uuid;
+use sqlx::types::{Decimal, Uuid};
 
 #[reylo::sql("select u.name, p.title from users u left join posts p on p.author_id = u.id order by u.name, p.id")]
 mod names_and_titles {}
@@ -86,6 +86,33 @@ mod insert_and_count {
 #[reylo::sql("select r.days as days from :rows::rows(days set('mon', 'tue', 'wed')) as r")]
 mod set_rows {}
 
+/// A double, a float and a decimal, each of which MySQL may read as a neighbor from a number in JSON.
+#[reylo::sql("select r.id as id, r.x as x, r.y as y, r.n as n from :rows::rows(id int not null, x double not null, y float not null, n decimal(20, 18) not null) as r order by r.id")]
+mod numbers {}
+#[reylo::sql("select r.x as x, r.y as y, r.n as n from :rows::rows(id int not null, x double not null, y float not null, n decimal(20, 18) not null) as r order by r.id")]
+mod own_numbers {
+    pub struct Params {
+        pub rows: Vec<crate::Numbers>,
+    }
+}
+
+/// A row of the crate's own, whose numbers serde writes as numbers.
+#[derive(reylo::serde::Serialize)]
+#[serde(crate = "reylo::serde")]
+pub struct Numbers {
+    id: i32,
+    x: f64,
+    y: f32,
+    n: Decimal,
+}
+
+#[reylo::sql("select r.f as f from :rows::rows(f float(10, 2) not null) as r")]
+mod own_scaled {
+    pub struct Params {
+        pub rows: Vec<reylo::serde_json::Value>,
+    }
+}
+
 #[reylo::sql("select r.days as days from :rows::rows(days set('mon', 'tue', 'wed')) as r")]
 mod own_shifts {
     pub struct Params {
@@ -159,6 +186,9 @@ mod swapped {
 #[reylo::sql("select * from contacts")]
 mod all_contacts {}
 
+#[reylo::sql(r#"select cast(:prefs::json('{"type":"object","properties":{"size":{"type":"integer","minimum":9},"theme":{"type":"string","default":"light"}},"required":["size"],"additionalProperties":false}') as char) as prefs"#)]
+mod echo_size {}
+
 #[tokio::main]
 async fn main() -> Result<(), sqlx::Error> {
     let pool = sqlx::MySqlPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL names the demo database")).await?;
@@ -202,7 +232,7 @@ async fn main() -> Result<(), sqlx::Error> {
     let (active, status, born, since, flags): (bool, user_details::Status, Option<reylo::sqlx::types::chrono::NaiveDate>, Option<u16>, Option<u64>) = (ada.active, ada.status, ada.born, ada.since, ada.flags);
     let joined: reylo::sqlx::types::chrono::DateTime<reylo::sqlx::types::chrono::Utc> = ada.joined;
     let span: Option<reylo::sqlx::mysql::types::MySqlTime> = ada.span;
-    let balance: reylo::sqlx::types::Decimal = ada.balance;
+    let balance: Decimal = ada.balance;
     // A DECIMAL of more digits than a Decimal holds is an error, where sqlx's own decoder rounds it.
     let wide = reylo::query!("select cast('12345678901234567890.12' as decimal(65, 30)) as wide").run(&pool).await?.wide;
     assert!(format!("{wide:?}").contains("12345678901234567890.12"), "{wide:?}");
@@ -226,6 +256,32 @@ async fn main() -> Result<(), sqlx::Error> {
     let own = own_shifts::Query { rows: vec![reylo::serde_json::json!({ "days": "mon,friday" })] }.run(&pool).await.unwrap_err().to_string();
     assert!(own.contains(r#"the member days is a SET of "mon", "tue", "wed", and holds "friday""#), "{own}");
 
+    // Doubles of every size, floats and decimals inside rows, each stored as it is, in the generated type and the crate's own.
+    let mut bits = 0x9E37_79B9_7F4A_7C15u64;
+    let mut random = |scale: f64| {
+        bits ^= bits << 13;
+        bits ^= bits >> 7;
+        bits ^= bits << 17;
+        (bits >> 11) as f64 / (1u64 << 53) as f64 * scale
+    };
+    let sent: Vec<(f64, f32, Decimal)> = (0..600).map(|i| {
+        let x = random([1.0, 1e-9, 1e12, 1e300, 1e-300, -1.0][i % 6]);
+        (x, random(1.0) as f32, Decimal::from_str_exact(&format!("{:.16}", random(1.0))).unwrap())
+    }).chain([(-0.0, -0.0, Decimal::ONE), (f64::MAX, f32::MAX, Decimal::ZERO), (f64::MIN_POSITIVE, f32::MIN_POSITIVE, Decimal::ONE)]).collect();
+    let same = |i: usize, x: f64, y: f32, n: Decimal| {
+        let want = sent[i];
+        assert_eq!((x.to_bits(), y.to_bits(), n), (want.0.to_bits(), want.1.to_bits(), want.2), "row {i}: {x:e} and {:e}", want.0);
+    };
+    let rows = sent.iter().zip(0..).map(|(&(x, y, n), id)| numbers::RowInput { id, x, y, n }).collect();
+    let read = numbers::Query { rows }.run(&pool).await?;
+    assert_eq!(read.len(), sent.len());
+    read.iter().enumerate().for_each(|(i, row)| same(i, row.x.unwrap(), row.y.unwrap(), row.n.unwrap()));
+    let rows = sent.iter().zip(0..).map(|(&(x, y, n), id)| Numbers { id, x, y, n }).collect();
+    own_numbers::Query { rows }.run(&pool).await?.iter().enumerate().for_each(|(i, row)| same(i, row.x.unwrap(), row.y.unwrap(), row.n.unwrap()));
+
+    let scaled = own_scaled::Query { rows: vec![reylo::serde_json::json!({ "f": 0.015 })] }.run(&pool).await?;
+    assert_eq!(scaled[0].f, Some(0.02));
+
     // Writes, in a transaction that is rolled back: each returns how many rows it wrote.
     let mut tx = pool.begin().await?;
     let added: u64 = add_post::Query { author: 2, title: "first" }.run(&mut *tx).await?;
@@ -237,6 +293,18 @@ async fn main() -> Result<(), sqlx::Error> {
     let (theme, font_size, tabs): (&String, i64, &Option<Vec<String>>) = (&prefs.theme, prefs.font_size, &prefs.tabs);
     assert_eq!((theme.as_str(), font_size, tabs), ("light", 12, &None));
     println!("10. json schema {:?}", prefs.0);
+    // A key left out, and one that is null, each written back as it was read.
+    for (id, want) in [(1, Some(None)), (2, None)] {
+        let prefs = get_prefs::Query { id }.run(&pool).await?.expect("a user").prefs.0;
+        let accent: &Option<Option<String>> = &prefs.accent;
+        assert_eq!((accent, reylo::serde_json::to_value(&prefs).unwrap().get("accent").map(|v| v.is_null())), (&want, want.as_ref().map(|_| true)));
+    }
+
+    // A JSON parameter is held to the schema in its cast before it is sent.
+    let sized = |size| echo_size::Query { prefs: reylo::sqlx::types::Json(echo_size::Prefs { size, theme: None }) };
+    assert_eq!(sized(9).run(&pool).await?.prefs.as_deref(), Some(r#"{"size": 9, "theme": "light"}"#));
+    let refused = sized(8).run(&pool).await.unwrap_err().to_string();
+    assert!(refused.ends_with("the parameter prefs at /size must be at least 9"), "{refused}");
 
     let titles: Vec<String> = author_posts::Query { author: 1 }.run(&pool).await?.into_iter().map(|r| r.title).collect();
     assert_eq!(titles, ["hello", "again"]);

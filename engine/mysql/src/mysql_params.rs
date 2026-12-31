@@ -241,7 +241,9 @@ pub(crate) fn typed(statement: &Statement, names: &Names, host: &Host) -> Lazy<T
     for (param, table, target) in targets {
         let column = locate(&table, &target);
         // A column nothing narrows, or one the statement names that the table lacks, keeps the prepare's type.
-        let ty = column.and_then(|(table, column)| declared(table, column));
+        // So does a SET whose labels aren't known: MySQL compares one with a text's members in the text's order,
+        // and only the labels say which is the column's.
+        let ty = column.and_then(|(table, column)| declared(table, column)).filter(|ty| *ty != crate::mysql_types::set());
         let comment = column.and_then(|(_, column)| column.comment());
         found.entry(param.clone()).and_modify(|seen| if *seen != ty { *seen = None }).or_insert(ty);
         noted.entry(param).and_modify(|seen| if *seen != comment { *seen = None }).or_insert(comment);

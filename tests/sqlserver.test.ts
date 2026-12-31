@@ -375,6 +375,11 @@ test("SQL Server: each parameter is bound as the server typed it, and comes back
     const late = "2026-10-20T23:59:59.9996";
     const cut = await built(root, "cut", "select convert(varchar(30), :a::datetime2(3), 126) as a, convert(varchar(30), :b::datetime, 126) as b, convert(varchar(30), :c::smalldatetime, 126) as c, convert(varchar(30), :d::time(0), 114) as d, convert(varchar(40), :e::datetimeoffset(3), 127) as e");
     assert.deepEqual(plain(await on(db.pool).run(cut, { a: late, b: late, c: late, d: "23:59:59.6", e: `${late}Z` })), { a: "2026-10-20T23:59:59.999", b: "2026-10-20T23:59:59.997", c: "2026-10-20T23:59:00", d: "23:59:59", e: "2026-10-20T23:59:59.999Z" });
+    // Text and bytes past the length of their `::type`, which SQL Server's CAST cuts, and fewer bytes than a binary(n) has, which it adds to, are refused.
+    const sizes = await built(root, "sizes", "select :wide::nvarchar(4) as wide, :code::varchar(4) as code, convert(varchar(20), :bin::binary(4), 1) as bin, convert(varchar(20), :blob::varbinary(4), 1) as blob");
+    const fits = { wide: "ab😀", code: "abcd", bin: Uint8Array.of(0, 255, 1, 0), blob: Uint8Array.of(0, 255) };
+    assert.deepEqual(plain(await on(db.pool).run(sizes, fits)), { wide: "ab😀", code: "abcd", bin: "0x00FF0100", blob: "0x00FF" });
+    for (const past of [{ wide: "abc😀" }, { code: "abcd " }, { bin: new Uint8Array(5) }, { bin: new Uint8Array(3) }, { blob: new Uint8Array(5) }]) await assert.rejects(async () => on(db.pool).run(sizes, { ...fits, ...past }), /at most 4 (?:UTF-16 code units|bytes); got 5|binary\(4\), 4 bytes; got 3/, JSON.stringify(past));
     // One a datetime holds is itself, named by its nearest millisecond or by the digits a datetime2 keeps of it.
     const tick = await built(root, "tick", "select convert(varchar(30), :a::datetime, 126) as a, convert(varchar(30), :b::datetime, 126) as b, convert(varchar(30), :c::datetime, 126) as c, convert(varchar(30), :d::datetime, 126) as d");
     const day = "2026-10-20T10:00:00";
@@ -1072,6 +1077,30 @@ test("SQL Server: a decimal its type would round or refuse is compared as it is,
     assert.deepEqual(await found("cash < round(@v, 2)", "99.99567"), [[1, 2, 3]]);
     const write = await built(root, "write", "update prices set price = @price, cash = @cash output cast(inserted.price as varchar(20)) as price, convert(varchar(20), inserted.cash, 2) as cash where id = 3");
     for (const [price, cash, as] of [["9.995", "0.00005", { price: "10.00", cash: "0.0001" }], ["-9.994", "1.23454", { price: "-9.99", cash: "1.2345" }]] as const) assert.deepEqual(await on(db.pool).run(write, { price, cash }), as);
+  } finally {
+    await db.drop();
+  }
+});
+
+test("SQL Server: what is computed from a decimal parameter has the digits it has with the number written there", { skip: sqlserverLive, timeout: 120_000 }, async () => {
+  const db = await sqlserverDatabase("reylo_sqlserver_rates", "create table fx (id int not null primary key, amount decimal(18, 2) not null, unit decimal(19, 4) not null, cash money not null, total decimal(18, 2) null); insert into fx values (1, 146.34, 146.34, 146.34, null), (2, 488.53, 488.53, 488.53, null);", { decimalAsString: true });
+  try {
+    const root = project(db.url);
+    const text = async (name: string, value: string, given: object) => await on(db.pool).run(await built(root, name, `select cast(${value} as varchar(60)) from fx where id = :id`), given);
+    // As numeric(38, 19) each product has 6 decimals, and rounds to a cent more.
+    for (const [id, rate, cents, exact] of [[1, "1.08347", "158.55", "158.5549998"], [2, 0.92415, "451.47", "451.4749995"]] as const) {
+      for (const [c, from] of [["amount", "amount"], ["unit", "unit"], ["cash", "cast(cash as decimal(19, 4))"]] as const) {
+        assert.equal(await text(`cents_${c}`, `cast(round(${from} * :rate, 2) as decimal(18, 2))`, { id, rate }), cents, c);
+        assert.equal(await text(`exact_${c}`, `cast(${from} * :rate as decimal(30, 7))`, { id, rate }), exact, c);
+      }
+      await on(db.pool).run(await built(root, "store", "update fx set total = round(amount * :rate, 2) where id = :id"), { id, rate });
+    }
+    assert.deepEqual((await db.pool.request().query("select cast(total as varchar(20)) as total from fx order by id")).recordset.map((r: { total: string }) => r.total), ["158.55", "451.47"]);
+    // An int's ten digits are factors too, and a quotient that is one keeps its digits.
+    assert.equal(await text("line", "cast(round(cast(6 as int) * amount * :rate, 2) as decimal(18, 2))", { id: 1, rate: "1.06949" }), "939.05");
+    assert.equal(await text("monthly", "cast(round(cast(1234567.89 as decimal(18, 2)) * (:apr / 12.0), 2) as decimal(18, 2))", { id: 1, apr: "0.05" }), "5144.03");
+    // A quotient alone keeps its digits too.
+    assert.equal(await text("third", "cast(:v / 3.0 as decimal(20, 15))", { id: 1, v: "100" }), "33.333333333333333");
   } finally {
     await db.drop();
   }

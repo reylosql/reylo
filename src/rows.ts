@@ -108,6 +108,8 @@ export function prepareRows(name: string, type: RowsType, value: unknown, dialec
  * member that takes no null has no such value, and the database would read SQL's NULL there.
  */
 function jsonMember(f: RowField, v: unknown, dialect: Dialect, fail: (message: string) => never): unknown {
+  // MySQL's JSON reader gives a neighbor of one double in ten of 16 digits or more, and the right one of its text.
+  if (dialect === "mysql" && typeof v === "number" && (f.type.kind === "float" || f.type.kind === "decimal")) return String(v);
   if (!rewritten(v) && (f.type.kind !== "json" || dialect === "postgres")) return v;
   const text = writeJson(v, dialect, fail) ?? fail(`is ${f.written}, which holds a JSON value, and its toJSON() gives none.`);
   if (text === "null" && !f.nullable) fail(`is ${f.written} not null, and its value is written as JSON's null${f.optional ? "; leave the key out for the column's default" : ""}.`);

@@ -131,6 +131,33 @@ test("a member is held to its type's own limits, whatever name it is written by:
   assert.deepEqual(one(array({ kind: "time", tick: "1", label: "time" } as unknown as EngineType), "time(0)[]")(["23:59:59.6", null]), ["23:59:59.0", null]);
 });
 
+test("text and bytes are held to the length their type states, in its own unit, whatever name it is written by", () => {
+  const one = (type: object, written: string, dialect: Dialect) => (v: unknown) => prepareRows("p", structured(true, [["v", type as EngineType, written, false, false]]).rows, { v }, dialect, false);
+  const refuses = (check: (v: unknown) => unknown, v: unknown, why: RegExp) => assert.throws(() => check(v), why);
+  const code = one({ kind: "string", size: { max: 4 }, label: "public.code" }, "code", "postgres");
+  for (const v of ["", "ABCD", "é😀éé"]) code(v);
+  refuses(code, "ABCD ", /"v" is code, at most 4 characters; got 5/);
+  const name = one({ kind: "string", label: "name" }, "name", "postgres"), char = one({ kind: "string", label: "char" }, '"char"', "postgres");
+  name("n".repeat(63)), char("a"), char(""), char("\\200");
+  refuses(name, `${"n".repeat(62)}é`, /at most 63 bytes; got 64/);
+  refuses(char, "ab", /at most 1 bytes; got 2/);
+  // Postgres reads this one as "A", the low byte of its number.
+  refuses(char, "\\501", /at most 1 bytes; got 4/);
+  one({ kind: "string", label: "public.name" }, "public.name", "postgres")("n".repeat(64));
+  const wide = one({ kind: "string", encoding: "UTF-16", ill_formed: true, size: { max: 4, unit: "code_unit" }, label: "nvarchar" }, "nvarchar(4)", "sqlserver");
+  wide("abcd"), wide("ab😀");
+  refuses(wide, "abc😀", /at most 4 UTF-16 code units; got 5/);
+  for (const [encoding, held] of [["windows-1252", "éééé"], ["UTF-8", "éé"]] as const) {
+    const paged = one({ kind: "string", encoding, size: { max: 4, unit: "byte" }, label: "varchar" }, "varchar(4)", "sqlserver");
+    paged(held);
+    refuses(paged, `${held}é`, /at most 4 bytes; got [56]/);
+  }
+  const key = one({ kind: "bytes", size: { exact: 4 }, label: "binary" }, "binary(4)", "mysql"), blob = one({ kind: "bytes", size: { max: 4 }, label: "varbinary" }, "varbinary(4)", "mysql");
+  key(new Uint8Array(4)), blob(new Uint8Array(2));
+  refuses(key, new Uint8Array(3), /"v" is binary\(4\), 4 bytes; got 3, which the database would add zero bytes to/);
+  for (const check of [key, blob]) refuses(check, new Uint8Array(5), /at most 4 bytes; got 5/);
+});
+
 test("NaN, an infinity and -0, which JSON has no number for, go in where the member's type holds them, in the form its database reads", () => {
   // Postgres's floats and numeric hold all three, and their inputs read each from its text; a
   // sized numeric holds NaN alone.
@@ -151,7 +178,7 @@ test("NaN, an infinity and -0, which JSON has no number for, go in where the mem
   // DECIMAL none; SQLite's REAL holds the infinities too, which its reader takes from `9e999`, as
   // SQLite writes one.
   const doubles = structured(false, [["d", my("double"), "double", false, false]]).rows;
-  assert.equal(prepareRows("z", doubles, [{ d: -0 }, { d: 1.5 }], "mysql", true).value, `[{"d":-0e0},{"d":1.5}]`);
+  assert.equal(prepareRows("z", doubles, [{ d: -0 }, { d: 1.5 }], "mysql", true).value, `[{"d":-0e0},{"d":"1.5"}]`);
   for (const d of [NaN, Infinity, -Infinity]) assert.throws(() => prepareRows("z", doubles, [{ d }], "mysql", true), new RegExp(`"d" is double, a finite number; got ${d}\\.`));
   const decimals = structured(false, [["a", my("decimal"), "decimal(12,2)", false, false]]).rows;
   for (const a of [NaN, "NaN", Infinity, "-Infinity"]) assert.throws(() => prepareRows("z", decimals, [{ a }], "mysql", true), /"a" is decimal\(12,2\), which holds no (NaN|infinity); got (NaN|Infinity|-Infinity)\./);

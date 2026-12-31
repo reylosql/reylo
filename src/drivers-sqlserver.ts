@@ -22,12 +22,12 @@ import type { AnyClient } from "./definition.ts";
 import { cutFraction } from "./engine-type.ts";
 import { readBigInteger, readDecimal } from "./sqlserver-values.ts";
 import { refuseAt, rowBy, rowsOf, sent, type Bound, type Driver, type Read, type Statement } from "./statement.ts";
-import { DecodeError, describe } from "./values.ts";
+import { DecodeError, describe, utf8Length } from "./values.ts";
 
 type Q = Statement<"sqlserver">;
 
 /**
- * A placeholder's SQL type, its length or precision, and its scale. Of a text or a binary one,
+ * A placeholder's SQL type, its length or precision (none for a decimal of no fixed digits), and its scale. Of a text or a binary one,
  * `held` says a longer declaration could change the result's type, so a value past the length is
  * refused, or 2 of a time, a finer value cut; and `page` its code page, by name where it writes a character in one byte, or 2 where
  * the engine can't name it and a character takes as many bytes as in UTF-8 at most. Without it, one
@@ -53,13 +53,6 @@ async function ask(request: AnyClient, text: string): Promise<any> {
 const ASCII = /^[\x00-\x7f]*$/;
 /** The types whose text is written in the database's code page. */
 const PAGED = /^(?:(?:var)?char|text)$/;
-
-/** A string's length in UTF-8, which no code page's encoding of it exceeds. */
-function utf8Length(s: string): number {
-  let bytes = 0;
-  for (const c of s) bytes += c < "\u0080" ? 1 : c < "\u0800" ? 2 : c.length === 1 ? 3 : 4;
-  return bytes;
-}
 
 /** Whether each character of `text` is the one its own low byte is on the code page, as ASCII's are on every one. A page the engine or the decoder can't name, or that takes more bytes, is held to keep no other: on Shift JIS that also refuses the control character U+0080, which it would. */
 function lowBytesKeep(text: string, page: string | 2 | undefined): boolean {
@@ -118,7 +111,7 @@ async function onMssql(types: Types, lowBytes: boolean, c: AnyClient, request: A
   // Every declaration is made before anything reaches a caller's own request.
   const inputs = [];
   for (const [i, value] of values.entries()) {
-    const v = DECIMAL.test(declare[i]?.[0] ?? "") && typeof value === "string" ? plain(value) : value;
+    const v = DECIMAL.test(declare[i]?.[0] ?? "") && value != null ? plain(String(value)) : value;
     const wide = widened(declare[i], v);
     const [d, bound] = wide && (floatKeeps(v as string, wide) || going(await writesDecimals(c))) ? [wide, v] : timed(declare[i], v);
     if (d && DECIMAL.test(d[0]) && typeof v === "string" && !floatKeeps(v, d) && !going(await writesDecimals(c))) refuseAt(q, i, `a SQL Server ${d[0]}, which tedious would write as ${parseFloat(v)}: Reylo binds its exact text, which tedious writes with the pool's options.decimalAsString set to true.`);
@@ -214,18 +207,24 @@ function plain(text: string): string {
   return sign + (digits.slice(0, at).padEnd(at, "0") || "0") + (after && `.${after}`);
 }
 
-/** The type `d` of a decimal widened to hold `v`, where it would round or refuse it. */
+/**
+ * The type `d` of a decimal widened to hold `v`, where it would round or refuse it. One of no digits
+ * makes a product, which SQL Server keeps few decimals of where its factors have more than 38 digits
+ * between them, so it goes with those it needs, or with 16, for a quotient that is a factor.
+ */
 function widened(d: Declared | undefined, v: unknown): Declared | undefined {
   if (!d || !DECIMAL.test(d[0]) || typeof v !== "string") return undefined;
-  const [type, size = 18, scale = type.endsWith("money") ? 4 : 0] = d;
+  const money = d[0].endsWith("money"), [type, size, scale = money ? 4 : 0] = d;
   const [, before = "", after = ""] = /^\s*[+-]?(\d*)(?:\.(\d*))?\s*$/.exec(v) ?? [];
   const whole = before.replace(/^0+/, "").length;
   let part = after.length;
   while (after[part - 1] === "0") part--;
-  // A money holds only part of the numbers with as many digits as its largest.
-  const holds = type === "money" ? 14 : type === "smallmoney" ? 5 : size - scale;
-  if ((part <= scale && whole <= holds) || whole + part > 38) return undefined;
+  if (whole + part > 38) return undefined;
   // With a digit to spare, which round() may carry into.
+  if (!money && size === undefined) return ["decimal", Math.min(Math.max(whole + 1 + part, 16), 38), Math.max(part, 15 - whole)];
+  // A money holds only part of the numbers with as many digits as its largest.
+  const holds = type === "money" ? 14 : type === "smallmoney" ? 5 : size! - scale;
+  if (part <= scale && whole <= holds) return undefined;
   const places = Math.max(part, Math.min(scale, 37 - whole));
   return ["decimal", Math.min(Math.max(whole, holds) + 1 + places, 38), places];
 }
@@ -254,10 +253,11 @@ function timed(d: Declared | undefined, v: unknown): readonly [Declared | undefi
  * from zero, as SQL Server rounds it. Text that is no plain decimal, such as `1e5`, goes through
  * parseFloat on every tedious.
  */
-function floatKeeps(text: string, [type, , declared = 0]: Declared): boolean {
+function floatKeeps(text: string, [type, size, declared = 0]: Declared): boolean {
   const money = type.endsWith("money"), scale = money ? 4 : declared;
   const [plain, sign, whole = "", part = ""] = /^\s*([+-]?)(\d*)(?:\.(\d*))?\s*$/.exec(text) ?? [];
   if (plain === undefined || !(whole + part)) return true;
+  if (!money && size === undefined) return false;
   const kept = BigInt(whole + part.slice(0, scale).padEnd(scale, "0")) + BigInt(part.charAt(scale) >= "5" ? 1 : 0);
   const scaled = parseFloat(text) * 10 ** scale;
   const written = money ? scaled : Math.sign(scaled) * Math.round(Math.abs(scaled));
