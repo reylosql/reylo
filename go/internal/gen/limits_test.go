@@ -1,6 +1,7 @@
 package gen
 
 import (
+	"fmt"
 	"strings"
 	"testing"
 )
@@ -19,25 +20,28 @@ func TestSeconds(t *testing.T) {
 	}
 }
 
-// TestCodePages holds a cast to a varchar to its code page, and to ASCII in one of two bytes, which the engine doesn't
-// name and whose texts' length it leaves out.
+// TestCodePages holds a varchar to its code page, cast or not, and a cast to ASCII in one of two bytes, which the engine
+// doesn't name and whose texts' length it leaves out.
 func TestCodePages(t *testing.T) {
 	four := int64(4)
 	for _, c := range []struct {
-		of   Type
-		want string
+		of         Type
+		want, cast string
 	}{
-		{Type{Encoding: "windows-1252", Size: &Size{Unit: "byte", Max: &four}}, `reyloInPage(reyloPagewindows1252, reyloTextHeld(4, false, "characters", &q.V))`},
-		{Type{Encoding: "UTF-8", Size: &Size{Unit: "byte", Max: &four}}, `V", reyloTextHeld(4, false, "bytes", &q.V), `},
-		{Type{}, `reyloInPage("", reyloTextHeld(4, false, "bytes", &q.V))`},
+		{Type{Encoding: "windows-1252", Size: &Size{Unit: "byte", Max: &four}}, `reyloVarChar("q.sql: parameter :V", reyloPagewindows1252, 4, &q.V)`, `reyloTextHeld(4, false, "characters", &q.V)`},
+		{Type{Encoding: "UTF-8", Size: &Size{Unit: "byte", Max: &four}}, `reyloVarCharUTF8("q.sql: parameter :V", 4, &q.V)`, `reyloTextHeld(4, false, "bytes", &q.V)`},
+		{Type{}, `reyloVarCharUnnamed("q.sql: parameter :V", 8000, &q.V)`, `reyloInPage("", reyloTextHeld(4, false, "bytes", &q.V))`},
 	} {
 		c.of.Kind, c.of.Label = "string", "varchar"
 		p := newPkg("db", sqlLib)
 		p.dialect = "sqlserver"
 		m := &mapper{pkg: p, file: newFile("q.sql"), query: "Q"}
-		got, err := m.declare(Slot{Name: "V", Type: &c.of, Cast: true, Written: "varchar(4)"}, "string", "q.V", "q.V")
-		if err != nil || !strings.Contains(got, c.want) {
+		if got, err := m.declare(Slot{Name: "V", Type: &c.of}, "string", "q.V", "q.V"); err != nil || got != c.want {
 			t.Errorf("%q: %s %v, not %s", c.of.Encoding, got, err, c.want)
+		}
+		want := fmt.Sprintf(`reyloCastHeld("q.sql: parameter :V", %s, %s)`, c.cast, c.want)
+		if got, err := m.declare(Slot{Name: "V", Type: &c.of, Cast: true, Written: "varchar(4)"}, "string", "q.V", "q.V"); err != nil || got != want {
+			t.Errorf("%q, cast: %s %v, not %s", c.of.Encoding, got, err, want)
 		}
 	}
 	if !strings.ContainsRune(codePages["windows-1252"], '€') || strings.ContainsRune(codePages["windows-1252"], '李') {

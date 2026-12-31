@@ -9,7 +9,7 @@ import (
 	"fmt"
 )
 
-const castNumberSQL = `select CAST(? AS NUMERIC) + 0 as n, typeof(CAST(? AS NUMERIC)) as kind, CAST(? AS NUMERIC) + 0 as maybe`
+const castNumberSQL = `select CAST(? AS NUMERIC) as n, typeof(CAST(? AS NUMERIC)) as kind, CAST(? AS NUMERIC) as maybe`
 
 // CastNumberQuery is the statement in cast_number.sql, with its parameters.
 type CastNumberQuery struct {
