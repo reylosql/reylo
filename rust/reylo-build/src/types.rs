@@ -779,9 +779,12 @@ impl Types {
         }
         if let Kind::Array(a) = &t.kind {
             if self.plain_array(t) {
-                if at != Use::Column && self.of_whole_arrays(t) {
+                if (at != Use::Column || !self.nested_arrays) && self.of_whole_arrays(t) {
                     // The domain's own name, in quotes where it needs them.
                     let element = a.element.ty.label.as_deref().unwrap_or_default();
+                    if at == Use::Column {
+                        return Err(syn::Error::new(self.span, format!("{label} is an array of {element}, a domain over an array, which is an array of arrays: set `allow_nested_arrays: true` in .reylo.yaml to read it, or select it as text, `{label}::text`")));
+                    }
                     let instead = if at == Use::Param { format!("pass it as text, `:{label}::text::{element}[]`") } else { format!("declare it `text`, and cast it where the statement reads it, `{label}::{element}[]`") };
                     return Err(syn::Error::new(self.span, format!("{label} is an array of {element}, a domain over an array, which can't be sent as it is: {instead}")));
                 }
@@ -3098,7 +3101,9 @@ mod tests {
         for on in [on, Options::default().into()] {
             let mut types = Types::with_features(Dialect::Postgres, on, BTreeMap::from([("public.ints".into(), "_int4".into()), (r#"public."SmallInts""#.into(), "_int4".into())]), Span::call_site(), false);
             let whole = list(ints().named("public.ints"), "public._ints");
-            assert!(types.column(&whole, false, "c").is_ok());
+            // Read where arrays may nest.
+            let read = types.column(&whole, false, "c").map(drop).map_err(|e| e.to_string());
+            assert!(if types.nested_arrays { read.is_ok() } else { read.is_err_and(|e| e.contains("`allow_nested_arrays: true`")) });
             let refused = types.param(&whole, false, "p").err().expect("a refusal").to_string();
             assert!(refused.ends_with("pass it as text, `:p::text::public.ints[]`"), "{refused}");
             let quoted = list(ints().named(r#"public."SmallInts""#), r#"public."_SmallInts""#);
@@ -3153,13 +3158,14 @@ mod tests {
         for (base, ty) in bases {
             let domain = BTreeMap::from([("public.d".to_string(), base.to_string())]);
             let mut by_base = typed(BTreeMap::new(), ty.clone().named(base));
-            // An array of whole arrays is read, and not bound.
-            assert!(by_base.0.is_ok() && by_base.1.is_ok() && by_base.2.is_ok() == (base != "_int4") && by_base.3.as_ref().is_ok_and(|(_, e)| e.is_some()), "{base}: {by_base:?}");
+            // An array of whole arrays is neither read nor bound here.
+            let whole = base == "_int4";
+            assert!(by_base.0.is_ok() && by_base.1.is_ok() && by_base.2.is_ok() != whole && by_base.3.as_ref().is_ok_and(|(_, e)| e.is_some()) != whole, "{base}: {by_base:?}");
             let by_domain = typed(domain, ty.named("public.d"));
-            if by_base.2.is_err() {
-                // Whose error names the domain.
-                assert!(by_domain.2.as_ref().is_err_and(|e| e.contains("`:e::text::public.d[]`")), "{by_domain:?}");
-                by_base.2 = by_domain.2.clone();
+            if whole {
+                // Whose errors name the domain.
+                assert!(by_domain.2.as_ref().is_err_and(|e| e.contains("`:e::text::public.d[]`")) && by_domain.3.as_ref().is_err_and(|e| e.contains("an array of public.d")), "{by_domain:?}");
+                (by_base.2, by_base.3) = (by_domain.2.clone(), by_domain.3.clone());
             }
             assert_eq!(by_domain, by_base, "a domain over {base}");
         }

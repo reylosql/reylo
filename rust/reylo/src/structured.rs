@@ -222,9 +222,12 @@ pub fn held_rows<T: Serialize + ?Sized>(name: &str, many: bool, form: &Form, mem
                     }
                     Rule::Digits { narrows } => {
                         let Some(number) = value.filter(|value| value.starts_with(|c: char| c == '-' || c.is_ascii_digit())) else { continue };
-                        // An `f32` writes its shortest digits, which as a double may be past the largest FLOAT.
-                        let float = number.parse::<f32>().ok().filter(|float| *narrows && float.is_finite());
-                        let digits = float.map_or_else(|| format!("\"{number}\""), |float| format!("\"{:e}\"", f64::from(float)));
+                        let digits = match (number.parse::<f32>(), number.parse::<f64>()) {
+                            // An `f32` writes its shortest digits, which MySQL reads as a double first: one past the
+                            // largest FLOAT, or nearer another.
+                            (Ok(float), Ok(double)) if *narrows && float.is_finite() && (double.abs() > f64::from(f32::MAX) || double as f32 != float) => format!("\"{:e}\"", f64::from(float)),
+                            _ => format!("\"{number}\""),
+                        };
                         changed.push((i, member, RawValue::from_string(digits).map_err(json)?));
                     }
                     Rule::Schema(schema) => {
@@ -1419,8 +1422,9 @@ mod tests {
         let sent = |rows: serde_json::Value| held_rows("rows", true, &Form::Any, &rules, &rows).0;
         assert_eq!(sent(serde_json::json!([{ "d": 0.9073038322028689, "n": 0.1 }, { "d": "0.5", "n": 1 }, { "d": null }])).unwrap(), r#"[{"d":"0.9073038322028689","n":0.1},{"d":"0.5","n":1},{"d":null}]"#);
         assert!(sent(serde_json::json!([{ "d": 1234.5 }])).unwrap_err().contains("too large"));
-        // The largest FLOAT, from an f32's own digits and from a double's, and one past it, which MySQL refuses.
-        for (digits, written) in [("3.4028235e+38", "3.4028234663852886e38"), ("3.4028234663852886e38", "3.4028234663852886e38"), ("0.1", "1.0000000149011612e-1"), ("1e39", "1e39")] {
+        // The largest FLOAT, from an f32's own digits and from a double's, one past it, which MySQL refuses, and one
+        // a FLOAT(10,2) rounds from its own digits.
+        for (digits, written) in [("3.4028235e+38", "3.4028234663852886e38"), ("3.4028234663852886e38", "3.4028234663852886e38"), ("1e39", "1e39"), ("0.015", "0.015")] {
             let row = RawValue::from_string(format!("[{{\"f\":{digits}}}]")).unwrap();
             let sent = held_rows("rows", true, &Form::Any, &[("f", Rule::Digits { narrows: true })], &row).0;
             assert_eq!(sent.unwrap(), format!("[{{\"f\":\"{written}\"}}]"));
