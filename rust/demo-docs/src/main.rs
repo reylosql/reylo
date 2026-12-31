@@ -9,7 +9,7 @@ use sqlx::PgPool;
 mod arrays;
 
 // The intro (index.mdx).
-#[reylo::sqlx::sql("
+#[reylo::sql("
     select u.id, u.name, count(p.id)::int as post_count
     from users u
     left join posts p on p.user_id = u.id
@@ -19,25 +19,25 @@ mod arrays;
 pub mod get_author {}
 
 // Setup (rust.mdx), and The module (rust-usage.mdx).
-#[reylo::sqlx::sql("select id, name, email from users where id = :id::int")]
+#[reylo::sql("select id, name, email from users where id = :id::int")]
 pub mod get_user {}
 
 // .run() (rust-usage.mdx).
-#[reylo::sqlx::sql("select count(*) as n from users")]
+#[reylo::sql("select count(*) as n from users")]
 pub mod count_users {}
 
 // .stream().
-#[reylo::sqlx::sql("select id, title from posts where user_id = :user_id::int order by id")]
+#[reylo::sql("select id, title from posts where user_id = :user_id::int order by id")]
 pub mod posts_by_user {}
 
-#[reylo::sqlx::sql("update users set name = :name where id = :id::int")]
+#[reylo::sql("update users set name = :name where id = :id::int")]
 pub mod rename_user {}
 
 // Parameters.
-#[reylo::sqlx::sql("select id, name from users where role = :role order by id")]
+#[reylo::sql("select id, name from users where role = :role order by id")]
 pub mod users_by_role {}
 
-#[reylo::sqlx::sql("select id, title from posts where user_id = coalesce(:user_id::nullable(int), user_id) order by id")]
+#[reylo::sql("select id, title from posts where user_id = coalesce(:user_id::nullable(int), user_id) order by id")]
 pub mod posts_of {}
 
 #[derive(Clone)]
@@ -47,29 +47,29 @@ impl From<UserId> for i32 {
     fn from(id: UserId) -> i32 { id.0 }
 }
 
-#[reylo::sqlx::sql("select id, title from posts where user_id = :user_id::int order by id")]
+#[reylo::sql("select id, title from posts where user_id = :user_id::int order by id")]
 pub mod posts_by {
     pub struct Params { pub user_id: crate::UserId }
 }
 
 // Enums.
-#[reylo::sqlx::sql("select id, status from posts order by id")]
+#[reylo::sql("select id, status from posts order by id")]
 pub mod post_statuses {}
 
-#[reylo::sqlx::sql("select id, role from users where id = :id::int")]
+#[reylo::sql("select id, role from users where id = :id::int")]
 pub mod get_role {}
 
-#[reylo::sqlx::sql("select id, case when published_at is not null then 'published' else 'draft' end as status from posts")]
+#[reylo::sql("select id, case when published_at is not null then 'published' else 'draft' end as status from posts")]
 pub mod derived_statuses {}
 
-#[reylo::sqlx::sql("update posts set status = :status where id = :id::int")]
+#[reylo::sql("update posts set status = :status where id = :id::int")]
 pub mod set_status {}
 
 // Your own types.
 #[derive(Debug, Clone, Copy, PartialEq)]
 pub enum Role { Admin, Member }
 
-#[reylo::sqlx::sql("select id, name, role from users where id = :id::int")]
+#[reylo::sql("select id, name, role from users where id = :id::int")]
 pub mod get_member {
     pub struct Row {
         pub role: crate::Role,
@@ -81,20 +81,20 @@ pub enum UserRole {} // filled in: Admin, Member
 
 pub struct Member { pub id: i32, pub name: String, pub role: UserRole }
 
-#[reylo::sqlx::sql("select id, name, role from users where id = :id::int")]
+#[reylo::sql("select id, name, role from users where id = :id::int")]
 pub mod find_member {
     pub use crate::Member as Row;
 }
 
 // A UUID kept as bytes.
-#[reylo::sqlx::sql("select id, user_name from sessions where id = :id")]
+#[reylo::sql("select id, user_name from sessions where id = :id")]
 pub mod get_session {
     pub struct Params { pub id: uuid::Uuid }
     pub struct Row { pub id: uuid::Uuid } // a bytea, BINARY(16), or CHAR(36) column
 }
 
 // Your own methods.
-#[reylo::sqlx::sql("select id, name, email from users where id = :id::int")]
+#[reylo::sql("select id, name, email from users where id = :id::int")]
 pub mod get_contact {
     impl Row {
         pub fn label(&self) -> &str {
@@ -104,10 +104,10 @@ pub mod get_contact {
 }
 
 // JSON.
-#[reylo::sqlx::sql("select json_build_object('id', u.id, 'name', u.name, 'since', u.created_at) as author from users u where u.id = :id::int")]
+#[reylo::sql("select json_build_object('id', u.id, 'name', u.name, 'since', u.created_at) as author from users u where u.id = :id::int")]
 pub mod author_json {}
 
-#[reylo::sqlx::sql(r#"
+#[reylo::sql(r#"
     insert into clicks (point) values (:point::jsonb('{
       "type": "object",
       "properties": {
@@ -121,7 +121,7 @@ pub mod author_json {}
 pub mod record_click {}
 
 // Dates and times.
-#[reylo::sqlx::sql("select title, published_at from posts order by id")]
+#[reylo::sql("select title, published_at from posts order by id")]
 pub mod published {}
 
 #[tokio::main]
@@ -135,9 +135,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     println!("intro       {a:?}");
 
     let id: i32 = 1;
-    let user = reylo::sqlx::query!("select name from users where id = $1", id).run(&pool).await?;
-    let same = reylo::sqlx::query!("select name from users where id = :id").run(&pool).await?;
-    let other = reylo::sqlx::query!("select name from users where id = :id", id = id + 1).run(&pool).await?;
+    let user = reylo::query!("select name from users where id = $1", id).run(&pool).await?;
+    let same = reylo::query!("select name from users where id = :id").run(&pool).await?;
+    let other = reylo::query!("select name from users where id = :id", id = id + 1).run(&pool).await?;
     assert_eq!(user.expect("ada").name, same.expect("ada").name);
     assert_eq!(other.expect("bob").name, "bob");
 

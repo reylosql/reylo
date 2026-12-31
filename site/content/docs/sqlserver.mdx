@@ -341,9 +341,11 @@ A `varchar` parameter takes the characters in the database's code page. With any
 
 A decimal is compared as it is, so `9.994` doesn't match the `9.99` in a `decimal(12, 2)` column. When you write it, the column rounds it. A JavaScript number can't carry every digit of some values, such as `1.4000000000000001`. Until tedious releases `decimalAsString`, `=` still rounds such a value first, and a range throws.
 
-A decimal parameter that you multiply by, as in `total * @rate`, is bound with its own digits. The product keeps them all, so its scale follows the value. For a fixed scale, cast it: `cast(total * @rate as decimal(12, 2))`.
+A decimal parameter that you multiply or divide by, as in `total * @rate`, is bound with its own digits. The result keeps them all, so its scale follows the value. For a fixed scale, cast it: `cast(total * @rate as decimal(12, 2))`. A `money` column times a parameter is a decimal too: `cast(cash * @rate as money)` makes it a `money` again.
 
-A `sum` already has 38 digits, the most SQL Server keeps. So `sum(total) * @rate` is cut to 6 decimals. Multiply each row instead: `sum(total * @rate)`.
+Some SQL needs those digits written down. In `isnull(case when vip = 1 then @rate end, rate) * total`, the `rate` column takes the parameter's type. In `concat('$', total * @rate)`, the text takes its length. Reylo refuses both until you cast the parameter, as in `@rate::decimal(9, 4)`.
+
+A `sum` already has 38 digits, the most SQL Server keeps. So `sum(total) * @rate` is cut to 6 decimals. Multiply each row instead, with the parameter cast: `sum(total * @rate::decimal(9, 4))`. Without the cast, SQL Server calls it a `float` there, and adds up floats. The same goes for `round(fee * @rate, 2)` where `fee` is a `smallmoney`.
 
 ### Casts
 

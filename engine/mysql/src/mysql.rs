@@ -691,10 +691,12 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
             // an ENUM's and a SET's, which the prepare describes as a string, the text a label and members are bound as.
             let labelled = |t: &Type| matches!(&t.kind, TyKind::Array(a) if a.distinct) || matches!(&t.kind, TyKind::Enum(_) | TyKind::Literal(_));
             let ty = match (described, typed.types.get(name)) {
-                (Some(p), Some(column)) if matches!(p.r#type, 1 | 2 | 3 | 8 | 9 | 13 | 16) => column.clone(),
+                (Some(p), Some(column)) if matches!(p.r#type, 1 | 2 | 3 | 8 | 9 | 13 | 16) && !matches!(column.kind, TyKind::Instant(_)) => column.clone(),
                 (Some(p), Some(column)) if labelled(column) && matches!(p.r#type, 15 | 253 | 254) => column.clone(),
                 // So is a spatial column's shape and SRID, which the prepare describes as any geometry.
                 (Some(_), Some(column)) if matches!(column.kind, TyKind::Geometry(_)) && matches!(ty.kind, TyKind::Geometry(_)) => column.clone(),
+                // And so is a TIMESTAMP, which it describes as a DATETIME, but for one cast to another type.
+                (Some(_), Some(column)) if matches!(column.kind, TyKind::Instant(_)) && matches!(ty.kind, TyKind::DateTime(_)) => column.clone(),
                 _ => ty,
             };
             // Written bare and whole to a column, it takes the column's definition, which the prepare

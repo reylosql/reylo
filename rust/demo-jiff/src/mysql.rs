@@ -31,7 +31,7 @@ async fn main() -> Result<(), sqlx::Error> {
     assert_eq!(ends, None);
     println!("1. read         {day} {local} {at} {ends:?}");
 
-    let ids: Vec<i32> = events_since::Query { since: "2026-01-01T00:00:00".parse().unwrap(), day }.run(&pool).await?.into_iter().map(|r| r.id).collect();
+    let ids: Vec<i32> = events_since::Query { since: "2026-01-01T00:00:00Z".parse().unwrap(), day }.run(&pool).await?.into_iter().map(|r| r.id).collect();
     assert_eq!(ids, [1]);
     println!("2. bound        {ids:?}");
 
@@ -45,8 +45,7 @@ async fn main() -> Result<(), sqlx::Error> {
     let precise: Timestamp = "1999-12-31T23:59:59.999999999Z".parse().unwrap();
     let micros: Timestamp = "1999-12-31T23:59:59.999999Z".parse().unwrap();
     let old = Date::new(1000, 1, 1).unwrap();
-    // MySQL describes a value inserted into a TIMESTAMP as a DATETIME: the session's time, which is UTC.
-    let added = add_event::Query { id: 2, day: old, local: old.at(0, 0, 0, 0), at: jiff::tz::Offset::UTC.to_datetime(precise) }.run(&mut *tx).await?;
+    let added = add_event::Query { id: 2, day: old, local: old.at(0, 0, 0, 0), at: precise }.run(&mut *tx).await?;
     let inserted = insert_events::Query {
         events: vec![insert_events::Event { id: 3, day, local, at: precise, ends: None }],
     }
