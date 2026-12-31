@@ -1116,6 +1116,9 @@ test("SQL Server: what is computed from a decimal parameter has the digits it ha
     const either = (rate: string) => `cast(round(amount * isnull(case when id = 1 then ${rate} end, unit), 2) as decimal(18, 2))`;
     await assert.rejects(built(root, "uncast", `select ${either(":rate")} as v from fx`), /SQL Server can't tell how many digits :rate has, and the result depends on it/);
     await assert.rejects(built(root, "both", "select isnull(case when id = 2 then :rate end, amount) as v, amount * :rate as w from fx"), /SQL Server can't tell how many digits :rate has/);
+    // Beside an int it is taken for one, which the other rows' amounts would be cut to.
+    await assert.rejects(built(root, "whole", "select isnull(case when id = 2 then :rate end, amount) * id as v from fx"), /SQL Server takes :rate for a whole number/);
+    assert.equal(await text("whole_said", "isnull(case when id = 2 then :rate::decimal(9, 2) end, amount) * id", { id: 1, rate: "9.99" }), "146.34");
     await assert.rejects(built(root, "written", "select convert(varchar(12), amount * :rate) as v from fx"), /SQL Server can't tell how many digits :rate has/);
     // What divides goes by its own digits too: tax taken out of a money, which has 4 decimals.
     assert.equal(await text("out", "cast(round(cast(37295.41 as money) - cast(37295.41 as money) / (1 + :tax), 2) as decimal(18, 2))", { id: 1, tax: "0.0725" }), "2521.13");
