@@ -261,6 +261,13 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
             continue;
         }
         one_document(&mut typed);
+        // MySQL calls a use beside a TIMESTAMP a DATETIME, and the column alone says which it is, so uses of the
+        // two agree on what the statement binds: the TIMESTAMP, or the DATETIME where another column is one.
+        let moment = |t: &Type| matches!(t.kind, Kind::Instant(_) | Kind::DateTime(_));
+        if dialect == Dialect::Mysql && moment(&param.ty) {
+            let apart = |t: &Type| moment(t) && std::mem::discriminant(&t.kind) != std::mem::discriminant(&param.ty.kind);
+            typed.iter_mut().filter(|(_, p)| p.cast.is_none() && apart(&p.ty)).for_each(|(_, p)| p.ty = param.ty.clone());
+        }
         // The parameter takes the narrowest of its uses' types, the one whose values every other
         // use takes, and null only where every use does. Two uses where neither type holds the
         // other's values have no such type, and the later of them is an error. SQLite's columns of

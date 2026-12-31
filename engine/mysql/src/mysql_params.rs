@@ -258,11 +258,11 @@ pub(crate) fn typed(statement: &Statement, names: &Names, host: &Host) -> Lazy<T
     let mut written: HashMap<String, Option<(String, String)>> = HashMap::new();
     let bare = filled(statement, names, Fill::Bare);
     for (param, table, target) in &bare {
-        let column = locate(table, target).map(|(table, column)| (table, column, declared(table, column)));
-        // A spatial column's shape and SRID, and an integer's width, reach a bare parameter the SELECT
+        let column = locate(table, target).map(|(table, column)| (table, column, declared(table, column).or_else(|| instant(column))));
+        // A spatial column's shape and SRID, an integer's width, and a TIMESTAMP reach a bare parameter the SELECT
         // that feeds an INSERT writes to it as well, which MySQL types by its column as it does one in
         // VALUES.
-        if let Some((_, _, Some(ty))) = column.as_ref().filter(|(_, _, ty)| ty.as_ref().is_some_and(|ty| matches!(ty.kind, crate::types::Kind::Geometry(_) | crate::types::Kind::Integer(_)))) {
+        if let Some((_, _, Some(ty))) = column.as_ref().filter(|(_, _, ty)| ty.as_ref().is_some_and(|ty| matches!(ty.kind, crate::types::Kind::Geometry(_) | crate::types::Kind::Integer(_) | crate::types::Kind::Instant(_)))) {
             let ty = Some(ty.clone());
             found.entry(param.clone()).and_modify(|seen| if *seen != ty { *seen = None }).or_insert(ty);
         }
