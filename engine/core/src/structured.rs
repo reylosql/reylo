@@ -60,7 +60,7 @@ use crate::api::{Analysis, Describe, Diagnostic, Scope, UpdateRead};
 use crate::dialect::Dialect;
 use crate::host::{as_bool, as_str, as_u32, Host, Lazy};
 use crate::lex;
-use crate::types::{BytesType, Field, FloatType, IntegerType, Kind, Size, Slot, StringType, Type};
+use crate::types::{ArrayType, BytesType, Field, FloatType, IntegerType, Kind, Size, Slot, StringType, Type};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -2023,6 +2023,25 @@ pub fn probe(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
 
 const PROBE: &str = "SELECT * FROM ";
 
+/// A member's type held to what the CHECKs of its column let into it, as `written`, the type of a parameter
+/// written there alone, says: its JSON Schema, or its list of strings, an array's of its elements.
+fn held_to(ty: Type, written: &Type) -> Type {
+    match (&ty.kind, &written.kind) {
+        (Kind::String(_), Kind::Enum(e) | Kind::Literal(e)) if matches!(e.ty.kind, Kind::String(_)) => {
+            let values = e.texts().map(String::from).collect();
+            Type::one_of(ty, values)
+        }
+        (Kind::Array(array), Kind::Array(of)) => {
+            let element = held_to(array.element.ty.clone(), &of.element.ty);
+            if element == array.element.ty {
+                return ty;
+            }
+            Type { kind: Kind::Array(ArrayType { element: Box::new(Slot::non_null(element)), ..array.clone() }), ..ty }
+        }
+        _ => ty.with_document(written.schema().as_ref()),
+    }
+}
+
 /// The insert of `found`'s members alone, each a parameter of its own ([`alone`]), whose types say what the
 /// CHECKs of the columns they are written to take. `None` where no member is one a CHECK may limit. On
 /// Postgres and SQLite that is any but one with a schema of its own, since a domain's name says nothing of
@@ -2339,7 +2358,7 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
                         let ty = declared(&m.ty, f.table.is_some()).or_else(|| probe.columns.get(k).map(|c| c.ty.clone())).unwrap_or_else(Type::unknown);
                         let ty = if dialect == Dialect::Mysql { of_length(ty, &m.ty) } else { ty };
                         let ty = match stored.params.iter().find(|p| p.name == alone(k)) {
-                            Some(column) => ty.held_to(&column.ty),
+                            Some(column) => held_to(ty, &column.ty),
                             None => ty,
                         };
                         // A `not null` member takes no JSON null either, whatever its column's schema admits.

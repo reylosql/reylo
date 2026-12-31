@@ -1415,25 +1415,6 @@ impl Type {
         }
     }
 
-    /// The type held to what the CHECKs of a column let into it, as `written`, the type of a parameter
-    /// written there alone, says: its JSON Schema, or its list of strings, an array's of its elements.
-    pub fn held_to(self, written: &Type) -> Type {
-        match (&self.kind, &written.kind) {
-            (Kind::String(_), Kind::Enum(e) | Kind::Literal(e)) if matches!(e.ty.kind, Kind::String(_)) => {
-                let values = e.texts().map(String::from).collect();
-                Type::one_of(self, values)
-            }
-            (Kind::Array(array), Kind::Array(of)) => {
-                let element = array.element.ty.clone().held_to(&of.element.ty);
-                if element == array.element.ty {
-                    return self;
-                }
-                Type { kind: Kind::Array(ArrayType { element: Box::new(Slot::non_null(element)), ..array.clone() }), ..self }
-            }
-            _ => self.with_document(written.schema().as_ref()),
-        }
-    }
-
     /// Any JSON.
     pub fn json() -> Type {
         Kind::Json(JsonType::default()).into()
