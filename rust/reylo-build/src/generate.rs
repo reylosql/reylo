@@ -288,7 +288,8 @@ fn default_inputs(cwd: &Path) -> Result<Vec<String>, Error> {
 /// file, and the line and column where the engine places it. Its Postgres enum types are the file's
 /// schema modules'.
 fn module(file: &Path, name: &str, shown: &str, base: &Path, options: &mut BTreeMap<PathBuf, PackageOptions>, destination: Option<&Path>, url: Option<&str>, driver: Driver) -> Result<crate::Generated, analysis::Unanalyzed> {
-    let sql = std::fs::read_to_string(file).map_err(|e| format!("{shown}: cannot read it: {e}"))?;
+    // A line ends in LF, as `check` reads it, so that one module is written from every checkout.
+    let sql = std::fs::read_to_string(file).map_err(|e| format!("{shown}: cannot read it: {e}"))?.replace("\r\n", "\n");
     let project = analysis::project(project_dir(file), base).map_err(|message| format!("{shown}: {message}"))?;
     let (dialect, analysis) = analysis::analyze_in(&project, &sql, url).map_err(|why| analysis::Unanalyzed { message: format!("{shown}: {why}"), ..why })?;
     let package = package_dir(file);
@@ -298,7 +299,7 @@ fn module(file: &Path, name: &str, shown: &str, base: &Path, options: &mut BTree
     }
     let options = options.entry(package.clone()).or_insert_with(|| crate_options(&package));
     // From a file that is committed, no path of this machine's.
-    let from = destination.map_or_else(|| file.to_string_lossy().into_owned(), |out| relative(out.parent().unwrap_or(Path::new("")), file));
+    let from = destination.map_or_else(|| file.to_string_lossy().into_owned(), |out| relative(&package_dir(out), file));
     let written = destination.map_or_else(String::new, |out| relative(&package, out));
     let place = [crate::packages::package_name(&package), written, format!("{driver:?}"), relative(&package, file), sql.clone()];
     let queryable = crate::clauses::Queryable::new(name.to_string(), None, from, &place);
@@ -393,7 +394,8 @@ fn one_file(modules: &[Module], inputs: &[String], base: &Path, out: &Path, buil
         let ident = syn::parse_str::<syn::Ident>(&module.name).map_err(|e| Error::new(e.to_string()))?;
         let tokens = enums_from_query(module.tokens.clone());
         let check = if build_script { None } else { Some(check(&module.file, &relative(out.parent().unwrap_or(Path::new("")), &module.file), driver)?) };
-        items.push(quote!(pub mod #ident { #check #tokens }));
+        // A field has its column's or its parameter's own name, `createdAt` too.
+        items.push(quote!(#[allow(non_snake_case)] pub mod #ident { #check #tokens }));
     }
     let mut tokens = quote!(#(#items)*);
     if !schemas.is_empty() {
@@ -403,7 +405,7 @@ fn one_file(modules: &[Module], inputs: &[String], base: &Path, out: &Path, buil
             .map(|(schema, enums)| {
                 let ident = syn::parse_str::<syn::Ident>(schema).map_err(|e| Error::new(e.to_string()))?;
                 let definitions = enums.values().map(|e| &e.tokens);
-                Ok(quote!(#[doc = " The enum types of one database schema, which the queries' modules name."] pub mod #ident { #(#definitions)* }))
+                Ok(quote!(#[doc = " The enum types of one database schema, which the queries' modules name."] #[allow(non_snake_case)] pub mod #ident { #(#definitions)* }))
             })
             .collect::<Result<Vec<_>, Error>>()?;
         let spread = schemas.contains_key("public").then(|| quote!(#[allow(unused_imports)] pub use self::#enums::public::*;));
