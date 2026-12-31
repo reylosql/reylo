@@ -159,6 +159,11 @@ func TestCustomers(t *testing.T) {
 				t.Errorf("%q was read as %+v %v", s, r, err)
 			}
 		}
+		// An array of a domain over a composite, and of a domain over that one, which the database names by neither.
+		known, err := pgdb.CustomerAddressesQuery{ID: 2}.Run(ctx, conn)
+		if err != nil || known == nil || len(known.Known) != 2 || known.Known[1] != nil || !reflect.DeepEqual(known.Known[0].Street, full.Street) || len(known.Billing) != 1 || !reflect.DeepEqual(known.Billing[0].At, full.At) {
+			t.Fatalf("domains over a composite %+v %v", known, err)
+		}
 		// An array of composites the statement builds, and one in a row parameter.
 		near, err := pgdb.CustomersNearQuery{Embedding: q.Embedding, Moods: []pgdb.Mood{pgdb.MoodNull}, Place: pgdb.CustomersNearPlace{At: full.At}}.Run(ctx, conn)
 		if err != nil || len(near) != 1 || near[0].ID != 1 {

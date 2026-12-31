@@ -6595,6 +6595,13 @@ fn named_as(mut ty: Type, type_oid: u32, registry: &TypeRegistry) -> Type {
     ty
 }
 
+/// Whether an array type's name is the one Postgres gives the arrays of a type: the type's own after a `_`, as
+/// `public._address` is of `public.address`.
+fn names_array_of(array: &str, of: &str) -> bool {
+    let last = |name: &str| name.rsplit('.').next().unwrap_or(name).trim_matches('"').to_string();
+    last(array).strip_prefix('_') == Some(last(of).as_str())
+}
+
 /// The row type a value of `ty` is of, or holds in an array or a range, as a cast names `ty`.
 fn row_value(ty: &Type) -> Option<String> {
     let label = ty.label.as_deref();
@@ -6602,8 +6609,10 @@ fn row_value(ty: &Type) -> Option<String> {
         TyKind::Struct(_) => label.filter(|_| ty.is_row_value()).map(String::from),
         TyKind::Array(array) => {
             let element = row_value(&array.element.ty)?;
-            // An array type's own name is its element's after a `_`; any other is a domain's.
-            Some(label.filter(|label| !label.rsplit('.').next().is_some_and(|name| name.trim_start_matches('"').starts_with('_'))).map_or_else(|| format!("{element}[]"), String::from))
+            // An array type's own name says no more than its element's, except an array of a domain's
+            // (`_known_address`), which its element's base doesn't name.
+            let own = |label: &&str| array.element.ty.label.as_deref().is_some_and(|of| *label != of && !names_array_of(label, of));
+            Some(label.filter(own).map_or_else(|| format!("{element}[]"), String::from))
         }
         TyKind::Range(range) | TyKind::Multirange(range) => row_value(&range.subtype).and(label.map(String::from)),
         _ => None,

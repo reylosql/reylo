@@ -1315,12 +1315,9 @@ pub(crate) fn contradiction_written(ty: &Value, text: &str, nullable: bool, deli
         Kind::Array(array) if postgres_array(&ty) => {
             // Each level over the innermost holds arrays, never NULL, so a NULL the text spells is
             // an element of the innermost level.
-            let mut innermost = array;
-            while let Kind::Array(inner) = &innermost.element.ty.kind {
-                if !postgres_array(&innermost.element.ty) {
-                    break;
-                }
-                innermost = inner;
+            let (mut innermost, mut at) = (array, &ty);
+            while let Some((inner, held)) = next_dimension(at) {
+                (innermost, at) = (inner, held);
             }
             depth_contradiction(&ty, text)
                 .or_else(|| (!innermost.element.nullable && array_has_null(text, delimiter)).then(|| "typed with non-null elements holds a NULL element".to_string()))
@@ -1655,6 +1652,15 @@ fn postgres_array(ty: &Type) -> bool {
     ty.label.as_deref().is_none_or(|n| n.rsplit('.').next().unwrap_or(n).starts_with('_'))
 }
 
+/// The array each value of a Postgres array is another dimension of, and its type: an array of a domain over an array type
+/// (`ints[]`) holds each whole, in quotes, with a depth of its own, so its element's name is another's, where a level
+/// a statement builds over an array bears that array's.
+fn next_dimension(ty: &Type) -> Option<(&ArrayType, &Type)> {
+    let Kind::Array(array) = &ty.kind else { return None };
+    let of = &array.element.ty;
+    let Kind::Array(inner) = &of.kind else { return None };
+    (postgres_array(ty) && postgres_array(of) && (of.label.is_none() || of.label == ty.label)).then_some((inner, of))
+}
 
 /// Why a Postgres array's text nests shallower than its type, if it does: a type fixes one
 /// dimension per level of arrays it nests. A column's array is typed flat, as the project file
@@ -1666,19 +1672,10 @@ fn depth_contradiction(ty: &Type, text: &str) -> Option<String> {
         return None;
     }
     let depth = body.chars().take_while(|c| *c == '{').count();
-    let (mut levels, mut at) = (0, ty);
-    while let Kind::Array(array) = &at.kind {
-        // A type written otherwise in Postgres's text (`vector`) adds no braces.
-        if !postgres_array(at) {
-            break;
-        }
-        levels += 1;
-        // An array of a domain over an array type (`ints[]`) holds each whole, in quotes, with a depth of its own: its
-        // element's name is another's, where a level a statement builds over an array bears that array's.
-        if array.element.ty.label.is_some() && array.element.ty.label != at.label {
-            break;
-        }
-        at = &array.element.ty;
+    // A type written otherwise in Postgres's text (`vector`) adds no braces.
+    let (mut levels, mut at) = (usize::from(postgres_array(ty)), ty);
+    while let Some((_, held)) = next_dimension(at) {
+        (levels, at) = (levels + 1, held);
     }
     (depth < levels).then(|| format!("typed with {levels} dimensions holds {depth}"))
 }
@@ -2919,6 +2916,10 @@ mod tests {
         // An empty array fits any depth, and a NULL is an element of the innermost level.
         assert_eq!(contradiction(&rows, "{}", false, ','), None);
         assert_eq!(contradiction(&rows, "{{1,NULL}}", false, ',').as_deref(), Some("typed with non-null elements holds a NULL element"));
+        // An array of a domain over an array holds each whole, so a NULL there is an element of its own.
+        let whole = json!({"kind": "array", "label": "public._ints", "element": {"type": flat}});
+        assert_eq!(contradiction(&whole, r#"{"{1,NULL}","{{1},{2}}"}"#, false, ','), None);
+        assert_eq!(contradiction(&whole, r#"{"{1}",NULL}"#, false, ',').as_deref(), Some("typed with non-null elements holds a NULL element"));
         // A vector is an array in the type but no braces in Postgres's text, so it adds no dimension.
         let float4 = json!({"kind": "float", "exponent_bits": 8, "mantissa_bits": 23});
         let vector = json!({"kind": "array", "label": "public.vector", "element": {"type": float4}});

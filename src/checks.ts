@@ -363,7 +363,7 @@ export const checkClockCast: Check = (_, written, v, __, fail) => {
 // ---------------------------------------------------------------------------------------------
 // Any type
 
-/** A Postgres type as a cast names it: an array type's own name is its element's after a `_`, and any other a domain's. */
+/** A Postgres type by the name a message gives it: an array's is its element's, and that of a type that is one only in its values (`vector`, `bit`) its own. */
 const castName = (t: EngineType): string => (t.kind === "array" && !/^[^_]/.test(bareName(t)) ? `${castName(t.element.type)}[]` : bareName(t) || t.kind);
 
 /**

@@ -264,7 +264,6 @@ mod tests {
         for subtype in [GeometrySubtype::Point, GeometrySubtype::Tin, GeometrySubtype::Triangle] {
             assert_eq!(refused(&inside(geometry(subtype)), Dialect::Postgres), None, "{subtype:?}");
         }
-        // A domain is read as its base.
     }
 
     /// A schema in short reads as a type does in short.
