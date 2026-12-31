@@ -63,7 +63,8 @@ pub(crate) fn set_of(labels: Option<Vec<String>>) -> Type {
 /// `column_type`: `enum('it''s','a\\b','x\ny')`, each label quoted, a quote inside it doubled, and
 /// a backslash, a line feed, a carriage return and a NUL written as a backslash and `\`, `n`, `r`
 /// or `0` (and `Z` for 0x1A, as a MySQL string reads it, which the server does not write there).
-/// None for text of any other form.
+/// None for text of any other form, and where a label holds a `?`: the catalog is utf8mb3, which has no
+/// character past U+FFFF and writes one so (`enum('👍','👎')` as `enum('?','?')`), and nothing tells the two apart.
 pub(crate) fn labels(column_type: &str) -> Option<Vec<String>> {
     let open = column_type.find('(')?;
     let body = column_type[open + 1..].strip_suffix(')')?;
@@ -95,7 +96,7 @@ pub(crate) fn labels(column_type: &str) -> Option<Vec<String>> {
         }
         labels.push(label);
     }
-    Some(labels)
+    (!labels.iter().any(|label| label.contains('?'))).then_some(labels)
 }
 
 /// The type MySQL gives a column declared as a structured parameter's member is written, where the

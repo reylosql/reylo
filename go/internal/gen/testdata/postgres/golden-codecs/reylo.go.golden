@@ -25,6 +25,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
 	"uuid"
 
@@ -153,7 +154,7 @@ func (v *Address) reyloRead(at reyloAt, format int16, src []byte) error {
 func (v Address) reyloMembers() []reyloMember {
 	return []reyloMember{
 		{name: "street", value: v.Street, null: true},
-		{name: "zip", value: v.Zip, null: true},
+		{name: "zip", value: reyloArg(v.Zip, reyloHeldTo(10, false, "characters", reyloTextOf[*string]("text"))), null: true},
 		{name: "moods", value: v.Moods, null: true},
 		{name: "at", value: reyloObjectOrNull(reyloObjectOf[Geo])(v.At), null: true},
 		{name: "seen", value: reyloArg(v.Seen, reyloTextOf[*pgtype.Timestamptz]("timestamptz")), null: true},
@@ -521,6 +522,42 @@ func (a reyloArray[T]) SetDimensions(dims []pgtype.ArrayDimension) error {
 func (a reyloArray[T]) ScanIndex(i int) any { return &(*a.dst)[i] }
 
 func (a reyloArray[T]) ScanIndexType() any { return new(T) }
+
+// reyloHeldTo writes text as write does, or is an error where the type of its member doesn't hold it whole.
+func reyloHeldTo[T any](n int, exactly bool, unit string, write func(T) (*string, error)) func(T) (*string, error) {
+	return func(v T) (*string, error) {
+		s, err := write(v)
+		if err == nil && s != nil {
+			err = reyloHolds(n, exactly, unit, *s)
+		}
+		return s, err
+	}
+}
+
+// reyloHolds is why a type of n characters, bytes or UTF-16 units, or of exactly n, doesn't hold a value whole. A
+// database cuts spaces past them, and in a cast anything, and reports nothing.
+func reyloHolds(n int, exactly bool, unit, v string) error {
+	count, only := len(v), "at most"
+	switch unit {
+	case "characters":
+		count = utf8.RuneCountInString(v)
+	case "UTF-16 units":
+		count = 0
+		for _, r := range v {
+			count += utf16.RuneLen(r)
+		}
+	}
+	if exactly {
+		only = "exactly"
+	}
+	if count == 1 {
+		unit = strings.TrimSuffix(unit, "s")
+	}
+	if count > n || exactly && count < n {
+		return fmt.Errorf("it has %d %s, and its type takes %s %d", count, unit, only, n)
+	}
+	return nil
+}
 
 // reyloInJSON reads a value in a document as read does its column's text.
 func reyloInJSON[T any](read func(int16, []byte, *T) error) func(*T, []byte) error {

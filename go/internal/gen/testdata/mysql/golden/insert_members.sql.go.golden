@@ -37,9 +37,9 @@ type InsertMembersMember struct {
 
 func (r InsertMembersMember) reyloMembers() []reyloMember {
 	return []reyloMember{
-		{name: "email", value: r.Email},
+		{name: "email", value: reyloTextHeld(255, false, "characters", &r.Email)},
 		{name: "perks", value: reyloLabels(reyloListOf(reyloFill(r.Perks))), absent: r.Perks == nil},
-		{name: "code", value: reyloHex(reyloFill(r.Code)), absent: r.Code == nil},
+		{name: "code", value: reyloHexHeld(8, false, "bytes", reyloFill(r.Code)), absent: r.Code == nil},
 		{name: "scores", value: reyloFill(r.Scores), absent: r.Scores == nil},
 		{name: "notes", value: reyloHeldMember(insertMembersMembersNotesSchema, r.Notes), null: true},
 		{name: "at", value: reyloValueCut(0, r.At), absent: r.At == nil},
