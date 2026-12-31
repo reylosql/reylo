@@ -1,0 +1,153 @@
+3082 exact, 281 refused, 0 wrong, 45 of JSON with no schema, 169 writes of a value whose read is refused
+
+refused | numeric | NaN | column v: NaN is no Rust decimal: read the column as text (`x::text`) to keep it | column, array, nested
+refused | numeric | NaN | column pair: NaN is no Rust decimal: read the column as text (`x::text`) to keep it | record
+refused | numeric | NaN | column grid: NaN is no Rust decimal: read the column as text (`x::text`) to keep it | nested_record
+refused | numeric | NaN | column doc: the JSON at v holds "NaN", which BigDecimal can't: write it as text (`x::text`) to keep it | json, jsonb
+refused | numeric | NaN | column doc: the JSON at v[0][0] holds "NaN", which BigDecimal can't: write it as text (`x::text`) to keep it | nested_json
+refused | numeric | Infinity | column v: Infinity is no Rust decimal: read the column as text (`x::text`) to keep it | column, array, nested
+refused | numeric | Infinity | column pair: Infinity is no Rust decimal: read the column as text (`x::text`) to keep it | record
+refused | numeric | Infinity | column grid: Infinity is no Rust decimal: read the column as text (`x::text`) to keep it | nested_record
+refused | numeric | Infinity | column doc: the JSON at v holds "Infinity", which BigDecimal can't: write it as text (`x::text`) to keep it | json, jsonb
+refused | numeric | Infinity | column doc: the JSON at v[0][0] holds "Infinity", which BigDecimal can't: write it as text (`x::text`) to keep it | nested_json
+refused | numeric | -Infinity | column v: -Infinity is no Rust decimal: read the column as text (`x::text`) to keep it | column, array, nested
+refused | numeric | -Infinity | column pair: -Infinity is no Rust decimal: read the column as text (`x::text`) to keep it | record
+refused | numeric | -Infinity | column grid: -Infinity is no Rust decimal: read the column as text (`x::text`) to keep it | nested_record
+refused | numeric | -Infinity | column doc: the JSON at v holds "-Infinity", which BigDecimal can't: write it as text (`x::text`) to keep it | json, jsonb
+refused | numeric | -Infinity | column doc: the JSON at v[0][0] holds "-Infinity", which BigDecimal can't: write it as text (`x::text`) to keep it | nested_json
+refused | date | 5874897-12-31 | column v: the value is out of chrono's range: read the column as text (`x::text`) to keep it | column, array, nested
+refused | date | 5874897-12-31 | column pair: the value is out of chrono's range: read the column as text (`x::text`) to keep it | record
+refused | date | 5874897-12-31 | column grid: the value is out of chrono's range: read the column as text (`x::text`) to keep it | nested_record
+refused | date | 5874897-12-31 | column doc: the JSON at v holds "5874897-12-31", which NaiveDate can't: write it as text (`x::text`) to keep it | json, jsonb
+refused | date | 5874897-12-31 | column doc: the JSON at v[0][0] holds "5874897-12-31", which NaiveDate can't: write it as text (`x::text`) to keep it | nested_json
+refused | date | infinity | column v: infinity is no Rust date or time: read the column as text (`x::text`) to keep it | column, array, nested
+refused | date | infinity | column pair: infinity is no Rust date or time: read the column as text (`x::text`) to keep it | record
+refused | date | infinity | column grid: infinity is no Rust date or time: read the column as text (`x::text`) to keep it | nested_record
+refused | date | infinity | column doc: the JSON at v holds "infinity", which NaiveDate can't: write it as text (`x::text`) to keep it | json, jsonb
+refused | date | infinity | column doc: the JSON at v[0][0] holds "infinity", which NaiveDate can't: write it as text (`x::text`) to keep it | nested_json
+refused | date | -infinity | column v: -infinity is no Rust date or time: read the column as text (`x::text`) to keep it | column, array, nested
+refused | date | -infinity | column pair: -infinity is no Rust date or time: read the column as text (`x::text`) to keep it | record
+refused | date | -infinity | column grid: -infinity is no Rust date or time: read the column as text (`x::text`) to keep it | nested_record
+refused | date | -infinity | column doc: the JSON at v holds "-infinity", which NaiveDate can't: write it as text (`x::text`) to keep it | json, jsonb
+refused | date | -infinity | column doc: the JSON at v[0][0] holds "-infinity", which NaiveDate can't: write it as text (`x::text`) to keep it | nested_json
+refused | time | 24:00:00 | column v: 24:00:00 is no Rust time of day: read the column as text (`x::text`) to keep it | column, array, nested
+refused | time | 24:00:00 | column pair: 24:00:00 is no Rust time of day: read the column as text (`x::text`) to keep it | record
+refused | time | 24:00:00 | column grid: 24:00:00 is no Rust time of day: read the column as text (`x::text`) to keep it | nested_record
+refused | time | 24:00:00 | column doc: the JSON at v holds "24:00:00", which NaiveTime can't: write it as text (`x::text`) to keep it | json, jsonb
+refused | time | 24:00:00 | column doc: the JSON at v[0][0] holds "24:00:00", which NaiveTime can't: write it as text (`x::text`) to keep it | nested_json
+refused | timetz | 24:00:00+00 | column v: 24:00:00 is no Rust time of day: read the column as text (`x::text`) to keep it | column, array, nested
+refused | timetz | 24:00:00+00 | column pair: 24:00:00 is no Rust time of day: read the column as text (`x::text`) to keep it | record
+refused | timetz | 24:00:00+00 | column grid: 24:00:00 is no Rust time of day: read the column as text (`x::text`) to keep it | nested_record
+refused | timetz | 24:00:00+00 | column doc: the JSON at v holds "24:00:00+00", which PgTimeTz<NaiveTime, FixedOffset> can't: write it as text (`x::text`) to keep it | json, jsonb
+refused | timetz | 24:00:00+00 | column doc: the JSON at v[0][0] holds "24:00:00+00", which PgTimeTz<NaiveTime, FixedOffset> can't: write it as text (`x::text`) to keep it | nested_json
+refused | timestamp | 294276-12-31 23:59:59.999999 | column v: the value is out of chrono's range: read the column as text (`x::text`) to keep it | column, array, nested
+refused | timestamp | 294276-12-31 23:59:59.999999 | column pair: the value is out of chrono's range: read the column as text (`x::text`) to keep it | record
+refused | timestamp | 294276-12-31 23:59:59.999999 | column grid: the value is out of chrono's range: read the column as text (`x::text`) to keep it | nested_record
+refused | timestamp | 294276-12-31 23:59:59.999999 | column doc: the JSON at v holds "294276-12-31T23:59:59.999999", which NaiveDateTime can't: write it as text (`x::text`) to keep it | json, jsonb
+refused | timestamp | 294276-12-31 23:59:59.999999 | column doc: the JSON at v[0][0] holds "294276-12-31T23:59:59.999999", which NaiveDateTime can't: write it as text (`x::text`) to keep it | nested_json
+refused | timestamp | infinity | column v: infinity is no Rust date or time: read the column as text (`x::text`) to keep it | column, array, nested
+refused | timestamp | infinity | column pair: infinity is no Rust date or time: read the column as text (`x::text`) to keep it | record
+refused | timestamp | infinity | column grid: infinity is no Rust date or time: read the column as text (`x::text`) to keep it | nested_record
+refused | timestamp | infinity | column doc: the JSON at v holds "infinity", which NaiveDateTime can't: write it as text (`x::text`) to keep it | json, jsonb
+refused | timestamp | infinity | column doc: the JSON at v[0][0] holds "infinity", which NaiveDateTime can't: write it as text (`x::text`) to keep it | nested_json
+refused | timestamp | -infinity | column v: -infinity is no Rust date or time: read the column as text (`x::text`) to keep it | column, array, nested
+refused | timestamp | -infinity | column pair: -infinity is no Rust date or time: read the column as text (`x::text`) to keep it | record
+refused | timestamp | -infinity | column grid: -infinity is no Rust date or time: read the column as text (`x::text`) to keep it | nested_record
+refused | timestamp | -infinity | column doc: the JSON at v holds "-infinity", which NaiveDateTime can't: write it as text (`x::text`) to keep it | json, jsonb
+refused | timestamp | -infinity | column doc: the JSON at v[0][0] holds "-infinity", which NaiveDateTime can't: write it as text (`x::text`) to keep it | nested_json
+refused | timestamptz | 294276-12-31 23:59:59.999999+00 | column v: the value is out of chrono's range: read the column as text (`x::text`) to keep it | column, array, nested
+refused | timestamptz | 294276-12-31 23:59:59.999999+00 | column pair: the value is out of chrono's range: read the column as text (`x::text`) to keep it | record
+refused | timestamptz | 294276-12-31 23:59:59.999999+00 | column grid: the value is out of chrono's range: read the column as text (`x::text`) to keep it | nested_record
+refused | timestamptz | 294276-12-31 23:59:59.999999+00 | column doc: the JSON at v holds "294276-12-31T18:59:59.999999-05:00", which DateTime<Utc> can't: write it as text (`x::text`) to keep it | json, jsonb
+refused | timestamptz | 294276-12-31 23:59:59.999999+00 | column doc: the JSON at v[0][0] holds "294276-12-31T18:59:59.999999-05:00", which DateTime<Utc> can't: write it as text (`x::text`) to keep it | nested_json
+refused | timestamptz | infinity | column v: infinity is no Rust date or time: read the column as text (`x::text`) to keep it | column, array, nested
+refused | timestamptz | infinity | column pair: infinity is no Rust date or time: read the column as text (`x::text`) to keep it | record
+refused | timestamptz | infinity | column grid: infinity is no Rust date or time: read the column as text (`x::text`) to keep it | nested_record
+refused | timestamptz | infinity | column doc: the JSON at v holds "infinity", which DateTime<Utc> can't: write it as text (`x::text`) to keep it | json, jsonb
+refused | timestamptz | infinity | column doc: the JSON at v[0][0] holds "infinity", which DateTime<Utc> can't: write it as text (`x::text`) to keep it | nested_json
+refused | timestamptz | -infinity | column v: -infinity is no Rust date or time: read the column as text (`x::text`) to keep it | column, array, nested
+refused | timestamptz | -infinity | column pair: -infinity is no Rust date or time: read the column as text (`x::text`) to keep it | record
+refused | timestamptz | -infinity | column grid: -infinity is no Rust date or time: read the column as text (`x::text`) to keep it | nested_record
+refused | timestamptz | -infinity | column doc: the JSON at v holds "-infinity", which DateTime<Utc> can't: write it as text (`x::text`) to keep it | json, jsonb
+refused | timestamptz | -infinity | column doc: the JSON at v[0][0] holds "-infinity", which DateTime<Utc> can't: write it as text (`x::text`) to keep it | nested_json
+refused | one_char | \200 | column v: invalid utf-8 sequence of 1 bytes from index 0 | column, array, nested
+refused | one_char | \200 | column pair: invalid utf-8 sequence of 1 bytes from index 0 | record
+refused | one_char | \200 | column grid: invalid utf-8 sequence of 1 bytes from index 0 | nested_record
+refused | json | null | error serializing parameter 0: the parameter input: the member v holds JSON's null, which the database reads as NULL inside rows: pass None where it may be NULL, or bind the value as a parameter of its own | member, record_member, record
+schemaless | json | {"a": 1.0} | {"a": 1.0} was stored as {"a":1.0} | column, param, member, record_member, record, json, jsonb
+schemaless | json | {"a": 1.0} | {"{\"a\": 1.0}"} was stored as {"{\"a\":1.0}"} | array_param, array
+schemaless | json | {"b":1,"a":2,"a":3} | {"b":1,"a":2,"a":3} was stored as {"a":3,"b":1} | column, param, member, record_member, record, json, jsonb
+schemaless | json | {"b":1,"a":2,"a":3} | {"{\"b\":1,\"a\":2,\"a\":3}"} was stored as {"{\"a\":3,\"b\":1}"} | array_param, array
+schemaless | json | 12345678901234567890.123 | 12345678901234567890.123 was stored as 1.2345678901234567e+19 | column, param, member, record_member, record, json, jsonb
+schemaless | json | 12345678901234567890.123 | {12345678901234567890.123} was stored as {1.2345678901234567e+19} | array_param, array
+refused | json | 1e400 | column v: number out of range at line 1 column 5 | column, array
+refused | json | 1e400 | column pair: number out of range at line 1 column 5 | record
+refused | json | 1e400 | column doc: the JSON at v: number out of range | json, jsonb
+refused | json | "\u0000" | ERROR: unsupported Unicode escape sequence DETAIL: \u0000 cannot be converted to text. | member, record_member, record, jsonb
+refused | jsonb | null | error serializing parameter 0: the parameter input: the member v holds JSON's null, which the database reads as NULL inside rows: pass None where it may be NULL, or bind the value as a parameter of its own | member, record_member, record
+schemaless | jsonb | 12345678901234567890.123 | 12345678901234567890.123 was stored as 12345678901234567000 | column, param, member, record_member, record, json, jsonb
+schemaless | jsonb | 12345678901234567890.123 | {12345678901234567890.123} was stored as {12345678901234567000} | array_param, array
+refused | jsonb | 1e400 | column v: number out of range at line 1 column 401 | column, array
+refused | jsonb | 1e400 | column pair: number out of range at line 1 column 401 | record
+refused | jsonb | 1e400 | column doc: the JSON at v: number out of range | json, jsonb
+schemaless | jsonb | 18446744073709551616 | 18446744073709551616 was stored as 18446744073709552000 | column, param, member, record_member, record, json, jsonb
+schemaless | jsonb | 18446744073709551616 | {18446744073709551616} was stored as {18446744073709552000} | array_param, array
+refused | int4range | empty | column v: an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it | column, array, nested
+refused | int4range | empty | column pair: an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it | record
+refused | int4range | empty | column grid: an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it | nested_record
+refused | int4range | empty | column doc: the JSON at v holds "empty", which PgRange<i32> can't: write it as text (`x::text`) to keep it | json, jsonb
+refused | int4range | empty | column doc: the JSON at v[0][0] holds "empty", which PgRange<i32> can't: write it as text (`x::text`) to keep it | nested_json
+refused | numrange | empty | column v: an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it | column, array, nested
+refused | numrange | empty | column pair: an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it | record
+refused | numrange | empty | column grid: an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it | nested_record
+refused | numrange | empty | column doc: the JSON at v holds "empty", which PgRange<BigDecimal> can't: write it as text (`x::text`) to keep it | json, jsonb
+refused | numrange | empty | column doc: the JSON at v[0][0] holds "empty", which PgRange<BigDecimal> can't: write it as text (`x::text`) to keep it | nested_json
+refused | daterange | [2026-01-01,infinity) | column v: infinity is no Rust date or time: read the column as text (`x::text`) to keep it | column, array, nested
+refused | daterange | [2026-01-01,infinity) | column pair: infinity is no Rust date or time: read the column as text (`x::text`) to keep it | record
+refused | daterange | [2026-01-01,infinity) | column grid: infinity is no Rust date or time: read the column as text (`x::text`) to keep it | nested_record
+refused | daterange | [2026-01-01,infinity) | column doc: the JSON at v holds "[2026-01-01,infinity)", which PgRange<NaiveDate> can't: write it as text (`x::text`) to keep it | json, jsonb
+refused | daterange | [2026-01-01,infinity) | column doc: the JSON at v[0][0] holds "[2026-01-01,infinity)", which PgRange<NaiveDate> can't: write it as text (`x::text`) to keep it | nested_json
+refused | daterange | empty | column v: an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it | column, array, nested
+refused | daterange | empty | column pair: an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it | record
+refused | daterange | empty | column grid: an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it | nested_record
+refused | daterange | empty | column doc: the JSON at v holds "empty", which PgRange<NaiveDate> can't: write it as text (`x::text`) to keep it | json, jsonb
+refused | daterange | empty | column doc: the JSON at v[0][0] holds "empty", which PgRange<NaiveDate> can't: write it as text (`x::text`) to keep it | nested_json
+refused | tsrange | [-infinity,infinity] | column v: -infinity is no Rust date or time: read the column as text (`x::text`) to keep it | column, array, nested
+refused | tsrange | [-infinity,infinity] | column pair: -infinity is no Rust date or time: read the column as text (`x::text`) to keep it | record
+refused | tsrange | [-infinity,infinity] | column grid: -infinity is no Rust date or time: read the column as text (`x::text`) to keep it | nested_record
+refused | tsrange | [-infinity,infinity] | column doc: the JSON at v holds "[-infinity,infinity]", which PgRange<NaiveDateTime> can't: write it as text (`x::text`) to keep it | json, jsonb
+refused | tsrange | [-infinity,infinity] | column doc: the JSON at v[0][0] holds "[-infinity,infinity]", which PgRange<NaiveDateTime> can't: write it as text (`x::text`) to keep it | nested_json
+refused | tstzrange | empty | column v: an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it | column, array, nested
+refused | tstzrange | empty | column pair: an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it | record
+refused | tstzrange | empty | column grid: an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it | nested_record
+refused | tstzrange | empty | column doc: the JSON at v holds "empty", which PgRange<DateTime<Utc>> can't: write it as text (`x::text`) to keep it | json, jsonb
+refused | tstzrange | empty | column doc: the JSON at v[0][0] holds "empty", which PgRange<DateTime<Utc>> can't: write it as text (`x::text`) to keep it | nested_json
+refused | timestamptz_domain | infinity | column v: infinity is no Rust date or time: read the column as text (`x::text`) to keep it | column, array, nested
+refused | timestamptz_domain | infinity | column pair: infinity is no Rust date or time: read the column as text (`x::text`) to keep it | record
+refused | timestamptz_domain | infinity | column grid: infinity is no Rust date or time: read the column as text (`x::text`) to keep it | nested_record
+refused | timestamptz_domain | infinity | column doc: the JSON at v holds "infinity", which DateTime<Utc> can't: write it as text (`x::text`) to keep it | json, jsonb
+refused | timestamptz_domain | infinity | column doc: the JSON at v[0][0] holds "infinity", which DateTime<Utc> can't: write it as text (`x::text`) to keep it | nested_json
+refused | int4range_domain | empty | column v: an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it | column, array, nested
+refused | int4range_domain | empty | column pair: an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it | record
+refused | int4range_domain | empty | column grid: an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it | nested_record
+refused | int4range_domain | empty | column doc: the JSON at v holds "empty", which PgRange<i32> can't: write it as text (`x::text`) to keep it | json, jsonb
+refused | int4range_domain | empty | column doc: the JSON at v[0][0] holds "empty", which PgRange<i32> can't: write it as text (`x::text`) to keep it | nested_json
+refused | varchar_4 | ABCD  | error serializing parameter 0: the parameter input: the member v holds 4 characters, and this one has 5 | member, record_member, member_array, nested_member
+refused | varchar_4 | ABCDE | error serializing parameter 0: the parameter input: the member v holds 4 characters, and this one has 5 | member, record_member, member_array, nested_member
+refused | char_4 | ABCD  | error serializing parameter 0: the parameter input: the member v holds 4 characters, and this one has 5 | member, record_member, member_array, nested_member
+refused | char_4 | ABCDE | error serializing parameter 0: the parameter input: the member v holds 4 characters, and this one has 5 | member, record_member, member_array, nested_member
+refused | short_name | nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn... | error serializing parameter 0: the parameter input: the member v holds 63 bytes, and this one has 64 | member, record_member, member_array, nested_member
+refused | code_domain | ABCD  | error serializing parameter 0: the parameter input: the member v holds 4 characters, and this one has 5 | member, record_member, member_array, nested_member
+refused | name_63 | nnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnnn... | error serializing parameter 0: the parameter input: the member v holds 63 bytes, and this one has 64 | member, record_member, member_array, nested_member, member, record_member, member_array, nested_member
+refused | one_char_1 | ab | error serializing parameter 0: the parameter input: the member v holds 1 byte, and this one has 2 | member, record_member, member_array, nested_member
+refused | one_char_1 | é | error serializing parameter 0: the parameter input: the member v holds 1 byte, and this one has 2 | member, record_member, member_array, nested_member
+refused | varbit_3 | 1010 | ERROR: bit string too long for type bit varying(3) | member, record_member, member_array, nested_member
+refused | bit_3 | 1010 | ERROR: bit string length 4 does not match type bit(3) | member, record_member, member_array, nested_member
+refused | numeric_6_2 | 1.505 | error serializing parameter 0: the parameter input: the member v keeps 2 digits after the point, so 1.505 would be rounded | member, record_member, member_array, nested_member
+refused | numeric_6_2 | -0.001 | error serializing parameter 0: the parameter input: the member v keeps 2 digits after the point, so -0.001 would be rounded | member, record_member, member_array, nested_member
+refused | numeric_6_2 | 10000 | error serializing parameter 0: the parameter input: the member v holds 6 digits, 2 of them after the point, so 10000 is too large | member, record_member, member_array, nested_member
+refused | numeric_6_2 | 9999.995 | error serializing parameter 0: the parameter input: the member v keeps 2 digits after the point, so 9999.995 would be rounded | member, record_member, member_array, nested_member
+refused | numeric_3_0 | 0.5 | error serializing parameter 0: the parameter input: the member v keeps 0 digits after the point, so 0.5 would be rounded | member, record_member, member_array, nested_member
+refused | numeric_3_0 | 1000 | error serializing parameter 0: the parameter input: the member v holds 3 digits, 0 of them after the point, so 1000 is too large | member, record_member, member_array, nested_member
+refused | numeric_2_4 | 0.01 | error serializing parameter 0: the parameter input: the member v holds 2 digits, 4 of them after the point, so 0.01 is too large | member, record_member, member_array, nested_member
+refused | cents_domain | 1.505 | error serializing parameter 0: the parameter input: the member v keeps 2 digits after the point, so 1.505 would be rounded | member, record_member, member_array, nested_member
