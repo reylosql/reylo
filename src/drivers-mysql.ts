@@ -198,8 +198,8 @@ export const planetscale: Driver<"mysql"> = {
     // It writes an array as a list of values.
     bound.values.forEach((v, i) => Array.isArray(v) && refuseAt(q, i, "an array, which @planetscale/database writes into the statement as a list of values. Pass one value, or the array's JSON text."));
     // It writes text in quotes, as which MySQL reads no DECIMAL and no TIME, so those go in here.
-    const { typed, marks } = bound, rest: unknown[] = [];
-    const text = typed && marks ? inlined(bound.text, marks, bound.values, (v, i) => (typed.includes(i) && typedLiteral(v)) || (rest.push(v), "?")) : (rest.push(...bound.values), bound.text);
+    const { marks } = bound, rest: unknown[] = [];
+    const text = marks && (bound.decimals || bound.times) ? inlined(bound.text, marks, bound.values, (v, i) => typedLiteral(v, i, bound) ?? (rest.push(v), "?")) : (rest.push(...bound.values), bound.text);
     return c.execute(sent(q, text), rest, { as: "array", cast: castPlanetscale }).then(
       (r: { rows: unknown[][]; fields: { name: string; type: string; orgTable?: string | null }[] }) => read(q, r.rows, r.fields.map((f) => ({ name: f.name, type: PLANETSCALE[f.type] ?? 0, table: f.orgTable ?? "" }))),
       (error: unknown) => {

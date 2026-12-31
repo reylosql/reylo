@@ -17,7 +17,7 @@
 // Node's latin1 keeps a character's low byte.
 import { answer, isMariadb, isMysql2, isPool, MARIADB, mariadbOptions, mariadbRows, MYSQL2, mysql2Rows, promised, settings } from "./drivers-mysql.ts";
 import type { AnyClient, Marks } from "./definition.ts";
-import { inlined, refuse, typedLiteral } from "./mysql-literals.ts";
+import { inlined, refuse, typedLiteral, type Typed } from "./mysql-literals.ts";
 import { sent, take, type Bound, type Driver, type Statement } from "./statement.ts";
 
 type Q = Statement<"mysql">;
@@ -28,11 +28,11 @@ const textOf = (v: unknown): string | undefined => (typeof v === "string" ? v : 
 /**
  * A value as the literal the server reads as what a prepared statement binds for it: a number that
  * is no safe integer as a DOUBLE (`1.5e0`), never the DECIMAL `1.5` is, a DECIMAL's or a TIME's text
- * (`typed`) as its type's, and a quoted literal in parentheses, one expression as a bound value is,
+ * (`own`) as its type's, and a quoted literal in parentheses, one expression as a bound value is,
  * since MySQL joins quoted strings that stand side by side, a comment between them too
  * (`select :v 'label'`). A number stays bare, as LIMIT takes it.
  */
-function literal(v: unknown, conn: AnyClient, escapes: boolean, typed: boolean | undefined): string {
+function literal(v: unknown, conn: AnyClient, escapes: boolean, own: string | undefined): string {
   switch (typeof v) {
     case "boolean":
       return v ? "TRUE" : "FALSE";
@@ -48,7 +48,6 @@ function literal(v: unknown, conn: AnyClient, escapes: boolean, typed: boolean |
   if (v instanceof Uint8Array) return `(_binary X'${Array.from(v, (b) => b.toString(16).padStart(2, "0")).join("")}')`;
   // In the connection's time zone, as a prepared statement binds one; its text holds no quote or backslash.
   if (v instanceof Date) return `(${conn.escape(v)})`;
-  const own = typed ? typedLiteral(v) : undefined;
   if (own !== undefined) return own;
   const quoted = textOf(v)!.replace(/'/g, "''");
   return `('${escapes ? quoted.replace(/\\/g, "\\\\") : quoted}')`;
@@ -63,7 +62,7 @@ type Client<T> = { readonly pool: boolean; readonly lends?: boolean; take(): Pro
 /** The last run on each connection that has yet to give the driver its statement, having first to ask the session how it reads one. */
 const handing = /* @__PURE__ */ new WeakMap<object, Promise<void>>();
 
-async function written<T>(c: AnyClient, text: string, sqlMode: Q["sqlMode"], bound: Pick<Bound, "values" | "marks" | "typed">, { pool, lends, take, give, ask, run }: Client<T>): Promise<T> {
+async function written<T>(c: AnyClient, text: string, sqlMode: Q["sqlMode"], bound: Pick<Bound, "values" | "marks"> & Typed, { pool, lends, take, give, ask, run }: Client<T>): Promise<T> {
   const { values, marks = values.length ? undefined : [] } = bound;
   if (!marks) return refuse("a query defined by hand needs `marks` there, the place of each placeholder in its text, which a build step writes.");
   const wide = values.some((v) => /[^\x00-\x7f]/.test(textOf(v) ?? ""));
@@ -71,7 +70,7 @@ async function written<T>(c: AnyClient, text: string, sqlMode: Q["sqlMode"], bou
   const reads = values.length > 0 && (sqlMode !== undefined || wide || values.some((v) => textOf(v)?.includes("\\")));
   const key = c.connection ?? c, before = pool ? undefined : handing.get(key);
   // The statement goes to the driver before anything is awaited, so that the app's next call on the connection follows it.
-  if (!before && !reads && !lends && !values.some((v) => v instanceof Date)) return run(c, inlined(text, marks, values, (v, i) => literal(v, c, true, bound.typed?.includes(i))));
+  if (!before && !reads && !lends && !values.some((v) => v instanceof Date)) return run(c, inlined(text, marks, values, (v, i) => literal(v, c, true, typedLiteral(v, i, bound))));
   let end = () => {};
   const mine = new Promise<void>((resolve) => (end = resolve));
   const handed = () => {
@@ -91,7 +90,7 @@ async function written<T>(c: AnyClient, text: string, sqlMode: Q["sqlMode"], bou
       if (built && (built.backslashEscapes !== escapes || built.ansiQuotes !== ansi)) return refuse(`it was built on a session whose sql_mode is ${mode(built.backslashEscapes, built.ansiQuotes)}, and this one's is ${mode(escapes, ansi)}, which reads the statement's strings otherwise. Give both one sql_mode.`);
       if (wide && !(String(charset).startsWith("utf8") && String(zhong).toUpperCase() === "E4B8AD")) return refuse(`this connection does not write its text in UTF-8 (the session reads ${charset}), so a character outside ASCII in a value could reach the server as a quote or a backslash. Connect with utf8mb4, and leave the session's charset as it is.`);
     }
-    const running = run(conn, inlined(text, marks, values, (v, i) => literal(v, conn, escapes, bound.typed?.includes(i))));
+    const running = run(conn, inlined(text, marks, values, (v, i) => literal(v, conn, escapes, typedLiteral(v, i, bound))));
     handed();
     return await running;
   } finally {
@@ -161,7 +160,7 @@ export function onMysql2Text(m: AnyClient, text: string, marks: Marks, values: u
 /** mysql2's own reading of a value, but for a DOUBLE. */
 export const castDouble = (f: Cast, next: () => unknown): unknown => (f.type === "DOUBLE" || f.type === "FLOAT" ? castText(f, next) : next());
 /** A statement's text with its values in it, as `on`'s session reads them. */
-export const textWith = (on: AnyClient, text: string, sqlMode: Q["sqlMode"], bound: Pick<Bound, "values" | "marks" | "typed">): Promise<string> => written(on, text, sqlMode, bound, { ...onMysql2(on), run: async (_, sql) => sql });
+export const textWith = (on: AnyClient, text: string, sqlMode: Q["sqlMode"], bound: Pick<Bound, "values" | "marks"> & Typed): Promise<string> => written(on, text, sqlMode, bound, { ...onMysql2(on), run: async (_, sql) => sql });
 
 /** mysql2's pools and connections, from its promise and its callback API. */
 export const mysql2Text: Driver<"mysql"> = {
