@@ -21,6 +21,12 @@ pub fn read(manifest: &Path) -> Option<(Value, Vec<PathBuf>)> {
             None => dir.ancestors().find_map(|dir| rooted(dir.join("Cargo.toml"))),
         }
     });
+    // From the 2024 edition a member may turn off the default features its workspace leaves on.
+    let edition = || {
+        let own = &own["package"]["edition"];
+        let edition = if own["workspace"] == true { &workspace.as_ref()?.1["workspace"]["package"]["edition"] } else { own };
+        edition.as_str()?.parse::<u32>().ok()
+    };
     let mut dependencies = Vec::new();
     let mut root = None;
     let targets = own["target"].as_object().into_iter().flatten().map(|(target, tables)| (Some(target), tables));
@@ -37,14 +43,14 @@ pub fn read(manifest: &Path) -> Option<(Value, Vec<PathBuf>)> {
                 let both = || shared.into_iter().chain([given]);
                 let name = both().find_map(|of| of["package"].as_str()).unwrap_or(key);
                 let features: Vec<&Value> = both().filter_map(|of| of["features"].as_array()).flatten().collect();
-                // A member may turn on the default features its workspace leaves off, and not the other way around.
                 let defaults = |of: &Value| of.get("default-features").or(of.get("default_features")).and_then(Value::as_bool);
-                let defaults = shared.map_or(defaults(given) != Some(false), |shared| defaults(shared) != Some(false) || defaults(given) == Some(true));
+                let member = defaults(given).filter(|on| *on || shared.is_none() || edition() >= Some(2024));
+                let defaults = member.or_else(|| defaults(shared?)).unwrap_or(true);
                 dependencies.push(json!({ "name": name, "rename": (name != key).then_some(key), "kind": kind, "target": target, "uses_default_features": defaults, "features": features }));
             }
         }
     }
-    let package = json!({ "name": own["package"]["name"], "manifest_path": manifest, "dependencies": dependencies, "features": own["features"] });
+    let package = json!({ "name": own["package"]["name"], "manifest_path": manifest.to_string_lossy(), "dependencies": dependencies, "features": own["features"] });
     Some((package, std::iter::once(manifest.clone()).chain(root).collect()))
 }
 
@@ -291,7 +297,7 @@ mod tests {
             std::fs::write(dir.join(path).join("Cargo.toml"), text).unwrap();
         };
         let package = |name: &str, rest: &str| format!("[package]\nname = \"{name}\"\nversion = \"0.0.0\"\nedition = \"2021\"\n{rest}");
-        write("", "[workspace]\nmembers = [\"every\", \"named\"]\n[workspace.dependencies]\nreylo = { version = \"0\", features = [\"chrono\"] }\nplain = \"1\"\nbare = { version = \"1\", default-features = false }\nold = { version = \"1\", default_features = false }\nalias = { package = \"reylo\", version = \"0\" }\n");
+        write("", "[workspace]\nmembers = [\"every\", \"named\", \"later\", \"shared\"]\n[workspace.package]\nedition = \"2024\"\n[workspace.dependencies]\nreylo = { version = \"0\", features = [\"chrono\"] }\nplain = \"1\"\nbare = { version = \"1\", default-features = false }\nold = { version = \"1\", default_features = false }\nalias = { package = \"reylo\", version = \"0\" }\n");
         write("every", &package("every", r#"
 [features]
 default = ["db"]
@@ -318,14 +324,17 @@ reylo = { version = "0", features = ["time"] }
 plain.workspace = true
 "#));
         write("named", &package("named", "workspace = \"..\"\n[dependencies]\nreylo.workspace = true\n"));
-        for (name, manifests) in [("every", 2), ("named", 2)] {
+        let off = "[dependencies]\nplain = { workspace = true, default-features = false }\nbare = { workspace = true, default-features = true }\n";
+        write("later", &package("later", off).replace("2021", "2024"));
+        write("shared", &package("shared", off).replace("edition = \"2021\"", "edition.workspace = true"));
+        for name in ["every", "named", "later", "shared"] {
             let manifest = dir.join(name).join("Cargo.toml");
             let (own, by) = read(&manifest).unwrap();
             let cargo = cargo_metadata(&manifest).unwrap();
             let cargo = said(package_in(&cargo, &manifest).unwrap());
             assert_eq!(said(&own).0, cargo.0, "{name}");
             assert!(own["features"].as_object().into_iter().flatten().all(|(feature, on)| cargo.1[feature] == *on), "{name}");
-            assert_eq!(by.len(), manifests, "{name}");
+            assert_eq!(by, [manifest, dir.join("Cargo.toml")], "{name}");
         }
         // What cargo won't describe: a package no member of the workspace it is in, one of whose members isn't here.
         write("", "[workspace]\nmembers = [\"gone\"]\n[workspace.dependencies]\nreylo = { version = \"0\", features = [\"tokio_postgres_0_7\"] }\n");
