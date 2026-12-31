@@ -1,4 +1,4 @@
-3082 exact, 281 refused, 0 wrong, 45 of JSON with no schema, 169 writes of a value whose read is refused
+3489 exact, 281 refused, 0 wrong, 50 of JSON with no schema, 219 writes of a value whose read is refused
 
 refused | numeric | NaN | column v: NaN is no Rust decimal: read the column as text (`x::text`) to keep it | column, array, nested
 refused | numeric | NaN | column pair: NaN is no Rust decimal: read the column as text (`x::text`) to keep it | record
@@ -75,10 +75,13 @@ refused | one_char | \200 | column pair: invalid utf-8 sequence of 1 bytes from 
 refused | one_char | \200 | column grid: invalid utf-8 sequence of 1 bytes from index 0 | nested_record
 refused | json | null | error serializing parameter 0: the parameter input: the member v holds JSON's null, which the database reads as NULL inside rows: pass None where it may be NULL, or bind the value as a parameter of its own | member, record_member, record
 schemaless | json | {"a": 1.0} | {"a": 1.0} was stored as {"a":1.0} | column, param, member, record_member, record, json, jsonb
+schemaless | json | {"a": 1.0} | a filter took {"a": 1.0} as another | where
 schemaless | json | {"a": 1.0} | {"{\"a\": 1.0}"} was stored as {"{\"a\":1.0}"} | array_param, array
 schemaless | json | {"b":1,"a":2,"a":3} | {"b":1,"a":2,"a":3} was stored as {"a":3,"b":1} | column, param, member, record_member, record, json, jsonb
+schemaless | json | {"b":1,"a":2,"a":3} | a filter took {"b":1,"a":2,"a":3} as another | where
 schemaless | json | {"b":1,"a":2,"a":3} | {"{\"b\":1,\"a\":2,\"a\":3}"} was stored as {"{\"a\":3,\"b\":1}"} | array_param, array
 schemaless | json | 12345678901234567890.123 | 12345678901234567890.123 was stored as 1.2345678901234567e+19 | column, param, member, record_member, record, json, jsonb
+schemaless | json | 12345678901234567890.123 | a filter took 12345678901234567890.123 as another | where
 schemaless | json | 12345678901234567890.123 | {12345678901234567890.123} was stored as {1.2345678901234567e+19} | array_param, array
 refused | json | 1e400 | column v: number out of range at line 1 column 5 | column, array
 refused | json | 1e400 | column pair: number out of range at line 1 column 5 | record
@@ -86,11 +89,13 @@ refused | json | 1e400 | column doc: the JSON at v: number out of range | json, 
 refused | json | "\u0000" | ERROR: unsupported Unicode escape sequence DETAIL: \u0000 cannot be converted to text. | member, record_member, record, jsonb
 refused | jsonb | null | error serializing parameter 0: the parameter input: the member v holds JSON's null, which the database reads as NULL inside rows: pass None where it may be NULL, or bind the value as a parameter of its own | member, record_member, record
 schemaless | jsonb | 12345678901234567890.123 | 12345678901234567890.123 was stored as 12345678901234567000 | column, param, member, record_member, record, json, jsonb
+schemaless | jsonb | 12345678901234567890.123 | a filter took 12345678901234567890.123 as another | where
 schemaless | jsonb | 12345678901234567890.123 | {12345678901234567890.123} was stored as {12345678901234567000} | array_param, array
 refused | jsonb | 1e400 | column v: number out of range at line 1 column 401 | column, array
 refused | jsonb | 1e400 | column pair: number out of range at line 1 column 401 | record
 refused | jsonb | 1e400 | column doc: the JSON at v: number out of range | json, jsonb
 schemaless | jsonb | 18446744073709551616 | 18446744073709551616 was stored as 18446744073709552000 | column, param, member, record_member, record, json, jsonb
+schemaless | jsonb | 18446744073709551616 | a filter took 18446744073709551616 as another | where
 schemaless | jsonb | 18446744073709551616 | {18446744073709551616} was stored as {18446744073709552000} | array_param, array
 refused | int4range | empty | column v: an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it | column, array, nested
 refused | int4range | empty | column pair: an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it | record

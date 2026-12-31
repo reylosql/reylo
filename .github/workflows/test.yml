@@ -120,7 +120,7 @@ jobs:
           # oracle reads, the format's schema and examples the engine's tests and the oracle read, the validators'
           # measurements the engine's tests read, and this workflow and the scripts its jobs run reach every database.
           # The other workflows and their scripts run none of these jobs, so they reach none.
-          if grep -qE '^(\.cargo/|engine/(core|syntax|build-support|native|wasip2)/|engine/build\.sh$|oracle/src/|oracle/Cargo\.toml$|oracle/mutations\.json$|Cargo\.(toml|lock)$|rust-toolchain|src/error-codes-|spec/typedefs\.schema\.json$|spec/examples\.json$|wiki/json-schema-checks/|\.github/workflows/test\.yml$|\.github/actions/|\.github/scripts/(build-playground|json-schema-validators|oracle-shard|pgdg|postgres-19-extensions|rust-demos|rust-package-check|test-shard)\.sh$)' <<<"$files"; then
+          if grep -qE '^(\.cargo/|engine/(core|syntax|build-support|native|wasip2)/|engine/build\.sh$|oracle/src/|oracle/Cargo\.toml$|oracle/mutations\.json$|Cargo\.(toml|lock)$|rust-toolchain|src/error-codes-|spec/typedefs\.schema\.json$|spec/examples\.json$|wiki/json-schema-checks/|\.github/workflows/test\.yml$|\.github/actions/|\.github/scripts/(build-playground|json-schema-validators|oracle-shard|pgdg|postgres-19-extensions|rust-demos|rust-package-check|test-shard)\.sh$|\.github/scripts/rust-filter-errors\.ts$)' <<<"$files"; then
             everything >> "$GITHUB_OUTPUT"
             exit 0
           fi
@@ -982,6 +982,11 @@ jobs:
           PART: ${{ matrix.part }}
           REYLO_TEST_PG_OLDER: ${{ startsWith(matrix.part, 'diff') && 'postgres://postgres@127.0.0.1:25436/postgres' || '' }}
         run: .github/scripts/test-shard.sh reylo-migrate "${PART%-*}" "${PART##*-}" 2
+      # The Node that runs the demos' TypeScript check (rust-filter-errors.ts).
+      - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        if: matrix.part == 'crates'
+        with:
+          node-version: "24"
       # Each demo's statements typed by the macro as it compiles, and the modules reylo generate and
       # reylo-build write, built and run, on these servers: the engine's every change reaches them.
       - name: Build and run the Rust crate's demos

@@ -1,4 +1,4 @@
-2840 exact, 426 refused, 0 wrong, 39 of JSON with no schema, 274 writes of a value whose read is refused
+3215 exact, 427 refused, 0 wrong, 43 of JSON with no schema, 354 writes of a value whose read is refused
 
 refused | int4multirange | every value | v: sqlx cannot prepare a statement with a Postgres multirange column or parameter (sqlx rejects pg_type.typtype = 'm'): cast it to text (as `v::text`) or unnest it into a range array (as `array(select unnest(v))`) | array, array_param, column, nested, nested_param, param
 refused | int4multirange | every value | grid_int4multirange_vs: sqlx cannot prepare a statement with a Postgres multirange column or parameter (sqlx rejects pg_type.typtype = 'm'): cast it to text (as `vs::text`) or unnest it into a range array (as `array(select unnest(vs))`) | nested_record, nested_record_member
@@ -95,19 +95,23 @@ refused | json | null | the member v holds JSON's null, which the database reads
 schemaless | json | {"a": 1.0} | {"a": 1.0} was stored as {"a":1.0} | member, record_member, record
 schemaless | json | {"b":1,"a":2,"a":3} | {"b":1,"a":2,"a":3} was stored as {"a": 3, "b": 1} | column, param, json, jsonb
 schemaless | json | {"b":1,"a":2,"a":3} | {"b":1,"a":2,"a":3} was stored as {"a":3,"b":1} | member, record_member, record
+schemaless | json | {"b":1,"a":2,"a":3} | a filter took {"b":1,"a":2,"a":3} as another | where
 schemaless | json | {"b":1,"a":2,"a":3} | {"{\"b\":1,\"a\":2,\"a\":3}"} was stored as {"{\"a\": 3, \"b\": 1}"} | array_param, array
 schemaless | json | 12345678901234567890.123 | 12345678901234567890.123 was stored as 12345678901234567000 | column, param, json, jsonb
 schemaless | json | 12345678901234567890.123 | 12345678901234567890.123 was stored as 1.2345678901234567e+19 | member, record_member, record
+schemaless | json | 12345678901234567890.123 | a filter took 12345678901234567890.123 as another | where
 schemaless | json | 12345678901234567890.123 | {12345678901234567890.123} was stored as {12345678901234567000} | array_param, array
 refused | json | 1e400 | number out of range at line 1 column 5 | column, array, record
 refused | json | 1e400 | the JSON at v: number out of range | json, jsonb
-refused | json | "\u0000" | error returned from database: unsupported Unicode escape sequence | column, param, member, record_member, array_param, array, record, json, jsonb
+refused | json | "\u0000" | error returned from database: unsupported Unicode escape sequence | column, param, member, record_member, where, array_param, array, record, json, jsonb
 refused | jsonb | null | the member v holds JSON's null, which the database reads as NULL inside rows: pass None where it may be NULL, or bind the value as a parameter of its own | member, record_member, record
 schemaless | jsonb | 12345678901234567890.123 | 12345678901234567890.123 was stored as 12345678901234567000 | column, param, member, record_member, record, json, jsonb
+schemaless | jsonb | 12345678901234567890.123 | a filter took 12345678901234567890.123 as another | where
 schemaless | jsonb | 12345678901234567890.123 | {12345678901234567890.123} was stored as {12345678901234567000} | array_param, array
 refused | jsonb | 1e400 | number out of range at line 1 column 401 | column, array, record
 refused | jsonb | 1e400 | the JSON at v: number out of range | json, jsonb
 schemaless | jsonb | 18446744073709551616 | 18446744073709551616 was stored as 18446744073709552000 | column, param, member, record_member, record, json, jsonb
+schemaless | jsonb | 18446744073709551616 | a filter took 18446744073709551616 as another | where
 schemaless | jsonb | 18446744073709551616 | {18446744073709551616} was stored as {18446744073709552000} | array_param, array
 refused | int4range | empty | an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it | column, array, record, nested, nested_record
 refused | int4range | empty | the JSON at v holds "empty", which PgRange<i32> can't: write it as text (`x::text`) to keep it | json, jsonb

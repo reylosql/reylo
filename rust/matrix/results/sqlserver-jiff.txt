@@ -1,4 +1,4 @@
-sqlserver-jiff on tiberius 0.13: 251 exact, 16 refused, 0 wrong, 6 writes of a value whose read is refused
+sqlserver-jiff on tiberius 0.13: 411 exact, 17 refused, 0 wrong, 18 writes of a value whose read is refused
 
 refused | float | 1.7976931348623157e308 | column doc: the JSON at [0].v holds "1.797693134862316e+308", which f64 can't: write it as text (`cast(x as nvarchar(max))`) to keep it | json
 refused | decimal(38,10) | 9999999999999999999999999999.9999999999 | column v: the value is out of rust_decimal's range: read the column as text (`convert(varchar(40), x)`) to keep it | column
@@ -13,4 +13,4 @@ refused | money | 922337203685477.5807 | column v: tiberius gives an amount of m
 refused | money | -922337203685477.5808 | column v: tiberius gives an amount of money past 549,755,813,887 as the nearest float: select it as a decimal (`cast(x as decimal(19, 4))`) to keep it | column
 refused | datetimeoffset | '9999-12-31T09:59:59.9999999-14:00' | column v: the value is out of its Rust type's range: read the column as text (`convert(varchar(40), x, 126)`) to keep it | column
 refused | datetimeoffset | '9999-12-31T09:59:59.9999999-14:00' | column doc: the JSON at [0].v holds "9999-12-31T09:59:59.9999999-14:00", which ZonedDateTime can't: write it as text (`cast(x as nvarchar(max))`) to keep it | json
-refused | varchar(20) collate Latin1_General_100_CI_AS_SC_UTF8 | N'é😀' | the parameter v: it has the character 😀 (U+1F600), which the database's code page doesn't have: cast it to nvarchar in the statement | column, param, json
+refused | varchar(20) collate Latin1_General_100_CI_AS_SC_UTF8 | N'é😀' | the parameter v: it has the character 😀 (U+1F600), which the database's code page doesn't have: cast it to nvarchar in the statement | column, param, where, json

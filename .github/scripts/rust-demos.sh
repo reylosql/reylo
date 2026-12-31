@@ -267,6 +267,16 @@ if grep -q 'panicked' "${RUNNER_TEMP:-/tmp}/build-script.log"; then
 fi
 echo '::endgroup::'
 
+echo '::group::a filter its database refuses, and each other wrong one, fails the build where it is written'
+filter_errors() { DATABASE_URL="$2" node .github/scripts/rust-filter-errors.ts "$1"; }
+filter_errors demo-reylo "$server/rust_demo"
+filter_errors demo-tokio-postgres "$server/rust_tokio"
+filter_errors demo-mysql "$mysql/rust_demo"
+filter_errors demo-sqlite sqlite:demo.db
+if [ -n "${SQLSERVER_CONTAINER:-}" ]; then filter_errors demo-tiberius "${sqlserver/\/master/\/rust_tiberius}"; fi
+if [ -n "${CLICKHOUSE_CONTAINER:-}" ]; then filter_errors demo-clickhouse "clickhouse+$clickhouse/rust_clickhouse"; fi
+echo '::endgroup::'
+
 echo '::group::inline SQL and argument errors point at the literal and the expression'
 cp "$queries" "${RUNNER_TEMP:-/tmp}/queries.rs"
 cat >> "$queries" <<'EOF'
