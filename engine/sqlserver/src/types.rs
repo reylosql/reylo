@@ -148,7 +148,6 @@ mod tests {
         assert_eq!(typed("varchar(20)", 20, 0, 0, 932), json!({"kind": "string", "encoding": "Windows-31J", "size": {"unit": "byte", "max": 20}, "label": "varchar"}));
         assert_eq!([936, 949, 950].map(|page| typed("varchar(20)", 20, 0, 0, page)["encoding"].clone()), [json!("GBK"), json!("EUC-KR"), json!("Big5")]);
         assert_eq!(typed("varchar(20)", 20, 0, 0, 65001), json!({"kind": "string", "encoding": "UTF-8", "ill_formed": true, "size": {"unit": "byte", "max": 20}, "label": "varchar"}));
-        assert_eq!(typed("varchar(20)", 20, 0, 0, 932), json!({"kind": "string", "label": "varchar"}));
         assert_eq!(typed("datetime2(3)", 7, 23, 3, 0), json!({"kind": "datetime", "tick": "1/1000", "label": "datetime2"}));
         assert_eq!(typed("datetimeoffset(7)", 10, 34, 7, 0), json!({"kind": "zoned_datetime", "tick": "1/10000000", "offset_only": true, "label": "datetimeoffset"}));
         assert_eq!(typed("time(0)", 3, 8, 0, 0), json!({"kind": "time", "tick": "1", "label": "time"}));
