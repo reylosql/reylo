@@ -823,7 +823,7 @@ fn write_numeric(negative: bool, digits: &str, scale: i64, out: &mut Vec<u8>) ->
     let too_long = || "a decimal of more digits than a Postgres numeric holds";
     let digits = digits.trim_start_matches('0');
     // The digits before the point, less than none where zeros follow it, filled out to a multiple of 4.
-    let whole = i64::try_from(digits.len())? - scale;
+    let whole = digits.len() as i128 - i128::from(scale);
     let lead = (-whole).rem_euclid(4);
     let padded: Vec<u8> = std::iter::repeat_n(0, lead as usize).chain(digits.bytes().map(|b| b - b'0')).collect();
     let mut groups: Vec<u16> = padded.chunks(4).map(|four| (0..4).fold(0, |n, i| n * 10 + u16::from(four.get(i).copied().unwrap_or(0)))).collect();
@@ -1427,6 +1427,10 @@ mod tests {
             assert_eq!((read, read.scale()), (decimal, decimal.scale()), "{text}");
             let decimal = ::bigdecimal::BigDecimal::from_str(text).unwrap();
             assert_eq!(::bigdecimal::BigDecimal::decode_pg_binary(&written(&decimal), 0).unwrap(), decimal, "{text}");
+        }
+        for text in ["1e9223372036854775807", "1e-9223372036854775807"] {
+            let past = ::bigdecimal::BigDecimal::from_str(text).unwrap();
+            assert!(past.write_pg(PgType::of(1700), &mut Vec::new()).unwrap_err().to_string().contains("more digits than a Postgres numeric holds"), "{text}");
         }
         let large = ::bigdecimal::BigDecimal::from_str("1e400").unwrap();
         assert_eq!(::bigdecimal::BigDecimal::decode_pg_binary(&written(&large), 0).unwrap(), large);
