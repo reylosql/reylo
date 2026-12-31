@@ -35,7 +35,7 @@ To use Reylo in Rust, you'll need:
   - **MySQL** 8.0.38 or later
   - **SQLite**
 
-ClickHouse and SQL Server work from TypeScript only, since sqlx has no driver for either.
+SQL Server and ClickHouse aren't supported in Rust yet.
 
 ### Install
 
@@ -285,7 +285,7 @@ pub mod posts_by_publication {
 let published = posts_by_publication::Query { status: Publication::Published }.run(&pool).await?;
 ```
 
-A type that doesn't convert fails to compile, and the error names the parameter. A JSON parameter takes any value serde writes.
+A type that doesn't convert fails to compile, and the error names the parameter. A JSON parameter takes any value serde writes. So does a `::row` or a `::rows`, as long as the column list names each of its fields.
 
 A parameter can't be a Postgres row value, such as `:user::users`, since Postgres reads its fields by position. Take it in a `::row`, which matches them by name:
 
@@ -293,7 +293,7 @@ A parameter can't be a Postgres row value, such as `:user::users`, since Postgre
 select input.owner from :input::row(owner users) as input
 ```
 
-A member holds only what its type does. A decimal finer than `numeric(12,2)` is an error, and a time finer than `timestamptz(3)` is cut.
+A member holds only what its type does. A decimal finer than `numeric(12,2)` or a text longer than `varchar(40)` is an error, and a time finer than `timestamptz(3)` is cut.
 
 ### Results
 
@@ -446,6 +446,40 @@ If your enum lacks a variant, or has one the database doesn't, it fails to compi
 
 The `#[reylo::reflect]` attribute checks an enum's variants against the database's values, or fills in an empty enum. It takes a Postgres enum type, or a column whose `CHECK` or MySQL `ENUM` lists its values, such as `#[reylo::reflect("posts.status")]`.
 
+### Arrays
+
+A Postgres array is a `Vec`. Each element is an `Option` where the array may hold `NULL`.
+
+By default, reading an array of two or more dimensions fails. To read one, set [`allow_nested_arrays`](https://reylo.dev/docs/configuration#allow_nested_arrays) to `true`. Every array is then a `Vec` of `reylo::Nested`, which is a value or a list:
+
+```rust
+use reylo::Nested;
+
+#[reylo::sqlx::sql("select cells from grids where id = :id::int")]
+pub mod get_grid {}
+
+// cells: Vec<Nested<Option<i32>>>
+let grid = get_grid::Query { id: 1 }.run(&pool).await?.expect("a grid");
+for line in &grid.cells {
+    match line {
+        Nested::List(cells) => println!("{} cells", cells.len()),
+        Nested::Item(cell) => println!("{cell:?}"),
+    }
+}
+```
+
+To pass one, turn each inner `Vec` into a list with `.into()`:
+
+```rust
+#[reylo::sqlx::sql("insert into grids (cells) values (:cells::int[])")]
+pub mod add_grid {}
+
+let cells = vec![vec![1, 2].into(), vec![3, 4].into()];
+add_grid::Query { cells }.run(&pool).await?;
+```
+
+An array of `json` or `jsonb` keeps one dimension, since a JSON value can be an array itself.
+
 ### JSON
 
 A JSON object the statement builds is a struct of its fields, in sqlx's `Json`:
@@ -485,6 +519,31 @@ A JSON column with a JSON Schema `CHECK` is typed by what the schema admits, in 
 - A `number` of the `format` `decimal` fails to compile, because no Rust float holds one exactly. Cast it to text inside the JSON.
 
 Any other JSON is a `serde_json::Value`, whose decimals `serde_json` rounds to an `f64`.
+
+### JSON parameters
+
+A JSON Schema in a parameter's cast types it. Before sending anything, `.run()` checks the value against it and fills in its defaults:
+
+```rust
+use sqlx::types::Json;
+
+#[reylo::sqlx::sql(r#"
+    insert into clicks (point) values (:point::jsonb('{
+      "type": "object",
+      "properties": {
+        "x": { "type": "integer", "minimum": 0 },
+        "y": { "type": "integer", "minimum": 0 }
+      },
+      "required": ["x", "y"],
+      "additionalProperties": false
+    }'))
+"#)]
+pub mod record_click {}
+
+let point = Json(record_click::Point { x: -1, y: 20 });
+record_click::Query { point }.run(&pool).await?;
+// error: the parameter point at /x must be at least 0
+```
 
 ### Errors
 
@@ -675,11 +734,9 @@ What Reylo for Rust can't do yet, and what to do instead:
 | --- | --- |
 | ClickHouse and SQL Server, and drivers other than sqlx | None |
 | A Postgres multirange column or parameter. sqlx can't prepare one | Cast it with `::text`, or read it as `array(select unnest(col))` |
-| A Postgres array of two or more dimensions. Setting `allow_nested_arrays` doesn't change this | Read it as JSON with `to_jsonb(col)` |
 | A `NULL` inside an array parameter | Take the rows in a `::rows(…)` |
 | The `\|\|` operator on MySQL. It's `OR` to the server, and joins strings on sqlx's connections | Write `or` or `concat(a, b)` |
 | A JSON key that's missing and one that's `null` are both `None` | Read the column as text |
-| A JSON parameter isn't checked against the JSON Schema in its cast | Add a `CHECK` to the column |
 | A decimal inside JSON that would be a `serde_json::Value`, as when it shares a key with a float or text | Cast it to text inside the JSON |
 
 Some values have no Rust equivalent. Reading one is an error that names the column, and a cast in the statement reads it:

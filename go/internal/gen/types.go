@@ -44,9 +44,9 @@ func newPkg(name string, t target) *pkg {
 	if t == pgx {
 		shared = append(shared, "Queued", "ErrNotRun")
 	} else {
-		shared = append(shared, "ErrTooManyRows", "reyloExactlyOne", "reyloCollect", "reyloCloseRows")
+		shared = append(shared, "ErrTooManyRows", "reyloExactlyOne", "reyloCollect", "reyloCloseRows", "reyloEnded", "reyloPrepared")
 	}
-	shared = append(shared, "reyloParam", "reyloMaps", "reyloUnwritten", "reyloComposites", "reyloComposite", "reyloDatabase", "reyloType", "reyloAt", "reyloColumn", "reyloTypesSQL", "reyloReader", "reyloKey", "reyloAsk", "reyloBuilt", "reyloMember", "reyloObject", "reyloObjects", "reyloNewDocument", "reyloInvalid", "reyloMoneyText", "reyloCents", "reyloClockForm", "reyloJSONKey", "reyloKeyOf", "reyloIsNull", "reyloSpace", "reyloSkip", "errReyloNull")
+	shared = append(shared, "reyloParam", "reyloMaps", "reyloUnwritten", "reyloComposites", "reyloComposite", "reyloDatabase", "reyloType", "reyloAt", "reyloColumn", "reyloTypesSQL", "reyloReader", "reyloKey", "reyloAsk", "reyloBuilt", "reyloMember", "reyloObject", "reyloObjects", "reyloNewDocument", "reyloInvalid", "reyloMoneyText", "reyloCents", "reyloOctal", "reyloClockForm", "reyloJSONKey", "reyloKeyOf", "reyloIsNull", "reyloSpace", "reyloSkip", "errReyloNull")
 	for h := range helpers {
 		shared = append(shared, h)
 	}
@@ -380,6 +380,21 @@ func (m *mapper) goType(t *Type, at place) (string, error) {
 			return "", fmt.Errorf("%s is %s, a CLR type: pass its bytes, as %s::STGeomFromWKB(:%s, 4326) with the SRID its column has", at.where, t.Label, t.Label, at.name)
 		}
 		return "", fmt.Errorf("%s is %s, a CLR type: select its bytes, as %s.STAsBinary(), or its text, as %[3]s.ToString()", at.where, t.Label, at.name)
+	}
+	if t.Kind == "union" && t.Label == "" && m.pkg.dialect == "mysql" {
+		var kinds []string
+		cast := "signed"
+		for _, one := range t.Members {
+			if one.Kind == "decimal" {
+				cast = "decimal(20, 2)"
+			}
+			if one.Unsigned {
+				kinds = append(kinds, one.Label+" unsigned")
+			} else {
+				kinds = append(kinds, one.Label)
+			}
+		}
+		return "", fmt.Errorf("%s is %s, by how MySQL runs the statement, and no Go type holds each: cast it to one, as cast(x as %s)", at.where, strings.Join(kinds, " or "), cast)
 	}
 	label := t.Label
 	if label == "" {

@@ -1,13 +1,13 @@
 //! Each statement is typed from the database as the crate compiles.
 
-#[reylo::sqlx::sql("
+#[reylo::sql("
     select id, name, email, role, created_at
     from users
     where id = :id
 ")]
 pub mod get_user {}
 
-#[reylo::sqlx::sql("
+#[reylo::sql("
     select p.id, p.title, p.body, u.name as author
     from posts p
     join users u on u.id = p.user_id
@@ -16,7 +16,7 @@ pub mod get_user {}
 ")]
 pub mod list_posts {}
 
-#[reylo::sqlx::sql("
+#[reylo::sql("
     insert into posts (user_id, title, body)
     values (:user_id, :title, :body)
     returning id, title

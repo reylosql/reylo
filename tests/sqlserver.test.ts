@@ -1044,6 +1044,64 @@ test("SQL Server: a decimal its type would round or refuse is compared as it is,
   }
 });
 
+test("SQL Server: what is computed from a decimal parameter has the digits it has with the number written there", { skip: sqlserverLive, timeout: 120_000 }, async () => {
+  const db = await sqlserverDatabase("reylo_sqlserver_rates", "create table fx (id int not null primary key, amount decimal(18, 2) not null, unit decimal(19, 4) not null, cash money not null, total decimal(18, 2) null); insert into fx values (1, 146.34, 146.34, 146.34, null), (2, 488.53, 488.53, 488.53, null);", { decimalAsString: true });
+  try {
+    const root = project(db.url);
+    const text = async (name: string, value: string, given: object) => await on(db.pool).run(await built(root, name, `select cast(${value} as varchar(60)) from fx where id = :id`), given);
+    // As numeric(38, 19) each product has 6 decimals, and rounds to a cent more.
+    for (const [id, rate, cents, exact] of [[1, "1.08347", "158.55", "158.5549998"], [2, 0.92415, "451.47", "451.4749995"]] as const) {
+      for (const [c, from] of [["amount", "amount"], ["unit", "unit"], ["cash", "cast(cash as decimal(19, 4))"]] as const) {
+        assert.equal(await text(`cents_${c}`, `cast(round(${from} * :rate, 2) as decimal(18, 2))`, { id, rate }), cents, c);
+        assert.equal(await text(`exact_${c}`, `cast(${from} * :rate as decimal(30, 7))`, { id, rate }), exact, c);
+      }
+      await on(db.pool).run(await built(root, "store", "update fx set total = round(amount * :rate, 2) where id = :id"), { id, rate });
+    }
+    assert.deepEqual((await db.pool.request().query("select cast(total as varchar(20)) as total from fx order by id")).recordset.map((r: { total: string }) => r.total), ["158.55", "451.47"]);
+    // Where the product is out of sight of the parameter, in a call, a named column or an assignment that multiplies.
+    for (const [name, rate] of Object.entries({ call: "isnull(:rate, 1.0)", rounded: "round(:rate, 5)", named: "(select p.x from (select :rate as x) p)" })) assert.equal(await text(`in_${name}`, `cast(round(amount * ${rate}, 2) as decimal(18, 2))`, { id: 1, rate: "1.08347" }), "158.55", name);
+    for (const [name, rate] of Object.entries({ call: "isnull(:pct / 100.0, 0)", conditional: "case when amount > 0 then :pct / 100.0 else 0 end", named: "(select p.x from (select :pct / 100.0 as x) p)" })) assert.equal(await text(`divided_in_${name}`, `cast(round(amount * (1 + ${rate}), 2) as decimal(18, 2))`, { id: 1, pct: "8.347" }), "158.55", name);
+    await db.pool.request().batch("update fx set total = amount where id = 1");
+    await on(db.pool).run(await built(root, "times", "update fx set total *= :rate where id = :id"), { id: 1, rate: "1.08347" });
+    assert.equal((await db.pool.request().query("select cast(total as varchar(20)) as total from fx where id = 1")).recordset[0].total, "158.55");
+    await db.pool.request().batch("update fx set total = 0 where id = 1");
+    await on(db.pool).run(await built(root, "adds", "update fx set total += round(cast(37295.41 as money) - cast(37295.41 as money) / (1 + :tax), 2) where id = :id"), { id: 1, tax: "0.0725" });
+    assert.equal((await db.pool.request().query("select cast(total as varchar(20)) as total from fx where id = 1")).recordset[0].total, "2521.13");
+    const inserted = await built(root, "inserted", "insert into fx (id, amount, unit, cash) output cast(cast(round(inserted.amount * (1 + :pct / 100.0), 2) as decimal(18, 2)) as varchar(20)) as cents values (:id, 146.34, 146.34, 146.34)");
+    assert.deepEqual(await on(db.pool).run(inserted, { id: 3, pct: "8.347" }), { cents: "158.55" });
+    // One no product takes leaves room for the value isnull() gives its type to, and a money's text stays a money's.
+    assert.equal(await text("either", "cast(isnull(case when id = 2 then :x end, amount) as decimal(18, 2))", { id: 1, x: "9.99" }), "146.34");
+    assert.equal(await text("discounted", "cast(isnull(amount * (1 - :pct), amount) as decimal(18, 3))", { id: 1, pct: "0.1" }), "131.706");
+    assert.equal(await text("joined", "cast((select isnull(s.x, amount) from (select 1 as n) o left join (select :x as x) s on fx.id = 2) as decimal(18, 2)) + cast(unit * 0 as decimal(18, 2))", { id: 1, x: "9.99" }), "146.34");
+    assert.equal(await text("plus", "concat('$', cash + :x)", { id: 1, x: "5.25" }), "$151.59");
+    // Where a product takes that value, no digits serve both, so the statement says them.
+    const either = (rate: string) => `cast(round(amount * isnull(case when id = 1 then ${rate} end, unit), 2) as decimal(18, 2))`;
+    await assert.rejects(built(root, "uncast", `select ${either(":rate")} as v from fx`), /SQL Server can't tell how many digits :rate has, and the result depends on it/);
+    await assert.rejects(built(root, "both", "select isnull(case when id = 2 then :rate end, amount) as v, amount * :rate as w from fx"), /SQL Server can't tell how many digits :rate has/);
+    // Beside an int it is taken for one, which the other rows' amounts would be cut to.
+    await assert.rejects(built(root, "whole", "select isnull(case when id = 2 then :rate end, amount) * id as v from fx"), /SQL Server takes :rate for a whole number/);
+    assert.equal(await text("whole_said", "isnull(case when id = 2 then :rate::decimal(9, 2) end, amount) * id", { id: 1, rate: "9.99" }), "146.34");
+    await assert.rejects(built(root, "written", "select convert(varchar(12), amount * :rate) as v from fx"), /SQL Server can't tell how many digits :rate has/);
+    // What divides goes by its own digits too: tax taken out of a money, which has 4 decimals.
+    assert.equal(await text("out", "cast(round(cast(37295.41 as money) - cast(37295.41 as money) / (1 + :tax), 2) as decimal(18, 2))", { id: 1, tax: "0.0725" }), "2521.13");
+
+    assert.equal(await text("said", either("cast(:rate as decimal(12, 5))"), { id: 1, rate: "1.08347" }), "158.55");
+    // A compound assignment is read as the value it gives.
+    await db.pool.request().batch("update fx set total = 0 where id = 1");
+    assert.deepEqual(await on(db.pool).run(await built(root, "adds_either", "update fx set total += isnull(case when id = 2 then :r end, amount) output cast(inserted.total as varchar(20)) as total where id = :id"), { id: 1, r: "9.99" }), { total: "146.34" });
+    // As a money, a rate leaves the product 4 decimals, which round() then rounds again.
+    assert.equal(await text("money", "cast(round(cast(2124.64 as money) * :rate, 2) as decimal(18, 2))", { id: 1, rate: "0.639" }), "1357.64");
+    // An int's ten digits are factors too, and a quotient that is one keeps its digits.
+    assert.equal(await text("line", "cast(round(cast(6 as int) * amount * :rate, 2) as decimal(18, 2))", { id: 1, rate: "1.06949" }), "939.05");
+    assert.equal(await text("monthly", "cast(round(cast(1234567.89 as decimal(18, 2)) * (:apr / 12.0), 2) as decimal(18, 2))", { id: 1, apr: "0.05" }), "5144.03");
+    // A quotient alone keeps its digits too.
+    assert.equal(await text("third", "cast(:v / 3.0 as decimal(20, 15))", { id: 1, v: "100" }), "33.333333333333333");
+    assert.equal(await text("minus_third", "cast(-:v / 3.0 as decimal(20, 15))", { id: 1, v: "1000" }), "-333.333333333333333");
+  } finally {
+    await db.drop();
+  }
+});
+
 test("SQL Server: a column added in the place of one a migration removed, under select *, is not read as that one, whatever either is named", { skip: sqlserverLive, timeout: 120_000 }, async () => {
   const db = await sqlserverDatabase("reylo_sqlserver_place", "create table a (id int not null, city nvarchar(20)); insert into a values (1, 'Paris'); create table b (id int not null, [billing-code] nvarchar(20)); insert into b values (1, 'Paris')");
   try {

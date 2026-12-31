@@ -193,6 +193,21 @@ impl<DB, R: Read<DB>> Read<DB> for List<R> {
     }
 }
 
+/// What an array of any number of dimensions holds: a list of the next one, or a value read by `R`, which is no
+/// list itself.
+pub struct Nested<R>(PhantomData<R>);
+
+impl<DB, R: Read<DB>> Read<DB> for Nested<R> {
+    type Value = crate::Nested<R::Value>;
+
+    fn read<'de, D: Deserializer<'de>>(json: D, at: &At<'_>) -> Result<Self::Value, D::Error> {
+        let json = <&'de RawValue>::deserialize(json)?.get();
+        let mut read = serde_json::Deserializer::from_str(json);
+        let value = if json.starts_with('[') { List::<Self>::read(&mut read, at).map(crate::Nested::List) } else { R::read(&mut read, at).map(crate::Nested::Item) };
+        value.map_err(|e| D::Error::custom(unplaced(&e.to_string())))
+    }
+}
+
 /// A list whose every position has a type of its own, read by a tuple of the positions' readers.
 struct Positions<'a, DB, T>(&'a At<'a>, PhantomData<(DB, T)>);
 

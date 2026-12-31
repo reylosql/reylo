@@ -25,6 +25,7 @@ import (
 	"sync"
 	"time"
 	"unicode"
+	"unicode/utf16"
 	"unicode/utf8"
 )
 
@@ -32,6 +33,7 @@ import (
 // methods.
 type DBTX interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	PrepareContext(ctx context.Context, query string) (*sql.Stmt, error)
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
@@ -940,6 +942,20 @@ func reyloByName(columns, names []string, targets []any, skip any) ([]any, error
 	return placed, nil
 }
 
+// reyloBytesHeld is bytes as they are sent, or an error where the type written for them doesn't hold them whole.
+func reyloBytesHeld[T []byte | *[]byte](n int, exactly bool, unit string, v T) any {
+	b, given := any(v).([]byte)
+	if p, _ := any(v).(*[]byte); p != nil {
+		b, given = *p, true
+	}
+	if given && b != nil {
+		if err := reyloHolds(n, exactly, unit, string(b)); err != nil {
+			return reyloUnwritten{err}
+		}
+	}
+	return v
+}
+
 // reyloCutText is a time's text with the digits of a second past the ones its type keeps cut off, which a database
 // would round, to a later day at the end of one.
 func reyloCutText(text string, digits int) string {
@@ -1098,6 +1114,30 @@ func reyloDocumentOf(b []byte) ([]byte, error) {
 	return bytes.TrimSpace(b), nil
 }
 
+// reyloEachPrepared is reyloEach for a statement that is prepared first.
+func reyloEachPrepared[T any](ctx context.Context, db DBTX, query string, args []any, scan func(*sql.Rows) (T, error)) iter.Seq2[T, error] {
+	return func(yield func(T, error) bool) {
+		stmt, err := db.PrepareContext(ctx, query)
+		if err != nil {
+			var zero T
+			yield(zero, err)
+			return
+		}
+		defer stmt.Close()
+		reyloEach(ctx, reyloPrepared{db, stmt}, query, args, scan)(yield)
+	}
+}
+
+// reyloPrepared runs a statement in place of its text.
+type reyloPrepared struct {
+	DBTX
+	stmt *sql.Stmt
+}
+
+func (p reyloPrepared) QueryContext(ctx context.Context, _ string, args ...any) (*sql.Rows, error) {
+	return p.stmt.QueryContext(ctx, args...)
+}
+
 // reyloFill is a pointer to a list, an empty one where it points to nil, which is no null.
 func reyloFill[S ~[]E, E any](s *S) *S {
 	if s != nil && *s == nil {
@@ -1160,6 +1200,39 @@ func reyloHex[T []byte | *[]byte](v T) any {
 		if v != nil {
 			return hex.EncodeToString(*v)
 		}
+	}
+	return nil
+}
+
+// reyloHexHeld is a member's bytes in hexadecimal, or an error where its type doesn't hold them whole.
+func reyloHexHeld[T []byte | *[]byte](n int, exactly bool, unit string, v T) any {
+	if held, refused := reyloBytesHeld(n, exactly, unit, v).(reyloUnwritten); refused {
+		return held
+	}
+	return reyloHex(v)
+}
+
+// reyloHolds is why a type of n characters, bytes or UTF-16 units, or of exactly n, doesn't hold a value whole. A
+// database cuts spaces past them, and in a cast anything, and reports nothing.
+func reyloHolds(n int, exactly bool, unit, v string) error {
+	count, only := len(v), "at most"
+	switch unit {
+	case "characters":
+		count = utf8.RuneCountInString(v)
+	case "UTF-16 units":
+		count = 0
+		for _, r := range v {
+			count += utf16.RuneLen(r)
+		}
+	}
+	if exactly {
+		only = "exactly"
+	}
+	if count == 1 {
+		unit = strings.TrimSuffix(unit, "s")
+	}
+	if count > n || exactly && count < n {
+		return fmt.Errorf("it has %d %s, and its type takes %s %d", count, unit, only, n)
 	}
 	return nil
 }
@@ -1497,6 +1570,22 @@ func reyloMySQLDecimal(v *string) any {
 		return reyloUnwritten{fmt.Errorf("%q is no number", *v)}
 	}
 	return text
+}
+
+// reyloMySQLFloat is a member's float as the text of its digits, which MySQL reads exactly: it reads some of JSON's
+// numbers as the float beside theirs.
+func reyloMySQLFloat[T float32 | float64](v *T) any {
+	if v == nil {
+		return nil
+	}
+	f, bits := float64(*v), 64
+	if _, single := any(*v).(float32); single {
+		bits = 32
+	}
+	if math.IsNaN(f) || math.IsInf(f, 0) {
+		return reyloUnwritten{fmt.Errorf("MySQL holds no %v", f)}
+	}
+	return strconv.FormatFloat(f, 'g', -1, bits)
 }
 
 // reyloMySQLTimeArg writes a duration as MySQL's TIME, [-]H:MM:SS.ffffff, cut to digits of a second, 6 where its
@@ -1954,6 +2043,17 @@ func reyloText(src any) (string, error) {
 		return v, nil
 	}
 	return "", fmt.Errorf("reylo: the driver gave %T where text was expected", src)
+}
+
+// reyloTextHeld is text as it is sent, or an error where the type written for it doesn't hold it whole.
+func reyloTextHeld(n int, exactly bool, unit string, v *string) any {
+	if v == nil {
+		return nil
+	}
+	if err := reyloHolds(n, exactly, unit, *v); err != nil {
+		return reyloUnwritten{err}
+	}
+	return *v
 }
 
 // reyloTimeArg cuts a time to digits of a second, 6 where its type keeps no fewer, since MySQL rounds a finer one:

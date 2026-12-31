@@ -53,7 +53,7 @@ func reyloExactlyOne[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (T,
 func reyloAtMostOne[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (_ *T, err error) {
 	defer reyloCloseRows(rows, &err)
 	if !rows.Next() {
-		return nil, rows.Err()
+		return nil, reyloEnded(rows)
 	}
 	r, err := scan(rows)
 	if err != nil {
@@ -62,7 +62,7 @@ func reyloAtMostOne[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (_ *
 	if rows.Next() {
 		return nil, ErrTooManyRows
 	}
-	return &r, rows.Err()
+	return &r, reyloEnded(rows)
 }
 
 // reyloCollect reads every row of a statement.
@@ -76,7 +76,7 @@ func reyloCollect[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (_ []T
 		}
 		out = append(out, r)
 	}
-	return out, rows.Err()
+	return out, reyloEnded(rows)
 }
 
 // reyloCloseRows closes rows, keeping the error a driver reports there, as an error the server sends
@@ -103,12 +103,21 @@ func reyloEach[T any](ctx context.Context, db DBTX, query string, args []any, sc
 				return
 			}
 		}
-		if err := rows.Err(); err != nil {
+		if err := reyloEnded(rows); err != nil {
 			yield(zero, err)
 		} else if err := rows.Close(); err != nil {
 			yield(zero, err)
 		}
 	}
+}
+
+// reyloEnded is the error that ended a statement's rows, or one for a second result set: the first may then be a
+// trigger's or a procedure's rather than the one these rows are typed as.
+func reyloEnded(rows *sql.Rows) error {
+	if rows.Err() == nil && rows.NextResultSet() {
+		return errors.New("the statement returned more than one result set")
+	}
+	return rows.Err()
 }
 
 // reyloByName puts each name's target where its column is, and skip where a column is none of theirs. A
@@ -191,21 +200,30 @@ func reyloDay(t time.Time) time.Time {
 
 // reyloDecimal declares a decimal as the type the statement gives it, which holds whole digits before the
 // point and scale after it. For one that type would round or refuse, it is widened to hold the value, so
-// that it is compared as the number it is, with a digit to spare, which round() may carry into.
-func reyloDecimal(typ string, whole, scale int, v *string) reyloParam {
+// that it is compared as the number it is, with a digit to spare, which round() may carry into. One of more
+// digits than any decimal holds is an error that names the parameter.
+func reyloDecimal(parameter, typ string, whole, scale int, v *string) reyloParam {
 	if v == nil {
 		return reyloParam{typ, nil}
 	}
-	before, after, _ := strings.Cut(strings.TrimLeft(strings.Trim(*v, " "), "+-"), ".")
+	text := strings.TrimSpace(*v)
+	before, after, _ := strings.Cut(strings.TrimLeft(text, "+-"), ".")
 	before, after = strings.TrimLeft(before, "0"), strings.TrimRight(after, "0")
-	if len(before)+len(after) > 38 || strings.Trim(before+after, "0123456789") != "" {
-		return reyloNVarChar(4000, v)
+	if strings.Trim(before+after, "0123456789") != "" {
+		// Text such as $1,000, which SQL Server reads itself: it refuses too large a one, and rounds too fine a one.
+		if err := reyloKeeps(text, 38, scale); err != nil {
+			return reyloParam{typ, reyloNamed(parameter, reyloUnwritten{err})}
+		}
+		return reyloNVarChar(parameter, 4000, &text)
+	}
+	if digits := len(before) + len(after); digits > 38 {
+		return reyloParam{typ, reyloNamed(parameter, reyloUnwritten{fmt.Errorf("it has %d digits, and SQL Server's decimals hold 38", digits)})}
 	}
 	if len(before) > whole || len(after) > scale {
 		scale = max(len(after), min(scale, 37-len(before)))
 		typ = fmt.Sprintf("decimal(%d, %d)", min(max(len(before), whole)+1+scale, 38), scale)
 	}
-	return reyloParam{typ, *v}
+	return reyloParam{typ, text}
 }
 
 // reyloDecimalText is a decimal's exact text, or nil for a nil pointer.
@@ -255,6 +273,18 @@ func reyloDocumentOf(b []byte) ([]byte, error) {
 		return nil, errors.New("reylo: the document isn't JSON")
 	}
 	return bytes.TrimSpace(b), nil
+}
+
+// reyloFactor declares a decimal that makes a product, which SQL Server keeps few decimals of where its factors
+// have more than 38 digits between them: with 16 digits, or as many as the value has and one to spare.
+func reyloFactor(parameter string, v *string) reyloParam {
+	if v == nil {
+		return reyloParam{"decimal(16, 15)", nil}
+	}
+	before, after, _ := strings.Cut(strings.TrimLeft(strings.TrimSpace(*v), "+-"), ".")
+	whole, scale := len(strings.TrimLeft(before, "0")), len(strings.TrimRight(after, "0"))
+	scale = max(scale, 15-whole)
+	return reyloDecimal(parameter, fmt.Sprintf("decimal(%d, %d)", min(whole+1+scale, 38), scale), whole, scale, v)
 }
 
 // reyloJSON reads a value in a document as encoding/json does.
@@ -452,10 +482,14 @@ func reyloKeptTime(typ string, digits int, v any) reyloParam {
 	return reyloParam{typ, v}
 }
 
-// reyloNVarChar declares text of a column that holds up to n UTF-16 code units.
-func reyloNVarChar(n int, v *string) reyloParam {
+// reyloNVarChar declares text of a column that holds up to n UTF-16 code units. For text that isn't valid UTF-8,
+// some of which go-mssqldb would replace, it is an error that names the parameter.
+func reyloNVarChar(parameter string, n int, v *string) reyloParam {
 	if v == nil {
 		return reyloSized("nvarchar", n, 0, nil)
+	}
+	if !utf8.ValidString(*v) {
+		return reyloParam{"nvarchar(max)", reyloNamed(parameter, reyloUnwritten{errors.New("it isn't valid UTF-8")})}
 	}
 	length := 0
 	for _, r := range *v {

@@ -63,7 +63,8 @@ pub(crate) fn set_of(labels: Option<Vec<String>>) -> Type {
 /// `column_type`: `enum('it''s','a\\b','x\ny')`, each label quoted, a quote inside it doubled, and
 /// a backslash, a line feed, a carriage return and a NUL written as a backslash and `\`, `n`, `r`
 /// or `0` (and `Z` for 0x1A, as a MySQL string reads it, which the server does not write there).
-/// None for text of any other form.
+/// None for text of any other form, and where a label holds a `?`: the catalog is utf8mb3, which has no
+/// character past U+FFFF and writes one so (`enum('👍','👎')` as `enum('?','?')`), and nothing tells the two apart.
 pub(crate) fn labels(column_type: &str) -> Option<Vec<String>> {
     let open = column_type.find('(')?;
     let body = column_type[open + 1..].strip_suffix(')')?;
@@ -95,7 +96,7 @@ pub(crate) fn labels(column_type: &str) -> Option<Vec<String>> {
         }
         labels.push(label);
     }
-    Some(labels)
+    (!labels.iter().any(|label| label.contains('?'))).then_some(labels)
 }
 
 /// The type MySQL gives a column declared as a structured parameter's member is written, where the
@@ -104,8 +105,8 @@ pub(crate) fn labels(column_type: &str) -> Option<Vec<String>> {
 /// which it describes as a TINYINT, an ENUM and a SET, which it describes as text without their
 /// labels, a VECTOR and a geometry, which JSON_TABLE has no column of, and a decimal's precision and
 /// scale and the digits a time keeps after its seconds, which it leaves out. A cast's type is read by
-/// the same names, since the prepare says a DATETIME of the parameter of one to a TIME. None for every
-/// other type.
+/// the same names, since the prepare says a DATETIME of the parameter of one to a TIME, and a DOUBLE of one
+/// to a FLOAT. None for every other type.
 pub(crate) fn member_type(written: &str) -> Option<Type> {
     let named = crate::structured::mysql_type(written);
     let (base, limits) = named.split_once('(').unwrap_or((&named, ""));
@@ -116,6 +117,8 @@ pub(crate) fn member_type(written: &str) -> Option<Type> {
         ("datetime", _) => return Some(datetime().with_digits(kept)),
         ("timestamp", _) => return Some(of(7, 0, 0, None).with_digits(kept)),
         ("time", _) => return Some(time().with_digits(kept)),
+        // The prepare says a DOUBLE of the parameter of a cast to it.
+        ("float", []) => return Some(Type::single().named("float")),
         _ => {}
     }
     let t: String = written.chars().filter(|c| !c.is_ascii_whitespace()).collect::<String>().to_ascii_lowercase();
@@ -522,6 +525,7 @@ mod tests {
             assert_eq!(member_type(vector), Some(Type::array(Slot::non_null(Type::single())).named("vector")), "{vector}");
         }
         assert_eq!(member_type("Point"), spatial("point", None));
+        assert_eq!((member_type("FLOAT"), member_type("float(7,3)"), member_type("double")), (Some(Type::single().named("float")), None, None));
         assert_eq!(label(member_type("geomcollection")), Some("geomcollection".into()));
         // A backslash reads one way or another as the session's escape mode says.
         for other in ["tinyint", "tinyint(1) unsigned", "int", "varchar(8)", "enum()", "enum('a'", "set()", r"set('a\b')", "bit(x)", r"enum('C:\temp')", r"enum('a\%b')", "日期", "e日"] {

@@ -34,8 +34,8 @@ type InsertUsersDefaultsUser struct {
 
 func (r InsertUsersDefaultsUser) reyloMembers() []reyloMember {
 	return []reyloMember{
-		{name: "email", value: r.Email},
-		{name: "name", value: r.Name},
+		{name: "email", value: reyloTextHeld(255, false, "characters", &r.Email)},
+		{name: "name", value: reyloTextHeld(100, false, "characters", &r.Name)},
 		{name: "bio", value: r.Bio, null: true},
 		{name: "role", value: reyloLabelOrNull(r.Role), absent: r.Role == nil},
 		{name: "active", value: r.Active, absent: r.Active == nil},

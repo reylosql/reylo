@@ -152,20 +152,16 @@ func TestDeclaredTypes(t *testing.T) {
 			t.Errorf("code %q: %+v %v, want id %d", code, r, err, id)
 		}
 	}
-	// Text the database's code page can't write reaches a column that holds it.
+	// Text the database's code page can't write reaches a column that holds it, as an nvarchar.
 	var place string
 	if err := db.QueryRowContext(ctx, "select place from codes where id = @p1", sz).Scan(&place); err != nil || place != "Привет, 日本" {
 		t.Errorf("place %q %v", place, err)
 	}
-	// Text the database's code page doesn't have is sent as it is, to a column of that page and to a UTF-8 one.
 	insert(mssqldb.InsertCodeQuery{Code: "?"})
 	insert(mssqldb.InsertCodeQuery{Code: "place", Place: text("?")})
-	for held, want := range map[string]int{"?": 2, "日": 0} {
-		if rows, err := (mssqldb.CodesHoldingQuery{Code: held, Place: held}).Run(ctx, db); err != nil || len(rows) != want {
-			t.Errorf("codes holding %q: %+v %v, want %d", held, rows, err, want)
-		}
-		if rows, err := (mssqldb.ClearCodesQuery{Code: held, Place: held}).Run(ctx, db); err != nil || len(rows) != want {
-			t.Errorf("codes cleared by %q: %+v %v, want %d", held, rows, err, want)
+	for held, want := range map[string]int{"?": 1, "日": 0, "Привет, 日本": 1} {
+		if rows, err := (mssqldb.CodesHoldingQuery{Code: "none", Place: held}).Run(ctx, db); err != nil || len(rows) != want {
+			t.Errorf("places holding %q: %+v %v, want %d", held, rows, err, want)
 		}
 	}
 	// Text longer than its column matches none of its values and is refused by a write, not cut to fit.

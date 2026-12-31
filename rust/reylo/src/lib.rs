@@ -34,6 +34,9 @@ mod pg_binary;
 mod pg_codecs;
 #[cfg(feature = "postgres")]
 mod row_order;
+mod finite;
+mod json;
+mod json_schema;
 #[cfg(feature = "mysql")]
 mod mysql_types;
 #[cfg(all(feature = "postgres", feature = "pgvector"))]
@@ -43,8 +46,10 @@ mod network;
 #[cfg(feature = "jiff")]
 mod jiff_codec;
 mod fit;
+mod nested;
 pub use enums::{Covers, Enum, EnumId, HasLabel, HasLabels, Label, Labels, UnexpectedRow};
 pub use exact::Exact;
+pub use nested::Nested;
 
 #[cfg(all(feature = "sqlx_0_9", feature = "sqlx_0_8"))]
 compile_error!("reylo's sqlx_0_9 and sqlx_0_8 features are both on: turn on the one of the sqlx the crate runs on, with `default-features = false` for sqlx_0_8");
@@ -56,9 +61,8 @@ compile_error!("reylo's sqlite feature runs on sqlx 0.9 alone: sqlx 0.8's SQLite
 // What the expansion names, so that a crate needs no dependency of its own on them.
 pub use serde;
 pub use serde_json;
-/// The sqlx the crate runs on, with the query macros that run on it: `reylo::sqlx::query!` and
-/// `#[reylo::sqlx::sql]`, which stand in for sqlx's own `query!` here. `reylo::query!` and
-/// `#[reylo::sql]` are the same two macros.
+/// The sqlx the crate runs on. Its `query!` here is `reylo::query!`, not sqlx's own, and `#[reylo::sqlx::sql]`
+/// is `#[reylo::sql]`.
 pub mod sqlx {
     #[cfg(feature = "macros")]
     pub use reylo_macros::{query, sql};
@@ -83,7 +87,9 @@ pub mod __private {
     pub use crate::document;
     pub use futures_core::stream::BoxStream;
     pub use crate::fit::{fit_member, fit_param, Fit, Fitted, Limit};
-    pub use crate::structured::{json_member, json_text, mysql_wire, own_rows, Insert, pg_f32_vector, pg_json_array_wire, pg_wire, set_of_labels, sqlite_wire, JsonText, MysqlWire, PgJsonArray, PgWire, Rule, SetText, SqliteWire, Wire};
+    pub use crate::json_schema::{checked, written, Checked, JsonSchema};
+    pub use crate::structured::{given, held_rows, Form, json_member, json_rest, json_text, mysql_wire, Insert, pg_f32_vector, pg_json_array_wire, pg_wire, set_of_labels, sqlite_wire, JsonText, MysqlWire, PgJsonArray, PgWire, Rule, SetText, SqliteWire, Wire};
+    pub use crate::nested::{even, nest, nest_ref, whole_arrays};
     #[cfg(feature = "postgres")]
     pub use crate::structured::{
         pg_hex_wire, pg_int2vector_wire, pg_multirange_wire, pg_oidvector_wire, PgHexWire, PgInt2VectorWire, PgMultirangeWire, PgOidVectorWire, PgRangeText,
@@ -100,6 +106,8 @@ pub mod __private {
     };
     #[cfg(feature = "postgres")]
     pub use crate::row_order::{read_row, PgFields};
+    #[cfg(feature = "postgres")]
+    pub use crate::nested::{BindNested, PgNested, PgOptNested};
     #[cfg(feature = "mysql")]
     pub use crate::mysql_types::{MySqlGeometry, MySqlVector, MySqlVectorCodec, Sqlx09Only};
     #[cfg(all(feature = "postgres", feature = "pgvector"))]

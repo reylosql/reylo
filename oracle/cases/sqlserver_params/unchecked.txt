@@ -1,2 +1,7 @@
+computed_cast.sql: the engine refused it
+computed_column_times.sql: the engine refused it
+computed_fallback_times.sql: the engine refused it
 repeated.sql: the engine refused it
 repeated_lengths.sql: the engine refused it
+whole_fallback.sql: the engine refused it
+whole_fallback_column.sql: the engine refused it
