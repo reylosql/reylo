@@ -1,5 +1,5 @@
 # Written by run.sh: the statements copied from ../internal/gen/testdata, the code generated for
-# them, the launcher, SQLite's database, and the module file of the oldest pgx.
+# them, the launcher, SQLite's database, and the module file of the oldest drivers.
 /alone/
 /pgdb/
 /pgcodecs/
@@ -20,3 +20,4 @@
 /setup.env
 /oldest.mod
 /oldest.sum
+/matrixdb/

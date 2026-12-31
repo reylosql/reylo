@@ -2,6 +2,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { readFileSync } from "node:fs";
 import { Decimal } from "decimal.js";
+import * as inet from "ip-address";
 import { planOf, type Codecs } from "../src/codecs.ts";
 import type { Dialect, QueryDefinition } from "../src/definition.ts";
 import { engine } from "../src/engine.ts";
@@ -12,7 +13,7 @@ import { MODULE } from "../src/query-internals.ts";
 import { jsonNumbers } from "../src/render.ts";
 import type { Bound, Read, Statement, Write } from "../src/statement.ts";
 import { columnKind } from "../src/values.ts";
-import { array, checked, enumOf, field, lite, my, oneOf, pg, record } from "./descriptors.ts";
+import { array, built, checked, enumOf, field, lite, my, oneOf, pg, record } from "./descriptors.ts";
 import { columnsOf, inputOf, type Case, type Column, type Param } from "./emitted.ts";
 import { handWritten, ROOT } from "./helpers.ts";
 
@@ -24,7 +25,7 @@ import { handWritten, ROOT } from "./helpers.ts";
 /** The query of the module the engine writes for `m`, imported, and the module's text. */
 async function imported(m: ModuleInput) {
   const { code } = await (await engine("postgres")).emit(m);
-  const source = code.replace(`"reylo/module"`, JSON.stringify(new URL("src/module.ts", `file://${ROOT}/`).href)).replace(`"decimal.js"`, JSON.stringify(import.meta.resolve("decimal.js")));
+  const source = code.replace(`"reylo/module"`, JSON.stringify(new URL("src/module.ts", `file://${ROOT}/`).href)).replace(/(?<=from )"(decimal\.js|ip-address)"/g, (_, library) => JSON.stringify(import.meta.resolve(library)));
   const module: { readonly raw: string; readonly default: Query<any, any, "many", "sqlite"> & { readonly [MODULE]: Statement } } = await import(`data:text/javascript,${encodeURIComponent(source)}`);
   return { code, module, query: module.default };
 }
@@ -40,7 +41,7 @@ function byHand(m: ModuleInput): Statement {
     dialect, sql: m.raw, text: compiledText(m), order: analysis.rewritten.order, params: m.params, marks: m.marks, source: m.source, sqlcommenter: m.sqlcommenter, nestedArrays: m.allowNestedArrays,
     columns: columns.map((c) => [c.name, columnKind(c.type, dialect), ...(dialect === "clickhouse" ? [c.described] : c.delimiter ? [c.delimiter] : [])]),
     nonFinite: columns.map((c) => jsonNumbers(c.type, dialect, codecs) ?? null),
-    codecs: plans, libraries: { decimal: Decimal },
+    codecs: plans, libraries: { decimal: Decimal, inet },
     inputs: Object.fromEntries(params.map(({ name, nullable, bind_length, ...p }) => [name, { ...p, ...given("bindLength", bind_length), nullable: nullable === true, ...given("codec", planOf(p.type, dialect, codecs, true)) }])),
     cardinality: ({ none: "none", one: "one", at_most_one: "maybeOne", many: "many" } as Record<string, string>)[analysis.cardinality], readOnly: analysis.readOnly,
     ...given("key", analysis.key), ...given("ordered", analysis.ordered), ...given("outer", analysis.outer), ...given("value", analysis.value), ...given("structured", analysis.structured), ...given("sqlMode", analysis.sqlMode),
@@ -133,6 +134,21 @@ const POSTGRES = [
 ];
 const arraysOf = (types: EngineType[]) => types.filter((t) => t.kind !== "unknown" && t.kind !== "union").map((t) => array(t, true, `_${(t as { label?: string }).label ?? "of"}`));
 
+/** A document a statement builds of a value of each type, read alone and beside every other. */
+const documentsOf = (types: EngineType[]) => {
+  const whole = built(record(types.map((type, i) => field(`v${i}`, type))));
+  return [whole, ...types.map((type) => built(type)), built(array(oneOf(...types.slice(0, 2)), false))];
+};
+/** What a database may write in one, by the place each stands at, and alone. */
+const writtenIn = (types: EngineType[]) => [...TEXTS, ...TEXTS.map((text) => JSON.stringify(text)), ...TEXTS.flatMap((text) => [JSON.stringify(Object.fromEntries(types.map((_, i) => [`v${i}`, text])))]), ...["1", "0", "true", "null", "1.50", "9007199254740993"].map((v) => `{${types.map((_, i) => `"v${i}": ${v}`).join(", ")}}`)];
+
+test("a document's values are read alike in both, each by its own type's reader, with codecs and without", async () => {
+  const every = { decimal: "decimal.js", bytes: "string", date: "Temporal.PlainDate", time: "Temporal.PlainTime", datetime: "Temporal.PlainDateTime", instant: "Temporal.Instant", zoned_datetime: "Temporal.ZonedDateTime", duration: "Temporal.Duration", set: "Array", vector: "TypedArray", geometry: "GeoJSON" } as Codecs;
+  for (const [dialect, types] of [["postgres", POSTGRES], ["mysql", MYSQL], ["sqlite", SQLITE], ["sqlserver", SQLSERVER]] as const) {
+    for (const codecs of [{}, every]) await agree({ dialect, columns: columnsOf(documentsOf([...types])), params: [], codecs, ...(dialect === "mysql" && { analysis: { sqlMode: { backslashEscapes: false, ansiQuotes: false } } }) }, writtenIn([...types]));
+  }
+});
+
 test("Postgres: each type's reader and writer are the ones a query defined by hand gets, alone, in an array and in an array of a domain over one", async () => {
   for (const types of [POSTGRES, arraysOf(POSTGRES), arraysOf(arraysOf(POSTGRES))]) {
     for (const allowNestedArrays of [false, true]) await agree({ dialect: "postgres", columns: columnsOf(types), params: paramsOf(types), allowNestedArrays });
@@ -165,6 +181,11 @@ test("MySQL, SQLite and SQL Server: each type's reader and writer are the ones a
   await agree({ dialect: "sqlite", columns: columnsOf(["integer", "text"].map(lite)), params: [] });
   await agree({ dialect: "sqlite", columns: [], params: [], analysis: { cardinality: "none" } });
   await agree({ dialect: "sqlserver", columns: columnsOf(SQLSERVER), params: paramsOf(SQLSERVER).map((p) => ((p.type as { label?: string }).label === "nvarchar" ? { ...p, bindLength: 7 } : p)) });
+  // A time held to its type, as in a result's own expression.
+  const times = SQLSERVER.filter((t) => /time/.test((t as { label?: string }).label ?? ""));
+  assert.ok(times.length >= 3);
+  await agree({ dialect: "sqlserver", columns: columnsOf(times), params: paramsOf(times).map((p) => ({ ...p, bindLength: 3 })) });
+  await agree({ dialect: "sqlserver", columns: columnsOf(times), params: paramsOf(times).map((p) => ({ ...p, cast: "datetime2(3)", bindLength: 3 })) });
 });
 
 test("a parameter used twice, before another of its own type, is declared and bound alike in both, on every database", async () => {
@@ -219,11 +240,14 @@ test("each union of JSON alternatives is read alike in both, key by key and posi
   type Union = { dialect: Dialect; codecs: Codecs; type: EngineType };
   const unions: Union[] = JSON.parse(readFileSync(new URL("./json-union-plans.json", import.meta.url), "utf8"));
   const alike = Map.groupBy(unions, (u) => `${u.dialect} ${JSON.stringify(u.codecs)}`);
-  // Documents of the keys and the places those unions name, each number one that a wrong reader rounds.
-  const numbers = ["9007199254740993", "1234567890123456.123456789012", "2", `"NaN"`, "null"];
+  // Documents of the keys and the places those unions name, each number one that a wrong reader rounds, and
+  // text a vector and a range each write, and bytes.
+  const numbers = ["9007199254740993", "1234567890123456.123456789012", "2", `"NaN"`, "null", `"[1,2]"`, `"AP8="`];
+  const keysOf = (of: any): string[] => (of === null || typeof of !== "object" ? [] : [...(Array.isArray(of.fields) ? of.fields.map((f: any) => f.name) : []), ...Object.keys(of.properties ?? {}), ...Object.values(of).flatMap(keysOf)]);
+  assert.ok(new Set(unions.flatMap((u) => keysOf(u.type))).size > 90);
   const documents = unions.flatMap(({ type }) => {
-    const keys = [...new Set([...JSON.stringify(type).matchAll(/"(\w+)":\{(?="|\})/g)].map((m) => m[1]!))].filter((k) => !["schema", "items", "properties", "additionalProperties"].includes(k));
-    return numbers.flatMap((n) => [`[${n}, [${n}]]`, `[[[${n}]], ["a"]]`, `{"k": ${n}}`, ...keys.flatMap((k) => [`{"${k}": ${n}}`, `[{"${k}": ${n}}, {"${k}": [${n}]}]`, `[{"${k}": {"${k}": ${n}}}]`, `[{"${k}": 2}, [2, ${n}], ${n}]`, `{"${k}": [[${n}], {"${k}": ${n}}]}`])]);
+    const keys = [...new Set(keysOf(type))];
+    return numbers.flatMap((n) => [`[${n}, [${n}]]`, `[[[${n}]], ["a"]]`, `{"k": ${n}}`, ...keys.map((key) => JSON.stringify(key)).flatMap((k) => [`{${k}: ${n}}`, `[{${k}: ${n}}, {${k}: [${n}]}]`, `[{${k}: {${k}: ${n}}}]`, `[{${k}: 2}, [2, ${n}], ${n}]`, `{${k}: [[${n}], {${k}: ${n}}]}`])]);
   });
   for (const of of alike.values()) await agree({ dialect: of[0]!.dialect, codecs: of[0]!.codecs, columns: columnsOf(of.map((u) => u.type)), params: [] }, [...new Set(documents)]);
 });

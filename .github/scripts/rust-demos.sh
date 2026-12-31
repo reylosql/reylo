@@ -184,6 +184,14 @@ grep -q 'get_user.sql changed after its module was written' "${RUNNER_TEMP:-/tmp
 mv "${RUNNER_TEMP:-/tmp}/get_user.sql" "$query"
 echo '::endgroup::'
 
+echo '::group::examples/rust, the project the docs point to'
+# On the workspace's own versions, since the example commits no lockfile.
+psql "$pg" -v ON_ERROR_STOP=1 -q -c 'drop database if exists rust_example' -c 'create database rust_example'
+psql "$server/rust_example" -v ON_ERROR_STOP=1 -q -f examples/rust/setup.sql
+cp Cargo.lock examples/rust/Cargo.lock
+for run in run test; do DATABASE_URL="$server/rust_example" cargo "$run" -q --manifest-path examples/rust/Cargo.toml; done
+echo '::endgroup::'
+
 echo '::group::a refused statement fails the build where it is written'
 # The macro's error names the line and column inside the string, since rustc underlines the whole string.
 queries=rust/demo-reylo/src/queries.rs
@@ -233,6 +241,7 @@ fn inline_errors(id: i64) {
     let _ = reylo::query!("select name from users where id = $1 or id = $3", 1, 2, 3);
     let _ = reylo::query!("select name from users where id = $1 or id = $2", 1, other = 2);
     let _ = reylo::query!("update extras set addrs = :addrs where id = 1");
+    let _ = reylo::query!("select r.id from :ids::rows(id int) as r");
     let _ = reylo::query!("select name from users where id = :user.id");
 }
 #[reylo::sql("select name from users where id = :user.id")]
@@ -248,7 +257,8 @@ jq -es '
   [.[] | select(.reason == "compiler-message") | .message | select(.level == "error")] as $errors |
   any($errors[]; .message | contains("Named and positional parameters cannot be mixed")) and
   any($errors[]; .message | contains("could not determine data type of parameter $2")) and
-  any($errors[]; .message | contains("use `#[reylo::sqlx::sql]` for the structured parameter `addrs`")) and
+  any($errors[]; .message | contains("use `#[reylo::sql]` for the structured parameter `ids`")) and
+  any($errors[]; .message | contains("The parameter :addrs is a row value of public.mailing_address[], which Postgres reads by position") and contains("from :input::row(addrs public.mailing_address[]) as input")) and
   any($errors[]; .message | contains("use a simple placeholder such as `:id` and pass `id = user.id`")) and
   any($errors[]; .message | contains("use a simple placeholder such as `:id` and set `id: user.id` in `Query`")) and
   ([$errors[] | select(.code.code == "E0308" or (.message | contains("column \"nme\" does not exist (42703)") or contains("omit the argument") or contains("without a name"))) |
@@ -315,16 +325,6 @@ mv "${RUNNER_TEMP:-/tmp}/queries.rs" "$queries"
 cat "${RUNNER_TEMP:-/tmp}/pg_mr.log"
 [ "$refused" -ne 0 ] || { echo '::error::demo-reylo compiled with direct int4multirange column'; exit 1; }
 grep -q "pg_type.typtype = 'm'" "${RUNNER_TEMP:-/tmp}/pg_mr.log" || { echo '::error::pg_multirange_col failed for another reason'; exit 1; }
-# On MySQL, `?` optional defaults in `::rows(…)` require per-call SQL rewriting and are refused clearly.
-mysql_main=rust/demo-mysql/src/main.rs
-cp "$mysql_main" "${RUNNER_TEMP:-/tmp}/mysql-main.rs"
-printf '\n#[reylo::sql("insert into users :u::rows(id bigint unsigned not null, name varchar(50) not null, status? enum(\x27new\x27, \x27gone\x27) not null)")]\nmod mysql_optional_default {}\n' >> "$mysql_main"
-refused=0
-DATABASE_URL="$mysql/rust_demo" cargo check -q -p demo-mysql --features live 2> "${RUNNER_TEMP:-/tmp}/mysql_opt.log" || refused=$?
-mv "${RUNNER_TEMP:-/tmp}/mysql-main.rs" "$mysql_main"
-cat "${RUNNER_TEMP:-/tmp}/mysql_opt.log"
-[ "$refused" -ne 0 ] || { echo '::error::demo-mysql compiled with ? optional default in ::rows'; exit 1; }
-grep -q 'on MySQL needs the statement written again for each call' "${RUNNER_TEMP:-/tmp}/mysql_opt.log" || { echo '::error::mysql_optional_default failed for another reason'; exit 1; }
 echo '::endgroup::'
 
 echo '::group::a field of the crate'"'"'s own row in a type its column does not convert into fails to compile'
@@ -362,6 +362,7 @@ pub mod narrow_user {
 EOF
 # A column of bytes or text is read into a Uuid and into nothing else it doesn't convert into: a type
 # with a fallible conversion, as an i32 from a BIGINT, fails to compile, not to run.
+mysql_main=rust/demo-mysql/src/main.rs
 row_refuses bytes_into_text demo-mysql "$mysql/rust_demo" "$mysql_main" 'the column `id` reads as `Vec<u8>`, which doesn'"'"'t convert into `(std::string::)?String`' <<'EOF'
 #[reylo::sql("select id from sessions")]
 mod session_text {
@@ -375,7 +376,7 @@ mod user_ids {
 }
 EOF
 # A shape's braces must not keep rustc from substituting the field's type.
-row_refuses json_into_plain demo-sqlite sqlite:demo.db rust/demo-sqlite/src/main.rs 'the column `profile` is json \{ id: int64 \}, which doesn'"'"'t convert into `(std::string::)?String`' <<'EOF'
+row_refuses json_into_plain demo-sqlite sqlite:demo.db rust/demo-sqlite/src/main.rs 'the column `profile` is json \{ id: INTEGER \}, which doesn'"'"'t convert into `(std::string::)?String`' <<'EOF'
 #[reylo::sql("select json_object('id', id) as profile from users")]
 mod plain_profile {
     pub struct Row { pub profile: String }

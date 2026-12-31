@@ -1,0 +1,1 @@
+select json_array(price, doc absent on null) as list, case when id > 1 then to_jsonb(price) else doc end as either from (values (1, 123456789012345678.90::numeric(20,2), '{"a": 1}'::jsonb), (2, 1.50, null)) t(id, price, doc)

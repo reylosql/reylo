@@ -21,12 +21,12 @@ key_default_name_operator.sql: many () -> { ?column?: int4?, count: int8 } !! re
 key_function_notation_key.sql: many () -> { x: int4?, count: int8 }
 key_function_notation_renamed.sql: many () -> { aa: int4?, count: int8 }
 key_function_notation_target.sql: many () -> { x: int4?, count: int8 }
-key_function_own_name.sql: many () -> { k: text(¬NUL)?, n: int8, j: json { k: string? }? }
-key_function_two_names.sql: many () -> { n: int4?, l: int4?[]?, j: json { n: int32? }? }
+key_function_own_name.sql: many () -> { k: text(¬NUL)?, n: int8, j: json { k: text(¬NUL)? }? }
+key_function_two_names.sql: many () -> { n: int4?, l: int4?[]?, j: json { n: int4? }? }
 key_function_two_names_joined.sql: many () -> { a: int4?, n: int4? }
 key_function_two_names_kept.sql: many () -> { n: int4, k: int4? }
 key_function_two_names_reversed.sql: many () -> { n: int4?, m: int4? }
-key_function_two_names_subquery.sql: one () -> { ns: int4?[], j: json int32?[] }
+key_function_two_names_subquery.sql: one () -> { ns: int4?[], j: json int4?[] }
 key_in_array_subquery.sql: many () -> { arr: int4?[]? }
 key_position_past_star.sql: many () -> { id: int4?, a: int4?, b: int4?, s: text(¬NUL)?, arr: int4?[]? }
 key_qualified_function.sql: many () -> { l: text(¬NUL)? }

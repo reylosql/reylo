@@ -14,7 +14,7 @@ import (
 	"time"
 
 	"cloud.google.com/go/civil"
-	_ "github.com/go-sql-driver/mysql"
+	driver "github.com/go-sql-driver/mysql"
 	"github.com/shopspring/decimal"
 
 	"github.com/reylosql/reylo/go/e2e/dsn"
@@ -91,10 +91,10 @@ func mysqlRun(t *testing.T, dsn string) {
 		j, _ := json.Marshal(p2)
 		t.Fatalf("profile b: %s %v", j, err)
 	}
-	// Inside a document, each value is the JSON MySQL writes there: a TIME's text there is MySQL's own,
-	// which keeps no more than a day of it (-838:59:59 is "-06:59:59.000000").
+	// Inside a document, each value has its column's type, though MySQL before 9.5 writes a TIME's hours
+	// modulo 32 there (-838:59:59 is "-06:59:59.000000").
 	j, err := mysqldb.JSONValuesQuery{ID: list[0].ID}.Run(ctx, db)
-	if err != nil || j.Doc.Balance != "12.50" || *j.Doc.Tags != "a,c" || j.Doc.Avatar == nil || *j.Doc.Score != 1.5 || j.Doc.Wake == nil || j.Doc.Created == "" {
+	if err != nil || j.Doc.Balance != "12.50" || len(j.Doc.Tags) != 2 || j.Doc.Tags[1] != mysqldb.JSONValuesTagC || !bytes.Equal(j.Doc.Avatar, []byte{0, 255}) || *j.Doc.Score != 1.5 || j.Doc.Wake == nil || !j.Doc.Created.Equal(a.CreatedAt) {
 		b, _ := json.Marshal(j)
 		t.Fatalf("json values %s %v", b, err)
 	}
@@ -121,6 +121,12 @@ func mysqlRun(t *testing.T, dsn string) {
 		t.Fatal(err)
 	} else if n, err := (mysqldb.InsertEventsQuery{Events: []mysqldb.InsertEventsEvent{{Payload: e.Payload}}}).Run(ctx, db); err != nil || n != 1 {
 		t.Fatalf("insert events: %d %v", n, err)
+	}
+	// A key with a field of its own is given there or nowhere, whether or not the field is set.
+	twice := mysqldb.InsertEventsEvent{}
+	twice.Payload.Kind, twice.Payload.AdditionalProperties = mysqldb.EventPayloadKindKey, map[string]json.RawMessage{"x": json.RawMessage(`"seven"`)}
+	if _, err := (mysqldb.InsertEventsQuery{Events: []mysqldb.InsertEventsEvent{twice}}).Run(ctx, db); err == nil || !strings.Contains(err.Error(), `AdditionalProperties holds the key "x", which has a field of its own`) {
+		t.Fatalf("a key given beside its field: %v", err)
 	}
 	var same bool
 	if err := db.QueryRowContext(ctx, "select a.payload = b.payload and a.payload = c.payload from events a, events b, events c where a.id = 1 and b.id = 2 and c.id = 3").Scan(&same); err != nil || !same {
@@ -221,6 +227,61 @@ func mysqlRun(t *testing.T, dsn string) {
 func TestMySQL(t *testing.T) { mysqlRun(t, dsn.MySQL(os.Getenv("MYSQL_URL"), "")) }
 func TestMySQLParseTime(t *testing.T) {
 	mysqlRun(t, dsn.MySQL(os.Getenv("MYSQL_URL"), "parseTime=true"))
+}
+
+// Writing the parameters into the statement's text, as a program behind a proxy that prepares nothing does.
+func TestMySQLInterpolated(t *testing.T) {
+	mysqlRun(t, dsn.MySQL(os.Getenv("MYSQL_URL"), "interpolateParams=true"))
+}
+
+// TestErrors is the errors a program tells apart: a row more than a statement can return, the database's own, and
+// a context's.
+func TestErrors(t *testing.T) {
+	ctx := t.Context()
+	db, err := sql.Open("mysql", dsn.MySQL(os.Getenv("MYSQL_URL"), ""))
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer db.Close()
+	conn, err := db.Conn(ctx)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer conn.Close()
+	if _, err := (mysqldb.InsertUserQuery{Email: "e@x", Name: "E", Role: mysqldb.InsertUserRoleAdmin, Balance: "1"}).Run(ctx, conn); err != nil {
+		t.Fatal(err)
+	}
+	defer db.Exec("delete from users where email = 'e@x'")
+	list, err := mysqldb.ListUsersQuery{}.Run(ctx, conn)
+	if err != nil || len(list) == 0 {
+		t.Fatal(list, err)
+	}
+	_, err = mysqldb.InsertUserQuery{Email: "e@x", Name: "E", Role: mysqldb.InsertUserRoleAdmin, Balance: "1"}.Run(ctx, conn)
+	if own := (*driver.MySQLError)(nil); !errors.As(err, &own) || own.Number != 1062 {
+		t.Errorf("an email twice: %v", err)
+	}
+	// A TINYINT(1) holds any number of its width, and only 1 and 0 are truth values.
+	if _, err := conn.ExecContext(ctx, "update users set active = 5 where id = ?", list[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := (mysqldb.GetUserQuery{ID: list[0].ID}).Run(ctx, conn); err == nil || !strings.Contains(err.Error(), `"active"`) {
+		t.Errorf("an active of 5 read as %+v %v", r, err)
+	}
+	if _, err := conn.ExecContext(ctx, "update users set active = 1 where id = ?", list[0].ID); err != nil {
+		t.Fatal(err)
+	}
+	// A temporary table hides the one of its name, and has no key.
+	if _, err := conn.ExecContext(ctx, "create temporary table users as select u.* from users u, (select 1 union all select 2) twice"); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := (mysqldb.GetUserQuery{ID: list[0].ID}).Run(ctx, conn); !errors.Is(err, mysqldb.ErrTooManyRows) {
+		t.Errorf("two rows read as %+v %v", r, err)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := (mysqldb.CountUsersQuery{}).Run(canceled, conn); !errors.Is(err, context.Canceled) {
+		t.Errorf("canceled: %v", err)
+	}
 }
 
 // TestJSONInt reads each form a JSON document writes an integer in, and refuses a number that is none.
@@ -375,7 +436,7 @@ func TestBits(t *testing.T) {
 				t.Errorf("%+v was stored otherwise as a row's member %v", r, err)
 			}
 		}
-		// Bits the statement computes are of no known number.
+		// The largest of a BIT is a number once the statement makes the column one.
 		if r, err := (mysqldb.SwitchesMostQuery{}).Run(ctx, db); err != nil || *r.Lit != 1 || r.Mask != 0xaaa || *r.Most != 0xaaa {
 			t.Errorf("read %+v %v", r, err)
 		}

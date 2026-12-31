@@ -225,7 +225,7 @@ test("Postgres: dropping a test database lets the last client disconnect without
 });
 
 test("Postgres: where the role or the database sets another DateStyle than ISO, a statement that returns a date is an error before it runs", { skip: pgLive }, async () => {
-  const { url, sql, drop } = await postgresDatabase("reylo_datestyle", "create table orders (id int primary key, ships_on date not null, placed_at timestamptz not null, days date[] not null)");
+  const { url, sql, drop } = await postgresDatabase("reylo_datestyle", "create table orders (id int primary key, ships_on date not null, placed_at timestamptz not null, days date[] not null, open tstzrange not null)");
   try {
     await sql.unsafe(`alter database ${new URL(url).pathname.slice(1)} set datestyle = 'SQL, DMY'`);
     const diagnostics = async (at: string, statement: string) => {
@@ -241,7 +241,9 @@ test("Postgres: where the role or the database sets another DateStyle than ISO, 
     assert.match(dated[0]![1], /^Column "ships_on" holds a date or a time, which this database writes in the SQL style \(its DateStyle is SQL, DMY, set on the role, the database or the server\) and \.run\(\) reads in the ISO style alone: set it to ISO, /);
     // Inside an array too; not inside JSON, which is ISO's text under every style, and not where no date is returned.
     assert.deepEqual((await diagnostics(url, "select days from orders")).map(([code]) => code), [24]);
-    assert.deepEqual(await diagnostics(url, "select to_jsonb(o) as o, placed_at::text as written from orders o"), []);
+    assert.deepEqual(await diagnostics(url, "select to_jsonb(o) - 'open' as o, placed_at::text as written from orders o"), []);
+    // A range is its text there too, in the session's style.
+    assert.deepEqual((await diagnostics(url, "select jsonb_agg(jsonb_build_object('open', open)) as doc from orders")).map(([code]) => code), [24]);
     assert.deepEqual(await diagnostics(url, "select id from orders"), []);
     // The style the URL sets is the session's, as the message says.
     assert.deepEqual(await diagnostics(`${url}?options=-c%20datestyle%3DISO`, "select id, ships_on from orders"), []);

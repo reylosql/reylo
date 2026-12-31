@@ -21,12 +21,16 @@ pub(crate) use declared::{path_set, quote_ident};
 /// Rewrites the create statements of `schema`, which `read` read from the database `db` is
 /// connected to, from the text `sql` declared each object with: `sql` is the file that built that
 /// database (`schema.sql`), and its unqualified names resolve through the search_path `db` has.
-/// An object the file's text cannot be matched to keeps the server's rendering.
-pub async fn declare(db: &mut Db, schema: &mut Schema, sql: &str) -> Result<(), Error> {
+/// An object the file's text cannot be matched to keeps the server's rendering. `from` is what the
+/// plan to `schema` starts from, where it is known: where the two hold a schema that could take a
+/// name with none ([`bare_schema`]), the file's text is taken with each name's schema.
+pub async fn declare(db: &mut Db, schema: &mut Schema, sql: &str, from: Option<&Schema>) -> Result<(), Error> {
     let rows = db.rows("select format('%s', array_to_json(current_schemas(false))) as path").await?;
     let path: Vec<String> = rows.first().and_then(|r| serde_json::from_str(r.text("path")).ok()).unwrap_or_default();
     let grammar = if db.is_dsql() { crate::dsql::as_postgres(sql).into() } else { std::borrow::Cow::Borrowed(sql) };
-    let found = declared::read(schema, sql, &grammar, &path);
+    let project: Vec<&Schema> = from.into_iter().chain([&*schema]).collect();
+    let in_full = if bare_schema(db, &project).await?.is_empty() { Some(builtin_names(db).await?) } else { None };
+    let found = declared::read(schema, sql, &grammar, &path, in_full.as_ref());
     declared::apply(schema, &found);
     if db.is_dsql() {
         add_needs(schema, found.needs);
@@ -56,67 +60,107 @@ fn add_needs(schema: &mut Schema, needs: BTreeMap<String, BTreeSet<String>>) {
     }
 }
 
-/// Writes `statements` as a person writes `schema.sql`: words in lowercase, and names in the first
-/// schema of the search_path `db` has without their schema, as they resolve to it there. The
-/// server's renderings are read under an empty search_path, so they qualify every name and
-/// uppercase their keywords. Both changes keep a statement's meaning: an unquoted word's case means
-/// nothing to Postgres (a name that needs its case is quoted), and a name keeps its schema where
-/// pg_catalog, which every search_path reads first, has a relation, type or function of that name.
-/// Strings, dollar-quoted bodies, quoted names and comments keep their text, and so do comment
-/// lines and the statements in `verbatim`, which `schema.sql` wrote.
-pub async fn style_statements(db: &mut Db, statements: &mut [String], verbatim: &BTreeSet<String>) -> Result<(), Error> {
-    let first = first_schema(db).await?;
+/// Writes `statements`, of the plan from `from` to `to`, as a person writes `schema.sql`: words in
+/// lowercase, and the names in one schema without it, where they can mean no other
+/// ([`bare_schema`]). The server's renderings are read under an empty search_path, so they qualify
+/// every name and uppercase their keywords. Both changes keep a statement's meaning: an unquoted
+/// word's case means nothing to Postgres (a name that needs its case is quoted), and a name keeps
+/// its schema where pg_catalog, which every search_path reads first, has a relation, type or
+/// function of that name. Strings, dollar-quoted bodies, quoted names and comments keep their text,
+/// and so do comment lines and the statements in `to.verbatim`, which `schema.sql` wrote.
+pub async fn style_statements(db: &mut Db, statements: &mut [String], from: &Schema, to: &Schema) -> Result<(), Error> {
+    let first = bare_schema(db, &[from, to]).await?;
     let builtin = builtin_names(db).await?;
     for s in statements.iter_mut() {
-        if !s.starts_with("--") && !verbatim.contains(s.as_str()) {
+        if !s.starts_with("--") && !to.verbatim.contains(s.as_str()) {
             *s = styled(s, &first, &builtin);
         }
     }
     Ok(())
 }
 
-/// A plan written as `style_statements` writes statements, its comments naming what it loses or
-/// renames without the schema its statements leave out.
-pub async fn style(db: &mut Db, plan: &mut super::Plan, verbatim: &BTreeSet<String>) -> Result<(), Error> {
-    style_statements(db, &mut plan.statements, verbatim).await?;
-    let first = first_schema(db).await?;
-    if first.is_empty() {
-        return Ok(());
-    }
-    let qualified = format!(" {first}.");
-    for loss in plan.losses.iter_mut().chain(plan.renames.iter_mut().map(|(old, _, _)| old)).chain(plan.narrowings.iter_mut().map(|(id, _)| id)).chain(plan.pairs.iter_mut().map(|(old, _, _, _)| old)) {
-        *loss = loss.replacen(&qualified, " ", 1);
+/// The plan from `from` to `to` written as `style_statements` writes statements, its comments naming
+/// what it loses or renames as its statements name it.
+pub async fn style(db: &mut Db, plan: &mut super::Plan, from: &Schema, to: &Schema) -> Result<(), Error> {
+    style_statements(db, &mut plan.statements, from, to).await?;
+    let first = bare_schema(db, &[from, to]).await?;
+    let builtin = builtin_names(db).await?;
+    // Every name in full keeps the schema the plan gives it.
+    let qualified = if first.is_empty() { None } else { Some(format!(" {first}.")) };
+    if let Some(qualified) = &qualified {
+        for loss in plan.losses.iter_mut().chain(plan.renames.iter_mut().map(|(old, _, _)| old)).chain(plan.narrowings.iter_mut().map(|(id, _)| id)).chain(plan.pairs.iter_mut().map(|(old, _, _, _)| old)) {
+            *loss = loss.replacen(qualified, " ", 1);
+        }
     }
     // A comment holding SQL (what to write instead of a guessed rename) is written as SQL is.
-    let builtin = builtin_names(db).await?;
     for s in plan.statements.iter_mut().filter(|s| s.starts_with("--")) {
-        *s = match s.strip_prefix("--   ") {
-            Some(sql) => format!("--   {}", styled(sql, &first, &builtin)),
-            None => s.replace(&qualified, " "),
-        };
+        match (s.strip_prefix("--   "), &qualified) {
+            (Some(sql), _) => *s = format!("--   {}", styled(sql, &first, &builtin)),
+            (None, Some(qualified)) => *s = s.replace(qualified, " "),
+            (None, None) => {}
+        }
     }
     Ok(())
 }
 
 /// The names of pg_catalog's relations, types and functions, which an unqualified name could mean.
-async fn builtin_names(db: &mut Db) -> Result<BTreeSet<String>, Error> {
-    Ok(db
+#[derive(Default)]
+struct Builtin {
+    relations: BTreeSet<String>,
+    types: BTreeSet<String>,
+    functions: BTreeSet<String>,
+}
+
+impl Builtin {
+    /// Whether anything there has the name, where what the name is of isn't known.
+    fn contains(&self, name: &str) -> bool {
+        self.relations.contains(name) || self.types.contains(name) || self.functions.contains(name)
+    }
+}
+
+async fn builtin_names(db: &mut Db) -> Result<Builtin, Error> {
+    let mut out = Builtin::default();
+    for r in db
         .rows(
-            "select relname::text as n from pg_class where relnamespace = 'pg_catalog'::regnamespace
-             union select typname::text from pg_type where typnamespace = 'pg_catalog'::regnamespace
-             union select proname::text from pg_proc where pronamespace = 'pg_catalog'::regnamespace",
+            "select 'relation' as kind, relname::text as n from pg_class where relnamespace = 'pg_catalog'::regnamespace
+             union select 'type', typname::text from pg_type where typnamespace = 'pg_catalog'::regnamespace
+             union select 'function', proname::text from pg_proc where pronamespace = 'pg_catalog'::regnamespace",
         )
         .await?
+    {
+        let names = match r.text("kind") {
+            "relation" => &mut out.relations,
+            "type" => &mut out.types,
+            _ => &mut out.functions,
+        };
+        names.insert(r.text("n").to_string());
+    }
+    Ok(out)
+}
+
+/// The schema whose names a plan run on `db` writes without it: the first the search_path finds,
+/// where they are made. Empty where its names take their schema, since another of the project's
+/// schemas (`project`, what the plan goes from and to) may come first where the plan runs: one the
+/// path names ahead of it, which the plan itself may make, or any, where `"$user"` is ahead of it,
+/// which stands for the schema named after whichever role runs it.
+pub async fn bare_schema(db: &mut Db, project: &[&Schema]) -> Result<String, Error> {
+    let first = first_schema(db).await?;
+    let path = db.rows("select current_setting('search_path') as p").await?.first().map(|r| declared::path_names(r.text("p"))).unwrap_or_default();
+    let ahead: Vec<String> = path.into_iter().take_while(|s| *s != first).collect();
+    let taken = project
         .iter()
-        .map(|r| r.text("n").to_string())
-        .collect())
+        .flat_map(|s| s.objects.values())
+        .filter(|o| o.kind == Some(Kind::Schema))
+        .map(|o| unquoted(o.id.trim_start_matches("schema ")))
+        .any(|s| s != first && ahead.iter().any(|a| *a == s || a == "$user"));
+    Ok(if taken { String::new() } else { first })
 }
 
 pub async fn first_schema(db: &mut Db) -> Result<String, Error> {
     Ok(db.rows("select coalesce(current_schema(), '') as s").await?.first().map(|r| r.text("s").to_string()).unwrap_or_default())
 }
 
-fn styled(sql: &str, first: &str, builtin: &BTreeSet<String>) -> String {
+fn styled(sql: &str, first: &str, builtin: &Builtin) -> String {
     use crate::sql::TokenKind::{Quoted, Symbol, Word};
     let tokens = crate::sql::tokenize(sql, Dialect::Postgres);
     // A name as the catalog holds it: a word folded to lowercase, a quoted name unquoted.
@@ -6629,7 +6673,7 @@ mod tests {
             let grammar = crate::dsql::as_postgres(&schema);
             declared.exec(&grammar).await.unwrap();
             let mut target = read(&mut declared).await.unwrap();
-            let found = super::declared::read(&target, &schema, &grammar, &["public".to_string()]);
+            let found = super::declared::read(&target, &schema, &grammar, &["public".to_string()], None);
             super::declared::apply(&mut target, &found);
             add_needs(&mut target, found.needs);
             let mut alterer = PostgresAlterer::read(&mut planned, 160000).await.unwrap();

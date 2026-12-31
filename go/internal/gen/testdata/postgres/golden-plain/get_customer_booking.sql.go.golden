@@ -51,7 +51,7 @@ func (q GetCustomerBookingQuery) Queue(b *pgx.Batch) *Queued[*GetCustomerBooking
 }
 
 func scanGetCustomerBookingRow(row pgx.CollectableRow) (r GetCustomerBookingRow, err error) {
-	if err = reyloScanFields(row, []string{"id", "during", "days", "free", "seats", "price", "extras", "opens"}, &r.ID, reyloScanAs(&r.During, reyloRangeVia("tstzrange", reyloInstantText)), reyloScanAs(&r.Days, reyloOrNil(reyloRangeVia("daterange", reyloDateText))), reyloScanAs(&r.Free, reyloMultirangeVia("nummultirange", reyloExactNumeric)), reyloScanAs(&r.Seats, reyloReadList(reyloAs[*pgtype.Range[int32]]("int4range"))), reyloScanAs(&r.Price, reyloReadMoney(reyloVia("numeric", reyloExactNumeric))), reyloScanAs(&r.Extras, reyloReadList(reyloOrNil(reyloReadMoney(reyloVia("numeric", reyloExactNumeric))))), reyloScanAs(&r.Opens, reyloAs[*string]("text"))); err != nil {
+	if err = reyloScanFields(row, []string{"id", "during", "days", "free", "seats", "price", "extras", "opens"}, &r.ID, reyloScanAs(&r.During, reyloReadRange(reyloVia("timestamptz", reyloInstantText))), reyloScanAs(&r.Days, reyloOrNil(reyloReadRange(reyloVia("date", reyloDateText)))), reyloScanAs(&r.Free, reyloReadMultirange(reyloVia("numeric", reyloExactNumeric))), reyloScanAs(&r.Seats, reyloReadList(reyloAs[*pgtype.Range[int32]]("int4range"))), reyloScanAs(&r.Price, reyloReadMoney(reyloVia("numeric", reyloExactNumeric))), reyloScanAs(&r.Extras, reyloReadList(reyloOrNil(reyloReadMoney(reyloVia("numeric", reyloExactNumeric))))), reyloScanAs(&r.Opens, reyloAs[*string]("text"))); err != nil {
 		err = fmt.Errorf("get_customer_booking.sql: %w", err)
 	}
 	return

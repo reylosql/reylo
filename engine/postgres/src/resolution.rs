@@ -101,6 +101,9 @@ pub struct Overloads {
     opaque: HashMap<(Kind, String), HashSet<usize>>,
     /// The built-in overloads of those names over the common types.
     builtin: HashMap<(Kind, String), Vec<Builtin>>,
+    /// The infix operators of an extension's that answer true or false for every pair of values that are not
+    /// NULL, and NULL beside one that is, by name and argument types ([`Overloads::is_total`]).
+    total: HashSet<(String, [u32; 2])>,
     /// The type a function returns whichever built-in overload of its name a call resolves to.
     returns: HashMap<String, u32>,
     /// Per argument type of a user's overload, the built-in types the server converts to it
@@ -200,6 +203,11 @@ impl Overloads {
                             out.casts.insert(name.to_string(), (target, sources.into_iter().collect()));
                         }
                     }
+                    "total" => {
+                        if let (Some(name), Some([l, r])) = (name, oids(row.get(2)).as_deref()) {
+                            out.total.insert((name.to_string(), [*l, *r]));
+                        }
+                    }
                     "reach" => {
                         if let (Some(target), Some(sources)) = (a, oids(row.get(2))) {
                             out.reach.entry(target).or_default().extend(sources);
@@ -274,6 +282,21 @@ impl Overloads {
             });
         }
         result
+    }
+
+    /// Whether `l op r` is a comparison of an extension's own that is NULL only for a NULL, as citext's
+    /// are: which rows it is true of is the extension's to say, so it settles no value and pins no key.
+    /// The server takes an operator of exactly the operands' types, an untyped one being of the
+    /// other's (`binary_oper_exact`).
+    pub fn is_total(&self, kind: Kind, name: &str, operands: &[Operand]) -> bool {
+        let typed = |o: &Operand| match o {
+            Operand::Is(t) | Operand::Param(Some(t)) => Some(Some(*t)),
+            Operand::Unknown => Some(None),
+            _ => None,
+        };
+        let (Kind::Infix, [l, r]) = (kind, operands) else { return false };
+        let (Some(l), Some(r)) = (typed(l), typed(r)) else { return false };
+        l.or(r).zip(r.or(l)).is_some_and(|(l, r)| self.total.contains(&(name.to_string(), [l, r])))
     }
 
     fn resolve_one(&self, kind: Kind, name: &str, operands: &[Operand]) -> Option<Option<u32>> {

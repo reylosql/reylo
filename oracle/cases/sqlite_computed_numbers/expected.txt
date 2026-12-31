@@ -1,8 +1,15 @@
 abs.sql: many () -> { a: float(11,52)?, b: int64 | float(11,52)?, c: int64, d: float(11,52), e: int64 | float(11,52)?, f: int64 | float(11,52)? }
 arithmetic.sql: many () -> { a: int64 | float(11,52)?, b: int64 | float(11,52)?, c: float(11,52), d: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), e: int64 | float(11,52)?, f: int64 | float(11,52)?, g: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes) }
-coalesce_parameter.sql: many (p: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), q: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)) -> { c: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes) }
+bare_then_cast.sql: many (least: float(11,52)) -> { id: INTEGER }
+cast_rows.sql: many (least: int64 | float(11,52), rows: ({ price: int64 | float(11,52) })[]) -> { price: int64 | float(11,52), least: int64 | float(11,52) }
+cast_then_bare.sql: many (least: float(11,52)) -> { id: INTEGER, least: int64 | float(11,52) }
+casts.sql: many () -> { a: int64 | float(11,52)?, b: int64 | float(11,52)?, c: int64 | float(11,52)?, d: int64 | float(11,52)?, e: int64 | float(11,52), f: int64 | float(11,52), g: json { n: int64 | float(11,52)? } }
+coalesce_column.sql: many (p: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)) -> { c: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes) }
+coalesce_parameter.sql: many (p: float(11,52), q: NUMERIC(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes)) -> { c: float(11,52) }
+column_and_cast.sql: many (v: float(11,52)) -> { id: INTEGER }
 in_json.sql: many () -> { doc: json { n: int64, m: int64 } }
 mixed.sql: many () -> { a: int64, b: int64 | float(11,52), c: int64 | float(11,52), d: int64 | float(11,52) }
 parameter.sql: many (p: float(11,52)) -> { n: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes) }
+returned_beside_cast.sql: many (v: float(11,52)) -> { amount: float(11,52) }
 rounding.sql: many () -> { a: int64, b: int64, c: int64, d: float(11,52), e: int64 | float(11,52)?, f: int64 | float(11,52)?, g: int64 | float(11,52)? }
 sums.sql: one () -> { a: int64 | float(11,52)?, b: int64?, c: float(11,52)?, e: int64 | float(11,52)?, f: int64 | float(11,52)? }

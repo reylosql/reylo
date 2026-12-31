@@ -66,6 +66,8 @@ pub mod engines {
 #[cfg(any(feature = "postgres", feature = "sqlite", feature = "mysql", feature = "clickhouse", feature = "sqlserver"))]
 pub mod clients;
 
+pub mod cache;
+
 pub mod server_errors;
 
 pub mod scans;

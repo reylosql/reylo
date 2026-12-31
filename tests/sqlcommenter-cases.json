@@ -1,0 +1,19 @@
+{
+  "about": "Statements with the comment naming their file, as each language's queries are sent: read by tests/sqlcommenter.test.ts, go/internal/gen/sqlcommenter_test.go and engine/cli/src/blood/mod.rs.",
+  "cases": [
+    { "why": "at the end, its slash encoded", "sql": "select 1", "file": "queries/get_user.sql", "sent": "select 1 /*file='queries%2Fget_user.sql'*/" },
+    { "why": "after no line break the file ends with", "sql": "select 1\n", "file": "queries/get_user.sql", "sent": "select 1 /*file='queries%2Fget_user.sql'*/" },
+    { "why": "before a closing semicolon", "sql": "select 1;\n", "file": "queries/get_user.sql", "sent": "select 1 /*file='queries%2Fget_user.sql'*/;" },
+    { "why": "before a semicolon with space around it", "sql": "select 1 ;  \n\n", "file": "queries/get_user.sql", "sent": "select 1 /*file='queries%2Fget_user.sql'*/;" },
+    { "why": "a no-break space the statement ends with is part of its last name, which keeps it", "sql": "select 1 as x\u00a0\n", "file": "queries/get_user.sql", "dialect": "postgres", "sent": "select 1 as x\u00a0 /*file='queries%2Fget_user.sql'*/" },
+    { "why": "on a line of its own after a line comment, which would take it in", "sql": "select 1 -- the one\n", "file": "queries/get_user.sql", "sent": "select 1 -- the one\n/*file='queries%2Fget_user.sql'*/" },
+    { "why": "and after MySQL's", "sql": "select 1 # MySQL's\n", "file": "queries/get_user.sql", "dialect": "mysql", "sent": "select 1 # MySQL's\n/*file='queries%2Fget_user.sql'*/" },
+    { "why": "a quote is escaped, and a space, a ? or a : encoded, so that no placeholder can be in it", "sql": "select 1", "file": "it's here/a b?:c.sql", "sent": "select 1 /*file='it\\'s%20here%2Fa%20b%3F%3Ac.sql'*/" },
+    { "why": "a name past ASCII is its UTF-8 bytes", "sql": "select 1", "file": "日/é(1)~*!$.sql", "sent": "select 1 /*file='%E6%97%A5%2F%C3%A9(1)~*!%24.sql'*/" },
+    { "why": "on SQLite at the start", "sql": "select 1", "file": "queries/get_user.sql", "dialect": "sqlite", "sent": "/*file='queries%2Fget_user.sql'*/ select 1" },
+    { "why": "on SQLite the statement stays as written", "sql": "select 1;\n", "file": "queries/get_user.sql", "dialect": "sqlite", "sent": "/*file='queries%2Fget_user.sql'*/ select 1;\n" },
+    { "why": "on SQLite before the statement's own comment", "sql": "-- the one\nselect 1", "file": "queries/get_user.sql", "dialect": "sqlite", "sent": "/*file='queries%2Fget_user.sql'*/ -- the one\nselect 1" },
+    { "why": "on ClickHouse at the start, since an INSERT's rows run to the statement's end", "sql": "INSERT INTO orders VALUES ({id:UInt64})", "file": "queries/add_order.sql", "dialect": "clickhouse", "sent": "/*file='queries%2Fadd_order.sql'*/ INSERT INTO orders VALUES ({id:UInt64})" },
+    { "why": "on ClickHouse the statement stays as written", "sql": "SELECT 1;\n", "file": "queries/add_order.sql", "dialect": "clickhouse", "sent": "/*file='queries%2Fadd_order.sql'*/ SELECT 1;\n" }
+  ]
+}

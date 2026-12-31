@@ -11,8 +11,8 @@ full_join_nick.sql: many () -> { nick: text(¬NUL)? }
 having.sql: many () -> { name: text(¬NUL) } key (name)
 inherit.sql: many () -> { body: text(¬NUL) }
 inherit_only.sql: many () -> { body: text(¬NUL) }
-json_agg.sql: many () -> { names: jsonb string?[]? }
-json_left.sql: many () -> { doc: json { n: string? } }
+json_agg.sql: many () -> { names: jsonb text(¬NUL)?[]? }
+json_left.sql: many () -> { doc: json { n: text(¬NUL)? } }
 lag.sql: many () -> { l: text(¬NUL)? }
 lateral.sql: many () -> { name: text(¬NUL)? }
 max_empty.sql: one () -> { m: text(¬NUL)? }
@@ -23,7 +23,7 @@ order_nulls.sql: many () -> { name: text(¬NUL) } sorted (name nulls first)
 right_join.sql: many () -> { name: text(¬NUL)? }
 rollup.sql: many () -> { name: text(¬NUL)?, n: int8 }
 scalar.sql: many () -> { n: text(¬NUL)? }
-to_jsonb.sql: many () -> { doc: jsonb { id: int32, org_id: int32, kind: string, name: string }? }
+to_jsonb.sql: many () -> { doc: jsonb { id: int4, org_id: int4, kind: text(¬NUL), name: text(¬NUL) }? }
 union_all.sql: many () -> { name: text(¬NUL)? }
 using_full.sql: many () -> { name: text(¬NUL)? }
 using_left.sql: many () -> { name: text(¬NUL)? }

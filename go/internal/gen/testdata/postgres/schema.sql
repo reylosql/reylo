@@ -56,6 +56,8 @@ create type address as (
   checked timestamp
 );
 create domain email as text check (value like '%@%');
+create domain code as varchar(4);
+create type shelf as (spot varchar(4), codes code[]);
 create table customers (
   id bigint primary key,
   home address not null,
@@ -80,4 +82,17 @@ create table bookings (
   price money not null,
   extras money[] not null default '{}',
   opens timetz
+);
+create type reading as (level numeric(4,1), taken timestamptz(0));
+create table readings (
+  id int primary key,
+  total numeric(6, 2) not null,
+  at timestamp(3) not null,
+  seen timestamptz(0) not null,
+  opens time(2) not null,
+  stay interval(1) not null,
+  levels numeric(4, 1)[] not null,
+  days timestamp(0)[] not null,
+  first reading not null,
+  rest reading[] not null
 );

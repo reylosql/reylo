@@ -703,7 +703,7 @@ declare const request: Request;
 import searchPosts from "./search_posts.sql";
 
 // POST /posts/search with { "q": "sql", "status": "draft" }
-const posts = await db.run(searchPosts, { filters: await request.json() });
+const posts = await sql.run(searchPosts, { filters: await request.json() });
 ```
 
 Each filter read with `->>` is a value the database can plan with. On Postgres and MySQL, a filter left out drops out of the plan, and one given can use an index.
@@ -1420,7 +1420,7 @@ where u.id = @id
 
 </InferenceCard>
 
-On Postgres, each field of an array of rows is read as a column is, so a `bigint` stays exact. [Inside JSON, values can differ](/docs/postgres#json). JSON is still smaller for rows nested three levels deep that hold JSON documents. A row's text escapes the quotes inside it at every level:
+For rows nested three levels deep that hold JSON documents, build JSON instead. It's smaller, since a row's text escapes the quotes inside it at every level:
 
 <InferenceCard>
 
@@ -1586,7 +1586,7 @@ Reylo also checks the value against the schema when you call `.run()`:
 import recordClick from "./record_click.sql";
 
 // type-checks, but .run() rejects it: x must be an integer
-await db.run(recordClick, { payload: { x: 1.5, y: 20 } });
+await sql.run(recordClick, { payload: { x: 1.5, y: 20 } });
 ```
 
 An integer also takes a `bigint`, which stays exact past 2^53:
@@ -1594,10 +1594,10 @@ An integer also takes a `bigint`, which stays exact past 2^53:
 ```ts twoslash
 import recordClick from "./record_click.sql";
 
-await db.run(recordClick, { payload: { x: 9007199254740993n, y: 20 } });
+await sql.run(recordClick, { payload: { x: 9007199254740993n, y: 20 } });
 
 // .run() rejects a number past 2^53, which JavaScript has already rounded
-await db.run(recordClick, { payload: { x: 9007199254740993, y: 20 } });
+await sql.run(recordClick, { payload: { x: 9007199254740993, y: 20 } });
 ```
 
 A schema can nest objects and arrays, and check every value in them:
@@ -1903,7 +1903,7 @@ const users = [
   },
 ];
 
-await db.transaction(async (tx) => {
+await sql.transaction(async (tx) => {
   await tx.run(insertUsers, { users });
   await tx.run(insertPosts, { users });
 });
@@ -1968,13 +1968,11 @@ where u.title is not null
 On SQLite, a `with` only reads. So the users and the posts are two statements in one transaction:
 
 ```ts twoslash tab="main.ts"
-import Database from "better-sqlite3";
-import { reylo } from "reylo/adapters/better-sqlite3";
+import { sql } from "reylo/sqlite";
 import insertUsers, { type Params } from "./insert_users.sql";
 //                         ^?
 import insertPosts from "./insert_posts.sql";
 
-const db = reylo(new Database("app.db"));
 const users = [
   {
     name: "Ada",
@@ -1983,7 +1981,7 @@ const users = [
   },
 ];
 
-db.transaction((tx) => {
+sql.transaction((tx) => {
   tx.run(insertUsers, { users });
   tx.run(insertPosts, { users });
 });
@@ -2055,7 +2053,7 @@ const users = [
   },
 ];
 
-await db.transaction(async (tx) => {
+await sql.transaction(async (tx) => {
   await tx.run(insertUsers, { users });
   await tx.run(insertPosts, { users });
 });

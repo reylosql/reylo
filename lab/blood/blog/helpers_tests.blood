@@ -1,0 +1,43 @@
+namespace blog.queries
+
+// The private helpers the generated module carries, on text as Postgres writes it.
+priv fn ns(s: str) -> i64 { try { reylo_timestamp(sql.text(s))?.ns } catch { _ => -1 } }
+
+test "timestamps read as Postgres writes them" {
+    assert ns("1970-01-01 00:00:01+00") == 1000000000
+    assert ns("1970-01-01 05:30:00.5+05:30") == 500000000
+    assert ns("1969-12-31 16:00:00-08") == 0
+    assert ns("1969-12-31 16:07:02-07:52:58") == 0
+    assert ns("infinity") == -1
+    // SQLite's own functions write UTC with no offset, and a number is no timestamp.
+    assert ns("1970-01-01 00:00:01") == 1000000000
+    assert ns("1970-01-01T00:00:01.5Z") == 1500000000
+    assert ns("1767323045") == -1
+}
+
+test "dates and times" {
+    assert std.time.format_date(try { reylo_date(sql.text("2026-02-03"))? } catch { _ => std.time.civil_from_days(0) }) == "2026-02-03"
+    assert (try { "${reylo_datetime(sql.text("9998-02-03 04:05:06.25"))?}" } catch { _ => "bad" }) == "9998-02-03T04:05:06.25"
+    assert (try { "${reylo_time(sql.text("23:59:59.000001"))?}" } catch { _ => "bad" }) == "23:59:59.000001"
+}
+
+test "arrays keep nulls, quotes and commas" {
+    let back = try { [reylo_opt(e, reylo_text)? for e in reylo_elements(sql.text(r#"{a,NULL,"NULL","b,\"c\\d",""}"#), ',')?] } catch { _ => [] }
+    assert back == [.Some("a"), .None, .Some("NULL"), .Some("b,\"c\\d"), .Some("")]
+    assert reylo_array_text(back, ",") == r#"{"a",NULL,"NULL","b,\"c\\d",""}"#
+    let ints: Vec<i32> = try { [reylo_int(e)? for e in reylo_elements(sql.text("{1,-2}"), ',')?] } catch { _ => [] }
+    assert ints == [1, -2]
+    let nested: Vec<i32> = try { [reylo_int(e)? for e in reylo_elements(sql.text("{{1},{2}}"), ',')?] } catch { _ => [9] }
+    assert nested == [9]
+}
+
+priv fn span(s: str, digits: u64) -> str { try { reylo_span(s, digits, "q", "c")? } catch { Unreadable { .. } => "refused" } }
+
+test "a length of time is sent whole, or refused" {
+    for s in ["1 hour", "90 minutes", "1 year 2 mons -3 days +04:05:06", "P1Y2M3DT4H5M6S", "1-2 3 4:05:06", "3 weeks ago", "infinity"] { assert span(s, 0) == s }
+    assert span("1 day 00:00:01.9996 ago", 3) == "1 day 00:00:01.999 ago"
+    assert span("59:59.5", 0) == "59:59.0"
+    assert span("-00:00:00.000001", 6) == "-00:00:00.000001" && span("1500 ms", 6) == "1500 ms"
+    // Postgres rounds these, or drops the fraction of a day beside a clock.
+    for s in ["1500 ms", "999999 microseconds", "1.0001 hours", ".5 seconds", "1.1 years", "PT1.5S", "PT15e-1S", "04:05:06.5 1.5 days"] { assert span(s, 0) == "refused" }
+}

@@ -1,73 +1,73 @@
-after_eight_rows.sql: many () -> { a: jsonb { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', qty: int64?, note: string?, ok: boolean?, doc: any }, b: jsonb { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', qty: int64?, note: string?, ok: boolean?, doc: any }, c: jsonb { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', qty: int64?, note: string?, ok: boolean?, doc: any }, d: jsonb { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', qty: int64?, note: string?, ok: boolean?, doc: any }, e: jsonb { id: int32, amount_id: int32?, label: string, weight: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')? }, f: jsonb { id: int32, amount_id: int32?, label: string, weight: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')? }, g: jsonb { id: int32, amount_id: int32?, label: string, weight: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')? }, edited: jsonb, beside: jsonb { cost: number(decimal) | 'NaN' } }
-aggregate_in_operand.sql: many () -> { doc: jsonb { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', qty: int64?, note: string?, ok: boolean?, doc: any, n: int64 } }
-aggregate_of_outer_query.sql: many () -> { doc: jsonb { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any, n: int64 }? }
-aggregates_without_group.sql: one () -> { doc: jsonb { n: int64, total: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')? } }
-arithmetic.sql: many () -> { doc: jsonb { n: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')?, x: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')? } }
+after_eight_rows.sql: many () -> { a: jsonb { id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), qty: int8?, note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb? }, b: jsonb { id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), qty: int8?, note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb? }, c: jsonb { id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), qty: int8?, note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb? }, d: jsonb { id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), qty: int8?, note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb? }, e: jsonb { id: int4, amount_id: int4?, label: text(¬NUL), weight: numeric? }, f: jsonb { id: int4, amount_id: int4?, label: text(¬NUL), weight: numeric? }, g: jsonb { id: int4, amount_id: int4?, label: text(¬NUL), weight: numeric? }, edited: jsonb, beside: jsonb { cost: numeric(30,12) } }
+aggregate_in_operand.sql: many () -> { doc: jsonb { id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), qty: int8?, note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb?, n: int8 } }
+aggregate_of_outer_query.sql: many () -> { doc: jsonb { id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb?, n: int8 }? }
+aggregates_without_group.sql: one () -> { doc: jsonb { n: int8, total: numeric? } }
+arithmetic.sql: many () -> { doc: jsonb { n: numeric?, x: numeric? } }
 array_operand.sql: one () -> { doc: jsonb }
 backslash_key_added.sql: many () -> { doc: jsonb }
-backslash_key_alone.sql: many () -> { doc: jsonb { a\b: int32, cost: number(decimal) | 'NaN' } }
+backslash_key_alone.sql: many () -> { doc: jsonb { a\b: int4, cost: numeric(30,12) } }
 backslash_key_removed.sql: many () -> { doc: jsonb }
-beside_guarded_window.sql: many () -> { edited: jsonb { rank: int64 }, cast_edit: jsonb { rank: int64 }, doc: jsonb { cost: number(decimal) | 'NaN' } }
-beside_named_window.sql: many () -> { edited: jsonb { rank: int64 }, doc: jsonb { cost: number(decimal) | 'NaN' } }
-case_beside_window.sql: many () -> { doc: jsonb { edited: { rank: int64 }?, cost: number(decimal) | 'NaN' } }
-case_branch.sql: many () -> { doc: jsonb { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', qty: int64?, note: string?, doc: any }? }
-cast_to_jsonb.sql: many () -> { doc: jsonb { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any } }
+beside_guarded_window.sql: many () -> { edited: jsonb { rank: int8 }, cast_edit: jsonb { rank: int8 }, doc: jsonb { cost: numeric(30,12) } }
+beside_named_window.sql: many () -> { edited: jsonb { rank: int8 }, doc: jsonb { cost: numeric(30,12) } }
+case_beside_window.sql: many () -> { doc: jsonb { edited: { rank: int8 }?, cost: numeric(30,12) } }
+case_branch.sql: many () -> { doc: jsonb { id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), qty: int8?, note: varchar(≤30, ¬NUL)?, doc: jsonb? }? }
+cast_to_jsonb.sql: many () -> { doc: jsonb { id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb? } }
 coalesced.sql: many () -> { doc: jsonb }
-derived.sql: many () -> { doc: jsonb { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any, b: int32 } }
-emptied.sql: many () -> { doc: jsonb {} }
-full_join.sql: many () -> { doc: jsonb { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', qty: int64?, note: string?, ok: boolean?, amount_id: int32?, label: string, weight: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')? }? }
-function_rows.sql: many () -> { doc: jsonb { id: int32, bucket: string, cost: number(decimal) | 'NaN', qty: int64?, note: string?, ok: boolean?, doc: any } }
+derived.sql: many () -> { doc: jsonb { id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb?, b: int4 } }
+emptied.sql: many () -> { doc: jsonb {  } }
+full_join.sql: many () -> { doc: jsonb { id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), qty: int8?, note: varchar(≤30, ¬NUL)?, ok: bool?, amount_id: int4?, label: text(¬NUL), weight: numeric? }? }
+function_rows.sql: many () -> { doc: jsonb { id: int4, bucket: varchar(≤20, ¬NUL), cost: numeric(30,12), qty: int8?, note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb? } }
 function_value.sql: many () -> { doc: jsonb }
 function_value_without.sql: many () -> { doc: jsonb? }
-grouped_beside_edits.sql: many () -> { doc: jsonb { qty: int64?, kept: { b: string }, n: int64 }, rows: jsonb ({ id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', qty: int64?, note: string?, ok: boolean? })[], beside: jsonb { cost: number(decimal) | 'NaN' | 'Infinity' | '-Infinity' } }
-grouping_sets.sql: many () -> { bucket: varchar(≤20, ¬NUL)?, doc: jsonb { b: string?, n: int64? }? }
+grouped_beside_edits.sql: many () -> { doc: jsonb { qty: int8?, kept: { b: varchar(≤20, ¬NUL) }, n: int8 }, rows: jsonb ({ id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), qty: int8?, note: varchar(≤30, ¬NUL)?, ok: bool? })[], beside: jsonb { cost: numeric } }
+grouping_sets.sql: many () -> { bucket: varchar(≤20, ¬NUL)?, doc: jsonb { b: varchar(≤20, ¬NUL)?, n: int8? }? }
 grouping_sets_row.sql: many () -> { doc: jsonb? }
-in_aggregate.sql: one () -> { doc: jsonb ({ id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any })[]? }
-in_array.sql: many () -> { doc: jsonb [{ id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any }, number(decimal) | 'NaN'] }
-in_filtered_aggregate.sql: one () -> { doc: jsonb ({ id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any })[]? }
-in_grouped_aggregate.sql: many () -> { bucket: varchar(≤20, ¬NUL), docs: jsonb ({ id: int32, tag: string, cost: number(decimal) | 'NaN', qty: int64?, note: string?, ok: boolean?, doc: any })[] } key (bucket)
-in_window.sql: many () -> { doc: jsonb ({ id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any })[] }
-inside_lateral.sql: many () -> { doc: jsonb { edited: any }, n: int4? }
-joined_row_inside.sql: many () -> { doc: jsonb { s: any } }
-joined_row_name_removed.sql: many () -> { doc: jsonb { tag: string, amount_id: int32, label: string, weight: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')? } }
+in_aggregate.sql: one () -> { doc: jsonb ({ id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb? })[]? }
+in_array.sql: many () -> { doc: jsonb ({ id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb? }, numeric(30,12)) }
+in_filtered_aggregate.sql: one () -> { doc: jsonb ({ id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb? })[]? }
+in_grouped_aggregate.sql: many () -> { bucket: varchar(≤20, ¬NUL), docs: jsonb ({ id: int4, tag: varchar(≤30, ¬NUL), cost: numeric(30,12), qty: int8?, note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb? })[] } key (bucket)
+in_window.sql: many () -> { doc: jsonb ({ id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb? })[] }
+inside_lateral.sql: many () -> { doc: jsonb { edited: jsonb? }, n: int4? }
+joined_row_inside.sql: many () -> { doc: jsonb { s: json? } }
+joined_row_name_removed.sql: many () -> { doc: jsonb { tag: varchar(≤30, ¬NUL), amount_id: int4, label: text(¬NUL), weight: numeric? } }
 joined_row_names_twice.sql: many () -> { doc: jsonb? }
 json_operand.sql: many () -> { doc: jsonb }
 lateral.sql: many () -> { doc: jsonb? }
-left_join_absent.sql: many () -> { doc: jsonb { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any, carried: int32 }? }
-many_rows_in_one.sql: many () -> { edited: jsonb { b: { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', qty: int64?, note: string?, ok: boolean?, doc: any }, c: { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', qty: int64?, note: string?, ok: boolean?, doc: any }, d: { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', qty: int64?, note: string?, ok: boolean?, doc: any }, e: { id: int32, amount_id: int32?, label: string, weight: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')? }, f: { id: int32, amount_id: int32?, label: string, weight: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')? }, g: { id: int32, amount_id: int32?, label: string, weight: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')? }, h: { id: int32, amount_id: int32?, label: string, weight: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')? }, i: { id: int32, amount_id: int32?, label: string, weight: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')? }, j: { id: int32, amount_id: int32?, label: string, weight: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')? }, k: { id: int32, amount_id: int32?, label: string, weight: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')? }, l: { id: int32, amount_id: int32?, label: string, weight: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')? }, m: { id: int32, amount_id: int32?, label: string, weight: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')? } }, beside: jsonb { cost: number(decimal) | 'NaN' } }
-nested_edit_in_operand.sql: many () -> { doc: jsonb { a: 1, b: 2 } }
-nested_in_object.sql: many () -> { doc: jsonb { info: { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any, details: { star: int32 } } } }
-null_over_value.sql: many () -> { doc: jsonb { qty: int64? } }
-object_under_row.sql: many () -> { doc: jsonb { extra: int64?, id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any } }
-objects_override.sql: many () -> { doc: jsonb { x: boolean?, id: int32 } }
-over_budget.sql: many () -> { a: jsonb { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any }, b: jsonb { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any }, c: jsonb { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any }, d: jsonb { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any }, e: jsonb { id: int32, amount_id: int32?, label: string }, f: jsonb { id: int32, amount_id: int32?, label: string }, g: jsonb { id: int32, amount_id: int32?, label: string }, h: jsonb { id: int32, amount_id: int32?, label: string }, i: jsonb { cost: number(decimal) | 'NaN' } }
-parameter.sql: many (1: int4) -> { doc: jsonb { k: int32?, id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any } }
-renamed_alias.sql: many () -> { doc: jsonb { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any } }
+left_join_absent.sql: many () -> { doc: jsonb { id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb?, carried: int4 }? }
+many_rows_in_one.sql: many () -> { edited: jsonb { b: { id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), qty: int8?, note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb? }, c: { id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), qty: int8?, note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb? }, d: { id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), qty: int8?, note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb? }, e: { id: int4, amount_id: int4?, label: text(¬NUL), weight: numeric? }, f: { id: int4, amount_id: int4?, label: text(¬NUL), weight: numeric? }, g: { id: int4, amount_id: int4?, label: text(¬NUL), weight: numeric? }, h: { id: int4, amount_id: int4?, label: text(¬NUL), weight: numeric? }, i: { id: int4, amount_id: int4?, label: text(¬NUL), weight: numeric? }, j: { id: int4, amount_id: int4?, label: text(¬NUL), weight: numeric? }, k: { id: int4, amount_id: int4?, label: text(¬NUL), weight: numeric? }, l: { id: int4, amount_id: int4?, label: text(¬NUL), weight: numeric? }, m: { id: int4, amount_id: int4?, label: text(¬NUL), weight: numeric? } }, beside: jsonb { cost: numeric(30,12) } }
+nested_edit_in_operand.sql: many () -> { doc: jsonb { a: int4(1), b: int4(2) } }
+nested_in_object.sql: many () -> { doc: jsonb { info: { id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb?, details: { star: int4 } } } }
+null_over_value.sql: many () -> { doc: jsonb { qty: int8? } }
+object_under_row.sql: many () -> { doc: jsonb { extra: int8?, id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb? } }
+objects_override.sql: many () -> { doc: jsonb { x: bool?, id: int4 } }
+over_budget.sql: many () -> { a: jsonb { id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb? }, b: jsonb { id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb? }, c: jsonb { id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb? }, d: jsonb { id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb? }, e: jsonb { id: int4, amount_id: int4?, label: text(¬NUL) }, f: jsonb { id: int4, amount_id: int4?, label: text(¬NUL) }, g: jsonb { id: int4, amount_id: int4?, label: text(¬NUL) }, h: jsonb { id: int4, amount_id: int4?, label: text(¬NUL) }, i: jsonb { cost: numeric(30,12) } }
+parameter.sql: many (1: int4) -> { doc: jsonb { k: int4?, id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb? } }
+renamed_alias.sql: many () -> { doc: jsonb { id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb? } }
 repeated_key_in_operand.sql: one () -> { doc: jsonb }
-repeated_key_overridden.sql: one () -> { doc: jsonb { a: 'x' } }
-returning.sql: one () -> { doc: jsonb { id: int32, amount_id: int32?, label: string } }
-right_join_absent.sql: many () -> { doc: jsonb { id: int32, amount_id: int32, weight: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')? }? }
-row_merge.sql: many () -> { doc: jsonb { id: int32, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any, bucket: int32, check: boolean? } }
-row_override.sql: many () -> { doc: jsonb { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any, qty: string } }
-row_without.sql: many () -> { doc: jsonb { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any } }
-row_without_absent_key.sql: many () -> { doc: jsonb { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', qty: int64?, note: string?, ok: boolean?, doc: any } }
-row_without_twice.sql: many () -> { doc: jsonb { id: int32, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any } }
-rows_merged.sql: many () -> { doc: jsonb { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', qty: int64?, note: string?, ok: boolean?, amount_id: int32, label: string, weight: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')? } }
+repeated_key_overridden.sql: one () -> { doc: jsonb { a: text(¬NUL, 'x') } }
+returning.sql: one () -> { doc: jsonb { id: int4, amount_id: int4?, label: text(¬NUL) } }
+right_join_absent.sql: many () -> { doc: jsonb { id: int4, amount_id: int4, weight: numeric? }? }
+row_merge.sql: many () -> { doc: jsonb { id: int4, tag: varchar(≤30, ¬NUL), cost: numeric(30,12), note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb?, bucket: int4, check: bool? } }
+row_override.sql: many () -> { doc: jsonb { id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb?, qty: varchar(≤30, ¬NUL) } }
+row_without.sql: many () -> { doc: jsonb { id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb? } }
+row_without_absent_key.sql: many () -> { doc: jsonb { id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), qty: int8?, note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb? } }
+row_without_twice.sql: many () -> { doc: jsonb { id: int4, tag: varchar(≤30, ¬NUL), cost: numeric(30,12), note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb? } }
+rows_merged.sql: many () -> { doc: jsonb { id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), qty: int8?, note: varchar(≤30, ¬NUL)?, ok: bool?, amount_id: int4, label: text(¬NUL), weight: numeric? } }
 scalar_operand.sql: one () -> { doc: jsonb }
-scalar_subquery.sql: many () -> { id: int4, doc: jsonb { next: ({ id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any, from: string })? } } key (id)
+scalar_subquery.sql: many () -> { id: int4, doc: jsonb { next: { id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb?, from: varchar(≤30, ¬NUL) }? } } key (id)
 set_operation.sql: many () -> { doc: jsonb }
-set_returning_value.sql: many () -> { doc: jsonb { n: int32, id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any } }
-shifting_array.sql: many () -> { doc: jsonb ({ id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any } | string)[] }
+set_returning_value.sql: many () -> { doc: jsonb { n: int4, id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb? } }
+shifting_array.sql: many () -> { doc: jsonb (varchar(≤30, ¬NUL) | { id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb? })[..2] }
 subquery_operand.sql: many () -> { doc: jsonb? }
-tablesample_absent.sql: many () -> { doc: jsonb { id: int32, amount_id: int32, weight: (number(decimal) | 'NaN' | 'Infinity' | '-Infinity')? }? }
-tablesample_renamed.sql: many () -> { doc: jsonb { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any } }
-tablesample_whole_row.sql: many () -> { doc: jsonb { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', qty: int64?, note: string?, ok: boolean?, doc: any } }
+tablesample_absent.sql: many () -> { doc: jsonb { id: int4, amount_id: int4, weight: numeric? }? }
+tablesample_renamed.sql: many () -> { doc: jsonb { id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb? } }
+tablesample_whole_row.sql: many () -> { doc: jsonb { id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), qty: int8?, note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb? } }
 text_key.sql: many () -> { doc: jsonb }
-unusual_keys.sql: many () -> { doc: jsonb { id: int32, bucket: string, tag: string, note: string?, ok: boolean?, doc: any, __proto__: number(decimal) | 'NaN', constructor: int32, a/b: boolean?, a~b: string, : 1, 32: true } }
-unusual_keys_removed.sql: many () -> { doc: jsonb { constructor: string, k: string? } }
-value_over_null.sql: many () -> { doc: jsonb { qty: 0 } }
+unusual_keys.sql: many () -> { doc: jsonb { id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb?, __proto__: numeric(30,12), constructor: int4, a/b: bool?, a~b: varchar(≤30, ¬NUL), : int4(1), 32: bool(true) } }
+unusual_keys_removed.sql: many () -> { doc: jsonb { constructor: varchar(≤30, ¬NUL), k: varchar(≤30, ¬NUL)? } }
+value_over_null.sql: many () -> { doc: jsonb { qty: int4(0) } }
 variable_key.sql: many () -> { doc: jsonb }
-with_queries_beside.sql: many () -> { edited: jsonb { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any }, beside: jsonb { cost: number(decimal) | 'NaN' }, doc: jsonb { doc: { cost: number(decimal) | 'NaN' }, edited: { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any } } }
-with_query.sql: many () -> { doc: jsonb { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any } }
+with_queries_beside.sql: many () -> { edited: jsonb { id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb? }, beside: jsonb { cost: numeric(30,12) }, doc: jsonb { doc: { cost: numeric(30,12) }, edited: { id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb? } } }
+with_query.sql: many () -> { doc: jsonb { id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb? } }
 with_query_column_edited.sql: many () -> { doc: jsonb }
-within_budget.sql: many () -> { a: jsonb { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any }, b: jsonb { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any }, c: jsonb { id: int32, bucket: string, tag: string, cost: number(decimal) | 'NaN', note: string?, ok: boolean?, doc: any }, d: jsonb { cost: number(decimal) | 'NaN' } }
+within_budget.sql: many () -> { a: jsonb { id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb? }, b: jsonb { id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb? }, c: jsonb { id: int4, bucket: varchar(≤20, ¬NUL), tag: varchar(≤30, ¬NUL), cost: numeric(30,12), note: varchar(≤30, ¬NUL)?, ok: bool?, doc: jsonb? }, d: jsonb { cost: numeric(30,12) } }

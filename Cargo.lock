@@ -571,6 +571,7 @@ dependencies = [
  "futures-util",
  "jiff",
  "reylo",
+ "serde",
  "sqlx 0.9.1",
  "tokio",
  "uuid",
@@ -1633,6 +1634,16 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "3eaf3ede3fee6db1a4c2ee091bf8a8b4dccdc6d17f656fb07896ee72867612f2"
 
 [[package]]
+name = "libloading"
+version = "0.8.9"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "d7c4b02199fee7c5d21a5ae7d8cfa79a6ef5bb2fc834d6e9058e89c825efdc55"
+dependencies = [
+ "cfg-if",
+ "windows-link",
+]
+
+[[package]]
 name = "libm"
 version = "0.2.16"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2441,6 +2452,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "d6f6ff9a378485b298a5286656da665ba74413d36db0979633275d2e708145d4"
 
 [[package]]
+name = "regress"
+version = "0.12.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "32eef8b209c3c1c15dbad02c1f30f9539f00dc7253e0cbcdaae442a50a09d7c1"
+dependencies = [
+ "memchr",
+]
+
+[[package]]
 name = "reqwest"
 version = "0.13.5"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2489,6 +2509,7 @@ dependencies = [
  "ipnet",
  "jiff",
  "mac_address",
+ "regress",
  "reylo-macros",
  "reylo-migrate",
  "rust_decimal",
@@ -2667,9 +2688,12 @@ dependencies = [
 name = "reylo-migrate"
 version = "0.13.0"
 dependencies = [
+ "base64 0.22.1",
  "cc",
+ "flate2",
  "futures-util",
  "libc",
+ "libloading",
  "mysql_async",
  "regex",
  "reylo-engine",

@@ -8,10 +8,15 @@ import { schemaOf as sqlOf } from "../../../src/better-auth-schema.ts";
 const PG = process.env.REYLO_TEST_PG!, MYSQL = process.env.REYLO_TEST_MYSQL!, SQLSERVER = process.env.REYLO_TEST_SQLSERVER!;
 for (const name of ["REYLO_TEST_PG", "REYLO_TEST_MYSQL", "REYLO_TEST_SQLSERVER"]) if (!process.env[name]) throw new Error(`${name} names no server (AGENTS.md, "Test databases")`);
 
-export async function pgDatabase(name: string): Promise<string> {
+let made = 0;
+/** A database of its own each time: a pool's end() answers before its sockets close, and dropping the database they are on is an error to them. */
+export async function pgDatabase(prefix: string): Promise<string> {
+  const name = `${prefix}_${++made}`;
   const c = new (await import("pg")).default.Client(PG);
   await c.connect();
-  await c.query(`drop database if exists ${name} with (force)`);
+  // Not with (force): a pool's end() returns before the server has seen its connections close, and ends one of them
+  // with an error nothing listens for. Postgres waits for them itself, five seconds at most.
+  await c.query(`drop database if exists ${name}`);
   await c.query(`create database ${name}`);
   await c.end();
   return PG.replace(/[^/]*$/, name);

@@ -229,15 +229,16 @@ async fn apply(db: &mut Db, target: &diff::Schema, alterer: &diff::postgres::Pos
     let current = diff::postgres::read(db).await.unwrap();
     let moved = diff::postgres::moved(&current, target);
     let mut moves = diff::postgres::moves(&current, target);
-    diff::postgres::style_statements(db, &mut moves, &target.verbatim).await.unwrap();
+    diff::postgres::style_statements(db, &mut moves, &current, target).await.unwrap();
     let mut failed = None;
     for s in &moves {
         if let Err(e) = db.exec(s).await {
             failed = Some(format!("{s}: {e}"));
         }
     }
-    let mut plan = diff::plan_with(&diff::postgres::read(db).await.unwrap(), target, alterer, stated, &Default::default());
-    diff::postgres::style(db, &mut plan, &target.verbatim).await.unwrap();
+    let now = diff::postgres::read(db).await.unwrap();
+    let mut plan = diff::plan_with(&now, target, alterer, stated, &Default::default());
+    diff::postgres::style(db, &mut plan, &now, target).await.unwrap();
     let existing = locks::existing(db).await.unwrap();
     if failed.is_none() {
         failed = run_files(db, &files_of(&plan, &existing)).await;
@@ -289,10 +290,21 @@ async fn run_files(db: &mut Db, files: &[String]) -> Option<String> {
     None
 }
 
+/// Leaves `db` no `search_path` for the plan from `now` to `target`, which `like` is, where the plan
+/// writes every name with its schema: it runs so only if none is left bare, for another role's path to
+/// take. The path keeps the schemas extensions are in, whose names a declaration may leave bare.
+async fn with_no_path(db: &mut Db, like: &mut Db, now: &diff::Schema, target: &diff::Schema) {
+    if diff::postgres::bare_schema(db, &[now, target]).await.unwrap().is_empty() {
+        let kept = like.rows("select coalesce(string_agg(distinct quote_ident(n.nspname), ', '), '') as path from pg_extension x join pg_namespace n on n.oid = x.extnamespace where n.nspname <> 'pg_catalog'").await.unwrap()[0].text("path").to_string();
+        db.exec(&format!("set search_path = {}", if kept.is_empty() { "''" } else { &kept })).await.unwrap();
+    }
+}
+
 /// What a second plan from `db` to `target` runs: nothing, after a plan that reached it.
 async fn again(db: &mut Db, target: &diff::Schema, alterer: &diff::postgres::PostgresAlterer) -> Vec<String> {
-    let mut plan = diff::plan(&diff::postgres::read(db).await.unwrap(), target, alterer);
-    diff::postgres::style(db, &mut plan, &target.verbatim).await.unwrap();
+    let now = diff::postgres::read(db).await.unwrap();
+    let mut plan = diff::plan(&now, target, alterer);
+    diff::postgres::style(db, &mut plan, &now, target).await.unwrap();
     plan.runnable().cloned().collect()
 }
 
@@ -471,12 +483,12 @@ async fn postgres_case(n: usize, case: PathBuf, base: String, version: i64, bles
     // The target's objects are created from the text v2.sql declares them with, as
     // `reylo migrate new` creates them from schema.sql's.
     let mut target = diff::postgres::read(&mut to).await.unwrap();
-    diff::postgres::declare(&mut to, &mut target, &read(&case.join("v2.sql"))).await.unwrap();
+    let current = diff::postgres::read(&mut from).await.unwrap();
+    diff::postgres::declare(&mut to, &mut target, &read(&case.join("v2.sql")), Some(&current)).await.unwrap();
     // A table moved to another schema is moved first, and the plan read from there: a moved
     // table keeps its rows under its new name.
-    let current = diff::postgres::read(&mut from).await.unwrap();
     let mut moves = diff::postgres::moves(&current, &target);
-    diff::postgres::style_statements(&mut from, &mut moves, &target.verbatim).await.unwrap();
+    diff::postgres::style_statements(&mut from, &mut moves, &current, &target).await.unwrap();
     let mut failed = None;
     for s in &moves {
         if let Err(e) = from.exec(s).await {
@@ -485,15 +497,18 @@ async fn postgres_case(n: usize, case: PathBuf, base: String, version: i64, bles
     }
     let stated: Vec<(String, String)> = read(&case.join("renames.txt")).lines().filter_map(|l| l.split_once(" -> ")).map(|(a, b)| (a.trim().to_string(), b.trim().to_string())).collect();
     let back_stated: Vec<(String, String)> = stated.iter().map(|(a, b)| (b.clone(), a.clone())).collect();
-    let mut plan = diff::plan_with(&diff::postgres::read(&mut from).await.unwrap(), &target, &alterer, &stated, &Default::default());
+    let now = diff::postgres::read(&mut from).await.unwrap();
+    let mut plan = diff::plan_with(&now, &target, &alterer, &stated, &Default::default());
     // Written as `create` writes it, in schema.sql's style and in the lock-safe shape where a
     // statement would block writes to a table with rows while it reads them all, and run as
     // written: each file in a transaction of its own, but an index built concurrently.
-    diff::postgres::style(&mut from, &mut plan, &target.verbatim).await.unwrap();
+    diff::postgres::style(&mut from, &mut plan, &now, &target).await.unwrap();
     let existing = locks::existing(&mut from).await.unwrap();
     let files = files_of(&plan, &existing);
     if failed.is_none() {
+        with_no_path(&mut from, &mut to, &now, &target).await;
         failed = run_files(&mut from, &files).await;
+        from.exec("reset search_path").await.unwrap();
     }
     let split = locks::lock_safe(&plan, &existing).is_some();
     plan.statements.splice(0..0, moves.clone());
@@ -555,7 +570,7 @@ async fn postgres_case(n: usize, case: PathBuf, base: String, version: i64, bles
         let mut first = Db::connect(&with_database(&base, &c), &here).await.unwrap();
         first.exec(&read(&case.join("v1.sql"))).await.unwrap_or_else(|e| panic!("{name}: v1.sql: {e}"));
         let mut origin = diff::postgres::read(&mut first).await.unwrap();
-        diff::postgres::declare(&mut first, &mut origin, &read(&case.join("v1.sql"))).await.unwrap();
+        diff::postgres::declare(&mut first, &mut origin, &read(&case.join("v1.sql")), None).await.unwrap();
         // A case whose way back can't hold the rows the plan left (a not-null column made again
         // with no value for them) names the error in `back-fails.txt`: the way back must fail
         // with it and change nothing, and the round trip then runs without the rows.
@@ -669,22 +684,25 @@ async fn oracle_schema(n: usize, case: PathBuf, base: String, version: i64) -> P
             let (from, to) = if direction == "from empty" { (&mut empty, &mut full) } else { (&mut full, &mut blank) };
             let label = direction;
             let mut target = diff::postgres::read(to).await.unwrap();
+            let now = diff::postgres::read(from).await.unwrap();
             if direction == "from empty" {
-                diff::postgres::declare(to, &mut target, &read(&case.join("setup.sql"))).await.unwrap();
+                diff::postgres::declare(to, &mut target, &read(&case.join("setup.sql")), Some(&now)).await.unwrap();
             }
-            let mut plan = diff::plan(&diff::postgres::read(from).await.unwrap(), &target, &alterer);
-            diff::postgres::style(from, &mut plan, &target.verbatim).await.unwrap();
+            let mut plan = diff::plan(&now, &target, &alterer);
+            diff::postgres::style(from, &mut plan, &now, &target).await.unwrap();
             // One case's plans are shown, to be read.
             if std::env::var("REYLO_CASE").is_ok() {
                 eprintln!("{name}, {direction}:\n{}", plan.sql());
             }
             let mut failed = None;
+            with_no_path(from, to, &now, &target).await;
             for s in plan.runnable() {
                 if let Err(err) = from.exec(s).await {
                     failed = Some(format!("{s}: {err}"));
                     break;
                 }
             }
+            from.exec("reset search_path").await.unwrap();
             let (mut only_a, mut only_b) = difference(&catalog(from).await.unwrap(), &catalog(to).await.unwrap());
             // An index the plan says it can't make again is missing from the plan's side, and
             // only it: one made by a cast since replaced, which it refuses rather than make

@@ -8,7 +8,7 @@
 //! time of day at midnight, so `24:00:00` arrives as `00:00:00`. The macros decode such a column
 //! through `Exact`, which reads the value itself and refuses what the Rust type cannot hold, so a
 //! read is exact or an error naming the column. A SQLite column declared a date or a time is read
-//! through it too, since SQLite stores any value there.
+//! through it too, since SQLite stores any value there, and so is a MySQL or SQLite BOOLEAN, which can hold 5.
 
 /// A value of `T`, decoded exactly: what `T` cannot hold is an error when the row is read.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash)]
@@ -349,23 +349,27 @@ pub(crate) mod decimal {
     }
 }
 
-/// A Postgres `numeric` as a `bigdecimal::BigDecimal`, which holds every finite one: sqlx's own
-/// decoder, with which NaN and the infinities are errors.
+/// A Postgres `numeric` as a `bigdecimal::BigDecimal`, which holds every finite one, with the zeros it shows:
+/// sqlx's own decoder reads `1.50` as `1.5000`.
 #[cfg(all(feature = "postgres", feature = "bigdecimal"))]
 impl<'r> crate::sqlx::Decode<'r, crate::sqlx::Postgres> for Exact<crate::sqlx::types::BigDecimal> {
     fn decode(value: crate::sqlx::postgres::PgValueRef<'r>) -> Result<Self, crate::sqlx::error::BoxDynError> {
-        Ok(Exact(<crate::sqlx::types::BigDecimal as crate::sqlx::Decode<'r, crate::sqlx::Postgres>>::decode(value)?))
+        use crate::sqlx::postgres::PgValueFormat;
+        Ok(Exact(match value.format() {
+            PgValueFormat::Binary => crate::pg_binary::PgBinary::decode_pg_binary(value.as_bytes()?, 0)?,
+            PgValueFormat::Text => value.as_str()?.parse().map_err(|e| format!("{e}: read the column as text (`x::text`) to keep it"))?,
+        }))
     }
 }
 
 /// A MySQL text column as a `String`, whatever its collation: sqlx 0.8 refuses text with a binary
 /// collation (`utf8mb4_bin`) for a `String`, which the engine has typed as text, and 0.9 reads it.
 #[cfg(feature = "mysql")]
-mod mysql {
+pub(crate) mod mysql {
     use super::Exact;
     use crate::sqlx::error::BoxDynError;
     use crate::sqlx::mysql::{MySql, MySqlTypeInfo, MySqlValueRef};
-    use crate::sqlx::{Decode, Type};
+    use crate::sqlx::{Decode, Type, ValueRef};
 
     impl Type<MySql> for Exact<String> {
         fn type_info() -> MySqlTypeInfo {
@@ -377,6 +381,100 @@ mod mysql {
         }
     }
 
+    /// A DECIMAL as a `rust_decimal::Decimal`, or an error where it has more digits than one holds: MySQL's has
+    /// up to 65, 30 of them after the point. sqlx's own decoder rounds those past the 28th.
+    #[cfg(feature = "rust_decimal")]
+    impl<'r> Decode<'r, MySql> for Exact<rust_decimal::Decimal> {
+        fn decode(value: MySqlValueRef<'r>) -> Result<Self, BoxDynError> {
+            decimal(<&str as Decode<'r, MySql>>::decode(value)?).map(Exact)
+        }
+    }
+
+    /// The value of a DECIMAL's text, which has a zero for each place the column does and the value doesn't, and a
+    /// ZEROFILL one's before it too.
+    #[cfg(feature = "rust_decimal")]
+    pub(crate) fn decimal(text: &str) -> Result<rust_decimal::Decimal, BoxDynError> {
+        let digits = |text: &str| {
+            let text = text.trim_start_matches('-').trim_start_matches('0');
+            if text.contains('.') { text.trim_end_matches('0').trim_end_matches('.').to_owned() } else { text.to_owned() }
+        };
+        let read = text.parse::<rust_decimal::Decimal>().ok().filter(|read| digits(&read.to_string()) == digits(text));
+        read.ok_or_else(|| "the value is out of rust_decimal's range: read the column as text (`cast(x as char)`) to keep it".into())
+    }
+
+    /// A `bigdecimal::BigDecimal` holds every DECIMAL.
+    #[cfg(feature = "bigdecimal")]
+    impl<'r> Decode<'r, MySql> for Exact<bigdecimal::BigDecimal> {
+        fn decode(value: MySqlValueRef<'r>) -> Result<Self, BoxDynError> {
+            <bigdecimal::BigDecimal as Decode<'r, MySql>>::decode(value).map(Exact)
+        }
+    }
+
+    macro_rules! decimal {
+        ($feature:literal, $ty:ty) => {
+            #[cfg(feature = $feature)]
+            impl Type<MySql> for Exact<$ty> {
+                fn type_info() -> MySqlTypeInfo {
+                    <$ty as Type<MySql>>::type_info()
+                }
+
+                fn compatible(ty: &MySqlTypeInfo) -> bool {
+                    <$ty as Type<MySql>>::compatible(ty)
+                }
+            }
+        };
+    }
+    decimal!("rust_decimal", rust_decimal::Decimal);
+    decimal!("bigdecimal", bigdecimal::BigDecimal);
+
+    /// A TINYINT(1), MySQL's BOOLEAN, which can hold any number of a byte: sqlx reads each but 0 as `true`.
+    impl Type<MySql> for Exact<bool> {
+        fn type_info() -> MySqlTypeInfo {
+            <bool as Type<MySql>>::type_info()
+        }
+
+        fn compatible(ty: &MySqlTypeInfo) -> bool {
+            <bool as Type<MySql>>::compatible(ty)
+        }
+    }
+
+    impl<'r> Decode<'r, MySql> for Exact<bool> {
+        fn decode(value: MySqlValueRef<'r>) -> Result<Self, BoxDynError> {
+            match <i64 as Decode<'r, MySql>>::decode(value)? {
+                0 => Ok(Exact(false)),
+                1 => Ok(Exact(true)),
+                other => Err(format!("the column holds {other}, which is neither 0 nor 1: read it as a number (`x + 0`) to keep it").into()),
+            }
+        }
+    }
+
+    /// An integer MySQL sends as a signed or an unsigned one, by how it ran the statement. sqlx reads neither as
+    /// the other.
+    macro_rules! integers {
+        ($($ty:ty),+) => {
+            $(
+                impl Type<MySql> for Exact<$ty> {
+                    fn type_info() -> MySqlTypeInfo {
+                        <$ty as Type<MySql>>::type_info()
+                    }
+
+                    fn compatible(ty: &MySqlTypeInfo) -> bool {
+                        <i64 as Type<MySql>>::compatible(ty) || <u64 as Type<MySql>>::compatible(ty)
+                    }
+                }
+
+                impl<'r> Decode<'r, MySql> for Exact<$ty> {
+                    fn decode(value: MySqlValueRef<'r>) -> Result<Self, BoxDynError> {
+                        let unsigned = <u64 as Type<MySql>>::compatible(&value.type_info());
+                        let read = if unsigned { <u64 as Decode<'r, MySql>>::decode(value)?.try_into()? } else { <i64 as Decode<'r, MySql>>::decode(value)?.try_into()? };
+                        Ok(Exact(read))
+                    }
+                }
+            )+
+        };
+    }
+    integers!(i8, i16, i32, i64, u8, u16, u32, u64);
+
     impl<'r> Decode<'r, MySql> for Exact<String> {
         fn decode(value: MySqlValueRef<'r>) -> Result<Self, BoxDynError> {
             let bytes = <&[u8] as Decode<'r, MySql>>::decode(value)?;
@@ -385,14 +483,36 @@ mod mysql {
     }
 }
 
-/// A SQLite column declared a date or a time. SQLite stores a value of any kind there, so what is read
-/// is text in a form SQLite's own date functions read: `2026-10-20`, a space or a `T`, `12:00`, `:00`,
+#[cfg(all(test, feature = "mysql", feature = "rust_decimal"))]
+mod mysql_tests {
+    #[test]
+    fn a_decimal_reads_exactly_or_is_refused() {
+        let read = |text: &str| super::mysql::decimal(text).map(|d| d.normalize().to_string()).map_err(drop);
+        // `decimal(65,30)`: each value has 30 places, and a Decimal holds 28.
+        assert_eq!(read("12345.670000000000000000000000000000"), Ok("12345.67".into()));
+        assert_eq!(read("-0.000000000000000000000000000100"), Ok("-0.0000000000000000000000000001".into()));
+        assert_eq!(read("0.000000000000000000000000000000"), Ok("0".into()));
+        assert_eq!(read("0.000000000000000000000000000010"), Err(()));
+        assert_eq!(read("12345678901234567890.123456789000000000000000000000"), Ok("12345678901234567890.123456789".into()));
+        assert_eq!(read("12345678901234567890123456789012345.123456789012345678901234567890"), Err(()));
+        assert_eq!((read("00000012.50"), read("00000000.00"), read("-0.10")), (Ok("12.5".into()), Ok("0".into()), Ok("-0.1".into())));
+        assert_eq!((read("120"), read("79228162514264337593543950335.00")), (Ok("120".into()), Ok("79228162514264337593543950335".into())));
+    }
+}
+
+/// A SQLite column declared a date, a time or a BOOLEAN. SQLite stores a value of any kind there, so what is read
+/// of a date is text in a form SQLite's own date functions read: `2026-10-20`, a space or a `T`, `12:00`, `:00`,
 /// a fraction, and `Z` or an offset. Anything else is an error, where sqlx's decoders read a number as
 /// seconds, and each crate's parser takes forms the others refuse (chrono, `24-10-20` as the year 24).
-#[cfg(all(feature = "sqlite", any(feature = "chrono", feature = "_time", feature = "uuid")))]
+#[cfg(feature = "sqlite")]
 #[cfg_attr(not(any(feature = "chrono", feature = "_time")), allow(dead_code, unused_macros))]
 mod sqlite {
     use super::Exact;
+    #[cfg(any(feature = "chrono", feature = "_time"))]
+    use crate::document::Text;
+    #[cfg(any(feature = "chrono", feature = "_time"))]
+    use crate::moment::Moment;
+    use crate::moment::{number, Parts};
     use crate::sqlx::error::BoxDynError;
     use crate::sqlx::sqlite::{Sqlite, SqliteTypeInfo, SqliteValueRef};
     use crate::sqlx::{Decode, Type, TypeInfo, ValueRef};
@@ -422,6 +542,23 @@ mod sqlite {
         parse(text).ok_or_else(|| format!("the column holds {text:?}, which is no {what}: read it as text (`cast(x as text)`) to keep it").into())
     }
 
+    /// A column declared BOOLEAN: 0 or 1. sqlx reads any other number as the integer SQLite makes of it, and refuses text and bytes itself.
+    impl<'r> Decode<'r, Sqlite> for Exact<bool> {
+        fn decode(value: SqliteValueRef<'r>) -> Result<Self, BoxDynError> {
+            let neither = |number: &dyn std::fmt::Display, kind| format!("the column holds {number}, which is neither 0 nor 1: read it as a number (`cast(x as {kind})`) to keep it").into();
+            // Each as it is stored: an integer past 2^53 is no f64, and a real past 2^63 no integer.
+            if value.type_info().name() == "REAL" {
+                let number = <f64 as Decode<Sqlite>>::decode(value)?;
+                return if number == 0.0 || number == 1.0 { Ok(Exact(number == 1.0)) } else { Err(neither(&number, "real")) };
+            }
+            match <i64 as Decode<Sqlite>>::decode(value)? {
+                0 => Ok(Exact(false)),
+                1 => Ok(Exact(true)),
+                number => Err(neither(&number, "integer")),
+            }
+        }
+    }
+
     /// A SQLite column declared `UUID`: its 16 bytes, as sqlx writes a `Uuid`, or its text.
     #[cfg(feature = "uuid")]
     impl<'r> Decode<'r, Sqlite> for Exact<::uuid::Uuid> {
@@ -437,21 +574,15 @@ mod sqlite {
         }
     }
 
-    /// The number `text` writes in `width` digits.
-    fn number(text: &str, width: usize) -> Option<u32> {
-        let digits = text.len() == width && text.bytes().all(|b| b.is_ascii_digit());
-        digits.then(|| text.parse().ok())?
-    }
-
     /// The year, month and day of `2026-10-20`.
-    fn date(text: &str) -> Option<(i32, u8, u8)> {
+    fn date(text: &str) -> Option<Parts> {
         let mut parts = text.splitn(3, '-');
         let (year, month, day) = (number(parts.next()?, 4)?, number(parts.next()?, 2)?, number(parts.next()?, 2)?);
-        Some((year as i32, month as u8, day as u8))
+        Some(Parts { date: Some((year as i32, month as u8, day as u8)), ..Parts::default() })
     }
 
     /// The hour, minute, second and nanosecond of `12:00`, `12:00:00` or `12:00:00.123`.
-    fn clock(text: &str) -> Option<(u8, u8, u8, u32)> {
+    fn clock(text: &str) -> Option<Parts> {
         let (whole, nanos) = match text.split_once('.') {
             Some((whole, fraction)) if whole.len() == 8 && fraction.len() <= 9 => (whole, number(fraction, fraction.len())? * 10_u32.pow(9 - fraction.len() as u32)),
             Some(_) => return None,
@@ -459,92 +590,63 @@ mod sqlite {
         };
         let mut parts = whole.splitn(3, ':');
         let (hour, minute, second) = (number(parts.next()?, 2)?, number(parts.next()?, 2)?, parts.next().map_or(Some(0), |s| number(s, 2))?);
-        Some((hour as u8, minute as u8, second as u8, nanos))
+        Some(Parts { clock: Some((hour as u8, minute as u8, second as u8, nanos)), ..Parts::default() })
     }
 
-    /// The date and the time of a text that holds both, unread, and the minutes its zone is east of
-    /// UTC: none where it names no zone, as SQLite reads it.
-    fn parts(text: &str) -> Option<(&str, &str, i64)> {
-        let (date, rest) = text.split_once([' ', 'T'])?;
-        if let Some(clock) = rest.strip_suffix('Z') {
-            return Some((date, clock, 0));
-        }
-        let Some(at) = rest.find(['+', '-']) else { return Some((date, rest, 0)) };
-        let (hours, minutes) = rest[at + 1..].split_once(':')?;
-        let (hours, minutes) = (number(hours, 2).filter(|h| *h < 15)?, number(minutes, 2).filter(|m| *m < 60)?);
-        let east = i64::from(hours * 60 + minutes);
-        Some((date, &rest[..at], if rest[at..].starts_with('-') { -east } else { east }))
-    }
-
-    /// Each crate's types, from its own date and time of day.
-    macro_rules! exact {
-        ($day:ty, $time:ty, $local:ty, $instant:ty) => {
-            exact!($day, "date, as `2026-10-20`", day);
-            exact!($time, "time of day, as `12:00:00`", time);
-            // One with no zone holds the UTC a text with none is in, and no other.
-            exact!($local, "date and time in UTC, as `2026-10-20 12:00:00`", |text| local(text).and_then(|(at, east)| (east == 0).then_some(at)));
-            exact!($instant, "date and time, as `2026-10-20T12:00:00Z`", |text| local(text).and_then(|(at, east)| instant(at, east)));
-        };
-        ($ty:ty, $what:literal, $parse:expr) => {
-            impl<'r> Decode<'r, Sqlite> for Exact<$ty> {
-                fn decode(value: SqliteValueRef<'r>) -> Result<Self, BoxDynError> {
-                    read(value, $what, $parse).map(Exact)
-                }
+    /// The date and the time of a text that holds both, and the seconds its zone is east of UTC: none
+    /// where it names no zone, as SQLite reads it.
+    fn instant(text: &str) -> Option<Parts> {
+        let (day, rest) = text.split_once([' ', 'T'])?;
+        let (time, east) = match (rest.strip_suffix('Z'), rest.find(['+', '-'])) {
+            (Some(time), _) => (time, 0),
+            (None, None) => (rest, 0),
+            (None, Some(at)) => {
+                let (hours, minutes) = rest[at + 1..].split_once(':')?;
+                let (hours, minutes) = (number(hours, 2).filter(|h| *h < 15)?, number(minutes, 2).filter(|m| *m < 60)?);
+                let east = (hours * 3600 + minutes * 60) as i32;
+                (&rest[..at], if rest[at..].starts_with('-') { -east } else { east })
             }
         };
+        Some(Parts { date: date(day)?.date, east: Some(east), ..clock(time)? })
+    }
+
+    /// One with no zone holds the UTC a text with none is in, and no other.
+    fn local(text: &str) -> Option<Parts> {
+        instant(text).filter(|parts| parts.east == Some(0)).map(|parts| Parts { east: None, ..parts })
+    }
+
+    /// Each crate's types, as a column of the table and as a value of it inside a JSON document.
+    macro_rules! exact {
+        ($($ty:ty, $what:literal, $parts:ident;)*) => {$(
+            impl<'r> Decode<'r, Sqlite> for Exact<$ty> {
+                fn decode(value: SqliteValueRef<'r>) -> Result<Self, BoxDynError> {
+                    read(value, $what, |text| $parts(text).and_then(Moment::of)).map(Exact)
+                }
+            }
+
+            impl Text<Sqlite> for $ty {
+                type Value = Self;
+
+                fn read(text: &str) -> Option<Self> {
+                    $parts(text).and_then(Moment::of)
+                }
+            }
+        )*};
     }
 
     #[cfg(feature = "chrono")]
-    mod chrono {
-        use super::*;
-        use ::chrono::{DateTime, NaiveDate, NaiveDateTime, NaiveTime, TimeDelta, Utc};
-
-        fn day(text: &str) -> Option<NaiveDate> {
-            let (year, month, day) = date(text)?;
-            NaiveDate::from_ymd_opt(year, month.into(), day.into())
-        }
-
-        fn time(text: &str) -> Option<NaiveTime> {
-            let (hour, minute, second, nanos) = clock(text)?;
-            NaiveTime::from_hms_nano_opt(hour.into(), minute.into(), second.into(), nanos)
-        }
-
-        fn local(text: &str) -> Option<(NaiveDateTime, i64)> {
-            let (date, clock, east) = parts(text)?;
-            Some((day(date)?.and_time(time(clock)?), east))
-        }
-
-        fn instant(at: NaiveDateTime, east: i64) -> Option<DateTime<Utc>> {
-            Some(at.checked_sub_signed(TimeDelta::minutes(east))?.and_utc())
-        }
-
-        exact!(NaiveDate, NaiveTime, NaiveDateTime, DateTime<Utc>);
+    exact! {
+        ::chrono::NaiveDate, "date, as `2026-10-20`", date;
+        ::chrono::NaiveTime, "time of day, as `12:00:00`", clock;
+        ::chrono::NaiveDateTime, "date and time in UTC, as `2026-10-20 12:00:00`", local;
+        ::chrono::DateTime<::chrono::Utc>, "date and time, as `2026-10-20T12:00:00Z`", instant;
     }
 
     #[cfg(feature = "_time")]
-    mod time {
-        use super::*;
-        use ::time::{Date, Duration, Month, OffsetDateTime, PrimitiveDateTime, Time};
-
-        fn day(text: &str) -> Option<Date> {
-            let (year, month, day) = date(text)?;
-            Date::from_calendar_date(year, Month::try_from(month).ok()?, day).ok()
-        }
-
-        fn time(text: &str) -> Option<Time> {
-            let (hour, minute, second, nanos) = clock(text)?;
-            Time::from_hms_nano(hour, minute, second, nanos).ok()
-        }
-
-        fn local(text: &str) -> Option<(PrimitiveDateTime, i64)> {
-            let (date, clock, east) = parts(text)?;
-            Some((PrimitiveDateTime::new(day(date)?, time(clock)?), east))
-        }
-
-        fn instant(at: PrimitiveDateTime, east: i64) -> Option<OffsetDateTime> {
-            Some(at.checked_sub(Duration::minutes(east))?.assume_utc())
-        }
-
-        exact!(Date, Time, PrimitiveDateTime, OffsetDateTime);
+    exact! {
+        ::time::Date, "date, as `2026-10-20`", date;
+        ::time::Time, "time of day, as `12:00:00`", clock;
+        ::time::PrimitiveDateTime, "date and time in UTC, as `2026-10-20 12:00:00`", local;
+        ::time::OffsetDateTime, "date and time, as `2026-10-20T12:00:00Z`", instant;
     }
 }

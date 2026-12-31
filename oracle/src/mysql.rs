@@ -71,7 +71,7 @@
 //! changes nothing else; a problem found there says so.
 
 use reylo_engine_core::types::{ArrayType, BytesType, DateTimeType, DurationType, GeometrySubtype, GeometryType, InstantType, Kind, Size, SizeUnit, StringType, Type};
-use crate::seed::{beyond, schema_contradiction, decimal_contradiction, fact_contradiction, length_contradiction, literal_contradiction, not_read_only, read_only, report, tick_digits, Fill, Report, Scenario, Tally, EMPTY, SCENARIOS};
+use crate::seed::{beyond, decimal_contradiction, fact_contradiction, length_contradiction, literal_contradiction, not_read_only, read_only, report, tick_digits, Fill, Report, Scenario, Tally, EMPTY, SCENARIOS};
 use mysql_async::prelude::Queryable;
 use mysql_async::{Conn, Opts, OptsBuilder, Statement, Value as My};
 use reylo_engine::clients::mysql_async::{message, quote};
@@ -900,6 +900,14 @@ fn bindings(ty: &Value, hint: Option<(u8, bool)>) -> Vec<Bound> {
     out
 }
 
+fn parameter_bindings(param: &Value, hint: Option<(u8, bool)>) -> Vec<Bound> {
+    let mut values = bindings(&param["type"], hint);
+    if let Some(row) = crate::seed::structured_sample(param) {
+        values.insert(0, Bound { value: My::Bytes(row.as_bytes().to_vec()), literal: quote(&row), shown: row });
+    }
+    values
+}
+
 /// A statement's parameters, several assignments: each takes the next value of every pool, and
 /// then, as the seeding lays its rows, each value of one pool stands beside the first value of
 /// every other, so a key of two columns meets every value of each beside a row that holds it.
@@ -1076,7 +1084,7 @@ async fn check(server: &mut Server, state: &mut State<'_>, statements: &[(String
             let mut forms = vec![(text.clone(), "", false)];
             forms.extend(buffered(&text).map(|text| (text, "; through SQL_BUFFER_RESULT", false)));
             // And once as a driver that binds nothing sends it: each value a literal in the text.
-            let marks: Vec<(usize, usize)> = analysis["rewritten"]["spans"].as_array().map(|spans| spans.iter().filter_map(|s| Some((s[2].as_u64()? as usize, s[3].as_u64()? as usize))).collect()).unwrap_or_default();
+            let marks: Vec<(usize, usize)> = analysis["rewritten"]["tokens"].as_array().map(|tokens| tokens.iter().filter_map(|t| Some((t["start"].as_u64()? as usize, t["end"].as_u64()? as usize))).collect()).unwrap_or_default();
             if !params.is_empty() && marks.len() == order.len() {
                 forms.push((text.clone(), "; written into the text", true));
             }
@@ -1096,7 +1104,7 @@ async fn check(server: &mut Server, state: &mut State<'_>, statements: &[(String
                             .iter()
                             .map(|p| {
                                 let mut pool: Vec<Bound> = Vec::new();
-                                for bound in bindings(&p["type"], None) {
+                                for bound in parameter_bindings(p, None) {
                                     if !pool.iter().any(|b| b.literal == bound.literal) {
                                         pool.push(Bound { shown: bound.literal.clone(), ..bound });
                                     }
@@ -1129,7 +1137,7 @@ async fn check(server: &mut Server, state: &mut State<'_>, statements: &[(String
                         let pools = params
                             .iter()
                             .map(|p| {
-                                let mut pool = bindings(&p["type"], order.iter().position(|n| Some(n.as_str()) == p["name"].as_str()).and_then(|i| hints.get(i).copied()));
+                                let mut pool = parameter_bindings(p, order.iter().position(|n| Some(n.as_str()) == p["name"].as_str()).and_then(|i| hints.get(i).copied()));
                                 if p["nullable"].as_bool().unwrap_or(false) {
                                     pool.push(Bound { value: My::NULL, literal: "NULL".into(), shown: "NULL".into() });
                                 }
@@ -1184,7 +1192,7 @@ async fn check(server: &mut Server, state: &mut State<'_>, statements: &[(String
                                 Some(value) if col["type"]["kind"] == "boolean" && !matches!(value, My::NULL) && !is_truth(value) => found.push(format!("{file}: column {name} typed bool holds {value:?} with ({shown})")),
                                 Some(My::Bytes(bytes)) if returned.get(i).is_some_and(|c| c.code == 245) => {
                                     let why = match crate::seed::document(bytes) {
-                                        Ok(document) => document.and_then(|document| json_contradiction(&col["type"], &document, col["nullable"].as_bool().unwrap_or(false), "")),
+                                        Ok(document) => document.and_then(|document| json_contradiction(&col["type"], &document, col["nullable"].as_bool().unwrap_or(false))),
                                         Err(why) => Some(format!("typed as JSON holds {why}")),
                                     };
                                     if let Some(why) = why {
@@ -1459,7 +1467,7 @@ async fn written_though_read_only(server: &mut Server, state: &mut State<'_>, st
         };
         // Each parameter bound as mysql2 binds it, by the type the prepare gives its first `?`.
         let hints: Vec<(u8, bool)> = statement.params().iter().map(|p| (p.column_type() as u8, p.flags().contains(mysql_async::consts::ColumnFlags::UNSIGNED_FLAG))).collect();
-        let pools: Vec<Vec<Bound>> = params.iter().map(|p| bindings(&p["type"], order.iter().position(|n| *n == p["name"]).and_then(|i| hints.get(i).copied()))).collect();
+        let pools: Vec<Vec<Bound>> = params.iter().map(|p| parameter_bindings(p, order.iter().position(|n| *n == p["name"]).and_then(|i| hints.get(i).copied()))).collect();
         // The first values it runs with to its end are the ones it is held on.
         let mut ran = false;
         let mut shown = String::new();
@@ -1575,7 +1583,7 @@ fn classes(ty: &Type) -> Option<Vec<&'static str>> {
             Kind::DateTime(_) | Kind::Instant(_) => vec!["timestamp"],
             Kind::Date(_) => vec!["date"],
             Kind::Duration(_) => vec!["time"],
-            Kind::Json(_) => vec!["json"],
+            Kind::Json(_) | Kind::JsonEncoded(_) => vec!["json"],
             Kind::Array(_) if m.label.as_deref() == Some("bit") => vec!["bytea"],
             Kind::Bytes(_) => vec!["bytea"],
             Kind::String(_) => vec!["text"],
@@ -1706,7 +1714,7 @@ fn day_of(text: &str) -> Option<(i64, u8, u8)> {
 }
 
 /// A text's length in the unit its size counts, and that unit's name.
-fn text_length(size: &Size, text: &str) -> (u64, &'static str) {
+pub(crate) fn text_length(size: &Size, text: &str) -> (u64, &'static str) {
     match size.unit {
         Some(SizeUnit::Byte) => (text.len() as u64, "bytes"),
         Some(SizeUnit::CodeUnit) => (text.encode_utf16().count() as u64, "UTF-16 units"),
@@ -1730,15 +1738,15 @@ fn fraction_contradiction(tick: &str, text: &str) -> Option<String> {
 }
 
 
-/// Why a JSON document contradicts the schema the engine gave it, if it does ([`schema_contradiction`]),
+/// Why JSON contradicts the type the engine gave it, if it does ([`crate::seed::json_contradiction`]),
 /// but for the JSON null at the top of a document whose place may hold SQL's NULL, which a document
 /// writes alike.
-fn json_contradiction(ty: &Value, json: &Value, nullable: bool, path: &str) -> Option<String> {
+fn json_contradiction(ty: &Value, json: &Value, nullable: bool) -> Option<String> {
     let ty: Type = serde_json::from_value(ty.clone()).ok()?;
     if json.is_null() && nullable {
         return None;
     }
-    schema_contradiction(&ty.schema().unwrap_or(Value::Bool(true)), json, path, false)
+    crate::seed::json_contradiction(&ty, json, "", crate::seed::Writer::of(reylo_engine_core::dialect::Dialect::Mysql))
 }
 
 #[cfg(test)]
@@ -1921,40 +1929,42 @@ mod tests {
     }
 
     #[test]
-    fn a_json_document_is_held_against_its_schema() {
-        // The type an analysis writes for a document of `content` MySQL built.
-        let written = |content: Value| serde_json::to_value(Type::json_of(reylo_engine_core::types::Slot::non_null(serde_json::from_value(content).unwrap())).with_documents_written(reylo_engine_core::dialect::Dialect::Mysql, &|_| None)).unwrap();
+    fn a_json_document_is_held_against_its_type() {
+        // The type of a document `value` was written into.
+        let written = |value: Value| json!({ "kind": "json_encoded", "value": { "type": value } });
         let shape = written(json!({ "kind": "struct", "fields": [
             { "name": "id", "type": { "kind": "integer", "bits": 32, "label": "int" } },
             { "name": "ok", "type": { "kind": "boolean" }, "nullable": true },
             { "name": "tags", "type": { "kind": "array", "element": { "type": { "kind": "string", "label": "varchar" } } } },
         ] }));
-        let check = |document: Value| json_contradiction(&shape, &document, false, "");
+        let check = |document: Value| json_contradiction(&shape, &document, false);
         assert_eq!(check(json!({ "id": 1, "ok": null, "tags": ["a"] })), None);
         assert_eq!(check(json!({ "id": null, "ok": true, "tags": [] })).as_deref(), Some("has a null at .id, typed non-null"));
         assert_eq!(check(json!({ "id": "1", "ok": true, "tags": [] })).as_deref(), Some(r#"holds "1" at .id, typed int32"#));
-        assert_eq!(check(json!({ "id": 1, "ok": 1, "tags": [] })).as_deref(), Some("holds 1 at .ok, typed boolean?"));
+        // A truth value is `true` or 1, by the function that gives it.
+        assert_eq!(check(json!({ "id": 1, "ok": 1, "tags": [] })), None);
+        assert!(check(json!({ "id": 1, "ok": 2, "tags": [] })).is_some());
         let either = written(json!({ "kind": "union", "members": [{ "kind": "boolean" }, { "kind": "integer", "bits": 64, "label": "bigint" }] }));
-        assert_eq!(json_contradiction(&either, &json!(true), false, ".ok"), None);
-        assert_eq!(json_contradiction(&either, &json!(1), false, ".ok"), None);
-        assert_eq!(json_contradiction(&either, &json!("1"), false, ".ok").as_deref(), Some(r#"holds "1" at .ok, typed boolean | int64"#));
+        assert_eq!(json_contradiction(&either, &json!(true), false), None);
+        assert_eq!(json_contradiction(&either, &json!(2), false), None);
+        assert_eq!(json_contradiction(&either, &json!("1"), false).as_deref(), Some(r#"holds "1" at the top, typed boolean | uint1 | int64"#));
         assert_eq!(check(json!({ "id": 1, "ok": true, "tags": [null] })).as_deref(), Some("has a null at .tags[0], typed non-null"));
         assert_eq!(check(json!({ "id": 1, "ok": true })).as_deref(), Some("has no key .tags"));
         assert!(check(json!([1])).is_some_and(|why| why.starts_with("holds [1] at the top, typed {")));
         assert_eq!(check(Value::Null).as_deref(), Some("has a null at the top, typed non-null"));
-        assert_eq!(json_contradiction(&shape, &Value::Null, true, ""), None);
+        assert_eq!(json_contradiction(&shape, &Value::Null, true), None);
         // Any JSON inside a document is any JSON value, JSON's null among them.
         let any = written(json!({ "kind": "struct", "fields": [{ "name": "p", "type": { "kind": "json", "label": "json" } }] }));
-        assert_eq!(json_contradiction(&any, &json!({ "p": null }), false, ""), None);
+        assert_eq!(json_contradiction(&any, &json!({ "p": null }), false), None);
         // An integer is a JSON integer between its bounds, and a date and a time the text MySQL writes for one.
-        let leaf = |ty: Value, value: Value| json_contradiction(&written(ty), &value, false, ".n");
-        assert_eq!(leaf(json!({ "kind": "integer", "bits": 32, "label": "int" }), json!(1.5)).as_deref(), Some("holds 1.5 at .n, typed int32"));
+        let leaf = |ty: Value, value: Value| json_contradiction(&written(ty), &value, false);
+        assert_eq!(leaf(json!({ "kind": "integer", "bits": 32, "label": "int" }), json!(1.5)).as_deref(), Some("holds 1.5 at the top, typed int32"));
         assert_eq!(leaf(json!({ "kind": "integer", "bits": 64, "unsigned": true, "label": "bigint" }), json!(18446744073709551615u64)), None);
         let date = json!({ "kind": "date", "label": "date" });
         for text in ["2026-01-01", "0000-00-00", "2026-00-00"] {
             assert_eq!(leaf(date.clone(), json!(text)), None, "{text}");
         }
-        assert!(leaf(date, json!("2026-01-01 00:00:00.000000")).is_some_and(|why| why.starts_with(r#"holds "2026-01-01 00:00:00.000000" at .n, typed"#)));
+        assert!(leaf(date, json!("2026-01-01 00:00:00.000000")).is_some_and(|why| why.starts_with(r#"holds "2026-01-01 00:00:00.000000" at the top, typed"#)));
         let datetime = json!({ "kind": "datetime", "tick": "1/1000000", "label": "datetime" });
         assert_eq!(leaf(datetime.clone(), json!("2026-01-01 12:00:00.500000")), None);
         assert!(leaf(datetime, json!("2026-01-01")).is_some());

@@ -20,13 +20,23 @@ pub mod migrate;
 #[cfg(feature = "migrate")]
 pub use reylo_macros::migrate;
 
+#[doc(hidden)]
+pub mod document;
 mod enums;
 mod exact;
+// What reads a date's text, which only a date library's feature calls.
+#[cfg_attr(not(any(feature = "chrono", feature = "_time")), allow(dead_code))]
+mod moment;
 mod structured;
 #[cfg(feature = "postgres")]
 mod pg_binary;
 #[cfg(feature = "postgres")]
 mod pg_codecs;
+#[cfg(feature = "postgres")]
+mod row_order;
+mod finite;
+mod json;
+mod json_schema;
 #[cfg(feature = "mysql")]
 mod mysql_types;
 #[cfg(all(feature = "postgres", feature = "pgvector"))]
@@ -35,8 +45,11 @@ mod vector;
 mod network;
 #[cfg(feature = "jiff")]
 mod jiff_codec;
+mod fit;
+mod nested;
 pub use enums::{Covers, Enum, EnumId, HasLabel, HasLabels, Label, Labels, UnexpectedRow};
 pub use exact::Exact;
+pub use nested::Nested;
 
 #[cfg(all(feature = "sqlx_0_9", feature = "sqlx_0_8"))]
 compile_error!("reylo's sqlx_0_9 and sqlx_0_8 features are both on: turn on the one of the sqlx the crate runs on, with `default-features = false` for sqlx_0_8");
@@ -48,9 +61,8 @@ compile_error!("reylo's sqlite feature runs on sqlx 0.9 alone: sqlx 0.8's SQLite
 // What the expansion names, so that a crate needs no dependency of its own on them.
 pub use serde;
 pub use serde_json;
-/// The sqlx the crate runs on, with the query macros that run on it: `reylo::sqlx::query!` and
-/// `#[reylo::sqlx::sql]`, which stand in for sqlx's own `query!` here. `reylo::query!` and
-/// `#[reylo::sql]` are the same two macros.
+/// The sqlx the crate runs on. Its `query!` here is `reylo::query!`, not sqlx's own, and `#[reylo::sqlx::sql]`
+/// is `#[reylo::sql]`.
 pub mod sqlx {
     #[cfg(feature = "macros")]
     pub use reylo_macros::{query, sql};
@@ -72,8 +84,12 @@ pub mod __private {
     #[cfg(all(feature = "sqlx_0_8", not(feature = "sqlx_0_9")))]
     pub type ArgumentBuffer<'q, DB> = <DB as sqlx::Database>::ArgumentBuffer<'q>;
 
+    pub use crate::document;
     pub use futures_core::stream::BoxStream;
-    pub use crate::structured::{json_text, mysql_wire, pg_f32_vector, pg_json_array_wire, pg_wire, sqlite_wire, JsonText, MysqlWire, PgJsonArray, PgWire, SqliteWire, Wire};
+    pub use crate::fit::{fit_member, fit_param, Fit, Fitted, Limit};
+    pub use crate::json_schema::{checked, written, Checked, JsonSchema};
+    pub use crate::structured::{given, held_rows, Form, json_member, json_rest, json_text, mysql_wire, Insert, pg_f32_vector, pg_json_array_wire, pg_wire, set_of_labels, sqlite_wire, JsonText, MysqlWire, PgJsonArray, PgWire, Rule, SetText, SqliteWire, Wire};
+    pub use crate::nested::{even, nest, nest_ref, whole_arrays};
     #[cfg(feature = "postgres")]
     pub use crate::structured::{
         pg_hex_wire, pg_int2vector_wire, pg_multirange_wire, pg_oidvector_wire, PgHexWire, PgInt2VectorWire, PgMultirangeWire, PgOidVectorWire, PgRangeText,
@@ -82,12 +98,16 @@ pub mod __private {
     pub use crate::structured::pg_f16_vector;
     #[cfg(feature = "postgres")]
     pub use crate::pg_binary::{
-        decode_pg_range, encode_pg_len_prefixed, encode_pg_range, unwrap_domain, PgBinary, PgBinaryArray, PgBinaryEnum, PgBinaryJson, PgBinaryOptArray, PgBinaryRecord, PgDomainWrap, PgJsonRaw, PgNamedEncode, PgOidEncode, PgRangeCodec,
+        decode_pg_range, encode_pg_len_prefixed, encode_pg_range, is_named, unwrap_domain, PgBinary, PgBinaryArray, PgBinaryEnum, PgBinaryJson, PgBinaryOptArray, PgBinaryRecord, PgDomainWrap, PgRangeCodec,
     };
     #[cfg(feature = "postgres")]
     pub use crate::pg_codecs::{
         PgChar, PgCiText, PgGeography, PgGeometry, PgInt2Vector, PgJsonPath, PgLsn, PgLtxtQuery, PgMacAddr8, PgOidVector, PgRefCursor, PgRegDatabase, PgRegOid, PgSnapshot, PgSparseVec, PgTid, PgTsQuery, PgTsVector, PgU32, PgXid8, PgXml,
     };
+    #[cfg(feature = "postgres")]
+    pub use crate::row_order::{read_row, PgFields};
+    #[cfg(feature = "postgres")]
+    pub use crate::nested::{BindNested, PgNested, PgOptNested};
     #[cfg(feature = "mysql")]
     pub use crate::mysql_types::{MySqlGeometry, MySqlVector, MySqlVectorCodec, Sqlx09Only};
     #[cfg(all(feature = "postgres", feature = "pgvector"))]
@@ -244,32 +264,6 @@ pub mod __private {
                 sqlx::Error::ColumnDecode { index: name.map_or(index, String::from), source }
             }
             error => error,
-        }
-    }
-
-    /// The fields of a Postgres row value in the order its statement was typed with, each that is a row
-    /// value itself, or an array of one, with its own.
-    #[cfg(feature = "postgres")]
-    pub struct PgFields(pub &'static [(&'static str, Option<&'static PgFields>)]);
-
-    /// Refuses a row value whose fields are in another order on this database: Postgres sends them by
-    /// position alone, so two of one type would trade places. An anonymous record names no fields.
-    #[cfg(feature = "postgres")]
-    pub fn same_fields(ty: &sqlx::postgres::PgTypeInfo, expected: &PgFields) -> Result<(), sqlx::error::BoxDynError> {
-        use sqlx::postgres::PgTypeKind;
-        match ty.kind() {
-            PgTypeKind::Domain(base) => same_fields(base, expected),
-            PgTypeKind::Array(element) => same_fields(element, expected),
-            PgTypeKind::Composite(fields) => {
-                if !fields.iter().map(|(name, _)| name.as_str()).eq(expected.0.iter().map(|(name, _)| *name)) {
-                    let here = fields.iter().map(|(name, _)| name.as_str()).collect::<Vec<_>>().join(", ");
-                    let typed = expected.0.iter().map(|(name, _)| *name).collect::<Vec<_>>().join(", ");
-                    let name = sqlx::TypeInfo::name(ty);
-                    return Err(format!("{name} is ({here}) on this database, and ({typed}) on the one this query was typed with. Postgres sends a row's fields by position: select its columns, or to_jsonb(…), which names them").into());
-                }
-                fields.iter().zip(expected.0).filter_map(|((_, ty), (_, inner))| inner.map(|inner| (ty, inner))).try_for_each(|(ty, inner)| same_fields(ty, inner))
-            }
-            _ => Ok(()),
         }
     }
 

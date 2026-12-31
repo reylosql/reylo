@@ -49,6 +49,7 @@ mod past;
 #[cfg(feature = "cli")]
 mod replay;
 mod keys;
+mod protect;
 pub mod sql;
 pub mod terminal;
 mod time;
@@ -56,7 +57,7 @@ mod time;
 pub mod turso;
 
 #[cfg(feature = "cli")]
-pub use commands::{create, db_introspect, db_push, db_push_watch, db_reset, db_wipe, deploy, dev, dry_run, dry_run_then, history_pull, history_push, init, lock_from_history, named_url, release_database, run_sql, run_sql_rows, status, Choices, NamedUrl, Push};
+pub use commands::{create, db_introspect, db_protect, db_push, db_push_watch, db_reset, db_unprotect, db_wipe, deploy, dev, dry_run, dry_run_then, history_pull, history_push, init, lock_from_history, named_url, release_database, run_sql, run_sql_rows, status, Choices, NamedUrl, Push};
 pub use commands::{deploy_on_host, release_on_host, status_on_host, Declared, Embedded, Options};
 
 /// What went wrong, as a sentence for the person running the command, with the database's own code

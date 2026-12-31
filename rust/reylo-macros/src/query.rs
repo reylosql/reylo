@@ -3,7 +3,7 @@
 
 use reylo_build::analysis::Found;
 use reylo_build::packages::Own;
-use reylo_build::{Dialect, Enabled, Features, Overrides, Partial, PartialField, RowOverride, RustCodecs};
+use reylo_build::{Dialect, Enabled, Features, Overrides, Partial, PartialField, Project, RowOverride};
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
@@ -23,7 +23,7 @@ pub(crate) fn inline(input: TokenStream) -> TokenStream {
         let project = project(sql.span())?;
         let (dialect, analysis) = analyze(&project, &sql)?;
         let duration = reylo_build::holds_duration(&analysis);
-        features(project.config.rust.codecs, duration, sql.span()).expression(dialect, &analysis, sql.span(), &args, query_inputs(Some(&project), duration))
+        features(&project.config, duration, sql.span()).expression(dialect, &analysis, sql.span(), &args, query_inputs(Some(&project), duration))
     };
     parse.parse(input).unwrap_or_else(|e| {
         let error = e.to_compile_error();
@@ -192,7 +192,7 @@ fn items(project: &Arc<Found>, sql: &LitStr, overrides: &Overrides) -> syn::Resu
     let span = sql.span();
     let (dialect, analysis) = analyze(project, sql)?;
     let duration = reylo_build::holds_duration(&analysis);
-    Ok((features(project.config.rust.codecs, duration, span).module(dialect, &analysis, span, overrides, false)?.tokens, duration))
+    Ok((features(&project.config, duration, span).module(dialect, &analysis, span, overrides, false)?.tokens, duration))
 }
 
 /// The analysis of the statement `sql`: the engine's diagnostics as errors at the literal, each placed
@@ -203,6 +203,11 @@ fn analyze(project: &Arc<Found>, sql: &LitStr) -> syn::Result<(Dialect, serde_js
         let each = diagnostics.iter().map(|d| (d["message"].as_str().unwrap_or("the statement cannot be analyzed"), d["start"].as_u64().map_or(0, |s| s as usize)));
         return Err(refused(sql, each));
     }
+    // The compiler names no file for some of the literals another macro makes.
+    let analysis = match (sql.span().unwrap().local_file(), std::env::var_os("CARGO_MANIFEST_DIR")) {
+        (Some(file), Some(krate)) => reylo_build::analysis::sourced(project, analysis, &file, krate.as_ref()),
+        _ => analysis,
+    };
     Ok((dialect, analysis))
 }
 
@@ -246,12 +251,12 @@ fn own(duration: bool) -> Option<Own> {
 
 /// The crates the expansion at `span` uses: those the project's `rust.codecs` names, else this crate's
 /// own, where the build has two for one kind of value, or jiff for a `duration`.
-fn features(codecs: RustCodecs, duration: bool, span: proc_macro2::Span) -> Features {
+fn features(project: &Project, duration: bool, span: proc_macro2::Span) -> Features {
     let on = enabled();
-    let Some(own) = own(duration) else { return on.features(on, codecs) };
+    let Some(own) = own(duration) else { return on.features(on, project) };
     let (krate, file) = (std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default(), span.unwrap().local_file());
     let (krate, file) = (std::path::Path::new(&krate), file.as_deref());
-    Features { sqlx_durations: codecs.dates.is_none() && !own.dates(krate, file), ..on.features(own.features(krate, file, on), codecs) }
+    Features { sqlx_durations: project.rust.codecs.dates.is_none() && !own.dates(krate, file), ..on.features(own.features(krate, file, on), project) }
 }
 
 pub(crate) fn reflect(attr: TokenStream, item: TokenStream) -> TokenStream {

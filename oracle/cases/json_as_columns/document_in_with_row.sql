@@ -1,0 +1,1 @@
+with s as (select plan, jsonb_agg(jsonb_build_object('id', id, 'name', name)) as members from users group by plan) select members, jsonb_build_object('members', members) as built, to_jsonb(s) as whole, row_to_json(s) as row from s

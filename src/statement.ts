@@ -26,7 +26,7 @@ export type Read = (v: any, name: string, exact?: boolean) => unknown;
 export type Param = number | readonly [name: string, nulls?: 0 | 1 | 2, write?: Write | undefined, fixed?: unknown];
 
 /** The statement bound to one call's parameters: its values in placeholder order, and its text, which differs from the statement's own only for a structured insert. Its writers record the places of the JSON texts among the values, for a driver that serializes JSON itself (Bun.sql), and of the integers past a number, for one that binds no BigInt there (D1, and mysql2 for a BIT). */
-export type Bound = { text: string; values: unknown[]; marks: Marks | undefined; signal?: AbortSignal | undefined; taken?: boolean; trace?: { changed?: readonly string[] } | undefined; json?: number[]; wide?: number[]; /** The places of the values a query defined by hand gives no type, which the driver writes its own way. */ given?: number[]; /** The client the statement is bound for, where there is one. */ key?: object | undefined; /** The row types whose fields' order `key` has yet to say, by name, and what writes a value of them again once it has (src/row-order.ts). */ late?: (readonly [names: readonly string[], again: (catalog: import("./row-order.ts").Catalog) => void])[] };
+export type Bound = { text: string; values: unknown[]; marks: Marks | undefined; signal?: AbortSignal | undefined; taken?: boolean; trace?: { changed?: readonly string[] } | undefined; json?: number[]; wide?: number[]; /** The places of each DECIMAL's and each TIME's text on MySQL, which a driver that writes values into the statement writes as its type. */ decimals?: number[] | undefined; times?: number[] | undefined; /** The places of the values a query defined by hand gives no type, which the driver writes its own way. */ given?: number[] };
 
 export type Statement<D extends Dialect = any> = {
   readonly dialect: D;
@@ -50,7 +50,7 @@ export type Statement<D extends Dialect = any> = {
   readonly oids?: readonly (number | undefined)[] | undefined;
   /** The columns' readers and row builder, where only the client can say them (src/postgres-rare.ts). */
   readonly live?: Live | undefined;
-  /** What the database is asked before the statement runs (a money parameter's locale, a row value's order of fields), by a statement of one value, on the client `key`. */
+  /** What the database is asked before the statement runs (a money parameter's locale), by a statement of one value, on the client `key`. */
   readonly before?: ((ask: (sql: string) => Promise<unknown>, key: object, bound: Bound) => Promise<void> | undefined) | undefined;
   /** The statement clauses were first given to, and every clause this one holds, which a later `.extend()` adds to (src/clauses-core.ts). */
   readonly composed?: { readonly base: Statement; readonly clauses: readonly import("./clauses-core.ts").Clause[] } | undefined;
@@ -107,17 +107,17 @@ export function required(name: string, v: unknown): never {
   throw new ParameterError(`Parameter "${name}" is ${v === null ? "null" : "missing"}, and the statement takes no null for it.`);
 }
 
-/** The statement bound to a call's parameters, on the client `key` where there is one. */
-export function encode(q: Statement, params: unknown = {}, key?: object): Bound {
+/** The statement bound to a call's parameters. */
+export function encode(q: Statement, params: unknown = {}): Bound {
   if (params === null || typeof params !== "object" || Array.isArray(params)) {
     throw new ParameterError(`The parameters are one object, keyed by name: { ${paramNames(q).map((n) => `${/^\w+$/.test(n) ? n : JSON.stringify(n)}: ...`).join(", ")} }.`);
   }
   const values: unknown[] = [];
-  const bound: Bound = { text: q.sql, values, marks: q.marks, key };
+  const bound: Bound = { text: q.sql, values, marks: q.marks };
   for (const p of q.params) {
     if (typeof p === "number") {
       // What the writer noted of the value holds at each of its places.
-      for (const places of [bound.wide, bound.given]) if (places?.includes(p)) places.push(values.length);
+      for (const places of [bound.wide, bound.given, bound.decimals, bound.times]) if (places?.includes(p)) places.push(values.length);
       values.push(values[p]);
       continue;
     }

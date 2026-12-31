@@ -41,11 +41,20 @@ type GetInvoiceRow struct {
 
 // GetInvoiceDoc is the object in the column doc.
 type GetInvoiceDoc struct {
-	ID       uuid.UUID  `json:"id"`
-	Total    JSONExact  `json:"total"`
-	Discount *JSONExact `json:"discount"`
-	Due      string     `json:"due"`
+	ID       uuid.UUID `json:"id"`
+	Total    float64   `json:"total"`
+	Discount *float64  `json:"discount"`
+	Due      string    `json:"due"`
 }
+
+var getInvoiceDocKeys = []reyloJSONKey[GetInvoiceDoc]{
+	reyloKeyOf("id", func(v *GetInvoiceDoc) *uuid.UUID { return &v.ID }, reyloJSON[uuid.UUID], false),
+	reyloKeyOf("total", func(v *GetInvoiceDoc) *float64 { return &v.Total }, reyloInJSON(reyloVia("numeric", reyloExactNumeric)), false),
+	reyloKeyOf("discount", func(v *GetInvoiceDoc) **float64 { return &v.Discount }, reyloJSONOrNil(reyloInJSON(reyloVia("numeric", reyloExactNumeric))), false),
+	reyloKeyOf("due", func(v *GetInvoiceDoc) *string { return &v.Due }, reyloInJSON(reyloVia("date", reyloDateText)), false),
+}
+
+func (v *GetInvoiceDoc) reyloKeys(b []byte) error { return reyloReadKeys(v, b, getInvoiceDocKeys) }
 
 // Run runs the statement and returns its row, or nil when it finds none.
 func (q GetInvoiceQuery) Run(ctx context.Context, db DBTX) (*GetInvoiceRow, error) {
@@ -69,7 +78,7 @@ func (q GetInvoiceQuery) Queue(b *pgx.Batch) *Queued[*GetInvoiceRow] {
 }
 
 func scanGetInvoiceRow(row pgx.CollectableRow) (r GetInvoiceRow, err error) {
-	if err = reyloScanFields(row, []string{"id", "total", "discount", "parts", "due", "paid", "sent_at", "seen_at", "opens", "term", "grace", "ip", "net", "doc"}, &r.ID, reyloIntoExact(&r.Total), reyloIntoExactOrNil(&r.Discount), reyloScanAs(&r.Parts, reyloReadList(reyloOrNil(reyloVia("numeric", reyloExactNumeric)))), reyloIntoText(&r.Due), reyloIntoTextOrNil(&r.Paid), reyloIntoText(&r.SentAt), reyloIntoText(&r.SeenAt), reyloScanAs(&r.Opens, reyloOrNil(reyloReadClock)), reyloScanAs(&r.Term, reyloReadInterval), reyloScanAs(&r.Grace, reyloOrNil(reyloReadInterval)), &r.IP, &r.Net, reyloScanInto(&r.Doc, reyloParseJSON[GetInvoiceDoc])); err != nil {
+	if err = reyloScanFields(row, []string{"id", "total", "discount", "parts", "due", "paid", "sent_at", "seen_at", "opens", "term", "grace", "ip", "net", "doc"}, &r.ID, reyloIntoExact(&r.Total), reyloIntoExactOrNil(&r.Discount), reyloScanAs(&r.Parts, reyloReadList(reyloOrNil(reyloVia("numeric", reyloExactNumeric)))), reyloIntoText(&r.Due), reyloIntoTextOrNil(&r.Paid), reyloIntoText(&r.SentAt), reyloIntoText(&r.SeenAt), reyloScanAs(&r.Opens, reyloOrNil(reyloReadClock)), reyloScanAs(&r.Term, reyloReadInterval), reyloScanAs(&r.Grace, reyloOrNil(reyloReadInterval)), &r.IP, &r.Net, reyloScanAs(&r.Doc, reyloReadDocument((*GetInvoiceDoc).reyloKeys))); err != nil {
 		err = fmt.Errorf("get_invoice.sql: %w", err)
 	}
 	return

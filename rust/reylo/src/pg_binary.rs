@@ -2,11 +2,12 @@
 //! records (including domains, custom types, and anonymous `ROW(…)` values) on both sqlx 0.8
 //! and sqlx 0.9.
 
+use crate::row_order::PgFields;
 use crate::sqlx::encode::IsNull;
 use crate::sqlx::error::BoxDynError;
 use crate::sqlx::postgres::types::{Oid, PgBox, PgCircle, PgCube, PgHstore, PgInterval, PgLQuery, PgLSeg, PgLTree, PgLine, PgMoney, PgPath, PgPoint, PgPolygon, PgRange};
 use crate::sqlx::postgres::{PgArgumentBuffer, PgHasArrayType, PgTypeInfo, PgTypeKind, PgValueFormat, PgValueRef, Postgres};
-use crate::sqlx::{Decode, Encode, Type};
+use crate::sqlx::{Decode, Encode, Type, TypeInfo};
 use std::collections::BTreeMap;
 use std::ops::Bound;
 use std::str::FromStr;
@@ -18,6 +19,36 @@ pub fn unwrap_domain(mut ty: &PgTypeInfo) -> &PgTypeInfo {
         ty = base;
     }
     ty
+}
+
+/// Whether `ty` is the type an analysis names `name`, its schema first. Postgres prints a type's name in quotes
+/// where SQL needs them, as a table's named `user`, and with its schema where the search path lacks it.
+#[doc(hidden)]
+pub fn is_named(ty: &PgTypeInfo, name: &str) -> bool {
+    same_name(ty.name(), name)
+}
+
+fn same_name(found: &str, name: &str) -> bool {
+    // Most names need neither, and a row is asked for each of its columns.
+    if name.strip_suffix(found).is_some_and(|schema| schema.is_empty() || schema.ends_with('.')) {
+        return true;
+    }
+    let ((here, found), (schema, name)) = (identifiers(found), identifiers(name));
+    found == name && (here.is_none() || schema.is_none() || here == schema)
+}
+
+/// A name's schema, where it has one, and the name itself, each without its quotes.
+fn identifiers(name: &str) -> (Option<String>, String) {
+    let unquoted = |part: &str| part.strip_prefix('"').and_then(|part| part.strip_suffix('"')).map_or_else(|| part.to_owned(), |part| part.replace("\"\"", "\""));
+    let mut quoted = false;
+    let dots = name.char_indices().filter(|(_, c)| {
+        quoted ^= *c == '"';
+        *c == '.' && !quoted
+    });
+    match dots.map(|(at, _)| at).last() {
+        Some(at) => (Some(unquoted(&name[..at])), unquoted(&name[at + 1..])),
+        None => (None, unquoted(name)),
+    }
 }
 
 /// Wrapper for sqlx Postgres extension types (`PgCube`, `PgLTree`, `PgLQuery`) whose default
@@ -74,6 +105,10 @@ impl<'q, T: Encode<'q, Postgres>> Encode<'q, Postgres> for PgDomainWrap<T> {
 /// construct a `PgValueRef`), used inside composite records, ranges, multiranges and arrays.
 #[doc(hidden)]
 pub trait PgBinary: Sized {
+    /// A row value's fields, or those of the one an array holds, which are read by name where the value's type
+    /// is known (`crate::row_order`).
+    const FIELDS: Option<&'static PgFields> = None;
+
     fn decode_pg_binary(bytes: &[u8], oid: u32) -> Result<Self, BoxDynError>;
 }
 
@@ -162,7 +197,7 @@ impl PgBinary for Oid {
 /// JSON/JSONB binary payload: `jsonb` prefixes UTF-8 JSON with version byte `0x01`, which can
 /// never start a valid JSON value (`json` sends raw UTF-8 with no prefix). Checking for `0x01`
 /// works for `json`, `jsonb`, and domains over either.
-fn json_payload(bytes: &[u8]) -> &[u8] {
+pub(crate) fn json_payload(bytes: &[u8]) -> &[u8] {
     if bytes.first() == Some(&1) { &bytes[1..] } else { bytes }
 }
 
@@ -180,86 +215,6 @@ pub struct PgBinaryJson<T>(pub T);
 impl<T: serde::de::DeserializeOwned> PgBinary for PgBinaryJson<T> {
     fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
         Ok(PgBinaryJson(serde_json::from_slice(json_payload(bytes))?))
-    }
-}
-
-/// Encodes `T` under a specific Postgres OID inside a binary composite record (`PgRecordEncoder`),
-/// where Postgres verifies each attribute's wire OID matches the composite's attribute type (such
-/// as `varchar` 1043 vs `text` 25, `cidr` 650 vs `inet` 869, `varbit` 1562 vs `bit` 1560).
-#[doc(hidden)]
-pub struct PgOidEncode<const OID: u32, const ARR_OID: u32, T>(pub T);
-
-impl<const OID: u32, const ARR_OID: u32, T> Type<Postgres> for PgOidEncode<OID, ARR_OID, T> {
-    fn type_info() -> PgTypeInfo {
-        PgTypeInfo::with_oid(Oid(OID))
-    }
-}
-
-impl<const OID: u32, const ARR_OID: u32, T> PgHasArrayType for PgOidEncode<OID, ARR_OID, T> {
-    fn array_type_info() -> PgTypeInfo {
-        PgTypeInfo::with_oid(Oid(ARR_OID))
-    }
-}
-
-impl<'q, const OID: u32, const ARR_OID: u32, T: Encode<'q, Postgres>> Encode<'q, Postgres> for PgOidEncode<OID, ARR_OID, T> {
-    fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
-        self.0.encode_by_ref(buf)
-    }
-
-    fn size_hint(&self) -> usize {
-        self.0.size_hint()
-    }
-}
-
-/// Encodes any `serde::Serialize` value as Postgres `json` (OID 114, raw UTF-8 without `jsonb`'s
-/// `0x01` version prefix) inside a binary composite record.
-#[doc(hidden)]
-pub struct PgJsonRaw<T>(pub T);
-
-impl<T> Type<Postgres> for PgJsonRaw<T> {
-    fn type_info() -> PgTypeInfo {
-        PgTypeInfo::with_oid(Oid(114))
-    }
-}
-
-impl<T> PgHasArrayType for PgJsonRaw<T> {
-    fn array_type_info() -> PgTypeInfo {
-        PgTypeInfo::with_oid(Oid(199))
-    }
-}
-
-impl<T: serde::Serialize> Encode<'_, Postgres> for PgJsonRaw<T> {
-    fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
-        serde_json::to_writer(&mut **buf, &self.0)?;
-        Ok(IsNull::No)
-    }
-}
-
-/// Encodes `value` declaring a named Postgres type (such as a domain) via `Encode::produces`,
-/// used for domain attributes inside a binary composite record.
-#[doc(hidden)]
-pub struct PgNamedEncode<T> {
-    pub value: T,
-    pub name: &'static str,
-}
-
-impl<T: Type<Postgres>> Type<Postgres> for PgNamedEncode<T> {
-    fn type_info() -> PgTypeInfo {
-        T::type_info()
-    }
-}
-
-impl<'q, T: Encode<'q, Postgres> + Type<Postgres>> Encode<'q, Postgres> for PgNamedEncode<T> {
-    fn encode_by_ref(&self, buf: &mut PgArgumentBuffer) -> Result<IsNull, BoxDynError> {
-        self.value.encode_by_ref(buf)
-    }
-
-    fn produces(&self) -> Option<PgTypeInfo> {
-        Some(PgTypeInfo::with_name(self.name))
-    }
-
-    fn size_hint(&self) -> usize {
-        self.value.size_hint()
     }
 }
 
@@ -675,28 +630,26 @@ pub struct PgBinaryArray<T>(pub Vec<T>);
 #[doc(hidden)]
 pub struct PgBinaryOptArray<T>(pub Vec<Option<T>>);
 
-fn decode_pg_array_elems<T: PgBinary>(bytes: &[u8]) -> Result<Vec<Option<T>>, BoxDynError> {
+/// A Postgres binary array's elements in order, and the length of each of its dimensions, none for an empty one.
+pub(crate) fn decode_pg_array<T: PgBinary>(bytes: &[u8]) -> Result<(Vec<usize>, Vec<Option<T>>), BoxDynError> {
     if bytes.len() < 12 {
         return Err("Postgres binary array shorter than header".into());
     }
-    let ndim = i32::from_be_bytes(bytes[0..4].try_into()?);
-    let _has_null = i32::from_be_bytes(bytes[4..8].try_into()?);
+    let ndim = usize::try_from(i32::from_be_bytes(bytes[0..4].try_into()?))?;
     let elem_oid = u32::from_be_bytes(bytes[8..12].try_into()?);
-    if ndim == 0 {
-        return Ok(Vec::new());
+    let mut pos = 12;
+    let mut dimensions = Vec::new();
+    let mut total = usize::from(ndim > 0);
+    for _ in 0..ndim {
+        let header = bytes.get(pos..pos + 8).ok_or("truncated Postgres binary array header")?;
+        pos += 8;
+        let lbound = i32::from_be_bytes(header[4..8].try_into()?);
+        if lbound != 1 {
+            return Err(format!("this array is numbered from {lbound}, which a Rust `Vec` has no place for: read it as text (`x::text`) to keep it").into());
+        }
+        dimensions.push(usize::try_from(i32::from_be_bytes(header[0..4].try_into()?))?);
+        total = total.checked_mul(dimensions[dimensions.len() - 1]).ok_or("a Postgres binary array of too many elements")?;
     }
-    if ndim != 1 {
-        return Err(format!("expected 1D Postgres array inside composite, got {ndim}D").into());
-    }
-    if bytes.len() < 20 {
-        return Err("truncated Postgres binary array header".into());
-    }
-    let total = usize::try_from(i32::from_be_bytes(bytes[12..16].try_into()?))?;
-    let lbound = i32::from_be_bytes(bytes[16..20].try_into()?);
-    if lbound != 1 {
-        return Err(format!("expected 1-based Postgres array inside composite, got lower bound {lbound}").into());
-    }
-    let mut pos = 20;
     let mut out = Vec::with_capacity(total.min((bytes.len() - pos) / 4));
     for _ in 0..total {
         let len = i32::from_be_bytes(bytes.get(pos..pos + 4).ok_or("truncated array element length")?.try_into()?);
@@ -710,7 +663,15 @@ fn decode_pg_array_elems<T: PgBinary>(bytes: &[u8]) -> Result<Vec<Option<T>>, Bo
             out.push(Some(T::decode_pg_binary(slice, elem_oid)?));
         }
     }
-    Ok(out)
+    Ok((dimensions, out))
+}
+
+fn decode_pg_array_elems<T: PgBinary>(bytes: &[u8]) -> Result<Vec<Option<T>>, BoxDynError> {
+    let (dimensions, elements) = decode_pg_array(bytes)?;
+    if dimensions.len() > 1 {
+        return Err(format!("this array has {} dimensions, and is typed with one: set `allow_nested_arrays: true` in .reylo.yaml to read it, unless it holds JSON", dimensions.len()).into());
+    }
+    Ok(elements)
 }
 
 impl<T: PgBinary> PgBinary for PgBinaryArray<T> {
@@ -957,6 +918,28 @@ mod tests {
         assert_eq!(&buf[..], &bytes[..]);
     }
 
+    /// The feature of serde_json's that Reylo turns on for it.
+    #[test]
+    fn a_float_inside_json_reads_exactly() {
+        for value in [f64::MAX, f64::MIN_POSITIVE, 1e-45, 0.1 + 0.2, 1.2345678901234567e19] {
+            assert_eq!(serde_json::from_str::<f64>(&value.to_string()).unwrap(), value);
+        }
+    }
+
+    #[cfg(feature = "bigdecimal")]
+    #[test]
+    fn a_big_decimal_keeps_the_zeros_postgres_shows() {
+        let numeric = |weight: i16, sign: u16, scale: u16, digits: &[u16]| {
+            let header = [digits.len() as u16, weight as u16, sign, scale];
+            let bytes: Vec<u8> = header.iter().chain(digits).flat_map(|field| field.to_be_bytes()).collect();
+            ::bigdecimal::BigDecimal::decode_pg_binary(&bytes, 0).map(|value| value.to_plain_string()).map_err(|e| e.to_string())
+        };
+        assert_eq!(numeric(0, 0, 2, &[1, 5000]).unwrap(), "1.50");
+        assert_eq!(numeric(-1, 0x4000, 2, &[1000]).unwrap(), "-0.10");
+        assert_eq!(numeric(1, 0, 0, &[12]).unwrap(), "120000");
+        assert!(numeric(0, 0xD000, 0, &[]).unwrap_err().starts_with("Infinity is no Rust decimal"));
+    }
+
     #[test]
     fn empty_range_is_refused_rather_than_becoming_unbounded() {
         assert!(decode_pg_range::<i32>(&[RANGE_EMPTY]).is_err());
@@ -1025,5 +1008,20 @@ mod tests {
         let mut shifted = ok.clone();
         shifted[16..20].copy_from_slice(&2i32.to_be_bytes());
         assert!(PgBinaryOptArray::<i32>::decode_pg_binary(&shifted, 1007).is_err());
+    }
+}
+
+#[cfg(test)]
+mod name_tests {
+    use super::same_name;
+
+    #[test]
+    fn a_type_is_found_by_its_name_however_postgres_prints_it() {
+        for (found, name) in [("users", "public.users"), ("\"user\"", "public.user"), ("\"ResourceKind\"", "public.\"ResourceKind\""), ("s1.\"order\"", "s1.order"), ("public.mood", "public.mood"), ("\"a.b\"", "s.\"a.b\""), ("\"a\"\"b\"", "s.\"a\"\"b\"")] {
+            assert!(same_name(found, name), "{found} is {name}");
+        }
+        for (found, name) in [("ers", "public.users"), ("s2.\"order\"", "s1.order"), ("s2.things", "s1.things"), ("\"User\"", "public.user")] {
+            assert!(!same_name(found, name), "{found} is not {name}");
+        }
     }
 }

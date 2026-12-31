@@ -73,7 +73,7 @@ In TypeScript, `.run()` returns the same value for a type on every driver. The e
 | `TINYINT`, `SMALLINT`, `MEDIUMINT`, `INT`, `YEAR` | `number` | `2026` |
 | `BIGINT`, `BIGINT UNSIGNED`, `COUNT(*)` | `bigint` | `9007199254740993n` |
 | `BOOLEAN` (a `TINYINT(1)`), `BIT(1)` | `boolean` | `true` |
-| A comparison, `IS NULL`, `IN`, `BETWEEN`, `LIKE`, `EXISTS`, `NOT`, `AND`, `OR` | `boolean` | `false` |
+| A comparison, `IS NULL`, `IN`, `BETWEEN`, `LIKE`, `EXISTS`, `NOT`, `AND`, `OR`, and a test such as `json_contains(…)` | `boolean` | `false` |
 | `DECIMAL`, `SUM(…)`, `AVG(…)`, `/` | `string` | `"12.50"` |
 | `FLOAT`, `DOUBLE` | `number`, but not `NaN` or an infinity | `1.1` |
 | `CHAR`, `VARCHAR`, `TEXT` | `string` | `"Ada"` |
@@ -92,7 +92,7 @@ In TypeScript, `.run()` returns the same value for a type on every driver. The e
 </LanguagePanel>
 <LanguagePanel value="Rust">
 
-In Rust, `#[reylo::sqlx::sql]` writes these types:
+In Rust, `#[reylo::sql]` writes these types:
 
 | SQL type | Rust |
 | --- | --- |
@@ -112,13 +112,15 @@ In Rust, `#[reylo::sqlx::sql]` writes these types:
 | `JSON` | `serde_json::Value` |
 | `JSON` a JSON Schema `CHECK` holds | sqlx's `Json` of what the schema admits |
 | `json_object(…)`, `json_arrayagg(…)`, `json_objectagg(…)` | sqlx's `Json` of what it builds (`BTreeMap<String, V>` for `json_objectagg`) |
-| `json_array(…)` | `serde_json::Value`, or sqlx's `Json<Vec<serde_json::Value>>` for `json_array()`; a `DECIMAL` inside [fails to compile](/docs/rust#json) |
+| `json_array(…)` | sqlx's `Json` of a tuple, such as `Json<(i32, String)>` |
 | `BINARY`, `VARBINARY`, `BLOB` | `Vec<u8>` |
 | `BIT` wider than 1 | `u64` |
 | `GEOMETRY` | `Vec<u8>` |
 | `VECTOR` | `Vec<f32>` (sqlx 0.9; on sqlx 0.8, cast to `binary`) |
 
-The decimal and date types come from the [features you turn on](/docs/rust#install). Keep sqlx's UTC session default for `TIMESTAMP`. Any other session shifts the time without sending an offset, and sqlx assumes UTC.
+The decimal and date types come from the [features you turn on](/docs/rust#install). A `rust_decimal::Decimal` holds about 28 digits. A `DECIMAL` with more fails when the row is read, so pick `bigdecimal` for those.
+
+Keep sqlx's UTC session default for `TIMESTAMP`. Any other session shifts the time without sending an offset, and sqlx assumes UTC.
 
 </LanguagePanel>
 </LanguagePanels>
@@ -169,7 +171,7 @@ select id, user_id from orders where user_id = :user
 This works for single-column primary keys that are integers, `char`, or `varchar`. Boolean `tinyint(1)` keys stay plain. Each key is named `table.column` in the current database.
 
 - **Parameters.** A parameter takes the key's ID type when you write it to the column, or compare the two with `=`, `<>`, `in`, or `not in`.
-- **Where parameters stay plain.** Inside a subquery in `where`, and in the filters of an `insert … select`.
+- **Where parameters stay plain.** Inside a subquery in `where`.
 - **Joins.** Name the table in the filters of a joined `update` or `delete`, or of a join inside a `union` or a derived table, as in `p.writer = :user`. Otherwise, the parameter stays plain.
 
 Pass a plain value or an ID of the right type. Composite and alternate unique keys keep plain types. So do casts, expressions, and views. An ID widened to a plain primitive loses the distinction. To turn the check off, set [`js.brand_ids`](/docs/configuration#jsbrand_ids) to `false`.
@@ -251,7 +253,7 @@ where id = uuid_to_bin(:id)
 In Rust, Reylo can convert it for you. Turn on its `uuid` feature, and declare the parameter and the field as a `Uuid`:
 
 ```rust
-#[reylo::sqlx::sql("select id, user_name from sessions where id = :id")]
+#[reylo::sql("select id, user_name from sessions where id = :id")]
 pub mod get_session {
     pub struct Params { pub id: uuid::Uuid }
     pub struct Row { pub id: uuid::Uuid }
@@ -298,6 +300,12 @@ is not and or xor || true false
 
 The `||` operator joins strings instead where your `sql_mode` has `PIPES_AS_CONCAT`.
 
+<Rust>
+
+In Rust, a statement with `||` fails to compile, since sqlx turns that mode on. Write `or` or `concat(a, b)`.
+
+</Rust>
+
 <Pairs>
 
 - `'Ada' LIKE 'B%'` → `false`
@@ -307,7 +315,7 @@ The `||` operator joins strings instead where your `sql_mode` has `PIPES_AS_CONC
 
 **Where MySQL hides the column**
 
-A boolean column stays `boolean` through a subquery in `from` or a `with` query. It becomes a number where MySQL hides the column, such as through a view or in `max(active)`.
+A boolean column stays `boolean` through a view, a subquery in `from`, or a `with` query. It becomes a number where MySQL hides the column, such as in `max(active)`.
 
 <Pairs>
 
@@ -362,8 +370,9 @@ What to know about built JSON:
 
 - **Nulls.** A `NULL` value is a JSON `null` under its key. MySQL has no clause to leave the key out.
 - **Duplicate keys.** Passing one to `json_object()` is a type error.
-- **Aggregates.** Inside `json_object`, put an aggregate beside the query's columns wherever its `group by` allows. With `group by u.id`, `json_object('name', u.name, 'posts', count(*))` is `{ name: string; posts: number }`.
+- **Aggregates.** Inside `json_object`, put an aggregate beside the query's columns wherever its `group by` allows. With `group by u.id`, `json_object('name', u.name, 'posts', count(*))` is `{ name: string; posts: bigint }`.
 - **Nested `JSON` columns.** One may be `null`, even when `NOT NULL`, since JSON has a `null` of its own.
+- **Subqueries.** It keeps its type through a subquery in `from`, a `with` query, a `lateral` one, or a view.
 
 A schema's type carries through `json_arrayagg`:
 
@@ -386,41 +395,42 @@ What changes inside JSON:
 
 **Values inside a document**
 
-Numbers and dates can differ from a plain column:
+Inside JSON, a value is what its column would be, with your [codecs](/docs/configuration#jscodecs) applied. These values differ:
 
-- **`DECIMAL`.** Keeps its exact digits as a string, or uses your [`decimal` codec](/docs/configuration#jscodecs). A number that shares a key with one, as in two branches of a `CASE`, is its digits too: `5` is `"5"`.
+- **Numbers that share a key.** In two branches of a `CASE`, a number beside a `DECIMAL` is its digits too: `5` is `"5"`. Beside a `BIGINT`, an integer is a `bigint` too: `5n`. A boolean beside a number may be `1` or `0`.
 - **`DECIMAL` beside untyped JSON.** If it shares a key with untyped JSON, it's a number. The same goes under a `decimal` codec, beside another object's plain text. Where a number wouldn't keep its digits, Reylo throws an error naming the column. Cast it to text.
-- **`BIGINT` past 2^53.** Throws an error naming its column, since `JSON.parse` rounds it. So does an integer in a column a JSON Schema `CHECK` holds. Read its digits with `payload ->> '$.big'`.
+- **Integers a JSON Schema `CHECK` holds.** One past 2^53 throws an error naming its column, since `JSON.parse` rounds it. Give it `"format": "int64"` for a `bigint`, or read its digits with `payload ->> '$.big'`.
 - **Integers beside a `DOUBLE`.** Where a `BIGINT` shares a place with a `DOUBLE`, as in two members of a `oneOf`, magnitudes of 2^53–2^63 throw. For a `BIGINT UNSIGNED` or a schema's integer, it's 2^53–2^64. Cast to text.
 - **Long numbers.** A number with more digits than JavaScript keeps is rounded in untyped JSON, and where a JSON Schema says `"number"`. Cast it to text.
-- **Dates and booleans.** A `DATETIME` is MySQL's text. A boolean may be `true` or `1`.
+- **Dates, times, sets, and binary data that share a key.** Beside other text, or a date of another precision, one is the text MySQL writes, even with a codec.
 
 What each returns:
 
 <Pairs>
 
 - `json_object('n', CAST(1.50 AS DECIMAL(10,2)))` → `{ n: "1.50" }`
-- `json_object('n', CAST(9007199254740993 AS SIGNED))` → `throws TypeError`
+- `json_object('n', CAST(9007199254740993 AS SIGNED))` → `{ n: 9007199254740993n }`
 - `CAST('{"n": 9007199254740993}' AS JSON)` → `{ n: 9007199254740992 }`
-- `json_object('at', CAST('2026-10-20 10:00:00' AS DATETIME))` → `{ at: "2026-10-20 10:00:00.000000" }`
+- `json_object('at', CAST('2026-10-20 10:00:00' AS DATETIME))` → `{ at: "2026-10-20T10:00:00" }`
+- `json_object('hash', x'00ff')` → `{ hash: Uint8Array.of(0, 255) }`
 - `json_object('b', 1 = 1)` → `{ b: true }`
-- `json_object('b', max(1 = 1))` → `{ b: 1 }`
 
 </Pairs>
 
-MySQL also changes large `TIME` values, `AVG()` of exact numbers, and spatial SRIDs inside JSON:
+MySQL also changes large `TIME` values, computed decimals, and spatial SRIDs inside JSON:
 
 | Value | Inside JSON |
 | --- | --- |
 | `TIME` of 32 hours or more | hours modulo 32 before MySQL 9.5.0, including 8.0 and 8.4; use `CAST(t AS CHAR)` |
 | `AVG()` of exact values | 9 truncated fraction digits instead of the column's scale, as `/` was before 9.3.0 |
+| A computed `DECIMAL` | no padding zeros: with a `price` of 12.50, `coalesce(price, 1.555)` is `"12.50"`, and `"12.500"` as a column |
 | `GEOMETRY` | GeoJSON with no SRID before 9.5.0; from 9.5.0, a `crs` member such as `"urn:ogc:def:crs:EPSG::3857"` |
 
 What MySQL 8.4 returns for `TIME` and `AVG()`:
 
 <Pairs>
 
-- `json_object('t', CAST('838:59:59' AS TIME))` → `{ t: "06:59:59.000000" }`
+- `json_object('t', CAST('838:59:59' AS TIME))` → `{ t: "06:59:59" }`
 - `json_array(avg(x))` over `1, 2, 2` (column `1.6667`) → `["1.666666666"]`
 
 </Pairs>
@@ -697,6 +707,8 @@ A `BINARY`, `VARBINARY`, or `BLOB` parameter takes only a `Uint8Array`. It rejec
 
 In an upsert with `::rows(…)`, a binary column already holds the bytes. Write `on duplicate key update data = p.data`, without `unhex()`.
 
+For a column with a default, whose key a row may leave out, write `on duplicate key update role = values(role)`. Reading `p.role` is a type error, since it's `NULL` in such a row and not the default.
+
 - A JSON parameter is sent as JSON, so a string is stored as a JSON string. A `'{"a":1}'` becomes `"{\"a\":1}"`.
 - MySQL reads JSON as a document only when it's written to a column, passed to a JSON function, or cast. Anywhere else, as in `json_set(doc, '$.name', :name)`, it would store the text as a string. There, the query is a type error until you cast the parameter: `:name::json`.
 - Where the query takes no null for a JSON parameter, `null` is JSON's `null`. To keep `doc` when you pass `null`, write `coalesce(:doc::nullable(json), doc)`.
@@ -745,14 +757,15 @@ MySQL has no `::` casts, so Reylo turns `:p::type` into MySQL's `CAST`. It also 
 | You write | MySQL runs |
 | --- | --- |
 | `::int`, `::bigint`, `::smallint` | `CAST(? AS SIGNED)` |
-| `::int unsigned` | `CAST(? AS UNSIGNED)` |
+| `::int unsigned` | `CAST(CAST(? AS DECIMAL(20,0)) AS UNSIGNED)` |
 | `::numeric(10,2)`, `::decimal(10,2)` | `CAST(? AS DECIMAL(10,2))` |
 | `::real`, `::float(1)` to `::float(24)` | `CAST(? AS FLOAT)` |
 | `::double precision`, `::float`, `::float(25)` to `::float(53)` | `CAST(? AS DOUBLE)` (`::float(n)` outside 1 to 53 is refused) |
 | `::text`, `::varchar(20)`, `::uuid` | `?`, typed as text, since it then takes the collation of the column it meets |
-| `::date`, `::time`, `::datetime` | `CAST(? AS DATE)`, `CAST(? AS TIME)`, `CAST(? AS DATETIME(6))` |
+| `::date`, `::time`, `::datetime` | `CAST(? AS DATE)`, `CAST(CAST(? AS CHAR) AS TIME)`, `CAST(? AS DATETIME(6))` |
 | `::json` | `CAST(? AS JSON)` |
-| `::bytea`, `::blob` | `CAST(? AS BINARY)` |
+| `::bytea`, `::blob`, `::varbinary(16)` | `CAST(? AS BINARY)` |
+| `::binary(16)` | `CAST(? AS BINARY(16))` |
 | `::int` in `limit` or `offset` | `?`, since MySQL takes only a bare value there |
 | `::timestamptz`, `::boolean` | An error: MySQL has neither type |
 
@@ -792,9 +805,11 @@ For an error's name in MySQL's own list, read `mysqlErrors[errno]`, imported fro
 
 ## Drivers
 
+Reylo's [client](/docs/typescript/client) for MySQL runs on `mysql2`. To use a client you already have, pass it to its adapter.
+
 Reylo decodes its query results itself. Your client's options don't affect Reylo's queries, or the reverse. The type check reads your schema over its own connection, whatever driver your app uses.
 
-MySQL drivers only check an [`AbortSignal`](/docs/typescript/api#cancellation) before sending. Running queries finish normally.
+An adapter only checks an [`AbortSignal`](/docs/typescript/api#cancellation) before sending. Running queries finish normally. Reylo's client also stops a running query.
 
 Each example below runs this query:
 
@@ -890,7 +905,7 @@ const user = await db.run(getUser, { id: 1 });
 What Bun loses before Reylo sees the values:
 
 - **`DATETIME`.** Its microseconds. Before Bun 1.4.4, also all-zero fractions, and `TIME` fractions.
-- **`DECIMAL`.** Before Bun 1.4.4, one can come back as a `bigint`. Bun also parses JSON itself, so a `DECIMAL` inside JSON throws unless cast to text.
+- **`DECIMAL`.** Before Bun 1.4.4, one can come back as a `bigint`. Bun also parses JSON itself, so a `DECIMAL` or an integer past 2^53 inside JSON throws unless cast to text.
 - **`VECTOR`.** Bun 1.4 can't read one at all. Select `vector_to_string(v)` instead.
 
 ### Drizzle
@@ -970,11 +985,14 @@ What Reylo can't type on MySQL, and what to do instead:
 | A `YEAR`, such as `year(d)`, that `coalesce`, `ifnull`, `if`, `case`, `greatest`, or `least` merges with a `TINYINT`. MySQL before 9.2 sends the result as a `TINYINT`, so 2026 arrives as -22. Reylo types it `tinyint`, as the server reports | Make the year a wider number first: `coalesce(year(d) + 0, ti)` |
 | A `UNION` column with a `YEAR` on one side and a `TINYINT` on another. MySQL before 9.2 stores it as a `TINYINT`, so 2026 becomes 127 | Make the year a wider number in its own `select`: `select y + 0 as v … union all select ti …` |
 | The labels of an `ENUM` or a `SET` read through an expression or a recursive `WITH` query. The same goes for an `ENUM` through a `UNION` with a side of another type, and a `SET` through any `UNION`. It's typed `string`, or `Set<string>` | Select the column itself where you need the union |
+| The labels of an `ENUM` or a `SET` where one holds an emoji or a `?`. MySQL's catalog writes both as `?`. The column is typed `string`, or `Set<string>`, and a `SET` parameter is a `string` | Pass a `SET`'s labels joined by commas, in the order its column declares them: `'a,b'`. In a migration Reylo Migrate writes, replace each `?` with the emoji by hand |
+| `in` with two or more `TIME` parameters, as in `opens in (:a, :b)`, on MySQL 8. It misses a matching row, and `not in` keeps it, when the column and the parameters have a different number of fraction digits | Cast each to the column's type: `opens in (:a::time, :b::time)`, or `::time(6)` for a `TIME(6)` |
+| A time between two indexed columns, as in `:now between starts_at and ends_at`. MySQL rounds it to each column's digits, so a row can match up to half a second early or late | Cast it: `:now::datetime(6) between starts_at and ends_at` |
+| A text or bytes parameter over 65,535 bytes that goes through a `union`, `distinct`, or `group by`. MySQL cuts it there without an error | Select it on its own |
 | Where in a query an error is. MySQL says so only for a syntax error, by the text after it | None. For any other error, the type check marks the whole query |
 | A quote (`` ` ``, `'`, or `"`) directly after a `-` or `/`, with a colon and a lowercase name in a later string or quoted name, as in ``select `price`-`discount` as `g:sale_price` from products``. The query is an error if it has a parameter. If it has none, Reylo reads the name as `g?` | Put a space around the operator: `` `price` - `discount` `` |
 | An `if` or a `case` that returns a `BIT` column is typed `unknown`. MySQL sends it as the column's bytes under a `DECIMAL` type, or as a number under a `BIT` one | Make the column a number first: `if(n > 0, enabled + 0, 0)` |
-| A `coalesce`, `ifnull`, `greatest`, `least`, or `any_value` of `BIT` columns alone is typed `unknown`, in a column or inside JSON. MySQL sends it as the number's decimal digits under a `BIT` type | Make the column a number first: `coalesce(mask + 0, 0)` |
-| A `BIT` that a view, a derived table, or a `WITH` query computes is typed `unknown` when read as a column. MySQL sends it as bytes or as decimal digits, depending on what computes it | Make it a number where it's computed: `max(mask) + 0` |
+| Any other `BIT` a query computes is typed `unknown`, or `Json` inside JSON: `max(mask)`, `coalesce(mask, mask)`, a subquery's, or one a view or a `WITH` query computes. MySQL sends it as bytes or as decimal digits, depending on how it runs the query | Make the column a number first: `max(mask + 0)` |
 | A call of `md5`, `sha`, or `sha1` on MySQL 9.6 and later. MySQL moved them out of the server, so a component or a function of yours answers. Reylo keeps MySQL's types for it | Use `sha2`, which MySQL keeps |
 | Two tables, aliases, or `WITH` queries whose names differ only in case, such as `t A` beside `t a`. MySQL tells them apart on Linux, but not on macOS or Windows. Their columns keep MySQL's own types, and their keys don't count | Name them apart by more than case |
 | A fractional number such as `5.5`, passed to an integer parameter that's compared with a column. MySQL then reads the parameter as a `DOUBLE` in later runs of the same prepared statement, which rounds values past 2^53. A query, `update`, or `delete` can match or change the wrong row | Pass whole numbers only. For a threshold that may take a fractional value, write `> cast(:min as decimal(40, 20))` (takes a `string`) |

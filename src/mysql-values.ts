@@ -4,7 +4,7 @@
 // digits, src/drivers-mysql.ts); a reader takes each driver's form of the value, and the raw one a
 // Standard Query's driver hands over.
 import type { Read, Write } from "./statement.ts";
-import { bigInteger, bitsInteger, DecodeError, float32s, truth, vectorText, writeJson } from "./values.ts";
+import { bigInteger, bitsInteger, bytesOf, DecodeError, float32s, truth, vectorText, writeJson } from "./values.ts";
 import { refuse, writeBytes } from "./writers.ts";
 
 /** A BIGINT as a BigInt, from its digits or the driver's own. */
@@ -21,6 +21,21 @@ export const readDocument: Read = (v, _, parsed) => (typeof v === "string" && !p
 
 /** Binary data. Bun.sql reads a BIT(1) as a truth value, whatever type the statement gives it. */
 export const readBytes: Read = (v) => (typeof v === "boolean" ? Uint8Array.of(+v) : v);
+
+/** The bytes a document holds as MySQL writes them there, by their protocol type and in base64, `base64:type15:AQI=`. Text of no such form is an argument of another type that `coalesce` picked, whose bytes a column gives. */
+export const readWrittenBytes: Read = (v) => {
+  const type = /^base64:type\d+:/.exec(v);
+  return type ? bytesOf(v.slice(type[0].length), "base64") : bytesOf(v, "utf8");
+};
+
+/** A truth value a document holds: a BIT(1) in the same form, or a TINYINT(1) or a comparison written as its number, one other than 1 and 0 refused as a column's is. */
+export const readWrittenBit: Read = (v, name) => truth(typeof v === "string" ? (readWrittenBytes(v, name) as Uint8Array)[0] : v, name);
+
+/** A DATETIME or a TIMESTAMP a document holds, which has six digits of a fraction there: the `digits` its type has, and a `T` between its date and time. */
+export const readWrittenTimestamp = (v: string, _?: string, digits = 0): string => (v.length === 26 ? `${v.slice(0, 10)}T${v.slice(11, digits === 0 ? 19 : 20 + digits)}` : v);
+
+/** A TIME a document holds, in the same way. */
+export const readWrittenTime = (v: string, _?: string, digits = 0): string => (v.charCodeAt(v.length - 7) === 46 ? v.slice(0, v.length - (digits === 0 ? 7 : 6 - digits)) : v);
 
 /** A SET as a Set of its members. */
 export const readSet: Read = (v) => (typeof v === "string" ? new Set(v === "" ? [] : v.split(",")) : Array.isArray(v) ? new Set(v) : v);
@@ -43,12 +58,18 @@ export const readGeometry: Read = (v, name) => {
 /** A number, a decimal's or a double's, and any other value as it is: MySQL holds no NaN and no infinity. */
 export const writeValue: Write = (v, name) => (typeof v === "number" && !Number.isFinite(v) ? refuse(name, `is ${v}, which MySQL holds no value for.`) : v);
 
+/** A DECIMAL's text and a TIME's, each at a place a driver that writes values into the statement asks for, since MySQL reads neither in quotes as its type. */
+export const writeDecimal: Write = (v, name, bound) => ((bound.decimals ??= []).push(bound.values.length), writeValue(v, name, bound));
+export const writeTime: Write = (v, name, bound) => ((bound.times ??= []).push(bound.values.length), writeValue(v, name, bound));
+
 /**
  * A whole number of an integer parameter, as a BigInt: mysql2 binds a number as a DOUBLE, which
  * MySQL refuses for a LIMIT, and once a statement has run with one in an integer's place reads
- * later digits through it, rounding a BIGINT past 2^53. A fraction stays the DOUBLE it is.
+ * later digits through it, rounding a BIGINT past 2^53. So is a string of digits, which an adapter that
+ * writes values into the statement would quote: a LIMIT refuses one, and arithmetic reads it as a
+ * DOUBLE. A fraction stays the DOUBLE it is.
  */
-export const writeInteger: Write = (v, name, bound) => (Number.isInteger(v) ? BigInt(v) : writeValue(v, name, bound));
+export const writeInteger: Write = (v, name, bound) => (/^-?\d+$/.test(v as string) ? BigInt(v as string) : writeValue(v, name, bound));
 
 /** A JSON value as its text. One the statement takes no NULL for is given null here, which is JSON's null. */
 export const writeDocument: Write = (v, name) => (v === undefined ? refuse(name, "is missing, and the statement takes no null for it.") : (writeJson(v, "mysql", (why) => refuse(name, why)) ?? null));

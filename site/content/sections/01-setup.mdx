@@ -5,12 +5,10 @@ title: "Setup"
 Import `.sql` files as typed TypeScript modules, using TypeScript 7.1 [content mappers](https://devblogs.microsoft.com/typescript/announcing-typescript-7-1/#content-mappers). Write plain SQL and import it directly:
 
 ```ts twoslash tab="main.ts" dialect="postgres"
-import postgres from "postgres";
-import { reylo } from "reylo/adapters/postgres";
+import { sql } from "reylo/postgres";
 import getUser from "./get_user.sql";
 
-const db = reylo(postgres(process.env.DATABASE_URL!));
-const user = await db.run(getUser, { id: 1 });
+const user = await sql.run(getUser, { id: 1 });
 //    ^?
 ```
 
@@ -47,7 +45,9 @@ Each setup has a complete, working example project to copy, whose README's "How 
    If the project runs on anything else, Reylo has no plugin for it yet: say so, and do not write one.
 4. Point Reylo at the development database with DATABASE_URL, or with direct_url in .reylo.yaml: https://reylo.dev/docs/typescript#database
 5. Set up the editor the project uses, or VS Code's settings when nothing in the project names an editor: https://reylo.dev/docs/typescript#editors
-6. Write a first query and run it with the project's own driver: https://reylo.dev/docs/typescript/api and https://reylo.dev/docs/typescript/api#drivers
+   If the project lints with typescript-eslint, keep TypeScript 6 for it beside 7.1: https://reylo.dev/docs/typescript#linters
+6. Write a first query and run it. On Postgres, MySQL and SQLite, use Reylo's client: https://reylo.dev/docs/typescript/client
+   Where the project already has a database client, or uses another database, wrap that client with its adapter instead of adding a second pool: https://reylo.dev/docs/typescript/adapters
    For more queries, from nested JSON to bulk inserts, see https://reylo.dev/docs/typescript/inference
 7. Run the typecheck script. The query's types come from the database; an error in a .sql file shows at its line and column.
 8. Install Reylo's agent skill, which gives later sessions its rules for writing queries: npx skills add https://github.com/reylosql/reylo/tree/release --skill reylo
@@ -435,9 +435,9 @@ where id = :id::int
 import getUser from "./get_user.sql";
 import listPosts from "./list_posts.sql";
 
-const user = await db.run(getUser, { id: "1" });
+const user = await sql.run(getUser, { id: "1" });
 
-const posts = await db.run(listPosts);
+const posts = await sql.run(listPosts);
 for (const post of posts) console.log(post.body);
 ```
 
@@ -540,6 +540,81 @@ Zed doesn't send `.sql` files to the language server. Errors inside them only sh
 
 </Tab>
 </Tabs>
+
+### ESLint / oxlint [#linters]
+
+Type-aware lint rules need the content mapper too. Skip this step if your linter doesn't read types.
+
+<Tabs items={["ESLint", "oxlint", "Vite+"]}>
+<Tab value="ESLint" id="linter-eslint">
+
+ESLint reads types through typescript-eslint, which still needs TypeScript 6. Install both versions, and `tsc` stays on 7:
+
+```sh
+npm install -D typescript@npm:@typescript/typescript6 @typescript/native@npm:typescript
+```
+
+Then turn on content mappers in typescript-eslint 8.78 or later:
+
+```js title="eslint.config.js"
+import { defineConfig } from "eslint/config";
+import tseslint from "typescript-eslint";
+
+export default defineConfig({
+  files: ["**/*.ts"],
+  extends: [tseslint.configs.recommendedTypeChecked],
+  languageOptions: {
+    parserOptions: {
+      projectService: {
+        // experimental, so the name may change
+        EXPERIMENTAL_backend: { // [!code ++]
+          type: "tsgo", // [!code ++]
+          runExternalCode: true, // [!code ++]
+        }, // [!code ++]
+      },
+    },
+  },
+});
+```
+
+In your editor's settings, change `node_modules/typescript` to `node_modules/@typescript/native`.
+
+</Tab>
+<Tab value="oxlint" id="linter-oxlint">
+
+Install [tsrs](https://github.com/oxc-project/tsrs), the type checker that runs content mappers in oxlint 1.97 or later:
+
+```sh
+npm install -D tsrs
+```
+
+Then set `TSRS_LINT_RUN_EXTERNAL_CODE` in your lint script:
+
+```json title="package.json"
+{
+  "scripts": {
+    "lint": "TSRS_LINT_RUN_EXTERNAL_CODE=1 oxlint --type-aware" // [!code ++]
+  }
+}
+```
+
+</Tab>
+<Tab value="Vite+" id="linter-vite-plus">
+
+Set `TSRS_LINT_RUN_EXTERNAL_CODE` in your check script, with Vite+ 1.10 or later:
+
+```json title="package.json"
+{
+  "scripts": {
+    "check": "TSRS_LINT_RUN_EXTERNAL_CODE=1 vp check" // [!code ++]
+  }
+}
+```
+
+</Tab>
+</Tabs>
+
+Keep your `tsc` script. Linters don't report errors inside `.sql` files.
 
 ### Skill
 

@@ -4,7 +4,9 @@ package db
 
 import (
 	"context"
+	"encoding/json"
 	"net"
+	"slices"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -12,7 +14,7 @@ import (
 	"github.com/pgvector/pgvector-go"
 )
 
-const insertCustomersSQL = `insert into customers ("id", "home", "other", "past", "moods", "wishes", "embedding", "half", "stays", "mac", "macs", "emails") SELECT "customers"."id", "customers"."home", "customers"."other", "customers"."past", "customers"."moods", "customers"."wishes", "customers"."embedding", "customers"."half", "customers"."stays", "customers"."mac", "customers"."macs", "customers"."emails" FROM ROWS FROM (json_to_recordset($1::json) AS ("id" bigint, "home" address, "other" address, "past" address[], "moods" mood[], "wishes" mood[], "embedding" vector(3), "half" halfvec(3), "stays" interval[], "mac" macaddr, "macs" macaddr8[], "emails" email[])) WITH ORDINALITY AS "customers"("id", "home", "other", "past", "moods", "wishes", "embedding", "half", "stays", "mac", "macs", "emails", "reylo.n") ORDER BY "customers"."reylo.n"`
+const insertCustomersSQL = `insert into customers ("id", "home", "other", "past", "moods", "wishes", "embedding", "half", "docs", "stays", "mac", "macs", "emails") SELECT CASE WHEN ROW("customers"."id") IS NOT NULL THEN "customers"."id" WHEN pg_catalog.concat('null for a not null member of :customers')::boolean THEN NULL END, CASE WHEN ROW("customers"."home") IS NOT NULL THEN "customers"."home" WHEN pg_catalog.concat('null for a not null member of :customers')::boolean THEN NULL END, "customers"."other", CASE WHEN ROW("customers"."past") IS NOT NULL THEN "customers"."past" WHEN pg_catalog.concat('null for a not null member of :customers')::boolean THEN NULL END, CASE WHEN ROW("customers"."moods") IS NOT NULL THEN "customers"."moods" WHEN pg_catalog.concat('null for a not null member of :customers')::boolean THEN NULL END, "customers"."wishes", CASE WHEN ROW("customers"."embedding") IS NOT NULL THEN "customers"."embedding" WHEN pg_catalog.concat('null for a not null member of :customers')::boolean THEN NULL END, "customers"."half", CASE WHEN ROW("customers"."docs") IS NOT NULL THEN "customers"."docs" WHEN pg_catalog.concat('null for a not null member of :customers')::boolean THEN NULL END, CASE WHEN ROW("customers"."stays") IS NOT NULL THEN "customers"."stays" WHEN pg_catalog.concat('null for a not null member of :customers')::boolean THEN NULL END, "customers"."mac", "customers"."macs", CASE WHEN ROW("customers"."emails") IS NOT NULL THEN "customers"."emails" WHEN pg_catalog.concat('null for a not null member of :customers')::boolean THEN NULL END FROM ROWS FROM (json_to_recordset(CASE WHEN TRUE THEN $1::json ELSE to_json(ROW(((NULL::address)."street"), ((NULL::address)."zip"), ((NULL::address)."moods"), (((NULL::address)."at")."lat"), (((NULL::address)."at")."lng"), ((NULL::address)."seen"), ((NULL::address)."since"), ((NULL::address)."balance"), ((NULL::address)."photo"), ((NULL::address)."meta"), ((NULL::address)."notes"), ((NULL::address)."ref"), ((NULL::address)."stay"), ((NULL::address)."ip"), ((NULL::address)."visits"), ((NULL::address)."mac"), ((NULL::address)."checked"))) END) AS ("id" bigint, "home" address, "other" address, "past" address[], "moods" mood[], "wishes" mood[], "embedding" vector(3), "half" halfvec(3), "docs" jsonb[], "stays" interval[], "mac" macaddr, "macs" macaddr8[], "emails" email[])) WITH ORDINALITY AS "customers"("id", "home", "other", "past", "moods", "wishes", "embedding", "half", "docs", "stays", "mac", "macs", "emails", "reylo.n") ORDER BY "customers"."reylo.n"`
 
 // InsertCustomersQuery is the statement in insert_customers.sql, with its parameters.
 type InsertCustomersQuery struct {
@@ -29,6 +31,7 @@ type InsertCustomersCustomer struct {
 	Wishes    []Mood               `json:"wishes"`
 	Embedding pgvector.Vector      `json:"embedding"`
 	Half      *pgvector.HalfVector `json:"half"`
+	Docs      []json.RawMessage    `json:"docs"`
 	Stays     []pgtype.Interval    `json:"stays"`
 	Mac       *net.HardwareAddr    `json:"mac"`
 	Macs      []net.HardwareAddr   `json:"macs"`
@@ -45,16 +48,17 @@ func (r InsertCustomersCustomer) reyloMembers() []reyloMember {
 		{name: "wishes", value: r.Wishes, null: true},
 		{name: "embedding", value: reyloArg(r.Embedding, reyloWritePgvector[pgvector.Vector])},
 		{name: "half", value: reyloArg(r.Half, reyloOrNull(reyloWritePgvector[pgvector.HalfVector])), null: true},
-		{name: "stays", value: reyloArg(reyloOrEmpty(r.Stays), reyloWriteList(reyloWriteInterval))},
+		{name: "docs", value: reyloNoNulls(slices.IndexFunc(r.Docs, func(v json.RawMessage) bool { return v == nil }), reyloArg(reyloOrEmpty(r.Docs), reyloWriteList(reyloWriteJSON[json.RawMessage])))},
+		{name: "stays", value: reyloNoNulls(slices.IndexFunc(r.Stays, func(v pgtype.Interval) bool { return !v.Valid }), reyloArg(reyloOrEmpty(r.Stays), reyloWriteList(reyloWriteInterval)))},
 		{name: "mac", value: reyloArg(r.Mac, reyloTextOf[*net.HardwareAddr]("macaddr")), null: true},
-		{name: "macs", value: reyloArg(r.Macs, reyloWriteList(reyloTextOf[net.HardwareAddr]("macaddr8"))), null: true},
+		{name: "macs", value: reyloNoNulls(slices.IndexFunc(r.Macs, func(v net.HardwareAddr) bool { return v == nil }), reyloArg(r.Macs, reyloWriteList(reyloTextOf[net.HardwareAddr]("macaddr8")))), null: true},
 		{name: "emails", value: reyloOrEmpty(r.Emails)},
 	}
 }
 
 // Run runs the statement and returns the number of rows it changed.
 func (q InsertCustomersQuery) Run(ctx context.Context, db DBTX) (int64, error) {
-	tag, err := db.Exec(ctx, insertCustomersSQL, reyloRows{"public.address"}, reyloRow{"insert_customers.sql: parameter :customers", reyloRowsArg("insert_customers.sql: parameter :customers", reyloOrEmpty(q.Customers), false), []string{"public.address"}})
+	tag, err := db.Exec(ctx, insertCustomersSQL, reyloNamed("insert_customers.sql: parameter :customers", reyloRowsArg(reyloOrEmpty(q.Customers), false)))
 	if err != nil {
 		return 0, err
 	}
@@ -65,7 +69,7 @@ func (q InsertCustomersQuery) Run(ctx context.Context, db DBTX) (int64, error) {
 // the parameters as it sends the batch, so change nothing they point to before then.
 func (q InsertCustomersQuery) Queue(b *pgx.Batch) *Queued[int64] {
 	r := new(Queued[int64])
-	b.Queue(insertCustomersSQL, reyloRows{"public.address"}, reyloRow{"insert_customers.sql: parameter :customers", reyloRowsArg("insert_customers.sql: parameter :customers", reyloOrEmpty(q.Customers), false), []string{"public.address"}}).Exec(func(tag pgconn.CommandTag) error {
+	b.Queue(insertCustomersSQL, reyloNamed("insert_customers.sql: parameter :customers", reyloRowsArg(reyloOrEmpty(q.Customers), false))).Exec(func(tag pgconn.CommandTag) error {
 		r.value, r.done = tag.RowsAffected(), true
 		return nil
 	})

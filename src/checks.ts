@@ -1,13 +1,13 @@
 // The checks of a value a structured parameter's member (`:p::rows(…)`) or a cast one (`:p::type`)
 // takes, before the statement runs: a value the database would round, truncate or read in a zone
-// nobody chose is refused, and none is changed. Each is its own export, so that a module names the
+// nobody chose is refused, and none is changed but a time finer than its type, which is cut to it. Each is its own export, so that a module names the
 // ones its members' types need and an app's bundle holds no other: the engine writes the choice
 // into the module (engine/cli/src/ts_pieces.rs), and `checkFor` and `castCheckFor` make it for a
 // query defined by hand. `checkAny` takes any type, the rare ones with it.
-import { asList, bareName, holdsWholeArrays, isMysqlBits, isMysqlSet, type EngineType, type JsonSchema } from "./engine-type.ts";
+import { asList, bareName, cutTime, holdsWholeArrays, isMysqlBits, isMysqlSet, namedFields, type EngineType, type JsonSchema } from "./engine-type.ts";
 import { formats } from "./json-formats.ts";
 import { validate, withDefaults, type Format } from "./json-schema.ts";
-import { bitsInteger, columnKind, delimiterOf, describe, hstoreText, isLevel, ParameterError, postgresInterval, postgresLiteral, postgresYear, RawJson as Raw, vectorText, wideInteger, writeJson, zoned } from "./values.ts";
+import { bitsInteger, columnKind, delimiterOf, describe, EMPTY_LEVEL, geometric, given, hstoreText, isLevel, ParameterError, postgresInterval, postgresLiteral, postgresYear, RawJson as Raw, utf8Length, vectorText, wideInteger, writeJson, zoned } from "./values.ts";
 
 type Dialect = "postgres" | "mysql" | "sqlite" | "clickhouse" | "sqlserver";
 type Fail = (message: string) => never;
@@ -127,50 +127,66 @@ const lengthOf = (written: string): number | undefined => {
   return n === undefined ? n : Number(n);
 };
 
-/** Text, whose length counts characters (code points), as Postgres and MySQL count them. */
-export const checkText: Check = (_, written, v, __, fail) => {
+/** The length a text or bytes type states, or where it states none, as SQLite's never does, the one it is written with, but on Postgres, whose types state theirs and whose domains may be named anything. Its `name` and `"char"` hold bytes of the database's encoding, which their types can't say. */
+function sizeOf(type: EngineType, written: string, dialect: Dialect): { most?: number | undefined; exact?: number | undefined; unit?: "byte" | "code_unit" | undefined } {
+  if (type.kind !== "string" && type.kind !== "bytes") return {};
+  const fixed = dialect === "postgres" && type.kind === "string" ? { name: 63, char: 1 }[type.label ?? ""] : undefined;
+  if (fixed) return { most: fixed, unit: "byte" };
+  const { exact, max = exact ?? (dialect === "postgres" ? undefined : lengthOf(written)), unit } = (type.size ?? {}) as { exact?: number; max?: number; unit?: "byte" | "code_unit" };
+  return { most: max, exact, unit };
+}
+
+/** Text no longer than its type holds, as the database counts it: in characters (code points), and on SQL Server an `nvarchar` in UTF-16 code units and a `varchar` in bytes, one a character on any code page but UTF-8. */
+export const checkText: Check = (type, written, v, dialect, fail) => {
   if (typeof v !== "string") return fail(`is ${written}, a string; got ${describe(v)}.`);
   // SQLite's dates, times and UUIDs are text, and the `(3)` of a `timestamp(3)` is its fraction's digits.
-  const n = /^(?:date|time|uuid)/i.test(written) ? undefined : lengthOf(written);
-  if (n !== undefined && [...v].length > n) fail(`is ${written}, at most ${n} characters; got ${[...v].length}, which the database would refuse or cut.`);
+  if (dialect === "sqlite" && /^(?:date|time|uuid)/i.test(written)) return v;
+  // Postgres writes a "char" past ASCII as its byte in octal.
+  if (dialect === "postgres" && type.kind === "string" && type.label === "char" && /^\\[0-3][0-7]{2}$/.test(v)) return v;
+  const { most, unit } = sizeOf(type, written, dialect), single = /^(?:windows-|IBM)/.test((type as { encoding?: string }).encoding ?? "");
+  // No text has more characters than UTF-16 code units.
+  if (most === undefined || (unit !== "byte" && v.length <= most)) return v;
+  const held = unit === undefined ? [...v].length : unit === "code_unit" || single ? v.length : utf8Length(v);
+  if (held > most) fail(`is ${written}, at most ${most} ${unit === undefined ? "characters" : unit === "byte" ? "bytes" : "UTF-16 code units"}; got ${held}, which the database would refuse or cut.`);
   return v;
 };
 
-/** Binary data, which travels as hexadecimal text: Postgres's own `\x` form, and bare digits that MySQL's and SQLite's readers decode with unhex(). */
-export const checkBytes: Check = (_, written, v, dialect, fail) => {
+/** Binary data, which travels as hexadecimal text: Postgres's own `\x` form, and bare digits that MySQL's and SQLite's readers decode with unhex(). A `binary(4)` takes 4 bytes: a cast to one adds zero bytes to fewer. */
+export const checkBytes: Check = (type, written, v, dialect, fail) => {
   if (!(v instanceof Uint8Array)) return fail(`is ${written}, binary data, a Uint8Array; got ${describe(v)}.`);
-  const n = lengthOf(written);
-  if (n !== undefined && v.length > n) fail(`is ${written}, at most ${n} bytes; got ${v.length}, which the database would refuse or cut.`);
+  const { most, exact } = sizeOf(type, written, dialect);
+  if (most !== undefined && v.length > most) fail(`is ${written}, at most ${most} bytes; got ${v.length}, which the database would refuse or cut.`);
+  if (exact !== undefined && v.length < exact) fail(`is ${written}, ${exact} bytes; got ${v.length}, which the database would add zero bytes to.`);
   let hex = dialect === "postgres" ? "\\x" : "";
   for (const byte of v) hex += (byte < 16 ? "0" : "") + byte.toString(16);
   return hex;
 };
 
-/** An instant: a string that names its zone, as `.run()` returns one; no Date. */
-export const checkInstant: Check = (_, written, v, dialect, fail) => {
+/** An instant: a string that names its zone, as `.run()` returns one; no Date. Finer than its type keeps, it is cut to it, as each time below is. */
+export const checkInstant: Check = (type, written, v, dialect, fail) => {
   if (v instanceof Date) return fail(`is ${written}, which takes the instant as a string that names its zone, not a Date: pass date.toISOString() ("2026-10-12T19:06:48.282Z").`);
-  if (typeof v === "string" && zoned.test(v.trim())) return dialect === "postgres" ? postgresYear(v) : v;
+  if (typeof v === "string" && zoned.test(v.trim())) return cutTime(type, dialect === "postgres" ? postgresYear(v) : v);
   return fail(`is ${written}, an instant: a string that names its zone ("2026-10-12T19:06:48.282Z", "2026-10-12 19:06:48+09"); got ${describe(v)}, which the server would read in the session's time zone.`);
 };
 
 /** A date or a timestamp with no zone, as its text. */
-export const checkDate: Check = (_, written, v, dialect, fail) => {
-  if (typeof v === "string") return dialect === "postgres" ? postgresYear(v) : v;
+export const checkDate: Check = (type, written, v, dialect, fail) => {
+  if (typeof v === "string") return cutTime(type, dialect === "postgres" ? postgresYear(v) : v);
   return fail(`is ${written}, a wall-clock reading with no zone, which takes its text ("2026-10-12 19:06:48.282", "2026-10-12"), not a Date: drivers write a Date's time in different zones.${v instanceof Date ? "" : ` Got ${describe(v)}.`}`);
 };
 
 /** An interval: `-P1D`, as `.run()` returns a negative one, in the form Postgres reads. */
-export const checkInterval: Check = (_, written, v, __, fail) => (typeof v === "string" ? postgresInterval(v) : typeof v === "number" ? v : fail(`is ${written}; got ${describe(v)}.`));
+export const checkInterval: Check = (type, written, v, _, fail) => (typeof v === "string" ? postgresInterval(cutTime(type, v)) : typeof v === "number" ? v : fail(`is ${written}; got ${describe(v)}.`));
 
 /** A type the run time has no rule for (time, inet, …), which takes the text the database reads, and a number or a truth value as JSON writes them. */
-export const checkPlain: Check = (_, written, v, __, fail) => (typeof v === "string" || typeof v === "number" || typeof v === "boolean" ? v : fail(`is ${written}; got ${describe(v)}.`));
+export const checkPlain: Check = (type, written, v, _, fail) => (typeof v === "string" ? cutTime(type, v) : typeof v === "number" || typeof v === "boolean" ? v : fail(`is ${written}; got ${describe(v)}.`));
 
 /**
- * A decimal, as a number or as its digits. `numeric(p,s)` keeps `s` digits after the point and
- * `p` in all: a value with more decimals would be rounded, so it is refused, and so is one with
- * more digits before the point than the column holds. NaN and the infinities go where the type
- * holds them (Postgres's numeric; a sized one holds NaN alone) as the text `.run()` returns for
- * them, which numeric's input reads, since JSON has no number for one.
+ * A decimal, as a number or as its digits. One of precision p and scale s keeps `s` digits after the
+ * point and `p` in all, whatever name its type goes by, a domain's too: a value with more decimals
+ * would be rounded, so it is refused, and so is one with more digits before the point. NaN and the
+ * infinities go where the type holds them (Postgres's numeric; a sized one holds NaN alone) as the
+ * text `.run()` returns for them, which numeric's input reads, since JSON has no number for one.
  */
 export const checkDecimal: Check = (type, written, v, _, fail) => {
   const special = typeof v === "number" ? (Number.isFinite(v) ? undefined : String(v)) : typeof v === "string" && ["NaN", "Infinity", "-Infinity"].includes(v) ? v : undefined;
@@ -184,27 +200,21 @@ export const checkDecimal: Check = (type, written, v, _, fail) => {
   else if (typeof v === "string") text = v.trim();
   else if (typeof v === "bigint") text = v.toString();
   else return fail(`is ${written}, a decimal: a number or a string of its digits; got ${describe(v)}.`);
-  const m = /^([+-]?)(\d*)(?:\.(\d*))?(?:e([+-]?\d+))?$/i.exec(text);
-  if (!m || (m[2] === "" && (m[3] ?? "") === "")) return fail(`is ${written}, a decimal: a number or a string of its digits; got ${describe(v)}.`);
-  const mod = /\(\s*(\d+)\s*(?:,\s*(-?\d+)\s*)?\)/.exec(written);
-  if (mod) {
-    const precision = Number(mod[1]);
-    const scale = Number(mod[2] ?? 0);
-    const exponent = Number(m[4] ?? 0);
-    let whole = (m[2] ?? "").replace(/^0+/, "");
-    let fraction = (m[3] ?? "").replace(/0+$/, "");
-    // Shift the point by the exponent.
-    if (exponent > 0) {
-      const moved = fraction.slice(0, exponent).padEnd(exponent, "0");
-      whole = (whole + moved).replace(/^0+/, "");
-      fraction = fraction.slice(exponent);
-    } else if (exponent < 0) {
-      const digits = whole.padStart(-exponent, "0");
-      fraction = (digits.slice(digits.length + exponent) + fraction).replace(/0+$/, "");
-      whole = digits.slice(0, digits.length + exponent).replace(/^0+/, "");
+  const m = /^[+-]?(\d*)(?:\.(\d*))?(?:e([+-]?\d+))?$/i.exec(text);
+  if (!m || !(m[1] || m[2])) return fail(`is ${written}, a decimal: a number or a string of its digits; got ${describe(v)}.`);
+  // Postgres's money holds cents, which its type can't say: the session's locale does, held to be the C one (src/postgres-rare.ts).
+  const { precision, max_scale: scale = 0 } = (type.kind === "opaque" ? { precision: 19, max_scale: 2 } : type) as { precision?: number; max_scale?: number };
+  if (precision !== undefined) {
+    // Its digits from the first to the last that isn't zero, and how many of all of them are after the point.
+    const digits = m[1] + (m[2] ?? ""), after = (m[2] ?? "").length - Number(m[3] ?? 0);
+    let first = 0, last = digits.length;
+    while (first < last && digits[first] === "0") first++;
+    while (last > first && digits[last - 1] === "0") last--;
+    if (first < last) {
+      const whole = precision - scale, count = (n: number) => `${n} digit${n === 1 ? "" : "s"}`;
+      if (after - (digits.length - last) > scale) fail(`is ${written}, which keeps ${count(scale)} after the point, so ${text} would be rounded.`);
+      if (digits.length - first - after > whole) fail(`is ${written}, which holds at most ${count(whole)} before the point; got ${text}.`);
     }
-    if (fraction.length > scale) fail(`is ${written}, which keeps ${scale} digit${scale === 1 ? "" : "s"} after the point, so ${text} would be rounded.`);
-    if (whole.length > precision - scale) fail(`is ${written}, which holds at most ${precision - scale} digit${precision - scale === 1 ? "" : "s"} before the point; got ${text}.`);
   }
   return typeof v === "bigint" ? v.toString() : v;
 };
@@ -217,6 +227,7 @@ export const checkArray = (element: Check): Check => function list(type, written
   if (!Array.isArray(v)) return fail(`is ${written}, an array; got ${describe(v)}.`);
   return v.map((e, i) => {
     if (e === null) return null;
+    if (Array.isArray(e) && !e.length) return fail(`is ${EMPTY_LEVEL}: element ${i + 1}.`);
     const at = (message: string) => fail(`element ${i + 1} ${message}`);
     return Array.isArray(e) ? list(type, written, e, dialect, at) : element((type as EngineType & { kind: "array" }).element.type, elementOf(written), e, dialect, at);
   });
@@ -259,6 +270,7 @@ function own(type: EngineType, dialect: Dialect): Check | undefined {
     case "float":
       return checkFloat;
     case "decimal":
+    case "money":
       return checkDecimal;
     case "bool":
       return checkBoolean;
@@ -351,13 +363,34 @@ export const checkClockCast: Check = (_, written, v, __, fail) => {
 // ---------------------------------------------------------------------------------------------
 // Any type
 
+/** A Postgres type as a cast names it: an array type's own name is its element's after a `_`, and any other a domain's. */
+const castName = (t: EngineType): string => (t.kind === "array" && !/^[^_]/.test(bareName(t)) ? `${castName(t.element.type)}[]` : bareName(t) || t.kind);
+
 /**
- * An element of a jsonb[] member as the JSON text the database receives, written once by Reylo's
- * writer at its index, as JSON.stringify writes it there (its toJSON() read once, with that key),
- * so that what is checked is what is bound: an element whose text is an array is refused, since
- * Postgres reads a JSON array inside a member as one more dimension of the array.
+ * A Postgres row value as a JSON object of its fields, which the statement reads by their names. A field left
+ * out, or undefined, is NULL.
  */
-function jsonElement(v: unknown, index: number, written: string, fail: Fail): Raw | null {
+function rowValue(type: EngineType & { kind: "struct" }, v: unknown, fail: Fail): Record<string, unknown> {
+  const name = type.label ?? "a row value", fields = namedFields(type), known = new Set(fields.map((f) => f.name));
+  if (v === null || typeof v !== "object" || Symbol.iterator in v || v instanceof Date) return fail(`is ${name}, an object of its fields (${[...known].join(", ")}); got ${describe(v)}.`);
+  const extra = Object.keys(v).find((key) => !known.has(key));
+  if (extra !== undefined) fail(`is ${name}, which has no field ${JSON.stringify(extra)}; its fields are ${[...known].join(", ")}.`);
+  // `fromEntries` defines each key, `__proto__` too.
+  return Object.fromEntries(fields.flatMap((f) => {
+    const field = given(v as Record<string, unknown>, f.name);
+    if (field === undefined ? f.type.kind !== "never" || f.optional : field === null && f.type.kind !== "never") return [];
+    return [[f.name, checkAny(f.type, castName(f.type), field, "postgres", (message) => fail(`is ${name}, whose field ${JSON.stringify(f.name)} ${message}`))]];
+  }));
+}
+
+/** A value inside an array's text: quoted, with each quote and backslash escaped. */
+const quoted = (text: string) => `"${text.replace(/["\\]/g, "\\$&")}"`;
+
+/**
+ * An element of a json[] member as the array's text holds it: its JSON text, as JSON.stringify writes it at its
+ * index (its toJSON() read once, with that key), and NULL for null.
+ */
+function jsonElement(v: unknown, index: number, written: string, fail: Fail): string {
   const key = String(index);
   const of = written.replace(/\s*\[\s*\]\s*$/, "");
   let text: string | undefined;
@@ -370,8 +403,7 @@ function jsonElement(v: unknown, index: number, written: string, fail: Fail): Ra
   // `{}` where it writes no value at all, as for a toJSON() that returns undefined: a member holds JSON, never nothing.
   if (text === undefined || text === "{}") return fail(`is ${of}, which holds a JSON value; got ${describe(v)}.`);
   const element = text.slice(`{${JSON.stringify(key)}:`.length, -1);
-  if (element.startsWith("[")) fail(`is a JSON array, which an element of ${written} can't be: Postgres reads it as one more dimension of the array. Pass the array as one value of a jsonb column, or wrap it in an object.`);
-  return element === "null" ? null : new Raw(element);
+  return element === "null" ? "NULL" : quoted(element);
 }
 
 /**
@@ -380,9 +412,7 @@ function jsonElement(v: unknown, index: number, written: string, fail: Fail): Ra
  */
 function wholeText(t: EngineType & { kind: "array" }, v: readonly unknown[]): string {
   const element = t.element.type;
-  const json = columnKind(element, "postgres") === "json";
-  const quote = (text: string) => `"${text.replace(/["\\]/g, "\\$&")}"`;
-  return `{${v.map((e) => (e === null || e === undefined ? "NULL" : json ? quote(writeJson(e, "postgres", (message) => { throw new ParameterError(message); }) as string) : Array.isArray(e) ? wholeText(t, e) : quote(Object.is(e, -0) ? "-0" : String(e)))).join(delimiterOf(element) ?? ",")}}`;
+  return `{${v.map((e) => (e === null || e === undefined ? "NULL" : Array.isArray(e) ? wholeText(t, e) : quoted(Object.is(e, -0) ? "-0" : String(e)))).join(delimiterOf(element) ?? ",")}}`;
 }
 
 /** A value of any type: the ones with a check of their own by it, and the rare ones here. */
@@ -409,6 +439,8 @@ export const checkAny: Check = (type, written, v, dialect, fail) => {
       // it holds, and goes as its text, as a parameter of its own does: Postgres reads a JSON
       // array inside a member as one more dimension.
       const whole = dialect === "postgres" && holdsWholeArrays(type);
+      // So does an array of documents, one of which may be an array itself.
+      if (dialect === "postgres" && !whole && each === "json") return `{${v.map((e, i) => jsonElement(e, i, written, (message) => fail(`element ${i + 1} ${message}`))).join(",")}}`;
       return v.map((e, i) => {
         // A MySQL VECTOR, its one array here, holds no null.
         if (e === null && inner.kind !== "never" && dialect !== "mysql") return null;
@@ -418,14 +450,14 @@ export const checkAny: Check = (type, written, v, dialect, fail) => {
           const checked = checkAny(inner, element, e, dialect, at);
           return Array.isArray(checked) && inner.kind === "array" ? wholeText(inner, checked) : checked;
         }
-        // Postgres reads a JSON array inside a member as one more dimension of the array, so a JSON element may be anything but one (`jsonElement`).
-        if (dialect === "postgres" && each === "json") return jsonElement(e, i, written, at);
         const level = dialect === "postgres" && Array.isArray(e) && isLevel(each, e);
+        if (level && !e.length) return fail(`is ${EMPTY_LEVEL}: element ${i + 1}.`);
         return checkAny(level ? type : inner, level ? written : element, e, dialect, at);
       });
     }
-    // A Postgres row value, a range and a geometric type, as the text its input reads, from its object.
+    // A Postgres range and a geometric type, as the text its input reads, from its object.
     case "struct":
+      if (dialect === "postgres" && geometric(type) === undefined) return rowValue(type, v, fail);
     case "range":
     case "multirange":
       if (dialect === "postgres") return postgresLiteral(type, v, (message) => fail(`is ${message}`));

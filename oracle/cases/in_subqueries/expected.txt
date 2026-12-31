@@ -1,0 +1,20 @@
+aggregated.sql: many () -> { a: bool?, b: bool? }
+captured.sql: many () -> { a: bool?, b: bool, c: bool? }
+grouped.sql: many () -> { a: bool?, count: int8 }
+grouped_exists.sql: many () -> { j: json { n: int4, count: int8 } }
+grouped_total.sql: many () -> { a: bool?, count: int8 }
+inside.sql: many () -> { a: bool, b: bool, c: bool, d: int4(1 | 2) }
+json.sql: many () -> { j: json { has: bool, none: bool, in: bool, edited: bool?, ids: int4[], maybe: int4?[] } }
+json_nested.sql: many () -> { l: json ({ id: int4, self: bool, around: text(¬NUL), has: bool, in: bool? })[]?, m: json ({ id: int4, same: bool })[]? }
+json_param.sql: many (1: text(¬NUL)) -> { j: json { has: bool, none: bool, both: bool, case: int4(1 | 2), in: bool?, out: bool? }, l: json ({ has: bool })[] }
+null_test.sql: many () -> { a: bool?, b: bool? }
+null_values.sql: many () -> { a: bool?, b: bool?, c: bool, d: bool?, e: bool }
+outer_joined.sql: many () -> { id: int4, a: bool?, b: bool? } key (id)
+param.sql: many (1: text(¬NUL), 2: int4) -> { a: bool, b: bool }
+plain.sql: many () -> { a: bool, b: bool, c: bool, d: bool, e: bool }
+returning.sql: many () -> { id: int4, a: bool?, e: bool }
+returning_rows.sql: many () -> { j: json { name: text(¬NUL), has: bool, in: json?, case: int4?, alias: text(¬NUL) }, e: bool }
+rows.sql: many () -> { a: bool, b: bool?, c: bool? }
+tested.sql: many () -> { a: bool }
+unions.sql: many () -> { a: bool?, b: bool?, c: bool, d: bool? }
+with_query.sql: many () -> { a: bool, b: bool? }

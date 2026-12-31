@@ -4,6 +4,7 @@ package db
 
 import (
 	"context"
+	"slices"
 	"time"
 
 	"github.com/jackc/pgx/v5"
@@ -11,7 +12,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const insertCustomerBookingsSQL = `insert into bookings ("id", "during", "days", "free", "seats", "price", "extras", "opens") SELECT "bookings"."id", "bookings"."during", "bookings"."days", "bookings"."free", "bookings"."seats", "bookings"."price", "bookings"."extras", "bookings"."opens" FROM ROWS FROM (json_to_recordset($1::json) AS ("id" bigint, "during" tstzrange, "days" daterange, "free" nummultirange, "seats" int4range[], "price" money, "extras" money[], "opens" timetz)) WITH ORDINALITY AS "bookings"("id", "during", "days", "free", "seats", "price", "extras", "opens", "reylo.n") ORDER BY "bookings"."reylo.n"`
+const insertCustomerBookingsSQL = `insert into bookings ("id", "during", "days", "free", "seats", "price", "extras", "opens") SELECT CASE WHEN ROW("bookings"."id") IS NOT NULL THEN "bookings"."id" WHEN pg_catalog.concat('null for a not null member of :bookings')::boolean THEN NULL END, CASE WHEN ROW("bookings"."during") IS NOT NULL THEN "bookings"."during" WHEN pg_catalog.concat('null for a not null member of :bookings')::boolean THEN NULL END, "bookings"."days", CASE WHEN ROW("bookings"."free") IS NOT NULL THEN "bookings"."free" WHEN pg_catalog.concat('null for a not null member of :bookings')::boolean THEN NULL END, CASE WHEN ROW("bookings"."seats") IS NOT NULL THEN "bookings"."seats" WHEN pg_catalog.concat('null for a not null member of :bookings')::boolean THEN NULL END, CASE WHEN ROW("bookings"."price") IS NOT NULL THEN "bookings"."price" WHEN pg_catalog.concat('null for a not null member of :bookings')::boolean THEN NULL END, CASE WHEN ROW("bookings"."extras") IS NOT NULL THEN "bookings"."extras" WHEN pg_catalog.concat('null for a not null member of :bookings')::boolean THEN NULL END, "bookings"."opens" FROM ROWS FROM (json_to_recordset($1::json) AS ("id" bigint, "during" tstzrange, "days" daterange, "free" nummultirange, "seats" int4range[], "price" money, "extras" money[], "opens" timetz)) WITH ORDINALITY AS "bookings"("id", "during", "days", "free", "seats", "price", "extras", "opens", "reylo.n") ORDER BY "bookings"."reylo.n"`
 
 // InsertCustomerBookingsQuery is the statement in insert_customer_bookings.sql, with its parameters.
 type InsertCustomerBookingsQuery struct {
@@ -36,7 +37,7 @@ func (r InsertCustomerBookingsBooking) reyloMembers() []reyloMember {
 		{name: "during", value: reyloArg(r.During, reyloWriteRange(reyloTextOf[time.Time]("timestamptz")))},
 		{name: "days", value: reyloArg(r.Days, reyloOrNull(reyloWriteRange(reyloTextOf[pgtype.Date]("date")))), null: true},
 		{name: "free", value: reyloArg(reyloOrEmpty(r.Free), reyloWriteMultirange(reyloTextOf[string]("text")))},
-		{name: "seats", value: reyloArg(reyloOrEmpty(r.Seats), reyloWriteList(reyloWriteRange(reyloTextOf[int32]("int4"))))},
+		{name: "seats", value: reyloNoNulls(slices.IndexFunc(r.Seats, func(v pgtype.Range[int32]) bool { return !v.Valid }), reyloArg(reyloOrEmpty(r.Seats), reyloWriteList(reyloWriteRange(reyloTextOf[int32]("int4")))))},
 		{name: "price", value: reyloArg(r.Price, reyloWriteMoney(reyloTextOf[string]("text")))},
 		{name: "extras", value: reyloArg(reyloOrEmpty(r.Extras), reyloWriteList(reyloWriteMoney(reyloTextOf[string]("text"))))},
 		{name: "opens", value: reyloArg(r.Opens, reyloOrNull(reyloWriteClock(true))), null: true},
@@ -45,7 +46,7 @@ func (r InsertCustomerBookingsBooking) reyloMembers() []reyloMember {
 
 // Run runs the statement and returns the number of rows it changed.
 func (q InsertCustomerBookingsQuery) Run(ctx context.Context, db DBTX) (int64, error) {
-	tag, err := db.Exec(ctx, insertCustomerBookingsSQL, reyloMoney{}, reyloRowsArg("insert_customer_bookings.sql: parameter :bookings", reyloOrEmpty(q.Bookings), false))
+	tag, err := db.Exec(ctx, insertCustomerBookingsSQL, reyloMoney{}, reyloNamed("insert_customer_bookings.sql: parameter :bookings", reyloRowsArg(reyloOrEmpty(q.Bookings), false)))
 	if err != nil {
 		return 0, err
 	}
@@ -56,7 +57,7 @@ func (q InsertCustomerBookingsQuery) Run(ctx context.Context, db DBTX) (int64, e
 // the parameters as it sends the batch, so change nothing they point to before then.
 func (q InsertCustomerBookingsQuery) Queue(b *pgx.Batch) *Queued[int64] {
 	r := new(Queued[int64])
-	b.Queue(insertCustomerBookingsSQL, reyloMoney{}, reyloRowsArg("insert_customer_bookings.sql: parameter :bookings", reyloOrEmpty(q.Bookings), false)).Exec(func(tag pgconn.CommandTag) error {
+	b.Queue(insertCustomerBookingsSQL, reyloMoney{}, reyloNamed("insert_customer_bookings.sql: parameter :bookings", reyloRowsArg(reyloOrEmpty(q.Bookings), false))).Exec(func(tag pgconn.CommandTag) error {
 		r.value, r.done = tag.RowsAffected(), true
 		return nil
 	})

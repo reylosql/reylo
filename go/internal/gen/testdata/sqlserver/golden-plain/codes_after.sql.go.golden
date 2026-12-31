@@ -24,7 +24,7 @@ type CodesAfterRow struct {
 
 // Run runs the statement and returns every row.
 func (q CodesAfterQuery) Run(ctx context.Context, db DBTX) ([]CodesAfterRow, error) {
-	rows, err := db.QueryContext(ctx, "exec sp_executesql @statement, @types, @p_1 = @p_1 /* codes_after.sql */", reyloDeclared(codesAfterSQL, reyloDateTime("datetime", reyloStampTime(&q.At, "2006-01-02T15:04:05.9999999", "2006-01-02 15:04:05.9999999", "2006-01-02T15:04", "2006-01-02 15:04", "2006-01-02")))...)
+	rows, err := db.QueryContext(ctx, "exec sp_executesql @statement, @types, @p_1 = @p_1", reyloDeclared(codesAfterSQL, reyloDateTime("datetime", reyloNamed("codes_after.sql: parameter :at", reyloStampTime(&q.At, "2006-01-02T15:04:05.9999999", "2006-01-02 15:04:05.9999999", "2006-01-02T15:04", "2006-01-02 15:04", "2006-01-02"))))...)
 	if err != nil {
 		return nil, err
 	}
@@ -33,7 +33,7 @@ func (q CodesAfterQuery) Run(ctx context.Context, db DBTX) ([]CodesAfterRow, err
 
 // All runs the statement and yields its rows as they arrive.
 func (q CodesAfterQuery) All(ctx context.Context, db DBTX) iter.Seq2[CodesAfterRow, error] {
-	return reyloEach(ctx, db, "exec sp_executesql @statement, @types, @p_1 = @p_1 /* codes_after.sql */", reyloDeclared(codesAfterSQL, reyloDateTime("datetime", reyloStampTime(&q.At, "2006-01-02T15:04:05.9999999", "2006-01-02 15:04:05.9999999", "2006-01-02T15:04", "2006-01-02 15:04", "2006-01-02"))), scanCodesAfterRow)
+	return reyloEach(ctx, db, "exec sp_executesql @statement, @types, @p_1 = @p_1", reyloDeclared(codesAfterSQL, reyloDateTime("datetime", reyloNamed("codes_after.sql: parameter :at", reyloStampTime(&q.At, "2006-01-02T15:04:05.9999999", "2006-01-02 15:04:05.9999999", "2006-01-02T15:04", "2006-01-02 15:04", "2006-01-02")))), scanCodesAfterRow)
 }
 
 func scanCodesAfterRow(rows *sql.Rows) (r CodesAfterRow, err error) {

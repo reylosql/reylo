@@ -97,6 +97,7 @@ mod replay;
 mod seed;
 mod sqlserver;
 mod validity;
+mod written;
 
 use reylo_engine_core::types::Type;
 use reylo_engine::AnswerCache;
@@ -429,6 +430,15 @@ impl On {
         self.series.as_ref().map(|series| case.join(format!("expected-{series}.txt"))).filter(|path| path.is_file())
     }
 
+    /// The names of the case's `expected-<series>.txt` files of other series, which a run here leaves as they are.
+    fn left(&self, case: &Path) -> Vec<String> {
+        let own = self.series_expected(case);
+        let files = fs::read_dir(case).into_iter().flatten().filter_map(|e| Some(e.ok()?.path())).filter(|path| own.as_ref() != Some(path));
+        let mut names: Vec<String> = files.filter_map(|path| Some(path.file_name()?.to_str()?.to_string())).filter(|name| name.starts_with("expected-") && name.ends_with(".txt")).collect();
+        names.sort();
+        names
+    }
+
     /// The text of the case's file `name` without the lines of the statements skipped here, or
     /// None where the case has no such file: for `expected`, its `expected.txt` with the lines of
     /// the series' own file in place of the same statements'.
@@ -501,11 +511,15 @@ pub(crate) fn holds(text: &str, lines: &[String]) -> bool {
 fn check(case: &Path, lines: &[String], bless: bool, on: &On) -> bool {
     let actual = text_of(lines);
     if bless {
+        let moved = on.read(case, "expected").is_some_and(|text| !holds(&text, lines));
         match on.series_expected(case) {
             Some(series) => fs::write(series, differing(&fs::read_to_string(case.join("expected.txt")).unwrap_or_default(), lines)).expect("the series' expected file is writable"),
             None => fs::write(case.join("expected.txt"), &actual).expect("expected.txt is writable"),
         }
         println!("{}: blessed {} statement(s)", case.display(), lines.len());
+        if let (true, left @ [_, ..]) = (moved, on.left(case).as_slice()) {
+            println!("{}: note: {} not blessed: only a server of that series can", case.display(), left.join(", "));
+        }
         return true;
     }
     let Some(expected) = on.read(case, "expected") else {
@@ -923,46 +937,58 @@ pub(crate) fn first_rows_sqlite(case: &Path, queries: &[String]) -> Result<Vec<R
 /// engine's connection to the file closed first.
 ///
 /// A problem a reference run over the same rows doesn't show is a note, not a failure: where the
-/// reference runs the statement whole and holds to the analysis, the difference is the database's
-/// own ([`upheld_by`]). libSQL is built on an older SQLite than the one the engine reads statements
-/// with, and answers some statements otherwise: where it contradicts the analysis, SQLite runs the
-/// case on the same file too ([`libsql_own`]). And a known bug of the release that ran the case is
-/// checked by the case's schema without the bug's trigger ([`KNOWN_BUGS`]).
+/// reference runs the statement whole, or as far as the row that shows the problem, and holds to
+/// the analysis, the difference is the database's own ([`upheld_by`]). libSQL is built on an older
+/// SQLite than the one the engine reads statements with, and answers some statements otherwise:
+/// where it contradicts the analysis, SQLite runs the case on the same file too ([`libsql_own`]).
+/// And a known bug of the release that ran the case is checked by the case's schema without the
+/// bug's trigger ([`KNOWN_BUGS`]).
 pub(crate) fn check_sqlite_case(case: &Path, file: &Path, db: rusqlite::Connection, analyzed: &[(String, String, Value)], timeout_ms: u64) -> Result<seed::Report, String> {
     let report = if case.join("libsql").exists() {
         drop(db);
         let lib = libsql::Connection::open(file).map_err(|e| e.to_string())?;
-        let report = seed::check_sqlite(&lib, analyzed, timeout_ms)?;
+        let report = seed::check_sqlite(&lib, analyzed, timeout_ms, &[])?;
         drop(lib);
         if report.problems.is_empty() {
             report
         } else {
-            match rusqlite::Connection::open(file).map_err(|e| e.to_string()).and_then(|db| seed::check_sqlite(&db, analyzed, timeout_ms)) {
+            match rusqlite::Connection::open(file).map_err(|e| e.to_string()).and_then(|db| seed::check_sqlite(&db, analyzed, timeout_ms * REFERENCE_TIME, &report.shown)) {
                 Ok(sqlite) => libsql_own(report, &sqlite, rusqlite::version()),
                 Err(_) => report,
             }
         }
     } else {
-        seed::check_sqlite(&db, analyzed, timeout_ms)?
+        seed::check_sqlite(&db, analyzed, timeout_ms, &[])?
     };
     Ok(known_bugs(case, report, analyzed, timeout_ms))
 }
 
-/// libSQL's report of a case, each problem of a statement that SQLite `version`, on the same
-/// rows, ran whole and found no problem with made a note ([`upheld_by`]).
+/// How many times the timeout of the run it is compared with a reference run has: a statement that
+/// doesn't end in it must get as far again, on a machine that may be busier.
+const REFERENCE_TIME: u64 = 2;
+
+/// libSQL's report of a case, each problem that SQLite `version`, on the same rows, upholds the
+/// analysis against made a note ([`upheld_by`]).
 fn libsql_own(libsql: seed::Report, sqlite: &seed::Report, version: &str) -> seed::Report {
     upheld_by(libsql, sqlite, &format!("libSQL's own answer, which SQLite {version} does not give on the same rows"))
 }
 
-/// `report`, each problem of a statement `reference` ran whole and found no problem with made a
-/// note saying `why`: the reference answers every value tried, with rows the analysis holds of or
-/// an error of its own, so the difference is the run's database's. A statement the reference
-/// contradicts too, in any way, or did not run whole, as where a run timed out, keeps its problems,
-/// since nothing shows the analysis holds there.
+/// `report`, each problem `reference` upholds the analysis against made a note saying `why`: the
+/// reference found no problem with the statement, and either ran it whole, so that it answers
+/// every value tried, with rows the analysis holds of or an error of its own, or returned the very
+/// rows that show the problem in the same places, each value of its type, however long the
+/// statement goes on after them ([`seed::Report::answered`]). So the difference is the run's
+/// database's. Any other problem stays one, since nothing shows the analysis holds there.
 fn upheld_by(mut report: seed::Report, reference: &seed::Report, why: &str) -> seed::Report {
-    let statement = |problem: &str| problem.split_once(": ").map(|(statement, _)| statement.to_string());
-    let upheld = |file: &str| reference.ran_whole.iter().any(|f| f == file) && !reference.problems.iter().any(|p| statement(p).as_deref() == Some(file));
-    let (own, kept): (Vec<String>, Vec<String>) = std::mem::take(&mut report.problems).into_iter().partition(|p| statement(p).is_some_and(|file| upheld(&file)));
+    fn statement(problem: &str) -> Option<&str> {
+        problem.split_once(": ").map(|(statement, _)| statement)
+    }
+    let upheld = |problem: &String| {
+        let Some(file) = statement(problem) else { return false };
+        let answered = reference.ran_whole.iter().any(|f| f == file) || reference.answered.contains(problem);
+        answered && !reference.problems.iter().any(|p| statement(p) == Some(file))
+    };
+    let (own, kept): (Vec<String>, Vec<String>) = std::mem::take(&mut report.problems).into_iter().partition(upheld);
     report.problems = kept;
     report.notes.extend(own.into_iter().map(|p| format!("{p}: {why}")));
     report
@@ -1008,7 +1034,7 @@ fn known_bugs(case: &Path, mut report: seed::Report, analyzed: &[(String, String
     let bugs: Vec<&KnownBug> = KNOWN_BUGS.iter().filter(|bug| at_most(&version, bug.through) && report.problems.iter().any(|p| (bug.shows)(p))).collect();
     for bug in bugs {
         let Some(without) = (bug.without)(&setup) else { continue };
-        let Ok(reference) = sqlite_reference(case, &without, on_libsql, analyzed, timeout_ms) else { continue };
+        let Ok(reference) = sqlite_reference(case, &without, on_libsql, analyzed, timeout_ms, &report.shown) else { continue };
         report = the_bugs(bug, report, &reference, &format!("{engine} {version}'s known bug, which the same rows with {} don't show: {} ({})", bug.changed, bug.what, bug.fix));
     }
     report
@@ -1026,14 +1052,15 @@ fn the_bugs(bug: &KnownBug, mut report: seed::Report, reference: &seed::Report, 
 }
 
 /// The case's statements over their seeded states on a schema of its own, `setup`, on the library
-/// that runs the case.
-fn sqlite_reference(case: &Path, setup: &str, on_libsql: bool, analyzed: &[(String, String, Value)], timeout_ms: u64) -> Result<seed::Report, String> {
+/// that runs the case, against the rows it returned that show a problem.
+fn sqlite_reference(case: &Path, setup: &str, on_libsql: bool, analyzed: &[(String, String, Value)], timeout_ms: u64, shown: &[seed::Shown]) -> Result<seed::Report, String> {
     let (file, db) = sqlite_file(case, setup, "-reference")?;
+    let timeout_ms = timeout_ms * REFERENCE_TIME;
     let report = if on_libsql {
         drop(db);
-        libsql::Connection::open(&file).map_err(|e| e.to_string()).and_then(|lib| seed::check_sqlite(&lib, analyzed, timeout_ms))
+        libsql::Connection::open(&file).map_err(|e| e.to_string()).and_then(|lib| seed::check_sqlite(&lib, analyzed, timeout_ms, shown))
     } else {
-        seed::check_sqlite(&db, analyzed, timeout_ms)
+        seed::check_sqlite(&db, analyzed, timeout_ms, shown)
     };
     let _ = fs::remove_file(&file);
     report
@@ -1439,7 +1466,9 @@ fn comments(ty: &Type, path: &str, out: &mut Vec<String>) {
             }
         }
         Kind::Array(a) => comments(&a.element.ty, &at("[]"), out),
-        // A document's keys carry their columns' comments as their schemas' descriptions.
+        Kind::Map(m) => comments(&m.value.ty, &at("*"), out),
+        // A document's keys carry their columns' comments, and JSON a CHECK holds to a schema that schema's descriptions.
+        Kind::JsonEncoded(document) => comments(&document.value.ty, path, out),
         Kind::Json(_) => schema_comments(&ty.schema().unwrap_or(Value::Bool(true)), path, out),
         Kind::Union(u) => u.members.iter().for_each(|m| comments(m, path, out)),
         _ => {}
@@ -1520,6 +1549,12 @@ mod tests {
         let out = the_bugs(&KNOWN_BUGS[0], found, &report(&[], &["a.sql"]), "the bug");
         assert_eq!(out.problems, ["a.sql: column j typed json holds a text, not an object, with ()"]);
         assert_eq!(out.notes, ["a.sql: column c0 typed real holds the INTEGER 0 with (): the bug"]);
+        // Where the reference didn't run the statement whole, it answers for the rows it returned
+        // again alone, and for none where it finds a problem of its own.
+        let slow = ["a.sql: column c0 typed real holds the INTEGER 0 with ()", "a.sql: column c0 typed real holds the INTEGER 1 with ()"];
+        let answered = |problems: &[&str]| seed::Report { answered: vec![slow[0].to_string()], ..report(problems, &[]) };
+        assert_eq!(the_bugs(&KNOWN_BUGS[0], report(&slow, &[]), &answered(&[]), "the bug").problems, slow[1..]);
+        assert_eq!(the_bugs(&KNOWN_BUGS[0], report(&slow, &[]), &answered(&["a.sql: column c0 typed real holds the INTEGER 2 with ()"]), "the bug").problems, slow);
     }
     use serde_json::json;
 
@@ -1534,6 +1569,19 @@ mod tests {
         assert!(!holds("", &lines) && !holds("a.sql: one () -> { x: int }\n", &[]));
         let split = ["a.sql: one () -> { \"a\nb\": int }".to_string()];
         assert!(holds(&text_of(&split), &split), "a line holding a newline holds its own blessed text");
+    }
+
+    #[test]
+    fn a_bless_leaves_the_files_of_other_series() {
+        let case = std::env::temp_dir().join(format!("reylo-oracle-series-{}", std::process::id()));
+        fs::create_dir_all(&case).unwrap();
+        for name in ["expected.txt", "expected-14.txt", "expected-19.txt", "unchecked-19.txt"] {
+            fs::write(case.join(name), "").unwrap();
+        }
+        let on = |series: &str| On { series: Some(series.to_string()), skipped: Vec::new() };
+        assert_eq!(on("18").left(&case), ["expected-14.txt", "expected-19.txt"]);
+        assert_eq!(on("19").left(&case), ["expected-14.txt"]);
+        fs::remove_dir_all(&case).unwrap();
     }
 
     #[test]

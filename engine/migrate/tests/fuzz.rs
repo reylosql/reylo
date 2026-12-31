@@ -2454,7 +2454,7 @@ async fn checked(admin: &mut Db, base: &str, tag: &str, v1: &str, seed: &str, v2
         return finish(admin, &names, Some(format!("setup v2: {e}")), true).await;
     }
     let mut target = diff::postgres::read(&mut b).await.unwrap();
-    diff::postgres::declare(&mut b, &mut target, v2).await.unwrap();
+    diff::postgres::declare(&mut b, &mut target, v2, None).await.unwrap();
     // Rows a column's new type can't hold (a 1.5 made a boolean, through two changes) are the
     // generator's: no plan takes them there. They are cast where both types exist: the first
     // database, or the target's where the new type is the target's own.
@@ -2476,7 +2476,7 @@ async fn checked(admin: &mut Db, base: &str, tag: &str, v1: &str, seed: &str, v2
         let mut c = Db::connect(&with_database(base, &names[2]), &here).await.unwrap();
         c.exec(v1).await.unwrap();
         let mut origin = diff::postgres::read(&mut c).await.unwrap();
-        diff::postgres::declare(&mut c, &mut origin, v1).await.unwrap();
+        diff::postgres::declare(&mut c, &mut origin, v1, None).await.unwrap();
         problems = leg("back", "v1", &mut a, &mut c, &origin, alterer).await;
         // A not-null column the target dropped can't be made again over the rows it left, with no
         // value for them: the way back rolls back, and the round trip runs without the rows.
@@ -2506,8 +2506,9 @@ async fn leg(name: &str, version: &str, db: &mut Db, like: &mut Db, target: &dif
     // A composite type whose attributes change, or a domain whose base does, keeps its name while
     // its values read otherwise: those columns are held to their rows and their nulls.
     let (defs_a, defs_b) = (type_defs(db).await, type_defs(like).await);
-    let mut plan = diff::plan(&diff::postgres::read(db).await.unwrap(), target, alterer);
-    diff::postgres::style(db, &mut plan, &target.verbatim).await.unwrap();
+    let now = diff::postgres::read(db).await.unwrap();
+    let mut plan = diff::plan(&now, target, alterer);
+    diff::postgres::style(db, &mut plan, &now, target).await.unwrap();
     if let Some(f) = run(db, &plan).await {
         problems.push(format!("{name}: the plan failed: {f}\n{}", plan.sql()));
         return problems;
@@ -2535,8 +2536,9 @@ async fn leg(name: &str, version: &str, db: &mut Db, like: &mut Db, target: &dif
             problems.push(format!("{name}: values changed in {col} ({ty} to {now_ty}): {vals:?} -> {now:?}\n{}", plan.sql()));
         }
     }
-    let mut again = diff::plan(&diff::postgres::read(db).await.unwrap(), target, alterer);
-    diff::postgres::style(db, &mut again, &target.verbatim).await.unwrap();
+    let now = diff::postgres::read(db).await.unwrap();
+    let mut again = diff::plan(&now, target, alterer);
+    diff::postgres::style(db, &mut again, &now, target).await.unwrap();
     if again.runnable().next().is_some() {
         problems.push(format!("{name}: a second plan is not empty\n{}", again.sql()));
     }

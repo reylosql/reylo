@@ -1,0 +1,1 @@
+select u.id, c.doc from users u left join lateral (select (select count(*) from posts s where s.user_id = p.user_id) as n, json_object('id', p.id) as doc from posts p where p.user_id = u.id order by p.id desc limit 1) c on true

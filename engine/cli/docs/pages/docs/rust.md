@@ -35,7 +35,7 @@ To use Reylo in Rust, you'll need:
   - **MySQL** 8.0.38 or later
   - **SQLite**
 
-ClickHouse and SQL Server work from TypeScript only, since sqlx has no driver for either.
+SQL Server and ClickHouse aren't supported in Rust yet.
 
 ### Install
 
@@ -212,7 +212,7 @@ let other = reylo::sqlx::query!("select name from users where id = :id", id = id
 - **Enum parameters.** An inline `query!` can't name its own enum, but `#[reylo::sqlx::sql]` with declared `Params` can. Import `reylo::Enum`. Then pass `kind.cast()` for an enum parameter, or `kind.label()` for text.
 - **Results.** Calling `.run()` returns `Row`, `Option<Row>`, `Vec<Row>`, or a `u64` count of affected rows. A query that returns many rows also has `.stream(&pool)`.
 - **Local row types.** Each `reylo::sqlx::query!` defines its own row type. Use `#[reylo::sqlx::sql]` to return a named `Row` from a function, supply custom types, or add an `impl` block.
-- **Structured inputs.** A parameter that's a `::row(…)` or `::rows(…)`, a Postgres composite, or a typed JSON object needs `#[reylo::sqlx::sql]`. A `query!` call can't name its generated type.
+- **Structured inputs.** A parameter that's a `::row(…)` or `::rows(…)`, or a typed JSON object, needs `#[reylo::sqlx::sql]`. A `query!` call can't name its generated type.
 
 ## Named modules
 
@@ -227,7 +227,7 @@ pub mod get_user {
     pub struct Query { pub id: i32 }
     // one row of the result
     pub struct Row { pub id: i32, pub name: String, pub email: Option<String> }
-    // the statement as sqlx sends it, with the database's own placeholders
+    // the statement, with the database's own placeholders
     pub const SQL: &str = "…";
 
     // and an enum for each database enum it reads or binds,
@@ -285,7 +285,15 @@ pub mod posts_by_publication {
 let published = posts_by_publication::Query { status: Publication::Published }.run(&pool).await?;
 ```
 
-A type that doesn't convert fails to compile, and the error names the parameter. A JSON parameter takes any value serde writes.
+A type that doesn't convert fails to compile, and the error names the parameter. A JSON parameter takes any value serde writes. So does a `::row` or a `::rows`, as long as the column list names each of its fields.
+
+A parameter can't be a Postgres row value, such as `:user::users`, since Postgres reads its fields by position. Take it in a `::row`, which matches them by name:
+
+```sql
+select input.owner from :input::row(owner users) as input
+```
+
+A member holds only what its type does. A decimal finer than `numeric(12,2)` or a text longer than `varchar(40)` is an error, and a time finer than `timestamptz(3)` is cut.
 
 ### Results
 
@@ -298,7 +306,7 @@ What `.run()` returns follows the statement's cardinality:
 | Any number | `Vec<Row>` |
 | None: a write with no `returning` | `u64`, the number of rows it changed |
 
-Each column of `Row` has its [Rust type](https://reylo.dev/docs/typescript/primitives), in an `Option` if it may be null. The struct derives `Debug` and `Clone`. It also derives `PartialEq` and serde's `Serialize` if every field's type has them. A second row where the cardinality allows one is an error, `reylo::UnexpectedRow`.
+Each column of `Row` has its [Rust type](https://reylo.dev/docs/typescript/primitives), in an `Option` if it may be null. A column's comment in the database becomes the field's doc comment. The struct derives `Debug` and `Clone`. It also derives `PartialEq` and serde's `Serialize` if every field's type has them. A second row where the cardinality allows one is an error, `reylo::UnexpectedRow`.
 
 To read rows into a struct of your own, name it `Row` in the module. Each field takes its column through `Into`. An enum field uses `.cast()`, so its enum needs `#[reylo::reflect]` ([Enums](https://reylo.dev/docs/rust#enums)):
 
@@ -438,40 +446,103 @@ If your enum lacks a variant, or has one the database doesn't, it fails to compi
 
 The `#[reylo::reflect]` attribute checks an enum's variants against the database's values, or fills in an empty enum. It takes a Postgres enum type, or a column whose `CHECK` or MySQL `ENUM` lists its values, such as `#[reylo::reflect("posts.status")]`.
 
+### Arrays
+
+A Postgres array is a `Vec`. Each element is an `Option` where the array may hold `NULL`.
+
+By default, reading an array of two or more dimensions fails. To read one, set [`allow_nested_arrays`](https://reylo.dev/docs/configuration#allow_nested_arrays) to `true`. Every array is then a `Vec` of `reylo::Nested`, which is a value or a list:
+
+```rust
+use reylo::Nested;
+
+#[reylo::sqlx::sql("select cells from grids where id = :id::int")]
+pub mod get_grid {}
+
+// cells: Vec<Nested<Option<i32>>>
+let grid = get_grid::Query { id: 1 }.run(&pool).await?.expect("a grid");
+for line in &grid.cells {
+    match line {
+        Nested::List(cells) => println!("{} cells", cells.len()),
+        Nested::Item(cell) => println!("{cell:?}"),
+    }
+}
+```
+
+To pass one, turn each inner `Vec` into a list with `.into()`:
+
+```rust
+#[reylo::sqlx::sql("insert into grids (cells) values (:cells::int[])")]
+pub mod add_grid {}
+
+let cells = vec![vec![1, 2].into(), vec![3, 4].into()];
+add_grid::Query { cells }.run(&pool).await?;
+```
+
+An array of `json` or `jsonb` keeps one dimension, since a JSON value can be an array itself.
+
 ### JSON
 
 A JSON object the statement builds is a struct of its fields, in sqlx's `Json`:
 
 ```rust
 #[reylo::sqlx::sql("
-    select json_build_object('id', u.id, 'name', u.name) as author
+    select json_build_object('id', u.id, 'name', u.name, 'since', u.created_at) as author
     from users u where u.id = :id::int
 ")]
 pub mod author_json {}
 
 let row = author_json::Query { id: 1 }.run(&pool).await?.expect("ada");
-// author: author_json::Author { id: i32, name: String }
+// author: author_json::Author { id: i32, name: String, since: Timestamp }
 let author = row.author.0;
 ```
 
+A value inside has the type its column has, and is read exactly: a `numeric` keeps every digit, a `bytea` is its bytes, and a table row is the struct its column would be. One its Rust type can't hold is an error that says where it is, such as `posts[3].published_at`.
+
 In a list, the struct for one element takes the singular name, so `posts` holds `Post` structs. If the query already has another `Post`, the element is named after the list instead, as `PostsItem`.
+
+A few values differ from a column's:
+
+| Inside JSON | Rust |
+| --- | --- |
+| A list built with `json_build_array` | a tuple, such as `(i32, String)`, or a `Vec` past 12 items |
+| An object with a key no Rust field can be named after, or with none | `serde_json::Value` |
+| A key several types may share, as in two branches of a `case` | the type that holds them all, else `serde_json::Value` |
+| A number that may be an integer or a float, such as SQLite's `sum()` | `serde_json::Number` |
+| A PostGIS or MySQL geometry | its GeoJSON, a `serde_json::Value` |
+| A Postgres `regclass` and the other `reg` types | the name, a `String` |
 
 A JSON column with a JSON Schema `CHECK` is typed by what the schema admits, in sqlx's `Json` too:
 
 - An object becomes a struct of its properties. Optional properties use `Option`, and unnamed keys collect into `additional_properties`.
 - An integer is an `i64`, or the width its `format` names (`int32` is an `i32`). Values it can't represent, such as `1.0` or out-of-range integers, fail `.run()`.
 - A `number` is an `f64`, so `9007199254740993` reads as the nearest `f64`, and `1e400` fails.
+- A `number` of the `format` `decimal` fails to compile, because no Rust float holds one exactly. Cast it to text inside the JSON.
 
-How other JSON reads:
+Any other JSON is a `serde_json::Value`, whose decimals `serde_json` rounds to an `f64`.
 
-- **Numbers that may be an integer or a float** become `serde_json::Number`, which keeps whichever was written. Examples are a SQLite `BIGINT` column (which may hold a `REAL`) and `sum()`.
-- **Any other JSON** becomes `serde_json::Value`, including unions like string-or-number.
-- **Decimals** fail to compile in JSON whose shape Reylo infers, because no Rust float holds one exactly. That's true even if you read the JSON as `serde_json::Value`, narrow the decimal to listed values, or have Postgres's `"NaN"` text beside it. JSON Reylo can't type does compile, and `serde_json` rounds its decimals to `f64`. In either case, cast decimals to text inside the JSON.
+### JSON parameters
 
-In Postgres `::row` and `::rows` inputs, elements of `json[]` and `jsonb[]` can't be arrays, even inside composites. Postgres would read them as another SQL array dimension. Wrap each array in an object, or store the whole value in one `jsonb` column:
+A JSON Schema in a parameter's cast types it. Before sending anything, `.run()` checks the value against it and fills in its defaults:
 
 ```rust
-let payloads = vec![Some(serde_json::json!({ "items": [1, 2] }))];
+use sqlx::types::Json;
+
+#[reylo::sqlx::sql(r#"
+    insert into clicks (point) values (:point::jsonb('{
+      "type": "object",
+      "properties": {
+        "x": { "type": "integer", "minimum": 0 },
+        "y": { "type": "integer", "minimum": 0 }
+      },
+      "required": ["x", "y"],
+      "additionalProperties": false
+    }'))
+"#)]
+pub mod record_click {}
+
+let point = Json(record_click::Point { x: -1, y: 20 });
+record_click::Query { point }.run(&pool).await?;
+// error: the parameter point at /x must be at least 0
 ```
 
 ### Errors
@@ -654,3 +725,25 @@ A statement the database refuses fails the build with Cargo's own error, at its 
 error: app@0.1.0: src/queries/get_user.sql:1:12: column "nme" does not exist (42703)
 error: build script logged errors
 ```
+
+## Limits
+
+What Reylo for Rust can't do yet, and what to do instead:
+
+| Limit | Instead |
+| --- | --- |
+| ClickHouse and SQL Server, and drivers other than sqlx | None |
+| A Postgres multirange column or parameter. sqlx can't prepare one | Cast it with `::text`, or read it as `array(select unnest(col))` |
+| A `NULL` inside an array parameter | Take the rows in a `::rows(…)` |
+| The `\|\|` operator on MySQL. It's `OR` to the server, and joins strings on sqlx's connections | Write `or` or `concat(a, b)` |
+| A JSON key that's missing and one that's `null` are both `None` | Read the column as text |
+| A decimal inside JSON that would be a `serde_json::Value`, as when it shares a key with a float or text | Cast it to text inside the JSON |
+
+Some values have no Rust equivalent. Reading one is an error that names the column, and a cast in the statement reads it:
+
+- **Dates and times.** `infinity`, `24:00:00`, and MySQL's `0000-00-00`. Years past 9999 too, except with `chrono`.
+- **Booleans.** Anything but 0 and 1 in a MySQL `TINYINT(1)` or a SQLite `BOOLEAN`.
+- **Decimals.** `NaN` and `Infinity`. With `rust_decimal`, anything past 28 digits too.
+- **Numbers inside JSON.** `NaN` and `Infinity`, where the key may hold an integer too.
+- **Intervals with `jiff`.** One whose parts differ in sign, such as `1 mon -1 day`.
+- **Ranges.** An empty range.

@@ -72,6 +72,46 @@ func TestDefaultTypes(t *testing.T) {
 	}
 }
 
+// TestRefused gives a parameter a value that can't be sent, or a null it takes none of, which is an error that names it
+// and sends nothing.
+func TestRefused(t *testing.T) {
+	for name, mode := range modes {
+		t.Run(name, func(t *testing.T) {
+			ctx, conn := t.Context(), connectIn(t, mode)
+			for want, change := range map[string]func(q *pgdb.InsertInvoiceQuery){
+				"insert_invoice.sql: parameter :total: null, which it takes none of":            func(q *pgdb.InsertInvoiceQuery) { q.Total = pgtype.Numeric{} },
+				"insert_invoice.sql: parameter :term: null, which it takes none of":             func(q *pgdb.InsertInvoiceQuery) { q.Term = pgtype.Interval{} },
+				"insert_invoice.sql: parameter :ip: null, which it takes none of":               func(q *pgdb.InsertInvoiceQuery) { q.IP = netip.Prefix{} },
+				"insert_invoice.sql: parameter :parts: element 2: null, which it takes none of": func(q *pgdb.InsertInvoiceQuery) { q.Parts = []pgtype.Numeric{q.Total, {}} },
+			} {
+				q := pgdb.InsertInvoiceQuery{ID: guuid.New(), Total: pgtype.Numeric{Int: big.NewInt(5), Valid: true}, Term: pgtype.Interval{Valid: true}, IP: netip.MustParsePrefix("10.1.2.3/8")}
+				change(&q)
+				if _, err := q.Run(ctx, conn); err == nil || !strings.HasSuffix(err.Error(), want) {
+					t.Errorf("ran with %v, want %s", err, want)
+				}
+				var b pgx.Batch
+				q.Queue(&b)
+				if err := conn.SendBatch(ctx, &b).Close(); err == nil || !strings.HasSuffix(err.Error(), want) {
+					t.Errorf("queued with %v, want %s", err, want)
+				}
+			}
+			booking := pgdb.InsertCustomerBookingsBooking{During: pgtype.Range[time.Time]{LowerType: pgtype.Unbounded, UpperType: pgtype.Unbounded, Valid: true}, Extras: []pgtype.Numeric{}}
+			want := "insert_customer_bookings.sql: parameter :bookings: row 1: member price: null, which it takes none of"
+			if _, err := (pgdb.InsertCustomerBookingsQuery{Bookings: []pgdb.InsertCustomerBookingsBooking{booking}}).Run(ctx, conn); err == nil || !strings.HasSuffix(err.Error(), want) {
+				t.Errorf("ran with %v, want %s", err, want)
+			}
+			want = "patch_user.sql: parameter :patch: text that isn't valid UTF-8"
+			if _, err := (pgdb.PatchUserQuery{Patch: pgdb.PatchUserPatch{Name: ptr("\xff")}}).Run(ctx, conn); err == nil || !strings.HasSuffix(err.Error(), want) {
+				t.Errorf("ran with %v, want %s", err, want)
+			}
+			var n int
+			if err := conn.QueryRow(ctx, "select count(*) from invoices").Scan(&n); err != nil || n != 0 {
+				t.Errorf("%d rows stored %v", n, err)
+			}
+		})
+	}
+}
+
 // TestCodecs writes and reads the same table as the types codecs.yaml names.
 func TestCodecs(t *testing.T) {
 	ctx, conn := t.Context(), connect(t)
@@ -94,7 +134,7 @@ func TestCodecs(t *testing.T) {
 		r.SeenAt.InfinityModifier != pgtype.Infinity || *r.Opens != noon || r.Term != full.Term || *r.Grace != grace || r.IP != full.IP || *r.Net != net {
 		t.Fatalf("read %+v", r)
 	}
-	if d := r.Doc; d.ID != full.ID || !d.Total.Equal(full.Total) || !d.Discount.Equal(discount) || d.Due != "2026-12-29" {
+	if d := r.Doc; d.ID != full.ID || !d.Total.Equal(full.Total) || !d.Discount.Equal(discount) || d.Due != date {
 		t.Fatalf("document %+v", d)
 	}
 	// A value read inside a document goes into another statement as it is, and each null is nil.
@@ -236,7 +276,7 @@ func TestExactComposite(t *testing.T) {
 	customers(t, func(t *testing.T, conn *pgx.Conn) {
 		ctx, nan := t.Context(), "NaN"
 		home := pgexact.Address{Balance: &nan, Since: &pgtype.Date{InfinityModifier: pgtype.Infinity, Valid: true}, Stay: &pgtype.Interval{Months: -1, Days: 2, Valid: true}}
-		if _, err := (pgexact.InsertCustomerQuery{ID: 1, Home: home, Moods: []pgexact.Mood{}, Embedding: []float32{1, 2, 3}}).Run(ctx, conn); err != nil {
+		if _, err := (pgexact.InsertCustomerQuery{ID: 1, Input: pgexact.InsertCustomerInput{Home: home}, Moods: []pgexact.Mood{}, Embedding: []float32{1, 2, 3}}).Run(ctx, conn); err != nil {
 			t.Fatal(err)
 		}
 		if r, err := (pgexact.GetCustomerQuery{ID: 1}).Run(ctx, conn); err != nil || *r.Home.Balance != nan || *r.Home.Since != *home.Since || *r.Home.Stay != *home.Stay {

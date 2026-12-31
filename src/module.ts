@@ -20,7 +20,7 @@ export function query<Params, Row, C extends Cardinality, D extends Dialect>(for
 }
 
 // On every database.
-export { castWriter, codedNumbersReader, codedReader, codedWriter, numbersReader, readExactJson, rowsWriter, schemaWriter } from "./pieces.ts";
+export { castWriter, codedNumbersReader, codedReader, codedWriter, columnNumbersReader, numbersReader, readExactJson, rowsWriter, schemaWriter } from "./pieces.ts";
 export type { Instance } from "./codecs.ts";
 export { checkAny, checkArray, checkBoolean, checkBytes, checkClockCast, checkDate, checkDecimal, checkFloat, checkFormats, checkInstant, checkInteger, checkIntegerCast, checkInterval, checkJson, checkLabel, checkPlain, checkSchema, checkSet, checkText, checkUuid } from "./checks.ts";
 export { formats as schemaFormats } from "./json-formats.ts";
@@ -32,7 +32,6 @@ export { codecRuntime } from "./codecs.ts";
 export { readBool, readBytes, readDate, readInt8, readInterval, readJson, readNumber, readTimestamp, readTimestamptz, readVector } from "./values.ts";
 export { arrayReader, arrayWriter, numericWriter, writeDate, writeFloat, writeInterval, writeJsonText, writeTimestamptz } from "./postgres-values.ts";
 export { kindReader, literalWriter, liveRows, moneyCheck, vectorWriter, wholeArrayWriter, writeHstore, writeMoney } from "./postgres-rare.ts";
-export { orderedWriter, rowOrder } from "./row-order.ts";
 
 // MySQL.
 export {
@@ -46,10 +45,16 @@ export {
   readSet as mysqlReadSet,
   readTimestamp as mysqlReadTimestamp,
   readTruth as mysqlReadTruth,
+  readWrittenBit as mysqlReadWrittenBit,
+  readWrittenBytes as mysqlReadWrittenBytes,
+  readWrittenTime as mysqlReadWrittenTime,
+  readWrittenTimestamp as mysqlReadWrittenTimestamp,
   setWriter as mysqlSetWriter,
   writeAny as mysqlWriteAny,
+  writeDecimal as mysqlWriteDecimal,
   writeDocument as mysqlWriteDocument,
   writeInteger as mysqlWriteInteger,
+  writeTime as mysqlWriteTime,
   writeValue as mysqlWriteValue,
   writeVector as mysqlWriteVector,
 } from "./mysql-values.ts";
@@ -73,6 +78,8 @@ export {
   readBigInteger as mssqlReadBigInteger,
   readDecimal as mssqlReadDecimal,
   readDocument as mssqlReadDocument,
+  readWrittenBytes as mssqlReadWrittenBytes,
+  readWrittenTime as mssqlReadWrittenTime,
   writeDocument as mssqlWriteDocument,
   writeNumber as mssqlWriteNumber,
   writeWhole as mssqlWriteWhole,

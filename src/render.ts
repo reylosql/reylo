@@ -1,14 +1,14 @@
 // The engine's type model as TypeScript text. Reylo gives every value it returns its type itself,
 // on every driver (src/values.ts): one representation per SQL type, so
-// a column's type is its kind's, from the same table the run time decodes with. A JSON value is
-// the JSON itself, which its JSON Schema describes: of a document a statement builds, the JSON the
-// engine found its database writes there, but for a decimal (`format: decimal`), whose every digit
-// the database writes and the run time reads, and which is the type a decimal column is. A `json`
-// or `jsonb` value nothing constrains is any JSON value: `Json`, which the generated module imports
-// from `reylo`.
-import { CODEC_TYPE, leafCodec, type Codec, type Codecs } from "./codecs.ts";
-import { admitsArray, asList, bareName, isFalseSchema, isMysqlSet, namedFields, nestsAnyDeep, schemaNests, schemaOf, type EngineType, type JsonSchema } from "./engine-type.ts";
-import { columnKind, holdsDecimal, isDecimal, isRowKind, kindType as typeOfKind, NON_FINITE_TEXT, partsOf, RANGE_BOUNDS, type Dialect, type JsonDecimal, type JsonNumbers } from "./values.ts";
+// a column's type is its kind's, from the same table the run time decodes with. A document a
+// statement builds is the JSON of the values written into it, each of them the type and the value a
+// column of its type is (`described`). Any other JSON value is the JSON itself: the values the JSON
+// Schema of a CHECK admits, where a decimal, a 64-bit integer, or a date or a time its `format` names
+// is read as a column of one is, or, where nothing constrains a `json` or `jsonb` value, any JSON
+// value: `Json`, which the generated module imports from `reylo`.
+import { CODEC_TYPE, isMoment, leafCodec, planOf, TEMPORAL_CODECS, textCodec, type Codec, type Codecs } from "./codecs.ts";
+import { admitsArray, asList, bareName, isFalseSchema, isMysqlSet, namedFields, nestsAnyDeep, schemaOf, type EngineType, type JsonSchema } from "./engine-type.ts";
+import { columnKind, geometric, isColumn, isDecimal, isRowKind, isText, kindType as typeOfKind, NON_FINITE_TEXT, partsOf, RANGE_BOUNDS, type Dialect, type JsonColumn, type JsonDecimal, type JsonNumbers, type JsonText } from "./values.ts";
 
 /** GeoJSON's type of each geometry subtype the type descriptor names (@types/geojson). */
 const GEOJSON_TYPES: Readonly<Record<string, string>> = { point: "Point", linestring: "LineString", polygon: "Polygon", multipoint: "MultiPoint", multilinestring: "MultiLineString", multipolygon: "MultiPolygon", geometrycollection: "GeometryCollection" };
@@ -45,8 +45,8 @@ export function jsonDecimal(dialect: Dialect, codecs: Codecs = {}): JsonDecimal 
   return v === undefined || v === "string" ? "decimal" : `decimal:${v}`;
 }
 
-/** A type no `Json` holds, anywhere in one: a BigInt's, a library's class, or the `unknown` of a signature over either; not a key of such a name. */
-const BEYOND_JSON = /(?:^|[ (<[.])(?:bigint|unknown)(?:$|[ ;,)>\][]|\?[,\]])|import\("/;
+/** A type no `Json` holds, anywhere in one: a BigInt's, bytes, a typed array, a Temporal value's, a library's class, or the `unknown` of a signature over any; not a key of such a name. */
+const BEYOND_JSON = /(?:^|[ (<[.])(?:bigint|unknown|Uint8Array|Float(?:16|32)Array|-?\d+n)(?:$|[ ;,)>\][]|\?[,\]])|\bTemporal\.|import\("/;
 
 /** A type that may also be null. `Json` already admits null, which a NOT NULL `jsonb` column can hold, so it reads the same either way, as does `JsonInput`, and so does a union one of whose members is `null`, as the type a JSON Schema gives JSON that may be JSON's null is. */
 export const orNull = (type: string) => (type === JSON_TYPE || type === JSON_INPUT_TYPE || unionMembers(type).includes("null") ? type : `${type} | null`);
@@ -113,8 +113,12 @@ export function renderType(t: EngineType, dialect: Dialect = "postgres", codecs:
       // two fields of one name the object keeps the last, as the decoder does.
       if (dialect === "postgres" || dialect === "clickhouse") return namedFields(t).length ? `{ ${lastOfEachName(namedFields(t)).map((f) => `${ident(f.name)}: ${(f.nullable ? orNull : (x: string) => x)(renderType(f.type, dialect, codecs))}`).join("; ")} }` : "Record<never, never>";
       break;
-    // A JSON value: the JSON its schema describes, what a statement built as its database writes
-    // it or what a CHECK admits, or any JSON.
+    // A document a statement built: each value in it as a column of its type is.
+    case "json_encoded": {
+      const reads = readsOf(dialect, codecs), doc = described(t.value.type, reads), type = schemaType(doc, false, false, schemaNumbers(doc, reads));
+      return t.value.nullable ? orNull(type) : type;
+    }
+    // Any other JSON value: the JSON a CHECK's schema admits, or any.
     case "json":
       return t.schema === undefined ? JSON_TYPE : schemaType(schemaOf(t), false, false, jsonNumbers(t, dialect, codecs));
     case "tagged_union":
@@ -148,15 +152,16 @@ export function renderType(t: EngineType, dialect: Dialect = "postgres", codecs:
 }
 
 /**
- * What the run time reads inside a JSON value (src/values.ts, `numbersInJson`), by its schema: on
- * every dialect but ClickHouse, an integer that may pass 2^53 - 1, whose number JSON.parse may
- * already have rounded and the run time refuses, `"integer"` for a 64-bit one, `"unsigned"` for one
- * never below zero, and `"unbounded"` for one of any size; a decimal, which the run time reads from
- * its text (`jsonDecimal`); on Postgres, each array whose items hold no array, which the run time
- * holds to that one level, `flat`, as Postgres holds no array to the dimensions its type has, or
- * reads at any depth where the project lets arrays nest, `deep`; `items`, `elements`, `keys` and
- * `others` for where those stand; undefined where it holds none. Outside a JSON value it walks a
- * Postgres array of them, and a row value's fields.
+ * What the run time reads inside a JSON value as another value than its JSON (src/values.ts,
+ * `numbersInJson`), on every dialect but ClickHouse. Of a document a statement builds, each value its column
+ * is read as (`described`). Of one a schema describes, a 64-bit integer, a BigInt (`"bigint"`); a number that
+ * may be an integer past 2^53 - 1, which JSON.parse may already have rounded and the run time refuses,
+ * `"integer"` for one of 64 bits, `"unsigned"` for one never below zero, and `"unbounded"` for one of any
+ * size; a decimal, from its text (`jsonDecimal`); and a date's or a time's text, where a codec reads it
+ * (`textCodec`). An array Postgres wrote from one of its own is held to its type's one level, `flat`, or read
+ * at any depth where the project lets arrays nest, `deep`. `items`, `elements`, `keys` and `others` say where
+ * those stand; undefined where it holds none. Outside a JSON value it walks a Postgres array of them, and a
+ * row value's fields.
  */
 export function jsonNumbers(t: EngineType, dialect: Dialect = "postgres", codecs: Codecs = {}): JsonNumbers | undefined {
   switch (t.kind) {
@@ -167,42 +172,185 @@ export function jsonNumbers(t: EngineType, dialect: Dialect = "postgres", codecs
     }
     case "struct":
       return dialect === "postgres" ? objectPlan(lastOfEachName(namedFields(t)).map((f) => [f.name, jsonNumbers(f.type, dialect, codecs)])) : undefined;
+    case "json_encoded":
+      return schemaNumbers(described(t.value.type, readsOf(dialect, codecs)), readsOf(dialect, codecs));
     case "json":
-      return dialect === "clickhouse" || t.schema === undefined ? undefined : schemaNumbers(schemaOf(t), dialect, jsonDecimal(dialect, codecs));
+      return dialect === "clickhouse" || t.schema === undefined ? undefined : schemaNumbers(schemaOf(t), readsOf(dialect, codecs));
     default:
       return undefined;
   }
 }
 
-/** Text formats whose values never spell NaN's or an infinity's text: Postgres writes a time's infinity in lower case. */
-const WORDLESS_FORMATS: readonly unknown[] = ["uuid", "date", "time", "date-time", "email"];
+const readsOf = (dialect: Dialect, codecs: Codecs): Reads => ({ dialect, decimal: jsonDecimal(dialect, codecs), codecs });
+
+/** On the member that describes a value inside a document a statement built, what the value is as a column. */
+const LEAF = Symbol("leaf");
+/** On an array Postgres wrote from an array of its own, which has as many levels as its value: `flat` where the project holds it to its type's one, `deep` where it lets it nest. */
+const LEVELS = Symbol("levels");
+
+/**
+ * A value inside a document a statement built, of one JSON type, as a column of its type is: its
+ * TypeScript type, and what makes the JSON that column's value: `reads`, none where it already is,
+ * for a decimal or a 64-bit integer how a number there is read (`leafNumbers`). `wordless` where
+ * no text of its type spells a decimal's NaN.
+ */
+type Leaf = { readonly ts: string; readonly reads?: JsonText | JsonColumn | "integer" | "unsigned"; readonly decimal?: true; readonly wide?: true; readonly wordless?: true };
+
+/** A GeoJSON geometry, as PostGIS and MySQL write one inside a document. */
+const GEOJSON = { type: "object", properties: { type: { type: "string" }, coordinates: {}, geometries: {}, bbox: {}, crs: {} }, required: ["type"], additionalProperties: false };
+
+/**
+ * The JSON a value of `t` is inside a document its database built, as a schema whose every scalar
+ * carries what a column of its type is (`Leaf`), so that a place several types may stand at is read
+ * as one of a stored document is (`placeNumbers`).
+ */
+function described(t: EngineType, reads: Reads): unknown {
+  const { dialect } = reads, label = "label" in t ? t.label : undefined;
+  const slot = (s: { readonly type: EngineType; readonly nullable?: boolean }) => (s.nullable ? { anyOf: [described(s.type, reads), { type: "null" }] } : described(s.type, reads));
+  switch (t.kind) {
+    case "json":
+      return schemaOf(t) ?? {};
+    case "unknown":
+      return {};
+    case "never":
+      return false;
+    case "null":
+      return { type: "null" };
+    case "union":
+      if (label === undefined) return { anyOf: t.members.map((m) => described(m, reads)) };
+      break;
+    case "tuple":
+      return { type: "array", prefixItems: [...t.elements, ...(t.optional_elements ?? [])].map(slot), items: t.rest ? slot(t.rest) : false, minItems: t.elements.length };
+    case "array":
+      // A list the statement builds, or an array of Postgres's own; any other a database names is text there.
+      if (label === undefined) return { type: "array", items: slot(t.element) };
+      if (dialect === "postgres" && bareName(t).startsWith("_")) return { type: "array", items: slot(t.element), [LEVELS]: nestsAnyDeep(t) ? "deep" : "flat" };
+      break;
+    case "struct": {
+      if (label !== undefined && geometric(t) !== undefined) break;
+      const fields = namedFields(t);
+      return { type: "object", properties: Object.fromEntries(fields.map((f) => [f.name, slot(f)])), required: fields.filter((f) => !f.optional).map((f) => f.name), additionalProperties: t.extra ? slot(t.extra) : false };
+    }
+    case "map": {
+      const map = { type: "object", additionalProperties: slot(t.value) };
+      // An hstore is the object its column is, whose type is a client's own.
+      return label === undefined ? map : { ...map, additionalProperties: { type: ["string", "null"] }, [LEAF]: { ts: renderType(t, dialect, reads.codecs) } satisfies Leaf };
+    }
+  }
+  return scalar(t, reads);
+}
+
+/** A scalar's schema inside a document (`described`): the JSON its database writes for one, each JSON type it may be a member of its own. */
+function scalar(t: EngineType, reads: Reads): unknown {
+  const { dialect, codecs } = reads, ts = renderType(t, dialect, codecs), kind = columnKind(t, dialect);
+  const list = t.kind === "enum" ? t : t.kind === "literal" ? asList(t) : undefined, of = list?.type ?? t;
+  const leaf = (type: string, more: Omit<Leaf, "ts"> = {}, values?: unknown[]) => ({ type, ...(values && { enum: values }), [LEAF]: { ts, ...more } satisfies Leaf });
+  const listed = <T>(read: (text: string) => T) => list?.values.map((v) => read(v.value));
+  // A list no number holds is its column's alone, whose BigInts say each value.
+  const integers = () => (list?.values.every((v) => Number.isSafeInteger(Number(v.value))) ? listed(Number) : undefined);
+  // A truth value MySQL and SQLite write as its number.
+  const truth = () => leaf("integer", { reads: { column: "bool", of: "number" } }, listed((v) => Number(v === "true" || v === "1")));
+  const nonFinite = (f: { readonly nan?: boolean; readonly infinity?: boolean }, more: Omit<Leaf, "ts">) => {
+    const texts = NON_FINITE_TEXT.filter((text) => dialect === "postgres" && (text === "NaN" ? f.nan : f.infinity));
+    return texts.length ? [{ enum: texts, [LEAF]: { ts, ...more } satisfies Leaf }] : [];
+  };
+  switch (of.kind) {
+    case "boolean":
+      return dialect === "mysql" ? { anyOf: [leaf("boolean", {}, listed((v) => v === "true")), truth()] } : dialect === "sqlite" ? truth() : leaf("boolean", {}, listed((v) => v === "true"));
+    case "integer":
+      if (kind === "bool") return truth();
+      // An oid is its text.
+      if (dialect === "postgres" && bareName(of) === "oid") return leaf("string", { reads: { column: kind } });
+      return kind === "int8" ? leaf("integer", { wide: true, reads: of.unsigned ? "unsigned" : "integer" }, integers()) : leaf("integer", dialect === "sqlite" ? { reads: "integer" } : {}, integers());
+    case "float":
+      return { anyOf: [leaf("number", {}, listed(Number)), ...nonFinite(of, { reads: { column: "float" } })] };
+    case "decimal":
+      return reads.decimal === undefined ? leaf("number") : { anyOf: [leaf("number", { decimal: true }), ...nonFinite(of, { decimal: true })] };
+    // A SQLite column, by what a client reads its declared type as: a REAL it could not store as an INTEGER stays a number.
+    case "union":
+      if (dialect !== "sqlite") break;
+      // A table that isn't STRICT stores the text 'true' in a BOOLEAN column as text.
+      if (kind === "bool") return { anyOf: [truth(), leaf("string", { reads: { column: kind } })] };
+      if (kind === "int8") return leaf("number", { wide: true, reads: "integer" });
+      if (kind === "float") return leaf("number");
+      if (kind === "int") return leaf("number", { reads: "integer" });
+      if (kind !== "text") return { anyOf: [{ type: "number", [LEAF]: { ts: "number", reads: "integer" } satisfies Leaf }, { type: "string", [LEAF]: { ts: "string" } satisfies Leaf }] };
+      break;
+    // PostGIS and MySQL write a geometry as GeoJSON, which only a codec's column is too; a geography is its text.
+    case "geometry": {
+      if (dialect === "postgres" && bareName(of) !== "geometry") break;
+      const codec = planOf(of, dialect, codecs);
+      if (codec === undefined) return GEOJSON;
+      // MySQL's GeoJSON names no SRID, so only a column that declares one says it.
+      if (dialect === "mysql" && of.srid === undefined) return { type: "object", [LEAF]: { ts: ts.replace(/ & \{ srid: number \}$/, "") } satisfies Leaf };
+      return leaf("object", { reads: { column: kind, codec, of: "object" } });
+    }
+  }
+  const at = textOf(of, kind, reads);
+  return leaf("string", { ...(at && { reads: at }), ...(!WORDS.has(of.kind) && { wordless: true }) }, of.kind === "string" ? listed((v) => v) : undefined);
+}
+
+/** The kinds whose text may be any word, NaN's or an infinity's as Postgres writes a decimal's among them. */
+const WORDS: ReadonlySet<string> = new Set(["string", "opaque", "xml"]);
+
+/** What makes the text a database writes inside a document for a value of `t`, of the kind `column`, that column's value: a Temporal codec by itself, or the column's own reader and its codecs. None where the text is the value. */
+function textOf(t: EngineType, column: string, { dialect, codecs }: Reads): JsonText | JsonColumn | undefined {
+  const codec = planOf(t, dialect, codecs);
+  if (typeof codec === "string" && TEMPORAL_CODECS.has(codec)) return codec as JsonText;
+  const moment = MOMENTS[dialect]?.[t.kind];
+  if (moment !== undefined) {
+    const digits = digitsOf((t as { readonly tick?: string }).tick);
+    return digits === 0 && dialect === "sqlserver" && t.kind !== "zoned_datetime" ? undefined : { column: moment, ...(digits && { digits }) };
+  }
+  // Only Postgres writes a date in a style of its own.
+  if (codec === undefined && (column === "text" || (column === "date" && dialect !== "postgres"))) return undefined;
+  return { column, ...(codec === undefined ? {} : { codec }) };
+}
+
+/**
+ * The reader of the text a database writes for a time of each kind, where it isn't the column's: MySQL
+ * always writes six digits of a second, and SQL Server leaves out a fraction of zeros and writes a zero offset as `Z`.
+ */
+const MOMENTS: Partial<Readonly<Record<Dialect, Partial<Readonly<Record<EngineType["kind"], string>>>>>> = {
+  mysql: { datetime: "timestamp", instant: "timestamp", duration: "time" },
+  sqlserver: { datetime: "timestamp", time: "time", zoned_datetime: "timestamptz" },
+};
+
+/** The digits of a second a type keeps, from its tick: 3 of `1/1000` and of SQL Server's `1/300`, none of a second's or a minute's. */
+const digitsOf = (tick: string | undefined): number => (tick === "1/300" ? 3 : (/^1\/1(0+)$/.exec(tick ?? "")?.[1]?.length ?? 0));
+
+/** Whether no text a member describes spells NaN's or an infinity's text: a UUID, an address, a date or a time, whose infinity Postgres writes in lower case. Another type's text may, as an `ltree`'s label does. */
+const isWordless = (m: Member) => m[LEAF]?.wordless ?? (typeof m.format === "string" && (["uuid", "email", "time"].includes(m.format) || isMoment(m.format)));
 
 /** Whether a bound is written, and is one up to which a double holds every integer. */
 const safe = (n: unknown) => typeof n === "number" && Math.abs(n) <= Number.MAX_SAFE_INTEGER;
 
 /**
- * Where JSON a schema describes holds what the run time reads ([`jsonNumbers`]): an integer that may
- * pass 2^53 - 1, as every one may but those its bounds hold within it, a decimal, which its `format`
- * says, read as `decimal` says where it stands inside an array or an object (not at the `root`,
- * where a document is a lone number, whose text no reader keeps), and on Postgres an array whose
- * items hold no array, in a document that isn't one another of its alternatives describes.
+ * Where JSON a schema describes holds what the run time reads ([`jsonNumbers`]): a 64-bit integer, a
+ * number that may be an integer past 2^53 - 1, as every other integer may but those its bounds hold
+ * within it, a decimal and a date's or a time's text, which its `format` says, read as `reads` says,
+ * and on Postgres an array whose
+ * items hold no array, in a document that isn't one another of its alternatives describes: a plan
+ * carries that schema as the JSON it is.
  */
-function schemaNumbers(schema: unknown, dialect: Dialect, decimal: JsonDecimal | undefined): JsonNumbers | undefined {
+function schemaNumbers(schema: unknown, reads: Reads): JsonNumbers | undefined {
   const nests = { found: false };
-  const at = placeNumbers([membersOf(schema)], { dialect, decimal, root: true, repeated: 0, nests });
-  return at && nests.found ? { either: partsOf(at), nested: [schema as JsonSchema] } : at;
+  const at = placeNumbers([membersOf(schema)], { ...reads, repeated: 0, nests });
+  return at && nests.found ? { either: partsOf(at), nested: [JSON.parse(JSON.stringify(schema)) as JsonSchema] } : at;
 }
 
+/** What a value inside a document of `dialect` is read by: how a decimal is, and the codecs that read a date's or a time's text. */
+type Reads = { readonly dialect: Dialect; readonly decimal: JsonDecimal | undefined; readonly codecs: Codecs };
+
 /**
- * What the numbers at a place are read by: the document's database, how a decimal is read,
- * whether the place is the whole document, how many places above it are ones whose schemas are
- * each read at several places beneath (`repeated`), and whether an array held to one level was found
- * where another alternative's holds arrays (`nests`).
+ * What the values at a place are read by (`Reads`), how many places above it are ones whose schemas
+ * are each read at several places beneath (`repeated`), and whether an array held to one level was
+ * found where another alternative's holds arrays (`nests`).
  */
-type Place = { readonly dialect: Dialect; readonly decimal: JsonDecimal | undefined; readonly root: boolean; readonly repeated: number; readonly nests: { found: boolean } };
+type Place = Reads & { readonly repeated: number; readonly nests: { found: boolean } };
 
 /** A schema that is no union and lists no array or object, one of those a value may be described by (`membersOf`). */
-type Member = Record<string, unknown>;
+type Member = Record<string, unknown> & { readonly [LEAF]?: Leaf; readonly [LEVELS]?: "flat" | "deep" };
 
 /**
  * The schemas one of which describes a value a schema admits: each alternative of its unions, and
@@ -232,14 +380,17 @@ const literalSchema = (v: unknown): Member => {
 /**
  * What a place reads as where a value there is one that any of `values` describes, each the members
  * (`membersOf`) of what one alternative of the document holds there. The run time can't tell which
- * alternative a document is, so every value at a place is read alike: as a number or text
- * (`leafNumbers`), and an array's items and an object's fields by the places they stand at.
+ * alternative a document is, so every value of a kind at a place is read alike: text (`leafText`), a
+ * number (`leafNumbers`), and an array's items and an object's fields by the places they stand at.
  */
 function placeNumbers(values: readonly Member[][], of: Place): JsonNumbers | undefined {
   const all = values.flat();
   if (all.every(isAny)) return undefined;
-  const inside = { ...of, root: false }, arrays = all.filter((m) => mayBe(m, "array")), objects = all.filter((m) => mayBe(m, "object"));
-  return either([leafNumbers(values, of), arrays.length ? arrayNumbers(arrays, inside) : undefined, objects.length ? objectNumbers(objects, inside) : undefined]);
+  const arrays = all.filter((m) => mayBe(m, "array")), objects = all.filter((m) => mayBe(m, "object"));
+  // A geometry a codec reads, where every object that may stand there is one.
+  const geometry = objects[0]?.[LEAF]?.reads as JsonColumn | undefined;
+  const object = geometry !== undefined && objects.every((m) => same(m[LEAF]?.reads as JsonColumn | undefined, geometry)) ? geometry : objects.length ? objectNumbers(objects, of) : undefined;
+  return either([leafText(all, of), leafNumbers(values, of), arrays.length ? arrayNumbers(arrays, of) : undefined, object]);
 }
 
 /** One plan of the readings of several kinds of value (src/values.ts), each once. */
@@ -256,32 +407,54 @@ const isAny = (m: Member) => !kindsOf(m).length && literalsOf(m) === undefined;
 const mayBe = (m: Member, kind: string) => isAny(m) || (literalsOf(m) === undefined && kindsOf(m).includes(kind));
 
 /**
+ * What the text at one place reads as: by its format, the codec or the column's own reader, where all
+ * the text that may stand there is of formats read as one. Text of any other is left as it is, and so
+ * is all of it there, since the run time can't tell the two apart.
+ */
+function leafText(members: readonly Member[], { dialect, codecs }: Place): JsonText | JsonColumn | undefined {
+  const text = members.filter((m) => isAny(m) || (literalsOf(m)?.some((v) => typeof v === "string") ?? kindsOf(m).includes("string")));
+  const readings = text.map((m) => (m[LEAF] === undefined ? textCodec(m.format, dialect, codecs) : m[LEAF].decimal ? undefined : (m[LEAF].reads as JsonText | JsonColumn | undefined)));
+  return readings.every((at) => same(at, readings[0])) ? readings[0] : undefined;
+}
+
+/** Whether a member describes a 64-bit integer, by its format: on SQLite a number too, which a column declared one may store. */
+const isWideInteger = (m: Member) => m[LEAF]?.wide ?? ((m.format === "int64" || m.format === "uint64") && kindsOf(m).some((kind) => kind === "integer" || kind === "number"));
+
+/** Whether a number a member describes may be no integer: a float is none, whichever whole one is listed. */
+const mayBeFraction = (m: Member) => isAny(m) || (kindsOf(m).includes("number") && !isWideInteger(m)) || (literalsOf(m) ?? []).some((v) => typeof v === "number" && !Number.isInteger(v));
+
+/**
  * What the numbers at one place read as, and the text Postgres writes for a decimal's NaN and
- * infinities. Where a decimal may stand, every number is read as its digits, as Postgres makes a
+ * infinities. Where a 64-bit integer may stand, every number is a BigInt, where all of them are
+ * integers. Where a decimal may stand, every number is read as its digits, as Postgres makes a
  * decimal of the two where one `case` gives either. Two values a decimal's reading would change are
  * no decimal: a number in JSON of any type, and under a codec, which reads that text too, the same
  * text where another alternative holds it as its own and not a float's, since a check of another key
  * can tell the two apart. The decimal there is the number JSON gives, refused where that isn't its digits (`"unrounded"`).
  * Integers read apart are read as the widest, which refuses all that each refuses, and so are they
- * beside a decimal read as a number.
+ * beside a number and beside a decimal read as one.
  */
 function leafNumbers(values: readonly Member[][], of: Place): JsonNumbers | undefined {
+  // A truth value written as a number, where every number there is one: a 1 that may be a count is that.
+  const truths = values.flat().filter((m) => mayBe(m, "integer") || mayBe(m, "number") || literalsOf(m)?.some((v) => typeof v === "number")).map((m) => (isColumn(m[LEAF]?.reads) ? m[LEAF].reads : undefined));
+  if (truths[0] !== undefined && truths.every((at) => same(at, truths[0]))) return truths[0];
   const leaves = values.map((members) => members.map((m) => leafOf(m, of)));
   const read = leaves.flat();
   const integer = (["unbounded", "unsigned", "integer"] as const).find((at) => read.includes(at));
-  if (!read.includes(of.decimal) || of.decimal === undefined) return integer;
+  if (!read.includes(of.decimal) || of.decimal === undefined) return values.some((members) => members.some(isWideInteger)) && !values.some((members) => members.some(mayBeFraction)) ? "bigint" : integer;
   const another = of.decimal !== "decimal" && values.some((members, i) => !leaves[i]!.includes(of.decimal) && holdsNonFiniteText(members));
   const at = another || values.some((members) => members.some(isAny)) ? "unrounded" : of.decimal;
   return at === "unrounded" || at === "decimal:number" ? either([integer, at]) : at;
 }
 
-/** What a number a member describes reads as by itself. */
-function leafOf(m: Member, { dialect, decimal, root }: Place): JsonNumbers | undefined {
-  const kinds = kindsOf(m), listed = literalsOf(m);
-  if (decimal !== undefined && !root && isDecimalSchema(m)) return decimal;
+/** What a number a member describes reads as by itself, a 64-bit integer as the one a number beside it may be. */
+function leafOf(m: Member, { dialect, decimal }: Place): JsonNumbers | undefined {
+  const kinds = kindsOf(m), listed = literalsOf(m), leaf = m[LEAF];
+  if (decimal !== undefined && isDecimalSchema(m)) return decimal;
+  if (leaf !== undefined) return leaf.reads === "integer" || leaf.reads === "unsigned" ? leaf.reads : undefined;
+  if (isWideInteger(m)) return m.format === "uint64" ? "unsigned" : "integer";
   // An integer beside a number is read as that number, which a double is.
   if (kinds.includes("integer") && !kinds.includes("number")) {
-    if (m.format === "int64" || m.format === "uint64") return m.format === "uint64" ? "unsigned" : "integer";
     // One of no width is a CHECK's, which jsonb keeps at any size, and MySQL to 64 bits.
     return safe(m.minimum) && safe(m.maximum) ? undefined : dialect === "mysql" ? "unsigned" : "unbounded";
   }
@@ -292,7 +465,7 @@ function leafOf(m: Member, { dialect, decimal, root }: Place): JsonNumbers | und
 /** Whether text one alternative holds may be what Postgres writes for a decimal's NaN or infinities, which a decimal codec takes; a float's own, beside its number, is read as that number is. */
 function holdsNonFiniteText(members: readonly Member[]): boolean {
   const float = members.some((m) => kindsOf(m).includes("number"));
-  return members.some((m) => (literalsOf(m)?.some(isNonFiniteText) ? !float || !literalsOf(m)!.every(isNonFiniteText) : literalsOf(m) === undefined && kindsOf(m).includes("string") && !WORDLESS_FORMATS.includes(m.format)));
+  return members.some((m) => (literalsOf(m)?.some(isNonFiniteText) ? !float || !literalsOf(m)!.every(isNonFiniteText) : literalsOf(m) === undefined && kindsOf(m).includes("string") && !isWordless(m)));
 }
 
 /** Whether a value is the text Postgres writes inside a document for a decimal's NaN or infinities. */
@@ -309,10 +482,9 @@ const same = (a: JsonNumbers | undefined, b: JsonNumbers | undefined) => JSON.st
 /**
  * What the arrays at one place read as: each tuple position, as what every array that may be so
  * long holds there, and the items past them all. An array a statement built holds no deeper array
- * than its items, but one Postgres wrote from a Postgres array may, since Postgres holds no array to
- * the dimensions its type has. Where the project lets such an array nest, its items are read at any
- * depth (`deep`); else on Postgres an array whose items hold no array is held to one (`flat`), but
- * for one that is always empty, which no Postgres array's type is.
+ * than its items, but one Postgres wrote from a Postgres array may (`LEVELS`), since Postgres holds no
+ * array to the dimensions its type has. Where the project lets such an array nest, its items are read
+ * at any depth (`deep`); else one whose items hold no array is held to one level (`flat`).
  *
  * A list's items are read once for each position a tuple beside it names, so a plan grows as many
  * times at each level of a list of such lists. Past `REPEATS` of them what stands at any position is
@@ -323,7 +495,7 @@ function arrayNumbers(arrays: readonly Member[], of: Place): JsonNumbers | undef
   const prefixOf = (m: Member) => (Array.isArray(m.prefixItems) ? (m.prefixItems as unknown[]) : []);
   const places = (m: Member) => [...prefixOf(m), m.items ?? true];
   const holding = arrays.filter((m) => places(m).some(admitsArray));
-  const deep = arrays.some(schemaNests), flat = !deep && of.dialect === "postgres" && arrays.some((m) => m.prefixItems === undefined && isTyped(m.items) && !holding.includes(m));
+  const deep = arrays.some((m) => m[LEVELS] === "deep"), flat = !deep && arrays.some((m) => m[LEVELS] === "flat" && isTyped(m.items) && !holding.includes(m));
   if (flat && holding.length) of.nests.found = true;
   const width = Math.max(0, ...arrays.map((m) => prefixOf(m).length));
   const repeats = arrays.some((m) => isTyped(m.items) && prefixOf(m).length < width), inside = { ...of, repeated: of.repeated + Number(repeats) };
@@ -377,9 +549,9 @@ function objectPlan(keys: (readonly [string, JsonNumbers | undefined])[], others
 }
 
 /**
- * The TypeScript type of a JSON value the engine's canonical JSON Schema describes: the values a
- * CHECK's schema admits (engine/core/src/schema_type.rs), or a typed JSON parameter's or a
- * `json('…')` member's, where a schema that says nothing more is any JSON value, `Json`. An object
+ * The TypeScript type of a JSON value a schema describes: what a statement wrote into a document
+ * (`described`), or, by the engine's canonical JSON Schema, the values a CHECK's schema admits
+ * (engine/core/src/schema_type.rs) or a typed JSON parameter's or a `json('…')` member's, where a schema that says nothing more is any JSON value, `Json`. An object
  * whose other keys may hold anything is typed by the keys it names alone: a TypeScript object type
  * admits other keys already, and one with no index signature flags a misspelled key, in a read or
  * in an object literal. One whose schema types its other keys, or that names none, says so with an
@@ -387,9 +559,9 @@ function objectPlan(keys: (readonly [string, JsonNumbers | undefined])[], others
  * type, `undefined` included for an optional one, to fit the signature. So does an open object that
  * is one of a union's objects (`besideObjects`): `"k" in v` narrows a union to the members that name
  * `k` or have a signature, and an open member that names no `k` may still hold one of any type.
- * `at`: what the run time reads at the value's place (`schemaNumbers`), which types the numbers in
- * it. Where it reads a decimal, a number is its digits, or what `js.codecs.decimal` gives it, and so
- * is the text Postgres writes for NaN and the infinities, as a decimal column's is.
+ * `at`: what the run time reads at the value's place (`schemaNumbers`), which types the numbers and
+ * the text in it. Where it reads a decimal, a number is its digits, or what `js.codecs.decimal` gives
+ * it, and so is the text Postgres writes for NaN and the infinities, as a decimal column's is.
  */
 export function schemaType(schema: unknown, besideObjects = false, input = false, at?: JsonNumbers): string {
   if (schema === false) return "never";
@@ -399,7 +571,9 @@ export function schemaType(schema: unknown, besideObjects = false, input = false
     const shared = besideObjects || objectAlternatives(m) > 1;
     return union(m.anyOf.map((s) => schemaType(s, shared, input, at)));
   }
-  if (Array.isArray(m.enum)) return union(m.enum.map((v) => literalType(v, at)));
+  const own = asColumn(m, at);
+  if (own !== undefined) return own;
+  if (Array.isArray(m.enum)) return union(m.enum.map((v) => literalType(v, input, at)));
   if (m.not !== undefined) return "never";
   // A parameter's integer, `number | bigint`, holds every number it takes.
   const kinds = kindsOf(m).filter((kind, _, all) => !(input && kind === "number" && all.includes("integer")));
@@ -410,6 +584,41 @@ export function schemaType(schema: unknown, besideObjects = false, input = false
 function decimalType(at: JsonNumbers | undefined): string | undefined {
   const decimal = at && partsOf(at).find(isDecimal);
   return decimal && (decimal === "decimal" ? "string" : CODEC_TYPE[decimal as Codec]);
+}
+
+/** Whether a plan reads a number as a BigInt. */
+const readsBigInt = (at: JsonNumbers | undefined) => at !== undefined && partsOf(at).includes("bigint");
+
+/** The type of a number that is no literal, as a plan reads it. */
+const numberType = (at: JsonNumbers | undefined) => decimalType(at) ?? (readsBigInt(at) ? "bigint" : "number");
+
+/** What a plan reads text by at one place. */
+const textAt = (at: JsonNumbers | undefined) => at && partsOf(at).find(isText);
+
+/** The type of text a codec reads, none where a plan leaves it as it is. Text a column's own reader reads is that column's type (`asColumn`). */
+function textType(at: JsonNumbers | undefined): string | undefined {
+  const text = textAt(at);
+  return typeof text === "string" ? CODEC_TYPE[text] : undefined;
+}
+
+/**
+ * The type of a value inside a document as its column has it, where the plan reads the value so.
+ * Undefined for any other schema, and where another type may stand at the same place and the value
+ * is left as the JSON it is.
+ */
+function asColumn(m: Member, at: JsonNumbers | undefined): string | undefined {
+  const leaf = m[LEAF];
+  if (leaf === undefined) return undefined;
+  const written = (of: "number" | "object") => at && partsOf(at).find((part) => isColumn(part) && part.of === of);
+  const kind = kindsOf(m)[0] ?? "string";
+  const reads = kind === "boolean"
+    || (leaf.decimal ? decimalType(at) !== undefined
+      : kind === "string" ? same(leaf.reads, textAt(at))
+      : kind === "object" ? same(leaf.reads, written("object"))
+      : leaf.wide ? readsBigInt(at)
+      : isColumn(leaf.reads) ? same(leaf.reads, written("number"))
+      : decimalType(at) === undefined && !readsBigInt(at) && written("number") === undefined);
+  return reads ? leaf.ts : undefined;
 }
 
 /** What a plan reads at an array's position `i`, or past every one it lists; an array in one that nests is read as it is. */
@@ -432,7 +641,8 @@ const typesAt = (schema: unknown, input: boolean, places: (JsonNumbers | undefin
  */
 function isDecimalSchema(schema: unknown): boolean {
   if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return false;
-  const m = schema as Record<string, unknown>;
+  const m = schema as Member;
+  if (m[LEAF] !== undefined) return m[LEAF].decimal === true;
   const kinds = kindsOf(m);
   return m.format === "decimal" && m.enum === undefined && !("const" in m) && only(kinds, "number");
 }
@@ -452,10 +662,10 @@ function objectAlternatives(schema: unknown): number {
 
 function kindType(kind: string, m: Record<string, unknown>, besideObjects: boolean, input: boolean, at: JsonNumbers | undefined): string {
   switch (kind) {
-    case "string": return "string";
+    case "string": return textType(at) ?? "string";
     // A parameter's integer takes a BigInt too, written as its digits (src/values.ts, `writeJson`).
-    case "integer": return input ? "number | bigint" : (decimalType(at) ?? "number");
-    case "number": return decimalType(at) ?? "number";
+    case "integer": return input ? "number | bigint" : numberType(at);
+    case "number": return input ? "number" : numberType(at);
     case "boolean": return "boolean";
     case "null": return "null";
     case "array": {
@@ -464,7 +674,7 @@ function kindType(kind: string, m: Record<string, unknown>, besideObjects: boole
       const named = Math.max(prefix.length, ...(at ? partsOf(at).map((part) => (typeof part === "object" && "items" in part ? (part.elements?.length ?? 0) : 0)) : []));
       const rest = m.items === undefined ? JSON_TYPE : typesAt(m.items, input, [...Array.from({ length: named - prefix.length }, (_, i) => itemNumbers(at, prefix.length + i)), itemNumbers(at)]);
       if (!prefix.length && rest === "never") return "[]";
-      if (schemaNests(m) && !prefix.length) return `NestedArray<${rest}>`;
+      if ((m as Member)[LEVELS] === "deep" && !prefix.length) return `NestedArray<${rest}>`;
       if (!prefix.length) return `${grouped(rest)}[]`;
       const min = typeof m.minItems === "number" ? m.minItems : 0;
       const items = prefix.map((item, i) => (i < min ? item : `${grouped(item)}?`));
@@ -489,23 +699,25 @@ function kindType(kind: string, m: Record<string, unknown>, besideObjects: boole
   }
 }
 
-/** The TypeScript literal type of one JSON value, or where the plan reads a decimal there, that of one. */
-function literalType(v: unknown, at?: JsonNumbers): string {
+/** The TypeScript literal type of one JSON value, or where the plan reads a decimal there or gives text a codec, that of one. A parameter (`input`) that is an integer's takes the number too. */
+function literalType(v: unknown, input: boolean, at?: JsonNumbers): string {
   if (v === null) return "null";
+  if (typeof v === "number" && decimalType(at) === undefined && readsBigInt(at)) return Number.isSafeInteger(v) ? `${input ? `${v} | ` : ""}${BigInt(v)}n` : input ? "number | bigint" : "bigint";
   if (typeof v === "number" || isNonFiniteText(v)) return decimalType(at) ?? JSON.stringify(v);
-  if (typeof v === "string") return JSON.stringify(v);
+  if (typeof v === "string") return textType(at) ?? JSON.stringify(v);
   if (typeof v === "boolean") return String(v);
-  if (Array.isArray(v)) return `[${v.map((x, i) => literalType(x, itemNumbers(at, i))).join(", ")}]`;
+  if (Array.isArray(v)) return `[${v.map((x, i) => literalType(x, input, itemNumbers(at, i))).join(", ")}]`;
   if (typeof v === "object") {
     const entries = Object.entries(v as Record<string, unknown>);
-    return entries.length ? `{ ${entries.map(([key, x]) => `${ident(key)}: ${literalType(x, keyNumbers(at, key))}`).join("; ")} }` : "Record<never, never>";
+    return entries.length ? `{ ${entries.map(([key, x]) => `${ident(key)}: ${literalType(x, input, keyNumbers(at, key))}`).join("; ")} }` : "Record<never, never>";
   }
   return "unknown";
 }
 
-/** Whether a type is literals of `primitive` alone: `"a"` of `string`, `1 | 2` of `number`, `true` of `boolean`. */
+/** Whether a type is literals of `primitive` alone: `"a"` of `string`, `1 | 2` of `number`, `1n` of `bigint`, `true` of `boolean`. */
 const literalOf = (part: string, primitive: string) =>
-  part.split(" | ").every((p) => (primitive === "string" ? stringLiteral(p) : primitive === "number" ? /^-?\d+(\.\d+)?([eE][+-]?\d+)?n?$/.test(p) : primitive === "boolean" && (p === "true" || p === "false")));
+  part.split(" | ").every((p) => (primitive === "string" ? stringLiteral(p) : primitive === "number" ? /^-?\d+(\.\d+)?([eE][+-]?\d+)?$/.test(p) : primitive === "bigint" ? /^-?\d+n$/.test(p) : p === "true" || p === "false"));
+const PRIMITIVES = ["string", "number", "bigint", "boolean"];
 
 /** Whether a type is one string's literal, as `literalType` writes it. */
 function stringLiteral(part: string): boolean {
@@ -529,7 +741,7 @@ function union(parts: string[]): string {
     return fresh.length ? [fresh.join(" | ")] : [];
   });
   if (kept.includes(JSON_TYPE)) return JSON_TYPE;
-  const real = kept.filter((p) => p !== "never" && !["string", "number", "boolean"].some((primitive) => kept.includes(primitive) && literalOf(p, primitive)));
+  const real = kept.filter((p) => p !== "never" && !PRIMITIVES.some((primitive) => kept.includes(primitive) && literalOf(p, primitive)));
   return real.length ? real.join(" | ") : "never";
 }
 
@@ -566,7 +778,7 @@ function tupleOf(t: Extract<EngineType, { kind: "tuple" }>, render: (t: EngineTy
   return `[${items.join(", ")}]`;
 }
 
-/** A type in parentheses where it is a union at its own top level, as an array's element or an optional tuple element must be. */
+/** A type in parentheses where it is a union or an intersection at its own top level, as an array's element or an optional tuple element must be. */
 function grouped(ts: string): string {
   let depth = 0;
   let quoted = false;
@@ -578,7 +790,7 @@ function grouped(ts: string): string {
     } else if (c === '"') quoted = true;
     else if ("{([<".includes(c)) depth++;
     else if ("})]>".includes(c)) depth--;
-    else if (c === "|" && depth === 0) return `(${ts})`;
+    else if ((c === "|" || c === "&") && depth === 0) return `(${ts})`;
   }
   return ts;
 }
@@ -633,16 +845,14 @@ export function renderParamType(t: EngineType, dialect: Dialect = "postgres", in
   // `JSON.stringify`, so one with no schema takes whatever that writes, a value with a `toJSON()`
   // among them; its null is JSON's null where the statement takes no SQL NULL (src/statement.ts),
   // so `JsonInput` admits it either way.
-  if (t.kind === "json") return t.schema === undefined ? JSON_INPUT_TYPE : schemaType(schemaOf(t), false, true);
+  if (t.kind === "json") return t.schema === undefined ? JSON_INPUT_TYPE : schemaType(schemaOf(t), false, true, schemaNumbers(schemaOf(t), { dialect, decimal: undefined, codecs }));
   // A structured parameter: one row, or an array of rows, each key as a parameter of its type
   // takes it, `?` where the caller may leave it out, `| null` where it may be null.
   if (members !== undefined) {
     const record = t.kind === "struct" ? t : t.kind === "array" && t.element.type.kind === "struct" ? t.element.type : undefined;
     if (record !== undefined) {
       const fields = namedFields(record).map((f) => {
-        // A JSON array inside a member is read as one more dimension, so a jsonb[] member's element is any JSON but an array (src/rows.ts).
-        const element = f.type.kind === "array" && dialect === "postgres" && columnKind(f.type, dialect) === "json[]" && f.type.element.type.kind === "json" ? f.type.element.type : undefined;
-        const type = element ? `(Exclude<${renderParamType(element, dialect, true, undefined, codecs)}, readonly unknown[]> | null)[]` : renderParamType(f.type, dialect, true, undefined, codecs);
+        const type = renderParamType(f.type, dialect, true, undefined, codecs);
         return `${ident(f.name)}${f.optional ? "?" : ""}: ${f.nullable ? orNull(type) : type}`;
       });
       const row = fields.length ? `{ ${fields.join("; ")} }` : "Record<never, never>";

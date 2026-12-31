@@ -1,6 +1,6 @@
 affinity.sql: many () -> { tag: TEXT(string(UTF-8, ill-formed) | bytes), n: unknown, flag: numeric(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), done: boolean(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), r: REAL(float(11,52) | string(UTF-8, ill-formed) | bytes), word: TEXT(string(UTF-8, ill-formed) | bytes) }
 affinity_where.sql: many () -> { tag: TEXT(string(UTF-8, ill-formed) | bytes), n: unknown, flag: numeric(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), done: boolean(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes) }
-bare_check.sql: many () -> { qty: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), n: INTEGER(1 | 2), off: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), c: int64(1 | 2 | 0), doc: json { n: 1 | 2 } }
+bare_check.sql: many () -> { qty: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), n: INTEGER(1 | 2), off: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes), c: int64(1 | 2 | 0), doc: json { n: INTEGER(1 | 2) } }
 case_mixed.sql: many () -> { s: string(UTF-8, ill-formed, 'draft' | 'live' | 'gone' | 'other') }
 coalesce_default.sql: many () -> { id: INTEGER, note: string(UTF-8, ill-formed, 'live' | 'gone' | 'none') }
 computed.sql: many () -> { u: string(UTF-8, ill-formed), n: INTEGER(int64 | float(11,52) | string(UTF-8, ill-formed) | bytes) }
@@ -8,8 +8,13 @@ generated.sql: many () -> { n: INT(1), twice: INT(int64 | float(11,52) | string(
 iif.sql: many () -> { s: string(UTF-8, ill-formed, 'draft' | 'live' | 'gone' | 'off'), t: string(UTF-8, ill-formed, 'free' | 'paid' | 'none') }
 insert_param.sql: one (id: int64, status: string(UTF-8, ill-formed, 'draft' | 'live' | 'gone'), live: int64) -> { live: INTEGER(0 | 1) }
 intersect.sql: many () -> { status: TEXT(UTF-8, ill-formed, 'draft' | 'live' | 'gone')? }
-json.sql: many () -> { doc: json { status: 'draft' | 'live' | 'gone', live: 0 | 1, tier: 'free' | 'paid' | 'none' } }
-json_group.sql: one () -> { items: json ({ kind: 'org' | 'note', status: ('draft' | 'live' | 'gone')? })[] }
+json.sql: many () -> { doc: json { status: TEXT(UTF-8, ill-formed, 'live'), live: INTEGER(0 | 1), tier: string(UTF-8, ill-formed, 'free' | 'paid' | 'none') } }
+json_group.sql: one () -> { items: json ({ kind: string(UTF-8, ill-formed, 'org' | 'note'), status: TEXT(UTF-8, ill-formed, 'draft' | 'live' | 'gone')? })[] }
+json_where.sql: many () -> { status: TEXT(UTF-8, ill-formed, 'live' | 'gone'), live: INTEGER(0 | 1), doc: json { status: TEXT(UTF-8, ill-formed, 'live' | 'gone'), live: INTEGER(0 | 1), other: string(UTF-8, ill-formed, 'draft' | 'live' | 'gone')?, own: string(UTF-8, ill-formed, 'gone')?, nested: json? } }
+json_where_branch.sql: many () -> { v: string(UTF-8, ill-formed, 'live' | 'gone' | 'off'), doc: json { v: string(UTF-8, ill-formed, 'live' | 'gone' | 'off') }, either: json { k: string(UTF-8, ill-formed, 'paid' | 'other'), status: TEXT(UTF-8, ill-formed, 'live' | 'gone') } }
+json_where_group.sql: at_most_one () -> { status: TEXT(UTF-8, ill-formed, 'live'), most: string(UTF-8, ill-formed, 'paid'), doc: json { status: TEXT(UTF-8, ill-formed, 'live'), n: int64, most: string(UTF-8, ill-formed, 'paid'), all: TEXT(UTF-8, ill-formed, 'paid')[] } }
+json_where_join.sql: many () -> { status: TEXT(UTF-8, ill-formed, 'draft' | 'live' | 'gone')?, inner_status: TEXT(UTF-8, ill-formed, 'live'), doc: json { status: TEXT(UTF-8, ill-formed, 'draft' | 'live' | 'gone')?, inner_status: TEXT(UTF-8, ill-formed, 'live') } }
+json_where_with.sql: many () -> { status: TEXT(UTF-8, ill-formed, 'live'), tier: TEXT(UTF-8, ill-formed, 'paid'), doc: json { status: TEXT(UTF-8, ill-formed, 'live'), tier: TEXT(UTF-8, ill-formed, 'paid') } }
 min_max.sql: one () -> { first: string(UTF-8, ill-formed, 'draft' | 'live' | 'gone')?, live: int64(0 | 1)? }
 min_max_by_group.sql: many () -> { live: INTEGER(0 | 1), s: string(UTF-8, ill-formed, 'draft' | 'live' | 'gone') }
 nocase_union.sql: many () -> { tag: TEXT(string(UTF-8, ill-formed) | bytes) }

@@ -41,7 +41,7 @@ func TestPlain(t *testing.T) {
 				if err != nil || r == nil {
 					t.Fatalf("%d: %v %v", id, r, err)
 				}
-				if r.Doc.Total != mysqlplain.JSONExact(r.Total) || r.Doc.Due != r.Due {
+				if r.Doc.Total != r.Total || r.Doc.Due != r.Due {
 					t.Errorf("document %+v", r.Doc)
 				}
 				return mysqlplain.InsertInvoiceQuery{ID: 1, Total: r.Total, Discount: r.Discount, Due: r.Due, Paid: r.Paid, SentAt: r.SentAt, OpenedAt: r.OpenedAt, SeenAt: r.SeenAt}
@@ -66,7 +66,7 @@ func TestPlain(t *testing.T) {
 			}
 			// MySQL would read either as 0, and the times below as others.
 			for want, change := range map[string]func(q *mysqlplain.InsertInvoiceQuery){
-				"a decimal can't hold +Inf":                         func(q *mysqlplain.InsertInvoiceQuery) { q.Total = math.Inf(1) },
+				`"Infinity" is no number`:                           func(q *mysqlplain.InsertInvoiceQuery) { q.Total = math.Inf(1) },
 				`"2026-12-29T10:11:12+02:00" is no datetime's text`: func(q *mysqlplain.InsertInvoiceQuery) { q.SeenAt = "2026-12-29T10:11:12+02:00" },
 				`"2026-12-29 10:11:12" is no date's text`:           func(q *mysqlplain.InsertInvoiceQuery) { q.Due = "2026-12-29 10:11:12" },
 			} {
@@ -161,7 +161,7 @@ func TestGeometry(t *testing.T) {
 	if _, err := (mysqlcodecs.InsertPlaceQuery{ID: 9, Spot: spot, Area: (*geom.Polygon)(nil)}).Run(ctx, db); err != nil {
 		t.Error(err)
 	}
-	for want, spot := range map[string]geom.T{"SRID": geom.NewPointFlat(geom.XY, []float64{1, 2}), "holds no geometry": geom.NewPointFlat(geom.XYZ, []float64{1, 2, 3}).SetSRID(4326), "cannot be null": nil} {
+	for want, spot := range map[string]geom.T{"SRID": geom.NewPointFlat(geom.XY, []float64{1, 2}), "holds no geometry": geom.NewPointFlat(geom.XYZ, []float64{1, 2, 3}).SetSRID(4326), "null, which it takes none of": nil} {
 		if _, err := (mysqlcodecs.InsertPlaceQuery{ID: 7, Spot: spot}).Run(ctx, db); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%v: %v", spot, err)
 		}

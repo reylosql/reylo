@@ -1,42 +1,42 @@
-agg_in_sublink.sql: many () -> { j: jsonb { x: string?, n: any } }
-agg_in_sublink_from.sql: many () -> { j: jsonb { x: string?, n: any } }
-agg_in_sublink_where.sql: many () -> { j: jsonb { x: string?, n: any } }
-case_branch.sql: many () -> { j: jsonb { x: string? }? }
-cast_json.sql: many () -> { j: json { x: string? } }
-coalesce_agg_default.sql: many () -> { j: jsonb { xs: string?[], y: string? } }
-comma_lateral_in_from.sql: many () -> { j: jsonb { x: string? } }
-cross_lateral_join_in_from.sql: many () -> { j: jsonb { x: string? } }
-cross_lateral_where_in_from.sql: many () -> { j: jsonb { x: string? } }
-cte_from.sql: many () -> { j: jsonb { x: string? } }
-derived_in_on.sql: many () -> { j: jsonb { x: string? } }
-distinct_on_agg.sql: many () -> { j: jsonb { x: string? } }
+agg_in_sublink.sql: many () -> { j: jsonb { x: text(¬NUL)?, n: json? } }
+agg_in_sublink_from.sql: many () -> { j: jsonb { x: text(¬NUL)?, n: json? } }
+agg_in_sublink_where.sql: many () -> { j: jsonb { x: text(¬NUL)?, n: json? } }
+case_branch.sql: many () -> { j: jsonb { x: text(¬NUL)? }? }
+cast_json.sql: many () -> { j: json { x: text(¬NUL)? } }
+coalesce_agg_default.sql: many () -> { j: jsonb { xs: text(¬NUL)?[], y: text(¬NUL)? } }
+comma_lateral_in_from.sql: many () -> { j: jsonb { x: text(¬NUL)? } }
+cross_lateral_join_in_from.sql: many () -> { j: jsonb { x: text(¬NUL)? } }
+cross_lateral_where_in_from.sql: many () -> { j: jsonb { x: text(¬NUL)? } }
+cte_from.sql: many () -> { j: jsonb { x: text(¬NUL)? } }
+derived_in_on.sql: many () -> { j: jsonb { x: text(¬NUL)? } }
+distinct_on_agg.sql: many () -> { j: jsonb { x: text(¬NUL)? } }
 grouping_sets.sql: many () -> { j: jsonb }
-having_on.sql: many () -> { j: jsonb { x: string? } }
-having_on_agg_leaf.sql: many () -> { j: jsonb { x: string?, c: int64 } }
-jsonb_each_owner.sql: many () -> { j: jsonb { xs: string?[]?, y: string? } }
-left_on_outer.sql: many () -> { j: jsonb { x: string? } }
-left_on_outer_untested.sql: many () -> { j: jsonb { x: string? } }
-nested_lateral_agg.sql: many () -> { j: jsonb { xs: ({ x: any })[]?, y: string? } }
-nested_lateral_agg_filter.sql: many () -> { j: jsonb { xs: ({ x: any })[]?, y: string? } }
-orderby_agg.sql: many () -> { j: jsonb { x: string? } }
-outer_owned_grouped_lateral.sql: many () -> { j: jsonb { wrapped: { xs: string?[]? } }? }
-own_array_leaf.sql: many () -> { j: jsonb { x: int32?[]? } }
-own_build_array.sql: many () -> { j: jsonb [string?] }
-own_case_on.sql: many () -> { j: jsonb { x: string? } }
-own_coalesce_on.sql: many () -> { j: jsonb { x: string? } }
-own_concat_on.sql: many () -> { j: jsonb { x: string? } }
-own_concat_where.sql: many () -> { j: jsonb { x: any } }
-own_const_corr_on.sql: many () -> { j: jsonb { x: string? } }
-own_const_on.sql: many () -> { j: jsonb { x: string? } }
-own_grouped_lateral.sql: many () -> { j: jsonb { wrapped: { xs: 1[] } }? }
-own_window_leaf.sql: many () -> { j: jsonb { x: string? } }
-right_on_outer.sql: many () -> { j: jsonb { x: string? } }
-scalar_in_agg.sql: many () -> { j: jsonb { xs: ({ x: any, e: any })[]? } }
-scalar_in_agg_direct.sql: many () -> { j: jsonb { xs: ({ e: int32, y: { x: any } })[]? } }
-srf_unknown_owner.sql: many () -> { j: jsonb { xs: string?[]?, y: string? } }
-sublink_testexpr.sql: many () -> { j: jsonb { x: string?, b: any } }
-to_jsonb_outer_row.sql: many () -> { j: jsonb { q: { id: int32?, a: string?, b: string? }? } }
-to_jsonb_outer_row_tested.sql: many () -> { j: jsonb { q: { id: int32, a: string?, b: string }? } }
-to_jsonb_outer_row_where.sql: many () -> { j: jsonb { q: { id: int32, a: string, b: string }? } }
-window_clause_agg.sql: many () -> { j: jsonb { x: string? } }
-window_rank_count.sql: many () -> { j: jsonb { x: string?, r: int64 } }
+having_on.sql: many () -> { j: jsonb { x: text(¬NUL)? } }
+having_on_agg_leaf.sql: many () -> { j: jsonb { x: text(¬NUL)?, c: int8 } }
+jsonb_each_owner.sql: many () -> { j: jsonb { xs: text(¬NUL)?[]?, y: text(¬NUL)? } }
+left_on_outer.sql: many () -> { j: jsonb { x: text(¬NUL)? } }
+left_on_outer_untested.sql: many () -> { j: jsonb { x: text(¬NUL)? } }
+nested_lateral_agg.sql: many () -> { j: jsonb { xs: ({ x: json? })[]?, y: text(¬NUL)? } }
+nested_lateral_agg_filter.sql: many () -> { j: jsonb { xs: ({ x: json? })[]?, y: text(¬NUL)? } }
+orderby_agg.sql: many () -> { j: jsonb { x: text(¬NUL)? } }
+outer_owned_grouped_lateral.sql: many () -> { j: jsonb { wrapped: { xs: text(¬NUL)?[]? } }? }
+own_array_leaf.sql: many () -> { j: jsonb { x: int4?[]? } }
+own_build_array.sql: many () -> { j: jsonb (text(¬NUL)?) }
+own_case_on.sql: many () -> { j: jsonb { x: text(¬NUL)? } }
+own_coalesce_on.sql: many () -> { j: jsonb { x: text(¬NUL)? } }
+own_concat_on.sql: many () -> { j: jsonb { x: text(¬NUL)? } }
+own_concat_where.sql: many () -> { j: jsonb { x: json? } }
+own_const_corr_on.sql: many () -> { j: jsonb { x: text(¬NUL)? } }
+own_const_on.sql: many () -> { j: jsonb { x: text(¬NUL)? } }
+own_grouped_lateral.sql: many () -> { j: jsonb { wrapped: { xs: int4(1)[] } }? }
+own_window_leaf.sql: many () -> { j: jsonb { x: text(¬NUL)? } }
+right_on_outer.sql: many () -> { j: jsonb { x: text(¬NUL)? } }
+scalar_in_agg.sql: many () -> { j: jsonb { xs: ({ x: json?, e: json? })[]? } }
+scalar_in_agg_direct.sql: many () -> { j: jsonb { xs: ({ e: int4, y: { x: json? } })[]? } }
+srf_unknown_owner.sql: many () -> { j: jsonb { xs: text(¬NUL)?[]?, y: text(¬NUL)? } }
+sublink_testexpr.sql: many () -> { j: jsonb { x: text(¬NUL)?, b: bool? } }
+to_jsonb_outer_row.sql: many () -> { j: jsonb { q: { id: int4?, a: text(¬NUL)?, b: text(¬NUL)? }? } }
+to_jsonb_outer_row_tested.sql: many () -> { j: jsonb { q: { id: int4, a: text(¬NUL)?, b: text(¬NUL) }? } }
+to_jsonb_outer_row_where.sql: many () -> { j: jsonb { q: { id: int4, a: text(¬NUL), b: text(¬NUL) }? } }
+window_clause_agg.sql: many () -> { j: jsonb { x: text(¬NUL)? } }
+window_rank_count.sql: many () -> { j: jsonb { x: text(¬NUL)?, r: int8 } }

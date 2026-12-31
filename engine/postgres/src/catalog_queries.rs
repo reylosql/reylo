@@ -55,7 +55,7 @@ fn queries() -> Vec<(&'static str, String)> {
 /// polymorphic argument. A query that needs another adds it here once it is checked to be so:
 /// `unnest`, `array_agg`, `cardinality`, `array_length`, `to_jsonb` and the like take any type, and
 /// an overload of narrower types created in `pg_catalog` would be the closer match.
-const FUNCTIONS: [&str; 44] = [
+const FUNCTIONS: &[&str] = &[
     "bit_or",
     "bool_or",
     "count",
@@ -100,6 +100,7 @@ const FUNCTIONS: [&str; 44] = [
     "to_number",
     "to_regclass",
     "to_regprocedure",
+    "to_regtype",
 ];
 
 /// A name list's parts, as the parse tree's JSON writes them (`[{"node": {"String": {"sval": …}}}]`).
@@ -298,6 +299,7 @@ const UNFINGERPRINTED_COLUMNS: &[(&str, &str)] = &[
     ("tgconstraint", "the constraint of a constraint trigger, which is set when it is made"),
     ("tgparentid", "the trigger a partition's is cloned from, which is set when it is made"),
     ("oprname", "an operator's name, which regoperator writes"),
+    ("amopmethod", "an operator family's access method, which the family's row names"),
     ("oprleft", "an operator's left type, which regoperator writes"),
     ("oprright", "an operator's right type, which regoperator writes"),
     ("oprkind", "whether an operator is a prefix one, which regoperator writes as NONE for its left type"),
@@ -332,6 +334,9 @@ const UNFINGERPRINTED_FUNCTIONS: &[(&str, &str)] = &[
     ("pg_catalog.pg_function_is_visible", "whether the search path reaches a function, which the search path and its row's name say"),
     ("pg_catalog.pg_operator_is_visible", "whether the search path reaches an operator, which the search path and its row's name say"),
     ("pg_catalog.to_regclass", "a relation by its name, which the search path, the rows' names and the schemas the role may use resolve"),
+    ("pg_catalog.to_regtype", "a type by name, resolved from the search path and the visible types"),
+    ("pg_catalog.textout", "the text of the supplied member names and types"),
+    ("pg_catalog.jsonb_in", "the supplied member names and types read as JSON"),
     ("pg_catalog.pg_get_serial_sequence", "a column's sequence, which the owned sequences' rows name"),
 ];
 

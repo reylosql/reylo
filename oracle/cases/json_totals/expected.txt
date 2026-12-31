@@ -1,0 +1,3 @@
+a_row.sql: many () -> { id: int4, doc: json { status: text(¬NUL, 'active' | 'gone'), comment: int4 }? } key (id)
+listed.sql: many () -> { id: int4, doc: json { status: text(¬NUL, 'active' | 'gone'), n: int8 } } key (id)
+unqualified.sql: many () -> { id: int4, doc: json { at: timestamp?, status: text(¬NUL, 'active' | 'gone'), n: int8 } } key (id)

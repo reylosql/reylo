@@ -4,10 +4,10 @@
 // Reylo decodes itself: a row's columns, an array's elements, a Postgres row value's fields, a
 // ClickHouse tuple's elements, by name or by place, and a map's pairs, a tagged union's value, a
 // structured parameter's members. A ClickHouse Variant takes a codec only where every member is of
-// its family, since its decoded value no longer says which member it is. A value inside a JSON
-// document the statement builds is the document's, and keeps the type JSON gives it, but for a
-// decimal, whose digits the run time reads from the document's text and gives the decimal codec
-// (src/values.ts, `numbersInJson`). Every codec is exact or
+// its family, since its decoded value no longer says which member it is. Inside a document a statement
+// builds, a value takes the codec a column of its type does (src/render.ts, `described`), and inside
+// any other JSON a decimal, a date or a time does, by the `format` its schema gives it (`textCodec`).
+// Every codec is exact or
 // refuses a value it cannot hold: a number refuses a decimal a double does not hold, and a Temporal
 // class refuses what no Temporal value is (`infinity`, MySQL's zero date, Postgres's `24:00:00`, an
 // interval whose parts differ in sign). A 64-bit integer has no codec: a bigint is its one exact
@@ -28,10 +28,10 @@
 // This module runs in every generated module's process, so it names no Node type, and it reaches
 // Temporal through `globalThis`, where a runtime that has none (Cloudflare Workers) is told so.
 import { bareName, namedFields, type EngineType } from "./engine-type.ts";
-import { fromHex, fromWkb, toHex, toWkb, type Geometry } from "./geojson.ts";
+import { fromGeoJson, fromHex, fromWkb, toHex, toWkb, type Geometry } from "./geojson.ts";
 import { arrayWriter, writeDate, writeInterval } from "./postgres-values.ts";
 import type { Write } from "./statement.ts";
-import { columnKind, DecodeError, describe, elementKind, isoYear, ParameterError, sameDecimal, vectorText, type Dialect } from "./values.ts";
+import { bytesOf, columnKind, DecodeError, describe, duration, elementKind, isoYear, ParameterError, sameDecimal, vectorText, type Dialect, type JsonText } from "./values.ts";
 
 /** The `js.codecs` section as the engine parses it (engine/core/src/codecs.rs). */
 export type Codecs = {
@@ -209,6 +209,24 @@ export function leafCodec(t: EngineType, dialect: Dialect, codecs: Codecs): Code
   }
 }
 
+/** The codecs that give a Temporal value, each of which reads its type's text wherever it stands. */
+export const TEMPORAL_CODECS: ReadonlySet<string> = /* @__PURE__ */ new Set(["date", "time", "datetime", "instant", "zoned_datetime", "duration"]);
+
+/**
+ * The codec of text a JSON Schema of the project's own gives a `format`: a date's or a time's, by JSON
+ * Schema's name for it or the OpenAPI registry's. A `date-time` keeps an offset, as SQL Server's
+ * datetimeoffset does, and is an instant on any other database. Undefined where the project leaves the family a string.
+ */
+export function textCodec(format: unknown, dialect: Dialect, codecs: Codecs): JsonText | undefined {
+  const named = typeof format === "string" && isMoment(format) ? FORMATS[format]! : undefined;
+  const f = named === "instant" && dialect === "sqlserver" ? "zoned_datetime" : named;
+  return f !== undefined && codecs[f] !== undefined && codecs[f] !== "string" ? f : undefined;
+}
+
+/** Whether a format is one of a date's, a time's or a duration's text (`textCodec`). */
+export const isMoment = (format: string): boolean => Object.hasOwn(FORMATS, format);
+const FORMATS: Readonly<Record<string, JsonText>> = { "date-time": "instant", "date-time-local": "datetime", date: "date", "time-local": "time", duration: "duration" };
+
 /**
  * Where the codecs of a value of type `t` stand, following the parts of it Reylo decodes itself
  * (`param`: a parameter's, whose structured members are fields too); undefined where none does.
@@ -370,14 +388,6 @@ function isoDate(text: string): string {
   return `${isoYear(year)}${m[2]}`;
 }
 
-/** MySQL's TIME, `-838:59:59.000000` to `838:59:59.000000`, as an ISO 8601 duration; any other text as it is. */
-function isoDuration(text: string): string {
-  const m = /^(-)?(\d+):(\d\d):(\d\d)(\.\d+)?$/.exec(text);
-  if (m === null) return text;
-  const fraction = (m[5] ?? "").replace(/\.?0+$/, "");
-  return `${m[1] ?? ""}PT${+m[2]!}H${+m[3]!}M${+m[4]!}${fraction}S`;
-}
-
 // The whole text each Temporal codec reads. Temporal's own parsers take more, and change it
 // without an error (measured on Node 26.11: `23:59:60` is read as `23:59:59`, `08:00:00+02:00` as
 // `08:00:00`, `2016-12-31T10:00` as the date `2016-12-31`, `20161231` as a date), so a value the
@@ -390,12 +400,13 @@ const SHAPE: Partial<Record<Codec, RegExp>> = /* @__PURE__ */ (() => {
     time: new RegExp(`^${clock}$`),
     datetime: new RegExp(`^${day}[T ]${clock}$`),
     zoned_datetime: new RegExp(`^${day}[T ]${clock}(?:Z|[+-]\\d\\d:\\d\\d)$`),
-    instant: new RegExp(`^${day}[T ]${clock}(?:Z|[+-]\\d\\d(?::?\\d\\d)?)$`, "i"),
+    // An offset of before standard time has seconds, which Postgres writes inside a document.
+    instant: new RegExp(`^${day}[T ]${clock}(?:Z|[+-]\\d\\d(?::?\\d\\d(?::[0-5]\\d)?)?)$`, "i"),
   };
 })();
 
-/** The value a position of `codec` holds, from the one src/values.ts decoded; null stays null, and an array is decoded element by element. `libraries`: the classes the module imports. */
-export function decodeCodec(codec: Codec, v: unknown, column: string, libraries?: Libraries): unknown {
+/** The value a position of `codec` holds, from the one src/values.ts decoded; null stays null, and an array is decoded element by element. `libraries`: the classes the module imports. `inside`: the text stands inside the column's JSON, there, which an error names. */
+export function decodeCodec(codec: Codec, v: unknown, column: string, libraries?: Libraries, inside?: string): unknown {
   if (v === null || v === undefined) return v;
   // A vector is an array of numbers itself, its float32 or float16 values as the server stores
   // them, which its typed array holds exactly; any other array is a level of vectors, which in a
@@ -434,11 +445,14 @@ export function decodeCodec(codec: Codec, v: unknown, column: string, libraries?
     default: {
       const cls = TEMPORAL[codec]!;
       const refuse = (shown: string) =>
-        new DecodeError(`Column "${column}" holds ${shown}, which no Temporal.${cls} holds (js.codecs.${FAMILY[codec]} is Temporal.${cls} in the project file). Map it in the statement (nullif(${column}, 'infinity')), or cast it to text (${column}::text) to read it as it is.`);
+        new DecodeError(`Column "${column}" holds${inside === undefined ? "" : `, inside its JSON${inside},`} ${shown}, which no Temporal.${cls} holds (js.codecs.${FAMILY[codec]} is Temporal.${cls} in the project file). ${inside === undefined ? `Map it in the statement (nullif(${column}, 'infinity')), or cast it to text (${column}::text)` : "Write it into the document as text (a cast to text), or read it out of a stored one with ->>,"} to read it as it is.`);
       if (typeof v !== "string") throw refuse(describe(v));
       const temporal = temporalClass(codec, column, "Column");
-      const text = codec === "duration" ? isoDuration(v) : codec === "time" ? v : isoDate(v);
-      if (SHAPE[codec]?.test(text) === false) throw refuse(JSON.stringify(v));
+      // A MySQL TIME's text is one an interval's may be, and a Postgres column's interval is ISO 8601's already.
+      let text = codec === "duration" ? duration(v) : v;
+      const shape = SHAPE[codec];
+      // Nearly every date is of the shape already, and only one of another year is written again.
+      if (shape?.test(text) === false && !shape.test((text = isoDate(v)))) throw refuse(JSON.stringify(v));
       try {
         // The offset the value was written with is its time zone.
         if (codec === "zoned_datetime") return temporal.from(`${text}[${text.endsWith("Z") ? "+00:00" : text.slice(-6)}]`);
@@ -486,27 +500,27 @@ function vectorClass(codec: Codec, name: string, what: "Column" | "Parameter"): 
  * plan reaches into is copied, never changed: a Standard Query's `decode` is handed a driver's own
  * rows, which it gives back as they came.
  */
-export function decodePlan(plan: Plan, v: unknown, column: string, libraries?: Libraries): unknown {
+export function decodePlan(plan: Plan, v: unknown, column: string, libraries?: Libraries, inside?: string): unknown {
   if (v === null || v === undefined) return v;
-  if (typeof plan === "string") return decodeCodec(plan, v, column, libraries);
-  if ("geometry" in plan) return decodeGeometry(plan, v, column);
+  if (typeof plan === "string") return decodeCodec(plan, v, column, libraries, inside);
+  if ("geometry" in plan) return decodeGeometry(plan, v, column, inside);
   if ("array" in plan) {
     // An element may be an array itself, in a Postgres array of any depth.
-    const element = (e: unknown): unknown => (Array.isArray(e) && !nestsArray(plan.array) ? e.map(element) : decodePlan(plan.array, e, column, libraries));
+    const element = (e: unknown): unknown => (Array.isArray(e) && !nestsArray(plan.array) ? e.map(element) : decodePlan(plan.array, e, column, libraries, inside));
     return Array.isArray(v) ? v.map(element) : v;
   }
-  if ("elements" in plan) return Array.isArray(v) ? v.map((e, i) => (plan.elements[i] == null ? e : decodePlan(plan.elements[i], e, column, libraries))) : v;
+  if ("elements" in plan) return Array.isArray(v) ? v.map((e, i) => (plan.elements[i] == null ? e : decodePlan(plan.elements[i], e, column, libraries, inside))) : v;
   if (typeof v !== "object") return v;
   if ("fields" in plan) {
     // A spread copies a field named `__proto__` as the own property it is, which an assignment then
     // reaches; a field the object lacks is left out, though `in` finds `__proto__` on every object.
     const o = { ...(v as Record<string, unknown>) };
-    for (const [name, p] of Object.entries(plan.fields)) if (Object.hasOwn(o, name)) o[name] = decodePlan(p, o[name], column, libraries);
+    for (const [name, p] of Object.entries(plan.fields)) if (Object.hasOwn(o, name)) o[name] = decodePlan(p, o[name], column, libraries, inside);
     return o;
   }
   const u = v as { tag?: unknown; value: unknown };
   const p = typeof u.tag === "string" ? plan.tags[u.tag] : undefined;
-  return p === undefined ? u : { ...u, value: decodePlan(p, u.value, column, libraries) };
+  return p === undefined ? u : { ...u, value: decodePlan(p, u.value, column, libraries, inside) };
 }
 
 const tag = (v: unknown) => Object.prototype.toString.call(v);
@@ -589,7 +603,8 @@ export function encodeCodec(codec: Codec, v: unknown, name: string, dialect: Dia
     }
     case "bytes:string": {
       if (typeof v !== "string" || !/^[A-Za-z0-9+/]*={0,2}$/.test(v) || v.length % 4 === 1) throw refuse("binary data as its base64");
-      return fromBase64(v);
+      // A copy, since a Buffer may share its memory with others, which a driver may bind.
+      return new Uint8Array(bytesOf(v, "base64"));
     }
     default: {
       const cls = TEMPORAL[codec]!;
@@ -613,10 +628,11 @@ export function encodeCodec(codec: Codec, v: unknown, name: string, dialect: Dia
 
 /**
  * A geometry as GeoJSON with its SRID, from what its database wrote: PostGIS's hex EWKB, or MySQL's
- * SRID and WKB.
+ * SRID and WKB, or the GeoJSON either writes `inside` a JSON value.
  */
-function decodeGeometry(plan: { geometry: GeometryFormat; srid: number }, v: unknown, column: string): unknown {
-  const refuse = (why: string) => new DecodeError(`Column "${column}" holds ${why} (js.codecs.geometry is GeoJSON in the project file). Cast it to text in the statement (ST_AsText(${column})) to read it as it is.`);
+function decodeGeometry(plan: { geometry: GeometryFormat; srid: number }, v: unknown, column: string, inside?: string): unknown {
+  const refuse = (why: string) =>
+    new DecodeError(`Column "${column}" holds${inside === undefined ? "" : `, inside its JSON${inside},`} ${why} (js.codecs.geometry is GeoJSON in the project file). ${inside === undefined ? `Cast it to text in the statement (ST_AsText(${column}))` : "Write it into the document as text (ST_AsText)"} to read it as it is.`);
   let bytes: Uint8Array;
   let srid = plan.srid;
   if (typeof v === "string") bytes = fromHex(v, refuse);
@@ -627,7 +643,7 @@ function decodeGeometry(plan: { geometry: GeometryFormat; srid: number }, v: unk
       srid = new DataView(v.buffer, v.byteOffset, 4).getUint32(0, true);
       bytes = v.subarray(4);
     }
-  } else return v;
+  } else return inside === undefined || v === null || typeof v !== "object" ? v : fromGeoJson(v, srid, refuse);
   const read = fromWkb(bytes, srid, refuse);
   return { ...read.geometry, srid: read.srid };
 }
@@ -784,13 +800,13 @@ export function encodePlan(plan: Plan, v: unknown, name: string, dialect: Dialec
   return p === undefined ? u : { ...u, value: encodePlan(p, u.value, name, dialect, libraries) };
 }
 
-// Base64 through the runtime's own: Uint8Array's toBase64 and fromBase64 where it has them (Node
-// 25 and later, Bun), Buffer where it is Node 24, and btoa and atob, which every runtime has.
-type B64 = { prototype: { toBase64?: (this: Uint8Array) => string }; fromBase64?: (s: string) => Uint8Array };
+// Base64 through the runtime's own: Uint8Array's toBase64 where it has it (Node 25 and later,
+// Bun), Buffer where it is Node 24, and btoa, which every runtime has.
+type B64 = { prototype: { toBase64?: (this: Uint8Array) => string } };
 type BufferClass = { from(data: Uint8Array | string, encoding?: string): Uint8Array & { toString(encoding: string): string } };
 const U8 = Uint8Array as unknown as B64;
 const NodeBuffer = /* @__PURE__ */ (() => (globalThis as { Buffer?: BufferClass }).Buffer)();
-const g = globalThis as unknown as { btoa(s: string): string; atob(s: string): string };
+const g = globalThis as unknown as { btoa(s: string): string };
 
 function base64(bytes: Uint8Array): string {
   if (U8.prototype.toBase64) return U8.prototype.toBase64.call(bytes);
@@ -798,10 +814,4 @@ function base64(bytes: Uint8Array): string {
   let s = "";
   for (const b of bytes) s += String.fromCharCode(b);
   return g.btoa(s);
-}
-
-function fromBase64(text: string): Uint8Array {
-  if (U8.fromBase64) return U8.fromBase64(text);
-  if (NodeBuffer) return new Uint8Array(NodeBuffer.from(text, "base64"));
-  return Uint8Array.from(g.atob(text), (c) => c.charCodeAt(0));
 }

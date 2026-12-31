@@ -10,7 +10,7 @@ import { prepareRows as prepare, rowsOf, variant, type Members, type RowsType } 
 import { ParameterError, writeJson } from "../src/values.ts";
 import { array, checked, field, lite, my, pg, record } from "./descriptors.ts";
 import { on } from "./run.ts";
-import { pgPool, rowType } from "./stand-ins.ts";
+import { pgPool } from "./stand-ins.ts";
 
 const prepareRows = (name: string, type: RowsType, value: unknown, dialect: Dialect, inserted: boolean) => prepare(name, type, value, dialect, inserted, type.fields.map((f) => checkFor(f.type, dialect, f.schema)));
 
@@ -29,7 +29,7 @@ const eventMembers: Parameters<typeof structured>[1] = [
   ["id", pg("int8"), "int8", false, false],
   ["ts", pg("timestamptz"), "timestamptz", false, false],
   ["status", pg("text"), "text", false, true],
-  ["amount", pg("numeric"), "numeric(12,2)", true, true],
+  ["amount", { ...pg("numeric"), precision: 12, min_scale: 2, max_scale: 2 } as EngineType, "numeric(12,2)", true, true],
   ["tags", array(pg("text")), "text[]", true, true],
   ["meta", checked({ ...meta, additionalProperties: true }), "jsonb", true, true, meta],
 ];
@@ -83,6 +83,81 @@ test("a value is checked against its column list, and written as the JSON the st
   assert.throws(() => prepareRows("user", { ...events, one: true }, [], "postgres", true), /each row is an object/);
 });
 
+test("a member is held to its type's own limits, whatever name it is written by: a finer decimal is refused, and a finer time cut", () => {
+  const numeric = (precision: number, scale: number): EngineType => ({ kind: "decimal", precision, min_scale: scale, max_scale: scale, nan: true, label: "numeric" });
+  const one = (type: EngineType, written: string, dialect: Dialect = "postgres") => (v: unknown) => {
+    const { value } = prepareRows("p", structured(true, [["v", type, written, false, false]]).rows, { v }, dialect, false);
+    return typeof value === "string" ? JSON.parse(value).v : (value as { v: unknown }).v;
+  };
+  // A domain over numeric(12,2), a scale before the point, and one past the precision.
+  const cents = one(numeric(12, 2), "cents"), hundreds = one(numeric(3, -2), "numeric(3,-2)"), small = one(numeric(3, 5), "numeric(3,5)");
+  for (const v of ["1.23", "1.2300", "-9999999999.99", 0, "0.000", "123e-2", "1.23e1", "00012.5"]) assert.equal(cents(v), v);
+  for (const v of ["1.235", 1.235, "1e-3", "123.4e-2"]) assert.throws(() => cents(v), /"v" is cents, which keeps 2 digits after the point, so .* would be rounded/);
+  for (const v of ["10000000000", 1e10, "0.1e12"]) assert.throws(() => cents(v), /"v" is cents, which holds at most 10 digits before the point; got/);
+  for (const v of ["99900", "-99900", "0", "0.00", "9.99e4"]) assert.equal(hundreds(v), v);
+  for (const v of ["99901", "1250", "0.5"]) assert.throws(() => hundreds(v), /would be rounded/);
+  assert.throws(() => hundreds("100000"), /at most 5 digits before the point/);
+  for (const v of ["0.00999", "-0.00999", "0", "0.00000"]) assert.equal(small(v), v);
+  assert.throws(() => small("0.009991"), /would be rounded/);
+  assert.throws(() => small("0.01"), /is numeric\(3,5\), which holds at most/);
+  const timed = (kind: string, tick: string, written: string) => one({ kind, tick, label: written.replace(/\(.*/, "") } as unknown as EngineType, written);
+  const to = [
+    [timed("instant", "1/1000", "timestamptz(3)"), "2026-10-20 23:59:59.9996+05:30", "2026-10-20 23:59:59.999+05:30"],
+    [timed("instant", "1", "timestamptz(0)"), "2026-10-20T23:59:59.9996Z", "2026-10-20T23:59:59.0Z"],
+    [timed("instant", "1/1000000", "timestamptz"), "2026-10-20T23:59:59.9999996Z", "2026-10-20T23:59:59.999999Z"],
+    [timed("instant", "1/1000000", "timestamptz"), "2026-10-20T23:59:59.5Z", "2026-10-20T23:59:59.5Z"],
+    [timed("datetime", "1/1000", "timestamp(3)"), "0044-03-15 23:59:59.9996 BC", "0044-03-15 23:59:59.999 BC"],
+    [timed("datetime", "1/1000", "timestamp(3)"), "infinity", "infinity"],
+    [timed("time", "1/1000", "time(3)"), "23:59:59.9996", "23:59:59.999"],
+    [timed("duration", "1/1000", "interval(3)"), "P1DT0.9996S", "P1DT0.999S"],
+    [timed("duration", "1/1000", "interval(3)"), "1 day 00:00:00.9996", "1 day 00:00:00.999"],
+    [timed("duration", "1", "interval(0)"), "PT1H-2.9S", "PT1H-2.0S"],
+    [timed("duration", "1", "interval(0)"), "@ 1 day 2.9 secs ago", "@ 1 day 2.0 secs ago"],
+    [timed("duration", "1", "interval(0)"), "2.9", "2.0"],
+    [timed("duration", "1", "interval(0)"), "1 day -2.9", "1 day -2.0"],
+    [timed("duration", "1", "interval(0)"), "1:30.9", "1:30.0"],
+    [timed("duration", "1", "interval(0)"), "PT.9S", "PT.0S"],
+    // The fraction of an hour, a minute or a day is no fraction of a second.
+    ...["PT1.5H", "PT1H30.5M", "P1.5D", "PT1.5", "P1.5", "1.5 days", "123456.5 hours", "1.5 mons"].map((v) => [timed("duration", "1", "interval(0)"), v, v] as const),
+    [timed("duration", "60", "interval"), "1 day 00:01:30", "1 day 00:01:30"],
+    // Digits with no colon, and a Julian day's fraction.
+    [timed("datetime", "1", "timestamp(0)"), "20261020T235959.6", "20261020T235959.0"],
+    [timed("datetime", "1/1000", "timestamp(3)"), "2026-10-20t235959.9996", "2026-10-20t235959.999"],
+    [timed("time", "1/1000", "time(3)"), "23:59:9.9996", "23:59:9.999"],
+    [timed("datetime", "1", "timestamp(0)"), "20261020235959.6", "20261020235959.0"],
+    [timed("datetime", "1", "timestamp(0)"), "J2461334.9999999", "J2461334.9999999"],
+  ] as const;
+  for (const [cut, given, kept] of to) assert.equal(cut(given), kept);
+  assert.deepEqual(one(array({ kind: "time", tick: "1", label: "time" } as unknown as EngineType), "time(0)[]")(["23:59:59.6", null]), ["23:59:59.0", null]);
+});
+
+test("text and bytes are held to the length their type states, in its own unit, whatever name it is written by", () => {
+  const one = (type: object, written: string, dialect: Dialect) => (v: unknown) => prepareRows("p", structured(true, [["v", type as EngineType, written, false, false]]).rows, { v }, dialect, false);
+  const refuses = (check: (v: unknown) => unknown, v: unknown, why: RegExp) => assert.throws(() => check(v), why);
+  const code = one({ kind: "string", size: { max: 4 }, label: "public.code" }, "code", "postgres");
+  for (const v of ["", "ABCD", "é😀éé"]) code(v);
+  refuses(code, "ABCD ", /"v" is code, at most 4 characters; got 5/);
+  const name = one({ kind: "string", label: "name" }, "name", "postgres"), char = one({ kind: "string", label: "char" }, '"char"', "postgres");
+  name("n".repeat(63)), char("a"), char(""), char("\\200");
+  refuses(name, `${"n".repeat(62)}é`, /at most 63 bytes; got 64/);
+  refuses(char, "ab", /at most 1 bytes; got 2/);
+  // Postgres reads this one as "A", the low byte of its number.
+  refuses(char, "\\501", /at most 1 bytes; got 4/);
+  one({ kind: "string", label: "public.name" }, "public.name", "postgres")("n".repeat(64));
+  const wide = one({ kind: "string", encoding: "UTF-16", ill_formed: true, size: { max: 4, unit: "code_unit" }, label: "nvarchar" }, "nvarchar(4)", "sqlserver");
+  wide("abcd"), wide("ab😀");
+  refuses(wide, "abc😀", /at most 4 UTF-16 code units; got 5/);
+  for (const [encoding, held] of [["windows-1252", "éééé"], ["UTF-8", "éé"]] as const) {
+    const paged = one({ kind: "string", encoding, size: { max: 4, unit: "byte" }, label: "varchar" }, "varchar(4)", "sqlserver");
+    paged(held);
+    refuses(paged, `${held}é`, /at most 4 bytes; got [56]/);
+  }
+  const key = one({ kind: "bytes", size: { exact: 4 }, label: "binary" }, "binary(4)", "mysql"), blob = one({ kind: "bytes", size: { max: 4 }, label: "varbinary" }, "varbinary(4)", "mysql");
+  key(new Uint8Array(4)), blob(new Uint8Array(2));
+  refuses(key, new Uint8Array(3), /"v" is binary\(4\), 4 bytes; got 3, which the database would add zero bytes to/);
+  for (const check of [key, blob]) refuses(check, new Uint8Array(5), /at most 4 bytes; got 5/);
+});
+
 test("NaN, an infinity and -0, which JSON has no number for, go in where the member's type holds them, in the form its database reads", () => {
   // Postgres's floats and numeric hold all three, and their inputs read each from its text; a
   // sized numeric holds NaN alone.
@@ -103,7 +178,7 @@ test("NaN, an infinity and -0, which JSON has no number for, go in where the mem
   // DECIMAL none; SQLite's REAL holds the infinities too, which its reader takes from `9e999`, as
   // SQLite writes one.
   const doubles = structured(false, [["d", my("double"), "double", false, false]]).rows;
-  assert.equal(prepareRows("z", doubles, [{ d: -0 }, { d: 1.5 }], "mysql", true).value, `[{"d":-0e0},{"d":1.5}]`);
+  assert.equal(prepareRows("z", doubles, [{ d: -0 }, { d: 1.5 }], "mysql", true).value, `[{"d":-0e0},{"d":"1.5"}]`);
   for (const d of [NaN, Infinity, -Infinity]) assert.throws(() => prepareRows("z", doubles, [{ d }], "mysql", true), new RegExp(`"d" is double, a finite number; got ${d}\\.`));
   const decimals = structured(false, [["a", my("decimal"), "decimal(12,2)", false, false]]).rows;
   for (const a of [NaN, "NaN", Infinity, "-Infinity"]) assert.throws(() => prepareRows("z", decimals, [{ a }], "mysql", true), /"a" is decimal\(12,2\), which holds no (NaN|infinity); got (NaN|Infinity|-Infinity)\./);
@@ -146,6 +221,32 @@ test("a member is read from the row's own keys: a column named after a member of
   assert.equal(prepareRows("items", named, meta, "mysql", true).value, json);
   assert.equal(prepareRows("items", named, meta, "sqlite", true).value, json);
   assert.equal(JSON.stringify(prepareRows("items", named, meta, "postgres", true).value), json);
+});
+
+test("a JSON member that takes no null refuses a value JSON.stringify writes as null, which the database would read as SQL's NULL", () => {
+  const rawJson = (JSON as { rawJSON?: (text: string) => unknown }).rawJSON;
+  const nulls: [string, () => unknown][] = [["a toJSON() that gives null", () => ({ toJSON: () => null })], ["an invalid Date", () => new Date(NaN)], ...(rawJson ? [["JSON.rawJSON", () => rawJson("null")] as [string, () => unknown]] : [])];
+  for (const [dialect, json] of [["postgres", pg("jsonb")], ["mysql", my("json")], ["sqlite", { kind: "json" } as EngineType]] as const) {
+    const rows = (nullable: boolean, optional: boolean) => structured(false, [["doc", json, "json", nullable, optional]]).rows;
+    const sent = (type: RowsType, doc: unknown) => {
+      const { value } = prepareRows("items", type, [{ doc }], dialect, true);
+      return typeof value === "string" ? value : writeJson(value, dialect, (message) => { throw new ParameterError(message); });
+    };
+    for (const [what, value] of nulls) {
+      assert.throws(() => sent(rows(false, false), value()), /^TypeError: Parameter "items": row 1: "doc" is json not null, and its value is written as JSON's null\.$/, `${dialect}, ${what}`);
+      // A key left out takes the column's default, and one given as null doesn't.
+      assert.throws(() => sent(rows(false, true), value()), /written as JSON's null; leave the key out for the column's default\.$/, `${dialect}, ${what}, optional`);
+      assert.equal(sent(rows(true, false), value()), `[{"doc":null}]`, `${dialect}, ${what}, nullable`);
+    }
+    assert.equal(sent(rows(false, false), { deep: null, list: [null], at: new Date(NaN) }), `[{"doc":{"deep":null,"list":[null],"at":null}}]`, `${dialect}, a null inside`);
+    assert.equal(sent(rows(false, false), "null"), `[{"doc":"null"}]`, `${dialect}, the text null`);
+    // What a toJSON() gives as it is written decides, whatever it gave the check before.
+    let reads = 0;
+    assert.throws(() => sent(rows(false, false), { toJSON: () => (++reads === 1 ? {} : null) }), /written as JSON's null/, `${dialect}, a toJSON() that changes`);
+    assert.equal(reads, 2, dialect);
+    reads = 0;
+    assert.throws(() => sent(rows(true, false), { toJSON: () => (++reads === 1 ? {} : undefined) }), /"doc" is json, which holds a JSON value, and its toJSON\(\) gives none\.$/, `${dialect}, a toJSON() that gives nothing`);
+  }
 });
 
 test("the rows an insert writes carry the same keys, and its lists name only those", () => {
@@ -276,7 +377,7 @@ test("a pgvector vector member takes an array of finite numbers, written as the 
   // pgvector keeps -0, which JSON.stringify writes as 0.
   assert.deepEqual(prepareRows("items", items, [{ embedding: [-0, 1, 2] }], "postgres", true).value, [{ embedding: "[-0,1,2]" }]);
   const docs = structured(false, [["doc", record([field("embedding", pg("vector"))], "doc"), "doc", false, false]]).rows;
-  assert.deepEqual(prepareRows("docs", docs, [{ doc: { embedding: [-0, 1] } }], "postgres", true).value, [{ doc: '("[-0,1]")' }]);
+  assert.deepEqual(prepareRows("docs", docs, [{ doc: { embedding: [-0, 1] } }], "postgres", true).value, [{ doc: { embedding: "[-0,1]" } }]);
   for (const embedding of [[], [1, NaN], ["1"], "x".length]) assert.throws(() => prepareRows("items", items, [{ embedding }], "postgres", true), /embedding.* is vector\(3\), an array of finite numbers with one at least/);
 });
 
@@ -304,38 +405,45 @@ test("an array member tells its levels from its elements as a parameter does, so
   const seg = [{ x: 0, y: 0 }, { x: 1, y: 1 }];
   assert.deepEqual(prepareRows("grids", gridsOf.rows, [{ history: [[[0.5]], [null]], segs: [[seg], [null]], cells: [[[1, 2]], [[3, null]]] }], "postgres", true).value, [{ history: [["[0.5]"], [null]], segs: [["[(0,0),(1,1)]"], [null]], cells: [[[1, 2]], [[3, null]]] }]);
   assert.throws(() => prepareRows("grids", gridsOf.rows, [{ history: [[["x"]]] }], "postgres", true), /"history" element 1 element 1 is halfvec, an array of finite numbers/);
+  // An empty array is one, and an array of them none Postgres has: it would store the first's.
+  assert.deepEqual(prepareRows("grids", gridsOf.rows, [{ history: [], cells: [] }], "postgres", true).value, [{ history: [], cells: [] }]);
+  assert.throws(() => prepareRows("grids", gridsOf.rows, [{ cells: [[], []] }], "postgres", true), /row 1: "cells" is an array that holds an empty one, which Postgres can't keep: element 1\.$/);
+  assert.throws(() => prepareRows("grids", gridsOf.rows, [{ history: [[[]]] }], "postgres", true), /"history" element 1 element 1 is halfvec, /);
+  assert.throws(() => prepareRows("grids", gridsOf.rows, [{ segs: [[seg], [[null], []]] }], "postgres", true), /"segs" /);
+  assert.throws(() => prepareRows("grids", gridsOf.rows, [{ cells: [[[1], []]] }], "postgres", true), /"cells" element 1 is an array that holds an empty one, .*: element 2\.$/);
   // An array of whole arrays, a domain's over `int4[]`, takes each element whole.
   const ints: EngineType = { kind: "array", label: "public._ints", element: { nullable: true, type: { kind: "array", label: "_int4", element: { nullable: true, type: pg("int4") } } } } as EngineType;
   const tagged = structured(false, [["tags", ints, "ints[]", true, true]]);
   assert.deepEqual(prepareRows("tagged", tagged.rows, [{ tags: [[1, 2], [[3]], null] }], "postgres", true).value, [{ tags: ['{"1","2"}', '{{"3"}}', null] }]);
+  assert.deepEqual(prepareRows("tagged", tagged.rows, [{ tags: [[], []] }], "postgres", true).value, [{ tags: ["{}", "{}"] }]);
   assert.throws(() => prepareRows("tagged", tagged.rows, [{ tags: [["x"]] }], "postgres", true), /"tags" element 1 element 1 /);
 });
 
-test("a jsonb[] member's element is any JSON but an array, which Postgres would read as one more dimension, checked as the text it is bound as", () => {
+test("a jsonb[] member goes as the array's text, so its element is any JSON, an array too, checked as the text it is bound as", () => {
   const docsOf = structured(false, [["docs", array({ kind: "json", label: "jsonb" } as EngineType), "jsonb[]", true, true]]);
-  assert.equal(renderParamType(docsOf.type, "postgres", false, docsOf.members), "readonly { docs?: (Exclude<JsonInput, readonly unknown[]> | null)[] | null }[]");
-  // The rows as the database receives them, written as the bind writes them.
-  const bound = (docs: unknown) => writeJson(prepareRows("docs", docsOf.rows, [{ docs }], "postgres", true).value, "postgres", (message) => assert.fail(message));
-  assert.equal(bound([{ a: [1] }, "x", null]), '[{"docs":[{"a":[1]},"x",null]}]');
-  assert.throws(() => bound([[1, 2]]), /"docs" element 1 is a JSON array, which an element of jsonb\[\] can't be: Postgres reads it as one more dimension/);
-  // A value whose toJSON() writes an array is one too, its toJSON() read once, at the element's index, and what it returns written as JSON.stringify writes it.
-  assert.throws(() => bound([{ toJSON: () => [1] }]), /"docs" element 1 is a JSON array/);
+  assert.equal(renderParamType(docsOf.type, "postgres", false, docsOf.members), "readonly { docs?: JsonInput[] | null }[]");
+  // The array's text as the database receives it.
+  const bound = (docs: unknown) => (prepareRows("docs", docsOf.rows, [{ docs }], "postgres", true).value as { docs: string }[])[0]!.docs;
+  assert.equal(bound([{ a: [1] }, "x", null]), String.raw`{"{\"a\":[1]}","\"x\"",NULL}`);
+  assert.equal(bound([[1, 2], []]), '{"[1,2]","[]"}');
+  // A value's toJSON() is read once, at the element's index, and what it returns written as JSON.stringify writes it.
+  assert.equal(bound([{ toJSON: () => [1] }]), '{"[1]"}');
   const keys: string[] = [];
   let calls = 0;
-  assert.equal(bound([null, { toJSON: (key: string) => (keys.push(key), { k: 1, nested: { toJSON: () => ++calls } }) }]), '[{"docs":[null,{"k":1,"nested":1}]}]');
+  assert.equal(bound([null, { toJSON: (key: string) => (keys.push(key), { k: 1, nested: { toJSON: () => ++calls } }) }]), String.raw`{NULL,"{\"k\":1,\"nested\":1}"}`);
   assert.deepEqual(keys, ["1"]);
-  assert.equal(bound([{ toJSON: () => ({ ok: true, toJSON: () => [1, 2] }) }, { toJSON: () => Object.assign(new Number(7), { toJSON: () => 99 }) }]), '[{"docs":[{"ok":true},7]}]');
+  assert.equal(bound([{ toJSON: () => ({ ok: true, toJSON: () => [1, 2] }) }, { toJSON: () => Object.assign(new Number(7), { toJSON: () => 99 }) }]), String.raw`{"{\"ok\":true}","7"}`);
   // One that writes no JSON value, or whose toJSON() throws, is refused with its place.
   assert.throws(() => bound([{ toJSON: () => undefined }]), /"docs" element 1 is jsonb, which holds a JSON value; got/);
   assert.throws(() => bound([{ toJSON: () => { throw new Error("nope"); } }]), /"docs" element 1 is jsonb, which holds a JSON value: nope\./);
   assert.throws(() => bound([{ toJSON: () => { throw null; } }]), /"docs" element 1 is jsonb, which holds a JSON value: null\./);
   assert.throws(() => bound([{ toJSON: () => { throw Object.create(null); } }]), /"docs" element 1 is jsonb, which holds a JSON value: a thrown object\./);
   // Reylo's own writer keeps a number past 2^53 exact and refuses NaN.
-  assert.equal(bound([{ big: 9007199254740993n }]), '[{"docs":[{"big":9007199254740993}]}]');
+  assert.equal(bound([{ big: 9007199254740993n }]), String.raw`{"{\"big\":9007199254740993}"}`);
   assert.throws(() => bound([{ n: NaN }]), /"docs" element 1 is .*NaN/);
-  // An element a schema types is any value of it but an array.
+  // An element a schema types is any value of it.
   const typed = structured(false, [["docs", array(checked({ type: ["object", "array"] }), true), "doc[]", true, true]]);
-  assert.match(renderParamType(typed.type, "postgres", false, typed.members), /docs\?: \(Exclude<.*, readonly unknown\[\]> \| null\)\[\] \| null/);
+  assert.equal(renderParamType(typed.type, "postgres", false, typed.members), "readonly { docs?: (Record<string, Json> | Json[] | null)[] | null }[]");
 });
 
 test("an hstore member takes an object of its keys, written as the text hstore reads", () => {
@@ -355,10 +463,10 @@ test("a never member refuses every value", () => {
   assert.throws(() => prepareRows("e", emptyArray, { xs: [null] }, "postgres", true), /"xs" element 1 is never, which holds no value; got null/);
   assert.throws(() => prepareRows("e", emptyArray, { xs: [[]] }, "postgres", true), /"xs" element 1 is never, which holds no value; got an array/);
   const composite = structured(true, [["c", record([field("x", { kind: "never" }, false, true), field("xs", array({ kind: "never" }, false))], "public.box"), "box", false, false]]).rows;
-  assert.deepEqual(prepareRows("e", composite, { c: { xs: [] } }, "postgres", true).value, { c: '(,"{}")' });
+  assert.deepEqual(prepareRows("e", composite, { c: { xs: [] } }, "postgres", true).value, { c: { xs: [] } });
   assert.throws(() => prepareRows("e", composite, { c: { x: null, xs: [] } }, "postgres", true), /field "x" is never, which holds no value; got null/);
   assert.throws(() => prepareRows("e", composite, { c: { x: "a", xs: [] } }, "postgres", true), /field "x" is never, which holds no value/);
-  assert.throws(() => prepareRows("e", composite, { c: { xs: [[]] } }, "postgres", true), /field "xs" is never, which holds no value/);
+  assert.throws(() => prepareRows("e", composite, { c: { xs: [[]] } }, "postgres", true), /field "xs" element 1 is never, which holds no value/);
   const requiredComposite = structured(true, [["c", record([field("x", { kind: "never" }), field("xs", array({ kind: "never" }, false))], "public.box"), "box", false, false]]).rows;
   assert.throws(() => prepareRows("e", requiredComposite, { c: { xs: [] } }, "postgres", true), /field "x" is never, which holds no value; got undefined/);
 });
@@ -385,7 +493,7 @@ test("ordinary query binding refuses values in never slots before the driver see
     db.close();
   }
   const seen: unknown[][] = [];
-  const stubPg = pgPool(async (text, values) => rowType(text, "box", ["a", "b"]) ?? (seen.push(values), { rows: [{ ok: 1 }] }));
+  const stubPg = pgPool(async (text, values) => (seen.push(values), { rows: [{ ok: 1 }] }));
   const pgNeverArray = defineQuery<{ xs: never[] }, { ok: number }, "one", "postgres">({
     dialect: "postgres",
     sql: "select 1 as ok where $1::text[] = '{}'",
@@ -404,19 +512,17 @@ test("ordinary query binding refuses values in never slots before the driver see
     assert.throws(() => pgNeverArray["~standard"].query.encode({ xs: bad as never }), ParameterError);
   }
   assert.equal(seen.length, 1, "rejected bindings never reach the driver");
-  const pgComposite = defineQuery<{ box: { a: number; b?: never } }, { ok: number }, "one", "postgres">({
+  // Postgres reads a row value's fields by position, so a parameter of one is refused too, as the engine refuses it.
+  const pgComposite = defineQuery<{ box: { a: number } }, { ok: number }, "one", "postgres">({
     dialect: "postgres",
     sql: "select 1 as ok where $1 is not null",
     params: ["box"],
     text: "select 1 as ok where $1 is not null",
     order: ["box"],
-    inputs: { box: { type: record([field("a", pg("int4")), field("b", { kind: "never" }, false, true)], "public.box"), nullable: false } },
+    inputs: { box: { type: record([field("a", pg("int4"))], "public.box"), nullable: false } },
     columns: [["ok", "int"]],
     cardinality: "one",
   });
-  await on(stubPg).run(pgComposite, { box: { a: 1 } });
-  assert.deepEqual(seen[1], ['("1",)']);
-  await assert.rejects(() => on(stubPg).run(pgComposite, { box: { a: 1, b: null as never } }), ParameterError);
-  await assert.rejects(() => on(stubPg).run(pgComposite, { box: { a: 1, b: "x" as never } }), ParameterError);
-  assert.equal(seen.length, 2, "rejected composite bindings never reach the driver");
+  await assert.rejects(() => on(stubPg).run(pgComposite, { box: { a: 1 } }), (e) => e instanceof ParameterError && /is a row value of public\.box, which Postgres reads by position: take it in a ::row/.test(e.message));
+  assert.equal(seen.length, 1, "a refused row value never reaches the driver");
 });

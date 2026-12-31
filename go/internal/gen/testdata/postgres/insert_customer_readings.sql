@@ -1,0 +1,1 @@
+insert into readings :readings::rows(id int not null, total numeric(6, 2) not null, at timestamp(3) not null, seen timestamptz(0) not null, opens time(2) not null, stay interval(1) not null, levels numeric(4, 1)[] not null, days timestamp(0)[] not null, first reading not null, rest reading[] not null)

@@ -34,10 +34,12 @@ use crate::literals::as_written;
 use crate::pgtypes::{oid, TypeRegistry};
 use crate::resolution::{self, Operand};
 use crate::returning::Rows;
-use crate::types::{DescribedColumn, Field, JsonType, Kind, Slot, TupleType, Type};
+use crate::types::{ArrayType, DescribedColumn, Field, JsonType, Kind, Size, Slot, TupleType, Type};
 use syntax::postgres::protobuf::{self, node::Node as NodeEnum, AStar, ColumnRef, Node, ParseResult, RawStmt, ResTarget, SelectStmt};
 use reylo_engine_core::kept::{kept, kept_beside};
 use reylo_engine_core::literal::Literal;
+pub use reylo_engine_core::shape::{content, document};
+use reylo_engine_core::shape::may_be_json_null;
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
@@ -97,6 +99,16 @@ pub struct Plan {
     /// without it, for where the server takes it in neither form: a test may read a query around it, by
     /// a name the wider form reads as two columns.
     pub plain: Vec<Option<Probe>>,
+    /// Per probe, the columns whose value may hold a NULL the probe never reads, which only matters inside
+    /// an array it builds: a grouping set's (`ARRAY[a]` under `ROLLUP (a)`), a row's the statement may not
+    /// have, or a set's that ran out.
+    pub unsure: Vec<Vec<usize>>,
+    /// Per probe, the columns `to_json` or `to_jsonb` writes, one of which stays JSON of no shape where it
+    /// is a Postgres array: an array's type says nothing of how many dimensions it has, and either
+    /// function is how a statement reads one of several.
+    pub written: Vec<Vec<usize>>,
+    /// Per probe, whether it reads several values.
+    pub shared: Vec<bool>,
 }
 
 impl Plan {
@@ -149,9 +161,11 @@ pub struct Resolved {
 /// Read one rewritten statement's JSON constructors. Nothing runs against the database here;
 /// the probes come back as text for the build to describe. With `edited`, an object a jsonb `||` or
 /// `-` edits ([`edits`]), or whose null keys are left out ([`stripped_arg`], `ABSENT ON NULL`), is
-/// read as the object it makes, and without, as the one value it is ([`holds_edit`]).
-pub fn plan(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, edited: bool) -> Plan {
-    crate::stack::run(|| plan_with(sql, dialect, trust, columns, edited, false))
+/// read as the object it makes, and without, as the one value it is ([`holds_edit`]). Values that read
+/// the same rows share a probe, or with `apart` each has one of its own, for where the server refuses
+/// one they share: one value it can't read there costs the others their types.
+pub fn plan(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, edited: bool, apart: bool) -> Plan {
+    crate::stack::run(|| plan_with(sql, dialect, trust, columns, edited, apart, false))
 }
 
 /// Whether `sql` may hold an edit of an object ([`plan`]), which reads its shapes twice: without the
@@ -181,12 +195,21 @@ pub fn holds_edit(sql: &str) -> bool {
 
 /// An unknown value or JSON with no shape or schema of its own.
 pub(crate) fn untyped(ty: &Type) -> bool {
-    matches!(ty.kind, Kind::Unknown | Kind::Json(JsonType { content: None, schema: None }))
+    matches!(ty.kind, Kind::Unknown | Kind::Json(JsonType { schema: None }))
+}
+
+/// The type of a value of one of `types`. JSON of no shape and a value of no known type stand beside the
+/// others as one: a number there may still be a decimal, which no client may round.
+fn any_of(mut types: Vec<Type>) -> Type {
+    if types.iter().all(untyped) {
+        return types.swap_remove(0);
+    }
+    reylo_engine_core::shape::one_of(types.into_iter().map(|ty| if untyped(&ty) { Type::json() } else { ty }).collect())
 }
 
 /// An array of at most `len` items: JSON_ARRAY where a NULL item may be left out.
-fn shifting_array(len: usize, items: Value) -> Type {
-    Type::json_schema_of(serde_json::json!({ "type": "array", "items": items, "maxItems": len }))
+fn shifting_array(len: usize, item: Type) -> Type {
+    Type::new(Kind::Array(ArrayType { size: Some(Size { max: Some(len as u64), ..Size::default() }), ..ArrayType::of(Slot::non_null(item)) }))
 }
 
 /// Fill the parts of the first reading that were any JSON (an edit) or unknown. An edit's
@@ -212,22 +235,10 @@ pub(crate) fn refine(was: &mut Type, now: &Type) -> bool {
         *was = now.clone();
         return true;
     }
-    // An edit can type the items of JSON_ARRAY even when another item may be omitted.
-    // It may also show every item is present. Only fill an array of anything with the
-    // same bound, never replace a narrower schema a CHECK gave the column.
-    if let Kind::Json(JsonType { content: None, schema: Some(_) }) = &was.kind {
-        let array = match &now.kind {
-            Kind::Json(JsonType { content: Some(c), .. }) if !c.nullable => &c.ty,
-            _ => now,
-        };
-        let len = match &array.kind {
-            Kind::Tuple(t) => Some(t.elements.len()),
-            Kind::Json(JsonType { schema: Some(s), .. }) if s["type"] == "array" && s["items"].as_object().is_some_and(|o| !o.is_empty()) => {
-                s["maxItems"].as_u64().and_then(|n| usize::try_from(n).ok())
-            }
-            _ => None,
-        };
-        if len.is_some_and(|n| was.kind == shifting_array(n, serde_json::json!({})).kind) {
+    // An edit can show that every item of a JSON_ARRAY is present, whose items another edit left
+    // untyped where one of them may be omitted.
+    if let (Kind::Array(items), Kind::Tuple(places)) = (&was.kind, &now.kind) {
+        if untyped(&items.element.ty) && items.size.as_ref().is_some_and(|size| size.max == Some(places.elements.len() as u64)) {
             *was = now.clone();
             return true;
         }
@@ -235,26 +246,28 @@ pub(crate) fn refine(was: &mut Type, now: &Type) -> bool {
     // Each reading is sound alone, so one of several documents is the second's where each is one of the
     // first's or fills one in, which loses nothing: several may have been one while an edit in each was
     // JSON, a document that lists the constants of each among them.
-    if let Kind::Union(after) = &now.kind {
-        let before = match &was.kind {
-            Kind::Union(before) => before.members.as_slice(),
-            _ => std::slice::from_ref(&*was),
-        };
+    if matches!(was.kind, Kind::Union(_)) || matches!(now.kind, Kind::Union(_)) {
+        fn members(ty: &Type) -> &[Type] {
+            if let Kind::Union(union) = &ty.kind { &union.members } else { std::slice::from_ref(ty) }
+        }
+        let before = members(was);
         let fills = |member: &Type| {
             before.iter().any(|was| {
                 let mut was = was.clone();
                 refine(&mut was, member);
-                was == *member || reylo_engine_core::shape::one_of(vec![was.clone(), member.clone()]) == was
+                let both = |types: Vec<Type>| reylo_engine_core::shape::one_of(types);
+                was == *member || both(vec![was.clone(), member.clone()]) == both(vec![was])
             })
         };
-        let gained = was != now && after.members.iter().all(fills);
+        let gained = was != now && members(now).iter().all(fills);
         if gained {
             *was = now.clone();
         }
         return gained;
     }
     match (&mut was.kind, &now.kind) {
-        (Kind::Json(JsonType { content: Some(was), .. }), Kind::Json(JsonType { content: Some(now), .. })) => slot(was, now),
+        (Kind::JsonEncoded(was), Kind::JsonEncoded(now)) => slot(&mut was.value, &now.value),
+        (Kind::Map(was), Kind::Map(now)) if was.key == now.key && was.size == now.size => slot(&mut was.value, &now.value),
         (Kind::Array(was), Kind::Array(now)) if was.size == now.size && was.distinct == now.distinct => slot(&mut was.element, &now.element),
         (Kind::Tuple(was), Kind::Tuple(now)) if was.elements.len() == now.elements.len() => {
             let mut gained = false;
@@ -263,16 +276,13 @@ pub(crate) fn refine(was: &mut Type, now: &Type) -> bool {
             }
             gained
         }
-        (Kind::Struct(was), Kind::Struct(now)) if was.fields.len() == now.fields.len() && was.patterns == now.patterns && was.extra.is_some() == now.extra.is_some() => {
+        (Kind::Struct(was), Kind::Struct(now)) if was.fields.len() == now.fields.len() => {
             if !was.fields.iter().zip(&now.fields).all(|(a, b)| a.name == b.name && a.optional == b.optional) {
                 return false;
             }
             let mut gained = false;
             for (a, b) in was.fields.iter_mut().zip(&now.fields) {
                 gained |= part(&mut a.ty, &mut a.nullable, &b.ty, b.nullable);
-            }
-            if let (Some(a), Some(b)) = (&mut was.extra, &now.extra) {
-                gained |= slot(a, b);
             }
             gained
         }
@@ -299,16 +309,16 @@ pub fn probes_ahead(sql: &str) -> Vec<Probe> {
 }
 
 fn probes_ahead_here(sql: &str) -> Vec<Probe> {
-    let plan = |edited| plan_with(sql, Dialect::Postgres, &Trust::default(), &Columns::default(), edited, true);
+    let plan = |edited| plan_with(sql, Dialect::Postgres, &Trust::default(), &Columns::default(), edited, false, true);
     let edited = holds_edit(sql).then(|| plan(true));
     std::iter::once(plan(false)).chain(edited).flat_map(|p| p.statements().cloned().collect::<Vec<_>>()).collect()
 }
 
-fn plan_with(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, edited: bool, ahead: bool) -> Plan {
-    kept_beside("jsonshape::plan", sql, &(dialect, trust.clone(), columns.clone(), edited, ahead), || plan_here(sql, dialect, trust, columns, edited, ahead)).as_ref().clone()
+fn plan_with(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, edited: bool, apart: bool, ahead: bool) -> Plan {
+    kept_beside("jsonshape::plan", sql, &(dialect, trust.clone(), columns.clone(), edited, apart, ahead), || plan_here(sql, dialect, trust, columns, edited, apart, ahead)).as_ref().clone()
 }
 
-fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, edited: bool, ahead: bool) -> Plan {
+fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, edited: bool, apart: bool, ahead: bool) -> Plan {
     let Ok(parsed) = crate::stack::view(sql) else { return Plan::default() };
     let version = parsed.protobuf.version;
     let Some(top) = parsed.protobuf.stmts.first().and_then(|s| s.stmt.as_deref()).and_then(|n| n.node.as_ref()) else {
@@ -354,7 +364,7 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, edit
     let lockstep = crate::infer::targets_lockstep(top, targets, statement, dialect, trust);
     let rows = Rows::of(top);
     let two_rows = rows.as_ref().is_some_and(|rows| rows.names_one(targets));
-    let mut builder = Builder { stack: vec![Frame { nonempty, windows, lockstep, ..Frame::new(0, from, filter) }], dialect, trust, columns, withs, rows, edited, ahead, next_ctx: 0, drafts: Vec::new(), groups: group.into_iter().map(|g| (0, g)).collect(), opened: HashMap::new(), in_aggregate: 0, grouping_sets, under_aggregate: false, branches: if two_rows { 0 } else { crate::branches::MAX }, laterals: 0, fields, untested };
+    let mut builder = Builder { stack: vec![Frame { nonempty, windows, lockstep, ..Frame::new(0, from, filter) }], dialect, trust, columns, withs, rows, edited, apart, ahead, next_ctx: 0, drafts: Vec::new(), groups: group.into_iter().map(|g| (0, g)).collect(), opened: HashMap::new(), in_aggregate: 0, grouping_sets, under_aggregate: false, branches: if two_rows { 0 } else { crate::branches::MAX }, laterals: 0, fields, untested };
     let mut columns: Vec<(usize, Shape)> = Vec::new();
     for (place, target) in targets.iter().enumerate() {
         let Some(NodeEnum::ResTarget(rt)) = target.node.as_ref() else { continue };
@@ -365,7 +375,7 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, edit
         // A target read as one value is left to the statement's own describe, which reads it already.
         let mark = builder.mark();
         match builder.walk(val) {
-            shape if one_value(&shape) => builder.rewind(mark),
+            shape if one_value(&shape) && !(value_read(&shape).is_some() && writes_value(val, trust)) => builder.rewind(mark),
             shape => columns.push((place, shape)),
         }
     }
@@ -406,7 +416,9 @@ fn plan_here(sql: &str, dialect: Dialect, trust: &Trust, columns: &Columns, edit
         .collect();
     let held = builder.drafts.iter().map(|d| d.held).collect();
     let plain = builder.drafts.iter().map(|d| Some(probe(&Draft { filter: d.plain.clone()?, ..d.clone() }))).collect();
-    Plan { columns, probes, present, held, plain }
+    let shared = builder.drafts.iter().map(|d| d.items.len() > 1).collect();
+    let (unsure, written) = builder.drafts.into_iter().map(|d| (d.unsure, d.written)).unzip();
+    Plan { columns, probes, present, held, plain, unsure, written, shared }
 }
 
 /// Turn one shape plus its probes' describes into the column's type.
@@ -414,29 +426,7 @@ pub fn resolve(shape: &Shape, probes: &[Option<Outcome>], registry: &TypeRegistr
     let mut unresolved = Vec::new();
     let ctx = ResolveCtx { probes, registry, param_oids, document: true };
     let (ty, non_null) = ctx.node(shape, "", &mut unresolved);
-    Resolved { ty: document(as_json_holds(ty, registry)), non_null, unresolved }
-}
-
-/// A resolved type as JSON holds its values, at any depth: a type with a cast of its own to JSON
-/// as the JSON that cast writes, and a slot that may hold JSON's null nullable. A struct keeps every
-/// field, two of one name included, which the result's naming rules refuse
-/// ([`crate::analysis::repeated_field`]). Applied once a whole type is resolved, to a document
-/// and to each item of an array whose positions may shift.
-fn as_json_holds(ty: Type, registry: &TypeRegistry) -> Type {
-    let mut ty = registry.through_json_casts(ty);
-    json_null_slots(&mut ty);
-    ty
-}
-
-/// Make every slot inside a document's content, at any depth, that may hold JSON's null nullable:
-/// a field of a row or an element of an array the statement puts in it whose type is JSON it did
-/// not build ([`may_be_json_null`]), which a document holds as a null, whatever `NOT NULL` or
-/// `CHECK` keeps SQL's NULL out of the column the value comes from.
-fn json_null_slots(ty: &mut Type) {
-    each_slot(ty, &|nullable, ty| {
-        *nullable |= may_be_json_null(ty);
-        json_null_slots(ty);
-    });
+    Resolved { ty: document(registry.through_json_casts(ty)), non_null, unresolved }
 }
 
 /// An edit that leaves a repeated key says nothing of that object. Other objects in the
@@ -458,14 +448,11 @@ fn each_slot(ty: &mut Type, slot: &dyn Fn(&mut bool, &mut Type)) {
             for field in &mut record.fields {
                 slot(&mut field.nullable, &mut field.ty);
             }
-            if let Some(extra) = record.extra.as_mut() {
-                slot(&mut extra.nullable, &mut extra.ty);
-            }
         }
         Kind::Array(array) => slot(&mut array.element.nullable, &mut array.element.ty),
         Kind::Tuple(tuple) => tuple.elements.iter_mut().for_each(|s| slot(&mut s.nullable, &mut s.ty)),
         Kind::Map(map) => slot(&mut map.value.nullable, &mut map.value.ty),
-        Kind::Json(JsonType { content: Some(content), .. }) => slot(&mut content.nullable, &mut content.ty),
+        Kind::JsonEncoded(document) => slot(&mut document.value.nullable, &mut document.value.ty),
         Kind::Union(union) => union.members.iter_mut().for_each(|member| each_slot(member, slot)),
         _ => {}
     }
@@ -491,34 +478,15 @@ pub fn resolve_row(shape: &Shape, probes: &[Option<Outcome>], registry: &TypeReg
     Some(Resolved { ty, non_null, unresolved })
 }
 
-/// A JSON document of `content`, what a shape resolves to inside one: a document as it is, and
-/// anything else, an object, an array or a SQL value, the content of a document that holds it.
-pub fn document(content: Type) -> Type {
-    if content.is_json() {
-        content
-    } else {
-        Type::json_of(Slot::non_null(content))
-    }
-}
-
-/// What a document holds, as a value inside another document: the content a statement built, or
-/// the document itself (any JSON, or the values a schema admits).
-pub fn content(ty: Type) -> Type {
-    match ty.kind {
-        Kind::Json(JsonType { content: Some(content), .. }) => content.ty,
-        kind => Type { kind, ..ty },
-    }
-}
-
 /// Whether a type is a JSON array a statement built (`json_agg`).
 pub fn is_list(ty: &Type) -> bool {
-    matches!(&ty.kind, Kind::Json(JsonType { content: Some(c), .. }) if matches!(c.ty.kind, Kind::Array(_)))
+    matches!(&ty.kind, Kind::JsonEncoded(document) if matches!(document.value.ty.kind, Kind::Array(_)))
 }
 
 /// Whether a type is a JSON object of any keys a statement built (`json_object_agg`), which an
 /// empty object is one of.
 pub fn is_record(ty: &Type) -> bool {
-    matches!(&ty.kind, Kind::Json(JsonType { content: Some(c), .. }) if reylo_engine_core::shape::is_record(&c.ty))
+    matches!(&ty.kind, Kind::JsonEncoded(document) if reylo_engine_core::shape::is_record(&document.value.ty))
 }
 
 /// Every oid a resolved shape reads, so the host can be asked for the ones the registry lacks.
@@ -655,6 +623,8 @@ struct Builder<'a> {
     edited: bool,
     /// Planning ahead of the columns: every probe they could allow is drafted.
     ahead: bool,
+    /// Whether each value has a probe of its own ([`plan`]).
+    apart: bool,
     next_ctx: usize,
     drafts: Vec<Draft>,
     /// For each query that groups or aggregates, by its context id, its GROUP BY (empty for one
@@ -757,6 +727,10 @@ struct Draft {
     /// Whether every aggregate they call belongs to a query every group of which holds a row
     /// ([`Plan::held`]).
     held: bool,
+    /// The places in `items` of [`Plan::unsure`].
+    unsure: Vec<usize>,
+    /// The places in `items` of [`Plan::written`].
+    written: Vec<usize>,
     /// For values whose windows read what their calls alone do not, the probe the calls alone belong
     /// in, which they are read apart from ([`Builder::leaf`]).
     home: Option<Box<Draft>>,
@@ -875,6 +849,7 @@ impl Builder<'_> {
                     match f.args.first() {
                         Some(arg) if f.args.len() == 1 => match star_alias(arg).or_else(|| bare_alias(arg).filter(|alias| self.no_column(alias))) {
                             Some(alias) => self.whole(&alias),
+                            None if name != "row_to_json" => self.written(arg),
                             None => Shape::Unknown,
                         },
                         _ => Shape::Unknown,
@@ -957,7 +932,7 @@ impl Builder<'_> {
                     // A placeholder is the whole's type under a default that cannot widen it, and it
                     // resolves nullable. Under any other one the whole is no probe's to read, since a
                     // probe binds nothing: `coalesce($1::int, 1.5)` is a numeric.
-                    (shape @ Shape::Param(_), defaults) if at == 0 && defaults.iter().all(keeps_param_type) => return shape,
+                    (shape @ Shape::Param(n), defaults) if at == 0 && defaults.iter().all(|d| keeps_param_type(d, self.trust.param(n))) => return shape,
                     // An `x` the build cannot explain leaves the whole unexplained too, and it
                     // costs no probe: one may aggregate in a way no probe without a GROUP BY takes.
                     (Shape::Unknown, _) if at == 0 => {
@@ -1036,10 +1011,8 @@ impl Builder<'_> {
                 let Some(items) = s.subselect.as_deref().and_then(as_select).and_then(|select| self.query_target(select)) else { return Shape::Unknown };
                 Shape::Array { items: Box::new(items), non_null: true, distinct: false, skips_nulls: false }
             }
+            Some(NodeEnum::SubLink(s)) if s.sub_link_type != protobuf::SubLinkType::ExprSublink as i32 => self.leaf(expr),
             Some(NodeEnum::SubLink(s)) => {
-                if s.sub_link_type != protobuf::SubLinkType::ExprSublink as i32 {
-                    return Shape::Unknown;
-                }
                 let Some(select) = s.subselect.as_deref().and_then(as_select) else { return Shape::Unknown };
                 // A probe carries the statement's WITH, so a subquery's own WITH, whose queries
                 // hide the statement's and its tables of their names, is no context a probe can
@@ -1084,6 +1057,8 @@ impl Builder<'_> {
         self.drafts.truncate(mark.drafts);
         for (draft, items) in self.drafts.iter_mut().zip(mark.items) {
             draft.items.truncate(items);
+            draft.unsure.retain(|&at| at < items);
+            draft.written.retain(|&at| at < items);
         }
     }
 
@@ -1242,6 +1217,19 @@ impl Builder<'_> {
             }
             _ => self.leaf(&Node { node: Some(NodeEnum::FuncCall(Box::new(f.clone()))) }),
         }
+    }
+
+    /// What `to_json(x)` or `to_jsonb(x)` writes of an `x` that is no whole row: what a field of an object
+    /// holds of it, and NULL for a NULL, but for a Postgres array ([`Plan::written`]).
+    fn written(&mut self, arg: &Node) -> Shape {
+        if matches!(arg.node.as_ref(), Some(NodeEnum::SubLink(s)) if s.sub_link_type == protobuf::SubLinkType::ArraySublink as i32) {
+            return Shape::Unknown;
+        }
+        let shape = self.walk(arg);
+        if let Some((probe, index)) = value_read(&shape) {
+            self.drafts[probe].written.push(index);
+        }
+        shape
     }
 
     /// What an aggregate call collects ([`Builder::aggregated`]), and whether it is never NULL: it
@@ -1520,10 +1508,15 @@ impl Builder<'_> {
         let depth = self.stack.len() - 1;
         let inline = crate::infer::windows_inline(expr, &self.stack[depth].windows);
         let (named, expr) = (expr, inline.as_ref().unwrap_or(expr));
+        // EXISTS is true or false whatever its subquery reads, a placeholder or a RETURNING's old and new
+        // rows included, which no probe has.
+        let told = (self.rows.is_some() || contains_param(expr)).then(|| without_exists(expr));
+        let expr = told.as_ref().unwrap_or(expr);
         // A probe binds nothing, so an expression reading a placeholder cannot go in one, nor can one
-        // that calls a function over a window in a place none is written in.
+        // that calls a function over a window in a place none is written in. `x IN (SELECT …)` is true or
+        // false like EXISTS, or NULL.
         if contains_param(expr) || (!self.stack[depth].windows.is_empty() && names_window(expr)) {
-            return Shape::Unknown;
+            return if tests_subquery(expr) { force_nullable(self.leaf(&exists_nothing())) } else { Shape::Unknown };
         }
         // An expression of a query's own outside its aggregates' arguments may aggregate, so it
         // goes in the probe that carries the query's GROUP BY. A bare column is valid without it,
@@ -1563,15 +1556,20 @@ impl Builder<'_> {
             None => (expr.clone(), false),
         };
         // Values whose probes would read the same FROM, narrowed the same way, share one.
-        let probe = match self.drafts.iter().position(|d| d.shares(&wanted)) {
+        let probe = match self.drafts.iter().position(|d| !self.apart && d.shares(&wanted)) {
             Some(i) => i,
             None => self.push_draft(wanted),
         };
         let index = self.drafts[probe].items.len();
         let in_step = self.stack[depth].lockstep && crate::infer::set_calls(&expr, self.trust) > 0;
+        // A column is NULL whole, and what else reads one may hold its NULL inside.
+        let nulled = missing || in_step || self.nulled_by_grouping();
+        if nulled && !matches!(expr.node, Some(NodeEnum::ColumnRef(_))) {
+            self.drafts[probe].unsure.push(index);
+        }
         self.drafts[probe].items.push(expr);
         let shape = Shape::Column { probe, index };
-        if missing || in_step || self.nulled_by_grouping() {
+        if nulled {
             Shape::Nullable(Box::new(shape))
         } else {
             shape
@@ -1874,7 +1872,7 @@ impl Builder<'_> {
         let (from, wider) = if from.is_empty() && !wider.is_empty() { (wider, None) } else { (from, Some(wider)) };
         let wider = wider.filter(|w| w.len() != from.len());
         let inner = inner.filter(|_| wider.is_some());
-        Draft { ctx, row, from, filter, plain, wider, inner, grouped: false, aggregates: false, held: false, home: None, widened: false, items: Vec::new() }
+        Draft { ctx, row, from, filter, plain, wider, inner, grouped: false, aggregates: false, held: false, home: None, widened: false, items: Vec::new(), unsure: Vec::new(), written: Vec::new() }
     }
 
     /// A probe to describe. A statement has as many as the contexts and the whole rows it writes, so
@@ -1983,6 +1981,13 @@ fn stripped_arg(f: &protobuf::FuncCall) -> Option<&Node> {
         [arg] if func_name(f).is_some_and(|n| STRIP_FNS.contains(&n.as_str())) && !f.func_variadic && !matches!(arg.node, Some(NodeEnum::NamedArgExpr(_))) => Some(arg),
         _ => None,
     }
+}
+
+/// Whether an expression is the built-in `to_json(x)` or `to_jsonb(x)`, whose shape is that of `x` as JSON
+/// holds it, where a value of `x`'s own type is one the describe reads.
+fn writes_value(expr: &Node, trust: &Trust) -> bool {
+    let Some(NodeEnum::FuncCall(f)) = expr.node.as_ref() else { return false };
+    f.args.len() == 1 && crate::infer::builtin_name(&f.funcname).is_some_and(|name| ["to_json", "to_jsonb"].contains(&name.as_str()) && trust.builtin(&name))
 }
 
 /// An operator jsonb edits an object by ([`edits`]).
@@ -2280,6 +2285,15 @@ fn one_value(shape: &Shape) -> bool {
     }
 }
 
+/// The probe and the place in it of the one value a shape is, NULL or not.
+fn value_read(shape: &Shape) -> Option<(usize, usize)> {
+    match shape {
+        Shape::Column { probe, index } => Some((*probe, *index)),
+        Shape::Nullable(inner) | Shape::NullWith { shape: inner, .. } => value_read(inner),
+        _ => None,
+    }
+}
+
 /// Whether a shape is a constructor's that is never NULL, an edit of such, or a choice of them that
 /// never is: a CASE's every branch, or one value of a `coalesce`.
 fn never_null(shape: &Shape) -> bool {
@@ -2550,12 +2564,6 @@ struct ResolveCtx<'a> {
     document: bool,
 }
 
-/// Whether a value of the type may be JSON's null: JSON the statement did not build, unless the
-/// JSON Schema a CHECK holds it to refuses null.
-fn may_be_json_null(ty: &Type) -> bool {
-    matches!(&ty.kind, Kind::Json(JsonType { content: None, .. })) && ty.schema().is_none_or(|schema| crate::schema_type::admits(&schema, &Value::Null))
-}
-
 impl ResolveCtx<'_> {
     /// The probe's column a `RowOrValue`'s value reads.
     fn whole_value(&self, value: &Shape) -> Option<&DescribedColumn> {
@@ -2620,7 +2628,7 @@ impl ResolveCtx<'_> {
     /// its own to JSON is read as what the cast writes first, which may be a null. Of an object that
     /// names a key twice, which value it holds turns on which are null, so it is any JSON.
     fn without_nulls(&self, ty: Type, leave: fn(&mut Type)) -> Type {
-        let mut ty = as_json_holds(ty, self.registry);
+        let mut ty = self.registry.through_json_casts(ty);
         leave(&mut ty);
         hide_repeated(&mut ty);
         ty
@@ -2640,7 +2648,7 @@ impl ResolveCtx<'_> {
                 let ty = Type::structure(fields);
                 (if *skips_nulls { self.without_nulls(ty, leave_out) } else { ty }, *non_null)
             }
-            // An object of any keys: a struct of no fields beside them, each value in one slot.
+            // An object of any keys: a map from them, each value in one slot.
             Shape::Record { values, non_null, skips_nulls } => {
                 let (of, values_non_null) = self.node(values, &join(path, "*"), unresolved);
                 if *skips_nulls && always_null(&of) {
@@ -2649,7 +2657,7 @@ impl ResolveCtx<'_> {
                 (reylo_engine_core::shape::record(Slot::new(of, !values_non_null && !skips_nulls)), *non_null)
             }
             // An array that leaves a NULL item out holds none of SQL's, though an item may still be
-            // JSON's `null`, which a document holds as one ([`json_null_slots`]).
+            // JSON's `null`, which a document holds as one ([`may_be_json_null`]).
             Shape::Array { items, non_null, distinct, skips_nulls } => {
                 let (of, items_non_null) = self.node(items, &join(path, "[]"), unresolved);
                 if *skips_nulls && always_null(&of) {
@@ -2661,7 +2669,6 @@ impl ResolveCtx<'_> {
             // fields. Where NULL items are left out and one may be NULL, the places shift:
             // an array of any of the items, as many at most.
             Shape::Tuple { items, non_null, skips_nulls } => {
-                use reylo_engine_core::schema::SchemaOptions;
                 let mut elements: Vec<_> = items.iter().map(|item| {
                     let (ty, present) = self.node(item, &join(path, "[]"), unresolved);
                     Slot::new(ty, !present)
@@ -2676,23 +2683,7 @@ impl ResolveCtx<'_> {
                 if !*skips_nulls || !elements.iter().any(|s| s.nullable) {
                     return (Type::new(Kind::Tuple(TupleType { elements, ..TupleType::default() })), *non_null);
                 }
-                let mut members = Vec::new();
-                for item in elements {
-                    let ty = as_json_holds(item.ty, self.registry);
-                    let bases = self.registry.domain_bases(&ty.names());
-                    let member = ty.renamed(&|name| bases.get(name).cloned()).json_schema(SchemaOptions::in_json(Dialect::Postgres));
-                    if !members.contains(&member) {
-                        members.push(member);
-                    }
-                }
-                let one = if members.iter().any(|m| m.as_object().is_some_and(|o| o.is_empty())) {
-                    serde_json::json!({})
-                } else if members.len() == 1 {
-                    members.remove(0)
-                } else {
-                    serde_json::json!({ "anyOf": members })
-                };
-                (shifting_array(len, one), *non_null)
+                (shifting_array(len, any_of(elements.into_iter().map(|item| item.ty).collect())), *non_null)
             }
             Shape::Column { probe, index } => match self.probes.get(*probe).and_then(|o| o.as_ref()).and_then(|o| Some((o.columns.get(*index)?, o.built.get(*index).and_then(Option::as_ref), o.values.get(*index).and_then(Option::as_deref)))) {
                 // JSON a WITH query or a derived table builds, NULL where the item's row has it so
@@ -2706,13 +2697,10 @@ impl ResolveCtx<'_> {
                     }));
                     (content(built.ty.clone()), built.non_null && !col.nullable)
                 }
-                // A json or jsonb value may be JSON's null (`'null'::jsonb`), which a document holds
-                // as a null, whatever the column's NOT NULL says; at the top it is the column's value.
                 Some((col, None, values)) if col.type_oid != oid::UNKNOWN => {
                     let ty = self.column(col, values);
-                    let json_null = self.document && !path.is_empty() && may_be_json_null(&ty);
                     // A NULL the statement tests is not one is NULL all the same, in no row.
-                    let non_null = !col.nullable && !json_null && !always_null(&ty);
+                    let non_null = !col.nullable && !always_null(&ty);
                     (ty, non_null)
                 }
                 _ => {
@@ -2729,9 +2717,10 @@ impl ResolveCtx<'_> {
                         .map(|(i, col)| {
                             // A field the item builds, a nested array of rows: what it builds, NULL only where that is.
                             let present = outcome.present.as_ref().and_then(|p| p.get(i)).is_none_or(|nullable| *nullable);
-                            if let Some(built) = outcome.built.get(i).and_then(Option::as_ref).filter(|b| !b.ty.is_json()) {
+                            if let Some(built) = outcome.built.get(i).and_then(Option::as_ref) {
                                 // NULL where the item builds it so, or where a join pads the item that holds it.
-                                return Field::new(col.name.clone(), built.ty.clone(), !built.non_null || (col.nullable && present));
+                                let ty = if self.document { content(built.ty.clone()) } else { built.ty.clone() };
+                                return Field::new(col.name.clone(), ty, !built.non_null || (col.nullable && present));
                             }
                             let ty = if col.type_oid == oid::UNKNOWN {
                                 unresolved.push(display_path(&join(path, &col.name)));
@@ -2740,11 +2729,8 @@ impl ResolveCtx<'_> {
                                 self.column(col, outcome.values.get(i).and_then(Option::as_deref))
                             };
                             // A field is as the read with the row there has it: the outer join that
-                            // nulls the object nulls none of a row that exists. In a document, a json
-                            // or jsonb column's JSON null is a null too.
-                            let present = outcome.present.as_ref().and_then(|p| p.get(i)).is_none_or(|nullable| *nullable);
-                            let json_null = self.document && may_be_json_null(&ty);
-                            Field::new(col.name.clone(), ty, (col.nullable && present) || json_null)
+                            // nulls the object nulls none of a row that exists.
+                            Field::new(col.name.clone(), ty, col.nullable && present)
                         })
                         .collect();
                     // An outer join can null the whole row, which is then every column NULL: a
@@ -2829,11 +2815,7 @@ impl ResolveCtx<'_> {
                         unresolved.push(path);
                     }
                 }
-                // A member that claims nothing, any JSON or a value of no known type, holds every other.
-                (match members.iter().position(untyped) {
-                    Some(at) => members.swap_remove(at),
-                    None => reylo_engine_core::shape::one_of(members),
-                }, non_null)
+                (any_of(members), non_null)
             }
             Shape::Param(n) => match self.param_oids.get((*n as usize).saturating_sub(1)) {
                 Some(o) => (self.registry.render(*o), false),
@@ -2859,22 +2841,24 @@ fn always_null(ty: &Type) -> bool {
 /// value of its type may be whatever leaves a null out (`ABSENT ON NULL` returning `json` keeps a
 /// JSON `null`). One that is always null is never there.
 fn leave_out(ty: &mut Type) {
-    // JSON the statement did not build, or a value of no known type, as one a user's cast writes.
-    let may_hold_null = |ty: &Type| ty.is_unknown() || may_be_json_null(ty);
+    if let Kind::Map(map) = &mut ty.kind {
+        if always_null(&map.value.ty) {
+            *ty = Type::structure(Vec::new());
+        } else {
+            map.value.nullable &= may_be_json_null(&map.value.ty);
+        }
+        return;
+    }
     let Kind::Struct(record) = &mut ty.kind else { return };
     // One beside another key of its name may be the value that name holds ([`hide_repeated`]).
     let names: HashSet<String> = record.fields.iter().map(|field| field.name.clone()).collect();
     if names.len() == record.fields.len() {
         record.fields.retain(|field| !always_null(&field.ty));
     }
-    record.extra.take_if(|extra| always_null(&extra.ty));
     for field in &mut record.fields {
-        let null = may_hold_null(&field.ty);
+        let null = may_be_json_null(&field.ty);
         field.optional |= field.nullable || null;
         field.nullable = null;
-    }
-    if let Some(extra) = &mut record.extra {
-        extra.nullable &= may_hold_null(&extra.ty);
     }
 }
 
@@ -2898,11 +2882,10 @@ fn strip(ty: &mut Type) {
     each_slot(ty, &|_, inner| strip(inner));
 }
 
-/// The fields of an object of exactly these keys: a struct with no pattern, no keys beyond them
-/// and none that may be absent.
+/// The fields of an object of exactly these keys: a struct with none that may be absent.
 fn keys(ty: Type) -> Option<Vec<Field>> {
     match ty.kind {
-        Kind::Struct(s) if s.patterns.is_empty() && s.extra.is_none() && s.fields.iter().all(|f| !f.optional) => Some(s.fields),
+        Kind::Struct(s) if s.fields.iter().all(|f| !f.optional) => Some(s.fields),
         _ => None,
     }
 }
@@ -3114,10 +3097,16 @@ fn string_const(node: &Node) -> Option<String> {
 
 /// A default that leaves a `coalesce` over a placeholder the placeholder's type, as JSON writes it:
 /// a NULL or an untyped string, which take that type, and an integer or a boolean, which coalesce
-/// only with a type of their own kind (`int2` widens to `int4`, an integer all the same).
-fn keeps_param_type(node: &Node) -> bool {
+/// only with a type of their own kind. An integer widens an `int2` to `int4`, whose values are still
+/// the `int2`'s where the integer is one.
+fn keeps_param_type(node: &Node, param: Operand) -> bool {
     use protobuf::a_const::Val;
-    matches!(node.node.as_ref(), Some(NodeEnum::AConst(c)) if c.isnull || matches!(c.val, Some(Val::Sval(_) | Val::Ival(_) | Val::Boolval(_))))
+    let Some(NodeEnum::AConst(c)) = node.node.as_ref() else { return false };
+    c.isnull || match &c.val {
+        Some(Val::Ival(i)) => i16::try_from(i.ival).is_ok() || matches!(param, Operand::Param(Some(ty)) if ty != oid::INT2),
+        Some(Val::Sval(_) | Val::Boolval(_)) => true,
+        _ => false,
+    }
 }
 
 /// The expression a SQL/JSON value reads: none for one written `FORMAT JSON`, which parses it as
@@ -3240,6 +3229,32 @@ fn contains_param<T: serde::Serialize>(node: &T) -> bool {
     serde_json::to_value(node).is_ok_and(|v| hunt(&v))
 }
 
+/// `EXISTS (SELECT)`, true or false and reading nothing.
+fn exists_nothing() -> Node {
+    let nothing = Node { node: Some(NodeEnum::SelectStmt(Box::default())) };
+    Node { node: Some(NodeEnum::SubLink(Box::new(protobuf::SubLink { sub_link_type: protobuf::SubLinkType::ExistsSublink as i32, subselect: Some(Box::new(nothing)), location: -1, ..Default::default() }))) }
+}
+
+/// `expr` with each EXISTS outside its other subqueries reading nothing.
+fn without_exists(expr: &Node) -> Node {
+    let mut out = expr.clone();
+    crate::returning::visit(&mut out, &mut |node| {
+        if matches!(node, NodeEnum::SubLink(s) if s.sub_link_type == protobuf::SubLinkType::ExistsSublink as i32) {
+            *node = exists_nothing().node.expect("a subquery");
+        }
+    });
+    out
+}
+
+/// Whether an expression is `x IN (SELECT …)`, or `x op ANY` or `ALL (SELECT …)`, under a NOT or not.
+fn tests_subquery(expr: &Node) -> bool {
+    match expr.node.as_ref() {
+        Some(NodeEnum::BoolExpr(b)) => b.boolop == protobuf::BoolExprType::NotExpr as i32 && b.args.iter().all(tests_subquery),
+        Some(NodeEnum::SubLink(s)) => crate::infer::quantified(s),
+        _ => false,
+    }
+}
+
 /// Whether an expression calls a function over a window by a name, outside its subqueries, whose
 /// windows are their own.
 fn names_window(expr: &Node) -> bool {
@@ -3263,7 +3278,7 @@ mod tests {
 
     fn shapes(sql: &str) -> Plan {
         let columns: Columns = [("users", vec!["id", "email", "name", "doc"]), ("posts", vec!["id", "author_id", "title", "body"]), ("comments", vec!["id", "post_id", "body", "created_at"])].into_iter().collect();
-        plan(sql, Dialect::Postgres, &Trust::default(), &columns, false)
+        plan(sql, Dialect::Postgres, &Trust::default(), &columns, false, false)
     }
 
     #[test]
@@ -3416,7 +3431,7 @@ mod tests {
         // A drafted FROM may hold that query's, whose aggregate the GROUP BY beside it never groups.
         let columns: Columns = [("posts", vec!["id", "author_id", "title", "body"])].into_iter().collect();
         let drafted = Trust { drafted: Some(false), ..Trust::default() };
-        let drafted = plan("SELECT jsonb_build_object('titles', (SELECT jsonb_agg(p.title))) AS o FROM posts p GROUP BY p.author_id", Dialect::Postgres, &drafted, &columns, false);
+        let drafted = plan("SELECT jsonb_build_object('titles', (SELECT jsonb_agg(p.title))) AS o FROM posts p GROUP BY p.author_id", Dialect::Postgres, &drafted, &columns, false, false);
         assert!(matches!(&drafted.columns[0].1, Shape::Object { fields, .. } if matches!(fields[0].1, Shape::Array { non_null: false, .. })), "{:?}", drafted.columns);
     }
 
@@ -3480,6 +3495,16 @@ mod tests {
         // hold, so it has a probe of its own there too.
         let p = shapes("SELECT (SELECT jsonb_build_object('n', count(*), 'sums', jsonb_agg(max(c.id) + p.id) OVER (), 'top', jsonb_agg(max(c.id)) OVER ()) FROM comments c GROUP BY c.post_id LIMIT 1) AS o FROM posts p");
         assert_eq!(p.probes.iter().map(|q| q.sql.as_str()).collect::<Vec<_>>(), ["SELECT count(*) AS a0 FROM comments c GROUP BY c.post_id", "SELECT max(c.id) + p.id AS a0 FROM comments c GROUP BY c.post_id", "SELECT max(c.id) AS a0 FROM comments c"]);
+    }
+
+    /// Beside another's, a value the server refuses costs both their types: apart, each has a probe.
+    #[test]
+    fn values_are_probed_apart_after_a_refusal() {
+        let sql = "SELECT (SELECT jsonb_agg(jsonb_build_object('id', id, 'name', u.name)) FROM comments c) AS j FROM users u";
+        let columns: Columns = [("users", vec!["id", "name"]), ("comments", vec!["id"])].into_iter().collect();
+        let probes = |apart: bool| plan(sql, Dialect::Postgres, &Trust::default(), &columns, false, apart).probes.into_iter().map(|p| p.sql).collect::<Vec<_>>();
+        assert_eq!(probes(false), ["SELECT id AS a0, u.name AS a1 FROM comments c"]);
+        assert_eq!(probes(true), ["SELECT id AS a0 FROM comments c", "SELECT u.name AS a0 FROM comments c"]);
     }
 
     #[test]
@@ -3651,11 +3676,14 @@ mod tests {
         // One that does not aggregate stays on its context's probe, so it costs no probe of its own.
         let q = shapes("SELECT jsonb_build_object('id', u.id, 'name', coalesce(u.name, u.email), 'doc', coalesce(u.doc, '{}')) AS o FROM users u");
         assert_eq!(q.probes.iter().map(|q| q.sql.as_str()).collect::<Vec<_>>(), ["SELECT u.id AS a0, COALESCE(u.name, u.email) AS a1, COALESCE(u.doc, '{}') AS a2 FROM users u"]);
-        // One over an `x` the build cannot explain is unexplained too, and probes nothing.
+        // One over a value `to_jsonb` writes is one value as well.
         let r = shapes("SELECT jsonb_build_object('name', u.name, 'titles', coalesce(to_jsonb(array_agg(p.title)), '[]')) AS o FROM users u JOIN posts p ON p.author_id = u.id GROUP BY u.name");
-        assert_eq!(r.probes.iter().map(|q| q.sql.as_str()).collect::<Vec<_>>(), ["SELECT u.name AS a0 FROM users u JOIN posts p ON p.author_id = u.id"]);
+        assert_eq!(
+            r.probes.iter().map(|q| q.sql.as_str()).collect::<Vec<_>>(),
+            ["SELECT u.name AS a0 FROM users u JOIN posts p ON p.author_id = u.id", "SELECT COALESCE(to_jsonb(array_agg(p.title)), '[]') AS a0 FROM users u JOIN posts p ON p.author_id = u.id GROUP BY u.name"]
+        );
         let Shape::Object { fields, .. } = &r.columns[0].1 else { panic!() };
-        assert_eq!(fields[1].1, Shape::Unknown);
+        assert_eq!(fields[1].1, Shape::Column { probe: 1, index: 0 });
     }
 
     #[test]
@@ -3741,7 +3769,7 @@ mod tests {
             "SELECT to_jsonb(u) AS author FROM unlisted u",
             "SELECT to_jsonb(ctid) AS author FROM users ctid",
         ] {
-            assert!(shapes(sql).columns.is_empty(), "{sql}");
+            assert!(shapes(sql).columns.iter().all(|(_, shape)| value_read(shape).is_some()), "{sql}");
         }
         assert_eq!(probes_ahead("SELECT to_jsonb(u) AS author FROM unlisted u")[0].sql, "SELECT u.* FROM unlisted u");
         // A bare name of an item whose row is of no type the catalog has, a derived table's or a
@@ -3793,7 +3821,7 @@ mod tests {
         assert!(!whole("SELECT to_jsonb(p) AS o FROM posts p"));
         // A user's function of an aggregate's name is not one.
         let trust = Trust { shadowed: ["count".to_string()].into_iter().collect(), ..Trust::default() };
-        let p = plan("SELECT json_build_object('n', (SELECT count(*) FROM posts)) AS o FROM users u", Dialect::Postgres, &trust, &Columns::default(), false);
+        let p = plan("SELECT json_build_object('n', (SELECT count(*) FROM posts)) AS o FROM users u", Dialect::Postgres, &trust, &Columns::default(), false, false);
         let Shape::Object { fields, .. } = &p.columns[0].1 else { panic!() };
         assert!(matches!(fields[0].1, Shape::Nullable(_)));
     }
@@ -3952,15 +3980,15 @@ mod tests {
             "SELECT jsonb_agg_strict(u.name) AS o FROM users u",
             "SELECT jsonb_object_agg(u.id, u.name) AS o FROM users u",
         ] {
-            assert!(leaf(&plan(sql, Dialect::Postgres, &trust, &columns, false)), "{sql}");
+            assert!(leaf(&plan(sql, Dialect::Postgres, &trust, &columns, false, false)), "{sql}");
         }
         // SQL/JSON's aggregate is the built-in by its oid, whatever a user defined of its name.
         for sql in ["SELECT JSON_ARRAYAGG(u.name) AS o FROM users u", "SELECT JSON_ARRAYAGG(u.name NULL ON NULL RETURNING jsonb) AS o FROM users u"] {
-            assert!(matches!(plan(sql, Dialect::Postgres, &trust, &columns, false).columns[0].1, Shape::Array { .. }), "{sql}");
+            assert!(matches!(plan(sql, Dialect::Postgres, &trust, &columns, false, false).columns[0].1, Shape::Array { .. }), "{sql}");
         }
         assert!(crate::infer::postgres_function_names().contains(&"jsonb_agg_strict"));
         // The subquery is one row by an aggregate only where the name is the built-in's.
-        let p = plan("SELECT json_build_object('o', (SELECT coalesce(json_agg(u.name), '[]') FROM users u)) AS o", Dialect::Postgres, &trust, &columns, false);
+        let p = plan("SELECT json_build_object('o', (SELECT coalesce(json_agg(u.name), '[]') FROM users u)) AS o", Dialect::Postgres, &trust, &columns, false, false);
         assert!(matches!(&p.columns[0].1, Shape::Object { fields, .. } if matches!(fields[0].1, Shape::Nullable(_))), "{:?}", p.columns);
         assert!(crate::infer::postgres_function_names().contains(&"jsonb_build_object"));
         // So is a cast to a type of JSON's name in another schema: what it holds is that type's.
@@ -3993,8 +4021,8 @@ mod tests {
         assert_eq!(fields(&i), [nullable(Shape::Column { probe: 0, index: 0 }), Shape::Column { probe: 0, index: 1 }, nullable(Shape::Row { probe: 1 }), nullable(Shape::Column { probe: 0, index: 2 })]);
         // A bare name is a column before it is a row: `doc` is a column of `users`.
         let c = shapes("UPDATE users SET name = 'x' RETURNING WITH (OLD AS doc) jsonb_build_object('row', to_jsonb(doc), 'was', doc.name) AS change");
-        assert_eq!(fields(&c), [Shape::Unknown, Shape::Column { probe: 0, index: 0 }]);
-        assert_eq!(c.probes[0].sql, "SELECT users.name AS a0 FROM users");
+        assert_eq!(fields(&c), [Shape::Column { probe: 0, index: 0 }, Shape::Column { probe: 0, index: 1 }]);
+        assert_eq!(c.probes[0].sql, "SELECT doc AS a0, users.name AS a1 FROM users");
         // A relation of the name is the one read, the target's own alias and a subquery's FROM item.
         let named = shapes("DELETE FROM users AS new WHERE id = 1 RETURNING jsonb_build_object('name', new.name, 'row', to_jsonb(new)) AS gone");
         assert_eq!(named.probes.iter().map(|p| p.sql.as_str()).collect::<Vec<_>>(), ["SELECT new.name AS a0 FROM users new", "SELECT new.* FROM users new"]);
@@ -4320,9 +4348,9 @@ mod tests {
 
     /// A value the database wrote into the JSON document is still the column's own type here; how
     /// it is spelled inside JSON (an `int8` or a `numeric` as a JSON number, a `bytea` as `\x…`
-    /// hex) is the renderer's rule, which `Type::json_schema` in `schema.rs` states and its tests pin.
+    /// hex) is its reader's to know.
     #[test]
-    fn a_leaf_inside_a_constructor_takes_the_databases_json_spelling() {
+    fn a_leaf_inside_a_constructor_has_its_columns_type() {
         let registry = TypeRegistry::with_builtins();
         let p = shapes("SELECT jsonb_build_object('n', c.n, 'amount', c.amount, 'blob', c.blob) AS x FROM c");
         let outcome = Outcome {
@@ -4449,17 +4477,15 @@ mod tests {
 
     #[test]
     fn an_object_aggregate_resolves_to_its_values_under_any_key() {
-        use crate::types::StructType;
         let registry = TypeRegistry::with_builtins();
         let p = shapes("SELECT jsonb_object_agg(u.id, u.doc) AS t, jsonb_object_agg(u.id, u.name) AS n FROM users u GROUP BY u.email");
         let outcome = Outcome { columns: vec![column("a0", oid::JSONB, "jsonb", false), column("a1", oid::TEXT, "text", false)], outer_join: false, present: None, built: vec![None, None], values: Vec::new() };
         let extra = |shape: &Shape| {
             let r = resolve(shape, &[Some(outcome.clone())], &registry, &[]);
             assert!(r.non_null);
-            let Kind::Json(JsonType { content: Some(content), .. }) = r.ty.kind else { panic!("{:?}", r.ty) };
-            let Kind::Struct(StructType { fields, patterns, extra: Some(extra) }) = content.ty.kind else { panic!("{:?}", content.ty) };
-            assert!(fields.is_empty() && patterns.is_empty());
-            *extra
+            let Kind::Map(map) = content(reylo_engine_core::shape::settled(r.ty)).kind else { panic!("no map") };
+            assert!(!map.key.nullable && matches!(map.key.ty.kind, Kind::String(_)));
+            *map.value
         };
         // A jsonb value its column keeps NOT NULL may still be JSON's null, as a document holds it.
         assert!(extra(&p.columns[0].1).nullable);
@@ -4476,8 +4502,7 @@ mod tests {
         let element = |shape: &Shape| {
             let r = resolve(shape, &[Some(outcome.clone())], &registry, &[]);
             assert!(r.non_null);
-            let Kind::Json(JsonType { content: Some(content), .. }) = r.ty.kind else { panic!("{:?}", r.ty) };
-            let Kind::Array(array) = content.ty.kind else { panic!("{:?}", content.ty) };
+            let Kind::Array(array) = content(reylo_engine_core::shape::settled(r.ty)).kind else { panic!("no array") };
             *array.element
         };
         // A NULL name is left out.
@@ -4502,7 +4527,7 @@ mod tests {
     /// The shapes with the statement's edits of objects read ([`holds_edit`]).
     fn edited(sql: &str) -> Plan {
         let columns: Columns = [("users", vec!["id", "email", "name", "doc"]), ("posts", vec!["id", "author_id", "title", "body"])].into_iter().collect();
-        plan(sql, Dialect::Postgres, &Trust::default(), &columns, true)
+        plan(sql, Dialect::Postgres, &Trust::default(), &columns, true, false)
     }
 
     #[test]
@@ -4579,7 +4604,7 @@ mod tests {
             ("to_jsonb", "SELECT to_jsonb(u) - 'doc' AS o FROM users u"),
         ] {
             let trust = Trust { shadowed: [name.to_string()].into_iter().collect(), ..Trust::default() };
-            let p = plan(sql, Dialect::Postgres, &trust, &columns, true);
+            let p = plan(sql, Dialect::Postgres, &trust, &columns, true, false);
             assert!(p.columns.is_empty(), "{name}: {sql}: {:?}", p.columns);
         }
         // An edit is a value a choice may take, where the edits are read.
@@ -4633,14 +4658,14 @@ mod tests {
         assert_eq!(refined(&known, &record(Slot::non_null(text))), known);
         let tuple = |a, b| Type::new(Kind::Tuple(TupleType { elements: vec![Slot::non_null(a), Slot::non_null(b)], ..TupleType::default() }));
         let fixed = tuple(int.clone(), int.clone());
-        let any = shifting_array(2, serde_json::json!({}));
-        let strings = shifting_array(2, serde_json::json!({ "type": "string" }));
+        let any = shifting_array(2, Type::json());
+        let strings = shifting_array(2, Type::string());
         assert_eq!(refined(&any, &fixed), fixed);
-        assert_eq!(refined(&any, &built(&fixed)), built(&fixed));
+        assert_eq!(refined(&built(&any), &built(&fixed)), built(&fixed));
         assert_eq!(refined(&any, &strings), strings);
         assert_eq!(refined(&any, &any), any);
         assert_eq!(refined(&strings, &any), strings);
-        assert_eq!(refined(&shifting_array(1, serde_json::json!({})), &strings), shifting_array(1, serde_json::json!({})));
+        assert_eq!(refined(&shifting_array(1, Type::json()), &strings), shifting_array(1, Type::json()));
         assert_eq!(refined(&strings, &fixed), strings);
         assert_eq!(refined(&fixed, &any), fixed);
         // One of several documents is filled where that loses nothing of any of them, two an edit in
@@ -4652,6 +4677,13 @@ mod tests {
         assert_eq!(refined(&any, &either(&first, &second)), either(&first, &second));
         assert_eq!(refined(&either(&any, &other), &Type::union(vec![first.clone(), second.clone(), other.clone()])), Type::union(vec![first.clone(), second.clone(), other.clone()]));
         assert_eq!(refined(&either(&first, &other), &either(&any, &other)), either(&first, &other));
+        // JSON of no shape is one of the several until an edit types it, and the one type both then are.
+        let beside = any_of(vec![first.clone(), Type::unknown(), Type::json().named("jsonb")]);
+        assert_eq!(beside, either(&first, &Type::json()));
+        assert_eq!(refined(&beside, &either(&first, &second)), either(&first, &second));
+        assert_eq!(refined(&beside, &first), first);
+        assert_eq!(refined(&beside, &Type::json()), beside);
+        assert_eq!(any_of(vec![Type::unknown(), Type::json()]), Type::unknown());
         let lost = structure(&[("other", Type::json(), false)]);
         assert_eq!(refined(&either(&any, &other), &either(&first, &lost)), either(&any, &other));
         assert_eq!(refined(&tuple(known.clone(), was_values), &tuple(Type::json(), now_values.clone())), tuple(known, now_values));
@@ -4659,7 +4691,6 @@ mod tests {
 
     #[test]
     fn an_edited_object_holds_the_keys_its_operator_leaves() {
-        use crate::types::StructType;
         let registry = TypeRegistry::with_builtins();
         let outcome = |columns: Vec<DescribedColumn>, outer_join: bool| Some(Outcome { columns, outer_join, present: None, built: Vec::new(), values: Vec::new() });
         let row = |nullable: bool| outcome(vec![column("id", oid::INT8, "int8", nullable), column("name", oid::TEXT, "text", true), column("doc", oid::INT4, "int4", nullable)], nullable);
@@ -4675,7 +4706,7 @@ mod tests {
         assert!(!r.non_null);
         // An operand that resolves to no object of known keys leaves the whole the jsonb it is: a
         // function's one value, and an object of more keys than its fields or one that may lack one.
-        let jsonb = |r: &Resolved| matches!(r.ty.kind, Kind::Json(JsonType { content: None, .. }));
+        let jsonb = |r: &Resolved| matches!(r.ty.kind, Kind::Json(_));
         let value = Shape::Without { object: Box::new(Shape::RowOrValue { row: Some(0), value: Box::new(Shape::Nullable(Box::new(Shape::Column { probe: 1, index: 0 }))) }), key: "a".into() };
         let r = resolve(&value, &[row(false), outcome(vec![column("coalesce", oid::INT4, "int4", true)], false)], &registry, &[]);
         assert!(jsonb(&r) && !r.non_null, "{:?}", r.ty);
@@ -4686,10 +4717,9 @@ mod tests {
         assert!(jsonb(&left("name")) && left("name").non_null);
         assert_eq!(left("id").ty.short(), "json { name: text(¬NUL) }");
         let inside = Shape::Without { object: Box::new(Shape::Object { fields: vec![("s".into(), Shape::Row { probe: 0 })], non_null: true, skips_nulls: false }), key: "k".into() };
-        assert_eq!(resolve(&inside, &[joined()], &registry, &[]).ty.short(), "json { s: json? }");
+        assert_eq!(resolve(&inside, &[joined()], &registry, &[]).ty.short(), "json { s: json }");
         let field = |optional: bool| Field { optional, ..Field::new("a", Type::json(), false) };
-        let open = Type::new(Kind::Struct(StructType { fields: vec![field(false)], patterns: Vec::new(), extra: Some(Box::new(Slot::non_null(Type::json()))) }));
-        assert!(keys(open).is_none() && keys(Type::structure(vec![field(true)])).is_none() && keys(Type::structure(vec![field(false)])).is_some());
+        assert!(keys(Type::structure(vec![field(true)])).is_none() && keys(Type::structure(vec![field(false)])).is_some());
     }
 
     #[test]
@@ -4758,7 +4788,7 @@ mod tests {
         // A name a user has also defined may be theirs.
         let trust = Trust { shadowed: ["jsonb_strip_nulls".to_string()].into_iter().collect(), ..Trust::default() };
         let columns: Columns = [("users", vec!["id", "name"])].into_iter().collect();
-        assert!(plan("SELECT jsonb_strip_nulls(jsonb_build_object('id', u.id)) AS o FROM users u", Dialect::Postgres, &trust, &columns, false).columns.is_empty());
+        assert!(plan("SELECT jsonb_strip_nulls(jsonb_build_object('id', u.id)) AS o FROM users u", Dialect::Postgres, &trust, &columns, false, false).columns.is_empty());
     }
 
     #[test]
@@ -4783,7 +4813,7 @@ mod tests {
             read("SELECT jsonb_strip_nulls(jsonb_build_object('in', jsonb_build_object('name', u.name), 'list', jsonb_build_array(u.name, jsonb_build_object('name', u.name)))) AS o FROM users u", names(3)).0,
             "json { in: { name?: text(¬NUL) }, list: (text(¬NUL)?, { name?: text(¬NUL) }) }"
         );
-        assert_eq!(read("SELECT jsonb_strip_nulls(jsonb_object_agg(u.id, u.name)) AS o FROM users u", names(1)).0, "json { *: text(¬NUL) }");
+        assert_eq!(read("SELECT jsonb_strip_nulls(jsonb_object_agg(u.id, u.name)) AS o FROM users u", names(1)).0, "json map(string => text(¬NUL))");
         assert_eq!(read("SELECT jsonb_strip_nulls(to_jsonb(u) - 'doc') AS o FROM users u", vec![column("id", oid::UUID, "uuid", false), column("name", oid::TEXT, "text", true), column("doc", oid::TEXT, "text", true)]).0, "json { id: uuid, name?: text(¬NUL) }");
         // Two values that differed by such a key alone are alike without it: the items of a DISTINCT
         // array, and the alternatives of a CASE.
@@ -4827,6 +4857,6 @@ mod tests {
         // Which of two values under one key is kept turns on which are null, so that object is any
         // JSON, and no error.
         assert_eq!(read("SELECT JSON_OBJECT('k': u.id, 'k': u.name ABSENT ON NULL) AS o FROM users u", names(2)), ("json".to_string(), true));
-        assert_eq!(read("SELECT jsonb_strip_nulls(jsonb_build_object('id', u.id, 'in', jsonb_build_object('k', u.name, 'k', u.id))) AS o FROM users u", names(3)).0, "json { id?: text(¬NUL), in: json? }");
+        assert_eq!(read("SELECT jsonb_strip_nulls(jsonb_build_object('id', u.id, 'in', jsonb_build_object('k', u.name, 'k', u.id))) AS o FROM users u", names(3)).0, "json { id?: text(¬NUL), in: json }");
     }
 }

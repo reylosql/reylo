@@ -1,0 +1,5 @@
+returned.sql: one (id: int8) -> { event: jsonb map(string => json?)? }
+returned_all.sql: one (id: int8) -> { events: jsonb map(string => json?)?[]?, nested: jsonb { events: map(string => json?)?[]? } }
+returned_json.sql: one (id: int8) -> { event: json?, again: json map(string => json?)? }
+returned_nested.sql: at_most_one (id: int8) -> { doc: jsonb { event: map(string => json?)?, id: int8 } }
+vectors.sql: one () -> { doc: jsonb { keys: json?, types: json?, tid: tid }, alone: json }

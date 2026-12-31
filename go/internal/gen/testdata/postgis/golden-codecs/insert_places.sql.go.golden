@@ -4,13 +4,14 @@ package db
 
 import (
 	"context"
+	"slices"
 
 	"github.com/jackc/pgx/v5"
 	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/twpayne/go-geom"
 )
 
-const insertPlacesSQL = `insert into places ("id", "name", "spot", "area", "stops") SELECT "places"."id", "places"."name", "places"."spot", "places"."area", "places"."stops" FROM ROWS FROM (json_to_recordset($1::json) AS ("id" bigint, "name" text, "spot" geometry(Point,4326), "area" geography(Polygon,4326), "stops" geometry(Point,4326)[])) WITH ORDINALITY AS "places"("id", "name", "spot", "area", "stops", "reylo.n") ORDER BY "places"."reylo.n"`
+const insertPlacesSQL = `insert into places ("id", "name", "spot", "area", "stops") SELECT CASE WHEN ROW("places"."id") IS NOT NULL THEN "places"."id" WHEN pg_catalog.concat('null for a not null member of :places')::boolean THEN NULL END, CASE WHEN ROW("places"."name") IS NOT NULL THEN "places"."name" WHEN pg_catalog.concat('null for a not null member of :places')::boolean THEN NULL END, CASE WHEN ROW("places"."spot") IS NOT NULL THEN "places"."spot" WHEN pg_catalog.concat('null for a not null member of :places')::boolean THEN NULL END, "places"."area", CASE WHEN ROW("places"."stops") IS NOT NULL THEN "places"."stops" WHEN pg_catalog.concat('null for a not null member of :places')::boolean THEN NULL END FROM ROWS FROM (json_to_recordset($1::json) AS ("id" bigint, "name" text, "spot" geometry(Point,4326), "area" geography(Polygon,4326), "stops" geometry(Point,4326)[])) WITH ORDINALITY AS "places"("id", "name", "spot", "area", "stops", "reylo.n") ORDER BY "places"."reylo.n"`
 
 // InsertPlacesQuery is the statement in insert_places.sql, with its parameters.
 type InsertPlacesQuery struct {
@@ -32,13 +33,13 @@ func (r InsertPlacesPlace) reyloMembers() []reyloMember {
 		{name: "name", value: r.Name},
 		{name: "spot", value: reyloArg(r.Spot, reyloWriteGeom)},
 		{name: "area", value: reyloArg(r.Area, reyloWriteGeom), null: true},
-		{name: "stops", value: reyloArg(reyloOrEmpty(r.Stops), reyloWriteColons(reyloWriteGeom))},
+		{name: "stops", value: reyloNoNulls(slices.IndexFunc(r.Stops, func(v geom.T) bool { return reyloIsNil(v) }), reyloArg(reyloOrEmpty(r.Stops), reyloWriteJoined(":", reyloWriteGeom)))},
 	}
 }
 
 // Run runs the statement and returns the number of rows it changed.
 func (q InsertPlacesQuery) Run(ctx context.Context, db DBTX) (int64, error) {
-	tag, err := db.Exec(ctx, insertPlacesSQL, reyloRowsArg("insert_places.sql: parameter :places", reyloOrEmpty(q.Places), false))
+	tag, err := db.Exec(ctx, insertPlacesSQL, reyloNamed("insert_places.sql: parameter :places", reyloRowsArg(reyloOrEmpty(q.Places), false)))
 	if err != nil {
 		return 0, err
 	}
@@ -49,7 +50,7 @@ func (q InsertPlacesQuery) Run(ctx context.Context, db DBTX) (int64, error) {
 // the parameters as it sends the batch, so change nothing they point to before then.
 func (q InsertPlacesQuery) Queue(b *pgx.Batch) *Queued[int64] {
 	r := new(Queued[int64])
-	b.Queue(insertPlacesSQL, reyloRowsArg("insert_places.sql: parameter :places", reyloOrEmpty(q.Places), false)).Exec(func(tag pgconn.CommandTag) error {
+	b.Queue(insertPlacesSQL, reyloNamed("insert_places.sql: parameter :places", reyloRowsArg(reyloOrEmpty(q.Places), false))).Exec(func(tag pgconn.CommandTag) error {
 		r.value, r.done = tag.RowsAffected(), true
 		return nil
 	})

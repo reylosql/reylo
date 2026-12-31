@@ -1,0 +1,1 @@
+select u.id, c.posts from users u left join lateral (select json_arrayagg(json_object('id', p.id, 'score', p.score)) as posts from (select id, score from posts where user_id = u.id order by created_at desc limit 2) p) c on true

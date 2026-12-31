@@ -5,10 +5,10 @@
 //! each other.
 
 use crate::ts_module::{
-    compiled_text, element_kind, json_plan_codecs, literal, module_codecs, module_inputs, module_libraries, module_non_finite, plan_holds_decimal, row_source,
+    compiled_text, element_kind, json_plan_codecs, plan_columns, literal, module_codecs, module_inputs, module_libraries, module_non_finite, reads_exactly, row_source,
     whole_array_kind, ModuleInput,
 };
-use crate::typescript::{bare_name, column_kind, geometric, holds_whole_arrays, is_mysql_set, is_row_kind, is_true, items, js_string, kind, label};
+use crate::typescript::{bare_name, column_kind, holds_whole_arrays, is_mysql_set, is_row_kind, is_true, items, js_string, kind};
 use reylo_engine_core::api::utf16_offset;
 use reylo_engine_core::dialect::Dialect;
 use serde_json::{json, Value};
@@ -108,8 +108,25 @@ fn reader(p: &mut Pieces<'_>, m: &ModuleInput<'_>, column: &Value, plan: &Value)
     }
 }
 
+/// The reader of a Postgres scalar's text; none where the text is the value.
+fn scalar_reader(kind: &str) -> Option<&'static str> {
+    Some(match kind {
+        "bool" => "readBool",
+        "int" | "float" => "readNumber",
+        "int8" => "readInt8",
+        "date" => "readDate",
+        "timestamp" => "readTimestamp",
+        "timestamptz" => "readTimestamptz",
+        "interval" => "readInterval",
+        "json" => "readJson",
+        "bytes" => "readBytes",
+        "vector" => "readVector",
+        _ => return None,
+    })
+}
+
 fn postgres_reader(p: &mut Pieces<'_>, m: &ModuleInput<'_>, k: &str, delimiter: Option<&Value>, plan: &Value) -> Option<String> {
-    let exact = plan_holds_decimal(plan);
+    let exact = reads_exactly(k, plan);
     let element = element_kind(k);
     let delim = string_or_none(delimiter);
     if is_rare_kind(element) || whole_array_kind(element).is_some() {
@@ -120,17 +137,7 @@ fn postgres_reader(p: &mut Pieces<'_>, m: &ModuleInput<'_>, k: &str, delimiter: 
     }
     let scalar = match element {
         "json" if exact => Some("readExactJson"),
-        "bool" => Some("readBool"),
-        "int" | "float" => Some("readNumber"),
-        "int8" => Some("readInt8"),
-        "date" => Some("readDate"),
-        "timestamp" => Some("readTimestamp"),
-        "timestamptz" => Some("readTimestamptz"),
-        "interval" => Some("readInterval"),
-        "json" => Some("readJson"),
-        "bytes" => Some("readBytes"),
-        "vector" => Some("readVector"),
-        _ => None,
+        element => scalar_reader(element),
     }
     .map(|name| p.name(name));
     if element == k {
@@ -149,16 +156,44 @@ fn postgres_reader(p: &mut Pieces<'_>, m: &ModuleInput<'_>, k: &str, delimiter: 
     Some(p.call("arrayReader", &[or_none(scalar), delim, depth]))
 }
 
+/// The reader of a kind's text inside a document (src/resolve-*.ts, `inside`); none where the text is
+/// the value.
+fn inside(p: &mut Pieces<'_>, dialect: Dialect, kind: &str) -> Option<String> {
+    match (dialect, kind) {
+        (Dialect::Mysql, "bytes") => Some(p.name("mysqlReadWrittenBytes")),
+        (Dialect::Mysql, "bool") => Some(p.name("mysqlReadWrittenBit")),
+        (Dialect::Mysql, "timestamp") => Some(p.name("mysqlReadWrittenTimestamp")),
+        (Dialect::Mysql, "time") => Some(p.name("mysqlReadWrittenTime")),
+        (Dialect::Mysql, "set") => Some(p.name("mysqlReadSet")),
+        (Dialect::Mysql, "enum") => Some(p.name("mysqlReadLabel")),
+        (Dialect::Sqlite, "bool") => Some(p.name("sqliteReadTruth")),
+        (Dialect::Sqlserver, "bytes") => Some(p.name("mssqlReadWrittenBytes")),
+        (Dialect::Sqlserver, "timestamp" | "timestamptz" | "time") => Some(p.name("mssqlReadWrittenTime")),
+        (Dialect::Postgres, kind) if is_rare_kind(kind) => Some(p.call("kindReader", &[js_string(kind)])),
+        (Dialect::Postgres, kind) => scalar_reader(kind).map(|name| p.name(name)),
+        _ => None,
+    }
+}
+
 /// `read` with what the project's codecs and its document's numbers put around it.
-fn wrapped(p: &mut Pieces<'_>, k: &str, read: Option<String>, plan: &Value, codec: Option<&Value>, libraries: &str) -> Option<String> {
+fn wrapped(p: &mut Pieces<'_>, m: &ModuleInput<'_>, k: &str, read: Option<String>, plan: &Value, codec: Option<&Value>, libraries: &str) -> Option<String> {
     let mut read = read;
     if !plan.is_null() {
-        let inner = if k == "json" && plan_holds_decimal(plan) { p.name("readExactJson") } else { read.unwrap_or_else(|| "(v) => v".into()) };
+        let inner = if k == "json" && reads_exactly(k, plan) { p.name("readExactJson") } else { read.unwrap_or_else(|| "(v) => v".into()) };
         let mut codecs = Vec::new();
         json_plan_codecs(plan, &mut codecs);
         // A tuple a schema describes, beside a SQL array, is told from it by that schema.
         let matches = if holds(plan, &|key, _| key == "nested") { p.name("describes") } else { NONE.into() };
-        read = Some(if codecs.is_empty() { p.call("numbersReader", &[inner, literal(plan), matches]) } else { p.call("codedNumbersReader", &[inner, literal(plan), libraries.into(), matches]) });
+        let columns = plan_columns(plan);
+        read = Some(if !columns.is_empty() {
+            let readers: Vec<String> = columns.into_iter().filter_map(|kind| Some(format!("{}: {}", js_string(kind), inside(p, m.dialect, kind)?))).collect();
+            let readers = if readers.is_empty() { "{}".into() } else { format!("{{ {} }}", readers.join(", ")) };
+            p.call("columnNumbersReader", &[inner, literal(plan), readers, libraries.into(), matches])
+        } else if codecs.is_empty() {
+            p.call("numbersReader", &[inner, literal(plan), matches])
+        } else {
+            p.call("codedNumbersReader", &[inner, literal(plan), libraries.into(), matches])
+        });
     }
     match codec {
         Some(codec) => Some(p.call("codedReader", &[or_none(read), literal(codec), libraries.into()])),
@@ -251,7 +286,7 @@ fn writer(p: &mut Pieces<'_>, dialect: Dialect, input: &Value) -> Option<String>
         return json_writer(p, dialect);
     }
     match dialect {
-        Dialect::Postgres => ordered(p, t, |p, source| postgres_writer(p, t, source, k, input.get("delimiter"))),
+        Dialect::Postgres => postgres_writer(p, t, k, input.get("delimiter")),
         Dialect::Mysql => Some(mysql_writer(p, t, k)),
         Dialect::Sqlite => Some(p.name(match k {
             "bytes" => "writeBytes",
@@ -272,31 +307,26 @@ fn writer(p: &mut Pieces<'_>, dialect: Dialect, input: &Value) -> Option<String>
     }
 }
 
-/// The writer of a parameter's type `t`, which the module writes as `source` (`ordered`).
-fn postgres_writer(p: &mut Pieces<'_>, t: &Value, source: String, k: &str, delimiter: Option<&Value>) -> Option<String> {
+fn postgres_writer(p: &mut Pieces<'_>, t: &Value, k: &str, delimiter: Option<&Value>) -> Option<String> {
     if kind(t) != "array" || !k.ends_with("[]") {
-        return postgres_scalar_writer(p, t, source, k);
+        return postgres_scalar_writer(p, t, k);
     }
     let delim = string_or_none(delimiter);
-    let named = holds_row(t);
-    let element = |of: &str, inner: &Value| if named { format!("{of}.element.type") } else { literal(inner) };
     if holds_whole_arrays(t) {
-        return Some(p.call("wholeArrayWriter", &[element(&source, &t["element"]["type"]), delim]));
+        return Some(p.call("wholeArrayWriter", &[literal(&t["element"]["type"]), delim]));
     }
     let mut inner = t;
-    let mut at = source.clone();
     let mut rest = k;
     while let Some(shorter) = rest.strip_suffix("[]") {
         rest = shorter;
         if kind(inner) == "array" {
             inner = &inner["element"]["type"];
-            at = element(&at, inner);
         }
     }
     if kind(inner) == "never" {
-        return Some(p.call("literalWriter", &[source]));
+        return Some(p.call("literalWriter", &[literal(t)]));
     }
-    let scalar = postgres_scalar_writer(p, inner, at, rest);
+    let scalar = postgres_scalar_writer(p, inner, rest);
     // An element that is a JavaScript array itself is told from a level of the array by its kind.
     let own = matches!(rest, "json" | "vector" | "lseg" | "polygon") || rest.starts_with("multirange:");
     let element = if own { js_string(rest) } else { NONE.into() };
@@ -304,7 +334,7 @@ fn postgres_writer(p: &mut Pieces<'_>, t: &Value, source: String, k: &str, delim
     Some(p.call("arrayWriter", &[or_none(scalar), delim, element]))
 }
 
-fn postgres_scalar_writer(p: &mut Pieces<'_>, t: &Value, source: String, k: &str) -> Option<String> {
+fn postgres_scalar_writer(p: &mut Pieces<'_>, t: &Value, k: &str) -> Option<String> {
     if kind(t) == "json" {
         return Some(p.name("writeJsonText"));
     }
@@ -318,7 +348,7 @@ fn postgres_scalar_writer(p: &mut Pieces<'_>, t: &Value, source: String, k: &str
         "interval" => p.name("writeInterval"),
         "decimal" if kind(t) == "decimal" && !(is_true(&t["nan"]) && is_true(&t["infinity"])) => p.call("numericWriter", &[is_true(&t["nan"]).to_string()]),
         "float" | "unknown" => p.name("writeFloat"),
-        _ if is_rare_kind(k) => p.call("literalWriter", &[source]),
+        _ if is_rare_kind(k) => p.call("literalWriter", &[literal(t)]),
         _ => return None,
     })
 }
@@ -342,7 +372,11 @@ fn mysql_writer(p: &mut Pieces<'_>, t: &Value, k: &str) -> String {
         "date" | "timestamp" => p.name("writeWallClock"),
         "bytes" => p.name("writeBytes"),
         "unknown" => p.name("mysqlWriteAny"),
-        _ => p.name("mysqlWriteValue"),
+        _ => p.name(match kind(t) {
+            "decimal" => "mysqlWriteDecimal",
+            "duration" => "mysqlWriteTime",
+            _ => "mysqlWriteValue",
+        }),
     }
 }
 
@@ -394,7 +428,7 @@ fn own_check(p: &mut Pieces<'_>, t: &Value, dialect: Dialect) -> Option<String> 
         "integer" if dialect == Dialect::Sqlite || !t["bits"].is_null() => "checkInteger",
         _ => match column_kind(t, dialect).as_str() {
             "float" => "checkFloat",
-            "decimal" => "checkDecimal",
+            "decimal" | "money" => "checkDecimal",
             "bool" => "checkBoolean",
             "text" if kind(t) == "string" => "checkText",
             "timestamptz" => "checkInstant",
@@ -462,8 +496,7 @@ fn param(p: &mut Pieces<'_>, m: &ModuleInput<'_>, name: &str, input: Option<&Val
     if let Some(members) = input.get("members") {
         let json = if m.dialect == Dialect::Postgres { or_none(json_writer(p, m.dialect)) } else { NONE.into() };
         let checks = member_checks(p, t, members, m.dialect);
-        let rows = |p: &mut Pieces<'_>, t: String| p.call("rowsWriter", &[dialect.clone(), t, literal(members), checks, json, or_none(structured)]);
-        write = if m.dialect == Dialect::Postgres { ordered(p, t, |p, t| Some(rows(p, t))) } else { Some(rows(p, literal(t))) };
+        write = Some(p.call("rowsWriter", &[dialect.clone(), literal(t), literal(members), checks, json, or_none(structured)]));
     } else {
         write = writer(p, m.dialect, input);
         if let Some(cast) = input.get("cast").and_then(Value::as_str) {
@@ -497,26 +530,6 @@ fn holds_money(t: &Value) -> bool {
     }
 }
 
-/// Whether a value of `t` holds a Postgres row value, whose text names no field.
-fn holds_row(t: &Value) -> bool {
-    match kind(t) {
-        "struct" => geometric(t).is_none() && (label(t).is_some() || items(&t["fields"]).iter().any(|f| holds_row(&f["type"]))),
-        "array" => holds_row(&t["element"]["type"]),
-        "range" | "multirange" => holds_row(&t["subtype"]),
-        _ => false,
-    }
-}
-
-/// The writer `make` gives of a Postgres parameter's type `t` as the module writes it: its literal,
-/// or `type` where it holds a row value, whose fields the live database orders (src/row-order.ts, `orderedWriter`).
-fn ordered<'a>(p: &mut Pieces<'a>, t: &Value, make: impl FnOnce(&mut Pieces<'a>, String) -> Option<String>) -> Option<String> {
-    if !holds_row(t) {
-        return make(p, literal(t));
-    }
-    let write = make(p, "type".into())?;
-    Some(p.call("orderedWriter", &[literal(t), format!("(type) => {write}")]))
-}
-
 /// A SQL Server placeholder's declaration (src/drivers-sqlserver.ts, `Declared`), from the type the analysis deduced for it.
 fn declared(input: &Value) -> Option<String> {
     let t = &input["type"];
@@ -537,8 +550,12 @@ fn declared(input: &Value) -> Option<String> {
     let one = json!([name]);
     Some(
         match name.as_str() {
-            "decimal" | "numeric" => json!([name, t["precision"].as_u64().unwrap_or(18), t["max_scale"].as_u64().unwrap_or(0)]),
-            "time" | "datetime2" | "datetimeoffset" => json!([name, scale()]),
+            "decimal" | "numeric" => t["precision"].as_u64().map_or_else(|| json!([name]), |precision| json!([name, precision, t["max_scale"].as_u64().unwrap_or(0)])),
+            // A time held to its type is marked 2, but for a cast one, which its writer has cut to it.
+            "time" | "datetime2" | "datetimeoffset" | "datetime" | "smalldatetime" => {
+                let digits = (!name.ends_with("datetime")).then(|| scale().to_string());
+                return sparse(vec![Some(js_string(&name)), digits, None, (!input["bindLength"].is_null() && input["cast"].is_null()).then(|| "2".to_string())]);
+            }
             // A name is an nvarchar, and a JSON parameter its text, which the statement reads as an nvarchar(max).
             "sysname" | "nchar" | "nvarchar" | "char" | "varchar" | "binary" | "varbinary" => {
                 let size = if text || kind(t) == "bytes" { t["size"]["exact"].as_u64().or_else(|| t["size"]["max"].as_u64()) } else { None };
@@ -554,8 +571,7 @@ fn declared(input: &Value) -> Option<String> {
             }
             "text" => return sparse(vec![Some(js_string(&name)), None, None, None, page()]),
             "json" | "jsonb" => json!(["nvarchar"]),
-            "bit" | "tinyint" | "smallint" | "int" | "bigint" | "money" | "smallmoney" | "float" | "real" | "ntext" | "image" | "uniqueidentifier" | "date" | "datetime"
-            | "smalldatetime" | "xml" => one,
+            "bit" | "tinyint" | "smallint" | "int" | "bigint" | "money" | "smallmoney" | "float" | "real" | "ntext" | "image" | "uniqueidentifier" | "date" | "xml" => one,
             _ => return None,
         }
         .to_string(),
@@ -618,7 +634,7 @@ pub(crate) fn module_statement(m: &ModuleInput<'_>, sql: &str, prefix: &str, mul
         .enumerate()
         .map(|(i, c)| {
             let own = reader(&mut p, m, c, plan(i));
-            wrapped(&mut p, &kinds[i], own, plan(i), codecs.get(&names[i]), &handed)
+            wrapped(&mut p, m, &kinds[i], own, plan(i), codecs.get(&names[i]), &handed)
         })
         .collect();
     let repeated = names.iter().enumerate().any(|(i, name)| names[..i].contains(name));
@@ -638,18 +654,17 @@ pub(crate) fn module_statement(m: &ModuleInput<'_>, sql: &str, prefix: &str, mul
                 if !is_row_kind(element_kind(&kinds[i])) || (codec.is_none() && plan(i).is_null()) {
                     return None;
                 }
-                wrapped(&mut p, &kinds[i], Some("read".into()), plan(i), codec, &handed).map(|read| format!("(read) => {read}"))
+                wrapped(&mut p, m, &kinds[i], Some("read".into()), plan(i), codec, &handed).map(|read| format!("(read) => {read}"))
             })
             .collect();
         let around = or_none(sparse(around));
+        // Which of them read the texts of their documents' numbers.
+        let exact = or_none(sparse((0..columns.len()).map(|i| (is_row_kind(element_kind(&kinds[i])) && reads_exactly(&kinds[i], plan(i))).then(|| "true".into())).collect()));
         let nested = if m.allow_nested_arrays { "true" } else if around == NONE { NONE } else { "false" };
-        p.call("liveRows", &[literal(&Value::Array(of)), nested.into(), around])
+        p.call("liveRows", &[literal(&Value::Array(of)), nested.into(), around, exact])
     });
     let money = inputs.iter().find(|(_, input)| dialect == Dialect::Postgres && holds_money(&input["type"]));
-    let mut before = money.map(|(name, _)| p.call("moneyCheck", &[js_string(name)]));
-    if dialect == Dialect::Postgres && inputs.values().any(|input| holds_row(&input["type"])) {
-        before = Some(p.call("rowOrder", &before.into_iter().collect::<Vec<_>>()));
-    }
+    let before = money.map(|(name, _)| p.call("moneyCheck", &[js_string(name)]));
     let coded = !codecs.is_empty() || inputs.values().any(|i| i.get("codec").is_some()) || plans.iter().any(|plan| {
         let mut of = Vec::new();
         json_plan_codecs(plan, &mut of);

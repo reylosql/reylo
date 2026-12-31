@@ -1,11 +1,12 @@
-aggregate.sql: one () -> { payloads: jsonb (({ type: 'click', x: number } | { type: 'key', key: string })?)[] }
+aggregate.sql: one () -> { payloads: jsonb (jsonb { type: 'click', x: number } | { type: 'key', key: string }?)[] }
 bare.sql: many () -> { id: int4, doc: jsonb { name: string, tags?: string[], kind: 'a' | 'b', size?: integer?, *: any } } key (id)
-built_row.sql: one () -> { made: jsonb ({ id: int32?, doc: any? })[]? }
-constructor.sql: many () -> { o: json { id: int32, doc: { name: string, tags?: string[], kind: 'a' | 'b', size?: integer?, *: any }, flags: { *: boolean }? } }
+built_row.sql: one () -> { made: jsonb (public.docs{ id: int4?, doc: jsonb? })[]? }
+constructor.sql: many () -> { o: json { id: int4, doc: jsonb { name: string, tags?: string[], kind: 'a' | 'b', size?: integer?, *: any }, flags: jsonb { *: boolean }? } }
 domain.sql: many () -> { f: jsonb { *: boolean }? }
 expression.sql: many () -> { name: jsonb string, merged: jsonb }
 insert.sql: one (id: int4, f: public.flags { *: boolean }?) -> { f: jsonb { *: boolean }? }
 nulls.sql: many () -> { m: jsonb string?, old: jsonb? }
+one_value_twice.sql: none (doc: jsonb { at: string(date-time), customer: int64, *: any }, id: int4) -> {  }
 recursive.sql: many () -> { body: json { label: string, children?: any[], *: any }? }
 set_operation.sql: many () -> { doc: jsonb }
 tuple.sql: many () -> { p: jsonb [string, integer]? }
@@ -13,4 +14,5 @@ union_literal.sql: at_most_one (id: int4) -> { s: jsonb ('auto' | { w: integer, 
 union_tagged.sql: at_most_one (id: int4) -> { payload: jsonb { type: 'click', x: number } | { type: 'key', key: string }? }
 update.sql: at_most_one (payload: jsonb { type: 'click', x: number } | { type: 'key', key: string }?, id: int4) -> { payload: jsonb { type: 'click', x: number } | { type: 'key', key: string }? }
 view.sql: at_most_one (id: int4) -> { doc: jsonb { name: string, tags?: string[], kind: 'a' | 'b', size?: integer?, *: any } }
-whole_row.sql: one () -> { all_docs: jsonb ({ id: int32, doc: { name: string, tags?: string[], kind: 'a' | 'b', size?: integer?, *: any } })[]? }
+whole_row.sql: one () -> { all_docs: jsonb (public.docs{ id: int4, doc: jsonb { name: string, tags?: string[], kind: 'a' | 'b', size?: integer?, *: any } })[]? }
+wide_integers.sql: many () -> { n: jsonb { amount: number | int64, key: integer | int64, *: any }, amount: jsonb number | int64, key: jsonb integer | int64 }

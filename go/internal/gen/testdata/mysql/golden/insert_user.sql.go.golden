@@ -29,7 +29,12 @@ const (
 
 // Run runs the statement and returns the number of rows it changed.
 func (q InsertUserQuery) Run(ctx context.Context, db DBTX) (int64, error) {
-	res, err := db.ExecContext(ctx, insertUserSQL, q.Email, q.Name, q.Bio, reyloLabel(q.Role), q.Balance)
+	stmt, err := db.PrepareContext(ctx, insertUserSQL)
+	if err != nil {
+		return 0, err
+	}
+	defer stmt.Close()
+	res, err := stmt.ExecContext(ctx, q.Email, q.Name, q.Bio, reyloNamed("insert_user.sql: parameter :role", reyloLabel(q.Role)), reyloNamed("insert_user.sql: parameter :balance", reyloMySQLDecimal(&q.Balance)))
 	if err != nil {
 		return 0, err
 	}

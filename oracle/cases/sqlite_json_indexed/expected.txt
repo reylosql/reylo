@@ -1,5 +1,5 @@
-aggregate.sql: many () -> { lone: json any[], choice: json any[] }
-arms.sql: many () -> { choice: json { d: any }, same: json { d: any }, lone: json { d: any }, plain: json { n: string }, top: json [string] | { a: int64 } }
-flattened.sql: many () -> { subquery: json { d: any }, view: json { d: any }?, cte: json { d: any }? }
-generated.sql: many () -> { choice: json { d: any }, j: TEXT(string(UTF-8, ill-formed) | bytes)? }
-whole_case.sql: many () -> { whole: json { d: any } }
+aggregate.sql: many () -> { lone: json json?[], choice: json json?[] }
+arms.sql: many () -> { choice: json { d: json? }, same: json { d: json? }, lone: json { d: json? }, plain: json { n: string(UTF-8, ill-formed) }, top: json (TEXT(UTF-8, ill-formed)) | { a: INTEGER } }
+flattened.sql: many () -> { subquery: json { d: json? }, view: json { d: json? }?, cte: json { d: json? }? }
+generated.sql: many () -> { choice: json { d: json? }, j: TEXT(string(UTF-8, ill-formed) | bytes)? }
+whole_case.sql: many () -> { whole: json { d: json? } }

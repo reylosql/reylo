@@ -1,6 +1,8 @@
-guard_nullable.sql: many (min: int32?) -> { id: int }
+cast_to_single.sql: many (least: float?, most: float) -> { id: int }
+frame.sql: many (near: double) -> { nearby: double? }
+guard_nullable.sql: many (min: int?) -> { id: int }
 same_type.sql: many (q: varchar) -> { id: int }
-type_differs.sql: many (q: unknown) -> {  } !! reylo3: The parameter :q is varchar here and int at its first use: cast each use to one type, as in :q::varchar, or select it once in a with and read it from there.
-written_and_cast_both.sql: none (email: varchar(≤40)?, id: int32) -> {  }
-written_and_cast_nullable.sql: none (email: varchar(≤40)?, id: int32) -> {  }
-written_and_compared.sql: none (email: varchar(≤40), id: int32) -> {  }
+type_differs.sql: many (q: unknown) -> {  } !! reylo3: The parameter :q is varchar here and int at its first use: cast each use to one type, as in :q::varchar or :q::int, or select it once in a with and read it from there.
+written_and_cast_both.sql: none (email: varchar(≤40)?, id: int) -> {  }
+written_and_cast_nullable.sql: none (email: varchar(≤40)?, id: int) -> {  }
+written_and_compared.sql: none (email: varchar(≤40), id: int) -> {  }

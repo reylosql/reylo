@@ -12,7 +12,7 @@ import { Decimal } from "decimal.js";
 import { BigNumber } from "bignumber.js";
 import { Big } from "big.js";
 import { clickhouseDatabase, clickhouseLive, driver, DRIVERS, MODULE, mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT, sqlserverDatabase, sqlserverLive, transform } from "./helpers.ts";
-import { array, field, lite, my, pg, record } from "./descriptors.ts";
+import { array, built, field, lite, my, pg, record } from "./descriptors.ts";
 import { CLASS_TYPES, CODEC_TYPE, decodeCodec, decodePlan, encodeCodec, encodePlan, leafCodec, planLibraries, planOf, type Codec, type Codecs, type DecimalClass } from "../src/codecs.ts";
 import { execute, executeSync, imported, on, type QueryModule } from "./run.ts";
 import { postgresJsSql } from "./stand-ins.ts";
@@ -105,7 +105,7 @@ test("a plan follows every part of a value Reylo decodes, and stops at JSON", ()
   // A tagged union's value, by the alternative its tag names.
   const tagged = { kind: "tagged_union", alternatives: [{ tag: "at", type: pg("timestamptz"), nullable: true }, { tag: "s", type: pg("text"), nullable: true }] } as EngineType;
   assert.deepEqual(planOf(tagged, "postgres", every), { tags: { at: "instant" } });
-  // JSON is the database's, and a value with no codec in it has no plan.
+  // A value inside JSON is read by the plan of its document (`jsonNumbers`), and a value with no codec in it has no plan.
   assert.equal(planOf({ kind: "json", schema: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "string", format: "date-time" } }, "postgres", every), undefined);
   assert.equal(planOf(pg("point"), "postgres", every), undefined);
   assert.equal(planOf(array(pg("text")), "postgres", every), undefined);
@@ -118,8 +118,11 @@ test("a codec position is declared its codec's type, through every part Reylo de
   // A SET's array is of its members' type.
   assert.equal(renderType(my("set"), "mysql", every), "string[]");
   assert.equal(renderType({ ...my("set"), element: { type: { kind: "enum", type: { kind: "string" }, values: [{ value: "a" }, { value: "b" }] } } } as EngineType, "mysql", every), '("a" | "b")[]');
-  // Inside JSON the database writes the value, which keeps JSON's type.
-  assert.equal(renderType({ kind: "json", schema: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "string", format: "date-time" } }, "postgres", every), "string");
+  // Inside a document a statement builds, each value takes the codec its column does.
+  for (const name of ["timestamptz", "timetz", "bytea", "numeric", "interval", "text"]) assert.equal(renderType(built(pg(name)), "postgres", every), renderType(pg(name), "postgres", every), name);
+  // Inside JSON a CHECK's schema describes, text of a format JSON Schema gives a date or a time is that type's, and any other keeps JSON's.
+  const inJson = (format: string) => renderType({ kind: "json", schema: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "string", format } }, "postgres", every);
+  assert.deepEqual(["date-time", "date", "time", "postgres-timestamptz", "bytea"].map(inJson), ["Temporal.Instant", "Temporal.PlainDate", "string", "string", "string"]);
   assert.equal(renderParamType(my("set"), "mysql", false, undefined, every), "string[]");
   assert.equal(renderParamType(array(pg("date")), "postgres", false, undefined, every), "Temporal.PlainDate[]");
   assert.equal(renderParamType(pg("numeric"), "postgres", false, undefined, every), "number");

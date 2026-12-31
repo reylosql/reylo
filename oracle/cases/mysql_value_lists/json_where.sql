@@ -1,0 +1,1 @@
+select o.live, o.flag, json_object('live', o.live, 'flag', o.flag, 'other', (select x.live from orgs x where x.id = o.id), 'own', (select x.live from orgs x where x.live = 0 limit 1), 'nested', (select json_arrayagg(json_object('outer', o.live, 'small', y.small, 'live', y.live)) from orgs y where y.small <> 2 and y.id = o.id)) as doc from orgs o where o.live = 1

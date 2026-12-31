@@ -13,7 +13,7 @@ import (
 	"github.com/jackc/pgx/v5/pgtype"
 )
 
-const insertInvoicesSQL = `insert into invoices ("id", "total", "discount", "due", "sent_at", "seen_at", "term", "ip") SELECT "invoices"."id", "invoices"."total", "invoices"."discount", "invoices"."due", "invoices"."sent_at", "invoices"."seen_at", "invoices"."term", "invoices"."ip" FROM ROWS FROM (json_to_recordset($1::json) AS ("id" uuid, "total" numeric(20,2), "discount" numeric, "due" date, "sent_at" timestamp, "seen_at" timestamptz, "term" interval, "ip" inet)) WITH ORDINALITY AS "invoices"("id", "total", "discount", "due", "sent_at", "seen_at", "term", "ip", "reylo.n") ORDER BY "invoices"."reylo.n"`
+const insertInvoicesSQL = `insert into invoices ("id", "total", "discount", "due", "sent_at", "seen_at", "term", "ip") SELECT CASE WHEN ROW("invoices"."id") IS NOT NULL THEN "invoices"."id" WHEN pg_catalog.concat('null for a not null member of :invoices')::boolean THEN NULL END, CASE WHEN ROW("invoices"."total") IS NOT NULL THEN "invoices"."total" WHEN pg_catalog.concat('null for a not null member of :invoices')::boolean THEN NULL END, "invoices"."discount", CASE WHEN ROW("invoices"."due") IS NOT NULL THEN "invoices"."due" WHEN pg_catalog.concat('null for a not null member of :invoices')::boolean THEN NULL END, CASE WHEN ROW("invoices"."sent_at") IS NOT NULL THEN "invoices"."sent_at" WHEN pg_catalog.concat('null for a not null member of :invoices')::boolean THEN NULL END, CASE WHEN ROW("invoices"."seen_at") IS NOT NULL THEN "invoices"."seen_at" WHEN pg_catalog.concat('null for a not null member of :invoices')::boolean THEN NULL END, CASE WHEN ROW("invoices"."term") IS NOT NULL THEN "invoices"."term" WHEN pg_catalog.concat('null for a not null member of :invoices')::boolean THEN NULL END, CASE WHEN ROW("invoices"."ip") IS NOT NULL THEN "invoices"."ip" WHEN pg_catalog.concat('null for a not null member of :invoices')::boolean THEN NULL END FROM ROWS FROM (json_to_recordset($1::json) AS ("id" uuid, "total" numeric(20,2), "discount" numeric, "due" date, "sent_at" timestamp, "seen_at" timestamptz, "term" interval, "ip" inet)) WITH ORDINALITY AS "invoices"("id", "total", "discount", "due", "sent_at", "seen_at", "term", "ip", "reylo.n") ORDER BY "invoices"."reylo.n"`
 
 // InsertInvoicesQuery is the statement in insert_invoices.sql, with its parameters.
 type InsertInvoicesQuery struct {
@@ -35,7 +35,7 @@ type InsertInvoicesInvoice struct {
 func (r InsertInvoicesInvoice) reyloMembers() []reyloMember {
 	return []reyloMember{
 		{name: "id", value: r.ID},
-		{name: "total", value: r.Total},
+		{name: "total", value: reyloArg(r.Total, reyloWithin(18, 2, reyloTextOf[string]("text")))},
 		{name: "discount", value: r.Discount, null: true},
 		{name: "due", value: reyloArg(r.Due, reyloTextOf[pgtype.Date]("date"))},
 		{name: "sent_at", value: reyloArg(r.SentAt, reyloTextOf[pgtype.Timestamp]("timestamp"))},
@@ -47,7 +47,7 @@ func (r InsertInvoicesInvoice) reyloMembers() []reyloMember {
 
 // Run runs the statement and returns the number of rows it changed.
 func (q InsertInvoicesQuery) Run(ctx context.Context, db DBTX) (int64, error) {
-	tag, err := db.Exec(ctx, insertInvoicesSQL, reyloRowsArg("insert_invoices.sql: parameter :invoices", reyloOrEmpty(q.Invoices), false))
+	tag, err := db.Exec(ctx, insertInvoicesSQL, reyloNamed("insert_invoices.sql: parameter :invoices", reyloRowsArg(reyloOrEmpty(q.Invoices), false)))
 	if err != nil {
 		return 0, err
 	}
@@ -58,7 +58,7 @@ func (q InsertInvoicesQuery) Run(ctx context.Context, db DBTX) (int64, error) {
 // the parameters as it sends the batch, so change nothing they point to before then.
 func (q InsertInvoicesQuery) Queue(b *pgx.Batch) *Queued[int64] {
 	r := new(Queued[int64])
-	b.Queue(insertInvoicesSQL, reyloRowsArg("insert_invoices.sql: parameter :invoices", reyloOrEmpty(q.Invoices), false)).Exec(func(tag pgconn.CommandTag) error {
+	b.Queue(insertInvoicesSQL, reyloNamed("insert_invoices.sql: parameter :invoices", reyloRowsArg(reyloOrEmpty(q.Invoices), false))).Exec(func(tag pgconn.CommandTag) error {
 		r.value, r.done = tag.RowsAffected(), true
 		return nil
 	})

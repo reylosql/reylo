@@ -2,13 +2,20 @@
 //! `DATABASE_URL` names, which `schema.sql` fills. Each `let` names the type the macro gave, so
 //! building this crate is the check; running it shows the rows.
 
-use sqlx::types::Uuid;
+use sqlx::types::{Decimal, Uuid};
 
 #[reylo::sql("select u.name, p.title from users u left join posts p on p.author_id = u.id order by u.name, p.id")]
 mod names_and_titles {}
 
 #[reylo::sql("select count(*) as n from users")]
 mod count_users {}
+
+/// MySQL sends each of these as an INT or a BIGINT, by how it runs the statement.
+#[reylo::sql("select author_id, max(id) as newest from posts group by author_id")]
+mod newest_posts {}
+
+#[reylo::sql("select 1 as place, id from posts union select 2, 9 order by place, id")]
+mod ranked {}
 
 #[reylo::sql("select coalesce(nickname, name) as display from users order by id")]
 mod display_names {}
@@ -55,6 +62,63 @@ mod author_posts {}
 /// time, decimal, year, bit(8) and blob.
 #[reylo::sql("insert into users :users::rows(id bigint unsigned not null, name varchar(50) not null, nickname varchar(50), active boolean not null, status enum('new', 'gone') not null, joined timestamp(3) not null, born date, span time, balance decimal(10, 2) not null, since year, flags bit(8), avatar blob)")]
 mod insert_users {}
+
+/// Members that take their columns' defaults where a call leaves them out.
+#[reylo::sql("insert into users :users::rows(id bigint unsigned not null, name varchar(50) not null, nickname varchar(50), active? boolean not null, status? enum('new', 'gone') not null)")]
+mod insert_new_users {}
+
+/// The same, one row of the crate's own type.
+#[reylo::sql("insert into users :user::row(id bigint unsigned not null, name varchar(50) not null, status? enum('new', 'gone') not null)")]
+mod insert_new_user {
+    pub struct Params {
+        pub user: reylo::serde_json::Value,
+    }
+}
+
+/// The rows bound twice, once to insert them and once to count them.
+#[reylo::sql("insert into users :users::rows(id bigint unsigned not null, name varchar(50) not null, nickname varchar(50)) on duplicate key update nickname = (select count(*) from :users::rows(id bigint unsigned not null, name varchar(50) not null, nickname varchar(50)) as n)")]
+mod insert_and_count {
+    pub struct Params {
+        pub users: Vec<reylo::serde_json::Value>,
+    }
+}
+
+#[reylo::sql("select r.days as days from :rows::rows(days set('mon', 'tue', 'wed')) as r")]
+mod set_rows {}
+
+/// A double, a float and a decimal, each of which MySQL may read as a neighbor from a number in JSON.
+#[reylo::sql("select r.id as id, r.x as x, r.y as y, r.n as n from :rows::rows(id int not null, x double not null, y float not null, n decimal(20, 18) not null) as r order by r.id")]
+mod numbers {}
+#[reylo::sql("select r.x as x, r.y as y, r.n as n from :rows::rows(id int not null, x double not null, y float not null, n decimal(20, 18) not null) as r order by r.id")]
+mod own_numbers {
+    pub struct Params {
+        pub rows: Vec<crate::Numbers>,
+    }
+}
+
+/// A row of the crate's own, whose numbers serde writes as numbers.
+#[derive(reylo::serde::Serialize)]
+#[serde(crate = "reylo::serde")]
+pub struct Numbers {
+    id: i32,
+    x: f64,
+    y: f32,
+    n: Decimal,
+}
+
+#[reylo::sql("select r.f as f from :rows::rows(f float(10, 2) not null) as r")]
+mod own_scaled {
+    pub struct Params {
+        pub rows: Vec<reylo::serde_json::Value>,
+    }
+}
+
+#[reylo::sql("select r.days as days from :rows::rows(days set('mon', 'tue', 'wed')) as r")]
+mod own_shifts {
+    pub struct Params {
+        pub rows: Vec<reylo::serde_json::Value>,
+    }
+}
 
 #[reylo::sql("select id, name, nickname, active, status, joined, born, span, balance, since, flags, avatar from users where id >= :min_id order by id")]
 mod users_from {}
@@ -122,6 +186,9 @@ mod swapped {
 #[reylo::sql("select * from contacts")]
 mod all_contacts {}
 
+#[reylo::sql(r#"select cast(:prefs::json('{"type":"object","properties":{"size":{"type":"integer","minimum":9},"theme":{"type":"string","default":"light"}},"required":["size"],"additionalProperties":false}') as char) as prefs"#)]
+mod echo_size {}
+
 #[tokio::main]
 async fn main() -> Result<(), sqlx::Error> {
     let pool = sqlx::MySqlPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL names the demo database")).await?;
@@ -139,6 +206,11 @@ async fn main() -> Result<(), sqlx::Error> {
 
     let n: i64 = count_users::Query.run(&pool).await?.n;
     println!("2. count(*)     {n}");
+
+    let newest = newest_posts::Query.run(&pool).await?;
+    let ranked: Vec<i64> = ranked::Query.run(&pool).await?.into_iter().map(|row| row.place).collect();
+    let id: i64 = newest[0].newest;
+    assert_eq!((id, ranked), (2, vec![1, 1, 2]));
 
     let rows = display_names::Query.run(&pool).await?;
     let display: &String = &rows[1].display;
@@ -160,7 +232,13 @@ async fn main() -> Result<(), sqlx::Error> {
     let (active, status, born, since, flags): (bool, user_details::Status, Option<reylo::sqlx::types::chrono::NaiveDate>, Option<u16>, Option<u64>) = (ada.active, ada.status, ada.born, ada.since, ada.flags);
     let joined: reylo::sqlx::types::chrono::DateTime<reylo::sqlx::types::chrono::Utc> = ada.joined;
     let span: Option<reylo::sqlx::mysql::types::MySqlTime> = ada.span;
-    let balance: reylo::sqlx::types::Decimal = ada.balance;
+    let balance: Decimal = ada.balance;
+    // A DECIMAL of more digits than a Decimal holds is an error, where sqlx's own decoder rounds it.
+    let wide = reylo::query!("select cast('12345678901234567890.12' as decimal(65, 30)) as wide").run(&pool).await?.wide;
+    assert!(format!("{wide:?}").contains("12345678901234567890.12"), "{wide:?}");
+    let refused = reylo::query!("select cast('12345678901234567890.123456789012' as decimal(65, 30)) as wide").run(&pool).await.unwrap_err().to_string();
+    assert!(refused.contains("the value is out of rust_decimal's range"), "{refused}");
+    assert_eq!(reylo::query!("select price from padded").run(&pool).await?.remove(0).price.to_string(), "12.50");
     println!("7. types        {active} {status:?} {joined} {born:?} {span:?} {balance} {since:?} {flags:?} {:?}", ada.avatar);
 
     // One query's ENUM value as another's: the same values, so `cast` compiles.
@@ -169,6 +247,40 @@ async fn main() -> Result<(), sqlx::Error> {
     let reflected: AccountStatus = reylo::Enum::cast(status);
     assert_eq!(reflected, AccountStatus::New);
     println!("8. :status      {new:?}");
+
+    // A SET inside rows: a label it lacks is an error, where MySQL leaves it out.
+    let days = |days: &str| set_rows::Query { rows: vec![set_rows::RowInput { days: Some(days.into()) }, set_rows::RowInput { days: None }] };
+    assert_eq!(days("wed,mon").run(&pool).await?.iter().map(|row| row.days.as_deref()).collect::<Vec<_>>(), [Some("mon,wed"), None]);
+    let refused = days("mon,friday").run(&pool).await.unwrap_err().to_string();
+    assert!(refused.contains(r#"the member days is a SET of "mon", "tue", "wed", and holds "friday""#), "{refused}");
+    let own = own_shifts::Query { rows: vec![reylo::serde_json::json!({ "days": "mon,friday" })] }.run(&pool).await.unwrap_err().to_string();
+    assert!(own.contains(r#"the member days is a SET of "mon", "tue", "wed", and holds "friday""#), "{own}");
+
+    // Doubles of every size, floats and decimals inside rows, each stored as it is, in the generated type and the crate's own.
+    let mut bits = 0x9E37_79B9_7F4A_7C15u64;
+    let mut random = |scale: f64| {
+        bits ^= bits << 13;
+        bits ^= bits >> 7;
+        bits ^= bits << 17;
+        (bits >> 11) as f64 / (1u64 << 53) as f64 * scale
+    };
+    let sent: Vec<(f64, f32, Decimal)> = (0..600).map(|i| {
+        let x = random([1.0, 1e-9, 1e12, 1e300, 1e-300, -1.0][i % 6]);
+        (x, random(1.0) as f32, Decimal::from_str_exact(&format!("{:.16}", random(1.0))).unwrap())
+    }).chain([(-0.0, -0.0, Decimal::ONE), (f64::MAX, f32::MAX, Decimal::ZERO), (f64::MIN_POSITIVE, f32::MIN_POSITIVE, Decimal::ONE)]).collect();
+    let same = |i: usize, x: f64, y: f32, n: Decimal| {
+        let want = sent[i];
+        assert_eq!((x.to_bits(), y.to_bits(), n), (want.0.to_bits(), want.1.to_bits(), want.2), "row {i}: {x:e} and {:e}", want.0);
+    };
+    let rows = sent.iter().zip(0..).map(|(&(x, y, n), id)| numbers::RowInput { id, x, y, n }).collect();
+    let read = numbers::Query { rows }.run(&pool).await?;
+    assert_eq!(read.len(), sent.len());
+    read.iter().enumerate().for_each(|(i, row)| same(i, row.x.unwrap(), row.y.unwrap(), row.n.unwrap()));
+    let rows = sent.iter().zip(0..).map(|(&(x, y, n), id)| Numbers { id, x, y, n }).collect();
+    own_numbers::Query { rows }.run(&pool).await?.iter().enumerate().for_each(|(i, row)| same(i, row.x.unwrap(), row.y.unwrap(), row.n.unwrap()));
+
+    let scaled = own_scaled::Query { rows: vec![reylo::serde_json::json!({ "f": 0.015 })] }.run(&pool).await?;
+    assert_eq!(scaled[0].f, Some(0.02));
 
     // Writes, in a transaction that is rolled back: each returns how many rows it wrote.
     let mut tx = pool.begin().await?;
@@ -181,6 +293,18 @@ async fn main() -> Result<(), sqlx::Error> {
     let (theme, font_size, tabs): (&String, i64, &Option<Vec<String>>) = (&prefs.theme, prefs.font_size, &prefs.tabs);
     assert_eq!((theme.as_str(), font_size, tabs), ("light", 12, &None));
     println!("10. json schema {:?}", prefs.0);
+    // A key left out, and one that is null, each written back as it was read.
+    for (id, want) in [(1, Some(None)), (2, None)] {
+        let prefs = get_prefs::Query { id }.run(&pool).await?.expect("a user").prefs.0;
+        let accent: &Option<Option<String>> = &prefs.accent;
+        assert_eq!((accent, reylo::serde_json::to_value(&prefs).unwrap().get("accent").map(|v| v.is_null())), (&want, want.as_ref().map(|_| true)));
+    }
+
+    // A JSON parameter is held to the schema in its cast before it is sent.
+    let sized = |size| echo_size::Query { prefs: reylo::sqlx::types::Json(echo_size::Prefs { size, theme: None }) };
+    assert_eq!(sized(9).run(&pool).await?.prefs.as_deref(), Some(r#"{"size": 9, "theme": "light"}"#));
+    let refused = sized(8).run(&pool).await.unwrap_err().to_string();
+    assert!(refused.ends_with("the parameter prefs at /size must be at least 9"), "{refused}");
 
     let titles: Vec<String> = author_posts::Query { author: 1 }.run(&pool).await?.into_iter().map(|r| r.title).collect();
     assert_eq!(titles, ["hello", "again"]);
@@ -237,6 +361,27 @@ async fn main() -> Result<(), sqlx::Error> {
     assert_eq!(single.len(), 1);
     assert_eq!((single[0].id, single[0].name.as_deref()), (Some(7), Some("ada")));
     println!("12. ::rows      {count} inserted, {single:?}");
+
+    // Members left out take their columns' defaults, the same ones in every row of a call.
+    let mut tx = pool.begin().await?;
+    let new = |id, active, status| insert_new_users::User { id, name: format!("user {id}"), nickname: None, active, status };
+    insert_new_users::Query { users: vec![new(20, None, None), new(21, None, None)] }.run(&mut *tx).await?;
+    insert_new_users::Query { users: vec![new(22, Some(false), None)] }.run(&mut *tx).await?;
+    insert_new_users::Query { users: vec![new(23, Some(false), Some(insert_new_users::Status::Gone))] }.run(&mut *tx).await?;
+    insert_new_users::Query { users: Vec::new() }.run(&mut *tx).await?;
+    insert_new_user::Query { user: reylo::serde_json::json!({ "id": 24, "name": "own" }) }.run(&mut *tx).await?;
+    let uneven = insert_new_users::Query { users: vec![new(25, None, None), new(26, Some(true), None)] }.run(&mut *tx).await.unwrap_err().to_string();
+    assert!(uneven.contains("the parameter users: row 2 gives active, which row 1 leaves out."), "{uneven}");
+    let missing = insert_new_user::Query { user: reylo::serde_json::json!({ "id": 27 }) }.run(&mut *tx).await.unwrap_err().to_string();
+    assert!(missing.contains("the parameter user: row 1 has no name"), "{missing}");
+    let misspelt = insert_new_user::Query { user: reylo::serde_json::json!({ "id": 27, "name": "own", "statsu": "gone" }) }.run(&mut *tx).await.unwrap_err().to_string();
+    assert!(misspelt.contains(r#"the parameter user: row 1 has "statsu", which the column list doesn't name"#), "{misspelt}");
+    insert_and_count::Query { users: vec![reylo::serde_json::json!({ "id": 24, "name": "own", "nickname": "o" })] }.run(&mut *tx).await?;
+    assert_eq!(users_from::Query { min_id: 24 }.run(&mut *tx).await?[0].nickname.as_deref(), Some("1"));
+    let stored: Vec<_> = users_from::Query { min_id: 20 }.run(&mut *tx).await?.into_iter().map(|u| (u.id, u.active, u.status)).collect();
+    tx.rollback().await?;
+    use users_from::Status::{Gone, New};
+    assert_eq!(stored, [(20, true, New), (21, true, New), (22, false, New), (23, false, Gone), (24, true, New)]);
 
     let place = get_place::Query { id: 1 }.run(&pool).await?.expect("place 1");
     let (pin, shape): (Vec<u8>, Option<Vec<u8>>) = (place.pin.clone(), place.shape.clone());

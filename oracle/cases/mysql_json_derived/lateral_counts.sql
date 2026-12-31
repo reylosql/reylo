@@ -1,0 +1,1 @@
+select u.id, c.doc, c.total from users u left join lateral (select json_object('id', p.id, 'siblings', (select count(*) from posts s where s.user_id = p.user_id)) as doc, sum(p.score) over () as total from posts p where p.user_id = u.id order by p.id desc limit 1) c on true

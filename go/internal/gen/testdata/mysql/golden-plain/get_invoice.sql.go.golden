@@ -32,11 +32,20 @@ type GetInvoiceRow struct {
 
 // GetInvoiceDoc is the object in the column doc.
 type GetInvoiceDoc struct {
-	ID       int64      `json:"id"`
-	Total    JSONExact  `json:"total"`
-	Discount *JSONExact `json:"discount"`
-	Due      string     `json:"due"`
+	ID       int64    `json:"id"`
+	Total    float64  `json:"total"`
+	Discount *float64 `json:"discount"`
+	Due      string   `json:"due"`
 }
+
+var getInvoiceDocKeys = []reyloJSONKey[GetInvoiceDoc]{
+	reyloKeyOf("id", func(v *GetInvoiceDoc) *int64 { return &v.ID }, reyloJSON[int64], false),
+	reyloKeyOf("total", func(v *GetInvoiceDoc) *float64 { return &v.Total }, reyloJSONExact, false),
+	reyloKeyOf("discount", func(v *GetInvoiceDoc) **float64 { return &v.Discount }, reyloJSONOrNil(reyloJSONExact), false),
+	reyloKeyOf("due", func(v *GetInvoiceDoc) *string { return &v.Due }, reyloOfText(reyloParseMySQLStamp("2006-01-02")), false),
+}
+
+func (v *GetInvoiceDoc) reyloKeys(b []byte) error { return reyloReadKeys(v, b, getInvoiceDocKeys) }
 
 // Run runs the statement and returns its row, or nil when it finds none.
 func (q GetInvoiceQuery) Run(ctx context.Context, db DBTX) (*GetInvoiceRow, error) {
@@ -48,7 +57,7 @@ func (q GetInvoiceQuery) Run(ctx context.Context, db DBTX) (*GetInvoiceRow, erro
 }
 
 func scanGetInvoiceRow(rows *sql.Rows) (r GetInvoiceRow, err error) {
-	if err = reyloScanNamed(rows, []string{"id", "total", "discount", "due", "paid", "sent_at", "opened_at", "seen_at", "doc"}, &r.ID, reyloScanInto(&r.Total, reyloParseExact), reyloScanIntoNull(&r.Discount, reyloParseExact), reyloScanInto(&r.Due, reyloParseMySQLStamp("2006-01-02")), reyloScanIntoNull(&r.Paid, reyloParseMySQLStamp("2006-01-02")), reyloScanInto(&r.SentAt, reyloParseMySQLStamp("2006-01-02 15:04:05.999999")), reyloScanIntoNull(&r.OpenedAt, reyloParseMySQLStamp("2006-01-02 15:04:05.999999")), reyloScanInto(&r.SeenAt, reyloParseMySQLStamp("2006-01-02 15:04:05.999999")), reyloScanInto(&r.Doc, reyloParseJSON[GetInvoiceDoc])); err != nil {
+	if err = reyloScanNamed(rows, []string{"id", "total", "discount", "due", "paid", "sent_at", "opened_at", "seen_at", "doc"}, &r.ID, reyloScanInto(&r.Total, reyloParseExact), reyloScanIntoNull(&r.Discount, reyloParseExact), reyloScanInto(&r.Due, reyloParseMySQLStamp("2006-01-02")), reyloScanIntoNull(&r.Paid, reyloParseMySQLStamp("2006-01-02")), reyloScanInto(&r.SentAt, reyloParseMySQLStamp("2006-01-02 15:04:05.999999")), reyloScanIntoNull(&r.OpenedAt, reyloParseMySQLStamp("2006-01-02 15:04:05.999999")), reyloScanInto(&r.SeenAt, reyloParseMySQLStamp("2006-01-02 15:04:05.999999")), reyloScanDocument(&r.Doc, (*GetInvoiceDoc).reyloKeys)); err != nil {
 		err = fmt.Errorf("get_invoice.sql: %w", err)
 	}
 	return

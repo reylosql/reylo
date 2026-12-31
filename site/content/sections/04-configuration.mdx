@@ -225,7 +225,7 @@ allow_untyped_params: true
 
 ## `allow_nested_arrays`
 
-By default, Postgres arrays are typed as one-dimensional, because Postgres doesn't track array dimensions. To allow nested arrays in columns and parameters, set this to `true`. Arrays are then typed as `NestedArray<T>`, at any depth. JSON arrays stay `Json[]`:
+By default, Postgres arrays are typed as one-dimensional, because Postgres doesn't track array dimensions. To allow nested arrays in columns, parameters, and JSON your query builds, set this to `true`. Arrays are then typed as `NestedArray<T>`<Rust>, or `Vec<Nested<T>>` in Rust</Rust>, at any depth. JSON arrays keep one dimension:
 
 ```yaml title=".reylo.yaml"
 # the default is false
@@ -357,7 +357,27 @@ Codecs reject values their type can't hold. The error names the column:
 - With big.js, a `numeric` can't be `NaN` or infinite.
 - GeoJSON rejects geometries with M coordinates or curves.
 
-Parameters take the codec's type too. A time finer than the database keeps, such as `Temporal.Now.instant()`, is cut to its precision. Codecs also apply to nested values, such as array elements or a row value's fields. Inside JSON built by the query, only `decimal` applies. Other values keep their JSON type.
+Parameters take the codec's type too. A time finer than the database keeps, such as `Temporal.Now.instant()`, is cut to its precision. Codecs also apply to nested values, such as array elements or a row value's fields.
+
+Codecs apply inside JSON your query builds too. To keep one field a string, cast it to text:
+
+```sql title="post_dates.sql"
+select jsonb_build_object(
+  'posted_at', posted_at,       -- Temporal.Instant
+  'edited_at', edited_at::text  -- string
+) as dates
+from posts
+```
+
+In a [JSON Schema](/docs/typescript/inference#json-parameters), a string uses the codec its `format` names:
+
+| Format | Family |
+| --- | --- |
+| `date-time` | `instant`, or `zoned_datetime` on SQL Server |
+| `date-time-local` | `datetime` |
+| `date` | `date` |
+| `time-local` | `time` |
+| `duration` | `duration` |
 
 Some codecs need extra setup:
 

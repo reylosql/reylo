@@ -21,6 +21,9 @@ type Codecs struct {
 	Inet     string `json:"inet"`
 	Vector   string `json:"vector"`
 	Geometry string `json:"geometry"`
+
+	// Nested is allow_nested_arrays: a Postgres array is read and written with its dimensions.
+	Nested bool `json:"-"`
 }
 
 const (
@@ -98,11 +101,11 @@ func (p *pkg) codec(t *Type) string {
 		// As the database sends it, which it reads back the same.
 		return choice(p.codecs.Geometry, "[]byte", "[]byte")
 	}
-	if p.target == pgx && t.Label == "inet" {
+	if p.target == pgx && t.network() == "inet" {
 		// An address and its prefix length, IPv4 or IPv6: pgx's own choice for both.
 		return choice(p.codecs.Inet, "net/netip.Prefix", "")
 	}
-	if p.target == pgx && t.Label == "cidr" {
+	if p.target == pgx && t.network() == "cidr" {
 		return "net/netip.Prefix"
 	}
 	return ""
@@ -114,7 +117,7 @@ func (p *pkg) money(t *Type) bool { return p.target == pgx && t.Kind == "opaque"
 // holdsMoney says whether s holds money at any depth.
 func (p *pkg) holdsMoney(s Slot) bool {
 	t := s.Type
-	return t != nil && (p.money(t) || slices.ContainsFunc(t.Fields, p.holdsMoney) || t.Element != nil && p.holdsMoney(*t.Element))
+	return t != nil && (p.money(t) || t.Subtype != nil && p.holdsMoney(Slot{Type: t.Subtype}) || slices.ContainsFunc(t.Fields, p.holdsMoney) || t.Element != nil && p.holdsMoney(*t.Element))
 }
 
 // named is a type's name in the file's code, from its import path and its name, the import taken.

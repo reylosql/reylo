@@ -24,7 +24,7 @@
 // private, so that it cannot be published by mistake.
 import { execFileSync } from "node:child_process";
 import { gzipSync } from "node:zlib";
-import { chmodSync, copyFileSync, mkdirSync, readdirSync, readFileSync, rmSync, statSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
+import { chmodSync, copyFileSync, cpSync, mkdirSync, readdirSync, readFileSync, realpathSync, rmSync, statSync, symlinkSync, writeFileSync, existsSync } from "node:fs";
 import { dirname, join, relative } from "node:path";
 import { pathToFileURL } from "node:url";
 import { parseArgs } from "node:util";
@@ -256,6 +256,20 @@ if (host && binaries.has(host)) {
   const target = process.platform === "win32" ? join(dist, `engine-${host.platform}`) : join("..", "..", "..", `engine-${host.platform}`);
   symlinkSync(target, join(reylo, "node_modules", "@reylosql", `engine-${host.platform}`), "junction");
 }
+
+// Its dependencies too, as copies: a bundler with a root of its own (Turbopack) follows no link out of it.
+const linked = (name: string, from: string): void => {
+  let at = from;
+  while (!existsSync(join(at, "node_modules", name, "package.json"))) {
+    if (dirname(at) === at) throw new Error(`${name} is not installed for ${from}: run nub install`);
+    at = dirname(at);
+  }
+  const source = realpathSync(join(at, "node_modules", name)), to = join(reylo, "node_modules", name);
+  if (existsSync(to)) return;
+  cpSync(source, to, { recursive: true, dereference: true, filter: (file) => !relative(source, file).startsWith("node_modules") });
+  for (const dependency of Object.keys(JSON.parse(readFileSync(join(source, "package.json"), "utf8")).dependencies ?? {})) linked(dependency, source);
+};
+for (const name of Object.keys(pkg.dependencies ?? {})) linked(name, root);
 
 function size(path: string): number {
   return statSync(path).isDirectory() ? readdirSync(path).reduce((n, f) => n + size(join(path, f)), 0) : statSync(path).size;

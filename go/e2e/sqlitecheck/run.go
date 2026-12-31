@@ -5,10 +5,12 @@ import (
 	"context"
 	"database/sql"
 	"encoding/json"
+	"errors"
 	"math"
 	"os"
 	"path/filepath"
 	"reflect"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -34,6 +36,7 @@ func Run(t *testing.T, driver string) {
 	if _, err := db.ExecContext(ctx, string(schema)); err != nil {
 		t.Fatal(err)
 	}
+	t.Run("checks", func(t *testing.T) { checks(t, ctx, db) })
 	t.Run("date as text", func(t *testing.T) {
 		if _, err := db.ExecContext(ctx, "insert into visits default values"); err != nil {
 			t.Fatal(err)
@@ -70,7 +73,7 @@ func Run(t *testing.T, driver string) {
 		}
 	})
 	t.Run("checked dates", func(t *testing.T) { checkedDates(t, ctx, db) })
-	t.Run("ordinary table", func(t *testing.T) { orders(t, ctx, db) })
+	t.Run("ordinary table", func(t *testing.T) { orders(t, ctx, db, driver) })
 	t.Run("chosen types", func(t *testing.T) { codedOrders(t, ctx, db) })
 	profiles, err := sqlitedb.InsertProfilesQuery{Profiles: []sqlitedb.InsertProfilesProfile{{X姓名: "Han", X: "dash"}}}.Run(ctx, db)
 	if err != nil || len(profiles) != 1 {
@@ -97,6 +100,11 @@ func Run(t *testing.T, driver string) {
 	score := 2.5
 	if n, err := (sqlitedb.SetScoreQuery{Score: &score, ID: a.ID}).Run(ctx, db); err != nil || n != 1 {
 		t.Fatalf("set score: %d %v", n, err)
+	}
+	// SQLite would store a NaN as NULL.
+	none := math.NaN()
+	if n, err := (sqlitedb.SetScoreQuery{Score: &none, ID: a.ID}).Run(ctx, db); err == nil || !strings.Contains(err.Error(), "set_score.sql: parameter :score: SQLite holds no NaN") {
+		t.Fatalf("a NaN: %d %v", n, err)
 	}
 	if _, err := db.ExecContext(ctx, `update users set avatar = x'00ff', prefs = '{"k":1}' where id = ?`, a.ID); err != nil {
 		t.Fatal(err)
@@ -144,7 +152,8 @@ func Run(t *testing.T, driver string) {
 		t.Fatalf("count %v %v", c, err)
 	}
 	p, err := sqlitedb.UserWithPostsQuery{ID: a.ID}.Run(ctx, db)
-	if err != nil || p.Profile.Name != "Ada" || string(p.Profile.Posts) != `"[{\"id\":1,\"title\":\"P1\"}]"` {
+	// An older SQLite gives a subquery's JSON as JSON, and a newer one as text.
+	if err != nil || p.Profile.Name != "Ada" || string(p.Profile.Posts) != `"[{\"id\":1,\"title\":\"P1\"}]"` && string(p.Profile.Posts) != `[{"id":1,"title":"P1"}]` {
 		j, _ := json.Marshal(p)
 		t.Fatalf("profile %s %v", j, err)
 	}
@@ -177,10 +186,11 @@ func Run(t *testing.T, driver string) {
 		t.Fatal("a duplicate email inserted")
 	}
 	t.Run("select all", func(t *testing.T) { selectAll(t, ctx, db) })
+	t.Run("numbers", func(t *testing.T) { numbers(t, ctx, db) })
 }
 
 // orders checks a table that isn't STRICT, whose columns are read as the types they are declared.
-func orders(t *testing.T, ctx context.Context, db *sql.DB) {
+func orders(t *testing.T, ctx context.Context, db *sql.DB, driver string) {
 	quantity, gift, price, shipped, updated := int64(1)<<53+1, true, 12.5, "2026-01-02 03:04:05", "2026-01-02T03:04:05+02:00"
 	id := uuid.New()
 	full := sqlitedb.InsertOrderQuery{UserID: 1 << 60, Code: "A1", Quantity: &quantity, Total: 9.75, Paid: true, Gift: &gift, Label: []byte{0, 255}, Ref: id.String(), PlacedOn: "2026-01-02", ShippedAt: &shipped, UpdatedAt: &updated, Price: &price}
@@ -204,21 +214,34 @@ func orders(t *testing.T, ctx context.Context, db *sql.DB) {
 	if rows, err := (sqlitedb.PaidOrdersQuery{Paid: true, Code: "A1", Since: "2026-01-01"}).Run(ctx, db); err != nil || len(rows) != 1 || !rows[0].Latest.Equal(at.Truncate(24*time.Hour)) {
 		t.Fatalf("paid orders %v %v", rows, err)
 	}
-	// A UUID may be stored as its bytes or in braces, a truth value as any number above 0, and a real
-	// may be infinite.
+	// A UUID may be stored as its bytes or in braces, and a real may be infinite.
 	for _, ref := range []any{id[:], "{" + id.String() + "}"} {
-		if _, err := db.ExecContext(ctx, "update orders set ref = ?, gift = 2, total = 9e999 where id = ?", ref, a.ID); err != nil {
+		if _, err := db.ExecContext(ctx, "update orders set ref = ?, gift = 1, total = 9e999 where id = ?", ref, a.ID); err != nil {
 			t.Fatal(err)
+		}
+		// An infinity is a number past float64's range in a document, both ways, and JSON has no NaN.
+		for _, total := range []float64{-0.5, math.Inf(-1)} {
+			if r, err := (sqlitedb.OrderTotalQuery{ID: a.ID, P: sqlitedb.OrderTotalP{Total: sqlitedb.JSONFloat(total)}}).Run(ctx, db); err != nil || !math.IsInf(float64(r.Doc.Total), 1) || *r.Back != total {
+				t.Errorf("%v: %+v %v", total, r, err)
+			}
+		}
+		if _, err := (sqlitedb.OrderTotalQuery{ID: a.ID, P: sqlitedb.OrderTotalP{Total: sqlitedb.JSONFloat(math.NaN())}}).Run(ctx, db); err == nil {
+			t.Error("a NaN was sent as JSON")
 		}
 		if r, err := (sqlitedb.GetOrderQuery{ID: a.ID}).Run(ctx, db); err != nil || r.Ref != id || !*r.Gift || !math.IsInf(r.Total, 1) {
 			t.Fatalf("ref %v: %+v %v", ref, r, err)
 		}
 	}
 	// A value of another kind is an error that names the column.
-	for _, set := range []string{
+	flags := []string{"paid = 5", "paid = -1"}
+	if driver == "sqlite3" {
+		// mattn/go-sqlite3 gives any number as a truth value.
+		flags = nil
+	}
+	for _, set := range append(flags,
 		"quantity = 'many'", "quantity = 1.5", "quantity = x'3432'", "total = 'free'", "total = '0x1p+4'", "total = 'NaN'", "total = x'31'", "paid = 'perhaps'", "label = 'text'",
-		"ref = 'no-uuid'", "ref = 7", "ref = 'x" + id.String() + "y'", "placed_on = 'someday'", "placed_on = ''", "shipped_at = 'later'", "updated_at = 1767323045", "updated_at = '2026-01-02 m=later'",
-	} {
+		"ref = 'no-uuid'", "ref = 7", "ref = 'x"+id.String()+"y'", "placed_on = 'someday'", "placed_on = ''", "shipped_at = 'later'", "updated_at = 1767323045", "updated_at = '2026-01-02 m=later'",
+	) {
 		if _, err := db.ExecContext(ctx, "update orders set quantity = 1, total = 1, paid = 1, label = x'00', ref = ?, placed_on = '2026-01-02', shipped_at = null, updated_at = null where id = ?", id.String(), a.ID); err != nil {
 			t.Fatal(err)
 		}
@@ -288,6 +311,47 @@ func selectAll(t *testing.T, ctx context.Context, db *sql.DB) {
 	r, err := (sqlitedb.GetUserQuery{ID: id}).Run(ctx, conn)
 	if err != nil || r.ID != id || r.Email != email || r.Name != name {
 		t.Fatalf("read %+v %v, want %d %s %s", r, err, id, email, name)
+	}
+	// Its table with no key has a row more than the statement can return.
+	if _, err := conn.ExecContext(ctx, "insert into temp.users select * from temp.users"); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := (sqlitedb.GetUserQuery{ID: id}).Run(ctx, conn); !errors.Is(err, sqlitedb.ErrTooManyRows) {
+		t.Fatalf("two rows read as %+v %v", r, err)
+	}
+	canceled, cancel := context.WithCancel(ctx)
+	cancel()
+	if _, err := (sqlitedb.CountUsersQuery{}).Run(canceled, conn); err == nil {
+		t.Fatal("ran on a canceled context")
+	}
+}
+
+// numbers gives a cast and a row's member to numeric what they take, an integer or a float exactly, and what SQLite
+// would read as the number it begins with, which is refused by name.
+func numbers(t *testing.T, ctx context.Context, db *sql.DB) {
+	for given, want := range map[json.Number]string{"9223372036854775807": "integer 9223372036854775807", "-3": "integer -3", "1.0": "real 1.0", "1.5": "real 1.5", "0.1": "real 0.1", "-1.20e2": "real -120.0", "1e300": "real 1e+300", "9e999": "real 9e999", "-9.0e+999": "real -9e999", "638.46659378257107": "real 638.4665937825711", "-502010097070004992.000": "real -5.02010097070005e+17", "0.000": "real 0.0"} {
+		r, err := sqlitedb.CastNumberQuery{N: given}.Run(ctx, db)
+		if err != nil || r.Maybe != nil || r.Kind+" "+r.N.String() != want {
+			t.Errorf("%s: %+v %v", given, r, err)
+		}
+		rows, err := sqlitedb.InsertPricesQuery{Prices: []sqlitedb.InsertPricesPrice{{ID: 1, Price: &given}, {ID: 2}}}.Run(ctx, db)
+		if err != nil || len(rows) != 2 || rows[0].Price == nil || rows[1].Price != nil {
+			t.Errorf("%s in a row: %+v %v", given, rows, err)
+			continue
+		}
+		// The column's affinity makes a float with no fraction an integer.
+		stored, _ := strconv.ParseFloat(rows[0].Price.String(), 64)
+		if sent, _ := strconv.ParseFloat(given.String(), 64); stored != sent {
+			t.Errorf("%s is stored as %s", given, *rows[0].Price)
+		}
+	}
+	for given, want := range map[json.Number]string{"abc": "is no number", "10:05:20": "is no number", "": "is no number", " 1": "is no number", "0x10": "is no number", "9223372036854775808": "is past SQLite's integers", "12345678901234567890.123": "has more digits than SQLite's floats", "1e400": "has more digits than SQLite's floats", "1e-999999999999": "has more digits", "9007199254740993.0": "has more digits"} {
+		if _, err := (sqlitedb.CastNumberQuery{N: given}).Run(ctx, db); err == nil || !strings.Contains(err.Error(), "cast_number.sql: parameter :n: ") || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q: %v", given, err)
+		}
+		if _, err := (sqlitedb.InsertPricesQuery{Prices: []sqlitedb.InsertPricesPrice{{ID: 1, Price: &given}}}).Run(ctx, db); err == nil || !strings.Contains(err.Error(), "parameter :prices: row 1: member price: ") || !strings.Contains(err.Error(), want) {
+			t.Errorf("%q in a row: %v", given, err)
+		}
 	}
 }
 

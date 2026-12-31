@@ -9,6 +9,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode/utf8"
 )
 
 // header opens every file the generator writes, in the form Go's tools recognize as generated.
@@ -54,6 +55,11 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 		card = q.desc.Result.Cardinality
 		slots = q.desc.Result.Columns
 	}
+	for _, s := range slices.Concat(slots, q.desc.Params) {
+		if s.Type.widen(); p.codecs.Nested && p.target == pgx {
+			s.Type.flatten()
+		}
+	}
 	// The Query's methods, whose names its fields can't take.
 	methods := map[string]bool{"Run": true, "All": card == "many", "Queue": p.target == pgx}
 
@@ -70,6 +76,11 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 			return nil, fmt.Errorf("the parameter :%s is the Go field %s, which is a method of %s: rename it", prm.Name, field, queryName)
 		}
 		seen[field] = prm.Name
+		casts, err := m.castSchemas(prm)
+		if err != nil {
+			return nil, err
+		}
+		m.casts = casts
 		t, err := m.slotType(prm, place{name: prm.Name, where: fmt.Sprintf("parameter :%s", prm.Name), param: true})
 		if err != nil {
 			return nil, err
@@ -80,6 +91,11 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 		}
 		params = append(params, line+fmt.Sprintf("\t%s %s\n", field, t))
 		arg := m.bind(prm, t, "q."+field)
+		if t, err := m.leavingOut(q, prm, "q."+field); err != nil {
+			return nil, err
+		} else if t != "" {
+			m.statement = t
+		}
 		if p.dialect == "sqlserver" {
 			if arg, err = m.declare(prm, t, "q."+field, arg); err != nil {
 				return nil, err
@@ -138,7 +154,7 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 	if p.target == pgx {
 		// What asks the connection something before the statement runs on it.
 		asks := ""
-		if rows := compositesIn(slices.Concat(q.desc.Params, slots)...); len(rows) > 0 {
+		if rows := compositesIn(slots...); len(rows) > 0 {
 			asks = "reyloRows{" + quoted(rows) + "}"
 		}
 		if slices.ContainsFunc(q.desc.Params, p.holdsMoney) {
@@ -167,7 +183,7 @@ func emitQuery(p *pkg, q query) ([]byte, error) {
 	b.WriteString("import (\n")
 	b.WriteString(importLines(f.imports))
 	b.WriteString(")\n\n")
-	fmt.Fprintf(&b, "const %s = %s\n\n", sqlConst, goString(q.desc.SQL))
+	fmt.Fprintf(&b, "const %s = %s\n\n", sqlConst, goString(q.desc.sent()))
 	fmt.Fprintf(&b, "// %s is the statement in %s, with its parameters.", queryName, q.source)
 	if q.desc.Comment != "" {
 		b.WriteString("\n//\n" + comment(q.desc.Comment, ""))
@@ -270,33 +286,52 @@ func sqlBody(m *mapper, q query, card, sqlConst string, args []string, cols []co
 	if len(args) > 0 {
 		argList = ", " + strings.Join(args, ", ")
 		if m.pkg.dialect == "sqlserver" {
-			text = strconv.Quote(execSQL(q.source, len(args)))
+			text = strconv.Quote(execSQL(q.desc.tag, len(args)))
 			argSlice = fmt.Sprintf("reyloDeclared(%s, %s)", sqlConst, strings.Join(args, ", "))
 			argList = ", " + argSlice + "..."
 		}
 	}
 	scan := "scan" + rowName
 	var b strings.Builder
+	prepares := q.desc.prepares()
+	// run is the call that runs the statement, after the lines that prepare it where it needs them, which return
+	// zero with an error.
+	run := func(method, zero string) string {
+		if !prepares {
+			return fmt.Sprintf("db.%sContext(ctx, %s%s)", method, text, argList)
+		}
+		fmt.Fprintf(&b, "\tstmt, err := db.PrepareContext(ctx, %s)\n\tif err != nil {\n\t\treturn %s, err\n\t}\n\tdefer stmt.Close()\n", text, zero)
+		return fmt.Sprintf("stmt.%sContext(ctx%s)", method, argList)
+	}
 	switch card {
 	case "none":
 		fmt.Fprintf(&b, "// Run runs the statement and returns the number of rows it changed.\n")
 		fmt.Fprintf(&b, "func (q %s) Run(ctx context.Context, db DBTX) (int64, error) {\n", queryName)
-		fmt.Fprintf(&b, "\tres, err := db.ExecContext(ctx, %s%s)\n\tif err != nil {\n\t\treturn 0, err\n\t}\n\treturn res.RowsAffected()\n}\n\n", text, argList)
+		if m.statement != "" {
+			fmt.Fprintf(&b, "\tstatement, err := %s\n\tif err != nil {\n\t\treturn 0, err\n\t}\n", m.statement)
+			text = "statement"
+		}
+		fmt.Fprintf(&b, "\tres, err := %s\n\tif err != nil {\n\t\treturn 0, err\n\t}\n\treturn res.RowsAffected()\n}\n\n", run("Exec", "0"))
 	case "one":
 		fmt.Fprintf(&b, "// Run runs the statement and returns its one row.\n")
 		fmt.Fprintf(&b, "func (q %s) Run(ctx context.Context, db DBTX) (%s, error) {\n", queryName, rowName)
-		fmt.Fprintf(&b, "\trows, err := db.QueryContext(ctx, %s%s)\n\tif err != nil {\n\t\treturn %s{}, err\n\t}\n\treturn reyloExactlyOne(rows, %s)\n}\n\n", text, argList, rowName, scan)
+		fmt.Fprintf(&b, "\trows, err := %s\n\tif err != nil {\n\t\treturn %s{}, err\n\t}\n\treturn reyloExactlyOne(rows, %s)\n}\n\n", run("Query", rowName+"{}"), rowName, scan)
 	case "at_most_one":
 		fmt.Fprintf(&b, "// Run runs the statement and returns its row, or nil when it finds none.\n")
 		fmt.Fprintf(&b, "func (q %s) Run(ctx context.Context, db DBTX) (*%s, error) {\n", queryName, rowName)
-		fmt.Fprintf(&b, "\trows, err := db.QueryContext(ctx, %s%s)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\treturn reyloAtMostOne(rows, %s)\n}\n\n", text, argList, scan)
+		fmt.Fprintf(&b, "\trows, err := %s\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\treturn reyloAtMostOne(rows, %s)\n}\n\n", run("Query", "nil"), scan)
 	case "many":
 		fmt.Fprintf(&b, "// Run runs the statement and returns every row.\n")
 		fmt.Fprintf(&b, "func (q %s) Run(ctx context.Context, db DBTX) ([]%s, error) {\n", queryName, rowName)
-		fmt.Fprintf(&b, "\trows, err := db.QueryContext(ctx, %s%s)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\treturn reyloCollect(rows, %s)\n}\n\n", text, argList, scan)
+		fmt.Fprintf(&b, "\trows, err := %s\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\treturn reyloCollect(rows, %s)\n}\n\n", run("Query", "nil"), scan)
 		fmt.Fprintf(&b, "// All runs the statement and yields its rows as they arrive.\n")
 		fmt.Fprintf(&b, "func (q %s) All(ctx context.Context, db DBTX) iter.Seq2[%s, error] {\n", queryName, rowName)
-		fmt.Fprintf(&b, "\treturn reyloEach(ctx, db, %s, %s, %s)\n}\n\n", text, argSlice, scan)
+		each := "reyloEach"
+		if prepares {
+			each = "reyloEachPrepared"
+			m.pkg.uses[each] = true
+		}
+		fmt.Fprintf(&b, "\treturn %s(ctx, db, %s, %s, %s)\n}\n\n", each, text, argSlice, scan)
 	default:
 		return "", fmt.Errorf("the statement's cardinality %q is new to this generator", card)
 	}
@@ -338,7 +373,7 @@ func (m *mapper) scanRow(q query, from string, cols []column, targets []string) 
 
 // selectsAll matches a statement that may return every column of a table, in the table's own order: one
 // with a * nothing is multiplied by after it, but count(*)'s, or with TABLE.
-var selectsAll = regexp.MustCompile(`(?im)(?:[^(/\s]|\*/)\s*\*\s*(?:\z|[,;)]|--|/\*|(?:from|into|where|union|except|intersect|order|limit|offset|fetch|for|group|having|window|option)\b)|\btable\s`)
+var selectsAll = regexp.MustCompile(`(?im)(?:[^(/\s]|\*/)\s*\*\s*(?:\z|[,;)]|--|#|/\*|(?:from|into|where|union|except|intersect|order|limit|offset|fetch|for|group|having|window|option)\b)|\btable\s`)
 
 // scan is what a row's Scan fills for a column: the row's field where the driver's value converts
 // to it, else the field through one of reylo.go's readers.
@@ -347,7 +382,7 @@ func (m *mapper) scan(c column) string {
 	base := strings.TrimPrefix(c.typ, "*")
 	if t := valueKind(c.slot.Type); m.pkg.target == pgx && t != nil {
 		switch {
-		case m.civil(t) || isRange(t) && m.via(t.Subtype) == "":
+		case m.civil(t) || isRange(t) && !ownRange(t) && m.via(t.Subtype) == "":
 			return dst
 		case m.via(t) != "":
 			// pgx gives a date or a time to a reader of its own as a time.Time, which has no infinity.
@@ -361,6 +396,15 @@ func (m *mapper) scan(c column) string {
 			m.pkg.uses[into] = true
 			return into + "(" + dst + ")"
 		}
+	}
+	if t := c.slot.Type; t != nil && t.Kind == "json_encoded" {
+		read := m.fromJSON(Slot{Type: t.Value.Type, Nullable: c.slot.Nullable || t.Value.Nullable}, c.typ)
+		if m.pkg.target == pgx {
+			m.pkg.uses["reyloScanAs"], m.pkg.uses["reyloReadDocument"] = true, true
+			return fmt.Sprintf("reyloScanAs(%s, reyloReadDocument(%s))", dst, read)
+		}
+		m.pkg.uses["reyloScanDocument"] = true
+		return fmt.Sprintf("reyloScanDocument(%s, %s)", dst, read)
 	}
 	if m.wired(c.slot.Type) {
 		m.pkg.uses["reyloScanAs"] = true
@@ -432,6 +476,8 @@ func (m *mapper) reader(t *Type, goType string) string {
 		return "reyloSQLiteStored"
 	case m.pkg.dialect == "sqlite" && t.Kind == "uuid":
 		return "reyloSQLiteUUID"
+	case m.pkg.dialect == "sqlite" && t.number():
+		return "reyloParseNumber"
 	}
 	switch {
 	case t.Kind == "decimal" && goType == "float64":
@@ -487,10 +533,158 @@ func (m *mapper) reader(t *Type, goType string) string {
 	return ""
 }
 
-// bind is the value a parameter is bound as: the field itself where the driver takes it, else the
-// field through one of reylo.go's writers. A nil slice for a parameter that takes no null, a
-// JSON one neither, binds as an empty one, and a JSON document as its text, on both targets.
+// bind is the value a parameter is bound as, whose errors name it.
 func (m *mapper) bind(s Slot, goType, field string) string {
+	return m.named(s, goType, field, m.written(s, goType, field))
+}
+
+// named is a parameter's bound value arg, whose error names it: a value one of reylo.go's writers can't
+// write, or a null for a parameter that takes none. A pgtype value that isn't Valid is a null, as a zero
+// netip.Prefix or Addr is, and pgx would send either as one.
+func (m *mapper) named(s Slot, goType, field, arg string) string {
+	where := strconv.Quote(fmt.Sprintf("%s: parameter :%s", m.file.source, s.Name))
+	arg = m.noNulls(s.Type, goType, field, arg)
+	if v := valid(goType, field); v != "" && !(nilable[goType] && (s.Nullable || s.Optional)) {
+		m.pkg.uses["reyloNotNull"] = true
+		arg = fmt.Sprintf("reyloNotNull(%s, %s)", v, arg)
+	}
+	if writer, _, ok := strings.Cut(arg, "("); ok && refuses(writer) {
+		m.pkg.uses["reyloNamed"] = true
+		return fmt.Sprintf("reyloNamed(%s, %s)", where, arg)
+	}
+	return arg
+}
+
+// noNulls is a Postgres array's bound value arg, or an error where one of its elements is a null, a nil slice
+// among them: a parameter's list, or a row member's, takes none.
+func (m *mapper) noNulls(t *Type, goType, field, arg string) string {
+	if t = valueKind(t); m.pkg.target != pgx || t == nil || t.Kind != "array" {
+		return arg
+	}
+	list, pointer := strings.CutPrefix(goType, "*")
+	each, elements, held := "", field, ""
+	if e, ok := strings.CutPrefix(list, "[]"); ok {
+		each, held = e, "reyloListOf"
+	} else if e, ok := strings.CutPrefix(list, "pgtype.Array["); ok {
+		each, held = strings.TrimSuffix(e, "]"), "reyloElementsIn"
+		if !pointer {
+			elements += ".Elements"
+		}
+	}
+	test := valid(each, "v")
+	if isSlice(each) || each == "json.RawMessage" {
+		test = "v != nil"
+	}
+	if test == "" {
+		return arg
+	}
+	if pointer {
+		m.pkg.uses[held] = true
+		elements = held + "(" + field + ")"
+	}
+	m.pkg.uses["reyloNoNulls"], m.file.imports["slices"] = true, true
+	return fmt.Sprintf("reyloNoNulls(slices.IndexFunc(%s, func(v %s) bool { return %s }), %s)", elements, each, negated(test), arg)
+}
+
+// negated is a test valid gives, turned round.
+func negated(test string) string {
+	if v, ok := strings.CutSuffix(test, " != nil"); ok {
+		return v + " == nil"
+	}
+	if v, ok := strings.CutPrefix(test, "!"); ok {
+		return v
+	}
+	return "!" + test
+}
+
+// leavingOut is the expression of a MySQL insert without the columns that a call's rows leave out for their
+// defaults, or "" for a parameter none of whose members may be.
+func (m *mapper) leavingOut(q query, s Slot, field string) (string, error) {
+	row, many := s.Type, false
+	if row != nil && row.Element != nil {
+		row, many = row.Element.Type, true
+	}
+	if m.pkg.dialect != "mysql" || row == nil || !slices.ContainsFunc(row.Fields, func(f Slot) bool { return f.Optional && !f.Nullable }) {
+		return "", nil
+	}
+	if len(s.Lists) == 0 {
+		return "", fmt.Errorf("the parameter :%s has a member that a row may leave out, and the engine gave no list that names it", s.Name)
+	}
+	// The last first, so that writing one moves none of the others.
+	lists := slices.SortedFunc(slices.Values(s.Lists), func(a, b List) int { return b.Start - a.Start })
+	name, err := m.fresh(unexported(m.query)+exported(s.Name)+"Lists", "the lists of the parameter :"+s.Name)
+	if err != nil {
+		return "", err
+	}
+	var b strings.Builder
+	fmt.Fprintf(&b, "// %s is where the statement names each member of the parameter :%s.\nvar %[1]s = []reyloList{\n", name, s.Name)
+	for _, l := range lists {
+		if l.Start < 0 || l.End > len(q.desc.SQL) || l.Start > l.End || q.desc.SQL[l.Start:l.End] != strings.Join(l.Entries, ", ") || len(l.Entries) != len(row.Fields) {
+			return "", fmt.Errorf("the engine's list of the parameter :%s isn't the statement's", s.Name)
+		}
+		fmt.Fprintf(&b, "\t{%d, %d, %#v},\n", l.Start, l.End, l.Entries)
+	}
+	m.file.decls = append(m.file.decls, b.String()+"}\n")
+	m.pkg.uses["reyloLeavingOut"] = true
+	if many {
+		field += "..."
+	}
+	return fmt.Sprintf("reyloLeavingOut(%q, %sSQL, %s, %s)", fmt.Sprintf("%s: parameter :%s", m.file.source, s.Name), unexported(m.query), name, field), nil
+}
+
+// orEmpty is a list or a map for a parameter that takes no null: an empty one for nil.
+func (m *mapper) orEmpty(goType, field string) string {
+	name := "reyloOrEmpty"
+	switch {
+	case goType == hstore:
+		name = "reyloOrEmptyHstore"
+	case isMap(goType):
+		name = "reyloOrEmptyMap"
+	}
+	m.pkg.uses[name] = true
+	return name + "(" + field + ")"
+}
+
+// filled is a pointer to a goType, to an empty one where that is a list or a map and the pointer is to a nil one.
+func (m *mapper) filled(goType, field string) string {
+	name := "reyloFill"
+	switch {
+	case goType == hstore:
+		name = "reyloFillHstore"
+	case isMap(goType):
+		name = "reyloFillMap"
+	case !isSlice(goType):
+		return field
+	}
+	m.pkg.uses[name] = true
+	return name + "(" + field + ")"
+}
+
+// valid is the test that v, a value of goType, is no null, or "" for a type that can't say one.
+func valid(goType, v string) string {
+	switch {
+	case strings.HasPrefix(goType, "netip."):
+		return v + ".IsValid()"
+	case goType == "net.HardwareAddr":
+		return v + " != nil"
+	case goType == "geom.T":
+		// Its writers take reyloIsNil too.
+		return "!reyloIsNil(" + v + ")"
+	case strings.HasPrefix(goType, "pgtype.") && !isSlice(goType):
+		return v + ".Valid"
+	}
+	return ""
+}
+
+// refuses says whether a helper may give a value that can't be sent (reyloUnwritten).
+func refuses(name string) bool {
+	return name == "reyloUnwritten" || slices.ContainsFunc(helpers[name].needs, refuses)
+}
+
+// written is a parameter's value as the driver takes it: the field itself, or the field through one of
+// reylo.go's writers. A nil slice for a parameter that takes no null, a JSON one neither, binds as an
+// empty one, and a JSON document as its text, on both targets.
+func (m *mapper) written(s Slot, goType, field string) string {
 	t := valueKind(s.Type)
 	nullable := s.Nullable || s.Optional
 	use := func(name, arg string) string {
@@ -500,35 +694,35 @@ func (m *mapper) bind(s Slot, goType, field string) string {
 	if t == nil {
 		return field
 	}
-	if isSlice(goType) && !nullable && !(t.Kind == "json" && admitsNull(t.Schema)) {
-		field = use("reyloOrEmpty", field)
+	cut := func(arg string) string { return fmt.Sprintf("%d, %s", t.digits(s.Cast), arg) }
+	if (isSlice(goType) || isMap(goType)) && !nullable && !(t.Kind == "json" && admitsNull(t.Schema)) {
+		field = m.orEmpty(goType, field)
+	}
+	if list, ok := strings.CutPrefix(goType, "*"); ok && t.Kind == "json" && !admitsNull(t.Schema) {
+		field = m.filled(list, field)
 	}
 	if m.wired(t) {
 		m.pkg.uses["reyloArg"] = true
-		arg := fmt.Sprintf("reyloArg(%s, %s)", field, m.writeAs(t, goType))
-		return m.row(s, arg)
+		return fmt.Sprintf("reyloArg(%s, %s)", field, m.writeAs(t, goType))
 	}
 	switch {
 	case t.Kind == "json" && strings.TrimPrefix(goType, "*") != "json.RawMessage" && nullable:
-		return use("reyloJSONOrNull", field)
+		return m.held(s, use("reyloJSONOrNull", field))
 	case t.Kind == "json" && strings.TrimPrefix(goType, "*") != "json.RawMessage":
-		return use("reyloJSONArg", field)
+		return m.held(s, use("reyloJSONArg", field))
 	case t.Kind == "json" && nullable:
-		return use("reyloRawOrNull", field)
+		return m.held(s, use("reyloRawOrNull", field))
 	case t.Kind == "json":
-		return use("reyloRawArg", field)
+		return m.held(s, use("reyloRawArg", field))
 	case structured(t):
 		// A row parameter's rows, which the statement reads from JSON.
-		m.pkg.uses["reyloDocument"] = true
-		where := fmt.Sprintf("%s: parameter :%s", m.file.source, s.Name)
-		doc := fmt.Sprintf("reyloRowsArg(%q, %s, %t)", where, field, nullable)
 		if t.Kind == "struct" {
 			if !strings.HasPrefix(goType, "*") {
 				field = "&" + field
 			}
-			doc = fmt.Sprintf("reyloRowArg(%q, %s)", where, field)
+			return use("reyloRowArg", field)
 		}
-		return m.row(s, doc)
+		return use("reyloRowsArg", fmt.Sprintf("%s, %t", field, nullable))
 	}
 	if c := m.pkg.codec(t); strings.HasPrefix(c, civilPath+".") {
 		if m.pkg.dialect != "sqlserver" && c == civilPath+".Date" {
@@ -539,7 +733,7 @@ func (m *mapper) bind(s Slot, goType, field string) string {
 			field = "&" + field
 		}
 		if m.pkg.dialect != "sqlserver" {
-			return use("reyloCivilMicros", field)
+			return use("reyloCivilTimeArg", cut(field))
 		}
 		return use("reyloCivilArg", field)
 	}
@@ -551,19 +745,16 @@ func (m *mapper) bind(s Slot, goType, field string) string {
 		return field
 	}
 	switch {
-	case t.Kind == "decimal" && strings.TrimPrefix(goType, "*") == "float64":
+	case (t.Kind == "float" || t.number()) && m.pkg.dialect == "sqlite":
 		if !strings.HasPrefix(goType, "*") {
 			field = "&" + field
 		}
-		return use("reyloExactArg", field)
+		if t.number() {
+			return use("reyloSQLiteNumberArg", field)
+		}
+		return use("reyloSQLiteFloat", field)
 	case isStamp(t) && strings.TrimPrefix(goType, "*") == "string":
-		if !strings.HasPrefix(goType, "*") {
-			field = "&" + field
-		}
-		m.pkg.uses["reyloStampArg"] = true
-		return fmt.Sprintf("reyloStampArg(%q, %s)", m.stampKind(t), field)
-	case strings.TrimPrefix(goType, "*") == "string":
-		return field
+		return m.stamp(t, goType, field, s.Cast)
 	case t.Kind == "geometry" && goType == "geom.T":
 		return use("reyloGeomArg", field)
 	case t.Kind == "enum" && t.Label == "enum":
@@ -576,11 +767,21 @@ func (m *mapper) bind(s Slot, goType, field string) string {
 		// MySQL's driver would move it to the zone its DSN names first, and so to another day.
 		return use("reyloDayText", field)
 	case (t.Kind == "datetime" || t.Kind == "instant") && m.pkg.dialect == "mysql":
-		return use("reyloMicros", field)
+		return use("reyloTimeArg", cut(field))
+	case m.pkg.dialect == "mysql" && s.Cast && m.holds(t) != "":
+		return m.heldWhole(t, goType, field)
+	case t.Kind == "decimal" && m.pkg.dialect == "mysql" && s.Cast && m.limited(t):
+		return m.keptText(t, m.asText(t, goType, field))
+	case t.Kind == "decimal" && m.pkg.dialect == "mysql" && (m.pkg.codec(t) == "string" || m.pkg.codec(t) == "float64"):
+		return use("reyloMySQLDecimal", m.asText(t, goType, field))
+	case m.pkg.dialect == "sqlserver" && (t.Kind == "date" || t.Kind == "datetime"):
+		return use("reyloYears", use("reyloWallClockArg", field))
+	case m.pkg.dialect == "sqlserver" && t.Kind == "zoned_datetime":
+		return use("reyloYears", field)
 	case t.Kind == "date" || t.Kind == "datetime":
 		return use("reyloWallClockArg", field)
 	case t.Kind == "duration":
-		return use("reyloMySQLTimeArg", field)
+		return use("reyloMySQLTimeArg", cut(field))
 	case t.Kind == "uuid":
 		return use("reyloUUIDArg", field)
 	case isSet(t):
@@ -592,33 +793,55 @@ func (m *mapper) bind(s Slot, goType, field string) string {
 	return field
 }
 
-// member is a member of a row parameter: its name in the JSON the statement reads the row from, its value as
-// that JSON writes it, and what a null there means.
-func (m *mapper) member(s Slot, goType, field string) string {
+// held is a JSON parameter's text arg, held to the schemas its casts write.
+func (m *mapper) held(s Slot, arg string) string {
+	for i, schema := range m.casts[""] {
+		if i == 0 && s.Optional && !s.Nullable {
+			// One left out has the default its schema gives it.
+			m.pkg.uses["reyloGiven"] = true
+			arg = fmt.Sprintf("reyloGiven(%s, %s)", schema, arg)
+		}
+		m.pkg.uses["reyloHeld"] = true
+		arg = fmt.Sprintf("reyloHeld(%s, %s)", schema, arg)
+	}
+	return arg
+}
+
+// member is a member of a row parameter, or of a composite in one: its name in the JSON the statement reads the row
+// from, its value as that JSON writes it, and what a null there means. A list in a composite may hold a null.
+func (m *mapper) member(s Slot, goType, field string, composite bool) string {
 	given := field
 	switch {
-	case !s.Nullable && isSlice(goType):
-		m.pkg.uses["reyloOrEmpty"] = true
-		field = "reyloOrEmpty(" + field + ")"
-	case strings.HasPrefix(goType, "*") && isSlice(goType[1:]):
-		m.pkg.uses["reyloFill"] = true
-		field = "reyloFill(" + field + ")"
+	case s.Type.Kind == "json" && admitsNull(s.Type.Schema):
+		// A nil one is a JSON null.
+	case !s.Nullable && (isSlice(goType) || isMap(goType)):
+		field = m.orEmpty(goType, field)
+	case strings.HasPrefix(goType, "*"):
+		field = m.filled(goType[1:], field)
 	}
 	value := field
 	if m.pkg.target == pgx {
 		if compositeIn(s.Type) != nil {
 			value = m.objectOf(s.Type, goType) + "(" + field + ")"
-		} else if t := valueKind(s.Type); !plainJSON(t, strings.TrimPrefix(goType, "*")) {
-			m.pkg.uses["reyloArg"] = true
+		} else if t := valueKind(s.Type); !plainJSON(t, strings.TrimPrefix(goType, "*")) || m.limited(t) {
+			m.pkg.uses["reyloArg"], m.own = true, true
 			write := m.writeAs(t, goType)
 			if strings.HasPrefix(goType, "*") && isSlice(goType[1:]) {
 				m.pkg.uses["reyloOrNull"] = true
 				write = "reyloOrNull(" + m.writeAs(t, goType[1:]) + ")"
 			}
+			m.own = false
 			value = fmt.Sprintf("reyloArg(%s, %s)", field, write)
 		}
 	} else {
 		value = m.sqlMember(s.Type, goType, field)
+	}
+	if !composite {
+		value = m.noNulls(s.Type, goType, given, value)
+		for _, schema := range m.casts[s.Name] {
+			m.pkg.uses["reyloHeldMember"] = true
+			value = fmt.Sprintf("reyloHeldMember(%s, %s)", schema, value)
+		}
 	}
 	out := fmt.Sprintf("{name: %q, value: %s", s.Name, value)
 	switch {
@@ -640,12 +863,15 @@ func (m *mapper) objectOf(t *Type, goType string) string {
 	if held, ok := strings.CutPrefix(goType, "*"); ok {
 		return use("reyloObjectOrNull") + "(" + m.objectOf(t, held) + ")"
 	}
+	if element, ok := strings.CutPrefix(goType, "pgtype.Array["); ok {
+		return use("reyloObjectsIn") + "(" + m.objectOf(t.Element.Type, strings.TrimSuffix(element, "]")) + ")"
+	}
 	if element, ok := strings.CutPrefix(goType, "[]"); ok {
 		return use("reyloObjectsOf") + "(" + m.objectOf(t.Element.Type, element) + ")"
 	}
 	if c := m.pkg.composites[goType]; c.members == "" {
 		for _, f := range c.slots {
-			c.members += "\t\t" + m.member(f.Slot, f.goType, "v."+f.field) + ",\n"
+			c.members += "\t\t" + m.member(f.Slot, f.goType, "v."+f.field, true) + ",\n"
 		}
 	}
 	return use("reyloObjectOf") + "[" + goType + "]"
@@ -679,6 +905,10 @@ func (m *mapper) sqlMember(t *Type, goType, field string) string {
 		}
 	}
 	t = valueKind(t)
+	cut := func(name string) string {
+		field = fmt.Sprintf("%d, %s", t.digits(true), field)
+		return use(name)
+	}
 	base := strings.TrimPrefix(goType, "*")
 	switch {
 	case t.Kind == "enum" && t.Label == "enum":
@@ -687,29 +917,46 @@ func (m *mapper) sqlMember(t *Type, goType, field string) string {
 			return use("reyloLabelOrNull")
 		}
 		return use("reyloLabel")
-	case isStamp(t) && base == "string":
+	case m.pkg.dialect == "mysql" && t.Kind == "string" && m.holds(t) != "":
+		return m.heldWhole(t, goType, field)
+	case m.pkg.dialect == "mysql" && t.Kind == "bytes" && m.holds(t) != "":
+		field = m.holds(t) + ", " + field
+		return use("reyloHexHeld")
+	case t.Kind == "decimal" && m.pkg.dialect == "mysql" && m.limited(t):
+		return m.keptText(t, m.asText(t, goType, field))
+	case t.Kind == "decimal" && m.pkg.dialect == "mysql" && (base == "string" || base == "float64"):
+		field = m.asText(t, goType, field)
+		return use("reyloMySQLDecimal")
+	case isStamp(t) && m.pkg.codec(t) == "string":
+		return m.stamp(t, goType, field, true)
+	case base == "string" && t.seconds() >= 0 && m.pkg.dialect == "mysql":
 		pointer()
-		m.pkg.uses["reyloStampArg"] = true
-		return fmt.Sprintf("reyloStampArg(%q, %s)", m.stampKind(t), field)
+		return cut("reyloValueCut")
 	case base == "string" || base == "json.RawMessage" || t.Kind == "json":
 		return field
-	case t.Kind == "decimal" && base == "float64":
-		pointer()
-		return use("reyloExactArg")
 	case t.Kind == "geometry" && base != "[]byte":
 		// The bytes a parameter of its own is bound as, or why it has none.
 		m.pkg.uses["reyloHexOf"] = true
-		return "reyloHexOf(" + m.bind(Slot{Name: "", Type: t, Nullable: true}, goType, field) + ")"
+		return "reyloHexOf(" + m.written(Slot{Type: t, Nullable: true}, goType, field) + ")"
 	case t.Kind == "bytes" || t.Kind == "geometry":
 		return use("reyloHex")
 	case isSet(t):
-		m.checkLabels(goType, t.Element.Type)
+		m.checkLabels(base, t.Element.Type)
+		if base != goType {
+			field = use("reyloListOf")
+		}
 		return use("reyloLabels")
 	case t.Kind == "duration":
-		return use("reyloMySQLTimeArg")
+		return cut("reyloMySQLTimeArg")
 	case t.Kind == "float" && m.pkg.dialect == "sqlite":
 		pointer()
 		return use("reyloSQLiteReal")
+	case t.Kind == "float" && m.pkg.dialect == "mysql":
+		pointer()
+		return use("reyloMySQLFloat")
+	case t.number() && m.pkg.dialect == "sqlite":
+		pointer()
+		return use("reyloSQLiteNumberMember")
 	case m.pkg.codec(t) == shopspring:
 		// Its text, which decimal.MarshalJSONWithoutQuotes would make a number, and MySQL a double.
 		pointer()
@@ -718,7 +965,7 @@ func (m *mapper) sqlMember(t *Type, goType, field string) string {
 		return use("reyloDayText")
 	case base == "civil.DateTime":
 		pointer()
-		return use("reyloCivilMicros")
+		return cut("reyloCivilTimeArg")
 	}
 	return field
 }
@@ -729,16 +976,6 @@ func (m *mapper) checkLabels(goType string, t *Type) {
 	m.pkg.labels[m.pkg.canonical(strings.TrimLeft(goType, "*[]"))] = t.Values
 }
 
-// row is a parameter's bound value arg, told which composite types it holds, whose fields the database is
-// asked for before it is sent.
-func (m *mapper) row(s Slot, arg string) string {
-	labels := compositesIn(s)
-	if m.pkg.target != pgx || len(labels) == 0 {
-		return arg
-	}
-	return fmt.Sprintf("reyloRow{%q, %s, []string{%s}}", fmt.Sprintf("%s: parameter :%s", m.file.source, s.Name), arg, quoted(labels))
-}
-
 // quoted is names as Go strings, joined by commas.
 func quoted(names []string) string {
 	each := make([]string, len(names))
@@ -746,6 +983,24 @@ func quoted(names []string) string {
 		each[i] = strconv.Quote(name)
 	}
 	return strings.Join(each, ", ")
+}
+
+// stamp is a date's or a time's text, given as a string, as database/sql takes it: cut to the digits of a second its type
+// keeps where that is the parameter's own, or to the most the database does.
+func (m *mapper) stamp(t *Type, goType, field string, own bool) string {
+	if !strings.HasPrefix(goType, "*") {
+		field = "&" + field
+	}
+	if m.pkg.dialect == "sqlserver" {
+		m.pkg.uses["reyloStampTime"] = true
+		layouts := `"2006-01-02"`
+		if t.Kind == "datetime" {
+			layouts = `"2006-01-02T15:04:05.9999999", "2006-01-02 15:04:05.9999999", "2006-01-02T15:04", "2006-01-02 15:04", "2006-01-02"`
+		}
+		return fmt.Sprintf("reyloStampTime(%s, %s)", field, layouts)
+	}
+	m.pkg.uses["reyloStampArg"] = true
+	return fmt.Sprintf("reyloStampArg(%q, %d, %s)", m.stampKind(t), t.digits(own), field)
 }
 
 // isStamp says whether t is a date, or a date and a time of day.
@@ -906,10 +1161,11 @@ func sortedImports(imports map[string]bool) []string {
 	return append(std, other...)
 }
 
-// goString writes the statement as a raw string where it can, and quoted where it holds a backquote.
+// goString writes the statement as a raw string where it can, and quoted where it holds a backquote, or what a
+// raw string can't: Go drops a carriage return from one, and takes no byte order mark in it.
 func goString(s string) string {
 	s = strings.TrimRight(s, "\n")
-	if !strings.Contains(s, "`") {
+	if !strings.ContainsAny(s, "`\r\ufeff\x00") && utf8.ValidString(s) {
 		return "`" + s + "`"
 	}
 	return strconv.Quote(s)

@@ -5,7 +5,7 @@ import { engine } from "../src/engine.ts";
 import type { ModuleInput } from "../src/loader.ts";
 import { withBases, type EngineType } from "../src/engine-type.ts";
 import { jsonNumbers } from "../src/render.ts";
-import { array, checked, field, my, pg, record } from "./descriptors.ts";
+import { array, built, field, my, oneOf, pg, places, record } from "./descriptors.ts";
 import { codeOf, columnsOf, inputOf, piecesOf, type Param } from "./emitted.ts";
 
 // Statements' analyses as the engine gave them, each with the project's settings, and the module a
@@ -44,21 +44,19 @@ test("a Postgres module imports the piece each of its columns and parameters nee
     assert.deepEqual((await pieces([array(pg(type))])).filter((p) => p !== "kindReader"), ["arrayReader", ...element].filter((p) => read !== "kindReader" || p !== "arrayReader").sort(), `${type}[]`);
     assert.deepEqual(await pieces([], [array(pg(type))]), ["arrayWriter", ...written].sort(), `a ${type}[] parameter`);
   }
-  // A row value's fields are in the live database's order.
-  const pair = record([field("a", pg("int4"))], "public.pair"), written = ["literalWriter", "orderedWriter", "rowOrder"];
+  // A row value's fields are in the live database's order, and a structured parameter's are written by name.
+  const pair = record([field("a", pg("int4"))], "public.pair");
   assert.deepEqual(await pieces([pair]), ["kindReader", "liveRows"]);
-  // And so are a parameter's, wherever in it a row value is, which are asked for first.
-  assert.deepEqual(await pieces([], [pair]), written);
-  assert.deepEqual(await pieces([], [array(pair)]), ["arrayWriter", ...written]);
-  assert.deepEqual(await pieces([], [{ type: array(record([field("p", pair)])), members: [{ written: "pair" }] }]), ["checkAny", "orderedWriter", "rowOrder", "rowsWriter", "writeJsonText"]);
-  assert.deepEqual(await pieces([], [record([field("m", pg("money"))], "public.priced")]), ["literalWriter", "moneyCheck", "orderedWriter", "rowOrder"]);
+  const holding = (type: EngineType) => [{ type: array(record([field("p", type)])), members: [{ written: "p" }] }];
+  assert.deepEqual(await pieces([], holding(pair)), ["checkAny", "rowsWriter", "writeJsonText"]);
+  assert.deepEqual(await pieces([], holding(record([field("m", pg("money"))], "public.priced"))), ["checkAny", "moneyCheck", "rowsWriter", "writeJsonText"]);
   // An array of a domain over an array type is written as each element's own literal.
   const ints = withBases(array(array(pg("int4"), true, "public.ints"), true, "public._ints"), { "public.ints": "_int4" });
   assert.deepEqual(await pieces([], [{ type: ints }]), ["wholeArrayWriter"]);
   // A structured parameter is written by its members' checks, and its money after the session's locale is checked.
   const rows = (type: EngineType) => ({ type: array(record([field("amount", type)])), members: [{ written: "amount" }] });
   assert.deepEqual(await pieces([], [rows(pg("text"))]), ["checkText", "rowsWriter", "writeJsonText"]);
-  assert.deepEqual(await pieces([], [rows(pg("money"))]), ["checkPlain", "moneyCheck", "rowsWriter", "writeJsonText"]);
+  assert.deepEqual(await pieces([], [rows(pg("money"))]), ["checkDecimal", "moneyCheck", "rowsWriter", "writeJsonText"]);
   assert.deepEqual(await pieces([], [rows(array(pg("int8")))]), ["checkArray", "checkInteger", "rowsWriter", "writeJsonText"]);
   assert.deepEqual(await pieces([], [rows(pg("point"))]), ["checkAny", "rowsWriter", "writeJsonText"]);
   assert.deepEqual(await pieces([], [rows(pg("inet"))]), ["checkPlain", "rowsWriter", "writeJsonText"]);
@@ -69,44 +67,46 @@ test("a Postgres module imports the piece each of its columns and parameters nee
 });
 
 test("the renderer and the emitted module agree on integer and dimension checks across JSON alternatives", async () => {
-  const int = { type: "integer", format: "int64" };
-  const small = { type: "integer", format: "int32", minimum: -2147483648, maximum: 2147483647 };
-  const float = { type: "number", format: "double" };
-  const object = (properties: object) => ({ type: "object", properties, additionalProperties: false });
-  const pair = (v: object) => ({ type: "array", prefixItems: [v, int], items: false });
-  const tuple = { type: "array", prefixItems: [{ type: "array", prefixItems: [{ type: "string" }], items: false }], items: false };
-  const either = (a: object, b: object) => checked({ anyOf: [a, b] });
+  const int = pg("int8"), small = pg("int4"), float = my("double"), text = pg("text");
+  const object = (fields: Record<string, EngineType>) => record(Object.entries(fields).map(([name, type]) => field(name, type)));
+  const map = (type: EngineType): EngineType => ({ kind: "map", key: { type: { kind: "string" } }, value: { type } });
+  const own = (element: EngineType) => array(element, false, "_own"), tuple = places(places(text));
+  const either = (a: EngineType, b: EngineType) => built(oneOf(a, b));
   const columns = [
     either(object({ v: int, id: int }), object({ v: float })),
-    either({ type: "object", additionalProperties: int }, object({ n: float })),
-    either(pair(int), { type: "array", prefixItems: [float, { type: "string" }], items: false }),
+    either(map(int), object({ n: float })),
+    either(places(int, int), places(float, text)),
     either(object({ v: int }), object({ n: float })),
-    either({ type: "array", items: int }, { type: "array", prefixItems: [float], items: false }),
-    either({ type: "object", additionalProperties: int }, object({ n: small })),
-    either({ type: "array", items: int }, { type: "array", prefixItems: [small], items: false }),
-    either(object({ v: { type: "array", items: int } }), object({ v: tuple })),
-    either({ type: "array", items: int }, { anyOf: [{ type: "array", items: int }, tuple] }),
+    either(own(int), places(float)),
+    either(map(int), object({ n: small })),
+    either(own(int), places(small)),
+    either(object({ v: own(int) }), object({ v: tuple })),
+    either(own(int), oneOf(own(int), tuple)),
   ].map((type, i) => ({ name: `c${i}`, type }));
+  // A schema a plan carries is of the JSON alone, whatever its types.
+  const list = { type: "array", items: { type: "integer" } }, listed = { type: "array", prefixItems: [{ type: "array", prefixItems: [{ type: "string" }], items: false, minItems: 1 }], items: false, minItems: 1 };
+  const holding = (v: object) => ({ type: "object", properties: { v }, required: ["v"], additionalProperties: false });
   const expected = [
-    { keys: [["v", "integer"], ["id", "integer"]] },
-    { keys: [], others: "integer" },
-    { items: false, elements: ["integer", "integer"] },
-    { keys: [["v", "integer"]] },
-    { items: "integer", flat: true },
-    { keys: [], others: "integer" },
-    { items: "integer", flat: true },
+    // Beside a float under its own key or place a 64-bit integer is that number, one past 2^53 - 1 refused, and a BigInt anywhere else.
+    { keys: [["v", "integer"], ["id", "bigint"]] },
+    { keys: [["n", "integer"]], others: "bigint" },
+    { items: false, elements: ["integer", "bigint"] },
+    { keys: [["v", "bigint"]] },
+    { items: "bigint", elements: ["integer"], flat: true },
+    // Beside a smaller integer both are BigInts.
+    { keys: [], others: "bigint" },
+    { items: "bigint", flat: true },
     // The whole document tells an array of too many dimensions from the tuple that holds one.
-    { either: [{ keys: [["v", { items: "integer", flat: true }]] }], nested: [{ anyOf: [object({ v: { type: "array", items: int } }), object({ v: tuple })] }] },
-    { either: [{ items: "integer", flat: true }], nested: [{ anyOf: [{ type: "array", items: int }, { anyOf: [{ type: "array", items: int }, tuple] }] }] },
+    { either: [{ keys: [["v", { items: "bigint", flat: true }]] }], nested: [{ anyOf: [holding(list), holding(listed)] }] },
+    { either: [{ items: "bigint", flat: true }], nested: [{ anyOf: [list, { anyOf: [list, listed] }] }] },
   ];
   assert.deepEqual(columns.map(({ type }) => jsonNumbers(type) ?? null), expected);
-  assert.deepEqual(jsonNumbers(columns[0]!.type, "sqlite"), { keys: [["v", "integer"], ["id", "integer"]] });
   const code = await codeOf({ dialect: "postgres", columns });
   assert.ok(code.includes(`read: [${expected.map((plan) => `/* @__PURE__ */ numbersReader(readJson, ${JSON.stringify(plan)}${JSON.stringify(plan).includes(`"nested"`) ? ", describes" : ""})`).join(", ")}]`), code);
 });
 
 test("a module's plan names each decimal inside a document, read as a decimal column is, and under js.codecs.decimal imports the codec's run time and library for it", async () => {
-  const doc = { kind: "json", label: "json", schema: { $schema: "https://json-schema.org/draft/2020-12/schema", type: "object", properties: { n: { anyOf: [{ type: "number", format: "decimal" }, { enum: ["NaN", "Infinity", "-Infinity"] }] } }, required: ["n"], additionalProperties: false } } as EngineType;
+  const doc = built(record([field("n", pg("numeric"))]));
   const emit = async (dialect: "postgres" | "sqlite", type: EngineType, decimal?: "decimal.js") =>
     (await engine("postgres")).emit(inputOf({ dialect, columns: [{ name: "doc", type }], codecs: decimal ? { decimal } : {} }));
   const plain = await emit("postgres", doc);
@@ -117,9 +117,10 @@ test("a module's plan names each decimal inside a document, read as a decimal co
   assert.match(coded.code, /^import ReyloDecimal from "decimal\.js";$/m);
   assert.match(coded.code, /codedNumbersReader\(readExactJson, \{"keys":\[\["n","decimal:decimal\.js"\]\]\}, \{ decimal: ReyloDecimal \}\)/);
   assert.deepEqual(coded.libraries, ["decimal.js"]);
-  // A document that is a lone number, alone or as a jsonb[]'s element, is that JSON number: nothing to read.
-  const lone = { kind: "json", label: "jsonb", schema: { $schema: "https://json-schema.org/draft/2020-12/schema", anyOf: [{ type: "number", format: "decimal" }, { enum: ["NaN", "Infinity", "-Infinity"] }] } } as EngineType;
-  for (const type of [lone, array(lone)]) assert.doesNotMatch((await emit("postgres", type)).code, /numbersReader/i);
+  // A document that is a lone number is read as its own text, alone and as a jsonb[]'s element.
+  const lone = built(pg("numeric"));
+  assert.match((await emit("postgres", lone)).code, /numbersReader\(readExactJson, "decimal"\)/);
+  assert.match((await emit("postgres", array(lone))).code, /numbersReader\(\/\* @__PURE__ \*\/ arrayReader\(readExactJson\), \{"items":"decimal"\}\)/);
   // A SQLite decimal is a number, inside a document too.
   assert.doesNotMatch((await emit("sqlite", doc, "decimal.js")).code, /numbersReader/i);
 });

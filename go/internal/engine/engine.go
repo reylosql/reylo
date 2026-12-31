@@ -21,6 +21,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"runtime/debug"
 	"strings"
 	"time"
 )
@@ -143,15 +144,15 @@ func Call(dialect string, request any) ([]byte, error) {
 	return out, nil
 }
 
-// Analyze runs `reylo analyze --format json` on files and returns its standard output, one
-// statement's descriptor per line. The engine writes each diagnostic to stderr itself; its exit code
-// is returned beside the output, 1 when a statement has a diagnostic.
+// Analyze runs `reylo analyze --format generator` on files and returns its standard output, a line for
+// each statement: its file, its descriptor and the JSON Schemas its casts write. The engine writes each diagnostic
+// to stderr itself; its exit code is returned beside the output, 1 when a statement has a diagnostic.
 func Analyze(files []string, url string, stderr io.Writer) ([]byte, int, error) {
 	bin, err := Path()
 	if err != nil {
 		return nil, 0, err
 	}
-	args := []string{"analyze", "--format", "json"}
+	args := []string{"analyze", "--format", "generator"}
 	if url != "" {
 		args = append(args, "--url", url)
 	}
@@ -162,11 +163,21 @@ func Analyze(files []string, url string, stderr io.Writer) ([]byte, int, error) 
 	if err := cmd.Run(); err != nil {
 		var exit *exec.ExitError
 		if errors.As(err, &exit) {
+			if exit.ExitCode() == 2 && os.Getenv("REYLO_ENGINE_PATH") == "" && !released() {
+				fmt.Fprintf(stderr, "This build of the generator is no release, and ran the engine of v%s, which may not print what it reads.\n  To build the engine of the same commit, in its checkout:\n    engine/build.sh --prepare\n    cargo build --release -p reylo-cli\n  To run it:\n    export REYLO_ENGINE_PATH=<checkout>/target/release/reylo\n", Version)
+			}
 			return out.Bytes(), exit.ExitCode(), nil
 		}
 		return nil, 0, err
 	}
 	return out.Bytes(), 0, nil
+}
+
+// released says whether this command was built from the module of its own version, whose release holds the engine
+// it was tested with. A build of a commit between releases was tested with another.
+func released() bool {
+	info, ok := debug.ReadBuildInfo()
+	return ok && info.Main.Version == "v"+Version
 }
 
 func sum(sums, asset string) (string, bool) {
@@ -207,22 +218,45 @@ func exeName() string {
 	return "reylo"
 }
 
+// retryAfter is how long download waits before it asks again, twice as long each time.
+var retryAfter = time.Second
+
+// download returns what url holds. It asks up to four times where the server fails or the connection does, as GitHub's
+// answers 502 now and then.
 func download(url string) ([]byte, error) {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Minute)
 	defer cancel()
+	for try, wait := 1, retryAfter; ; try, wait = try+1, wait*2 {
+		body, again, err := fetch(ctx, url)
+		if err == nil || !again || try == 4 {
+			return body, err
+		}
+		select {
+		case <-ctx.Done():
+			return nil, err
+		case <-time.After(wait):
+		}
+	}
+}
+
+// fetch asks for url once, and says whether asking again may do better.
+func fetch(ctx context.Context, url string) (body []byte, again bool, err error) {
 	req, err := http.NewRequestWithContext(ctx, http.MethodGet, url, nil)
 	if err != nil {
-		return nil, err
+		return nil, false, err
 	}
 	res, err := http.DefaultClient.Do(req)
 	if err != nil {
-		return nil, fmt.Errorf("downloading the engine: %w (REYLO_ENGINE_PATH names a reylo %s binary to run instead)", err, Version)
+		return nil, true, fmt.Errorf("downloading the engine: %w (REYLO_ENGINE_PATH names a reylo %s binary to run instead)", err, Version)
 	}
 	defer res.Body.Close()
 	if res.StatusCode != http.StatusOK {
-		return nil, fmt.Errorf("downloading %s: %s", url, res.Status)
+		return nil, res.StatusCode >= 500 || res.StatusCode == http.StatusTooManyRequests, fmt.Errorf("downloading %s: %s", url, res.Status)
 	}
-	return io.ReadAll(res.Body)
+	if body, err = io.ReadAll(res.Body); err != nil {
+		return nil, true, fmt.Errorf("downloading %s: %w", url, err)
+	}
+	return body, false, nil
 }
 
 // unpack writes the archive's binary into dir through a temporary directory beside it, so a

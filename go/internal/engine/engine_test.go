@@ -11,6 +11,7 @@ import (
 	"os"
 	"path/filepath"
 	"testing"
+	"time"
 )
 
 // archive packs files as the release packs a platform's binary: a gzipped tar.
@@ -134,5 +135,37 @@ func TestInstall(t *testing.T) {
 	os.Remove(bin)
 	if again, err := install(srv.URL+"/v1", cache, asset); err != nil || again != bin || !exists(bin) {
 		t.Fatalf("a damaged cache: %q %v", again, err)
+	}
+}
+
+// TestDownload asks again where the server or the connection fails, and not for what isn't there.
+func TestDownload(t *testing.T) {
+	defer func(d time.Duration) { retryAfter = d }(retryAfter)
+	retryAfter = time.Millisecond
+	asked := map[string]int{}
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		asked[r.URL.Path]++
+		switch {
+		case r.URL.Path == "/missing":
+			http.NotFound(w, r)
+		case r.URL.Path == "/down" || r.URL.Path == "/bad" && asked["/bad"] < 3:
+			w.WriteHeader(http.StatusBadGateway)
+		case r.URL.Path == "/cut" && asked["/cut"] == 1:
+			// Half of what it says it sends.
+			w.Header().Set("Content-Length", "12")
+			w.Write([]byte("engine"))
+		default:
+			w.Write([]byte("engine"))
+		}
+	}))
+	defer srv.Close()
+	for path, want := range map[string]struct {
+		asked int
+		body  string
+	}{"/there": {1, "engine"}, "/bad": {3, "engine"}, "/cut": {2, "engine"}, "/missing": {1, ""}, "/down": {4, ""}} {
+		body, err := download(srv.URL + path)
+		if asked[path] != want.asked || string(body) != want.body || (err != nil) != (want.body == "") {
+			t.Errorf("%s: %q %v, asked %d times", path, body, err, asked[path])
+		}
 	}
 }

@@ -1,4 +1,5 @@
-//! The labels of an ENUM or a SET column a result column reads through derived tables, WITH
+//! The labels of an ENUM or a SET column, the shape and the SRID of a spatial one, and what a JSON one was
+//! written from, that a result column or a value inside a document reads through derived tables, WITH
 //! queries and UNIONs, which the server's prepare does not give (measured on 8.4):
 //!
 //! - Through a derived table or a WITH query the column keeps the ENUM or SET flag, and its origin
@@ -12,19 +13,24 @@
 //! labels the catalog gives, or a derived table or a WITH query, whose column of that name is
 //! followed the same way; in a UNION, every side's column at its position is. A column of a
 //! UNION of ENUM columns holds the labels of every side's. A UNION of SET columns stays a string,
-//! since typing it as a SET would change the value `.run()` returns. A reference whose FROM item is not certain (an
+//! since typing it as a SET would change the value `.run()` returns, and one of spatial columns is
+//! any geometry where they differ. A view's ENUM column lists its labels, and its spatial one the shape
+//! an expression declares, which its values need not have, so that one is followed through the view's
+//! definition. A JSON column is followed to the item that writes its document, which is typed as it is
+//! in a statement of its own ([`crate::mysql::written`]); one of a LATERAL table, which reads the tables
+//! left of it, as a scalar subquery over those tables. A reference whose FROM item is not certain (an
 //! unqualified name where some FROM item's columns are unknown) and anything else (an
-//! expression, a literal, a recursive WITH query, a LATERAL table, a table function) reads no
+//! expression, a literal, a recursive WITH query, a LATERAL table's label, a table function) reads no
 //! labels, and the column keeps the server's type. So does a statement with a WITH in a set operation's
 //! operand before the last, whose scope reaches the operands after it
 //! ([`crate::mysql_derived::with_outlives_operand`]).
 
 use crate::api::{MysqlColumn, MysqlDescribe, Scope};
 use crate::host::{as_str, Host, Lazy};
-use crate::mysql::Views;
+use crate::mysql::{SessionDialect, Views};
 use crate::mysql_names::{column_reference, same_column, Read, Reads, TableName};
-use crate::types::Type;
-use syntax::mysql::ast::{Cte, ObjectNamePart, Query, Select, SelectItem, SetExpr, SetOperator, TableFactor, TableWithJoins, With};
+use crate::types::{Kind, Type};
+use syntax::mysql::ast::{Cte, Expr, GroupByExpr, ObjectNamePart, Query, Select, SelectItem, SetExpr, SetOperator, Statement, TableFactor, TableWithJoins, With};
 
 /// How many derived tables, WITH queries and UNION sides deep a column is followed.
 const MAX_DEPTH: usize = 8;
@@ -33,15 +39,34 @@ const MAX_DEPTH: usize = 8;
 const ENUM: u32 = 256;
 const SET: u32 = 2048;
 
-/// The labels a column holds: an ENUM's, or a SET's members'.
+/// The protocol's type for a spatial column.
+const GEOMETRY: u32 = 255;
+
+/// The protocol's type for a JSON column.
+const JSON: u32 = 245;
+
+/// The labels a column holds, an ENUM's or a SET's members', what a spatial column's definition holds
+/// its values to ([`crate::mysql_types::spatial`]), or what a JSON column's document was written from.
 #[derive(Debug, Clone, PartialEq)]
 enum Labels {
     Enum(Vec<String>),
     Set(Vec<String>),
+    Spatial(Type),
+    Document(Type),
+}
+
+/// What following a column asks: the views it may read, `None` where the server refused to list them, and the
+/// host and the session's dialect.
+#[derive(Clone, Copy)]
+struct Asked<'a, 'h> {
+    views: Option<&'a Views>,
+    host: &'a Host<'h>,
+    dialect: &'a SessionDialect,
 }
 
 impl Labels {
-    /// Both columns' labels, where they are of one kind: the first's, then the second's it lacks.
+    /// Both columns' labels, where they are of one kind: the first's, then the second's it lacks. Two spatial
+    /// columns' definitions are one where they are alike.
     fn merge(self, other: Labels) -> Option<Labels> {
         let join = |mut a: Vec<String>, b: Vec<String>| {
             for label in b {
@@ -54,13 +79,20 @@ impl Labels {
         match (self, other) {
             (Labels::Enum(a), Labels::Enum(b)) => Some(Labels::Enum(join(a, b))),
             (Labels::Set(a), Labels::Set(b)) => Some(Labels::Set(join(a, b))),
+            (Labels::Spatial(a), Labels::Spatial(b)) if a == b => Some(Labels::Spatial(a)),
+            (Labels::Document(a), Labels::Document(b)) => Some(Labels::Document(crate::shape::one_of(vec![a, b]))),
             _ => None,
         }
     }
 
-    /// Whether the server's flags for a column say it is of this kind.
-    fn flagged(&self, flags: u32) -> bool {
-        flags & if matches!(self, Labels::Enum(_)) { ENUM } else { SET } != 0
+    /// Whether the server says a column is of this kind.
+    fn fits(&self, column: &MysqlColumn) -> bool {
+        match self {
+            Labels::Enum(_) => column.flags & ENUM != 0,
+            Labels::Set(_) => column.flags & SET != 0,
+            Labels::Spatial(_) => column.r#type == GEOMETRY,
+            Labels::Document(_) => column.r#type == JSON,
+        }
     }
 
     fn of_all(all: Vec<Labels>) -> Option<Labels> {
@@ -71,9 +103,12 @@ impl Labels {
 }
 
 /// Per result column of `q`, as the server describes it (`raw`), the type with the labels of the
-/// ENUM or SET columns it reads itself, where the server's own type lacks them; `None` for every
-/// other column. `views`: the views it may read, `None` where the server refused to list them.
-pub(crate) fn columns(q: &Query, raw: &MysqlDescribe, views: Option<&Views>, host: &Host) -> Lazy<Vec<Option<Type>>> {
+/// ENUM or SET columns it reads itself, the shape and the SRID of the spatial ones, or what the documents
+/// of the JSON ones were written from, where the server's own type lacks them; `None` for every other column.
+/// `views`: the views it may read, `None` where the server refused to list them. `depth`: how many derived
+/// tables the query is inside.
+pub(crate) fn columns(q: &Query, raw: &MysqlDescribe, views: Option<&Views>, host: &Host, dialect: &SessionDialect, depth: usize) -> Lazy<Vec<Option<Type>>> {
+    let asked = Asked { views, host, dialect };
     if crate::mysql_derived::with_outlives_operand(q) || crate::mysql_derived::with_rebound(q) {
         return Some(vec![None; raw.columns.len()]);
     }
@@ -83,11 +118,11 @@ pub(crate) fn columns(q: &Query, raw: &MysqlDescribe, views: Option<&Views>, hos
     for (position, c) in raw.columns.iter().enumerate() {
         // A string column: one the server flags ENUM or SET, or any where a UNION may have lost the flag.
         let string = matches!(c.r#type, 15 | 253 | 254) && c.charset != crate::mysql_types::BINARY;
-        if !string || (c.flags & (ENUM | SET) == 0 && !set_operation) {
+        if !matches!(c.r#type, GEOMETRY | JSON) && (!string || (c.flags & (ENUM | SET) == 0 && !set_operation)) {
             out.push(None);
             continue;
         }
-        let traced = match trace(q, position, Some(raw), views, host, 0) {
+        let traced = match trace(q, position, Some(raw), asked, depth, depth) {
             Some(traced) => traced,
             None => {
                 pending = true;
@@ -100,6 +135,13 @@ pub(crate) fn columns(q: &Query, raw: &MysqlDescribe, views: Option<&Views>, hos
         let ty = match traced {
             Some(Labels::Enum(labels)) if c.flags & SET == 0 => Some(crate::mysql_types::enumeration(Some(labels))),
             Some(Labels::Set(labels)) if c.flags & SET != 0 => Some(crate::mysql_types::set_of(Some(labels))),
+            Some(Labels::Spatial(ty)) if c.r#type == GEOMETRY => Some(ty),
+            // One that would be refused where the statement writes it, whose query may be a view's, is any JSON.
+            Some(Labels::Document(ty)) if c.r#type == JSON => {
+                let ty = Type { label: Some("json".into()), ..crate::mysql_types::document(ty) };
+                let refused = crate::analysis::repeated_field(&ty).is_some() || reylo_engine_core::schema::refused(&ty, crate::dialect::Dialect::Mysql, &|_| None).is_some();
+                (!refused).then_some(ty)
+            }
             _ => None,
         };
         out.push(ty);
@@ -133,16 +175,24 @@ fn holds_set_operation(q: &Query) -> bool {
 }
 
 /// The labels the column at `position` of `q` holds, a query whose WITH holds every WITH query in
-/// scope. `described` is the server's description of `q` where the caller has it. The
+/// scope. `described` is the server's description of `q` where the caller has it. `from`: how deep the query
+/// the column is followed from is, whose own documents its analysis types. The
 /// outer `None` is a describe or a catalog query still to be answered.
-fn trace(q: &Query, position: usize, described: Option<&MysqlDescribe>, views: Option<&Views>, host: &Host, depth: usize) -> Lazy<Option<Labels>> {
-    if depth > MAX_DEPTH {
+fn trace(q: &Query, position: usize, described: Option<&MysqlDescribe>, asked: Asked, from: usize, depth: usize) -> Lazy<Option<Labels>> {
+    if depth > from + MAX_DEPTH {
         return Some(None);
     }
+    // A query several columns or sides of a UNION read is followed once for each of its columns.
+    let traced = asked.host.settled("mysql_labels::trace", &q.to_string(), &(q.clone(), position, from, depth, asked.views.is_some()), || follow(q, position, described, asked, from, depth))?;
+    Some(traced.as_ref().clone())
+}
+
+/// [`trace`], where nothing has followed the column yet.
+fn follow(q: &Query, position: usize, described: Option<&MysqlDescribe>, asked: Asked, from: usize, depth: usize) -> Lazy<Option<Labels>> {
     match q.body.as_ref() {
-        SetExpr::Select(select) => select_column(q, select, position, described, views, host, depth),
+        SetExpr::Select(select) => select_column(q, select, position, described, asked, from, depth),
         SetExpr::Query(inner) => match crate::mysql_derived::standalone(inner, q.with.as_ref()) {
-            Some(inner) => trace(&inner, position, None, views, host, depth + 1),
+            Some(inner) => trace(&inner, position, None, asked, from, depth + 1),
             None => Some(None),
         },
         SetExpr::SetOperation { op: SetOperator::Union, .. } => {
@@ -152,7 +202,7 @@ fn trace(q: &Query, position: usize, described: Option<&MysqlDescribe>, views: O
             let mut pending = false;
             for side in sides {
                 let side = Query { body: Box::new(side.clone()), order_by: None, limit_clause: None, fetch: None, locks: Vec::new(), for_clause: None, ..q.clone() };
-                match trace(&side, position, None, views, host, depth + 1) {
+                match trace(&side, position, None, asked, from, depth + 1) {
                     Some(Some(labels)) => found.push(labels),
                     Some(None) => return Some(None),
                     None => pending = true,
@@ -186,13 +236,16 @@ enum Item {
     /// A derived table's or a WITH query's query, standing alone with the WITH queries in its
     /// scope, and its column list where it has one.
     Query(Query, Vec<String>),
+    /// A LATERAL table's query, its column list, and a query over the tables left of it, whose one item is
+    /// to be a scalar subquery of it.
+    Lateral(Query, Vec<String>, Query),
     /// Anything whose columns are not followed.
     Unknown,
 }
 
 /// The FROM items of a query block, each with the name its columns are qualified by.
 fn items(q: &Query, select: &Select) -> Vec<(String, Item)> {
-    fn factor(q: &Query, t: &TableFactor, out: &mut Vec<(String, Item)>) {
+    fn factor(q: &Query, t: &TableFactor, left: &[TableWithJoins], out: &mut Vec<(String, Item)>) {
         match t {
             TableFactor::Table { name, alias, args: None, .. } => {
                 let aliased = alias.is_some();
@@ -233,37 +286,48 @@ fn items(q: &Query, select: &Select) -> Vec<(String, Item)> {
                 Some(alone) => out.push((alias.name.value.clone(), Item::Query(alone, alias.columns.iter().map(|c| c.name.value.clone()).collect()))),
                 None => out.push((alias.name.value.clone(), Item::Unknown)),
             },
-            TableFactor::NestedJoin { table_with_joins, .. } => from(q, table_with_joins, out),
+            TableFactor::Derived { lateral: true, subquery, alias: Some(alias), .. } if !left.is_empty() => {
+                let over = match q.body.as_ref() {
+                    SetExpr::Select(select) => Select { projection: Vec::new(), from: left.to_vec(), selection: None, group_by: GroupByExpr::Expressions(Vec::new(), Vec::new()), having: None, distinct: None, named_window: Vec::new(), ..select.as_ref().clone() },
+                    _ => return out.push((alias.name.value.clone(), Item::Unknown)),
+                };
+                let over = Query { body: Box::new(SetExpr::Select(Box::new(over))), order_by: None, limit_clause: None, fetch: None, locks: Vec::new(), for_clause: None, ..q.clone() };
+                out.push((alias.name.value.clone(), Item::Lateral(subquery.as_ref().clone(), alias.columns.iter().map(|c| c.name.value.clone()).collect(), over)));
+            }
+            // The tables left of the parentheses are none it holds a LATERAL one's beside.
+            TableFactor::NestedJoin { table_with_joins, .. } => from(q, table_with_joins, &[], out),
             // Not followed, but named: a qualifier this one may take is no other item's.
             TableFactor::Derived { alias, .. } | TableFactor::JsonTable { alias, .. } | TableFactor::TableFunction { alias, .. } | TableFactor::Function { alias, .. } => out.push((alias.as_ref().map(|a| a.name.value.clone()).unwrap_or_default(), Item::Unknown)),
             _ => out.push((String::new(), Item::Unknown)),
         }
     }
-    fn from(q: &Query, item: &TableWithJoins, out: &mut Vec<(String, Item)>) {
-        factor(q, &item.relation, out);
-        for join in &item.joins {
-            factor(q, &join.relation, out);
+    fn from(q: &Query, item: &TableWithJoins, left: &[TableWithJoins], out: &mut Vec<(String, Item)>) {
+        factor(q, &item.relation, left, out);
+        for (i, join) in item.joins.iter().enumerate() {
+            let beside = TableWithJoins { joins: item.joins[..i].to_vec(), ..item.clone() };
+            factor(q, &join.relation, &[left, &[beside]].concat(), out);
         }
     }
     let mut out = Vec::new();
-    for item in &select.from {
-        from(q, item, &mut out);
+    for (i, item) in select.from.iter().enumerate() {
+        from(q, item, &select.from[..i], &mut out);
     }
     out
 }
 
 /// The labels of the column at `position` of a query block: the column it references, in each
 /// FROM item that may hold it.
-fn select_column(q: &Query, select: &Select, position: usize, described: Option<&MysqlDescribe>, views: Option<&Views>, host: &Host, depth: usize) -> Lazy<Option<Labels>> {
+fn select_column(q: &Query, select: &Select, position: usize, described: Option<&MysqlDescribe>, asked: Asked, from: usize, depth: usize) -> Lazy<Option<Labels>> {
+    let Asked { views, host, dialect } = asked;
     // The server's own description of the column, which says what the name resolved to: the
     // catalog lists a table a TEMPORARY table of the same name hides from this session.
-    let asked;
+    let answered;
     let described = match described {
         Some(described) => described,
         None => match host.describe(&q.to_string())? {
             Ok(described) => {
-                asked = described;
-                &asked
+                answered = described;
+                &answered
             }
             Err(_) => return Some(None),
         },
@@ -271,6 +335,16 @@ fn select_column(q: &Query, select: &Select, position: usize, described: Option<
     let Some(column) = described.columns.get(position) else { return Some(None) };
     let listed = crate::mysql_names::items_at(select, described.columns.len());
     let listed = listed.at(position);
+    let json = column.r#type == JSON;
+    // The item that writes a document: in the query the column is followed from, its own analysis types it.
+    if let [SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. }] = listed {
+        if json && column_reference(e).is_none() {
+            return match views {
+                Some(views) if depth > from => Some(crate::mysql::written(q, position, views, host, dialect, from + 1)?.map(Labels::Document)),
+                _ => Some(None),
+            };
+        }
+    }
     let Some(reads) = listed.iter().map(|item| crate::mysql_names::read(item)).collect::<Option<Vec<Read>>>() else { return Some(None) };
     // The column's name: the reference's own, or behind a wildcard the name the server gives as its
     // origin.
@@ -296,19 +370,32 @@ fn select_column(q: &Query, select: &Select, position: usize, described: Option<
     if reads.iter().any(|read| read.wildcard) && may_hold_a_view(&items, &candidates, views) {
         candidates = items.iter().collect();
     }
+    // A JSON column of a table is what was stored there, which no query is asked for.
+    let holds_documents = |item: &Item| match item {
+        Item::Query(..) | Item::Lateral(..) => true,
+        Item::Table { schema, table, .. } => views.is_some_and(|views| views.table(schema.as_deref(), table)),
+        Item::Unknown => false,
+    };
+    if json && !candidates.iter().any(|(_, item)| holds_documents(item)) {
+        return Some(None);
+    }
     let mut found = Vec::new();
     let mut pending = false;
     for (_, item) in candidates {
         let labels = match item {
             Item::Unknown => return Some(None),
-            Item::Table { schema, table, .. } => match table_column(schema.as_deref(), table, name, host) {
-                Some(Column::Labelled(labels)) if labels.flagged(column.flags) => Some(Some(labels)),
+            Item::Lateral(inner, listed, over) => match if json { lateral_item(inner, listed, name, host)? } else { None } {
+                Some(item) => trace(&scalar(over, item), 0, None, asked, from, depth + 1),
+                None => return Some(None),
+            },
+            Item::Table { schema, table, .. } => match if json || column.r#type == GEOMETRY { defined(schema.as_deref(), table, name, asked, from, depth) } else { table_column(schema.as_deref(), table, name, host) } {
+                Some(Column::Labelled(labels)) if labels.fits(column) => Some(Some(labels)),
                 Some(Column::Absent) => continue,
                 Some(_) => Some(None),
                 None => None,
             },
             Item::Query(inner, listed) => match inner_position(inner, listed, name, host) {
-                Some(Found::At(i)) => trace(inner, i, None, views, host, depth + 1),
+                Some(Found::At(i)) => trace(inner, i, None, asked, from, depth + 1),
                 Some(Found::Absent) => continue,
                 Some(_) => Some(None),
                 None => None,
@@ -327,10 +414,27 @@ fn select_column(q: &Query, select: &Select, position: usize, described: Option<
     }
 }
 
+/// The table a FROM item named `name` reads under its own name, which a reference that names its schema reaches: one
+/// with no alias, or a view as the copy that materializes the statement reads it, `(SELECT * FROM a.items) AS items`
+/// ([`crate::mysql_derived::materialized`]).
+fn whole<'i>(name: &str, item: &'i Item) -> Option<TableName<'i>> {
+    match item {
+        Item::Table { schema, table, aliased: false } => Some(TableName { schema: schema.as_deref(), table }),
+        Item::Query(q, listed) if listed.is_empty() && crate::mysql_derived::reads_one_table(q) => {
+            let SetExpr::Select(select) = q.body.as_ref() else { return None };
+            match &select.from.first()?.relation {
+                TableFactor::Table { name: read, .. } => TableName::of(read).filter(|read| read.table == name),
+                _ => None,
+            }
+        }
+        _ => None,
+    }
+}
+
 /// The one FROM item a qualifier names, under the server's case rules, or `None` where it may name none or several. One that names the schema (`a.items`, `a.items.kind`) reaches only a table named so, or one named alone, which a server that took the reference reads as the current schema's, and never an alias: `a.items` beside `b.items` is the first.
 fn named(items: &[(String, Item)], qualifier: &TableName<'_>) -> Option<usize> {
     let Some(schema) = qualifier.schema else { return crate::mysql_names::item(items.iter().map(|(n, _)| n.as_str()), qualifier.table) };
-    let tables: Vec<usize> = items.iter().enumerate().filter(|(_, (_, item))| matches!(item, Item::Table { table, aliased: false, .. } if crate::mysql_names::may_match(table, qualifier.table))).map(|(i, _)| i).collect();
+    let tables: Vec<usize> = items.iter().enumerate().filter(|(_, (n, item))| whole(n, item).is_some_and(|named| crate::mysql_names::may_match(named.table, qualifier.table))).map(|(i, _)| i).collect();
     match of_schema(items, &tables, schema).as_slice() {
         [one] => Some(*one),
         _ => None,
@@ -339,10 +443,11 @@ fn named(items: &[(String, Item)], qualifier: &TableName<'_>) -> Option<usize> {
 
 /// Of `tables`, the FROM items of one table's name, those of `schema`: the ones that name it, where any does, else the ones named alone. A table named alone is the current schema's, and where that is `schema` too, it is the same table as one that names it, so a table that names the schema is always the one meant: `items` beside `b.items` is never `b`'s table but where it is the same one.
 fn of_schema(items: &[(String, Item)], tables: &[usize], schema: &str) -> Vec<usize> {
-    let written = |i: &usize| match &items[*i].1 {
-        Item::Table { schema: Some(written), .. } => Some(crate::mysql_names::may_match(written, schema)),
-        _ => None,
+    let written = |i: &usize| match &items[*i] {
+        (_, Item::Table { schema, .. }) => schema.as_deref(),
+        (n, item) => whole(n, item).and_then(|named| named.schema),
     };
+    let written = |i: &usize| written(i).map(|written| crate::mysql_names::may_match(written, schema));
     let named: Vec<usize> = tables.iter().copied().filter(|i| written(i) == Some(true)).collect();
     if !named.is_empty() {
         return named;
@@ -394,9 +499,68 @@ fn inner_position(inner: &Query, listed: &[String], name: &str, host: &Host) -> 
     })
 }
 
+/// A LATERAL table's query with its column `name` alone, as a scalar subquery selects it, where its select
+/// list or its column list names it.
+fn lateral_item(inner: &Query, listed: &[String], name: &str, host: &Host) -> Lazy<Option<Query>> {
+    let SetExpr::Select(select) = inner.body.as_ref() else { return Some(None) };
+    let at = match listed {
+        [] => select.projection.iter().position(|item| matches!(item, SelectItem::ExprWithAlias { alias, .. } if same_column(&alias.value, name))),
+        listed => listed.iter().position(|c| same_column(c, name)),
+    };
+    // A wildcard before it moves it.
+    if select.projection.iter().any(|item| !matches!(item, SelectItem::ExprWithAlias { .. } | SelectItem::UnnamedExpr(_))) {
+        return Some(None);
+    }
+    let Some(item) = at.and_then(|at| select.projection.get(at)) else { return Some(None) };
+    let mut alone = Select { projection: vec![item.clone()], ..select.as_ref().clone() };
+    let ask = |tables: &[String]| crate::mysql::table_columns(host, tables);
+    // What a query groups by says nothing of its types but the keys a ROLLUP nulls. One that names an item, by its
+    // position, or by its alias where no table it reads has such a column, is that item.
+    let GroupByExpr::Expressions(keys, modifiers) = &mut alone.group_by else { return Some(None) };
+    if !modifiers.is_empty() {
+        return Some(None);
+    }
+    for key in keys {
+        let at = match key {
+            Expr::Identifier(named) if crate::mysql_shape::reads_column(inner, &named.value, ask)? => None,
+            Expr::Identifier(named) => select.projection.iter().position(|item| matches!(item, SelectItem::ExprWithAlias { alias, .. } if same_column(&alias.value, &named.value))),
+            _ => crate::mysql::output_position(key).and_then(|place| place.checked_sub(1)),
+        };
+        if let Some(named) = at.and_then(|at| crate::mysql::item_expr(select.projection.get(at)?)) {
+            *key = named.clone();
+        }
+    }
+    // Nor do the groups its HAVING keeps, or the order of its rows, either of which may name an item left out. But a
+    // query that aggregates with no GROUP BY returns its one row over no rows too, which the item left alone may no
+    // longer show.
+    let surely = crate::mysql::lone_aggregate(select);
+    alone.having = counted().filter(|_| surely);
+    let alone = Query { body: Box::new(SetExpr::Select(Box::new(alone))), order_by: None, ..inner.clone() };
+    let may = |q: &Query| crate::mysql_shape::may_total(q, ask);
+    Some((surely || !may(inner)? || may(&alone)?).then_some(alone))
+}
+
+/// A test every group passes, `count(*) >= 0`.
+fn counted() -> Option<Expr> {
+    let Some(Statement::Query(q)) = crate::mysql::parse_default("select 1 having count(*) >= 0").ok()?.pop() else { return None };
+    match *q.body {
+        SetExpr::Select(select) => select.having,
+        _ => None,
+    }
+}
+
+/// The query `over` the tables left of a LATERAL one with its `item` as the one it selects.
+fn scalar(over: &Query, item: Query) -> Query {
+    let mut over = over.clone();
+    if let SetExpr::Select(select) = over.body.as_mut() {
+        select.projection = vec![SelectItem::ExprWithAlias { expr: Expr::Subquery(Box::new(item)), alias: syntax::mysql::ast::Ident::new("item") }];
+    }
+    over
+}
+
 /// What the catalog says of a base table's column.
 enum Column {
-    /// An ENUM or a SET column, with its labels.
+    /// An ENUM or a SET column, with its labels, or a spatial one, with what it declares.
     Labelled(Labels),
     /// A column of another type, or one whose labels are not read.
     Other,
@@ -439,6 +603,24 @@ fn table_column(schema: Option<&str>, table: &str, column: &str, host: &Host) ->
     })
 }
 
+/// A spatial column of a table of the session's database, with what its definition holds its values to, or that
+/// of the column a view reads there; or a JSON one a view's query writes.
+fn defined(schema: Option<&str>, table: &str, column: &str, asked: Asked, from: usize, depth: usize) -> Lazy<Column> {
+    let table = table.to_string();
+    let tables = crate::mysql_tables::of(asked.host, [&table])?;
+    let Some(found) = tables.get(&table).filter(|found| schema.is_none_or(|schema| schema == found.schema)) else { return Some(Column::Unknown) };
+    let Some(position) = found.columns.iter().position(|c| same_column(&c.name, column)) else { return Some(Column::Absent) };
+    let labels = if !found.is_view() {
+        crate::mysql_params::declared(found, &found.columns[position]).filter(|ty| matches!(ty.kind, Kind::Geometry(_))).map(Labels::Spatial)
+    } else {
+        match found.definition.as_deref().and_then(|definition| crate::mysql::parse_default(definition).ok()?.pop()) {
+            Some(Statement::Query(definition)) => trace(&definition, position, None, asked, from, depth + 1)?,
+            _ => None,
+        }
+    };
+    Some(labels.map_or(Column::Other, Column::Labelled))
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -453,6 +635,12 @@ mod tests {
         assert_eq!(Labels::of_all(vec![Labels::Set(s(&["x"])), Labels::Set(s(&["y"]))]), Some(Labels::Set(s(&["x", "y"]))));
         assert_eq!(Labels::of_all(vec![Labels::Enum(s(&["a"])), Labels::Set(s(&["a"]))]), None);
         assert_eq!(Labels::of_all(Vec::new()), None);
+        // Two spatial columns' shapes are one where each is the other's, SRID and all, and else any geometry.
+        let spatial = |shape: &str, srid: Option<i64>| Labels::Spatial(crate::mysql_types::spatial(shape, srid).unwrap());
+        assert_eq!(Labels::of_all(vec![spatial("point", Some(4326)), spatial("point", Some(4326))]), Some(spatial("point", Some(4326))));
+        for other in [spatial("point", None), spatial("polygon", Some(4326)), Labels::Enum(s(&["a"]))] {
+            assert_eq!(Labels::of_all(vec![spatial("point", Some(4326)), other]), None);
+        }
     }
 
     #[test]
@@ -466,7 +654,7 @@ mod tests {
             let mut answers: std::collections::HashMap<String, crate::api::Answer> = Default::default();
             for _ in 0..8 {
                 let host = Host::new(&answers);
-                if let Some(found) = columns(&q, &raw, Some(&Views::default()), &host) {
+                if let Some(found) = columns(&q, &raw, Some(&Views::default()), &host, &SessionDialect::default(), 0) {
                     return found[0].as_ref().map(Type::short);
                 }
                 for need in host.needs() {

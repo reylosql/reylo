@@ -88,16 +88,23 @@ function newestFirst(a: string, b: string): number {
 /** A release that could not be reached, as against one that was reached and refused. */
 class Unreachable extends Error {}
 
+/** The seconds to wait before each new try of a server that is busy: GitHub refuses a build machine now and then (429). */
+const WAITS = [2, 5, 10, 20];
+
 async function get(url: string, headers: Record<string, string> = {}): Promise<Uint8Array | undefined> {
-  let res: Response;
-  try {
-    res = await fetch(url, { headers: { 'user-agent': 'reylo-site', ...headers } });
-  } catch (error) {
-    throw new Unreachable(`${url}: ${(error as Error).cause ?? (error as Error).message}`);
+  for (let tries = 0; ; tries++) {
+    let res: Response;
+    try {
+      res = await fetch(url, { headers: { 'user-agent': 'reylo-site', ...headers } });
+    } catch (error) {
+      throw new Unreachable(`${url}: ${(error as Error).cause ?? (error as Error).message}`);
+    }
+    if (res.status === 404) return undefined;
+    if (res.ok) return new Uint8Array(await res.arrayBuffer());
+    const wait = res.status === 429 || res.status >= 500 ? WAITS[tries] : undefined;
+    if (wait === undefined) throw new Unreachable(`${url}: ${res.status} ${res.statusText}`);
+    await new Promise((resolve) => setTimeout(resolve, wait * 1000));
   }
-  if (res.status === 404) return undefined;
-  if (!res.ok) throw new Unreachable(`${url}: ${res.status} ${res.statusText}`);
-  return new Uint8Array(await res.arrayBuffer());
 }
 
 function github(): Releases {

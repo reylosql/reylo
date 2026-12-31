@@ -11,6 +11,12 @@ importers:
       mssql:
         specifier: '*'
         version: 12.8.9
+      mysql2:
+        specifier: '>=3.27.0'
+        version: 3.27.0(@types/node@26.6.6)
+      postgres:
+        specifier: '>=4.2.0'
+        version: 4.4.0
     devDependencies:
       '@bytecodealliance/jco':
         specifier: 1.39.0
@@ -1916,6 +1922,10 @@ packages:
   postgres-range@1.1.4:
     resolution: {integrity: sha512-i/hbxIE9803Alj/6ytL7UHQxRvZkI9O4Sy+J3HGc4F4oo/2eQAjTSNJ0bfxyse3bH0nuVesCk+3IRLaMtG3H6w==}
 
+  postgres@4.4.0:
+    resolution: {integrity: sha512-OR7jbRWqjJO0XIKDPkNF7la2bG0ANYGYsrdOsU/CuaPmU+ACp8KsUrlrRlXA6BghcImnLswCI3NZABcdguKs6w==}
+    engines: {node: '>=18'}
+
   powershell-utils@0.2.1:
     resolution: {integrity: sha512-C+y9x90UElAddDZmV4qOx9W53B61PO7cIqWz2dQsWlwswuq4mr8NEwytdGKboYbQlGZ3awrkTeNvcZiZNHnQ8A==}
     engines: {node: '>=20'}
@@ -3597,6 +3607,8 @@ snapshots:
   postgres-interval@4.1.0: {}
 
   postgres-range@1.1.4: {}
+
+  postgres@4.4.0: {}
 
   powershell-utils@0.2.1: {}
 

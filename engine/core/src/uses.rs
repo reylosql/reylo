@@ -29,7 +29,7 @@ use crate::dialect::Dialect;
 use crate::host::{Host, Lazy};
 use crate::lex::{Lexed, Style};
 use crate::literal::{narrow, same_values, Literal};
-use crate::types::{ArrayType, IntegerType, Kind, Slot, StringType, Type};
+use crate::types::{ArrayType, IntegerType, JsonType, Kind, Size, Slot, StringType, Type};
 use std::collections::{HashMap, HashSet};
 
 /// The diagnostic code of a use of a parameter whose type no other use's fits inside, nor it in theirs.
@@ -256,20 +256,37 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
         // and a typed JSON parameter's schema and whether it may be left out. A use typed with the
         // others takes their one type, and no null.
         let typed: Vec<Option<Param>> = uses.iter().map(|&k| if converting[k] { own(k).cloned() } else { Some(Param { nullable: false, ..param.clone() }) }).collect();
-        let typed: Vec<(usize, Param)> = uses.iter().zip(typed).filter_map(|(&k, p)| Some((k, p?))).collect();
+        let mut typed: Vec<(usize, Param)> = uses.iter().zip(typed).filter_map(|(&k, p)| Some((k, p?))).collect();
         if typed.is_empty() {
             continue;
+        }
+        one_document(&mut typed);
+        // MySQL calls a use beside a TIMESTAMP a DATETIME, and the column alone says which it is, so uses of the
+        // two agree on what the statement binds: the TIMESTAMP, or the DATETIME where another column is one.
+        let moment = |t: &Type| matches!(t.kind, Kind::Instant(_) | Kind::DateTime(_));
+        if dialect == Dialect::Mysql && moment(&param.ty) {
+            let apart = |t: &Type| moment(t) && std::mem::discriminant(&t.kind) != std::mem::discriminant(&param.ty.kind);
+            typed.iter_mut().filter(|(_, p)| p.cast.is_none() && apart(&p.ty)).for_each(|(_, p)| p.ty = param.ty.clone());
+        }
+        // SQL Server has two names for one type, `decimal` and `numeric`, and calls a parameter it can't tell
+        // the digits of a (38, 19) of either, or a money beside one, but for one it multiplies, a decimal of no
+        // fixed digits. A use that is cast has the cast's type.
+        if let (Dialect::Sqlserver, Kind::Decimal(d)) = (dialect, &param.ty.kind) {
+            let money = |t: &Type| matches!(t.label.as_deref(), Some("money" | "smallmoney"));
+            let untold = |t: &Type| money(t) || matches!(&t.kind, Kind::Decimal(d) if d.precision.is_none() || (d.precision, d.max_scale) == (Some(38), Some(19)));
+            let any = d.precision.is_none();
+            typed.iter_mut().filter(|(_, p)| p.cast.is_none() && (p.ty.kind == param.ty.kind || any && untold(&p.ty))).for_each(|(_, p)| p.ty = param.ty.clone());
         }
         // The parameter takes the narrowest of its uses' types, the one whose values every other
         // use takes, and null only where every use does. Two uses where neither type holds the
         // other's values have no such type, and the later of them is an error. SQLite's columns of
         // NUMERIC affinity store any kind of value, so uses beside those alone agree, whatever kind a
         // CHECK keeps each to, on what the statement reads the parameter as.
-        let fits = |a: &Type, b: &Type| within(a, b) || one_storage(a, b, dialect);
+        let fits = |a: &Param, b: &Param| within(&a.ty, &b.ty) || one_storage(&a.ty, &b.ty, dialect) || dialect == Dialect::Mysql && sized_within(a, b);
         let alike = dialect == Dialect::Sqlite && typed.iter().all(|(_, p)| p.ty.is_unknown() || of_numeric_affinity(&p.ty));
-        let narrowest = typed.iter().find(|(_, p)| alike && !p.ty.is_unknown() || typed.iter().all(|(_, other)| fits(&p.ty, &other.ty)));
+        let narrowest = typed.iter().find(|(_, p)| alike && !p.ty.is_unknown() || typed.iter().all(|(_, other)| fits(p, other)));
         let Some((nk, narrowest)) = narrowest else {
-            let (i, j) = (0..typed.len()).flat_map(|j| (0..j).map(move |i| (i, j))).find(|&(i, j)| !fits(&typed[i].1.ty, &typed[j].1.ty) && !fits(&typed[j].1.ty, &typed[i].1.ty)).expect("types that each hold another's values have a narrowest");
+            let (i, j) = (0..typed.len()).flat_map(|j| (0..j).map(move |i| (i, j))).find(|&(i, j)| !fits(&typed[i].1, &typed[j].1) && !fits(&typed[j].1, &typed[i].1)).expect("types that each hold another's values have a narrowest");
             let (there, (k, here)) = (&typed[i].1.ty, &typed[j]);
             let (ty, p) = (&here.ty, &lexed.placeholders[*k]);
             let written = &sql[p.start..p.end];
@@ -287,7 +304,7 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
         // which can change what the statement does and returns. So it is that type, limited to
         // the narrowest's values. SQLite binds each value as it is, so a type of several kinds of
         // value, where one use takes a single kind, gives way to the narrowest's.
-        let wider = dialect == Dialect::Sqlite && matches!(param.ty.kind, Kind::Union(_)) && !typed.iter().all(|(_, p)| fits(&param.ty, &p.ty));
+        let wider = dialect == Dialect::Sqlite && matches!(param.ty.kind, Kind::Union(_)) && !typed.iter().all(|(_, p)| fits(param, p));
         let bound = if wider && !alike { Type { label: None, ..narrowest.ty.clone() } } else { param.ty.clone() };
         let ty = if alike { Some(bound.clone()) } else { bound_as(&narrowest.ty, &bound, dialect) };
         let Some(ty) = ty else {
@@ -296,12 +313,25 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
             differ.push(diag(format!("The parameter {written} is {} here, and the statement binds it as {}: {}.", declared::ty(dialect, &narrowest.ty), declared::ty(dialect, &bound), fix(written, &narrowest.ty, &bound, dialect)), p.start, p.end - p.start, CODE));
             continue;
         };
-        // A typed JSON parameter's schema and whether it may be left out are the caller's to meet,
-        // whatever type each schema reads as: every use must give the same.
-        if let Some((k, _)) = typed.iter().find(|(_, p)| p.schema != narrowest.schema || p.optional != narrowest.optional) {
+        // A writer checks one schema per parameter or member. Different checks can give
+        // the same type, so compare the schemas too. Rows of the same type have the
+        // same fields in the same order.
+        if let Some((k, _)) = typed.iter().find(|(_, p)| {
+            p.schema != narrowest.schema || p.optional != narrowest.optional || p.members.iter().zip(&narrowest.members).any(|(a, b)| a.schema != b.schema)
+        }) {
             let p = &lexed.placeholders[*k];
             let written = &sql[p.start..p.end];
             differ.push(diag(format!("The parameter {written} is checked against another JSON Schema here than at another use: write one schema at each use, or select it once in a with and read it from there."), p.start, p.end - p.start, CODE));
+            continue;
+        }
+        // The same holds for limits written on a member, such as varbinary(16).
+        if let Some((k, a, b)) = typed.iter().find_map(|(k, p)| {
+            let (a, b) = narrowest.members.iter().zip(&p.members).find(|(a, b)| !crate::structured::same_modifiers(a, b, dialect))?;
+            Some((*k, &a.written, &b.written))
+        }) {
+            let p = &lexed.placeholders[k];
+            let written = &sql[p.start..p.end];
+            differ.push(diag(format!("The parameter {written} has a member declared {b} here and {a} at another use: give it the same limits at each use."), p.start, p.end - p.start, CODE));
             continue;
         }
         // A cast the run time checks the value against is one per parameter: two uses cast to
@@ -334,10 +364,19 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
         for (_, p) in &typed {
             taken.comment = taken.comment.or_else(|| p.comment.clone());
             taken.cast = taken.cast.or_else(|| p.cast.clone());
+            // MySQL's BINARY and BINARY(1) agree, but only the latter gives the
+            // writer a length to check. Keep an explicit limit in either order.
+            for (member, other) in taken.members.iter_mut().zip(&p.members) {
+                if !member.written.contains('(') && other.written.contains('(') {
+                    member.written.clone_from(&other.written);
+                }
+            }
         }
         *param = Param { name: param.name.clone(), ..taken };
     }
-    if !differ.is_empty() {
+    // What refuses the statement only with its uses together says more than how they differ.
+    let together = each.diagnostics.is_empty() && !whole.diagnostics.is_empty();
+    if !differ.is_empty() && !together {
         return bare(sql, lexed, dialect, differ);
     }
     let diagnostics = match typing {
@@ -359,6 +398,21 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
         Typing::Shared(_) => whole.diagnostics.clone(),
     };
     Analysis { params, diagnostics, ..whole }
+}
+
+/// Gives uses that are JSON of one schema but for its formats, as two columns' CHECKs may declare them,
+/// that schema with the formats of each: a value is given once, and is the same JSON at every use.
+fn one_document(uses: &mut [(usize, Param)]) {
+    let schemas = uses.iter().map(|(_, p)| match &p.ty.kind {
+        Kind::Json(JsonType { schema: Some(schema) }) => Some(schema),
+        _ => None,
+    });
+    let Some(schema) = schemas.collect::<Option<Vec<_>>>().and_then(crate::schema_type::alike) else { return };
+    for (_, p) in uses {
+        if let Kind::Json(document) = &mut p.ty.kind {
+            document.schema = Some(schema.clone());
+        }
+    }
 }
 
 /// The type `bound`, which the database binds a parameter as, limited to the values of `narrowest`,
@@ -441,6 +495,11 @@ fn within(a: &Type, b: &Type) -> bool {
     }
     match (&a.kind, &b.kind) {
         (Kind::String(a), Kind::String(b)) => text_within(a, b),
+        (Kind::Bytes(a), Kind::Bytes(b)) => {
+            let ends = |size: &Option<Size>| size.as_ref().map_or((0, None), |s| (s.exact.or(s.min).unwrap_or(0), s.exact.or(s.max)));
+            let ((least, most), (from, to)) = (ends(&a.size), ends(&b.size));
+            least >= from && to.is_none_or(|to| most.is_some_and(|most| most <= to))
+        }
         (Kind::Integer(a), Kind::Integer(b)) => match (integer_ends(a, false), integer_ends(b, true)) {
             (Some((alo, ahi)), Some((blo, bhi))) => {
                 let low = blo.is_none_or(|blo| alo.is_some_and(|alo| alo >= blo));
@@ -460,14 +519,41 @@ fn within(a: &Type, b: &Type) -> bool {
     }
 }
 
+/// Whether every value of a decimal `a` is one of `b`'s, of as many digits on each side of the point or
+/// more, or of a time `a` one of `b`'s, of as many after its seconds: MySQL says a plain `decimal` or
+/// `datetime(6)` of a use it compares, whatever another is cast to or written to, and a plain `double`
+/// beside a cast to single precision. A cast is the parameter's own type, so no use beside it takes that
+/// type's place.
+fn sized_within(a: &Param, b: &Param) -> bool {
+    if a.cast.is_none() && b.cast.is_some() {
+        return false;
+    }
+    match (&a.ty.kind, &b.ty.kind) {
+        (Kind::Decimal(d), Kind::Decimal(e)) => d.precision.zip(d.max_scale).is_some_and(|(p, s)| {
+            let holds = e.precision.is_none_or(|q| e.max_scale.is_some_and(|t| s <= t && p as i32 - s <= q as i32 - t));
+            holds && a.ty.kind == b.ty.clone().with_scale(p, s).kind
+        }),
+        (Kind::Float(d), Kind::Float(e)) => a.cast.is_some() && d.exponent_bits <= e.exponent_bits && d.mantissa_bits <= e.mantissa_bits && (e.nan || !d.nan) && (e.infinity || !d.infinity),
+        _ => a.ty.second_digits().zip(b.ty.second_digits()).is_some_and(|(x, y)| x <= y && a.ty.kind == b.ty.clone().with_digits(x).kind),
+    }
+}
+
 /// Whether SQLite stores every value of `a` where it stores `b`'s, whatever each is declared: a DATE
 /// and a DATETIME both hold any value a NUMERIC column does, and one a CHECK keeps to a single kind of
 /// value holds what a column of that kind does. Elsewhere a name decides what a value becomes, as
 /// Postgres's `cidr` drops the host bits an `inet` keeps.
+///
+/// So is a number, where either type is one the statement computes, under no name, and `b` holds each
+/// kind of number `a` does: a cast to NUMERIC beside a REAL or a NUMERIC column. Text isn't, since a
+/// NUMERIC column makes a number of its digits.
 fn one_storage(a: &Type, b: &Type, dialect: Dialect) -> bool {
-    let holds = |b: &Type| matches!(&b.kind, Kind::Union(any) if any.members.iter().any(|m| m.kind == a.kind));
-    let stored = matches!(a.kind, Kind::Union(_)) || of_numeric_affinity(a);
-    dialect == Dialect::Sqlite && stored && (a.kind == b.kind || holds(b))
+    let Kind::Union(any) = &b.kind else {
+        return dialect == Dialect::Sqlite && a.kind == b.kind && (matches!(a.kind, Kind::Union(_)) || of_numeric_affinity(a));
+    };
+    let holds = |kind: &Kind| any.members.iter().any(|m| m.kind == *kind);
+    let stored = (matches!(a.kind, Kind::Union(_)) || of_numeric_affinity(a)) && (a.kind == b.kind || holds(&a.kind));
+    let number = (a.label.is_none() || b.label.is_none()) && a.members().iter().all(|m| matches!(m.kind, Kind::Integer(_) | Kind::Float(_)) && holds(&m.kind));
+    dialect == Dialect::Sqlite && (stored || number)
 }
 
 /// Whether a SQLite type is a value of a column of NUMERIC affinity, which stores any kind of value:
@@ -612,9 +698,43 @@ mod tests {
         let int = |bits: u32| Type::from(Kind::Integer(IntegerType { bits: Some(bits), ..IntegerType::default() }));
         assert!(within(&text(Some(10)), &text(None)) && !within(&text(None), &text(Some(10))));
         assert!(within(&text(Some(10)), &text(Some(20))) && !within(&text(Some(20)), &text(Some(10))));
+        let bytes = |size: Option<Size>| Type::from(Kind::Bytes(crate::types::BytesType { size, ..Default::default() }));
+        let (any, sixteen, four) = (bytes(None), bytes(Some(Size::at_most(16))), bytes(Some(Size::exact(4))));
+        assert!(within(&sixteen, &any) && within(&four, &any) && within(&four, &sixteen));
+        assert!(!within(&any, &sixteen) && !within(&sixteen, &four) && !within(&four, &bytes(Some(Size::at_most(3)))));
         assert!(within(&int(32), &int(64)) && !within(&int(64), &int(16)));
         // An integer read as a decimal is rounded where it is written to an integer column.
         assert!(!within(&int(32), &Type::from(Kind::Decimal(Default::default()))));
+        // A decimal's digits on each side of its point, and any sized one inside one of any size.
+        let within_sized = |a: &Type, b: &Type| sized_within(&Param::new("v", a.clone()), &Param::new("v", b.clone()));
+        let decimal = |p: u32, s: i32| Type::decimal(Default::default()).with_scale(p, s);
+        let plain = Type::decimal(Default::default());
+        assert!(within_sized(&decimal(12, 2), &plain) && !within_sized(&plain, &decimal(12, 2)));
+        assert!(within_sized(&decimal(12, 2), &decimal(14, 4)) && !within_sized(&decimal(12, 2), &decimal(13, 4)) && !within_sized(&decimal(14, 4), &decimal(12, 2)));
+        // On SQLite, a REAL the statement computes beside a cast to NUMERIC and a column of any kind of
+        // value, in the one direction that loses nothing.
+        let real = Type::from(Kind::Float(crate::types::FloatType { exponent_bits: 11, mantissa_bits: 52, infinity: true, ..Default::default() }));
+        let cast = crate::structured::sqlite_number();
+        let column = Type::union(vec![int(64), real.clone(), Type::string(), Type::bytes()]).named("NUMERIC");
+        let stores = |a: &Type, b: &Type| one_storage(a, b, Dialect::Sqlite);
+        assert!(stores(&real, &cast) && stores(&real, &column) && stores(&cast, &column));
+        assert!(!stores(&cast, &real) && !stores(&column, &real) && !stores(&column, &cast));
+        // A code of digits is no number: read as a NUMERIC column's, it would lose its leading zeros.
+        let code = Type::union(vec![Type::string(), Type::bytes()]).named("TEXT");
+        assert!(!stores(&code, &column) && !stores(&Type::string(), &column));
+        // Never in place of a wider one a use is cast to.
+        let cast = Param { cast: Some("decimal(14,4)".into()), ..Param::new("v", decimal(14, 4)) };
+        assert!(!sized_within(&Param::new("v", decimal(12, 2)), &cast) && sized_within(&cast, &Param::new("v", plain)));
+        // A cast to single precision beside a double, which holds each of its values: the caller asked for one.
+        let (single, double) = (Type::single(), Type::double());
+        let asked = Param { cast: Some("real".into()), ..Param::new("v", single.clone()) };
+        assert!(sized_within(&asked, &Param::new("v", double.clone())) && !sized_within(&Param::new("v", double.clone()), &asked));
+        assert!(!within_sized(&single, &double) && !within_sized(&double, &single));
+        // A time's after its seconds, its latest moment cut to them, but for a step of no decimal digit.
+        let at = |tick: &str| Type::from(Kind::DateTime(crate::types::DateTimeType { tick: Some(tick.into()), bounds: crate::types::Bounds::between("0000-01-01T00:00:00", "9999-12-31T23:59:59.999999"), ..Default::default() }));
+        let span = |digits: u32| Type::from(Kind::Duration(crate::types::DurationType { max: Some("PT838H59M59S".into()), tick: None, infinity: false })).with_digits(digits);
+        assert!(within_sized(&at("1/1000000").with_digits(3), &at("1/1000000")) && !within_sized(&at("1/1000000"), &at("1/1000000").with_digits(3)));
+        assert!(within_sized(&span(0), &span(6)) && !within_sized(&span(6), &span(0)) && !within_sized(&at("1/300"), &at("1/1000000")) && !within_sized(&span(0), &at("1/1000000")));
         // An integer of no stated width holds any whole number: every width's, and none of its
         // own fits one.
         let any = Type::from(Kind::Integer(IntegerType::default()));

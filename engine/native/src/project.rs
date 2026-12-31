@@ -1,9 +1,9 @@
 //! The project file, `.reylo.yaml` (or `.reylo.yml`), and the connection it names, resolved as the
 //! type check resolves them (src/project.ts): the file is `REYLO_CONFIG`, else the nearest one at or
 //! above the working directory, unless a package nearer ([`MANIFESTS`]: a `package.json`, a
-//! `Cargo.toml` or a `go.mod`) holds Reylo Migrate's files. A `${VAR}` in any of its keys comes
-//! from the process environment, then the `.env` files the project file names under `env`
-//! (`.env.local`, then `.env`, beside it, by default), and a key that needs one nothing sets is
+//! `Cargo.toml`, a `go.mod` or a `package.blood`) holds Reylo Migrate's files. A `${VAR}` in any of
+//! its keys comes from the process environment, then the `.env` files the project file names under
+//! `env` (`.env.local`, then `.env`, beside it, by default), and a key that needs one nothing sets is
 //! refused where it is read ([`Project::need`]); a `$(command)` in `direct_url` is replaced by what
 //! the command prints. The type check's connection is `direct_url`, else `DATABASE_URL`.
 
@@ -17,11 +17,11 @@ use std::path::{Path, PathBuf};
 pub mod embedded;
 
 const PROJECT_FILES: &[&str] = &[".reylo.yaml", ".reylo.yml"];
-/// The files that make a directory a project's root: a JavaScript package's, a Rust crate's or a Go
-/// module's. The type check (`MANIFESTS` in src/project.ts) and the Go module's search
+/// The files that make a directory a project's root: a JavaScript package's, a Rust crate's, a Go
+/// module's or a Blood package's. The type check (`MANIFESTS` in src/project.ts) and the Go module's search
 /// (`manifests` in go/internal/gen/project.go) keep the same list, and all three are held to
 /// project-cases.json.
-pub const MANIFESTS: &[&str] = &["package.json", "Cargo.toml", "go.mod"];
+pub const MANIFESTS: &[&str] = &["package.json", "Cargo.toml", "go.mod", "package.blood"];
 const DEFAULT_ENV_FILES: &[&str] = &[".env.local", ".env"];
 /// How long a `$(command)` in `direct_url` may run, as the type check allows it: a password
 /// manager's prompt is answered in that time.

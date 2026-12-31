@@ -2,12 +2,29 @@ between.sql: many (low: decimal(38,19), high: decimal(38,19)) -> { id: bigint }
 cast_param.sql: one (n: int, s: nvarchar(≤20 units, UTF-16, ill-formed)) -> { next: int?, s: nvarchar(≤20 units, UTF-16, ill-formed)? }
 casts.sql: one (n: int, d: decimal(10,2), t: nvarchar(UTF-16, ill-formed), b: bit, ts: datetimeoffset(offset), u: uniqueidentifier) -> { next: int?, twice: decimal(12,2)?, label: nvarchar(UTF-16, ill-formed)?, flag: bit?, at: datetimeoffset(offset)?, id: uniqueidentifier? }
 compare.sql: many (min: decimal(38,19), before: datetimeoffset(offset), status: varchar(≤10 bytes, windows-1252)) -> { id: bigint }
+compound_fallback.sql: many (after: bigint, price: decimal(38,19)) -> { total: decimal(12,2) }
+compound_tax.sql: many (tax: numeric) -> { credit: money(19,4, -922337203685477.5808..922337203685477.5807)? }
+compound_times.sql: at_most_one (rate: decimal, id: bigint) -> { id: bigint, total: decimal(12,2) }
+computed.sql: many (rate: numeric) -> { id: bigint, taxed: numeric?, whole: decimal, rounded: decimal(12,2)? }
+computed_cast.sql: many (rate: unknown) -> {  } !! reylo3: The parameter :rate is decimal(38, 19) here and numeric at its first use: select it once in a with and read it from there.
+computed_column.sql: many (price: decimal(38,19)) -> { id: bigint, price: decimal(38,19), twice: decimal(14,2) }
+computed_column_times.sql: many (price: unknown) -> {  } !! reylo6: SQL Server can't tell how many digits :price has, and the result depends on it: :price goes into a product or divides, and its type is also another value's, in isnull or lag, or its text is taken. Cast each use to the digits it has, as in :price::decimal(12, 4).
+computed_discount.sql: many (pct: decimal) -> { id: bigint, price: decimal }
+computed_dividend.sql: many (budget: numeric(38,19), least: decimal(38,19)) -> { id: bigint, share: numeric(38,17)?, every: decimal(38,2) }
+computed_fallback.sql: many (price: decimal(38,19)) -> { id: bigint, price: decimal(38,19), twice: decimal(14,2) }
+computed_fallback_times.sql: many (price: unknown) -> {  } !! reylo6: SQL Server can't tell how many digits :price has, and the result depends on it: :price goes into a product or divides, and its type is also another value's, in isnull or lag, or its text is taken. Cast each use to the digits it has, as in :price::decimal(12, 4).
+computed_hidden.sql: many (rate: numeric, other: numeric) -> { id: bigint, taxed: numeric?, adjusted: numeric, every: decimal }
+computed_json.sql: many (rate: numeric) -> { id: bigint, doc: json { gross?: numeric, net: decimal(12,2) }? }
+computed_money.sql: many (rate: numeric) -> { id: int, fee: numeric, owed: money(19,4, -922337203685477.5808..922337203685477.5807) }
+computed_quotient.sql: many (pct: numeric, other: numeric, budget: decimal(38,19)) -> { id: bigint, taxed: numeric?, adjusted: numeric, share: decimal }
+computed_sum.sql: many (rate: numeric) -> { id: bigint, gross: numeric?, every: numeric? }
 dates.sql: many (day: date, moment: datetimeoffset(offset)) -> { id: bigint }
 in_list.sql: many (a: int, b: int) -> { id: int }
 is_null.sql: many (name: nvarchar(≤100 units, UTF-16, ill-formed)) -> { id: int }
 lengths.sql: one (n: nvarchar(≤4000 units, UTF-16, ill-formed), v: varchar(≤8000 bytes, windows-1252), b: varbinary(≤8000), wide: nvarchar(UTF-16, ill-formed)) -> { n: int?, v: int?, b: int?, wide: bigint? }
 like.sql: many (pattern: nvarchar(≤4000 units, UTF-16, ill-formed)) -> { id: int }
 math.sql: many (amount: decimal(38,19)) -> { order_id: bigint, n: int }
+max_casts.sql: one (a: nvarchar(UTF-16, ill-formed), b: varchar(windows-1252), c: varbinary) -> { a: nvarchar(UTF-16, ill-formed)?, b: varchar(windows-1252)?, c: varbinary? }
 native.sql: many (min: decimal(38,19), before: datetimeoffset(offset), status: varchar(≤10 bytes, windows-1252)) -> { id: bigint }
 nullable_insert.sql: none (id: int, email: nvarchar(≤200 units, UTF-16, ill-formed), name: nvarchar(≤100 units, UTF-16, ill-formed)?, credit: money(19,4, -922337203685477.5808..922337203685477.5807)?) -> {  }
 repeated.sql: many (name: unknown) -> {  } !! reylo3: The parameter :name is nvarchar(100) here and int at its first use: cast each use to one type, as in :name::nvarchar or :name::int, or select it once in a with and read it from there.
@@ -20,3 +37,7 @@ repeated_variable_nullable.sql: many (name: nvarchar(≤100 units, UTF-16, ill-f
 repeated_widths.sql: one (x: bigint(-2147483648..2147483647)) -> { wide: bigint?, next: bigint? }
 repeated_widths_reversed.sql: one (x: int) -> { next: int?, wide: bigint? }
 top_param.sql: many (n: bigint) -> { id: int }
+whole_fallback.sql: many (price: unknown) -> {  } !! reylo6: SQL Server takes :price for a whole number, from the arithmetic it is in, and isnull or lag gives its type to another value too, which would lose its decimals. Cast each use to the type it has, as in :price::decimal(12, 4) or :price::int.
+whole_fallback_column.sql: many (price: unknown) -> {  } !! reylo6: SQL Server can't tell how many digits :price has, and the result depends on it: :price goes into a product or divides, and its type is also another value's, in isnull or lag, or its text is taken. Cast each use to the digits it has, as in :price::decimal(12, 4).
+whole_own.sql: many (qty: smallint, times: int) -> { order_id: bigint, qty: smallint, twice: int }
+whole_selector.sql: many (line: int) -> { order_id: bigint, line: decimal(16,4) }

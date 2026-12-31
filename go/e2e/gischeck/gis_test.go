@@ -4,6 +4,7 @@ package gischeck
 import (
 	"bytes"
 	"context"
+	"encoding/hex"
 	"math"
 	"os"
 	"reflect"
@@ -33,6 +34,17 @@ func TestPostGIS(t *testing.T) {
 			defer conn.Close(context.Background())
 			if _, err := conn.Exec(ctx, "truncate places"); err != nil {
 				t.Fatal(err)
+			}
+			ewkb := func(ewkt string) []byte {
+				var text string
+				if err := conn.QueryRow(ctx, "select $1::text::geometry::text", ewkt).Scan(&text); err != nil {
+					t.Fatal(err)
+				}
+				b, err := hex.DecodeString(text)
+				if err != nil {
+					t.Fatal(err)
+				}
+				return b
 			}
 			point := func(lng, lat float64) geom.T {
 				return geom.NewPointFlat(geom.XY, []float64{lng, lat}).SetSRID(4326)
@@ -82,14 +94,25 @@ func TestPostGIS(t *testing.T) {
 			if r, err := (giscodecs.GetPlaceQuery{ID: 8}).Run(ctx, conn); err != nil || !reflect.DeepEqual(r.Spot, point(1, 2)) {
 				t.Errorf("read %+v %v", r, err)
 			}
-			for want, spot := range map[string]geom.T{"does not match column SRID": geom.NewPointFlat(geom.XY, []float64{1, 2}).SetSRID(3857), "null value in column": nil} {
+			for want, spot := range map[string]geom.T{"does not match column SRID": geom.NewPointFlat(geom.XY, []float64{1, 2}).SetSRID(3857), "null, which it takes none of": nil} {
 				if _, err := (giscodecs.InsertPlaceQuery{ID: 7, Spot: spot}).Run(ctx, conn); err == nil || !strings.Contains(err.Error(), want) {
 					t.Errorf("%v: %v", spot, err)
+				}
+			}
+			// A geometry of another reference system, bytes that are none, and nil are errors.
+			for want, spot := range map[string][]byte{"does not match column SRID": ewkb("SRID=3857;POINT(1 2)"), "WKB structure": {1, 2}, "of no bytes": nil} {
+				if _, err := (gisdb.InsertPlaceQuery{ID: 5, Spot: spot}).Run(ctx, conn); err == nil || !strings.Contains(err.Error(), want) {
+					t.Errorf("%x: %v", spot, err)
 				}
 			}
 			// A nil pointer in the interface is a null too.
 			if _, err := (giscodecs.InsertPlaceQuery{ID: 9, Spot: spot, Area: (*geom.Polygon)(nil)}).Run(ctx, conn); err != nil {
 				t.Error(err)
+			}
+			for want, p := range map[string]gisdb.InsertPlacesPlace{"member spot: reylo: a geometry of no bytes": {ID: 5}, "member stops: element 1: reylo: a geometry of no bytes": {ID: 5, Spot: b.Spot, Stops: [][]byte{{}}}} {
+				if _, err := (gisdb.InsertPlacesQuery{Places: []gisdb.InsertPlacesPlace{p}}).Run(ctx, conn); err == nil || !strings.Contains(err.Error(), want) {
+					t.Errorf("%v, not %s", err, want)
+				}
 			}
 			if _, err := conn.Exec(ctx, "update places set stops = array[array[spot]] where id = 9"); err != nil {
 				t.Fatal(err)

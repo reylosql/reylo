@@ -1,6 +1,7 @@
 array_agg_guarded_bad_cast.sql: one () -> { ids: varchar? }
 array_agg_guarded_number.sql: one () -> { ids: varchar }
 array_agg_guarded_string.sql: one () -> { ids: varchar }
-object_guarded_column_top.sql: many () -> { o: json { id: int32 }, t: varchar }
+object_guarded_column_top.sql: many () -> { o: json { id: int }, t: varchar }
 object_guarded_string.sql: many () -> { first: varchar }
+object_through_merged.sql: many () -> { m: bigint | int?, y: bigint | int?, t: set{string}?, f: varchar?, k: varchar, d: decimal?, o: json { m: bigint | int?, y: bigint | int?, t: set{string}?, f: varchar?, k: varchar, d: decimal? } }
 scalar_guarded_by_object.sql: one () -> { o: varchar? }

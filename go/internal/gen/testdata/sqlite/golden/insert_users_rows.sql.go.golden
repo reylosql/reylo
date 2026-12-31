@@ -9,7 +9,7 @@ import (
 	"iter"
 )
 
-const insertUsersRowsSQL = `insert into users ("email", "name", "bio", "avatar") SELECT "reylo.e".value ->> '$."email"', "reylo.e".value ->> '$."name"', "reylo.e".value ->> '$."bio"', unhex("reylo.e".value ->> '$."avatar"') FROM json_each(?) AS "reylo.e" WHERE true ORDER BY "reylo.e".key returning id`
+const insertUsersRowsSQL = `insert into users ("email", "name", "bio", "avatar") SELECT coalesce("reylo.e".value ->> '$."email"', json('null for a not null member')), coalesce("reylo.e".value ->> '$."name"', json('null for a not null member')), "reylo.e".value ->> '$."bio"', unhex("reylo.e".value ->> '$."avatar"') FROM json_each(?) AS "reylo.e" WHERE true ORDER BY "reylo.e".key returning id`
 
 // InsertUsersRowsQuery is the statement in insert_users_rows.sql, with its parameters.
 type InsertUsersRowsQuery struct {
@@ -40,7 +40,7 @@ func (r InsertUsersRowsUser) reyloMembers() []reyloMember {
 
 // Run runs the statement and returns every row.
 func (q InsertUsersRowsQuery) Run(ctx context.Context, db DBTX) ([]InsertUsersRowsRow, error) {
-	rows, err := db.QueryContext(ctx, insertUsersRowsSQL, reyloRowsArg("insert_users_rows.sql: parameter :users", reyloOrEmpty(q.Users), false))
+	rows, err := db.QueryContext(ctx, insertUsersRowsSQL, reyloNamed("insert_users_rows.sql: parameter :users", reyloRowsArg(reyloOrEmpty(q.Users), false)))
 	if err != nil {
 		return nil, err
 	}
@@ -49,7 +49,7 @@ func (q InsertUsersRowsQuery) Run(ctx context.Context, db DBTX) ([]InsertUsersRo
 
 // All runs the statement and yields its rows as they arrive.
 func (q InsertUsersRowsQuery) All(ctx context.Context, db DBTX) iter.Seq2[InsertUsersRowsRow, error] {
-	return reyloEach(ctx, db, insertUsersRowsSQL, []any{reyloRowsArg("insert_users_rows.sql: parameter :users", reyloOrEmpty(q.Users), false)}, scanInsertUsersRowsRow)
+	return reyloEach(ctx, db, insertUsersRowsSQL, []any{reyloNamed("insert_users_rows.sql: parameter :users", reyloRowsArg(reyloOrEmpty(q.Users), false))}, scanInsertUsersRowsRow)
 }
 
 func scanInsertUsersRowsRow(rows *sql.Rows) (r InsertUsersRowsRow, err error) {

@@ -1,0 +1,1 @@
+select o.status, p.status as inner_status, json_object('status', o.status, 'inner_status', p.status) as doc from notes n left join orgs o on o.id = n.org_id and o.status = 'live' join orgs p on p.id = n.org_id where p.status = 'live'

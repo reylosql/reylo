@@ -20,9 +20,11 @@ use crate::{Dates, Decimals, Dialect, Features, Networks, Options};
 use proc_macro2::{Ident, Span, TokenStream as TokenStream2, TokenTree};
 use quote::{format_ident, quote};
 use reylo_engine_core::config::{RustCodecs, RustDates};
-use reylo_engine_core::types::{Kind, Type};
+use reylo_engine_core::types::{BytesType, IntegerType, Kind, Slot, StringType, StructType, Type};
 use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet, HashMap};
+
+mod documents;
 
 /// How a value at the bottom of a column's or a parameter's type is read and written.
 #[derive(Clone)]
@@ -44,6 +46,11 @@ pub enum Leaf {
     /// `serde_json::Value`. A field the crate declares for a parameter of one takes any value
     /// serde writes.
     Json(Option<TokenStream2>),
+    /// JSON the statement builds, `sqlx::types::Json` of what it holds, read through this type
+    /// (`reylo::__private::document::Document`).
+    Document(TokenStream2),
+    /// A value inside such JSON.
+    Inside(documents::Reader),
     /// A parameter bound through a wrapper of reylo's (`reylo::__private::PgCidr`) that declares the
     /// parameter's own type around the field's value, where sqlx would declare another that the server
     /// converts into it with a cast that changes the value.
@@ -96,6 +103,8 @@ pub enum Shape {
     Leaf { ty: TokenStream2, leaf: Leaf, enumeration: Option<EnumRef> },
     Option(Box<Shape>),
     Vec(Box<Shape>),
+    /// An array of any number of dimensions, of what it holds at the innermost: a `Vec` of `reylo::Nested`.
+    Nested(Box<Shape>),
 }
 
 impl Shape {
@@ -123,6 +132,10 @@ impl Shape {
                 let t = s.ty();
                 quote!(::std::vec::Vec<#t>)
             }
+            Shape::Nested(s) => {
+                let t = s.ty();
+                quote!(::std::vec::Vec<::reylo::Nested<#t>>)
+            }
         }
     }
 
@@ -132,7 +145,7 @@ impl Shape {
             Shape::Leaf { ty, leaf: Leaf::Exact, .. } => quote!(::reylo::Exact<#ty>),
             Shape::Leaf { leaf: Leaf::Label, .. } => quote!(::std::string::String),
             Shape::Leaf { leaf: Leaf::Via(codec), .. } => codec.wrapper(),
-            Shape::Leaf { leaf: Leaf::Codec { ty, .. }, .. } => ty.clone(),
+            Shape::Leaf { leaf: Leaf::Codec { ty, .. } | Leaf::Document(ty), .. } => ty.clone(),
             Shape::Leaf { ty, .. } => ty.clone(),
             Shape::Option(s) => {
                 let t = s.decode_ty();
@@ -142,6 +155,7 @@ impl Shape {
                 let t = s.decode_ty();
                 quote!(::std::vec::Vec<#t>)
             }
+            Shape::Nested(_) => self.pg_binary(quote!(v)).0,
         }
     }
 
@@ -149,7 +163,7 @@ impl Shape {
     pub fn innermost(&self) -> (&TokenStream2, &Leaf) {
         match self {
             Shape::Leaf { ty, leaf, .. } => (ty, leaf),
-            Shape::Option(s) | Shape::Vec(s) => s.innermost(),
+            Shape::Option(s) | Shape::Vec(s) | Shape::Nested(s) => s.innermost(),
         }
     }
 
@@ -159,7 +173,17 @@ impl Shape {
         match self {
             Shape::Vec(element) => Some(element.decode_ty()),
             Shape::Option(s) => s.element_decode_ty(),
-            Shape::Leaf { .. } => None,
+            // Its decode type checks its element itself.
+            Shape::Leaf { .. } | Shape::Nested(_) => None,
+        }
+    }
+
+    /// Whether the value is, or may be, an array of any number of dimensions.
+    pub fn nests(&self) -> bool {
+        match self {
+            Shape::Leaf { .. } => false,
+            Shape::Option(s) | Shape::Vec(s) => s.nests(),
+            Shape::Nested(_) => true,
         }
     }
 
@@ -167,7 +191,7 @@ impl Shape {
     pub fn enumeration(&self) -> Option<&EnumRef> {
         match self {
             Shape::Leaf { enumeration, .. } => enumeration.as_ref(),
-            Shape::Option(s) | Shape::Vec(s) => s.enumeration(),
+            Shape::Option(s) | Shape::Vec(s) | Shape::Nested(s) => s.enumeration(),
         }
     }
 
@@ -176,7 +200,7 @@ impl Shape {
         match self {
             Shape::Leaf { leaf: Leaf::Via(codec), .. } => Some(*codec),
             Shape::Leaf { .. } => None,
-            Shape::Option(s) | Shape::Vec(s) => s.bound_via(),
+            Shape::Option(s) | Shape::Vec(s) | Shape::Nested(s) => s.bound_via(),
         }
     }
 
@@ -184,7 +208,7 @@ impl Shape {
     pub fn declared(&self) -> bool {
         match self {
             Shape::Leaf { leaf, .. } => matches!(leaf, Leaf::Declared(_)),
-            Shape::Option(s) | Shape::Vec(s) => s.declared(),
+            Shape::Option(s) | Shape::Vec(s) | Shape::Nested(s) => s.declared(),
         }
     }
 
@@ -193,6 +217,7 @@ impl Shape {
         match self {
             Shape::Leaf { leaf, .. } => matches!(leaf, Leaf::Plain | Leaf::Composite | Leaf::Json(_) | Leaf::Declared(_)),
             Shape::Option(s) | Shape::Vec(s) => s.decoded_as_is(),
+            Shape::Nested(_) => false,
         }
     }
 
@@ -206,6 +231,7 @@ impl Shape {
             Shape::Leaf { leaf: Leaf::Exact, .. } => quote!(#v.0),
             Shape::Leaf { leaf: Leaf::Via(_), .. } => quote!(::core::convert::From::from(#v.0)),
             Shape::Leaf { leaf: Leaf::Codec { .. }, .. } => quote!(#v.0),
+            Shape::Leaf { leaf: Leaf::Document(_), .. } => quote!(::reylo::sqlx::types::Json(#v.0)),
             Shape::Leaf { ty, leaf: Leaf::Label, .. } => quote!(::reylo::__private::from_label::<#ty>(&#v, #column)?),
             Shape::Leaf { .. } => v,
             Shape::Option(s) => {
@@ -216,6 +242,7 @@ impl Shape {
                 let inner = s.decode(quote!(v), column);
                 quote!({ let mut out = ::std::vec::Vec::new(); for v in #v { out.push(#inner); } out })
             }
+            Shape::Nested(_) => self.pg_binary(v).1,
         }
     }
 
@@ -238,6 +265,10 @@ impl Shape {
                 let inner = s.encode_leaves(quote!(v), f);
                 quote!((#v).iter().map(|v| #inner).collect::<::std::vec::Vec<_>>())
             }
+            Shape::Nested(s) => {
+                let inner = s.encode_leaves(quote!(v), f);
+                quote!(::reylo::__private::BindNested(::reylo::__private::nest_ref(#v, &mut |v| #inner)))
+            }
         }
     }
 
@@ -253,6 +284,10 @@ impl Shape {
                 let inner = s.map_leaves(quote!(v), f);
                 quote!(#v.into_iter().map(|v| #inner).collect::<::std::vec::Vec<_>>())
             }
+            Shape::Nested(s) => {
+                let inner = s.map_leaves(quote!(v), f);
+                quote!(::reylo::__private::nest(#v, &mut |v| #inner))
+            }
         }
     }
 
@@ -264,6 +299,7 @@ impl Shape {
             Shape::Leaf { ty, leaf, enumeration } => match leaf {
                 Leaf::Codec { ty: w, .. } => (w.clone(), quote!(#v.0)),
                 Leaf::Via(codec) => (codec.wrapper(), quote!(::core::convert::From::from(#v.0))),
+                Leaf::Document(document) => (document.clone(), quote!(::reylo::sqlx::types::Json(#v.0))),
                 Leaf::Json(Some(inner)) => (quote!(::reylo::__private::PgBinaryJson<#inner>), quote!(::reylo::sqlx::types::Json(#v.0))),
                 _ if enumeration.is_some() => (quote!(::reylo::__private::PgBinaryEnum<#ty>), quote!(#v.0)),
                 _ => (ty.clone(), v),
@@ -288,6 +324,20 @@ impl Shape {
                     (quote!(::reylo::__private::PgBinaryArray<#el_ty>), mapped)
                 }
             },
+            Shape::Nested(inner) => {
+                let (element, codec) = match inner.as_ref() {
+                    Shape::Option(element) => (element.as_ref(), quote!(PgOptNested)),
+                    element => (element, quote!(PgNested)),
+                };
+                let (ty, unwrapped) = element.pg_binary(quote!(e));
+                let mapped = match (inner.as_ref(), unwrapped.to_string() == "e") {
+                    (_, true) => quote!(#v.0),
+                    (Shape::Option(_), false) => quote!(::reylo::__private::nest(#v.0, &mut |e: ::core::option::Option<#ty>| e.map(|e| #unwrapped))),
+                    (_, false) => quote!(::reylo::__private::nest(#v.0, &mut |e: #ty| #unwrapped)),
+                };
+                let known = element.decode_ty();
+                (quote!(::reylo::__private::#codec<#ty, #known>), mapped)
+            }
             Shape::Option(inner) => {
                 let (inner_ty, inner_unwrap) = inner.pg_binary(quote!(o));
                 let mapped = if inner_unwrap.to_string() == "o" {
@@ -307,8 +357,28 @@ impl Shape {
             Shape::Leaf { .. } => Ok(written.clone()),
             Shape::Option(s) => s.leaf_of(&generic_arg(written, "Option", name, "may be null: write its type as `Option<…>`")?, name),
             Shape::Vec(s) => s.leaf_of(&generic_arg(written, "Vec", name, "is an array: write its type as `Vec<…>`")?, name),
+            Shape::Nested(s) => {
+                let hint = "is an array of any number of dimensions: write its type as `Vec<reylo::Nested<…>>`";
+                s.leaf_of(&generic_arg(&generic_arg(written, "Vec", name, hint)?, "Nested", name, hint)?, name)
+            }
         }
     }
+}
+
+/// The narrowest integer that holds every one of `integers`, each its bits and whether it is unsigned: one of 64
+/// bits at most.
+fn holding(integers: impl Iterator<Item = (u32, bool)> + Clone) -> Option<IntegerType> {
+    let unsigned = integers.clone().all(|(_, unsigned)| unsigned);
+    // An unsigned one beside a signed one needs a bit for the sign.
+    let bits = integers.map(|(bits, un)| if un && !unsigned { bits + 1 } else { bits }).max()?;
+    let bits = [8, 16, 32, 64].into_iter().find(|width| bits <= *width)?;
+    Some(IntegerType { bits: Some(bits), unsigned, ..IntegerType::default() })
+}
+
+/// Whether MySQL cuts a value of `t` to what the cast `written` holds: a text or bytes only where it writes a
+/// length, since one of a `text` is a `char` of any.
+pub(crate) fn cuts(t: &Type, written: &str) -> bool {
+    !matches!(t.kind, Kind::String(_) | Kind::Bytes(_)) || written.contains('(')
 }
 
 /// Default encoding for a leaf value `v` (a reference to the field's value).
@@ -324,6 +394,60 @@ fn encode_leaf_default(leaf: &Leaf, ty: &TokenStream2, v: TokenStream2) -> Token
         Leaf::Structured { .. } => quote!(::reylo::__private::json_text(#v)),
         _ => quote!(::core::clone::Clone::clone(#v)),
     }
+}
+
+/// How a parameter's JSON is checked as it is written, where its type doesn't hold what the statement says of it.
+pub(crate) struct JsonCheck {
+    name: String,
+    of: Checks,
+}
+
+enum Checks {
+    /// Against the parameter's own JSON Schema, by the item that holds it.
+    Schema(Ident),
+    /// Each member by its `reylo::__private::Rule`, and the row by its `reylo::__private::Form`, of one row or
+    /// `many`.
+    Members { many: bool, form: TokenStream2, rules: Vec<TokenStream2> },
+}
+
+impl JsonCheck {
+    /// What is bound for `v`, a reference to the parameter's value.
+    pub fn value(&self, v: TokenStream2) -> TokenStream2 {
+        let name = &self.name;
+        match &self.of {
+            Checks::Schema(schema) => quote!(::reylo::sqlx::types::Json(::reylo::__private::checked(#name, &#schema, #v))),
+            Checks::Members { many, form, rules } => quote!(::reylo::__private::held_rows(#name, #many, &#form, &[#(#rules),*], #v)),
+        }
+    }
+}
+
+/// Whether the Rust type generated for a value of `schema` holds each of its rules by itself.
+fn holds(schema: &serde_json::Value) -> bool {
+    let serde_json::Value::Object(m) = schema else { return *schema == serde_json::Value::Bool(true) };
+    let kinds = match m.get("type") {
+        Some(serde_json::Value::Array(kinds)) => kinds.iter().filter_map(|k| k.as_str()).collect(),
+        kind => kind.and_then(|k| k.as_str()).into_iter().collect::<Vec<_>>(),
+    };
+    // No Rust type holds a null alone.
+    let kinds: Vec<&str> = kinds.into_iter().filter(|k| *k != "null").collect();
+    let named = m.get("properties").and_then(|p| p.as_object()).filter(|p| !p.is_empty());
+    m.iter().all(|(key, rule)| match key.as_str() {
+        "$schema" | "$comment" | "title" | "description" | "examples" | "deprecated" | "readOnly" | "writeOnly" => true,
+        "type" => kinds.len() == 1,
+        "format" => kinds == ["integer"] && matches!(rule.as_str(), Some("int8" | "uint8" | "int16" | "uint16" | "int32" | "uint32" | "int64" | "uint64")),
+        // A key that is no Rust name, or two that read as one, leave the object any JSON.
+        "properties" if kinds == ["object"] => {
+            let mut idents = BTreeSet::new();
+            named.into_iter().flatten().all(|(key, of)| holds(of) && json_key_ident(key).is_some_and(|ident| idents.insert(ident.to_string())))
+        }
+        "required" => named.is_some() && kinds == ["object"],
+        "items" => kinds == ["array"] && holds(rule),
+        "additionalProperties" if kinds == ["object"] => match rule {
+            serde_json::Value::Bool(allowed) => *allowed || named.is_some(),
+            of => named.is_none() && holds(of),
+        },
+        _ => false,
+    })
 }
 
 /// `X` in `written` as `Outer<X>`, or the error that says how to write it.
@@ -346,6 +470,8 @@ enum Use {
     Param,
     /// A field inside a generated `::row(…)` or `::rows(…)` struct: owned values serialized as JSON.
     StructField,
+    /// A value inside JSON the statement builds.
+    Inside,
 }
 
 /// Where a type stands: `path`, which an error names and the types written for it are named after
@@ -373,6 +499,13 @@ impl Place {
         Place { path: format!("{}_item", self.path), ..self.element() }
     }
 
+    /// A field of a composite type or a table's row, named after the field, and after its type too where
+    /// another item has that name.
+    fn field(of: &Type, name: &str) -> Place {
+        let of = of.label.as_deref().filter(|of| *of != "record").map(|of| unquoted(qualified(of).1));
+        Place { name: name.into(), path: of.map_or_else(|| name.into(), |of| format!("{of}_{name}")), one: false }
+    }
+
     /// The value of `key` in the object that stands here.
     fn inside(&self, key: &str) -> Place {
         Place { name: format!("{}_{key}", self.name), path: format!("{}_{key}", self.path), one: false }
@@ -388,6 +521,7 @@ impl std::fmt::Display for Place {
 /// An item the module holds, waiting for its name: its stand-in, the name it takes where no other
 /// item wants it, the one it takes where another does, and for one element of a list, the singular
 /// it takes instead where no other item has that name.
+#[derive(Clone)]
 struct Named {
     stand_in: Ident,
     base: String,
@@ -395,16 +529,21 @@ struct Named {
     singular: Option<String>,
 }
 
+#[derive(Clone)]
 struct Composite {
     ident: Ident,
     serialize: bool,
     compares: bool,
-    /// Take the field declarations once, if a structured parameter needs a wire serializer.
-    wire_fields: Option<Vec<(String, Ident, TokenStream2)>>,
+    /// Its fields: the key, the Rust name and the type of each.
+    fields: Vec<(String, Ident, TokenStream2)>,
+    /// Whether a structured parameter has needed its wire serializer, and a document its reader.
+    wired: bool,
+    read: bool,
 }
 
 /// A Postgres enum type a generated file declares once, in its schema's module, for every query
 /// of the file that reads or binds it.
+#[derive(Clone)]
 pub struct SharedEnum {
     /// The type, as `public.mood`.
     pub qualified: String,
@@ -448,6 +587,7 @@ impl Finished {
 
 /// The Rust types of one statement, and the items they need: an enum per database enum, a struct
 /// per JSON object the statement builds.
+#[derive(Clone)]
 pub struct Types {
     dialect: Dialect,
     options: Options,
@@ -456,6 +596,8 @@ pub struct Types {
     jiff_durations: bool,
     /// The crates the project file asks for, for the error where one's feature is off.
     codecs: RustCodecs,
+    /// Whether a Postgres array is typed with any number of dimensions.
+    nested_arrays: bool,
     /// Each domain the statement's types are named by, with its base type's name.
     domains: BTreeMap<String, String>,
     span: Span,
@@ -467,6 +609,10 @@ pub struct Types {
     enums: HashMap<String, EnumRef>,
     /// Each Postgres composite already written, keyed by its label and fields.
     composites: HashMap<String, Composite>,
+    /// Each object of a JSON Schema already written, by where it stands and its schema.
+    objects: HashMap<String, Ident>,
+    /// The composites a document holds as a struct of its own.
+    apart: BTreeSet<String>,
     /// Each generated hidden Postgres codec wrapper already written, by key → wrapper ident.
     codec_wrappers: HashMap<String, Ident>,
     named: Vec<Named>,
@@ -484,8 +630,9 @@ impl Types {
     }
 
     pub(crate) fn with_features(dialect: Dialect, features: Features, domains: BTreeMap<String, String>, span: Span, shared: bool) -> Types {
-        let Features { options, jiff, sqlx_durations, codecs } = features;
-        Types { dialect, options, jiff, jiff_durations: jiff && !sqlx_durations, codecs, domains, span, shared, items: Vec::new(), shared_enums: Vec::new(), enums: HashMap::new(), composites: HashMap::new(), codec_wrappers: HashMap::new(), named: Vec::new(), serialize: true, compares: true, vector_wire: false, halfvec_wire: false }
+        let Features { options, jiff, sqlx_durations, codecs, nested_arrays } = features;
+        let nested_arrays = nested_arrays && dialect == Dialect::Postgres;
+        Types { dialect, options, jiff, jiff_durations: jiff && !sqlx_durations, codecs, nested_arrays, domains, span, shared, items: Vec::new(), shared_enums: Vec::new(), enums: HashMap::new(), composites: HashMap::new(), objects: HashMap::new(), apart: BTreeSet::new(), codec_wrappers: HashMap::new(), named: Vec::new(), serialize: true, compares: true, vector_wire: false, halfvec_wire: false }
     }
 
     /// The items, each named: a name another item, `Row`, `Params`, `Query` or one of `taken` (the
@@ -598,6 +745,19 @@ impl Types {
     fn value(&mut self, t: &Type, label: &Place, at: Use) -> syn::Result<Shape> {
         let based = self.based(t);
         let t: &Type = &based;
+        // A level the statement builds over an array (`array_agg(tags)`) is another dimension of it.
+        if let Kind::Array(a) = &t.kind {
+            let holds = self.based(&a.element.ty);
+            if self.nests(t) && holds.label == t.label && matches!(holds.kind, Kind::Array(_)) {
+                return self.value(&holds, label, at);
+            }
+        }
+        if at == Use::Inside {
+            return self.inside(t, label);
+        }
+        if let Kind::JsonEncoded(document) = &t.kind {
+            return self.document(document, label);
+        }
         if at == Use::StructField && t.label.is_none() {
             if let Kind::Struct(s) = &t.kind {
                 let ident = self.row_struct(s, &label.path)?;
@@ -619,13 +779,23 @@ impl Types {
         }
         if let Kind::Array(a) = &t.kind {
             if self.plain_array(t) {
+                if (at != Use::Column || !self.nested_arrays) && self.of_whole_arrays(t) {
+                    // The domain's own name, in quotes where it needs them.
+                    let element = a.element.ty.label.as_deref().unwrap_or_default();
+                    if at == Use::Column {
+                        return Err(syn::Error::new(self.span, format!("{label} is an array of {element}, a domain over an array, which is an array of arrays: set `allow_nested_arrays: true` in .reylo.yaml to read it, or cast it to `text` where it's selected")));
+                    }
+                    let instead = if at == Use::Param { format!("pass it as text, `:{label}::text::{element}[]`") } else { format!("declare it `text`, and cast it where the statement reads it, `{label}::{element}[]`") };
+                    return Err(syn::Error::new(self.span, format!("{label} is an array of {element}, a domain over an array, which can't be sent as it is: {instead}")));
+                }
                 let element = self.value(&a.element.ty, &label.element(), at)?;
                 // A standalone array parameter's elements are never NULL, as TypeScript's are not:
                 // a NULL element in `<> all(…)` or `not in (…)` matches no row. Inside a
                 // `::row`/`::rows` struct (`Use::StructField`), the member models a column value
                 // whose array may hold NULL elements.
                 let nullable = a.element.nullable && at != Use::Param;
-                return Ok(Shape::Vec(Box::new(if nullable { Shape::Option(Box::new(element)) } else { element })));
+                let element = Box::new(if nullable { Shape::Option(Box::new(element)) } else { element });
+                return Ok(if self.nests(t) { Shape::Nested(element) } else { Shape::Vec(element) });
             }
         }
         // Inside a `::row`/`::rows` struct, a JSON member is already serialized as JSON: its inner
@@ -696,6 +866,22 @@ impl Types {
             Kind::Union(_) => self.dialect == Dialect::Sqlite && self.is_string(base),
             _ => false,
         }
+    }
+
+    /// Whether each element of an array is a whole array of its own, as of a domain over an array type: a level a
+    /// statement builds over an array bears that array's own name.
+    fn of_whole_arrays(&self, t: &Type) -> bool {
+        let t = self.based(t);
+        let Kind::Array(a) = &t.kind else { return false };
+        let element = self.based(&a.element.ty);
+        t.label.is_some() && self.plain_array(&t) && element.label.is_some() && matches!(element.kind, Kind::Array(_)) && self.plain_array(&element) && element.label != t.label
+    }
+
+    /// Whether a plain array has any number of dimensions. One of JSON has one, whatever the project says: a
+    /// document that is an array can't be told from another.
+    fn nests(&self, t: &Type) -> bool {
+        let Kind::Array(a) = &t.kind else { return false };
+        self.nested_arrays && t.label.is_some() && self.plain_array(t) && !matches!(self.based(&a.element.ty).kind, Kind::Json(_) | Kind::JsonEncoded(_))
     }
 
     /// An array sqlx decodes as a `Vec` of its elements: one the statement builds, or a Postgres
@@ -929,7 +1115,7 @@ impl Types {
             Kind::Bytes(_) => (quote!(::std::vec::Vec<u8>), Leaf::Plain),
             Kind::Json(j) => self.json_column(j, place)?,
             Kind::Union(_) => match t.label.as_deref() {
-                Some(declared) if is_bool(declared) => (quote!(bool), Leaf::Plain),
+                Some(declared) if is_bool(declared) => (quote!(bool), Leaf::Exact),
                 Some(declared) => match affinity(declared) {
                     Affinity::Integer => (quote!(i64), Leaf::Plain),
                     Affinity::Real => (quote!(f64), Leaf::Plain),
@@ -978,8 +1164,8 @@ impl Types {
         let name = t.label.as_deref().unwrap_or_default();
         Ok(match &t.kind {
             Kind::Boolean(_) => (quote!(bool), Leaf::Plain),
-            // MySQL's BOOLEAN is a TINYINT(1), which can hold 5 and which every MySQL client reads as a truth value.
-            Kind::Integer(_) if name == "tinyint(1)" => (quote!(bool), Leaf::Plain),
+            // MySQL's BOOLEAN is a TINYINT(1), which can hold 5: read as 0 or 1, or refused.
+            Kind::Integer(_) if name == "tinyint(1)" => (quote!(bool), Leaf::Exact),
             // A YEAR is 0 or 1901 to 2155, which sqlx reads only into an unsigned integer.
             Kind::Integer(_) if name == "year" => (quote!(u16), Leaf::Plain),
             // sqlx reads an UNSIGNED column only into an unsigned integer, and a MEDIUMINT into 32 bits.
@@ -995,7 +1181,9 @@ impl Types {
                 _ => return Err(self.unsupported(label, t, "")),
             },
             Kind::Float(f) => (float(f.exponent_bits, f.mantissa_bits), Leaf::Plain),
-            Kind::Decimal(_) => (self.decimal(label)?, Leaf::Plain),
+            // Read through `reylo::Exact`: one of more digits than a Decimal holds is an error, where sqlx's own
+            // decoder rounds it.
+            Kind::Decimal(_) => (self.decimal(label)?, Leaf::Exact),
             // A SET is its elements joined by commas, as MySQL sends them. Text is read through
             // `reylo::Exact`, which reads it whatever its collation, as sqlx 0.8 does not.
             Kind::String(_) => (quote!(::std::string::String), Leaf::Exact),
@@ -1033,7 +1221,14 @@ impl Types {
                 self.serialize = false;
                 (quote!(::reylo::sqlx::mysql::types::MySqlTime), Leaf::Plain)
             }
-            // MySQL's `:n + 1` is a BIGINT, a DOUBLE or a DECIMAL by what is bound.
+            // MySQL sends `max(id)` as an INT or a BIGINT, by how it ran the statement, and an unsigned one's BIGINT
+            // may be signed.
+            Kind::Union(u) if u.members.iter().all(|m| matches!(m.base().kind, Kind::Integer(_))) => {
+                let integers = u.members.iter().filter_map(|m| if let Kind::Integer(i) = &m.base().kind { Some((i.bits.unwrap_or(64), i.unsigned)) } else { None });
+                let Some(holds) = holding(integers) else { return Err(self.unsupported(label, t, "cast it in the statement, as `cast(x as signed)`")) };
+                (self.mysql(&Kind::Integer(holds).into(), place)?.0, Leaf::Exact)
+            }
+            // Its `:n + 1` is a BIGINT, a DOUBLE or a DECIMAL by what is bound.
             Kind::Union(_) => return Err(syn::Error::new(self.span, format!("{label} is one of several types, by what is bound: cast the expression in the statement, as `cast(:n + 1 as signed)`"))),
             Kind::Unknown => return Err(self.any_value(label)),
             _ => return Err(self.unsupported(label, t, "")),
@@ -1066,7 +1261,17 @@ impl Types {
     /// The stand-in of an item named after where it stands, `kind` ending its fallback.
     fn name_at(&mut self, place: &Place, kind: &str) -> Ident {
         let base = names::type_name(&place.path);
-        self.name_or_singular(base.clone(), format!("{base}{kind}"), Some(place))
+        let fallback = self.untaken(format!("{base}{kind}"));
+        self.name_or_singular(base, fallback, Some(place))
+    }
+
+    /// An item's fallback, numbered where another's is the same, as two tables of one name in two schemas give.
+    fn untaken(&self, fallback: String) -> String {
+        let taken = |name: &String| self.named.iter().any(|n| n.fallback == *name);
+        if !taken(&fallback) {
+            return fallback;
+        }
+        (2..).map(|n| format!("{fallback}{n}")).find(|name| !taken(name)).expect("a number no item has")
     }
 
     fn name_or_singular(&mut self, base: String, fallback: String, place: Option<&Place>) -> Ident {
@@ -1123,13 +1328,13 @@ impl Types {
         reference
     }
 
-    fn composite_key(t: &Type, s: &reylo_engine_core::types::StructType) -> String {
+    fn composite_key(t: &Type, s: &StructType) -> String {
         format!("{:?}\0{}", t.label, serde_json::to_string(s).unwrap_or_default())
     }
 
     /// A Postgres composite type, table row, or anonymous `ROW(…)` record as a generated Rust
-    /// struct implementing sqlx's `Type`, `PgHasArrayType`, `Decode`, `Encode`, and `PgBinary`.
-    fn pg_composite(&mut self, t: &Type, s: &reylo_engine_core::types::StructType, label: &Place) -> syn::Result<Ident> {
+    /// struct implementing sqlx's `Type`, `PgHasArrayType`, `Decode`, and `PgBinary`.
+    fn pg_composite(&mut self, t: &Type, s: &StructType, label: &Place) -> syn::Result<Ident> {
         let key = Self::composite_key(t, s);
         if let Some(composite) = self.composites.get(&key) {
             self.serialize &= composite.serialize;
@@ -1145,7 +1350,6 @@ impl Types {
         let mut decl_fields = Vec::with_capacity(s.fields.len());
         let mut bin_reads = Vec::with_capacity(s.fields.len());
         let mut text_reads = Vec::with_capacity(s.fields.len());
-        let mut enc_writes = Vec::with_capacity(s.fields.len());
         let mut order = Vec::with_capacity(s.fields.len());
         let mut init_fields = Vec::with_capacity(s.fields.len());
         for (idx, f) in s.fields.iter().enumerate() {
@@ -1153,7 +1357,7 @@ impl Types {
             if let Some(other) = seen.insert(field.to_string(), f.name.clone()) {
                 return Err(syn::Error::new(self.span, format!("{label}'s fields {:?} and {:?} are both the Rust field {field}: rename one", other, f.name)));
             }
-            let inner_shape = self.value(&f.ty, &Place::new(&f.name), Use::Column)?;
+            let inner_shape = self.value(&f.ty, &Place::field(t, &f.name), Use::Column)?;
             let shape = if f.nullable { Shape::Option(Box::new(inner_shape)) } else { inner_shape };
             let field_ty = shape.ty();
             let raw_key = &f.name;
@@ -1186,11 +1390,6 @@ impl Types {
                 text_reads.push(quote!(let #local = { let raw = dec.try_decode::<#decode_ty>()?; #decoded };));
             }
 
-            // Encoding through sqlx's PgRecordEncoder, preserving exact attribute OIDs where
-            // Postgres's `record_recv` rejects a widened wire OID (`varchar`, `bpchar`, `name`,
-            // `cidr`, `varbit`, `json`, or a domain).
-            let enc_val = self.pg_composite_encode_field(&f.ty, &shape, quote!(&self.#field));
-            enc_writes.push(quote!(enc.encode(#enc_val)?;));
             init_fields.push(quote!(#field: #local));
             let key = &f.name;
             order.push(match shape.innermost() {
@@ -1204,7 +1403,7 @@ impl Types {
         // A subquery whole-row is labeled `"record"` (anonymous, OID 2249); named composites and
         // table rows carry their schema-qualified SQL name.
         let named_sql = t.label.as_deref().filter(|&n| n != "record");
-        let (base, mut fallback) = match named_sql {
+        let (base, fallback) = match named_sql {
             Some(sql_name) => {
                 let (schema, short) = qualified(sql_name);
                 let (schema, short) = (unquoted(schema), unquoted(short));
@@ -1217,22 +1416,18 @@ impl Types {
                 (base.clone(), format!("{base}Record"))
             }
         };
-        if self.named.iter().any(|n| n.fallback == fallback) {
-            let mut n = 2usize;
-            while self.named.iter().any(|item| item.fallback == format!("{fallback}{n}")) {
-                n += 1;
-            }
-            fallback = format!("{fallback}{n}");
-        }
+        let fallback = self.untaken(fallback);
         let ident = self.name_or_singular(base, fallback, named_sql.is_none().then_some(label));
         let field_count = s.fields.len();
         let fields_tokens: Vec<TokenStream2> = decl_fields
             .iter()
-            .map(|(key, field, ty)| {
+            .zip(&s.fields)
+            .map(|((key, field, ty), f)| {
+                let docs = names::docs(f.comment.as_deref());
                 if comp_serialize {
-                    quote!(#[serde(rename = #key)] pub #field: #ty)
+                    quote!(#docs #[serde(rename = #key)] pub #field: #ty)
                 } else {
-                    quote!(pub #field: #ty)
+                    quote!(#docs pub #field: #ty)
                 }
             })
             .collect();
@@ -1241,22 +1436,19 @@ impl Types {
 
         let type_impls = match named_sql {
             Some(sql_name) => {
-                let (_, written) = qualified(sql_name);
-                let short = unquoted(written);
+                let asked = quoted(sql_name);
                 quote! {
                     impl ::reylo::sqlx::Type<::reylo::sqlx::Postgres> for #ident {
                         fn type_info() -> ::reylo::sqlx::postgres::PgTypeInfo {
-                            ::reylo::sqlx::postgres::PgTypeInfo::with_name(#sql_name)
+                            ::reylo::sqlx::postgres::PgTypeInfo::with_name(#asked)
                         }
                         fn compatible(ty: &::reylo::sqlx::postgres::PgTypeInfo) -> bool {
-                            let ty = ::reylo::__private::unwrap_domain(ty);
-                            let found = ::reylo::sqlx::TypeInfo::name(ty);
-                            found == #short || found == #written || found == #sql_name
+                            ::reylo::__private::is_named(::reylo::__private::unwrap_domain(ty), #sql_name)
                         }
                     }
                     impl ::reylo::sqlx::postgres::PgHasArrayType for #ident {
                         fn array_type_info() -> ::reylo::sqlx::postgres::PgTypeInfo {
-                            ::reylo::sqlx::postgres::PgTypeInfo::array_of(#sql_name)
+                            ::reylo::sqlx::postgres::PgTypeInfo::array_of(#asked)
                         }
                         fn array_compatible(ty: &::reylo::sqlx::postgres::PgTypeInfo) -> bool {
                             match ::reylo::__private::unwrap_domain(ty).kind() {
@@ -1301,6 +1493,7 @@ impl Types {
             }
             #type_impls
             impl ::reylo::__private::PgBinary for #ident {
+                const FIELDS: ::core::option::Option<&'static ::reylo::__private::PgFields> = ::core::option::Option::Some(&Self::__REYLO_FIELDS);
                 #[allow(unused_mut, unused_variables)]
                 fn decode_pg_binary(bytes: &[u8], _oid: u32) -> ::core::result::Result<Self, ::reylo::sqlx::error::BoxDynError> {
                     let mut rec = ::reylo::__private::PgBinaryRecord::new(bytes, #field_count)?;
@@ -1313,8 +1506,7 @@ impl Types {
                 fn decode(value: ::reylo::sqlx::postgres::PgValueRef<'r>) -> ::core::result::Result<Self, ::reylo::sqlx::error::BoxDynError> {
                     match value.format() {
                         ::reylo::sqlx::postgres::PgValueFormat::Binary => {
-                            ::reylo::__private::same_fields(&::reylo::sqlx::ValueRef::type_info(&value), &Self::__REYLO_FIELDS)?;
-                            <Self as ::reylo::__private::PgBinary>::decode_pg_binary(value.as_bytes()?, 0)
+                            ::reylo::__private::read_row(&::reylo::sqlx::ValueRef::type_info(&value), &Self::__REYLO_FIELDS, value.as_bytes()?)
                         }
                         // sqlx gives a value inside a text array or row no type to read the names of.
                         ::reylo::sqlx::postgres::PgValueFormat::Text => {
@@ -1325,63 +1517,9 @@ impl Types {
                     }
                 }
             }
-            impl<'q> ::reylo::sqlx::Encode<'q, ::reylo::sqlx::Postgres> for #ident {
-                #[allow(unused_mut)]
-                fn encode_by_ref(&self, buf: &mut ::reylo::sqlx::postgres::PgArgumentBuffer) -> ::core::result::Result<::reylo::sqlx::encode::IsNull, ::reylo::sqlx::error::BoxDynError> {
-                    let mut enc = ::reylo::sqlx::postgres::types::PgRecordEncoder::new(buf);
-                    #(#enc_writes)*
-                    enc.finish();
-                    ::core::result::Result::Ok(::reylo::sqlx::encode::IsNull::No)
-                }
-            }
         });
-        self.composites.insert(key, Composite { ident: ident.clone(), serialize: comp_serialize, compares: comp_compares, wire_fields: Some(decl_fields) });
+        self.composites.insert(key, Composite { ident: ident.clone(), serialize: comp_serialize, compares: comp_compares, fields: decl_fields, wired: false, read: false });
         Ok(ident)
-    }
-
-    /// Encodes one attribute of a Postgres composite struct for `PgRecordEncoder`, preserving the
-    /// exact attribute OID when it differs from the Rust type's default `Type::type_info()`
-    /// (`varchar`, `bpchar`, `name`, `cidr`, `varbit`, `json`, or a scalar domain).
-    fn pg_composite_encode_field(&self, raw_ty: &Type, shape: &Shape, val: TokenStream2) -> TokenStream2 {
-        let domain_name = raw_ty.label.as_deref().filter(|n| self.domains.contains_key(*n));
-        let base_ty = self.based(raw_ty);
-        // Inspect the innermost element's label (for both scalars and plain arrays).
-        let leaf_ty = match &base_ty.kind {
-            Kind::Array(a) if self.plain_array(&base_ty) => self.based(&a.element.ty),
-            _ => base_ty.clone(),
-        };
-        let encoded = match leaf_ty.label.as_deref() {
-            Some("varchar") => shape.encode_leaves(val, &|leaf, ty, v| {
-                let inner = encode_leaf_default(leaf, ty, v);
-                quote!(::reylo::__private::PgOidEncode::<1043, 1015, _>(#inner))
-            }),
-            Some("bpchar") => shape.encode_leaves(val, &|leaf, ty, v| {
-                let inner = encode_leaf_default(leaf, ty, v);
-                quote!(::reylo::__private::PgOidEncode::<1042, 1014, _>(#inner))
-            }),
-            Some("name") => shape.encode_leaves(val, &|leaf, ty, v| {
-                let inner = encode_leaf_default(leaf, ty, v);
-                quote!(::reylo::__private::PgOidEncode::<19, 1003, _>(#inner))
-            }),
-            Some("varbit") => shape.encode_leaves(val, &|leaf, ty, v| {
-                let inner = encode_leaf_default(leaf, ty, v);
-                quote!(::reylo::__private::PgOidEncode::<1562, 1563, _>(#inner))
-            }),
-            Some("cidr") => shape.encode_leaves(val, &|_, _, v| {
-                quote!(::reylo::__private::PgCidr(::core::clone::Clone::clone(#v)))
-            }),
-            Some("json") => shape.encode_leaves(val, &|leaf, _, v| match leaf {
-                Leaf::Json(Some(_)) => quote!(::reylo::__private::PgJsonRaw(&(#v).0)),
-                _ => quote!(::reylo::__private::PgJsonRaw(#v)),
-            }),
-            _ => shape.encode(val),
-        };
-        if let Some(name) = domain_name {
-            if !(matches!(base_ty.kind, Kind::Array(_)) && self.plain_array(&base_ty)) {
-                return quote!(::reylo::__private::PgNamedEncode { value: #encoded, name: #name });
-            }
-        }
-        encoded
     }
 
     /// A Postgres range type (`int4range`, `daterange`, … or any user-defined `CREATE TYPE … AS RANGE`)
@@ -1425,7 +1563,8 @@ impl Types {
             return Err(syn::Error::new(
                 self.span,
                 format!(
-                    "{label}: sqlx cannot prepare a statement with a Postgres multirange column or parameter (sqlx rejects pg_type.typtype = 'm'): cast it to text (as `{label}::text`) or unnest it into a range array (as `array(select unnest({label}))`)"
+                    "{label}: sqlx cannot prepare a statement with a Postgres multirange column or parameter (sqlx rejects pg_type.typtype = 'm'): cast it to text (as `{0}::text`) or unnest it into a range array (as `array(select unnest({0}))`)",
+                    label.name
                 ),
             ));
         }
@@ -1449,12 +1588,13 @@ impl Types {
         }
         let idx = self.codec_wrappers.len();
         let ident = format_ident!("__ReyloCiText{idx}");
+        let asked = quoted(sql_name);
         self.items.push(quote! {
             #[doc(hidden)]
             struct #ident(::std::string::String);
             impl ::reylo::sqlx::Type<::reylo::sqlx::Postgres> for #ident {
                 fn type_info() -> ::reylo::sqlx::postgres::PgTypeInfo {
-                    ::reylo::sqlx::postgres::PgTypeInfo::with_name(#sql_name)
+                    ::reylo::sqlx::postgres::PgTypeInfo::with_name(#asked)
                 }
                 fn compatible(ty: &::reylo::sqlx::postgres::PgTypeInfo) -> bool {
                     <::reylo::__private::PgCiText as ::reylo::sqlx::Type<::reylo::sqlx::Postgres>>::compatible(ty)
@@ -1462,7 +1602,7 @@ impl Types {
             }
             impl ::reylo::sqlx::postgres::PgHasArrayType for #ident {
                 fn array_type_info() -> ::reylo::sqlx::postgres::PgTypeInfo {
-                    ::reylo::sqlx::postgres::PgTypeInfo::array_of(#sql_name)
+                    ::reylo::sqlx::postgres::PgTypeInfo::array_of(#asked)
                 }
                 fn array_compatible(ty: &::reylo::sqlx::postgres::PgTypeInfo) -> bool {
                     <::reylo::__private::PgCiText as ::reylo::sqlx::postgres::PgHasArrayType>::array_compatible(ty)
@@ -1497,8 +1637,7 @@ impl Types {
         }
         let idx = self.codec_wrappers.len();
         let ident = format_ident!("__ReyloRange{idx}");
-        let (_, written) = qualified(sql_name);
-        let short = unquoted(written);
+        let asked = quoted(sql_name);
         let sub_ty = sub.ty();
         let (type_info, array_type_info, compatible) = if builtin {
             let range = quote!(::reylo::__private::PgRangeCodec<<#sub_ty as ::reylo::__private::ViaTime>::Time>);
@@ -1509,12 +1648,9 @@ impl Types {
             )
         } else {
             (
-                quote!(::reylo::sqlx::postgres::PgTypeInfo::with_name(#sql_name)),
-                quote!(::reylo::sqlx::postgres::PgTypeInfo::array_of(#sql_name)),
-                quote! {
-                    let found = ::reylo::sqlx::TypeInfo::name(::reylo::__private::unwrap_domain(ty));
-                    found == #short || found == #written || found == #sql_name
-                },
+                quote!(::reylo::sqlx::postgres::PgTypeInfo::with_name(#asked)),
+                quote!(::reylo::sqlx::postgres::PgTypeInfo::array_of(#asked)),
+                quote!(::reylo::__private::is_named(::reylo::__private::unwrap_domain(ty), #sql_name)),
             )
         };
         let (sub_bin, sub_unwrap) = sub.pg_binary(quote!(v));
@@ -1599,7 +1735,7 @@ impl Types {
     /// A `::row(…)` or `::rows(…)` parameter's struct: one field per member of `s`, with `rename`
     /// keeping the SQL key, `skip_serializing_if` omitting a `?` non-null default when `None`, and
     /// `serialize_with` where the dialect's JSON reader expects a specific wire form.
-    fn row_struct(&mut self, s: &reylo_engine_core::types::StructType, label: &str) -> syn::Result<Ident> {
+    fn row_struct(&mut self, s: &StructType, label: &str) -> syn::Result<Ident> {
         if let Some(p) = s.patterns.first() {
             return Err(syn::Error::new(self.span, format!("{label} has a pattern field {:?}, which no Rust struct field names", p.pattern)));
         }
@@ -1612,12 +1748,6 @@ impl Types {
                 return Err(syn::Error::new(self.span, format!("{label}'s members {:?} and {:?} are both the Rust field {field}: rename one", other, f.name)));
             }
             let omit = f.optional && !f.nullable;
-            if omit && self.dialect == Dialect::Mysql {
-                return Err(syn::Error::new(
-                    self.span,
-                    format!("{label}'s member {}? takes its column's default where a row leaves it out, which on MySQL needs the statement written again for each call: give every row the key, and write the member without ?", f.name),
-                ));
-            }
             let field_ty = &f.ty;
             let shape = self.value(field_ty, &Place::new(&f.name), Use::StructField)?;
             let ty = if (f.nullable || f.optional) && !matches!(shape, Shape::Option(_)) {
@@ -1627,7 +1757,9 @@ impl Types {
                 shape.ty()
             };
             let key = &f.name;
-            fields.push(self.wire_field(field_ty, key, &field, &ty, omit));
+            let docs = names::docs(f.comment.as_deref());
+            let field = self.wire_field(field_ty, key, &field, &ty, f.nullable || f.optional, omit);
+            fields.push(quote!(#docs #field));
         }
         let base = names::type_name(label);
         let ident = self.name(base.clone(), format!("{base}Input"));
@@ -1642,12 +1774,134 @@ impl Types {
         Ok(ident)
     }
 
-    fn wire_field(&mut self, t: &Type, key: &str, field: &Ident, ty: &TokenStream2, omit: bool) -> TokenStream2 {
+    /// The function that writes the member or composite field `key` of `t` and refuses a value the database would
+    /// change without an error, for a field that is an `Option` where it is `nullable`.
+    fn checked_writer(&mut self, t: &Type, key: &str, nullable: bool) -> Option<String> {
+        let (value, bound, call) = match (&self.based(t).kind, nullable) {
+            // Every database reads JSON's own null inside the rows as SQL NULL, and the statement passes over a
+            // row where a member declared `not null` is NULL.
+            (Kind::Json(_), true) => (quote!(::core::option::Option<T>), quote!(::reylo::serde::Serialize), quote!(json_member(#key, value.as_ref(), serializer))),
+            (Kind::Json(_), false) => (quote!(T), quote!(::reylo::serde::Serialize), quote!(json_member(#key, ::core::option::Option::Some(value), serializer))),
+            _ => {
+                let labels = self.set_labels(t)?;
+                (quote!(T), quote!(::reylo::__private::SetText), quote!(set_of_labels(#key, &[#(#labels),*], value, serializer)))
+            }
+        };
+        let kept = call.to_string();
+        if let Some(writer) = self.codec_wrappers.get(&kept) {
+            return Some(writer.to_string());
+        }
+        let writer = format_ident!("__reylo_member_{}", self.codec_wrappers.len());
+        self.items.push(quote! {
+            fn #writer<T: #bound, S: ::reylo::serde::Serializer>(value: &#value, serializer: S) -> ::core::result::Result<S::Ok, S::Error> {
+                ::reylo::__private::#call
+            }
+        });
+        self.codec_wrappers.insert(kept, writer.clone());
+        Some(writer.to_string())
+    }
+
+    /// The function that writes the member or composite field `key` of `t`, of the Rust type `ty`, within what
+    /// `t` holds, where the database would round a value past it, and an array of any number of dimensions where
+    /// its lists make one.
+    fn fitted_writer(&mut self, t: &Type, key: &str, ty: &TokenStream2) -> Option<String> {
+        let (limit, nests) = (self.limit(t), self.nests(&self.based(t)));
+        if limit.is_none() && !nests {
+            return None;
+        }
+        let write: syn::Path = syn::parse_str(self.field_wire(t).unwrap_or("::reylo::serde::Serialize::serialize")).ok()?;
+        let kept = quote!(#key #limit #nests #ty).to_string();
+        if let Some(writer) = self.codec_wrappers.get(&kept) {
+            return Some(writer.to_string());
+        }
+        let writer = format_ident!("__reylo_member_{}", self.codec_wrappers.len());
+        let even = nests.then(|| quote!(::reylo::__private::even::<_, S::Error>(#key, value)?;));
+        let value = limit.map_or_else(|| quote!(value), |limit| quote!(&::reylo::__private::fit_member::<_, S::Error>(#key, #limit, value)?));
+        self.items.push(quote! {
+            fn #writer<S: ::reylo::serde::Serializer>(value: &#ty, serializer: S) -> ::core::result::Result<S::Ok, S::Error> {
+                #even
+                #write(#value, serializer)
+            }
+        });
+        self.codec_wrappers.insert(kept, writer.clone());
+        Some(writer.to_string())
+    }
+
+    /// The `reylo::__private::Limit` of a value of `t`, or of each element or bound of one: a decimal's digits, a
+    /// text's length, and a time's digits where it keeps fewer than the microsecond's six every time is written
+    /// with. SQLite holds a value to none.
+    pub(crate) fn limit(&self, t: &Type) -> Option<TokenStream2> {
+        self.limit_under(t, 6)
+    }
+
+    /// [`Types::limit`], a time's where it keeps fewer digits than `written`.
+    fn limit_under(&self, t: &Type, written: u32) -> Option<TokenStream2> {
+        let t = &*self.based(t);
+        let tick = match &t.kind {
+            Kind::Array(a) => return self.limit_under(&a.element.ty, written),
+            Kind::Range(r) | Kind::Multirange(r) => return self.limit_under(&r.subtype, written),
+            Kind::Decimal(d) if self.dialect != Dialect::Sqlite => {
+                let (precision, scale) = (d.precision?, d.max_scale?);
+                return Some(quote!(::reylo::__private::Limit::Digits { precision: #precision, scale: #scale }));
+            }
+            Kind::String(_) if self.dialect == Dialect::Postgres && t.label.as_deref() == Some("char") => return Some(quote!(::reylo::__private::Limit::Char)),
+            Kind::String(_) if self.dialect == Dialect::Postgres && t.label.as_deref() == Some("name") => return Some(quote!(::reylo::__private::Limit::Length { most: 63, bytes: true })),
+            Kind::String(StringType { size: Some(size), .. }) if self.dialect != Dialect::Sqlite => {
+                let (most, bytes) = (size.exact.or(size.max)?, size.unit.is_some());
+                return Some(quote!(::reylo::__private::Limit::Length { most: #most, bytes: #bytes }));
+            }
+            // MySQL's `binary(16)` and `varbinary(16)`; Postgres's bytes of one size are addresses, each a type of its own.
+            Kind::Bytes(BytesType { size: Some(size), .. }) if self.dialect == Dialect::Mysql => {
+                let (most, exact) = (size.exact.or(size.max)?, size.exact.is_some());
+                return Some(quote!(::reylo::__private::Limit::Bytes { most: #most, exact: #exact }));
+            }
+            Kind::Time(t) => &t.tick,
+            Kind::DateTime(t) => &t.tick,
+            Kind::Instant(t) => &t.tick,
+            Kind::Duration(t) => &t.tick,
+            _ => return None,
+        };
+        let digits = match tick.as_deref()?.split_once('/') {
+            Some((_, of)) => of.len() as u32 - 1,
+            None if tick.as_deref() == Some("1") => 0,
+            // An interval's minutes or hours alone (a tick of 60 or 3600 seconds), which Postgres cuts it to, but
+            // from the microsecond it rounds the text to first.
+            None => 6,
+        };
+        (self.dialect != Dialect::Sqlite && digits < written).then(|| quote!(::reylo::__private::Limit::Fraction(#digits)))
+    }
+
+    /// [`Types::limit`] of a member of a crate's own row type, whose composites reylo doesn't write and whose
+    /// times may have a clock's nine digits.
+    fn own_limit(&self, t: &Type) -> Option<TokenStream2> {
+        match &t.kind {
+            Kind::Array(a) => self.own_limit(&a.element.ty),
+            Kind::Struct(s) => {
+                let fields: Vec<_> = s.fields.iter().filter_map(|f| self.own_limit(&f.ty).map(|limit| (&f.name, limit))).map(|(name, limit)| quote!((#name, #limit))).collect();
+                (!fields.is_empty()).then(|| quote!(::reylo::__private::Limit::Fields(&[#(#fields),*])))
+            }
+            // The hexadecimal digits a row's bytes are, which MySQL and SQLite read as NULL where they are none.
+            Kind::Bytes(BytesType { size: None, .. }) if self.dialect != Dialect::Postgres => Some(quote!(::reylo::__private::Limit::Bytes { most: ::core::primitive::u64::MAX, exact: false })),
+            Kind::Opaque if self.dialect == Dialect::Postgres && self.based(t).label.as_deref() == Some("money") => Some(quote!(::reylo::__private::Limit::Money)),
+            _ => self.limit_under(t, 9),
+        }
+    }
+
+    /// A MySQL SET's labels: one the SET lacks, MySQL leaves out of a row.
+    fn set_labels(&self, t: &Type) -> Option<Vec<String>> {
+        let t = self.based(t);
+        let Kind::Array(set) = &t.kind else { return None };
+        let (Kind::Enum(of) | Kind::Literal(of)) = &set.element.ty.kind else { return None };
+        (self.dialect == Dialect::Mysql && t.label.as_deref() == Some("set")).then(|| of.values.iter().map(|label| label.value.clone()).collect())
+    }
+
+    fn wire_field(&mut self, t: &Type, key: &str, field: &Ident, ty: &TokenStream2, nullable: bool, omit: bool) -> TokenStream2 {
         let mut attrs = vec![quote!(rename = #key)];
         if omit {
             attrs.push(quote!(skip_serializing_if = "::core::option::Option::is_none"));
         }
-        if let Some(path) = self.field_wire(t) {
+        let whole = self.of_whole_arrays(t).then(|| "::reylo::__private::whole_arrays".to_string());
+        if let Some(path) = whole.or_else(|| self.checked_writer(t, key, nullable)).or_else(|| self.fitted_writer(t, key, ty)).or_else(|| self.field_wire(t).map(String::from)) {
             attrs.push(quote!(serialize_with = #path));
         }
         quote!(#[serde(#(#attrs),*)] pub #field: #ty)
@@ -1655,12 +1909,14 @@ impl Types {
 
     /// A composite can double as a result column. A remote derive applies the same field
     /// serializers as a top-level row without changing the composite's ordinary JSON.
-    fn pg_composite_wire(&mut self, t: &Type, s: &reylo_engine_core::types::StructType) -> bool {
+    fn pg_composite_wire(&mut self, t: &Type, s: &StructType) -> bool {
         let Some(composite) = self.composites.get_mut(&Self::composite_key(t, s)) else { return false };
-        let Some(decls) = composite.wire_fields.take() else { return true };
-        let ident = composite.ident.clone();
+        if std::mem::replace(&mut composite.wired, true) {
+            return true;
+        }
+        let (ident, decls) = (composite.ident.clone(), composite.fields.clone());
         let fields = s.fields.iter().zip(decls)
-            .map(|(f, (key, field, ty))| self.wire_field(&f.ty, &key, &field, &ty, false))
+            .map(|(f, (key, field, ty))| self.wire_field(&f.ty, &key, &field, &ty, f.nullable, false))
             .collect::<Vec<_>>();
         self.items.push(quote! {
             impl ::reylo::__private::Wire<::reylo::__private::PgWire> for #ident {
@@ -1762,8 +2018,7 @@ impl Types {
         }
     }
 
-    /// A JSON column: the values its JSON Schema admits, the JSON a statement built as its database
-    /// writes it or what a CHECK holds it to, else any JSON.
+    /// A JSON column: the values its JSON Schema admits, as a CHECK holds it to one, else any JSON.
     fn json_column(&mut self, j: &reylo_engine_core::types::JsonType, label: &Place) -> syn::Result<(TokenStream2, Leaf)> {
         let ty = match &j.schema {
             Some(schema) => self.schema_value(schema, label)?,
@@ -1773,6 +2028,78 @@ impl Types {
             Some(ty) => (quote!(::reylo::sqlx::types::Json<#ty>), Leaf::Json(Some(ty))),
             None => (quote!(::reylo::serde_json::Value), Leaf::Json(None)),
         })
+    }
+
+    /// How the value of `param` is checked: against a JSON Schema its statement writes, where it has a rule its
+    /// type doesn't hold, and in a row type `own` to the crate, each member against its declaration.
+    pub(crate) fn json_check(&mut self, param: &reylo_engine_core::api::Param, own: bool) -> Option<JsonCheck> {
+        let name = param.name.clone();
+        if let Some(schema) = &param.schema {
+            return self.json_schema(schema, own).map(|schema| JsonCheck { name, of: Checks::Schema(schema) });
+        }
+        let (many, row) = match &param.ty.kind {
+            Kind::Array(rows) if param.ty.label.is_none() => (true, &rows.element.ty),
+            _ => (false, &param.ty),
+        };
+        let Kind::Struct(row) = (if row.label.is_none() { &row.kind } else { return None }) else { return None };
+        let mut rules = Vec::new();
+        for (i, f) in row.fields.iter().enumerate() {
+            let (key, optional) = (&f.name, f.optional);
+            if own && !f.nullable {
+                rules.push(quote!((#key, ::reylo::__private::Rule::NotNull { optional: #optional })));
+            }
+            if let Some(labels) = self.set_labels(&f.ty).filter(|_| own) {
+                rules.push(quote!((#key, ::reylo::__private::Rule::Set(&[#(#labels),*]))));
+            }
+            if own && self.dialect == Dialect::Mysql && matches!(f.ty.kind, Kind::Float(_) | Kind::Decimal(_)) {
+                let narrows = matches!(&f.ty.kind, Kind::Float(float) if float.mantissa_bits <= 23);
+                rules.push(quote!((#key, ::reylo::__private::Rule::Digits { narrows: #narrows })));
+            }
+            if let Some(limit) = self.own_limit(&f.ty).filter(|_| own) {
+                rules.push(quote!((#key, ::reylo::__private::Rule::Fits(#limit))));
+            }
+            if let Some(schema) = param.members.get(i).and_then(|member| member.schema.as_ref()).and_then(|schema| self.json_schema(schema, own)) {
+                rules.push(quote!((#key, ::reylo::__private::Rule::Schema(&#schema))));
+            }
+        }
+        let form = if own { self.fields_form(row) } else { quote!(::reylo::__private::Form::Any) };
+        (own || !rules.is_empty()).then_some(JsonCheck { name, of: Checks::Members { many, form, rules } })
+    }
+
+    /// `reylo::__private::Form` of a row or a row value.
+    fn fields_form(&self, row: &StructType) -> TokenStream2 {
+        let fields = row.fields.iter().map(|f| {
+            let (name, form) = (&f.name, self.form(&f.ty));
+            quote!((#name, #form))
+        });
+        quote!(::reylo::__private::Form::Fields(&[#(#fields),*]))
+    }
+
+    /// `reylo::__private::Form` of a value inside one.
+    fn form(&self, t: &Type) -> TokenStream2 {
+        let t = self.based(t);
+        match &t.kind {
+            Kind::Struct(s) => self.fields_form(s),
+            // One of JSON has one dimension, whose values may be lists of their own.
+            Kind::Array(a) if self.dialect == Dialect::Postgres && self.plain_array(&t) && !matches!(self.based(&a.element.ty).kind, Kind::Json(_) | Kind::JsonEncoded(_)) => {
+                let of = self.form(&a.element.ty);
+                quote!(::reylo::__private::Form::Array(&#of))
+            }
+            _ => quote!(::reylo::__private::Form::Any),
+        }
+    }
+
+    /// The item that holds `schema`, where the type a value of it is sent from doesn't hold it: one `own` to the
+    /// crate may hold anything.
+    fn json_schema(&mut self, schema: &serde_json::Value, own: bool) -> Option<Ident> {
+        let any = matches!(schema, serde_json::Value::Bool(true)) || schema.as_object().is_some_and(|m| m.is_empty());
+        if any || !own && holds(schema) {
+            return None;
+        }
+        let ident = format_ident!("__REYLO_SCHEMA_{}", self.items.len());
+        let text = schema.to_string();
+        self.items.push(quote!(static #ident: ::reylo::__private::JsonSchema = ::reylo::__private::JsonSchema::new(#text);));
+        Some(ident)
     }
 
     /// The Rust type of the values a canonical JSON Schema admits (the vocabulary
@@ -1798,7 +2125,9 @@ impl Types {
         }
         let ty = match members.as_slice() {
             // A number that may be an integer or a float, as SQLite writes an INTEGER column's value or
-            // a sum: serde_json's Number, which holds either as it is written.
+            // a sum, or a BIGINT column's under `int64`: serde_json's Number, which holds either as it is
+            // written.
+            [SchemaMember::Kind("number", m)] if m.get("format").is_some_and(|f| f == "int64") => Some(quote!(::reylo::serde_json::Number)),
             [SchemaMember::Kind("integer", _), SchemaMember::Kind("number", _)] | [SchemaMember::Kind("number", _), SchemaMember::Kind("integer", _)] => Some(quote!(::reylo::serde_json::Number)),
             [SchemaMember::Literals(values)] => {
                 if values.iter().all(|v| v.is_string()) {
@@ -1843,10 +2172,12 @@ impl Types {
     /// Refuses a value read whole, as one number or as any JSON, that may hold a decimal: serde_json
     /// reads a number with a fraction as an f64, which rounds it.
     fn reads_exactly(&self, schema: &serde_json::Value, label: &Place) -> syn::Result<()> {
-        if holds_decimal(schema) {
-            return Err(syn::Error::new(self.span, format!("{label} holds a decimal inside JSON, which no Rust number reads exactly: cast it to text inside the JSON, as `x::text`")));
-        }
-        Ok(())
+        if holds_decimal(schema) { Err(self.rounded(label)) } else { Ok(()) }
+    }
+
+    fn rounded(&self, label: &Place) -> syn::Error {
+        let text = if self.dialect == Dialect::Mysql { "cast(x as char)" } else { "x::text" };
+        syn::Error::new(self.span, format!("{label} holds a decimal inside JSON, where serde_json rounds one: cast it to text there, as `{text}`"))
     }
 
     /// An object a JSON Schema describes: a struct of its properties, each one the object may
@@ -1867,6 +2198,11 @@ impl Types {
             let value = value.unwrap_or_else(|| quote!(::reylo::serde_json::Value));
             return Ok(Some(quote!(::std::collections::BTreeMap<::std::string::String, #value>)));
         }
+        // A table's row may stand at two places of a document, whose columns are of one place.
+        let written = format!("{}\0{}", label.path, serde_json::to_string(m).unwrap_or_default());
+        if let Some(ident) = self.objects.get(&written) {
+            return Ok(Some(quote!(#ident)));
+        }
         let mut idents = BTreeSet::new();
         let mut fields = Vec::new();
         for (key, property) in properties {
@@ -1876,12 +2212,13 @@ impl Types {
                 return Ok(None);
             }
             let (inner, null) = self.schema_parts(property, &label.inside(key))?.unwrap_or_else(|| (quote!(::reylo::serde_json::Value), false));
+            let docs = names::docs(property.get("description").and_then(|d| d.as_str()));
+            let ty = if null { quote!(::core::option::Option<#inner>) } else { inner };
             fields.push(if required.contains(key.as_str()) {
-                let ty = if null { quote!(::core::option::Option<#inner>) } else { inner };
-                quote!(#[serde(rename = #key)] pub #field: #ty)
+                quote!(#docs #[serde(rename = #key)] pub #field: #ty)
             } else {
-                // A key the object may leave out reads as None, and None leaves it out.
-                quote!(#[serde(rename = #key, default, skip_serializing_if = "::core::option::Option::is_none")] pub #field: ::core::option::Option<#inner>)
+                // A key the object may leave out reads as None, and None leaves it out. One that is null is there.
+                quote!(#docs #[serde(rename = #key, default, deserialize_with = "::reylo::__private::given", skip_serializing_if = "::core::option::Option::is_none")] pub #field: ::core::option::Option<#ty>)
             });
         }
         if !closed {
@@ -1891,7 +2228,14 @@ impl Types {
                 rest.push('_');
             }
             let rest = format_ident!("{}", rest);
-            fields.push(quote!(#[serde(flatten)] pub #rest: ::reylo::serde_json::Map<::std::string::String, ::reylo::serde_json::Value>));
+            let (writer, named) = (format_ident!("__reylo_rest_{}", self.items.len()), properties.keys());
+            self.items.push(quote! {
+                fn #writer<S: ::reylo::serde::Serializer>(rest: &::reylo::serde_json::Map<::std::string::String, ::reylo::serde_json::Value>, serializer: S) -> ::core::result::Result<S::Ok, S::Error> {
+                    ::reylo::__private::json_rest(&[#(#named),*], rest, serializer)
+                }
+            });
+            let writer = writer.to_string();
+            fields.push(quote!(#[serde(flatten, serialize_with = #writer)] pub #rest: ::reylo::serde_json::Map<::std::string::String, ::reylo::serde_json::Value>));
         }
         let ident = self.name_at(label, "Object");
         self.items.push(quote!(
@@ -1899,6 +2243,7 @@ impl Types {
             #[serde(crate = "::reylo::serde")]
             pub struct #ident { #(#fields,)* }
         ));
+        self.objects.insert(written, ident.clone());
         Ok(Some(quote!(#ident)))
     }
 
@@ -2012,7 +2357,7 @@ impl Types {
         let written = match at {
             Use::Param if label.bytes().all(|b| b.is_ascii_digit()) => format!("?{label}"),
             Use::Param => format!(":{label}"),
-            Use::Column | Use::StructField => label.to_string(),
+            Use::Column | Use::StructField | Use::Inside => label.to_string(),
         };
         let casts: Vec<String> = holds.iter().map(|(to, when)| if at == Use::StructField { format!("`{written} {to}`{when}") } else { format!("`cast({written} as {to})`{when}") }).collect();
         let how = if at == Use::StructField { "write its type in the row as the one it holds" } else { "cast it in the statement to the one it holds" };
@@ -2092,8 +2437,7 @@ fn same_keys(members: &[SchemaMember]) -> Option<serde_json::Value> {
     Some(serde_json::Value::Object(merged))
 }
 
-/// The Rust integer of the values an integer's JSON Schema admits: the one its width's format names,
-/// which the engine writes for an integer inside a document; else an `i64`, as a CHECK's schema
+/// The Rust integer of the values an integer's JSON Schema admits: the one its width's format names, else an `i64`, as a CHECK's schema
 /// reads, or a `u64` where its bounds need one; and a JSON number where they pass 64 bits.
 fn integer_type(m: &serde_json::Map<String, serde_json::Value>) -> TokenStream2 {
     match m.get("format").and_then(|f| f.as_str()) {
@@ -2298,25 +2642,20 @@ pub fn postgres_enum_tokens(ident: &Ident, name: &str, values: &[String]) -> Tok
 /// sqlx's impls for the enum `ident` of the Postgres enum type `name`: decoded from its value's
 /// text, encoded as it, and the type found by its name at run time.
 pub fn postgres_impls(ident: &Ident, name: &str) -> TokenStream2 {
-    let (_, written) = qualified(name);
-    // sqlx reports a type by its bare name, which keeps the quotes Postgres writes around one that
-    // needs them (`"ResourceKind"`), and a type it looked up by name as it was asked for.
-    let short = unquoted(written);
-    let message = format!("is no value of {name}");
+    let (message, asked) = (format!("is no value of {name}"), quoted(name));
     quote!(
         impl ::reylo::sqlx::Type<::reylo::sqlx::Postgres> for #ident {
             fn type_info() -> ::reylo::sqlx::postgres::PgTypeInfo {
-                ::reylo::sqlx::postgres::PgTypeInfo::with_name(#name)
+                ::reylo::sqlx::postgres::PgTypeInfo::with_name(#asked)
             }
             fn compatible(ty: &::reylo::sqlx::postgres::PgTypeInfo) -> bool {
-                let found = ::reylo::sqlx::TypeInfo::name(ty);
-                found == #short || found == #written || found == #name
+                ::reylo::__private::is_named(ty, #name)
             }
         }
         impl ::reylo::sqlx::postgres::PgHasArrayType for #ident {
             // The array type of the enum, whatever Postgres named it, and one whose element is the enum.
             fn array_type_info() -> ::reylo::sqlx::postgres::PgTypeInfo {
-                ::reylo::sqlx::postgres::PgTypeInfo::array_of(#name)
+                ::reylo::sqlx::postgres::PgTypeInfo::array_of(#asked)
             }
             fn array_compatible(ty: &::reylo::sqlx::postgres::PgTypeInfo) -> bool {
                 match ty.kind() {
@@ -2392,6 +2731,14 @@ fn unquoted(part: &str) -> String {
     }
 }
 
+/// A type's name as SQL takes it whatever word its schema is, each part in quotes: `user.mood` is an error,
+/// since `user` is a word SQL reserves.
+fn quoted(name: &str) -> String {
+    let (schema, short) = qualified(name);
+    let parts = [schema, short].into_iter().filter(|part| !part.is_empty());
+    parts.map(|part| format!("\"{}\"", unquoted(part).replace('"', "\"\""))).collect::<Vec<_>>().join(".")
+}
+
 /// A schema's name as a Rust module's, written raw where it is a keyword; none where it is no name.
 fn module_name(schema: &str) -> Option<String> {
     crate::field_ident(schema, Span::call_site()).ok().map(|ident| ident.to_string())
@@ -2463,7 +2810,7 @@ mod tests {
     /// A Postgres jsonb column a CHECK holds to `schema` (in the canonical vocabulary the engine
     /// writes), as its Rust type and the items it declares, each as Rust source.
     fn checked(schema: serde_json::Value) -> (String, Vec<String>) {
-        let t = Type { kind: Kind::Json(JsonType { content: None, schema: Some(schema) }), label: Some("jsonb".into()), comment: None, title: None, ext: None };
+        let t = Type { kind: Kind::Json(JsonType { schema: Some(schema) }), label: Some("jsonb".into()), comment: None, title: None, ext: None };
         let mut types = Types::new(Dialect::Postgres, Options::default(), BTreeMap::new(), Span::call_site(), false);
         let shape = types.column(&t, false, "prefs").unwrap();
         let finished = types.finish(&BTreeSet::new()).unwrap();
@@ -2489,15 +2836,17 @@ mod tests {
         let (_, items) = checked(json!({ "type": "object", "properties": { "last4": { "type": "null" }, "gone": { "type": "array", "items": { "type": "null" } } }, "required": ["last4", "gone"], "additionalProperties": false }));
         assert!(items[0].contains("#[serde(rename=\"last4\")]publast4:::reylo::serde_json::Value"), "{}", items[0]);
         assert!(items[0].contains("pubgone:::std::vec::Vec<::reylo::serde_json::Value>"), "{}", items[0]);
-        // Left out, or null: the one Option either way.
-        assert!(item.contains("#[serde(rename=\"tab-width\",default,skip_serializing_if=\"::core::option::Option::is_none\")]pubtab_width:::core::option::Option<i64>"), "{item}");
+        // Left out is the outer Option, and null the inner one.
+        assert!(item.contains("#[serde(rename=\"tab-width\",default,deserialize_with=\"::reylo::__private::given\",skip_serializing_if=\"::core::option::Option::is_none\")]pubtab_width:::core::option::Option<::core::option::Option<i64>>"), "{item}");
         assert!(!item.contains("additional_properties"), "{item}");
     }
 
     #[test]
     fn an_object_that_admits_other_keys_keeps_them() {
         let (_, items) = checked(json!({ "type": "object", "properties": { "a": { "type": "string" } }, "required": ["a"], "additionalProperties": true }));
-        assert!(items[0].contains("#[serde(flatten)]pubadditional_properties:::reylo::serde_json::Map<::std::string::String,::reylo::serde_json::Value>"), "{}", items[0]);
+        // Any key but the one it has a field for.
+        assert!(items[0].contains("::reylo::__private::json_rest(&[\"a\"],rest,serializer)"), "{}", items[0]);
+        assert!(items[1].contains("#[serde(flatten,serialize_with=\"__reylo_rest_0\")]pubadditional_properties:::reylo::serde_json::Map<::std::string::String,::reylo::serde_json::Value>"), "{}", items[1]);
     }
 
     #[test]
@@ -2570,7 +2919,7 @@ mod tests {
         let shape = types.column(&point().named("public.point"), false, "c").unwrap();
         let finished = types.finish(&BTreeSet::new()).unwrap();
         assert_eq!(finished.named(shape.ty()).to_string(), "Point");
-        assert!(finished.items.iter().any(|i| i.to_string().contains("PgTypeInfo :: with_name (\"public.point\")")));
+        assert!(finished.items.iter().any(|i| i.to_string().contains(r#"PgTypeInfo :: with_name ("\"public\".\"point\"")"#)));
         assert_eq!(column(Dialect::Postgres, Type::opaque("void")), Ok(("()".into(), true)));
         let map = |label: &str| {
             use reylo_engine_core::types::{MapType, Slot};
@@ -2583,54 +2932,18 @@ mod tests {
         assert!(column(Dialect::Postgres, Type::opaque("public.seg")).unwrap_err().contains("no Rust type for public.seg"));
     }
 
-    /// Inside a document Postgres writes a geometric type, an oid and a type with no cast to JSON as
-    /// their text, and MySQL a BIT as its bytes' base64; a composite of the user's named `point` is an
-    /// object of its fields.
+    /// A CHECK's schema may name a number's width or say it is a decimal, as OpenAPI's formats do.
     #[test]
-    fn a_value_written_as_text_inside_a_document_is_a_string() {
-        use reylo_engine_core::types::{Field, Slot};
-        let point = || Type::structure(vec![Field::new("x", Type::double(), false), Field::new("y", Type::double(), false)]);
-        // A document as the analysis writes it: the JSON Schema of what its database wrote.
-        let in_json = |dialect: Dialect, t: Type| {
-            let written = match dialect {
-                Dialect::Postgres => reylo_engine_core::dialect::Dialect::Postgres,
-                Dialect::Mysql => reylo_engine_core::dialect::Dialect::Mysql,
-                Dialect::Sqlite => reylo_engine_core::dialect::Dialect::Sqlite,
-            };
-            Type::json_of(Slot::non_null(t)).with_documents_written(written, &|_| None)
-        };
-        let string = Ok(("::reylo::sqlx::types::Json<::std::string::String>".to_string(), true));
-        assert_eq!(column(Dialect::Postgres, in_json(Dialect::Postgres, point().named("point"))), string);
-        assert_eq!(column(Dialect::Postgres, in_json(Dialect::Postgres, Type::unsigned(32).named("oid"))), string);
-        assert_eq!(column(Dialect::Postgres, in_json(Dialect::Postgres, Type::opaque("ltree"))), string);
-        assert_eq!(column(Dialect::Mysql, in_json(Dialect::Mysql, Type::array(Slot::non_null(Type::boolean())).named("bit"))), string);
-        assert_ne!(column(Dialect::Postgres, in_json(Dialect::Postgres, point().named("public.point"))), string);
-        // An integer is the Rust integer its width's format names, and a decimal no Rust number reads exactly.
-        let row = |ty: Type| Type::structure(vec![Field::new("n", ty, false)]);
-        let mut types = Types::new(Dialect::Postgres, Options::default(), BTreeMap::new(), Span::call_site(), false);
-        types.column(&in_json(Dialect::Postgres, row(Type::integer(16))), false, "c").unwrap();
-        types.column(&in_json(Dialect::Mysql, row(Type::unsigned(64))), false, "d").unwrap();
-        let items = types.items.iter().map(|i| i.to_string().replace(' ', "")).collect::<String>();
-        assert!(items.contains("pubn:i16") && items.contains("pubn:u64"), "{items}");
-        assert!(column(Dialect::Postgres, in_json(Dialect::Postgres, Type::decimal(Default::default()))).unwrap_err().contains("holds a decimal inside JSON"));
-        // So is one that may be NaN, which Postgres writes beside it as text.
-        let numeric = Type::decimal(reylo_engine_core::types::DecimalType { precision: Some(20), min_scale: Some(2), max_scale: Some(2), nan: true, ..Default::default() });
-        assert!(column(Dialect::Postgres, in_json(Dialect::Postgres, row(numeric))).unwrap_err().contains("holds a decimal inside JSON"));
-        // And one narrowed to its values; an integer's values past i64 are a u64.
-        let narrowed = |schema: serde_json::Value| Type { kind: Kind::Json(JsonType { content: None, schema: Some(schema) }), label: None, comment: None, title: None, ext: None };
-        assert!(column(Dialect::Postgres, narrowed(json!({ "type": "number", "format": "decimal", "enum": [1.5, 2] }))).unwrap_err().contains("holds a decimal inside JSON"));
-        assert_eq!(column(Dialect::Mysql, narrowed(json!({ "type": "integer", "format": "uint64", "enum": [18446744073709551615u64, 0] }))).unwrap().0, "::reylo::sqlx::types::Json<u64>");
-        // A constant in built JSON is read as its type, whatever the number alone would fit.
-        assert_eq!(column(Dialect::Postgres, narrowed(json!({ "type": "integer", "format": "int32", "enum": [1] }))).unwrap().0, "::reylo::sqlx::types::Json<i32>");
-        assert_eq!(column(Dialect::Postgres, narrowed(json!({ "type": "number", "format": "double", "enum": [1] }))).unwrap().0, "::reylo::sqlx::types::Json<f64>");
-        // SQLite's float has no format, and a document writes the constant `1.0` as it is.
-        assert_eq!(column(Dialect::Sqlite, narrowed(json!({ "type": "number", "enum": [1] }))).unwrap().0, "::reylo::sqlx::types::Json<f64>");
-        assert_eq!(column(Dialect::Postgres, narrowed(json!({ "type": "string", "enum": ["card", "bank"] }))).unwrap().0, "::reylo::sqlx::types::Json<::std::string::String>");
-        // A timestamp is its text, `infinity` among it, and a float beside the text of its NaN any JSON.
-        let stamp = Type::new(reylo_engine_core::types::Kind::DateTime(reylo_engine_core::types::DateTimeType { infinity: true, ..Default::default() }));
-        assert_eq!(column(Dialect::Postgres, in_json(Dialect::Postgres, stamp)), string);
-        let float8 = Type::new(reylo_engine_core::types::Kind::Float(reylo_engine_core::types::FloatType { exponent_bits: 11, mantissa_bits: 52, infinity: true, nan: true, ..Default::default() }));
-        assert_eq!(column(Dialect::Postgres, in_json(Dialect::Postgres, float8)).unwrap().0, "::reylo::serde_json::Value");
+    fn a_checked_number_is_the_rust_number_its_format_names() {
+        let read = |schema: serde_json::Value| checked(schema).0;
+        assert_eq!(read(json!({ "type": "integer", "format": "uint64", "enum": [18446744073709551615u64, 0] })), "::reylo::sqlx::types::Json<u64>");
+        assert_eq!(read(json!({ "type": "integer", "format": "int32", "enum": [1] })), "::reylo::sqlx::types::Json<i32>");
+        assert_eq!(read(json!({ "type": "number", "enum": [1] })), "::reylo::sqlx::types::Json<f64>");
+        assert_eq!(read(json!({ "type": "string", "enum": ["card", "bank"] })), "::reylo::sqlx::types::Json<::std::string::String>");
+        let map = json!({ "type": "object", "additionalProperties": { "anyOf": [{ "type": "integer", "format": "int64" }, { "type": "number", "format": "double" }] } });
+        assert!(read(map).contains("BTreeMap<::std::string::String,::reylo::serde_json::Number>"));
+        let decimal = Type { kind: Kind::Json(JsonType { schema: Some(json!({ "type": "number", "format": "decimal", "enum": [1.5, 2] })) }), label: None, comment: None, title: None, ext: None };
+        assert!(column(Dialect::Postgres, decimal).unwrap_err().contains("holds a decimal inside JSON"));
     }
 
     #[test]
@@ -2763,6 +3076,45 @@ mod tests {
         assert!(!types.column(&cidr, false, "net").unwrap().declared());
     }
 
+    #[test]
+    fn a_postgres_array_nests_where_the_project_says() {
+        use reylo_engine_core::types::Slot;
+        let list = |of: Type, name: &str| Type::array(Slot::nullable(of)).named(name);
+        let ints = || list(Type::integer(32).named("int4"), "_int4");
+        let on = Features { nested_arrays: true, ..Options::default().into() };
+        let shown = |t: &Type| column_with(Dialect::Postgres, on, t).unwrap().0.replace("::std::vec::", "").replace("::core::option::", "").replace("::reylo::", "");
+        assert_eq!(shown(&ints()), "Vec<Nested<Option<i32>>>");
+        // A dimension the statement adds bears the array's own name, and a domain over an array another's.
+        assert_eq!(shown(&list(ints(), "_int4")), "Vec<Nested<Option<i32>>>");
+        assert_eq!(shown(&list(ints(), "public._ints")), "Vec<Nested<Option<Vec<Nested<Option<i32>>>>>>");
+        assert_eq!(shown(&list(Type::json().named("jsonb"), "_jsonb")), "Vec<Option<serde_json::Value>>");
+        // One inside JSON the statement builds, but for a list JSON itself makes, and one whose elements are lists
+        // there as another dimension's are.
+        let built = |t: Type| shown(&Type::json_of(Slot::non_null(t))).replace("sqlx::types::", "");
+        assert_eq!([built(ints()), built(list(ints(), "_int4"))], ["Json<Vec<Nested<Option<i32>>>>"; 2]);
+        assert_eq!(built(Type::array(Slot::non_null(ints()))), "Json<Vec<Vec<Nested<Option<i32>>>>>");
+        assert_eq!(built(list(ints(), "public._ints")), "Json<Vec<Option<Vec<Nested<Option<i32>>>>>>");
+        let mut types = Types::with_features(Dialect::Postgres, on, BTreeMap::new(), Span::call_site(), false);
+        let mut param = |t: &Type| types.param(t, false, "p").unwrap().0.ty().to_string().replace(' ', "").replace("::std::vec::", "").replace("::reylo::", "");
+        assert_eq!(param(&ints()), "Vec<Nested<i32>>");
+        // Arrays of a domain over an array are read, and neither bound as they are nor written in a row.
+        for on in [on, Options::default().into()] {
+            let mut types = Types::with_features(Dialect::Postgres, on, BTreeMap::from([("public.ints".into(), "_int4".into()), (r#"public."SmallInts""#.into(), "_int4".into())]), Span::call_site(), false);
+            let whole = list(ints().named("public.ints"), "public._ints");
+            // Read where arrays may nest.
+            let read = types.column(&whole, false, "c").map(drop).map_err(|e| e.to_string());
+            assert!(if types.nested_arrays { read.is_ok() } else { read.is_err_and(|e| e.contains("`allow_nested_arrays: true`")) });
+            let refused = types.param(&whole, false, "p").err().expect("a refusal").to_string();
+            assert!(refused.ends_with("pass it as text, `:p::text::public.ints[]`"), "{refused}");
+            let quoted = list(ints().named(r#"public."SmallInts""#), r#"public."_SmallInts""#);
+            let refused = types.param(&quoted, false, "p").err().expect("a refusal").to_string();
+            assert!(refused.ends_with(r#"pass it as text, `:p::text::public."SmallInts"[]`"#), "{refused}");
+            let row = Type::structure(vec![reylo_engine_core::types::Field::new("cells", whole, false)]);
+            let refused = types.param(&row, false, "r").err().expect("a refusal").to_string();
+            assert!(refused.ends_with("declare it `text`, and cast it where the statement reads it, `cells::public.ints[]`"), "{refused}");
+        }
+    }
+
     /// Each type picked by its name, behind a domain, as a column, a parameter and an array's
     /// element: the domain's base's Rust type, decode type and binding.
     #[test]
@@ -2805,15 +3157,35 @@ mod tests {
         };
         for (base, ty) in bases {
             let domain = BTreeMap::from([("public.d".to_string(), base.to_string())]);
-            let by_base = typed(BTreeMap::new(), ty.clone().named(base));
-            assert!(by_base.0.is_ok() && by_base.1.is_ok() && by_base.2.is_ok() && by_base.3.as_ref().is_ok_and(|(_, e)| e.is_some()), "{base}: {by_base:?}");
-            assert_eq!(typed(domain, ty.named("public.d")), by_base, "a domain over {base}");
+            let mut by_base = typed(BTreeMap::new(), ty.clone().named(base));
+            // An array of whole arrays is neither read nor bound here.
+            let whole = base == "_int4";
+            assert!(by_base.0.is_ok() && by_base.1.is_ok() && by_base.2.is_ok() != whole && by_base.3.as_ref().is_ok_and(|(_, e)| e.is_some()) != whole, "{base}: {by_base:?}");
+            let by_domain = typed(domain, ty.named("public.d"));
+            if whole {
+                // Whose errors name the domain.
+                assert!(by_domain.2.as_ref().is_err_and(|e| e.contains("`:e::text::public.d[]`")) && by_domain.3.as_ref().is_err_and(|e| e.contains("an array of public.d")), "{by_domain:?}");
+                (by_base.2, by_base.3) = (by_domain.2.clone(), by_domain.3.clone());
+            }
+            assert_eq!(by_domain, by_base, "a domain over {base}");
         }
         // A cidr behind a domain is still bound declared a cidr.
         let cidr = typed(BTreeMap::from([("public.d".to_string(), "cidr".to_string())]), net().named("public.d"));
         assert!(cidr.1.unwrap().1.contains("PgCidr") && cidr.2.unwrap().1.contains("PgCidr"));
         // A name the analysis maps to no base is its own, never its name without a schema.
         assert!(typed(BTreeMap::new(), net().named("public.inet")).0.unwrap_err().contains("no Rust type for public.inet"));
+    }
+
+    #[test]
+    fn a_mysql_integer_of_two_widths_is_the_wider() {
+        let of = |bits: u32, unsigned: bool, name: &str| if unsigned { Type::unsigned(bits) } else { Type::integer(bits) }.named(name);
+        let (int, bigint) = (of(32, false, "int"), of(64, false, "bigint"));
+        let read = |a: &Type, b: Type| column(Dialect::Mysql, Type::union(vec![a.clone(), b])).map(|(ty, _)| ty);
+        let (uint, ubigint) = (of(32, true, "int unsigned"), of(64, true, "bigint unsigned"));
+        assert_eq!([read(&int, bigint.clone()), read(&bigint, int.clone()), read(&int, of(8, false, "tinyint(1)")), read(&int, of(16, true, "year"))].map(Result::unwrap), ["i64", "i64", "i32", "i32"]);
+        assert_eq!([read(&uint, ubigint.clone()), read(&uint, bigint.clone()), read(&uint, int.clone())].map(Result::unwrap), ["u64", "i64", "i64"]);
+        // No integer of 64 bits holds both of these, and none a float.
+        assert!(read(&bigint, ubigint).is_err() && read(&int, Type::double().named("double")).unwrap_err().contains("is one of several types"));
     }
 
     #[test]
@@ -2855,7 +3227,7 @@ mod tests {
             "id": { "type": "integer", "format": "int32" },
             "comments": { "type": "array", "items": { "type": "object", "properties": { "body": { "type": "string" } }, "required": ["body"], "additionalProperties": false } },
         }, "required": ["id", "comments"], "additionalProperties": false });
-        let document = |schema: serde_json::Value| Type { kind: Kind::Json(JsonType { content: None, schema: Some(schema) }), label: Some("jsonb".into()), comment: None, title: None, ext: None };
+        let document = |schema: serde_json::Value| Type { kind: Kind::Json(JsonType { schema: Some(schema) }), label: Some("jsonb".into()), comment: None, title: None, ext: None };
         let documents = |schema: serde_json::Value| document(json!({ "type": "array", "items": schema }));
         // Each column's type, then the items they need.
         let named = |columns: &[(&str, Type)]| -> (Vec<String>, Vec<String>) {
@@ -2911,32 +3283,11 @@ mod tests {
         let finished = types.finish(&BTreeSet::new()).unwrap();
         assert_eq!(finished.named(shape.ty()).to_string().replace(' ', ""), "::std::vec::Vec<::core::option::Option<ResourceKind>>");
         let impls = super::postgres_impls(&format_ident!("ResourceKind"), "public.\"ResourceKind\"").to_string();
-        assert!(impls.contains(r#"found == "ResourceKind""#) && impls.contains(r#"found == "\"ResourceKind\"""#), "{impls}");
-        assert!(impls.contains(r#"array_of ("public.\"ResourceKind\"")"#), "{impls}");
+        assert!(impls.contains(r#"is_named (ty , "public.\"ResourceKind\"")"#), "{impls}");
+        assert!(impls.contains(r#"array_of ("\"public\".\"ResourceKind\"")"#), "{impls}");
+        assert_eq!((super::quoted("user.check"), super::quoted("s.\"a\"\"b\""), super::quoted("citext")), (r#""user"."check""#.into(), r#""s"."a""b""#.into(), r#""citext""#.into()));
         assert_eq!(super::qualified("\"a.b\".\"c\"\"d\""), ("\"a.b\"", "\"c\"\"d\""));
         assert_eq!(super::unquoted("\"c\"\"d\""), "c\"d");
-    }
-
-    #[test]
-    fn a_sqlite_number_that_may_be_a_real_is_a_json_number_inside_a_document() {
-        use reylo_engine_core::types::{Field, Slot};
-        // An INTEGER column that may hold a REAL is the i64 its declared type names, where a REAL
-        // is an error when the row is read; inside a document, where the JSON names no column, the
-        // number SQLite wrote, an integer's or a float's, as a computed one is.
-        let either = Type::union(vec![Type::integer(64), Type::double()]).named("INTEGER");
-        assert_eq!(column(Dialect::Sqlite, either.clone()), Ok(("i64".into(), true)));
-        let sum = Type::union(vec![Type::integer(64), Type::double()]);
-        for n in [either, sum] {
-            let built = Type::json_of(Slot::non_null(Type::structure(vec![Field::new("n", n, false)]))).with_documents_written(reylo_engine_core::dialect::Dialect::Sqlite, &|_| None);
-            let mut types = Types::new(Dialect::Sqlite, Options::default(), BTreeMap::new(), Span::call_site(), false);
-            types.column(&built, false, "c").unwrap();
-            let items = types.items.iter().map(|i| i.to_string().replace(' ', "")).collect::<String>();
-            assert!(items.contains("pubn:::reylo::serde_json::Number"), "{items}");
-        }
-        // So is each value of a map SQLite builds of one, which the engine writes as an int64 or a double.
-        let map = json!({ "type": "object", "additionalProperties": { "anyOf": [{ "type": "integer", "format": "int64" }, { "type": "number", "format": "double" }] } });
-        let (ty, _) = checked(map);
-        assert!(ty.contains("BTreeMap<::std::string::String,::reylo::serde_json::Number>"), "{ty}");
     }
 
     #[test]
@@ -3040,7 +3391,7 @@ mod tests {
         let text = json!({ "type": "string" });
         let tuple = |item: &serde_json::Value| json!({ "type": "array", "prefixItems": [text, item], "items": false, "minItems": 2 });
         let object = |key: &str, value: &serde_json::Value, rest: serde_json::Value| json!({ "type": "object", "properties": { key: value }, "required": [key], "additionalProperties": rest });
-        let refused = |schema: serde_json::Value| column(Dialect::Postgres, Type { kind: Kind::Json(JsonType { content: None, schema: Some(schema) }), label: None, comment: None, title: None, ext: None }).unwrap_err();
+        let refused = |schema: serde_json::Value| column(Dialect::Postgres, Type { kind: Kind::Json(JsonType { schema: Some(schema) }), label: None, comment: None, title: None, ext: None }).unwrap_err();
         // The innermost value with a name of its own is the one refused.
         for (schema, label) in [
             (tuple(&decimal), "c"),
@@ -3111,7 +3462,7 @@ mod tests {
             Field::new("emb", Type::array(Slot::non_null(Type::single())).named("extensions.vector"), false),
             Field::new("half", Type::array(Slot::non_null(Type::float(5, 10))).named("public.halfvec"), false),
             Field::new("mood", Type::string_of(vec!["ok".into(), "sad".into()]).named("public.mood"), false),
-            Field::new("meta", Type { kind: Kind::Json(JsonType { content: None, schema: Some(meta_schema) }), label: Some("jsonb".into()), comment: None, title: None, ext: None }, true),
+            Field::new("meta", Type { kind: Kind::Json(JsonType { schema: Some(meta_schema) }), label: Some("jsonb".into()), comment: None, title: None, ext: None }, true),
             Field::new("extra", Type::json().named("jsonb"), true),
             Field::new("type", Type::string().named("text"), false),
             Field::new("font-size", Type::integer(32).named("int4"), false),
@@ -3141,8 +3492,8 @@ mod tests {
         assert!(all.contains("#[serde(rename=\"half\",serialize_with=\"__reylo_pg_vector_wire\")]pubhalf:::pgvector::HalfVector"), "{all}");
         assert!(all.contains("#[serde(rename=\"mood\")]pubmood:Mood"), "{all}");
         // Typed JSON inside a row struct is `Option<Meta>`, not `sqlx::types::Json<Meta>`.
-        assert!(all.contains("#[serde(rename=\"meta\")]pubmeta:::core::option::Option<Meta>"), "{all}");
-        assert!(all.contains("#[serde(rename=\"extra\")]pubextra:::core::option::Option<::reylo::serde_json::Value>"), "{all}");
+        assert!(all.contains("#[serde(rename=\"meta\",serialize_with=\"__reylo_member_0\")]pubmeta:::core::option::Option<Meta>"), "{all}");
+        assert!(all.contains("#[serde(rename=\"extra\",serialize_with=\"__reylo_member_1\")]pubextra:::core::option::Option<::reylo::serde_json::Value>"), "{all}");
         assert!(all.contains("#[serde(rename=\"type\")]pubr#type:::std::string::String"), "{all}");
         assert!(all.contains("#[serde(rename=\"font-size\")]pubfont_size:i32"), "{all}");
 
@@ -3176,7 +3527,7 @@ mod tests {
             Field::new("raw", Type::bytes().named("blob"), false),
             Field::new("at", Type::new(Kind::Instant(Default::default())).named("timestamp"), false),
             Field::new("spot", Type::new(Kind::Geometry(Default::default())).named("point"), false),
-            Field::new("tags", Type::new(Kind::Array(reylo_engine_core::types::ArrayType { distinct: true, ..reylo_engine_core::types::ArrayType::of(Slot::non_null(Type::string_of(vec!["a".into()]))) })).named("set"), false),
+            Field::new("tags", Type::new(Kind::Array(reylo_engine_core::types::ArrayType { distinct: true, ..reylo_engine_core::types::ArrayType::of(Slot::non_null(Type::string_of(vec!["a".into(), "b".into()]))) })).named("set"), false),
         ]);
         let mut types = Types::new(Dialect::Mysql, on, BTreeMap::new(), Span::call_site(), false);
         let (shape, _) = types.param(&mysql_ok, false, "user").unwrap();
@@ -3188,14 +3539,16 @@ mod tests {
         assert!(all.contains("#[serde(rename=\"at\",serialize_with=\"::reylo::__private::mysql_wire\")]pubat:::reylo::sqlx::types::chrono::DateTime<::reylo::sqlx::types::chrono::Utc>"), "{all}");
         // A geometry is its bytes, in hexadecimal as binary data is, and a SET its labels as text.
         assert!(all.contains("#[serde(rename=\"spot\",serialize_with=\"::reylo::__private::mysql_wire\")]pubspot:::std::vec::Vec<u8>"), "{all}");
-        assert!(all.contains("#[serde(rename=\"tags\")]pubtags:::std::string::String"), "{all}");
+        assert!(all.contains("::reylo::__private::set_of_labels(\"tags\",&[\"a\",\"b\"],value,serializer)"), "{all}");
+        assert!(all.contains("#[serde(rename=\"tags\",serialize_with=\"__reylo_member_0\")]pubtags:::std::string::String"), "{all}");
 
         let mysql_opt = Type::array(Slot::non_null(Type::structure(vec![
             Field { optional: true, ..Field::new("status", Type::string().named("varchar"), false) },
         ])));
         let mut types = Types::new(Dialect::Mysql, on, BTreeMap::new(), Span::call_site(), false);
-        let err = types.param(&mysql_opt, false, "users").err().unwrap().to_string();
-        assert!(err.contains("status?") && err.contains("on MySQL") && err.contains("without ?"), "{err}");
+        types.param(&mysql_opt, false, "users").unwrap();
+        let all: String = types.finish(&BTreeSet::new()).unwrap().items.iter().map(|t| normal(t.clone())).collect();
+        assert!(all.contains("#[serde(rename=\"status\",skip_serializing_if=\"::core::option::Option::is_none\")]pubstatus:::core::option::Option<::std::string::String>"), "{all}");
 
         // Colliding field names and unnameable keys are refused.
         let collide = Type::structure(vec![Field::new("a-b", Type::string(), false), Field::new("a_b", Type::string(), false)]);
@@ -3301,9 +3654,9 @@ mod tests {
         let finished = types.finish(&BTreeSet::new()).unwrap();
         assert_eq!(normal(finished.named(r_shape.ty())), "::reylo::sqlx::postgres::types::PgRange<f64>");
         let all: String = finished.items.iter().map(|t| normal(t.clone())).collect();
-        assert!(all.contains("struct__ReyloRange0") && all.contains("with_name(\"public.floatrange\")"), "{all}");
+        assert!(all.contains("struct__ReyloRange0") && all.contains(r#"with_name("\"public\".\"floatrange\"")"#), "{all}");
 
-        // Named composite + anonymous subquery `record` composite + exact OID encoding for varchar/json/domain
+        // Named composite + anonymous subquery `record` composite
         let named_comp = Type::structure(vec![
             Field::new("street", Type::string().named("varchar"), false),
             Field::new("meta", Type::json().named("json"), true),
@@ -3319,9 +3672,6 @@ mod tests {
         assert_eq!(normal(finished.named(c1.ty())), "Address");
         assert_eq!(normal(finished.named(c2.ty())), "Buyer");
         let all: String = finished.items.iter().map(|t| normal(t.clone())).collect();
-        assert!(all.contains("PgOidEncode::<1043,1015,_>"), "{all}");
-        assert!(all.contains("PgJsonRaw"), "{all}");
-        assert!(all.contains("PgNamedEncode") && all.contains("name:\"public.email\""), "{all}");
         assert!(all.contains("with_oid(::reylo::sqlx::postgres::types::Oid(2249))"), "{all}");
 
         // Scalar, vector, full-text, extension & spatial Postgres codecs
@@ -3361,7 +3711,7 @@ mod tests {
         assert!(normal(dom_shape.encode(quote!(&self.email))).contains("__ReyloCiText0("));
         let finished = types.finish(&BTreeSet::new()).unwrap();
         let all: String = finished.items.iter().map(|t| normal(t.clone())).collect();
-        assert!(all.contains("with_name(\"ext.citext\")") && all.contains("array_of(\"ext.citext\")"), "{all}");
+        assert!(all.contains(r#"with_name("\"ext\".\"citext\"")"#) && all.contains(r#"array_of("\"ext\".\"citext\"")"#), "{all}");
 
         // MySQL GEOMETRY and VECTOR (VECTOR works on sqlx 0.9, refused cleanly on sqlx 0.8)
         let mysql_vec = Type::array(Slot::non_null(Type::single())).named("vector");
@@ -3370,5 +3720,45 @@ mod tests {
         let on_08 = Options { sqlx_0_8: true, ..on };
         let err = column_with(Dialect::Mysql, on_08, &mysql_vec).unwrap_err();
         assert!(err.contains("sqlx 0.9") && err.contains("0xf2"), "{err}");
+    }
+
+    /// A schema whose every rule the generated type holds needs no check as its value is sent.
+    #[test]
+    fn a_json_schema_is_checked_where_its_rust_type_does_not_hold_it() {
+        use serde_json::json;
+        for schema in [
+            json!(true),
+            json!({}),
+            json!({ "type": "integer" }),
+            json!({ "type": ["integer", "null"], "format": "int32", "description": "a count" }),
+            json!({ "type": "array", "items": { "type": "string" } }),
+            json!({ "type": "object", "properties": { "n": { "type": "number" } }, "required": ["n"], "additionalProperties": false }),
+            json!({ "type": "object", "additionalProperties": { "type": "boolean" } }),
+        ] {
+            assert!(holds(&schema), "{schema}");
+        }
+        for schema in [
+            json!(false),
+            json!({ "type": "integer", "minimum": 1 }),
+            json!({ "type": "null" }),
+            json!({ "type": "array", "items": { "type": ["null"] } }),
+            json!({ "type": ["integer", "string"] }),
+            json!({ "type": "string", "format": "date" }),
+            json!({ "type": "string", "enum": ["a", "b"] }),
+            json!({ "type": "array", "items": { "type": "string", "pattern": "^a" } }),
+            json!({ "type": "object", "properties": { "role": { "type": "string", "default": "member" } } }),
+            json!({ "type": "object", "properties": { "a-b": {}, "a_b": {} } }),
+            json!({ "type": "object", "properties": { "a": {} }, "additionalProperties": { "type": "string" } }),
+            json!({ "properties": { "a": {} } }),
+        ] {
+            assert!(!holds(&schema), "{schema}");
+        }
+        let check = |schema, own| {
+            let param = reylo_engine_core::api::Param { schema: Some(schema), ..reylo_engine_core::api::Param::new("p", Type::json().named("jsonb")) };
+            Types::new(Dialect::Postgres, Options::default(), BTreeMap::new(), Span::call_site(), false).json_check(&param, own).is_some()
+        };
+        assert!(!check(json!({ "type": "integer" }), false) && check(json!({ "type": "integer", "minimum": 1 }), false));
+        // A type of the crate's own may hold anything.
+        assert!(check(json!({ "type": "integer" }), true) && !check(json!({}), true));
     }
 }

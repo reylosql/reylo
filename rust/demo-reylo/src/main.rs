@@ -1,19 +1,29 @@
 //! The demo's statements, run. Each `let` names the type the macro gave, so building this crate is
 //! the check; running it shows the rows.
 
+mod json;
 mod queries;
 
 use futures_util::TryStreamExt;
 use queries::*;
 use reylo::Enum;
 
+#[reylo::sqlx::sql("select count(*) as n from users")]
+mod by_driver {}
+
 async fn inline(pool: &sqlx::PgPool) -> sqlx::Result<()> {
     let count: i64 = reylo::query!("select count(*) as n from users").run(pool).await?.n;
     assert_eq!(count, 2);
+    // The same macros, by their driver's name.
+    let named: i64 = reylo::sqlx::query!("select count(*) as n from users").run(pool).await?.n;
+    assert_eq!((named, by_driver::Query.run(pool).await?.n), (count, count));
     let id = 1;
     let user = reylo::query!("select name, mood, jsonb_build_object('id', id) as profile from users where id = $1", id).run(pool).await?.expect("ada");
     let profile_id: i32 = user.profile.0.id;
     assert_eq!((user.name.as_str(), profile_id), ("ada", id));
+    // What returns nothing is nothing inside JSON too.
+    let told = reylo::query!("select json_build_object('told', pg_notify('users', 'ada')) as d").run(pool).await?;
+    let _ = told.d.0.told;
     // A forwarded literal captures at its caller, not the local in the forwarding macro.
     macro_rules! lookup {
         ($sql:literal) => {{
@@ -51,6 +61,10 @@ async fn inline(pool: &sqlx::PgPool) -> sqlx::Result<()> {
     let name = reylo::query!("select $1::jsonb ->> 'name' as name", doc).run(pool).await?.name;
     assert_eq!(name.as_deref(), Some("ada"));
 
+    // Each statement is sent with the file it is in, which the project file's `sqlcommenter` turns off.
+    let sent = reylo::query!("select current_query() as text").run(pool).await?.text;
+    assert_eq!(sent.as_deref(), Some("select current_query() as text /*file='src%2Fmain.rs'*/"));
+
     let mut conn = pool.acquire().await?;
     let post = reylo::query!("select status, case when id = 1 then 'ok' else 'sad' end as mood from posts where id = :id").run(&mut *conn).await?.expect("post");
     assert_eq!(post.status.label(), "draft");
@@ -84,11 +98,41 @@ mod contact_arrays {}
 #[reylo::sql("select d as card from cards d")]
 mod card_rows {}
 
+#[reylo::sql("select to_jsonb(input.contact) as contact, to_jsonb(input.contacts) as contacts, to_jsonb(input.card) as card from :input::row(contact contacts, contacts contacts[], card cards) as input")]
+mod echo_contacts {}
+
+#[reylo::sql("select r.flagged from :rows::rows(flagged flagged) as r")]
+mod echo_flagged {}
+
+#[reylo::sql("select r.id, r.doc from :rows::rows(id int not null, doc jsonb not null, note jsonb) as r")]
+mod json_rows {}
+
+#[reylo::sql("select r.docs from :entries::rows(docs jsonb[]) as r")]
+mod echo_docs {}
+
+#[reylo::sql("select r.home from :rows::rows(home mailing_address not null) as r")]
+mod home_rows {}
+
+#[reylo::sql("select r.id, r.doc from :rows::rows(id int not null, doc jsonb not null, note jsonb) as r")]
+mod own_rows {
+    pub struct Params {
+        pub rows: Vec<serde_json::Value>,
+    }
+}
+
+#[reylo::sql("select r.total::text as total, (r.at at time zone 'utc')::text as at, (r.starts)::text as starts, r.took::text as took from :rows::rows(total numeric(6,2) not null, at timestamptz not null, starts time(3) not null, took interval not null) as r")]
+mod own_limits {
+    pub struct Params {
+        pub rows: Vec<serde_json::Value>,
+    }
+}
+
 #[tokio::main]
 async fn main() -> Result<(), sqlx::Error> {
     let url = std::env::var("DATABASE_URL").expect("DATABASE_URL names the demo database");
     let pool = sqlx::PgPool::connect(&url).await?;
     inline(&pool).await?;
+    json::held(&pool).await;
 
     let rows = names_and_titles::Query.run(&pool).await?;
     let title: &Option<String> = &rows[rows.len() - 1].title;
@@ -241,6 +285,8 @@ async fn main() -> Result<(), sqlx::Error> {
 
     let renamed = nearest_item_renamed::Query { near: pgvector::Vector::from(vec![0.0, 0.0, 1.0]) }.run(&pool).await?;
     assert_eq!(renamed.map(|r| r.id), Some(2));
+    let order = orders_by_state::Query { state: orders_by_state::Check::Paid }.run(&pool).await?.remove(0);
+    assert_eq!((order.entry.id, order.entry.state, order.entries.len(), order.state), (2, orders_by_state::Check::Paid, 1, orders_by_state::Check::Paid));
     let kinds = resource_kinds::Query { kinds: vec![resource_kinds::ResourceKind::BOOK, resource_kinds::ResourceKind::MOVIE] }.run(&pool).await?.kinds;
     let shown = format!("{kinds:?}");
     assert!(shown.find("BOOK").is_some_and(|b| shown.find("MOVIE").is_some_and(|m| b < m)), "{shown}");
@@ -501,38 +547,20 @@ async fn main() -> Result<(), sqlx::Error> {
 
     // Round-trip every extra type back through parameters inside a rolled-back transaction.
     let mut tx = pool.begin().await?;
+    let address = |a: &get_extras::MailingAddress| set_extras::MailingAddress {
+        street: a.street.clone(),
+        zip: a.zip,
+        meta: a.meta.clone(),
+        email: a.email.clone(),
+        mood: a.mood.map(|m| m.cast()),
+    };
     let changed = set_extras::Query {
         clock: ex.clock.clone(),
         span: ex.span.clone(),
         dates: ex.dates.clone(),
         pos: ex.pos.clone(),
         fr: ex.fr.clone(),
-        addr: set_extras::MailingAddress {
-            street: ex.addr.street.clone(),
-            zip: ex.addr.zip,
-            meta: ex.addr.meta.clone(),
-            email: ex.addr.email.clone(),
-            mood: ex.addr.mood.map(|m| m.cast()),
-        },
-        vaddr: set_extras::MailingAddress {
-            street: ex.vaddr.street.clone(),
-            zip: ex.vaddr.zip,
-            meta: ex.vaddr.meta.clone(),
-            email: ex.vaddr.email.clone(),
-            mood: ex.vaddr.mood.map(|m| m.cast()),
-        },
-        addrs: ex
-            .addrs
-            .iter()
-            .flatten()
-            .map(|a| set_extras::MailingAddress {
-                street: a.street.clone(),
-                zip: a.zip,
-                meta: a.meta.clone(),
-                email: a.email.clone(),
-                mood: a.mood.map(|m| m.cast()),
-            })
-            .collect(),
+        input: set_extras::Input { addr: address(&ex.addr), vaddr: address(&ex.vaddr), addrs: ex.addrs.iter().map(|a| a.as_ref().map(address)).collect() },
         ch: ex.ch.clone(),
         doc: ex.doc.clone(),
         jp: ex.jp.clone(),
@@ -610,16 +638,53 @@ async fn main() -> Result<(), sqlx::Error> {
     let mut partial = item.clone();
     partial.docs = None;
     let entries = vec![mixed_events::Entry { item: item.clone() }, mixed_events::Entry { item: partial }];
-    let mixed = mixed_events::Query { entries }.run(&pool).await?;
+    let mut mixed = mixed_events::Query { entries }.run(&pool).await?;
     assert_eq!(mixed.len(), 2);
+    assert_eq!((mixed[0].docs.take(), mixed[1].docs.take()), (item.docs.clone(), None));
     assert_eq!(mixed[0], mixed[1]);
     assert_eq!(mixed[0].details.as_ref().unwrap().at, Some(bound));
     assert_eq!(mixed[0].span, Some(sqlx::postgres::types::PgRange::from(bound..)));
     assert_eq!(mixed[0].hours, Some(sqlx::postgres::types::PgRange::from(bound.time()..)));
     assert_eq!(mixed[0].raw, item.raw);
     assert_eq!(mixed[0].score, item.score);
-    item.docs = Some(vec![Some(serde_json::json!([1, 2]))]);
-    assert!(serde_json::to_string(&mixed_events::Entry { item }).unwrap_err().to_string().contains("array dimension"));
+    // A document that is a list, JSON's own null, and SQL's: each its own element.
+    item.docs = Some(vec![Some(serde_json::json!([1, { "a": "\"\\" }])), Some(serde_json::Value::Null), None]);
+    let docs = item.docs.clone();
+    assert_eq!(mixed_events::Query { entries: vec![mixed_events::Entry { item }] }.run(&pool).await?[0].docs, docs);
+    assert_eq!(echo_docs::Query { entries: vec![echo_docs::Entry { docs: docs.clone() }] }.run(&pool).await?[0].docs, docs);
+
+    // A composite's bit strings, each written as the type its field has.
+    let bits = |text: &str| text.chars().map(|c| c == '1').collect::<sqlx::types::BitVec>();
+    let flagged = echo_flagged::Flagged { flags: Some(bits("101")), sets: Some(vec![Some(bits("011")), None]), mask: Some(bits("1")) };
+    let read = echo_flagged::Query { rows: vec![echo_flagged::RowInput { flagged: Some(flagged.clone()) }] }.run(&pool).await?.remove(0).flagged.expect("one");
+    assert_eq!((read.flags, read.sets, read.mask), (flagged.flags, flagged.sets, flagged.mask));
+
+    // A JSON null in a member declared `not null` is refused by the member's name: Postgres would read it as
+    // NULL, and drop the row.
+    let row = |doc| json_rows::RowInput { id: 1, doc, note: None };
+    let refused = "holds JSON's null, which the database reads as NULL inside rows";
+    assert_eq!(json_rows::Query { rows: vec![row(serde_json::json!([null]))] }.run(&pool).await?.len(), 1);
+    let error = json_rows::Query { rows: vec![row(serde_json::Value::Null)] }.run(&pool).await.unwrap_err().to_string();
+    assert!(error.contains(&format!("the member doc {refused}")), "{error}");
+    // So is one in a member, or a composite's field, that may be NULL: it would come back as NULL.
+    let error = json_rows::Query { rows: vec![json_rows::RowInput { note: Some(serde_json::Value::Null), ..row(serde_json::json!(1)) }] }.run(&pool).await.unwrap_err().to_string();
+    assert!(error.contains(&format!("the member note {refused}")), "{error}");
+    let homeless = home_rows::MailingAddress { street: None, zip: None, meta: Some(serde_json::Value::Null), email: None, mood: None };
+    let error = home_rows::Query { rows: vec![home_rows::RowInput { home: homeless }] }.run(&pool).await.unwrap_err().to_string();
+    assert!(error.contains(&format!("the member meta {refused}")), "{error}");
+    // A row type of the crate's own is held to the same.
+    let own = |row| own_rows::Query { rows: vec![serde_json::json!({ "id": 1, "doc": {} }), row] };
+    assert_eq!(own(serde_json::json!({ "id": 2, "doc": [] })).run(&pool).await?.len(), 2);
+    for row in [serde_json::json!({ "id": 2, "doc": null }), serde_json::json!({ "id": 2 })] {
+        let error = own(row).run(&pool).await.unwrap_err().to_string();
+        assert!(error.contains("the parameter rows: row 2 has no doc, which is declared `not null`"), "{error}");
+    }
+    // And to the type written for each member: its times are cut where Postgres would round them up.
+    let own = |total: serde_json::Value| own_limits::Query { rows: vec![serde_json::json!({ "total": total, "at": "2026-12-31T23:59:59.9999996Z", "starts": "23:59:59.9996", "took": "PT59.9999996S" })] };
+    let limited = own(serde_json::json!(1234.5)).run(&pool).await?.remove(0);
+    assert_eq!([limited.total, limited.at, limited.starts, limited.took], ["1234.50", "2026-12-31 23:59:59.999999", "23:59:59.999", "00:00:59.999999"]);
+    let error = own(serde_json::json!("1.505")).run(&pool).await.unwrap_err().to_string();
+    assert!(error.contains("the parameter rows: the member total keeps 2 digits after the point, so 1.505 would be rounded"), "{error}");
 
     // Extra types inside `::rows(…)`, including a multirange bound via JSON text.
     let ex_rows = read_extra_rows::Query {
@@ -674,35 +739,48 @@ async fn main() -> Result<(), sqlx::Error> {
     tx.rollback().await?;
     println!("35. uuids       {link:?}, {error}");
 
-    // A table whose columns another database holds in another order. `select *` is read by the columns'
-    // names, and a row value, whose fields Postgres sends by position alone, is refused.
+    // A table whose columns another database holds in another order. Its rows, which Postgres gives by
+    // position, are read by their fields' names, at any depth, and one a member of `::row` takes is written so.
     {
         use sqlx::Connection;
-        let mut conn = sqlx::PgConnection::connect(&url).await?;
-        let entry = contact_rows::Query.run(&mut conn).await?.remove(0).entry;
-        let card = card_rows::Query.run(&mut conn).await?.remove(0).card;
-        assert_eq!((&*entry.given, &*entry.family), ("Ada", "Lovelace"));
-        assert_eq!((card.holder.given.as_deref(), card.holder.family.as_deref()), (Some("Ada"), Some("Lovelace")));
-        conn.close().await?;
+        let ada = serde_json::json!({ "id": 1, "given": "Ada", "family": "Lovelace" });
+        let turned = "drop table cards; drop table contacts; create table contacts (added text, family text not null, id int primary key, given text not null); alter table contacts drop column added;
+            create table cards (holder contacts not null, id int primary key); insert into contacts values ('Lovelace', 1, 'Ada'); insert into cards values (('Lovelace', 1, 'Ada'), 1)";
+        for setup in ["select 1", turned] {
+            // sqlx keeps what it reads of a type for as long as the connection is open.
+            let mut conn = sqlx::PgConnection::connect(&url).await?;
+            let mut tx = conn.begin().await?;
+            sqlx::raw_sql(setup).execute(&mut *tx).await?;
+            let contact = all_contacts::Query.run(&mut *tx).await?.remove(0);
+            let entry = contact_rows::Query.run(&mut *tx).await?.remove(0).entry;
+            assert_eq!((contact.id, &*contact.given, &*contact.family), (1, "Ada", "Lovelace"));
+            assert_eq!((entry.id, &*entry.given, &*entry.family), (1, "Ada", "Lovelace"));
+            let entries = contact_arrays::Query.run(&mut *tx).await?.entries.expect("one");
+            assert_eq!((&*entries[0].given, &*entries[0].family), ("Ada", "Lovelace"));
+            let card = card_rows::Query.run(&mut *tx).await?.remove(0).card;
+            assert_eq!((card.id, card.holder.given.as_deref(), card.holder.family.as_deref()), (1, Some("Ada"), Some("Lovelace")));
 
-        let mut conn = sqlx::PgConnection::connect(&url).await?;
-        sqlx::raw_sql("create temp table contacts (id int primary key, family text not null, given text not null); insert into contacts values (1, 'Lovelace', 'Ada'); create temp table cards (id int primary key, holder contacts not null); insert into cards values (1, (1, 'Lovelace', 'Ada'))").execute(&mut conn).await?;
-        let contact = all_contacts::Query.run(&mut conn).await?.remove(0);
-        assert_eq!((contact.id, &*contact.given, &*contact.family), (1, "Ada", "Lovelace"));
-        for error in [
-            contact_rows::Query.run(&mut conn).await.unwrap_err().to_string(),
-            contact_arrays::Query.run(&mut conn).await.unwrap_err().to_string(),
-            card_rows::Query.run(&mut conn).await.unwrap_err().to_string(),
-        ] {
-            assert!(error.contains("contacts is (id, family, given) on this database, and (id, given, family) on the one this query was typed with"), "{error}");
+            let contact = echo_contacts::Contacts { id: Some(1), given: Some("Ada".into()), family: Some("Lovelace".into()) };
+            let card = echo_contacts::Cards { id: Some(7), holder: Some(contact.clone()) };
+            let input = echo_contacts::Input { contact: Some(contact.clone()), contacts: Some(vec![Some(contact)]), card: Some(card) };
+            let echoed = echo_contacts::Query { input }.run(&mut *tx).await?;
+            // A row value inside JSON is the struct its column is; `to_jsonb` of an array is JSON of no known depth.
+            let (contact, contacts, card): (Option<echo_contacts::Contacts>, _, Option<echo_contacts::Cards>) = (echoed.contact.map(|c| c.0), echoed.contacts, echoed.card.map(|c| c.0));
+            let echoed = [serde_json::to_value(contact), serde_json::to_value(contacts), serde_json::to_value(card)].map(|doc| doc.expect("JSON"));
+            assert_eq!(echoed, [ada.clone(), serde_json::json!([ada]), serde_json::json!({ "id": 7, "holder": ada })]);
+            tx.rollback().await?;
         }
-        sqlx::raw_sql("alter table contacts add column added text").execute(&mut conn).await?;
-        let contact = reylo::query!("select * from contacts where id = 1").run(&mut conn).await?.expect("ada");
-        assert_eq!((&*contact.given, &*contact.family), ("Ada", "Lovelace"));
-        sqlx::raw_sql("alter table contacts rename column given to nickname").execute(&mut conn).await?;
-        let error = reylo::query!("select * from contacts limit 1").run(&mut conn).await.unwrap_err().to_string();
+
+        // A field the type no longer has is an error.
+        let mut conn = sqlx::PgConnection::connect(&url).await?;
+        let mut tx = conn.begin().await?;
+        sqlx::raw_sql("alter table contacts add column added text; alter table contacts rename column given to nickname").execute(&mut *tx).await?;
+        let unread = contact_rows::Query.run(&mut *tx).await.unwrap_err().to_string();
+        assert!(unread.contains("the fields of contacts were (id, given, family) when the query was typed, and are (id, nickname, family, added) on this database: build again on this database's schema"), "{unread}");
+        let error = reylo::query!("select * from contacts limit 1").run(&mut *tx).await.unwrap_err().to_string();
         assert_eq!(error, "no column found for name: given");
-        println!("36. order       {contact:?}, {error}");
+        tx.rollback().await?;
+        println!("36. order       {unread}, {error}");
     }
     Ok(())
 }

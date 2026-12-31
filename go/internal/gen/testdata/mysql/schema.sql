@@ -55,3 +55,18 @@ create table places (
   spot point not null srid 4326,
   area geometry
 );
+create table members (
+  email varchar(255) primary key,
+  perks set('a', 'b', 'c') not null default 'a,b',
+  code varbinary(8) not null default 'code',
+  scores json not null default (json_array(1)),
+  notes json,
+  at datetime not null default '2026-01-02 03:04:05'
+);
+create table meters (
+  id int not null,
+  room smallint not null,
+  pulses int unsigned not null,
+  total bigint unsigned not null,
+  index (pulses)
+);

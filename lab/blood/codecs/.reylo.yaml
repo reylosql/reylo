@@ -1,0 +1,14 @@
+# Every kind as the other of its two types, and decimals all as one.
+blood:
+  codecs:
+    decimal: decimal.Decimal
+    date: str
+    time: str
+    datetime: str
+    instant: str
+    uuid: str
+    duration: std.time.Duration
+    inet: std.sys.IpAddr
+    json: str
+allow_nested_arrays: true
+sqlcommenter: false

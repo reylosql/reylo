@@ -36,7 +36,8 @@ function put(o: Record<string, unknown>, key: string, value: unknown): void {
  * matches are unknown until the checks run. The value given is not changed: a copy comes back.
  */
 export const withDefaults = (schema: Schema, value: unknown, formats?: Format): unknown => reading(formats, () => filled(schema, value));
-function filled(schema: Schema, value: unknown): unknown {
+function filled(schema: Schema, value: unknown, key: string | number = ""): unknown {
+  value = asJson(value, key);
   if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return value;
   const s = schema as Object_;
   let out = value;
@@ -53,15 +54,15 @@ function filled(schema: Schema, value: unknown): unknown {
       let named = false;
       if (Object.prototype.hasOwnProperty.call(properties, key)) {
         named = true;
-        o[key] = filled(properties[key]!, o[key]);
+        o[key] = filled(properties[key]!, o[key], key);
       }
       for (const [re, sub] of patterns) {
         if (re.test(key)) {
           named = true;
-          o[key] = filled(sub, o[key]);
+          o[key] = filled(sub, o[key], key);
         }
       }
-      if (!named && s.additionalProperties !== undefined) o[key] = filled(s.additionalProperties as Schema, o[key]);
+      if (!named && s.additionalProperties !== undefined) o[key] = filled(s.additionalProperties as Schema, o[key], key);
     }
     if (s.dependentSchemas && typeof s.dependentSchemas === "object") {
       for (const [key, sub] of Object.entries(s.dependentSchemas as Record<string, Schema>)) if (holds(o, key)) for (const [k, v] of Object.entries(filled(sub, o) as object)) put(o, k, v);
@@ -73,7 +74,7 @@ function filled(schema: Schema, value: unknown): unknown {
     prefix.forEach((sub, i) => {
       if (i >= a.length && sub !== null && typeof sub === "object" && "default" in sub && a.length === i) a.push(cloneJson((sub as Object_).default));
     });
-    for (let i = 0; i < a.length; i++) a[i] = filled(i < prefix.length ? prefix[i]! : (s.items as Schema) ?? true, a[i]);
+    for (let i = 0; i < a.length; i++) a[i] = filled(i < prefix.length ? prefix[i]! : (s.items as Schema) ?? true, a[i], i);
     out = a;
   }
   if (Array.isArray(s.allOf)) for (const sub of s.allOf as Schema[]) out = filled(sub, out);
@@ -146,6 +147,7 @@ const none: Evaluated = new Set();
  * one or for the schema's own.
  */
 function check(schema: Schema, value: unknown, path: string, out: Failure[], asserted = true, gather = false): Evaluated | undefined {
+  if (converts(value)) value = asJson(value, path.slice(path.lastIndexOf("/") + 1).replace(/~1/g, "/").replace(/~0/g, "~"));
   if (schema === true) return none;
   if (schema === false) return fail(out, path, "no value is allowed here");
   if (schema === null || typeof schema !== "object" || Array.isArray(schema)) return none;
@@ -192,15 +194,15 @@ function check(schema: Schema, value: unknown, path: string, out: Failure[], ass
       if (pair) return fail(out, path, `must have no two equal items (${pair[0]} and ${pair[1]})`);
     }
     const prefix = Array.isArray(s.prefixItems) ? (s.prefixItems as Schema[]) : [];
-    for (let i = 0; i < Math.min(prefix.length, value.length); i++) if (!check(prefix[i]!, item(value[i]), `${path}/${i}`, out, asserted)) return undefined;
-    if (s.items !== undefined) for (let i = prefix.length; i < value.length; i++) if (!check(s.items as Schema, item(value[i]), `${path}/${i}`, out, asserted)) return undefined;
+    for (let i = 0; i < Math.min(prefix.length, value.length); i++) if (!check(prefix[i]!, item(value[i], i), `${path}/${i}`, out, asserted)) return undefined;
+    if (s.items !== undefined) for (let i = prefix.length; i < value.length; i++) if (!check(s.items as Schema, item(value[i], i), `${path}/${i}`, out, asserted)) return undefined;
     if (s.contains !== undefined) {
       let matched = 0;
       // At most counts the items JSON Schema counts: an unsafe whole number is an integer there.
       let counted = 0;
       for (let i = 0; i < value.length; i++) {
-        if (check(s.contains as Schema, item(value[i]), path, [], asserted)) matched++;
-        if (check(s.contains as Schema, item(value[i]), path, [], false)) counted++;
+        if (check(s.contains as Schema, item(value[i], i), path, [], asserted)) matched++;
+        if (check(s.contains as Schema, item(value[i], i), path, [], false)) counted++;
       }
       const min = typeof s.minContains === "number" ? s.minContains : 1;
       if (matched < min) return fail(out, path, min === 1 ? "must contain an item that matches its `contains` schema" : `must contain at least ${min} items that match its \`contains\` schema`);
@@ -344,12 +346,12 @@ function equal(a: unknown, b: unknown): boolean {
   if (Array.isArray(a) !== Array.isArray(b)) return false;
   if (Array.isArray(a)) {
     if (a.length !== (b as unknown[]).length) return false;
-    for (let i = 0; i < a.length; i++) if (!equal(item(a[i]), item((b as unknown[])[i]))) return false;
+    for (let i = 0; i < a.length; i++) if (!equal(item(a[i], i), item((b as unknown[])[i], i))) return false;
     return true;
   }
   const ka = writtenKeys(a as Object_);
   const kb = writtenKeys(b as Object_);
-  return ka.length === kb.length && ka.every((k) => holds(b as Object_, k) && equal((a as Object_)[k], (b as Object_)[k]));
+  return ka.length === kb.length && ka.every((k) => holds(b as Object_, k) && equal(item((a as Object_)[k], k), item((b as Object_)[k], k)));
 }
 
 // The value is checked as the JSON it is stored as. JSON.stringify leaves out an object's key
@@ -357,7 +359,10 @@ function equal(a: unknown, b: unknown): boolean {
 // too, as null: a key left out that way is no key of the object, and such an item is null.
 const written = (v: unknown) => v !== undefined && typeof v !== "function" && typeof v !== "symbol";
 const holds = (o: Object_, key: string) => Object.prototype.hasOwnProperty.call(o, key) && written(o[key]);
-const item = (v: unknown) => (written(v) ? v : null);
+const item = (v: unknown, key: string | number) => (written(v) ? asJson(v, key) : null);
+const converts = (v: unknown): v is { toJSON(key: string): unknown } => v !== null && typeof v === "object" && typeof (v as { toJSON?: unknown }).toJSON === "function";
+/** A value as JSON.stringify writes it under `key`: what its own `toJSON()` gives, as a Temporal value's text under `js.codecs`, and any other as it is. */
+const asJson = (v: unknown, key: string | number): unknown => (converts(v) ? v.toJSON(String(key)) : v);
 const writtenKeys = (o: Object_, keys = Object.keys(o)) => keys.filter((key) => written(o[key]));
 
 function duplicate(values: unknown[]): [number, number] | undefined {
@@ -451,7 +456,7 @@ function indexedDuplicate(values: unknown[], start: number): [number, number] | 
       for (; i < a.length && !order; i++) {
         if (i >= left) checkRead(a, i);
         if (i >= right) checkRead(b, i);
-        order = compare(item(a[i]), item(b[i]), depth + 1);
+        order = compare(item(a[i], i), item(b[i], i), depth + 1);
       }
       if (i > left) checked.set(a, i);
       if (i > right) checked.set(b, i);
@@ -464,13 +469,13 @@ function indexedDuplicate(values: unknown[], start: number): [number, number] | 
     for (let i = 0; i < ka.length; i++) {
       const k = ka[i]!;
       if (k !== kb[i]) return k < kb[i]! ? -1 : 1;
-      const order = compare((a as Object_)[k], (b as Object_)[k], depth + 1);
+      const order = compare(item((a as Object_)[k], k), item((b as Object_)[k], k), depth + 1);
       if (order) return order;
     }
     return 0;
   }
-  const order = (i: number, j: number) => compare(item(values[i]), item(values[j]), 0);
-  const match = (i: number, j: number) => order(i, j) === 0 && equal(item(values[i]), item(values[j]));
+  const order = (i: number, j: number) => compare(item(values[i], i), item(values[j], j), 0);
+  const match = (i: number, j: number) => order(i, j) === 0 && equal(item(values[i], i), item(values[j], j));
   const end = Math.min(16, Math.floor(Math.sqrt(n)));
   for (let i = start; i < end; i++) checkRead(values, i);
   for (let i = start; i < end; i++) for (let j = i + 1; j < end; j++) if (match(i, j)) return scan(values, start, n);
@@ -489,7 +494,7 @@ function indexedDuplicate(values: unknown[], start: number): [number, number] | 
 }
 
 function scan(values: unknown[], start: number, end: number, stopAt = end): [number, number] | undefined {
-  for (let i = start; i < stopAt; i++) for (let j = i + 1; j < end; j++) if (equal(item(values[i]), item(values[j]))) return [i, j];
+  for (let i = start; i < stopAt; i++) for (let j = i + 1; j < end; j++) if (equal(item(values[i], i), item(values[j], j))) return [i, j];
   return undefined;
 }
 

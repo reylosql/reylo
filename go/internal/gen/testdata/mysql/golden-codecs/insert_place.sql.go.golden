@@ -19,7 +19,7 @@ type InsertPlaceQuery struct {
 
 // Run runs the statement and returns the number of rows it changed.
 func (q InsertPlaceQuery) Run(ctx context.Context, db DBTX) (int64, error) {
-	res, err := db.ExecContext(ctx, insertPlaceSQL, q.ID, reyloGeomArg(q.Spot), reyloGeomArg(q.Area))
+	res, err := db.ExecContext(ctx, insertPlaceSQL, q.ID, reyloNamed("insert_place.sql: parameter :spot", reyloNotNull(!reyloIsNil(q.Spot), reyloGeomArg(q.Spot))), reyloNamed("insert_place.sql: parameter :area", reyloGeomArg(q.Area)))
 	if err != nil {
 		return 0, err
 	}

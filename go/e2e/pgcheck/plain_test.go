@@ -1,8 +1,6 @@
 package pgcheck
 
 import (
-	"encoding/json"
-	"errors"
 	"math"
 	"net/netip"
 	"reflect"
@@ -76,21 +74,6 @@ func TestPlain(t *testing.T) {
 				r, err := pgplain.GetInvoiceQuery{ID: member.ID}.Run(ctx, conn)
 				if whole == 0 && err == nil || whole != 0 && (err != nil || *r.Discount != whole && !math.IsNaN(whole)) {
 					t.Errorf("%s was read as %+v %v", text, r, err)
-				}
-			}
-			// A document's decimal writes what it reads.
-			for _, v := range []float64{1 << 60, 1e-7, 1e21, 0.1, -0.5, 0, math.Inf(1)} {
-				b, err := json.Marshal(pgplain.JSONExact(v))
-				var back pgplain.JSONExact
-				if err := errors.Join(err, json.Unmarshal(b, &back)); err != nil || float64(back) != v {
-					t.Errorf("%v was written as %s and read as %v %v", v, b, back, err)
-				}
-			}
-			// A document may write one with an exponent.
-			for text, want := range map[string]float64{"1e3": 1000, "1.5E+3": 1500, "15e-3": 0.015, "-1.25e1": -12.5, "0e5": 0, "1e-7": 1e-7, "12345678901234567890e-1": 0, "1e999999": 0} {
-				var v pgplain.JSONExact
-				if err := json.Unmarshal([]byte(text), &v); want == 0 && text != "0e5" && err == nil || (want != 0 || text == "0e5") && (err != nil || float64(v) != want) {
-					t.Errorf("%s was read as %v %v", text, v, err)
 				}
 			}
 			// Text a database would take for another value is an error, and a fraction finer than it holds is cut.

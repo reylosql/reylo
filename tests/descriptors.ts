@@ -102,6 +102,8 @@ export function lite(name: string): EngineType {
     case "text": return text;
     case "blob": return { kind: "bytes" };
     case "numeric": return stored("NUMERIC");
+    // A column's, under the type its table declares.
+    case "INTEGER": case "BIGINT": return stored(name);
     // A number SQLite computes as an INTEGER or a REAL, by the value: `ceil` of a NUMERIC.
     case "number": return { kind: "union", members: [lite("integer"), lite("real")] };
     case "bool": return stored("BOOLEAN");
@@ -122,6 +124,12 @@ export const record = (fields: Field[], name?: string): EngineType => ({ kind: "
 
 /** JSON every value of which the engine's canonical JSON Schema `source` admits, carrying its draft as the engine writes it. */
 export const checked = (source: unknown): EngineType => ({ kind: "json", schema: { ...(source === false ? { not: {} } : typeof source === "object" && source !== null ? source : {}), $schema: "https://json-schema.org/draft/2020-12/schema" } });
+
+/** A document a statement builds, which `value` was written into. */
+export const built = (value: EngineType, nullable = false): EngineType => ({ kind: "json_encoded", value: { type: value, ...(nullable ? { nullable: true } : {}) } });
+
+/** A list a statement builds of values each of a type of its own, by their places. */
+export const places = (...elements: EngineType[]): EngineType => ({ kind: "tuple", elements: elements.map((type) => ({ type })) });
 
 /** One of several types, each value one of them. */
 export const oneOf = (...members: EngineType[]): EngineType => ({ kind: "union", members });

@@ -39,9 +39,8 @@ func readCodecs(t *testing.T, path string) (c Codecs) {
 }
 
 // TestGolden writes each sample package from the descriptors the engine printed for its statements
-// (on its schema.sql), and compares every file with its golden copy. The invoice, order, customer and place
-// statements, and codes_after.sql, are written again with the Go types codecs.yaml names, and with those exact.yaml and plain.yaml do
-// where a dialect has one.
+// (on its schema.sql), and compares every file with its golden copy. The statements with a codec's types are
+// written again with the Go types codecs.yaml names, and with those exact.yaml and plain.yaml do where a dialect has one.
 func TestGolden(t *testing.T) {
 	for _, c := range []struct {
 		dir    string
@@ -76,7 +75,7 @@ func TestGolden(t *testing.T) {
 			var ds []Descriptor
 			if c.coded != "" {
 				files = slices.DeleteFunc(files, func(f string) bool {
-					return !strings.Contains(f, "invoice") && !strings.Contains(f, "order") && !strings.Contains(f, "customer") && !strings.Contains(f, "place") && f != "codes_after.sql"
+					return !slices.ContainsFunc([]string{"invoice", "order", "customer", "cast_limits", "insert_members", "place", "codes_after"}, func(part string) bool { return strings.Contains(f, part) })
 				})
 			}
 			for _, f := range files {
@@ -149,7 +148,7 @@ func TestAnalysisPaths(t *testing.T) {
 	}
 	// The engine names files under the working directory relatively, and others absolutely.
 	files := []string{inside, outside}
-	out := fmt.Appendf(nil, "{\"file\":%q,\"sql\":\"select 2\"}\n{\"file\":%q,\"sql\":\"select 1\"}\n",
+	out := fmt.Appendf(nil, "{\"file\":%q,\"descriptor\":{\"sql\":\"select 2\"}}\n{\"file\":%q,\"descriptor\":{\"sql\":\"select 1\"}}\n",
 		filepath.Join(root, "db", "get.sql"), filepath.Join("db", "get.sql"))
 	descs, err := parse(out, files)
 	if err != nil {

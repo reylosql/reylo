@@ -6,8 +6,9 @@ import type { EngineType } from "../src/engine.ts";
 import { analysisWithNestedArrays } from "../src/engine-type.ts";
 import { describes } from "../src/json-schema.ts";
 import { jsonNumbers, orNull, renderParamType, renderType } from "../src/render.ts";
-import { columnKind, exactJson, holdsDecimal, needsReading, numbersInJson, type Dialect, type JsonNumbers } from "../src/values.ts";
-import { array, checked, enumOf, field, lite, my, oneOf, pg, record } from "./descriptors.ts";
+import { codedNumbersReader } from "../src/pieces.ts";
+import { columnKind, DecodeError, exactJson, needsReading, numbersInJson, readJson, readsExactly, type Dialect, type JsonNumbers } from "../src/values.ts";
+import { array, built, checked, enumOf, field, lite, my, oneOf, pg, places, record } from "./descriptors.ts";
 
 // A table's row type as the engine renders it once the catalog gave its columns.
 const users: EngineType = record([field("id", pg("int8")), field("seen", pg("timestamptz"), true), field("tags", array(pg("text")), true), field("mood", enumOf("public.mood", ["ok", "sad"]))], "public.users");
@@ -18,6 +19,14 @@ const int8 = { type: "integer", format: "int64" };
 
 /** An object of `properties`, every key required but `optional`'s, and no other key, as the engine writes a built object's schema. */
 const object = (properties: Record<string, unknown>, optional: string[] = []) => ({ type: "object", properties, required: Object.keys(properties).filter((k) => !optional.includes(k)), additionalProperties: false });
+
+/** The object a statement builds of `fields`, none of which may be null. */
+const row = (fields: Record<string, EngineType>) => record(Object.entries(fields).map(([name, type]) => field(name, type)));
+/** An array of Postgres's own, which it writes with as many levels as its value has. */
+const own = (element: EngineType, nullable = false) => array(element, nullable, "_own");
+/** A constant the statement writes. */
+const literal = (value: string, type: EngineType = { kind: "string" }) => ({ kind: "literal", type, value }) as EngineType;
+const any: EngineType = { kind: "json" };
 
 const onWire = `{ id: bigint; seen: string | null; tags: (string | null)[] | null; mood: "ok" | "sad" }`;
 
@@ -39,12 +48,11 @@ test("a row value with two fields of one name is an object of the last, as .run(
   assert.equal(renderParamType(tuple, "clickhouse"), "{ a: string }");
 });
 
-test("a document is the JSON its schema describes: a composite inside one an object of its fields, each as the database writes it", () => {
-  // `json_build_object('author', u, 'posts', json_agg(u), 'n', count(*))`, as the engine writes Postgres's JSON.
-  const user = { ...object({ id: int8, seen: { anyOf: [{ anyOf: [{ type: "string", format: "date-time" }, { enum: ["infinity", "-infinity"] }] }, { type: "null" }] }, tags: { anyOf: [{ type: "array", items: { type: ["string", "null"] } }, { type: "null" }] }, mood: { type: "string", enum: ["ok", "sad"] } }) };
-  const inJson = `{ id: number; seen: string | null; tags: (string | null)[] | null; mood: "ok" | "sad" }`;
-  const built = checked(object({ author: user, posts: { anyOf: [{ type: "array", items: { anyOf: [user, { type: "null" }] } }, { type: "null" }] }, n: int8 }));
-  assert.equal(renderType(built, "postgres"), `{ author: ${inJson}; posts: (${inJson} | null)[] | null; n: number }`);
+test("a document is what a statement wrote into it: a composite inside one an object of its fields, each as a column of its type is", () => {
+  // `json_build_object('author', u, 'posts', json_agg(u), 'n', count(*))`.
+  const inJson = `{ id: bigint; seen: string | null; tags: (string | null)[] | null; mood: "ok" | "sad" }`;
+  const doc = built(record([field("author", users), field("posts", array(users), true), field("n", pg("int8"))]));
+  assert.equal(renderType(doc, "postgres"), `{ author: ${inJson}; posts: (${inJson} | null)[] | null; n: bigint }`);
   // A primitive takes its own literals beside it, and no other member of a union of them.
   assert.equal(renderType(checked({ type: "array", items: { anyOf: [{ type: "string" }, { enum: ["auto", 1] }] } }), "postgres"), '(string | "auto" | 1)[]');
 });
@@ -82,7 +90,7 @@ test("a union is either", () => {
   assert.equal(renderType(oneOf(my("date"), my("datetime")), "mysql"), "string");
   assert.equal(renderType(array(oneOf(my("double"), my("decimal"))), "mysql"), "(number | string | null)[]");
   // A truth value a document may hold as `true` or as 1.
-  assert.equal(renderType(checked({ type: "array", items: { anyOf: [{ type: "boolean" }, int8, { type: "null" }] } }), "mysql"), "(boolean | number | null)[]");
+  assert.equal(renderType(checked({ type: "array", items: { anyOf: [{ type: "boolean" }, int8, { type: "null" }] } }), "mysql"), "(boolean | bigint | null)[]");
   // A ClickHouse Variant is whichever of its types its value has, each as a column of that type
   // is, an array among them; one member of no known type leaves any value.
   const bytes = array({ kind: "integer", bits: 8, unsigned: true }, false);
@@ -98,7 +106,7 @@ test("a union is either", () => {
   assert.equal(renderType(oneOf(array(decimal(9), false), { kind: "string" }), "clickhouse", { decimal: "number" }), "string[] | string");
 });
 
-test("pgvector's vector and halfvec are arrays of numbers, as columns and as parameters; inside a document their text", () => {
+test("pgvector's vector and halfvec are arrays of numbers, as columns and as parameters", () => {
   for (const name of ["vector", "halfvec"]) {
     assert.equal(renderType(pg(name), "postgres"), "number[]");
     assert.equal(renderParamType(pg(name), "postgres"), "number[]");
@@ -109,14 +117,14 @@ test("pgvector's vector and halfvec are arrays of numbers, as columns and as par
   assert.equal(renderType(pg("sparsevec"), "postgres"), "string");
 });
 
-test("an hstore is an object of nullable text, as a column, a parameter and inside a document", () => {
+test("an hstore is an object of nullable text, as a column and as a parameter, and so is what a JSON Schema says the same of", () => {
   assert.equal(renderType(pg("hstore"), "postgres"), "Record<string, string | null>");
   assert.equal(renderParamType(pg("hstore"), "postgres"), "Record<string, string | null>");
   assert.equal(renderType(array(pg("hstore")), "postgres"), "(Record<string, string | null> | null)[]");
   assert.equal(renderType(checked({ type: "array", items: { type: "object", additionalProperties: { type: ["string", "null"] } } }), "postgres"), "{ [key: string]: string | null }[]");
 });
 
-test("inside a JSON document a key that may be absent is optional, as SQL Server's for json leaves out a NULL one", () => {
+test("a key a JSON Schema does not require is optional", () => {
   const row = object({ id: int4, body: { type: "string" }, flag: { type: "boolean" } }, ["body"]);
   assert.equal(renderType(checked({ type: "array", items: row }), "sqlserver"), "{ id: number; body?: string; flag: boolean }[]");
 });
@@ -227,27 +235,30 @@ test("parameters take what every driver binds, whatever Reylo returns", () => {
   assert.equal(renderParamType(my("varbinary"), "mysql"), "Uint8Array");
   // A JSON value, built by the statement or read from a column, is parsed: the JSON the database wrote.
   assert.equal(renderType(checked(object({ id: int4 })), "mysql"), "{ id: number }");
-  // A non-finite float is the text Postgres writes inside a document (`{"n": "NaN"}`); a decimal's is a decimal column's text.
-  const nonFinite = (format: string) => ({ anyOf: [{ type: "number", format }, { enum: ["NaN", "Infinity", "-Infinity"] }] });
-  assert.equal(renderType(checked(object({ b: { type: "string", format: "bytea" }, f: nonFinite("double"), n: nonFinite("decimal") })), "postgres"), '{ b: string; f: number | "NaN" | "Infinity" | "-Infinity"; n: string }');
+  // Inside one a statement builds each value is what its column is, a float's NaN a number and a decimal's its text.
+  assert.equal(renderType(built(row({ b: pg("bytea"), f: pg("float8"), n: pg("numeric") })), "postgres"), "{ b: Uint8Array; f: number; n: string }");
 });
 
-test("the run time leaves a document as its database wrote it, NaN's text included, and holds each Postgres array in it to one level", () => {
-  const nonFinite = { anyOf: [{ type: "number", format: "double" }, { enum: ["NaN", "Infinity", "-Infinity"] }] };
-  // A float inside Postgres JSON that may be NaN is the text Postgres writes, which nothing converts.
-  assert.equal(jsonNumbers(checked(object({ id: int4, n: nonFinite, at: { type: "string" } }))), undefined);
-  assert.deepEqual(numbersInJson({ n: "NaN" }, { keys: [] }, "doc"), { n: "NaN" });
+test("the run time reads each value in a document as its column, and holds each Postgres array in it to one level", () => {
+  // An hstore is the object its column is, of the same type.
+  const tags = pg("hstore");
+  assert.equal(renderType(built(row({ tags }))), `{ tags: ${renderType(tags)} }`);
+  assert.equal(jsonNumbers(built(row({ tags }))), undefined);
+  // Text and a small integer are the JSON already, and a float that may be NaN is the text Postgres writes for it.
+  assert.equal(jsonNumbers(built(row({ id: pg("int4"), at: pg("text") }))), undefined);
+  assert.deepEqual(jsonNumbers(built(row({ id: pg("int4"), n: pg("float8") }))), { keys: [["n", { column: "float" }]] });
   // A Postgres array inside a document is held to one level, of anything whose JSON is no array, and
-  // to none under allow_nested_arrays; one of JSON values may hold arrays at any depth.
-  const tags = checked(object({ xs: { type: "array", items: nonFinite }, ts: { type: "array", items: { type: "string" } }, js: { type: "array", items: {} } }));
-  assert.deepEqual(jsonNumbers(tags), { keys: [["xs", { items: false, flat: true }], ["ts", { items: false, flat: true }]] });
-  const nested = analysisWithNestedArrays({ columns: [{ type: tags }] }).columns[0]!.type;
-  assert.equal(renderType(nested), "{ xs: NestedArray<number | \"NaN\" | \"Infinity\" | \"-Infinity\">; ts: NestedArray<string>; js: Json[] }");
-  assert.equal(jsonNumbers(nested), undefined);
-  // On MySQL, which writes no array of more levels than it built, nothing holds it.
-  assert.equal(jsonNumbers(tags, "mysql"), undefined);
-  // A Postgres array of documents, each held to its own schema.
-  assert.deepEqual(jsonNumbers(array(checked(object({ xs: { type: "array", items: { type: "number" } } })))), { items: { keys: [["xs", { items: false, flat: true }]] } });
+  // to none under allow_nested_arrays; one of JSON values may hold arrays at any depth, and a list the statement builds has the levels it built.
+  const lists = built(row({ xs: own(pg("float8")), ts: own(pg("text")), js: own(any), built: array(pg("text"), false) }));
+  assert.deepEqual(jsonNumbers(lists), { keys: [["xs", { items: { column: "float" }, flat: true }], ["ts", { items: false, flat: true }]] });
+  const nested = analysisWithNestedArrays({ columns: [{ type: lists }] }).columns[0]!.type;
+  assert.equal(renderType(nested), "{ xs: NestedArray<number>; ts: NestedArray<string>; js: Json[]; built: string[] }");
+  assert.deepEqual(jsonNumbers(nested), { keys: [["xs", { items: { column: "float" }, deep: true }]] });
+  // On MySQL, which writes no array of more levels than it built, nothing holds it, and so with a list a CHECK's schema admits.
+  assert.equal(jsonNumbers(built(row({ ts: array(my("varchar"), false) })), "mysql"), undefined);
+  assert.equal(jsonNumbers(checked(object({ ts: { type: "array", items: { type: "string" } } }))), undefined);
+  // A Postgres array of documents, each held to its own type.
+  assert.deepEqual(jsonNumbers(array(built(row({ xs: own(pg("text")) })))), { items: { keys: [["xs", { items: false, flat: true }]] } });
   assert.deepEqual(numbersInJson([1, 2], { items: false, flat: true }, "doc"), [1, 2]);
   assert.throws(() => numbersInJson({ xs: [[1, 2]] }, { keys: [["xs", { items: false, flat: true }]] }, "doc"), /Column "doc" holds, inside its JSON, a Postgres array of more than one dimension/);
   // One another alternative lets nest is read as that alternative's, its integers refused as any.
@@ -256,29 +267,31 @@ test("the run time leaves a document as its database wrote it, NaN's text includ
   assert.throws(() => numbersInJson([[2 ** 53]], nests, "doc", undefined, describes), /at \/0\/0, the integer 9007199254740992/);
   assert.throws(() => numbersInJson([[7], [7]], nests, "doc", undefined, describes), /a Postgres array of more than one dimension/);
   // In a union it is held to one level where none of the types may hold an array in an array there, and every integer is read whichever type the value is.
-  const list = (items: object) => ({ type: "array", items }), tuple = (...prefixItems: object[]) => ({ type: "array", prefixItems, items: false });
-  const big = int8, small = int4, text = { type: "string" }, past = 2 ** 53;
+  const list = own, tuple = places, extra = (fields: Record<string, EngineType>, type: EngineType) => ({ ...row(fields), extra: { type } }) as EngineType;
+  const big = pg("int8"), small = pg("int4"), text = pg("text"), past = 2 ** 53, stored = (schema: object) => checked(schema);
   const deeper = /a Postgres array of more than one dimension/, integer = /, the integer 9007199254740992/;
-  const unions: [types: object[], returned: unknown[][], refused: [doc: unknown[], error: RegExp][]][] = [
+  // A 64-bit integer as the number it was, since only the levels are asked of here.
+  const plain = (v: unknown): unknown => JSON.parse(JSON.stringify(v, (_, x: unknown) => (typeof x === "bigint" ? Number(x) : x)));
+  const unions: [types: EngineType[], returned: unknown[][], refused: [doc: unknown[], error: RegExp][]][] = [
     [[list(big), tuple(big)], [[7], [7, 7]], [[[[past]], deeper], [[past], integer]]],
     [[list(list(big)), tuple(big)], [[[7]], [7]], [[[[[7]]], deeper]]],
-    [[list({ type: "object", properties: { xs: list(small) }, required: ["xs"], additionalProperties: false }), tuple(big)], [[{ xs: [7] }]], [[[{ xs: [[7]] }], deeper]]],
-    ...[[], [text], [big]].map((slot): (typeof unions)[number] => [[list(list(big)), tuple(list(big), ...slot)], [[[7]], [[7], [7]]], [[[[7], [[past]]], deeper], [[[[past]], [7]], deeper]]]),
+    [[list(row({ xs: list(small) })), tuple(big)], [[{ xs: [7] }]], [[[{ xs: [[7]] }], deeper]]],
+    ...([[], [text], [big]] as EngineType[][]).map((slot): (typeof unions)[number] => [[list(list(big)), tuple(list(big), ...slot)], [[[7]], [[7], [7]]], [[[[7], [[past]]], deeper], [[[[past]], [7]], deeper]]]),
     [[list(list(big)), tuple(list(big), list(list(big)))], [[[7], [7]], [[7], [[8]]]], [[[[7], [[past]]], integer], [[[[past]], [7]], deeper]]],
     // One type's nesting at one position or key lets none through at another's.
     [[list(list(big)), tuple(tuple(list(big)), text)], [[[7], [7]], [[[8]], "a"]], [[[[7], [[7]]], deeper], [[[[past]], "a"], integer]]],
-    [[list(big), tuple(tuple({ type: "string", format: "date-time" }))], [[["infinity"]]], [[[[7]], deeper]]],
-    [[list(text), { enum: [[["x"]], "k"] }], [["x"], [["x"]]], [[[["y"]], deeper]]],
-    [[list(text), tuple(big), { enum: [[{ format: "x" }, ["y"]]] }], [[{ format: "x" }, ["y"]]], [[[["y"]], deeper]]],
-    [[list({ anyOf: [{ type: "object", properties: { a: list(text) }, additionalProperties: list(text) }, { type: "object", additionalProperties: list(text) }, { type: "object", properties: { k: {} }, additionalProperties: false }] }), tuple({ type: "object", properties: { b: text }, additionalProperties: false })], [[{ k: [["x"]] }], [{ b: "x" }]], [[[{ c: [["x"]] }], deeper]]],
-    [[tuple(list(small), big), list({ anyOf: [tuple(list(small)), { type: "number" }] })], [[[[1]], 27]], [[[[[1]], past], integer]]],
-    [[tuple(big, list(small)), list({ anyOf: [tuple(list(small)), { type: "number" }] })], [[27, [[1]]]], [[[past, [[1]]], integer]]],
+    [[list(big), tuple(tuple(pg("timestamptz")))], [[["infinity"]]], [[[[7]], deeper]]],
+    [[list(text), stored({ enum: [[["x"]], "k"] })], [["x"], [["x"]]], [[[["y"]], deeper]]],
+    [[list(text), tuple(big), stored({ enum: [[{ format: "x" }, ["y"]]] })], [[{ format: "x" }, ["y"]]], [[[["y"]], deeper]]],
+    [[list(oneOf(extra({ a: list(text) }, list(text)), { kind: "map", key: { type: { kind: "string" } }, value: { type: list(text) } }, row({ k: any }))), tuple(row({ b: text }))], [[{ k: [["x"]] }], [{ b: "x" }]], [[[{ c: [["x"]] }], deeper]]],
+    [[tuple(list(small), big), list(oneOf(tuple(list(small)), my("double")))], [[[[1]], 27]], [[[[[1]], past], integer]]],
+    [[tuple(big, list(small)), list(oneOf(tuple(list(small)), my("double")))], [[27, [[1]]]], [[[past, [[1]]], integer]]],
   ];
   for (const [types, returned, refused] of unions) {
-    for (const anyOf of [types, [...types].reverse()]) {
-      const plan = jsonNumbers(checked({ anyOf }))!;
-      for (const doc of returned) assert.deepEqual(numbersInJson(structuredClone(doc), plan, "doc", undefined, describes), doc, JSON.stringify([anyOf, doc]));
-      for (const [doc, error] of refused) assert.throws(() => numbersInJson(structuredClone(doc), plan, "doc", undefined, describes), error, JSON.stringify([anyOf, doc]));
+    for (const members of [types, [...types].reverse()]) {
+      const plan = jsonNumbers(built(oneOf(...members)))!;
+      for (const doc of returned) assert.deepEqual(plain(numbersInJson(structuredClone(doc), plan, "doc", undefined, describes)), doc, JSON.stringify([members, doc]));
+      for (const [doc, error] of refused) assert.throws(() => numbersInJson(structuredClone(doc), plan, "doc", undefined, describes), error, JSON.stringify([members, doc]));
     }
   }
   // Outside JSON a float is a number already, and a row value is its text.
@@ -287,22 +300,56 @@ test("the run time leaves a document as its database wrote it, NaN's text includ
   assert.equal(jsonNumbers(record([field("n", pg("numeric"))])), undefined);
 });
 
-test("the run time refuses an integer past 2^53 - 1 where a 64-bit integer stands inside JSON, on every dialect but ClickHouse", () => {
-  // `json_build_object('id', id, 'big', big, 'o', o)`, and its SQLite and MySQL forms: each integer's format says whether it may pass 2^53 - 1, or with none its bounds.
-  const u64 = { type: "integer", format: "uint64", minimum: 0 };
-  assert.deepEqual(jsonNumbers(checked(object({ id: int4, big: int8, o: { type: "string" } }))), { keys: [["big", "integer"]] });
-  assert.deepEqual(jsonNumbers(checked({ type: "array", items: object({ amount: int8, n: int8, lead: { type: "integer", format: "int32", minimum: -128, maximum: 127 } }) }), "sqlite"), { items: { keys: [["amount", "integer"], ["n", "integer"]] } });
-  assert.deepEqual(jsonNumbers(checked(object({ id: int4, big: int8, u: u64 })), "mysql"), { keys: [["big", "integer"], ["u", "unsigned"]] });
-  assert.deepEqual(jsonNumbers(checked(object({ huge: { type: "integer", minimum: -(2 ** 127), maximum: 2 ** 127 - 1 } })), "mysql"), { keys: [["huge", "unsigned"]] });
-  // MySQL's `json_array(id, price, quantity)`: each place by its own type, a decimal's codec included.
-  const entry = checked({ type: "array", prefixItems: [int4, { type: "number", format: "decimal" }, int8], items: false, minItems: 3, maxItems: 3 });
-  assert.deepEqual(jsonNumbers(entry, "mysql"), { items: false, elements: [null, "decimal", "integer"] });
-  assert.deepEqual(jsonNumbers(entry, "mysql", { decimal: "number" }), { items: false, elements: [null, "decimal:number", "integer"] });
+test("a 64-bit integer inside JSON is a BigInt, as a column of one is, on every dialect but ClickHouse", () => {
+  // `json_build_object('id', id, 'big', big, 'o', o)`, and its SQLite and MySQL forms: each integer's type says its width.
+  const doc = built(row({ id: pg("int4"), big: pg("int8"), o: pg("text") }));
+  assert.deepEqual(jsonNumbers(doc), { keys: [["big", "bigint"]] });
+  assert.equal(renderType(doc), "{ id: number; big: bigint; o: string }");
+  assert.deepEqual(jsonNumbers(built(row({ id: my("int"), big: my("bigint"), u: { kind: "integer", bits: 64, unsigned: true, label: "bigint" } })), "mysql"), { keys: [["big", "bigint"], ["u", "bigint"]] });
   assert.equal(jsonNumbers(checked(object({ big: int8 })), "clickhouse"), undefined);
+  // SQLite's own INTEGER is a number, as a column of one is, and a column declared a 64-bit integer's value a BigInt, though it may hold a REAL.
+  const lites = built(array(row({ id: { kind: "integer", bits: 64 }, n: lite("INTEGER"), big: lite("BIGINT"), wide: { kind: "integer", bits: 64, label: "BIGINT" } }), false));
+  assert.deepEqual(jsonNumbers(lites, "sqlite"), { items: { keys: [["id", "integer"], ["n", "integer"], ["big", "bigint"], ["wide", "bigint"]] } });
+  assert.equal(renderType(lites, "sqlite"), "{ id: number; n: number; big: bigint; wide: bigint }[]");
+  // MySQL's `json_array(id, price, quantity)`: each place by its own type, a decimal's codec included.
+  const entry = built(places(my("int"), my("decimal"), my("bigint")));
+  assert.deepEqual(jsonNumbers(entry, "mysql"), { items: false, elements: [null, "decimal", "bigint"] });
+  assert.deepEqual(jsonNumbers(entry, "mysql", { decimal: "number" }), { items: false, elements: [null, "decimal:number", "bigint"] });
   // Outside JSON a 64-bit integer is a BigInt already, and a float is a number inside JSON too.
   assert.equal(jsonNumbers(pg("int8")), undefined);
-  assert.equal(jsonNumbers(lite("int8"), "sqlite"), undefined);
-  assert.equal(jsonNumbers(checked(object({ f: { type: "number" } })), "sqlite"), undefined);
+  assert.equal(jsonNumbers(built(row({ f: lite("real") })), "sqlite"), undefined);
+  // The run time can't tell a union's integers apart, so beside a 64-bit one every integer at its place is a BigInt, a listed one among them.
+  const listing = (type: EngineType, ...values: string[]) => ({ kind: "enum", type, values: values.map((value) => ({ value })) }) as EngineType;
+  const kinds = built(oneOf(row({ kind: literal("a"), n: pg("int8") }), row({ kind: literal("b"), n: pg("int4") }), row({ kind: literal("c"), n: oneOf(listing(pg("int4"), "0", "7"), literal("none")) })));
+  assert.deepEqual(jsonNumbers(kinds), { keys: [["n", "bigint"]] });
+  assert.equal(renderType(kinds), `{ kind: "a"; n: bigint } | { kind: "b"; n: bigint } | { kind: "c"; n: 0n | 7n | "none" }`);
+  assert.equal(renderType(built(row({ n: listing(pg("int8"), "1", "2") }))), "{ n: 1n | 2n }");
+  // Beside a number that may be a fraction it is that number, one past 2^53 - 1 that may be the integer JSON.parse rounded refused.
+  for (const beside of [my("double"), literal("1.5", my("double")), any]) assert.deepEqual(jsonNumbers(built(oneOf(row({ n: pg("int8") }), row({ n: beside })))), { keys: [["n", "integer"]] });
+  assert.equal(renderType(built(oneOf(row({ n: pg("int8") }), row({ n: literal("1.5", my("double")) })))), "{ n: number } | { n: 1.5 }");
+  // In a stored document each integer's format says its width, or with none its bounds, one of neither a number refused past 2^53 - 1.
+  assert.deepEqual(jsonNumbers(checked(object({ id: int4, big: int8, huge: { type: "integer", minimum: -(2 ** 127), maximum: 2 ** 127 - 1 } })), "mysql"), { keys: [["big", "bigint"], ["huge", "unsigned"]] });
+  assert.equal(renderType(checked(object({ n: { ...int8, enum: [1, 2] } }))), "{ n: 1n | 2n }");
+  // Each is read from the document's text, which only one past 2^53 - 1 is read again for.
+  const plan = { keys: [["id", "bigint"], ["ids", { items: "bigint" }], ["a/b", "bigint"], ["__proto__", "bigint"]] } as const;
+  const text = `{"id": 7, "ids": [1, null, 9007199254740993, -9223372036854775808], "a/b": 18446744073709551615}`;
+  const read = { id: 7n, ids: [1n, null, 9007199254740993n, -9223372036854775808n], "a/b": 18446744073709551615n };
+  assert.deepEqual(numbersInJson(JSON.parse(text), plan, "doc", undefined, undefined, text), read);
+  assert.deepEqual(numbersInJson(exactJson(text), plan, "doc"), read);
+  assert.deepEqual(numbersInJson({ id: 9007199254740991 }, plan, "doc"), { id: 9007199254740991n });
+  assert.deepEqual(numbersInJson(9007199254740992, "bigint", "doc", undefined, undefined, " 9007199254740993"), 9007199254740993n);
+  // An integer is one however JSON writes it, and a float past 64 bits is none.
+  for (const [written, whole] of [["9007199254740993.0", 9007199254740993n], ["1e17", 10n ** 17n], ["-1.25E17", -125n * 10n ** 15n], ["7.0", 7n], ["9223372036854775807.0", 9223372036854775807n], ["-9223372036854775808.00", -(2n ** 63n)], ["90071992547409930e-1", 9007199254740993n]] as const) assert.equal(numbersInJson(JSON.parse(written), "bigint", "doc", undefined, undefined, written), whole);
+  for (const written of ["1e19", "9223372036854775808.0", "1e300", "9007199254740993.5"]) assert.throws(() => numbersInJson(JSON.parse(written), "bigint", "doc", undefined, undefined, written), /^TypeError: Column "doc" holds/);
+  assert.deepEqual(Object.getOwnPropertyDescriptor(numbersInJson(JSON.parse(`{"__proto__": 1}`), plan, "doc"), "__proto__")?.value, 1n);
+  // Where a driver read the document itself, or the text isn't the document's, such an integer is refused, and so is one a REAL stands for.
+  for (const source of [undefined, "{1}"]) assert.throws(() => numbersInJson(JSON.parse(text), plan, "doc", undefined, undefined, source), /^TypeError: Column "doc" holds, inside its JSON at \/ids\/2, the integer 9007199254740992, whose digits were read as a JavaScript number before Reylo could read their text/);
+  assert.throws(() => numbersInJson(JSON.parse(`{"a/b": 1.5}`), plan, "doc", undefined, undefined, `{"a/b": 1.5}`), /^TypeError: Column "doc" holds, inside its JSON at \/a~1b, the number 1\.5, and its type there is a 64-bit integer\./);
+  // Only a document inside an array or a row value is read with its numbers' texts from the start.
+  assert.deepEqual([readsExactly("json", plan), readsExactly("json[]", plan), readsExactly("json[]", { items: "integer" })], [false, true, false]);
+});
+
+test("the run time refuses a number past 2^53 - 1 that may be an integer JSON.parse rounded", () => {
   const rounds = { items: { keys: [["amount", "integer"]] } } as const;
   assert.deepEqual(numbersInJson([{ amount: 9007199254740991 }, { amount: -9007199254740991 }, { amount: null }], rounds, "rounds"), [{ amount: 9007199254740991 }, { amount: -9007199254740991 }, { amount: null }]);
   assert.throws(() => numbersInJson([{ amount: 1 }, { amount: 9007199254740993 }], rounds, "rounds"), /Column "rounds" holds, inside its JSON at \/1\/amount, the integer 9007199254740992, which is past 2\^53 - 1, where JSON\.parse rounds a number/);
@@ -311,30 +358,65 @@ test("the run time refuses an integer past 2^53 - 1 where a 64-bit integer stand
   assert.deepEqual(numbersInJson({ n: 1e19 }, { keys: [["n", "integer"]] }, "doc"), { n: 1e19 });
   assert.throws(() => numbersInJson({ n: -(2 ** 63) }, { keys: [["n", "integer"]] }, "doc"), /the integer -9223372036854775808/);
   assert.throws(() => numbersInJson({ n: 1e19 }, { keys: [["n", "unsigned"]] }, "doc"), /the integer 10000000000000000000/);
-  // An integer of one width or another, and one beside a number that may be a float, where a number past 2^53 may be the integer JSON.parse rounded.
-  assert.deepEqual(jsonNumbers(checked(object({ n: { anyOf: [int8, int4] }, x: { anyOf: [int8, { type: "number" }, { type: "string" }] } })), "mysql"), { keys: [["n", "integer"], ["x", "integer"]] });
-  // The schema the engine writes for `json_build_array(id, amount)` and SQLite's `json_object(k, amount)`.
-  const tuple = { kind: "json", schema: { "$schema": "https://json-schema.org/draft/2020-12/schema", type: "array", prefixItems: [int4, int8], items: false, minItems: 2 } } as EngineType;
-  assert.deepEqual(jsonNumbers(tuple), { items: false, elements: [null, "integer"] });
-  const keyed = { kind: "json", schema: { "$schema": "https://json-schema.org/draft/2020-12/schema", type: "object", additionalProperties: { anyOf: [{ type: "integer", format: "int64" }, { type: "null" }] } } } as EngineType;
-  assert.deepEqual(jsonNumbers(keyed, "sqlite"), { keys: [], others: "integer" });
-  // A SQLite integer column that may hold a REAL, and a float beside an integer on every dialect: a whole number from 2^53 to 2^63 may be a rounded integer, as the column reads.
-  const integerOrReal = checked(object({ n: { anyOf: [int8, { type: "number" }] } }));
-  assert.deepEqual(jsonNumbers(integerOrReal, "sqlite"), { keys: [["n", "integer"]] });
-  assert.deepEqual(jsonNumbers(integerOrReal, "postgres"), { keys: [["n", "integer"]] });
-  // So does such a value in an array or an object the engine describes by a schema, `json_array(id, amount)` and `json_group_object(k, amount)`.
-  const integerOrRealSchema = { anyOf: [{ type: "integer", format: "int64" }, { type: "number", format: "double" }, { type: "null" }] };
-  const builtArray = { kind: "json", schema: { "$schema": "https://json-schema.org/draft/2020-12/schema", type: "array", prefixItems: [{ type: "integer", format: "int64" }, integerOrRealSchema], items: false } } as EngineType;
-  assert.deepEqual(jsonNumbers(builtArray, "sqlite"), { items: false, elements: ["integer", "integer"] });
-  assert.deepEqual(jsonNumbers({ kind: "json", schema: { "$schema": "https://json-schema.org/draft/2020-12/schema", type: "object", additionalProperties: integerOrRealSchema } } as EngineType, "sqlite"), { keys: [], others: "integer" });
-  assert.deepEqual(jsonNumbers(builtArray, "postgres"), { items: false, elements: ["integer", "integer"] });
-  // `JSON_ARRAY(big, n)` with a nullable int beside the bigint: each place an integer of one width or another.
-  assert.deepEqual(jsonNumbers({ kind: "json", schema: { "$schema": "https://json-schema.org/draft/2020-12/schema", type: "array", items: { anyOf: [int8, int4] } } } as EngineType, "mysql"), { items: "integer" });
-  // An integer or a float at a place is read as the integer.
-  assert.deepEqual(jsonNumbers({ kind: "json", schema: { "$schema": "https://json-schema.org/draft/2020-12/schema", type: "array", prefixItems: [{ anyOf: [{ type: "integer", format: "int64" }, { type: "number" }] }], items: false } } as EngineType), { items: false, elements: ["integer"] });
   assert.throws(() => numbersInJson([1, 9007199254740993], { items: false, elements: [null, "integer"] }, "a"), /at \/1, the integer 9007199254740992/);
   assert.deepEqual(numbersInJson([9007199254740993, 1], { items: false, elements: [null, "integer"] }, "a"), [9007199254740992, 1]);
   assert.throws(() => numbersInJson({ ok: 1, big: 9007199254740993 }, { keys: [], others: "integer" }, "b"), /at \/big, the integer/);
+});
+
+test("a date or a time inside JSON is the value a column of its type is, by its codec and with none", () => {
+  const codecs = { instant: "Temporal.Instant", zoned_datetime: "Temporal.ZonedDateTime", datetime: "Temporal.PlainDateTime", date: "Temporal.PlainDate", time: "Temporal.PlainTime", duration: "Temporal.Duration" } as const;
+  const text = Object.fromEntries(Object.keys(codecs).map((kind) => [kind, "string"])) as Codecs;
+  // With none, what makes the text the database writes the column's: none where the two are one.
+  for (const [dialect, type, coded, plain] of [
+    ["postgres", pg("timestamptz"), "instant", { column: "timestamptz" }], ["postgres", pg("timestamp"), "datetime", { column: "timestamp" }], ["postgres", pg("date"), "date", { column: "date" }], ["postgres", pg("time"), "time", undefined], ["postgres", pg("interval"), "duration", { column: "interval" }],
+    // A MySQL TIMESTAMP's text has no zone, its TIME runs past a day, and each has six digits of a second there.
+    ["mysql", { kind: "instant", tick: "1/1000", label: "timestamp" }, "datetime", { column: "timestamp", digits: 3 }], ["mysql", { kind: "datetime", tick: "1", label: "datetime" }, "datetime", { column: "timestamp" }], ["mysql", my("date"), "date", undefined], ["mysql", { kind: "duration", tick: "1/100", label: "time" }, "duration", { column: "time", digits: 2 }],
+    // SQL Server leaves out a fraction of zeros, and writes a zero offset as `Z`.
+    ["sqlserver", { kind: "zoned_datetime", tick: "1", offset_only: true, label: "datetimeoffset" }, "zoned_datetime", { column: "timestamptz" }], ["sqlserver", { kind: "datetime", tick: "1/10000000", label: "datetime2" }, "datetime", { column: "timestamp", digits: 7 }], ["sqlserver", { kind: "datetime", tick: "1/300", label: "datetime" }, "datetime", { column: "timestamp", digits: 3 }], ["sqlserver", { kind: "datetime", tick: "60", label: "smalldatetime" }, "datetime", undefined], ["sqlserver", { kind: "date", label: "date" }, "date", undefined], ["sqlserver", { kind: "time", tick: "1", label: "time" }, "time", undefined],
+  ] as [Dialect, EngineType, keyof typeof codecs, JsonNumbers | undefined][]) {
+    const doc = built(record([field("v", type, true)])), name = `${dialect} ${JSON.stringify(type)}`;
+    assert.equal(renderType(doc, dialect, codecs), `{ v: ${codecs[coded]} | null }`, name);
+    assert.equal(renderType(doc, dialect, codecs), `{ v: ${renderType(type, dialect, codecs)} | null }`, name);
+    assert.deepEqual(jsonNumbers(doc, dialect, codecs), { keys: [["v", coded]] }, name);
+    assert.equal(renderType(doc, dialect), `{ v: ${renderType(type, dialect)} | null }`, name);
+    for (const none of [{}, text]) assert.deepEqual(jsonNumbers(doc, dialect, none), plain && { keys: [["v", plain]] }, name);
+  }
+  // A time with an offset is of no family, nor is any other text.
+  for (const type of [pg("timetz"), pg("uuid"), pg("text")]) assert.equal(jsonNumbers(built(row({ v: type })), "postgres", codecs), undefined);
+  // What a CHECK's schema names takes a codec by JSON Schema's formats and the OpenAPI registry's, and is a string by any other name.
+  const of = (format: string) => checked(object({ v: { anyOf: [{ type: "string", format }, { type: "null" }] } }));
+  for (const [dialect, format, type] of [["postgres", "date-time", "Temporal.Instant"], ["mysql", "date-time", "Temporal.Instant"], ["sqlserver", "date-time", "Temporal.ZonedDateTime"], ["sqlserver", "date-time-local", "Temporal.PlainDateTime"], ["postgres", "date", "Temporal.PlainDate"], ["postgres", "duration", "Temporal.Duration"], ["postgres", "time-local", "Temporal.PlainTime"], ["postgres", "time", "string"], ["postgres", "uuid", "string"], ["postgres", "postgres-timestamptz", "string"], ["postgres", "constructor", "string"]] as const) {
+    assert.equal(renderType(of(format), dialect, codecs), `{ v: ${type} | null }`, `${dialect} ${format}`);
+    assert.equal(renderType(of(format), dialect), "{ v: string | null }", `${dialect} ${format}`);
+    for (const none of [{}, text]) assert.equal(jsonNumbers(of(format), dialect, none), undefined);
+  }
+  // A constant the statement writes is of its type too, and a parameter takes what a result gives.
+  const at = pg("timestamptz"), day = pg("date");
+  assert.equal(renderType(built(row({ d: literal("2026-12-29", day) })), "postgres", codecs), "{ d: Temporal.PlainDate }");
+  assert.equal(renderParamType(checked(object({ id: int8, n: { type: ["integer", "null"], format: "uint64" }, at: { type: "string", format: "date-time" } })), "postgres", false, undefined, codecs), "{ id: number | bigint; n: number | bigint | null; at: Temporal.Instant }");
+  // The run time can't tell a union's text apart, so beside text of another type it is text, as each type says.
+  const both = (a: EngineType, b: EngineType) => built(oneOf(row({ kind: literal("a"), v: a }), row({ kind: literal("b"), v: b })));
+  assert.equal(renderType(both(at, pg("text")), "postgres", codecs), `{ kind: "a"; v: string } | { kind: "b"; v: string }`);
+  assert.equal(renderType(both(at, day), "postgres", codecs), `{ kind: "a"; v: string } | { kind: "b"; v: string }`);
+  assert.equal(renderType(both(at, literal("never")), "postgres", codecs), `{ kind: "a"; v: string } | { kind: "b"; v: "never" }`);
+  assert.equal(renderType(both(at, pg("int8")), "postgres", codecs), `{ kind: "a"; v: Temporal.Instant } | { kind: "b"; v: bigint }`);
+  assert.deepEqual(jsonNumbers(both(at, pg("int8")), "postgres", codecs), { keys: [["v", { either: ["instant", "bigint"] }]] });
+  assert.equal(renderType(both(at, checked({ type: "string", format: "date-time" })), "postgres", codecs), `{ kind: "a"; v: Temporal.Instant } | { kind: "b"; v: Temporal.Instant }`);
+  // A key's own type doesn't fit a signature of `Json`.
+  assert.equal(renderType(built({ ...row({ at }), extra: { type: pg("text") } } as EngineType), "postgres", codecs), "{ at: Temporal.Instant; [key: string]: unknown }");
+  // Each is read by the codec, told the place only where it refuses the text.
+  const codec = (codec: unknown) => (text: string, _column: string, where = "") => {
+    if (text === "infinity") throw new DecodeError(`${codec}${where}`);
+    return `${codec}(${text})`;
+  };
+  const plan = { items: { keys: [["at", "instant"], ["n", { either: ["date", "decimal"] }]] } } as const;
+  assert.deepEqual(numbersInJson(exactJson(`[{"at": "a", "n": 1.50}, {"at": null, "n": "b"}]`), plan, "doc", codec), [{ at: "instant(a)", n: "1.50" }, { at: null, n: "date(b)" }]);
+  assert.throws(() => numbersInJson([{ at: "a" }, { at: "infinity" }], plan, "doc", codec), /^TypeError: instant at \/1\/at$/);
+  // A Temporal value has getters of the names of its parts, which an object beside it may hold.
+  const span = built(oneOf(pg("interval"), row({ hours: pg("int8") })));
+  const read = codedNumbersReader(readJson, jsonNumbers(span, "postgres", codecs)!, undefined, describes);
+  assert.equal(String(read(`"PT1H30M"`, "span")), "PT1H30M");
+  assert.deepEqual(read(`{"hours": 3}`, "span"), { hours: 3n });
 });
 
 test("the run time refuses an integer past 2^53 - 1 wherever a CHECK's JSON Schema has one, of any size on Postgres and of 64 bits on MySQL", () => {
@@ -350,14 +432,14 @@ test("the run time refuses an integer past 2^53 - 1 wherever a CHECK's JSON Sche
   }
   // A MEDIUMINT the statement writes has no format, only bounds, which hold it within 2^53 - 1.
   assert.equal(plan(object({ n: { type: "integer", minimum: -8388608, maximum: 8388607 } }), "mysql"), undefined);
-  assert.deepEqual(plan({ type: "array", items: { type: "integer" } }), { items: "unbounded", flat: true });
+  assert.deepEqual(plan({ type: "array", items: { type: "integer" } }), { items: "unbounded" });
   // A list says no type: an integer past 2^53 - 1 in one may be another beside it, and a number past 64 bits is a float.
   assert.equal(plan({ enum: ["a", 1, 9007199254740993] }), "unsigned");
   for (const listed of [[1, max], [6.02214076e23], ["a", null]]) assert.equal(plan({ enum: listed }), undefined);
   // Two integers of one key are read as the widest of them.
   const under = (...ns: object[]) => plan({ anyOf: ns.map((n) => object({ n })) });
-  assert.deepEqual(under({ type: "integer" }, int8), { keys: [["n", "unbounded"]] });
-  assert.deepEqual(under({ type: "integer", format: "uint64" }, { type: "integer" }, int8), { keys: [["n", "unbounded"]] });
+  assert.deepEqual(under({ type: "integer" }, { enum: [9007199254740993] }), { keys: [["n", "unbounded"]] });
+  assert.deepEqual(under({ type: "integer", format: "uint64" }, { type: "integer" }, int8, { type: "number" }), { keys: [["n", "unbounded"]] });
   // One past 64 bits is no float there, and one past a double's range is no BigInt to name.
   const wallet = { keys: [["wei", "unbounded"]] } as const;
   assert.deepEqual(numbersInJson({ wei: -max }, wallet, "a"), { wei: -max });
@@ -381,7 +463,7 @@ test("a decimal inside JSON is typed and read as a decimal column is, its digits
   assert.equal(renderType(doc, "mysql", { decimal: "decimal.js" }), `{ n: import("decimal.js").Decimal; d: import("decimal.js").Decimal | null; ds: import("decimal.js").Decimal[]; f: number }`);
   assert.equal(renderType(doc, "sqlite"), "{ n: number | \"NaN\" | \"Infinity\" | \"-Infinity\"; d: number | null; ds: number[]; f: number }");
   // The plan names each decimal, read as its digits or by the codec.
-  assert.deepEqual(jsonNumbers(doc), { keys: [["n", "decimal"], ["d", "decimal"], ["ds", { items: "decimal", flat: true }]] });
+  assert.deepEqual(jsonNumbers(doc), { keys: [["n", "decimal"], ["d", "decimal"], ["ds", { items: "decimal" }]] });
   assert.deepEqual(jsonNumbers(doc, "sqlserver", { decimal: "big.js" }), { keys: [["n", "decimal:big.js"], ["d", "decimal:big.js"], ["ds", { items: "decimal:big.js" }]] });
   assert.equal(jsonNumbers(doc, "sqlite"), undefined);
   assert.equal(jsonNumbers(doc, "clickhouse"), undefined);
@@ -391,7 +473,7 @@ test("a decimal inside JSON is typed and read as a decimal column is, its digits
   assert.deepEqual(numbersInJson(exactJson(text), at, "doc"), { n: "1.23456789012345678901", d: "12.50", ds: ["1e3", "-0", "2.5"], f: 0.1 });
   assert.deepEqual(numbersInJson(exactJson(`{"n" : "NaN", "d" : null, "ds" : []}`), at, "doc"), { n: "NaN", d: null, ds: [] });
   // A codec takes the digits, NaN's text included.
-  const codec = (c: string, digits: string) => `${c}(${digits})`;
+  const codec = (c: unknown) => (digits: string) => `${c}(${digits})`;
   assert.deepEqual(numbersInJson(exactJson(`{"n" : "NaN", "d" : 1.50, "ds" : [2]}`), jsonNumbers(doc, "postgres", { decimal: "number" })!, "doc", codec), { n: "decimal:number(NaN)", d: "decimal:number(1.50)", ds: ["decimal:number(2)"] });
   // A document JSON.parse read, as a driver that parses JSON itself gives one, has lost its digits, so it is refused.
   assert.throws(() => numbersInJson(JSON.parse(text), at, "doc"), /Column "doc" holds, inside its JSON at \/n, the decimal 1\.2345678901234567, whose digits were read as a JavaScript number/);
@@ -399,15 +481,15 @@ test("a decimal inside JSON is typed and read as a decimal column is, its digits
   // may stand is read, and typed, as its digits: beside a decimal alone, an int4, or a bigint past 2^53.
   const mixed = checked({ type: "array", items: { anyOf: [object({ price: decimal }), decimal] } });
   assert.equal(renderType(mixed), "({ price: string } | string)[]");
-  assert.deepEqual(jsonNumbers(mixed), { items: { either: ["decimal", { keys: [["price", "decimal"]] }] }, flat: true });
+  assert.deepEqual(jsonNumbers(mixed), { items: { either: ["decimal", { keys: [["price", "decimal"]] }] } });
   const beside = checked({ type: "array", items: { anyOf: [decimal, int4] } });
   assert.equal(renderType(beside), "string[]");
-  assert.deepEqual(jsonNumbers(beside), { items: "decimal", flat: true });
+  assert.deepEqual(jsonNumbers(beside), { items: "decimal" });
   // As of two objects' numbers under one key, and none of another's.
   const objects = checked({ type: "array", items: { anyOf: [object({ kind: { enum: ["amount"] }, price: decimal, id: int8 }), object({ kind: { enum: ["id"] }, price: int8, fee: { enum: [0] } }), { type: "string" }] } });
-  assert.equal(renderType(objects), '({ kind: "amount"; price: string; id: number } | { kind: "id"; price: string; fee: 0 } | string)[]');
-  assert.deepEqual(jsonNumbers(objects), { items: { keys: [["price", "decimal"], ["id", "integer"]] }, flat: true });
-  assert.deepEqual(numbersInJson(exactJson(`[{"kind" : "amount", "price" : 1234567890123456.1234, "id" : 1}, {"kind" : "id", "price" : 9007199254740993, "fee" : 0}]`), jsonNumbers(objects)!, "doc"), [{ kind: "amount", price: "1234567890123456.1234", id: 1 }, { kind: "id", price: "9007199254740993", fee: 0 }]);
+  assert.equal(renderType(objects), '({ kind: "amount"; price: string; id: bigint } | { kind: "id"; price: string; fee: 0 } | string)[]');
+  assert.deepEqual(jsonNumbers(objects), { items: { keys: [["price", "decimal"], ["id", "bigint"]] } });
+  assert.deepEqual(numbersInJson(exactJson(`[{"kind" : "amount", "price" : 1234567890123456.1234, "id" : 1}, {"kind" : "id", "price" : 9007199254740993, "fee" : 0}]`), jsonNumbers(objects)!, "doc"), [{ kind: "amount", price: "1234567890123456.1234", id: 1n }, { kind: "id", price: "9007199254740993", fee: 0 }]);
   // A value listed in one of them is typed as the digits it is read as.
   const zero = checked({ anyOf: [object({ amount: nonFinite, fee: nonFinite }), object({ amount: nonFinite, fee: { enum: [0] } }), { enum: [{ amount: 1, fee: 2, ok: true }] }] });
   assert.equal(renderType(zero), "{ amount: string; fee: string } | { amount: string; fee: string; ok: true }");
@@ -415,35 +497,36 @@ test("a decimal inside JSON is typed and read as a decimal column is, its digits
   const stored = checked({ anyOf: [object({ amount: nonFinite, fee: decimal }), object({ amount: {} })] });
   assert.equal(renderType(stored), '{ amount: number | "NaN" | "Infinity" | "-Infinity"; fee: string } | { amount: Json }');
   assert.deepEqual(jsonNumbers(stored), { keys: [["amount", "unrounded"], ["fee", "decimal"]] });
-  assert.equal(holdsDecimal(jsonNumbers(stored)!), true);
+  assert.equal(readsExactly("json", jsonNumbers(stored)), true);
   for (const kept of ["12.50", "1e3", "-0", "9007199254740992", "0.1", '"NaN"', '{"n":1.50}']) assert.deepEqual(numbersInJson(exactJson(`{"amount" : ${kept}}`), jsonNumbers(stored)!, "doc"), { amount: JSON.parse(kept) }, kept);
   for (const lost of ["1234567890123456.1234", "9007199254740993", "0.1000000000000000055"]) assert.throws(() => numbersInJson(exactJson(`{"amount" : ${lost}}`), jsonNumbers(stored)!, "doc"), new RegExp(`Column "doc" holds, inside its JSON at /amount, the number ${lost.replace(".", "\\.")}, whose digits a JavaScript number wouldn't keep`), lost);
   assert.throws(() => numbersInJson({ amount: 1.5 }, jsonNumbers(stored)!, "doc"), /the decimal 1\.5, whose digits were read as a JavaScript number/);
   // A 64-bit integer there is refused past 2^53 as anywhere, though the number's shortest text is its digits.
   const wide = object({ amount: int8 });
   for (const [type, codecs] of [[checked({ anyOf: [object({ amount: decimal }), wide, object({ amount: {} })] }), {}], [checked({ anyOf: [object({ amount: decimal }), wide] }), { decimal: "number" }]] as const)
-    assert.throws(() => numbersInJson(exactJson(`{"amount" : 1000000000000000100}`), jsonNumbers(type, "postgres", codecs)!, "doc", (_, text) => Number(text)), /at \/amount, the integer 1000000000000000128, which is past 2\^53 - 1/);
+    assert.throws(() => numbersInJson(exactJson(`{"amount" : 1000000000000000100}`), jsonNumbers(type, "postgres", codecs)!, "doc", () => (text) => Number(text)), /at \/amount, the integer 1000000000000000128, which is past 2\^53 - 1/);
   // An array of more dimensions than its type has is told from another alternative's by the whole document.
-  const costs = checked({ anyOf: [{ type: "array", items: { type: "array", items: decimal } }, { type: "array", prefixItems: [{ type: "array", prefixItems: [{ type: "array", items: { type: "number" } }], items: false }, { enum: ["none"] }], items: false, minItems: 2 }] });
+  const costs = built(oneOf(own(own(pg("numeric"))), places(places(own(my("double"))), literal("none"))));
   assert.throws(() => numbersInJson(exactJson("[[[1234567890123456.1234]], [8]]"), jsonNumbers(costs)!, "doc", undefined, describes), /a Postgres array of more than one dimension/);
   assert.deepEqual(numbersInJson(exactJson(`[[[1.5]], "none"]`), jsonNumbers(costs)!, "doc", undefined, describes), [[[1.5]], "none"]);
   // JSON of any type beside it, which no plan reads, may nest deeper than the stack.
-  const beyond = checked({ anyOf: [object({ any: {}, xs: { type: "array", items: int4 } }), object({ any: {}, xs: { type: "array", prefixItems: [{ type: "array", items: int4 }], items: false } })] });
+  const beyond = built(oneOf(row({ any, xs: own(pg("int4")) }), row({ any, xs: places(own(pg("int4"))) })));
   assert.ok(numbersInJson(JSON.parse(`{"any" : ${'{"a":'.repeat(50_000)}1${"}".repeat(50_000)}, "xs" : [[1]]}`), jsonNumbers(beyond)!, "doc", undefined, describes));
   // An object that never holds the decimal's key leaves it read (`price` beside `count`).
   const apart = checked({ type: "array", items: { anyOf: [object({ price: decimal, id: int8 }), object({ count: int4 }), { type: "string" }] } });
-  assert.equal(renderType(apart), "({ price: string; id: number } | { count: number } | string)[]");
-  assert.deepEqual(jsonNumbers(apart), { items: { keys: [["price", "decimal"], ["id", "integer"]] }, flat: true });
+  assert.equal(renderType(apart), "({ price: string; id: bigint } | { count: number } | string)[]");
+  assert.deepEqual(jsonNumbers(apart), { items: { keys: [["price", "decimal"], ["id", "bigint"]] } });
   // Beside null, text or an object holding no number it is read.
   const alone = checked({ type: "array", items: { anyOf: [decimal, { type: "null" }, { type: "string" }, object({ s: { type: "string" } })] } });
   assert.equal(renderType(alone), "(string | null | { s: string })[]");
-  assert.deepEqual(jsonNumbers(alone), { items: "decimal", flat: true });
+  assert.deepEqual(jsonNumbers(alone), { items: "decimal" });
   assert.deepEqual(numbersInJson(exactJson(`[12.50, null, "x", {"s" : "y"}]`), jsonNumbers(alone)!, "doc"), ["12.50", null, "x", { s: "y" }]);
-  // A document that is a lone number is that JSON number, whose text no reader keeps (`to_jsonb(x.*)` of a one-column relation, a jsonb[] of numbers).
+  // A document that is a lone number is its own text's digits (`to_jsonb(price)`), and so is one in a jsonb[].
   const lone = checked(nonFinite);
-  assert.equal(renderType(lone), 'number | "NaN" | "Infinity" | "-Infinity"');
-  assert.equal(jsonNumbers(lone), undefined);
-  assert.equal(jsonNumbers(array(lone)), undefined);
+  assert.equal(renderType(lone), "string");
+  assert.equal(jsonNumbers(lone), "decimal");
+  assert.deepEqual(jsonNumbers(array(lone)), { items: "decimal" });
+  assert.equal(numbersInJson(1234567890123456.8, "decimal", "doc", undefined, undefined, "1234567890123456.7890"), "1234567890123456.7890");
   assert.equal(renderType(checked({ type: "array", items: decimal })), "string[]");
   // A decimal whose values are listed stays the JSON numbers it lists, which its text may write otherwise.
   const listed = checked(object({ n: { type: "number", format: "decimal", enum: [1.5, 2] } }));
@@ -454,14 +537,14 @@ test("a decimal inside JSON is typed and read as a decimal column is, its digits
   assert.ok(Array.isArray(exactJson(deep)));
   assert.throws(() => numbersInJson(exactJson(`{"n" : 1.50, "deep" : ${deep}}`), { keys: [["n", "decimal"]] }, "doc"), /the decimal 1\.5, whose digits were read as a JavaScript number/);
   // Only a query whose documents hold a decimal reads them with their numbers' texts.
-  assert.equal(holdsDecimal(at), true);
-  assert.equal(holdsDecimal({ keys: [["big", "integer"]] }), false);
+  assert.equal(readsExactly("json", at), true);
+  assert.equal(readsExactly("json", { keys: [["big", "integer"]] }), false);
 });
 
 // JSON alternatives' plans and types, which the Rust emitter (engine/cli/src/ts_module.rs) holds to the same file.
 const UNIONS: { name: string; dialect: Dialect; codecs: Codecs; type: EngineType; plan: JsonNumbers | null; ts: string }[] = JSON.parse(readFileSync(new URL("./json-union-plans.json", import.meta.url), "utf8"));
 
-test("a document needsReading passes over is one numbersInJson leaves as it is, for every plan", () => {
+test("a document needsReading passes over is one numbersInJson leaves as it is, or as the pass read it, for every plan", () => {
   const leaves = [1, -9007199254740991, 9007199254740993, -9007199254740993, 1e19, 1e300, Infinity, 1.5, "x", "NaN", null, true];
   const keys = ["v", "id", "val", "ok", "n", "a", "b", "other", "__proto__", "constructor"];
   // Documents of every leaf, alone and at each depth of arrays and objects, of one value and beside another.
@@ -471,15 +554,21 @@ test("a document needsReading passes over is one numbersInJson leaves as it is, 
     const some = docs.filter((_, i) => i % (depth * 40 + 1) === 0);
     docs = [...docs, ...some.flatMap((doc, i) => [`[${doc}]`, `[${alone[i % alone.length]}, ${doc}]`, `{"${keys[i % keys.length]}": ${doc}}`, `{"${keys[(i + 3) % keys.length]}": ${alone[i % alone.length]}, "${keys[(i + 1) % keys.length]}": ${doc}}`])];
   }
-  const plans = [...UNIONS.map((u) => u.plan), { keys: [["v", "integer"], ["a", { keys: [["b", "unbounded"]] }]], others: "unsigned" }, { items: { items: "integer" }, deep: true }, { items: "integer", elements: [null, { items: false, flat: true }] }] as (JsonNumbers | null)[];
+  const plans = [...UNIONS.map((u) => u.plan), { keys: [["v", "integer"], ["a", { keys: [["b", "unbounded"]] }]], others: "unsigned" }, { items: { items: "integer" }, deep: true }, { items: "integer", elements: [null, { items: false, flat: true }] }, { keys: [["v", "bigint"], ["__proto__", "bigint"], ["a", { items: "bigint" }]], others: "bigint" }, { items: { items: "bigint" }, deep: true }, { items: { either: ["instant", "bigint"] }, elements: [null, "bigint"] }, { keys: [["id", "instant"]], others: "instant" }] as (JsonNumbers | null)[];
+  const codec = (codec: unknown) => (text: string) => {
+    if (text === "NaN") throw new DecodeError(String(codec));
+    return `${codec}(${text})`;
+  };
   let [passed, read] = [0, 0];
   for (const plan of plans) {
     if (plan === null) continue;
-    const needs = needsReading(plan);
+    const needs = needsReading(plan, codec);
     for (const doc of docs) {
-      if (needs(JSON.parse(doc))) read++;
+      const held = [JSON.parse(doc)];
+      if (needs === undefined || needs(held, 0, held[0], "doc")) read++;
       else {
-        assert.deepEqual(numbersInJson(exactJson(doc), plan, "doc", (codec, text) => `${codec}(${text})`, describes), JSON.parse(doc), `${doc} at ${JSON.stringify(plan)}`);
+        // What it read on its way is as numbersInJson reads it.
+        assert.deepEqual(numbersInJson(exactJson(doc), plan, "doc", codec, describes), held[0], `${doc} at ${JSON.stringify(plan)}`);
         passed++;
       }
     }
@@ -494,10 +583,10 @@ test("JSON alternatives are read place by place, each number as what every alter
     assert.equal(renderType(type, dialect, codecs), ts, name);
   }
   const of = (name: string) => UNIONS.find((u) => u.name === name)!.plan!;
-  // Each alternative's numbers are read as its own type says: a 64-bit integer past 2^53 - 1 refused, a decimal its digits.
-  assert.throws(() => numbersInJson(JSON.parse(`[{"val" : 9007199254740993}, {"ok" : 2}]`), of("integers under different keys"), "doc"), /Column "doc" holds, inside its JSON at \/0\/val, the integer 9007199254740992, which is past 2\^53 - 1/);
+  // Each alternative's numbers are read as its own type says: a 64-bit integer a BigInt, a decimal its digits.
+  assert.deepEqual(numbersInJson(exactJson(`[{"val" : 9007199254740993}, {"ok" : 2}]`), of("integers under different keys"), "doc"), [{ val: 9007199254740993n }, { ok: 2n }]);
   assert.deepEqual(numbersInJson(exactJson(`[{"money" : 1234567890123456.123456789012}, {"other" : 0.100000000000}]`), of("decimals under different keys"), "doc"), [{ money: "1234567890123456.123456789012" }, { other: "0.100000000000" }]);
-  assert.throws(() => numbersInJson(exactJson(`[{"extra" : {"due" : 1, "deeper" : {"id" : 1}}}, {"extra" : {"recommended" : 2, "deeper" : {"other" : 9007199254740993}}}]`), of("objects inside objects, key by key at every depth"), "doc"), /at \/1\/extra\/deeper\/other, the integer/);
+  assert.throws(() => numbersInJson([{ extra: { deeper: { id: 1 } } }, { extra: { deeper: { other: 9007199254740992 } } }], of("objects inside objects, key by key at every depth"), "doc"), /at \/1\/extra\/deeper\/other, the integer/);
   // A guard one object has never costs the other its decimals: each is read, and the integer refused.
   const priced = of("decimals beside a CHECK's integer in one of two objects of any keys, each read");
   assert.deepEqual(numbersInJson(exactJson(`{"a" : {"price" : 12345678901234567.890, "meta" : {"w" : 1}}, "b" : {"price" : 0.10, "meta" : {}}}`), priced, "doc"), { a: { price: "12345678901234567.890", meta: { w: 1 } }, b: { price: "0.10", meta: {} } });
@@ -507,10 +596,10 @@ test("JSON alternatives are read place by place, each number as what every alter
   assert.deepEqual(numbersInJson(exactJson(`{"n" : 1.50, "xs" : [2.50, [1]]}`), { either: [{ keys: [["n", "decimal"], ["xs", { items: "decimal", flat: true }]] }], nested: [nests] }, "doc", undefined, describes), { n: "1.50", xs: ["2.50", [1]] });
   const texts = { type: "object", properties: { n: { type: "string" }, xs: { type: "array", prefixItems: [{ type: "number" }, { type: "array" }], items: false } } };
   assert.throws(() => numbersInJson(exactJson(`{"n" : 1.50, "xs" : [2.50, [1]]}`), { either: [{ keys: [["n", "decimal"], ["xs", { items: "decimal", flat: true }]] }], nested: [texts] }, "doc", undefined, describes), /a Postgres array of more than one dimension/);
-  // An unsigned 64-bit integer's reading refuses every number a signed one's does.
-  assert.throws(() => numbersInJson(JSON.parse(`[{"v" : -9007199254740993}]`), of("a signed and an unsigned 64-bit integer under one key"), "doc"), /at \/0\/v, the integer -9007199254740992, which is below -\(2\^53 - 1\)/);
+  // One reading serves a signed 64-bit integer and an unsigned one.
+  assert.deepEqual(numbersInJson(exactJson(`[{"v" : -9007199254740993}, {"v" : 18446744073709551615}]`), of("a signed and an unsigned 64-bit integer under one key"), "doc"), [{ v: -9007199254740993n }, { v: 18446744073709551615n }]);
   // Text, a float and a truth value beside the objects are left as JSON gives them.
-  assert.deepEqual(numbersInJson(JSON.parse(`[{"v" : 1}, 9007199254740993, "x", true]`), of("numbers and text beside objects, which a plan of keys never reads"), "doc"), [{ v: 1 }, 9007199254740992, "x", true]);
+  assert.deepEqual(numbersInJson(JSON.parse(`[{"v" : 1}, 9007199254740993, "x", true]`), of("numbers and text beside objects, which a plan of keys never reads"), "doc"), [{ v: 1n }, 9007199254740992, "x", true]);
 });
 
 test("a decimal inside JSON is the text the document writes it with, whatever the strings, keys and spacing around it hold", () => {
@@ -653,7 +742,7 @@ test("never renders as never, alone and in arrays", () => {
   // `{"not": {}}` admits neither numbers nor arrays, so a decimal beside it keeps decimal decoding.
   const decimalOrNever = checked({ type: "array", items: { anyOf: [{ type: "number", format: "decimal" }, { not: {} }] } });
   assert.equal(renderType(decimalOrNever, "postgres"), "string[]");
-  assert.deepEqual(jsonNumbers(decimalOrNever, "postgres"), { items: "decimal", flat: true });
+  assert.deepEqual(jsonNumbers(decimalOrNever, "postgres"), { items: "decimal" });
   // `allow_nested_arrays: true` never widens an empty array of `never` to `NestedArray<never>`.
   const pgNeverArray: EngineType = { kind: "array", label: "_never", element: { type: never } };
   const jsonEmpty = checked({ type: "array", items: { not: {} } });
