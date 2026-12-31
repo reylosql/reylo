@@ -55,11 +55,15 @@ func TestInterpolated(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
+		var first uint64
 		for u, err := range (mysqldb.WakesAfterQuery{After: 9 * time.Hour}).All(ctx, tx) {
-			if err != nil || u.ID == 0 {
-				t.Errorf("%s: the first after nine is %+v %v", params, u, err)
+			if first = u.ID; err != nil {
+				t.Errorf("%s: after nine: %v", params, err)
 			}
 			break
+		}
+		if first == 0 {
+			t.Errorf("%s: All yielded no one after nine", params)
 		}
 		if r, err := (mysqldb.ConvertInvoiceQuery{ID: 902, Rate: "1", Low: "900719925474099.03", High: "5"}).Run(ctx, tx); err != nil || r == nil || *r.Matched {
 			t.Errorf("%s: a total matched one a cent more: %+v %v", params, r, err)
