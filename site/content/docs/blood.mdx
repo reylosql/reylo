@@ -485,7 +485,7 @@ A value its type can't hold is refused, never rounded or cut:
 
 Times and floats have limits of their own:
 
-- **Times.** One finer than its type is cut when it's sent.
+- **Times.** One finer than its type is cut in a cast or a row. Anywhere else your database rounds it, so 23:59:59.9996 in a `datetime(3)` is the next day.
 - **Floats.** Postgres itself rounds them where `extra_float_digits` is 0, as it is [on Supabase](/docs/supabase). Set it to 1 for the role you connect as.
 
 To read arrays of arrays, set [`allow_nested_arrays`](/docs/configuration#allow_nested_arrays) to `true`. An array of integers is then this:
@@ -545,6 +545,7 @@ What Blood's packages can't do yet:
 | Reading a MySQL `bigint unsigned` past 9223372036854775807 | `cast(id as char)`, since `artery.mysql` refuses it |
 | Text past ASCII in a `varchar` parameter, where SQL Server's code page is Japanese, Chinese, or Korean | Cast it to `nvarchar` |
 | A SQL Server `varchar` column whose code page isn't its database's | Cast the parameter to `nvarchar`, or it matches the nearest character |
+| A computed `numeric` with more than 28 digits, such as `:part * 100.0 / total` on SQL Server | Cast it, as in `cast(… as decimal(9, 4))`, or set `decimal: str` |
 | A composite column on its own | Select `to_json(column)` |
 | JSON's own `null` in a composite's `jsonb` field | It reads as `.None`, as an empty field does. Select the field on its own to tell them apart |
 | An `hstore` field in a composite | It reads as JSON, and is sent as Postgres's text |
