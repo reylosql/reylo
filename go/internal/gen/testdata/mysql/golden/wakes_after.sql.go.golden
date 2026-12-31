@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-const wakesAfterSQL = `select id from users where time(created_at) > ? order by id /*?*/`
+const wakesAfterSQL = `select id from users where time(created_at) > ? order by id`
 
 // WakesAfterQuery is the statement in wakes_after.sql, with its parameters.
 type WakesAfterQuery struct {
@@ -24,7 +24,12 @@ type WakesAfterRow struct {
 
 // Run runs the statement and returns every row.
 func (q WakesAfterQuery) Run(ctx context.Context, db DBTX) ([]WakesAfterRow, error) {
-	rows, err := db.QueryContext(ctx, wakesAfterSQL, reyloMySQLTimeArg(6, q.After))
+	stmt, err := db.PrepareContext(ctx, wakesAfterSQL)
+	if err != nil {
+		return nil, err
+	}
+	defer stmt.Close()
+	rows, err := stmt.QueryContext(ctx, reyloMySQLTimeArg(6, q.After))
 	if err != nil {
 		return nil, err
 	}
@@ -33,7 +38,7 @@ func (q WakesAfterQuery) Run(ctx context.Context, db DBTX) ([]WakesAfterRow, err
 
 // All runs the statement and yields its rows as they arrive.
 func (q WakesAfterQuery) All(ctx context.Context, db DBTX) iter.Seq2[WakesAfterRow, error] {
-	return reyloEach(ctx, db, wakesAfterSQL, []any{reyloMySQLTimeArg(6, q.After)}, scanWakesAfterRow)
+	return reyloEachPrepared(ctx, db, wakesAfterSQL, []any{reyloMySQLTimeArg(6, q.After)}, scanWakesAfterRow)
 }
 
 func scanWakesAfterRow(rows *sql.Rows) (r WakesAfterRow, err error) {

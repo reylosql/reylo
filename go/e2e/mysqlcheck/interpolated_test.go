@@ -50,6 +50,23 @@ func TestInterpolated(t *testing.T) {
 		if err != nil || !slices.Contains(ids, late) || !slices.Contains(ids, early) {
 			t.Errorf("%s: after nine are %v, without %d or %d %v", params, ids, early, late, err)
 		}
+		// In a transaction, a statement left while it still has rows makes way for the next.
+		tx, err := db.BeginTx(ctx, nil)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for u, err := range (mysqldb.WakesAfterQuery{After: 9 * time.Hour}).All(ctx, tx) {
+			if err != nil || u.ID == 0 {
+				t.Errorf("%s: the first after nine is %+v %v", params, u, err)
+			}
+			break
+		}
+		if r, err := (mysqldb.ConvertInvoiceQuery{ID: 902, Rate: "1", Low: "900719925474099.03", High: "5"}).Run(ctx, tx); err != nil || r == nil || *r.Matched {
+			t.Errorf("%s: a total matched one a cent more: %+v %v", params, r, err)
+		}
+		if err := tx.Commit(); err != nil {
+			t.Error(err)
+		}
 		if _, err := db.ExecContext(ctx, "delete from users where email in ('early@x', 'late@x')"); err != nil {
 			t.Fatal(err)
 		}

@@ -8,7 +8,7 @@ import (
 )
 
 const insertInvoiceSQL = `insert into invoices (id, total, discount, due, paid, sent_at, opened_at, seen_at)
-values (?, ?, ?, ?, ?, ?, ?, ?) /*?*/`
+values (?, ?, ?, ?, ?, ?, ?, ?)`
 
 // InsertInvoiceQuery is the statement in insert_invoice.sql, with its parameters.
 type InsertInvoiceQuery struct {
@@ -24,7 +24,12 @@ type InsertInvoiceQuery struct {
 
 // Run runs the statement and returns the number of rows it changed.
 func (q InsertInvoiceQuery) Run(ctx context.Context, db DBTX) (int64, error) {
-	res, err := db.ExecContext(ctx, insertInvoiceSQL, q.ID, reyloNamed("insert_invoice.sql: parameter :total", reyloMySQLDecimal(&q.Total)), reyloNamed("insert_invoice.sql: parameter :discount", reyloMySQLDecimal(q.Discount)), reyloDayText(q.Due), reyloDayText(q.Paid), reyloTimeArg(6, q.SentAt), reyloTimeArg(6, q.OpenedAt), reyloTimeArg(6, q.SeenAt))
+	stmt, err := db.PrepareContext(ctx, insertInvoiceSQL)
+	if err != nil {
+		return 0, err
+	}
+	defer stmt.Close()
+	res, err := stmt.ExecContext(ctx, q.ID, reyloNamed("insert_invoice.sql: parameter :total", reyloMySQLDecimal(&q.Total)), reyloNamed("insert_invoice.sql: parameter :discount", reyloMySQLDecimal(q.Discount)), reyloDayText(q.Due), reyloDayText(q.Paid), reyloTimeArg(6, q.SentAt), reyloTimeArg(6, q.OpenedAt), reyloTimeArg(6, q.SeenAt))
 	if err != nil {
 		return 0, err
 	}

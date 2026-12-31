@@ -43,19 +43,17 @@ func (d Descriptor) sent() string {
 	if d.Dialect.Name == "sqlite" {
 		sql = untailed(sql)
 	}
-	tag := d.tag
-	if d.Dialect.Name == "mysql" && slices.ContainsFunc(d.Params, misread) {
-		tag = strings.TrimSuffix(prepared+" "+tag, " ")
-	}
-	if tag == "" {
+	if d.tag == "" {
 		return sql
 	}
-	return commented(sql, tag, d.Dialect.Name)
+	return commented(sql, d.tag, d.Dialect.Name)
 }
 
-// prepared is a comment that has go-sql-driver/mysql prepare a statement whatever its interpolateParams says: it writes
-// values into a text only where its question marks are as many as they are.
-const prepared = "/*?*/"
+// prepares says whether a statement is prepared before it runs, whatever the driver does with one that isn't: with its
+// interpolateParams, go-sql-driver/mysql writes the values into the text.
+func (d Descriptor) prepares() bool {
+	return d.Dialect.Name == "mysql" && slices.ContainsFunc(d.Params, misread)
+}
 
 // misread says whether MySQL may read a parameter as another value once the driver has written it into a text. It
 // writes a decimal or a time in quotes, which arithmetic and an IN read as a double, and a comparison as text, and 5.0

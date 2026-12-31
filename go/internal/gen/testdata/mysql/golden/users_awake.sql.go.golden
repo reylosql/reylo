@@ -10,7 +10,7 @@ import (
 	"time"
 )
 
-const usersAwakeSQL = `select id from users where wake > '00:00:00' and wake <= ? /*?*/`
+const usersAwakeSQL = `select id from users where wake > '00:00:00' and wake <= ?`
 
 // UsersAwakeQuery is the statement in users_awake.sql, with its parameters.
 type UsersAwakeQuery struct {
@@ -24,7 +24,12 @@ type UsersAwakeRow struct {
 
 // Run runs the statement and returns every row.
 func (q UsersAwakeQuery) Run(ctx context.Context, db DBTX) ([]UsersAwakeRow, error) {
-	rows, err := db.QueryContext(ctx, usersAwakeSQL, reyloMySQLTimeArg(6, q.Span))
+	stmt, err := db.PrepareContext(ctx, usersAwakeSQL)
+	if err != nil {
+		return nil, err
+	}
+	defer stmt.Close()
+	rows, err := stmt.QueryContext(ctx, reyloMySQLTimeArg(6, q.Span))
 	if err != nil {
 		return nil, err
 	}
@@ -33,7 +38,7 @@ func (q UsersAwakeQuery) Run(ctx context.Context, db DBTX) ([]UsersAwakeRow, err
 
 // All runs the statement and yields its rows as they arrive.
 func (q UsersAwakeQuery) All(ctx context.Context, db DBTX) iter.Seq2[UsersAwakeRow, error] {
-	return reyloEach(ctx, db, usersAwakeSQL, []any{reyloMySQLTimeArg(6, q.Span)}, scanUsersAwakeRow)
+	return reyloEachPrepared(ctx, db, usersAwakeSQL, []any{reyloMySQLTimeArg(6, q.Span)}, scanUsersAwakeRow)
 }
 
 func scanUsersAwakeRow(rows *sql.Rows) (r UsersAwakeRow, err error) {

@@ -202,6 +202,7 @@ On MySQL, every row of a call leaves out the same `?` members, since one insert 
 - MySQL's `TIMESTAMP` comes back in the session's time zone, and go-sql-driver/mysql reads and writes a time in its `loc`: set both to UTC (`loc=UTC&time_zone=%27%2B00%3A00%27` in the DSN; `loc` is UTC by default) for the `time.Time` to be the instant the column holds.
 - With another `loc`, set `parseTime=true` too, or a `datetime` is read as UTC and written in `loc`. The driver still reads a `datetime` in the hour that daylight saving skips there, or repeats, as another instant, which UTC has none of.
 - MySQL writes a `FLOAT` with six significant digits on its text protocol, which go-sql-driver/mysql uses for a statement with no parameters.
+- On MySQL, a statement with a decimal, float or time parameter is prepared before it runs, even with `interpolateParams=true`. The driver would otherwise write the value in quotes, and MySQL would compute with a double or compare it as text. So `DBTX` has `PrepareContext` there.
 - For a SQLite date column that holds numbers, use `cast(placed_on as integer)`. mattn/go-sqlite3 and ncruces/go-sqlite3 otherwise read any number as a time, so a year or a compact date such as `20260102` comes back as a wrong date.
 - Leave mattn/go-sqlite3's `_loc` and modernc.org/sqlite's `_timezone` unset, so that a SQLite date with no offset is read in UTC.
 - mattn/go-sqlite3 reads any number above 0 in a `BOOLEAN` column as true, and any other as false. With the other two drivers, a number that isn't 1 or 0 is an error.
@@ -222,8 +223,6 @@ select id, name from users where id = $1 /*file='db%2Fget_user.sql'*/
 ```
 
 Set `sqlcommenter: false` in `.reylo.yaml` to leave it out.
-
-On MySQL, a statement with a decimal, float or time parameter also ends with `/*?*/`, whatever that setting. It has go-sql-driver/mysql prepare the statement even with `interpolateParams=true`. Written into the text, the value would be in quotes, and MySQL would compute with a double or compare it as text.
 
 ### Errors
 

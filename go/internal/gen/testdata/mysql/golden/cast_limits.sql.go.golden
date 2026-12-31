@@ -9,7 +9,7 @@ import (
 	"time"
 )
 
-const castLimitsSQL = `select CAST(? AS DECIMAL(6,2)) as total, CAST(? AS DATETIME(3)) as at, CAST(? AS DATETIME(6)) as bare, CAST(CAST(? AS CHAR) AS TIME(1)) as span /*?*/`
+const castLimitsSQL = `select CAST(? AS DECIMAL(6,2)) as total, CAST(? AS DATETIME(3)) as at, CAST(? AS DATETIME(6)) as bare, CAST(CAST(? AS CHAR) AS TIME(1)) as span`
 
 // CastLimitsQuery is the statement in cast_limits.sql, with its parameters.
 type CastLimitsQuery struct {
@@ -29,7 +29,12 @@ type CastLimitsRow struct {
 
 // Run runs the statement and returns its one row.
 func (q CastLimitsQuery) Run(ctx context.Context, db DBTX) (CastLimitsRow, error) {
-	rows, err := db.QueryContext(ctx, castLimitsSQL, reyloNamed("cast_limits.sql: parameter :total", reyloMySQLWithin(4, 2, &q.Total)), reyloTimeArg(3, q.At), reyloTimeArg(6, q.Bare), reyloMySQLTimeArg(1, q.Span))
+	stmt, err := db.PrepareContext(ctx, castLimitsSQL)
+	if err != nil {
+		return CastLimitsRow{}, err
+	}
+	defer stmt.Close()
+	rows, err := stmt.QueryContext(ctx, reyloNamed("cast_limits.sql: parameter :total", reyloMySQLWithin(4, 2, &q.Total)), reyloTimeArg(3, q.At), reyloTimeArg(6, q.Bare), reyloMySQLTimeArg(1, q.Span))
 	if err != nil {
 		return CastLimitsRow{}, err
 	}

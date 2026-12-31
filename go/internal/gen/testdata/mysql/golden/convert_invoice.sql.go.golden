@@ -8,7 +8,7 @@ import (
 	"fmt"
 )
 
-const convertInvoiceSQL = `select cast(round(total * ?, 2) as decimal(20, 2)) as converted, total in (?, ?) as matched from invoices where id = ? /*?*/`
+const convertInvoiceSQL = `select cast(round(total * ?, 2) as decimal(20, 2)) as converted, total in (?, ?) as matched from invoices where id = ?`
 
 // ConvertInvoiceQuery is the statement in convert_invoice.sql, with its parameters.
 type ConvertInvoiceQuery struct {
@@ -26,7 +26,12 @@ type ConvertInvoiceRow struct {
 
 // Run runs the statement and returns its row, or nil when it finds none.
 func (q ConvertInvoiceQuery) Run(ctx context.Context, db DBTX) (*ConvertInvoiceRow, error) {
-	rows, err := db.QueryContext(ctx, convertInvoiceSQL, reyloNamed("convert_invoice.sql: parameter :rate", reyloMySQLDecimal(&q.Rate)), reyloNamed("convert_invoice.sql: parameter :low", reyloMySQLDecimal(&q.Low)), reyloNamed("convert_invoice.sql: parameter :high", reyloMySQLDecimal(&q.High)), q.ID)
+	stmt, err := db.PrepareContext(ctx, convertInvoiceSQL)
+	if err != nil {
+		return nil, err
+	}
+	defer stmt.Close()
+	rows, err := stmt.QueryContext(ctx, reyloNamed("convert_invoice.sql: parameter :rate", reyloMySQLDecimal(&q.Rate)), reyloNamed("convert_invoice.sql: parameter :low", reyloMySQLDecimal(&q.Low)), reyloNamed("convert_invoice.sql: parameter :high", reyloMySQLDecimal(&q.High)), q.ID)
 	if err != nil {
 		return nil, err
 	}

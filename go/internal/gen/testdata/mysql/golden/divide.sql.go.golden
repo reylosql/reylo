@@ -8,7 +8,7 @@ import (
 	"fmt"
 )
 
-const divideSQL = `select cast(? / ? as double) as quotient /*?*/`
+const divideSQL = `select cast(? / ? as double) as quotient`
 
 // DivideQuery is the statement in divide.sql, with its parameters.
 type DivideQuery struct {
@@ -23,7 +23,12 @@ type DivideRow struct {
 
 // Run runs the statement and returns its one row.
 func (q DivideQuery) Run(ctx context.Context, db DBTX) (DivideRow, error) {
-	rows, err := db.QueryContext(ctx, divideSQL, q.A, q.B)
+	stmt, err := db.PrepareContext(ctx, divideSQL)
+	if err != nil {
+		return DivideRow{}, err
+	}
+	defer stmt.Close()
+	rows, err := stmt.QueryContext(ctx, q.A, q.B)
 	if err != nil {
 		return DivideRow{}, err
 	}
