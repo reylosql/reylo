@@ -1,0 +1,19 @@
+row.sql: one (row: { status: text(¬NUL, 'open' | 'shipped' | 'lost'), note?: text(¬NUL)? }) -> { id: int4, status: text(¬NUL, 'open' | 'shipped' | 'lost') }
+rows.sql: none (rows: ({ status: text(¬NUL, 'open' | 'shipped' | 'lost'), kind?: text(¬NUL, 'web' | 'shop')?, tags?: text(¬NUL, 'gift' | 'rush')[]?, code?: varchar(≤4, ¬NUL, 'a' | 'bb')?, felt?: public.mood('sad' | 'ok')?, n?: int4?, note?: text(¬NUL)? })[]) -> {  }
+rows_beside_read.sql: none (rows: ({ status: text(¬NUL) })[]) -> {  }
+rows_beside_text.sql: none (rows: ({ status: text(¬NUL, 'open' | 'shipped' | 'lost'), kind?: text(¬NUL, 'web' | 'shop')? })[]) -> {  }
+rows_no_value.sql: many (rows: unknown) -> {  } !! reylo3: The parameter :rows is written to orders.kind and archive.kind, and no string passes all their checks: write each from a parameter of its own.
+rows_optional.sql: none (rows: ({ id: int4, status?: text(¬NUL, 'open' | 'shipped' | 'lost') })[]) -> {  }
+rows_read.sql: none (rows: ({ status: text(¬NUL) })[]) -> {  }
+rows_two_lists.sql: none (rows: ({ status: text(¬NUL, 'shipped' | 'lost') })[]) -> {  }
+rows_update.sql: none (rows: ({ id: int4, status: text(¬NUL) })[]) -> {  }
+selected.sql: none (status: text(¬NUL, 'open' | 'shipped' | 'lost'), kind: text(¬NUL, 'web' | 'shop')?) -> {  }
+selected_cast.sql: none (status: text(¬NUL)) -> {  }
+selected_tested.sql: none (status: text(¬NUL)) -> {  }
+selected_twice.sql: none (status: text(¬NUL)?) -> {  }
+selected_two_lists.sql: none (status: text(¬NUL, 'shipped' | 'lost')) -> {  }
+selected_unless.sql: none (status: text(¬NUL, 'open' | 'shipped' | 'lost'), id: int4) -> {  }
+updated_unless_same.sql: none (status: text(¬NUL, 'open' | 'shipped' | 'lost'), id: int4) -> {  }
+values_beside_text.sql: none (status: text(¬NUL, 'open' | 'shipped' | 'lost')) -> {  }
+values_no_value.sql: many (kind: unknown) -> {  } !! reylo3: The parameter :kind is written to orders.kind and archive.kind, and no string passes all their checks: write each from a parameter of its own.
+values_two_lists.sql: none (status: text(¬NUL, 'shipped' | 'lost')) -> {  }

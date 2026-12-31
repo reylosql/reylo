@@ -236,13 +236,27 @@ test("each type is checked alike in both as a structured parameter's member and 
   }
 });
 
-test("a parameter's module leaves out the schema its column's CHECK gives its type, which nothing reads at run time", async () => {
+test("a parameter's module leaves out the schema or the list its column's CHECK gives its type, which nothing reads at run time", async () => {
   const json = checked({ type: "object", properties: { status: { enum: ["open"] } } });
-  const params: Param[] = [{ name: "doc", type: json, cast: "json" }, { name: "row", type: record([field("v", json)]), members: [{ written: "json" }] }, { name: "rows", type: array(record([field("v", json)]), false), members: [{ written: "json" }] }];
+  const row = (type: EngineType, written: string): Param[] => [{ name: `row_${written}`, type: record([field("v", type)]), members: [{ written }] }, { name: `rows_${written}`, type: array(record([field("v", type)]), false), members: [{ written }] }];
   for (const dialect of ["postgres", "mysql"] as const) {
+    const params: Param[] = [{ name: "doc", type: json, cast: "json" }, ...row(json, "json")];
     assert.doesNotMatch((await imported(inputOf({ dialect, columns: [], params }))).code, /status/);
     await agree({ dialect, columns: [], params });
   }
+  // A list of one, of several, and of an array's elements. Any text goes to the database, whose CHECK refuses it.
+  const listed = (text: EngineType) => [["open"], ["open", "shipped"]].map((values) => ({ kind: values.length === 1 ? "literal" : "enum", type: text, values: values.map((value) => ({ value })) }) as EngineType);
+  for (const [dialect, text] of [["postgres", pg("text")], ["sqlite", lite("text")]] as const) {
+    const params = listed(text).flatMap((type, i) => row(type, `text_${i}`));
+    if (dialect === "postgres") params.push(...row(array(listed(text)[1]!, false), "text[]"));
+    const { code, query } = await imported(inputOf({ dialect, columns: [], params }));
+    assert.doesNotMatch(code, /shipped|checkLabel/);
+    assert.ok(query);
+    await agree({ dialect, columns: [], params });
+  }
+  // An enum type's labels are the type's own, and stay checked.
+  const mood = { kind: "enum", type: pg("text"), values: [{ value: "sad" }, { value: "ok" }], label: "mood" } as EngineType;
+  assert.match((await imported(inputOf({ dialect: "postgres", columns: [], params: row(mood, "mood") }))).code, /checkLabel/);
 });
 
 test("each union of JSON alternatives is read alike in both, key by key and position by position", async () => {

@@ -1,0 +1,4 @@
+rows_beside_read.sql: CHECK constraint failed: status in ('open', 'shipped', 'lost')
+rows_guarded.sql: CHECK constraint failed: status in ('open', 'shipped')
+rows_read.sql: CHECK constraint failed: status in ('open', 'shipped', 'lost')
+values_no_value.sql: CHECK constraint failed: first in ('x', 'y', 'z')

@@ -462,7 +462,7 @@ async fn main() -> Result<(), sqlx::Error> {
     let added_posts = insert_posts::Query {
         posts: vec![
             insert_posts::Post { author_id: 10, title: "defaulted".into(), tags: None, status: None },
-            insert_posts::Post { author_id: 10, title: "explicit".into(), tags: Some(vec![]), status: Some("published".into()) },
+            insert_posts::Post { author_id: 10, title: "explicit".into(), tags: Some(vec![]), status: Some(insert_posts::Status::Published) },
             insert_posts::Post { author_id: 11, title: "tagged".into(), tags: Some(vec![Some("rust".into()), None]), status: None },
         ],
     }

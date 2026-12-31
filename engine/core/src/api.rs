@@ -243,8 +243,8 @@ pub struct Param {
     /// nothing else: what its type is limited to once every use is read ([`crate::uses`]).
     #[serde(skip)]
     pub compared: Option<Vec<crate::literal::Literal>>,
-    /// The JSON column the parameter is written to whole (`orders.details`), or the table its rows are
-    /// inserted into, whose checks its type takes where each of its uses is such a write
+    /// The JSON or text column the parameter is written to whole (`orders.details`), or the table its rows
+    /// are inserted into, whose checks its type takes where each of its uses is such a write
     /// ([`crate::uses`]).
     #[serde(skip)]
     pub stored: Option<String>,
