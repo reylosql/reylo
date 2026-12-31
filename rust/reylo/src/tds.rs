@@ -294,8 +294,8 @@ fn encoded(encoding: &'static encoding_rs::Encoding, text: &str) -> Option<usize
         return None;
     }
     let private: fn(u16) -> bool = match encoding.name() {
-        "GBK" => |pair| matches!(pair, 0xA8BC | 0xA8BF | 0xA989..=0xA995 | 0xFE50..),
-        "Big5" => |pair| matches!(pair, 0xC6A1..=0xC8FE | 0xFA40..),
+        "GBK" => |pair| matches!(pair, 0xA6D9..=0xA6DF | 0xA6EC | 0xA6ED | 0xA6F3 | 0xA8BC | 0xA8BF | 0xA989..=0xA995 | 0xFE50..),
+        "Big5" => |pair| matches!(pair, 0xA3C0..=0xA3E0 | 0xC6A1..=0xC8FE | 0xF9FE..),
         _ => return Some(bytes.len()),
     };
     let mut at = 0;
