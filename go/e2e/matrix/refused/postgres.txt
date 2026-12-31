@@ -78,5 +78,5 @@ plain | numeric | 12345678901234567890.0123456789 | any array column compared co
 plain | numeric | 1e130 | any array column compared composite composites json jsonlist jsonrow jsonvalue nullable nulls row rows rowscomposites
 plain | numeric | 99999999999999999999999999999999999999 | any array column compared composite composites json jsonlist jsonrow jsonvalue nullable nulls row rows rowscomposites
 plain | price | 12345678901234567890.123 | any array column compared composite composites json jsonlist jsonrow jsonvalue nulls row rows rowscomposites
-plain | reals | * | any array column(write) composite composites empty json jsonrow jsonvalue(as JSON) nullable(write) nulls rows rowscomposites
+plain | reals | * | any array composite composites empty json jsonrow jsonvalue(as JSON) nulls rows rowscomposites
 plain | regclass | pg_class | any(another type) compared(another type)

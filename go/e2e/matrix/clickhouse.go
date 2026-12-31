@@ -180,7 +180,16 @@ func clickhouseOwn(c Case, v reflect.Value, text func(string) (string, error)) e
 		return nil
 	}
 	column, own := "toString(tuple(v))", fmt.Sprint(v)
-	if x, ok := v.Interface().(time.Time); ok {
+	x, ok := v.Interface().(time.Time)
+	if strings.HasPrefix(c.Type, "DateTime") && !ok {
+		// Its text in ISO 8601, in UTC.
+		at, err := time.Parse("2006-01-02T15:04:05Z", own)
+		if err != nil {
+			return err
+		}
+		x, ok = at, true
+	}
+	if ok {
 		own = x.Format(time.DateOnly)
 		if strings.HasPrefix(c.Type, "DateTime") {
 			// No text of the server's but one in UTC says the second before 1970 right.
