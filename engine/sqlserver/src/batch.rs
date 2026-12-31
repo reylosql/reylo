@@ -22,7 +22,7 @@
 
 use std::any::TypeId;
 
-use sqlparser::ast::{ConditionalStatements, DataType, GranteesType, OutputClause, Query, SelectItem, Set, SetSessionParamKind, Statement, TransactionModifier};
+use sqlparser::ast::{ConditionalStatements, DataType, Expr, GranteesType, OutputClause, Query, SelectItem, Set, SetSessionParamKind, Statement, TransactionModifier, Value};
 use sqlparser::dialect::{Dialect, MsSqlDialect};
 use sqlparser::keywords::Keyword;
 use sqlparser::parser::{Parser, ParserError, ParserOptions};
@@ -163,8 +163,8 @@ impl Dialect for TSql {
 /// The batch's statements, as T-SQL takes them, with or without a `;` after each. sqlparser 0.63
 /// reads that at a batch's top level alone: it stops for a `;` after each statement of a block
 /// (`begin … end`, a `while`'s body), and reads a `return` with no value as returning the statement
-/// after it. T-SQL wants neither, so the engine puts a `;` after such a `return`, and where the
-/// parser stops for one after a statement it has read whole. A column named with its table's schema is
+/// after it. T-SQL wants neither, so the engine puts a `;` after such a `return`, and a `throw`, and where
+/// the parser stops for one after a statement it has read whole. A column named with its table's schema is
 /// read by the table's name alone ([`crate::qualified_names`]).
 pub fn parse(sql: &str) -> Option<Vec<Statement>> {
     let dialect = TSql;
@@ -173,7 +173,7 @@ pub fn parse(sql: &str) -> Option<Vec<Statement>> {
     drop_hints(&mut tokens);
     openjson_paths(&mut tokens);
     hex_literals(&mut tokens);
-    end_bare_returns(&mut tokens);
+    end_bare_statements(&mut tokens);
     // Each try that stops for a `;` adds one, before a token that had none, so the tries are bounded.
     for _ in 0..=tokens.len() {
         let mut options = ParserOptions::new();
@@ -294,16 +294,29 @@ fn hex_literals(tokens: &mut [TokenWithSpan]) {
     }
 }
 
-/// A `;` after each `return` that a statement follows, which returns no value.
-fn end_bare_returns(tokens: &mut Vec<TokenWithSpan>) {
+/// A `;` after each `return` that a statement follows, which returns no value, and after each `throw` with none.
+///
+/// Where no `;` ends the statement before it, SQL Server takes a `throw` for a name, as a transaction's in
+/// `rollback transaction throw`, and raises nothing: that one is read as a statement that doesn't either.
+fn end_bare_statements(tokens: &mut Vec<TokenWithSpan>) {
     let word = |t: &Token, of: &[Keyword]| matches!(t, Token::Word(w) if w.quote_style.is_none() && of.contains(&w.keyword));
+    // The last token before this one that is no space or comment.
+    let mut before: Option<Token> = None;
     let mut i = 0;
     while i < tokens.len() {
-        if word(&tokens[i].token, &[Keyword::RETURN]) {
-            let next = tokens[i + 1..].iter().find(|t| !matches!(t.token, Token::Whitespace(_)));
-            if next.is_some_and(|t| word(&t.token, STATEMENT_WORDS)) {
+        let next = tokens[i + 1..].iter().map(|t| &t.token).find(|t| !matches!(t, Token::Whitespace(_)));
+        if word(&tokens[i].token, &[Keyword::RETURN]) && next.is_some_and(|t| word(t, STATEMENT_WORDS)) {
+            tokens.insert(i + 1, TokenWithSpan::wrap(Token::SemiColon));
+        } else if word(&tokens[i].token, &[Keyword::THROW]) && next.is_none_or(|t| *t == Token::SemiColon || word(t, &[Keyword::END])) {
+            if before.as_ref().is_none_or(|t| *t == Token::SemiColon || word(t, &[Keyword::CATCH, Keyword::BEGIN, Keyword::ELSE])) {
                 tokens.insert(i + 1, TokenWithSpan::wrap(Token::SemiColon));
+            } else {
+                let silent = [Token::make_keyword("PRINT"), Token::SingleQuotedString(String::new()), Token::SemiColon];
+                tokens.splice(i..=i, silent.map(TokenWithSpan::wrap));
             }
+        }
+        if !matches!(tokens[i].token, Token::Whitespace(_)) {
+            before = Some(tokens[i].token.clone());
         }
         i += 1;
     }
@@ -360,10 +373,11 @@ pub fn read(statements: &[Statement]) -> Read<'_> {
 /// The statements' result statements, into `w`, and the most result sets a run of them may return.
 fn visit<'a>(statements: &'a [Statement], conditional: bool, w: &mut Walk<'a>) -> usize {
     let mut per_run = 0;
+    let statements = lifted(statements);
     // sqlparser reads a `begin try` and its `end try` as statements beside those between them. Whether each open one's
     // may go unrun with no error.
     let mut open: Vec<bool> = Vec::new();
-    for (i, statement) in statements.iter().enumerate() {
+    for (i, statement) in statements.iter().copied().enumerate() {
         let before = w.results.len();
         let conditional = conditional || open.contains(&true);
         match statement {
@@ -375,12 +389,10 @@ fn visit<'a>(statements: &'a [Statement], conditional: bool, w: &mut Walk<'a>) -
                 per_run += most;
             }
             Statement::While(l) => {
-                let (body, after) = loop_body(&l.while_block.conditional_statements);
-                if visit(body, true, w) > 0 {
+                if visit(loop_body(&l.while_block.conditional_statements).0, true, w) > 0 {
                     // A loop that makes rows makes them again on its next turn.
                     per_run += 2;
                 }
-                per_run += visit(after, conditional, w);
             }
             Statement::StartTransaction { modifier: Some(TransactionModifier::Try), .. } => open.push(!rethrows(&statements[i + 1..])),
             Statement::StartTransaction { modifier: Some(TransactionModifier::Catch), .. } => open.push(true),
@@ -435,10 +447,24 @@ fn visit<'a>(statements: &'a [Statement], conditional: bool, w: &mut Walk<'a>) -
     per_run
 }
 
-/// Whether the `catch` of the `try` that `rest` starts inside raises an error whenever it runs, by a `throw` of its own.
-fn rethrows(rest: &[Statement]) -> bool {
+/// The statements in the order they stand, those sqlparser reads into a `while` past its one statement beside it.
+fn lifted(statements: &[Statement]) -> Vec<&Statement> {
+    let mut out = Vec::new();
+    for statement in statements {
+        out.push(statement);
+        if let Statement::While(l) = statement {
+            out.extend(lifted(loop_body(&l.while_block.conditional_statements).1));
+        }
+    }
+    out
+}
+
+/// Whether the `catch` of the `try` that `rest` starts inside raises an error whenever it runs, by a `throw` of its own
+/// or a `raiserror` of a severity written as one that is an error.
+fn rethrows(rest: &[&Statement]) -> bool {
+    let error = |severity: &Expr| matches!(severity, Expr::Value(v) if matches!(&v.value, Value::Number(n, _) if n.parse().is_ok_and(|n: u8| n > 10)));
     let (mut depth, mut caught) = (1, false);
-    for statement in rest {
+    for statement in rest.iter().copied() {
         match statement {
             Statement::StartTransaction { modifier: Some(TransactionModifier::Try | TransactionModifier::Catch), .. } => {
                 caught |= depth == 0;
@@ -446,6 +472,7 @@ fn rethrows(rest: &[Statement]) -> bool {
             }
             Statement::Commit { end: true, modifier: Some(_), .. } if depth > 0 => depth -= 1,
             Statement::Throw(_) if caught && depth == 1 => return true,
+            Statement::RaisError { severity, .. } if caught && depth == 1 && error(severity) => return true,
             _ if caught && (depth == 0 || flatten(std::slice::from_ref(statement)).iter().any(|s| matches!(s, Statement::Return(_)))) => return false,
             _ => {}
         }
@@ -554,6 +581,24 @@ mod tests {
         assert_eq!(sure("begin try update t set a = 1 output inserted.a end try begin catch if @f = 1 throw; end catch"), [false]);
         assert_eq!(sure("begin try update t set a = 1 output inserted.a end try begin catch if @f = 1 return; throw; end catch"), [false]);
         assert_eq!(sure("begin try begin try select 1 as a end try begin catch throw; end catch end try begin catch print 'no' end catch"), [false]);
+        // SQL Server takes a `throw` for the transaction's or the column's name where no `;` is before it.
+        for (catch, raises) in [
+            ("throw", true),
+            ("throw 50000, 'no', 1", true),
+            ("rollback transaction throw;", false),
+            ("select @m = error_message() throw;", false),
+            ("print 'no'; throw", true),
+            ("raiserror('no', 16, 1);", true),
+            ("raiserror('no', 10, 1);", false),
+            ("declare @s int = error_severity(); raiserror('no', @s, 1);", false),
+            ("while @@trancount > 0 rollback; throw;", true),
+        ] {
+            assert_eq!(sure(&format!("begin try update t set a = 1 output inserted.a end try begin catch {catch} end catch")), [raises], "{catch}");
+        }
+        // A loop of one statement ends before the `try` after it.
+        let nested = "begin try while @n < 3 set @n = @n + 1 begin try insert into log (n) values (@n) end try begin catch print 'no' end catch; update t set a = 1 output inserted.a end try begin catch print 'no' end catch";
+        assert_eq!(sure(nested), [false]);
+        assert_eq!(sure("while @n < 3 set @n = @n + 1 begin try update t set a = 1 output inserted.a end try begin catch throw; end catch"), [true]);
         assert_eq!(sure("begin try print 'x' end try begin catch print 'no' end catch; select 1 as a"), [true]);
         // An option the rules rest on, turned off, stops them reading the statement.
         assert_eq!(results("set ansi_warnings off; select n + 1 as m from t")[0].2, false);

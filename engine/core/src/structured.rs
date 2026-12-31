@@ -2215,10 +2215,10 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
                     p.ty = integer;
                 }
                 // Nor does it say what a decimal or a time is cast to, and MariaDB's says nothing.
-                // A window frame's bound is the bare placeholder, of the type written.
+                // A window frame's bound is the bare placeholder, of the type written, whose `float` is a DOUBLE.
                 let to = match &cast.around {
                     Some((_, after)) => after.rsplit_once(" AS ").and_then(|(_, to)| to.strip_suffix(')')),
-                    None => Some(cast.written.as_str()),
+                    None => Some(cast.written.as_str()).filter(|written| *written != "float"),
                 };
                 if let Some(ty) = to.filter(|_| dialect == Dialect::Mysql).and_then(|to| declared(to, false)) {
                     p.ty = ty;
