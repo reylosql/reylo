@@ -128,10 +128,11 @@ echo 'fn main() {}' > "$work/tokio-with-an-enum/build.rs"
 
 # In the directory of a workspace it is no member of, as a vendored crate is, and takes its dependencies from, as one
 # of a workspace whose other members weren't copied does.
+vendor="$(mktemp -d)" # Out of this checkout, which Cargo would take for its workspace.
+trap 'rm -rf "$vendor"' EXIT
 crate a-package-of-another-workspace "[dependencies]
-store = { path = \"../../rust-drivers-vendor/store\" }" 'pub use store::run;'
-vendor="$(dirname "$work")/rust-drivers-vendor"
-rm -rf "$vendor" && mkdir -p "$vendor/store/src" "$vendor/store/reylo/migrations"
+store = { path = \"$vendor/store\" }" 'pub use store::run;'
+mkdir -p "$vendor/store/src" "$vendor/store/reylo/migrations"
 printf '[workspace]\nmembers = ["not-copied"]\n\n[workspace.dependencies]\nreylo = { %s, features = ["tokio_postgres_0_7"] }\n%s\n' "$reylo" "$tokio" > "$vendor/Cargo.toml"
 printf '[package]\nname = "store"\nversion = "0.0.0"\nedition = "2021"\n\n[dependencies]\nreylo.workspace = true\ntokio-postgres.workspace = true\n' > "$vendor/store/Cargo.toml"
 echo "$on_tokio" > "$vendor/store/src/lib.rs"
@@ -174,7 +175,7 @@ compiles() { IFS=,; workspace "${members[*]}"; unset IFS; }
 compiles
 cd "$work"
 psql "$DATABASE_URL" -qc "drop type if exists driver_mood" -c "create type driver_mood as enum ('ok', 'sad')"
-trap 'psql "$DATABASE_URL" -qc "drop type if exists driver_mood"' EXIT
+trap 'rm -rf "$vendor"; psql "$DATABASE_URL" -qc "drop type if exists driver_mood"' EXIT
 cargo check --quiet --workspace --all-targets
 # Alone, one that leaves the default features on has both in its build as well, and one that doesn't has its own.
 for alone in tokio-beside-the-defaults tokio-on-some-targets tokio-alone sqlx-of-reylos-own; do cargo check --quiet -p "$alone"; done
