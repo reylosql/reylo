@@ -56,7 +56,7 @@ mod taxed {}
 /// One a call hides, and one of a `money` column.
 #[sql(
     "select cast(round(cast(@amount as decimal(18, 2)) * isnull(@rate, 1.0), 2) as decimal(18, 2)) as called,
-            cast(round(cast(@amount as money) * @share, 2) as decimal(18, 2)) as of_money"
+            cast(round(cast(@fee as money) * @share, 2) as decimal(18, 2)) as of_money"
 )]
 mod shared {}
 
@@ -136,7 +136,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let month = taxed::Query { amount: decimal("1234567.89"), rate: decimal("1"), qty: 1, apr: decimal("0.05") }.run(&mut client).await?.month;
     assert_eq!(month, Some(decimal("5144.03")));
     for (amount, rate, share, called, of_money) in [("146.34", "1.08347", "1", "158.55", "146.34"), ("2124.64", "1", "0.639", "2124.64", "1357.64")] {
-        let shared = shared::Query { amount: decimal(amount), rate: decimal(rate), share: decimal(share) }.run(&mut client).await?;
+        let shared = shared::Query { amount: decimal(amount), fee: decimal(amount), rate: decimal(rate), share: decimal(share) }.run(&mut client).await?;
         assert_eq!((shared.called, shared.of_money), (Some(decimal(called)), Some(decimal(of_money))), "{amount}");
     }
 
