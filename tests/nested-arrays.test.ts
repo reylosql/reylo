@@ -85,8 +85,8 @@ test("an array column inside JSON a statement builds is typed at any depth under
 test("an array of a domain over an array type holds whole arrays: one dimension at each level by default, any depth at both under allow_nested_arrays", () => {
   // `create domain ints as int4[]; create table d (x ints[] not null)`.
   const int4 = { kind: "integer", bits: 32, label: "int4" };
-  const ints = { kind: "array", label: "public._ints", element: { nullable: true, type: { kind: "array", label: "public.ints", element: { nullable: true, type: int4 } } } };
-  const whole = { ...analysis, columns: [{ name: "x", nullable: false, type: ints }], domains: { "public.ints": "_int4" } } as unknown as Analysis;
+  const ints = { kind: "array", label: "public._ints", element: { nullable: true, type: { kind: "array", label: "_int4", element: { nullable: true, type: int4 } } } };
+  const whole = { ...analysis, columns: [{ name: "x", nullable: false, type: ints }] } as unknown as Analysis;
   assert.match(moduleTypes("", whole, "postgres", undefined).row, /x: \(\(number \| null\)\[\] \| null\)\[\]/);
   assert.match(moduleTypes("", whole, "postgres", undefined, { allowNestedArrays: true }).row, /x: NestedArray<NestedArray<number \| null> \| null>/);
   // A parameter writes each whole array as one element, so the level outside them is one dimension.

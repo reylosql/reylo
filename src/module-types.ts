@@ -8,7 +8,7 @@ import { DIAGNOSTIC, untypedBy } from "./engine-core.ts";
 import { docComment } from "./doc-comment.ts";
 import { NO_PARAMS, UNTYPED } from "./query-module.ts";
 import type { Codecs } from "./codecs.ts";
-import { analysisWithBases, analysisWithNestedArrays } from "./engine-type.ts";
+import { analysisWithNestedArrays } from "./engine-type.ts";
 import { ident, idType, lastOfEachName, orNull, renderParamType, renderType } from "./render.ts";
 
 type Placeholder = Lexed["placeholders"][number];
@@ -176,8 +176,7 @@ function paramSlotType(q: Analysis["params"][number], dialect: Dialect, codecs: 
  * project's own file, which may be `.reylo.yml` or another path REYLO_CONFIG names.
  */
 export function moduleTypes(sql: string, written: Analysis, dialect: Dialect, lexed: Pick<Lexed, "params" | "placeholders"> | undefined, { strictParams = true, codecs = {}, allowNestedArrays = false, brandIds = true }: ModuleOptions = {}, projectFile = ".reylo.yaml"): ModuleTypes {
-  const based = analysisWithBases(written);
-  const analysis = allowNestedArrays && dialect === "postgres" ? analysisWithNestedArrays(based) : based;
+  const analysis = allowNestedArrays && dialect === "postgres" ? analysisWithNestedArrays(written) : written;
   // On MySQL, the names and places are the ones the analysis read (`placeholdersOf`).
   const names = dialect === "mysql" ? analysis.params.map((q) => q.name) : (lexed?.params ?? []);
   const placeholders = placeholdersOf(analysis, dialect, lexed);

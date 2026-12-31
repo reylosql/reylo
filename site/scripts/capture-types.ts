@@ -34,7 +34,6 @@ import { docComment, leadingComment, statementAfter } from '../../src/doc-commen
 import { moduleTypes } from '../../src/module-types.ts';
 import { queryModule } from '../../src/query-module.ts';
 import type { Analysis } from '../../src/engine.ts';
-import { analysisWithBases } from '../../src/engine-type.ts';
 import { descriptor } from '../../src/descriptor.ts';
 import { captureNative, capturedNative, collectFiles, plan, isStatement, DIALECT_NAME, SCHEMA_FILE, type Block, type Dialect, type Modules } from '../lib/remark-mapper.ts';
 import { EngineCore } from '../../src/engine-core.ts';
@@ -106,10 +105,10 @@ async function render(session: Session, source: string, written: string, sql: st
   } catch {}
   const outcome = await session.analyze(sql);
   if (!outcome.ok) return { error: outcome.message };
-  const analysis = analysisWithBases(outcome.analysis);
+  const { analysis } = outcome;
   const dialect = project.dialect;
   if (dialect === 'postgres' && analysis.kind === undefined) return { error: 'the statement is empty' };
-  const types = moduleTypes(sql, outcome.analysis, dialect, lexed, { strictParams: strict });
+  const types = moduleTypes(sql, analysis, dialect, lexed, { strictParams: strict });
   if (types.diagnostics.length) return { error: types.diagnostics.map((d) => d.message).join('; ') };
   const leading = leadingComment(written, dialect);
   const compiled = analysis.rewritten.sql.trimEnd();

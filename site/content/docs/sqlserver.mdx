@@ -249,7 +249,7 @@ from orders
 where placed_at >= @since
 ```
 
-Pass a date or time in the same format. Comparisons keep up to seven fractional digits. SQL Server rounds a write to its column's precision. A `datetimeoffset` parameter takes its offset or `Z`, and works today. Reading `datetimeoffset` columns waits on tedious exposing the offset ([tediousjs/tedious#1840](https://github.com/tediousjs/tedious/pull/1840)). Until it ships, `.run()` throws on them.
+Pass a date or time in the same format. Comparisons keep up to seven fractional digits. A parameter that shares its type with a `datetime` column, as in `coalesce(@at, placed)`, keeps only the digits that type has. SQL Server rounds a write to its column's precision. A `datetimeoffset` parameter takes its offset or `Z`, and works today. Reading `datetimeoffset` columns waits on tedious exposing the offset ([tediousjs/tedious#1840](https://github.com/tediousjs/tedious/pull/1840)). Until it ships, `.run()` throws on them.
 
 ## Nullability
 

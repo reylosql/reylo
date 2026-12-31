@@ -9,7 +9,7 @@ pub mod orders {}
 /// Named as a parameter is, which goes by its own name still.
 pub struct UserId(pub i32);
 
-#[reylo::sql("select id, total from orders where user_id = @UserId")]
+#[reylo::sql("; select id, total from orders where user_id = @UserId")]
 mod by_user {}
 
 pub async fn run(client: &mut Db) -> Result<(), Box<dyn std::error::Error>> {

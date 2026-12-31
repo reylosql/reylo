@@ -10,4 +10,4 @@ not_valid.sql: many () -> { legacy: text(¬NUL)? }
 padded.sql: many () -> { c: bpchar(=3, ¬NUL)? }
 union.sql: many () -> { status: text(¬NUL, 'active' | 'banned' | 'other') }
 write_cast_params.sql: one (id: int4, status: text(¬NUL), tier: varchar(¬NUL)) -> { id: int4 }
-write_params.sql: one (id: int4, status: text(¬NUL, 'active' | 'banned'), tier: varchar(≤10, ¬NUL, 'free' | 'pro')?, m: public.mood(¬NUL, 'ok' | 'sad')?, legacy: text(¬NUL)?, new_status: text(¬NUL, 'active' | 'banned')) -> { status: text(¬NUL, 'active' | 'banned') }
+write_params.sql: one (id: int4, status: text(¬NUL, 'active' | 'banned'), tier: varchar(≤10, ¬NUL, 'free' | 'pro')?, m: text(¬NUL, 'ok' | 'sad')?, legacy: text(¬NUL)?, new_status: text(¬NUL, 'active' | 'banned')) -> { status: text(¬NUL, 'active' | 'banned') }

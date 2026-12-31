@@ -8,8 +8,7 @@ use reylo_engine_core::schema::{nullable, postgres_text_in_json};
 use reylo_engine_core::types::{IntegerType, Kind, Slot, Type};
 use serde_json::{json, Map, Value};
 
-/// The JSON Schema of the JSON `dialect` writes for a document `value` was written into. A domain is
-/// written as its base, whose name the rules key on ([`Type::renamed`]).
+/// The JSON Schema of the JSON `dialect` writes for a document `value` was written into.
 pub(crate) fn written(value: &Slot, dialect: Dialect) -> Value {
     let schema = of(&value.ty, dialect);
     if value.nullable { nullable(schema) } else { schema }

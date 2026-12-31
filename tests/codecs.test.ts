@@ -6,7 +6,6 @@ import { dirname, join } from "node:path";
 import { DatabaseSync } from "node:sqlite";
 import { Session } from "../src/analyze.ts";
 import { sqlModule } from "../src/loader.ts";
-import { analysisWithBases } from "../src/engine-type.ts";
 import { spawnSync } from "node:child_process";
 import { Decimal } from "decimal.js";
 import { BigNumber } from "bignumber.js";
@@ -459,7 +458,7 @@ test("a Postgres analysis gives each column of a family its codec, and none to a
   const plans = async (sql: string) => {
     const outcome = await session.analyze(sql);
     assert.ok(outcome.ok, sql);
-    return analysisWithBases(outcome.analysis).columns.map((c) => planOf(c.type, "postgres", every) ?? null);
+    return outcome.analysis.columns.map((c) => planOf(c.type, "postgres", every) ?? null);
   };
   try {
     assert.deepEqual(await plans("select id, price, ratio, at, t, tz, took, data, tags, price * 2 as doubled, fee from items"), [null, "decimal:number", "decimal:number", "instant", "time", null, "duration", "bytes:string", null, "decimal:number", "decimal:number"]);

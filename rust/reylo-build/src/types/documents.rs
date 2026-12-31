@@ -300,7 +300,6 @@ impl Types {
     /// stand there: the widest number, and the text itself where several types write text. Where no one
     /// type does, the place is any JSON.
     fn one_of(&mut self, members: &[Type], t: &Type, place: &Place) -> syn::Result<Shape> {
-        let members: Vec<Type> = members.iter().map(|m| self.based(m).into_owned()).collect();
         if let Some(lists) = members.iter().map(|m| self.positions(m)).collect::<Option<Vec<_>>>() {
             // Lists of as many positions keep each one's own.
             let width = lists[0].len();
@@ -435,7 +434,7 @@ mod tests {
 
     /// The Rust type of a built document's value, what reads it, and the items the module gains.
     fn built(dialect: Dialect, options: Options, value: Slot) -> Result<(String, String, String), String> {
-        let mut types = Types::new(dialect, options, BTreeMap::new(), Span::call_site(), false);
+        let mut types = Types::new(dialect, options, Span::call_site(), false);
         let shape = types.column(&Type::json_of(value), false, "docs").map_err(|e| e.to_string())?;
         let finished = types.finish(&BTreeSet::new()).map_err(|e| e.to_string())?;
         let short = |t: TokenStream2| {
@@ -534,7 +533,7 @@ mod tests {
     #[test]
     fn a_composite_is_the_struct_its_column_is() {
         let address = |t: Type| object(&[("street", Type::string(), false), ("place", t, false)]).named("public.address");
-        let mut types = Types::new(Dialect::Postgres, Options::default(), BTreeMap::new(), Span::call_site(), false);
+        let mut types = Types::new(Dialect::Postgres, Options::default(), Span::call_site(), false);
         let column = types.column(&address(Type::integer(32)), false, "home").unwrap();
         for label in ["doc", "docs"] {
             let document = types.column(&Type::json_of(Slot::non_null(address(Type::integer(32)))), false, label).unwrap();
@@ -591,12 +590,12 @@ mod tests {
         if let Kind::Struct(s) = &mut left.kind {
             s.fields[0].nullable = true;
         }
-        let mut types = Types::new(Dialect::Postgres, options, BTreeMap::new(), Span::call_site(), false);
+        let mut types = Types::new(Dialect::Postgres, options, Span::call_site(), false);
         types.column(&users, false, "a").unwrap();
         types.column(&left, true, "b").unwrap();
         types.finish(&BTreeSet::new()).unwrap();
         // An object named as the reader's own parameters might be.
-        let mut types = Types::new(Dialect::Sqlite, options, BTreeMap::new(), Span::call_site(), false);
+        let mut types = Types::new(Dialect::Sqlite, options, Span::call_site(), false);
         types.column(&Type::json_of(Slot::non_null(object(&[("x", Type::integer(64), false)]))), false, "a").unwrap();
         let items = types.finish(&BTreeSet::new()).unwrap().items.iter().map(|i| i.to_string().replace(' ', "")).collect::<String>();
         assert!(items.contains("Objectfor") || items.contains("forA{"), "{items}");

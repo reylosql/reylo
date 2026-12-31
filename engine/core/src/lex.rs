@@ -537,8 +537,8 @@ pub fn body_end(sql: &str, dialect: Dialect, text: Option<MysqlText>) -> Option<
     (end < trimmed).then_some(end)
 }
 
-/// Where the query a leading `with` names its tables for starts, as a byte offset; none where the statement leads
-/// with no `with`, or does not lex. SQL Server takes a `with` only at the start of a statement, so a query written
+/// Where the query a leading `with` names its tables for starts, or the one leading semicolons stand before, as a
+/// byte offset; none where the statement leads with neither, or does not lex. SQL Server takes a `with` only at the start of a statement, so a query written
 /// around one that has it goes after it. Semicolons before it, as a T-SQL script's `;with` has, are its own.
 pub fn with_end(sql: &str, dialect: Dialect) -> Option<usize> {
     let lexed = lex_with(sql, dialect, Named::Dialect).ok()?;
@@ -555,11 +555,12 @@ pub fn with_end(sql: &str, dialect: Dialect) -> Option<usize> {
         rest.len() > word.len() && rest[..word.len()].eq_ignore_ascii_case(word.as_bytes()) && !(rest[word.len()].is_ascii_alphanumeric() || matches!(rest[word.len()], b'_' | b'$' | b'#' | b'@' | 0x80..))
     };
     let mut first = next(0);
+    let led = sql[first..].starts_with(';');
     while sql[first..].starts_with(';') {
         first = next(first + 1);
     }
     if !word(first, "with") {
-        return None;
+        return Some(first).filter(|first| led && *first < sql.len());
     }
     let mut depth = 0;
     for (at, c) in sql.char_indices().filter(|(at, c)| matches!(c, '(' | ')') && !lexed.opaque.iter().any(|&(start, end)| start <= *at && *at < end)) {
@@ -2071,6 +2072,7 @@ mod tests {
         assert_eq!(query("-- posts\nWITH a (n) AS (select (1)), [with (] (n) as (select ')') /* (then) */\nselect 1"), Some("select 1"));
         assert_eq!(query("with xmlnamespaces ('u' as ns), a as (select 1 as n) (select n from a) union all select 2"), Some("(select n from a) union all select 2"));
         assert_eq!(query(";with a as (select 1 as n) select n from a"), Some("select n from a"));
-        assert_eq!([query("select 1 as n"), query("with_total"), query("select * from t with (nolock)"), query("with a as (select 1"), query("")], [None; 5]);
+        assert_eq!(query("; -- posts\n;select 1 as n"), Some("select 1 as n"));
+        assert_eq!([query("select 1 as n"), query(";"), query("with_total"), query("select * from t with (nolock)"), query("with a as (select 1"), query("")], [None; 6]);
     }
 }

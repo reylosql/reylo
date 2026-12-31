@@ -1619,25 +1619,25 @@ fn text_qualified(m: &Member) -> bool {
 /// object into a row value by its keys, and passes over one the type has no field for, as where a migration
 /// renamed or dropped it since the statement was built. A statement that names each field is refused instead. A
 /// type's fields are named once.
-fn row_fields(found: &Found, columns: &[crate::api::Column], domains: &std::collections::BTreeMap<String, String>) -> Vec<String> {
-    fn add(of: String, ty: &Type, domains: &std::collections::BTreeMap<String, String>, seen: &mut std::collections::HashSet<Option<String>>, out: &mut Vec<String>) {
+fn row_fields(found: &Found, columns: &[crate::api::Column]) -> Vec<String> {
+    fn add(of: String, ty: &Type, seen: &mut std::collections::HashSet<Option<String>>, out: &mut Vec<String>) {
         match &ty.kind {
-            Kind::Struct(row) if ty.is_row_value(domains) && seen.insert(ty.label.clone()) => {
+            Kind::Struct(row) if ty.is_row_value() && seen.insert(ty.label.clone()) => {
                 for f in &row.fields {
                     let (field, before) = (format!("({of}.{})", quote(&f.name, Dialect::Postgres)), out.len());
-                    add(field.clone(), &f.ty, domains, seen, out);
+                    add(field.clone(), &f.ty, seen, out);
                     if out.len() == before {
                         out.push(field);
                     }
                 }
             }
-            Kind::Array(array) => add(format!("({of}[1])"), &array.element.ty, domains, seen, out),
+            Kind::Array(array) => add(format!("({of}[1])"), &array.element.ty, seen, out),
             _ => {}
         }
     }
     let (mut seen, mut out) = (std::collections::HashSet::new(), Vec::new());
     for (m, c) in found.members.iter().zip(columns).filter(|(m, _)| m.schema.is_none()) {
-        add(format!("(NULL::{})", m.ty), &c.ty, domains, &mut seen, &mut out);
+        add(format!("(NULL::{})", m.ty), &c.ty, &mut seen, &mut out);
     }
     out
 }
@@ -2154,7 +2154,7 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
     if dialect == Dialect::Postgres {
         for (f, (_, probe)) in found.iter_mut().zip(&probes) {
             if let Some(probe) = probe {
-                f.fields = row_fields(f, &probe.columns, &probe.domains);
+                f.fields = row_fields(f, &probe.columns);
             }
         }
     }
@@ -2307,11 +2307,6 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
         if probe.diagnostics.is_empty() {
             analysis.diagnostics.extend(check_table(f, sql, &members, table, dialect));
             analysis.diagnostics.extend(read_left_out(f, sql, table, &analysis.update_reads));
-        }
-        // The domains the members' types name, with their bases, as a parameter's own are: the run
-        // time reads a member by its base (an array of a domain over an array holds whole arrays).
-        for (domain, base) in &probe.domains {
-            analysis.domains.entry(domain.clone()).or_insert_with(|| base.clone());
         }
         if let Some(p) = analysis.params.iter_mut().find(|p| p.name == f.name) {
             p.members = members;

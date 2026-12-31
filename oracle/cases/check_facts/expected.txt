@@ -8,6 +8,6 @@ through_subquery.sql: many () -> { age: int4(0..150)?, slug: varchar(≤20, ¬NU
 through_view.sql: many () -> { age: int4?, price: numeric(10,2)?, slug: varchar(≤20, ¬NUL)? }
 unbound.sql: many () -> { maybe: int4(11..)?, either: int4?, flipped: int4?, beside: int4?, pct: int4(0..100)? }
 updated.sql: none (slug: varchar(≤20, ¬NUL, /^a/)?, code: text(¬NUL, /^[a-z]+$/)?, qty: int4(×5), id: int4) -> {  }
-whole_row.sql: many () -> { i: public.items{ id: int4, age: int4(0..150)?, qty: int4(×5), pos: int4(1..)?, small: int2?, price: numeric(10,2, 0..)?, rate: numeric(>0..<1)?, half: numeric(6,1, ×0.5)?, ratio: float8(0..1)?, code: text(¬NUL, /^[a-z]+$/)?, slug: varchar(≤20, ¬NUL, /^a/)?, name: text(¬NUL)?, note: text(¬NUL)?, pad: bpchar(=3, ¬NUL)?, maybe: int4(11..)?, either: int4?, flipped: int4?, beside: int4?, mail: public.email(≤255, ¬NUL, /@/)?, pct: public.percent(0..100)? } }
+whole_row.sql: many () -> { i: public.items{ id: int4, age: int4(0..150)?, qty: int4(×5), pos: int4(1..)?, small: int2?, price: numeric(10,2, 0..)?, rate: numeric(>0..<1)?, half: numeric(6,1, ×0.5)?, ratio: float8(0..1)?, code: text(¬NUL, /^[a-z]+$/)?, slug: varchar(≤20, ¬NUL, /^a/)?, name: text(¬NUL)?, note: text(¬NUL)?, pad: bpchar(=3, ¬NUL)?, maybe: int4(11..)?, either: int4?, flipped: int4?, beside: int4?, mail: varchar(≤255, ¬NUL, /@/)?, pct: int4(0..100)? } }
 written.sql: none (id: int4, age: int4(0..150)?, price: numeric(10,2, 0..)?) -> {  }
 written_cast.sql: none (id: int4, age: int4) -> {  }
