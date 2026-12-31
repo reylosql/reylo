@@ -699,7 +699,8 @@ pub(crate) fn json_sample(param: &Value) -> Option<String> {
     (param.get("members").is_some() || ty.schema().is_some()).then(|| sample(&ty).to_string())
 }
 
-/// A value a canonical schema admits, with no key and no element it may leave out.
+/// A value a canonical schema admits, with no key and no element it may leave out, but for a list of more
+/// elements than a sample is worth, which the database refuses.
 fn admitted(schema: &Value) -> Value {
     if let Some(first) = schema["enum"].as_array().and_then(|values| values.first()) {
         return first.clone();
@@ -715,7 +716,7 @@ fn admitted(schema: &Value) -> Value {
         }
         Some("array") => {
             let of = |at: usize| schema["prefixItems"].get(at).unwrap_or(&schema["items"]);
-            (0..schema["minItems"].as_u64().unwrap_or(0) as usize).map(|at| admitted(of(at))).collect()
+            (0..schema["minItems"].as_u64().unwrap_or(0).min(8) as usize).map(|at| admitted(of(at))).collect()
         }
         Some("string") if schema["format"] == "date-time" => Value::from("2026-01-01T00:00:00Z"),
         Some("string") => Value::from("a"),

@@ -13,6 +13,7 @@ replaced.sql: none (id: int, details: json { status: 'open' | 'shipped', n?: int
 replaced_set.sql: none (id: int, details: json { status: 'open' | 'shipped', n?: integer, *: any }) -> {  }
 row.sql: none (row: { details: json { status: 'open' | 'shipped', n?: integer, *: any }, state?: varchar(≤10)? }) -> {  }
 rows.sql: none (rows: ({ details: json { status: 'open' | 'shipped', n?: integer, *: any }, alt?: json?, counted?: json { count: int64, at?: string(date-time), status?: string, *: any }? })[]) -> {  }
+rows_admitting_null.sql: none (rows: ({ tags: json string[], maybe: json { a?: integer, *: any } })[]) -> {  }
 rows_own_schema.sql: none (rows: ({ details: json { status: 'open', *: any } })[]) -> {  }
 rows_read.sql: none (rows: ({ details: json })[]) -> {  }
 rows_upsert.sql: none (rows: ({ id: int, details: json { status: 'open' | 'shipped', n?: integer, *: any } })[]) -> {  }

@@ -2314,8 +2314,10 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
                     None => {
                         let ty = declared(&m.ty, f.table.is_some()).or_else(|| probe.columns.get(k).map(|c| c.ty.clone())).unwrap_or_else(Type::unknown);
                         let ty = if dialect == Dialect::Mysql { of_length(ty, &m.ty) } else { ty };
-                        let column = stored.params.iter().find(|p| p.name == alone(k));
-                        ty.with_document(column.and_then(|p| p.ty.schema()).as_ref())
+                        // A `not null` member takes no JSON null either, whatever its column's schema admits.
+                        let column = stored.params.iter().find(|p| p.name == alone(k)).and_then(|p| p.ty.schema());
+                        let column = if m.not_null { column.map(|schema| crate::schema_type::non_null(&schema)) } else { column };
+                        ty.with_document(column.as_ref())
                     }
                 },
                 nullable: !m.not_null,

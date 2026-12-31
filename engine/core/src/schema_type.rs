@@ -316,6 +316,11 @@ pub fn meet<'a>(schemas: impl IntoIterator<Item = &'a Value>) -> Value {
     emit(&schemas.into_iter().fold(Ty::any(), |ty, schema| ty.and(&read_any(schema, &[&REYLO]))))
 }
 
+/// The canonical schema of the values this one admits but for JSON's null.
+pub fn non_null(schema: &Value) -> Value {
+    meet([schema, &json!({ "type": ["object", "array", "string", "number", "boolean"] })])
+}
+
 /// [`type_schema`] of a schema given as text, as a CHECK carries it; `None` for text that is not
 /// JSON, or nests deeper than the engine reads.
 pub fn type_schema_text(text: &str, validator: &Validator) -> Option<Value> {
@@ -2403,6 +2408,10 @@ mod tests {
         }
         assert_eq!(meet([]), json!({}));
         assert_eq!(meet([&open, &ty(json!({"type": "array"}))]), json!(false));
+        // JSON's null alone is taken out, and nothing else is changed.
+        assert_eq!(non_null(&open), open);
+        assert_eq!(non_null(&ty(json!({"type": ["object", "null"], "properties": {"a": {"type": ["integer", "null"]}}}))), ty(json!({"type": "object", "properties": {"a": {"type": ["integer", "null"]}}})));
+        assert_eq!(non_null(&ty(json!({"enum": ["a", 1, null]}))), ty(json!({"enum": ["a", 1]})));
     }
 
     #[test]

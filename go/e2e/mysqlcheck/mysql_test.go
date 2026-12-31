@@ -135,7 +135,7 @@ func mysqlRun(t *testing.T, dsn string) {
 	}
 	var same bool
 	if err := db.QueryRowContext(ctx, "select a.payload = b.payload and a.payload = c.payload and a.payload = d.payload from events a, events b, events c, events d where a.id = 1 and b.id = 2 and c.id = 3 and d.id = 4").Scan(&same); err != nil || !same {
-		t.Fatalf("written back as %s (%v)", doc, err)
+		t.Fatalf("written back as %+v (%v)", doc, err)
 	}
 	// A date given in a zone east of UTC is its own day, not UTC's.
 	if _, err := db.ExecContext(ctx, `update users set born = '1990-05-01' where email = 'b@x'`); err != nil {
