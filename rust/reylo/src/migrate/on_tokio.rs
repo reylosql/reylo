@@ -52,8 +52,12 @@ impl Migrator {
     /// transaction.
     async fn on(&self, client: &mut Client, command: Command) -> Result<HostRun, Error> {
         let client = &*client;
-        let who = rows(client, &format!("select current_user as name, current_database() as database, {} as back", reylo_migrate::pg_settings())).await.map_err(|e| Error::of(failed(e)))?;
+        let who = rows(client, &format!("select current_user as name, current_database() as database, now() <> statement_timestamp() as inside, {} as back", reylo_migrate::pg_settings())).await.map_err(|e| Error::of(failed(e)))?;
         let who = who.first().ok_or_else(|| Error::new("reylo::tokio_postgres::migrate!(): the server didn't say which database this is".into()))?;
+        // A transaction the app began: the run's own `begin` and `commit` would end it.
+        if command == Command::Deploy && who.text("inside") == "t" {
+            return Err(Error::new("reylo::tokio_postgres::migrate!(): the client is in a transaction, which a run would commit with its own: end it first, or pass another client".into()));
+        }
         let options = self.0.options(format!("postgres://{}@/{}", who.text("name"), who.text("database")));
         let (asks, mut asked) = mpsc::channel::<Ask>(1);
         let unfinished = Unfinished(Some((client, who.text("back").into())));
