@@ -215,7 +215,7 @@ fn runs_on(named: Option<Driver>, dialect: Dialect, span: proc_macro2::Span) -> 
     match reylo_build::packages::own(krate).driver(krate, span.unwrap().local_file().as_deref(), &[manifest::Driver::Sqlx, manifest::Driver::TokioPostgres]) {
         Some(manifest::Driver::Sqlx) => Ok(Driver::Sqlx),
         Some(manifest::Driver::TokioPostgres) => Ok(Driver::TokioPostgres),
-        None => Err(syn::Error::new(span, "this crate has sqlx and tokio-postgres: name the one this query runs on, reylo::sqlx::query! or reylo::tokio_postgres::query!, or #[reylo::sqlx::sql] or #[reylo::tokio_postgres::sql]")),
+        None => Err(syn::Error::new(span, "this crate's Cargo.toml doesn't say whether this query runs on sqlx or tokio-postgres: name the one it does, reylo::sqlx::query! or reylo::tokio_postgres::query!, or #[reylo::sqlx::sql] or #[reylo::tokio_postgres::sql]")),
     }
 }
 
@@ -420,10 +420,9 @@ fn expand_enum(project: &Arc<Found>, at: &LitStr, mut item: ItemEnum) -> syn::Re
 
     let ident = &item.ident;
     let trait_impl = reylo_build::enum_impl(ident, &type_name, &values);
-    // A query on tokio-postgres reads and binds any `reylo::Enum`.
-    let sqlx = if !cfg!(feature = "sqlx") {
-        quote!()
-    } else if is_type {
+    // A query on tokio-postgres reads and binds any `reylo::Enum`. Whether this crate's `reylo` has sqlx is for its own
+    // macro to say: this crate's features are those of a build script's `reylo` too.
+    let sqlx = if is_type {
         reylo_build::postgres_impls(ident, &type_name)
     } else {
         let db = match dialect {
@@ -433,5 +432,5 @@ fn expand_enum(project: &Arc<Found>, at: &LitStr, mut item: ItemEnum) -> syn::Re
         };
         reylo_build::text_impls(ident, &db)
     };
-    Ok(quote!(#item #trait_impl #sqlx))
+    Ok(quote!(#item #trait_impl ::reylo::__private::if_sqlx! { #sqlx }))
 }

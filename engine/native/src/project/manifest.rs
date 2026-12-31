@@ -2,11 +2,36 @@
 //! crate of a build, with the features of them all.
 
 use serde_json::Value;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 /// `cargo metadata` of the workspace `manifest` is in, without its dependencies' own: the cargo
 /// running a build script, else the one on the PATH.
 pub fn cargo_metadata(manifest: &Path) -> Option<Value> {
+    metadata(manifest).or_else(|| outside(manifest))
+}
+
+/// The metadata of a package that lies in a workspace's directory and is no member of it, such as a vendored one, which
+/// Cargo builds and refuses to describe there: read through a link from a directory with no workspace above it.
+#[cfg(unix)]
+fn outside(manifest: &Path) -> Option<Value> {
+    use std::hash::{Hash, Hasher};
+    let package = manifest.parent()?.canonicalize().ok()?;
+    let mut name = std::hash::DefaultHasher::new();
+    (&package, std::process::id(), std::thread::current().id()).hash(&mut name);
+    let link = std::env::temp_dir().join(format!("reylo-package-{:016x}", name.finish()));
+    std::os::unix::fs::symlink(&package, &link).ok()?;
+    let read = metadata(&link.join("Cargo.toml"));
+    let _ = std::fs::remove_file(&link);
+    // By its own path, since the link is gone.
+    serde_json::from_str(&read?.to_string().replace(link.to_str()?, package.to_str()?)).ok()
+}
+
+#[cfg(not(unix))]
+fn outside(_: &Path) -> Option<Value> {
+    None
+}
+
+fn metadata(manifest: &Path) -> Option<Value> {
     let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
     let output = std::process::Command::new(cargo).args(["metadata", "--no-deps", "--format-version", "1", "--offline", "--manifest-path"]).arg(manifest).stderr(std::process::Stdio::null()).output().ok()?;
     output.status.success().then(|| serde_json::from_slice(&output.stdout).ok()).flatten()
@@ -16,6 +41,13 @@ pub fn cargo_metadata(manifest: &Path) -> Option<Value> {
 pub fn package_in<'m>(metadata: &'m Value, manifest: &Path) -> Option<&'m Value> {
     let same = |a: &str| std::fs::canonicalize(a).ok() == std::fs::canonicalize(manifest).ok();
     metadata["packages"].as_array().into_iter().flatten().find(|p| p["manifest_path"].as_str().is_some_and(same))
+}
+
+/// The manifests that say what the package at `manifest` depends on: its own, and its workspace's.
+pub fn manifests(metadata: &Value, manifest: &Path) -> Vec<PathBuf> {
+    let root = metadata["workspace_root"].as_str().map(|root| Path::new(root).join("Cargo.toml"));
+    let root = root.filter(|root| root.is_file() && root.canonicalize().ok() != manifest.canonicalize().ok());
+    std::iter::once(manifest.to_path_buf()).chain(root).collect()
 }
 
 /// The features the package `own` turns on in its dependencies `reylo`. In its build script those its features
@@ -67,8 +99,16 @@ pub fn forwarded<'v>(own: &'v Value, reylo: &[&Value]) -> Vec<&'v str> {
     enabled.filter_map(|e| e.split_once('/')).filter(|(dep, _)| names.contains(&dep.trim_end_matches('?'))).map(|(_, name)| name).collect()
 }
 
-/// The first part of `file`'s path in the package: `src`, `tests`, `build.rs`.
+/// Which of the package's targets `file` is in, by the first part of its path there: `src`, `tests`, `build.rs`. As one
+/// may be anywhere, Cargo's own word goes first: it names a build script's crate, and gives a test and a bench a
+/// directory for their files.
 pub fn place(package: &Path, file: Option<&Path>) -> Option<String> {
+    if std::env::var("CARGO_CRATE_NAME").is_ok_and(|name| name.starts_with("build_script_")) {
+        return Some("build.rs".into());
+    }
+    if std::env::var_os("CARGO_TARGET_TMPDIR").is_some() {
+        return Some("tests".into());
+    }
     let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
     real(file?).strip_prefix(real(package)).ok()?.iter().next()?.to_str().map(String::from)
 }
@@ -118,12 +158,12 @@ impl Drivers {
         // The code is built without the dev-dependencies, but where `reylo` is one of them alone.
         let code: Vec<&Value> = development.iter().copied().filter(|d| d["kind"].is_null()).collect();
         let code = if code.is_empty() { development.clone() } else { code };
-        let has_sqlx = |build: bool| dependencies.iter().any(|d| d["name"] == "sqlx" && (d["kind"] == "build") == build);
+        let has_sqlx = |kinds: &[Value]| dependencies.iter().any(|d| d["name"] == "sqlx" && kinds.contains(&d["kind"]));
         let asks = |reylo: &[&Value], has_sqlx: bool| {
             let everywhere: Vec<&Value> = reylo.iter().copied().filter(|d| !d["target"].is_string()).collect();
             let on = features(own, false, &everywhere);
             let may = [features(own, false, reylo), forwarded(own, reylo)].concat();
-            let by_default = reylo.iter().any(|d| d["uses_default_features"] != false);
+            let by_default = reylo.iter().any(|d| d["uses_default_features"] != false) || on.contains(&"default");
             [Driver::Sqlx, Driver::TokioPostgres].map(|driver| {
                 let named = |names: &[&str]| driver.features().iter().any(|feature| names.contains(feature));
                 let by_default = by_default && driver == Driver::Sqlx;
@@ -136,7 +176,8 @@ impl Drivers {
                 })
             }).to_vec()
         };
-        Drivers { code: asks(&code, has_sqlx(false)), development: asks(&development, has_sqlx(false)), build: asks(&build, has_sqlx(true)) }
+        let (normal, dev, building) = (Value::Null, Value::from("dev"), Value::from("build"));
+        Drivers { code: asks(&code, has_sqlx(&[normal.clone()])), development: asks(&development, has_sqlx(&[normal, dev])), build: asks(&build, has_sqlx(&[building])) }
     }
 
     /// The one of `drivers` that the package at `package` runs the code in `file` on, where its manifest says:
@@ -171,10 +212,13 @@ mod tests {
             (vec![reylo(true, &[])], json!({}), Some(Driver::Sqlx)),
             (vec![reylo(true, &[]), sqlx.clone()], json!({}), Some(Driver::Sqlx)),
             (vec![reylo(false, &["sqlx_0_8"])], json!({}), Some(Driver::Sqlx)),
+            (vec![reylo(false, &["default"])], json!({}), Some(Driver::Sqlx)),
             (vec![reylo(false, &[tokio])], json!({}), Some(Driver::TokioPostgres)),
             // sqlx on by default, beside the one it asks for.
             (vec![reylo(true, &[tokio])], json!({}), Some(Driver::TokioPostgres)),
             (vec![reylo(true, &[tokio]), sqlx.clone()], json!({}), None),
+            // The code has none of the tests' dependencies.
+            (vec![reylo(true, &[tokio]), json!({ "name": "sqlx", "kind": "dev" })], json!({}), Some(Driver::TokioPostgres)),
             (vec![reylo(false, &[tokio, "sqlx_0_9"])], json!({}), None),
             // Through features of its own: the default ones are on, and nothing says whether another is.
             (vec![reylo(false, &[])], json!({ "default": ["db"], "db": ["reylo/tokio_postgres_0_7"] }), Some(Driver::TokioPostgres)),
