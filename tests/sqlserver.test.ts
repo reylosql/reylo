@@ -7,6 +7,7 @@ import { connect, createServer, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Session } from "../src/analyze.ts";
+import { bytesIn } from "../src/checks.ts";
 import { sqlModule } from "../src/loader.ts";
 import { defineQuery } from "../src/index.ts";
 import { mssqlWriteWhole } from "../src/module.ts";
@@ -1011,6 +1012,27 @@ test("SQL Server: a varchar parameter takes every character mssql writes in the 
       await on(db.pool).run(await built(root, "whole", "insert into cities (id, anywhere) values (@id, cast(@name as nvarchar(max)))"), { id: 1, name: lacks });
       assert.equal((await db.pool.request().query("select anywhere from cities")).recordset[0].anywhere, lacks);
       assert.deepEqual(await on(db.pool).run(await built(root, "found", "select id from cities where anywhere = cast(@name as nvarchar(max))"), { name: lacks }), [{ id: 1 }]);
+    } finally {
+      await db.drop();
+    }
+  }
+});
+
+test("SQL Server: a text cast on a code page of two bytes is held to its length in the page's bytes", { skip: sqlserverLive, timeout: 120_000 }, async () => {
+  // Each character the page gives back as itself, and its bytes, by the server's word: none of a surrogate or a private one.
+  const lengths = `with d as (select v from (values (0), (1), (2), (3), (4), (5), (6), (7), (8), (9), (10), (11), (12), (13), (14), (15)) d (v)), n as (select a.v * 4096 + b.v * 256 + c.v * 16 + d.v as n from d a, d b, d c, d d)
+    select n, datalength(convert(varchar(4), nchar(n) collate database_default)) as bytes from n where n not between 128 and 160 and n not between 55296 and 63743 and convert(varbinary(4), convert(nvarchar(4), convert(varchar(4), nchar(n) collate database_default))) = convert(varbinary(2), nchar(n))`;
+  for (const [collation, encoding, ...fits] of [["Japanese_CI_AS", "Windows-31J", "日本", "ｱｲｳｴ"], ["Chinese_PRC_CI_AS", "GBK", "中国", "€€€€"], ["Korean_Wansung_CI_AS", "EUC-KR", "한국", "€ab"], ["Chinese_Taiwan_Stroke_CI_AS", "Big5", "台灣", "€ab"]] as const) {
+    const db = await sqlserverDatabase("reylo_sqlserver_cast_bytes", undefined, {}, collation);
+    try {
+      const { recordset } = await db.pool.request().query(lengths);
+      assert.ok(recordset.length > 7000, `${encoding} holds ${recordset.length} characters`);
+      assert.deepEqual(recordset.filter(({ n, bytes }: { n: number; bytes: number }) => bytesIn(encoding, String.fromCharCode(n)) !== bytes), [], encoding);
+      const cast = await built(project(db.url), "cast", "select :text::varchar(4) as text");
+      for (const text of fits) {
+        assert.deepEqual(await on(db.pool).run(cast, { text }), { text });
+        await assert.rejects(async () => on(db.pool).run(cast, { text: `${text}a` }), /varchar\(4\), at most 4 bytes; got 5,/);
+      }
     } finally {
       await db.drop();
     }
