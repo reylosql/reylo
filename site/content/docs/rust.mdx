@@ -436,6 +436,7 @@ Write filters and sorts in your database's SQL, over the columns the query retur
 
 ```text
 error: column "titel" does not exist (42703)
+       a clause of posts reads the columns it returns: id, title, status, published_at
   --> src/main.rs:9:28
    |
  9 |     posts = posts::filter!("titel ilike :term", term = term);
@@ -473,7 +474,7 @@ posts = posts::filter!("id = any(:ids)", ids = vec![1, 2, 3]);
 In a subquery, the module's name stands for the row being filtered:
 
 ```rust
-posts = posts::filter!("exists (select 1 from comments c where c.post_id = posts.id)");
+posts = posts::filter!("exists (select 1 from comments where post_id = posts.id)");
 ```
 
 A query's enums implement `Deserialize`, so a request can hold them:

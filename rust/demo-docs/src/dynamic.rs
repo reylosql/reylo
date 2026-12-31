@@ -43,7 +43,7 @@ pub async fn run(pool: &PgPool) -> Result<(), sqlx::Error> {
         posts = posts::filter!("id = any(:ids)", ids = vec![1, 2, 3]);
         assert_eq!(posts.count().run(pool).await?, total);
 
-        let discussed = posts::filter!("exists (select 1 from comments c where c.post_id = posts.id)");
+        let discussed = posts::filter!("exists (select 1 from comments where post_id = posts.id)");
         assert_eq!(discussed.count().run(pool).await?, 0);
 
         let untitled = posts::filter!(drafts, "title = ''");
