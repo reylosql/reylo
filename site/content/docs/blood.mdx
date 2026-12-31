@@ -232,6 +232,82 @@ let email = "$name@example.com"
 let user = app.queries.user_with_posts(email: email)?
 ```
 
+### Filters and sorts
+
+A list can be filtered, sorted, and paged as your program runs. Leave the `order by` and `limit` out of its file:
+
+```sql title="db/find_posts.sql"
+select id, title, status, published_at from posts where user_id = :user_id
+```
+
+Then start it with its `_query` function:
+
+```blood
+let posts = app.queries.find_posts_query(user_id: 3)
+if term is .Some(t) {
+    posts = posts.filter(sql"title ilike ${"%$t%"}")
+}
+posts = posts.order_by(sql"published_at desc nulls last")
+
+let total = posts.count()?
+let rows = posts.limit(20).offset(40).run()?
+```
+
+Each call returns a new query and leaves the old one unchanged:
+
+```blood
+let drafts = posts.filter(sql"published_at is null")
+let everything = posts.run()? // still unfiltered
+```
+
+Write them in your database's SQL, over the columns the query returns. Every value is a bound parameter, and an enum goes in as it is:
+
+```blood
+posts = posts.filter(sql"status = $status")
+```
+
+Pass a list with Blood's `sql.list`:
+
+```blood
+posts = posts.filter(sql"id in ${sql.list(ids)}")
+```
+
+Give a time as text, since Blood's `sql` package binds no times:
+
+```blood
+let since = std.time.format_rfc3339(from)
+posts = posts.filter(sql"published_at >= $since")
+```
+
+To let a request choose a sort, write each one out:
+
+```blood
+posts = match sort {
+    .Title => posts.order_by(sql"title"),
+    .Newest => posts.order_by(sql"id desc"),
+}
+```
+
+In a subquery, the function's name stands for the row being filtered:
+
+```blood
+posts = posts.filter(sql"exists (select 1 from comments where post_id = find_posts.id)")
+```
+
+Reylo doesn't check a filter or a sort before your program runs. A wrong one fails with a `sql.Error`, which has no message. Print the statement to see what ran:
+
+```blood
+std.sys.Stdio.eprintln(posts.sql()?)
+```
+
+On Postgres, `sql.pg.Pg.last_server_error()` returns the database's own words.
+
+A query has a `_query` function when it:
+
+- **Returns a list.** A query of one row has none.
+- **Leaves out `order by` and `limit`.** The filters go around it, so your database wouldn't keep its order.
+- **Only reads.** One that writes or locks rows has none.
+
 ### Transactions
 
 Use Blood's own `sql.tx`:
