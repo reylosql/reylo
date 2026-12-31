@@ -293,6 +293,16 @@ func sqlBody(m *mapper, q query, card, sqlConst string, args []string, cols []co
 	}
 	scan := "scan" + rowName
 	var b strings.Builder
+	prepares := q.desc.prepares()
+	// run is the call that runs the statement, after the lines that prepare it where it needs them, which return
+	// zero with an error.
+	run := func(method, zero string) string {
+		if !prepares {
+			return fmt.Sprintf("db.%sContext(ctx, %s%s)", method, text, argList)
+		}
+		fmt.Fprintf(&b, "\tstmt, err := db.PrepareContext(ctx, %s)\n\tif err != nil {\n\t\treturn %s, err\n\t}\n\tdefer stmt.Close()\n", text, zero)
+		return fmt.Sprintf("stmt.%sContext(ctx%s)", method, argList)
+	}
 	switch card {
 	case "none":
 		fmt.Fprintf(&b, "// Run runs the statement and returns the number of rows it changed.\n")
@@ -301,22 +311,27 @@ func sqlBody(m *mapper, q query, card, sqlConst string, args []string, cols []co
 			fmt.Fprintf(&b, "\tstatement, err := %s\n\tif err != nil {\n\t\treturn 0, err\n\t}\n", m.statement)
 			text = "statement"
 		}
-		fmt.Fprintf(&b, "\tres, err := db.ExecContext(ctx, %s%s)\n\tif err != nil {\n\t\treturn 0, err\n\t}\n\treturn res.RowsAffected()\n}\n\n", text, argList)
+		fmt.Fprintf(&b, "\tres, err := %s\n\tif err != nil {\n\t\treturn 0, err\n\t}\n\treturn res.RowsAffected()\n}\n\n", run("Exec", "0"))
 	case "one":
 		fmt.Fprintf(&b, "// Run runs the statement and returns its one row.\n")
 		fmt.Fprintf(&b, "func (q %s) Run(ctx context.Context, db DBTX) (%s, error) {\n", queryName, rowName)
-		fmt.Fprintf(&b, "\trows, err := db.QueryContext(ctx, %s%s)\n\tif err != nil {\n\t\treturn %s{}, err\n\t}\n\treturn reyloExactlyOne(rows, %s)\n}\n\n", text, argList, rowName, scan)
+		fmt.Fprintf(&b, "\trows, err := %s\n\tif err != nil {\n\t\treturn %s{}, err\n\t}\n\treturn reyloExactlyOne(rows, %s)\n}\n\n", run("Query", rowName+"{}"), rowName, scan)
 	case "at_most_one":
 		fmt.Fprintf(&b, "// Run runs the statement and returns its row, or nil when it finds none.\n")
 		fmt.Fprintf(&b, "func (q %s) Run(ctx context.Context, db DBTX) (*%s, error) {\n", queryName, rowName)
-		fmt.Fprintf(&b, "\trows, err := db.QueryContext(ctx, %s%s)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\treturn reyloAtMostOne(rows, %s)\n}\n\n", text, argList, scan)
+		fmt.Fprintf(&b, "\trows, err := %s\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\treturn reyloAtMostOne(rows, %s)\n}\n\n", run("Query", "nil"), scan)
 	case "many":
 		fmt.Fprintf(&b, "// Run runs the statement and returns every row.\n")
 		fmt.Fprintf(&b, "func (q %s) Run(ctx context.Context, db DBTX) ([]%s, error) {\n", queryName, rowName)
-		fmt.Fprintf(&b, "\trows, err := db.QueryContext(ctx, %s%s)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\treturn reyloCollect(rows, %s)\n}\n\n", text, argList, scan)
+		fmt.Fprintf(&b, "\trows, err := %s\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\treturn reyloCollect(rows, %s)\n}\n\n", run("Query", "nil"), scan)
 		fmt.Fprintf(&b, "// All runs the statement and yields its rows as they arrive.\n")
 		fmt.Fprintf(&b, "func (q %s) All(ctx context.Context, db DBTX) iter.Seq2[%s, error] {\n", queryName, rowName)
-		fmt.Fprintf(&b, "\treturn reyloEach(ctx, db, %s, %s, %s)\n}\n\n", text, argSlice, scan)
+		each := "reyloEach"
+		if prepares {
+			each = "reyloEachPrepared"
+			m.pkg.uses[each] = true
+		}
+		fmt.Fprintf(&b, "\treturn %s(ctx, db, %s, %s, %s)\n}\n\n", each, text, argSlice, scan)
 	default:
 		return "", fmt.Errorf("the statement's cardinality %q is new to this generator", card)
 	}
