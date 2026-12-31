@@ -176,7 +176,7 @@ test("clauses filter, sort, page and count a SQLite query's rows, and a filter r
   assert.deepEqual(columns(q.extend(where`${q.$points} > ${7}`)), columns(q));
   // The file's statement runs as written, inside the query the clauses write.
   const v = q.extend(where`${q.$points} > ${7}`, orderBy`${q.$points} asc`, limit(20));
-  assert.equal(v.sql, 'select reylo_query."id" as "id", reylo_query."title" as "title", reylo_query."points" as "points", reylo_query."author" as "author" from (\nselect id, title, points, author from posts where team_id = ?\n) reylo_query where (reylo_query."points" > ?) order by reylo_query."points" asc limit ?');
+  assert.equal(v.sql, 'select * from (\nselect id, title, points, author from posts where team_id = ?\n) reylo_query where (reylo_query."points" > ?) order by reylo_query."points" asc limit ?');
   const plan = (db.prepare(`explain query plan ${v.sql}`).all(1, 7, 20) as { detail: string }[]).map((r) => r.detail);
   assert.deepEqual(plan, ["SEARCH posts USING INDEX posts_team_points (team_id=? AND points>?)"]);
   // An offset with no limit pages to the end.
@@ -197,6 +197,10 @@ test("clauses read a SQLite column the statement writes in another case than its
   // A client that gives each row as an object by name.
   const d1 = { prepare: (text: string) => ({ bind: (...values: SQLInputValue[]) => ({ all: async () => ({ results: db.prepare(text).all(...values) }) }) }), batch: async () => [], exec: async () => {} };
   assert.deepEqual(await reyloD1(d1 as never).run(sorted), rows);
+  // A column a migration renames since the build is missing from the rows, as it is without the clauses, and fails no filter of another.
+  const all = defineQuery<{}, { Id: number; Title: string }, "many", "sqlite">({ dialect: "sqlite", sql: "select * from posts", params: [], columns: [["Id", "int"], ["Title", "text"]], cardinality: "many", outer: {} });
+  db.exec("alter table posts rename column Title to label");
+  for (const run of [on(db).run, reyloD1(d1 as never).run]) assert.deepEqual(plain(await run(all.extend(where`${all.$Id} = ${2}`))), [{ Id: 2, Title: undefined }]);
   db.close();
 });
 
