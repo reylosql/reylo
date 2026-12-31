@@ -41,6 +41,18 @@ mod numbers {}
 #[sql("select total from orders where id = :id::UInt64 and total = :total::Decimal(12, 2)")]
 mod exactly {}
 
+/// Lists of two widths, whose variants differ by their elements alone, and a Tuple that holds a Variant.
+#[sql(
+    "select cast([1]::Array(UInt8) as Variant(Array(UInt8), Array(UInt16))) as small, [small, cast([1]::Array(UInt16) as Variant(Array(UInt8), Array(UInt16)))] as both,
+            cast('only' as Enum8('only' = 1)) as kind, cast((cast(toUInt64(7) as Variant(String, UInt64)), 1) as Tuple(x Variant(String, UInt64), y UInt8)) as pair
+     settings allow_suspicious_variant_types = 1"
+)]
+mod odd {}
+
+/// Fails with rows on their way.
+#[sql("select toString(number) as n from numbers(60000) where throwIf(number = 50000) = 0 settings max_block_size = 100, http_response_buffer_size = 1000")]
+mod failing {}
+
 /// An id of the app's own type.
 #[derive(Debug, Clone, Copy, PartialEq, reylo::serde::Serialize)]
 #[serde(crate = "reylo::serde")]
@@ -134,6 +146,23 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 
     let total: u64 = numbers::Query.stream(&client).map_ok(|row| row.number).try_fold(0, |sum, n| async move { Ok(sum + n) }).await?;
     assert_eq!(total, 4_999_950_000);
+
+    // Each value is of the variant its own type is, however alike the two.
+    let odd = odd::Query.run(&client).await?;
+    let arms: Vec<_> = odd.both.iter().map(|list| std::mem::discriminant(list.as_ref().expect("a list"))).collect();
+    assert_ne!(arms[0], arms[1]);
+    assert_eq!((odd.kind.as_str(), odd.pair.y, format!("{:?} {:?}", odd.small, odd.pair.x).contains("[1]")), ("only", 1, true));
+
+    // A statement that fails with rows on their way gives those, and then the server's error, never its text as rows.
+    let (mut rows, mut read) = (failing::Query.stream(&client), 0);
+    let error = loop {
+        match rows.try_next().await {
+            Ok(row) => assert_eq!(row.expect("an error before the end").n, read.to_string()),
+            Err(e) => break e.to_string(),
+        }
+        read += 1;
+    };
+    assert!(error.contains("Code: 395"), "after {read} rows: {error}");
 
     assert_eq!(ids::Query.run(&client).await?.iter().map(|row| row.id).collect::<Vec<_>>(), [Id(1), Id(2), Id(3)]);
 

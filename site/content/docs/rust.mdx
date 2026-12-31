@@ -886,7 +886,7 @@ Some values don't fit:
 - **Dates and times.** A `Date32` or `DateTime64` parameter takes 1900 to 2299. ClickHouse servers disagree on the rest.
 - **The second before 1970.** ClickHouse misreads a time in it, unless the parameter's type names UTC, as `DateTime64(3, 'UTC')` does. Passing one to any other type is an error.
 - **`Variant` parameters.** Declare the type the value has, and cast it: `{x:String}::Variant(String, UInt64)`.
-- **Long parameters.** The server takes 128 KiB for each by default. Send fewer values at a time, or raise its `http_max_field_value_size`.
+- **Long parameters.** The server takes 128 KiB for each by default. Send fewer values at a time, or raise `http_max_field_value_size` on the server.
 
 ## Codegen
 

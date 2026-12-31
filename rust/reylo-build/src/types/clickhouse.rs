@@ -5,6 +5,17 @@ use super::*;
 use crate::clickhouse::{reads, Reads};
 use reylo_engine_core::types::{StructType, UnionType};
 
+/// Whether a value of `t` may hold a Variant's.
+fn holds_variant(t: &Type) -> bool {
+    match &t.kind {
+        Kind::Union(_) => true,
+        Kind::Array(a) => holds_variant(&a.element.ty),
+        Kind::Struct(s) => s.fields.iter().any(|f| holds_variant(&f.ty)),
+        Kind::Tuple(t) => t.elements.iter().any(|e| holds_variant(&e.ty)),
+        _ => false,
+    }
+}
+
 fn plain(ty: TokenStream2) -> Shape {
     Shape::Leaf { ty, leaf: Leaf::Plain, enumeration: None }
 }
@@ -122,6 +133,16 @@ impl Types {
         let idents: Vec<_> = fields.iter().map(|(_, field, _)| field).collect();
         let types: Vec<_> = fields.iter().map(|(_, _, ty)| ty).collect();
         let Reads { lets, arms, helds } = reads(&types, quote!(members));
+        // A Variant is no parameter's, and so neither is a Tuple of one.
+        let written = (!s.fields.iter().any(|f| holds_variant(&f.ty))).then(|| {
+            quote! {
+                impl #ch::ChWrite for #ident {
+                    fn write(&self, ty: &#ch::Ty, out: &mut #ch::Text) -> ::core::result::Result<(), ::reylo::__private::BoxError> {
+                        #ch::write(ty, &[#((#names, &self.#idents)),*], out)
+                    }
+                }
+            }
+        });
         self.items.push(quote! {
             #derives
             pub struct #ident { #(#declared,)* }
@@ -143,11 +164,7 @@ impl Types {
                     })
                 }
             }
-            impl #ch::ChWrite for #ident {
-                fn write(&self, ty: &#ch::Ty, out: &mut #ch::Text) -> ::core::result::Result<(), ::reylo::__private::BoxError> {
-                    #ch::write(ty, &[#((#names, &self.#idents)),*], out)
-                }
-            }
+            #written
         });
         let (serialize, compares) = (self.serialize, self.compares);
         self.composites.insert(key, Composite { ident: ident.clone(), serialize, compares, fields, wired: false, read: false });
@@ -162,6 +179,8 @@ impl Types {
         let mut variants: Vec<Ident> = Vec::new();
         let (mut types, mut labels) = (Vec::new(), Vec::new());
         for member in &u.members {
+            // By which the server's own types are told apart, whatever their order.
+            labels.push(reylo_engine_core::declared::ty(reylo_engine_core::dialect::Dialect::Clickhouse, member));
             let base = match (member.label.as_deref(), &member.kind) {
                 (Some(label), _) => label.to_string(),
                 (None, Kind::Array(_)) => "Array".to_string(),
@@ -170,7 +189,6 @@ impl Types {
             let name = (1..).map(|n| if n == 1 { base.clone() } else { format!("{base}{n}") }).find(|name| !variants.iter().any(|v| v == name)).expect("a number no variant has");
             types.push(self.clickhouse_slot(member, false, &place.inside(&names::type_name(&name)), at)?);
             variants.push(format_ident!("{name}"));
-            labels.push(base);
         }
         let ident = self.name_at(place, "Variant");
         let derives = self.derives();
@@ -186,6 +204,7 @@ impl Types {
                 const __REYLO_MEMBERS: &'static [#ch::Field] = &[#((#labels, <#types as #ch::ChRead>::takes)),*];
             }
             impl #ch::ChRead for #ident {
+                const VARIANT: bool = true;
                 fn takes(ty: &#ch::Ty) -> bool {
                     #ch::takes_variant(ty, Self::__REYLO_MEMBERS)
                 }

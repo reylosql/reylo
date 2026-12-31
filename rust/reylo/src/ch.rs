@@ -102,7 +102,8 @@ pub enum Ty {
     /// Its entries, each a [`Ty::Entry`].
     Map(Box<Ty>),
     Entry(Box<(Ty, Ty)>),
-    Variant(Vec<Ty>),
+    /// Its types, each with its name ([`Ty::name`]).
+    Variant(Vec<(String, Ty)>),
     /// The type of a NULL alone, and of an empty array's elements.
     Nothing,
     /// One Reylo reads no value of.
@@ -299,7 +300,13 @@ impl Parser<'_> {
                 let [key, value] = <[Ty; 2]>::try_from(self.arguments(Self::ty)?).ok()?;
                 Ty::Map(Box::new(Ty::Entry(Box::new((key, value)))))
             }
-            "Variant" => Ty::Variant(self.arguments(Self::ty)?),
+            "Variant" => Ty::Variant(self.arguments(|p| {
+                let from = p.text.trim_start();
+                let ty = p.ty()?;
+                let written = from[..from.len() - p.text.len()].trim_end();
+                // A `Ring` is a `LineString` but for its name.
+                Some((if written.contains('(') { ty.name() } else { written.to_string() }, ty))
+            })?),
             "Point" => point(),
             "Ring" | "LineString" => list(1),
             "Polygon" | "MultiLineString" => list(2),
@@ -324,6 +331,29 @@ impl Ty {
     fn parse(text: &str) -> Option<Ty> {
         let mut parser = Parser { text };
         parser.ty().filter(|_| parser.text.trim().is_empty())
+    }
+
+    /// Its name as the engine writes one: a time without its zone, an Enum's labels without their numbers, and a
+    /// decimal of the most digits its integer has, since arithmetic gives it more than its type names.
+    fn name(&self) -> String {
+        let all = |types: Vec<String>| types.join(", ");
+        match self {
+            Ty::Decimal { precision, scale } => format!("Decimal({}, {scale})", match decimal_bits(*precision) { 32 => 10, 64 => 19, 128 => 39, _ => 76 }),
+            Ty::Fixed(size) => format!("FixedString({size})"),
+            Ty::Instant { digits: Some(digits), .. } => format!("DateTime64({digits})"),
+            Ty::Enum { labels, .. } => {
+                let quoted = |label: &str| format!("'{}'", label.replace('\\', "\\\\").replace('\'', "''").replace('\n', "\\n").replace('\r', "\\r").replace('\t', "\\t").replace('\0', "\\0"));
+                format!("{}({})", self.label(), all(labels.iter().map(|(_, label)| quoted(label)).collect()))
+            }
+            Ty::Nullable(of) | Ty::Array(of) => format!("{}({})", self.label(), of.name()),
+            Ty::Map(of) => match &**of {
+                Ty::Entry(of) => format!("Map({}, {})", of.0.name(), of.1.name()),
+                of => of.name(),
+            },
+            Ty::Tuple(members) => format!("Tuple({})", all(members.iter().map(|(name, ty)| if name.is_empty() { ty.name() } else { format!("{name} {}", ty.name()) }).collect())),
+            Ty::Variant(of) => format!("Variant({})", all(of.iter().map(|(name, _)| name.clone()).collect())),
+            ty => ty.label().to_string(),
+        }
     }
 
     /// Its name, without what is in its parentheses.
@@ -447,7 +477,7 @@ impl<'b> Input<'b> {
             }
             Ty::Variant(members) => match self.byte()? {
                 255 => 0,
-                which => return members.get(usize::from(which)).map_or_else(|| wrong(OTHER_MEMBER), |ty| self.pass(ty)),
+                which => return members.get(usize::from(which)).map_or_else(|| wrong(OTHER_MEMBER), |(_, ty)| self.pass(ty)),
             },
             Ty::Nothing => 0,
             Ty::Other => return wrong("Reylo can't tell where a value of its type ends: name the columns the statement reads in place of `*`"),
@@ -476,6 +506,8 @@ fn decimal_bits(precision: u32) -> u32 {
 #[doc(hidden)]
 #[diagnostic::on_unimplemented(message = "`{Self}` is no type a ClickHouse column is read as")]
 pub trait ChRead: Sized {
+    /// Whether it is an enum of a Variant's types, which reads which of them a value is.
+    const VARIANT: bool = false;
     /// Whether every value of `ty` is one of this type.
     fn takes(ty: &Ty) -> bool;
     fn read(ty: &Ty, input: &mut Input<'_>) -> Read<Self>;
@@ -588,12 +620,23 @@ impl ChRead for f32 {
 }
 
 impl ChRead for String {
+    /// An Enum's label too: one of a single label is text.
     fn takes(ty: &Ty) -> bool {
-        *ty == Ty::String
+        matches!(ty, Ty::String | Ty::Enum { .. })
     }
-    fn read(_: &Ty, input: &mut Input<'_>) -> Read<Self> {
-        input.text().map(String::from)
+    fn read(ty: &Ty, input: &mut Input<'_>) -> Read<Self> {
+        match ty {
+            Ty::Enum { wide, labels } => label(*wide, labels, input).map(String::from),
+            _ => input.text().map(String::from),
+        }
     }
+}
+
+/// The label of an Enum's value.
+fn label<'t>(wide: bool, labels: &'t [(i16, String)], input: &mut Input<'_>) -> Read<&'t str> {
+    let number = if wide { i16::from_le_bytes(input.bytes()?) } else { i16::from(input.byte()? as i8) };
+    let label = labels.iter().find(|(value, _)| *value == number).map(|(_, label)| label.as_str());
+    label.map_or_else(|| wrong(format!("it holds the number {number}, which its type names no label for")), Ok)
 }
 
 impl<const N: usize> ChRead for [u8; N] {
@@ -702,9 +745,8 @@ impl<T: crate::Enum> ChRead for T {
     }
     fn read(ty: &Ty, input: &mut Input<'_>) -> Read<Self> {
         let Ty::Enum { wide, labels } = ty else { return mistaken(ty) };
-        let number = if *wide { i16::from_le_bytes(input.bytes()?) } else { i16::from(input.byte()? as i8) };
-        let label = labels.iter().find(|(value, _)| *value == number).and_then(|(_, label)| T::from_label(label));
-        label.map_or_else(|| wrong(format!("it holds the number {number}, which its type names no label for")), Ok)
+        let label = label(*wide, labels, input)?;
+        T::from_label(label).map_or_else(|| wrong(format!("it holds {label:?}, which was no label of its type when the query was typed")), Ok)
     }
 }
 
@@ -713,6 +755,8 @@ impl<T: ChRead> ChRead for Option<T> {
         match ty {
             Ty::Nothing => true,
             Ty::Nullable(of) => **of == Ty::Nothing || T::takes(of),
+            // Types one Rust type reads all of, as two Enums.
+            Ty::Variant(of) if !T::VARIANT => of.iter().all(|(_, ty)| T::takes(ty)),
             ty => T::takes(ty),
         }
     }
@@ -722,6 +766,10 @@ impl<T: ChRead> ChRead for Option<T> {
             Ty::Nullable(of) => if input.byte()? == 0 { T::read(of, input).map(Some) } else { Ok(None) },
             // A Variant holds NULL with no Nullable around it.
             Ty::Variant(_) if *input.0.first().ok_or(Stop::Short)? == 255 => input.byte().map(|_| None),
+            Ty::Variant(of) if !T::VARIANT => {
+                let which = usize::from(input.byte()?);
+                of.get(which).map_or_else(|| Err(other_member()), |(_, ty)| T::read(ty, input).map(Some))
+            }
             ty => T::read(ty, input).map(Some),
         }
     }
@@ -1068,29 +1116,17 @@ pub fn write(ty: &Ty, fields: &[(&str, &dyn ChWrite)], out: &mut Text) -> Checke
 }
 
 /// Which of an enum's variants a value of a Variant is, with the value's type. `members` are the variants, each by
-/// the name of its type and which types it is read from.
+/// its type's name and which types it is read from.
 #[doc(hidden)]
 pub fn variant<'t>(ty: &'t Ty, input: &mut Input<'_>, members: &[Field]) -> Read<(usize, &'t Ty)> {
     let Ty::Variant(of) = ty else { return alone(ty, members).map_or_else(|| mistaken(ty), |at| Ok((at, ty))) };
-    let which = usize::from(input.byte()?);
-    let member = if which < of.len() { member(of, which, members) } else { None };
-    member.map_or_else(|| Err(other_member()), |at| Ok((at, &of[which])))
+    let which = of.get(usize::from(input.byte()?)).ok_or_else(other_member)?;
+    member(which, members).map_or_else(|| Err(other_member()), |at| Ok((at, &which.1)))
 }
 
-/// The variant read from one of a Variant's types, whose order is the server's own: the one named after it, and of
-/// several of one name, as two Decimals, the next that takes it.
-fn member(of: &[Ty], which: usize, members: &[Field]) -> Option<usize> {
-    let label = of[which].label();
-    let named = |ty: &Ty| members.iter().enumerate().filter(move |(_, (name, takes))| *name == label && takes(ty)).map(|(at, _)| at).collect::<Vec<_>>();
-    let own = named(&of[which]);
-    match own[..] {
-        [] => alone(&of[which], members),
-        [one] => Some(one),
-        _ => {
-            let before = of[..which].iter().filter(|ty| ty.label() == label && named(ty) == own).count();
-            own.get(before).copied()
-        }
-    }
+/// The variant read from one of a Variant's types: the one of its name, or the only one that takes it.
+fn member((name, ty): &(String, Ty), members: &[Field]) -> Option<usize> {
+    members.iter().position(|(member, _)| member == name).or_else(|| alone(ty, members))
 }
 
 /// The one of `members` that is read from `ty`.
@@ -1103,7 +1139,7 @@ fn alone(ty: &Ty, members: &[Field]) -> Option<usize> {
 #[doc(hidden)]
 pub fn takes_variant(ty: &Ty, members: &[Field]) -> bool {
     match ty {
-        Ty::Variant(of) => of.len() == members.len() && (0..of.len()).all(|which| member(of, which, members).is_some()),
+        Ty::Variant(of) => of.iter().all(|which| member(which, members).is_some_and(|at| members[at].1(&which.1))),
         ty => alone(ty, members).is_some(),
     }
 }
@@ -1298,6 +1334,45 @@ impl Sent {
 /// A row, as the query's own.
 type Decode<T> = fn(&mut Members<'_, '_, '_>) -> Read<T>;
 
+/// What ClickHouse writes before and after the error of a statement that fails with rows on their way:
+/// `\r\n__exception__\r\n<tag>\r\n<message><its length> <tag>\r\n__exception__\r\n`, the tag 16 letters.
+const FAILED: &[u8] = b"\r\n__exception__\r\n";
+const TAG: usize = 16;
+
+/// Where `bytes` may hold such an error, or the start of one, which more bytes may finish: their end for neither.
+fn sound(bytes: &[u8]) -> usize {
+    let begins = |at: &usize| bytes[*at] == b'\r' && (bytes[*at..].starts_with(FAILED) || FAILED.starts_with(&bytes[*at..]));
+    // The compiler checks a whole block at once, and few hold the byte.
+    let blocks = bytes.chunks(64).enumerate().filter(|(_, block)| block.iter().fold(false, |has, byte| has | (*byte == b'\r')));
+    blocks.flat_map(|(i, block)| i * 64..i * 64 + block.len()).find(begins).unwrap_or(bytes.len())
+}
+
+/// The error a whole result ends with, and where it starts.
+fn failure(bytes: &[u8]) -> Option<(usize, String)> {
+    let rest = bytes.strip_suffix(FAILED)?;
+    let (rest, tag) = rest.split_at(rest.len().checked_sub(TAG)?);
+    let rest = rest.strip_suffix(b" ")?;
+    let digits = rest.iter().rev().take_while(|byte| byte.is_ascii_digit()).count();
+    let (rest, length) = rest.split_at(rest.len() - digits);
+    let (rest, message) = rest.split_at(rest.len().checked_sub(std::str::from_utf8(length).ok()?.parse().ok()?)?);
+    let start = rest.strip_suffix(b"\r\n")?.strip_suffix(tag)?.strip_suffix(FAILED)?.len();
+    Some((start, String::from_utf8_lossy(message).trim().into()))
+}
+
+/// The error in a result that was cut off, whose end may be missing.
+fn cut_off(bytes: &[u8]) -> Option<String> {
+    let from = sound(bytes);
+    failure(bytes).map(|(_, message)| message).or_else(|| {
+        let (tag, message) = bytes[from..].strip_prefix(FAILED)?.split_at_checked(TAG)?;
+        let message = message.strip_prefix(b"\r\n").filter(|_| tag.iter().all(u8::is_ascii_lowercase))?;
+        Some(format!("{}…", String::from_utf8_lossy(message).trim()))
+    })
+}
+
+fn failed(message: String) -> Error {
+    Error::ClickHouse(::clickhouse::error::Error::BadResponse(message))
+}
+
 /// The rows of a statement that is running.
 struct Rows {
     sql: &'static str,
@@ -1305,7 +1380,10 @@ struct Rows {
     /// What has arrived, and how much of it is read.
     bytes: Vec<u8>,
     read: usize,
+    /// How much of it is the result's, before what may be the server's error.
+    sound: usize,
     ended: bool,
+    failed: Option<String>,
     fields: &'static [Field],
     /// The result's columns, and the place of each among `fields`, past them all for one the statement didn't
     /// have when it was typed.
@@ -1317,7 +1395,7 @@ impl Rows {
     fn start(db: &Client, sent: Sent, fields: &'static [Field]) -> Result<Rows> {
         let sql = sent.sql;
         let cursor = sent.on(db)?.fetch_bytes("RowBinaryWithNamesAndTypes")?;
-        Ok(Rows { sql, cursor, bytes: Vec::new(), read: 0, ended: false, fields, columns: Vec::new(), places: Vec::new() })
+        Ok(Rows { sql, cursor, bytes: Vec::new(), read: 0, sound: 0, ended: false, failed: None, fields, columns: Vec::new(), places: Vec::new() })
     }
 
     /// Waits for as many bytes again as are here and not read, so that a long row is read again only as often as
@@ -1326,33 +1404,38 @@ impl Rows {
         self.bytes.drain(..self.read);
         self.read = 0;
         let wanted = self.bytes.len() * 2 + 1;
-        while self.bytes.len() < wanted {
-            let Some(chunk) = self.cursor.next().await? else {
-                self.ended = true;
-                break;
-            };
-            self.bytes.extend_from_slice(&chunk);
+        while self.bytes.len() < wanted && !self.ended {
+            match self.cursor.next().await {
+                Ok(Some(chunk)) => self.bytes.extend_from_slice(&chunk),
+                Ok(None) => self.ended = true,
+                // The server breaks off a result it can't finish, and the crate finds its error only where one read of
+                // the network holds all of it.
+                Err(e) => return Err(cut_off(&self.bytes).map_or_else(|| e.into(), failed)),
+            }
         }
+        let error = failure(&self.bytes).filter(|_| self.ended);
+        self.sound = error.as_ref().map_or_else(|| if self.ended { self.bytes.len() } else { sound(&self.bytes) }, |(at, _)| *at);
+        self.failed = error.map(|(_, message)| message);
         Ok(())
     }
 
     /// What `read` reads next, which waits for all of its bytes, or none at the end of the result.
     async fn next_of<T>(&mut self, read: impl Fn(&Self, &mut Input<'_>) -> std::result::Result<T, (Stop, Option<usize>)>) -> Result<Option<T>> {
         loop {
-            if self.read < self.bytes.len() {
-                let mut input = Input(&self.bytes[self.read..]);
+            if self.read < self.sound {
+                let mut input = Input(&self.bytes[self.read..self.sound]);
                 match read(self, &mut input) {
                     Ok(value) => {
-                        self.read = self.bytes.len() - input.0.len();
+                        self.read = self.sound - input.0.len();
                         return Ok(Some(value));
                     }
                     Err((Stop::Short, _)) if !self.ended => {}
-                    Err((Stop::Short, _)) => return Err(decoding("the result ended inside a row: the connection closed, or the statement failed")),
+                    Err((Stop::Short, _)) => return Err(self.failed.take().map_or_else(|| decoding("the result ended inside a row: the connection closed, or the statement failed"), failed)),
                     Err((Stop::Wrong(why), Some(at))) => return Err(column(&self.columns[at].0, why)),
                     Err((Stop::Wrong(why), None)) => return Err(decoding(why)),
                 }
             } else if self.ended {
-                return Ok(None);
+                return self.failed.take().map_or(Ok(None), |message| Err(failed(message)));
             }
             self.more().await?;
         }
@@ -1364,7 +1447,7 @@ impl Rows {
             let names = |input: &mut Input<'_>| {
                 let count = input.length()?;
                 let names = (0..count).map(|_| input.text().map(String::from)).collect::<Read<Vec<_>>>()?;
-                let types = (0..count).map(|_| input.text().map(String::from)).collect::<Read<Vec<_>>>()?;
+                let types = (0..count).map(|_| input.length().and_then(|length| input.take(length)).map(|name| String::from_utf8_lossy(name).into_owned())).collect::<Read<Vec<_>>>()?;
                 Ok(names.into_iter().zip(types).collect::<Vec<_>>())
             };
             names(input).map_err(|stop| (stop, None))
@@ -1531,25 +1614,62 @@ mod tests {
 
     #[test]
     fn a_variants_value_is_of_the_variant_its_type_names() {
-        let members: &[Field] = &[("UInt64", u64::takes), ("UInt8", u8::takes), ("Array", Vec::<u64>::takes), ("Array", Vec::<String>::takes), ("DateTime", takes_time), ("DateTime64", takes_time)];
+        let members: &[Field] = &[
+            ("UInt64", u64::takes), ("UInt8", u8::takes), ("Array(UInt16)", Vec::<u16>::takes), ("Array(String)", Vec::<String>::takes), ("Array(UInt8)", Vec::<u8>::takes),
+            ("DateTime", takes_time), ("DateTime64(3)", takes_time), ("Ring", takes_points), ("LineString", takes_points),
+        ];
         fn takes_time(ty: &Ty) -> bool {
             matches!(ty, Ty::Instant { .. })
         }
+        fn takes_points(ty: &Ty) -> bool {
+            Vec::<(f64, f64)>::takes(ty)
+        }
         // In the order the server lists them, which is their names'.
-        let ty = Ty::parse("Variant(Array(String), Array(UInt64), DateTime, DateTime64(3), UInt64, UInt8)").unwrap();
+        let ty = Ty::parse("Variant(Array(String), Array(UInt16), Array(UInt8), DateTime('Asia/Tokyo'), DateTime64(3, 'UTC'), LineString, Ring, UInt64, UInt8)").unwrap();
         assert!(takes_variant(&ty, members));
         let of = |which: u8| variant(&ty, &mut Input(&[which]), members).unwrap().0;
-        assert_eq!([0, 1, 2, 3, 4, 5].map(of), [3, 2, 4, 5, 0, 1]);
-        assert!(variant(&ty, &mut Input(&[6]), members).is_err());
+        assert_eq!([0, 1, 2, 3, 4, 5, 6, 7, 8].map(of), [3, 2, 4, 5, 6, 8, 7, 0, 1]);
+        assert!(variant(&ty, &mut Input(&[9]), members).is_err());
         // One type of it alone, as a branch that is folded away leaves.
         assert!(takes_variant(&Ty::parse("Array(String)").unwrap(), members) && !takes_variant(&Ty::String, members));
-        // Two of one name each have a variant of their own.
-        let two: &[Field] = &[("Date", takes_date), ("Date", takes_date)];
-        fn takes_date(ty: &Ty) -> bool {
-            matches!(ty, Ty::Date { .. })
+        // One since changed is the only variant that takes it, or none.
+        assert!(takes_variant(&Ty::parse("Variant(Array(LowCardinality(String)))").unwrap(), members) && !takes_variant(&Ty::parse("Variant(DateTime64(6))").unwrap(), members));
+    }
+
+    #[test]
+    fn a_type_is_named_as_the_engine_names_it() {
+        for (server, own) in [
+            ("Enum8('it\\'s' = 1, 'a\\nb' = 2)", "Enum8('it''s', 'a\\nb')"),
+            ("DateTime('Europe/Paris')", "DateTime"),
+            ("Map(String, Array(Nullable(Decimal(9, 2))))", "Map(String, Array(Nullable(Decimal(10, 2))))"),
+            ("Tuple(a FixedString(3), b Tuple(UInt8, Date32))", "Tuple(a FixedString(3), b Tuple(UInt8, Date32))"),
+            ("Variant(Ring, UInt8)", "Variant(Ring, UInt8)"),
+            ("Tuple(Decimal(18, 4), Decimal(38, 0), Decimal(76, 3))", "Tuple(Decimal(19, 4), Decimal(39, 0), Decimal(76, 3))"),
+        ] {
+            assert_eq!(Ty::parse(server).unwrap().name(), own);
         }
-        let dates = [Ty::Date { wide: false }, Ty::Date { wide: false }];
-        assert_eq!((member(&dates, 0, two), member(&dates, 1, two)), (Some(0), Some(1)));
+    }
+
+    #[test]
+    fn an_enum_of_one_label_and_two_enums_are_text() {
+        assert_eq!((read::<String>("Enum8('only' = 1)", &[1]), read::<Option<String>>("Nullable(Enum16('only' = -2))", &[0, 0xfe, 0xff])), ("only".into(), Some("only".into())));
+        let either = "Variant(Enum16('a' = 1), Enum8('a' = 1))";
+        assert_eq!([&[0, 1, 0][..], &[1, 1], &[255]].map(|bytes| read::<Option<String>>(either, bytes)), [Some("a".into()), Some("a".into()), None]);
+    }
+
+    #[test]
+    fn a_servers_error_is_never_a_row() {
+        let error = b"\r\n__exception__\r\nrnywyenlaeqynhmu\r\nCode: 395. DB::Exception: No.\n30 rnywyenlaeqynhmu\r\n__exception__\r\n";
+        let whole = [b"rows\r".as_slice(), error].concat();
+        assert_eq!(failure(&whole), Some((5, "Code: 395. DB::Exception: No.".into())));
+        // Wherever the network breaks it, what came of it isn't read.
+        for end in 0..=whole.len() {
+            assert_eq!(sound(&whole[..end]), if end == 5 { 4 } else { end.min(5) }, "{end}");
+        }
+        assert_eq!((cut_off(&whole).as_deref(), cut_off(&whole[..47]).as_deref(), cut_off(b"rows\r\n__exce")), (Some("Code: 395. DB::Exception: No."), Some("Code: 3…"), None));
+        // A text that holds the marker is the result's own, unless it ends the way an error does.
+        let text = b"a\r\n__exception__\r\nrnywyenlaeqynhmu\r\nb";
+        assert_eq!((sound(text), failure(text), failure(FAILED)), (1, None, None));
     }
 
     #[test]
