@@ -1,5 +1,3 @@
-import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
 import type { Route } from 'darjeeling/route';
 import { structuredData } from 'darjeeling/site';
 import site from '@/docs.config';
@@ -8,27 +6,25 @@ import { HOME_AGENT_PROMPT } from '@/lib/agent-prompt';
 import { siteTitle, siteUrl } from '@/lib/layout.shared';
 import { movedAnchorsScript } from '@/lib/moved-anchors';
 import { ogAlt, ogSize } from '@/lib/og';
+import { homeOgImage } from '@/lib/og.server';
 import { source } from '@/lib/source';
 import { fetchStars } from '@/lib/stars';
 
 /**
  * Reylo's homepage, at / (components/home-landing.tsx); the docs open at /docs. Run at build time,
- * when the page is rendered to a file: the intro's description, for the metadata; the hash of the
- * link preview's route, which its URL carries, so that a change to the card changes the URL and the
- * caches of X and Slack fetch the new card; Reylo's star count, for the nav's GitHub pill, or none
- * when GitHub can't be reached; and the setup prompt the hero's "Copy agent prompt" copies.
+ * when the page is rendered to a file: the intro's description and the link preview's address
+ * (lib/og.server.ts), for the metadata; Reylo's star count, for the nav's GitHub pill, or none when
+ * GitHub can't be reached; and the setup prompt the hero's "Copy agent prompt" copies.
  */
 export async function loader() {
   const description = source.getPage([])?.data.description ?? '';
-  const og = createHash('sha256').update(await readFile('app/routes/opengraph-image.tsx')).digest('hex').slice(0, 16);
-  return { description, og, stars: await fetchStars(), agentPrompt: HOME_AGENT_PROMPT };
+  return { description, image: await homeOgImage(), stars: await fetchStars(), agentPrompt: HOME_AGENT_PROMPT };
 }
 
 /** The site's metadata: its title, the intro's description, and the link previews, whose image is app/routes/opengraph-image.tsx. */
 export function meta({ loaderData }: Route.MetaArgs<typeof loader>): Route.MetaDescriptors {
   if (!loaderData) return [];
-  const { description } = loaderData;
-  const image = `${siteUrl}/opengraph-image.png?${loaderData.og}`;
+  const { description, image } = loaderData;
   return [
     { title: siteTitle },
     { name: 'description', content: description },

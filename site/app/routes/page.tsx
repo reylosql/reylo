@@ -15,6 +15,7 @@ import { agentPromptFiles, readAgentPrompt } from '@/lib/agent-prompt';
 import { apiMovedAnchorsScript, codegenMovedAnchorsScript, migrateMovedAnchorsScript, typescriptMovedAnchorsScript } from '@/lib/moved-anchors';
 import { allPageItems, breadcrumbsFor, contentSlugOf, docsTitle, docsUrl, githubUrl, introUrl, isNestedDocSlug, markdownPath, pageLinks, productOf, siteUrl, visiblePageGroups } from '@/lib/layout.shared';
 import { ogAlt, ogSize } from '@/lib/og';
+import { homeOgImage } from '@/lib/og.server';
 import { PAGE_SECTIONS } from '@/lib/page-sections';
 import { unlistedPage } from '@/lib/rust-content';
 import { source } from '@/lib/source';
@@ -36,8 +37,8 @@ const CENTERED: Record<string, string> = {
  * Run at build time only, when each page is rendered to a file (vite.config.ts): the page
  * as the meta tags and the shell need it, without its content, which the component loads itself
  * (lib/content.ts). The link preview is the card Darjeeling draws for the page (docs.config.ts), or for
- * the intro the homepage's, and its URL carries a hash of what it is drawn from, so that a change to
- * the card changes the URL and the caches of X and Slack fetch the new card.
+ * the intro the homepage's (lib/og.server.ts), and its URL carries a hash of what it is drawn from, so
+ * that a change to the card changes the URL and the caches of X and Slack fetch the new card.
  */
 export async function loader({ params, request }: Route.LoaderArgs) {
   // All docs live under /docs (vite.config.ts): /docs is index.mdx, /docs/<prefix>/<name> is
@@ -57,7 +58,7 @@ export async function loader({ params, request }: Route.LoaderArgs) {
     title: page.data.title,
     description: page.data.description ?? '',
     tree: source.getPageTree(),
-    image: await ogImage(slug),
+    image: slug ? await ogImage(slug) : await homeOgImage(),
     agentPrompt,
     // The intro's star pill shows the numeric count; every docs footer carries Darjeeling's build-time label.
     stars: slug ? undefined : await fetchStars(),
