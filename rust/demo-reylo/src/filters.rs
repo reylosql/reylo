@@ -7,7 +7,12 @@ use futures_util::TryStreamExt;
     from posts p join users u on u.id = p.author_id
     where p.author_id = :author -- each clause goes after this comment
 ")]
-pub mod posts {}
+pub mod posts {
+    /// With the module's own macros and type.
+    pub fn newest(posts: &List) -> List {
+        order_by!(posts, "id desc")
+    }
+}
 
 /// A row type of this module's own, which no other can name.
 struct Post {
@@ -38,20 +43,12 @@ mod authored {
         };
     }
 
-    pub struct List(pub Vec<String>);
-
     #[sql("select id, title, author_id from posts")]
     pub mod posts {
         impl Row {
             pub async fn author(&self, pool: &sqlx::PgPool) -> Result<Option<String>, sqlx::Error> {
                 let user = query!("select name from users where id = $1", self.author_id).run(pool).await?;
                 Ok(user.filter(|_| filter!(self.title)).map(|user| user.name))
-            }
-        }
-
-        impl From<Vec<Row>> for List {
-            fn from(rows: Vec<Row>) -> Self {
-                List(rows.into_iter().map(|row| row.title).collect())
             }
         }
     }
@@ -177,7 +174,7 @@ pub async fn run(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
     assert!(posts.limit(0).run(pool).await?.is_empty());
     let authored = authored::posts::order_by!(authored::posts::Query {}.__list(), "id").limit(1).run(pool).await?;
     assert_eq!(authored[0].author(pool).await?.as_deref(), Some("ada"));
-    assert_eq!(authored::List::from(authored).0, ["hello"]);
+    assert_eq!(posts::newest(&posts).limit(1).run(pool).await?[0].id, 2);
     let (all, others) = (first::all::query!(), second::all::query!());
     assert_eq!((first::all::filter!(all, "id > 1").run(pool).await?.len(), second::all::filter!(others, "id > 0").run(pool).await?.len()), (1, 2));
     println!("filtered: {either:?}");

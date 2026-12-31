@@ -218,7 +218,12 @@ fn around(name: &str, query: &Query) -> syn::Result<()> {
 fn checked(kind: Kind, name: &str, query: &Query, text: &LitStr, args: &syn::punctuated::Punctuated<Expr, Token![,]>) -> syn::Result<TokenStream2> {
     let failed = |message: String| syn::Error::new(text.span(), message);
     let (dialect, driver) = dialect(query).map_err(failed)?;
-    let (project, statement) = read(query)?;
+    let (project, mut statement) = read(query)?;
+    if dialect == Dialect::Clickhouse {
+        // As it is sent, with the type of each parameter beside its name.
+        let sent = reylo_build::analysis::analyze_in(&project, &statement, None).ok().and_then(|(_, own)| Some(own["rewritten"]["sql"].as_str()?.to_string()));
+        statement = sent.unwrap_or(statement);
+    }
     let clause = reylo_build::clauses::clause(dialect, kind, name, &statement, &text.value()).map_err(|(why, at)| refused(text, [(why.as_str(), at)].into_iter()))?;
     let (_, analysis) = reylo_build::analysis::analyze_in(&project, &clause.sql, None).map_err(|why| failed(why.to_string()))?;
     if let Some(diagnostics) = analysis["diagnostics"].as_array().filter(|d| !d.is_empty()) {

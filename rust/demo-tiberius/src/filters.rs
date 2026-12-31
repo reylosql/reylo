@@ -6,6 +6,12 @@ use futures_util::TryStreamExt;
 #[reylo::sql(";with placed as (select id, user_id, total, note, placed_at from orders) select p.id, p.total, p.note, u.name from placed p join users u on u.id = p.user_id where u.id = @user;")]
 pub mod orders {}
 
+/// Named as a parameter is, which goes by its own name still.
+pub struct UserId(pub i32);
+
+#[reylo::sql("select id, total from orders where user_id = @UserId")]
+mod by_user {}
+
 pub async fn run(client: &mut Db) -> Result<(), Box<dyn std::error::Error>> {
     let ids = |rows: &[orders::Row]| rows.iter().map(|row| row.id).collect::<Vec<_>>();
     let orders = orders::query!(user = 1);
@@ -19,6 +25,11 @@ pub async fn run(client: &mut Db) -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!((orders.offset(1).run(client).await?.len(), orders.offset(5).limit(1).run(client).await?.len()), (1, 0));
     // A page's tie-break by a column the request sorts by, which SQL Server takes once.
     let tied = orders::order_by!(newest, "total, orders.id");
+    let commented = orders::order_by!("(ID) -- newest, first
+        desc, lower(name)");
+    assert_eq!(ids(&orders::order_by!(commented, "lower(name) desc, 1").run(client).await?), [2, 1]);
+    let by_user = by_user::query!(UserId = UserId(1).0);
+    assert_eq!(by_user::filter!("id > 1").count().run(client).await?, 1);
     assert_eq!((ids(&tied.limit(1).run(client).await?), ids(&orders::order_by!(tied, "[ID] desc, total desc").run(client).await?)), (vec![2], vec![2, 1]));
     // By either prefix, whichever its query has.
     assert_eq!(ids(&orders::filter!("name like :name and id > :user", name = "Ada%", user = 1).run(client).await?), [2]);

@@ -156,7 +156,7 @@ impl<T: IntoIterator<Item: AsRef<str>>> ClauseTexts for T {
     }
 }
 
-/// A part of a clause: the column it is, for an item of a sort on SQL Server, or nothing; its text up to each
+/// A part of a clause: what it sorts by, for an item of a sort on SQL Server, or nothing; its text up to each
 /// placeholder's number, with which of the clause's values stands there; and the text after the last.
 type Part = (&'static str, &'static [(&'static str, usize)], &'static str);
 
@@ -263,7 +263,7 @@ impl<D: Lists, Params: Listed<D>> Query<D, Params> {
         let mut sorted = Vec::new();
         for sort in sorts {
             for part in sort.parts {
-                // SQL Server refuses a column it sorts by already, which would sort nothing more.
+                // SQL Server refuses what it sorts by already, which would sort nothing more.
                 if !part.0.is_empty() && sorted.contains(&part.0) {
                     continue;
                 }

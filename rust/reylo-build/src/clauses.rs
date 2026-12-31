@@ -7,7 +7,7 @@ use crate::{Dialect, Driver};
 use proc_macro2::{Literal, TokenStream};
 use quote::quote;
 use reylo_engine_core::api::Column;
-use reylo_engine_core::lex::{body_end, lex, with_end, Lexed, Style};
+use reylo_engine_core::lex::{body_end, is_comment, lex, with_end, Lexed, Style};
 use serde_json::Value;
 use std::collections::{BTreeSet, HashSet};
 use syn::{Ident, LitStr};
@@ -99,8 +99,8 @@ pub struct Clause {
 /// What the run time writes of a clause: all of it, but for a sort on SQL Server, where each item is a part.
 #[derive(Debug, PartialEq)]
 pub(crate) struct Part {
-    /// The column the item is, or nothing: SQL Server refuses one it sorts by already.
-    column: String,
+    /// What the item sorts by, or nothing: SQL Server refuses one it sorts by already.
+    by: String,
     /// The text up to the number of each value, and which value it is.
     pieces: Vec<(String, usize)>,
     /// The text after the last.
@@ -118,8 +118,10 @@ fn of(dialect: Dialect) -> reylo_engine_core::dialect::Dialect {
     }
 }
 
-/// `sql` up to its last token, without the comments and semicolons after it.
+/// `sql` up to its last token, without the comments and semicolons after it, nor a byte order mark before it, which a
+/// database reads at the start of a statement alone.
 fn body(dialect: Dialect, sql: &str) -> &str {
+    let sql = sql.strip_prefix('\u{feff}').unwrap_or(sql);
     sql[..body_end(sql, of(dialect), None).unwrap_or(sql.len())].trim_end()
 }
 
@@ -170,7 +172,7 @@ pub fn clause(dialect: Dialect, kind: Kind, name: &str, query: &str, text: &str)
         prefix.push_str("query_");
     }
     let renamed = |name: &str| format!("{prefix}{name}");
-    // SQLite and SQL Server take one prefix to a statement, and the clause has its own.
+    // SQLite and SQL Server take one prefix to a statement, and ClickHouse one way to write a type. The clause's are its own.
     let sign = lexed.placeholders.first().and_then(|p| text[p.start..].chars().next()).filter(|c| matches!(c, ':' | '@' | '$'));
     let mut named = String::new();
     let mut at = 0;
@@ -179,6 +181,10 @@ pub fn clause(dialect: Dialect, kind: Kind, name: &str, query: &str, text: &str)
         let written = query[placeholder.start..placeholder.end].replacen(&placeholder.name, &renamed(&placeholder.name), 1);
         match sign {
             Some(sign) if written.starts_with([':', '@', '$']) => named.extend([sign.encode_utf8(&mut [0; 4]), &written[1..]]),
+            Some(':') if written.starts_with('{') => {
+                let (name, ty) = written.trim_matches(['{', '}']).split_once(':').unwrap_or_default();
+                named.push_str(&format!(":{}::{}", name.trim(), ty.trim()));
+            }
             _ => named.push_str(&written),
         }
         at = placeholder.end;
@@ -211,9 +217,35 @@ fn items(dialect: Dialect, text: &str) -> Option<Vec<&str>> {
     Some(items)
 }
 
-/// Which of `columns` the item of a T-SQL sort is, where it is one alone: `id`, `posts.id desc`, `[id]`.
-fn column_of<'c>(item: &str, columns: &[&'c str]) -> Option<&'c str> {
-    let mut rest = item.trim();
+/// What the item of a T-SQL sort sorts by, one text for each way to write it: the column it is, else its expression.
+/// Nothing for one that takes a value, which no other item is the same as.
+fn sorts_by(item: &str, columns: &[&str]) -> Option<String> {
+    let lexed = lex(item, of(Dialect::Sqlserver)).ok().filter(|lexed| lexed.placeholders.is_empty())?;
+    let (mut text, mut at) = (String::new(), 0);
+    for &(start, end) in lexed.opaque.iter().filter(|(start, _)| is_comment(&item[*start..])) {
+        text = text + &item[at..start] + " ";
+        at = end;
+    }
+    text += &item[at..];
+    let mut by = text.trim();
+    for direction in ["asc", "desc"] {
+        let Some((before, last)) = by.len().checked_sub(direction.len()).and_then(|at| by.split_at_checked(at)) else { continue };
+        if last.eq_ignore_ascii_case(direction) && before.ends_with(|c: char| c.is_whitespace() || matches!(c, ')' | ']' | '"')) {
+            by = before.trim_end();
+            break;
+        }
+    }
+    let whole = |inner: &&str| lex(inner, of(Dialect::Sqlserver)).is_ok_and(|lexed| escapes(inner, &lexed).is_none());
+    while let Some(inner) = by.strip_prefix('(').and_then(|by| by.strip_suffix(')')).filter(whole) {
+        by = inner.trim();
+    }
+    let counted = by.parse::<usize>().ok().and_then(|n| columns.get(n.checked_sub(1)?).copied());
+    Some(counted.or_else(|| column_of(by, columns)).unwrap_or(by).to_string())
+}
+
+/// Which of `columns` a T-SQL name is: `id`, `posts.id`, `[id]`.
+fn column_of<'c>(name: &str, columns: &[&'c str]) -> Option<&'c str> {
+    let mut rest = name;
     loop {
         let quoted = |close| rest[1..].find(close).map(|end| (&rest[1..=end], &rest[end + 2..]));
         let (name, after) = match rest.chars().next()? {
@@ -221,12 +253,11 @@ fn column_of<'c>(item: &str, columns: &[&'c str]) -> Option<&'c str> {
             '"' => quoted('"')?,
             _ => rest.split_at(rest.find(|c: char| !c.is_alphanumeric() && !matches!(c, '_' | '$' | '#' | '@')).unwrap_or(rest.len())),
         };
-        let after = after.trim_start();
-        if ["", "asc", "desc"].iter().any(|end| after.eq_ignore_ascii_case(end)) {
+        if after.is_empty() {
             // As written, where the database tells names apart by case.
             return columns.iter().find(|column| **column == name).or_else(|| columns.iter().find(|column| column.to_lowercase() == name.to_lowercase())).copied();
         }
-        rest = after.strip_prefix('.')?.trim_start();
+        rest = after.trim_start().strip_prefix('.')?.trim_start();
     }
 }
 
@@ -277,8 +308,8 @@ impl Clause {
                 at = to;
             }
             text.push_str(sql.get(at..ends)?);
-            let column = if items.len() > 1 || dialect == Dialect::Sqlserver && self.kind == Kind::OrderBy { column_of(item, &columns).unwrap_or_default().to_string() } else { String::new() };
-            parts.push(Part { column, pieces, rest: text });
+            let by = if (dialect, self.kind) == (Dialect::Sqlserver, Kind::OrderBy) { sorts_by(item, &columns).unwrap_or_default() } else { String::new() };
+            parts.push(Part { by, pieces, rest: text });
             // Past its comma.
             at = ends + 1;
         }
@@ -305,7 +336,7 @@ fn refusal(name: &str, dialect: Dialect, analysis: &Value, columns: &[Column]) -
     let why = if outer.is_null() {
         match dialect {
             Dialect::Sqlserver => "Reylo adds to a statement it reads as one select, with no `option` or `for` at its end".to_string(),
-            _ => "Reylo adds to a select, and this statement isn't one".into(),
+            _ => "Reylo adds to a statement it reads as one select, and it doesn't read this one so".into(),
         }
     } else if says("limit") {
         "its statement ends with a page of its own, so leave that out and page with .limit() and .offset()".into()
@@ -381,12 +412,12 @@ impl Values<'_> {
     /// The parameters of `clause` as the clause.
     pub fn clause(&self, clause: &Clause, id: &TokenStream, analysis: &Value) -> Option<TokenStream> {
         let (binds, on) = (self.binds(&quote!(Params)), on(self.dialect, self.driver).1);
-        let parts = clause.parts(self.dialect, analysis)?.into_iter().map(|Part { column, pieces, rest }| {
+        let parts = clause.parts(self.dialect, analysis)?.into_iter().map(|Part { by, pieces, rest }| {
             let pieces = pieces.iter().map(|(text, value)| {
                 let value = Literal::usize_unsuffixed(*value);
                 quote!((#text, #value))
             });
-            quote!((#column, &[#(#pieces),*], #rest))
+            quote!((#by, &[#(#pieces),*], #rest))
         });
         let count = Literal::usize_unsuffixed(self.args.len());
         Some(quote! {
@@ -452,6 +483,7 @@ impl Module<'_> {
         let borrows = fields.iter().any(|field| field.text.is_some());
         let kept = if borrows { quote!(__ReyloParams) } else { quote!(Params) };
         let (names, types): (Vec<_>, Vec<_>) = fields.iter().map(|field| (&field.name, &field.kept)).unzip();
+        let places = (0..names.len()).map(syn::Index::from);
         let own = borrows.then(|| {
             quote! {
                 /// The query's parameters as its list keeps them.
@@ -475,8 +507,10 @@ impl Module<'_> {
                 const STATEMENT: ::reylo::__private::Statement = ::reylo::__private::Statement { with: #with, body: #body, name: #rows, sent: #statement, source: #source, values: #count };
             }
             impl ::reylo::__private::Starts<#kept, (#(#types,)*)> for ::reylo::__private::Of<#id> {
-                fn start((#(#names,)*): (#(#types,)*)) -> #kept {
-                    #kept { #(#names),* }
+                #[allow(unused_variables)]
+                fn start(values: (#(#types,)*)) -> #kept {
+                    // By its place, since a name here could be a constant's of the crate.
+                    #kept { #(#names: values.#places),* }
                 }
             }
             impl #kept {
@@ -509,18 +543,23 @@ mod tests {
             assert_eq!(checked(Kind::Filter, text).unwrap_err().1, at, "{text}");
         }
         assert!(checked(Kind::Filter, "title = ') ; ('").is_ok());
+        // A file's byte order mark, which only the start of a statement may have.
+        assert_eq!(around(Dialect::Mysql, "posts", "\u{feff}select 1 as n;"), "select * from (\nselect 1 as n\n) `posts`");
+        // ClickHouse takes one way to write a type to a statement.
+        let either = |text| clause(Dialect::Clickhouse, Kind::Filter, "posts", "select id from posts where id > {after: Array(Int32)}", text).unwrap().sql;
+        assert!(either("id < :id::Int32").contains("id > :after::Array(Int32)\n") && either("id < {id:Int32}").contains("id > {after: Array(Int32)}\n"));
         // SQL Server takes a `with` before the query around it alone.
         let with = clause(Dialect::Sqlserver, Kind::Filter, "r#type", ";with a as (select @a as n) select n from a", "n = :n").unwrap();
         assert_eq!(with.sql, ";with a as (select :a as n) select * from (\nselect n from a\n) [type] where (n = :n)");
     }
 
-    /// Each part of a sort on SQL Server: its column, and its text with which value each number is.
+    /// Each part of a sort on SQL Server: what it sorts by, and its text with which value each number is.
     fn clause_of_a_sort(text: &str) -> Vec<(String, String)> {
         use reylo_engine_core::lex::{rewrite, Target};
         let sort = clause(Dialect::Sqlserver, Kind::OrderBy, "posts", "select id, title from posts where b = @x", text).unwrap();
         let rewritten = rewrite(&sort.sql, &lex(&sort.sql, of(Dialect::Sqlserver)).unwrap(), Target::AtNumbered);
         let parts = sort.parts(Dialect::Sqlserver, &serde_json::json!({ "rewritten": rewritten, "columns": [{ "name": "id" }, { "name": "title" }] })).unwrap();
-        parts.into_iter().map(|part| (part.column, part.pieces.iter().map(|(text, value)| format!("{text}#{value}")).collect::<String>() + &part.rest)).collect()
+        parts.into_iter().map(|part| (part.by, part.pieces.iter().map(|(text, value)| format!("{text}#{value}")).collect::<String>() + &part.rest)).collect()
     }
 
     #[test]
@@ -532,8 +571,8 @@ mod tests {
             // ClickHouse's engine writes each one's type.
             let typed = |name: &str, written: &str| if dialect == Dialect::Clickhouse { format!("{{{name}:Array(String)}}") } else { written.into() };
             let rewritten = rewrite_with(&filter.sql, &lex(&filter.sql, of(dialect)).unwrap(), target, &typed);
-            let [Part { column, pieces, rest }] = &filter.parts(dialect, &serde_json::json!({ "rewritten": rewritten })).unwrap()[..] else { panic!("{text}") };
-            assert_eq!(column, "");
+            let [Part { by, pieces, rest }] = &filter.parts(dialect, &serde_json::json!({ "rewritten": rewritten })).unwrap()[..] else { panic!("{text}") };
+            assert_eq!(by, "");
             (pieces.iter().map(|(text, value)| format!("{text}#{value}")).collect::<String>(), rest.clone())
         };
         let clause = "a = :x or a > :y or :x is null";
@@ -541,9 +580,12 @@ mod tests {
         assert_eq!(pieces(Dialect::Mysql, Target::Question, clause), ("a = ?#0 or a > ?#1 or ?#2".into(), " is null".into()));
         assert_eq!(pieces(Dialect::Sqlserver, Target::AtNumbered, clause), ("a = @p_#0 or a > @p_#1 or @p_#0".into(), " is null".into()));
         assert_eq!(pieces(Dialect::Clickhouse, Target::Braced, &clause.replace(":x", "{x:Array(String)}").replace(":y", "{y: Array(String)}")), ("a = {reylo_#0:Array(String)} or a > {reylo_#1:Array(String)} or {reylo_#0".into(), ":Array(String)} is null".into()));
-        // SQL Server's sorts have a part to each item, with the column it is.
+        // SQL Server's sorts have a part to each item, with what it sorts by.
         let sort = clause_of_a_sort("[ID] desc, posts.title , iif(id > @x, 1, 2), id + @y desc, lower(id)");
-        assert_eq!(sort, [("id", "[ID] desc"), ("title", " posts.title "), ("", " iif(id > @p_#0, 1, 2)"), ("", " id + @p_#1 desc"), ("", " lower(id)")].map(|(column, text)| (column.to_string(), text.to_string())));
+        assert_eq!(sort, [("id", "[ID] desc"), ("title", " posts.title "), ("", " iif(id > @p_#0, 1, 2)"), ("", " id + @p_#1 desc"), ("lower(id)", " lower(id)")].map(|(by, text)| (by.to_string(), text.to_string())));
+        for (item, by) in [("id /* a, b */ desc", "id"), ("-- newest\n id DESC", "id"), ("((posts.[Id])) asc", "id"), ("2 desc", "title"), ("(id) + (1)", "(id) + (1)"), ("[id]desc", "id"), ("iddesc", "iddesc"), ("title collate Latin1_General_BIN desc", "title collate Latin1_General_BIN")] {
+            assert_eq!(sorts_by(item, &["id", "title"]).as_deref(), Some(by), "{item}");
+        }
         // A string that holds what stands before a clause is the clause's own.
         assert_eq!(pieces(Dialect::Sqlite, Target::Numbered, "a = '\n) \"type\" where (' or a = :x"), ("a = '\n) \"type\" where (' or a = ?#0".into(), String::new()));
     }

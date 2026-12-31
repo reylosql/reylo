@@ -165,17 +165,22 @@ fn overrides(own: &mut Vec<Item>) -> syn::Result<Overrides> {
     Ok(found)
 }
 
-/// The macros the module's own items call by a name alone, and `List` where they name it, which are ones around it.
+/// The macros named as the module's own that its items call and mean another of, by a name alone: `reylo::query!`, which
+/// takes a string, and any `filter!` or `order_by!` that takes none.
 fn used(tokens: TokenStream2, out: &mut BTreeSet<String>) {
     use proc_macro2::TokenTree;
     let tokens: Vec<TokenTree> = tokens.into_iter().collect();
-    let is = |at: usize, c: char| matches!(tokens.get(at), Some(TokenTree::Punct(p)) if p.as_char() == c);
+    let is = |at: Option<usize>, c: char| matches!(at.and_then(|at| tokens.get(at)), Some(TokenTree::Punct(p)) if p.as_char() == c);
     for (i, token) in tokens.iter().enumerate() {
         match token {
             TokenTree::Group(group) => used(group.stream(), out),
-            TokenTree::Ident(name) if i == 0 || !is(i - 1, ':') || i == 1 || !is(i - 2, ':') => {
-                let called = is(i + 1, '!') && matches!(tokens.get(i + 2), Some(TokenTree::Group(_)));
-                if called || name == "List" {
+            TokenTree::Ident(name) if is(Some(i + 1), '!') && !(is(i.checked_sub(1), ':') && is(i.checked_sub(2), ':')) => {
+                let Some(TokenTree::Group(given)) = tokens.get(i + 2) else { continue };
+                let given: Vec<TokenTree> = given.stream().into_iter().collect();
+                let text = |at: usize| matches!(given.get(at), Some(TokenTree::Literal(text)) if syn::parse_str::<LitStr>(&text.to_string()).is_ok());
+                let on = given.iter().position(|token| matches!(token, TokenTree::Punct(p) if p.as_char() == ','));
+                let other = if name == "query" { text(0) } else { !text(0) && !on.is_some_and(|comma| text(comma + 1)) };
+                if other {
                     out.insert(name.to_string());
                 }
             }
@@ -471,4 +476,23 @@ fn expand_enum(project: &Arc<Found>, at: &LitStr, mut item: ItemEnum) -> syn::Re
         Dialect::Sqlserver | Dialect::Clickhouse => quote!(),
     };
     Ok(quote!(#item #trait_impl ::reylo::__private::if_sqlx! { #sqlx }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_module_leaves_a_name_to_a_macro_of_another() {
+        let left = |items: TokenStream2| {
+            let mut out = BTreeSet::new();
+            used(items, &mut out);
+            ["query", "filter", "order_by"].into_iter().filter(|name| out.contains(*name)).collect::<Vec<_>>()
+        };
+        assert_eq!(left(quote!(fn a(id: i32) { Row { user: query!("select 1 as n", id) } })), ["query"]);
+        assert_eq!(left(quote!(fn a() { filter!(self.title); order_by!() })), ["filter", "order_by"]);
+        // The module's own, and one with a path.
+        assert!(left(quote!(fn a(posts: &List) { filter!(posts, r#"id > 1"#); order_by!("id"); query!(id = 1); query!() })).is_empty());
+        assert!(left(quote!(fn a(filter: i32) { reylo::query!("select 1 as n"); if filter != (1) { super::filter!(1) } })).is_empty());
+    }
 }

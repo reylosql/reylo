@@ -203,8 +203,8 @@ pub struct Overrides {
     pub params: Option<Partial>,
     /// The names of the crate's own items in the module, which the generated ones leave to them.
     pub taken: BTreeSet<String>,
-    /// The names those items have from outside the module: each a `use` brings in, each macro they call and `List`,
-    /// which the module's macros and its `List` leave to them.
+    /// The names those items have from outside the module: each a `use` brings in, and each macro they call that is none
+    /// of the module's own, which leave their names to them.
     pub used: BTreeSet<String>,
     /// What the module's own macros go by.
     pub queryable: Option<clauses::Queryable>,
@@ -953,7 +953,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
             return query.refused(&format!("it returns {rows}, so run it as {}::Query", query.name), &overrides.used);
         }
         let source = analysis["source"].as_str().map_or_else(String::new, |source| format!(" {}", sqlcommenter::comment(source)));
-        let names_list = !overrides.taken.contains("List") && !overrides.used.contains("List") && !finished.has("List");
+        let names_list = !overrides.taken.contains("List") && !finished.has("List");
         clauses::Module { query, values: bound, analysis, columns: &columns, fields: &list_fields, statement: &statement, source, names_list, used: &overrides.used }.items()
     });
     let tokens = quote! {
