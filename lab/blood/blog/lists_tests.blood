@@ -58,6 +58,15 @@ test "a list is filtered, sorted, paged and counted" {
             for open in [sql"title = 'a", sql"title = \"a", sql"true /* all", sql"title = $$$$a", sql"title = $$t$$a"] {
                 assert titles(posts.filter(open).order_by(sql"id").limit(1)).starts_with("Error.Syntax")
             }
+            // A value inside quotes is only text there, which Postgres would read `'$$2'` as.
+            let (days, five) = (30i64, 5i64)
+            for quoted in [sql"published_at > now() - interval '$days days'", sql"title not like '%$five%'", sql"not (tags @> '{$five}')", sql"title = $$q$$$five$$q$$", sql"\"$five\" = 1", sql"true -- and id > $five, it's off\n and title not like '%$five%'"] {
+                assert titles(posts.filter(quoted)).starts_with("a value in a filter or a sort is inside quotes")
+            }
+            assert titles(by_id.filter(sql"title like '%' || $x || '%' or title = E'it\\'s $$1 ? 100%' and '$$1' <> $x")) == "it's $$1 ? 100%"
+            assert titles(by_id.filter(sql.or_all([sql"title = E'it\\'s'", sql"title = $x -- it's x"]))) == "" && titles(by_id.filter(sql.and_all([sql"title <> $$$$a--$$$$", sql"title = 'a' or title = $x"]))) == "a"
+            // A filter is one condition, alone too, so that a count and its rows agree.
+            assert titles(posts.filter(sql"true limit 2")).starts_with("Error.Syntax") && titles(by_id.filter(sql"").filter(sql"title = 'a'")) == "a"
             // A column's name as a value would sort nothing.
             let (column, wrong) = ("title", "titel")
             for by in [sql"$column", sql"$column desc", sql"id, $column nulls last", sql" $column , id"] {
@@ -65,12 +74,13 @@ test "a list is filtered, sorted, paged and counted" {
             }
             assert titles(posts.order_by(sql"${sql.ident(column)} desc")) == "it's $$1 ? 100%,c,b,a"
             assert titles(posts.order_by(sql"case when title = $column then 0 else 1 end, coalesce(title, $column, 'x')")) == "a,b,c,it's $$1 ? 100%"
+            assert titles(posts.order_by(sql"array[title, $column], id")) == "a,b,c,it's $$1 ? 100%"
             assert titles(posts.order_by(sql"${sql.ident(wrong)}")) == "Error.Usage"
             // The database's own words, and the connection is as it was.
             assert sql.pg.Pg.last_server_error() is .Some(said) && said.message.contains("\"titel\" does not exist")
             let sent = by_id.filter(sql"title = $x").sql()?
             assert sent.starts_with("select * from (\n-- A user's posts, to filter as the program runs.\nwith own as (select * from posts where user_id = $$1)\n")
-            assert sent.ends_with("\njoin users u on u.id = own.user_id\n) \"find_posts\" WHERE title = $$2 ORDER BY id /*file='queries%2Ffind_posts.sql'*/")
+            assert sent.ends_with("\njoin users u on u.id = own.user_id\n) \"find_posts\" where (title = $$2) ORDER BY id /*file='queries%2Ffind_posts.sql'*/")
             sql.tx { tx =>
                 provide { sql.InTx(tx.id()) } {
                     let _ = sql"update posts set title = 'z' where title = 'a' and user_id = $ada".exec()?

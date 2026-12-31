@@ -28,7 +28,11 @@ test "a list is filtered, sorted, paged and counted" {
         assert by_id.filter(sql"total > $five").count()? == 2
         assert ids(orders.filter(sql"id > 0 -- all").order_by(sql"id desc -- last first").limit(2)) == "4,2"
         for open in [sql"\"group\" = 'a", sql"id > 0 /* all"] { assert ids(orders.filter(open).order_by(sql"id").limit(1)).starts_with("Error.Syntax") }
-        let column = "total"
+        let (column, never) = ("total", 0.0f64 / 0.0f64)
+        assert ids(orders.filter(sql"\"group\" like '%$column%'")).starts_with("a value in a filter or a sort is inside quotes")
+        assert ids(by_id.filter(sql.and_all([sql"id > 0 /* a /* b */", sql"paid = $paid"]))) == "1,4"
+        assert ids(orders.filter(sql"total <> $never")) == "can't hold NaN, which SQLite keeps as NULL"
+        assert ids(orders.filter(sql"1 = 1 limit 1")).starts_with("Error.")
         assert ids(orders.order_by(sql"$column desc")) == "can't sort by a value, which is the same for every row: write the column in the SQL"
         assert ids(orders.order_by(sql"${sql.ident(column)}")) == "2,4,1"
         // Blood's SQLite reads no unknown name in quotes as text.
