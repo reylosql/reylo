@@ -106,6 +106,13 @@ pub struct Numbers {
     n: Decimal,
 }
 
+#[reylo::sql("select r.f as f from :rows::rows(f float(10, 2) not null) as r")]
+mod own_scaled {
+    pub struct Params {
+        pub rows: Vec<reylo::serde_json::Value>,
+    }
+}
+
 #[reylo::sql("select r.days as days from :rows::rows(days set('mon', 'tue', 'wed')) as r")]
 mod own_shifts {
     pub struct Params {
@@ -271,6 +278,9 @@ async fn main() -> Result<(), sqlx::Error> {
     read.iter().enumerate().for_each(|(i, row)| same(i, row.x.unwrap(), row.y.unwrap(), row.n.unwrap()));
     let rows = sent.iter().zip(0..).map(|(&(x, y, n), id)| Numbers { id, x, y, n }).collect();
     own_numbers::Query { rows }.run(&pool).await?.iter().enumerate().for_each(|(i, row)| same(i, row.x.unwrap(), row.y.unwrap(), row.n.unwrap()));
+
+    let scaled = own_scaled::Query { rows: vec![reylo::serde_json::json!({ "f": 0.015 })] }.run(&pool).await?;
+    assert_eq!(scaled[0].f, Some(0.02));
 
     // Writes, in a transaction that is rolled back: each returns how many rows it wrote.
     let mut tx = pool.begin().await?;
