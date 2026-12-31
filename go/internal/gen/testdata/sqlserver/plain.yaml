@@ -1,0 +1,5 @@
+go:
+  codecs:
+    decimal: float64
+    date: string
+    datetime: string

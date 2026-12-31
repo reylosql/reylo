@@ -70,3 +70,13 @@ nested | timestamp | -infinity | any array built column compared composite compo
 nested | timestamp | infinity | any array built column compared composite composites dimensions json jsondimensions jsonlist jsonrow jsonvalue nullable nulldimensions nulls row rows rowscomposites
 nested | timestamptz | -infinity | any array built column compared composite composites dimensions json jsondimensions jsonlist jsonrow jsonvalue nullable nulldimensions nulls row rows rowscomposites
 nested | timestamptz | infinity | any array built column compared composite composites dimensions json jsondimensions jsonlist jsonrow jsonvalue nullable nulldimensions nulls row rows rowscomposites
+plain | geography | * | json(as JSON) jsonlist(as JSON) jsonrow(as JSON) jsonvalue(as JSON)
+plain | geometry | * | json(as JSON) jsonlist(as JSON) jsonrow(as JSON) jsonvalue(as JSON)
+plain | money | -92233720368547758.08 | any array column compared composite composites json jsonlist jsonrow jsonvalue nullable nulls row rows rowscomposites
+plain | money | 92233720368547758.07 | any array column compared composite composites json jsonlist jsonrow jsonvalue nullable nulls row rows rowscomposites
+plain | numeric | 12345678901234567890.0123456789 | any array column compared composite composites json jsonlist jsonrow jsonvalue nullable nulls row rows rowscomposites
+plain | numeric | 1e130 | any array column compared composite composites json jsonlist jsonrow jsonvalue nullable nulls row rows rowscomposites
+plain | numeric | 99999999999999999999999999999999999999 | any array column compared composite composites json jsonlist jsonrow jsonvalue nullable nulls row rows rowscomposites
+plain | price | 12345678901234567890.123 | any array column compared composite composites json jsonlist jsonrow jsonvalue nulls row rows rowscomposites
+plain | reals | * | any array column(write) composite composites empty json jsonrow jsonvalue(as JSON) nullable(write) nulls rows rowscomposites
+plain | regclass | pg_class | any(another type) compared(another type)

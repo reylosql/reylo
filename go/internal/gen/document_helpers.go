@@ -427,6 +427,15 @@ func reyloJSONReal[T ~float32 | ~float64](dst *T, b []byte) error {
 	return err
 }
 `},
+		"reyloJSONExact": {needs: []string{"reyloJSONText", "reyloExact"}, src: `// reyloJSONExact reads a decimal in a document as a float64 that is that number.
+func reyloJSONExact(dst *float64, b []byte) error {
+	text, err := reyloJSONText(b)
+	if err == nil {
+		*dst, err = reyloExact(string(text))
+	}
+	return err
+}
+`},
 		"reyloOfText": {imports: []string{"strconv"}, needs: []string{"reyloJSONText"}, src: `// reyloOfText reads a value in a document as parse does what a driver gives for its column.
 func reyloOfText[T any](parse func(any) (T, error)) func(*T, []byte) error {
 	return func(dst *T, b []byte) error {

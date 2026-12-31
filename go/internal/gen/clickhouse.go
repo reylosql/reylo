@@ -216,8 +216,11 @@ func (m *mapper) clickhouseReading(t *Type, at place) (r reading, err error) {
 		// A BFloat16 too, whose every value a float32 holds.
 		return same(map[bool]string{true: "float32", false: "float64"}[t.MantissaBits <= 23])
 	case "decimal":
-		if m.pkg.codecs.Decimal == "string" {
+		switch m.pkg.codecs.Decimal {
+		case "string":
 			return reading{"string", raw(shopspring), m.helper("reyloCHDecimalString")}, nil
+		case "float64":
+			return reading{"float64", raw(shopspring), m.helper("reyloCHDecimalExact")}, nil
 		}
 		return same(m.file.named(shopspring))
 	case "uuid":
@@ -235,11 +238,17 @@ func (m *mapper) clickhouseReading(t *Type, at place) (r reading, err error) {
 		name, err := m.enumType(t, at)
 		return reading{name, "string", m.helper("reyloCHLabelOf") + "[" + name + "]"}, err
 	case "date":
-		if m.pkg.codecs.Date == civilPath+".Date" {
+		switch m.pkg.codecs.Date {
+		case civilPath + ".Date":
 			return reading{m.file.named(civilPath + ".Date"), raw("time.Time"), m.helper("reyloCHCivilDay")}, nil
+		case "string":
+			return reading{"string", raw("time.Time"), m.helper("reyloCHDayText")}, nil
 		}
 		return reading{m.file.named("time.Time"), m.file.named("time.Time"), m.helper("reyloCHDay")}, nil
 	case "instant":
+		if m.pkg.codecs.Instant == "string" {
+			return reading{"string", raw("time.Time"), fmt.Sprintf("%s(%d)", m.helper("reyloCHInstantText"), max(t.seconds(), 0))}, nil
+		}
 		return reading{m.file.named("time.Time"), m.file.named("time.Time"), fmt.Sprintf("%s(%d)", m.helper("reyloCHInstant"), max(t.seconds(), 0))}, nil
 	case "struct":
 		return m.clickhouseTuple(t, at)
@@ -598,8 +607,11 @@ func (m *mapper) clickhouseWriter(s Slot, goType, where string) (string, error) 
 		}
 		return m.helper("reyloCHFloat") + "[" + goType + "]", nil
 	case "decimal":
-		if goType == "string" {
+		switch goType {
+		case "string":
 			return fmt.Sprintf("%s(%d, %d)", m.helper("reyloCHNumber"), t.Precision-t.Scale, t.Scale), nil
+		case "float64":
+			return fmt.Sprintf("%s(%d, %d)", m.helper("reyloCHExact"), t.Precision-t.Scale, t.Scale), nil
 		}
 		return fmt.Sprintf("%s(%d, %d)", m.helper("reyloCHDecimal"), t.Precision-t.Scale, t.Scale), nil
 	case "uuid":
@@ -618,9 +630,16 @@ func (m *mapper) clickhouseWriter(s Slot, goType, where string) (string, error) 
 		if strings.HasPrefix(goType, "civil.") {
 			return m.helper("reyloCHCivilDate") + "(" + between() + ")", nil
 		}
+		if goType == "string" {
+			return m.helper("reyloCHDateText") + "(" + between() + ")", nil
+		}
 		return m.helper("reyloCHDate") + "(" + between() + ")", nil
 	case "instant":
-		return fmt.Sprintf("%s(%d, %s, %t)", m.helper("reyloCHTime"), max(t.seconds(), 0), between(), m.utc), nil
+		write := fmt.Sprintf("%s(%d, %s, %t)", m.helper("reyloCHTime"), max(t.seconds(), 0), between(), m.utc)
+		if goType == "string" {
+			return m.helper("reyloCHTimeText") + "(" + write + ")", nil
+		}
+		return write, nil
 	case "array":
 		if isMapType(t) {
 			f := t.Element.Type.Fields

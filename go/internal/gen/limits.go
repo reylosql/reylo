@@ -123,7 +123,7 @@ func (t *Type) digits(own bool) int {
 	return 6
 }
 
-// asText is a value whose Go type is a string, or a decimal's, as a *string that is nil for a null.
+// asText is a value whose Go type is a string, or a decimal of any, as a *string that is nil for a null.
 func (m *mapper) asText(t *Type, goType, field string) string {
 	if !strings.HasPrefix(goType, "*") {
 		field = "&" + field
@@ -132,6 +132,9 @@ func (m *mapper) asText(t *Type, goType, field string) string {
 	case m.pkg.codec(t) == shopspring:
 		m.pkg.uses["reyloDecimalText"] = true
 		return "reyloDecimalText(" + field + ")"
+	case t.Kind == "decimal" && strings.TrimPrefix(goType, "*") == "float64":
+		m.pkg.uses["reyloExactText"] = true
+		return "reyloExactText(" + field + ")"
 	case strings.TrimPrefix(goType, "*") != "string":
 		return "(*string)(" + field + ")"
 	}

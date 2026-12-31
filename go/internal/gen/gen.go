@@ -152,6 +152,10 @@ func Generate(codecs Codecs, pkgName string, files []string, descs []Descriptor)
 		return nil, err
 	}
 	p := newPkg(pkgName, t)
+	if codecs.Vector == "[]float32" {
+		// The default by its name.
+		codecs.Vector = ""
+	}
 	p.codecs, p.dialect = codecs, dialect
 	outs := map[string][]byte{}
 	var errs []error

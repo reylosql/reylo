@@ -2410,9 +2410,8 @@ func reyloScanAs[T any](dst *T, read func(format int16, src []byte, dst *T) erro
 				*dst = v.Slice()
 				return nil
 			}
-			if _, ok := v.(interface{ Indices() []int32 }); ok {
-				// Its sparse one, whose text Postgres's is.
-				return read(pgtype.TextFormatCode, []byte(fmt.Sprint(v)), dst)
+			if v, ok := v.(fmt.Stringer); ok {
+				return read(pgtype.TextFormatCode, []byte(v.String()), dst)
 			}
 		case int64:
 			// An xid's or a cid's number, which is never negative: older versions of pgx wrap a large xid8's.

@@ -3,3 +3,4 @@ go:
     decimal: github.com/shopspring/decimal.Decimal
     date: cloud.google.com/go/civil.Date
     datetime: cloud.google.com/go/civil.DateTime
+    geometry: github.com/twpayne/go-geom.T

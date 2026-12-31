@@ -4,6 +4,7 @@ import (
 	"database/sql"
 	"encoding/json"
 	"os"
+	"reflect"
 	"strings"
 	"testing"
 	"time"
@@ -16,6 +17,7 @@ import (
 	"github.com/reylosql/reylo/go/e2e/dsn"
 	"github.com/reylosql/reylo/go/e2e/mssqlcodecs"
 	"github.com/reylosql/reylo/go/e2e/mssqldb"
+	"github.com/reylosql/reylo/go/e2e/mssqlplain"
 )
 
 func open(t *testing.T) *sql.DB {
@@ -88,6 +90,12 @@ func TestKeptTimes(t *testing.T) {
 			t.Errorf("since %s: %+v %v", since, ids, err)
 		}
 	}
+	// A datetime's ticks are 1/300 of a second, so a time between two of them is compared as it is, inside dateadd too.
+	for from, want := range map[time.Time]int{stored: 1, stored.Add(1500 * time.Microsecond): 0, stored.Add(1500*time.Microsecond - time.Hour): 1} {
+		if codes, err := (mssqldb.CodesWithinQuery{From: from}).Run(ctx, db); err != nil || len(codes) != want {
+			t.Errorf("within an hour of %s: %+v %v", from, codes, err)
+		}
+	}
 }
 
 // TestCodecs writes and reads the same table as the Go types codecs.yaml names.
@@ -127,6 +135,54 @@ func TestCodecs(t *testing.T) {
 		if _, err := bad.Run(ctx, db); err == nil || !strings.Contains(err.Error(), "is no civil.Date") {
 			t.Errorf("%v: %v", due, err)
 		}
+	}
+}
+
+// TestPlain writes and reads decimals as float64, and dates and times as text.
+func TestPlain(t *testing.T) {
+	ctx, db := t.Context(), open(t)
+	discount, paid, opened, closes := -0.0001, "9999-12-31", "2026-12-29T09:30:00", "17:00:00"
+	q := mssqlplain.InsertInvoiceQuery{ID: guuid.New(), Total: 1234.5, Discount: &discount, Due: "0001-01-01", Paid: &paid, SentAt: "2026-12-29T10:11:12.1234567", OpenedAt: &opened, Opens: "09:00:00", Closes: &closes}
+	if _, err := q.Run(ctx, db); err != nil {
+		t.Fatal(err)
+	}
+	r, err := mssqlplain.GetInvoiceQuery{ID: q.ID}.Run(ctx, db)
+	if err != nil || r == nil {
+		t.Fatalf("get %v %v", r, err)
+	}
+	if got := (mssqlplain.InsertInvoiceQuery{ID: r.ID, Total: r.Total, Discount: r.Discount, Due: r.Due, Paid: r.Paid, SentAt: r.SentAt, OpenedAt: r.OpenedAt, Opens: r.Opens, Closes: r.Closes}); !reflect.DeepEqual(got, q) || r.Doc.Total != 1234.5 || r.Doc.Due != q.Due {
+		t.Errorf("read %+v\nwrote %+v", r, q)
+	}
+	// A datetime read is the one its row holds, whose ticks are 1/300 of a second, and none after itself.
+	if _, err := db.ExecContext(ctx, "delete from codes; insert into codes (code, at) values ('tick', '2026-12-29T10:11:12.003')"); err != nil {
+		t.Fatal(err)
+	}
+	ticks, err := mssqlplain.CodesAfterQuery{At: "2026-12-29"}.Run(ctx, db)
+	if err != nil || len(ticks) != 1 || ticks[0].At != "2026-12-29T10:11:12.003" {
+		t.Fatalf("read %+v %v", ticks, err)
+	}
+	if after, err := (mssqlplain.CodesAfterQuery{At: ticks[0].At}).Run(ctx, db); err != nil || len(after) != 0 {
+		t.Errorf("after itself %+v %v", after, err)
+	}
+	// Text SQL Server would take for another value is an error.
+	for want, change := range map[string]func(q *mssqlplain.InsertInvoiceQuery){
+		`"2026-12-29T10:11:12+02:00" is no text of the form`: func(q *mssqlplain.InsertInvoiceQuery) { q.SentAt = "2026-12-29T10:11:12+02:00" },
+		`"0000-01-01" is no text of the form`:                func(q *mssqlplain.InsertInvoiceQuery) { q.Due = "0000-01-01" },
+		`"2026-02-30" is no text of the form`:                func(q *mssqlplain.InsertInvoiceQuery) { q.Due = "2026-02-30" },
+	} {
+		bad := q
+		bad.ID = guuid.New()
+		change(&bad)
+		if _, err := bad.Run(ctx, db); err == nil || !strings.Contains(err.Error(), want) {
+			t.Errorf("%s: %v", want, err)
+		}
+	}
+	// A decimal no float64 is, is an error and never the nearest one.
+	if _, err := db.ExecContext(ctx, "update invoices set total = 123456789012345678.91"); err != nil {
+		t.Fatal(err)
+	}
+	if r, err := (mssqlplain.GetInvoiceQuery{ID: q.ID}).Run(ctx, db); err == nil || !strings.Contains(err.Error(), "a float64 can't hold 123456789012345678.91 exactly") {
+		t.Errorf("read %+v %v", r, err)
 	}
 }
 

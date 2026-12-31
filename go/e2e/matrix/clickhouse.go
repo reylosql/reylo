@@ -65,6 +65,7 @@ var clickhouse = &Dialect{
 	Codecs: []Codecs{
 		{Name: "defaults"},
 		{"library", map[string]string{"decimal": "string", "uuid": "uuid.UUID", "date": civil + "Date"}, ""},
+		{"plain", map[string]string{"decimal": "float64", "date": "string", "instant": "string"}, ""},
 	},
 	Literal: written,
 	Text: func(_ Case, column string) string {

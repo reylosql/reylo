@@ -121,6 +121,7 @@ const (
 	shopspring = "github.com/shopspring/decimal.Decimal"
 	civil      = "cloud.google.com/go/civil."
 	pgxTypes   = "github.com/jackc/pgx/v5/pgtype."
+	goGeom     = "github.com/twpayne/go-geom.T"
 )
 
 var postgres = &Dialect{
@@ -230,6 +231,7 @@ create extension if not exists citext;
 		{"library", map[string]string{"decimal": shopspring, "uuid": "uuid.UUID", "date": civil + "Date", "time": civil + "Time", "datetime": civil + "DateTime", "instant": pgxTypes + "Timestamptz", "duration": "time.Duration", "inet": "net/netip.Addr"}, ""},
 		{"exact", map[string]string{"decimal": "string", "date": pgxTypes + "Date", "datetime": pgxTypes + "Timestamp"}, ""},
 		{"nested", nil, "allow_nested_arrays: true\n"},
+		{"plain", map[string]string{"decimal": "float64", "date": "string", "datetime": "string", "instant": "string", "vector": "github.com/pgvector/pgvector-go.Vector", "geometry": goGeom}, ""},
 	},
 	Literal: quoted,
 	Columns: func(c Case) string {
@@ -337,6 +339,7 @@ var mysql = &Dialect{
 	Codecs: []Codecs{
 		{Name: "defaults"},
 		{"library", map[string]string{"decimal": shopspring, "uuid": "uuid.UUID", "date": civil + "Date", "datetime": civil + "DateTime"}, ""},
+		{"plain", map[string]string{"decimal": "float64", "date": "string", "datetime": "string", "geometry": goGeom}, ""},
 	},
 	Literal: written,
 	Text: func(c Case, column string) string {
@@ -434,6 +437,7 @@ var sqlserver = &Dialect{
 	Codecs: []Codecs{
 		{Name: "defaults"},
 		{"library", map[string]string{"decimal": shopspring, "uuid": "uuid.UUID", "date": civil + "Date", "time": civil + "Time", "datetime": civil + "DateTime"}, ""},
+		{"plain", map[string]string{"decimal": "float64", "date": "string", "datetime": "string"}, ""},
 	},
 	Literal: written,
 	Text: func(c Case, column string) string {

@@ -224,8 +224,8 @@ func (d *Dialect) check(t *testing.T, conn Conn, mode string, e Entry, r *result
 		if err != nil {
 			t.Fatal(err)
 		}
-		if v.Kind() == reflect.String && d.Name == "postgres" && c.Kind == "" {
-			// What a write can hide: Postgres reads an xid8 of -1 as its largest.
+		if v.Kind() == reflect.String && d.Name == "postgres" && c.Kind == "" && e.Codecs != "plain" {
+			// What a write can hide: Postgres reads an xid8 of -1 as its largest. A string of plain's is a date in ISO 8601.
 			if own, err := text(fmt.Sprintf(d.Written, p.Want), "in_"+c.Name, id); err != nil || own != v.String() {
 				wrong("read %q, not %q, %v", v, own, err)
 			}
@@ -299,8 +299,14 @@ func (d *Dialect) finer(ctx context.Context, conn Conn, e Entry, table string, b
 	case time.Time:
 		past = v.Add(by)
 	case string:
-		// A time of day's text, to the millisecond.
-		past = v + "4"
+		// A time's text, with a digit past the ones it has.
+		text, zone := strings.CutSuffix(v, "Z")
+		if !strings.Contains(text, ".") {
+			text += "."
+		}
+		if past = text + "4"; zone {
+			past = text + "4Z"
+		}
 	default:
 		return nil
 	}
@@ -334,9 +340,12 @@ func (d *Dialect) unset(ctx context.Context, conn Conn, e Entry) error {
 			switch {
 			case !v.IsValid() || v.Kind() == reflect.Pointer:
 				return errNull
+			case v.Kind() == reflect.Interface:
+				// A nil one is a null where the column takes one.
+				found = e.Place == "column" || e.Place == "row"
 			case v.Kind() == reflect.Struct && null(v.Type()) || v.Type().PkgPath() == "net":
 				found = true
-			case v.Kind() == reflect.Slice && (d.Name != "clickhouse" && v.Type().Elem().Kind() == reflect.Slice || v.Type().Elem().Kind() == reflect.Struct && null(v.Type().Elem())):
+			case v.Kind() == reflect.Slice && (d.Name != "clickhouse" && v.Type().Elem().Kind() == reflect.Slice || v.Type().Elem().Kind() == reflect.Interface || v.Type().Elem().Kind() == reflect.Struct && null(v.Type().Elem())):
 				found = true
 				v.Set(reflect.MakeSlice(v.Type(), 1, 1))
 			}
@@ -507,7 +516,7 @@ func nulls(row reflect.Value) error {
 		}
 	}
 	null := func(v reflect.Value) bool {
-		return (v.Kind() == reflect.Pointer || v.Kind() == reflect.Slice || v.Kind() == reflect.Map) && v.IsNil()
+		return slices.Contains([]reflect.Kind{reflect.Pointer, reflect.Slice, reflect.Map, reflect.Interface}, v.Kind()) && v.IsNil()
 	}
 	x := row.FieldByName("X")
 	if len(elements) != 4 || !null(elements[1]) || !null(elements[2]) {

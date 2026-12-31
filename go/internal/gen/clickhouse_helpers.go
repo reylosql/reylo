@@ -299,6 +299,57 @@ func reyloCHBFloat16(v float32, top bool) (string, error) {
 	return reyloCHFloat(v, top)
 }
 `},
+	"reyloCHDecimalExact": {imports: []string{"github.com/shopspring/decimal"}, needs: []string{"reyloExact"}, src: `// reyloCHDecimalExact is a decimal as a float64 that is that number.
+func reyloCHDecimalExact(raw decimal.Decimal) (float64, error) { return reyloExact(raw.String()) }
+`},
+	"reyloCHExact": {imports: []string{"fmt", "math"}, needs: []string{"reyloShortest", "reyloKeeps"}, src: `// reyloCHExact writes a float64 as the decimal it is, or is an error for one that ClickHouse would cut to its type.
+func reyloCHExact(whole, scale int) func(float64, bool) (string, error) {
+	return func(v float64, _ bool) (string, error) {
+		if math.IsNaN(v) || math.IsInf(v, 0) {
+			return "", fmt.Errorf("a decimal can't hold %v", v)
+		}
+		return reyloShortest(v), reyloKeeps(reyloShortest(v), whole, scale)
+	}
+}
+`},
+	"reyloCHDayText": {imports: []string{"time"}, needs: []string{"reyloCHDay"}, src: `func reyloCHDayText(raw time.Time) (string, error) {
+	day, err := reyloCHDay(raw)
+	return day.Format(time.DateOnly), err
+}
+`},
+	"reyloCHDateText": {imports: []string{"fmt", "time"}, needs: []string{"reyloCHDate"}, src: `func reyloCHDateText(first, last string) func(string, bool) (string, error) {
+	return func(v string, top bool) (string, error) {
+		day, err := time.Parse(time.DateOnly, v)
+		if err != nil {
+			return "", fmt.Errorf("%q is no date's text, as 2026-12-29 is", v)
+		}
+		return reyloCHDate(first, last)(day, top)
+	}
+}
+`},
+	"reyloCHInstantText": {imports: []string{"time"}, needs: []string{"reyloCHInstant"}, src: `// reyloCHInstantText is a time's text, in UTC.
+func reyloCHInstantText(digits int) func(time.Time) (string, error) {
+	return func(raw time.Time) (string, error) {
+		at, err := reyloCHInstant(digits)(raw)
+		return at.UTC().Format("2006-01-02T15:04:05.999999999Z"), err
+	}
+}
+`},
+	"reyloCHTimeText": {imports: []string{"fmt", "strings", "time"}, src: `// reyloCHTimeText writes a time's text through write. One without an offset is an error, since the zone it is in is a guess.
+func reyloCHTimeText(write func(time.Time, bool) (string, error)) func(string, bool) (string, error) {
+	return func(v string, top bool) (string, error) {
+		text := strings.Replace(v, " ", "T", 1)
+		for _, clock := range []string{"2006-01-02T15:04:05", "2006-01-02T15:04"} {
+			for _, zone := range []string{"Z07:00", "Z0700", "Z07"} {
+				if at, err := time.Parse(clock+zone, text); err == nil {
+					return write(at, top)
+				}
+			}
+		}
+		return "", fmt.Errorf("%q is no instant's text, as 2026-12-29T10:11:12.5Z is", v)
+	}
+}
+`},
 	"reyloCHNumber": {imports: []string{"fmt", "github.com/shopspring/decimal"}, needs: []string{"reyloKeeps"}, src: `// reyloCHNumber writes a decimal's text, or is an error for one that ClickHouse would cut to its type, or that is none.
 func reyloCHNumber(whole, scale int) func(string, bool) (string, error) {
 	return func(v string, _ bool) (string, error) {

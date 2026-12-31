@@ -8,6 +8,7 @@ import (
 	"context"
 	"database/sql"
 	"database/sql/driver"
+	"encoding/binary"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -29,6 +30,8 @@ import (
 
 	"cloud.google.com/go/civil"
 	"github.com/shopspring/decimal"
+	"github.com/twpayne/go-geom"
+	"github.com/twpayne/go-geom/encoding/wkb"
 )
 
 // DBTX is what this package's statements run on: *sql.DB, *sql.Tx and *sql.Conn all have these
@@ -1062,6 +1065,21 @@ func reyloFill[S ~[]E, E any](s *S) *S {
 	return s
 }
 
+// reyloGeomArg binds one of go-geom's geometries as MySQL holds it, or nil for a null.
+func reyloGeomArg(v geom.T) any {
+	if reyloIsNil(v) {
+		return nil
+	}
+	b, err := wkb.Marshal(v, binary.LittleEndian)
+	if err == nil && v.Layout() != geom.XY && v.Layout() != geom.NoLayout {
+		err = fmt.Errorf("reylo: MySQL holds no geometry with the coordinates %v", v.Layout())
+	}
+	if err != nil {
+		return reyloUnwritten{err}
+	}
+	return append(binary.LittleEndian.AppendUint32(nil, uint32(v.SRID())), b...)
+}
+
 // reyloHeldMember is a row's JSON member once its cast's schema takes it, or why it doesn't.
 func reyloHeldMember(schema func() *reyloSchema, v any) any {
 	if _, unwritten := v.(reyloUnwritten); unwritten || reyloIsNil(v) {
@@ -1100,6 +1118,14 @@ func reyloHexHeld[T []byte | *[]byte](n int, exactly bool, unit string, v T) any
 		return held
 	}
 	return reyloHex(v)
+}
+
+// reyloHexOf is a parameter's bytes in hexadecimal, or what it is where it has none.
+func reyloHexOf(v any) any {
+	if b, ok := v.([]byte); ok {
+		return hex.EncodeToString(b)
+	}
+	return v
 }
 
 // reyloHolds is why a type of n characters, bytes or UTF-16 units, or of exactly n, doesn't hold a value whole. A
@@ -1429,6 +1455,14 @@ func reyloNamed(parameter string, v any) any {
 	return v
 }
 
+// reyloNotNull is a value as it is sent, or an error where it isn't valid, which is a null, and none is taken.
+func reyloNotNull(valid bool, v any) any {
+	if _, ok := v.(reyloUnwritten); !ok && !valid {
+		return reyloUnwritten{errors.New("null, which it takes none of")}
+	}
+	return v
+}
+
 // reyloIsNull says whether b is a null.
 func reyloIsNull(b []byte) bool { return len(b) == 0 || string(b) == "null" }
 
@@ -1477,6 +1511,19 @@ func reyloParseCivilDateTime(src any) (civil.DateTime, error) {
 func reyloParseDate(src any) (time.Time, error) {
 	t, err := reyloParseTime(src)
 	return reyloDay(t), err
+}
+
+// reyloParseGeom reads MySQL's geometry, its SRID and its WKB, as go-geom's.
+func reyloParseGeom(src any) (geom.T, error) {
+	b, ok := src.([]byte)
+	if !ok || len(b) < 4 {
+		return nil, fmt.Errorf("reylo: the driver gave %T where a geometry was expected", src)
+	}
+	v, err := wkb.Unmarshal(b[4:])
+	if err != nil {
+		return nil, err
+	}
+	return geom.SetSRID(v, int(binary.LittleEndian.Uint32(b)))
 }
 
 // reyloParseMySQLTime reads MySQL's TIME, [-]H:MM:SS[.ffffff], which may pass 24 hours or be negative.
@@ -1716,6 +1763,24 @@ func reyloScanNamed(rows *sql.Rows, names []string, targets ...any) error {
 		return err
 	}
 	return rows.Scan(targets...)
+}
+
+// reyloScanOrNil fills a field whose nil is the null, a slice or raw JSON, through a reader of the
+// driver's value.
+func reyloScanOrNil[T any](dst *T, read func(any) (T, error)) sql.Scanner {
+	return reyloScanFunc(func(src any) error {
+		if src == nil {
+			var zero T
+			*dst = zero
+			return nil
+		}
+		v, err := read(src)
+		if err != nil {
+			return err
+		}
+		*dst = v
+		return nil
+	})
 }
 
 // reyloText is the text a driver gives a value as.

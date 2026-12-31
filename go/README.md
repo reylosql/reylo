@@ -187,16 +187,22 @@ go:
 
 | Family | Instead of | Takes |
 | --- | --- | --- |
-| `decimal` | `pgtype.Numeric`, `string`, ClickHouse's `decimal.Decimal` | `github.com/shopspring/decimal.Decimal`, `string` |
+| `decimal` | `pgtype.Numeric`, `string`, ClickHouse's `decimal.Decimal` | `github.com/shopspring/decimal.Decimal`, `string`, `float64` |
 | `uuid` | `github.com/google/uuid.UUID` | `uuid.UUID` |
-| `date` | `time.Time` | `cloud.google.com/go/civil.Date`, `github.com/jackc/pgx/v5/pgtype.Date` |
-| `time` | `pgtype.Time`, `string` | `cloud.google.com/go/civil.Time` |
-| `datetime` | `time.Time` | `cloud.google.com/go/civil.DateTime`, `github.com/jackc/pgx/v5/pgtype.Timestamp` |
-| `instant` | `time.Time` | `github.com/jackc/pgx/v5/pgtype.Timestamptz` |
+| `date` | `time.Time` | `cloud.google.com/go/civil.Date`, `github.com/jackc/pgx/v5/pgtype.Date`, `string` |
+| `time` | `pgtype.Time`, `string` | `cloud.google.com/go/civil.Time`, `string` |
+| `datetime` | `time.Time` | `cloud.google.com/go/civil.DateTime`, `github.com/jackc/pgx/v5/pgtype.Timestamp`, `string` |
+| `instant` | `time.Time` | `github.com/jackc/pgx/v5/pgtype.Timestamptz`, `string` |
 | `duration` | `pgtype.Interval` | `time.Duration` |
 | `inet` | `net/netip.Prefix` | `net/netip.Addr` |
+| `vector` (pgvector) | `[]float32` | `github.com/pgvector/pgvector-go.Vector`, and with it `HalfVector` for a `halfvec` and `SparseVector` for a `sparsevec` |
+| `geometry` | `[]byte` | `github.com/twpayne/go-geom.T` |
 
-A value the type can't hold is an error that names its column: a `NaN` in a `decimal.Decimal`, an interval of a month or a day in a `time.Duration`, an address with a network's prefix length in a `netip.Addr`, a SQLite time at an offset in a `civil.DateTime`. A `cidr` is a `netip.Prefix` whatever `inet` is, since an address alone can't say a network. The `pgtype` types hold `infinity`, and are for Postgres alone. An array's elements, a composite's fields, a range's bounds and a row parameter's members take the type too, and Postgres's `money` takes `decimal`'s. So does a value in JSON the statement builds. On SQLite, a date column that isn't in a `STRICT` table and a `UUID` one take theirs.
+A value the type can't hold is an error that names its column: a `NaN` in a `decimal.Decimal`, a decimal that no `float64` is exactly, an interval of a month or a day in a `time.Duration`, an address with a network's prefix length in a `netip.Addr`, a SQLite time at an offset in a `civil.DateTime`. A `cidr` is a `netip.Prefix` whatever `inet` is, since an address alone can't say a network. The `pgtype` types hold `infinity`, and are for Postgres alone. An array's elements, a composite's fields, a range's bounds and a row parameter's members take the type too, and Postgres's `money` takes `decimal`'s. So does a value in JSON the statement builds. On SQLite, a date column that isn't in a `STRICT` table and a `UUID` one take theirs, but for `string`, since the drivers parse a date.
+
+- **A `string` date or time** is ISO 8601's text, `2026-12-29T10:11:12.5`, and an instant's is in UTC, `2026-12-29T10:11:12.5Z`. MySQL's is as MySQL writes it, `2026-12-29 10:11:12.5`. Postgres's `infinity` and a year before 1, `0044-03-15 BC`, are in Postgres's own form. A parameter takes the same forms, or a space for the `T`. Another is an error, as a `datetime` with an offset is, or an `instant` with none, since a database would take it for another time.
+- **A `float64` decimal** is the number whose shortest text it is, so `0.1` is `0.1`. From 2^53 on it's a whole number, and must be that one.
+- **A `geom.T`** has the longitude first, then the latitude, on both databases. Give one the SRID its column has, with `SetSRID`. PostGIS and MySQL refuse another, and MySQL refuses one left out too.
 
 ### Inside JSON
 

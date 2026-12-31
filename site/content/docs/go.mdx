@@ -724,16 +724,20 @@ Name a type by its import path. These are the choices:
 
 | Codec | Default | Other types |
 | --- | --- | --- |
-| `decimal` | `pgtype.Numeric`, `string` on MySQL and SQL Server, or `decimal.Decimal` on ClickHouse | `github.com/shopspring/decimal.Decimal`, `string` |
+| `decimal` | `pgtype.Numeric`, `string` on MySQL and SQL Server, or `decimal.Decimal` on ClickHouse | `github.com/shopspring/decimal.Decimal`, `string`, `float64` |
 | `uuid` | `github.com/google/uuid.UUID` | `uuid.UUID`, from Go 1.27's standard library |
-| `date` | `time.Time` | `cloud.google.com/go/civil.Date`, `github.com/jackc/pgx/v5/pgtype.Date` |
-| `time` | `pgtype.Time`, or `string` on SQL Server | `cloud.google.com/go/civil.Time` |
-| `datetime` | `time.Time` | `cloud.google.com/go/civil.DateTime`, `github.com/jackc/pgx/v5/pgtype.Timestamp` |
-| `instant` | `time.Time` | `github.com/jackc/pgx/v5/pgtype.Timestamptz` |
+| `date` | `time.Time` | `cloud.google.com/go/civil.Date`, `github.com/jackc/pgx/v5/pgtype.Date`, `string` |
+| `time` | `pgtype.Time`, or `string` on SQL Server | `cloud.google.com/go/civil.Time`, `string` |
+| `datetime` | `time.Time` | `cloud.google.com/go/civil.DateTime`, `github.com/jackc/pgx/v5/pgtype.Timestamp`, `string` |
+| `instant` | `time.Time` | `github.com/jackc/pgx/v5/pgtype.Timestamptz`, `string` |
 | `duration` | `pgtype.Interval` | `time.Duration` |
 | `inet` | `net/netip.Prefix`, or `net/netip.Addr` on ClickHouse | `net/netip.Addr` |
+| `vector` | `[]float32` | `github.com/pgvector/pgvector-go.Vector`, with `HalfVector` and `SparseVector` |
+| `geometry` (PostGIS and MySQL) | `[]byte` | `github.com/twpayne/go-geom.T` |
 
-A value the type can't hold returns an error that names the column, such as `NaN` for a `decimal.Decimal`. The `pgtype` choices hold Postgres's `infinity`, and work on Postgres only.
+A value the type can't hold returns an error that names the column, such as `NaN` for a `decimal.Decimal`, or a decimal that isn't exactly a `float64`.
+
+The `pgtype` and pgvector types work on Postgres only. A `string` date or time is ISO 8601, like `2026-12-29T10:11:12.5`, with an instant in UTC. On MySQL it's as MySQL writes it.
 
 ### SQLite columns
 
