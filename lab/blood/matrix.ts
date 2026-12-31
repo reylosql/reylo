@@ -1,7 +1,7 @@
 // Every type of Postgres and SQLite, in every place a value can be, under each choice of blood.codecs:
 // each value is read through the generated code, alone, in a column that can be null and in JSON, and sent
-// back through it as a parameter, in an array and in a `::rows(…)`; the database compares what it then
-// holds with what it held.
+// back through it as a parameter, under a cast to its type, in an array and in a `::rows(…)`; the database
+// compares what it then holds with what it held.
 //
 //   nub lab/blood/matrix.ts            counts what came back exact, refused and wrong, and fails on a
 //                                      wrong one or on anything matrix.txt doesn't say
@@ -34,7 +34,7 @@ const POSTGRES: Record<string, [string, string[]]> = {
   money: ["money", ["0", "7", "-1234.50", "92233720368547758.07", "-92233720368547758.08"]],
   uuid: ["uuid", ["00000000-0000-0000-0000-000000000000", "ffffffff-ffff-ffff-ffff-ffffffffffff", "A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11"]],
   date: ["date", ["2024-02-29", "0001-01-01", "9999-12-31", "10000-01-01", "5874897-12-31", "0044-03-15 BC", "4713-01-01 BC", "infinity", "-infinity"]],
-  time: ["time", ["00:00:00", "10:00:00.123456", "23:59:59.999999", "24:00:00", "01:02:03.5"]],
+  time: ["time", ["00:00:00", "10:05:20", "10:00:00.123456", "23:59:59.999999", "24:00:00", "01:02:03.5"]],
   time_zoned: ["timetz", ["10:00:00+02", "24:00:00-15:59", "10:00:00.5+05:30"]],
   timestamp: ["timestamp", ["2026-02-03 04:05:06.123456", "1600-01-01 00:00:00", "9999-12-31 23:59:59.999999", "12026-01-02 03:04:05", "0044-03-15 10:00:00 BC", "infinity", "-infinity"]],
   timestamp_zoned: ["timestamptz", ["2026-02-03 04:05:06.123456+00", "1677-09-21 00:12:44+00", "1600-01-01 00:00:00+00", "2262-04-11 23:47:16.854775+00", "2262-04-11 23:47:17+00", "0044-03-15 10:00:00+00 BC", "infinity", "-infinity", "1883-11-18 12:00:00+00", "1969-12-31 23:59:59.999999+00", "2026-03-08 10:30:00+00", "2026-11-01 09:30:00+00"]],
@@ -114,9 +114,11 @@ const SQLITE: Record<string, string> = {
 };
 /** The types a STRICT table takes, which holds each to its own kind of value. */
 const STRICT: Record<string, string> = { strict_integer: "integer", strict_real: "real", strict_text: "text", strict_blob: "blob", strict_any: "any" };
+/** The types a SQLite value has no cast to that keeps it: the ones with none, and JSON's, which writes its text again. */
+const NO_CAST = /^(?:|any|boolean|json)$/;
 const SQLITE_VALUES = [
   "1", "0", "-9223372036854775808", "1.5", "1e400", "1767323045", "x'00ff10'", "x''", "x'0190d8c45b1c7c3e9b1a1d2e3f405060'", "'abc'", "''", "'1.50'", "'true'", "'2026年01月02日'",
-  "'2026-02-03'", "'12026-01-02'", "'2026-13-01'", "'10:00:00.5'", "'24:00:00'", "'2026-02-03 04:05:06'", "'2026-02-03T04:05:06.123456789Z'", "'2026-02-03 04:05:06.1234567891Z'",
+  "'2026-02-03'", "'12026-01-02'", "'2026-13-01'", "'10:00:00.5'", "'10:05:20'", "'24:00:00'", "'2026-02-03 04:05:06'", "'2026-02-03T04:05:06.123456789Z'", "'2026-02-03 04:05:06.1234567891Z'",
   "'2026-02-03 04:05:06+05:30'", "'2026-02-03 04:05:06+0530'", "'A0EEBC99-9C0B-4EF8-BB6D-6BB9BD380A11'", `'{"a": 1}'`,
 ];
 
@@ -148,9 +150,9 @@ const read: string[] = [];
 const wrong: string[] = [];
 let exact = 0;
 
-const PLACES = ["read", "document", "write", "null", "rows", "null_row", "find"] as const;
+const PLACES = ["read", "document", "write", "null", "rows", "null_row", "find", "cast"] as const;
 type Place = (typeof PLACES)[number];
-type Statement = "read" | "document" | "write" | "rows" | "find";
+type Statement = "read" | "document" | "write" | "rows" | "find" | "cast";
 type Kind = { name: string; values: string[]; statements: Partial<Record<Statement, string>>; type?: string; others?: string[]; places?: Place[] };
 
 const postgres: Kind[] = Object.entries(POSTGRES).map(([name, [type, values]]) => {
@@ -164,6 +166,7 @@ const postgres: Kind[] = Object.entries(POSTGRES).map(([name, [type, values]]) =
       write: `insert into k_${name} (id, v, w, vs) values (:id, :v, :w, :vs)`,
       rows: `insert into k_${name} :list::rows(id int not null, v ${base} not null, w ${base}${NO_LIST.has(name) ? "" : `, vs ${base}[] not null`})`,
       ...(NO_EQUAL.has(name) ? {} : { find: `select id from k_${name} where v = :v and id < 1000 order by id` }),
+      cast: `select id from k_${name} where spaceless(v::text) = spaceless((:v::${type})::text) and id < 1000 order by id`,
     },
   };
 });
@@ -190,6 +193,7 @@ const sqlite: Kind[] = Object.entries({ ...SQLITE, ...STRICT }).map(([name, type
     write: `insert into k_${name} (id, v, w) values (:id, :v, :w)`,
     // A column with no type has none for a member, or for a parameter compared with it.
     ...(type === "" ? {} : { rows: `insert into k_${name} :list::rows(id integer not null, v ${type} not null, w ${type})`, find: `select id from k_${name} where v = :v and id < 1000 order by id` }),
+    ...(NO_CAST.test(type) ? {} : { cast: `select id from k_${name} where v = :v::${type} and id < 1000 order by id` }),
   },
 }));
 
@@ -271,7 +275,7 @@ function test(database: "postgres" | "sqlite", setting: Setting, kind: Kind, dir
     const throws = new RegExp(`pub fn ${name}\\(.*fails \\{ sql\\.Error, Unreadable \\}`).test(text);
     const other = `e => { ${say(place, "refused\\t$e")}; .None }`;
     const caught = throws ? `catch { ${module}.Unreadable { column, why, .. } => { ${say(place, "refused\\t$column $why")}; .None }, ${other} }` : `catch { ${other} }`;
-    const result = { read: `Option<${module}.ReadRow>`, document: `Option<${module}.DocumentRow>`, find: `Vec<${module}.FindRow>`, write: "i64", rows: "i64" }[name];
+    const result = { read: `Option<${module}.ReadRow>`, document: `Option<${module}.DocumentRow>`, find: `Vec<${module}.FindRow>`, cast: `Vec<${module}.CastRow>`, write: "i64", rows: "i64" }[name];
     return `let ${place}: Option<${result}> = try { .Some(${module}.${name}(${args})?) } ${caught}
             if ${place} is .Some(done) { ${then} }`;
   };
@@ -283,7 +287,7 @@ function test(database: "postgres" | "sqlite", setting: Setting, kind: Kind, dir
   const lists = pg && !NO_LIST.has(kind.name);
   // What was read is right where what is sent back from it is, and else only as its text says.
   const lines = [say("read", "shown\\t${r.v}"), `if !(r.n is ${type === "sql.Val" ? ".Null" : ".None"}) { ${say("read", "wrong\\ta null read as a value")} }`];
-  kind.others = (["Write", "RowsList", "Find"] as const).flatMap((place) => {
+  kind.others = (["Write", "RowsList", "Find", "Cast"] as const).flatMap((place) => {
     const other = field(place === "RowsList" ? "RowsListItem" : `${place}Params`, "v");
     return other === undefined || takes(place === "RowsList" ? "RowsListItem" : `${place}Params`) ? [] : [`${place.replace("List", "").toLowerCase()} takes ${other}`];
   });
@@ -298,7 +302,9 @@ function test(database: "postgres" | "sqlite", setting: Setting, kind: Kind, dir
     lines.push(call("rows", "rows", `list: [.{ id: ${id(`id + ${base + 2000}`)}, v: ${v}, w: ${type === "sql.Val" ? `.Some(${w})` : w}${list} }]`, stored("rows", base + 2000, "w", held)));
     lines.push(call("null_row", "rows", `list: [.{ id: ${id(`id + ${base + 4000}`)}, v: ${v}, w: .None${list} }]`, stored("null_row", base + 4000, "n", held)));
   }
-  if (takes("FindParams")) lines.push(call("find", "find", `v: ${v}`, `if [f.id for f in done].contains(${id("id")}) { ${say("find", "exact")} } else { ${say("find", "wrong\\tnot found: ${r.v}")} }`));
+  for (const [place, params] of [["find", "FindParams"], ["cast", "CastParams"]] as const) {
+    if (takes(params)) lines.push(call(place, place, `v: ${v}`, `if [f.id for f in done].contains(${id("id")}) { ${say(place, "exact")} } else { ${say(place, "wrong\\tnot found: ${r.v}")} }`));
+  }
   // A value in a document the statement builds is of its column's type, and the value the column has: read
   // where it is read, and refused where it is refused. One JSON has a form of its own for is compared by the database.
   const inside = field("DocumentDoc", "v");
@@ -343,14 +349,14 @@ async function blooded(database: "postgres" | "sqlite", kinds: Kind[], setting: 
   const from = join(here, pg ? "codecs" : "shop");
   const manifest = readFileSync(join(from, "package.blood"), "utf8").replace(/name: "\w+"/, `name: "${setting}"`);
   // `sql.pg.PoolConfig` holds a `pg.Config`, whose package a caller names too.
-  const named = manifest.replace('        Dep { name: "sql.pg"', '        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }\n        Dep { name: "sql.pg"').replace(/        Grant \{ via: \["sql\.pg", "pg"\].*\n/, "");
+  const named = manifest.replace('        Dep { name: "sql.pg"', '        Dep { name: "pg", source: .Blood, caps: [.Clock, .Fs, .Net, .Random] }\n        Dep { name: "sql.pg"').replace(/        Grant \{ source: \.Blood, via: \["sql\.pg", "pg"\].*\n/, "");
   writeFileSync(join(dir, "package.blood"), pg ? named : manifest);
   cpSync(join(from, "package.lock"), join(dir, "package.lock"));
   const schema = pg ? "" : `priv const SCHEMA: str = r#"${schemas().lite}"#\n\n`;
   const provide = pg ? "provide { sql.pg.Pooled(pool) }" : "provide { sql.sqlite.Memory }";
   const pooled = pg && setting === "text" && pooler !== undefined;
   const open = pg ? `let pool = ${POOLS[setting](url)}\n        defer pool.close()\n        ` : "";
-  writeFileSync(join(dir, "matrix_tests.blood"), `namespace ${setting}.matrix\n\n${schema}test "matrix" {\n    provide { std.sys.Host } {\n        ${open}${provide} {\n${pg ? "" : "            sql.exec_script(SCHEMA)?\n"}${kinds.map((kind) => `            each_${kind.name}()?\n${pooled ? `            std.sys.Stdio.eprintln("pid\\t\${sql"select pg_backend_pid()".scalar<i32>()?}")\n` : ""}`).join("")}        }\n    }\n}\n\n${pg ? PRESENT : ""}${kinds.map((kind) => test(database, setting, kind, dir)).join("\n")}`);
+  writeFileSync(join(dir, "matrix_tests.blood"), `namespace ${setting}.matrix\n\n${schema}test "matrix" {\n    provide { std.sys.Host${pg ? ", crypto.Unaudited, tls.Disabled" : ""} } {\n        ${open}${provide} {\n${pg ? "" : "            sql.exec_script(SCHEMA)?\n"}${kinds.map((kind) => `            each_${kind.name}()?\n${pooled ? `            std.sys.Stdio.eprintln("pid\\t\${sql"select pg_backend_pid()".scalar<i32>()?}")\n` : ""}`).join("")}        }\n    }\n}\n\n${pg ? PRESENT : ""}${kinds.map((kind) => test(database, setting, kind, dir)).join("\n")}`);
   await run(blood, ["pkg", "lock"], { cwd: dir });
   const { stdout, stderr } = await run(blood, ["test", "--show-output", "--timeout", "300"], { cwd: dir, maxBuffer: 1 << 28, env: { ...process.env, TZ: ZONES[setting] } }).catch((error: { stdout: string; stderr: string }) => {
     throw new Error(`${database} ${setting}: the generated code's test failed\n${`${error.stdout}${error.stderr}`.split("\n").filter((line) => !line.startsWith("cell\t")).slice(0, 40).join("\n")}`);

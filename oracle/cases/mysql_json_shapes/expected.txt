@@ -90,9 +90,9 @@ object_guarded_string.sql: many () -> { first: text }
 object_guarded_subquery.sql: many () -> { o: json { posts: int[]?, author: { id: int }? }, top: json { id: int }? }
 object_guarded_window.sql: many () -> { o: json { id: int, ids: int[], text: string } }
 object_if.sql: many () -> { o: json { id: int }? }
-object_in_derived.sql: many () -> { o: json? }
-object_in_union.sql: many () -> { o: json? }
-object_in_with.sql: many () -> { o: json? }
+object_in_derived.sql: many () -> { o: json { id: int } }
+object_in_union.sql: many () -> { o: json { id: int } | { id: varchar(≤40)? }? }
+object_in_with.sql: many () -> { o: json { id: int, email: varchar(≤40)? } }
 object_key_case.sql: many () -> { o: json { ID: int, id: varchar(≤20) } }
 object_key_odbc_date.sql: one () -> { o: json? }
 object_key_odbc_upper_case.sql: one () -> { o: json { 2020-1-1: bigint(42) } }

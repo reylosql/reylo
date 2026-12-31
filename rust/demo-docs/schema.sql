@@ -4,6 +4,7 @@ create table users (id serial primary key, name text not null, email text unique
 create table posts (id serial primary key, user_id int not null references users (id), title text not null, body text, published_at timestamptz, status text not null default 'draft' check (status in ('draft', 'published')));
 create table grids (id serial primary key, cells int[] not null);
 insert into grids (cells) values ('{{1,2},{3,null}}');
+create type sheet as (cells int[]);
 create table clicks (id serial primary key, point jsonb not null);
 create table sessions (id bytea primary key, user_name text not null);
 insert into sessions values ('\x019a6b2c3d4e7f809a1b2c3d4e5f6071', 'ada');

@@ -403,6 +403,13 @@ mod on_tokio_postgres {
             assert_eq!(code, 0, "{out}");
         }
 
+        // A client in a transaction of the app's keeps it.
+        client.batch_execute("begin; insert into users (id, name) values (9, 'the app''s own')").await.unwrap();
+        let inside = m.run(&mut client).await.unwrap_err();
+        assert!(inside.to_string().contains("the client is in a transaction"), "{inside}");
+        client.batch_execute("rollback").await.unwrap();
+        assert_eq!(client.query_one("select count(*) from users where id = 9", &[]).await.unwrap().get::<_, i64>(0), 0);
+
         // Two instances starting at once run each migration once.
         let fresh = p.beside().await;
         let (mut a, mut b) = (connect(&fresh).await, connect(&fresh).await);

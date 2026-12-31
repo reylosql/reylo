@@ -285,7 +285,7 @@ pub mod posts_by_publication {
 let published = posts_by_publication::Query { status: Publication::Published }.run(&pool).await?;
 ```
 
-A type that doesn't convert fails to compile, and the error names the parameter. A JSON parameter takes any value serde writes.
+A type that doesn't convert fails to compile, and the error names the parameter. A JSON parameter takes any value serde writes. So does a `::row` or a `::rows`, as long as the column list names each of its fields.
 
 A parameter can't be a Postgres row value, such as `:user::users`, since Postgres reads its fields by position. Take it in a `::row`, which matches them by name:
 

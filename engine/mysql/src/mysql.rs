@@ -24,6 +24,7 @@ use crate::types::{Cardinality, Field, Kind as TyKind, Slot, StatementKind, Tupl
 use reylo_engine_core::literal::Held;
 use serde_json::Value;
 use syntax::mysql::ast::{self, Expr, FunctionArg, FunctionArgExpr, GroupByExpr, LimitClause, Query, Select, SelectItem, SetExpr, Statement, TableFactor, TableWithJoins};
+use std::borrow::Cow;
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
@@ -225,7 +226,7 @@ fn analyze_text_plain(sql: &str, host: &Host, marked: &[String], written: &[(usi
 /// whether a built-in's name before a spaced parenthesis is the built-in, as under IGNORE_SPACE
 /// ([`misread`]).
 #[derive(Debug, Clone, Copy, PartialEq)]
-struct SessionDialect(MysqlText, bool, bool);
+pub(crate) struct SessionDialect(MysqlText, bool, bool);
 
 impl Default for SessionDialect {
     fn default() -> Self {
@@ -548,6 +549,14 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     // One that reads a key's column bare holds that key's values ([`crate::mysql_ids`]), where its
     // type holds them too.
     let bare = parsed.as_ref().map(|statement| crate::mysql_ids::bare_columns(statement, &raw.columns.iter().map(|c| c.org_name.as_deref().unwrap_or_default()).collect::<Vec<_>>())).unwrap_or_default();
+    // The labels of the ENUM and SET columns, the shape of the spatial ones and the documents of the JSON ones, a
+    // column reads through derived tables, WITH queries and UNIONs, which the prepare does not give
+    // (`mysql_labels`): asked for beside the proof below, not after it, which would add their rounds up.
+    let traced_labels = match &parsed {
+        // A set operation's own columns have no origin, but a side of it may still read a view.
+        Some(Statement::Query(q)) => crate::mysql_labels::columns(q, &raw, Views::asked(host, read.as_ref())?.as_ref(), host, &dialect, 0),
+        _ => Some(Vec::new()),
+    };
     // What the engine knows of each column being NULL: the server's flags, read where merging
     // could make them wrong with every derived table materialized, and what the engine proves
     // beyond them.
@@ -571,7 +580,8 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         _ => None,
     };
     let mut never_null = proven.never_null(&raw.columns);
-    for position in flagged_wrongly(parsed.as_ref(), never_null.len(), keys.as_ref()) {
+    let misflagged = flagged_wrongly(parsed.as_ref(), never_null.len(), keys.as_ref());
+    for &position in &misflagged {
         never_null[position] = (false, None);
     }
     // A column of a view may be an expression, which the prepare does not tell from a table's:
@@ -602,13 +612,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         Some(Statement::Query(q)) => crate::mysql_shape::truths(q, raw.columns.len()),
         _ => Vec::new(),
     };
-    // The labels of the ENUM and SET columns, and the shape of the spatial ones, a column reads through derived
-    // tables, WITH queries and UNIONs, which the prepare does not give (`mysql_labels`).
-    let traced_labels = match &parsed {
-        // A set operation's own columns have no origin, but a side of it may still read a view.
-        Some(Statement::Query(q)) => crate::mysql_labels::columns(q, &raw, Views::asked(host, read.as_ref())?.as_ref(), host)?,
-        _ => Vec::new(),
-    };
+    let traced_labels = traced_labels?;
     // The values each column holds, where they are all known.
     let held = match &parsed {
         Some(Statement::Query(q)) => Held::read(raw.columns.len(), |tested| crate::mysql_literals::columns(q, keys.as_ref().unwrap_or(&Keys::default()), tested)),
@@ -649,7 +653,9 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
             // The prepare names an ENUM or a SET column without its labels, and a spatial one as any
             // geometry. A column of another kind than the catalog's is a TEMPORARY table's.
             let told = declared.filter(|declared| matches!((&ty.kind, &declared.kind), (TyKind::Geometry(_), TyKind::Geometry(_))) || ty.label == declared.label && matches!(ty.label.as_deref(), Some("enum" | "set")));
-            let ty = traced_labels.get(position).cloned().flatten().or(told).unwrap_or(ty);
+            // A document whose values the server may flag wrongly is any JSON, as the shape of one is.
+            let traced = traced_labels.get(position).cloned().flatten().filter(|ty| !matches!(ty.kind, TyKind::JsonEncoded(_)) || !misflagged.contains(&position));
+            let ty = traced.or(told).unwrap_or(ty);
             let ty = if bits.contains(&position) { Type::unknown() } else { ty };
             let (ty, whole) = held.narrow(position, &ty).unwrap_or((ty, None));
             let identity = origin.filter(|_| bare.get(position) == Some(&true)).and_then(|(table, column)| crate::mysql_ids::key(table, column)).filter(|(_, family)| family.holds(ty.base())).map(|(key, _)| key);
@@ -974,9 +980,32 @@ fn typed_as<'c>(c: &'c crate::api::MysqlColumn, copy: Option<&'c crate::api::Mys
     copy.filter(|copy| views.is_some_and(|views| views.holds(c)) && copy.r#type == c.r#type && table_column(copy, views)).unwrap_or(c)
 }
 
+/// The copies of a probe that say which of its values may be NULL where the server may merge what an outer join of
+/// it, at any depth, nulls ([`crate::mysql_derived::null_extends_merged`]): the one that materializes it all, and the
+/// one that leaves each view as it is named, for a probe that names a column through its view's schema. None where
+/// the probe is one.
+fn unmerged(sql: &str, views: &Views, dialect: &SessionDialect) -> Vec<String> {
+    if !sql.contains(" JOIN ") {
+        return Vec::new();
+    }
+    let Some(Statement::Query(q)) = parse(dialect, sql).ok().and_then(|mut read| read.pop()) else { return Vec::new() };
+    if !crate::mysql_derived::null_extends_merged(&q, views) {
+        return Vec::new();
+    }
+    let read = q.to_string();
+    let mut copies: Vec<String> = [views, &Views::default()].into_iter().filter_map(|views| crate::mysql_derived::materialized(&q, views)).map(|copy| copy.to_string()).collect();
+    copies.dedup();
+    match copies.iter().position(|copy| *copy == read) {
+        Some(at) => copies.truncate(at),
+        None => {}
+    }
+    copies
+}
+
 /// Prepare a plan's probes, and whether an answer is still to come. A probe of the copy that materializes what the
 /// server would merge says which of its values may be NULL, and the same one with nothing materialized what each is,
-/// as a result column's prepare does: a derived table's own column of a BIT the query computes is an integer.
+/// as a result column's prepare does: a derived table's own column of a BIT the query computes is an integer. The
+/// copy is of the probe itself where the statement's own leaves something in it merged, as in a scalar subquery.
 fn probe(plan: &crate::mysql_shape::Plan, views: &Views, host: &Host, dialect: &SessionDialect) -> (Probed, bool) {
     let mut probed = Probed::default();
     let mut pending = false;
@@ -998,20 +1027,36 @@ fn probe(plan: &crate::mysql_shape::Plan, views: &Views, host: &Host, dialect: &
         });
         pending |= documents.is_none();
         probed.documents.push(documents.unwrap_or_default());
+        // What the copy of the probe says of NULL, where the probe as it is may say wrong.
+        let mut copied = None;
+        for copy in unmerged(described, views, dialect) {
+            match host.describe(&copy) {
+                Some(Ok(d)) if outcome.as_ref().is_some_and(|o| o.columns.len() == d.columns.len()) => copied = Some(d),
+                Some(_) => continue,
+                None => pending = true,
+            }
+            break;
+        }
         let merged = described.replacen(&crate::mysql_derived::hint(), "", 1);
-        let outcome = match outcome {
+        let written = match &outcome {
             Some(copy) if merged != *described => match host.describe(&merged) {
-                Some(Ok(d)) if d.columns.len() == copy.columns.len() => {
-                    let columns = d.columns.iter().zip(&copy.columns).map(|(c, copy)| crate::api::MysqlColumn { flags: typed_as(c, Some(copy), Some(views)).flags & !1 | copy.flags & 1, ..typed_as(c, Some(copy), Some(views)).clone() }).collect();
-                    Some(MysqlDescribe { columns, ..copy })
-                }
-                Some(_) => Some(copy),
+                Some(Ok(d)) if d.columns.len() == copy.columns.len() => Some(d),
+                Some(_) => None,
                 None => {
                     pending = true;
-                    Some(copy)
+                    None
                 }
             },
-            outcome => outcome,
+            _ => None,
+        };
+        let outcome = match (outcome, written, copied) {
+            (Some(outcome), None, None) => Some(outcome),
+            (Some(outcome), written, copied) => {
+                let (written, copy) = (written.as_ref().unwrap_or(&outcome), copied.as_ref().unwrap_or(&outcome));
+                let columns = written.columns.iter().zip(&copy.columns).map(|(c, copy)| crate::api::MysqlColumn { flags: typed_as(c, Some(copy), Some(views)).flags & !1 | copy.flags & 1, ..typed_as(c, Some(copy), Some(views)).clone() }).collect();
+                Some(MysqlDescribe { columns, ..outcome })
+            }
+            (None, ..) => None,
         };
         probed.outcomes.push(outcome);
         probed.texts.push(described.clone());
@@ -1031,6 +1076,29 @@ fn probe(plan: &crate::mysql_shape::Plan, views: &Views, host: &Host, dialect: &
 /// reads the tree, and two trees may print alike (`0x1` and `0x01`), so it is kept beside the tree.
 fn prove(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host, dialect: &SessionDialect, depth: usize) -> Lazy<Arc<Proven>> {
     host.settled("mysql::prove", &q.to_string(), &(q.clone(), raw.cloned(), views.clone(), *dialect, depth), || prove_here(q, raw, views, host, dialect, depth))
+}
+
+/// What the document the column at `position` of a query holds was written from, where its item writes one, by
+/// the query's own analysis, which reads one with a name: `None` past the depth a derived table's columns are
+/// read at.
+pub(crate) fn written(q: &Query, position: usize, views: &Views, host: &Host, dialect: &SessionDialect, depth: usize) -> Lazy<Option<Type>> {
+    if depth > MAX_DERIVED_DEPTH {
+        return Some(None);
+    }
+    let mut named = Cow::Borrowed(q);
+    if let SetExpr::Select(select) = q.body.as_ref() {
+        // Behind no wildcard, the item at the column's place is the column's.
+        if let Some(SelectItem::UnnamedExpr(e)) = select.projection.get(position).filter(|_| widths(q).iter().all(|width| *width == Some(1))) {
+            let item = SelectItem::ExprWithAlias { expr: e.clone(), alias: ast::Ident::new(format!("reylo_{position}")) };
+            if let SetExpr::Select(select) = named.to_mut().body.as_mut() {
+                select.projection[position] = item;
+            }
+        }
+    }
+    let proven = prove(&named, None, views, host, dialect, depth)?;
+    // Not one that reads a row the query may not have, whose values are then NULL.
+    let shaped = proven.never_null(&proven.columns).get(position).and_then(|(_, shaped)| *shaped);
+    Some(shaped.and_then(|at| proven.shaped[at].clone()).map(|(ty, _)| ty))
 }
 
 fn prove_here(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host, dialect: &SessionDialect, depth: usize) -> Lazy<Proven> {
@@ -1193,11 +1261,20 @@ fn prove_here(q: &Query, raw: Option<&MysqlDescribe>, views: &Views, host: &Host
     }
     // The labels of each leaf that is an ENUM or a SET, and the shape of a spatial one, as a result column's.
     let mut labels: Vec<Vec<Option<Type>>> = Vec::with_capacity(texts.len());
-    for (sql, outcome) in texts.iter().zip(&outcomes) {
+    for (at, (sql, outcome)) in texts.iter().zip(&outcomes).enumerate() {
         let probe = outcome.as_ref().zip(parse(dialect, sql).ok().and_then(|mut statements| statements.pop()));
         labels.push(match probe {
-            Some((described, Statement::Query(probe))) => match crate::mysql_labels::columns(&probe, described, Some(views), host) {
-                Some(found) => found,
+            Some((described, Statement::Query(probe))) => match crate::mysql_labels::columns(&probe, described, Some(views), host, dialect, depth) {
+                Some(found) => {
+                    // A document a derived table hands on is never NULL where its query writes one for every row.
+                    if found.iter().flatten().any(|ty| matches!(ty.kind, TyKind::JsonEncoded(_))) {
+                        match crate::mysql_derived::materialized(&probe, views).map_or(Some(Vec::new()), |copy| through_derived(&copy, Some(described.columns.len()), views, host, dialect, depth)) {
+                            Some(never) => plan.never_null.extend(never.into_iter().map(|column| (at, column))),
+                            None => pending = true,
+                        }
+                    }
+                    found
+                }
                 None => {
                     pending = true;
                     Vec::new()
@@ -3708,7 +3785,11 @@ fn resolve(shape: &Shape, leaves: &Leaves, inside: bool) -> (Type, bool) {
                     non_null &= arm_non_null;
                 }
             }
-            (crate::shape::one_of(members), non_null)
+            // One that is a column whose document was not read may be any JSON, and so may the whole.
+            match members.iter().any(|ty| matches!(ty.kind, TyKind::Json(_))) {
+                true => (Type::json(), non_null),
+                false => (crate::shape::one_of(members), non_null),
+            }
         }
         _ => (Type::unknown(), false),
     }
@@ -3832,7 +3913,7 @@ impl Class {
 
 /// The columns of `tables`, each table by its name as given: a table the server has under
 /// another case answers to none of them.
-fn table_columns(host: &Host, tables: &[String]) -> Lazy<crate::mysql_shape::Columns> {
+pub(crate) fn table_columns(host: &Host, tables: &[String]) -> Lazy<crate::mysql_shape::Columns> {
     let (named, own): (Vec<String>, Vec<String>) = tables.iter().cloned().partition(|t| t.contains('\0'));
     let tables = crate::mysql_tables::of(host, &own);
     let others: Vec<(String, Lazy<Option<Vec<String>>>)> = named.into_iter().filter_map(|key| key.split_once('\0').map(|(database, table)| (database.to_string(), table.to_string()))).map(|(database, table)| (crate::mysql_names::of_database(&database, &table), other_columns(&database, &table, host))).collect();

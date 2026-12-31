@@ -40,14 +40,24 @@ const nextSize = (rows: Page["rows"]): number => {
   return Math.max(1, Math.min(8192, Math.floor((4194304 * rows.length) / width)));
 };
 
+/** A page's size, which goes into the text of a `fetch`: a whole number, in the 32 bits Postgres counts rows in. */
+export function pageOf(pageSize: number | undefined): number | undefined {
+  if (pageSize !== undefined && !(Number.isInteger(pageSize) && pageSize > 0 && pageSize < 2 ** 31)) throw new RangeError(`pageSize is a whole number of rows, 1 or more; got ${String(pageSize)}.`);
+  return pageSize;
+}
+
+/** Refuses a query whose rows can't come a few at a time. */
+export function streams(q: Statement): void {
+  if (!q.readOnly || q.count !== undefined) throw new TypeError(`${q.source ?? "This query"}: stream() takes a query that only reads and returns a list of rows.`);
+}
+
 /** `stream()` on the connections `lend` takes from `client`, and `load`, which reads the catalog on another once the stream has given its own back. */
 export const streaming = (driver: Driver, client: AnyClient, lend: (q: Statement<"postgres">, signal?: AbortSignal) => Promise<Lease>, load: Load) =>
   async function* stream(query: unknown, params?: unknown, options: Options & StreamOptions = {}): AsyncGenerator<any, void, undefined> {
     const q = statementOf(query, driver), { signal, pageSize } = options;
-    if (!q.readOnly || q.count !== undefined) throw new TypeError(`${q.source ?? "This query"}: stream() takes a query that only reads and returns a list of rows.`);
+    streams(q);
     placed(q, params, options, "pageSize");
-    // Postgres's fetch counts rows in 32 bits.
-    if (pageSize !== undefined && !(Number.isInteger(pageSize) && pageSize > 0 && pageSize < 2 ** 31)) throw new RangeError(`pageSize is a whole number of rows, 1 or more; got ${pageSize}.`);
+    pageOf(pageSize);
     const going = () => {
       if (signal?.aborted) throw signal.reason;
     };

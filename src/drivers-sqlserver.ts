@@ -22,7 +22,7 @@ import type { AnyClient } from "./definition.ts";
 import { cutFraction } from "./engine-type.ts";
 import { readBigInteger, readDecimal } from "./sqlserver-values.ts";
 import { refuseAt, rowBy, rowsOf, sent, type Bound, type Driver, type Read, type Statement } from "./statement.ts";
-import { DecodeError, describe } from "./values.ts";
+import { DecodeError, describe, utf8Length } from "./values.ts";
 
 type Q = Statement<"sqlserver">;
 
@@ -53,13 +53,6 @@ async function ask(request: AnyClient, text: string): Promise<any> {
 const ASCII = /^[\x00-\x7f]*$/;
 /** The types whose text is written in the database's code page. */
 const PAGED = /^(?:(?:var)?char|text)$/;
-
-/** A string's length in UTF-8, which no code page's encoding of it exceeds. */
-function utf8Length(s: string): number {
-  let bytes = 0;
-  for (const c of s) bytes += c < "\u0080" ? 1 : c < "\u0800" ? 2 : c.length === 1 ? 3 : 4;
-  return bytes;
-}
 
 /** Whether each character of `text` is the one its own low byte is on the code page, as ASCII's are on every one. A page the decoder can't name, or that takes more bytes, is held to keep no other: on Shift JIS that also refuses the control character U+0080, which it would. */
 function lowBytesKeep(text: string, page: string | 2 | undefined): boolean {

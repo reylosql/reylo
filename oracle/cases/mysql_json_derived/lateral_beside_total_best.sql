@@ -1,0 +1,1 @@
+select u.id, c.n, c.doc from users u left join lateral (select count(*) as n, json_object('title', any_value(p.title), 'best', (select max(score) from posts)) as doc from posts p where p.user_id = u.id) c on true

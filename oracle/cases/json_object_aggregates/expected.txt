@@ -9,7 +9,7 @@ edited_tuples.sql: one () -> { doc: jsonb { by_tag: map(string => ({ id: int8, t
 edited_values.sql: one () -> { m: jsonb map(string => { id: int8, tag: text(¬NUL), bucket: text(¬NUL), cost: numeric(30,12), qty: int8?, note: text(¬NUL)?, ok: bool? })?, merged: json map(string => { id: int8, tag: text(¬NUL), bucket: text(¬NUL), cost: numeric(30,12), qty: int8?, note: text(¬NUL)?, ok: bool?, doc: jsonb?, n: int4(1) })? }
 fallback_cast.sql: one () -> { totals: jsonb map(string => numeric(30,12)), notes: json map(string => text(¬NUL)?) }
 fallback_literal.sql: one () -> { totals: jsonb map(string => numeric(30,12)), notes: json map(string => text(¬NUL)?) }
-fallback_other.sql: one () -> { list: jsonb, filled: jsonb, built: jsonb {  } | map(string => numeric(30,12)) }
+fallback_other.sql: one () -> { list: jsonb, filled: jsonb, built: jsonb map(string => numeric(30,12)) }
 filter.sql: many () -> { bucket: text(¬NUL), notes: jsonb map(string => text(¬NUL))?, none: jsonb map(string => text(¬NUL)?)? } key (bucket)
 grouped.sql: many () -> { bucket: text(¬NUL), totals: jsonb map(string => numeric(30,12)), quantities: json map(string => int8?) } key (bucket)
 grouped_empty.sql: many () -> { bucket: text(¬NUL), totals: jsonb map(string => numeric(30,12)) } key (bucket)

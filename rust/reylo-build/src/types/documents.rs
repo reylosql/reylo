@@ -4,7 +4,7 @@
 
 use super::*;
 use reylo_engine_core::schema::postgres_text_in_json;
-use reylo_engine_core::types::{DecimalType, Field, FloatType, IntegerType, JsonEncodedType, StructType, TupleType};
+use reylo_engine_core::types::{DecimalType, Field, FloatType, JsonEncodedType, StructType, TupleType};
 
 /// What reads a value inside a document.
 #[derive(Clone)]
@@ -400,11 +400,8 @@ impl Types {
             }
             (true, _) if decimal => Kind::Decimal(DecimalType::default()),
             _ => {
-                let unsigned = integers.iter().all(|(_, unsigned)| *unsigned);
-                // An unsigned one beside a signed one needs a bit for the sign.
-                let bits = integers.iter().map(|(bits, un)| if *un && !unsigned { bits + 1 } else { *bits }).max().unwrap_or(64);
-                let Some(bits) = [8, 16, 32, 64].into_iter().find(|width| bits <= *width) else { return Ok(number) };
-                Kind::Integer(IntegerType { bits: Some(bits), unsigned, ..IntegerType::default() })
+                let Some(holds) = holding(integers.iter().copied()) else { return Ok(number) };
+                Kind::Integer(holds)
             }
         };
         self.value(&kind.into(), place, Use::Inside)

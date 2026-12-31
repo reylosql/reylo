@@ -1295,6 +1295,13 @@ const NodeBuffer = /* @__PURE__ */ (() => (globalThis as { Buffer?: BufferClass 
 const Utf8 = /* @__PURE__ */ (() => (globalThis as unknown as { TextDecoder: new (label?: string, options?: { ignoreBOM?: boolean }) => { decode(bytes: Uint8Array): string } }).TextDecoder)();
 let utf8Decoder: { decode(bytes: Uint8Array): string } | undefined;
 
+/** A string's length in UTF-8, which no code page's encoding of it exceeds. */
+export function utf8Length(s: string): number {
+  let bytes = 0;
+  for (const c of s) bytes += c < "\u0080" ? 1 : c < "\u0800" ? 2 : c.length === 1 ? 3 : 4;
+  return bytes;
+}
+
 /** UTF-8 bytes as text: a Buffer's own toString where the bytes are one, and either way a leading U+FEFF is the value's, kept. */
 export function utf8(bytes: Uint8Array): string {
   return NodeBuffer?.isBuffer(bytes) ? (bytes as Uint8Array & { toString(encoding: string): string }).toString("utf8") : (utf8Decoder ??= new Utf8("utf-8", { ignoreBOM: true })).decode(bytes);

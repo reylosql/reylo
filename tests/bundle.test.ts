@@ -22,6 +22,7 @@ const ADAPTERS = readdirSync(join(ROOT, "src", "adapters")).map((file) => file.r
 const ALIAS: Record<string, string> = Object.fromEntries([
   ...["module", "clauses"].map((name) => [`reylo/${name}`, join(ROOT, "src", `${name}.ts`)]),
   ...ADAPTERS.map((name) => [`reylo/adapters/${name}`, join(ROOT, "src", "adapters", `${name}.ts`)]),
+  ...["postgres", "mysql", "sqlite"].map((name) => [`reylo/${name}`, join(ROOT, "src", `${name}.ts`)]),
   ["reylo", join(ROOT, "src", "index.ts")],
 ]);
 
@@ -67,34 +68,34 @@ const app = async (adapter: string) =>
 
 /** The most bytes each adapter's bundle of one query has, minified, and then gzipped, where a hundred or so are the difference between one zlib and another. */
 const BUDGET: Record<string, readonly [minified: number, gzipped: number]> = {
-  "better-sqlite3": [19000, 8300],
+  "better-sqlite3": [19700, 8700],
   "bun-sql": [34200, 14400],
-  "bun-sqlite": [19000, 8300],
+  "bun-sqlite": [19700, 8700],
   "clickhouse": [40400, 15900],
-  "d1": [22000, 9500],
+  "d1": [22100, 9500],
   "drizzle": [16900, 7700],
-  "durable-objects": [19300, 8600],
-  "knex": [34900, 14300],
-  "kybersql": [21300, 9100],
+  "durable-objects": [19500, 8600],
+  "knex": [35600, 14600],
+  "kybersql": [22600, 9700],
   "libsql": [22800, 9900],
-  "mariadb": [20800, 9000],
+  "mariadb": [20800, 9100],
   "mariadb-hyperdrive": [22900, 10000],
-  "mssql": [24700, 10700],
-  "mysql2": [20600, 9000],
-  "mysql2-hyperdrive": [23000, 10000],
-  "neon": [16500, 7400],
-  "node-sqlite": [19000, 8300],
-  "pg": [21900, 9500],
+  "mssql": [24800, 10700],
+  "mysql2": [21100, 9400],
+  "mysql2-hyperdrive": [23200, 10200],
+  "neon": [16600, 7400],
+  "node-sqlite": [19700, 8700],
+  "pg": [22000, 9500],
   "pg-promise": [17000, 7700],
   "pglite": [16900, 7700],
   "planetscale": [19800, 8800],
-  "postgres": [20600, 8900],
+  "postgres": [21900, 9500],
   "slonik": [18600, 8300],
-  "sql.js": [18100, 8100],
+  "sql.js": [18300, 8100],
   "sqlite": [21900, 9500],
-  "sqlite-wasm": [18300, 8100],
+  "sqlite-wasm": [18500, 8100],
   "sqlite3": [22000, 9500],
-  "turso": [24000, 10300],
+  "turso": [24100, 10300],
   "watch": [6800, 3400],
 };
 
@@ -109,6 +110,20 @@ test("each adapter's bundle of one query is within its budget", async () => {
   // A budget far above its bundle holds nothing.
   const under = sizes.filter(({ adapter, size }) => BUDGET[adapter]![0] - size[0] > 600);
   assert.equal(under.length, 0, `Well under budget, so lower it:\n${shown(under)}`);
+});
+
+/** What each of Reylo's own drivers adds to the client it is made on, which the bundle leaves out. */
+const OWN: Record<string, readonly [minified: number, gzipped: number]> = { postgres: [45400, 18600], mysql: [55700, 22800], sqlite: [33800, 14100] };
+test("what each of Reylo's own drivers adds to its client is within its budget", async () => {
+  for (const [name, [minified, gzipped]] of Object.entries(OWN)) {
+    const code = `import { sql } from "reylo/${name}";\nimport getUser from "get_user.sql";\nexport const go = () => sql.run(getUser, { id: 1 });`;
+    const { text, files } = await bundle(code, { ...queries({ "get_user.sql": await getUser(name as Dialect) }), external: ["postgres", "mysql2"] });
+    const size = [Buffer.byteLength(text), gzipSync(text, { level: 9 }).length] as const;
+    assert.ok(size[0] <= minified && size[1] <= gzipped && size[0] > minified - 600, `"${name}": [${size.join(", ")}] against [${minified}, ${gzipped}]`);
+    assert.deepEqual(files.filter((f) => /tooling|engine|analyze|adapters\//.test(f)), []);
+    // One nobody uses is dropped whole, its client with it.
+    assert.equal((await bundle(`import { sql, ${name === "sqlite" ? "DatabaseSync" : "Database"} } from "reylo/${name}";\nexport const x = 1;`, { external: [] })).text.length < 40, true);
+  }
 });
 
 test("another query adds to a bundle no more than its own module", async () => {
