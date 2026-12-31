@@ -525,7 +525,8 @@ A few values differ from a column's:
 
 A JSON column with a JSON Schema `CHECK` is typed by what the schema admits, in sqlx's `Json` too:
 
-- An object becomes a struct of its properties. Optional properties use `Option`, and unnamed keys collect into `additional_properties`.
+- An object becomes a struct of its properties. Unnamed keys collect into `additional_properties`.
+- A key that may be left out is an `Option`. If it may be `null` too, it's an `Option<Option<T>>`: `None` is left out, and `Some(None)` is `null`. A `serde_json::Value` holds `null` itself, so it stays an `Option<Value>`.
 - An integer is an `i64`, or the width its `format` names (`int32` is an `i32`). Values it can't represent, such as `1.0` or out-of-range integers, fail `.run()`.
 - A `number` is an `f64`, so `9007199254740993` reads as the nearest `f64`, and `1e400` fails.
 - A `number` of the `format` `decimal` fails to compile, because no Rust float holds one exactly. Cast it to text inside the JSON.
@@ -830,7 +831,6 @@ What Reylo for Rust can't do yet, and what to do instead:
 | A Postgres multirange column or parameter. sqlx can't prepare one | Cast it with `::text`, or read it as `array(select unnest(col))` |
 | A `NULL` inside an array parameter | Take the rows in a `::rows(…)` |
 | The `\|\|` operator on MySQL. It's `OR` to the server, and joins strings on sqlx's connections | Write `or` or `concat(a, b)` |
-| A JSON key that's missing and one that's `null` are both `None` | Read the column as text |
 | A decimal inside JSON that would be a `serde_json::Value`, as when it shares a key with a float or text | Cast it to text inside the JSON |
 
 Some values have no Rust equivalent. Reading one is an error that names the column, and a cast in the statement reads it:
