@@ -23,6 +23,14 @@ pub(crate) fn package_dir(file: &Path) -> PathBuf {
     parent.ancestors().find(|d| d.join("Cargo.toml").is_file()).unwrap_or(parent).to_path_buf()
 }
 
+/// The name a package's manifest gives it, or nothing.
+pub(crate) fn package_name(package: &Path) -> String {
+    let manifest = std::fs::read_to_string(package.join("Cargo.toml")).unwrap_or_default();
+    let section = manifest.lines().map(str::trim).skip_while(|line| *line != "[package]").skip(1).take_while(|line| !line.starts_with('['));
+    let named = |line: &str| Some(line.strip_prefix("name")?.trim_start().strip_prefix('=')?.trim().trim_matches(['"', '\'']).to_string());
+    section.filter_map(named).next().unwrap_or_default()
+}
+
 /// Both the package and its workspace can set the dependency's features. A change to either
 /// must regenerate the modules even when the build script's own dependencies haven't changed.
 #[derive(Default)]
@@ -46,8 +54,9 @@ impl TargetFeatures {
     }
 
     /// A statement's module, as its project asks: `rust.codecs` picks among the crates enabled.
-    pub(crate) fn module(self, dialect: crate::Dialect, driver: crate::Driver, analysis: &Value, project: &Project, shared: bool) -> Result<crate::Generated, String> {
-        let render = |enabled: Enabled| enabled.features(enabled, project).on(driver).module(dialect, analysis, Span::call_site(), &Overrides::default(), shared).map_err(|e| e.to_string());
+    pub(crate) fn module(self, dialect: crate::Dialect, driver: crate::Driver, analysis: &Value, project: &Project, queryable: Option<crate::clauses::Queryable>, shared: bool) -> Result<crate::Generated, String> {
+        let overrides = Overrides { queryable, ..Default::default() };
+        let render = |enabled: Enabled| enabled.features(enabled, project).on(driver).module(dialect, analysis, Span::call_site(), &overrides, shared).map_err(|e| e.to_string());
         let result = render(self.known);
         if let Some(possible) = self.possible {
             let same = match (&result, render(possible)) {

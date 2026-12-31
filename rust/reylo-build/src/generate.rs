@@ -206,7 +206,7 @@ impl Generator {
         let out = if self.build_script { out } else { files::normal(&base.join(out)) };
         let destination = (!self.build_script).then_some(out.as_path());
         for (name, file) in &named {
-            match module(file, &shown(&base, file), &base, &mut options, destination, self.url.as_deref(), self.driver) {
+            match module(file, name, &shown(&base, file), &base, &mut options, destination, self.url.as_deref(), self.driver) {
                 Ok(generated) => modules.push(Module { file: (*file).clone(), name: name.clone(), tokens: generated.tokens, shared: generated.shared }),
                 Err(why) => {
                     unreachable |= why.unreachable;
@@ -288,7 +288,7 @@ fn default_inputs(cwd: &Path) -> Result<Vec<String>, Error> {
 /// One statement's module, or the messages that say why it cannot be written, each naming the
 /// file, and the line and column where the engine places it. Its Postgres enum types are the file's
 /// schema modules'.
-fn module(file: &Path, shown: &str, base: &Path, options: &mut BTreeMap<PathBuf, PackageOptions>, destination: Option<&Path>, url: Option<&str>, driver: Driver) -> Result<crate::Generated, analysis::Unanalyzed> {
+fn module(file: &Path, name: &str, shown: &str, base: &Path, options: &mut BTreeMap<PathBuf, PackageOptions>, destination: Option<&Path>, url: Option<&str>, driver: Driver) -> Result<crate::Generated, analysis::Unanalyzed> {
     let sql = std::fs::read_to_string(file).map_err(|e| format!("{shown}: cannot read it: {e}"))?;
     let project = analysis::project(project_dir(file), base).map_err(|message| format!("{shown}: {message}"))?;
     let (dialect, analysis) = analysis::analyze_in(&project, &sql, url).map_err(|why| analysis::Unanalyzed { message: format!("{shown}: {why}"), ..why })?;
@@ -298,7 +298,12 @@ fn module(file: &Path, shown: &str, base: &Path, options: &mut BTreeMap<PathBuf,
         return Err(diagnostics.iter().map(|d| diagnostic(shown, &sql, d)).collect::<Vec<_>>().join("\n").into());
     }
     let options = options.entry(package.clone()).or_insert_with(|| crate_options(&package));
-    options.for_target(&package, file, destination).module(dialect, driver, &analysis, &project.config, true).map_err(|e| format!("{shown}: {e}").into())
+    // From a file that is committed, no path of this machine's.
+    let from = destination.map_or_else(|| file.to_string_lossy().into_owned(), |out| relative(out.parent().unwrap_or(Path::new("")), file));
+    let written = destination.map_or_else(String::new, |out| relative(&package, out));
+    let place = [crate::packages::package_name(&package), written, format!("{driver:?}"), relative(&package, file), sql.clone()];
+    let queryable = crate::clauses::Queryable::new(name.to_string(), None, from, &place);
+    options.for_target(&package, file, destination).module(dialect, driver, &analysis, &project.config, Some(queryable), true).map_err(|e| format!("{shown}: {e}").into())
 }
 
 /// A file's stem as a module's name: its words in snake_case, written raw where that is a keyword
@@ -361,7 +366,7 @@ fn project_dir(file: &Path) -> &Path {
 /// One statement's module as `reylo analyze --format rust` prints it: the items its `.rs` file
 /// would hold, without the check that reads its `.sql` file, which a module printed has no path to.
 pub fn module_text(dialect: crate::Dialect, options: TargetFeatures, project: &Project, analysis: &Value) -> Result<String, String> {
-    let generated = options.module(dialect, Driver::of(dialect).unwrap_or_default(), analysis, project, false)?;
+    let generated = options.module(dialect, Driver::of(dialect).unwrap_or_default(), analysis, project, None, false)?;
     let mut file: syn::File = syn::parse2(generated.tokens).map_err(|e| format!("the generated module does not parse: {e}"))?;
     crate::readable::readable(&mut file);
     Ok(prettyplease::unparse(&file))

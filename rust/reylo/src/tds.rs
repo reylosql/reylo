@@ -41,6 +41,8 @@ pub enum Error {
     /// column isn't the one the query was typed with.
     #[non_exhaustive]
     Column { name: String, source: BoxError },
+    /// A query that can't run as it was built, as a count of a page.
+    Query(&'static str),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -55,6 +57,7 @@ impl fmt::Display for Error {
             Error::UnexpectedResult => f.write_str("the statement returned more than one result set, as where a trigger returns rows of its own: Reylo types the first alone, so return the others from statements of their own"),
             Error::Parameter { name, source } => write!(f, "the parameter {name}: {source}"),
             Error::Column { name, source } => write!(f, "column {name}: {source}"),
+            Error::Query(why) => f.write_str(why),
         }
     }
 }
@@ -63,7 +66,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::SqlServer(e) => Some(e),
-            Error::RowNotFound | Error::UnexpectedResult => None,
+            Error::RowNotFound | Error::UnexpectedResult | Error::Query(_) => None,
             Error::UnexpectedRow(e) => Some(e),
             Error::Parameter { source, .. } | Error::Column { source, .. } => Some(&**source),
         }
@@ -449,7 +452,20 @@ impl<'a> Arg<'a> {
     pub fn new(name: &'static str, declared: Declared, value: &'a (dyn TdsWrite + Sync)) -> Self {
         Arg { name, declared, value }
     }
+
+    fn hold(&self) -> Result<Sending<'a>> {
+        self.value.value().and_then(|value| self.declared.hold(value)).map_err(|source| Error::Parameter { name: self.name.into(), source })
+    }
+
+    /// The parameter with a copy of its value.
+    pub fn owned(self) -> Bound {
+        Bound(self.hold().map(|(ty, value)| (ty, owned(value))))
+    }
 }
+
+/// A parameter that borrows nothing.
+#[doc(hidden)]
+pub struct Bound(Result<Sending<'static>>);
 
 /// A statement as it is sent.
 #[doc(hidden)]
@@ -485,32 +501,39 @@ fn owned(data: ColumnData<'_>) -> ColumnData<'static> {
 
 impl<'a> Sent<'a> {
     /// The call that runs the statement, which holds its own copy of each value.
-    pub fn owned(&self) -> Result<Command<'static>> {
-        self.call(owned)
+    pub fn owned(self) -> Result<Command<'static>> {
+        call(self.sql.into(), self.args.into_iter().map(|arg| arg.owned().0))
     }
 
     fn command(&self) -> Result<Command<'a>> {
-        self.call(|data| data)
+        call(self.sql.into(), self.args.iter().map(Arg::hold))
     }
+}
 
-    fn call<'v>(&self, hold: impl Fn(ColumnData<'a>) -> ColumnData<'v>) -> Result<Command<'v>> {
-        let (mut types, mut values) = (Vec::new(), Vec::new());
-        for (i, arg) in self.args.iter().enumerate() {
-            let (ty, value) = arg.value.value().and_then(|value| arg.declared.hold(value)).map_err(|source| Error::Parameter { name: arg.name.into(), source })?;
-            let name = format!("@p_{}", i + 1);
-            types.push(format!("{name} {ty}"));
-            values.push((name, value));
-        }
-        let mut command = Command::new("sp_executesql");
-        command.bind_param("@stmt", self.sql);
-        if !values.is_empty() {
-            command.bind_param("@params", Cow::<str>::Owned(types.join(", ")));
-        }
-        for (name, value) in values {
-            command.bind_param(name, hold(value));
-        }
-        Ok(command)
+/// The call that runs `sql` with `values`.
+fn call<'v>(sql: Cow<'v, str>, values: impl Iterator<Item = Result<Sending<'v>>>) -> Result<Command<'v>> {
+    let mut types = Vec::new();
+    let mut held = Vec::new();
+    for (i, value) in values.enumerate() {
+        let (ty, value) = value?;
+        let name = format!("@p_{}", i + 1);
+        types.push(format!("{name} {ty}"));
+        held.push((name, value));
     }
+    let mut command = Command::new("sp_executesql");
+    command.bind_param("@stmt", sql);
+    if !held.is_empty() {
+        command.bind_param("@params", Cow::<str>::Owned(types.join(", ")));
+    }
+    for (name, value) in held {
+        command.bind_param(name, value);
+    }
+    Ok(command)
+}
+
+/// The call that runs the statement `sql`, whose text is a run's own.
+pub(crate) fn command(sql: String, values: Vec<Bound>) -> Result<Command<'static>> {
+    call(sql.into(), values.into_iter().map(|value| value.0))
 }
 
 // --- Rows ---------------------------------------------------------------------------------------------------
@@ -874,7 +897,7 @@ impl Places {
 }
 
 /// A row, as the query's own.
-type Decode<T> = fn(&Row, &Places) -> Result<T>;
+pub(crate) type Decode<T> = fn(&Row, &Places) -> Result<T>;
 
 /// The next row of the statement's result. What follows its rows is read too, so that an error after them is the
 /// query's.
@@ -923,7 +946,12 @@ pub async fn at_most_one<C: Connection, T>(db: &mut C, sent: Sent<'_>, columns: 
 /// Every row the statement returned.
 #[doc(hidden)]
 pub async fn many<C: Connection, T>(db: &mut C, sent: Sent<'_>, columns: &[&str], decode: Decode<T>) -> Result<Vec<T>> {
-    let mut items = db.start(sent.command()?).await?;
+    every(db, sent.command()?, columns, decode).await
+}
+
+/// Every row the call `command` returned.
+pub(crate) async fn every<C: Connection, T>(db: &mut C, command: Command<'_>, columns: &[&str], decode: Decode<T>) -> Result<Vec<T>> {
+    let mut items = db.start(command).await?;
     let (mut out, mut places) = (Vec::new(), None);
     while let Some(row) = next(&mut items).await? {
         match read(&row, &mut places, columns, decode) {

@@ -25,6 +25,8 @@
 //! - `SQL`, the statement, without the comment it is sent with;
 //! - an enum per database enum the statement reads or binds, and a struct per JSON object it builds.
 
+#[doc(hidden)]
+pub mod clauses;
 mod names;
 mod sqlcommenter;
 mod clickhouse;
@@ -201,6 +203,8 @@ pub struct Overrides {
     pub params: Option<Partial>,
     /// The names of the crate's own items in the module, which the generated ones leave to them.
     pub taken: BTreeSet<String>,
+    /// What the module's own macros go by, where its statement returns a list.
+    pub queryable: Option<clauses::Queryable>,
 }
 
 #[doc(hidden)]
@@ -400,6 +404,11 @@ impl Features {
     pub fn expression(self, dialect: Dialect, analysis: &Value, span: Span, args: &Arguments, inputs: TokenStream) -> syn::Result<TokenStream> {
         Ok(generate_items(dialect, self, analysis, span, &Overrides::default(), Target::Expression(args, inputs))?.tokens)
     }
+
+    /// A clause of a query, from the analysis of the statement that checks it.
+    pub fn clause(self, dialect: Dialect, clause: &clauses::Clause, analysis: &Value, span: Span, args: &Arguments, inputs: TokenStream) -> syn::Result<TokenStream> {
+        Ok(generate_items(dialect, self, analysis, span, &Overrides::default(), Target::Clause(clause, args, inputs))?.tokens)
+    }
 }
 
 type Arguments = syn::punctuated::Punctuated<syn::Expr, syn::Token![,]>;
@@ -408,6 +417,7 @@ enum Target<'a> {
     Module,
     Shared,
     Expression(&'a Arguments, TokenStream),
+    Clause(&'a clauses::Clause, &'a Arguments, TokenStream),
 }
 
 /// The same items in a block of their own. Leave the arguments outside the module and
@@ -488,12 +498,21 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
     }
     let positional = analysis["style"] == "positional";
     let expression = matches!(target, Target::Expression(..));
-    if positional && !expression {
+    // Its values are written where it is, rather than into the fields of a `Query`.
+    let inline = expression || matches!(target, Target::Clause(..));
+    if positional && !inline {
         return Err(syn::Error::new(span, "name each parameter, `:id`: it becomes a field of `Query`"));
     }
     let read = |key: &str| syn::Error::new(span, format!("the analysis's {key} could not be read: build again where the database can be reached"));
-    let columns: Vec<Column> = serde_json::from_value(analysis["columns"].clone()).map_err(|_| read("columns"))?;
-    let params: Vec<Param> = serde_json::from_value(analysis["params"].clone()).map_err(|_| read("params"))?;
+    let mut columns: Vec<Column> = serde_json::from_value(analysis["columns"].clone()).map_err(|_| read("columns"))?;
+    let mut params: Vec<Param> = serde_json::from_value(analysis["params"].clone()).map_err(|_| read("params"))?;
+    let mut order: Vec<String> = analysis["rewritten"]["order"].as_array().cloned().unwrap_or_default().iter().filter_map(|v| v.as_str().map(String::from)).collect();
+    if let Target::Clause(clause, ..) = &target {
+        // The rows and the query's own parameters are the query's.
+        columns.clear();
+        params.retain(|p| !clause.theirs.contains(&p.name));
+        order.retain(|name| !clause.theirs.contains(name));
+    }
     let domains = serde_json::from_value(analysis.get("domains").cloned().unwrap_or(Value::Null)).unwrap_or_default();
     let doc = names::docs(analysis["comment"].as_str());
     let mut types = Types::with_features(dialect, features, domains, span, matches!(target, Target::Shared));
@@ -627,8 +646,9 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
     let mut declared_count = 0;
     let mut encodes = std::collections::HashMap::new();
     let mut param_types = std::collections::HashMap::new();
+    let mut shapes = Vec::new();
+    let mut declared_fields = Vec::new();
     let mut borrows = false;
-    let order: Vec<String> = analysis["rewritten"]["order"].as_array().cloned().unwrap_or_default().iter().filter_map(|v| v.as_str().map(String::from)).collect();
     let mut uses = std::collections::HashMap::new();
     if expression {
         for name in &order {
@@ -643,12 +663,14 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
             format_ident!("_{}", i + 1)
         } else {
             field_ident(&param.name, span).map_err(|_| {
-                let binding = if expression { "pass `id = user.id`" } else { "set `id: user.id` in `Query`" };
+                let binding = if inline { "pass `id = user.id`" } else { "set `id: user.id` in `Query`" };
                 syn::Error::new(span, format!("the parameter `{}` is not a Rust identifier: use a simple placeholder such as `:id` and {binding}", param.name))
             })?
         };
         let (shape, borrowed) = types.param(&param.ty, param.nullable, &param.name)?;
-        if expression && matches!(shape.innermost().1, types::Leaf::Structured { .. }) {
+        // A clause outlives the call that makes it, so it keeps its text.
+        let (shape, borrowed) = if borrowed && matches!(target, Target::Clause(..)) { (shape.owned_text(), false) } else { (shape, borrowed) };
+        if inline && matches!(shape.innermost().1, types::Leaf::Structured { .. }) {
             return Err(syn::Error::new(span, format!("use `#[reylo::sql]` for the structured parameter `{}` so its input type has a name", param.name)));
         }
         let own = params_partial.and_then(|p| p.fields.iter().find(|f| f.name == param.name));
@@ -732,6 +754,8 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         };
         let (attrs, vis) = field_attrs(own, param.comment.as_deref());
         param_fields.push(quote!(#attrs #vis #field: #ty));
+        shapes.push((field.to_string(), shape));
+        declared_fields.push((field, ty));
         match options.driver {
             Driver::Sqlx => {}
             Driver::TokioPostgres => drop(param_types.insert(param.name.clone(), types.pg_type(&param.ty)?)),
@@ -775,7 +799,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
             binds.push(quote!(::reylo::__private::#driver::Arg::new(#name, #ty, &#value)));
             continue;
         }
-        binds.push(quote!(.bind(#encode)));
+        binds.push(encode);
     }
 
     let (before, sql) = rewritten.unwrap_or_else(|| (quote!(), statement.clone()));
@@ -790,7 +814,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         let columns: Vec<_> = columns.iter().map(|column| column.name.as_str()).collect();
         clickhouse::Runs { columns: &columns, types: &ch_types, locals: &ch_locals, values: &values, args: &binds, statement: &statement, cardinality, expression }.tokens()
     } else {
-        let query = quote!(::reylo::sqlx::query::<#db>(#sql) #(#binds)*);
+        let query = quote!(::reylo::sqlx::query::<#db>(#sql) #(.bind(#binds))*);
         // sqlx 0.8 binds a borrowed value for the life of the query, so a stream of rows lives no longer
         // than the text it was given.
         let outlives = (borrows && (!expression || options.sqlx_0_8)).then(|| quote!('a: 'e,));
@@ -868,6 +892,12 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         }
     };
     let lifetime = borrows.then(|| quote!(<'a>));
+    let bound = clauses::Values { dialect, driver: options.driver, made: &made, args: &binds, lifetime: lifetime.clone() };
+    // A clause runs with its query alone.
+    let (decode, methods, clause) = match &target {
+        Target::Clause(clause, ..) => (None, quote!(), Some(bound.clause(clause, analysis).ok_or_else(|| read("text"))?)),
+        _ => (decode, quote!(impl #lifetime Params #lifetime { #methods }), None),
+    };
     let params_decl = match params_partial {
         Some(p) => {
             let (attrs, vis) = (&p.attrs, &p.vis);
@@ -886,6 +916,12 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
     let vector_binds = vector_binds.then(|| vector_bind_items(halfvec_binds));
     let vector_wire = finished.vector_wire.then(|| vector_wire_items(finished.halfvec_wire, features.nested_arrays));
     let declared_items = (!declared.is_empty()).then(declared_items);
+    let list = matches!(target, Target::Module | Target::Shared) && !columns.is_empty() && !matches!(cardinality, Some("one" | "at_most_one"));
+    let queryable = overrides.queryable.as_ref().filter(|_| list).map(|query| {
+        let source = analysis["source"].as_str().map_or_else(String::new, |source| format!(" {}", sqlcommenter::comment(source)));
+        let names_list = !overrides.taken.contains("List") && !finished.has("List");
+        clauses::Module { query, values: bound, analysis, columns: &columns, fields: &declared_fields, statement: &statement, source, names_list }.items()
+    });
     let tokens = quote! {
         #(#nested)*
         #(#converts)*
@@ -905,19 +941,36 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         pub use Params as Query;
         #row
         #decode
-        impl #lifetime Params #lifetime {
-            #methods
-        }
+        #methods
+        #clause
+        #queryable
     };
     let mut tokens = finished.named(tokens);
-    if let Target::Expression(args, inputs) = target {
-        let (fields, values): (Vec<_>, Vec<_>) = arguments(args, &params, positional, span)?.into_iter().unzip();
+    let called = match target {
+        Target::Expression(args, inputs) => Some((args, inputs, quote!())),
+        Target::Clause(_, args, inputs) => Some((args, inputs, quote!(.clause()))),
+        Target::Module | Target::Shared => None,
+    };
+    if let Some((args, inputs, called)) = called {
+        let (fields, mut values): (Vec<_>, Vec<_>) = arguments(args, &params, positional, span)?.into_iter().unzip();
+        if !expression {
+            for (field, value) in fields.iter().zip(&mut values) {
+                let Some((_, shape)) = shapes.iter().find(|(name, _)| field == name) else { continue };
+                // An enum of the clause's own takes each value of the query's, or of the crate's, by its text.
+                if shape.enumeration().is_some() {
+                    *value = shape.map_leaves(value.clone(), &|v| quote!(::reylo::Enum::cast(#v)));
+                } else if shape.is_text() {
+                    let at = value.clone().into_iter().next().map_or(span, |token| token.span());
+                    *value = shape.map_leaves(value.clone(), &|v| quote_spanned!(at=> ::reylo::__private::ClauseText::text(#v)));
+                }
+            }
+        }
         let vars: Vec<_> = (0..fields.len()).map(|i| format_ident!("__arg{}", i)).collect();
         // Evaluate the arguments outside the block. Its module can't shadow a caller's
         // path, and a temporary borrowed by .run() lives to the end of the statement.
         tokens = quote!(({
             mod __reylo_sql { #inputs #tokens }
-            |#(#vars),*| __reylo_sql::Params { #(#fields: #vars,)* }
+            |#(#vars),*| __reylo_sql::Params { #(#fields: #vars,)* } #called
         })(#(#values),*));
     }
     Ok(Generated { tokens, shared: finished.shared })

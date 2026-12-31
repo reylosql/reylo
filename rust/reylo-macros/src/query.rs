@@ -2,6 +2,7 @@
 //! from the project's database or its cache, as the items of `reylo-build`.
 
 use reylo_build::analysis::Found;
+use reylo_build::clauses::Queryable;
 use reylo_build::packages::Own;
 use reylo_engine::project::manifest;
 use reylo_build::{Dialect, Driver, Enabled, Features, Overrides, Partial, PartialField, Project, RowOverride};
@@ -45,7 +46,7 @@ fn expand(sql: &LitStr, module: ItemMod, driver: Option<Driver>) -> TokenStream2
         return syn::Error::new(ident.span(), format!("write the module with braces, `mod {ident} {{}}`: the query's types go inside it")).to_compile_error();
     };
     let overrides = match overrides(&mut own) {
-        Ok(overrides) => overrides,
+        Ok(overrides) => Overrides { queryable: Some(queryable(sql, &ident)), ..overrides },
         Err(e) => {
             let error = e.to_compile_error();
             return quote!(#(#attrs)* #vis mod #ident { #error });
@@ -72,14 +73,22 @@ fn expand(sql: &LitStr, module: ItemMod, driver: Option<Driver>) -> TokenStream2
     }
 }
 
+/// What the module's own macros go by, where its statement returns a list.
+fn queryable(sql: &LitStr, module: &syn::Ident) -> Queryable {
+    let at = module.span().unwrap();
+    let krate = |name: &str| std::env::var(name).unwrap_or_default();
+    let place = [krate("CARGO_PKG_NAME"), krate("CARGO_PKG_VERSION"), krate("CARGO_CRATE_NAME"), at.file(), at.line().to_string(), at.column().to_string()];
+    Queryable::new(module.to_string(), Some(sql.clone()), String::new(), &place)
+}
+
 /// The project of the code at `span`, which an expansion looks up once.
-fn project(span: proc_macro2::Span) -> syn::Result<Arc<Found>> {
+pub(crate) fn project(span: proc_macro2::Span) -> syn::Result<Arc<Found>> {
     let (krate, folder) = crate::folder(span)?;
     reylo_build::analysis::code_project(&folder, &krate).map_err(|message| syn::Error::new(span, message))
 }
 
 /// What an expansion depends on, for Cargo: both forms of query and a reflected enum alike.
-fn query_inputs(project: Option<&Arc<Found>>, duration: bool) -> TokenStream2 {
+pub(crate) fn query_inputs(project: Option<&Arc<Found>>, duration: bool) -> TokenStream2 {
     let tracked = project.map(|project| tracked(project)).unwrap_or_default();
     let key = analysis_key();
     let settings = project.and_then(|project| project.settings.clone());
@@ -243,7 +252,7 @@ fn analyze(project: &Arc<Found>, sql: &LitStr) -> syn::Result<(Dialect, serde_js
 /// names its file, line and column, as `at src/main.rs:3:16` under the message. Where the macro's
 /// host cannot say where the string is (rust-analyzer's macro server, without a file to read, names
 /// none), the error stands at the string alone.
-fn refused<'a>(sql: &LitStr, diagnostics: impl Iterator<Item = (&'a str, usize)>) -> syn::Error {
+pub(crate) fn refused<'a>(sql: &LitStr, diagnostics: impl Iterator<Item = (&'a str, usize)>) -> syn::Error {
     let start = sql.span().unwrap();
     let file = start.file();
     let literal = sql.token().to_string();
@@ -280,7 +289,7 @@ fn own(duration: bool) -> Option<Own> {
 
 /// The crates the expansion at `span` uses: those the project's `rust.codecs` names, else this crate's
 /// own, where the build has two for one kind of value, or jiff for a `duration`.
-fn features(driver: Driver, project: &Project, duration: bool, span: proc_macro2::Span) -> Features {
+pub(crate) fn features(driver: Driver, project: &Project, duration: bool, span: proc_macro2::Span) -> Features {
     features_of(project, duration, span).on(driver)
 }
 

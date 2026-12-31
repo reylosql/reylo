@@ -769,6 +769,7 @@ dependencies = [
 name = "demo-mysql"
 version = "0.0.0"
 dependencies = [
+ "futures-util",
  "reylo",
  "sqlx 0.9.1",
  "tokio",
@@ -791,6 +792,7 @@ dependencies = [
 name = "demo-sqlite"
 version = "0.0.0"
 dependencies = [
+ "futures-util",
  "jiff",
  "reylo",
  "sqlx 0.9.1",

@@ -205,6 +205,23 @@ impl Shape {
         }
     }
 
+    /// A text parameter's, borrowed as a `&str`, as the `String` a clause keeps.
+    pub fn owned_text(&self) -> Shape {
+        match self {
+            Shape::Option(s) => Shape::Option(Box::new(s.owned_text())),
+            _ => Shape::Leaf { ty: quote!(::std::string::String), leaf: Leaf::Plain, enumeration: None },
+        }
+    }
+
+    /// Whether the value is one text, or one that may be null.
+    pub fn is_text(&self) -> bool {
+        match self {
+            Shape::Leaf { ty, leaf: Leaf::Plain, enumeration: None } => ty.to_string().replace(' ', "") == "::std::string::String",
+            Shape::Option(s) => s.is_text(),
+            _ => false,
+        }
+    }
+
     /// Whether the value is bound inside a wrapper that declares the parameter's own type.
     pub fn declared(&self) -> bool {
         match self {
@@ -572,6 +589,11 @@ pub struct Finished {
 }
 
 impl Finished {
+    /// Whether an item has the name.
+    pub fn has(&self, name: &str) -> bool {
+        self.names.values().any(|ident| ident == name)
+    }
+
     /// `tokens` with every stand-in for an item's name replaced by its name.
     pub fn named(&self, tokens: TokenStream2) -> TokenStream2 {
         tokens

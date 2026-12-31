@@ -61,10 +61,12 @@ mod network;
 #[cfg(feature = "jiff")]
 mod jiff_codec;
 mod fit;
+mod list;
 mod nested;
 pub use enums::{Covers, Enum, EnumId, HasLabel, HasLabels, Label, Labels, UnexpectedRow};
 #[cfg(feature = "_sqlx")]
 pub use exact::Exact;
+pub use list::{Count, List};
 pub use nested::Nested;
 
 /// A value's error, as both drivers take one.
@@ -255,6 +257,12 @@ mod on_sqlx {
     #[cfg(all(feature = "sqlx_0_8", not(feature = "sqlx_0_9")))]
     pub type ArgumentBuffer<'q, DB> = <DB as sqlx::Database>::ArgumentBuffer<'q>;
 
+    /// A statement's values, whose name for `DB` differs between sqlx's releases as its buffer's does.
+    #[cfg(feature = "sqlx_0_9")]
+    pub type Arguments<'q, DB> = <DB as sqlx::Database>::Arguments;
+    #[cfg(all(feature = "sqlx_0_8", not(feature = "sqlx_0_9")))]
+    pub type Arguments<'q, DB> = <DB as sqlx::Database>::Arguments<'q>;
+
     /// A Postgres array column, checked by its element `E` as sqlx checks one value, the element's
     /// domains resolved to their base. sqlx checks an array by the array type's oid, and a domain's
     /// array has an oid of its own (`network[]` for `create domain network as cidr`), which no
@@ -411,6 +419,31 @@ mod on_sqlx {
     }
 }
 
+/// The macros of a module whose query returns a list, `query!`, `filter!` and `order_by!`, from what it goes by: the
+/// first token is a `$` for theirs. A query a clause can't go around has a reason in its place.
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __reylo_queryable {
+    ($d:tt $query:tt) => {
+        #[allow(unused_macros)]
+        macro_rules! __reylo_query { ($d($d given:tt)*) => { $crate::__private::list!(query $query $d($d given)*) } }
+        #[allow(unused_macros)]
+        macro_rules! __reylo_filter { ($d($d given:tt)*) => { $crate::__private::list!(filter $query $d($d given)*) } }
+        #[allow(unused_macros)]
+        macro_rules! __reylo_order_by { ($d($d given:tt)*) => { $crate::__private::list!(order_by $query $d($d given)*) } }
+        #[allow(unused_imports)]
+        pub(crate) use { __reylo_filter as filter, __reylo_order_by as order_by, __reylo_query as query };
+    };
+}
+
+/// A generated module's macros in a crate with none.
+#[cfg(not(feature = "macros"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __reylo_list {
+    ($($given:tt)*) => { ::core::compile_error!("the database checks a clause as the crate compiles: turn on reylo's `macros` feature") };
+}
+
 #[doc(hidden)]
 pub mod __private {
     #[cfg(feature = "_sqlx")]
@@ -420,6 +453,7 @@ pub mod __private {
     pub mod tokio {
         #[cfg(feature = "uuid")]
         pub use crate::tokio_pg::uuid;
+        pub use crate::list::on_tokio::TokioPostgres;
         pub use crate::tokio_pg::{affected, at_most_one, exactly_one, many, stream, Arg, Column, Places, Result, Sent};
         pub use ::tokio_postgres::Row;
     }
@@ -428,18 +462,26 @@ pub mod __private {
     pub mod tds {
         #[cfg(feature = "uuid")]
         pub use crate::tds::uuid;
-        pub use crate::tds::{affected, at_most_one, exactly_one, many, stream, Arg, Declared, Places, Result, Sent, TdsJson, TdsLabel, Zoned};
+        pub use crate::list::on_tiberius::Tiberius;
+        pub use crate::tds::{affected, at_most_one, exactly_one, many, stream, Arg, Bound, Declared, Places, Result, Sent, TdsJson, TdsLabel, Zoned};
         pub use ::tiberius::Row;
     }
     /// The clickhouse crate's half of what the expansion names.
     #[cfg(feature = "clickhouse_0_15")]
     pub mod ch {
+        pub use crate::list::on_clickhouse::ClickHouse;
         pub use crate::ch::{at_most_one, exactly_one, many, none, other_member, read, stream, takes, takes_variant, variant, write};
         pub use crate::ch::{Arg, ChRead, ChWrite, Field, Input, Members, Result, Sent, Stop, Text, Ty};
     }
     pub use crate::BoxError;
     pub use futures_core::stream::BoxStream;
     pub use crate::document;
+    pub use crate::list::{Binds, Clause, ClauseOf, ClauseText, Listed, Lists, Of, Starts, Statement};
+    pub use crate::__reylo_queryable as queryable;
+    #[cfg(not(feature = "macros"))]
+    pub use crate::__reylo_list as list;
+    #[cfg(feature = "macros")]
+    pub use reylo_macros::list;
     pub use crate::fit::{fit_member, fit_param, Fit, Fitted, Limit};
     pub use crate::json_schema::{checked, written, Checked, JsonSchema};
     pub use crate::structured::{given, held_rows, json_member, json_rest, json_text, mysql_wire, Form, pg_f32_vector, pg_json_array_wire, pg_wire, set_of_labels, sqlite_wire, JsonText, MysqlWire, PgJsonArray, PgWire, Rule, SetText, SqliteWire, Wire};

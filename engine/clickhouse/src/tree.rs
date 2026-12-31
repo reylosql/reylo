@@ -36,6 +36,7 @@
 //! not recognized depends on one, and so does every column where a stand-in the engine wrote is
 //! nowhere in the tree.
 
+use reylo_engine_core::api::Outer;
 use std::collections::{HashMap, HashSet};
 
 /// The comment the engine writes after a type's name in each stand-in of the placeholder numbered
@@ -835,6 +836,17 @@ impl<'a> Tree<'a> {
             pending.push((from, place));
         }
         value
+    }
+
+    /// What about a SELECT a query written around it would undo, of the tree the server builds as it parses it: a set
+    /// operation's own ORDER BY and LIMIT are its last SELECT's. A LIMIT BY keeps rows of each group, and pages none.
+    pub(crate) fn outer(&self) -> Option<Outer> {
+        let has = |name: &str| self.section(0, name).is_some();
+        match self.kind(0) {
+            "QUERY" => Some(Outer { order: has("ORDER BY"), limit: has("LIMIT") || has("OFFSET"), ..Outer::default() }),
+            "UNION" => Some(Outer::default()),
+            _ => None,
+        }
     }
 
     /// What each item of the SELECT's list is, of the tree the server builds as it parses it ([`items`]).

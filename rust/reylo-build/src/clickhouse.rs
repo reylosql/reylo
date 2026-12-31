@@ -58,7 +58,7 @@ impl Runs<'_> {
     pub(crate) fn tokens(&self) -> (Option<TokenStream2>, TokenStream2) {
         let Runs { columns, types, locals, values, args, statement, .. } = self;
         let ch = quote!(::reylo::__private::ch);
-        let sent = quote!(#ch::Sent { sql: #statement, args: ::std::vec![#(#args),*] });
+        let sent = quote!(#ch::Sent::new(#statement, ::std::vec![#(#args),*]));
         let receiver = if self.expression { quote!(self) } else { quote!(&self) };
         if columns.is_empty() {
             let run = quote! {

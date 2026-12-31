@@ -12,6 +12,7 @@ use crate::pg_binary::{PgBinary, PgType, PgWrite};
 use crate::row_order::{same_form, Live, PgFields};
 use crate::{BoxError, UnexpectedRow};
 use futures_util::{StreamExt, TryFutureExt, TryStreamExt};
+use std::borrow::Cow;
 use std::fmt;
 use std::future::Future;
 use tokio_postgres::types::private::BytesMut;
@@ -32,6 +33,8 @@ pub enum Error {
     /// column isn't the one the query was typed with.
     #[non_exhaustive]
     Column { name: String, source: BoxError },
+    /// A query that can't run as it was built, as a count of a page.
+    Query(&'static str),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -48,6 +51,7 @@ impl fmt::Display for Error {
             Error::RowNotFound => f.write_str("the statement returned no row, where it returns one"),
             Error::UnexpectedRow(e) => e.fmt(f),
             Error::Column { name, source } => write!(f, "column {name}: {source}"),
+            Error::Query(why) => f.write_str(why),
         }
     }
 }
@@ -56,7 +60,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::Postgres(e) => Some(e),
-            Error::RowNotFound => None,
+            Error::RowNotFound | Error::Query(_) => None,
             Error::UnexpectedRow(e) => Some(e),
             Error::Column { source, .. } => Some(&**source),
         }
@@ -75,13 +79,13 @@ fn column(name: &str, source: impl Into<BoxError>) -> Error {
 
 /// A statement as it is sent.
 #[doc(hidden)]
-pub struct Sent<'a> {
-    pub sql: &'static str,
+pub struct Sent<'s, 'a> {
+    pub sql: &'s str,
     pub columns: &'static [Column],
     pub args: Vec<Arg<'a>>,
 }
 
-impl Sent<'_> {
+impl Sent<'_, '_> {
     /// Whether the driver has a type to look up before the rows come.
     fn looks_up(&self) -> bool {
         self.columns.iter().any(|column| Type::from_oid(column.ty.id).is_none())
@@ -101,13 +105,13 @@ impl Sent<'_> {
 )]
 pub trait Connection: Sync {
     #[doc(hidden)]
-    fn rows(&self, sent: Sent<'_>) -> impl Future<Output = std::result::Result<RowStream, tokio_postgres::Error>> + Send;
+    fn rows(&self, sent: Sent<'_, '_>) -> impl Future<Output = std::result::Result<RowStream, tokio_postgres::Error>> + Send;
     #[doc(hidden)]
-    fn execute(&self, sent: Sent<'_>) -> impl Future<Output = std::result::Result<u64, tokio_postgres::Error>> + Send;
+    fn execute(&self, sent: Sent<'_, '_>) -> impl Future<Output = std::result::Result<u64, tokio_postgres::Error>> + Send;
 }
 
 impl<C: GenericClient + Sync> Connection for C {
-    async fn rows(&self, sent: Sent<'_>) -> std::result::Result<RowStream, tokio_postgres::Error> {
+    async fn rows(&self, sent: Sent<'_, '_>) -> std::result::Result<RowStream, tokio_postgres::Error> {
         let client = self.client();
         if sent.looks_up() {
             let statement = client.prepare_typed(sent.sql, &sent.types()).await?;
@@ -116,7 +120,7 @@ impl<C: GenericClient + Sync> Connection for C {
         client.query_typed_raw(sent.sql, sent.args.into_iter().map(|arg| { let ty = arg.declared(); (arg, ty) })).await
     }
 
-    async fn execute(&self, sent: Sent<'_>) -> std::result::Result<u64, tokio_postgres::Error> {
+    async fn execute(&self, sent: Sent<'_, '_>) -> std::result::Result<u64, tokio_postgres::Error> {
         let client = self.client();
         if sent.looks_up() {
             let statement = client.prepare_typed(sent.sql, &sent.types()).await?;
@@ -143,11 +147,11 @@ impl<'a, C: GenericClient> Prepared<'a, C> {
 }
 
 impl<C: GenericClient + Sync> Connection for Prepared<'_, C> {
-    async fn rows(&self, sent: Sent<'_>) -> std::result::Result<RowStream, tokio_postgres::Error> {
+    async fn rows(&self, sent: Sent<'_, '_>) -> std::result::Result<RowStream, tokio_postgres::Error> {
         self.client.client().query_raw(self.statement, sent.args).await
     }
 
-    async fn execute(&self, sent: Sent<'_>) -> std::result::Result<u64, tokio_postgres::Error> {
+    async fn execute(&self, sent: Sent<'_, '_>) -> std::result::Result<u64, tokio_postgres::Error> {
         self.client.client().execute_raw(self.statement, sent.args).await
     }
 }
@@ -157,12 +161,28 @@ impl<C: GenericClient + Sync> Connection for Prepared<'_, C> {
 pub struct Arg<'a> {
     name: &'static str,
     ty: PgType,
-    value: &'a (dyn PgWrite + Sync),
+    value: Value<'a>,
+}
+
+enum Value<'a> {
+    Held(&'a (dyn PgWrite + Sync)),
+    /// Its bytes, none for NULL, or why it has none.
+    Written(std::result::Result<Option<Vec<u8>>, BoxError>),
 }
 
 impl<'a> Arg<'a> {
     pub fn new(name: &'static str, ty: PgType, value: &'a (dyn PgWrite + Sync)) -> Self {
-        Arg { name, ty, value }
+        Arg { name, ty, value: Value::Held(value) }
+    }
+
+    /// The parameter with its value written, which borrows nothing.
+    pub fn owned(self) -> Arg<'static> {
+        let value = match self.value {
+            Value::Held(value) if value.is_null() => Ok(None),
+            Value::Held(value) => written(self.ty, value).map(Some),
+            Value::Written(value) => value,
+        };
+        Arg { name: self.name, ty: self.ty, value: Value::Written(value) }
     }
 
     /// The type the statement declares it as: none for one only its database knows, which the server infers.
@@ -170,15 +190,27 @@ impl<'a> Arg<'a> {
         Type::from_oid(self.ty.id).unwrap_or_else(|| Type::new(String::new(), 0, Kind::Simple, String::new()))
     }
 
-    fn write(&self, found: &Type) -> std::result::Result<Vec<u8>, BoxError> {
-        let mut bytes = Vec::new();
+    /// The value's bytes, none for NULL, for the `found` type the statement takes.
+    fn write(&self, found: &Type) -> std::result::Result<Option<Cow<'_, [u8]>>, BoxError> {
+        if matches!(&self.value, Value::Written(Ok(None))) || matches!(self.value, Value::Held(value) if value.is_null()) {
+            return Ok(None);
+        }
         // A statement the caller prepared may be another's, or typed on another schema.
         if self.ty.id != 0 && !same_form(base(found).oid(), self.ty.id) {
             return Err(format!("the statement takes a {found}, and the query was typed with another type: prepare it from the query's own SQL").into());
         }
-        self.value.write_pg(self.ty, &mut bytes)?;
-        Ok(bytes)
+        match &self.value {
+            Value::Held(value) => written(self.ty, *value).map(|bytes| Some(bytes.into())),
+            Value::Written(Ok(bytes)) => Ok(bytes.as_deref().map(Into::into)),
+            Value::Written(Err(why)) => Err(why.to_string().into()),
+        }
     }
+}
+
+fn written(ty: PgType, value: &(dyn PgWrite + Sync)) -> std::result::Result<Vec<u8>, BoxError> {
+    let mut bytes = Vec::new();
+    value.write_pg(ty, &mut bytes)?;
+    Ok(bytes)
 }
 
 impl fmt::Debug for Arg<'_> {
@@ -189,11 +221,9 @@ impl fmt::Debug for Arg<'_> {
 
 impl ToSql for Arg<'_> {
     fn to_sql(&self, found: &Type, out: &mut BytesMut) -> std::result::Result<IsNull, BoxError> {
-        if self.value.is_null() {
-            return Ok(IsNull::Yes);
-        }
-        out.extend_from_slice(&self.write(found).map_err(|e| format!("the parameter {}: {e}", self.name))?);
-        Ok(IsNull::No)
+        let bytes = self.write(found).map_err(|e| format!("the parameter {}: {e}", self.name))?;
+        out.extend_from_slice(bytes.as_deref().unwrap_or_default());
+        Ok(if bytes.is_some() { IsNull::No } else { IsNull::Yes })
     }
 
     fn accepts(_: &Type) -> bool {
@@ -308,7 +338,7 @@ impl Places {
 }
 
 /// A row, as the query's own.
-type Decode<T> = fn(&Row, &Places) -> Result<T>;
+pub(crate) type Decode<T> = fn(&Row, &Places) -> Result<T>;
 
 /// The UUID a column holds, for a field of the crate's own row declared a `Uuid`.
 #[cfg(feature = "uuid")]
@@ -319,13 +349,13 @@ pub fn uuid<T: crate::uuids::HoldsUuid>(held: Result<T>, name: &str, sql: &str) 
 
 /// The statement's one row.
 #[doc(hidden)]
-pub async fn exactly_one<C: Connection + ?Sized, T>(db: &C, sent: Sent<'_>, decode: Decode<T>) -> Result<T> {
+pub async fn exactly_one<C: Connection + ?Sized, T>(db: &C, sent: Sent<'static, '_>, decode: Decode<T>) -> Result<T> {
     at_most_one(db, sent, decode).await?.ok_or(Error::RowNotFound)
 }
 
 /// The statement's row if it returned one; a second is an [`UnexpectedRow`].
 #[doc(hidden)]
-pub async fn at_most_one<C: Connection + ?Sized, T>(db: &C, sent: Sent<'_>, decode: Decode<T>) -> Result<Option<T>> {
+pub async fn at_most_one<C: Connection + ?Sized, T>(db: &C, sent: Sent<'static, '_>, decode: Decode<T>) -> Result<Option<T>> {
     let (sql, columns) = (sent.sql, sent.columns);
     let mut rows = std::pin::pin!(db.rows(sent).await?);
     let Some(first) = rows.try_next().await? else { return Ok(None) };
@@ -337,7 +367,7 @@ pub async fn at_most_one<C: Connection + ?Sized, T>(db: &C, sent: Sent<'_>, deco
 
 /// Every row the statement returned.
 #[doc(hidden)]
-pub async fn many<C: Connection + ?Sized, T>(db: &C, sent: Sent<'_>, decode: Decode<T>) -> Result<Vec<T>> {
+pub async fn many<C: Connection + ?Sized, T>(db: &C, sent: Sent<'_, '_>, decode: Decode<T>) -> Result<Vec<T>> {
     let columns = sent.columns;
     let mut rows = std::pin::pin!(db.rows(sent).await?);
     let (mut out, mut places) = (Vec::new(), None);
@@ -357,7 +387,7 @@ fn next<T>(row: &Row, columns: &[Column], places: &mut Option<Places>, decode: D
 
 /// How many rows a statement that returns none wrote.
 #[doc(hidden)]
-pub async fn affected<C: Connection + ?Sized>(db: &C, sent: Sent<'_>) -> Result<u64> {
+pub async fn affected<C: Connection + ?Sized>(db: &C, sent: Sent<'_, '_>) -> Result<u64> {
     Ok(db.execute(sent).await?)
 }
 
@@ -396,7 +426,10 @@ mod tests {
     fn a_parameter_only_the_database_knows_is_left_to_it() {
         let arg = |ty| Arg::new("p", ty, &1i32);
         assert_eq!((arg(PgType::of(23)).declared(), arg(PgType::OTHER).declared().oid()), (Type::INT4, 0));
-        assert_eq!(arg(PgType::of(23)).write(&Type::INT4).unwrap(), 1i32.to_be_bytes());
+        assert_eq!(arg(PgType::of(23)).write(&Type::INT4).unwrap().unwrap(), &1i32.to_be_bytes()[..]);
+        let null: Option<i32> = None;
+        let owned = [arg(PgType::of(23)).owned(), Arg::new("p", PgType::of(23), &null).owned()];
+        assert_eq!(owned.each_ref().map(|arg| arg.write(&Type::INT4).unwrap().map(|bytes| bytes.into_owned())), [Some(1i32.to_be_bytes().to_vec()), None]);
         // Four bytes that a float4 would read as another number.
         assert!(arg(PgType::of(23)).write(&Type::FLOAT4).is_err());
         let id = custom("id", 20001, Kind::Domain(Type::INT4));

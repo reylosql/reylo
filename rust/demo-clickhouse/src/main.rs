@@ -2,6 +2,8 @@
 //!
 //! `DATABASE_URL=… cargo run -p demo-clickhouse --features live`
 
+mod filters;
+
 use futures_util::TryStreamExt;
 use jiff::Timestamp;
 use jiff::civil::date;
@@ -88,6 +90,7 @@ fn connect() -> Client {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let client = connect();
+    filters::run(&client).await?;
 
     let ada = get_user::Query { id: 1 }.run(&client).await?.expect("ada");
     let (id, name, email): (u64, &String, &Option<String>) = (ada.id, &ada.name, &ada.email);

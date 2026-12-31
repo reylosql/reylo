@@ -2,6 +2,8 @@
 //!
 //! `DATABASE_URL=… cargo run -p demo-tiberius --features live`
 
+mod filters;
+
 use futures_util::TryStreamExt;
 use jiff::civil::{date, time};
 use reylo::tiberius::types::Decimal;
@@ -85,6 +87,7 @@ fn decimal(text: &str) -> Decimal {
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let mut client = connect().await?;
+    filters::run(&mut client).await?;
 
     let ada = get_user::Query { id: 1 }.run(&mut client).await?.expect("ada");
     let (id, name, email): (i32, &String, &Option<String>) = (ada.id, &ada.name, &ada.email);

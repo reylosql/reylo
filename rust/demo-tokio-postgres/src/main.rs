@@ -7,6 +7,7 @@
 
 #[cfg(not(feature = "both"))]
 mod docs;
+mod filters;
 mod values;
 
 use futures_util::{FutureExt, TryStreamExt, poll};
@@ -352,6 +353,7 @@ async fn main() -> Result<(), Failure> {
     let mut client = connect(&url()).await?;
     types(&mut client).await?;
     values::run(&client).await?;
+    filters::run(&mut client).await?;
     #[cfg(not(feature = "both"))]
     docs::run(&client, &url()).await?;
     pool().await?;

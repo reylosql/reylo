@@ -677,7 +677,9 @@ pub(crate) fn module_statement(m: &ModuleInput<'_>, sql: &str, prefix: &str, mul
         "at_most_one" => Some("2"),
         _ => None,
     };
-    let outer = m.analysis.get("outer").filter(|v| !v.is_null()).map(|o| {
+    // The run time writes a query around a statement of these three databases alone (src/clauses-core.ts).
+    let wrapped = matches!(dialect, Dialect::Postgres | Dialect::Mysql | Dialect::Sqlite);
+    let outer = m.analysis.get("outer").filter(|v| wrapped && !v.is_null()).map(|o| {
         let mut outer = o.clone();
         if let Some(end) = o.get("end").and_then(Value::as_u64) {
             outer["end"] = json!(utf16_offset(&text, end as usize));

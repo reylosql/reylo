@@ -2,6 +2,8 @@
 //! `DATABASE_URL` names, which `schema.sql` fills. Each `let` names the type the macro gave, so
 //! building this crate is the check; running it shows the rows.
 
+mod filters;
+
 use sqlx::types::{Decimal, Uuid};
 
 #[reylo::sql("select u.name, p.title from users u left join posts p on p.author_id = u.id order by u.name, p.id")]
@@ -192,6 +194,7 @@ mod echo_size {}
 #[tokio::main]
 async fn main() -> Result<(), sqlx::Error> {
     let pool = sqlx::MySqlPool::connect(&std::env::var("DATABASE_URL").expect("DATABASE_URL names the demo database")).await?;
+    filters::run(&pool).await?;
     let user = reylo::query!("select name from users where id = ?", 1).run(&pool).await?.expect("ada");
     assert_eq!(user.name, "ada");
     let id = 1;

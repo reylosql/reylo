@@ -40,6 +40,8 @@ use reylo_engine::project::manifest::{self, Driver};
 use std::path::PathBuf;
 
 #[cfg(feature = "query")]
+mod list;
+#[cfg(feature = "query")]
 mod query;
 
 /// An inline query: `reylo::query!("select name from users where id = $1", id).run(&pool)`.
@@ -86,6 +88,14 @@ pub fn sql_tokio_postgres(attr: TokenStream, item: TokenStream) -> TokenStream {
 #[proc_macro_attribute]
 pub fn sql(attr: TokenStream, item: TokenStream) -> TokenStream {
     query::module(attr, item, None)
+}
+
+/// What the `query!`, `filter!` and `order_by!` of a query's own module expand to.
+#[cfg(feature = "query")]
+#[doc(hidden)]
+#[proc_macro]
+pub fn list(input: TokenStream) -> TokenStream {
+    list::expand(input)
 }
 
 /// The project's migrations, its lock and its `schema.sql`, compiled into the crate:

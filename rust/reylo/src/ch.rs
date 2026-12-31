@@ -11,6 +11,7 @@ use ::clickhouse::query::BytesCursor;
 use ::clickhouse::types::{Int256, UInt256};
 use ::clickhouse::Client;
 use futures_core::stream::BoxStream;
+use std::borrow::Cow;
 use std::fmt::{self, Write as _};
 use std::net::{Ipv4Addr, Ipv6Addr};
 
@@ -31,6 +32,8 @@ pub enum Error {
     /// isn't the one the query was typed with.
     #[non_exhaustive]
     Column { name: String, source: BoxError },
+    /// A query that can't run as it was built, as a count of a page.
+    Query(&'static str),
 }
 
 pub type Result<T> = std::result::Result<T, Error>;
@@ -44,6 +47,7 @@ impl fmt::Display for Error {
             Error::UnexpectedRow(e) => e.fmt(f),
             Error::Parameter { name, source } => write!(f, "the parameter {name}: {source}"),
             Error::Column { name, source } => write!(f, "column {name}: {source}"),
+            Error::Query(why) => f.write_str(why),
         }
     }
 }
@@ -52,7 +56,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::ClickHouse(e) => Some(e),
-            Error::RowNotFound => None,
+            Error::RowNotFound | Error::Query(_) => None,
             Error::UnexpectedRow(e) => Some(e),
             Error::Parameter { source, .. } | Error::Column { source, .. } => Some(&**source),
         }
@@ -410,7 +414,7 @@ pub enum Stop {
     Wrong(BoxError),
 }
 
-type Read<T> = std::result::Result<T, Stop>;
+pub(crate) type Read<T> = std::result::Result<T, Stop>;
 
 fn wrong<T>(why: impl Into<BoxError>) -> Read<T> {
     Err(Stop::Wrong(why.into()))
@@ -1308,6 +1312,8 @@ mod with_jiff {
 #[doc(hidden)]
 pub struct Arg {
     name: &'static str,
+    /// Its place among the statement's values, where the statement names it by that.
+    place: Option<usize>,
     text: std::result::Result<String, BoxError>,
 }
 
@@ -1320,29 +1326,39 @@ impl Arg {
             value.write(&ty, &mut text)?;
             Ok(text.out)
         };
-        Arg { name, text: write() }
+        Arg { name, place: None, text: write() }
+    }
+
+    /// The parameter as a clause's statement names it, `{reylo_3:Type}` for its third value.
+    pub(crate) fn numbered(self, place: usize) -> Self {
+        Arg { place: Some(place), ..self }
     }
 }
 
 /// A statement as it is sent.
 #[doc(hidden)]
 pub struct Sent {
-    pub sql: &'static str,
+    pub sql: Cow<'static, str>,
     pub args: Vec<Arg>,
 }
 
 impl Sent {
+    pub fn new(sql: &'static str, args: Vec<Arg>) -> Self {
+        Sent { sql: sql.into(), args }
+    }
+
     fn on(self, db: &Client) -> Result<::clickhouse::query::Query> {
-        self.args.into_iter().try_fold(db.query_raw(self.sql), |query, Arg { name, text }| {
+        self.args.into_iter().try_fold(db.query_raw(&self.sql), |query, Arg { name, place, text }| {
             let text = text.map_err(|source| Error::Parameter { name: name.into(), source })?;
+            let sent = place.map_or_else(|| format!("param_{name}"), |place| format!("param_reylo_{place}"));
             // The crate would write a value of its own as text ClickHouse reads differently, and sends this as it is.
-            Ok(query.with_setting(format!("param_{name}"), text))
+            Ok(query.with_setting(sent, text))
         })
     }
 }
 
 /// A row, as the query's own.
-type Decode<T> = fn(&mut Members<'_, '_, '_>) -> Read<T>;
+pub(crate) type Decode<T> = fn(&mut Members<'_, '_, '_>) -> Read<T>;
 
 /// What ClickHouse writes before and after the error of a statement that fails with rows on their way:
 /// `\r\n__exception__\r\n<tag>\r\n<message><its length> <tag>\r\n__exception__\r\n`, the tag 16 letters.
@@ -1385,7 +1401,6 @@ fn failed(message: String) -> Error {
 
 /// The rows of a statement that is running.
 struct Rows {
-    sql: &'static str,
     cursor: BytesCursor,
     /// What has arrived, and how much of it is read.
     bytes: Vec<u8>,
@@ -1403,9 +1418,8 @@ struct Rows {
 
 impl Rows {
     fn start(db: &Client, sent: Sent, fields: &'static [Field]) -> Result<Rows> {
-        let sql = sent.sql;
         let cursor = sent.on(db)?.fetch_bytes("RowBinaryWithNamesAndTypes")?;
-        Ok(Rows { sql, cursor, bytes: Vec::new(), read: 0, sound: 0, ended: false, failed: None, fields, columns: Vec::new(), places: Vec::new() })
+        Ok(Rows { cursor, bytes: Vec::new(), read: 0, sound: 0, ended: false, failed: None, fields, columns: Vec::new(), places: Vec::new() })
     }
 
     /// Waits for as many bytes again as are here and not read, so that a long row is read again only as often as
@@ -1508,10 +1522,11 @@ pub async fn exactly_one<T>(db: &Client, sent: Sent, fields: &'static [Field], d
 /// The statement's row if it returned one; a second is an [`UnexpectedRow`].
 #[doc(hidden)]
 pub async fn at_most_one<T>(db: &Client, sent: Sent, fields: &'static [Field], decode: Decode<T>) -> Result<Option<T>> {
+    let sql = if let Cow::Borrowed(sql) = sent.sql { sql } else { "" };
     let mut rows = Rows::start(db, sent, fields)?;
     let first = rows.next(decode).await?;
     if first.is_some() && rows.next(decode).await?.is_some() {
-        return Err(Error::UnexpectedRow(UnexpectedRow { sql: rows.sql }));
+        return Err(Error::UnexpectedRow(UnexpectedRow { sql }));
     }
     Ok(first)
 }
