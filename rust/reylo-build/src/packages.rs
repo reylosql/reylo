@@ -6,13 +6,12 @@
 use crate::analysis::{version, Version};
 use crate::{Enabled, Overrides};
 use proc_macro2::Span;
-use reylo_engine::project::manifest::{self, cargo_metadata, package_in, place, Driver, Drivers};
+use reylo_engine::project::manifest::{self, place, together, Driver, Drivers};
 use reylo_engine_core::config::Project;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
 mod platform;
 
@@ -90,21 +89,20 @@ pub(crate) fn crate_options(package: &Path) -> PackageOptions {
     if !manifest.is_file() {
         return options;
     }
-    options.manifests.push(manifest.clone());
-    let Some(metadata) = cargo_metadata(&manifest) else { return options };
-    if let Some(root) = metadata["workspace_root"].as_str() {
-        options.manifests.push(Path::new(root).join("Cargo.toml"));
-    }
-    let Some(own) = package_in(&metadata, &manifest) else { return options };
+    let Some((own, manifests)) = manifest::read(&manifest) else {
+        options.manifests.push(manifest);
+        return options;
+    };
+    options.manifests = manifests;
     let building = std::env::var_os("TARGET").is_some() && std::env::var_os("CARGO_MANIFEST_DIR").is_some_and(|d| std::fs::canonicalize(d).ok() == std::fs::canonicalize(package).ok());
-    options.features = options_from_package(own, building);
+    options.features = options_from_package(&own, building);
     options
 }
 
 pub(crate) fn options_from_package(own: &Value, building: bool) -> (TargetFeatures, TargetFeatures) {
     let reylo: Vec<&Value> = own["dependencies"].as_array().into_iter().flatten().filter(|d| d["name"] == "reylo" && d["kind"] != "build").collect();
     let mut platform = None;
-    if reylo.iter().any(|d| d["target"].is_string()) {
+    if !together(&reylo) {
         // Cargo itself knows the configured build target, including .cargo/config.toml.
         // Never write a lockfile or fetch anything just to generate a module.
         if !building {
@@ -130,7 +128,7 @@ fn dependency_features(own: &Value, building: bool, reylo: &[&Value]) -> Enabled
 
 pub(crate) fn declared_features(own: &Value, building: bool, mut reylo: Vec<&Value>, platform: Option<&platform::Target>) -> (TargetFeatures, TargetFeatures) {
     let select = |deps: &[&Value]| {
-        if !deps.iter().any(|d| d["target"].is_string()) {
+        if together(deps) {
             return TargetFeatures::resolved(dependency_features(own, building, deps));
         }
         let active: Vec<_> = deps.iter().copied().filter(|d| d["target"].as_str().is_none_or(|t| platform.is_some_and(|p| p.matches(t)))).collect();
@@ -145,9 +143,6 @@ pub(crate) fn declared_features(own: &Value, building: bool, mut reylo: Vec<&Val
     let normal = if reylo.is_empty() || reylo.len() == all { development } else { select(&reylo) };
     (normal, development)
 }
-
-/// How long to go without asking cargo again of a manifest it couldn't read.
-const UNREAD_TTL: Duration = Duration::from_secs(10);
 
 /// The crates a manifest turns on in `reylo`, and those it may: through one of the package's own
 /// features, whose state no macro is told, or for some build targets.
@@ -179,11 +174,16 @@ pub struct Own {
 }
 
 impl Own {
+    /// Whether the package's manifest could be read.
+    pub fn is_read(&self) -> bool {
+        !self.manifests.is_empty()
+    }
+
     /// Whether the package may turn on a date library itself for the code in `file`. One whose manifest
-    /// cargo can't read may.
+    /// can't be read may.
     pub fn dates(&self, package: &Path, file: Option<&Path>) -> bool {
         let asked: &[Asked] = if place(package, file).as_deref() == Some("build.rs") { &[self.build] } else { &[self.normal, self.development] };
-        self.manifests.is_empty() || asked.iter().any(|asked| asked.known.or(asked.possible).dates())
+        !self.is_read() || asked.iter().any(|asked| asked.known.or(asked.possible).dates())
     }
 
     /// The one of `drivers` the package runs the queries of the code in `file` on, where its manifest says.
@@ -205,26 +205,20 @@ impl Own {
 }
 
 /// What the manifest of the package at `package` says ([`Own`]), for a macro, whose own features are the
-/// whole build's; nothing where cargo can't read it. Kept while the manifests that say so are as they were.
+/// whole build's; nothing where it can't be read. Kept while the manifests that say so are as they were.
 pub fn own(package: &Path) -> Own {
-    static OWN: Mutex<Vec<(PathBuf, Instant, Vec<Version>, Own)>> = Mutex::new(Vec::new());
+    static OWN: Mutex<Vec<(PathBuf, Vec<Version>, Own)>> = Mutex::new(Vec::new());
     let mut held = OWN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    held.retain(|(dir, at, was, own)| dir != package || if own.manifests.is_empty() { at.elapsed() < UNREAD_TTL } else { own.manifests.iter().map(|path| version(path)).eq(was.iter().copied()) });
-    if let Some((_, _, _, own)) = held.iter().find(|(dir, _, _, _)| dir == package) {
+    held.retain(|(dir, was, own)| dir != package || own.is_read() && own.manifests.iter().map(|path| version(path)).eq(was.iter().copied()));
+    if let Some((_, _, own)) = held.iter().find(|(dir, _, _)| dir == package) {
         return own.clone();
     }
-    // As they were before the read, so that one edited while cargo reads it is read again.
+    // As they were before the read, so that one edited during it is read again.
     let before: BTreeMap<PathBuf, Version> = package.ancestors().map(|dir| dir.join("Cargo.toml")).map(|path| { let was = version(&path); (path, was) }).collect();
-    let own = read_own(&package.join("Cargo.toml")).unwrap_or_default();
+    let own = manifest::read(&manifest::compiled(package)).map(|(own, manifests)| Own { manifests, ..asked_features(&own) }).unwrap_or_default();
     let versions = own.manifests.iter().map(|path| before.get(path).copied().unwrap_or_else(|| version(path))).collect();
-    held.push((package.to_path_buf(), Instant::now(), versions, own.clone()));
+    held.push((package.to_path_buf(), versions, own.clone()));
     own
-}
-
-fn read_own(manifest: &Path) -> Option<Own> {
-    let metadata = cargo_metadata(manifest)?;
-    let own = asked_features(package_in(&metadata, manifest)?);
-    Some(Own { manifests: manifest::manifests(&metadata, manifest), ..own })
 }
 
 fn asked_features(own: &Value) -> Own {
@@ -241,7 +235,7 @@ fn asked_features(own: &Value) -> Own {
 }
 
 /// The crates a module may name, for a `.sql` file in `dir`: the features of the nearest crate's
-/// `reylo` dependency, or none where `dir` is in no crate or cargo cannot read it. Each crate's are
+/// `reylo` dependency, or none where `dir` is in no crate or its manifest can't be read. Each crate's are
 /// read once, into `read`.
 pub fn options_for(dir: &Path, read: &mut BTreeMap<PathBuf, PackageOptions>) -> TargetFeatures {
     let Some(package) = dir.ancestors().find(|d| d.join("Cargo.toml").is_file()) else { return TargetFeatures::default() };

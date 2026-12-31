@@ -47,8 +47,8 @@ tokio_postgres = []
 # The statement's analysis, and the module's items from it.
 reylo-build = { workspace = true, features = ["analyze"], optional = true }
 # The project file, read as `reylo migrate` reads it, for `reylo::migrate!()`: the engine's resolver,
-# with no database's engine or client.
-reylo-engine.workspace = true
+# with no database's engine or client, and the crate's own manifest, which says the driver it runs on.
+reylo-engine = { workspace = true, features = ["manifest"] }
 proc-macro2 = "1"
 quote = "1"
 syn = { version = "2", features = ["full"] }

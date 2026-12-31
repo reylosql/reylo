@@ -1,8 +1,9 @@
 //! Cargo's `--filter-platform` filters the resolved graph, not the dependency declarations
 //! in `metadata --no-deps`. A generator must work offline, even before a first build.
 
+use reylo_engine::project::manifest;
 use std::env;
-use std::path::PathBuf;
+use std::path::{Path, PathBuf};
 use syn::{Expr, Lit};
 
 /// Only the direct dependencies, from Cargo's own feature resolver. A fresh project may
@@ -10,7 +11,8 @@ use syn::{Expr, Lit};
 pub(super) fn resolved(own: &serde_json::Value, edges: &str) -> Option<crate::Enabled> {
     let manifest = own["manifest_path"].as_str()?;
     // A workspace root's manifest alone selects the default members, not necessarily the root.
-    let package = own["id"].as_str()?;
+    let metadata = manifest::cargo_metadata(Path::new(manifest))?;
+    let package = manifest::package_in(&metadata, Path::new(manifest))?["id"].as_str()?;
     let output = std::process::Command::new(env::var_os("CARGO").unwrap_or_else(|| "cargo".into()))
         .args(["tree", "--frozen", "--edges", edges, "--depth", "1", "--prefix", "none", "--no-dedupe", "--color", "never", "--format", "{p}|{f}"])
         .args(["--manifest-path", manifest, "--package", package])

@@ -115,11 +115,9 @@ fn migrates_on() -> (Driver, Vec<PathBuf>) {
     }
     // Cargo builds one `reylo` for every crate in the build, so this crate's own manifest says which is its.
     let krate = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
-    let manifest = krate.join("Cargo.toml");
     let file = proc_macro2::Span::call_site().unwrap().local_file();
-    let Some(metadata) = manifest::cargo_metadata(&manifest) else { return (Driver::Sqlx, Vec::new()) };
-    let driver = manifest::package_in(&metadata, &manifest).and_then(|own| manifest::Drivers::of(own).only(&krate, file.as_deref(), &on));
-    (driver.unwrap_or(Driver::Sqlx), manifest::manifests(&metadata, &manifest))
+    let Some((own, manifests)) = manifest::read(&manifest::compiled(&krate)) else { return (Driver::Sqlx, Vec::new()) };
+    (manifest::Drivers::of(&own).only(&krate, file.as_deref(), &on).unwrap_or(Driver::Sqlx), manifests)
 }
 
 /// `reylo::migrate!()`, run on tokio-postgres: `reylo::tokio_postgres::migrate!().run(&mut client)`.
