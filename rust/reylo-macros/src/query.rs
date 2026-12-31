@@ -214,10 +214,14 @@ fn runs_on(named: Option<Driver>, dialect: Dialect, span: proc_macro2::Span) -> 
     }
     let krate = std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default();
     let krate = std::path::Path::new(&krate);
-    match reylo_build::packages::own(krate).driver(krate, span.unwrap().local_file().as_deref(), &[manifest::Driver::Sqlx, manifest::Driver::TokioPostgres]) {
+    let own = reylo_build::packages::own(krate);
+    match own.driver(krate, span.unwrap().local_file().as_deref(), &[manifest::Driver::Sqlx, manifest::Driver::TokioPostgres]) {
         Some(manifest::Driver::Sqlx) => Ok(Driver::Sqlx),
         Some(manifest::Driver::TokioPostgres) => Ok(Driver::TokioPostgres),
-        _ => Err(syn::Error::new(span, "this crate's Cargo.toml doesn't say whether this query runs on sqlx or tokio-postgres: name the one it does, reylo::sqlx::query! or reylo::tokio_postgres::query!, or #[reylo::sqlx::sql] or #[reylo::tokio_postgres::sql]")),
+        _ => {
+            let manifest = if own.is_read() { "this crate's Cargo.toml doesn't say".to_string() } else { format!("reylo can't read {}, which says", manifest::compiled(krate).display()) };
+            Err(syn::Error::new(span, format!("{manifest} whether this query runs on sqlx or tokio-postgres: name the one it does, reylo::sqlx::query! or reylo::tokio_postgres::query!, or #[reylo::sqlx::sql] or #[reylo::tokio_postgres::sql]")))
+        }
     }
 }
 

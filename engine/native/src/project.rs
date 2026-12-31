@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 #[doc(hidden)]
 pub mod embedded;
+#[cfg(feature = "manifest")]
 pub mod manifest;
 
 const PROJECT_FILES: &[&str] = &[".reylo.yaml", ".reylo.yml"];

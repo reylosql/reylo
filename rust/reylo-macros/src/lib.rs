@@ -117,12 +117,12 @@ fn migrates_on() -> syn::Result<(Driver, Vec<PathBuf>)> {
     }
     // Cargo builds one `reylo` for every crate in the build, so this crate's own manifest says which is its.
     let krate = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
-    let manifest = krate.join("Cargo.toml");
     let span = proc_macro2::Span::call_site();
-    let metadata = manifest::cargo_metadata(&manifest);
-    let drivers = metadata.as_ref().and_then(|metadata| Some(manifest::Drivers::of(manifest::package_in(metadata, &manifest)?)));
-    let manifests = metadata.as_ref().map(|metadata| manifest::manifests(metadata, &manifest)).unwrap_or_default();
-    match drivers.as_ref().and_then(|drivers| drivers.only(&krate, span.unwrap().local_file().as_deref(), &on)) {
+    let read = manifest::read(&manifest::compiled(&krate));
+    let drivers = read.as_ref().map(|(own, _)| manifest::Drivers::of(own));
+    let driver = drivers.as_ref().and_then(|drivers| drivers.only(&krate, span.unwrap().local_file().as_deref(), &on));
+    let manifests = read.map(|(_, manifests)| manifests).unwrap_or_default();
+    match driver {
         Some(driver) => Ok((driver, manifests)),
         None if on.contains(&Driver::Sqlx) && drivers.is_none_or(|drivers| drivers.may(Driver::Sqlx)) => Ok((Driver::Sqlx, manifests)),
         None => Err(syn::Error::new(span, "this crate has tokio-postgres and tiberius: name the one its migrations run on, reylo::tokio_postgres::migrate!() or reylo::tiberius::migrate!()")),
