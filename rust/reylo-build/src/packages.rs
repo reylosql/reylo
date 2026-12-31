@@ -24,10 +24,7 @@ pub(crate) fn package_dir(file: &Path) -> PathBuf {
 
 /// The name a package's manifest gives it, or nothing.
 pub(crate) fn package_name(package: &Path) -> String {
-    let manifest = std::fs::read_to_string(package.join("Cargo.toml")).unwrap_or_default();
-    let section = manifest.lines().map(str::trim).skip_while(|line| *line != "[package]").skip(1).take_while(|line| !line.starts_with('['));
-    let named = |line: &str| Some(line.strip_prefix("name")?.trim_start().strip_prefix('=')?.trim().trim_matches(['"', '\'']).to_string());
-    section.filter_map(named).next().unwrap_or_default()
+    manifest::read(&package.join("Cargo.toml")).and_then(|(own, _)| own["name"].as_str().map(String::from)).unwrap_or_default()
 }
 
 /// Both the package and its workspace can set the dependency's features. A change to either
