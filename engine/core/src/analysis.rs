@@ -444,7 +444,6 @@ pub fn bare(sql: &str, lexed: &Lexed, dialect: Dialect, diagnostics: Vec<Diagnos
         read_only: false,
         notes: Vec::new(),
         tables: None,
-        domains: Default::default(),
         does: None,
         places: Default::default(),
         update_reads: Vec::new(),

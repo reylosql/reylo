@@ -1311,10 +1311,9 @@ impl Type {
     }
 
     /// Whether the type is a Postgres row value, a composite type's or a table's: a structure that is no
-    /// geometric type, nor a domain over one. `domains` names each domain's base type.
-    pub fn is_row_value(&self, domains: &std::collections::BTreeMap<String, String>) -> bool {
-        let label = self.label.as_ref().map(|label| domains.get(label).unwrap_or(label).as_str());
-        matches!(self.kind, Kind::Struct(_)) && label.is_some_and(|label| !GEOMETRIC.contains(&label))
+    /// geometric type.
+    pub fn is_row_value(&self) -> bool {
+        matches!(self.kind, Kind::Struct(_)) && self.label.as_deref().is_some_and(|label| !GEOMETRIC.contains(&label))
     }
 
     /// The same type under the source's name for it.
@@ -1616,15 +1615,6 @@ impl Type {
             // A bare type's null is the slot's it stands in.
             _ => self.inner().into_iter().find_map(|ty| ty.misspelled_in_document(true)),
         }
-    }
-
-    /// The type with each name inside it, its own included, that `rename` answers for replaced
-    /// by the answer: a domain read as its base type, where a rule keys on the base's name.
-    pub fn renamed(mut self, rename: &impl Fn(&str) -> Option<String>) -> Type {
-        if let Some(name) = self.label.as_deref().and_then(rename) {
-            self.label = Some(name);
-        }
-        self.map_slots(&|s| Slot { ty: s.ty.renamed(rename), ..s })
     }
 
     /// The type with each slot directly inside it one `slot` makes, in the order of [`Type::inner`]: a

@@ -4,7 +4,7 @@ built_row.sql: one () -> { made: jsonb (public.docs{ id: int4?, doc: jsonb? })[]
 constructor.sql: many () -> { o: json { id: int4, doc: jsonb { name: string, tags?: string[], kind: 'a' | 'b', size?: integer?, *: any }, flags: jsonb { *: boolean }? } }
 domain.sql: many () -> { f: jsonb { *: boolean }? }
 expression.sql: many () -> { name: jsonb string, merged: jsonb }
-insert.sql: one (id: int4, f: public.flags { *: boolean }?) -> { f: jsonb { *: boolean }? }
+insert.sql: one (id: int4, f: jsonb { *: boolean }?) -> { f: jsonb { *: boolean }? }
 nulls.sql: many () -> { m: jsonb string?, old: jsonb? }
 one_value_twice.sql: none (doc: jsonb { at: string(date-time), customer: int64, *: any }, id: int4) -> {  }
 recursive.sql: many () -> { body: json { label: string, children?: any[], *: any }? }

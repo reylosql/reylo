@@ -2,7 +2,6 @@
 import { mkdirSync, readFileSync, writeFileSync } from "node:fs";
 import { join, resolve } from "node:path";
 import { Session } from "../../../src/analyze.ts";
-import { analysisWithBases } from "../../../src/engine-type.ts";
 import { NO_PARAMS } from "../../../src/query-module.ts";
 import { ident, orNull, renderParamType, renderType } from "../../../src/render.ts";
 import type { Card } from "../probes.ts";
@@ -30,7 +29,7 @@ export const reylo: Tool = {
       for (const [i, s] of statements.entries()) {
         const outcome = await session.analyze(`${rewrite(s.sql, (n) => `:p${n}`)}\n`).catch((e: Error) => ({ ok: false as const, message: e.message }));
         if (!outcome.ok) { answers[s.key] = failed(`s${i}.sql: ${(outcome as { message: string }).message}`); continue; }
-        const a = analysisWithBases(outcome.analysis);
+        const a = outcome.analysis;
         if (a.diagnostics.length) { answers[s.key] = failed(`s${i}.sql: ${a.diagnostics.map((d) => d.message).join("; ")}`); continue; }
         // Each type as the mapper writes it, and its null as the column's or the parameter's.
         const column = (c: (typeof a.columns)[number]) => (c.nullable ? orNull(renderType(c.type, db)) : renderType(c.type, db));

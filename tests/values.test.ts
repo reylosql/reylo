@@ -9,7 +9,7 @@ import { readWrittenTime as mssqlWrittenTime } from "../src/sqlserver-values.ts"
 import { columnNumbersReader } from "../src/pieces.ts";
 import { textOf } from "../src/postgres-values.ts";
 import { columnKind, DecodeError, duration, hstore, hstoreText, instant, kindType, money, numbersInJson, parseRow, postgresInterval, postgresLiteral, postgresYear, RawJson, scalarKind, textDecoder, withinDimensions, utf8, writeJson } from "../src/values.ts";
-import { withBases, type EngineType } from "../src/engine-type.ts";
+import type { EngineType } from "../src/engine-type.ts";
 import { array, field, lite, my, oneOf, pg, record } from "./descriptors.ts";
 import type { Columns, JsonNumbers } from "../src/values.ts";
 import { bunSql, mariadbPool, mysql2Pool, pgPool } from "./stand-ins.ts";
@@ -909,15 +909,15 @@ test("a value refused inside a document is named by its JSON Pointer, however de
 });
 
 test("Postgres: an array of a domain over an array type holds each element as a whole array, decoded from its quoted text, each level held to one dimension, and goes back as that text", async () => {
-  // `create domain ints as int4[]; create table d (x ints[])`, with the domain written as its base,
+  // `create domain ints as int4[]; create table d (x ints[])`, the domain typed as its base,
   // beside `array_agg` over an int4[] column, whose level bears its element's own name.
-  const ints = withBases(array(array(pg("int4"), true, "public.ints"), true, "public._ints"), { "public.ints": "_int4" });
+  const ints = array(array(pg("int4"), true, "_int4"), true, "public._ints");
   const built = array(array(pg("int4"), true, "_int4"), false, "_int4");
   const kind = columnKind(ints, "postgres");
   assert.equal(kind, "{int[]}[]");
   assert.equal(columnKind(built, "postgres"), "int[][]");
   // A domain over box[], whose elements a semicolon separates, is the text Postgres prints.
-  assert.equal(columnKind(withBases(array(array(pg("box"), true, "public.boxes"), true, "public._boxes"), { "public.boxes": "_box" }), "postgres"), "text");
+  assert.equal(columnKind(array(array(pg("box"), true, "_box"), true, "public._boxes"), "postgres"), "text");
   const decode = textDecoder(kind);
   for (const [text, value] of [
     ['{"{1,2}",NULL,"{}"}', [[1, 2], null, []]],
@@ -936,18 +936,18 @@ test("Postgres: an array of a domain over an array type holds each element as a 
   // An array a driver parsed, as PGlite's own parser does, holds each element's text, and is written back as the server had it.
   assert.deepEqual(withinDimensions(decode(textOf(["{1,2}", null])!), kind, "x"), [[1, 2], null]);
   // Each element's text reads as the server's, as it does unparsed.
-  const floats = withBases(array(array(pg("float8"), true, "public.floats"), true, "public._floats"), { "public.floats": "_float8" });
+  const floats = array(array(pg("float8"), true, "_float8"), true, "public._floats");
   assert.deepEqual(textDecoder(columnKind(floats, "postgres"))(textOf(["{NaN,1}"])!), [[NaN, 1]]);
   for (const parsed of [[["{1,2}"]], [[null]]]) assert.throws(() => withinDimensions(decode(textOf(parsed)!), kind, "x"), /holds an array of 2 dimensions/, JSON.stringify(parsed));
   // Each element is held to its own dimensions by its text, whatever its elements are: segments, or JSON.
   for (const [base, ok, deep] of [["lseg", '{"{\\"[(1,2),(3,4)]\\"}"}', '{"{{NULL}}"}'], ["jsonb", '{"{\\"[1,2]\\"}"}', '{"{{\\"[1]\\"}}"}']] as const) {
-    const t = withBases(array(array(pg(base), true, `public.${base}s`), true, `public._${base}s`), { [`public.${base}s`]: `_${base}` });
+    const t = array(array(pg(base), true, `_${base}`), true, `public._${base}s`);
     const k = columnKind(t, "postgres");
     assert.doesNotThrow(() => withinDimensions(textDecoder(k)(ok), k, "x"), ok);
     assert.throws(() => withinDimensions(textDecoder(k)(deep), k, "x"), /holds an array of 2 dimensions/, deep);
   }
   // A domain over an array of that domain holds whole arrays at each of its levels.
-  const deeper = withBases(array(array(array(pg("int4"), true, "public.ints"), true, "public.intss"), true, "public._intss"), { "public.ints": "_int4", "public.intss": "public._ints" });
+  const deeper = array(array(array(pg("int4"), true, "_int4"), true, "public._ints"), true, "public._intss");
   assert.equal(columnKind(deeper, "postgres"), "{{int[]}[]}[]");
   assert.deepEqual(withinDimensions(textDecoder("{{int[]}[]}[]")('{"{\\"{1}\\",NULL}"}'), "{{int[]}[]}[]", "x"), [[[1], null]]);
   assert.throws(() => withinDimensions(textDecoder("{{int[]}[]}[]")('{"{{NULL}}"}'), "{{int[]}[]}[]", "x"), /holds an array of 2 dimensions/);

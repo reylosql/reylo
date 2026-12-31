@@ -534,9 +534,8 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         params.retain(|p| !clause.theirs.contains(&p.name));
         order.retain(|name| !clause.theirs.contains(name));
     }
-    let domains = serde_json::from_value(analysis.get("domains").cloned().unwrap_or(Value::Null)).unwrap_or_default();
     let doc = names::docs(analysis["comment"].as_str());
-    let mut types = Types::with_features(dialect, features, domains, span, matches!(target, Target::Shared));
+    let mut types = Types::with_features(dialect, features, span, matches!(target, Target::Shared));
     let mut conversions = Conversions::default();
     let mut column_traits = Vec::new();
 
