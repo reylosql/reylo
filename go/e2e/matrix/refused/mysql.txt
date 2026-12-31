@@ -6,3 +6,8 @@ defaults | vector | * | json jsonlist
 library | geometry | * | json(as JSON) jsonlist
 library | point | * | json(as JSON) jsonlist row(write) rows(write)
 library | vector | * | json jsonlist
+plain | decimal | '12345678901234567890.0123456789' | column compared json jsonlist nullable row rows
+plain | decimal65 | '99999999999999999999999999999999999.999999999999999999999999999999' | column compared json jsonlist row
+plain | geometry | * | json(as JSON) jsonlist
+plain | point | * | json(as JSON) jsonlist row(write) rows(write)
+plain | vector | * | json jsonlist

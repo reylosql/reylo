@@ -25,7 +25,7 @@ func (m *mapper) wired(t *Type) bool {
 		// extension's type.
 		return true
 	}
-	if isVector(t) || isComposite(t) || m.civil(t) || m.pkg.money(t) || isRange(t) || m.via(t) != "" || t.Kind == "geometry" || t.Kind == "duration" || t.Kind == "time" && m.pkg.codec(t) == "string" {
+	if isVector(t) || isSparse(t) || isComposite(t) || m.civil(t) || m.pkg.money(t) || isRange(t) || m.via(t) != "" || t.Kind == "geometry" || t.Kind == "duration" || t.Kind == "time" && m.pkg.codec(t) == "string" {
 		return true
 	}
 	if t.Kind != "array" || t.Element == nil || t.Element.Type == nil || postgresText(t) {

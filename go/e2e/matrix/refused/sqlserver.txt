@@ -6,3 +6,10 @@ defaults | geometry | * | column json nullable
 library | float | 1.7976931348623157e308 | json
 library | geography | * | column json nullable
 library | geometry | * | column json nullable
+plain | decimal | -9999999999999999.9999 | column compared json nullable
+plain | decimal38 | 9999999999999999999999999999.9999999999 | column compared json nullable
+plain | float | 1.7976931348623157e308 | json
+plain | geography | * | column json nullable
+plain | geometry | * | column json nullable
+plain | money | -922337203685477.5808 | column compared json
+plain | money | 922337203685477.5807 | column compared json nullable

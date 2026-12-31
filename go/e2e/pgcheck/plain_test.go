@@ -105,7 +105,7 @@ func TestPlain(t *testing.T) {
 				t.Fatal(err)
 			}
 			home := pgplain.Address{Since: ptr("2026-12-29"), Checked: ptr("2026-12-29T10:11:12"), Seen: ptr("2026-12-29T10:11:12.5Z"), Balance: ptr(0.3)}
-			c := pgplain.InsertCustomerQuery{ID: 1, Home: home, Moods: []pgplain.Mood{}, Embedding: pgvector.NewVector([]float32{1, 2.5, -3}), Half: ptr(pgvector.NewHalfVector([]float32{0.5, 0, 1}))}
+			c := pgplain.InsertCustomerQuery{ID: 1, Input: pgplain.InsertCustomerInput{Home: home}, Moods: []pgplain.Mood{}, Embedding: pgvector.NewVector([]float32{1, 2.5, -3}), Half: ptr(pgvector.NewHalfVector([]float32{0.5, 0, 1}))}
 			if _, err := c.Run(ctx, conn); err != nil {
 				t.Fatal(err)
 			}
