@@ -79,16 +79,16 @@ const BUDGET: Record<string, readonly [minified: number, gzipped: number]> = {
   "kybersql": [22600, 9700],
   "libsql": [22800, 9900],
   "mariadb": [20800, 9100],
-  "mariadb-hyperdrive": [22900, 10000],
+  "mariadb-hyperdrive": [23100, 10100],
   "mssql": [24800, 10700],
   "mysql2": [21100, 9400],
-  "mysql2-hyperdrive": [23200, 10200],
+  "mysql2-hyperdrive": [23400, 10200],
   "neon": [16600, 7400],
   "node-sqlite": [19700, 8700],
   "pg": [22000, 9500],
   "pg-promise": [17000, 7700],
   "pglite": [16900, 7700],
-  "planetscale": [19800, 8800],
+  "planetscale": [20600, 9100],
   "postgres": [21900, 9500],
   "slonik": [18600, 8300],
   "sql.js": [18300, 8100],
@@ -113,7 +113,7 @@ test("each adapter's bundle of one query is within its budget", async () => {
 });
 
 /** What each of Reylo's own drivers adds to the client it is made on, which the bundle leaves out. */
-const OWN: Record<string, readonly [minified: number, gzipped: number]> = { postgres: [45400, 18600], mysql: [55700, 22800], sqlite: [33800, 14100] };
+const OWN: Record<string, readonly [minified: number, gzipped: number]> = { postgres: [45400, 18600], mysql: [55900, 22800], sqlite: [33800, 14100] };
 test("what each of Reylo's own drivers adds to its client is within its budget", async () => {
   for (const [name, [minified, gzipped]] of Object.entries(OWN)) {
     const code = `import { sql } from "reylo/${name}";\nimport getUser from "get_user.sql";\nexport const go = () => sql.run(getUser, { id: 1 });`;

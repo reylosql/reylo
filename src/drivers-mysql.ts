@@ -8,6 +8,7 @@ import { going } from "./cancel.ts";
 import { DecodeError, utf8 } from "./values.ts";
 import { readBigInteger, readDocument, readTimestamp } from "./mysql-values.ts";
 import type { AnyClient } from "./definition.ts";
+import { inlined, typedLiteral } from "./mysql-literals.ts";
 
 type Q = Statement<"mysql">;
 
@@ -196,7 +197,10 @@ export const planetscale: Driver<"mysql"> = {
     if (q.sqlMode && bound.values.length && (!q.sqlMode.backslashEscapes || q.sqlMode.ansiQuotes)) throw new Error("This statement's strings were read under a sql_mode with NO_BACKSLASH_ESCAPES or ANSI_QUOTES when it was built, and @planetscale/database reads them without either, so it could write a value inside a string. Build against a server whose sql_mode has neither, or run the statement through mysql2.");
     // It writes an array as a list of values.
     bound.values.forEach((v, i) => Array.isArray(v) && refuseAt(q, i, "an array, which @planetscale/database writes into the statement as a list of values. Pass one value, or the array's JSON text."));
-    return c.execute(sent(q, bound.text), bound.values, { as: "array", cast: castPlanetscale }).then(
+    // It writes text in quotes, as which MySQL reads no DECIMAL and no TIME, so those go in here.
+    const { typed, marks } = bound, rest: unknown[] = [];
+    const text = typed && marks ? inlined(bound.text, marks, bound.values, (v, i) => (typed.includes(i) && typedLiteral(v)) || (rest.push(v), "?")) : (rest.push(...bound.values), bound.text);
+    return c.execute(sent(q, text), rest, { as: "array", cast: castPlanetscale }).then(
       (r: { rows: unknown[][]; fields: { name: string; type: string; orgTable?: string | null }[] }) => read(q, r.rows, r.fields.map((f) => ({ name: f.name, type: PLANETSCALE[f.type] ?? 0, table: f.orgTable ?? "" }))),
       (error: unknown) => {
         throw /^Query parameters are not supported/.test((error as Error)?.message) ? new TypeError("@planetscale/database 2.0 binds no parameters: use its 1.x line, or mysql2 on PlanetScale's MySQL endpoint.", { cause: error }) : error;

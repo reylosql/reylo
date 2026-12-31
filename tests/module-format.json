@@ -65,6 +65,7 @@
     "mysqlWriteAny",
     "mysqlWriteDocument",
     "mysqlWriteInteger",
+    "mysqlWriteTyped",
     "mysqlWriteValue",
     "mysqlWriteVector",
     "numbersReader",

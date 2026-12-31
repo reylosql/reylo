@@ -372,6 +372,7 @@ fn mysql_writer(p: &mut Pieces<'_>, t: &Value, k: &str) -> String {
         "date" | "timestamp" => p.name("writeWallClock"),
         "bytes" => p.name("writeBytes"),
         "unknown" => p.name("mysqlWriteAny"),
+        _ if matches!(kind(t), "decimal" | "duration") => p.name("mysqlWriteTyped"),
         _ => p.name("mysqlWriteValue"),
     }
 }

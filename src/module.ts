@@ -53,6 +53,7 @@ export {
   writeAny as mysqlWriteAny,
   writeDocument as mysqlWriteDocument,
   writeInteger as mysqlWriteInteger,
+  writeTyped as mysqlWriteTyped,
   writeValue as mysqlWriteValue,
   writeVector as mysqlWriteVector,
 } from "./mysql-values.ts";
