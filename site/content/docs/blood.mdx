@@ -18,7 +18,7 @@ Generate the module, then call the query:
 let user = app.queries.get_user(id: 1)?   // Option<GetUserRow>
 ```
 
-It works on Postgres, MySQL, SQLite, SQL Server, and ClickHouse. The examples below use this Postgres schema:
+It works on Postgres and SQLite, the databases Blood has drivers for. The examples below use this Postgres schema:
 
 <Details summary="View the schema behind the examples" id="schema">
 
@@ -68,12 +68,7 @@ create table bookings (
 To use Reylo in Blood, you need Blood 0.0.28 and a dev database:
 
 - **Postgres** 14 to 19
-- **MySQL** 8.0.38 or later
-- **SQL Server** 2022
 - **SQLite**
-- **ClickHouse** 26.8 or later
-
-The drivers for MySQL and ClickHouse need Blood 0.0.26, the last they compile on.
 
 <div className="dk-steps">
 
@@ -110,23 +105,6 @@ Package {
 }
 ```
 
-```blood tab="MySQL" title="package.blood"
-Package {
-    name: "app"
-    toolchain: "0.0.26"
-    caps: [.Clock, .Fs, .Net, .Random, .Env, .Stdio]
-    deps: [
-        Dep { name: "decimal", source: .Blood }
-        Dep { name: "sql", source: .Blood, caps: [.Clock] }
-        Dep { name: "artery.mysql", source: .Git { url: "https://github.com/DavideCarvalho/artery.git", rev: "f53deecd683a3f7723eb0c5134a4299909ec4a90", path: "packages/artery-mysql" }, caps: [.Clock, .Fs, .Net, .Random] }
-    ]
-    grants: [
-        Grant { via: ["artery.mysql", "tls"], caps: [.Fs] }
-        Grant { via: ["artery.mysql", "tls.io"], caps: [.Fs, .Net] }
-    ]
-}
-```
-
 ```blood tab="SQLite" title="package.blood"
 Package {
     name: "app"
@@ -140,28 +118,12 @@ Package {
 }
 ```
 
-```blood tab="ClickHouse" title="package.blood"
-Package {
-    name: "app"
-    toolchain: "0.0.26"
-    caps: [.Clock, .Fs, .Net, .Random, .Env, .Stdio]
-    deps: [
-        Dep { name: "decimal", source: .Blood }
-        Dep { name: "slaughter", source: .Git { url: "https://github.com/oorestisime/slaughterhouse.git", rev: "b45bfa4e962ab19f18821f4f6a176d894967017b" }, caps: [.Clock, .Fs, .Net, .Random] }
-    ]
-    grants: [
-        Grant { via: ["slaughter", "tls"], caps: [.Fs] }
-        Grant { via: ["slaughter", "tls.io"], caps: [.Fs, .Net] }
-    ]
-}
-```
-
 ### Database
 
 Put your database's URL in `.env`, beside `package.blood`:
 
 ```sh title=".env"
-# or mysql://root@localhost:3306/app, or sqlite:./app.db
+# or sqlite:./app.db
 DATABASE_URL=postgres://postgres@localhost:5432/app
 ```
 
@@ -399,93 +361,33 @@ Leave a side `.Open` for a range with no end:
 let bookings = app.queries.room_bookings(during: .Span { lower: .Included(from), upper: .Excluded(to) })?
 ```
 
-### MySQL
-
-Blood has no MySQL driver of its own. The generated code runs on any that provides Blood's `sql.Db`, such as [`artery.mysql`](https://github.com/DavideCarvalho/artery/tree/main/packages/artery-mysql):
-
-```blood
-provide { artery.mysql.Open(artery.mysql.Config.from_url(url)?) } {
-    let user = app.queries.get_user(id: 1)?
-}
-```
-
-It's the one Reylo is tested on. Its author has tested it on MySQL 8.4.10 and MariaDB 11.4.14, and says Blood's TLS is early and unaudited.
-
-An `ENUM` column becomes an enum, and a `SET` is a `Vec` of one:
-
-```blood
-let _ = app.queries.set_perms(perms: [.Read, .Admin], id: 1)?
-```
-
-- **Sessions.** Keep the driver's session in UTC, as `artery.mysql` does, so that a `TIMESTAMP` is the instant it holds.
-- **Strings.** Write them in single quotes, and join them with `concat(a, b)`. Reylo refuses `"…"` and `||`, which mean something else under the `sql_mode` some drivers set.
-- **Modes.** Your server's own `sql_mode` doesn't apply, since the driver sets one.
-- **Members with a `?`.** Give one in every row of a call, or in none. MySQL writes one insert for them all.
-
-### SQL Server
-
-Blood has no SQL Server driver of its own. Reylo is tested on [`mssql_sql`](https://github.com/johnbcodes/mssql-blood/tree/main/pkg/mssql_sql), whose author says not to use it in production:
-
-```blood
-provide { mssql_tls.awslc.Native, mssql_crypto.awslc.Native } {
-    provide { mssql_sql.Open(config, .{}) } {
-        let user = app.queries.get_user(id: 1)?
-    }
-}
-```
-
-Keep your package in a checkout of its repository, since its manifests don't let another package depend on it yet.
-
-- **Parameters.** Each is declared as its column's type, so `varchar` is compared with `varchar` and uses its index.
-- **Code pages.** A `varchar` parameter takes the characters of your database's code page. For any other, cast it, as in `:name::nvarchar(100)`.
-- **Counts.** A batch of several statements returns the rows its last one changed.
-- **Offsets.** A `datetimeoffset` is a `str`, since Blood has no type that keeps an offset.
-- **Any type.** A `sql_variant` is a `sql.Val`, and a date or a decimal inside one is its text.
-
-### ClickHouse
-
-Blood has no ClickHouse driver of its own either. Reylo writes for [`slaughter`](https://github.com/oorestisime/slaughterhouse), whose connection each function takes first:
-
-```blood
-let c = slaughter.Conn.open(slaughter.Config { host: "127.0.0.1", database: "app" })?
-defer c.close()
-let visits = app.queries.visits_to(mut c, page: "/docs")?
-```
-
-- **Maps.** A `Map` is a `Vec` of pairs, since ClickHouse keeps a key given twice.
-- **Tuples.** A named `Tuple` is a struct.
-- **Wide integers.** Those past 64 bits are a `std.bigint.BigInt`.
-- **Writes.** They return nothing, since ClickHouse doesn't say how many rows it changed.
-- **Nulls.** The driver can't send one, so Reylo sets it on the connection first. That takes one more round trip.
-
 ### Every type
 
 A value its type can't hold is refused, never rounded or cut:
 
 | Database type | Blood type |
 | --- | --- |
-| Integers | `i16`, `i32`, `i64`, and on MySQL and ClickHouse `i8` and `u8` to `u64` |
+| Integers | `i16`, `i32`, `i64` |
 | `oid` | `u32` |
 | `real`, `double precision` | `f32`, `f64` |
 | `numeric`, `money` | `decimal.Decimal`, up to 28 digits |
-| `boolean`, `bit(1)` on MySQL | `bool` |
+| `boolean` | `bool` |
 | Text | `str` |
-| `bytea`, `blob`, `binary`, MySQL's `geometry` | `Vec<u8>` |
+| `bytea`, `blob` | `Vec<u8>` |
 | `uuid` | `std.Uuid` |
 | `date` | `std.time.Date` |
-| `time` | `std.time.TimeOfDay`, or `std.time.Duration` on MySQL |
+| `time` | `std.time.TimeOfDay` |
 | `timestamp`, `datetime` | `std.time.DateTime` |
-| `timestamptz`, MySQL's `timestamp`, ClickHouse's `DateTime` | `std.time.Timestamp` |
+| `timestamptz` | `std.time.Timestamp` |
 | Array | `Vec`, whose items are an `Option` in a column |
 | `vector`, `halfvec` | `Vec<f32>` |
-| MySQL's wider `bit` | `u64` |
 | `json`, `jsonb` | `std.json.Value`, or a struct where a `CHECK` has a JSON Schema |
 | SQLite's `numeric`, `decimal`, or no type | `sql.Val` |
 | Any other Postgres type, such as `interval`, `inet`, or `geometry` | `str`, Postgres's own text |
 
 Times and floats have limits of their own:
 
-- **Times.** One finer than its type is cut in a cast or a row. Anywhere else your database rounds it, so 23:59:59.9996 in a `datetime(3)` is the next day.
+- **Times.** One finer than its type is cut in a cast or a row. Anywhere else your database rounds it, so 23:59:59.9996 in a `timestamp(3)` is the next day.
 - **Floats.** Postgres itself rounds them where `extra_float_digits` is 0, as it is [on Supabase](/docs/supabase). Set it to 1 for the role you connect as.
 
 To read arrays of arrays, set [`allow_nested_arrays`](/docs/configuration#allow_nested_arrays) to `true`. An array of integers is then this:
@@ -515,7 +417,7 @@ These are the choices:
 | `time` | `std.time.TimeOfDay` | `str` |
 | `datetime` | `std.time.DateTime` | `str` |
 | `instant` | `std.time.Timestamp` | `str` |
-| `duration` | `str`, or `std.time.Duration` on MySQL | `std.time.Duration` or `str` |
+| `duration` | `str` | `std.time.Duration` |
 | `inet` | `str` | `std.sys.IpAddr`, and `trie.IpNet` for `cidr`, which a parameter takes as `:net::cidr` |
 | `json` | `std.json.Value` | `str` |
 
@@ -542,10 +444,8 @@ What Blood's packages can't do yet:
 
 | Not supported | Instead |
 | --- | --- |
-| Reading a MySQL `bigint unsigned` past 9223372036854775807 | `cast(id as char)`, since `artery.mysql` refuses it |
-| Text past ASCII in a `varchar` parameter, where SQL Server's code page is Japanese, Chinese, or Korean | Cast it to `nvarchar` |
-| A SQL Server `varchar` column whose code page isn't its database's | Cast the parameter to `nvarchar`, or it matches the nearest character |
-| A computed `numeric` with more than 28 digits, such as `:part * 100.0 / total` on SQL Server | Cast it, as in `cast(… as decimal(9, 4))`, or set `decimal: str` |
+| MySQL, SQL Server, and ClickHouse | Blood has no official driver for them yet |
+| A computed `numeric` with more than 28 digits, such as a long quotient | Cast it, as in `cast(… as numeric(9, 4))`, or set `decimal: str` |
 | A composite column on its own | Select `to_json(column)` |
 | JSON's own `null` in a composite's `jsonb` field | It reads as `.None`, as an empty field does. Select the field on its own to tell them apart |
 | An `hstore` field in a composite | It reads as JSON, and is sent as Postgres's text |
