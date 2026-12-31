@@ -87,6 +87,8 @@ sums.sql: one () -> { s: decimal?, a: decimal?, sp: decimal?, sf: double?, sd: d
 text_columns.sql: many () -> { c: char(≤5)?, v: varchar(≤20)?, tt: text(≤255 bytes, UTF-8)?, tx: text(≤65535 bytes, UTF-8)?, mt: text(≤16777215 bytes, UTF-8)?, lt: text(≤4294967295 bytes, UTF-8)?, kind: enum('a' | 'b' | 'c')?, flags: set{string('x' | 'y' | 'z')}? }
 time_columns.sql: many () -> { day: date?, at: datetime?, at6: datetime?, ts: timestamp?, t: time?, y: year(0..2155)? }
 time_functions.sql: many () -> { n: datetime, cd: date, ct: time, y: year?, m: bigint | int?, d: date?, t: time?, u: bigint?, tomorrow: date?, later: datetime?, dd: bigint | int?, td: time?, fmt: varchar?, parsed: date?, fu: datetime?, tsd: bigint?, ex: bigint | int?, ld: date?, md: date?, stt: time?, ut: datetime }
+timestamp_and_datetime.sql: none (p: datetime?) -> {  }
+timestamp_and_datetime_values.sql: none (p: datetime?) -> {  }
 timestamp_between.sql: many (a: timestamp, b: timestamp, c: timestamp) -> { id: int }
 timestamp_cast.sql: many (p: bigint) -> { id: int }
 timestamp_insert_select.sql: none (p: timestamp?) -> {  }

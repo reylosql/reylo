@@ -265,6 +265,9 @@ pub(crate) fn typed(statement: &Statement, names: &Names, host: &Host) -> Lazy<T
         if let Some((_, _, Some(ty))) = column.as_ref().filter(|(_, _, ty)| ty.as_ref().is_some_and(|ty| matches!(ty.kind, crate::types::Kind::Geometry(_) | crate::types::Kind::Integer(_) | crate::types::Kind::Instant(_)))) {
             let ty = Some(ty.clone());
             found.entry(param.clone()).and_modify(|seen| if *seen != ty { *seen = None }).or_insert(ty);
+        } else if let Some((_, _, None)) = column {
+            // Written to a column of no such type too, as a DATETIME, it takes neither's.
+            found.entry(param.clone()).and_modify(|seen| *seen = None).or_insert(None);
         }
         // A column the rule above narrows keeps that rule, whatever else the parameter is compared with.
         let place = column.filter(|(_, _, ty)| ty.is_none()).map(|(table, column, _)| (table.origin.clone(), column.name.clone()));
