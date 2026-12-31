@@ -789,7 +789,7 @@ impl Types {
                     // The domain's own name, in quotes where it needs them.
                     let element = a.element.ty.label.as_deref().unwrap_or_default();
                     if at == Use::Column {
-                        return Err(syn::Error::new(self.span, format!("{label} is an array of {element}, a domain over an array, which is an array of arrays: set `allow_nested_arrays: true` in .reylo.yaml to read it, or select it as text, `{label}::text`")));
+                        return Err(syn::Error::new(self.span, format!("{label} is an array of {element}, a domain over an array, which is an array of arrays: set `allow_nested_arrays: true` in .reylo.yaml to read it, or cast it to `text` where it's selected")));
                     }
                     let instead = if at == Use::Param { format!("pass it as text, `:{label}::text::{element}[]`") } else { format!("declare it `text`, and cast it where the statement reads it, `{label}::{element}[]`") };
                     return Err(syn::Error::new(self.span, format!("{label} is an array of {element}, a domain over an array, which can't be sent as it is: {instead}")));
