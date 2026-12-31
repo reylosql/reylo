@@ -58,16 +58,17 @@ func (m *mapper) declare(s Slot, goType, field, bound string) (string, error) {
 		return fmt.Sprintf("%s(%q, %d, %s)", use("reyloKeptTime"), typ, digits, bound)
 	}
 	whole := func(declared string) string {
-		narrow := t.Kind == "string" && (t.Label == "char" || t.Label == "varchar")
 		if !s.Cast || m.holds(t) == "" {
 			return declared
 		}
 		if isSlice(goType) && !s.Nullable && !s.Optional {
 			field = m.orEmpty(goType, field)
 		}
-		held := m.heldWhole(t, goType, field)
-		if narrow && t.twoByte() {
-			held = fmt.Sprintf("%s(\"\", %s)", use("reyloInPage"), held)
+		held := ""
+		if _, ok := twoBytePages[t.Encoding]; ok {
+			held = fmt.Sprintf("%s(%s, %d, %s)", use("reyloTwoByteHeld"), use(pageHelper(t.Encoding)), t.length(), text)
+		} else {
+			held = m.heldWhole(t, goType, field)
 		}
 		return fmt.Sprintf("%s(%s, %s, %s)", use("reyloCastHeld"), where, held, declared)
 	}
@@ -109,21 +110,18 @@ func (m *mapper) declare(s Slot, goType, field, bound string) (string, error) {
 		// A fixed-length type as its variable one, since the blanks it pads with count in a LIKE pattern.
 		return whole(fmt.Sprintf("%s(%s, %d, %s)", use("reyloNVarChar"), where, t.length(), text)), nil
 	case "char", "varchar", "text":
-		switch {
-		case t.Encoding == "UTF-8":
+		if t.Encoding == "UTF-8" {
 			return whole(fmt.Sprintf("%s(%s, %d, %s)", use("reyloVarCharUTF8"), where, t.length(), text)), nil
-		case t.twoByte():
-			return whole(fmt.Sprintf("%s(%s, %d, %s)", use("reyloVarCharTwoByte"), where, t.length(), text)), nil
 		}
-		return whole(fmt.Sprintf("%s(%s, %s, %d, %s)", use("reyloVarChar"), where, use(pageHelper(t.Encoding)), t.length(), text)), nil
+		if codePages[t.Encoding] != "" {
+			return whole(fmt.Sprintf("%s(%s, %s, %d, %s)", use("reyloVarChar"), where, use(pageHelper(t.Encoding)), t.length(), text)), nil
+		}
+		if _, ok := twoBytePages[t.Encoding]; ok {
+			return whole(fmt.Sprintf("%s(%s, %s, %d, %s)", use("reyloVarCharTwoByte"), where, use(pageHelper(t.Encoding)), t.length(), text)), nil
+		}
+		return "", fmt.Errorf("the parameter :%s is %s in a code page this generator doesn't know: cast it to nvarchar in the statement", s.Name, t.Label)
 	}
 	return "", fmt.Errorf("the parameter :%s is %s, which this generator can't declare to SQL Server: cast it in the statement", s.Name, t.Label)
-}
-
-// twoByte says whether a text is in one of SQL Server's code pages of two bytes, Japanese's, Chinese's or Korean's, whose
-// characters aren't known here.
-func (t *Type) twoByte() bool {
-	return t.Encoding != "UTF-8" && codePages[t.Encoding] == ""
 }
 
 // length is how many bytes or characters a text or a binary type holds at most, 0 for no bound.
