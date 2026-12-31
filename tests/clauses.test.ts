@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -16,6 +16,7 @@ import { query, readNumber } from "../src/module.ts";
 import { ParameterError } from "../src/values.ts";
 import { Decimal } from "decimal.js";
 import { closeSessions, MODULE, mysqlDatabase, mysqlLive, pgLive, plain, postgresDatabase } from "./helpers.ts";
+import { reylo as reyloD1 } from "../src/adapters/d1.ts";
 import { on, onSync } from "./run.ts";
 
 /** A query with its `$` columns, as an import or `defineQuery` gives one. */
@@ -180,6 +181,26 @@ test("clauses filter, sort, page and count a SQLite query's rows, and a filter r
   assert.deepEqual(plan, ["SEARCH posts USING INDEX posts_team_points (team_id=? AND points>?)"]);
   // An offset with no limit pages to the end.
   assert.match(q.extend(offset(2)).sql, / limit -1 offset \?$/);
+  db.close();
+});
+
+test("clauses read a SQLite column the statement writes in another case than its table", async () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec("create table posts (Id integer primary key, Title text not null)");
+  db.exec("insert into posts values (1, 'a'), (2, 'b')");
+  // SQLite names the first column Id for the statement, and ID for a query around it.
+  const q = defineQuery<{}, { Id: number; Title: string }, "many", "sqlite">({ dialect: "sqlite", sql: "select p.ID, p.title from posts p", params: [], columns: [["Id", "int"], ["Title", "text"]], cardinality: "many", outer: {} });
+  const sorted = q.extend(where`${q.$Id} > ${0}`, orderBy`${q.$Title} desc`);
+  const rows = [{ Id: 2, Title: "b" }, { Id: 1, Title: "a" }];
+  assert.deepEqual(plain(await on(db).run(sorted)), rows);
+  assert.deepEqual(await on(db).run(count(sorted)), 2);
+  // A client that gives each row as an object by name.
+  const d1 = { prepare: (text: string) => ({ bind: (...values: SQLInputValue[]) => ({ all: async () => ({ results: db.prepare(text).all(...values) }) }) }), batch: async () => [], exec: async () => {} };
+  assert.deepEqual(await reyloD1(d1 as never).run(sorted), rows);
+  // A column a migration renames since the build is missing from the rows, as it is without the clauses, and fails no filter of another.
+  const all = defineQuery<{}, { Id: number; Title: string }, "many", "sqlite">({ dialect: "sqlite", sql: "select * from posts", params: [], columns: [["Id", "int"], ["Title", "text"]], cardinality: "many", outer: {} });
+  db.exec("alter table posts rename column Title to label");
+  for (const run of [on(db).run, reyloD1(d1 as never).run]) assert.deepEqual(plain(await run(all.extend(where`${all.$Id} = ${2}`))), [{ Id: 2, Title: undefined }]);
   db.close();
 });
 

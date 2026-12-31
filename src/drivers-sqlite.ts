@@ -27,6 +27,8 @@ function read(q: Q, rows: unknown[], names: () => readonly string[] | undefined,
     rows = rows.map((row) => keys.map((k) => (row as Record<string, unknown>)[k]));
     at = keys;
   } else if (moves(q)) at = names();
+  const name = q.composed?.name;
+  if (name) at = at?.map(name);
   return rowsOf(q, rows as unknown[][], at, false, exact, q.row ? undefined : { row: rowBy(q, at!), read: at!.map(() => q.untyped!) });
 }
 
