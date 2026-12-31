@@ -9,6 +9,8 @@ insert_select.sql: many () -> { name: nvarchar(≤20 units, UTF-16, ill-formed)?
 merge.sql: many () -> { note: nvarchar(≤20 units, UTF-16, ill-formed)? }
 update_column_set.sql: many () -> { a: int? }
 update_column_set_itself.sql: many () -> { extra: xml? }
+update_compound.sql: at_most_one (by: int, id: int) -> { qty: int?, note: nvarchar(≤20 units, UTF-16, ill-formed)?, was: int? }
+update_compound_kept.sql: many () -> { qty: int, total: int? }
 update_computed.sql: many () -> { total: int?, was: int? }
 update_from_kept.sql: many () -> { name: nvarchar(≤20 units, UTF-16, ill-formed), note: nvarchar(≤20 units, UTF-16, ill-formed)? }
 update_joined.sql: many () -> { name: nvarchar(≤20 units, UTF-16, ill-formed), note: nvarchar(≤20 units, UTF-16, ill-formed)? }
