@@ -96,6 +96,9 @@ func (m *mapper) declare(s Slot, goType, field, bound string) (string, error) {
 			bound = m.named(s, goType, field, m.keptText(t, text))
 			return param(fmt.Sprintf("%s(%d, %d)", t.Label, t.Precision, t.Scale)), nil
 		}
+		if t.Precision == 0 {
+			return fmt.Sprintf("%s(%s, %s)", use("reyloFactor"), where, text), nil
+		}
 		return fmt.Sprintf("%s(%s, %q, %d, %d, %s)", use("reyloDecimal"), where, fmt.Sprintf("%s(%d, %d)", t.Label, t.Precision, t.Scale), t.Precision-t.Scale, t.Scale, text), nil
 	case "money", "smallmoney":
 		if s.Cast {

@@ -341,6 +341,10 @@ A `varchar` parameter takes the characters in the database's code page. With any
 
 A decimal is compared as it is, so `9.994` doesn't match the `9.99` in a `decimal(12, 2)` column. When you write it, the column rounds it. A JavaScript number can't carry every digit of some values, such as `1.4000000000000001`. Until tedious releases `decimalAsString`, `=` still rounds such a value first, and a range throws.
 
+A decimal parameter that you multiply by, as in `total * @rate`, is bound with its own digits. The product keeps them all, so its scale follows the value. For a fixed scale, cast it: `cast(total * @rate as decimal(12, 2))`.
+
+A `sum` already has 38 digits, the most SQL Server keeps. So `sum(total) * @rate` is cut to 6 decimals. Multiply each row instead: `sum(total * @rate)`.
+
 ### Casts
 
 Cast a parameter whose type SQL Server can't deduce, as in a `select` list:
@@ -552,6 +556,7 @@ What Reylo can't type or run on SQL Server yet, and what to do instead:
 | A connection your app sets to `ansi_nulls off`. There, `kind not in ('draft', 'sent')` also keeps the rows whose `kind` is `NULL`, so a column read as non-null through that `where` can be `NULL` | Leave `ansi_nulls` on, its default |
 | A connection your app sets to `concat_null_yields_null off`. SQL Server computes a computed column again there. A unique key on one can then find two rows, and `.run()` throws | Leave `concat_null_yields_null` on, its default |
 | A key lookup that returns two rows because another transaction changes them during the read. Then `.run()` throws. A read can see one row twice as it moves, most often `with (nolock)` or under `read uncommitted`. Through a filtered unique index on a small table, it can also see a soft-deleted row and its replacement | Leave out `nolock` and turn on `read_committed_snapshot`, the default on Azure SQL Database. Or add `top 1` to the query |
+| An `isnull` whose first argument multiplies a small integer by a parameter, as in `isnull(tiny * @rate, price)`. It takes the product's type, so a large `price` is an overflow error | Use `coalesce(tiny * @rate, price)` |
 | A batch that returns several result sets | A file for each result set |
 | A temporary table. SQL Server describes one in no batch | A table variable: `declare @t table (id int)` |
 | A cursor | A `select`. If the batch reads the rows in steps, select into a table variable |
