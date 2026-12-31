@@ -1480,11 +1480,15 @@ impl<'a> Engine<'a> {
         });
         let operators = self.session.operators(self.host);
         let written = parsed.as_ref().map_or(Some(Vec::new()), |p| self.columns_of(&p.filled, &relations, None));
+        // Each parameter whose one use is a column of the SELECT that feeds an INSERT, with the column it is
+        // written to: another use of it may keep a value the column refuses from being written.
+        let used_once = |n: i32| usize::try_from(n - 1).ok().and_then(|i| lexed.params.get(i)).is_some_and(|name| lexed.placeholders.iter().filter(|p| p.name == *name).count() == 1);
+        let selected = parsed.as_ref().map_or(Some(Vec::new()), |p| self.columns_of(&p.selected.iter().filter(|(n, ..)| used_once(*n)).cloned().collect::<Vec<_>>(), &relations, None));
         // Each parameter written whole and bare, the SELECT that feeds an INSERT included, with its column.
         let bare_written = parsed.as_ref().map_or(Some(Vec::new()), |p| self.columns_of(&p.bare, &relations, Some(&writes.events)));
-        let described = match &written {
-            Some(written) => self.described(&rewritten.sql, parsed.as_ref(), &relations, trust.as_ref(), &written.iter().map(|w| (w.relation, w.attribute)).collect::<Vec<_>>()),
-            None => None,
+        let described = match (&written, &selected) {
+            (Some(written), Some(selected)) => self.described(&rewritten.sql, parsed.as_ref(), &relations, trust.as_ref(), &written.iter().chain(selected).map(|w| (w.relation, w.attribute)).collect::<Vec<_>>()),
+            _ => None,
         };
         let functions: &[String] = parsed.as_ref().map(|p| p.functions.as_slice()).unwrap_or(&[]);
         // A request for the columns alone reads no unique key, and the triggers and rules only of a
@@ -1516,7 +1520,7 @@ impl<'a> Engine<'a> {
         let inserts = insert_targets(&rewritten.sql);
         let asked: Vec<_> = inserts.iter().map(|target| self.host.query(REQUIRED_COLUMNS_QUERY, vec![json!(target.relation)], Scope::Statement)).collect();
         let required: Option<Vec<_>> = asked.into_iter().collect();
-        let (Some(described), Some(trust), Some(operators), Some(catalog_rows), Some(arbiters), Some(written), Some(bare_written), Some(required), Some(view_rows), Some((view_definitions, _, _))) = (described, trust, operators, catalog_rows, arbiters, written, bare_written, required, view_rows, viewed) else { return None };
+        let (Some(described), Some(trust), Some(operators), Some(catalog_rows), Some(arbiters), Some(written), Some(selected), Some(bare_written), Some(required), Some(view_rows), Some((view_definitions, _, _))) = (described, trust, operators, catalog_rows, arbiters, written, selected, bare_written, required, view_rows, viewed) else { return None };
         let (raw, mut described) = match described {
             Ok(d) => d,
             Err(e) => {
@@ -1604,7 +1608,7 @@ impl<'a> Engine<'a> {
             }
             out
         };
-        let (written_to, bare_written_to) = (by_number(&written), by_number(&bare_written));
+        let (written_to, selected_to, bare_written_to) = (by_number(&written), by_number(&selected), by_number(&bare_written));
         // The values of the listed column each is compared with, where the statement uses it for nothing else.
         let mut compared = match raw.params.iter().any(|&oid| registry.holds_strings(oid)) && catalog.columns.lists() {
             true => crate::literals::params(&rewritten.sql, &catalog.columns, &catalog.views, &trust),
@@ -1621,7 +1625,8 @@ impl<'a> Engine<'a> {
                 // A parameter written whole to a JSON column a CHECK holds to a JSON Schema takes
                 // the values that schema admits, and those of every such column it fills.
                 let sources = self.written.borrow();
-                let schemas: Vec<(String, Validators)> = written_to[i].iter().flat_map(|(rel, att)| sources.get(&(*rel, *att)).cloned().unwrap_or_default()).collect();
+                let stored_in = || written_to[i].iter().chain(&selected_to[i]);
+                let schemas: Vec<(String, Validators)> = stored_in().flat_map(|(rel, att)| sources.get(&(*rel, *att)).cloned().unwrap_or_default()).collect();
                 let document = if schemas.is_empty() { None } else { crate::schema_type::checked_type(&schemas) };
                 // A bare parameter written whole to a string column a CHECK keeps to a list of
                 // strings takes those strings alone, as its read does: the CHECK refuses every
@@ -1660,7 +1665,8 @@ impl<'a> Engine<'a> {
                 let mut noted = written_to[i].iter().map(|(rel, att)| comments.written.get(&(*rel, *att)));
                 let first = noted.next().flatten();
                 let comment = first.filter(|c| noted.all(|other| other == Some(*c))).cloned();
-                Param { nullable, comment, delimiter: registry.delimiter(o), compared: compared.remove(&(i as i32 + 1)), ..Param::new(name.clone(), strict_items(facts.apply(with_document(with_values(ty, values.as_deref(), registry.holds_strings(o)), document.as_ref())))) }
+                let stored = stored_in().next().filter(|_| ty.is_json()).and_then(|(rel, att)| self.column_name(*rel, *att));
+                Param { nullable, comment, delimiter: registry.delimiter(o), compared: compared.remove(&(i as i32 + 1)), stored, ..Param::new(name.clone(), strict_items(facts.apply(with_values(ty, values.as_deref(), registry.holds_strings(o)).with_document(document.as_ref())))) }
             })
             .collect();
         // Row count.
@@ -2297,6 +2303,14 @@ impl<'a> Engine<'a> {
             }
         }
         Some(out)
+    }
+
+    /// A column of a relation the statement names, as it names the relation (`orders.details`).
+    fn column_name(&self, relation: u32, attribute: i32) -> Option<String> {
+        let oids = self.oids_by_name.borrow();
+        let name = oids.iter().filter(|(_, oid)| **oid == relation).map(|(name, _)| name).min()?;
+        let (column, _) = self.columns_by_name.borrow().get(name)?.get(&attribute)?.clone();
+        Some(format!("{name}.{column}"))
     }
 
     /// Per column of `sql`, described as `described`, its type where what the statement builds
@@ -4790,7 +4804,7 @@ pub(crate) fn column_type(col: &DescribedColumn, registry: &TypeRegistry) -> Typ
     let ty = if col.whole_row { registry.render_row(col.type_oid) } else { nest(col, registry) };
     // A built array of arrays carries its elements' nullability at its innermost level ([`nest`]).
     let items = if col.nested.is_some() { None } else { col.nullable_items };
-    col.facts.apply(col.non_finite.apply(with_document(with_values(with_distinct(with_items(ty, items), col.distinct_items), col.values.as_deref(), registry.holds_strings(col.type_oid)), col.document.as_ref())))
+    col.facts.apply(col.non_finite.apply(with_values(with_distinct(with_items(ty, items), col.distinct_items), col.values.as_deref(), registry.holds_strings(col.type_oid)).with_document(col.document.as_ref())))
 }
 
 /// Whether a column holds the constants the statement writes there as it writes them, and so narrows to
@@ -4798,15 +4812,6 @@ pub(crate) fn column_type(col: &DescribedColumn, registry: &TypeRegistry) -> Typ
 /// type of a user's reads each with an input function of its own.
 pub(crate) fn holds_constants(col: &DescribedColumn, registry: &TypeRegistry) -> bool {
     !col.whole_row && (col.type_oid < FIRST_NORMAL_OID || registry.get(col.type_oid).is_some_and(|ty| ty.kind == crate::pgtypes::TypeKind::Enum))
-}
-
-/// `ty` as the values `document` admits, when it is a JSON value a CHECK holds to a JSON Schema
-/// ([`crate::schema_type`]).
-pub fn with_document(ty: Type, document: Option<&Value>) -> Type {
-    match document {
-        Some(schema) if ty.is_json() && ty.schema().is_none() => Type { kind: Type::json_schema_of(schema.clone()).kind, ..ty },
-        _ => ty,
-    }
 }
 
 /// One argument of a function a CHECK calls, as [`check_documents`] reads it.

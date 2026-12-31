@@ -902,7 +902,7 @@ fn bindings(ty: &Value, hint: Option<(u8, bool)>) -> Vec<Bound> {
 
 fn parameter_bindings(param: &Value, hint: Option<(u8, bool)>) -> Vec<Bound> {
     let mut values = bindings(&param["type"], hint);
-    if let Some(row) = crate::seed::structured_sample(param) {
+    if let Some(row) = crate::seed::json_sample(param) {
         values.insert(0, Bound { value: My::Bytes(row.as_bytes().to_vec()), literal: quote(&row), shown: row });
     }
     values

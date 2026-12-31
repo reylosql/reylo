@@ -21,6 +21,11 @@
 //! A parameter compared by `=`, `<>` or `in` with a column whose CHECKs list its values takes those
 //! values, as one compared with an enum's column takes its labels, where each of its uses is such a
 //! comparison ([`Param::compared`]): any other use, `<` among them, may be given another value.
+//!
+//! A JSON parameter written whole to columns whose CHECKs hold them to JSON Schemas takes the values
+//! every one of those admits, where each of its uses is such a write ([`Param::stored`]). A use that
+//! reads the value may keep one a CHECK refuses from ever being written
+//! (`select :doc where :doc ->> 'status' = 'open'`), so beside one it takes any JSON.
 
 use crate::analysis::{bare, diag};
 use crate::api::{Analysis, Describe, Diagnostic, Param};
@@ -30,6 +35,7 @@ use crate::host::{Host, Lazy};
 use crate::lex::{Lexed, Style};
 use crate::literal::{narrow, same_values, Literal};
 use crate::types::{ArrayType, IntegerType, JsonType, Kind, Size, Slot, StringType, Type};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 /// The diagnostic code of a use of a parameter whose type no other use's fits inside, nor it in theirs.
@@ -260,7 +266,12 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
         if typed.is_empty() {
             continue;
         }
-        one_document(&mut typed);
+        if let Err((j, columns)) = one_document(&mut typed) {
+            let p = &lexed.placeholders[typed[j].0];
+            let written = &sql[p.start..p.end];
+            differ.push(diag(format!("The parameter {written} is written to {columns}, whose JSON Schema checks no one value satisfies: write each from a parameter of its own."), p.start, p.end - p.start, CODE));
+            continue;
+        }
         // MySQL calls a use beside a TIMESTAMP a DATETIME, and the column alone says which it is, so uses of the
         // two agree on what the statement binds: the TIMESTAMP, or the DATETIME where another column is one.
         let moment = |t: &Type| matches!(t.kind, Kind::Instant(_) | Kind::DateTime(_));
@@ -400,19 +411,69 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
     Analysis { params, diagnostics, ..whole }
 }
 
-/// Gives uses that are JSON of one schema but for its formats, as two columns' CHECKs may declare them,
-/// that schema with the formats of each: a value is given once, and is the same JSON at every use.
-fn one_document(uses: &mut [(usize, Param)]) {
-    let schemas = uses.iter().map(|(_, p)| match &p.ty.kind {
-        Kind::Json(JsonType { schema: Some(schema) }) => Some(schema),
-        _ => None,
-    });
-    let Some(schema) = schemas.collect::<Option<Vec<_>>>().and_then(crate::schema_type::alike) else { return };
-    for (_, p) in uses {
-        if let Kind::Json(document) = &mut p.ty.kind {
-            document.schema = Some(schema.clone());
-        }
+/// Gives uses that are JSON one schema, since a value is given once and is the same JSON at every use:
+/// where theirs are alike but for the formats, as two columns' CHECKs may declare them, that schema with
+/// the formats of each; where each use is a write to a column, the values every column admits; and beside
+/// a use that is none, any JSON where the column's CHECK gave the schema. A structured parameter's members
+/// are given theirs in the same way. Where the columns admit no value in common, the use whose column
+/// leaves none, and the columns.
+fn one_document(uses: &mut [(usize, Param)]) -> Result<(), (usize, String)> {
+    let count = documents(&mut uses[0].1).len();
+    if uses.iter_mut().any(|(_, p)| documents(p).len() != count) {
+        return Ok(());
     }
+    let stored = uses.iter().all(|(_, p)| p.stored.is_some());
+    for at in 0..count {
+        let mut held: Vec<Document> = uses.iter_mut().map(|(_, p)| documents(p).swap_remove(at)).collect();
+        let schemas: Vec<Option<Value>> = held.iter().map(|d| d.json.schema.clone()).collect();
+        if schemas.windows(2).all(|pair| pair[0] == pair[1]) {
+            continue;
+        }
+        let alike = schemas.iter().map(Option::as_ref).collect::<Option<Vec<_>>>().and_then(crate::schema_type::alike);
+        if alike.is_none() && !stored {
+            held.iter_mut().filter(|d| d.checked).for_each(|d| d.json.schema = None);
+            continue;
+        }
+        let one = alike.unwrap_or_else(|| crate::schema_type::meet(schemas.iter().flatten()));
+        let none = |of: &[Option<Value>]| crate::schema_type::meet(of.iter().flatten()) == Value::Bool(false);
+        if one == Value::Bool(false) && !schemas.chunks(1).any(none) {
+            let j = (1..held.len()).find(|&j| none(&schemas[..=j])).unwrap_or(held.len() - 1);
+            let mut columns: Vec<String> = Vec::new();
+            for d in held.into_iter().take(j + 1).filter(|d| d.json.schema.is_some()) {
+                if !columns.contains(&d.column) {
+                    columns.push(d.column);
+                }
+            }
+            let last = columns.pop().unwrap_or_default();
+            return Err((j, format!("{} and {last}", columns.join(", "))));
+        }
+        let Kind::Json(one) = Type::json_schema_of(one).kind else { continue };
+        held.iter_mut().for_each(|d| *d.json = one.clone());
+    }
+    Ok(())
+}
+
+/// JSON a use of a parameter gives: the parameter itself, or a member of its rows.
+struct Document<'t> {
+    json: &'t mut JsonType,
+    /// The column it is written to, where it is.
+    column: String,
+    /// Whether that column's CHECKs gave its schema, rather than a cast.
+    checked: bool,
+}
+
+/// The JSON a use of `param` gives, in the order of its members.
+fn documents(param: &mut Param) -> Vec<Document<'_>> {
+    let stored = param.stored.clone();
+    let of = |member: Option<&str>, cast: bool, json| Document { json, column: [stored.as_deref(), member].into_iter().flatten().collect::<Vec<_>>().join("."), checked: stored.is_some() && !cast };
+    let row = match &mut param.ty.kind {
+        Kind::Json(json) => return vec![of(None, param.schema.is_some(), json)],
+        Kind::Array(array) => &mut array.element.ty.kind,
+        row => row,
+    };
+    let Kind::Struct(row) = row else { return Vec::new() };
+    let members = row.fields.iter_mut().zip(&param.members);
+    members.filter_map(|(field, member)| if let Kind::Json(json) = &mut field.ty.kind { Some(of(Some(&field.name), member.schema.is_some(), json)) } else { None }).collect()
 }
 
 /// The type `bound`, which the database binds a parameter as, limited to the values of `narrowest`,
@@ -629,6 +690,7 @@ fn integer_ends(i: &IntegerType, strict: bool) -> Option<(Option<i128>, Option<i
 mod tests {
     use super::*;
     use crate::lex;
+    use crate::types::Field;
 
     fn apart(sql: &str, dialect: Dialect) -> Option<Apart> {
         let lexed = lex::lex(sql, dialect).unwrap();
@@ -689,6 +751,43 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The types two uses of one parameter agree on, or where they can't and the columns that keep them apart.
+    fn agreed(uses: Vec<Param>) -> Result<Vec<Type>, (usize, String)> {
+        let mut uses: Vec<(usize, Param)> = uses.into_iter().enumerate().collect();
+        one_document(&mut uses).map(|()| uses.into_iter().map(|(_, p)| p.ty).collect())
+    }
+
+    #[test]
+    fn a_parameter_written_to_two_columns_takes_the_values_both_admit() {
+        let json = |schema: serde_json::Value| Type::json_schema_of(crate::schema_type::type_schema(&schema, &crate::schema_type::REYLO)).named("json");
+        let any = || Type::json().named("json");
+        let to = |column: &str, ty: Type| Param { stored: Some(column.into()), ..Param::new("doc", ty) };
+        let status = json(serde_json::json!({"type": "object", "properties": {"status": {"enum": ["open"]}}, "required": ["status"]}));
+        let count = json(serde_json::json!({"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]}));
+        let both = json(serde_json::json!({"type": "object", "properties": {"n": {"type": "integer"}, "status": {"enum": ["open"]}}, "required": ["n", "status"]}));
+        assert_eq!(agreed(vec![to("a.x", status.clone()), to("a.y", any())]), Ok(vec![status.clone(), status.clone()]));
+        assert_eq!(agreed(vec![to("a.y", any()), to("a.x", status.clone()), to("a.z", count)]), Ok(vec![both.clone(), both.clone(), both]));
+        assert_eq!(agreed(vec![to("a.x", any()), to("a.y", any())]), Ok(vec![any(), any()]));
+        // Beside a use that reads it, any JSON: the read may keep a value the column refuses from being written.
+        assert_eq!(agreed(vec![to("a.x", status.clone()), Param::new("doc", any())]), Ok(vec![any(), any()]));
+        // A cast's schema is the author's, which no other use drops.
+        let cast = Param { schema: Some(serde_json::json!({"type": "object"})), ..to("a.x", status.clone()) };
+        assert_eq!(agreed(vec![cast, Param::new("doc", any())]), Ok(vec![status.clone(), any()]));
+        // No value is an object and an array: the use that leaves none, and the columns up to it, each once.
+        let list = json(serde_json::json!({"type": "array"}));
+        assert_eq!(agreed(vec![to("a.x", status.clone()), to("a.y", any()), to("a.x", status.clone()), to("a.z", list.clone())]), Err((3, "a.x and a.z".into())));
+        // A row's members agree one by one.
+        let row = |ty: Type, table: Option<&str>| {
+            let field = Field { name: "details".into(), ty, nullable: false, optional: false, default: None, comment: None, title: None, read_only: false, write_only: false, ext: None };
+            let member = crate::api::Member { written: "json".into(), schema: None, pg_type: None };
+            Param { stored: table.map(String::from), members: vec![member], ..Param::new("rows", Type::array(Slot::non_null(Type::structure(vec![field])))) }
+        };
+        let rows = |ty: Type| row(ty, None).ty;
+        assert_eq!(agreed(vec![row(status.clone(), Some("a")), row(any(), Some("b"))]), Ok(vec![rows(status.clone()), rows(status.clone())]));
+        assert_eq!(agreed(vec![row(status.clone(), Some("a")), row(any(), None)]), Ok(vec![rows(any()), rows(any())]));
+        assert_eq!(agreed(vec![row(status, Some("a")), row(list, Some("b"))]), Err((1, "a.details and b.details".into())));
     }
 
     #[test]

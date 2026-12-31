@@ -305,6 +305,12 @@ pub fn checked_type(texts: &[(String, &[&Validator])]) -> Option<Value> {
     (!ty.is_any()).then(|| emit(&ty))
 }
 
+/// The canonical schema of the values every one of these canonical schemas admits: `false` for none.
+pub fn meet<'a>(schemas: impl IntoIterator<Item = &'a Value>) -> Value {
+    STEPS.set(MAX_STEPS);
+    emit(&schemas.into_iter().fold(Ty::any(), |ty, schema| ty.and(&read_any(schema, &[&REYLO]))))
+}
+
 /// [`type_schema`] of a schema given as text, as a CHECK carries it; `None` for text that is not
 /// JSON, or nests deeper than the engine reads.
 pub fn type_schema_text(text: &str, validator: &Validator) -> Option<Value> {
@@ -1616,6 +1622,9 @@ pub enum JsonStep {
     Path(Vec<String>),
     /// `json[b]_extract_path[_text]` and a subscript of `jsonb`, which read as `#>` does.
     Extract(Vec<String>),
+    /// `[0]`, `[last]` in a path of MySQL's: an array's element, `last` being `-1`. MySQL reads any
+    /// other value as an array of itself alone, so only a schema of arrays says what it gives.
+    Cell(i32),
 }
 
 /// What a value a canonical schema ([`type_schema`]) admits holds after `steps`: the canonical
@@ -1636,11 +1645,22 @@ pub fn at_steps(schema: &Value, steps: &[JsonStep], jsonb: bool, as_written: boo
             _ if !as_written => return None,
             JsonStep::Element(n) => at_read(&at, &Read { key: None, index: Index::At(*n), itself: jsonb && matches!(n, 0 | -1) })?,
             JsonStep::Extract(keys) => at_call(&at, keys, jsonb, true)?,
+            JsonStep::Cell(n) if arrays_alone(&at) => at_read(&at, &Read { key: None, index: Index::At(*n), itself: false })?,
+            JsonStep::Cell(_) => return None,
         };
         at = next;
         found &= certain;
     }
     Some((at, found))
+}
+
+/// Whether a canonical schema admits arrays and no other value.
+fn arrays_alone(schema: &Value) -> bool {
+    match (schema.get("anyOf"), schema.get("enum")) {
+        (Some(Value::Array(members)), _) => members.iter().all(arrays_alone),
+        (_, Some(Value::Array(values))) => values.iter().all(Value::is_array),
+        _ => schema.get("type").is_some_and(|kind| kind == "array"),
+    }
 }
 
 /// The strings a canonical schema keeps a value to, in an `enum` or a union of them, each once, and
@@ -2327,6 +2347,34 @@ mod tests {
         }
         assert_eq!(at_steps(&doc, &[JsonStep::Key("tags".into()), JsonStep::Element(0)], true, false), None);
         assert_eq!(at_steps(&doc, &[JsonStep::Extract(vec!["name".into()])], true, false), None);
+    }
+
+    #[test]
+    fn an_index_of_mysqls_reads_only_what_the_schema_says_is_an_array() {
+        let list = json!({"type": "array", "items": {"type": "integer"}, "minItems": 1});
+        let read = |value: Value, n: i32| at_steps(&ty(value), &[JsonStep::Cell(n)], true, true);
+        assert_eq!(read(list.clone(), 0), Some((json!({"type": "integer"}), true)));
+        assert_eq!(read(list.clone(), -1), Some((json!({"type": "integer"}), true)));
+        assert_eq!(read(list.clone(), 1), Some((json!({"type": "integer"}), false)));
+        assert_eq!(read(json!({"anyOf": [list, {"type": "array", "items": {"type": "string"}}]}), 0), Some((json!({"type": ["integer", "string"]}), false)));
+        assert_eq!(read(json!({"enum": [["a", 1], ["b"]]}), 0), Some((json!({"enum": ["a", "b"]}), true)));
+        // `$[0]` of any other value is that value.
+        for other in [json!({}), json!({"type": "object"}), json!({"type": ["array", "null"]}), json!({"enum": [["a"], "a"]}), json!({"type": "string"}), json!({"items": {"type": "string"}})] {
+            assert_eq!(read(other.clone(), 0), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn canonical_schemas_meet_in_the_values_each_admits() {
+        let open = ty(json!({"type": "object", "properties": {"status": {"enum": ["open", "shipped"]}, "n": {"type": "integer"}}, "required": ["status"]}));
+        let kept = ty(json!({"type": "object", "properties": {"status": {"enum": ["open"]}, "at": {"type": "string", "format": "date-time"}}, "required": ["at"]}));
+        assert_eq!(meet([&open, &kept]), ty(json!({"allOf": [open, kept]})));
+        // One alone is itself, whatever draft it was written under, and none is any JSON.
+        for alone in [&open, &kept, &ty(json!({"type": "array", "prefixItems": [{"type": "integer", "format": "int64"}], "items": false})), &ty(json!({"not": {"type": "string"}}))] {
+            assert_eq!(meet([alone]), *alone);
+        }
+        assert_eq!(meet([]), json!({}));
+        assert_eq!(meet([&open, &ty(json!({"type": "array"}))]), json!(false));
     }
 
     #[test]
