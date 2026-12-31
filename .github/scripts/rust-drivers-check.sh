@@ -45,7 +45,7 @@ reylo = { $reylo, default-features = false, features = [\"sqlx_0_9\", \"postgres
 $sqlx" "$on_sqlx"
 
 crate tokio-alone "[dependencies]
-reylo = { $reylo, default-features = false, features = [\"tokio_postgres_0_7\", \"postgres\", \"macros\", \"migrate\"] }
+reylo = { $reylo, default-features = false, features = [\"tokio_postgres_0_7\", \"macros\", \"migrate\"] }
 $tokio" "$on_tokio"
 
 # `cargo add reylo --features tokio_postgres_0_7`, which leaves the default features on, sqlx's among them.

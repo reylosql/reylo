@@ -452,7 +452,7 @@ echo '::endgroup::'
 project="$projects/fresh-tokio"
 mkdir -p "$project/src"
 manifest fresh-tokio '[dependencies]
-reylo = { version = "='"$version"'", default-features = false, features = ["tokio_postgres_0_7", "postgres", "macros", "migrate", "jiff"] }
+reylo = { version = "='"$version"'", default-features = false, features = ["tokio_postgres_0_7", "macros", "migrate", "jiff"] }
 tokio-postgres = "0.7"
 jiff = { version = "1", default-features = false, features = ["std"] }
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }' > "$project/Cargo.toml"
