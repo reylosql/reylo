@@ -15,7 +15,7 @@ const MIGRATE_INSTALLS: readonly InstallMethod[] = [
   { label: 'npm', command: 'npm i -g reylo' },
 ];
 
-const MIGRATE_TAGLINE = 'Declarative schema modeling and migrations in plain SQL';
+export const MIGRATE_TAGLINE = 'Declarative schema modeling and migrations in plain SQL';
 
 const MIGRATE_DATABASES: readonly { name: keyof typeof DIALECT_LOGOS; href: string; preview?: boolean }[] = [
   { name: 'Postgres', href: '/docs/migrate/postgres' },
@@ -35,7 +35,7 @@ type MigrateBeat = {
 };
 
 /** Glowing stacked-hexagon Migrate mark with near gold and far amber bloom matched to the homepage hero's optical radius. */
-function GlowingMigrateMark() {
+export function GlowingMigrateMark() {
   return (
     <svg viewBox="0 0 100 100" fill="currentColor" aria-hidden="true" className="rh-bp-mark rh-bp-mark-migrate">
       <defs>
@@ -380,7 +380,7 @@ type Line = { prompt: boolean; text: string; cursor?: boolean };
 const directive = (l: string) => l === '#edit' || l.startsWith('#spin ');
 
 /** Every line of a session at once: what the page renders first, and what a reader who asked for less motion keeps. */
-export const finished = (script: Script): Line[] => script.filter((l) => !directive(l)).map((l) => (l.startsWith('$ ') ? { prompt: true, text: l.slice(2) } : { prompt: false, text: l }));
+const finished = (script: Script): Line[] => script.filter((l) => !directive(l)).map((l) => (l.startsWith('$ ') ? { prompt: true, text: l.slice(2) } : { prompt: false, text: l }));
 
 const SPINNER = '⠋⠙⠹⠸⠼⠴⠦⠧⠇⠏';
 
@@ -509,7 +509,7 @@ const paintSpin = (line: string): ReactNode => (
   </>
 );
 
-export function TermWindow({ lines, script, className, sql }: { lines: Line[]; script: Script; className?: string; sql?: boolean }) {
+function TermWindow({ lines, script, className, sql }: { lines: Line[]; script: Script; className?: string; sql?: boolean }) {
   const out = (text: string) => (SPINNER.includes(text[0] ?? ' ') ? paintSpin(text) : sql ? paintSql(text) : paint(text));
   // A line too long for the window wraps under its own text, past its indent and its mark, as the
   // CLI's lines read: a command's continuation under the command, a refusal's under its title.
@@ -542,7 +542,7 @@ function Term({ lines, sql }: { lines: Script; sql?: boolean }) {
 }
 
 /** A column replaced by one of another type, asked about with no flag, then again with `--rename`, as the docs show it (content/docs/migrate-usage.mdx). */
-export const RENAMES: Script = [
+const RENAMES: Script = [
   '$ reylo migrate new rename_title',
   "✗ This migration can't tell a rename from a new column",
   '',
@@ -574,7 +574,7 @@ const SCHEMALESS: Script = [
 ];
 
 /** What reylo printed for one Postgres table, after the spinner an interactive terminal shows while it reads (reylosql/reylo#309). */
-export const INTROSPECT: Script = [
+const INTROSPECT: Script = [
   '$ reylo db introspect',
   '#spin Introspecting postgres://localhost:5432/app',
   'create table users (',
@@ -606,7 +606,7 @@ const LOCK_FREE: Script = [
   '✓ Applied 1 migration',
 ];
 
-export const PUSH: Script = [
+const PUSH: Script = [
   '$ reylo db push',
   'Pushing reylo/schema.sql to postgres://localhost:5432/app',
   '  + alter table users add column nick text;',
@@ -616,7 +616,7 @@ export const PUSH: Script = [
   '  + added column users.nick',
 ];
 
-export const HAND_CHANGE: Script = [
+const HAND_CHANGE: Script = [
   '$ reylo migrate deploy',
   '✗ This database was changed outside its migrations',
   '',
@@ -632,7 +632,7 @@ export const HAND_CHANGE: Script = [
   'Nothing was changed.',
 ];
 
-export const INIT: Script = [
+const INIT: Script = [
   '$ reylo migrate init',
   '✓ Initialized reylo/ from postgres://localhost:5432/app',
   '  reylo/',
@@ -673,7 +673,7 @@ export function TermIcon() {
 }
 
 /** schema.sql gains a column, and the terminal under it writes and runs its migration. */
-export function SchemaToMigration() {
+function SchemaToMigration() {
   const [edited, setEdited] = useState(true);
   const lines = usePlayer(MIGRATE, setEdited);
   return (
@@ -871,7 +871,7 @@ const KINDS: { name: string; sql: ReactNode }[] = [
 ];
 
 /** The kinds as tabs over an editor; none turns by itself. */
-export function SchemaKinds() {
+function SchemaKinds() {
   const [at, setAt] = useState(0);
   return (
     <div className="ml-win ml-kinds">
@@ -974,7 +974,7 @@ const MIGRATIONS: { name: string; files: [file: string, sql: string][] }[] = [
 ];
 
 /** The edit over the migration each database gets for it, as tabs: Postgres's first, another only when the reader picks it. */
-export function DialectMigrations() {
+function DialectMigrations() {
   const [at, setAt] = useState(0);
   return (
     <div className="ml-pair">
@@ -1035,7 +1035,7 @@ function Schemaless() {
 }
 
 /** reylo/reylo.lock after two branches each added a migration: git stops the merge on the lock, before anything deploys. */
-export function LockFile() {
+function LockFile() {
   const line = (name: string, sum: string) => (
     <>
       {'  - '}

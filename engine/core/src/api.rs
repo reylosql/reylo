@@ -427,11 +427,6 @@ pub struct Analysis {
     /// a lost connection ([`crate::database::Database::read_only`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only: bool,
-    /// Each domain a type of the statement is named by, with the name of the base type it is made
-    /// from: a client decodes a domain's values as its base type's (a Postgres domain over
-    /// pgvector's `vector` comes as the vector's text), which the format leaves to the catalog.
-    #[serde(default, skip_serializing_if = "std::collections::BTreeMap::is_empty")]
-    pub domains: std::collections::BTreeMap<String, String>,
     /// What is worth saying of the statement but fails nothing, for a hover: the type check has no
     /// level below an error.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
@@ -507,9 +502,7 @@ impl Analysis {
         if self.diagnostics.iter().any(|d| d.code == crate::schema::UNWRITTEN) {
             return;
         }
-        let domains = &self.domains;
-        let bases = |name: &str| domains.get(name).cloned();
-        if let Some(message) = self.columns.iter().find_map(|c| Some(format!("Column \"{}\": {}", c.name, crate::schema::refused(&c.ty, dialect, &bases)?))) {
+        if let Some(message) = self.columns.iter().find_map(|c| Some(format!("Column \"{}\": {}", c.name, crate::schema::refused(&c.ty, dialect)?))) {
             self.diagnostics.push(Diagnostic { message, start: 0, length: sql.trim_end().len().max(1), code: crate::schema::UNWRITTEN, server_code: None });
         }
     }

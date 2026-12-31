@@ -10,7 +10,6 @@ import { dirname } from "node:path";
 import { Session } from "./analyze.ts";
 import { commandModule } from "./command-module.ts";
 import { insideCommand, libraryProblem, ownershipCandidates, refusalOf, sourceName } from "./project.ts";
-import { analysisWithBases } from "./engine-type.ts";
 import type { Codecs, Library } from "./codecs.ts";
 import type { Dialect } from "./definition.ts";
 import { DIAGNOSTIC, untypedBy, type Analysis, type Lexed } from "./engine-core.ts";
@@ -174,8 +173,7 @@ export async function moduleInputOf(path: string, sql: string, session?: Session
   if (outcome.ok && untypedBy(outcome.analysis) && (await session.recheck())) outcome = await session.analyze(sql);
   if (!outcome.ok) throw new Error(`${path}: ${outcome.message}`);
   if (outcome.unverified) warnUnverified(outcome.unverified);
-  // Each domain written as its base type, which the run time decodes its values by.
-  const analysis = analysisWithBases(outcome.analysis);
+  const { analysis } = outcome;
   // A column list that does not read, or that disagrees with the table its insert writes, fails
   // the build, before the database's own refusal of the insert it writes; so does a document
   // holding a value its database writes no JSON for, which would run and return another value.

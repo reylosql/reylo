@@ -20,7 +20,7 @@ use reylo_migrate::commands::paint;
 use reylo_migrate::terminal::Stream;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
-use std::collections::{BTreeMap, HashMap};
+use std::collections::HashMap;
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
 use std::process::{Command, Stdio};
@@ -547,12 +547,7 @@ pub(crate) async fn prepare(command: &str, project: &Project, cwd: &Path, env: &
         // None of the commands starts if any query has an error, so none reads the schema.
         let mut schema = None;
         if reading.reads.iter().all(|(descriptor, _)| descriptor.diagnostics.is_empty()) {
-            let mut found = read_schema(&mut session).await.map_err(|failure| failed(format!("cannot read database schema: {failure}")))?;
-            if let Session::Postgres(pg) = &mut session {
-                let domains: BTreeMap<String, String> = reading.reads.iter().filter_map(|(_, analysis)| analysis.as_ref()).flat_map(|analysis| analysis.domains.clone()).collect();
-                schema::merge_postgres_domains(pg, &mut found, &domains).await.map_err(|failure| failed(format!("cannot read referenced domains: {failure}")))?;
-            }
-            schema = Some(found);
+            schema = Some(read_schema(&mut session).await.map_err(|failure| failed(format!("cannot read database schema: {failure}")))?);
         }
         if reading.stands(&mut session, dialect).await.map_err(|failure| failed(failure.to_string()))? {
             break (reading.reads, schema);

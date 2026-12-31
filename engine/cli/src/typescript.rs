@@ -186,35 +186,6 @@ fn map_inner(t: &Value, each: &dyn Fn(&Value) -> Value) -> Value {
     t
 }
 
-/// A type with each domain it names written as the base type the domain is made from.
-pub(crate) fn with_bases(t: &Value, domains: &Map<String, Value>) -> Value {
-    let mut t = map_inner(t, &|inner| with_bases(inner, domains));
-    if let Some(base) = label(&t).and_then(|l| domains.get(l)).cloned() {
-        t["label"] = base;
-    }
-    t
-}
-
-/// An analysis's parameters and columns with each domain its types name written as its base type (src/engine-type.ts, `analysisWithBases`).
-pub(crate) fn analysis_with_bases(written: &Value) -> Value {
-    let Some(domains) = written.get("domains").and_then(Value::as_object) else { return written.clone() };
-    if domains.is_empty() {
-        return written.clone();
-    }
-    let mut out = written.clone();
-    if let Some(params) = out.get_mut("params").and_then(Value::as_array_mut) {
-        for p in params {
-            p["type"] = with_bases(&p["type"], domains);
-        }
-    }
-    if let Some(columns) = out.get_mut("columns").and_then(Value::as_array_mut) {
-        for c in columns {
-            c["type"] = with_bases(&c["type"], domains);
-        }
-    }
-    out
-}
-
 /// The analysis with each Postgres array marked to nest (src/engine-type.ts, `analysisWithNestedArrays`).
 pub(crate) fn analysis_with_nested_arrays(analysis: &Value) -> Value {
     let mut out = analysis.clone();
@@ -1440,13 +1411,10 @@ pub(crate) const UNTYPED: [u64; 6] = [1, 2, 3, 5, 6, 10];
 
 fn module_types(written: &Value, dialect: Dialect, options: &TypeOptions) -> ModuleTypes {
     let allow_nested_arrays = options.allow_nested_arrays && dialect == Dialect::Postgres;
-    let empty = Map::new();
-    let domains = written.get("domains").and_then(Value::as_object).unwrap_or(&empty);
-    let based = |t: &Value| if domains.is_empty() { t.clone() } else { with_bases(t, domains) };
     // A parameter nests where the project lets columns nest, so it takes back what a column of its type returns.
     let nesting = |slot: &Value, parameter: bool| {
-        let ty = based(&slot["type"]);
-        with_type(slot, if allow_nested_arrays { mark_nesting(&ty, parameter) } else { ty })
+        let ty = &slot["type"];
+        with_type(slot, if allow_nested_arrays { mark_nesting(ty, parameter) } else { ty.clone() })
     };
     let params: Vec<Value> = items(&written["params"]).iter().map(|p| nesting(p, true)).collect();
     let columns: Vec<Value> = items(&written["columns"]).iter().map(|c| nesting(c, false)).collect();
@@ -1797,8 +1765,7 @@ pub(crate) fn full_module_types(
     project_file: &str,
     options: &TypeOptions,
 ) -> Result<FullModuleTypes, String> {
-    let based = analysis_with_bases(written);
-    let analysis = if options.allow_nested_arrays && dialect == Dialect::Postgres { analysis_with_nested_arrays(&based) } else { based };
+    let analysis = if options.allow_nested_arrays && dialect == Dialect::Postgres { analysis_with_nested_arrays(written) } else { written.clone() };
     let mut diagnostics: Vec<FileDiagnostic> = items(&analysis["diagnostics"])
         .iter()
         .map(|d| FileDiagnostic {
@@ -2615,9 +2582,8 @@ mod tests {
         assert_eq!(printed(&a, Dialect::Postgres, &Default::default()).text(), "type Params = { cells: number[] };\ntype Returns = void;\n");
         assert_eq!(printed(&a, Dialect::Postgres, &nested()).text(), "type Params = { cells: NestedArray<number> };\ntype Returns = void;\n");
         // An array of whole arrays, a domain's over `int4[]`, keeps one level outside them, which a parameter writes each of whole.
-        let ints = json!({ "kind": "array", "label": "public._ints", "element": { "type": { "kind": "array", "label": "public.ints", "element": { "type": int4 } } } });
-        let mut b = analysis(json!([]), json!([{ "name": "x", "type": ints }]), "none");
-        b["domains"] = json!({ "public.ints": "_int4" });
+        let ints = json!({ "kind": "array", "label": "public._ints", "element": { "type": { "kind": "array", "label": "_int4", "element": { "type": int4 } } } });
+        let b = analysis(json!([]), json!([{ "name": "x", "type": ints }]), "none");
         assert_eq!(printed(&b, Dialect::Postgres, &nested()).text(), "type Params = { x: NestedArray<number>[] };\ntype Returns = void;\n");
         // A JSON element may be an array itself, which a parameter writes whole.
         let docs = analysis(json!([]), json!([{ "name": "docs", "type": { "kind": "array", "label": "_jsonb", "element": { "type": { "kind": "json", "label": "jsonb" } } } }]), "none");
@@ -2647,10 +2613,9 @@ mod tests {
     fn an_array_of_a_domain_over_an_array_type_holds_whole_arrays_at_each_level() {
         // `create domain ints as int4[]; create table d (x ints[] not null)`.
         let int4 = json!({ "kind": "integer", "bits": 32, "label": "int4" });
-        let ints = json!({ "kind": "array", "label": "public._ints", "element": { "nullable": true, "type": { "kind": "array", "label": "public.ints", "element": { "nullable": true, "type": int4 } } } });
-        let mut a = analysis(json!([{ "name": "x", "type": ints }]), json!([]), "many");
-        a["domains"] = json!({ "public.ints": "_int4" });
-        assert_eq!(column_kind(&with_bases(&ints, a["domains"].as_object().unwrap()), Dialect::Postgres), "{int[]}[]");
+        let ints = json!({ "kind": "array", "label": "public._ints", "element": { "nullable": true, "type": { "kind": "array", "label": "_int4", "element": { "nullable": true, "type": int4 } } } });
+        let a = analysis(json!([{ "name": "x", "type": ints }]), json!([]), "many");
+        assert_eq!(column_kind(&ints, Dialect::Postgres), "{int[]}[]");
         assert_eq!(printed(&a, Dialect::Postgres, &Default::default()).returns, "{ x: ((number | null)[] | null)[] }[]");
         assert_eq!(printed(&a, Dialect::Postgres, &nested()).returns, "{ x: NestedArray<NestedArray<number | null> | null> }[]");
     }

@@ -7,6 +7,7 @@ import { connect, createServer, type AddressInfo, type Socket } from "node:net";
 import { tmpdir } from "node:os";
 import { join } from "node:path";
 import { Session } from "../src/analyze.ts";
+import { bytesIn } from "../src/checks.ts";
 import { sqlModule } from "../src/loader.ts";
 import { defineQuery } from "../src/index.ts";
 import { mssqlWriteWhole } from "../src/module.ts";
@@ -471,6 +472,49 @@ test("SQL Server: a finer time keeps its parameter's type where a wider one woul
     const once = await built(root, "once", "insert into times (id, at, stamp, legacy, minute) select 2, :at, :stamp, :legacy, :minute where not exists (select 1 from times where id = 2)");
     await on(db.pool).run(once, { at: held.at, stamp: held.stamp, legacy: held.legacy, minute: "2026-01-02T12:00:45" });
     assert.equal((await db.pool.request().query("select convert(char(16), minute, 120) as minute from times where id = 2")).recordset[0].minute, "2026-01-02 12:01");
+  } finally {
+    await db.drop();
+  }
+});
+
+test("SQL Server: a finer time is compared as it is, and written by the column's own rounding, wherever the statement takes it from", { skip: sqlserverLive, timeout: 240_000 }, async () => {
+  const db = await sqlserverDatabase("reylo_sqlserver_finer_times", "create table times (id int not null, at time(3) not null, stamp datetime2(3) not null, legacy datetime not null, minute smalldatetime not null)");
+  try {
+    const root = project(db.url);
+    await db.pool.request().batch("insert times values (1, '12:00:00.123', '2026-01-02T12:00:00.123', '2026-01-02T12:00:00.003', '2026-01-02T12:00:00')");
+    // Each a little after the row's, which it would be if it were cut.
+    const after = { at: "12:00:00.1234", stamp: "2026-01-02T12:00:00.1234", legacy: "2026-01-02T12:00:00.0045", minute: "2026-01-02T12:00:45" };
+    for (const [c, v] of Object.entries(after)) {
+      const rows: Record<string, string> = {
+        values: `select t.id from times t join (values (:v)) q(x) on t.${c} = q.x`,
+        with: `with q as (select :v as x) select t.id from times t join q on t.${c} = q.x`,
+        subquery: `select id from times where ${c} = (select :v)`,
+        range: `select id from times where ${c} >= :v and ${c} < dateadd(hour, 1, :v)`,
+        // The parser reads no `!<`, and of such a batch nothing says a datetime is free to keep its digits.
+        ...(c === "legacy" ? { elapsed: "select t.id, datediff(day, q.x, t.legacy) as n from times t join (values (:v)) q(x) on t.legacy >= q.x" } : { not_less: `select id from times where ${c} !< :v` }),
+        nullif: `select id from times where nullif(${c}, :v) is null`,
+        case: `select id from times where case ${c} when :v then 1 else 0 end = 1`,
+      };
+      for (const [name, sql] of Object.entries(rows)) assert.deepEqual(plain((await on(db.pool).run(await built(root, `${name}_${c}`, sql), { v })) as object[]), [], `${c}, ${name}`);
+    }
+    // A range that starts just before the row still finds it.
+    const range = await built(root, "range", "select id from times where legacy >= :v and legacy < dateadd(hour, 1, :v)");
+    assert.deepEqual(plain((await on(db.pool).run(range, { v: "2026-01-02T12:00:00.0021" })) as object[]), [{ id: 1 }]);
+    // Beside a column's own value in a CASE, a datetime keeps its type: a datetime2 of that value isn't the column's.
+    const arms = { bare: ":v", shifted: "dateadd(day, 1, :v)", selected: "(select :v)", column: "q.x" };
+    for (const [name, arm] of Object.entries(arms)) for (const [read, and] of [["", ""], ["un", " and t.id !< 1"]]) {
+      const from = name === "column" ? "with q as (select :v as x) select t.id from times t cross join q" : "select t.id from times t";
+      const either = await built(root, `either_${name}_${read}read`, `${from} where t.legacy = case when t.id = 0 then ${arm} else t.legacy end${and}`);
+      assert.deepEqual(plain((await on(db.pool).run(either, { v: "2026-01-02T12:00:00.0045" })) as object[]), [{ id: 1 }], `${name}, ${read}read`);
+    }
+    const union = await built(root, "union_rows", "select t.id from times t join (select legacy from times union all select :v) q on t.legacy = q.legacy");
+    assert.deepEqual(plain((await on(db.pool).run(union, { v: "2026-01-02T12:00:00.0111" })) as object[]), [{ id: 1 }]);
+    const all = await built(root, "all", "insert into times (id, at, stamp, legacy, minute) select 2, '12:00', :stamp, '2026-01-01', :minute union all select 3, '12:00', :stamp, '2026-01-01', :minute");
+    await on(db.pool).run(all, { stamp: "2026-01-02T12:00:00.0029999", minute: "2026-01-02T12:00:45" });
+    const upsert = await built(root, "upsert", "merge times as t using (values (4, :stamp, :minute)) as s (id, stamp, minute) on t.id = s.id when matched then update set stamp = s.stamp when not matched then insert (id, at, stamp, legacy, minute) values (s.id, '12:00', s.stamp, '2026-01-01', s.minute);");
+    await on(db.pool).run(upsert, { stamp: "2026-01-02T12:00:00.0029999", minute: "2026-01-02T12:00:45" });
+    const stored = (await db.pool.request().query("select convert(varchar(30), stamp, 126) as stamp, convert(char(16), minute, 120) as minute from times where id > 1")).recordset;
+    assert.deepEqual(stored.map((r: object) => ({ ...r })), Array.from({ length: 3 }, () => ({ stamp: "2026-01-02T12:00:00.003", minute: "2026-01-02 12:01" })));
   } finally {
     await db.drop();
   }
@@ -1011,6 +1055,27 @@ test("SQL Server: a varchar parameter takes every character mssql writes in the 
       await on(db.pool).run(await built(root, "whole", "insert into cities (id, anywhere) values (@id, cast(@name as nvarchar(max)))"), { id: 1, name: lacks });
       assert.equal((await db.pool.request().query("select anywhere from cities")).recordset[0].anywhere, lacks);
       assert.deepEqual(await on(db.pool).run(await built(root, "found", "select id from cities where anywhere = cast(@name as nvarchar(max))"), { name: lacks }), [{ id: 1 }]);
+    } finally {
+      await db.drop();
+    }
+  }
+});
+
+test("SQL Server: a text cast on a code page of two bytes is held to its length in the page's bytes", { skip: sqlserverLive, timeout: 120_000 }, async () => {
+  // Each character the page gives back as itself, and its bytes, by the server's word: none of a surrogate or a private one.
+  const lengths = `with d as (select v from (values (0), (1), (2), (3), (4), (5), (6), (7), (8), (9), (10), (11), (12), (13), (14), (15)) d (v)), n as (select a.v * 4096 + b.v * 256 + c.v * 16 + d.v as n from d a, d b, d c, d d)
+    select n, datalength(convert(varchar(4), nchar(n) collate database_default)) as bytes from n where n not between 128 and 160 and n not between 55296 and 63743 and convert(varbinary(4), convert(nvarchar(4), convert(varchar(4), nchar(n) collate database_default))) = convert(varbinary(2), nchar(n))`;
+  for (const [collation, encoding, ...fits] of [["Japanese_CI_AS", "Windows-31J", "日本", "ｱｲｳｴ"], ["Chinese_PRC_CI_AS", "GBK", "中国", "€€€€"], ["Korean_Wansung_CI_AS", "EUC-KR", "한국", "€ab"], ["Chinese_Taiwan_Stroke_CI_AS", "Big5", "台灣", "€ab"]] as const) {
+    const db = await sqlserverDatabase("reylo_sqlserver_cast_bytes", undefined, {}, collation);
+    try {
+      const { recordset } = await db.pool.request().query(lengths);
+      assert.ok(recordset.length > 7000, `${encoding} holds ${recordset.length} characters`);
+      assert.deepEqual(recordset.filter(({ n, bytes }: { n: number; bytes: number }) => bytesIn(encoding, String.fromCharCode(n)) !== bytes), [], encoding);
+      const cast = await built(project(db.url), "cast", "select :text::varchar(4) as text");
+      for (const text of fits) {
+        assert.deepEqual(await on(db.pool).run(cast, { text }), { text });
+        await assert.rejects(async () => on(db.pool).run(cast, { text: `${text}a` }), /varchar\(4\), at most 4 bytes; got 5,/);
+      }
     } finally {
       await db.drop();
     }

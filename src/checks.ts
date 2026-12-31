@@ -136,17 +136,25 @@ function sizeOf(type: EngineType, written: string, dialect: Dialect): { most?: n
   return { most: max, exact, unit };
 }
 
-/** Text no longer than its type holds, as the database counts it: in characters (code points), and on SQL Server an `nvarchar` in UTF-16 code units and a `varchar` in bytes, one a character on any code page but UTF-8. */
+/** The bytes a text takes in the encoding its type names: one a character on a code page of single bytes, and on SQL Server's pages of two, two for all but ASCII, Shift JIS's half-width katakana and GBK's euro sign. Any other is UTF-8. */
+export function bytesIn(encoding: string | undefined, v: string): number {
+  if (/^(?:windows-|IBM)/.test(encoding ?? "")) return v.length;
+  if (!/^(?:Windows-31J|GBK|EUC-KR|Big5)$/.test(encoding ?? "")) return utf8Length(v);
+  const two = encoding === "Windows-31J" ? /[^\0-\x7f\uff61-\uff9f]/g : encoding === "GBK" ? /[^\0-\x7f\u20ac]/g : /[^\0-\x7f]/g;
+  return v.length + (v.match(two)?.length ?? 0);
+}
+
+/** Text no longer than its type holds, as the database counts it: in characters (code points), and on SQL Server an `nvarchar` in UTF-16 code units and a `varchar` in bytes. */
 export const checkText: Check = (type, written, v, dialect, fail) => {
   if (typeof v !== "string") return fail(`is ${written}, a string; got ${describe(v)}.`);
   // SQLite's dates, times and UUIDs are text, and the `(3)` of a `timestamp(3)` is its fraction's digits.
   if (dialect === "sqlite" && /^(?:date|time|uuid)/i.test(written)) return v;
   // Postgres writes a "char" past ASCII as its byte in octal.
   if (dialect === "postgres" && type.kind === "string" && type.label === "char" && /^\\[0-3][0-7]{2}$/.test(v)) return v;
-  const { most, unit } = sizeOf(type, written, dialect), single = /^(?:windows-|IBM)/.test((type as { encoding?: string }).encoding ?? "");
+  const { most, unit } = sizeOf(type, written, dialect);
   // No text has more characters than UTF-16 code units.
   if (most === undefined || (unit !== "byte" && v.length <= most)) return v;
-  const held = unit === undefined ? [...v].length : unit === "code_unit" || single ? v.length : utf8Length(v);
+  const held = unit === undefined ? [...v].length : unit === "code_unit" ? v.length : bytesIn((type as { encoding?: string }).encoding, v);
   if (held > most) fail(`is ${written}, at most ${most} ${unit === undefined ? "characters" : unit === "byte" ? "bytes" : "UTF-16 code units"}; got ${held}, which the database would refuse or cut.`);
   return v;
 };
@@ -363,7 +371,7 @@ export const checkClockCast: Check = (_, written, v, __, fail) => {
 // ---------------------------------------------------------------------------------------------
 // Any type
 
-/** A Postgres type as a cast names it: an array type's own name is its element's after a `_`, and any other a domain's. */
+/** A Postgres type by the name a message gives it: an array's is its element's, and that of a type that is one only in its values (`vector`, `bit`) its own. */
 const castName = (t: EngineType): string => (t.kind === "array" && !/^[^_]/.test(bareName(t)) ? `${castName(t.element.type)}[]` : bareName(t) || t.kind);
 
 /**

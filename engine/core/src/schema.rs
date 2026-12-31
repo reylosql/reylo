@@ -88,12 +88,11 @@ fn refusal(ty: &Type, dialect: Dialect) -> Option<String> {
 }
 
 /// Why a document a value of `ty` holds, at any depth, cannot be written as `dialect` writes it
-/// ([`refusal`]), each domain inside a document read as its base ([`Type::renamed`]); none where
-/// every one can.
-pub fn refused(ty: &Type, dialect: Dialect, bases: &impl Fn(&str) -> Option<String>) -> Option<String> {
+/// ([`refusal`]); none where every one can.
+pub fn refused(ty: &Type, dialect: Dialect) -> Option<String> {
     match &ty.kind {
-        Kind::JsonEncoded(document) => refusal(&document.value.ty.clone().renamed(bases), dialect),
-        _ => ty.inner().into_iter().find_map(|part| refused(part, dialect, bases)),
+        Kind::JsonEncoded(document) => refusal(&document.value.ty, dialect),
+        _ => ty.inner().into_iter().find_map(|part| refused(part, dialect)),
     }
 }
 
@@ -234,40 +233,37 @@ mod tests {
     #[test]
     fn a_value_no_writer_writes_is_refused_inside_a_document() {
         use crate::types::{ArrayType, EnumType, EnumValue, StringType};
-        let none = |_: &str| None;
         let inside = |ty: Type| Type::json_of(Slot::non_null(Type::structure(vec![field("v", ty, true)])));
         // SQLite reads a blob as JSONB.
-        let blob = refused(&inside(Type::bytes()), Dialect::Sqlite, &none).unwrap();
+        let blob = refused(&inside(Type::bytes()), Dialect::Sqlite).unwrap();
         assert!(blob.contains("hex(value)") && blob.contains("json(value)"), "{blob}");
-        assert_eq!(refused(&Type::bytes(), Dialect::Sqlite, &none), None);
-        assert_eq!(refused(&inside(Type::string()), Dialect::Sqlite, &none), None);
+        assert_eq!(refused(&Type::bytes(), Dialect::Sqlite), None);
+        assert_eq!(refused(&inside(Type::string()), Dialect::Sqlite), None);
         // An array of documents, and a document inside a document.
-        assert!(refused(&Type::array(Slot::non_null(inside(Type::bytes()))), Dialect::Sqlite, &none).is_some());
-        assert!(refused(&inside(inside(Type::bytes())), Dialect::Sqlite, &none).is_some());
+        assert!(refused(&Type::array(Slot::non_null(inside(Type::bytes()))), Dialect::Sqlite).is_some());
+        assert!(refused(&inside(inside(Type::bytes())), Dialect::Sqlite).is_some());
         // MySQL writes UTF-16 and UTF-32 text as its bytes: a string's, an ENUM's and a SET's.
         let utf16 = Type::new(Kind::String(StringType { encoding: Some("UTF-16".into()), ..StringType::default() }));
         let utf32 = Type::new(Kind::String(StringType { encoding: Some("UTF-32".into()), ..StringType::default() }));
         let labels = Type::new(Kind::Literal(EnumType { ty: Box::new(utf32.clone()), values: vec![EnumValue { value: "x".into(), name: None }] }));
         let set = Type::new(Kind::Array(ArrayType { distinct: true, ..ArrayType::of(Slot::non_null(utf16.clone())) })).named("set");
         for ty in [utf16.clone(), labels, set] {
-            assert!(refused(&inside(ty.clone()), Dialect::Mysql, &none).unwrap().contains("CONVERT("), "{ty:?}");
+            assert!(refused(&inside(ty.clone()), Dialect::Mysql).unwrap().contains("CONVERT("), "{ty:?}");
         }
-        assert_eq!(refused(&inside(Type::string()), Dialect::Mysql, &none), None);
-        assert_eq!(refused(&utf16, Dialect::Mysql, &none), None);
+        assert_eq!(refused(&inside(Type::string()), Dialect::Mysql), None);
+        assert_eq!(refused(&utf16, Dialect::Mysql), None);
         // SQL Server writes no JSON for a CLR type.
         for (name, fix) in [("hierarchyid", "ToString()"), ("geometry", "STAsText()"), ("geography", "STAsText()")] {
-            assert!(refused(&inside(Type::opaque(name)), Dialect::Sqlserver, &none).unwrap().contains(fix), "{name}");
+            assert!(refused(&inside(Type::opaque(name)), Dialect::Sqlserver).unwrap().contains(fix), "{name}");
         }
-        assert_eq!(refused(&inside(Type::opaque("sql_variant")), Dialect::Sqlserver, &none), None);
+        assert_eq!(refused(&inside(Type::opaque("sql_variant")), Dialect::Sqlserver), None);
         // PostGIS writes no GeoJSON for a curve or a polyhedral surface, and writes a TIN and a triangle.
         let geometry = |subtype| Type::new(Kind::Geometry(GeometryType { subtype: Some(subtype), ..GeometryType::default() })).named("public.geometry");
-        assert!(refused(&inside(geometry(GeometrySubtype::Circularstring)), Dialect::Postgres, &none).unwrap().contains("CircularString"));
-        assert!(!refused(&inside(geometry(GeometrySubtype::Polyhedralsurface)), Dialect::Postgres, &none).unwrap().contains("ST_CurveToLine"));
+        assert!(refused(&inside(geometry(GeometrySubtype::Circularstring)), Dialect::Postgres).unwrap().contains("CircularString"));
+        assert!(!refused(&inside(geometry(GeometrySubtype::Polyhedralsurface)), Dialect::Postgres).unwrap().contains("ST_CurveToLine"));
         for subtype in [GeometrySubtype::Point, GeometrySubtype::Tin, GeometrySubtype::Triangle] {
-            assert_eq!(refused(&inside(geometry(subtype)), Dialect::Postgres, &none), None, "{subtype:?}");
+            assert_eq!(refused(&inside(geometry(subtype)), Dialect::Postgres), None, "{subtype:?}");
         }
-        // A domain is read as its base.
-        assert!(refused(&inside(Type::opaque("public.place")), Dialect::Sqlserver, &|n: &str| (n == "public.place").then(|| "geometry".to_string())).is_some());
     }
 
     /// A schema in short reads as a type does in short.

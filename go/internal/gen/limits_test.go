@@ -20,8 +20,7 @@ func TestSeconds(t *testing.T) {
 	}
 }
 
-// TestCodePages holds a varchar to its code page, cast or not, and a cast to ASCII in one of two bytes, which the engine
-// doesn't name and whose texts' length it leaves out.
+// TestCodePages holds a varchar to its code page, cast or not.
 func TestCodePages(t *testing.T) {
 	four := int64(4)
 	for _, c := range []struct {
@@ -30,7 +29,7 @@ func TestCodePages(t *testing.T) {
 	}{
 		{Type{Encoding: "windows-1252", Size: &Size{Unit: "byte", Max: &four}}, `reyloVarChar("q.sql: parameter :V", reyloPagewindows1252, 4, &q.V)`, `reyloTextHeld(4, false, "characters", &q.V)`},
 		{Type{Encoding: "UTF-8", Size: &Size{Unit: "byte", Max: &four}}, `reyloVarCharUTF8("q.sql: parameter :V", 4, &q.V)`, `reyloTextHeld(4, false, "bytes", &q.V)`},
-		{Type{}, `reyloVarCharUnnamed("q.sql: parameter :V", 8000, &q.V)`, `reyloInPage("", reyloTextHeld(4, false, "bytes", &q.V))`},
+		{Type{Encoding: "Windows-31J", Size: &Size{Unit: "byte", Max: &four}}, `reyloVarCharTwoByte("q.sql: parameter :V", reyloPageWindows31J, 4, &q.V)`, `reyloTwoByteHeld(reyloPageWindows31J, 4, &q.V)`},
 	} {
 		c.of.Kind, c.of.Label = "string", "varchar"
 		p := newPkg("db", sqlLib)

@@ -963,7 +963,7 @@ fn a_column_reads_as_declared_in_every_hover_on_postgres() {
 
     let names: Vec<&str> = columns.iter().map(|(c, _)| *c).collect();
     let rows = client.both_hovers(&uri, &kinds, &names);
-    agree(&rows, &[("checked", "a CHECK's list of values narrows a column's text, which the table declares as text"), ("mail", "the engine reads a column of a domain as the domain's base type, which keeps its length")]);
+    agree(&rows, &[("checked", "a CHECK's list of values narrows a column's text, which the table declares as text"), ("mail", "the engine reads a column of a domain as the domain's base type, which keeps its length"), ("mails", "and an array of a domain as one of its base type")]);
 
     let query = format!("select u.id, u.name, p.title, p.published_at\nfrom {users} u\nleft join {posts} p on p.author_id = u.id\nwhere u.id = :id\n");
     client.change(&uri, 2, &query);
