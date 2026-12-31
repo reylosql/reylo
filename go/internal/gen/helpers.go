@@ -2311,9 +2311,9 @@ func reyloVarCharUTF8(parameter string, n int, v *string) reyloParam {
 	return reyloSized("varchar", n, len(*v), *v)
 }
 `},
-	"reyloVarCharUnnamed": {imports: []string{"unicode/utf8"}, needs: []string{"reyloNVarChar"}, src: `// reyloVarCharUnnamed declares text of a column that holds up to n bytes, in a code page of two bytes, as Japanese's,
+	"reyloVarCharTwoByte": {imports: []string{"unicode/utf8"}, needs: []string{"reyloNVarChar"}, src: `// reyloVarCharTwoByte declares text of a column that holds up to n bytes, in a code page of two bytes, as Japanese's,
 // whose characters aren't known here. Text past ASCII goes as an nvarchar, which holds it all.
-func reyloVarCharUnnamed(parameter string, n int, v *string) reyloParam {
+func reyloVarCharTwoByte(parameter string, n int, v *string) reyloParam {
 	if v == nil {
 		return reyloSized("varchar", n, 0, nil)
 	}
