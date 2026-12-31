@@ -147,10 +147,10 @@ impl Driver {
     fn refuses(self, dialect: Dialect) -> Option<&'static str> {
         match (self, dialect) {
             (Driver::TokioPostgres, Dialect::Postgres) | (Driver::Tiberius, Dialect::Sqlserver) => None,
-            (Driver::Sqlx | Driver::TokioPostgres, Dialect::Sqlserver) => Some("sqlx and tokio-postgres have no SQL Server driver: use reylo::tiberius::query! or #[reylo::tiberius::sql]"),
+            (Driver::Sqlx | Driver::TokioPostgres, Dialect::Sqlserver) => Some("SQL Server's queries run on tiberius: write this one with reylo::query! or #[reylo::sql], or generate it with reylo generate:rust-tiberius"),
             (Driver::Sqlx, _) => None,
-            (Driver::TokioPostgres, _) => Some("reylo::tokio_postgres runs Postgres's queries alone: use reylo::sqlx::query! or #[reylo::sqlx::sql]"),
-            (Driver::Tiberius, _) => Some("reylo::tiberius runs SQL Server's queries alone: use reylo::sqlx::query! or #[reylo::sqlx::sql]"),
+            (Driver::TokioPostgres, _) => Some("reylo::tokio_postgres runs Postgres's queries alone: use reylo::query! or #[reylo::sql]"),
+            (Driver::Tiberius, _) => Some("tiberius runs SQL Server's queries alone: generate this one with reylo generate:rust-sqlx"),
         }
     }
 }
@@ -625,7 +625,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         };
         let (shape, borrowed) = types.param(&param.ty, param.nullable, &param.name)?;
         if expression && matches!(shape.innermost().1, types::Leaf::Structured { .. }) {
-            return Err(syn::Error::new(span, format!("use `#[reylo::sqlx::sql]` for the structured parameter `{}` so its input type has a name", param.name)));
+            return Err(syn::Error::new(span, format!("use `#[reylo::sql]` for the structured parameter `{}` so its input type has a name", param.name)));
         }
         let own = params_partial.and_then(|p| p.fields.iter().find(|f| f.name == param.name));
         let check = types.json_check(param, own.is_some());
@@ -1805,7 +1805,7 @@ mod tests {
             "rewritten": { "sql": "select 1", "order": ["events", "one"] }
         });
         let inline = super::expression(super::Dialect::Postgres, super::Options::default(), &analysis, Span::call_site(), &Default::default(), Default::default());
-        assert!(inline.unwrap_err().to_string().contains("use `#[reylo::sqlx::sql]` for the structured parameter `events`"));
+        assert!(inline.unwrap_err().to_string().contains("use `#[reylo::sql]` for the structured parameter `events`"));
         let generated = super::module(super::Dialect::Postgres, super::Options::default(), &analysis, Span::call_site(), &super::Overrides::default(), false)
             .unwrap()
             .tokens

@@ -8,7 +8,7 @@ delete_by_key.sql: none (id: int) -> {  }
 delete_join.sql: none (v: varchar) -> {  }
 delete_limit.sql: none (score: int, n: bigint) -> {  }
 generated_column.sql: many (n: bigint) -> { g: int?, more: bigint | double | decimal? }
-insert_all_types.sql: none (tiny: tinyint?, big: bigint?, ubig: bigint?, price: decimal(10,2)?, f: float?, v: varchar(≤20)?, vb: varbinary(≤8)?, kind: enum('a' | 'b' | 'c')?, day: date?, at: datetime?, ts: datetime?, t: time?, y: year(0..2155)?, doc: json?, bits: bit(boolean[8])?, flag: tinyint(1)) -> {  }
+insert_all_types.sql: none (tiny: tinyint?, big: bigint?, ubig: bigint?, price: decimal(10,2)?, f: float?, v: varchar(≤20)?, vb: varbinary(≤8)?, kind: enum('a' | 'b' | 'c')?, day: date?, at: datetime?, ts: timestamp?, t: time?, y: year(0..2155)?, doc: json?, bits: bit(boolean[8])?, flag: tinyint(1)) -> {  }
 insert_ignore.sql: none (id: int, body: varchar(≤20)) -> {  }
 insert_on_duplicate.sql: none (id: int, body: varchar(≤20), bump: bigint) -> {  }
 insert_select.sql: none (n: int) -> {  }
@@ -72,7 +72,7 @@ param_repeated.sql: many (n: unknown) -> {  } !! reylo3: The parameter :n is var
 param_string_functions.sql: many (a: varchar, b: varchar, c: varchar, d: varchar) -> { c: text?, u: varchar?, l: bigint?, wc: text? }
 param_subquery.sql: one (n: bigint, m: varchar) -> { sub: bigint | double | decimal?, mx: varchar? }
 param_text.sql: many (v: varchar, c: varchar, tx: text, kind: enum('a' | 'b' | 'c'), flags: set{string('x' | 'y' | 'z')}) -> { id: int }
-param_time.sql: many (day: date, at: datetime, ts: datetime, t: time) -> { id: int }
+param_time.sql: many (day: date, at: datetime, ts: timestamp, t: time) -> { id: int }
 param_times_decimal.sql: many (qty: decimal) -> { total: bigint | double | decimal? }
 param_times_float.sql: many (x: double) -> { scaled: bigint | double | decimal? }
 param_union.sql: many (a: varchar) -> { x: varchar? }
@@ -85,8 +85,16 @@ signed_plus_unsigned.sql: many () -> { mixed: bigint?, past: bigint?, under: big
 string_functions.sql: many () -> { u: varchar?, c: varchar?, l: bigint?, cl: bigint?, sub: varchar?, h: varchar?, uh: varbinary?, bc: varbinary?, lv: varbinary?, r: varchar?, lk: boolean?, sc: bigint | int?, a: bigint | int?, bn: varchar?, fm: varchar?, ia: bigint?, id: varchar?, b64: varchar?, fb: varbinary?, cv: varchar?, z: varbinary?, ch: varbinary?, chu: varchar?, q: varchar?, ws: varbinary?, enc: varbinary? }
 sums.sql: one () -> { s: decimal?, a: decimal?, sp: decimal?, sf: double?, sd: double?, mx: int | bigint?, mn: varchar?, c: bigint, st: decimal?, ad: double?, sb: decimal? }
 text_columns.sql: many () -> { c: char(≤5)?, v: varchar(≤20)?, tt: text(≤255 bytes, UTF-8)?, tx: text(≤65535 bytes, UTF-8)?, mt: text(≤16777215 bytes, UTF-8)?, lt: text(≤4294967295 bytes, UTF-8)?, kind: enum('a' | 'b' | 'c')?, flags: set{string('x' | 'y' | 'z')}? }
+text_from_enum_filter.sql: none (p: enum('a' | 'b' | 'c')) -> {  }
 time_columns.sql: many () -> { day: date?, at: datetime?, at6: datetime?, ts: timestamp?, t: time?, y: year(0..2155)? }
 time_functions.sql: many () -> { n: datetime, cd: date, ct: time, y: year?, m: bigint | int?, d: date?, t: time?, u: bigint?, tomorrow: date?, later: datetime?, dd: bigint | int?, td: time?, fmt: varchar?, parsed: date?, fu: datetime?, tsd: bigint?, ex: bigint | int?, ld: date?, md: date?, stt: time?, ut: datetime }
+timestamp_and_datetime.sql: none (p: datetime?) -> {  }
+timestamp_and_datetime_values.sql: none (p: datetime?) -> {  }
+timestamp_between.sql: many (a: timestamp, b: timestamp, c: timestamp) -> { id: int }
+timestamp_cast.sql: many (p: bigint) -> { id: int }
+timestamp_insert_select.sql: none (p: timestamp?) -> {  }
+timestamp_or_datetime.sql: many (p: datetime) -> { id: int }
+timestamp_projection.sql: many (p: timestamp) -> { id: int, recent: boolean? }
 union_int_string.sql: many () -> { a: varchar? }
 union_types.sql: many () -> { a: decimal?, b: varchar?, c: datetime? }
 unsigned_overflow.sql: many () -> { past: bigint?, under: bigint | int? }

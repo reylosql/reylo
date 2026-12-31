@@ -13,7 +13,8 @@
 //! each query's module names it as its own (`get_user::Mood`), so every query's value of it is one
 //! type.
 
-use crate::packages::{cargo_metadata, crate_options, package_dir, PackageOptions, TargetFeatures};
+use crate::packages::{crate_options, package_dir, PackageOptions, TargetFeatures};
+use reylo_engine::project::manifest::cargo_metadata;
 use crate::{analysis, files, Driver, SharedEnum};
 use proc_macro2::{Span, TokenStream, TokenTree};
 use quote::quote;
@@ -110,7 +111,7 @@ pub fn rust_tokio_postgres() -> Generator {
     Generator { driver: Driver::TokioPostgres, ..Generator::default() }
 }
 
-/// The modules of tiberius queries, as `#[reylo::tiberius::sql]` writes them.
+/// The modules of tiberius queries, as `#[reylo::sql]` writes them.
 pub fn rust_tiberius() -> Generator {
     Generator { driver: Driver::Tiberius, ..Generator::default() }
 }

@@ -124,6 +124,9 @@ DATABASE_URL="$server/rust_tokio" cargo run -q -p demo-tokio-postgres --features
 # With sqlx on too, whose queries the crate has beside these.
 DATABASE_URL="$server/rust_tokio" cargo run -q -p demo-tokio-postgres --features live,both
 echo '::endgroup::'
+echo '::group::the driver each kind of crate runs on'
+DATABASE_URL="$server/rust_tokio" "$(dirname "$0")/rust-drivers-check.sh"
+echo '::endgroup::'
 if [ -n "${SQLSERVER_CONTAINER:-}" ]; then
   echo '::group::demo-tiberius, on SQL Server'
   sqlserver=${REYLO_TEST_SQLSERVER:?REYLO_TEST_SQLSERVER names the SQL Server server}
@@ -278,7 +281,7 @@ jq -es '
   [.[] | select(.reason == "compiler-message") | .message | select(.level == "error")] as $errors |
   any($errors[]; .message | contains("Named and positional parameters cannot be mixed")) and
   any($errors[]; .message | contains("could not determine data type of parameter $2")) and
-  any($errors[]; .message | contains("use `#[reylo::sqlx::sql]` for the structured parameter `ids`")) and
+  any($errors[]; .message | contains("use `#[reylo::sql]` for the structured parameter `ids`")) and
   any($errors[]; .message | contains("The parameter :addrs is a row value of public.mailing_address[], which Postgres reads by position") and contains("from :input::row(addrs public.mailing_address[]) as input")) and
   any($errors[]; .message | contains("use a simple placeholder such as `:id` and pass `id = user.id`")) and
   any($errors[]; .message | contains("use a simple placeholder such as `:id` and set `id: user.id` in `Query`")) and

@@ -1,14 +1,14 @@
 # Reylo for Rust
 
-Write one-shot queries inline with `reylo::sqlx::query!`, or attach `#[reylo::sqlx::sql]` to a module for named, reusable query types:
+Write one-shot queries inline with `reylo::query!`, or attach `#[reylo::sql]` to a module for named, reusable query types:
 
 ```rust
 let id: i32 = 1;
-let user = reylo::sqlx::query!("select name from users where id = $1", id)
+let user = reylo::query!("select name from users where id = $1", id)
     .run(&pool)
     .await?;
 
-#[reylo::sqlx::sql("select id, name, nickname from users where id = :id")]
+#[reylo::sql("select id, name, nickname from users where id = :id")]
 pub mod get_user {
     impl Row {
         pub fn display_name(&self) -> &str {
@@ -24,7 +24,7 @@ pub async fn find(pool: &sqlx::PgPool, id: i32) -> sqlx::Result<Option<get_user:
 }
 ```
 
-Both macros share the same compile-time analysis, offline cache (`reylo/.cache/`), and sqlx execution (pool, connection, or transaction). `reylo::tokio_postgres::query!` and `#[reylo::tokio_postgres::sql]` are the same two on tokio-postgres (a client or a transaction).
+Both macros share one compile-time analysis and one offline cache (`reylo/.cache/`), and run on the driver the crate depends on: sqlx (a pool, connection, or transaction) or, on Postgres, tokio-postgres (a client or a transaction), and on SQL Server, tiberius. The macro reads which of Postgres's two off the crate's own manifest where the build has both on (`engine/native/src/project/manifest.rs`), and a crate with both names one, as `reylo::sqlx::query!` or `reylo::tokio_postgres::query!`. `.github/scripts/rust-drivers-check.sh` builds a crate for each way to depend on one.
 
 The module holds:
 
@@ -35,7 +35,7 @@ The module holds:
 - A struct for each JSON object the statement builds and each unnamed row a Postgres array holds, named after its column, which is singular for a list's elements (`posts` holds `Post`s) unless another item has that name.
 - Whatever the crate writes inside the braces, which sees the items of the module around it. A `pub struct Row { … }` with some of the row's fields gives those fields the crate's types: an enum of the crate's own for a column of a database enum, matched variant by variant (one it lacks, or one beyond the database's values, fails to compile), and any other type through `Into`. A `pub struct Params { … }` does the same for parameters, and `pub use crate::jobs::QueryJob as Row;` makes the crate's struct the whole row, an enum field through `reylo::Enum::cast`.
 
-`reylo::migrate!()` compiles the project's migrations into the crate, with their lock and `reylo/schema.sql` (the `migrate` feature, a default one): `.run(&pool)` runs `reylo migrate deploy` with them on the pool's database and returns the names it ran, and `.status(&pool)` runs `reylo migrate status`. Both are the command's own code (`reylo-migrate` without its `cli` feature, so without the command line's clients, shadow databases or diff engine), over one connection of the pool's (`rust/reylo/src/migrate/on_sqlx.rs`), or with `reylo::tokio_postgres::migrate!()` over the app's own tokio-postgres client (`on_tokio.rs`), and `rust/reylo/tests/migrate.rs` holds each against the command line on the same database.
+`reylo::migrate!()` compiles the project's migrations into the crate, with their lock and `reylo/schema.sql` (the `migrate` feature, a default one): `.run(&pool)` runs `reylo migrate deploy` with them on the pool's database and returns the names it ran, and `.status(&pool)` runs `reylo migrate status`. Both are the command's own code (`reylo-migrate` without its `cli` feature, so without the command line's clients, shadow databases or diff engine), over one connection of the pool's (`rust/reylo/src/migrate/on_sqlx.rs`), or over the app's own tokio-postgres client (`on_tokio.rs`), and `rust/reylo/tests/migrate.rs` holds each against the command line on the same database.
 
 `#[reylo::reflect("public.mood")]` on an enum of the crate's own, or `#[reylo::reflect("posts.status")]` for a column a `CHECK` or a MySQL `ENUM` lists values for (the database says which a name is; a name that is both is the type, and the column is written with its schema), checks its variants against the database's values, fills in an empty one, and implements `reylo::Enum` and sqlx's `Type`, `Encode` and `Decode` for it. In a file `reylo generate:rust-sqlx --out` or `reylo-build` writes, each Postgres enum type is declared once, in `enums`, in a module named after its schema (`queries::enums::public::Mood`, the public schema's also at the top, `queries::Mood`), which each query's module names as its own.
 
@@ -43,7 +43,7 @@ A misspelt, missing or mistyped parameter is Rust's own error on the struct lite
 
 | Crate | What it is |
 | --- | --- |
-| `reylo-macros` | Procedural macros for `reylo`: inline `reylo::sqlx::query!`, `#[reylo::sqlx::sql]` query modules (`reylo::query!` and `#[reylo::sql]` are the same two), `#[reylo::reflect]` enums, and `reylo::migrate!()` |
+| `reylo-macros` | Procedural macros for `reylo`: inline `reylo::query!`, `#[reylo::sql]` query modules, `#[reylo::reflect]` enums, and `reylo::migrate!()` |
 | `reylo` | The run time, which a crate depends on: the macro, `Exact`, and the crates the expansion names. Its features `sqlx_0_9` (the default) and `sqlx_0_8` name the sqlx it runs on, `tokio_postgres_0_7` turns on tokio-postgres beside it or in its place, and `tiberius_0_13` tiberius, with SQL Server's engine and client; `postgres` (the default), `mysql` and `sqlite` turn on sqlx's drivers and, with `macros`, the macro's engine and client for each, so a crate builds only its database's (SQLite on sqlx 0.9 alone); `macros` (a default) `reylo::sqlx::query!`, `#[reylo::sqlx::sql]`, and `#[reylo::reflect]`, without which a crate compiling modules generated separately by `reylo generate:rust-sqlx` skips building the analysis engine and its compile-time database clients (a `build.rs` using `reylo-build` still compiles the engine as a build dependency); `migrate` (a default) `reylo::migrate!()`, which reads the project file and none of the databases; `jiff`, `time`, and `chrono` the Rust types of dates (jiff's where it is on, then chrono's, then time's; jiff's values are read and bound as time's, so `jiff` enables time's codecs internally as `_time`, `rust/reylo/src/jiff_codec.rs`), and `uuid`, `rust_decimal`, and `bigdecimal` those of uuids and decimals, each with its serde support; `ipnetwork` or `ipnet` (ipnetwork's where both are on, as sqlx prefers it), `mac_address` and `bit-vec` those of `inet` and `cidr`, `macaddr`, and `bit` and `varbit`, with serde support for ipnet's and mac_address's, the two whose version is the same on both sqlx versions, and a cidr parameter declared a cidr (`rust/reylo/src/network.rs`), since the server zeroes the host bits of an inet cast to one; and `pgvector` pgvector's `vector` and `halfvec` as the crate's own `pgvector::Vector` and `pgvector::HalfVector`, of whatever version from 0.4 on it depends on, read and bound through reylo's own codec (`rust/reylo/src/vector.rs`) on the sqlx the queries run on, so reylo depends on no version of the `pgvector` crate. On sqlx 0.8 the crate turns on sqlx's own `json`, `chrono`, `time` (for `jiff` too), and `uuid`, which reylo leaves alone there, since each names sqlx 0.8's SQLite driver |
 | `reylo-build` | A statement's analysis as its module's items, which the macro expands to; the analysis itself, from the database or `reylo/.cache/` (`analyze`); the generator `reylo generate:rust-sqlx`, `reylo generate:rust-tokio-postgres` and `reylo generate:rust-tiberius` run, which writes the modules to files (`generate`); and that generator for a build script: `reylo_build::rust_sqlx().input("src/queries").run()` writes every module into one file in `OUT_DIR`, and `rust_tokio_postgres()` and `rust_tiberius()` do for the other drivers. Its public API is those three and the builder each returns, and every other item is `#[doc(hidden)]`. Its default features, `generate` and `postgres`, are a build script's; `mysql`, `sqlite` and `sqlserver` add those databases |
 | `demo-reylo` | Statements on Postgres: a left join, `count(*)`, `coalesce`, a key lookup, built JSON, an array, an enum, a timestamptz, a uuid, a numeric and an interval; an enum parameter, an array parameter; the geometric types, hstore, `void`, pgvector's `vector` and `halfvec`, `inet`, `cidr` (a parameter with host bits refused), `macaddr`, `bit` and `varbit`; rows held in a struct of the crate's own and serialized; a write; a CHECK-listed column; the crate's own enum for a column and a parameter, and its struct as a whole row with a `reflect` enum; `.cast()`, from a list the statement names into a column's longer list and into a Postgres enum type too, and between two enums of a column a `CHECK` lists 200 values for; `.stream()` and `SQL` |

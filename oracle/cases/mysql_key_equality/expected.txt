@@ -177,11 +177,11 @@ time_micro_scan.sql: at_most_one (t: time) -> { t6: time }
 time_number.sql: at_most_one () -> { t: time }
 time_param.sql: at_most_one (t: time) -> { t: time }
 time_scan.sql: at_most_one (t: time) -> { t: time }
-timestamp_in_composite.sql: many (tenant: int, at: datetime) -> { tenant: int, at: timestamp }
-timestamp_in_composite_scan.sql: many (tenant: int, at: datetime) -> { tenant: int, at: timestamp }
-timestamp_invisible_key.sql: many (at: datetime) -> { id: int, at: timestamp }
-timestamp_param.sql: many (ts: datetime) -> { ts: timestamp }
-timestamp_param_scan.sql: many (ts: datetime) -> { ts: timestamp }
+timestamp_in_composite.sql: many (tenant: int, at: timestamp) -> { tenant: int, at: timestamp }
+timestamp_in_composite_scan.sql: many (tenant: int, at: timestamp) -> { tenant: int, at: timestamp }
+timestamp_invisible_key.sql: many (at: timestamp) -> { id: int, at: timestamp }
+timestamp_param.sql: many (ts: timestamp) -> { ts: timestamp }
+timestamp_param_scan.sql: many (ts: timestamp) -> { ts: timestamp }
 timestamp_string.sql: many () -> { ts: timestamp }
 timestamp_string_scan.sql: many () -> { ts: timestamp }
 varbinary_literal.sql: at_most_one () -> { raw: varbinary(≤8) }

@@ -74,11 +74,10 @@ default = ["sqlx_0_9", "postgres", "macros", "migrate"]
 sqlx_0_9 = ["dep:sqlx", "_sqlx"]
 sqlx_0_8 = ["dep:sqlx08", "_sqlx", "reylo-macros?/sqlx_0_8"]
 _sqlx = ["reylo-macros?/sqlx"]
-# tokio-postgres 0.7, for Postgres alone: in place of sqlx, or beside it, since its queries are written
-# with macros of its own, `reylo::tokio_postgres::query!` and `#[reylo::tokio_postgres::sql]`.
+# tokio-postgres 0.7, for Postgres alone: in place of sqlx, or beside it, where a query names its driver, as
+# `reylo::tokio_postgres::query!`.
 tokio_postgres_0_7 = ["dep:tokio-postgres", "reylo-macros?/tokio_postgres"]
-# tiberius 0.13, for SQL Server alone, with macros of its own too: `reylo::tiberius::query!` and
-# `#[reylo::tiberius::sql]`.
+# tiberius 0.13, for SQL Server alone, whose queries run on no other driver.
 tiberius_0_13 = ["dep:tiberius", "dep:encoding_rs", "reylo-macros?/tiberius"]
 # `reylo::query!`, `#[reylo::sql]` and `#[reylo::reflect]`, which type a statement as the crate
 # compiles: each database's feature builds its engine and client into them.
