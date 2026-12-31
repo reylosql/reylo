@@ -332,6 +332,7 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     };
     let targets = found.and_then(|f| result_targets(f.statement));
     let mut analysis = Analysis {
+        foreign_key_writes: false,
         kind,
         comment: None,
         params,

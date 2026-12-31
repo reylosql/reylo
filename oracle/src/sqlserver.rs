@@ -171,7 +171,7 @@ pub async fn mutate(case: &Path, server: &mut Server, timeout_ms: u64, mutations
 
 async fn analyze(conn: &mut Conn, sql: &str) -> Result<Value, String> {
     let analysis = reylo_engine::clients::tiberius::analyze(conn, sql, &mut AnswerCache::default()).await.map_err(|e| e.to_string())?;
-    serde_json::to_value(&analysis).map_err(|e| e.to_string())
+    crate::wire(&analysis)
 }
 
 /// What a SQL Server session sets that changes how it reads and prints a date, and that no

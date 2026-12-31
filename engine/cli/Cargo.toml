@@ -11,7 +11,7 @@ homepage.workspace = true
 readme = "README.md"
 keywords = ["sql", "migrations", "postgres", "mysql", "sqlite"]
 categories = ["database", "command-line-utilities"]
-description = "One program for every database Reylo reads: the analysis engine each language's frontend talks to over standard input and output (reylo engine <database>), each statement's type descriptor on the command line (reylo analyze), and the migrations (reylo migrate, reylo db, reylo run), and the Rust modules of each query (reylo generate)."
+description = "One program for every database Reylo reads: the analysis engine each language's frontend talks to over standard input and output (reylo engine <database>), each statement's type descriptor on the command line (reylo analyze), and the migrations (reylo migrate, reylo db, reylo sql), and the Rust modules of each query (reylo generate)."
 
 [[bin]]
 name = "reylo"

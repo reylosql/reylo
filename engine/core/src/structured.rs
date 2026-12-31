@@ -2026,7 +2026,7 @@ const PROBE: &str = "SELECT * FROM ";
 /// What the analysis keeps of a structured parameter in insert position beside its type: the
 /// lists of the rewritten statement that the run time writes again for a call that leaves keys
 /// out, as offsets into it.
-#[derive(Debug, Clone, Serialize, PartialEq)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Info {
     pub name: String,
     pub lists: Vec<List>,

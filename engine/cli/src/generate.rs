@@ -22,7 +22,7 @@ use std::collections::{BTreeMap, HashMap, HashSet};
 use std::path::{Path, PathBuf};
 use std::time::{Duration, SystemTime};
 
-const ANALYSES: u32 = 3;
+pub(crate) const ANALYSES: u32 = 3;
 const SCHEMA_TTL: Duration = Duration::from_secs(5);
 
 pub(crate) const USAGE: &str = "Usage: reylo generate:typescript <file.sql | directory | 'glob'> ...
@@ -727,6 +727,12 @@ fn offline_any_dialect(cache_dir: &Path, sql: &str, named: Option<Dialect>) -> O
             let (typed, at) = rank(entry);
             (typed, Some(*dialect) == named, at)
         })
+}
+
+/// The entry `reylo/.cache/`, the directory `cache`, keeps the statement `sql`'s analysis from `database` in.
+pub(crate) fn entry_file(cache: &Path, database: &crate::analyze::Database, sql: &str) -> PathBuf {
+    let server = cache_server_id(database.dialect, database.url(), &database.base);
+    cache.join("queries").join(format!("{}-{}.json", statement_key(database.dialect, sql), &sha256_hex(&server)[..16]))
 }
 
 fn cache_server_id(dialect: Dialect, url: &str, base: &Path) -> String {

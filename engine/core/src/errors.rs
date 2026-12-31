@@ -8,13 +8,13 @@
 //! and an error about a constraint names one of the constraints the statement writes through. A
 //! statement that is not closed is not narrowed: a trigger may raise any code with any name.
 
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 use std::collections::BTreeMap;
 
 /// By the error's code (Postgres's SQLSTATE, MySQL's error name, SQLite's result code's name), each
 /// field the error names and the names it may hold, sorted. A code with no entry may still be
 /// raised, with names the type does not narrow.
-#[derive(Debug, Clone, Default, Serialize, PartialEq)]
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
 #[serde(transparent)]
 pub struct Errors(pub BTreeMap<String, BTreeMap<String, Vec<String>>>);
 

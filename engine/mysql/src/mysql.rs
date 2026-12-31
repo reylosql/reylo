@@ -459,6 +459,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         // What it does, by its first keywords and its tree.
         let capabilities = crate::capabilities::command(&rewritten.sql, dialect.options());
         return Some(Analysis {
+            foreign_key_writes: false,
             kind: Some(StatementKind::of(&kind)),
             comment: None,
             params,
@@ -736,6 +737,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     let locks = read_does.as_ref().map(|read| read.locks);
     let rewritten = vectors_as_text(rewritten, &raw);
     let mut analysis = Analysis {
+        foreign_key_writes: false,
         kind,
         comment: None,
         params,

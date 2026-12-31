@@ -562,7 +562,7 @@ export const RENAMES: Script = [
 
 /** With no schema.sql: DDL run on the database, the migration written from what it changed (`#edit` fills the editor above), and the migration recorded as run. */
 const SCHEMALESS: Script = [
-  "$ reylo run 'alter table users add column bio text'",
+  "$ reylo sql 'alter table users add column bio text'",
   '✓ alter table users add column bio text',
   '$ reylo migrate new add_bio',
   '✓ Wrote reylo/migrations/20261104140347_add_bio.sql',

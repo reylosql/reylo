@@ -723,7 +723,7 @@ pub(crate) async fn same_under_other_settings(client: &Client, case: &str, analy
 
 pub(crate) async fn analyze_postgres(client: &Client, sql: &str) -> Result<Value, String> {
     let analysis = reylo_engine::clients::tokio_postgres::analyze(client, sql, &mut AnswerCache::default()).await.map_err(|e| e.to_string())?;
-    serde_json::to_value(&analysis).map_err(|e| e.to_string())
+    wire(&analysis)
 }
 
 fn pg_message(e: &tokio_postgres::Error) -> String {
@@ -1179,7 +1179,7 @@ fn sql_tokens(sql: &str) -> Vec<(usize, usize, bool)> {
 
 pub(crate) fn analyze_sqlite(db: &rusqlite::Connection, sql: &str) -> Result<Value, String> {
     let analysis = reylo_engine::clients::rusqlite::analyze(db, sql, &mut AnswerCache::default()).map_err(|e| e.to_string())?;
-    serde_json::to_value(&analysis).map_err(|e| e.to_string())
+    wire(&analysis)
 }
 
 // ---------------------------------------------------------------------------------------------
@@ -1437,6 +1437,17 @@ fn line(analysis: &Value) -> String {
         out.push_str(&format!(" !! reylo{}: {}", d["code"], d["message"].as_str().unwrap_or("")));
     }
     out
+}
+
+/// The analysis as JSON, held to the round trip `reylo/.cache/` takes it through: what reads back
+/// from it writes the same JSON.
+pub(crate) fn wire(analysis: &reylo_engine_core::api::Analysis) -> Result<Value, String> {
+    let value = serde_json::to_value(analysis).map_err(|e| e.to_string())?;
+    let back: reylo_engine_core::api::Analysis = serde_json::from_value(value.clone()).map_err(|e| format!("the analysis doesn't read back from its JSON: {e}"))?;
+    if serde_json::to_value(&back).map_err(|e| e.to_string())? != value {
+        return Err("the analysis reads back from its JSON as another".into());
+    }
+    Ok(value)
 }
 
 /// A type in one short line ([`Type::short`]), then the comments its fields carry (`/* a.b: '…' */`),

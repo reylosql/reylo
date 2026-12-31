@@ -13,9 +13,9 @@ impl Project {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("q")).unwrap();
         std::fs::write(dir.join(".reylo.yaml"), "direct_url: sqlite:./app.db\n").unwrap();
-        // An empty file is an empty SQLite database, which `reylo run` writes to.
+        // An empty file is an empty SQLite database, which `reylo sql` writes to.
         std::fs::write(dir.join("app.db"), "").unwrap();
-        let made = Command::new(env!("CARGO_BIN_EXE_reylo")).args(["run", "create table users (id integer primary key, name text not null)"]).current_dir(&dir).env_remove("DATABASE_URL").output().unwrap();
+        let made = Command::new(env!("CARGO_BIN_EXE_reylo")).args(["sql", "create table users (id integer primary key, name text not null)"]).current_dir(&dir).env_remove("DATABASE_URL").output().unwrap();
         assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
         for n in 0..3 {
             std::fs::write(dir.join(format!("q/q{n}.sql")), "select id, name from users where id = :id\n").unwrap();
@@ -40,7 +40,7 @@ impl Drop for Project {
 #[test]
 fn a_command_whose_output_has_no_reader_exits_with_0() {
     let project = Project::new();
-    for args in [&["analyze", "q"][..], &["analyze", "q", "--format", "yaml"], &["analyze", "q", "--format", "typescript"], &["lint", "q"], &["run", "select * from users", "--format", "jsonl"], &["--help"], &["--version"], &["migrate", "--help"], &["analyze", "--help"], &["agent", "docs"], &["agent", "docs", "--page", "/docs/postgres"], &["agent", "skill", "reylo"]] {
+    for args in [&["analyze", "q"][..], &["analyze", "q", "--format", "yaml"], &["analyze", "q", "--format", "typescript"], &["lint", "q"], &["sql", "select * from users", "--format", "jsonl"], &["--help"], &["--version"], &["migrate", "--help"], &["analyze", "--help"], &["agent", "docs"], &["agent", "docs", "--page", "/docs/postgres"], &["agent", "skill", "reylo"]] {
         let out = project.unread(args);
         let stderr = String::from_utf8_lossy(&out.stderr);
         assert!(out.status.success() && !stderr.contains("panicked"), "reylo {}: {:?}\n{stderr}", args.join(" "), out.status);
@@ -54,8 +54,8 @@ fn a_command_whose_output_has_no_reader_exits_with_0() {
 fn rows_that_cannot_be_written_fail_the_command() {
     let project = Project::new();
     let full = std::fs::OpenOptions::new().write(true).open("/dev/full").unwrap();
-    let out = Command::new(env!("CARGO_BIN_EXE_reylo")).args(["run", "--format", "json", "select 1 as a"]).current_dir(&project.0).env_remove("DATABASE_URL").env_remove("REYLO_CONFIG").stdout(full).output().unwrap();
+    let out = Command::new(env!("CARGO_BIN_EXE_reylo")).args(["sql", "--format", "json", "select 1 as a"]).current_dir(&project.0).env_remove("DATABASE_URL").env_remove("REYLO_CONFIG").stdout(full).output().unwrap();
     let stderr = String::from_utf8_lossy(&out.stderr);
     assert_eq!(out.status.code(), Some(1), "{stderr}");
-    assert!(stderr.contains("reylo run: can't write to standard output"), "{stderr}");
+    assert!(stderr.contains("reylo sql: can't write to standard output"), "{stderr}");
 }

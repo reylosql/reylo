@@ -53,7 +53,7 @@
 
 use crate::dialect::Dialect;
 use crate::lexical::{Dollar, Rules};
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// One placeholder occurrence, by byte offsets in the original text.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize)]
@@ -66,7 +66,7 @@ pub struct Placeholder {
     pub end: usize,
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "lowercase")]
 pub enum Style {
     None,
@@ -126,7 +126,7 @@ pub enum Target {
 /// One bare driver placeholder token in [`Rewritten::sql`]: byte offsets `(start, end)` of the
 /// token itself (`$1`, `?`, `?1`, `@p_1`, `{id:Int64}`), never including surrounding casts or
 /// wrappers, together with the parameter's name (`Placeholder::name`).
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Token {
     pub start: usize,
     pub end: usize,
@@ -134,7 +134,7 @@ pub struct Token {
 }
 
 /// A rewritten statement plus the map back to the author's text.
-#[derive(Debug, Clone, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Rewritten {
     pub sql: String,
     /// The binding order: for `?` one entry per occurrence, for `$n` and `?n` one per distinct name.
@@ -143,12 +143,12 @@ pub struct Rewritten {
     pub spans: Vec<(usize, usize, usize, usize)>,
     /// Per placeholder in text order: exact byte offsets of the bare driver token in `sql`, kept
     /// narrow even when `spans` is widened around casts, `to_vector(?)`, or `::rows` expansions.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tokens: Vec<Token>,
     /// Text the rewrite adds that the original does not hold, in text order: `(original offset,
     /// rewritten start, rewritten end)`, as the space written between a name and the placeholder
     /// right after it.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub inserted: Vec<(usize, usize, usize)>,
 }
 
@@ -442,7 +442,7 @@ fn digits_end(b: &[u8], start: usize) -> usize {
 
 /// How a MySQL session reads strings, by its `sql_mode`. The default is the server's default
 /// mode, which is also how the MySQL parser reads them by default.
-#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct MysqlText {
     /// A backslash in a string escapes the character after it (`'it\'s'`), unless the mode has

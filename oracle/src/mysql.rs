@@ -328,7 +328,7 @@ async fn same_under_other_settings(server: &Server, db: &str, mode: Option<&str>
 /// The engine's replay with every need answered on `conn`, in as many rounds as the loader gives it.
 async fn analyze(conn: &mut Conn, sql: &str) -> Result<Value, String> {
     let analysis = reylo_engine::clients::mysql_async::analyze(conn, sql, &mut AnswerCache::default()).await.map_err(|e| e.to_string())?;
-    serde_json::to_value(&analysis).map_err(|e| e.to_string())
+    crate::wire(&analysis)
 }
 
 fn backticked(name: &str) -> String {

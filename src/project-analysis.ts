@@ -1,0 +1,251 @@
+// What `reylo run` hands a script on standard input: a project's schema and queries, analyzed. Types
+// alone, which the package's root exports, so that they reach nothing a project may lack, as Node's.
+import type { Dialect, StatementDescriptor, Type } from "../spec/index.ts";
+
+/**
+ * A project's schema and every query, analyzed: what `reylo run` hands a script on standard input, as
+ * one JSON object.
+ */
+export interface Analysis {
+  /** The version of Reylo that made it. */
+  version: string;
+  /** Database dialect and server version (RTD `Dialect`). */
+  dialect: Dialect;
+  /** Absolute path to the project root (directory of `.reylo.yaml` / `package.json`). */
+  root: string;
+  /** Present and true when paths or globs given on the command line chose the queries. */
+  scoped?: true;
+  /** Database schema descriptor. */
+  schema: SchemaDescriptor;
+  /** Analyzed `.sql` query files, sorted deterministically by `file`. */
+  queries: QueryEntry[];
+}
+
+/** One analyzed `.sql` query file passed to a generator. */
+export interface QueryEntry {
+  /** Path relative to `root`, with forward slashes (e.g. "src/queries/get_user.sql"). */
+  file: string;
+  /** Raw `.sql` file text as written on disk. */
+  raw: string;
+  /** Full RTD `StatementDescriptor` (same shape as `reylo analyze --format json`). */
+  descriptor: StatementDescriptor;
+  /** `descriptor.sql` cut at each bare driver token (never a cast or wrapper); `strings.length === slots.length + 1`, empty strings kept. */
+  text: QueryText;
+  /** How a database driver binds parameter values for `descriptor.sql`. */
+  bind: QueryBind;
+  /** MySQL only: session quoting flags required for `text.slots` to match placeholders. */
+  sql_mode?: MysqlSqlMode;
+}
+
+/** `descriptor.sql` split into alternating SQL literal strings and bare driver placeholder tokens. */
+export interface QueryText {
+  strings: string[];
+  slots: SqlSlot[];
+}
+
+/** One bare driver placeholder occurrence in `descriptor.sql`. */
+export interface SqlSlot {
+  /** 0-based index into `descriptor.params`. */
+  index: number;
+  /** Bare driver placeholder token in `descriptor.sql` (`"$1"`, `"?"`, `"@p_1"`, `"{id:Int64}"`). */
+  token: string;
+  /** Bind-by-name key when `bind.by === "name"` (`"p_1"` on SQL Server, `"id"` on ClickHouse). */
+  key?: string;
+  /** ClickHouse native parameter type inside `{name:Type}` (e.g. `"Int64"`). */
+  native_type?: string;
+}
+
+/** How a database driver takes parameter values for `descriptor.sql`. */
+export type QueryBind =
+  | { by: "position"; order: number[] }
+  | { by: "name" };
+
+/** MySQL session quoting flags required for `text.slots` to match placeholders. */
+export interface MysqlSqlMode {
+  backslash_escapes: boolean;
+  ansi_quotes: boolean;
+}
+
+/** Structured database schema descriptor using RTD `Type` on every column. */
+export interface SchemaDescriptor {
+  dialect: Dialect;
+  /** Active default namespace (e.g. connection's current schema on Postgres/SQL Server, active database on MySQL/ClickHouse, `"main"` on SQLite). */
+  default_schema?: string;
+  /** Application schemas present in the database (Postgres, SQL Server). */
+  schemas?: string[];
+  /** Installed extensions, excluding `plpgsql` (Postgres). */
+  extensions?: string[];
+  /** Default database character set (MySQL). */
+  charset?: string;
+  /** Default database collation (MySQL). */
+  collation?: string;
+  /** Tables and views, sorted deterministically by `(schema, name)`. */
+  tables: SchemaTable[];
+  /** Named user-defined types (Postgres enums, domains, composites, ranges). */
+  types?: SchemaNamedType[];
+  /** Stored functions and procedures (Postgres, MySQL). */
+  routines?: SchemaRoutine[];
+}
+
+/** Qualified table reference (e.g. Postgres `partition_of` parent relation). */
+export interface TableRef {
+  schema?: string;
+  table: string;
+}
+
+export type TableKind = "table" | "view" | "materialized_view" | "foreign_table";
+
+export interface SchemaTable {
+  /** Namespace where the dialect has schemas (e.g. "public" on Postgres, "dbo" on SQL Server). */
+  schema?: string;
+  name: string;
+  kind: TableKind;
+  comment?: string;
+  /** Columns in ordinal position order. */
+  columns: SchemaColumn[];
+  primary_key?: PrimaryKey;
+  unique?: UniqueConstraint[];
+  foreign_keys?: ForeignKey[];
+  indexes?: Index[];
+  /** Raw CHECK expressions (enforced type narrowings are already folded into `column.type`). */
+  checks?: CheckConstraint[];
+  /** Triggers attached to this table or view (Postgres, MySQL, SQLite, SQL Server). */
+  triggers?: SchemaTrigger[];
+  /** Row-level security policies attached to this table (Postgres). */
+  policies?: SchemaPolicy[];
+  /** Row-level security enabled on this table (Postgres). */
+  rls?: true;
+  /** Parent partitioned table when this table is a declarative partition (Postgres). */
+  partition_of?: TableRef;
+  /** Storage engine (MySQL e.g. `"InnoDB"`, ClickHouse e.g. `"MergeTree"`). */
+  engine?: string;
+  /** Table default collation (MySQL). */
+  collation?: string;
+  /** Created with `STRICT` (SQLite). */
+  strict?: true;
+  /** Created with `WITHOUT ROWID` (SQLite). */
+  without_rowid?: true;
+  /** `ORDER BY` sorting key expression (ClickHouse). */
+  sorting_key?: string;
+  /** `PARTITION BY` expression (ClickHouse). */
+  partition_key?: string;
+  /** Non-unique sparse `PRIMARY KEY` expression (ClickHouse). */
+  primary_key_expression?: string;
+}
+
+export type GeneratedKind = "identity_always" | "identity_by_default" | "stored" | "virtual" | "auto_increment";
+
+export interface SchemaColumn {
+  name: string;
+  /** Full RTD `Type`, matching `StatementDescriptor`. */
+  type: Type;
+  /** Catalog declared type string (e.g. `"varchar(255)"`, `"int unsigned"`). */
+  declared_type?: string;
+  /** Accepts NULL (matches RTD `Slot.nullable`). */
+  nullable?: true;
+  /** Omittable on INSERT (has DEFAULT, IDENTITY, SERIAL, AUTO_INCREMENT, or GENERATED). */
+  has_default?: true;
+  /** Server-rendered default expression (e.g. "now()", "gen_random_uuid()"). */
+  default_sql?: string;
+  /** Auto-generated or identity column kind, when applicable. */
+  generated?: GeneratedKind;
+  /** Server-rendered generation expression (Postgres, MySQL, SQL Server, ClickHouse). */
+  generated_expression?: string;
+  /** Cannot be supplied directly on INSERT/UPDATE (e.g. `GENERATED ALWAYS AS`, materialized views). */
+  readonly?: true;
+  /** Column collation (Postgres explicit override, MySQL, SQL Server). */
+  collation?: string;
+  /** Input-only `EPHEMERAL` column (ClickHouse). */
+  ephemeral?: true;
+  comment?: string;
+}
+
+export interface PrimaryKey {
+  name?: string;
+  columns: string[];
+}
+
+export interface UniqueConstraint {
+  name?: string;
+  columns: string[];
+  /** Postgres `NULLS NOT DISTINCT`. */
+  nulls_not_distinct?: true;
+}
+
+export type ForeignKeyAction = "no_action" | "restrict" | "cascade" | "set_null" | "set_default";
+
+export interface ForeignKeyTarget {
+  schema?: string;
+  table: string;
+  columns: string[];
+}
+
+export interface ForeignKey {
+  name?: string;
+  columns: string[];
+  references: ForeignKeyTarget;
+  on_delete?: ForeignKeyAction;
+  on_update?: ForeignKeyAction;
+  deferrable?: true;
+}
+
+export type IndexNulls = "first" | "last";
+
+export interface IndexColumn {
+  name?: string;
+  expression?: string;
+  desc?: true;
+  nulls?: IndexNulls;
+}
+
+export interface Index {
+  name: string;
+  columns: IndexColumn[];
+  unique?: true;
+  /** Access method (e.g. "btree", "gin", "gist", "hash", "hnsw"). */
+  method?: string;
+  /** Partial index `WHERE` predicate, as rendered by the server. */
+  where?: string;
+}
+
+export interface CheckConstraint {
+  name?: string;
+  expression: string;
+  /** Postgres `NOT VALID`, SQL Server `is_not_trusted`, or MySQL `NOT ENFORCED` (not reflected in `column.type`). */
+  not_valid?: true;
+}
+
+export type NamedTypeKind = "enum" | "domain" | "composite" | "range";
+
+export interface SchemaNamedType {
+  schema?: string;
+  name: string;
+  kind: NamedTypeKind;
+  /** RTD representation (`EnumType`, `StructType`, `RangeType`, or narrowed base `Type` for domains). */
+  type: Type;
+  /** For `kind: "domain"`: qualified name of the ultimate base type (e.g. `"int4"`, `"text"`, `"public.vector"`). */
+  base?: string;
+  comment?: string;
+}
+
+export type RoutineKind = "function" | "procedure";
+
+export interface SchemaRoutine {
+  schema?: string;
+  name: string;
+  kind: RoutineKind;
+  /** Dialect-specific routine SQL or body, omitted when unavailable. */
+  definition?: string;
+}
+
+export interface SchemaPolicy {
+  name: string;
+  /** Summary clause including permissiveness, command, target roles, and predicates. */
+  definition: string;
+}
+
+export interface SchemaTrigger {
+  name: string;
+  /** Dialect-specific trigger SQL or action statement, omitted when unavailable. */
+  definition?: string;
+}
