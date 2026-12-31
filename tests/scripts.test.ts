@@ -212,6 +212,20 @@ test("a script after one of reylo's own reads the database as that left it, whic
   assert.deepEqual(ran(root).map((one) => one.analysis.schema.tables.map((t) => t.name)), [["notes", "orgs"], ["more", "notes", "orgs"]]);
 });
 
+test("reylo run's --url names one database for every script, wherever it runs", () => {
+  const yaml = `scripts:\n  count: [reylo, sql, --format, json, "select count(*) as n from orgs"]\n  nested: [reylo, run, --, ${NODE}, -e, "console.log(process.argv.at(-1))", x, --url, its-own]\n`;
+  const root = project({ ".reylo.yaml": yaml, "sub/keep": "" }, "create table orgs (id integer)");
+  const below = join(root, "sub");
+  const db = new DatabaseSync(join(below, "app.db"));
+  db.exec("create table orgs (id integer); insert into orgs values (1)");
+  db.close();
+  // A relative path is the shell's, not the project root's where the script runs.
+  assert.deepEqual(reylo(below, ["run", "count", "--url", "sqlite:app.db"]), { status: 0, out: '[{"n":"1"}]\n', err: "" });
+  assert.equal(reylo(below, ["run", "count", "--url", "app.db"]).status, 2);
+  const nested = reylo(root, ["run", "nested", "--url", "sqlite:app.db"]);
+  assert.deepEqual([nested.status, nested.out], [0, "its-own\n"], nested.err);
+});
+
 test("a generator written with defineGenerator runs under reylo run and reylo generate alike", () => {
   const generator = `import { writeFileSync } from "node:fs";
 import { defineGenerator } from ${JSON.stringify(GENERATOR_MOD)};
@@ -292,9 +306,10 @@ test("Postgres: a script is handed each read's conditions, from the cache too", 
 });
 
 test("MySQL: a script is handed the same analysis cold and cached", { skip: mysqlLive }, async () => {
-  const db = await mysqlDatabase("reylo_scripts", "create table users (id bigint unsigned auto_increment primary key, email varchar(255) not null, status enum('a', 'b') not null)");
+  const db = await mysqlDatabase("reylo_scripts", "create table users (id bigint unsigned auto_increment primary key, email varchar(255) not null, status enum('a', 'b') not null, nick varchar(20) not null default '')");
   try {
-    alike(db.url, { "a.sql": "select id, status from users where email = :email", "b.sql": "insert into users (email, status) values (:email, :status)" });
+    const { queries } = alike(db.url, { "a.sql": "select id, status from users where email = :email", "b.sql": "insert into users (email, status) values (:email, :status)", "c.sql": "insert into users :rows::rows(email varchar(255) not null, status varchar(1) not null, nick? varchar(20) not null)" });
+    assert.deepEqual(queries.map((q) => q.dynamic), [undefined, undefined, true]);
   } finally {
     await db.drop();
   }

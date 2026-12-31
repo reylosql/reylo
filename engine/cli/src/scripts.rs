@@ -37,8 +37,8 @@ queries it's given, instead of all of them:
   reylo run -- node scripts/zod.ts --out src/zod.ts
   reylo run src/billing -- node scripts/lint.ts
 
-With no arguments, lists the scripts. If a query has an error, Reylo prints it
-and starts no script.
+With no arguments, lists the scripts. Reylo reads your queries when the first
+script starts. If one has an error, it's printed, and the script isn't started.
 
 Flags:
   --url <url>              Use this database instead of the project's
@@ -179,6 +179,9 @@ fn asked<'a>(args: &'a [String], names: &[&str]) -> Result<Asked<'a>, String> {
     let script_before = |at: usize| before[..at].iter().rfind(|arg| is_script(arg));
     if let Some(at) = unknown {
         let flag = before[at].split('=').next().unwrap_or_default();
+        if sql_flag && script_before(at).is_none() {
+            return Err(format!("{flag} is a flag of reylo sql, which runs SQL (reylo sql --help)"));
+        }
         return Err(match script_before(at) {
             Some(script) => format!("unknown option {flag}: to pass it to {script}, quote the two together, as reylo run \"{script} {flag}\""),
             None => format!("unknown option {flag} (reylo run --help)"),
@@ -208,7 +211,7 @@ fn is_sql(text: &str) -> bool {
     let text = text.trim_start_matches(|c: char| c.is_whitespace() || c == '(' || c == ';');
     let word: String = text.chars().take_while(|c| c.is_alphanumeric() || *c == '_').collect();
     let after = &text[word.len()..];
-    text.starts_with("/*") || (!word.is_empty() && OPENERS.contains(&format!(" {} ", word.to_lowercase())) && !after.starts_with(['-', ':', '.', '/']) && !after.trim_start().starts_with("--") && !after.trim().is_empty())
+    text.starts_with("/*") || (!word.is_empty() && OPENERS.contains(&format!(" {} ", word.to_lowercase())) && (after.starts_with("/*") || !after.starts_with(['-', ':', '.', '/'])) && !after.trim_start().starts_with("--") && !after.trim().is_empty())
 }
 
 /// A script and its arguments, as one argument of `reylo run` names them.
@@ -366,14 +369,18 @@ fn reylo(project: &Project, step: &Step, url: Option<&str>) -> Result<std::proce
         command.env("REYLO_CONFIG", file);
     }
     if let Some(url) = url {
-        if step.command.iter().any(|arg| arg == "--url" || arg.starts_with("--url=")) {
-            return Err(format!("--url would replace the one {} names in its own command; leave one of them out", step.name.as_deref().unwrap_or("the command")));
-        }
         // Before a command of its own, which takes the arguments after its `--`.
         let own = step.command.iter().skip(1).position(|arg| arg == "--").unwrap_or(step.command.len() - 1);
-        // A URL the engine's analysis doesn't read, as libSQL's, is a command's own to read or refuse.
-        let url = crate::named_url(url).unwrap_or_else(|_| url.to_string());
         let (before, after) = step.command[1..].split_at(own);
+        if before.iter().any(|arg| arg == "--url" || arg.starts_with("--url=")) {
+            return Err(format!("--url would replace the one {} names in its own command; leave one of them out", step.name.as_deref().unwrap_or("the command")));
+        }
+        // A URL the engine's analysis doesn't read, as libSQL's, is a command's own to read or refuse.
+        // A bare path would be another file from the project's root, where the command runs.
+        let url = match crate::named_url(url) {
+            Err(_) if url.contains("://") => url.to_string(),
+            named => named?,
+        };
         command.args(before).arg("--url").arg(url).args(after);
     } else {
         command.args(&step.command[1..]);
@@ -412,7 +419,7 @@ mod tests {
         assert_eq!(read(&["zdo --out src/zod.ts"], &names).unwrap_err(), "no script zdo: use lint, zod. For SQL, use reylo sql");
         assert_eq!(read(&["src/billing"], &names).unwrap_err(), "no script src/billing: use lint, zod. For SQL, use reylo sql");
         assert_eq!(read(&["vacuum"], &names).unwrap_err(), "no script vacuum: use lint, zod. For SQL, use reylo sql");
-        assert_eq!(read(&["zdo", "--file", "seed.sql"], &names).unwrap_err(), "unknown option --file (reylo run --help)");
+        assert_eq!(read(&["zdo", "--file", "seed.sql"], &names).unwrap_err(), "--file is a flag of reylo sql, which runs SQL (reylo sql --help)");
         assert_eq!(read(&["vacuum --full"], &names).unwrap_err(), "no script vacuum: use lint, zod. For SQL, use reylo sql");
         assert_eq!(read(&["zod --name it's"], &names).unwrap_err(), "' is never closed in the arguments of zod");
         assert_eq!(read(&["zod"], &[]).unwrap_err(), "no script zod: name one under `scripts:` in .reylo.yaml, or pass -- <command>. For SQL, use reylo sql");
@@ -429,7 +436,7 @@ mod tests {
 
     #[test]
     fn sql_opens_as_a_statement_does() {
-        for args in [&["select 1"][..], &["select 1", "select 2"], &["--file", "seed.sql"], &["-f", "seed.sql"], &["select(1)"], &["--format=json", "select 1"], &["insert into t values ('it''s')"], &["select \"a"], &["select -1"], &["(select 1)"], &["/* a */ select 1"], &["\n  WITH a as (select 1) select * from a"]] {
+        for args in [&["select 1"][..], &["select 1", "select 2"], &["--file", "seed.sql"], &["-f", "seed.sql"], &["select(1)"], &["--format=json", "select 1"], &["insert into t values ('it''s')"], &["select \"a"], &["select/*a*/ 1"], &["select -1"], &["(select 1)"], &["/* a */ select 1"], &["\n  WITH a as (select 1) select * from a"]] {
             assert_eq!(read(args, &["zod"]).unwrap(), "Sql", "{args:?}");
         }
         // A script of the name wins.

@@ -55,6 +55,11 @@ pub struct QueryEntry {
     pub text: QueryText,
     /// How a database driver binds parameter values for `descriptor.sql`.
     pub bind: QueryBind,
+    /// Whether the run time writes the statement again for each call, as a MySQL `::row` or `::rows`
+    /// insert that leaves out the columns a call leaves out: `text` and `bind` are then those of a
+    /// call that gives every one.
+    #[serde(skip_serializing_if = "is_false")]
+    pub dynamic: bool,
     /// MySQL only: session quoting flags required for `text.slots` to match placeholders.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sql_mode: Option<MysqlSqlMode>,
@@ -576,7 +581,9 @@ pub(crate) async fn prepare(command: &str, project: &Project, cwd: &Path, env: &
         let Some(analysis) = analysis else {
             continue;
         };
-        if has_dynamic_mysql_rows_insert(dialect, &analysis) {
+        let dynamic = has_dynamic_mysql_rows_insert(dialect, &analysis);
+        // A generator that knows only `reylo generate`'s request would write it as one that isn't.
+        if dynamic && command == "reylo generate" {
             reported.line(&format!("{} {rel}: MySQL ::row/::rows insert with optional columns rewrites its SQL per call and cannot be emitted as one static query for custom generators", Stream::Stderr.paint("bold red", "✗")));
             has_errors = true;
             continue;
@@ -590,7 +597,7 @@ pub(crate) async fn prepare(command: &str, project: &Project, cwd: &Path, env: &
             }
         };
         let sql_mode = analysis.sql_mode.map(|m| MysqlSqlMode { backslash_escapes: m.backslash_escapes, ansi_quotes: m.ansi_quotes });
-        queries.push(QueryEntry { file: rel, raw, descriptor, text, bind, sql_mode });
+        queries.push(QueryEntry { file: rel, raw, descriptor, text, bind, dynamic, sql_mode });
     }
     if has_errors {
         // A run of named scripts takes no paths.

@@ -22,7 +22,7 @@ import type { Analysis } from "reylo";
 const { schema } = (await json(process.stdin)) as Analysis;
 
 const names = schema.tables.map((table) => JSON.stringify(table.name));
-writeFileSync("src/tables.ts", `export type TableName = ${names.join(" | ")};\n`);
+writeFileSync("src/tables.ts", `export type TableName = ${names.join(" | ") || "never"};\n`);
 ```
 
 Run it with [`reylo run`](/docs/reylo/cli#reylo-run):

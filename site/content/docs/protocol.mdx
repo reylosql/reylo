@@ -55,6 +55,7 @@ export interface QueryEntry {
   descriptor: StatementDescriptor; // same shape as reylo analyze --format json
   text: QueryText;
   bind: QueryBind;
+  dynamic?: true; // MySQL only, when each call rewrites the insert's columns
   sql_mode?: MysqlSqlMode; // MySQL only, when quoting flags affect the query
 }
 
@@ -89,6 +90,8 @@ Interleave `text.strings` and `text.slots[i].token` to get `descriptor.sql`. Eac
 | SQLite | `{ by: "position", order }` | `"?"` | — |
 | SQL Server | `{ by: "name" }` | `"@p_1"` | `slot.key` holds `"p_1"` |
 | ClickHouse | `{ by: "name" }` | `"{id:Int64}"` | `slot.key` holds `"id"`, `slot.native_type` holds `"Int64"` |
+
+On MySQL, a `::row` or `::rows` insert with optional columns has `dynamic: true`. Reylo leaves out the columns a call leaves out, so its `text` and `bind` only fit a call that gives every column.
 
 Each number in `bind.order` is a 0-based index into `descriptor.params`. On Postgres, a repeated `$1` takes one bind entry. On MySQL and SQLite, a repeated `?` repeats that parameter's index in `bind.order`.
 

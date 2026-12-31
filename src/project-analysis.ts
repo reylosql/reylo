@@ -33,6 +33,12 @@ export interface QueryEntry {
   text: QueryText;
   /** How a database driver binds parameter values for `descriptor.sql`. */
   bind: QueryBind;
+  /**
+   * Present and true when the statement is written again for each call: a MySQL `::row` or `::rows`
+   * insert leaves out the optional columns a call leaves out. `text` and `bind` are for a call that
+   * gives every column.
+   */
+  dynamic?: true;
   /** MySQL only: session quoting flags required for `text.slots` to match placeholders. */
   sql_mode?: MysqlSqlMode;
 }

@@ -108,7 +108,7 @@ reylo run zod lint
 reylo run "zod --out src/zod.ts" lint
 ```
 
-With no arguments, `reylo run` lists your scripts. It exits with the script's own code. If a query has an error, it prints the error, exits 1, and starts nothing. If it can't reach the database, it exits 2.
+With no arguments, `reylo run` lists your scripts. It exits with the script's own code. Your queries are analyzed when your first script starts. If one has an error, Reylo prints it and exits 1 without starting the script. If it can't reach the database, it exits 2.
 
 Between runs, each query's analysis is kept in `reylo/.cache/` until the query or your schema changes.
 
