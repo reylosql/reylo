@@ -82,7 +82,7 @@ Commands:
     --out <file>           The .rs file to write
     --url <url>            Use this database instead of the project's
   generate:rust-clickhouse
-                           Write queries into one Rust file for the clickhouse crate
+                           Write queries into one Rust file for clickhouse
     --out <file>           The .rs file to write
     --url <url>            Use this database instead of the project's
   lsp                      Serve the language server for .sql files
@@ -1232,11 +1232,11 @@ fn command(args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{ci, drop_names, painted_usage, usage, COMMANDS, DB_USAGE, GENERATE_USAGE, MIGRATE_USAGE, RUN_USAGE, RUST_SQLX_USAGE, USAGE};
+    use super::{ci, drop_names, painted_usage, usage, COMMANDS, DB_USAGE, GENERATE_USAGE, MIGRATE_USAGE, RUN_USAGE, RUST_CLICKHOUSE_USAGE, RUST_SQLX_USAGE, RUST_TIBERIUS_USAGE, RUST_TOKIO_POSTGRES_USAGE, USAGE};
 
     #[test]
     fn every_help_fits_80_columns() {
-        for help in [USAGE, GENERATE_USAGE, RUST_SQLX_USAGE, crate::generate::USAGE, crate::blood::USAGE, RUN_USAGE, MIGRATE_USAGE, DB_USAGE, crate::analyze::USAGE, crate::lint::USAGE, crate::lsp::USAGE, crate::agent::USAGE, crate::agent::DOCS_USAGE, crate::agent::SKILL_USAGE] {
+        for help in [USAGE, GENERATE_USAGE, RUST_SQLX_USAGE, RUST_TOKIO_POSTGRES_USAGE, RUST_TIBERIUS_USAGE, RUST_CLICKHOUSE_USAGE, crate::generate::USAGE, crate::blood::USAGE, RUN_USAGE, MIGRATE_USAGE, DB_USAGE, crate::analyze::USAGE, crate::lint::USAGE, crate::lsp::USAGE, crate::agent::USAGE, crate::agent::DOCS_USAGE, crate::agent::SKILL_USAGE] {
             for line in help.lines() {
                 assert!(line.chars().count() <= 80, "{line:?} is wider than 80 columns, which breaks mid-word in an 80-column terminal");
             }
