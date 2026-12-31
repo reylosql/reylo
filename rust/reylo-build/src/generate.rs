@@ -383,7 +383,8 @@ fn one_file(modules: &[Module], inputs: &[String], base: &Path, out: &Path, buil
         let ident = syn::parse_str::<syn::Ident>(&module.name).map_err(|e| Error::new(e.to_string()))?;
         let tokens = enums_from_query(module.tokens.clone());
         let check = if build_script { None } else { Some(check(&module.file, &relative(out.parent().unwrap_or(Path::new("")), &module.file), driver)?) };
-        items.push(quote!(pub mod #ident { #check #tokens }));
+        // A field has its column's or its parameter's own name, `createdAt` too.
+        items.push(quote!(#[allow(non_snake_case)] pub mod #ident { #check #tokens }));
     }
     let mut tokens = quote!(#(#items)*);
     if !schemas.is_empty() {
@@ -393,7 +394,7 @@ fn one_file(modules: &[Module], inputs: &[String], base: &Path, out: &Path, buil
             .map(|(schema, enums)| {
                 let ident = syn::parse_str::<syn::Ident>(schema).map_err(|e| Error::new(e.to_string()))?;
                 let definitions = enums.values().map(|e| &e.tokens);
-                Ok(quote!(#[doc = " The enum types of one database schema, which the queries' modules name."] pub mod #ident { #(#definitions)* }))
+                Ok(quote!(#[doc = " The enum types of one database schema, which the queries' modules name."] #[allow(non_snake_case)] pub mod #ident { #(#definitions)* }))
             })
             .collect::<Result<Vec<_>, Error>>()?;
         let spread = schemas.contains_key("public").then(|| quote!(#[allow(unused_imports)] pub use self::#enums::public::*;));
