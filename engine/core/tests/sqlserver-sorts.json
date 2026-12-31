@@ -1,0 +1,24 @@
+{
+  "about": "SQL Server refuses a sort by what an earlier one sorts by already, so each writer of a query's sorts leaves the later one out: rust/reylo-build/src/clauses.rs (`sorts_by`) and src/clauses-core.ts (`sortsBy`). The items of a list sort by one thing, each written another way, and no two lists by the same.",
+  "columns": ["id", "title", "price", "We]ird", "Case"],
+  "same": [
+    ["id", "ID", "[id]", "\"Id\"", "id desc", "id ASC", "(id)", "( (id) ) desc", "1", "1 desc", "/* newest */ id", "id /* newest */ desc", "-- by id\n id", "ROWS.id", "ROWS . [ID] desc"],
+    ["title", "[TITLE]", "2", "ROWS.title"],
+    ["[We]]ird]", "\"We]ird\"", "4"],
+    ["lower(title)", "LOWER(title)", "lower( title )", "lower([Title])", "lower(ROWS.title) desc", "lower /* any case */ (title)"],
+    ["lower([title]) + ''"],
+    ["case when price is null then 1 else 0 end", "CASE WHEN price IS NULL\n  THEN 1 ELSE 0 END", "case when [price] is null then 1 else 0 end desc"],
+    ["price * 1", "price*1", "(price * 1)"],
+    ["(price) * (1)"],
+    ["len(title)", "len (title)"],
+    ["title collate Latin1_General_BIN", "title COLLATE Latin1_General_BIN"],
+    ["iif(title = 'a', 1, 2)", "iif(title='a',1,2)"],
+    ["iif(title = 'A', 1, 2)"],
+    ["iif(title = 'a  b', 1, 2)"],
+    ["iif(title = 'a b', 1, 2)"],
+    ["(select max(n) from t)"],
+    ["(select max(N) from t)"],
+    ["(select max(id) from t)"],
+    ["9"]
+  ]
+}

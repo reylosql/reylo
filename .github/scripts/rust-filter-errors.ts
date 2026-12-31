@@ -61,8 +61,9 @@ const cases: Record<string, Case[]> = {
     ["let _ = sorted::query!();", "so leave that out and sort with sorted::order_by!", "sorted::query!()"],
     ["let _ = paged::query!();", "its statement ends with a page of its own", "paged::query!()"],
     ["let _ = hinted::query!();", "Reylo adds to a statement it reads as one select, with no `option` or `for` at its end", "hinted::query!()"],
+    ["let _ = took::query!();", "Reylo adds to a statement it reads as one select", "took::query!()"],
   ],
-  "demo-clickhouse": [...people("{term:String}", "{id:UInt64}"), ["let _ = sorted::query!();", "so leave that out and sort with sorted::order_by!", "sorted::query!()"], ["let _ = paged::query!();", "its statement ends with a page of its own", "paged::query!()"], ["let _ = latest::query!();", "since its `distinct on` or `limit by` keeps rows by that order", "latest::query!()"], ["let _ = numbered::query!(reylo_2 = 1);", "it names a parameter reylo_2, as Reylo names a filter's", "numbered::query!(reylo_2 = 1)"]],
+  "demo-clickhouse": [...people("{term:String}", "{id:UInt64}"), ["let _ = sorted::query!();", "so leave that out and sort with sorted::order_by!", "sorted::query!()"], ["let _ = paged::query!();", "its statement ends with a page of its own", "paged::query!()"], ["let _ = latest::query!();", "since its `distinct on` or `limit by` keeps rows by that order", "latest::query!()"], ["let _ = numbered::query!(reylo_2 = 1);", "it names a parameter reylo_2, as Reylo names a filter's", "numbered::query!(reylo_2 = 1)"], ["let _ = kept::query!();", "it doesn't read this one so", "kept::query!()"]],
 };
 /** The lists no clause can go around. */
 const refused: Record<string, string> = {
@@ -95,7 +96,9 @@ mod sorted {}
 #[reylo::sql("select top 5 id, total from orders")]
 mod paged {}
 #[reylo::sql("select id, total from orders option (recompile)")]
-mod hinted {}`,
+mod hinted {}
+#[reylo::sql("with old as (select top 1 id from orders order by id) delete from old output deleted.id")]
+mod took {}`,
   "demo-clickhouse": `
 #[reylo::sql("select id, total from orders order by id")]
 mod sorted {}
@@ -104,7 +107,9 @@ mod paged {}
 #[reylo::sql("select id, user_id from orders order by id desc limit 1 by user_id")]
 mod latest {}
 #[reylo::sql("select id, total from orders where id <> {reylo_2:UInt64}")]
-mod numbered {}`,
+mod numbered {}
+#[reylo::sql("select id, total from orders settings additional_result_filter = 'id > 2'")]
+mod kept {}`,
 };
 const own = cases[demo];
 if (!own) throw new Error(`name a demo: ${Object.keys(cases).join(", ")}`);

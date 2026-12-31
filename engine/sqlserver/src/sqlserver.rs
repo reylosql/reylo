@@ -541,14 +541,15 @@ fn go_line(sql: &str, lexed: &Lexed) -> Option<usize> {
 }
 
 /// What about a query a query written around it would undo or could not take: its outermost ORDER BY, and its TOP,
-/// OFFSET or FETCH. None for one that ends with FOR JSON or FOR XML, which no query around it takes.
+/// OFFSET or FETCH. None for one no query around it takes: one that ends with FOR JSON or FOR XML, or a write a WITH leads.
 fn outer(q: &Query) -> Option<Outer> {
     let own = Outer { order: q.order_by.is_some(), limit: q.limit_clause.is_some() || q.fetch.is_some(), ..Outer::default() };
     match q.body.as_ref() {
         _ if q.for_clause.is_some() => None,
         SetExpr::Select(select) => Some(Outer { limit: own.limit || select.top.is_some(), ..own }),
         SetExpr::Query(inner) => outer(inner).map(|inner| Outer { order: own.order || inner.order, limit: own.limit || inner.limit, ..own }),
-        _ => Some(own),
+        SetExpr::Insert(_) | SetExpr::Update(_) | SetExpr::Delete(_) | SetExpr::Merge(_) => None,
+        SetExpr::SetOperation { .. } | SetExpr::Values(_) | SetExpr::Table(_) => Some(own),
     }
 }
 

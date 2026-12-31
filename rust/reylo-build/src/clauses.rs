@@ -229,9 +229,11 @@ fn sorts_by(item: &str, columns: &[&str]) -> Option<String> {
     let alone = !read.iter().any(|word| word.eq_ignore_ascii_case("select"));
     let mut by: Vec<String> = Vec::new();
     for (i, &word) in read.iter().enumerate() {
-        let name = word.trim_matches(['[', ']', '"']);
+        // A name in quotes doubles the one that closes it.
+        let quoted = |open: char, close: &str| word.strip_prefix(open).and_then(|rest| rest.strip_suffix(close)).map(|name| name.replace(&close.repeat(2), close));
+        let name = quoted('[', "]").or_else(|| quoted('"', "\"")).unwrap_or_else(|| word.to_string());
         // As written first, where the database tells names apart by case.
-        let column = columns.iter().find(|column| **column == name).or_else(|| columns.iter().find(|column| column.to_lowercase() == name.to_lowercase()));
+        let column = columns.iter().find(|column| **column == name.as_str()).or_else(|| columns.iter().find(|column| column.to_lowercase() == name.to_lowercase()));
         match column.filter(|_| alone && read.get(i + 1) != Some(&"(")) {
             Some(column) => {
                 if by.last().is_some_and(|last| last == ".") {
@@ -611,6 +613,15 @@ mod tests {
             ("(select max(c.Id) from C c where c.post = posts.id)", "select max ( c . Id ) from C c where c . post = posts . id"),
         ] {
             assert_eq!(sorts_by(item, &["id", "title"]).as_deref(), Some(by), "{item}");
+        }
+        // The corpus the TypeScript writer is held to as well: each list's items sort by one thing, and no two lists by the same.
+        let corpus: Value = serde_json::from_str(&std::fs::read_to_string(concat!(env!("CARGO_MANIFEST_DIR"), "/../../engine/core/tests/sqlserver-sorts.json")).expect("the shared cases")).unwrap();
+        let texts = |of: &Value| of.as_array().unwrap().iter().map(|text| text.as_str().unwrap().replace("ROWS", "posts")).collect::<Vec<_>>();
+        let (columns, mut seen) = (texts(&corpus["columns"]), HashSet::new());
+        for list in corpus["same"].as_array().unwrap() {
+            let by: HashSet<_> = texts(list).iter().map(|item| sorts_by(item, &columns.iter().map(String::as_str).collect::<Vec<_>>()).expect("an item with no value")).collect();
+            assert_eq!(by.len(), 1, "{list} sorts by {by:?}");
+            assert!(seen.insert(by.into_iter().next().unwrap()), "{list} sorts by what another list does");
         }
         // A string that holds what stands before a clause is the clause's own.
         assert_eq!(pieces(Dialect::Sqlite, Target::Numbered, "a = '\n) \"type\" where (' or a = :x"), ("a = '\n) \"type\" where (' or a = ?#0".into(), String::new()));
