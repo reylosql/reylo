@@ -367,7 +367,9 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
         }
         *param = Param { name: param.name.clone(), ..taken };
     }
-    if !differ.is_empty() {
+    // What refuses the statement only with its uses together says more than how they differ.
+    let together = each.diagnostics.is_empty() && !whole.diagnostics.is_empty();
+    if !differ.is_empty() && !together {
         return bare(sql, lexed, dialect, differ);
     }
     let diagnostics = match typing {

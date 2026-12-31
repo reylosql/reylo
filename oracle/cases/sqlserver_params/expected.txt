@@ -4,8 +4,11 @@ casts.sql: one (n: int, d: decimal(10,2), t: nvarchar(UTF-16, ill-formed), b: bi
 compare.sql: many (min: decimal(38,19), before: datetimeoffset(offset), status: varchar(≤10 bytes, windows-1252)) -> { id: bigint }
 computed.sql: many (rate: numeric) -> { id: bigint, taxed: numeric?, whole: decimal, rounded: decimal(12,2)? }
 computed_cast.sql: many (rate: unknown) -> {  } !! reylo3: The parameter :rate is decimal(38, 19) here and numeric at its first use: select it once in a with and read it from there.
+computed_column.sql: many (price: decimal(38,19)) -> { id: bigint, price: decimal(38,19), twice: decimal(14,2) }
+computed_column_times.sql: many (price: unknown) -> {  } !! reylo6: SQL Server can't tell how many digits :price has, and the result depends on it: :price goes into a product or divides, and its type is also another value's, in isnull or lag, or its text is taken. Cast it to the digits it has, as in cast(:price as decimal(12, 4)).
 computed_dividend.sql: many (budget: numeric(38,19), least: decimal(38,19)) -> { id: bigint, share: numeric(38,17)?, every: decimal(38,2) }
-computed_fallback.sql: many (price: decimal(38,19), other: decimal(38,19)) -> { id: bigint, price: decimal(38,19), squared: decimal(38,8) }
+computed_fallback.sql: many (price: decimal(38,19)) -> { id: bigint, price: decimal(38,19), twice: decimal(14,2) }
+computed_fallback_times.sql: many (price: unknown) -> {  } !! reylo6: SQL Server can't tell how many digits :price has, and the result depends on it: :price goes into a product or divides, and its type is also another value's, in isnull or lag, or its text is taken. Cast it to the digits it has, as in cast(:price as decimal(12, 4)).
 computed_hidden.sql: many (rate: numeric, other: numeric) -> { id: bigint, taxed: numeric?, adjusted: numeric, every: decimal }
 computed_json.sql: many (rate: numeric) -> { id: bigint, doc: json { gross?: numeric, net: decimal(12,2) }? }
 computed_money.sql: many (rate: numeric) -> { id: int, fee: numeric, owed: money(19,4, -922337203685477.5808..922337203685477.5807) }
