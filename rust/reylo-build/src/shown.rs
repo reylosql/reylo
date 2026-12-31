@@ -166,6 +166,12 @@ fn unparse(items: Vec<syn::Item>) -> String {
 /// The expansion's full paths as a reader writes them.
 fn shorten(text: String) -> String {
     [
+        ("::reylo::clickhouse::types::Int256", "clickhouse::types::Int256"),
+        ("::reylo::clickhouse::types::UInt256", "clickhouse::types::UInt256"),
+        // Each driver names the same crates' types.
+        ("::reylo::tokio_postgres::types::", "::reylo::sqlx::types::"),
+        ("::reylo::tiberius::types::", "::reylo::sqlx::types::"),
+        ("::reylo::clickhouse::types::", "::reylo::sqlx::types::"),
         ("::core::option::", ""),
         ("::std::vec::", ""),
         ("::std::string::", ""),
@@ -190,6 +196,12 @@ mod tests {
     fn a_line_breaks_where_the_short_paths_make_it_too_long() {
         let item: syn::Item = syn::parse_quote!(type T = ::core::option::Option<::reylo::sqlx::types::chrono::DateTime<::reylo::sqlx::types::chrono::Utc>>;);
         assert_eq!(unparse(vec![item]), "type T = Option<chrono::DateTime<chrono::Utc>>;\n");
+    }
+
+    #[test]
+    fn a_type_is_its_crates_on_every_driver() {
+        let item: syn::Item = syn::parse_quote!(type T = (::reylo::tiberius::types::Decimal, ::reylo::clickhouse::types::Uuid, ::reylo::clickhouse::types::UInt256, ::reylo::tokio_postgres::types::BigDecimal););
+        assert_eq!(shorten(prettyplease::unparse(&syn::File { shebang: None, attrs: Vec::new(), items: vec![item] })).split_whitespace().collect::<String>(), "typeT=(rust_decimal::Decimal,uuid::Uuid,clickhouse::types::UInt256,bigdecimal::BigDecimal,);");
     }
 
     #[test]
