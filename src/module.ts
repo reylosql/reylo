@@ -51,8 +51,10 @@ export {
   readWrittenTimestamp as mysqlReadWrittenTimestamp,
   setWriter as mysqlSetWriter,
   writeAny as mysqlWriteAny,
+  writeDecimal as mysqlWriteDecimal,
   writeDocument as mysqlWriteDocument,
   writeInteger as mysqlWriteInteger,
+  writeTime as mysqlWriteTime,
   writeValue as mysqlWriteValue,
   writeVector as mysqlWriteVector,
 } from "./mysql-values.ts";

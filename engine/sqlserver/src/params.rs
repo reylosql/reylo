@@ -423,14 +423,65 @@ pub fn standing_alone(statements: &[Statement], rewritten: &crate::lex::Rewritte
     used_only_at(&alone.locations, rewritten)
 }
 
+/// The parameters some use of which is part of a product, a factor itself (`amount * @p`) or arithmetic
+/// that makes one (`amount * (@p / 100.0)`).
+pub fn factors(statements: &[Statement], rewritten: &crate::lex::Rewritten) -> HashSet<String> {
+    use sqlparser::ast::BinaryOperator::{Divide, Minus, Modulo, Multiply, Plus};
+
+    #[derive(Default)]
+    struct Factors(HashSet<Location>);
+    impl Factors {
+        fn mark(&mut self, e: &Expr) {
+            match e {
+                Expr::Identifier(i) => {
+                    self.0.insert(i.span.start);
+                }
+                Expr::Nested(e) | Expr::UnaryOp { expr: e, .. } => self.mark(e),
+                Expr::BinaryOp { op: Plus | Minus | Multiply | Divide | Modulo, left, right } => {
+                    self.mark(left);
+                    self.mark(right);
+                }
+                _ => {}
+            }
+        }
+    }
+    impl Visitor for Factors {
+        type Break = ();
+
+        fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
+            if let Expr::BinaryOp { op: Multiply, .. } = e {
+                self.mark(e);
+            }
+            ControlFlow::Continue(())
+        }
+    }
+
+    let mut factors = Factors::default();
+    for statement in statements {
+        let _ = statement.visit(&mut factors);
+    }
+    uses(rewritten).into_iter().filter(|(at, _)| factors.0.contains(at)).map(|(_, name)| name.to_string()).collect()
+}
+
 /// The parameters every use of which is at one of `locations`. Each occurrence is matched by position,
-/// not by name: a batch can also declare locals like @p_01. The parser counts characters from one; the
-/// rewrite records byte offsets.
+/// not by name: a batch can also declare locals like @p_01.
 fn used_only_at(locations: &HashSet<Location>, rewritten: &crate::lex::Rewritten) -> HashSet<String> {
     let mut safe: HashSet<_> = rewritten.order.iter().cloned().collect();
+    for (at, name) in uses(rewritten) {
+        if !locations.contains(&at) {
+            safe.remove(name);
+        }
+    }
+    safe
+}
+
+/// Each use of a parameter, by its place in the rewritten text as the parser gives one. The parser
+/// counts characters from one; the rewrite records byte offsets.
+fn uses(rewritten: &crate::lex::Rewritten) -> Vec<(Location, &str)> {
     let mut at = Location::new(1, 1);
     let mut last = 0;
     let text = crate::batch::text(&rewritten.sql);
+    let mut out = Vec::with_capacity(rewritten.tokens.len());
     for token in &rewritten.tokens {
         for c in text[last..token.start].chars() {
             if c == '\n' {
@@ -440,12 +491,10 @@ fn used_only_at(locations: &HashSet<Location>, rewritten: &crate::lex::Rewritten
                 at.column += 1;
             }
         }
-        if !locations.contains(&at) {
-            safe.remove(&token.name);
-        }
+        out.push((at, token.name.as_str()));
         last = token.start;
     }
-    safe
+    out
 }
 
 /// Each assigned expression and its column name, absent for an INSERT without a column list.
@@ -522,6 +571,16 @@ mod tests {
         assert_eq!(alone("select id from t where at<:a and at>=:b and at<>:c and at=:d option (recompile, maxdop 1)"), "a b c d");
         assert_eq!(alone("select id from t where :a in (select at from u) and :b > all (select at from u)"), "a b");
         assert_eq!(alone("merge t using u on t.id = u.id and t.at = :a when matched then update set at = :b, n = :c + 1 when not matched then insert (id, at) values (1, :d);"), "a b d");
+    }
+
+    #[test]
+    fn a_parameter_that_makes_a_product_is_a_factor() {
+        use crate::lex::{lex, rewrite, Target};
+        let sql = "select round(a * :a, 2), a * (:b / 100.0), -(:c) * a, a / :d, :e + 1, isnull(a * coalesce(:f, 1), 0) from t where a * 2 > :g and b = (select sum(x * :h) from u)";
+        let rewritten = rewrite(sql, &lex(sql, crate::dialect::Dialect::Sqlserver).unwrap(), Target::AtNumbered);
+        let mut names: Vec<_> = factors(&crate::batch::parse(&rewritten.sql).unwrap(), &rewritten).into_iter().collect();
+        names.sort();
+        assert_eq!(names.join(" "), "a b c h");
     }
 
     #[test]

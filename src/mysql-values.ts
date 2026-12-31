@@ -58,6 +58,10 @@ export const readGeometry: Read = (v, name) => {
 /** A number, a decimal's or a double's, and any other value as it is: MySQL holds no NaN and no infinity. */
 export const writeValue: Write = (v, name) => (typeof v === "number" && !Number.isFinite(v) ? refuse(name, `is ${v}, which MySQL holds no value for.`) : v);
 
+/** A DECIMAL's text and a TIME's, each at a place a driver that writes values into the statement asks for, since MySQL reads neither in quotes as its type. */
+export const writeDecimal: Write = (v, name, bound) => ((bound.decimals ??= []).push(bound.values.length), writeValue(v, name, bound));
+export const writeTime: Write = (v, name, bound) => ((bound.times ??= []).push(bound.values.length), writeValue(v, name, bound));
+
 /**
  * A whole number of an integer parameter, as a BigInt: mysql2 binds a number as a DOUBLE, which
  * MySQL refuses for a LIMIT, and once a statement has run with one in an integer's place reads

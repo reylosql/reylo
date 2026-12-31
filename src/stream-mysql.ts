@@ -4,6 +4,7 @@ import { named, statementOf } from "./adapter.ts";
 import { either } from "./cancel.ts";
 import type { AbortSignal, AnyClient, Marks } from "./definition.ts";
 import { castMysql2, mysql2 as driver, MYSQL2, mysql2Rows, refusesPrepares } from "./drivers-mysql.ts";
+import type { Typed } from "./mysql-literals.ts";
 import { castDouble, castText, outside, PLAIN, textWith, unformatted, WRITTEN } from "./mysql-text.ts";
 import { cuttable, type Lend } from "./scope.ts";
 import { encode, sent, type Statement } from "./statement.ts";
@@ -12,10 +13,10 @@ import { pieceOf, type Pieces } from "./piece.ts";
 import { Pending, type Written } from "./tag.ts";
 
 /** What a stream sends: its text, prepared where the server prepares it, or with its values written in where it holds none or the server takes no other. */
-type Sent = { readonly text: string; readonly values: unknown[]; readonly marks: Marks | undefined; readonly sqlMode?: Statement<"mysql">["sqlMode"]; readonly options?: object; readonly cast?: unknown; readonly plain?: boolean; readonly rowsAsArray?: boolean | undefined };
+type Sent = { readonly text: string; readonly values: unknown[]; readonly marks: Marks | undefined; readonly typed?: Typed; readonly sqlMode?: Statement<"mysql">["sqlMode"]; readonly options?: object; readonly cast?: unknown; readonly plain?: boolean; readonly rowsAsArray?: boolean | undefined };
 
 /** The rows of a statement on the connection `lend` gives, each as `read` gives it. `end` ends the stream these are of. */
-async function* rows(lend: Lend, end: () => Promise<unknown>, server: { texts: boolean }, { text, values, marks, sqlMode, options, cast, plain, rowsAsArray }: Sent, read: (row: any, fields: any) => unknown, signal?: any): AsyncGenerator<any, void, undefined> {
+async function* rows(lend: Lend, end: () => Promise<unknown>, server: { texts: boolean }, { text, values, marks, typed, sqlMode, options, cast, plain, rowsAsArray }: Sent, read: (row: any, fields: any) => unknown, signal?: any): AsyncGenerator<any, void, undefined> {
   if (signal?.aborted) throw signal.reason;
   const { on, give, free, halt } = await lend(signal, end), core: AnyClient = on["connection"];
   let halting: Promise<unknown> | undefined;
@@ -58,7 +59,7 @@ async function* rows(lend: Lend, end: () => Promise<unknown>, server: { texts: b
       if (texts) unformatted(on);
       if (texts && !options) outside(text, marks ?? []);
       const how = { sql: text, ...options, ...(rowsAsArray && { rowsAsArray }) };
-      const command = texts ? core["query"]({ ...how, typeCast: cast, ...PLAIN, sql: await textWith(on, text, sqlMode, { values, marks }), [WRITTEN]: { sql: text, values } }) : plain ? core["query"](how) : core["execute"](how, values);
+      const command = texts ? core["query"]({ ...how, typeCast: cast, ...PLAIN, sql: await textWith(on, text, sqlMode, { values, marks, ...typed }), [WRITTEN]: { sql: text, values } }) : plain ? core["query"](how) : core["execute"](how, values);
       // Told of a stop after the rows have ended, it has nobody else to tell.
       command.on("error", () => {});
       stream = command.stream().on("fields", (f: unknown) => (fields ??= f));
@@ -93,8 +94,8 @@ export const streamMysql = (lend: Lend, write: (piece: Pieces) => Written, serve
     const q = statementOf(query, driver) as Statement<"mysql">;
     streams(q);
     try {
-      const { text, values, marks } = encode(q, params);
-      yield* rows(lend, end, server, { text: sent(q, text), values, marks, sqlMode: q.sqlMode, options: { ...MYSQL2, decimalNumbers: false, jsonStrings: true, typeCast: castMysql2 }, cast: castText }, (row, fields) => mysql2Rows(q, [row], fields, true)[0], options.signal);
+      const { text, values, marks, ...typed } = encode(q, params);
+      yield* rows(lend, end, server, { text: sent(q, text), values, marks, typed, sqlMode: q.sqlMode, options: { ...MYSQL2, decimalNumbers: false, jsonStrings: true, typeCast: castMysql2 }, cast: castText }, (row, fields) => mysql2Rows(q, [row], fields, true)[0], options.signal);
     } catch (error) {
       throw named(q, error);
     }

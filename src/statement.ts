@@ -26,7 +26,7 @@ export type Read = (v: any, name: string, exact?: boolean) => unknown;
 export type Param = number | readonly [name: string, nulls?: 0 | 1 | 2, write?: Write | undefined, fixed?: unknown];
 
 /** The statement bound to one call's parameters: its values in placeholder order, and its text, which differs from the statement's own only for a structured insert. Its writers record the places of the JSON texts among the values, for a driver that serializes JSON itself (Bun.sql), and of the integers past a number, for one that binds no BigInt there (D1, and mysql2 for a BIT). */
-export type Bound = { text: string; values: unknown[]; marks: Marks | undefined; signal?: AbortSignal | undefined; taken?: boolean; trace?: { changed?: readonly string[] } | undefined; json?: number[]; wide?: number[]; /** The places of the values a query defined by hand gives no type, which the driver writes its own way. */ given?: number[] };
+export type Bound = { text: string; values: unknown[]; marks: Marks | undefined; signal?: AbortSignal | undefined; taken?: boolean; trace?: { changed?: readonly string[] } | undefined; json?: number[]; wide?: number[]; /** The places of each DECIMAL's and each TIME's text on MySQL, which a driver that writes values into the statement writes as its type. */ decimals?: number[] | undefined; times?: number[] | undefined; /** The places of the values a query defined by hand gives no type, which the driver writes its own way. */ given?: number[] };
 
 export type Statement<D extends Dialect = any> = {
   readonly dialect: D;
@@ -117,7 +117,7 @@ export function encode(q: Statement, params: unknown = {}): Bound {
   for (const p of q.params) {
     if (typeof p === "number") {
       // What the writer noted of the value holds at each of its places.
-      for (const places of [bound.wide, bound.given]) if (places?.includes(p)) places.push(values.length);
+      for (const places of [bound.wide, bound.given, bound.decimals, bound.times]) if (places?.includes(p)) places.push(values.length);
       values.push(values[p]);
       continue;
     }

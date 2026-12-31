@@ -261,6 +261,14 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
             continue;
         }
         one_document(&mut typed);
+        // SQL Server has two names for one type, `decimal` and `numeric`, and calls a parameter it can't tell
+        // the digits of a (38, 19) of either, but for one it multiplies, a decimal of no fixed digits. A use
+        // that is cast has the cast's type.
+        if let (Dialect::Sqlserver, Kind::Decimal(d)) = (dialect, &param.ty.kind) {
+            let untold = |k: &Kind| matches!(k, Kind::Decimal(d) if d.precision.is_none() || (d.precision, d.max_scale) == (Some(38), Some(19)));
+            let any = d.precision.is_none();
+            typed.iter_mut().filter(|(_, p)| p.cast.is_none() && (p.ty.kind == param.ty.kind || any && untold(&p.ty.kind))).for_each(|(_, p)| p.ty = param.ty.clone());
+        }
         // The parameter takes the narrowest of its uses' types, the one whose values every other
         // use takes, and null only where every use does. Two uses where neither type holds the
         // other's values have no such type, and the later of them is an error. SQLite's columns of
@@ -503,8 +511,9 @@ fn within(a: &Type, b: &Type) -> bool {
 
 /// Whether every value of a decimal `a` is one of `b`'s, of as many digits on each side of the point or
 /// more, or of a time `a` one of `b`'s, of as many after its seconds: MySQL says a plain `decimal` or
-/// `datetime(6)` of a use it compares, whatever another is cast to or written to. A cast is the
-/// parameter's own type, so no use beside it takes that type's place.
+/// `datetime(6)` of a use it compares, whatever another is cast to or written to, and a plain `double`
+/// beside a cast to single precision. A cast is the parameter's own type, so no use beside it takes that
+/// type's place.
 fn sized_within(a: &Param, b: &Param) -> bool {
     if a.cast.is_none() && b.cast.is_some() {
         return false;
@@ -514,6 +523,7 @@ fn sized_within(a: &Param, b: &Param) -> bool {
             let holds = e.precision.is_none_or(|q| e.max_scale.is_some_and(|t| s <= t && p as i32 - s <= q as i32 - t));
             holds && a.ty.kind == b.ty.clone().with_scale(p, s).kind
         }),
+        (Kind::Float(d), Kind::Float(e)) => a.cast.is_some() && d.exponent_bits <= e.exponent_bits && d.mantissa_bits <= e.mantissa_bits && (e.nan || !d.nan) && (e.infinity || !d.infinity),
         _ => a.ty.second_digits().zip(b.ty.second_digits()).is_some_and(|(x, y)| x <= y && a.ty.kind == b.ty.clone().with_digits(x).kind),
     }
 }
@@ -705,6 +715,11 @@ mod tests {
         // Never in place of a wider one a use is cast to.
         let cast = Param { cast: Some("decimal(14,4)".into()), ..Param::new("v", decimal(14, 4)) };
         assert!(!sized_within(&Param::new("v", decimal(12, 2)), &cast) && sized_within(&cast, &Param::new("v", plain)));
+        // A cast to single precision beside a double, which holds each of its values: the caller asked for one.
+        let (single, double) = (Type::single(), Type::double());
+        let asked = Param { cast: Some("real".into()), ..Param::new("v", single.clone()) };
+        assert!(sized_within(&asked, &Param::new("v", double.clone())) && !sized_within(&Param::new("v", double.clone()), &asked));
+        assert!(!within_sized(&single, &double) && !within_sized(&double, &single));
         // A time's after its seconds, its latest moment cut to them, but for a step of no decimal digit.
         let at = |tick: &str| Type::from(Kind::DateTime(crate::types::DateTimeType { tick: Some(tick.into()), bounds: crate::types::Bounds::between("0000-01-01T00:00:00", "9999-12-31T23:59:59.999999"), ..Default::default() }));
         let span = |digits: u32| Type::from(Kind::Duration(crate::types::DurationType { max: Some("PT838H59M59S".into()), tick: None, infinity: false })).with_digits(digits);
