@@ -7,7 +7,7 @@ use crate::ts_module::{compiled_text, marks_of, module_imports, module_libraries
 use crate::ts_packages::{geojson_types_problem, library_problem, normalize_path, own_temporal, package_dir_or_self, relative_posix};
 use crate::ts_pieces::{module_statement, FORMAT};
 use crate::typescript::{
-    analysis_with_bases, cardinality_type, export_name, full_doc_comment, full_module_types, items, js_string,
+    cardinality_type, export_name, full_doc_comment, full_module_types, items, js_string,
     leading_comment, lib_references, reylo_import, standard_query, statement_after, strip_comments, without_mark, TypeOptions, RESERVED, UNTYPED,
 };
 use reylo_build::generate::{cacheable, forget_entry, matching, needs_recheck, newest_entry, rank, read_entry, write_entry};
@@ -516,9 +516,8 @@ pub(crate) async fn read<T>(
         }
     };
 
-    let analysis = analysis_with_bases(&raw_analysis);
     let project = runner.projects[dir].as_ref().expect("resolved above");
-    let query = render(project, dialect, sql, analysis)?;
+    let query = render(project, dialect, sql, raw_analysis)?;
     runner.lease = carried;
     Ok(query)
 }

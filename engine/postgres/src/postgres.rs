@@ -686,14 +686,14 @@ fn analyze_here(sql: &str, host: &Host) -> Lazy<Analysis> {
 /// runs on may have otherwise than this one, so no language takes one: a member of a `::row` is read by name.
 /// Inside a range, or an array of arrays, one is read by its order even there.
 fn row_value_diagnostics(sql: &str, analysis: &Analysis) -> Vec<Diagnostic> {
-    let (params, domains) = (&analysis.params, &analysis.domains);
+    let params = &analysis.params;
     let Ok(lexed) = lex::lex(sql, Dialect::Postgres) else { return Vec::new() };
     let numbered = |name: &str| name.starts_with(|c: char| c.is_ascii_digit());
     // A parameter's name in the row, and as the statement then reads it.
     let member = |name: &str| if numbered(name) { format!("value_{name}") } else { name.rsplit('.').next().unwrap_or(name).to_string() };
     let read = |name: &str| if name.chars().all(|c| c.is_ascii_lowercase() || c.is_ascii_digit() || c == '_') { format!("input.{name}") } else { format!("input.\"{name}\"") };
     // One row takes them all.
-    let row: Vec<String> = params.iter().filter(|p| !read_from_text(&p.ty, domains)).filter_map(|p| Some(format!("{} {}", member(&p.name), row_value(&p.ty, domains)?))).collect();
+    let row: Vec<String> = params.iter().filter(|p| !read_from_text(&p.ty)).filter_map(|p| Some(format!("{} {}", member(&p.name), row_value(&p.ty)?))).collect();
     let row = row.join(", ");
     let insert = analysis.kind == Some(StatementKind::Insert) && sql.to_ascii_lowercase().contains("values");
     let mut out = Vec::new();
@@ -702,8 +702,8 @@ fn row_value_diagnostics(sql: &str, analysis: &Analysis) -> Vec<Diagnostic> {
         let written = &sql[at.start..at.end];
         let mut refuse = |message: String| out.push(diag(message, at.start, at.end - at.start, crate::structured::CODE));
         let in_text = |what: String, row: String| format!("{what} is {row}, which holds a row value inside a range or an array of arrays, where Postgres reads it by position. Take it as jsonb, and build the value in the statement.");
-        if let Some(of) = row_value(&param.ty, domains) {
-            refuse(if read_from_text(&param.ty, domains) {
+        if let Some(of) = row_value(&param.ty) {
+            refuse(if read_from_text(&param.ty) {
                 in_text(format!("The parameter {written}"), of)
             } else {
                 format!(
@@ -720,7 +720,7 @@ fn row_value_diagnostics(sql: &str, analysis: &Analysis) -> Vec<Diagnostic> {
             row => row,
         };
         if let TyKind::Struct(row) = rows {
-            for (f, of) in row.fields.iter().filter(|f| read_from_text(&f.ty, domains)).filter_map(|f| Some((f, row_value(&f.ty, domains)?))) {
+            for (f, of) in row.fields.iter().filter(|f| read_from_text(&f.ty)).filter_map(|f| Some((f, row_value(&f.ty)?))) {
                 refuse(in_text(format!("The member {} of {written}", f.name), of));
             }
         }
@@ -891,8 +891,6 @@ pub struct ShapedStatement {
     /// constructors build, the fields of a row or an array of rows, the JSON or the rows it reads
     /// straight from a WITH query or a derived table. `None` where the describe's type stands.
     pub columns: Vec<Option<Shaped>>,
-    /// The domains those types name, with the base type each is made from ([`Analysis::domains`]).
-    pub domains: BTreeMap<String, String>,
 }
 
 /// The types the columns of `sql` take from what it builds, for a host that renders every other
@@ -920,9 +918,7 @@ pub fn shaped(sql: &str, host: &Host) -> Lazy<Result<ShapedStatement, DbError>> 
         let trust = Trust { param_types: raw.params.clone(), ..trust };
         let (columns, _) = engine.shaped_columns(sql, &described.columns, &trust, &columns, &raw.params)?;
         let columns: Vec<Option<Shaped>> = columns.into_iter().map(|c| c.map(|c| Shaped { ty: reylo_engine_core::shape::settled(c.ty), ..c })).collect();
-        let names: Vec<String> = columns.iter().flatten().flat_map(|c| c.ty.names()).collect();
-        let domains = engine.registry.borrow().domain_bases(&names);
-        Some(Ok(ShapedStatement { columns, domains }))
+        Some(Ok(ShapedStatement { columns }))
     })
 }
 
@@ -1696,7 +1692,6 @@ impl<'a> Engine<'a> {
             read_only: false,
             notes,
             tables: None,
-            domains: Default::default(),
             does: None,
             places: Default::default(),
             update_reads: Vec::new(),
@@ -1704,9 +1699,6 @@ impl<'a> Engine<'a> {
         if !self.identities.borrow().is_empty() {
             self.identify(&mut analysis, &raw, &trust, &catalog.columns, &bare_written, &places);
         }
-        // The domains its types name, with the base type each is made from.
-        let names: Vec<String> = analysis.params.iter().map(|p| &p.ty).chain(analysis.columns.iter().map(|c| &c.ty)).flat_map(Type::names).collect();
-        analysis.domains = registry.domain_bases(&names);
         crate::analysis::names(sql, Dialect::Postgres, &mut analysis, targets.as_deref(), &|i| spans.get(i).copied());
         Some(analysis)
     }
@@ -1825,7 +1817,6 @@ impl<'a> Engine<'a> {
             read_only: false,
             notes: Vec::new(),
             tables: None,
-            domains: Default::default(),
             does: None,
             places: Default::default(),
             update_reads: Vec::new(),
@@ -6604,29 +6595,39 @@ fn named_as(mut ty: Type, type_oid: u32, registry: &TypeRegistry) -> Type {
     ty
 }
 
+/// Whether an array type's name is the one Postgres gives the arrays of a type: the type's own after a `_`, in the
+/// same schema, as `public._address` is of `public.address`.
+fn names_array_of(array: &str, of: &str) -> bool {
+    let parts = |name: &str| name.rsplit_once('.').map_or((String::new(), name.to_string()), |(schema, name)| (schema.to_string(), name.to_string()));
+    let ((schema, array), (of_schema, of)) = (parts(array), parts(of));
+    schema == of_schema && array.trim_matches('"').strip_prefix('_') == Some(of.trim_matches('"'))
+}
+
 /// The row type a value of `ty` is of, or holds in an array or a range, as a cast names `ty`.
-fn row_value(ty: &Type, domains: &BTreeMap<String, String>) -> Option<String> {
+fn row_value(ty: &Type) -> Option<String> {
     let label = ty.label.as_deref();
     match &ty.kind {
-        TyKind::Struct(_) => label.filter(|_| ty.is_row_value(domains)).map(String::from),
+        TyKind::Struct(_) => label.filter(|_| ty.is_row_value()).map(String::from),
         TyKind::Array(array) => {
-            let element = row_value(&array.element.ty, domains)?;
-            // An array type's own name is its element's after a `_`; any other is a domain's.
-            Some(label.filter(|label| !label.rsplit('.').next().is_some_and(|name| name.trim_start_matches('"').starts_with('_'))).map_or_else(|| format!("{element}[]"), String::from))
+            let element = row_value(&array.element.ty)?;
+            // An array type's own name says no more than its element's, except an array of a domain's
+            // (`_known_address`), which its element's base doesn't name.
+            let own = |label: &&str| array.element.ty.label.as_deref().is_some_and(|of| *label != of && !names_array_of(label, of));
+            Some(label.filter(own).map_or_else(|| format!("{element}[]"), String::from))
         }
-        TyKind::Range(range) | TyKind::Multirange(range) => row_value(&range.subtype, domains).and(label.map(String::from)),
+        TyKind::Range(range) | TyKind::Multirange(range) => row_value(&range.subtype).and(label.map(String::from)),
         _ => None,
     }
 }
 
 /// Whether a value of `ty` holds a row value that Postgres reads from its text wherever it is: in a range, or in an
 /// array whose elements are arrays, of a domain over one.
-fn read_from_text(ty: &Type, domains: &BTreeMap<String, String>) -> bool {
+fn read_from_text(ty: &Type) -> bool {
     match &ty.kind {
-        TyKind::Struct(row) => row.fields.iter().any(|f| read_from_text(&f.ty, domains)),
-        TyKind::Array(array) if matches!(array.element.ty.kind, TyKind::Array(_)) => row_value(&array.element.ty, domains).is_some(),
-        TyKind::Array(array) => read_from_text(&array.element.ty, domains),
-        TyKind::Range(_) | TyKind::Multirange(_) => row_value(ty, domains).is_some(),
+        TyKind::Struct(row) => row.fields.iter().any(|f| read_from_text(&f.ty)),
+        TyKind::Array(array) if matches!(array.element.ty.kind, TyKind::Array(_)) => row_value(&array.element.ty).is_some(),
+        TyKind::Array(array) => read_from_text(&array.element.ty),
+        TyKind::Range(_) | TyKind::Multirange(_) => row_value(ty).is_some(),
         _ => false,
     }
 }

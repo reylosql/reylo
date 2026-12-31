@@ -391,7 +391,6 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
             read_only: false,
             notes: Vec::new(),
             tables: None,
-            domains: Default::default(),
             does: None,
             places: Default::default(),
             update_reads: Vec::new(),
@@ -487,7 +486,6 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
         read_only: reads && !kind.is_empty() && StatementKind::of(&kind) == StatementKind::Select,
         notes: Vec::new(),
         tables: Some(tables(&t)),
-        domains: Default::default(),
         does: None,
         places: Default::default(),
         update_reads: Vec::new(),
@@ -2847,7 +2845,7 @@ impl Analyzer<'_> {
         };
         for arg in values.into_iter().filter_map(|i| n.args.get(i)) {
             let written = Type::json_of(crate::types::Slot::non_null(content(&self.json_fact(arg, scope).ty)));
-            if let Some(why) = reylo_engine_core::schema::refused(&written, Dialect::Sqlite, &|_| None) {
+            if let Some(why) = reylo_engine_core::schema::refused(&written, Dialect::Sqlite) {
                 *self.unwritable.borrow_mut() = Some(why);
                 return;
             }
@@ -9502,7 +9500,7 @@ mod tests {
         // core's table of JSON writers refuses: SQLite reads it as JSONB. Its hex() is text.
         for sql in ["select json_object('b', avatar) as o from users", "select json_array(x'01') as o", "select json_group_object(name, randomblob(4)) as o from users"] {
             let a = analyze_ddl(sql, &json_ddl(), &Extras::default()).analysis;
-            assert!(reylo_engine_core::schema::refused(&a.columns[0].ty, Dialect::Sqlite, &|_| None).is_some_and(|why| why.contains("hex(value)")), "{sql}");
+            assert!(reylo_engine_core::schema::refused(&a.columns[0].ty, Dialect::Sqlite).is_some_and(|why| why.contains("hex(value)")), "{sql}");
         }
         // Refused where it is handed to the writer, whatever type the document then takes.
         for sql in ["select json_object('o', case when id > 1 then json_object('b', avatar) else json_object('b', name) end) as o from users", "select json_set('{}', '$.b', avatar) as o from users", "select json_quote(avatar) as q from users", "select coalesce(json_array(avatar), '[]') as a from users",
@@ -9529,7 +9527,7 @@ mod tests {
         // A JSONB document a jsonb_*() function built nests as the JSON it is.
         assert!(analyze_ddl("select json_object('j', jsonb_object('n', id), 'k', jsonb('[1]')) as o from users", &json_ddl(), &Extras::default()).analysis.diagnostics.is_empty());
         let hex = analyze_ddl("select json_object('b', hex(avatar)) as o from users", &json_ddl(), &Extras::default()).analysis;
-        assert_eq!(reylo_engine_core::schema::refused(&hex.columns[0].ty, Dialect::Sqlite, &|_| None), None);
+        assert_eq!(reylo_engine_core::schema::refused(&hex.columns[0].ty, Dialect::Sqlite), None);
         // A JSON array of these values is a tuple; an object with a key the statement computes
         // is one of any keys.
         assert_eq!(json_typed("select json_array(id, name, email, json_array(), json_object()) as a from users"), "a: [number, string, string | null, [], Record<never, never>]");
