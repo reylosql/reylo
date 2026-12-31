@@ -544,6 +544,7 @@ What Blood's packages can't do yet:
 | --- | --- |
 | Reading a MySQL `bigint unsigned` past 9223372036854775807 | `cast(id as char)`, since `artery.mysql` refuses it |
 | Text past ASCII in a `varchar` parameter, where SQL Server's code page is Japanese, Chinese, or Korean | Cast it to `nvarchar` |
+| A SQL Server `varchar` column whose code page isn't its database's | Cast the parameter to `nvarchar`, or it matches the nearest character |
 | A composite column on its own | Select `to_json(column)` |
 | JSON's own `null` in a composite's `jsonb` field | It reads as `.None`, as an empty field does. Select the field on its own to tell them apart |
 | An `hstore` field in a composite | It reads as JSON, and is sent as Postgres's text |
