@@ -481,7 +481,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
     }
     let on_tokio = options.driver == Driver::TokioPostgres;
     if on_tokio && dialect != Dialect::Postgres {
-        return Err(syn::Error::new(span, "reylo::tokio_postgres runs Postgres's queries alone: use reylo::sqlx::query! or #[reylo::sqlx::sql]"));
+        return Err(syn::Error::new(span, "reylo::tokio_postgres runs Postgres's queries alone: use reylo::query! or #[reylo::sql]"));
     }
     let (db, db_row) = match dialect {
         _ if on_tokio => (quote!(), quote!(::reylo::__private::tokio::Row)),
