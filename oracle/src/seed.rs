@@ -2190,7 +2190,11 @@ fn interrupted(e: &rusqlite::Error) -> bool {
 pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String, Value)], timeout_ms: u64, awaited: &[Shown]) -> Result<Report, String> {
     let mut problems = Vec::new();
     let mut shown_by = Vec::new();
-    let mut unanswered: Vec<&Shown> = awaited.iter().collect();
+    // How many of the rows that show each problem have not been returned again.
+    let mut owed: BTreeMap<&String, usize> = BTreeMap::new();
+    for s in awaited {
+        *owed.entry(&s.problem).or_default() += 1;
+    }
     let mut notes = Vec::new();
     let mut tallies: Vec<Tally> = statements.iter().map(|_| Tally::default()).collect();
     let tables = sqlite_tables(db)?;
@@ -2275,6 +2279,11 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                     let mut found = Vec::new();
                     let mut first: BTreeMap<String, (usize, Vec<rusqlite::types::Value>)> = BTreeMap::new();
                     let mut nth = 0;
+                    // The rows awaited of this run, in its order, so that each row it returns is
+                    // held to the next one alone.
+                    let mut due: Vec<&Shown> = awaited.iter().filter(|s| s.file == *file && s.scenario == scenario && s.run == run).collect();
+                    due.sort_by_key(|s| s.row);
+                    let mut due = due.into_iter().peekable();
                     // SQLite refuses every write of a statement called read-only.
                     if read_only(analysis) {
                         db.run_batch("PRAGMA query_only = on").map_err(|e| e.to_string())?;
@@ -2348,8 +2357,10 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                                 _ => {}
                             }
                         }
-                        if found.is_empty() {
-                            unanswered.retain(|s| !(s.file == *file && s.scenario == scenario && s.run == run && s.row == nth && s.again(row)));
+                        while let Some(s) = due.next_if(|s| s.row == nth) {
+                            if found.is_empty() && s.again(row) {
+                                owed.entry(&s.problem).and_modify(|rows| *rows -= 1);
+                            }
                         }
                         for problem in found.drain(..) {
                             first.entry(problem).or_insert_with(|| (nth, row.to_vec()));
@@ -2511,8 +2522,7 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
             notes.push(format!("seeded again {again} time(s) with {}: a statement's error ended the transaction", scenario.name()));
         }
     }
-    let answered: BTreeSet<&String> = awaited.iter().map(|s| &s.problem).filter(|problem| !unanswered.iter().any(|s| s.problem == **problem)).collect();
-    let answered = answered.into_iter().cloned().collect();
+    let answered = owed.into_iter().filter(|(_, rows)| *rows == 0).map(|(problem, _)| problem.clone()).collect();
     Ok(Report { shown: shown_by, answered, ..report(statements, &tallies, timeout_ms, problems, notes) })
 }
 
@@ -3254,6 +3264,12 @@ mod tests {
         for other in ["2.0", "iif(x < 3, 2.0, 1.0)", "1"] {
             assert_eq!(run(other, &found.shown).answered, Vec::<String>::new(), "{other}");
         }
+        // Rows that show a problem each, in one run: each is answered by its own.
+        let found = run("iif(x < 100, x, 0.5)", &[]);
+        assert_eq!(found.problems.len(), 2 * 99);
+        let answered = run("iif(x < 100, iif(x = 7, 8.0, x * 1.0), 0.5)", &found.shown).answered;
+        assert_eq!(answered.len(), found.problems.len() - 2);
+        assert!(!answered.iter().any(|p| p.contains("INTEGER 7 ")));
     }
 
     #[test]
