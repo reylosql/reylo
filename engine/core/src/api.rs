@@ -331,19 +331,19 @@ impl Column {
 /// not keep; a LIMIT, OFFSET or FETCH there, which would page the rows before the query around it
 /// filters them; a locking clause, which would lock every row before the query around it filters
 /// and pages them; and a data-modifying WITH, which a database takes only at the top of a statement.
-#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize)]
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct Outer {
     /// It ends with an ORDER BY.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub order: bool,
     /// It ends with a LIMIT, an OFFSET or a FETCH.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub limit: bool,
     /// It locks the rows it reads (`FOR UPDATE`, `FOR SHARE`).
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub lock: bool,
     /// It writes, in a WITH query that inserts, updates or deletes.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub writes: bool,
     /// Where in the rewritten statement its last token ends, as a byte offset, where comments or
     /// semicolons follow it ([`crate::lex::body_end`]): a query written around the statement takes
@@ -353,7 +353,10 @@ pub struct Outer {
     pub end: Option<usize>,
 }
 
-#[derive(Debug, Clone, Serialize)]
+/// A statement's analysis, on the wire and in `reylo/.cache/`. Read back, it lacks what no reader of
+/// a kept one asks for: the fields never on the wire, and the structured parameters with no lists
+/// to write again.
+#[derive(Debug, Clone, Serialize, Deserialize)]
 #[serde(rename_all = "camelCase")]
 pub struct Analysis {
     /// The statement's kind: one of the five, `other` for any other, absent when it did not parse.
@@ -385,7 +388,7 @@ pub struct Analysis {
     /// Whether the statement's ORDER BY orders its rows totally: no two rows of any result tie on
     /// every sort key, so the order is the same on every run. Only for a result that can hold more
     /// than one row, as `key` is.
-    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub ordered: bool,
     /// For a statement the engine read as a query, what about it a query written around it would
     /// undo or could not take ([`Outer`]); absent for any other statement, and one it could not read.
@@ -410,7 +413,7 @@ pub struct Analysis {
     /// Each structured parameter in insert position, with the lists of `rewritten` the run time
     /// writes again for a call that leaves keys out ([`crate::structured`]); on the wire only
     /// those that have lists (MySQL's), since a Postgres or SQLite statement copies its defaults.
-    #[serde(skip_serializing_if = "crate::structured::none_rewritten", serialize_with = "crate::structured::rewritten_only")]
+    #[serde(default, skip_serializing_if = "crate::structured::none_rewritten", serialize_with = "crate::structured::rewritten_only")]
     pub structured: Vec<crate::structured::Info>,
     /// The names each error the statement may raise can carry, where it runs only its database's
     /// own code ([`crate::errors`]).
@@ -420,19 +423,24 @@ pub struct Analysis {
     /// nothing is said.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub capabilities: Option<types::Capabilities>,
+    /// Whether a foreign key's action may write a table, as its capabilities say in the engine
+    /// ([`types::Capabilities::foreign_key_writes`]), which the format leaves out: for a reader of a
+    /// kept analysis that adds its plan's reads to it.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub foreign_key_writes: bool,
     /// Whether the engine finds nothing in the statement that could write, so that a caller may run it again after
     /// a lost connection ([`crate::database::Database::read_only`]).
     #[serde(default, skip_serializing_if = "std::ops::Not::not")]
     pub read_only: bool,
     /// What is worth saying of the statement but fails nothing, for a hover: the type check has no
     /// level below an error.
-    #[serde(skip_serializing_if = "Vec::is_empty")]
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub notes: Vec<String>,
     /// The tables the statement reads and writes, as its database's own parse names them
     /// ([`crate::fresh::Tables`]). On the wire only where the analysis read a function's body,
     /// whose tables a parse of the statement as written cannot give: so a server's analysis
     /// carries them to its client.
-    #[serde(skip_serializing_if = "reads_no_body")]
+    #[serde(default, skip_serializing_if = "reads_no_body")]
     pub tables: Option<crate::fresh::Tables>,
     /// What the statement does beside its rows, as the engine read it off the statement's parse
     /// ([`crate::errors::Does`]), for the reads after the analysis: its errors, whether it writes
@@ -442,7 +450,7 @@ pub struct Analysis {
     pub does: Option<crate::errors::Does>,
     /// By output column, where the statement writes its name ([`crate::reading::places`]), for an
     /// editor; none where the reading finds no name that is the column's.
-    #[serde(skip_serializing_if = "no_places")]
+    #[serde(default, skip_serializing_if = "no_places")]
     pub places: Vec<Option<Place>>,
     /// The columns an upsert's update reads by a table's name, for [`crate::structured`]: MySQL's alone, and never on
     /// the wire.
@@ -562,7 +570,7 @@ fn no_places(places: &[Option<Place>]) -> bool {
 
 /// Where the statement writes an output column's name, as UTF-8 byte offsets of it: its alias, or
 /// the column it reads as it is (`u.email`).
-#[derive(Debug, Clone, PartialEq, Serialize)]
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct Place {
     pub at: (usize, usize),
 }

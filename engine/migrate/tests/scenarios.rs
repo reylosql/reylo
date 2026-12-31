@@ -548,9 +548,9 @@ async fn forget(url: &str) {
     let _ = reylo_migrate::cache::forget(url).await;
 }
 
-/// The SQL of the `reylo run` a refusal gives to undo a change, as the shell would pass it.
+/// The SQL of the `reylo sql` a refusal gives to undo a change, as the shell would pass it.
 fn undo_in(out: &str) -> String {
-    let quoted = regex::Regex::new(r"reylo run '((?:[^']|'\\'')*)'").unwrap().captures(out).unwrap_or_else(|| panic!("no undo in:\n{out}"))[1].to_string();
+    let quoted = regex::Regex::new(r"reylo sql '((?:[^']|'\\'')*)'").unwrap().captures(out).unwrap_or_else(|| panic!("no undo in:\n{out}"))[1].to_string();
     quoted.replace("'\\''", "'")
 }
 
@@ -2411,7 +2411,7 @@ async fn a_hotfix_moves_past_no_table_made_from_a_query_and_is_none(mut p: P) {
     assert_has!(&out, r"✗ Migration 20261027140000_copy\.sql makes this change, but runs after 20261027130000_b\.sql, which this database hasn't run\n  Its data statements can't be told to have run here, so it isn't recorded without running\.");
     let filled = if p.d == Dialect::Sqlserver { "select id into" } else { "create table copy" };
     assert_has!(&out, &format!(r"The undo reverts only the schema: if {filled}… also ran here"));
-    // SQLite's undo drops a table, which reylo run, with foreign keys on, would do otherwise than a
+    // SQLite's undo drops a table, which reylo sql, with foreign keys on, would do otherwise than a
     // migration: it is left to do by hand.
     if p.d == Dialect::Sqlite {
         assert_has!(&out, r"  Undo it on \S+ by hand\.\n  Then deploy with this database's URL, which runs 20261027130000_b\.sql first, and then 20261027140000_copy\.sql:\n    reylo migrate deploy --url <url>");
@@ -2456,7 +2456,7 @@ async fn a_server_that_ran_what_a_hotfix_moved_ahead_of_takes_its_change(mut p: 
     p.file(email, "create index users_email on users (email);");
     p.lock(&[users, email, nick]);
     p.output();
-    let refused = r"✗ This database applied 20261027120000_nick_index\.sql where \S*reylo\.lock lists 20261027130000_email_index\.sql\n  Every database must run the lock's order, and this one ran 20261027120000_nick_index\.sql without 20261027130000_email_index\.sql, which the lock runs first\.\n  On a development database, apply them in the lock's order:\n    reylo migrate dev\n  On any other, make its change there too, then record both without running them:\n    reylo run --url <url> --file \S+20261027130000_email_index\.sql\n    reylo migrate history push --url <url>";
+    let refused = r"✗ This database applied 20261027120000_nick_index\.sql where \S*reylo\.lock lists 20261027130000_email_index\.sql\n  Every database must run the lock's order, and this one ran 20261027120000_nick_index\.sql without 20261027130000_email_index\.sql, which the lock runs first\.\n  On a development database, apply them in the lock's order:\n    reylo migrate dev\n  On any other, make its change there too, then record both without running them:\n    reylo sql --url <url> --file \S+20261027130000_email_index\.sql\n    reylo migrate history push --url <url>";
     assert_eq!(p.migrate().await, 1);
     assert_has!(p.output(), refused);
     assert_eq!(p.status().await, 1);
@@ -2492,7 +2492,7 @@ async fn a_hotfix_that_cannot_move_ahead_is_undone_then_deployed(mut p: P) {
     if p.d == Dialect::Sqlite {
         assert_has!(&out, r"  Undoing it loses the data in \S*t\.\n  Undo it on \S+ by hand\.\n  Then deploy with this database's URL, which runs 20261027110000_t\.sql first, and then 20261027120000_wider\.sql:\n    reylo migrate deploy --url <url>\n\nNothing was changed\.");
     } else {
-        assert_has!(&out, r"  Undoing it loses the data in \S*t\.\n  Give both commands this database's URL\.\n  Undo it on \S+, so deploy runs 20261027110000_t\.sql first, and then 20261027120000_wider\.sql:\n    reylo run --url <url> '[^\n]*'\n    reylo migrate deploy --url <url>\n\nNothing was changed\.");
+        assert_has!(&out, r"  Undoing it loses the data in \S*t\.\n  Give both commands this database's URL\.\n  Undo it on \S+, so deploy runs 20261027110000_t\.sql first, and then 20261027120000_wider\.sql:\n    reylo sql --url <url> '[^\n]*'\n    reylo migrate deploy --url <url>\n\nNothing was changed\.");
     }
     // The lead names this database, which a command without --url may not reach, as every command
     // shows one: with no credential or option, which a log keeps.
@@ -2510,9 +2510,9 @@ async fn a_hotfix_that_cannot_move_ahead_is_undone_then_deployed(mut p: P) {
     assert_eq!(p.history().await, [a, t, wider]);
 }
 
-/// The SQL of the `reylo run --url <url>` a refusal gives to undo a change on the database it names.
+/// The SQL of the `reylo sql --url <url>` a refusal gives to undo a change on the database it names.
 fn undo_on(out: &str) -> String {
-    let quoted = regex::Regex::new(r"reylo run --url <url> '((?:[^']|'\\'')*)'").unwrap().captures(out).unwrap_or_else(|| panic!("no undo in:\n{out}"))[1].to_string();
+    let quoted = regex::Regex::new(r"reylo sql --url <url> '((?:[^']|'\\'')*)'").unwrap().captures(out).unwrap_or_else(|| panic!("no undo in:\n{out}"))[1].to_string();
     quoted.replace("'\\''", "'")
 }
 
@@ -3142,7 +3142,7 @@ async fn a_lone_statement_cut_off(mut p: P, landed: bool) {
         // the schema to say it ran: deploy and the dry run refuse, running nothing, and history push
         // settles it from the schema where it can.
         assert_eq!(p.migrate().await, 1);
-        assert_has!(p.output(), r"✗ A deploy was interrupted while running 20261027110000_index\.sql\n[\s\S]*  If it's a data change, such as a truncate, and it didn't run, run it first:\n    reylo run --url <url> --file \S*20261027110000_index\.sql\n  Then record it from the schema without running it:\n    reylo migrate history push --url <url>");
+        assert_has!(p.output(), r"✗ A deploy was interrupted while running 20261027110000_index\.sql\n[\s\S]*  If it's a data change, such as a truncate, and it didn't run, run it first:\n    reylo sql --url <url> --file \S*20261027110000_index\.sql\n  Then record it from the schema without running it:\n    reylo migrate history push --url <url>");
         assert_eq!(p.dry_run().await, 1);
         assert_has!(p.output(), r"A deploy was interrupted while running 20261027110000_index\.sql");
         assert_eq!(p.history_push().await, 0, "{}", p.peek());
@@ -3377,7 +3377,7 @@ async fn a_mysql_cut_off_run_whose_file_was_renamed_is_recorded_under_the_new_na
     p.output();
     assert_eq!(p.migrate().await, 1);
     let out = p.output();
-    assert_has!(&out, r"reylo run --url <url> --file \S*20261027110001_reset\.sql");
+    assert_has!(&out, r"reylo sql --url <url> --file \S*20261027110001_reset\.sql");
     assert!(!out.contains("No file reads"), "{out}");
     assert_eq!(p.history_push().await, 0, "{}", p.peek());
     assert_has!(p.output(), r"\+ 20261027110001_reset\.sql +recorded");
@@ -3401,11 +3401,11 @@ async fn a_mysql_run_another_session_holds_is_not_called_cut_off() {
     assert_eq!(p.status().await, 1);
     let out = p.output();
     assert_has!(&out, r"20261027110000_empty\.sql +started \(another run is active\)");
-    assert!(!out.contains("reylo run"), "{out}");
+    assert!(!out.contains("reylo sql"), "{out}");
     assert_eq!(p.dry_run().await, 1);
     let out = p.output();
     assert_has!(&out, r"✗ Another reylo migrate run is using this database\n  It may be applying 20261027110000_empty\.sql now");
-    assert!(!out.contains("reylo run"), "{out}");
+    assert!(!out.contains("reylo sql"), "{out}");
     held.close().await;
     assert_eq!(p.dry_run().await, 1);
     assert_has!(p.output(), r"✗ A deploy was interrupted while running 20261027110000_empty\.sql");
@@ -5204,10 +5204,10 @@ async fn two_applies_at_once_apply_each_migration_once(mut p: P) {
     p.output();
 }
 
-/// What `reylo run --format` writes from: every row of each result, past the table's 50, with
+/// What `reylo sql --format` writes from: every row of each result, past the table's 50, with
 /// its columns where there is none, each value the database's text and bytes in hexadecimal.
 async fn reylo_run_hands_over_every_value(mut p: P) {
-    // Made first, which on SQLite makes the file `reylo run` refuses to make.
+    // Made first, which on SQLite makes the file `reylo sql` refuses to make.
     p.exec("create table t (x int)").await;
     let many = (1..=60).map(|k| format!("({k})")).collect::<Vec<_>>().join(", ");
     let bytes = match p.d {
@@ -5863,7 +5863,7 @@ fn a_sqlserver_migration_that_ends_the_runs_transaction_is_reported() {
     })
 }
 
-/// SQL Server's money and smallmoney read back exactly, every digit, as `reylo run` prints them: a
+/// SQL Server's money and smallmoney read back exactly, every digit, as `reylo sql` prints them: a
 /// float would round a money value past 2^53 to a neighbour.
 #[test]
 fn a_sqlserver_money_reads_back_exactly() {
@@ -10857,9 +10857,9 @@ mod adversarial {
         server.close().await;
         target.close().await;
         if made {
-            assert_has!(said.clone(), r"(?m)^    reylo run (--url <url> )?'grant reylo_platform to madv_rolemaker( with set true)?'$");
+            assert_has!(said.clone(), r"(?m)^    reylo sql (--url <url> )?'grant reylo_platform to madv_rolemaker( with set true)?'$");
         } else {
-            assert_has!(said.clone(), r"(?m)^  To let shadow databases make them as a role of their own:\n    reylo run 'create role reylo_platform nologin' 'grant reylo_platform to madv_rolemaker( with set true)?'$");
+            assert_has!(said.clone(), r"(?m)^  To let shadow databases make them as a role of their own:\n    reylo sql 'create role reylo_platform nologin' 'grant reylo_platform to madv_rolemaker( with set true)?'$");
         }
         // Shadows made on shadow_url's server, as its role, which may create no role: the target's role
         // is the one that can't act as the owner, the grant names the shadows' role, and the command
@@ -10869,7 +10869,7 @@ mod adversarial {
         let _ = reylo_migrate::dry_run(&shadowed, &mut |l: &str| out.push(l.to_string())).await.unwrap_or_else(|e| panic!("dry run: {e}"));
         assert_has!(out.join("\n"), r"\(a role madv_rolemaker can't act as\)\.");
         let create = if made { "" } else { "'create role reylo_platform nologin' " };
-        assert_has!(out.join("\n"), &format!(r"(?m)^    reylo run --url <shadow_url> {create}'grant reylo_platform to madv_hosted( with set true)?'$"));
+        assert_has!(out.join("\n"), &format!(r"(?m)^    reylo sql --url <shadow_url> {create}'grant reylo_platform to madv_hosted( with set true)?'$"));
         // Shadows on a server where no new database can be made to see what one holds: the note says
         // so, and why, rather than that they leave everything out.
         let unknown = Options { shadow_url: Some(as_role(&p.url, "madv_nocreatedb")), ..p.opts() };
@@ -10879,7 +10879,7 @@ mod adversarial {
         assert_eq!(roles(&p).await, before, "a run made or granted a role");
         // The command it gave, run as it says: the shadows then make the platform's objects, and no
         // command says they leave anything out.
-        let line = said.lines().find(|l| l.trim_start().starts_with("reylo run ")).unwrap_or_else(|| panic!("no fix in:\n{said}")).trim().to_string();
+        let line = said.lines().find(|l| l.trim_start().starts_with("reylo sql ")).unwrap_or_else(|| panic!("no fix in:\n{said}")).trim().to_string();
         let words: Vec<String> = regex::Regex::new(r"'((?:[^']|'\\'')*)'").unwrap().captures_iter(&line).map(|c| c[1].replace("'\\''", "'")).collect();
         let items: Vec<(String, String)> = words.iter().map(|w| (w.clone(), w.clone())).collect();
         // As the role it says: this one, where it may run it itself, else a role that may.
@@ -10949,10 +10949,10 @@ mod adversarial {
         assert_eq!(p.db_push().await, 1, "{}", p.peek());
         assert_has!(p.output(), &title);
         std::fs::remove_file(p.dir.join("schema.sql")).unwrap();
-        // The fix, as given: one `reylo run` as the owner.
-        let fix = said.lines().find(|l| l.contains("reylo run")).unwrap_or_else(|| panic!("no fix in:\n{said}")).trim().to_string();
+        // The fix, as given: one `reylo sql` as the owner.
+        let fix = said.lines().find(|l| l.contains("reylo sql")).unwrap_or_else(|| panic!("no fix in:\n{said}")).trim().to_string();
         let words: Vec<String> = regex::Regex::new(r"'((?:[^']|'\\'')*)'").unwrap().captures_iter(&fix).map(|c| c[1].replace("'\\''", "'")).collect();
-        assert!(fix.starts_with("reylo run --url ") && words.len() == 3, "{fix}");
+        assert!(fix.starts_with("reylo sql --url ") && words.len() == 3, "{fix}");
         assert_eq!(&words[1..], ["alter table public.customers owner to madv_app", "alter table public.orders owner to madv_app"], "{fix}");
         let items: Vec<(String, String)> = words[1..].iter().map(|w| (w.clone(), w.clone())).collect();
         let url = words[0].clone();
@@ -16602,7 +16602,7 @@ async fn a_cf_table_outside_cloudflare_is_the_projects() {
     assert_eq!(p.rows("select * from _litestream_seq").await.len(), 1);
 }
 
-// reylo run on a SQLite file that isn't there refuses, as the migrations' commands do, rather than
+// reylo sql on a SQLite file that isn't there refuses, as the migrations' commands do, rather than
 // make an empty database at a mistyped path.
 #[test]
 fn reylo_run_refuses_a_file_that_is_not_there() {

@@ -235,10 +235,10 @@ test("each command reads a folder's own project file, and says how to read the a
   const typed = run(root, "analyze", "--format", "typescript", "src", "q");
   assert.equal(typed.status, 0, typed.stderr);
   assert.match(typed.stdout, /members\.sql\n[^]*id: Id<string, "main\.members\.id">[^]*get_user\.sql/);
-  assert.match(run(archive, "run", "select count(*) as n from members").stdout, /0/);
+  assert.match(run(archive, "sql", "select count(*) as n from members").stdout, /0/);
   writeFileSync(join(archive, ".reylo.yaml"), "direct_url: ${ARCHIVE_URL}\n");
   const hint = ".reylo.yaml: \"direct_url\" names ${ARCHIVE_URL}, which neither the environment nor .env.local nor .env sets. To read ../../.env, set env: [../../.env] in .reylo.yaml.";
-  for (const args of [["analyze", "members.sql"], ["migrate", "status"], ["run", "select 1"]]) {
+  for (const args of [["analyze", "members.sql"], ["migrate", "status"], ["sql", "select 1"]]) {
     const { status, stderr } = run(archive, ...args);
     assert.notEqual(status, 0, args.join(" "));
     assert.ok(stderr.includes(hint), `${args.join(" ")}: ${stderr}`);

@@ -368,6 +368,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
         let cardinality = if columns.is_empty() { Cardinality::None } else { Cardinality::Many };
         let capabilities = crate::capabilities::of_command(&rewritten.sql, &kind, &t);
         let analysis = Analysis {
+            foreign_key_writes: false,
             kind: Some(StatementKind::of(&kind)),
             comment: None,
             params: a.params(lexed).0,
@@ -459,6 +460,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
     let (cardinality, reason) = a.cardinality();
     let (capabilities, reads) = crate::capabilities::of_statement(&t);
     let mut analysis = Analysis {
+        foreign_key_writes: false,
         kind: (!kind.is_empty()).then(|| StatementKind::of(&kind)),
         comment: None,
         params,

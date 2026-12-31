@@ -270,7 +270,7 @@ pub trait Session: Send {
         })
     }
     /// Runs one statement, and gives its columns and its first `keep` rows where it returns any, as
-    /// `reylo run` shows them; None from a host that doesn't say.
+    /// `reylo sql` shows them; None from a host that doesn't say.
     fn table<'a>(&'a mut self, _sql: &'a str, _keep: usize) -> Answer<'a, Option<Table>> {
         Box::pin(async { Ok(None) })
     }
@@ -2175,9 +2175,9 @@ async fn owned_by_platform(target: &mut Db, admin: &tokio_postgres::Client, url:
     let (on, at) = if server_url == url { ("", "<url>") } else { (" --url <shadow_url>", "<shadow_url>") };
     let words = statements.iter().map(|s| crate::commands::shell_word(s)).collect::<Vec<_>>().join(" ");
     let fix = match (may_grant, made) {
-        (true, _) => (format!("To let shadow databases make {it} as a role of their own"), vec![format!("reylo run{on} {words}")]),
-        (false, false) => (format!("To let shadow databases make {it}, connected to the shadow server as a role that may create roles"), vec![format!("reylo run --url {at} {words}")]),
-        (false, true) => (format!("To let shadow databases make {it}, connected to the shadow server as a role that may grant {role}"), vec![format!("reylo run --url {at} {words}")]),
+        (true, _) => (format!("To let shadow databases make {it} as a role of their own"), vec![format!("reylo sql{on} {words}")]),
+        (false, false) => (format!("To let shadow databases make {it}, connected to the shadow server as a role that may create roles"), vec![format!("reylo sql --url {at} {words}")]),
+        (false, true) => (format!("To let shadow databases make {it}, connected to the shadow server as a role that may grant {role}"), vec![format!("reylo sql --url {at} {words}")]),
     };
     Ok(Owned { statements: vec![], extensions, role: None, note: Some(note), fix: Some(fix) })
 }

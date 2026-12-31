@@ -1675,6 +1675,7 @@ impl<'a> Engine<'a> {
         let spans = column_spans(sql, &rewritten);
         let targets = result_targets(sql, &rewritten);
         let mut analysis = Analysis {
+            foreign_key_writes: false,
             kind: parsed.as_ref().map(|p| StatementKind::of(p.statement)),
             comment: None,
             params,
@@ -1799,6 +1800,7 @@ impl<'a> Engine<'a> {
             false => Cardinality::Many,
         };
         Some(Analysis {
+            foreign_key_writes: false,
             // None of the five, `SELECT … INTO` included, which creates the table it fills.
             kind: Some(StatementKind::Other),
             comment: None,
