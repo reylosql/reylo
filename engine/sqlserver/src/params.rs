@@ -429,46 +429,43 @@ fn alone_at(statements: &[Statement]) -> HashSet<Location> {
 }
 
 /// The parameters whose digits, as SQL Server describes them, serve every use: it stands alone
-/// ([`standing_alone`]), or is a dividend whose quotient is in no product and in no column another query
-/// reads, which has more digits so. Any other may be multiplied, out of sight in a call, a WITH's column
-/// or a batch the parser can't read, and the digits it is described with then leave the product few of
-/// its own.
+/// ([`standing_alone`]), or no product takes it. One may be around the parameter, however far out
+/// (`total * isnull(@p, 1.0)`), or around a column another query reads it by, and the digits it is
+/// described with then leave the product few of its own. A batch the parser can't read tells of none.
+///
+/// They also serve one `isnull` takes the type of for its other argument, which may have more digits than
+/// the parameter's own leave room for (`isnull(case when qty > 9 then @p end, price)`).
 pub fn told(statements: &[Statement], rewritten: &crate::lex::Rewritten) -> HashSet<String> {
-    use sqlparser::ast::BinaryOperator::{Divide, Multiply};
+    use sqlparser::ast::BinaryOperator::Multiply;
 
     #[derive(Default)]
-    struct Dividends {
-        locations: HashSet<Location>,
-        /// How many products are around what is visited.
-        products: usize,
+    struct Products {
+        /// How many are around what is visited.
+        around: usize,
+        any: bool,
+        /// The names none is around.
+        outside: HashSet<Location>,
         /// The query each statement answers with, or inserts, whose columns no other reads.
         outermost: HashSet<*const Query>,
-        /// What the columns of every other query are made of.
-        named: HashSet<Location>,
+        /// The names in every other query's columns.
+        columns: HashSet<Location>,
+        /// The names `isnull` takes the type of for another value.
+        lent: HashSet<Location>,
     }
-    impl Dividends {
-        fn name(&mut self, columns: &impl Visit) {
-            let _ = sqlparser::ast::visit_expressions(columns, |e| {
-                if let Expr::Identifier(i) = e {
-                    self.named.insert(i.span.start);
-                }
-                ControlFlow::<()>::Continue(())
-            });
-        }
-
-        fn name_columns(&mut self, body: &SetExpr) {
+    impl Products {
+        fn read_by_another(&mut self, body: &SetExpr) {
             match body {
-                SetExpr::Select(select) => self.name(&select.projection),
-                SetExpr::Values(values) => self.name(values),
+                SetExpr::Select(select) => self.columns.extend(names(&select.projection)),
+                SetExpr::Values(values) => self.columns.extend(names(values)),
                 SetExpr::SetOperation { left, right, .. } => {
-                    self.name_columns(left);
-                    self.name_columns(right);
+                    self.read_by_another(left);
+                    self.read_by_another(right);
                 }
                 _ => {}
             }
         }
     }
-    impl Visitor for Dividends {
+    impl Visitor for Products {
         type Break = ();
 
         fn pre_visit_statement(&mut self, s: &Statement) -> ControlFlow<()> {
@@ -483,21 +480,30 @@ pub fn told(statements: &[Statement], rewritten: &crate::lex::Rewritten) -> Hash
 
         fn pre_visit_query(&mut self, q: &Query) -> ControlFlow<()> {
             if !self.outermost.contains(&std::ptr::from_ref(q)) {
-                self.name_columns(&q.body);
+                self.read_by_another(&q.body);
             }
             ControlFlow::Continue(())
         }
 
         fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
             match e {
-                Expr::BinaryOp { op: Multiply, .. } => self.products += 1,
-                Expr::BinaryOp { op: Divide, left, .. } if self.products == 0 => {
-                    let mut dividend = left.as_ref();
-                    while let Expr::Nested(e) | Expr::UnaryOp { expr: e, .. } = dividend {
-                        dividend = e;
-                    }
-                    if let Expr::Identifier(i) = dividend {
-                        self.locations.insert(i.span.start);
+                Expr::BinaryOp { op: Multiply, .. } => {
+                    self.around += 1;
+                    self.any = true;
+                }
+                Expr::Identifier(i) if self.around == 0 => {
+                    self.outside.insert(i.span.start);
+                }
+                Expr::Function(f) if crate::nulls::name_of(f) == "isnull" => {
+                    if let [value, other] = crate::nulls::args(f)[..] {
+                        // A parameter's own digits always leave room for one before the point, and the
+                        // other argument is never taken where the first is parameters alone.
+                        let fits = other.to_string().parse::<f64>().is_ok_and(|n| n.abs() < 10.0);
+                        if !fits && !given(value) {
+                            let mut products = Products::default();
+                            let _ = value.visit(&mut products);
+                            self.lent.extend(products.outside);
+                        }
                     }
                 }
                 _ => {}
@@ -506,18 +512,42 @@ pub fn told(statements: &[Statement], rewritten: &crate::lex::Rewritten) -> Hash
         }
 
         fn post_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
-            self.products -= usize::from(matches!(e, Expr::BinaryOp { op: Multiply, .. }));
+            self.around -= usize::from(matches!(e, Expr::BinaryOp { op: Multiply, .. }));
             ControlFlow::Continue(())
         }
     }
 
-    let mut dividends = Dividends::default();
+    let mut products = Products::default();
     for statement in statements {
-        let _ = statement.visit(&mut dividends);
+        let _ = statement.visit(&mut products);
     }
     let mut told = alone_at(statements);
-    told.extend(dividends.locations.difference(&dividends.named));
+    told.extend(products.lent);
+    told.extend(products.outside.iter().filter(|at| !products.any || !products.columns.contains(at)));
     used_only_at(&told, rewritten)
+}
+
+/// Where each name in `e` is.
+fn names(e: &impl Visit) -> Vec<Location> {
+    let mut names = Vec::new();
+    let _ = sqlparser::ast::visit_expressions(e, |e| {
+        if let Expr::Identifier(i) = e {
+            names.push(i.span.start);
+        }
+        ControlFlow::<()>::Continue(())
+    });
+    names
+}
+
+/// Whether a value is computed from parameters and constants alone.
+fn given(e: &Expr) -> bool {
+    match e {
+        Expr::Identifier(i) => i.value.starts_with("@p_"),
+        Expr::Value(_) => true,
+        Expr::Nested(e) | Expr::UnaryOp { expr: e, .. } => given(e),
+        Expr::BinaryOp { left, right, .. } => given(left) && given(right),
+        _ => false,
+    }
 }
 
 /// Whether a query makes a table of its columns, as a SELECT … INTO does.
@@ -648,16 +678,19 @@ mod tests {
             names.sort();
             names.join(" ")
         };
-        assert_eq!(names("select a / :a, (:b) / a, a * (:c / 100.0), isnull(:d / a, 0), a * :e from t where a > :f and a * 2 between :g and :h and a = :i and a * :i > 1"), "b d f g h");
-        assert_eq!(names("select a * isnull(:a, 1.0), a * case when b = 1 then :b else 1 end, abs(:c), a * (select :d) from t"), "");
-        assert_eq!(names("with p as (select :a as x) select a * p.x from t cross join p where a in (:b, 1)"), "b");
-        assert_eq!(names("update t set a = :a, b = b * :b, c = c + :c where d <= :d"), "a d");
-        // A quotient goes into a product wherever it is, and a column may go into one anywhere.
-        assert_eq!(names("select a * (1 + isnull(:a / 100.0, 0)), a * case when b = 1 then :b / 100.0 end, (select :c / 100.0) * a, isnull(-:d / a, b), :e / 3.0 / 2 from t"), "d e");
-        assert_eq!(names("with p as (select :a / 100.0 as x) select a * p.x, :b / 3.0 from t cross join p union all select :c / 3.0, 1"), "b c");
-        assert_eq!(names("select :a / 100.0 as x into #p; insert into t (a) select :b / 3.0; update t set a = :c / 3.0, b = b * p.x from (select :d / 100.0 as x) p"), "b c");
-        assert_eq!(names("insert into t (a) output round(inserted.a * (1 + :a / 100.0), 2) select :b / 3.0; select a * v.x from t cross join (values (:c / 100.0)) v(x)"), "b");
-        assert_eq!(names("select :a / 3.0 where exists (select 1 from t where a < :a / 3.0)"), "a");
+        assert_eq!(names("select a / :a, (:b) / a, a * (:c / 100.0), isnull(:d / a, 0), a * :e from t where a > :f and a * 2 between :g and :h and a = :i and a * :i > 1"), "a b d f g h");
+        assert_eq!(names("select a * isnull(:a, 1.0), a * case when b > :b then :c else 1 end, abs(:d), a * (select :e) from t"), "b d");
+        assert_eq!(names("update t set a = :a, b = b * :b, c = c + :c where d <= :d"), "a c d");
+        assert_eq!(names("update t set a *= :a"), "");
+        assert_eq!(names("insert into t (a) output round(inserted.a * (1 + :a / 100.0), 2) select :b / 3.0"), "b");
+        // A column another query reads may go into any product there is.
+        assert_eq!(names("with p as (select :a as x) select a * p.x, :b / 3.0 from t cross join p where a in (:c, 1) union all select :d / 3.0, 1"), "b c d");
+        assert_eq!(names("select :a / 100.0 as x into #p; insert into t (a) select :b / 3.0; update t set a = :c / 3.0, b = b * p.x from (values (:d / 100.0)) p(x)"), "b c");
+        assert_eq!(names("select a * 2, :a / 3.0 from t where exists (select 1 from t where a < :a / 3.0)"), "a");
+        assert_eq!(names("select isnull(p.x, a) from t left join (select :a as x) p on 1 = 1"), "a");
+        // The type is another value's too, unless that one always fits, or isn't taken.
+        assert_eq!(names("select isnull(case when b = 1 then :a end, a) * b, isnull(c + :b, a) * b, isnull(iif(b = 1, :c, null), 100) * b from t"), "a b c");
+        assert_eq!(names("select isnull(case when b = 1 then :a / 100.0 end, 0) * a, isnull(:b, c) * a, isnull(a * :c, a) from t"), "");
     }
 
     #[test]

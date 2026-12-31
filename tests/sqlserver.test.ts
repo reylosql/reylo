@@ -1066,6 +1066,9 @@ test("SQL Server: what is computed from a decimal parameter has the digits it ha
     assert.equal((await db.pool.request().query("select cast(total as varchar(20)) as total from fx where id = 1")).recordset[0].total, "158.55");
     const inserted = await built(root, "inserted", "insert into fx (id, amount, unit, cash) output cast(cast(round(inserted.amount * (1 + :pct / 100.0), 2) as decimal(18, 2)) as varchar(20)) as cents values (:id, 146.34, 146.34, 146.34)");
     assert.deepEqual(await on(db.pool).run(inserted, { id: 3, pct: "8.347" }), { cents: "158.55" });
+    // One no product takes leaves room for the value isnull() gives its type to, and a money's text stays a money's.
+    for (const [name, value, expected] of [["either", "isnull(case when id = 2 then :x end, amount)", "146.34"], ["either_twice", "isnull(case when id = 2 then :x end, amount) * 2", "292.68"]] as const) assert.equal(await text(name, `cast(${value} as decimal(18, 2))`, { id: 1, x: "9.99" }), expected);
+    assert.equal(await text("plus", "concat('$', cash + :x)", { id: 1, x: "5.25" }), "$151.59");
     // As a money, a rate leaves the product 4 decimals, which round() then rounds again.
     assert.equal(await text("money", "cast(round(cast(2124.64 as money) * :rate, 2) as decimal(18, 2))", { id: 1, rate: "0.639" }), "1357.64");
     // An int's ten digits are factors too, and a quotient that is one keeps its digits.

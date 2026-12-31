@@ -142,9 +142,9 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         }
     };
     // The server calls a parameter it computes with a numeric(38,19), or a decimal, whatever is sent, which
-    // leaves a product 6 decimals, or a money, which leaves it 4. But for one its digits serve, it is a
-    // decimal of no fixed digits, sent with its own. What is computed from one has 38 digits here, whatever
-    // is added to it, and others when it runs.
+    // leaves a product 6 decimals, or a money, which leaves it 4. So one a product may take is a decimal of
+    // no fixed digits, sent with its own. What is computed from one has 38 digits here, whatever is added
+    // to it, and others when it runs.
     let told = crate::params::told(statements.as_deref().unwrap_or_default(), &rewritten);
     let mut deduced = deduced;
     for (d, name) in deduced.iter_mut().zip(&rewritten.order) {
