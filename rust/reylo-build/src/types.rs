@@ -859,6 +859,8 @@ impl Types {
         let leaf = match (at, leaf) {
             (Use::Param, Leaf::Plain) if self.dialect == Dialect::Postgres && !self.on_tokio() && t.label.as_deref() == Some("cidr") => Leaf::Declared(quote!(::reylo::__private::PgCidr)),
             (Use::Param | Use::StructField, Leaf::Exact) => Leaf::Plain,
+            // Which holds sqlx's own decoders to the value. Reylo reads every value itself on tokio-postgres.
+            (_, Leaf::Exact) if self.on_tokio() => Leaf::Plain,
             (_, other) => other,
         };
         Ok(Shape::Leaf { ty, leaf, enumeration: None })
