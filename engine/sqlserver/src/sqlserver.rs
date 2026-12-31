@@ -178,15 +178,12 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     let mut unchanged = !wider.is_empty();
     // A date and time that isn't plainly free to be declared with every digit, and its statement's
     // declarations with that one so: it is free where the server describes the same result.
-    let mut finer: Vec<(usize, String, bool)> = finer_declarations(&deduced, |i| !alone.contains(&rewritten.order[i]));
-    if !finer.is_empty() {
-        let mixed = crate::params::mixed(statements.as_deref().unwrap_or_default(), &rewritten);
-        finer.retain(|(i, ..)| !(mixed.contains(&rewritten.order[*i]) && deduced[*i].as_ref().is_some_and(|d| crate::types::base_name(&d.name) == "datetime")));
-    }
+    let kept = |i: usize| digits.shared.contains(&rewritten.order[i]) && deduced[i].as_ref().is_some_and(|d| crate::types::base_name(&d.name) == "datetime");
+    let mut finer: Vec<(usize, String, bool)> = finer_declarations(&deduced, |i| !alone.contains(&rewritten.order[i]) && !kept(i));
     // Compare every describe the result depends on, including the values inside a JSON
     // document: its outer column stays nvarchar(max) even when a field's type changes.
     let mut ids = crate::ids::keys(statements.as_deref(), !rewritten.order.is_empty());
-    let mut describe = |sql: &str| {
+    let mut describe = |sql: &str, typed: bool| {
         let ask = |params: Value| host.query(FIRST_RESULT_SET, vec![json!(sql), params], Scope::Statement);
         let result = match ids.as_mut().filter(|_| sql == rewritten.sql) {
             Some(keys) => keys.describe(host, sql, declared.clone()),
@@ -199,12 +196,15 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         for other in others {
             unchanged &= same(&other?);
         }
+        // The probe of the columns tells which are never NULL alone, whatever type a time's is there.
+        let as_null = |other: &Result<Vec<Vec<Value>>, crate::api::DbError>| matches!((&result, other), (Ok(a), Ok(b)) if a.len() == b.len() && a.iter().zip(b).all(|(a, b)| [0, 3, 13].iter().all(|&i| a.get(i) == b.get(i))));
         for ((_, _, free), other) in finer.iter_mut().zip(times) {
-            *free &= same(&other?);
+            let other = other?;
+            *free &= if typed { same(&other) } else { as_null(&other) };
         }
         Some(result)
     };
-    let described = describe(&rewritten.sql);
+    let described = describe(&rewritten.sql, true);
     let prelude = found.map(|f| f.prelude.as_str()).unwrap_or_default();
     // Whose a subquery's aggregates are, where its text cannot tell: whether the server refuses
     // them in the subquery's WHERE as no outer reference's, with error 147.
@@ -218,10 +218,10 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
     }
     // The probe is asked where its answer can narrow a column, and wherever every describe is
     // compared under a wider declaration, which its answer takes part in.
-    let probe = plan.probe.as_deref().filter(|_| plan.decides || !wider.is_empty()).map(&mut describe);
+    let probe = plan.probe.as_deref().filter(|_| plan.decides || !wider.is_empty()).map(|probe| describe(probe, false));
     // The JSON its columns build, and the probes that type its values ([`crate::json`]).
     let json_plan = parsed.map(|s| crate::json::plan(s, &levels)).unwrap_or_default();
-    let json_probes: Vec<_> = json_plan.probes.iter().map(|p| describe(&format!("{prelude}{p}"))).collect();
+    let json_probes: Vec<_> = json_plan.probes.iter().map(|p| describe(&format!("{prelude}{p}"), true)).collect();
     let keys = parsed.map(|s| crate::cardinality::keys(s, host));
     // A written table's columns are read where the engine follows every statement: one it does not,
     // as a `use`, may move the batch to another database's tables. They tell which parameters take NULL.

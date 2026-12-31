@@ -489,7 +489,8 @@ test("SQL Server: a finer time is compared as it is, and written by the column's
         with: `with q as (select :v as x) select t.id from times t join q on t.${c} = q.x`,
         subquery: `select id from times where ${c} = (select :v)`,
         range: `select id from times where ${c} >= :v and ${c} < dateadd(hour, 1, :v)`,
-        not_less: `select id from times where ${c} !< :v`,
+        // The parser reads no `!<`, and of such a batch nothing says a datetime is free to keep its digits.
+        ...(c === "legacy" ? { elapsed: "select t.id, datediff(day, q.x, t.legacy) as n from times t join (values (:v)) q(x) on t.legacy >= q.x" } : { not_less: `select id from times where ${c} !< :v` }),
         nullif: `select id from times where nullif(${c}, :v) is null`,
         case: `select id from times where case ${c} when :v then 1 else 0 end = 1`,
       };
@@ -499,8 +500,12 @@ test("SQL Server: a finer time is compared as it is, and written by the column's
     const range = await built(root, "range", "select id from times where legacy >= :v and legacy < dateadd(hour, 1, :v)");
     assert.deepEqual(plain((await on(db.pool).run(range, { v: "2026-01-02T12:00:00.0021" })) as object[]), [{ id: 1 }]);
     // Beside a column's own value in a CASE, a datetime keeps its type: a datetime2 of that value isn't the column's.
-    const either = await built(root, "either", "select id from times where legacy = case when id = 0 then :v else legacy end");
-    assert.deepEqual(plain((await on(db.pool).run(either, { v: "2026-01-02T12:00:00.0045" })) as object[]), [{ id: 1 }]);
+    const arms = { bare: ":v", shifted: "dateadd(day, 1, :v)", selected: "(select :v)", column: "q.x" };
+    for (const [name, arm] of Object.entries(arms)) for (const [read, and] of [["", ""], ["un", " and t.id !< 1"]]) {
+      const from = name === "column" ? "with q as (select :v as x) select t.id from times t cross join q" : "select t.id from times t";
+      const either = await built(root, `either_${name}_${read}read`, `${from} where t.legacy = case when t.id = 0 then ${arm} else t.legacy end${and}`);
+      assert.deepEqual(plain((await on(db.pool).run(either, { v: "2026-01-02T12:00:00.0045" })) as object[]), [{ id: 1 }], `${name}, ${read}read`);
+    }
     const union = await built(root, "union_rows", "select t.id from times t join (select legacy from times union all select :v) q on t.legacy = q.legacy");
     assert.deepEqual(plain((await on(db.pool).run(union, { v: "2026-01-02T12:00:00.0111" })) as object[]), [{ id: 1 }]);
     const all = await built(root, "all", "insert into times (id, at, stamp, legacy, minute) select 2, '12:00', :stamp, '2026-01-01', :minute union all select 3, '12:00', :stamp, '2026-01-01', :minute");
