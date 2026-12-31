@@ -308,11 +308,13 @@ fn end_bare_statements(tokens: &mut Vec<TokenWithSpan>) {
         if word(&tokens[i].token, &[Keyword::RETURN]) && next.is_some_and(|t| word(t, STATEMENT_WORDS)) {
             tokens.insert(i + 1, TokenWithSpan::wrap(Token::SemiColon));
         } else if word(&tokens[i].token, &[Keyword::THROW]) && next.is_none_or(|t| *t == Token::SemiColon || word(t, &[Keyword::END])) {
-            if before.as_ref().is_none_or(|t| *t == Token::SemiColon || word(t, &[Keyword::CATCH, Keyword::BEGIN, Keyword::ELSE])) {
+            let ended = next == Some(&Token::SemiColon);
+            if !before.as_ref().is_none_or(|t| *t == Token::SemiColon || word(t, &[Keyword::CATCH, Keyword::BEGIN, Keyword::ELSE])) {
+                tokens.splice(i..=i, [Token::make_keyword("PRINT"), Token::SingleQuotedString(String::new())].map(TokenWithSpan::wrap));
+                i += 1;
+            }
+            if !ended {
                 tokens.insert(i + 1, TokenWithSpan::wrap(Token::SemiColon));
-            } else {
-                let silent = [Token::make_keyword("PRINT"), Token::SingleQuotedString(String::new()), Token::SemiColon];
-                tokens.splice(i..=i, silent.map(TokenWithSpan::wrap));
             }
         }
         if !matches!(tokens[i].token, Token::Whitespace(_)) {
@@ -536,7 +538,7 @@ mod tests {
     use super::*;
 
     fn results(sql: &str) -> Vec<(String, bool, bool)> {
-        let statements = parse(sql).unwrap();
+        let statements = parse(sql).unwrap_or_else(|| panic!("{sql} is not read"));
         read(&statements).results.iter().map(|f| (f.statement.to_string(), f.sure, f.narrows)).collect()
     }
 

@@ -356,9 +356,11 @@ fn plain_type_at(sql: &str, i: usize) -> Option<(String, usize)> {
     let paren = skip_space(b, j);
     if b.get(paren) == Some(&b'(') {
         let close = paren + b[paren..].iter().position(|&c| c == b')')?;
-        if sql[paren + 1..close].chars().all(|c| c.is_ascii_digit() || c == ',' || c.is_whitespace()) {
+        // SQL Server's `nvarchar(max)` has no bound.
+        let inside = sql[paren + 1..close].trim().to_ascii_lowercase();
+        if inside == "max" || inside.chars().all(|c| c.is_ascii_digit() || c == ',' || c.is_whitespace()) {
             // Spaces around each modifier go, and spaces inside one stay, so `float(2 5)` is no `float(25)`.
-            written.push_str(&format!("({})", sql[paren + 1..close].split(',').map(str::trim).collect::<Vec<_>>().join(",")));
+            written.push_str(&format!("({})", inside.split(',').map(str::trim).collect::<Vec<_>>().join(",")));
             j = close + 1;
         }
     }
@@ -499,6 +501,9 @@ fn cast_around(written: &str, dialect: Dialect, spot: Spot, server: &Server) -> 
     let db = if dialect == Dialect::Sqlite { "SQLite" } else if server.mariadb { "MariaDB" } else { "MySQL" };
     if written.ends_with("[]") {
         return Err(format!("{db} has no arrays: `::{written}` cannot be written as its cast."));
+    }
+    if let Some(base) = written.strip_suffix("(max)") {
+        return Err(format!("{db} has no `max` length: write `::{base}`, not `::{written}`."));
     }
     // A float's precision is 1 to 53 bits wherever the cast stands, a bare placeholder's included.
     if let Some(k) = written.find('(').filter(|&k| &written[..k] == "float") {
@@ -3006,6 +3011,7 @@ mod tests {
         assert_eq!(expanded(sql, Dialect::Mysql), "select CAST(:a AS FLOAT), CAST(:b AS DOUBLE), CAST(:c AS DOUBLE), CAST(:d AS DOUBLE), CAST(:e AS FLOAT)");
         assert_eq!(expanded(sql, Dialect::Sqlserver), "select CAST(:a AS real), CAST(:b AS float), CAST(:c AS float), CAST(:d AS float), CAST(:e AS real)");
         assert_eq!(expanded("select :a::FLOAT ( 24 ), :b::float(053)", Dialect::Sqlserver), "select CAST(:a AS real), CAST(:b AS float)");
+        assert_eq!(expanded("select :a::nvarchar(max), :b::VARBINARY ( MAX )", Dialect::Sqlserver), "select CAST(:a AS nvarchar(max)), CAST(:b AS varbinary(max))");
         // SQLite has one floating-point type, REAL, of 53 bits.
         assert_eq!(expanded("select :a::float(24)", Dialect::Sqlite), "select CAST(:a AS REAL)");
         for dialect in [Dialect::Mysql, Dialect::Sqlserver, Dialect::Sqlite] {
