@@ -457,7 +457,7 @@ pub fn digits(statements: Option<&[Statement]>, rewritten: &crate::lex::Rewritte
     let tables = ["inserted", "deleted"].map(|rows| (rows.to_string(), HashSet::new())).into();
     let mut flow = Flow { alone: alone_at(statements), tables, ..Flow::default() };
     for statement in statements {
-        flow.aside.extend(aside(statement));
+        flow.deciding.extend(deciding(statement));
     }
     for statement in statements {
         let _ = statement.visit(&mut flow);
@@ -474,14 +474,15 @@ type Name = (Option<String>, String);
 
 #[derive(Default)]
 struct Flow {
-    /// Where a value stands alone, whose digits are no result's ([`standing_alone`]), and where a name decides
-    /// a value it is no part of ([`aside`]).
+    /// Where a value stands alone, whose digits are no result's ([`standing_alone`]).
     alone: HashSet<Location>,
-    aside: HashSet<Location>,
-    /// How many products, and how much arithmetic, are around what is visited, and around each cast that is.
+    /// The expressions that decide a value and are no part of it ([`deciding`]).
+    deciding: HashSet<*const Expr>,
+    /// How many products, and how much arithmetic, are around what is visited, as far out as a cast or an
+    /// expression that decides a value, and around each of those.
     products: usize,
     arithmetic: usize,
-    casts: Vec<(usize, usize)>,
+    around: Vec<(usize, usize)>,
     /// The names in a product, or that divide, and those in any arithmetic.
     multiplied: HashSet<Name>,
     computed: HashSet<Name>,
@@ -510,9 +511,24 @@ struct Part {
 
 impl Flow {
     fn parts(&self, e: &Expr) -> Vec<Part> {
-        let mut parts = Parts { flow: self, products: 0, columns: 0, casts: 0, divisors: HashSet::new(), found: Vec::new() };
+        self.parts_of(e, false)
+    }
+
+    /// How many columns a product has, in its casts too, which give it room as they are.
+    fn columns_in(&self, e: &Expr) -> usize {
+        self.parts_of(e, true).iter().filter(|p| !p.name.1.starts_with('@')).count()
+    }
+
+    fn parts_of(&self, e: &Expr, casts: bool) -> Vec<Part> {
+        let mut parts = Parts { flow: self, casts, products: 0, columns: 0, closed: 0, divisors: HashSet::new(), found: Vec::new() };
         let _ = e.visit(&mut parts);
         parts.found
+    }
+
+    /// Whether what is around an expression has none of its digits: a cast has its own, and one that decides
+    /// a value is no part of it.
+    fn closes(&self, e: &Expr) -> bool {
+        cast(e).is_some() || self.deciding.contains(&std::ptr::from_ref(e))
     }
 
     fn names(&self, e: &Expr) -> impl Iterator<Item = Name> {
@@ -522,7 +538,7 @@ impl Flow {
     /// Whether a name's digits may be the result's.
     fn counts(&self, (at, (_, name)): &(Location, Name)) -> bool {
         // A column's are read for what it is made of, standing alone or not.
-        !(self.aside.contains(at) || name.starts_with('@') && self.alone.contains(at))
+        !(name.starts_with('@') && self.alone.contains(at))
     }
 
     /// `other` takes the type of `value`. A decimal's own digits always leave room for one before the point,
@@ -642,7 +658,9 @@ impl Visitor for Flow {
             if ty.contains("char") || ty.contains("text") {
                 self.written.extend(self.names(value));
             }
-            self.casts.push((std::mem::take(&mut self.products), std::mem::take(&mut self.arithmetic)));
+        }
+        if self.closes(e) {
+            self.around.push((std::mem::take(&mut self.products), std::mem::take(&mut self.arithmetic)));
         }
         self.arithmetic += usize::from(matches!(e, Expr::BinaryOp { op: Plus | Minus | Multiply | Divide | Modulo, .. }));
         match e {
@@ -668,25 +686,33 @@ impl Visitor for Flow {
 
     fn post_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
         use sqlparser::ast::BinaryOperator::{Divide, Minus, Modulo, Multiply, Plus};
-        if cast(e).is_some() {
-            (self.products, self.arithmetic) = self.casts.pop().unwrap_or_default();
-        }
         self.products -= usize::from(matches!(e, Expr::BinaryOp { op: Multiply, .. }));
         self.arithmetic -= usize::from(matches!(e, Expr::BinaryOp { op: Plus | Minus | Multiply | Divide | Modulo, .. }));
+        if self.closes(e) {
+            (self.products, self.arithmetic) = self.around.pop().unwrap_or_default();
+        }
         ControlFlow::Continue(())
     }
 }
 
-/// The names in an expression, outside its casts, whose digits may be the result's.
+/// The names in an expression whose digits may be the result's, and those in its casts where `casts` says so.
 struct Parts<'a> {
     flow: &'a Flow,
+    casts: bool,
     /// How many products are around what is visited, and how many columns the outermost has.
     products: usize,
     columns: usize,
-    casts: usize,
+    /// How much that has none of its digits is around it ([`Flow::closes`]).
+    closed: usize,
     /// Where each name in a divisor is.
     divisors: HashSet<Location>,
     found: Vec<Part>,
+}
+
+impl Parts<'_> {
+    fn closes(&self, e: &Expr) -> bool {
+        self.flow.closes(e) && !(self.casts && cast(e).is_some())
+    }
 }
 
 impl Visitor for Parts<'_> {
@@ -694,18 +720,18 @@ impl Visitor for Parts<'_> {
 
     fn pre_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
         use sqlparser::ast::BinaryOperator::{Divide, Multiply};
-        self.casts += usize::from(cast(e).is_some());
+        self.closed += usize::from(self.closes(e));
         match e {
             Expr::BinaryOp { op: Multiply, .. } => {
-                if self.products == 0 {
-                    self.columns = names_in(e).filter(|name| !name.1 .1.starts_with('@') && !self.flow.alone.contains(&name.0) && self.flow.counts(name)).count();
+                if self.products == 0 && !self.casts {
+                    self.columns = self.flow.columns_in(e);
                 }
                 self.products += 1;
             }
             Expr::BinaryOp { op: Divide, right, .. } => self.divisors.extend(names_in(right).map(|(at, _)| at)),
             _ => {}
         }
-        if let Some((at, name)) = named(e).filter(|name| self.casts == 0 && self.flow.counts(name)) {
+        if let Some((at, name)) = named(e).filter(|name| self.closed == 0 && self.flow.counts(name)) {
             let others = self.columns.saturating_sub(usize::from(!name.1.starts_with('@')));
             self.found.push(Part { multiplied: self.products > 0 && others > 0 || self.divisors.contains(&at), name });
         }
@@ -713,7 +739,7 @@ impl Visitor for Parts<'_> {
     }
 
     fn post_visit_expr(&mut self, e: &Expr) -> ControlFlow<()> {
-        self.casts -= usize::from(cast(e).is_some());
+        self.closed -= usize::from(self.closes(e));
         self.products -= usize::from(matches!(e, Expr::BinaryOp { op: sqlparser::ast::BinaryOperator::Multiply, .. }));
         ControlFlow::Continue(())
     }
@@ -729,24 +755,26 @@ fn names_in(e: &Expr) -> impl Iterator<Item = (Location, Name)> {
     names.into_iter()
 }
 
-/// Where the names are that decide a value and are no part of it: a CASE's and an `iif`'s conditions, what a
-/// CASE compares, a `choose`'s index and the length a `round` rounds to.
-fn aside(statement: &Statement) -> HashSet<Location> {
-    let mut aside = HashSet::new();
+/// The expressions that decide a value and are no part of it: a CASE's and an `iif`'s conditions, what a CASE
+/// compares, a `choose`'s index and the length a `round` rounds to.
+fn deciding(statement: &Statement) -> HashSet<*const Expr> {
+    let mut deciding = HashSet::new();
     let _ = sqlparser::ast::visit_expressions(statement, |e| {
-        let decides: Vec<&Expr> = match e {
-            Expr::Case { operand, conditions, .. } => operand.as_deref().into_iter().chain(conditions.iter().map(|when| &when.condition)).collect(),
-            Expr::Function(f) => match crate::nulls::name_of(f).as_str() {
-                "iif" | "choose" => crate::nulls::args(f).into_iter().take(1).collect(),
-                "round" => crate::nulls::args(f).into_iter().skip(1).collect(),
-                _ => Vec::new(),
-            },
-            _ => Vec::new(),
-        };
-        aside.extend(decides.into_iter().flat_map(names_in).map(|(at, _)| at));
+        match e {
+            Expr::Case { operand, conditions, .. } => deciding.extend(operand.as_deref().into_iter().chain(conditions.iter().map(|when| &when.condition)).map(std::ptr::from_ref)),
+            Expr::Function(f) => {
+                let args = crate::nulls::args(f).into_iter().map(std::ptr::from_ref);
+                match crate::nulls::name_of(f).as_str() {
+                    "iif" | "choose" => deciding.extend(args.take(1)),
+                    "round" => deciding.extend(args.skip(1)),
+                    _ => {}
+                }
+            }
+            _ => {}
+        }
         ControlFlow::<()>::Continue(())
     });
-    aside
+    deciding
 }
 
 /// The names a table gives its columns, where it gives any.
@@ -950,6 +978,7 @@ mod tests {
         assert_eq!(both("select isnull(s.p * 1.1, a), isnull(case when b = 1 then :b end * 2, a) from t left join (select :a as p) s on 1 = 1"), ("a b".into(), "a b".into()));
         // A condition is no factor.
         assert_eq!(both("select isnull(case when t.b = 1 then :a end * 1.1, a), a * case when t.b > :b + 1 then 2 end, a * iif(t.c = :c + 1, 1, 2) from t"), ("a".into(), "a".into()));
+        assert_eq!(both("select case when a * :a > 1 then 1 end, isnull(cast(a as decimal(9, 2)) * (1 - :b), a) from t"), ("a b".into(), String::new()));
         assert_eq!(both("with p as (select a + :a as total, a * :b as net from t) select convert(varchar(12), total), total * 2, concat('$', p.net) from p"), ("a b".into(), "a b".into()));
         // A name with its table is that table's alone.
         assert_eq!(both("select isnull(s.price, t.price), t.price * t.qty from t left join (select :a as price) s on 1 = 1"), (String::new(), "a".into()));
@@ -973,6 +1002,8 @@ mod tests {
         assert_eq!(guessed("select isnull(case when b = 1 then :a end, a), isnull(b * :b, 100), isnull(:c, a) * b, b * :d, isnull(cast(:e as decimal(9, 2)), a) * b from t"), "");
         assert_eq!(guessed("select isnull(case when b = 1 then :a end, 0.5) * b from t"), "a");
         assert_eq!(guessed("select isnull(case b when :a then a end, a) * b, isnull(round(a, :b), a) * b from t"), "");
+        // A condition's own arithmetic is read as any other.
+        assert_eq!(guessed("select case when isnull(case when b = 2 then :a end, a) * b > 146 then 1 else 0 end from t"), "a");
     }
 
     #[test]
