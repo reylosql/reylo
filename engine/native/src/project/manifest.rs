@@ -334,7 +334,7 @@ plain.workspace = true
             let cargo = said(package_in(&cargo, &manifest).unwrap());
             assert_eq!(said(&own).0, cargo.0, "{name}");
             assert!(own["features"].as_object().into_iter().flatten().all(|(feature, on)| cargo.1[feature] == *on), "{name}");
-            assert_eq!(by, [manifest, dir.join("Cargo.toml")], "{name}");
+            assert_eq!(by.iter().map(|path| path.canonicalize().unwrap()).collect::<Vec<_>>(), [manifest, dir.join("Cargo.toml")], "{name}");
         }
         // What cargo won't describe: a package no member of the workspace it is in, one of whose members isn't here.
         write("", "[workspace]\nmembers = [\"gone\"]\n[workspace.dependencies]\nreylo = { version = \"0\", features = [\"tokio_postgres_0_7\"] }\n");
