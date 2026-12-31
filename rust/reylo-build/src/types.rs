@@ -842,6 +842,10 @@ impl Types {
             Dialect::Postgres => self.postgres(t, label)?,
             Dialect::Sqlite => self.sqlite(t, label, at)?,
             Dialect::Mysql => self.mysql(t, label)?,
+            // The pages of SQL Server's oldest collations, whose text the driver reads as none it knows.
+            Dialect::Sqlserver if at == Use::Column && matches!(&t.kind, Kind::String(text) if text.encoding.as_deref().is_some_and(|page| page.starts_with("IBM"))) => {
+                return Err(self.unsupported(&label.path, t, "tiberius reads no text of its code page: select it as `cast(x as nvarchar(max))`"));
+            }
             Dialect::Sqlserver => self.sqlserver(t, label)?,
         };
         let leaf = match (at, leaf) {
@@ -3240,6 +3244,14 @@ mod tests {
         assert_eq!(addr.encode(quote!(&self.addr)).to_string().replace(' ', ""), "::core::clone::Clone::clone(&self.addr)");
         // A cidr column is read as it is.
         assert!(!types.column(&cidr, false, "net").unwrap().declared());
+    }
+
+    #[test]
+    fn a_sql_server_column_in_a_code_page_the_driver_cannot_read_is_refused() {
+        let text = |page: &str| Type::new(Kind::String(reylo_engine_core::types::StringType { encoding: Some(page.into()), ..Default::default() })).named("varchar");
+        assert!(column_with(Dialect::Sqlserver, Options::default(), &text("Windows-31J")).is_ok());
+        let refused = column_with(Dialect::Sqlserver, Options::default(), &text("IBM850")).unwrap_err().to_string();
+        assert!(refused.contains("select it as `cast(x as nvarchar(max))`"), "{refused}");
     }
 
     #[test]

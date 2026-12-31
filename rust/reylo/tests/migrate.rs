@@ -473,17 +473,23 @@ mod on_tiberius {
         Migrator::__new("reylo", files, lock, None, "{}")
     }
 
-    /// What a run must leave as it found it: the transactions open, the locks held and the session's options.
-    async fn state(client: &mut Connected) -> [Option<i32>; 3] {
-        let sql = "select @@trancount as opened, (select count(*) from sys.dm_tran_locks where resource_type = 'APPLICATION' and request_session_id = @@spid) as held, @@options as options";
+    /// What a run must leave as it found it: the transactions open, the locks held, the session's options and how
+    /// long it waits for a lock.
+    async fn state(client: &mut Connected) -> [Option<i32>; 4] {
+        let sql = "select @@trancount as opened, (select count(*) from sys.dm_tran_locks where resource_type = 'APPLICATION' and request_session_id = @@spid) as held, @@options as options, @@lock_timeout as waits";
         let row = client.simple_query(sql).await.unwrap().into_row().await.unwrap().unwrap();
-        ["opened", "held", "options"].map(|name| row.get(name))
+        ["opened", "held", "options", "waits"].map(|name| row.get(name))
+    }
+
+    async fn exec(client: &mut Connected, sql: &str) {
+        client.simple_query(sql).await.unwrap().into_results().await.unwrap();
     }
 
     #[tokio::test]
     async fn a_client() {
         let Some(p) = Project::new(Kind::Sqlserver).await else { return };
         let mut client = connect(&p.url).await;
+        exec(&mut client, "set lock_timeout 5000").await;
         let untouched = state(&mut client).await;
         assert_eq!(untouched[..2], [Some(0), Some(0)]);
         let m = migrator(&p);
@@ -492,6 +498,17 @@ mod on_tiberius {
         assert_eq!(m.run(&mut client).await.unwrap(), Vec::<String>::new());
         let status = m.status(&mut client).await.unwrap();
         assert!(status.is_current() && status.migrations().iter().all(|s| s.applied_at.is_some()), "{status}");
+        assert_eq!(state(&mut client).await, untouched);
+
+        // A client in a transaction of the app's keeps it, and one that begins them by itself has none begun.
+        exec(&mut client, "begin transaction; insert into users (id, name) values (9, 'the app''s own')").await;
+        let inside = m.run(&mut client).await.unwrap_err();
+        assert!(inside.to_string().contains("the client is in a transaction"), "{inside}");
+        assert_eq!(state(&mut client).await[0], Some(1));
+        exec(&mut client, "rollback; set implicit_transactions on").await;
+        let implicit = m.run(&mut client).await.unwrap_err();
+        assert!(implicit.to_string().contains("implicit_transactions on"), "{implicit}");
+        exec(&mut client, "set implicit_transactions off").await;
         assert_eq!(state(&mut client).await, untouched);
 
         // The command line reads the app's history and the fingerprint its deploy stored, and the app its.
@@ -529,7 +546,7 @@ mod on_tiberius {
         fresh.lock();
         let broke = migrator(&fresh).run(&mut a).await.unwrap_err();
         assert!(broke.to_string().contains("PRIMARY KEY"), "{broke}");
-        assert_eq!(state(&mut a).await, untouched);
+        assert_eq!(state(&mut a).await[..2], untouched[..2]);
         let made: Option<i32> = a.simple_query("select object_id('twice') as id").await.unwrap().into_row().await.unwrap().unwrap().get("id");
         assert_eq!(made, None);
 

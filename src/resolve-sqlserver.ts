@@ -37,7 +37,7 @@ function writerOf({ type, kind }: Inputs[string]): Write | undefined {
 }
 
 /** The code page of a text type: its name where it writes a character in one byte (`Declared`). */
-const page = (t: Inputs[string]["type"]): Declared[4] => (t.kind !== "string" ? undefined : t.encoding === undefined ? 2 : /^(?:windows-|IBM)/.test(t.encoding) ? t.encoding : undefined);
+const page = (t: Inputs[string]["type"]): Declared[4] => (t.kind !== "string" ? undefined : /^(?:windows-|IBM)/.test(t.encoding ?? "") ? t.encoding : t.encoding === "UTF-8" ? undefined : 2);
 
 /** A parameter's declaration, from the type the analysis deduced for it. */
 function declared({ type: t, bindLength, cast }: Inputs[string]): Declared | undefined {

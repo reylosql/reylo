@@ -540,8 +540,9 @@ fn declared(input: &Value) -> Option<String> {
     // The code page of a text type: its name where it writes a character in one byte.
     let page = || match t["encoding"].as_str() {
         _ if !text => None,
-        None => Some("2".to_string()),
-        Some(page) => (page.starts_with("windows-") || page.starts_with("IBM")).then(|| js_string(page)),
+        Some("UTF-8") => None,
+        Some(page) if page.starts_with("windows-") || page.starts_with("IBM") => Some(js_string(page)),
+        _ => Some("2".to_string()),
     };
     let one = json!([name]);
     Some(

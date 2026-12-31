@@ -2643,6 +2643,7 @@ dependencies = [
  "bigdecimal",
  "bit-vec 0.8.0",
  "chrono",
+ "encoding_rs",
  "futures-core",
  "futures-util",
  "half",

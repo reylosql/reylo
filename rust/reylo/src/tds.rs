@@ -4,7 +4,7 @@
 //!
 //! A decimal, a text or a time that the declared type would round or cut is declared as one that holds it, so
 //! that it's compared as the value it is. Where the result takes the parameter's own type, or its cast names
-//! one, the type stays: a finer time is cut to it, and a decimal it can't hold is refused.
+//! one, the type stays: a finer time is cut to it, and a decimal, a text or bytes it can't hold are refused.
 
 #[cfg(any(feature = "chrono", feature = "_time"))]
 use crate::moment::Moment;
@@ -31,6 +31,9 @@ pub enum Error {
     RowNotFound,
     /// The statement returned a second row, where Reylo inferred at most one.
     UnexpectedRow(UnexpectedRow),
+    /// The statement returned a second result set, where its row is typed from the first: a trigger's rows, for
+    /// one, come before those of the query that set it off.
+    UnexpectedResult,
     /// A parameter SQL Server has no such value of, refused before the statement is sent.
     #[non_exhaustive]
     Parameter { name: String, source: BoxError },
@@ -49,6 +52,7 @@ impl fmt::Display for Error {
             Error::SqlServer(e) => e.fmt(f),
             Error::RowNotFound => f.write_str("the statement returned no row, where it returns one"),
             Error::UnexpectedRow(e) => e.fmt(f),
+            Error::UnexpectedResult => f.write_str("the statement returned more than one result set, as where a trigger returns rows of its own: Reylo types the first alone, so return the others from statements of their own"),
             Error::Parameter { name, source } => write!(f, "the parameter {name}: {source}"),
             Error::Column { name, source } => write!(f, "column {name}: {source}"),
         }
@@ -59,7 +63,7 @@ impl std::error::Error for Error {
     fn source(&self) -> Option<&(dyn std::error::Error + 'static)> {
         match self {
             Error::SqlServer(e) => Some(e),
-            Error::RowNotFound => None,
+            Error::RowNotFound | Error::UnexpectedResult => None,
             Error::UnexpectedRow(e) => Some(e),
             Error::Parameter { source, .. } | Error::Column { source, .. } => Some(&**source),
         }
@@ -109,10 +113,12 @@ pub enum Declared {
     Moment { name: &'static str, kept: bool },
     /// A decimal of so many digits before its point and after it, by its type's name with them.
     Decimal { name: &'static str, whole: u32, scale: u32, kept: bool },
-    /// Bytes, UTF-16 text or a code page's text of at most so many, none for no bound.
-    Bytes(u32),
-    Wide(u32),
-    Narrow(u32),
+    /// Bytes of at most so many, 0 for no bound: any past it are refused where `kept`.
+    Bytes { most: u32, kept: bool },
+    /// Text of at most so many UTF-16 units.
+    Wide { most: u32, kept: bool },
+    /// Text of at most so many bytes in `page`, the database's code page.
+    Narrow { most: u32, kept: bool, page: &'static str },
 }
 
 /// A value on its way to the server.
@@ -180,7 +186,7 @@ written! {
     Vec<u8> => |v| Value::Bytes(v.as_slice().into()),
     #[cfg(feature = "uuid")] ::uuid::Uuid => |v| Value::Uuid(*v),
     #[cfg(feature = "rust_decimal")] ::rust_decimal::Decimal => |v| Value::Decimal(v.to_string()),
-    #[cfg(feature = "bigdecimal")] ::bigdecimal::BigDecimal => |v| Value::Decimal(v.to_plain_string()),
+    #[cfg(feature = "bigdecimal")] ::bigdecimal::BigDecimal => |v| Value::Decimal(crate::exact::plain(v, 38).ok_or("SQL Server's decimals hold 38 digits, and this one has more")?),
     JsonText => |v| Value::Text(v.0.as_ref().map_err(|why| why.clone())?.as_str().into()),
 }
 
@@ -249,25 +255,63 @@ fn clock_of(ticks: u64) -> (u8, u8, u8, u32) {
 /// A parameter as `sp_executesql` takes it: the type it is declared as, and its value.
 type Sending<'a> = (Cow<'static, str>, ColumnData<'a>);
 
-fn sized<'a>(name: &str, most: u32, length: usize, value: ColumnData<'a>) -> Sending<'a> {
+/// A value of `length`, declared as the type `name` of `most`, or as its `max` for one past that, which a type
+/// that's `kept` refuses: the server would cut it.
+fn sized<'a>(name: &str, most: u32, kept: bool, length: usize, value: ColumnData<'a>) -> Read<Sending<'a>> {
+    if kept && most > 0 && length > most as usize {
+        return Err(format!("its cast to {name}({most}) would cut it").into());
+    }
     // An empty one has no bound either: what it is joined to isn't cut at 8000 bytes then.
     let bounded = most > 0 && length > 0 && length <= most as usize;
-    (if bounded { format!("{name}({most})") } else { format!("{name}(max)") }.into(), value)
+    Ok((if bounded { format!("{name}({most})") } else { format!("{name}(max)") }.into(), value))
 }
 
-fn wide(most: u32, text: Cow<'_, str>) -> Sending<'_> {
-    sized("nvarchar", most, text.encode_utf16().count(), ColumnData::String(Some(text)))
-}
-
-/// Text past ASCII goes as an `nvarchar`, since a `varchar` parameter is in the database's code page, which may
-/// not be the column's.
-fn narrow(most: u32, text: Cow<'_, str>) -> Sending<'_> {
-    if !text.is_ascii() {
-        return wide(4000, text);
+/// How many bytes `text` takes in the code page `page`. The server writes a character the page lacks as a `?`, or
+/// as one that looks like it, and reports nothing.
+fn in_page(page: &str, text: &str) -> Read<usize> {
+    if text.is_ascii() {
+        return Ok(text.len());
     }
+    let encoding = encoding_rs::Encoding::for_label(page.as_bytes());
+    if let Some(bytes) = encoding.and_then(|encoding| encoded(encoding, text)) {
+        return Ok(bytes);
+    }
+    let lacks = |c: &char| !c.is_ascii() && encoding.is_none_or(|encoding| encoded(encoding, c.encode_utf8(&mut [0; 4])).is_none());
+    let c = text.chars().find(lacks).unwrap_or(char::REPLACEMENT_CHARACTER);
+    let not = if encoding.is_some() { "doesn't have" } else { "may not have" };
+    Err(format!("it has the character {c} (U+{:04X}), which the database's code page {not}: cast it to nvarchar in the statement", u32::from(c)).into())
+}
+
+/// How many bytes `text` takes in `encoding`, or none where SQL Server's table of it lacks a character. The standard's
+/// tables write a few as others (`¥` as Shift JIS's backslash), and have more in GBK and Big5, where the server's keep
+/// those places for private use.
+fn encoded(encoding: &'static encoding_rs::Encoding, text: &str) -> Option<usize> {
+    let (bytes, _, lacks) = encoding.encode(text);
+    if lacks || encoding.decode_without_bom_handling(&bytes).0 != text {
+        return None;
+    }
+    let private: fn(u16) -> bool = match encoding.name() {
+        "GBK" => |pair| matches!(pair, 0xA8BC | 0xA8BF | 0xA989..=0xA995 | 0xFE50..),
+        "Big5" => |pair| matches!(pair, 0xC6A1..=0xC8FE | 0xFA40..),
+        _ => return Some(bytes.len()),
+    };
+    let mut at = 0;
+    while let Some(&lead) = bytes.get(at) {
+        // Every pair's first byte is past ASCII, and so is GBK's euro, a byte alone.
+        let pair = bytes.get(at + 1).filter(|_| lead > 0x80).map(|&trail| u16::from_be_bytes([lead, trail]));
+        if pair.is_some_and(private) {
+            return None;
+        }
+        at += if pair.is_some() { 2 } else { 1 };
+    }
+    Some(bytes.len())
+}
+
+fn narrow<'a>(most: u32, kept: bool, page: &str, text: Cow<'a, str>) -> Read<Sending<'a>> {
+    let length = in_page(page, &text)?;
     // What a varchar(8000) is added to is cut at 8000 bytes without an error, and a varchar(max)'s isn't.
-    let most = if text.len() > 4000 { 0 } else { most };
-    sized("varchar", most, text.len(), ColumnData::String(Some(text)))
+    let most = if length > 4000 && !kept { 0 } else { most };
+    sized("varchar", most, kept, length, ColumnData::String(Some(text)))
 }
 
 /// A decimal as the type the statement gives it, or as one that holds it, with a digit to spare that `round()`
@@ -276,9 +320,6 @@ fn decimal<'a>(name: &'static str, whole: u32, scale: u32, digits: String) -> Se
     let unsigned = digits.trim_start_matches(['+', '-']);
     let (before, after) = unsigned.split_once('.').unwrap_or((unsigned, ""));
     let (before, after) = (before.trim_start_matches('0').len() as u32, after.trim_end_matches('0').len() as u32);
-    if before + after > 38 {
-        return wide(4000, digits.into());
-    }
     let ty = if before > whole || after > scale {
         let scale = after.max(scale.min(37_u32.saturating_sub(before)));
         format!("decimal({}, {scale})", (before.max(whole) + 1 + scale).min(38)).into()
@@ -329,10 +370,10 @@ impl Declared {
     /// The type `value` is declared as, and what is sent of it; or why the type doesn't hold it.
     fn hold<'a>(self, value: Value<'a>) -> Read<Sending<'a>> {
         Ok(match (self, value) {
-            (_, Value::Null) => self.null(),
-            (Declared::Bytes(most), Value::Bytes(bytes)) => sized("varbinary", most, bytes.len(), ColumnData::Binary(Some(bytes))),
-            (Declared::Wide(most), Value::Text(text)) => wide(most, text),
-            (Declared::Narrow(most), Value::Text(text)) => narrow(most, text),
+            (_, Value::Null) => self.null()?,
+            (Declared::Bytes { most, kept }, Value::Bytes(bytes)) => sized("varbinary", most, kept, bytes.len(), ColumnData::Binary(Some(bytes)))?,
+            (Declared::Wide { most, kept }, Value::Text(text)) => sized("nvarchar", most, kept, text.encode_utf16().count(), ColumnData::String(Some(text)))?,
+            (Declared::Narrow { most, kept, page }, Value::Text(text)) => narrow(most, kept, page, text)?,
             (Declared::Decimal { name, whole, scale, kept: false }, Value::Decimal(digits)) => decimal(name, whole, scale, digits),
             (Declared::Decimal { name, whole, scale, kept: true }, Value::Decimal(digits)) => {
                 crate::fit::digits(&digits, whole + scale, scale as i32).map_err(|why| format!("it {why}"))?;
@@ -367,12 +408,12 @@ impl Declared {
     }
 
     /// NULL, of a type SQL Server converts into this one.
-    fn null(self) -> Sending<'static> {
+    fn null(self) -> Read<Sending<'static>> {
         match self {
-            Declared::As(name) | Declared::Clock { name, .. } | Declared::Moment { name, .. } | Declared::Decimal { name, .. } => (name.into(), ColumnData::String(None)),
-            Declared::Bytes(most) => sized("varbinary", most, 1, ColumnData::Binary(None)),
-            Declared::Wide(most) => sized("nvarchar", most, 1, ColumnData::String(None)),
-            Declared::Narrow(most) => sized("varchar", most, 1, ColumnData::String(None)),
+            Declared::As(name) | Declared::Clock { name, .. } | Declared::Moment { name, .. } | Declared::Decimal { name, .. } => Ok((name.into(), ColumnData::String(None))),
+            Declared::Bytes { most, .. } => sized("varbinary", most, false, 1, ColumnData::Binary(None)),
+            Declared::Wide { most, .. } => sized("nvarchar", most, false, 1, ColumnData::String(None)),
+            Declared::Narrow { most, .. } => sized("varchar", most, false, 1, ColumnData::String(None)),
         }
     }
 }
@@ -816,17 +857,24 @@ impl Places {
 /// A row, as the query's own.
 type Decode<T> = fn(&Row, &Places) -> Result<T>;
 
-/// The next row of the statement's result, which is the first its batch returns. The rest is read past, so that
-/// an error after its rows is the query's.
+/// The next row of the statement's result. What follows its rows is read too, so that an error after them is the
+/// query's.
 async fn next(items: &mut CommandStream<'_>) -> Result<Option<Row>> {
     while let Some(item) = items.try_next().await? {
-        if let CommandItem::Row(row) = item {
-            if row.result_index() == 0 {
-                return Ok(Some(row));
-            }
+        match item {
+            CommandItem::Row(row) if row.result_index() == 0 => return Ok(Some(row)),
+            CommandItem::Metadata(result) if result.result_index() > 0 => return Err(refused(items, Error::UnexpectedResult).await),
+            _ => {}
         }
     }
     Ok(None)
+}
+
+/// `why`, once the rest of the result is read: a transaction that ends in it is otherwise one the driver goes on
+/// naming to the server, which then refuses the client's every statement.
+async fn refused(items: &mut CommandStream<'_>, why: Error) -> Error {
+    while let Ok(Some(_)) = items.try_next().await {}
+    why
 }
 
 /// The UUID a column holds, for a field of the crate's own row declared a `Uuid`.
@@ -848,7 +896,7 @@ pub async fn at_most_one<C: Connection, T>(db: &mut C, sent: Sent<'_>, columns: 
     let mut items = db.start(sent.command()?).await?;
     let Some(first) = next(&mut items).await? else { return Ok(None) };
     if next(&mut items).await?.is_some() {
-        return Err(Error::UnexpectedRow(UnexpectedRow { sql: sent.sql }));
+        return Err(refused(&mut items, Error::UnexpectedRow(UnexpectedRow { sql: sent.sql })).await);
     }
     decode(&first, &Places::find(&first, columns)?).map(Some)
 }
@@ -859,24 +907,34 @@ pub async fn many<C: Connection, T>(db: &mut C, sent: Sent<'_>, columns: &[&str]
     let mut items = db.start(sent.command()?).await?;
     let (mut out, mut places) = (Vec::new(), None);
     while let Some(row) = next(&mut items).await? {
-        let places = match &mut places {
-            Some(places) => places,
-            none => none.insert(Places::find(&row, columns)?),
-        };
-        out.push(decode(&row, places)?);
+        match read(&row, &mut places, columns, decode) {
+            Ok(value) => out.push(value),
+            Err(why) => return Err(refused(&mut items, why).await),
+        }
     }
     Ok(out)
 }
 
-/// How many rows a statement that returns none wrote: the last count of its batch, since a trigger's own come
-/// before its statement's.
+/// A row, by where its statement's first held each column.
+fn read<T>(row: &Row, places: &mut Option<Places>, columns: &[&str], decode: Decode<T>) -> Result<T> {
+    let places = match places {
+        Some(places) => places,
+        none => none.insert(Places::find(row, columns)?),
+    };
+    decode(row, places)
+}
+
+/// How many rows a statement that returns none wrote: its last count, since a trigger's own come before it. The
+/// driver counts 0 for a statement that counts nothing too, as a `commit`, so that a batch's is the last that
+/// isn't 0.
 #[doc(hidden)]
-pub async fn affected<C: Connection>(db: &mut C, sent: Sent<'_>) -> Result<u64> {
+pub async fn affected<C: Connection>(db: &mut C, sent: Sent<'_>, batch: bool) -> Result<u64> {
     let mut items = db.start(sent.command()?).await?;
     let mut count = 0;
     while let Some(item) = items.try_next().await? {
-        if let CommandItem::RowsAffected(rows) = item {
-            count = rows;
+        match item {
+            CommandItem::RowsAffected(rows) if rows > 0 || !batch => count = rows,
+            _ => {}
         }
     }
     Ok(count)
@@ -895,12 +953,10 @@ pub fn stream<'e, C: Connection, T: Send + 'e>(db: &'e mut C, sent: Result<Comma
             State::Rows(items, places) => (items, places),
         };
         let Some(row) = next(&mut items).await? else { return Ok(None) };
-        let found = match places.take() {
-            Some(places) => places,
-            None => Places::find(&row, columns)?,
-        };
-        let value = decode(&row, &found)?;
-        Ok(Some((value, State::Rows(items, Some(found)))))
+        match read(&row, &mut places, columns, decode) {
+            Ok(value) => Ok(Some((value, State::Rows(items, places)))),
+            Err(why) => Err(refused(&mut items, why).await),
+        }
     }))
 }
 
@@ -928,11 +984,40 @@ mod tests {
     #[test]
     fn text_is_declared_as_its_column_unless_that_would_cut_it() {
         let text = |declared: Declared, value: &'static str| self::declared(declared, Value::Text(value.into()));
-        assert_eq!((text(Declared::Narrow(20), "ada"), text(Declared::Narrow(2), "ada"), text(Declared::Narrow(0), "ada")), ("varchar(20)".into(), "varchar(max)".into(), "varchar(max)".into()));
-        // Past ASCII a varchar's bytes are the database's code page's, not the column's.
-        assert_eq!((text(Declared::Narrow(20), "é"), text(Declared::Wide(1), "é"), text(Declared::Wide(1), "😀")), ("nvarchar(4000)".into(), "nvarchar(1)".into(), "nvarchar(max)".into()));
-        assert_eq!((text(Declared::Wide(10), ""), self::declared(Declared::Bytes(2), Value::Bytes([1, 2, 3][..].into()))), ("nvarchar(max)".into(), "varbinary(max)".into()));
-        assert_eq!((self::declared(Declared::Narrow(20), Value::Null), held(Declared::Bytes(4), Value::Null).unwrap()), ("varchar(20)".into(), ("varbinary(4)".into(), ColumnData::Binary(None))));
+        let (narrow, wide, bytes) = (|most, page| Declared::Narrow { most, kept: false, page }, |most| Declared::Wide { most, kept: false }, |most| Declared::Bytes { most, kept: false });
+        assert_eq!([(20, "ada"), (2, "ada"), (0, "ada"), (2, "éß"), (1, "éß")].map(|(most, value)| text(narrow(most, "windows-1252"), value)), ["varchar(20)", "varchar(max)", "varchar(max)", "varchar(2)", "varchar(max)"]);
+        // By the bytes of its page.
+        assert_eq!([("UTF-8", "éß"), ("Windows-31J", "李ｱ"), ("GBK", "李€")].map(|(page, value)| text(narrow(3, page), value)), ["varchar(max)", "varchar(3)", "varchar(3)"]);
+        assert_eq!((text(wide(1), "é"), text(wide(1), "😀"), text(wide(10), "")), ("nvarchar(1)".into(), "nvarchar(max)".into(), "nvarchar(max)".into()));
+        assert_eq!(self::declared(bytes(2), Value::Bytes([1, 2, 3][..].into())), "varbinary(max)");
+        assert_eq!((self::declared(narrow(20, ""), Value::Null), held(bytes(4), Value::Null).unwrap()), ("varchar(20)".into(), ("varbinary(4)".into(), ColumnData::Binary(None))));
+    }
+
+    #[test]
+    fn text_its_page_lacks_or_its_cast_would_cut_is_refused() {
+        let refused = |declared: Declared, value: Value<'static>| held(declared, value).unwrap_err();
+        for (page, value, c) in [("windows-1252", "Łódź", "Ł (U+0141), which the database's code page doesn't have"), ("Windows-31J", "é李", "é"), ("Big5", "a😀", "😀"), ("Windows-31J", "日¥", "¥"), ("Big5", "中Я", "Я"), ("GBK", "中€ḿ", "ḿ"), ("IBM850", "é", "é (U+00E9), which the database's code page may not have"), ("", "é", "é")] {
+            let why = refused(Declared::Narrow { most: 20, kept: false, page }, Value::Text(value.into()));
+            assert!(why.starts_with(&format!("it has the character {c}")), "{why}");
+        }
+        let latin = Declared::Narrow { most: 2, kept: true, page: "windows-1252" };
+        assert_eq!((declared(latin, Value::Text("éß".into())), refused(latin, Value::Text("éß ".into()))), ("varchar(2)".into(), "its cast to varchar(2) would cut it".into()));
+        assert_eq!(refused(Declared::Wide { most: 1, kept: true }, Value::Text("😀".into())), "its cast to nvarchar(1) would cut it");
+        assert_eq!(refused(Declared::Bytes { most: 2, kept: true }, Value::Bytes([1, 2, 3][..].into())), "its cast to varbinary(2) would cut it");
+        assert_eq!(declared(Declared::Wide { most: 0, kept: true }, Value::Text("long".into())), "nvarchar(max)");
+    }
+
+    #[cfg(feature = "bigdecimal")]
+    #[test]
+    fn a_decimal_of_any_exponent_is_its_digits_or_refused() {
+        let of = |text: &str| match text.parse::<::bigdecimal::BigDecimal>().unwrap().value() {
+            Ok(Value::Decimal(digits)) => digits,
+            other => format!("{:?}", other.map_err(|e| e.to_string()).unwrap_err()),
+        };
+        assert_eq!(["0", "0e50", "-1.50", "12e3", "1e37", "1e-38", "-0.05", "100.001"].map(of), ["0".into(), "0".into(), "-1.5".into(), "12000".into(), format!("1{}", "0".repeat(37)), format!("0.{}1", "0".repeat(37)), "-0.05".into(), "100.001".to_string()]);
+        for past in ["1e38", "1e-39", "1e9223372036854775807", "1e-9223372036854775807", "1.00000000000000000000000000000000000001", "123456789012345678901234567890123456789"] {
+            assert!(of(past).contains("hold 38 digits"), "{past}");
+        }
     }
 
     #[test]
@@ -943,7 +1028,6 @@ mod tests {
             assert_eq!(declared(price(false), of(digits)), ty, "{digits}");
         }
         assert_eq!(declared(price(false), of("0.00000000000000000000000000000000000001")), "decimal(38, 38)");
-        assert_eq!(declared(price(false), of("1234567890123456789012345678901234567890")), "nvarchar(4000)");
         assert_eq!(declared(price(true), of("1.500")), "decimal(6, 2)");
         assert!(held(price(true), of("1.505")).unwrap_err().contains("would be rounded") && held(price(true), of("12345")).unwrap_err().contains("too large"));
     }

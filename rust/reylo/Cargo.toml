@@ -26,6 +26,8 @@ sqlx08 = { package = "sqlx", version = "0.8", default-features = false, features
 tokio-postgres = { version = "0.7.17", default-features = false, optional = true }
 # tiberius, which SQL Server's queries run on, over any stream: the app picks its TLS.
 tiberius = { version = "0.13", default-features = false, features = ["tds73"], optional = true }
+# The characters of each code page a varchar is in, as tiberius reads them.
+encoding_rs = { version = "0.8", optional = true }
 serde = { version = "1", features = ["derive"] }
 # Without float_roundtrip, a number inside JSON can be read as the `f64` beside its own.
 serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
@@ -77,7 +79,7 @@ _sqlx = ["reylo-macros?/sqlx"]
 tokio_postgres_0_7 = ["dep:tokio-postgres", "reylo-macros?/tokio_postgres"]
 # tiberius 0.13, for SQL Server alone, with macros of its own too: `reylo::tiberius::query!` and
 # `#[reylo::tiberius::sql]`.
-tiberius_0_13 = ["dep:tiberius", "reylo-macros?/tiberius"]
+tiberius_0_13 = ["dep:tiberius", "dep:encoding_rs", "reylo-macros?/tiberius"]
 # `reylo::query!`, `#[reylo::sql]` and `#[reylo::reflect]`, which type a statement as the crate
 # compiles: each database's feature builds its engine and client into them.
 macros = ["dep:reylo-macros", "reylo-macros/query"]
