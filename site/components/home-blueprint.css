@@ -1,7 +1,7 @@
 /* ── Homepage blueprint layout (components/home-landing.tsx) ──────────────────
    Full-page architectural blueprint layout over a centered sentence-and-visual scroll and closing
    CTA: sticky announcement banner above the nav, continuous 1024px (16 × 64px exact) vertical rails
-   with `+` crosshairs, glowing yellow beat indices, and a hero of words and code over a 64px
+   with `+` crosshairs, glowing yellow beat indices, and a hero of a headline and code over a 64px
    drafting grid. Whole-pixel line heights throughout; zero scroll listeners. */
 
 /* Smooth anchor scrolling when motion is allowed. */
@@ -346,19 +346,12 @@
   margin-top: 2rem;
 }
 
-/* ── Homepage hero: the words, and one window of code ──
+/* ── Homepage hero: a headline, and one window of code ──
    The window is as tall as its taller language (components/inference-examples.css, .rh-langs-stack),
    so choosing the other moves nothing. get_author.sql hangs over its lower corner by `--rh-out`,
-   three characters, and by one line of code. */
+   three characters, and by one line of code. A phone's hero is the headline alone, and the code has
+   a band of its own under the install (.rh-phone-code). */
 .rh-bp-hero.rh-hero {
-  --rh-code: 0.90625rem;
-  --rh-lh: 1.5rem;
-  --rh-bar: 2.375rem;
-  --rh-x: 1rem;
-  --rh-y: 1.125rem;
-  --rh-sql-lines: 5;
-  --rh-sql-h: calc(var(--rh-bar) + 2 * var(--rh-y) + var(--rh-sql-lines) * var(--rh-lh) + 2px);
-  --rh-out: 1.625rem;
   padding: 4rem 1.75rem 4.25rem;
 }
 
@@ -385,11 +378,23 @@
 }
 
 .rh-hero-code {
+  --rh-code: 0.90625rem;
+  --rh-lh: 1.5rem;
+  --rh-bar: 2.375rem;
+  --rh-x: 1rem;
+  --rh-y: 1.125rem;
+  --rh-sql-lines: 5;
+  --rh-sql-h: calc(var(--rh-bar) + 2 * var(--rh-y) + var(--rh-sql-lines) * var(--rh-lh) + 2px);
+  --rh-out: 1.625rem;
   width: min(100%, 35rem);
   min-width: 0;
   margin-top: 2.5rem;
   padding: 0 var(--rh-out) var(--rh-lh) 0;
   text-align: left;
+}
+
+.rh-phone-code {
+  display: none;
 }
 
 .rh-hero-win .ml-bar,
@@ -409,19 +414,21 @@
 }
 
 .rh-hero-tabs [role='tab'] {
-  /* 5px/4px centres Geist Mono in the tab at this bar's height (ink-align.mjs: +0.19px). */
-  padding: 5px 10px 4px;
-  border: 0;
+  /* 4px/3px inside the border centres Geist Mono in the tab at this bar's height (ink-align.mjs: +0.19px). */
+  padding: 4px 9px 3px;
+  border: 1px solid transparent;
   border-radius: 0;
   background: transparent;
   font: 500 0.75rem/1rem var(--font-code);
   color: var(--color-fd-muted-foreground);
   white-space: nowrap;
   cursor: pointer;
-  transition: color 120ms, background-color 120ms;
+  transition: color 120ms, background-color 120ms, border-color 120ms;
 }
 
-.rh-hero-tabs [role='tab']:hover {
+.rh-hero-tabs [role='tab']:not([data-state='active']):hover {
+  border-color: color-mix(in oklab, var(--color-fd-border) 75%, transparent);
+  background: color-mix(in oklab, var(--color-fd-foreground) 4%, transparent);
   color: var(--color-fd-foreground);
 }
 
@@ -439,10 +446,6 @@
   padding: 0;
   font: 400 var(--rh-code) / var(--rh-lh) var(--font-code);
   overflow: visible;
-}
-
-.rh-hero-win .rh-hero-narrow {
-  display: none;
 }
 
 .rh-hero-call {
@@ -477,21 +480,22 @@
   padding: var(--rh-y) var(--rh-x);
 }
 
-.rh-hero .rh-hero-actions {
-  margin-top: 2.25rem;
-}
-
 @media (min-width: 1100px) {
+  .rh-bp-hero.rh-hero {
+    padding: 4.5rem var(--rh-inset);
+  }
+
   .rh-hero-grid {
-    grid-template-columns: 25.25rem minmax(0, 1fr);
-    grid-template-rows: minmax(0, 1fr) auto auto auto minmax(0, 1fr);
+    grid-template-columns: minmax(0, 1fr) 33.9375rem;
     column-gap: 1.5rem;
+    align-items: center;
     justify-items: start;
     text-align: left;
   }
 
-  .rh-hero-grid > .rh-hero-h1 {
-    grid-area: 2 / 1;
+  .rh-hero-h1 {
+    /* The R's stem on the frame's inset. */
+    margin-left: -3px;
     font-size: 4.25rem;
     line-height: 4.5rem;
   }
@@ -500,39 +504,14 @@
     display: inline;
   }
 
-  .rh-hero-grid > .rh-bp-tagline {
-    grid-area: 3 / 1;
-    max-width: 20rem;
-    margin: 1.5rem 0 0;
-    font-size: 1.125rem;
-  }
-
-  .rh-hero-grid > .rh-hero-actions {
-    grid-area: 4 / 1;
-    justify-self: stretch;
-  }
-
   .rh-hero-grid > .rh-hero-code {
-    grid-area: 1 / 2 / 6 / 3;
-    align-self: center;
+    --rh-x: 1.125rem;
     width: 100%;
     margin: 0;
   }
 
-  .rh-hero .rh-hero-actions .ml-big {
-    flex-direction: column;
-    align-items: stretch;
-    gap: 0.75rem;
-  }
-
-  .rh-hero .rh-hero-actions .ml-cmd {
-    gap: 0.5rem;
-    padding: 0 0.375rem 0 0.875rem;
-    font-size: 0.75rem;
-  }
-
-  .rh-hero .rh-hero-actions .ml-docs {
-    align-self: flex-start;
+  .rh-hero-win .rh-hero-sql {
+    left: 3.75rem;
   }
 }
 
@@ -743,215 +722,6 @@
   max-width: none;
 }
 
-.rh-diagram-plain {
-  max-width: 42rem;
-  margin: 0 auto;
-}
-
-.rh-diagram-plain figure {
-  margin: 0;
-}
-
-.rh-workflow {
-  display: flex;
-  flex-direction: column;
-  gap: 1rem;
-}
-
-.rh-workflow-tabs {
-  display: flex;
-  flex-wrap: wrap;
-  justify-content: center;
-  gap: 0.375rem;
-}
-
-.rh-workflow-tabs button {
-  position: relative;
-  /* 8px/7px centres IBM Plex Sans inside the 0px tab (ink-align.mjs: -0.13px). */
-  padding: 8px 12px 7px;
-  border: 1px solid color-mix(in oklab, var(--color-fd-border) 70%, transparent);
-  border-radius: 0;
-  background: transparent;
-  font: 500 0.8125rem/18px var(--font-text);
-  color: var(--color-fd-muted-foreground);
-  transition: color 120ms, background-color 120ms, border-color 120ms;
-}
-
-.rh-workflow-tabs button:hover {
-  border-color: var(--color-fd-border);
-  background: color-mix(in oklab, var(--color-fd-foreground) 3.5%, transparent);
-  color: var(--color-fd-foreground);
-}
-
-.rh-workflow-tabs button.on {
-  border-color: var(--reylo-tab-on-border);
-  background: var(--reylo-tab-on-bg);
-  color: var(--reylo-tab-on-fg);
-}
-
-.rh-workflow-panel {
-  text-align: left;
-}
-
-.rh-bp-page .rh-import .ml-editor {
-  width: 78%;
-}
-
-.rh-bp-page .rh-import .ml-under {
-  margin-left: 10%;
-}
-
-.rh-bp-page .rh-agent .ml-editor {
-  width: 86%;
-}
-
-/* ── Window title bar with right-aligned TypeScript | Rust switch ── */
-.rh-bar-split {
-  justify-content: space-between;
-}
-
-.rh-bar-name {
-  min-width: 0;
-}
-
-.rh-bar-title {
-  display: inline-flex;
-  align-items: center;
-  gap: 0.5rem;
-}
-
-.rh-bar-lang {
-  margin-left: auto;
-  flex: none;
-}
-
-.ml-win .rh-bar-lang .dk-variant-switch [role='tablist'] {
-  border-color: var(--color-fd-border);
-  background: var(--color-fd-background);
-}
-
-.ml-win .rh-bar-lang .dk-variant-switch [role='tab'] {
-  padding: 3.5px 7px 2.5px;
-  color: var(--color-fd-muted-foreground);
-}
-
-.ml-win .rh-bar-lang .dk-variant-switch [role='tab']:hover {
-  color: var(--color-fd-foreground);
-}
-
-.ml-win .rh-bar-lang .dk-variant-switch [role='tab'][data-state='active'],
-.ml-win .rh-bar-lang .dk-variant-switch:not(:has([role='tab'][data-state='active'])) [role='tab']:first-child {
-  color: var(--color-fd-primary);
-  background: var(--dk-switch-on);
-}
-
-.dark .ml-win .rh-bar-lang .dk-variant-switch [role='tablist'] {
-  border-color: hsl(0 0% 22%);
-  background: hsl(0 0% 6.5%);
-}
-
-.dark .ml-win .rh-bar-lang .dk-variant-switch [role='tab'] {
-  color: hsl(0 0% 58%);
-}
-
-.dark .ml-win .rh-bar-lang .dk-variant-switch [role='tab']:hover {
-  color: hsl(0 0% 90%);
-}
-
-.dark .ml-win .rh-bar-lang .dk-variant-switch [role='tab'][data-state='active'],
-.dark .ml-win .rh-bar-lang .dk-variant-switch:not(:has([role='tab'][data-state='active'])) [role='tab']:first-child {
-  color: var(--reylo-tab-on-fg);
-  background: var(--reylo-tab-on-bg);
-}
-
-/* ── Language-switched code windows (ImportVisual, AgentEdit, ErrorWindow) ── */
-.rh-lang-win-body {
-  position: relative;
-}
-
-.rh-lang-win-body > .rh-code {
-  padding: 1.25rem 1.5rem 9.5rem;
-  color: var(--ml-win-fg);
-}
-
-.rh-agent .rh-lang-win-body > .rh-code {
-  padding-bottom: calc(9.5rem + var(--rh-lh));
-}
-
-/* Inside .rh-lang-win-body (below .ml-bar), .rh-hover positions from the top of the body, not the bar. */
-.rh-lang-win-body .rh-hover {
-  top: calc(1.25rem + 5 * var(--rh-lh) + 4px);
-}
-
-.rh-lang-win-body.rh-rs-body > .rh-rs-code,
-.rh-agent .rh-lang-win-body.rh-rs-body > .rh-rs-code {
-  padding-bottom: calc(var(--rh-type-lines) * var(--rh-lh) + 3.25rem);
-}
-
-.rh-rs-body .rh-rs-hover {
-  top: calc(1.25rem + var(--rh-line) * var(--rh-lh) + 4px);
-  left: calc(1.5rem + var(--rh-col) * 1ch - 0.875rem - 1px);
-}
-
-/* The diagnostics beat: TypeScript diagnostic body and Rust cargo build terminal error. */
-.rh-error-ts {
-  position: relative;
-}
-
-.rh-error-ts > .rh-code {
-  padding: 1.25rem 1.5rem 5.5rem;
-  color: var(--ml-win-fg);
-}
-
-.rh-error-ts .rh-diag {
-  top: calc(1.25rem + (var(--rh-at) + 1) * var(--rh-lh) + 6px);
-}
-
-.rh-rs-term {
-  padding: 1.25rem 1.5rem;
-  font-size: 0.78125rem;
-  line-height: 1.375rem;
-  color: var(--ml-win-fg);
-}
-
-.rh-rt-er {
-  color: #cf222e;
-  font-weight: 700;
-}
-
-.rh-rt-b {
-  color: #1f2328;
-  font-weight: 700;
-}
-
-.rh-rt-bl {
-  color: #0550ae;
-  font-weight: 700;
-}
-
-.rh-rt-ps {
-  color: var(--ml-win-dim);
-}
-
-.rh-rt-c {
-  color: #1f2328;
-}
-
-.dark .rh-rt-er {
-  color: hsl(2 78% 66%);
-}
-
-.dark .rh-rt-b {
-  color: hsl(0 0% 98%);
-}
-
-.dark .rh-rt-bl {
-  color: hsl(212 92% 68%);
-}
-
-.dark .rh-rt-c {
-  color: hsl(0 0% 98%);
-}
 /* ── Medium & narrow screens ── */
 @media (max-width: 1074px) {
   .rh-bp-page .ml-nav,
@@ -1012,46 +782,6 @@
     left: 1rem;
   }
 
-  .rh-lang-win-body > .rh-code {
-    padding: 0.875rem 0.75rem 8.5rem;
-  }
-
-  .rh-agent .rh-lang-win-body > .rh-code {
-    padding-bottom: calc(8.5rem + var(--rh-lh));
-  }
-
-  /* .rh-bp-page outranks home-landing.css's phone `.rh-import .rh-hover`, whose top counts the bar. */
-  .rh-bp-page .rh-lang-win-body .rh-hover {
-    top: calc(0.875rem + 5 * var(--rh-lh) + 4px);
-    left: 0.75rem;
-  }
-
-  .rh-lang-win-body.rh-rs-body > .rh-rs-code,
-  .rh-agent .rh-lang-win-body.rh-rs-body > .rh-rs-code {
-    padding-bottom: calc(var(--rh-type-lines) * var(--rh-lh) + 2.75rem);
-  }
-
-  .rh-bp-page .rh-rs-body .rh-rs-hover {
-    top: calc(0.875rem + var(--rh-line) * var(--rh-lh) + 4px);
-    left: 0.75rem;
-  }
-
-  .rh-error-ts > .rh-code {
-    padding: 0.875rem 0.75rem 5.5rem;
-  }
-
-  .rh-error-ts .rh-diag {
-    top: calc(0.875rem + (var(--rh-at) + 1) * var(--rh-lh) + 6px);
-    left: 0.75rem;
-    max-width: calc(100% - 1.5rem);
-  }
-
-  .rh-rs-term {
-    padding: 0.875rem 0.75rem;
-    font-size: 0.6875rem;
-    line-height: 1.125rem;
-  }
-
   .rh-hero-actions {
     width: 100%;
   }
@@ -1090,19 +820,33 @@
     line-height: 1.5rem;
   }
 
-  .rh-bp-page .rh-import .ml-editor,
-  .rh-bp-page .rh-agent .ml-editor {
-    width: auto;
-  }
-
-  .rh-bp-page .rh-import .ml-under {
-    margin-left: 0;
-  }
 }
 
 @media (max-width: 699px) {
-  /* As large as the longest line, 41 characters, allows: 12px at 390px wide. */
   .rh-bp-hero.rh-hero {
+    padding: 3.75rem 0.75rem 4rem;
+  }
+
+  .rh-hero-h1 {
+    font-size: clamp(2.75rem, 16.4vw, 4.25rem);
+    line-height: 1.06;
+  }
+
+  .rh-hero-h1 br {
+    display: inline;
+  }
+
+  .rh-hero .rh-hero-code {
+    display: none;
+  }
+
+  .rh-phone-code {
+    display: block;
+    padding: 2.5rem 0.75rem 2.75rem;
+  }
+
+  /* As large as the longest line, 41 characters, allows: 12px at 390px wide. */
+  .rh-hero-code {
     --rh-code: clamp(0.5625rem, calc((100vw - 5.875rem) / 24.6), 0.8125rem);
     --rh-lh: 1.25rem;
     --rh-bar: 2.125rem;
@@ -1110,31 +854,8 @@
     --rh-y: 0.625rem;
     --rh-sql-lines: 6;
     --rh-out: 1rem;
-    padding: 1.75rem 0.75rem;
-  }
-
-  .rh-hero-h1 {
-    font-size: clamp(1.75rem, 9.4vw, 2.5rem);
-    line-height: 2.625rem;
-  }
-
-  .rh-hero .rh-bp-tagline {
-    margin-top: 0.625rem;
-    font-size: 0.9375rem;
-    line-height: 1.375rem;
-  }
-
-  .rh-hero-code {
     width: 100%;
-    margin-top: 1.25rem;
-  }
-
-  .rh-hero-win .rh-hero-wide {
-    display: none;
-  }
-
-  .rh-hero-win .rh-hero-narrow {
-    display: block;
+    margin-top: 0;
   }
 
   .rh-hero-win .rh-hero-tabs {
@@ -1156,9 +877,5 @@
 
   .rh-hero-win .rh-hero-sql {
     left: 1.5rem;
-  }
-
-  .rh-hero .rh-hero-actions {
-    margin-top: 1.25rem;
   }
 }

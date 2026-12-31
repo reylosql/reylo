@@ -1,0 +1,489 @@
+/* ── What the homepage's sections show (components/home-sections.tsx, home-diagram.tsx) ──────────
+   Loaded after home-blueprint.css, whose rails, bands and sentences these sit in. */
+
+/* One inset for everything between the rails. */
+.rh-home {
+  --rh-inset: 2rem;
+}
+
+.rh-home .rh-bp-index {
+  left: var(--rh-inset);
+}
+
+@media (min-width: 1100px) {
+  .rh-home .rh-bp-beat {
+    padding-inline: var(--rh-inset);
+  }
+}
+
+/* ── Tabs ──
+   Two kinds, wherever they are: a language or an install method in small mono, an example in the
+   text's face. Both take the same ground on hover, a light gray inside a hairline. */
+.rh-home .rh-card-lang .dk-variant-switch [role='tablist'] {
+  gap: 2px;
+  padding: 0;
+  border: 0;
+  background: none;
+}
+
+.rh-home .rh-card-lang .dk-variant-switch [role='tab'] {
+  /* 4px/3px inside the border centres Geist Mono (ink-align.mjs: +0.19px). */
+  padding: 4px 9px 3px;
+  border: 1px solid transparent;
+  font: 500 0.75rem/1rem var(--font-code);
+  transition: color 120ms, background-color 120ms, border-color 120ms;
+}
+
+.rh-home .rh-card-lang .dk-variant-switch [role='tab']:not([data-state='active']):hover {
+  border-color: color-mix(in oklab, var(--color-fd-border) 75%, transparent);
+  background: color-mix(in oklab, var(--color-fd-foreground) 4%, transparent);
+  color: var(--color-fd-foreground);
+}
+
+/* ── The install, and the databases under it ── */
+#install .rh-beat-head {
+  max-width: 42rem;
+}
+
+#install .rh-visual {
+  margin-top: 2.25rem;
+}
+
+.rh-databases {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 0.875rem 1.875rem;
+  margin: 2.75rem 0 0;
+  padding: 0;
+  list-style: none;
+}
+
+.rh-databases li {
+  display: flex;
+}
+
+.rh-databases a {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.5rem;
+  font: 500 0.875rem/1.25rem var(--font-text);
+  color: var(--color-fd-muted-foreground);
+  text-decoration: none;
+  transition: color 120ms;
+}
+
+.rh-databases a:hover {
+  color: var(--color-fd-headings);
+}
+
+.rh-databases svg {
+  width: auto;
+  max-width: 2rem;
+  height: 1.125rem;
+  flex: none;
+}
+
+/* ── The figure ── */
+.rh-plates svg {
+  display: block;
+  width: 100%;
+  height: auto;
+}
+
+.rh-plates .rh-plates-down {
+  display: none;
+}
+
+/* ── The cards ── */
+.rh-home :is(.rh-counts, .rh-json) .rh-code {
+  font-size: 0.8125rem;
+  line-height: 1.375rem;
+}
+
+/* How many rows: a title, a query and its type to a row. */
+.rh-counts {
+  --rh-columns: 9rem 17.5rem minmax(0, 1fr);
+}
+
+.rh-counts-head,
+.rh-count {
+  display: grid;
+  grid-template-columns: var(--rh-columns);
+}
+
+.rh-counts-head {
+  position: relative;
+  border-bottom: 1px solid var(--color-fd-border);
+  background: var(--reylo-plate-bar);
+}
+
+.rh-counts-head .rh-card-label {
+  padding: 0.625rem 1.25rem;
+}
+
+.rh-counts-head .rh-card-label:first-child {
+  grid-column-start: 2;
+}
+
+.rh-counts-head .rh-card-lang {
+  top: 0.375rem;
+  right: 0.5rem;
+}
+
+.rh-count + .rh-count {
+  border-top: 1px solid var(--color-fd-border);
+}
+
+.rh-count h3 {
+  margin: 0;
+  padding: 1.0625rem 0 1.125rem 1.25rem;
+  font-size: 0.9375rem;
+  font-weight: 560;
+  line-height: 1.5rem;
+  letter-spacing: -0.01em;
+  color: var(--color-fd-headings);
+}
+
+.rh-counts .rh-count .rh-code {
+  padding: 1.125rem 1.25rem;
+}
+
+.rh-count > .rh-langs {
+  align-content: start;
+  border-left: 1px solid var(--color-fd-border);
+  background: var(--reylo-plate-sub);
+}
+
+.rh-marked {
+  padding: 1px 0;
+  background: rgb(251 196 14 / 0.3);
+  box-shadow: 0 1.5px 0 hsl(41 96% 44%);
+}
+
+.dark .rh-marked {
+  background: rgb(251 196 14 / 0.16);
+  box-shadow: 0 1.5px 0 #fbc40e;
+}
+
+/* JSON: the examples down the left, and every example's code in the same place. */
+.rh-json {
+  display: grid;
+  grid-template-columns: 11.5rem minmax(0, 1fr);
+}
+
+.rh-json-tabs {
+  display: flex;
+  flex-direction: column;
+  gap: 2px;
+  padding: 0.5625rem;
+  border-right: 1px solid var(--color-fd-border);
+  background: var(--reylo-plate-bar);
+}
+
+/* The other card's example tabs (inference-examples.css, .rh-tabs), in a column. */
+.rh-json-tabs button {
+  padding: 0.5625rem 0.6875rem;
+  border: 1px solid transparent;
+  background: transparent;
+  font: 400 0.875rem/1 var(--font-text);
+  text-align: left;
+  white-space: nowrap;
+  color: var(--color-fd-muted-foreground);
+  cursor: pointer;
+  transition: color 120ms, background-color 120ms, border-color 120ms;
+}
+
+.rh-json-tabs button:hover {
+  border-color: color-mix(in oklab, var(--color-fd-border) 75%, transparent);
+  background: color-mix(in oklab, var(--color-fd-foreground) 4%, transparent);
+  color: var(--color-fd-foreground);
+}
+
+.rh-json-tabs button.on {
+  border-color: transparent;
+  background: var(--reylo-tab-on-bg);
+  color: var(--reylo-tab-on-fg);
+}
+
+.rh-json-tabs button:focus-visible {
+  outline: 2px solid var(--color-fd-ring);
+  outline-offset: 1px;
+}
+
+.rh-json-main {
+  display: flex;
+  flex-direction: column;
+  min-width: 0;
+}
+
+.rh-json-panes {
+  display: grid;
+  min-width: 0;
+}
+
+.rh-json-panes:last-child {
+  flex: 1;
+  align-content: start;
+}
+
+.rh-json-pane {
+  grid-area: 1 / 1;
+  min-width: 0;
+}
+
+/* A pane holds the language panels, one of which shows itself, so what is hidden hides all of it. */
+.rh-json-pane:not([data-on]),
+.rh-json-pane:not([data-on]) * {
+  visibility: hidden !important;
+}
+
+/* ── The lint run, as wide as what it prints ── */
+.rh-lint {
+  max-width: 37rem;
+  margin-inline: auto;
+}
+
+.rh-lint .ml-term {
+  padding: 1.25rem 1.25rem 1.375rem;
+  font-size: 0.8125rem;
+  line-height: 1.5rem;
+}
+
+.rh-lint-error {
+  color: #c62f3b;
+}
+
+.dark .rh-lint-error {
+  color: #ff8079;
+}
+
+.rh-lint-code {
+  color: var(--ml-win-dim);
+}
+
+.rh-lint-gap {
+  height: 0.75rem;
+}
+
+/* ── The hosts ── */
+.rh-hosts {
+  display: flex;
+  flex-wrap: wrap;
+  justify-content: center;
+  gap: 2.375rem 2.875rem;
+  max-width: 47rem;
+  margin: 0 auto;
+  padding: 0.25rem 0 0;
+  list-style: none;
+}
+
+.rh-hosts li {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.75rem;
+  font-size: 1.0625rem;
+  font-weight: 500;
+  line-height: 1.5rem;
+  color: var(--color-fd-muted-foreground);
+}
+
+.rh-hosts svg {
+  width: auto;
+  max-width: 2.75rem;
+  height: 1.625rem;
+  flex: none;
+}
+
+/* ── The comparison, whose columns are cut for its four tools ── */
+#compare.rh-bp-beat .rh-visual {
+  max-width: 50rem;
+}
+
+#compare .reylo-compare-grid {
+  --reylo-span: var(--reylo-tools) !important;
+}
+
+/* ── Reylo Migrate, under the closing call to action ── */
+.rh-bp-hero.rh-teaser {
+  padding: 5rem 2rem 5.25rem;
+}
+
+.rh-teaser .rh-bp-mark-migrate {
+  height: 3.5rem;
+}
+
+.rh-teaser .rh-bp-word {
+  font-size: clamp(2rem, 5vw, 3.25rem);
+}
+
+.rh-teaser-link {
+  display: inline-flex;
+  align-items: center;
+  gap: 0.625rem;
+  height: 3.25rem;
+  margin-top: 2.25rem;
+  padding: 0 1.5rem;
+  border: 1px solid var(--ml-win-border);
+  background: var(--reylo-plate);
+  font: 600 1rem/1.5rem var(--font-text);
+  color: var(--color-fd-headings);
+  text-decoration: none;
+  transition: background-color 120ms, border-color 120ms;
+}
+
+.rh-teaser-link:hover {
+  border-color: var(--dk-accent);
+  background: var(--reylo-plate-bar);
+}
+
+.rh-teaser-link:focus-visible {
+  outline: 2px solid var(--color-fd-ring);
+  outline-offset: 2px;
+}
+
+.rh-teaser-link svg {
+  width: 0.875rem;
+  height: 0.875rem;
+  fill: none;
+  stroke: currentColor;
+  stroke-width: 1.6;
+  stroke-linecap: square;
+  /* On the label's cap band (ink-align.mjs: 0.00px). */
+  translate: 0 0.375px;
+}
+
+/* ── Between a phone and the full frame, the row counts' titles sit over their queries ── */
+@media (min-width: 700px) and (max-width: 1099px) {
+  .rh-counts {
+    --rh-columns: 17.5rem minmax(0, 1fr);
+  }
+
+  .rh-counts-head .rh-card-label:first-child {
+    grid-column-start: 1;
+  }
+
+  .rh-count h3 {
+    grid-column: 1 / -1;
+    padding: 0.875rem 1.25rem 0;
+  }
+
+  .rh-counts .rh-count .rh-code {
+    padding-top: 0.625rem;
+  }
+
+  .rh-count > .rh-langs {
+    border-left: 0;
+    background: none;
+  }
+
+  .rh-home :is(.rh-counts, .rh-json) .rh-code {
+    white-space: pre-wrap;
+  }
+}
+
+@media (max-width: 699px) {
+  .rh-home {
+    --rh-inset: 1.125rem;
+  }
+
+  .rh-databases {
+    gap: 0.875rem 1.375rem;
+    margin-top: 1.75rem;
+  }
+
+  .rh-plates .rh-plates-across {
+    display: none;
+  }
+
+  .rh-plates .rh-plates-down {
+    display: block;
+    max-width: 24rem;
+    margin: 0 auto;
+  }
+
+  /* Code wraps rather than scroll, so that the end of a type, where its rows are counted, shows. */
+  .rh-home .rh-visual .rh-card .rh-code {
+    font-size: 0.6875rem;
+    line-height: 1.1875rem;
+    white-space: pre-wrap;
+    overflow-wrap: anywhere;
+  }
+
+  .rh-home :is(.rh-counts, .rh-json) :is(.rh-card-label, .rh-code) {
+    padding-inline: 0.875rem;
+  }
+
+  .rh-counts {
+    --rh-columns: minmax(0, 1fr);
+  }
+
+  .rh-counts-head .rh-card-label:first-child {
+    grid-column-start: 1;
+  }
+
+  .rh-counts-head .rh-card-label + .rh-card-label {
+    display: none;
+  }
+
+  .rh-count h3 {
+    padding: 0.875rem 0.875rem 0;
+  }
+
+  .rh-counts .rh-count .rh-code {
+    padding: 0.5rem 0.875rem 0.75rem;
+  }
+
+  .rh-count > .rh-langs {
+    border-top: 1px dashed var(--color-fd-border);
+    border-left: 0;
+  }
+
+  .rh-json {
+    grid-template-columns: minmax(0, 1fr);
+  }
+
+  .rh-json-tabs {
+    display: block;
+    padding: 0.5rem 0.25rem;
+    border-right: 0;
+    border-bottom: 1px solid var(--color-fd-border);
+    text-align: center;
+    text-wrap: balance;
+    line-height: 1.875rem;
+  }
+
+  .rh-json-tabs button {
+    padding: 0.375rem 0.4375rem;
+    font-size: 0.75rem;
+  }
+
+  .rh-json .rh-card-lang {
+    right: 0.5rem;
+  }
+
+  .rh-lint .ml-term {
+    padding: 0.875rem 0.75rem 1rem;
+    font-size: 0.625rem;
+    line-height: 1.125rem;
+  }
+
+  .rh-hosts {
+    gap: 1.375rem 1.5rem;
+  }
+
+  .rh-hosts li {
+    gap: 0.5rem;
+    font-size: 0.875rem;
+    line-height: 1.25rem;
+  }
+
+  .rh-hosts svg {
+    max-width: 2.25rem;
+    height: 1.25rem;
+  }
+
+  .rh-bp-hero.rh-teaser {
+    padding: 4rem 1.25rem 4.25rem;
+  }
+}

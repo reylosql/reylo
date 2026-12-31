@@ -4,7 +4,7 @@ import { createHighlighter } from 'shiki';
 import type { Plugin } from 'vite';
 import { pageFiles } from './page-files.ts';
 import { declarations } from './table-hovers.ts';
-import { collect, collectFiles, DIALECT_NAME, type Dialect, type MdNode, INFERENCE_CARD, isStatement, moduleTypes, type Modules, parsePage, readInferenceCaptures, readModules, SCHEMA_FILE } from './remark-mapper.ts';
+import { type Block, collect, collectFiles, DIALECT_NAME, type Dialect, type MdNode, INFERENCE_CARD, isStatement, moduleTypes, type Modules, parsePage, readInferenceCaptures, readModules, SCHEMA_FILE } from './remark-mapper.ts';
 import { formatType, resultType } from '../../src/type-format.ts';
 
 /*
@@ -28,12 +28,12 @@ export type HomeExample = { id: string; title: string; lede: string; variants: P
 type HeroCode = { sql: Line[]; ts: Line[]; rs: Line[] };
 export type HomeData = {
   examples: HomeExample[];
+  /** The homepage's JSON section: each statement of `JSON_STATEMENTS` on Postgres, its types broken for a narrower column. */
+  json: ({ name: string; shows: 'params' | 'returns' } & HomeVariant)[];
   /**
    * The intro's get_author.sql, its main.ts and the type of `author`; and its main.rs, and the members the editor offers after `author.` on its last line, `at` characters in.
-   * `rowRs` is that main.rs with its result left an `Option` and no `author.` after it.
-   * `heroRs` is the agent beat's main.rs, which reads get_author.sql through the build script's `queries` module as main.ts imports it.
    */
-  intro: { sql: Line[]; tables: Record<string, Line[]>; ts: Line[]; type: Line[]; rs: Line[]; completion: { items: [name: string, type: string][]; at: number }; heroRs: Line[]; rowRs: Line[] };
+  intro: { sql: Line[]; tables: Record<string, Line[]>; ts: Line[]; type: Line[]; rs: Line[]; completion: { items: [name: string, type: string][]; at: number } };
   /**
    * The hero's code: the intro's get_author.sql; the two lines of its main.ts that import and call
    * it, the client left out; and the same statement in `reylo::query!`, which rust/demo-docs
@@ -41,8 +41,8 @@ export type HomeData = {
    * `type` and `rsType` are the type of `author` in each language.
    */
   hero: { wide: HeroCode; narrow: HeroCode; type: Line[]; rsType: Line[] };
-  /** The intro's statement with `u.email` added to its select list, and the TS + Rust types then, `email` beside `name`: the first line of each as it was and as it is, then each type whole. */
-  edit: { before: Line; after: Line; rest: Line[]; type: Line[]; added: number; rsType: Line[]; rsAdded: number };
+  /** The intro's statement with `u.email` added to its select list, and the type then, `email` beside `name`: the first line as it was and as it is, then the type whole. */
+  edit: { before: Line; after: Line; rest: Line[]; type: Line[]; added: number };
   /** The editor section's misspelled statement (content/sections/01-setup.mdx), and the error the content mapper gives it (lib/sql-errors.json). */
   error: { file: string; sql: Line[]; line: number; start: number; end: number; message: string; source: string };
   /** One main.ts per driver, from the Usage section's driver tabs (content/sections/02-usage.mdx). */
@@ -54,7 +54,7 @@ const SECTION = 'content/sections/03-inference.mdx';
 const INTRO = 'content/docs/index.mdx';
 const SETUP = 'content/sections/01-setup.mdx';
 const USAGE = 'content/sections/02-usage.mdx';
-/** The drivers the homepage shows, by tab and dialect, in the order of the docs' feature card that names them. */
+/** The drivers /typescript shows, by tab and dialect, in the order of the docs' feature card that names them. */
 const DRIVERS: [name: string, dialect: Dialect][] = [
   ['pg', 'postgres'],
   ['postgres.js', 'postgres'],
@@ -69,8 +69,17 @@ const DRIVERS: [name: string, dialect: Dialect][] = [
   ['Drizzle', 'postgres'],
   ['Knex', 'postgres'],
 ];
-/** How many characters of a type fit on a line before it breaks: the docs' cards' width (lib/remark-mapper.ts). */
+/** The homepage's JSON section: each tab, the docs' statement it shows, and which half of its types is the point. */
+const JSON_STATEMENTS: { name: string; page: string; file: string; shows: 'params' | 'returns' }[] = [
+  { name: 'Building objects', page: SECTION, file: 'inferred_user_posts.sql', shows: 'returns' },
+  { name: 'Subqueries', page: SECTION, file: 'users_with_posts_json.sql', shows: 'returns' },
+  { name: 'Reading properties', page: 'content/docs/postgres.mdx', file: 'pg_json_keys.sql', shows: 'returns' },
+  { name: 'JSON Schema', page: SECTION, file: 'inferred_event_payloads.sql', shows: 'returns' },
+  { name: 'Bulk inserts', page: 'content/sections/02b-parameters.mdx', file: 'create_users.sql', shows: 'params' },
+];
+/** How many characters of a type fit on a line before it breaks: the docs' cards' width (lib/remark-mapper.ts), and the JSON section's. */
 const WIDTH = 64;
+const JSON_WIDTH = 40;
 const THEMES = { light: 'github-light', dark: 'github-dark' };
 
 type Token = { content: string; htmlStyle?: Record<string, string> };
@@ -87,7 +96,7 @@ const slug = (s: string) => s.toLowerCase().replace(/`/g, '').replace(/[^a-z0-9]
 /** A paragraph's first sentence, without the colon that hands off to its example. */
 const firstSentence = (text: string) => (/^(.*?[.:])(\s|$)/.exec(text)?.[1] ?? text).replace(/:$/, '.');
 
-/** Where a statement names one of the tables, as [start, end, table]: an identifier outside strings and comments, not after a dot. */
+/** Where a statement names one of the tables, as [start, end, table]: an identifier outside strings and comments, not after a dot, nor an alias after `as`. */
 function tableNames(sql: string, tables: Map<string, string>): [number, number, string][] {
   const out: [number, number, string][] = [];
   for (let i = 0; i < sql.length; i++) {
@@ -98,7 +107,7 @@ function tableNames(sql: string, tables: Map<string, string>): [number, number, 
       let end = i;
       while (end < sql.length && /\w/.test(sql[end])) end++;
       const word = sql.slice(i, end).toLowerCase();
-      if (tables.has(word) && !/\.\s*$/.test(sql.slice(0, i)) && sql[i - 1] !== ':') out.push([i, end, word]);
+      if (tables.has(word) && !/(\.|\bas\s)\s*$/i.test(sql.slice(0, i)) && sql[i - 1] !== ':') out.push([i, end, word]);
       i = end - 1;
     }
   }
@@ -176,37 +185,49 @@ export async function buildHomeData(site = process.cwd(), modules: Modules = rea
     return { sql: marked, tables: Object.fromEntries([...named].map((t) => [t, lines(tables.get(t)!, 'sql')])) };
   };
 
+  /** A docs statement with the types captured for it, broken at `width` characters; undefined where none was. */
+  const variant = (block: Block, width = WIDTH): HomeVariant | undefined => {
+    const { dialect } = block;
+    const module = modules[dialect]?.[block.name!]?.[block.hash];
+    if (module === undefined) return undefined;
+    const { params, row, cardinality } = moduleTypes(module);
+    const tables = block.schema !== undefined ? declarations(block.schema) : (pageTables[dialect] ?? new Map<string, string>());
+    // The Rust types the docs' card shows (lib/remark-mapper.ts): a unit `Query` says nothing worth a row.
+    const captured = captures[dialect]?.[block.name!]?.[block.hash]?.rust;
+    const rust: HomeRust | undefined =
+      captured === undefined
+        ? undefined
+        : 'error' in captured
+          ? { error: captured.error }
+          : { ...(/^pub struct Query;$/.test(captured.params.trim()) ? {} : { params: lines(captured.params, 'rust') }), returns: lines(captured.returns, 'rust') };
+    return {
+      file: block.name!.replace(/^inferred_/, ''),
+      ...statement(block.node.value, tables),
+      ...(params && { params: lines(formatType(params, width), 'ts') }),
+      returns: lines(formatType(resultType(row, cardinality), width), 'ts'),
+      ...(rust && { rust }),
+    };
+  };
+
   const examples: HomeExample[] = [];
   for (const { card, title, id, lede } of cards) {
     const statements = blocks.filter((b) => b.parent === card && isStatement(b));
     const variants: HomeExample['variants'] = {};
     for (const dialect of Object.keys(DIALECT_NAME) as Dialect[]) {
       const block = statements.find((b) => b.dialect === dialect);
-      const module = block && modules[dialect]?.[block.name!]?.[block.hash];
-      if (!block || module === undefined) continue;
-      const { params, row, cardinality } = moduleTypes(module);
-      const types = (width: number) => ({
-        ...(params && { params: lines(formatType(params, width), 'ts') }),
-        returns: lines(formatType(resultType(row, cardinality), width), 'ts'),
-      });
-      const tables = block.schema !== undefined ? declarations(block.schema) : (pageTables[dialect] ?? new Map<string, string>());
-      // The Rust types the docs' card shows (lib/remark-mapper.ts): a unit `Query` says nothing worth a row.
-      const captured = captures[dialect]?.[block.name!]?.[block.hash]?.rust;
-      const rust: HomeRust | undefined =
-        captured === undefined
-          ? undefined
-          : 'error' in captured
-            ? { error: captured.error }
-            : { ...(/^pub struct Query;$/.test(captured.params.trim()) ? {} : { params: lines(captured.params, 'rust') }), returns: lines(captured.returns, 'rust') };
-      variants[dialect] = {
-        file: block.name!.replace(/^inferred_/, ''),
-        ...statement(block.node.value, tables),
-        ...types(WIDTH),
-        ...(rust && { rust }),
-      };
+      const shown = block && variant(block);
+      if (shown) variants[dialect] = shown;
     }
     if (Object.keys(variants).length) examples.push({ id, title, lede, variants });
   }
+
+  // The JSON section's statements, each the last of its name on its page.
+  const json = JSON_STATEMENTS.map(({ name, page, file, shows }) => {
+    const block = collect(parsePage(path.join(site, page))).findLast((b) => b.name === file && b.dialect === 'postgres' && isStatement(b));
+    const shown = block && variant(block, JSON_WIDTH);
+    if (!shown?.[shows] || !shown.rust || 'error' in shown.rust || !shown.rust[shows]) throw new Error(`lib/home-examples.ts: no captured ${shows} for ${file} in ${page}, in TypeScript and Rust; update the homepage's JSON section.`);
+    return { name, shows, ...shown };
+  });
 
   // The intro's statement, and the type of what its import's `.run()` resolves to.
   const intro = collect(parsePage(path.join(site, INTRO))).find((b) => b.name === 'get_author.sql' && b.dialect === 'postgres');
@@ -227,18 +248,8 @@ export async function buildHomeData(site = process.cwd(), modules: Modules = rea
     at: rs.split('\n').at(-1)!.length,
   };
   if (!completion.items.length) throw new Error(`lib/home-examples.ts: ${INTRO}'s main.rs block names no completion members; the hero's Rust type is read from them.`);
-  // The homepage's main.rs: reads get_author.sql through the build script's `queries` module as
-  // main.ts imports it, and `author`'s type, its Row's fields the completion's members.
-  const heroRs = [
-    'let url = std::env::var("DATABASE_URL")?;',
-    'let pool = sqlx::PgPool::connect(&url).await?;',
-    'let author = queries::get_author::Query { id: 1 }',
-    '    .run(&pool).await?;',
-  ].join('\n');
-  const heroRsTypeLines = ['let author: Option<Row>', 'struct Row {', ...completion.items.map(([name, type]) => `    ${name}: ${type},`), '}'];
-  const heroRsType = heroRsTypeLines.join('\n');
-  const rowRs = rs.replace(/\.expect\("[^"]*"\);\n\s*author\.$/, ';');
-  if (rowRs === rs) throw new Error(`lib/home-examples.ts: ${INTRO}'s main.rs no longer ends in \`.expect(…);\` and \`author.\`; update the homepage's Rust row.`);
+  // `author`'s type in Rust, its Row's fields the completion's members.
+  const heroRsType = ['let author: Option<Row>', 'struct Row {', ...completion.items.map(([name, type]) => `    ${name}: ${type},`), '}'].join('\n');
 
   // The hero's code. main.ts's lines are the ones that name the imported query, so a change to how the
   // docs call it reaches the hero with no edit here.
@@ -263,8 +274,8 @@ export async function buildHomeData(site = process.cwd(), modules: Modules = rea
     rsType: lines(heroRsType, 'rust'),
   };
 
-  // The edit an agent makes: `u.email` added to the select list, and the type it then gives in
-  // TypeScript and Rust, from the schema's note on the column (`email text unique -- email: string | null`).
+  // The edit an agent makes: `u.email` added to the select list, and the type it then gives,
+  // from the schema's note on the column (`email text unique -- email: string | null`).
   const introSql = intro.node.value.replace(/^(?:--[^\n]*\n)+/, '').replace(/\n$/, '');
   const [first, ...rest] = introSql.split('\n');
   const edited = first.replace('u.name,', 'u.name, u.email,');
@@ -274,18 +285,12 @@ export async function buildHomeData(site = process.cwd(), modules: Modules = rea
   const nameAt = typeLines.findIndex((l) => /^\s+name: string;$/.test(l));
   if (nameAt < 0) throw new Error(`lib/home-examples.ts: the intro's type has no \`name: string\`; update the homepage's edit.`);
   typeLines.splice(nameAt + 1, 0, typeLines[nameAt].replace('name: string', 'email: string | null'));
-  const rsTypeLines = [...heroRsTypeLines];
-  const rsNameAt = rsTypeLines.findIndex((l) => /^\s+name: String,$/.test(l));
-  if (rsNameAt < 0) throw new Error(`lib/home-examples.ts: the intro's Rust type has no \`name: String,\`; update the homepage's edit.`);
-  rsTypeLines.splice(rsNameAt + 1, 0, rsTypeLines[rsNameAt].replace('name: String', 'email: Option<String>'));
   const edit = {
     before: lines(first, 'sql')[0]!,
     after: lines(edited, 'sql')[0]!,
     rest: lines(rest.join('\n'), 'sql'),
     type: lines(typeLines.join('\n'), 'ts'),
     added: nameAt + 1,
-    rsType: lines(rsTypeLines.join('\n'), 'rust'),
-    rsAdded: rsNameAt + 1,
   };
 
   // The editor section's misspelled statement, and its captured error.
@@ -306,6 +311,7 @@ export async function buildHomeData(site = process.cwd(), modules: Modules = rea
 
   const data: HomeData = {
     examples,
+    json,
     hero,
     edit,
     error,
@@ -317,8 +323,6 @@ export async function buildHomeData(site = process.cwd(), modules: Modules = rea
       type: lines(`const author: ${formatType(resultType(row, cardinality), 44)}`, 'ts'),
       rs: lines(rs, 'rust'),
       completion,
-      heroRs: lines(heroRs, 'rust'),
-      rowRs: lines(rowRs, 'rust'),
     },
   };
   highlighter.dispose();
@@ -333,7 +337,7 @@ export function homeExamples(): Plugin {
     async load(id) {
       if (id !== `\0${VIRTUAL}`) return;
       const site = process.cwd();
-      for (const file of [SECTION, INTRO, SETUP, USAGE, 'lib/sql-modules.json', 'lib/sql-errors.json', 'lib/inference-captures.json']) this.addWatchFile(path.join(site, file));
+      for (const file of [...new Set([SECTION, INTRO, SETUP, USAGE, ...JSON_STATEMENTS.map((s) => s.page)]), 'lib/sql-modules.json', 'lib/sql-errors.json', 'lib/inference-captures.json']) this.addWatchFile(path.join(site, file));
       return `export default ${JSON.stringify(await buildHomeData(site))};`;
     },
   };

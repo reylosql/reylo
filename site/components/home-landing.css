@@ -375,8 +375,8 @@
 }
 
 .rh-install-labels button {
-  /* 3px/4px centres Geist Mono labels inside the sharp 0px tab (verified via ink-align.mjs). */
-  padding: 3px 9px 4px;
+  /* 4px/3px centres Geist Mono's capitals inside the sharp 0px tab (ink-align.mjs: +0.19px). */
+  padding: 4px 9px 3px;
   border: 1px solid transparent;
   border-radius: 0;
   background: transparent;
@@ -388,23 +388,12 @@
 }
 
 .rh-install-labels button:hover:not(.on) {
-  background: hsl(0 0% 95%);
+  border-color: color-mix(in oklab, var(--color-fd-border) 75%, transparent);
+  background: color-mix(in oklab, var(--color-fd-foreground) 4%, transparent);
   color: var(--color-fd-foreground);
 }
 
 .rh-install-labels button.on {
-  border-color: transparent;
-  background: var(--reylo-tab-on-bg);
-  color: var(--reylo-tab-on-fg);
-}
-
-.dark .rh-install-labels button:hover:not(.on) {
-  background: hsl(0 0% 11%);
-  color: var(--color-fd-foreground);
-}
-
-.dark .rh-install-labels button.on {
-  border-color: transparent;
   background: var(--reylo-tab-on-bg);
   color: var(--reylo-tab-on-fg);
 }
@@ -459,7 +448,8 @@
   }
 
   .rh-install-labels button {
-    padding: 4px 7px 3px;
+    /* 11px sits a pixel lower in its line than 12px. */
+    padding: 3px 7px 4px;
     font-size: 0.6875rem;
   }
 
