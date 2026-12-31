@@ -11,6 +11,7 @@
 /sqlitecodecs/
 /mssqldb/
 /mssqlcodecs/
+/pagesdb/
 /.bin/
 /e2e.sqlite
 /setup.env

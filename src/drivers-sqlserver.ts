@@ -30,7 +30,7 @@ type Q = Statement<"sqlserver">;
  * A placeholder's SQL type, its length or precision (none for a decimal of no fixed digits), and its scale. Of a text or a binary one,
  * `held` says a longer declaration could change the result's type, so a value past the length is
  * refused, or 2 of a time, a finer value cut; and `page` its code page, by name where it writes a character in one byte, or 2 where
- * the engine can't name it and a character takes as many bytes as in UTF-8 at most. Without it, one
+ * a character may take two, as many bytes as in UTF-8 at most. Without it, one
  * writes UTF-8 or UTF-16.
  */
 export type Declared = readonly [type: string, size?: number | undefined, scale?: number | undefined, held?: 1 | 2 | undefined, page?: string | 2 | undefined];
@@ -54,7 +54,7 @@ const ASCII = /^[\x00-\x7f]*$/;
 /** The types whose text is written in the database's code page. */
 const PAGED = /^(?:(?:var)?char|text)$/;
 
-/** Whether each character of `text` is the one its own low byte is on the code page, as ASCII's are on every one. A page the engine or the decoder can't name, or that takes more bytes, is held to keep no other: on Shift JIS that also refuses the control character U+0080, which it would. */
+/** Whether each character of `text` is the one its own low byte is on the code page, as ASCII's are on every one. A page the decoder can't name, or that takes more bytes, is held to keep no other: on Shift JIS that also refuses the control character U+0080, which it would. */
 function lowBytesKeep(text: string, page: string | 2 | undefined): boolean {
   if (ASCII.test(text)) return true;
   try {
@@ -96,7 +96,7 @@ async function onMssql(types: Types, lowBytes: boolean, c: AnyClient, request: A
       refuseAt(q, i, `text for a SQL Server ${type[0]} with the character ${ch} (U+${ch.codePointAt(0)!.toString(16).toUpperCase().padStart(4, "0")}), which the database's code page doesn't have, so mssql would send a ? in its place: keep such text in an nvarchar column, or for a _UTF8 column cast the parameter: cast(… as nvarchar(max)).`);
     }
   }
-  // On a code page the engine can't name (CP932), a text may fit though its UTF-8 would not: the server measures those together.
+  // On a code page of two bytes (CP932), a text may fit though its UTF-8 would not: the server measures those together.
   const measured: number[] = [];
   const unsure = values.flatMap((v, i) => {
     const [, size = 0, , held, page] = declare[i] ?? [""];

@@ -21,6 +21,10 @@ mod get_thing {}
 #[sql("select id from things where mood = :mood and kind is not distinct from :kind and mood = any(:moods) and status = :status and name = any(:names) and doc @> :doc and token = :token and code = :code and fixed = :fixed")]
 mod find_things {}
 
+/// An array of a domain is a type of its own, which no array of its base type equals.
+#[sql("select id from things where contacts = :contacts and contact = :contact")]
+mod by_contacts {}
+
 #[sql("select id, mood from things order by id")]
 mod list_things {}
 
@@ -85,6 +89,7 @@ async fn types(client: &mut Client) -> Result<(), Failure> {
     assert_eq!((&*row.contact, row.contacts), ("a@x", vec![Some("a@x".to_string()), Some("b@y".to_string())]));
     assert_eq!((row.doc, row.plain), (serde_json::json!({"n": 1}), serde_json::json!([1])));
     assert_eq!(row.built.id, 1);
+    assert_eq!(by_contacts::Query { contacts: vec!["a@x".into(), "b@y".into()], contact: "a@x" }.run(client).await?.len(), 1);
 
     let found = find_things::Query {
         mood: find_things::Mood::Ok,

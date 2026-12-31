@@ -15,7 +15,6 @@ import { compile } from '@mdx-js/mdx';
 import mysql from 'mysql2/promise';
 import postgres from 'postgres';
 import { Session } from '../../src/analyze.ts';
-import { analysisWithBases } from '../../src/engine-type.ts';
 import { moduleTypes } from '../../src/module-types.ts';
 import { mdxOptions } from './mdx-options.ts';
 import { pageFiles } from './page-files.ts';
@@ -141,7 +140,7 @@ async function typesOf(dialect: Dialect, schema: string, written: string): Promi
   // The statement as written, as the type check reads it: the engine types a typed JSON parameter itself.
   const outcome = await s.analyze(`${written}\n`);
   if (!outcome.ok) return { error: outcome.message };
-  const analysis = analysisWithBases(outcome.analysis);
+  const { analysis } = outcome;
   if (analysis.diagnostics.length) return { error: analysis.diagnostics.map((d) => d.message).join('\n') };
   const untyped = analysis.params.filter((q) => q.type.kind === 'unknown');
   if (untyped.length && s.project.strictParams) return { error: `Nothing in the statement types ${untyped.map((q) => `:${q.name}`).join(', ')}; give it a cast.` };

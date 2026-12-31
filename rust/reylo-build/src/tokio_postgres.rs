@@ -122,14 +122,18 @@ impl Types {
         }
     }
 
-    /// `reylo::__private::PgType` of `t`, which a parameter of it is declared and written as: a domain is a
-    /// type of its own, which only its database knows.
+    /// `reylo::__private::PgType` of `t`, which a parameter of it is declared and written as. A domain goes as its
+    /// base type, which its database casts to it, but an array of one has a type of its own, by another name than
+    /// its element's, which only the database knows.
     pub(crate) fn pg_type(&self, t: &Type) -> syn::Result<TokenStream2> {
         // A structured parameter, which the statement reads as `$1::json`.
         if t.label.is_none() && (matches!(&t.kind, Kind::Struct(_)) || matches!(&t.kind, Kind::Array(a) if matches!(a.element.ty.kind, Kind::Struct(_)) && a.element.ty.label.is_none())) {
             return Ok(quote!(::reylo::__private::PgType::of(114)));
         }
         let (name, array) = self.sql_name(t).ok_or_else(|| self.unnamed(t))?;
+        if array && t.label.as_deref().is_some_and(|label| unquoted(bare(label)) != format!("_{}", unquoted(bare(&name)))) {
+            return Ok(quote!(::reylo::__private::PgType::OTHER));
+        }
         Ok(pg_type(&name, array))
     }
 
@@ -140,19 +144,9 @@ impl Types {
     }
 
     /// `reylo::__private::tokio::Column` of the column `name` of `t`: what the row is held to before it is
-    /// read. A column arrives as its domain's base type.
+    /// read.
     pub(crate) fn tokio_column(&self, name: &str, t: &Type) -> syn::Result<TokenStream2> {
-        let based = self.based(t);
-        let based = match &based.kind {
-            Kind::Array(a) if self.plain_array(&based) => {
-                let element = self.based(&a.element.ty).into_owned();
-                let mut array = a.clone();
-                array.element.ty = element;
-                std::borrow::Cow::Owned(Type { kind: Kind::Array(array), ..(*based).clone() })
-            }
-            _ => based,
-        };
-        let (sql, array) = self.sql_name(&based).ok_or_else(|| self.unnamed(t))?;
+        let (sql, array) = self.sql_name(t).ok_or_else(|| self.unnamed(t))?;
         let ty = pg_type(&sql, array);
         let sql = unquoted(bare(&sql));
         Ok(quote!(::reylo::__private::tokio::Column { name: #name, ty: #ty, sql: #sql, array: #array }))
@@ -164,10 +158,9 @@ impl Types {
 
     /// The writer of a JSON parameter of `t`, or of its elements: `jsonb`'s form has a version first.
     pub(crate) fn json_writer(&self, t: &Type) -> TokenStream2 {
-        let based = self.based(t);
-        match &based.kind {
-            Kind::Array(a) if self.plain_array(&based) => self.json_writer(&a.element.ty),
-            _ if based.label.as_deref() == Some("json") => quote!(::reylo::__private::PgJson),
+        match &t.kind {
+            Kind::Array(a) if self.plain_array(t) => self.json_writer(&a.element.ty),
+            _ if t.label.as_deref() == Some("json") => quote!(::reylo::__private::PgJson),
             _ => quote!(::reylo::__private::PgJsonb),
         }
     }

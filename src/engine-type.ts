@@ -123,23 +123,6 @@ function mapInner(t: Type, each: (t: Type) => Type): Type {
   }
 }
 
-/**
- * A type with each domain it names written as the base type the domain is made from (the
- * analysis's `domains`): what a client decodes a domain's values by, and so what Reylo's
- * representations read, where the format keeps the domain's own name.
- */
-export function withBases(t: Type, domains: Readonly<Record<string, string>> | undefined): Type {
-  if (domains === undefined || !Object.keys(domains).length) return t;
-  const named = "label" in t && t.label !== undefined && domains[t.label] !== undefined ? ({ ...t, label: domains[t.label] } as Type) : t;
-  return mapInner(named, (inner) => withBases(inner, domains));
-}
-
-/** An analysis's parameters and columns with each domain its types name written as its base type ([`withBases`]). */
-export function analysisWithBases<A extends { params: readonly { type: Type }[]; columns: readonly { type: Type }[]; domains?: Readonly<Record<string, string>> }>(analysis: A): A {
-  if (analysis.domains === undefined) return analysis;
-  return { ...analysis, params: analysis.params.map((p) => ({ ...p, type: withBases(p.type, analysis.domains) })), columns: analysis.columns.map((c) => ({ ...c, type: withBases(c.type, analysis.domains) })) };
-}
-
 /** The mark an array takes under `allow_nested_arrays: true` ([`analysisWithNestedArrays`]), which is no part of the format. */
 const NESTS = Symbol("nests");
 
@@ -172,9 +155,8 @@ export function postgresArray(t: Type): boolean {
 
 /**
  * Whether a Postgres array's elements are each a whole array of their own, as an array of a
- * domain over an array type is (`ints[]`, of `create domain ints as int4[]`): with each domain
- * written as its base ([`withBases`]), its element is an array type of another name, where a level
- * a statement builds over an array (`array_agg(tags)`) bears that array's own name. Postgres writes
+ * domain over an array type is (`ints[]`, of `create domain ints as int4[]`): a domain is typed as
+ * its base, so its element is an array type of another name, where a level a statement builds over an array (`array_agg(tags)`) bears that array's own name. Postgres writes
  * each such element as its own quoted text (`{"{1,2}","{3}"}`), with dimensions of its own.
  */
 export function holdsWholeArrays(t: Type): boolean {

@@ -92,8 +92,6 @@ export type Analysis = {
   capabilities?: import("../spec/index.ts").Capabilities;
   /** The result is the one column's values rather than rows that hold them: the statement gives the column no name, so its only name is one the database makes up. */
   value?: true;
-  /** Each domain a type names, with the base type it is made from, which a client decodes its values by (src/engine-type.ts, `withBases`). */
-  domains?: Record<string, string>;
   cardinalityReason?: string;
   /** The result key: output columns, by name, no two rows of the result agree on all of (a NULL equal to another NULL). Only for a result that can hold more than one row: absent where the cardinality is `one` or `maybeOne`, and where no key is proven (engine/core/src/api.rs). */
   key?: string[];
