@@ -10,8 +10,9 @@ use reylo_engine_core::limits::tick;
 use reylo_engine_core::types::{BytesType, Bounds, DateTimeType, DecimalType, Kind, Size, SizeUnit, StringType, TimeType, Type, XmlType, ZonedDateTimeType};
 
 /// What a describe says of a type: the name with its arguments as the server writes it
-/// (`decimal(10,2)`, `nvarchar(max)`), its length in bytes (-1 for `max`), precision, scale, and
-/// collation's code page for text (zero if unknown).
+/// (`decimal(10,2)`, `nvarchar(max)`), its length in bytes (-1 for `max`), precision (zero for a
+/// decimal of no fixed digits), scale, and collation's code page for text (zero if
+/// unknown).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Described {
     pub name: String,
@@ -52,6 +53,7 @@ pub fn of(d: &Described) -> Type {
         "smallint" => Type::integer(16),
         "int" => Type::integer(32),
         "bigint" => Type::integer(64),
+        "decimal" | "numeric" if d.precision == 0 => Type::decimal(DecimalType::default()),
         "decimal" | "numeric" => Type::decimal(DecimalType { precision: Some(d.precision), min_scale: Some(d.scale as i32), max_scale: Some(d.scale as i32), ..DecimalType::default() }),
         "money" => money(19, "-922337203685477.5808", "922337203685477.5807"),
         "smallmoney" => money(10, "-214748.3648", "214748.3647"),

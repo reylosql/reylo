@@ -4,6 +4,7 @@ compared_params.sql: many (name: varchar, price: decimal) -> { id: int }
 computed_times.sql: many () -> { at: datetime?, later: datetime?, earlier: datetime?, kept: datetime?, chosen: datetime?, branch: datetime?, latest: datetime?, written: datetime?, parsed: datetime?, coarse: datetime?, moved: datetime?, nudged: datetime?, clock: time?, seconds: time?, many_seconds: time?, made: time?, part: time?, gap: time?, epoch: datetime?, stamped: datetime?, doc: json { later: datetime?, written: datetime?, gap: time? } }
 derived.sql: many () -> { name: varchar(≤20), legacy: varchar(≤10)?, body: text(≤65535)?, raw: binary(=3)?, price: decimal(10,2)?, at_ms: datetime?, span_ms: time? }
 expressions.sql: many () -> { shout: varchar?, short: varchar?, either_one: varchar, loud: text?, doubled: decimal?, coarse: decimal?, tomorrow: datetime?, gap: time? }
+float_casts.sql: many (a: float, b: float, c: float) -> { single: float?, narrow: float?, scaled: double? }
 information_schema.sql: many () -> { TABLE_COMMENT: varchar?, CREATE_OPTIONS: varchar?, CREATE_TIME: timestamp }
 json_object.sql: many () -> { doc: json { name: varchar(≤20), code: char(≤5)?, body: text(≤65535)?, raw: binary(=3)?, price: decimal(10,2)?, at: datetime?, stamp: timestamp?, span: time? } }
 json_table.sql: many () -> { a: varchar?, b: decimal?, c: datetime? }

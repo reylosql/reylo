@@ -194,10 +194,23 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         Some(p) => Some(p?),
         None => None,
     };
+    // The server calls a parameter it multiplies a numeric(38,19), or a decimal, whatever is sent, which
+    // leaves the product 6 decimals: it is a decimal of no fixed digits, sent with its own. What is
+    // computed from one has 38 digits here, whatever is added to it, and others when it runs.
+    let factors = crate::params::factors(statements.as_deref().unwrap_or_default(), &rewritten);
+    let factor = |i: usize, d: &Described| (d.precision, d.scale) == (38, 19) && factors.contains(&rewritten.order[i]);
+    let multiplies = deduced.iter().enumerate().any(|(i, d)| d.as_ref().is_some_and(|d| factor(i, d)));
+    let described_column = |row: &Vec<Value>| {
+        let mut c = described_column(row);
+        if multiplies && !c.stored && c.ty.precision == 38 && matches!(crate::types::base_name(&c.ty.name).as_str(), "decimal" | "numeric") {
+            c.ty.precision = 0;
+        }
+        c
+    };
     // A probe the server refused types its values as nothing.
     let mut json_described: Vec<crate::json::Probe> = Vec::new();
     for (p, sql) in json_probes.into_iter().zip(&json_plan.probes) {
-        json_described.push(crate::json::Probe::of(sql, p?.ok().filter(|rows| rows.iter().all(|r| r.get(13).is_none_or(Value::is_null))).map(|rows| rows.iter().filter(|r| !r.first().and_then(as_bool).unwrap_or(false)).map(described_column).collect())));
+        json_described.push(crate::json::Probe::of(sql, p?.ok().filter(|rows| rows.iter().all(|r| r.get(13).is_none_or(Value::is_null))).map(|rows| rows.iter().filter(|r| !r.first().and_then(as_bool).unwrap_or(false)).map(&described_column).collect())));
     }
     let keys = match keys {
         Some(k) => Some(k?),
@@ -267,7 +280,7 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         .enumerate()
         .map(|(i, name)| {
             let declared = deduced.get(i).and_then(Option::as_ref);
-            let ty = declared.map_or_else(Type::unknown, crate::types::of);
+            let ty = declared.map_or_else(Type::unknown, |d| crate::types::of(&if factor(i, d) { Described { precision: 0, ..d.clone() } } else { d.clone() }));
             let bind_length = match declared.and_then(crate::types::digits) {
                 Some(digits) => Some(digits).filter(|_| !alone.contains(name)),
                 None => declared.and_then(crate::types::binding).map(|(length, _)| length).filter(|_| !columns.is_empty() && !unchanged && !widenable.contains(name)),
