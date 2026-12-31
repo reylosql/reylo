@@ -1044,6 +1044,30 @@ test("SQL Server: a decimal its type would round or refuse is compared as it is,
   }
 });
 
+test("SQL Server: what is computed from a decimal parameter has the digits it has with the number written there", { skip: sqlserverLive, timeout: 120_000 }, async () => {
+  const db = await sqlserverDatabase("reylo_sqlserver_rates", "create table fx (id int not null primary key, amount decimal(18, 2) not null, unit decimal(19, 4) not null, cash money not null, total decimal(18, 2) null); insert into fx values (1, 146.34, 146.34, 146.34, null), (2, 488.53, 488.53, 488.53, null);", { decimalAsString: true });
+  try {
+    const root = project(db.url);
+    const text = async (name: string, value: string, given: object) => await on(db.pool).run(await built(root, name, `select cast(${value} as varchar(60)) from fx where id = :id`), given);
+    // As numeric(38, 19) each product has 6 decimals, and rounds to a cent more.
+    for (const [id, rate, cents, exact] of [[1, "1.08347", "158.55", "158.5549998"], [2, 0.92415, "451.47", "451.4749995"]] as const) {
+      for (const [c, from] of [["amount", "amount"], ["unit", "unit"], ["cash", "cast(cash as decimal(19, 4))"]] as const) {
+        assert.equal(await text(`cents_${c}`, `cast(round(${from} * :rate, 2) as decimal(18, 2))`, { id, rate }), cents, c);
+        assert.equal(await text(`exact_${c}`, `cast(${from} * :rate as decimal(30, 7))`, { id, rate }), exact, c);
+      }
+      await on(db.pool).run(await built(root, "store", "update fx set total = round(amount * :rate, 2) where id = :id"), { id, rate });
+    }
+    assert.deepEqual((await db.pool.request().query("select cast(total as varchar(20)) as total from fx order by id")).recordset.map((r: { total: string }) => r.total), ["158.55", "451.47"]);
+    // An int's ten digits are factors too, and a quotient that is one keeps its digits.
+    assert.equal(await text("line", "cast(round(cast(6 as int) * amount * :rate, 2) as decimal(18, 2))", { id: 1, rate: "1.06949" }), "939.05");
+    assert.equal(await text("monthly", "cast(round(cast(1234567.89 as decimal(18, 2)) * (:apr / 12.0), 2) as decimal(18, 2))", { id: 1, apr: "0.05" }), "5144.03");
+    // A quotient alone keeps its digits too.
+    assert.equal(await text("third", "cast(:v / 3.0 as decimal(20, 15))", { id: 1, v: "100" }), "33.333333333333333");
+  } finally {
+    await db.drop();
+  }
+});
+
 test("SQL Server: a column added in the place of one a migration removed, under select *, is not read as that one, whatever either is named", { skip: sqlserverLive, timeout: 120_000 }, async () => {
   const db = await sqlserverDatabase("reylo_sqlserver_place", "create table a (id int not null, city nvarchar(20)); insert into a values (1, 'Paris'); create table b (id int not null, [billing-code] nvarchar(20)); insert into b values (1, 'Paris')");
   try {

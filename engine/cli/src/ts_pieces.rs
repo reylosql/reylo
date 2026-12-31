@@ -546,7 +546,7 @@ fn declared(input: &Value) -> Option<String> {
     let one = json!([name]);
     Some(
         match name.as_str() {
-            "decimal" | "numeric" => json!([name, t["precision"].as_u64().unwrap_or(18), t["max_scale"].as_u64().unwrap_or(0)]),
+            "decimal" | "numeric" => t["precision"].as_u64().map_or_else(|| json!([name]), |precision| json!([name, precision, t["max_scale"].as_u64().unwrap_or(0)])),
             // A time held to its type is marked 2, but for a cast one, which its writer has cut to it.
             "time" | "datetime2" | "datetimeoffset" | "datetime" | "smalldatetime" => {
                 let digits = (!name.ends_with("datetime")).then(|| scale().to_string());
