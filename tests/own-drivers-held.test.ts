@@ -178,9 +178,9 @@ for (const { name, skip, open } of databases) {
     }
   });
 
-  /** A replica made of the server itself: functions its sessions find before Postgres's own say that it is one, and how far it has got. */
-  const standby = async (sql: any, url: string, at = "pg_current_wal_flush_lsn()") => {
-    await sql.unsafe(`create schema if not exists s; create or replace function s.pg_is_in_recovery() returns boolean language sql as 'select true'; create or replace function s.pg_last_wal_replay_lsn() returns pg_lsn language sql as $$ select ${at} $$`);
+  /** A replica made of the server itself: functions its sessions find before Postgres's own say that it is one, and that it has all there is, flushed or not. */
+  const standby = async (sql: any, url: string) => {
+    await sql.unsafe(`create schema if not exists s; create or replace function s.pg_is_in_recovery() returns boolean language sql as 'select true'; create or replace function s.pg_last_wal_replay_lsn() returns pg_lsn language sql as 'select pg_current_wal_insert_lsn()'`);
     const own = new URL(url);
     own.searchParams.set("search_path", "s,pg_catalog,public");
     return own;
@@ -198,8 +198,8 @@ for (const { name, skip, open } of databases) {
     }).listen(0, "127.0.0.1");
     await new Promise((done) => proxy.once("listening", done));
     replica.port = String((proxy.address() as AddressInfo).port);
+    const own: any = new Postgres(url, { replicas: [replica.href] });
     try {
-      const own: any = new Postgres(url, { replicas: [replica.href] });
       assert.equal((await own.run(where))[0].at, onReplica);
       const asked = new Promise<void>((done) => (unheard = done)), read = own.run(where);
       await asked;
@@ -207,6 +207,7 @@ for (const { name, skip, open } of databases) {
       assert.notEqual((await read)[0].at, onReplica);
       assert.equal(await Promise.race([ended, sleep(1000, "still open")]), "ended");
     } finally {
+      void own.end({ timeout: 0 });
       for (const socket of sockets) socket.destroy();
       proxy.close();
     }
@@ -222,18 +223,23 @@ for (const { name, skip, open } of databases) {
       const own: any = new Postgres(url, { max: 1, replicas });
       let ended: Promise<void> | undefined;
       // The replica's one connection is taken, so the read falls back on the primary once the client is ending.
-      const rows = await holder(own, async () => { const read = own.run(where); ended = own.end(); return (await read).length; });
-      assert.equal(rows, 300);
-      await ended;
+      try {
+        const rows = await holder(own, async () => { const read = own.run(where); ended = own.end(); return (await read).length; });
+        assert.equal(rows, 300);
+        await ended;
+      } finally { void own.end({ timeout: 0 }); }
     }));
   });
 
   if (pg) on("a loop left between two rows on a replica that is gone holds up no end", async (sql, url) => {
     const own: any = new Postgres(url, { replicas: [(await standby(sql, url)).href] }), rows = own.stream(where)[Symbol.asyncIterator]();
-    assert.equal((await rows.next()).value.at, onReplica);
-    const ended = own.end().then(() => "ended");
-    assert.ok((await sql`select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid() and state <> 'idle'`).length);
-    assert.equal(await Promise.race([ended, sleep(3000, "still open")]), "ended");
+    // A loop nobody finishes holds its process open, as on postgres.js alone.
+    try {
+      assert.equal((await rows.next()).value.at, onReplica);
+      const ended = own.end().then(() => "ended");
+      assert.ok((await sql`select pg_terminate_backend(pid) from pg_stat_activity where datname = current_database() and pid <> pg_backend_pid() and state <> 'idle'`).length);
+      assert.equal(await Promise.race([ended, sleep(3000, "still open")]), "ended");
+    } finally { void own.end({ timeout: 0 }); }
   });
 
   if (!pg) on("a server that once numbered its transactions, and no longer does, says nothing of how far it is", async (sql, url) => {

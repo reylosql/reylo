@@ -77,6 +77,7 @@ pub async fn held(pool: &sqlx::PgPool) {
     holds!(own(json!({ "id": 1, "m": { "n": 1 } })), pool, text, r#"{"k": "a", "n": 1}"#);
     holds!(own(json!({ "id": 1, "m": { "n": "x" } })), pool, text, "m of row 1 at /n must be number, got a string");
     holds!(own(json!({ "id": 1 })), pool, text, "row 1 has no m, which is declared `not null`");
+    holds!(own(json!({ "id": 1, "m": { "n": 1 }, "k": 1 })), pool, text, r#"row 1 has "k", which the column list doesn't name"#);
     // What a type holds by itself, and what it doesn't.
     holds!(maybe::Query { p: J(Some(f64::NAN)) }, pool, |r| r.p, "JSON has no number for NaN");
     holds!(maybe::Query { p: J(None) }, pool, |r| r.p, "null");

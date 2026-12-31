@@ -40,3 +40,4 @@ create type spanrange as range (subtype = interval);
 create type gear as (name text, docs jsonb[]);
 create domain usd as money;
 create table laps (id integer primary key, lap interval(0) not null, paid usd not null, price pricerange not null, span spanrange, gear gear);
+create table tasks (id integer primary key, title text not null default 'untitled', priority integer default 5);

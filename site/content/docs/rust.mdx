@@ -278,7 +278,7 @@ pub mod posts_by_publication {
 let published = posts_by_publication::Query { status: Publication::Published }.run(&pool).await?;
 ```
 
-A type that doesn't convert fails to compile, and the error names the parameter. A JSON parameter takes any value serde writes.
+A type that doesn't convert fails to compile, and the error names the parameter. A JSON parameter takes any value serde writes. So does a `::row` or a `::rows`, as long as the column list names each of its fields.
 
 A parameter can't be a Postgres row value, such as `:user::users`, since Postgres reads its fields by position. Take it in a `::row`, which matches them by name:
 
@@ -438,6 +438,40 @@ pub mod get_member {
 If your enum lacks a variant, or has one the database doesn't, it fails to compile. A `Params` with some of the fields types parameters the same way.
 
 The `#[reylo::reflect]` attribute checks an enum's variants against the database's values, or fills in an empty enum. It takes a Postgres enum type, or a column whose `CHECK` or MySQL `ENUM` lists its values, such as `#[reylo::reflect("posts.status")]`.
+
+### Arrays
+
+A Postgres array is a `Vec`. Each element is an `Option` where the array may hold `NULL`.
+
+By default, reading an array of two or more dimensions fails. To read one, set [`allow_nested_arrays`](/docs/configuration#allow_nested_arrays) to `true`. Every array is then a `Vec` of `reylo::Nested`, which is a value or a list:
+
+```rust
+use reylo::Nested;
+
+#[reylo::sqlx::sql("select cells from grids where id = :id::int")]
+pub mod get_grid {}
+
+// cells: Vec<Nested<Option<i32>>>
+let grid = get_grid::Query { id: 1 }.run(&pool).await?.expect("a grid");
+for line in &grid.cells {
+    match line {
+        Nested::List(cells) => println!("{} cells", cells.len()),
+        Nested::Item(cell) => println!("{cell:?}"),
+    }
+}
+```
+
+To pass one, turn each inner `Vec` into a list with `.into()`:
+
+```rust
+#[reylo::sqlx::sql("insert into grids (cells) values (:cells::int[])")]
+pub mod add_grid {}
+
+let cells = vec![vec![1, 2].into(), vec![3, 4].into()];
+add_grid::Query { cells }.run(&pool).await?;
+```
+
+An array of `json` or `jsonb` keeps one dimension, since a JSON value can be an array itself.
 
 ### JSON
 
@@ -687,7 +721,6 @@ What Reylo for Rust can't do yet, and what to do instead:
 | --- | --- |
 | ClickHouse and SQL Server, and drivers other than sqlx | None |
 | A Postgres multirange column or parameter. sqlx can't prepare one | Cast it with `::text`, or read it as `array(select unnest(col))` |
-| A Postgres array of two or more dimensions. Setting `allow_nested_arrays` doesn't change this | Read it as JSON with `to_jsonb(col)` |
 | A `NULL` inside an array parameter | Take the rows in a `::rows(…)` |
 | The `\|\|` operator on MySQL. It's `OR` to the server, and joins strings on sqlx's connections | Write `or` or `concat(a, b)` |
 | A JSON key that's missing and one that's `null` are both `None` | Read the column as text |

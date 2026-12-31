@@ -92,6 +92,18 @@ func reyloEach[T any](ctx context.Context, db DBTX, query string, args []any, sc
 }
 `
 
+// sqlEnded is how the rows of a SQL Server batch end, which may send more than one result set.
+const sqlEnded = `
+// reyloEnded is the error that ended a statement's rows, or one for a second result set: the first may then be a
+// trigger's or a procedure's rather than the one these rows are typed as.
+func reyloEnded(rows *sql.Rows) error {
+	if rows.Err() == nil && rows.NextResultSet() {
+		return errors.New("the statement returned more than one result set")
+	}
+	return rows.Err()
+}
+`
+
 // emitPackageOn writes reylo.go for database/sql or ClickHouse: base, which is DBTX and the row readers and needs
 // needed's imports, and the helpers the package's statements use.
 func emitPackageOn(p *pkg, base string, needed ...string) ([]byte, error) {
@@ -105,6 +117,9 @@ func emitPackageOn(p *pkg, base string, needed ...string) ([]byte, error) {
 	var b strings.Builder
 	fmt.Fprintf(&b, "%s %s. DO NOT EDIT.\n\npackage %s\n\nimport (\n", header, p.target, p.name)
 	b.WriteString(importLines(imports))
+	if p.dialect == "sqlserver" {
+		base = strings.ReplaceAll(base, "rows.Err()", "reyloEnded(rows)") + sqlEnded
+	}
 	b.WriteString(")\n\n" + base)
 	for _, e := range sortedEnums(p) {
 		b.WriteString("\n" + enumDecl(e, p.names, "reylo.go"))

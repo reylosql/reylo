@@ -963,6 +963,7 @@ Driver details to keep in mind:
 - **MySQL `FLOAT`:** MySQL writes `FLOAT` with six significant digits on its text protocol, which `go-sql-driver/mysql` uses for statements without parameters.
 - **SQLite dates as text:** Select `cast(day as blob)` to get the stored text as `[]byte`. Some drivers turn `cast(day as text)` into a `time.Time`, and reading that row fails.
 - **SQLite dates as numbers:** Select `cast(day as integer)`. Some drivers otherwise read any number as Unix time, so `20260102` becomes a day in 1970.
+- **SQL Server `varchar`:** A character the database's code page lacks is an error, such as `李` in a Latin1 database. Keep such text in an `nvarchar` column. If a column's collation has another code page than the database's, cast its parameter, as in `:name::nvarchar(40)`.
 - **SQL Server UUIDs:** Generated code reads `uniqueidentifier` in SQL Server's mixed-endian byte order, `go-mssqldb`'s default. Leave `guid conversion` off.
 - **ClickHouse times before 1970:** ClickHouse misreads a time in the second before 1970 unless its type names UTC, as `DateTime64(3, 'UTC')` does. Passing one to any other type is an error.
 - **ClickHouse date ranges:** A `Date32` or `DateTime64` parameter takes 1900 to 2299. Outside it, some servers store another date, so it's an error.

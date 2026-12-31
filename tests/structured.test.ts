@@ -893,6 +893,40 @@ test("MySQL: a rows insert reads each column with ERROR ON ERROR, keeps a 64-bit
   }
 });
 
+test("MySQL: a member's number of any digits is stored as it is, where MySQL's JSON reader gives a neighbor of one in ten", { skip: mysqlLive }, async () => {
+  const own = await mysqlDatabase("reylo_member_numbers", "create table n (id int primary key, d double not null, f float not null, p decimal(60,30) not null)");
+  const root = project("mysql2");
+  try {
+    const insert = await built(root, own.url, "insert_n", "insert into n :rows::rows(id int not null, d double not null, f float not null, p decimal(60,30) not null)");
+    const bare = await built(root, own.url, "bare_n", "select count(*) as wrong from n where id = :id and not (d = :d and p = :p)");
+    // The golden ratio's multiples, spread over 0 to 1 and with every digit a double has.
+    const rows = Array.from({ length: 400 }, (_, i) => ({ id: i, d: (i * 0.6180339887498949) % 1, f: Math.fround(i / 7), p: ((i * 0.6180339887498949) % 1) * 1000 }));
+    await on(own.db).run(insert, { rows });
+    // Over the binary protocol, since MySQL writes a FLOAT as six digits of text.
+    const stored = (await on(own.db).run(await built(root, own.url, "read_n", "select d, f, p from n order by id"))) as { d: number; f: number; p: string }[];
+    assert.deepEqual(stored.map((r) => [r.d, r.f, Number(r.p)]), rows.map((r) => [r.d, r.f, r.p]));
+    assert.deepEqual({ ...(await on(own.db).run(bare, { id: 7, d: rows[7]!.d, p: rows[7]!.p })) }, { wrong: 0n });
+  } finally {
+    await closeSessions();
+    await own.drop();
+  }
+});
+
+test("MySQL: a label with a character the catalog has no form of leaves an ENUM and a SET text, which is written and read whole", { skip: mysqlLive }, async () => {
+  const own = await mysqlDatabase("reylo_emoji_labels", "create table reactions (id int primary key, kind enum('👍','👎') character set utf8mb4 not null, tags set('🎉','x') character set utf8mb4 not null)");
+  const root = project("mysql2");
+  try {
+    await on(own.db).run(await built(root, own.url, "react", "insert into reactions (id, kind, tags) values (1, :kind, :tags)"), { kind: "👍", tags: "🎉,x" });
+    await on(own.db).run(await built(root, own.url, "react_rows", "insert into reactions :rows::rows(id int not null, kind enum('👍','👎') not null, tags set('🎉','x') not null)"), { rows: [{ id: 2, kind: "👎", tags: new Set(["x"]) }] });
+    const read = await built(root, own.url, "read", "select kind, tags from reactions where kind in (:up, '👎') order by id");
+    assert.deepEqual(plain(await on(own.db).run(await built(root, own.url, "tagged", "select id from reactions where tags = :tags"), { tags: "🎉,x" })), [{ id: 1 }]);
+    assert.deepEqual(plain(await on(own.db).run(read, { up: "👍" })), [{ kind: "👍", tags: new Set(["🎉", "x"]) }, { kind: "👎", tags: new Set(["x"]) }]);
+  } finally {
+    await closeSessions();
+    await own.drop();
+  }
+});
+
 test("MySQL: a float member keeps the -0 `.run()` returns, and refuses NaN and the infinities, which MySQL holds none of", { skip: mysqlLive }, async () => {
   const my = await mysqlDatabase("reylo_structured_zero");
   const root = project("mysql2");

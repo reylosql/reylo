@@ -9,7 +9,7 @@ import (
 	"iter"
 )
 
-const clearCodesSQL = `update codes set body = null output inserted.id where code = @p_1 or place = @p_2`
+const clearCodesSQL = `update codes set body = null output inserted.id where code = @p_1 or place = CAST(@p_2 AS nvarchar(40))`
 
 // ClearCodesQuery is the statement in clear_codes.sql, with its parameters.
 type ClearCodesQuery struct {
@@ -24,7 +24,7 @@ type ClearCodesRow struct {
 
 // Run runs the statement and returns every row.
 func (q ClearCodesQuery) Run(ctx context.Context, db DBTX) ([]ClearCodesRow, error) {
-	rows, err := db.QueryContext(ctx, "exec sp_executesql @statement, @types, @p_1 = @p_1, @p_2 = @p_2", reyloDeclared(clearCodesSQL, reyloVarChar(10, &q.Code), reyloVarChar(40, &q.Place))...)
+	rows, err := db.QueryContext(ctx, "exec sp_executesql @statement, @types, @p_1 = @p_1, @p_2 = @p_2", reyloDeclared(clearCodesSQL, reyloVarChar("clear_codes.sql: parameter :code", reyloPagewindows1252, 10, &q.Code), reyloCastHeld("clear_codes.sql: parameter :place", reyloTextHeld(40, false, "UTF-16 units", &q.Place), reyloNVarChar("clear_codes.sql: parameter :place", 40, &q.Place)))...)
 	if err != nil {
 		return nil, err
 	}
@@ -33,7 +33,7 @@ func (q ClearCodesQuery) Run(ctx context.Context, db DBTX) ([]ClearCodesRow, err
 
 // All runs the statement and yields its rows as they arrive.
 func (q ClearCodesQuery) All(ctx context.Context, db DBTX) iter.Seq2[ClearCodesRow, error] {
-	return reyloEach(ctx, db, "exec sp_executesql @statement, @types, @p_1 = @p_1, @p_2 = @p_2", reyloDeclared(clearCodesSQL, reyloVarChar(10, &q.Code), reyloVarChar(40, &q.Place)), scanClearCodesRow)
+	return reyloEach(ctx, db, "exec sp_executesql @statement, @types, @p_1 = @p_1, @p_2 = @p_2", reyloDeclared(clearCodesSQL, reyloVarChar("clear_codes.sql: parameter :code", reyloPagewindows1252, 10, &q.Code), reyloCastHeld("clear_codes.sql: parameter :place", reyloTextHeld(40, false, "UTF-16 units", &q.Place), reyloNVarChar("clear_codes.sql: parameter :place", 40, &q.Place))), scanClearCodesRow)
 }
 
 func scanClearCodesRow(rows *sql.Rows) (r ClearCodesRow, err error) {
