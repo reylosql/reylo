@@ -463,7 +463,7 @@ insert into users values (1, 'ada', 'ok', '2026-01-01 00:00:00+00'), (2, 'bob', 
 EOF
 migrations "$project" text
 cat > "$project/src/main.rs" <<'EOF'
-use reylo::tokio_postgres::{query, sql};
+use reylo::{query, sql};
 use tokio_postgres::{Client, NoTls};
 
 #[sql("select id, name, mood, json_build_object('name', name) as card from users where mood = :mood and joined < :before order by id")]
@@ -484,9 +484,9 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!((sad.id, sad.mood, sad.card.name.as_str()), (2, users_by_mood::Mood::Sad, "bob"));
 
     let mut fresh = connect("MIGRATE_URL").await?;
-    let ran = reylo::tokio_postgres::migrate!().run(&mut fresh).await?;
+    let ran = reylo::migrate!().run(&mut fresh).await?;
     assert_eq!(ran, ["20260101000000_notes.sql", "20260102000000_hello.sql"]);
-    assert!(reylo::tokio_postgres::migrate!().status(&mut fresh).await?.is_current());
+    assert!(reylo::migrate!().status(&mut fresh).await?.is_current());
     println!("a project on tokio-postgres built Reylo from its packages, ran its queries and migrated a database");
     Ok(())
 }

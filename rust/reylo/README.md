@@ -1,14 +1,14 @@
 # Reylo
 
-Compile-time SQL type inference for Rust, on sqlx or tokio-postgres. Write one-shot queries inline with `reylo::sqlx::query!`, or attach `#[reylo::sqlx::sql]` to a module for named, reusable query types:
+Compile-time SQL type inference for Rust, on sqlx or tokio-postgres. Write one-shot queries inline with `reylo::query!`, or attach `#[reylo::sql]` to a module for named, reusable query types:
 
 ```rust
 let id: i32 = 1;
-let user = reylo::sqlx::query!("select name from users where id = $1", id)
+let user = reylo::query!("select name from users where id = $1", id)
     .run(&pool)
     .await?;
 
-#[reylo::sqlx::sql("select id, name, email from users where id = :id::int")]
+#[reylo::sql("select id, name, email from users where id = :id::int")]
 pub mod get_user {}
 
 // user: Option<get_user::Row>
@@ -22,7 +22,7 @@ Reylo reads your SQL alongside your database catalog at compile time. Each query
 - **Inferred cardinality:** `.run()` returns `Row`, `Option<Row>`, `Vec<Row>`, or `u64` based on the query. An extra row fails with `reylo::UnexpectedRow`.
 - **SQL nullability:** tracks outer joins, `COALESCE`, `IS NOT NULL` predicates, aggregates, and `nullable(...)` parameters.
 - **Three databases:** supports Postgres, MySQL, and SQLite on sqlx 0.9, plus Postgres and MySQL on sqlx 0.8.
-- **Two drivers:** on Postgres, `reylo::tokio_postgres::query!` and `#[reylo::tokio_postgres::sql]` run on a [tokio-postgres](https://reylo.dev/docs/rust#tokio-postgres) client or transaction.
+- **Two drivers:** on Postgres, the macros run on a [tokio-postgres](https://reylo.dev/docs/rust#tokio-postgres) client or transaction in a crate that depends on it.
 
 ## Setup
 
@@ -75,10 +75,10 @@ With the default `migrate` feature, `reylo::migrate!()` embeds your project's mi
 let applied = reylo::migrate!().run(&pool).await?;
 ```
 
-On tokio-postgres, `reylo::tokio_postgres::migrate!()` runs them on your client:
+On tokio-postgres, pass your client:
 
 ```rust
-let applied = reylo::tokio_postgres::migrate!().run(&mut client).await?;
+let applied = reylo::migrate!().run(&mut client).await?;
 ```
 
 ## Documentation

@@ -1,9 +1,11 @@
 //! Queries on tokio-postgres, against a live Postgres loaded with schema.sql: each type and row count
 //! the slice covers, on a client, a transaction and a pool's client, then what reaches the server in
-//! which order when queries are polled together. With the `both` feature, the same queries on sqlx too.
+//! which order when queries are polled together. With the `both` feature the crate has sqlx too, so each query
+//! names its driver, as every one here does but the docs'.
 //!
 //! `DATABASE_URL=… cargo run -p demo-tokio-postgres --features live`
 
+#[cfg(not(feature = "both"))]
 mod docs;
 mod values;
 
@@ -329,17 +331,16 @@ async fn spawned() -> Result<(), Failure> {
     Ok(())
 }
 
-/// The crate's other queries, on sqlx: each is written with its own driver's macros, so having both on
-/// changes neither.
+/// The crate's other queries, on sqlx, by its name.
 #[cfg(feature = "both")]
 async fn both() -> Result<(), Failure> {
     use reylo::Enum;
-    #[reylo::sql("select mood, at::text as at, json_build_object('id', id) as built from things where id = :id")]
+    #[reylo::sqlx::sql("select mood, at::text as at, json_build_object('id', id) as built from things where id = :id")]
     mod on_sqlx {}
     let pool = sqlx::PgPool::connect(&url()).await?;
     let row = on_sqlx::Query { id: 1 }.run(&pool).await?.expect("the row");
     let _: sqlx::types::Json<on_sqlx::Built> = row.built;
-    assert_eq!(reylo::query!("select count(*) as n from things").run(&pool).await?.n, 2);
+    assert_eq!(reylo::sqlx::query!("select count(*) as n from things").run(&pool).await?.n, 2);
     // A value of one driver's enum is the other's, through the type both name.
     assert_eq!(list_things::Query.run(&connect(&url()).await?).await?[0].mood.cast::<on_sqlx::Mood>(), row.mood);
     println!("both drivers on: each query ran on its own");
@@ -351,6 +352,7 @@ async fn main() -> Result<(), Failure> {
     let mut client = connect(&url()).await?;
     types(&mut client).await?;
     values::run(&client).await?;
+    #[cfg(not(feature = "both"))]
     docs::run(&client, &url()).await?;
     pool().await?;
     order().await?;

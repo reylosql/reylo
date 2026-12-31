@@ -15,6 +15,7 @@ use std::path::{Path, PathBuf};
 
 #[doc(hidden)]
 pub mod embedded;
+pub mod manifest;
 
 const PROJECT_FILES: &[&str] = &[".reylo.yaml", ".reylo.yml"];
 /// The files that make a directory a project's root: a JavaScript package's, a Rust crate's, a Go

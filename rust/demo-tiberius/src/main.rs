@@ -5,7 +5,8 @@
 use futures_util::TryStreamExt;
 use jiff::civil::{date, time};
 use reylo::tiberius::types::Decimal;
-use reylo::tiberius::{Error, query, sql};
+use reylo::tiberius::Error;
+use reylo::{query, sql};
 use tiberius::{AuthMethod, Client, Config, EncryptionLevel};
 use tokio::net::TcpStream;
 use tokio_util::compat::{Compat, TokioAsyncWriteCompatExt};

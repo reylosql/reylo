@@ -38,7 +38,7 @@ pub fn rust_tokio_postgres() -> RustTokioPostgres {
     RustTokioPostgres(crate::generate::rust_tokio_postgres().in_build_script())
 }
 
-/// The modules of tiberius queries, as `#[reylo::tiberius::sql]` writes them, for a build script:
+/// The modules of tiberius queries, as `#[reylo::sql]` writes them, for a build script:
 ///
 /// ```no_run
 /// // build.rs
@@ -50,7 +50,7 @@ pub fn rust_tiberius() -> RustTiberius {
     RustTiberius(crate::generate::rust_tiberius().in_build_script())
 }
 
-/// The modules of queries on the `clickhouse` crate, as `#[reylo::clickhouse::sql]` writes them, for a build script:
+/// The modules of queries on the `clickhouse` crate, as `#[reylo::sql]` writes them, for a build script:
 ///
 /// ```no_run
 /// // build.rs

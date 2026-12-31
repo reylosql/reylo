@@ -96,7 +96,8 @@ impl Sent<'_> {
 /// prepared on it ([`Prepared`]).
 #[diagnostic::on_unimplemented(
     message = "a query on tokio-postgres doesn't run on `{Self}`",
-    note = "pass a `&tokio_postgres::Client` or a `&tokio_postgres::Transaction`; a pool's client is dereferenced to one, as `&**client` for deadpool-postgres"
+    note = "pass a `&tokio_postgres::Client` or a `&tokio_postgres::Transaction`; a pool's client is dereferenced to one, as `&**client` for deadpool-postgres",
+    note = "to run the query on sqlx, name it: `reylo::sqlx::query!` or `#[reylo::sqlx::sql]`"
 )]
 pub trait Connection: Sync {
     #[doc(hidden)]

@@ -6,7 +6,8 @@ use futures_util::TryStreamExt;
 use jiff::Timestamp;
 use jiff::civil::date;
 use reylo::clickhouse::types::{Decimal, UInt256};
-use reylo::clickhouse::{Client, Error, query, sql};
+use reylo::clickhouse::{Client, Error};
+use reylo::{query, sql};
 use std::net::Ipv4Addr;
 
 #[sql("select * from users where id = {id:UInt64} limit 1")]

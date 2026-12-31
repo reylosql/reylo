@@ -6,6 +6,7 @@
 use crate::analysis::{version, Version};
 use crate::{Enabled, Overrides};
 use proc_macro2::Span;
+use reylo_engine::project::manifest::{self, cargo_metadata, package_in, place, Driver, Drivers};
 use reylo_engine_core::config::Project;
 use serde_json::Value;
 use std::collections::BTreeMap;
@@ -123,6 +124,10 @@ pub(crate) fn options_from_package(own: &Value, building: bool) -> (TargetFeatur
     declared_features(own, building, reylo, platform.as_ref())
 }
 
+fn dependency_features(own: &Value, building: bool, reylo: &[&Value]) -> Enabled {
+    Enabled::named(&manifest::features(own, building, reylo))
+}
+
 pub(crate) fn declared_features(own: &Value, building: bool, mut reylo: Vec<&Value>, platform: Option<&platform::Target>) -> (TargetFeatures, TargetFeatures) {
     let select = |deps: &[&Value]| {
         if !deps.iter().any(|d| d["target"].is_string()) {
@@ -139,58 +144,6 @@ pub(crate) fn declared_features(own: &Value, building: bool, mut reylo: Vec<&Val
     // If reylo itself is dev-only there are no application queries.
     let normal = if reylo.is_empty() || reylo.len() == all { development } else { select(&reylo) };
     (normal, development)
-}
-
-/// Every feature the package's own features may forward to `reylo` (`fast = ["reylo/chrono"]`).
-fn forwarded_features(own: &Value, reylo: &[&Value]) -> Enabled {
-    let names: Vec<&str> = reylo.iter().map(|d| d["rename"].as_str().unwrap_or("reylo")).collect();
-    let enabled = own["features"].as_object().into_iter().flatten().flat_map(|(_, enables)| enables.as_array().into_iter().flatten()).filter_map(Value::as_str);
-    Enabled::named(&enabled.filter_map(|e| e.split_once('/')).filter(|(dep, _)| names.contains(&dep.trim_end_matches('?'))).map(|(_, name)| name).collect::<Vec<_>>())
-}
-
-fn dependency_features(own: &Value, building: bool, reylo: &[&Value]) -> Enabled {
-    let mut features: Vec<&str> = reylo.iter().flat_map(|d| d["features"].as_array().into_iter().flatten().filter_map(Value::as_str)).collect();
-    let names: Vec<&str> = reylo.iter().map(|d| d["rename"].as_str().unwrap_or("reylo")).collect();
-    if building {
-        for (feature, enables) in own["features"].as_object().into_iter().flatten() {
-            if std::env::var_os(format!("CARGO_FEATURE_{}", feature.to_uppercase().replace('-', "_"))).is_none() {
-                continue;
-            }
-            for enabled in enables.as_array().into_iter().flatten().filter_map(Value::as_str) {
-                let Some((dep, name)) = enabled.split_once('/') else { continue };
-                if names.contains(&dep.trim_end_matches('?')) {
-                    features.push(name);
-                }
-            }
-        }
-    } else if let Some(table) = own["features"].as_object() {
-        // Outside a build script (`reylo generate:rust-sqlx`), Cargo's active feature env vars
-        // are absent; follow the crate's `default` feature transitively so features forwarded from
-        // `default` (such as `reylo/sqlx_0_8` or `reylo/chrono`) are seen too.
-        let mut stack = vec!["default"];
-        let mut seen = std::collections::HashSet::new();
-        while let Some(feat) = stack.pop() {
-            if !seen.insert(feat) {
-                continue;
-            }
-            for enabled in table.get(feat).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
-                if let Some((dep, name)) = enabled.split_once('/') {
-                    if names.contains(&dep.trim_end_matches('?')) {
-                        features.push(name);
-                    }
-                } else if table.contains_key(enabled) {
-                    stack.push(enabled);
-                }
-            }
-        }
-    }
-    Enabled::named(&features)
-}
-
-/// The package at `manifest`, in its workspace's metadata.
-fn package_in<'m>(metadata: &'m Value, manifest: &Path) -> Option<&'m Value> {
-    let same = |a: &str| std::fs::canonicalize(a).ok() == std::fs::canonicalize(manifest).ok();
-    metadata["packages"].as_array().into_iter().flatten().find(|p| p["manifest_path"].as_str().is_some_and(same))
 }
 
 /// How long to go without asking cargo again of a manifest it couldn't read.
@@ -219,6 +172,7 @@ pub struct Own {
     development: Asked,
     /// Of the build script's own code.
     build: Asked,
+    drivers: Drivers,
     /// The manifests that say so, the package's and its workspace's, for Cargo to watch: it doesn't count
     /// the features a package asks of a dependency among the package's own inputs.
     pub manifests: Vec<PathBuf>,
@@ -232,6 +186,11 @@ impl Own {
         self.manifests.is_empty() || asked.iter().any(|asked| asked.known.or(asked.possible).dates())
     }
 
+    /// The one of `drivers` the package runs the queries of the code in `file` on, where its manifest says.
+    pub fn driver(&self, package: &Path, file: Option<&Path>, drivers: &[Driver]) -> Option<Driver> {
+        self.drivers.only(package, file, drivers)
+    }
+
     /// The crates the manifest turns on for the code in `file`, in a build that has `on`. A family is left
     /// out where the manifest alone doesn't settle its crate ([`Asked::settled`]).
     pub fn features(&self, package: &Path, file: Option<&Path>, on: Enabled) -> Enabled {
@@ -243,12 +202,6 @@ impl Own {
             _ => normal.filled(development),
         }
     }
-}
-
-/// The first part of `file`'s path in the package: `src`, `tests`, `build.rs`.
-fn place(package: &Path, file: Option<&Path>) -> Option<String> {
-    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    real(file?).strip_prefix(real(package)).ok()?.iter().next()?.to_str().map(String::from)
 }
 
 /// What the manifest of the package at `package` says ([`Own`]), for a macro, whose own features are the
@@ -280,22 +233,14 @@ fn read_own(manifest: &Path) -> Option<Own> {
 fn asked_features(own: &Value) -> Own {
     let (build, reylo): (Vec<&Value>, Vec<&Value>) = own["dependencies"].as_array().into_iter().flatten().filter(|d| d["name"] == "reylo").partition(|d| d["kind"] == "build");
     let asked = |reylo: Vec<&Value>| {
-        let forwarded = forwarded_features(own, &reylo);
+        let forwarded = Enabled::named(&manifest::forwarded(own, &reylo));
         // Without the platform, which cargo would have to be asked for beside the build it is running.
         let (normal, development) = declared_features(own, false, reylo, None);
         let asked = |target: TargetFeatures| Asked { known: target.known, possible: target.possible.unwrap_or_default().or(forwarded) };
         (asked(normal), asked(development))
     };
     let (normal, development) = asked(reylo);
-    Own { normal, development, build: asked(build).0, manifests: Vec::new() }
-}
-
-/// `cargo metadata` of the workspace `manifest` is in, without its dependencies' own: the cargo
-/// running a build script, else the one on the PATH.
-pub(crate) fn cargo_metadata(manifest: &Path) -> Option<Value> {
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let output = std::process::Command::new(cargo).args(["metadata", "--no-deps", "--format-version", "1", "--offline", "--manifest-path"]).arg(manifest).stderr(std::process::Stdio::null()).output().ok()?;
-    output.status.success().then(|| serde_json::from_slice(&output.stdout).ok()).flatten()
+    Own { normal, development, build: asked(build).0, drivers: Drivers::of(own), manifests: Vec::new() }
 }
 
 /// The crates a module may name, for a `.sql` file in `dir`: the features of the nearest crate's

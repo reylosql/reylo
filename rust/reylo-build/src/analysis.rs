@@ -201,7 +201,7 @@ impl Dialect {
         format!("the database URL names {}, and reylo's {feature} feature is off: turn it on in Cargo.toml, as `reylo = {{ version = \"…\", features = [\"{feature}\"] }}`", self.title())
     }
 
-    fn title(self) -> &'static str {
+    pub fn title(self) -> &'static str {
         match self {
             Dialect::Postgres => "Postgres",
             Dialect::Sqlite => "SQLite",

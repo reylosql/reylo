@@ -156,7 +156,7 @@ pub(crate) const RUST_TIBERIUS_USAGE: &str = "Usage: reylo generate:rust-tiberiu
                       --out <file.rs> [--url <url>]
 
 Writes every .sql file's module into one Rust file: Query, Row and .run() on
-tiberius, as #[reylo::tiberius::sql] expands them, typed by the project's SQL
+tiberius, as #[reylo::sql] expands them, typed by the project's SQL
 Server database, or the one --url names. Reads src/ when no paths are given.
 Exits with 1 when any statement fails, and with 2 when the database can't be
 reached and reylo/.cache/ holds no analysis from before. Either writes
@@ -167,7 +167,7 @@ pub(crate) const RUST_CLICKHOUSE_USAGE: &str = "Usage: reylo generate:rust-click
                       --out <file.rs> [--url <url>]
 
 Writes every .sql file's module into one Rust file: Query, Row and .run() on
-the clickhouse crate, as #[reylo::clickhouse::sql] expands them, typed by the
+the clickhouse crate, as #[reylo::sql] expands them, typed by the
 project's ClickHouse server, or the one --url names. Reads src/ when no paths
 are given. Exits with 1 when any statement fails, and with 2 when the server
 can't be reached and reylo/.cache/ holds no analysis from before. Either writes

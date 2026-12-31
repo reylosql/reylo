@@ -3,6 +3,7 @@
 
 use reylo_build::analysis::Found;
 use reylo_build::packages::Own;
+use reylo_engine::project::manifest;
 use reylo_build::{Dialect, Driver, Enabled, Features, Overrides, Partial, PartialField, Project, RowOverride};
 
 use proc_macro::TokenStream;
@@ -12,7 +13,7 @@ use std::sync::Arc;
 use syn::ext::IdentExt;
 use syn::{Item, ItemEnum, ItemMod, LitStr, UseTree};
 
-pub(crate) fn inline(input: TokenStream, driver: Driver) -> TokenStream {
+pub(crate) fn inline(input: TokenStream, driver: Option<Driver>) -> TokenStream {
     use syn::parse::{Parse, Parser};
     let parse = |input: syn::parse::ParseStream| {
         let sql: LitStr = input.parse()?;
@@ -23,6 +24,7 @@ pub(crate) fn inline(input: TokenStream, driver: Driver) -> TokenStream {
         let project = project(sql.span())?;
         let (dialect, analysis) = analyze(&project, &sql)?;
         let duration = reylo_build::holds_duration(&analysis);
+        let driver = runs_on(driver, dialect, sql.span())?;
         features(driver, &project.config, duration, sql.span()).expression(dialect, &analysis, sql.span(), &args, query_inputs(Some(&project), duration))
     };
     parse.parse(input).unwrap_or_else(|e| {
@@ -31,13 +33,13 @@ pub(crate) fn inline(input: TokenStream, driver: Driver) -> TokenStream {
     }).into()
 }
 
-pub(crate) fn module(attr: TokenStream, item: TokenStream, driver: Driver) -> TokenStream {
+pub(crate) fn module(attr: TokenStream, item: TokenStream, driver: Option<Driver>) -> TokenStream {
     let sql = syn::parse_macro_input!(attr as LitStr);
     let module = syn::parse_macro_input!(item as ItemMod);
     expand(&sql, module, driver).into()
 }
 
-fn expand(sql: &LitStr, module: ItemMod, driver: Driver) -> TokenStream2 {
+fn expand(sql: &LitStr, module: ItemMod, driver: Option<Driver>) -> TokenStream2 {
     let ItemMod { attrs, vis, ident, content, .. } = module;
     let Some((_, mut own)) = content else {
         return syn::Error::new(ident.span(), format!("write the module with braces, `mod {ident} {{}}`: the query's types go inside it")).to_compile_error();
@@ -188,11 +190,36 @@ fn item_name(item: &Item) -> Option<String> {
 }
 
 /// The module's items, and whether its statement holds a duration.
-fn items(project: &Arc<Found>, sql: &LitStr, overrides: &Overrides, driver: Driver) -> syn::Result<(TokenStream2, bool)> {
+fn items(project: &Arc<Found>, sql: &LitStr, overrides: &Overrides, driver: Option<Driver>) -> syn::Result<(TokenStream2, bool)> {
     let span = sql.span();
     let (dialect, analysis) = analyze(project, sql)?;
     let duration = reylo_build::holds_duration(&analysis);
+    let driver = runs_on(driver, dialect, span)?;
     Ok((features(driver, &project.config, duration, span).module(dialect, &analysis, span, overrides, false)?.tokens, duration))
+}
+
+/// The driver a statement of `dialect` runs on: the one the macro's path names, else the one that runs the
+/// database, and of Postgres's two, the one this crate depends on.
+fn runs_on(named: Option<Driver>, dialect: Dialect, span: proc_macro2::Span) -> syn::Result<Driver> {
+    if let Some(driver) = named {
+        return Ok(driver);
+    }
+    let on = |on: bool, driver: Driver, needs: &str| if on { Ok(driver) } else { Err(syn::Error::new(span, format!("{}'s queries run on {needs}", dialect.title()))) };
+    let (sqlx, tokio_postgres) = (cfg!(feature = "sqlx"), cfg!(feature = "tokio_postgres"));
+    match dialect {
+        Dialect::Sqlserver => return on(cfg!(feature = "tiberius"), Driver::Tiberius, "tiberius: turn on reylo's tiberius_0_13 feature"),
+        Dialect::Clickhouse => return on(cfg!(feature = "clickhouse"), Driver::Clickhouse, "the clickhouse crate: turn on reylo's clickhouse_0_15 feature"),
+        Dialect::Postgres if sqlx && tokio_postgres => {}
+        Dialect::Postgres if tokio_postgres => return Ok(Driver::TokioPostgres),
+        _ => return on(sqlx, Driver::Sqlx, "sqlx: turn on reylo's sqlx_0_9 feature"),
+    }
+    let krate = std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default();
+    let krate = std::path::Path::new(&krate);
+    match reylo_build::packages::own(krate).driver(krate, span.unwrap().local_file().as_deref(), &[manifest::Driver::Sqlx, manifest::Driver::TokioPostgres]) {
+        Some(manifest::Driver::Sqlx) => Ok(Driver::Sqlx),
+        Some(manifest::Driver::TokioPostgres) => Ok(Driver::TokioPostgres),
+        _ => Err(syn::Error::new(span, "this crate has sqlx and tokio-postgres: name the one this query runs on, reylo::sqlx::query! or reylo::tokio_postgres::query!, or #[reylo::sqlx::sql] or #[reylo::tokio_postgres::sql]")),
+    }
 }
 
 /// The analysis of the statement `sql`: the engine's diagnostics as errors at the literal, each placed
@@ -243,10 +270,12 @@ fn enabled() -> Enabled {
     Enabled::named(&all.into_iter().filter(|(on, _)| *on).map(|(_, name)| name).collect::<Vec<_>>())
 }
 
-/// What this crate's own manifest turns on, where the build has two crates on for one kind of value.
+/// What this crate's own manifest turns on, where the build has two crates on for one kind of value, or both
+/// of Postgres's drivers.
 fn own(duration: bool) -> Option<Own> {
     let krate = std::env::var_os("CARGO_MANIFEST_DIR")?;
-    enabled().needs_own(duration).then(|| reylo_build::packages::own(std::path::Path::new(&krate)))
+    let drivers = cfg!(feature = "sqlx") && cfg!(feature = "tokio_postgres");
+    (drivers || enabled().needs_own(duration)).then(|| reylo_build::packages::own(std::path::Path::new(&krate)))
 }
 
 /// The crates the expansion at `span` uses: those the project's `rust.codecs` names, else this crate's

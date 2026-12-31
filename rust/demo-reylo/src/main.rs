@@ -8,9 +8,15 @@ use futures_util::TryStreamExt;
 use queries::*;
 use reylo::Enum;
 
+#[reylo::sqlx::sql("select count(*) as n from users")]
+mod count_users {}
+
 async fn inline(pool: &sqlx::PgPool) -> sqlx::Result<()> {
     let count: i64 = reylo::query!("select count(*) as n from users").run(pool).await?.n;
     assert_eq!(count, 2);
+    // The same macros, by their driver's name.
+    let named: i64 = reylo::sqlx::query!("select count(*) as n from users").run(pool).await?.n;
+    assert_eq!((named, count_users::Query.run(pool).await?.n), (count, count));
     let id = 1;
     let user = reylo::query!("select name, mood, jsonb_build_object('id', id) as profile from users where id = $1", id).run(pool).await?.expect("ada");
     let profile_id: i32 = user.profile.0.id;

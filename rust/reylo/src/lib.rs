@@ -1,27 +1,28 @@
-//! Compile-time SQL type inference for Rust on Postgres, MySQL and SQLite, on sqlx or tokio-postgres.
+//! Compile-time SQL type inference for Rust: on Postgres, MySQL and SQLite with sqlx, on Postgres with
+//! tokio-postgres, on SQL Server with tiberius, and on ClickHouse with the `clickhouse` crate.
 //!
 //! Write one-shot queries inline with `reylo::query!("select name from users where id = $1", id)`
 //! or attach `#[reylo::sql("…")] pub mod get_user {}` for named, reusable query types.
-//! Both share the same compile-time analysis, offline cache (`reylo/.cache/`) and sqlx execution
-//! on the caller's own pool, connection or transaction:
+//! Both share the same compile-time analysis and offline cache (`reylo/.cache/`), and run on the
+//! caller's own pool, connection or transaction:
 //! `get_user::Params { id: 2 }.run(&pool)` returns what the statement's cardinality says, so a key
 //! lookup is an `Option<get_user::Row>` and a `count(*)` one `Row`, with no fetch method chosen.
-//! With the `tokio_postgres_0_7` feature, the macros of `reylo::tokio_postgres` do the same on a
-//! tokio-postgres client or transaction.
+//! In a crate with the `tokio_postgres_0_7` feature they run on a tokio-postgres client or transaction. One
+//! that has sqlx too names the driver, as `reylo::sqlx::query!` or `reylo::tokio_postgres::query!`. SQL
+//! Server's run on tiberius, with the `tiberius_0_13` feature, and ClickHouse's on the `clickhouse` crate, with
+//! `clickhouse_0_15`.
 //!
 //! Each database enum a query reads or binds is an enum in its module, which implements [`Enum`];
 //! `#[reylo::reflect("…")]` makes one of the crate's own enums one too.
 
 #[cfg(feature = "macros")]
-pub use reylo_macros::reflect;
-#[cfg(all(feature = "macros", feature = "_sqlx"))]
-pub use reylo_macros::{query, sql};
+pub use reylo_macros::{query, reflect, sql};
 
 #[cfg(feature = "migrate")]
 pub mod migrate;
 /// The project's migrations, compiled in: `reylo::migrate!().run(&pool)` runs `reylo migrate deploy`
 /// from the app, and `.status(&pool)` `reylo migrate status` ([`migrate::Migrator`]).
-#[cfg(all(feature = "migrate", feature = "_sqlx"))]
+#[cfg(feature = "migrate")]
 pub use reylo_macros::migrate;
 
 #[doc(hidden)]
@@ -70,8 +71,8 @@ pub use nested::Nested;
 #[doc(hidden)]
 pub type BoxError = Box<dyn std::error::Error + Send + Sync>;
 
-/// Queries on tokio-postgres 0.7: `reylo::tokio_postgres::query!` and `#[reylo::tokio_postgres::sql]`, as
-/// `reylo::sqlx`'s run on sqlx.
+/// Queries on tokio-postgres 0.7. `reylo::query!` and `#[reylo::sql]` run on it in a crate that has it alone, and
+/// in one that has sqlx too, `reylo::tokio_postgres::query!` and `#[reylo::tokio_postgres::sql]` do.
 #[cfg(feature = "tokio_postgres_0_7")]
 pub mod tokio_postgres {
     pub use crate::tokio_pg::{Connection, Error, Prepared, Result};
@@ -109,14 +110,13 @@ pub mod tokio_postgres {
     }
 }
 
-/// SQL Server's queries on tiberius 0.13: `reylo::tiberius::query!` and `#[reylo::tiberius::sql]`, each
-/// `.run(&mut client)` on a `tiberius::Client`.
+/// What SQL Server's queries have on tiberius 0.13, where `reylo::query!` and `#[reylo::sql]` run them:
+/// `.run(&mut client)` takes a `tiberius::Client`.
 #[cfg(feature = "tiberius_0_13")]
 pub mod tiberius {
     pub use crate::tds::{Connection, Error, Result};
-    #[cfg(feature = "macros")]
-    pub use reylo_macros::{query_tiberius as query, sql_tiberius as sql};
-    /// The project's migrations, compiled in: `reylo::tiberius::migrate!().run(&mut client)` runs `reylo
+    /// The project's migrations, compiled in: `reylo::migrate!()` in a crate that has sqlx too, where that
+    /// name runs on sqlx. `reylo::tiberius::migrate!().run(&mut client)` runs `reylo
     /// migrate deploy` from the app, and `.status(&mut client)` `reylo migrate status` ([`Migrator`]).
     #[cfg(feature = "migrate")]
     pub use reylo_macros::migrate_tiberius as migrate;
@@ -139,14 +139,12 @@ pub mod tiberius {
     }
 }
 
-/// ClickHouse's queries on the `clickhouse` crate 0.15: `reylo::clickhouse::query!` and
-/// `#[reylo::clickhouse::sql]`, each `.run(&client)` on a `clickhouse::Client`.
+/// What ClickHouse's queries have on the `clickhouse` crate 0.15, where `reylo::query!` and `#[reylo::sql]` run
+/// them: `.run(&client)` takes a `clickhouse::Client`.
 #[cfg(feature = "clickhouse_0_15")]
 pub mod clickhouse {
     pub use crate::ch::{Error, Result};
     pub use ::clickhouse::Client;
-    #[cfg(feature = "macros")]
-    pub use reylo_macros::{query_clickhouse as query, sql_clickhouse as sql};
 
     /// The types a query's fields have beside the standard library's: the crate's own of 256 bits, and those of
     /// the crates reylo's features turn on.
@@ -179,13 +177,12 @@ compile_error!("reylo's sqlite feature runs on sqlx 0.9 alone: sqlx 0.8's SQLite
 // What the expansion names, so that a crate needs no dependency of its own on them.
 pub use serde;
 pub use serde_json;
-/// The sqlx the crate runs on, with the query macros that run on it: `reylo::sqlx::query!` and
-/// `#[reylo::sqlx::sql]`, which stand in for sqlx's own `query!` here. `reylo::query!` and
-/// `#[reylo::sql]` are the same two macros.
+/// The sqlx the crate runs on. Its `query!` here is Reylo's, not sqlx's own: `reylo::query!`, run on sqlx in a
+/// crate that has another Postgres driver too, as `#[reylo::sqlx::sql]` is `#[reylo::sql]`.
 #[cfg(feature = "_sqlx")]
 pub mod sqlx {
     #[cfg(feature = "macros")]
-    pub use reylo_macros::{query, sql};
+    pub use reylo_macros::{query_sqlx as query, sql_sqlx as sql};
     #[cfg(feature = "sqlx_0_9")]
     pub use ::sqlx::*;
     #[cfg(all(feature = "sqlx_0_8", not(feature = "sqlx_0_9")))]
