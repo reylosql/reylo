@@ -99,8 +99,11 @@ func mysqlRun(t *testing.T, dsn string) {
 		t.Fatalf("json values %s %v", b, err)
 	}
 	// An object whose CHECK admits keys it doesn't name keeps them beside its fields, KIND apart from
-	// kind, and a value read and written back is the same document.
-	doc := json.RawMessage(`{"kind": "key", "KIND": "other", "x": 7, "v": 1.0, "note": null, "at": {"y": [1, null]}, "labels": {"env": "prod", "team": "a"}}`)
+	// kind, and a value read and written back is the same document: a parameter has its column's type.
+	var doc mysqldb.InsertEventPayload
+	if err := json.Unmarshal([]byte(`{"kind": "key", "KIND": "other", "x": 7, "v": 1.0, "note": null, "at": {"y": [1, null]}, "labels": {"env": "prod", "team": "a"}}`), &doc); err != nil {
+		t.Fatal(err)
+	}
 	for id := uint64(1); id <= 2; id++ {
 		if n, err := (mysqldb.InsertEventQuery{Payload: doc}).Run(ctx, db); err != nil || n != 1 {
 			t.Fatalf("insert event: %d %v", n, err)
@@ -112,9 +115,7 @@ func mysqlRun(t *testing.T, dsn string) {
 		if o := e.Payload.AdditionalProperties; e.Payload.Kind != mysqldb.EventPayloadKindKey || *e.Payload.X != 7 || *e.Payload.V != 1 || !e.Payload.Note.Null || e.Payload.Memo != (mysqldb.JSONOptional[string]{}) || len(o) != 2 || string(o["KIND"]) != `"other"` || e.Payload.Labels.Env != "prod" || len(e.Payload.Labels.AdditionalProperties) != 1 || e.Payload.Labels.AdditionalProperties["team"] != "a" {
 			t.Fatalf("event %d read as %+v", id, e.Payload)
 		}
-		if doc, err = json.Marshal(e.Payload); err != nil {
-			t.Fatal(err)
-		}
+		doc = e.Payload
 	}
 	// And as a row's member, which has the column's own type.
 	if e, err := (mysqldb.EventPayloadQuery{ID: 1}).Run(ctx, db); err != nil {

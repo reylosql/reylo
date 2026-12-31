@@ -20,4 +20,4 @@ create table lists (id int primary key auto_increment, tags json not null, maybe
 insert into lists values (1, '["a"]', 'null'), (2, '[]', '{"a": 1}');
 create table plain (id int primary key auto_increment, details json);
 insert into plain values (1, '{"status": 1}');
-create view order_view as select id, details, alt from orders;
+create view list_view as select id, tags, maybe from lists;

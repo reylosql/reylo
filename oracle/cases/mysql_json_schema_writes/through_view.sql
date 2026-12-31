@@ -1,1 +1,1 @@
-insert into order_view (details) values (:details)
+update list_view set maybe = :maybe where id = :id

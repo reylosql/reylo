@@ -269,7 +269,7 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
         if let Err((j, columns)) = one_document(&mut typed) {
             let p = &lexed.placeholders[typed[j].0];
             let written = &sql[p.start..p.end];
-            differ.push(diag(format!("The parameter {written} is written to {columns}, whose JSON Schema checks no one value satisfies: write each from a parameter of its own."), p.start, p.end - p.start, CODE));
+            differ.push(diag(format!("The parameter {written} is written to {columns}, and no value passes all their checks: write each from a parameter of its own."), p.start, p.end - p.start, CODE));
             continue;
         }
         // MySQL calls a use beside a TIMESTAMP a DATETIME, and the column alone says which it is, so uses of the
@@ -766,7 +766,7 @@ mod tests {
         let to = |column: &str, ty: Type| Param { stored: Some(column.into()), ..Param::new("doc", ty) };
         let status = json(serde_json::json!({"type": "object", "properties": {"status": {"enum": ["open"]}}, "required": ["status"]}));
         let count = json(serde_json::json!({"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]}));
-        let both = json(serde_json::json!({"type": "object", "properties": {"n": {"type": "integer"}, "status": {"enum": ["open"]}}, "required": ["n", "status"]}));
+        let both = json(serde_json::json!({"type": "object", "properties": {"status": {"enum": ["open"]}, "n": {"type": "integer"}}, "required": ["status", "n"]}));
         assert_eq!(agreed(vec![to("a.x", status.clone()), to("a.y", any())]), Ok(vec![status.clone(), status.clone()]));
         assert_eq!(agreed(vec![to("a.y", any()), to("a.x", status.clone()), to("a.z", count)]), Ok(vec![both.clone(), both.clone(), both]));
         assert_eq!(agreed(vec![to("a.x", any()), to("a.y", any())]), Ok(vec![any(), any()]));

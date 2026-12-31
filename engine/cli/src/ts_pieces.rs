@@ -451,6 +451,19 @@ fn check(p: &mut Pieces<'_>, t: &Value, dialect: Dialect, schema: Option<&Value>
     }
 }
 
+/// A structured parameter's type as its writer reads it (src/rows.ts): a JSON member without the schema its
+/// type shows, which nothing checks at run time.
+fn row_type(t: &Value) -> Value {
+    let mut row = t.clone();
+    let record = if kind(t) == "array" { &mut row["element"]["type"] } else { &mut row };
+    for field in record["fields"].as_array_mut().into_iter().flatten() {
+        if let Some(member) = field["type"].as_object_mut().filter(|member| member.get("kind").is_some_and(|kind| kind == "json")) {
+            member.remove("schema");
+        }
+    }
+    row
+}
+
 /// The checks of a structured parameter's members, in their order.
 fn member_checks(p: &mut Pieces<'_>, t: &Value, members: &Value, dialect: Dialect) -> String {
     let record = if kind(t) == "array" { &t["element"]["type"] } else { t };
@@ -496,7 +509,7 @@ fn param(p: &mut Pieces<'_>, m: &ModuleInput<'_>, name: &str, input: Option<&Val
     if let Some(members) = input.get("members") {
         let json = if m.dialect == Dialect::Postgres { or_none(json_writer(p, m.dialect)) } else { NONE.into() };
         let checks = member_checks(p, t, members, m.dialect);
-        write = Some(p.call("rowsWriter", &[dialect.clone(), literal(t), literal(members), checks, json, or_none(structured)]));
+        write = Some(p.call("rowsWriter", &[dialect.clone(), literal(&row_type(t)), literal(members), checks, json, or_none(structured)]));
     } else {
         write = writer(p, m.dialect, input);
         if let Some(cast) = input.get("cast").and_then(Value::as_str) {

@@ -1,1 +1,1 @@
-insert into orders (details) select :details union all select :other
+insert into lists (tags, maybe) select '[]', cast(:first as json) union all select '[]', cast(:second as json)

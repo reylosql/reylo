@@ -1232,6 +1232,47 @@ test("MySQL: an integer past 2^53 - 1 in a JSON column a CHECK holds to a JSON S
   }
 });
 
+test("MySQL: a value written to a JSON column a CHECK holds to a JSON Schema takes the schema's type and is sent as it is, alone and in rows, on mysql2 and mariadb", { skip: mysqlLive }, async () => {
+  const schema = `{"type":"object","properties":{"status":{"enum":["open","shipped"]},"n":{"type":"integer"},"at":{"type":"string","format":"date-time"},"note":{"type":["string","null"]}},"required":["status"]}`;
+  const own = await mysqlDatabase("reylo_json_written", `create table orders (id int primary key auto_increment, details json not null, extra json, check (json_schema_valid('${schema}', details)), check (json_schema_valid('{"type":["object","null"]}', extra)))`);
+  const root = project(own.url, "mysql2");
+  const u = new URL(own.url);
+  const mariadb = await driver("mariadb").createConnection({ host: u.hostname, port: Number(u.port), user: decodeURIComponent(u.username) || "root", password: decodeURIComponent(u.password), database: u.pathname.slice(1) });
+  const statements = {
+    insert: "insert into orders (details, extra) values (:details, :extra)\n",
+    update: "update orders set details = :details where id = (select max(id) from (select id from orders) as o)\n",
+    rows: "insert into orders :rows::rows(details json not null, extra json)\n",
+  };
+  const details = '{ status: "open" | "shipped"; n?: number | bigint; at?: string; note?: string | null }';
+  try {
+    const declared = await declarations(root, Object.fromEntries(Object.entries(statements).map(([name, sql]) => [`${name}.sql`, sql])));
+    const params = (name: string) => types(declared[`${name}.sql`]!).find((line) => line.startsWith("export type Params"));
+    assert.equal(params("insert"), `export type Params = { details: ${details}; extra?: Record<string, Json> | null };`);
+    assert.equal(params("update"), `export type Params = { details: ${details} };`);
+    assert.equal(params("rows"), `export type Params = { rows: readonly { details: ${details}; extra?: Record<string, Json> | null }[] };`);
+    await closeSessions();
+    const [insert, update, rows] = [await built(root, "insert", statements.insert), await built(root, "update", statements.update), await built(root, "rows", statements.rows)];
+    const written = { status: "open", n: 9223372036854775807n, at: "2026-12-31T10:00:00.123456+02:00", note: null, kept: [1.5, "é"] };
+    const text = '{"n": 9223372036854775807, "at": "2026-12-31T10:00:00.123456+02:00", "kept": [1.5, "é"], "note": null, "status": "open"}';
+    const last = async () => ((await own.db.query("select cast(details as char) as details, cast(extra as char) as extra from orders order by id desc limit 1"))[0] as object[]).map((row) => ({ ...row }))[0];
+    for (const db of [own.db, mariadb]) {
+      await on(db).run(insert, { details: written, extra: null });
+      assert.deepEqual(await last(), { details: text, extra: null });
+      await on(db).run(update, { details: { status: "shipped", n: -9223372036854775808n } });
+      assert.deepEqual(await last(), { details: '{"n": -9223372036854775808, "status": "shipped"}', extra: null });
+      await on(db).run(rows, { rows: [{ details: { status: "open" }, extra: null }, { details: written, extra: { a: null } }] });
+      assert.deepEqual(await last(), { details: text, extra: '{"a": null}' });
+      // The database checks the value, and nothing before it does.
+      await assert.rejects(async () => on(db).run(insert, { details: { status: "lost" }, extra: null }), /[Cc]heck constraint/);
+      await assert.rejects(async () => on(db).run(insert, { details: null, extra: null }), /[Cc]heck constraint/);
+    }
+  } finally {
+    await mariadb.end();
+    await closeSessions();
+    await own.drop();
+  }
+});
+
 test("MySQL: a JSON_TABLE column that names no collation passes its value through, and where the connection's collation would decide the result the type check refuses it", { skip: mysqlLive }, async () => {
   const own = await mysqlDatabase("reylo_json_table_collation", "create table people (id int primary key, name varchar(40) not null, legacy varchar(40) collate utf8mb4_unicode_ci not null); insert into people values (1, 'Ada', 'Ada'), (2, 'Alan', 'Alan'); create table notes (id int primary key, body text not null)");
   const root = project(own.url, "mysql2");

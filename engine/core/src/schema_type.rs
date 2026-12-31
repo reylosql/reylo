@@ -2356,8 +2356,8 @@ mod tests {
         assert_eq!(read(list.clone(), 0), Some((json!({"type": "integer"}), true)));
         assert_eq!(read(list.clone(), -1), Some((json!({"type": "integer"}), true)));
         assert_eq!(read(list.clone(), 1), Some((json!({"type": "integer"}), false)));
-        assert_eq!(read(json!({"anyOf": [list, {"type": "array", "items": {"type": "string"}}]}), 0), Some((json!({"type": ["integer", "string"]}), false)));
-        assert_eq!(read(json!({"enum": [["a", 1], ["b"]]}), 0), Some((json!({"enum": ["a", "b"]}), true)));
+        assert_eq!(read(json!({"anyOf": [list, {"type": "array", "items": {"type": "string"}}]}), 0), Some((json!({"anyOf": [{"type": "integer"}, {"type": "string"}]}), false)));
+        assert_eq!(read(json!({"enum": [["a", 1], ["b"]]}), 0), Some((json!({"anyOf": [{"enum": ["a"]}, {"enum": ["b"]}]}), true)));
         // `$[0]` of any other value is that value.
         for other in [json!({}), json!({"type": "object"}), json!({"type": ["array", "null"]}), json!({"enum": [["a"], "a"]}), json!({"type": "string"}), json!({"items": {"type": "string"}})] {
             assert_eq!(read(other.clone(), 0), None, "{other}");

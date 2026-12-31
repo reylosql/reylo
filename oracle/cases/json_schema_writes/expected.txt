@@ -1,0 +1,22 @@
+beside_plain.sql: none (details: jsonb { status: 'open' | 'shipped', n?: integer, *: any }) -> {  }
+both_checks.sql: none (details: jsonb { status: 'open' | 'shipped', n?: integer, count: int64, at?: string(date-time), *: any }) -> {  }
+conflict.sql: none (id: int4, details: jsonb { status: 'open' | 'shipped', n?: integer, *: any }) -> {  }
+merged.sql: none (details: jsonb { status: 'open' | 'shipped', n?: integer, *: any }) -> {  }
+no_value.sql: many (doc: unknown, id: unknown) -> {  } !! reylo3: The parameter :doc is written to orders.details and lists.tags, and no value passes all their checks: write each from a parameter of its own.
+row.sql: one (row: { details: jsonb { status: 'open' | 'shipped', n?: integer, *: any }, state?: text(¬NUL)? }) -> { id: int4, details: jsonb { status: 'open' | 'shipped', n?: integer, *: any } }
+rows.sql: none (rows: ({ details: jsonb { status: 'open' | 'shipped', n?: integer, *: any }, alt?: jsonb?, counted?: jsonb { count: int64, at?: string(date-time), status?: string, *: any }?, raw?: json { a: integer, *: any }? })[]) -> {  }
+rows_beside_read.sql: none (rows: ({ details: jsonb })[]) -> {  }
+rows_kind.sql: none (rows: ({ tags: jsonb any[], maybe?: jsonb object?? })[]) -> {  }
+rows_no_check.sql: none (rows: ({ details?: jsonb? })[]) -> {  }
+rows_no_value.sql: many (rows: unknown) -> {  } !! reylo3: The parameter :rows is written to orders.details and tagged.details, and no value passes all their checks: write each from a parameter of its own.
+rows_optional.sql: none (rows: ({ id?: int4, details: jsonb { status: 'open' | 'shipped', n?: integer, *: any } })[]) -> {  }
+rows_own_schema.sql: none (rows: ({ details: json { status: 'open', *: any } })[]) -> {  }
+rows_read.sql: none (rows: ({ details: jsonb })[]) -> {  }
+rows_two_tables.sql: none (rows: ({ details: jsonb { status: 'open' | 'shipped', n?: integer, *: any } })[]) -> {  }
+selected.sql: none (details: jsonb { status: 'open' | 'shipped', n?: integer, *: any }) -> {  }
+selected_tested.sql: none (details: jsonb) -> {  }
+selected_tested_cast.sql: none (details: jsonb) -> {  }
+selected_twice.sql: none (details: jsonb { status: 'open' | 'shipped', n?: integer, *: any }) -> {  }
+selected_unless.sql: none (details: jsonb { status: 'open' | 'shipped', n?: integer, *: any }, id: int4) -> {  }
+updated_tested.sql: none (details: jsonb { status: 'open' | 'shipped', n?: integer, *: any }, id: int4) -> {  }
+updated_tested_cast.sql: none (details: jsonb, id: int4) -> {  }
