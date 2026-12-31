@@ -52,7 +52,7 @@ When your crate's `Cargo.toml` enables multiple date features, `jiff` takes prec
 cargo add jiff@1
 ```
 
-For [sqlx 0.8](https://reylo.dev/docs/rust#install), set `default-features = false` and enable `sqlx_0_8` alongside your database and `macros` features. To use tokio-postgres without sqlx, do the same with `tokio_postgres_0_7`.
+For [sqlx 0.8](https://reylo.dev/docs/rust#install), set `default-features = false` and enable `sqlx_0_8` alongside your database and `macros` features. To use tokio-postgres without sqlx, do the same with `tokio_postgres_0_7`, which turns on `postgres`.
 
 Set `DATABASE_URL` to your development database (or put it in `.env`) and build. Analyses are cached in `reylo/.cache/` for offline rebuilds.
 

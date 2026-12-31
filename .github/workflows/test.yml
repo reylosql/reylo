@@ -925,7 +925,7 @@ jobs:
           cargo check -p reylo --no-default-features --features sqlx_0_9,postgres,migrate 2>&1 | tee -a "$RUNNER_TEMP/build.log"
           cargo check -p reylo --no-default-features --features sqlx_0_9,postgres 2>&1 | tee -a "$RUNNER_TEMP/build.log"
           # Without sqlx.
-          cargo check -p reylo --no-default-features --features tokio_postgres_0_7,postgres,macros,migrate 2>&1 | tee -a "$RUNNER_TEMP/build.log"
+          cargo check -p reylo --no-default-features --features tokio_postgres_0_7,macros,migrate 2>&1 | tee -a "$RUNNER_TEMP/build.log"
           ! grep -E '^warning' "$RUNNER_TEMP/build.log"
       # The migrations' init writes its baseline with pg_dump, which refuses a server newer than itself, and
       # the runner's own is older than the service's Postgres 18. Its directory goes first on the PATH, since
