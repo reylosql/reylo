@@ -94,7 +94,9 @@
 /docs/turso
 /docs/typedefs
 /docs/typescript
+/docs/typescript/adapters
 /docs/typescript/api
+/docs/typescript/client
 /docs/typescript/codegen
 /docs/typescript/dynamic-queries
 /docs/typescript/inference

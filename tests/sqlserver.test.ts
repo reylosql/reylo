@@ -375,6 +375,11 @@ test("SQL Server: each parameter is bound as the server typed it, and comes back
     const late = "2026-10-20T23:59:59.9996";
     const cut = await built(root, "cut", "select convert(varchar(30), :a::datetime2(3), 126) as a, convert(varchar(30), :b::datetime, 126) as b, convert(varchar(30), :c::smalldatetime, 126) as c, convert(varchar(30), :d::time(0), 114) as d, convert(varchar(40), :e::datetimeoffset(3), 127) as e");
     assert.deepEqual(plain(await on(db.pool).run(cut, { a: late, b: late, c: late, d: "23:59:59.6", e: `${late}Z` })), { a: "2026-10-20T23:59:59.999", b: "2026-10-20T23:59:59.997", c: "2026-10-20T23:59:00", d: "23:59:59", e: "2026-10-20T23:59:59.999Z" });
+    // Text and bytes past the length of their `::type`, which SQL Server's CAST cuts, and fewer bytes than a binary(n) has, which it adds to, are refused.
+    const sizes = await built(root, "sizes", "select :wide::nvarchar(4) as wide, :code::varchar(4) as code, convert(varchar(20), :bin::binary(4), 1) as bin, convert(varchar(20), :blob::varbinary(4), 1) as blob");
+    const fits = { wide: "ab😀", code: "abcd", bin: Uint8Array.of(0, 255, 1, 0), blob: Uint8Array.of(0, 255) };
+    assert.deepEqual(plain(await on(db.pool).run(sizes, fits)), { wide: "ab😀", code: "abcd", bin: "0x00FF0100", blob: "0x00FF" });
+    for (const past of [{ wide: "abc😀" }, { code: "abcd " }, { bin: new Uint8Array(5) }, { bin: new Uint8Array(3) }, { blob: new Uint8Array(5) }]) await assert.rejects(async () => on(db.pool).run(sizes, { ...fits, ...past }), /at most 4 (?:UTF-16 code units|bytes); got 5|binary\(4\), 4 bytes; got 3/, JSON.stringify(past));
     // One a datetime holds is itself, named by its nearest millisecond or by the digits a datetime2 keeps of it.
     const tick = await built(root, "tick", "select convert(varchar(30), :a::datetime, 126) as a, convert(varchar(30), :b::datetime, 126) as b, convert(varchar(30), :c::datetime, 126) as c, convert(varchar(30), :d::datetime, 126) as d");
     const day = "2026-10-20T10:00:00";

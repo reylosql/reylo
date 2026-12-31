@@ -18,10 +18,10 @@ same_keys.sql: many () -> { doc: json { state: varchar('on' | 'off'), id: int } 
 same_kind.sql: many () -> { method: json { kind: varchar('card' | 'bank'), id: int } | { kind: varchar('card'), last4: varchar(≤20) } | { kind: varchar('bank'), iban: varchar(≤20) } }
 scalar_case.sql: many () -> { doc: json { size: varchar('small' | 'large')?, state: varchar? } }
 texts.sql: one () -> { doc: json { quote: varchar('it''s'), line: varchar('a\nb'), accent: varchar('é'), emoji: varchar('🙂'), collated: varchar('x')?, latin: varchar, national: varchar, binary: varchar? } }
-through_view.sql: many () -> { method: json? }
-through_with.sql: many () -> { method: json?, nested: json { of: json? } }
+through_view.sql: many () -> { method: json { kind: varchar('card'), last4: varchar(≤20) } | { kind: varchar('bank'), iban: varchar(≤20) }? }
+through_with.sql: many () -> { method: json { kind: varchar('card'), last4: varchar(≤20) } | { kind: varchar('bank'), iban: varchar(≤20) }, nested: json { of: { kind: varchar('card'), last4: varchar(≤20) } | { kind: varchar('bank'), iban: varchar(≤20) } } }
 truths.sql: many () -> { doc: json { case: boolean, mixed: bigint(1 | 2), text: varchar('yes' | 'no') } }
 tuple.sql: many () -> { pair: json (varchar('a'), bigint(1), int), nested: json { at: (varchar('b'), { k: varchar('c') }) } }
 two_places.sql: many () -> { doc: json { kind: varchar('card' | 'bank'), label: varchar('Card' | 'Bank'), at: bigint(1 | 2) } }
-union_all.sql: many () -> { doc: json? }
-with_union.sql: many () -> { doc: json? }
+union_all.sql: many () -> { doc: json { kind: varchar('card' | 'bank'), id: int }? }
+with_union.sql: many () -> { doc: json { kind: varchar('card' | 'bank') }? }

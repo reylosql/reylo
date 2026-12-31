@@ -693,7 +693,7 @@ decimals! {
         read.map_or_else(|| wrong("the value is out of rust_decimal's range: read the column as text (`toString(x)`) to keep it"), Ok)
     }, |v| v.to_string();
     #[cfg(feature = "bigdecimal")]
-    ::bigdecimal::BigDecimal => |digits| digits.parse().or_else(|_| wrong(format!("{digits:?} is no decimal"))), |v| v.to_plain_string();
+    ::bigdecimal::BigDecimal => |digits| digits.parse().or_else(|_| wrong(format!("{digits:?} is no decimal"))), |v| crate::exact::plain(v, 76).ok_or("ClickHouse's decimals hold 76 digits, and this one has more")?;
 }
 
 impl<T: crate::Enum> ChRead for T {
@@ -1598,5 +1598,13 @@ mod tests {
         assert_eq!(read::<Decimal>("Decimal(9, 2)", &(-5i32).to_le_bytes()).to_string(), "-0.05");
         assert_eq!(text("Decimal(4, 2)", &Decimal::new(1250, 2)), Ok("12.50".into()));
         assert!(text("Decimal(4, 2)", &Decimal::new(12345, 3)).unwrap_err().contains("would be rounded"));
+    }
+
+    #[cfg(feature = "bigdecimal")]
+    #[test]
+    fn a_decimal_of_any_exponent_is_its_digits_or_refused() {
+        let of = |digits: &str| text("Decimal(76, 2)", &digits.parse::<::bigdecimal::BigDecimal>().unwrap());
+        assert_eq!((of("12e2"), of("-0.50")), (Ok("1200".into()), Ok("-0.5".into())));
+        assert!(of("1e9223372036854775807").unwrap_err().contains("76 digits") && of("1e-9223372036854775807").unwrap_err().contains("76 digits"));
     }
 }

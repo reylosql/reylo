@@ -38,6 +38,21 @@ mod kept {}
 #[sql("select u.id, (select o.id, o.total, o.placed_at, o.receipt, o.ships_on from orders o where o.user_id = u.id order by o.id for json path) as orders from users u where u.id = @id")]
 mod with_orders {}
 
+/// A batch, whose count is its last write's whatever comes after it.
+#[sql("update users set active = 1 where id = @id; if @@rowcount = 0 throw 50001, 'no such user', 1;")]
+mod touch {}
+
+#[sql("insert into users (name, email) values (@name, @email); select cast(scope_identity() as int) as id")]
+mod added_id {}
+
+/// A rate in arithmetic, whose digits a product and a quotient keep.
+#[sql("select cast(round(cast(@amount as decimal(18, 2)) * @rate, 2) as decimal(18, 2)) as total, @part / 3.0 as third")]
+mod taxed {}
+
+/// Casts that hold less than a value may have.
+#[sql("select :code::varchar(5) as code, :bytes::varbinary(2) as bytes")]
+mod short {}
+
 type Db = Client<Compat<TcpStream>>;
 
 /// The parts of `sqlserver://sa:password@host:port/database`.
@@ -102,6 +117,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let refused = kept::Query { at: date(2026, 10, 20).at(0, 0, 0, 0), total: decimal("1.505"), old: date(2026, 10, 20).at(0, 0, 0, 0) }.run(&mut client).await.unwrap_err();
     assert_eq!(refused.to_string(), "the parameter total: it keeps 2 digits after the point, so 1.505 would be rounded");
 
+    for (amount, rate, total) in [("146.34", "1.08347", "158.55"), ("488.53", "0.92415", "451.47")] {
+        let taxed = taxed::Query { amount: decimal(amount), rate: decimal(rate), part: decimal("1") }.run(&mut client).await?;
+        assert_eq!(taxed.total, Some(decimal(total)), "{amount} * {rate}");
+        assert!(taxed.third.expect("a third").to_string().starts_with("0.333333333333333"), "{:?}", taxed.third);
+    }
+
     // Writes, in a transaction the app begins and ends.
     client.simple_query("begin transaction").await?.into_results().await?;
     let at = date(2026, 10, 22).at(1, 2, 3, 456_000_000);
@@ -111,6 +132,25 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!((renamed, get_user::Query { id: added.id }.run(&mut client).await?.map(|user| user.name)), (1, Some("C".into())));
     let duplicate = add_user::Query { name: "D", email: Some("ada@example.com"), token: None, at }.run(&mut client).await.unwrap_err();
     assert!(matches!(&duplicate, Error::SqlServer(e) if e.code() == Some(2627)), "{duplicate}");
+
+    // A varchar is compared as one: as an nvarchar, 'æ' is 'ae' too under SQL Server's default collation.
+    for email in ["aether@example.com", "æther@example.com"] {
+        add_user::Query { name: "E", email: Some(email), token: None, at }.run(&mut client).await?;
+    }
+    assert_eq!(rename::Query { name: "F", email: "æther@example.com" }.run(&mut client).await?, 1);
+    let lacks = rename::Query { name: "F", email: "李" }.run(&mut client).await.unwrap_err();
+    assert_eq!(lacks.to_string(), "the parameter email: it has the character 李 (U+674E), which the database's code page doesn't have: cast it to nvarchar in the statement");
+    let held = short::Query { code: "abcdé", bytes: vec![1, 2] }.run(&mut client).await?;
+    assert_eq!((held.code.as_deref(), held.bytes), (Some("abcdé"), Some(vec![1, 2])));
+    let cut = short::Query { code: "abcdeé", bytes: vec![1, 2] }.run(&mut client).await.unwrap_err();
+    assert_eq!(cut.to_string(), "the parameter code: its cast to varchar(5) would cut it");
+
+    assert_eq!(touch::Query { id: 1 }.run(&mut client).await?, 1);
+    assert!(added_id::Query { name: "G", email: Some("g@example.com") }.run(&mut client).await?.id.is_some());
+    // The rows of a trigger made since aren't the query's.
+    client.simple_query("create trigger told on users after insert as select 99 as id").await?.into_results().await?;
+    let told = added_id::Query { name: "H", email: Some("h@example.com") }.run(&mut client).await.map(|row| row.id);
+    assert!(matches!(told, Err(Error::UnexpectedResult)), "{told:?}");
     client.simple_query("if @@trancount > 0 rollback").await?.into_results().await?;
     assert_eq!(get_user::Query { id: added.id }.run(&mut client).await?.map(|user| user.id), None);
 

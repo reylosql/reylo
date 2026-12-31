@@ -1,0 +1,1 @@
+select id, coalesce(note, json_array()) as alone, json_object('note', coalesce(note, json_array())) as inside, json_object('role', coalesce((select u.role from users u where u.id = posts.id), json_array())) as asked from posts

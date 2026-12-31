@@ -26,6 +26,8 @@ sqlx08 = { package = "sqlx", version = "0.8", default-features = false, features
 tokio-postgres = { version = "0.7.17", default-features = false, optional = true }
 # tiberius, which SQL Server's queries run on, over any stream: the app picks its TLS.
 tiberius = { version = "0.13", default-features = false, features = ["tds73"], optional = true }
+# The characters of each code page a varchar is in, as tiberius reads them.
+encoding_rs = { version = "0.8", optional = true }
 # The clickhouse crate, which ClickHouse's queries run on, over HTTP: the app picks its TLS and compression. 0.15.3
 # is the first that sends a parameter in the request's body, whatever its length.
 clickhouse = { version = "0.15.3", default-features = false, optional = true }
@@ -80,7 +82,7 @@ _sqlx = ["reylo-macros?/sqlx"]
 tokio_postgres_0_7 = ["dep:tokio-postgres", "reylo-macros?/tokio_postgres"]
 # tiberius 0.13, for SQL Server alone, with macros of its own too: `reylo::tiberius::query!` and
 # `#[reylo::tiberius::sql]`.
-tiberius_0_13 = ["dep:tiberius", "reylo-macros?/tiberius"]
+tiberius_0_13 = ["dep:tiberius", "dep:encoding_rs", "reylo-macros?/tiberius"]
 # The clickhouse crate's 0.15 releases, for ClickHouse alone, with macros of its own too:
 # `reylo::clickhouse::query!` and `#[reylo::clickhouse::sql]`.
 clickhouse_0_15 = ["dep:clickhouse", "reylo-macros?/clickhouse"]

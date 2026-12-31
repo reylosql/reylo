@@ -3,7 +3,7 @@ agg_no_limit.sql: many () -> { id: int, comments: json ({ id: int, body: varchar
 agg_uncorrelated.sql: many () -> { id: int, comments: json ({ id: int, body: varchar(≤40) })[] }
 derived_join_person.sql: many () -> { id: int, comments: json ({ id: int, author: varchar(≤20)?, deleted: datetime? })[] }
 join_on_correlated.sql: many () -> { id: int, comments: json ({ id: int, author: varchar(≤20) })[] }
-lateral_inner_derived.sql: many () -> { id: int, comments: json? }
+lateral_inner_derived.sql: many () -> { id: int, comments: json ({ id: int, body: varchar(≤40) })[] }
 lateral_top_grouped.sql: many () -> { id: int, comments: json ({ id: int, body: varchar(≤40) })[] }
 nested_subqueries.sql: many () -> { id: int, posts: json ({ title: varchar(≤20), comments: ({ body: varchar(≤40) })[] })[] }
 object_limit_one.sql: many () -> { id: int, latest: json { id: int, body: varchar(≤40) }? }

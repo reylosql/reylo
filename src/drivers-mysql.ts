@@ -128,7 +128,7 @@ export const mysql2Rows = (q: Q, rows: unknown, fields: { name: string; columnTy
   read(q, Array.isArray(rows) ? rows : [], (fields ?? []).map((f) => ({ name: f.name, type: f.columnType, table: f.orgTable, ...(!whole && f.decimals < 7 && { digits: f.decimals }) })));
 
 /** Whether an error is the server's refusal of a prepared statement, by its own message up to the first quote: past it stand the statement and the values. */
-const refusesPrepares = (e: any) => /^[^'"]*\bCOM_STMT_PREPARE\b/.test(e?.sqlMessage ?? e?.message);
+export const refusesPrepares = (e: any): boolean => /^[^'"]*\bCOM_STMT_PREPARE\b/.test(e?.sqlMessage ?? e?.message);
 
 // ---------------------------------------------------------------------------------------------
 // mariadb

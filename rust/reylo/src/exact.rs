@@ -336,7 +336,7 @@ pub(crate) mod mysql {
     use super::Exact;
     use crate::sqlx::error::BoxDynError;
     use crate::sqlx::mysql::{MySql, MySqlTypeInfo, MySqlValueRef};
-    use crate::sqlx::{Decode, Type};
+    use crate::sqlx::{Decode, Type, ValueRef};
 
     impl Type<MySql> for Exact<String> {
         fn type_info() -> MySqlTypeInfo {
@@ -414,6 +414,33 @@ pub(crate) mod mysql {
             }
         }
     }
+
+    /// An integer MySQL sends as a signed or an unsigned one, by how it ran the statement. sqlx reads neither as
+    /// the other.
+    macro_rules! integers {
+        ($($ty:ty),+) => {
+            $(
+                impl Type<MySql> for Exact<$ty> {
+                    fn type_info() -> MySqlTypeInfo {
+                        <$ty as Type<MySql>>::type_info()
+                    }
+
+                    fn compatible(ty: &MySqlTypeInfo) -> bool {
+                        <i64 as Type<MySql>>::compatible(ty) || <u64 as Type<MySql>>::compatible(ty)
+                    }
+                }
+
+                impl<'r> Decode<'r, MySql> for Exact<$ty> {
+                    fn decode(value: MySqlValueRef<'r>) -> Result<Self, BoxDynError> {
+                        let unsigned = <u64 as Type<MySql>>::compatible(&value.type_info());
+                        let read = if unsigned { <u64 as Decode<'r, MySql>>::decode(value)?.try_into()? } else { <i64 as Decode<'r, MySql>>::decode(value)?.try_into()? };
+                        Ok(Exact(read))
+                    }
+                }
+            )+
+        };
+    }
+    integers!(i8, i16, i32, i64, u8, u16, u32, u64);
 
     impl<'r> Decode<'r, MySql> for Exact<String> {
         fn decode(value: MySqlValueRef<'r>) -> Result<Self, BoxDynError> {
@@ -589,4 +616,23 @@ mod sqlite {
         ::time::PrimitiveDateTime, "date and time in UTC, as `2026-10-20 12:00:00`", local;
         ::time::OffsetDateTime, "date and time, as `2026-10-20T12:00:00Z`", instant;
     }
+}
+
+/// The digits of a decimal with no exponent, or none for one of more than `most` of them, which may be too many to
+/// write out.
+#[cfg(all(feature = "bigdecimal", any(feature = "tiberius_0_13", feature = "clickhouse_0_15")))]
+pub(crate) fn plain(value: &::bigdecimal::BigDecimal, most: usize) -> Option<String> {
+    let (digits, scale) = value.as_bigint_and_exponent();
+    let written = digits.magnitude().to_string();
+    let kept = written.trim_end_matches('0');
+    // How many digits stand after the point, fewer than none where zeros follow them.
+    let after = if kept.is_empty() { 0 } else { i128::from(scale) - (written.len() - kept.len()) as i128 };
+    let before = kept.len() as i128 - after;
+    if before.max(0) + after.max(0) > most as i128 {
+        return None;
+    }
+    let sign = if digits.sign() == ::bigdecimal::num_bigint::Sign::Minus { "-" } else { "" };
+    let padded = format!("{}{kept}{}", "0".repeat((1 - before).max(0) as usize), "0".repeat((-after).max(0) as usize));
+    let (whole, part) = padded.split_at(padded.len() - after.max(0) as usize);
+    Some(format!("{sign}{whole}{}{part}", if part.is_empty() { "" } else { "." }))
 }

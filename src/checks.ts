@@ -7,7 +7,7 @@
 import { asList, bareName, cutTime, holdsWholeArrays, isMysqlBits, isMysqlSet, namedFields, type EngineType, type JsonSchema } from "./engine-type.ts";
 import { formats } from "./json-formats.ts";
 import { validate, withDefaults, type Format } from "./json-schema.ts";
-import { bitsInteger, columnKind, delimiterOf, describe, EMPTY_LEVEL, geometric, given, hstoreText, isLevel, ParameterError, postgresInterval, postgresLiteral, postgresYear, RawJson as Raw, vectorText, wideInteger, writeJson, zoned } from "./values.ts";
+import { bitsInteger, columnKind, delimiterOf, describe, EMPTY_LEVEL, geometric, given, hstoreText, isLevel, ParameterError, postgresInterval, postgresLiteral, postgresYear, RawJson as Raw, utf8Length, vectorText, wideInteger, writeJson, zoned } from "./values.ts";
 
 type Dialect = "postgres" | "mysql" | "sqlite" | "clickhouse" | "sqlserver";
 type Fail = (message: string) => never;
@@ -127,21 +127,36 @@ const lengthOf = (written: string): number | undefined => {
   return n === undefined ? n : Number(n);
 };
 
-/** Text, whose length counts characters (code points), as Postgres and MySQL count them. */
+/** The length a text or bytes type states, or where it states none, as SQLite's never does, the one it is written with, but on Postgres, whose types state theirs and whose domains may be named anything. Its `name` and `"char"` hold bytes of the database's encoding, which their types can't say. */
+function sizeOf(type: EngineType, written: string, dialect: Dialect): { most?: number | undefined; exact?: number | undefined; unit?: "byte" | "code_unit" | undefined } {
+  if (type.kind !== "string" && type.kind !== "bytes") return {};
+  const fixed = dialect === "postgres" && type.kind === "string" ? { name: 63, char: 1 }[type.label ?? ""] : undefined;
+  if (fixed) return { most: fixed, unit: "byte" };
+  const { exact, max = exact ?? (dialect === "postgres" ? undefined : lengthOf(written)), unit } = (type.size ?? {}) as { exact?: number; max?: number; unit?: "byte" | "code_unit" };
+  return { most: max, exact, unit };
+}
+
+/** Text no longer than its type holds, as the database counts it: in characters (code points), and on SQL Server an `nvarchar` in UTF-16 code units and a `varchar` in bytes, one a character on any code page but UTF-8. */
 export const checkText: Check = (type, written, v, dialect, fail) => {
   if (typeof v !== "string") return fail(`is ${written}, a string; got ${describe(v)}.`);
-  // A Postgres domain's name says nothing about the length its base type takes.
   // SQLite's dates, times and UUIDs are text, and the `(3)` of a `timestamp(3)` is its fraction's digits.
-  const n = dialect === "postgres" && type.kind === "string" ? type.size?.exact ?? type.size?.max : /^(?:date|time|uuid)/i.test(written) ? undefined : lengthOf(written);
-  if (n !== undefined && [...v].length > n) fail(`is ${written}, at most ${n} characters; got ${[...v].length}, which the database would refuse or cut.`);
+  if (dialect === "sqlite" && /^(?:date|time|uuid)/i.test(written)) return v;
+  // Postgres writes a "char" past ASCII as its byte in octal.
+  if (dialect === "postgres" && type.kind === "string" && type.label === "char" && /^\\[0-3][0-7]{2}$/.test(v)) return v;
+  const { most, unit } = sizeOf(type, written, dialect), single = /^(?:windows-|IBM)/.test((type as { encoding?: string }).encoding ?? "");
+  // No text has more characters than UTF-16 code units.
+  if (most === undefined || (unit !== "byte" && v.length <= most)) return v;
+  const held = unit === undefined ? [...v].length : unit === "code_unit" || single ? v.length : utf8Length(v);
+  if (held > most) fail(`is ${written}, at most ${most} ${unit === undefined ? "characters" : unit === "byte" ? "bytes" : "UTF-16 code units"}; got ${held}, which the database would refuse or cut.`);
   return v;
 };
 
-/** Binary data, which travels as hexadecimal text: Postgres's own `\x` form, and bare digits that MySQL's and SQLite's readers decode with unhex(). */
-export const checkBytes: Check = (_, written, v, dialect, fail) => {
+/** Binary data, which travels as hexadecimal text: Postgres's own `\x` form, and bare digits that MySQL's and SQLite's readers decode with unhex(). A `binary(4)` takes 4 bytes: a cast to one adds zero bytes to fewer. */
+export const checkBytes: Check = (type, written, v, dialect, fail) => {
   if (!(v instanceof Uint8Array)) return fail(`is ${written}, binary data, a Uint8Array; got ${describe(v)}.`);
-  const n = lengthOf(written);
-  if (n !== undefined && v.length > n) fail(`is ${written}, at most ${n} bytes; got ${v.length}, which the database would refuse or cut.`);
+  const { most, exact } = sizeOf(type, written, dialect);
+  if (most !== undefined && v.length > most) fail(`is ${written}, at most ${most} bytes; got ${v.length}, which the database would refuse or cut.`);
+  if (exact !== undefined && v.length < exact) fail(`is ${written}, ${exact} bytes; got ${v.length}, which the database would add zero bytes to.`);
   let hex = dialect === "postgres" ? "\\x" : "";
   for (const byte of v) hex += (byte < 16 ? "0" : "") + byte.toString(16);
   return hex;
@@ -187,7 +202,8 @@ export const checkDecimal: Check = (type, written, v, _, fail) => {
   else return fail(`is ${written}, a decimal: a number or a string of its digits; got ${describe(v)}.`);
   const m = /^[+-]?(\d*)(?:\.(\d*))?(?:e([+-]?\d+))?$/i.exec(text);
   if (!m || !(m[1] || m[2])) return fail(`is ${written}, a decimal: a number or a string of its digits; got ${describe(v)}.`);
-  const { precision, max_scale: scale = 0 } = type as { precision?: number; max_scale?: number };
+  // Postgres's money holds cents, which its type can't say: the session's locale does, held to be the C one (src/postgres-rare.ts).
+  const { precision, max_scale: scale = 0 } = (type.kind === "opaque" ? { precision: 19, max_scale: 2 } : type) as { precision?: number; max_scale?: number };
   if (precision !== undefined) {
     // Its digits from the first to the last that isn't zero, and how many of all of them are after the point.
     const digits = m[1] + (m[2] ?? ""), after = (m[2] ?? "").length - Number(m[3] ?? 0);
@@ -254,6 +270,7 @@ function own(type: EngineType, dialect: Dialect): Check | undefined {
     case "float":
       return checkFloat;
     case "decimal":
+    case "money":
       return checkDecimal;
     case "bool":
       return checkBoolean;

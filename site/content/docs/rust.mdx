@@ -721,7 +721,7 @@ tokio::spawn(connection);
 let ran = reylo::tokio_postgres::migrate!().run(&mut client).await?;
 ```
 
-Connect directly, never through a transaction pooler ([Running migrations from code](/docs/migrate/usage#api)).
+Connect directly, never through a transaction pooler ([Running migrations from code](/docs/migrate/usage#api)). Pass a client that isn't in a transaction.
 
 ## tiberius
 
@@ -758,6 +758,26 @@ rename_user::Query { id: 1, name: "Ada" }.run(&mut client).await?;
 client.simple_query("commit").await?.into_results().await?;
 ```
 
+Read a stream to its end inside a transaction. If the server rolls back behind one you drop, tiberius can't use that client again.
+
+### Batches [#tiberius-batches]
+
+A statement can be a whole T-SQL batch:
+
+```rust
+#[sql("
+  update users set name = @name where id = @id and version = @version;
+  if @@rowcount = 0 throw 50001, 'stale', 1;
+")]
+pub mod rename_user {}
+
+let renamed: u64 = rename_user::Query { id: 1, name: "Ada", version: 3 }.run(&mut client).await?;
+```
+
+When a batch returns no rows, `.run()` gives the last count SQL Server sent that isn't 0. To return another statement's, write `select @@rowcount as renamed` right after it.
+
+Return one result set from a batch. A second is an error, such as the rows of a trigger.
+
 ### Data types [#tiberius-types]
 
 | SQL type | Rust |
@@ -773,9 +793,14 @@ client.simple_query("commit").await?.into_results().await?;
 | `datetimeoffset` | `jiff::ZonedDateTime`, in the offset it was written in |
 | A `for json` subquery | a struct, or a `Vec` of them |
 
-A `money` past 549,755,813,887 is an error, because tiberius reads it as a float. Select it with `cast(x as decimal(19, 4))`.
+Some values don't fit:
 
-Cast a `hierarchyid`, `geometry`, `geography`, or `sql_variant` to text in the statement.
+- **Characters.** A `varchar` parameter takes the characters in the database's code page. Any other is an error, such as `李` in a Latin1 database. Cast it with `@name::nvarchar(max)`.
+- **Casts.** Text or bytes longer than their cast are an error, as are 6 characters in `@code::varchar(5)`.
+- **Finer values.** A decimal or a time finer than its column is rounded when you write it, as SQL Server does.
+- **Money.** A `money` past 549,755,813,887 is an error, because tiberius reads it as a float. Select it with `cast(x as decimal(19, 4))`.
+- **CLR types.** Cast a `hierarchyid`, `geometry`, `geography`, or `sql_variant` to text in the statement.
+- **Old code pages.** tiberius can't read a `varchar` in code page 437 or 850. Select it with `cast(x as nvarchar(max))`.
 
 ### Migrations [#tiberius-migrations]
 
@@ -784,6 +809,8 @@ To run your migrations as the app starts, turn on Reylo's `migrate` feature and 
 ```rust
 let ran = reylo::tiberius::migrate!().run(&mut client).await?;
 ```
+
+Pass a client that isn't in a transaction. A run refuses one that is.
 
 ## clickhouse
 

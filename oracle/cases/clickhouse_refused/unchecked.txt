@@ -50,6 +50,7 @@ insert_label_totals.sql: the engine refuses it
 insert_map_of.sql: the engine refuses it
 insert_name_break.sql: the engine refuses it
 insert_name_escape.sql: the engine refuses it
+insert_no_rows.sql: the engine refuses it
 insert_null.sql: the engine refuses it
 insert_null_computed.sql: the engine refuses it
 insert_nullif.sql: the engine refuses it

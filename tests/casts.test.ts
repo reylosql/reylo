@@ -153,6 +153,28 @@ test("MySQL: a value at each end of a cast's type is the one the statement reads
   }
 });
 
+test("MySQL: text and bytes as long as a cast's or a member's type are read as they are, and longer ones refused, as are fewer bytes than a binary(n)", { skip: mysqlLive }, async () => {
+  const own = await mysqlDatabase("reylo_lengths");
+  const root = project("mysql2");
+  try {
+    const cast = await built(root, own.url, "cast", "select hex(:key::binary(4)) as k, hex(:blob::varbinary(4)) as b, hex(:code::varchar(4)) as c");
+    const rows = await built(root, own.url, "rows", "select hex(r.k) as k, hex(r.b) as b, hex(r.c) as c, hex(r.one) as one from :rows::rows(k binary(4) not null, b varbinary(4) not null, c varchar(4) not null, one char not null) as r");
+    const held = { key: Uint8Array.of(0, 255, 1, 0), blob: Uint8Array.of(0, 255), code: "AB é" };
+    const read = { k: "00FF0100", b: "00FF", c: "414220C3A9" };
+    assert.deepEqual({ ...(await on(own.db).run(cast.query, held)) }, read);
+    const row = { k: held.key, b: held.blob, c: held.code, one: "é" };
+    assert.deepEqual(plain(await on(own.db).run(rows.query, { rows: [row] })), [{ ...read, one: "C3A9" }]);
+    for (const [name, member, v, why] of [["key", "k", new Uint8Array(3), /4 bytes; got 3/], ["key", "k", new Uint8Array(5), /at most 4 bytes; got 5/], ["blob", "b", new Uint8Array(5), /at most 4 bytes; got 5/], ["code", "c", "ABCD ", /at most 4 characters; got 5/]] as const) {
+      await assert.rejects(async () => on(own.db).run(cast.query, { ...held, [name]: v }), why, name);
+      await assert.rejects(async () => on(own.db).run(rows.query, { rows: [{ ...row, [member]: v }] }), why, member);
+    }
+    await assert.rejects(async () => on(own.db).run(rows.query, { rows: [{ ...row, one: "a " }] }), /"one" is char, at most 1 characters; got 2/);
+  } finally {
+    await closeSessions();
+    await own.drop();
+  }
+});
+
 test("MySQL: a cast is MySQL's own, LIMIT and a text cast take the bare placeholder, and a value the cast would change is refused", { skip: mysqlLive }, async () => {
   const own = await mysqlDatabase("reylo_casts");
   const url = new URL(own.url);

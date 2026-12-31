@@ -166,41 +166,52 @@ pub enum Rule {
     Set(&'static [&'static str]),
     /// What the type its column list writes for it holds, past which the database rounds.
     Fits(Limit),
-    /// A Postgres array, whose lists each have one length in a dimension.
-    Array,
+    /// A MySQL float or decimal, whose digits go as text: of a JSON number, MySQL may read the double beside it.
+    /// One that `narrows` is a FLOAT.
+    Digits { narrows: bool },
     /// The JSON Schema its column list writes.
     Schema(&'static crate::json_schema::JsonSchema),
 }
 
-/// The keys an object a crate's own type writes may have.
+/// What a value a crate's own type writes may be, where the database would store another with no error.
 #[doc(hidden)]
-pub enum Names {
-    /// Any: it is no row value, or its type is one Reylo wrote.
+pub enum Form {
+    /// Anything: its database refuses what it can't hold.
     Any,
-    /// These alone, a row's members or a row value's fields, each with its own object's. The database passes over
-    /// any other, so that a misspelt one leaves NULL, or the column's default.
-    Fields(&'static [(&'static str, Names)]),
+    /// A row, or a row value, with these keys alone, each of its own form. The database passes over any other, so
+    /// that a misspelt one leaves NULL, or the column's default.
+    Fields(&'static [(&'static str, Form)]),
+    /// A Postgres array of these, whose lists each have one length in a dimension.
+    Array(&'static Form),
 }
 
-impl Names {
-    /// Refuses a key the object `text` writes, or one inside it, that isn't one of these.
-    fn hold(&self, text: &str) -> Result<(), String> {
-        let Names::Fields(fields) = self else { return Ok(()) };
-        match text.as_bytes().first() {
-            Some(b'[') => serde_json::from_str::<Vec<&RawValue>>(text).map_err(|e| e.to_string())?.into_iter().try_for_each(|item| self.hold(item.get())),
-            Some(b'{') => entries(text)?.into_iter().try_for_each(|(key, value)| match fields.iter().find(|(field, _)| *field == key) {
-                Some((_, inside)) => inside.hold(value.get()).map_err(|why| format!("holds a {key} that {why}")),
+impl Form {
+    /// Refuses a value of another form, which a text isn't, as a row value written `(1,a)`.
+    fn hold(&self, value: &RawValue) -> Result<(), String> {
+        match (self, value.get().as_bytes().first()) {
+            (Form::Fields(fields), Some(b'{')) => entries(value.get())?.into_iter().try_for_each(|(key, value)| match fields.iter().find(|(field, _)| *field == key) {
+                Some((_, form)) => form.hold(value).map_err(|why| format!("holds a {key} that {why}")),
                 None => Err(format!("has {key:?}, which its type has no field for")),
             }),
+            (Form::Array(form), Some(b'[')) => {
+                even_json(value).map_err(|why| format!("can't be sent: {why}"))?;
+                form.each(value)
+            }
             _ => Ok(()),
         }
     }
+
+    /// Holds each value of an array, whatever its dimensions, to this form.
+    fn each(&self, list: &RawValue) -> Result<(), String> {
+        let list: Vec<&RawValue> = serde_json::from_str(list.get()).map_err(|e| e.to_string())?;
+        list.into_iter().try_for_each(|value| if value.get().starts_with('[') { self.each(value) } else { self.hold(value) })
+    }
 }
 
-/// The structured parameter `name` as [`json_text`] writes it, its rows' keys held to `names` and each of `members`
-/// to its rule in every row: `many` for `::rows(…)`, a list of them, and one alone for `::row(…)`.
+/// The structured parameter `name` as [`json_text`] writes it, each row held to `form` and each of `members` to its
+/// rule: `many` for `::rows(…)`, a list of them, and one alone for `::row(…)`.
 #[doc(hidden)]
-pub fn held_rows<T: Serialize + ?Sized>(name: &str, many: bool, names: &Names, members: &[(&str, Rule)], value: &T) -> JsonText {
+pub fn held_rows<T: Serialize + ?Sized>(name: &str, many: bool, form: &Form, members: &[(&str, Rule)], value: &T) -> JsonText {
     let json = |e: serde_json::Error| e.to_string();
     let check = || {
         let text = serde_json::to_string(&Held(value)).map_err(json)?;
@@ -208,12 +219,12 @@ pub fn held_rows<T: Serialize + ?Sized>(name: &str, many: bool, names: &Names, m
         let mut changed: Vec<(usize, &str, Box<RawValue>)> = Vec::new();
         let mut rows = rows_of(&text, many)?;
         for (i, row) in rows.iter().enumerate() {
-            if let Names::Fields(fields) = names {
+            if let Form::Fields(fields) = form {
                 for (key, value) in row {
-                    let Some((_, inside)) = fields.iter().find(|(member, _)| member == key) else {
+                    let Some((_, form)) = fields.iter().find(|(member, _)| member == key) else {
                         return Err(format!("row {} has {key:?}, which the column list doesn't name", i + 1));
                     };
-                    inside.hold(value.get()).map_err(|why| format!("the member {key} {why}"))?;
+                    form.hold(value).map_err(|why| format!("the member {key} {why}"))?;
                 }
             }
             for (member, rule) in members {
@@ -227,9 +238,15 @@ pub fn held_rows<T: Serialize + ?Sized>(name: &str, many: bool, names: &Names, m
                         let text: Option<String> = value.and_then(|value| serde_json::from_str(value).ok());
                         set_of_labels(member, labels, &text, serde_json::value::Serializer).map_err(json)?;
                     }
-                    Rule::Array => {
-                        let Some(value) = row.get(*member) else { continue };
-                        even_json(value).map_err(|why| format!("the member {member}: {why}"))?;
+                    Rule::Digits { narrows } => {
+                        let Some(number) = value.filter(|value| value.starts_with(|c: char| c == '-' || c.is_ascii_digit())) else { continue };
+                        let digits = match (number.parse::<f32>(), number.parse::<f64>()) {
+                            // An `f32` writes its shortest digits, which MySQL reads as a double first: one past the
+                            // largest FLOAT, or nearer another.
+                            (Ok(float), Ok(double)) if *narrows && float.is_finite() && (double.abs() > f64::from(f32::MAX) || double as f32 != float) => format!("\"{:e}\"", f64::from(float)),
+                            _ => format!("\"{number}\""),
+                        };
+                        changed.push((i, member, RawValue::from_string(digits).map_err(json)?));
                     }
                     Rule::Schema(schema) => {
                         // One that is null is SQL's NULL.
@@ -1264,17 +1281,16 @@ impl Wire<MysqlWire> for Vec<u8> {
     }
 }
 
+/// A float goes as text: MySQL's JSON reader takes a number of 16 digits for a double beside it, where `json_table`
+/// reads the same digits in a string as the nearest one.
 impl Wire<MysqlWire> for f32 {
     fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
         let v = *self;
         if !v.is_finite() {
             return Err(serde::ser::Error::custom(format!("{v} is no MySQL float: MySQL holds finite floats alone")));
         }
-        if v == 0.0 && v.is_sign_negative() {
-            serialize_raw("-0e0", serializer)
-        } else {
-            serializer.serialize_f32(v)
-        }
+        // Its own shortest digits, read as a double, are past the largest float: `3.4028235e38`.
+        serializer.collect_str(&format_args!("{:e}", f64::from(v)))
     }
 }
 
@@ -1284,11 +1300,7 @@ impl Wire<MysqlWire> for f64 {
         if !v.is_finite() {
             return Err(serde::ser::Error::custom(format!("{v} is no MySQL double: MySQL holds finite floats alone")));
         }
-        if v == 0.0 && v.is_sign_negative() {
-            serialize_raw("-0e0", serializer)
-        } else {
-            serializer.serialize_f64(v)
-        }
+        serializer.collect_str(&format_args!("{v:e}"))
     }
 }
 
@@ -1472,8 +1484,8 @@ mod tests {
 
     #[test]
     fn mysql_wire_formats_bare_hex_and_rejects_non_finite_floats() {
-        assert_eq!(serde_json::to_string(&MysqlFloat { bytes: vec![0xde, 0xad], x: -0.0, flag: true }).unwrap(), r#"{"bytes":"dead","x":-0e0,"flag":1}"#);
-        assert_eq!(serde_json::to_string(&MysqlFloat { bytes: vec![], x: 1.5, flag: false }).unwrap(), r#"{"bytes":"","x":1.5,"flag":0}"#);
+        assert_eq!(serde_json::to_string(&MysqlFloat { bytes: vec![0xde, 0xad], x: -0.0, flag: true }).unwrap(), r#"{"bytes":"dead","x":"-0e0","flag":1}"#);
+        assert_eq!(serde_json::to_string(&MysqlFloat { bytes: vec![], x: 1.5, flag: false }).unwrap(), r#"{"bytes":"","x":"1.5e0","flag":0}"#);
         assert!(serde_json::to_string(&MysqlFloat { bytes: vec![], x: f64::NAN, flag: false }).is_err());
         assert!(serde_json::to_string(&MysqlFloat { bytes: vec![], x: f64::INFINITY, flag: false }).is_err());
     }
@@ -1481,23 +1493,42 @@ mod tests {
     #[test]
     fn a_crates_own_rows_are_held_to_what_their_column_list_writes() {
         let rules = [("price", Rule::Fits(Limit::Digits { precision: 6, scale: 2 })), ("at", Rule::NotNull { optional: false }), ("at", Rule::Fits(Limit::Fraction(3)))];
-        let sent = |rows: serde_json::Value| held_rows("orders", true, &Names::Any, &rules, &rows).0;
+        let sent = |rows: serde_json::Value| held_rows("orders", true, &Form::Any, &rules, &rows).0;
         let row = |price: &str, at: &str| serde_json::json!({ "price": price, "at": at });
         assert_eq!(sent(serde_json::json!([row("1.50", "23:59:59.999")])).unwrap(), r#"[{"price":"1.50","at":"23:59:59.999"}]"#);
         assert_eq!(sent(serde_json::json!([row("1.50", "00:00"), row("2", "23:59:59.9996")])).unwrap(), r#"[{"at":"00:00","price":"1.50"},{"at":"23:59:59.999","price":"2"}]"#);
         assert_eq!(sent(serde_json::json!([row("1.505", "00:00")])).unwrap_err(), "the parameter orders: the member price keeps 2 digits after the point, so 1.505 would be rounded");
-        let one = held_rows("order", false, &Names::Any, &rules, &row("1", "23:59:59.9996")).0;
+        let one = held_rows("order", false, &Form::Any, &rules, &row("1", "23:59:59.9996")).0;
         assert_eq!(one.unwrap(), r#"{"at":"23:59:59.999","price":"1"}"#);
     }
 
     #[test]
+    fn a_crates_own_number_goes_to_mysql_as_its_digits() {
+        let rules = [("d", Rule::Digits { narrows: false }), ("d", Rule::Fits(Limit::Digits { precision: 20, scale: 18 }))];
+        let sent = |rows: serde_json::Value| held_rows("rows", true, &Form::Any, &rules, &rows).0;
+        assert_eq!(sent(serde_json::json!([{ "d": 0.9073038322028689, "n": 0.1 }, { "d": "0.5", "n": 1 }, { "d": null }])).unwrap(), r#"[{"d":"0.9073038322028689","n":0.1},{"d":"0.5","n":1},{"d":null}]"#);
+        assert!(sent(serde_json::json!([{ "d": 1234.5 }])).unwrap_err().contains("too large"));
+        // The largest FLOAT, from an f32's own digits and from a double's, one past it, which MySQL refuses, and one
+        // a FLOAT(10,2) rounds from its own digits.
+        for (digits, written) in [("3.4028235e+38", "3.4028234663852886e38"), ("3.4028234663852886e38", "3.4028234663852886e38"), ("1e39", "1e39"), ("0.015", "0.015")] {
+            let row = RawValue::from_string(format!("[{{\"f\":{digits}}}]")).unwrap();
+            let sent = held_rows("rows", true, &Form::Any, &[("f", Rule::Digits { narrows: true })], &row).0;
+            assert_eq!(sent.unwrap(), format!("[{{\"f\":\"{written}\"}}]"));
+        }
+    }
+
+    #[test]
     fn a_crates_own_rows_have_no_key_their_column_list_lacks() {
-        const ADDRESS: Names = Names::Fields(&[("city", Names::Any), ("tags", Names::Any)]);
-        let sent = |row: serde_json::Value| held_rows("people", true, &Names::Fields(&[("id", Names::Any), ("home", ADDRESS), ("past", ADDRESS)]), &[], &[row]).0;
+        const ADDRESS: Form = Form::Fields(&[("city", Form::Any), ("tags", Form::Any), ("cells", Form::Array(&Form::Any))]);
+        let sent = |row: serde_json::Value| held_rows("people", true, &Form::Fields(&[("id", Form::Any), ("home", ADDRESS), ("past", Form::Array(&ADDRESS))]), &[], &[row]).0;
         // What a member of any other type holds is its own, as is a row value written as text.
         assert!(sent(serde_json::json!({ "id": { "any": 1 }, "home": { "city": "a", "tags": [{ "k": 1 }] }, "past": [null, "(b,)", { "city": "c" }] })).is_ok());
         assert_eq!(sent(serde_json::json!({ "id": 1, "nmae": "a" })).unwrap_err(), r#"the parameter people: row 1 has "nmae", which the column list doesn't name"#);
         assert_eq!(sent(serde_json::json!({ "id": 1, "past": [{ "city": "a" }, { "ctiy": "a" }] })).unwrap_err(), r#"the parameter people: the member past has "ctiy", which its type has no field for"#);
+        // An array inside a row value is held as a member's own is.
+        assert!(sent(serde_json::json!({ "home": { "cells": [["a"], [null]] }, "past": [[{ "cells": [] }], ["(b,,)"]] })).is_ok());
+        assert_eq!(sent(serde_json::json!({ "past": [{ "cells": [[], []] }] })).unwrap_err(), "the parameter people: the member past holds a cells that can't be sent: a Postgres array can't keep an empty list inside another");
+        assert!(sent(serde_json::json!({ "past": [[{ "city": "a" }], []] })).unwrap_err().contains("the member past can't be sent: a Postgres array has lists of one length"));
     }
 
     #[test]

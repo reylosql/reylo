@@ -1,14 +1,11 @@
 import { createServer, type IncomingMessage, type ServerResponse } from "node:http";
-import postgres from "postgres";
-import { reylo } from "reylo/adapters/postgres";
+import { sql } from "reylo/postgres";
 // Each .sql import is a typed query: the type check types it from the database, and
 // reylo/rolldown (or reylo/register in dev) builds it into a module that runs it.
 import createPost from "../queries/create_post.sql";
 import getUser from "../queries/get_user.sql";
 import listPosts from "../queries/list_posts.sql";
 
-const sql = postgres(process.env.DATABASE_URL!);
-const db = reylo(sql);
 const port = Number(process.env.PORT ?? 3000);
 
 const server = createServer(async (req, res) => {
@@ -17,15 +14,15 @@ const server = createServer(async (req, res) => {
     const userId = /^\/users\/(\d+)$/.exec(url.pathname)?.[1];
 
     if (req.method === "GET" && url.pathname === "/posts") {
-      return send(res, 200, await db.run(listPosts));
+      return send(res, 200, await sql.run(listPosts));
     }
     if (req.method === "GET" && userId) {
-      const user = await db.run(getUser, { id: Number(userId) });
+      const user = await sql.run(getUser, { id: Number(userId) });
       return user ? send(res, 200, user) : send(res, 404, { error: "not found" });
     }
     if (req.method === "POST" && url.pathname === "/posts") {
       const { user_id, title, body = null } = JSON.parse(await read(req));
-      return send(res, 201, await db.run(createPost, { user_id, title, body }));
+      return send(res, 201, await sql.run(createPost, { user_id, title, body }));
     }
     send(res, 404, { error: "not found" });
   } catch (error) {
@@ -39,7 +36,7 @@ server.listen(port, () => console.log(`listening on http://localhost:${port}`));
 for (const signal of ["SIGINT", "SIGTERM"]) {
   process.once(signal, () => {
     server.close();
-    void sql.end();
+    void sql.close();
   });
 }
 

@@ -784,7 +784,8 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         tokio_postgres::Runs { columns: &column_types, reads: &gets, values: &values, made: &made, args: &binds, statement: &statement, cardinality, expression, borrows }.tokens()
     } else if on_tds {
         let columns: Vec<_> = columns.iter().map(|column| column.name.as_str()).collect();
-        tiberius::Runs { columns: &columns, reads: &gets, values: &values, made: &made, args: &binds, statement: &statement, cardinality, expression, borrows }.tokens()
+        let batch = !matches!(analysis["kind"].as_str(), Some("insert" | "update" | "delete" | "merge"));
+        tiberius::Runs { columns: &columns, reads: &gets, values: &values, made: &made, args: &binds, statement: &statement, cardinality, expression, borrows, batch }.tokens()
     } else if on_ch {
         let columns: Vec<_> = columns.iter().map(|column| column.name.as_str()).collect();
         clickhouse::Runs { columns: &columns, types: &ch_types, locals: &ch_locals, values: &values, args: &binds, statement: &statement, cardinality, expression }.tokens()
@@ -1651,15 +1652,16 @@ pub fn stand_ins(overrides: &Overrides) -> TokenStream {
 /// A column's or a parameter's name as a Rust field.
 #[doc(hidden)]
 pub fn field_ident(name: &str, span: Span) -> syn::Result<Ident> {
-    // `self`, `Self`, `super`, `crate` and `_` are keywords no raw identifier can be.
-    if name.is_empty() || !name.chars().all(|c| c.is_ascii_alphanumeric() || c == '_') || name.starts_with(|c: char| c.is_ascii_digit()) || matches!(name, "self" | "Self" | "super" | "crate" | "_") {
-        return Err(syn::Error::new(span, format!("the column {name:?} is no Rust name: give it one with `as`")));
-    }
+    use syn::ext::IdentExt;
+    let named = |ident: &Ident| *ident == name && !name.starts_with("r#");
     // Rust 2024 reserves `gen`, which syn still reads as an identifier.
-    if name != "gen" {
-        if let Ok(ident) = syn::parse_str::<Ident>(name) {
-            return Ok(ident);
-        }
+    if let Some(ident) = syn::parse_str::<Ident>(name).ok().filter(|ident| named(ident) && name != "gen") {
+        return Ok(ident);
+    }
+    // `self`, `Self`, `super`, `crate` and `_` are keywords no raw identifier can be.
+    let keyword = syn::parse::Parser::parse_str(Ident::parse_any, name).is_ok_and(|ident| named(&ident));
+    if !keyword || matches!(name, "self" | "Self" | "super" | "crate" | "_") {
+        return Err(syn::Error::new(span, format!("the column {name:?} is no Rust name: give it one with `as`")));
     }
     Ok(Ident::new_raw(name, span))
 }
@@ -1711,6 +1713,7 @@ mod tests {
         assert_eq!(field_ident("type", Span::call_site()).unwrap().to_string(), "r#type");
         assert_eq!(field_ident("gen", Span::call_site()).unwrap().to_string(), "r#gen");
         assert_eq!(field_ident("name", Span::call_site()).unwrap().to_string(), "name");
+        assert_eq!(field_ident("größe", Span::call_site()).unwrap().to_string(), "größe");
     }
 
     #[test]
@@ -1886,9 +1889,9 @@ mod tests {
         let own = declared(params, &[("events", "Vec<crate::MyEvent>")]);
         assert!(own.contains(&format!("(\"at\",::reylo::__private::Rule::Fits({fraction}))")), "{own}");
         assert!(own.contains(&format!("(\"line\",::reylo::__private::Rule::Fits(::reylo::__private::Limit::Fields(&[(\"price\",{digits})])))")), "{own}");
-        // Its keys, a row value's too, are those the column list writes.
-        let any = "::reylo::__private::Names::Any";
-        let keys = format!("held_rows(\"events\",true,&::reylo::__private::Names::Fields(&[(\"at\",{any}),(\"prices\",{any}),(\"line\",::reylo::__private::Names::Fields(&[(\"price\",{any})])),(\"seen\",{any})]),");
+        // Its keys, a row value's too, are those the column list writes, and its arrays' lists of one length.
+        let any = "::reylo::__private::Form::Any";
+        let keys = format!("held_rows(\"events\",true,&::reylo::__private::Form::Fields(&[(\"at\",{any}),(\"prices\",::reylo::__private::Form::Array(&{any})),(\"line\",::reylo::__private::Form::Fields(&[(\"price\",{any})])),(\"seen\",{any})]),");
         assert!(own.contains(&keys), "{own}");
 
         let cast = serde_json::json!([{ "name": "price", "type": { "kind": "decimal", "precision": 12, "min_scale": 2, "max_scale": 2, "label": "decimal" }, "cast": "decimal(12,2)" }]);

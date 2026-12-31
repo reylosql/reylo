@@ -2741,6 +2741,7 @@ dependencies = [
  "bit-vec 0.8.0",
  "chrono",
  "clickhouse",
+ "encoding_rs",
  "futures-core",
  "futures-util",
  "half",

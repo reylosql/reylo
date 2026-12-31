@@ -1,12 +1,12 @@
 import { Suspense } from "react";
 import { revalidatePath } from "next/cache";
-import { db } from "@/lib/db";
+import { sql } from "reylo/postgres";
 import createPost from "@/queries/create_post.sql";
 import listPosts from "@/queries/list_posts.sql";
 
 async function addPost(form: FormData) {
   "use server";
-  await db.run(createPost, {
+  await sql.run(createPost, {
     user_id: Number(form.get("user_id")),
     title: String(form.get("title")),
     body: String(form.get("body") ?? "") || null,
@@ -15,7 +15,7 @@ async function addPost(form: FormData) {
 }
 
 async function Posts() {
-  const posts = await db.run(listPosts);
+  const posts = await sql.run(listPosts);
   //    ^? { id: number; title: string; body: string | null; author: string }[]
   return (
     <ul>

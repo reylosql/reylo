@@ -27,7 +27,7 @@ impl Types {
         let digits = param.bind_length.or_else(|| t.second_digits());
         let kept = digits.filter(|_| cast || param.bind_length.is_some()).map(|digits| digits as u8);
         Ok(match (&t.kind, name) {
-            (Kind::Json(_) | Kind::JsonEncoded(_), _) => quote!(#of::Wide(0)),
+            (Kind::Json(_) | Kind::JsonEncoded(_), _) => quote!(#of::Wide { most: 0, kept: false }),
             (_, "bit" | "tinyint" | "smallint" | "int" | "bigint" | "real" | "float" | "uniqueidentifier") => quote!(#of::As(#name)),
             (_, "datetime2" | "datetimeoffset" | "time") => match kept {
                 Some(digits) => {
@@ -42,6 +42,10 @@ impl Types {
             }
             (Kind::Decimal(d), _) => {
                 let (Some(precision), Some(scale)) = (d.precision, d.max_scale.and_then(|scale| u32::try_from(scale).ok())) else { return Err(self.undeclared(param)) };
+                // What SQL Server describes a number in arithmetic as, whatever stands beside it.
+                if (precision, scale) == (38, 19) && !cast {
+                    return Ok(quote!(#of::Number));
+                }
                 let money = matches!(name, "money" | "smallmoney");
                 let name = if money { name.to_string() } else { format!("{name}({precision}, {scale})") };
                 // Money holds only part of the numbers with as many digits as its largest.
@@ -50,24 +54,25 @@ impl Types {
             }
             (Kind::Bytes(BytesType { size, .. }), _) => {
                 let most = most(size.as_ref());
-                quote!(#of::Bytes(#most))
+                quote!(#of::Bytes { most: #most, kept: #cast })
             }
             // A fixed-length type as its variable one, since the blanks it pads with count in a LIKE pattern.
             (Kind::String(StringType { size, .. }), "nchar" | "nvarchar" | "sysname" | "ntext") => {
                 let most = most(size.as_ref());
-                quote!(#of::Wide(#most))
+                quote!(#of::Wide { most: #most, kept: #cast })
             }
             (Kind::String(StringType { size, encoding, .. }), "char" | "varchar" | "text") => {
-                // A code page the format doesn't name (Japanese's), whose text's length it leaves out too.
-                let most = if encoding.is_none() { 8000 } else { most(size.as_ref()) };
-                quote!(#of::Narrow(#most))
+                let (most, page) = (most(size.as_ref()), encoding.as_deref().unwrap_or_default());
+                quote!(#of::Narrow { most: #most, kept: #cast, page: #page })
             }
             _ => return Err(self.undeclared(param)),
         })
     }
 
     fn undeclared(&self, param: &Param) -> syn::Error {
-        syn::Error::new(self.span(), format!("the parameter {} is {}, which can't be sent to SQL Server as it is: cast it in the statement, as `cast(@{} as nvarchar(max))`", param.name, param.ty.short(), param.name))
+        // A sql_variant holds no text of a max type.
+        let most = if param.ty.label.as_deref() == Some("sql_variant") { "4000" } else { "max" };
+        syn::Error::new(self.span(), format!("the parameter {} is {}, which can't be sent to SQL Server as it is: cast it in the statement, as `cast(@{} as nvarchar({most}))`", param.name, param.ty.short(), param.name))
     }
 }
 
@@ -135,12 +140,14 @@ pub(crate) struct Runs<'a> {
     pub cardinality: Option<&'a str>,
     pub expression: bool,
     pub borrows: bool,
+    /// Whether it may be more than one write alone.
+    pub batch: bool,
 }
 
 impl Runs<'_> {
     /// The row's decoder, and `.run()` and `.stream()`.
     pub(crate) fn tokens(&self) -> (Option<TokenStream2>, TokenStream2) {
-        let Runs { columns, reads, values, made, args, statement, .. } = self;
+        let Runs { columns, reads, values, made, args, statement, batch, .. } = self;
         let tds = quote!(::reylo::__private::tds);
         let sent = quote! {
             #(#made)*
@@ -158,7 +165,7 @@ impl Runs<'_> {
         });
         let receiver = if self.expression { quote!(self) } else { quote!(&self) };
         let (out, run) = match self.cardinality {
-            _ if columns.is_empty() => (quote!(u64), quote!(#tds::affected(db, sent).await)),
+            _ if columns.is_empty() => (quote!(u64), quote!(#tds::affected(db, sent, #batch).await)),
             Some("one") => (quote!(Row), quote!(#tds::exactly_one(db, sent, __REYLO_COLUMNS, __reylo_decode).await)),
             Some("at_most_one") => (quote!(::core::option::Option<Row>), quote!(#tds::at_most_one(db, sent, __REYLO_COLUMNS, __reylo_decode).await)),
             _ => (quote!(::std::vec::Vec<Row>), quote!(#tds::many(db, sent, __REYLO_COLUMNS, __reylo_decode).await)),
