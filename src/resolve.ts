@@ -4,7 +4,7 @@
 // of its parameters.
 import { codecRuntime } from "./codecs.ts";
 import type { Dialect, Inputs, QueryDefinition } from "./definition.ts";
-import type { EngineType } from "./engine-type.ts";
+import { isMysqlSet, type EngineType } from "./engine-type.ts";
 import { rowOf } from "./row.ts";
 import { castCheckFor, checkFor } from "./checks.ts";
 import { formats } from "./json-formats.ts";
@@ -24,7 +24,8 @@ export type Writers = { writerOf(input: Inputs[string]): Write | undefined; read
  */
 function writtenType(t: EngineType): EngineType {
   if ((t.kind === "enum" || t.kind === "literal") && t.label === undefined) return t.type;
-  if (t.kind === "array") return { ...t, element: { ...t.element, type: writtenType(t.element.type) } };
+  // A MySQL SET's labels are the type's own, and checked.
+  if (t.kind === "array") return isMysqlSet(t) ? t : { ...t, element: { ...t.element, type: writtenType(t.element.type) } };
   return t.kind === "struct" ? { ...t, fields: t.fields.map((f) => ({ ...f, type: writtenType(f.type) })) } : t;
 }
 

@@ -458,7 +458,8 @@ fn written_type(t: &Value) -> Value {
         match kind(t) {
             "json" => drop(t.as_object_mut().and_then(|t| t.remove("schema"))),
             "enum" | "literal" if t.get("label").is_none() => *t = t["type"].take(),
-            "array" => bare(&mut t["element"]["type"]),
+            // A SET's labels are the type's own, and checked.
+            "array" if !is_mysql_set(t) => bare(&mut t["element"]["type"]),
             "struct" => t["fields"].as_array_mut().into_iter().flatten().for_each(|field| bare(&mut field["type"])),
             _ => {}
         }

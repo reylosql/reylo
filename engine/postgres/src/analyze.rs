@@ -138,6 +138,8 @@ pub struct Analysis {
     /// an INSERT: written whole, as a VALUES item is, which the check of a parameter cast to
     /// `nullable(…)` against a column that refuses null reads beside `filled`.
     pub selected: Vec<(i32, String, Filled)>,
+    /// The INSERT of each entry of `selected`, by its place among the statement's writes.
+    pub selecting: Vec<usize>,
     /// Byte offsets of parameters converted by assignment, including those
     /// assigned to a field or subscript rather than the whole column.
     pub written_at: Vec<usize>,
@@ -279,6 +281,7 @@ fn analyze_here(sql: &str) -> Result<Parsed, AnalyzeError> {
     let mut assignments = Writes::default();
     let mut inherited_fills: Vec<(i32, String, Filled)> = Vec::new();
     let mut selected: Vec<(i32, String, Filled)> = Vec::new();
+    let mut selecting: Vec<usize> = Vec::new();
     let mut written_at: Vec<usize> = Vec::new();
 
     let outer_joins = [
@@ -404,7 +407,10 @@ fn analyze_here(sql: &str) -> Result<Parsed, AnalyzeError> {
                     inherited_fills.push(entry.clone());
                 }
                 match kind {
-                    Write::Select => selected.push(entry),
+                    Write::Select => {
+                        selected.push(entry);
+                        selecting.push(writes);
+                    }
                     _ => filled.push(entry),
                 }
             };
@@ -626,6 +632,7 @@ fn analyze_here(sql: &str) -> Result<Parsed, AnalyzeError> {
         filled,
         bare,
         selected,
+        selecting,
         written_at,
         inherited_fills,
         has_returning,

@@ -1,7 +1,8 @@
 -- A row's member inserted into a column a CHECK keeps to a list of strings takes those strings alone, as a
 -- parameter written there does, in a STRICT table or not, and with NULL where the column takes it. One written to
--- several columns takes the strings of every list, and is refused where there are none. OR IGNORE and a BEFORE
--- trigger may skip a row the CHECK refuses, so there it is any string, and so is one the statement reads.
+-- several columns takes the strings of every list, any string or NULL where only NULL passes them all, and is
+-- refused where nothing does. OR IGNORE and a BEFORE trigger may skip a row the CHECK refuses, so there it is any
+-- string, and so is one the statement reads.
 create table orders (id integer primary key, status text not null default 'open' check (status in ('open', 'shipped', 'lost')), kind text check (kind in ('web', 'shop')), n integer check (n in (1, 2)), note text);
 insert into orders values (1, 'open', 'web', 1, 'x'), (2, 'lost', null, null, null);
 create table archive (id integer primary key, status text check (status in ('shipped', 'lost', 'gone')), kind text check (kind in ('fax', 'mail')), note text) strict;

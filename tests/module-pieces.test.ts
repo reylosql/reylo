@@ -257,6 +257,11 @@ test("a parameter's module leaves out the schema or the list its column's CHECK 
   // An enum type's labels are the type's own, and stay checked.
   const mood = { kind: "enum", type: pg("text"), values: [{ value: "sad" }, { value: "ok" }], label: "mood" } as EngineType;
   assert.match((await imported(inputOf({ dialect: "postgres", columns: [], params: row(mood, "mood") }))).code, /checkLabel/);
+  const tags = { ...array({ kind: "enum", type: my("varchar"), values: [{ value: "gift" }, { value: "rush" }] } as EngineType, false), distinct: true, label: "set" } as EngineType;
+  const m = inputOf({ dialect: "mysql", columns: [], params: [{ name: "row", type: record([field("v", tags)]), members: [{ written: "set('gift','rush')" }] }] });
+  for (const { params } of [await written(m), byHand(m)]) {
+    assert.throws(() => ((params[0] as readonly unknown[])[2] as Write)({ v: new Set(["gift", "bogus"]) }, "row", bound()), /don't include "bogus"/);
+  }
 });
 
 test("each union of JSON alternatives is read alike in both, key by key and position by position", async () => {

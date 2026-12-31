@@ -1,1 +1,1 @@
-insert into pairs (first, other) values (:s, :s)
+insert into orders (status, kind) values (:s, :s)

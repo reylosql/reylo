@@ -4036,7 +4036,7 @@ impl Analyzer<'_> {
                 };
                 let Beside { identity, values: compared } = places.remove(numbered.as_str()).filter(|_| written.get(name.as_str()) == Some(&1)).unwrap_or_default();
                 let ty = kept.get(&numbered).and_then(|values| narrow(&ty, values)).unwrap_or(ty);
-                Param { nullable, identity, compared, stored: stored.remove(&numbered).filter(|_| matches!(ty.base().kind, Kind::String(_))), ..Param::new(name.clone(), ty) }
+                Param { nullable, identity, compared, stored: stored.remove(&numbered).filter(|_| matches!(ty.base().kind, Kind::String(_))).map(Into::into), ..Param::new(name.clone(), ty) }
             })
             .collect();
         (params, refused, bound)

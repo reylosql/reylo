@@ -2370,7 +2370,7 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
             let row = Type::structure(fields);
             p.ty = if f.one { row } else { Type::array(Slot::non_null(row)) };
             p.nullable = false;
-            p.stored = f.table.filter(|_| f.insert).map(|(start, end)| sql[start..end].to_string());
+            p.stored = f.table.filter(|_| f.insert).map(|(start, end)| sql[start..end].to_string().into());
         }
     }
 

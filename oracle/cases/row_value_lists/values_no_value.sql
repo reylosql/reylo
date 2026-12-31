@@ -1,1 +1,1 @@
-with kept as (insert into orders (kind) values (:kind) returning id) insert into archive (kind) values (:kind)
+with kept as (insert into orders (status) values (:status) returning id) insert into closed (status) values (:status)

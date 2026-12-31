@@ -10,6 +10,7 @@ rows_replaced.sql: none (rows: ({ id: int64, status: string(UTF-8, ill-formed, '
 rows_strict.sql: none (rows: ({ status?: string(UTF-8, ill-formed, 'shipped' | 'lost' | 'gone')?, kind?: string(UTF-8, ill-formed, 'fax' | 'mail')? })[]) -> {  }
 rows_update.sql: none (rows: ({ id: int64, status: string(UTF-8, ill-formed) })[]) -> {  }
 selected.sql: none (status: string(UTF-8, ill-formed, 'open' | 'shipped' | 'lost'), kind: string(UTF-8, ill-formed, 'web' | 'shop')?) -> {  }
-values_no_value.sql: many (s: unknown) -> {  } !! reylo3: The parameter :s is written to pairs.first and pairs.other, and no string passes all their checks: write each from a parameter of its own.
+values_no_value.sql: many (s: unknown) -> {  } !! reylo3: The parameter :s is written to orders.status and orders.kind, and no string passes all their checks: write each from a parameter of its own.
+values_none_but_null.sql: none (s: string(UTF-8, ill-formed)?) -> {  }
 values_one_row.sql: none (status: string(UTF-8, ill-formed, 'open' | 'shipped' | 'lost')) -> {  }
 values_two_lists.sql: none (s: string(UTF-8, ill-formed, 'y' | 'z')?) -> {  }
