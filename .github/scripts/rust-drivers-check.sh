@@ -78,6 +78,53 @@ $sqlx
 reylo = { $reylo, features = [\"tokio_postgres_0_7\"] }
 $tokio" "$on_sqlx"
 
+crate sqlx-in-the-tests "[dependencies]
+reylo = { $reylo, features = [\"tokio_postgres_0_7\"] }
+$tokio
+
+[dev-dependencies]
+$sqlx" "$on_tokio"
+
+# A build script and a test in files of any name, each on its own dependencies.
+crate elsewhere "[dependencies]
+reylo = { $reylo }
+
+[build-dependencies]
+reylo = { $reylo, default-features = false, features = [\"tokio_postgres_0_7\", \"macros\", \"migrate\"] }
+$tokio
+
+[dev-dependencies]
+reylo = { $reylo, features = [\"tokio_postgres_0_7\"] }
+$tokio
+
+[[test]]
+name = \"checks\"
+path = \"checks/all.rs\"" "${on_sqlx//sqlx::PgPool/reylo::sqlx::PgPool}"
+sed -i.bak 's|^edition = .*|&\nbuild = "build/main.rs"|' "$work/elsewhere/Cargo.toml"
+mkdir -p "$work/elsewhere/build" "$work/elsewhere/checks"
+printf '%s\nfn main() {}\n' "$on_tokio" > "$work/elsewhere/build/main.rs"
+echo "$on_tokio" > "$work/elsewhere/checks/all.rs"
+
+# An enum of the crate's own, where the build script's `reylo` has the other driver.
+crate tokio-with-an-enum "[dependencies]
+reylo = { $reylo, default-features = false, features = [\"tokio_postgres_0_7\", \"macros\", \"migrate\"] }
+$tokio
+
+[build-dependencies]
+reylo = { $reylo }" "$on_tokio
+#[reylo::reflect(\"driver_mood\")]
+pub enum Mood {}"
+echo 'fn main() {}' > "$work/tokio-with-an-enum/build.rs"
+
+# In the directory of a workspace it is no member of, as a vendored crate is.
+crate a-package-of-no-workspace "[dependencies]
+store = { path = \"../../rust-drivers-vendor/store\" }" 'pub use store::run;'
+vendor="$(dirname "$work")/rust-drivers-vendor"
+rm -rf "$vendor" && mkdir -p "$vendor/store/src" "$vendor/store/reylo/migrations"
+printf '[workspace]\nmembers = []\n' > "$vendor/Cargo.toml"
+printf '[package]\nname = "store"\nversion = "0.0.0"\nedition = "2021"\n\n[dependencies]\nreylo = { %s, features = ["tokio_postgres_0_7"] }\n%s\n' "$reylo" "$tokio" > "$vendor/store/Cargo.toml"
+echo "$on_tokio" > "$vendor/store/src/lib.rs"
+
 # Each driver by its name; `reylo::migrate!()` stays on sqlx.
 crate both-by-name "[dependencies]
 reylo = { $reylo, features = [\"tokio_postgres_0_7\"] }
@@ -115,6 +162,8 @@ workspace() {
 compiles() { IFS=,; workspace "${members[*]}"; unset IFS; }
 compiles
 cd "$work"
+psql "$DATABASE_URL" -qc "drop type if exists driver_mood" -c "create type driver_mood as enum ('ok', 'sad')"
+trap 'psql "$DATABASE_URL" -qc "drop type if exists driver_mood"' EXIT
 cargo check --quiet --workspace --all-targets
 # Alone, one that leaves the default features on has both in its build as well, and one that doesn't has its own.
 for alone in tokio-beside-the-defaults tokio-alone sqlx-of-reylos-own; do cargo check --quiet -p "$alone"; done
@@ -123,11 +172,14 @@ for alone in tokio-beside-the-defaults tokio-alone sqlx-of-reylos-own; do cargo 
 refused() {
   local said
   crate "$1" "$2" "$3"; compiles
-  if said="$(cargo check --quiet -p "$1" --all-features 2>&1)"; then echo "$1 compiled, and should be refused: $4" >&2; exit 1; fi
-  grep -qF "$4" <<<"$said" || { echo "$1 is refused for something else than: $4" >&2; echo "$said" >&2; exit 1; }
+  # Alone, and beside crates on every other driver.
+  for build in "-p $1 --all-features" --workspace; do
+    if said="$(cargo check --quiet $build 2>&1)"; then echo "$1 compiled, and should be refused: $4" >&2; exit 1; fi
+    grep -qF "$4" <<<"$said" || { echo "$1 is refused for something else than: $4" >&2; echo "$said" >&2; exit 1; }
+  done
   unset 'members[-1]'; compiles
 }
-which='this crate has sqlx and tokio-postgres: name the one this query runs on'
+which="this crate's Cargo.toml doesn't say whether this query runs on sqlx or tokio-postgres: name the one it does"
 refused both-unnamed "[dependencies]
 reylo = { $reylo, features = [\"tokio_postgres_0_7\"] }
 $sqlx
@@ -143,4 +195,13 @@ reylo = { $reylo, features = [\"tokio_postgres_0_7\"] }" "${on_sqlx//sqlx::PgPoo
 refused migrations-unnamed "[dependencies]
 reylo = { $reylo, default-features = false, features = [\"tokio_postgres_0_7\", \"tiberius_0_13\", \"migrate\"] }
 $tiberius" "$on_tiberius" 'name the one its migrations run on'
+
+# A migration moves to the crate's new driver with its manifest, and the code on the old one stops compiling.
+only='pub async fn run(db: &reylo::sqlx::PgPool) -> Result<(), Box<dyn std::error::Error>> { reylo::migrate!().run(db).await?; Ok(()) }'
+crate moved "[dependencies]
+reylo = { $reylo }" "$only"; compiles
+cargo check --quiet --workspace
+sed -i.bak 's/^reylo = { /&features = ["tokio_postgres_0_7"], /' moved/Cargo.toml
+if said="$(cargo check --quiet --workspace 2>&1)"; then echo "moved compiled on the driver it left" >&2; exit 1; fi
+grep -q 'mismatched types' <<<"$said" || { echo "$said" >&2; exit 1; }
 echo "each crate runs on the driver it depends on"

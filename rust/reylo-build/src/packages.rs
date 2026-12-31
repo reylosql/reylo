@@ -233,10 +233,7 @@ pub fn own(package: &Path) -> Own {
 fn read_own(manifest: &Path) -> Option<Own> {
     let metadata = cargo_metadata(manifest)?;
     let own = asked_features(package_in(&metadata, manifest)?);
-    let root = metadata["workspace_root"].as_str().map(|root| Path::new(root).join("Cargo.toml"));
-    let mut manifests = vec![manifest.to_path_buf()];
-    manifests.extend(root.filter(|root| root.canonicalize().ok() != manifest.canonicalize().ok()));
-    Some(Own { manifests, ..own })
+    Some(Own { manifests: manifest::manifests(&metadata, manifest), ..own })
 }
 
 fn asked_features(own: &Value) -> Own {

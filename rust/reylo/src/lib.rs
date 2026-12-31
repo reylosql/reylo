@@ -445,10 +445,26 @@ macro_rules! __reylo_list {
     ($($given:tt)*) => { ::core::compile_error!("the database checks a clause as the crate compiles: turn on reylo's `macros` feature") };
 }
 
+/// Items only a `reylo` with sqlx has a use for.
+#[cfg(feature = "_sqlx")]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __reylo_if_sqlx {
+    ($($items:tt)*) => { $($items)* };
+}
+
+#[cfg(not(feature = "_sqlx"))]
+#[doc(hidden)]
+#[macro_export]
+macro_rules! __reylo_if_sqlx {
+    ($($items:tt)*) => {};
+}
+
 #[doc(hidden)]
 pub mod __private {
     #[cfg(feature = "_sqlx")]
     pub use crate::on_sqlx::*;
+    pub use crate::__reylo_if_sqlx as if_sqlx;
     /// tokio-postgres's half of what the expansion names.
     #[cfg(feature = "tokio_postgres_0_7")]
     pub mod tokio {
