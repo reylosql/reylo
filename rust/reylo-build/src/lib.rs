@@ -478,9 +478,8 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
     let read = |key: &str| syn::Error::new(span, format!("the analysis's {key} could not be read: build again where the database can be reached"));
     let columns: Vec<Column> = serde_json::from_value(analysis["columns"].clone()).map_err(|_| read("columns"))?;
     let params: Vec<Param> = serde_json::from_value(analysis["params"].clone()).map_err(|_| read("params"))?;
-    let domains = serde_json::from_value(analysis.get("domains").cloned().unwrap_or(Value::Null)).unwrap_or_default();
     let doc = names::docs(analysis["comment"].as_str());
-    let mut types = Types::with_features(dialect, features, domains, span, matches!(target, Target::Shared));
+    let mut types = Types::with_features(dialect, features, span, matches!(target, Target::Shared));
     let mut conversions = Conversions::default();
     let mut column_traits = Vec::new();
 

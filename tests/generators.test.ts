@@ -525,9 +525,6 @@ test("Postgres: reylo generate exposes enums, domains, keys, FKs, partial indexe
     assert.ok(payload.schema.types?.some((t) => t.name === "role" && t.kind === "enum" && t.type.kind === "enum"));
     const emailDomain = payload.schema.types?.find((t) => t.name === "email_addr" && t.kind === "domain");
     assert.equal(emailDomain?.base, "varchar");
-    // Query-referenced domain outside user schemas (`information_schema.sql_identifier`) is merged into schema.types with its base.
-    const sqlIdent = payload.schema.types?.find((t) => t.schema === "information_schema" && t.name === "sql_identifier" && t.kind === "domain");
-    assert.equal(sqlIdent?.base, "name");
     assert.ok(payload.schema.routines?.some((r) => r.schema === "public" && r.name === "add_one" && r.kind === "function" && r.definition));
     assert.ok(payload.schema.routines?.some((r) => r.schema === "public" && r.name === "noop_proc" && r.kind === "procedure" && r.definition));
     assert.equal("extras" in payload.schema, false);

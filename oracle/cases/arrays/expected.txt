@@ -10,7 +10,7 @@ domain_aggregate.sql: one () -> { stacked: int4?[][]? }
 domain_cast.sql: many () -> { cast_one: int4?[][], appended: int4?[][], sliced: int4?[][], doc: jsonb { a: int4?[][] } }
 domain_cast_aggregate.sql: one () -> { stacked: int4?[][]? }
 domain_cast_subquery.sql: one () -> { rows_of: int4?[][] }
-domain_elements.sql: many () -> { one: public.int_list(int4?[])?[], held: public.int_list(int4?[])?[], either: public.int_list(int4?[])?[], rows_of: public.int_list(int4?[])?[], doc: json { a: public.int_list(int4?[])?[] } }
+domain_elements.sql: many () -> { one: int4?[]?[], held: int4?[]?[], either: int4?[]?[], rows_of: int4?[]?[], doc: json { a: int4?[]?[] } }
 domain_items_cast.sql: many () -> { items: text(¬NUL)?[], collected: text(¬NUL)?[], rows_of_items: text(¬NUL)?[][], doc: jsonb { items: text(¬NUL)?[] } }
 json_nested.sql: many () -> { doc: json { stacked: int4?[][], pair: int4?[][] } }
 nested.sql: at_most_one (id: int4) -> { stacked: int4?[][], pair: int4?[][], literal: int4?[][], rows_of: int4?[][] }

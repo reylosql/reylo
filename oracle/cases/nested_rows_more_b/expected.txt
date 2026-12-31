@@ -2,7 +2,7 @@ a21_array_agg_derived_left.sql: many () -> { id: int8, arr: (record{ id: int8, b
 a22_right_join_element.sql: one () -> { arr: (record{ id: int8 }?)[] }
 a23_full_join_element.sql: one () -> { arr: (record{ id: int8 }?)[] }
 a24_nested_join_element.sql: one () -> { arr: (record{ id: int8 }?)[] }
-a25_table_right_join_element.sql: one () -> { arr: (public.comments{ id: int8, post_id: int8, body: text(¬NUL)?, big: int8, d: public.nn? }?)[] }
+a25_table_right_join_element.sql: one () -> { arr: (public.comments{ id: int8, post_id: int8, body: text(¬NUL)?, big: int8, d: int4? }?)[] }
 a26_domain_not_null_outer.sql: one () -> { arr: (record{ d: int4?, big: int8? }?)[] }
 a27_union_inside.sql: one () -> { arr: (record{ id: int8?, body: text(¬NUL)? })[] }
 a28_rollup_inside.sql: one () -> { arr: (record{ post_id: int8?, n: int8 })[] }
