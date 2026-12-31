@@ -7,3 +7,4 @@ insert into visits values (1, '2026-01-02 03:04:05', '2026-01-02', '2026-01-02T0
 create table people (id integer primary key, given text not null, family text not null);
 create table files (id integer primary key, raw blob not null, price numeric, weight real, token uuid);
 create table events (id integer primary key, payload text not null);
+create table tasks (id integer primary key, title text not null default 'untitled', priority integer default 5);

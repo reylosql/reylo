@@ -106,7 +106,7 @@ fn unnamed(t: &Type) -> Option<&'static str> {
         Kind::String(_) => "text",
         Kind::Bytes(_) => "bytea",
         Kind::Json(_) => "jsonb",
-        // A row the statement builds, and a structured parameter, which is bound as its JSON text.
+        // A row the statement builds.
         Kind::Struct(_) => "record",
         _ => return None,
     })
@@ -125,8 +125,9 @@ impl Types {
     /// `reylo::__private::PgType` of `t`, which a parameter of it is declared and written as: a domain is a
     /// type of its own, which only its database knows.
     pub(crate) fn pg_type(&self, t: &Type) -> syn::Result<TokenStream2> {
+        // A structured parameter, which the statement reads as `$1::json`.
         if t.label.is_none() && (matches!(&t.kind, Kind::Struct(_)) || matches!(&t.kind, Kind::Array(a) if matches!(a.element.ty.kind, Kind::Struct(_)) && a.element.ty.label.is_none())) {
-            return Ok(quote!(::reylo::__private::PgType::of(25)));
+            return Ok(quote!(::reylo::__private::PgType::of(114)));
         }
         let (name, array) = self.sql_name(t).ok_or_else(|| self.unnamed(t))?;
         Ok(pg_type(&name, array))
@@ -230,8 +231,9 @@ impl Shape {
         })
     }
 
+    /// Whether the crate writes the value itself. What counts an array's dimensions writes one of any number.
     fn written_as_is(&self) -> bool {
-        self.enumeration().is_none() && matches!(self.innermost().1, Leaf::Plain | Leaf::Exact | Leaf::Declared(_))
+        self.enumeration().is_none() && !self.nests() && matches!(self.innermost().1, Leaf::Plain | Leaf::Exact | Leaf::Declared(_))
     }
 }
 
