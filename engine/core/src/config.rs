@@ -73,7 +73,7 @@ pub struct ProjectSettings<M: Default + PartialEq> {
     /// How the importer represents values in JavaScript and TypeScript.
     #[serde(default, skip_serializing_if = "Js::is_empty")]
     pub js: Js,
-    /// How `reylo generate go-pgx` and `go-sql` represent values in Go.
+    /// How `reylo generate:go` represents values in Go.
     #[serde(default, skip_serializing_if = "Go::is_empty")]
     pub go: Go,
     /// How the Rust macros and generated modules represent values.

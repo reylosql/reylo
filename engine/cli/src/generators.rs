@@ -137,6 +137,10 @@ pub fn run(selected_names: &[String], paths: &[String], url: Option<String>, adh
                     eprintln!("reylo generate: -g {name} is now its own command, reylo generate:{name}, or a `generators:` entry whose command is [reylo, generate:{name}, ...] (reylo generate:{name} --help)");
                     return 2;
                 }
+                None if name == "go" => {
+                    eprintln!("reylo generate: {GO_MODULE}");
+                    return 2;
+                }
                 None => {
                     let names = available_generators(&project);
                     eprintln!("reylo generate: no generator {name}: use {names} (reylo generate --help)");
@@ -156,6 +160,10 @@ pub fn run(selected_names: &[String], paths: &[String], url: Option<String>, adh
                 }
                 if BUILTIN_GENERATORS.contains(&first.as_str()) {
                     eprintln!("reylo generate: `reylo generate {first}` is now `reylo generate:{first}` (reylo generate:{first} --help)");
+                    return 2;
+                }
+                if first == "go" {
+                    eprintln!("reylo generate: {GO_MODULE}");
                     return 2;
                 }
             }
@@ -223,6 +231,10 @@ fn available_generators(project: &Project) -> String {
         project.config.generators.keys().map(String::as_str).collect::<Vec<_>>().join(", ")
     }
 }
+
+/// Where Go's generator runs, for a run of this binary that names it: Reylo for Go's own command
+/// (`go/cmd/reylo`) writes Go itself, and this binary only analyzes for it.
+pub(crate) const GO_MODULE: &str = "reylo generate:go runs from a Go module: go tool reylo generate:go ./... (after go get -tool github.com/reylosql/reylo/go/cmd/reylo)";
 
 /// The built-in generators' commands, as `reylo generate:typescript or reylo generate:rust-sqlx`. Blood's
 /// has its own help, and is listed once its docs are.

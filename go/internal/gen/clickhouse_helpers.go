@@ -9,7 +9,7 @@ func init() {
 	}
 }
 
-// clickhouseHelpers are the readers of go-clickhouse's packages, each from what clickhouse-go fills to a program's type.
+// clickhouseHelpers are the readers of packages on clickhouse-go, each from what clickhouse-go fills to a program's type.
 var clickhouseHelpers = map[string]helper{
 	"reyloCHMaybe": {src: `// reyloCHMaybe reads a value that may be null.
 func reyloCHMaybe[R, T any](read func(R) (T, error)) func(*R) (*T, error) {

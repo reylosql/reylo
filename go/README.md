@@ -7,7 +7,7 @@ select id, email, name, bio, role, created_at from users where id = :id
 ```
 
 ```go
-//go:generate go tool reylo generate go-pgx
+//go:generate go tool reylo generate:go
 
 user, err := db.GetUserQuery{ID: 1}.Run(ctx, pool) // *db.GetUserRow, nil when there's no row
 ```
@@ -18,15 +18,17 @@ user, err := db.GetUserQuery{ID: 1}.Run(ctx, pool) // *db.GetUserRow, nil when t
 go get -tool github.com/reylosql/reylo/go/cmd/reylo
 ```
 
-Put the directive in any `.go` file of the package that holds the `.sql` files, then run `go generate ./...` and `go mod tidy`, which adds what the generated code imports: pgx for `go-pgx`, and github.com/google/uuid where a statement reads a UUID. The command downloads the `reylo` engine of its own version once, checks it against the release's SHA-256 sums, and caches it. `REYLO_ENGINE_PATH` names another binary.
+Put the directive in any `.go` file of the package that holds the `.sql` files, then run `go generate ./...` and `go mod tidy`, which adds what the generated code imports, as pgx for Postgres, and github.com/google/uuid where a statement reads a UUID. The command downloads the `reylo` engine of its own version once, checks it against the release's SHA-256 sums, and caches it. `REYLO_ENGINE_PATH` names another binary.
 
 The database is `--url`, else the project file's `direct_url`, else `DATABASE_URL`. The nearest `.reylo.yaml` at or above the `.sql` file is the one read, so queries on two databases go in two folders with a `.reylo.yaml` each. The `.env.local` and `.env` beside it are read too, or those beside `go.mod` where there is no project file.
 
-| Generator | Databases | Runs on |
-| --- | --- | --- |
-| `go-pgx` | Postgres | pgx v5.7 or later: a `*pgxpool.Pool`, a `*pgx.Conn` or a `pgx.Tx` |
-| `go-sql` | MySQL, SQLite, SQL Server | `database/sql`: a `*sql.DB`, a `*sql.Tx` or a `*sql.Conn` |
-| `go-clickhouse` | ClickHouse | clickhouse-go v2's own interface: what `clickhouse.Open` returns |
+The database decides which driver the code runs on:
+
+| Database | Runs on |
+| --- | --- |
+| Postgres | pgx v5.7 or later: a `*pgxpool.Pool`, a `*pgx.Conn` or a `pgx.Tx` |
+| MySQL, SQLite, SQL Server | `database/sql`: a `*sql.DB`, a `*sql.Tx` or a `*sql.Conn` |
+| ClickHouse | clickhouse-go v2's own interface: what `clickhouse.Open` returns |
 
 ## What it writes
 
@@ -41,9 +43,9 @@ Beside each `get_user.sql`, a `get_user.sql.go` with:
 | Exactly one row | `(GetUserRow, error)` |
 | At most one row | `(*GetUserRow, error)`, nil when there's none |
 | Any number of rows | `([]GetUserRow, error)`, and `All`, an `iter.Seq2` that streams them |
-| No rows | `(int64, error)`, the rows it changed; `error` alone with `go-clickhouse`, since ClickHouse reports no count |
+| No rows | `(int64, error)`, the rows it changed; `error` alone on ClickHouse, which reports no count |
 
-- With `go-pgx`, `Queue`, which adds the statement to a `*pgx.Batch` and returns its typed result once the batch's results are closed.
+- On Postgres, `Queue`, which adds the statement to a `*pgx.Batch` and returns its typed result once the batch's results are closed.
 
 And one `reylo.go` per package: `DBTX`, the enums and composite types the package's statements use, and what their code shares.
 
@@ -194,7 +196,7 @@ go:
 | `duration` | `pgtype.Interval` | `time.Duration` |
 | `inet` | `net/netip.Prefix` | `net/netip.Addr` |
 
-A value the type can't hold is an error that names its column: a `NaN` in a `decimal.Decimal`, an interval of a month or a day in a `time.Duration`, an address with a network's prefix length in a `netip.Addr`, a SQLite time at an offset in a `civil.DateTime`. A `cidr` is a `netip.Prefix` whatever `inet` is, since an address alone can't say a network. The `pgtype` types hold `infinity`, and only `go-pgx` takes them. An array's elements, a composite's fields, a range's bounds and a row parameter's members take the type too, and Postgres's `money` takes `decimal`'s. So does a value in JSON the statement builds. On SQLite, a date column that isn't in a `STRICT` table and a `UUID` one take theirs.
+A value the type can't hold is an error that names its column: a `NaN` in a `decimal.Decimal`, an interval of a month or a day in a `time.Duration`, an address with a network's prefix length in a `netip.Addr`, a SQLite time at an offset in a `civil.DateTime`. A `cidr` is a `netip.Prefix` whatever `inet` is, since an address alone can't say a network. The `pgtype` types hold `infinity`, and are for Postgres alone. An array's elements, a composite's fields, a range's bounds and a row parameter's members take the type too, and Postgres's `money` takes `decimal`'s. So does a value in JSON the statement builds. On SQLite, a date column that isn't in a `STRICT` table and a `UUID` one take theirs.
 
 ### Inside JSON
 

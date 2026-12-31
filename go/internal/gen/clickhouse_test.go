@@ -37,7 +37,7 @@ func TestClickHouseRefusals(t *testing.T) {
 		t.Fatal(err)
 	}
 	for f, want := range want {
-		if _, err := Generate(chLib, Codecs{}, "db", []string{f}, []Descriptor{descs[f]}); err == nil || !strings.Contains(err.Error(), want) {
+		if _, err := Generate(Codecs{}, "db", []string{f}, []Descriptor{descs[f]}); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%s: %v, not %s", f, err, want)
 		}
 	}
@@ -67,7 +67,7 @@ func TestVariantOfIntegers(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	out, err := Generate(chLib, Codecs{}, "db", []string{"v.sql"}, []Descriptor{descs["v.sql"]})
+	out, err := Generate(Codecs{}, "db", []string{"v.sql"}, []Descriptor{descs["v.sql"]})
 	if got := string(out["v.sql.go"]); err != nil || !strings.Contains(got, "Int8  *int8 ") || !strings.Contains(got, "Int64 *int64 ") {
 		t.Errorf("%v\n%s", err, got)
 	}

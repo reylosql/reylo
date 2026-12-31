@@ -12,7 +12,7 @@ import (
 )
 
 var clickhouse = &Dialect{
-	Name: "clickhouse", Generator: "go-clickhouse", Written: "toString(%s)", Modes: []string{"native", "http"}, Tables: clickhouseTables, Own: clickhouseOwn,
+	Name: "clickhouse", Written: "toString(%s)", Modes: []string{"native", "http"}, Tables: clickhouseTables, Own: clickhouseOwn,
 	Cases: []Case{
 		{"int8", "", "Int8", []string{"-128", "127", "0"}},
 		{"int16", "", "Int16", []string{"-32768", "32767"}},

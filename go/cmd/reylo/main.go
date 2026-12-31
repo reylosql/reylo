@@ -1,11 +1,10 @@
-// Command reylo runs Reylo in a Go module. `reylo generate go-pgx`, `reylo generate go-sql` and
-// `reylo generate go-clickhouse` write each .sql file's Go code, and every other command runs the
-// reylo engine binary of this module's version.
+// Command reylo runs Reylo in a Go module. `reylo generate:go` writes each .sql file's Go code, and every
+// other command runs the reylo engine binary of this module's version.
 //
 // Pin it in go.mod and run it through the go command:
 //
 //	go get -tool github.com/reylosql/reylo/go/cmd/reylo
-//	go tool reylo generate go-pgx ./...
+//	go tool reylo generate:go ./...
 package main
 
 import (
@@ -19,14 +18,12 @@ import (
 
 func main() {
 	args := os.Args[1:]
-	// A Go generator named anywhere after generate, its flags before it or after: the rest is reylo's.
-	if len(args) >= 2 && args[0] == "generate" {
-		for i, a := range args[1:] {
-			if slices.Contains(gen.Targets, a) {
-				rest := append(slices.Clone(args[1:i+1]), args[i+2:]...)
-				os.Exit(gen.Main(a, rest, os.Stdout, os.Stderr))
-			}
-		}
+	if len(args) > 0 && args[0] == gen.Command {
+		os.Exit(gen.Main(args[1:], os.Stdout, os.Stderr))
+	}
+	if len(args) > 1 && args[0] == "generate" && (slices.Contains(args, "go-pgx") || slices.Contains(args, "go-sql")) {
+		fmt.Fprintln(os.Stderr, "reylo generate: go-pgx and go-sql are now reylo generate:go, which picks the driver by the database (reylo generate:go --help)")
+		os.Exit(2)
 	}
 	code, err := engine.Run(args)
 	if err != nil {

@@ -115,7 +115,7 @@ func emitPackageOn(p *pkg, base string, needed ...string) ([]byte, error) {
 		imports[imp] = true
 	}
 	var b strings.Builder
-	fmt.Fprintf(&b, "%s %s. DO NOT EDIT.\n\npackage %s\n\nimport (\n", header, p.target, p.name)
+	fmt.Fprintf(&b, "%s. DO NOT EDIT.\n\npackage %s\n\nimport (\n", header, p.name)
 	b.WriteString(importLines(imports))
 	switch p.dialect {
 	case "mysql":

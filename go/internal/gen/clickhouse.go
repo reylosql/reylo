@@ -8,7 +8,7 @@ import (
 	"strings"
 )
 
-// clickhouseBase is what every go-clickhouse package declares: DBTX, and the readers of a statement's rows.
+// clickhouseBase is what every package on clickhouse-go declares: DBTX, and the readers of a statement's rows.
 const clickhouseBase = `// This package needs clickhouse-go v2.52 or later, and doesn't build with an earlier one, which gives some of an enum's
 // labels and of a LowCardinality's floats as others, and before v2.48 sends text that holds a backslash as another.
 const _ = uint(clickhouse.ClientVersionMinor - 52)

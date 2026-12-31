@@ -38,7 +38,7 @@ func (c Codecs) check(t target) error {
 		{"datetime", c.Datetime}, {"instant", c.Instant}, {"duration", c.Duration}, {"inet", c.Inet},
 	} {
 		if t != pgx && strings.HasPrefix(f.typ, pgtypePath+".") {
-			return fmt.Errorf("go.codecs.%s is %s in the project file, which only go-pgx writes: delete it for %s's default", f.family, f.typ, t)
+			return fmt.Errorf("go.codecs.%s is %s in the project file, which is for Postgres alone: delete it for this database's default", f.family, f.typ)
 		}
 		if t == chLib && f.typ == "net/netip.Prefix" {
 			return fmt.Errorf("go.codecs.inet is net/netip.Prefix in the project file, and ClickHouse's addresses have no prefix: delete it, and each is a netip.Addr")

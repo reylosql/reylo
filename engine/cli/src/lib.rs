@@ -843,6 +843,10 @@ pub(crate) fn builtin_command(name: &str, args: &[String]) -> i32 {
         "typescript" => generate::USAGE,
         "rust-sqlx" => RUST_SQLX_USAGE,
         "blood" => blood::USAGE,
+        "go" => {
+            eprintln!("reylo: {}", generators::GO_MODULE);
+            return 2;
+        }
         _ => {
             eprintln!("reylo: unknown command {command}: the built-in generators are {}", generators::builtins("and"));
             return 2;

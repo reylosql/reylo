@@ -20,43 +20,43 @@ rm -rf alone matrixdb sqlitecodecs pgdb pgcodecs pgexact gisdb mysqldb mysqlcode
 go run ./setup > setup.env
 set -a; . ./setup.env; set +a
 if [ "${REYLO_GO_E2E_ALL:-}" = 1 ] && [ -z "${PG_GIS_URL:-}" ]; then echo "run.sh: the Postgres server has no PostGIS" >&2; exit 1; fi
-gen() { # gen <generator> <dir> <testdata dialect> <url> [<project file>]
-  rm -rf "$2" && mkdir -p "$2"
-  for f in ../internal/gen/testdata/"$3"/*.sql; do [ "$(basename "$f")" = schema.sql ] || cp "$f" "$2/"; done
-  [ -z "${5:-}" ] || cp ../internal/gen/testdata/"$3"/"$5" "$2/.reylo.yaml"
-  .bin/reylo generate "$1" "./$2" --url "$4"
+gen() { # gen <dir> <testdata dialect> <url> [<project file>]
+  rm -rf "$1" && mkdir -p "$1"
+  for f in ../internal/gen/testdata/"$2"/*.sql; do [ "$(basename "$f")" = schema.sql ] || cp "$f" "$1/"; done
+  [ -z "${4:-}" ] || cp ../internal/gen/testdata/"$2"/"$4" "$1/.reylo.yaml"
+  .bin/reylo generate:go "./$1" --url "$3"
 }
-coded() { # coded <generator> <dir> <testdata dialect> <url> [<file>]: gen, with the Go types codecs.yaml names, or another file
-  gen "$1" "$2" "$3" "$4" "${5:-codecs.yaml}"
+coded() { # coded <dir> <testdata dialect> <url> [<file>]: gen, with the Go types codecs.yaml names, or another file
+  gen "$1" "$2" "$3" "${4:-codecs.yaml}"
 }
-alone() { # alone <generator> <testdata dialect> <url>: each statement in a package of its own, which must build with no other's help
-  for f in ../internal/gen/testdata/"$2"/*.sql; do
+alone() { # alone <testdata dialect> <url>: each statement in a package of its own, which must build with no other's help
+  for f in ../internal/gen/testdata/"$1"/*.sql; do
     n="$(basename "$f" .sql)"
-    [ "$n" = schema ] || { mkdir -p "alone/$2/$n" && cp "$f" "alone/$2/$n/"; }
+    [ "$n" = schema ] || { mkdir -p "alone/$1/$n" && cp "$f" "alone/$1/$n/"; }
   done
-  .bin/reylo generate "$1" "./alone/$2/..." --url "$3"
+  .bin/reylo generate:go "./alone/$1/..." --url "$2"
 }
-alone go-sql sqlite "$SQLITE_URL"
-if [ -n "${PG_URL:-}" ]; then alone go-pgx postgres "$PG_URL"; fi
-if [ -n "${PG_GIS_URL:-}" ]; then alone go-pgx postgis "$PG_GIS_URL"; fi
-if [ -n "${MYSQL_URL:-}" ]; then alone go-sql mysql "$MYSQL_URL"; fi
-if [ -n "${SQLSERVER_URL:-}" ]; then alone go-sql sqlserver "$SQLSERVER_URL"; fi
-if [ -n "${CLICKHOUSE_URL:-}" ]; then alone go-clickhouse clickhouse "$CLICKHOUSE_URL"; fi
-gen go-sql sqlitedb sqlite "$SQLITE_URL"
-coded go-sql sqlitecodecs sqlite "$SQLITE_URL"
+alone sqlite "$SQLITE_URL"
+if [ -n "${PG_URL:-}" ]; then alone postgres "$PG_URL"; fi
+if [ -n "${PG_GIS_URL:-}" ]; then alone postgis "$PG_GIS_URL"; fi
+if [ -n "${MYSQL_URL:-}" ]; then alone mysql "$MYSQL_URL"; fi
+if [ -n "${SQLSERVER_URL:-}" ]; then alone sqlserver "$SQLSERVER_URL"; fi
+if [ -n "${CLICKHOUSE_URL:-}" ]; then alone clickhouse "$CLICKHOUSE_URL"; fi
+gen sqlitedb sqlite "$SQLITE_URL"
+coded sqlitecodecs sqlite "$SQLITE_URL"
 skip=()
-if [ -n "${PG_URL:-}" ]; then gen go-pgx pgdb postgres "$PG_URL"; coded go-pgx pgcodecs postgres "$PG_URL"; coded go-pgx pgexact postgres "$PG_URL" exact.yaml; else skip+=(./pgcheck); fi
-if [ -n "${PG_GIS_URL:-}" ]; then gen go-pgx gisdb postgis "$PG_GIS_URL"; else skip+=(./gischeck); fi
-if [ -n "${MYSQL_URL:-}" ]; then gen go-sql mysqldb mysql "$MYSQL_URL"; coded go-sql mysqlcodecs mysql "$MYSQL_URL"; else skip+=(./mysqlcheck); fi
-if [ -n "${SQLSERVER_URL:-}" ]; then gen go-sql mssqldb sqlserver "$SQLSERVER_URL"; coded go-sql mssqlcodecs sqlserver "$SQLSERVER_URL"; else skip+=(./mssqlcheck ./pagescheck); fi
+if [ -n "${PG_URL:-}" ]; then gen pgdb postgres "$PG_URL"; coded pgcodecs postgres "$PG_URL"; coded pgexact postgres "$PG_URL" exact.yaml; else skip+=(./pgcheck); fi
+if [ -n "${PG_GIS_URL:-}" ]; then gen gisdb postgis "$PG_GIS_URL"; else skip+=(./gischeck); fi
+if [ -n "${MYSQL_URL:-}" ]; then gen mysqldb mysql "$MYSQL_URL"; coded mysqlcodecs mysql "$MYSQL_URL"; else skip+=(./mysqlcheck); fi
+if [ -n "${SQLSERVER_URL:-}" ]; then gen mssqldb sqlserver "$SQLSERVER_URL"; coded mssqlcodecs sqlserver "$SQLSERVER_URL"; else skip+=(./mssqlcheck ./pagescheck); fi
 if [ -n "${SQLSERVER_URL:-}" ]; then # a package on a database in each of SQL Server's code pages of two bytes
   for page in shiftjis gbk euckr big5; do
     url="SQLSERVER_$(tr a-z A-Z <<< "$page")_URL"
     mkdir -p "pagesdb/$page" && cp pagescheck/*.sql "pagesdb/$page/"
-    .bin/reylo generate go-sql "./pagesdb/$page" --url "${!url}"
+    .bin/reylo generate:go "./pagesdb/$page" --url "${!url}"
   done
 fi
-if [ -n "${CLICKHOUSE_URL:-}" ]; then gen go-clickhouse clickhousedb clickhouse "$CLICKHOUSE_URL"; coded go-clickhouse clickhousecodecs clickhouse "$CLICKHOUSE_URL"; else skip+=(./clickhousecheck); fi
+if [ -n "${CLICKHOUSE_URL:-}" ]; then gen clickhousedb clickhouse "$CLICKHOUSE_URL"; coded clickhousecodecs clickhouse "$CLICKHOUSE_URL"; else skip+=(./clickhousecheck); fi
 packages=(./sqlitedb ./sqlitecodecs ./moderncsql ./mattnsql ./ncrucessql)
 for d in pgdb pgcodecs pgexact gisdb mysqldb mysqlcodecs mssqldb mssqlcodecs clickhousedb clickhousecodecs; do [ -d "$d" ] && packages+=("./$d"); done
 for p in ./pgcheck ./gischeck ./mysqlcheck ./mssqlcheck ./pagescheck ./clickhousecheck; do

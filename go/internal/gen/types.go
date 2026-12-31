@@ -16,9 +16,9 @@ import (
 type target string
 
 const (
-	pgx    target = "go-pgx"
-	sqlLib target = "go-sql"
-	chLib  target = "go-clickhouse"
+	pgx    target = "pgx"
+	sqlLib target = "database/sql"
+	chLib  target = "clickhouse-go"
 )
 
 // pkg is what one package's files share: the target, the database enums declared once in reylo.go,

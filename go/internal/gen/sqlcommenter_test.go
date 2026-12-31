@@ -62,12 +62,10 @@ func TestSqlcommenter(t *testing.T) {
 		d := Descriptor{File: "get.sql", SQL: "select 1 as n", tag: tag, Result: &Table{Cardinality: "one", Columns: []Slot{{Name: "n", Type: &Type{Kind: "integer", Bits: 32}}}}}
 		for _, dialect := range []string{"postgres", "sqlserver"} {
 			d.Dialect.Name = dialect
-			target := pgx
 			if dialect == "sqlserver" {
-				target = sqlLib
 				d.Params = []Slot{{Name: "id", Type: &Type{Kind: "integer", Bits: 32, Label: "int"}}}
 			}
-			outs, err := Generate(target, Codecs{}, "db", []string{"get.sql"}, []Descriptor{d})
+			outs, err := Generate(Codecs{}, "db", []string{"get.sql"}, []Descriptor{d})
 			if err != nil {
 				t.Fatal(err)
 			}

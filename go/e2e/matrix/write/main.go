@@ -99,7 +99,7 @@ func statements(d *matrix.Dialect, c matrix.Codecs, dir, u string) error {
 			return err
 		}
 	}
-	return generate(d.Generator, dir, u)
+	return generate(dir, u)
 }
 
 // databases makes each mode's database, and returns the first's URL as reylo reads it.
@@ -183,13 +183,13 @@ func with(u, database string) string {
 }
 
 // named finds the statements a run refused, by the engine's errors and the generator's own.
-var named = regexp.MustCompile(`(?m)^(?:reylo generate [\w-]+: )?(\S+\.sql):(?:\d+:\d+ - error| )`)
+var named = regexp.MustCompile(`(?m)^(?:reylo generate:go: )?(\S+\.sql):(?:\d+:\d+ - error| )`)
 
 // generate runs reylo on a package's statements, without those it refuses: one that can't be read isn't
 // written either.
-func generate(generator, dir, u string) error {
+func generate(dir, u string) error {
 	for range 5 {
-		out, err := exec.Command(".bin/reylo", "generate", generator, "./"+dir, "--url", u).CombinedOutput()
+		out, err := exec.Command(".bin/reylo", "generate:go", "./"+dir, "--url", u).CombinedOutput()
 		if err == nil {
 			return nil
 		}

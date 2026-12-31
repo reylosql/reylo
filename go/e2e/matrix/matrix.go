@@ -32,20 +32,20 @@ type Place struct {
 
 // Dialect is a database's types.
 type Dialect struct {
-	Name, Generator string
-	Modes           []string // the ways its drivers are run, each on a database of its own
-	Before          string   // what the schema needs first
-	Cases           []Case
-	Codecs          []Codecs
-	Literal         func(Case, string) string
-	Columns         func(Case) string // the columns of a case's table beside its id
-	Row             func(c Case, value string, null bool) string
-	Places          func(Case) []Place
-	Text            func(c Case, column string) string                                            // a column as text that tells one value from another
-	Written         string                                                                        // a column, %s, as the text a caller would write
-	Finer           map[string]time.Duration                                                      // cases whose column keeps less than a time of their type, and what to add to a value for one it can't hold
-	Tables          func(Case) []string                                                           // the statements that make a case's tables, where they aren't Schema's
-	Own             func(c Case, v reflect.Value, text func(column string) (string, error)) error // how a value read differs from what its column holds, by the column's text
+	Name    string
+	Modes   []string // the ways its drivers are run, each on a database of its own
+	Before  string   // what the schema needs first
+	Cases   []Case
+	Codecs  []Codecs
+	Literal func(Case, string) string
+	Columns func(Case) string // the columns of a case's table beside its id
+	Row     func(c Case, value string, null bool) string
+	Places  func(Case) []Place
+	Text    func(c Case, column string) string                                            // a column as text that tells one value from another
+	Written string                                                                        // a column, %s, as the text a caller would write
+	Finer   map[string]time.Duration                                                      // cases whose column keeps less than a time of their type, and what to add to a value for one it can't hold
+	Tables  func(Case) []string                                                           // the statements that make a case's tables, where they aren't Schema's
+	Own     func(c Case, v reflect.Value, text func(column string) (string, error)) error // how a value read differs from what its column holds, by the column's text
 }
 
 // Database is the name of a mode's database.
@@ -124,7 +124,7 @@ const (
 )
 
 var postgres = &Dialect{
-	Name: "postgres", Generator: "go-pgx", Finer: map[string]time.Duration{"seconds": time.Millisecond}, Written: "(%s)::text", Modes: []string{"cached", "described", "exec", "registered", "simple"},
+	Name: "postgres", Finer: map[string]time.Duration{"seconds": time.Millisecond}, Written: "(%s)::text", Modes: []string{"cached", "described", "exec", "registered", "simple"},
 	Before: `create extension if not exists vector;
 create extension if not exists postgis;
 create domain price as numeric check (value > 0);
@@ -306,7 +306,7 @@ func singly(c Case, document, list, as string) []Place {
 }
 
 var mysql = &Dialect{
-	Name: "mysql", Generator: "go-sql", Finer: map[string]time.Duration{"datetime": time.Millisecond}, Written: "cast(%s as char)", Modes: []string{"text", "parsed", "interpolated"}, Columns: plainColumns, Row: plainRow,
+	Name: "mysql", Finer: map[string]time.Duration{"datetime": time.Millisecond}, Written: "cast(%s as char)", Modes: []string{"text", "parsed", "interpolated"}, Columns: plainColumns, Row: plainRow,
 	Cases: []Case{
 		{"tinyint", "", "tinyint", []string{"-128", "127"}},
 		{"bools", "", "boolean", []string{"1", "0"}},
@@ -349,7 +349,7 @@ var mysql = &Dialect{
 }
 
 var sqlite = &Dialect{
-	Name: "sqlite", Generator: "go-sql", Written: "'' || %s", Modes: []string{"modernc", "mattn", "ncruces"}, Columns: plainColumns, Row: plainRow,
+	Name: "sqlite", Written: "'' || %s", Modes: []string{"modernc", "mattn", "ncruces"}, Columns: plainColumns, Row: plainRow,
 	Cases: []Case{
 		{"ints", "", "integer", []string{"1", "-9223372036854775808", "9223372036854775807"}},
 		{"reals", "", "real", []string{"1.5", "-0.0", "9e999", "0.1"}},
@@ -400,7 +400,7 @@ var sqlite = &Dialect{
 }
 
 var sqlserver = &Dialect{
-	Name: "sqlserver", Generator: "go-sql",
+	Name:  "sqlserver",
 	Finer: map[string]time.Duration{"smalldatetime": 45 * time.Second, "datetime": time.Millisecond, "time3": 0, "datetime23": 400 * time.Microsecond, "offset3": 400 * time.Microsecond}, Written: "convert(nvarchar(200), %s, 126)", Modes: []string{"declared"}, Columns: plainColumns, Row: plainRow,
 	Cases: []Case{
 		{"tinyint", "", "tinyint", []string{"0", "255"}},
