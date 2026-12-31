@@ -1232,14 +1232,15 @@ type reyloType struct {
 	Types []uint32
 }
 
-// reyloTypesSQL is every composite type of the names given, or domain over one, in any schema, and every
-// type their fields lead to.
+// reyloTypesSQL is every composite type of the names given, in any schema, and every type their fields lead to,
+// each with the domains over it, whose array the database names a column by.
 const reyloTypesSQL = "with recursive t(oid) as (" +
-	"select oid from pg_catalog.pg_type where typtype in ('c', 'd') and typname = any($1::name[]) " +
+	"select oid from pg_catalog.pg_type where typtype = 'c' and typname = any($1::name[]) " +
 	"union " +
 	"select n.oid from t join pg_catalog.pg_type p on p.oid = t.oid cross join lateral (" +
 	"select a.atttypid from pg_catalog.pg_attribute a where p.typrelid <> 0 and a.attrelid = p.typrelid and a.attnum > 0 and not a.attisdropped " +
-	"union all select p.typbasetype union all select p.typelem union all select p.typarray) n(oid) where n.oid >= 10000) " +
+	"union all select p.typbasetype union all select p.typelem union all select p.typarray " +
+	"union all select d.oid from pg_catalog.pg_type d where d.typtype = 'd' and d.typbasetype = p.oid) n(oid) where n.oid >= 10000) " +
 	"select p.oid, coalesce(nullif(p.typbasetype, 0), p.typelem), " +
 	"array(select a.attname::text from pg_catalog.pg_attribute a where p.typrelid <> 0 and a.attrelid = p.typrelid and a.attnum > 0 and not a.attisdropped order by a.attnum), " +
 	"array(select a.atttypid from pg_catalog.pg_attribute a where p.typrelid <> 0 and a.attrelid = p.typrelid and a.attnum > 0 and not a.attisdropped order by a.attnum) " +

@@ -20,9 +20,8 @@ func (m *mapper) wired(t *Type) bool {
 	if m.pkg.target != pgx || t == nil {
 		return false
 	}
-	if m.pkg.builtIn(t) != "" || m.pkg.deep(t) || t.hardware() != "" || t.network() != "" && strings.Contains(t.Label, ".") {
-		// pgx takes a net.HardwareAddr for a bytea where it asks for no types, and knows no domain and no
-		// extension's type.
+	if m.pkg.builtIn(t) != "" || m.pkg.deep(t) || t.hardware() != "" {
+		// pgx takes a net.HardwareAddr for a bytea where it asks for no types, and knows no extension's type.
 		return true
 	}
 	if isVector(t) || isComposite(t) || m.civil(t) || m.pkg.money(t) || isRange(t) || t.Kind == "geometry" || t.Kind == "duration" || t.Kind == "time" && m.pkg.codec(t) == "string" {
@@ -32,11 +31,11 @@ func (m *mapper) wired(t *Type) bool {
 		return false
 	}
 	e := t.Element.Type
-	// An array of a type the database defines, whose label its schema qualifies, of the one built-in's
+	// An array of a type the database defines, whose label its schema qualifies, a domain's too, of the one built-in's
 	// pgx leaves out, or of JSON. And one that pgx can't write where it asks the server for no types, as a
 	// connection through PgBouncer has it do: of a Go type it doesn't know, or of time.Time for a date or a time
 	// with no zone, which it takes for an instant there and moves to UTC.
-	return strings.Contains(e.Label, ".") || e.Label == "timetz" || e.Kind == "json" || e.Kind == "json_encoded" || e.Kind == "uuid" || m.pkg.codec(e) == shopspring || (e.Kind == "date" || e.Kind == "datetime") && m.pkg.codec(e) == "time.Time" || m.wired(e)
+	return strings.Contains(t.Label, ".") || strings.Contains(e.Label, ".") || e.Label == "timetz" || e.Kind == "json" || e.Kind == "json_encoded" || e.Kind == "uuid" || m.pkg.codec(e) == shopspring || (e.Kind == "date" || e.Kind == "datetime") && m.pkg.codec(e) == "time.Time" || m.wired(e)
 }
 
 // civil says whether t is a date or a time read as one of package civil's: a time finer than the database's,
@@ -47,7 +46,7 @@ func (m *mapper) civil(t *Type) bool { return strings.HasPrefix(m.pkg.codec(t), 
 // each Go type a bound has.
 func isRange(t *Type) bool { return t.Kind == "range" || t.Kind == "multirange" }
 
-// ownRange says whether t is a range the database defines, or a domain over one, which pgx doesn't know.
+// ownRange says whether t is a range the database defines, which pgx doesn't know.
 func ownRange(t *Type) bool { return isRange(t) && strings.Contains(t.Label, ".") }
 
 // joiner is what stands between the elements of an array whose text has no comma there, and quotes none: a
@@ -71,38 +70,10 @@ func nested(t *Type) bool {
 	return array(t) && array(t.Element.Type)
 }
 
-// isVector says whether t is a vector of floats: pgvector's vector or halfvec, a domain over one, whose
-// elements no null can be, or MySQL's VECTOR.
+// isVector says whether t is a vector of floats: pgvector's vector or halfvec, or MySQL's VECTOR.
 func isVector(t *Type) bool {
-	if t.Kind != "array" {
-		return false
-	}
 	bare := unqualified(t.Label)
-	domain := listDomain(t) && bare != "sparsevec" && t.Element.Type.Kind == "float" && t.Element.Type.MantissaBits <= 23
-	return bare == "vector" || bare == "halfvec" || domain
-}
-
-// listDomain says whether t is a domain whose values are lists that hold no null, by its label: an array's own
-// starts with an underscore.
-func listDomain(t *Type) bool {
-	bare := unqualified(t.Label)
-	return t.Kind == "array" && bare != t.Label && !strings.HasPrefix(bare, "_") && t.Element != nil && !t.Element.Nullable && t.Element.Type != nil
-}
-
-// either is what t may be, as a parameter of its own that is a domain over a vector, or a bit string, of no size, or
-// over an array of floats or booleans: a parameter's elements are no null in any, so that the format says the same
-// of the two. "" where it's one.
-func either(t *Type) string {
-	if !listDomain(t) || t.Size != nil || postgresText(t) {
-		return ""
-	}
-	switch e := t.Element.Type; {
-	case e.Kind == "float" && e.MantissaBits <= 23:
-		return "real[] or vector"
-	case e.Kind == "boolean":
-		return "boolean[] or varbit"
-	}
-	return ""
+	return t.Kind == "array" && (bare == "vector" || bare == "halfvec")
 }
 
 // isComposite says whether t is a composite type, a table's row included, and no struct Postgres itself

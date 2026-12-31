@@ -1,11 +1,11 @@
 insert_cast.sql: one (id: int4, name: text(¬NUL), email: text(¬NUL), score: numeric, n: int4) -> { id: int4 }
-other_schema.sql: none (id: int4, body: text(¬NUL)?, title: text(¬NUL), slug: other.required_text(¬NUL)) -> {  }
+other_schema.sql: none (id: int4, body: text(¬NUL)?, title: text(¬NUL), slug: text(¬NUL)) -> {  }
 parts.sql: at_most_one (tag: text(¬NUL)?, label: text(¬NUL)?, field: text(¬NUL)?, id: int4) -> { id: int4 }
 parts_inherited.sql: none (tag: text(¬NUL)) -> {  }
 parts_insert.sql: one (id: int4, tag: text(¬NUL)?, field: text(¬NUL)?) -> { id: int4 }
 parts_only.sql: none (tag: text(¬NUL)?) -> {  }
 parts_partition.sql: none (tag: text(¬NUL), label: text(¬NUL)?, code: text(¬NUL), field: text(¬NUL)) -> {  }
-parts_required.sql: at_most_one (casted: text(¬NUL), both: text(¬NUL), code: other.required_text(¬NUL), item: other.required_text(¬NUL), checked: text(¬NUL)) -> { id: int4 }
+parts_required.sql: at_most_one (casted: text(¬NUL), both: text(¬NUL), code: text(¬NUL), item: text(¬NUL), checked: text(¬NUL)) -> { id: int4 }
 parts_routed.sql: none (tag: text(¬NUL), label: text(¬NUL)?, code: text(¬NUL)) -> {  }
 parts_unrouted.sql: none (tag: text(¬NUL)?) -> {  }
 parts_whole_row.sql: none (item: text(¬NUL)) -> {  }

@@ -606,19 +606,6 @@ impl TypeRegistry {
         matches!(self.resolve_domain(oid), oid::INT2 | oid::INT4 | oid::INT8 | oid::FLOAT4 | oid::FLOAT8 | oid::NUMERIC)
     }
 
-    /// Each domain among `names` with the name of the base type it is made from, through any
-    /// domain between: a domain's values are sent and decoded as its base type's.
-    pub fn domain_bases(&self, names: &[String]) -> std::collections::BTreeMap<String, String> {
-        self.types
-            .values()
-            .filter(|t| t.kind == TypeKind::Domain && names.contains(&t.qualified()))
-            .filter_map(|t| {
-                let base = self.get(self.resolve_domain(t.oid)).filter(|b| b.kind != TypeKind::Domain)?;
-                Some((t.qualified(), base.qualified()))
-            })
-            .collect()
-    }
-
     /// `ty`, a value inside a document, with each type that has a cast of its own to JSON, or is a
     /// domain over one, as any JSON: `to_json` writes a value of such a type with the cast, whatever its values are. A
     /// PostGIS geometry, GeoJSON through its cast, and an `hstore`, an object of its keys through
@@ -657,12 +644,9 @@ impl TypeRegistry {
                 Some(e) => Type::array(Slot::nullable(self.render_at(e, typmod, depth + 1, stored))).named(t.qualified()),
                 None => Type::unknown(),
             },
-            // A domain is its base type's values under its own name, its own type modifier on
-            // the base (`create domain email as varchar(255)`).
-            TypeKind::Domain => match t.base.map(|b| self.render_at(b, if t.typmod >= 0 { t.typmod } else { typmod }, depth + 1, stored)) {
-                Some(base) if !base.is_unknown() => base.named(t.qualified()),
-                _ => Type::unknown(),
-            },
+            // A domain is its base type, as the server describes a column of one, with its own type
+            // modifier on it (`create domain email as varchar(255)`).
+            TypeKind::Domain => t.base.map_or_else(Type::unknown, |b| self.render_at(b, if t.typmod >= 0 { t.typmod } else { typmod }, depth + 1, stored)),
             TypeKind::Enum => Type::string_of(t.labels.clone()).named(t.qualified()),
             TypeKind::Composite if !t.fields.is_empty() => {
                 let fields = t
@@ -996,10 +980,9 @@ mod tests {
         let mut out = Vec::new();
         registry.missing(90001, &mut out);
         assert!(out.is_empty());
-        // A domain is its base type's values under its own name, and an enum is its labels.
-        assert_eq!(registry.render(90001).short(), "users{ id: public.user_id?, tags: public.mood('ok' | 'sad')?[]? }");
-        assert_eq!(registry.render(90002), Type::integer(64).named("public.user_id"));
-        assert_eq!(registry.domain_bases(&["public.user_id".to_string(), "public.mood".to_string()]), [("public.user_id".to_string(), "int8".to_string())].into_iter().collect());
+        // A domain is its base type, and an enum is its labels.
+        assert_eq!(registry.render(90001).short(), "users{ id: int8?, tags: public.mood('ok' | 'sad')?[]? }");
+        assert_eq!(registry.render(90002), Type::integer(64).named("int8"));
     }
 
     #[test]
@@ -1016,7 +999,7 @@ mod tests {
         assert_eq!(registry.delimiter(90002).as_deref(), Some(":"));
         assert_eq!(registry.delimiter(90004).as_deref(), Some(":"));
         assert_eq!(registry.render(90002).short(), "public.geometry?[]");
-        assert_eq!(registry.render(90004).short(), "public.place?[]");
+        assert_eq!(registry.render(90004).short(), "public.geometry?[]");
         // A comma, and a host that predates the column, leave it out.
         assert_eq!(registry.delimiter(1009), None);
     }

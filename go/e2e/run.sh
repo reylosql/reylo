@@ -14,7 +14,7 @@ if [ "${REYLO_GO_E2E_ALL:-}" = 1 ]; then
 fi
 # The checkout's own engine, as the loader's tests run it, where one is built and none is named.
 if [ -z "${REYLO_ENGINE_PATH:-}" ] && [ -x ../../target/release/reylo ]; then export REYLO_ENGINE_PATH="$PWD/../../target/release/reylo"; fi
-rm -rf alone matrixdb sqlitecodecs pgdb pgcodecs pgexact gisdb mysqldb mysqlcodecs sqlitedb mssqldb mssqlcodecs
+rm -rf alone matrixdb sqlitecodecs pgdb pgcodecs pgexact gisdb mysqldb mysqlcodecs sqlitedb mssqldb mssqlcodecs pagesdb
 (cd .. && go build -o e2e/.bin/reylo ./cmd/reylo)
 go run ./setup > setup.env
 set -a; . ./setup.env; set +a
@@ -46,10 +46,17 @@ skip=()
 if [ -n "${PG_URL:-}" ]; then gen go-pgx pgdb postgres "$PG_URL"; coded go-pgx pgcodecs postgres "$PG_URL"; coded go-pgx pgexact postgres "$PG_URL" exact.yaml; else skip+=(./pgcheck); fi
 if [ -n "${PG_GIS_URL:-}" ]; then gen go-pgx gisdb postgis "$PG_GIS_URL"; else skip+=(./gischeck); fi
 if [ -n "${MYSQL_URL:-}" ]; then gen go-sql mysqldb mysql "$MYSQL_URL"; coded go-sql mysqlcodecs mysql "$MYSQL_URL"; else skip+=(./mysqlcheck); fi
-if [ -n "${SQLSERVER_URL:-}" ]; then gen go-sql mssqldb sqlserver "$SQLSERVER_URL"; coded go-sql mssqlcodecs sqlserver "$SQLSERVER_URL"; else skip+=(./mssqlcheck); fi
+if [ -n "${SQLSERVER_URL:-}" ]; then gen go-sql mssqldb sqlserver "$SQLSERVER_URL"; coded go-sql mssqlcodecs sqlserver "$SQLSERVER_URL"; else skip+=(./mssqlcheck ./pagescheck); fi
+if [ -n "${SQLSERVER_URL:-}" ]; then # a package on a database in each of SQL Server's code pages of two bytes
+  for page in shiftjis gbk euckr big5; do
+    url="SQLSERVER_$(tr a-z A-Z <<< "$page")_URL"
+    mkdir -p "pagesdb/$page" && cp pagescheck/*.sql "pagesdb/$page/"
+    .bin/reylo generate go-sql "./pagesdb/$page" --url "${!url}"
+  done
+fi
 packages=(./sqlitedb ./sqlitecodecs ./moderncsql ./mattnsql ./ncrucessql)
 for d in pgdb pgcodecs pgexact gisdb mysqldb mysqlcodecs mssqldb mssqlcodecs; do [ -d "$d" ] && packages+=("./$d"); done
-for p in ./pgcheck ./gischeck ./mysqlcheck ./mssqlcheck; do
+for p in ./pgcheck ./gischeck ./mysqlcheck ./mssqlcheck ./pagescheck; do
   [ -d "$p" ] || continue
   [[ " ${skip[*]:-} " == *" $p "* ]] && echo "run.sh: skipped $p, its URL is unset" || packages+=("$p")
 done
@@ -74,6 +81,6 @@ go get -modfile=oldest.mod github.com/jackc/pgx/v5@v5.7.0 github.com/pgvector/pg
 older=()
 for p in "${packages[@]}"; do
   # Those of the two SQLite drivers that take minutes to compile are left out.
-  case $p in ./pgcheck | ./mysqlcheck | ./mssqlcheck | ./moderncsql | ./matrix/*) [[ $p == */mattn || $p == */ncruces ]] || older+=("$p") ;; esac
+  case $p in ./pgcheck | ./mysqlcheck | ./mssqlcheck | ./pagescheck | ./moderncsql | ./matrix/*) [[ $p == */mattn || $p == */ncruces ]] || older+=("$p") ;; esac
 done
 REYLO_GO_OLDEST=1 go test -modfile=oldest.mod -count=1 "${older[@]}"

@@ -25,6 +25,20 @@ var codePages = map[string]string{
 	"windows-1258": "€‚ƒ„…†‡ˆ‰‹Œ‘’“”•–—˜™›œŸ\u00a0¡¢£¤¥¦§¨©ª«¬\u00ad®¯°±²³´µ¶·¸¹º»¼½¾¿ÀÁÂĂÄÅÆÇÈÉÊË\u0300ÍÎÏĐÑ\u0309ÓÔƠÖ×ØÙÚÛÜƯ\u0303ßàáâăäåæçèéêë\u0301íîïđñ\u0323óôơö÷øùúûüư₫ÿ",
 }
 
+// twoBytePages are SQL Server's code pages of two bytes, by the name the type descriptor gives each: the table golang.org/x/text
+// has for it, by its package and name, and where SQL Server's own differs from it (reyloTwoByte). go/e2e/pagescheck holds
+// each to every character a server's has.
+var twoBytePages = map[string]struct{ pkg, table, private, also string }{
+	"Windows-31J": {"japanese", "ShiftJIS", "nil", ""},
+	"EUC-KR":      {"korean", "EUCKR", "nil", ""},
+	"GBK": {"simplifiedchinese", "GBK", `func(pair int) bool {
+	return pair >= 0xA6D9 && pair <= 0xA6DF || pair == 0xA6EC || pair == 0xA6ED || pair == 0xA6F3 || pair == 0xA8BC || pair == 0xA8BF || pair >= 0xA989 && pair <= 0xA995 || pair >= 0xFE50
+}`, ""},
+	"Big5": {"traditionalchinese", "Big5", `func(pair int) bool {
+	return pair < 0xA140 || pair >= 0xA3C0 && pair <= 0xA3E0 || pair >= 0xC6A1 && pair <= 0xC8FE || pair >= 0xF9FE
+}`, "▓〃倩偽包卄卿婷幵彘撐晴杞沜渝港煮瑜瓩砉"},
+}
+
 // pageHelper is the name reylo.go declares a code page's characters by.
 func pageHelper(encoding string) string {
 	return "reyloPage" + strings.ReplaceAll(encoding, "-", "")
@@ -34,5 +48,9 @@ func init() {
 	for encoding, chars := range codePages {
 		name := pageHelper(encoding)
 		helpers[name] = helper{src: fmt.Sprintf("// %s are the characters past ASCII of the code page %s.\nconst %[1]s = %[3]s\n", name, encoding, strconv.Quote(chars))}
+	}
+	for encoding, page := range twoBytePages {
+		name := pageHelper(encoding)
+		helpers[name] = helper{imports: []string{"golang.org/x/text/encoding/" + page.pkg}, needs: []string{"reyloTwoByte"}, src: fmt.Sprintf("// %s is the code page %s.\nvar %[1]s = reyloTwoByte{%[3]s.%[4]s, %[5]s, %[6]q}\n", name, encoding, page.pkg, page.table, page.private, page.also)}
 	}
 }

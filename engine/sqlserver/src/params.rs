@@ -428,6 +428,28 @@ fn alone_at(statements: &[Statement]) -> HashSet<Location> {
     alone.locations
 }
 
+/// Each row a query's text writes, a SELECT's columns or one of VALUES', None for one with a wildcard.
+fn values_of<'a>(body: &'a SetExpr, rows: &mut Vec<Option<Vec<&'a Expr>>>) {
+    match body {
+        SetExpr::Query(q) => values_of(&q.body, rows),
+        SetExpr::SetOperation { left, right, .. } => {
+            values_of(left, rows);
+            values_of(right, rows);
+        }
+        SetExpr::Values(v) => rows.extend(v.rows.iter().map(|row| Some(row.content.iter().collect()))),
+        SetExpr::Select(s) => rows.push(
+            s.projection
+                .iter()
+                .map(|item| match item {
+                    SelectItem::UnnamedExpr(e) | SelectItem::ExprWithAlias { expr: e, .. } => Some(e),
+                    _ => None,
+                })
+                .collect(),
+        ),
+        _ => {}
+    }
+}
+
 /// How a parameter in arithmetic may be declared, whose digits SQL Server can't tell. It describes one as a
 /// numeric(38,19), or as a money beside one.
 #[derive(Debug, Default, PartialEq)]
@@ -443,15 +465,21 @@ pub struct Digits {
     /// Those in arithmetic whose type another value takes, in a product there or not. Beside an `int`, SQL
     /// Server calls one an `int` too, and the other value loses its decimals.
     pub guessed: HashSet<String>,
+    /// Those that share one type with a value computed from more than parameters and constants, as in
+    /// `coalesce(@p, at)`, a CASE's results or a UNION's column. A `datetime2` there makes that value's
+    /// `datetime` one too: a 300th of a second rounded to seven digits, no longer equal to its column.
+    pub shared: HashSet<String>,
 }
 
 /// What a statement does with each parameter that decides its [`Digits`], by its own name and by that of
 /// each column of a WITH or a derived table it is in, wherever one is read. A cast has digits of its
 /// own, so nothing goes through one. Nothing is known of a batch the parser can't read (`total *= @p`),
-/// where a product with few digits would be wrong without an error, so each is taken for multiplied.
+/// where a product with few digits would be wrong without an error, and so would a time that is no longer
+/// its column's, so each is taken for multiplied and for shared.
 pub fn digits(statements: Option<&[Statement]>, rewritten: &crate::lex::Rewritten) -> Digits {
     let Some(statements) = statements else {
-        return Digits { multiplied: rewritten.order.iter().cloned().collect(), ..Digits::default() };
+        let all: HashSet<String> = rewritten.order.iter().cloned().collect();
+        return Digits { multiplied: all.clone(), shared: all, ..Digits::default() };
     };
     // The rows an OUTPUT reads are the written table's, and no other's here.
     let tables = ["inserted", "deleted"].map(|rows| (rows.to_string(), HashSet::new())).into();
@@ -466,7 +494,7 @@ pub fn digits(statements: Option<&[Statement]>, rewritten: &crate::lex::Rewritte
     let mut kept = parameters(flow.reached(&flow.written, true));
     kept.extend(parameters(flow.reached(&flow.lent, false)));
     let guessed = &parameters(flow.reached(&flow.computed, true)) & &parameters(flow.reached(&flow.taken, true));
-    Digits { multiplied: parameters(flow.reached(&flow.multiplied, true)), kept, guessed }
+    Digits { multiplied: parameters(flow.reached(&flow.multiplied, true)), kept, guessed, shared: parameters(flow.reached(&flow.shared, true)) }
 }
 
 /// A parameter's or a column's name, lowercased, after its table's where it has one.
@@ -490,6 +518,8 @@ struct Flow {
     taken: HashSet<Name>,
     lent: HashSet<Name>,
     written: HashSet<Name>,
+    /// Those in a value that shares its type with one computed from more than parameters and constants.
+    shared: HashSet<Name>,
     /// Each column of a WITH, a derived table or a SELECT … INTO by its name, with its table and a name in
     /// it, and those with no name here.
     columns: HashMap<String, Vec<(Option<String>, Part)>>,
@@ -550,6 +580,17 @@ impl Flow {
         }
         if constant.is_none_or(|n| n.fract() != 0.0) {
             self.taken.extend(parts.into_iter().map(|p| p.name));
+        }
+    }
+
+    /// Values of one type, None for one that isn't written there, as a wildcard's.
+    fn share(&mut self, values: &[Option<&Expr>]) {
+        let computed: Vec<bool> = values.iter().map(|v| v.is_none_or(|v| !computed_from_parameters(v))).collect();
+        let count = computed.iter().filter(|computed| **computed).count();
+        for (value, computed) in values.iter().zip(computed) {
+            if let Some(value) = value.filter(|_| count > usize::from(computed)) {
+                self.shared.extend(self.names(value));
+            }
         }
     }
 
@@ -631,6 +672,13 @@ impl Visitor for Flow {
         for cte in q.with.iter().flat_map(|with| &with.cte_tables) {
             self.read(Some(&cte.alias.name.value.to_lowercase()), &cte.query.body, given(Some(&cte.alias)));
         }
+        let mut rows = Vec::new();
+        values_of(&q.body, &mut rows);
+        if rows.len() > 1 {
+            for at in 0..rows.iter().flatten().map(Vec::len).max().unwrap_or(0) {
+                self.share(&rows.iter().map(|row| row.as_ref()?.get(at).copied()).collect::<Vec<_>>());
+            }
+        }
         ControlFlow::Continue(())
     }
 
@@ -663,6 +711,7 @@ impl Visitor for Flow {
             self.around.push((std::mem::take(&mut self.products), std::mem::take(&mut self.arithmetic)));
         }
         self.arithmetic += usize::from(matches!(e, Expr::BinaryOp { op: Plus | Minus | Multiply | Divide | Modulo, .. }));
+        self.share(&one_type(e));
         match e {
             Expr::BinaryOp { op: Multiply, .. } => self.products += 1,
             Expr::BinaryOp { op: Divide, right, .. } => self.multiplied.extend(self.names(right)),
@@ -753,6 +802,23 @@ fn names_in(e: &Expr) -> impl Iterator<Item = (Location, Name)> {
         ControlFlow::<()>::Continue(())
     });
     names.into_iter()
+}
+
+/// The values an expression gives one type, as a CASE's results.
+fn one_type(e: &Expr) -> Vec<Option<&Expr>> {
+    match e {
+        Expr::Case { conditions, else_result, .. } => conditions.iter().map(|when| &when.result).chain(else_result.as_deref()).map(Some).collect(),
+        Expr::Function(f) => {
+            // An `iif`'s first argument is its condition, and a `choose`'s its index.
+            let first = match crate::nulls::name_of(f).as_str() {
+                "coalesce" | "isnull" | "greatest" | "least" | "lag" | "lead" => 0,
+                "iif" | "choose" => 1,
+                _ => return Vec::new(),
+            };
+            crate::nulls::args(f).into_iter().skip(first).map(Some).collect()
+        }
+        _ => Vec::new(),
+    }
 }
 
 /// The expressions that decide a value and are no part of it: a CASE's and an `iif`'s conditions, what a CASE
@@ -936,6 +1002,28 @@ mod tests {
         assert_eq!(alone("select id from t where at<:a and at>=:b and at<>:c and at=:d option (recompile, maxdop 1)"), "a b c d");
         assert_eq!(alone("select id from t where :a in (select at from u) and :b > all (select at from u)"), "a b");
         assert_eq!(alone("merge t using u on t.id = u.id and t.at = :a when matched then update set at = :b, n = :c + 1 when not matched then insert (id, at) values (1, :d);"), "a b d");
+    }
+
+    #[test]
+    fn a_parameter_may_share_its_type_with_another_value() {
+        use crate::lex::{lex, rewrite, Target};
+        let shared = |sql: &str| {
+            let rewritten = rewrite(sql, &lex(sql, crate::dialect::Dialect::Sqlserver).unwrap(), Target::AtNumbered);
+            let mut names: Vec<_> = digits(crate::batch::parse(&rewritten.sql).as_deref(), &rewritten).shared.into_iter().collect();
+            names.sort();
+            names.join(" ")
+        };
+        assert_eq!(shared("select id from t where at = case when id = 1 then :a else (at) end and at > coalesce(:b, at) and at < iif(:c > at, :d, at)"), "a b d");
+        assert_eq!(shared("select id from t where at < dateadd(hour, 1, :a) and nullif(at, :b) is null and case at when :c then 1 end = 1 and at = (:d) and at = coalesce(:e, :f, null)"), "");
+        assert_eq!(shared("select id from (select id, at from t union all select :a, (:b)) q(id, at) where at = :c"), "a b");
+        assert_eq!(shared("select t.id from t join (values (1, :a, at), (:b, :c, :d)) q(id, x, y) on t.at = q.x"), "d");
+        assert_eq!(shared("select t.id from t join (select * from u union all select 1, :a) q on t.at = q.at"), "a");
+        // However far in, and through a column.
+        assert_eq!(shared("select id from t where at = case when id = 0 then dateadd(day, 1, :a) else at end and at = isnull((select :b), at)"), "a b");
+        assert_eq!(shared("with q as (select :a as x) select t.id from t join q on t.at = case when t.id = 0 then q.x else t.at end"), "a");
+        assert_eq!(shared("select case when id = 1 then dateadd(day, 1, :a) end from t"), "");
+        // Nothing is known of a batch the parser can't read.
+        assert_eq!(shared("select id from t where 1 !< 0 and at = coalesce(:a, at)"), "a");
     }
 
     #[test]
