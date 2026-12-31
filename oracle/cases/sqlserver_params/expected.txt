@@ -5,7 +5,7 @@ compare.sql: many (min: decimal(38,19), before: datetimeoffset(offset), status: 
 computed.sql: many (rate: numeric) -> { id: bigint, taxed: numeric?, whole: decimal, rounded: decimal(12,2)? }
 computed_cast.sql: many (rate: unknown) -> {  } !! reylo3: The parameter :rate is decimal(38, 19) here and numeric at its first use: select it once in a with and read it from there.
 computed_json.sql: many (rate: numeric) -> { id: bigint, doc: json { gross?: numeric, net: decimal(12,2) }? }
-computed_sum.sql: many (rate: numeric) -> { id: bigint, gross: numeric? }
+computed_sum.sql: many (rate: numeric) -> { id: bigint, gross: numeric?, every: numeric? }
 dates.sql: many (day: date, moment: datetimeoffset(offset)) -> { id: bigint }
 in_list.sql: many (a: int, b: int) -> { id: int }
 is_null.sql: many (name: nvarchar(≤100 units, UTF-16, ill-formed)) -> { id: int }
