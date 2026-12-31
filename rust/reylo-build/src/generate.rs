@@ -276,7 +276,8 @@ fn default_inputs(cwd: &Path) -> Result<Vec<String>, Error> {
 /// file, and the line and column where the engine places it. Its Postgres enum types are the file's
 /// schema modules'.
 fn module(file: &Path, shown: &str, base: &Path, options: &mut BTreeMap<PathBuf, PackageOptions>, destination: Option<&Path>, url: Option<&str>, driver: Driver) -> Result<crate::Generated, analysis::Unanalyzed> {
-    let sql = std::fs::read_to_string(file).map_err(|e| format!("{shown}: cannot read it: {e}"))?;
+    // A line ends in LF, as `check` reads it, so that one module is written from every checkout.
+    let sql = std::fs::read_to_string(file).map_err(|e| format!("{shown}: cannot read it: {e}"))?.replace("\r\n", "\n");
     let project = analysis::project(project_dir(file), base).map_err(|message| format!("{shown}: {message}"))?;
     let (dialect, analysis) = analysis::analyze_in(&project, &sql, url).map_err(|why| analysis::Unanalyzed { message: format!("{shown}: {why}"), ..why })?;
     let package = package_dir(file);
