@@ -20,6 +20,7 @@ Reylo reads your SQL alongside your database catalog at compile time. Each query
 - **Nested JSON structs:** `json_build_object`, `json_agg`, and JSON Schema `CHECK` constraints become typed Rust structs instead of `serde_json::Value`.
 - **Inferred enums:** Postgres enums, `CHECK` lists, `CASE` expressions, and MySQL `ENUM` columns become Rust enums with type-checked `.cast()`.
 - **Inferred cardinality:** `.run()` returns `Row`, `Option<Row>`, `Vec<Row>`, or `u64` based on the query. An extra row fails with `reylo::UnexpectedRow`.
+- **Dynamic queries:** a list query's own `filter!` and `order_by!` add checked SQL to it at run time, with [`.limit()`, `.offset()`, and `.count()`](https://reylo.dev/docs/rust#dynamic-queries).
 - **SQL nullability:** tracks outer joins, `COALESCE`, `IS NOT NULL` predicates, aggregates, and `nullable(...)` parameters.
 - **Three databases:** supports Postgres, MySQL, and SQLite on sqlx 0.9, plus Postgres and MySQL on sqlx 0.8.
 - **Two drivers:** on Postgres, the macros run on a [tokio-postgres](https://reylo.dev/docs/rust#tokio-postgres) client or transaction in a crate that depends on it.

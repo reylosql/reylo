@@ -12,6 +12,10 @@
 //! Server's run on tiberius, with the `tiberius_0_13` feature, and ClickHouse's on the `clickhouse` crate, with
 //! `clickhouse_0_15`.
 //!
+//! A query that returns a list is filtered, sorted and paged as it runs by its own module's macros, each checked by
+//! the database as the crate compiles: `let posts = posts::query!(user_id = 3);`, then
+//! `posts::filter!("title ilike :term", term = term).limit(20).run(&pool)` ([`List`]).
+//!
 //! Each database enum a query reads or binds is an enum in its module, which implements [`Enum`];
 //! `#[reylo::reflect("…")]` makes one of the crate's own enums one too.
 

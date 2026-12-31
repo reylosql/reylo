@@ -77,7 +77,7 @@ fn expand(sql: &LitStr, module: ItemMod, driver: Option<Driver>) -> TokenStream2
 fn queryable(sql: &LitStr, module: &syn::Ident) -> Queryable {
     let at = module.span().unwrap();
     let krate = |name: &str| std::env::var(name).unwrap_or_default();
-    let place = [krate("CARGO_PKG_NAME"), krate("CARGO_PKG_VERSION"), krate("CARGO_CRATE_NAME"), at.file(), at.line().to_string(), at.column().to_string()];
+    let place = [krate("CARGO_PKG_NAME"), krate("CARGO_PKG_VERSION"), krate("CARGO_CRATE_NAME"), at.file(), at.line().to_string(), at.column().to_string(), sql.value()];
     Queryable::new(module.to_string(), Some(sql.clone()), String::new(), &place)
 }
 
