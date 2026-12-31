@@ -6595,11 +6595,12 @@ fn named_as(mut ty: Type, type_oid: u32, registry: &TypeRegistry) -> Type {
     ty
 }
 
-/// Whether an array type's name is the one Postgres gives the arrays of a type: the type's own after a `_`, as
-/// `public._address` is of `public.address`.
+/// Whether an array type's name is the one Postgres gives the arrays of a type: the type's own after a `_`, in the
+/// same schema, as `public._address` is of `public.address`.
 fn names_array_of(array: &str, of: &str) -> bool {
-    let last = |name: &str| name.rsplit('.').next().unwrap_or(name).trim_matches('"').to_string();
-    last(array).strip_prefix('_') == Some(last(of).as_str())
+    let parts = |name: &str| name.rsplit_once('.').map_or((String::new(), name.to_string()), |(schema, name)| (schema.to_string(), name.to_string()));
+    let ((schema, array), (of_schema, of)) = (parts(array), parts(of));
+    schema == of_schema && array.trim_matches('"').strip_prefix('_') == Some(of.trim_matches('"'))
 }
 
 /// The row type a value of `ty` is of, or holds in an array or a range, as a cast names `ty`.
