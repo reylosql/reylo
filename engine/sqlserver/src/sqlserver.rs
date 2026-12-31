@@ -161,6 +161,13 @@ pub fn analyze(sql: &str, host: &Host, marked: &[String]) -> Lazy<Analysis> {
         let message = format!("SQL Server can't tell how many digits {written} has, and the result depends on it: {written} goes into a product or divides, and its type is also another value's, in isnull or lag, or its text is taken. Cast each use to the digits it has, as in {written}::decimal(12, 4).");
         return refuse(vec![Diagnostic { message, start: p.start, length: p.end - p.start, code: 6, server_code: None }]);
     }
+    let whole_number = |d: &Described| matches!(crate::types::base_name(&d.name).as_str(), "tinyint" | "smallint" | "int" | "bigint");
+    let guessed = rewritten.order.iter().zip(&deduced).find(|(name, d)| digits.guessed.contains(*name) && d.as_ref().is_some_and(whole_number));
+    if let Some(p) = guessed.and_then(|(name, _)| lexed.placeholders.iter().find(|p| p.name == *name)) {
+        let written = &sql[p.start..p.end];
+        let message = format!("SQL Server takes {written} for a whole number, from the arithmetic it is in, and isnull or lag gives its type to another value too, which would lose its decimals. Cast each use to the type it has, as in {written}::decimal(12, 4) or {written}::int.");
+        return refuse(vec![Diagnostic { message, start: p.start, length: p.end - p.start, code: 6, server_code: None }]);
+    }
     let declared = declarations(&deduced).map_or(Value::Null, Value::from);
     // The second round, asked at once: the statement's result, the probe of the columns its
     // computed columns read ([`crate::nulls`]), whose its subqueries' aggregates are
