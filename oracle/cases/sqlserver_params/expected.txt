@@ -37,3 +37,7 @@ repeated_variable_nullable.sql: many (name: nvarchar(≤100 units, UTF-16, ill-f
 repeated_widths.sql: one (x: bigint(-2147483648..2147483647)) -> { wide: bigint?, next: bigint? }
 repeated_widths_reversed.sql: one (x: int) -> { next: int?, wide: bigint? }
 top_param.sql: many (n: bigint) -> { id: int }
+whole_fallback.sql: many (price: unknown) -> {  } !! reylo6: SQL Server takes :price for a whole number, from the arithmetic it is in, and isnull or lag gives its type to another value too, which would lose its decimals. Cast each use to the type it has, as in :price::decimal(12, 4) or :price::int.
+whole_fallback_column.sql: many (price: unknown) -> {  } !! reylo6: SQL Server can't tell how many digits :price has, and the result depends on it: :price goes into a product or divides, and its type is also another value's, in isnull or lag, or its text is taken. Cast each use to the digits it has, as in :price::decimal(12, 4).
+whole_own.sql: many (qty: smallint, times: int) -> { order_id: bigint, qty: smallint, twice: int }
+whole_selector.sql: many (line: int) -> { order_id: bigint, line: decimal(16,4) }
