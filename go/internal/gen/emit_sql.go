@@ -118,7 +118,10 @@ func emitSQLPackage(p *pkg) ([]byte, error) {
 	fmt.Fprintf(&b, "%s %s. DO NOT EDIT.\n\npackage %s\n\nimport (\n", header, p.target, p.name)
 	b.WriteString(importLines(imports))
 	base := sqlBase
-	if p.dialect == "sqlserver" {
+	switch p.dialect {
+	case "mysql":
+		base = strings.Replace(base, "\tQueryContext(", "\tPrepareContext(ctx context.Context, query string) (*sql.Stmt, error)\n\tQueryContext(", 1)
+	case "sqlserver":
 		base = strings.ReplaceAll(base, "rows.Err()", "reyloEnded(rows)") + sqlEnded
 	}
 	b.WriteString(")\n\n" + base)

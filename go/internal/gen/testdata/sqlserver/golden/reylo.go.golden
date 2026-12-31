@@ -1087,6 +1087,18 @@ func reyloDocumentOf(b []byte) ([]byte, error) {
 	return bytes.TrimSpace(b), nil
 }
 
+// reyloFactor declares a decimal that makes a product, which SQL Server keeps few decimals of where its factors
+// have more than 38 digits between them: with 16 digits, or as many as the value has and one to spare.
+func reyloFactor(parameter string, v *string) reyloParam {
+	if v == nil {
+		return reyloParam{"decimal(16, 15)", nil}
+	}
+	before, after, _ := strings.Cut(strings.TrimLeft(strings.TrimSpace(*v), "+-"), ".")
+	whole, scale := len(strings.TrimLeft(before, "0")), len(strings.TrimRight(after, "0"))
+	scale = max(scale, 15-whole)
+	return reyloDecimal(parameter, fmt.Sprintf("decimal(%d, %d)", min(whole+1+scale, 38), scale), whole, scale, v)
+}
+
 // reyloHeld is a JSON parameter's text once its cast's schema takes it, or why it doesn't. A null stays one.
 func reyloHeld(schema func() *reyloSchema, arg any) any {
 	text, ok := arg.(string)

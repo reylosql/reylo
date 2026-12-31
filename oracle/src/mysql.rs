@@ -1084,7 +1084,7 @@ async fn check(server: &mut Server, state: &mut State<'_>, statements: &[(String
             let mut forms = vec![(text.clone(), "", false)];
             forms.extend(buffered(&text).map(|text| (text, "; through SQL_BUFFER_RESULT", false)));
             // And once as a driver that binds nothing sends it: each value a literal in the text.
-            let marks: Vec<(usize, usize)> = analysis["rewritten"]["spans"].as_array().map(|spans| spans.iter().filter_map(|s| Some((s[2].as_u64()? as usize, s[3].as_u64()? as usize))).collect()).unwrap_or_default();
+            let marks: Vec<(usize, usize)> = analysis["rewritten"]["tokens"].as_array().map(|tokens| tokens.iter().filter_map(|t| Some((t["start"].as_u64()? as usize, t["end"].as_u64()? as usize))).collect()).unwrap_or_default();
             if !params.is_empty() && marks.len() == order.len() {
                 forms.push((text.clone(), "; written into the text", true));
             }

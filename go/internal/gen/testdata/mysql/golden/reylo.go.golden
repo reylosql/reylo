@@ -33,6 +33,7 @@ import (
 // methods.
 type DBTX interface {
 	ExecContext(ctx context.Context, query string, args ...any) (sql.Result, error)
+	PrepareContext(ctx context.Context, query string) (*sql.Stmt, error)
 	QueryContext(ctx context.Context, query string, args ...any) (*sql.Rows, error)
 }
 
@@ -1111,6 +1112,30 @@ func reyloDocumentOf(b []byte) ([]byte, error) {
 		return nil, errors.New("reylo: the document isn't JSON")
 	}
 	return bytes.TrimSpace(b), nil
+}
+
+// reyloEachPrepared is reyloEach for a statement that is prepared first.
+func reyloEachPrepared[T any](ctx context.Context, db DBTX, query string, args []any, scan func(*sql.Rows) (T, error)) iter.Seq2[T, error] {
+	return func(yield func(T, error) bool) {
+		stmt, err := db.PrepareContext(ctx, query)
+		if err != nil {
+			var zero T
+			yield(zero, err)
+			return
+		}
+		defer stmt.Close()
+		reyloEach(ctx, reyloPrepared{db, stmt}, query, args, scan)(yield)
+	}
+}
+
+// reyloPrepared runs a statement in place of its text.
+type reyloPrepared struct {
+	DBTX
+	stmt *sql.Stmt
+}
+
+func (p reyloPrepared) QueryContext(ctx context.Context, _ string, args ...any) (*sql.Rows, error) {
+	return p.stmt.QueryContext(ctx, args...)
 }
 
 // reyloFill is a pointer to a list, an empty one where it points to nil, which is no null.

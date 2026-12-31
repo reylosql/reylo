@@ -153,6 +153,12 @@ export function handWritten(sql: string, dialect: Dialect, params?: readonly str
 /** Rows as plain objects, to compare with literals. */
 export const plain = (rows: readonly object[]) => [...rows].map((r) => ({ ...r }));
 
+/** What the server counts, read until it is `want`, for up to three seconds: a query it was told to stop, or a connection that closed, is still there for a moment. */
+export const until = async (count: () => Promise<number>, want: number): Promise<number> => {
+  for (let i = 0; i < 60 && (await count()) !== want; i++) await new Promise((resolve) => setTimeout(resolve, 50));
+  return count();
+};
+
 /** A database of a test's own on the test Postgres, its URL, and a postgres.js client of it with `setup` run first. */
 export async function postgresDatabase(prefix: string, setup?: string) {
   const postgres = driver("postgres");
