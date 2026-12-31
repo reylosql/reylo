@@ -1113,6 +1113,7 @@ mod tests {
         assert_eq!(text(ColumnType::Null, &ColumnData::DateTime2(None)), None);
     }
 
+    #[cfg(any(feature = "rust_decimal", feature = "bigdecimal"))]
     #[test]
     fn money_reads_to_the_last_digit_or_is_refused() {
         let read = |amount| exact(ColumnType::Money, &ColumnData::F64(Some(amount))).map(Option::unwrap).map_err(drop);
