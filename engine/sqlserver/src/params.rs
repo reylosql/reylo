@@ -450,7 +450,9 @@ pub fn digits(statements: Option<&[Statement]>, rewritten: &crate::lex::Rewritte
     let Some(statements) = statements else {
         return Digits { multiplied: rewritten.order.iter().cloned().collect(), kept: HashSet::new() };
     };
-    let mut flow = Flow { alone: alone_at(statements), ..Flow::default() };
+    // The rows an OUTPUT reads are the written table's, and no other's here.
+    let tables = ["inserted", "deleted"].map(|rows| (rows.to_string(), HashSet::new())).into();
+    let mut flow = Flow { alone: alone_at(statements), tables, ..Flow::default() };
     for statement in statements {
         let _ = statement.visit(&mut flow);
     }
@@ -486,7 +488,8 @@ struct Flow {
     passing: HashSet<String>,
 }
 
-/// A name in an expression, and whether a product there takes it.
+/// A name in an expression, and whether a product there takes it with another column, or it divides, so that
+/// the result has more room than its own.
 #[derive(Clone)]
 struct Part {
     name: Name,
@@ -495,7 +498,7 @@ struct Part {
 
 impl Flow {
     fn parts(&self, e: &Expr) -> Vec<Part> {
-        let mut parts = Parts { alone: &self.alone, products: 0, casts: 0, divisors: HashSet::new(), found: Vec::new() };
+        let mut parts = Parts { alone: &self.alone, products: 0, columns: 0, casts: 0, divisors: HashSet::new(), found: Vec::new() };
         let _ = e.visit(&mut parts);
         parts.found
     }
@@ -641,7 +644,9 @@ impl Visitor for Flow {
 /// The names in an expression, outside its casts, whose digits may be the result's.
 struct Parts<'a> {
     alone: &'a HashSet<Location>,
+    /// How many products are around what is visited, and how many columns the outermost has.
     products: usize,
+    columns: usize,
     casts: usize,
     /// Where each name in a divisor is.
     divisors: HashSet<Location>,
@@ -655,17 +660,18 @@ impl Visitor for Parts<'_> {
         use sqlparser::ast::BinaryOperator::{Divide, Multiply};
         self.casts += usize::from(cast(e).is_some());
         match e {
-            Expr::BinaryOp { op: Multiply, .. } => self.products += 1,
-            Expr::BinaryOp { op: Divide, right, .. } => {
-                let _ = sqlparser::ast::visit_expressions(right.as_ref(), |e| {
-                    self.divisors.extend(named(e).map(|(at, _)| at));
-                    ControlFlow::<()>::Continue(())
-                });
+            Expr::BinaryOp { op: Multiply, .. } => {
+                if self.products == 0 {
+                    self.columns = names_in(e).filter(|(at, (_, name))| !name.starts_with('@') && !self.alone.contains(at)).count();
+                }
+                self.products += 1;
             }
+            Expr::BinaryOp { op: Divide, right, .. } => self.divisors.extend(names_in(right).map(|(at, _)| at)),
             _ => {}
         }
-        if let Some(name) = named(e).filter(|name| self.casts == 0 && !stands_alone(name, self.alone)) {
-            self.found.push(Part { multiplied: self.products > 0 || self.divisors.contains(&name.0), name: name.1 });
+        if let Some((at, name)) = named(e).filter(|name| self.casts == 0 && !stands_alone(name, self.alone)) {
+            let others = self.columns.saturating_sub(usize::from(!name.1.starts_with('@')));
+            self.found.push(Part { multiplied: self.products > 0 && others > 0 || self.divisors.contains(&at), name });
         }
         ControlFlow::Continue(())
     }
@@ -675,6 +681,16 @@ impl Visitor for Parts<'_> {
         self.products -= usize::from(matches!(e, Expr::BinaryOp { op: sqlparser::ast::BinaryOperator::Multiply, .. }));
         ControlFlow::Continue(())
     }
+}
+
+/// Every name in an expression, and where it is.
+fn names_in(e: &Expr) -> impl Iterator<Item = (Location, Name)> {
+    let mut names = Vec::new();
+    let _ = sqlparser::ast::visit_expressions(e, |e| {
+        names.extend(named(e));
+        ControlFlow::<()>::Continue(())
+    });
+    names.into_iter()
 }
 
 /// Whether a parameter's value stands alone there. A column's is read for what it is made of all the same.
@@ -881,9 +897,11 @@ mod tests {
         assert_eq!(both("select isnull(s.p, a) * b, lag(case when b = 1 then :b end, 1, a) over (order by b) from t left join (select 7 as id, :a as p) s on s.id = t.id"), ("a".into(), "a b".into()));
         // A product has the other factor's room, but as much text as the value makes.
         assert_eq!(both("select isnull(a * (1 - :a), a), isnull(b / :b, a), isnull(p.x, a) from t cross join (select a * :c as x from t) p"), ("a b c".into(), String::new()));
+        assert_eq!(both("select isnull(s.p * 1.1, a), isnull(case when b = 1 then :b end * 2, a) from t left join (select :a as p) s on 1 = 1"), ("a b".into(), "a b".into()));
         assert_eq!(both("with p as (select a + :a as total, a * :b as net from t) select convert(varchar(12), total), total * 2, concat('$', p.net) from p"), ("a b".into(), "a b".into()));
         // A name with its table is that table's alone.
         assert_eq!(both("select isnull(s.price, t.price), t.price * t.qty from t left join (select :a as price) s on 1 = 1"), (String::new(), "a".into()));
+        assert_eq!(both("merge t using (select 1 as id, :a as price) s on s.id = t.id when matched then update set price = s.price output inserted.price * 2;"), (String::new(), String::new()));
         assert_eq!(both("with p as (select :a as x, :b as y) select q.x * t.y from p as q cross join t"), ("a".into(), String::new()));
         assert_eq!(both("select convert(varchar(12), a + :a), concat('$', a * :b), cast(cast(a * :c as decimal(9, 2)) as nvarchar(12)) from t"), ("b c".into(), "a b".into()));
     }
