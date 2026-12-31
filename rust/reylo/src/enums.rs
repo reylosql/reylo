@@ -12,7 +12,7 @@
 #[diagnostic::on_unimplemented(
     message = "`{Self}` is not one of Reylo's enums",
     label = "a database enum's value goes here",
-    note = "write `#[reylo::reflect(\"<schema>.<type>\")]` on `{Self}`, or name the column in a partial `pub struct Row {{ … }}` in the query's module, which matches the enum's variants by name"
+    note = "write `#[reylo::reflect(\"<schema>.<type>\")]` on `{Self}`; to read a column alone, name it in a partial `pub struct Row {{ … }}` in the query's module, which matches the enum's variants by name"
 )]
 pub trait Enum: Copy + 'static {
     /// Which enums a value casts into, as a type. For a Postgres enum type, [`EnumId`] of a hash of
@@ -53,6 +53,24 @@ pub trait Enum: Copy + 'static {
             None => unreachable!("the two enums' labels were compared when the crate compiled"),
         }
     }
+}
+
+/// The value a label names, as a request or a file holds it.
+#[doc(hidden)]
+pub fn read_label<'de, T: Enum, D: serde::Deserializer<'de>>(from: D) -> Result<T, D::Error> {
+    struct Labelled<T>(core::marker::PhantomData<T>);
+    impl<T: Enum> serde::de::Visitor<'_> for Labelled<T> {
+        type Value = T;
+
+        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+            write!(f, "one of {}", T::LABELS.join(", "))
+        }
+
+        fn visit_str<E: serde::de::Error>(self, label: &str) -> Result<T, E> {
+            T::from_label(label).ok_or_else(|| E::unknown_variant(label, T::LABELS))
+        }
+    }
+    from.deserialize_str(Labelled(core::marker::PhantomData))
 }
 
 /// A Postgres enum type, as a type: the hash of its name and its values, which [`Enum::Id`] names.

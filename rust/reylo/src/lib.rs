@@ -480,6 +480,7 @@ pub mod __private {
     pub use crate::BoxError;
     pub use futures_core::stream::BoxStream;
     pub use crate::document;
+    pub use crate::enums::read_label;
     pub use crate::list::{Binds, Clause, ClauseOf, ClauseText, Listed, Lists, Of, Starts, Statement};
     pub use crate::__reylo_queryable as queryable;
     #[cfg(not(feature = "macros"))]

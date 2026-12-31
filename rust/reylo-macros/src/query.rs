@@ -73,7 +73,7 @@ fn expand(sql: &LitStr, module: ItemMod, driver: Option<Driver>) -> TokenStream2
     }
 }
 
-/// What the module's own macros go by, where its statement returns a list.
+/// What the module's own macros go by.
 fn queryable(sql: &LitStr, module: &syn::Ident) -> Queryable {
     let at = module.span().unwrap();
     let krate = |name: &str| std::env::var(name).unwrap_or_default();

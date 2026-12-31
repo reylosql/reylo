@@ -2766,6 +2766,11 @@ pub fn enum_tokens(ident: &Ident, type_name: &str, values: &[String], more: Toke
                 serializer.serialize_str(::reylo::Enum::label(*self))
             }
         }
+        impl<'de> ::reylo::serde::Deserialize<'de> for #ident {
+            fn deserialize<D: ::reylo::serde::Deserializer<'de>>(deserializer: D) -> ::core::result::Result<Self, D::Error> {
+                ::reylo::__private::read_label(deserializer)
+            }
+        }
         #more
     )
 }

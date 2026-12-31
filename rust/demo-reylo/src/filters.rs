@@ -94,6 +94,12 @@ pub async fn run(pool: &sqlx::PgPool) -> Result<(), sqlx::Error> {
     let moods = vec![posts::Mood::Ok];
     assert_eq!(posts::filter!("mood = any(:moods)").count().run(pool).await?, 2);
 
+    // As a request holds them, and nothing its column doesn't list.
+    let statuses: Vec<posts::Status> = serde_json::from_str(r#"["draft", "published"]"#).expect("statuses");
+    assert_eq!(posts::filter!("status = any(:statuses)").count().run(pool).await?, 2);
+    let unknown = serde_json::from_str::<posts::Status>(r#""gone""#).unwrap_err().to_string();
+    assert!(unknown.starts_with("unknown variant `gone`, expected `draft` or `published`"), "{unknown}");
+
     // Sorted twice, by the second where the first is the same.
     let sorted = posts::order_by!("status");
     let page = posts::order_by!(sorted, "id").limit(1).offset(1);

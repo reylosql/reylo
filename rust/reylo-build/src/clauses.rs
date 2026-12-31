@@ -49,6 +49,12 @@ impl Queryable {
         let id = enum_hash(&name, at);
         Queryable { name, statement, file, id }
     }
+
+    /// The macros of a query a clause can't go around, each an error that says `why`.
+    pub(crate) fn refused(&self, why: &str) -> TokenStream {
+        let name = &self.name;
+        quote!(::reylo::__private::queryable!($ [#name #why]);)
+    }
 }
 
 /// A clause as the database checks it.
@@ -310,7 +316,7 @@ impl Module<'_> {
         let (driver, on) = on(dialect, driver);
         let params = fields.iter().map(|(field, _)| field);
         if let Some(why) = refusal(name, dialect, analysis, self.columns) {
-            return quote!(::reylo::__private::queryable!($ [#name #why]););
+            return query.refused(&why);
         }
         let statement_text = query.statement.as_ref().map(|statement| quote!(#statement));
         let macros = quote!(::reylo::__private::queryable!($ [#name #id #written #driver #file (#statement_text) (#(#params)*)]););

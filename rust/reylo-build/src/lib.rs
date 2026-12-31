@@ -203,7 +203,7 @@ pub struct Overrides {
     pub params: Option<Partial>,
     /// The names of the crate's own items in the module, which the generated ones leave to them.
     pub taken: BTreeSet<String>,
-    /// What the module's own macros go by, where its statement returns a list.
+    /// What the module's own macros go by.
     pub queryable: Option<clauses::Queryable>,
 }
 
@@ -450,7 +450,8 @@ fn arguments(args: &Arguments, params: &[Param], positional: bool, span: Span) -
             fields.push((field, quote!(#arg)));
         } else {
             let syn::Expr::Assign(a) = arg else {
-                return Err(syn::Error::new_spanned(arg, "the statement uses named parameters: pass `id = value` for `:id`, or omit the argument to use the local `id`"));
+                let name = params.first().map_or("id", |param| param.name.as_str());
+                return Err(syn::Error::new_spanned(arg, format!("the statement uses named parameters: pass `{name} = value` for `:{name}`, or omit the argument to use the local `{name}`")));
             };
             let field = match &*a.left {
                 syn::Expr::Path(p) if p.qself.is_none() => p.path.get_ident(),
@@ -916,8 +917,17 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
     let vector_binds = vector_binds.then(|| vector_bind_items(halfvec_binds));
     let vector_wire = finished.vector_wire.then(|| vector_wire_items(finished.halfvec_wire, features.nested_arrays));
     let declared_items = (!declared.is_empty()).then(declared_items);
-    let list = matches!(target, Target::Module | Target::Shared) && !columns.is_empty() && !matches!(cardinality, Some("one" | "at_most_one"));
-    let queryable = overrides.queryable.as_ref().filter(|_| list).map(|query| {
+    // What it returns, for one that returns no list.
+    let single = match cardinality {
+        _ if columns.is_empty() => Some("no rows"),
+        Some("one") => Some("one row"),
+        Some("at_most_one") => Some("one row at most"),
+        _ => None,
+    };
+    let queryable = overrides.queryable.as_ref().map(|query| {
+        if let Some(rows) = single {
+            return query.refused(&format!("it returns {rows}, so run it as {}::Query", query.name));
+        }
         let source = analysis["source"].as_str().map_or_else(String::new, |source| format!(" {}", sqlcommenter::comment(source)));
         let names_list = !overrides.taken.contains("List") && !finished.has("List");
         clauses::Module { query, values: bound, analysis, columns: &columns, fields: &declared_fields, statement: &statement, source, names_list }.items()

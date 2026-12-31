@@ -39,6 +39,9 @@ const cases: Record<string, Case[]> = {
     ["let _ = posts::query!(author = 1, user_id = 1);", "posts::query! takes author: its statement has no :user_id", "user_id"],
     ['let _ = posts::query!(author = "1");', "mismatched types", '"1"'],
     ['let _ = posts::query!("id = 1");', "name each value, as posts::query!(author = …)", '"id = 1"'],
+    ["let _ = one::query!(id = 1);", "one can't be filtered: it returns one row at most, so run it as one::Query", "one::query!(id = 1)"],
+    ['let gone = 1; let _ = gone::filter!("id = 1");', "gone can't be filtered: it returns no rows, so run it as gone::Query", '"id = 1"'],
+    ['let posts = posts::query!(author = 1); let title = "x"; let _ = posts::filter!("title = :title", title);', "pass `title = value` for `:title`", "title"],
     ["let _ = sorted::query!();", "its statement ends with an order by, which a query around it need not keep, so leave that out and sort with sorted::order_by!", "sorted::query!()"],
     ["let _ = paged::query!();", "its statement ends with a page of its own, so leave that out and page with .limit() and .offset()", "paged::query!()"],
     ["let _ = locked::query!();", "its statement locks the rows it reads", "locked::query!()"],
@@ -69,6 +72,10 @@ mod sorted {}
 mod paged {}
 #[reylo::sql("select id, title from posts for update")]
 mod locked {}
+#[reylo::sql("select id, title from posts where id = :id")]
+mod one {}
+#[reylo::sql("delete from posts where id = :id")]
+mod gone {}
 #[reylo::sql("with gone as (delete from posts returning id) select id from gone")]
 mod wrote {}`,
   "demo-mysql": `

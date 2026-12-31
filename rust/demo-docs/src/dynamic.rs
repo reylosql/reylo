@@ -2,8 +2,17 @@
 
 use sqlx::PgPool;
 
-#[reylo::sql("select id, title, published_at from posts where user_id = :user_id")]
+#[reylo::sql("
+    select id, title, status, published_at from posts
+    where user_id = :user_id
+")]
 pub mod posts {}
+
+#[derive(serde::Deserialize)]
+pub struct Search {
+    pub term: Option<String>,
+    pub statuses: Vec<posts::Status>,
+}
 
 pub enum Sort { Title, Newest }
 
@@ -31,9 +40,16 @@ pub async fn run(pool: &PgPool) -> Result<(), sqlx::Error> {
         let everything = posts.run(pool).await?; // still unfiltered
         assert_eq!((drafts.count().run(pool).await? + published(&posts).count().run(pool).await?, everything.len()), (total, rows.len()));
 
+        posts = posts::filter!("id = any(:ids)", ids = vec![1, 2, 3]);
+        assert_eq!(posts.count().run(pool).await?, total);
+
         let untitled = posts::filter!(drafts, "title = ''");
         assert!(untitled.run(pool).await?.is_empty());
         println!("dynamic     {total} {}", drafts.sql());
     }
+    let Search { term, statuses } = reylo::serde_json::from_str(r#"{"term": "h%", "statuses": ["draft"]}"#).expect("a search");
+    let posts = posts::query!(user_id = 1);
+    let posts = posts::filter!("title like :term and status = any(:statuses)", term = term.expect("a term"));
+    assert_eq!(posts.run(pool).await?[0].title, "hello");
     Ok(())
 }
