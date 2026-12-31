@@ -113,8 +113,8 @@ pub enum Declared {
     Moment { name: &'static str, kept: bool },
     /// A decimal of so many digits before its point and after it, by its type's name with them.
     Decimal { name: &'static str, whole: u32, scale: u32, kept: bool },
-    /// A decimal in arithmetic, declared by its own digits: SQL Server describes one as a `numeric(38, 19)`, whose
-    /// products keep as few as 6 digits after the point.
+    /// A decimal that is a factor of a product, declared by its own digits: SQL Server describes one as a
+    /// `numeric(38, 19)`, whose products keep as few as 6 digits after the point.
     Number,
     /// Bytes of at most so many, 0 for no bound: any past it are refused where `kept`.
     Bytes { most: u32, kept: bool },
@@ -337,11 +337,11 @@ fn decimal<'a>(name: &'static str, whole: u32, scale: u32, digits: String) -> Se
     (ty, ColumnData::String(Some(digits.into())))
 }
 
-/// A decimal in arithmetic. Of 17 digits, a product is exact and a quotient keeps 15 after its point: SQL Server
-/// gives each as many as its operands' types leave of 38.
+/// A factor of a product. SQL Server gives a result as many digits as its operands' types leave of 38, so that with
+/// one of 16 a product of an amount and a count is exact, and so is one with a rate that is a quotient itself.
 fn number<'a>(digits: String) -> Sending<'a> {
     let (before, after) = digits_of_text(&digits);
-    let precision = (before + after + 1).clamp(17, 38);
+    let precision = (before + after + 1).clamp(16, 38);
     let scale = after.max(precision.saturating_sub(before + 1));
     (format!("decimal({precision}, {scale})").into(), ColumnData::String(Some(digits.into())))
 }
@@ -1027,9 +1027,9 @@ mod tests {
     }
 
     #[test]
-    fn a_decimal_in_arithmetic_is_declared_by_its_digits() {
+    fn a_factor_is_declared_by_its_digits() {
         let of = |digits: &str| declared(Declared::Number, Value::Decimal(digits.into()));
-        assert_eq!(["1.08347", "100", "-0.050", "0", "12345678901234567890.5"].map(of), ["decimal(17, 15)", "decimal(17, 13)", "decimal(17, 16)", "decimal(17, 16)", "decimal(22, 1)"]);
+        assert_eq!(["1.08347", "100", "-0.0725", "0", "12345678901234567890.5"].map(of), ["decimal(16, 14)", "decimal(16, 12)", "decimal(16, 15)", "decimal(16, 15)", "decimal(22, 1)"]);
         assert_eq!([format!("0.{}1", "0".repeat(37)), "9".repeat(38)].map(|digits| of(&digits)), ["decimal(38, 38)", "decimal(38, 0)"]);
     }
 
