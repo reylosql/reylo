@@ -516,6 +516,11 @@ jobs:
         run: |
           node rust/matrix/matrix.ts postgres
           node rust/matrix/matrix.ts postgres --chrono --sqlx 0.8
+      - if: matrix.database == 'postgres'
+        name: Send Postgres's values through tokio-postgres
+        run: |
+          node rust/matrix/matrix.ts postgres --tokio-postgres
+          node rust/matrix/matrix.ts postgres --tokio-postgres --chrono
       - if: matrix.database == 'sqlserver'
         name: Send SQL Server's values through tiberius
         env:

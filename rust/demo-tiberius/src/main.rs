@@ -45,8 +45,11 @@ mod touch {}
 #[sql("insert into users (name, email) values (@name, @email); select cast(scope_identity() as int) as id")]
 mod added_id {}
 
-/// A rate in arithmetic, whose digits a product and a quotient keep.
-#[sql("select cast(round(cast(@amount as decimal(18, 2)) * @rate, 2) as decimal(18, 2)) as total, @part / 3.0 as third")]
+/// A rate, whose digits a product keeps.
+#[sql(
+    "select cast(round(cast(@amount as decimal(18, 2)) * @rate, 2) as decimal(18, 2)) as one, cast(round(cast(@qty as int) * cast(@amount as decimal(18, 2)) * @rate, 2) as decimal(18, 2)) as each,
+            cast(round(cast(@amount as decimal(18, 2)) * (@apr / 12.0), 2) as decimal(18, 2)) as month"
+)]
 mod taxed {}
 
 /// Casts that hold less than a value may have.
@@ -117,11 +120,13 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     let refused = kept::Query { at: date(2026, 10, 20).at(0, 0, 0, 0), total: decimal("1.505"), old: date(2026, 10, 20).at(0, 0, 0, 0) }.run(&mut client).await.unwrap_err();
     assert_eq!(refused.to_string(), "the parameter total: it keeps 2 digits after the point, so 1.505 would be rounded");
 
-    for (amount, rate, total) in [("146.34", "1.08347", "158.55"), ("488.53", "0.92415", "451.47")] {
-        let taxed = taxed::Query { amount: decimal(amount), rate: decimal(rate), part: decimal("1") }.run(&mut client).await?;
-        assert_eq!(taxed.total, Some(decimal(total)), "{amount} * {rate}");
-        assert!(taxed.third.expect("a third").to_string().starts_with("0.333333333333333"), "{:?}", taxed.third);
+    // Products just under half a cent, which SQL Server's own type for a rate rounds up.
+    for (qty, amount, rate, one, each) in [(1, "146.34", "1.08347", "158.55", "158.55"), (1, "488.53", "0.92415", "451.47", "451.47"), (6, "146.34", "1.06949", "156.51", "939.05")] {
+        let taxed = taxed::Query { amount: decimal(amount), rate: decimal(rate), qty, apr: decimal("0") }.run(&mut client).await?;
+        assert_eq!((taxed.one, taxed.each), (Some(decimal(one)), Some(decimal(each))), "{qty} * {amount} * {rate}");
     }
+    let month = taxed::Query { amount: decimal("1234567.89"), rate: decimal("1"), qty: 1, apr: decimal("0.05") }.run(&mut client).await?.month;
+    assert_eq!(month, Some(decimal("5144.03")));
 
     // Writes, in a transaction the app begins and ends.
     client.simple_query("begin transaction").await?.into_results().await?;

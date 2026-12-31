@@ -31,6 +31,8 @@ done
 shop="$(mktemp -d)/shop.db"
 python3 -c 'import sqlite3, sys; sqlite3.connect(sys.argv[1]).executescript(open("shop/schema.sql").read())' "$shop"
 generate shop "sqlite:$shop"
+# Its tests make the same schema in memory.
+python3 -c 'import sys; sys.exit(open("shop/schema.sql").read().strip() not in open("shop/shop_tests.blood").read() and "shop_tests.blood holds another schema than schema.sql")'
 
 # lock [--check]: the package's lock, written anew, which --check holds to the one committed.
 lock() {

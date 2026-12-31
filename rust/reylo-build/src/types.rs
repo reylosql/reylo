@@ -870,6 +870,8 @@ impl Types {
         let leaf = match (at, leaf) {
             (Use::Param, Leaf::Plain) if self.dialect == Dialect::Postgres && !self.on_tokio() && t.label.as_deref() == Some("cidr") => Leaf::Declared(quote!(::reylo::__private::PgCidr)),
             (Use::Param | Use::StructField, Leaf::Exact) => Leaf::Plain,
+            // Which holds sqlx's own decoders to the value. Reylo reads every value itself on tokio-postgres.
+            (_, Leaf::Exact) if self.on_tokio() => Leaf::Plain,
             (_, other) => other,
         };
         Ok(Shape::Leaf { ty, leaf, enumeration: None })
@@ -2378,12 +2380,12 @@ impl Types {
             }
             let (inner, null) = self.schema_parts(property, &label.inside(key))?.unwrap_or_else(|| (quote!(::reylo::serde_json::Value), false));
             let docs = names::docs(property.get("description").and_then(|d| d.as_str()));
+            let ty = if null { quote!(::core::option::Option<#inner>) } else { inner };
             fields.push(if required.contains(key.as_str()) {
-                let ty = if null { quote!(::core::option::Option<#inner>) } else { inner };
                 quote!(#docs #[serde(rename = #key)] pub #field: #ty)
             } else {
-                // A key the object may leave out reads as None, and None leaves it out.
-                quote!(#docs #[serde(rename = #key, default, skip_serializing_if = "::core::option::Option::is_none")] pub #field: ::core::option::Option<#inner>)
+                // A key the object may leave out reads as None, and None leaves it out. One that is null is there.
+                quote!(#docs #[serde(rename = #key, default, deserialize_with = "::reylo::__private::given", skip_serializing_if = "::core::option::Option::is_none")] pub #field: ::core::option::Option<#ty>)
             });
         }
         if !closed {
@@ -3045,8 +3047,8 @@ mod tests {
         let (_, items) = checked(json!({ "type": "object", "properties": { "last4": { "type": "null" }, "gone": { "type": "array", "items": { "type": "null" } } }, "required": ["last4", "gone"], "additionalProperties": false }));
         assert!(items[0].contains("#[serde(rename=\"last4\")]publast4:::reylo::serde_json::Value"), "{}", items[0]);
         assert!(items[0].contains("pubgone:::std::vec::Vec<::reylo::serde_json::Value>"), "{}", items[0]);
-        // Left out, or null: the one Option either way.
-        assert!(item.contains("#[serde(rename=\"tab-width\",default,skip_serializing_if=\"::core::option::Option::is_none\")]pubtab_width:::core::option::Option<i64>"), "{item}");
+        // Left out is the outer Option, and null the inner one.
+        assert!(item.contains("#[serde(rename=\"tab-width\",default,deserialize_with=\"::reylo::__private::given\",skip_serializing_if=\"::core::option::Option::is_none\")]pubtab_width:::core::option::Option<::core::option::Option<i64>>"), "{item}");
         assert!(!item.contains("additional_properties"), "{item}");
     }
 

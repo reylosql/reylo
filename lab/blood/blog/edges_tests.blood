@@ -358,3 +358,20 @@ test "a row's member is refused or cut where its type would round it" {
         }
     }
 }
+
+test "a null in a row is stored as one, whatever the column's default" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
+        let pool = sql.pg.Pool.open_url(url()?)?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            sql.exec_script("delete from tasks")?
+            let bare = blog.queries.add_task(row: .{ id: 1, title: .None, priority: .None })?
+            // Only a member written `title?` takes the default.
+            assert bare.title == "untitled" && bare.priority is .None
+            assert blog.queries.add_task(row: .{ id: 2, title: .Some("b"), priority: .Some(4) })?.priority == .Some(4)
+            // Two queries list one column's values in another order.
+            let .Some(second) = blog.queries.task_urgency(id: 2)? else { assert false; return }
+            assert [task.urgency for task in blog.queries.low_tasks(most: 4)?] == [second.urgency]
+        }
+    }
+}

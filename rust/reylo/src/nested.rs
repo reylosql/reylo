@@ -44,8 +44,8 @@ pub fn nest<T, U>(list: Vec<Nested<T>>, to: &mut impl FnMut(T) -> U) -> Vec<Nest
 
 /// [`nest`], of values borrowed.
 #[doc(hidden)]
-pub fn nest_ref<T, U>(list: &[Nested<T>], to: &mut impl FnMut(&T) -> U) -> Vec<Nested<U>> {
-    let one = |value: &_| match value {
+pub fn nest_ref<'a, T, U>(list: &'a [Nested<T>], to: &mut impl FnMut(&'a T) -> U) -> Vec<Nested<U>> {
+    let one = |value: &'a _| match value {
         Nested::List(list) => Nested::List(nest_ref(list, to)),
         Nested::Item(value) => Nested::Item(to(value)),
     };

@@ -35,6 +35,11 @@ mod maybe {}
 mod nothing {}
 #[reylo::sql(r#"select :p::jsonb('{"type":"object","properties":{"n":{"type":"integer"}}}')::text as p"#)]
 mod open {}
+// Keys that may be left out: one that may be null too, one that may not, and one of any JSON.
+#[reylo::sql(r#"select :p::jsonb('{"type":"object","properties":{"bio":{"type":["string","null"]},"name":{"type":"string"},"any":{}},"additionalProperties":false}')::text as p"#)]
+mod edit {}
+#[reylo::sql("select case when :noted::bool then jsonb_build_object('id', u.id, 'note', u.nickname) else jsonb_build_object('id', u.id) end as p from users u where u.id = :id")]
+mod noted {}
 #[reylo::sql(r#"select r.m::text as p from :rows::rows(m jsonb('{"type":"array","items":{"type":"number"}}') not null) as r"#)]
 mod lists {}
 #[reylo::sql("select :p::jsonb::text as p")]
@@ -78,6 +83,22 @@ pub async fn held(pool: &sqlx::PgPool) {
     holds!(own(json!({ "id": 1, "m": { "n": "x" } })), pool, text, "m of row 1 at /n must be number, got a string");
     holds!(own(json!({ "id": 1 })), pool, text, "row 1 has no m, which is declared `not null`");
     holds!(own(json!({ "id": 1, "m": { "n": 1 }, "k": 1 })), pool, text, r#"row 1 has "k", which the column list doesn't name"#);
+    // A key left out isn't a null.
+    let edit = |bio: Option<Option<&str>>, name: Option<&str>, any| J(edit::P { bio: bio.map(|b| b.map(Into::into)), name: name.map(Into::into), any });
+    holds!(edit::Query { p: edit(None, None, None) }, pool, |r| r.p, "{}");
+    holds!(edit::Query { p: edit(Some(None), None, Some(json!(null))) }, pool, |r| r.p, r#"{"any": null, "bio": null}"#);
+    holds!(edit::Query { p: edit(Some(Some("x")), Some("y"), Some(json!(1))) }, pool, |r| r.p, r#"{"any": 1, "bio": "x", "name": "y"}"#);
+    for (text, bio) in [("{}", None), (r#"{"any":null,"bio":null}"#, Some(None)), (r#"{"any":1,"bio":"x"}"#, Some(Some("x")))] {
+        let read: edit::P = serde_json::from_str(text).unwrap();
+        assert_eq!(read.bio.as_ref().map(|b| b.as_deref()), bio);
+        assert_eq!(serde_json::to_value(&read).unwrap(), serde_json::from_str::<serde_json::Value>(text).unwrap());
+    }
+    assert!(serde_json::from_str::<edit::P>(r#"{"name":null}"#).is_err());
+    for (noted, id, want) in [(true, 1, json!({ "id": 1, "note": "countess" })), (true, 2, json!({ "id": 2, "note": null })), (false, 2, json!({ "id": 2 }))] {
+        let read = noted::Query { noted, id }.run(pool).await.unwrap().unwrap().p.0;
+        let known: &Option<Option<String>> = &read.note;
+        assert_eq!((known.is_some(), serde_json::to_value(&read).unwrap()), (noted, want));
+    }
     // What a type holds by itself, and what it doesn't.
     holds!(maybe::Query { p: J(Some(f64::NAN)) }, pool, |r| r.p, "JSON has no number for NaN");
     holds!(maybe::Query { p: J(None) }, pool, |r| r.p, "null");

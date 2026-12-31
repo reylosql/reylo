@@ -40,12 +40,10 @@ impl Types {
                 let kept = kept.is_some() && name != "date";
                 quote!(#of::Moment { name: #name, kept: #kept })
             }
+            // A factor of a product, whose digits SQL Server would keep too few of in any one type.
+            (Kind::Decimal(d), _) if d.precision.is_none() => quote!(#of::Number),
             (Kind::Decimal(d), _) => {
                 let (Some(precision), Some(scale)) = (d.precision, d.max_scale.and_then(|scale| u32::try_from(scale).ok())) else { return Err(self.undeclared(param)) };
-                // What SQL Server describes a number in arithmetic as, whatever stands beside it.
-                if (precision, scale) == (38, 19) && !cast {
-                    return Ok(quote!(#of::Number));
-                }
                 let money = matches!(name, "money" | "smallmoney");
                 let name = if money { name.to_string() } else { format!("{name}({precision}, {scale})") };
                 // Money holds only part of the numbers with as many digits as its largest.

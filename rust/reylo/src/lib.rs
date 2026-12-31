@@ -445,7 +445,7 @@ pub mod __private {
     pub use crate::document;
     pub use crate::fit::{fit_member, fit_param, Fit, Fitted, Limit};
     pub use crate::json_schema::{checked, written, Checked, JsonSchema};
-    pub use crate::structured::{held_rows, json_member, json_rest, json_text, mysql_wire, Form, pg_f32_vector, pg_json_array_wire, pg_wire, set_of_labels, sqlite_wire, JsonText, MysqlWire, PgJsonArray, PgWire, Rule, SetText, SqliteWire, Wire};
+    pub use crate::structured::{given, held_rows, json_member, json_rest, json_text, mysql_wire, Form, pg_f32_vector, pg_json_array_wire, pg_wire, set_of_labels, sqlite_wire, JsonText, MysqlWire, PgJsonArray, PgWire, Rule, SetText, SqliteWire, Wire};
     #[cfg(feature = "_sqlx")]
     pub use crate::structured::Insert;
     pub use crate::nested::{even, nest, nest_ref, whole_arrays};
