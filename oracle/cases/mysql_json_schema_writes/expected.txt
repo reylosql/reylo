@@ -3,8 +3,10 @@ both_checks.sql: none (details: json { status: 'open' | 'shipped', n?: integer, 
 cut_short.sql: none (maybe: json) -> {  }
 edited.sql: none (n: json, id: int) -> {  }
 element.sql: many () -> { id: int, first_tag: json string?, last_tag: text?, before_it: json string?, itself: json? }
+listed_names.sql: many () -> { doc: json { name: string, email: any, zip?: any }, email: json, zip: json? }
+listed_names_written.sql: none (doc: json { name: string, email: any, zip?: any }) -> {  }
 no_check.sql: none (details: json?) -> {  }
-no_value.sql: many (doc: unknown, id: unknown) -> {  } !! reylo3: The parameter :doc is written to orders.details and lists.tags, and no value passes all their checks: write each from a parameter of its own.
+no_value.sql: many (doc: unknown, id: unknown) -> {  } !! reylo3: The parameter :doc is written to orders.details and lists.tags, and no JSON value passes all their checks: write each from a parameter of its own.
 not_enforced.sql: none (loose: json?) -> {  }
 own_schema.sql: none (details: json { status: 'open', *: any }) -> {  }
 replaced.sql: none (id: int, details: json { status: 'open' | 'shipped', n?: integer, *: any }) -> {  }

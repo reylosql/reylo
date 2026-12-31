@@ -837,9 +837,9 @@ fn json_compact(e: &Expr) -> Option<&Expr> {
 }
 
 /// The parameter an expression is, whole and as it is given: bare, or under a cast to JSON.
-fn document(e: &Expr, names: &Names) -> Option<String> {
+fn as_json(e: &Expr, names: &Names) -> Option<String> {
     match e {
-        Expr::Nested(inner) | Expr::Cast { expr: inner, data_type: ast::DataType::JSON, .. } | Expr::Convert { expr: inner, data_type: Some(ast::DataType::JSON), .. } => document(inner, names),
+        Expr::Nested(inner) | Expr::Cast { expr: inner, data_type: ast::DataType::JSON, .. } | Expr::Convert { expr: inner, data_type: Some(ast::DataType::JSON), .. } => as_json(inner, names),
         _ => bare(e, names),
     }
 }
@@ -881,7 +881,7 @@ fn filled(statement: &Statement, names: &Names, fill: Fill) -> Vec<(String, Stri
     let statement = crate::mysql::write(statement).unwrap_or(statement);
     let direct = |e: &Expr, names: &Names| match fill {
         Fill::Bare => bare(e, names),
-        Fill::Document => document(e, names),
+        Fill::Document => as_json(e, names),
         Fill::Typed | Fill::Written => direct(e, names),
     };
     let mut out = Vec::new();

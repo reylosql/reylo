@@ -123,6 +123,10 @@ func mysqlRun(t *testing.T, dsn string) {
 	} else if n, err := (mysqldb.InsertEventsQuery{Events: []mysqldb.InsertEventsEvent{{Payload: e.Payload}}}).Run(ctx, db); err != nil || n != 1 {
 		t.Fatalf("insert events: %d %v", n, err)
 	}
+	// The column's CHECK types a member that writes no schema of its own.
+	if n, err := (mysqldb.InsertEventsCheckedQuery{Events: []mysqldb.InsertEventsCheckedEvent{{Payload: doc}}}).Run(ctx, db); err != nil || n != 1 {
+		t.Fatalf("insert events by the column's schema: %d %v", n, err)
+	}
 	// A key with a field of its own is given there or nowhere, whether or not the field is set.
 	twice := mysqldb.InsertEventsEvent{}
 	twice.Payload.Kind, twice.Payload.AdditionalProperties = mysqldb.EventPayloadKindKey, map[string]json.RawMessage{"x": json.RawMessage(`"seven"`)}
@@ -130,7 +134,7 @@ func mysqlRun(t *testing.T, dsn string) {
 		t.Fatalf("a key given beside its field: %v", err)
 	}
 	var same bool
-	if err := db.QueryRowContext(ctx, "select a.payload = b.payload and a.payload = c.payload from events a, events b, events c where a.id = 1 and b.id = 2 and c.id = 3").Scan(&same); err != nil || !same {
+	if err := db.QueryRowContext(ctx, "select a.payload = b.payload and a.payload = c.payload and a.payload = d.payload from events a, events b, events c, events d where a.id = 1 and b.id = 2 and c.id = 3 and d.id = 4").Scan(&same); err != nil || !same {
 		t.Fatalf("written back as %s (%v)", doc, err)
 	}
 	// A date given in a zone east of UTC is its own day, not UTC's.

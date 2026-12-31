@@ -57,6 +57,9 @@ mod get_prefs {}
 #[reylo::sql("update settings set prefs = :prefs where user_id = :id")]
 mod set_prefs {}
 
+#[reylo::sql("insert into settings :given::rows(user_id bigint unsigned not null, prefs json not null) on duplicate key update prefs = given.prefs")]
+mod put_settings {}
+
 /// A parameter written twice, bound at each `?`.
 #[reylo::sql("select p.title from posts p join users u on u.id = p.author_id where p.author_id = :author and u.id = :author order by p.id")]
 mod author_posts {}
@@ -309,6 +312,11 @@ async fn main() -> Result<(), sqlx::Error> {
     assert_eq!(set_prefs::Query { prefs: reylo::sqlx::types::Json(prefs), id: 2 }.run(&mut *tx).await?, 1);
     let written = get_prefs::Query { id: 2 }.run(&mut *tx).await?.expect("bob").prefs.0;
     assert_eq!((written.theme.as_str(), written.font_size, written.tabs, written.accent), ("dark", 16, None, Some(None)));
+    // And as a row's member.
+    let prefs = put_settings::Prefs { theme: "light".into(), font_size: 9, tabs: Some(vec!["b".into()]), accent: None };
+    put_settings::Query { given: vec![put_settings::Given { user_id: 2, prefs }] }.run(&mut *tx).await?;
+    let written = get_prefs::Query { id: 2 }.run(&mut *tx).await?.expect("bob").prefs.0;
+    assert_eq!((written.theme.as_str(), written.font_size, written.tabs, written.accent), ("light", 9, Some(vec!["b".to_string()]), None));
     tx.rollback().await?;
 
     // A JSON parameter is held to the schema in its cast before it is sent.

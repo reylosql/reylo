@@ -98,6 +98,9 @@ pub struct Validator {
     /// Whether it resolves only a JSON Pointer into the root (`#/…`), and a reference by an
     /// identifier or an anchor admits anything (gavinwahl's postgres-json-schema).
     pub pointer_refs_only: bool,
+    /// Whether a name `required` or `dependencies` lists is a property of its own, which holds any value
+    /// where `properties` doesn't name it, whatever `additionalProperties` says (RapidJSON's).
+    pub listed_names: bool,
 }
 
 /// A validator that applies its draft as the specification says, from which each profile below
@@ -111,6 +114,7 @@ const SPEC: Validator = Validator {
     tuples: true,
     patterns: true,
     pointer_refs_only: false,
+    listed_names: false,
 };
 
 impl Validator {
@@ -138,9 +142,10 @@ impl Validator {
 pub const REYLO: Validator = Validator { fallback: &[Draft::Twenty], ..SPEC };
 
 /// MySQL's `JSON_SCHEMA_VALID` (8.0.17 and later): RapidJSON's draft 4 validator, whatever `$schema`
-/// says. It leaves a pointer with a `$` in it unresolved, and reads a root `openapi` or `swagger`
-/// key as OpenAPI (measured on 8.0.46, 8.4.11, 9.7.2 and 26.7.0: `wiki/json-schema-checks/mysql/`).
-pub const MYSQL: Validator = Validator { fallback: &[Draft::Four], dollar_pointers: false, openapi_roots: true, ..SPEC };
+/// says. It leaves a pointer with a `$` in it unresolved, reads a root `openapi` or `swagger` key as
+/// OpenAPI, and exempts the names `required` and `dependencies` list from `additionalProperties`
+/// (measured on 8.0.46, 8.4.11, 9.7.2 and 26.7.0: `wiki/json-schema-checks/mysql/`).
+pub const MYSQL: Validator = Validator { fallback: &[Draft::Four], dollar_pointers: false, openapi_roots: true, listed_names: true, ..SPEC };
 
 /// The `$schema` values the Rust `jsonschema` crate recognizes without its 2019-09 and 2020-12
 /// features: draft 4, 6 and 7 exactly as their meta-schemas name themselves.
@@ -1219,10 +1224,21 @@ impl<'a> Reader<'a> {
             let ty = self.read(s, base, depth + 1);
             props.push(Prop { name: name.clone(), ty, required: names.contains(name.as_str()) });
         }
+        let declared = |name: &str| properties.is_some_and(|p| p.contains_key(name));
+        let unnamed = if self.validator.listed_names { Ty::any() } else { rest.clone() };
         for name in required {
-            if !properties.is_some_and(|p| p.contains_key(name)) {
+            if !declared(name) {
                 spend(text_steps(name));
-                props.push(Prop { name: name.to_string(), ty: rest.clone(), required: true });
+                props.push(Prop { name: name.to_string(), ty: unnamed.clone(), required: true });
+            }
+        }
+        let dependencies = map.get("dependencies").and_then(Value::as_object).filter(|_| self.validator.listed_names);
+        for (name, needed) in dependencies.into_iter().flatten() {
+            for name in std::iter::once(name.as_str()).chain(needed.as_array().into_iter().flatten().filter_map(Value::as_str)) {
+                if names.insert(name) && !declared(name) {
+                    spend(text_steps(name));
+                    props.push(Prop { name: name.to_string(), ty: Ty::any(), required: false });
+                }
             }
         }
         Ty { objects: Obj::shapes(Obj::new(props, rest)), ..Ty::any() }
@@ -1607,8 +1623,9 @@ fn emit_object(o: &Obj) -> Value {
     Value::Object(out)
 }
 
-/// One step of a read of a JSON value, as Postgres takes it (`jsonfuncs.c`): an operator's, a
-/// function's or a subscript's, each one call that reads the value the step before it gave.
+/// One step of a read of a JSON value: an operator's, a function's or a subscript's, each one call that
+/// reads the value the step before it gave, as Postgres takes it (`jsonfuncs.c`), or a leg of a path of
+/// MySQL's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JsonStep {
     /// `-> 'k'`, `->> 'k'`: an object's member at the key, and on anything else no value.
@@ -2347,6 +2364,17 @@ mod tests {
         }
         assert_eq!(at_steps(&doc, &[JsonStep::Key("tags".into()), JsonStep::Element(0)], true, false), None);
         assert_eq!(at_steps(&doc, &[JsonStep::Extract(vec!["name".into()])], true, false), None);
+    }
+
+    #[test]
+    fn a_name_mysqls_validator_finds_listed_holds_any_value() {
+        let mysql = |schema: Value| type_schema(&schema, &MYSQL);
+        let closed = json!({"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name", "email"], "additionalProperties": false});
+        assert_eq!(mysql(closed.clone()), json!({"type": "object", "properties": {"name": {"type": "string"}, "email": {}}, "required": ["name", "email"], "additionalProperties": false}));
+        // As the specification says, `additionalProperties` refuses it, so no object has both.
+        assert_eq!(type_schema(&closed, &SPEC), json!(false));
+        let needs = json!({"type": "object", "properties": {"card": {"type": "string"}}, "dependencies": {"card": ["zip"], "note": {}}, "additionalProperties": false});
+        assert_eq!(mysql(needs), json!({"type": "object", "properties": {"card": {"type": "string"}, "zip": {}, "note": {}}, "additionalProperties": false}));
     }
 
     #[test]

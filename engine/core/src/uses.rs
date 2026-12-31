@@ -25,7 +25,9 @@
 //! A JSON parameter written whole to columns whose CHECKs hold them to JSON Schemas takes the values
 //! every one of those admits, where each of its uses is such a write ([`Param::stored`]). A use that
 //! reads the value may keep one a CHECK refuses from ever being written
-//! (`select :doc where :doc ->> 'status' = 'open'`), so beside one it takes any JSON.
+//! (`select :doc::jsonb where :doc::jsonb ->> 'status' = 'open'`), so beside one it takes any JSON. A read
+//! that Postgres types with the write as one parameter (`set doc = :doc where doc is distinct from :doc`)
+//! leaves it the column's type.
 
 use crate::analysis::{bare, diag};
 use crate::api::{Analysis, Describe, Diagnostic, Param};
@@ -260,8 +262,8 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
         let param = &mut params[i];
         // Each use as a parameter written there once would be: its type, whether it takes null,
         // and a typed JSON parameter's schema and whether it may be left out. A use typed with the
-        // others takes their one type, and no null.
-        let typed: Vec<Option<Param>> = uses.iter().map(|&k| if converting[k] { own(k).cloned() } else { Some(Param { nullable: false, ..param.clone() }) }).collect();
+        // others takes their one type, and no null, and may be a test of the value.
+        let typed: Vec<Option<Param>> = uses.iter().map(|&k| if converting[k] { own(k).cloned() } else { Some(Param { nullable: false, stored: None, ..param.clone() }) }).collect();
         let mut typed: Vec<(usize, Param)> = uses.iter().zip(typed).filter_map(|(&k, p)| Some((k, p?))).collect();
         if typed.is_empty() {
             continue;
@@ -269,7 +271,7 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
         if let Err((j, columns)) = one_document(&mut typed) {
             let p = &lexed.placeholders[typed[j].0];
             let written = &sql[p.start..p.end];
-            differ.push(diag(format!("The parameter {written} is written to {columns}, and no value passes all their checks: write each from a parameter of its own."), p.start, p.end - p.start, CODE));
+            differ.push(diag(format!("The parameter {written} is written to {columns}, and no JSON value passes all their checks: write each from a parameter of its own."), p.start, p.end - p.start, CODE));
             continue;
         }
         // MySQL calls a use beside a TIMESTAMP a DATETIME, and the column alone says which it is, so uses of the
@@ -414,9 +416,9 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
 /// Gives uses that are JSON one schema, since a value is given once and is the same JSON at every use:
 /// where theirs are alike but for the formats, as two columns' CHECKs may declare them, that schema with
 /// the formats of each; where each use is a write to a column, the values every column admits; and beside
-/// a use that is none, any JSON where the column's CHECK gave the schema. A structured parameter's members
-/// are given theirs in the same way. Where the columns admit no value in common, the use whose column
-/// leaves none, and the columns.
+/// a use that is none, any JSON where the column's CHECK gave the schema. One a cast writes stays as it is.
+/// A structured parameter's members are given theirs in the same way. Where the columns admit no value in
+/// common, the use whose column leaves none, and the columns.
 fn one_document(uses: &mut [(usize, Param)]) -> Result<(), (usize, String)> {
     let count = documents(&mut uses[0].1).len();
     if uses.iter_mut().any(|(_, p)| documents(p).len() != count) {
@@ -430,8 +432,8 @@ fn one_document(uses: &mut [(usize, Param)]) -> Result<(), (usize, String)> {
             continue;
         }
         let alike = schemas.iter().map(Option::as_ref).collect::<Option<Vec<_>>>().and_then(crate::schema_type::alike);
-        if alike.is_none() && !stored {
-            held.iter_mut().filter(|d| d.checked).for_each(|d| d.json.schema = None);
+        if alike.is_none() && (!stored || held.iter().any(|d| d.cast)) {
+            held.iter_mut().filter(|d| !d.cast).for_each(|d| d.json.schema = None);
             continue;
         }
         let one = alike.unwrap_or_else(|| crate::schema_type::meet(schemas.iter().flatten()));
@@ -458,14 +460,14 @@ struct Document<'t> {
     json: &'t mut JsonType,
     /// The column it is written to, where it is.
     column: String,
-    /// Whether that column's CHECKs gave its schema, rather than a cast.
-    checked: bool,
+    /// Whether its schema is one a cast writes, rather than a column's CHECK.
+    cast: bool,
 }
 
 /// The JSON a use of `param` gives, in the order of its members.
 fn documents(param: &mut Param) -> Vec<Document<'_>> {
     let stored = param.stored.clone();
-    let of = |member: Option<&str>, cast: bool, json| Document { json, column: [stored.as_deref(), member].into_iter().flatten().collect::<Vec<_>>().join("."), checked: stored.is_some() && !cast };
+    let of = |member: Option<&str>, cast: bool, json| Document { json, column: [stored.as_deref(), member].into_iter().flatten().collect::<Vec<_>>().join("."), cast };
     let row = match &mut param.ty.kind {
         Kind::Json(json) => return vec![of(None, param.schema.is_some(), json)],
         Kind::Array(array) => &mut array.element.ty.kind,
@@ -772,11 +774,15 @@ mod tests {
         assert_eq!(agreed(vec![to("a.x", any()), to("a.y", any())]), Ok(vec![any(), any()]));
         // Beside a use that reads it, any JSON: the read may keep a value the column refuses from being written.
         assert_eq!(agreed(vec![to("a.x", status.clone()), Param::new("doc", any())]), Ok(vec![any(), any()]));
+        assert_eq!(agreed(vec![to("a.x", status.clone()), Param::new("doc", any()), to("a.y", any())]), Ok(vec![any(), any(), any()]));
         // A cast's schema is the author's, which no other use drops.
         let cast = Param { schema: Some(serde_json::json!({"type": "object"})), ..to("a.x", status.clone()) };
         assert_eq!(agreed(vec![cast, Param::new("doc", any())]), Ok(vec![status.clone(), any()]));
-        // No value is an object and an array: the use that leaves none, and the columns up to it, each once.
+        // Beside a write a cast gives a schema of its own, the two are left to differ.
         let list = json(serde_json::json!({"type": "array"}));
+        let cast = Param { schema: Some(serde_json::json!({"type": "array"})), ..to("a.x", list.clone()) };
+        assert_eq!(agreed(vec![cast, to("a.x", status.clone())]), Ok(vec![list.clone(), any()]));
+        // No value is an object and an array: the use that leaves none, and the columns up to it, each once.
         assert_eq!(agreed(vec![to("a.x", status.clone()), to("a.y", any()), to("a.x", status.clone()), to("a.z", list.clone())]), Err((3, "a.x and a.z".into())));
         // A row's members agree one by one.
         let row = |ty: Type, table: Option<&str>| {

@@ -21,3 +21,7 @@ insert into lists values (1, '["a"]', 'null'), (2, '[]', '{"a": 1}');
 create table plain (id int primary key auto_increment, details json);
 insert into plain values (1, '{"status": 1}');
 create view list_view as select id, tags, maybe from lists;
+-- MySQL's validator takes a name `required` or `dependencies` lists for a property that holds any value,
+-- whatever `additionalProperties` says.
+create table listed (id int primary key auto_increment, doc json not null, check (json_schema_valid('{"type":"object","properties":{"name":{"type":"string"}},"required":["name","email"],"dependencies":{"name":["zip"]},"additionalProperties":false}', doc)));
+insert into listed values (1, '{"name": "a", "email": 5, "zip": [1]}'), (2, '{"name": "b", "email": null, "zip": "z"}');

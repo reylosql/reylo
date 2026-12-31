@@ -2025,7 +2025,7 @@ const PROBE: &str = "SELECT * FROM ";
 
 /// The insert of `found`'s JSON members alone, each a parameter of its own ([`alone`]), whose types say
 /// what the CHECKs of the columns they are written to take. `None` where no member is JSON without a
-/// schema of its own, and on a database that has no function that checks one.
+/// schema of its own, and on a database that has no JSON column a CHECK holds to one (MariaDB's is text).
 fn stored_alone(found: &Found, sql: &str, dialect: Dialect, server: &Server) -> Option<String> {
     let checks = match dialect {
         Dialect::Postgres => true,

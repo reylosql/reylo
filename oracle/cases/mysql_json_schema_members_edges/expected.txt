@@ -34,7 +34,7 @@ optional_column.sql: many () -> { k: text('x' | 'y')?, j: json 'x' | 'y'?, o: js
 params.sql: many (p: varchar, k: text) -> { k: text('open' | 'closed'), o: json { k: json 'open' | 'closed', p: varchar? } }
 path_escapes.sql: many () -> { k: text('open' | 'closed'), o: json { k: json 'open' | 'closed' } }
 paths.sql: many () -> { p: text('pro' | 'free'), px: json?, ax: text?, nx: json?, kc: text?, e: json 'pro' | 'free', u: text('pro' | 'free'), dq: text('pro' | 'free'), se: text? }
-patterns.sql: many () -> { k: text, j: json 'x' | integer, z: text, kx: text?, other: text?, v: json { k: json 'x' | integer, o: text? } }
+patterns.sql: many () -> { k: text, j: json, z: text, kx: text?, other: text?, v: json { k: json?, o: text? } }
 refs.sql: many () -> { k: text('a' | 'b'), v: json { k: json 'a' | 'b' } }
 right_join_null.sql: many () -> { k: text('open' | 'closed')?, o: json { k: json 'open' | 'closed'?, p: text('pro' | 'free')? } }
 right_join_preserved.sql: many () -> { k: text('open' | 'closed'), p: json 'pro' | 'free', o: json { k: json 'open' | 'closed' } }
