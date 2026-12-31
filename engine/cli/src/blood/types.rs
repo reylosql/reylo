@@ -595,10 +595,12 @@ impl Module {
         })
     }
 
-    /// What every query shares under a name, which is false where the name means something else.
+    /// What every query shares under a name, which is false where the name means something else. A CHECK can list the same
+    /// values in another order, whose type has the same lines.
     fn share(&mut self, name: &str, text: String) -> bool {
         if let Some(same) = self.shared.get(name) {
-            return *same == text;
+            let lines = |text: &str| text.lines().map(String::from).collect::<BTreeSet<_>>();
+            return *same == text || lines(same) == lines(&text);
         }
         if self.defined.contains_key(name) {
             return false;
@@ -687,12 +689,6 @@ impl Module {
         let definition = format!(
             "{from}@derive(Copy, Eq, Show)\npub enum {name} {{\n{list}}}\n\n/// The value as the database has it.\npub fn {name}.label(v: {name}) -> str {{\n    match v {{\n{writes}    }}\n}}\n\nimpl sql.FromVal for {name} {{\n    fn from_val(v: sql.Val) -> Self fails {{ sql.Error }} {{\n        let .Some(s) = v.as_str() else {{ fail sql.Error.Decode }}\n        match s {{\n{reads}            _ => fail sql.Error.Decode,\n        }}\n    }}\n}}\n\nimpl sql.ToVal for {name} {{\n    fn to_val(v: Self) -> sql.Val fails {{ sql.Error }} {{ sql.text(v.label()) }}\n}}\n"
         );
-        // A CHECK can list the same values in another order.
-        let listed = (from, labels.iter().map(|l| l.to_string()).zip(variants).collect::<BTreeSet<_>>());
-        if self.listed.get(&name) == Some(&listed) {
-            return Ok(Ty { copy: true, ..Ty::text(&name, Read::FromVal, "@.label()", Read::FromVal) });
-        }
-        self.listed.entry(name.clone()).or_insert(listed);
         if !self.share(&name, definition) {
             // An alias names a list of values, and never a Postgres enum type.
             return Err(match label {
@@ -997,20 +993,16 @@ fn nullable(schema: &Value) -> Option<Value> {
 
 /// A variant's name for each value, `Value1` for one that makes none and a number after one taken.
 fn variants(labels: &[&str]) -> Vec<String> {
-    let mut seen = BTreeSet::new();
-    labels
-        .iter()
-        .enumerate()
-        .map(|(i, label)| {
-            let name = pascal(label).filter(|n| !matches!(n.as_str(), "Self" | "String" | "Substring")).unwrap_or_else(|| format!("Value{}", i + 1));
-            if seen.insert(name.clone()) {
-                return name;
-            }
-            let name = (2..).map(|n| format!("{name}{n}")).find(|n| !seen.contains(n)).expect("a number not taken");
-            seen.insert(name.clone());
-            name
-        })
-        .collect()
+    let (mut names, mut seen) = (vec![String::new(); labels.len()], BTreeSet::new());
+    // In one order, whichever the labels are in, so that the same ones have the same names.
+    let mut order: Vec<usize> = (0..labels.len()).collect();
+    order.sort_by_key(|&i| labels[i]);
+    for (rank, i) in order.into_iter().enumerate() {
+        let name = pascal(labels[i]).filter(|n| !matches!(n.as_str(), "Self" | "String" | "Substring")).unwrap_or_else(|| format!("Value{}", rank + 1));
+        names[i] = std::iter::once(name.clone()).chain((2..).map(|n| format!("{name}{n}"))).find(|n| !seen.contains(n)).expect("a number not taken");
+        seen.insert(names[i].clone());
+    }
+    names
 }
 
 #[cfg(test)]
@@ -1461,6 +1453,14 @@ mod tests {
 
     #[test]
     fn values_that_make_one_name_get_two_variants() {
-        assert_eq!(variants(&["in-progress", "in_progress", "50%", "self"]), ["InProgress", "InProgress2", "Value3", "Value4"]);
+        assert_eq!(variants(&["in-progress", "in_progress", "50%", "self"]), ["InProgress", "InProgress2", "Value1", "Value4"]);
+        // The same ones, whatever order a CHECK or a CASE has them in.
+        assert_eq!(variants(&["self", "50%", "in_progress", "in-progress"]), ["Value4", "Value1", "InProgress2", "InProgress"]);
+        let listed = |labels: [&str; 2]| json!({"kind": "enum", "type": {"kind": "string"}, "values": labels.map(|l| json!({"value": l}))});
+        let mut module = Module::default();
+        for labels in [["1", "2"], ["2", "1"]] {
+            assert_eq!(module.ty(Dialect::Postgres, &listed(labels), "Get", "urgency").unwrap().blood, "Urgency");
+        }
+        assert!(module.ty(Dialect::Postgres, &listed(["1", "3"]), "Get", "urgency").is_err());
     }
 }

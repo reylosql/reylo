@@ -209,8 +209,6 @@ struct Module {
     commented: bool,
     /// The JSON Schema the cast of the parameter being written gives it.
     written: Option<Value>,
-    /// Each enum's labels with their variants, by its name, and what its comment says it is.
-    listed: BTreeMap<String, (String, BTreeSet<(String, String)>)>,
     /// Whether the JSON being written holds an `f64`, whose NaN and infinities JSON has no form for.
     floats: bool,
 }
