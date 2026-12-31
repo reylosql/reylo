@@ -291,7 +291,7 @@ fn postgres(t: &Value, codecs: &BloodCodecs) -> Ty {
         "union" if label == "cidr" && codecs.inet == Some(BloodInet::Typed) => Ty::text("trie.IpNet", Read::By("reylo_network"), "@.text()", Read::By("reylo_network")),
         // Hours at most: a month or a day has no fixed length, and an interval of either is refused.
         "duration" if codecs.duration == Some(BloodDuration::Typed) => {
-            Ty::text("std.time.Duration", Read::By("reylo_duration"), "\"${@.ns / 1000} microseconds\"", Read::By("reylo_duration"))
+            Ty::text("std.time.Duration", Read::By("reylo_duration"), "reylo_hours(@, 6)", Read::By("reylo_duration"))
         }
         // The driver hands every other type over as the text Postgres writes.
         _ => text(),
@@ -321,10 +321,7 @@ fn held_to(t: &Value, ty: Ty) -> Ty {
         ("time" | "datetime" | "instant" | "duration", _) => match (digits_of(t), own) {
             // Blood's own types are cut to a microsecond already.
             (6, true) => return ty,
-            (digits, true) if kind(t) == "duration" => {
-                let unit = 10_u32.pow(6 - digits);
-                format!("\"${{@.ns / {} * {unit}}} microseconds\"", 1000 * unit)
-            }
+            (digits, true) if kind(t) == "duration" => format!("reylo_hours(@, {digits})"),
             (digits, true) => format!("reylo_cut({text}, {digits})"),
             (digits, false) if kind(t) == "duration" => format!("reylo_span({text}, {digits}, ~)?"),
             (digits, false) => format!("reylo_moment_text({text}, {}, true, {}, {digits}, ~)?", kind(t) != "time", kind(t) == "instant" || t["offset"] == true),
@@ -480,7 +477,7 @@ impl Module {
             let (optional, nullable) = (member["optional"] == true, member["nullable"] == true);
             let value = format!("v.{id}");
             let (spelled, sent) = if optional || nullable {
-                let none = if optional { ".None" } else { ".Some(\"null\")" };
+                let none = if optional && !nullable { ".None" } else { ".Some(\"null\")" };
                 (format!("Option<{}>", ty.blood), format!("match {value} {{ .Some(x) => Option.Some({}), .None => {none} }}", sent("x")))
             } else {
                 (ty.blood.clone(), format!("Option.Some({})", sent(&value)))
@@ -598,10 +595,16 @@ impl Module {
         })
     }
 
-    /// What every query shares under a name, which is false where the name means something else.
+    /// What every query shares under a name, which is false where the name means something else. A CHECK can list the same
+    /// values in another order, whose type has the same lines.
     fn share(&mut self, name: &str, text: String) -> bool {
         if let Some(same) = self.shared.get(name) {
-            return *same == text;
+            let sorted = |text: &str| {
+                let mut lines: Vec<String> = text.lines().map(String::from).collect();
+                lines.sort_unstable();
+                lines
+            };
+            return *same == text || sorted(same) == sorted(&text);
         }
         if self.defined.contains_key(name) {
             return false;
@@ -994,20 +997,16 @@ fn nullable(schema: &Value) -> Option<Value> {
 
 /// A variant's name for each value, `Value1` for one that makes none and a number after one taken.
 fn variants(labels: &[&str]) -> Vec<String> {
-    let mut seen = BTreeSet::new();
-    labels
-        .iter()
-        .enumerate()
-        .map(|(i, label)| {
-            let name = pascal(label).filter(|n| !matches!(n.as_str(), "Self" | "String" | "Substring")).unwrap_or_else(|| format!("Value{}", i + 1));
-            if seen.insert(name.clone()) {
-                return name;
-            }
-            let name = (2..).map(|n| format!("{name}{n}")).find(|n| !seen.contains(n)).expect("a number not taken");
-            seen.insert(name.clone());
-            name
-        })
-        .collect()
+    let (mut names, mut seen) = (vec![String::new(); labels.len()], BTreeSet::new());
+    // In one order, whichever the labels are in, so that the same ones have the same names.
+    let mut order: Vec<usize> = (0..labels.len()).collect();
+    order.sort_by_key(|&i| labels[i]);
+    for (rank, i) in order.into_iter().enumerate() {
+        let name = pascal(labels[i]).filter(|n| !matches!(n.as_str(), "Self" | "String" | "Substring")).unwrap_or_else(|| format!("Value{}", rank + 1));
+        names[i] = std::iter::once(name.clone()).chain((2..).map(|n| format!("{name}{n}"))).find(|n| !seen.contains(n)).expect("a number not taken");
+        seen.insert(names[i].clone());
+    }
+    names
 }
 
 #[cfg(test)]
@@ -1369,7 +1368,7 @@ mod tests {
         assert_eq!(of(text(), &at("1")), "std.json.encode(reylo_moment_text(@.clone(), true, true, true, 0, ~)?)");
         assert_eq!(of(own(), &json!({"kind": "duration", "label": "interval", "tick": "1"})), "std.json.encode(reylo_span(@.clone(), 0, ~)?)");
         assert_eq!(of(BloodCodecs { date: Some(BloodDate::Text), ..Default::default() }, &json!({"kind": "date"})), "std.json.encode(reylo_moment_text(@.clone(), true, false, false, 0, ~)?)");
-        assert_eq!(of(text(), &json!({"kind": "duration", "label": "interval", "tick": "1/1000"})), "std.json.encode(\"${@.ns / 1000000 * 1000} microseconds\")");
+        assert_eq!(of(text(), &json!({"kind": "duration", "label": "interval", "tick": "1/1000"})), "std.json.encode(reylo_hours(@, 3))");
         let list = json!({"kind": "array", "label": "_numeric", "element": {"type": numeric}});
         assert_eq!(of(own(), &list), "std.json.encode(reylo_nested_text(@, \",\", ~, { x => try { Option.Some(reylo_scaled(x.to_str(), 5, 2, ~)?) } })?)");
         let range = json!({"kind": "range", "label": "tstzrange", "subtype": at("1/1000000")});
@@ -1458,6 +1457,14 @@ mod tests {
 
     #[test]
     fn values_that_make_one_name_get_two_variants() {
-        assert_eq!(variants(&["in-progress", "in_progress", "50%", "self"]), ["InProgress", "InProgress2", "Value3", "Value4"]);
+        assert_eq!(variants(&["in-progress", "in_progress", "50%", "self"]), ["InProgress", "InProgress2", "Value1", "Value4"]);
+        // The same ones, whatever order a CHECK or a CASE has them in.
+        assert_eq!(variants(&["self", "50%", "in_progress", "in-progress"]), ["Value4", "Value1", "InProgress2", "InProgress"]);
+        let listed = |labels: [&str; 2]| json!({"kind": "enum", "type": {"kind": "string"}, "values": labels.map(|l| json!({"value": l}))});
+        let mut module = Module::default();
+        for labels in [["1", "2"], ["2", "1"]] {
+            assert_eq!(module.ty(Dialect::Postgres, &listed(labels), "Get", "urgency").unwrap().blood, "Urgency");
+        }
+        assert!(module.ty(Dialect::Postgres, &listed(["1", "3"]), "Get", "urgency").is_err());
     }
 }
