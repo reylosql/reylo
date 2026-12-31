@@ -82,7 +82,7 @@ In TypeScript, `.run()` returns the same value for a type on every driver. It th
 </LanguagePanel>
 <LanguagePanel value="Rust">
 
-In Rust, `#[reylo::sqlx::sql]` writes these types. A value of another kind than the declared type is an error when the row is read:
+In Rust, `#[reylo::sql]` writes these types. A value of another kind than the declared type is an error when the row is read:
 
 | Declared type, or expression | Rust |
 | --- | --- |
@@ -375,7 +375,7 @@ In Rust, a column declared `DATE`, `TIME`, `DATETIME`, `TIMESTAMP`, or `TIMESTAM
 SQLite compares dates as text. Write a parameter in the form its column holds. For a column filled by `current_timestamp`, use `datetime()`:
 
 ```rust
-#[reylo::sqlx::sql("select id, created_at from posts where created_at < datetime(:before) order by id")]
+#[reylo::sql("select id, created_at from posts where created_at < datetime(:before) order by id")]
 pub mod older_posts {}
 
 let before = jiff::Timestamp::now().to_string();
@@ -386,7 +386,7 @@ let created_at: jiff::civil::DateTime = posts[0].created_at;
 For a column sqlx fills from a chrono `DateTime<Utc>`, such as `2026-10-20T12:00:00+00:00`, pass `.to_rfc3339()`:
 
 ```rust
-#[reylo::sqlx::sql("select id, run_at from jobs where run_at <= :now::timestamptz order by id")]
+#[reylo::sql("select id, run_at from jobs where run_at <= :now::timestamptz order by id")]
 pub mod due_jobs {}
 
 let now = chrono::Utc::now().to_rfc3339();
@@ -440,7 +440,7 @@ alter table sessions add constraint id_is_bytes check (typeof(id) = 'blob');
 In Rust, Reylo's `uuid` feature reads the column as a `Uuid`, from its bytes or its text. With the check above, a parameter is one too:
 
 ```rust
-#[reylo::sqlx::sql("select id, user_name from sessions where id = :id")]
+#[reylo::sql("select id, user_name from sessions where id = :id")]
 pub mod get_session {}
 
 let id: uuid::Uuid = "019a6b2c-3d4e-7f80-9a1b-2c3d4e5f6071".parse()?;

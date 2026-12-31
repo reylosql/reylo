@@ -591,7 +591,7 @@ mod sqlite {
                 }
             }
 
-            impl Text<Sqlite> for $ty {
+            impl Text<crate::document::Sqlite> for $ty {
                 type Value = Self;
 
                 fn read(text: &str) -> Option<Self> {

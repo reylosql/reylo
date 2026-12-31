@@ -261,6 +261,13 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
             continue;
         }
         one_document(&mut typed);
+        // MySQL calls a use beside a TIMESTAMP a DATETIME, and the column alone says which it is, so uses of the
+        // two agree on what the statement binds: the TIMESTAMP, or the DATETIME where another column is one.
+        let moment = |t: &Type| matches!(t.kind, Kind::Instant(_) | Kind::DateTime(_));
+        if dialect == Dialect::Mysql && moment(&param.ty) {
+            let apart = |t: &Type| moment(t) && std::mem::discriminant(&t.kind) != std::mem::discriminant(&param.ty.kind);
+            typed.iter_mut().filter(|(_, p)| p.cast.is_none() && apart(&p.ty)).for_each(|(_, p)| p.ty = param.ty.clone());
+        }
         // SQL Server has two names for one type, `decimal` and `numeric`, and calls a parameter it can't tell
         // the digits of a (38, 19) of either, but for one it multiplies, a decimal of no fixed digits. A use
         // that is cast has the cast's type.

@@ -2,7 +2,7 @@
 // ones a Rust type is known to lack, each as the database's own text or SQL.
 
 /** How the Rust value `v` a column gave goes into a parameter of its type, where that isn't `v.clone()`. */
-export type Pass = { param?: string | { jiff: string; chrono: string }; member?: string; element?: string; built?: string };
+export type Pass = { param?: string; member?: string; element?: string; built?: string };
 /**
  * A type and its values. `check` is its column's, `text` the text MySQL compares two values of it by, and
  * `without` the places SQLite takes the value as plain text, which says nothing of its type, and `shown` what each
@@ -20,8 +20,6 @@ export type Case = { type: string; values: string[]; pass?: Pass; check?: string
 const everyByte = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, "0")).join("");
 /** Text is borrowed in a parameter, and owned in a row. */
 const text: Pass = { param: "&v" };
-/** MySQL describes a parameter written to a TIMESTAMP as a DATETIME, which sqlx's sessions read in UTC. */
-const instant: Pass = { param: { jiff: "jiff::tz::Offset::UTC.to_datetime(v)", chrono: "v.naive_utc()" } };
 /** Each statement has an enum of its own. */
 const cast: Pass = { param: "Enum::cast(v)", member: "Enum::cast(v)", element: "Enum::cast(v)" };
 /** A set is a list of them. */
@@ -152,7 +150,7 @@ export const mysql: Record<string, Case> = {
   date: { type: "date", values: ["'2026-12-29'", "'1000-01-01'", "'9999-12-31'", "'0000-00-00'", "'2026-00-00'", "'0001-01-01'"] },
   datetime: { type: "datetime", values: ["'2026-12-29 12:00:00'"] },
   datetime_6: { type: "datetime(6)", values: ["'2026-12-29 12:00:00.000001'", "'1000-01-01'", "'9999-12-31 23:59:59.999999'", "'0000-00-00 00:00:00'"] },
-  timestamp_6: { type: "timestamp(6)", values: ["'1970-01-02 00:00:01'", "'2026-06-15 12:00:00.5'", "'2038-01-18 03:14:07.999999'", "'0000-00-00 00:00:00'"], pass: instant },
+  timestamp_6: { type: "timestamp(6)", values: ["'1970-01-02 00:00:01'", "'2026-06-15 12:00:00.5'", "'2038-01-18 03:14:07.999999'", "'0000-00-00 00:00:00'"] },
   time: { type: "time", values: ["'-01:02:03'"] },
   // MySQL before 9.5 writes a TIME's hours modulo 32 inside JSON.
   time_6: { type: "time(6)", kept: "cast(json_unquote(json_extract(json_object('v', v), '$.v')) as time(6))", values: ["'838:59:59'", "'-838:59:59'", "'-00:00:00.000001'", "'00:00:00'", "'24:00:00'", "'12:34:56.789012'"] },

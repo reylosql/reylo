@@ -165,8 +165,7 @@ const bound = dialect === "postgres" ? "$1" : "?";
 for (const [k, c] of Object.entries(cases)) {
   const has = (place: string) => statements.has(`${k}_${place}`);
   const at = (place: string) => `queries::${k}_${place}`;
-  const { param: given = "v.clone()", member = "v.clone()", element = "v" } = c.pass ?? {};
-  const param = typeof given === "string" ? given : given[chrono ? "chrono" : "jiff"];
+  const { param = "v.clone()", member = "v.clone()", element = "v" } = c.pass ?? {};
   const one = (place: string, params: string) => (tokio ? `run!(${at(place)}::SQL, ${at(place)}::Query { ${params} }, db)` : `(${at(place)}::Query { ${params} }).run(db).await`);
   // What the database has for the value, and for what each parameter makes of a Rust value `v` of it.
   const textOf = (v: string) => (dialect === "postgres" ? `${v}::text` : `cast(${dialect === "sqlite" ? `typeof(${v}) || ' ' || quote(${v})` : (c.text ?? "v").replace(/\bv\b/g, () => v)} as ${dialect === "mysql" ? "char" : "text"})`);

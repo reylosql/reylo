@@ -149,7 +149,7 @@ let (mut client, connection) = tokio_postgres::connect(&url, NoTls).await?;
 tokio::spawn(connection);
 
 // reylo migrate deploy, on the client's database
-let ran = reylo::tokio_postgres::migrate!().run(&mut client).await?;
+let ran = reylo::migrate!().run(&mut client).await?;
 ```
 
 </Rust>
