@@ -113,6 +113,9 @@ pub enum Declared {
     Moment { name: &'static str, kept: bool },
     /// A decimal of so many digits before its point and after it, by its type's name with them.
     Decimal { name: &'static str, whole: u32, scale: u32, kept: bool },
+    /// A decimal in arithmetic, declared by its own digits: SQL Server describes one as a `numeric(38, 19)`, whose
+    /// products keep as few as 6 digits after the point.
+    Number,
     /// Bytes of at most so many, 0 for no bound: any past it are refused where `kept`.
     Bytes { most: u32, kept: bool },
     /// Text of at most so many UTF-16 units.
@@ -314,12 +317,17 @@ fn narrow<'a>(most: u32, kept: bool, page: &str, text: Cow<'a, str>) -> Read<Sen
     sized("varchar", most, kept, length, ColumnData::String(Some(text)))
 }
 
+/// How many digits a decimal has before its point, and after it.
+fn digits_of_text(digits: &str) -> (u32, u32) {
+    let unsigned = digits.trim_start_matches(['+', '-']);
+    let (before, after) = unsigned.split_once('.').unwrap_or((unsigned, ""));
+    (before.trim_start_matches('0').len() as u32, after.trim_end_matches('0').len() as u32)
+}
+
 /// A decimal as the type the statement gives it, or as one that holds it, with a digit to spare that `round()`
 /// may carry into.
 fn decimal<'a>(name: &'static str, whole: u32, scale: u32, digits: String) -> Sending<'a> {
-    let unsigned = digits.trim_start_matches(['+', '-']);
-    let (before, after) = unsigned.split_once('.').unwrap_or((unsigned, ""));
-    let (before, after) = (before.trim_start_matches('0').len() as u32, after.trim_end_matches('0').len() as u32);
+    let (before, after) = digits_of_text(&digits);
     let ty = if before > whole || after > scale {
         let scale = after.max(scale.min(37_u32.saturating_sub(before)));
         format!("decimal({}, {scale})", (before.max(whole) + 1 + scale).min(38)).into()
@@ -327,6 +335,15 @@ fn decimal<'a>(name: &'static str, whole: u32, scale: u32, digits: String) -> Se
         name.into()
     };
     (ty, ColumnData::String(Some(digits.into())))
+}
+
+/// A decimal in arithmetic. Of 17 digits, a product is exact and a quotient keeps 15 after its point: SQL Server
+/// gives each as many as its operands' types leave of 38.
+fn number<'a>(digits: String) -> Sending<'a> {
+    let (before, after) = digits_of_text(&digits);
+    let precision = (before + after + 1).clamp(17, 38);
+    let scale = after.max(precision.saturating_sub(before + 1));
+    (format!("decimal({precision}, {scale})").into(), ColumnData::String(Some(digits.into())))
 }
 
 /// `nanos` cut to `digits` digits of a second.
@@ -379,6 +396,7 @@ impl Declared {
                 crate::fit::digits(&digits, whole + scale, scale as i32).map_err(|why| format!("it {why}"))?;
                 (name.into(), ColumnData::String(Some(digits.into())))
             }
+            (Declared::Number, Value::Decimal(digits)) => number(digits),
             (Declared::Clock { name, kept }, Value::Time(mut parts)) => {
                 parts.clock = parts.clock.map(|(h, m, s, nanos)| (h, m, s, cut(nanos, kept.unwrap_or(7))));
                 time(name, parts)?
@@ -411,6 +429,7 @@ impl Declared {
     fn null(self) -> Read<Sending<'static>> {
         match self {
             Declared::As(name) | Declared::Clock { name, .. } | Declared::Moment { name, .. } | Declared::Decimal { name, .. } => Ok((name.into(), ColumnData::String(None))),
+            Declared::Number => Ok(("decimal(38, 19)".into(), ColumnData::String(None))),
             Declared::Bytes { most, .. } => sized("varbinary", most, false, 1, ColumnData::Binary(None)),
             Declared::Wide { most, .. } => sized("nvarchar", most, false, 1, ColumnData::String(None)),
             Declared::Narrow { most, .. } => sized("varchar", most, false, 1, ColumnData::String(None)),
@@ -1005,6 +1024,13 @@ mod tests {
         assert_eq!(refused(Declared::Wide { most: 1, kept: true }, Value::Text("😀".into())), "its cast to nvarchar(1) would cut it");
         assert_eq!(refused(Declared::Bytes { most: 2, kept: true }, Value::Bytes([1, 2, 3][..].into())), "its cast to varbinary(2) would cut it");
         assert_eq!(declared(Declared::Wide { most: 0, kept: true }, Value::Text("long".into())), "nvarchar(max)");
+    }
+
+    #[test]
+    fn a_decimal_in_arithmetic_is_declared_by_its_digits() {
+        let of = |digits: &str| declared(Declared::Number, Value::Decimal(digits.into()));
+        assert_eq!(["1.08347", "100", "-0.050", "0", "12345678901234567890.5"].map(of), ["decimal(17, 15)", "decimal(17, 13)", "decimal(17, 16)", "decimal(17, 16)", "decimal(22, 1)"]);
+        assert_eq!([format!("0.{}1", "0".repeat(37)), "9".repeat(38)].map(|digits| of(&digits)), ["decimal(38, 38)", "decimal(38, 0)"]);
     }
 
     #[cfg(feature = "bigdecimal")]

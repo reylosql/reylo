@@ -45,6 +45,10 @@ mod touch {}
 #[sql("insert into users (name, email) values (@name, @email); select cast(scope_identity() as int) as id")]
 mod added_id {}
 
+/// A rate in arithmetic, whose digits a product and a quotient keep.
+#[sql("select cast(round(cast(@amount as decimal(18, 2)) * @rate, 2) as decimal(18, 2)) as total, @part / 3.0 as third")]
+mod taxed {}
+
 /// Casts that hold less than a value may have.
 #[sql("select :code::varchar(5) as code, :bytes::varbinary(2) as bytes")]
 mod short {}
@@ -112,6 +116,12 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     assert_eq!((kept.at, kept.total, kept.old), (Some(date(2026, 10, 20).at(23, 59, 59, 999_000_000)), Some(decimal("1.50")), Some(date(2026, 10, 20).at(23, 59, 59, 997_000_000))));
     let refused = kept::Query { at: date(2026, 10, 20).at(0, 0, 0, 0), total: decimal("1.505"), old: date(2026, 10, 20).at(0, 0, 0, 0) }.run(&mut client).await.unwrap_err();
     assert_eq!(refused.to_string(), "the parameter total: it keeps 2 digits after the point, so 1.505 would be rounded");
+
+    for (amount, rate, total) in [("146.34", "1.08347", "158.55"), ("488.53", "0.92415", "451.47")] {
+        let taxed = taxed::Query { amount: decimal(amount), rate: decimal(rate), part: decimal("1") }.run(&mut client).await?;
+        assert_eq!(taxed.total, Some(decimal(total)), "{amount} * {rate}");
+        assert!(taxed.third.expect("a third").to_string().starts_with("0.333333333333333"), "{:?}", taxed.third);
+    }
 
     // Writes, in a transaction the app begins and ends.
     client.simple_query("begin transaction").await?.into_results().await?;
