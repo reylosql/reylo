@@ -686,7 +686,8 @@ fn declaration(param: &Value) -> String {
     let length = || parameter_length(param, &ty).map_or("max".to_string(), |n| n.to_string());
     let scale = |tick: &Option<String>| tick.as_deref().and_then(tick_digits).unwrap_or(7);
     match (&ty.base().kind, label) {
-        (Kind::Decimal(d), "decimal" | "numeric") => format!("{label}({}, {})", d.precision.unwrap_or(18), d.max_scale.unwrap_or(0)),
+        // One of no fixed digits is declared by its value's ([`sized`]).
+        (Kind::Decimal(d), "decimal" | "numeric") => d.precision.map_or(label.to_string(), |precision| format!("{label}({precision}, {})", d.max_scale.unwrap_or(0))),
         (_, "char" | "varchar" | "nchar" | "nvarchar" | "binary" | "varbinary") => format!("{label}({})", length()),
         (Kind::Time(t), "time") => format!("time({})", scale(&t.tick)),
         (Kind::DateTime(t), "datetime2") => format!("datetime2({})", scale(&t.tick)),
@@ -695,6 +696,18 @@ fn declaration(param: &Value) -> String {
         (_, "bit" | "tinyint" | "smallint" | "int" | "bigint" | "money" | "smallmoney" | "float" | "real" | "uniqueidentifier" | "date" | "datetime" | "smalldatetime" | "xml" | "text" | "ntext" | "image") => label.to_string(),
         _ => "sql_variant".into(),
     }
+}
+
+/// A declaration with the digits of the value sent, for a decimal of no fixed ones: 16, or as many as
+/// the value has and one to spare, as the run time declares it.
+fn sized(declaration: &str, value: &str) -> String {
+    if !declaration.ends_with("decimal") && !declaration.ends_with("numeric") {
+        return declaration.into();
+    }
+    let (whole, part) = value.trim_start_matches('-').split_once('.').unwrap_or((value.trim_start_matches('-'), ""));
+    let whole = if value == "null" { 0 } else { whole.trim_start_matches('0').len() };
+    let scale = part.trim_end_matches('0').len().max(15usize.saturating_sub(whole));
+    format!("{declaration}({}, {scale})", (whole + 1 + scale).min(38))
 }
 
 /// A value no seeded row holds, for the `n`th parameter of a type that keys a row, which an insert
@@ -720,7 +733,11 @@ fn parameter_pool(param: &Value, scenario: Scenario) -> Vec<String> {
         Kind::String(_) | Kind::Bytes(_) => (0, 0, parameter_length(param, &ty).map_or(-1, |n| if label.starts_with('n') || label == "sysname" { n as i64 * 2 } else { n as i64 })),
         _ => (0, 0, 0),
     };
-    let mut out = pool(&label, length, precision, scale, scenario);
+    let mut out = match &ty.base().kind {
+        // A rate's decimals, which its product keeps.
+        Kind::Decimal(d) if d.precision.is_none() => ["0", "1.08347", "-0.5", "99999.123456"].map(String::from).to_vec(),
+        _ => pool(&label, length, precision, scale, scenario),
+    };
     if param["nullable"].as_bool() == Some(true) || out.is_empty() {
         out.push("null".into());
     }
@@ -733,6 +750,7 @@ fn run_text(rewritten: &str, decls: &[String], values: &[String]) -> String {
     if decls.is_empty() {
         return format!("exec sp_executesql {statement}");
     }
+    let decls: Vec<String> = decls.iter().zip(values).map(|(declaration, value)| sized(declaration, value)).collect();
     let assigned: Vec<String> = values.iter().enumerate().map(|(i, v)| format!("@p_{} = {v}", i + 1)).collect();
     format!("exec sp_executesql {statement}, N'{}', {}", decls.join(", ").replace('\'', "''"), assigned.join(", "))
 }
@@ -959,6 +977,9 @@ mod tests {
         assert_eq!(declaration(&ty(serde_json::json!({"kind": "decimal", "precision": 10, "min_scale": 2, "max_scale": 2, "label": "decimal"}))), "decimal(10, 2)");
         assert_eq!(declaration(&ty(serde_json::json!({"kind": "string", "encoding": "UTF-16", "ill_formed": true, "size": {"unit": "code_unit", "max": 10}, "label": "nvarchar"}))), "nvarchar(10)");
         assert_eq!(declaration(&ty(serde_json::json!({"kind": "string", "label": "varchar"}))), "varchar(max)");
+        assert_eq!(declaration(&ty(serde_json::json!({"kind": "decimal", "label": "numeric"}))), "numeric");
+        assert_eq!(["1.08347", "-0.5", "null", "12345678901234567.5"].map(|value| sized("@p_1 numeric", value)), ["@p_1 numeric(16, 14)", "@p_1 numeric(16, 15)", "@p_1 numeric(16, 15)", "@p_1 numeric(19, 1)"]);
+        assert_eq!(sized("@p_1 decimal(10, 2)", "1.5"), "@p_1 decimal(10, 2)");
         assert_eq!(declaration(&ty(serde_json::json!({"kind": "datetime", "tick": "1/1000", "label": "datetime2"}))), "datetime2(3)");
         assert_eq!(run_text("select @p_1 as a", &["@p_1 int".into()], &["1".into()]), "exec sp_executesql N'select @p_1 as a', N'@p_1 int', @p_1 = 1");
     }

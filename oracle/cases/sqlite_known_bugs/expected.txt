@@ -1,1 +1,2 @@
+endless_generated.sql: many () -> { c0: float(11,52)? }
 sorted_generated.sql: many () -> { c0: float(11,52)? }

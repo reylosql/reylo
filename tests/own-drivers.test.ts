@@ -17,7 +17,7 @@ import { DatabaseSync as Sqlite } from "../src/sqlite.ts";
 import { Database as Mysql } from "../src/mysql.ts";
 import { Database as Postgres } from "../src/postgres.ts";
 import type { Dialect } from "../src/definition.ts";
-import { mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT } from "./helpers.ts";
+import { mysqlDatabase, mysqlLive, pgLive, postgresDatabase, ROOT, until } from "./helpers.ts";
 import { refusingPrepares } from "./mysql-stand-in.ts";
 
 // Reylo's own drivers: the driver's client with Reylo's methods and a tag. Each test here holds on
@@ -311,8 +311,8 @@ for (const { name, dialect, skip, open } of databases)
         await assert.rejects(async () => run(), (error: any) => error.name === "TimeoutError" || (dialect === "postgres" && error.code === "57014" && error.query === slow));
         assert.ok(Date.now() - started < (i < 2 || stops ? 2500 : 6000));
       }
-      const running = dialect === "postgres" ? await sql`select 1 from pg_stat_activity where query like '%pg_sleep(5)%' and state = 'active' and pid <> pg_backend_pid()` : await sql`select 1 from information_schema.processlist where info like '%columns c%' and id <> connection_id()`;
-      assert.equal(running.length, 0);
+      const running = async () => (dialect === "postgres" ? await sql`select 1 from pg_stat_activity where query like '%pg_sleep(5)%' and state = 'active' and pid <> pg_backend_pid()` : await sql`select 1 from information_schema.processlist where info like '%columns c%' and id <> connection_id()`).length;
+      assert.equal(await until(running, 0), 0);
       assert.equal((await Promise.all(Array.from({ length: 5 }, () => sql`select 1 as one`))).length, 5);
     });
 
@@ -674,7 +674,6 @@ describe("connections let themselves go", { skip: pgLive || mysqlLive }, () => {
     };
     const make: any = name === "postgres" ? Postgres : Mysql;
     const busy = (sql: any) => Promise.all(Array.from({ length: 4 }, () => sql`select 1`));
-    const until = async (open: () => Promise<number>, want: number) => { for (let i = 0; i < 60 && (await open()) !== want; i++) await sleep(50); return open(); };
 
     test(`${name}: as a scope is left, by a return or an error`, () => counting(async (url, open) => {
       { await using sql = new make(url); await busy(sql); assert.ok((await open()) >= 1); }

@@ -58,25 +58,17 @@ func (m *mapper) declare(s Slot, goType, field, bound string) (string, error) {
 		return fmt.Sprintf("%s(%q, %d, %s)", use("reyloKeptTime"), typ, digits, bound)
 	}
 	whole := func(declared string) string {
-		narrow := t.Kind == "string" && (t.Label == "char" || t.Label == "varchar")
-		if s.Cast && narrow && t.Encoding == "" && t.Size == nil {
-			// A code page of two bytes, as Japanese's, whose texts' length the format leaves out.
-			var n int64
-			if _, err := fmt.Sscanf(strings.TrimLeft(s.Written, "varch"), "(%d)", &n); err == nil {
-				sized := *t
-				sized.Size = &Size{Unit: "byte", Max: &n}
-				t = &sized
-			}
-		}
 		if !s.Cast || m.holds(t) == "" {
 			return declared
 		}
 		if isSlice(goType) && !s.Nullable && !s.Optional {
 			field = m.orEmpty(goType, field)
 		}
-		held := m.heldWhole(t, goType, field)
-		if narrow && t.Encoding == "" {
-			held = fmt.Sprintf("%s(\"\", %s)", use("reyloInPage"), held)
+		held := ""
+		if _, ok := twoBytePages[t.Encoding]; ok {
+			held = fmt.Sprintf("%s(%s, %d, %s)", use("reyloTwoByteHeld"), use(pageHelper(t.Encoding)), t.length(), text)
+		} else {
+			held = m.heldWhole(t, goType, field)
 		}
 		return fmt.Sprintf("%s(%s, %s, %s)", use("reyloCastHeld"), where, held, declared)
 	}
@@ -95,6 +87,9 @@ func (m *mapper) declare(s Slot, goType, field, bound string) (string, error) {
 		if s.Cast {
 			bound = m.named(s, goType, field, m.keptText(t, text))
 			return param(fmt.Sprintf("%s(%d, %d)", t.Label, t.Precision, t.Scale)), nil
+		}
+		if t.Precision == 0 {
+			return fmt.Sprintf("%s(%s, %s)", use("reyloFactor"), where, text), nil
 		}
 		return fmt.Sprintf("%s(%s, %q, %d, %d, %s)", use("reyloDecimal"), where, fmt.Sprintf("%s(%d, %d)", t.Label, t.Precision, t.Scale), t.Precision-t.Scale, t.Scale, text), nil
 	case "money", "smallmoney":
@@ -115,14 +110,16 @@ func (m *mapper) declare(s Slot, goType, field, bound string) (string, error) {
 		// A fixed-length type as its variable one, since the blanks it pads with count in a LIKE pattern.
 		return whole(fmt.Sprintf("%s(%s, %d, %s)", use("reyloNVarChar"), where, t.length(), text)), nil
 	case "char", "varchar", "text":
-		switch t.Encoding {
-		case "UTF-8":
+		if t.Encoding == "UTF-8" {
 			return whole(fmt.Sprintf("%s(%s, %d, %s)", use("reyloVarCharUTF8"), where, t.length(), text)), nil
-		case "":
-			// A code page the format doesn't name (Japanese's), whose text's length it leaves out too.
-			return whole(fmt.Sprintf("%s(%s, 8000, %s)", use("reyloVarCharUnnamed"), where, text)), nil
 		}
-		return whole(fmt.Sprintf("%s(%s, %s, %d, %s)", use("reyloVarChar"), where, use(pageHelper(t.Encoding)), t.length(), text)), nil
+		if codePages[t.Encoding] != "" {
+			return whole(fmt.Sprintf("%s(%s, %s, %d, %s)", use("reyloVarChar"), where, use(pageHelper(t.Encoding)), t.length(), text)), nil
+		}
+		if _, ok := twoBytePages[t.Encoding]; ok {
+			return whole(fmt.Sprintf("%s(%s, %s, %d, %s)", use("reyloVarCharTwoByte"), where, use(pageHelper(t.Encoding)), t.length(), text)), nil
+		}
+		return "", fmt.Errorf("the parameter :%s is %s in a code page this generator doesn't know: cast it to nvarchar in the statement", s.Name, t.Label)
 	}
 	return "", fmt.Errorf("the parameter :%s is %s, which this generator can't declare to SQL Server: cast it in the statement", s.Name, t.Label)
 }

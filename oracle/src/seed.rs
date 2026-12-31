@@ -48,7 +48,7 @@
 use reylo_engine_core::types::{BytesType, ArrayType, Coordinates, DecimalType, DurationType, FloatType, GeometrySubtype, GeometryType, Kind, Size, Slot, StringType, Type};
 use reylo_engine_core::dialect::Dialect;
 use serde_json::Value;
-use std::collections::{BTreeSet, HashMap, HashSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap, HashSet};
 use std::time::{Duration, Instant};
 use tokio_postgres::error::SqlState;
 use tokio_postgres::Client;
@@ -73,6 +73,34 @@ pub struct Report {
     /// The statements some of whose runs over a seeded state were skipped after timing out
     /// ([`TIMEOUTS_BEFORE_SKIPPING`]): checked on fewer values than the others.
     pub cut_off: Vec<String>,
+    /// On SQLite, the row that first shows each problem, in each run that shows it.
+    pub shown: Vec<Shown>,
+    /// Of the problems a reference run was given the rows of, those it returned every row of again
+    /// ([`Shown::again`]), whether or not its runs ended.
+    pub answered: Vec<String>,
+}
+
+/// The row of a run that first shows a problem.
+pub struct Shown {
+    pub problem: String,
+    file: String,
+    scenario: Scenario,
+    /// Which of the statement's runs on the state, and which of the run's rows.
+    run: usize,
+    row: usize,
+    values: Vec<rusqlite::types::Value>,
+}
+
+impl Shown {
+    /// Whether `row` is this row again, but for a REAL that is an INTEGER in one of them.
+    fn again(&self, row: &[rusqlite::types::Value]) -> bool {
+        use rusqlite::types::Value::{Integer, Real};
+        self.values.len() == row.len()
+            && self.values.iter().zip(row).all(|(a, b)| match (a, b) {
+                (Integer(i), Real(f)) | (Real(f), Integer(i)) => *i as f64 == *f,
+                _ => a == b,
+            })
+    }
 }
 
 /// The REAL of extreme magnitude a SQLite pool holds in the edge state ([`sqlite_pool`]).
@@ -200,7 +228,7 @@ pub(crate) fn report(statements: &[(String, String, Value)], tallies: &[Tally], 
     }
     problems.sort();
     problems.dedup();
-    Report { held, problems, notes, unchecked, empty_only, ran_whole, cut_off }
+    Report { held, problems, notes, unchecked, empty_only, ran_whole, cut_off, ..Report::default() }
 }
 
 /// Whether a run's row count breaks its analysis's cardinality: `one` is exactly one row,
@@ -2156,9 +2184,17 @@ fn interrupted(e: &rusqlite::Error) -> bool {
 /// it with NULLs. A pool per declared type, by SQLite's affinity rules; a statement runs once per
 /// assignment of its parameters, each bound as a value. SQLite itself rolls the whole transaction
 /// back on some errors (SQLITE_FULL on an INSERT of one row, an interrupted write): the state is
-/// then seeded again, so the runs after it see the same rows.
-pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String, Value)], timeout_ms: u64) -> Result<Report, String> {
+/// then seeded again, so the runs after it see the same rows. A reference run is given `awaited`,
+/// the rows of the run it is compared with that show a problem, and says which it returned again
+/// in the same place, holding to the analysis ([`Report::answered`]).
+pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String, Value)], timeout_ms: u64, awaited: &[Shown]) -> Result<Report, String> {
     let mut problems = Vec::new();
+    let mut shown_by = Vec::new();
+    // How many of the rows that show each problem have not been returned again.
+    let mut owed: BTreeMap<&String, usize> = BTreeMap::new();
+    for s in awaited {
+        *owed.entry(&s.problem).or_default() += 1;
+    }
     let mut notes = Vec::new();
     let mut tallies: Vec<Tally> = statements.iter().map(|_| Tally::default()).collect();
     let tables = sqlite_tables(db)?;
@@ -2230,7 +2266,7 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                 };
                 let runs = if scenario == Scenario::Empty { vec![first_values(&pools, &rusqlite::types::Value::Null)] } else { assignments(&pools, &rusqlite::types::Value::Null) };
                 let from = tally.timed_out;
-                for values in runs {
+                for (run, values) in runs.into_iter().enumerate() {
                     if scenario != Scenario::Empty && tally.skips_seeded(from) {
                         break;
                     }
@@ -2241,6 +2277,13 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                     // end holds none of them. A row returned before an error or the timeout was
                     // returned all the same, and a value in it that contradicts a type is reported.
                     let mut found = Vec::new();
+                    let mut first: BTreeMap<String, (usize, Vec<rusqlite::types::Value>)> = BTreeMap::new();
+                    let mut nth = 0;
+                    // The rows awaited of this run, in its order, so that each row it returns is
+                    // held to the next one alone.
+                    let mut due: Vec<&Shown> = awaited.iter().filter(|s| s.file == *file && s.scenario == scenario && s.run == run).collect();
+                    due.sort_by_key(|s| s.row);
+                    let mut due = due.into_iter().peekable();
                     // SQLite refuses every write of a statement called read-only.
                     if read_only(analysis) {
                         db.run_batch("PRAGMA query_only = on").map_err(|e| e.to_string())?;
@@ -2314,7 +2357,20 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
                                 _ => {}
                             }
                         }
+                        while let Some(s) = due.next_if(|s| s.row == nth) {
+                            if found.is_empty() && s.again(row) {
+                                owed.entry(&s.problem).and_modify(|rows| *rows -= 1);
+                            }
+                        }
+                        for problem in found.drain(..) {
+                            first.entry(problem).or_insert_with(|| (nth, row.to_vec()));
+                        }
+                        nth += 1;
                     });
+                    for (problem, (row, values)) in first {
+                        found.push(problem.clone());
+                        shown_by.push(Shown { problem, file: file.clone(), scenario, run, row, values });
+                    }
                     // Where the capabilities name every table, a run writes only those they say it does.
                     if let Some(named) = analysis["capabilities"]["tables"].as_object() {
                         for table in WRITTEN.take() {
@@ -2466,7 +2522,8 @@ pub fn check_sqlite<D: SqliteDb + ?Sized>(db: &D, statements: &[(String, String,
             notes.push(format!("seeded again {again} time(s) with {}: a statement's error ended the transaction", scenario.name()));
         }
     }
-    Ok(report(statements, &tallies, timeout_ms, problems, notes))
+    let answered = owed.into_iter().filter(|(_, rows)| *rows == 0).map(|(problem, _)| problem.clone()).collect();
+    Ok(Report { shown: shown_by, answered, ..report(statements, &tallies, timeout_ms, problems, notes) })
 }
 
 /// Whether a SQLite value's type admits a BLOB: bytes, a type not known, or a union with either.
@@ -3182,12 +3239,37 @@ mod tests {
         let never = json!({"kind": "json", "schema": {"type": "array", "prefixItems": [{"not": {}}], "items": false, "minItems": 1, "maxItems": 1}});
         let refused = json!({"code": 25, "message": "SQLite reads a blob inside a JSON document as JSONB", "start": 0, "length": 1});
         let statement = |diagnostics: Value| ("s.sql".to_string(), String::new(), json!({"rewritten": {"sql": "select json_array(b) as v from t", "order": []}, "params": [], "columns": [{"name": "v", "type": never, "nullable": false}], "cardinality": "many", "diagnostics": diagnostics}));
-        let report = check_sqlite(&db, &[statement(json!([refused]))], 1000).unwrap();
+        let report = check_sqlite(&db, &[statement(json!([refused]))], 1000, &[]).unwrap();
         assert!(report.problems.is_empty(), "{:?}", report.problems);
         assert_eq!(report.unchecked, [("s.sql".to_string(), "the engine refused it: reylo25: SQLite reads a blob inside a JSON document as JSONB".to_string())]);
         // The same types with no refusal are held as any statement's.
-        let report = check_sqlite(&db, &[statement(json!([]))], 1000).unwrap();
+        let report = check_sqlite(&db, &[statement(json!([]))], 1000, &[]).unwrap();
         assert!(report.problems.iter().any(|p| p.contains("has a null at [0], typed non-null")), "{:?}", report.problems);
+    }
+
+    #[test]
+    fn a_reference_run_that_never_ends_answers_for_the_rows_it_returns_again() {
+        let db = rusqlite::Connection::open_in_memory().unwrap();
+        let run = |value: &str, awaited: &[super::Shown]| {
+            let sql = format!("with recursive n(x) as (select 1 union all select x + 1 from n) select {value} as v from n");
+            let analysis = json!({"rewritten": {"sql": sql, "order": []}, "params": [], "columns": [{"name": "v", "type": {"kind": "float"}, "nullable": false}], "cardinality": "many", "diagnostics": []});
+            check_sqlite(&db, &[("s.sql".to_string(), String::new(), analysis)], 50, awaited).unwrap()
+        };
+        let found = run("1", &[]);
+        assert_eq!(found.problems, ["s.sql: column v typed real holds the INTEGER 1 with ()", "s.sql: column v typed real holds the INTEGER 1 with (; every table empty)"]);
+        assert!(found.ran_whole.is_empty());
+        // The same row, of its type, in each run that shows the problem.
+        assert_eq!(run("1.0", &found.shown).answered, found.problems);
+        // Another value there, though the row comes later; and the problem itself again.
+        for other in ["2.0", "iif(x < 3, 2.0, 1.0)", "1"] {
+            assert_eq!(run(other, &found.shown).answered, Vec::<String>::new(), "{other}");
+        }
+        // Rows that show a problem each, in one run: each is answered by its own.
+        let found = run("iif(x < 100, x, 0.5)", &[]);
+        assert_eq!(found.problems.len(), 2 * 99);
+        let answered = run("iif(x < 100, iif(x = 7, 8.0, x * 1.0), 0.5)", &found.shown).answered;
+        assert_eq!(answered.len(), found.problems.len() - 2);
+        assert!(!answered.iter().any(|p| p.contains("INTEGER 7 ")));
     }
 
     #[test]

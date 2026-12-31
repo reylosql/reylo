@@ -372,7 +372,11 @@ fn mysql_writer(p: &mut Pieces<'_>, t: &Value, k: &str) -> String {
         "date" | "timestamp" => p.name("writeWallClock"),
         "bytes" => p.name("writeBytes"),
         "unknown" => p.name("mysqlWriteAny"),
-        _ => p.name("mysqlWriteValue"),
+        _ => p.name(match kind(t) {
+            "decimal" => "mysqlWriteDecimal",
+            "duration" => "mysqlWriteTime",
+            _ => "mysqlWriteValue",
+        }),
     }
 }
 
@@ -540,13 +544,14 @@ fn declared(input: &Value) -> Option<String> {
     // The code page of a text type: its name where it writes a character in one byte.
     let page = || match t["encoding"].as_str() {
         _ if !text => None,
-        None => Some("2".to_string()),
-        Some(page) => (page.starts_with("windows-") || page.starts_with("IBM")).then(|| js_string(page)),
+        Some("UTF-8") => None,
+        Some(page) if page.starts_with("windows-") || page.starts_with("IBM") => Some(js_string(page)),
+        _ => Some("2".to_string()),
     };
     let one = json!([name]);
     Some(
         match name.as_str() {
-            "decimal" | "numeric" => json!([name, t["precision"].as_u64().unwrap_or(18), t["max_scale"].as_u64().unwrap_or(0)]),
+            "decimal" | "numeric" => t["precision"].as_u64().map_or_else(|| json!([name]), |precision| json!([name, precision, t["max_scale"].as_u64().unwrap_or(0)])),
             // A time held to its type is marked 2, but for a cast one, which its writer has cut to it.
             "time" | "datetime2" | "datetimeoffset" | "datetime" | "smalldatetime" => {
                 let digits = (!name.ends_with("datetime")).then(|| scale().to_string());

@@ -56,8 +56,17 @@ func main() {
 	}
 	if u := os.Getenv("REYLO_TEST_SQLSERVER"); u != "" {
 		admin := open("sqlserver", dsn.SQLServer(with(u, "/master")))
-		run(ctx, admin, "if db_id('"+name+"') is not null begin alter database "+name+" set single_user with rollback immediate; drop database "+name+" end", "create database "+name)
-		u = with(u, "/"+name)
+		fresh := func(name, collate string) string {
+			run(ctx, admin, "if db_id('"+name+"') is not null begin alter database "+name+" set single_user with rollback immediate; drop database "+name+" end", "create database "+name+collate)
+			return with(u, "/"+name)
+		}
+		// A database in each code page of two bytes.
+		for page, collation := range map[string]string{"shiftjis": "Japanese_CI_AS", "gbk": "Chinese_PRC_CI_AS", "euckr": "Korean_Wansung_CI_AS", "big5": "Chinese_Taiwan_Stroke_CI_AS"} {
+			u := fresh(name+"_"+page, " collate "+collation)
+			run(ctx, open("sqlserver", dsn.SQLServer(u)), "create table texts (id int identity primary key, body varchar(8000), short varchar(4))")
+			fmt.Printf("SQLSERVER_%s_URL=%q\n", strings.ToUpper(page), u)
+		}
+		u = fresh(name, "")
 		run(ctx, open("sqlserver", dsn.SQLServer(u)), schema("sqlserver"))
 		fmt.Printf("SQLSERVER_URL=%q\n", u)
 	}

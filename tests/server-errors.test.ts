@@ -67,8 +67,9 @@ test("an error is the statement's by its database's code, and one no list knows 
     [["clickhouse", "241"], false],
     [["clickhouse", "1000000"], false],
     [["sqlite", "SQLITE_ERROR"], true],
-    // SQL Server: `row_number()` without `over` is the statement's; a Windows account the server could not look up, and a deadlock, are not.
+    // SQL Server: `row_number()` without `over` is the statement's, and so is a separator `string_agg` doesn't take; a Windows account the server could not look up, and a deadlock, are not.
     [["sqlserver", "10753"], true],
+    [["sqlserver", "8733"], true],
     [["sqlserver", "8198"], false],
     [["sqlserver", "1205"], false],
     [["sqlite", "SQLITE_AUTH"], true],

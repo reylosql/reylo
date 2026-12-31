@@ -42,8 +42,8 @@ func (m *mapper) holds(t *Type) string {
 		unit = "bytes"
 	case t.Size != nil && t.Size.Unit == "code_unit":
 		unit = "UTF-16 units"
-	case t.Size != nil && t.Size.Unit == "byte" && (t.Encoding == "" || t.Encoding == "UTF-8"):
-		// Any other of SQL Server's code pages that states a length keeps a character in one byte.
+	case t.Size != nil && t.Size.Unit == "byte" && codePages[t.Encoding] == "":
+		// The code pages SQL Server's own characters are listed for keep each in one byte, and count as characters.
 		unit = "bytes"
 	}
 	if n == 0 || t.Kind != "string" && t.Kind != "bytes" || t.hardware() != "" {

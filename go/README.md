@@ -241,7 +241,7 @@ On MySQL, every row of a call leaves out the same `?` members, since one insert 
 - MySQL's `TIMESTAMP` comes back in the session's time zone, and go-sql-driver/mysql reads and writes a time in its `loc`: set both to UTC (`loc=UTC&time_zone=%27%2B00%3A00%27` in the DSN; `loc` is UTC by default) for the `time.Time` to be the instant the column holds.
 - With another `loc`, set `parseTime=true` too, or a `datetime` is read as UTC and written in `loc`. The driver still reads a `datetime` in the hour that daylight saving skips there, or repeats, as another instant, which UTC has none of.
 - MySQL writes a `FLOAT` with six significant digits on its text protocol, which go-sql-driver/mysql uses for a statement with no parameters.
-- On MySQL, a statement with a decimal, float or time parameter is prepared before it runs, even with `interpolateParams=true`. The driver would otherwise write the value in quotes, and MySQL would compute with a double or compare it as text. So `DBTX` has `PrepareContext` there.
+- On MySQL, a statement with a decimal, float or time parameter is prepared before it runs, even with `interpolateParams=true`. The driver would otherwise write a decimal or a time in quotes, which MySQL computes with as a double or compares as text, and the float `5.0` as the integer `5`. So `DBTX` has `PrepareContext` there.
 - For a SQLite date column that holds numbers, use `cast(placed_on as integer)`. mattn/go-sqlite3 and ncruces/go-sqlite3 otherwise read any number as a time, so a year or a compact date such as `20260102` comes back as a wrong date.
 - Leave mattn/go-sqlite3's `_loc` and modernc.org/sqlite's `_timezone` unset, so that a SQLite date with no offset is read in UTC.
 - mattn/go-sqlite3 reads any number above 0 in a `BOOLEAN` column as true, and any other as false. With the other two drivers, a number that isn't 1 or 0 is an error.
@@ -250,7 +250,7 @@ On MySQL, every row of a call leaves out the same `?` members, since one insert 
 - A `uniqueidentifier` is read in SQL Server's byte order, go-mssqldb's default: leave its `guid conversion` option off.
 - On SQL Server, a statement with parameters runs through `sp_executesql`, which declares each one as the type Reylo inferred. A lookup by a `varchar` key then uses its index. A wrapper that logs queries sees the call, which names the `.sql` file, and finds the statement in its first argument.
 - A `varchar` parameter on SQL Server takes the characters in the database's code page. Any other, such as `李` in a Latin1 database, is an error: keep such text in an `nvarchar` column. A search such as `name like '%' + :q + '%'` takes a `varchar` too, whatever the column, and `N'%' + :q + N'%'` an `nvarchar`.
-- For a `varchar` column whose collation has another code page than the database's, a `_UTF8` one among them, write `:name::nvarchar(40)`. SQL Server otherwise writes the nearest character that page has, or a `?`, and looks for that one. On a Japanese, Chinese or Korean code page, which Reylo doesn't check yet, text past ASCII goes as `nvarchar`.
+- For a `varchar` column whose collation has another code page than the database's, a `_UTF8` one among them, write `:name::nvarchar(40)`. SQL Server otherwise writes the nearest character that page has, or a `?`, and looks for that one.
 - The rows a write changed are go-mssqldb's count on SQL Server, which adds up the whole batch: a trigger's writes count too, and so does each `declare @name … = …`.
 
 ### Query comments

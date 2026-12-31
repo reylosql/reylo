@@ -2278,6 +2278,18 @@ func reyloNVarChar(parameter string, n int, v *string) reyloParam {
 	return reyloSized("nvarchar", n, length, *v)
 }
 `},
+	"reyloFactor": {imports: []string{"fmt", "strings"}, needs: []string{"reyloDecimal"}, src: `// reyloFactor declares a decimal that makes a product, which SQL Server keeps few decimals of where its factors
+// have more than 38 digits between them: with 16 digits, or as many as the value has and one to spare.
+func reyloFactor(parameter string, v *string) reyloParam {
+	if v == nil {
+		return reyloParam{"decimal(16, 15)", nil}
+	}
+	before, after, _ := strings.Cut(strings.TrimLeft(strings.TrimSpace(*v), "+-"), ".")
+	whole, scale := len(strings.TrimLeft(before, "0")), len(strings.TrimRight(after, "0"))
+	scale = max(scale, 15-whole)
+	return reyloDecimal(parameter, fmt.Sprintf("decimal(%d, %d)", min(whole+1+scale, 38), scale), whole, scale, v)
+}
+`},
 	"reyloDecimal": {imports: []string{"fmt", "strings"}, needs: []string{"reyloNVarChar", "reyloKeeps", "reyloNamed"}, src: `// reyloDecimal declares a decimal as the type the statement gives it, which holds whole digits before the
 // point and scale after it. For one that type would round or refuse, it is widened to hold the value, so
 // that it is compared as the number it is, with a digit to spare, which round() may carry into. One of more
@@ -2335,21 +2347,75 @@ func reyloVarCharUTF8(parameter string, n int, v *string) reyloParam {
 	return reyloSized("varchar", n, len(*v), *v)
 }
 `},
-	"reyloVarCharUnnamed": {imports: []string{"unicode/utf8"}, needs: []string{"reyloNVarChar"}, src: `// reyloVarCharUnnamed declares text of a column that holds up to n bytes, in a code page of two bytes, as Japanese's,
-// whose characters aren't known here. Text past ASCII goes as an nvarchar, which holds it all.
-func reyloVarCharUnnamed(parameter string, n int, v *string) reyloParam {
+	"reyloVarCharTwoByte": {imports: []string{"fmt"}, needs: []string{"reyloSized", "reyloNamed", "reyloTwoByte"}, src: `// reyloVarCharTwoByte is reyloVarChar for a code page of two bytes, as Japanese's.
+func reyloVarCharTwoByte(parameter string, page reyloTwoByte, n int, v *string) reyloParam {
 	if v == nil {
 		return reyloSized("varchar", n, 0, nil)
 	}
-	for i := range len(*v) {
-		if (*v)[i] >= utf8.RuneSelf {
-			return reyloNVarChar(parameter, 4000, v)
+	length, held := page.bytes(*v)
+	if !held {
+		lacks := '\uFFFD'
+		for _, c := range *v {
+			if _, held := page.bytes(string(c)); !held {
+				lacks = c
+				break
+			}
 		}
+		return reyloParam{"varchar(max)", reyloNamed(parameter, reyloUnwritten{fmt.Errorf("it has the character %c, which a varchar doesn't have in the database's code page: cast it as nvarchar", lacks)})}
 	}
-	if len(*v) > 4000 {
+	if length > 4000 {
 		n = 0
 	}
-	return reyloSized("varchar", n, len(*v), *v)
+	return reyloSized("varchar", n, length, *v)
+}
+`},
+	"reyloTwoByte": {imports: []string{"golang.org/x/text/encoding", "strings"}, src: `// reyloTwoByte is a code page of two bytes: its standard table, the pairs that table has a character for where SQL
+// Server's has none of its own, which it keeps for private use, and the characters of two bytes that SQL Server's has
+// and the table writes as such a pair, or not at all.
+type reyloTwoByte struct {
+	table   encoding.Encoding
+	private func(pair int) bool
+	also    string
+}
+
+// bytes is how many bytes text takes in the page, and whether the page has all of it: SQL Server writes a ? for a
+// character it lacks, or one that looks like it, and reports nothing.
+func (p reyloTwoByte) bytes(text string) (int, bool) {
+	text = strings.Map(func(c rune) rune {
+		if strings.ContainsRune(p.also, c) {
+			return '一' // which takes two bytes too
+		}
+		return c
+	}, text)
+	written, err := p.table.NewEncoder().String(text)
+	if err != nil {
+		return 0, false
+	}
+	// The standard writes a few as others, as a yen sign as Shift JIS's backslash.
+	if read, err := p.table.NewDecoder().String(written); err != nil || read != text {
+		return 0, false
+	}
+	for i := 0; p.private != nil && i+1 < len(written); i++ {
+		// GBK's euro is a byte alone, 0x80.
+		if written[i] > 0x80 {
+			if p.private(int(written[i])<<8 | int(written[i+1])) {
+				return 0, false
+			}
+			i++
+		}
+	}
+	return len(written), true
+}
+`},
+	"reyloTwoByteHeld": {imports: []string{"fmt"}, needs: []string{"reyloTwoByte", "reyloUnwritten"}, src: `// reyloTwoByteHeld is text as it is sent, or an error where a type of n bytes in the page doesn't hold it whole.
+func reyloTwoByteHeld(page reyloTwoByte, n int, v *string) any {
+	if v == nil {
+		return nil
+	}
+	if length, held := page.bytes(*v); held && length > n {
+		return reyloUnwritten{fmt.Errorf("it has %d bytes in the database's code page, and its type takes at most %d", length, n)}
+	}
+	return *v
 }
 `},
 	"reyloDateTime": {imports: []string{"time"}, needs: []string{"reyloDeclared"}, src: `// reyloDateTime declares a date, a datetime or a smalldatetime, whose value reyloWallClockArg gives: as a

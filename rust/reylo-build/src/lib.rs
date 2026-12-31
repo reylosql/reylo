@@ -569,7 +569,7 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         };
         let (shape, borrowed) = types.param(&param.ty, param.nullable, &param.name)?;
         if expression && matches!(shape.innermost().1, types::Leaf::Structured { .. }) {
-            return Err(syn::Error::new(span, format!("use `#[reylo::sqlx::sql]` for the structured parameter `{}` so its input type has a name", param.name)));
+            return Err(syn::Error::new(span, format!("use `#[reylo::sql]` for the structured parameter `{}` so its input type has a name", param.name)));
         }
         let own = params_partial.and_then(|p| p.fields.iter().find(|f| f.name == param.name));
         let check = types.json_check(param, own.is_some());
@@ -1712,7 +1712,7 @@ mod tests {
             "rewritten": { "sql": "select 1", "order": ["events", "one"] }
         });
         let inline = super::expression(super::Dialect::Postgres, super::Options::default(), &analysis, Span::call_site(), &Default::default(), Default::default());
-        assert!(inline.unwrap_err().to_string().contains("use `#[reylo::sqlx::sql]` for the structured parameter `events`"));
+        assert!(inline.unwrap_err().to_string().contains("use `#[reylo::sql]` for the structured parameter `events`"));
         let generated = super::module(super::Dialect::Postgres, super::Options::default(), &analysis, Span::call_site(), &super::Overrides::default(), false)
             .unwrap()
             .tokens

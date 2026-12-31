@@ -10,8 +10,9 @@ use reylo_engine_core::limits::tick;
 use reylo_engine_core::types::{BytesType, Bounds, DateTimeType, DecimalType, Kind, Size, SizeUnit, StringType, TimeType, Type, XmlType, ZonedDateTimeType};
 
 /// What a describe says of a type: the name with its arguments as the server writes it
-/// (`decimal(10,2)`, `nvarchar(max)`), its length in bytes (-1 for `max`), precision, scale, and
-/// collation's code page for text (zero if unknown).
+/// (`decimal(10,2)`, `nvarchar(max)`), its length in bytes (-1 for `max`), precision (zero for a
+/// decimal of no fixed digits), scale, and collation's code page for text (zero if
+/// unknown).
 #[derive(Debug, Clone, Default, PartialEq)]
 pub struct Described {
     pub name: String,
@@ -52,6 +53,7 @@ pub fn of(d: &Described) -> Type {
         "smallint" => Type::integer(16),
         "int" => Type::integer(32),
         "bigint" => Type::integer(64),
+        "decimal" | "numeric" if d.precision == 0 => Type::decimal(DecimalType::default()),
         "decimal" | "numeric" => Type::decimal(DecimalType { precision: Some(d.precision), min_scale: Some(d.scale as i32), max_scale: Some(d.scale as i32), ..DecimalType::default() }),
         "money" => money(19, "-922337203685477.5808", "922337203685477.5807"),
         "smallmoney" => money(10, "-214748.3648", "214748.3647"),
@@ -105,13 +107,17 @@ fn utf16_text(d: &Described, fixed: bool) -> Type {
 /// `char`, `varchar` and `text`: bytes in the collation's code page, UTF-8 for a `_UTF8`
 /// collation, which may be ill-formed: SQL Server refuses some ill-formed sequences in one (`0xFF`)
 /// and stores others (a surrogate's three bytes, a lone continuation byte, a code point past
-/// U+10FFFF), which a client reads as U+FFFD. A collation whose code page is not one the format
-/// names leaves the encoding out.
+/// U+10FFFF), which a client reads as U+FFFD. A code page of two bytes is by the name of the table that
+/// has its characters: 949, for one, is what the format calls `EUC-KR`.
 fn code_page_text(d: &Described, fixed: bool) -> Type {
     let encoding = match d.code_page {
         65001 => Some("UTF-8".to_string()),
         874 | 1250..=1258 => Some(format!("windows-{}", d.code_page)),
         437 | 850 | 852 | 866 => Some(format!("IBM{}", d.code_page)),
+        932 => Some("Windows-31J".to_string()),
+        936 => Some("GBK".to_string()),
+        949 => Some("EUC-KR".to_string()),
+        950 => Some("Big5".to_string()),
         _ => None,
     };
     let size = (d.max_length > 0 && encoding.is_some()).then(|| {
@@ -141,8 +147,9 @@ mod tests {
         assert_eq!(typed("varchar(20)", 20, 0, 0, 1252)["encoding"], json!("windows-1252"));
         assert_eq!(typed("varchar(20)", 20, 0, 0, 1251)["encoding"], json!("windows-1251"));
         assert_eq!(typed("char(8)", 8, 0, 0, 850)["encoding"], json!("IBM850"));
+        assert_eq!(typed("varchar(20)", 20, 0, 0, 932), json!({"kind": "string", "encoding": "Windows-31J", "size": {"unit": "byte", "max": 20}, "label": "varchar"}));
+        assert_eq!([936, 949, 950].map(|page| typed("varchar(20)", 20, 0, 0, page)["encoding"].clone()), [json!("GBK"), json!("EUC-KR"), json!("Big5")]);
         assert_eq!(typed("varchar(20)", 20, 0, 0, 65001), json!({"kind": "string", "encoding": "UTF-8", "ill_formed": true, "size": {"unit": "byte", "max": 20}, "label": "varchar"}));
-        assert_eq!(typed("varchar(20)", 20, 0, 0, 932), json!({"kind": "string", "label": "varchar"}));
         assert_eq!(typed("datetime2(3)", 7, 23, 3, 0), json!({"kind": "datetime", "tick": "1/1000", "label": "datetime2"}));
         assert_eq!(typed("datetimeoffset(7)", 10, 34, 7, 0), json!({"kind": "zoned_datetime", "tick": "1/10000000", "offset_only": true, "label": "datetimeoffset"}));
         assert_eq!(typed("time(0)", 3, 8, 0, 0), json!({"kind": "time", "tick": "1", "label": "time"}));
