@@ -1006,6 +1006,30 @@ func reyloSQLiteReal(v *float64) any {
 	return *v
 }
 `},
+	"reyloEachPrepared": {imports: []string{"context", "database/sql", "iter"}, src: `// reyloEachPrepared is reyloEach for a statement that is prepared first.
+func reyloEachPrepared[T any](ctx context.Context, db DBTX, query string, args []any, scan func(*sql.Rows) (T, error)) iter.Seq2[T, error] {
+	return func(yield func(T, error) bool) {
+		stmt, err := db.PrepareContext(ctx, query)
+		if err != nil {
+			var zero T
+			yield(zero, err)
+			return
+		}
+		defer stmt.Close()
+		reyloEach(ctx, reyloPrepared{db, stmt}, query, args, scan)(yield)
+	}
+}
+
+// reyloPrepared runs a statement in place of its text.
+type reyloPrepared struct {
+	DBTX
+	stmt *sql.Stmt
+}
+
+func (p reyloPrepared) QueryContext(ctx context.Context, _ string, args ...any) (*sql.Rows, error) {
+	return p.stmt.QueryContext(ctx, args...)
+}
+`},
 	"reyloMySQLFloat": {imports: []string{"fmt", "math", "strconv"}, needs: []string{"reyloUnwritten"}, src: `// reyloMySQLFloat is a member's float as the text of its digits, which MySQL reads exactly: it reads some of JSON's
 // numbers as the float beside theirs.
 func reyloMySQLFloat[T float32 | float64](v *T) any {
@@ -2252,6 +2276,18 @@ func reyloNVarChar(parameter string, n int, v *string) reyloParam {
 		length += utf16.RuneLen(r)
 	}
 	return reyloSized("nvarchar", n, length, *v)
+}
+`},
+	"reyloFactor": {imports: []string{"fmt", "strings"}, needs: []string{"reyloDecimal"}, src: `// reyloFactor declares a decimal that makes a product, which SQL Server keeps few decimals of where its factors
+// have more than 38 digits between them: with 16 digits, or as many as the value has and one to spare.
+func reyloFactor(parameter string, v *string) reyloParam {
+	if v == nil {
+		return reyloParam{"decimal(16, 15)", nil}
+	}
+	before, after, _ := strings.Cut(strings.TrimLeft(strings.TrimSpace(*v), "+-"), ".")
+	whole, scale := len(strings.TrimLeft(before, "0")), len(strings.TrimRight(after, "0"))
+	scale = max(scale, 15-whole)
+	return reyloDecimal(parameter, fmt.Sprintf("decimal(%d, %d)", min(whole+1+scale, 38), scale), whole, scale, v)
 }
 `},
 	"reyloDecimal": {imports: []string{"fmt", "strings"}, needs: []string{"reyloNVarChar", "reyloKeeps", "reyloNamed"}, src: `// reyloDecimal declares a decimal as the type the statement gives it, which holds whole digits before the

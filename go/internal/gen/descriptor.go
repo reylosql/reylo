@@ -2,6 +2,7 @@ package gen
 
 import (
 	"encoding/json"
+	"slices"
 	"strings"
 )
 
@@ -46,6 +47,20 @@ func (d Descriptor) sent() string {
 		return sql
 	}
 	return commented(sql, d.tag, d.Dialect.Name)
+}
+
+// prepares says whether a statement is prepared before it runs, whatever the driver does with one that isn't: with its
+// interpolateParams, go-sql-driver/mysql writes the values into the text.
+func (d Descriptor) prepares() bool {
+	return d.Dialect.Name == "mysql" && slices.ContainsFunc(d.Params, misread)
+}
+
+// misread says whether MySQL may read a parameter as another value once the driver has written it into a text. It
+// writes a decimal or a time in quotes, which arithmetic and an IN read as a double, and a comparison as text, and 5.0
+// as the integer 5.
+func misread(s Slot) bool {
+	t := valueKind(s.Type)
+	return t != nil && (t.Kind == "decimal" || t.Kind == "float" || t.Kind == "duration")
 }
 
 // untailed is a SQLite statement without the semicolon that ends it and what follows, which is comments and

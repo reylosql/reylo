@@ -118,6 +118,16 @@ func TestLongDecimals(t *testing.T) {
 	}
 }
 
+// TestRate keeps every digit of a decimal's product with a parameter: with 6 decimals, 158.5549998 would round to 158.56.
+func TestRate(t *testing.T) {
+	ctx, db := t.Context(), open(t)
+	for rate, want := range map[string]string{"1.08347": "158.55", "1": "146.34", "-0.5": "-73.17", "0.0000000000000001": "0.00"} {
+		if total, err := (mssqldb.AtRateQuery{Rate: rate}).Run(ctx, db); err != nil || total.Total == nil || *total.Total != want {
+			t.Errorf("at %s: %+v %v, want %s", rate, total, err, want)
+		}
+	}
+}
+
 // TestResultSets refuses a second result set: with a trigger that selects, the first holds the trigger's rows.
 func TestResultSets(t *testing.T) {
 	ctx, db := t.Context(), open(t)
