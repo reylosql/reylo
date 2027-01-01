@@ -38,7 +38,7 @@ func (q OrderStatsQuery) Run(ctx context.Context, db DBTX) (OrderStatsRow, error
 	if err != nil {
 		return OrderStatsRow{}, err
 	}
-	return reyloExactlyOne(rows, scanOrderStatsRow)
+	return reyloExactlyOne("order_stats.sql", rows, scanOrderStatsRow)
 }
 
 func scanOrderStatsRow(rows driver.Rows) (r OrderStatsRow, err error) {

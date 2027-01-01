@@ -30,7 +30,7 @@ func (q CastNumberQuery) Run(ctx context.Context, db DBTX) (CastNumberRow, error
 	if err != nil {
 		return CastNumberRow{}, err
 	}
-	return reyloExactlyOne(rows, scanCastNumberRow)
+	return reyloExactlyOne("cast_number.sql", rows, scanCastNumberRow)
 }
 
 func scanCastNumberRow(rows *sql.Rows) (r CastNumberRow, err error) {

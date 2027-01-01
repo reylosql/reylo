@@ -17,12 +17,12 @@ type DBTX interface {
 var ErrTooManyRows = errors.New("the statement returned more than one row")
 
 // reyloExactlyOne reads the row of a statement that returns exactly one: sql.ErrNoRows when there is none.
-func reyloExactlyOne[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (T, error) {
-	r, err := reyloAtMostOne(rows, scan)
+func reyloExactlyOne[T any](file string, rows *sql.Rows, scan func(*sql.Rows) (T, error)) (T, error) {
+	r, err := reyloAtMostOne(file, rows, scan)
 	if err != nil || r == nil {
 		var zero T
 		if err == nil {
-			err = sql.ErrNoRows
+			err = fmt.Errorf("%s: %w", file, sql.ErrNoRows)
 		}
 		return zero, err
 	}
@@ -30,7 +30,7 @@ func reyloExactlyOne[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (T,
 }
 
 // reyloAtMostOne reads the row of a statement that returns at most one: nil when there is none.
-func reyloAtMostOne[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (_ *T, err error) {
+func reyloAtMostOne[T any](file string, rows *sql.Rows, scan func(*sql.Rows) (T, error)) (_ *T, err error) {
 	defer reyloCloseRows(rows, &err)
 	if !rows.Next() {
 		return nil, rows.Err()
@@ -40,7 +40,7 @@ func reyloAtMostOne[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (_ *
 		return nil, err
 	}
 	if rows.Next() {
-		return nil, ErrTooManyRows
+		return nil, fmt.Errorf("%s: %w", file, ErrTooManyRows)
 	}
 	return &r, rows.Err()
 }

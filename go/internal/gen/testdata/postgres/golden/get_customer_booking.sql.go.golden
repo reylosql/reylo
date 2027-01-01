@@ -36,7 +36,7 @@ func (q GetCustomerBookingQuery) Run(ctx context.Context, db DBTX) (*GetCustomer
 	if err != nil {
 		return nil, err
 	}
-	return reyloAtMostOne(rows, scanGetCustomerBookingRow)
+	return reyloAtMostOne("get_customer_booking.sql", rows, scanGetCustomerBookingRow)
 }
 
 // Queue adds the statement to a batch. Its result is there once the batch's results are closed. pgx reads
@@ -44,7 +44,7 @@ func (q GetCustomerBookingQuery) Run(ctx context.Context, db DBTX) (*GetCustomer
 func (q GetCustomerBookingQuery) Queue(b *pgx.Batch) *Queued[*GetCustomerBookingRow] {
 	r := new(Queued[*GetCustomerBookingRow])
 	b.Queue(getCustomerBookingSQL, q.ID).Query(func(rows pgx.Rows) error {
-		r.value, r.err = reyloAtMostOne(rows, scanGetCustomerBookingRow)
+		r.value, r.err = reyloAtMostOne("get_customer_booking.sql", rows, scanGetCustomerBookingRow)
 		r.done = true
 		return r.err
 	})

@@ -31,7 +31,7 @@ func (q GetPlaceQuery) Run(ctx context.Context, db DBTX) (*GetPlaceRow, error) {
 	if err != nil {
 		return nil, err
 	}
-	return reyloAtMostOne(rows, scanGetPlaceRow)
+	return reyloAtMostOne("get_place.sql", rows, scanGetPlaceRow)
 }
 
 // Queue adds the statement to a batch. Its result is there once the batch's results are closed. pgx reads
@@ -39,7 +39,7 @@ func (q GetPlaceQuery) Run(ctx context.Context, db DBTX) (*GetPlaceRow, error) {
 func (q GetPlaceQuery) Queue(b *pgx.Batch) *Queued[*GetPlaceRow] {
 	r := new(Queued[*GetPlaceRow])
 	b.Queue(getPlaceSQL, q.ID).Query(func(rows pgx.Rows) error {
-		r.value, r.err = reyloAtMostOne(rows, scanGetPlaceRow)
+		r.value, r.err = reyloAtMostOne("get_place.sql", rows, scanGetPlaceRow)
 		r.done = true
 		return r.err
 	})

@@ -34,7 +34,7 @@ func (q CastLengthsQuery) Run(ctx context.Context, db DBTX) (CastLengthsRow, err
 	if err != nil {
 		return CastLengthsRow{}, err
 	}
-	return reyloExactlyOne(rows, scanCastLengthsRow)
+	return reyloExactlyOne("cast_lengths.sql", rows, scanCastLengthsRow)
 }
 
 func scanCastLengthsRow(rows *sql.Rows) (r CastLengthsRow, err error) {

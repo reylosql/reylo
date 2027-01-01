@@ -256,12 +256,34 @@ fn available_generators(project: &Project) -> String {
 
 /// Where Go's generator runs, for a run of this binary that names it: Reylo for Go's own command
 /// (`go/cmd/reylo`) writes Go itself, and this binary only analyzes for it.
-pub(crate) const GO_MODULE: &str = "reylo generate:go runs from a Go module: go tool reylo generate:go ./... (after go get -tool github.com/reylosql/reylo/go/cmd/reylo)";
+pub(crate) const GO_MODULE: &str = "generate:go runs from Reylo's Go module: go tool reylo generate:go (after go get -tool github.com/reylosql/reylo/go/cmd/reylo)";
+
+/// The variable that command names itself by, where it is what runs this binary.
+pub(crate) const FROM_GO: &str = "REYLO_GO_MODULE";
+
+/// Whether it is.
+pub(crate) fn from_go() -> bool {
+    std::env::var_os(FROM_GO).is_some()
+}
+
+/// Whether `name` is a generator this run has.
+fn is_generator(name: &str) -> bool {
+    BUILTIN_GENERATORS.contains(&name) || name == "go" && from_go()
+}
+
+/// The program that runs Reylo's command `sub`: this binary, or the command of Reylo's Go module, whose generator
+/// is its own.
+pub(crate) fn program(sub: Option<&str>) -> std::io::Result<PathBuf> {
+    match std::env::var_os(FROM_GO) {
+        Some(go) if sub == Some("generate:go") => Ok(go.into()),
+        _ => std::env::current_exe(),
+    }
+}
 
 /// The built-in generators' commands, as `reylo generate:typescript or reylo generate:rust-sqlx`. Blood's
 /// has its own help, and is listed once its docs are.
 pub(crate) fn builtins(conjunction: &str) -> String {
-    let listed: Vec<_> = BUILTIN_GENERATORS.iter().filter(|name| **name != "blood").collect();
+    let listed: Vec<_> = from_go().then_some(&"go").into_iter().chain(BUILTIN_GENERATORS.iter().filter(|name| **name != "blood")).collect();
     let (last, others) = listed.split_last().expect("a built-in generator");
     let commands: Vec<_> = others.iter().map(|name| format!("reylo generate:{name}")).collect();
     format!("{} {conjunction} reylo generate:{last}", commands.join(", "))
@@ -271,7 +293,7 @@ pub(crate) fn builtins(conjunction: &str) -> String {
 /// other than as `[reylo, generate:<name>, ...]`, as through `npx`: its output would be read as a
 /// JSON-RPC reply. `label` names it, as `generator \`queries\``.
 fn check_builtin(label: &str, command: &[String]) -> Result<(), String> {
-    let is_builtin = |arg: &str| arg.strip_prefix("generate:").is_some_and(|b| BUILTIN_GENERATORS.contains(&b));
+    let is_builtin = |arg: &str| arg.strip_prefix("generate:").is_some_and(is_generator);
     match command {
         [reylo, rest @ ..] if reylo == "reylo" => match rest.first() {
             Some(sub) if is_builtin(sub) => Ok(()),
@@ -300,7 +322,7 @@ fn builtin(command: &[String]) -> Option<&str> {
 /// positional paths scope only the analysis handed to the other generators, since a built-in writes
 /// one whole file from the files its own arguments name. `url` is the run's `--url`, written out in full.
 fn run_builtin(target: &Target<'_>, url: Option<&str>, project_file: Option<&Path>) -> i32 {
-    let exe = match std::env::current_exe() {
+    let exe = match program(target.command.get(1).map(String::as_str)) {
         Ok(exe) => exe,
         Err(e) => {
             eprintln!("{} {}: cannot find the reylo binary to run: {e}", Stream::Stderr.paint("bold red", "✗"), target.name.unwrap_or("generator"));
@@ -684,12 +706,12 @@ pub(crate) fn build_command(program: &str, args: &[String], work_dir: &Path, pro
             // A batch file is run through cmd.exe by the standard library, which writes each argument so
             // that cmd.exe reads it whole, or refuses one it can't.
             let mut cmd = Command::new(resolved);
-            cmd.args(args).current_dir(work_dir).envs(env).env("REYLO_PROJECT_ROOT", project_root);
+            cmd.args(args).current_dir(work_dir).envs(env).env("REYLO_PROJECT_ROOT", project_root).env_remove(FROM_GO);
             return cmd;
         }
     }
     let mut cmd = Command::new(program);
-    cmd.args(args).current_dir(work_dir).envs(env).env("REYLO_PROJECT_ROOT", project_root);
+    cmd.args(args).current_dir(work_dir).envs(env).env("REYLO_PROJECT_ROOT", project_root).env_remove(FROM_GO);
     cmd
 }
 

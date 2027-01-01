@@ -110,7 +110,7 @@ func (q GetOrderQuery) Run(ctx context.Context, db DBTX) (*GetOrderRow, error) {
 	if err != nil {
 		return nil, err
 	}
-	return reyloAtMostOne(rows, scanGetOrderRow)
+	return reyloAtMostOne("get_order.sql", rows, scanGetOrderRow)
 }
 
 func scanGetOrderRow(rows driver.Rows) (r GetOrderRow, err error) {

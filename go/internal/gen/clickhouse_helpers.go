@@ -268,7 +268,7 @@ func reyloCHBig(bits uint, unsigned, nullable bool) func(*big.Int, bool) (string
 		case v == nil && nullable:
 			return reyloCHNull(top), nil
 		case v == nil:
-			return "", errors.New("null, which it takes none of")
+			return "", errors.New("it is null, and the statement takes no null for it")
 		}
 		first, end := new(big.Int), new(big.Int).Lsh(big.NewInt(1), bits)
 		if !unsigned {
@@ -381,7 +381,7 @@ func reyloCHQuoted(text string, top bool) string {
 	return func(v netip.Addr, top bool) (string, error) {
 		switch {
 		case !v.IsValid():
-			return "", errors.New("null, which it takes none of")
+			return "", errors.New("it is null, and the statement takes no null for it")
 		case v.Is4() != four:
 			return "", fmt.Errorf("%s is no address of its type", v)
 		case v.Zone() != "":

@@ -37,7 +37,7 @@ func (q InsertCodeQuery) Run(ctx context.Context, db DBTX) (InsertCodeRow, error
 	if err != nil {
 		return InsertCodeRow{}, err
 	}
-	return reyloExactlyOne(rows, scanInsertCodeRow)
+	return reyloExactlyOne("insert_code.sql", rows, scanInsertCodeRow)
 }
 
 func scanInsertCodeRow(rows *sql.Rows) (r InsertCodeRow, err error) {

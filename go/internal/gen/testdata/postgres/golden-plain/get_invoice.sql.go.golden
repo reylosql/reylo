@@ -62,7 +62,7 @@ func (q GetInvoiceQuery) Run(ctx context.Context, db DBTX) (*GetInvoiceRow, erro
 	if err != nil {
 		return nil, err
 	}
-	return reyloAtMostOne(rows, scanGetInvoiceRow)
+	return reyloAtMostOne("get_invoice.sql", rows, scanGetInvoiceRow)
 }
 
 // Queue adds the statement to a batch. Its result is there once the batch's results are closed. pgx reads
@@ -70,7 +70,7 @@ func (q GetInvoiceQuery) Run(ctx context.Context, db DBTX) (*GetInvoiceRow, erro
 func (q GetInvoiceQuery) Queue(b *pgx.Batch) *Queued[*GetInvoiceRow] {
 	r := new(Queued[*GetInvoiceRow])
 	b.Queue(getInvoiceSQL, q.ID).Query(func(rows pgx.Rows) error {
-		r.value, r.err = reyloAtMostOne(rows, scanGetInvoiceRow)
+		r.value, r.err = reyloAtMostOne("get_invoice.sql", rows, scanGetInvoiceRow)
 		r.done = true
 		return r.err
 	})

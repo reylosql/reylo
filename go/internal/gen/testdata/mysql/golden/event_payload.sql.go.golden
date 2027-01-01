@@ -81,7 +81,7 @@ func (q EventPayloadQuery) Run(ctx context.Context, db DBTX) (*EventPayloadRow, 
 	if err != nil {
 		return nil, err
 	}
-	return reyloAtMostOne(rows, scanEventPayloadRow)
+	return reyloAtMostOne("event_payload.sql", rows, scanEventPayloadRow)
 }
 
 func scanEventPayloadRow(rows *sql.Rows) (r EventPayloadRow, err error) {

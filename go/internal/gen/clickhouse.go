@@ -76,12 +76,12 @@ var ErrNoRows = errors.New("the statement returned no row")
 var ErrTooManyRows = errors.New("the statement returned more than one row")
 
 // reyloExactlyOne reads the row of a statement that returns exactly one: ErrNoRows when there is none.
-func reyloExactlyOne[T any](rows driver.Rows, scan func(driver.Rows) (T, error)) (T, error) {
-	r, err := reyloAtMostOne(rows, scan)
+func reyloExactlyOne[T any](file string, rows driver.Rows, scan func(driver.Rows) (T, error)) (T, error) {
+	r, err := reyloAtMostOne(file, rows, scan)
 	if err != nil || r == nil {
 		var zero T
 		if err == nil {
-			err = ErrNoRows
+			err = fmt.Errorf("%s: %w", file, ErrNoRows)
 		}
 		return zero, err
 	}
@@ -89,7 +89,7 @@ func reyloExactlyOne[T any](rows driver.Rows, scan func(driver.Rows) (T, error))
 }
 
 // reyloAtMostOne reads the row of a statement that returns at most one: nil when there is none.
-func reyloAtMostOne[T any](rows driver.Rows, scan func(driver.Rows) (T, error)) (_ *T, err error) {
+func reyloAtMostOne[T any](file string, rows driver.Rows, scan func(driver.Rows) (T, error)) (_ *T, err error) {
 	defer reyloCloseRows(rows, &err)
 	if !rows.Next() {
 		return nil, rows.Err()
@@ -99,7 +99,7 @@ func reyloAtMostOne[T any](rows driver.Rows, scan func(driver.Rows) (T, error)) 
 		return nil, err
 	}
 	if rows.Next() {
-		return nil, ErrTooManyRows
+		return nil, fmt.Errorf("%s: %w", file, ErrTooManyRows)
 	}
 	return &r, rows.Err()
 }
@@ -454,7 +454,7 @@ func clickhouseBody(m *mapper, q query, card, sqlConst string, args []string, co
 		b.WriteString("}\n\n")
 	}
 	run := func(doc, result, failed, collect string) {
-		fmt.Fprintf(&b, "// Run runs the statement and returns %s.\nfunc (q %s) Run(ctx context.Context, db DBTX) (%s, error) {\n\trows, err := reyloQuery(ctx, db, %q, %s, %s%s)\n\tif err != nil {\n\t\treturn %s, err\n\t}\n\treturn %s(rows, %s)\n}\n\n", doc, queryName, result, q.source, sqlConst, columns, list, failed, collect, scan)
+		fmt.Fprintf(&b, "// Run runs the statement and returns %s.\nfunc (q %s) Run(ctx context.Context, db DBTX) (%s, error) {\n\trows, err := reyloQuery(ctx, db, %q, %s, %s%s)\n\tif err != nil {\n\t\treturn %s, err\n\t}\n\treturn %s, %s)\n}\n\n", doc, queryName, result, q.source, sqlConst, columns, list, failed, collect, scan)
 	}
 	switch card {
 	case "none":
@@ -462,12 +462,12 @@ func clickhouseBody(m *mapper, q query, card, sqlConst string, args []string, co
 		fmt.Fprintf(&b, "// Run runs the statement.\nfunc (q %s) Run(ctx context.Context, db DBTX) error {\n\treturn reyloExec(ctx, db, %q, %s%s)\n}\n", queryName, q.source, sqlConst, list)
 		return b.String(), nil
 	case "one":
-		run("its one row", rowName, rowName+"{}", "reyloExactlyOne")
+		run("its one row", rowName, rowName+"{}", fmt.Sprintf("reyloExactlyOne(%q, rows", q.source))
 	case "at_most_one":
-		run("its row, or nil when it finds none", "*"+rowName, "nil", "reyloAtMostOne")
+		run("its row, or nil when it finds none", "*"+rowName, "nil", fmt.Sprintf("reyloAtMostOne(%q, rows", q.source))
 	case "many":
 		m.file.imports["iter"] = true
-		run("every row", "[]"+rowName, "nil", "reyloCollect")
+		run("every row", "[]"+rowName, "nil", "reyloCollect(rows")
 		fmt.Fprintf(&b, "// All runs the statement and yields its rows as they arrive.\nfunc (q %s) All(ctx context.Context, db DBTX) iter.Seq2[%s, error] {\n\treturn reyloEach(ctx, db, %q, %s, %s, []reyloCHText{%s}, %s)\n}\n\n", queryName, rowName, q.source, sqlConst, columns, strings.Join(args, ", "), scan)
 	default:
 		return "", fmt.Errorf("the statement's cardinality %q is new to this generator", card)

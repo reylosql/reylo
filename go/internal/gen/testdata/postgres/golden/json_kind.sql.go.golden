@@ -30,7 +30,7 @@ func (q JSONKindQuery) Run(ctx context.Context, db DBTX) (JSONKindRow, error) {
 	if err != nil {
 		return JSONKindRow{}, err
 	}
-	return pgx.CollectExactlyOneRow(rows, scanJSONKindRow)
+	return reyloExactlyOne("json_kind.sql", rows, scanJSONKindRow)
 }
 
 // Queue adds the statement to a batch. Its result is there once the batch's results are closed. pgx reads
@@ -38,7 +38,7 @@ func (q JSONKindQuery) Run(ctx context.Context, db DBTX) (JSONKindRow, error) {
 func (q JSONKindQuery) Queue(b *pgx.Batch) *Queued[JSONKindRow] {
 	r := new(Queued[JSONKindRow])
 	b.Queue(jsonKindSQL, reyloNamed("json_kind.sql: parameter :tags", reyloHeld(jsonKindTagsSchema, reyloJSONArg(q.Tags)))).Query(func(rows pgx.Rows) error {
-		r.value, r.err = pgx.CollectExactlyOneRow(rows, scanJSONKindRow)
+		r.value, r.err = reyloExactlyOne("json_kind.sql", rows, scanJSONKindRow)
 		r.done = true
 		return r.err
 	})

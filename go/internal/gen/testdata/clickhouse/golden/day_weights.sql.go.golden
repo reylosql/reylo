@@ -33,7 +33,7 @@ func (q DayWeightsQuery) Run(ctx context.Context, db DBTX) (DayWeightsRow, error
 	if err != nil {
 		return DayWeightsRow{}, err
 	}
-	return reyloExactlyOne(rows, scanDayWeightsRow)
+	return reyloExactlyOne("day_weights.sql", rows, scanDayWeightsRow)
 }
 
 func scanDayWeightsRow(rows driver.Rows) (r DayWeightsRow, err error) {

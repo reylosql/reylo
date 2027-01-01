@@ -42,7 +42,7 @@ func (q CheckListsQuery) Run(ctx context.Context, db DBTX) (CheckListsRow, error
 	if err != nil {
 		return CheckListsRow{}, err
 	}
-	return reyloExactlyOne(rows, scanCheckListsRow)
+	return reyloExactlyOne("check_lists.sql", rows, scanCheckListsRow)
 }
 
 func scanCheckListsRow(rows *sql.Rows) (r CheckListsRow, err error) {

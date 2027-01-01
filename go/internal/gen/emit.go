@@ -255,11 +255,11 @@ func pgxBody(m *mapper, q query, card, sqlConst string, args []string, cols []co
 	case "one":
 		fmt.Fprintf(&b, "// Run runs the statement and returns its one row.\n")
 		fmt.Fprintf(&b, "func (q %s) Run(ctx context.Context, db DBTX) (%s, error) {\n", queryName, rowName)
-		fmt.Fprintf(&b, "\trows, err := db.Query(ctx, %s%s)\n\tif err != nil {\n\t\treturn %s{}, err\n\t}\n\treturn pgx.CollectExactlyOneRow(rows, %s)\n}\n\n", sqlConst, argList, rowName, scan)
+		fmt.Fprintf(&b, "\trows, err := db.Query(ctx, %s%s)\n\tif err != nil {\n\t\treturn %s{}, err\n\t}\n\treturn reyloExactlyOne(%q, rows, %s)\n}\n\n", sqlConst, argList, rowName, q.source, scan)
 	case "at_most_one":
 		fmt.Fprintf(&b, "// Run runs the statement and returns its row, or nil when it finds none.\n")
 		fmt.Fprintf(&b, "func (q %s) Run(ctx context.Context, db DBTX) (*%s, error) {\n", queryName, rowName)
-		fmt.Fprintf(&b, "\trows, err := db.Query(ctx, %s%s)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\treturn reyloAtMostOne(rows, %s)\n}\n\n", sqlConst, argList, scan)
+		fmt.Fprintf(&b, "\trows, err := db.Query(ctx, %s%s)\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\treturn reyloAtMostOne(%q, rows, %s)\n}\n\n", sqlConst, argList, q.source, scan)
 	case "many":
 		fmt.Fprintf(&b, "// Run runs the statement and returns every row.\n")
 		fmt.Fprintf(&b, "func (q %s) Run(ctx context.Context, db DBTX) ([]%s, error) {\n", queryName, rowName)
@@ -277,9 +277,9 @@ func pgxBody(m *mapper, q query, card, sqlConst string, args []string, cols []co
 	case "none":
 		fmt.Fprintf(&b, "\tb.Queue(%s%s).Exec(func(tag pgconn.CommandTag) error {\n\t\tr.value, r.done = tag.RowsAffected(), true\n\t\treturn nil\n\t})\n", sqlConst, argList)
 	case "one":
-		fmt.Fprintf(&b, "\tb.Queue(%s%s).Query(func(rows pgx.Rows) error {\n\t\tr.value, r.err = pgx.CollectExactlyOneRow(rows, %s)\n\t\tr.done = true\n\t\treturn r.err\n\t})\n", sqlConst, argList, scan)
+		fmt.Fprintf(&b, "\tb.Queue(%s%s).Query(func(rows pgx.Rows) error {\n\t\tr.value, r.err = reyloExactlyOne(%q, rows, %s)\n\t\tr.done = true\n\t\treturn r.err\n\t})\n", sqlConst, argList, q.source, scan)
 	case "at_most_one":
-		fmt.Fprintf(&b, "\tb.Queue(%s%s).Query(func(rows pgx.Rows) error {\n\t\tr.value, r.err = reyloAtMostOne(rows, %s)\n\t\tr.done = true\n\t\treturn r.err\n\t})\n", sqlConst, argList, scan)
+		fmt.Fprintf(&b, "\tb.Queue(%s%s).Query(func(rows pgx.Rows) error {\n\t\tr.value, r.err = reyloAtMostOne(%q, rows, %s)\n\t\tr.done = true\n\t\treturn r.err\n\t})\n", sqlConst, argList, q.source, scan)
 	case "many":
 		fmt.Fprintf(&b, "\tb.Queue(%s%s).Query(func(rows pgx.Rows) error {\n\t\tr.value, r.err = pgx.CollectRows(rows, %s)\n\t\tr.done = true\n\t\treturn r.err\n\t})\n", sqlConst, argList, scan)
 	}
@@ -340,11 +340,11 @@ func sqlBody(m *mapper, q query, card, sqlConst string, args []string, cols []co
 	case "one":
 		fmt.Fprintf(&b, "// Run runs the statement and returns its one row.\n")
 		fmt.Fprintf(&b, "func (q %s) Run(ctx context.Context, db DBTX) (%s, error) {\n", queryName, rowName)
-		fmt.Fprintf(&b, "\trows, err := %s\n\tif err != nil {\n\t\treturn %s{}, err\n\t}\n\treturn reyloExactlyOne(rows, %s)\n}\n\n", run("Query", rowName+"{}"), rowName, scan)
+		fmt.Fprintf(&b, "\trows, err := %s\n\tif err != nil {\n\t\treturn %s{}, err\n\t}\n\treturn reyloExactlyOne(%q, rows, %s)\n}\n\n", run("Query", rowName+"{}"), rowName, q.source, scan)
 	case "at_most_one":
 		fmt.Fprintf(&b, "// Run runs the statement and returns its row, or nil when it finds none.\n")
 		fmt.Fprintf(&b, "func (q %s) Run(ctx context.Context, db DBTX) (*%s, error) {\n", queryName, rowName)
-		fmt.Fprintf(&b, "\trows, err := %s\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\treturn reyloAtMostOne(rows, %s)\n}\n\n", run("Query", "nil"), scan)
+		fmt.Fprintf(&b, "\trows, err := %s\n\tif err != nil {\n\t\treturn nil, err\n\t}\n\treturn reyloAtMostOne(%q, rows, %s)\n}\n\n", run("Query", "nil"), q.source, scan)
 	case "many":
 		fmt.Fprintf(&b, "// Run runs the statement and returns every row.\n")
 		fmt.Fprintf(&b, "func (q %s) Run(ctx context.Context, db DBTX) ([]%s, error) {\n", queryName, rowName)
@@ -1059,7 +1059,7 @@ func emitPackage(p *pkg) ([]byte, error) {
 		p.uses["reyloCHRows"] = true
 		return emitPackageOn(p, clickhouseBase, "context", "errors", "fmt", "iter", "github.com/ClickHouse/clickhouse-go/v2", "github.com/ClickHouse/clickhouse-go/v2/lib/driver")
 	}
-	return emitPackageOn(p, sqlBase, "context", "database/sql", "errors", "iter")
+	return emitPackageOn(p, sqlBase, "context", "database/sql", "errors", "fmt", "iter")
 }
 
 func emitPgxPackage(p *pkg) ([]byte, error) {
@@ -1067,7 +1067,7 @@ func emitPgxPackage(p *pkg) ([]byte, error) {
 	if err != nil {
 		return nil, err
 	}
-	for _, imp := range []string{"context", "errors", "iter", "github.com/jackc/pgx/v5", "github.com/jackc/pgx/v5/pgconn"} {
+	for _, imp := range []string{"context", "errors", "fmt", "iter", "github.com/jackc/pgx/v5", "github.com/jackc/pgx/v5/pgconn"} {
 		imports[imp] = true
 	}
 	maps.Copy(imports, p.imports)
@@ -1122,8 +1122,21 @@ func (q *Queued[T]) Result() (T, error) {
 	return q.value, q.err
 }
 
+// reyloExactlyOne reads the row of a statement that returns exactly one: pgx.ErrNoRows when there is none.
+func reyloExactlyOne[T any](file string, rows pgx.Rows, scan pgx.RowToFunc[T]) (T, error) {
+	r, err := reyloAtMostOne(file, rows, scan)
+	if err != nil || r == nil {
+		var zero T
+		if err == nil {
+			err = fmt.Errorf("%s: %w", file, pgx.ErrNoRows)
+		}
+		return zero, err
+	}
+	return *r, nil
+}
+
 // reyloAtMostOne reads the row of a statement that returns at most one: nil when there is none.
-func reyloAtMostOne[T any](rows pgx.Rows, scan pgx.RowToFunc[T]) (*T, error) {
+func reyloAtMostOne[T any](file string, rows pgx.Rows, scan pgx.RowToFunc[T]) (*T, error) {
 	defer rows.Close()
 	if !rows.Next() {
 		return nil, rows.Err()
@@ -1133,7 +1146,7 @@ func reyloAtMostOne[T any](rows pgx.Rows, scan pgx.RowToFunc[T]) (*T, error) {
 		return nil, err
 	}
 	if rows.Next() {
-		return nil, pgx.ErrTooManyRows
+		return nil, fmt.Errorf("%s: %w", file, pgx.ErrTooManyRows)
 	}
 	return &r, rows.Err()
 }

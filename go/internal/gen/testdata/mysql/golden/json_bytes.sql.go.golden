@@ -40,7 +40,7 @@ func (q JSONBytesQuery) Run(ctx context.Context, db DBTX) (*JSONBytesRow, error)
 	if err != nil {
 		return nil, err
 	}
-	return reyloAtMostOne(rows, scanJSONBytesRow)
+	return reyloAtMostOne("json_bytes.sql", rows, scanJSONBytesRow)
 }
 
 func scanJSONBytesRow(rows *sql.Rows) (r JSONBytesRow, err error) {

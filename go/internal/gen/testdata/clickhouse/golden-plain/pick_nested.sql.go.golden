@@ -35,7 +35,7 @@ func (q PickNestedQuery) Run(ctx context.Context, db DBTX) (PickNestedRow, error
 	if err != nil {
 		return PickNestedRow{}, err
 	}
-	return reyloExactlyOne(rows, scanPickNestedRow)
+	return reyloExactlyOne("pick_nested.sql", rows, scanPickNestedRow)
 }
 
 func scanPickNestedRow(rows driver.Rows) (r PickNestedRow, err error) {

@@ -28,7 +28,7 @@ func (q GetPlaceQuery) Run(ctx context.Context, db DBTX) (*GetPlaceRow, error) {
 	if err != nil {
 		return nil, err
 	}
-	return reyloAtMostOne(rows, scanGetPlaceRow)
+	return reyloAtMostOne("get_place.sql", rows, scanGetPlaceRow)
 }
 
 func scanGetPlaceRow(rows *sql.Rows) (r GetPlaceRow, err error) {

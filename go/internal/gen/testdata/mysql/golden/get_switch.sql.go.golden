@@ -29,7 +29,7 @@ func (q GetSwitchQuery) Run(ctx context.Context, db DBTX) (*GetSwitchRow, error)
 	if err != nil {
 		return nil, err
 	}
-	return reyloAtMostOne(rows, scanGetSwitchRow)
+	return reyloAtMostOne("get_switch.sql", rows, scanGetSwitchRow)
 }
 
 func scanGetSwitchRow(rows *sql.Rows) (r GetSwitchRow, err error) {

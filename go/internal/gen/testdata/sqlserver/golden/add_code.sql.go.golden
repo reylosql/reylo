@@ -27,7 +27,7 @@ func (q AddCodeQuery) Run(ctx context.Context, db DBTX) (AddCodeRow, error) {
 	if err != nil {
 		return AddCodeRow{}, err
 	}
-	return reyloExactlyOne(rows, scanAddCodeRow)
+	return reyloExactlyOne("add_code.sql", rows, scanAddCodeRow)
 }
 
 func scanAddCodeRow(rows *sql.Rows) (r AddCodeRow, err error) {

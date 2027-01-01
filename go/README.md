@@ -64,7 +64,17 @@ A package is written whole, so a path to one `.sql` file writes its whole direct
 - **A `.sql` file whose name starts with `_` or `.`** is passed over, as Go passes over such a `.go` file.
 - **A `.sql` file named for a system**, such as `maintenance_windows.sql`, is written to `maintenance_windows_.sql.go`. Go would build `maintenance_windows.sql.go` on Windows alone.
 - **A `.sql.go` whose `.sql` file is gone** is removed on the next run, and `reylo.go` once they all are.
-- **A file `reylo generate` didn't write** is never replaced.
+- **A file `reylo generate:go` didn't write** is never replaced.
+
+Generate again after an edited query, a changed schema or a new version of Reylo. In CI, `--check` compares without writing, and exits with 1 where a file is out of date, missing or left over:
+
+```sh
+go tool reylo generate:go ./... --check
+```
+
+A statement is read from `reylo/.cache/` where that holds its analysis, and with no database from there alone. `REYLO_OFFLINE=1` reads nothing else, and `REYLO_REQUIRE_LIVE=1` fails where the database can't be reached. A run with an error writes nothing.
+
+`reylo run` and `generators:` take it as the other generators, as `[reylo, generate:go, ./...]`.
 
 ## Types
 
@@ -281,4 +291,4 @@ Set `sqlcommenter: false` in `.reylo.yaml` to leave it out.
 
 ## Status
 
-A preview: the generated API may change before its release. `internal/gen`'s tests compare the code written for each dialect's statements in `internal/gen/testdata` with its golden files; `e2e/run.sh` generates that code on live databases and runs it on each driver above, the oldest version included. It also writes and reads back every type of each database in every place a value can be: `e2e/matrix/refused/` lists each value the code refuses, and every other one comes back exactly.
+A preview: the generated API may change. It has no run-time filters yet, and no migrations from an app's own code. `internal/gen`'s tests compare the code written for each dialect's statements in `internal/gen/testdata` with its golden files; `e2e/run.sh` generates that code on live databases and runs it on each driver above, the oldest version included. It also writes and reads back every type of each database in every place a value can be: `e2e/matrix/refused/` lists each value the code refuses, and every other one comes back exactly.

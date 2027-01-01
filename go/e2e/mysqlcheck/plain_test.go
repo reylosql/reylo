@@ -161,7 +161,7 @@ func TestGeometry(t *testing.T) {
 	if _, err := (mysqlcodecs.InsertPlaceQuery{ID: 9, Spot: spot, Area: (*geom.Polygon)(nil)}).Run(ctx, db); err != nil {
 		t.Error(err)
 	}
-	for want, spot := range map[string]geom.T{"SRID": geom.NewPointFlat(geom.XY, []float64{1, 2}), "holds no geometry": geom.NewPointFlat(geom.XYZ, []float64{1, 2, 3}).SetSRID(4326), "null, which it takes none of": nil} {
+	for want, spot := range map[string]geom.T{"SRID": geom.NewPointFlat(geom.XY, []float64{1, 2}), "holds no geometry": geom.NewPointFlat(geom.XYZ, []float64{1, 2, 3}).SetSRID(4326), "it is null, and the statement takes no null for it": nil} {
 		if _, err := (mysqlcodecs.InsertPlaceQuery{ID: 7, Spot: spot}).Run(ctx, db); err == nil || !strings.Contains(err.Error(), want) {
 			t.Errorf("%v: %v", spot, err)
 		}

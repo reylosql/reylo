@@ -24,7 +24,7 @@ func (q MostPulsesQuery) Run(ctx context.Context, db DBTX) (MostPulsesRow, error
 	if err != nil {
 		return MostPulsesRow{}, err
 	}
-	return reyloExactlyOne(rows, scanMostPulsesRow)
+	return reyloExactlyOne("most_pulses.sql", rows, scanMostPulsesRow)
 }
 
 func scanMostPulsesRow(rows *sql.Rows) (r MostPulsesRow, err error) {

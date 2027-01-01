@@ -1,6 +1,7 @@
 # Written by run.sh: the statements copied from ../internal/gen/testdata, the code generated for
 # them, the launcher, SQLite's database, and the module file of the oldest drivers.
 /alone/
+/reylo/
 /pgdb/
 /pgcodecs/
 /pgexact/

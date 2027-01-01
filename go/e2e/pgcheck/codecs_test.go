@@ -79,10 +79,10 @@ func TestRefused(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			ctx, conn := t.Context(), connectIn(t, mode)
 			for want, change := range map[string]func(q *pgdb.InsertInvoiceQuery){
-				"insert_invoice.sql: parameter :total: null, which it takes none of":            func(q *pgdb.InsertInvoiceQuery) { q.Total = pgtype.Numeric{} },
-				"insert_invoice.sql: parameter :term: null, which it takes none of":             func(q *pgdb.InsertInvoiceQuery) { q.Term = pgtype.Interval{} },
-				"insert_invoice.sql: parameter :ip: null, which it takes none of":               func(q *pgdb.InsertInvoiceQuery) { q.IP = netip.Prefix{} },
-				"insert_invoice.sql: parameter :parts: element 2: null, which it takes none of": func(q *pgdb.InsertInvoiceQuery) { q.Parts = []pgtype.Numeric{q.Total, {}} },
+				"insert_invoice.sql: parameter :total: it is null, and the statement takes no null for it":            func(q *pgdb.InsertInvoiceQuery) { q.Total = pgtype.Numeric{} },
+				"insert_invoice.sql: parameter :term: it is null, and the statement takes no null for it":             func(q *pgdb.InsertInvoiceQuery) { q.Term = pgtype.Interval{} },
+				"insert_invoice.sql: parameter :ip: it is null, and the statement takes no null for it":               func(q *pgdb.InsertInvoiceQuery) { q.IP = netip.Prefix{} },
+				"insert_invoice.sql: parameter :parts: element 2: it is null, and the statement takes no null for it": func(q *pgdb.InsertInvoiceQuery) { q.Parts = []pgtype.Numeric{q.Total, {}} },
 			} {
 				q := pgdb.InsertInvoiceQuery{ID: guuid.New(), Total: pgtype.Numeric{Int: big.NewInt(5), Valid: true}, Term: pgtype.Interval{Valid: true}, IP: netip.MustParsePrefix("10.1.2.3/8")}
 				change(&q)
@@ -96,7 +96,7 @@ func TestRefused(t *testing.T) {
 				}
 			}
 			booking := pgdb.InsertCustomerBookingsBooking{During: pgtype.Range[time.Time]{LowerType: pgtype.Unbounded, UpperType: pgtype.Unbounded, Valid: true}, Extras: []pgtype.Numeric{}}
-			want := "insert_customer_bookings.sql: parameter :bookings: row 1: member price: null, which it takes none of"
+			want := "insert_customer_bookings.sql: parameter :bookings: row 1: member price: it is null, and the statement takes no null for it"
 			if _, err := (pgdb.InsertCustomerBookingsQuery{Bookings: []pgdb.InsertCustomerBookingsBooking{booking}}).Run(ctx, conn); err == nil || !strings.HasSuffix(err.Error(), want) {
 				t.Errorf("ran with %v, want %s", err, want)
 			}
@@ -233,7 +233,7 @@ func TestExactTypes(t *testing.T) {
 	sameInvoice(t, conn, r.ID, member.ID)
 	// One that isn't set is a null, which the statement would leave the whole row out for.
 	member.ID, member.Term = guuid.New(), pgtype.Interval{}
-	if n, err := (pgexact.InsertInvoicesQuery{Invoices: []pgexact.InsertInvoicesInvoice{{ID: guuid.New()}, member}}).Run(ctx, conn); err == nil || !strings.Contains(err.Error(), "insert_invoices.sql: parameter :invoices: row 1: member due: null, which it takes none of") {
+	if n, err := (pgexact.InsertInvoicesQuery{Invoices: []pgexact.InsertInvoicesInvoice{{ID: guuid.New()}, member}}).Run(ctx, conn); err == nil || !strings.Contains(err.Error(), "insert_invoices.sql: parameter :invoices: row 1: member due: it is null, and the statement takes no null for it") {
 		t.Fatalf("%d rows with a null, error %v", n, err)
 	}
 }

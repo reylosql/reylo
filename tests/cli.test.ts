@@ -592,7 +592,7 @@ test("reylo generate runs the generators .reylo.yaml configures, and each built-
   for (const args of [["generate:go", "./..."], ["generate", "go"], ["generate", "-g", "go"]]) {
     const go = reylo(project(), args);
     assert.equal(go.status, 2);
-    assert.match(go.err, /^reylo(?: generate)?: reylo generate:go runs from a Go module: go tool reylo generate:go \.\/\.\.\. \(after go get -tool github\.com\/reylosql\/reylo\/go\/cmd\/reylo\)\n$/);
+    assert.match(go.err, /^reylo(?: generate)?: generate:go runs from Reylo's Go module: go tool reylo generate:go \(after go get -tool github\.com\/reylosql\/reylo\/go\/cmd\/reylo\)\n$/);
   }
 });
 

@@ -39,7 +39,7 @@ func (q CastLimitsQuery) Run(ctx context.Context, db DBTX) (CastLimitsRow, error
 	if err != nil {
 		return CastLimitsRow{}, err
 	}
-	return reyloExactlyOne(rows, scanCastLimitsRow)
+	return reyloExactlyOne("cast_limits.sql", rows, scanCastLimitsRow)
 }
 
 func scanCastLimitsRow(rows *sql.Rows) (r CastLimitsRow, err error) {

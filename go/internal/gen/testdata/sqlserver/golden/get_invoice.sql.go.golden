@@ -57,7 +57,7 @@ func (q GetInvoiceQuery) Run(ctx context.Context, db DBTX) (*GetInvoiceRow, erro
 	if err != nil {
 		return nil, err
 	}
-	return reyloAtMostOne(rows, scanGetInvoiceRow)
+	return reyloAtMostOne("get_invoice.sql", rows, scanGetInvoiceRow)
 }
 
 func scanGetInvoiceRow(rows *sql.Rows) (r GetInvoiceRow, err error) {

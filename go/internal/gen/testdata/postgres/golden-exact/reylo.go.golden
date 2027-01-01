@@ -61,8 +61,21 @@ func (q *Queued[T]) Result() (T, error) {
 	return q.value, q.err
 }
 
+// reyloExactlyOne reads the row of a statement that returns exactly one: pgx.ErrNoRows when there is none.
+func reyloExactlyOne[T any](file string, rows pgx.Rows, scan pgx.RowToFunc[T]) (T, error) {
+	r, err := reyloAtMostOne(file, rows, scan)
+	if err != nil || r == nil {
+		var zero T
+		if err == nil {
+			err = fmt.Errorf("%s: %w", file, pgx.ErrNoRows)
+		}
+		return zero, err
+	}
+	return *r, nil
+}
+
 // reyloAtMostOne reads the row of a statement that returns at most one: nil when there is none.
-func reyloAtMostOne[T any](rows pgx.Rows, scan pgx.RowToFunc[T]) (*T, error) {
+func reyloAtMostOne[T any](file string, rows pgx.Rows, scan pgx.RowToFunc[T]) (*T, error) {
 	defer rows.Close()
 	if !rows.Next() {
 		return nil, rows.Err()
@@ -72,7 +85,7 @@ func reyloAtMostOne[T any](rows pgx.Rows, scan pgx.RowToFunc[T]) (*T, error) {
 		return nil, err
 	}
 	if rows.Next() {
-		return nil, pgx.ErrTooManyRows
+		return nil, fmt.Errorf("%s: %w", file, pgx.ErrTooManyRows)
 	}
 	return &r, rows.Err()
 }
@@ -310,12 +323,12 @@ func reyloByName(columns, names []string, targets []any, skip any) ([]any, error
 			continue
 		}
 		if found[j] {
-			return nil, fmt.Errorf("reylo: two columns are named %q: alias one", column)
+			return nil, fmt.Errorf("two columns are named %q: alias one", column)
 		}
 		placed[i], found[j] = targets[j], true
 	}
 	if j := slices.Index(found, false); j >= 0 {
-		return nil, fmt.Errorf("reylo: no column is named %q: run reylo generate again on this database's schema", names[j])
+		return nil, fmt.Errorf("no column is named %q: run reylo generate:go again on this database's schema", names[j])
 	}
 	return placed, nil
 }
@@ -333,7 +346,7 @@ func reyloClock(text string, offset bool, digits int) (string, error) {
 		if offset {
 			form += "+02:00"
 		}
-		return "", fmt.Errorf("reylo: %q is no time of day's text, as %s is", text, form)
+		return "", fmt.Errorf("%q is no time of day's text, as %s is", text, form)
 	}
 	if len(m[3]) > digits+1 {
 		m[3] = m[3][:digits+1]
@@ -434,7 +447,7 @@ func (d *reyloDocument) object(members []reyloMember) error {
 		err := d.value(m.value)
 		if err == nil && string(bytes.TrimSpace(d.Bytes()[start:])) == "null" {
 			if !m.null {
-				err = errors.New("null, which it takes none of")
+				err = errors.New("it is null, and the statement takes no null for it")
 			} else if !reyloIsNil(m.value) {
 				err = errors.New("a JSON null, which the database reads as NULL here: give nil for NULL")
 			}
@@ -480,9 +493,9 @@ func reyloDocumentOf(b []byte) ([]byte, error) {
 	case b == nil:
 		return nil, nil
 	case !utf8.Valid(b):
-		return nil, errors.New("reylo: the document isn't UTF-8")
+		return nil, errors.New("the document isn't UTF-8")
 	case !json.Valid(b):
-		return nil, errors.New("reylo: the document isn't JSON")
+		return nil, errors.New("the document isn't JSON")
 	}
 	return bytes.TrimSpace(b), nil
 }
@@ -512,7 +525,7 @@ func (a reyloArray[T]) SetDimensions(dims []pgtype.ArrayDimension) error {
 	case len(dims) == 1:
 		*a.dst = make([]T, dims[0].Length)
 	default:
-		return fmt.Errorf("reylo: the array has %d dimensions, where its Go type has one: read it as JSON, with to_jsonb(...) in the statement", len(dims))
+		return fmt.Errorf("the array has %d dimensions, where its Go type has one: read it as JSON, with to_jsonb(...) in the statement", len(dims))
 	}
 	return nil
 }
@@ -769,7 +782,7 @@ func reyloNamed(parameter string, v any) any {
 // reyloNoNulls is a list as it is sent, or an error where it has a null at null, which is -1 for none.
 func reyloNoNulls(null int, v any) any {
 	if _, ok := v.(reyloUnwritten); !ok && null >= 0 {
-		return reyloUnwritten{fmt.Errorf("element %d: null, which it takes none of", null+1)}
+		return reyloUnwritten{fmt.Errorf("element %d: it is null, and the statement takes no null for it", null+1)}
 	}
 	return v
 }
@@ -777,7 +790,7 @@ func reyloNoNulls(null int, v any) any {
 // reyloNotNull is a value as it is sent, or an error where it isn't valid, which is a null, and none is taken.
 func reyloNotNull(valid bool, v any) any {
 	if _, ok := v.(reyloUnwritten); !ok && !valid {
-		return reyloUnwritten{errors.New("null, which it takes none of")}
+		return reyloUnwritten{errors.New("it is null, and the statement takes no null for it")}
 	}
 	return v
 }
@@ -785,7 +798,7 @@ func reyloNotNull(valid bool, v any) any {
 // reyloIsNull says whether b is a null.
 func reyloIsNull(b []byte) bool { return len(b) == 0 || string(b) == "null" }
 
-var errReyloNull = errors.New("reylo: null read into a value inferred never to be null")
+var errReyloNull = errors.New("null read into a value inferred never to be null")
 
 // reyloObjectOf is a composite as a row's JSON has it.
 func reyloObjectOf[T interface{ reyloMembers() []reyloMember }](v T) any {
@@ -850,7 +863,7 @@ func reyloOrNull[T any](write func(T) (*string, error)) func(*T) (*string, error
 // fraction, which pgx adds to one it reads in its binary form.
 func reyloReadClock(format int16, src []byte, dst *string) error {
 	if src == nil {
-		return errors.New("reylo: NULL read into a time inferred never to be NULL")
+		return errors.New("NULL read into a time inferred never to be NULL")
 	}
 	var v pgtype.Time
 	if err := reyloAs[pgtype.Time]("time")(format, src, &v); err != nil {
@@ -901,7 +914,7 @@ func reyloReadInterval(format int16, src []byte, dst *pgtype.Interval) error {
 		return nil
 	}
 	if format == pgtype.TextFormatCode && src != nil && !reyloInterval.Match(src) {
-		return fmt.Errorf("reylo: the interval %q isn't in the style postgres, the one read as text: set the session's intervalstyle to it", src)
+		return fmt.Errorf("the interval %q isn't in the style postgres, the one read as text: set the session's intervalstyle to it", src)
 	}
 	return reyloAs[pgtype.Interval]("interval")(format, src, dst)
 }
@@ -939,7 +952,7 @@ func reyloReadKeys[T any](dst *T, b []byte, keys []reyloJSONKey[T]) error {
 		return errReyloNull
 	}
 	if b[0] != '{' {
-		return fmt.Errorf("reylo: %.40s is no object", b)
+		return fmt.Errorf("%.40s is no object", b)
 	}
 	// The keys read, a bit for each of the first 64: a struct of more looks for them all again.
 	next, seen, found := 0, uint64(0), make([]bool, max(0, len(keys)-64))
@@ -973,7 +986,7 @@ func reyloReadKeys[T any](dst *T, b []byte, keys []reyloJSONKey[T]) error {
 	}
 	for i, key := range keys {
 		if read := i < 64 && seen&(1<<i) != 0 || i >= 64 && found[i-64]; !read && !key.optional {
-			return fmt.Errorf("reylo: the object has no key %q", key.name)
+			return fmt.Errorf("the object has no key %q", key.name)
 		}
 	}
 	return nil
@@ -1033,7 +1046,7 @@ func reyloReadMoney[T any](read func(int16, []byte, *T) error) func(int16, []byt
 		}
 		m := reyloMoneyText.FindStringSubmatch(string(src))
 		if m == nil {
-			return fmt.Errorf("reylo: the database wrote money as %q, which is not the C locale's form ($1,234.56): set lc_monetary = 'C' on the session, the role or the database, or cast it to numeric in the statement", src)
+			return fmt.Errorf("the database wrote money as %q, which is not the C locale's form ($1,234.56): set lc_monetary = 'C' on the session, the role or the database, or cast it to numeric in the statement", src)
 		}
 		return read(pgtype.TextFormatCode, []byte(m[1]+strings.ReplaceAll(m[2], ",", "")+m[3]), dst)
 	}
@@ -1049,7 +1062,7 @@ type reyloReader struct {
 // the type has gained since this code was generated is passed over, as a column of a select * is.
 func reyloReadRecord(label string, at reyloAt, format int16, src []byte, fields ...reyloReader) (err error) {
 	if src == nil {
-		return errors.New("reylo: NULL read into a composite inferred never to be NULL")
+		return errors.New("NULL read into a composite inferred never to be NULL")
 	}
 	names := reyloComposites[label].fields
 	if at.db != nil {
@@ -1060,7 +1073,7 @@ func reyloReadRecord(label string, at reyloAt, format int16, src []byte, fields 
 			}
 		}()
 		if names = at.db.composite(at.oid).Names; len(names) == 0 {
-			return fmt.Errorf("reylo: this value's type isn't the %s this connection was told of: run the statement again, and reylo generate again if it still isn't", label)
+			return fmt.Errorf("this value's type isn't the %s this connection was told of: run the statement again, and reylo generate:go if it still isn't", label)
 		}
 	}
 	var record interface {
@@ -1091,9 +1104,9 @@ func reyloReadRecord(label string, at reyloAt, format int16, src []byte, fields 
 	case err != nil:
 		return err
 	case at.db != nil && n != len(names):
-		return fmt.Errorf("reylo: %s has changed since this connection was told its fields: run the statement again", label)
+		return fmt.Errorf("%s has changed since this connection was told its fields: run the statement again", label)
 	case n != len(names) || len(unread) > 0:
-		return fmt.Errorf("reylo: a value of %s has the fields (%s) here, where %s were expected: run reylo generate again on this database's schema", label, strings.Join(names, ", "), reyloBuilt(label))
+		return fmt.Errorf("a value of %s has the fields (%s) here, where %s were expected: run reylo generate:go again on this database's schema", label, strings.Join(names, ", "), reyloBuilt(label))
 	}
 	return nil
 }
@@ -1130,7 +1143,7 @@ func reyloReadVector(format int16, src []byte, dst *[]float32) error {
 				}
 			}
 		default:
-			return fmt.Errorf("reylo: can't read %d bytes as a vector", len(src))
+			return fmt.Errorf("can't read %d bytes as a vector", len(src))
 		}
 		*dst = v
 		return nil
@@ -1140,7 +1153,7 @@ func reyloReadVector(format int16, src []byte, dst *[]float32) error {
 	for i, s := range texts {
 		f, err := strconv.ParseFloat(s, 32)
 		if err != nil {
-			return fmt.Errorf("reylo: can't read %q as a vector", src)
+			return fmt.Errorf("can't read %q as a vector", src)
 		}
 		v[i] = float32(f)
 	}
@@ -1409,7 +1422,7 @@ func reyloScanAs[T any](dst *T, read func(format int16, src []byte, dst *T) erro
 			// An xid's or a cid's number, which is never negative: older versions of pgx wrap a large xid8's.
 			return read(pgtype.TextFormatCode, strconv.AppendUint(nil, uint64(v), 10), dst)
 		}
-		return fmt.Errorf("reylo: pgx gave %T where a value's own text or bytes were expected", src)
+		return fmt.Errorf("pgx gave %T where a value's own text or bytes were expected", src)
 	})
 }
 
@@ -1552,7 +1565,7 @@ func reyloWriteMoney[T any](write func(T) (*string, error)) func(T) (*string, er
 			return s, err
 		}
 		if !reyloCents.MatchString(*s) {
-			return nil, fmt.Errorf("reylo: money can't hold %q", *s)
+			return nil, fmt.Errorf("money can't hold %q", *s)
 		}
 		return s, nil
 	}
@@ -1568,7 +1581,7 @@ func reyloWriteMultirange[T any](write func(T) (*string, error)) func(pgtype.Mul
 		for i, r := range v {
 			s, err := reyloWriteRange(write)(r)
 			if err == nil && s == nil {
-				err = errors.New("reylo: a multirange holds no null range: set Valid on each")
+				err = errors.New("a multirange holds no null range: set Valid on each")
 			}
 			if err != nil {
 				return nil, err
@@ -1590,11 +1603,11 @@ func reyloWriteRange[T any](write func(T) (*string, error)) func(pgtype.Range[T]
 			open = closed
 		case pgtype.Exclusive:
 		default:
-			return "", errors.New("reylo: a range's bound has no type: give it pgtype.Inclusive, Exclusive or Unbounded")
+			return "", errors.New("a range's bound has no type: give it pgtype.Inclusive, Exclusive or Unbounded")
 		}
 		s, err := write(v)
 		if err == nil && s == nil {
-			err = errors.New("reylo: a range's bound is null: give it the type pgtype.Unbounded for none")
+			err = errors.New("a range's bound is null: give it the type pgtype.Unbounded for none")
 		}
 		if err != nil {
 			return "", err
@@ -1609,7 +1622,7 @@ func reyloWriteRange[T any](write func(T) (*string, error)) func(pgtype.Range[T]
 		s := "empty"
 		if !v.Valid {
 			if v.LowerType != 0 || v.UpperType != 0 {
-				return nil, errors.New("reylo: a range with bounds isn't Valid: set it, or leave the bounds out for a null")
+				return nil, errors.New("a range with bounds isn't Valid: set it, or leave the bounds out for a null")
 			}
 			return nil, nil
 		}

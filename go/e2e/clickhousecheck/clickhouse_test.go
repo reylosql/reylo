@@ -114,7 +114,7 @@ func TestTrip(t *testing.T) {
 				"parameter :created_at: 2300-01-01T00:00:00Z is not from":              func(q *clickhousedb.InsertUserQuery) { q.CreatedAt = time.Date(2300, 1, 1, 0, 0, 0, 0, time.UTC) },
 				"parameter :seen_at: 1969-12-31T23:59:59Z is not from":                 func(q *clickhousedb.InsertUserQuery) { q.SeenAt = ptr(time.Unix(-1, 0)) },
 				"parameter :huge: -1 is past its type's integers":                      func(q *clickhousedb.InsertUserQuery) { q.Huge = big.NewInt(-1) },
-				"parameter :huge: null, which it takes none of":                        func(q *clickhousedb.InsertUserQuery) { q.Huge = nil },
+				"parameter :huge: it is null, and the statement takes no null for it":  func(q *clickhousedb.InsertUserQuery) { q.Huge = nil },
 				"parameter :ip: ::1 is no address of its type":                         func(q *clickhousedb.InsertUserQuery) { q.IP = netip.IPv6Loopback() },
 				"parameter :code: it has 3 bytes, and its type takes exactly 4":        func(q *clickhousedb.InsertUserQuery) { q.Code = "usd" },
 			} {

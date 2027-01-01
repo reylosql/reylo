@@ -34,7 +34,7 @@ func (q InvoiceListsQuery) Run(ctx context.Context, db DBTX) (InvoiceListsRow, e
 	if err != nil {
 		return InvoiceListsRow{}, err
 	}
-	return pgx.CollectExactlyOneRow(rows, scanInvoiceListsRow)
+	return reyloExactlyOne("invoice_lists.sql", rows, scanInvoiceListsRow)
 }
 
 // Queue adds the statement to a batch. Its result is there once the batch's results are closed. pgx reads
@@ -42,7 +42,7 @@ func (q InvoiceListsQuery) Run(ctx context.Context, db DBTX) (InvoiceListsRow, e
 func (q InvoiceListsQuery) Queue(b *pgx.Batch) *Queued[InvoiceListsRow] {
 	r := new(Queued[InvoiceListsRow])
 	b.Queue(invoiceListsSQL, reyloNamed("invoice_lists.sql: parameter :days", reyloNoNulls(slices.IndexFunc(q.Days, func(v pgtype.Date) bool { return !v.Valid }), reyloOrEmpty(q.Days))), reyloNamed("invoice_lists.sql: parameter :times", reyloNoNulls(slices.IndexFunc(q.Times, func(v pgtype.Timestamp) bool { return !v.Valid }), reyloOrEmpty(q.Times))), reyloNamed("invoice_lists.sql: parameter :ids", reyloArg(reyloOrEmpty(q.IDs), reyloWriteList(reyloTextOf[uuid.UUID]("uuid"))))).Query(func(rows pgx.Rows) error {
-		r.value, r.err = pgx.CollectExactlyOneRow(rows, scanInvoiceListsRow)
+		r.value, r.err = reyloExactlyOne("invoice_lists.sql", rows, scanInvoiceListsRow)
 		r.done = true
 		return r.err
 	})

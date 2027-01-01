@@ -60,7 +60,7 @@ func (q JSONValuesQuery) Run(ctx context.Context, db DBTX) (*JSONValuesRow, erro
 	if err != nil {
 		return nil, err
 	}
-	return reyloAtMostOne(rows, scanJSONValuesRow)
+	return reyloAtMostOne("json_values.sql", rows, scanJSONValuesRow)
 }
 
 func scanJSONValuesRow(rows *sql.Rows) (r JSONValuesRow, err error) {

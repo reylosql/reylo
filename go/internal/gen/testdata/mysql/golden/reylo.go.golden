@@ -41,12 +41,12 @@ type DBTX interface {
 var ErrTooManyRows = errors.New("the statement returned more than one row")
 
 // reyloExactlyOne reads the row of a statement that returns exactly one: sql.ErrNoRows when there is none.
-func reyloExactlyOne[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (T, error) {
-	r, err := reyloAtMostOne(rows, scan)
+func reyloExactlyOne[T any](file string, rows *sql.Rows, scan func(*sql.Rows) (T, error)) (T, error) {
+	r, err := reyloAtMostOne(file, rows, scan)
 	if err != nil || r == nil {
 		var zero T
 		if err == nil {
-			err = sql.ErrNoRows
+			err = fmt.Errorf("%s: %w", file, sql.ErrNoRows)
 		}
 		return zero, err
 	}
@@ -54,7 +54,7 @@ func reyloExactlyOne[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (T,
 }
 
 // reyloAtMostOne reads the row of a statement that returns at most one: nil when there is none.
-func reyloAtMostOne[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (_ *T, err error) {
+func reyloAtMostOne[T any](file string, rows *sql.Rows, scan func(*sql.Rows) (T, error)) (_ *T, err error) {
 	defer reyloCloseRows(rows, &err)
 	if !rows.Next() {
 		return nil, rows.Err()
@@ -64,7 +64,7 @@ func reyloAtMostOne[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (_ *
 		return nil, err
 	}
 	if rows.Next() {
-		return nil, ErrTooManyRows
+		return nil, fmt.Errorf("%s: %w", file, ErrTooManyRows)
 	}
 	return &r, rows.Err()
 }
@@ -130,7 +130,7 @@ func (n *JSONInt) UnmarshalJSON(b []byte) error {
 	if exponent != "" {
 		e, err := strconv.Atoi(exponent)
 		if err != nil {
-			return fmt.Errorf("reylo: %s is no 64-bit integer", b)
+			return fmt.Errorf("%s is no 64-bit integer", b)
 		}
 		zeros += e
 	}
@@ -146,7 +146,7 @@ func (n *JSONInt) UnmarshalJSON(b []byte) error {
 			return nil
 		}
 	}
-	return fmt.Errorf("reylo: %s is no 64-bit integer", b)
+	return fmt.Errorf("%s is no 64-bit integer", b)
 }
 
 // JSONOptional is a key a JSON object may leave out, and may hold null for. Its zero value is a key left
@@ -932,12 +932,12 @@ func reyloByName(columns, names []string, targets []any, skip any) ([]any, error
 			continue
 		}
 		if found[j] {
-			return nil, fmt.Errorf("reylo: two columns are named %q: alias one", column)
+			return nil, fmt.Errorf("two columns are named %q: alias one", column)
 		}
 		placed[i], found[j] = targets[j], true
 	}
 	if j := slices.Index(found, false); j >= 0 {
-		return nil, fmt.Errorf("reylo: no column is named %q: run reylo generate again on this database's schema", names[j])
+		return nil, fmt.Errorf("no column is named %q: run reylo generate:go again on this database's schema", names[j])
 	}
 	return placed, nil
 }
@@ -1061,7 +1061,7 @@ func (d *reyloDocument) object(members []reyloMember) error {
 		err := d.value(m.value)
 		if err == nil && string(bytes.TrimSpace(d.Bytes()[start:])) == "null" {
 			if !m.null {
-				err = errors.New("null, which it takes none of")
+				err = errors.New("it is null, and the statement takes no null for it")
 			} else if !reyloIsNil(m.value) {
 				err = errors.New("a JSON null, which the database reads as NULL here: give nil for NULL")
 			}
@@ -1107,9 +1107,9 @@ func reyloDocumentOf(b []byte) ([]byte, error) {
 	case b == nil:
 		return nil, nil
 	case !utf8.Valid(b):
-		return nil, errors.New("reylo: the document isn't UTF-8")
+		return nil, errors.New("the document isn't UTF-8")
 	case !json.Valid(b):
-		return nil, errors.New("reylo: the document isn't JSON")
+		return nil, errors.New("the document isn't JSON")
 	}
 	return bytes.TrimSpace(b), nil
 }
@@ -1351,7 +1351,7 @@ func reyloJSONList[T any](read func(*T, []byte) error) func(*[]T, []byte) error 
 			return errReyloNull
 		}
 		if b[0] != '[' {
-			return fmt.Errorf("reylo: %.40s is no list", b)
+			return fmt.Errorf("%.40s is no list", b)
 		}
 		*dst = []T{}
 		return reyloJSONEach(b, func(_, element []byte) error {
@@ -1629,7 +1629,7 @@ func reyloNamed(parameter string, v any) any {
 // reyloIsNull says whether b is a null.
 func reyloIsNull(b []byte) bool { return len(b) == 0 || string(b) == "null" }
 
-var errReyloNull = errors.New("reylo: null read into a value inferred never to be null")
+var errReyloNull = errors.New("null read into a value inferred never to be null")
 
 // reyloCoded is how MySQL writes bytes in a document, by their type there and in base64: base64:type15:AAE=.
 var reyloCoded = regexp.MustCompile("^base64:type[0-9]+:")
@@ -1689,7 +1689,7 @@ func reyloParseBit(src any) (bool, error) {
 func reyloParseBits(src any) (uint64, error) {
 	b, ok := src.([]byte)
 	if !ok || len(b) > 8 {
-		return 0, fmt.Errorf("reylo: the driver gave %T where a BIT was expected", src)
+		return 0, fmt.Errorf("the driver gave %T where a BIT was expected", src)
 	}
 	var v uint64
 	for _, c := range b {
@@ -1702,7 +1702,7 @@ func reyloParseBits(src any) (uint64, error) {
 func reyloParseBytes(src any) ([]byte, error) {
 	b, ok := src.([]byte)
 	if !ok {
-		return nil, fmt.Errorf("reylo: %T is no bytes", src)
+		return nil, fmt.Errorf("%T is no bytes", src)
 	}
 	return b, nil
 }
@@ -1733,20 +1733,20 @@ func reyloParseMySQLTime(src any) (time.Duration, error) {
 	whole, frac, _ := strings.Cut(strings.TrimPrefix(s, "-"), ".")
 	parts := strings.Split(whole, ":")
 	if len(parts) != 3 {
-		return 0, fmt.Errorf("reylo: can't read %q as a TIME", s)
+		return 0, fmt.Errorf("can't read %q as a TIME", s)
 	}
 	var d time.Duration
 	for i, unit := range []time.Duration{time.Hour, time.Minute, time.Second} {
 		n, err := strconv.ParseInt(parts[i], 10, 64)
 		if err != nil {
-			return 0, fmt.Errorf("reylo: can't read %q as a TIME", s)
+			return 0, fmt.Errorf("can't read %q as a TIME", s)
 		}
 		d += time.Duration(n) * unit
 	}
 	if frac != "" {
 		n, err := strconv.ParseInt((frac + "000000000")[:9], 10, 64)
 		if err != nil {
-			return 0, fmt.Errorf("reylo: can't read %q as a TIME", s)
+			return 0, fmt.Errorf("can't read %q as a TIME", s)
 		}
 		d += time.Duration(n)
 	}
@@ -1790,7 +1790,7 @@ func reyloParseTime(src any) (time.Time, error) {
 			return t, nil
 		}
 	}
-	return time.Time{}, fmt.Errorf("reylo: can't read %q as a time", s)
+	return time.Time{}, fmt.Errorf("can't read %q as a time", s)
 }
 
 // reyloJSONKey is a key of an object that a statement builds, and what reads its value into the object's struct.
@@ -1810,7 +1810,7 @@ func reyloReadKeys[T any](dst *T, b []byte, keys []reyloJSONKey[T]) error {
 		return errReyloNull
 	}
 	if b[0] != '{' {
-		return fmt.Errorf("reylo: %.40s is no object", b)
+		return fmt.Errorf("%.40s is no object", b)
 	}
 	// The keys read, a bit for each of the first 64: a struct of more looks for them all again.
 	next, seen, found := 0, uint64(0), make([]bool, max(0, len(keys)-64))
@@ -1844,7 +1844,7 @@ func reyloReadKeys[T any](dst *T, b []byte, keys []reyloJSONKey[T]) error {
 	}
 	for i, key := range keys {
 		if read := i < 64 && seen&(1<<i) != 0 || i >= 64 && found[i-64]; !read && !key.optional {
-			return fmt.Errorf("reylo: the object has no key %q", key.name)
+			return fmt.Errorf("the object has no key %q", key.name)
 		}
 	}
 	return nil
@@ -1969,7 +1969,7 @@ func (f reyloScanFunc) Scan(src any) error { return f(src) }
 func reyloScanInto[T any](dst *T, read func(any) (T, error)) sql.Scanner {
 	return reyloScanFunc(func(src any) error {
 		if src == nil {
-			return fmt.Errorf("reylo: NULL read into %T, a column inferred never to be NULL", *dst)
+			return fmt.Errorf("NULL read into %T, a column inferred never to be NULL", *dst)
 		}
 		v, err := read(src)
 		if err != nil {
@@ -2034,7 +2034,7 @@ func reyloText(src any) (string, error) {
 	case string:
 		return v, nil
 	}
-	return "", fmt.Errorf("reylo: the driver gave %T where text was expected", src)
+	return "", fmt.Errorf("the driver gave %T where text was expected", src)
 }
 
 // reyloTextHeld is text as it is sent, or an error where the type written for it doesn't hold it whole.
@@ -2124,7 +2124,7 @@ func reyloWriteObject[V any](fields any, rest map[string]V) ([]byte, error) {
 		tag := field.Tag.Get("json")
 		key, _, _ := strings.Cut(tag, ",")
 		if _, both := rest[key]; both && tag != "-" {
-			return nil, fmt.Errorf("reylo: AdditionalProperties holds the key %q, which has a field of its own", key)
+			return nil, fmt.Errorf("AdditionalProperties holds the key %q, which has a field of its own", key)
 		}
 	}
 	var named map[string]json.RawMessage

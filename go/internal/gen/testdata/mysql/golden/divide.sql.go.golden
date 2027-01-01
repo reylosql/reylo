@@ -32,7 +32,7 @@ func (q DivideQuery) Run(ctx context.Context, db DBTX) (DivideRow, error) {
 	if err != nil {
 		return DivideRow{}, err
 	}
-	return reyloExactlyOne(rows, scanDivideRow)
+	return reyloExactlyOne("divide.sql", rows, scanDivideRow)
 }
 
 func scanDivideRow(rows *sql.Rows) (r DivideRow, err error) {

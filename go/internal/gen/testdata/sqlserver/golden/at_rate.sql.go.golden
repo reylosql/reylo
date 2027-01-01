@@ -32,7 +32,7 @@ func (q AtRateQuery) Run(ctx context.Context, db DBTX) (AtRateRow, error) {
 	if err != nil {
 		return AtRateRow{}, err
 	}
-	return reyloExactlyOne(rows, scanAtRateRow)
+	return reyloExactlyOne("at_rate.sql", rows, scanAtRateRow)
 }
 
 func scanAtRateRow(rows *sql.Rows) (r AtRateRow, err error) {

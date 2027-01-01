@@ -41,14 +41,14 @@ type pkg struct {
 // newPkg is a package with reylo.go's own names taken, every helper's among them, used or not.
 func newPkg(name string, t target) *pkg {
 	p := &pkg{name: name, target: t, enums: map[string]*enum{}, uses: map[string]bool{}, shapes: map[string]string{}, first: map[string]string{}, labels: map[string][]EnumValue{}, composites: map[string]*composite{}, imports: map[string]bool{}, names: map[string]string{}}
-	shared := []string{"DBTX", "reyloAtMostOne", "reyloEach"}
+	shared := []string{"DBTX", "reyloExactlyOne", "reyloAtMostOne", "reyloEach"}
 	if t == pgx {
 		shared = append(shared, "Queued", "ErrNotRun")
 	} else {
 		if t == chLib {
 			shared = append(shared, "ErrNoRows", "reyloCHEntries", "errReyloCHKeys", "reyloCHText", "reyloCHEscapes", "reyloCHToken", "reyloCHColumn", "reyloCHUUIDRaw", "reyloCHInverses", "reyloWith", "reyloQuery", "reyloExec", "clickhouse")
 		}
-		shared = append(shared, "ErrTooManyRows", "reyloExactlyOne", "reyloCollect", "reyloCloseRows", "reyloEnded", "reyloPrepared")
+		shared = append(shared, "ErrTooManyRows", "reyloCollect", "reyloCloseRows", "reyloEnded", "reyloPrepared")
 	}
 	shared = append(shared, "reyloParam", "reyloStamps", "reyloNumeric", "reyloStampForm", "reyloMaps", "reyloUnwritten", "reyloComposites", "reyloComposite", "reyloDatabase", "reyloType", "reyloAt", "reyloColumn", "reyloTypesSQL", "reyloReader", "reyloKey", "reyloAsk", "reyloBuilt", "reyloMember", "reyloObject", "reyloObjects", "reyloNewDocument", "reyloInvalid", "reyloMoneyText", "reyloCents", "reyloOctal", "reyloClockForm", "reyloJSONKey", "reyloKeyOf", "reyloIsNull", "reyloSpace", "reyloSkip", "errReyloNull")
 	for h := range helpers {

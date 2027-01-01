@@ -95,12 +95,12 @@ var ErrNoRows = errors.New("the statement returned no row")
 var ErrTooManyRows = errors.New("the statement returned more than one row")
 
 // reyloExactlyOne reads the row of a statement that returns exactly one: ErrNoRows when there is none.
-func reyloExactlyOne[T any](rows driver.Rows, scan func(driver.Rows) (T, error)) (T, error) {
-	r, err := reyloAtMostOne(rows, scan)
+func reyloExactlyOne[T any](file string, rows driver.Rows, scan func(driver.Rows) (T, error)) (T, error) {
+	r, err := reyloAtMostOne(file, rows, scan)
 	if err != nil || r == nil {
 		var zero T
 		if err == nil {
-			err = ErrNoRows
+			err = fmt.Errorf("%s: %w", file, ErrNoRows)
 		}
 		return zero, err
 	}
@@ -108,7 +108,7 @@ func reyloExactlyOne[T any](rows driver.Rows, scan func(driver.Rows) (T, error))
 }
 
 // reyloAtMostOne reads the row of a statement that returns at most one: nil when there is none.
-func reyloAtMostOne[T any](rows driver.Rows, scan func(driver.Rows) (T, error)) (_ *T, err error) {
+func reyloAtMostOne[T any](file string, rows driver.Rows, scan func(driver.Rows) (T, error)) (_ *T, err error) {
 	defer reyloCloseRows(rows, &err)
 	if !rows.Next() {
 		return nil, rows.Err()
@@ -118,7 +118,7 @@ func reyloAtMostOne[T any](rows driver.Rows, scan func(driver.Rows) (T, error)) 
 		return nil, err
 	}
 	if rows.Next() {
-		return nil, ErrTooManyRows
+		return nil, fmt.Errorf("%s: %w", file, ErrTooManyRows)
 	}
 	return &r, rows.Err()
 }
@@ -209,7 +209,7 @@ func reyloCHBig(bits uint, unsigned, nullable bool) func(*big.Int, bool) (string
 		case v == nil && nullable:
 			return reyloCHNull(top), nil
 		case v == nil:
-			return "", errors.New("null, which it takes none of")
+			return "", errors.New("it is null, and the statement takes no null for it")
 		}
 		first, end := new(big.Int), new(big.Int).Lsh(big.NewInt(1), bits)
 		if !unsigned {
@@ -326,7 +326,7 @@ func reyloCHIP(four bool) func(netip.Addr, bool) (string, error) {
 	return func(v netip.Addr, top bool) (string, error) {
 		switch {
 		case !v.IsValid():
-			return "", errors.New("null, which it takes none of")
+			return "", errors.New("it is null, and the statement takes no null for it")
 		case v.Is4() != four:
 			return "", fmt.Errorf("%s is no address of its type", v)
 		case v.Zone() != "":
@@ -850,7 +850,7 @@ func reyloExact(text string) (float64, error) {
 		return sign + whole + "." + fraction
 	}
 	if err != nil || !math.IsNaN(v) && !math.IsInf(v, 0) && digits(text) != digits(reyloShortest(v)) {
-		return 0, fmt.Errorf("reylo: a float64 can't hold %s exactly: cast it to text in the statement to read it as it is", text)
+		return 0, fmt.Errorf("a float64 can't hold %s exactly: cast it to text in the statement to read it as it is", text)
 	}
 	return v, nil
 }

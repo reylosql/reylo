@@ -47,7 +47,7 @@ func (q ReadMetersQuery) Run(ctx context.Context, db DBTX) (ReadMetersRow, error
 	if err != nil {
 		return ReadMetersRow{}, err
 	}
-	return reyloExactlyOne(rows, scanReadMetersRow)
+	return reyloExactlyOne("read_meters.sql", rows, scanReadMetersRow)
 }
 
 func scanReadMetersRow(rows *sql.Rows) (r ReadMetersRow, err error) {

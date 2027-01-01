@@ -36,12 +36,12 @@ type DBTX interface {
 var ErrTooManyRows = errors.New("the statement returned more than one row")
 
 // reyloExactlyOne reads the row of a statement that returns exactly one: sql.ErrNoRows when there is none.
-func reyloExactlyOne[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (T, error) {
-	r, err := reyloAtMostOne(rows, scan)
+func reyloExactlyOne[T any](file string, rows *sql.Rows, scan func(*sql.Rows) (T, error)) (T, error) {
+	r, err := reyloAtMostOne(file, rows, scan)
 	if err != nil || r == nil {
 		var zero T
 		if err == nil {
-			err = sql.ErrNoRows
+			err = fmt.Errorf("%s: %w", file, sql.ErrNoRows)
 		}
 		return zero, err
 	}
@@ -49,7 +49,7 @@ func reyloExactlyOne[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (T,
 }
 
 // reyloAtMostOne reads the row of a statement that returns at most one: nil when there is none.
-func reyloAtMostOne[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (_ *T, err error) {
+func reyloAtMostOne[T any](file string, rows *sql.Rows, scan func(*sql.Rows) (T, error)) (_ *T, err error) {
 	defer reyloCloseRows(rows, &err)
 	if !rows.Next() {
 		return nil, reyloEnded(rows)
@@ -59,7 +59,7 @@ func reyloAtMostOne[T any](rows *sql.Rows, scan func(*sql.Rows) (T, error)) (_ *
 		return nil, err
 	}
 	if rows.Next() {
-		return nil, ErrTooManyRows
+		return nil, fmt.Errorf("%s: %w", file, ErrTooManyRows)
 	}
 	return &r, reyloEnded(rows)
 }
@@ -134,12 +134,12 @@ func reyloByName(columns, names []string, targets []any, skip any) ([]any, error
 			continue
 		}
 		if found[j] {
-			return nil, fmt.Errorf("reylo: two columns are named %q: alias one", column)
+			return nil, fmt.Errorf("two columns are named %q: alias one", column)
 		}
 		placed[i], found[j] = targets[j], true
 	}
 	if j := slices.Index(found, false); j >= 0 {
-		return nil, fmt.Errorf("reylo: no column is named %q: run reylo generate again on this database's schema", names[j])
+		return nil, fmt.Errorf("no column is named %q: run reylo generate:go again on this database's schema", names[j])
 	}
 	return placed, nil
 }
@@ -157,7 +157,7 @@ func reyloClock(text string, offset bool, digits int) (string, error) {
 		if offset {
 			form += "+02:00"
 		}
-		return "", fmt.Errorf("reylo: %q is no time of day's text, as %s is", text, form)
+		return "", fmt.Errorf("%q is no time of day's text, as %s is", text, form)
 	}
 	if len(m[3]) > digits+1 {
 		m[3] = m[3][:digits+1]
@@ -269,9 +269,9 @@ func reyloDocumentOf(b []byte) ([]byte, error) {
 	case b == nil:
 		return nil, nil
 	case !utf8.Valid(b):
-		return nil, errors.New("reylo: the document isn't UTF-8")
+		return nil, errors.New("the document isn't UTF-8")
 	case !json.Valid(b):
-		return nil, errors.New("reylo: the document isn't JSON")
+		return nil, errors.New("the document isn't JSON")
 	}
 	return bytes.TrimSpace(b), nil
 }
@@ -303,7 +303,7 @@ func reyloExact(text string) (float64, error) {
 		return sign + whole + "." + fraction
 	}
 	if err != nil || !math.IsNaN(v) && !math.IsInf(v, 0) && digits(text) != digits(reyloShortest(v)) {
-		return 0, fmt.Errorf("reylo: a float64 can't hold %s exactly: cast it to text in the statement to read it as it is", text)
+		return 0, fmt.Errorf("a float64 can't hold %s exactly: cast it to text in the statement to read it as it is", text)
 	}
 	return v, nil
 }
@@ -563,7 +563,7 @@ func reyloNamed(parameter string, v any) any {
 // reyloIsNull says whether b is a null.
 func reyloIsNull(b []byte) bool { return len(b) == 0 || string(b) == "null" }
 
-var errReyloNull = errors.New("reylo: null read into a value inferred never to be null")
+var errReyloNull = errors.New("null read into a value inferred never to be null")
 
 // reyloOfText reads a value in a document as parse does what a driver gives for its column.
 func reyloOfText[T any](parse func(any) (T, error)) func(*T, []byte) error {
@@ -619,7 +619,7 @@ func reyloParseSQLServerUUID(src any) (uuid.UUID, error) {
 		err := u.UnmarshalText([]byte(v))
 		return u, err
 	}
-	return u, fmt.Errorf("reylo: the driver gave %T where a UUID was expected", src)
+	return u, fmt.Errorf("the driver gave %T where a UUID was expected", src)
 }
 
 // reyloParseStamp reads a date or a time as its text: the driver's, or a time.Time in layout. Neither ends in
@@ -657,7 +657,7 @@ func reyloReadKeys[T any](dst *T, b []byte, keys []reyloJSONKey[T]) error {
 		return errReyloNull
 	}
 	if b[0] != '{' {
-		return fmt.Errorf("reylo: %.40s is no object", b)
+		return fmt.Errorf("%.40s is no object", b)
 	}
 	// The keys read, a bit for each of the first 64: a struct of more looks for them all again.
 	next, seen, found := 0, uint64(0), make([]bool, max(0, len(keys)-64))
@@ -691,7 +691,7 @@ func reyloReadKeys[T any](dst *T, b []byte, keys []reyloJSONKey[T]) error {
 	}
 	for i, key := range keys {
 		if read := i < 64 && seen&(1<<i) != 0 || i >= 64 && found[i-64]; !read && !key.optional {
-			return fmt.Errorf("reylo: the object has no key %q", key.name)
+			return fmt.Errorf("the object has no key %q", key.name)
 		}
 	}
 	return nil
@@ -724,7 +724,7 @@ func (f reyloScanFunc) Scan(src any) error { return f(src) }
 func reyloScanInto[T any](dst *T, read func(any) (T, error)) sql.Scanner {
 	return reyloScanFunc(func(src any) error {
 		if src == nil {
-			return fmt.Errorf("reylo: NULL read into %T, a column inferred never to be NULL", *dst)
+			return fmt.Errorf("NULL read into %T, a column inferred never to be NULL", *dst)
 		}
 		v, err := read(src)
 		if err != nil {
@@ -793,7 +793,7 @@ func reyloStampTime(v *string, layouts ...string) any {
 			return t
 		}
 	}
-	return reyloUnwritten{fmt.Errorf("reylo: %q is no text of the form %s", *v, layouts[0])}
+	return reyloUnwritten{fmt.Errorf("%q is no text of the form %s", *v, layouts[0])}
 }
 
 // reyloText is the text a driver gives a value as.
@@ -804,7 +804,7 @@ func reyloText(src any) (string, error) {
 	case string:
 		return v, nil
 	}
-	return "", fmt.Errorf("reylo: the driver gave %T where text was expected", src)
+	return "", fmt.Errorf("the driver gave %T where text was expected", src)
 }
 
 // reyloUUIDArg binds a UUID as its text, which SQL Server reads into a uniqueidentifier, or nil for a nil

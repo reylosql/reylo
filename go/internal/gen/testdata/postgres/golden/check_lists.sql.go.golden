@@ -43,7 +43,7 @@ func (q CheckListsQuery) Run(ctx context.Context, db DBTX) (CheckListsRow, error
 	if err != nil {
 		return CheckListsRow{}, err
 	}
-	return pgx.CollectExactlyOneRow(rows, scanCheckListsRow)
+	return reyloExactlyOne("check_lists.sql", rows, scanCheckListsRow)
 }
 
 // Queue adds the statement to a batch. Its result is there once the batch's results are closed. pgx reads
@@ -51,7 +51,7 @@ func (q CheckListsQuery) Run(ctx context.Context, db DBTX) (CheckListsRow, error
 func (q CheckListsQuery) Queue(b *pgx.Batch) *Queued[CheckListsRow] {
 	r := new(Queued[CheckListsRow])
 	b.Queue(checkListsSQL, reyloNamed("check_lists.sql: parameter :lists", reyloHeld(checkListsListsSchema, reyloJSONArg(q.Lists))), reyloNamed("check_lists.sql: parameter :mode", reyloHeld(checkListsModeSchema, reyloGiven(checkListsModeSchema, reyloJSONOrNull(q.Mode))))).Query(func(rows pgx.Rows) error {
-		r.value, r.err = pgx.CollectExactlyOneRow(rows, scanCheckListsRow)
+		r.value, r.err = reyloExactlyOne("check_lists.sql", rows, scanCheckListsRow)
 		r.done = true
 		return r.err
 	})

@@ -94,7 +94,7 @@ func TestPostGIS(t *testing.T) {
 			if r, err := (giscodecs.GetPlaceQuery{ID: 8}).Run(ctx, conn); err != nil || !reflect.DeepEqual(r.Spot, point(1, 2)) {
 				t.Errorf("read %+v %v", r, err)
 			}
-			for want, spot := range map[string]geom.T{"does not match column SRID": geom.NewPointFlat(geom.XY, []float64{1, 2}).SetSRID(3857), "null, which it takes none of": nil} {
+			for want, spot := range map[string]geom.T{"does not match column SRID": geom.NewPointFlat(geom.XY, []float64{1, 2}).SetSRID(3857), "it is null, and the statement takes no null for it": nil} {
 				if _, err := (giscodecs.InsertPlaceQuery{ID: 7, Spot: spot}).Run(ctx, conn); err == nil || !strings.Contains(err.Error(), want) {
 					t.Errorf("%v: %v", spot, err)
 				}
@@ -109,7 +109,7 @@ func TestPostGIS(t *testing.T) {
 			if _, err := (giscodecs.InsertPlaceQuery{ID: 9, Spot: spot, Area: (*geom.Polygon)(nil)}).Run(ctx, conn); err != nil {
 				t.Error(err)
 			}
-			for want, p := range map[string]gisdb.InsertPlacesPlace{"member spot: reylo: a geometry of no bytes": {ID: 5}, "member stops: element 1: reylo: a geometry of no bytes": {ID: 5, Spot: b.Spot, Stops: [][]byte{{}}}} {
+			for want, p := range map[string]gisdb.InsertPlacesPlace{"member spot: a geometry of no bytes": {ID: 5}, "member stops: element 1: a geometry of no bytes": {ID: 5, Spot: b.Spot, Stops: [][]byte{{}}}} {
 				if _, err := (gisdb.InsertPlacesQuery{Places: []gisdb.InsertPlacesPlace{p}}).Run(ctx, conn); err == nil || !strings.Contains(err.Error(), want) {
 					t.Errorf("%v, not %s", err, want)
 				}

@@ -15,7 +15,7 @@ if [ "${REYLO_GO_E2E_ALL:-}" = 1 ]; then
 fi
 # The checkout's own engine, as the loader's tests run it, where one is built and none is named.
 if [ -z "${REYLO_ENGINE_PATH:-}" ] && [ -x ../../target/release/reylo ]; then export REYLO_ENGINE_PATH="$PWD/../../target/release/reylo"; fi
-rm -rf alone matrixdb sqlitecodecs pgdb pgcodecs pgexact pgplain gisdb giscodecs mysqldb mysqlcodecs mysqlplain sqlitedb mssqldb mssqlcodecs mssqlplain clickhousedb clickhousecodecs clickhouseplain pagesdb
+rm -rf reylo alone matrixdb sqlitecodecs pgdb pgcodecs pgexact pgplain gisdb giscodecs mysqldb mysqlcodecs mysqlplain sqlitedb mssqldb mssqlcodecs mssqlplain clickhousedb clickhousecodecs clickhouseplain pagesdb
 (cd .. && go build -o e2e/.bin/reylo ./cmd/reylo)
 go run ./setup > setup.env
 set -a; . ./setup.env; set +a
@@ -57,7 +57,7 @@ if [ -n "${SQLSERVER_URL:-}" ]; then # a package on a database in each of SQL Se
   done
 fi
 if [ -n "${CLICKHOUSE_URL:-}" ]; then gen clickhousedb clickhouse "$CLICKHOUSE_URL"; coded clickhousecodecs clickhouse "$CLICKHOUSE_URL"; coded clickhouseplain clickhouse "$CLICKHOUSE_URL" plain.yaml; else skip+=(./clickhousecheck); fi
-packages=(./sqlitedb ./sqlitecodecs ./moderncsql ./mattnsql ./ncrucessql)
+packages=(./commandcheck ./sqlitedb ./sqlitecodecs ./moderncsql ./mattnsql ./ncrucessql)
 for d in pgdb pgcodecs pgexact pgplain gisdb giscodecs mysqldb mysqlcodecs mysqlplain mssqldb mssqlcodecs mssqlplain clickhousedb clickhousecodecs clickhouseplain; do [ -d "$d" ] && packages+=("./$d"); done
 for p in ./pgcheck ./gischeck ./mysqlcheck ./mssqlcheck ./pagescheck ./clickhousecheck; do
   [ -d "$p" ] || continue

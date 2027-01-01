@@ -147,7 +147,7 @@ func (q EchoPlacesQuery) Run(ctx context.Context, db DBTX) (EchoPlacesRow, error
 	if err != nil {
 		return EchoPlacesRow{}, err
 	}
-	return reyloExactlyOne(rows, scanEchoPlacesRow)
+	return reyloExactlyOne("echo_places.sql", rows, scanEchoPlacesRow)
 }
 
 func scanEchoPlacesRow(rows driver.Rows) (r EchoPlacesRow, err error) {

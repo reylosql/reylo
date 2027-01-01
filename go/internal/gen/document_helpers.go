@@ -7,7 +7,7 @@ func init() {
 		"reyloNull": {imports: []string{"errors"}, src: `// reyloIsNull says whether b is a null.
 func reyloIsNull(b []byte) bool { return len(b) == 0 || string(b) == "null" }
 
-var errReyloNull = errors.New("reylo: null read into a value inferred never to be null")
+var errReyloNull = errors.New("null read into a value inferred never to be null")
 `},
 		"reyloJSON": {imports: []string{"bytes", "encoding/json", "strconv"}, needs: []string{"reyloNull"}, src: `// reyloJSON reads a value in a document as encoding/json does.
 func reyloJSON[T any](dst *T, b []byte) error {
@@ -139,7 +139,7 @@ func reyloJSONList[T any](read func(*T, []byte) error) func(*[]T, []byte) error 
 			return errReyloNull
 		}
 		if b[0] != '[' {
-			return fmt.Errorf("reylo: %.40s is no list", b)
+			return fmt.Errorf("%.40s is no list", b)
 		}
 		*dst = []T{}
 		return reyloJSONEach(b, func(_, element []byte) error {
@@ -160,7 +160,7 @@ func reyloJSONMap[T any](read func(*T, []byte) error) func(*map[string]T, []byte
 			return errReyloNull
 		}
 		if b[0] != '{' {
-			return fmt.Errorf("reylo: %.40s is no object", b)
+			return fmt.Errorf("%.40s is no object", b)
 		}
 		*dst = map[string]T{}
 		return reyloJSONEach(b, func(name, value []byte) error {
@@ -190,7 +190,7 @@ func reyloJSONArray[T any](read func(*T, []byte) error) func(*pgtype.Array[T], [
 			var next [][]byte
 			for i, list := range level {
 				if list[0] != '[' {
-					return errors.New("reylo: an array holds a list beside a value")
+					return errors.New("an array holds a list beside a value")
 				}
 				if err := reyloJSONEach(list, func(_, element []byte) error {
 					next = append(next, element)
@@ -199,7 +199,7 @@ func reyloJSONArray[T any](read func(*T, []byte) error) func(*pgtype.Array[T], [
 					return err
 				}
 				if len(next)%(i+1) != 0 {
-					return errors.New("reylo: the lists in an array are of two lengths")
+					return errors.New("the lists in an array are of two lengths")
 				}
 			}
 			if len(next) == 0 {
@@ -251,7 +251,7 @@ func reyloReadKeys[T any](dst *T, b []byte, keys []reyloJSONKey[T]) error {
 		return errReyloNull
 	}
 	if b[0] != '{' {
-		return fmt.Errorf("reylo: %.40s is no object", b)
+		return fmt.Errorf("%.40s is no object", b)
 	}
 	// The keys read, a bit for each of the first 64: a struct of more looks for them all again.
 	next, seen, found := 0, uint64(0), make([]bool, max(0, len(keys)-64))
@@ -285,7 +285,7 @@ func reyloReadKeys[T any](dst *T, b []byte, keys []reyloJSONKey[T]) error {
 	}
 	for i, key := range keys {
 		if read := i < 64 && seen&(1<<i) != 0 || i >= 64 && found[i-64]; !read && !key.optional {
-			return fmt.Errorf("reylo: the object has no key %q", key.name)
+			return fmt.Errorf("the object has no key %q", key.name)
 		}
 	}
 	return nil
@@ -313,9 +313,9 @@ func reyloDocumentOf(b []byte) ([]byte, error) {
 	case b == nil:
 		return nil, nil
 	case !utf8.Valid(b):
-		return nil, errors.New("reylo: the document isn't UTF-8")
+		return nil, errors.New("the document isn't UTF-8")
 	case !json.Valid(b):
-		return nil, errors.New("reylo: the document isn't JSON")
+		return nil, errors.New("the document isn't JSON")
 	}
 	return bytes.TrimSpace(b), nil
 }
@@ -373,7 +373,7 @@ func reyloReadBytea(_ int16, src []byte, dst *[]byte) error {
 			v = append(v, (rest[1]-'0')<<6|(rest[2]-'0')<<3|(rest[3]-'0'))
 			i += 3
 		default:
-			return fmt.Errorf("reylo: %q is no bytea's text", src)
+			return fmt.Errorf("%q is no bytea's text", src)
 		}
 	}
 	*dst = v
@@ -480,7 +480,7 @@ func reyloOfBytes[T any](parse func(any) (T, error)) func(*T, []byte) error {
 func reyloParseBytes(src any) ([]byte, error) {
 	b, ok := src.([]byte)
 	if !ok {
-		return nil, fmt.Errorf("reylo: %T is no bytes", src)
+		return nil, fmt.Errorf("%T is no bytes", src)
 	}
 	return b, nil
 }
