@@ -183,7 +183,7 @@ func with(u, database string) string {
 }
 
 // named finds the statements a run refused, by the engine's errors and the generator's own.
-var named = regexp.MustCompile(`(?m)^(?:reylo generate:go: )?(\S+\.sql):(?:\d+:\d+ - error| )`)
+var named = regexp.MustCompile(`(?m)^(?:✗ )?(\S+\.sql):(?:\d+:\d+ - error| )`)
 
 // generate runs reylo on a package's statements, without those it refuses: one that can't be read isn't
 // written either.
