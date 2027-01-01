@@ -1125,7 +1125,7 @@ pub async fn check(client: &Client, statements: &[(String, String, Value)], time
                         }
                     }
                     client.batch_execute("ROLLBACK TO SAVEPOINT q").await.map_err(|e| message(&e))?;
-                    let writes = analysis["kind"].as_str() != Some("select");
+                    let writes = analysis["kind"].as_str() != Some("select") || named.as_ref().is_some_and(|tables| tables.values().any(|access| access == "write"));
                     let telling = scenario != Scenario::Empty && reduced < crate::reads::RUNS && (writes || messages.iter().any(|m| matches!(m, tokio_postgres::SimpleQueryMessage::Row(_))));
                     if let Some(reads) = analysis.get("reads").filter(|_| telling) {
                         reduced += 1;

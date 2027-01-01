@@ -131,7 +131,7 @@ pub(super) struct Servers {
     url: Option<String>,
     mysql_url: Option<String>,
     clickhouse_url: Option<String>,
-    postgres: Option<(tokio_postgres::Client, tokio_postgres::Config, i32)>,
+    postgres: Option<(tokio_postgres::Client, String, i32)>,
     mysql: Option<crate::mysql::Server>,
     clickhouse: Option<crate::clickhouse::Server>,
 }

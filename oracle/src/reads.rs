@@ -39,8 +39,9 @@ pub(crate) struct Table {
     own: String,
 }
 
-/// Each table of the database's own schemas, a partition read as its table's: none where a collation of the schema's takes two texts for one, since a plan leaves out
-/// the collation each comparison runs under.
+/// Each table of the database's own schemas, a partition read as its table's: none where a collation
+/// of the schema's takes two texts for one, since a plan leaves out the collation each comparison
+/// runs under.
 pub(crate) async fn tables(client: &Client) -> Result<Vec<Table>, String> {
     let named = "select n.nspname::text, c.relname::text, c.relkind = 'p' from pg_class c join pg_namespace n on n.oid = c.relnamespace \
         where c.relkind in ('r', 'p') and not c.relispartition and n.nspname !~ '^pg_' and n.nspname <> 'information_schema' \

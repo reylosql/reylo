@@ -10,7 +10,7 @@
 //! query does ([`Unions`]).
 
 use crate::scans::{written, PgCatalog};
-use reylo_engine_core::types::{Condition, TableRead};
+use reylo_engine_core::types::{Capabilities, CapabilityTables, Condition, TableRead};
 use reylo_engine_postgres::conditions::{comparison, Side};
 use serde_json::Value;
 use std::collections::{HashMap, HashSet};
@@ -20,14 +20,16 @@ use std::collections::{HashMap, HashSet};
 /// scan, only through the conflict, so it is a read too, under the conflict's own condition. None
 /// where a node reads tables it doesn't name: an extension's custom scan (Citus, TimescaleDB) or
 /// a foreign join or aggregate a foreign data wrapper sends to its server, whose reads are not here.
-pub fn postgres(plan: &Value, placeholders: &HashMap<String, String>, catalog: &PgCatalog) -> Option<Vec<TableRead>> {
+/// `sql` and `capabilities` are the statement's.
+pub fn postgres(plan: &Value, sql: &str, placeholders: &HashMap<String, String>, catalog: &PgCatalog, capabilities: Option<&Capabilities>) -> Option<Vec<TableRead>> {
     let root = plan.get(0).and_then(|p| p.get("Plan")).unwrap_or(plan);
     if unnamed(root) {
         return None;
     }
     let mut computed = HashSet::new();
     subquery_results(root, &mut computed);
-    let unions = Unions::of(root, catalog);
+    let unites = unites(sql, capabilities, plan, catalog);
+    let unions = Unions::of(root, &|node| !unites && partitions(node, catalog));
     let mut out = Vec::new();
     walk(root, &Context { placeholders, catalog, computed, unions }, &mut out);
     Some(out)
@@ -79,17 +81,18 @@ struct Place {
 }
 
 impl Unions {
-    fn of(root: &Value, catalog: &PgCatalog) -> Unions {
+    /// Those of the plan, where `partitions` says which Append is a partitioned table's.
+    fn of(root: &Value, partitions: &dyn Fn(&Value) -> bool) -> Unions {
         let mut unions = Unions::default();
         let (mut written, mut run) = (HashMap::new(), Vec::new());
-        unions.read(root, catalog, &mut Place::default(), &mut written, &mut run);
+        unions.read(root, partitions, &mut Place::default(), &mut written, &mut run);
         unions.shared = run.into_iter().filter(|(name, by)| written.get(name).is_some_and(|under: &Vec<_>| under.iter().any(|query| !by.contains(query)))).map(|(name, _)| name).collect();
         unions
     }
 
     /// Reads a node into `aliases`, each correlated subquery into `written` with the queries it is
     /// written under, and each node that runs one into `run` with those it is under.
-    fn read(&mut self, node: &Value, catalog: &PgCatalog, place: &mut Place, written: &mut HashMap<String, Vec<(usize, usize)>>, run: &mut Vec<(String, Vec<(usize, usize)>)>) {
+    fn read(&mut self, node: &Value, partitions: &dyn Fn(&Value) -> bool, place: &mut Place, written: &mut HashMap<String, Vec<(usize, usize)>>, run: &mut Vec<(String, Vec<(usize, usize)>)>) {
         let subquery = node["Subplan Name"].as_str().filter(|name| name.starts_with("SubPlan ")).map(|name| name.split(" (").next().unwrap_or(name));
         if let Some(name) = subquery {
             written.insert(name.to_string(), place.within.clone());
@@ -100,14 +103,14 @@ impl Unions {
         }
         let texts = node.as_object().into_iter().flatten().filter(|(key, _)| *key != "Subplan Name").flat_map(|(_, value)| value.as_str().into_iter().chain(value.as_array().into_iter().flatten().filter_map(Value::as_str)));
         run.extend(texts.flat_map(correlated).map(|name| (name, place.within.clone())));
-        let union = matches!(node["Node Type"].as_str(), Some("Append" | "Merge Append" | "SetOp" | "Recursive Union")) && !partitions(node, catalog);
+        let union = matches!(node["Node Type"].as_str(), Some("Append" | "Merge Append" | "SetOp" | "Recursive Union")) && !partitions(node);
         let id = self.count;
         self.count += usize::from(union);
         for (query, child) in children(node).iter().enumerate() {
             if union {
                 place.within.push((id, query));
             }
-            self.read(child, catalog, place, written, run);
+            self.read(child, partitions, place, written, run);
             if union {
                 place.within.pop();
             }
@@ -189,8 +192,22 @@ fn operates(expression: &str) -> bool {
     words[0] != "CASE" && words.iter().any(operator)
 }
 
+/// Whether the statement may hold a set operation: it writes one, or names a relation its plan
+/// doesn't read, as a view is, which may.
+fn unites(sql: &str, capabilities: Option<&Capabilities>, plan: &Value, catalog: &PgCatalog) -> bool {
+    let Some(CapabilityTables::Named(tables)) = capabilities.map(|c| &c.tables) else { return true };
+    let sql = sql.to_lowercase();
+    let read: HashSet<String> = crate::scans::postgres_relations(plan).iter().flat_map(|(schema, relation)| [qualified(schema, relation), label(schema, relation, catalog)]).collect();
+    let name = |table: &str| match table.strip_suffix('"').and_then(|quoted| quoted.rsplit_once(".\"")) {
+        Some((_, name)) => name.to_lowercase(),
+        None => table.rsplit('.').next().unwrap_or(table).to_string(),
+    };
+    ["union", "intersect", "except"].iter().any(|word| sql.contains(word)) || tables.keys().any(|table| !read.contains(table) && sql.contains(&name(table)))
+}
+
 /// Whether an Append reads partitions of one table alone, which give each of its columns from the
-/// same column of theirs.
+/// same column of theirs: in a statement that [`unites`] nothing, since a union of partitions named
+/// one by one, or of one table twice, may give a subquery another column of each, unsaid.
 fn partitions(node: &Value, catalog: &PgCatalog) -> bool {
     fn read(node: &Value, catalog: &PgCatalog) -> Option<(String, String)> {
         match (node["Schema"].as_str(), node["Relation Name"].as_str()) {
@@ -225,6 +242,10 @@ fn names(condition: &str, alias: &str) -> bool {
 fn label(schema: &str, relation: &str, catalog: &PgCatalog) -> String {
     let own = (schema.to_string(), relation.to_string());
     let (schema, relation) = catalog.roots.get(&own).filter(|root| **root != own).map_or((schema, relation), |(s, r)| (s.as_str(), r.as_str()));
+    qualified(schema, relation)
+}
+
+fn qualified(schema: &str, relation: &str) -> String {
     format!("{}.{}", identifier(schema), identifier(relation))
 }
 
@@ -495,7 +516,7 @@ mod tests {
     }
 
     fn reads(plan: Value, names: &[&str], catalog: &PgCatalog) -> Vec<(String, Vec<String>)> {
-        postgres(&json!([{ "Plan": plan }]), &named(names), catalog).unwrap_or_default().into_iter().map(|r| (r.table, r.conditions.into_iter().map(|c| c.sql).collect())).collect()
+        postgres(&json!([{ "Plan": plan }]), "", &named(names), catalog, Some(&Capabilities::default())).unwrap_or_default().into_iter().map(|r| (r.table, r.conditions.into_iter().map(|c| c.sql).collect())).collect()
     }
 
     fn read(table: &str, conditions: &[&str]) -> (String, Vec<String>) {
@@ -532,7 +553,7 @@ mod tests {
         let mut names = named(&["org_id"]);
         names.insert("$2".into(), "$2".into());
         names.insert("$3".into(), ":i.org_id".into());
-        let conditions: Vec<Value> = postgres(&plan, &names, &PgCatalog::default()).unwrap_or_default().remove(0).conditions.iter().map(|c| serde_json::to_value(c).unwrap()).collect();
+        let conditions: Vec<Value> = postgres(&plan, "", &names, &PgCatalog::default(), None).unwrap_or_default().remove(0).conditions.iter().map(|c| serde_json::to_value(c).unwrap()).collect();
         assert_eq!(conditions, [
             json!({"sql": "org_id = :org_id", "column": "org_id", "op": "=", "param": "org_id"}),
             json!({"sql": "deleted_at IS NULL", "column": "deleted_at", "op": "IS NULL"}),
@@ -649,6 +670,35 @@ mod tests {
     }
 
     #[test]
+    fn an_append_of_partitions_is_their_tables_own_where_the_statement_unites_nothing() {
+        // `select count(*) from ev where (select count(*) from invoices i where i.org_id = ev.org_id
+        // and i.kind = :kind) > 0`. A union of `ev_1` and `ev_2` has the same plan, though it may give
+        // the subquery another column of each.
+        let mut catalog = PgCatalog::default();
+        for n in 1..=2 {
+            catalog.roots.insert(("public".into(), format!("ev_{n}")), ("public".into(), "ev".into()));
+        }
+        let part = |alias: &str| json!({"Node Type": "Seq Scan", "Parent Relationship": "Member", "Relation Name": alias, "Schema": "public", "Alias": alias, "Filter": "((SubPlan 1) > 0)"});
+        let mut first = part("ev_1");
+        first["Plans"] = json!([{"Node Type": "Aggregate", "Parent Relationship": "SubPlan", "Subplan Name": "SubPlan 1", "Plans": [{"Node Type": "Seq Scan", "Parent Relationship": "Outer", "Relation Name": "invoices", "Schema": "public", "Alias": "i", "Filter": "((i.kind = $1) AND (i.org_id = ev_1.org_id))"}]}]);
+        let plan = json!([{ "Plan": {"Node Type": "Append", "Plans": [first, part("ev_2")]} }]);
+        let conditions = |sql: &str, tables: &[&str]| {
+            let mut capabilities = Capabilities::default();
+            tables.iter().for_each(|table| capabilities.touch(table.to_string(), reylo_engine_core::types::Access::Read));
+            let reads = postgres(&plan, sql, &named(&["kind"]), &catalog, Some(&capabilities)).unwrap();
+            reads.into_iter().find(|read| read.table == "public.invoices").unwrap().conditions.into_iter().map(|c| c.sql).collect::<Vec<_>>()
+        };
+        // One partition is planned away, which the statement doesn't name.
+        let tables = ["public.ev", "public.ev_1", "public.ev_2", "public.ev_3", "public.invoices"];
+        assert_eq!(conditions("select count(*) from ev where (select count(*) from invoices …) > 0", &tables), ["kind = :kind", "org_id = ev_1.org_id"]);
+        assert!(conditions("select count(*) from (select id as org from ev_1 UNION ALL select org_id from ev_2) o where (select count(*) from invoices …) > 0", &tables).is_empty());
+        // A view may hold the union.
+        for (view, sql) in [("public.recent", "select count(*) from Recent where …"), ("app.\"Recent \"\"ones\"", "select count(*) from app.\"Recent \"\"ones\" where …")] {
+            assert!(conditions(sql, &[&tables[..], &[view]].concat()).is_empty(), "{view}");
+        }
+    }
+
+    #[test]
     fn a_partition_is_read_as_its_partitioned_table_once() {
         let mut catalog = PgCatalog::default();
         for n in 1..=2 {
@@ -668,7 +718,7 @@ mod tests {
     #[test]
     fn a_node_that_reads_tables_it_doesnt_name_leaves_no_word_on_the_reads() {
         let catalog = PgCatalog::default();
-        let count = |node: Value| postgres(&json!([{ "Plan": node }]), &named(&[]), &catalog).map(|reads| reads.len());
+        let count = |node: Value| postgres(&json!([{ "Plan": node }]), "", &named(&[]), &catalog, None).map(|reads| reads.len());
         assert_eq!(count(json!({"Node Type": "Custom Scan", "Custom Plan Provider": "ChunkAppend"})), None);
         assert_eq!(count(json!({"Node Type": "Foreign Scan", "Relations": "(a) INNER JOIN (b)"})), None);
         assert_eq!(count(json!({"Node Type": "Hash Join", "Plans": [scan("i", "(i.id = $1)"), {"Node Type": "Custom Scan"}]})), None);

@@ -209,7 +209,7 @@ async fn oracle() -> ExitCode {
     let mut never_ran = 0;
     let mut unnamed = 0;
     let mut dumped = Map::new();
-    let mut admin: Option<(Client, Config, i32)> = None;
+    let mut admin: Option<(Client, String, i32)> = None;
     let mut mysql_server: Option<mysql::Server> = None;
     let mut sqlserver_server: Option<sqlserver::Server> = None;
     let mut clickhouse_server: Option<clickhouse::Server> = None;
@@ -632,11 +632,10 @@ fn throwaway_config(url: &str) -> Result<Config, String> {
     Ok(config)
 }
 
-pub(crate) async fn connect_admin(url: &str) -> Result<(Client, Config, i32), String> {
-    let config = throwaway_config(url)?;
-    let client = connect(&config).await?;
+pub(crate) async fn connect_admin(url: &str) -> Result<(Client, String, i32), String> {
+    let client = connect(&throwaway_config(url)?).await?;
     let version: String = client.query_one("SHOW server_version_num", &[]).await.map_err(|e| e.to_string())?.get(0);
-    Ok((client, config, version.parse().unwrap_or(0)))
+    Ok((client, url.to_string(), version.parse().unwrap_or(0)))
 }
 
 /// The name of the database a case runs in, on Postgres and MySQL, from the name of its directory.
@@ -645,24 +644,30 @@ pub(crate) fn case_database(case: &Path) -> String {
     format!("reylo_oracle_{}", name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect::<String>())
 }
 
+/// The URL of another database of a URL's server, every other part as it is.
+fn on_database(url: &str, db: &str) -> String {
+    let (server, settings) = url.split_once('?').map_or((url, String::new()), |(server, settings)| (server, format!("?{settings}")));
+    let host = server.find("://").map_or(0, |at| at + 3);
+    let end = server[host..].find('/').map_or(server.len(), |at| host + at);
+    format!("{}/{db}{settings}", &server[..end])
+}
+
 /// A database of the case's own on the server, dropped first if a run left it, and built by its
 /// `setup.sql`: its name and a session on it.
-pub(crate) async fn postgres_case(case: &Path, admin: &Client, admin_config: &Config) -> Result<(String, Client), String> {
+pub(crate) async fn postgres_case(case: &Path, admin: &Client, admin_url: &str) -> Result<(String, Client), String> {
     let db = case_database(case);
     // Two messages: in one, CREATE DATABASE would run inside the batch's implicit transaction.
     admin.batch_execute(&format!("DROP DATABASE IF EXISTS {db} WITH (FORCE)")).await.map_err(|e| format!("drop {db}: {}", pg_message(&e)))?;
     admin.batch_execute(&format!("CREATE DATABASE {db}")).await.map_err(|e| format!("create {db}: {}", pg_message(&e)))?;
-    let mut config = admin_config.clone();
-    config.dbname(&db);
-    let client = connect(&config).await?;
+    let client = connect(&throwaway_config(&on_database(admin_url, &db))?).await?;
     let setup = fs::read_to_string(case.join("setup.sql")).map_err(|e| e.to_string())?;
     client.batch_execute(&setup).await.map_err(|e| format!("setup.sql: {}", pg_message(&e)))?;
     Ok((db, client))
 }
 
-async fn run_postgres(case: &Path, admin: &Client, admin_config: &Config, on: &On, keep: bool, timeout_ms: u64, given: &Map<String, Value>, dumped: &mut Map<String, Value>) -> Result<(Vec<String>, Vec<String>), String> {
+async fn run_postgres(case: &Path, admin: &Client, admin_url: &str, on: &On, keep: bool, timeout_ms: u64, given: &Map<String, Value>, dumped: &mut Map<String, Value>) -> Result<(Vec<String>, Vec<String>), String> {
     let name: String = case.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let (db, client) = postgres_case(case, admin, admin_config).await?;
+    let (db, client) = postgres_case(case, admin, admin_url).await?;
     let mut lines = Vec::new();
     let mut analyzed = Vec::new();
     for (file, sql) in on.statements(case) {
@@ -675,7 +680,7 @@ async fn run_postgres(case: &Path, admin: &Client, admin_config: &Config, on: &O
         analyzed.push((file, sql, analysis));
     }
     same_under_other_settings(&client, &name, &analyzed, given).await?;
-    planned_reads(&client, admin_config, &db, &mut analyzed).await?;
+    planned_reads(&client, admin_url, &db, &name, &mut analyzed, given).await?;
     dumped.extend(analyzed.iter().map(|(file, _, analysis)| (format!("{name}/{file}"), analysis.clone())));
     // A value that contradicts a type is a failure whatever expected.txt says.
     let report = seed::check(&client, &analyzed, timeout_ms).await;
@@ -730,20 +735,14 @@ pub(crate) async fn analyze_postgres(client: &Client, sql: &str) -> Result<Value
 }
 
 /// Each statement's reads of its tables, as its plan says them (`capabilities.reads`), beside its
-/// analysis, planned on a session of their own, as `reylo analyze` plans them.
-async fn planned_reads(client: &Client, admin_config: &Config, db: &str, analyzed: &mut [(String, String, Value)]) -> Result<(), String> {
-    let host = admin_config.get_hosts().iter().find_map(|host| match host {
-        tokio_postgres::config::Host::Tcp(host) => Some(host.as_str()),
-        #[cfg(unix)]
-        _ => None,
-    });
-    let password = admin_config.get_password().map(|password| format!(":{}", String::from_utf8_lossy(password))).unwrap_or_default();
-    let url = format!("postgres://{}{password}@{}:{}/{db}", admin_config.get_user().unwrap_or("postgres"), host.unwrap_or("127.0.0.1"), admin_config.get_ports().first().unwrap_or(&5432));
-    let mut session = reylo_engine::postgres::Session::open(&url).await.map_err(|e| e.to_string())?;
+/// analysis, planned on a session of their own, as `reylo analyze` plans them, but for those
+/// `--analyses` gave, which hold the reads they are to be checked by.
+async fn planned_reads(client: &Client, admin_url: &str, db: &str, case: &str, analyzed: &mut [(String, String, Value)], given: &Map<String, Value>) -> Result<(), String> {
+    let mut session = reylo_engine::postgres::Session::open(&on_database(admin_url, db)).await.map_err(|e| e.to_string())?;
     // A plan writes a moment as its session reads it, which the case's setup may have set.
     let zone: String = client.query_one("select current_setting('TimeZone')", &[]).await.map_err(|e| pg_message(&e))?.get(0);
     session.query(&format!("set timezone = '{}'", zone.replace('\'', "''"))).await.map_err(|e| e.to_string())?;
-    for (_, sql, analysis) in analyzed.iter_mut().filter(|(_, _, analysis)| analysis["capabilities"]["tables"].is_object()) {
+    for (_, sql, analysis) in analyzed.iter_mut().filter(|(file, _, analysis)| !given.contains_key(&format!("{case}/{file}")) && analysis["capabilities"]["tables"].is_object()) {
         let Ok(read) = session.analyze(sql).await else { continue };
         let Ok(planned) = session.scans(sql, &read).await else { continue };
         if let Some(reads) = planned.reads.filter(|_| reylo_engine::scans::reads_all(&read)) {
@@ -812,9 +811,9 @@ fn run_sqlite(case: &Path, timeout_ms: u64, given: &Map<String, Value>, dumped: 
 
 /// A generated case on Postgres: as [`run_postgres`], but a statement the database refuses, or the
 /// engine cannot analyze, is set aside rather than failing the case ([`generate::Checked`]).
-pub(crate) async fn generated_postgres(case: &Path, admin: &Client, admin_config: &Config, statements: &[(String, String)], timeout_ms: u64) -> Result<generate::Checked, String> {
+pub(crate) async fn generated_postgres(case: &Path, admin: &Client, admin_url: &str, statements: &[(String, String)], timeout_ms: u64) -> Result<generate::Checked, String> {
     // A setup the server refused leaves its database, which no later case's name reuses.
-    let (db, client) = match postgres_case(case, admin, admin_config).await {
+    let (db, client) = match postgres_case(case, admin, admin_url).await {
         Ok(built) => built,
         Err(e) => {
             let _ = admin.batch_execute(&format!("DROP DATABASE IF EXISTS {} WITH (FORCE)", case_database(case))).await;
@@ -829,7 +828,7 @@ pub(crate) async fn generated_postgres(case: &Path, admin: &Client, admin_config
         if let Err(e) = same_under_other_settings(&client, "", &checked.analyzed, &Map::new()).await {
             checked.problems.push(e);
         }
-        planned_reads(&client, admin_config, &db, &mut checked.analyzed).await?;
+        planned_reads(&client, admin_url, &db, "", &mut checked.analyzed, &Map::new()).await?;
         // A seeding that stopped keeps what the case found before it, and fails the case.
         match seed::check(&client, &checked.analyzed, timeout_ms).await {
             Ok(report) => checked.absorb(report),
@@ -931,8 +930,8 @@ fn error_flattened_away(sqlite: &rusqlite::Connection, sql: &str) -> Option<Stri
 
 /// The first row of each query on a database built by the case's `setup.sql` alone, each value
 /// as text (`NULL` for NULL): what a generated statement read where it failed.
-pub(crate) async fn first_rows_postgres(case: &Path, admin: &Client, admin_config: &Config, queries: &[String]) -> Result<Vec<Result<Option<Vec<String>>, String>>, String> {
-    let (db, client) = postgres_case(case, admin, admin_config).await?;
+pub(crate) async fn first_rows_postgres(case: &Path, admin: &Client, admin_url: &str, queries: &[String]) -> Result<Vec<Result<Option<Vec<String>>, String>>, String> {
+    let (db, client) = postgres_case(case, admin, admin_url).await?;
     let mut out = Vec::with_capacity(queries.len());
     for q in queries {
         out.push(match client.simple_query(q).await {
@@ -1310,7 +1309,7 @@ async fn mutations(file: &Path, cases: &[PathBuf], url: Option<&str>, mysql_url:
         }
     }
     let (mut caught, mut missed) = (0, 0);
-    let mut admin: Option<(Client, Config, i32)> = None;
+    let mut admin: Option<(Client, String, i32)> = None;
     let mut mysql_server: Option<mysql::Server> = None;
     let mut sqlserver_server: Option<sqlserver::Server> = None;
     let mut clickhouse_server: Option<clickhouse::Server> = None;
@@ -1424,8 +1423,8 @@ async fn mutations(file: &Path, cases: &[PathBuf], url: Option<&str>, mysql_url:
 }
 
 /// A Postgres case's mutations, checked over its seeded states as the case's statements are.
-async fn mutate_postgres(case: &Path, admin: &Client, admin_config: &Config, timeout_ms: u64, mutations: &[(usize, &Mutation)]) -> Result<seed::Report, String> {
-    let (db, client) = postgres_case(case, admin, admin_config).await?;
+async fn mutate_postgres(case: &Path, admin: &Client, admin_url: &str, timeout_ms: u64, mutations: &[(usize, &Mutation)]) -> Result<seed::Report, String> {
+    let (db, client) = postgres_case(case, admin, admin_url).await?;
     let mut analyzed = Vec::new();
     let outcome = async {
         for (n, m) in mutations {
