@@ -1,4 +1,4 @@
-use super::{comment, literal, pascal, plain, quoted, titled, Module, RESERVED_TYPES};
+use super::{comment, literal, pascal, plain, quoted, reserved, titled, Module};
 use crate::typescript::{bare_name, delimiter_of, geometric, items, kind};
 use reylo_engine_core::config::{BloodCodecs, BloodDate, BloodDateTime, BloodDecimal, BloodDuration, BloodInet, BloodInstant, BloodJson, BloodTime, BloodUuid};
 use reylo_engine_core::dialect::Dialect;
@@ -618,7 +618,7 @@ impl Module {
     /// Postgres lets each be null.
     fn attributes(&mut self, dialect: Dialect, t: &Value) -> Result<(String, String, String), String> {
         let mut name = pascal(&bare_name(t)).ok_or_else(|| format!("the type {} makes no Blood type's name: write its fields as members of their own", bare_name(t)))?;
-        if RESERVED_TYPES.contains(&name.as_str()) {
+        if reserved(&name) {
             name.push_str("Value");
         }
         let (mut fields, mut members, mut seen) = (String::new(), String::new(), BTreeSet::new());
@@ -682,7 +682,7 @@ impl Module {
         let own = label.and_then(|_| pascal(&bare_name(t)));
         let mut name = own.or_else(|| pascal(column)).ok_or_else(|| format!("the values of {column:?} make no type's name: alias the column"))?;
         // An enum type named `option` can't be renamed by an alias.
-        if RESERVED_TYPES.contains(&name.as_str()) {
+        if reserved(&name) {
             name.push_str("Value");
         }
         let variants = variants(&labels);
@@ -691,7 +691,7 @@ impl Module {
         let writes = labels.iter().zip(&variants).map(|(l, v)| format!("        .{v} => {},\n", literal(l))).collect::<String>();
         let from = label.map(|l| format!("/// Postgres's enum `{l}`.\n")).unwrap_or_default();
         let definition = format!(
-            "{from}@derive(Copy, Eq, Show)\npub enum {name} {{\n{list}}}\n\n/// The value as the database has it.\npub fn {name}.label(v: {name}) -> str {{\n    match v {{\n{writes}    }}\n}}\n\nimpl sql.FromVal for {name} {{\n    fn from_val(v: sql.Val) -> Self fails {{ sql.Error }} {{\n        let .Some(s) = v.as_str() else {{ fail sql.Error.Decode }}\n        match s {{\n{reads}            _ => fail sql.Error.Decode,\n        }}\n    }}\n}}\n\nimpl sql.ToVal for {name} {{\n    fn to_val(v: Self) -> sql.Val fails {{ sql.Error }} {{ sql.text(v.label()) }}\n}}\n"
+            "{from}@derive(Copy, Eq, Show)\npub enum {name} {{\n{list}}}\n\n/// The value as the database has it.\npub fn {name}.label(v: {name}) -> str {{\n    match v {{\n{writes}    }}\n}}\n\nimpl sql.FromVal for {name} {{\n    fn from_val(v: sql.Val) -> Self fails {{ sql.Error }} {{\n        let .Some(s) = v.as_str() else {{ fail sql.Error.Decode }}\n        match s {{\n{reads}            _ => fail sql.Error.Decode,\n        }}\n    }}\n}}\n\nimpl sql.ToVal for {name} {{\n    fn to_val(v: Self) -> sql.Val fails {{ sql.Error }} {{ sql.text(v.label()) }}\n}}\n\nimpl sql.Param for {name} {{\n    fn write_sql(v: Self, mut b: sql.QueryBuilder) {{ b.push_to_val(v) }}\n}}\n"
         );
         if !self.share(&name, definition) {
             // An alias names a list of values, and never a Postgres enum type.
