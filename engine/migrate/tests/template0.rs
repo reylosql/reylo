@@ -115,7 +115,7 @@ async fn check(base: String) {
     .unwrap();
     for out in [&noted, &roled] {
         assert_eq!(held.find_iter(out).count(), 1, "{out}");
-        assert!(!out.contains("reylo run") && !out.contains("reylo_platform"), "{out}");
+        assert!(!out.contains("reylo sql") && !out.contains("reylo_platform"), "{out}");
     }
 }
 

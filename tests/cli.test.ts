@@ -47,42 +47,42 @@ test("the reylo command runs the binary with its arguments, standard input and e
   assert.match(unknown.err, /^reylo: unknown command frobnicate\n\nUsage: reylo <command>/);
 });
 
-test("reylo run refuses SQLite parameters before running any inline SQL or file", () => {
+test("reylo sql refuses SQLite parameters before running any inline SQL or file", () => {
   const root = project();
   const db = new DatabaseSync(join(root, "app.db"));
   try {
     db.exec("insert into users values (1, 'ada')");
-    const inline = reylo(root, ["run", "delete from users where id = :id or :id is null"]);
+    const inline = reylo(root, ["sql", "delete from users where id = :id or :id is null"]);
     assert.equal(inline.status, 1);
     assert.match(inline.out + inline.err, /parameter ':id'/);
     writeFileSync(join(root, "seed.sql"), "delete from users; select :a, $b;");
-    const file = reylo(root, ["run", "update users set name = 'changed'", "--file", "seed.sql"]);
+    const file = reylo(root, ["sql", "update users set name = 'changed'", "--file", "seed.sql"]);
     assert.equal(file.status, 1);
     assert.match(file.out + file.err, /seed\.sql[\s\S]*parameter ':a'/);
     for (const where of ["where id = :id", "where id = 2"]) {
       writeFileSync(join(root, "seed.sql"), `delete from users\0 ${where};`);
-      const nul = reylo(root, ["run", "--file", "seed.sql"]);
+      const nul = reylo(root, ["sql", "--file", "seed.sql"]);
       assert.equal(nul.status, 1);
       assert.match(nul.out + nul.err, /seed\.sql[\s\S]*NUL character/);
     }
     for (const format of ["json", "jsonl"]) {
-      const result = reylo(root, ["run", "--format", format, "select 1", "delete from users where ? is null returning id"]);
+      const result = reylo(root, ["sql", "--format", format, "select 1", "delete from users where ? is null returning id"]);
       assert.deepEqual([result.status, result.out], [1, ""]);
       assert.match(result.err, /parameter '\?'/);
     }
     assert.deepEqual(db.prepare("select name from users").all().map((r) => r.name), ["ada"]);
-    const quoted = reylo(root, ["run", "select '?1' as [@a], ':x' as a$b /* $x */ -- ?"]);
+    const quoted = reylo(root, ["sql", "select '?1' as [@a], ':x' as a$b /* $x */ -- ?"]);
     assert.equal(quoted.status, 0, quoted.out + quoted.err);
   } finally {
     db.close();
   }
 });
 
-test("the migration commands and reylo run are the binary's, with their output and exit codes", () => {
+test("the migration commands and reylo sql are the binary's, with their output and exit codes", () => {
   const root = project();
   const help = reylo(root, ["--help"]);
   assert.equal(help.status, 0, help.err);
-  for (const usage of ["  migrate <command>", "  db <command>", "  run <sql>", "  lsp  "]) assert.ok(help.out.includes(usage), usage);
+  for (const usage of ["  migrate <command>", "  db <command>", "  run <script>", "  sql <sql>", "  lsp  "]) assert.ok(help.out.includes(usage), usage);
   // Plumbing a language's tooling runs is no command of a person's; the language server is, since a person names it in an editor's settings.
   assert.doesNotMatch(help.out, /\n  engine\b/);
   const migrate = reylo(root, ["migrate", "--help"]);
@@ -99,53 +99,53 @@ test("the migration commands and reylo run are the binary's, with their output a
   // A checkout on Windows may write a page with CRLF line endings.
   const page = readFileSync(join(import.meta.dirname, "..", "site", "content", "docs", "migrate-cli.mdx"), "utf8").replaceAll("\r\n", "\n");
   for (const block of [migrate.out, dbHelp.out]) assert.ok(page.includes(`\`\`\`terminal\n${block}\`\`\``), `migrate-cli.mdx: ${block.split("\n")[0]}`);
-  const run = reylo(root, ["run", "insert into users (name) values ('ada')", "insert into users (name) values ('grace')"]);
+  const run = reylo(root, ["sql", "insert into users (name) values ('ada')", "insert into users (name) values ('grace')"]);
   assert.equal(run.status, 0, run.err);
   const db = new DatabaseSync(join(root, "app.db"));
   assert.deepEqual({ ...db.prepare("select count(*) as n from users").get() }, { n: 2 });
   db.close();
   // What a statement returns is printed under it, and a change prints its line alone.
-  const rows = reylo(root, ["run", "select id, name from users order by id", "update users set name = name"]);
+  const rows = reylo(root, ["sql", "select id, name from users order by id", "update users set name = name"]);
   assert.equal(rows.status, 0, rows.err);
   assert.equal(rows.out, "✓ select id, name from users order by id\n  id  name\n  ──  ─────\n   1  ada\n   2  grace\n  Returned 2 rows\n✓ update users set name = name\n");
   // A flag's value after an `=` is its value, so that this runs on the database it names.
   const other = join(root, "other.db");
   // A SQLite file that isn't there is refused, never made, as the migrations' commands refuse it.
-  const absent = reylo(root, ["run", `--url=sqlite:${other}`, "create table here (id integer)"]);
+  const absent = reylo(root, ["sql", `--url=sqlite:${other}`, "create table here (id integer)"]);
   assert.equal(absent.status, 2);
   assert.match(absent.out + absent.err, /There's no SQLite database at /);
   assert.ok(!existsSync(other));
   new DatabaseSync(other).close();
-  assert.equal(reylo(root, ["run", `--url=sqlite:${other}`, "create table here (id integer)"]).status, 0);
+  assert.equal(reylo(root, ["sql", `--url=sqlite:${other}`, "create table here (id integer)"]).status, 0);
   const elsewhere = new DatabaseSync(other);
   assert.deepEqual({ ...elsewhere.prepare("select count(*) as n from sqlite_schema where name = 'here'").get() }, { n: 1 });
   elsewhere.close();
   // With --format json or jsonl, standard output holds every row and nothing else, each value
   // the database's own text.
-  assert.equal(reylo(root, ["run", "delete from users", "insert into users (name) values ('a,b'), ('say \"hi\"')"]).status, 0);
+  assert.equal(reylo(root, ["sql", "delete from users", "insert into users (name) values ('a,b'), ('say \"hi\"')"]).status, 0);
   const query = "select id, name, null as bio from users order by id";
-  assert.deepEqual(reylo(root, ["run", "--format", "json", query]), { status: 0, out: '[{"id":"1","name":"a,b","bio":null},{"id":"2","name":"say \\"hi\\"","bio":null}]\n', err: "" });
-  assert.equal(reylo(root, ["run", "--format=jsonl", query]).out, '{"id":"1","name":"a,b","bio":null}\n{"id":"2","name":"say \\"hi\\"","bio":null}\n');
-  assert.equal(reylo(root, ["run", "--format", "json", "select x'00ff' as b"]).out, '[{"b":"\\\\x00ff"}]\n');
+  assert.deepEqual(reylo(root, ["sql", "--format", "json", query]), { status: 0, out: '[{"id":"1","name":"a,b","bio":null},{"id":"2","name":"say \\"hi\\"","bio":null}]\n', err: "" });
+  assert.equal(reylo(root, ["sql", "--format=jsonl", query]).out, '{"id":"1","name":"a,b","bio":null}\n{"id":"2","name":"say \\"hi\\"","bio":null}\n');
+  assert.equal(reylo(root, ["sql", "--format", "json", "select x'00ff' as b"]).out, '[{"b":"\\\\x00ff"}]\n');
   // Each statement's rows are one JSON value, a statement that returns none prints nothing, and no row is left out.
-  assert.equal(reylo(root, ["run", "--format", "json", "select 1 as a", "update users set name = name", "select id from users where false"]).out, '[{"a":"1"}]\n[]\n');
-  const many = reylo(root, ["run", "--format", "jsonl", "with recursive n(x) as (select 1 union all select x + 1 from n where x < 60) select x from n"]);
+  assert.equal(reylo(root, ["sql", "--format", "json", "select 1 as a", "update users set name = name", "select id from users where false"]).out, '[{"a":"1"}]\n[]\n');
+  const many = reylo(root, ["sql", "--format", "jsonl", "with recursive n(x) as (select 1 union all select x + 1 from n where x < 60) select x from n"]);
   assert.equal(many.out, Array.from({ length: 60 }, (_, k) => `{"x":"${k + 1}"}\n`).join(""));
   // What goes wrong is said on standard error.
-  const failed = reylo(root, ["run", "--format", "json", "select nope from users"]);
+  const failed = reylo(root, ["sql", "--format", "json", "select nope from users"]);
   assert.deepEqual([failed.status, failed.out], [1, ""]);
   assert.match(failed.err, /^✗ select nope from users\n  no such column: nope/);
   // Two columns of one name are no JSON object; the SQL runs as it does for a table, to its end.
-  const twice = reylo(root, ["run", "--format", "json", "select 1 as id, 2 as id", "insert into users (name) values ('grace')"]);
+  const twice = reylo(root, ["sql", "--format", "json", "select 1 as id, 2 as id", "insert into users (name) values ('grace')"]);
   assert.deepEqual([twice.status, twice.out], [1, ""]);
   assert.equal(twice.err, "✗ select 1 as id, 2 as id\n  It ran, but two columns are named id, and a JSON object holds one. Give one an alias.\n");
-  assert.equal(reylo(root, ["run", "--format", "jsonl", "select count(*) as n from users"]).out, '{"n":"3"}\n');
-  const format = reylo(root, ["run", "--format", "xml", "select 1"]);
-  assert.deepEqual([format.status, format.err], [2, "reylo run: --format takes table, json or jsonl, not xml (reylo run --help)\n"]);
+  assert.equal(reylo(root, ["sql", "--format", "jsonl", "select count(*) as n from users"]).out, '{"n":"3"}\n');
+  const format = reylo(root, ["sql", "--format", "xml", "select 1"]);
+  assert.deepEqual([format.status, format.err], [2, "reylo sql: --format takes table, json or jsonl, not xml (reylo sql --help)\n"]);
   assert.match(reylo(root, ["migrate", "status", "--format", "json"]).err, /^reylo migrate status doesn't take --format/);
-  const missing = reylo(root, ["run", "--file", "nope.sql"]);
+  const missing = reylo(root, ["sql", "--file", "nope.sql"]);
   assert.equal(missing.status, 1);
-  assert.match(missing.err, /^reylo run: no file nope\.sql\n/);
+  assert.match(missing.err, /^reylo sql: no file nope\.sql\n/);
   assert.notEqual(reylo(root, ["migrate", "sideways"]).status, 0);
   // A flag a command doesn't take is refused, never passed over: this must not run deploy.
   const flag = reylo(root, ["migrate", "deploy", "--dev"]);
@@ -166,7 +166,7 @@ test("the migration commands and reylo run are the binary's, with their output a
     assert.equal(out.exit, 2);
     assert.match(out.error, /^reylo (migrate|db)/);
   }
-  for (const [args, said] of [[["db", "reset", "--force"], /reset doesn't take --force/], [["db", "wipe", "--drop", "users"], /wipe doesn't take --drop/], [["migrate", "dev", "--drop", "users.a"], /dev doesn't take --drop/], [["migrate", "deploy", "--schema", "x"], /deploy doesn't take --schema/], [["migrate", "deploy", "-f", "x.sql"], /deploy doesn't take --file/], [["migrate", "deploy", "dev"], /deploy doesn't take dev/], [["migrate", "new", "a", "b"], /new doesn't take b/], [["migrate", "new", "a", "--strict-checks", "--no-strict-checks"], /not both/], [["migrate", "deploy", "--no-strict-checks"], /deploy doesn't take --no-strict-checks/], [["run", "--bogus", "select 1"], /run doesn't take --bogus/], [["migrate", "dev", "--dir", "db"], /dev doesn't take --dir/], [["migrate", "status", "--offline"], /status doesn't take --offline/], [["migrate", "dev", "--dry-run"], /dev doesn't take --dry-run/], [["migrate", "history", "push", "--watch"], /history push doesn't take --watch/]] as const) {
+  for (const [args, said] of [[["db", "reset", "--force"], /reset doesn't take --force/], [["db", "wipe", "--drop", "users"], /wipe doesn't take --drop/], [["migrate", "dev", "--drop", "users.a"], /dev doesn't take --drop/], [["migrate", "deploy", "--schema", "x"], /deploy doesn't take --schema/], [["migrate", "deploy", "-f", "x.sql"], /deploy doesn't take --file/], [["migrate", "deploy", "dev"], /deploy doesn't take dev/], [["migrate", "new", "a", "b"], /new doesn't take b/], [["migrate", "new", "a", "--strict-checks", "--no-strict-checks"], /not both/], [["migrate", "deploy", "--no-strict-checks"], /deploy doesn't take --no-strict-checks/], [["sql", "--bogus", "select 1"], /sql doesn't take --bogus/], [["migrate", "dev", "--dir", "db"], /dev doesn't take --dir/], [["migrate", "status", "--offline"], /status doesn't take --offline/], [["migrate", "dev", "--dry-run"], /dev doesn't take --dry-run/], [["migrate", "history", "push", "--watch"], /history push doesn't take --watch/]] as const) {
     const r = reylo(root, [...args]);
     assert.equal(r.status, 2, args.join(" "));
     assert.match(r.err, said);
@@ -180,7 +180,7 @@ test("schema rules can be allowed on one change or for the project, never by --f
   for (const [args, why] of [
     [["migrate", "deploy", "--allow"], /deploy doesn't take --allow/],
     [["migrate", "deploy", "--dry-run", "-a"], /deploy doesn't take --allow/],
-    [["run", "--allow", "select 1"], /run doesn't take --allow/],
+    [["sql", "--allow", "select 1"], /sql doesn't take --allow/],
     [["db", "push", "--allow=false"], /push doesn't take --allow=false/],
     [["migrate", "new", "logs", "--allow", "int-key"], /new doesn't take int-key/],
   ] as const) {
@@ -561,7 +561,7 @@ test("reylo generate runs the generators .reylo.yaml configures, and each built-
   assert.match(help.out, /\n {4}queries: \[reylo, generate:typescript, src\/queries, --out, src\/queries\.ts\]\n/);
   const bare = reylo(project(), ["generate"]);
   assert.equal(bare.status, 2);
-  assert.match(bare.err, /^reylo generate: no generators configured under `generators:` in .*; run reylo generate:typescript, reylo generate:rust-sqlx, reylo generate:rust-tokio-postgres, reylo generate:rust-tiberius or reylo generate:rust-clickhouse, or pass -- <command>/);
+  assert.match(bare.err, /^reylo generate: no generators configured under `generators:` in .*; run reylo generate:typescript, reylo generate:rust-sqlx, reylo generate:rust-tokio-postgres, reylo generate:rust-tiberius or reylo generate:rust-clickhouse, or your own scripts with reylo run/);
   const unknown = reylo(project(), ["generate", "-g", "kotlin"]);
   assert.equal(unknown.status, 2);
   assert.equal(unknown.err, "reylo generate: no generator kotlin: use a name configured under `generators:` in .reylo.yaml (reylo generate --help)\n");
@@ -574,7 +574,7 @@ test("reylo generate runs the generators .reylo.yaml configures, and each built-
   assert.match(positional.err, /`reylo generate typescript` is now `reylo generate:typescript`/);
   const flagged = reylo(project(), ["generate", ".", "-g", "rust-sqlx"]);
   assert.equal(flagged.status, 2);
-  assert.match(flagged.err, /^reylo generate: -g rust-sqlx is now its own command, reylo generate:rust-sqlx, or a `generators:` entry whose command is \[reylo, generate:rust-sqlx, \.\.\.\]/);
+  assert.match(flagged.err, /^reylo generate: -g rust-sqlx is now its own command, reylo generate:rust-sqlx, or a script whose command is \[reylo, generate:rust-sqlx, \.\.\.\]/);
   const mixed = reylo(project(), ["generate", "-g", "zod", "--", "node", "gen.ts"]);
   assert.equal(mixed.status, 2);
   assert.match(mixed.err, /cannot be combined with -g/);

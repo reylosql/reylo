@@ -52,14 +52,14 @@ export type Statement<D extends Dialect = any> = {
   readonly live?: Live | undefined;
   /** What the database is asked before the statement runs (a money parameter's locale), by a statement of one value, on the client `key`. */
   readonly before?: ((ask: (sql: string) => Promise<unknown>, key: object, bound: Bound) => Promise<void> | undefined) | undefined;
-  /** The statement clauses were first given to, and every clause this one holds, which a later `.extend()` adds to (src/clauses-core.ts). */
-  readonly composed?: { readonly base: Statement; readonly clauses: readonly import("./clauses-core.ts").Clause[] } | undefined;
+  /** The statement clauses were first given to, and every clause this one holds, which a later `.extend()` adds to (src/clauses-core.ts), and on SQLite the statement's own name for a column of its result. */
+  readonly composed?: { readonly base: Statement; readonly clauses: readonly import("./clauses-core.ts").Clause[]; readonly name?: (name: string) => string } | undefined;
   /** `js.codecs` at run time, for a value a clause binds (src/codecs.ts). */
   readonly codecRuntime?: import("./codecs.ts").CodecRuntime | undefined;
   readonly key?: readonly string[] | undefined;
   readonly ordered?: 1 | undefined;
   /** What about the statement a query around it would undo or could not take, which clauses refuse (src/clauses-core.ts). */
-  readonly outer?: { readonly order?: true; readonly picks?: true; readonly limit?: true; readonly lock?: true; readonly writes?: true; readonly end?: number } | undefined;
+  readonly outer?: { readonly order?: true; readonly picks?: true; readonly limit?: true; readonly lock?: true; readonly writes?: true; readonly end?: number; readonly with?: number } | undefined;
   /** Each placeholder's place in `sql`, for a driver that takes the statement in pieces or its values in the text. */
   readonly marks?: Marks | undefined;
   /** How the MySQL session the statement was built on reads strings, for a driver that writes values into the text. */

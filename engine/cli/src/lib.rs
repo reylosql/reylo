@@ -1,7 +1,7 @@
 //! `reylo`, one program for every database: the analysis engine a language's frontend talks to over
 //! standard input and output (`reylo engine <database>`, one JSON request per line, one answer per
 //! line), each statement's type descriptor on the command line (`reylo analyze`), and the
-//! migrations (`reylo migrate`, `reylo db`, `reylo run`), and each query's Rust module
+//! migrations (`reylo migrate`, `reylo db`, `reylo sql`), and each query's Rust module
 //! (`reylo generate`). npm's `reylo` command runs it (src/cli.ts), but for
 //! `reylo play`, the playground's server, which renders TypeScript and so runs in JavaScript.
 //!
@@ -30,12 +30,14 @@ mod blood;
 mod compact_json;
 mod generate;
 mod generators;
+mod kept;
 mod lint;
 mod lsp;
 mod matched;
 mod problems;
 mod run_output;
 mod scans;
+mod scripts;
 mod ts_documents;
 mod ts_module;
 mod ts_packages;
@@ -63,10 +65,9 @@ Commands:
   lint <paths>             Check statements for errors and missing indexes
     --watch                Check again on each save
     --url <url>            Use this database instead of the project's
-  generate [paths]         Run the generators .reylo.yaml configures, or a
-                           command after --
-    -g, --generator <name> Run this one of them; repeat for more
-    -- <command>           Run this command as a generator without .reylo.yaml
+  run <script>...          Run your own scripts, such as a code generator or
+                           lint rules, with your schema and analyzed queries
+    -- <command>           Run this command, without naming it in .reylo.yaml
     --url <url>            Use this database instead of the project's
   generate:typescript      Write queries into one TypeScript module
     --out <file>           The .ts file to write
@@ -90,7 +91,7 @@ Commands:
     --allow-url-command    Run a $(command) in direct_url
   migrate <command>        Write, check and run migrations
   db <command>             Push, reset, wipe or print a development database
-  run <sql>                Run SQL as written, recording nothing
+  sql <sql>                Run SQL as written, recording nothing
     --file <path>          Run a file's SQL too, after the text
     --url <url>            Use this database instead of the project's
     --format <format>      table, json or jsonl
@@ -107,6 +108,8 @@ pub(crate) const GENERATE_USAGE: &str = "Usage: reylo generate [<file.sql | dire
                       [-g <name>]... [--url <url>]
        reylo generate [<file.sql | directory | 'glob'> ...] [--url <url>]
                       -- <command> [<args>...]
+
+Deprecated: reylo run replaces it, and a later version removes it.
 
 Runs the generators configured under `generators:` in .reylo.yaml, each with
 its own command and arguments, or an ad-hoc command after `--`.
@@ -173,7 +176,7 @@ are given. Exits with 1 when any statement fails, and with 2 when the server
 can't be reached and reylo/.cache/ holds no analysis from before. Either writes
 nothing.";
 
-const RUN_USAGE: &str = "Usage: reylo run \"<sql>\"… [--file <path>]… [--format <format>]
+const SQL_USAGE: &str = "Usage: reylo sql \"<sql>\"… [--file <path>]… [--format <format>]
 
 Runs SQL as written, inline and from each --file (-f), in order, without
 recording it in the migrations' history. It runs on the project's database;
@@ -534,7 +537,7 @@ fn usage_error(group: &str, args: &[String], message: &str, extra: &str) -> i32 
     2
 }
 
-/// Why a command of `reylo migrate`, `reylo db` or `reylo run` stopped, and what it exits with: 2
+/// Why a command of `reylo migrate`, `reylo db` or `reylo sql` stopped, and what it exits with: 2
 /// where the database gave no answer ([`reylo_migrate::Error::exit`]), and 1 for anything else.
 struct Stopped {
     message: String,
@@ -718,7 +721,7 @@ fn run_group(command: &str, parsed: &Args, then: Option<&[String]>, log: reylo_m
     let check_rules = matches!(command, "migrate new" | "db push") || (command == "migrate deploy" && has("dry-run"));
     let (opts, project) = settings(parsed, schema, check_rules)?;
     let opts = Options { drift_check: !has("no-drift-check"), ..opts };
-    // A run holds a session, which a transaction pooler shares out; `reylo run` holds none.
+    // A run holds a session, which a transaction pooler shares out; `reylo sql` holds none.
     for (url, key) in std::iter::once((&opts.url, "direct_url")).chain(opts.shadow_url.as_ref().map(|u| (u, "shadow_url"))) {
         if let Some(refusal) = reylo_migrate::db::transaction_pooler(url, key) {
             return Err(refusal.into());
@@ -1011,14 +1014,14 @@ pub(crate) fn named_url(url: &str) -> Result<String, String> {
     Ok(if path == ":memory:" { url.to_string() } else { reylo_engine_core::url::sqlite_url(&path, reylo_engine_core::url::query(url)) })
 }
 
-fn run_command(args: &[String]) -> Result<i32, Stopped> {
+fn sql_command(args: &[String]) -> Result<i32, Stopped> {
     if args.is_empty() || args.iter().any(|a| a == "--help" || a == "-h") {
-        println!("{RUN_USAGE}");
+        println!("{SQL_USAGE}");
         return Ok(0);
     }
     let parsed = parse(args)?;
     if let Some(flag) = parsed.switches.first() {
-        eprintln!("reylo run doesn't take --{flag} (reylo run --help)");
+        eprintln!("reylo sql doesn't take --{flag} (reylo sql --help)");
         return Ok(2);
     }
     if !parsed.drops.is_empty() || !parsed.renames.is_empty() || !parsed.schemas.is_empty() {
@@ -1028,7 +1031,7 @@ fn run_command(args: &[String]) -> Result<i32, Stopped> {
         Some(name) => match run_output::format_of(name) {
             Some(format) => format,
             None => {
-                eprintln!("reylo run: --format takes table, json or jsonl, not {name} (reylo run --help)");
+                eprintln!("reylo sql: --format takes table, json or jsonl, not {name} (reylo sql --help)");
                 return Ok(2);
             }
         },
@@ -1041,7 +1044,7 @@ fn run_command(args: &[String]) -> Result<i32, Stopped> {
         items.push((f.clone(), analyze::unmarked(sql)));
     }
     if items.is_empty() {
-        eprintln!("{RUN_USAGE}");
+        eprintln!("{SQL_USAGE}");
         return Ok(2);
     }
     if format == run_output::Format::Table {
@@ -1189,6 +1192,13 @@ pub fn main() {
     std::process::exit(code);
 }
 
+fn sql(args: &[String]) -> i32 {
+    sql_command(args).unwrap_or_else(|e| {
+        eprintln!("reylo sql: {}", e.message);
+        e.exit
+    })
+}
+
 /// The command `args` names, run, and its exit status.
 fn command(args: &[String]) -> i32 {
     match args.first().map(String::as_str) {
@@ -1219,10 +1229,18 @@ fn command(args: &[String]) -> i32 {
             eprintln!("reylo {group}: {}", e.message);
             e.exit
         }),
-        Some("run") => run_command(&args[1..]).unwrap_or_else(|e| {
-            eprintln!("reylo run: {}", e.message);
-            e.exit
-        }),
+        Some("run") => match scripts::run(&args[1..]) {
+            Some(code) => code,
+            // SQL was this command's first job.
+            None => {
+                let on = |style, text: &str| Stream::Stderr.paint(style, text);
+                let has = |flag: &str| args.iter().any(|arg| arg.split('=').next() == Some(flag));
+                let command = format!("reylo sql {}{}", if has("--url") { "--url <url> " } else { "" }, if has("--file") || has("-f") { "--file <path>" } else { "'<sql>'" });
+                eprintln!("{} SQL has a command of its own, and a later version of this one won't take it\n  {}\n    {}", on("yellow", "!"), on("dim", "To run SQL:"), on("cyan", &command));
+                sql(&args[1..])
+            }
+        },
+        Some("sql") => sql(&args[1..]),
         Some(other) => {
             eprintln!("reylo: unknown command {other}\n\n{USAGE}");
             2
@@ -1232,11 +1250,11 @@ fn command(args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{ci, drop_names, painted_usage, usage, COMMANDS, DB_USAGE, GENERATE_USAGE, MIGRATE_USAGE, RUN_USAGE, RUST_CLICKHOUSE_USAGE, RUST_SQLX_USAGE, RUST_TIBERIUS_USAGE, RUST_TOKIO_POSTGRES_USAGE, USAGE};
+    use super::{ci, drop_names, painted_usage, usage, COMMANDS, DB_USAGE, GENERATE_USAGE, MIGRATE_USAGE, RUST_CLICKHOUSE_USAGE, RUST_SQLX_USAGE, RUST_TIBERIUS_USAGE, RUST_TOKIO_POSTGRES_USAGE, SQL_USAGE, USAGE};
 
     #[test]
     fn every_help_fits_80_columns() {
-        for help in [USAGE, GENERATE_USAGE, RUST_SQLX_USAGE, RUST_TOKIO_POSTGRES_USAGE, RUST_TIBERIUS_USAGE, RUST_CLICKHOUSE_USAGE, crate::generate::USAGE, crate::blood::USAGE, RUN_USAGE, MIGRATE_USAGE, DB_USAGE, crate::analyze::USAGE, crate::lint::USAGE, crate::lsp::USAGE, crate::agent::USAGE, crate::agent::DOCS_USAGE, crate::agent::SKILL_USAGE] {
+        for help in [USAGE, GENERATE_USAGE, RUST_SQLX_USAGE, RUST_TOKIO_POSTGRES_USAGE, RUST_TIBERIUS_USAGE, RUST_CLICKHOUSE_USAGE, crate::generate::USAGE, crate::blood::USAGE, SQL_USAGE, MIGRATE_USAGE, DB_USAGE, crate::analyze::USAGE, crate::lint::USAGE, crate::lsp::USAGE, crate::agent::USAGE, crate::agent::DOCS_USAGE, crate::agent::SKILL_USAGE] {
             for line in help.lines() {
                 assert!(line.chars().count() <= 80, "{line:?} is wider than 80 columns, which breaks mid-word in an 80-column terminal");
             }

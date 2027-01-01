@@ -56,6 +56,12 @@ mod set_nickname {}
 #[reylo::sql("select prefs from settings where user_id = :id")]
 mod get_prefs {}
 
+#[reylo::sql("update settings set prefs = :prefs where user_id = :id")]
+mod set_prefs {}
+
+#[reylo::sql("insert into settings :given::rows(user_id bigint unsigned not null, prefs json not null) on duplicate key update prefs = given.prefs")]
+mod put_settings {}
+
 /// A parameter written twice, bound at each `?`.
 #[reylo::sql("select p.title from posts p join users u on u.id = p.author_id where p.author_id = :author and u.id = :author order by p.id")]
 mod author_posts {}
@@ -118,7 +124,51 @@ mod own_scaled {
 #[reylo::sql("select r.days as days from :rows::rows(days set('mon', 'tue', 'wed')) as r")]
 mod own_shifts {
     pub struct Params {
-        pub rows: Vec<reylo::serde_json::Value>,
+        pub rows: Vec<crate::Shift>,
+    }
+}
+
+/// The crate's own enum for a SET's labels, in a row and in a parameter.
+#[derive(Debug, Clone, Copy, PartialEq, reylo::serde::Serialize)]
+#[serde(crate = "reylo::serde", rename_all = "lowercase")]
+pub enum Day {
+    Mon,
+    Tue,
+    Wed,
+}
+
+/// A row of the crate's own, whose set serde writes as a list, or as text.
+#[derive(reylo::serde::Serialize)]
+#[serde(crate = "reylo::serde", untagged)]
+pub enum Shift {
+    Listed { days: Vec<Day> },
+    Text { days: &'static str },
+}
+
+#[reylo::sql("insert into shifts (id, days, notes) values (:id, :days, :notes)")]
+mod add_shift {}
+
+#[reylo::sql("select days, notes from shifts where id = :id")]
+mod get_shift {
+    pub struct Row {
+        pub days: Vec<crate::Day>,
+    }
+}
+
+/// A SET inside JSON the statement builds.
+#[reylo::sql("select json_object('days', days, 'notes', notes) as shift from shifts where id = :id")]
+mod shift_json {}
+
+/// A SET whose labels the catalog hides, for one that has a `?`, as it writes an emoji too.
+#[reylo::sql("insert into reactions (id, tags) values (:id, :tags)")]
+mod add_reaction {}
+#[reylo::sql("select tags from reactions where id = :id")]
+mod get_reaction {}
+
+#[reylo::sql("update shifts set days = :days where id = :id")]
+mod set_days {
+    pub struct Params {
+        pub days: Vec<crate::Day>,
     }
 }
 
@@ -251,13 +301,31 @@ async fn main() -> Result<(), sqlx::Error> {
     assert_eq!(reflected, AccountStatus::New);
     println!("8. :status      {new:?}");
 
-    // A SET inside rows: a label it lacks is an error, where MySQL leaves it out.
-    let days = |days: &str| set_rows::Query { rows: vec![set_rows::RowInput { days: Some(days.into()) }, set_rows::RowInput { days: None }] };
-    assert_eq!(days("wed,mon").run(&pool).await?.iter().map(|row| row.days.as_deref()).collect::<Vec<_>>(), [Some("mon,wed"), None]);
-    let refused = days("mon,friday").run(&pool).await.unwrap_err().to_string();
+    // A SET is a list of its labels, in the column's order, and none of them an empty list. Read back out of
+    // rows it is the text MySQL says it is.
+    use set_rows::Day::{Mon, Wed};
+    let days = |days| set_rows::RowInput { days };
+    let read = set_rows::Query { rows: vec![days(Some(vec![Wed, Mon])), days(Some(vec![])), days(None)] }.run(&pool).await?;
+    assert_eq!(read.iter().map(|row| row.days.as_deref()).collect::<Vec<_>>(), [Some("mon,wed"), Some(""), None]);
+    // The crate's own row, as a list or as text. A label the SET lacks is an error, where MySQL leaves it out.
+    let read = own_shifts::Query { rows: vec![Shift::Listed { days: vec![Day::Tue, Day::Mon] }, Shift::Text { days: "wed,mon" }] }.run(&pool).await?;
+    assert_eq!(read.iter().map(|row| row.days.as_deref()).collect::<Vec<_>>(), [Some("mon,tue"), Some("mon,wed")]);
+    let refused = own_shifts::Query { rows: vec![Shift::Text { days: "mon,friday" }] }.run(&pool).await.unwrap_err().to_string();
     assert!(refused.contains(r#"the member days is a SET of "mon", "tue", "wed", and holds "friday""#), "{refused}");
-    let own = own_shifts::Query { rows: vec![reylo::serde_json::json!({ "days": "mon,friday" })] }.run(&pool).await.unwrap_err().to_string();
-    assert!(own.contains(r#"the member days is a SET of "mon", "tue", "wed", and holds "friday""#), "{own}");
+    let mut tx = pool.begin().await?;
+    add_shift::Query { id: 7, days: vec![add_shift::Day::Tue, add_shift::Day::Mon], notes: None }.run(&mut *tx).await?;
+    let shift = get_shift::Query { id: 7 }.run(&mut *tx).await?.expect("shift 7");
+    assert_eq!((shift.days, shift.notes), (vec![Day::Mon, Day::Tue], None));
+    set_days::Query { days: vec![Day::Wed], id: 7 }.run(&mut *tx).await?;
+    assert_eq!(get_shift::Query { id: 7 }.run(&mut *tx).await?.expect("shift 7").days, [Day::Wed]);
+    let shift = shift_json::Query { id: 7 }.run(&mut *tx).await?.expect("shift 7").shift.0;
+    assert_eq!((shift.days, shift.notes), (vec![shift_json::ShiftDay::Wed], None));
+    for (id, tags) in [(1, "sure,really?"), (2, "")] {
+        add_reaction::Query { id, tags: tags.into() }.run(&mut *tx).await?;
+    }
+    assert_eq!(get_reaction::Query { id: 1 }.run(&mut *tx).await?.expect("reaction 1").tags, ["sure", "really?"]);
+    assert!(get_reaction::Query { id: 2 }.run(&mut *tx).await?.expect("reaction 2").tags.is_empty());
+    tx.rollback().await?;
 
     // Doubles of every size, floats and decimals inside rows, each stored as it is, in the generated type and the crate's own.
     let mut bits = 0x9E37_79B9_7F4A_7C15u64;
@@ -302,6 +370,19 @@ async fn main() -> Result<(), sqlx::Error> {
         let accent: &Option<Option<String>> = &prefs.accent;
         assert_eq!((accent, reylo::serde_json::to_value(&prefs).unwrap().get("accent").map(|v| v.is_null())), (&want, want.as_ref().map(|_| true)));
     }
+
+    // The column written: a struct of what the schema admits, as it is read.
+    let mut tx = pool.begin().await?;
+    let prefs = set_prefs::Prefs { theme: "dark".into(), font_size: 16, tabs: None, accent: Some(None) };
+    assert_eq!(set_prefs::Query { prefs: reylo::sqlx::types::Json(prefs), id: 2 }.run(&mut *tx).await?, 1);
+    let written = get_prefs::Query { id: 2 }.run(&mut *tx).await?.expect("bob").prefs.0;
+    assert_eq!((written.theme.as_str(), written.font_size, written.tabs, written.accent), ("dark", 16, None, Some(None)));
+    // And as a row's member.
+    let prefs = put_settings::Prefs { theme: "light".into(), font_size: 9, tabs: Some(vec!["b".into()]), accent: None };
+    put_settings::Query { given: vec![put_settings::Given { user_id: 2, prefs }] }.run(&mut *tx).await?;
+    let written = get_prefs::Query { id: 2 }.run(&mut *tx).await?.expect("bob").prefs.0;
+    assert_eq!((written.theme.as_str(), written.font_size, written.tabs, written.accent), ("light", 9, Some(vec!["b".to_string()]), None));
+    tx.rollback().await?;
 
     // A JSON parameter is held to the schema in its cast before it is sent.
     let sized = |size| echo_size::Query { prefs: reylo::sqlx::types::Json(echo_size::Prefs { size, theme: None }) };

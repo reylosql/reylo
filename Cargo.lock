@@ -819,7 +819,6 @@ version = "0.0.0"
 dependencies = [
  "bb8",
  "bb8-postgres",
- "chrono",
  "deadpool-postgres",
  "futures-util",
  "pgvector",

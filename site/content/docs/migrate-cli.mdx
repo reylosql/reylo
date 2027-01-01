@@ -326,7 +326,7 @@ $ reylo migrate dev
   To keep it, add it to reylo/schema.sql, then write its migration:
     reylo migrate new <name>
   To undo it:
-    reylo run 'alter table users drop column hotfix;'
+    reylo sql 'alter table users drop column hotfix;'
   To rebuild this database from the migrations, losing its rows:
     reylo db reset
 
@@ -359,7 +359,7 @@ Applying to postgres://db.example.com/app
 - **Strict mode:** Table changes run in strict mode, whatever your `sql_mode`. A value that doesn't fit the new type fails the migration. A new `AUTO_INCREMENT` column keeps existing `0`s, and fails on `NULL`.
 - **Implicit commits:** MySQL commits each schema change by itself, so a migration holds only one.
 - **Executable comments:** Comments such as `/*!50001 … */` run as written. Reylo checks each migration both with their text and without it.
-- **Interrupted runs:** A migration that was cut off is never run again automatically. If its change is one the schema doesn't show, like `truncate`, check whether it ran. If it didn't, run it with `reylo run --file`. Then settle the history with `reylo migrate history push`.
+- **Interrupted runs:** A migration that was cut off is never run again automatically. If its change is one the schema doesn't show, like `truncate`, check whether it ran. If it didn't, run it with `reylo sql --file`. Then settle the history with `reylo migrate history push`.
 
 </Dialect>
 <Dialect value="SQLite">
@@ -867,7 +867,7 @@ Before you protect a database, know what comes with it:
 
 - **Upgrade Reylo wherever you deploy from.** An older version reads the table as a change made by hand, and refuses to deploy.
 - **Copies are protected too.** A Neon branch or a restored backup has the same table. [Unprotect it](#unprotect) to use the copy for development.
-- **Changed rows aren't covered.** A migration's own `delete`, `truncate`, or type change still runs, and so does dropping a MySQL partition. Neither is anything you send with `reylo run`.
+- **Changed rows aren't covered.** A migration's own `delete`, `truncate`, or type change still runs, and so does dropping a MySQL partition. Neither is anything you send with `reylo sql`.
 - **Indirect drops depend on the database.** On MySQL and Aurora DSQL, Reylo catches only the drops a migration spells out. Elsewhere it also catches one made by a cascade or a dynamic statement.
 
 ### `unprotect`
@@ -994,7 +994,7 @@ How shadow databases are created depends on your database:
 - **Template and grants:** Each shadow copies `template0`, with your target's encoding, locale, extensions, settings, and grants. Objects you added to `template1` aren't copied. If a command flags them, list them under [`migrate.exclude`](/docs/configuration#migrateexclude).
 - **Another server:** Point `shadow_url` at one if an untrusted extension needs a superuser, or if your host refuses `create database`. For Timescale Cloud, use a `timescale/timescaledb-ha` server.
 - **Azure and Aurora DSQL:** On Azure, add each extension to `azure.extensions`. On [Aurora DSQL](/docs/aurora-dsql#shadow-clusters), each shadow is a temporary cluster in your region.
-- **Platform objects:** Some belong to a superuser your role can't act as, like Timescale Cloud's `timescale_functions`. Reylo compares with a fresh database, and reports only the schemas, extensions, or routines a shadow database lacks. If a `reylo_platform` role can recreate them, the notice prints the `reylo run` command and the role that can run it.
+- **Platform objects:** Some belong to a superuser your role can't act as, like Timescale Cloud's `timescale_functions`. Reylo compares with a fresh database, and reports only the schemas, extensions, or routines a shadow database lacks. If a `reylo_platform` role can recreate them, the notice prints the `reylo sql` command and the role that can run it.
 - **The `reylo_platform` role:** Reylo never creates roles. Create this one once on the shadow server, and grant it to the role that creates shadow databases.
 - **No command** is printed for an extension only a superuser can create, or for objects in, or `USAGE` on, a schema every new database already has. For those, point `shadow_url` at a server where a superuser can provide them.
 - **Supabase:** Shadows include the platform's schemas, so migrations can reference `auth.users`. They also have defaults like `supabase_realtime`.

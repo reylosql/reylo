@@ -74,6 +74,7 @@ struct Settings {
 }
 
 /// One statement to analyze, and the file it was read from.
+#[derive(Clone)]
 pub(crate) struct Input {
     /// The file as messages and the output name it.
     pub(crate) file: Option<String>,
@@ -332,6 +333,11 @@ impl Target {
         Ok(())
     }
 
+    /// The statements `inputs` of one project, whose database this is, from the working directory `cwd`.
+    pub(crate) fn of_one(database: Database, inputs: Vec<Input>, cwd: PathBuf) -> Target {
+        Target { databases: vec![database], inputs, dirs: Vec::new(), project_files: Vec::new(), url: None, cwd }
+    }
+
     /// Its projects and their databases, with no statements, for the statements read again.
     pub(crate) fn emptied(self) -> Target {
         Target { inputs: Vec::new(), ..self }
@@ -365,6 +371,10 @@ impl Database {
         }
         let key = SessionKey::new(url, dialect, &base, &project, given);
         Ok(Database { project, key, given, dialect, base })
+    }
+
+    pub(crate) fn url(&self) -> &str {
+        &self.key.url
     }
 
     /// A session on the database. A command in `direct_url` that makes a short-lived token is run
@@ -526,14 +536,11 @@ async fn analyze_all(target: &Target, format: Format, settings: &Settings) -> i3
         };
         // A table the statement reads whole, where an index could narrow the read, is a warning on
         // standard error, which fails nothing (`reylo lint` fails on it). A plan that fails says
-        // nothing, and stops nothing: the next analysis finds a lost connection. The plan's reads go
-        // into the capabilities, but not beside tables the analysis can't name, where code it doesn't
-        // read may read them too, nor where a foreign key's action changes rows no read reaches:
-        // there they would not be every read.
+        // nothing, and stops nothing: the next analysis finds a lost connection.
         if let Some(analysis) = analysis.as_ref().filter(|_| descriptor.diagnostics.is_empty()) {
             if let Ok(planned) = window.scans(session, &input.sql, analysis).await {
                 reported.problems(input.file.as_deref(), &input.sql, crate::scans::problems(dialect, &input.sql, &planned.scans));
-                if let Some(capabilities) = descriptor.capabilities.as_mut().filter(|c| !c.tables_unknown() && !c.foreign_key_writes) {
+                if let Some(capabilities) = descriptor.capabilities.as_mut().filter(|_| reylo_engine::scans::reads_all(analysis)) {
                     capabilities.reads = planned.reads;
                 }
             }
@@ -617,14 +624,6 @@ async fn analyze_all(target: &Target, format: Format, settings: &Settings) -> i3
     i32::from(flagged)
 }
 
-/// One statement's descriptor, as `reylo analyze` prints it and `reylo lint` checks it, and the
-/// engine's analysis of it, where the engine finished one. A statement the engine alone could not
-/// analyze has one diagnostic over its whole text saying why, and the run goes on; the error is a
-/// failure no later statement can be read past: the connection is gone, or never was the database's.
-pub(crate) async fn check(session: &mut Session, sql: &str, version: &DialectVersion, dialect: Dialect, project: &Project) -> Result<(StatementDescriptor, Option<Analysis>), Failure> {
-    checked(session.analyze(sql).await, sql, version, dialect, project)
-}
-
 /// Only adjacent inputs on the same session can share a window. A pass owns it, not the session:
 /// a watch never carries pending output across a save. Postgres's plans still run one at a time,
 /// in file order, each reading the catalog of the tables it reads at once, but of those no plan
@@ -676,7 +675,11 @@ impl Window {
     }
 }
 
-fn checked(result: Result<Analysis, Failure>, sql: &str, version: &DialectVersion, dialect: Dialect, project: &Project) -> Result<(StatementDescriptor, Option<Analysis>), Failure> {
+/// One statement's descriptor, as `reylo analyze` prints it and `reylo lint` checks it, and the
+/// engine's analysis of it, where the engine finished one. A statement the engine alone could not
+/// analyze has one diagnostic over its whole text saying why, and the run goes on; the error is a
+/// failure no later statement can be read past: the connection is gone, or never was the database's.
+pub(crate) fn checked(result: Result<Analysis, Failure>, sql: &str, version: &DialectVersion, dialect: Dialect, project: &Project) -> Result<(StatementDescriptor, Option<Analysis>), Failure> {
     match result {
         Ok(analysis) => Ok((descriptor(sql, &analysis, version.clone(), dialect, Some(project)), Some(analysis))),
         Err(failure) if failure.unreachable() => Err(failure),
@@ -782,7 +785,7 @@ fn read_inputs(path: &str, cwd: &Path, ignored: &mut Vec<PathBuf>) -> Result<Vec
 }
 
 /// A file's text without the byte order mark a file saved as UTF-8 with one opens with, which is no
-/// part of the statement: `reylo run --file` runs the statement alone, and a place is at the line
+/// part of the statement: `reylo sql --file` runs the statement alone, and a place is at the line
 /// and column an editor shows. Every analysis reads the mark as blank space already
 /// ([`reylo_engine_core::api`]).
 pub(crate) fn unmarked(sql: String) -> String {

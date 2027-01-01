@@ -1,6 +1,6 @@
 import { test } from "node:test";
 import assert from "node:assert/strict";
-import { DatabaseSync } from "node:sqlite";
+import { DatabaseSync, type SQLInputValue } from "node:sqlite";
 import { mkdtempSync, writeFileSync } from "node:fs";
 import { readFile } from "node:fs/promises";
 import { tmpdir } from "node:os";
@@ -8,7 +8,7 @@ import { join } from "node:path";
 import { pathToFileURL } from "node:url";
 import { count, defineQuery, limit, offset, orderBy, sql, where, type Query, type QueryColumns } from "../src/index.ts";
 import * as clausesEntry from "../src/clauses.ts";
-import { readMode, type Clause } from "../src/clauses-core.ts";
+import { readMode, sortsBy, type Clause } from "../src/clauses-core.ts";
 import { sqlModule } from "../src/loader.ts";
 import { MODULE as STATEMENT } from "../src/query-internals.ts";
 import type { Statement } from "../src/statement.ts";
@@ -16,6 +16,7 @@ import { query, readNumber } from "../src/module.ts";
 import { ParameterError } from "../src/values.ts";
 import { Decimal } from "decimal.js";
 import { closeSessions, MODULE, mysqlDatabase, mysqlLive, pgLive, plain, postgresDatabase } from "./helpers.ts";
+import { reylo as reyloD1 } from "../src/adapters/d1.ts";
 import { on, onSync } from "./run.ts";
 
 /** A query with its `$` columns, as an import or `defineQuery` gives one. */
@@ -183,6 +184,26 @@ test("clauses filter, sort, page and count a SQLite query's rows, and a filter r
   db.close();
 });
 
+test("clauses read a SQLite column the statement writes in another case than its table", async () => {
+  const db = new DatabaseSync(":memory:");
+  db.exec("create table posts (Id integer primary key, Title text not null)");
+  db.exec("insert into posts values (1, 'a'), (2, 'b')");
+  // SQLite names the first column Id for the statement, and ID for a query around it.
+  const q = defineQuery<{}, { Id: number; Title: string }, "many", "sqlite">({ dialect: "sqlite", sql: "select p.ID, p.title from posts p", params: [], columns: [["Id", "int"], ["Title", "text"]], cardinality: "many", outer: {} });
+  const sorted = q.extend(where`${q.$Id} > ${0}`, orderBy`${q.$Title} desc`);
+  const rows = [{ Id: 2, Title: "b" }, { Id: 1, Title: "a" }];
+  assert.deepEqual(plain(await on(db).run(sorted)), rows);
+  assert.deepEqual(await on(db).run(count(sorted)), 2);
+  // A client that gives each row as an object by name.
+  const d1 = { prepare: (text: string) => ({ bind: (...values: SQLInputValue[]) => ({ all: async () => ({ results: db.prepare(text).all(...values) }) }) }), batch: async () => [], exec: async () => {} };
+  assert.deepEqual(await reyloD1(d1 as never).run(sorted), rows);
+  // A column a migration renames since the build is missing from the rows, as it is without the clauses, and fails no filter of another.
+  const all = defineQuery<{}, { Id: number; Title: string }, "many", "sqlite">({ dialect: "sqlite", sql: "select * from posts", params: [], columns: [["Id", "int"], ["Title", "text"]], cardinality: "many", outer: {} });
+  db.exec("alter table posts rename column Title to label");
+  for (const run of [on(db).run, reyloD1(d1 as never).run]) assert.deepEqual(plain(await run(all.extend(where`${all.$Id} = ${2}`))), [{ Id: 2, Title: undefined }]);
+  db.close();
+});
+
 for (const dialect of ["postgres", "mysql", "sqlite"] as const) {
   test(`${dialect}: a clause refuses a value it can't bind, a column its query doesn't return and a page of no number`, () => refusals(posts(dialect)));
 }
@@ -212,12 +233,10 @@ test("a query takes clauses where it returns any number of rows and leaves sorti
   assert.throws(() => define("insert into posts select * from posts where team_id = :team_id returning id, title, points, author", { cardinality: "many" }).extend(limit(1)), /where Reylo read its statement as a query, and this one is not/);
   // Two columns of one name can't be read by name from outside.
   assert.throws(() => define("select p.id, q.id from posts p, posts q where p.team_id = :team_id", { cardinality: "many", outer: {}, columns: [["id", "int"], ["id", "int"]] }).extend(limit(1)), /returns two named "id": name one with `as`\./);
-  // Only Postgres, MySQL and SQLite take clauses and a count, whose placeholders and paging Reylo writes.
-  const onSqlServer = defineQuery<{}, { id: number }, "many", "sqlserver">({ dialect: "sqlserver", sql: "select id from posts", params: [], columns: [["id", "int"]], cardinality: "many", outer: {}, source: "posts.sql" });
-  // @ts-expect-error A SQL Server query takes no clauses.
-  assert.throws(() => onSqlServer.extend(limit(1)), /^TypeError: posts\.sql: A query takes clauses on Postgres, MySQL and SQLite, whose placeholders and paging Reylo writes, and this is a SQL Server statement\.$/);
-  // @ts-expect-error A SQL Server query has no count.
-  assert.throws(() => count(onSqlServer), /^TypeError: posts\.sql: count\(\) takes a query on Postgres, MySQL and SQLite, whose placeholders and paging Reylo writes, and this is a SQL Server statement\.$/);
+  // SQL Server reads a derived table's columns by name too, in any case, and refuses one with none.
+  const onSqlServer = (columns: [string, string][]) => defineQuery<{}, { id: number }, "many", "sqlserver">({ dialect: "sqlserver", sql: "select id, n from posts", params: [], columns: columns as never, cardinality: "many", outer: {}, source: "posts.sql" });
+  assert.throws(() => onSqlServer([["id", "int"], ["ID", "int"]]).extend(limit(1)), /returns two named "id" and "ID": name one with `as`\./);
+  assert.throws(() => count(onSqlServer([["id", "int"], ["", "int"]])), /posts\.sql: count\(\) takes a query over its columns by name, and it returns one with none: name it with `as`\./);
 });
 
 test("clauses filter, sort, page and count a Postgres query's rows", { skip: pgLive }, async () => {
@@ -397,7 +416,7 @@ test("clauses read a fragment's strings, quoted names and comments as each datab
   const corpus = JSON.parse(await readFile(new URL("../engine/core/tests/lexical.json", import.meta.url), "utf8")) as { cases: { about: string; text: string; readings: Partial<Record<string, { comments?: string[] }>> }[] };
   let held = 0;
   for (const c of corpus.cases) {
-    for (const dialect of ["postgres", "mysql", "sqlite"] as const) {
+    for (const dialect of ["postgres", "mysql", "sqlite", "sqlserver", "clickhouse"] as const) {
       const comments = c.readings[dialect]?.comments;
       if (comments === undefined) continue;
       const read = readMode(c.text, dialect, true);
@@ -409,17 +428,24 @@ test("clauses read a fragment's strings, quoted names and comments as each datab
   // Every placeholder the engine finds is code to the reader, outside any string, name or comment.
   const params = corpus.cases as { about: string; text: string; readings: Partial<Record<string, { params?: string[] }>> }[];
   for (const c of params) {
-    for (const dialect of ["postgres", "mysql", "sqlite"] as const) {
+    for (const dialect of ["postgres", "mysql", "sqlite", "sqlserver", "clickhouse"] as const) {
       const names = c.readings[dialect]?.params;
       if (names === undefined) continue;
       const { code } = readMode(c.text, dialect, true);
       for (const name of new Set(names)) {
-        // A placeholder is written `:name`, or in a dialect's own form, as SQLite's `$name` and `@name`.
-        const at = [...c.text.matchAll(new RegExp(`[:$@]${name}(?![\\p{L}\\p{N}_])`, "gu"))].map((m) => m.index!);
+        // A placeholder is written `:name`, or in a dialect's own form, as SQLite's `$name` and `@name` and ClickHouse's `{name:Type}`.
+        const at = [...c.text.matchAll(new RegExp(`${dialect === "clickhouse" ? "[:{][^\\p{L}\\p{N}_]*" : "[:$@]"}${name}(?![\\p{L}\\p{N}_])`, "gu"))].map((m) => m.index!);
         assert.ok(at.some((i) => code[i]), `${dialect}: ${c.about}: the placeholder ${name} is code`);
       }
     }
   }
+});
+
+test("SQL Server's sorts by one thing are told apart from others as Rust's are, however each is written", async () => {
+  const { columns, same } = JSON.parse(await readFile(new URL("../engine/core/tests/sqlserver-sorts.json", import.meta.url), "utf8")) as { columns: string[]; same: string[][] };
+  const by = same.map((items) => new Set(items.map((item) => sortsBy(item.replace("ROWS", "reylo_query"), columns))));
+  assert.deepEqual(by.filter((texts) => texts.size !== 1).map((texts) => [...texts]), []);
+  assert.equal(new Set(by.flatMap((texts) => [...texts])).size, same.length);
 });
 
 test("clauses' placeholders are marked where they are written, not inside a column's name", () => {

@@ -111,8 +111,8 @@ test("reylo migrate adds a full-text index to a file on Turso's engine, and keep
   rmSync(join(root, "reylo", "migrations", "20991231000001_orphans.sql"));
   ok(reylo(root, ["migrate", "status"]));
 
-  // reylo run reads through Turso's engine too, and the index answers a search.
-  const ran = reylo(root, ["run", "select content from docs where fts_match(content, 'kiwi')"]);
+  // reylo sql reads through Turso's engine too, and the index answers a search.
+  const ran = reylo(root, ["sql", "select content from docs where fts_match(content, 'kiwi')"]);
   ok(ran);
   assert.match(ran.out, /kiwi venture/);
   const db = await connect(join(root, "dev.db"), { experimental: ["index_method"] });
@@ -134,7 +134,7 @@ test("reylo migrate alters a table that has a full-text index on Turso 0.9 too",
   ok(reylo(root, ["migrate", "new", "tag"]));
   ok(reylo(root, ["migrate", "dev"]));
   ok(reylo(root, ["migrate", "status"]));
-  assert.match(reylo(root, ["run", "select id, body, tag from docs where fts_match(body, 'kiwi')"]).out, /kiwi venture/);
+  assert.match(reylo(root, ["sql", "select id, body, tag from docs where fts_match(body, 'kiwi')"]).out, /kiwi venture/);
   rmSync(root, { recursive: true, force: true });
 });
 
@@ -232,7 +232,7 @@ test("reylo migrate runs Turso's engine from the library a Go project locks", as
   ok(reylo(root, ["migrate", "new", "notes"]));
   ok(reylo(root, ["migrate", "dev"]));
   ok(reylo(root, ["migrate", "status"]));
-  const ran = reylo(root, ["run", "--format", "json", "select id, body, raw, title, 1.5 as real from docs"]);
+  const ran = reylo(root, ["sql", "--format", "json", "select id, body, raw, title, 1.5 as real from docs"]);
   ok(ran);
   assert.match(ran.out, /kiwi venture/);
   assert.match(ran.out, /00ff/);
@@ -240,7 +240,7 @@ test("reylo migrate runs Turso's engine from the library a Go project locks", as
   writeFileSync(join(root, "reylo", "schema.sql"), readFileSync(join(root, "reylo", "schema.sql"), "utf8") + "create table log (id integer primary key, said text);\ncreate trigger docs_log after insert on docs begin insert into log (said) values ('one; two'); insert into log (said) values (new.body); end;\n");
   writeFileSync(join(root, "reylo", "migrations", "20991230000000_log.sql"), "create table log (id integer primary key, said text);\ncreate trigger docs_log after insert on docs begin insert into log (said) values ('one; two'); insert into log (said) values (new.body); end;\n-- é; not a statement\ninsert into docs (body) values ('última');\n/* last; */ insert into docs (body) values ('the end')");
   ok(reylo(root, ["migrate", "dev"]));
-  assert.match(reylo(root, ["run", "select group_concat(said, '|') as said from log"]).out, /one; two\|última\|one; two\|the end/);
+  assert.match(reylo(root, ["sql", "select group_concat(said, '|') as said from log"]).out, /one; two\|última\|one; two\|the end/);
   // A migration that fails leaves the file as it was.
   writeFileSync(join(root, "reylo", "migrations", "20991231000000_broken.sql"), "create table half (id integer primary key);\ninsert into nowhere values (1);\n");
   const broken = reylo(root, ["migrate", "dev"]);

@@ -1,0 +1,41 @@
+beside_plain.sql: none (details: json { status: 'open' | 'shipped', n?: integer, *: any }) -> {  }
+both_checks.sql: none (details: json { status: 'open' | 'shipped', n?: integer, count: int64, at?: string(date-time), *: any }) -> {  }
+cut_short.sql: none (maybe: json) -> {  }
+edited.sql: none (n: json, id: int) -> {  }
+element.sql: many () -> { id: int, first_tag: json string?, last_tag: text?, before_it: json string?, itself: json? }
+listed_names.sql: many () -> { doc: json { name: string, email: any, zip?: any }, email: json, zip: json? }
+listed_names_written.sql: none (doc: json { name: string, email: any, zip?: any }) -> {  }
+no_check.sql: none (details: json?) -> {  }
+no_value.sql: many (doc: unknown, id: unknown) -> {  } !! reylo3: The parameter :doc is written to orders.details and lists.tags, and no JSON value passes all their checks: write each from a parameter of its own.
+not_enforced.sql: none (loose: json?) -> {  }
+own_schema.sql: none (details: json { status: 'open', *: any }) -> {  }
+replaced.sql: none (id: int, details: json { status: 'open' | 'shipped', n?: integer, *: any }) -> {  }
+replaced_set.sql: none (id: int, details: json { status: 'open' | 'shipped', n?: integer, *: any }) -> {  }
+row.sql: none (row: { details: json { status: 'open' | 'shipped', n?: integer, *: any }, state?: varchar(≤10)? }) -> {  }
+rows.sql: none (rows: ({ details: json { status: 'open' | 'shipped', n?: integer, *: any }, alt?: json?, counted?: json { count: int64, at?: string(date-time), status?: string, *: any }? })[]) -> {  }
+rows_admitting_null.sql: none (rows: ({ tags: json string[], maybe: json { a?: integer, *: any } })[]) -> {  }
+rows_own_schema.sql: none (rows: ({ details: json { status: 'open', *: any } })[]) -> {  }
+rows_read.sql: none (rows: ({ details: json })[]) -> {  }
+rows_upsert.sql: none (rows: ({ id: int, details: json { status: 'open' | 'shipped', n?: integer, *: any } })[]) -> {  }
+selected.sql: none (details: json { status: 'open' | 'shipped', n?: integer, *: any }) -> {  }
+selected_having.sql: none (details: json) -> {  }
+selected_tested.sql: none (details: json) -> {  }
+selected_union.sql: none (first: json, second: json) -> {  }
+selected_unless.sql: none (details: json { status: 'open' | 'shipped', n?: integer, *: any }, id: bigint) -> {  }
+set.sql: none (details: json { status: 'open' | 'shipped', n?: integer, *: any }) -> {  }
+through_view.sql: none (maybe: json, id: int) -> {  }
+updated.sql: none (details: json { status: 'open' | 'shipped', n?: integer, *: any }, counted: json { count: int64, at?: string(date-time), status?: string, *: any }?, id: int) -> {  }
+updated_ignore.sql: none (details: json { status: 'open' | 'shipped', n?: integer, *: any }, id: int) -> {  }
+updated_join.sql: none (details: json { status: 'open' | 'shipped', n?: integer, *: any }, other: json?, id: int) -> {  }
+updated_tested.sql: none (details: json, id: int) -> {  }
+updated_unless_same.sql: none (details: json, id: int) -> {  }
+updated_with.sql: none (details: json { status: 'open' | 'shipped', n?: integer, *: any }) -> {  }
+upsert.sql: none (id: int, details: json { status: 'open' | 'shipped', n?: integer, *: any }, again: json { status: 'open' | 'shipped', n?: integer, *: any }) -> {  }
+upsert_same.sql: none (id: int, details: json { status: 'open' | 'shipped', n?: integer, *: any }) -> {  }
+values.sql: none (details: json { status: 'open' | 'shipped', n?: integer, *: any }, state: varchar(≤10)?) -> {  }
+values_by_place.sql: none (tags: json string[], maybe: json { a?: integer, *: any }?) -> {  }
+values_cast.sql: none (details: json { status: 'open' | 'shipped', n?: integer, *: any }, alt: json) -> {  }
+values_ignore.sql: none (details: json { status: 'open' | 'shipped', n?: integer, *: any }) -> {  }
+values_nullable.sql: none (counted: json { count: int64, at?: string(date-time), status?: string, *: any }?) -> {  }
+values_nullable_cast.sql: none (details: json { status: 'open' | 'shipped', n?: integer, *: any }, counted: json { count: int64, at?: string(date-time), status?: string, *: any }?) -> {  }
+values_twice.sql: none (first: json { status: 'open' | 'shipped', n?: integer, *: any }, second: json { status: 'open' | 'shipped', n?: integer, *: any }) -> {  }

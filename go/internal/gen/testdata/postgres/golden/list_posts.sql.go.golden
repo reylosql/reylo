@@ -32,7 +32,8 @@ type ListPostsRow struct {
 }
 
 // ListPostsStatus is one of the values its column allows.
-type ListPostsStatus string
+// It is the same type as InsertPostsStatus.
+type ListPostsStatus = InsertPostsStatus
 
 const (
 	ListPostsStatusDraft     ListPostsStatus = "draft"

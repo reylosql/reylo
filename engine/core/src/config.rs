@@ -18,8 +18,8 @@ use crate::substitute;
 use serde::{Deserialize, Deserializer, Serialize};
 use std::collections::{BTreeMap, HashMap};
 
-/// The built-in generators, each the command `reylo generate:<name>`, which a `generators:` entry runs
-/// when its command is `[reylo, generate:<name>, ...]`.
+/// The built-in generators, each the command `reylo generate:<name>`, which an entry of `generators:`
+/// or `scripts:` runs when its command is `[reylo, generate:<name>, ...]`.
 pub const BUILTIN_GENERATORS: &[&str] = &["typescript", "rust-sqlx", "rust-tokio-postgres", "rust-tiberius", "rust-clickhouse", "blood"];
 
 pub type Project = ProjectSettings<Migrate>;
@@ -85,8 +85,12 @@ pub struct ProjectSettings<M: Default + PartialEq> {
     /// Reylo Migrate's settings.
     #[serde(default, skip_serializing_if = "is_default")]
     pub migrate: M,
-    /// Third-party code generators run by `reylo generate`.
-    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "deserialize_generators")]
+    /// The commands `reylo run <name>` runs, each handed the project's analysis.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "deserialize_commands")]
+    pub scripts: BTreeMap<String, Vec<String>>,
+    /// Code generators run by `reylo generate`: `scripts` under its first name, kept for the files
+    /// that hold it.
+    #[serde(default, skip_serializing_if = "BTreeMap::is_empty", deserialize_with = "deserialize_commands")]
     pub generators: BTreeMap<String, Vec<String>>,
     #[serde(default, skip_serializing)]
     pub rest: Option<yaml_serde::Value>,
@@ -211,19 +215,19 @@ fn is_default<M: Default + PartialEq>(value: &M) -> bool {
     value == &M::default()
 }
 
-/// Deserializes `generators:` as `name -> argv list`, each command read where it stands, so that an
+/// Deserializes `scripts:` and `generators:` as `name -> argv list`, each command read where it stands, so that an
 /// error is placed at it: a list, or a variable that holds one; v0.11's removed `{ command, options }`
 /// mapping form is a targeted migration error instead of serde's generic one.
-fn deserialize_generators<'de, D>(deserializer: D) -> Result<BTreeMap<String, Vec<String>>, D::Error>
+fn deserialize_commands<'de, D>(deserializer: D) -> Result<BTreeMap<String, Vec<String>>, D::Error>
 where
     D: serde::Deserializer<'de>,
 {
     use serde::de::{self, DeserializeSeed, MapAccess, SeqAccess, Visitor};
-    struct Generators;
-    impl<'de> Visitor<'de> for Generators {
+    struct Commands;
+    impl<'de> Visitor<'de> for Commands {
         type Value = BTreeMap<String, Vec<String>>;
         fn expecting(&self, f: &mut std::fmt::Formatter) -> std::fmt::Result {
-            f.write_str("a map of generators")
+            f.write_str("a map of names to commands")
         }
         fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
             Ok(BTreeMap::new())
@@ -263,7 +267,7 @@ where
             Err(de::Error::custom(format!("the `{{ command, options }}` form was removed; write the command as a list and pass options as CLI flags, as `{name}: [node, scripts/gen.ts, --out, src/out.ts]`")))
         }
     }
-    deserializer.deserialize_any(Generators)
+    deserializer.deserialize_any(Commands)
 }
 
 /// The objects Reylo Migrate leaves out of every read, as it leaves out a migration tool's history:
@@ -367,8 +371,10 @@ pub fn read_with_rules(text: &str, variables: Variables) -> Result<(Project, Opt
         return Ok((Project::default(), Some(Vec::new())));
     }
     let (masked, project) = Masked::parse::<ProjectSettings<MigrationFile>>(text, variables)?;
-    // The generators as the file writes them, so that a variable set empty refuses only the command that runs it.
-    validate_generators(text, &project.generators).map_err(|e| ConfigError { message: masked.written(&e.message), ..e })?;
+    // The commands as the file writes them, so that a variable set empty refuses only the command that runs it.
+    for (key, what, commands) in [("scripts", "script", &project.scripts), ("generators", "generator", &project.generators)] {
+        validate_commands(text, key, what, commands).map_err(|e| ConfigError { message: masked.written(&e.message), ..e })?;
+    }
     let (mut project, allow) = masked.substituted(project, variables)?;
     project.unset.retain(|_, names| !names.is_empty());
     Ok((project, allow))
@@ -875,24 +881,29 @@ impl Masked {
     }
 }
 
-/// Checks each entry under `generators:`: a non-empty name and a non-empty command list whose program
-/// (`command[0]`) is non-empty. Whether a `reylo` command names a built-in generator is checked when
+/// Checks each entry under `scripts:` or `generators:`, the `key` whose entries are each a `what`: a
+/// non-empty name, a script's with no space in it, since its arguments follow one, and a non-empty
+/// command list whose program (`command[0]`) is non-empty. Whether a `reylo` command names a built-in generator is checked when
 /// that generator runs, so an entry a later version adds leaves every other command reading the file.
-fn validate_generators(text: &str, generators: &BTreeMap<String, Vec<String>>) -> Result<(), ConfigError> {
-    let section = text.find("generators:").unwrap_or(0);
+fn validate_commands(text: &str, key: &str, what: &str, commands: &BTreeMap<String, Vec<String>>) -> Result<(), ConfigError> {
+    let section = text.find(&format!("{key}:")).unwrap_or(0);
     let locate = |needle: &str| -> (usize, usize) {
         let start = text[section..].find(needle).map_or(section, |rel| section + rel);
         let end = (start + needle.len()).min(text.len());
         (start, end)
     };
-    for (name, cmd) in generators {
+    for (name, cmd) in commands {
         if name.trim().is_empty() || name.starts_with('-') {
-            let (start, end) = (section, (section + "generators:".len()).min(text.len()));
-            return Err(ConfigError { message: format!("invalid generator name `{name}`: a generator name must be non-empty and cannot start with `-`"), start, end, unset: None });
+            let (start, end) = (section, (section + key.len() + 1).min(text.len()));
+            return Err(ConfigError { message: format!("invalid {what} name `{name}`: a {what} name must be non-empty and cannot start with `-`"), start, end, unset: None });
+        }
+        if key == "scripts" && name.contains(char::is_whitespace) {
+            let (start, end) = locate(name);
+            return Err(ConfigError { message: format!("invalid script name `{name}`: a script name can't contain a space, since reylo run reads what follows one as the script's arguments"), start, end, unset: None });
         }
         if cmd.is_empty() || cmd[0].trim().is_empty() {
             let (start, end) = locate(name);
-            return Err(ConfigError { message: format!("generator `{name}` must specify a non-empty command list"), start, end, unset: None });
+            return Err(ConfigError { message: format!("{what} `{name}` must specify a non-empty command list"), start, end, unset: None });
         }
     }
     Ok(())

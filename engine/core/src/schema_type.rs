@@ -98,6 +98,9 @@ pub struct Validator {
     /// Whether it resolves only a JSON Pointer into the root (`#/…`), and a reference by an
     /// identifier or an anchor admits anything (gavinwahl's postgres-json-schema).
     pub pointer_refs_only: bool,
+    /// Whether a name `required` or `dependencies` lists is a property of its own, which holds any value
+    /// where `properties` doesn't name it, whatever `additionalProperties` says (RapidJSON's).
+    pub listed_names: bool,
 }
 
 /// A validator that applies its draft as the specification says, from which each profile below
@@ -111,6 +114,7 @@ const SPEC: Validator = Validator {
     tuples: true,
     patterns: true,
     pointer_refs_only: false,
+    listed_names: false,
 };
 
 impl Validator {
@@ -138,9 +142,10 @@ impl Validator {
 pub const REYLO: Validator = Validator { fallback: &[Draft::Twenty], ..SPEC };
 
 /// MySQL's `JSON_SCHEMA_VALID` (8.0.17 and later): RapidJSON's draft 4 validator, whatever `$schema`
-/// says. It leaves a pointer with a `$` in it unresolved, and reads a root `openapi` or `swagger`
-/// key as OpenAPI (measured on 8.0.46, 8.4.11, 9.7.2 and 26.7.0: `wiki/json-schema-checks/mysql/`).
-pub const MYSQL: Validator = Validator { fallback: &[Draft::Four], dollar_pointers: false, openapi_roots: true, ..SPEC };
+/// says. It leaves a pointer with a `$` in it unresolved, reads a root `openapi` or `swagger` key as
+/// OpenAPI, and exempts the names `required` and `dependencies` list from `additionalProperties`
+/// (measured on 8.0.46, 8.4.11, 9.7.2 and 26.7.0: `wiki/json-schema-checks/mysql/`).
+pub const MYSQL: Validator = Validator { fallback: &[Draft::Four], dollar_pointers: false, openapi_roots: true, listed_names: true, ..SPEC };
 
 /// The `$schema` values the Rust `jsonschema` crate recognizes without its 2019-09 and 2020-12
 /// features: draft 4, 6 and 7 exactly as their meta-schemas name themselves.
@@ -303,6 +308,17 @@ pub fn checked_type(texts: &[(String, &[&Validator])]) -> Option<Value> {
         }
     }
     (!ty.is_any()).then(|| emit(&ty))
+}
+
+/// The canonical schema of the values every one of these canonical schemas admits: `false` for none.
+pub fn meet<'a>(schemas: impl IntoIterator<Item = &'a Value>) -> Value {
+    STEPS.set(MAX_STEPS);
+    emit(&schemas.into_iter().fold(Ty::any(), |ty, schema| ty.and(&read_any(schema, &[&REYLO]))))
+}
+
+/// The canonical schema of the values this one admits but for JSON's null.
+pub fn non_null(schema: &Value) -> Value {
+    meet([schema, &json!({ "type": ["object", "array", "string", "number", "boolean"] })])
 }
 
 /// [`type_schema`] of a schema given as text, as a CHECK carries it; `None` for text that is not
@@ -1213,10 +1229,21 @@ impl<'a> Reader<'a> {
             let ty = self.read(s, base, depth + 1);
             props.push(Prop { name: name.clone(), ty, required: names.contains(name.as_str()) });
         }
+        let declared = |name: &str| properties.is_some_and(|p| p.contains_key(name));
+        let unnamed = if self.validator.listed_names { Ty::any() } else { rest.clone() };
         for name in required {
-            if !properties.is_some_and(|p| p.contains_key(name)) {
+            if !declared(name) {
                 spend(text_steps(name));
-                props.push(Prop { name: name.to_string(), ty: rest.clone(), required: true });
+                props.push(Prop { name: name.to_string(), ty: unnamed.clone(), required: true });
+            }
+        }
+        let dependencies = map.get("dependencies").and_then(Value::as_object).filter(|_| self.validator.listed_names);
+        for (name, needed) in dependencies.into_iter().flatten() {
+            for name in std::iter::once(name.as_str()).chain(needed.as_array().into_iter().flatten().filter_map(Value::as_str)) {
+                if names.insert(name) && !declared(name) {
+                    spend(text_steps(name));
+                    props.push(Prop { name: name.to_string(), ty: Ty::any(), required: false });
+                }
             }
         }
         Ty { objects: Obj::shapes(Obj::new(props, rest)), ..Ty::any() }
@@ -1601,8 +1628,9 @@ fn emit_object(o: &Obj) -> Value {
     Value::Object(out)
 }
 
-/// One step of a read of a JSON value, as Postgres takes it (`jsonfuncs.c`): an operator's, a
-/// function's or a subscript's, each one call that reads the value the step before it gave.
+/// One step of a read of a JSON value: an operator's, a function's or a subscript's, each one call that
+/// reads the value the step before it gave, as Postgres takes it (`jsonfuncs.c`), or a leg of a path of
+/// MySQL's.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub enum JsonStep {
     /// `-> 'k'`, `->> 'k'`: an object's member at the key, and on anything else no value.
@@ -1616,6 +1644,9 @@ pub enum JsonStep {
     Path(Vec<String>),
     /// `json[b]_extract_path[_text]` and a subscript of `jsonb`, which read as `#>` does.
     Extract(Vec<String>),
+    /// `[0]`, `[last]` in a path of MySQL's: an array's element, `last` being `-1`. MySQL reads any
+    /// other value as an array of itself alone, so only a schema of arrays says what it gives.
+    Cell(i32),
 }
 
 /// What a value a canonical schema ([`type_schema`]) admits holds after `steps`: the canonical
@@ -1636,11 +1667,22 @@ pub fn at_steps(schema: &Value, steps: &[JsonStep], jsonb: bool, as_written: boo
             _ if !as_written => return None,
             JsonStep::Element(n) => at_read(&at, &Read { key: None, index: Index::At(*n), itself: jsonb && matches!(n, 0 | -1) })?,
             JsonStep::Extract(keys) => at_call(&at, keys, jsonb, true)?,
+            JsonStep::Cell(n) if arrays_alone(&at) => at_read(&at, &Read { key: None, index: Index::At(*n), itself: false })?,
+            JsonStep::Cell(_) => return None,
         };
         at = next;
         found &= certain;
     }
     Some((at, found))
+}
+
+/// Whether a canonical schema admits arrays and no other value.
+fn arrays_alone(schema: &Value) -> bool {
+    match (schema.get("anyOf"), schema.get("enum")) {
+        (Some(Value::Array(members)), _) => members.iter().all(arrays_alone),
+        (_, Some(Value::Array(values))) => values.iter().all(Value::is_array),
+        _ => schema.get("type").is_some_and(|kind| kind == "array"),
+    }
 }
 
 /// The strings a canonical schema keeps a value to, in an `enum` or a union of them, each once, and
@@ -2327,6 +2369,49 @@ mod tests {
         }
         assert_eq!(at_steps(&doc, &[JsonStep::Key("tags".into()), JsonStep::Element(0)], true, false), None);
         assert_eq!(at_steps(&doc, &[JsonStep::Extract(vec!["name".into()])], true, false), None);
+    }
+
+    #[test]
+    fn a_name_mysqls_validator_finds_listed_holds_any_value() {
+        let mysql = |schema: Value| type_schema(&schema, &MYSQL);
+        let closed = json!({"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name", "email"], "additionalProperties": false});
+        assert_eq!(mysql(closed.clone()), json!({"type": "object", "properties": {"name": {"type": "string"}, "email": {}}, "required": ["name", "email"], "additionalProperties": false}));
+        // As the specification says, `additionalProperties` refuses it, so no object has both.
+        assert_eq!(type_schema(&closed, &SPEC), json!(false));
+        let needs = json!({"type": "object", "properties": {"card": {"type": "string"}}, "dependencies": {"card": ["zip"], "note": {}}, "additionalProperties": false});
+        assert_eq!(mysql(needs), json!({"type": "object", "properties": {"card": {"type": "string"}, "zip": {}, "note": {}}, "additionalProperties": false}));
+    }
+
+    #[test]
+    fn an_index_of_mysqls_reads_only_what_the_schema_says_is_an_array() {
+        let list = json!({"type": "array", "items": {"type": "integer"}, "minItems": 1});
+        let read = |value: Value, n: i32| at_steps(&ty(value), &[JsonStep::Cell(n)], true, true);
+        assert_eq!(read(list.clone(), 0), Some((json!({"type": "integer"}), true)));
+        assert_eq!(read(list.clone(), -1), Some((json!({"type": "integer"}), true)));
+        assert_eq!(read(list.clone(), 1), Some((json!({"type": "integer"}), false)));
+        assert_eq!(read(json!({"anyOf": [list, {"type": "array", "items": {"type": "string"}}]}), 0), Some((json!({"anyOf": [{"type": "integer"}, {"type": "string"}]}), false)));
+        assert_eq!(read(json!({"enum": [["a", 1], ["b"]]}), 0), Some((json!({"anyOf": [{"enum": ["a"]}, {"enum": ["b"]}]}), true)));
+        // `$[0]` of any other value is that value.
+        for other in [json!({}), json!({"type": "object"}), json!({"type": ["array", "null"]}), json!({"enum": [["a"], "a"]}), json!({"type": "string"}), json!({"items": {"type": "string"}})] {
+            assert_eq!(read(other.clone(), 0), None, "{other}");
+        }
+    }
+
+    #[test]
+    fn canonical_schemas_meet_in_the_values_each_admits() {
+        let open = ty(json!({"type": "object", "properties": {"status": {"enum": ["open", "shipped"]}, "n": {"type": "integer"}}, "required": ["status"]}));
+        let kept = ty(json!({"type": "object", "properties": {"status": {"enum": ["open"]}, "at": {"type": "string", "format": "date-time"}}, "required": ["at"]}));
+        assert_eq!(meet([&open, &kept]), ty(json!({"allOf": [open, kept]})));
+        // One alone is itself, whatever draft it was written under, and none is any JSON.
+        for alone in [&open, &kept, &ty(json!({"type": "array", "prefixItems": [{"type": "integer", "format": "int64"}], "items": false})), &ty(json!({"not": {"type": "string"}}))] {
+            assert_eq!(meet([alone]), *alone);
+        }
+        assert_eq!(meet([]), json!({}));
+        assert_eq!(meet([&open, &ty(json!({"type": "array"}))]), json!(false));
+        // JSON's null alone is taken out, and nothing else is changed.
+        assert_eq!(non_null(&open), open);
+        assert_eq!(non_null(&ty(json!({"type": ["object", "null"], "properties": {"a": {"type": ["integer", "null"]}}}))), ty(json!({"type": "object", "properties": {"a": {"type": ["integer", "null"]}}})));
+        assert_eq!(non_null(&ty(json!({"enum": ["a", 1, null]}))), ty(json!({"enum": ["a", 1]})));
     }
 
     #[test]

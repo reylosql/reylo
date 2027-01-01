@@ -727,6 +727,22 @@ function classCodec(v: unknown): Codec | undefined {
   return typeof o.address === "string" && typeof o.subnetMask === "number" && typeof o.correctForm === "function" ? "inet:ip-address" : undefined;
 }
 
+/** Where in `v` the values of codecs' types stand, each told by its class; undefined where it holds none. */
+function plansIn(v: unknown): Plan | undefined {
+  const codec = classCodec(v);
+  if (codec !== undefined) return codec;
+  if (Array.isArray(v)) {
+    const elements = v.map((e) => plansIn(e) ?? null);
+    return elements.some((plan) => plan !== null) ? { elements } : undefined;
+  }
+  if (v === null || typeof v !== "object" || ArrayBuffer.isView(v)) return undefined;
+  const fields = Object.entries(v).flatMap(([key, e]) => {
+    const plan = plansIn(e);
+    return plan ? [[key, plan] as const] : [];
+  });
+  return fields.length ? { fields: Object.fromEntries(fields) } : undefined;
+}
+
 /**
  * How a value whose class is a codec's type binds where no statement gives it a type, as a
  * clause's does: its plan, and the type and kind of a parameter of its codec on `dialect`, so that
@@ -735,6 +751,11 @@ function classCodec(v: unknown): Codec | undefined {
  * `dialect` has no column of, or an array mixes one with other values, what it is, for an error.
  */
 function bindingOf(v: unknown, dialect: Dialect): Binding | string | undefined {
+  // SQL Server's and ClickHouse's values are written with their types, whose text each codec's is, a tuple's or a map's inside too.
+  if (dialect === "sqlserver" || dialect === "clickhouse") {
+    const plan = plansIn(v);
+    return plan && { plan, type: { kind: "unknown" }, kind: "unknown", cast: ["", ""] };
+  }
   if (!Array.isArray(v)) {
     const codec = classCodec(v);
     if (codec === undefined) return undefined;

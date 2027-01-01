@@ -93,12 +93,12 @@ export interface Query<Params, Row, C extends Cardinality, D extends Dialect, E 
    * The query with clauses, a new query that leaves this one as it is: `posts = posts.extend(where\`${posts.$points} > ${7}\`)`.
    * The statement runs as its file writes it, inside a query that filters, sorts or pages its rows,
    * so the new query has this one's parameters and row; `count(query)` counts them. It takes a query
-   * on Postgres, MySQL or SQLite that returns any number of rows, and refuses one that sorts, pages
-   * or locks its rows itself.
+   * that returns any number of rows, and refuses one that sorts, pages or locks its rows itself. On
+   * SQL Server and ClickHouse each value is written with its type: `where\`${posts.$points} > ${7}::int\``.
    *
    * @preview A new release may change it.
    */
-  extend(...clauses: C extends "many" ? (D extends "postgres" | "mysql" | "sqlite" ? readonly [Clause<Given<Row>>, ...Clause<Given<Row>>[]] : never) : never): this;
+  extend(...clauses: C extends "many" ? readonly [Clause<Given<Row>>, ...Clause<Given<Row>>[]] : never): this;
   /** The query with its parameters bound, which an adapter's `batch()` runs: `await db.batch([getUser.bindParams({ id: 1 }), …])`. */
   bindParams(...params: ParamsArg<Params>): BoundQuery<Params, Row, C, D>;
 }

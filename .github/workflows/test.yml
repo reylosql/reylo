@@ -497,6 +497,8 @@ jobs:
         run: |
           chmod +x "$RUNNER_TEMP/engine/reylo"
           echo "REYLO_ENGINE_PATH=$RUNNER_TEMP/engine/reylo" >> "$GITHUB_ENV"
+      # The filter macros link the engine's crates, which build from what this fetches and patches.
+      - run: engine/build.sh --prepare
       - if: matrix.database == 'postgres'
         name: Install PostGIS in the Postgres server
         env:

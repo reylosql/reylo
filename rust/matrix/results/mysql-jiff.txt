@@ -1,4 +1,4 @@
-556 exact, 44 refused, 0 wrong, 4 of JSON with no schema, 28 writes of a value whose read is refused
+574 exact, 44 refused, 0 wrong, 4 of JSON with no schema, 28 writes of a value whose read is refused
 
 refused | json | every value | MySQL takes the parameter :v as a value here, not as a JSON document, so the JSON text bound for it would be stored or compared as a string: cast it, as in :v::json. | where
 refused | varchar_bin | every value | A column list says what each key holds: its type and `not null`. `collate` belongs to the table's definition. | member

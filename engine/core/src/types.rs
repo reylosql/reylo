@@ -1406,6 +1406,15 @@ impl Type {
         Kind::Struct(StructType { fields, patterns: Vec::new(), extra: None }).into()
     }
 
+    /// The type held to the values `schema` admits, a canonical schema a CHECK gives a column, where it
+    /// is JSON no schema of its own describes.
+    pub fn with_document(self, schema: Option<&Value>) -> Type {
+        match schema {
+            Some(schema) if self.is_json() && self.schema().is_none() => Type { kind: Type::json_schema_of(schema.clone()).kind, ..self },
+            _ => self,
+        }
+    }
+
     /// Any JSON.
     pub fn json() -> Type {
         Kind::Json(JsonType::default()).into()

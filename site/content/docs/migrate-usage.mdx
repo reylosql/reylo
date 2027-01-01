@@ -121,7 +121,7 @@ Rebuild your development database from your migrations, or empty it:
 $ reylo db reset
 
 # keep the schema, delete every row, and load your seed
-$ reylo db wipe && reylo run --file seed.sql
+$ reylo db wipe && reylo sql --file seed.sql
 ```
 
 ### Running migrations from code [#api]
@@ -773,7 +773,7 @@ Delete `schema.sql`, and your migrations are your schema.
 Write migrations by hand, or change your development database and let `reylo migrate new` write the migration:
 
 ```terminal
-$ reylo run 'alter table users add column bio text'
+$ reylo sql 'alter table users add column bio text'
 ✓ alter table users add column bio text
 
 $ reylo migrate new add_bio

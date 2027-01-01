@@ -30,7 +30,7 @@ const DEFAULT_ENV_FILES: &[&str] = &[".env.local", ".env"];
 const COMMAND_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(120);
 /// The variable a command of the project file runs with, which names that command and each it runs
 /// inside, a line each: its key, a space and its project file. (`RUNNING` in src/project.ts.)
-const RUNNING: &str = "REYLO_RUNNING_COMMANDS";
+pub const RUNNING: &str = "REYLO_RUNNING_COMMANDS";
 /// How many runs of a command may be inside one another. Its script may run Reylo on the project
 /// once more, whose own run of the script finds the database made and ends; a third would be one of
 /// a script that never does.
@@ -51,6 +51,7 @@ fn starts_itself(key: &str, file: &Path) -> String {
     match key {
         "direct_url" => format!("which uses Reylo on its own project, {file}, {ENDLESS}. Inside it, pass --url to each reylo command, and run or build no query from a .sql file"),
         "migrate.schema" => format!("which runs a reylo command that reads migrate.schema in {file}, {ENDLESS}. Print the schema without one"),
+        _ if key.starts_with("scripts.") => format!("which runs itself through reylo run in {file}, {ENDLESS}. Take it out of what it runs"),
         _ => format!("which runs reylo generate on its own project, {file}, {ENDLESS}. Name the generators it needs with -g"),
     }
 }
@@ -544,7 +545,15 @@ impl Project {
     /// Refuses the generator `name` where its command names a variable nothing sets: by its own key
     /// alone, since a generator's name may hold a `.` and so look like another's key below it.
     pub fn generator(&self, name: &str) -> Result<(), String> {
-        let key = format!("generators.{name}");
+        self.command(format!("generators.{name}"))
+    }
+
+    /// Refuses the script `name` as [`Project::generator`] does a generator.
+    pub fn script(&self, name: &str) -> Result<(), String> {
+        self.command(format!("scripts.{name}"))
+    }
+
+    fn command(&self, key: String) -> Result<(), String> {
         match self.config.unset.get(&key) {
             Some(names) => Err(self.unset(&key, names)),
             None => Ok(()),

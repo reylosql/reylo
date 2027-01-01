@@ -48,6 +48,7 @@ impl Shape {
                 let inner = s.reader();
                 quote!(#document::List<#document::Nested<#inner>>)
             }
+            Shape::Set(_) => unreachable!("a SET inside a document is a value of its text"),
         }
     }
 
@@ -151,6 +152,11 @@ impl Types {
             (Err(_), Kind::Union(_)) => return self.any(t, place),
             (shape, _) => shape?,
         };
+        if let Shape::Set(label) = &shape {
+            let (ty, label_ty) = (shape.ty(), label.ty());
+            let label = if label.enumeration().is_some() { quote!(#document::Labelled<#label_ty>) } else { label_ty };
+            return Ok(read(ty, Reader::Text(quote!(#document::Set<#label>))));
+        }
         let Shape::Leaf { ty, leaf, enumeration } = shape else { return Err(self.unsupported(&place.path, t, "")) };
         let reader = match leaf {
             _ if enumeration.is_some() => quote!(#document::Labelled<#ty>),
@@ -488,6 +494,10 @@ mod tests {
         let bits = Type::array(Slot::non_null(Type::boolean())).named("bit");
         assert_eq!(value(Dialect::Mysql, bits), pair("u64", "Scalar<u64>"));
         assert_eq!(value(Dialect::Mysql, Type::integer(8).named("tinyint(1)")), pair("bool", "Scalar<bool>"));
+        let set = |label| Type::array(Slot::non_null(label)).named("set");
+        assert_eq!(value(Dialect::Mysql, set(Type::string_of(vec!["a".into(), "b".into()]))), pair("Vec<Doc>", "Scalar<Set<Labelled<Doc>>>"));
+        // One whose labels the statement or the catalog hides.
+        assert_eq!(value(Dialect::Mysql, set(Type::string())), pair("Vec<String>", "Scalar<Set<String>>"));
         // A type of the schema's own that has a built-in's name is a struct of its fields.
         assert_eq!(value(Dialect::Postgres, point().named("public.point")), pair("Point", "Built<Point>"));
     }

@@ -4,19 +4,33 @@ package db
 
 import (
 	"context"
-	"encoding/json"
 )
 
 const insertEventSQL = `insert into events (payload) values (?)`
 
 // InsertEventQuery is the statement in insert_event.sql, with its parameters.
 type InsertEventQuery struct {
-	Payload json.RawMessage
+	Payload InsertEventPayload
 }
+
+// InsertEventKind is one of the values its column allows.
+// It is the same type as EventPayloadKind.
+type InsertEventKind = EventPayloadKind
+
+const (
+	InsertEventKindClick InsertEventKind = "click"
+	InsertEventKindKey   InsertEventKind = "key"
+)
+
+// InsertEventLabels is the object in the parameter :payload's key labels, the same type as EventPayloadLabels.
+type InsertEventLabels = EventPayloadLabels
+
+// InsertEventPayload is the object in the parameter :payload, the same type as EventPayloadPayload.
+type InsertEventPayload = EventPayloadPayload
 
 // Run runs the statement and returns the number of rows it changed.
 func (q InsertEventQuery) Run(ctx context.Context, db DBTX) (int64, error) {
-	res, err := db.ExecContext(ctx, insertEventSQL, reyloRawArg(q.Payload))
+	res, err := db.ExecContext(ctx, insertEventSQL, reyloNamed("insert_event.sql: parameter :payload", reyloJSONArg(q.Payload)))
 	if err != nil {
 		return 0, err
 	}

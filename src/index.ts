@@ -18,6 +18,7 @@ export { migrate, type MigrationStorage, type MigrationConnection } from "./migr
 export type { MigrateOptions } from "./build-time.ts";
 export type { AnalyzeInput } from "./build-time.ts";
 export type * as TypeDefs from "../spec/index.ts";
+export type { Analysis } from "./project-analysis.ts";
 export type { ClickhouseCode, ClickhouseErrorFields, ClickhouseQueryError, MysqlCode, MysqlErrorFields, MysqlNarrowing, MysqlQueryError, PostgresCode, PostgresCondition, PostgresErrorFields, PostgresNarrowing, PostgresQueryError, QueryError, SqliteCode, SqliteErrorFields, SqliteNarrowing, SqliteQueryError, SqlserverErrorFields, SqlserverQueryError } from "./query-error.ts";
 export type { MysqlErrno } from "./error-codes-mysql.ts";
 export { clickhouseErrors, mysqlErrors, postgresErrors } from "./errors.ts";

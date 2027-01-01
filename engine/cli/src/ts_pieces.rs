@@ -451,6 +451,24 @@ fn check(p: &mut Pieces<'_>, t: &Value, dialect: Dialect, schema: Option<&Value>
     }
 }
 
+/// A parameter's type as its writer reads it (src/resolve.ts, `writtenType`): without the schema or the list a
+/// column's CHECK gives it or a row's member, which only its declaration shows and nothing checks at run time.
+fn written_type(t: &Value) -> Value {
+    fn bare(t: &mut Value) {
+        match kind(t) {
+            "json" => drop(t.as_object_mut().and_then(|t| t.remove("schema"))),
+            "enum" | "literal" if t.get("label").is_none() => *t = t["type"].take(),
+            // A SET's labels are the type's own, and checked.
+            "array" if !is_mysql_set(t) => bare(&mut t["element"]["type"]),
+            "struct" => t["fields"].as_array_mut().into_iter().flatten().for_each(|field| bare(&mut field["type"])),
+            _ => {}
+        }
+    }
+    let mut t = t.clone();
+    bare(&mut t);
+    t
+}
+
 /// The checks of a structured parameter's members, in their order.
 fn member_checks(p: &mut Pieces<'_>, t: &Value, members: &Value, dialect: Dialect) -> String {
     let record = if kind(t) == "array" { &t["element"]["type"] } else { t };
@@ -495,13 +513,15 @@ fn param(p: &mut Pieces<'_>, m: &ModuleInput<'_>, name: &str, input: Option<&Val
     let mut write;
     if let Some(members) = input.get("members") {
         let json = if m.dialect == Dialect::Postgres { or_none(json_writer(p, m.dialect)) } else { NONE.into() };
-        let checks = member_checks(p, t, members, m.dialect);
-        write = Some(p.call("rowsWriter", &[dialect.clone(), literal(t), literal(members), checks, json, or_none(structured)]));
+        let row = written_type(t);
+        let checks = member_checks(p, &row, members, m.dialect);
+        write = Some(p.call("rowsWriter", &[dialect.clone(), literal(&row), literal(members), checks, json, or_none(structured)]));
     } else {
         write = writer(p, m.dialect, input);
         if let Some(cast) = input.get("cast").and_then(Value::as_str) {
-            let check = cast_check(p, cast, t, m.dialect);
-            write = Some(p.call("castWriter", &[dialect.clone(), check, js_string(cast), literal(t), or_none(write)]));
+            let t = written_type(t);
+            let check = cast_check(p, cast, &t, m.dialect);
+            write = Some(p.call("castWriter", &[dialect.clone(), check, js_string(cast), literal(&t), or_none(write)]));
         }
     }
     if let Some(codec) = input.get("codec") {
@@ -677,12 +697,12 @@ pub(crate) fn module_statement(m: &ModuleInput<'_>, sql: &str, prefix: &str, mul
         "at_most_one" => Some("2"),
         _ => None,
     };
-    // The run time writes a query around a statement of these three databases alone (src/clauses-core.ts).
-    let wrapped = matches!(dialect, Dialect::Postgres | Dialect::Mysql | Dialect::Sqlite);
-    let outer = m.analysis.get("outer").filter(|v| wrapped && !v.is_null()).map(|o| {
+    let outer = m.analysis.get("outer").filter(|v| !v.is_null()).map(|o| {
         let mut outer = o.clone();
-        if let Some(end) = o.get("end").and_then(Value::as_u64) {
-            outer["end"] = json!(utf16_offset(&text, end as usize));
+        for place in ["end", "with"] {
+            if let Some(at) = o.get(place).and_then(Value::as_u64) {
+                outer[place] = json!(utf16_offset(&text, at as usize));
+            }
         }
         outer.to_string()
     });

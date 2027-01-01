@@ -477,14 +477,10 @@ In a subquery, the module's name stands for the row being filtered:
 posts = posts::filter!("exists (select 1 from comments where post_id = posts.id)");
 ```
 
-A query's enums implement `Deserialize`, so a request can hold them:
+To filter by an enum, pass the module's own:
 
 ```rust
-#[derive(serde::Deserialize)]
-pub struct Search {
-    pub term: Option<String>,
-    pub statuses: Vec<posts::Status>,
-}
+posts = posts::filter!("status = :status", status = posts::Status::Draft);
 ```
 
 Your statement runs unchanged inside another one, so the database still uses your indexes. Call `.sql()` to see it:
@@ -753,7 +749,7 @@ REYLO_REQUIRE_LIVE=1 cargo check
 
 Changing `REYLO_REQUIRE_LIVE` reruns Cargo macros and build scripts. Leaving it as it was doesn't make them analyze again. To check your migrations, compile fresh against a migrated database, or generate a committed `src/queries.rs` again. Compiling the committed file alone only checks that its `.sql` files haven't changed, with `include_str!`. It never checks the database.
 
-## tokio-postgres
+## tokio-postgres [preview]
 
 In a crate that depends on tokio-postgres, the same macros run on it:
 
@@ -839,7 +835,7 @@ let ran = reylo::migrate!().run(&mut client).await?;
 
 In a crate with both drivers, `reylo::migrate!()` runs on sqlx, and `reylo::tokio_postgres::migrate!()` on tokio-postgres. Connect directly, never through a transaction pooler ([Running migrations from code](/docs/migrate/usage#api)). Pass a client that isn't in a transaction.
 
-## tiberius
+## tiberius [preview]
 
 SQL Server's queries run on tiberius, with the same macros:
 
@@ -928,7 +924,7 @@ let ran = reylo::migrate!().run(&mut client).await?;
 
 Pass a client that isn't in a transaction. A run refuses one that is. In a crate with another driver too, write `reylo::tiberius::migrate!()`.
 
-## clickhouse
+## clickhouse [preview]
 
 ClickHouse's queries run on the official `clickhouse` crate, with the same macros:
 
@@ -1029,7 +1025,7 @@ For each `.sql` file of the crate, it writes what `#[reylo::sql]` would: `Query`
 ```text
 src/
   main.rs             mod queries;
-  queries.rs          written by reylo generate
+  queries.rs          written by reylo generate:rust-sqlx
   queries/
     users/
       get_user.sql    queries::get_user
