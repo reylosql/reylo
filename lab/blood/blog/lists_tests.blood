@@ -74,6 +74,7 @@ test "a list is filtered, sorted, paged and counted" {
             }
             assert titles(posts.order_by(sql"${sql.ident(column)} desc")) == "it's $$1 ? 100%,c,b,a"
             assert titles(posts.order_by(sql"case when title = $column then 0 else 1 end, coalesce(title, $column, 'x')")) == "a,b,c,it's $$1 ? 100%"
+            assert titles(posts.order_by(sql"coalesce(nullif(title, ')'), $column, 'x'), id")) == "a,b,c,it's $$1 ? 100%"
             assert titles(posts.order_by(sql"array[title, $column], id")) == "a,b,c,it's $$1 ? 100%"
             assert titles(posts.order_by(sql"${sql.ident(wrong)}")) == "Error.Usage"
             // The database's own words, and the connection is as it was.

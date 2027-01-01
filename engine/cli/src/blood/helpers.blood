@@ -231,24 +231,18 @@ priv fn reylo_outside(by: sql.Query, dialect: sql.Dialect, source: str) fails { 
     if inside { fail Unreadable { query: source.clone(), column: "", why: "a value in a filter or a sort is inside quotes or a comment, where it's only text: write it outside them, as '%' || $$term || '%'" } }
 }
 
-/// Refuses a sort by a value, which is the same for every row, so that a column's name given as one isn't lost.
+/// Refuses a sort by a value, as `sql"$column desc"`, which is the same for every row, so that a column's name given as
+/// one isn't lost. Where a comma can be part of an expression or of text, the keys are the database's to read.
 priv fn reylo_sorts(by: sql.Query, dialect: sql.Dialect, source: str) fails { sql.Error, Unreadable } {
     let (text, values) = by.build(dialect)?
     if values.len() == 0 { return }
-    let b: [u8] = text
-    let depth: i64 = 0
-    let first = true
-    for i in 0..b.len() {
-        if first && depth == 0 && (b[i] == '$' || b[i] == '?') {
-            let end = i + 1
-            while end < b.len() && b[end] >= '0' && b[end] <= '9' { end += 1 }
-            let rest = text[end..text.len()].trim_start().lower()
-            if rest == "" || rest.starts_with(",") || rest.starts_with("asc") || rest.starts_with("desc") || rest.starts_with("nulls ") {
-                fail Unreadable { query: source.clone(), column: "", why: "can't sort by a value, which is the same for every row: write the column in the SQL" }
-            }
+    for mark in ["(", "[", "'", "\""] { if text.contains(mark) { return } }
+    for key in text.lower().split(",") {
+        let words = key.split_whitespace()
+        if words.len() == 0 || !words[0].starts_with("$") && !words[0].starts_with("?") { continue }
+        if [i for i in 1..words.len() if !(words[i] is "asc" | "desc" | "nulls" | "first" | "last")].len() == 0 {
+            fail Unreadable { query: source.clone(), column: "", why: "can't sort by a value, which is the same for every row: write the column in the SQL" }
         }
-        if b[i] == '(' || b[i] == '[' { depth += 1 } else if b[i] == ')' || b[i] == ']' { depth -= 1 }
-        first = b[i] == ',' || first && b[i] <= ' '
     }
 }
 
