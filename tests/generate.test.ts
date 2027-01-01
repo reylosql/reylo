@@ -870,8 +870,12 @@ test("reylo generate:blood writes a function for each query, over Blood's sql pa
   // One enum for a column's values, whichever queries have it.
   assert.equal(text.match(/pub enum Kind \{/g)?.length, 1);
   assert.match(text, /\/\/\/ A user, by id\.\n\/\/\/\n\/\/\/ `db\/get_user\.sql`\npub fn get_user\(p: GetUserParams\) -> Option<GetUserRow> needs \{ sql\.Db \} fails \{ sql\.Error, Unreadable \} \{/);
+  // A list runs as its query before it runs does, which can be filtered first.
+  assert.match(text, /pub fn find_users\(p: FindUsersParams\) -> Vec<FindUsersRow> needs \{ sql\.Db \} fails \{ sql\.Error, Unreadable \} \{\n    find_users_query\(p\)\.run\(\)\?\n\}/);
   // SQLite's `?` is bound once for each place it is written.
-  assert.match(text, /pub fn find_users\(p: FindUsersParams\) -> Vec<FindUsersRow>[^]*?reylo_read\("db\/find-users\.sql", reylo_rows\(\.Query, "[^"]*", \[sql\.text\(p\.term\.to_owned\(\)\), sql\.text\(p\.term\.to_owned\(\)\)\]\)\?\)\?/);
+  assert.match(text, /pub fn find_users_query\(p: FindUsersParams\) -> List<FindUsersRow> \{\n    reylo_unrun\("db\/find-users\.sql", \.Sqlite, [^]*?, \.Ok\(\[sql\.text\(p\.term\.to_owned\(\)\), sql\.text\(p\.term\.to_owned\(\)\)\]\)\)\n\}/);
+  // A query of one row, or of none, has nothing to filter.
+  assert.doesNotMatch(text, /get_user_query|rename_query|add_query/);
   assert.match(text, /pub fn rename\(p: RenameParams\) -> i64 [^]*?\.exec\(\[sql\.text\(p\.name\.to_owned\(\)\), sql\.int\(p\.id\)\]\)\?/);
   assert.match(text, /pub fn add\(p: AddParams\) -> AddRow [^]*?reylo_one\("db\/add\.sql", reylo_rows\(\.Returning, /);
   assert.match(text, /priv fn reylo_at\(/);

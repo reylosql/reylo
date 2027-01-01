@@ -57,7 +57,7 @@ export async function loader({ params, request }: Route.LoaderArgs) {
     url: docsUrl(page.url),
     title: page.data.title,
     description: page.data.description ?? '',
-    tree: source.getPageTree(),
+    tree: listed(page.path),
     image: slug ? await ogImage(slug) : await homeOgImage(),
     agentPrompt,
     // The intro's star pill shows the numeric count; every docs footer carries Darjeeling's build-time label.
@@ -66,6 +66,12 @@ export async function loader({ params, request }: Route.LoaderArgs) {
     // The type format's page shows its version, or that it is a preview, at the right of its title.
     typedefs: slug === 'typedefs' ? await typedefsVersion() : undefined,
   };
+}
+
+/** The pages as the page at `path` lists them, which its data carries to the browser: no unlisted one but itself (lib/rust-content.ts). */
+function listed(path: string) {
+  const tree = source.getPageTree();
+  return { ...tree, children: tree.children.filter((node) => !('$ref' in node) || node.$ref === path || !unlistedPage(String(node.$ref).replace(/\.mdx$/, ''))) };
 }
 
 /** The type format's version, from its JSON Schema's `$id` (none while it is a preview), and the path reylo.dev serves the schema at, as lib/remark-typedefs.ts reads them. */
@@ -142,10 +148,10 @@ function PageContent({ loaderData }: Pick<Route.ComponentProps<typeof loader>, '
   const files = use(loadPage(path));
   const components = getMDXComponents(slug === '' ? { HeroActions: () => <HeroActions agentPrompt={agentPrompt} stars={stars} /> } : undefined);
   const main = slug === '';
-  // A page named for a file (`.reylo.yaml`) is titled in code, and a preview page carries its pill, as the list writes it.
+  // A page named for a file (`.reylo.yaml`) is titled in code, and a preview page carries its pill, as the list writes it. An unlisted page is a preview too.
   const entry = allPageItems().find((item) => item.href === url);
   const code = Boolean(entry && 'code' in entry && entry.code);
-  const badge = entry && 'badge' in entry ? entry.badge : undefined;
+  const badge = entry && 'badge' in entry ? entry.badge : unlistedPage(slug) ? 'Preview' : undefined;
   const crumbs = breadcrumbsFor(url, title);
 
   const sectionFiles = PAGE_SECTIONS[path];

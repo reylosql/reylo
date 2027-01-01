@@ -1,0 +1,21 @@
+namespace app
+
+/// Prints a user, the post it creates, and every admin's posts.
+pub fn main() needs { std.sys.Clock, std.sys.Dns, std.sys.Env, std.sys.Net, std.sys.Poll, std.sys.Random, std.sys.Stdio, std.sys.TlsRoots } fails { sql.Error, std.sys.IoError, app.queries.Unreadable } {
+    // A server that asks for TLS needs tls.Unaudited, Blood's own.
+    provide { crypto.Unaudited, tls.Disabled } {
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("DATABASE_URL").unwrap_or("postgres://localhost:5432/reylo_example"))?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            let .Some(ada) = app.queries.get_user(id: 1)? else { return }
+            std.sys.Stdio.write_out("${ada.name} (${ada.role.label()}) joined ${std.time.utc(ada.created_at)}\n")?
+
+            let post = app.queries.create_post(user_id: ada.id, title: "From main.blood", body: .None)?
+            std.sys.Stdio.write_out("created ${post.id}: ${post.title}\n")?
+
+            for p in app.queries.list_posts(role: ada.role)? {
+                std.sys.Stdio.write_out("${p.id}: ${p.title} by ${p.author}\n")?
+            }
+        }
+    }
+}

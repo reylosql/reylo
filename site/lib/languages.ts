@@ -11,6 +11,12 @@ export const SHOW_RUST = true;
  */
 export const SHOW_GO = false;
 
+/**
+ * Whether the docs show Blood: its page (content/docs/blood.mdx) and its sidebar entry. While it is
+ * off, the page is still built at /docs/blood, unlisted (lib/rust-content.ts).
+ */
+export const SHOW_BLOOD = false;
+
 /** Every language the docs are written for. */
 export type LanguageName = 'TypeScript' | 'Rust';
 

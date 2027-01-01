@@ -51,11 +51,11 @@ test "text holds what Blood's own types refuse" {
             // A decimal longer than Blood's 28 digits is refused, never rounded.
             sql.exec_script("update readings set total = 1234567890123456789012345678901234567890")?
             let long = try { let _ = codecs.queries.find_reading(id: id)?; "read" } catch { codecs.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
-            assert long == "total can't hold 1234567890123456789012345678901234567890"
+            assert long == "total can't hold 1234567890123456789012345678901234567890: decimal.Decimal holds 28 digits, so cast it to fewer or set `decimal: str`"
             // Inside JSON too, by the same reader.
             sql.exec_script("update readings set total = 0.12345678901234567890123456789012")?
             let nested = try { let _ = codecs.queries.reading_doc(id: id)?; "read" } catch { codecs.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
-            assert nested == "doc.total can't hold 0.12345678901234567890123456789012"
+            assert nested == "doc.total can't hold 0.12345678901234567890123456789012: decimal.Decimal holds 28 digits, so cast it to fewer or set `decimal: str`"
             sql.exec_script("update readings set total = 'NaN'")?
             let nan = try { let _ = codecs.queries.find_reading(id: id)?; "read" } catch { codecs.queries.Unreadable { column, why, .. } => "$column $why", _ => "sql" }
             assert nan == "total can't hold NaN"
