@@ -12,17 +12,16 @@ Reylo has a generator built in for each language:
 
 ## Custom generators [#custom-codegen]
 
-Write your own generator in any language. It reads your schema and analyzed queries from stdin, as JSON:
+Write your own generator with `definePlugin()`. It gets your schema and analyzed queries:
 
 ```ts title="scripts/tables.ts"
 import { writeFileSync } from "node:fs";
-import { json } from "node:stream/consumers";
-import type { Analysis } from "reylo";
+import { definePlugin } from "reylo";
 
-const { schema } = (await json(process.stdin)) as Analysis;
-
-const names = schema.tables.map((table) => JSON.stringify(table.name));
-writeFileSync("src/tables.ts", `export type TableName = ${names.join(" | ") || "never"};\n`);
+definePlugin(({ schema }) => {
+  const names = schema.tables.map((table) => JSON.stringify(table.name));
+  writeFileSync("src/tables.ts", `export type TableName = ${names.join(" | ") || "never"};\n`);
+});
 ```
 
 Run it with [`reylo run`](/docs/reylo/cli#reylo-run):
@@ -31,7 +30,7 @@ Run it with [`reylo run`](/docs/reylo/cli#reylo-run):
 reylo run -- node scripts/tables.ts
 ```
 
-The [Protocol](/docs/protocol) page lists every field. A Python generator reads the same JSON:
+The [Protocol](/docs/protocol) page lists every field. In any other language, read the same data from stdin, as JSON:
 
 ```py title="scripts/tables.py"
 import json, sys
@@ -84,4 +83,7 @@ Then change the command:
 
 A run stops at the first script that fails, where `reylo generate` ran them all.
 
-A generator that uses `defineGenerator()` from `reylo/generator` runs under both. One that reads the JSON-RPC request itself now reads the object that was in `params`, and prints no reply.
+What changes in the generator itself:
+
+- **With `defineGenerator()`:** nothing. It runs under both commands, and `definePlugin()` replaces it.
+- **With its own JSON-RPC code:** read the object that was in `params`, and print no reply.

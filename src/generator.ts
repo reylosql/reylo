@@ -1,4 +1,5 @@
-// Helper and TypeScript types for third-party Reylo code generators (`reylo/generator`).
+// Helper and TypeScript types for third-party Reylo code generators (`reylo/generator`), which
+// `definePlugin` (src/plugin.ts) replaces. It goes when `reylo generate` does.
 //
 // A generator is a script `reylo run` starts, with the project's analysis as one JSON object on
 // standard input. `reylo generate`, the command's first name, sends the same object in a one-shot
@@ -19,37 +20,12 @@ import { Console } from "node:console";
 import { createInterface } from "node:readline";
 import type { Readable, Writable } from "node:stream";
 import type { Analysis } from "./project-analysis.ts";
+import { expectedVersionRange, isCompatibleVersion } from "./version-range.ts";
 import { REYLO_VERSION } from "./version.ts";
 
 export type * from "../spec/index.ts";
 export type * from "./project-analysis.ts";
-export { REYLO_VERSION };
-
-const SEMVER = /^(\d+)\.(\d+)\.(\d+)(?:-[0-9A-Za-z.-]+)?(?:\+[0-9A-Za-z.-]+)?$/;
-
-function parseSemver(value: string): [number, number, number] | undefined {
-  const match = SEMVER.exec(value);
-  if (!match) return undefined;
-  return [Number(match[1]), Number(match[2]), Number(match[3])];
-}
-
-/**
- * Checks a received Reylo package version against `expected` (defaults to the installed
- * `REYLO_VERSION`), matching `0.minor` before 1.0 and `major` from 1.0 onward. Descriptor fields
- * may still change within that range.
- */
-export function isCompatibleVersion(received: string, expected: string = REYLO_VERSION): boolean {
-  const got = parseSemver(received);
-  const want = parseSemver(expected);
-  if (!got || !want) return false;
-  return want[0] === 0 ? got[0] === 0 && got[1] === want[1] : got[0] === want[0];
-}
-
-function expectedVersionRange(expected: string): string {
-  const want = parseSemver(expected);
-  if (!want) return expected;
-  return want[0] === 0 ? `0.${want[1]}.x` : `${want[0]}.x`;
-}
+export { isCompatibleVersion, REYLO_VERSION };
 
 /** The `params` object sent in a JSON-RPC 2.0 `generate` request, by `reylo generate`. */
 export type GenerateParams = Analysis;

@@ -158,21 +158,20 @@ export function documented({ comment }: Statement): string[] {
 }
 ```
 
-A small script reads your analyzed queries from stdin, and calls every rule on each:
+A small plugin calls every rule on each of your analyzed queries:
 
 ```ts title="scripts/lint.ts"
-import { json } from "node:stream/consumers";
-import type { Analysis } from "reylo";
+import { definePlugin } from "reylo";
 import * as rules from "./rules.ts";
 
-const { queries } = (await json(process.stdin)) as Analysis;
-
-for (const { file, descriptor } of queries) {
-  for (const problem of Object.values(rules).flatMap((rule) => rule({ file, ...descriptor }))) {
-    console.error(`${file}: ${problem}`);
-    process.exitCode = 1;
+definePlugin(({ queries }) => {
+  for (const { file, descriptor } of queries) {
+    for (const problem of Object.values(rules).flatMap((rule) => rule({ file, ...descriptor }))) {
+      console.error(`${file}: ${problem}`);
+      process.exitCode = 1;
+    }
   }
-}
+});
 ```
 
 Start it with [`reylo run`](/docs/reylo/cli#reylo-run), which exits with the script's own code:
@@ -403,14 +402,14 @@ queries/jobs/set_tenant.sql: leaves state on its connection, which a pooler hand
 A rule can check your schema too. Require an `org_id` on every table but `orgs` itself:
 
 ```ts title="scripts/lint.ts"
-const { schema } = (await json(process.stdin)) as Analysis;
-
-for (const table of schema.tables) {
-  if (table.name !== "orgs" && !table.columns.some((column) => column.name === "org_id")) {
-    console.error(`table ${table.name} has no org_id`);
-    process.exitCode = 1;
+definePlugin(({ schema }) => {
+  for (const table of schema.tables) {
+    if (table.name !== "orgs" && !table.columns.some((column) => column.name === "org_id")) {
+      console.error(`table ${table.name} has no org_id`);
+      process.exitCode = 1;
+    }
   }
-}
+});
 ```
 
 Each table lists its columns, keys, indexes, and policies ([`SchemaDescriptor`](/docs/protocol#schemadescriptor)).
