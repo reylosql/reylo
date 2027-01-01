@@ -85,5 +85,5 @@ A run stops at the first script that fails, where `reylo generate` ran them all.
 
 What changes in the generator itself:
 
-- **With `defineGenerator()`:** nothing. It runs under both commands, and `definePlugin()` replaces it.
+- **With `defineGenerator()`:** nothing. It runs under both commands. If you switch to `definePlugin()`, print your files and warnings yourself.
 - **With its own JSON-RPC code:** read the object that was in `params`, and print no reply.

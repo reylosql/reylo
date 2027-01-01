@@ -13,7 +13,7 @@ import { REYLO_VERSION } from "../src/version.ts";
 const CLI = join(import.meta.dirname, "..", "src", "cli.ts");
 const REYLO = JSON.stringify(pathToFileURL(join(import.meta.dirname, "..", "src", "index.ts")).href);
 const ENV = { PATH: process.env.PATH, ...(process.env.REYLO_ENGINE_PATH ? { REYLO_ENGINE_PATH: process.env.REYLO_ENGINE_PATH } : {}) };
-const ALONE = "A plugin gets its input from reylo run\n  To run it:\n    reylo run -- node <file>\n";
+const ALONE = "✗ A plugin gets its input from reylo run\n  Run it with:\n    reylo run -- node <file>\n";
 
 /** Runs Node on `args` in `cwd`, with `input` on standard input. */
 function node(cwd: string, args: string[], input = "") {
@@ -74,7 +74,7 @@ test("a plugin refuses an analysis another version's fields may differ in", (t) 
   const root = project(t, `definePlugin(() => console.log("ran"));`);
   const handed = (version: string) => node(root, ["plugin.ts"], JSON.stringify({ version, schema: { tables: [] }, queries: [] }));
   assert.deepEqual(handed(REYLO_VERSION), { status: 0, out: "ran\n", err: "" });
-  assert.deepEqual(handed("0.1.0"), { status: 1, out: "", err: `This plugin uses reylo ${REYLO_VERSION}, and reylo 0.1.0 ran it: install one version for both\n` });
+  assert.deepEqual(handed("0.1.0"), { status: 1, out: "", err: `✗ This plugin uses reylo ${REYLO_VERSION}, and reylo 0.1.0 ran it\n  Install one version for both\n` });
 });
 
 /** Read by the type check alone: what a plugin is handed is typed with nothing imported but the function, and it may return anything. */

@@ -34,8 +34,8 @@ async function read(): Promise<Analysis> {
     input = JSON.parse(text) as Partial<Analysis> | null;
   } catch {}
   // `reylo generate` sends a JSON-RPC request, which holds neither.
-  if (!input?.schema || !input.queries) refuse("A plugin gets its input from reylo run\n  To run it:\n    reylo run -- node <file>");
-  if (!isCompatibleVersion(String(input.version))) refuse(`This plugin uses reylo ${REYLO_VERSION}, and reylo ${input.version} ran it: install one version for both`);
+  if (!input?.schema || !input.queries) refuse("✗ A plugin gets its input from reylo run\n  Run it with:\n    reylo run -- node <file>");
+  if (!isCompatibleVersion(String(input.version))) refuse(`✗ This plugin uses reylo ${REYLO_VERSION}, and reylo ${input.version} ran it\n  Install one version for both`);
   return input as Analysis;
 }
 
