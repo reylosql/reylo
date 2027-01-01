@@ -23,6 +23,7 @@ selected_two_patterns.sql: none (ref: text(¬NUL)?) -> {  }
 selected_two_statements.sql: none (status: text(¬NUL)) -> {  }
 selected_unless.sql: none (status: text(¬NUL, 'open' | 'shipped' | 'lost'), id: int4) -> {  }
 updated_unless_same.sql: none (status: text(¬NUL, 'open' | 'shipped' | 'lost'), id: int4) -> {  }
+updated_unless_same_array.sql: none (tags: text(¬NUL, 'gift' | 'rush')[], id: int4) -> {  }
 values_beside_text.sql: none (status: text(¬NUL, 'open' | 'shipped' | 'lost')) -> {  }
 values_no_value.sql: many (status: unknown) -> {  } !! reylo3: The parameter :status is written to orders.status and closed.status, and no string passes all their checks: write each from a parameter of its own.
 values_none_but_null.sql: none (s: text(¬NUL)?) -> {  }
