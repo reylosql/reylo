@@ -196,8 +196,9 @@ function assemble(q: Statement, given: readonly Clause[]): Statement {
   // without regard to case, SQLite its ASCII letters alone, and SQLite renames the second.
   const names = new Set<string>();
   const seen = new Map<string, string>();
+  const fold = (name: string) => (dialect === "postgres" ? name : dialect === "sqlite" ? name.replace(/[A-Z]/g, (c) => c.toLowerCase()) : name.toLowerCase());
   for (const name of columnNames(query)) {
-    const folded = dialect === "postgres" ? name : dialect === "sqlite" ? name.replace(/[A-Z]/g, (c) => c.toLowerCase()) : name.toLowerCase();
+    const folded = fold(name);
     const first = seen.get(folded);
     if (first !== undefined) refuse(`${subject} over its columns by name, and it returns two named "${first}"${first === name ? "" : ` and "${name}"`}: name one with \`as\`.`);
     seen.set(folded, name);
@@ -345,7 +346,8 @@ function assemble(q: Statement, given: readonly Clause[]): Statement {
     // A statement with no parameters needs no marks of its own for the clauses' to hold.
     marks: query.marks === undefined && query.params.length ? undefined : marks,
     ...(readOnly && !filters.length && !sorts.length && { readOnly }),
-    composed: { base: query, clauses },
+    // SQLite names a column as its table does, but inside a query as the statement writes it, whose letters can differ in case.
+    composed: { base: query, clauses, ...(dialect === "sqlite" && !counting && { name: (name: string) => seen.get(fold(name)) ?? name }) },
   };
   if (!counting) return composed;
   // A count is one row of one number: none of the statement's columns, or what reads them.

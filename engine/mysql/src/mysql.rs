@@ -459,6 +459,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
         // What it does, by its first keywords and its tree.
         let capabilities = crate::capabilities::command(&rewritten.sql, dialect.options());
         return Some(Analysis {
+            foreign_key_writes: false,
             kind: Some(StatementKind::of(&kind)),
             comment: None,
             params,
@@ -643,7 +644,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
                 Some((shaped_ty, _)) if c.r#type == 245 => Type { label: Some("json".into()), ..crate::mysql_types::document(shaped_ty.clone()) },
                 Some(_) => ty,
                 None => match (documents.get(position).cloned().flatten(), proven.members.get(position).and_then(Option::as_ref)) {
-                    (Some(schema), _) if ty.is_json() && ty.schema().is_none() => Type { kind: Type::json_schema_of(schema).kind, ..ty },
+                    (Some(schema), _) if ty.is_json() && ty.schema().is_none() => ty.with_document(Some(&schema)),
                     // A member of such a column: what the schema holds there.
                     (_, Some(found)) => member_type(ty, found),
                     _ => ty,
@@ -707,8 +708,11 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
                 _ => ty,
             };
             let ty = if index.is_some_and(|i| by_null.contains(&i)) { Type::unknown() } else { ty };
+            // One written whole to a JSON column a CHECK holds to a JSON Schema takes the values it lets in.
+            let (stored, document) = typed.documents.get(name).filter(|_| ty.is_json()).cloned().unzip();
+            let ty = ty.with_document(document.flatten().as_ref());
             let identity = typed.identities.get(name).filter(|(_, family)| family.holds(ty.base())).map(|(key, _)| key.clone());
-            Param { identity, nullable: nullable.contains(name), comment: typed.comments.get(name).cloned(), ..Param::new(name.clone(), ty) }
+            Param { identity, nullable: nullable.contains(name), comment: typed.comments.get(name).cloned(), stored, ..Param::new(name.clone(), ty) }
         })
         .collect();
     let kind = kind(read.as_ref());
@@ -735,6 +739,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     let locks = read_does.as_ref().map(|read| read.locks);
     let rewritten = vectors_as_text(rewritten, &raw);
     let mut analysis = Analysis {
+        foreign_key_writes: false,
         kind,
         comment: None,
         params,
@@ -3799,10 +3804,10 @@ fn resolve(shape: &Shape, leaves: &Leaves, inside: bool) -> (Type, bool) {
 /// JSON Schema ([`member_found`]).
 #[derive(Debug, Clone)]
 struct Found {
-    /// The canonical schema of the values at its keys ([`crate::schema_type::at_steps`]).
+    /// The canonical schema of the values at its path ([`crate::schema_type::at_steps`]).
     schema: Value,
-    /// Whether it finds one for certain: the column is never NULL, and each key's object holds the
-    /// key. MySQL answers a member that is not there with SQL NULL, and a JSON null that is with JSON's
+    /// Whether it finds one for certain: the column is never NULL, each key's object holds the key,
+    /// and each index's array is that long. MySQL answers a member that is not there with SQL NULL, and a JSON null that is with JSON's
     /// null, or with the text `null` where the read unquotes.
     certain: bool,
     /// Whether the read unquotes what it finds.
@@ -3811,13 +3816,12 @@ struct Found {
 
 /// What a member read finds ([`Found`]), from its column's probe: `None` where no CHECK holds the
 /// column to a JSON Schema ([`documents`]). A key reads a member of an object alone, never an
-/// array's element.
+/// array's element, and an index an element only where the schema says an array is there.
 fn member_found(read: &crate::mysql_shape::Member, outcomes: &[Option<MysqlDescribe>], documents: &[Vec<Option<Value>>]) -> Option<Found> {
     let (probe, index) = read.column;
     let column = outcomes.get(probe)?.as_ref()?.columns.get(index)?;
     let schema = documents.get(probe)?.get(index)?.as_ref()?;
-    let steps: Vec<_> = read.keys.iter().cloned().map(crate::schema_type::JsonStep::Key).collect();
-    let (schema, found) = crate::schema_type::at_steps(schema, &steps, true, true)?;
+    let (schema, found) = crate::schema_type::at_steps(schema, &read.steps, true, true)?;
     Some(Found { schema, certain: found && column.flags & 1 != 0, text: read.text })
 }
 
@@ -3970,7 +3974,7 @@ fn documents(statement: Option<&Statement>, raw: &MysqlDescribe, host: &Host) ->
 
 /// The canonical schema of the values the CHECKs of `table` that call `json_schema_valid` on `column`,
 /// a JSON column, let into it ([`crate::schema_type`]).
-fn document(table: &crate::mysql_tables::Table, column: &crate::mysql_tables::Column) -> Option<Value> {
+pub(crate) fn document(table: &crate::mysql_tables::Table, column: &crate::mysql_tables::Column) -> Option<Value> {
     let checked = table.checks.iter().flat_map(|clause| check_documents(clause)).filter(|(name, _)| name.eq_ignore_ascii_case(&column.name));
     // A schema that names a key twice in one object narrows nothing: MySQL's validator reads the
     // first, and the engine's reading the last.

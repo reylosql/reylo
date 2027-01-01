@@ -42,7 +42,7 @@ rusqlite = { version = "0.43", features = ["bundled"], optional = true }
 serde_json = { version = "1", features = ["unbounded_depth"] }
 tokio = { version = "1", features = ["rt", "time"] }
 tokio-postgres = { version = "0.7", optional = true }
-# Postgres's rows as a stream, so that `reylo run` keeps only those it shows.
+# Postgres's rows as a stream, so that `reylo sql` keeps only those it shows.
 futures-util = { version = "0.3", default-features = false, optional = true }
 mysql_async = { version = "0.37", default-features = false, features = ["minimal-rust", "default-rustls-ring"], optional = true }
 tiberius = { workspace = true, features = ["tds73", "rustls"], optional = true }

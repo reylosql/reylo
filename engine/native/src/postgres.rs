@@ -320,19 +320,7 @@ impl Driven {
     /// plan stops the batch, and its error is the answer, in place of the plans.
     async fn explain(&self, statements: &[(&str, String, usize)], bounded: bool, witness: bool) -> Result<(Result<Vec<Value>, String>, Option<String>), HostError> {
         let client = &self.client;
-        // A name of its own each time, so that a statement a failed batch leaves on a pooled
-        // session never stops a later one from being prepared.
-        static PLANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
-        let base = format!("reylo_scans_{}_{}", std::process::id(), PLANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
-        let names: Vec<String> = (0..statements.len()).map(|k| format!("{base}_{k}")).collect();
-        let bound = if bounded { PLAN_LOCK_WAIT } else { "" };
-        let mut batch = format!("begin; {bound}set local enable_seqscan = off; set local enable_partition_pruning = off; set local plan_cache_mode = force_generic_plan;");
-        for ((sql, types, count), name) in statements.iter().zip(&names) {
-            let values = if *count == 0 { String::new() } else { format!("({})", vec!["null"; *count].join(", ")) };
-            // The statement's text ends on a line of its own, so a `--` comment at its end ends there.
-            batch.push_str(&format!(" prepare {name}{types} as {sql}\n; explain (verbose, format json, costs off) execute {name}{values}; deallocate {name};"));
-        }
-        batch.push_str(" rollback");
+        let PlanBatch { text: batch, names } = PlanBatch::new(statements, bounded, true);
         let asked = async { if bounded && witness { self.witness().await } else { None } };
         let (rows, witness) = both(client.simple_query(&batch), asked).await;
         let rows = match rows {
@@ -353,15 +341,48 @@ impl Driven {
                 };
             }
         };
-        let plans = rows
-            .iter()
-            .filter_map(|m| match m {
-                // `explain (format json)`'s answer, an array: the setting the batch opens with is a row too.
-                tokio_postgres::SimpleQueryMessage::Row(row) => row.get(0).and_then(|text| serde_json::from_str::<Value>(text).ok()).filter(Value::is_array),
-                _ => None,
-            })
-            .collect();
-        Ok((Ok(plans), witness))
+        Ok((Ok(plans_in(&rows).collect()), witness))
+    }
+
+    /// The plans of many statements, each its own batch ([`Driven::explain`]), sent without waiting on
+    /// the one before, so that a distant server is waited on once for them all. Behind each batch
+    /// goes a rollback of its own, which ends its transaction whether the server took the batch whole
+    /// or stopped at an error in it. None for a statement with no plan to read, and whether a lock
+    /// is why one has none; an error only where the session is gone.
+    async fn plans(&self, statements: &[(&str, usize)], bounded: bool) -> Result<(Vec<Option<Value>>, bool), HostError> {
+        let locked = std::cell::Cell::new(false);
+        let one = async |sql: &str, count: usize| {
+            let batch = PlanBatch::new(&[(sql, String::new(), count)], bounded, false);
+            let (rows, _) = both(self.client.simple_query(&batch.text), self.client.simple_query("rollback")).await;
+            match rows {
+                Ok(rows) => Ok(plans_in(&rows).next()),
+                Err(e) if self.client.is_closed() => Err(self.session_error(&e).unwrap_or_else(|| HostError::new(Kind::Ended, "the connection is closed"))),
+                Err(e) => {
+                    if e.code() == Some(&tokio_postgres::error::SqlState::LOCK_NOT_AVAILABLE) {
+                        locked.set(true);
+                    }
+                    // What the batch prepared before its error outlives its transaction.
+                    for name in &batch.names {
+                        let _ = self.client.simple_query(&format!("deallocate {name}")).await;
+                    }
+                    Ok(None)
+                }
+            }
+        };
+        let mut asked: Vec<_> = statements.iter().map(|&(sql, count)| Box::pin(one(sql, count))).collect();
+        let mut plans: Vec<Option<Result<Option<Value>, HostError>>> = statements.iter().map(|_| None).collect();
+        // Each is polled in turn, so the batches are sent in order.
+        std::future::poll_fn(|cx| {
+            for (asked, plan) in asked.iter_mut().zip(&mut plans).filter(|(_, plan)| plan.is_none()) {
+                if let std::task::Poll::Ready(answer) = std::future::Future::poll(asked.as_mut(), cx) {
+                    *plan = Some(answer);
+                }
+            }
+            if plans.iter().all(Option::is_some) { std::task::Poll::Ready(()) } else { std::task::Poll::Pending }
+        })
+        .await;
+        drop(asked);
+        Ok((plans.into_iter().flatten().collect::<Result<_, _>>()?, locked.get()))
     }
 
     /// The foreign keys whose checks the statement's `writes` run ([`KEYS_QUERY`]), its updates
@@ -395,6 +416,50 @@ impl Driven {
     fn session_error(&self, e: &tokio_postgres::Error) -> Option<HostError> {
         answers::session_error(e).or_else(|| self.client.is_closed().then(|| HostError::new(Kind::Lost, e.to_string()))).map(|e| self.met(e))
     }
+}
+
+/// How many plans are asked for at once, each of which may wait a second on a lock.
+const PLANS_TOGETHER: usize = 32;
+
+/// Each statement's reads ([`Connection::reads`]), and whether a lock left some out.
+#[doc(hidden)]
+pub type Reads = (Vec<Option<Vec<reylo_engine_core::types::TableRead>>>, bool);
+
+/// One batch that plans statements ([`Driven::explain`]), and the name it prepares each under.
+struct PlanBatch {
+    text: String,
+    names: Vec<String>,
+}
+
+impl PlanBatch {
+    /// `closed` where the batch ends its transaction itself.
+    fn new(statements: &[(&str, String, usize)], bounded: bool, closed: bool) -> PlanBatch {
+        // A name of its own each time, so that a statement a failed batch leaves on a pooled
+        // session never stops a later one from being prepared.
+        static PLANS: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+        let base = format!("reylo_scans_{}_{}", std::process::id(), PLANS.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
+        let names: Vec<String> = (0..statements.len()).map(|k| format!("{base}_{k}")).collect();
+        let bound = if bounded { PLAN_LOCK_WAIT } else { "" };
+        let mut text = format!("begin; {bound}set local enable_seqscan = off; set local enable_partition_pruning = off; set local plan_cache_mode = force_generic_plan;");
+        for ((sql, types, count), name) in statements.iter().zip(&names) {
+            let values = if *count == 0 { String::new() } else { format!("({})", vec!["null"; *count].join(", ")) };
+            // The statement's text ends on a line of its own, so a `--` comment at its end ends there.
+            text.push_str(&format!(" prepare {name}{types} as {sql}\n; explain (verbose, format json, costs off) execute {name}{values}; deallocate {name};"));
+        }
+        if closed {
+            text.push_str(" rollback");
+        }
+        PlanBatch { text, names }
+    }
+}
+
+/// The plans in a batch's answer: `explain (format json)`'s, each an array, where the setting the
+/// batch opens with is a row too.
+fn plans_in(rows: &[tokio_postgres::SimpleQueryMessage]) -> impl Iterator<Item = Value> + '_ {
+    rows.iter().filter_map(|m| match m {
+        tokio_postgres::SimpleQueryMessage::Row(row) => row.get(0).and_then(|text| serde_json::from_str::<Value>(text).ok()).filter(Value::is_array),
+        _ => None,
+    })
 }
 
 /// A statement's plan, as [`Driven::plan`] reads it.
@@ -565,6 +630,39 @@ impl Connection {
             });
         }
         out
+    }
+
+    /// Each read the plan of each statement makes ([`crate::reads`]), the plans asked for together
+    /// ([`Driven::plans`]) and the catalog of every relation they read once; none for a statement
+    /// whose plan the server didn't give, and whether a table another session holds locked is why.
+    /// Each plan of such a table waits out its lock's bound, so the ones after are not asked for.
+    async fn reads(&mut self, statements: &[(&str, &Analysis)]) -> Result<Reads, Value> {
+        let bounded = self.setup.is_some();
+        let texts: Vec<(&str, usize)> = statements.iter().map(|(_, analysis)| (analysis.rewritten.sql.as_str(), analysis.rewritten.order.len())).collect();
+        let (mut plans, mut locked) = (Vec::with_capacity(texts.len()), false);
+        for texts in texts.chunks(PLANS_TOGETHER) {
+            let (some, met) = self.round(async |client, _, _| client.plans(texts, bounded).await.map_err(ReplayError::Host)).await?;
+            plans.extend(some);
+            locked = met;
+            if locked {
+                break;
+            }
+        }
+        plans.resize(statements.len(), None);
+        let mut relations = Vec::new();
+        for relation in plans.iter().flatten().flat_map(crate::scans::postgres_relations) {
+            if !relations.contains(&relation) {
+                relations.push(relation);
+            }
+        }
+        let catalog = if relations.is_empty() { Ok(Default::default()) } else { self.round(async |client, _, _| client.plan_catalog(&relations).await.map_err(ReplayError::Host)).await? };
+        let Ok(catalog) = catalog else { return Ok((statements.iter().map(|_| None).collect(), locked)) };
+        let reads = plans
+            .iter()
+            .zip(statements)
+            .map(|(plan, (sql, analysis))| crate::reads::postgres(plan.as_ref()?, &crate::scans::placeholders(sql, &analysis.rewritten), &catalog.plan))
+            .collect();
+        Ok((reads, locked))
     }
 
     /// Adds to `planned` each table the foreign keys' checks that the statement analyzed as
@@ -1204,6 +1302,12 @@ impl Session {
     #[doc(hidden)]
     pub async fn scans_known(&mut self, sql: &str, analysis: &Analysis, known: &mut Known) -> Result<crate::scans::Planned, Failure> {
         self.report(sql, analysis, Some(known), Scope::Statement).await.map(Report::into_plan)
+    }
+
+    /// Each read the plan of each statement makes ([`Connection::reads`]). Internal to the CLI.
+    #[doc(hidden)]
+    pub async fn reads(&mut self, statements: &[(&str, &Analysis)]) -> Result<Reads, Failure> {
+        self.connection.reads(statements).await.map_err(|answer| Failure::of(&answer))
     }
 
     /// The CLI also plans the checks made by the statement's foreign key triggers.

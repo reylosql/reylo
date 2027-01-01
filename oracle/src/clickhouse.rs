@@ -144,7 +144,7 @@ pub fn mutate(case: &Path, server: &mut Server, timeout_ms: u64, mutations: &[(u
             let sql = fs::read_to_string(case.join(&m.file)).map_err(|e| format!("{}: {e}", m.file))?;
             let analysis = answers::analyze(&states[0], &sql, &mut AnswerCache::default()).map_err(|e| format!("{}: {e}", m.file))?;
             reads.extend(read_back_of(case, &m.file).map(|read| (m.label(*n), read)));
-            analyzed.push((m.label(*n), sql, m.apply(serde_json::to_value(&analysis).map_err(|e| e.to_string())?)?));
+            analyzed.push((m.label(*n), sql, m.apply(crate::wire(&analysis)?)?));
         }
         Ok(check(&states, &analyzed, &reads, timeout_ms))
     })();
@@ -165,7 +165,7 @@ pub fn run(case: &Path, server: &mut Server, keep: bool, timeout_ms: u64, given:
             Some(answer) => answer.clone(),
             None => {
                 let analysis = answers::analyze(&states[0], &sql, &mut AnswerCache::default()).map_err(|e| format!("{file}: {e}"))?;
-                serde_json::to_value(&analysis).map_err(|e| e.to_string())?
+                crate::wire(&analysis)?
             }
         };
         lines.push(format!("{file}: {}", crate::line(&lasting(&analysis))));

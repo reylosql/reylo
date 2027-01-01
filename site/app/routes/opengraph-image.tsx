@@ -1,24 +1,25 @@
 // The link preview reylo.dev shows on X, Slack, Discord, LinkedIn and the rest, written to
 // build/client/opengraph-image.png at build time: the page links it as og:image, and as X's image
-// too, with a hash of this file's text in its URL (app/routes/home.tsx). The card is drawn here
-// rather than in a module this file imports, so that a change to the card changes the URL and the
-// caches of X and Slack fetch the new card.
+// too, with a hash of this file's text and the intro's code in its URL (lib/og.server.ts). The card is
+// drawn here rather than in a module this file imports, so that a change to the card changes the URL
+// and the caches of X and Slack fetch the new card.
 //
-// The wordmark, the subheader's claim, and the opening example with the type of `author` in a
-// popup, as the page shows it on hover. Drawn by @vercel/og's ImageResponse (Satori), in the site's
-// dark theme: Geist and Geist Mono (assets/fonts, SIL Open Font License) on the dark page's
-// colours, with the code in the page's GitHub Dark colours. Satori lays out flex boxes only, so
-// every element with more than one child is a flex box. A card drawn entirely as a code block, with
-// the type on five lines at the code's size, replaced this one for an hour on 2026-10-20, and
-// this one came back.
+// The wordmark, the subheader's claim, and the opening example, whose code is the intro's own
+// (lib/home-examples.ts), with the type of `author` in a popup, as the page shows it on hover. Drawn
+// by @vercel/og's ImageResponse (Satori), in the site's dark theme: Geist and Geist Mono
+// (assets/fonts, SIL Open Font License) on the dark page's colours, with the code in the page's
+// GitHub Dark colours. Satori lays out flex boxes only, so every element with more than one child is a
+// flex box. A card drawn entirely as a code block, with the type on five lines at the code's size,
+// replaced this one for an hour on 2026-10-20, and this one came back.
 import { readFile } from 'node:fs/promises';
 import { join } from 'node:path';
 import type { CSSProperties, ReactNode } from 'react';
+import data from 'virtual:home-examples';
 import { wordmark } from '@/components/wordmark';
 
 import { ogSize } from '@/lib/og';
 
-// The dark theme of app/global.css, and Shiki's GitHub Dark for the code.
+// The dark theme of app/global.css, and Shiki's GitHub Dark for the type.
 const color = {
   page: '#0e0e0e',
   surface: '#161616',
@@ -29,23 +30,30 @@ const color = {
   yellow: '#ffd84a',
   pill: 'rgba(255, 216, 74, 0.14)',
   keyword: '#f97583',
-  string: '#9ecbff',
-  function: '#b392f0',
   constant: '#79b8ff',
   plain: '#e1e4e8',
   property: '#ffab70',
 };
 
-type Token = [text: string, color: keyof typeof color, hovered?: true];
+type Token = [text: string, color: string, hovered?: true];
 
-const example: Token[][] = [
-  [['import', 'keyword'], [' getAuthor ', 'plain'], ['from', 'keyword'], [' "./get_author.sql"', 'string'], [';', 'plain']],
-  [['const', 'keyword'], [' ', 'plain'], ['author', 'constant', true], [' = ', 'keyword'], ['await', 'keyword'], [' getAuthor.', 'plain'], ['run', 'function'], ['(db, { id: ', 'plain'], ['1', 'constant'], [' });', 'plain']],
-];
+/**
+ * The two lines of the intro's main.ts that name the query, its import and its call, `author`
+ * underlined. The card has room for two, the popup's under the second.
+ */
+function introExample(): Token[][] {
+  const lines = data.intro.ts.filter((line) => line.some(([text]) => /\bgetAuthor\b/.test(text)));
+  const text = lines.map((line) => line.map(([t]) => t).join(''));
+  if (text.length !== 2 || !text[1]!.startsWith('const author = ') || text.some((t) => t.length > COLUMNS)) {
+    throw new Error(`app/routes/opengraph-image.tsx: the link preview has room for the intro's import of getAuthor and a call that starts \`const author = \`, each at most ${COLUMNS} characters, not:\n${text.join('\n')}`);
+  }
+  return lines.map((line) => line.map(([t, , dark]) => (t === 'author' ? [t, dark, true] : [t, dark])));
+}
 
-// The type the page's popup shows for `author` (site/lib/sql-modules.json), on one line.
+const { keyword, constant, plain, property } = color;
+// The type of `author` on one line: its `id`, `Id<number, …>` in the page's popup, is written as the number it is.
 const authorType: Token[][] = [
-  [['const', 'keyword'], [' author', 'constant'], [': { ', 'plain'], ['id', 'property'], [': ', 'plain'], ['number', 'constant'], ['; ', 'plain'], ['name', 'property'], [': ', 'plain'], ['string', 'constant'], ['; ', 'plain'], ['post_count', 'property'], [': ', 'plain'], ['number', 'constant'], [' } | ', 'plain'], ['null', 'constant']],
+  [['const', keyword], [' author', constant], [': { ', plain], ['id', property], [': ', plain], ['number', constant], ['; ', plain], ['name', property], [': ', plain], ['string', constant], ['; ', plain], ['post_count', property], [': ', plain], ['number', constant], [' } | ', plain], ['null', constant]],
 ];
 
 // Sizes, in pixels of the 1200 × 630 image.
@@ -53,6 +61,9 @@ const PAD = 64;
 const CODE = 27;
 const POPUP = 22;
 const HEADLINE = 66;
+/** The code box's space inside its border, and the characters a line of code has room for in it: Geist Mono's are 0.6 of its size wide. */
+const BOX = { x: 28, y: 22 };
+const COLUMNS = Math.floor((ogSize.width - 2 * (PAD + BOX.x)) / (CODE * 0.6));
 
 function Code({ lines, size }: { lines: Token[][]; size: number }) {
   return (
@@ -60,7 +71,7 @@ function Code({ lines, size }: { lines: Token[][]; size: number }) {
       {lines.map((line, i) => (
         <div key={i} style={{ display: 'flex', whiteSpace: 'pre' }}>
           {line.map(([text, ink, hovered], j) => (
-            <span key={j} style={{ color: color[ink], ...(hovered ? { borderBottom: `3px solid ${color.yellow}` } : {}) }}>
+            <span key={j} style={{ color: ink, ...(hovered ? { borderBottom: `3px solid ${color.yellow}` } : {}) }}>
               {text}
             </span>
           ))}
@@ -84,8 +95,6 @@ function HeadlineLine({ text }: { text: string }) {
 }
 
 function Card(): ReactNode {
-  const codeLeft = 28;
-  const codeTop = 22;
   return (
     <div style={{ width: '100%', height: '100%', display: 'flex', flexDirection: 'column', padding: `60px ${PAD}px 0`, background: color.page, fontFamily: 'Geist' }}>
       <div style={{ display: 'flex', alignItems: 'center', justifyContent: 'space-between' }}>
@@ -100,15 +109,15 @@ function Card(): ReactNode {
         <HeadlineLine text="fully typed" />
       </div>
       <div style={{ display: 'flex', flexDirection: 'column', position: 'relative', marginTop: 52 }}>
-        <div style={{ display: 'flex', padding: `${codeTop}px ${codeLeft}px`, background: color.surface, border: `1.5px solid ${color.border}`, borderRadius: 16 }}>
-          <Code lines={example} size={CODE} />
+        <div style={{ display: 'flex', padding: `${BOX.y}px ${BOX.x}px`, background: color.surface, border: `1.5px solid ${color.border}`, borderRadius: 16 }}>
+          <Code lines={introExample()} size={CODE} />
         </div>
         {/* Under `author`, which starts six characters into its line, as the page's popup opens. */}
         <div
           style={{
             position: 'absolute',
-            left: codeLeft + CODE * 0.6 * 6 - 22,
-            top: codeTop * 2 + CODE * 1.6 * 2 + 6,
+            left: BOX.x + CODE * 0.6 * 6 - 22,
+            top: BOX.y * 2 + CODE * 1.6 * 2 + 6,
             display: 'flex',
             padding: '12px 22px',
             background: color.popup,

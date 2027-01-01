@@ -7,7 +7,7 @@
 //! driver `bind` metadata on every query), writes its own files directly, and replies with one
 //! JSON-RPC 2.0 response line.
 
-use crate::analyze::{check, failed_at, Session};
+use crate::analyze::{Database, Input, Session, Target as Statements};
 use crate::problems;
 use reylo_engine::project::{self, Project};
 use reylo_engine_core::config::BUILTIN_GENERATORS;
@@ -55,6 +55,11 @@ pub struct QueryEntry {
     pub text: QueryText,
     /// How a database driver binds parameter values for `descriptor.sql`.
     pub bind: QueryBind,
+    /// Whether the run time writes the statement again for each call, as a MySQL `::row` or `::rows`
+    /// insert that leaves out the columns a call leaves out: `text` and `bind` are then those of a
+    /// call that gives every one.
+    #[serde(skip_serializing_if = "is_false")]
+    pub dynamic: bool,
     /// MySQL only: session quoting flags required for `text.slots` to match placeholders.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub sql_mode: Option<MysqlSqlMode>,
@@ -134,7 +139,7 @@ pub fn run(selected_names: &[String], paths: &[String], url: Option<String>, adh
             match project.config.generators.get(name.as_str()) {
                 Some(cmd) => out.push(Target { name: Some(name.as_str()), command: cmd, work_dir: &project.root }),
                 None if BUILTIN_GENERATORS.contains(&name.as_str()) => {
-                    eprintln!("reylo generate: -g {name} is now its own command, reylo generate:{name}, or a `generators:` entry whose command is [reylo, generate:{name}, ...] (reylo generate:{name} --help)");
+                    eprintln!("reylo generate: -g {name} is now its own command, reylo generate:{name}, or a script whose command is [reylo, generate:{name}, ...] (reylo generate:{name} --help)");
                     return 2;
                 }
                 None if name == "go" => {
@@ -142,6 +147,10 @@ pub fn run(selected_names: &[String], paths: &[String], url: Option<String>, adh
                     return 2;
                 }
                 None => {
+                    if project.config.scripts.contains_key(name.as_str()) {
+                        eprintln!("reylo generate: {name} is under `scripts:`, which reylo run runs: reylo run {name}");
+                        return 2;
+                    }
                     let names = available_generators(&project);
                     eprintln!("reylo generate: no generator {name}: use {names} (reylo generate --help)");
                     return 2;
@@ -174,7 +183,7 @@ pub fn run(selected_names: &[String], paths: &[String], url: Option<String>, adh
                 .as_deref()
                 .map(|p| shown(&cwd, p))
                 .unwrap_or_else(|| ".reylo.yaml".to_string());
-            eprintln!("reylo generate: no generators configured under `generators:` in {file}; run {}, or pass -- <command> (reylo generate --help)", builtins("or"));
+            eprintln!("reylo generate: no generators configured under `generators:` in {file}; run {}, or your own scripts with reylo run (reylo run --help)", builtins("or"));
             return 2;
         }
         project
@@ -220,8 +229,21 @@ pub fn run(selected_names: &[String], paths: &[String], url: Option<String>, adh
             return 2;
         }
     };
+    match adhoc_cmd {
+        Some(_) => now_run("To run the command:", "-- <command>", url.is_some()),
+        None => now_run("To run a generator, move it to `scripts:` in .reylo.yaml, then:", "<name>", url.is_some()),
+    }
     let rt = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
     rt.block_on(run_all(&project, &cwd, &env, url, paths, &selected, builtin_url.as_deref()))
+}
+
+/// Says that `reylo generate` is `reylo run` now, and what to run in its place.
+fn now_run(lead: &str, what: &str, at_url: bool) {
+    let on = |style, text: &str| Stream::Stderr.paint(style, text);
+    let command = format!("reylo run {}{what}", if at_url { "--url <url> " } else { "" });
+    eprintln!("{} This command has a new name, and a later version removes this one", on("yellow", "!"));
+    eprintln!("  {}\n    {}", on("dim", lead), on("cyan", &command));
+    eprintln!("  {}\n    {}", on("dim", "What a generator reads changes with it:"), on("cyan", "https://reylo.dev/docs/codegen#reylo-generate"));
 }
 
 fn available_generators(project: &Project) -> String {
@@ -355,18 +377,6 @@ pub(crate) fn build_query_text_and_bind(dialect: Dialect, analysis: &Analysis, d
     Ok((QueryText { strings, slots }, bind))
 }
 
-async fn open_session(project: &Project, dialect: Dialect, url: &str, given: bool, base: &Path) -> Result<Session, String> {
-    match Session::open(dialect, url, base, &project.package).await {
-        Ok(session) => Ok(session),
-        Err(Failure::Refused(_)) if !given && project.url_runs_command() => match project.analysis_url() {
-            Ok(Some((fresh, _))) => Session::open(dialect, &fresh, base, &project.package).await.map_err(|f| f.to_string()),
-            Ok(None) => Err(project.missing_url()),
-            Err(message) => Err(message),
-        },
-        Err(failure) => Err(failure.to_string()),
-    }
-}
-
 async fn read_schema(session: &mut Session) -> Result<SchemaDescriptor, Failure> {
     match session {
         Session::Postgres(s) => schema::read_postgres(s).await,
@@ -381,14 +391,12 @@ async fn read_schema(session: &mut Session) -> Result<SchemaDescriptor, Failure>
 /// first of them runs, from the database and files it names; if any of that fails, it is reported once
 /// and every JSON-RPC generator is skipped, while each built-in, which reads its own, still runs.
 async fn run_all(project: &Project, cwd: &Path, env: &HashMap<String, String>, url: Option<String>, paths: &[String], selected: &[Target<'_>], builtin_url: Option<&str>) -> i32 {
-    let scoped = !paths.is_empty();
     // Each selected generator runs in order: a built-in as its own command, every other over one-shot
     // NDJSON JSON-RPC 2.0 on stdio, with the analysis made when the first of those runs.
     let child_env = project.resolved_env();
-    let root_str = project.root.to_string_lossy().into_owned();
     // The highest of the generators' codes: 2, a database that can't be reached, says more than 1.
     let mut code = 0;
-    let mut prepared: Option<Result<(DialectVersion, Vec<QueryEntry>, SchemaDescriptor), i32>> = None;
+    let mut prepared: Option<Result<Prepared, i32>> = None;
     for target in selected {
         if builtin(target.command).is_some() {
             code = code.max(match run_builtin(target, builtin_url, project.file.as_deref()) {
@@ -398,20 +406,10 @@ async fn run_all(project: &Project, cwd: &Path, env: &HashMap<String, String>, u
             continue;
         }
         if prepared.is_none() {
-            prepared = Some(match locate(project, cwd, env, url.clone(), paths) {
-                Ok((dialect, url, given, base, sql_paths)) => prepare(project, dialect, &url, given, &base, &sql_paths, scoped).await,
-                Err(code) => Err(code),
-            });
+            prepared = Some(prepare("reylo generate", project, cwd, env, url.clone(), paths).await);
         }
-        let Some(Ok((dialect_version, queries, schema))) = &prepared else { continue };
-        let params = GenerateParams {
-            version: env!("CARGO_PKG_VERSION"),
-            dialect: dialect_version,
-            root: root_str.clone(),
-            scoped,
-            schema,
-            queries,
-        };
+        let Some(Ok(analysis)) = &prepared else { continue };
+        let params = analysis.params(project);
         let label = target.name.unwrap_or_else(|| {
             target
                 .command
@@ -459,39 +457,44 @@ async fn run_all(project: &Project, cwd: &Path, env: &HashMap<String, String>, u
     }
 }
 
-/// Where the JSON-RPC generators' analysis reads from: the database, its dialect, whether `--url`
-/// named it, the directory a relative path in it is read from, and the `.sql` files; or the exit code
-/// of the failure, which is already reported.
-fn locate(project: &Project, cwd: &Path, env: &HashMap<String, String>, url: Option<String>, paths: &[String]) -> Result<(Dialect, String, bool, PathBuf, Vec<PathBuf>), i32> {
-    // Resolve the database URL and dialect.
-    let given = url.is_some();
-    let (url, source) = match url.map(|u| Ok(Some((u, "--url".to_string())))).unwrap_or_else(|| project.analysis_url()) {
-        Ok(Some((u, s))) if !u.is_empty() => (u, s),
-        Ok(_) => {
-            eprintln!("reylo generate: {}", project.missing_url());
-            return Err(2);
-        }
-        Err(message) => {
-            eprintln!("reylo generate: {message}");
-            return Err(2);
-        }
-    };
-    let Some(dialect) = project::dialect_of(&url) else {
-        eprintln!("reylo generate: Cannot tell the database from the URL ({source}): reylo reads postgres://, postgresql://, mysql://, sqlserver://, file: and sqlite: URLs, SQL Server's ADO.NET connection strings (Server=…;Database=…), and for ClickHouse clickhouse+http:// or clickhouse+https://.");
-        return Err(2);
-    };
-    let base = if given { cwd.to_path_buf() } else { project.root.clone() };
-    if dialect == Dialect::Sqlite {
-        if let Err(why) = project::sqlite_path(&url, &base) {
-            eprintln!("reylo generate: Cannot read the SQLite URL {url} ({source}): {why}.");
-            return Err(2);
+/// What a run's commands are handed: the database, every query, and the schema.
+pub(crate) struct Prepared {
+    pub dialect: DialectVersion,
+    pub queries: Vec<QueryEntry>,
+    pub schema: SchemaDescriptor,
+    pub scoped: bool,
+}
+
+impl Prepared {
+    pub fn params(&self, project: &Project) -> GenerateParams<'_> {
+        GenerateParams {
+            version: env!("CARGO_PKG_VERSION"),
+            dialect: &self.dialect,
+            root: project.root.to_string_lossy().into_owned(),
+            scoped: self.scoped,
+            schema: &self.schema,
+            queries: &self.queries,
         }
     }
+}
+
+/// The statements the analysis is made of, and their database: the `.sql` files the paths name, else
+/// each a search of the project finds; or the exit code of the failure, which is already reported
+/// under `command`, the command that ran.
+fn locate(command: &str, project: &Project, cwd: &Path, env: &HashMap<String, String>, url: Option<String>, paths: &[String]) -> Result<Statements, i32> {
+    let given = url.is_some();
+    let failed = |message: String| {
+        eprintln!("{command}: {message}");
+        2
+    };
+    // The run's own project, read again as the database's.
+    let own = Project::resolve(cwd, env.clone()).map_err(failed)?;
+    let database = Database::of(own, url, cwd).map_err(failed)?;
 
     // Gather `.sql` files: either explicitly scoped via CLI args, or discovered under `project.root`
     // (a search, which leaves out the project's Reylo directory and build and dependency folders).
     let scoped = !paths.is_empty();
-    let sql_paths = match discover_queries(project, cwd, paths) {
+    let mut sql_paths = match discover_queries(project, cwd, paths) {
         Ok(list) => list,
         Err(errors) => {
             for line in errors {
@@ -502,56 +505,86 @@ fn locate(project: &Project, cwd: &Path, env: &HashMap<String, String>, url: Opt
     };
     // A path named outright that belongs to another project is refused, unless --url names the
     // database; a search leaves the files of other projects below this one's root out.
-    let mut sql_paths = sql_paths;
     if scoped && !given {
         for path in &sql_paths {
             if let Some(other) = path.parent().and_then(|dir| other_project(project, dir, cwd, env)) {
-                eprintln!("reylo generate: {} belongs to a different project ({}); run reylo generate from that package or pass --url", shown(cwd, path), shown(cwd, &other));
-                return Err(2);
+                return Err(failed(format!("{} belongs to a different project ({}); run {command} from that package or pass --url", shown(cwd, path), shown(cwd, &other))));
             }
         }
     } else if !scoped {
         sql_paths.retain(|path| path.parent().is_none_or(|dir| other_project(project, dir, cwd, env).is_none()));
     }
 
-    Ok((dialect, url, given, base, sql_paths))
+    let mut inputs = Vec::with_capacity(sql_paths.len());
+    let mut unread = false;
+    for path in sql_paths {
+        let file = shown(&project.root, &path);
+        match std::fs::read_to_string(&path) {
+            Ok(sql) => inputs.push(Input { file: Some(file), path: Some(path), sql, database: 0 }),
+            Err(e) => {
+                eprintln!("{} cannot read {file}: {e}", Stream::Stderr.paint("bold red", "✗"));
+                unread = true;
+            }
+        }
+    }
+    if unread {
+        return Err(1);
+    }
+    // Sort deterministically by normalized forward-slash `file` path across all platforms.
+    inputs.sort_by(|a, b| a.file.cmp(&b.file));
+    Ok(Statements::of_one(database, inputs, cwd.to_path_buf()))
 }
 
-/// The analysis the JSON-RPC generators share: every query, and the schema; or the exit code of the
-/// failure, which is already reported.
-async fn prepare(project: &Project, dialect: Dialect, url: &str, given: bool, base: &Path, sql_paths: &[PathBuf], scoped: bool) -> Result<(DialectVersion, Vec<QueryEntry>, SchemaDescriptor), i32> {
-    let mut session = match open_session(project, dialect, url, given, base).await {
-        Ok(session) => session,
-        Err(message) => {
-            eprintln!("reylo generate: {message}");
-            return Err(2);
-        }
+/// The analysis a run's commands share, every query and the schema; or the exit code of the failure,
+/// which is already reported under `command`, the command that ran.
+pub(crate) async fn prepare(command: &str, project: &Project, cwd: &Path, env: &HashMap<String, String>, url: Option<String>, paths: &[String]) -> Result<Prepared, i32> {
+    let scoped = !paths.is_empty();
+    let mut target = locate(command, project, cwd, env, url, paths)?;
+    let failed = |message: String| {
+        eprintln!("{command}: {message}");
+        2
     };
+    let database = &target.databases[0];
+    let dialect = database.dialect;
+    let cache = database.project.home().map_err(failed)?.join(".cache");
+    let mut session = database.open().await.map_err(failed)?;
+    let version = DialectVersion { name: dialect.name().to_string(), version: session.version().to_string() };
 
-    let dialect_version = DialectVersion { name: dialect.name().to_string(), version: session.version().to_string() };
-
-    // 1. Analyze every query first; abort before invoking generators if any query fails.
-    let mut queries = Vec::with_capacity(sql_paths.len());
+    // 1. Read every query, then the schema once for every command, all under one state of it: a
+    // migration that lands between the two would hand a command queries and tables that disagree.
+    // On MySQL and ClickHouse the fingerprint takes in every database the account sees, so that it
+    // moves with another project's too: a reading that comes out as the one before it stands.
+    let mut attempt = 0;
+    let mut before: Option<(Vec<StatementDescriptor>, Option<SchemaDescriptor>)> = None;
+    let (read, mut schema) = loop {
+        let mut reading = crate::kept::read(&mut session, &mut target, &cache, &version).await.map_err(|(at, failure)| failed(match target.inputs.get(at) {
+            Some(input) => crate::analyze::failed(input, &failure),
+            None => failure.to_string(),
+        }))?;
+        // None of the commands starts if any query has an error, so none reads the schema.
+        let mut schema = None;
+        if reading.reads.iter().all(|(descriptor, _)| descriptor.diagnostics.is_empty()) {
+            schema = Some(read_schema(&mut session).await.map_err(|failure| failed(format!("cannot read database schema: {failure}")))?);
+        }
+        if reading.stands(&mut session, dialect).await.map_err(|failure| failed(failure.to_string()))? {
+            break (reading.reads, schema);
+        }
+        let now = (reading.reads.iter().map(|(descriptor, _)| descriptor.clone()).collect(), schema);
+        if before.as_ref() == Some(&now) {
+            break (reading.reads, now.1);
+        }
+        before = Some(now);
+        attempt += 1;
+        if attempt == crate::generate::ANALYSES {
+            return Err(failed("The database's schema kept changing while Reylo read it: run this again once the change is done".into()));
+        }
+        session.forget();
+    };
+    let mut queries = Vec::with_capacity(read.len());
     let mut has_errors = false;
     let mut reported = problems::Report::new(Stream::Stderr);
-    for path in sql_paths {
-        let rel = shown(&project.root, path);
-        let raw = match std::fs::read_to_string(path) {
-            Ok(text) => text,
-            Err(e) => {
-                reported.line(&format!("{} cannot read {rel}: {e}", Stream::Stderr.paint("bold red", "✗")));
-                has_errors = true;
-                continue;
-            }
-        };
-        // A statement's diagnostics are those `reylo analyze` reports, with its untyped parameters.
-        let (descriptor, analysis) = match check(&mut session, &raw, &dialect_version, dialect, project).await {
-            Ok(pair) => pair,
-            Err(failure) => {
-                eprintln!("reylo generate: {}", failed_at(Some(&rel), &failure));
-                return Err(2);
-            }
-        };
+    for (input, (descriptor, analysis)) in target.inputs.drain(..).zip(read) {
+        let (rel, raw) = (input.file.unwrap_or_default(), input.sql);
         if !descriptor.diagnostics.is_empty() {
             reported.problems(Some(&rel), &raw, problems::errors(&raw, &descriptor.diagnostics));
             has_errors = true;
@@ -560,7 +593,9 @@ async fn prepare(project: &Project, dialect: Dialect, url: &str, given: bool, ba
         let Some(analysis) = analysis else {
             continue;
         };
-        if has_dynamic_mysql_rows_insert(dialect, &analysis) {
+        let dynamic = has_dynamic_mysql_rows_insert(dialect, &analysis);
+        // A generator that knows only `reylo generate`'s request would write it as one that isn't.
+        if dynamic && command == "reylo generate" {
             reported.line(&format!("{} {rel}: MySQL ::row/::rows insert with optional columns rewrites its SQL per call and cannot be emitted as one static query for custom generators", Stream::Stderr.paint("bold red", "✗")));
             has_errors = true;
             continue;
@@ -574,27 +609,20 @@ async fn prepare(project: &Project, dialect: Dialect, url: &str, given: bool, ba
             }
         };
         let sql_mode = analysis.sql_mode.map(|m| MysqlSqlMode { backslash_escapes: m.backslash_escapes, ansi_quotes: m.ansi_quotes });
-        queries.push(QueryEntry { file: rel, raw, descriptor, text, bind, sql_mode });
+        queries.push(QueryEntry { file: rel, raw, descriptor, text, bind, dynamic, sql_mode });
     }
     if has_errors {
-        if !scoped {
-            reported.line("hint: pass paths or a glob to scope queries, as `reylo generate 'src/queries/**/*.sql'`");
+        // A run of named scripts takes no paths.
+        match command {
+            "reylo run" => {}
+            _ if scoped => {}
+            _ => reported.line(&format!("hint: pass paths or a glob to scope queries, as `{command} 'src/queries/**/*.sql'`")),
         }
         return Err(1);
     }
-    // Sort deterministically by normalized forward-slash `file` path across all platforms.
-    queries.sort_by(|a, b| a.file.cmp(&b.file));
 
-    // 2. Introspect the schema once and share it across every generator.
-    let schema = match read_schema(&mut session).await {
-        Ok(schema) => schema,
-        Err(failure) => {
-            eprintln!("reylo generate: cannot read database schema: {failure}");
-            return Err(2);
-        }
-    };
-
-    Ok((dialect_version, queries, schema))
+    let schema = schema.take().expect("read where no query has an error");
+    Ok(Prepared { dialect: version, queries, schema, scoped })
 }
 
 /// Whether a MySQL statement uses a `::row` or `::rows` insert parameter with at least one
@@ -648,19 +676,13 @@ fn discover_queries(project: &Project, cwd: &Path, paths: &[String]) -> Result<V
 }
 
 /// Builds a `Command` for `(program, args)`. On Windows, resolves `.cmd`/`.bat` shims (such as
-/// `npx`, `pnpm`, `yarn`, or `node_modules/.bin/*`) via `PATH` + `PATHEXT` and runs them through
-/// `cmd.exe /d /c`.
-fn build_command(program: &str, args: &[String], work_dir: &Path, project_root: &Path, env: &HashMap<String, String>) -> Command {
+/// `npx`, `pnpm`, `yarn`, or `node_modules/.bin/*`) via `PATH` + `PATHEXT`.
+pub(crate) fn build_command(program: &str, args: &[String], work_dir: &Path, project_root: &Path, env: &HashMap<String, String>) -> Command {
     #[cfg(windows)]
     {
         if let Some(resolved) = resolve_windows_program(program, work_dir, env) {
-            let ext = resolved.extension().and_then(|e| e.to_str()).unwrap_or_default().to_ascii_lowercase();
-            if ext == "cmd" || ext == "bat" {
-                let mut cmd = Command::new("cmd.exe");
-                cmd.arg("/d").arg("/c").arg(&resolved).args(args);
-                cmd.current_dir(work_dir).envs(env).env("REYLO_PROJECT_ROOT", project_root);
-                return cmd;
-            }
+            // A batch file is run through cmd.exe by the standard library, which writes each argument so
+            // that cmd.exe reads it whole, or refuses one it can't.
             let mut cmd = Command::new(resolved);
             cmd.args(args).current_dir(work_dir).envs(env).env("REYLO_PROJECT_ROOT", project_root);
             return cmd;

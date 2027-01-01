@@ -69,6 +69,11 @@
     {"id": "k65", "note": "root openapi 3.0.0, anyOf that refuses (kept in 3.0)", "schema": {"openapi": "3.0.0", "anyOf": [{"type": "string"}]}, "instance": 1},
     {"id": "k66", "note": "root openapi 3.0.0, readOnly and required", "schema": {"openapi": "3.0.0", "properties": {"a": {"readOnly": true}}, "required": ["a"]}, "instance": {}},
     {"id": "k67", "note": "$ref not a string", "schema": {"$ref": 5, "type": "string"}, "instance": 1},
-    {"id": "k68", "note": "root swagger 2.0, id-based plain-name $ref", "schema": {"swagger": "2.0", "definitions": {"s": {"id": "#S", "type": "string"}}, "properties": {"a": {"$ref": "#S"}}}, "instance": {"a": 1}}
+    {"id": "k68", "note": "root swagger 2.0, id-based plain-name $ref", "schema": {"swagger": "2.0", "definitions": {"s": {"id": "#S", "type": "string"}}, "properties": {"a": {"$ref": "#S"}}}, "instance": {"a": 1}},
+    {"id": "k69", "note": "a required key no property names, beside additionalProperties false", "schema": {"type": "object", "properties": {"name": {"type": "string"}}, "required": ["name", "email"], "additionalProperties": false}, "instance": {"name": "a", "email": 5}},
+    {"id": "k70", "note": "a required key no property names, beside an additionalProperties schema", "schema": {"type": "object", "additionalProperties": {"type": "string"}, "required": ["n"]}, "instance": {"n": 1}},
+    {"id": "k71", "note": "a required key a pattern matches", "schema": {"type": "object", "patternProperties": {"^n": {"type": "string"}}, "additionalProperties": false, "required": ["n"]}, "instance": {"n": 1}},
+    {"id": "k72", "note": "keys an array of dependencies names, beside additionalProperties false", "schema": {"type": "object", "dependencies": {"card": ["zip"]}, "additionalProperties": false}, "instance": {"card": 1, "zip": 7}},
+    {"id": "k73", "note": "a key a schema of dependencies is for, beside additionalProperties false", "schema": {"type": "object", "dependencies": {"card": {"type": "object"}}, "additionalProperties": false}, "instance": {"card": 1}}
   ]
 }

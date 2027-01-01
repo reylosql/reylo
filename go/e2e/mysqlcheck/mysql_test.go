@@ -99,8 +99,11 @@ func mysqlRun(t *testing.T, dsn string) {
 		t.Fatalf("json values %s %v", b, err)
 	}
 	// An object whose CHECK admits keys it doesn't name keeps them beside its fields, KIND apart from
-	// kind, and a value read and written back is the same document.
-	doc := json.RawMessage(`{"kind": "key", "KIND": "other", "x": 7, "v": 1.0, "note": null, "at": {"y": [1, null]}, "labels": {"env": "prod", "team": "a"}}`)
+	// kind, and a value read and written back is the same document: a parameter has its column's type.
+	var doc mysqldb.InsertEventPayload
+	if err := json.Unmarshal([]byte(`{"kind": "key", "KIND": "other", "x": 7, "v": 1.0, "note": null, "at": {"y": [1, null]}, "labels": {"env": "prod", "team": "a"}}`), &doc); err != nil {
+		t.Fatal(err)
+	}
 	for id := uint64(1); id <= 2; id++ {
 		if n, err := (mysqldb.InsertEventQuery{Payload: doc}).Run(ctx, db); err != nil || n != 1 {
 			t.Fatalf("insert event: %d %v", n, err)
@@ -112,15 +115,17 @@ func mysqlRun(t *testing.T, dsn string) {
 		if o := e.Payload.AdditionalProperties; e.Payload.Kind != mysqldb.EventPayloadKindKey || *e.Payload.X != 7 || *e.Payload.V != 1 || !e.Payload.Note.Null || e.Payload.Memo != (mysqldb.JSONOptional[string]{}) || len(o) != 2 || string(o["KIND"]) != `"other"` || e.Payload.Labels.Env != "prod" || len(e.Payload.Labels.AdditionalProperties) != 1 || e.Payload.Labels.AdditionalProperties["team"] != "a" {
 			t.Fatalf("event %d read as %+v", id, e.Payload)
 		}
-		if doc, err = json.Marshal(e.Payload); err != nil {
-			t.Fatal(err)
-		}
+		doc = e.Payload
 	}
 	// And as a row's member, which has the column's own type.
 	if e, err := (mysqldb.EventPayloadQuery{ID: 1}).Run(ctx, db); err != nil {
 		t.Fatal(err)
 	} else if n, err := (mysqldb.InsertEventsQuery{Events: []mysqldb.InsertEventsEvent{{Payload: e.Payload}}}).Run(ctx, db); err != nil || n != 1 {
 		t.Fatalf("insert events: %d %v", n, err)
+	}
+	// The column's CHECK types a member that writes no schema of its own.
+	if n, err := (mysqldb.InsertEventsCheckedQuery{Events: []mysqldb.InsertEventsCheckedEvent{{Payload: doc}}}).Run(ctx, db); err != nil || n != 1 {
+		t.Fatalf("insert events by the column's schema: %d %v", n, err)
 	}
 	// A key with a field of its own is given there or nowhere, whether or not the field is set.
 	twice := mysqldb.InsertEventsEvent{}
@@ -129,8 +134,8 @@ func mysqlRun(t *testing.T, dsn string) {
 		t.Fatalf("a key given beside its field: %v", err)
 	}
 	var same bool
-	if err := db.QueryRowContext(ctx, "select a.payload = b.payload and a.payload = c.payload from events a, events b, events c where a.id = 1 and b.id = 2 and c.id = 3").Scan(&same); err != nil || !same {
-		t.Fatalf("written back as %s (%v)", doc, err)
+	if err := db.QueryRowContext(ctx, "select a.payload = b.payload and a.payload = c.payload and a.payload = d.payload from events a, events b, events c, events d where a.id = 1 and b.id = 2 and c.id = 3 and d.id = 4").Scan(&same); err != nil || !same {
+		t.Fatalf("written back as %+v (%v)", doc, err)
 	}
 	// A date given in a zone east of UTC is its own day, not UTC's.
 	if _, err := db.ExecContext(ctx, `update users set born = '1990-05-01' where email = 'b@x'`); err != nil {

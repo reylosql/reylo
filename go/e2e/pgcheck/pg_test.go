@@ -97,8 +97,10 @@ func TestPgx(t *testing.T) {
 	if v, err := j.Doc.Amount.Value(); err != nil || v != "12.50" {
 		t.Fatalf("amount %v %v", v, err)
 	}
-	if _, err := pool.Exec(ctx, `insert into posts (user_id, title, status, published_at) values ($1, 'P1', 'published', now())`, ids[0].ID); err != nil {
-		t.Fatal(err)
+	// A member written to a column its check lists takes the column's strings.
+	at := time.Now()
+	if wrote, err := (pgdb.InsertPostsQuery{Posts: []pgdb.InsertPostsPost{{UserID: ids[0].ID, Title: "P1", Status: pgdb.InsertPostsStatusPublished, PublishedAt: &at}}}).Run(ctx, pool); err != nil || len(wrote) != 1 || wrote[0].Status != pgdb.InsertPostsStatusPublished {
+		t.Fatalf("insert posts %v %v", wrote, err)
 	}
 	// A `?` member a row leaves out takes its column's default.
 	if b, err := (pgdb.GetUserQuery{ID: ids[1].ID}).Run(ctx, pool); err != nil || b.Role != pgdb.UserRoleMember {

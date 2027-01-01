@@ -159,7 +159,12 @@
     "k65": {"none":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"},"draft4":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"},"draft2020":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"}},
     "k66": {"none":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"},"draft4":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"},"draft2020":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"}},
     "k67": {"none":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft4":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft2020":{"json":"valid","string":"valid","literal":"valid","check":"valid"}},
-    "k68": {"none":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft4":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"},"draft2020":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"}}
+    "k68": {"none":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft4":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"},"draft2020":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"}},
+    "k69": {"none":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft4":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft2020":{"json":"valid","string":"valid","literal":"valid","check":"valid"}},
+    "k70": {"none":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft4":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft2020":{"json":"valid","string":"valid","literal":"valid","check":"valid"}},
+    "k71": {"none":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"},"draft4":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"},"draft2020":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"}},
+    "k72": {"none":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft4":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft2020":{"json":"valid","string":"valid","literal":"valid","check":"valid"}},
+    "k73": {"none":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft4":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft2020":{"json":"valid","string":"valid","literal":"valid","check":"valid"}}
   }
 },
 "mysql-8.0": {
@@ -322,7 +327,12 @@
     "k65": {"none":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"},"draft4":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"},"draft2020":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"}},
     "k66": {"none":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"},"draft4":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"},"draft2020":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"}},
     "k67": {"none":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft4":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft2020":{"json":"valid","string":"valid","literal":"valid","check":"valid"}},
-    "k68": {"none":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft4":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"},"draft2020":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"}}
+    "k68": {"none":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft4":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"},"draft2020":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"}},
+    "k69": {"none":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft4":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft2020":{"json":"valid","string":"valid","literal":"valid","check":"valid"}},
+    "k70": {"none":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft4":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft2020":{"json":"valid","string":"valid","literal":"valid","check":"valid"}},
+    "k71": {"none":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"},"draft4":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"},"draft2020":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"}},
+    "k72": {"none":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft4":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft2020":{"json":"valid","string":"valid","literal":"valid","check":"valid"}},
+    "k73": {"none":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft4":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft2020":{"json":"valid","string":"valid","literal":"valid","check":"valid"}}
   }
 },
 "mysql-9.7": {
@@ -485,7 +495,12 @@
     "k65": {"none":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"},"draft4":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"},"draft2020":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"}},
     "k66": {"none":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"},"draft4":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"},"draft2020":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"}},
     "k67": {"none":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft4":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft2020":{"json":"valid","string":"valid","literal":"valid","check":"valid"}},
-    "k68": {"none":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft4":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"},"draft2020":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"}}
+    "k68": {"none":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft4":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"},"draft2020":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"}},
+    "k69": {"none":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft4":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft2020":{"json":"valid","string":"valid","literal":"valid","check":"valid"}},
+    "k70": {"none":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft4":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft2020":{"json":"valid","string":"valid","literal":"valid","check":"valid"}},
+    "k71": {"none":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"},"draft4":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"},"draft2020":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"}},
+    "k72": {"none":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft4":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft2020":{"json":"valid","string":"valid","literal":"valid","check":"valid"}},
+    "k73": {"none":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft4":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft2020":{"json":"valid","string":"valid","literal":"valid","check":"valid"}}
   }
 },
 "mysql-26.7": {
@@ -648,7 +663,12 @@
     "k65": {"none":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"},"draft4":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"},"draft2020":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"}},
     "k66": {"none":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"},"draft4":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"},"draft2020":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"}},
     "k67": {"none":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft4":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft2020":{"json":"valid","string":"valid","literal":"valid","check":"valid"}},
-    "k68": {"none":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft4":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"},"draft2020":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"}}
+    "k68": {"none":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft4":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"},"draft2020":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"}},
+    "k69": {"none":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft4":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft2020":{"json":"valid","string":"valid","literal":"valid","check":"valid"}},
+    "k70": {"none":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft4":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft2020":{"json":"valid","string":"valid","literal":"valid","check":"valid"}},
+    "k71": {"none":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"},"draft4":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"},"draft2020":{"json":"invalid","string":"invalid","literal":"invalid","check":"invalid"}},
+    "k72": {"none":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft4":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft2020":{"json":"valid","string":"valid","literal":"valid","check":"valid"}},
+    "k73": {"none":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft4":{"json":"valid","string":"valid","literal":"valid","check":"valid"},"draft2020":{"json":"valid","string":"valid","literal":"valid","check":"valid"}}
   }
 },
 "mariadb-11.4": {

@@ -4,6 +4,7 @@
 // of its parameters.
 import { codecRuntime } from "./codecs.ts";
 import type { Dialect, Inputs, QueryDefinition } from "./definition.ts";
+import { isMysqlSet, type EngineType } from "./engine-type.ts";
 import { rowOf } from "./row.ts";
 import { castCheckFor, checkFor } from "./checks.ts";
 import { formats } from "./json-formats.ts";
@@ -17,14 +18,26 @@ import { writeNever } from "./writers.ts";
 /** How a database binds a parameter: the writer of its type, none where every driver binds the value as it is, of a JSON document, and of a value given no type. */
 export type Writers = { writerOf(input: Inputs[string]): Write | undefined; readonly json: Write; readonly untyped?: Write; };
 
+/**
+ * A parameter's type as its writer reads it (engine/cli/src/ts_pieces.rs, `written_type`): without the list a
+ * column's CHECK gives it or a row's member, which only its declaration shows and nothing checks at run time.
+ */
+function writtenType(t: EngineType): EngineType {
+  if ((t.kind === "enum" || t.kind === "literal") && t.label === undefined) return t.type;
+  // A MySQL SET's labels are the type's own, and checked.
+  if (t.kind === "array") return isMysqlSet(t) ? t : { ...t, element: { ...t.element, type: writtenType(t.element.type) } };
+  return t.kind === "struct" ? { ...t, fields: t.fields.map((f) => ({ ...f, type: writtenType(f.type) })) } : t;
+}
+
 /** A parameter's place among the statement's, with every check its type asks for around the writer of its value. */
 function paramOf(q: QueryDefinition, name: string, { writerOf, json, untyped }: Writers): Param {
   const input = q.inputs?.[name];
   if (input === undefined) return [name, 1, untyped];
   const { type, schema, codec, members, cast } = input, strict = input.nullable === false;
   if (schema !== undefined) return [name, 2, schemaWriter(json, schema, strict, formats)];
-  let write = members ? rowsWriter(q.dialect, type, members, rowsOf(type, members).fields.map((f) => checkFor(f.type, q.dialect, f.schema)), q.dialect === "postgres" ? json : undefined, q.structured?.find((s) => s.name === name)) : type.kind === "never" ? writeNever : writerOf(input);
-  if (!members && cast !== undefined) write = castWriter(q.dialect, castCheckFor(cast, type, q.dialect), cast, type, write);
+  const plain = writtenType(type);
+  let write = members ? rowsWriter(q.dialect, plain, members, rowsOf(plain, members).fields.map((f) => checkFor(f.type, q.dialect, f.schema)), q.dialect === "postgres" ? json : undefined, q.structured?.find((s) => s.name === name)) : type.kind === "never" ? writeNever : writerOf(input);
+  if (!members && cast !== undefined) write = castWriter(q.dialect, castCheckFor(cast, plain, q.dialect), cast, plain, write);
   if (codec !== undefined) write = codedWriter(write, codec, q.dialect, q.libraries);
   return [name, !strict || (type.kind === "unknown" && !members) ? 1 : type.kind === "json" ? 2 : 0, write];
 }

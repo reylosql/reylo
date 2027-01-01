@@ -496,7 +496,7 @@ void
 }[]
 ```
 
-A path takes plain keys such as `$.customer.plan`. An array index, a wildcard, or a quoted key gives `Json`, or `string` for `->>`.
+A path takes plain keys and array indexes, such as `$.items[0].sku` or `$.tags[last]`. An index needs a schema that says an array is there. A wildcard, a range, or a quoted key gives `Json`, or `string` for `->>`.
 
 **Where a schema's type applies**
 
@@ -754,6 +754,7 @@ In an upsert with `::rows(…)`, a binary column already holds the bytes. Write 
 For a column with a default, whose key a row may leave out, write `on duplicate key update role = values(role)`. Reading `p.role` is a type error, since it's `NULL` in such a row and not the default.
 
 - A JSON parameter is sent as JSON, so a string is stored as a JSON string. A `'{"a":1}'` becomes `"{\"a\":1}"`.
+- A JSON parameter written to a column with a JSON Schema `CHECK` takes what the schema admits.
 - MySQL reads JSON as a document only when it's written to a column, passed to a JSON function, or cast. Anywhere else, as in `json_set(doc, '$.name', :name)`, it would store the text as a string. There, the query is a type error until you cast the parameter: `:name::json`.
 - Where the query takes no null for a JSON parameter, `null` is JSON's `null`. To keep `doc` when you pass `null`, write `coalesce(:doc::nullable(json), doc)`.
 

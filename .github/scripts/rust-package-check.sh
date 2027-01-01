@@ -339,7 +339,7 @@ $(migrate_main PgPool)
     assert_eq!(domain_arrays::Query.run(&mut *tx).await?.expect("a row"), a);
     // Structured parameters (\`::rows\`) work on sqlx 0.8 even without sqlx's \`json\` feature enabled.
     let added = insert_items::Query {
-        items: vec![insert_items::Item { id: 10, name: "c".into(), status: "draft".into(), price: Some("9.99".parse()?) }],
+        items: vec![insert_items::Item { id: 10, name: "c".into(), status: insert_items::Status::Draft, price: Some("9.99".parse()?) }],
     }
     .run(&mut *tx)
     .await?;

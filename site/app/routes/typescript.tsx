@@ -1,10 +1,9 @@
-import { createHash } from 'node:crypto';
-import { readFile } from 'node:fs/promises';
 import type { Route } from 'darjeeling/route';
 import { TypeScriptLanding } from '@/components/typescript-landing';
 import { agentPromptFiles, readAgentPrompt } from '@/lib/agent-prompt';
 import { siteUrl } from '@/lib/layout.shared';
 import { ogAlt, ogSize } from '@/lib/og';
+import { homeOgImage } from '@/lib/og.server';
 import { fetchStars } from '@/lib/stars';
 
 // Reylo for TypeScript's landing page (components/typescript-landing.tsx). Its link preview is the homepage's for now.
@@ -12,7 +11,7 @@ export const meta: Route.MetaFunction<typeof loader> = ({ loaderData }) => {
   const title = 'Reylo for TypeScript';
   const description = 'Import .sql files into TypeScript, fully typed from your live database.';
   const url = `${siteUrl}/typescript`;
-  const image = `${siteUrl}/opengraph-image.png?${loaderData?.og ?? ''}`;
+  const image = loaderData?.image ?? `${siteUrl}/opengraph-image.png`;
   return [
     { title },
     { name: 'description', content: description },
@@ -42,15 +41,13 @@ export const meta: Route.MetaFunction<typeof loader> = ({ loaderData }) => {
 };
 
 /**
- * Run at build time, when the page is rendered to a file (vite.config.ts): the hash of the link
- * preview's route, which its URL carries, so that a change to the card changes the URL and the caches
- * of X and Slack fetch the new card; Reylo's star count, for the nav's GitHub link, or none when
- * GitHub can't be reached; and the setup prompt the hero's "Copy agent prompt" copies.
+ * Run at build time, when the page is rendered to a file (vite.config.ts): the link preview's
+ * address (lib/og.server.ts); Reylo's star count, for the nav's GitHub link, or none when GitHub can't
+ * be reached; and the setup prompt the hero's "Copy agent prompt" copies.
  */
 export async function loader() {
   const agentPrompt = await readAgentPrompt(agentPromptFiles.reylo);
-  const og = createHash('sha256').update(await readFile('app/routes/opengraph-image.tsx')).digest('hex').slice(0, 16);
-  return { og, agentPrompt, stars: await fetchStars() };
+  return { image: await homeOgImage(), agentPrompt, stars: await fetchStars() };
 }
 
 export default function TypeScriptPage({ loaderData }: Route.ComponentProps<typeof loader>) {

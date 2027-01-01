@@ -34,6 +34,10 @@ test "SQLite queries read and write" {
         assert shop.queries.set_tier(tier: ada.tier, id: 2)? == 1
         let added = shop.queries.add_orders(orders: [.{ customer_id: 2, total: 1.5, paid: .None }, .{ customer_id: 2, total: 2.5, paid: .Some(1) }])?
         assert added == 2
+        // A row's member takes the values its column's check lists.
+        assert shop.queries.add_customers(customers: [.{ email: "cy@example.com", name: "Cy", tier: .Some(.Pro) }, .{ email: "di@example.com", name: "Di", tier: .None }])? == 2
+        let .Some(cy) = shop.queries.get_customer(id: 3)? else { assert false; return }
+        assert cy.tier == .Pro
         // A column declared a date reads as one, and a number in it is refused.
         let .Some(visit) = shop.queries.get_visit(id: 1)? else { assert false; return }
         assert "${visit.at}" == "2026-01-02T03:04:05"

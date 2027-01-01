@@ -9,7 +9,7 @@ import (
 	"iter"
 )
 
-const insertUsersRowsSQL = `insert into users ("email", "name", "bio", "avatar") SELECT coalesce("reylo.e".value ->> '$."email"', json('null for a not null member')), coalesce("reylo.e".value ->> '$."name"', json('null for a not null member')), "reylo.e".value ->> '$."bio"', unhex("reylo.e".value ->> '$."avatar"') FROM json_each(?) AS "reylo.e" WHERE true ORDER BY "reylo.e".key returning id`
+const insertUsersRowsSQL = `insert into users ("email", "name", "bio", "role", "avatar") SELECT coalesce("reylo.e".value ->> '$."email"', json('null for a not null member')), coalesce("reylo.e".value ->> '$."name"', json('null for a not null member')), "reylo.e".value ->> '$."bio"', CASE WHEN json_type("reylo.e".value, '$."role"') IS NOT NULL THEN coalesce("reylo.e".value ->> '$."role"', json('null for a not null member')) ELSE ('member') END, unhex("reylo.e".value ->> '$."avatar"') FROM json_each(?) AS "reylo.e" WHERE true ORDER BY "reylo.e".key returning id, role`
 
 // InsertUsersRowsQuery is the statement in insert_users_rows.sql, with its parameters.
 type InsertUsersRowsQuery struct {
@@ -18,15 +18,26 @@ type InsertUsersRowsQuery struct {
 
 // InsertUsersRowsRow is one row of InsertUsersRowsQuery.
 type InsertUsersRowsRow struct {
-	ID int64 `json:"id"`
+	ID   int64               `json:"id"`
+	Role InsertUsersRowsRole `json:"role"`
 }
+
+// InsertUsersRowsRole is one of the values its column allows.
+// It is the same type as GetUserRole.
+type InsertUsersRowsRole = GetUserRole
+
+const (
+	InsertUsersRowsRoleAdmin  InsertUsersRowsRole = "admin"
+	InsertUsersRowsRoleMember InsertUsersRowsRole = "member"
+)
 
 // InsertUsersRowsUser is each element of the parameter :users.
 type InsertUsersRowsUser struct {
-	Email  string  `json:"email"`
-	Name   string  `json:"name"`
-	Bio    *string `json:"bio"`
-	Avatar []byte  `json:"avatar"`
+	Email  string               `json:"email"`
+	Name   string               `json:"name"`
+	Bio    *string              `json:"bio"`
+	Role   *InsertUsersRowsRole `json:"role,omitempty"`
+	Avatar []byte               `json:"avatar"`
 }
 
 func (r InsertUsersRowsUser) reyloMembers() []reyloMember {
@@ -34,6 +45,7 @@ func (r InsertUsersRowsUser) reyloMembers() []reyloMember {
 		{name: "email", value: r.Email},
 		{name: "name", value: r.Name},
 		{name: "bio", value: r.Bio, null: true},
+		{name: "role", value: r.Role, absent: r.Role == nil},
 		{name: "avatar", value: reyloHex(r.Avatar), null: true},
 	}
 }
@@ -53,7 +65,7 @@ func (q InsertUsersRowsQuery) All(ctx context.Context, db DBTX) iter.Seq2[Insert
 }
 
 func scanInsertUsersRowsRow(rows *sql.Rows) (r InsertUsersRowsRow, err error) {
-	if err = rows.Scan(&r.ID); err != nil {
+	if err = rows.Scan(&r.ID, &r.Role); err != nil {
 		err = fmt.Errorf("insert_users_rows.sql: %w", err)
 	}
 	return

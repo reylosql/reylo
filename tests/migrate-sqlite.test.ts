@@ -133,17 +133,17 @@ test("SQLite refuses unbound parameters in the schema and pending migrations bef
 
 test("a file with a libSQL vector index refuses unbound parameters on the local libSQL engine", () => {
   const root = project({ ...USERS, sql: "create table docs (id integer primary key, emb F32_BLOB(3), note text); create index docs_emb on docs (libsql_vector_idx(emb));" });
-  reylo(root, "run", "insert into docs (id, note) values (1, 'kept')");
-  const update = command(root, "run", "update docs set note = :note");
+  reylo(root, "sql", "insert into docs (id, note) values (1, 'kept')");
+  const update = command(root, "sql", "update docs set note = :note");
   assert.equal(update.status, 1);
   assert.match(update.stdout + update.stderr, /parameter ':note'/);
-  assert.match(command(root, "run", "select note from docs").stdout, /kept/);
-  reylo(root, "run", 'create virtual table "$docs;@part" using fts5(body); create virtual table vocab using fts5vocab($docs;@part, row); select * from vocab;');
+  assert.match(command(root, "sql", "select note from docs").stdout, /kept/);
+  reylo(root, "sql", 'create virtual table "$docs;@part" using fts5(body); create virtual table vocab using fts5vocab($docs;@part, row); select * from vocab;');
 });
 
 test("Turso checks the whole plan before dev or reset changes a table", () => {
   const root = project(USERS, FTS);
-  reylo(root, "run", "insert into users values (1, 'kept')");
+  reylo(root, "sql", "insert into users values (1, 'kept')");
   rmSync(join(root, "reylo", "reylo.lock"));
   const dir = join(root, "reylo", "migrations");
   writeFileSync(join(dir, "20261212000000_clear.sql"), "delete from users;");
@@ -152,7 +152,7 @@ test("Turso checks the whole plan before dev or reset changes a table", () => {
     const r = command(root, ...args);
     assert.equal(r.status, 1, r.stdout + r.stderr);
     assert.match(r.stdout + r.stderr, /array\.sql[\s\S]*Unbound SQLite parameter/);
-    assert.match(command(root, "run", "select name from users").stdout, /kept/);
+    assert.match(command(root, "sql", "select name from users").stdout, /kept/);
   }
 });
 

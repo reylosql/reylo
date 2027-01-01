@@ -368,6 +368,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
         let cardinality = if columns.is_empty() { Cardinality::None } else { Cardinality::Many };
         let capabilities = crate::capabilities::of_command(&rewritten.sql, &kind, &t);
         let analysis = Analysis {
+            foreign_key_writes: false,
             kind: Some(StatementKind::of(&kind)),
             comment: None,
             params: a.params(lexed).0,
@@ -459,6 +460,7 @@ fn run(sql: &str, lexed: &Lexed, ddl: &[String], extras: &Extras, marked: &[Stri
     let (cardinality, reason) = a.cardinality();
     let (capabilities, reads) = crate::capabilities::of_statement(&t);
     let mut analysis = Analysis {
+        foreign_key_writes: false,
         kind: (!kind.is_empty()).then(|| StatementKind::of(&kind)),
         comment: None,
         params,
@@ -3888,6 +3890,8 @@ impl Analyzer<'_> {
         // list limits none, nor does one whose row OR IGNORE or a trigger may skip over the value.
         let listing = t.dml.as_ref().filter(|dml| dml.on_error != "ignore" && !self.triggered(dml));
         let mut kept: HashMap<String, Vec<Literal>> = HashMap::new();
+        // The column each bare parameter is written to.
+        let mut stored: HashMap<String, String> = HashMap::new();
         let mut fill = |v: &Node, target: &Option<Fact>, column: Option<&str>| {
             let Some(target) = target else { return };
             let refuses = target.non_null || checked(column);
@@ -3895,6 +3899,9 @@ impl Analyzer<'_> {
             let Some(name) = (if bare { v.name.as_ref() } else { cast_variable(v, self.extras) }) else { return };
             if bare {
                 *fills.entry(name.clone()).or_insert(true) &= !refuses;
+                if let Some((dml, column)) = t.dml.as_ref().zip(column) {
+                    stored.entry(name.clone()).or_insert_with(|| format!("{}.{column}", dml.table));
+                }
                 let written = t.dml.as_ref().zip(column).and_then(|(dml, c)| self.column_info(&dml.table, c));
                 if let Some(id) = written.and_then(|c| identity(Some(c.affinity.as_str()), c.key.as_ref())) {
                     self.beside.borrow_mut().insert(v as *const Node as usize, Beside { identity: Some(id), values: None });
@@ -4029,7 +4036,7 @@ impl Analyzer<'_> {
                 };
                 let Beside { identity, values: compared } = places.remove(numbered.as_str()).filter(|_| written.get(name.as_str()) == Some(&1)).unwrap_or_default();
                 let ty = kept.get(&numbered).and_then(|values| narrow(&ty, values)).unwrap_or(ty);
-                Param { nullable, identity, compared, ..Param::new(name.clone(), ty) }
+                Param { nullable, identity, compared, stored: stored.remove(&numbered).filter(|_| matches!(ty.base().kind, Kind::String(_))), ..Param::new(name.clone(), ty) }
             })
             .collect();
         (params, refused, bound)

@@ -1793,14 +1793,6 @@ func reyloParseTime(src any) (time.Time, error) {
 	return time.Time{}, fmt.Errorf("reylo: can't read %q as a time", s)
 }
 
-// reyloRawArg binds a JSON document that takes no SQL NULL as its text: JSON's null for nil.
-func reyloRawArg(v json.RawMessage) any {
-	if v == nil {
-		return "null"
-	}
-	return string(v)
-}
-
 // reyloJSONKey is a key of an object that a statement builds, and what reads its value into the object's struct.
 type reyloJSONKey[T any] struct {
 	name     string

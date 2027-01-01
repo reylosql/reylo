@@ -22,6 +22,9 @@
 
 pub mod cache;
 pub mod catalog;
+#[cfg(feature = "cli")]
+#[doc(hidden)]
+pub mod child;
 pub mod commands;
 pub mod db;
 pub mod exclude;
@@ -174,7 +177,7 @@ impl Dialect {
             Some(Core::Sqlserver) => Ok(Dialect::Sqlserver),
             // ClickHouse, whose statements Reylo types and whose schema it does not migrate.
             // Its URL carries secrets in its query too, a token or a header's value, so the message names the server alone.
-            Some(Core::Clickhouse) => Err(Error::new(format!("Reylo's migrations and reylo run don't support ClickHouse yet: {}", redact(url).split(['?', '#']).next().unwrap_or_default()))),
+            Some(Core::Clickhouse) => Err(Error::new(format!("Reylo's migrations and reylo sql don't support ClickHouse yet: {}", redact(url).split(['?', '#']).next().unwrap_or_default()))),
             // A libSQL server's database, Turso Cloud's among them, named as `@libsql/client` names it.
             None if matches!(scheme, "libsql" | "https" | "http" | "wss" | "ws") => Ok(Dialect::Sqlite),
             // A bare path, or one on a Windows drive (`C:\app.db`): any other scheme names a database Reylo doesn't read.
