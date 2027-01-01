@@ -346,11 +346,12 @@
   margin-top: 2rem;
 }
 
-/* ── Homepage hero: a headline, and one window of code ──
-   The window is as tall as its taller language (components/inference-examples.css, .rh-langs-stack),
-   so choosing the other moves nothing. get_author.sql hangs over its lower corner by `--rh-out`,
-   three characters, and by one line of code. A phone's hero is the headline alone, and the code has
-   a band of its own under the install (.rh-phone-code). */
+/* ── Homepage hero: a headline, and its code ──
+   A window ends just under the type it shows. get_author.sql sits over its lower corner, clear of the
+   type: up by `--rh-over` and out by `--rh-out`, three characters. The two languages share one cell,
+   as tall as the taller (components/inference-examples.css, .rh-langs-stack), so choosing the other
+   moves nothing around them. A phone's hero is the headline alone, and the code has a band of its
+   own under the install (.rh-phone-code). */
 .rh-bp-hero.rh-hero {
   padding: 4rem 1.75rem 4.25rem;
 }
@@ -383,13 +384,12 @@
   --rh-bar: 2.375rem;
   --rh-x: 1rem;
   --rh-y: 1.125rem;
-  --rh-sql-lines: 5;
-  --rh-sql-h: calc(var(--rh-bar) + 2 * var(--rh-y) + var(--rh-sql-lines) * var(--rh-lh) + 2px);
   --rh-out: 1.625rem;
+  --rh-over: 0.75rem;
   width: min(100%, 35rem);
   min-width: 0;
   margin-top: 2.5rem;
-  padding: 0 var(--rh-out) var(--rh-lh) 0;
+  padding-right: var(--rh-out);
   text-align: left;
 }
 
@@ -397,17 +397,31 @@
   display: none;
 }
 
-.rh-hero-win .ml-bar,
-.rh-hero-win .rh-hero-tabs {
+/* The bar and the windows start at one corner: the bar inside the frame, the code under the bar. */
+.rh-hero-windows {
+  display: grid;
+}
+
+.rh-hero-windows > * {
+  grid-area: 1 / 1 !important;
+  min-width: 0;
+}
+
+.rh-hero-windows > :first-child {
+  z-index: 1;
+  align-self: start;
+  margin: 1px 1px 0;
+}
+
+.rh-hero-windows :is(.ml-bar, .rh-hero-tabs) {
   height: var(--rh-bar);
 }
 
 /* The install tabs' look (home-landing.css, .rh-install-labels), the first label over the code's edge. */
-.rh-hero-win .rh-hero-tabs {
+.rh-hero-windows .rh-hero-tabs {
   display: flex;
   align-items: center;
   gap: 2px;
-  margin: 0;
   padding: 0 0.375rem;
   border-bottom: 1px solid var(--ml-win-border);
   background: var(--reylo-plate-bar);
@@ -442,23 +456,23 @@
   outline-offset: 1px;
 }
 
-.rh-hero-win .rh-code {
+.rh-hero-windows .ml-win > .rh-code {
   padding: 0;
   font: 400 var(--rh-code) / var(--rh-lh) var(--font-code);
   overflow: visible;
 }
 
 .rh-hero-call {
-  padding: var(--rh-y) var(--rh-x) 1.25rem;
+  padding: calc(var(--rh-bar) + var(--rh-y)) var(--rh-x) 1.25rem;
 }
 
-/* Room for the .sql file, less the line it hangs below the window. */
+/* As far from the .sql file as another window's type is from its edge. */
 .rh-hero-call:has(+ .rh-hero-sql) {
-  padding-bottom: calc(var(--rh-sql-h) - var(--rh-lh) + 1.25rem);
+  padding-bottom: calc(1.25rem + var(--rh-over));
 }
 
 /* The type opens under `author`, `--rh-at` characters in. */
-.rh-hero-call .rh-hero-type {
+.rh-hero-windows .rh-hero-call > .rh-hero-type {
   width: max-content;
   max-width: 100%;
   margin: 4px 0 0 calc(var(--rh-at) * 1ch - 0.875rem - 1px);
@@ -468,15 +482,12 @@
   box-shadow: var(--ml-win-pop-shadow);
 }
 
-.rh-hero-win .rh-hero-sql {
-  position: absolute;
+.rh-hero-sql {
   z-index: 4;
-  right: calc(-1 * var(--rh-out) - 1px);
-  bottom: calc(-1 * var(--rh-lh) - 1px);
-  left: 3.25rem;
+  margin: calc(-1 * var(--rh-over)) calc(-1 * var(--rh-out)) 0 3.25rem;
 }
 
-.rh-hero-sql > .rh-code.rh-code {
+.rh-hero-windows .rh-hero-sql > .rh-code {
   padding: var(--rh-y) var(--rh-x);
 }
 
@@ -510,8 +521,8 @@
     margin: 0;
   }
 
-  .rh-hero-win .rh-hero-sql {
-    left: 3.75rem;
+  .rh-hero-sql {
+    margin-left: 3.75rem;
   }
 }
 
@@ -852,13 +863,13 @@
     --rh-bar: 2.125rem;
     --rh-x: 0.8125rem;
     --rh-y: 0.625rem;
-    --rh-sql-lines: 6;
     --rh-out: 1rem;
+    --rh-over: 0.5rem;
     width: 100%;
     margin-top: 0;
   }
 
-  .rh-hero-win .rh-hero-tabs {
+  .rh-hero-windows .rh-hero-tabs {
     padding-inline: 0.1875rem;
   }
 
@@ -867,15 +878,15 @@
   }
 
   .rh-hero-call:has(+ .rh-hero-sql) {
-    padding-bottom: calc(var(--rh-sql-h) - var(--rh-lh) + 0.75rem);
+    padding-bottom: calc(0.75rem + var(--rh-over));
   }
 
-  .rh-hero-call .rh-hero-type {
+  .rh-hero-windows .rh-hero-call > .rh-hero-type {
     margin-left: 0;
     padding: 0.375rem 0.75rem;
   }
 
-  .rh-hero-win .rh-hero-sql {
-    left: 1.5rem;
+  .rh-hero-sql {
+    margin-left: 1.5rem;
   }
 }
