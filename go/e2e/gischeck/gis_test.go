@@ -120,7 +120,7 @@ func TestPostGIS(t *testing.T) {
 			if r, err := (giscodecs.GetPlaceQuery{ID: 9}).Run(ctx, conn); err == nil || !strings.Contains(err.Error(), "dimensions") {
 				t.Errorf("read %+v %v", r, err)
 			}
-			if _, err := (giscodecs.InsertPlacesQuery{Places: []giscodecs.InsertPlacesPlace{{ID: 7}}}).Run(ctx, conn); err == nil || !strings.Contains(err.Error(), "row 1: member spot: null") {
+			if _, err := (giscodecs.InsertPlacesQuery{Places: []giscodecs.InsertPlacesPlace{{ID: 7}}}).Run(ctx, conn); err == nil || !strings.Contains(err.Error(), "row 1: member spot: it is null, and the statement takes no null for it") {
 				t.Error(err)
 			}
 		})
