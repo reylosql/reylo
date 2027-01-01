@@ -1630,8 +1630,7 @@ impl<'a> Engine<'a> {
                 // which may change the value on the way (`varchar(3)` cuts it short).
                 let kept = self.written_values.borrow();
                 let bare = bare_numbers.contains(&(i as i32 + 1));
-                let values = written_to[i]
-                    .iter()
+                let values = stored_in()
                     .filter(|_| bare)
                     .filter_map(|(rel, att)| kept.get(&(*rel, *att)))
                     .fold(None, |known: Option<Vec<String>>, values| Some(match known {
@@ -1661,7 +1660,9 @@ impl<'a> Engine<'a> {
                 let mut noted = written_to[i].iter().map(|(rel, att)| comments.written.get(&(*rel, *att)));
                 let first = noted.next().flatten();
                 let comment = first.filter(|c| noted.all(|other| other == Some(*c))).cloned();
-                let stored = stored_in().next().filter(|_| ty.is_json()).and_then(|(rel, att)| self.column_name(*rel, *att));
+                // A SELECT may give no row, so the list of a column it feeds says nothing of what another use writes.
+                let stored = if ty.is_json() { stored_in().next() } else { written_to[i].iter().find(|_| bare && registry.holds_strings(o)) };
+                let stored = stored.and_then(|(rel, att)| self.column_name(*rel, *att));
                 Param { nullable, comment, delimiter: registry.delimiter(o), compared: compared.remove(&(i as i32 + 1)), stored, ..Param::new(name.clone(), strict_items(facts.apply(with_values(ty, values.as_deref(), registry.holds_strings(o)).with_document(document.as_ref())))) }
             })
             .collect();

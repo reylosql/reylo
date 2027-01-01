@@ -236,12 +236,33 @@ test("each type is checked alike in both as a structured parameter's member and 
   }
 });
 
-test("a parameter's module leaves out the schema its column's CHECK gives its type, which nothing reads at run time", async () => {
+test("a parameter's module leaves out the schema or the list its column's CHECK gives its type, which nothing reads at run time", async () => {
   const json = checked({ type: "object", properties: { status: { enum: ["open"] } } });
-  const params: Param[] = [{ name: "doc", type: json, cast: "json" }, { name: "row", type: record([field("v", json)]), members: [{ written: "json" }] }, { name: "rows", type: array(record([field("v", json)]), false), members: [{ written: "json" }] }];
+  const row = (type: EngineType, written: string): Param[] => [{ name: `row_${written}`, type: record([field("v", type)]), members: [{ written }] }, { name: `rows_${written}`, type: array(record([field("v", type)]), false), members: [{ written }] }];
   for (const dialect of ["postgres", "mysql"] as const) {
+    const params: Param[] = [{ name: "doc", type: json, cast: "json" }, ...row(json, "json")];
     assert.doesNotMatch((await imported(inputOf({ dialect, columns: [], params }))).code, /status/);
     await agree({ dialect, columns: [], params });
+  }
+  // A list of one, of several, and of an array's elements. Any text goes to the database, whose CHECK refuses it.
+  const listed = (type: EngineType): EngineType[] => [{ kind: "literal", type, value: "open" }, { kind: "enum", type, values: [{ value: "open" }, { value: "shipped" }] }];
+  for (const [dialect, text] of [["postgres", pg("text")], ["sqlite", lite("text")]] as const) {
+    const params = listed(text).flatMap((type, i) => row(type, `text_${i}`));
+    if (dialect === "postgres") params.push(...row(array(listed(text)[1]!, false), "text[]"));
+    // Written beside a cast of it, a parameter keeps the list its column gives it, and the cast's check.
+    else params.push({ name: "cast", type: listed(text)[1]!, cast: "text" });
+    const { code, query } = await imported(inputOf({ dialect, columns: [], params }));
+    assert.doesNotMatch(code, /shipped|checkLabel/);
+    assert.ok(query);
+    await agree({ dialect, columns: [], params });
+  }
+  // An enum type's labels are the type's own, and stay checked.
+  const mood = { kind: "enum", type: pg("text"), values: [{ value: "sad" }, { value: "ok" }], label: "mood" } as EngineType;
+  assert.match((await imported(inputOf({ dialect: "postgres", columns: [], params: row(mood, "mood") }))).code, /checkLabel/);
+  const tags = { ...array({ kind: "enum", type: my("varchar"), values: [{ value: "gift" }, { value: "rush" }] } as EngineType, false), distinct: true, label: "set" } as EngineType;
+  const m = inputOf({ dialect: "mysql", columns: [], params: [{ name: "row", type: record([field("v", tags)]), members: [{ written: "set('gift','rush')" }] }] });
+  for (const { params } of [await written(m), byHand(m)]) {
+    assert.throws(() => ((params[0] as readonly unknown[])[2] as Write)({ v: new Set(["gift", "bogus"]) }, "row", bound()), /don't include "bogus"/);
   }
 });
 

@@ -60,7 +60,7 @@ use crate::api::{Analysis, Describe, Diagnostic, Scope, UpdateRead};
 use crate::dialect::Dialect;
 use crate::host::{as_bool, as_str, as_u32, Host, Lazy};
 use crate::lex;
-use crate::types::{BytesType, Field, FloatType, IntegerType, Kind, Size, Slot, StringType, Type};
+use crate::types::{ArrayType, BytesType, Field, FloatType, IntegerType, Kind, Size, Slot, StringType, Type};
 use serde::{Deserialize, Serialize};
 use serde_json::Value;
 
@@ -2023,19 +2023,71 @@ pub fn probe(found: &Found, dialect: Dialect, placeholder: &str, server: &Server
 
 const PROBE: &str = "SELECT * FROM ";
 
-/// The insert of `found`'s JSON members alone, each a parameter of its own ([`alone`]), whose types say
-/// what the CHECKs of the columns they are written to take. `None` where no member is JSON without a
-/// schema of its own, and on a database that has no JSON column a CHECK holds to one (MariaDB's is text).
+/// A member's type held to what the CHECKs of its column let into it, as `written`, the type of a parameter
+/// written there alone, says: its JSON Schema, or its list of strings, an array's of its elements.
+fn held_to(ty: Type, written: &Type) -> Type {
+    match (&ty.kind, &written.kind) {
+        (Kind::String(_), Kind::Enum(e) | Kind::Literal(e)) if matches!(e.ty.kind, Kind::String(_)) => {
+            let values = e.texts().map(String::from).collect();
+            Type::one_of(ty, values)
+        }
+        (Kind::Array(array), Kind::Array(of)) => {
+            let element = held_to(array.element.ty.clone(), &of.element.ty);
+            if element == array.element.ty {
+                return ty;
+            }
+            Type { kind: Kind::Array(ArrayType { element: Box::new(Slot::non_null(element)), ..array.clone() }), ..ty }
+        }
+        _ => ty.with_document(written.schema().as_ref()),
+    }
+}
+
+/// The insert of `found`'s members alone, each a parameter of its own ([`alone`]), whose types say what the
+/// CHECKs of the columns they are written to take. `None` where no member is one a CHECK may limit. On
+/// Postgres and SQLite that is any but one with a schema of its own, since a domain's name says nothing of
+/// what it holds. On MySQL it is JSON alone: it compares text by a collation, which lets text no list holds
+/// by, and MariaDB's JSON is text.
 fn stored_alone(found: &Found, sql: &str, dialect: Dialect, server: &Server) -> Option<String> {
-    let checks = match dialect {
-        Dialect::Postgres => true,
-        Dialect::Mysql => !server.mariadb,
-        Dialect::Sqlite | Dialect::Sqlserver | Dialect::Clickhouse => false,
+    let limited = |m: &Member| match dialect {
+        Dialect::Postgres | Dialect::Sqlite => m.schema.is_none(),
+        Dialect::Mysql => m.schema.is_none() && !server.mariadb && m.ty.eq_ignore_ascii_case("json"),
+        Dialect::Sqlserver | Dialect::Clickhouse => false,
     };
-    let (start, end) = found.table.filter(|_| found.insert && checks)?;
-    let json = |m: &Member| m.schema.is_none() && matches!(m.ty.to_ascii_lowercase().as_str(), "json" | "jsonb");
-    let (names, values): (Vec<String>, Vec<String>) = found.members.iter().enumerate().filter(|(_, m)| json(m)).map(|(k, m)| (quote(&m.name, dialect), format!(":{}", alone(k)))).unzip();
-    (!names.is_empty()).then(|| format!("INSERT INTO {} ({}) VALUES ({})", &sql[start..end], names.join(", "), values.join(", ")))
+    let (start, end) = found.table.filter(|_| found.insert)?;
+    let (names, values): (Vec<String>, Vec<String>) = found.members.iter().enumerate().filter(|(_, m)| limited(m)).map(|(k, m)| (quote(&m.name, dialect), format!(":{}", alone(k)))).unzip();
+    if names.is_empty() {
+        return None;
+    }
+    // SQLite's OR IGNORE skips a row a CHECK refuses, so what stands before INTO is kept.
+    let into = if dialect == Dialect::Sqlite { sql[insert_verb(sql, start)?..start].to_string() } else { "INSERT INTO ".into() };
+    Some(format!("{into}{} ({}) VALUES ({})", &sql[start..end], names.join(", "), values.join(", ")))
+}
+
+/// Where the INSERT or the REPLACE that writes the table at `table` starts, a few words before it
+/// (`INSERT OR IGNORE INTO t`), with any comment between them.
+fn insert_verb(sql: &str, table: usize) -> Option<usize> {
+    let lexed = lex::lex(sql, Dialect::Sqlite).ok()?;
+    let written = |mut end: usize| loop {
+        end = sql[..end].trim_end().len();
+        let comment = lexed.opaque.iter().find(|(from, to)| *from < end && end <= *to && ["--", "/*"].iter().any(|open| sql[*from..].starts_with(open)));
+        match comment {
+            Some((from, _)) => end = *from,
+            None => return end,
+        }
+    };
+    let mut end = written(table);
+    for _ in 0..4 {
+        let start = sql[..end].trim_end_matches(|c: char| c.is_ascii_alphanumeric()).len();
+        if ["insert", "replace"].iter().any(|verb| sql[start..end].eq_ignore_ascii_case(verb)) {
+            return Some(start);
+        }
+        let before = written(start);
+        if start == end || before == start {
+            return None;
+        }
+        end = before;
+    }
+    None
 }
 
 /// The name of the parameter the member at `k` is in [`stored_alone`].
@@ -2154,8 +2206,8 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
             (lowered, inner(&text, &[], &[(0, text.len())]))
         })
         .collect();
-    // What the column each JSON member is inserted into takes, where a CHECK holds it to a JSON Schema: what a
-    // parameter written there on its own does.
+    // What the column each member is inserted into takes, where a CHECK holds it to a JSON Schema or a list of
+    // strings: what a parameter written there on its own does.
     let stored: Vec<Lazy<Analysis>> = found.iter().map(|f| stored_alone(f, sql, dialect, &server).map_or_else(|| Some(bare(Vec::new())), |text| inner(&text, &[], &[]))).collect();
     let tables: Vec<Lazy<Vec<TableColumn>>> = found.iter().map(|f| table_columns(f, sql, dialect, &server, host)).collect();
     // On Postgres and SQLite an insert whose rows may leave keys out copies each such column's
@@ -2314,10 +2366,15 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
                     None => {
                         let ty = declared(&m.ty, f.table.is_some()).or_else(|| probe.columns.get(k).map(|c| c.ty.clone())).unwrap_or_else(Type::unknown);
                         let ty = if dialect == Dialect::Mysql { of_length(ty, &m.ty) } else { ty };
+                        let ty = match stored.params.iter().find(|p| p.name == alone(k)) {
+                            Some(column) => held_to(ty, &column.ty),
+                            None => ty,
+                        };
                         // A `not null` member takes no JSON null either, whatever its column's schema admits.
-                        let column = stored.params.iter().find(|p| p.name == alone(k)).and_then(|p| p.ty.schema());
-                        let column = if m.not_null { column.map(|schema| crate::schema_type::non_null(&schema)) } else { column };
-                        ty.with_document(column.as_ref())
+                        match ty.schema().filter(|_| m.not_null) {
+                            Some(schema) => Type { kind: Type::json_schema_of(crate::schema_type::non_null(&schema)).kind, ..ty },
+                            None => ty,
+                        }
                     }
                 },
                 nullable: !m.not_null,
@@ -3005,6 +3062,21 @@ mod tests {
         assert_eq!(&sql[f.region.0..f.region.1], &sql[19..sql.len() - " returning id".len()]);
         assert_eq!(&sql[f.head.0..f.head.1], ":events::rows");
         assert!(err("insert into events :events::rows('id int8 not null')", Dialect::Postgres).contains("written bare in the parentheses"));
+    }
+
+    #[test]
+    fn an_insert_of_members_alone_keeps_what_sqlite_wrote_before_into() {
+        let alone = |sql: &str, dialect: Dialect| find(sql, dialect, &Server::default()).unwrap().iter().find_map(|f| stored_alone(f, sql, dialect, &Server::default()));
+        assert_eq!(alone("with x as (select 1) INSERT  or Ignore INTO t as u :r::rows(a text, b json('{}'), c int)", Dialect::Sqlite).as_deref(), Some("INSERT  or Ignore INTO t (\"a\", \"c\") VALUES (:m0, :m2)"));
+        assert_eq!(alone("replace into \"T\" :r::rows(a text)", Dialect::Sqlite).as_deref(), Some("replace into \"T\" (\"a\") VALUES (:m0)"));
+        // A comment says nothing of what is written, and hides none of it.
+        assert_eq!(alone("insert /* or ignore */ into t :r::rows(a text)", Dialect::Sqlite).as_deref(), Some("insert /* or ignore */ into t (\"a\") VALUES (:m0)"));
+        assert_eq!(alone("insert or ignore -- skip a duplicate insert \ninto t :r::rows(a text)", Dialect::Sqlite).as_deref(), Some("insert or ignore -- skip a duplicate insert \ninto t (\"a\") VALUES (:m0)"));
+        assert_eq!(alone("insert /* */ into s.t :r::rows(a text)", Dialect::Postgres).as_deref(), Some("INSERT INTO s.t (\"a\") VALUES (:m0)"));
+        // MySQL's collations let text no list holds by, so there JSON alone is asked about.
+        assert_eq!(alone("insert into t :r::rows(a text, b json)", Dialect::Mysql).as_deref(), Some("INSERT INTO t (`b`) VALUES (:m1)"));
+        assert_eq!(alone("insert into t :r::rows(a text)", Dialect::Mysql), None);
+        assert_eq!(alone("select * from :r::rows(a text) as r", Dialect::Postgres), None);
     }
 
     #[test]
