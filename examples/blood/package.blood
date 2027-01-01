@@ -1,6 +1,6 @@
 Package {
     name: "app"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     entry: "app.main"
     caps: [.Clock, .Fs, .Net, .Random, .Env, .Stdio]
     test_caps: [.Clock, .Fs, .Net, .Random, .Env, .Stdio]

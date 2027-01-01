@@ -65,7 +65,7 @@ create table bookings (
 
 ## Setup
 
-To use Reylo in Blood, you need Blood 0.0.28 and a dev database:
+To use Reylo in Blood, you need Blood 0.0.30 and a dev database:
 
 - **Postgres** 14 to 19
 - **SQLite**
@@ -89,7 +89,7 @@ Then add the packages the generated code uses:
 ```blood tab="Postgres" title="package.blood"
 Package {
     name: "app"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     caps: [.Clock, .Fs, .Net, .Random, .Env, .Stdio]
     deps: [
         Dep { name: "crypto", source: .Blood }
@@ -108,7 +108,7 @@ Package {
 ```blood tab="SQLite" title="package.blood"
 Package {
     name: "app"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     caps: [.Clock, .Fs, .Random, .Stdio]
     deps: [
         Dep { name: "sql", source: .Blood, caps: [.Clock] }
@@ -540,8 +540,8 @@ What Blood's packages can't do yet:
 | JSON's own `null` in a composite's `jsonb` field | It reads as `.None`, as an empty field does. Select the field on its own to tell them apart |
 | An `hstore` field in a composite | It reads as JSON, and is sent as Postgres's text |
 | Arrays of arrays of a composite, or an array whose first index isn't 1 | Select `to_jsonb(column)` |
-| On SQLite, `json_group_array`, `with recursive`, `right join`, `full join`, `natural join`, or `between` with a cast | Blood's SQLite can't run them yet |
-| On SQLite, `update … from`, `with … insert`, `with … delete`, or `group_concat(… order by …)` | The same. Write a subquery |
+| On SQLite, `json_group_array`, `json_group_object`, `with recursive`, `right join`, `full join`, `natural join`, or `between` with a cast | Blood's SQLite can't run them yet |
+| On SQLite, `update … from`, a `with` before an `insert`, `update`, or `delete`, or `group_concat(… order by …)` | The same. Write a subquery |
 | `2026-01-01T10:00:00.000Z` in a SQLite `datetime` column | Declare the column `timestamptz`, or set `datetime: str` |
 | Columns of one name with different `check` lists | Alias one, as `status as order_status` |
 | Batches and streams | Run the queries in one `sql.tx`, or page with `limit` |

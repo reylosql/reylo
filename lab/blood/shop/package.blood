@@ -1,6 +1,6 @@
 Package {
     name: "shop"
-    toolchain: "0.0.28"
+    toolchain: "0.0.30"
     caps: [.Clock, .Fs, .Random, .Stdio]
     test_caps: [.Clock, .Fs, .Random, .Stdio]
     deps: [

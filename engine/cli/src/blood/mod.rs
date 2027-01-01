@@ -26,6 +26,8 @@ pub(crate) const USAGE: &str = "Usage: reylo generate:blood [<file.sql | directo
                      --out <file.blood> [--namespace <name>] [--url <url>]
                      [--check]
 
+A preview: what it writes may change in any release.
+
 Writes every .sql file's query into one Blood module, typed by the project's
 database or --url. Each is a function named after its file, get_user.sql as
 get_user, which runs on Blood's sql package. Reads Postgres and SQLite, the
