@@ -749,7 +749,7 @@ REYLO_REQUIRE_LIVE=1 cargo check
 
 Changing `REYLO_REQUIRE_LIVE` reruns Cargo macros and build scripts. Leaving it as it was doesn't make them analyze again. To check your migrations, compile fresh against a migrated database, or generate a committed `src/queries.rs` again. Compiling the committed file alone only checks that its `.sql` files haven't changed, with `include_str!`. It never checks the database.
 
-## tokio-postgres
+## tokio-postgres [preview]
 
 In a crate that depends on tokio-postgres, the same macros run on it:
 
@@ -835,7 +835,7 @@ let ran = reylo::migrate!().run(&mut client).await?;
 
 In a crate with both drivers, `reylo::migrate!()` runs on sqlx, and `reylo::tokio_postgres::migrate!()` on tokio-postgres. Connect directly, never through a transaction pooler ([Running migrations from code](/docs/migrate/usage#api)). Pass a client that isn't in a transaction.
 
-## tiberius
+## tiberius [preview]
 
 SQL Server's queries run on tiberius, with the same macros:
 
@@ -924,7 +924,7 @@ let ran = reylo::migrate!().run(&mut client).await?;
 
 Pass a client that isn't in a transaction. A run refuses one that is. In a crate with another driver too, write `reylo::tiberius::migrate!()`.
 
-## clickhouse
+## clickhouse [preview]
 
 ClickHouse's queries run on the official `clickhouse` crate, with the same macros:
 
