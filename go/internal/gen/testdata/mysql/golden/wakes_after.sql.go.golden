@@ -29,7 +29,7 @@ func (q WakesAfterQuery) Run(ctx context.Context, db DBTX) ([]WakesAfterRow, err
 		return nil, err
 	}
 	defer stmt.Close()
-	rows, err := stmt.QueryContext(ctx, reyloMySQLTimeArg(6, q.After))
+	rows, err := stmt.QueryContext(ctx, reyloNamed("wakes_after.sql: parameter :after", reyloMySQLTimeArg(6, q.After)))
 	if err != nil {
 		return nil, err
 	}
@@ -38,7 +38,7 @@ func (q WakesAfterQuery) Run(ctx context.Context, db DBTX) ([]WakesAfterRow, err
 
 // All runs the statement and yields its rows as they arrive.
 func (q WakesAfterQuery) All(ctx context.Context, db DBTX) iter.Seq2[WakesAfterRow, error] {
-	return reyloEachPrepared(ctx, db, wakesAfterSQL, []any{reyloMySQLTimeArg(6, q.After)}, scanWakesAfterRow)
+	return reyloEachPrepared(ctx, db, wakesAfterSQL, []any{reyloNamed("wakes_after.sql: parameter :after", reyloMySQLTimeArg(6, q.After))}, scanWakesAfterRow)
 }
 
 func scanWakesAfterRow(rows *sql.Rows) (r WakesAfterRow, err error) {

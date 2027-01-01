@@ -34,7 +34,7 @@ func (q CastLimitsQuery) Run(ctx context.Context, db DBTX) (CastLimitsRow, error
 		return CastLimitsRow{}, err
 	}
 	defer stmt.Close()
-	rows, err := stmt.QueryContext(ctx, reyloNamed("cast_limits.sql: parameter :total", reyloMySQLWithin(4, 2, reyloExactText(&q.Total))), reyloNamed("cast_limits.sql: parameter :at", reyloStampArg("datetime", 3, &q.At)), reyloNamed("cast_limits.sql: parameter :bare", reyloStampArg("datetime", 6, &q.Bare)), reyloMySQLTimeArg(1, q.Span))
+	rows, err := stmt.QueryContext(ctx, reyloNamed("cast_limits.sql: parameter :total", reyloMySQLWithin(4, 2, reyloExactText(&q.Total))), reyloNamed("cast_limits.sql: parameter :at", reyloStampArg("datetime", 3, &q.At)), reyloNamed("cast_limits.sql: parameter :bare", reyloStampArg("datetime", 6, &q.Bare)), reyloNamed("cast_limits.sql: parameter :span", reyloMySQLTimeArg(1, q.Span)))
 	if err != nil {
 		return CastLimitsRow{}, err
 	}

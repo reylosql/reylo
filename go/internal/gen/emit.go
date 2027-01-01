@@ -750,12 +750,11 @@ func (m *mapper) written(s Slot, goType, field string) string {
 		return use("reyloRowsArg", fmt.Sprintf("%s, %t", field, nullable))
 	}
 	if c := m.pkg.codec(t); strings.HasPrefix(c, civilPath+".") {
-		if m.pkg.dialect != "sqlserver" && c == civilPath+".Date" {
-			// Its text, which the value gives itself.
-			return field
-		}
 		if !strings.HasPrefix(goType, "*") {
 			field = "&" + field
+		}
+		if m.pkg.dialect != "sqlserver" && c == civilPath+".Date" {
+			return use("reyloCivilDateArg", field)
 		}
 		if m.pkg.dialect != "sqlserver" {
 			return use("reyloCivilTimeArg", cut(field))

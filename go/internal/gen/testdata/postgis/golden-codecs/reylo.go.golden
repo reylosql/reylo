@@ -526,6 +526,10 @@ func reyloWriteGeom(v geom.T) (*string, error) {
 	if reyloIsNil(v) {
 		return nil, nil
 	}
+	if n := v.SRID(); n < 0 || n > 999999 {
+		// PostGIS makes it another, with a notice alone.
+		return nil, fmt.Errorf("%d is no SRID of PostGIS's, from 0 to 999999", n)
+	}
 	b, err := ewkb.Marshal(v, binary.LittleEndian)
 	if err != nil {
 		return nil, err

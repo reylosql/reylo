@@ -772,7 +772,7 @@ Name a type by its import path. These are the choices:
 
 A value the type can't hold returns an error that names the column, such as `NaN` for a `decimal.Decimal`, or a decimal that isn't exactly a `float64`.
 
-The `pgtype` and pgvector types work on Postgres only. A `string` date or time is ISO 8601, like `2026-12-29T10:11:12.5`, with an instant in UTC. On MySQL it's as MySQL writes it.
+The `pgtype` and pgvector types work on Postgres only. A `string` date or time is ISO 8601, like `2026-12-29T10:11:12.5`, with an instant in UTC. On MySQL it's as MySQL writes it, and `datetime` sets the type of `TIMESTAMP` too.
 
 ### SQLite columns
 
@@ -987,6 +987,7 @@ user, err := db.GetUserQuery{ID: 1}.Run(ctx, conn)
 Driver details to keep in mind:
 
 - **MySQL timestamps:** MySQL returns `TIMESTAMP` in the session time zone, while `go-sql-driver/mysql` defaults `loc` to UTC. Set `loc=UTC&time_zone=%27%2B00%3A00%27` in your DSN so `time.Time` holds the stored instant. In a `loc` with daylight saving, the driver misreads a `DATETIME` in the hour the clocks skip.
+- **MySQL dates that aren't real:** Passing one is an error, such as `2026-02-30`. To read a table that holds `2026-05-00` or `0000-00-00`, leave `parseTime` off. With it on, the driver reads them as other days.
 - **MySQL `FLOAT`:** MySQL writes `FLOAT` with six significant digits on its text protocol, which `go-sql-driver/mysql` uses for statements without parameters.
 - **SQLite dates as text:** Select `cast(day as blob)` to get the stored text as `[]byte`. Some drivers turn `cast(day as text)` into a `time.Time`, and reading that row fails.
 - **SQLite dates as numbers:** Select `cast(day as integer)`. Some drivers otherwise read any number as Unix time, so `20260102` becomes a day in 1970.

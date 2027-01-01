@@ -304,14 +304,15 @@ func inputs(args []string) ([]*dir, error) {
 		if err != nil {
 			return err
 		}
-		d := &dir{path: path}
+		d, left := &dir{path: path}, false
 		for _, e := range entries {
+			left = left || ours(filepath.Join(path, e.Name()))
 			// Go builds no file whose name starts with an underscore or a dot.
 			if !e.IsDir() && strings.HasSuffix(e.Name(), ".sql") && !strings.HasPrefix(e.Name(), "_") && !strings.HasPrefix(e.Name(), ".") {
 				d.files = append(d.files, filepath.Join(path, e.Name()))
 			}
 		}
-		if len(d.files) > 0 || generated(filepath.Join(path, "reylo.go")) {
+		if len(d.files) > 0 || left {
 			byPath[identity(path)] = d
 		}
 		return nil
@@ -459,6 +460,11 @@ func packageOf(path string) (string, error) {
 	return packageName(filepath.Base(abs)), nil
 }
 
+// ours says whether path is a file this generator writes, by its name and its first line.
+func ours(path string) bool {
+	return (strings.HasSuffix(path, ".sql.go") || filepath.Base(path) == "reylo.go") && generated(path)
+}
+
 func generated(path string) bool {
 	f, err := os.Open(path)
 	if err != nil {
@@ -544,29 +550,34 @@ type change struct {
 
 // changed is what a package's files need: each that isn't as it is generated, whatever git made of its line endings,
 // and each this generator wrote that the package no longer has, a .sql.go whose .sql file is gone, or reylo.go once
-// every one is.
+// every one is. Those come first, and a name is the directory's own: where case is no difference between two names,
+// removing get_user.sql.go after Get_User.sql.go is written would leave neither.
 func changed(path string, outs map[string][]byte) ([]change, error) {
-	var of []change
-	for _, name := range slices.Sorted(maps.Keys(outs)) {
-		p := filepath.Join(path, name)
-		old, err := os.ReadFile(p)
-		switch {
-		case errors.Is(err, fs.ErrNotExist):
-			of = append(of, change{p, "missing", outs[name]})
-		case err != nil:
-			return nil, err
-		case !bytes.Equal(bytes.ReplaceAll(old, []byte("\r\n"), []byte("\n")), outs[name]):
-			of = append(of, change{p, "out of date", outs[name]})
-		}
-	}
 	entries, err := os.ReadDir(path)
 	if err != nil {
 		return nil, err
 	}
+	var of []change
+	held := map[string]bool{}
 	for _, e := range entries {
 		name := e.Name()
-		if p := filepath.Join(path, name); (strings.HasSuffix(name, ".sql.go") || name == "reylo.go") && outs[name] == nil && generated(p) {
+		held[name] = true
+		if p := filepath.Join(path, name); outs[name] == nil && ours(p) {
 			of = append(of, change{p, "left over from a query that is gone", nil})
+		}
+	}
+	for _, name := range slices.Sorted(maps.Keys(outs)) {
+		p := filepath.Join(path, name)
+		if !held[name] {
+			of = append(of, change{p, "missing", outs[name]})
+			continue
+		}
+		old, err := os.ReadFile(p)
+		if err != nil {
+			return nil, err
+		}
+		if !bytes.Equal(bytes.ReplaceAll(old, []byte("\r\n"), []byte("\n")), outs[name]) {
+			of = append(of, change{p, "out of date", outs[name]})
 		}
 	}
 	return of, nil

@@ -131,4 +131,14 @@ func TestCommand(t *testing.T) {
 	if held := written(); held["db/old.sql.go"] != "" || held["other/list.sql.go"] == before["other/list.sql.go"] {
 		t.Errorf("left %v", slices.Sorted(maps.Keys(held)))
 	}
+
+	// One renamed in its case alone keeps its code, under the new name.
+	if err := os.Rename(filepath.Join(root, "other", "list.sql"), filepath.Join(root, "other", "List.sql")); err != nil {
+		t.Fatal(err)
+	}
+	expect("a renamed query", nil, all, 0, "✓ Wrote ")
+	expect("a check of the renamed query", nil, check, 0, "» No change to 2 packages")
+	if names, err := filepath.Glob(filepath.Join(root, "other", "*.go")); err != nil || len(names) != 2 || filepath.Base(names[0]) != "List.sql.go" {
+		t.Errorf("left %v %v", names, err)
+	}
 }

@@ -404,18 +404,31 @@ func TestPackageFiles(t *testing.T) {
 	}
 
 	os.Remove(filepath.Join(dir, "a.sql"))
-	if said := write(map[string][]byte{"b.sql.go": src("b2"), "reylo.go": src("shared")}); said != "b.sql.go out of date, a.sql.go left over from a query that is gone" {
+	if said := write(map[string][]byte{"b.sql.go": src("b2"), "reylo.go": src("shared")}); said != "a.sql.go left over from a query that is gone, b.sql.go out of date" {
 		t.Fatalf("wrote %s", said)
 	}
 	has("b.sql", "b.sql.go", "db.go", "reylo.go")
 
-	os.Remove(filepath.Join(dir, "b.sql"))
+	// Renamed in its case alone, which some file systems see no difference in.
+	os.Rename(filepath.Join(dir, "b.sql"), filepath.Join(dir, "B.sql"))
+	if said := write(map[string][]byte{"B.sql.go": src("b2"), "reylo.go": src("shared")}); said != "b.sql.go left over from a query that is gone, B.sql.go missing" {
+		t.Fatalf("wrote %s", said)
+	}
+	has("B.sql", "B.sql.go", "db.go", "reylo.go")
+
+	os.Remove(filepath.Join(dir, "B.sql"))
 	if dirs, err := inputs([]string{dir}); err != nil || len(dirs) != 1 || len(dirs[0].files) != 0 {
 		t.Fatalf("a package whose statements are gone: %+v %v", dirs, err)
 	}
 	if said := write(nil); strings.Count(said, "left over") != 2 {
 		t.Fatalf("removed %s", said)
 	}
+	has("db.go")
+	put("a.sql.go", string(src("a")))
+	if dirs, err := inputs([]string{dir}); err != nil || len(dirs) != 1 {
+		t.Fatalf("a statement's code alone: %+v %v", dirs, err)
+	}
+	write(nil)
 	has("db.go")
 	if dirs, err := inputs([]string{dir}); err != nil || len(dirs) != 0 {
 		t.Fatalf("a directory with nothing of reylo's: %+v %v", dirs, err)

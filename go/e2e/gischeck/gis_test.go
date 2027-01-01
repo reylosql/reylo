@@ -94,7 +94,7 @@ func TestPostGIS(t *testing.T) {
 			if r, err := (giscodecs.GetPlaceQuery{ID: 8}).Run(ctx, conn); err != nil || !reflect.DeepEqual(r.Spot, point(1, 2)) {
 				t.Errorf("read %+v %v", r, err)
 			}
-			for want, spot := range map[string]geom.T{"does not match column SRID": geom.NewPointFlat(geom.XY, []float64{1, 2}).SetSRID(3857), "it is null, and the statement takes no null for it": nil} {
+			for want, spot := range map[string]geom.T{"does not match column SRID": geom.NewPointFlat(geom.XY, []float64{1, 2}).SetSRID(3857), "-1 is no SRID of PostGIS's": geom.NewPointFlat(geom.XY, []float64{1, 2}).SetSRID(-1), "it is null, and the statement takes no null for it": nil} {
 				if _, err := (giscodecs.InsertPlaceQuery{ID: 7, Spot: spot}).Run(ctx, conn); err == nil || !strings.Contains(err.Error(), want) {
 					t.Errorf("%v: %v", spot, err)
 				}

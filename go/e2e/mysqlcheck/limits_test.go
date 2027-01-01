@@ -12,6 +12,7 @@ import (
 	"github.com/reylosql/reylo/go/e2e/dsn"
 	"github.com/reylosql/reylo/go/e2e/mysqlcodecs"
 	"github.com/reylosql/reylo/go/e2e/mysqldb"
+	"github.com/reylosql/reylo/go/e2e/mysqlplain"
 	"github.com/shopspring/decimal"
 )
 
@@ -108,6 +109,70 @@ func TestLimits(t *testing.T) {
 				if _, err := coded.Run(t.Context(), tx); err == nil || !strings.Contains(err.Error(), "parameter :total: "+want) {
 					t.Errorf("a decimal.Decimal of %s: %v", total, err)
 				}
+			}
+		})
+	}
+}
+
+// TestRealTimes gives days and times there aren't, and ones MySQL doesn't hold, in each Go type. A cast makes one a null,
+// which turns off a filter such as `:until::date is null or day <= :until::date`, or the nearest time it has.
+func TestRealTimes(t *testing.T) {
+	ctx := t.Context()
+	for _, params := range []string{"", "parseTime=true", "interpolateParams=true"} {
+		t.Run(params, func(t *testing.T) {
+			db, err := sql.Open("mysql", dsn.MySQL(os.Getenv("MYSQL_URL"), params))
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer db.Close()
+			is := func(what string, err error) {
+				t.Helper()
+				if err == nil || !strings.Contains(err.Error(), "is no real date or time") {
+					t.Errorf("%s: %v", what, err)
+				}
+			}
+			for _, day := range []string{"2026-02-30", "2026-13-01", "2026-00-10", "0000-00-00", "12026-01-01"} {
+				_, err := mysqlplain.UsersBornQuery{Born: day}.Run(ctx, db)
+				is(day, err)
+			}
+			for _, at := range []string{"2026-02-30T10:00", "2026-02-10T24:00:00", "2026-02-10 23:59:60", "0000-00-00 00:00:00", "2026-02-29"} {
+				_, err := mysqlplain.CastLimitsQuery{Total: 1, At: at, Bare: "2026-02-10"}.Run(ctx, db)
+				is(at, err)
+			}
+			for _, day := range []civil.Date{{}, {Year: 2026, Month: 2, Day: 30}, {Year: 20260, Month: 2, Day: 3}} {
+				_, err := mysqlcodecs.UsersBornQuery{Born: day}.Run(ctx, db)
+				is(day.String(), err)
+				_, err = mysqlcodecs.CastLimitsQuery{At: civil.DateTime{Date: day}, Bare: civil.DateTime{Date: civil.Date{Year: 2026, Month: 2, Day: 3}}}.Run(ctx, db)
+				is(day.String(), err)
+			}
+			for _, year := range []int{-1, 10000} {
+				_, err := mysqldb.UsersBornQuery{Born: time.Date(year, 1, 1, 0, 0, 0, 0, time.UTC)}.Run(ctx, db)
+				is("a year", err)
+				if _, err := (mysqldb.CastLimitsQuery{Total: "1", At: time.Date(year, 1, 1, 0, 0, 0, 0, time.UTC)}).Run(ctx, db); err == nil || !strings.Contains(err.Error(), "year is not in the range") {
+					t.Errorf("the year %d: %v", year, err)
+				}
+			}
+			for _, span := range []time.Duration{839 * time.Hour, -839 * time.Hour} {
+				if _, err := (mysqldb.CastLimitsQuery{Total: "1", Span: span}).Run(ctx, db); err == nil || !strings.Contains(err.Error(), "is longer than MySQL's TIME") {
+					t.Errorf("%v: %v", span, err)
+				}
+			}
+			// The zero time, which the driver writes as 0000-00-00, is the first instant of the year 1.
+			if r, err := (mysqldb.CastLimitsQuery{Total: "1"}).Run(ctx, db); err != nil || !r.At.IsZero() || !r.Bare.IsZero() {
+				t.Errorf("the zero time: %+v %v", r, err)
+			}
+			var text string
+			if _, err := db.ExecContext(ctx, "delete from invoices where id = 90"); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := (mysqldb.InsertInvoiceQuery{ID: 90, Total: "1", SeenAt: time.Unix(1, 0)}).Run(ctx, db); err != nil {
+				t.Fatal(err)
+			}
+			if err := db.QueryRowContext(ctx, "select concat_ws(' ', due, sent_at) from invoices where id = 90").Scan(&text); err != nil || text != "0001-01-01 0001-01-01 00:00:00.000000" {
+				t.Errorf("the zero time is stored as %s %v", text, err)
+			}
+			if _, err := db.ExecContext(ctx, "delete from invoices where id = 90"); err != nil {
+				t.Fatal(err)
 			}
 		})
 	}

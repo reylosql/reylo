@@ -485,7 +485,7 @@ func reyloParseMySQLTime(src any) (time.Duration, error) {
 	return d, nil
 }
 `},
-	"reyloMySQLTimeArg": {imports: []string{"fmt", "math", "time"}, src: `// reyloMySQLTimeArg writes a duration as MySQL's TIME, [-]H:MM:SS.ffffff, cut to digits of a second, 6 where its
+	"reyloMySQLTimeArg": {imports: []string{"fmt", "math", "time"}, needs: []string{"reyloUnwritten"}, src: `// reyloMySQLTimeArg writes a duration as MySQL's TIME, [-]H:MM:SS.ffffff, cut to digits of a second, 6 where its
 // type keeps no fewer, or nil for a nil pointer.
 func reyloMySQLTimeArg[T time.Duration | *time.Duration](digits int, v T) any {
 	var d time.Duration
@@ -503,6 +503,10 @@ func reyloMySQLTimeArg[T time.Duration | *time.Duration](digits int, v T) any {
 		sign, d = "-", -d
 	}
 	d = d.Truncate(time.Duration(math.Pow10(9 - digits)))
+	if d > 838*time.Hour+59*time.Minute+59*time.Second {
+		// MySQL makes a longer one the longest it holds.
+		return reyloUnwritten{fmt.Errorf("%s%v is longer than MySQL's TIME, whose most is 838:59:59", sign, d)}
+	}
 	return fmt.Sprintf("%s%d:%02d:%02d.%06d", sign, d/time.Hour, d/time.Minute%60, d/time.Second%60, d%time.Second/time.Microsecond)
 }
 `},
@@ -1062,14 +1066,14 @@ func reyloFillMap[M ~map[K]V, K comparable, V any](m *M) *M {
 	return m
 }
 `},
-	"reyloDayText": {imports: []string{"time"}, src: `// reyloDayText binds a date as the text of the value's own day, or nil for a nil pointer.
+	"reyloDayText": {imports: []string{"time"}, needs: []string{"reyloRealTime"}, src: `// reyloDayText binds a date as the text of the value's own day, or nil for a nil pointer.
 func reyloDayText[T time.Time | *time.Time](v T) any {
 	switch v := any(v).(type) {
 	case time.Time:
-		return v.Format(time.DateOnly)
+		return reyloRealTime(v.Format(time.DateOnly))
 	case *time.Time:
 		if v != nil {
-			return v.Format(time.DateOnly)
+			return reyloRealTime(v.Format(time.DateOnly))
 		}
 	}
 	return nil
@@ -1078,16 +1082,22 @@ func reyloDayText[T time.Time | *time.Time](v T) any {
 	"reyloTimeArg": {imports: []string{"math", "time"}, src: `// reyloTimeArg cuts a time to digits of a second, 6 where its type keeps no fewer, since MySQL rounds a finer one:
 // 23:59:59.999999999 up to the next day. The driver writes it in the zone its DSN names, UTC by default.
 func reyloTimeArg[T time.Time | *time.Time](digits int, v T) any {
-	keep := time.Duration(math.Pow10(9 - digits))
+	var t time.Time
 	switch v := any(v).(type) {
 	case time.Time:
-		return v.Truncate(keep)
+		t = v
 	case *time.Time:
-		if v != nil {
-			return v.Truncate(keep)
+		if v == nil {
+			return nil
 		}
+		t = *v
 	}
-	return nil
+	t = t.Truncate(time.Duration(math.Pow10(9 - digits)))
+	if t.IsZero() {
+		// The driver writes the zero time as 0000-00-00, and a nanosecond past it, which MySQL drops, as 0001-01-01.
+		t = t.Add(time.Nanosecond)
+	}
+	return t
 }
 `},
 	"reyloDay": {imports: []string{"time"}, src: `// reyloDay is the day of a date the driver gives, at midnight in UTC. The driver may give it at midnight in
@@ -1857,7 +1867,18 @@ func reyloWriteStamp(kind string) func(string) (*string, error) {
 	}
 }
 `},
-	"reyloStampArg": {needs: []string{"reyloStamp", "reyloUnwritten"}, src: `// reyloStampArg binds a date's or a time's text, or nil for a nil pointer.
+	"reyloRealTime": {imports: []string{"fmt", "strings", "time"}, needs: []string{"reyloUnwritten"}, src: `// reyloRealTime binds a date's or a time's text, or an error where there's no such day or time of day. MySQL's CAST
+// makes one NULL, and a filter that a null turns off then keeps every row.
+func reyloRealTime(text string) any {
+	const layout = "2006-01-02 15:04:05"
+	at, _, _ := strings.Cut(strings.Replace(text, "T", " ", 1), ".")
+	if _, err := time.Parse(layout[:min(len(at), len(layout))], at); err != nil {
+		return reyloUnwritten{fmt.Errorf("%q is no real date or time, in the years 0 to 9999", text)}
+	}
+	return text
+}
+`},
+	"reyloStampArg": {needs: []string{"reyloStamp", "reyloRealTime"}, src: `// reyloStampArg binds a date's or a time's text, or nil for a nil pointer.
 func reyloStampArg(kind string, digits int, v *string) any {
 	if v == nil {
 		return nil
@@ -1866,7 +1887,7 @@ func reyloStampArg(kind string, digits int, v *string) any {
 	if err != nil {
 		return reyloUnwritten{err}
 	}
-	return s
+	return reyloRealTime(s)
 }
 `},
 	"reyloStampTime": {imports: []string{"fmt", "time"}, needs: []string{"reyloUnwritten"}, src: `// reyloStampTime is a date's or a time's text as the time go-mssqldb takes, its wall clock in UTC, or nil for
@@ -1947,10 +1968,14 @@ func reyloReadGeom(format int16, src []byte, dst *geom.T) error {
 	return err
 }
 `},
-	"reyloWriteGeom": {imports: []string{"encoding/binary", goGeom, goGeom + "/encoding/ewkb"}, needs: []string{"reyloWriteGeometry", "reyloIsNil"}, src: `// reyloWriteGeom writes one of go-geom's geometries, or a null for nil.
+	"reyloWriteGeom": {imports: []string{"encoding/binary", "fmt", goGeom, goGeom + "/encoding/ewkb"}, needs: []string{"reyloWriteGeometry", "reyloIsNil"}, src: `// reyloWriteGeom writes one of go-geom's geometries, or a null for nil.
 func reyloWriteGeom(v geom.T) (*string, error) {
 	if reyloIsNil(v) {
 		return nil, nil
+	}
+	if n := v.SRID(); n < 0 || n > 999999 {
+		// PostGIS makes it another, with a notice alone.
+		return nil, fmt.Errorf("%d is no SRID of PostGIS's, from 0 to 999999", n)
 	}
 	b, err := ewkb.Marshal(v, binary.LittleEndian)
 	if err != nil {
@@ -2019,7 +2044,7 @@ func reyloParseGeom(src any) (geom.T, error) {
 	return geom.SetSRID(v, int(binary.LittleEndian.Uint32(b)))
 }
 `},
-	"reyloGeomArg": {imports: []string{"encoding/binary", "fmt", goGeom, goGeom + "/encoding/wkb"}, needs: []string{"reyloUnwritten", "reyloIsNil"}, src: `// reyloGeomArg binds one of go-geom's geometries as MySQL holds it, or nil for a null.
+	"reyloGeomArg": {imports: []string{"encoding/binary", "fmt", "math", goGeom, goGeom + "/encoding/wkb"}, needs: []string{"reyloUnwritten", "reyloIsNil"}, src: `// reyloGeomArg binds one of go-geom's geometries as MySQL holds it, or nil for a null.
 func reyloGeomArg(v geom.T) any {
 	if reyloIsNil(v) {
 		return nil
@@ -2027,6 +2052,9 @@ func reyloGeomArg(v geom.T) any {
 	b, err := wkb.Marshal(v, binary.LittleEndian)
 	if err == nil && v.Layout() != geom.XY && v.Layout() != geom.NoLayout {
 		err = fmt.Errorf("MySQL holds no geometry with the coordinates %v", v.Layout())
+	}
+	if uint64(v.SRID()) > math.MaxUint32 {
+		err = fmt.Errorf("%d is no SRID of MySQL's, from 0 to 4294967295", v.SRID())
 	}
 	if err != nil {
 		return reyloUnwritten{err}
@@ -2435,7 +2463,15 @@ func reyloWriteCivil[T civil.Date | civil.Time | civil.DateTime](v T) (*string, 
 	return &s, nil
 }
 `},
-	"reyloCivilTimeArg": {imports: []string{civilPath, "math"}, src: `// reyloCivilTimeArg cuts a time to digits of a second, 6 on MySQL where its type keeps no fewer, since it rounds a
+	"reyloCivilDateArg": {imports: []string{civilPath}, needs: []string{"reyloRealTime"}, src: `// reyloCivilDateArg binds a date as its text, or nil for a nil pointer.
+func reyloCivilDateArg(v *civil.Date) any {
+	if v == nil {
+		return nil
+	}
+	return reyloRealTime(v.String())
+}
+`},
+	"reyloCivilTimeArg": {imports: []string{civilPath, "math"}, needs: []string{"reyloRealTime"}, src: `// reyloCivilTimeArg cuts a time to digits of a second, 6 on MySQL where its type keeps no fewer, since it rounds a
 // finer one: 23:59:59.999999999 up to the next day.
 func reyloCivilTimeArg[T civil.Time | civil.DateTime](digits int, v *T) any {
 	if v == nil {
@@ -2448,7 +2484,7 @@ func reyloCivilTimeArg[T civil.Time | civil.DateTime](digits int, v *T) any {
 		return v
 	case civil.DateTime:
 		v.Time.Nanosecond -= v.Time.Nanosecond % keep
-		return v
+		return reyloRealTime(v.String())
 	}
 	return nil
 }

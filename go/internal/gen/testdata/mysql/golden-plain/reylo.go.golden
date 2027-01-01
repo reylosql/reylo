@@ -1432,6 +1432,10 @@ func reyloMySQLTimeArg[T time.Duration | *time.Duration](digits int, v T) any {
 		sign, d = "-", -d
 	}
 	d = d.Truncate(time.Duration(math.Pow10(9 - digits)))
+	if d > 838*time.Hour+59*time.Minute+59*time.Second {
+		// MySQL makes a longer one the longest it holds.
+		return reyloUnwritten{fmt.Errorf("%s%v is longer than MySQL's TIME, whose most is 838:59:59", sign, d)}
+	}
 	return fmt.Sprintf("%s%d:%02d:%02d.%06d", sign, d/time.Hour, d/time.Minute%60, d/time.Second%60, d%time.Second/time.Microsecond)
 }
 
@@ -1609,6 +1613,17 @@ func reyloReadKeys[T any](dst *T, b []byte, keys []reyloJSONKey[T]) error {
 	return nil
 }
 
+// reyloRealTime binds a date's or a time's text, or an error where there's no such day or time of day. MySQL's CAST
+// makes one NULL, and a filter that a null turns off then keeps every row.
+func reyloRealTime(text string) any {
+	const layout = "2006-01-02 15:04:05"
+	at, _, _ := strings.Cut(strings.Replace(text, "T", " ", 1), ".")
+	if _, err := time.Parse(layout[:min(len(at), len(layout))], at); err != nil {
+		return reyloUnwritten{fmt.Errorf("%q is no real date or time, in the years 0 to 9999", text)}
+	}
+	return text
+}
+
 // reyloReplaced says whether the JSON of v has another text than v: encoding/json writes U+FFFD in place of
 // each byte that isn't UTF-8.
 func reyloReplaced(b []byte, v any) error {
@@ -1767,7 +1782,7 @@ func reyloStampArg(kind string, digits int, v *string) any {
 	if err != nil {
 		return reyloUnwritten{err}
 	}
-	return s
+	return reyloRealTime(s)
 }
 
 // reyloText is the text a driver gives a value as.
