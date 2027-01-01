@@ -806,6 +806,11 @@ func (m *mapper) written(s Slot, goType, field string) string {
 		return use("reyloWallClockArg", field)
 	case t.Kind == "duration":
 		return use("reyloMySQLTimeArg", cut(field))
+	case t.Label == "year" && m.pkg.dialect == "mysql":
+		if !strings.HasPrefix(goType, "*") {
+			field = "&" + field
+		}
+		return use("reyloYear", field)
 	case t.Kind == "uuid":
 		return use("reyloUUIDArg", field)
 	case isSet(t):
@@ -972,6 +977,9 @@ func (m *mapper) sqlMember(t *Type, goType, field string) string {
 		return use("reyloLabels")
 	case t.Kind == "duration":
 		return cut("reyloMySQLTimeArg")
+	case t.Label == "year" && m.pkg.dialect == "mysql":
+		pointer()
+		return use("reyloYear")
 	case t.Kind == "float" && m.pkg.dialect == "sqlite":
 		pointer()
 		return use("reyloSQLiteReal")

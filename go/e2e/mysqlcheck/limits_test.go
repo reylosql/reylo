@@ -157,6 +157,11 @@ func TestRealTimes(t *testing.T) {
 					t.Errorf("%v: %v", span, err)
 				}
 			}
+			for _, year := range []int16{26, 1900, 2156, -1} {
+				if _, err := (mysqldb.CastLimitsQuery{Total: "1", Joined: year}).Run(ctx, db); err == nil || !strings.Contains(err.Error(), "parameter :joined: ") || !strings.Contains(err.Error(), "is no YEAR of MySQL's") {
+					t.Errorf("the year %d: %v", year, err)
+				}
+			}
 			// The zero time, which the driver writes as 0000-00-00, is the first instant of the year 1.
 			if r, err := (mysqldb.CastLimitsQuery{Total: "1"}).Run(ctx, db); err != nil || !r.At.IsZero() || !r.Bare.IsZero() {
 				t.Errorf("the zero time: %+v %v", r, err)

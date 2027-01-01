@@ -485,6 +485,17 @@ func reyloParseMySQLTime(src any) (time.Duration, error) {
 	return d, nil
 }
 `},
+	"reyloYear": {imports: []string{"fmt"}, needs: []string{"reyloUnwritten"}, src: `// reyloYear binds a YEAR, or nil for a nil pointer. MySQL takes 26 for 2026, and a cast makes 1900 a null.
+func reyloYear(v *int16) any {
+	if v == nil {
+		return nil
+	}
+	if *v != 0 && (*v < 1901 || *v > 2155) {
+		return reyloUnwritten{fmt.Errorf("%d is no YEAR of MySQL's, which is 0 or from 1901 to 2155", *v)}
+	}
+	return *v
+}
+`},
 	"reyloMySQLTimeArg": {imports: []string{"fmt", "math", "time"}, needs: []string{"reyloUnwritten"}, src: `// reyloMySQLTimeArg writes a duration as MySQL's TIME, [-]H:MM:SS.ffffff, cut to digits of a second, 6 where its
 // type keeps no fewer, or nil for a nil pointer.
 func reyloMySQLTimeArg[T time.Duration | *time.Duration](digits int, v T) any {

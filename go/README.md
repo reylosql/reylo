@@ -212,7 +212,7 @@ A value the type can't hold is an error that names its column: a `NaN` in a `dec
 
 - **A `string` date or time** is ISO 8601's text, `2026-12-29T10:11:12.5`, and an instant's is in UTC, `2026-12-29T10:11:12.5Z`. MySQL's is as MySQL writes it, `2026-12-29 10:11:12.5`. Postgres's `infinity` and a year before 1, `0044-03-15 BC`, are in Postgres's own form. A parameter takes the same forms, or a space for the `T`. Another is an error, as a `datetime` with an offset is, or an `instant` with none, since a database would take it for another time.
 - **`datetime`** chooses the type of MySQL's `TIMESTAMP` too, whose text names no zone.
-- **A date or time that isn't real** is an error as a MySQL parameter, in any Go type: `2026-02-30`, `24:00:00`, `0000-00-00`, or a `TIME` past `838:59:59`. MySQL would read one in a cast as NULL, or as the longest time it has.
+- **A date or time that isn't real** is an error as a MySQL parameter, in any Go type: `2026-02-30`, `24:00:00`, `0000-00-00`, a `TIME` past `838:59:59`, or a `YEAR` that isn't 0 or from 1901 to 2155. MySQL would read one in a cast as NULL, or as the nearest it has.
 - **A `halfvec`** is rounded to its 16-bit floats by pgvector, as a `[]float32` or a `HalfVector`.
 - **A `float64` decimal** is the number whose shortest text it is, so `0.1` is `0.1`. From 2^53 on it's a whole number, and must be that one.
 - **A `geom.T`** has the longitude first, then the latitude, on both databases. Give one the SRID its column has, with `SetSRID`. PostGIS and MySQL refuse another, and MySQL refuses one left out too.
