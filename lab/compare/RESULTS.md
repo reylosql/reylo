@@ -1,19 +1,19 @@
 # Results
 
-Written by `./run.sh` on 2026-12-26. Each mark comes from what the tool answered; [probes.ts](probes.ts) holds the queries and the right answers, and [grade.ts](grade.ts) the rules.
+Written by `./run.sh` on 2027-01-01. Each mark comes from what the tool answered; [probes.ts](probes.ts) holds the queries and the right answers, and [grade.ts](grade.ts) the rules.
 
 | | Reylo | sqlc | PgTyped | TypedSQL | sqlx-ts | SafeQL | sqlx | TypeSQL | Postgres Typed SQL | Drizzle | Kysely | Prisma | TypeORM |
 | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- | --- |
-| Version | 0.13.0 | v1.32.0, sqlc-gen-typescript 0.1.3 | 2.6.0 | 7.10.1 | 0.49.0 | 6.1.0 | 0.9.1 | 0.25.0 | 0.1.0-beta.42 | 0.45.4 | 0.29.10 | 8.0.1 | 1.1.4 |
+| Version | 0.13.0 | v1.32.0, sqlc-gen-typescript 0.1.3 | 2.6.0 | 7.10.1 | 0.49.0 | 6.2.3 | 0.9.1 | 0.25.0 | 0.1.0-beta.42 | 0.45.4 | 0.29.10 | 8.0.2 | 1.1.4 |
 | No codegen | yes | no | no | no | no | partly | yes | no | partly | no | no | no | yes |
 | Live database | yes (3/3) | partly (2/3) | yes (3/3) | yes (3/3) | partly (1/3) | yes (3/3) | yes (3/3) | yes (3/3) | no (3/3) | no | no | no | no |
 | Nullable left joins | yes (20/20) | partly (9/13) | no (1/7) | partly (14/20) | no (3/20) | yes (7/7) | partly (14/20) | partly (11/20) | yes (7/7) | partly (17/20) | partly (17/20) | partly (6/7) | no (0/20) |
 | Nullable expressions | yes (57/57) | partly (22/38) | no (9/19) | partly (43/57) | partly (27/57) | yes (19/19) | partly (43/57) | partly (50/57) | yes (19/19) | partly (12/57) | partly (28/57) | partly (6/19) | partly (6/57) |
-| Parameter types | yes (17/17) | partly (10/12) | yes (7/7) | partly (12/17) | partly (16/17) | partly (5/7) | partly (7/17) | partly (16/17) | yes (7/7) | yes (17/17) | yes (17/17) | yes (7/7) | yes (17/17) |
-| Nullable parameters | yes (12/12) | partly (6/8) | no (0/4) | no (4/12) | partly (9/12) | no (0/4) | no (0/12) | yes (12/12) | no (2/4) | yes (12/12) | partly (3/12) | yes (3/3) | yes (12/12) |
+| Parameter types | yes (17/17) | partly (10/12) | yes (7/7) | partly (12/17) | partly (16/17) | partly (6/7) | partly (7/17) | partly (16/17) | yes (7/7) | yes (17/17) | yes (17/17) | yes (7/7) | yes (17/17) |
+| Nullable parameters | yes (12/12) | partly (6/8) | no (0/4) | no (4/12) | partly (9/12) | partly (1/4) | no (0/12) | yes (12/12) | no (2/4) | yes (12/12) | partly (3/12) | yes (3/3) | yes (12/12) |
 | Cardinality | yes (28/28) | no (0/18) | no (0/10) | no (0/28) | no (0/28) | no (0/10) | no (0/28) | partly (16/28) | partly (9/10) | no (0/28) | no (0/28) | no (0/10) | no (0/28) |
 | Nested JSON | yes (10/10) | no (0/7) | no (0/4) | no (0/10) | partly (7/10) | yes (4/4) | no (0/10) | partly (3/10) | yes (4/4) | yes (10/10) | yes (10/10) | yes (4/4) | yes (10/10) |
-| JSON Schema types | yes (2/2) | no (0/2) | no (0/2) | no (0/2) | no (0/2) | no (0/2) | no (0/2) | no (0/2) | no (0/2) | no (0/2) | no (0/2) | no (0/2) | no (0/2) |
+| JSON Schema types | yes (2/2) | no (0/2) | no (0/2) | no (0/2) | no (0/2) | partly (1/2) | no (0/2) | no (0/2) | no (0/2) | no (0/2) | no (0/2) | no (0/2) | no (0/2) |
 | Aggregates | yes (15/15) | no | no | no | no | no | no | no | no | partly (12/15) | partly (9/15) | partly (3/5) | no (0/15) |
 | Window functions | yes (12/12) | no | no | no | no | no | no | no | no | no (0/12) | no (0/12) | no (0/4) | no (0/12) |
 | Subqueries | yes (20/20) | no | no | no | no | no | no | no | no | partly (11/20) | partly (14/20) | partly (5/7) | partly (3/20) |
@@ -385,18 +385,16 @@ Written by `./run.sh` on 2026-12-26. Each mark comes from what the tool answered
 - postgres: `select payload from events`: `payload` is typed `object`
 - postgres: `insert into events (id, payload) values ($1, $2)`: parameter 2 is typed `object`, without its fields
 
-## SafeQL 6.1.0
+## SafeQL 6.2.3
 
 **No codegen**: partly. A run leaves changed source to commit: `right.ts`.
 
-**Parameter types**: partly, 5 of 7
+**Parameter types**: partly, 6 of 7
 
 - postgres: `insert into posts (id, author_id, title, score) values ($1, $2, $3, $4)`: a boolean value passes for parameter 3, which takes text
-- postgres: `select id from users where external_id = $1`: it reports an error: Invalid Query: operator does not exist: uuid = text Hint: No operator matches the given name and argument types. You might need to add explicit type casts.
 
-**Nullable parameters**: no, 0 of 4. It gives every parameter the same answer.
+**Nullable parameters**: partly, 1 of 4
 
-- postgres: `insert into users (id, email, name, nickname) values ($1, $2, $3, $4)`: a null value passes for parameter 1, which takes no null; a null value passes for parameter 2, which takes no null; a null value passes for parameter 3, which takes no null
 - postgres: `update users set nickname = $1 where id = $2`: a null value passes for parameter 2, which takes no null
 - postgres: `select name from users where id = $1`: a null value passes for parameter 1, which takes no null
 - postgres: `select id from users where nickname = $1`: a null value passes for parameter 1, which takes no null
@@ -414,9 +412,8 @@ Written by `./run.sh` on 2026-12-26. Each mark comes from what the tool answered
 - postgres: `select id from posts where author_id = $1`: it does not infer one
 - postgres: `delete from users where id = $1`: it does not infer one
 
-**JSON Schema types**: no, 0 of 2
+**JSON Schema types**: partly, 1 of 2
 
-- postgres: `select payload from events`: `payload` is typed `any`
 - postgres: `insert into events (id, payload) values ($1, $2)`: it reports an error: Invalid Query: The type "{ x: number; }" has no corresponding PostgreSQL type. Please add it manually using the "overrides.types" option: ```ts {   "connections": {     ...,     "overrides": {       "types": {         "PG TYPE (e.g. 'date')": "{ x: number; }"       }     }   } }
 
 **MySQL**: no. It is not available for MySQL.
@@ -921,7 +918,7 @@ Written by `./run.sh` on 2026-12-26. Each mark comes from what the tool answered
 - mysql: `select 'user' as kind, name as label from users union all select 'post', title from posts`: `kind` is typed `string`, without its values
 - sqlite: `select 'user' as kind, name as label from users union all select 'post', title from posts`: `kind` is typed `string`, without its values
 
-## Prisma 8.0.1
+## Prisma 8.0.2
 
 **No codegen**: no. A run leaves new files to commit: `prisma/contract.d.ts`, `prisma/contract.json`, `prisma/contract.prisma`.
 

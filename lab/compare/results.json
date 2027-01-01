@@ -19886,7 +19886,7 @@
   },
   "safeql": {
    "name": "SafeQL",
-   "version": "6.1.0",
+   "version": "6.2.3",
    "dbs": [
     "postgres"
    ],
@@ -19919,9 +19919,9 @@
         "columns": [
          {
           "name": "v",
-          "type": "number | null",
+          "type": "number",
           "kind": "num",
-          "nullable": true
+          "nullable": false
          }
         ],
         "cardinality": null
@@ -20558,7 +20558,7 @@
     },
     "parameter-types": {
      "state": "p",
-     "right": 5,
+     "right": 6,
      "total": 7,
      "results": [
       {
@@ -20633,19 +20633,19 @@
          {
           "type": "number",
           "kind": "num",
-          "nullable": true,
+          "nullable": false,
           "checksValues": true
          },
          {
           "type": "number",
           "kind": "num",
-          "nullable": true,
+          "nullable": false,
           "checksValues": true
          },
          {
           "type": "string",
           "kind": "any",
-          "nullable": true,
+          "nullable": false,
           "checksValues": true,
           "wrongValuePasses": "boolean"
          },
@@ -20718,17 +20718,26 @@
        "db": "postgres",
        "probe": "uuid",
        "sql": "select id from users where external_id = $1",
-       "ok": false,
-       "problems": [
-        "it reports an error: Invalid Query: operator does not exist: uuid = text\nHint: No operator matches the given name and argument types. You might need to add explicit type casts."
-       ],
-       "at": [
-        {}
-       ],
+       "ok": true,
+       "problems": [],
+       "at": [],
        "answer": {
-        "error": "Invalid Query: operator does not exist: uuid = text\nHint: No operator matches the given name and argument types. You might need to add explicit type casts.",
-        "params": null,
-        "columns": null,
+        "params": [
+         {
+          "type": "string",
+          "kind": "text",
+          "nullable": true,
+          "checksValues": true
+         }
+        ],
+        "columns": [
+         {
+          "name": "id",
+          "type": "number",
+          "kind": "num",
+          "nullable": false
+         }
+        ],
         "cardinality": null
        }
       },
@@ -20762,51 +20771,36 @@
      ]
     },
     "parameter-nullability": {
-     "state": "n",
-     "right": 0,
+     "state": "p",
+     "right": 1,
      "total": 4,
-     "note": "It gives every parameter the same answer.",
      "results": [
       {
        "db": "postgres",
        "probe": "insert",
        "sql": "insert into users (id, email, name, nickname) values ($1, $2, $3, $4)",
-       "ok": false,
-       "problems": [
-        "a null value passes for parameter 1, which takes no null",
-        "a null value passes for parameter 2, which takes no null",
-        "a null value passes for parameter 3, which takes no null"
-       ],
-       "at": [
-        {
-         "param": 1
-        },
-        {
-         "param": 2
-        },
-        {
-         "param": 3
-        }
-       ],
+       "ok": true,
+       "problems": [],
+       "at": [],
        "answer": {
         "params": [
          {
           "type": "number",
           "kind": "num",
-          "nullable": true,
+          "nullable": false,
           "checksValues": true
          },
          {
           "type": "string",
           "kind": "any",
-          "nullable": true,
+          "nullable": false,
           "checksValues": true,
           "wrongValuePasses": "boolean"
          },
          {
           "type": "string",
           "kind": "any",
-          "nullable": true,
+          "nullable": false,
           "checksValues": true,
           "wrongValuePasses": "boolean"
          },
@@ -21045,20 +21039,20 @@
          {
           "type": "number",
           "kind": "num",
-          "nullable": true,
+          "nullable": false,
           "checksValues": true
          },
          {
           "type": "string",
           "kind": "any",
-          "nullable": true,
+          "nullable": false,
           "checksValues": true,
           "wrongValuePasses": "boolean"
          },
          {
           "type": "string",
           "kind": "any",
-          "nullable": true,
+          "nullable": false,
           "checksValues": true,
           "wrongValuePasses": "boolean"
          }
@@ -21144,7 +21138,7 @@
          {
           "type": "string",
           "kind": "any",
-          "nullable": true,
+          "nullable": false,
           "checksValues": true,
           "wrongValuePasses": "boolean"
          },
@@ -21482,31 +21476,34 @@
      ]
     },
     "json-schema": {
-     "state": "n",
-     "right": 0,
+     "state": "p",
+     "right": 1,
      "total": 2,
      "results": [
       {
        "db": "postgres",
        "probe": "column",
        "sql": "select payload from events",
-       "ok": false,
-       "problems": [
-        "`payload` is typed `any`"
-       ],
-       "at": [
-        {
-         "column": "payload"
-        }
-       ],
+       "ok": true,
+       "problems": [],
+       "at": [],
        "answer": {
         "params": [],
         "columns": [
          {
           "name": "payload",
-          "type": "any",
-          "kind": "any",
-          "nullable": true
+          "type": "{ x: number }",
+          "kind": "json",
+          "nullable": false,
+          "fields": [
+           "x"
+          ],
+          "fieldTypes": {
+           "x": {
+            "kind": "num",
+            "nullable": false
+           }
+          }
          }
         ],
         "cardinality": null
@@ -47403,7 +47400,7 @@
   },
   "prisma": {
    "name": "Prisma",
-   "version": "8.0.1",
+   "version": "8.0.2",
    "dbs": [
     "postgres"
    ],
@@ -59048,5 +59045,5 @@
    }
   }
  },
- "at": "2026-12-26T00:20:41.484Z"
+ "at": "2027-01-01T23:34:29.671Z"
 }

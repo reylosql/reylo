@@ -1,5 +1,5 @@
 {
- "at": "2026-12-26T00:20:41.484Z",
+ "at": "2027-01-01T23:34:29.671Z",
  "tools": {
   "reylo": {
    "name": "Reylo",
@@ -748,7 +748,7 @@
   },
   "safeql": {
    "name": "SafeQL",
-   "version": "6.1.0",
+   "version": "6.2.3",
    "cells": {
     "no-codegen": {
      "state": "p",
@@ -794,7 +794,7 @@
      }
     },
     "parameter-nullability": {
-     "state": "n",
+     "state": "p",
      "example": {
       "sql": "select name from users where id = $1",
       "params": [
@@ -826,23 +826,18 @@
      "state": "y"
     },
     "json-schema": {
-     "state": "n",
+     "state": "p",
      "example": {
-      "sql": "select payload from events",
+      "sql": "insert into events (id, payload) values ($1, $2)",
       "schema": "create table events (id int primary key, payload jsonb not null check (jsonb_matches_schema('{\"type\":\"object\",\"properties\":{\"x\":{\"type\":\"number\"}},\"required\":[\"x\"],\"additionalProperties\":false}', payload)));",
+      "error": "It stops with an error on this query.",
       "params": [],
-      "columns": [
-       {
-        "name": "payload",
-        "type": "any",
-        "wrong": true
-       }
-      ],
+      "columns": [],
       "reylo": {
-       "params": "Record<string, never>",
-       "row": "{ payload: { x: number } }",
-       "cardinality": "many",
-       "rows": "many rows"
+       "params": "{ p1: number; p2: { x: number } }",
+       "row": "never",
+       "cardinality": "none",
+       "rows": "no rows"
       }
      }
     },
@@ -1853,7 +1848,7 @@
   },
   "prisma": {
    "name": "Prisma",
-   "version": "8.0.1",
+   "version": "8.0.2",
    "cells": {
     "no-codegen": {
      "state": "n",
