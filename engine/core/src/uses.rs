@@ -429,8 +429,9 @@ fn one_limit(uses: &mut [(usize, Param)], bound: &Type) -> Result<(), (usize, St
         return Ok(());
     }
     let stored = uses.iter().all(|(_, p)| p.stored.is_some());
-    // Beside other uses, a list is the column's of a write that is made for certain.
-    for (_, p) in uses.iter_mut().filter(|(_, p)| p.stored.is_none()) {
+    // Beside other uses, a list is the column's of a write that is made for certain, as is one of the type the
+    // whole statement binds, which a use typed with the others has.
+    for (_, p) in uses.iter_mut().filter(|(_, p)| p.stored.is_none() && p.ty != *bound) {
         places(p).into_iter().filter(|d| d.listed()).for_each(|d| *d.ty = unlimited(d.ty));
     }
     for at in 0..count {
@@ -477,8 +478,8 @@ fn one_limit(uses: &mut [(usize, Param)], bound: &Type) -> Result<(), (usize, St
 #[derive(Clone, PartialEq)]
 enum Limit {
     Schema(Value),
-    /// A list of strings, or an array's of its elements. The labels of an enum type are none: the type is
-    /// the column's own.
+    /// A list of strings, or an array's of its elements. The labels of an enum type are none, nor those of
+    /// MySQL's SET: the type is the column's own.
     List(Vec<String>),
 }
 
@@ -486,7 +487,7 @@ impl Limit {
     fn of(ty: &Type) -> Option<Limit> {
         match &ty.kind {
             Kind::Json(json) => json.schema.clone().map(Limit::Schema),
-            Kind::Array(array) => Limit::of(&array.element.ty).filter(|limit| matches!(limit, Limit::List(_))),
+            Kind::Array(array) if !array.distinct => Limit::of(&array.element.ty).filter(|limit| matches!(limit, Limit::List(_))),
             Kind::Enum(e) | Kind::Literal(e) if ty.label.is_none() && matches!(e.ty.kind, Kind::String(_)) => Some(Limit::List(e.texts().map(String::from).collect())),
             _ => None,
         }
@@ -925,6 +926,12 @@ mod tests {
         };
         assert_eq!(agreed(vec![row(&tags, Some("a")), row(&any, Some("b"))]), Ok(vec![row(&tags, None).ty; 2]));
         assert_eq!(agreed(vec![row(&tags, Some("a")), row(&any, None)]), Ok(vec![row(&any, None).ty; 2]));
+        // A test the database types with the write has its type, and keeps it.
+        let mut uses = vec![(0, to("a.t", tags.clone())), (1, Param::new("s", tags.clone()))];
+        assert_eq!(one_limit(&mut uses, &tags).map(|()| uses.into_iter().map(|(_, p)| p.ty).collect::<Vec<_>>()), Ok(vec![tags.clone(); 2]));
+        // A SET's labels are its type's, whatever uses it has.
+        let set = Type::new(Kind::Array(ArrayType { distinct: true, ..ArrayType::of(Slot::non_null(list(&["a", "b"]))) })).named("set");
+        assert_eq!(agreed(vec![row(&set, None), row(&set, None)]), Ok(vec![row(&set, None).ty; 2]));
         // An empty one is in every list.
         let (other, strings) = (array(Slot::non_null(list(&["c"]))), array(Slot::non_null(text())));
         assert_eq!(agreed(vec![row(&tags, Some("a")), row(&other, Some("b"))]), Ok(vec![row(&strings, None).ty; 2]));

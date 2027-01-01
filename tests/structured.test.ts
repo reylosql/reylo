@@ -1282,6 +1282,9 @@ test("MySQL: each type's value goes back in as a member as `.run()` returned it,
     const insert = await built(root, own.url, "labels", "select r.s from :r::rows(s set('a','b')) as r");
     assert.deepEqual(plain(await on(own.db).run(insert, { r: [{ s: "b,a" }, { s: new Set() }] })), [{ s: "a,b" }, { s: "" }]);
     await assert.rejects(async () => on(own.db).run(insert, { r: [{ s: new Set(["a", "z"]) }] }), /row 1: "s" is set\('a','b'\), whose labels don't include "z"/);
+    const twice = await built(root, own.url, "labels_twice", "select a.s, b.s as t from :r::rows(s set('a','b')) as a cross join :r::rows(s set('a','b')) as b");
+    assert.deepEqual(plain(await on(own.db).run(twice, { r: [{ s: "b,a" }] })), [{ s: "a,b", t: "a,b" }]);
+    await assert.rejects(async () => on(own.db).run(twice, { r: [{ s: new Set(["a", "z"]) }] }), /whose labels don't include "z"/);
   } finally {
     await closeSessions();
     await own.drop();
