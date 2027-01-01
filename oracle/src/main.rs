@@ -821,6 +821,10 @@ pub(crate) fn generated_sqlite(case: &Path, statements: &[(String, String)], tim
     let mut checked = generate::Checked::default();
     let mut uncoded: Vec<(&String, String)> = Vec::new();
     for (name, sql) in statements {
+        if let Some(why) = error_flattened_away(&db, sql) {
+            checked.refused.push((name.clone(), format!("{why} (as SQLite {} says with its query flattener off, and misses with it on)", rusqlite::version())));
+            continue;
+        }
         let analysis = analyze_sqlite(&db, sql);
         // SQLite's errors carry no code of the server's: one the analysis reports is SQLite's
         // refusal where the engine the statements run on does not prepare it either, and else
@@ -874,6 +878,27 @@ pub(crate) fn generated_sqlite(case: &Path, statements: &[(String, String)], tim
 /// the engine's failure.
 fn sqlites_refusal(sqlite: &rusqlite::Connection, sql: &str, why: &str) -> bool {
     !["no such ", "wrong number of arguments to function "].iter().any(|unknown| why.starts_with(unknown)) && sqlite.prepare(sql).is_err_and(|e| e.to_string().starts_with(why))
+}
+
+/// The error of a statement SQLite prepares only because it merged its subqueries first. An
+/// aggregate inside another of the same query, as in `max((SELECT total(o.x) …))` where both are
+/// `o`'s, is an error SQLite looks for late, by how many queries apart the two stand. Its query
+/// flattener lowers that count for each subquery it merges, so after two of them `total` passes for
+/// the inner query's own, and the statement runs with a value that means nothing. The engine may
+/// count one fewer, since it reads a VALUES of several rows as its rows, where SQLite adds a
+/// subquery: the statement is set aside whether the engine takes it or refuses it.
+fn error_flattened_away(sqlite: &rusqlite::Connection, sql: &str) -> Option<String> {
+    /// SQLite's own name for the bit, in no header.
+    const QUERY_FLATTENER: std::ffi::c_uint = 1;
+    let disable = |optimizations: std::ffi::c_uint| unsafe { rusqlite::ffi::sqlite3_test_control(rusqlite::ffi::SQLITE_TESTCTRL_OPTIMIZATIONS, sqlite.handle(), optimizations) };
+    sqlite.prepare(sql).ok()?;
+    disable(QUERY_FLATTENER);
+    let refused = sqlite.prepare(sql).err();
+    disable(0);
+    refused.map(|e| match e {
+        rusqlite::Error::SqlInputError { msg, .. } => msg,
+        e => e.to_string(),
+    })
 }
 
 /// The first row of each query on a database built by the case's `setup.sql` alone, each value
@@ -1543,6 +1568,34 @@ mod tests {
         }
         // An error of the engine's own, on a statement SQLite refuses for another reason.
         assert!(!sqlites_refusal(&sqlite, "SELECT 1 LIMIT x", "the engine's own"));
+    }
+
+    #[test]
+    fn a_statement_sqlite_prepares_only_by_merging_its_subqueries_is_refused() {
+        let case = std::env::temp_dir().join(format!("reylo-oracle-flattened-{}", std::process::id()));
+        fs::create_dir_all(&case).unwrap();
+        fs::write(case.join("setup.sql"), "CREATE TABLE o (x INTEGER); INSERT INTO o VALUES (1), (2); CREATE TABLE t (y INTEGER); INSERT INTO t VALUES (1), (5);").unwrap();
+        // `max` reads no column of `t`, so it is `o`'s, as the `total` inside it is.
+        let nested = |from: &str| format!("SELECT (SELECT max((SELECT total(o.x) + count(*) FROM {from} AS v)) FROM t) AS a FROM o");
+        let statements = [
+            // The engine refuses it: a VALUES of several rows is one subquery more to SQLite alone.
+            ("values.sql", nested("(SELECT column1 AS c FROM (VALUES (1), (2)))")),
+            // The engine takes it, as SQLite does.
+            ("tables.sql", nested("(SELECT c FROM (SELECT y AS c FROM t))")),
+            // SQLite finds the error as it is.
+            ("one.sql", nested("(SELECT y AS c FROM t)")),
+            // `max` reads `t`, whose own it is.
+            ("valid.sql", "SELECT (SELECT max(t.y + (SELECT total(o.x) + count(*) FROM (SELECT c FROM (SELECT y AS c FROM t)) AS v)) FROM t) AS a FROM o".to_string()),
+        ]
+        .map(|(file, sql)| (file.to_string(), sql));
+        let checked = generated_sqlite(&case, &statements, 2000).unwrap();
+        let _ = fs::remove_dir_all(&case);
+        assert_eq!(checked.problems, Vec::<String>::new());
+        let mut refused: Vec<&str> = checked.refused.iter().map(|(file, _)| file.as_str()).collect();
+        refused.sort();
+        assert_eq!(refused, ["one.sql", "tables.sql", "values.sql"]);
+        assert!(checked.refused.iter().all(|(_, why)| why.starts_with("misuse of aggregate: total()")), "{:?}", checked.refused);
+        assert_eq!(checked.analyzed.iter().map(|(file, ..)| file.as_str()).collect::<Vec<_>>(), ["valid.sql"]);
     }
 
     #[test]
