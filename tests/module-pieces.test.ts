@@ -249,6 +249,8 @@ test("a parameter's module leaves out the schema or the list its column's CHECK 
   for (const [dialect, text] of [["postgres", pg("text")], ["sqlite", lite("text")]] as const) {
     const params = listed(text).flatMap((type, i) => row(type, `text_${i}`));
     if (dialect === "postgres") params.push(...row(array(listed(text)[1]!, false), "text[]"));
+    // Written beside a cast of it, a parameter keeps the list its column gives it, and the cast's check.
+    else params.push({ name: "cast", type: listed(text)[1]!, cast: "text" });
     const { code, query } = await imported(inputOf({ dialect, columns: [], params }));
     assert.doesNotMatch(code, /shipped|checkLabel/);
     assert.ok(query);

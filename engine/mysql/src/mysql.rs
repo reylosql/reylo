@@ -712,7 +712,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
             let (stored, document) = typed.documents.get(name).filter(|_| ty.is_json()).cloned().unzip();
             let ty = ty.with_document(document.flatten().as_ref());
             let identity = typed.identities.get(name).filter(|(_, family)| family.holds(ty.base())).map(|(key, _)| key.clone());
-            Param { identity, nullable: nullable.contains(name), comment: typed.comments.get(name).cloned(), stored: stored.map(Into::into), ..Param::new(name.clone(), ty) }
+            Param { identity, nullable: nullable.contains(name), comment: typed.comments.get(name).cloned(), stored, ..Param::new(name.clone(), ty) }
         })
         .collect();
     let kind = kind(read.as_ref());

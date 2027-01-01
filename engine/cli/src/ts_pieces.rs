@@ -519,8 +519,9 @@ fn param(p: &mut Pieces<'_>, m: &ModuleInput<'_>, name: &str, input: Option<&Val
     } else {
         write = writer(p, m.dialect, input);
         if let Some(cast) = input.get("cast").and_then(Value::as_str) {
-            let check = cast_check(p, cast, t, m.dialect);
-            write = Some(p.call("castWriter", &[dialect.clone(), check, js_string(cast), literal(&written_type(t)), or_none(write)]));
+            let t = written_type(t);
+            let check = cast_check(p, cast, &t, m.dialect);
+            write = Some(p.call("castWriter", &[dialect.clone(), check, js_string(cast), literal(&t), or_none(write)]));
         }
     }
     if let Some(codec) = input.get("codec") {

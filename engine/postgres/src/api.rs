@@ -8,7 +8,7 @@ use reylo_engine_core::errors::Errors;
 use reylo_engine_core::host::Lazy;
 use serde::Deserialize;
 
-pub use reylo_engine_core::api::{Analysis, Asks, Column, DbError, Diagnostic, Need, Param, Response, Scope, Stored};
+pub use reylo_engine_core::api::{Analysis, Asks, Column, DbError, Diagnostic, Need, Param, Response, Scope};
 
 /// What the host learned for one need: a describe is a [`RawDescribe`].
 pub type Answer = reylo_engine_core::api::Answer<RawDescribe>;

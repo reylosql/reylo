@@ -2064,15 +2064,24 @@ fn stored_alone(found: &Found, sql: &str, dialect: Dialect, server: &Server) -> 
 }
 
 /// Where the INSERT or the REPLACE that writes the table at `table` starts, a few words before it
-/// (`INSERT OR IGNORE INTO t`): `None` where a comment or anything else stands between.
+/// (`INSERT OR IGNORE INTO t`), with any comment between them.
 fn insert_verb(sql: &str, table: usize) -> Option<usize> {
-    let mut end = sql[..table].trim_end().len();
+    let lexed = lex::lex(sql, Dialect::Sqlite).ok()?;
+    let written = |mut end: usize| loop {
+        end = sql[..end].trim_end().len();
+        let comment = lexed.opaque.iter().find(|(from, to)| *from < end && end <= *to && ["--", "/*"].iter().any(|open| sql[*from..].starts_with(open)));
+        match comment {
+            Some((from, _)) => end = *from,
+            None => return end,
+        }
+    };
+    let mut end = written(table);
     for _ in 0..4 {
         let start = sql[..end].trim_end_matches(|c: char| c.is_ascii_alphanumeric()).len();
         if ["insert", "replace"].iter().any(|verb| sql[start..end].eq_ignore_ascii_case(verb)) {
             return Some(start);
         }
-        let before = sql[..start].trim_end().len();
+        let before = written(start);
         if start == end || before == start {
             return None;
         }
@@ -2389,7 +2398,7 @@ pub fn analyze<D: Describe>(sql: &str, dialect: Dialect, host: &Host<'_, D>, inn
             let row = Type::structure(fields);
             p.ty = if f.one { row } else { Type::array(Slot::non_null(row)) };
             p.nullable = false;
-            p.stored = f.table.filter(|_| f.insert).map(|(start, end)| sql[start..end].to_string().into());
+            p.stored = f.table.filter(|_| f.insert).map(|(start, end)| sql[start..end].to_string());
         }
     }
 
@@ -3060,8 +3069,9 @@ mod tests {
         let alone = |sql: &str, dialect: Dialect| find(sql, dialect, &Server::default()).unwrap().iter().find_map(|f| stored_alone(f, sql, dialect, &Server::default()));
         assert_eq!(alone("with x as (select 1) INSERT  or Ignore INTO t as u :r::rows(a text, b json('{}'), c int)", Dialect::Sqlite).as_deref(), Some("INSERT  or Ignore INTO t (\"a\", \"c\") VALUES (:m0, :m2)"));
         assert_eq!(alone("replace into \"T\" :r::rows(a text)", Dialect::Sqlite).as_deref(), Some("replace into \"T\" (\"a\") VALUES (:m0)"));
-        // What a comment may hide is not guessed at.
-        assert_eq!(alone("insert /* or ignore */ into t :r::rows(a text)", Dialect::Sqlite), None);
+        // A comment says nothing of what is written, and hides none of it.
+        assert_eq!(alone("insert /* or ignore */ into t :r::rows(a text)", Dialect::Sqlite).as_deref(), Some("insert /* or ignore */ into t (\"a\") VALUES (:m0)"));
+        assert_eq!(alone("insert or ignore -- skip a duplicate insert \ninto t :r::rows(a text)", Dialect::Sqlite).as_deref(), Some("insert or ignore -- skip a duplicate insert \ninto t (\"a\") VALUES (:m0)"));
         assert_eq!(alone("insert /* */ into s.t :r::rows(a text)", Dialect::Postgres).as_deref(), Some("INSERT INTO s.t (\"a\") VALUES (:m0)"));
         // MySQL's collations let text no list holds by, so there JSON alone is asked about.
         assert_eq!(alone("insert into t :r::rows(a text, b json)", Dialect::Mysql).as_deref(), Some("INSERT INTO t (`b`) VALUES (:m1)"));

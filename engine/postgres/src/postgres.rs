@@ -10,7 +10,7 @@
 
 use crate::analysis::{bare, bare_of, constant_key, diag, lexed, KeyClause, ResultTarget};
 use crate::analyze::{self, Analysis as Parsed};
-use crate::api::{Analysis, Asks, Column, DbError, Diagnostic, Param, RawDescribe, Scope, Stored};
+use crate::api::{Analysis, Asks, Column, DbError, Diagnostic, Param, RawDescribe, Scope};
 use crate::cardinality::{self, by_relation, Catalog, Facts, RelationQuery};
 use crate::dialect::Dialect;
 use crate::host::{as_bool, as_str, as_strings, as_u32, Host, Lazy};
@@ -1476,15 +1476,10 @@ impl<'a> Engine<'a> {
         });
         let operators = self.session.operators(self.host);
         let written = parsed.as_ref().map_or(Some(Vec::new()), |p| self.columns_of(&p.filled, &relations, None));
-        // Each parameter that is a column of the SELECT that feeds an INSERT, with the column it is written to,
-        // where each of its uses is one of that SELECT's: any other may be given a value the column refuses,
-        // which the SELECT keeps from being written, or gives no row for.
-        let selecting = |n: i32| parsed.iter().flat_map(|p| p.selected.iter().zip(&p.selecting)).filter(move |((param, ..), _)| *param == n).map(|(_, insert)| *insert);
-        let one_select = |n: i32| {
-            let uses = usize::try_from(n - 1).ok().and_then(|i| lexed.params.get(i)).map(|name| lexed.placeholders.iter().filter(|p| p.name == *name).count());
-            uses == Some(selecting(n).count()) && selecting(n).all(|insert| selecting(n).next() == Some(insert))
-        };
-        let selected = parsed.as_ref().map_or(Some(Vec::new()), |p| self.columns_of(&p.selected.iter().filter(|(n, ..)| one_select(*n)).cloned().collect::<Vec<_>>(), &relations, None));
+        // Each parameter whose one use is a column of the SELECT that feeds an INSERT, with the column it is
+        // written to: another use of it may keep a value the column refuses from being written.
+        let used_once = |n: i32| usize::try_from(n - 1).ok().and_then(|i| lexed.params.get(i)).is_some_and(|name| lexed.placeholders.iter().filter(|p| p.name == *name).count() == 1);
+        let selected = parsed.as_ref().map_or(Some(Vec::new()), |p| self.columns_of(&p.selected.iter().filter(|(n, ..)| used_once(*n)).cloned().collect::<Vec<_>>(), &relations, None));
         // Each parameter written whole and bare, the SELECT that feeds an INSERT included, with its column.
         let bare_written = parsed.as_ref().map_or(Some(Vec::new()), |p| self.columns_of(&p.bare, &relations, Some(&writes.events)));
         let described = match (&written, &selected) {
@@ -1665,8 +1660,9 @@ impl<'a> Engine<'a> {
                 let mut noted = written_to[i].iter().map(|(rel, att)| comments.written.get(&(*rel, *att)));
                 let first = noted.next().flatten();
                 let comment = first.filter(|c| noted.all(|other| other == Some(*c))).cloned();
-                let stored = stored_in().next().filter(|_| ty.is_json() || bare && registry.holds_strings(o)).and_then(|(rel, att)| self.column_name(*rel, *att));
-                let stored = stored.map(|name| Stored { name, select: selecting(i as i32 + 1).next().filter(|_| written_to[i].is_empty()) });
+                // A SELECT may give no row, so the list of a column it feeds says nothing of what another use writes.
+                let stored = if ty.is_json() { stored_in().next() } else { written_to[i].iter().find(|_| bare && registry.holds_strings(o)) };
+                let stored = stored.and_then(|(rel, att)| self.column_name(*rel, *att));
                 Param { nullable, comment, delimiter: registry.delimiter(o), compared: compared.remove(&(i as i32 + 1)), stored, ..Param::new(name.clone(), strict_items(facts.apply(with_values(ty, values.as_deref(), registry.holds_strings(o)).with_document(document.as_ref())))) }
             })
             .collect();

@@ -247,23 +247,7 @@ pub struct Param {
     /// are inserted into, whose checks its type takes where each of its uses is such a write
     /// ([`crate::uses`]).
     #[serde(skip)]
-    pub stored: Option<Stored>,
-}
-
-/// Where a parameter is written whole.
-#[derive(Debug, Clone, PartialEq)]
-pub struct Stored {
-    /// The column (`orders.details`), or the table its rows are inserted into.
-    pub name: String,
-    /// The INSERT it is a column of the SELECT of, by its place among the statement's writes: a SELECT may
-    /// give no row, and then writes nothing for a CHECK to refuse.
-    pub select: Option<usize>,
-}
-
-impl From<String> for Stored {
-    fn from(name: String) -> Stored {
-        Stored { name, select: None }
-    }
+    pub stored: Option<String>,
 }
 
 /// A structured parameter's member as its column list writes it.

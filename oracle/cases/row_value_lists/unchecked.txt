@@ -1,4 +1,5 @@
 rows_no_value.sql: the server does not prepare it: syntax error at or near "$1" (42601)
+selected_beside_cast.sql: new row for relation "orders" violates check constraint "orders_status_check" (23514)
 selected_cast.sql: new row for relation "orders" violates check constraint "orders_status_check" (23514)
 selected_two_statements.sql: new row for relation "orders" violates check constraint "orders_status_check" (23514)
 values_no_value.sql: new row for relation "closed" violates check constraint "closed_status_check" (23514)

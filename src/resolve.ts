@@ -19,8 +19,8 @@ import { writeNever } from "./writers.ts";
 export type Writers = { writerOf(input: Inputs[string]): Write | undefined; readonly json: Write; readonly untyped?: Write; };
 
 /**
- * A row's type as its writer reads it (engine/cli/src/ts_pieces.rs, `written_type`): without the list a
- * column's CHECK gives a member, which only its declaration shows and nothing checks at run time.
+ * A parameter's type as its writer reads it (engine/cli/src/ts_pieces.rs, `written_type`): without the list a
+ * column's CHECK gives it or a row's member, which only its declaration shows and nothing checks at run time.
  */
 function writtenType(t: EngineType): EngineType {
   if ((t.kind === "enum" || t.kind === "literal") && t.label === undefined) return t.type;
@@ -35,9 +35,9 @@ function paramOf(q: QueryDefinition, name: string, { writerOf, json, untyped }: 
   if (input === undefined) return [name, 1, untyped];
   const { type, schema, codec, members, cast } = input, strict = input.nullable === false;
   if (schema !== undefined) return [name, 2, schemaWriter(json, schema, strict, formats)];
-  const row = members && writtenType(type);
-  let write = row ? rowsWriter(q.dialect, row, members, rowsOf(row, members).fields.map((f) => checkFor(f.type, q.dialect, f.schema)), q.dialect === "postgres" ? json : undefined, q.structured?.find((s) => s.name === name)) : type.kind === "never" ? writeNever : writerOf(input);
-  if (!members && cast !== undefined) write = castWriter(q.dialect, castCheckFor(cast, type, q.dialect), cast, type, write);
+  const plain = writtenType(type);
+  let write = members ? rowsWriter(q.dialect, plain, members, rowsOf(plain, members).fields.map((f) => checkFor(f.type, q.dialect, f.schema)), q.dialect === "postgres" ? json : undefined, q.structured?.find((s) => s.name === name)) : type.kind === "never" ? writeNever : writerOf(input);
+  if (!members && cast !== undefined) write = castWriter(q.dialect, castCheckFor(cast, plain, q.dialect), cast, plain, write);
   if (codec !== undefined) write = codedWriter(write, codec, q.dialect, q.libraries);
   return [name, !strict || (type.kind === "unknown" && !members) ? 1 : type.kind === "json" ? 2 : 0, write];
 }
