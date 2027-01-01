@@ -203,8 +203,8 @@ for (const [k, c] of Object.entries(cases)) {
   reads.push(`match ${one(source, "id")} { Ok(row) => { let v = row.unwrap().v; let written: Vec<(&str, Result<(), String>)> = vec![${writes.map(([place, write]) => `(${literal(place)}, { let v = v.clone(); ${write} })`).join(", ")}]; say(${literal(source)}, ${read}); for (place, result) in written { say(place, result); } } ${errors(source, writes.map(([place]) => place))} }`);
   // A row read through a filter is the row, and a value a filter takes is the one a statement does.
   if (has("list")) {
-    // The filter's own enum takes one of another statement's as it is.
-    const compared = c.pass?.where ?? param, given = compared === "Enum::cast(v)" ? "v" : compared;
+    // The filter's own enum takes one of another statement's as it is, and a SET's list of them.
+    const compared = c.pass?.where ?? param, given = compared.includes("Enum::cast(v)") ? "v.clone()" : compared;
     const ids = `map(|rows| rows.iter().map(|r| format!("{:?}", r.id)).collect::<std::collections::BTreeSet<_>>()).map_err(|e| e.to_string())`;
     const filter = dialect === "postgres"
       ? `match ${at("list")}::filter!(list, ${literal(`id = :id and (:v::${c.type})::text || '' = :text || ''`)}, id = id, v = ${given}, text = &text).count().run(db).await { Ok(1) => Ok(()), Ok(_) => Err(format!("wrong: a filter took {text} as another")), Err(e) => Err(e.to_string()) }`
