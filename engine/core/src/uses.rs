@@ -21,6 +21,14 @@
 //! A parameter compared by `=`, `<>` or `in` with a column whose CHECKs list its values takes those
 //! values, as one compared with an enum's column takes its labels, where each of its uses is such a
 //! comparison ([`Param::compared`]): any other use, `<` among them, may be given another value.
+//!
+//! A parameter written whole to columns whose CHECKs hold them to JSON Schemas, or to lists of strings,
+//! takes the values every one of those admits, where each of its uses is such a write
+//! ([`Param::stored`]). A use that reads the value may keep one a CHECK refuses from ever being written
+//! (`select :doc::jsonb where :doc::jsonb ->> 'status' = 'open'`), so beside one it takes any JSON, and so
+//! does a row's member beside one that reads it any string. A SELECT that feeds an INSERT may give no row, so the
+//! list of a column it feeds limits a parameter used once, and no other use of one. A read that Postgres types with
+//! the write as one parameter (`set doc = :doc where doc is distinct from :doc`) leaves it the column's type.
 
 use crate::analysis::{bare, diag};
 use crate::api::{Analysis, Describe, Diagnostic, Param};
@@ -29,7 +37,8 @@ use crate::dialect::Dialect;
 use crate::host::{Host, Lazy};
 use crate::lex::{Lexed, Style};
 use crate::literal::{narrow, same_values, Literal};
-use crate::types::{ArrayType, IntegerType, JsonType, Kind, Size, Slot, StringType, Type};
+use crate::types::{ArrayType, IntegerType, Kind, Size, Slot, StringType, Type};
+use serde_json::Value;
 use std::collections::{HashMap, HashSet};
 
 /// The diagnostic code of a use of a parameter whose type no other use's fits inside, nor it in theirs.
@@ -254,13 +263,18 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
         let param = &mut params[i];
         // Each use as a parameter written there once would be: its type, whether it takes null,
         // and a typed JSON parameter's schema and whether it may be left out. A use typed with the
-        // others takes their one type, and no null.
-        let typed: Vec<Option<Param>> = uses.iter().map(|&k| if converting[k] { own(k).cloned() } else { Some(Param { nullable: false, ..param.clone() }) }).collect();
+        // others takes their one type, and no null, and may be a test of the value.
+        let typed: Vec<Option<Param>> = uses.iter().map(|&k| if converting[k] { own(k).cloned() } else { Some(Param { nullable: false, stored: None, ..param.clone() }) }).collect();
         let mut typed: Vec<(usize, Param)> = uses.iter().zip(typed).filter_map(|(&k, p)| Some((k, p?))).collect();
         if typed.is_empty() {
             continue;
         }
-        one_document(&mut typed);
+        if let Err((j, columns)) = one_limit(&mut typed, &param.ty) {
+            let p = &lexed.placeholders[typed[j].0];
+            let written = &sql[p.start..p.end];
+            differ.push(diag(format!("The parameter {written} is written to {columns}: write each from a parameter of its own."), p.start, p.end - p.start, CODE));
+            continue;
+        }
         // MySQL calls a use beside a TIMESTAMP a DATETIME, and the column alone says which it is, so uses of the
         // two agree on what the statement binds: the TIMESTAMP, or the DATETIME where another column is one.
         let moment = |t: &Type| matches!(t.kind, Kind::Instant(_) | Kind::DateTime(_));
@@ -400,19 +414,156 @@ fn merged(sql: &str, lexed: &Lexed, dialect: Dialect, apart: &Apart, converting:
     Analysis { params, diagnostics, ..whole }
 }
 
-/// Gives uses that are JSON of one schema but for its formats, as two columns' CHECKs may declare them,
-/// that schema with the formats of each: a value is given once, and is the same JSON at every use.
-fn one_document(uses: &mut [(usize, Param)]) {
-    let schemas = uses.iter().map(|(_, p)| match &p.ty.kind {
-        Kind::Json(JsonType { schema: Some(schema) }) => Some(schema),
-        _ => None,
-    });
-    let Some(schema) = schemas.collect::<Option<Vec<_>>>().and_then(crate::schema_type::alike) else { return };
-    for (_, p) in uses {
-        if let Kind::Json(document) = &mut p.ty.kind {
-            document.schema = Some(schema.clone());
+/// Gives uses one limit on their values where a CHECK of the columns they are written to gives them one, a
+/// JSON Schema or a list of strings, since a value is given once and is the same at every use: where each use
+/// is a write to a column, the values every column admits; and beside a use that is none, which may keep one a
+/// CHECK refuses from being written, none. Two things differ by what is limited. Schemas alike but for their
+/// formats, as two columns' CHECKs may declare them, are that schema with the formats of each, whatever the
+/// uses. And a parameter `bound` with a list, as one written beside a test of it is, keeps it. A limit a cast
+/// writes stays as it is. A structured parameter's members are given theirs in the same way. Where the columns
+/// admit no value in common, none where each takes a null, a row without the member or an empty array; else the
+/// use whose column leaves none, and what to say of it.
+fn one_limit(uses: &mut [(usize, Param)], bound: &Type) -> Result<(), (usize, String)> {
+    let count = places(&mut uses[0].1).len();
+    if uses.iter_mut().any(|(_, p)| places(p).len() != count) {
+        return Ok(());
+    }
+    let stored = uses.iter().all(|(_, p)| p.stored.is_some());
+    // Beside other uses, a list is the column's of a write that is made for certain, as is one of the type the
+    // whole statement binds, which a use typed with the others has.
+    for (_, p) in uses.iter_mut().filter(|(_, p)| p.stored.is_none() && p.ty != *bound) {
+        places(p).into_iter().filter(|d| d.listed()).for_each(|d| *d.ty = unlimited(d.ty));
+    }
+    for at in 0..count {
+        let mut held: Vec<Place> = uses.iter_mut().map(|(_, p)| places(p).swap_remove(at)).collect();
+        let limits: Vec<Option<Limit>> = held.iter().map(|d| Limit::of(d.ty)).collect();
+        // Lists are compared by their strings, whatever size each column's type has.
+        let apart = !held.iter().all(|d| d.listed()) && held.iter().any(|d| unlimited(d.ty) != unlimited(held[0].ty));
+        if apart || limits.windows(2).all(|pair| pair[0] == pair[1]) {
+            continue;
+        }
+        let schemas: Option<Vec<&Value>> = limits.iter().map(|limit| if let Some(Limit::Schema(schema)) = limit { Some(schema) } else { None }).collect();
+        let alike = schemas.and_then(crate::schema_type::alike).map(Limit::Schema);
+        if alike.is_none() && (!stored || held.iter().any(|d| d.cast)) {
+            let kept = !held[0].member && matches!(Limit::of(bound), Some(Limit::List(_)));
+            let free = held.iter().zip(&limits).find(|(_, limit)| limit.is_none()).map_or_else(|| unlimited(held[0].ty), |(d, _)| d.ty.clone());
+            held.iter_mut().filter(|d| !d.cast && !kept).for_each(|d| *d.ty = free.clone());
+            continue;
+        }
+        let Some(one) = alike.or_else(|| Limit::meet(&limits)) else { continue };
+        let none = |of: &[Option<Limit>]| Limit::meet(of).is_some_and(|limit| limit.admits_none());
+        if one.admits_none() && !limits.chunks(1).any(none) {
+            if held.iter().all(|d| d.omitted) {
+                held.iter_mut().for_each(|d| *d.ty = unlimited(d.ty));
+                continue;
+            }
+            let j = (1..held.len()).find(|&j| none(&limits[..=j])).unwrap_or(held.len() - 1);
+            let mut columns: Vec<String> = Vec::new();
+            for (d, _) in held.into_iter().zip(&limits).take(j + 1).filter(|(_, limit)| limit.is_some()) {
+                if !columns.contains(&d.column) {
+                    columns.push(d.column);
+                }
+            }
+            let last = columns.pop().unwrap_or_default();
+            let value = if matches!(one, Limit::List(_)) { "string" } else { "JSON value" };
+            return Err((j, format!("{} and {last}, and no {value} passes all their checks", columns.join(", "))));
+        }
+        let Some(ty) = held.iter().zip(&limits).find(|(_, limit)| limit.is_some()).map(|(d, _)| one.on(d.ty)) else { continue };
+        held.iter_mut().for_each(|d| *d.ty = ty.clone());
+    }
+    Ok(())
+}
+
+/// What a column's CHECK holds its values to, as a type says it.
+#[derive(Clone, PartialEq)]
+enum Limit {
+    Schema(Value),
+    /// A list of strings, or an array's of its elements. The labels of an enum type are none, nor those of
+    /// MySQL's SET: the type is the column's own.
+    List(Vec<String>),
+}
+
+impl Limit {
+    fn of(ty: &Type) -> Option<Limit> {
+        match &ty.kind {
+            Kind::Json(json) => json.schema.clone().map(Limit::Schema),
+            Kind::Array(array) if !array.distinct => Limit::of(&array.element.ty).filter(|limit| matches!(limit, Limit::List(_))),
+            Kind::Enum(e) | Kind::Literal(e) if ty.label.is_none() && matches!(e.ty.kind, Kind::String(_)) => Some(Limit::List(e.texts().map(String::from).collect())),
+            _ => None,
         }
     }
+
+    /// The values every one of `limits` admits, which are all schemas or all lists.
+    fn meet(limits: &[Option<Limit>]) -> Option<Limit> {
+        limits.iter().flatten().cloned().reduce(|a, b| match (a, b) {
+            (Limit::List(a), Limit::List(b)) => Limit::List(a.into_iter().filter(|value| b.contains(value)).collect()),
+            (Limit::Schema(a), Limit::Schema(b)) => Limit::Schema(crate::schema_type::meet([&a, &b])),
+            (a, _) => a,
+        })
+    }
+
+    fn admits_none(&self) -> bool {
+        match self {
+            Limit::Schema(schema) => crate::schema_type::meet([schema]) == Value::Bool(false),
+            Limit::List(values) => values.is_empty(),
+        }
+    }
+
+    /// `ty`, which has a limit of this kind, with this one.
+    fn on(&self, ty: &Type) -> Type {
+        match (&ty.kind, self) {
+            (Kind::Array(array), _) => Type { kind: Kind::Array(ArrayType { element: Box::new(Slot { ty: self.on(&array.element.ty), ..(*array.element).clone() }), ..array.clone() }), ..ty.clone() },
+            (Kind::Json(_), Limit::Schema(schema)) => Type { kind: Type::json_schema_of(schema.clone()).kind, ..ty.clone() },
+            (_, Limit::List(values)) => Type::one_of(ty.base().clone(), values.clone()),
+            _ => ty.clone(),
+        }
+    }
+}
+
+/// A type as it is with no [`Limit`], and an array's elements never NULL, which a list says of them too.
+fn unlimited(ty: &Type) -> Type {
+    match &ty.kind {
+        Kind::Json(_) => Type { kind: Type::json().kind, ..ty.clone() },
+        Kind::Array(array) => Type { kind: Kind::Array(ArrayType { element: Box::new(Slot::non_null(unlimited(&array.element.ty))), ..array.clone() }), ..ty.clone() },
+        _ if Limit::of(ty).is_some() => ty.base().clone(),
+        _ => ty.clone(),
+    }
+}
+
+/// A value a use of a parameter gives: the parameter itself, or a member of its rows.
+struct Place<'t> {
+    ty: &'t mut Type,
+    /// The column it is written to, where it is.
+    column: String,
+    member: bool,
+    /// Whether it may be given nothing a CHECK limits: a null, a row without the member, or an empty array.
+    omitted: bool,
+    /// Whether its schema is one a cast writes, rather than a column's CHECK.
+    cast: bool,
+}
+
+impl Place<'_> {
+    fn listed(&self) -> bool {
+        matches!(Limit::of(self.ty), Some(Limit::List(_)))
+    }
+}
+
+/// The values a use of `param` gives, in the order of its members.
+fn places(param: &mut Param) -> Vec<Place<'_>> {
+    let stored = param.stored.clone().unwrap_or_default();
+    if param.members.is_empty() {
+        let omitted = param.nullable || matches!(param.ty.kind, Kind::Array(_));
+        return vec![Place { ty: &mut param.ty, column: stored, member: false, omitted, cast: param.schema.is_some() }];
+    }
+    let row = match &mut param.ty.kind {
+        Kind::Array(array) => &mut array.element.ty.kind,
+        row => row,
+    };
+    let Kind::Struct(row) = row else { return Vec::new() };
+    row.fields.iter_mut().zip(&param.members).map(|(field, member)| {
+        let omitted = field.nullable || field.optional || matches!(field.ty.kind, Kind::Array(_));
+        Place { column: format!("{stored}.{}", field.name), ty: &mut field.ty, member: true, omitted, cast: member.schema.is_some() }
+    }).collect()
 }
 
 /// The type `bound`, which the database binds a parameter as, limited to the values of `narrowest`,
@@ -629,6 +780,7 @@ fn integer_ends(i: &IntegerType, strict: bool) -> Option<(Option<i128>, Option<i
 mod tests {
     use super::*;
     use crate::lex;
+    use crate::types::Field;
 
     fn apart(sql: &str, dialect: Dialect) -> Option<Apart> {
         let lexed = lex::lex(sql, dialect).unwrap();
@@ -689,6 +841,100 @@ mod tests {
                 }
             }
         }
+    }
+
+    /// The types two uses of one parameter agree on, or where they can't and the columns that keep them apart.
+    fn agreed(uses: Vec<Param>) -> Result<Vec<Type>, (usize, String)> {
+        let mut uses: Vec<(usize, Param)> = uses.into_iter().enumerate().collect();
+        one_limit(&mut uses, &Type::string()).map(|()| uses.into_iter().map(|(_, p)| p.ty).collect())
+    }
+
+    #[test]
+    fn a_parameter_written_to_two_columns_takes_the_values_both_admit() {
+        let json = |schema: serde_json::Value| Type::json_schema_of(crate::schema_type::type_schema(&schema, &crate::schema_type::REYLO)).named("json");
+        let any = || Type::json().named("json");
+        let to = |column: &str, ty: Type| Param { stored: Some(column.into()), ..Param::new("doc", ty) };
+        let status = json(serde_json::json!({"type": "object", "properties": {"status": {"enum": ["open"]}}, "required": ["status"]}));
+        let count = json(serde_json::json!({"type": "object", "properties": {"n": {"type": "integer"}}, "required": ["n"]}));
+        let both = json(serde_json::json!({"type": "object", "properties": {"status": {"enum": ["open"]}, "n": {"type": "integer"}}, "required": ["status", "n"]}));
+        assert_eq!(agreed(vec![to("a.x", status.clone()), to("a.y", any())]), Ok(vec![status.clone(), status.clone()]));
+        assert_eq!(agreed(vec![to("a.y", any()), to("a.x", status.clone()), to("a.z", count)]), Ok(vec![both.clone(), both.clone(), both]));
+        assert_eq!(agreed(vec![to("a.x", any()), to("a.y", any())]), Ok(vec![any(), any()]));
+        // Beside a use that reads it, any JSON: the read may keep a value the column refuses from being written.
+        assert_eq!(agreed(vec![to("a.x", status.clone()), Param::new("doc", any())]), Ok(vec![any(), any()]));
+        assert_eq!(agreed(vec![to("a.x", status.clone()), Param::new("doc", any()), to("a.y", any())]), Ok(vec![any(), any(), any()]));
+        // A cast's schema is the author's, which no other use drops.
+        let cast = Param { schema: Some(serde_json::json!({"type": "object"})), ..to("a.x", status.clone()) };
+        assert_eq!(agreed(vec![cast, Param::new("doc", any())]), Ok(vec![status.clone(), any()]));
+        // Beside a write a cast gives a schema of its own, the two are left to differ.
+        let list = json(serde_json::json!({"type": "array"}));
+        let cast = Param { schema: Some(serde_json::json!({"type": "array"})), ..to("a.x", list.clone()) };
+        assert_eq!(agreed(vec![cast, to("a.x", status.clone())]), Ok(vec![list.clone(), any()]));
+        // No value is an object and an array: the use that leaves none, and the columns up to it, each once.
+        assert_eq!(agreed(vec![to("a.x", status.clone()), to("a.y", any()), to("a.x", status.clone()), to("a.z", list.clone())]), Err((3, "a.x and a.z, and no JSON value passes all their checks".into())));
+        // A row's members agree one by one.
+        let row = |ty: Type, table: Option<&str>| {
+            let field = Field { name: "details".into(), ty, nullable: false, optional: false, default: None, comment: None, title: None, read_only: false, write_only: false, ext: None };
+            let member = crate::api::Member { written: "json".into(), schema: None, pg_type: None };
+            Param { stored: table.map(String::from), members: vec![member], ..Param::new("rows", Type::array(Slot::non_null(Type::structure(vec![field])))) }
+        };
+        let rows = |ty: Type| row(ty, None).ty;
+        assert_eq!(agreed(vec![row(status.clone(), Some("a")), row(any(), Some("b"))]), Ok(vec![rows(status.clone()), rows(status.clone())]));
+        assert_eq!(agreed(vec![row(status.clone(), Some("a")), row(any(), None)]), Ok(vec![rows(any()), rows(any())]));
+        assert_eq!(agreed(vec![row(status, Some("a")), row(list, Some("b"))]), Err((1, "a.details and b.details, and no JSON value passes all their checks".into())));
+    }
+
+    #[test]
+    fn a_parameter_written_to_two_listed_columns_takes_the_strings_of_both() {
+        let list = |values: &[&str]| Type::one_of(Type::string().named("text"), values.iter().map(|v| v.to_string()).collect());
+        let text = || Type::string().named("text");
+        let to = |column: &str, ty: Type| Param { stored: Some(column.into()), ..Param::new("s", ty) };
+        assert_eq!(agreed(vec![to("a.x", list(&["a", "b", "c"])), to("a.y", list(&["c", "d", "b"])), to("a.z", text())]), Ok(vec![list(&["b", "c"]); 3]));
+        assert_eq!(agreed(vec![to("a.x", list(&["a", "b"])), to("a.y", list(&["b", "c"]))]), Ok(vec![list(&["b"]); 2]));
+        assert_eq!(agreed(vec![to("a.x", list(&["a"])), to("a.y", list(&["b"]))]), Err((1, "a.x and a.y, and no string passes all their checks".into())));
+        // Where each column takes null too, that is what they have in common.
+        let nullable = |param: Param| Param { nullable: true, ..param };
+        assert_eq!(agreed(vec![nullable(to("a.x", list(&["a"]))), nullable(to("a.y", list(&["b"])))]), Ok(vec![text(), text()]));
+        assert_eq!(agreed(vec![nullable(to("a.x", list(&["a"]))), to("a.y", list(&["b"]))]), Err((1, "a.x and a.y, and no string passes all their checks".into())));
+        // Lists meet whatever the sizes of their types.
+        let sized = |max: u64, values: &[&str]| Type::one_of(Type::from(Kind::String(StringType { size: Some(Size::at_most(max)), ..StringType::default() })).named("varchar"), values.iter().map(|v| v.to_string()).collect());
+        assert_eq!(agreed(vec![to("a.x", sized(24, &["a", "b"])), to("a.y", sized(12, &["b", "c"]))]), Ok(vec![sized(24, &["b"]); 2]));
+        // Types that differ in more than their lists are left to be compared.
+        assert_eq!(agreed(vec![to("a.x", list(&["a"])), to("a.n", Type::boolean())]), Ok(vec![list(&["a"]), Type::boolean()]));
+        // Beside a test of it, any string, but where the statement as a whole binds it with a list.
+        let tested = |bound: &Type| {
+            let mut uses = vec![(0, to("a.x", list(&["a", "b"]))), (1, Param::new("s", text()))];
+            one_limit(&mut uses, bound).map(|()| uses.into_iter().map(|(_, p)| p.ty).collect::<Vec<_>>())
+        };
+        assert_eq!(tested(&text()), Ok(vec![text(), text()]));
+        assert_eq!(tested(&list(&["a", "b"])), Ok(vec![list(&["a", "b"]), text()]));
+        // The list of a column a SELECT feeds is that parameter's where it is used once, and limits no other use.
+        let selected = |bound: &Type, write: Param| {
+            let mut uses = vec![(0, write), (1, Param::new("s", list(&["b", "c"])))];
+            one_limit(&mut uses, bound).map(|()| uses.into_iter().map(|(_, p)| p.ty).collect::<Vec<_>>())
+        };
+        assert_eq!(selected(&text(), Param::new("s", list(&["a", "b"]))), Ok(vec![text(), text()]));
+        assert_eq!(selected(&text(), to("a.x", text())), Ok(vec![text(), text()]));
+        assert_eq!(selected(&list(&["a", "b"]), to("a.x", list(&["a", "b"]))), Ok(vec![list(&["a", "b"]), text()]));
+        // An array's elements are listed as a string is, and never NULL.
+        let array = |element: Slot| Type::array(element);
+        let (tags, any) = (array(Slot::non_null(list(&["a", "b"]))), array(Slot { nullable: true, ..Slot::non_null(text()) }));
+        let row = |ty: &Type, table: Option<&str>| {
+            let field = Field { name: "tags".into(), ty: ty.clone(), nullable: false, optional: false, default: None, comment: None, title: None, read_only: false, write_only: false, ext: None };
+            let member = crate::api::Member { written: "text[]".into(), schema: None, pg_type: None };
+            Param { stored: table.map(String::from), members: vec![member], ..Param::new("rows", Type::array(Slot::non_null(Type::structure(vec![field])))) }
+        };
+        assert_eq!(agreed(vec![row(&tags, Some("a")), row(&any, Some("b"))]), Ok(vec![row(&tags, None).ty; 2]));
+        assert_eq!(agreed(vec![row(&tags, Some("a")), row(&any, None)]), Ok(vec![row(&any, None).ty; 2]));
+        // A test the database types with the write has its type, and keeps it.
+        let mut uses = vec![(0, to("a.t", tags.clone())), (1, Param::new("s", tags.clone()))];
+        assert_eq!(one_limit(&mut uses, &tags).map(|()| uses.into_iter().map(|(_, p)| p.ty).collect::<Vec<_>>()), Ok(vec![tags.clone(); 2]));
+        // A SET's labels are its type's, whatever uses it has.
+        let set = Type::new(Kind::Array(ArrayType { distinct: true, ..ArrayType::of(Slot::non_null(list(&["a", "b"]))) })).named("set");
+        assert_eq!(agreed(vec![row(&set, None), row(&set, None)]), Ok(vec![row(&set, None).ty; 2]));
+        // An empty one is in every list.
+        let (other, strings) = (array(Slot::non_null(list(&["c"]))), array(Slot::non_null(text())));
+        assert_eq!(agreed(vec![row(&tags, Some("a")), row(&other, Some("b"))]), Ok(vec![row(&strings, None).ty; 2]));
     }
 
     #[test]

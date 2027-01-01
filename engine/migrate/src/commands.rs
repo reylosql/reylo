@@ -1,4 +1,4 @@
-//! The commands of `reylo migrate` and `reylo db`, and `reylo run`. Each takes the project's settings and a log it
+//! The commands of `reylo migrate` and `reylo db`, and `reylo sql`. Each takes the project's settings and a log it
 //! writes its lines to, and answers the process's exit code; an `Err` is a refusal to start (a
 //! setting, a file or a connection), which the command line prints.
 
@@ -339,14 +339,14 @@ fn checking_drift<F: std::future::Future>(opts: &Options, f: F) -> impl std::fut
 }
 
 /// The commands that read or change the database the command suggesting them ran on.
-const ON_ITS_DATABASE: [&str; 10] = ["reylo migrate deploy", "reylo migrate status", "reylo migrate history push", "reylo migrate history pull", "reylo migrate init", "reylo migrate lock", "reylo db introspect", "reylo db protect", "reylo db unprotect", "reylo run"];
+const ON_ITS_DATABASE: [&str; 10] = ["reylo migrate deploy", "reylo migrate status", "reylo migrate history push", "reylo migrate history pull", "reylo migrate init", "reylo migrate lock", "reylo db introspect", "reylo db protect", "reylo db unprotect", "reylo sql"];
 
 /// The commands that change a development database, which a database `--url` named runs only where a
 /// development command named it.
 const IN_DEVELOPMENT: [&str; 5] = ["reylo migrate dev", "reylo migrate new", "reylo db push", "reylo db reset", "reylo db wipe"];
 
 /// `command` as a fix prints it: with `--url <url>` where `--url` named the database it runs on,
-/// after the command's name for `reylo run`, whose SQL comes last. After a development command, that
+/// after the command's name for `reylo sql`, whose SQL comes last. After a development command, that
 /// is every command; after any other, each of [`ON_ITS_DATABASE`] but where the fix is for a
 /// development database (`development`), and never one of [`IN_DEVELOPMENT`]. A deploy it suggests
 /// for the database a deploy with `--no-drift-check` ran on skips the check too ([`checking_drift`]).
@@ -365,7 +365,7 @@ fn on_its_database(command: &str, development: bool) -> String {
     match carries {
         None => command.to_string(),
         Some(_) if command.split_whitespace().any(|w| w == "--url" || w.starts_with("--url=")) => command.to_string(),
-        Some("reylo run") => format!("reylo run --url <url>{}", &command["reylo run".len()..]),
+        Some("reylo sql") => format!("reylo sql --url <url>{}", &command["reylo sql".len()..]),
         Some(_) => format!("{command} --url <url>"),
     }
 }
@@ -3566,7 +3566,7 @@ fn data_statements(sql: &str, d: Dialect) -> Vec<String> {
     statements.iter().enumerate().filter(|(k, s)| changes_data(s, d) && !copies_a_rebuild(&statements, *k)).map(|(_, s)| format!("{}…", s.text.split_whitespace().take(3).collect::<Vec<_>>().join(" ").to_lowercase())).collect()
 }
 
-/// Whether `reylo run` applies `sql` as deploy runs a migration: whole or not at all, and touching
+/// Whether `reylo sql` applies `sql` as deploy runs a migration: whole or not at all, and touching
 /// no rows deploy would keep. On Postgres a script runs as one transaction (a lone statement that
 /// can't run in one, as a migration's must be); elsewhere one statement does. And SQLite runs it with
 /// foreign keys on, where a migration runs with them off and checks them before it commits, so a
@@ -4179,7 +4179,7 @@ fn lock_order_problem(opts: &Options, applied: &[&HistoryRow], order: &[Migratio
     let record = "reylo migrate history push --url <url>";
     if runs_as_a_migration(&ahead.sql, d) {
         let file = shell_word(&format!("{}/{}", shown(&opts.dir), ahead.name));
-        Some(problem.fix("On any other, make its change there too, then record both without running them", &[&format!("reylo run --url <url> --file {file}"), record]))
+        Some(problem.fix("On any other, make its change there too, then record both without running them", &[&format!("reylo sql --url <url> --file {file}"), record]))
     } else {
         Some(problem.fix(format!("On any other, make the change {} makes by hand, then record both without running them", ahead.name), &[record]))
     }
@@ -5061,7 +5061,7 @@ fn skipped_problem(it: &Migration, past: &[Migration], why: &str, d: Dialect) ->
 /// undone, so that deploy runs `ahead`, then `it`, as every database does. The
 /// lead names the database at `url`, as every command shows one, with no credential or option, and
 /// both commands take its URL in `--url`, since a command without it reaches the project's own.
-/// The undo is a command only where `reylo run` applies it whole or not at all: on Postgres, which
+/// The undo is a command only where `reylo sql` applies it whole or not at all: on Postgres, which
 /// runs a script as one transaction, and a lone statement elsewhere. A SQLite rebuild needs the
 /// foreign keys off that a migration runs with.
 #[allow(clippy::too_many_arguments)]
@@ -5116,8 +5116,8 @@ async fn behind_problem(shadows: &mut Shadows<'_>, target: &mut Db, url: &str, r
     let deploy = "reylo migrate deploy --url <url>";
     let d = target.dialect();
     match undo {
-        Some(undo) if runs_as_a_migration(&undo.join("\n"), d) => problem.note("Give both commands this database's URL.").fix(format!("Undo it on {on}, so deploy runs {order}"), &[format!("reylo run --url <url> {}", shell_word(&undo.join(" "))).as_str(), deploy]),
-        // An undo reylo run wouldn't run as a migration does is no script to hand over either: on
+        Some(undo) if runs_as_a_migration(&undo.join("\n"), d) => problem.note("Give both commands this database's URL.").fix(format!("Undo it on {on}, so deploy runs {order}"), &[format!("reylo sql --url <url> {}", shell_word(&undo.join(" "))).as_str(), deploy]),
+        // An undo reylo sql wouldn't run as a migration does is no script to hand over either: on
         // SQLite a rebuild copied as written has none of a migration's safeguards (its transaction,
         // foreign keys off and checked before it commits). The change it reverses is shown above.
         _ => problem.note(format!("Undo it on {on} by hand.")).fix(format!("Then deploy with this database's URL, which runs {order}"), &[deploy]),
@@ -5864,7 +5864,7 @@ async fn out_of_reach(db: &mut Db, url: &str) -> Result<Vec<Problem>, Error> {
             // Each named with its schema, `public` too: the statements run as the owner, whose
             // `search_path` (`"$user", public`) may find another relation of the name first.
             let statements: Vec<String> = theirs.iter().map(|(_, kind, _, qualified)| shell_word(&format!("alter {kind} {qualified} owner to {quoted}"))).collect();
-            let command = format!("reylo run --url {} {}", shell_word(&as_user(url, owner)), statements.join(" "));
+            let command = format!("reylo sql --url {} {}", shell_word(&as_user(url, owner)), statements.join(" "));
             Problem::new("owner-out-of-reach", format!("Role {owner}, which {role} can't act as, owns {}: {}", and_list(&kinds), names.join(", ")))
                 .fix(format!("Make {role} {} owner while connected as {owner}, then try again", if one { "its" } else { "their" }), &[&command])
         })
@@ -7212,7 +7212,7 @@ fn cut_off_problem(row: &HistoryRow, files: &[Migration], dir: &str, running: bo
         problem = problem.note(format!("Its file changed or is missing. Restore this SQL to {path} first:")).sql(&row.sql);
     }
     let problem = problem
-        .fix("If it's a data change, such as a truncate, and it didn't run, run it first", &[&format!("reylo run --url <url> --file {}", shell_word(&path))])
+        .fix("If it's a data change, such as a truncate, and it didn't run, run it first", &[&format!("reylo sql --url <url> --file {}", shell_word(&path))])
         .fix("Then record it from the schema without running it", &["reylo migrate history push --url <url>"])
         .note("This records it if its change is in the schema or is a data change, and otherwise clears it so the next deploy runs it.");
     // History push compares the whole database, which a deploy that doesn't check for drift was
@@ -7549,13 +7549,13 @@ async fn build_on_shadow(server: &mut Server, opts: &Options, plan: &Plan, live:
         Ok(Ok(url)) => {
             log(&format!("{} Running on a temporary database with the schema this deploy leaves:\n  {}", paint("green", "✓"), paint("cyan", &command.join(" "))));
             crate::terminal::set_spinner(false);
-            let signals = Signals::new();
+            let mut signals = crate::child::Signals::new();
             let mut child = tokio::process::Command::new(program(&command[0]));
             // Away from a terminal (CI, a build host), a process group of its own, so that a signal,
             // and the end of the run, reach every process the command starts (a shell's, a package
             // manager's workers), not its first alone. At one, this run's group, which the terminal's
             // interrupt and suspend already reach whole, as the shell's job control expects.
-            let own_group = !interactive();
+            let own_group = !crate::child::interactive();
             #[cfg(unix)]
             if own_group {
                 child.process_group(0);
@@ -7568,7 +7568,7 @@ async fn build_on_shadow(server: &mut Server, opts: &Options, plan: &Plan, live:
                 .env_remove("REYLO_VERSION_MATCHED")
                 .spawn();
             match child {
-                Ok(child) => Ok(wait_holding(shadows.server, child, own_group, signals).await),
+                Ok(child) => Ok(wait_holding(shadows.server, child, own_group, &mut signals).await),
                 Err(e) => Err(Error::new(format!("cannot run {}: {e}", command[0]))),
             }
         }
@@ -7598,165 +7598,24 @@ enum Unbuilt {
     Refused(Problem),
 }
 
-/// The signals this run passes on to the command it runs, listened for from before the command
-/// starts, so that none ends this run before it has dropped the shadow.
+/// The command's exit code, waited for ([`crate::child::wait`]) while the shadows' server session is
+/// kept alive: its lock is what keeps another run's sweep off the shadow. Whatever of an own group is
+/// still running when the command exits is ended before the shadow it may read is dropped.
 #[cfg(feature = "cli")]
-struct Signals {
-    #[cfg(unix)]
-    interrupt: Option<tokio::signal::unix::Signal>,
-    #[cfg(unix)]
-    terminate: Option<tokio::signal::unix::Signal>,
-    #[cfg(unix)]
-    hangup: Option<tokio::signal::unix::Signal>,
-}
-
-#[cfg(feature = "cli")]
-impl Signals {
-    fn new() -> Signals {
-        #[cfg(unix)]
-        {
-            use tokio::signal::unix::{signal, SignalKind};
-            Signals { interrupt: signal(SignalKind::interrupt()).ok(), terminate: signal(SignalKind::terminate()).ok(), hangup: signal(SignalKind::hangup()).ok() }
-        }
-        #[cfg(not(unix))]
-        Signals {}
-    }
-
-    /// The next signal received.
-    async fn next(&mut self) -> i32 {
-        #[cfg(unix)]
-        {
-            async fn on(stream: &mut Option<tokio::signal::unix::Signal>, n: i32) -> Option<i32> {
-                stream.as_mut()?.recv().await.map(|()| n)
-            }
-            tokio::select! {
-                Some(n) = on(&mut self.interrupt, libc::SIGINT) => n,
-                Some(n) = on(&mut self.terminate, libc::SIGTERM) => n,
-                Some(n) = on(&mut self.hangup, libc::SIGHUP) => n,
-                else => std::future::pending().await,
-            }
-        }
-        #[cfg(not(unix))]
-        std::future::pending().await
-    }
-}
-
-/// The command's exit code, waited for while the shadows' server session is kept alive (its lock is
-/// what keeps another run's sweep off the shadow), and while a signal meant for this run is passed
-/// on: to the command's own process group, or, where it shares this run's at a terminal, to the
-/// command, but an interrupt the terminal gave the whole group. Whatever of an own group is still
-/// running when the command exits is ended before the shadow it may read is dropped. A command a
-/// signal ended exits as a shell reports it, 128 and the signal's number.
-#[cfg(feature = "cli")]
-async fn wait_holding(server: &mut Server, mut child: tokio::process::Child, own_group: bool, mut signals: Signals) -> i32 {
-    let pid = child.id().map(|pid| pid as i32);
-    let mut ping = tokio::time::interval(std::time::Duration::from_secs(60));
-    ping.tick().await;
-    let mut pinging = false;
-    let code = loop {
-        // A ping runs beside the wait, and gives up rather than hold it on a connection gone silent.
-        let (now, every, on) = (pinging, &mut ping, &mut *server);
-        let keepalive = async move {
-            if now {
-                let _ = tokio::time::timeout(std::time::Duration::from_secs(10), on.ping()).await;
-            } else {
-                every.tick().await;
-            }
-        };
-        tokio::select! {
-            status = child.wait() => break match status {
-                Ok(status) => exit_code(status),
-                Err(_) => 1,
-            },
-            () = keepalive => pinging = !pinging,
-            signal = signals.next() => match pid {
-                Some(pid) if own_group => signal_group(pid, signal),
-                Some(pid) if !is_interrupt(signal) => signal_process(pid, signal),
-                _ => {}
-            },
+async fn wait_holding(server: &mut Server, child: tokio::process::Child, own_group: bool, signals: &mut crate::child::Signals) -> i32 {
+    let held = async {
+        let mut ping = tokio::time::interval(std::time::Duration::from_secs(60));
+        ping.tick().await;
+        loop {
+            ping.tick().await;
+            // A ping gives up rather than wait on a connection gone silent.
+            let _ = tokio::time::timeout(std::time::Duration::from_secs(10), server.ping()).await;
         }
     };
-    if let (Some(pid), true) = (pid, own_group) {
-        end_group(pid).await;
+    tokio::select! {
+        ended = crate::child::wait(child, own_group, signals) => ended.code,
+        () = held => unreachable!("the pings go on until the command ends"),
     }
-    code
-}
-
-/// Whether this run is in front at a terminal, where the terminal's signals reach its whole group.
-#[cfg(feature = "cli")]
-fn interactive() -> bool {
-    #[cfg(unix)]
-    // SAFETY: isatty, tcgetpgrp and getpgrp only read.
-    unsafe {
-        libc::isatty(0) == 1 && libc::tcgetpgrp(0) == libc::getpgrp()
-    }
-    #[cfg(not(unix))]
-    false
-}
-
-#[cfg(feature = "cli")]
-fn is_interrupt(signal: i32) -> bool {
-    #[cfg(unix)]
-    return signal == libc::SIGINT;
-    #[cfg(not(unix))]
-    {
-        let _ = signal;
-        false
-    }
-}
-
-#[cfg(feature = "cli")]
-fn signal_process(pid: i32, signal: i32) {
-    #[cfg(unix)]
-    // SAFETY: kill(2) of the command this run started and has not reaped yet.
-    unsafe {
-        libc::kill(pid, signal);
-    }
-    #[cfg(not(unix))]
-    let _ = (pid, signal);
-}
-
-#[cfg(feature = "cli")]
-fn signal_group(pid: i32, signal: i32) {
-    #[cfg(unix)]
-    // SAFETY: kill(2) of the process group this run made for the command.
-    unsafe {
-        libc::kill(-pid, signal);
-    }
-    #[cfg(not(unix))]
-    let _ = (pid, signal);
-}
-
-/// Ends what is left of the command's process group: asked to stop, then, after five seconds, made to.
-#[cfg(feature = "cli")]
-async fn end_group(pid: i32) {
-    #[cfg(unix)]
-    {
-        // SAFETY: signal 0 only asks whether any process of the group this run made is left.
-        let alive = || unsafe { libc::kill(-pid, 0) == 0 };
-        if !alive() {
-            return;
-        }
-        signal_group(pid, libc::SIGTERM);
-        for _ in 0..50 {
-            tokio::time::sleep(std::time::Duration::from_millis(100)).await;
-            if !alive() {
-                return;
-            }
-        }
-        signal_group(pid, libc::SIGKILL);
-    }
-    #[cfg(not(unix))]
-    let _ = pid;
-}
-
-#[cfg(feature = "cli")]
-fn exit_code(status: std::process::ExitStatus) -> i32 {
-    #[cfg(unix)]
-    if let Some(signal) = std::os::unix::process::ExitStatusExt::signal(&status) {
-        return 128 + signal;
-    }
-    status.code().unwrap_or(1)
 }
 
 /// The server's version as its types depend on it: Postgres's major, MySQL's major and minor.
@@ -14501,7 +14360,7 @@ async fn init_in(opts: &Options, schemas: &[String], log: Log<'_>) -> Result<i32
         let name = crate::catalog::PLATFORM_PUBLICATION;
         let (tables, with) = tables;
         let create = format!("create publication {name}{}{with}", if tables.is_empty() { String::new() } else { format!(" for table {}", tables.join(", ")) });
-        let republish = format!("reylo run {} {}", shell_word(&format!("drop publication {name}")), shell_word(&create));
+        let republish = format!("reylo sql {} {}", shell_word(&format!("drop publication {name}")), shell_word(&create));
         let problem = Problem::new("platform-publication-all-tables", format!("This database's {name} publishes all tables, which no migration can do"))
             .note(format!("Supabase creates {name} publishing nothing, and alter publication can't make it publish all tables. Name its tables instead: a migration adds each new one."))
             .fix("Publish tables by name, then run init again", &[republish.as_str(), "reylo migrate init"]);
@@ -15815,7 +15674,7 @@ async fn unexplained(shadows: &mut Shadows<'_>, db: &mut Db, opts: &Options, kep
         problem = problem.fix("To keep it as a migration", &["reylo migrate new <name>"]);
     }
     problem = match undo {
-        Some(statements) => problem.fix("To undo it", &[&format!("reylo run {}", shell_word(&statements.join(" ")))]),
+        Some(statements) => problem.fix("To undo it", &[&format!("reylo sql {}", shell_word(&statements.join(" ")))]),
         None => problem.note("To undo it, change it back by hand."),
     };
     let unexplained: Vec<String> = extra.iter().filter(|l| !explained_extra(l)).cloned().collect();
@@ -16671,7 +16530,7 @@ fn and_list(items: &[String]) -> String {
     }
 }
 
-/// `reylo run "<sql>"` and `reylo run --file <path>`: runs SQL on the database as written, inline
+/// `reylo sql "<sql>"` and `reylo sql --file <path>`: runs SQL on the database as written, inline
 /// text or files, in the order given; records nothing. For a change typed by hand during
 /// development, and a seed after `reylo migrate dev`.
 #[cfg(feature = "cli")]
@@ -16742,11 +16601,11 @@ pub async fn run_sql_rows(opts: &Options, items: &[(String, String)], mut rows: 
     Ok(code)
 }
 
-/// How many rows `reylo run` shows of what a statement returns.
+/// How many rows `reylo sql` shows of what a statement returns.
 #[cfg(feature = "cli")]
 const RUN_ROWS_SHOWN: usize = 50;
 
-/// What a statement returned, as `reylo run` shows it: a table of the rows it kept under its
+/// What a statement returned, as `reylo sql` shows it: a table of the rows it kept under its
 /// columns' names, each value on one line, a number set right and null dim, then how many rows it
 /// returned, and how many of those aren't shown.
 #[cfg(feature = "cli")]
@@ -17252,7 +17111,7 @@ mod tests {
         named_url(NamedUrl::Other, async {
             assert_eq!(on_its_database("reylo migrate deploy --dry-run", false), "reylo migrate deploy --dry-run --url <url>");
             assert_eq!(on_its_database("reylo migrate history pull", false), "reylo migrate history pull --url <url>");
-            assert_eq!(on_its_database("reylo run 'drop table t'", false), "reylo run --url <url> 'drop table t'");
+            assert_eq!(on_its_database("reylo sql 'drop table t'", false), "reylo sql --url <url> 'drop table t'");
             assert_eq!(on_its_database("reylo migrate history push --url <url>", false), "reylo migrate history push --url <url>", "named once");
             assert_eq!(on_its_database("reylo migrate history push", true), "reylo migrate history push", "a fix for a development database");
             for command in ["reylo migrate dev", "reylo migrate new <name>", "reylo db reset", "reylo db push", "reylo db wipe", "mv reylo reylo-old", "reylo migrate deployed"] {
@@ -17537,7 +17396,7 @@ mod tests {
             assert!(runs_as_a_migration(sql, d), "{sql}");
         }
         for (sql, d) in [
-            // With foreign keys on, as reylo run has them, a parent's rows take its children's.
+            // With foreign keys on, as reylo sql has them, a parent's rows take its children's.
             ("drop table parent;", Dialect::Sqlite),
             ("alter table a drop column b;", Dialect::Sqlite),
             ("drop index a_id; drop index b_id;", Dialect::Sqlite),

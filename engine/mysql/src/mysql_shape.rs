@@ -22,6 +22,7 @@
 //! kept only when the subquery is exactly one row), and [`outer_probe`] prepares the statement
 //! without its subquery items; a column is NOT NULL when either prepare says so.
 
+use crate::schema_type::JsonStep;
 use crate::shape::{Probe, Shape};
 use syntax::mysql::ast::{self, DataType, Expr, FunctionArg, FunctionArgExpr, FunctionArguments, Query, SelectItem, SetExpr, TableFactor, TableWithJoins, Value};
 use std::borrow::Cow;
@@ -79,12 +80,12 @@ pub struct Plan {
     pub sources: Vec<Vec<String>>,
 }
 
-/// A read of a JSON column's member at a path of keys ([`member`]).
+/// A read of a JSON column's member at a path ([`member`]).
 #[derive(Debug, Clone, PartialEq)]
 pub struct Member {
     /// The column, as a probe of the plan's and its place there ([`Plan::sources`]).
     pub column: (usize, usize),
-    pub keys: Vec<String>,
+    pub steps: Vec<JsonStep>,
     /// Whether the read unquotes what it finds (`->>`, `json_unquote`), which gives text.
     pub text: bool,
 }
@@ -1544,7 +1545,7 @@ impl<'a> Builder<'a> {
     /// A member read ([`member`]) where the walk stands, its column an item of the probe of its
     /// query's member reads' columns ([`Builder::sources`]). `None` where no such probe reads the
     /// column's origin: a WITH it starts with may stand in for a table, and so may a derived table.
-    fn read(&mut self, (column, keys, text): (&Expr, Vec<String>, bool)) -> Option<Member> {
+    fn read(&mut self, (column, steps, text): (&Expr, Vec<JsonStep>, bool)) -> Option<Member> {
         let ctx = self.stack[self.stack.len() - 1].ctx;
         let at = match self.sources.iter().position(|d| d.ctx == ctx) {
             Some(at) => at,
@@ -1564,7 +1565,7 @@ impl<'a> Builder<'a> {
                 items.len() - 1
             }
         };
-        Some(Member { column: (at, index), keys, text })
+        Some(Member { column: (at, index), steps, text })
     }
 
     /// The probes of member reads' columns ([`Builder::sources`]) that a read the statement keeps
@@ -1869,13 +1870,13 @@ fn single_projection(q: &Query) -> Option<&Expr> {
     }
 }
 
-/// A read of a member of a JSON column at a path of keys: `doc->'$.a.b'` and `json_extract(doc,
-/// '$.a.b')`, which find the value there, and `doc->>'$.a'`, `json_unquote(json_extract(doc, '$.a'))`
-/// and `json_unquote(doc->'$.a')`, which unquote it. The column, as written; the keys; and whether
-/// the read unquotes. Only a path of names written as identifiers is read: an index or a range may
-/// read a value MySQL first wraps in an array, a wildcard or a second path gathers values into one,
-/// and a quoted name may hold an escape.
-pub(crate) fn member(e: &Expr) -> Option<(&Expr, Vec<String>, bool)> {
+/// A read of a member of a JSON column at a path: `doc->'$.a.b'` and `json_extract(doc, '$.a[0].b')`,
+/// which find the value there, and `doc->>'$.a'`, `json_unquote(json_extract(doc, '$.a'))` and
+/// `json_unquote(doc->'$.a')`, which unquote it. The column, as written; the path's steps; and whether
+/// the read unquotes. Only a path of names written as identifiers and of indexes (`[0]`, `[last]`,
+/// `[last-1]`) is read: a wildcard, a range or a second path gathers values into an array, and a quoted
+/// name may hold an escape.
+pub(crate) fn member(e: &Expr) -> Option<(&Expr, Vec<JsonStep>, bool)> {
     fn bare(mut e: &Expr) -> &Expr {
         while let Expr::Nested(inner) = e {
             e = inner;
@@ -1905,9 +1906,29 @@ pub(crate) fn member(e: &Expr) -> Option<(&Expr, Vec<String>, bool)> {
         return None;
     }
     let path = string_const(path)?;
-    let keys: Vec<String> = path.strip_prefix("$.")?.split('.').map(str::to_string).collect();
-    let plain = |key: &String| key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '$') && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
-    keys.iter().all(plain).then_some((column, keys, text))
+    let plain = |key: &&str| key.starts_with(|c: char| c.is_ascii_alphabetic() || c == '_' || c == '$') && key.chars().all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '$');
+    let digits = |n: &str| n.bytes().all(|b| b.is_ascii_digit()).then(|| n.parse::<i32>().ok()).flatten();
+    let (mut steps, mut rest) = (Vec::new(), path.strip_prefix('$')?);
+    while !rest.is_empty() {
+        let step;
+        (step, rest) = match rest.strip_prefix('.') {
+            Some(named) => {
+                let (key, rest) = named.split_at(named.find(['.', '[']).unwrap_or(named.len()));
+                (JsonStep::Key(Some(key).filter(plain)?.to_string()), rest)
+            }
+            None => {
+                let (index, rest) = rest.strip_prefix('[')?.split_once(']')?;
+                let index = match index.strip_prefix("last") {
+                    Some("") => -1,
+                    Some(back) => -1 - digits(back.strip_prefix('-')?)?,
+                    None => digits(index)?,
+                };
+                (JsonStep::Cell(index), rest)
+            }
+        };
+        steps.push(step);
+    }
+    (!steps.is_empty()).then_some((column, steps, text))
 }
 
 fn string_const(e: &Expr) -> Option<String> {
@@ -2624,7 +2645,7 @@ mod tests {
         }
         // One a kept choice reads is a member like any other.
         let kept = plan(&query("select case when u.n > 0 then json_object('t', u.doc->>'$.kind') else json_object('x', u.doc->'$.plan') end as o from users u"), &Columns::new());
-        assert_eq!(kept.members.iter().map(|(leaf, m)| (*leaf, m.keys.join("/"), m.text)).collect::<Vec<_>>(), [((0, 0), "kind".into(), true), ((1, 0), "plan".into(), false)]);
+        assert_eq!(kept.members.iter().map(|(leaf, m)| (*leaf, m.steps.clone(), m.text)).collect::<Vec<_>>(), [((0, 0), vec![JsonStep::Key("kind".into())], true), ((1, 0), vec![JsonStep::Key("plan".into())], false)]);
     }
 
     #[test]
@@ -2871,7 +2892,12 @@ mod tests {
     fn a_member_read_is_a_column_a_path_of_names_and_whether_it_unquotes() {
         let read = |sql: &str, options: syntax::mysql::Options| {
             let e = syntax::mysql::parse_expr(sql, options, syntax::mysql::Bounds { depth: 200, chain: 2_000 }).unwrap();
-            member(&e).map(|(column, keys, text)| (column.to_string(), keys.join("/"), text))
+            let step = |step: &JsonStep| match step {
+                JsonStep::Key(key) => key.clone(),
+                JsonStep::Cell(n) => n.to_string(),
+                other => panic!("{other:?} is no step of MySQL's"),
+            };
+            member(&e).map(|(column, steps, text)| (column.to_string(), steps.iter().map(step).collect::<Vec<_>>().join("/"), text))
         };
         let plain = syntax::mysql::Options::default();
         let read_as = |sql: &str| read(sql, plain);
@@ -2880,12 +2906,22 @@ mod tests {
         assert_eq!(read_as("JSON_EXTRACT((a.doc), '$._x$1')"), Some(("a.doc".into(), "_x$1".into(), false)));
         assert_eq!(read_as("json_unquote(json_extract(doc, \"$.kind\"))"), Some(("doc".into(), "kind".into(), true)));
         assert_eq!(read_as("json_unquote((doc->'$.kind'))"), Some(("doc".into(), "kind".into(), true)));
+        assert_eq!(read_as("doc->>'$.items[0].sku'"), Some(("doc".into(), "items/0/sku".into(), true)));
+        assert_eq!(read_as("doc->'$[12][last]'"), Some(("doc".into(), "12/-1".into(), false)));
+        assert_eq!(read_as("doc->'$.tags[last-1]'"), Some(("doc".into(), "tags/-2".into(), false)));
+        assert_eq!(read_as("doc->'$.tags[last-2147483647]'"), Some(("doc".into(), "tags/-2147483648".into(), false)));
         for other in [
-            // An index or a range may read a value MySQL wraps in an array first.
-            "doc->'$.tags[0]'",
-            "doc->'$[0]'",
-            "doc->'$.tags[last]'",
-            // A wildcard, or a second path, gathers values into an array.
+            // An index past what an array holds, or no index.
+            "doc->'$[2147483648]'",
+            "doc->'$[last-2147483648]'",
+            "doc->'$[last+1]'",
+            "doc->'$[]'",
+            "doc->'$[-1]'",
+            "doc->'$[0'",
+            "doc->'$[0]tags'",
+            // A wildcard, a range or a second path gathers values into an array.
+            "doc->'$.tags[*]'",
+            "doc->'$.tags[0 to 1]'",
             "doc->'$.*'",
             "doc->'$**.kind'",
             "json_extract(doc, '$.kind', '$.id')",
@@ -2918,7 +2954,7 @@ mod tests {
         let plan = plan(&q, &Columns::new());
         let texts: Vec<&str> = plan.probes.iter().map(|p| p.sql.as_str()).collect();
         assert_eq!(texts, [&*format!("SELECT {}, a.id + 1, {} FROM aa a", q_item(&q, 0, 1), q_item(&q, 0, 5)), "SELECT a.doc FROM aa a"]);
-        let read = |keys: &[&str], text| Member { column: (1, 0), keys: keys.iter().map(|k| k.to_string()).collect(), text };
+        let read = |keys: &[&str], text| Member { column: (1, 0), steps: keys.iter().map(|k| JsonStep::Key(k.to_string())).collect(), text };
         assert_eq!(plan.members, vec![((0, 0), read(&["kind"], false)), ((0, 2), read(&["customer", "plan"], true))]);
         assert_eq!(plan.member_items, vec![(1, read(&["kind"], true), false), (2, read(&["kind"], false), false)]);
         assert_eq!(plan.sources, vec![vec!["aa".to_string()]]);
@@ -2943,9 +2979,9 @@ mod tests {
             "select coalesce(json_arrayagg(json_object('k', a.doc->'$.kind')), json_array()) as v, json_object('w', json_arrayagg(a.doc->'$.kind') over ()) as w from aa a",
         ] {
             let with = plan(&query(sql), &Columns::new());
-            let without = plan(&query(&sql.replace("'$.kind'", "'$.kind[0]'").replace("'$.customer'", "'$.customer[0]'")), &Columns::new());
+            let without = plan(&query(&sql.replace("'$.kind'", "'$.kind[*]'").replace("'$.customer'", "'$.customer[*]'")), &Columns::new());
             let values = with.probes.len() - with.sources.len();
-            let texts = |p: &[Probe]| p.iter().map(|p| (p.sql.replace("[0]", ""), p.wider.as_ref().map(|w| w.replace("[0]", "")))).collect::<Vec<_>>();
+            let texts = |p: &[Probe]| p.iter().map(|p| (p.sql.replace("[*]", ""), p.wider.as_ref().map(|w| w.replace("[*]", "")))).collect::<Vec<_>>();
             assert_eq!(texts(&with.probes[..values]), texts(&without.probes), "{sql}");
             assert!(!with.sources.is_empty() && without.sources.is_empty(), "{sql}");
             assert_eq!((&with.columns, &with.shared, &with.truths, &with.aggregates), (&without.columns, &without.shared, &without.truths, &without.aggregates), "{sql}");

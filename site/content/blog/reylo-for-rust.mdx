@@ -1407,19 +1407,18 @@ $ reylo analyze src/queries/get_post.sql
 }
 ```
 
-To target another crate, driver, or language, register your own generator in `.reylo.yaml`. Reylo streams the schema and query descriptors over JSON-RPC on stdin ([Custom codegen](/docs/codegen#custom-codegen)):
+To target another crate, driver, or language, write your own generator. It reads the schema and query descriptors from stdin, as JSON ([Custom generators](/docs/codegen#custom-codegen)):
 
 ```yaml title=".reylo.yaml"
-generators:
+scripts:
   queries: [reylo, generate:rust-sqlx, src/queries, --out, src/queries.rs]
   custom: [cargo, run, -q, -p, my-codegen, --, --out, src/extra.rs]
 ```
 
-Run every configured generator, or select one by name with `-g`:
+Run one or more by name:
 
 ```sh
-reylo generate
-reylo generate -g custom
+reylo run queries custom
 ```
 
 ## Trade-offs

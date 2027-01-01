@@ -3101,7 +3101,7 @@
                 "max_scale": 2,
                 "min": "0",
                 "nan": true,
-                "label": "public.amount"
+                "label": "numeric"
               }
             },
             {
@@ -4148,7 +4148,7 @@
           }
         },
         "rust": {
-          "params": "Query { patch: Json<Patch>, id: &'a str }\n\npub struct Patch {\n    pub name: Option<String>,\n    pub email: Option<String>,\n}",
+          "params": "Query { patch: Json<Patch>, id: &'a str }\n\npub struct Patch {\n    pub name: Option<Option<String>>,\n    pub email: Option<String>,\n}",
           "returns": "Option<{\n    id: String,\n    name: Option<String>,\n    email: String,\n}>"
         }
       }
@@ -5750,7 +5750,7 @@
         },
         "rust": {
           "params": "pub struct Query;",
-          "returns": "Vec<{ name: String, status: Json<Status> }>\n\npub struct Status {\n    pub kind: StatusKind,\n    pub email: Option<String>,\n    pub since: Option<jiff::civil::DateTime>,\n}\n\npub enum StatusKind {\n    Active,\n    Inactive,\n}"
+          "returns": "Vec<{ name: String, status: Json<Status> }>\n\npub struct Status {\n    pub kind: StatusKind,\n    pub email: Option<Option<String>>,\n    pub since: Option<jiff::civil::DateTime>,\n}\n\npub enum StatusKind {\n    Active,\n    Inactive,\n}"
         }
       }
     },
@@ -8007,7 +8007,7 @@
         },
         "rust": {
           "params": "pub struct Query;",
-          "returns": "Vec<{ id: i64, profile: Json<Profile> }>\n\npub struct Profile {\n    pub kind: ProfileKind,\n    pub email: Option<String>,\n    pub since: Option<String>,\n}\n\npub enum ProfileKind {\n    Active,\n    Inactive,\n}"
+          "returns": "Vec<{ id: i64, profile: Json<Profile> }>\n\npub struct Profile {\n    pub kind: ProfileKind,\n    pub email: Option<Option<String>>,\n    pub since: Option<String>,\n}\n\npub enum ProfileKind {\n    Active,\n    Inactive,\n}"
         }
       }
     },

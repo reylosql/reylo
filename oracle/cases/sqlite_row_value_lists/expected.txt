@@ -1,0 +1,18 @@
+row.sql: one (row: { status: string(UTF-8, ill-formed, 'open' | 'shipped' | 'lost'), note?: string(UTF-8, ill-formed)? }) -> { id: INTEGER, status: TEXT(UTF-8, ill-formed, 'open' | 'shipped' | 'lost') }
+rows.sql: none (rows: ({ status: string(UTF-8, ill-formed, 'open' | 'shipped' | 'lost'), kind?: string(UTF-8, ill-formed, 'web' | 'shop')?, n?: int64?, note?: string(UTF-8, ill-formed)? })[]) -> {  }
+rows_beside_read.sql: none (rows: ({ id: int64, status: string(UTF-8, ill-formed) })[]) -> {  }
+rows_guarded.sql: none (rows: ({ status: string(UTF-8, ill-formed) })[]) -> {  }
+rows_ignored.sql: none (rows: ({ status: string(UTF-8, ill-formed) })[]) -> {  }
+rows_ignored_comment.sql: none (rows: ({ status: string(UTF-8, ill-formed) })[]) -> {  }
+rows_optional.sql: none (rows: ({ id: int64, status?: string(UTF-8, ill-formed, 'open' | 'shipped' | 'lost') })[]) -> {  }
+rows_or_replace.sql: none (rows: ({ id: int64, status: string(UTF-8, ill-formed, 'open' | 'shipped' | 'lost') })[]) -> {  }
+rows_read.sql: none (rows: ({ status: string(UTF-8, ill-formed) })[]) -> {  }
+rows_replaced.sql: none (rows: ({ id: int64, status: string(UTF-8, ill-formed, 'open' | 'shipped' | 'lost') })[]) -> {  }
+rows_strict.sql: none (rows: ({ status?: string(UTF-8, ill-formed, 'shipped' | 'lost' | 'gone')?, kind?: string(UTF-8, ill-formed, 'fax' | 'mail')? })[]) -> {  }
+rows_update.sql: none (rows: ({ id: int64, status: string(UTF-8, ill-formed) })[]) -> {  }
+selected.sql: none (status: string(UTF-8, ill-formed, 'open' | 'shipped' | 'lost'), kind: string(UTF-8, ill-formed, 'web' | 'shop')?) -> {  }
+values_beside_cast.sql: none (status: string(UTF-8, ill-formed, 'open' | 'shipped' | 'lost')) -> {  }
+values_no_value.sql: many (s: unknown) -> {  } !! reylo3: The parameter :s is written to orders.status and orders.kind, and no string passes all their checks: write each from a parameter of its own.
+values_none_but_null.sql: none (s: string(UTF-8, ill-formed)?) -> {  }
+values_one_row.sql: none (status: string(UTF-8, ill-formed, 'open' | 'shipped' | 'lost')) -> {  }
+values_two_lists.sql: none (s: string(UTF-8, ill-formed, 'y' | 'z')?) -> {  }

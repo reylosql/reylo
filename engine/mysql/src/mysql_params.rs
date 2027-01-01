@@ -71,6 +71,7 @@ pub(crate) fn prefetch(statement: &Statement, names: &Names, host: &Host) {
 fn typed_tables(statement: &Statement, names: &Names) -> Vec<String> {
     let mut tables = written_tables(&typed_targets(statement, names));
     tables.extend(written_tables(&filled(statement, names, Fill::Bare)));
+    tables.extend(written_tables(&filled(statement, names, Fill::Document)));
     tables.extend(traced_source(statement).into_iter().flat_map(|traced| traced.from).map(|(_, table)| table.to_string()));
     tables.sort();
     tables.dedup();
@@ -180,6 +181,11 @@ pub(crate) struct Typed {
     /// Per parameter written bare and whole to one column, by table as a prepare names it and
     /// column in lower case, that column: the parameter takes its definition.
     pub written: HashMap<String, (String, String)>,
+    /// Per parameter written whole to a JSON column, bare or cast to JSON, that column
+    /// (`orders.details`) and the canonical schema of the values its CHECKs let in, where they hold it
+    /// to one ([`crate::mysql::document`]). Of one written more than once, its last use's: each is
+    /// typed as a parameter of its own ([`crate::uses`]).
+    pub documents: HashMap<String, (String, Option<serde_json::Value>)>,
     /// Per parameter whose every use is bare, written whole to a column or compared with one for
     /// equality ([`Compare::Equal`]), the one key all those columns hold, with its family.
     pub identities: HashMap<String, (String, crate::mysql_ids::Family)>,
@@ -273,6 +279,11 @@ pub(crate) fn typed(statement: &Statement, names: &Names, host: &Host) -> Lazy<T
         let place = column.filter(|(_, _, ty)| ty.is_none()).map(|(table, column, _)| (table.origin.clone(), column.name.clone()));
         written.entry(param.clone()).and_modify(|seen| if *seen != place { *seen = None }).or_insert(place);
     }
+    let documents = filled(statement, names, Fill::Document).into_iter().filter_map(|(param, table, target)| {
+        let (table, column) = locate(&table, &target).filter(|(_, column)| mysql_tables::data_type(&column.column_type) == "json")?;
+        Some((param, (format!("{}.{}", table.name, column.name), crate::mysql::document(table, column))))
+    });
+    let documents = documents.collect();
     // A parameter takes a key where every place it stands is a bare use of a column that holds
     // it: written whole, or compared for equality. Any other use, one of a column of no key, or
     // one of another key's, and it is a plain value.
@@ -304,7 +315,7 @@ pub(crate) fn typed(statement: &Statement, names: &Names, host: &Host) -> Lazy<T
     fn known<T>(of: HashMap<String, Option<T>>) -> HashMap<String, T> {
         of.into_iter().filter_map(|(param, said)| Some((param, said?))).collect()
     }
-    Some(Typed { types: known(found), comments: known(noted), written: known(written), identities, tables })
+    Some(Typed { types: known(found), comments: known(noted), written: known(written), documents, identities, tables })
 }
 
 /// The column of `table` a target names, by its name or by its place in an INSERT with no column
@@ -825,6 +836,14 @@ fn json_compact(e: &Expr) -> Option<&Expr> {
     }
 }
 
+/// The parameter an expression is, whole and as it is given: bare, or under a cast to JSON.
+fn as_json(e: &Expr, names: &Names) -> Option<String> {
+    match e {
+        Expr::Nested(inner) | Expr::Cast { expr: inner, data_type: ast::DataType::JSON, .. } | Expr::Convert { expr: inner, data_type: Some(ast::DataType::JSON), .. } => as_json(inner, names),
+        _ => bare(e, names),
+    }
+}
+
 /// The parameter an expression is, bare: under parentheses alone, no cast.
 fn bare(e: &Expr, names: &Names) -> Option<String> {
     match e {
@@ -849,6 +868,9 @@ enum Fill {
     /// Bare or under the casts, the columns of the one SELECT that feeds an INSERT included: every
     /// write a parameter cast to `nullable(…)` is checked against.
     Written,
+    /// Bare or cast to JSON, the columns of the one SELECT that feeds an INSERT included, unless its
+    /// HAVING may test them by their names: those that take the values a JSON column's CHECKs let in.
+    Document,
 }
 
 /// Every parameter written whole to a column, as `fill` picks them: (parameter, table as the
@@ -857,7 +879,11 @@ fn filled(statement: &Statement, names: &Names, fill: Fill) -> Vec<(String, Stri
     // A write a WITH clause leads writes its columns as the write alone would: its target is a
     // table, since a WITH query is never updatable.
     let statement = crate::mysql::write(statement).unwrap_or(statement);
-    let direct = |e: &Expr, names: &Names| if fill == Fill::Bare { bare(e, names) } else { direct(e, names) };
+    let direct = |e: &Expr, names: &Names| match fill {
+        Fill::Bare => bare(e, names),
+        Fill::Document => as_json(e, names),
+        Fill::Typed | Fill::Written => direct(e, names),
+    };
     let mut out = Vec::new();
     let column = |target: &ast::AssignmentTarget| match target {
         ast::AssignmentTarget::ColumnName(name) => name.0.last().and_then(|p| p.as_ident()).map(|i| (name.0.len(), i.value.to_ascii_lowercase())),
@@ -884,7 +910,7 @@ fn filled(statement: &Statement, names: &Names, fill: Fill) -> Vec<(String, Stri
                     }
                 }
                 // The SELECT that feeds the INSERT writes its columns whole, as a VALUES row does.
-                Some(SetExpr::Select(select)) if fill != Fill::Typed => {
+                Some(SetExpr::Select(select)) if fill != Fill::Typed && (fill != Fill::Document || select.having.is_none()) => {
                     for (i, item) in select.projection.iter().enumerate() {
                         let (SelectItem::UnnamedExpr(value) | SelectItem::ExprWithAlias { expr: value, .. }) = item else { break };
                         let Some(param) = direct(value, names) else { continue };

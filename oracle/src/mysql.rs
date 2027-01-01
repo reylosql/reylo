@@ -328,7 +328,7 @@ async fn same_under_other_settings(server: &Server, db: &str, mode: Option<&str>
 /// The engine's replay with every need answered on `conn`, in as many rounds as the loader gives it.
 async fn analyze(conn: &mut Conn, sql: &str) -> Result<Value, String> {
     let analysis = reylo_engine::clients::mysql_async::analyze(conn, sql, &mut AnswerCache::default()).await.map_err(|e| e.to_string())?;
-    serde_json::to_value(&analysis).map_err(|e| e.to_string())
+    crate::wire(&analysis)
 }
 
 fn backticked(name: &str) -> String {
@@ -902,7 +902,7 @@ fn bindings(ty: &Value, hint: Option<(u8, bool)>) -> Vec<Bound> {
 
 fn parameter_bindings(param: &Value, hint: Option<(u8, bool)>) -> Vec<Bound> {
     let mut values = bindings(&param["type"], hint);
-    if let Some(row) = crate::seed::structured_sample(param) {
+    if let Some(row) = crate::seed::json_sample(param) {
         values.insert(0, Bound { value: My::Bytes(row.as_bytes().to_vec()), literal: quote(&row), shown: row });
     }
     values

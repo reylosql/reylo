@@ -25,9 +25,9 @@ impl Project {
         std::fs::write(dir.join("package.json"), "{}").unwrap();
         std::fs::write(dir.join(".env"), "DATABASE_URL=file:./app.db\n").unwrap();
         std::fs::write(dir.join("reylo/schema.sql"), schema).unwrap();
-        // An empty file is an empty SQLite database, which `reylo run` writes to.
+        // An empty file is an empty SQLite database, which `reylo sql` writes to.
         std::fs::write(dir.join("app.db"), "").unwrap();
-        let made = Command::new(env!("CARGO_BIN_EXE_reylo")).args(["run", schema]).current_dir(&dir).env_remove("DATABASE_URL").output().unwrap();
+        let made = Command::new(env!("CARGO_BIN_EXE_reylo")).args(["sql", schema]).current_dir(&dir).env_remove("DATABASE_URL").output().unwrap();
         assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
         Project(dir)
     }
@@ -65,14 +65,14 @@ impl SqlserverProject {
     }
 
     fn run(&self, url: &str, sql: &[&str]) {
-        let ran = Command::new(env!("CARGO_BIN_EXE_reylo")).arg("run").args(["--url", url]).args(sql).current_dir(&self.project.0).env_remove("DATABASE_URL").output().unwrap();
+        let ran = Command::new(env!("CARGO_BIN_EXE_reylo")).arg("sql").args(["--url", url]).args(sql).current_dir(&self.project.0).env_remove("DATABASE_URL").output().unwrap();
         assert!(ran.status.success(), "{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
     }
 }
 
 impl Drop for SqlserverProject {
     fn drop(&mut self) {
-        let _ = Command::new(env!("CARGO_BIN_EXE_reylo")).args(["run", "--url", &self.server, &format!("alter database [{0}] set single_user with rollback immediate; drop database [{0}]", self.name)]).current_dir(&self.project.0).env_remove("DATABASE_URL").output();
+        let _ = Command::new(env!("CARGO_BIN_EXE_reylo")).args(["sql", "--url", &self.server, &format!("alter database [{0}] set single_user with rollback immediate; drop database [{0}]", self.name)]).current_dir(&self.project.0).env_remove("DATABASE_URL").output();
     }
 }
 
@@ -525,7 +525,7 @@ fn a_new_database_url_takes_effect_on_the_next_edit() {
 
     std::fs::write(project.0.join("other.db"), "").unwrap();
     std::fs::write(project.0.join(".env"), "DATABASE_URL=file:./other.db\n").unwrap();
-    let made = Command::new(env!("CARGO_BIN_EXE_reylo")).args(["run", "create table other (a integer)"]).current_dir(&project.0).env_remove("DATABASE_URL").output().unwrap();
+    let made = Command::new(env!("CARGO_BIN_EXE_reylo")).args(["sql", "create table other (a integer)"]).current_dir(&project.0).env_remove("DATABASE_URL").output().unwrap();
     assert!(made.status.success(), "{}", String::from_utf8_lossy(&made.stderr));
     client.change(&uri, 2, "select id from users");
     client.wait_for(&uri, "no such table: users");
@@ -672,9 +672,9 @@ fn an_editor_gets_types_completion_and_errors_on_clickhouse() {
     let _ = std::fs::remove_dir_all(&dir);
 }
 
-/// `reylo run` of `sql` in `dir`, its output.
+/// `reylo sql` of `sql` in `dir`, its output.
 fn run_in(dir: &Path, sql: &str) -> String {
-    let ran = Command::new(env!("CARGO_BIN_EXE_reylo")).args(["run", sql]).current_dir(dir).env_remove("DATABASE_URL").output().unwrap();
+    let ran = Command::new(env!("CARGO_BIN_EXE_reylo")).args(["sql", sql]).current_dir(dir).env_remove("DATABASE_URL").output().unwrap();
     assert!(ran.status.success(), "{sql}: {}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr));
     format!("{}{}", String::from_utf8_lossy(&ran.stdout), String::from_utf8_lossy(&ran.stderr))
 }
@@ -803,7 +803,7 @@ fn locks_of(relation: &str, mode: &str) -> String {
 /// A session of its own that holds an exclusive lock on each of `relations` for longer than an
 /// editor waits for one, once the server has granted every lock, until [`release`].
 fn hold(dir: &Path, relations: &[&str]) -> Child {
-    let holder = Command::new(env!("CARGO_BIN_EXE_reylo")).args(["run", &format!("begin; lock table {} in access exclusive mode; select pg_sleep(60)", relations.join(", "))]).current_dir(dir).env_remove("DATABASE_URL").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
+    let holder = Command::new(env!("CARGO_BIN_EXE_reylo")).args(["sql", &format!("begin; lock table {} in access exclusive mode; select pg_sleep(60)", relations.join(", "))]).current_dir(dir).env_remove("DATABASE_URL").stdout(Stdio::null()).stderr(Stdio::null()).spawn().unwrap();
     let until = Instant::now() + Duration::from_secs(30);
     for relation in relations {
         while !run_in(dir, &format!("select 'held-' || count(*) as h {} and granted", locks_of(relation, "AccessExclusiveLock"))).contains("held-1") {
@@ -884,9 +884,9 @@ fn queued_statements_read_one_schema_and_an_edit_sent_after_them_reads_afresh() 
     run_in(&project.0, &format!("drop table {gate}, {held}, {table}"));
 }
 
-/// `reylo run` of `sql` in `dir`, whether it ran: for what a server may not have, as an extension.
+/// `reylo sql` of `sql` in `dir`, whether it ran: for what a server may not have, as an extension.
 fn try_run(dir: &Path, sql: &str) -> bool {
-    Command::new(env!("CARGO_BIN_EXE_reylo")).args(["run", sql]).current_dir(dir).env_remove("DATABASE_URL").output().is_ok_and(|o| o.status.success())
+    Command::new(env!("CARGO_BIN_EXE_reylo")).args(["sql", sql]).current_dir(dir).env_remove("DATABASE_URL").output().is_ok_and(|o| o.status.success())
 }
 
 /// A project whose database is the server at `url`, for a test that skips without one.

@@ -195,6 +195,7 @@ How different uses combine:
 
 - **Nulls.** The parameter accepts `null` only when every use does.
 - **Scalar parameters.** Within the same kind, the tighter limit wins. For example, `varchar(20)` wins over `text`, and `int` over `bigint`.
+- **JSON parameters.** One written to several columns takes what all of their JSON Schemas admit.
 - **Structured parameters.** For `::row` and `::rows`, give each member the same limits and JSON Schema at every use.
 - **Conflicts.** Different kinds, different casts, or incompatible limits are an error. The message names the fix.
 - **Null checks.** On Postgres, a test like `:min is null` still needs a cast at each use.
@@ -243,7 +244,7 @@ await db.run(recordClick, { payload: { x: 9007199254740993, y: 20 } });
 A few rules:
 
 - **SQL `NULL` vs JSON `null`:** For a non-nullable parameter, `null` is passed as JSON `null`, if the schema allows `"null"`. To make it optional and pass SQL `NULL`, wrap the cast in `nullable(…)`, as in `:meta::nullable(jsonb('{…}'))`.
-- **Inferred column schemas on Postgres:** A parameter written to a column with a [JSON Schema `CHECK` constraint](https://reylo.dev/docs/postgres#json) takes that schema. No cast needed.
+- **Inferred column schemas:** On [Postgres](https://reylo.dev/docs/postgres#json) and [MySQL](https://reylo.dev/docs/mysql#json), a parameter written to a column with a JSON Schema `CHECK` constraint takes its type from that schema. So does a member of `::row(…)` or `::rows(…)` inserted into one. No cast needed.
 - **More schema forms:** See [nested objects and formats](https://reylo.dev/docs/typescript/inference?example=typed-json), [`oneOf` unions](https://reylo.dev/docs/typescript/inference?example=oneof), and [bulk inserts](https://reylo.dev/docs/typescript/inference#bulk-inserts).
 
 Syntax and compiled SQL vary by database:

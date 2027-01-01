@@ -1,11 +1,11 @@
-//! What `reylo run --format` writes of the rows a statement returns, for another program to read:
+//! What `reylo sql --format` writes of the rows a statement returns, for another program to read:
 //! every row, each value as the database's own text, as JSON or JSON lines. The default, a table of
 //! the first rows, is for a person, and `reylo_migrate` writes it.
 
 use reylo_migrate::db::Table;
 use serde_json::{Map, Value};
 
-/// How `reylo run` writes what a statement returns.
+/// How `reylo sql` writes what a statement returns.
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 pub(crate) enum Format {
     /// The first rows as a table, under the statement they answer.

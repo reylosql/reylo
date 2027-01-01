@@ -148,6 +148,15 @@ fn notes(analysis: &mut reylo_engine_core::api::Analysis, messages: impl Iterato
     }
 }
 
+/// Whether a plan's reads are every read the statement makes: not beside tables the analysis can't
+/// name, where code it doesn't read may read them too, nor where a foreign key's action changes rows
+/// no read reaches. Only then do they go into its capabilities, and never into `reylo/.cache/`: a
+/// plan turns on more than a schema's fingerprint covers, as whether a table's row-level security is
+/// on, the role's own rights and the tables' statistics.
+pub fn reads_all(analysis: &reylo_engine_core::api::Analysis) -> bool {
+    analysis.diagnostics.is_empty() && !analysis.foreign_key_writes && analysis.capabilities.as_ref().is_some_and(|c| !c.tables_unknown())
+}
+
 /// Whether `text` is an advisory sequential-scan note written by [`note`].
 pub fn is_note(text: &str) -> bool {
     let Some((database, rest)) = text.split_once(" reads every row of ") else {

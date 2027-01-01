@@ -48,8 +48,9 @@ function project(bare = false) {
 const COMMANDS: string[][] = [
   ["analyze", "src/one.sql"],
   ["lint", "src/one.sql"],
-  ["run", "select 1"],
-  ["run", "--format", "json", "select 1"],
+  ["sql", "select 1"],
+  ["sql", "--format", "json", "select 1"],
+  ["run", "--", "node", "-e", "0"],
   ["generate"],
   ["generate:typescript", "src", "--out", "src/queries.ts"],
   ["generate:rust-sqlx", "src", "--out", "src/queries.rs"],
@@ -126,7 +127,7 @@ test("every command exits with 2 where nothing answers at the database's address
 });
 
 test("a host that doesn't resolve, a server that hangs up and a login refused are each a 2", async () => {
-  const some = [["migrate", "status"], ["migrate", "deploy"], ["run", "select 1"], ["generate:typescript", "src", "--out", "src/queries.ts"], ["generate:rust-sqlx", "src", "--out", "src/queries.rs"]];
+  const some = [["migrate", "status"], ["migrate", "deploy"], ["sql", "select 1"], ["generate:typescript", "src", "--out", "src/queries.ts"], ["generate:rust-sqlx", "src", "--out", "src/queries.rs"]];
   await unanswered("postgres://app@database.invalid/app", some);
   const mute = await listening((socket) => void socket.once("data", () => socket.destroy()));
   await unanswered(`postgres://app@127.0.0.1:${mute}/app?sslmode=disable`, some);
@@ -147,7 +148,7 @@ test("a SQLite file that isn't there is a 2 for each command that reads one, and
   const makes = new Set(["migrate dev", "migrate deploy", "migrate new more", "db push", "migrate init", "migrate deploy --dry-run", "db reset"]);
   const reads = COMMANDS.filter((args) => !makes.has(args.join(" ")));
   await unanswered("file:./absent.db", reads);
-  await unanswered("file:./no/such/directory/app.db", [["migrate", "deploy"], ["migrate", "status"], ["run", "select 1"]]);
+  await unanswered("file:./no/such/directory/app.db", [["migrate", "deploy"], ["migrate", "status"], ["sql", "select 1"]]);
 });
 
 test("--json's `exit` is the command's own", async () => {
@@ -165,12 +166,12 @@ test("what the database or the files answer stays a 1", async () => {
   db.close();
   const env = { DATABASE_URL: "file:./app.db" };
   writeFileSync(join(root, "src", "nope.sql"), "select nope from other;\n");
-  for (const args of [["run", "select nope from other"], ["migrate", "status"], ["generate"], ["generate:typescript", "src", "--out", "src/queries.ts"]]) {
+  for (const args of [["sql", "select nope from other"], ["migrate", "status"], ["generate"], ["generate:typescript", "src", "--out", "src/queries.ts"]]) {
     const run = await reylo(root, args, env);
     assert.equal(run.status, 1, `${args.join(" ")}: ${run.out}`);
   }
   // A file the SQL names that can't be opened is the SQL's, over a database that is open.
-  assert.equal((await reylo(root, ["run", "vacuum into 'missing/backup.db'"], env)).status, 1);
+  assert.equal((await reylo(root, ["sql", "vacuum into 'missing/backup.db'"], env)).status, 1);
   // No database was tried: there's no URL, it names no database Reylo migrates, or the build is offline by choice.
   for (const url of ["", "redis://127.0.0.1/0"]) {
     const run = await reylo(project(), ["migrate", "status"], { DATABASE_URL: url });
@@ -218,7 +219,7 @@ test("a connection lost while a migration runs is a 2, and the next deploy goes 
     assert.equal(deploy.status, 2, deploy.out);
     assert.match(deploy.out, /The connection was lost while running 20260102000000_next\.sql/);
     assert.match(deploy.out, /deploy again/);
-    assert.equal((await reylo(root, ["run", "select 'cut here'"], { DATABASE_URL: cut })).status, 2);
+    assert.equal((await reylo(root, ["sql", "select 'cut here'"], { DATABASE_URL: cut })).status, 2);
     // On its shadow database too, where a lost connection says nothing of the migration it was replaying.
     const dry = await reylo(root, ["migrate", "deploy", "--dry-run"], { DATABASE_URL: cut });
     assert.equal(dry.status, 2, dry.out);
@@ -284,7 +285,7 @@ test("an error of the SQL's own is a 1, whatever it says of a connection", { ski
     // A limit the statement ran past, which it would again, though the server ends the session at it.
     const timeout = "set transaction_timeout = 100; select pg_sleep(5)";
     for (const sql of [foreign, timeout]) {
-      const run = await reylo(project(), ["run", sql], { DATABASE_URL: pg.url });
+      const run = await reylo(project(), ["sql", sql], { DATABASE_URL: pg.url });
       assert.equal(run.status, 1, run.out);
     }
     const root = await waiting(pg.url, `${foreign};\n`);

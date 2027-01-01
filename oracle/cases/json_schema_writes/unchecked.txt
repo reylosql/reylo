@@ -1,0 +1,1 @@
+rows_no_value.sql: the server does not prepare it: syntax error at or near "$1" (42601)

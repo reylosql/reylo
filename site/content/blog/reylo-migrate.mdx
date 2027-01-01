@@ -420,7 +420,7 @@ Delete `schema.sql`, and your migrations are your schema.
 A schema file reads best in review, but migrations alone work well when an agent writes DDL. Without `schema.sql`, `reylo migrate new` drafts a migration from changes on your development database, or creates an empty file to fill in:
 
 ```terminal
-$ reylo run 'alter table users add column bio text'
+$ reylo sql 'alter table users add column bio text'
 ✓ alter table users add column bio text
 
 $ reylo migrate new add_bio

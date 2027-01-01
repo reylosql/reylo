@@ -8837,7 +8837,7 @@ mod tests {
             Some(Expr::JsonPath { path, text, .. }) => {
                 let keys = path.iter().flat_map(|step| match step {
                     JsonStep::Key(key) => vec![key.clone()],
-                    JsonStep::Element(n) => vec![n.to_string()],
+                    JsonStep::Element(n) | JsonStep::Cell(n) => vec![n.to_string()],
                     JsonStep::Path(keys) | JsonStep::Extract(keys) => keys.clone(),
                 });
                 Some((keys.collect::<Vec<_>>(), text, path.iter().any(|step| matches!(step, JsonStep::Path(_)))))

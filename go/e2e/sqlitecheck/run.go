@@ -158,9 +158,9 @@ func Run(t *testing.T, driver string) {
 		t.Fatalf("profile %s %v", j, err)
 	}
 	// A rows parameter binds as the JSON SQLite's json_each reads.
-	bulkBio, bulkAvatar := "bulk", []byte{0, 0xff, 0xaa}
-	bulk, err := sqlitedb.InsertUsersRowsQuery{Users: []sqlitedb.InsertUsersRowsUser{{Email: "c@x", Name: "Cy", Bio: &bulkBio, Avatar: bulkAvatar}, {Email: "d@x", Name: "Di"}}}.Run(ctx, db)
-	if err != nil || len(bulk) != 2 {
+	bulkBio, bulkAvatar, admin := "bulk", []byte{0, 0xff, 0xaa}, sqlitedb.InsertUsersRowsRoleAdmin
+	bulk, err := sqlitedb.InsertUsersRowsQuery{Users: []sqlitedb.InsertUsersRowsUser{{Email: "c@x", Name: "Cy", Bio: &bulkBio, Role: &admin, Avatar: bulkAvatar}, {Email: "d@x", Name: "Di"}}}.Run(ctx, db)
+	if err != nil || len(bulk) != 2 || bulk[0].Role != admin || bulk[1].Role != sqlitedb.InsertUsersRowsRoleMember {
 		t.Fatalf("insert rows: %v %v", bulk, err)
 	}
 	for email, want := range map[string][]byte{"c@x": bulkAvatar, "d@x": nil} {

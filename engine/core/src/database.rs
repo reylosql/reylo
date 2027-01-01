@@ -74,6 +74,7 @@ pub fn with_facts<D: Database + ?Sized>(mut analysis: Analysis, host: &Host<'_, 
             match (D::read_only(&analysis, host), D::capabilities(&analysis, host)) {
                 (Some(read_only), Some(capabilities)) => {
                     analysis.read_only = read_only_by(read_only, capabilities.as_ref());
+                    analysis.foreign_key_writes = capabilities.as_ref().is_some_and(|c| c.foreign_key_writes);
                     analysis.capabilities = capabilities;
                     Response::Analysis { analysis }
                 }
