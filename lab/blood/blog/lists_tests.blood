@@ -69,7 +69,7 @@ test "a list is filtered, sorted, paged and counted" {
             assert titles(posts.filter(sql"true limit 2")).starts_with("Error.Syntax") && titles(by_id.filter(sql"").filter(sql"title = 'a'")) == "a"
             // A column's name as a value would sort nothing.
             let (column, wrong) = ("title", "titel")
-            for by in [sql"$column", sql"$column desc", sql"id, $column nulls last", sql" $column , id"] {
+            for by in [sql"$column", sql"$column desc", sql"id, $column nulls last", sql" $column , id", sql"$column desc, ${sql.ident("id")}", sql"title = 'a, b', $column"] {
                 assert titles(posts.order_by(by)) == "can't sort by a value, which is the same for every row: write the column in the SQL"
             }
             assert titles(posts.order_by(sql"${sql.ident(column)} desc")) == "it's $$1 ? 100%,c,b,a"

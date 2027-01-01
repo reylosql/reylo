@@ -34,7 +34,8 @@ test "a list is filtered, sorted, paged and counted" {
         assert ids(orders.filter(sql"total <> $never")) == "can't hold NaN, which SQLite keeps as NULL"
         assert ids(orders.filter(sql"1 = 1 limit 1")).starts_with("Error.")
         assert ids(orders.order_by(sql"$column desc")) == "can't sort by a value, which is the same for every row: write the column in the SQL"
-        assert ids(orders.order_by(sql"${sql.ident(column)}")) == "2,4,1"
+        assert ids(orders.order_by(sql"${sql.ident(column)}")) == "2,4,1" && ids(orders.order_by(sql"$five-total desc")) == "2,4,1"
+        assert ids(orders.order_by(sql"$column desc, ${sql.ident("id")}")).starts_with("can't sort by a value")
         // Blood's SQLite reads no unknown name in quotes as text.
         for wrong in [sql"totel > 1", sql"\"totel\" > 1", sql"id = 1; delete from orders"] { assert ids(orders.filter(wrong)).starts_with("Error.") }
         assert shop.queries.find_orders(least: 0.0)?.len() == 4
