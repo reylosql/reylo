@@ -5,22 +5,27 @@ import type { Analysis } from "./project-analysis.ts";
 import { isCompatibleVersion } from "./version-range.ts";
 import { REYLO_VERSION } from "./version.ts";
 
-type Host = { stdin: AsyncIterable<Uint8Array> & { isTTY?: boolean }; exitCode?: number };
+// Globals of every runtime a plugin runs on, typed here rather than through the DOM lib or Node's,
+// which a project that type-checks Reylo's sources need not have.
+type Process = { stdin: AsyncIterable<Uint8Array> & { isTTY?: boolean }; exitCode?: number };
+type Host = { process: Process; console: { error(value: unknown): void }; TextDecoder: new () => { decode(bytes: Uint8Array, options: { stream: boolean }): string } };
+const host = (): Host => globalThis as unknown as Host;
 
 /** What ends a plugin whose input it can't run on, once `refuse` has said why. */
 class Refused extends Error {}
 
 /** Says why, as the input is read, so that a program of several plugins says it once. */
 function refuse(message: string): never {
-  console.error(message);
+  host().console.error(message);
   throw new Refused(message);
 }
 
 /** Read once, since a program may define several plugins, and standard input gives its text to one reader. */
 let analysis: Promise<Analysis> | undefined;
 
-async function read(stdin: Host["stdin"]): Promise<Analysis> {
-  const decoder = new TextDecoder();
+async function read(): Promise<Analysis> {
+  const { stdin } = host().process;
+  const decoder = new (host().TextDecoder)();
   let text = "";
   // Started by hand in a terminal, nothing is coming.
   if (!stdin.isTTY) for await (const chunk of stdin) text += decoder.decode(chunk, { stream: true });
@@ -59,11 +64,10 @@ async function read(stdin: Host["stdin"]): Promise<Analysis> {
  * throws is printed, and exits with 1.
  */
 export async function definePlugin(plugin: (analysis: Analysis) => unknown): Promise<void> {
-  const host = (globalThis as unknown as { process: Host }).process;
   try {
-    await plugin(await (analysis ??= read(host.stdin)));
+    await plugin(await (analysis ??= read()));
   } catch (e) {
-    if (!(e instanceof Refused)) console.error(e);
-    host.exitCode = 1;
+    if (!(e instanceof Refused)) host().console.error(e);
+    host().process.exitCode = 1;
   }
 }
