@@ -5,7 +5,8 @@ A Blood program that runs `.sql` files as typed functions, which `reylo generate
 ## Run it
 
 ```sh
-cargo build --release -p reylo-cli        # at the repository root: the reylo command, in target/release
+engine/build.sh --prepare                 # at the repository root, once: fetches what the command's engine builds on
+cargo build --release -p reylo-cli        # the reylo command, in target/release
 cd examples/blood
 createdb reylo_example                    # any Postgres database you can drop tables in
 cp .env.example .env                      # DATABASE_URL=postgres://localhost:5432/reylo_example

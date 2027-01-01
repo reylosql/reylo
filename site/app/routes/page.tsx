@@ -148,10 +148,10 @@ function PageContent({ loaderData }: Pick<Route.ComponentProps<typeof loader>, '
   const files = use(loadPage(path));
   const components = getMDXComponents(slug === '' ? { HeroActions: () => <HeroActions agentPrompt={agentPrompt} stars={stars} /> } : undefined);
   const main = slug === '';
-  // A page named for a file (`.reylo.yaml`) is titled in code, and a preview page carries its pill, as the list writes it.
+  // A page named for a file (`.reylo.yaml`) is titled in code, and a preview page carries its pill, as the list writes it. An unlisted page is a preview too.
   const entry = allPageItems().find((item) => item.href === url);
   const code = Boolean(entry && 'code' in entry && entry.code);
-  const badge = entry && 'badge' in entry ? entry.badge : undefined;
+  const badge = entry && 'badge' in entry ? entry.badge : unlistedPage(slug) ? 'Preview' : undefined;
   const crumbs = breadcrumbsFor(url, title);
 
   const sectionFiles = PAGE_SECTIONS[path];

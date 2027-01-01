@@ -659,8 +659,10 @@ jobs:
           psql -q "$BLOG_SERVER/postgres" -c 'create database reylo_example'
           psql -q -v ON_ERROR_STOP=1 "$DATABASE_URL" -f setup.sql
           "$REYLO_ENGINE_PATH" generate:blood db --out db/queries.blood
-          "$BLOOD" pkg lock && git diff --exit-code -- package.lock
-          "$BLOOD" test && "$BLOOD" run
+          "$BLOOD" pkg lock
+          git diff --exit-code -- package.lock
+          "$BLOOD" test
+          "$BLOOD" run
       - if: failure()
         run: cat "$RUNNER_TEMP/pgbouncer.log"
 
