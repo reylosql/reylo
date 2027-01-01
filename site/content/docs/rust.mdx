@@ -477,14 +477,10 @@ In a subquery, the module's name stands for the row being filtered:
 posts = posts::filter!("exists (select 1 from comments where post_id = posts.id)");
 ```
 
-A query's enums implement `Deserialize`, so a request can hold them:
+To filter by an enum, pass the module's own:
 
 ```rust
-#[derive(serde::Deserialize)]
-pub struct Search {
-    pub term: Option<String>,
-    pub statuses: Vec<posts::Status>,
-}
+posts = posts::filter!("status = :status", status = posts::Status::Draft);
 ```
 
 Your statement runs unchanged inside another one, so the database still uses your indexes. Call `.sql()` to see it:

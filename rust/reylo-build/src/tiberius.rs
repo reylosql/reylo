@@ -90,8 +90,8 @@ impl Shape {
                 _ if enumeration.is_some() => (quote!(::reylo::__private::tds::TdsLabel<#ty>), quote!(#v.0)),
                 _ => (ty.clone(), v),
             },
-            // SQL Server has no arrays, and a document's lists are read with it.
-            Shape::Option(inner) | Shape::Vec(inner) | Shape::Nested(inner) => inner.tds(v),
+            // SQL Server has no arrays and no SET, and a document's lists are read with it.
+            Shape::Option(inner) | Shape::Vec(inner) | Shape::Nested(inner) | Shape::Set(inner) => inner.tds(v),
         }
     }
 

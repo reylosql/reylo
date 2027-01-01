@@ -8,12 +8,6 @@ use sqlx::PgPool;
 ")]
 pub mod posts {}
 
-#[derive(serde::Deserialize)]
-pub struct Search {
-    pub term: Option<String>,
-    pub statuses: Vec<posts::Status>,
-}
-
 pub enum Sort { Title, Newest }
 
 fn published(posts: &posts::List) -> posts::List {
@@ -50,9 +44,9 @@ pub async fn run(pool: &PgPool) -> Result<(), sqlx::Error> {
         assert!(untitled.run(pool).await?.is_empty());
         println!("dynamic     {total} {}", drafts.sql());
     }
-    let Search { term, statuses } = reylo::serde_json::from_str(r#"{"term": "h%", "statuses": ["draft"]}"#).expect("a search");
     let posts = posts::query!(user_id = 1);
-    let posts = posts::filter!("title like :term and status = any(:statuses)", term = term.expect("a term"));
+    let statuses = vec![posts::Status::Draft];
+    let posts = posts::filter!("status = any(:statuses)");
     assert_eq!(posts.run(pool).await?[0].title, "hello");
     Ok(())
 }

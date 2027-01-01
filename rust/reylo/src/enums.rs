@@ -55,24 +55,6 @@ pub trait Enum: Copy + 'static {
     }
 }
 
-/// The value a label names, as a request or a file holds it.
-#[doc(hidden)]
-pub fn read_label<'de, T: Enum, D: serde::Deserializer<'de>>(from: D) -> Result<T, D::Error> {
-    struct Labelled<T>(core::marker::PhantomData<T>);
-    impl<T: Enum> serde::de::Visitor<'_> for Labelled<T> {
-        type Value = T;
-
-        fn expecting(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-            write!(f, "one of {}", T::LABELS.join(", "))
-        }
-
-        fn visit_str<E: serde::de::Error>(self, label: &str) -> Result<T, E> {
-            T::from_label(label).ok_or_else(|| E::unknown_variant(label, T::LABELS))
-        }
-    }
-    from.deserialize_str(Labelled(core::marker::PhantomData))
-}
-
 /// A Postgres enum type, as a type: the hash of its name and its values, which [`Enum::Id`] names.
 #[doc(hidden)]
 pub struct EnumId<const HASH: u64>;
