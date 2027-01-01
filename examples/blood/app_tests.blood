@@ -1,0 +1,15 @@
+namespace app.tests
+
+test "a post is written and read back" {
+    provide { std.sys.Host, crypto.Unaudited, tls.Disabled } {
+        let pool = sql.pg.Pool.open_url(std.sys.Env.var("DATABASE_URL").unwrap_or("postgres://localhost:5432/reylo_example"))?
+        defer pool.close()
+        provide { sql.pg.Pooled(pool) } {
+            assert app.queries.get_user(id: -1)? is .None
+            let .Some(ada) = app.queries.get_user(id: 1)? else { assert false; return }
+            let post = app.queries.create_post(user_id: ada.id, title: "Tested", body: .Some("by blood test"))?
+            let posts = app.queries.list_posts(role: .Admin)?
+            assert posts[posts.len() - 1].id == post.id && posts[posts.len() - 1].title == "Tested"
+        }
+    }
+}
