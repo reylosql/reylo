@@ -65,7 +65,7 @@ pub async fn run(client: &Client) -> Result<(), super::Failure> {
     let from = |start: i32, end: i32| PgRange { start: Included(start), end: Excluded(end) };
     let home = |street: &str| own::MailingAddress { street: Some(street.into()), zip: Some(94107), meta: Some(serde_json::json!({ "floor": 2 })), mood: Some(own::Mood::Ok), tags: Some(vec![Some("a, b".into()), None]) };
     let sent = own::Query {
-        clock: PgTimeTz { time: parsed("12:34:56.78"), offset: chrono::FixedOffset::east_opt(7200).expect("an offset") },
+        clock: PgTimeTz { time: parsed("12:34:56.78"), offset: reylo::tokio_postgres::types::chrono::FixedOffset::east_opt(7200).expect("an offset") },
         gap: PgInterval { months: 14, days: -2, microseconds: 500 },
         cash: PgMoney(-1234),
         span: from(1, 5),
