@@ -404,7 +404,7 @@ A rule can check your schema too. Require an `org_id` on every table but `orgs` 
 ```ts title="scripts/lint.ts"
 definePlugin(({ schema }) => {
   for (const table of schema.tables) {
-    if (table.name !== "orgs" && !table.columns.some((column) => column.name === "org_id")) {
+    if (table.kind === "table" && table.name !== "orgs" && !table.columns.some((column) => column.name === "org_id")) {
       console.error(`table ${table.name} has no org_id`);
       process.exitCode = 1;
     }

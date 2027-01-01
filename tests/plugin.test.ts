@@ -62,7 +62,7 @@ test("an error a plugin throws is printed with its place, and exits with 1", (t)
 });
 
 test("a plugin handed no analysis says what hands it one, and runs nothing", (t) => {
-  const root = project(t, `definePlugin(() => console.log("ran"));`);
+  const root = project(t, `definePlugin(() => console.log("ran"));\ndefinePlugin(() => console.log("ran"));`);
   for (const input of ["", "null", "{", "[]", '{"schema":{}}']) assert.deepEqual(node(root, ["plugin.ts"], input), { status: 1, out: "", err: ALONE }, input);
   // `reylo generate` speaks another protocol, which `defineGenerator` reads.
   const old = node(root, [CLI, "generate"]);
@@ -77,11 +77,15 @@ test("a plugin refuses an analysis another version's fields may differ in", (t) 
   assert.deepEqual(handed("0.1.0"), { status: 1, out: "", err: `This plugin uses reylo ${REYLO_VERSION}, and reylo 0.1.0 ran it: install one version for both\n` });
 });
 
-/** Read by the type check alone: what a plugin is handed is typed with nothing imported but the function. */
-export const typed = (): Promise<void> =>
-  definePlugin(({ schema, queries }) => {
-    schema.tables[0]?.columns[0]?.name satisfies string | undefined;
-    queries[0]?.descriptor.result.cardinality satisfies "one" | "at_most_one" | "many" | "none" | undefined;
-    // @ts-expect-error A key the schema doesn't have.
-    void schema.tabels;
-  });
+/** Read by the type check alone: what a plugin is handed is typed with nothing imported but the function, and it may return anything. */
+export const typed = [
+  () =>
+    definePlugin(({ schema, queries }) => {
+      schema.tables[0]?.columns[0]?.name satisfies string | undefined;
+      queries[0]?.descriptor.result.cardinality satisfies "one" | "at_most_one" | "many" | "none" | undefined;
+      // @ts-expect-error A key the schema doesn't have.
+      void schema.tabels;
+    }),
+  () => definePlugin(({ queries }) => Promise.all(queries.map(async (query) => query.file))),
+  () => definePlugin(({ schema }) => process.stdout.write(String(schema.tables.length))),
+];
