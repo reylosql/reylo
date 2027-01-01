@@ -23,6 +23,10 @@ const everyByte = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(
 const text: Pass = { param: "&v" };
 /** Each statement has an enum of its own. */
 const cast: Pass = { param: "Enum::cast(v)", member: "Enum::cast(v)", element: "Enum::cast(v)" };
+/** A set is a list of them. */
+const casts: Pass = { param: "v.iter().map(|&v| Enum::cast(v)).collect()", member: "v.iter().map(|&v| Enum::cast(v)).collect()" };
+/** A set whose labels MySQL's catalog hides is a list of text, and a parameter of it text. A row's column list says them. */
+const hidden: Pass = { param: '&v.join(",")', member: "v.iter().map(|v| Enum::from_label(v).unwrap()).collect()" };
 /** The statement reads the parameter as text, whatever the column it came from lists. */
 const label: Pass = { param: "Enum::label(v)", member: "Enum::label(v).to_string()" };
 
@@ -158,7 +162,8 @@ export const mysql: Record<string, Case> = {
   binary: { type: "binary(4)", values: ["x'00ff'", "x'00000000'", "x'deadbeef'"], text: hex },
   varbinary: { type: "varbinary(300)", values: ["x''", "x'00ff10'", `x'${everyByte}'`], text: hex },
   blob: { type: "blob", values: ["x''", "x'ff'"], text: hex },
-  set: { type: "set('a','b','c d')", values: ["''", "'a'", "'a,b,c d'"], text: number },
+  set: { type: "set('a','b','c d')", values: ["''", "'a'", "'a,b,c d'"], text: number, pass: casts },
+  set_hidden: { type: "set('a','b?')", values: ["''", "'b?'", "'a,b?'"], text: number, pass: hidden },
   enum: { type: "enum('x','y z','')", values: ["'x'", "'y z'", "''"], text: number, pass: cast },
   geometry: { type: "geometry", values: ["st_geomfromtext('POINT(1 2)')", "st_geomfromtext('POINT(1 2)', 4326)"], text: hex, built: "geojson" },
   point: { type: "point", values: ["st_geomfromtext('POINT(1 2)')"], text: hex, built: "geojson" },

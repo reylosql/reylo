@@ -104,7 +104,7 @@ In Rust, `#[reylo::sql]` writes these types:
 | `FLOAT`, `DOUBLE` | `f32`, `f64` |
 | `CHAR`, `VARCHAR`, `TEXT` | `String` |
 | `ENUM` | an enum the module holds |
-| `SET` | `String`, its labels joined by commas |
+| `SET` | a `Vec` of an enum the module holds |
 | `DATE` | `jiff::civil::Date`, `chrono::NaiveDate`, or `time::Date` |
 | `DATETIME` | `jiff::civil::DateTime`, `chrono::NaiveDateTime`, or `time::PrimitiveDateTime` |
 | `TIMESTAMP` | `jiff::Timestamp`, `chrono::DateTime<Utc>`, or `time::OffsetDateTime` |

@@ -12,6 +12,8 @@ create table users (
   flags bit(8),
   avatar blob
 );
+create table shifts (id int primary key, days set('mon', 'tue', 'wed') not null, notes set('late', 'off site'));
+create table reactions (id int primary key, tags set('sure', 'really?') not null);
 create table padded (price decimal(10, 2) zerofill not null);
 insert into padded values (12.5);
 create table posts (
