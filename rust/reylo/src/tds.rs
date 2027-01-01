@@ -644,7 +644,8 @@ fn exact(ty: ColumnType, data: &ColumnData<'static>) -> Read<Option<String>> {
         (_, ColumnData::Numeric(value)) => Ok(value.map(|n| digits_of(n.value(), u32::from(n.scale())))),
         (ColumnType::Money | ColumnType::Money4, ColumnData::F64(value)) => value.map(|amount| {
             if amount.abs() < (1u64 << 39) as f64 {
-                Ok(digits_of((amount * 1e4).round() as i128, 4))
+                // Not through a product by 10,000, which is rounded once more.
+                Ok(format!("{amount:.4}"))
             } else {
                 Err("tiberius gives an amount of money past 549,755,813,887 as the nearest float: select it as a decimal (`cast(x as decimal(19, 4))`) to keep it".into())
             }
@@ -1145,7 +1146,9 @@ mod tests {
     #[test]
     fn money_reads_to_the_last_digit_or_is_refused() {
         let read = |amount| exact(ColumnType::Money, &ColumnData::F64(Some(amount))).map(Option::unwrap).map_err(drop);
-        for scaled in [0i64, 1, -1, 12_345, 2_147_483_647, 5_497_558_138_879_999, -5_497_558_138_879_999, 4_503_599_627_370_497] {
+        let edges = [0i64, 1, -1, 12_345, 2_147_483_647, 5_497_558_138_879_999, -5_497_558_138_879_999, 2_750_000_000_000_004];
+        // And amounts from all over the range, by steps of a prime.
+        for scaled in edges.into_iter().chain((1..20_000).map(|i| i * 274_877_906_951 % 5_497_558_138_880_000)) {
             assert_eq!(read(scaled as f64 / 1e4), Ok(digits_of(scaled.into(), 4)), "{scaled}");
         }
         assert_eq!((read(922_337_203_685_477.6), read(-0.5)), (Err(()), Ok("-0.5000".into())));

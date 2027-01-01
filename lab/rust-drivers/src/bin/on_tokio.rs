@@ -7,13 +7,12 @@ mod queries;
 use common::*;
 use futures_util::future::try_join_all;
 use queries::*;
-use reylo::tokio_postgres::sql;
-use reylo::{Connection, Prepared};
+use reylo::__private::tokio::Sent;
+use reylo::tokio_postgres::{sql, Connection, Prepared};
 use std::collections::HashMap;
 use std::future::Future;
 use std::sync::Mutex;
 use std::time::Duration;
-use tokio_postgres::types::{ToSql, Type};
 use tokio_postgres::{Client, NoTls, RowStream, Statement};
 
 #[sql("select set_config('app.tenant', :tenant, true) as tenant")]
@@ -29,20 +28,18 @@ async fn connect(url: &str) -> Result<Client, tokio_postgres::Error> {
 /// prepared and, in the same trip, runs it unprepared, and later runs use the prepared one.
 struct Keeping {
     client: Client,
-    statements: Mutex<HashMap<&'static str, Statement>>,
+    statements: Mutex<HashMap<String, Statement>>,
 }
 
-type Args<'a> = Vec<(&'a (dyn ToSql + Sync), Type)>;
-
 impl Connection for Keeping {
-    fn rows(&self, sql: &'static str, args: Args<'_>) -> impl Future<Output = Result<RowStream, tokio_postgres::Error>> + Send {
-        let kept = self.statements.lock().unwrap().get(sql).cloned();
+    fn rows(&self, sent: Sent<'_, '_>) -> impl Future<Output = Result<RowStream, tokio_postgres::Error>> + Send {
+        let kept = self.statements.lock().unwrap().get(sent.sql).cloned();
         async move {
             if let Some(statement) = kept {
-                return Prepared::new(&self.client, &statement).rows(sql, args).await;
+                return Prepared::new(&self.client, &statement).rows(sent).await;
             }
-            let types: Vec<Type> = args.iter().map(|(_, ty)| ty.clone()).collect();
-            let (statement, rows) = futures_util::join!(self.client.prepare_typed(sql, &types), self.client.query_typed_raw(sql, args));
+            let sql = sent.sql.to_owned();
+            let (statement, rows) = futures_util::join!(self.client.prepare(&sql), self.client.rows(sent));
             if let Ok(statement) = statement {
                 self.statements.lock().unwrap().insert(sql, statement);
             }
@@ -50,8 +47,8 @@ impl Connection for Keeping {
         }
     }
 
-    async fn execute(&self, sql: &'static str, args: Args<'_>) -> Result<u64, tokio_postgres::Error> {
-        self.client.execute_typed(sql, &args).await
+    async fn execute(&self, sent: Sent<'_, '_>) -> Result<u64, tokio_postgres::Error> {
+        self.client.execute(sent).await
     }
 }
 

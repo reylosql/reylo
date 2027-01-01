@@ -407,6 +407,13 @@ mod on_tokio_postgres {
         client.batch_execute("begin; insert into users (id, name) values (9, 'the app''s own')").await.unwrap();
         let inside = m.run(&mut client).await.unwrap_err();
         assert!(inside.to_string().contains("the client is in a transaction"), "{inside}");
+        // A status runs in it, and one whose future is dropped partway leaves it open.
+        assert!(m.status(&mut client).await.unwrap().is_current());
+        for ms in [2, 5, 10] {
+            let _ = tokio::time::timeout(Duration::from_millis(ms), m.status(&mut client)).await;
+            let kept = client.query_one("select count(*), current_setting('search_path') from users where id = 9", &[]).await.unwrap();
+            assert_eq!((kept.get::<_, i64>(0), kept.get::<_, String>(1)), (1, r#""$user", public"#.into()), "after {ms} ms");
+        }
         client.batch_execute("rollback").await.unwrap();
         assert_eq!(client.query_one("select count(*) from users where id = 9", &[]).await.unwrap().get::<_, i64>(0), 0);
 

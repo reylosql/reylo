@@ -60,7 +60,10 @@ impl Migrator {
         }
         let options = self.0.options(format!("postgres://{}@/{}", who.text("name"), who.text("database")));
         let (db, mut asked) = asked::session(Dialect::Postgres);
-        let unfinished = Unfinished(Some((client, who.text("back").into())));
+        let back = who.text("back");
+        // A status begins no transaction, so one that is open is the app's, which a rollback would undo.
+        let release = if command == Command::Deploy { reylo_migrate::pg_release(back).to_vec() } else { vec![back.into()] };
+        let unfinished = Unfinished(Some((client, release)));
         let run = async {
             // Dropped once the run is done, which ends the loop below.
             let mut db = db;
@@ -85,7 +88,7 @@ impl Migrator {
 
 /// A run that failed, or whose future was dropped, which may have left the client in a transaction, with
 /// settings of the run's, and holding the lock: each is ended ahead of whatever the app sends next.
-struct Unfinished<'a>(Option<(&'a Client, String)>);
+struct Unfinished<'a>(Option<(&'a Client, Vec<String>)>);
 
 impl Unfinished<'_> {
     fn finished(mut self) {
@@ -95,10 +98,10 @@ impl Unfinished<'_> {
 
 impl Drop for Unfinished<'_> {
     fn drop(&mut self) {
-        let Some((client, back)) = &self.0 else { return };
-        for sql in reylo_migrate::pg_release(back) {
+        let Some((client, release)) = &self.0 else { return };
+        for sql in release {
             // The driver sends a statement whole the first time it is polled.
-            let _ = client.batch_execute(&sql).now_or_never();
+            let _ = client.batch_execute(sql).now_or_never();
         }
     }
 }
