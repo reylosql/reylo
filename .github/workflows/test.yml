@@ -6,7 +6,7 @@ on:
   push:
     branches:
       - main
-  # A pull request that changes only Markdown, the docs site or the examples runs none of this: Vercel's build of the site checks the site (its type check, links, headings and routes, and that the captured types are current), play.yml builds reylo play's page from it, and no job here reads an example but Rust's, which the crates' job builds and runs. The site's files that the loader's tests or the package build read otherwise still run it: its install, the published type descriptor schema and the CLI pages the CLI's help is held to, the notice the engine's packages carry, engine/syntax/NOTICE.md, and the bundled CLI docs snapshot under engine/cli/docs/.
+  # A pull request that changes only Markdown, the docs site or the examples runs none of this: Vercel's build of the site checks the site (its type check, links, headings and routes, and that the captured types are current), play.yml builds reylo play's page from it, and no job here reads an example but Rust's, which the crates' job builds and runs, and Blood's, which its own does. The site's files that the loader's tests or the package build read otherwise still run it: its install, the published type descriptor schema and the CLI pages the CLI's help is held to, the notice the engine's packages carry, engine/syntax/NOTICE.md, and the bundled CLI docs snapshot under engine/cli/docs/.
   pull_request:
     branches:
       - main
@@ -19,6 +19,7 @@ on:
       - engine/cli/docs/**
       - "!examples/**"
       - examples/rust/**
+      - examples/blood/**
       - "!site/**"
       - site/package.json
       - site/pnpm-lock.yaml
@@ -144,7 +145,7 @@ jobs:
               lab/json-schema-suite/run.ts | .github/scripts/json-schema-suite.sh) rust=true ;;
               oracle/cases/* | oracle/overloads.txt) postgres=true ;;
               go/*) go=true ;;
-              lab/blood/*) blood=true ;;
+              lab/blood/* | examples/blood/*) blood=true ;;
             esac
           done <<<"$files"
           tests='' shards=''
@@ -629,8 +630,8 @@ jobs:
     env:
       BLOG_SERVER: postgres://postgres@127.0.0.1:25432
       BLOG_POOLER: postgres://postgres@127.0.0.1:26432
-      BLOOD_VERSION: 0.0.28
-      BLOOD_SHA256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+      BLOOD_VERSION: 0.0.30
+      BLOOD_SHA256: 634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -666,6 +667,18 @@ jobs:
         run: lab/blood/run.sh --check
       - name: Read and write every type
         run: nub lab/blood/matrix.ts
+      - name: Run the example
+        env:
+          DATABASE_URL: postgres://postgres@127.0.0.1:25432/reylo_example
+        run: |
+          cd examples/blood
+          psql -q "$BLOG_SERVER/postgres" -c 'create database reylo_example'
+          psql -q -v ON_ERROR_STOP=1 "$DATABASE_URL" -f setup.sql
+          "$REYLO_ENGINE_PATH" generate:blood db --out db/queries.blood
+          "$BLOOD" pkg lock
+          git diff --exit-code -- package.lock
+          "$BLOOD" test
+          "$BLOOD" run
       - if: failure()
         run: cat "$RUNNER_TEMP/pgbouncer.log"
 
