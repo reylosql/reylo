@@ -93,6 +93,7 @@ mod generate;
 mod libsql;
 mod mysql;
 mod overloads;
+mod reads;
 mod replay;
 mod seed;
 mod sqlserver;
@@ -350,7 +351,7 @@ async fn oracle() -> ExitCode {
     if never_ran > 0 {
         println!("{never_ran} statement(s) never ran and were checked for nothing, {unnamed} of them in a case with no unchecked.txt{}", if strict_coverage && unnamed > 0 { ", which --strict-coverage fails" } else { "" });
     }
-    println!("{} case(s), {failed} failed", cases.len());
+    println!("{} case(s), {failed} failed; {} run(s) made again without the rows their reads leave out", cases.len(), reads::compared());
     if failed > 0 {
         ExitCode::FAILURE
     } else {
@@ -674,6 +675,8 @@ async fn run_postgres(case: &Path, admin: &Client, admin_config: &Config, on: &O
         analyzed.push((file, sql, analysis));
     }
     same_under_other_settings(&client, &name, &analyzed, given).await?;
+    planned_reads(&client, admin_config, &db, &mut analyzed).await?;
+    dumped.extend(analyzed.iter().map(|(file, _, analysis)| (format!("{name}/{file}"), analysis.clone())));
     // A value that contradicts a type is a failure whatever expected.txt says.
     let report = seed::check(&client, &analyzed, timeout_ms).await;
     drop(client);
@@ -724,6 +727,30 @@ pub(crate) async fn same_under_other_settings(client: &Client, case: &str, analy
 pub(crate) async fn analyze_postgres(client: &Client, sql: &str) -> Result<Value, String> {
     let analysis = reylo_engine::clients::tokio_postgres::analyze(client, sql, &mut AnswerCache::default()).await.map_err(|e| e.to_string())?;
     wire(&analysis)
+}
+
+/// Each statement's reads of its tables, as its plan says them (`capabilities.reads`), beside its
+/// analysis, planned on a session of their own, as `reylo analyze` plans them.
+async fn planned_reads(client: &Client, admin_config: &Config, db: &str, analyzed: &mut [(String, String, Value)]) -> Result<(), String> {
+    let host = admin_config.get_hosts().iter().find_map(|host| match host {
+        tokio_postgres::config::Host::Tcp(host) => Some(host.as_str()),
+        #[cfg(unix)]
+        _ => None,
+    });
+    let password = admin_config.get_password().map(|password| format!(":{}", String::from_utf8_lossy(password))).unwrap_or_default();
+    let url = format!("postgres://{}{password}@{}:{}/{db}", admin_config.get_user().unwrap_or("postgres"), host.unwrap_or("127.0.0.1"), admin_config.get_ports().first().unwrap_or(&5432));
+    let mut session = reylo_engine::postgres::Session::open(&url).await.map_err(|e| e.to_string())?;
+    // A plan writes a moment as its session reads it, which the case's setup may have set.
+    let zone: String = client.query_one("select current_setting('TimeZone')", &[]).await.map_err(|e| pg_message(&e))?.get(0);
+    session.query(&format!("set timezone = '{}'", zone.replace('\'', "''"))).await.map_err(|e| e.to_string())?;
+    for (_, sql, analysis) in analyzed.iter_mut().filter(|(_, _, analysis)| analysis["capabilities"]["tables"].is_object()) {
+        let Ok(read) = session.analyze(sql).await else { continue };
+        let Ok(planned) = session.scans(sql, &read).await else { continue };
+        if let Some(reads) = planned.reads.filter(|_| reylo_engine::scans::reads_all(&read)) {
+            analysis["reads"] = serde_json::to_value(reads).map_err(|e| e.to_string())?;
+        }
+    }
+    Ok(())
 }
 
 fn pg_message(e: &tokio_postgres::Error) -> String {
@@ -802,6 +829,7 @@ pub(crate) async fn generated_postgres(case: &Path, admin: &Client, admin_config
         if let Err(e) = same_under_other_settings(&client, "", &checked.analyzed, &Map::new()).await {
             checked.problems.push(e);
         }
+        planned_reads(&client, admin_config, &db, &mut checked.analyzed).await?;
         // A seeding that stopped keeps what the case found before it, and fails the case.
         match seed::check(&client, &checked.analyzed, timeout_ms).await {
             Ok(report) => checked.absorb(report),

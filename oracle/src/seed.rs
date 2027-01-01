@@ -829,7 +829,7 @@ async fn table_activity(client: &Client) -> Result<HashMap<String, (i64, i64)>, 
         .collect())
 }
 
-fn message(e: &tokio_postgres::Error) -> String {
+pub(crate) fn message(e: &tokio_postgres::Error) -> String {
     e.as_db_error().map(|d| format!("{} ({})", d.message(), d.code().code())).unwrap_or_else(|| e.to_string())
 }
 
@@ -913,6 +913,7 @@ pub async fn check(client: &Client, statements: &[(String, String, Value)], time
     let mut notes = Vec::new();
     let mut tallies: Vec<Tally> = statements.iter().map(|_| Tally::default()).collect();
     let tables = tables(client).await?;
+    let named_tables = crate::reads::tables(client).await?;
     let delimiters = delimiters(client).await?;
     let bound = parameters(client, statements).await?;
     for (tally, bound) in tallies.iter_mut().zip(&bound) {
@@ -977,6 +978,8 @@ pub async fn check(client: &Client, statements: &[(String, String, Value)], time
                 let named = analysis["capabilities"]["tables"].as_object().cloned();
                 let runs = if scenario == Scenario::Empty { vec![first_values(&bound.pools, &"NULL".to_string())] } else { assignments(&bound.pools, &"NULL".to_string()) };
                 let from = tally.timed_out;
+                // The runs made again without the rows the statement's reads leave out.
+                let mut reduced = 0;
                 for values in runs {
                     if scenario != Scenario::Empty && tally.skips_seeded(from) {
                         break;
@@ -1122,6 +1125,16 @@ pub async fn check(client: &Client, statements: &[(String, String, Value)], time
                         }
                     }
                     client.batch_execute("ROLLBACK TO SAVEPOINT q").await.map_err(|e| message(&e))?;
+                    let writes = analysis["kind"].as_str() != Some("select");
+                    let telling = scenario != Scenario::Empty && reduced < crate::reads::RUNS && (writes || messages.iter().any(|m| matches!(m, tokio_postgres::SimpleQueryMessage::Row(_))));
+                    if let Some(reads) = analysis.get("reads").filter(|_| telling) {
+                        reduced += 1;
+                        let value = |name: &str| order.iter().position(|n| n == name).map(|n| fill(&format!("${}", n + 1), &values));
+                        let run = crate::reads::Run { text: &text, writes, tables: &named_tables, value: &value };
+                        if let Some(why) = crate::reads::contradiction(client, reads, &run).await? {
+                            problems.push(format!("{file}: {why} with ({shown})"));
+                        }
+                    }
                     tally.ran += 1;
                     tally.held |= held;
                     tally.ran_empty += usize::from(scenario == Scenario::Empty);

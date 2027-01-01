@@ -1,0 +1,17 @@
+beside_a_union.sql: many (kind: int4, org_id: int4) -> { id: int4 }
+counted_over_partitions.sql: many (org_id: int4) -> { id: int4, n: int8 }
+counted_over_union.sql: many (org_id: int4) -> { org: int4?, n: int8 }
+delete_partitions.sql: none (org_id: int4) -> {  }
+filtered_over_union.sql: many (org_id: int4) -> { org: int4? }
+grouped_union.sql: many (org_id: int4) -> { id: int4, org_id: int4 }
+in_except.sql: many (org_id: int4) -> { id: int4, org_id: int4 } key (id)
+in_intersect.sql: many (org_id: int4) -> { id: int4, org_id: int4 } key (id)
+in_union.sql: many (org_id: int4) -> { id: int4, org_id: int4 } key (id)
+in_union_all.sql: many (org_id: int4) -> { id: int4, org_id: int4 } key (id)
+in_union_table_first.sql: many (org_id: int4) -> { id: int4, org_id: int4 } key (id)
+joined_union_all.sql: many (org_id: int4) -> { id: int4, org_id: int4 }
+lateral_over_union.sql: many (org_id: int4) -> { org: int4?, id: int4 }
+one_table_twice.sql: many (org_id: int4) -> { id: int4 }
+partitions.sql: many (id: int4) -> { id: int4 }
+plain.sql: many (org_id: int4) -> { id: int4, org_id: int4 } key (id)
+update_partitions.sql: none (org_id: int4) -> {  }

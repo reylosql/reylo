@@ -540,6 +540,7 @@ async fn generate(servers: &mut Servers, o: &Options) -> ExitCode {
             println!("  {n} × {}", e.replace('\n', " "));
         }
     }
+    println!("{} run(s) made again without the rows their reads leave out", crate::reads::compared());
     println!("{} failure(s), seed {}", tally.failures, o.seed);
     if tally.failures > 0 {
         ExitCode::FAILURE

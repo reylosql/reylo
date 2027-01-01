@@ -6,7 +6,8 @@
 //! The missing-index lint ([`crate::scans`]) reads the same plan for advice, where a plan it can't
 //! read costs a warning. A read here is a claim another check may rest on, so what the plan leaves
 //! in doubt is left out: a listed condition holds of every row of its read, and one that isn't
-//! listed may hold all the same.
+//! listed may hold all the same. Above all, a plan writes the value a union gives as the one its first
+//! query does ([`Unions`]).
 
 use crate::scans::{written, PgCatalog};
 use reylo_engine_core::types::{Condition, TableRead};
@@ -26,8 +27,9 @@ pub fn postgres(plan: &Value, placeholders: &HashMap<String, String>, catalog: &
     }
     let mut computed = HashSet::new();
     subquery_results(root, &mut computed);
+    let unions = Unions::of(root, catalog);
     let mut out = Vec::new();
-    walk(root, &Context { placeholders, catalog, computed }, &mut out);
+    walk(root, &Context { placeholders, catalog, computed, unions }, &mut out);
     Some(out)
 }
 
@@ -46,6 +48,184 @@ struct Context<'c> {
     catalog: &'c PgCatalog,
     /// Each `$n` that is a subquery's result in this plan ([`subquery_results`]).
     computed: HashSet<String>,
+    unions: Unions,
+}
+
+/// The unions of a plan: the nodes that put the rows of several queries together, as an Append or a
+/// SetOp does, but for an Append of one table's partitions ([`partitions`]).
+///
+/// Postgres writes a value that reaches a condition through one as its first query's expression for
+/// it, whichever query's the value is. Where that is a column, the condition names a table of that
+/// first query. Where it is anything else, it stands in parentheses of its own, which tell `org_id =
+/// ($1)`, of `org_id in (select $1 union all select parent_id …)`, from the statement's own `org_id =
+/// $1` ([`computed`]). And a correlated subquery of a union's rows is written once, under its first
+/// query, with what that one gives it, a parameter in no parentheses.
+#[derive(Default)]
+struct Unions {
+    /// How many there are.
+    count: usize,
+    /// Each alias of the plan, with where it stands.
+    aliases: HashMap<String, Place>,
+    /// The correlated subqueries a query other than the one each is written under runs too.
+    shared: HashSet<String>,
+}
+
+/// Where a node stands: each union it is under, with which of its queries it is in, and the
+/// subqueries around it, each by the name its plan has (`SubPlan 1`).
+#[derive(Clone, Default)]
+struct Place {
+    within: Vec<(usize, usize)>,
+    subqueries: Vec<String>,
+}
+
+impl Unions {
+    fn of(root: &Value, catalog: &PgCatalog) -> Unions {
+        let mut unions = Unions::default();
+        let (mut written, mut run) = (HashMap::new(), Vec::new());
+        unions.read(root, catalog, &mut Place::default(), &mut written, &mut run);
+        unions.shared = run.into_iter().filter(|(name, by)| written.get(name).is_some_and(|under: &Vec<_>| under.iter().any(|query| !by.contains(query)))).map(|(name, _)| name).collect();
+        unions
+    }
+
+    /// Reads a node into `aliases`, each correlated subquery into `written` with the queries it is
+    /// written under, and each node that runs one into `run` with those it is under.
+    fn read(&mut self, node: &Value, catalog: &PgCatalog, place: &mut Place, written: &mut HashMap<String, Vec<(usize, usize)>>, run: &mut Vec<(String, Vec<(usize, usize)>)>) {
+        let subquery = node["Subplan Name"].as_str().filter(|name| name.starts_with("SubPlan ")).map(|name| name.split(" (").next().unwrap_or(name));
+        if let Some(name) = subquery {
+            written.insert(name.to_string(), place.within.clone());
+            place.subqueries.push(name.to_string());
+        }
+        if let Some(alias) = node["Alias"].as_str() {
+            self.aliases.entry(alias.to_string()).or_insert_with(|| place.clone());
+        }
+        let texts = node.as_object().into_iter().flatten().filter(|(key, _)| *key != "Subplan Name").flat_map(|(_, value)| value.as_str().into_iter().chain(value.as_array().into_iter().flatten().filter_map(Value::as_str)));
+        run.extend(texts.flat_map(correlated).map(|name| (name, place.within.clone())));
+        let union = matches!(node["Node Type"].as_str(), Some("Append" | "Merge Append" | "SetOp" | "Recursive Union")) && !partitions(node, catalog);
+        let id = self.count;
+        self.count += usize::from(union);
+        for (query, child) in children(node).iter().enumerate() {
+            if union {
+                place.within.push((id, query));
+            }
+            self.read(child, catalog, place, written, run);
+            if union {
+                place.within.pop();
+            }
+        }
+        if subquery.is_some() {
+            place.subqueries.pop();
+        }
+    }
+
+    /// Whether a condition on the scan `alias` may hold one query's value written for several's.
+    fn first_of_several(&self, conjunct: &str, alias: &str) -> bool {
+        if self.count == 0 {
+            return false;
+        }
+        let Some(own) = self.aliases.get(alias) else { return true };
+        // A name of a scan in another query of a union than this one's.
+        let others = || self.aliases.iter().filter(|(other, _)| *other != alias && names(conjunct, other));
+        if others().any(|(_, place)| place.within.iter().any(|query| !own.within.contains(query))) {
+            return true;
+        }
+        // What a subquery that several of a union's queries run is given by the first of them.
+        if let Some(shared) = own.subqueries.iter().find(|name| self.shared.contains(*name)) {
+            return parameters(conjunct).next().is_some() || computed(conjunct) || others().any(|(_, place)| !place.subqueries.contains(shared));
+        }
+        // A union the scan is no part of, whose values it may be looked up by.
+        (0..self.count).any(|union| own.within.iter().all(|(within, _)| *within != union)) && computed(conjunct)
+    }
+}
+
+/// Whether a condition holds a value another node of the plan computed, which Postgres writes in
+/// parentheses it writes nothing else in: `($1)`, `(5)`, `(lower($1))`, `(($1 + 1))`. Its own are
+/// around a call's arguments, a cast's operand, an array an `ANY` compares with, and an expression of
+/// an operator.
+fn computed(condition: &str) -> bool {
+    let mut open = Vec::new();
+    let mut quote = None::<char>;
+    for (i, c) in condition.char_indices() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '(') => open.push(i),
+            (None, ')') => {
+                let Some(start) = open.pop() else { return true };
+                let (before, inside, after) = (&condition[..start], &condition[start + 1..i], &condition[i + 1..]);
+                let listed = before.ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '"')) || before.ends_with("ANY ") || before.ends_with("ALL ") || after.starts_with("::");
+                if unwrapped_text(inside) != inside || (!listed && !operates(inside)) {
+                    return true;
+                }
+            }
+            _ => {}
+        }
+    }
+    false
+}
+
+/// Whether an expression's outermost part is an operator's or a subquery's (`a + b`, `x IS NULL`,
+/// `SubPlan 1`), and no call, value, cast or CASE.
+fn operates(expression: &str) -> bool {
+    const WORDS: &[&str] = &["AND", "OR", "NOT", "IS", "COLLATE", "SubPlan", "InitPlan"];
+    let (mut depth, mut quote, mut start) = (0i32, None::<char>, 0usize);
+    let mut words = Vec::new();
+    for (i, c) in expression.char_indices() {
+        match (quote, c) {
+            (Some(q), c) if c == q => quote = None,
+            (Some(_), _) => {}
+            (None, '\'' | '"') => quote = Some(c),
+            (None, '(' | '[') => depth += 1,
+            (None, ')' | ']') => depth -= 1,
+            (None, ' ') if depth == 0 => {
+                words.push(&expression[start..i]);
+                start = i + 1;
+            }
+            _ => {}
+        }
+    }
+    words.push(&expression[start..]);
+    let operator = |word: &&str| WORDS.contains(word) || word.starts_with("OPERATOR(") || (!word.is_empty() && word.chars().all(|c| "+-*/<>=~!@#%^&|`?".contains(c)));
+    words[0] != "CASE" && words.iter().any(operator)
+}
+
+/// Whether an Append reads partitions of one table alone, which give each of its columns from the
+/// same column of theirs.
+fn partitions(node: &Value, catalog: &PgCatalog) -> bool {
+    fn read(node: &Value, catalog: &PgCatalog) -> Option<(String, String)> {
+        match (node["Schema"].as_str(), node["Relation Name"].as_str()) {
+            (Some(schema), Some(relation)) => Some((label(schema, relation, catalog), node["Alias"].as_str().unwrap_or(relation).to_string())),
+            _ if matches!(node["Node Type"].as_str(), Some("Sort" | "Incremental Sort" | "Materialize" | "Gather" | "Gather Merge")) => children(node).iter().find_map(|child| read(child, catalog)),
+            _ => None,
+        }
+    }
+    let mut tables = children(node).iter().filter(|child| child["Parent Relationship"] != "InitPlan").map(|child| {
+        let (table, alias) = read(child, catalog)?;
+        Some((table, child["Output"].as_array().into_iter().flatten().filter_map(Value::as_str).map(|column| unqualified(column, &alias)).collect::<Vec<_>>()))
+    });
+    let Some(Some(first)) = tables.next() else { return false };
+    tables.all(|table| table.as_ref() == Some(&first))
+}
+
+/// The correlated subqueries a text of the plan runs (`(SubPlan 1)`): one written `hashed SubPlan 1`
+/// is run once, and given nothing.
+fn correlated(text: &str) -> Vec<String> {
+    let runs = text.match_indices("SubPlan ").filter(|(at, _)| !text[..*at].ends_with("hashed "));
+    runs.map(|(at, name)| format!("{name}{}", text[at + name.len()..].chars().take_while(|c| !c.is_whitespace() && *c != ')').collect::<String>())).collect()
+}
+
+/// Whether a condition names a column by the alias. A string that holds its name counts as one.
+fn names(condition: &str, alias: &str) -> bool {
+    let names = [format!("\"{}\".", alias.replace('"', "\"\"")), format!("{alias}.")];
+    names.iter().any(|name| condition.match_indices(name.as_str()).any(|(at, _)| !condition[..at].ends_with(|c: char| c.is_alphanumeric() || matches!(c, '_' | '"' | '.' | '$'))))
+}
+
+/// A table as `capabilities.tables` names it. A partition is read as its partitioned table, whose
+/// rows it holds, even where the statement names the partition itself.
+fn label(schema: &str, relation: &str, catalog: &PgCatalog) -> String {
+    let own = (schema.to_string(), relation.to_string());
+    let (schema, relation) = catalog.roots.get(&own).filter(|root| **root != own).map_or((schema, relation), |(s, r)| (s.as_str(), r.as_str()));
+    format!("{}.{}", identifier(schema), identifier(relation))
 }
 
 fn children(node: &Value) -> &[Value] {
@@ -77,7 +257,7 @@ fn walk(node: &Value, context: &Context, out: &mut Vec<TableRead>) {
             let predicates = indexes_read(node).into_iter().filter_map(|index| context.catalog.predicates.get(&key(index)).map(String::as_str));
             let mut conditions: Vec<Condition> = Vec::new();
             for conjunct in keys.iter().filter_map(|k| node[*k].as_str()).chain(predicates).flat_map(conjuncts) {
-                if parameters(&conjunct).any(|n| context.computed.contains(n)) {
+                if parameters(&conjunct).any(|n| context.computed.contains(n)) || context.unions.first_of_several(&conjunct, alias) {
                     continue;
                 }
                 let condition = condition(&conjunct, alias, context.placeholders);
@@ -85,11 +265,7 @@ fn walk(node: &Value, context: &Context, out: &mut Vec<TableRead>) {
                     conditions.push(condition);
                 }
             }
-            // A partition is read as its partitioned table, whose rows it holds, even where the
-            // statement names the partition itself.
-            let own = key(relation);
-            let (schema, relation) = context.catalog.roots.get(&own).filter(|root| **root != own).map_or((schema, relation), |(s, r)| (s.as_str(), r.as_str()));
-            let read = TableRead { table: format!("{}.{}", identifier(schema), identifier(relation)), conditions };
+            let read = TableRead { table: label(schema, relation, context.catalog), conditions };
             if !out.contains(&read) {
                 out.push(read);
             }
@@ -412,6 +588,64 @@ mod tests {
         assert_eq!(reads(both, &["org_id"], &catalog), [read("public.invoices", &["org_id = :org_id", "deleted_at IS NULL", "paid_at IS NULL"])]);
         let either = heap(json!({"Node Type": "BitmapOr", "Plans": [index("invoices_live"), index("invoices_open")]}));
         assert_eq!(reads(either, &["org_id"], &catalog), [read("public.invoices", &["org_id = :org_id"])]);
+    }
+
+    #[test]
+    fn a_unions_value_is_never_taken_for_its_first_querys() {
+        // `org_id in (select :org_id union all select parent_id from orgs where id = :org_id)`, whose
+        // plan writes the value of either query as the first one's.
+        let catalog = PgCatalog::default();
+        let orgs = |relationship: &str| json!({"Node Type": "Seq Scan", "Parent Relationship": relationship, "Relation Name": "orgs", "Schema": "public", "Alias": "orgs", "Output": ["orgs.parent_id"], "Filter": "(orgs.id = $1)"});
+        let result = || json!({"Node Type": "Result", "Parent Relationship": "Member", "Output": ["$1"]});
+        let looked_up = |by: &str| json!({"Node Type": "Index Scan", "Parent Relationship": "Inner", "Index Name": "invoices_org", "Relation Name": "invoices", "Schema": "public", "Alias": "invoices", "Index Cond": format!("(invoices.org_id = {by})"), "Filter": "((invoices.deleted_at IS NULL) AND (invoices.kind = ANY ($2)) AND (invoices.id = $1))"});
+        let union = |node: &str, arms: [Value; 2], by: &str| reads(json!({"Node Type": "Nested Loop", "Join Type": "Inner", "Plans": [{"Node Type": "Unique", "Parent Relationship": "Outer", "Plans": [{"Node Type": node, "Parent Relationship": "Outer", "Plans": arms}]}, looked_up(by)]}), &["org_id", "kinds"], &catalog);
+        // What the statement itself asks beside the union stays.
+        let kept = [read("public.orgs", &["id = :org_id"]), read("public.invoices", &["deleted_at IS NULL", "kind = ANY (:kinds)", "id = :org_id"])];
+        for node in ["Append", "Merge Append", "SetOp"] {
+            assert_eq!(union(node, [result(), orgs("Member")], "($1)"), kept, "{node}");
+            assert_eq!(union(node, [orgs("Member"), result()], "orgs.parent_id"), kept, "{node}");
+        }
+        // Two queries of one table, each giving another column of it, are no partitions.
+        let mut cents = orgs("Member");
+        (cents["Alias"], cents["Output"], cents["Filter"]) = (json!("orgs_1"), json!(["orgs_1.id"]), json!("(orgs_1.id = $1)"));
+        assert_eq!(union("Append", [orgs("Member"), cents], "orgs.parent_id"), kept);
+        // A condition that is no comparison.
+        let other = |condition: &str| union("Append", [result(), orgs("Member")], &format!("$1) AND {condition} AND (invoices.cents = 1")).remove(1).1;
+        assert!(!other("((invoices.cents = 0) OR (invoices.org_id = ($1)))").iter().any(|sql| sql.contains("OR")));
+        assert!(other("((invoices.cents = 0) OR (invoices.org_id = $1))").iter().any(|sql| sql.contains("OR")));
+        // Within one of its queries each name is that query's own, and with no union the value a
+        // subquery computes is its one.
+        let inner = json!({"Node Type": "Nested Loop", "Join Type": "Inner", "Parent Relationship": "Member", "Plans": [orgs("Outer"), looked_up("orgs.id")]});
+        assert!(reads(json!({"Node Type": "Append", "Plans": [inner, result()]}), &["org_id", "kinds"], &catalog)[1].1.contains(&"org_id = orgs.id".to_string()));
+        let alone = reads(json!({"Node Type": "Nested Loop", "Join Type": "Inner", "Plans": [{"Node Type": "Result", "Parent Relationship": "Outer"}, looked_up("($1)")]}), &["org_id", "kinds"], &catalog);
+        assert!(alone[0].1.contains(&"org_id = (:org_id)".to_string()), "{alone:?}");
+    }
+
+    #[test]
+    fn a_value_another_node_computed_stands_in_parentheses_of_its_own() {
+        // As Postgres 14 and 18 write each.
+        for condition in ["i.org_id = ($1)", "i.name = (lower($1))", "i.org_id = (CASE WHEN ($1 > 1) THEN 1 ELSE 2 END)", "('2020-01-01 00:00:00-08'::timestamp with time zone) = i.at", "i.org_id = ((($1 + 1)) + 1)", "(i.id = (5)) OR (i.name = 'x'::text)", "i.org_id = (($1 + 1))", "i.id = ANY (($1))", "i.id = ANY (ARRAY[($1), 7])", "($1) OR (i.name = 'x'::text)", "i.org_id = (($1))::bigint", "lower(($1)) = i.name"] {
+            assert!(computed(condition), "{condition}");
+        }
+        for condition in ["i.org_id = $1", "i.org_id = ($1)::bigint", "i.id = ($1 + 1)", "(i.status)::text = 'a (b)'::text", "i.id = ANY ($1)", "i.id = ANY ('{1,2}'::integer[])", "lower(i.name) = lower($1)", "(i.a IS NULL) OR (i.b = $1)", "NOT (hashed SubPlan 1)", "i.org_id = (SubPlan 1)", "i.org_id = (InitPlan 1).col1", "(i.name COLLATE \"C\") = 'x'::text", "i.created_at > (now() - '7 days'::interval)"] {
+            assert!(!computed(condition), "{condition}");
+        }
+    }
+
+    #[test]
+    fn a_subquery_a_unions_queries_share_says_nothing_of_what_the_first_gives_it() {
+        // `select (select count(*) from invoices i where i.org_id = o.org) from (select :org_id as org
+        // union all select parent_id from orgs) o`: Postgres writes the subquery once.
+        let counted = |condition: &str| json!({"Node Type": "Aggregate", "Parent Relationship": "SubPlan", "Subplan Name": "SubPlan 1", "Plans": [{"Node Type": "Seq Scan", "Parent Relationship": "Outer", "Relation Name": "invoices", "Schema": "public", "Alias": "i", "Filter": condition}]});
+        let first = |condition: &str| json!({"Node Type": "Result", "Parent Relationship": "Member", "Output": ["$1", "(SubPlan 1)"], "Plans": [counted(condition)]});
+        let second = |runs: &str| json!({"Node Type": "Seq Scan", "Parent Relationship": "Member", "Relation Name": "orgs", "Schema": "public", "Alias": "orgs", "Output": ["orgs.parent_id", runs]});
+        let union = |condition: &str, runs: &str| reads(json!({"Node Type": "Append", "Plans": [first(condition), second(runs)]}), &["org_id"], &PgCatalog::default()).remove(0);
+        let condition = "((i.org_id = $1) AND (i.deleted_at IS NULL) AND (i.kind = 'paid'::text))";
+        assert_eq!(union(condition, "(SubPlan 1)"), read("public.invoices", &["deleted_at IS NULL", "kind = 'paid'::text"]));
+        // One of the first query's own, and one that is run once and given nothing.
+        for runs in ["orgs.id", "(hashed SubPlan 1)", "(SubPlan 11)"] {
+            assert_eq!(union(condition, runs), read("public.invoices", &["org_id = :org_id", "deleted_at IS NULL", "kind = 'paid'::text"]), "{runs}");
+        }
     }
 
     #[test]
