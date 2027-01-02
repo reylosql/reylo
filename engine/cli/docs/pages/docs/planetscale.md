@@ -22,7 +22,7 @@ create table users (
 
 ## Drivers
 
-Query PlanetScale over HTTP with its own driver, or over a connection with `mysql2`. Drizzle works over either.
+Query PlanetScale over a connection with Reylo's [client](https://reylo.dev/docs/typescript/client), which runs on `mysql2`, or over HTTP with PlanetScale's own driver. Drizzle works over either.
 
 ### `@planetscale/database`
 
@@ -59,19 +59,17 @@ About the driver:
 - The driver sends each query over HTTP, so it works without TCP sockets, as in [Cloudflare Workers](https://reylo.dev/docs/d1#setup).
 - It rounds a `FLOAT` to its shorter text, such as `1.1`. The `mysql2` driver returns its [exact value](https://reylo.dev/docs/mysql#decimals).
 
-### `mysql2`
+### Reylo's client
 
-Pass a pool, or a connection taken from one:
+Pass PlanetScale's connection string as `DATABASE_URL`:
 
 `main.ts`:
 
 ```ts
-import mysql from "mysql2/promise";
-import { reylo } from "reylo/adapters/mysql2";
+import { sql } from "reylo/mysql";
 import getUser from "./get_user.sql";
 
-const db = reylo(mysql.createPool(process.env.DATABASE_URL!));
-const user = await db.run(getUser, { id: 1 });
+const user = await sql.run(getUser, { id: 1 });
 ```
 
 `get_user.sql`:
@@ -97,7 +95,7 @@ In Rust, pass an sqlx pool, or the transaction `.begin()` gives:
 `main.rs`:
 
 ```rust
-#[reylo::sqlx::sql("select id, name, email from users where id = :id")]
+#[reylo::sql("select id, name, email from users where id = :id")]
 pub mod get_user {}
 
 let db = sqlx::MySqlPool::connect(&std::env::var("DATABASE_URL")?).await?;

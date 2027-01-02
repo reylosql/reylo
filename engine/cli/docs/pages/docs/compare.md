@@ -41,10 +41,10 @@ SQL-first tools infer types from `.sql` files or tagged templates using codegen,
 | Nullable left joins | yes | partly | no | partly | partly | yes | partly | yes |
 | Nullable expressions | yes | partly | no | partly | partly | yes | partly | yes |
 | Parameter types | yes | partly | yes | partly | partly | partly | partly | yes |
-| Nullable parameters | yes | partly | no | no | no | no | yes | no |
+| Nullable parameters | yes | partly | no | no | no | partly | yes | no |
 | Cardinality | yes | no | no | no | no | no | partly | partly |
 | Nested JSON | yes | no | no | no | no | yes | partly | yes |
-| JSON Schema types | yes | no | no | no | no | no | no | no |
+| JSON Schema types | yes | no | no | no | no | partly | no | no |
 | Postgres | yes | yes | yes | yes | yes | yes | yes | yes |
 | MySQL | yes | yes | no | yes | yes | no | yes | no |
 | SQLite | yes | no | no | yes | yes | no | yes | no |

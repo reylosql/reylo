@@ -73,7 +73,7 @@ In TypeScript, `.run()` returns the same value for a type on every driver. It th
 
 **Rust**
 
-In Rust, `#[reylo::sqlx::sql]` writes these types. A value of another kind than the declared type is an error when the row is read:
+In Rust, `#[reylo::sql]` writes these types. A value of another kind than the declared type is an error when the row is read:
 
 | Declared type, or expression | Rust |
 | --- | --- |
@@ -106,7 +106,7 @@ Reylo follows [SQLite's affinity rules](https://sqlite.org/datatype3.html#determ
 ```ts
 import loose from "./lite_loose.sql";
 
-const rows = await db.run(loose);
+const rows = await sql.run(loose);
 //    ^? const rows: {
 //           name: string;
 //           nick: string | null;
@@ -281,7 +281,7 @@ A column declared `BIGINT`, `INT8`, or `UNSIGNED BIG INT` comes back as a JavaSc
 ```ts
 import userOrders from "./lite_user_orders.sql";
 
-const rows = await db.run(userOrders);
+const rows = await sql.run(userOrders);
 //    ^? const rows: {
 //           id: Id<number, "main.users.id">;
 //           github_id: bigint | null;
@@ -332,7 +332,7 @@ In TypeScript, an unambiguous foreign key takes the ID type of its primary key:
 ```ts
 import orders from "./lite_orders_by_user.sql";
 
-const rows = await db.run(orders, { user: 42 });
+const rows = await sql.run(orders, { user: 42 });
 //    ^? const rows: {
 //           id: Id<number, "main.orders.id">;
 //           user_id: Id<number, "main.users.id">;
@@ -367,7 +367,7 @@ SQLite has no date or time type. A date is whatever you store, typed by its colu
 ```ts
 import orderDates from "./lite_order_dates.sql";
 
-const order = await db.run(orderDates, { id: 1 });
+const order = await sql.run(orderDates, { id: 1 });
 //    ^? const order: {
 //           placed_at: string;
 //           ships_on: string | null;
@@ -396,7 +396,7 @@ In Rust, a column declared `DATE`, `TIME`, `DATETIME`, `TIMESTAMP`, or `TIMESTAM
 SQLite compares dates as text. Write a parameter in the form its column holds. For a column filled by `current_timestamp`, use `datetime()`:
 
 ```rust
-#[reylo::sqlx::sql("select id, created_at from posts where created_at < datetime(:before) order by id")]
+#[reylo::sql("select id, created_at from posts where created_at < datetime(:before) order by id")]
 pub mod older_posts {}
 
 let before = jiff::Timestamp::now().to_string();
@@ -407,7 +407,7 @@ let created_at: jiff::civil::DateTime = posts[0].created_at;
 For a column sqlx fills from a chrono `DateTime<Utc>`, such as `2026-10-20T12:00:00+00:00`, pass `.to_rfc3339()`:
 
 ```rust
-#[reylo::sqlx::sql("select id, run_at from jobs where run_at <= :now::timestamptz order by id")]
+#[reylo::sql("select id, run_at from jobs where run_at <= :now::timestamptz order by id")]
 pub mod due_jobs {}
 
 let now = chrono::Utc::now().to_rfc3339();
@@ -463,7 +463,7 @@ alter table sessions add constraint id_is_bytes check (typeof(id) = 'blob');
 In Rust, Reylo's `uuid` feature reads the column as a `Uuid`, from its bytes or its text. With the check above, a parameter is one too:
 
 ```rust
-#[reylo::sqlx::sql("select id, user_name from sessions where id = :id")]
+#[reylo::sql("select id, user_name from sessions where id = :id")]
 pub mod get_session {}
 
 let id: uuid::Uuid = "019a6b2c-3d4e-7f80-9a1b-2c3d4e5f6071".parse()?;
@@ -487,7 +487,7 @@ SQLite has no boolean type, and a comparison returns 1 or 0. Reylo types every c
 ```ts
 import userFlags from "./lite_user_flags.sql";
 
-const rows = await db.run(userFlags);
+const rows = await sql.run(userFlags);
 //    ^? const rows: {
 //           id: Id<number, "main.users.id">;
 //           active: boolean;
@@ -534,7 +534,7 @@ SQLite has no JSON type and no JSON Schema check. A stored document is `TEXT`, t
 ```ts
 import orderSummaries from "./lite_order_summaries.sql";
 
-const rows = await db.run(orderSummaries);
+const rows = await sql.run(orderSummaries);
 //    ^? const rows: {
 //           name: string;
 //           summary: {
@@ -913,6 +913,8 @@ Most drivers give the extended code, such as `SQLITE_CONSTRAINT_UNIQUE`. The `sq
 Reylo narrows the error type when the query fires no trigger. A unique, not-null, or `STRICT` violation names only the tables and columns it writes. A `CHECK` isn't narrowed, since SQLite's catalog doesn't name it.
 
 ## Drivers
+
+Reylo's [client](https://reylo.dev/docs/typescript/client) for SQLite runs on `node:sqlite`, on Node and Bun. To use a client you already have, pass it to its adapter.
 
 Reylo decodes its query results itself. Your connection's settings don't affect Reylo's queries, or the reverse. The type check needs no driver. It reads your schema from the database file.
 

@@ -280,7 +280,7 @@ MySQL commits DDL before the history row is written to `__reylo_migrations`. If 
 
 Recover an interrupted deploy in two steps:
 
-1. If the migration held a change to something other than the schema, and it didn't run, run it with `reylo run --file`.
+1. If the migration held a change to something other than the schema, and it didn't run, run it with `reylo sql --file`.
 2. Run `reylo migrate history push`. It records the migration if its change landed, or clears it to run again.
 
 Statements in an executable comment, like `/*!50001 ... */`, run as written. Reylo checks each migration both with the comment's text and without it.

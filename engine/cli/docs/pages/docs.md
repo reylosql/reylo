@@ -211,18 +211,16 @@ You can use it like this:
 **TypeScript**:
 
 ```ts
-import postgres from "postgres";
-import { reylo } from "reylo/adapters/postgres";
+import { sql } from "reylo/postgres";
 import getAuthor from "./get_author.sql";
 
-const db = reylo(postgres(process.env.DATABASE_URL!));
-const author = await db.run(getAuthor, { id: 1 });
+const author = await sql.run(getAuthor, { id: 1 });
 ```
 
 **Rust**:
 
 ```rust
-#[reylo::sqlx::sql("
+#[reylo::sql("
     select u.id, u.name, count(p.id)::int as post_count
     from users u
     left join posts p on p.user_id = u.id
@@ -246,7 +244,7 @@ With no duplicate schema and no query-builder API to learn, your database stays 
 - 🎯 **Checked against your database** — a misspelled column is a compile error
 - 🤖 **Agent-friendly** — DRY code is more maintainable for agents
 - 🧩 **Postgres, MySQL, SQLite, ClickHouse (preview), and SQL Server (preview)** — Neon, PlanetScale, Cloudflare D1, Turso, and more
-- 🔌 **Your own driver** — `pg`, postgres.js, `mysql2`, `better-sqlite3`, `@clickhouse/client`, `mssql`, and [more](https://reylo.dev/docs/typescript/api#drivers) in TypeScript; sqlx in Rust for Postgres, MySQL, and SQLite
+- 🔌 **A client included, or your own** — `pg`, `mysql2`, `better-sqlite3`, `@clickhouse/client`, Drizzle, and [more](https://reylo.dev/docs/typescript/adapters) in TypeScript; sqlx in Rust for Postgres, MySQL, and SQLite
 
 Need schema migrations too? [Reylo Migrate](https://reylo.dev/docs/migrate) models your schema in `schema.sql`.
 

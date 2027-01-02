@@ -1,5 +1,5 @@
 {
-  "version": "0.13.0",
+  "version": "0.14.0",
   "groups": [
     {
       "label": "Reylo",
@@ -13,6 +13,11 @@
           "slug": "/docs/typescript",
           "title": "Usage with TypeScript",
           "file": "pages/docs/typescript.md"
+        },
+        {
+          "slug": "/docs/typescript/client",
+          "title": "Client",
+          "file": "pages/docs/typescript/client.md"
         },
         {
           "slug": "/docs/typescript/api",
@@ -33,6 +38,11 @@
           "slug": "/docs/typescript/dynamic-queries",
           "title": "Dynamic queries (preview)",
           "file": "pages/docs/typescript/dynamic-queries.md"
+        },
+        {
+          "slug": "/docs/typescript/adapters",
+          "title": "Adapters",
+          "file": "pages/docs/typescript/adapters.md"
         },
         {
           "slug": "/docs/typescript/codegen",

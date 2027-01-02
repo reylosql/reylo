@@ -83,7 +83,7 @@ In TypeScript, `.run()` returns the same value for a type on every driver. The e
 
 **Rust**
 
-In Rust, `#[reylo::sqlx::sql]` writes these types:
+In Rust, `#[reylo::sql]` writes these types:
 
 | SQL type | Rust |
 | --- | --- |
@@ -95,7 +95,7 @@ In Rust, `#[reylo::sqlx::sql]` writes these types:
 | `FLOAT`, `DOUBLE` | `f32`, `f64` |
 | `CHAR`, `VARCHAR`, `TEXT` | `String` |
 | `ENUM` | an enum the module holds |
-| `SET` | `String`, its labels joined by commas |
+| `SET` | a `Vec` of an enum the module holds |
 | `DATE` | `jiff::civil::Date`, `chrono::NaiveDate`, or `time::Date` |
 | `DATETIME` | `jiff::civil::DateTime`, `chrono::NaiveDateTime`, or `time::PrimitiveDateTime` |
 | `TIMESTAMP` | `jiff::Timestamp`, `chrono::DateTime<Utc>`, or `time::OffsetDateTime` |
@@ -250,7 +250,7 @@ where id = uuid_to_bin(:id)
 In Rust, Reylo can convert it for you. Turn on its `uuid` feature, and declare the parameter and the field as a `Uuid`:
 
 ```rust
-#[reylo::sqlx::sql("select id, user_name from sessions where id = :id")]
+#[reylo::sql("select id, user_name from sessions where id = :id")]
 pub mod get_session {
     pub struct Params { pub id: uuid::Uuid }
     pub struct Row { pub id: uuid::Uuid }
@@ -860,9 +860,11 @@ For an error's name in MySQL's own list, read `mysqlErrors[errno]`, imported fro
 
 ## Drivers
 
+Reylo's [client](https://reylo.dev/docs/typescript/client) for MySQL runs on `mysql2`. To use a client you already have, pass it to its adapter.
+
 Reylo decodes its query results itself. Your client's options don't affect Reylo's queries, or the reverse. The type check reads your schema over its own connection, whatever driver your app uses.
 
-MySQL drivers only check an [`AbortSignal`](https://reylo.dev/docs/typescript/api#cancellation) before sending. Running queries finish normally.
+An adapter only checks an [`AbortSignal`](https://reylo.dev/docs/typescript/api#cancellation) before sending. Running queries finish normally. Reylo's client also stops a running query.
 
 Each example below runs this query:
 
@@ -1056,6 +1058,10 @@ What Reylo can't type on MySQL, and what to do instead:
 | A `YEAR`, such as `year(d)`, that `coalesce`, `ifnull`, `if`, `case`, `greatest`, or `least` merges with a `TINYINT`. MySQL before 9.2 sends the result as a `TINYINT`, so 2026 arrives as -22. Reylo types it `tinyint`, as the server reports | Make the year a wider number first: `coalesce(year(d) + 0, ti)` |
 | A `UNION` column with a `YEAR` on one side and a `TINYINT` on another. MySQL before 9.2 stores it as a `TINYINT`, so 2026 becomes 127 | Make the year a wider number in its own `select`: `select y + 0 as v … union all select ti …` |
 | The labels of an `ENUM` or a `SET` read through an expression or a recursive `WITH` query. The same goes for an `ENUM` through a `UNION` with a side of another type, and a `SET` through any `UNION`. It's typed `string`, or `Set<string>` | Select the column itself where you need the union |
+| The labels of an `ENUM` or a `SET` where one holds an emoji or a `?`. MySQL's catalog writes both as `?`. The column is typed `string`, or `Set<string>`, and a `SET` parameter is a `string` | Pass a `SET`'s labels joined by commas, in the order its column declares them: `'a,b'`. In a migration Reylo Migrate writes, replace each `?` with the emoji by hand |
+| `in` with two or more `TIME` parameters, as in `opens in (:a, :b)`, on MySQL 8. It misses a matching row, and `not in` keeps it, when the column and the parameters have a different number of fraction digits | Cast each to the column's type: `opens in (:a::time, :b::time)`, or `::time(6)` for a `TIME(6)` |
+| A time between two indexed columns, as in `:now between starts_at and ends_at`. MySQL rounds it to each column's digits, so a row can match up to half a second early or late | Cast it: `:now::datetime(6) between starts_at and ends_at` |
+| A text or bytes parameter over 65,535 bytes that goes through a `union`, `distinct`, or `group by`. MySQL cuts it there without an error | Select it on its own |
 | Where in a query an error is. MySQL says so only for a syntax error, by the text after it | None. For any other error, the type check marks the whole query |
 | A quote (`` ` ``, `'`, or `"`) directly after a `-` or `/`, with a colon and a lowercase name in a later string or quoted name, as in ``select `price`-`discount` as `g:sale_price` from products``. The query is an error if it has a parameter. If it has none, Reylo reads the name as `g?` | Put a space around the operator: `` `price` - `discount` `` |
 | An `if` or a `case` that returns a `BIT` column is typed `unknown`. MySQL sends it as the column's bytes under a `DECIMAL` type, or as a number under a `BIT` one | Make the column a number first: `if(n > 0, enabled + 0, 0)` |

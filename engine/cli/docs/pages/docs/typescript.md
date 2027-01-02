@@ -7,12 +7,10 @@ Import `.sql` files as typed TypeScript modules, using TypeScript 7.1 [content m
 `main.ts`:
 
 ```ts
-import postgres from "postgres";
-import { reylo } from "reylo/adapters/postgres";
+import { sql } from "reylo/postgres";
 import getUser from "./get_user.sql";
 
-const db = reylo(postgres(process.env.DATABASE_URL!));
-const user = await db.run(getUser, { id: 1 });
+const user = await sql.run(getUser, { id: 1 });
 //    ^? const user: {
 //           id: Id<number, "public.users.id">;
 //           name: string;
@@ -54,7 +52,8 @@ Each setup has a complete, working example project to copy, whose README's "How 
 4. Point Reylo at the development database with DATABASE_URL, or with direct_url in .reylo.yaml: https://reylo.dev/docs/typescript#database
 5. Set up the editor the project uses, or VS Code's settings when nothing in the project names an editor: https://reylo.dev/docs/typescript#editors
    If the project lints with typescript-eslint, keep TypeScript 6 for it beside 7.1: https://reylo.dev/docs/typescript#linters
-6. Write a first query and run it with the project's own driver: https://reylo.dev/docs/typescript/api and https://reylo.dev/docs/typescript/api#drivers
+6. Write a first query and run it. On Postgres, MySQL and SQLite, use Reylo's client: https://reylo.dev/docs/typescript/client
+   Where the project already has a database client, or uses another database, wrap that client with its adapter instead of adding a second pool: https://reylo.dev/docs/typescript/adapters
    For more queries, from nested JSON to bulk inserts, see https://reylo.dev/docs/typescript/inference
 7. Run the typecheck script. The query's types come from the database; an error in a .sql file shows at its line and column.
 8. Install Reylo's agent skill, which gives later sessions its rules for writing queries: npx skills add https://github.com/reylosql/reylo/tree/release --skill reylo
@@ -486,9 +485,9 @@ SQL Server: get_user.sql:1:1 - error reylo6: Invalid column name 'nmae'.
 import getUser from "./get_user.sql";
 import listPosts from "./list_posts.sql";
 
-const user = await db.run(getUser, { id: "1" });
+const user = await sql.run(getUser, { id: "1" });
 
-const posts = await db.run(listPosts);
+const posts = await sql.run(listPosts);
 for (const post of posts) console.log(post.body);
 ```
 

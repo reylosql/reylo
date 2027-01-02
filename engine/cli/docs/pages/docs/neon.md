@@ -8,8 +8,8 @@ Neon is Postgres, so everything on the [Postgres](https://reylo.dev/docs/postgre
 | --- | --- |
 | Dialect | Postgres |
 | The type check reads | The direct connection string, through [`direct_url`](https://reylo.dev/docs/configuration#direct_url) |
-| Queries run on | `@neondatabase/serverless`, `pg`, postgres.js, or Drizzle Postgres, through the pooled connection string |
-| Transactions | On a `Pool`'s client over a WebSocket, not on `neon()` over HTTP |
+| Queries run on | Reylo's [client](https://reylo.dev/docs/typescript/client), or an [adapter](https://reylo.dev/docs/typescript/adapters) for Neon's own driver, `pg`, or Drizzle Postgres, through the pooled connection string |
+| Transactions | On Reylo's client, or on a `Pool` of Neon's own driver, not on `neon()` over HTTP |
 | Branches | Each has its own connection strings, so you can type against its schema |
 | Edge runtimes | Neon's driver, on [Next.js](https://reylo.dev/docs/nextjs)'s edge runtime and in [Cloudflare Workers](https://reylo.dev/docs/d1#setup) |
 
@@ -48,19 +48,17 @@ Why the direct connection:
 - Without this line, Reylo reads only `DATABASE_URL`. Neon's Vercel integration names the direct string `DATABASE_URL_UNPOOLED`.
 - Paste the string as Neon writes it, [TLS settings](https://reylo.dev/docs/configuration#direct_url) included.
 
-## Serverless driver
+## Queries
 
-To send each query over HTTP, pass `neon()` from `@neondatabase/serverless`:
+Reylo's client connects through the pooled connection string:
 
 `main.ts`:
 
 ```ts
-import { neon } from "@neondatabase/serverless";
-import { reylo } from "reylo/adapters/neon";
+import { sql } from "reylo/postgres";
 import getUser from "./get_user.sql";
 
-const db = reylo(neon(process.env.DATABASE_URL!));
-const user = await db.run(getUser, { id: 1 });
+const user = await sql.run(getUser, { id: 1 });
 //    ^? const user: {
 //           id: Id<number, "public.users.id">;
 //           name: string;
@@ -76,11 +74,28 @@ from users
 where id = :id
 ```
 
+On an edge runtime, which has no TCP, use Neon's serverless driver.
+
+## Serverless driver
+
+To send each query over HTTP, pass `neon()` from `@neondatabase/serverless`:
+
+`main.ts`:
+
+```ts
+import { neon } from "@neondatabase/serverless";
+import { reylo } from "reylo/adapters/neon";
+import getUser from "./get_user.sql";
+
+const db = reylo(neon(process.env.DATABASE_URL!));
+const user = await db.run(getUser, { id: 1 });
+```
+
 A `Pool` or `Client` from the same package connects over a WebSocket. Pass those to `reylo/adapters/pg`.
 
 ## Transactions
 
-Transactions need a connection, so pass a `Pool`:
+With the serverless driver, transactions need a connection. Pass a `Pool`:
 
 `main.ts`:
 
@@ -123,9 +138,9 @@ const [ada, grace] = await db.batch([
 ]);
 ```
 
-## TCP drivers
+## Your own driver
 
-Over TCP, use the pooled connection string. Make a `pg` pool, a postgres.js client, or a Drizzle Postgres pool, or in Rust an sqlx pool:
+To use a client you already have, pass a `pg` pool or a Drizzle Postgres pool, or in Rust an sqlx pool:
 
 **pg**:
 
@@ -135,17 +150,6 @@ import { reylo } from "reylo/adapters/pg";
 import getUser from "./get_user.sql";
 
 const db = reylo(new pg.Pool({ connectionString: process.env.DATABASE_URL! }));
-const user = await db.run(getUser, { id: 1 });
-```
-
-`postgres.js`:
-
-```ts
-import postgres from "postgres";
-import { reylo } from "reylo/adapters/postgres";
-import getUser from "./get_user.sql";
-
-const db = reylo(postgres(process.env.DATABASE_URL!));
 const user = await db.run(getUser, { id: 1 });
 ```
 
@@ -163,7 +167,7 @@ const user = await db.run(getUser, { id: 1 });
 **sqlx**:
 
 ```rust
-#[reylo::sqlx::sql("select id, name, email from users where id = :id")]
+#[reylo::sql("select id, name, email from users where id = :id")]
 pub mod get_user {}
 
 // sqlx with its "tls-rustls" feature: Neon requires TLS
@@ -174,7 +178,6 @@ let user = get_user::Query { id: 1 }.run(&db).await?;
 Each [driver](https://reylo.dev/docs/postgres#drivers) runs a transaction its own way:
 
 - `pg`: on a client checked out of the pool
-- postgres.js: in `db.begin()`
 - Drizzle Postgres: in `db.transaction()`
 - sqlx: in `db.begin()` ([Rust](https://reylo.dev/docs/rust#transactions))
 

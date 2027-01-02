@@ -1,76 +1,48 @@
 # Protocol (preview)
 
-> Reference for the reylo generate JSON-RPC 2.0 protocol, SchemaDescriptor format, and reylo analyze CLI output.
+> Reference for the JSON a script gets from reylo run, the SchemaDescriptor format, and reylo analyze CLI output.
 
-Reylo writes query analyses, database schemas, and generator requests as JSON, built on [Reylo Type Defs](https://reylo.dev/docs/typedefs).
+Reylo writes query analyses and database schemas as JSON, built on [Reylo Type Defs](https://reylo.dev/docs/typedefs).
 
-> **Preview.** This protocol is in preview. Fields may change between releases. The request's `version` field is Reylo's package version. It doesn't promise a stable descriptor shape. Statement descriptors, value types, and slots follow [Reylo Type Defs](https://reylo.dev/docs/typedefs#specification), an internal draft.
+> **Preview.** This protocol is in preview. Fields may change between releases. The `version` field is Reylo's package version. It doesn't promise a stable descriptor shape. Statement descriptors, value types, and slots follow [Reylo Type Defs](https://reylo.dev/docs/typedefs#specification), an internal draft.
 
-## `reylo generate` protocol
+## `reylo run` input
 
-A custom generator speaks JSON-RPC 2.0 over stdio, as NDJSON, one request per run. How a run works:
-
-- **Working directory.** A generator configured in `.reylo.yaml` runs in the project root. One passed as `-- <command>` runs in your current directory.
-- **Environment.** The generator inherits your resolved `.env` values, and `REYLO_PROJECT_ROOT`, the project root's absolute path.
-- **Streams.** The generator's `stderr` goes straight to your terminal. Its `stdout` is only for one JSON-RPC response line. Non-JSON text before that line fails the run. What happens to anything after it is undefined.
-- **One-shot exchange.** Reylo writes one JSON-RPC request line to `stdin`, then closes `stdin`. It reads one non-empty response line from `stdout`, closes `stdout`, and waits for exit code `0`.
-- **Built-in entries.** An entry whose command is `reylo generate:typescript` or `reylo generate:rust-sqlx` runs that command from the project root, with no request or response.
-
-CLI exit codes for `reylo generate`:
-
-| Exit code | Meaning |
-| --- | --- |
-| `0` | All selected generators succeeded |
-| `1` | Query diagnostics, file read errors, or a generator failure |
-| `2` | Config error, unknown generator name, unreachable database, or schema read error |
-
-### Request and response
-
-Reylo writes one NDJSON JSON-RPC 2.0 request line to `stdin`:
-
-```jsonc
-{"jsonrpc":"2.0","id":1,"method":"generate","params":{"version":"0.13.0","dialect":{"name":"postgres","version":"18.6"},"root":"/path/to/project","schema":{/* SchemaDescriptor */},"queries":[/* QueryEntry[] */]}}
-```
-
-The request's `params` payload has this shape:
+A script run by [`reylo run`](https://reylo.dev/docs/reylo/cli#reylo-run) reads one JSON object from stdin:
 
 ```ts
-export interface GenerateParams {
-  version: string; // Reylo version (e.g. "0.13.0"); same 0.minor pre-1.0, same major from 1.0
+export interface Analysis {
+  version: string; // Reylo version (e.g. "0.14.0")
   dialect: Dialect;
   root: string; // absolute path to project root
-  scoped?: true; // present when positional paths or globs filtered queries to a subset
+  scoped?: true; // present when paths before -- chose the queries
   schema: SchemaDescriptor; // always the full database schema
-  queries: QueryEntry[]; // sorted deterministically by normalized file path
+  queries: QueryEntry[]; // sorted by file path
 }
 ```
 
-When `scoped` is `true`, `queries` holds only the queries that matched. Leave the output for the others in place. Write your output files yourself, then print one JSON-RPC response line to `stdout`:
-
-```json
-{"jsonrpc":"2.0","id":1,"result":{"files":["src/zod.ts"],"warnings":[]}}
-```
-
-Both `files` and `warnings` are optional, and `"result": null` is valid too. A response with no `result` and no `error` object fails the run. To fail it yourself, return a JSON-RPC `error` with a `message` and an optional numeric `code`, or exit non-zero:
-
-```json
-{"jsonrpc":"2.0","id":1,"error":{"code":1,"message":"Unsupported custom type"}}
-```
-
-The `result` payload shape:
+In TypeScript, `definePlugin()` reads it for you:
 
 ```ts
-export interface GenerateResult {
-  files?: string[]; // display paths relative to the generator's working directory
-  warnings?: string[]; // non-fatal warnings, printed by reylo generate
-}
+import { definePlugin } from "reylo";
+
+definePlugin(({ schema, queries }) => {
+  console.log(`${schema.tables.length} tables, ${queries.length} queries`);
+});
 ```
 
-Paths in `result.files` are for display, relative to the generator's working directory. That's the project root for a configured generator, or your current directory for `-- <command>`.
+When `scoped` is `true`, `queries` holds only the queries that matched. A generator leaves its output for the others in place.
 
-### `QueryEntry` and parameter binding
+How a script runs:
 
-Each item in `params.queries` holds the analyzed [`StatementDescriptor`](https://reylo.dev/docs/protocol#statementdescriptor), its SQL split at the placeholders, and how your driver binds them:
+- **Working directory.** A script from `.reylo.yaml` runs in the project root. A command after `--` runs in your current directory.
+- **Environment.** It gets the variables from your `.env` files, and `REYLO_PROJECT_ROOT`, the project root's absolute path.
+- **Output.** Its stdout and stderr are your terminal's. Reylo reads neither.
+- **Exit code.** Reylo exits with the script's own code.
+
+## `QueryEntry` and parameter binding
+
+Each item in `queries` holds the analyzed [`StatementDescriptor`](https://reylo.dev/docs/protocol#statementdescriptor), its SQL split at the placeholders, and how your driver binds them:
 
 ```ts
 export interface QueryEntry {
@@ -79,6 +51,7 @@ export interface QueryEntry {
   descriptor: StatementDescriptor; // same shape as reylo analyze --format json
   text: QueryText;
   bind: QueryBind;
+  dynamic?: true; // MySQL only, when each call rewrites the insert's columns
   sql_mode?: MysqlSqlMode; // MySQL only, when quoting flags affect the query
 }
 
@@ -114,11 +87,13 @@ Interleave `text.strings` and `text.slots[i].token` to get `descriptor.sql`. Eac
 | SQL Server | `{ by: "name" }` | `"@p_1"` | `slot.key` holds `"p_1"` |
 | ClickHouse | `{ by: "name" }` | `"{id:Int64}"` | `slot.key` holds `"id"`, `slot.native_type` holds `"Int64"` |
 
+On MySQL, a `::row` or `::rows` insert with optional columns has `dynamic: true`. Reylo leaves out the columns a call leaves out, so its `text` and `bind` only fit a call that gives every column.
+
 Each number in `bind.order` is a 0-based index into `descriptor.params`. On Postgres, a repeated `$1` takes one bind entry. On MySQL and SQLite, a repeated `?` repeats that parameter's index in `bind.order`.
 
 ## `SchemaDescriptor`
 
-Every `reylo generate` request sends the full database schema in `params.schema`, even when `scoped` filters `queries`. Tables are sorted by `(schema, name)`. Migration history tables, such as `__reylo_migrations`, are left out.
+The `schema` field holds the full database schema, even when `scoped` filters `queries`. Tables are sorted by `(schema, name)`. Migration history tables, such as `__reylo_migrations`, are left out.
 
 The `default_schema` field is the connection's default namespace:
 
@@ -412,7 +387,7 @@ export interface Capabilities {
   transaction?: true;
   session?: true;
   external?: true;
-  reads?: { table: string; conditions: Condition[] }[]; // Postgres, from `reylo analyze`
+  reads?: { table: string; conditions: Condition[] }[]; // Postgres
 }
 
 export interface Condition {
@@ -435,22 +410,22 @@ Rules for `result`, `capabilities`, and `diagnostics`:
 
 - **Keys and sort order.** Both `result.unique` and `result.order` appear only when `result.cardinality` is `"many"`.
 - **Upper-bound effects.** Each table in `capabilities.tables` has its strongest access level. The field is `"unknown"` when a function or trigger hides which tables it uses. Boolean flags appear only when true.
-- **Reads.** On Postgres, `reylo analyze` adds `reads`. It lists each read of a table in the statement's plan, with the conditions every row of that read meets. It's empty when the plan reads no table. It's absent when no plan was read, `tables` is `"unknown"`, or a foreign key's action may change rows.
+- **Reads.** On Postgres, `reads` lists each read of a table in the statement's plan, with the conditions every row of that read meets. It's empty when the plan reads no table. It's absent when no plan was read, `tables` is `"unknown"`, or a foreign key's action may change rows.
 - **Diagnostic spans.** Offsets in `start` and `end` count UTF-16 code units in the original SQL file. A statement that fails to parse has no `kind`, and reports the error in `diagnostics`.
 
-## TypeScript helper
+## TypeScript types
 
-Import `defineGenerator()`, `runGenerator()`, and every interface above from `reylo/generator`:
+The `Analysis` type holds every shape above. Index into it for one:
 
 ```ts
-import {
-  defineGenerator,
-  runGenerator,
-  type GenerateParams,
-  type QueryEntry,
-  type SchemaDescriptor,
-  type StatementDescriptor,
-} from "reylo/generator";
+import type { Analysis } from "reylo";
+
+type Query = Analysis["queries"][number];
+type Table = Analysis["schema"]["tables"][number];
 ```
 
-Calling `defineGenerator()` reads the request from `stdin` and writes the response to `stdout`. It sends `console.log()` to `stderr`, so logs stay out of the response. Use `runGenerator()` to test [custom generators](https://reylo.dev/docs/codegen#custom-codegen) on in-memory streams.
+Each type also has a name in `reylo/generator`:
+
+```ts
+import type { QueryEntry, SchemaDescriptor, SchemaTable } from "reylo/generator";
+```
