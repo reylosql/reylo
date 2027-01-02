@@ -13,8 +13,9 @@
 //! each query's module names it as its own (`get_user::Mood`), so every query's value of it is one
 //! type.
 
-use crate::packages::{cargo_metadata, crate_options, package_dir, PackageOptions, TargetFeatures};
-use crate::{analysis, files, SharedEnum};
+use crate::packages::{crate_options, package_dir, PackageOptions, TargetFeatures};
+use reylo_engine::project::manifest::{self, cargo_metadata};
+use crate::{analysis, files, Driver, SharedEnum};
 use proc_macro2::{Span, TokenStream, TokenTree};
 use quote::quote;
 use reylo_engine_core::config::Project;
@@ -26,8 +27,26 @@ use std::path::{Path, PathBuf};
 pub use crate::packages::options_for;
 pub use crate::cache::{cacheable, forget_entry, matching, needs_recheck, newest_entry, rank, read_entry, write_entry};
 
+/// The command that writes a driver's modules.
+fn command(driver: Driver) -> &'static str {
+    match driver {
+        Driver::Sqlx => "reylo generate:rust-sqlx",
+        Driver::TokioPostgres => "reylo generate:rust-tokio-postgres",
+        Driver::Tiberius => "reylo generate:rust-tiberius",
+        Driver::Clickhouse => "reylo generate:rust-clickhouse",
+    }
+}
+
 /// The first line of every file the generator writes, which it looks for before it writes over one.
-const MARK: &str = "// Written by `reylo generate:rust-sqlx`";
+fn mark(driver: Driver) -> String {
+    format!("// Written by `{}`", command(driver))
+}
+
+/// Whether the generator wrote `text`, for any driver, so that a crate can move from one to another.
+fn ours(text: &str) -> bool {
+    [Driver::Sqlx, Driver::TokioPostgres, Driver::Tiberius, Driver::Clickhouse].into_iter().any(|driver| text.starts_with(&mark(driver))) || OLD_MARKS.iter().any(|mark| text.starts_with(mark))
+}
+
 /// The headers earlier versions wrote, still accepted when writing over a file.
 const OLD_MARKS: [&str; 2] = ["// Written by `reylo generate -g rust-sqlx`", "// Written by `reylo generate rust-sqlx`"];
 
@@ -38,6 +57,7 @@ pub struct Generator {
     out: Option<PathBuf>,
     url: Option<String>,
     build_script: bool,
+    driver: Driver,
 }
 
 /// What stopped a generation: every message, one per line, each naming its file.
@@ -85,6 +105,21 @@ pub struct Written {
 /// The modules of sqlx queries, as `#[reylo::sql]` writes them.
 pub fn rust_sqlx() -> Generator {
     Generator::default()
+}
+
+/// The modules of tokio-postgres queries, as `#[reylo::tokio_postgres::sql]` writes them.
+pub fn rust_tokio_postgres() -> Generator {
+    Generator { driver: Driver::TokioPostgres, ..Generator::default() }
+}
+
+/// The modules of tiberius queries, as `#[reylo::sql]` writes them.
+pub fn rust_tiberius() -> Generator {
+    Generator { driver: Driver::Tiberius, ..Generator::default() }
+}
+
+/// The modules of queries on the `clickhouse` crate, as `#[reylo::sql]` writes them.
+pub fn rust_clickhouse() -> Generator {
+    Generator { driver: Driver::Clickhouse, ..Generator::default() }
 }
 
 impl Generator {
@@ -171,7 +206,7 @@ impl Generator {
         let out = if self.build_script { out } else { files::normal(&base.join(out)) };
         let destination = (!self.build_script).then_some(out.as_path());
         for (name, file) in &named {
-            match module(file, &shown(&base, file), &base, &mut options, destination, self.url.as_deref()) {
+            match module(file, name, &shown(&base, file), &base, &mut options, destination, self.url.as_deref(), self.driver) {
                 Ok(generated) => modules.push(Module { file: (*file).clone(), name: name.clone(), tokens: generated.tokens, shared: generated.shared }),
                 Err(why) => {
                     unreachable |= why.unreachable;
@@ -186,7 +221,7 @@ impl Generator {
         if self.build_script {
             let out_dir = PathBuf::from(std::env::var("OUT_DIR").map_err(|_| Error::new("OUT_DIR is not set: reylo_build runs in a build script".into()))?);
             let out = out_dir.join(out);
-            let written = write(&out, &one_file(&modules, &inputs, &base, &out, true)?)?;
+            let written = write(&out, &one_file(&modules, &inputs, &base, &out, true, self.driver)?)?;
             for input in &inputs {
                 let dir = if files::is_glob(input) && !base.join(input).exists() { files::glob_root(input) } else { input.as_str() };
                 println!("cargo:rerun-if-changed={}", base.join(dir).display());
@@ -207,7 +242,7 @@ impl Generator {
             }
             return Ok(vec![written]);
         }
-        Ok(vec![write(&out, &one_file(&modules, &inputs, &base, &out, false)?)?])
+        Ok(vec![write(&out, &one_file(&modules, &inputs, &base, &out, false, self.driver)?)?])
     }
 }
 
@@ -229,9 +264,8 @@ fn default_inputs(cwd: &Path) -> Result<Vec<String>, Error> {
     let Some(manifest) = cwd.ancestors().map(|d| d.join("Cargo.toml")).find(|m| m.is_file()) else {
         return Err(Error::new("no Cargo.toml here or above: name the .sql files, the directories or a glob to read".into()));
     };
-    let text = std::fs::read_to_string(&manifest).unwrap_or_default();
     let dir = manifest.parent().unwrap_or(cwd);
-    if text.lines().any(|line| line.trim() == "[package]") {
+    if manifest::read(&manifest).is_some() {
         return Ok(vec![dir.join("src").to_string_lossy().into_owned()]);
     }
     let metadata = cargo_metadata(&manifest).ok_or_else(|| Error::new(format!("cannot read the members of the workspace {}: name the .sql files, the directories or a glob to read", manifest.display())))?;
@@ -253,8 +287,9 @@ fn default_inputs(cwd: &Path) -> Result<Vec<String>, Error> {
 /// One statement's module, or the messages that say why it cannot be written, each naming the
 /// file, and the line and column where the engine places it. Its Postgres enum types are the file's
 /// schema modules'.
-fn module(file: &Path, shown: &str, base: &Path, options: &mut BTreeMap<PathBuf, PackageOptions>, destination: Option<&Path>, url: Option<&str>) -> Result<crate::Generated, analysis::Unanalyzed> {
-    let sql = std::fs::read_to_string(file).map_err(|e| format!("{shown}: cannot read it: {e}"))?;
+fn module(file: &Path, name: &str, shown: &str, base: &Path, options: &mut BTreeMap<PathBuf, PackageOptions>, destination: Option<&Path>, url: Option<&str>, driver: Driver) -> Result<crate::Generated, analysis::Unanalyzed> {
+    // A line ends in LF, as `check` reads it, so that one module is written from every checkout.
+    let sql = std::fs::read_to_string(file).map_err(|e| format!("{shown}: cannot read it: {e}"))?.replace("\r\n", "\n");
     let project = analysis::project(project_dir(file), base).map_err(|message| format!("{shown}: {message}"))?;
     let (dialect, analysis) = analysis::analyze_in(&project, &sql, url).map_err(|why| analysis::Unanalyzed { message: format!("{shown}: {why}"), ..why })?;
     let package = package_dir(file);
@@ -263,7 +298,12 @@ fn module(file: &Path, shown: &str, base: &Path, options: &mut BTreeMap<PathBuf,
         return Err(diagnostics.iter().map(|d| diagnostic(shown, &sql, d)).collect::<Vec<_>>().join("\n").into());
     }
     let options = options.entry(package.clone()).or_insert_with(|| crate_options(&package));
-    options.for_target(&package, file, destination).module(dialect, &analysis, &project.config, true).map_err(|e| format!("{shown}: {e}").into())
+    // From a file that is committed, no path of this machine's.
+    let from = destination.map_or_else(|| file.to_string_lossy().into_owned(), |out| relative(&package_dir(out), file));
+    let written = destination.map_or_else(String::new, |out| relative(&package, out));
+    let place = [crate::packages::package_name(&package), written, format!("{driver:?}"), relative(&package, file), sql.clone()];
+    let queryable = crate::clauses::Queryable::new(name.to_string(), None, from, &place);
+    options.for_target(&package, file, destination).module(dialect, driver, &analysis, &project.config, Some(queryable), true).map_err(|e| format!("{shown}: {e}").into())
 }
 
 /// A file's stem as a module's name: its words in snake_case, written raw where that is a keyword
@@ -326,7 +366,7 @@ fn project_dir(file: &Path) -> &Path {
 /// One statement's module as `reylo analyze --format rust` prints it: the items its `.rs` file
 /// would hold, without the check that reads its `.sql` file, which a module printed has no path to.
 pub fn module_text(dialect: crate::Dialect, options: TargetFeatures, project: &Project, analysis: &Value) -> Result<String, String> {
-    let generated = options.module(dialect, analysis, project, false)?;
+    let generated = options.module(dialect, Driver::of(dialect).unwrap_or_default(), analysis, project, None, false)?;
     let mut file: syn::File = syn::parse2(generated.tokens).map_err(|e| format!("the generated module does not parse: {e}"))?;
     crate::readable::readable(&mut file);
     Ok(prettyplease::unparse(&file))
@@ -335,7 +375,7 @@ pub fn module_text(dialect: crate::Dialect, options: TargetFeatures, project: &P
 /// Every module in one file, at its top, then the `enums` module of each schema's enum types. A
 /// build script's file needs no check that each `.sql` file reads as it did, since Cargo runs the
 /// script again when one changes.
-fn one_file(modules: &[Module], inputs: &[String], base: &Path, out: &Path, build_script: bool) -> Result<String, Error> {
+fn one_file(modules: &[Module], inputs: &[String], base: &Path, out: &Path, build_script: bool, driver: Driver) -> Result<String, Error> {
     // Each Postgres enum type once, in its schema's module.
     let mut schemas: BTreeMap<String, BTreeMap<String, &SharedEnum>> = BTreeMap::new();
     for shared in modules.iter().flat_map(|m| &m.shared) {
@@ -353,8 +393,9 @@ fn one_file(modules: &[Module], inputs: &[String], base: &Path, out: &Path, buil
     for module in modules {
         let ident = syn::parse_str::<syn::Ident>(&module.name).map_err(|e| Error::new(e.to_string()))?;
         let tokens = enums_from_query(module.tokens.clone());
-        let check = if build_script { None } else { Some(check(&module.file, &relative(out.parent().unwrap_or(Path::new("")), &module.file))?) };
-        items.push(quote!(pub mod #ident { #check #tokens }));
+        let check = if build_script { None } else { Some(check(&module.file, &relative(out.parent().unwrap_or(Path::new("")), &module.file), driver)?) };
+        // A field has its column's or its parameter's own name, `createdAt` too.
+        items.push(quote!(#[allow(non_snake_case)] pub mod #ident { #check #tokens }));
     }
     let mut tokens = quote!(#(#items)*);
     if !schemas.is_empty() {
@@ -364,7 +405,7 @@ fn one_file(modules: &[Module], inputs: &[String], base: &Path, out: &Path, buil
             .map(|(schema, enums)| {
                 let ident = syn::parse_str::<syn::Ident>(schema).map_err(|e| Error::new(e.to_string()))?;
                 let definitions = enums.values().map(|e| &e.tokens);
-                Ok(quote!(#[doc = " The enum types of one database schema, which the queries' modules name."] pub mod #ident { #(#definitions)* }))
+                Ok(quote!(#[doc = " The enum types of one database schema, which the queries' modules name."] #[allow(non_snake_case)] pub mod #ident { #(#definitions)* }))
             })
             .collect::<Result<Vec<_>, Error>>()?;
         let spread = schemas.contains_key("public").then(|| quote!(#[allow(unused_imports)] pub use self::#enums::public::*;));
@@ -386,7 +427,7 @@ fn one_file(modules: &[Module], inputs: &[String], base: &Path, out: &Path, buil
             })
             .collect()
     };
-    let header = format!("{MARK} from {}: edit the queries and run it again, never this file.\n\n", from.join(", "));
+    let header = format!("{} from {}: edit the queries and run it again, never this file.\n\n", mark(driver), from.join(", "));
     format_file(header, tokens)
 }
 
@@ -412,11 +453,11 @@ fn enums_from_query(tokens: TokenStream) -> TokenStream {
 
 /// `const _: () = assert!(…)`: the crate fails to compile, saying why, once the `.sql` file at
 /// `include` (from the generated file) no longer reads as the text it was written from.
-fn check(file: &Path, include: &str) -> Result<TokenStream, Error> {
+fn check(file: &Path, include: &str, driver: Driver) -> Result<TokenStream, Error> {
     // Lines end in LF, whichever way the checkout writes them: `same_text` reads CRLF as LF.
     let sql = std::fs::read_to_string(file).map_err(|e| Error::new(format!("cannot read {}: {e}", file.display())))?.replace("\r\n", "\n");
     let name = file.file_name().map(|n| n.to_string_lossy().into_owned()).unwrap_or_default();
-    let message = format!("{name} changed after its module was written: run `reylo generate:rust-sqlx` again");
+    let message = format!("{name} changed after its module was written: run `{}` again", command(driver));
     Ok(quote! {
         const _: () = assert!(reylo::__private::same_text(include_str!(#include), #sql), #message);
     })
@@ -433,7 +474,7 @@ fn format_file(header: String, tokens: TokenStream) -> Result<String, Error> {
 fn write(path: &Path, text: &str) -> Result<Written, Error> {
     match std::fs::read_to_string(path) {
         Ok(old) if old == text => return Ok(Written { path: path.to_path_buf(), changed: false }),
-        Ok(old) if !old.starts_with(MARK) && !OLD_MARKS.iter().any(|mark| old.starts_with(mark)) => return Err(Error::new(format!("{} exists and reylo generate did not write it: move it, or rename the .sql file", path.display()))),
+        Ok(old) if !ours(&old) => return Err(Error::new(format!("{} exists and reylo generate did not write it: move it, or rename the .sql file", path.display()))),
         _ => {}
     }
     if let Some(dir) = path.parent() {
@@ -537,8 +578,8 @@ mod tests {
         let dir = std::env::temp_dir().join(format!("reylo-header-{}", std::process::id()));
         std::fs::create_dir_all(dir.join("src")).unwrap();
         std::fs::write(dir.join("Cargo.toml"), "").unwrap();
-        let header = |base: &Path, input: &str| one_file(&[], &[input.to_string()], base, &dir.join("src").join("queries.rs"), false).unwrap().lines().next().unwrap().to_string();
-        let from = |inputs: &str| format!("{MARK} from {inputs}: edit the queries and run it again, never this file.");
+        let header = |base: &Path, input: &str| one_file(&[], &[input.to_string()], base, &dir.join("src").join("queries.rs"), false, Driver::Sqlx).unwrap().lines().next().unwrap().to_string();
+        let from = |inputs: &str| format!("{} from {inputs}: edit the queries and run it again, never this file.", mark(Driver::Sqlx));
         // Wherever the command ran, so that it runs again from the crate's directory.
         assert_eq!(header(&dir.join("src"), "queries"), from("src/queries"));
         assert_eq!(header(&dir, "src/queries"), from("src/queries"));
@@ -560,9 +601,9 @@ mod tests {
         std::fs::create_dir_all(&dir).unwrap();
         let path = dir.join("get_user.rs");
         std::fs::write(&path, "fn main() {}\n").unwrap();
-        assert!(write(&path, &format!("{MARK} from get_user.sql\n")).unwrap_err().message.contains("reylo generate did not write it"));
+        assert!(write(&path, &format!("{} from get_user.sql\n", mark(Driver::Sqlx))).unwrap_err().message.contains("reylo generate did not write it"));
         std::fs::remove_file(&path).unwrap();
-        let text = format!("{MARK} from get_user.sql\n");
+        let text = format!("{} from get_user.sql\n", mark(Driver::Sqlx));
         assert_eq!(write(&path, &text).unwrap().changed, true);
         assert_eq!(write(&path, &text).unwrap().changed, false);
         // A file an earlier version wrote, under either of its headers, is still overwritten cleanly.

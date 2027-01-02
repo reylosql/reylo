@@ -1,6 +1,7 @@
 //! The demo's statements, run. Each `let` names the type the macro gave, so building this crate is
 //! the check; running it shows the rows.
 
+mod filters;
 mod json;
 mod queries;
 
@@ -133,6 +134,7 @@ async fn main() -> Result<(), sqlx::Error> {
     let pool = sqlx::PgPool::connect(&url).await?;
     inline(&pool).await?;
     json::held(&pool).await;
+    filters::run(&pool).await?;
 
     let rows = names_and_titles::Query.run(&pool).await?;
     let title: &Option<String> = &rows[rows.len() - 1].title;

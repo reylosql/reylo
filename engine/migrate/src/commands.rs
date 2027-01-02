@@ -382,14 +382,32 @@ fn pg_run_lock(l: &str) -> String {
     )
 }
 
+/// Releases the run's lock on Postgres, only where this session holds it: another's, or none, would have
+/// the server warn.
+fn pg_unlock() -> String {
+    format!("select pg_advisory_unlock({PG_RUN_LOCK}) from pg_locks l where l.pid = pg_backend_pid() and {}", pg_run_lock("l"))
+}
+
+/// What puts a Postgres session back from a run cut off anywhere in it, for a host with no turn left to wait
+/// on any of it: out of a transaction, with the settings a read of the catalog pins as `back` sets them,
+/// which [`pg_settings`] read before the run, and without the lock. Each is sent alone, since a rollback in
+/// one message with the others would undo them.
+pub fn pg_release(back: &str) -> [String; 3] {
+    ["rollback".to_string(), back.to_string(), pg_unlock()]
+}
+
+/// A value for a query a host makes before a run: the statement [`pg_release`] sets its session back with.
+pub fn pg_settings() -> String {
+    crate::catalog::pinned_back()
+}
+
 /// Releases the lock [`lock`] took on a connection that stays open after the run.
 async fn unlock(db: &mut Db) -> Result<(), Error> {
     if db.is_dsql() {
         return Ok(());
     }
     match db.dialect() {
-        // Only where this session holds it: another's, or none, would have the server warn.
-        Dialect::Postgres => db.exec(&format!("select pg_advisory_unlock({PG_RUN_LOCK}) from pg_locks l where l.pid = pg_backend_pid() and {}", pg_run_lock("l"))).await,
+        Dialect::Postgres => db.exec(&pg_unlock()).await,
         Dialect::Mysql => db.exec("do release_lock(concat('reylo_migrate_', left(sha2(coalesce(database(), ''), 256), 32)))").await,
         Dialect::Sqlserver => db.exec("exec sp_releaseapplock @Resource = N'reylo_migrate', @LockOwner = 'Session'").await,
         // The file's lock is released with the file, which the run dropped.

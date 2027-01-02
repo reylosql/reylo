@@ -36,8 +36,11 @@ use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::quote;
 use reylo_engine::project::embedded;
+use reylo_engine::project::manifest::{self, Driver};
 use std::path::PathBuf;
 
+#[cfg(feature = "query")]
+mod list;
 #[cfg(feature = "query")]
 mod query;
 
@@ -49,14 +52,50 @@ mod query;
 #[cfg(feature = "query")]
 #[proc_macro]
 pub fn query(input: TokenStream) -> TokenStream {
-    query::inline(input)
+    query::inline(input, None)
+}
+
+/// `reylo::query!`, run on sqlx: `reylo::sqlx::query!`.
+#[cfg(all(feature = "query", feature = "sqlx"))]
+#[proc_macro]
+pub fn query_sqlx(input: TokenStream) -> TokenStream {
+    query::inline(input, Some(reylo_build::Driver::Sqlx))
+}
+
+/// `#[reylo::sql]`, run on sqlx: `#[reylo::sqlx::sql]`.
+#[cfg(all(feature = "query", feature = "sqlx"))]
+#[proc_macro_attribute]
+pub fn sql_sqlx(attr: TokenStream, item: TokenStream) -> TokenStream {
+    query::module(attr, item, Some(reylo_build::Driver::Sqlx))
+}
+
+/// `reylo::query!`, run on tokio-postgres: `reylo::tokio_postgres::query!`.
+#[cfg(all(feature = "query", feature = "tokio_postgres"))]
+#[proc_macro]
+pub fn query_tokio_postgres(input: TokenStream) -> TokenStream {
+    query::inline(input, Some(reylo_build::Driver::TokioPostgres))
+}
+
+/// `#[reylo::sql]`, run on tokio-postgres: `#[reylo::tokio_postgres::sql]`.
+#[cfg(all(feature = "query", feature = "tokio_postgres"))]
+#[proc_macro_attribute]
+pub fn sql_tokio_postgres(attr: TokenStream, item: TokenStream) -> TokenStream {
+    query::module(attr, item, Some(reylo_build::Driver::TokioPostgres))
 }
 
 /// A statement, typed by the database at compile time: `#[reylo::sql("select …")] pub mod get_user {}`.
 #[cfg(feature = "query")]
 #[proc_macro_attribute]
 pub fn sql(attr: TokenStream, item: TokenStream) -> TokenStream {
-    query::module(attr, item)
+    query::module(attr, item, None)
+}
+
+/// What the `query!`, `filter!` and `order_by!` of a query's own module expand to.
+#[cfg(feature = "query")]
+#[doc(hidden)]
+#[proc_macro]
+pub fn list(input: TokenStream) -> TokenStream {
+    list::expand(input)
 }
 
 /// The project's migrations, its lock and its `schema.sql`, compiled into the crate:
@@ -66,13 +105,54 @@ pub fn sql(attr: TokenStream, item: TokenStream) -> TokenStream {
 /// a migration. Cargo watches no directory for a macro, so a file added where no lock lists the
 /// migrations, or a lock or `schema.sql` made after the build, needs the build script line the
 /// docs give (`cargo:rerun-if-changed=reylo/migrations`).
+///
+/// It runs on the driver the crate depends on, and on sqlx where it has several: on another of them by its
+/// own name, as `reylo::tokio_postgres::migrate!()`.
 #[proc_macro]
 pub fn migrate(input: TokenStream) -> TokenStream {
-    if !input.is_empty() {
-        let input = TokenStream2::from(input);
-        return syn::Error::new_spanned(input, "reylo::migrate!() takes nothing: it reads the migrations of the project's reylo/ directory, or of the one .reylo.yaml's `dir` names").to_compile_error().into();
+    match migrates_on() {
+        Ok((Driver::Sqlx, manifests)) => migrations(input, manifests, quote!(::reylo::migrate::Migrator)),
+        Ok((Driver::TokioPostgres, manifests)) => migrations(input, manifests, quote!(::reylo::tokio_postgres::Migrator)),
+        Ok((Driver::Tiberius, manifests)) => migrations(input, manifests, quote!(::reylo::tiberius::Migrator)),
+        // Which Reylo Migrate runs none on.
+        Ok((Driver::Clickhouse, _)) => unreachable!("no migrations run on the clickhouse crate"),
+        Err(e) => e.to_compile_error().into(),
     }
-    migrations().unwrap_or_else(|e| e.to_compile_error()).into()
+}
+
+/// The driver `reylo::migrate!()` runs on, and the manifests that say so.
+fn migrates_on() -> syn::Result<(Driver, Vec<PathBuf>)> {
+    let on = [(cfg!(feature = "sqlx"), Driver::Sqlx), (cfg!(feature = "tokio_postgres"), Driver::TokioPostgres), (cfg!(feature = "tiberius"), Driver::Tiberius)];
+    let on: Vec<Driver> = on.into_iter().filter(|(on, _)| *on).map(|(_, driver)| driver).collect();
+    if let [driver] = on[..] {
+        return Ok((driver, Vec::new()));
+    }
+    // Cargo builds one `reylo` for every crate in the build, so this crate's own manifest says which is its.
+    let krate = PathBuf::from(std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default());
+    let span = proc_macro2::Span::call_site();
+    let read = manifest::read(&manifest::compiled(&krate));
+    let drivers = read.as_ref().map(|(own, _)| manifest::Drivers::of(own));
+    let driver = drivers.as_ref().and_then(|drivers| drivers.only(&krate, span.unwrap().local_file().as_deref(), &on));
+    let manifests = read.map(|(_, manifests)| manifests).unwrap_or_default();
+    match driver {
+        Some(driver) => Ok((driver, manifests)),
+        None if on.contains(&Driver::Sqlx) && drivers.is_none_or(|drivers| drivers.may(Driver::Sqlx)) => Ok((Driver::Sqlx, manifests)),
+        None => Err(syn::Error::new(span, "this crate has tokio-postgres and tiberius: name the one its migrations run on, reylo::tokio_postgres::migrate!() or reylo::tiberius::migrate!()")),
+    }
+}
+
+/// `reylo::migrate!()`, run on tokio-postgres: `reylo::tokio_postgres::migrate!().run(&mut client)`.
+#[cfg(feature = "tokio_postgres")]
+#[proc_macro]
+pub fn migrate_tokio_postgres(input: TokenStream) -> TokenStream {
+    migrations(input, Vec::new(), quote!(::reylo::tokio_postgres::Migrator))
+}
+
+/// `reylo::migrate!()`, run on tiberius: `reylo::tiberius::migrate!().run(&mut client)`.
+#[cfg(feature = "tiberius")]
+#[proc_macro]
+pub fn migrate_tiberius(input: TokenStream) -> TokenStream {
+    migrations(input, Vec::new(), quote!(::reylo::tiberius::Migrator))
 }
 
 /// The crate's directory, and the folder of the source file that holds the code at `span`, its links
@@ -91,7 +171,15 @@ fn watched(files: impl IntoIterator<Item = PathBuf>) -> TokenStream2 {
     quote!(#(const _: fn() = || { let _ = ::core::include_bytes!(#files); };)*)
 }
 
-fn migrations() -> syn::Result<TokenStream2> {
+fn migrations(input: TokenStream, manifests: Vec<PathBuf>, migrator: TokenStream2) -> TokenStream {
+    if !input.is_empty() {
+        let input = TokenStream2::from(input);
+        return syn::Error::new_spanned(input, "reylo's migrate!() takes nothing: it reads the migrations of the project's reylo/ directory, or of the one .reylo.yaml's `dir` names").to_compile_error().into();
+    }
+    embed(manifests, migrator).unwrap_or_else(|e| e.to_compile_error()).into()
+}
+
+fn embed(manifests: Vec<PathBuf>, migrator: TokenStream2) -> syn::Result<TokenStream2> {
     let span = proc_macro2::Span::call_site();
     let (krate, folder) = folder(span)?;
     let project = embedded::code_dir(&krate, &folder, &std::env::vars().collect());
@@ -136,10 +224,10 @@ fn migrations() -> syn::Result<TokenStream2> {
     };
     // Compile in the exclusions alone: the project file can hold a database password.
     let (exclude, settings) = embedded::exclude(&project).map_err(|e| syn::Error::new(span, e))?;
-    let settings = watched(settings);
+    let read = watched(settings.into_iter().chain(manifests));
     Ok(quote!({
-        #settings
-        ::reylo::migrate::Migrator::__new(#shown, &[#(#files),*], #lock, #schema, #exclude)
+        #read
+        #migrator::__new(#shown, &[#(#files),*], #lock, #schema, #exclude)
     }))
 }
 

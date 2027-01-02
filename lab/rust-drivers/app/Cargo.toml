@@ -1,0 +1,19 @@
+# A small app of 40 queries, built on each driver, for the time it takes to build.
+[package]
+name = "app"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+on_sqlx = ["reylo/sqlx_0_9", "dep:sqlx"]
+on_tokio = ["reylo/tokio_postgres_0_7", "dep:tokio-postgres"]
+# sqlx's queries, in a build another crate turned tokio-postgres on in.
+both = ["on_sqlx", "reylo/tokio_postgres_0_7"]
+
+[dependencies]
+reylo = { path = "../../../rust/reylo", default-features = false, features = ["macros", "postgres"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio", "json"], optional = true }
+tokio-postgres = { version = "0.7.19", optional = true }
+serde_json = "1"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }

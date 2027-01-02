@@ -59,7 +59,7 @@ export type Statement<D extends Dialect = any> = {
   readonly key?: readonly string[] | undefined;
   readonly ordered?: 1 | undefined;
   /** What about the statement a query around it would undo or could not take, which clauses refuse (src/clauses-core.ts). */
-  readonly outer?: { readonly order?: true; readonly limit?: true; readonly lock?: true; readonly writes?: true; readonly end?: number } | undefined;
+  readonly outer?: { readonly order?: true; readonly picks?: true; readonly limit?: true; readonly lock?: true; readonly writes?: true; readonly end?: number; readonly with?: number } | undefined;
   /** Each placeholder's place in `sql`, for a driver that takes the statement in pieces or its values in the text. */
   readonly marks?: Marks | undefined;
   /** How the MySQL session the statement was built on reads strings, for a driver that writes values into the text. */

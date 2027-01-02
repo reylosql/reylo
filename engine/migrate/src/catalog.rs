@@ -1274,6 +1274,12 @@ const PINNED: [(&str, &str); 7] = [
     ("standard_conforming_strings", "on"),
 ];
 
+/// A value of a Postgres query: the statement that sets the pinned settings to what they are now.
+pub(crate) fn pinned_back() -> String {
+    let names = PINNED.map(|(name, _)| literal(name)).join(", ");
+    format!("(select 'select ' || string_agg(format('set_config(%L, %L, false)', name, current_setting(name)), ', ') from unnest(array[{names}]) as name)")
+}
+
 /// Whether the cast `alias` (a `pg_cast` row) is one a user made: its oid is past Postgres's pinned
 /// ones. Aurora DSQL numbers its built-in casts from 20000 and refuses `create cast`, so none is
 /// there (and it compares oids as signed numbers, so no bound above 2^31 tells them apart).

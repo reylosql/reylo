@@ -23,6 +23,14 @@ pub mod list_posts {}
 ")]
 pub mod create_post {}
 
+/// Filtered, sorted and paged as it runs, by `search` in main.rs.
+#[reylo::sql("
+    select p.id, p.title, u.name as author
+    from posts p
+    join users u on u.id = p.user_id
+")]
+pub mod posts {}
+
 #[cfg(test)]
 mod tests {
     use super::{create_post, get_user, list_posts};

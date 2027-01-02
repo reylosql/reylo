@@ -1,0 +1,38 @@
+# What a read costs on each driver, and what an app that uses it costs to build. A workspace of its
+# own, so that each program is built with one driver's features: `./run.sh` runs all of it.
+[workspace]
+members = [".", "app"]
+resolver = "2"
+
+[package]
+name = "rust-drivers"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+[features]
+on_sqlx = ["reylo/sqlx_0_9", "dep:sqlx"]
+on_tokio = ["reylo/tokio_postgres_0_7", "dep:tokio-postgres", "dep:deadpool-postgres"]
+
+[[bin]]
+name = "on_sqlx"
+required-features = ["on_sqlx"]
+
+[[bin]]
+name = "on_tokio"
+required-features = ["on_tokio"]
+
+[[bin]]
+name = "dropped"
+required-features = ["on_sqlx", "on_tokio"]
+
+[dependencies]
+reylo = { path = "../../rust/reylo", default-features = false, features = ["macros", "postgres"] }
+sqlx = { version = "0.9.1", default-features = false, features = ["postgres", "runtime-tokio", "json"], optional = true }
+tokio-postgres = { version = "0.7.19", optional = true }
+deadpool-postgres = { version = "0.14", features = ["rt_tokio_1"], optional = true }
+futures-util = { version = "0.3", default-features = false, features = ["std", "async-await-macro"] }
+tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+
+[profile.release]
+debug = false

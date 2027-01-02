@@ -4,8 +4,6 @@
 //! error. So a decimal and a text are refused, and a time is cut to the digits the type keeps, never rounded up
 //! to a later one.
 
-use crate::sqlx;
-use crate::__private::ArgumentBuffer;
 use crate::json::entries;
 use serde_json::value::RawValue;
 use std::borrow::Cow;
@@ -33,7 +31,7 @@ pub enum Limit {
 /// A value of a type whose limits a statement can write.
 #[doc(hidden)]
 pub trait Fit: Sized {
-    /// The type it is sent as: its own, or sqlx's for a value of jiff's.
+    /// The type it is sent as: its own, or the one a value of jiff's converts to.
     type Sent;
     /// The value within `limit`, or what the type keeps that this one is past.
     fn fit(self, limit: Limit) -> Result<Self::Sent, String>;
@@ -69,33 +67,40 @@ pub fn fit_param<T: Fit>(name: &str, limit: Limit, value: T) -> Fitted<T::Sent> 
     Fitted(value.fit(limit).map_err(|why| format!("the parameter {name} {why}")))
 }
 
-impl<DB: sqlx::Database, T: sqlx::Type<DB>> sqlx::Type<DB> for Fitted<T> {
-    fn type_info() -> DB::TypeInfo {
-        T::type_info()
-    }
+#[cfg(feature = "_sqlx")]
+mod on_sqlx {
+    use super::Fitted;
+    use crate::sqlx;
+    use crate::__private::ArgumentBuffer;
 
-    fn compatible(ty: &DB::TypeInfo) -> bool {
-        T::compatible(ty)
-    }
-}
+    impl<DB: sqlx::Database, T: sqlx::Type<DB>> sqlx::Type<DB> for Fitted<T> {
+        fn type_info() -> DB::TypeInfo {
+            T::type_info()
+        }
 
-impl<'q, DB: sqlx::Database, T: sqlx::Encode<'q, DB>> sqlx::Encode<'q, DB> for Fitted<T> {
-    fn encode_by_ref(&self, buf: &mut ArgumentBuffer<'q, DB>) -> Result<sqlx::encode::IsNull, sqlx::error::BoxDynError> {
-        match &self.0 {
-            Ok(value) => value.encode_by_ref(buf),
-            Err(why) => Err(why.clone().into()),
+        fn compatible(ty: &DB::TypeInfo) -> bool {
+            T::compatible(ty)
         }
     }
 
-    fn produces(&self) -> Option<DB::TypeInfo> {
-        self.0.as_ref().ok().and_then(|value| value.produces())
+    impl<'q, DB: sqlx::Database, T: sqlx::Encode<'q, DB>> sqlx::Encode<'q, DB> for Fitted<T> {
+        fn encode_by_ref(&self, buf: &mut ArgumentBuffer<'q, DB>) -> Result<sqlx::encode::IsNull, sqlx::error::BoxDynError> {
+            match &self.0 {
+                Ok(value) => value.encode_by_ref(buf),
+                Err(why) => Err(why.clone().into()),
+            }
+        }
+
+        fn produces(&self) -> Option<DB::TypeInfo> {
+            self.0.as_ref().ok().and_then(|value| value.produces())
+        }
     }
 }
 
 /// Refuses the decimal `text` where a type of `precision` digits, `scale` of them after the point, would
 /// round it or can't hold it, and text whose digits it can't count. `NaN` and the infinities are the database's
 /// to take.
-fn digits(text: &str, precision: u32, scale: i32) -> Result<(), String> {
+pub(crate) fn digits(text: &str, precision: u32, scale: i32) -> Result<(), String> {
     let unsigned = text.trim_start_matches(['+', '-']);
     let (number, exponent) = unsigned.split_once(['e', 'E']).unwrap_or((unsigned, "0"));
     let (whole, fraction) = number.split_once('.').unwrap_or((number, ""));
@@ -227,7 +232,7 @@ mod with_time {
     fits!(OffsetDateTime, |v, digits| v.replace_nanosecond(cut(v.nanosecond(), digits)).map_err(|e| e.to_string()));
 }
 
-/// jiff's values, each sent as the value of sqlx's it converts to.
+/// jiff's values, each sent as the value it converts to.
 #[cfg(feature = "jiff")]
 mod with_jiff {
     use super::{Fit, Limit};
@@ -248,7 +253,9 @@ mod with_jiff {
 
     fits_via_time!(::jiff::civil::Time, ::jiff::civil::DateTime, ::jiff::Timestamp);
     #[cfg(feature = "postgres")]
-    fits_via_time!(::jiff::Span, crate::sqlx::postgres::types::PgTimeTz<::jiff::civil::Time, ::jiff::tz::Offset>);
+    fits_via_time!(::jiff::Span, crate::pg_types::PgTimeTz<::jiff::civil::Time, ::jiff::tz::Offset>);
+    #[cfg(all(feature = "postgres", feature = "_sqlx"))]
+    fits_via_time!(crate::sqlx::postgres::types::PgTimeTz<::jiff::civil::Time, ::jiff::tz::Offset>);
     #[cfg(feature = "mysql")]
     fits_via_time!(::jiff::SignedDuration);
 
@@ -263,57 +270,71 @@ mod with_jiff {
 #[cfg(feature = "postgres")]
 mod with_postgres {
     use super::{Fit, Limit};
-    use crate::sqlx::postgres::types::{PgInterval, PgRange};
     use std::ops::Bound;
 
-    impl Fit for PgInterval {
-        type Sent = Self;
-        fn fit(self, limit: Limit) -> Result<Self, String> {
-            // The two that stand for the infinities, which have no fraction to cut.
-            let infinite = [(i32::MAX, i32::MAX, i64::MAX), (i32::MIN, i32::MIN, i64::MIN)].contains(&(self.months, self.days, self.microseconds));
-            Ok(match limit {
-                Limit::Fraction(digits) if !infinite => PgInterval { microseconds: self.microseconds - self.microseconds % 10i64.pow(6 - digits.min(6)), ..self },
-                _ => self,
-            })
-        }
-    }
+    /// The types of `$types`, which has the fields of [`crate::pg_types`]'s.
+    macro_rules! pg_values {
+        ($driver:ident, $($types:tt)*) => {
+            mod $driver {
+                use super::{Bound, Fit, Limit};
+                use $($types)*::{PgInterval, PgRange};
+                #[cfg(any(feature = "chrono", feature = "_time"))]
+                use $($types)*::PgTimeTz;
 
-    #[cfg(any(feature = "chrono", feature = "_time"))]
-    macro_rules! fits_by_its_time {
-        ($time:ty, $offset:ty) => {
-            impl Fit for crate::sqlx::postgres::types::PgTimeTz<$time, $offset> {
-                type Sent = Self;
-                fn fit(self, limit: Limit) -> Result<Self, String> {
-                    Ok(Self { time: self.time.fit(limit)?, offset: self.offset })
+                impl Fit for PgInterval {
+                    type Sent = Self;
+                    fn fit(self, limit: Limit) -> Result<Self, String> {
+                        // The two that stand for the infinities, which have no fraction to cut.
+                        let infinite = [(i32::MAX, i32::MAX, i64::MAX), (i32::MIN, i32::MIN, i64::MIN)].contains(&(self.months, self.days, self.microseconds));
+                        Ok(match limit {
+                            Limit::Fraction(digits) if !infinite => PgInterval { microseconds: self.microseconds - self.microseconds % 10i64.pow(6 - digits.min(6)), ..self },
+                            _ => self,
+                        })
+                    }
+                }
+
+                #[cfg(feature = "chrono")]
+                impl Fit for PgTimeTz<::chrono::NaiveTime, ::chrono::FixedOffset> {
+                    type Sent = Self;
+                    fn fit(self, limit: Limit) -> Result<Self, String> {
+                        Ok(Self { time: self.time.fit(limit)?, offset: self.offset })
+                    }
+                }
+
+                #[cfg(feature = "_time")]
+                impl Fit for PgTimeTz<::time::Time, ::time::UtcOffset> {
+                    type Sent = Self;
+                    fn fit(self, limit: Limit) -> Result<Self, String> {
+                        Ok(Self { time: self.time.fit(limit)?, offset: self.offset })
+                    }
+                }
+
+                impl<T: Fit> Fit for PgRange<T> {
+                    type Sent = PgRange<T::Sent>;
+                    fn fit(self, limit: Limit) -> Result<Self::Sent, String> {
+                        let bound = |bound| {
+                            Ok::<_, String>(match bound {
+                                Bound::Included(v) => Bound::Included(T::fit(v, limit)?),
+                                Bound::Excluded(v) => Bound::Excluded(T::fit(v, limit)?),
+                                Bound::Unbounded => Bound::Unbounded,
+                            })
+                        };
+                        Ok(PgRange { start: bound(self.start)?, end: bound(self.end)? })
+                    }
                 }
             }
         };
     }
-    #[cfg(feature = "chrono")]
-    fits_by_its_time!(::chrono::NaiveTime, ::chrono::FixedOffset);
-    #[cfg(feature = "_time")]
-    fits_by_its_time!(::time::Time, ::time::UtcOffset);
-
-    impl<T: Fit> Fit for PgRange<T> {
-        type Sent = PgRange<T::Sent>;
-        fn fit(self, limit: Limit) -> Result<Self::Sent, String> {
-            let bound = |bound| {
-                Ok::<_, String>(match bound {
-                    Bound::Included(v) => Bound::Included(T::fit(v, limit)?),
-                    Bound::Excluded(v) => Bound::Excluded(T::fit(v, limit)?),
-                    Bound::Unbounded => Bound::Unbounded,
-                })
-            };
-            Ok(PgRange { start: bound(self.start)?, end: bound(self.end)? })
-        }
-    }
+    #[cfg(feature = "_sqlx")]
+    pg_values!(of_sqlx, crate::sqlx::postgres::types);
+    pg_values!(of_reylo, crate::pg_types);
 }
 
 #[cfg(feature = "mysql")]
-impl Fit for sqlx::mysql::types::MySqlTime {
+impl Fit for crate::sqlx::mysql::types::MySqlTime {
     type Sent = Self;
     fn fit(self, limit: Limit) -> Result<Self, String> {
-        use sqlx::mysql::types::{MySqlTime, MySqlTimeError};
+        use crate::sqlx::mysql::types::{MySqlTime, MySqlTimeError};
         let Limit::Fraction(digits) = limit else { return Ok(self) };
         let microseconds = self.microseconds() - self.microseconds() % 10u32.pow(6 - digits.min(6));
         match MySqlTime::new(self.sign(), self.hours(), self.minutes(), self.seconds(), microseconds) {
@@ -526,12 +547,12 @@ mod tests {
     #[cfg(feature = "postgres")]
     #[test]
     fn an_interval_is_cut_toward_zero_and_an_infinite_one_is_left() {
-        use crate::sqlx::postgres::types::PgInterval;
+        use crate::pg_types::PgInterval;
         let of = |microseconds| PgInterval { months: 1, days: -1, microseconds };
         assert_eq!(of(1_999_600).fit(Limit::Fraction(3)), Ok(of(1_999_000)));
         assert_eq!(of(-1_999_600).fit(Limit::Fraction(0)), Ok(of(-1_000_000)));
         let infinity = PgInterval { months: i32::MAX, days: i32::MAX, microseconds: i64::MAX };
-        assert_eq!(infinity.clone().fit(Limit::Fraction(0)), Ok(infinity));
+        assert_eq!(infinity.fit(Limit::Fraction(0)), Ok(infinity));
     }
 
     #[cfg(feature = "mysql")]

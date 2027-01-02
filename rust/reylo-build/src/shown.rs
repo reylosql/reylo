@@ -4,13 +4,13 @@
 //! example) and the docs site's /play (its WebAssembly component, engine/wasip2) both print them
 //! here.
 
-use crate::{Dates, Decimals, Dialect, Options};
+use crate::{Dates, Decimals, Dialect, Driver, Options};
 use proc_macro2::Span;
 use quote::ToTokens;
 use serde_json::Value;
 
 /// Base sqlx options. The docs and playground also enable jiff, as in the install example.
-pub const OPTIONS: Options = Options { dates: Some(Dates::Chrono), uuid: true, decimals: Some(Decimals::RustDecimal), pgvector: false, networks: None, mac_address: false, bit_vec: false, sqlx_0_8: false };
+pub const OPTIONS: Options = Options { dates: Some(Dates::Chrono), uuid: true, decimals: Some(Decimals::RustDecimal), pgvector: false, networks: None, mac_address: false, bit_vec: false, sqlx_0_8: false, driver: Driver::Sqlx };
 
 /// A statement's parameters, `Query { id: i32 }`, and what `.run()` returns, each followed by the
 /// items it names.
@@ -21,10 +21,11 @@ pub struct Shown {
 }
 
 /// The Rust types of a statement of `dialect`, from its analysis (the engine's `Analysis`, as JSON),
-/// or the message the attribute fails with: for a database the crate types none of, why.
+/// or the message the attribute fails with.
 pub fn shown(dialect: reylo_engine_core::dialect::Dialect, analysis: &Value) -> Result<Shown, String> {
-    let dialect = Dialect::of_engine(dialect)?;
-    let features = crate::Features { jiff: true, ..OPTIONS.into() };
+    let dialect = Dialect::of_engine(dialect);
+    let options = Options { driver: Driver::of(dialect).unwrap_or_default(), ..OPTIONS };
+    let features = crate::Features { jiff: true, ..options.into() };
     let tokens = features.module(dialect, analysis, Span::call_site(), &crate::Overrides::default(), false).map_err(|e| e.to_string())?.tokens;
     let file = syn::parse2(tokens).map_err(|e| format!("the generated items do not parse: {e}"))?;
     let (params, returns) = split(file)?;
@@ -165,6 +166,12 @@ fn unparse(items: Vec<syn::Item>) -> String {
 /// The expansion's full paths as a reader writes them.
 fn shorten(text: String) -> String {
     [
+        ("::reylo::clickhouse::types::Int256", "clickhouse::types::Int256"),
+        ("::reylo::clickhouse::types::UInt256", "clickhouse::types::UInt256"),
+        // Each driver names the same crates' types.
+        ("::reylo::tokio_postgres::types::", "::reylo::sqlx::types::"),
+        ("::reylo::tiberius::types::", "::reylo::sqlx::types::"),
+        ("::reylo::clickhouse::types::", "::reylo::sqlx::types::"),
         ("::core::option::", ""),
         ("::std::vec::", ""),
         ("::std::string::", ""),
@@ -189,6 +196,12 @@ mod tests {
     fn a_line_breaks_where_the_short_paths_make_it_too_long() {
         let item: syn::Item = syn::parse_quote!(type T = ::core::option::Option<::reylo::sqlx::types::chrono::DateTime<::reylo::sqlx::types::chrono::Utc>>;);
         assert_eq!(unparse(vec![item]), "type T = Option<chrono::DateTime<chrono::Utc>>;\n");
+    }
+
+    #[test]
+    fn a_type_is_its_crates_on_every_driver() {
+        let item: syn::Item = syn::parse_quote!(type T = (::reylo::tiberius::types::Decimal, ::reylo::clickhouse::types::Uuid, ::reylo::clickhouse::types::UInt256, ::reylo::tokio_postgres::types::BigDecimal););
+        assert_eq!(shorten(prettyplease::unparse(&syn::File { shebang: None, attrs: Vec::new(), items: vec![item] })).split_whitespace().collect::<String>(), "typeT=(rust_decimal::Decimal,uuid::Uuid,clickhouse::types::UInt256,bigdecimal::BigDecimal,);");
     }
 
     #[test]

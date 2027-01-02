@@ -32,7 +32,7 @@
 // error (300 as a `UInt8` is 44), so each is held to its range first, and so is every other value
 // the server would change and say nothing: a decimal's digits, a float past a `Float32`, a date
 // that is none of the calendar's, a string that is no text.
-import { canonical, decimalOf, integerOf, kept, parseType, plain, typeName, type Named } from "./clickhouse-types.ts";
+import { canonical, decimalOf, integerOf, kept, ownType, parseType, plain, typeName, type Named } from "./clickhouse-types.ts";
 import type { AbortSignal, AnyClient } from "./definition.ts";
 import { rowOf } from "./row.ts";
 import { columnNames, oneValue, rowBy, rowsOf, sent, take, type Bound, type Driver, type Statement } from "./statement.ts";
@@ -756,7 +756,7 @@ function tooLong(error: unknown, settings: Readonly<Record<string, string>>): Er
 
 /** The types a statement's parameters and columns were read as, parsed once. */
 const parsed = /* @__PURE__ */ new Map<string, Named | undefined>();
-const typed = (text: string): Named | undefined => (parsed.has(text) || parsed.set(text, parseType(text)), parsed.get(text));
+const typed = (text: string): Named | undefined => (parsed.has(text) || parsed.set(text, ownType(text)), parsed.get(text));
 
 /**
  * Each parameter as the text of its type, as a setting of the request: refused where the type
@@ -767,6 +767,7 @@ function settingsOf(q: Q, { values }: Bound): Record<string, string> {
   q.params.forEach((p, i) => {
     if (typeof p === "number") return;
     const written = q.declare?.[i], type = typeof written === "string" ? typed(written) : undefined;
+    if (type === undefined && typeof written === "string") throw new ParameterError(`Parameter "${p[0]}" has the type ${written}, which Reylo doesn't read: write ClickHouse's own name for it, as in Int32, String or Decimal(10, 2).`);
     if (type === undefined) throw new ParameterError(`Parameter "${p[0]}" has no type in the statement: a ClickHouse parameter is written with one, as {${p[0]}:UInt64}.`);
     settings[`param_${p[0]}`] = valueText(type, values[i], p[0]);
   });

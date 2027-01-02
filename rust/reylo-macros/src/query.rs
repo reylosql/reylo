@@ -2,17 +2,20 @@
 //! from the project's database or its cache, as the items of `reylo-build`.
 
 use reylo_build::analysis::Found;
+use reylo_build::clauses::Queryable;
 use reylo_build::packages::Own;
-use reylo_build::{Dialect, Enabled, Features, Overrides, Partial, PartialField, Project, RowOverride};
+use reylo_engine::project::manifest;
+use reylo_build::{Dialect, Driver, Enabled, Features, Overrides, Partial, PartialField, Project, RowOverride};
 
 use proc_macro::TokenStream;
 use proc_macro2::TokenStream as TokenStream2;
 use quote::{format_ident, quote};
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::sync::{Arc, Mutex};
 use syn::ext::IdentExt;
 use syn::{Item, ItemEnum, ItemMod, LitStr, UseTree};
 
-pub(crate) fn inline(input: TokenStream) -> TokenStream {
+pub(crate) fn inline(input: TokenStream, driver: Option<Driver>) -> TokenStream {
     use syn::parse::{Parse, Parser};
     let parse = |input: syn::parse::ParseStream| {
         let sql: LitStr = input.parse()?;
@@ -23,7 +26,8 @@ pub(crate) fn inline(input: TokenStream) -> TokenStream {
         let project = project(sql.span())?;
         let (dialect, analysis) = analyze(&project, &sql)?;
         let duration = reylo_build::holds_duration(&analysis);
-        features(&project.config, duration, sql.span()).expression(dialect, &analysis, sql.span(), &args, query_inputs(Some(&project), duration))
+        let driver = runs_on(driver, dialect, sql.span())?;
+        features(driver, &project.config, duration, sql.span()).expression(dialect, &analysis, sql.span(), &args, query_inputs(Some(&project), duration))
     };
     parse.parse(input).unwrap_or_else(|e| {
         let error = e.to_compile_error();
@@ -31,19 +35,19 @@ pub(crate) fn inline(input: TokenStream) -> TokenStream {
     }).into()
 }
 
-pub(crate) fn module(attr: TokenStream, item: TokenStream) -> TokenStream {
+pub(crate) fn module(attr: TokenStream, item: TokenStream, driver: Option<Driver>) -> TokenStream {
     let sql = syn::parse_macro_input!(attr as LitStr);
     let module = syn::parse_macro_input!(item as ItemMod);
-    expand(&sql, module).into()
+    expand(&sql, module, driver).into()
 }
 
-fn expand(sql: &LitStr, module: ItemMod) -> TokenStream2 {
+fn expand(sql: &LitStr, module: ItemMod, driver: Option<Driver>) -> TokenStream2 {
     let ItemMod { attrs, vis, ident, content, .. } = module;
     let Some((_, mut own)) = content else {
         return syn::Error::new(ident.span(), format!("write the module with braces, `mod {ident} {{}}`: the query's types go inside it")).to_compile_error();
     };
     let overrides = match overrides(&mut own) {
-        Ok(overrides) => overrides,
+        Ok(overrides) => Overrides { queryable: Some(queryable(sql, &ident)), ..overrides },
         Err(e) => {
             let error = e.to_compile_error();
             return quote!(#(#attrs)* #vis mod #ident { #error });
@@ -52,7 +56,7 @@ fn expand(sql: &LitStr, module: ItemMod) -> TokenStream2 {
     // Where the statement cannot be typed, its error stands at the statement, and empty stand-ins
     // for the two structs keep the crate's own items in the module from adding errors of their own.
     let project = project(sql.span());
-    let (body, duration) = project.clone().and_then(|project| items(&project, sql, &overrides)).unwrap_or_else(|e| {
+    let (body, duration) = project.clone().and_then(|project| items(&project, sql, &overrides, driver)).unwrap_or_else(|e| {
         let error = e.to_compile_error();
         let stand_ins = reylo_build::stand_ins(&overrides);
         (quote!(#error #stand_ins), false)
@@ -70,14 +74,29 @@ fn expand(sql: &LitStr, module: ItemMod) -> TokenStream2 {
     }
 }
 
+/// What the module's own macros go by.
+fn queryable(sql: &LitStr, module: &syn::Ident) -> Queryable {
+    let at = module.span().unwrap();
+    let krate = |name: &str| std::env::var(name).unwrap_or_default();
+    let mut place = vec![krate("CARGO_PKG_NAME"), krate("CARGO_PKG_VERSION"), krate("CARGO_CRATE_NAME"), krate("CARGO_BIN_NAME"), at.file(), at.line().to_string(), at.column().to_string(), sql.value()];
+    // A file two modules include, and a module a macro writes twice, are each at one place.
+    static MADE: Mutex<BTreeMap<Vec<String>, usize>> = Mutex::new(BTreeMap::new());
+    if let Ok(mut made) = MADE.lock() {
+        let made = made.entry(place.clone()).or_default();
+        *made += 1;
+        place.push(made.to_string());
+    }
+    Queryable::new(module.to_string(), Some(sql.clone()), String::new(), &place)
+}
+
 /// The project of the code at `span`, which an expansion looks up once.
-fn project(span: proc_macro2::Span) -> syn::Result<Arc<Found>> {
+pub(crate) fn project(span: proc_macro2::Span) -> syn::Result<Arc<Found>> {
     let (krate, folder) = crate::folder(span)?;
     reylo_build::analysis::code_project(&folder, &krate).map_err(|message| syn::Error::new(span, message))
 }
 
 /// What an expansion depends on, for Cargo: both forms of query and a reflected enum alike.
-fn query_inputs(project: Option<&Arc<Found>>, duration: bool) -> TokenStream2 {
+pub(crate) fn query_inputs(project: Option<&Arc<Found>>, duration: bool) -> TokenStream2 {
     let tracked = project.map(|project| tracked(project)).unwrap_or_default();
     let key = analysis_key();
     let settings = project.and_then(|project| project.settings.clone());
@@ -105,6 +124,9 @@ fn tracked(project: &Found) -> Vec<LitStr> {
 /// them: a partial `Row` or `Params` struct. The names of the rest are left to them.
 fn overrides(own: &mut Vec<Item>) -> syn::Result<Overrides> {
     let mut found = Overrides::default();
+    for item in own.iter_mut() {
+        *item = syn::parse2(resolved(quote!(#item), &mut found.used))?;
+    }
     let mut kept = Vec::new();
     for item in std::mem::take(own) {
         match &item {
@@ -130,6 +152,7 @@ fn overrides(own: &mut Vec<Item>) -> syn::Result<Overrides> {
                 use_names(&u.tree, &mut names);
                 for name in names {
                     claim(&mut found, &name, &item)?;
+                    found.used.insert(name);
                 }
             }
             other => {
@@ -142,6 +165,47 @@ fn overrides(own: &mut Vec<Item>) -> syn::Result<Overrides> {
     }
     *own = kept;
     Ok(found)
+}
+
+/// `tokens` of the module's items, with each call of its own `query!`, `filter!` and `order_by!` by the name it is defined
+/// by, since a glob import may bring another of theirs. Into `others` go the names of the module's own that they use
+/// alone and mean another of: `reylo::query!`, which takes a string, any `filter!` or `order_by!` that takes none, and a
+/// `List` with generics or a constructor.
+fn resolved(tokens: TokenStream2, others: &mut BTreeSet<String>) -> TokenStream2 {
+    use proc_macro2::{Delimiter, Group, TokenTree};
+    let tokens: Vec<TokenTree> = tokens.into_iter().collect();
+    let is = |at: Option<usize>, c: char| matches!(at.and_then(|at| tokens.get(at)), Some(TokenTree::Punct(p)) if p.as_char() == c);
+    let given = |at: usize| match tokens.get(at) {
+        Some(TokenTree::Group(given)) => Some(given),
+        _ => None,
+    };
+    let resolved = tokens.iter().enumerate().map(|(i, token)| match token {
+        TokenTree::Group(group) => {
+            let mut inner = Group::new(group.delimiter(), resolved(group.stream(), others));
+            inner.set_span(group.span());
+            inner.into()
+        }
+        TokenTree::Ident(name) if is(i.checked_sub(1), ':') && is(i.checked_sub(2), ':') => name.clone().into(),
+        TokenTree::Ident(name) if (name == "query" || name == "filter" || name == "order_by") && is(Some(i + 1), '!') && given(i + 2).is_some() => {
+            let given: Vec<TokenTree> = given(i + 2).into_iter().flat_map(Group::stream).collect();
+            let text = |at: usize| matches!(given.get(at), Some(TokenTree::Literal(text)) if syn::parse_str::<LitStr>(&text.to_string()).is_ok());
+            let on = given.iter().position(|token| matches!(token, TokenTree::Punct(p) if p.as_char() == ','));
+            let other = if name == "query" { text(0) } else { !text(0) && !on.is_some_and(|comma| text(comma + 1)) };
+            if other {
+                others.insert(name.to_string());
+                return name.clone().into();
+            }
+            syn::Ident::new(&format!("__reylo_{name}"), name.span()).into()
+        }
+        TokenTree::Ident(name) if name == "List" => {
+            if is(Some(i + 1), '<') || is(Some(i + 1), ':') && is(Some(i + 2), ':') || given(i + 1).is_some_and(|given| given.delimiter() == Delimiter::Parenthesis) {
+                others.insert(name.to_string());
+            }
+            name.clone().into()
+        }
+        other => other.clone(),
+    });
+    resolved.collect()
 }
 
 /// Records that the module's own item `item` takes `name`: `Row` makes the crate's struct the row.
@@ -188,11 +252,40 @@ fn item_name(item: &Item) -> Option<String> {
 }
 
 /// The module's items, and whether its statement holds a duration.
-fn items(project: &Arc<Found>, sql: &LitStr, overrides: &Overrides) -> syn::Result<(TokenStream2, bool)> {
+fn items(project: &Arc<Found>, sql: &LitStr, overrides: &Overrides, driver: Option<Driver>) -> syn::Result<(TokenStream2, bool)> {
     let span = sql.span();
     let (dialect, analysis) = analyze(project, sql)?;
     let duration = reylo_build::holds_duration(&analysis);
-    Ok((features(&project.config, duration, span).module(dialect, &analysis, span, overrides, false)?.tokens, duration))
+    let driver = runs_on(driver, dialect, span)?;
+    Ok((features(driver, &project.config, duration, span).module(dialect, &analysis, span, overrides, false)?.tokens, duration))
+}
+
+/// The driver a statement of `dialect` runs on: the one the macro's path names, else the one that runs the
+/// database, and of Postgres's two, the one this crate depends on.
+fn runs_on(named: Option<Driver>, dialect: Dialect, span: proc_macro2::Span) -> syn::Result<Driver> {
+    if let Some(driver) = named {
+        return Ok(driver);
+    }
+    let on = |on: bool, driver: Driver, needs: &str| if on { Ok(driver) } else { Err(syn::Error::new(span, format!("{}'s queries run on {needs}", dialect.title()))) };
+    let (sqlx, tokio_postgres) = (cfg!(feature = "sqlx"), cfg!(feature = "tokio_postgres"));
+    match dialect {
+        Dialect::Sqlserver => return on(cfg!(feature = "tiberius"), Driver::Tiberius, "tiberius: turn on reylo's tiberius_0_13 feature"),
+        Dialect::Clickhouse => return on(cfg!(feature = "clickhouse"), Driver::Clickhouse, "the clickhouse crate: turn on reylo's clickhouse_0_15 feature"),
+        Dialect::Postgres if sqlx && tokio_postgres => {}
+        Dialect::Postgres if tokio_postgres => return Ok(Driver::TokioPostgres),
+        _ => return on(sqlx, Driver::Sqlx, "sqlx: turn on reylo's sqlx_0_9 feature"),
+    }
+    let krate = std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default();
+    let krate = std::path::Path::new(&krate);
+    let own = reylo_build::packages::own(krate);
+    match own.driver(krate, span.unwrap().local_file().as_deref(), &[manifest::Driver::Sqlx, manifest::Driver::TokioPostgres]) {
+        Some(manifest::Driver::Sqlx) => Ok(Driver::Sqlx),
+        Some(manifest::Driver::TokioPostgres) => Ok(Driver::TokioPostgres),
+        _ => {
+            let manifest = if own.is_read() { "this crate's Cargo.toml doesn't say".to_string() } else { format!("reylo can't read {}, which says", manifest::compiled(krate).display()) };
+            Err(syn::Error::new(span, format!("{manifest} whether this query runs on sqlx or tokio-postgres: name the one it does, reylo::sqlx::query! or reylo::tokio_postgres::query!, or #[reylo::sqlx::sql] or #[reylo::tokio_postgres::sql]")))
+        }
+    }
 }
 
 /// The analysis of the statement `sql`: the engine's diagnostics as errors at the literal, each placed
@@ -216,7 +309,7 @@ fn analyze(project: &Arc<Found>, sql: &LitStr) -> syn::Result<(Dialect, serde_js
 /// names its file, line and column, as `at src/main.rs:3:16` under the message. Where the macro's
 /// host cannot say where the string is (rust-analyzer's macro server, without a file to read, names
 /// none), the error stands at the string alone.
-fn refused<'a>(sql: &LitStr, diagnostics: impl Iterator<Item = (&'a str, usize)>) -> syn::Error {
+pub(crate) fn refused<'a>(sql: &LitStr, diagnostics: impl Iterator<Item = (&'a str, usize)>) -> syn::Error {
     let start = sql.span().unwrap();
     let file = start.file();
     let literal = sql.token().to_string();
@@ -243,15 +336,21 @@ fn enabled() -> Enabled {
     Enabled::named(&all.into_iter().filter(|(on, _)| *on).map(|(_, name)| name).collect::<Vec<_>>())
 }
 
-/// What this crate's own manifest turns on, where the build has two crates on for one kind of value.
+/// What this crate's own manifest turns on, where the build has two crates on for one kind of value, or both
+/// of Postgres's drivers.
 fn own(duration: bool) -> Option<Own> {
     let krate = std::env::var_os("CARGO_MANIFEST_DIR")?;
-    enabled().needs_own(duration).then(|| reylo_build::packages::own(std::path::Path::new(&krate)))
+    let drivers = cfg!(feature = "sqlx") && cfg!(feature = "tokio_postgres");
+    (drivers || enabled().needs_own(duration)).then(|| reylo_build::packages::own(std::path::Path::new(&krate)))
 }
 
 /// The crates the expansion at `span` uses: those the project's `rust.codecs` names, else this crate's
 /// own, where the build has two for one kind of value, or jiff for a `duration`.
-fn features(project: &Project, duration: bool, span: proc_macro2::Span) -> Features {
+pub(crate) fn features(driver: Driver, project: &Project, duration: bool, span: proc_macro2::Span) -> Features {
+    features_of(project, duration, span).on(driver)
+}
+
+fn features_of(project: &Project, duration: bool, span: proc_macro2::Span) -> Features {
     let on = enabled();
     let Some(own) = own(duration) else { return on.features(on, project) };
     let (krate, file) = (std::env::var_os("CARGO_MANIFEST_DIR").unwrap_or_default(), span.unwrap().local_file());
@@ -389,15 +488,34 @@ fn expand_enum(project: &Arc<Found>, at: &LitStr, mut item: ItemEnum) -> syn::Re
 
     let ident = &item.ident;
     let trait_impl = reylo_build::enum_impl(ident, &type_name, &values);
-    let sqlx = if is_type {
-        reylo_build::postgres_impls(ident, &type_name)
-    } else {
-        let db = match dialect {
-            Dialect::Postgres => quote!(Postgres),
-            Dialect::Mysql => quote!(MySql),
-            Dialect::Sqlite => quote!(Sqlite),
-        };
-        reylo_build::text_impls(ident, &db)
+    // A query on tokio-postgres or tiberius reads and binds any `reylo::Enum`. Whether this crate's `reylo` has sqlx is
+    // for its own macro to say: this crate's features are those of a build script's `reylo` too.
+    let sqlx = match dialect {
+        _ if is_type => reylo_build::postgres_impls(ident, &type_name),
+        Dialect::Postgres => reylo_build::text_impls(ident, &quote!(Postgres)),
+        Dialect::Mysql => reylo_build::text_impls(ident, &quote!(MySql)),
+        Dialect::Sqlite => reylo_build::text_impls(ident, &quote!(Sqlite)),
+        Dialect::Sqlserver | Dialect::Clickhouse => quote!(),
     };
-    Ok(quote!(#item #trait_impl #sqlx))
+    Ok(quote!(#item #trait_impl ::reylo::__private::if_sqlx! { #sqlx }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn a_module_leaves_a_name_to_a_macro_of_another() {
+        let left = |items: TokenStream2| {
+            let mut out = BTreeSet::new();
+            let named = resolved(items, &mut out).to_string().matches("__reylo_").count();
+            (out.into_iter().collect::<Vec<_>>().join(" "), named)
+        };
+        assert_eq!(left(quote!(fn a(id: i32) { Row { user: query!("select 1 as n", id) } })), ("query".into(), 0));
+        assert_eq!(left(quote!(fn a() { filter!(self.title); order_by!() })), ("filter order_by".into(), 0));
+        assert_eq!(left(quote!(fn a(rows: Vec<Row>) -> List<Row> { List(rows) })), ("List".into(), 0));
+        // The module's own, by the names it defines them by, and one with a path.
+        assert_eq!(left(quote!(fn a(posts: &List) -> Option<List> { filter!(posts, r#"id > 1"#); order_by!("id"); query!(id = 1); query!() })), (String::new(), 4));
+        assert_eq!(left(quote!(fn a(filter: i32) { reylo::query!("select 1 as n"); if filter != (1) { super::filter!(1) } })), (String::new(), 0));
+    }
 }

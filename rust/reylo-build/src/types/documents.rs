@@ -48,6 +48,7 @@ impl Shape {
                 let inner = s.reader();
                 quote!(#document::List<#document::Nested<#inner>>)
             }
+            Shape::Set(_) => unreachable!("a SET inside a document is a value of its text"),
         }
     }
 
@@ -64,14 +65,18 @@ impl Types {
             return Ok(Shape::Leaf { ty: inside.ty(), leaf: Leaf::Json(None), enumeration: None });
         }
         let (ty, reader, db) = (inside.ty(), inside.reader(), self.database());
-        Ok(Shape::Leaf { ty: quote!(::reylo::sqlx::types::Json<#ty>), leaf: Leaf::Document(quote!(::reylo::__private::document::Document<#db, #reader>)), enumeration: None })
+        // sqlx's `Json` around the value, and on any other driver the value itself.
+        let field = if self.on_sqlx() { quote!(::reylo::sqlx::types::Json<#ty>) } else { ty };
+        Ok(Shape::Leaf { ty: field, leaf: Leaf::Document(quote!(::reylo::__private::document::Document<#db, #reader>)), enumeration: None })
     }
 
     fn database(&self) -> TokenStream2 {
         match self.dialect {
-            Dialect::Postgres => quote!(::reylo::sqlx::Postgres),
-            Dialect::Mysql => quote!(::reylo::sqlx::MySql),
-            Dialect::Sqlite => quote!(::reylo::sqlx::Sqlite),
+            Dialect::Postgres => quote!(::reylo::__private::document::Postgres),
+            Dialect::Mysql => quote!(::reylo::__private::document::MySql),
+            Dialect::Sqlite => quote!(::reylo::__private::document::Sqlite),
+            Dialect::Sqlserver => quote!(::reylo::__private::document::SqlServer),
+            Dialect::Clickhouse => unreachable!("ClickHouse's statements build no JSON"),
         }
     }
 
@@ -107,16 +112,18 @@ impl Types {
             }
             Kind::Map(_) if postgres && t.label.as_deref().map(bare) == Some("hstore") => {
                 self.serialize = false;
-                Ok(read(quote!(::reylo::sqlx::postgres::types::PgHstore), Reader::Json(quote!(#document::Hstore))))
+                let pairs = if self.on_tokio() { quote!(::std::collections::HashMap<::std::string::String, ::core::option::Option<::std::string::String>>) } else { quote!(::reylo::sqlx::postgres::types::PgHstore) };
+                Ok(read(pairs.clone(), Reader::Json(quote!(#document::Hstore<#pairs>))))
             }
             Kind::Range(r) | Kind::Multirange(r) if postgres => {
                 let bound = self.value(&r.subtype, place, Use::Inside)?;
                 let Shape::Leaf { ty, leaf: Leaf::Inside(Reader::Text(text)), .. } = bound else { return Err(self.unsupported(&place.path, t, "cast it to text in the statement, as `x::text`")) };
                 self.serialize = false;
-                let range = quote!(::reylo::sqlx::postgres::types::PgRange<#ty>);
+                let pg = self.pg_types();
+                let range = quote!(#pg::PgRange<#ty>);
                 Ok(match t.kind {
-                    Kind::Range(_) => read(range, Reader::Text(quote!(#document::Range<#text>))),
-                    _ => read(quote!(::std::vec::Vec<#range>), Reader::Text(quote!(#document::Multirange<#text>))),
+                    Kind::Range(_) => read(range.clone(), Reader::Text(quote!(#document::Range<#range, #text>))),
+                    _ => read(quote!(::std::vec::Vec<#range>), Reader::Text(quote!(#document::Multirange<#range, #text>))),
                 })
             }
             _ => self.scalar(t, place),
@@ -130,7 +137,7 @@ impl Types {
         let document = quote!(::reylo::__private::document);
         let text = || Ok(read(quote!(::std::string::String), Reader::Text(quote!(::std::string::String))));
         match &t.kind {
-            Kind::Null | Kind::Never | Kind::Unknown | Kind::Table(_) | Kind::Intersection(_) | Kind::TaggedUnion(_) | Kind::Ref(_) | Kind::ZonedDateTime(_) => return self.any(t, place),
+            Kind::Null | Kind::Never | Kind::Unknown | Kind::Table(_) | Kind::Intersection(_) | Kind::TaggedUnion(_) | Kind::Ref(_) => return self.any(t, place),
             Kind::Opaque | Kind::Geometry(_) if !(self.dialect == Dialect::Postgres && postgres_text_in_json(t)) => return self.any(t, place),
             Kind::Opaque if t.label.as_deref().is_some_and(|name| name.starts_with("reg")) => return text(),
             Kind::String(_) if t.label.as_deref().and_then(sqlite_date_types).is_none() || self.dialect != Dialect::Sqlite => return text(),
@@ -145,13 +152,18 @@ impl Types {
             (Err(_), Kind::Union(_)) => return self.any(t, place),
             (shape, _) => shape?,
         };
+        if let Shape::Set(label) = &shape {
+            let (ty, label_ty) = (shape.ty(), label.ty());
+            let label = if label.enumeration().is_some() { quote!(#document::Labelled<#label_ty>) } else { label_ty };
+            return Ok(read(ty, Reader::Text(quote!(#document::Set<#label>))));
+        }
         let Shape::Leaf { ty, leaf, enumeration } = shape else { return Err(self.unsupported(&place.path, t, "")) };
         let reader = match leaf {
             _ if enumeration.is_some() => quote!(#document::Labelled<#ty>),
             Leaf::Via(Codec::Vector) => quote!(#document::Vector<#ty>),
             Leaf::Via(Codec::HalfVector) => quote!(#document::HalfVector<#ty>),
             // The codecs whose value has another type's: jiff's, and a geography's bytes.
-            Leaf::Codec { ty: codec, .. } if matches!(t.kind, Kind::Date(_) | Kind::Time(_) | Kind::DateTime(_) | Kind::Instant(_) | Kind::Duration(_) | Kind::Geometry(_) | Kind::String(_) | Kind::Union(_)) => codec,
+            Leaf::Codec { ty: codec, .. } if matches!(t.kind, Kind::Date(_) | Kind::Time(_) | Kind::DateTime(_) | Kind::Instant(_) | Kind::ZonedDateTime(_) | Kind::Duration(_) | Kind::Geometry(_) | Kind::String(_) | Kind::Union(_)) => codec,
             _ => ty.clone(),
         };
         Ok(Shape::Leaf { ty, leaf: Leaf::Inside(Reader::Text(reader)), enumeration })
@@ -444,7 +456,7 @@ mod tests {
         let options = Options { dates: Some(Dates::Chrono), decimals: Some(Decimals::RustDecimal), uuid: true, pgvector: true, ..Options::default() };
         let (ty, read, _) = built(dialect, options, Slot::non_null(t))?;
         let inner = |text: &str, open: &str| text.strip_prefix(open).and_then(|text| text.strip_suffix('>')).map(String::from);
-        let reader = ["Document<sqlx::Postgres,", "Document<sqlx::MySql,", "Document<sqlx::Sqlite,"].iter().find_map(|open| inner(&read, open));
+        let reader = ["Document<Postgres,", "Document<MySql,", "Document<Sqlite,"].iter().find_map(|open| inner(&read, open));
         Ok((inner(&ty, "Json<").unwrap_or(ty), reader.unwrap_or_default()))
     }
 
@@ -482,6 +494,10 @@ mod tests {
         let bits = Type::array(Slot::non_null(Type::boolean())).named("bit");
         assert_eq!(value(Dialect::Mysql, bits), pair("u64", "Scalar<u64>"));
         assert_eq!(value(Dialect::Mysql, Type::integer(8).named("tinyint(1)")), pair("bool", "Scalar<bool>"));
+        let set = |label| Type::array(Slot::non_null(label)).named("set");
+        assert_eq!(value(Dialect::Mysql, set(Type::string_of(vec!["a".into(), "b".into()]))), pair("Vec<Doc>", "Scalar<Set<Labelled<Doc>>>"));
+        // One whose labels the statement or the catalog hides.
+        assert_eq!(value(Dialect::Mysql, set(Type::string())), pair("Vec<String>", "Scalar<Set<String>>"));
         // A type of the schema's own that has a built-in's name is a struct of its fields.
         assert_eq!(value(Dialect::Postgres, point().named("public.point")), pair("Point", "Built<Point>"));
     }
@@ -490,9 +506,9 @@ mod tests {
     fn a_range_is_read_by_its_bounds() {
         let range = |kind: fn(reylo_engine_core::types::RangeType) -> Kind, of: Type| Type::new(kind(reylo_engine_core::types::RangeType { subtype: Box::new(of) }));
         let day = || Type::new(Kind::Date(Default::default()));
-        assert_eq!(value(Dialect::Postgres, range(Kind::Range, day())), pair("PgRange<chrono::NaiveDate>", "Scalar<Range<chrono::NaiveDate>>"));
+        assert_eq!(value(Dialect::Postgres, range(Kind::Range, day())), pair("PgRange<chrono::NaiveDate>", "Scalar<Range<PgRange<chrono::NaiveDate>,chrono::NaiveDate>>"));
         // sqlx takes no multirange column, and a document holds one as text.
-        assert_eq!(value(Dialect::Postgres, range(Kind::Multirange, day())), pair("Vec<PgRange<chrono::NaiveDate>>", "Scalar<Multirange<chrono::NaiveDate>>"));
+        assert_eq!(value(Dialect::Postgres, range(Kind::Multirange, day())), pair("Vec<PgRange<chrono::NaiveDate>>", "Scalar<Multirange<PgRange<chrono::NaiveDate>,chrono::NaiveDate>>"));
         assert!(value(Dialect::Postgres, range(Kind::Range, object(&[("a", Type::string(), false)]))).unwrap_err().contains("cast it to text"));
     }
 
@@ -501,9 +517,9 @@ mod tests {
         let post = object(&[("id", Type::integer(64), false), ("at-utc", Type::new(Kind::Date(Default::default())), true)]);
         let options = Options { dates: Some(Dates::Chrono), ..Options::default() };
         let (ty, read, items) = built(Dialect::Postgres, options.clone(), Slot::nullable(Type::array(Slot::non_null(post)))).unwrap();
-        assert_eq!((ty.as_str(), read.as_str()), ("Json<Option<Vec<Doc>>>", "Document<sqlx::Postgres,Maybe<List<Built<Doc>>>>"));
+        assert_eq!((ty.as_str(), read.as_str()), ("Json<Option<Vec<Doc>>>", "Document<Postgres,Maybe<List<Built<Doc>>>>"));
         assert!(items.contains(r#"pubstructDoc{#[serde(rename="id")]pubid:i64,#[serde(rename="at-utc")]pubat_utc:Option<chrono::NaiveDate>,}"#), "{items}");
-        assert!(items.contains(r#""at-utc"=>__f_1=Option::Some(json.value::<sqlx::Postgres,Maybe<Scalar<chrono::NaiveDate>>>("at-utc")?)"#), "{items}");
+        assert!(items.contains(r#""at-utc"=>__f_1=Option::Some(json.value::<Postgres,Maybe<Scalar<chrono::NaiveDate>>>("at-utc")?)"#), "{items}");
         assert!(items.contains(r#"Ok(Doc{id:json.held(__f_0,"id")?,at_utc:json.held(__f_1,"at-utc")?,})"#), "{items}");
         assert!(items.contains("#[derive(::core::cmp::PartialEq)]"), "{items}");
         // One that may be left out is an Option, of an Option where it may be null too.

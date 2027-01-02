@@ -9,7 +9,7 @@ homepage.workspace = true
 readme = "README.md"
 keywords = ["sql", "sqlx", "postgres", "mysql", "sqlite"]
 categories = ["database"]
-description = "Compile-time typed SQL for Rust and sqlx on Postgres, MySQL, and SQLite, with inline reylo::query! and #[reylo::sql] modules."
+description = "Compile-time typed SQL for Rust on sqlx or tokio-postgres, for Postgres, MySQL, and SQLite, with inline query! calls and #[sql] modules."
 
 [dependencies]
 # Generated modules need neither the query macros nor the migration macro.
@@ -22,6 +22,15 @@ sqlx = { version = "0.9.1", default-features = false, features = ["runtime-tokio
 # sqlx 0.8 turns those on in its own sqlx, the same crate, as it does for its own code; json is one
 # of sqlx's default features.
 sqlx08 = { package = "sqlx", version = "0.8", default-features = false, features = ["runtime-tokio"], optional = true }
+# tokio-postgres, which Postgres's queries run on in place of sqlx, or beside it.
+tokio-postgres = { version = "0.7.17", default-features = false, optional = true }
+# tiberius, which SQL Server's queries run on, over any stream: the app picks its TLS.
+tiberius = { version = "0.13", default-features = false, features = ["tds73"], optional = true }
+# The characters of each code page a varchar is in, as tiberius reads them.
+encoding_rs = { version = "0.8", optional = true }
+# The clickhouse crate, which ClickHouse's queries run on, over HTTP: the app picks its TLS and compression. 0.15.3
+# is the first that sends a parameter in the request's body, whatever its length.
+clickhouse = { version = "0.15.3", default-features = false, optional = true }
 serde = { version = "1", features = ["derive"] }
 # Without float_roundtrip, a number inside JSON can be read as the `f64` beside its own.
 serde_json = { version = "1", features = ["raw_value", "float_roundtrip"] }
@@ -30,7 +39,7 @@ regress = "0.12"
 # The rows a statement returns, read one at a time: `.run()` stops at a second row its
 # cardinality allows none of, and `.stream()` hands them on as they arrive.
 futures-core = { version = "0.3", default-features = false, features = ["alloc"] }
-futures-util = { version = "0.3", default-features = false, features = ["alloc"] }
+futures-util = { version = "0.3", default-features = false, features = ["alloc", "io"] }
 # The calendar arithmetic of `Exact`, at the versions sqlx's own support for them takes.
 chrono = { version = "0.4", optional = true, default-features = false, features = ["serde"] }
 time = { version = "0.3", optional = true, features = ["serde"] }
@@ -43,24 +52,38 @@ uuid = { version = "1.12", optional = true, features = ["serde"] }
 rust_decimal = { version = "1.36", optional = true, default-features = false, features = ["serde"] }
 bigdecimal = { version = "0.4", optional = true, default-features = false, features = ["serde"] }
 ipnet = { version = "2.3", optional = true, features = ["serde"] }
+# The types reylo itself reads and writes, at sqlx 0.9's versions: sqlx 0.8 has older ones of both.
+ipnetwork = { version = "0.21", optional = true, default-features = false }
+bit-vec = { version = "0.8", optional = true }
 mac_address = { version = "1.1.5", optional = true, features = ["serde"] }
 # A halfvec's values, which reylo's codec reads and writes and the crate's own `pgvector::HalfVector`
 # is made from and gives back: the `half` the pgvector crate takes.
 half = { version = "2", optional = true, default-features = false }
 # `reylo::migrate!()`: `reylo migrate deploy` and `reylo migrate status` run from the app, on its
-# pool, as the command line's own code without the clients, shadows and diff engine it carries.
+# pool or client, as the command line's own code without the clients, shadows and diff engine it carries.
 reylo-migrate = { workspace = true, optional = true }
 
 [dev-dependencies]
 # The command line's deploy and status, which tests/migrate.rs holds the app's against.
 reylo-migrate = { workspace = true, features = ["cli"] }
-tokio = { version = "1", features = ["macros", "rt-multi-thread", "time"] }
+tokio = { version = "1", features = ["macros", "net", "rt-multi-thread", "time"] }
+# The stream tests/migrate.rs connects tiberius over, with the TLS SQL Server's logins need.
+tokio-util = { version = "0.7", features = ["compat"] }
+tiberius = { version = "0.13", default-features = false, features = ["tds73", "rustls"] }
 
 [features]
 default = ["sqlx_0_9", "postgres", "macros", "migrate"]
 # The sqlx the queries run on, one of the two: its 0.9 releases, or its 0.8 releases.
-sqlx_0_9 = ["dep:sqlx"]
-sqlx_0_8 = ["dep:sqlx08", "reylo-macros?/sqlx_0_8"]
+sqlx_0_9 = ["dep:sqlx", "_sqlx"]
+sqlx_0_8 = ["dep:sqlx08", "_sqlx", "reylo-macros?/sqlx_0_8"]
+_sqlx = ["reylo-macros?/sqlx"]
+# tokio-postgres 0.7, for Postgres alone, which it turns on: in place of sqlx, or beside it, where a query names
+# its driver, as `reylo::tokio_postgres::query!`.
+tokio_postgres_0_7 = ["dep:tokio-postgres", "reylo-macros?/tokio_postgres", "postgres"]
+# tiberius 0.13, for SQL Server alone, whose queries run on no other driver.
+tiberius_0_13 = ["dep:tiberius", "dep:encoding_rs", "reylo-macros?/tiberius"]
+# The clickhouse crate's 0.15 releases, for ClickHouse alone, whose queries run on no other driver.
+clickhouse_0_15 = ["dep:clickhouse", "reylo-macros?/clickhouse"]
 # `reylo::query!`, `#[reylo::sql]` and `#[reylo::reflect]`, which type a statement as the crate
 # compiles: each database's feature builds its engine and client into them.
 macros = ["dep:reylo-macros", "reylo-macros/query"]
@@ -89,7 +112,7 @@ pgvector = ["dep:half", "reylo-macros?/pgvector"]
 # prefers it; ipnet on sqlx 0.8.4 and later), macaddr (mac_address) and bit and varbit (bit-vec): each
 # turns on sqlx's support for the type and tells the macro to write it. ipnetwork's and bit-vec's
 # versions differ between sqlx 0.8 and 0.9, so a row that holds one derives no `Serialize`.
-ipnetwork = ["sqlx?/ipnetwork", "sqlx08?/ipnetwork", "reylo-macros?/ipnetwork"]
+ipnetwork = ["dep:ipnetwork", "sqlx?/ipnetwork", "sqlx08?/ipnetwork", "reylo-macros?/ipnetwork"]
 ipnet = ["dep:ipnet", "sqlx?/ipnet", "sqlx08?/ipnet", "reylo-macros?/ipnet"]
 mac_address = ["dep:mac_address", "sqlx?/mac_address", "sqlx08?/mac_address", "reylo-macros?/mac_address"]
-bit-vec = ["sqlx?/bit-vec", "sqlx08?/bit-vec", "reylo-macros?/bit-vec"]
+bit-vec = ["dep:bit-vec", "sqlx?/bit-vec", "sqlx08?/bit-vec", "reylo-macros?/bit-vec"]

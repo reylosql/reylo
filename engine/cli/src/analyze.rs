@@ -243,14 +243,6 @@ pub fn run(args: &[String]) -> i32 {
         Ok(target) => target,
         Err(message) => return fail(&message),
     };
-    // The Rust crate types the statements of the databases sqlx has a driver for.
-    if format == Format::Rust {
-        for database in &target.databases {
-            if let Err(why) = reylo_build::Dialect::of_engine(database.dialect) {
-                return fail(&format!("Cannot print a Rust module for {}: {why}. Its types print with --format typescript.", database.dialect.title()));
-            }
-        }
-    }
     let settings = Settings { cwd: target.cwd.clone(), terminal: std::io::stdout().is_terminal() };
     let runtime = tokio::runtime::Builder::new_current_thread().enable_all().build().expect("a runtime");
     runtime.block_on(analyze_all(&target, format, &settings))
@@ -609,8 +601,7 @@ async fn analyze_all(target: &Target, format: Format, settings: &Settings) -> i3
             Format::Rust => {
                 // A statement with a diagnostic has no module: what it says is on standard error.
                 let Some(analysis) = analyzed.as_ref().filter(|_| descriptor.diagnostics.is_empty()) else { continue };
-                // A database the crate types none of is refused before any statement is read.
-                let Ok(rust_dialect) = reylo_build::Dialect::of_engine(dialect) else { unreachable!("refused above") };
+                let rust_dialect = reylo_build::Dialect::of_engine(dialect);
                 // The crate a file is in names the types its module may use, as for `reylo generate`;
                 // a statement of no file takes the working directory's.
                 let dir = input.path.as_deref().and_then(Path::parent).unwrap_or(&settings.cwd);

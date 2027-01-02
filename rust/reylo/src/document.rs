@@ -7,7 +7,6 @@
 //! here, and [`Document`] is the column read through it: the JSON is read once, and a value its Rust type
 //! can't hold is an error that says where it stands.
 
-use crate::sqlx::error::BoxDynError;
 use serde::de::{DeserializeSeed, Deserializer, Error, IgnoredAny, MapAccess, SeqAccess, Visitor};
 use serde::Deserialize;
 use serde_json::value::RawValue;
@@ -34,17 +33,23 @@ pub trait Writer {
     const AS_TEXT: &'static str;
 }
 
-#[cfg(feature = "postgres")]
-impl Writer for crate::sqlx::Postgres {
+/// The databases, each a type that no value has: a document is one database's, whichever driver it comes through.
+pub enum Postgres {}
+pub enum MySql {}
+pub enum Sqlite {}
+pub enum SqlServer {}
+
+impl Writer for Postgres {
     const AS_TEXT: &'static str = "x::text";
 }
-#[cfg(feature = "mysql")]
-impl Writer for crate::sqlx::MySql {
+impl Writer for MySql {
     const AS_TEXT: &'static str = "cast(x as char)";
 }
-#[cfg(feature = "sqlite")]
-impl Writer for crate::sqlx::Sqlite {
+impl Writer for Sqlite {
     const AS_TEXT: &'static str = "cast(x as text)";
+}
+impl Writer for SqlServer {
+    const AS_TEXT: &'static str = "cast(x as nvarchar(max))";
 }
 
 /// Where a value stands in its document, as `posts[3].at`.
@@ -79,7 +84,8 @@ impl fmt::Display for There<'_> {
 pub struct Document<DB, R: Read<DB>>(pub R::Value);
 
 impl<DB, R: Read<DB>> Document<DB, R> {
-    fn parse(json: &str) -> Result<Self, BoxDynError> {
+    #[cfg(any(feature = "_sqlx", feature = "tokio_postgres_0_7", feature = "tiberius_0_13"))]
+    pub(crate) fn parse(json: &str) -> Result<Self, crate::BoxError> {
         let mut read = serde_json::Deserializer::from_str(json);
         let value = R::read(&mut read, &At(None)).and_then(|value| read.end().map(|()| value));
         value.map(Document).map_err(|e| unplaced(&e.to_string()).into())
@@ -437,6 +443,16 @@ impl<DB, T: crate::Enum> Text<DB> for Labelled<T> {
     }
 }
 
+/// A MySQL SET's labels, each read as `T`.
+pub struct Set<T>(PhantomData<T>);
+
+impl<DB, T: Text<DB>> Text<DB> for Set<T> {
+    type Value = Vec<T::Value>;
+    fn read(text: &str) -> Option<Vec<T::Value>> {
+        crate::structured::set_labels(text).map(T::read).collect()
+    }
+}
+
 /// jiff's types, each through the `time` type of the same meaning, as a column's.
 #[cfg(feature = "jiff")]
 impl<DB, T: crate::jiff_codec::ViaTime> Text<DB> for crate::jiff_codec::Jiff<T>
@@ -450,7 +466,7 @@ where
 }
 
 #[cfg(feature = "bigdecimal")]
-impl<DB> Text<DB> for crate::sqlx::types::BigDecimal {
+impl<DB> Text<DB> for ::bigdecimal::BigDecimal {
     type Value = Self;
     fn read(text: &str) -> Option<Self> {
         text.parse().ok()
@@ -465,8 +481,27 @@ fn hex(digits: &str) -> Option<Vec<u8>> {
     pairs.map(|pair| Some((digit(pair[0])? * 16 + digit(*pair.get(1)?)?) as u8)).collect()
 }
 
+/// Bytes from their digits in base 64, which MySQL breaks into lines.
+#[cfg(any(feature = "mysql", feature = "tiberius_0_13"))]
+fn base64_bytes(text: &str) -> Option<Vec<u8>> {
+    let digits = text.bytes().filter(|b| !b.is_ascii_whitespace() && *b != b'=').map(|b| match b {
+        b'A'..=b'Z' => Some(b - b'A'),
+        b'a'..=b'z' => Some(b - b'a' + 26),
+        b'0'..=b'9' => Some(b - b'0' + 52),
+        b'+' => Some(62),
+        b'/' => Some(63),
+        _ => None,
+    });
+    let digits = digits.collect::<Option<Vec<u8>>>()?;
+    let groups = digits.chunks(4).map(|group| {
+        let bits = group.iter().fold(0u32, |bits, digit| bits << 6 | u32::from(*digit)) << (6 * (4 - group.len()));
+        bits.to_be_bytes()[1..].iter().copied().take(group.len() - 1).collect::<Vec<u8>>()
+    });
+    Some(groups.flatten().collect())
+}
+
 /// The dates and times of each crate from their ISO text.
-#[cfg(all(any(feature = "postgres", feature = "mysql"), any(feature = "chrono", feature = "_time")))]
+#[cfg(all(any(feature = "postgres", feature = "mysql", feature = "tiberius_0_13"), any(feature = "chrono", feature = "_time")))]
 macro_rules! moments {
     ($db:ty, |$parts:ident| $of:expr, $($ty:ty),* $(,)?) => {$(
         impl Text<$db> for $ty {
@@ -481,49 +516,15 @@ macro_rules! moments {
 
 #[cfg(feature = "postgres")]
 mod postgres {
-    use super::{hex, Document, Read, Text};
-    use crate::pg_binary::{json_payload, unwrap_domain, PgBinary};
-    use crate::sqlx::error::BoxDynError;
-    use crate::sqlx::postgres::types::{Oid, PgBox, PgCircle, PgCube, PgHstore, PgInterval, PgLQuery, PgLSeg, PgLTree, PgLine, PgMoney, PgPath, PgPoint, PgPolygon, PgRange};
-    use crate::sqlx::postgres::{PgHasArrayType, PgTypeInfo, PgTypeKind, PgValueRef, Postgres};
-    use crate::sqlx::{Decode, Type, TypeInfo};
+    use super::{hex, Document, Postgres, Read, Text};
+    use std::collections::HashMap;
+    use crate::pg_binary::{json_payload, PgBinary};
+    use crate::BoxError as BoxDynError;
     use serde::Deserialize;
     use std::marker::PhantomData;
     use std::ops::Bound;
 
-    impl<R: Read<Postgres>> Type<Postgres> for Document<Postgres, R> {
-        fn type_info() -> PgTypeInfo {
-            PgTypeInfo::with_oid(Oid(3802))
-        }
-
-        fn compatible(ty: &PgTypeInfo) -> bool {
-            matches!(unwrap_domain(ty).name(), "JSON" | "JSONB")
-        }
-    }
-
-    impl<R: Read<Postgres>> PgHasArrayType for Document<Postgres, R> {
-        fn array_type_info() -> PgTypeInfo {
-            PgTypeInfo::with_oid(Oid(3807))
-        }
-
-        fn array_compatible(ty: &PgTypeInfo) -> bool {
-            matches!(unwrap_domain(ty).kind(), PgTypeKind::Array(element) if Self::compatible(element))
-        }
-    }
-
-    impl<R: Read<Postgres>> PgBinary for Document<Postgres, R> {
-        fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
-            Self::parse(std::str::from_utf8(json_payload(bytes))?)
-        }
-    }
-
-    impl<'r, R: Read<Postgres>> Decode<'r, Postgres> for Document<Postgres, R> {
-        fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
-            Self::decode_pg_binary(value.as_bytes()?, 0)
-        }
-    }
-
-    /// The types whose text sqlx reads itself.
+    /// The types that read their own text.
     macro_rules! texts {
         ($($ty:ty),*) => {$(
             impl Text<Postgres> for $ty {
@@ -534,15 +535,75 @@ mod postgres {
             }
         )*};
     }
-    texts!(bool, u64, PgPoint, PgLine, PgLSeg, PgBox, PgPath, PgPolygon, PgCircle, PgLTree, PgLQuery, PgCube);
+
+    impl<R: Read<Postgres>> PgBinary for Document<Postgres, R> {
+        fn decode_pg_binary(bytes: &[u8], _oid: u32) -> Result<Self, BoxDynError> {
+            Self::parse(std::str::from_utf8(json_payload(bytes))?)
+        }
+    }
+
+    #[cfg(feature = "_sqlx")]
+    mod on_sqlx {
+        use super::{BoxDynError, Document, PgBinary, Postgres, Read, Text};
+        use crate::pg_binary::unwrap_domain;
+        use crate::sqlx::postgres::types::{Oid, PgHstore, PgLQuery, PgLTree};
+        use crate::sqlx::postgres::{PgHasArrayType, PgTypeInfo, PgTypeKind, PgValueRef};
+        use crate::sqlx::{Decode, Type, TypeInfo};
+
+        impl<R: Read<Postgres>> Type<crate::sqlx::Postgres> for Document<Postgres, R> {
+            fn type_info() -> PgTypeInfo {
+                PgTypeInfo::with_oid(Oid(3802))
+            }
+
+            fn compatible(ty: &PgTypeInfo) -> bool {
+                matches!(unwrap_domain(ty).name(), "JSON" | "JSONB")
+            }
+        }
+
+        impl<R: Read<Postgres>> PgHasArrayType for Document<Postgres, R> {
+            fn array_type_info() -> PgTypeInfo {
+                PgTypeInfo::with_oid(Oid(3807))
+            }
+
+            fn array_compatible(ty: &PgTypeInfo) -> bool {
+                matches!(unwrap_domain(ty).kind(), PgTypeKind::Array(element) if Self::compatible(element))
+            }
+        }
+
+        impl<'r, R: Read<Postgres>> Decode<'r, crate::sqlx::Postgres> for Document<Postgres, R> {
+            fn decode(value: PgValueRef<'r>) -> Result<Self, BoxDynError> {
+                Self::decode_pg_binary(value.as_bytes()?, 0)
+            }
+        }
+
+        texts!(PgLTree, PgLQuery);
+
+        impl Text<Postgres> for Oid {
+            type Value = Self;
+            fn read(text: &str) -> Option<Self> {
+                text.parse().ok().map(Oid)
+            }
+        }
+
+        impl Read<Postgres> for super::Hstore<PgHstore> {
+            type Value = PgHstore;
+            fn read<'de, D: serde::Deserializer<'de>>(json: D, _: &super::super::At<'_>) -> Result<PgHstore, D::Error> {
+                serde::Deserialize::deserialize(json).map(PgHstore)
+            }
+        }
+    }
+
+    texts!(bool, u64);
     #[cfg(feature = "ipnetwork")]
+    texts!(::ipnetwork::IpNetwork);
+    #[cfg(all(feature = "ipnetwork", feature = "sqlx_0_8"))]
     texts!(crate::sqlx::types::ipnetwork::IpNetwork);
     #[cfg(feature = "mac_address")]
-    texts!(crate::sqlx::types::mac_address::MacAddress);
+    texts!(::mac_address::MacAddress);
 
     /// An address with no prefix is a host's, whose prefix Postgres leaves out.
     #[cfg(feature = "ipnet")]
-    impl Text<Postgres> for crate::sqlx::types::ipnet::IpNet {
+    impl Text<Postgres> for ::ipnet::IpNet {
         type Value = Self;
         fn read(text: &str) -> Option<Self> {
             text.parse().ok().or_else(|| text.parse::<std::net::IpAddr>().ok().map(Self::from))
@@ -550,25 +611,26 @@ mod postgres {
     }
 
     #[cfg(feature = "bit-vec")]
-    impl Text<Postgres> for crate::sqlx::types::BitVec {
-        type Value = Self;
-        fn read(text: &str) -> Option<Self> {
-            text.bytes().all(|b| matches!(b, b'0' | b'1')).then(|| text.bytes().map(|b| b == b'1').collect())
-        }
+    macro_rules! bits {
+        ($ty:ty) => {
+            impl Text<Postgres> for $ty {
+                type Value = Self;
+                fn read(text: &str) -> Option<Self> {
+                    text.bytes().all(|b| matches!(b, b'0' | b'1')).then(|| text.bytes().map(|b| b == b'1').collect())
+                }
+            }
+        };
     }
+    #[cfg(feature = "bit-vec")]
+    bits!(::bit_vec::BitVec);
+    #[cfg(all(feature = "bit-vec", feature = "sqlx_0_8"))]
+    bits!(crate::sqlx::types::BitVec);
 
     #[cfg(feature = "rust_decimal")]
-    impl Text<Postgres> for crate::sqlx::types::Decimal {
+    impl Text<Postgres> for ::rust_decimal::Decimal {
         type Value = Self;
         fn read(text: &str) -> Option<Self> {
             Self::from_str_exact(text).ok()
-        }
-    }
-
-    impl Text<Postgres> for Oid {
-        type Value = Self;
-        fn read(text: &str) -> Option<Self> {
-            text.parse().ok().map(Oid)
         }
     }
 
@@ -604,82 +666,76 @@ mod postgres {
     }
 
     /// The C locale's form, as `-$1,234.50`: another's says nowhere which character is its point.
-    impl Text<Postgres> for PgMoney {
-        type Value = Self;
-        fn read(text: &str) -> Option<Self> {
-            let (minus, amount) = text.strip_prefix('-').map_or((false, text), |amount| (true, amount));
-            let (whole, cents) = amount.strip_prefix('$')?.split_once('.')?;
-            let digits: String = whole.split(',').chain([cents]).collect();
-            if cents.len() != 2 || !digits.bytes().all(|b| b.is_ascii_digit()) {
-                return None;
-            }
-            format!("{}{digits}", if minus { "-" } else { "" }).parse().ok().map(PgMoney)
+    fn cents(text: &str) -> Option<i64> {
+        let (minus, amount) = text.strip_prefix('-').map_or((false, text), |amount| (true, amount));
+        let (whole, cents) = amount.strip_prefix('$')?.split_once('.')?;
+        let digits: String = whole.split(',').chain([cents]).collect();
+        if cents.len() != 2 || !digits.bytes().all(|b| b.is_ascii_digit()) {
+            return None;
         }
+        format!("{}{digits}", if minus { "-" } else { "" }).parse().ok()
     }
 
-    /// An interval in the session's `intervalstyle`, of the two Postgres and other clients read:
+    /// An interval's months, days and microseconds, in the session's `intervalstyle`, of the two Postgres and other clients read:
     /// `postgres`, as `1 year 2 mons -3 days +04:05:06.789`, and `iso_8601`, as `P1Y2M-3DT4H5M6.789S`.
-    impl Text<Postgres> for PgInterval {
-        type Value = Self;
-        fn read(text: &str) -> Option<Self> {
-            let (mut months, mut days, mut micros) = (0i64, 0i64, 0i128);
-            // Seconds with a fraction, as microseconds, whose sign a `-0.5` has and its `0` doesn't.
-            let seconds = |text: &str| -> Option<i128> {
-                let (minus, digits) = text.strip_prefix('-').map_or((false, text), |digits| (true, digits));
-                let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
-                let micros = whole.parse::<i128>().ok()?.checked_mul(1_000_000)? + i128::from(crate::moment::number(&format!("{fraction:0<6}"), 6)?);
-                Some(if minus { -micros } else { micros })
-            };
-            match text {
-                "infinity" => return Some(PgInterval { months: i32::MAX, days: i32::MAX, microseconds: i64::MAX }),
-                "-infinity" => return Some(PgInterval { months: i32::MIN, days: i32::MIN, microseconds: i64::MIN }),
-                _ => {}
-            }
-            if let Some(iso) = text.strip_prefix('P') {
-                let (date, clock) = iso.split_once('T').unwrap_or((iso, ""));
-                for (part, clock) in [(date, false), (clock, true)] {
-                    for field in part.split_inclusive(|c: char| c.is_ascii_uppercase()) {
-                        let (number, unit) = field.split_at_checked(field.len() - 1)?;
-                        match (unit, clock) {
-                            ("Y", false) => months += number.parse::<i64>().ok()?.checked_mul(12)?,
-                            ("M", false) => months += number.parse::<i64>().ok()?,
-                            ("D", false) => days += number.parse::<i64>().ok()?,
-                            ("H", true) => micros += number.parse::<i128>().ok()?.checked_mul(3_600_000_000)?,
-                            ("M", true) => micros += number.parse::<i128>().ok()?.checked_mul(60_000_000)?,
-                            ("S", true) => micros += seconds(number)?,
-                            _ => return None,
-                        }
-                    }
-                }
-            } else {
-                let mut fields = text.split(' ');
-                while let Some(field) = fields.next() {
-                    if let Some((hours, rest)) = field.split_once(':') {
-                        let (minutes, rest) = rest.split_once(':')?;
-                        let clock = i128::from(hours.trim_start_matches(['+', '-']).parse::<u64>().ok()?) * 3_600_000_000 + minutes.parse::<i128>().ok()? * 60_000_000 + seconds(rest)?;
-                        micros += if hours.starts_with('-') { -clock } else { clock };
-                        continue;
-                    }
-                    let number = field.parse::<i64>().ok()?;
-                    match fields.next()? {
-                        "year" | "years" => months += number.checked_mul(12)?,
-                        "mon" | "mons" => months += number,
-                        "day" | "days" => days += number,
+    fn interval(text: &str) -> Option<(i32, i32, i64)> {
+        let (mut months, mut days, mut micros) = (0i64, 0i64, 0i128);
+        // Seconds with a fraction, as microseconds, whose sign a `-0.5` has and its `0` doesn't.
+        let seconds = |text: &str| -> Option<i128> {
+            let (minus, digits) = text.strip_prefix('-').map_or((false, text), |digits| (true, digits));
+            let (whole, fraction) = digits.split_once('.').unwrap_or((digits, ""));
+            let micros = whole.parse::<i128>().ok()?.checked_mul(1_000_000)? + i128::from(crate::moment::number(&format!("{fraction:0<6}"), 6)?);
+            Some(if minus { -micros } else { micros })
+        };
+        match text {
+            "infinity" => return Some((i32::MAX, i32::MAX, i64::MAX)),
+            "-infinity" => return Some((i32::MIN, i32::MIN, i64::MIN)),
+            _ => {}
+        }
+        if let Some(iso) = text.strip_prefix('P') {
+            let (date, clock) = iso.split_once('T').unwrap_or((iso, ""));
+            for (part, clock) in [(date, false), (clock, true)] {
+                for field in part.split_inclusive(|c: char| c.is_ascii_uppercase()) {
+                    let (number, unit) = field.split_at_checked(field.len() - 1)?;
+                    match (unit, clock) {
+                        ("Y", false) => months += number.parse::<i64>().ok()?.checked_mul(12)?,
+                        ("M", false) => months += number.parse::<i64>().ok()?,
+                        ("D", false) => days += number.parse::<i64>().ok()?,
+                        ("H", true) => micros += number.parse::<i128>().ok()?.checked_mul(3_600_000_000)?,
+                        ("M", true) => micros += number.parse::<i128>().ok()?.checked_mul(60_000_000)?,
+                        ("S", true) => micros += seconds(number)?,
                         _ => return None,
                     }
                 }
             }
-            Some(PgInterval { months: months.try_into().ok()?, days: days.try_into().ok()?, microseconds: micros.try_into().ok()? })
+        } else {
+            let mut fields = text.split(' ');
+            while let Some(field) = fields.next() {
+                if let Some((hours, rest)) = field.split_once(':') {
+                    let (minutes, rest) = rest.split_once(':')?;
+                    let clock = i128::from(hours.trim_start_matches(['+', '-']).parse::<u64>().ok()?) * 3_600_000_000 + minutes.parse::<i128>().ok()? * 60_000_000 + seconds(rest)?;
+                    micros += if hours.starts_with('-') { -clock } else { clock };
+                    continue;
+                }
+                let number = field.parse::<i64>().ok()?;
+                match fields.next()? {
+                    "year" | "years" => months += number.checked_mul(12)?,
+                    "mon" | "mons" => months += number,
+                    "day" | "days" => days += number,
+                    _ => return None,
+                }
+            }
         }
+        Some((months.try_into().ok()?, days.try_into().ok()?, micros.try_into().ok()?))
     }
 
-    /// An hstore is an object of its keys, each value text or null.
-    pub struct Hstore;
+    /// An hstore is an object of its keys, each value text or null, as the driver's own type.
+    pub struct Hstore<T>(PhantomData<T>);
 
-    impl Read<Postgres> for Hstore {
-        type Value = PgHstore;
-        fn read<'de, D: serde::Deserializer<'de>>(json: D, _: &super::At<'_>) -> Result<PgHstore, D::Error> {
-            Deserialize::deserialize(json).map(PgHstore)
+    impl Read<Postgres> for Hstore<HashMap<String, Option<String>>> {
+        type Value = HashMap<String, Option<String>>;
+        fn read<'de, D: serde::Deserializer<'de>>(json: D, _: &super::At<'_>) -> Result<Self::Value, D::Error> {
+            Deserialize::deserialize(json)
         }
     }
 
@@ -709,7 +765,7 @@ mod postgres {
     /// bound that has a comma, a space or a bracket in quotes, and an unbounded side with none. No
     /// `PgRange` is empty.
     #[allow(clippy::type_complexity)]
-    fn bounds<T: Text<Postgres>>(text: &str) -> Option<(PgRange<T::Value>, &str)> {
+    fn bounds<T: Text<Postgres>>(text: &str) -> Option<((Bound<T::Value>, Bound<T::Value>), &str)> {
         let mut chars = text.char_indices().peekable();
         let open = chars.next()?.1;
         // A bound's text, and the character that ends it.
@@ -738,29 +794,34 @@ mod postgres {
         if !matches!(open, '[' | '(') || close == ',' {
             return None;
         }
-        Some((PgRange { start: side(start, open == '[')?, end: side(end, close == ']')? }, &text[after..]))
+        Some(((side(start, open == '[')?, side(end, close == ']')?), &text[after..]))
     }
 
-    /// A range of the values `T` reads.
-    pub struct Range<T>(PhantomData<T>);
+    /// A driver's own type of a range.
+    pub trait Ranged<T> {
+        fn of(bounds: (Bound<T>, Bound<T>)) -> Self;
+    }
 
-    impl<T: Text<Postgres>> Text<Postgres> for Range<T> {
-        type Value = PgRange<T::Value>;
-        fn read(text: &str) -> Option<Self::Value> {
-            bounds::<T>(text).filter(|(_, rest)| rest.is_empty()).map(|(range, _)| range)
+    /// A range of the values `T` reads, as the driver's own type `R`.
+    pub struct Range<R, T>(PhantomData<(R, T)>);
+
+    impl<R: Ranged<T::Value>, T: Text<Postgres>> Text<Postgres> for Range<R, T> {
+        type Value = R;
+        fn read(text: &str) -> Option<R> {
+            bounds::<T>(text).filter(|(_, rest)| rest.is_empty()).map(|(bounds, _)| R::of(bounds))
         }
     }
 
     /// A multirange, `{[1,3),[5,8)}`.
-    pub struct Multirange<T>(PhantomData<T>);
+    pub struct Multirange<R, T>(PhantomData<(R, T)>);
 
-    impl<T: Text<Postgres>> Text<Postgres> for Multirange<T> {
-        type Value = Vec<PgRange<T::Value>>;
-        fn read(text: &str) -> Option<Self::Value> {
+    impl<R: Ranged<T::Value>, T: Text<Postgres>> Text<Postgres> for Multirange<R, T> {
+        type Value = Vec<R>;
+        fn read(text: &str) -> Option<Vec<R>> {
             let (mut rest, mut ranges) = (text.strip_prefix('{')?.strip_suffix('}')?, Vec::new());
             while !rest.is_empty() {
                 let (range, after) = bounds::<T>(rest)?;
-                ranges.push(range);
+                ranges.push(R::of(range));
                 rest = match after.strip_prefix(',') {
                     Some("") => return None,
                     Some(more) => more,
@@ -772,20 +833,146 @@ mod postgres {
         }
     }
 
+    /// The numbers a geometric value's text holds between its brackets, as `[(1,2),(3,4)]`.
+    fn numbers(text: &str) -> Option<Vec<f64>> {
+        let between = |c: char| "()[]{}<>, ".contains(c);
+        text.split(between).filter(|number| !number.is_empty()).map(<f64 as Text<Postgres>>::read).collect()
+    }
+
+    fn all<const N: usize>(text: &str) -> Option<[f64; N]> {
+        numbers(text)?.try_into().ok()
+    }
+
+    /// The points of a path's or a polygon's text, each made by `point`.
+    fn points<P>(text: &str, point: impl Fn(f64, f64) -> P) -> Option<Vec<P>> {
+        let numbers = numbers(text).filter(|numbers| numbers.len() % 2 == 0)?;
+        Some(numbers.chunks(2).map(|pair| point(pair[0], pair[1])).collect())
+    }
+
+    /// Reads the types of `$types`, which has the fields of [`crate::pg_types`]'s.
+    macro_rules! pg_values {
+        ($driver:ident, $($types:tt)*) => {
+            mod $driver {
+                use super::{all, cents, interval, numbers, points, Postgres, Ranged, Text};
+                use std::ops::Bound;
+                use $($types)*::{PgBox, PgCircle, PgCube, PgInterval, PgLSeg, PgLine, PgMoney, PgPath, PgPoint, PgPolygon, PgRange};
+                #[cfg(any(feature = "chrono", feature = "_time"))]
+                use $($types)*::PgTimeTz;
+
+                impl<T> Ranged<T> for PgRange<T> {
+                    fn of((start, end): (Bound<T>, Bound<T>)) -> Self {
+                        PgRange { start, end }
+                    }
+                }
+
+                impl Text<Postgres> for PgMoney {
+                    type Value = Self;
+                    fn read(text: &str) -> Option<Self> {
+                        cents(text).map(PgMoney)
+                    }
+                }
+
+                impl Text<Postgres> for PgInterval {
+                    type Value = Self;
+                    fn read(text: &str) -> Option<Self> {
+                        interval(text).map(|(months, days, microseconds)| PgInterval { months, days, microseconds })
+                    }
+                }
+
+                impl Text<Postgres> for PgPoint {
+                    type Value = Self;
+                    fn read(text: &str) -> Option<Self> {
+                        all(text).map(|[x, y]| PgPoint { x, y })
+                    }
+                }
+
+                impl Text<Postgres> for PgLine {
+                    type Value = Self;
+                    fn read(text: &str) -> Option<Self> {
+                        all(text).map(|[a, b, c]| PgLine { a, b, c })
+                    }
+                }
+
+                impl Text<Postgres> for PgLSeg {
+                    type Value = Self;
+                    fn read(text: &str) -> Option<Self> {
+                        all(text).map(|[start_x, start_y, end_x, end_y]| PgLSeg { start_x, start_y, end_x, end_y })
+                    }
+                }
+
+                impl Text<Postgres> for PgBox {
+                    type Value = Self;
+                    fn read(text: &str) -> Option<Self> {
+                        all(text).map(|[upper_right_x, upper_right_y, lower_left_x, lower_left_y]| PgBox { upper_right_x, upper_right_y, lower_left_x, lower_left_y })
+                    }
+                }
+
+                impl Text<Postgres> for PgCircle {
+                    type Value = Self;
+                    fn read(text: &str) -> Option<Self> {
+                        all(text).map(|[x, y, radius]| PgCircle { x, y, radius })
+                    }
+                }
+
+                impl Text<Postgres> for PgPath {
+                    type Value = Self;
+                    fn read(text: &str) -> Option<Self> {
+                        points(text, |x, y| PgPoint { x, y }).map(|points| PgPath { closed: text.starts_with('('), points })
+                    }
+                }
+
+                impl Text<Postgres> for PgPolygon {
+                    type Value = Self;
+                    fn read(text: &str) -> Option<Self> {
+                        points(text, |x, y| PgPoint { x, y }).map(|points| PgPolygon { points })
+                    }
+                }
+
+                /// One corner, `(1, 2)`, for a cube that is a point, and else two.
+                impl Text<Postgres> for PgCube {
+                    type Value = Self;
+                    fn read(text: &str) -> Option<Self> {
+                        let corners = text.split("),(").map(numbers).collect::<Option<Vec<_>>>()?;
+                        Some(match corners.as_slice() {
+                            [point] => match point.as_slice() {
+                                [x] => PgCube::Point(*x),
+                                _ => PgCube::ZeroVolume(point.clone()),
+                            },
+                            [a, b] if a.len() == b.len() => match (a.as_slice(), b.as_slice()) {
+                                ([a], [b]) => PgCube::OneDimensionInterval(*a, *b),
+                                _ => PgCube::MultiDimension(corners),
+                            },
+                            _ => return None,
+                        })
+                    }
+                }
+
+                #[cfg(feature = "chrono")]
+                moments!(Postgres, |parts| parts, PgTimeTz<::chrono::NaiveTime, ::chrono::FixedOffset>);
+                #[cfg(feature = "_time")]
+                moments!(Postgres, |parts| parts, PgTimeTz<::time::Time, ::time::UtcOffset>);
+            }
+        };
+    }
+    #[cfg(feature = "_sqlx")]
+    pg_values!(of_sqlx, crate::sqlx::postgres::types);
+    pg_values!(of_reylo, crate::pg_types);
+
     // An instant's text always has its offset.
     #[cfg(feature = "chrono")]
-    moments!(Postgres, |parts| parts, ::chrono::NaiveDate, ::chrono::NaiveTime, ::chrono::NaiveDateTime, ::chrono::DateTime<::chrono::Utc>, crate::sqlx::postgres::types::PgTimeTz<::chrono::NaiveTime, ::chrono::FixedOffset>);
+    moments!(Postgres, |parts| parts, ::chrono::NaiveDate, ::chrono::NaiveTime, ::chrono::NaiveDateTime, ::chrono::DateTime<::chrono::Utc>);
     #[cfg(feature = "_time")]
-    moments!(Postgres, |parts| parts, ::time::Date, ::time::Time, ::time::PrimitiveDateTime, ::time::OffsetDateTime, crate::sqlx::postgres::types::PgTimeTz<::time::Time, ::time::UtcOffset>);
+    moments!(Postgres, |parts| parts, ::time::Date, ::time::Time, ::time::PrimitiveDateTime, ::time::OffsetDateTime);
 
     #[cfg(test)]
     mod tests {
-        use super::{bounds, PgInterval, PgMoney, PgRange, Text};
+        use super::{bounds, cents, interval, Text};
+        use crate::pg_types::{PgCircle, PgCube, PgPath, PgPoint};
         use std::ops::Bound::{Excluded, Included, Unbounded};
 
         #[test]
         fn a_range_s_text_is_its_bounds() {
-            let read = |text: &'static str| bounds::<String>(text).map(|(PgRange { start, end }, rest)| (start, end, rest));
+            let read = |text: &'static str| bounds::<String>(text).map(|((start, end), rest)| (start, end, rest));
             assert_eq!(read("[a,b)"), Some((Included("a".into()), Excluded("b".into()), "")));
             assert_eq!(read(r#"("a, ""b"")",c\]d],[x,y]"#), Some((Excluded(r#"a, "b")"#.into()), Included("c]d".into()), ",[x,y]")));
             // No text and empty text are two bounds.
@@ -798,7 +985,7 @@ mod postgres {
 
         #[test]
         fn an_interval_is_its_months_days_and_microseconds_in_either_style() {
-            let read = |text: &str| <PgInterval as Text<super::Postgres>>::read(text).map(|i| (i.months, i.days, i.microseconds));
+            let read = interval;
             assert_eq!(read("1 year 2 mons 3 days 04:05:06.789"), Some((14, 3, 14_706_789_000)));
             assert_eq!(read("P1Y2M3DT4H5M6.789S"), read("1 year 2 mons 3 days 04:05:06.789"));
             assert_eq!(read("-1 days +01:00:00"), Some((0, -1, 3_600_000_000)));
@@ -816,9 +1003,21 @@ mod postgres {
 
         #[test]
         fn money_is_the_c_locale_s() {
-            let read = |text: &str| <PgMoney as Text<super::Postgres>>::read(text).map(|money| money.0);
+            let read = cents;
             assert_eq!((read("$1.50"), read("-$1,234.50"), read("-$92,233,720,368,547,758.08")), (Some(150), Some(-123_450), Some(i64::MIN)));
             assert_eq!((read("1.234,50 €"), read("$1,234"), read("$1.234"), read("$92,233,720,368,547,758.08")), (None, None, None, None));
+        }
+
+        #[test]
+        fn a_shape_is_its_numbers() {
+            let (point, circle) = (<PgPoint as Text<super::Postgres>>::read, <PgCircle as Text<super::Postgres>>::read);
+            assert_eq!((point("(1.5,-2)"), point("(1,2,3)"), point("(1,x)")), (Some(PgPoint { x: 1.5, y: -2.0 }), None, None));
+            assert_eq!(circle("<(1,2),Infinity>"), Some(PgCircle { x: 1.0, y: 2.0, radius: f64::INFINITY }));
+            let path = |text: &str| <PgPath as Text<super::Postgres>>::read(text).map(|path| (path.closed, path.points.len()));
+            assert_eq!((path("[(0,0),(1,1)]"), path("((0,0),(1,1),(2,0))"), path("((0,0),1)")), (Some((false, 2)), Some((true, 3)), None));
+            let cube = <PgCube as Text<super::Postgres>>::read;
+            assert_eq!((cube("(1)"), cube("(1, 2)")), (Some(PgCube::Point(1.0)), Some(PgCube::ZeroVolume(vec![1.0, 2.0]))));
+            assert_eq!((cube("(1),(2)"), cube("(1, 2),(3, 4)")), (Some(PgCube::OneDimensionInterval(1.0, 2.0)), Some(PgCube::MultiDimension(vec![vec![1.0, 2.0], vec![3.0, 4.0]]))));
         }
 
         #[test]
@@ -837,25 +1036,25 @@ pub use postgres::HalfVector;
 
 #[cfg(feature = "mysql")]
 mod mysql {
-    use super::{Document, Read, Text};
-    use crate::sqlx::error::BoxDynError;
+    use super::{base64_bytes, Document, MySql, Read, Text};
     use crate::sqlx::mysql::types::{MySqlTime, MySqlTimeSign};
-    use crate::sqlx::mysql::{MySql, MySqlTypeInfo, MySqlValueRef};
+    use crate::sqlx::mysql::{MySql as OnSqlx, MySqlTypeInfo, MySqlValueRef};
     use crate::sqlx::{Decode, Type, TypeInfo};
+    use crate::BoxError as BoxDynError;
 
-    impl<R: Read<MySql>> Type<MySql> for Document<MySql, R> {
+    impl<R: Read<MySql>> Type<OnSqlx> for Document<MySql, R> {
         fn type_info() -> MySqlTypeInfo {
-            <str as Type<MySql>>::type_info()
+            <str as Type<OnSqlx>>::type_info()
         }
 
         fn compatible(ty: &MySqlTypeInfo) -> bool {
-            ty.name() == "JSON" || <Vec<u8> as Type<MySql>>::compatible(ty)
+            ty.name() == "JSON" || <Vec<u8> as Type<OnSqlx>>::compatible(ty)
         }
     }
 
-    impl<'r, R: Read<MySql>> Decode<'r, MySql> for Document<MySql, R> {
+    impl<'r, R: Read<MySql>> Decode<'r, OnSqlx> for Document<MySql, R> {
         fn decode(value: MySqlValueRef<'r>) -> Result<Self, BoxDynError> {
-            Self::parse(std::str::from_utf8(<&[u8] as Decode<'r, MySql>>::decode(value)?)?)
+            Self::parse(std::str::from_utf8(<&[u8] as Decode<'r, OnSqlx>>::decode(value)?)?)
         }
     }
 
@@ -869,23 +1068,6 @@ mod mysql {
                 _ => Some(text.as_bytes().to_vec()),
             }
         }
-    }
-
-    fn base64_bytes(text: &str) -> Option<Vec<u8>> {
-        let digits = text.bytes().filter(|b| !b.is_ascii_whitespace() && *b != b'=').map(|b| match b {
-            b'A'..=b'Z' => Some(b - b'A'),
-            b'a'..=b'z' => Some(b - b'a' + 26),
-            b'0'..=b'9' => Some(b - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
-        });
-        let digits = digits.collect::<Option<Vec<u8>>>()?;
-        let groups = digits.chunks(4).map(|group| {
-            let bits = group.iter().fold(0u32, |bits, digit| bits << 6 | u32::from(*digit)) << (6 * (4 - group.len()));
-            bits.to_be_bytes()[1..].iter().copied().take(group.len() - 1).collect::<Vec<u8>>()
-        });
-        Some(groups.flatten().collect())
     }
 
     /// A BIT's bits, which come as bytes, the first the highest.
@@ -915,7 +1097,7 @@ mod mysql {
     }
 
     #[cfg(feature = "rust_decimal")]
-    impl Text<MySql> for crate::sqlx::types::Decimal {
+    impl Text<MySql> for ::rust_decimal::Decimal {
         type Value = Self;
         fn read(text: &str) -> Option<Self> {
             crate::exact::mysql::decimal(text).ok()
@@ -971,24 +1153,24 @@ mod mysql {
 
 #[cfg(feature = "sqlite")]
 mod sqlite {
-    use super::{Document, Read, Text};
-    use crate::sqlx::error::BoxDynError;
-    use crate::sqlx::sqlite::{Sqlite, SqliteTypeInfo, SqliteValueRef};
+    use super::{Document, Read, Sqlite, Text};
+    use crate::sqlx::sqlite::{Sqlite as OnSqlx, SqliteTypeInfo, SqliteValueRef};
     use crate::sqlx::{Decode, Type};
+    use crate::BoxError as BoxDynError;
 
-    impl<R: Read<Sqlite>> Type<Sqlite> for Document<Sqlite, R> {
+    impl<R: Read<Sqlite>> Type<OnSqlx> for Document<Sqlite, R> {
         fn type_info() -> SqliteTypeInfo {
-            <str as Type<Sqlite>>::type_info()
+            <str as Type<OnSqlx>>::type_info()
         }
 
         fn compatible(ty: &SqliteTypeInfo) -> bool {
-            <str as Type<Sqlite>>::compatible(ty)
+            <str as Type<OnSqlx>>::compatible(ty)
         }
     }
 
-    impl<'r, R: Read<Sqlite>> Decode<'r, Sqlite> for Document<Sqlite, R> {
+    impl<'r, R: Read<Sqlite>> Decode<'r, OnSqlx> for Document<Sqlite, R> {
         fn decode(value: SqliteValueRef<'r>) -> Result<Self, BoxDynError> {
-            Self::parse(<&str as Decode<'r, Sqlite>>::decode(value)?)
+            Self::parse(<&str as Decode<'r, OnSqlx>>::decode(value)?)
         }
     }
 
@@ -1005,10 +1187,78 @@ mod sqlite {
     }
 }
 
+/// What `for json` writes.
+#[cfg(feature = "tiberius_0_13")]
+mod sqlserver {
+    use super::{base64_bytes, SqlServer, Text};
+
+    impl Text<SqlServer> for bool {
+        type Value = Self;
+        fn read(text: &str) -> Option<Self> {
+            text.parse().ok()
+        }
+    }
+
+    impl Text<SqlServer> for Vec<u8> {
+        type Value = Self;
+        fn read(text: &str) -> Option<Self> {
+            base64_bytes(text)
+        }
+    }
+
+    #[cfg(feature = "rust_decimal")]
+    impl Text<SqlServer> for ::rust_decimal::Decimal {
+        type Value = Self;
+        fn read(text: &str) -> Option<Self> {
+            Self::from_str_exact(text).ok()
+        }
+    }
+
+    /// A `datetimeoffset`, whose offset of zero is written `Z`.
+    #[cfg(feature = "tiberius_0_13")]
+    impl<T> Text<SqlServer> for crate::tds::Zoned<T>
+    where
+        crate::tds::Zoned<T>: crate::moment::Moment,
+    {
+        type Value = T;
+        fn read(text: &str) -> Option<T> {
+            let parts = match text.strip_suffix('Z') {
+                Some(local) => crate::moment::Parts { east: Some(0), ..crate::moment::iso(local)? },
+                None => crate::moment::iso(text)?,
+            };
+            <Self as crate::moment::Moment>::of(parts).map(|zoned| zoned.0)
+        }
+    }
+
+    #[cfg(feature = "chrono")]
+    moments!(SqlServer, |parts| parts, ::chrono::NaiveDate, ::chrono::NaiveTime, ::chrono::NaiveDateTime);
+    #[cfg(feature = "_time")]
+    moments!(SqlServer, |parts| parts, ::time::Date, ::time::Time, ::time::PrimitiveDateTime);
+
+    #[cfg(test)]
+    mod tests {
+        use super::*;
+
+        #[test]
+        fn a_value_is_read_from_what_for_json_writes() {
+            assert_eq!((<Vec<u8> as Text<SqlServer>>::read("AQI="), <Vec<u8> as Text<SqlServer>>::read("")), (Some(vec![1, 2]), Some(vec![])));
+            assert_eq!((<bool as Text<SqlServer>>::read("true"), <bool as Text<SqlServer>>::read("1")), (Some(true), None));
+            assert_eq!(<f64 as Text<SqlServer>>::read("1.500000000000000e+000"), Some(1.5));
+        }
+
+        #[cfg(all(feature = "jiff", feature = "tiberius_0_13"))]
+        #[test]
+        fn an_offset_of_zero_is_utc() {
+            let read = |text: &str| <crate::tds::Zoned<::jiff::ZonedDateTime> as Text<SqlServer>>::read(text).map(|at| at.to_string());
+            assert_eq!(read("2026-10-20T10:00:00.1234567-07:00").as_deref(), Some("2026-10-20T10:00:00.1234567-07:00[-07:00]"));
+            assert_eq!(read("2026-10-20T10:00:00Z").as_deref(), Some("2026-10-20T10:00:00+00:00[UTC]"));
+        }
+    }
+}
+
 #[cfg(all(test, feature = "postgres"))]
 mod tests {
-    use super::{Any, Built, Document, Fields, Keyed, List, Maybe, Object, Read, Scalar, Typed};
-    use crate::sqlx::Postgres;
+    use super::{Any, Built, Document, Fields, Keyed, List, Maybe, Object, Postgres, Read, Scalar, Typed};
     use serde::de::MapAccess;
     use serde_json::json;
 

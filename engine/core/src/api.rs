@@ -328,22 +328,26 @@ impl Column {
 
 /// What about a query a query written around it, which filters, sorts and pages its rows, would
 /// undo or could not take: an ORDER BY at its outermost level, whose order the query around it need
-/// not keep; a LIMIT, OFFSET or FETCH there, which would page the rows before the query around it
+/// not keep, though the rows a DISTINCT ON keeps by it stay the same; a LIMIT, OFFSET or FETCH there, which would page the rows before the query around it
 /// filters them; a locking clause, which would lock every row before the query around it filters
 /// and pages them; and a data-modifying WITH, which a database takes only at the top of a statement.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
 pub struct Outer {
     /// It ends with an ORDER BY.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub order: bool,
+    /// That ORDER BY says which row of each group a DISTINCT ON or a LIMIT BY keeps.
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
+    pub picks: bool,
     /// It ends with a LIMIT, an OFFSET or a FETCH.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub limit: bool,
     /// It locks the rows it reads (`FOR UPDATE`, `FOR SHARE`).
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub lock: bool,
     /// It writes, in a WITH query that inserts, updates or deletes.
-    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    #[serde(skip_serializing_if = "std::ops::Not::not")]
     pub writes: bool,
     /// Where in the rewritten statement its last token ends, as a byte offset, where comments or
     /// semicolons follow it ([`crate::lex::body_end`]): a query written around the statement takes
@@ -351,6 +355,10 @@ pub struct Outer {
     /// reads a block comment left open to the end of the text. Absent where only whitespace follows.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub end: Option<usize>,
+    /// Where in the rewritten statement the query its leading `with` names tables for starts, as a byte offset, on SQL
+    /// Server ([`crate::lex::with_end`]): a query written around the statement goes after its `with`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub with: Option<usize>,
 }
 
 /// A statement's analysis, on the wire and in `reylo/.cache/`. Read back, it lacks what no reader of
@@ -556,6 +564,7 @@ fn finish(analysis: &mut Analysis, sql: &str, dialect: Dialect) {
     }
     if let Some(outer) = analysis.outer.as_mut() {
         outer.end = crate::lex::body_end(&analysis.rewritten.sql, dialect, analysis.sql_mode);
+        outer.with = if dialect == Dialect::Sqlserver { crate::lex::with_end(&analysis.rewritten.sql, dialect) } else { None };
     }
     #[cfg(feature = "reading")]
     {
@@ -742,6 +751,14 @@ pub fn project_file(request: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn what_a_query_around_a_statement_is_told_reads_back() {
+        for outer in [Outer::default(), Outer { order: true, picks: true, ..Outer::default() }, Outer { limit: true, lock: true, writes: true, end: Some(9), with: Some(4), ..Outer::default() }] {
+            let json = serde_json::to_string(&outer).unwrap();
+            assert_eq!(serde_json::from_str::<Outer>(&json).unwrap(), outer, "{json}");
+        }
+    }
 
     #[test]
     fn answers_the_project_file_with_the_hosts_variables() {

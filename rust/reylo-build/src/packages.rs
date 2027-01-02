@@ -6,12 +6,12 @@
 use crate::analysis::{version, Version};
 use crate::{Enabled, Overrides};
 use proc_macro2::Span;
+use reylo_engine::project::manifest::{self, place, together, Driver, Drivers};
 use reylo_engine_core::config::Project;
 use serde_json::Value;
 use std::collections::BTreeMap;
 use std::path::{Path, PathBuf};
 use std::sync::Mutex;
-use std::time::{Duration, Instant};
 
 mod platform;
 
@@ -20,6 +20,11 @@ mod platform;
 pub(crate) fn package_dir(file: &Path) -> PathBuf {
     let parent = file.parent().unwrap_or(file);
     parent.ancestors().find(|d| d.join("Cargo.toml").is_file()).unwrap_or(parent).to_path_buf()
+}
+
+/// The name a package's manifest gives it, or nothing.
+pub(crate) fn package_name(package: &Path) -> String {
+    manifest::read(&package.join("Cargo.toml")).and_then(|(own, _)| own["name"].as_str().map(String::from)).unwrap_or_default()
 }
 
 /// Both the package and its workspace can set the dependency's features. A change to either
@@ -45,8 +50,9 @@ impl TargetFeatures {
     }
 
     /// A statement's module, as its project asks: `rust.codecs` picks among the crates enabled.
-    pub(crate) fn module(self, dialect: crate::Dialect, analysis: &Value, project: &Project, shared: bool) -> Result<crate::Generated, String> {
-        let render = |enabled: Enabled| enabled.features(enabled, project).module(dialect, analysis, Span::call_site(), &Overrides::default(), shared).map_err(|e| e.to_string());
+    pub(crate) fn module(self, dialect: crate::Dialect, driver: crate::Driver, analysis: &Value, project: &Project, queryable: Option<crate::clauses::Queryable>, shared: bool) -> Result<crate::Generated, String> {
+        let overrides = Overrides { queryable, ..Default::default() };
+        let render = |enabled: Enabled| enabled.features(enabled, project).on(driver).module(dialect, analysis, Span::call_site(), &overrides, shared).map_err(|e| e.to_string());
         let result = render(self.known);
         if let Some(possible) = self.possible {
             let same = match (&result, render(possible)) {
@@ -89,21 +95,20 @@ pub(crate) fn crate_options(package: &Path) -> PackageOptions {
     if !manifest.is_file() {
         return options;
     }
-    options.manifests.push(manifest.clone());
-    let Some(metadata) = cargo_metadata(&manifest) else { return options };
-    if let Some(root) = metadata["workspace_root"].as_str() {
-        options.manifests.push(Path::new(root).join("Cargo.toml"));
-    }
-    let Some(own) = package_in(&metadata, &manifest) else { return options };
+    let Some((own, manifests)) = manifest::read(&manifest) else {
+        options.manifests.push(manifest);
+        return options;
+    };
+    options.manifests = manifests;
     let building = std::env::var_os("TARGET").is_some() && std::env::var_os("CARGO_MANIFEST_DIR").is_some_and(|d| std::fs::canonicalize(d).ok() == std::fs::canonicalize(package).ok());
-    options.features = options_from_package(own, building);
+    options.features = options_from_package(&own, building);
     options
 }
 
 pub(crate) fn options_from_package(own: &Value, building: bool) -> (TargetFeatures, TargetFeatures) {
     let reylo: Vec<&Value> = own["dependencies"].as_array().into_iter().flatten().filter(|d| d["name"] == "reylo" && d["kind"] != "build").collect();
     let mut platform = None;
-    if reylo.iter().any(|d| d["target"].is_string()) {
+    if !together(&reylo) {
         // Cargo itself knows the configured build target, including .cargo/config.toml.
         // Never write a lockfile or fetch anything just to generate a module.
         if !building {
@@ -123,9 +128,13 @@ pub(crate) fn options_from_package(own: &Value, building: bool) -> (TargetFeatur
     declared_features(own, building, reylo, platform.as_ref())
 }
 
+fn dependency_features(own: &Value, building: bool, reylo: &[&Value]) -> Enabled {
+    Enabled::named(&manifest::features(own, building, reylo))
+}
+
 pub(crate) fn declared_features(own: &Value, building: bool, mut reylo: Vec<&Value>, platform: Option<&platform::Target>) -> (TargetFeatures, TargetFeatures) {
     let select = |deps: &[&Value]| {
-        if !deps.iter().any(|d| d["target"].is_string()) {
+        if together(deps) {
             return TargetFeatures::resolved(dependency_features(own, building, deps));
         }
         let active: Vec<_> = deps.iter().copied().filter(|d| d["target"].as_str().is_none_or(|t| platform.is_some_and(|p| p.matches(t)))).collect();
@@ -140,61 +149,6 @@ pub(crate) fn declared_features(own: &Value, building: bool, mut reylo: Vec<&Val
     let normal = if reylo.is_empty() || reylo.len() == all { development } else { select(&reylo) };
     (normal, development)
 }
-
-/// Every feature the package's own features may forward to `reylo` (`fast = ["reylo/chrono"]`).
-fn forwarded_features(own: &Value, reylo: &[&Value]) -> Enabled {
-    let names: Vec<&str> = reylo.iter().map(|d| d["rename"].as_str().unwrap_or("reylo")).collect();
-    let enabled = own["features"].as_object().into_iter().flatten().flat_map(|(_, enables)| enables.as_array().into_iter().flatten()).filter_map(Value::as_str);
-    Enabled::named(&enabled.filter_map(|e| e.split_once('/')).filter(|(dep, _)| names.contains(&dep.trim_end_matches('?'))).map(|(_, name)| name).collect::<Vec<_>>())
-}
-
-fn dependency_features(own: &Value, building: bool, reylo: &[&Value]) -> Enabled {
-    let mut features: Vec<&str> = reylo.iter().flat_map(|d| d["features"].as_array().into_iter().flatten().filter_map(Value::as_str)).collect();
-    let names: Vec<&str> = reylo.iter().map(|d| d["rename"].as_str().unwrap_or("reylo")).collect();
-    if building {
-        for (feature, enables) in own["features"].as_object().into_iter().flatten() {
-            if std::env::var_os(format!("CARGO_FEATURE_{}", feature.to_uppercase().replace('-', "_"))).is_none() {
-                continue;
-            }
-            for enabled in enables.as_array().into_iter().flatten().filter_map(Value::as_str) {
-                let Some((dep, name)) = enabled.split_once('/') else { continue };
-                if names.contains(&dep.trim_end_matches('?')) {
-                    features.push(name);
-                }
-            }
-        }
-    } else if let Some(table) = own["features"].as_object() {
-        // Outside a build script (`reylo generate:rust-sqlx`), Cargo's active feature env vars
-        // are absent; follow the crate's `default` feature transitively so features forwarded from
-        // `default` (such as `reylo/sqlx_0_8` or `reylo/chrono`) are seen too.
-        let mut stack = vec!["default"];
-        let mut seen = std::collections::HashSet::new();
-        while let Some(feat) = stack.pop() {
-            if !seen.insert(feat) {
-                continue;
-            }
-            for enabled in table.get(feat).and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str) {
-                if let Some((dep, name)) = enabled.split_once('/') {
-                    if names.contains(&dep.trim_end_matches('?')) {
-                        features.push(name);
-                    }
-                } else if table.contains_key(enabled) {
-                    stack.push(enabled);
-                }
-            }
-        }
-    }
-    Enabled::named(&features)
-}
-
-/// The package at `manifest`, in its workspace's metadata.
-fn package_in<'m>(metadata: &'m Value, manifest: &Path) -> Option<&'m Value> {
-    let same = |a: &str| std::fs::canonicalize(a).ok() == std::fs::canonicalize(manifest).ok();
-    metadata["packages"].as_array().into_iter().flatten().find(|p| p["manifest_path"].as_str().is_some_and(same))
-}
-
-/// How long to go without asking cargo again of a manifest it couldn't read.
-const UNREAD_TTL: Duration = Duration::from_secs(10);
 
 /// The crates a manifest turns on in `reylo`, and those it may: through one of the package's own
 /// features, whose state no macro is told, or for some build targets.
@@ -219,17 +173,28 @@ pub struct Own {
     development: Asked,
     /// Of the build script's own code.
     build: Asked,
+    drivers: Drivers,
     /// The manifests that say so, the package's and its workspace's, for Cargo to watch: it doesn't count
     /// the features a package asks of a dependency among the package's own inputs.
     pub manifests: Vec<PathBuf>,
 }
 
 impl Own {
+    /// Whether the package's manifest could be read.
+    pub fn is_read(&self) -> bool {
+        !self.manifests.is_empty()
+    }
+
     /// Whether the package may turn on a date library itself for the code in `file`. One whose manifest
-    /// cargo can't read may.
+    /// can't be read may.
     pub fn dates(&self, package: &Path, file: Option<&Path>) -> bool {
         let asked: &[Asked] = if place(package, file).as_deref() == Some("build.rs") { &[self.build] } else { &[self.normal, self.development] };
-        self.manifests.is_empty() || asked.iter().any(|asked| asked.known.or(asked.possible).dates())
+        !self.is_read() || asked.iter().any(|asked| asked.known.or(asked.possible).dates())
+    }
+
+    /// The one of `drivers` the package runs the queries of the code in `file` on, where its manifest says.
+    pub fn driver(&self, package: &Path, file: Option<&Path>, drivers: &[Driver]) -> Option<Driver> {
+        self.drivers.only(package, file, drivers)
     }
 
     /// The crates the manifest turns on for the code in `file`, in a build that has `on`. A family is left
@@ -245,61 +210,38 @@ impl Own {
     }
 }
 
-/// The first part of `file`'s path in the package: `src`, `tests`, `build.rs`.
-fn place(package: &Path, file: Option<&Path>) -> Option<String> {
-    let real = |path: &Path| path.canonicalize().unwrap_or_else(|_| path.to_path_buf());
-    real(file?).strip_prefix(real(package)).ok()?.iter().next()?.to_str().map(String::from)
-}
-
 /// What the manifest of the package at `package` says ([`Own`]), for a macro, whose own features are the
-/// whole build's; nothing where cargo can't read it. Kept while the manifests that say so are as they were.
+/// whole build's; nothing where it can't be read. Kept while the manifests that say so are as they were.
 pub fn own(package: &Path) -> Own {
-    static OWN: Mutex<Vec<(PathBuf, Instant, Vec<Version>, Own)>> = Mutex::new(Vec::new());
+    static OWN: Mutex<Vec<(PathBuf, Vec<Version>, Own)>> = Mutex::new(Vec::new());
     let mut held = OWN.lock().unwrap_or_else(|poisoned| poisoned.into_inner());
-    held.retain(|(dir, at, was, own)| dir != package || if own.manifests.is_empty() { at.elapsed() < UNREAD_TTL } else { own.manifests.iter().map(|path| version(path)).eq(was.iter().copied()) });
-    if let Some((_, _, _, own)) = held.iter().find(|(dir, _, _, _)| dir == package) {
+    held.retain(|(dir, was, own)| dir != package || own.is_read() && own.manifests.iter().map(|path| version(path)).eq(was.iter().copied()));
+    if let Some((_, _, own)) = held.iter().find(|(dir, _, _)| dir == package) {
         return own.clone();
     }
-    // As they were before the read, so that one edited while cargo reads it is read again.
+    // As they were before the read, so that one edited during it is read again.
     let before: BTreeMap<PathBuf, Version> = package.ancestors().map(|dir| dir.join("Cargo.toml")).map(|path| { let was = version(&path); (path, was) }).collect();
-    let own = read_own(&package.join("Cargo.toml")).unwrap_or_default();
+    let own = manifest::read(&manifest::compiled(package)).map(|(own, manifests)| Own { manifests, ..asked_features(&own) }).unwrap_or_default();
     let versions = own.manifests.iter().map(|path| before.get(path).copied().unwrap_or_else(|| version(path))).collect();
-    held.push((package.to_path_buf(), Instant::now(), versions, own.clone()));
+    held.push((package.to_path_buf(), versions, own.clone()));
     own
-}
-
-fn read_own(manifest: &Path) -> Option<Own> {
-    let metadata = cargo_metadata(manifest)?;
-    let own = asked_features(package_in(&metadata, manifest)?);
-    let root = metadata["workspace_root"].as_str().map(|root| Path::new(root).join("Cargo.toml"));
-    let mut manifests = vec![manifest.to_path_buf()];
-    manifests.extend(root.filter(|root| root.canonicalize().ok() != manifest.canonicalize().ok()));
-    Some(Own { manifests, ..own })
 }
 
 fn asked_features(own: &Value) -> Own {
     let (build, reylo): (Vec<&Value>, Vec<&Value>) = own["dependencies"].as_array().into_iter().flatten().filter(|d| d["name"] == "reylo").partition(|d| d["kind"] == "build");
     let asked = |reylo: Vec<&Value>| {
-        let forwarded = forwarded_features(own, &reylo);
+        let forwarded = Enabled::named(&manifest::forwarded(own, &reylo));
         // Without the platform, which cargo would have to be asked for beside the build it is running.
         let (normal, development) = declared_features(own, false, reylo, None);
         let asked = |target: TargetFeatures| Asked { known: target.known, possible: target.possible.unwrap_or_default().or(forwarded) };
         (asked(normal), asked(development))
     };
     let (normal, development) = asked(reylo);
-    Own { normal, development, build: asked(build).0, manifests: Vec::new() }
-}
-
-/// `cargo metadata` of the workspace `manifest` is in, without its dependencies' own: the cargo
-/// running a build script, else the one on the PATH.
-pub(crate) fn cargo_metadata(manifest: &Path) -> Option<Value> {
-    let cargo = std::env::var_os("CARGO").unwrap_or_else(|| "cargo".into());
-    let output = std::process::Command::new(cargo).args(["metadata", "--no-deps", "--format-version", "1", "--offline", "--manifest-path"]).arg(manifest).stderr(std::process::Stdio::null()).output().ok()?;
-    output.status.success().then(|| serde_json::from_slice(&output.stdout).ok()).flatten()
+    Own { normal, development, build: asked(build).0, drivers: Drivers::of(own), manifests: Vec::new() }
 }
 
 /// The crates a module may name, for a `.sql` file in `dir`: the features of the nearest crate's
-/// `reylo` dependency, or none where `dir` is in no crate or cargo cannot read it. Each crate's are
+/// `reylo` dependency, or none where `dir` is in no crate or its manifest can't be read. Each crate's are
 /// read once, into `read`.
 pub fn options_for(dir: &Path, read: &mut BTreeMap<PathBuf, PackageOptions>) -> TargetFeatures {
     let Some(package) = dir.ancestors().find(|d| d.join("Cargo.toml").is_file()) else { return TargetFeatures::default() };

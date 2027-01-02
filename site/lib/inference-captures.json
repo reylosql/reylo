@@ -9421,7 +9421,8 @@
           }
         },
         "rust": {
-          "error": "the Rust crate runs its queries on sqlx, which has no ClickHouse driver"
+          "params": "Query {\n    id: u32,\n    name: &'a str,\n    email: Option<&'a str>,\n}",
+          "returns": "()"
         }
       }
     }
@@ -9469,7 +9470,8 @@
           }
         },
         "rust": {
-          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
+          "params": "Query { min: i32 }",
+          "returns": "Vec<{ name: String, post_count: i32 }>"
         }
       }
     },
@@ -9512,7 +9514,8 @@
           }
         },
         "rust": {
-          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
+          "params": "Query { name: &'a str, email: Option<&'a str> }",
+          "returns": "u64"
         }
       }
     },
@@ -9558,7 +9561,8 @@
           }
         },
         "rust": {
-          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
+          "params": "Query { users: Vec<User> }\n\npub struct User {\n    pub name: String,\n    pub email: Option<String>,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}",
+          "returns": "u64"
         }
       },
       "93f393f620811af7": {
@@ -9611,7 +9615,8 @@
           }
         },
         "rust": {
-          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
+          "params": "Query { users: Vec<User> }\n\npub struct User {\n    pub name: String,\n    pub email: Option<String>,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}",
+          "returns": "Vec<{ id: i32 }>"
         }
       }
     },
@@ -9691,7 +9696,8 @@
           }
         },
         "rust": {
-          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
+          "params": "Query { limit: i32 }",
+          "returns": "{\n    user_count: i32,\n    post_count: i32,\n    recent_posts: Vec<RecentPost>,\n}\n\npub struct RecentPost {\n    pub id: i32,\n    pub title: String,\n}"
         }
       }
     },
@@ -9751,7 +9757,8 @@
           }
         },
         "rust": {
-          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
+          "params": "Query { name: &'a str }",
+          "returns": "{\n    id: i32,\n    name: String,\n    created_at: jiff::ZonedDateTime,\n}"
         }
       }
     },
@@ -9784,7 +9791,8 @@
           }
         },
         "rust": {
-          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
+          "params": "Query { user_id: i32 }",
+          "returns": "{ posts: i32 }"
         }
       }
     },
@@ -9831,7 +9839,8 @@
           }
         },
         "rust": {
-          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
+          "params": "Query { user_id: Option<i32> }",
+          "returns": "Vec<{ id: i32, title: String }>"
         }
       }
     },
@@ -9868,7 +9877,8 @@
           }
         },
         "rust": {
-          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
+          "params": "Query { name: &'a str, id: i32 }",
+          "returns": "u64"
         }
       }
     },
@@ -9915,7 +9925,8 @@
           }
         },
         "rust": {
-          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
+          "params": "Query { q: &'a str }",
+          "returns": "Vec<{ id: i32, name: String }>"
         }
       }
     },
@@ -9962,7 +9973,8 @@
           }
         },
         "rust": {
-          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
+          "params": "Query { email: &'a str }",
+          "returns": "Option<{ id: i32, name: String }>"
         }
       }
     },
@@ -10024,7 +10036,8 @@
           }
         },
         "rust": {
-          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
+          "params": "Query { role: &'a str }",
+          "returns": "Vec<{ name: String, email: String, has_posts: bool }>"
         }
       }
     },
@@ -10102,7 +10115,8 @@
           }
         },
         "rust": {
-          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
+          "params": "Query { since: jiff::ZonedDateTime }",
+          "returns": "Vec<{ name: String, posts: Vec<Post> }>\n\npub struct Post {\n    pub id: i32,\n    pub title: String,\n}"
         }
       }
     },
@@ -10152,7 +10166,8 @@
           }
         },
         "rust": {
-          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
+          "params": "Query { role: &'a str }",
+          "returns": "Vec<{ id: i32, name: String }>"
         }
       }
     },
@@ -10190,7 +10205,8 @@
           }
         },
         "rust": {
-          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
+          "params": "pub struct Query;",
+          "returns": "Vec<{ name: String, post_count: Option<i32> }>"
         }
       }
     },
@@ -10223,7 +10239,8 @@
           }
         },
         "rust": {
-          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
+          "params": "pub struct Query;",
+          "returns": "Vec<{ id: i32, preview: String }>"
         }
       }
     },
@@ -10256,7 +10273,7 @@
           }
         },
         "rust": {
-          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
+          "error": "the column \"\" is no Rust name: give it one with `as`"
         }
       }
     },
@@ -10302,7 +10319,8 @@
           }
         },
         "rust": {
-          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
+          "params": "Query { payload: Payload }\n\npub struct Payload {\n    pub x: i64,\n    pub y: i64,\n    pub button: Option<String>,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}",
+          "returns": "u64"
         }
       }
     },
@@ -10373,7 +10391,8 @@
           }
         },
         "rust": {
-          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
+          "params": "Query { events: Vec<serde_json::Value> }",
+          "returns": "u64"
         }
       }
     },
@@ -10436,7 +10455,8 @@
           }
         },
         "rust": {
-          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
+          "params": "Query { order: Order }\n\npub struct Order {\n    pub customer: String,\n    pub items: Vec<OrderItem>,\n    pub shipping: Option<String>,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}\n\npub struct OrderItem {\n    pub sku: String,\n    pub qty: i64,\n    pub additional_properties: serde_json::Map<String, serde_json::Value>,\n}",
+          "returns": "u64"
         }
       }
     },
@@ -10482,7 +10502,8 @@
           }
         },
         "rust": {
-          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
+          "params": "Query { title: &'a str, id: i32 }",
+          "returns": "Option<{ id: i32 }>"
         }
       }
     },
@@ -10515,7 +10536,8 @@
           }
         },
         "rust": {
-          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
+          "params": "pub struct Query;",
+          "returns": "Vec<{ user_id: Option<i32>, posts: i32 }>"
         }
       }
     },
@@ -10600,7 +10622,8 @@
           }
         },
         "rust": {
-          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
+          "params": "Query { filters: Filters }\n\npub struct Filters {\n    pub q: Option<String>,\n    pub author_id: Option<i64>,\n    pub status: Option<String>,\n    pub sort: Option<String>,\n}",
+          "returns": "Vec<{ id: i32, title: String, author: String }>"
         }
       }
     },
@@ -10647,7 +10670,8 @@
           }
         },
         "rust": {
-          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
+          "params": "Query { sort: &'a str }",
+          "returns": "Vec<{ id: i32, name: String }>"
         }
       }
     },
@@ -10689,7 +10713,8 @@
           }
         },
         "rust": {
-          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
+          "params": "Query {\n    user_id: i32,\n    total: rust_decimal::Decimal,\n    ships_on: Option<jiff::civil::Date>,\n}",
+          "returns": "u64"
         }
       }
     },
@@ -10741,7 +10766,8 @@
           }
         },
         "rust": {
-          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
+          "params": "Query { email: Option<&'a str> }",
+          "returns": "Vec<{ id: i32, name: String }>"
         }
       }
     },
@@ -10774,7 +10800,7 @@
           }
         },
         "rust": {
-          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
+          "error": "the column \"\" is no Rust name: give it one with `as`"
         }
       }
     },
@@ -10830,7 +10856,8 @@
           }
         },
         "rust": {
-          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
+          "params": "pub struct Query;",
+          "returns": "Vec<{ contact: Contact }>\n\npub struct Contact {\n    pub name: String,\n    pub email: Option<String>,\n}"
         }
       }
     },
@@ -10877,7 +10904,8 @@
           }
         },
         "rust": {
-          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
+          "params": "pub struct Query;",
+          "returns": "Vec<{\n    name: String,\n    post_count: i32,\n    last_posted_at: Option<jiff::ZonedDateTime>,\n}>"
         }
       }
     },
@@ -10929,7 +10957,8 @@
           }
         },
         "rust": {
-          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
+          "params": "Query { ids: Vec<i64> }",
+          "returns": "Vec<{ id: i32, name: String }>"
         }
       }
     },
@@ -11049,7 +11078,8 @@
           }
         },
         "rust": {
-          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
+          "params": "Query { id: i32 }",
+          "returns": "Option<{\n    id: i32,\n    name: String,\n    posts: Vec<Post>,\n    latest_post: Option<LatestPost>,\n}>\n\npub struct Post {\n    pub id: i32,\n    pub title: String,\n}\n\npub struct LatestPost {\n    pub id: i32,\n    pub title: String,\n}"
         }
       }
     },
@@ -11108,7 +11138,8 @@
           }
         },
         "rust": {
-          "error": "the Rust crate runs its queries on sqlx, which has no SQL Server driver"
+          "params": "pub struct Query;",
+          "returns": "Vec<{\n    id: i32,\n    title: String,\n    n: i64,\n    prev_title: Option<String>,\n}>"
         }
       }
     }

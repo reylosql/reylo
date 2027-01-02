@@ -4,17 +4,29 @@
 //! trade places, and nothing fails. So a value is read by the names the row's own type gives its fields.
 
 use crate::pg_binary::PgBinary;
-use crate::sqlx::error::BoxDynError;
-use crate::sqlx::postgres::{PgTypeInfo, PgTypeKind};
-use crate::sqlx::TypeInfo;
+use crate::BoxError as BoxDynError;
 
-/// A row value's fields in the order its statement was typed with, each that is a row value itself, or an
-/// array of one, with its own.
-pub struct PgFields(pub &'static [(&'static str, Option<&'static PgFields>)]);
+/// A row value's fields in the order its statement was typed with: each one's name, its type's id where that is
+/// built in, else 0, and its own fields where it is a row value itself, or an array of one.
+pub struct PgFields(pub &'static [(&'static str, u32, Option<&'static PgFields>)]);
+
+/// Whether a value of the built-in type `live` is read as one of the type `typed`. One that isn't built in says
+/// nothing here: it may be a domain over it.
+fn held(live: u32, typed: u32) -> bool {
+    const BUILT_IN: std::ops::Range<u32> = 1..10_000;
+    typed == 0 || !BUILT_IN.contains(&live) || same_form(live, typed)
+}
+
+/// Whether two built-in types' values have one meaning and one binary form: texts, the two JSON types, whose
+/// readers tell them apart, addresses and bit strings, and an array of each.
+pub(crate) fn same_form(a: u32, b: u32) -> bool {
+    const FORMS: [&[u32]; 8] = [&[25, 1043, 1042, 19, 705], &[114, 3802], &[869, 650], &[1560, 1562], &[1009, 1015, 1014, 1003], &[199, 3807], &[1041, 651], &[1561, 1563]];
+    a == b || FORMS.iter().any(|form| form.contains(&a) && form.contains(&b))
+}
 
 impl std::fmt::Display for PgFields {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
-        list(f, self.0.iter().map(|(name, of)| (*name, of.map(|of| of as &dyn std::fmt::Display))))
+        list(f, self.0.iter().map(|(name, _, of)| (*name, of.map(|of| of as &dyn std::fmt::Display))))
     }
 }
 
@@ -30,9 +42,9 @@ fn list<'a>(f: &mut std::fmt::Formatter<'_>, fields: impl Iterator<Item = (&'a s
 }
 
 /// A type of the database a query runs on, as far as the row values in it go. A domain is its base.
-enum Live {
-    /// Each field's name, and its type.
-    Row(Vec<(String, Live)>),
+pub(crate) enum Live {
+    /// Each field's name, its type's id, and that type.
+    Row(Vec<(String, u32, Live)>),
     Array(Box<Live>),
     Other,
 }
@@ -40,7 +52,7 @@ enum Live {
 impl std::fmt::Display for Live {
     fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
         match self {
-            Live::Row(fields) => list(f, fields.iter().map(|(name, of)| (name.as_str(), of.row().map(|of| of as &dyn std::fmt::Display)))),
+            Live::Row(fields) => list(f, fields.iter().map(|(name, _, of)| (name.as_str(), of.row().map(|of| of as &dyn std::fmt::Display)))),
             Live::Array(of) => of.fmt(f),
             Live::Other => f.write_str("no row value"),
         }
@@ -48,11 +60,13 @@ impl std::fmt::Display for Live {
 }
 
 impl Live {
-    fn of(ty: &PgTypeInfo) -> Live {
+    #[cfg(feature = "tokio_postgres_0_7")]
+    pub(crate) fn of_tokio(ty: &::tokio_postgres::types::Type) -> Live {
+        use ::tokio_postgres::types::Kind;
         match ty.kind() {
-            PgTypeKind::Domain(base) => Live::of(base),
-            PgTypeKind::Array(element) => Live::Array(Box::new(Live::of(element))),
-            PgTypeKind::Composite(fields) => Live::Row(fields.iter().map(|(name, ty)| (name.to_string(), Live::of(ty))).collect()),
+            Kind::Domain(base) => Live::of_tokio(base),
+            Kind::Array(element) => Live::Array(Box::new(Live::of_tokio(element))),
+            Kind::Composite(fields) => Live::Row(fields.iter().map(|field| (field.name().to_owned(), field.type_().oid(), Live::of_tokio(field.type_()))).collect()),
             _ => Live::Other,
         }
     }
@@ -71,9 +85,11 @@ impl Live {
     fn read_as(&self, typed: &PgFields) -> Option<Order> {
         match self {
             Live::Row(fields) => {
-                let field = |(name, of): &(&str, Option<&PgFields>)| {
-                    let at = fields.iter().position(|(here, _)| here == name)?;
-                    Some((at, of.map_or(Some(Order::Same), |of| fields[at].1.read_as(of))?))
+                let field = |(name, typed, of): &(&str, u32, Option<&PgFields>)| {
+                    let at = fields.iter().position(|(here, _, _)| here == name)?;
+                    let (_, id, ty) = &fields[at];
+                    held(*id, *typed).then_some(())?;
+                    Some((at, of.map_or(Some(Order::Same), |of| ty.read_as(of))?))
                 };
                 typed.0.iter().map(field).collect::<Option<_>>().map(Order::Fields)
             }
@@ -81,17 +97,14 @@ impl Live {
             Live::Other => None,
         }
     }
-}
 
-/// Whether every row value in `ty` has the fields `typed` has, in its order.
-fn in_order(ty: &PgTypeInfo, typed: &PgFields) -> bool {
-    match ty.kind() {
-        PgTypeKind::Domain(ty) | PgTypeKind::Array(ty) => in_order(ty, typed),
-        PgTypeKind::Composite(fields) => {
-            fields.len() == typed.0.len() && fields.iter().zip(typed.0).all(|((here, ty), (name, of))| here.as_str() == *name && of.is_none_or(|of| in_order(ty, of)))
-        }
-        // An unnamed record says nothing of its fields' names.
-        _ => true,
+    /// The first field of `typed`'s that is there as another built-in type.
+    fn retyped(&self, typed: &PgFields) -> Option<&'static str> {
+        let Some(Live::Row(fields)) = self.row() else { return None };
+        typed.0.iter().find_map(|(name, typed, of)| {
+            let (_, id, ty) = fields.iter().find(|(here, _, _)| here == name)?;
+            if held(*id, *typed) { of.and_then(|of| ty.retyped(of)) } else { Some(*name) }
+        })
     }
 }
 
@@ -159,31 +172,74 @@ impl Order {
     }
 }
 
-/// A row value read by its fields' names, from the binary form of a value of the type `ty`.
-pub fn read_row<T: PgBinary>(ty: &PgTypeInfo, typed: &PgFields, bytes: &[u8]) -> Result<T, BoxDynError> {
-    if in_order(ty, typed) {
+/// A row value of the type `live`, which `name` names, read by its fields' names. An unnamed record says
+/// nothing of them, and is read as it stands.
+pub(crate) fn read_row_as<T: PgBinary>(live: &Live, name: &str, typed: &PgFields, bytes: &[u8]) -> Result<T, BoxDynError> {
+    if live.row().is_none() {
         return T::decode_pg_binary(bytes, 0);
     }
-    let live = Live::of(ty);
-    let order = live.read_as(typed).ok_or_else(|| other_fields(ty.name(), typed, &live))?;
+    let order = live.read_as(typed).ok_or_else(|| other_fields(name, typed, live))?;
     let mut read = Vec::with_capacity(bytes.len());
     order.write(bytes, &mut read)?;
     T::decode_pg_binary(&read, 0)
 }
 
 fn other_fields(name: &str, typed: &PgFields, live: &Live) -> String {
+    if let Some(field) = live.retyped(typed) {
+        return format!("the field {field} of {name} has another type than when the query was typed: build again on this database's schema");
+    }
     format!("the fields of {name} were {typed} when the query was typed, and are {live} on this database: build again on this database's schema")
 }
+
+/// On sqlx, whose `PgTypeInfo` holds a type's fields.
+#[cfg(feature = "_sqlx")]
+mod on_sqlx {
+    use super::*;
+    use crate::sqlx::postgres::{PgTypeInfo, PgTypeKind};
+    use crate::sqlx::TypeInfo;
+
+    fn live_of(ty: &PgTypeInfo) -> Live {
+        let id = |ty: &PgTypeInfo| ty.oid().map_or(0, |oid| oid.0);
+        match ty.kind() {
+            PgTypeKind::Domain(base) => live_of(base),
+            PgTypeKind::Array(element) => Live::Array(Box::new(live_of(element))),
+            PgTypeKind::Composite(fields) => Live::Row(fields.iter().map(|(name, ty)| (name.to_string(), id(ty), live_of(ty))).collect()),
+            _ => Live::Other,
+        }
+    }
+
+    /// Whether every row value of the type has the fields `typed` has, in its order.
+    fn in_order(ty: &PgTypeInfo, typed: &PgFields) -> bool {
+        match ty.kind() {
+            PgTypeKind::Domain(ty) | PgTypeKind::Array(ty) => in_order(ty, typed),
+            PgTypeKind::Composite(fields) => {
+                fields.len() == typed.0.len() && fields.iter().zip(typed.0).all(|((here, ty), (name, id, of))| here.as_str() == *name && held(ty.oid().map_or(0, |oid| oid.0), *id) && of.is_none_or(|of| in_order(ty, of)))
+            }
+            // An unnamed record says nothing of its fields' names.
+            _ => true,
+        }
+    }
+
+    /// A row value read by its fields' names, from the binary form of a value of the type `ty`.
+    pub fn read_row<T: PgBinary>(ty: &PgTypeInfo, typed: &PgFields, bytes: &[u8]) -> Result<T, BoxDynError> {
+        if in_order(ty, typed) {
+            return T::decode_pg_binary(bytes, 0);
+        }
+        read_row_as(&live_of(ty), ty.name(), typed, bytes)
+    }
+}
+#[cfg(feature = "_sqlx")]
+pub use on_sqlx::read_row;
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    const NAME: PgFields = PgFields(&[("given", None), ("family", None)]);
-    const CARD: PgFields = PgFields(&[("main", Some(&NAME)), ("n", None), ("others", Some(&NAME))]);
+    const NAME: PgFields = PgFields(&[("given", 25, None), ("family", 25, None)]);
+    const CARD: PgFields = PgFields(&[("main", 0, Some(&NAME)), ("n", 23, None), ("others", 0, Some(&NAME))]);
 
-    fn row(fields: Vec<(&str, Live)>) -> Live {
-        Live::Row(fields.into_iter().map(|(name, ty)| (name.into(), ty)).collect())
+    fn row(fields: Vec<(&str, u32, Live)>) -> Live {
+        Live::Row(fields.into_iter().map(|(name, id, ty)| (name.into(), id, ty)).collect())
     }
 
     fn record(fields: &[(u32, Option<Vec<u8>>)]) -> Vec<u8> {
@@ -213,8 +269,8 @@ mod tests {
 
     #[test]
     fn a_row_value_is_read_by_its_fields_names_at_any_depth() {
-        let name = || row(vec![("family", Live::Other), ("given", Live::Other)]);
-        let live = row(vec![("n", Live::Other), ("others", Live::Array(Box::new(name()))), ("main", name())]);
+        let name = || row(vec![("family", 25, Live::Other), ("given", 25, Live::Other)]);
+        let live = row(vec![("n", 23, Live::Other), ("others", 20001, Live::Array(Box::new(name()))), ("main", 20000, name())]);
         let text = |s: &str| (25, Some(s.as_bytes().to_vec()));
         let (ada, mary) = ([text("Ada"), text("Lovelace")], [text("Mary"), (25, None)]);
         let turned = |[given, family]: [(u32, Option<Vec<u8>>); 2]| record(&[family, given]);
@@ -228,12 +284,21 @@ mod tests {
     }
 
     #[test]
+    fn a_field_of_another_type_is_refused_by_its_name() {
+        // An int4's four bytes, which a float4 would read as another number.
+        let card = |n| row(vec![("main", 20000, row(vec![("family", 1043, Live::Other), ("given", 25, Live::Other)])), ("n", n, Live::Other), ("others", 20001, Live::Array(Box::new(row(vec![("family", 25, Live::Other), ("given", 25, Live::Other)]))))]);
+        assert!(card(23).read_as(&CARD).is_some() && card(20002).read_as(&CARD).is_some());
+        assert!(card(700).read_as(&CARD).is_none());
+        assert_eq!(other_fields("card", &CARD, &card(700)), "the field n of card has another type than when the query was typed: build again on this database's schema");
+    }
+
+    #[test]
     fn a_type_with_other_fields_is_read_where_it_has_each() {
-        let more = row(vec![("id", Live::Other), ("family", Live::Other), ("given", Live::Other)]);
+        let more = row(vec![("id", 23, Live::Other), ("family", 25, Live::Other), ("given", 25, Live::Other)]);
         assert!(more.read_as(&NAME).is_some());
-        let other = row(vec![("family", Live::Other), ("nickname", Live::Other)]);
+        let other = row(vec![("family", 25, Live::Other), ("nickname", 25, Live::Other)]);
         assert!(other.read_as(&NAME).is_none() && Live::Other.read_as(&NAME).is_none());
-        let card = row(vec![("main", other), ("n", Live::Other), ("others", Live::Array(Box::new(more)))]);
+        let card = row(vec![("main", 20000, other), ("n", 23, Live::Other), ("others", 20001, Live::Array(Box::new(more)))]);
         assert!(card.read_as(&CARD).is_none());
         assert_eq!(
             other_fields("public.card", &CARD, &card),

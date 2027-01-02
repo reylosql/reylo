@@ -699,8 +699,10 @@ pub(crate) fn module_statement(m: &ModuleInput<'_>, sql: &str, prefix: &str, mul
     };
     let outer = m.analysis.get("outer").filter(|v| !v.is_null()).map(|o| {
         let mut outer = o.clone();
-        if let Some(end) = o.get("end").and_then(Value::as_u64) {
-            outer["end"] = json!(utf16_offset(&text, end as usize));
+        for place in ["end", "with"] {
+            if let Some(at) = o.get(place).and_then(Value::as_u64) {
+                outer[place] = json!(utf16_offset(&text, at as usize));
+            }
         }
         outer.to_string()
     });

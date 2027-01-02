@@ -7,7 +7,7 @@ Run code generators over your live schema and queries with `reylo generate`. Rey
 | Language | Command |
 | --- | --- |
 | [TypeScript](https://reylo.dev/docs/typescript/codegen) | `reylo generate:typescript` |
-| [Rust](https://reylo.dev/docs/rust#codegen) | `reylo generate:rust-sqlx` |
+| [Rust](https://reylo.dev/docs/rust#codegen) | `reylo generate:rust-sqlx` or `reylo generate:rust-tokio-postgres` |
 
 ## Configured and ad-hoc runs
 

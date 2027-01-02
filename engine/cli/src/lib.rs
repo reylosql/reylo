@@ -75,6 +75,17 @@ Commands:
   generate:rust-sqlx       Write queries into one Rust file for sqlx
     --out <file>           The .rs file to write
     --url <url>            Use this database instead of the project's
+  generate:rust-tokio-postgres
+                           Write queries into one Rust file for tokio-postgres
+    --out <file>           The .rs file to write
+    --url <url>            Use this database instead of the project's
+  generate:rust-tiberius   Write queries into one Rust file for tiberius
+    --out <file>           The .rs file to write
+    --url <url>            Use this database instead of the project's
+  generate:rust-clickhouse
+                           Write queries into one Rust file for clickhouse
+    --out <file>           The .rs file to write
+    --url <url>            Use this database instead of the project's
   lsp                      Serve the language server for .sql files
     --dialect <name>       The dialect of files whose project names no database
     --allow-url-command    Run a $(command) in direct_url
@@ -118,7 +129,7 @@ With no -g flag, `reylo generate` runs every generator declared under
 `-- <command> [<args>...]` to run one command directly with no .reylo.yaml
 required (using DATABASE_URL or --url).
 
-A command `reylo generate:typescript ...` or `reylo generate:rust-sqlx ...` runs
+A command `reylo generate:<name> ...`, as `reylo generate:typescript ...`, runs
 that built-in generator in its turn, with this reylo, from the project's
 directory, reading the paths in its own arguments. Every other command receives
 a one-shot NDJSON JSON-RPC 2.0 `generate` request on stdin carrying `schema` and
@@ -136,6 +147,39 @@ sqlx, as #[reylo::sql] expands them, typed by the project's database, or the
 one --url names. Reads src/ when no paths are given. Exits with 1 when any
 statement fails, and with 2 when the database can't be reached and reylo/.cache/
 holds no analysis from before. Either writes nothing.";
+
+pub(crate) const RUST_TOKIO_POSTGRES_USAGE: &str = "Usage: reylo generate:rust-tokio-postgres
+                      [<file.sql | directory | 'glob'> ...]
+                      --out <file.rs> [--url <url>]
+
+Writes every .sql file's module into one Rust file: Query, Row and .run() on
+tokio-postgres, as #[reylo::tokio_postgres::sql] expands them, typed by the
+project's Postgres database, or the one --url names. Reads src/ when no paths
+are given. Exits with 1 when any statement fails, and with 2 when the database
+can't be reached and reylo/.cache/ holds no analysis from before. Either writes
+nothing.";
+
+pub(crate) const RUST_TIBERIUS_USAGE: &str = "Usage: reylo generate:rust-tiberius
+                      [<file.sql | directory | 'glob'> ...]
+                      --out <file.rs> [--url <url>]
+
+Writes every .sql file's module into one Rust file: Query, Row and .run() on
+tiberius, as #[reylo::sql] expands them, typed by the project's SQL
+Server database, or the one --url names. Reads src/ when no paths are given.
+Exits with 1 when any statement fails, and with 2 when the database can't be
+reached and reylo/.cache/ holds no analysis from before. Either writes
+nothing.";
+
+pub(crate) const RUST_CLICKHOUSE_USAGE: &str = "Usage: reylo generate:rust-clickhouse
+                      [<file.sql | directory | 'glob'> ...]
+                      --out <file.rs> [--url <url>]
+
+Writes every .sql file's module into one Rust file: Query, Row and .run() on
+the clickhouse crate, as #[reylo::sql] expands them, typed by the
+project's ClickHouse server, or the one --url names. Reads src/ when no paths
+are given. Exits with 1 when any statement fails, and with 2 when the server
+can't be reached and reylo/.cache/ holds no analysis from before. Either writes
+nothing.";
 
 const SQL_USAGE: &str = "Usage: reylo sql \"<sql>\"… [--file <path>]… [--format <format>]
 
@@ -852,6 +896,9 @@ pub(crate) fn builtin_command(name: &str, args: &[String]) -> i32 {
     let usage = match name {
         "typescript" => generate::USAGE,
         "rust-sqlx" => RUST_SQLX_USAGE,
+        "rust-tokio-postgres" => RUST_TOKIO_POSTGRES_USAGE,
+        "rust-tiberius" => RUST_TIBERIUS_USAGE,
+        "rust-clickhouse" => RUST_CLICKHOUSE_USAGE,
         "blood" => blood::USAGE,
         "go" => {
             eprintln!("reylo: {}", generators::GO_MODULE);
@@ -918,7 +965,13 @@ pub(crate) fn builtin_command(name: &str, args: &[String]) -> i32 {
         eprintln!("{command}: name the file to write with --out, as --out src/queries.rs ({command} --help)");
         return 2;
     };
-    let mut builder = reylo_build::generate::rust_sqlx().out(out_file);
+    let generator = match name {
+        "rust-tokio-postgres" => reylo_build::generate::rust_tokio_postgres(),
+        "rust-tiberius" => reylo_build::generate::rust_tiberius(),
+        "rust-clickhouse" => reylo_build::generate::rust_clickhouse(),
+        _ => reylo_build::generate::rust_sqlx(),
+    };
+    let mut builder = generator.out(out_file);
     if let Some(u) = url {
         match named_url(&u) {
             Ok(resolved) => builder = builder.url(resolved),
@@ -1208,11 +1261,11 @@ fn command(args: &[String]) -> i32 {
 
 #[cfg(test)]
 mod tests {
-    use super::{ci, drop_names, painted_usage, usage, COMMANDS, DB_USAGE, GENERATE_USAGE, MIGRATE_USAGE, SQL_USAGE, RUST_SQLX_USAGE, USAGE};
+    use super::{ci, drop_names, painted_usage, usage, COMMANDS, DB_USAGE, GENERATE_USAGE, MIGRATE_USAGE, RUST_CLICKHOUSE_USAGE, RUST_SQLX_USAGE, RUST_TIBERIUS_USAGE, RUST_TOKIO_POSTGRES_USAGE, SQL_USAGE, USAGE};
 
     #[test]
     fn every_help_fits_80_columns() {
-        for help in [USAGE, GENERATE_USAGE, RUST_SQLX_USAGE, crate::generate::USAGE, crate::blood::USAGE, SQL_USAGE, MIGRATE_USAGE, DB_USAGE, crate::analyze::USAGE, crate::lint::USAGE, crate::lsp::USAGE, crate::agent::USAGE, crate::agent::DOCS_USAGE, crate::agent::SKILL_USAGE] {
+        for help in [USAGE, GENERATE_USAGE, RUST_SQLX_USAGE, RUST_TOKIO_POSTGRES_USAGE, RUST_TIBERIUS_USAGE, RUST_CLICKHOUSE_USAGE, crate::generate::USAGE, crate::blood::USAGE, SQL_USAGE, MIGRATE_USAGE, DB_USAGE, crate::analyze::USAGE, crate::lint::USAGE, crate::lsp::USAGE, crate::agent::USAGE, crate::agent::DOCS_USAGE, crate::agent::SKILL_USAGE] {
             for line in help.lines() {
                 assert!(line.chars().count() <= 80, "{line:?} is wider than 80 columns, which breaks mid-word in an 80-column terminal");
             }

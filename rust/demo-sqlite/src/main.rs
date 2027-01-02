@@ -2,6 +2,8 @@
 //! `schema.sql` makes. Each `let` names the type the macro gave, so building this crate is the
 //! check; running it shows the rows.
 
+mod filters;
+
 use jiff::civil::{date, time, Date, DateTime, Time};
 use jiff::Timestamp;
 use sqlx::types::Uuid;
@@ -112,6 +114,7 @@ mod echo_size {}
 async fn main() -> Result<(), sqlx::Error> {
     // The file the macro read at compile time, wherever the demo is run from.
     let pool = sqlx::SqlitePool::connect(concat!("sqlite:", env!("CARGO_MANIFEST_DIR"), "/demo.db")).await?;
+    filters::run(&pool).await?;
     let user = reylo::query!("select name from users where id = ?", 1).run(&pool).await?.expect("ada");
     assert_eq!(user.name, "ada");
     let rows = reylo::query!("select name from users where id <= ?2 and id > ?1", 1, 2).run(&pool).await?;

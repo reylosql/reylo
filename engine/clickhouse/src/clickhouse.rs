@@ -1018,6 +1018,8 @@ pub fn analyze(sql: &str, host: &Host) -> Lazy<Analysis> {
     typed.columns = columns;
     typed.cardinality = cardinality;
     typed.cardinality_reason = reason.map(String::from);
+    // A filter of its SETTINGS keeps the result's rows, and a subquery's none.
+    typed.outer = parsed_tree.as_ref().and_then(Tree::outer).filter(|_| !shown.as_ref().is_some_and(|tree| tree.setting("additional_result_filter")));
     // A SELECT writes nothing where it does nothing but read tables: a function it calls, a view it
     // reads or a table's engine may write, run a command or reach past the database.
     let capabilities = capabilities?;

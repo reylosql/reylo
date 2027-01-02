@@ -228,7 +228,7 @@ codecs! {
         zoned_datetime: "Rust takes one library for every date and time: name it as `dates`",
         duration: "Rust takes one library for every date and time: name it as `dates`",
         bytes: "binary data is always a `Vec<u8>` in Rust, so it takes no codec",
-        set: "a SET is always a `String` in Rust, so it takes no codec",
+        set: "a SET is always a `Vec` of an enum of its labels in Rust, so it takes no codec",
         vector: "a vector takes no codec in Rust: it is a `Vec<f32>`, or on Postgres pgvector's own type with `reylo`'s `pgvector` feature",
         geometry: "a geometry is always its bytes in Rust, a `Vec<u8>`, so it takes no codec",
     } also {

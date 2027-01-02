@@ -39,13 +39,20 @@ ipnet = []
 mac_address = []
 bit-vec = []
 sqlx_0_8 = []
+# The drivers: `#[reylo::reflect]` writes sqlx's impls where it is on, and each other has macros of its own.
+sqlx = []
+tokio_postgres = []
+# SQL Server's, which runs on no other, so it builds the engine and client too.
+tiberius = ["reylo-build?/sqlserver"]
+# The clickhouse crate's, which runs ClickHouse's alone, so it builds the engine and client too.
+clickhouse = ["reylo-build?/clickhouse"]
 
 [dependencies]
 # The statement's analysis, and the module's items from it.
 reylo-build = { workspace = true, features = ["analyze"], optional = true }
 # The project file, read as `reylo migrate` reads it, for `reylo::migrate!()`: the engine's resolver,
-# with no database's engine or client.
-reylo-engine.workspace = true
+# with no database's engine or client, and the crate's own manifest, which says the driver it runs on.
+reylo-engine = { workspace = true, features = ["manifest"] }
 proc-macro2 = "1"
 quote = "1"
 syn = { version = "2", features = ["full"] }

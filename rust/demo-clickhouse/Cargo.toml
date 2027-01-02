@@ -1,0 +1,23 @@
+[package]
+name = "demo-clickhouse"
+version = "0.0.0"
+edition = "2024"
+publish = false
+
+# Its statements are typed against the demo's database as it compiles, as demo-reylo's are.
+[features]
+live = []
+
+[[bin]]
+name = "demo-clickhouse"
+path = "src/main.rs"
+required-features = ["live"]
+
+[dependencies]
+reylo = { workspace = true, features = ["clickhouse_0_15", "macros", "uuid", "jiff", "rust_decimal"] }
+clickhouse = "0.15.3"
+tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
+futures-util = { version = "0.3", default-features = false, features = ["std"] }
+jiff = { version = "1", default-features = false, features = ["std"] }
+serde_json = "1"
+uuid = "1"
