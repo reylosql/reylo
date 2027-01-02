@@ -7,6 +7,7 @@
 import { asList, bareName, cutTime, holdsWholeArrays, isMysqlBits, isMysqlSet, namedFields, type EngineType, type JsonSchema } from "./engine-type.ts";
 import { formats } from "./json-formats.ts";
 import { validate, withDefaults, type Format } from "./json-schema.ts";
+import { isDate, isTime } from "./mysql-values.ts";
 import { bitsInteger, columnKind, delimiterOf, describe, EMPTY_LEVEL, geometric, given, hstoreText, isLevel, ParameterError, postgresInterval, postgresLiteral, postgresYear, RawJson as Raw, utf8Length, vectorText, wideInteger, writeJson, zoned } from "./values.ts";
 
 type Dialect = "postgres" | "mysql" | "sqlite" | "clickhouse" | "sqlserver";
@@ -189,6 +190,13 @@ export const checkDate: Check = (type, written, v, dialect, fail) => {
   return fail(`is ${written}, a wall-clock reading with no zone, which takes its text ("2026-10-12 19:06:48.282", "2026-10-12"), not a Date: drivers write a Date's time in different zones.${v instanceof Date ? "" : ` Got ${describe(v)}.`}`);
 };
 
+/** A MySQL DATE, DATETIME or TIME. JSON_TABLE makes one of the other's text, 2010-05-20 of `10:05:20` and 00:20:26 of `2026-01-05`, and ends a TIME at a `T`. */
+export const checkClock: Check = (type, written, v, dialect, fail) => {
+  const time = type.kind === "duration";
+  if (typeof v === "string" && !(time ? isTime : isDate)(v)) fail(`is ${written}, and MySQL has none that is ${describe(v)}.`);
+  return time ? checkPlain(type, written, typeof v === "string" ? v.replace("T", " ") : v, dialect, fail) : checkDate(type, written, v, dialect, fail);
+};
+
 /** An interval: `-P1D`, as `.run()` returns a negative one, in the form Postgres reads. */
 export const checkInterval: Check = (type, written, v, _, fail) => (typeof v === "string" ? postgresInterval(cutTime(type, v)) : typeof v === "number" ? v : fail(`is ${written}; got ${describe(v)}.`));
 
@@ -280,6 +288,9 @@ function own(type: EngineType, dialect: Dialect): Check | undefined {
     case "integer":
       if (dialect === "mysql" && bareName(type) === "year") return checkYear;
       if (dialect === "sqlite" || type.bits !== undefined) return checkInteger;
+      break;
+    case "duration":
+      if (dialect === "mysql") return checkClock;
   }
   switch (columnKind(type, dialect)) {
     case "float":
@@ -295,7 +306,7 @@ function own(type: EngineType, dialect: Dialect): Check | undefined {
       return checkInstant;
     case "timestamp":
     case "date":
-      return checkDate;
+      return dialect === "mysql" ? checkClock : checkDate;
     // A MySQL geometry is its bytes.
     case "bytes":
     case "geometry":

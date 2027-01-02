@@ -701,7 +701,9 @@ await db.run(ordersSince, { since: "2026-10-12 19:06:48" });
 select id from orders where placed_at > :since
 ```
 
-A date MySQL has none of throws, such as `2026-02-30`, and so does an empty string. MySQL would read either as `NULL` in a cast, which can turn a filter off.
+A date MySQL has none of throws, such as `2026-02-30`, and so does an empty string. To leave a date out, pass `null` to a `:since::nullable(date)`.
+
+For a time alone, write `:opens::time`. In `cast(:opens as time)`, MySQL can read `10:05:20` as a date.
 
 </Rules>
 

@@ -22,7 +22,7 @@ export function query<Params, Row, C extends Cardinality, D extends Dialect>(for
 // On every database.
 export { castWriter, codedNumbersReader, codedReader, codedWriter, columnNumbersReader, numbersReader, readExactJson, rowsWriter, schemaWriter } from "./pieces.ts";
 export type { Instance } from "./codecs.ts";
-export { checkAny, checkArray, checkBoolean, checkBytes, checkClockCast, checkDate, checkDecimal, checkFloat, checkFormats, checkInstant, checkInteger, checkIntegerCast, checkInterval, checkJson, checkLabel, checkPlain, checkSchema, checkSet, checkText, checkUuid, checkYear } from "./checks.ts";
+export { checkAny, checkArray, checkBoolean, checkBytes, checkClock, checkClockCast, checkDate, checkDecimal, checkFloat, checkFormats, checkInstant, checkInteger, checkIntegerCast, checkInterval, checkJson, checkLabel, checkPlain, checkSchema, checkSet, checkText, checkUuid, checkYear } from "./checks.ts";
 export { formats as schemaFormats } from "./json-formats.ts";
 export { describes } from "./json-schema.ts";
 export { writeBytes, writeInstant, writeNever, writeWallClock } from "./writers.ts";
@@ -51,7 +51,8 @@ export {
   readWrittenTimestamp as mysqlReadWrittenTimestamp,
   setWriter as mysqlSetWriter,
   writeAny as mysqlWriteAny,
-  writeClock as mysqlWriteClock,
+  writeDate as mysqlWriteDate,
+  writeDateTime as mysqlWriteDateTime,
   writeDecimal as mysqlWriteDecimal,
   writeDocument as mysqlWriteDocument,
   writeInteger as mysqlWriteInteger,

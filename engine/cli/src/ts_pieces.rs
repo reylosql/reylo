@@ -371,7 +371,8 @@ fn mysql_writer(p: &mut Pieces<'_>, t: &Value, k: &str) -> String {
         "int" | "int8" if bare_name(t) != "year" => p.name("mysqlWriteInteger"),
         // One compared with a YEAR, or with a date's, may be any year.
         "int" | "int8" if !t["max"].is_null() => p.name("mysqlWriteYear"),
-        "date" | "timestamp" => p.name("mysqlWriteClock"),
+        "date" => p.name("mysqlWriteDate"),
+        "timestamp" => p.name("mysqlWriteDateTime"),
         "bytes" => p.name("writeBytes"),
         "unknown" => p.name("mysqlWriteAny"),
         _ => p.name(match kind(t) {
@@ -428,6 +429,7 @@ fn own_check(p: &mut Pieces<'_>, t: &Value, dialect: Dialect) -> Option<String> 
         "union" if dialect == Dialect::Postgres && column_kind(t, dialect) == "text" => "checkPlain",
         "enum" | "literal" | "union" | "struct" | "range" | "multirange" | "map" | "unknown" | "never" => return None,
         "integer" if dialect == Dialect::Mysql && bare_name(t) == "year" => "checkYear",
+        "duration" if dialect == Dialect::Mysql => "checkClock",
         "integer" if dialect == Dialect::Sqlite || !t["bits"].is_null() => "checkInteger",
         _ => match column_kind(t, dialect).as_str() {
             "float" => "checkFloat",
@@ -435,6 +437,7 @@ fn own_check(p: &mut Pieces<'_>, t: &Value, dialect: Dialect) -> Option<String> 
             "bool" => "checkBoolean",
             "text" if kind(t) == "string" => "checkText",
             "timestamptz" => "checkInstant",
+            "timestamp" | "date" if dialect == Dialect::Mysql => "checkClock",
             "timestamp" | "date" => "checkDate",
             // A MySQL geometry is its bytes.
             "bytes" | "geometry" => "checkBytes",
