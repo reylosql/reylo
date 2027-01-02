@@ -110,6 +110,10 @@ func TestPostGIS(t *testing.T) {
 			if _, err := (giscodecs.InsertPlaceQuery{ID: 7, Spot: spot, Area: swapped}).Run(ctx, conn); err == nil || !strings.Contains(err.Error(), "parameter :area: it goes from 48.85 122.3 to 48.86 122.4, and a geography's longitude") {
 				t.Errorf("a latitude of 122.3: %v", err)
 			}
+			inside := geom.NewGeometryCollection().MustPush(geom.NewGeometryCollection().MustPush(swapped)).SetSRID(4326)
+			if _, err := (giscodecs.InsertPlaceQuery{ID: 7, Spot: spot, Area: inside}).Run(ctx, conn); err == nil || !strings.Contains(err.Error(), "parameter :area: it goes from 48.85 122.3") {
+				t.Errorf("a latitude of 122.3 in a collection's collection: %v", err)
+			}
 			// A nil pointer in the interface is a null too.
 			if _, err := (giscodecs.InsertPlaceQuery{ID: 9, Spot: spot, Area: (*geom.Polygon)(nil)}).Run(ctx, conn); err != nil {
 				t.Error(err)

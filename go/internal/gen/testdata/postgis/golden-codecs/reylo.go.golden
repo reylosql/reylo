@@ -525,11 +525,27 @@ func (u reyloUnwritten) GoString() string { return "a value" }
 // isn't, which PostGIS makes another, with a notice alone.
 func reyloWriteGeography(v geom.T) (*string, error) {
 	if !reyloIsNil(v) {
-		if b := v.Bounds(); !b.IsEmpty() && (b.Min(0) < -180 || b.Max(0) > 180 || b.Min(1) < -90 || b.Max(1) > 90) {
-			return nil, fmt.Errorf("it goes from %v %v to %v %v, and a geography's longitude from -180 to 180, and its latitude from -90 to 90", b.Min(0), b.Min(1), b.Max(0), b.Max(1))
+		if err := reyloOnEarth(v); err != nil {
+			return nil, err
 		}
 	}
 	return reyloWriteGeom(v)
+}
+
+// reyloOnEarth takes a collection's members one at a time, since go-geom has no bounds for one inside another.
+func reyloOnEarth(v geom.T) error {
+	if all, ok := v.(*geom.GeometryCollection); ok {
+		for _, one := range all.Geoms() {
+			if err := reyloOnEarth(one); err != nil {
+				return err
+			}
+		}
+		return nil
+	}
+	if b := v.Bounds(); !b.IsEmpty() && (b.Min(0) < -180 || b.Max(0) > 180 || b.Min(1) < -90 || b.Max(1) > 90) {
+		return fmt.Errorf("it goes from %v %v to %v %v, and a geography's longitude from -180 to 180, and its latitude from -90 to 90", b.Min(0), b.Min(1), b.Max(0), b.Max(1))
+	}
+	return nil
 }
 
 // reyloWriteGeom writes one of go-geom's geometries, or a null for nil.

@@ -2,6 +2,7 @@ package gen
 
 import (
 	"encoding/json"
+	"errors"
 	"flag"
 	"fmt"
 	"os"
@@ -286,6 +287,23 @@ func TestEnumTypeNames(t *testing.T) {
 	for _, want := range []string{`JobStatusError_ JobStatus = "error"`, "type JobKind2 struct", "type JobStatusError string", "type JobKind string"} {
 		if !strings.Contains(src, want) {
 			t.Errorf("no %s in:\n%s", want, files["job.sql.go"])
+		}
+	}
+}
+
+// TestPackageName reads a package's name from files that no build here takes.
+func TestPackageName(t *testing.T) {
+	for name, want := range map[string]string{"main_windows.go": "main", "a_plan9.go": "main", "tools.go": "report", "script.go": "report"} {
+		dir := filepath.Join(t.TempDir(), "report")
+		body := map[string]string{"tools.go": "//go:build tools\n\npackage tools\n", "script.go": "//go:build ignore\n\npackage main\n"}[name]
+		if body == "" {
+			body = "package main\n"
+		}
+		if err := errors.Join(os.Mkdir(dir, 0o755), os.WriteFile(filepath.Join(dir, name), []byte(body), 0o644)); err != nil {
+			t.Fatal(err)
+		}
+		if got, err := packageOf(dir); err != nil || got != want {
+			t.Errorf("beside %s alone, the package is %s %v, not %s", name, got, err, want)
 		}
 	}
 }

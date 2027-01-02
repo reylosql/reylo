@@ -478,26 +478,27 @@ func packageOf(path string) (string, error) {
 	if err != nil {
 		return "", err
 	}
-	// The first that a build here takes, or, where there is none, that one for another system may.
-	other := ""
+	declared := map[string]string{}
 	for _, e := range entries {
 		n := e.Name()
 		if e.IsDir() || !strings.HasSuffix(n, ".go") || strings.HasSuffix(n, "_test.go") || strings.HasPrefix(n, "_") || strings.HasPrefix(n, ".") || generated(filepath.Join(path, n)) {
 			continue
 		}
 		f, err := parser.ParseFile(token.NewFileSet(), filepath.Join(path, n), nil, parser.PackageClauseOnly)
-		if err != nil || f.Name.Name == "documentation" {
-			continue
-		}
-		if built, err := build.Default.MatchFile(path, n); err == nil && built {
-			return f.Name.Name, nil
-		}
-		if other == "" && f.Name.Name != "main" {
-			other = f.Name.Name
+		if err == nil && f.Name.Name != "documentation" {
+			declared[n] = f.Name.Name
 		}
 	}
-	if other != "" {
-		return other, nil
+	// The first that a build here takes, or else one on another system. What none does, a script for go run or a list of
+	// tools, isn't the package's.
+	for _, on := range [][2]string{{build.Default.GOOS, build.Default.GOARCH}, {"linux", "amd64"}, {"linux", "arm64"}, {"darwin", "arm64"}, {"windows", "amd64"}, {"freebsd", "amd64"}, {"js", "wasm"}, {"wasip1", "wasm"}, {"plan9", "amd64"}} {
+		system := build.Default
+		system.GOOS, system.GOARCH = on[0], on[1]
+		for _, n := range slices.Sorted(maps.Keys(declared)) {
+			if built, err := system.MatchFile(path, n); err == nil && built {
+				return declared[n], nil
+			}
+		}
 	}
 	abs, err := filepath.Abs(path)
 	if err != nil {
