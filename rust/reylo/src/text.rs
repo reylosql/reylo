@@ -131,13 +131,20 @@ impl What {
         })
     }
 
-    /// `text` with no more than `digits` digits of a second.
+    /// `text` with no more than `digits` digits of a second. One that is no value of this kind stays as it is, for
+    /// its writer to refuse: the fraction of `PT1.5H` is an hour's.
     fn cut(self, text: &str, digits: u32) -> String {
-        #[cfg(feature = "postgres")]
-        if let Some((months, days, micros)) = interval(text).filter(|_| self == What::Interval && !is_infinite(text)) {
-            return duration((months, days, micros - micros % 10i64.pow(6 - digits.min(6))));
-        }
-        let Some(at) = text.find('.') else { return text.to_owned() };
+        let reads = match self {
+            #[cfg(feature = "postgres")]
+            What::Interval => {
+                let parts = interval(text).filter(|_| !is_infinite(text));
+                return parts.map_or_else(|| text.to_owned(), |(months, days, micros)| duration((months, days, micros - micros % 10i64.pow(6 - digits.min(6)))));
+            }
+            #[cfg(feature = "mysql")]
+            What::Span => span(text).is_some(),
+            _ => iso(text).is_some(),
+        };
+        let Some(at) = text.find('.').filter(|_| reads) else { return text.to_owned() };
         let (whole, rest) = text.split_at(at);
         let held = rest[1..].bytes().take_while(u8::is_ascii_digit).count();
         let (kept, after) = (&rest[..1 + held.min(digits as usize)], &rest[1 + held..]);
@@ -177,6 +184,10 @@ pub(crate) fn plain(text: &str, most: usize) -> Result<String, BoxError> {
     let (negative, digits, scale) = number(text).ok_or_else(|| What::Decimal.refuse(text))?;
     crate::exact::plain_digits(negative, &digits, scale, most).ok_or_else(|| format!("the database's decimals hold {most} digits, and this one has more").into())
 }
+
+#[cfg(feature = "postgres")]
+#[doc(hidden)]
+pub use postgres::pg_member;
 
 #[cfg(feature = "postgres")]
 mod postgres {
@@ -377,6 +388,11 @@ mod postgres {
         }
     }
 
+    /// The text Postgres is sent for a member a row of the crate's own writes as `text`.
+    pub fn pg_member<K: Kind>(text: &str) -> Result<String, String> {
+        sql(K::IS, text).map_err(|e| e.to_string())
+    }
+
     impl<K: Kind> PgRangeText for InText<K> {
         fn pg_range_text(&self) -> Result<String, BoxError> {
             sql(K::IS, &self.0)
@@ -480,7 +496,7 @@ fn span(text: &str) -> Option<(bool, u32, u8, u8, u32)> {
 
 #[cfg(feature = "mysql")]
 #[doc(hidden)]
-pub use mysql::nullable;
+pub use mysql::{mysql_member, nullable};
 
 #[cfg(feature = "mysql")]
 mod mysql {
@@ -607,6 +623,11 @@ mod mysql {
         }
     }
 
+    /// The text MySQL is sent for a member a row of the crate's own writes as `text`.
+    pub fn mysql_member<K: Kind>(text: &str) -> Result<String, String> {
+        sql(K::IS, text, true).map_err(|e| e.to_string())
+    }
+
     impl<K: Kind> Wire<MysqlWire> for InText<K> {
         fn serialize_wire<S: Serializer>(&self, serializer: S) -> Result<S::Ok, S::Error> {
             serializer.serialize_str(&sql(K::IS, &self.0, true).map_err(serde::ser::Error::custom)?)
@@ -662,8 +683,11 @@ mod tests {
         let cut = |text: &str, digits| InText::<Zoned<3>>::new(text).fit(Limit::Fraction(digits)).unwrap().0;
         assert_eq!((cut("2026-12-29T10:11:12.9999+02:00", 3), cut("2026-12-29T10:11:12.9999Z", 0)), ("2026-12-29T10:11:12.999+02:00".into(), "2026-12-29T10:11:12Z".into()));
         assert_eq!((cut("2026-12-29T10:11:12", 3), cut("2026-12-29T10:11:12.5", 3)), ("2026-12-29T10:11:12".into(), "2026-12-29T10:11:12.5".into()));
+        assert_eq!((cut("2026-12-29T10:11.5Z", 0), cut("2026-12-29T10:11:12.5.5Z", 0)), ("2026-12-29T10:11.5Z".into(), "2026-12-29T10:11:12.5.5Z".into()));
+        #[cfg(feature = "mysql")]
+        assert_eq!((InText::<Span<0>>::new("-30:59:59.99").fit(Limit::Fraction(1)).unwrap().0, InText::<Span<0>>::new("10:11.5").fit(Limit::Fraction(0)).unwrap().0), ("-30:59:59.9".into(), "10:11.5".into()));
         #[cfg(feature = "postgres")]
-        for (text, digits, cut) in [("PT1M-0.5S", 0, "PT59S"), ("-PT1.9999S", 2, "-PT1.99S"), ("infinity", 0, "infinity")] {
+        for (text, digits, cut) in [("PT1M-0.5S", 0, "PT59S"), ("-PT1.9999S", 2, "-PT1.99S"), ("infinity", 0, "infinity"), ("PT1.5H", 0, "PT1.5H")] {
             assert_eq!(InText::<Interval>::new(text).fit(Limit::Fraction(digits)).unwrap().0, cut);
         }
     }

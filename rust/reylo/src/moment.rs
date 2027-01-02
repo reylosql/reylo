@@ -229,7 +229,7 @@ pub(crate) fn interval(text: &str) -> Option<(i32, i32, i64)> {
         if fraction.is_empty() || !fraction.bytes().chain(whole.bytes()).all(|b| b.is_ascii_digit()) {
             return None;
         }
-        let micros = whole.parse::<i128>().ok()?.checked_mul(1_000_000)? + i128::from(number(&format!("{fraction:0<6}")[..6], 6)?);
+        let micros = whole.parse::<i128>().ok()?.checked_mul(1_000_000)?.checked_add(number(&format!("{fraction:0<6}")[..6], 6)?.into())?;
         Some(if minus { -micros } else { micros })
     };
     match text {
@@ -490,7 +490,7 @@ mod tests {
             assert_eq!((duration(parts).as_str(), interval(text)), (text, Some(parts)));
         }
         assert_eq!((interval("P2W"), interval("PT1.9999999S"), interval("+P1D")), (Some((0, 14, 0)), Some((0, 0, 1_999_999)), Some((0, 1, 0))));
-        for text in ["PT1.S", "PT1.é12345S", "P1.5D", "PT99999999999999999999H", "--P1D", "1 day 1:2:03", "", "P", "PT", "P1DT", "04:60:00", "04:05:61", "04:05:6", "--1:02:03", "+-1:02:03", "PT--5S", "-P1M-1D", "-P+1D"] {
+        for text in ["PT1.S", "PT1.é12345S", "P1.5D", "PT99999999999999999999H", "PT170141183460469231731687303715884.999999S", "--P1D", "1 day 1:2:03", "", "P", "PT", "P1DT", "04:60:00", "04:05:61", "04:05:6", "--1:02:03", "+-1:02:03", "PT--5S", "-P1M-1D", "-P+1D"] {
             assert_eq!(interval(text), None, "{text}");
         }
     }

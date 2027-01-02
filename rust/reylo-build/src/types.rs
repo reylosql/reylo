@@ -2156,6 +2156,19 @@ impl Types {
         }
     }
 
+    /// What writes a member of a crate's own row type, or each element of one, where the project file asks for its text.
+    fn own_text(&self, t: &Type) -> Option<TokenStream2> {
+        if let Kind::Array(a) = &t.kind {
+            return self.own_text(&a.element.ty);
+        }
+        let kind = self.text_kind(t)?;
+        match self.dialect {
+            Dialect::Postgres => Some(quote!(::reylo::__private::text::pg_member::<#kind>)),
+            Dialect::Mysql => Some(quote!(::reylo::__private::text::mysql_member::<#kind>)),
+            _ => None,
+        }
+    }
+
     /// A MySQL SET's labels: one the SET lacks, MySQL leaves out of a row.
     fn set_labels(&self, t: &Type) -> Option<Vec<String>> {
         let Kind::Array(set) = &t.kind else { return None };
@@ -2328,8 +2341,14 @@ impl Types {
                 let narrows = matches!(&f.ty.kind, Kind::Float(float) if float.mantissa_bits <= 23);
                 rules.push(quote!((#key, ::reylo::__private::Rule::Digits { narrows: #narrows })));
             }
-            if let Some(limit) = self.own_limit(&f.ty).filter(|_| own) {
-                rules.push(quote!((#key, ::reylo::__private::Rule::Fits(#limit))));
+            match (self.own_text(&f.ty), self.own_limit(&f.ty)) {
+                _ if !own => {}
+                (Some(write), limit) => {
+                    let limit = limit.map_or_else(|| quote!(::core::option::Option::None), |limit| quote!(::core::option::Option::Some(#limit)));
+                    rules.push(quote!((#key, ::reylo::__private::Rule::Text { limit: #limit, write: #write })));
+                }
+                (None, Some(limit)) => rules.push(quote!((#key, ::reylo::__private::Rule::Fits(#limit)))),
+                (None, None) => {}
             }
             if let Some(schema) = param.members.get(i).and_then(|member| member.schema.as_ref()).and_then(|schema| self.json_schema(schema, own)) {
                 rules.push(quote!((#key, ::reylo::__private::Rule::Schema(&#schema))));
@@ -3447,6 +3466,18 @@ mod tests {
             "Oid(3911)",
         ] {
             assert!(all.contains(part), "{part} in {all}");
+        }
+
+        // A row of the crate's own is held to the same texts, each element of an array too.
+        let param = serde_json::from_value(json!({ "name": "r", "type": { "kind": "struct", "fields": [
+            { "name": "at", "type": { "kind": "instant", "tick": "1/1000", "label": "timestamptz" } },
+            { "name": "days", "type": { "kind": "array", "element": { "type": { "kind": "date", "label": "date" } }, "label": "_date" } }
+        ] } })).unwrap();
+        let mut types = Types::with_features(Dialect::Postgres, asked, Span::call_site(), false);
+        let Checks::Members { rules, .. } = types.json_check(&param, true).unwrap().of else { panic!("its members") };
+        let rules: String = rules.into_iter().map(normal).collect();
+        for rule in ["Rule::Text{limit:::core::option::Option::Some(::reylo::__private::Limit::Fraction(3u32)),write:pg_member::<Instant<6>>}", "Rule::Text{limit:::core::option::Option::None,write:pg_member::<Date>}"] {
+            assert!(rules.contains(rule), "{rule} in {rules}");
         }
 
         // Two members of one name are written each as its own kind.

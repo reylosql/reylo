@@ -177,6 +177,30 @@ pub enum Rule {
     Digits { narrows: bool },
     /// The JSON Schema its column list writes.
     Schema(&'static crate::json_schema::JsonSchema),
+    /// A kind of value the project file asks for the text of: what its type holds, as [`Rule::Fits`], and the text its
+    /// database is sent for the one the row writes, or why it is none of that kind.
+    Text { limit: Option<Limit>, write: fn(&str) -> Result<String, String> },
+}
+
+/// `value`, the JSON of a text or a list of them, each as `write` gives it, or none where it is the same. A value that
+/// is no text, as a number, stays as it is.
+fn written_texts(value: &str, write: fn(&str) -> Result<String, String>) -> Result<Option<String>, String> {
+    let json = |e: serde_json::Error| e.to_string();
+    match value.as_bytes().first() {
+        Some(b'"') => {
+            let text: String = serde_json::from_str(value).map_err(json)?;
+            let written = write(&text)?;
+            (written != text).then(|| serde_json::to_string(&written).map_err(json)).transpose()
+        }
+        Some(b'[') => {
+            let items: Vec<&RawValue> = serde_json::from_str(value).map_err(json)?;
+            let written = items.iter().map(|item| written_texts(item.get(), write)).collect::<Result<Vec<_>, _>>()?;
+            let changed = written.iter().any(Option::is_some);
+            let items = items.iter().zip(written).map(|(item, written)| written.unwrap_or_else(|| item.get().to_owned())).collect::<Vec<_>>();
+            Ok(changed.then(|| format!("[{}]", items.join(","))))
+        }
+        _ => Ok(None),
+    }
 }
 
 /// What a value a crate's own type writes may be, where the database would store another with no error.
@@ -261,6 +285,15 @@ pub fn held_rows<T: Serialize + ?Sized>(name: &str, many: bool, form: &Form, mem
                         let value: &RawValue = serde_json::from_str(value).map_err(json)?;
                         if let Some(value) = schema.check(value).map_err(|why| if many { format!("{member} of row {} {why}", i + 1) } else { format!("{member} {why}") })? {
                             changed.push((i, member, value));
+                        }
+                    }
+                    Rule::Text { limit, write } => {
+                        let why = |why: String| format!("the member {member} {why}");
+                        let value = value.unwrap_or("null");
+                        let fitted = limit.map_or(Ok(Cow::Borrowed(value)), |limit| fit_json(value, limit)).map_err(why)?;
+                        let written = written_texts(&fitted, *write).map_err(|e| format!("the member {member}: {e}"))?;
+                        if let Some(value) = written.or(matches!(fitted, Cow::Owned(_)).then(|| fitted.into_owned())) {
+                            changed.push((i, member, RawValue::from_string(value).map_err(json)?));
                         }
                     }
                     Rule::Fits(limit) => {
@@ -1542,6 +1575,25 @@ mod tests {
         assert_eq!(sent(serde_json::json!([row("1.505", "00:00")])).unwrap_err(), "the parameter orders: the member price keeps 2 digits after the point, so 1.505 would be rounded");
         let one = held_rows("order", false, &Form::Any, &rules, &row("1", "23:59:59.9996")).0;
         assert_eq!(one.unwrap(), r#"{"at":"23:59:59.999","price":"1"}"#);
+    }
+
+    /// A member read as a `String` is written from one in a row of the crate's own too, as the generated row's is.
+    #[cfg(all(feature = "postgres", feature = "mysql"))]
+    #[test]
+    fn a_crates_own_texts_are_written_as_the_database_reads_them() {
+        use crate::text::{mysql_member, pg_member, Date, Decimal, Instant, Interval};
+        let limit = Some(Limit::Fraction(0));
+        let rules = [("span", Rule::Text { limit, write: pg_member::<Interval> }), ("day", Rule::Text { limit: None, write: pg_member::<Date> })];
+        let sent = |rules: &[(&str, Rule)], row: serde_json::Value| held_rows("r", false, &Form::Any, rules, &row).0;
+        // A negative duration has its sign in front, which Postgres reads on no part.
+        assert_eq!(sent(&rules, serde_json::json!({ "span": "-PT1H0.9S", "day": "-000043-03-15" })).unwrap(), r#"{"day":"0044-03-15 BC","span":"+0 mons +0 days -1:00:00.000000"}"#);
+        assert_eq!(sent(&rules, serde_json::json!({ "span": null, "day": ["2026-12-29", null, "+010000-01-01"] })).unwrap(), r#"{"day":["2026-12-29",null,"10000-01-01"],"span":null}"#);
+        assert_eq!(sent(&rules, serde_json::json!({ "day": "tomorrow" })).unwrap_err(), r#"the parameter r: the member day: "tomorrow" is no date, as 2026-12-29 is"#);
+        assert!(sent(&rules, serde_json::json!({ "span": "PT1.5H" })).is_err());
+        let rules = [("at", Rule::Text { limit, write: mysql_member::<Instant<0>> }), ("n", Rule::Digits { narrows: false }), ("n", Rule::Text { limit: None, write: mysql_member::<Decimal> })];
+        assert_eq!(sent(&rules, serde_json::json!({ "at": "2026-12-29T23:59:59.9-05:00", "n": 1.5 })).unwrap(), r#"{"at":"2026-12-30 04:59:59+00:00","n":"1.5"}"#);
+        // MySQL would take one with no offset for the session's own time, and a date's text for another day.
+        assert!(sent(&rules, serde_json::json!({ "at": "2026-12-29T23:00:00" })).is_err() && sent(&rules, serde_json::json!({ "n": "1,5" })).is_err());
     }
 
     #[test]
