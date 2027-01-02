@@ -18,3 +18,12 @@ update_set.sql: none (email: varchar(≤40), nickname: varchar, id: int) -> {  }
 upsert.sql: none (id: int, email: varchar(≤40), nickname: varchar(≤20), note: varchar(≤40)?) -> {  }
 view_nullable_cast.sql: none (id: int, n: int?) -> {  }
 where_case.sql: many () -> { id: int, c: int }
+written_then_read_after.sql: none (a: int?, id: int) -> {  }
+written_then_read_again.sql: none (a: int?, id: int) -> {  }
+written_then_read_alias.sql: none (a: int, id: int) -> {  }
+written_then_read_cast.sql: none (a: int?, id: int) -> {  } !! reylo20: The parameter :a is cast to nullable(…), but it is written to steps.b, which refuses null: cast it to its type alone.
+written_then_read_chain.sql: none (a: int, id: int) -> {  }
+written_then_read_set.sql: none (id: int, a: int, c: int?) -> {  }
+written_then_read_update.sql: none (a: int, c: int?, id: int) -> {  }
+written_then_read_upsert.sql: none (id: int, first: int?, a: int, c: int?) -> {  }
+written_then_read_values.sql: none (id: int, a: int, c: int?) -> {  }

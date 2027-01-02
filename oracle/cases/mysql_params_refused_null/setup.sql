@@ -29,3 +29,9 @@ create table checked (id int primary key, a varchar(10), b int, c int, d varchar
 -- backslashes escaped: each column but `any_v` and `kept` refuses NULL, whatever its CHECK compares it
 -- with, and so does `src`, through the CHECK on what it generates.
 create table texted (id int primary key, blank varchar(20) check (blank <> '' and blank is not null), prefixed varchar(20) check (prefixed <> _latin1'x' and prefixed is not null), quoted varchar(20) check (quoted <> 'it''s' and quoted is not null), slashed varchar(20) check (slashed <> 'a\\b' and slashed is not null), listed varchar(20) check (listed in ('a', 'it''s', 'A') and listed is not null), accented varchar(20) check (accented <> 'café' and accented is not null), `prénom` varchar(20) check (`prénom` is not null), any_v varchar(20) check (any_v <> '' or any_v is not null), kept varchar(20) check (kept <> 'is not null'), src varchar(20), made varchar(24) generated always as (concat(src, '!')) virtual, check (made <> '' and made is not null));
+-- MySQL writes a row's columns in turn, and a value reads what those before it wrote, so a column a
+-- later write is NULL for refuses NULL where that write's column does (`set a = :a, b = a`): through
+-- a column between them, and by a CHECK as by a NOT NULL. One written before, one written again in
+-- between and one read through `coalesce` may be NULL.
+create table steps (id int primary key, a int, b int not null, c int, d int check (d is not null));
+insert into steps values (1, 1, 1, 1, 1), (2, 2, 2, 2, 2);
