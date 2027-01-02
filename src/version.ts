@@ -6,4 +6,4 @@
 import pkg from "../package.json" with { type: "json" };
 
 /** The version of this `reylo` package. */
-export const REYLO_VERSION: string = pkg.version;
+export const REYLO_VERSION: string = /* @__PURE__ */ (() => pkg.version)();

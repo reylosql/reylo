@@ -1,5 +1,5 @@
-// The public root entry of `reylo`: queries, clauses, migrations, error maps
-// and `analyze()`. Generated and bundled modules import `reylo/module` (src/module.ts → src/query.ts),
+// The public root entry of `reylo`: queries, clauses, migrations, error maps,
+// `definePlugin()` and `analyze()`. Generated and bundled modules import `reylo/module` (src/module.ts → src/query.ts),
 // and lightweight clause callers can import `reylo/clauses` (src/clauses.ts) without loading the rest.
 import { buildTime, type AnalyzeInput, type StatementDescriptor } from "./build-time.ts";
 
@@ -18,6 +18,7 @@ export { migrate, type MigrationStorage, type MigrationConnection } from "./migr
 export type { MigrateOptions } from "./build-time.ts";
 export type { AnalyzeInput } from "./build-time.ts";
 export type * as TypeDefs from "../spec/index.ts";
+export { definePlugin } from "./plugin.ts";
 export type { Analysis } from "./project-analysis.ts";
 export type { ClickhouseCode, ClickhouseErrorFields, ClickhouseQueryError, MysqlCode, MysqlErrorFields, MysqlNarrowing, MysqlQueryError, PostgresCode, PostgresCondition, PostgresErrorFields, PostgresNarrowing, PostgresQueryError, QueryError, SqliteCode, SqliteErrorFields, SqliteNarrowing, SqliteQueryError, SqlserverErrorFields, SqlserverQueryError } from "./query-error.ts";
 export type { MysqlErrno } from "./error-codes-mysql.ts";
