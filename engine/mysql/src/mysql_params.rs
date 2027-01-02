@@ -972,7 +972,8 @@ struct Env {
     ctes: Vec<String>,
 }
 
-/// A walk of the statement for the tables of the current schema its FROM items read.
+/// A walk of the statement for the tables of the current schema its FROM items read, and every
+/// expression in it.
 #[derive(Default)]
 struct Walk {
     /// Each table of the current schema a FROM item reads, as the statement names it.
@@ -984,6 +985,44 @@ struct Walk {
     by_schema: bool,
     /// A FROM item the walk doesn't read, which may reach tables neither `tables` nor `qualified` name.
     unread: bool,
+    /// Where each parameter stands that is all a MIN or a MAX has to take its type from
+    /// ([`untyped_extremes`]).
+    extremes: Vec<(u64, u64)>,
+}
+
+/// The parameters that are all a MIN or a MAX has to take its type from, by name: each value that
+/// types its argument ([`handed_back`]) is a parameter or a user variable, as in
+/// `max(coalesce(:a, :b))` and `min(if(paid, :yes, :no))`. The server types such a parameter as text and
+/// the aggregate as a binary string, and for any text it answers 0: the number where it is grouped or
+/// windowed, and the byte `0` elsewhere. A cast to CHAR or a collation on one of them types them all,
+/// and so does any other value among them. A MIN or a MAX of a parameter alone is text. (Measured on
+/// 8.0.46, 8.4.11 and 9.7.2.)
+pub(crate) fn untyped_extremes(statement: &Statement, names: &Names) -> HashSet<String> {
+    let mut walk = Walk::default();
+    walk.statement(statement, &Env::default());
+    walk.extremes.iter().filter_map(|place| names.get(place).cloned()).collect()
+}
+
+/// Whether nothing but parameters and user variables types `e`, through the calls that hand one of
+/// their arguments back; where each parameter stands goes into `out`. GREATEST and LEAST take the type
+/// of their first two arguments, whatever follows them (on 8.0 and 8.4; 9.7 reads them all).
+fn handed_back(e: &Expr, out: &mut Vec<(u64, u64)>) -> bool {
+    let mut all = |values: &[&Expr]| !values.is_empty() && values.iter().all(|e| handed_back(e, out));
+    match e {
+        Expr::Value(v) if matches!(&v.value, ast::Value::Placeholder(p) if p == "?") => {
+            out.push((v.span.start.line, v.span.start.column));
+            true
+        }
+        Expr::Nested(inner) => all(&[inner.as_ref()]),
+        Expr::Case { conditions, else_result, .. } => all(&conditions.iter().map(|when| &when.result).chain(else_result.as_deref()).collect::<Vec<_>>()),
+        Expr::Function(f) => match (crate::mysql::builtin(f).as_str(), crate::mysql::call_args(f)) {
+            ("coalesce" | "ifnull" | "nullif" | "any_value", (args, true)) => all(&args),
+            ("greatest" | "least", (args, true)) if args.len() > 1 => all(&args[..2]),
+            ("if", (args, true)) if args.len() == 3 => all(&args[1..]),
+            _ => false,
+        },
+        _ => crate::mysql::is_variable(e),
+    }
 }
 
 /// Whether a FROM item of the statement names a table by its schema (`db.t`, its own schema's
@@ -1246,7 +1285,13 @@ impl Walk {
                 children.extend([expr.as_ref(), overlay_what.as_ref(), overlay_from.as_ref()]);
                 children.extend(overlay_for.as_deref());
             }
-            Expr::Function(ast::Function { name: _, uses_odbc_syntax: _, parameters, args, within_group, filter, null_treatment: _, over }) => {
+            Expr::Function(f @ ast::Function { name: _, uses_odbc_syntax: _, parameters, args, within_group, filter, null_treatment: _, over }) => {
+                if let ("min" | "max", [value]) = (crate::mysql::builtin(f).as_str(), &crate::mysql::call_args(f).0[..]) {
+                    let mut params = Vec::new();
+                    if matches!(crate::mysql_nulls::strip(value), Expr::Function(_) | Expr::Case { .. }) && handed_back(value, &mut params) {
+                        self.extremes.append(&mut params);
+                    }
+                }
                 for args in [parameters, args] {
                     match args {
                         ast::FunctionArguments::List(ast::FunctionArgumentList { duplicate_treatment: _, args, clauses }) => {
@@ -1671,6 +1716,29 @@ mod tests {
         // `g`, `j` and `k` (through `g2`) are NULL wherever `nu`, `ns` and `nw` are; `h` never is.
         assert_eq!(may_be_null("insert into measures (id, nu, nv, ns, nw) values (:id, :u, :v, :s, :w)"), ["v"]);
         assert_eq!(may_be_null("update measures set nu = :u, nv = :v, nw = :w where id = :id"), ["v"]);
+    }
+
+    #[test]
+    fn a_parameter_is_untyped_where_parameters_are_all_a_min_or_a_max_has() {
+        let untyped = |sql: &str| {
+            let (analysis, _) = analyzed(sql);
+            analysis.diagnostics.iter().map(|d| sql[d.start..d.start + d.length].to_string()).collect::<Vec<_>>()
+        };
+        for (sql, params) in [
+            ("select max(coalesce(:a, :b)) as c from users group by bio", &[":a", ":b"][..]),
+            ("select id from users group by id having min(if(bio = :x, (:a), ifnull(@v, :b))) > ''", &[":a", ":b"]),
+            ("select (select json_object('m', max(case when id > 1 then :a else greatest(:b, :c) end)) from posts) as c", &[":a", ":b", ":c"]),
+            ("select max(nullif(:a, any_value(:b))) over () as c from users", &[":a", ":b"]),
+            ("select max(greatest(:a, coalesce(:b, :c), bio, :d)) as c from users", &[":a", ":b", ":c"]),
+            // A parameter alone, one cast or beside any other value, and one no MIN or MAX reads.
+            ("select max(:a) as c, min((:b)) as d from users", &[]),
+            ("select max(coalesce(cast(:a as char), :b)) as c from users", &[]),
+            ("select max(coalesce(:a, :b, bio)) as c, min(if(bio = :x, :y, 'n')) as d from users", &[]),
+            ("select max(greatest(:a, cast(:b as char), :c)) as c, min(least(bio, :d, :e)) as d from users", &[]),
+            ("select coalesce(:a, :b) as c, max(concat(:d, :e)) as f, group_concat(ifnull(:g, :h)) as i from users", &[]),
+        ] {
+            assert_eq!(untyped(sql), params, "{sql}");
+        }
     }
 
     /// Each CHECK as MySQL 8.0.46, 8.4.11 and 9.7.2 print it alike in `information_schema`: a string's

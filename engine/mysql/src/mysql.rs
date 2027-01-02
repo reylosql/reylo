@@ -668,15 +668,20 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
     let by_null = typed_by_null(&rewritten.sql, &raw, &dialect, host);
     let written = written_types(&typed, host)?;
     let by_null = by_null?;
+    // Nothing types one that is all a MIN or a MAX has to take its type from either.
+    let extremes = parsed.as_ref().map(|statement| crate::mysql_params::untyped_extremes(statement, &names)).unwrap_or_default();
     for name in &lexed.params {
         let Some(&i) = places.get(name.as_str()) else { continue };
         let Some(at) = first_use(name) else { continue };
-        if !by_null.contains(&i) {
-            continue;
-        }
         // The author's placeholder may take in the `::type` written on it.
         let written = sql[at.start..at.end].split("::").next().unwrap_or_default().trim_end();
-        let message = format!("MySQL types {written} from the NULL beside it, or the one a CASE with no ELSE gives, as a binary string, so whether what it reaches comes back as text or as bytes depends on how the driver sends the value: cast it, as in CAST({written} AS CHAR) or CAST({written} AS BINARY).");
+        let message = if by_null.contains(&i) {
+            format!("MySQL types {written} from the NULL beside it, or the one a CASE with no ELSE gives, as a binary string, so whether what it reaches comes back as text or as bytes depends on how the driver sends the value: cast it, as in CAST({written} AS CHAR) or CAST({written} AS BINARY).")
+        } else if extremes.contains(name) {
+            format!("MySQL takes the type of the MIN or MAX around {written} from parameters alone, so it has none, and text may come back as 0: cast it, as in CAST({written} AS CHAR) or CAST({written} AS SIGNED).")
+        } else {
+            continue;
+        };
         diagnostics.push(Diagnostic { message, start: at.start, length: written.len().max(1), code: 6, server_code: None });
     }
     // The first `?` a name binds carries the server's type for it.
@@ -707,7 +712,7 @@ pub fn analyze(sql: &str, lexed: &Lexed, text: Option<MysqlText>, host: &Host, m
                 Some(column) if !typed.types.contains_key(name) && column.kind.name() == ty.kind.name() => column.clone(),
                 _ => ty,
             };
-            let ty = if index.is_some_and(|i| by_null.contains(&i)) { Type::unknown() } else { ty };
+            let ty = if index.is_some_and(|i| by_null.contains(&i)) || extremes.contains(name) { Type::unknown() } else { ty };
             // One written whole to a JSON column a CHECK holds to a JSON Schema takes the values it lets in.
             let (stored, document) = typed.documents.get(name).filter(|_| ty.is_json()).cloned().unzip();
             let ty = ty.with_document(document.flatten().as_ref());
