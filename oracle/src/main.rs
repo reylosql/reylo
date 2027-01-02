@@ -644,12 +644,13 @@ pub(crate) fn case_database(case: &Path) -> String {
     format!("reylo_oracle_{}", name.chars().map(|c| if c.is_ascii_alphanumeric() { c.to_ascii_lowercase() } else { '_' }).collect::<String>())
 }
 
-/// The URL of another database of a URL's server, every other part as it is.
+/// The URL of another database of a URL's server, its settings as they are but one that names a database.
 fn on_database(url: &str, db: &str) -> String {
-    let (server, settings) = url.split_once('?').map_or((url, String::new()), |(server, settings)| (server, format!("?{settings}")));
+    let (server, settings) = url.split_once('?').unwrap_or((url, ""));
     let host = server.find("://").map_or(0, |at| at + 3);
     let end = server[host..].find('/').map_or(server.len(), |at| host + at);
-    format!("{}/{db}{settings}", &server[..end])
+    let settings: Vec<&str> = settings.split('&').filter(|setting| !setting.is_empty() && !setting.starts_with("dbname=")).collect();
+    format!("{}/{db}{}{}", &server[..end], if settings.is_empty() { "" } else { "?" }, settings.join("&"))
 }
 
 /// A database of the case's own on the server, dropped first if a run left it, and built by its
