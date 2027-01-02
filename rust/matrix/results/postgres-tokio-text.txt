@@ -1,5 +1,9 @@
-1568 exact, 56 refused, 0 wrong, 27 writes of a value whose read is refused
+1556 exact, 68 refused, 0 wrong, 27 writes of a value whose read is refused
 
+refused | interval | infinity | error serializing parameter 0: the parameter v: Postgres 16 and older store an interval of infinity as a finite one: write 'infinity'::interval in the statement | param, array_param, array, nested_param, nested
+refused | interval | infinity | error serializing parameter 1: the parameter v: Postgres 16 and older store an interval of infinity as a finite one: write 'infinity'::interval in the statement | where
+refused | interval | -infinity | error serializing parameter 0: the parameter v: Postgres 16 and older store an interval of -infinity as a finite one: write '-infinity'::interval in the statement | param, array_param, array, nested_param, nested
+refused | interval | -infinity | error serializing parameter 1: the parameter v: Postgres 16 and older store an interval of -infinity as a finite one: write '-infinity'::interval in the statement | where
 refused | numrange | empty | column v: an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it | column, array, nested
 refused | numrange | empty | column pair: an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it | record
 refused | numrange | empty | column grid: an empty range has no representation in PgRange: read the column as text (`x::text`) to keep it | nested_record
