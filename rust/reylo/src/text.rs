@@ -292,10 +292,11 @@ mod postgres {
         format!("{text:?} is past what Postgres holds").into()
     }
 
-    /// An interval's parts, and not the last numbers of each, which stand for its infinities.
+    /// A finite interval's parts. The last numbers of each stand for its infinities from Postgres 17 on, and no
+    /// driver says which version a value goes to.
     fn span_of(text: &str) -> Result<(i32, i32, i64), BoxError> {
         let parts = interval(text).ok_or_else(|| What::Interval.refuse(text))?;
-        if is_infinite(&duration(parts)) && !is_infinite(text) { Err(past(text)) } else { Ok(parts) }
+        if is_infinite(&duration(parts)) { Err(past(text)) } else { Ok(parts) }
     }
 
     /// The binary form of a text.
@@ -312,6 +313,11 @@ mod postgres {
                     write_numeric(negative, &digits, scale, out)?;
                 }
             },
+            // In the binary form a parameter goes in, an older server reads the infinities as the finite interval of
+            // those numbers.
+            What::Interval if is_infinite(text) => {
+                return Err(format!("Postgres 16 and older store an interval of {text} as a finite one: write '{text}'::interval in the statement").into());
+            }
             What::Interval => {
                 let (months, days, micros) = span_of(text)?;
                 out.extend_from_slice(&micros.to_be_bytes());
@@ -348,8 +354,9 @@ mod postgres {
         Ok(match is {
             What::Decimal if special(text).is_some() || number(text).is_some() => text.to_owned(),
             What::Decimal => return Err(is.refuse(text)),
+            // A server with no infinite interval refuses the word.
+            What::Date | What::DateTime | What::Instant | What::Interval if is_infinite(text) => text.to_owned(),
             What::Interval => interval_text(span_of(text)?),
-            What::Date | What::DateTime | What::Instant if is_infinite(text) => text.to_owned(),
             _ => is.parts(text, false)?.sql(),
         })
     }
@@ -445,7 +452,7 @@ mod postgres {
             for (text, written) in [("2026-12-29T00:30:00+02:00", "2026-12-28T22:30:00.000000Z"), ("0044-03-15 12:00:00+00 BC", "-000043-03-15T12:00:00.000000Z")] {
                 assert_eq!(there_and_back::<Instant<6>>(text), written);
             }
-            for (text, written) in [("P1Y2M3DT4H5M6.789S", "P1Y2M3DT4H5M6.789S"), ("-P1DT2H", "-P1DT2H"), ("1 mon -1 days", "P1M-1D"), ("PT0.0000019S", "PT0.000001S"), ("infinity", "infinity")] {
+            for (text, written) in [("P1Y2M3DT4H5M6.789S", "P1Y2M3DT4H5M6.789S"), ("-P1DT2H", "-P1DT2H"), ("1 mon -1 days", "P1M-1D"), ("PT0.0000019S", "PT0.000001S")] {
                 assert_eq!(there_and_back::<Interval>(text), written);
             }
         }
@@ -462,6 +469,7 @@ mod postgres {
             }
             refused::<Time<AS_NEEDED>>("infinity");
             refused::<Interval>("2 fortnights");
+            assert!(refused::<Interval>("-infinity").ends_with("write '-infinity'::interval in the statement"));
             // The last numbers of each type are its infinities', and not the time they count to.
             let past = [refused::<DateTime<6>>("+9999999-01-01"), refused::<DateTime<6>>("+294277-01-09T04:00:54.775807"), refused::<Date>("+5881610-07-11"), refused::<Interval>("P178956970Y7M2147483647DT2562047788H54.775807S")];
             assert!(past.iter().all(|why| why.ends_with("is past what Postgres holds")), "{past:?}");
@@ -473,7 +481,7 @@ mod postgres {
             assert_eq!(text(What::Instant, "0000-01-01T00:30:00.1234567+01:00"), "0002-12-31 23:30:00.123456+00:00 BC");
             assert_eq!(text(What::DateTime, "+010000-01-01"), "10000-01-01 00:00:00");
             assert_eq!(text(What::Interval, "-P1DT2H"), "+0 mons -1 days -2:00:00.000000");
-            assert_eq!((text(What::Decimal, "1.50"), text(What::Date, "infinity")), ("1.50".into(), "infinity".into()));
+            assert_eq!((text(What::Decimal, "1.50"), text(What::Date, "infinity"), text(What::Interval, "-infinity")), ("1.50".into(), "infinity".into(), "-infinity".into()));
             assert!(sql(What::Decimal, "1; drop").is_err() && sql(What::Interval, "P178956970Y7M2147483647DT2562047788H54.775807S").is_err());
         }
 
