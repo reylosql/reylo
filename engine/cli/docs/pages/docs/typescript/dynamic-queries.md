@@ -21,7 +21,7 @@ const page = posts.extend(
   limit(20),
   offset(40),
 );
-const rows = await db.run(page, { user_id: 3 });
+const rows = await sql.run(page, { user_id: 3 });
 ```
 
 `user_posts.sql`:
@@ -48,7 +48,7 @@ where user_id = $1
 
 How the database runs it:
 
-- **Plain statements.** Postgres, MySQL, and SQLite merge the wrapper into your statement, so the planner uses your indexes.
+- **Plain statements.** Your database merges the wrapper into your statement, so the planner uses your indexes.
 - **Grouped statements.** With grouping, aggregates, `DISTINCT`, or window functions, your filters may run last.
 - **Turso's own engine.** It doesn't merge the wrapper yet ([tursodatabase/turso#1534](https://github.com/tursodatabase/turso/issues/1534)). An `.extend()` query reads every row there.
 - **Row counts.** With `count()`, Reylo selects `count(*)` over the same wrapper.
@@ -72,7 +72,7 @@ if (since !== undefined) {
   posts = posts.extend(where`${userPosts.$published_at} >= ${since}`);
 }
 
-const rows = await db.run(posts, { user_id: 3 });
+const rows = await sql.run(posts, { user_id: 3 });
 ```
 
 Multiple `where` filters are joined with `and`. Each is wrapped in parentheses, so an `or` inside one is safe. Interpolated values must be bindable data:
@@ -85,10 +85,27 @@ Multiple `where` filters are joined with `and`. Each is wrapped in parentheses, 
 
 Match the format your column stores dates in. SQLite's `datetime()` writes `YYYY-MM-DD HH:MM:SS`, without the ISO `T`.
 
+On SQL Server and ClickHouse, write each value's type after it, as in a `.sql` file:
+
+**SQL Server**:
+
+```ts
+where`${userPosts.$title} like ${`%${search}%`}::nvarchar(200)`
+```
+
+**ClickHouse**:
+
+```ts
+where`${userPosts.$title} ilike ${`%${search}%`}::String`
+```
+
+The value can then be anything a parameter of that type takes, such as an array for ClickHouse's `Array(UInt64)`. Without a type, `.extend()` throws.
+
 Use the `sql` tag for reusable or dynamic fragments. Nesting a `sql` fragment inside `where` or `orderBy` inlines its SQL:
 
 ```ts
-import { sql, where } from "reylo";
+import { where } from "reylo";
+import { sql } from "reylo/postgres";
 import userPosts from "./user_posts.sql";
 
 const published = sql`${userPosts.$published_at} is not null`;
@@ -96,8 +113,10 @@ const published = sql`${userPosts.$published_at} is not null`;
 const posts = userPosts.extend(
   where`${published} and ${userPosts.$title} ilike ${"%postgres%"}`,
 );
-const rows = await db.run(posts, { user_id: 3 });
+const rows = await sql.run(posts, { user_id: 3 });
 ```
+
+On SQLite, write a fragment with `sql.fragment`, because `sql` runs at once. With an [adapter](https://reylo.dev/docs/typescript/adapters), import `sql` from `reylo`.
 
 ## Sorting
 
@@ -111,13 +130,14 @@ const posts = userPosts.extend(
   orderBy`${userPosts.$published_at} desc nulls last`,
   orderBy`${userPosts.$id} asc`,
 );
-const rows = await db.run(posts, { user_id: 3 });
+const rows = await sql.run(posts, { user_id: 3 });
 ```
 
 For user-chosen sorts, pick from a fixed map of `sql` fragments. Don't interpolate raw strings. Columns only come from the query itself, so a request can't pick an arbitrary one:
 
 ```ts
-import { orderBy, sql } from "reylo";
+import { orderBy } from "reylo";
+import { sql } from "reylo/postgres";
 import userPosts from "./user_posts.sql";
 
 const sorts = {
@@ -126,7 +146,7 @@ const sorts = {
 };
 
 const posts = userPosts.extend(orderBy`${sorts[input.sort ?? "newest"]}`);
-const rows = await db.run(posts, { user_id: 3 });
+const rows = await sql.run(posts, { user_id: 3 });
 ```
 
 A bound value can't be the whole sort key. Passing `` orderBy`${input.sort} desc` `` throws, because every row would sort the same. Values inside an expression are fine, as in `` orderBy`abs(${userPosts.$id} - ${target})` ``.
@@ -144,7 +164,7 @@ const page = userPosts.extend(
   limit(20),
   offset(((input.page ?? 1) - 1) * 20),
 );
-const rows = await db.run(page, { user_id: 3 });
+const rows = await sql.run(page, { user_id: 3 });
 ```
 
 Both take whole numbers, 0 or more. Pass each at most once, after filters and sorts. Without a `limit()`, an `offset()` returns every remaining row.
@@ -160,7 +180,7 @@ const next = userPosts.extend(
   orderBy`${userPosts.$id} desc`,
   limit(20),
 );
-const rows = await db.run(next, { user_id: 3 });
+const rows = await sql.run(next, { user_id: 3 });
 ```
 
 ## Row counts
@@ -176,7 +196,7 @@ if (search !== undefined) {
   posts = posts.extend(where`${userPosts.$title} ilike ${`%${search}%`}`);
 }
 
-const total = await db.run(count(posts), { user_id: 3 });
+const total = await sql.run(count(posts), { user_id: 3 });
 //    ^? const total: number
 ```
 
@@ -188,9 +208,8 @@ Rules for queries that use `.extend()` or `count()`:
 
 - **List queries only.** The statement must return a list of rows (`many`). Single-row queries, write statements, and row-locking clauses like `for update` are refused.
 - **No outer `order by` or `limit`.** Leave sorting and pagination out of the `.sql` file. Inner `order by` or `limit` clauses inside a CTE are allowed.
-- **Unique named columns.** Every selected column must have a unique name, checked case-insensitively on MySQL and SQLite. Unnamed single-column expressions need an `as` alias.
+- **Unique named columns.** Every selected column must have a unique name, checked case-insensitively on MySQL, SQL Server, and SQLite. Unnamed single-column expressions need an `as` alias.
 - **Matching query columns.** Filters and sorts can only use that query's columns. Passing another query's column that this one lacks is a type error.
 - **Clause order.** Pass filters and sorts first, in any order, then `limit()` or `offset()`. Call `count()` without either, after any `.extend()` calls.
 - **Values outside quotes.** Interpolating inside a string, quoted name, or comment throws. Write `` like ${`%${q}%`} ``, never `like '%${q}%'`. Fragments with an unclosed string, quoted name, or comment throw too.
 - **SQLite and volatile columns.** SQLite recomputes a column that calls `random()` when you filter or sort on it. With `random() as r`, filtering on `r > 0` can still return rows below 0.
-- **Postgres, MySQL, and SQLite only.** ClickHouse and SQL Server aren't supported.

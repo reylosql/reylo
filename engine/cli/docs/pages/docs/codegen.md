@@ -1,90 +1,98 @@
 # Generators
 
-> Run code generators over your live schema and queries with reylo generate, or write your own in any language.
+> Generate typed modules from your .sql files, or write your own generator over your live schema and queries.
 
-Run code generators over your live schema and queries with `reylo generate`. Reylo has one built in for each language:
+Reylo has a generator built in for each language:
 
 | Language | Command |
 | --- | --- |
 | [TypeScript](https://reylo.dev/docs/typescript/codegen) | `reylo generate:typescript` |
 | [Rust](https://reylo.dev/docs/rust#codegen) | `reylo generate:rust-sqlx` or `reylo generate:rust-tokio-postgres` |
 
-## Configured and ad-hoc runs
-
-Run every generator configured under [`generators`](https://reylo.dev/docs/configuration#generators) in `.reylo.yaml`, or select specific ones with `-g`:
-
-```sh
-reylo generate
-reylo generate -g zod
-reylo generate -g zod -g models
-```
-
-To run a generator without `.reylo.yaml`, pass its command after `--`:
-
-```sh
-reylo generate -- node scripts/gen-zod.ts
-reylo generate 'src/queries/**/*.sql' -- python3 scripts/gen_models.py
-reylo generate 'src/queries/**/*.sql' --url "$STAGING_DATABASE_URL" -- node scripts/gen-zod.ts
-```
-
-To send only some queries in `params.queries`, pass `.sql` files, directories, or quoted globs. Reylo still sends the full `params.schema`, and sets `params.scoped` to `true`:
-
-```sh
-reylo generate 'src/queries/**/*.sql'
-reylo generate src/queries/users -g zod
-```
-
-How `reylo generate` runs generators:
-
-- **Single pass.** Reylo analyzes your schema and queries once for all your custom generators. Generators run one at a time, in name order, or in the order of your `-g` flags.
-- **Query discovery.** Reylo skips `node_modules`, build folders, git-ignored files, and its own `dir` folder, unless you name them directly. A project with no `.sql` files still runs, with `queries: []`.
-- **Query errors.** Any diagnostic in a `.sql` file prints to stderr, and the command exits 1 without running your custom generators. An entry that runs a built-in command, like `reylo generate:typescript`, still runs.
-- **An unreachable database.** The command exits 2. The built-in commands do too, unless `reylo/.cache/` has every query's types from an earlier run.
-
 ## Custom generators
 
-Write a generator in any language, from Reylo's schema and query descriptors. Register its command under [`generators`](https://reylo.dev/docs/configuration#generators) in `.reylo.yaml`:
+Write your own generator with `definePlugin()`. It gets your schema and analyzed queries:
+
+`scripts/tables.ts`:
+
+```ts
+import { writeFileSync } from "node:fs";
+import { definePlugin } from "reylo";
+
+definePlugin(({ schema }) => {
+  const names = schema.tables.map((table) => JSON.stringify(table.name));
+  writeFileSync("src/tables.ts", `export type TableName = ${names.join(" | ") || "never"};\n`);
+});
+```
+
+Run it with [`reylo run`](https://reylo.dev/docs/reylo/cli#reylo-run):
+
+```sh
+reylo run -- node scripts/tables.ts
+```
+
+The [Protocol](https://reylo.dev/docs/protocol) page lists every field. In any other language, read the same data from stdin, as JSON:
+
+`scripts/tables.py`:
+
+```py
+import json, sys
+
+analysis = json.load(sys.stdin)
+for table in analysis["schema"]["tables"]:
+    print(table["name"])
+```
+
+## Named scripts
+
+To run several over one analysis, name them under [`scripts`](https://reylo.dev/docs/configuration#scripts) in `.reylo.yaml`:
 
 `.reylo.yaml`:
 
 ```yaml
-generators:
-  zod: [node, scripts/gen-zod.ts, --out, src/zod.ts]
+scripts:
+  tables: [node, scripts/tables.ts]
+  zod: [node, scripts/zod.ts, --out, src/zod.ts]
 ```
 
-In TypeScript or JavaScript, use `defineGenerator()` from `reylo/generator`. It reads stdin, writes the JSON-RPC reply, and sends `console.log()` calls to stderr:
+They run in the order you give:
 
-`scripts/gen-zod.ts`:
-
-```ts
-import { writeFileSync } from "node:fs";
-import { defineGenerator } from "reylo/generator";
-
-const outFlag = process.argv.indexOf("--out");
-const out = outFlag >= 0 ? process.argv[outFlag + 1]! : "src/generated.ts";
-
-defineGenerator(({ schema, queries }) => {
-  const header = `// ${schema.tables.length} tables, ${queries.length} queries\n`;
-  const names = schema.tables.map((t) => JSON.stringify(t.name)).join(" | ");
-  writeFileSync(out, `${header}export type TableName = ${names || "never"};\n`);
-  return { files: [out] };
-});
+```sh
+reylo run tables zod
 ```
 
-The `reylo/generator` entry point also exports `runGenerator()` for stream tests, all payload types, and Reylo Type Defs types. If a script only needs queries, pipe [`reylo analyze`](https://reylo.dev/docs/reylo/cli#reylo-analyze) or call [`analyze()`](https://reylo.dev/docs/reylo/cli#javascript-api).
+A built-in generator can be a script too:
 
-## Generator protocol
+`.reylo.yaml`:
 
-A generator in any language speaks JSON-RPC 2.0 over stdio, as NDJSON, one request per run. Reylo writes the request to stdin as one line, then closes stdin:
-
-```jsonc
-{"jsonrpc":"2.0","id":1,"method":"generate","params":{"version":"0.13.0","dialect":{"name":"postgres","version":"18.6"},"root":"/path/to/project","schema":{/* SchemaDescriptor */},"queries":[/* QueryEntry[] */]}}
+```yaml
+scripts:
+  queries: [reylo, generate:typescript, src/queries, --out, src/queries.ts]
 ```
 
-The request holds the full [`SchemaDescriptor`](https://reylo.dev/docs/protocol#schemadescriptor), and a sorted list with a [`QueryEntry`](https://reylo.dev/docs/protocol#queryentry-and-parameter-binding) for each query ([Protocol](https://reylo.dev/docs/protocol#reylo-generate-protocol)). Write your output files yourself, then print one JSON-RPC response line on stdout:
+## Moving from `reylo generate`
 
-```json
-{"jsonrpc":"2.0","id":1,"result":{"files":["src/zod.ts"],"warnings":[]}}
+The `reylo generate` command and the `generators` key are deprecated. Rename the key to `scripts`:
+
+`.reylo.yaml`:
+
+```yaml
+scripts: # was generators
+  zod: [node, scripts/zod.ts]
 ```
 
-Both `files` and `warnings` are optional, and a `null` result is valid. To fail the run, return a JSON-RPC error object or exit non-zero. Configured generators run in the project root, with your resolved environment variables. Their stderr is forwarded.
+Then change the command:
+
+| Before | Now |
+| --- | --- |
+| `reylo generate` | `reylo run zod tables`, naming each script |
+| `reylo generate -g zod` | `reylo run zod` |
+| `reylo generate -- node scripts/zod.ts` | `reylo run -- node scripts/zod.ts` |
+| `reylo generate src/queries -g zod` | `reylo run src/queries -- node scripts/zod.ts` |
+
+A run stops at the first script that fails, where `reylo generate` ran them all.
+
+What changes in the generator itself:
+
+- **With `defineGenerator()`:** nothing. It runs under both commands. If you switch to `definePlugin()`, print your files and warnings yourself.
+- **With its own JSON-RPC code:** read the object that was in `params`, and print no reply.

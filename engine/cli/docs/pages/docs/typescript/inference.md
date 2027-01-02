@@ -20,7 +20,7 @@ Write parameters as `:name`, or `@name` on SQL Server. Pass them to `.run()` as 
 ```ts
 import searchUsers from "./inferred_search_users.sql";
 
-const users = await db.run(searchUsers, { q: "ada" });
+const users = await sql.run(searchUsers, { q: "ada" });
 ```
 
 `inferred_search_users.sql`:
@@ -41,9 +41,9 @@ Parameters are required and non-null by default. To accept `null` or make a para
 import postsByUser from "./inferred_posts_by_user.sql";
 
 // user_id is inferred as optional: { user_id?: number | null }
-await db.run(postsByUser, { user_id: 1 });
-await db.run(postsByUser, { user_id: null });
-await db.run(postsByUser, {}); // omitting a nullable parameter passes NULL
+await sql.run(postsByUser, { user_id: 1 });
+await sql.run(postsByUser, { user_id: null });
+await sql.run(postsByUser, {}); // omitting a nullable parameter passes NULL
 ```
 
 `inferred_posts_by_user.sql`:
@@ -62,8 +62,8 @@ A parameter written directly into a nullable column without a cast is also nulla
 import createUser from "./create_user.sql";
 
 // email is nullable in the schema, so it can be omitted or set to null
-await db.run(createUser, { name: "Ada" });
-await db.run(createUser, { name: "Grace", email: null });
+await sql.run(createUser, { name: "Ada" });
+await sql.run(createUser, { name: "Grace", email: null });
 ```
 
 `create_user.sql`:
@@ -209,10 +209,10 @@ Put a JSON Schema inside a `::json('{…}')` or `::jsonb('{…}')` cast. Reylo u
 ```ts
 import recordClick from "./record_click.sql";
 
-await db.run(recordClick, { payload: { x: 10, y: 20, button: "left" } });
+await sql.run(recordClick, { payload: { x: 10, y: 20, button: "left" } });
 
 // type-checks, but .run() rejects it: x must be an integer
-await db.run(recordClick, { payload: { x: 1.5, y: 20 } });
+await sql.run(recordClick, { payload: { x: 1.5, y: 20 } });
 ```
 
 `record_click.sql`:
@@ -235,10 +235,10 @@ A schema `"integer"` also accepts a `bigint`, keeping 64-bit integers exact past
 ```ts
 import recordClick from "./record_click.sql";
 
-await db.run(recordClick, { payload: { x: 9007199254740993n, y: 20 } });
+await sql.run(recordClick, { payload: { x: 9007199254740993n, y: 20 } });
 
 // .run() rejects a number past 2^53, which JavaScript has already rounded
-await db.run(recordClick, { payload: { x: 9007199254740993, y: 20 } });
+await sql.run(recordClick, { payload: { x: 9007199254740993, y: 20 } });
 ```
 
 A few rules:
@@ -264,7 +264,7 @@ To insert many rows, pass an array of objects as one [JSON parameter](https://re
 ```ts
 import createUsers from "./create_users.sql";
 
-await db.run(createUsers, {
+await sql.run(createUsers, {
   users: [
     { name: "Ada", email: "ada@example.com" },
     { name: "Grace", email: null },
@@ -429,7 +429,7 @@ Cast a parameter to `::rows(…)` for an array of objects, or `::row(…)` for o
 ```ts
 import addUsers from "./add_users.sql";
 
-await db.run(addUsers, {
+await sql.run(addUsers, {
   users: [{ name: "Ada" }, { name: "Grace" }], // role takes its default
 });
 ```
@@ -467,7 +467,7 @@ In an insert, every member is checked against the table. Type mismatches, genera
 ```ts
 import registerUser from "./register_user.sql";
 
-const created = await db.run(registerUser, {
+const created = await sql.run(registerUser, {
   user: { name: "Ada", email: "ada@example.com" },
 });
 ```
@@ -486,7 +486,7 @@ Use them anywhere a table goes, such as `from` or `join`. Refer to them by alias
 ```ts
 import updateUserEmails from "./update_user_emails.sql";
 
-const updated = await db.run(updateUserEmails, {
+const updated = await sql.run(updateUserEmails, {
   updates: [
     { id: 1, email: "ada@example.com" },
     { id: 2, email: null },

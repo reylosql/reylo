@@ -57,7 +57,21 @@ npx create-db@latest
 
 ## Drivers
 
-Run queries with `pg` or postgres.js through the pooled connection string:
+Run queries with Reylo's [client](https://reylo.dev/docs/typescript/client) or `pg`, through the pooled connection string:
+
+**Reylo**:
+
+```ts
+import { sql } from "reylo/postgres";
+import getUser from "./get_user.sql";
+
+const user = await sql.run(getUser, { id: 1 });
+//    ^? const user: {
+//           id: Id<number, "public.users.id">;
+//           name: string;
+//           email: string | null;
+//       } | null
+```
 
 **pg**:
 
@@ -67,22 +81,6 @@ import { reylo } from "reylo/adapters/pg";
 import getUser from "./get_user.sql";
 
 const db = reylo(new pg.Pool({ connectionString: process.env.DATABASE_URL }));
-const user = await db.run(getUser, { id: 1 });
-//    ^? const user: {
-//           id: Id<number, "public.users.id">;
-//           name: string;
-//           email: string | null;
-//       } | null
-```
-
-`postgres.js`:
-
-```ts
-import postgres from "postgres";
-import { reylo } from "reylo/adapters/postgres";
-import getUser from "./get_user.sql";
-
-const db = reylo(postgres(process.env.DATABASE_URL));
 const user = await db.run(getUser, { id: 1 });
 ```
 

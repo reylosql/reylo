@@ -117,7 +117,7 @@ In TypeScript, `.run()` returns the same value for a type on every driver. The e
 
 **Rust**
 
-In Rust, `#[reylo::sqlx::sql]` writes these types. A few differ [on tokio-postgres](https://reylo.dev/docs/rust#data-types):
+In Rust, `#[reylo::sql]` writes these types. A few differ [on tokio-postgres](https://reylo.dev/docs/rust#data-types):
 
 | SQL type | Rust |
 | --- | --- |
@@ -172,7 +172,7 @@ A `bigint` comes back as a JavaScript `bigint`. So does `count(*)`, since Postgr
 ```ts
 import countOrders from "./pg_count_orders.sql";
 
-const counts = await db.run(countOrders);
+const counts = await sql.run(countOrders);
 //    ^? const counts: {
 //           total: bigint;
 //           total_number: number;
@@ -201,7 +201,7 @@ In TypeScript, an unambiguous foreign key takes the ID type of its primary key:
 ```ts
 import orders from "./pg_orders_by_user.sql";
 
-const rows = await db.run(orders, { user: 42 });
+const rows = await sql.run(orders, { user: 42 });
 //    ^? const rows: {
 //           id: Id<bigint, "public.orders.id">;
 //           user_id: Id<number, "public.users.id">;
@@ -224,7 +224,7 @@ import ordersByUsers, { type Params } from "./pg_orders_by_users.sql";
 //                                  users: Id<number, "public.users.id">[];
 //                              }
 
-const rows = await db.run(ordersByUsers, { users: [1, 2] });
+const rows = await sql.run(ordersByUsers, { users: [1, 2] });
 ```
 
 `pg_orders_by_users.sql`:
@@ -256,7 +256,7 @@ Dates and times come back as strings, never as a `Date`. A `timestamptz` is in U
 ```ts
 import orderDates from "./pg_order_dates.sql";
 
-const order = await db.run(orderDates, { id: 1 });
+const order = await sql.run(orderDates, { id: 1 });
 //    ^? const order: {
 //           placed_at: string;
 //           ships_on: string | null;
@@ -326,7 +326,7 @@ To type an object or an array, add a `CHECK` of its kind. With `jsonb_typeof(doc
 ```ts
 import events from "./pg_events.sql";
 
-const rows = await db.run(events);
+const rows = await sql.run(events);
 //    ^? const rows: {
 //           kind: "click" | "key";
 //           payload: {
@@ -350,7 +350,7 @@ JSON your query builds is typed from what you put in it. That covers the `build_
 ```ts
 import orderSummaries from "./pg_order_summaries.sql";
 
-const rows = await db.run(orderSummaries);
+const rows = await sql.run(orderSummaries);
 //    ^? const rows: {
 //           name: string;
 //           summary: {
@@ -383,7 +383,7 @@ A schema's type carries through an aggregate:
 ```ts
 import eventsByKind from "./pg_events_by_kind.sql";
 
-const groups = await db.run(eventsByKind);
+const groups = await sql.run(eventsByKind);
 //    ^? const groups: {
 //           kind: "click" | "key";
 //           payloads: {
@@ -409,7 +409,7 @@ A whole row through `to_jsonb` is typed column by column, enums included:
 ```ts
 import userRow from "./pg_user_row.sql";
 
-const row = await db.run(userRow, { id: 1 });
+const row = await sql.run(userRow, { id: 1 });
 //    ^? const row: {
 //           user: {
 //               id: number;
@@ -435,7 +435,7 @@ A `case` that builds JSON in each branch is a union of the shapes. Give each one
 ```ts
 import orderStatus from "./pg_order_status.sql";
 
-const orders = await db.run(orderStatus);
+const orders = await sql.run(orderStatus);
 //    ^? const orders: {
 //           id: Id<bigint, "public.orders.id">;
 //           status: {
@@ -476,7 +476,7 @@ To make keys that may be null optional, at every depth, wrap built JSON in `json
 ```ts
 import userProfiles from "./pg_user_profiles.sql";
 
-const users = await db.run(userProfiles);
+const users = await sql.run(userProfiles);
 //    ^? const users: {
 //           profile: {
 //               name: string;
@@ -944,7 +944,7 @@ An array comes back as a JavaScript array of its element type, including arrays 
 ```ts
 import orderIds from "./pg_order_ids.sql";
 
-const rows = await db.run(orderIds);
+const rows = await sql.run(orderIds);
 //    ^? const rows: {
 //           name: string;
 //           tags: string[];
@@ -1013,7 +1013,7 @@ A row value of a table or a composite type comes back as an object of its fields
 ```ts
 import buyers from "./pg_buyers.sql";
 
-const rows = await db.run(buyers);
+const rows = await sql.run(buyers);
 //    ^? const rows: {
 //           id: Id<bigint, "public.orders.id">;
 //           buyer: {
@@ -1061,7 +1061,7 @@ An array of whole rows comes back as an array of objects. Each field is read as 
 ```ts
 import authors from "./pg_authors.sql";
 
-const rows = await db.run(authors);
+const rows = await sql.run(authors);
 //    ^? const rows: {
 //           id: Id<number, "public.users.id">;
 //           orders: {
@@ -1113,7 +1113,7 @@ A range comes back as an object of `lower`, `upper`, and `bounds`, the brackets 
 ```ts
 import deliveries from "./pg_deliveries.sql";
 
-const rows = await db.run(deliveries);
+const rows = await sql.run(deliveries);
 //    ^? const rows: {
 //           id: Id<bigint, "public.orders.id">;
 //           delivery: {
@@ -1224,10 +1224,10 @@ Date and time parameters take text, never a `Date`. Drivers convert a `Date` in 
 ```ts
 import ordersSince from "./pg_orders_since.sql";
 
-await db.run(ordersSince, { since: "2026-10-12T19:06:48Z" });
-await db.run(ordersSince, { since: new Date().toISOString() });
+await sql.run(ordersSince, { since: "2026-10-12T19:06:48Z" });
+await sql.run(ordersSince, { since: new Date().toISOString() });
 // rejected before the query runs: the text names no zone
-await db.run(ordersSince, { since: "2026-10-12 19:06:48" });
+await sql.run(ordersSince, { since: "2026-10-12 19:06:48" });
 ```
 
 `pg_orders_since.sql`:
@@ -1246,7 +1246,7 @@ A JSON parameter is sent as JSON, so a string is stored as a JSON string. To pas
 import addEvent from "./pg_add_event_text.sql";
 
 // stored as the object {"x": 1}
-await db.run(addEvent, { payload: '{"x": 1}' });
+await sql.run(addEvent, { payload: '{"x": 1}' });
 ```
 
 `pg_add_event_text.sql`:
@@ -1266,7 +1266,7 @@ Where the query takes no null for a JSON parameter, `null` is JSON's `null`. Whe
 import jsonKind from "./pg_json_kind.sql";
 
 // "null": the parameter is JSON's null
-const { kind } = await db.run(jsonKind, { doc: null });
+const { kind } = await sql.run(jsonKind, { doc: null });
 ```
 
 `pg_json_kind.sql`:
@@ -1343,7 +1343,7 @@ TypeScript takes any string for `code`, since a function may raise any code. For
 - A failed query ends a Postgres transaction. Inside [`.transaction()`](https://reylo.dev/docs/typescript/api#transactions), `tx.try()` runs its query on a savepoint, so the transaction carries on after the error:
 
   ```ts
-  await db.transaction(async (tx) => {
+  await sql.transaction(async (tx) => {
     const added = await tx.try(addMember, { teamId, userId });
     await tx.run(recordActivity, { teamId, userId });
     return added.error?.constraint === "team_members_pkey";
@@ -1353,6 +1353,8 @@ TypeScript takes any string for `code`, since a function may raise any code. For
   When a query fails through `tx.run()`, the transaction rolls back and `.transaction()` throws, even if your function catches the error. To try several queries as one, open a nested transaction with `tx.transaction()`.
 
 ## Drivers
+
+Reylo's [client](https://reylo.dev/docs/typescript/client) for Postgres runs on postgres.js. To use a client you already have, pass it to its adapter.
 
 Reylo decodes its query results itself. Your client's type parsers don't affect Reylo's queries, or the reverse. The type check reads your schema over its own connection, whatever driver your app uses.
 

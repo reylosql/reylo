@@ -74,11 +74,11 @@ Await a query in a server component. Route handlers and server actions run queri
 `page.tsx`:
 
 ```tsx
-import { db } from "@/lib/db";
+import { sql } from "reylo/postgres";
 import listPosts from "./list_posts.sql";
 
 export default async function Page() {
-  const posts = await db.run(listPosts);
+  const posts = await sql.run(listPosts);
   //    ^? const posts: {
   //           id: Id<number, "public.posts.id">;
   //           title: string;
@@ -112,12 +112,12 @@ A client component can't import a query. Run it in a server component, and pass 
 `page.tsx`:
 
 ```tsx
-import { db } from "@/lib/db";
+import { sql } from "reylo/postgres";
 import listPosts from "./list_posts.sql";
 import { PostList } from "./post-list";
 
 export default async function Page() {
-  return <PostList posts={await db.run(listPosts)} />;
+  return <PostList posts={await sql.run(listPosts)} />;
 }
 ```
 

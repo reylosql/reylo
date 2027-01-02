@@ -53,18 +53,20 @@ About these connections:
 
 ## Drivers
 
-Run queries with postgres.js or `pg`. For the transaction pooler, create the postgres.js client with `prepare: false`:
+Run queries with Reylo's [client](https://reylo.dev/docs/typescript/client) or `pg`. For the transaction pooler, pass `prepare: false` and `max_pipeline: 1`:
 
-`postgres.js`:
+**Reylo**:
 
 ```ts
-import postgres from "postgres";
-import { reylo } from "reylo/adapters/postgres";
+import { Database } from "reylo/postgres";
 import getNote from "./get_note.sql";
 
 // the transaction pooler, on port 6543
-const db = reylo(postgres(process.env.DATABASE_URL!, { prepare: false }));
-const note = await db.run(getNote, { id: noteId });
+const sql = new Database(process.env.DATABASE_URL, {
+  prepare: false,
+  max_pipeline: 1,
+});
+const note = await sql.run(getNote, { id: noteId });
 ```
 
 **pg**:
@@ -87,10 +89,9 @@ select id, body, created_at from notes where id = :id::uuid
 
 Through the transaction pooler:
 
-- Reylo prepares its queries on postgres.js as postgres.js prepares its own. With `prepare: false`, they run unprepared too.
+- Reylo's client prepares each statement, and sends several at once on a connection. The transaction pooler needs both turned off.
 - On `pg`, Reylo's queries are unnamed statements. The transaction pooler runs them with no setting.
-- Supabase's [Postgres.js guide](https://supabase.com/docs/guides/database/postgres-js) notes that postgres.js pipelines queries, and the transaction pooler can answer them out of order.
-- The `@supabase/supabase-js` client calls Supabase's REST API, which takes no SQL. For your Reylo queries, create a postgres.js or `pg` client.
+- The `@supabase/supabase-js` client calls Supabase's REST API, which takes no SQL. For your Reylo queries, use Reylo's client or `pg`.
 
 ## Local development
 

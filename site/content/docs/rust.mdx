@@ -193,7 +193,7 @@ edition = "2021"
 publish = false
 
 [dependencies]
-reylo-cli = "0.13"
+reylo-cli = "0.14"
 ```
 
 ```rust title="tools/src/main.rs"
@@ -1090,8 +1090,8 @@ To commit nothing generated, write the modules in `build.rs` instead. Add `reylo
 
 ```toml title="Cargo.toml"
 [build-dependencies]
-reylo-build = "0.13"                                       # Postgres
-# reylo-build = { version = "0.13", features = ["mysql"] } # or "sqlite", "sqlserver", or "clickhouse"
+reylo-build = "0.14"                                       # Postgres
+# reylo-build = { version = "0.14", features = ["mysql"] } # or "sqlite", "sqlserver", or "clickhouse"
 ```
 
 Then generate the queries in `build.rs`:

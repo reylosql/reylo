@@ -1,6 +1,6 @@
 # CLI
 
-> Install the reylo CLI and run ad-hoc SQL, launch the local playground, analyze query descriptors, browse offline agent docs, and invoke linting, codegen, LSP, and migrations.
+> Install the reylo CLI and run ad-hoc SQL, run your own scripts over your schema and queries, launch the local playground, analyze query descriptors, browse offline agent docs, and invoke linting, codegen, LSP, and migrations.
 
 Install the `reylo` CLI globally, or run `npx reylo` inside a JavaScript project:
 
@@ -49,12 +49,12 @@ docker run --rm -v "$PWD:/work" ghcr.io/reylosql/reylo migrate status
 
 To pin a release, set it in `mise.toml`, set `REYLO_VERSION` for the install scripts, or use a Docker image tag. For every flag, run `reylo --help` or `reylo <command> --help`.
 
-## `reylo run`
+## `reylo sql`
 
 Runs SQL on your database as written, outside any migration history. It runs inline statements first, then each `--file`, in order:
 
 ```terminal
-$ reylo run 'alter table users add column bio text'
+$ reylo sql 'alter table users add column bio text'
 ✓ alter table users add column bio text
 ```
 
@@ -63,7 +63,7 @@ Pass `--url` to target another database. It exits 1 when a statement fails, and 
 A statement that returns rows prints them, up to 50:
 
 ```terminal
-$ reylo run 'select id, email, bio from users'
+$ reylo sql 'select id, email, bio from users'
 ✓ select id, email, bio from users
   id  email              bio
   ──  ─────────────────  ───────────────────────
@@ -77,7 +77,7 @@ Pass `--format json` or `jsonl` to print every row, and nothing else, to stdout:
 **json**:
 
 ```terminal
-$ reylo run --format json 'select id, email, bio from users'
+$ reylo sql --format json 'select id, email, bio from users'
 [
   { "id": "1", "email": "ada@example.com", "bio": "Wrote the first program" },
   { "id": "2", "email": "grace@example.com", "bio": null }
@@ -87,14 +87,49 @@ $ reylo run --format json 'select id, email, bio from users'
 **jsonl**:
 
 ```terminal
-$ reylo run --format jsonl 'select id, email, bio from users'
+$ reylo sql --format jsonl 'select id, email, bio from users'
 {"id":"1","email":"ada@example.com","bio":"Wrote the first program"}
 {"id":"2","email":"grace@example.com","bio":null}
 ```
 
 Each value is the database's own text, so numbers are strings and binary data is hex after `\x`. A `NULL` is `null`.
 
-If a SQLite file is missing, `reylo run` refuses, and doesn't create an empty database. It also refuses a SQLite script with a NUL byte or an unbound parameter, before it runs any statement.
+If a SQLite file is missing, `reylo sql` refuses, and doesn't create an empty database. It also refuses a SQLite script with a NUL byte or an unbound parameter, before it runs any statement.
+
+## `reylo run`
+
+Runs your own scripts, such as a [code generator](https://reylo.dev/docs/codegen#custom-codegen) or [custom lint rules](https://reylo.dev/docs/linting#custom-lint-rules). Each one reads your schema and analyzed queries from stdin:
+
+```sh
+reylo run -- node scripts/lint.ts
+```
+
+Everything after `--` is the command, arguments included. Paths before it choose which queries the script gets:
+
+```sh
+reylo run src/billing -- node scripts/lint.ts --strict
+```
+
+Name scripts under [`scripts`](https://reylo.dev/docs/configuration#scripts) in `.reylo.yaml` to run several over one analysis:
+
+`.reylo.yaml`:
+
+```yaml
+scripts:
+  zod: [node, scripts/zod.ts]
+  lint: [node, scripts/lint.ts]
+```
+
+They run in the order you give, and stop at the first that fails. Quote a script to pass it arguments:
+
+```sh
+reylo run zod lint
+reylo run "zod --out src/zod.ts" lint
+```
+
+With no arguments, `reylo run` lists your scripts. It exits with the script's own code. Your queries are analyzed when your first script starts. If one has an error, Reylo prints it and exits 1 without starting the script. If it can't reach the database, it exits 2.
+
+Between runs, each query's analysis is kept in `reylo/.cache/` until the query or your schema changes.
 
 ## `reylo play`
 
@@ -362,5 +397,6 @@ The other commands have their own pages:
 | --- | --- |
 | [`reylo lsp`](https://reylo.dev/docs/lsp) | Language server for `.sql` files in VS Code, Zed, Neovim, and Helix |
 | [`reylo lint`](https://reylo.dev/docs/linting) | Check queries for database errors and missing indexes, plus custom lint rules |
-| [`reylo generate`](https://reylo.dev/docs/codegen) | Generate typed [TypeScript](https://reylo.dev/docs/typescript/codegen) or [Rust](https://reylo.dev/docs/rust#codegen) query modules, and run custom generators |
+| [`reylo generate:typescript`](https://reylo.dev/docs/typescript/codegen) | Generate one typed TypeScript module from your queries |
+| [`reylo generate:rust-sqlx`](https://reylo.dev/docs/rust#codegen) | Generate one typed Rust module from your queries |
 | [`reylo migrate` & `reylo db`](https://reylo.dev/docs/migrate/cli) | Diff schemas, write and deploy migrations, and push or reset dev databases |

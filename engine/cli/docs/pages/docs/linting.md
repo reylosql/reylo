@@ -1,6 +1,6 @@
 # Linting
 
-> Check SQL files for database errors and missing indexes with reylo lint, or write custom lint rules over reylo analyze output.
+> Check SQL files for database errors and missing indexes with reylo lint, or write custom lint rules over your schema and queries.
 
 Run `reylo lint` to check every `.sql` statement against your dev database, for errors and missing indexes. It runs none of them, and needs no rows:
 
@@ -144,7 +144,7 @@ How `reylo lint` checks your queries:
 
 ## Custom lint rules
 
-Each JSON line from [`reylo analyze`](https://reylo.dev/docs/reylo/cli#reylo-analyze) holds what Reylo infers for one statement. Write a custom rule as a plain function over it:
+A custom rule is a function over what Reylo infers for one statement:
 
 `scripts/rules.ts`:
 
@@ -159,29 +159,28 @@ export function documented({ comment }: Statement): string[] {
 }
 ```
 
-Pipe `reylo analyze` into a small runner that calls every exported rule on each statement:
+A small plugin calls every rule on each of your analyzed queries:
 
-`scripts/lint-queries.ts`:
+`scripts/lint.ts`:
 
 ```ts
-import { text } from "node:stream/consumers";
+import { definePlugin } from "reylo";
 import * as rules from "./rules.ts";
 
-let failed = false;
-for (const line of (await text(process.stdin)).trim().split("\n")) {
-  const statement = JSON.parse(line);
-  for (const problem of Object.values(rules).flatMap((rule) => rule(statement))) {
-    console.error(`${statement.file}: ${problem}`);
-    failed = true;
+definePlugin(({ queries }) => {
+  for (const { file, descriptor } of queries) {
+    for (const problem of Object.values(rules).flatMap((rule) => rule({ file, ...descriptor }))) {
+      console.error(`${file}: ${problem}`);
+      process.exitCode = 1;
+    }
   }
-}
-process.exit(failed ? 1 : 0);
+});
 ```
 
-Run it against your dev database. Reylo analyzes each query without running it:
+Start it with [`reylo run`](https://reylo.dev/docs/reylo/cli#reylo-run), which exits with the script's own code:
 
 ```terminal
-$ reylo analyze 'queries/**/*.sql' | node scripts/lint-queries.ts
+$ reylo run -- node scripts/lint.ts
 queries/billing/free_invoices.sql: reads public.invoices without org_id = :org_id
 queries/billing/list_invoices.sql: sorts on no unique key, so rows that tie can move between pages
 queries/billing/set_cents.sql: reads public.invoices without deleted_at IS NULL
@@ -194,6 +193,18 @@ queries/reports/archive_invoices.sql: does more than read, but reports run on a 
 queries/reports/revenue.sql: touches public.invoices, which belongs to queries/billing/
 queries/users/get_users.sql: has no comment saying what it does
 queries/users/get_users.sql: is named get_ but returns any number of rows
+```
+
+To check both in CI, chain it after `reylo lint`:
+
+`package.json`:
+
+```json
+{
+  "scripts": {
+    "lint:sql": "reylo lint queries && reylo run -- node scripts/lint.ts"
+  }
+}
 ```
 
 The patterns below run against this Postgres schema and set of queries:
@@ -421,6 +432,25 @@ queries/jobs/claim_job.sql: leaves state on its connection, which a pooler hands
 queries/jobs/set_tenant.sql: leaves state on its connection, which a pooler hands to other queries
 ```
 
+### Tables without a tenant
+
+A rule can check your schema too. Require an `org_id` on every table but `orgs` itself:
+
+`scripts/lint.ts`:
+
+```ts
+definePlugin(({ schema }) => {
+  for (const table of schema.tables) {
+    if (table.kind === "table" && table.name !== "orgs" && !table.columns.some((column) => column.name === "org_id")) {
+      console.error(`table ${table.name} has no org_id`);
+      process.exitCode = 1;
+    }
+  }
+});
+```
+
+Each table lists its columns, keys, indexes, and policies ([`SchemaDescriptor`](https://reylo.dev/docs/protocol#schemadescriptor)).
+
 ### Names that match cardinality
 
 Check file prefixes against `result.cardinality` so `get_` queries return at most one row and `list_` queries return many:
@@ -475,7 +505,7 @@ Each JSON descriptor conforms to [Reylo Type Defs](https://reylo.dev/docs/typede
 - **Parameters and columns:** Both `params` and `result.columns` list the name, type, and nullability of every parameter and column.
 - **Cardinality, keys, and order:** The `result.cardinality` field is `one`, `at_most_one`, `many`, or `none`. Sets of unique columns are in `result.unique`, and sorted columns in `result.order`.
 - **Table access:** Each table the statement touches is in `capabilities.tables`, as `read`, `readlock` for locks, or `write`. Analysis follows views, foreign-key actions, and sequence defaults. If Reylo doesn't read a function's or a trigger's body, `capabilities.tables` is `"unknown"`.
-- **Read conditions:** On Postgres, `capabilities.reads` lists each read of a table in the plan, as `{ table, conditions }`. A table can appear more than once. Each condition applies to every row of that read, including join equalities and partial-index predicates. It gives its `sql`, with its `column`, `op`, and `param` or `value`. Only `reylo analyze` fills the field in. It's absent on other databases, when no plan is made, beside `"unknown"` tables, and when a foreign key's action may change rows.
+- **Read conditions:** On Postgres, `capabilities.reads` lists each read of a table in the plan, as `{ table, conditions }`. A table can appear more than once. Each condition applies to every row of that read, including join equalities and partial-index predicates. It gives its `sql`, with its `column`, `op`, and `param` or `value`. The JavaScript `analyze()` leaves the field out. It's absent on other databases, when no plan is made, beside `"unknown"` tables, and when a foreign key's action may change rows.
 - **Side effects:** Flags on `capabilities` mark what else a statement may do:
   - `ddl` changes the schema.
   - `transaction` begins or ends a transaction.

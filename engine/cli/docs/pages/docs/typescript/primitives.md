@@ -54,17 +54,17 @@ Reylo decodes values itself, so types are the same with every driver. 64-bit int
 | `json`, `jsonb` | `serde_json::Value`, or sqlx's `Json` of a struct |
 | `bytea` | `Vec<u8>` |
 | `inet`, `cidr` | `ipnetwork::IpNetwork`, or `ipnet::IpNet` |
-| `macaddr` | `mac_address::MacAddress` |
+| `macaddr`, `macaddr8` | `mac_address::MacAddress`; `String` |
 | `bit`, `varbit` | `bit_vec::BitVec` |
 | An array | a `Vec` of its element type, each an `Option` where an element can be NULL |
 | An enum | an enum the module holds |
 | A domain | its base type |
-| A row value of a table, a subquery or a composite type | not yet: cast it to `text` |
+| A row value of a table, a subquery, or a composite type | a struct the module holds |
 | `point`, `box`, `circle` and the other geometric types | sqlx's `PgPoint`, `PgBox`, `PgCircle` and the rest |
-| A range | not yet: cast it to `text` |
+| A range | sqlx's `PgRange`; a multirange fails to compile, so cast it to `text` or `array(select unnest(col))` |
 | pgvector's `vector`, `halfvec` | `pgvector::Vector`, `pgvector::HalfVector`, with Reylo's `pgvector` feature |
-| `hstore` | sqlx's `PgHstore` |
-| Every other type (`macaddr8`, `tsvector`, `xml`, …) | not yet: cast it to `text` |
+| `hstore`, `ltree`, `lquery`, `cube` | sqlx's `PgHstore`, `PgLTree`, `PgLQuery`, `PgCube` |
+| `tsvector`, `xml`, `jsonpath`, `pg_lsn`, and other built-in text types | `String` (unsupported custom types fail to compile: cast to `text`) |
 
 **MySQL**
 
@@ -100,7 +100,7 @@ Reylo decodes values itself, so types are the same with every driver. 64-bit int
 | `FLOAT`, `DOUBLE` | `f32`, `f64` |
 | `CHAR`, `VARCHAR`, `TEXT` | `String` |
 | `ENUM` | an enum the module holds; a `String` for one label |
-| `SET` | `String`, its labels joined by commas |
+| `SET` | a `Vec` of an enum the module holds |
 | `DATE` | `jiff::civil::Date`, `chrono::NaiveDate`, or `time::Date` |
 | `DATETIME` | `jiff::civil::DateTime`, `chrono::NaiveDateTime`, or `time::PrimitiveDateTime` |
 | `TIMESTAMP` | `jiff::Timestamp`, `chrono::DateTime<Utc>`, or `time::OffsetDateTime` |
@@ -108,7 +108,7 @@ Reylo decodes values itself, so types are the same with every driver. 64-bit int
 | `JSON` | `serde_json::Value`, or sqlx's `Json` of a struct |
 | `BINARY`, `VARBINARY`, `BLOB` | `Vec<u8>` |
 | `BIT` wider than 1 | `u64` |
-| `VECTOR` | not yet |
+| `VECTOR` | `Vec<f32>` (sqlx 0.9; on sqlx 0.8, cast to `binary`) |
 
 **SQLite**
 
@@ -172,7 +172,28 @@ Reylo decodes values itself, so types are the same with every driver. 64-bit int
 
 **Rust**
 
-The Rust crate doesn't support ClickHouse yet, because sqlx has no ClickHouse driver.
+| SQL type | Rust |
+| --- | --- |
+| `Int8` to `Int128`, `UInt8` to `UInt128` | `i8` to `i128`, `u8` to `u128` |
+| `Int256`, `UInt256` | `clickhouse::types::Int256`, `UInt256` |
+| `count()` | `u64` |
+| `Float32`, `BFloat16`, `Float64` | `f32`, `f32`, `f64` |
+| `Decimal(P, S)` | `rust_decimal::Decimal` or `bigdecimal::BigDecimal` |
+| `Bool` | `bool` |
+| `String` | `String` |
+| `FixedString(N)` | `[u8; N]` |
+| `UUID` | `uuid::Uuid` |
+| `IPv4`, `IPv6` | `std::net::Ipv4Addr`, `Ipv6Addr` |
+| `Date`, `Date32` | `jiff::civil::Date`, `chrono::NaiveDate`, or `time::Date` |
+| `DateTime`, `DateTime64` | `jiff::Timestamp`, `chrono::DateTime<Utc>`, or `time::OffsetDateTime` |
+| `Enum8`, `Enum16` | an enum the module holds |
+| `Array(T)` | a `Vec` of its element type |
+| `Tuple(…)` | a tuple, or a struct of its fields where they have names |
+| `Map(K, V)` | `Vec<(K, V)>`, since a key can repeat |
+| `Variant(…)` | `Option` of an enum with a variant for each type |
+| `Nullable(T)` | `Option<T>` |
+| `LowCardinality(T)` | the type of `T` |
+| `JSON`, `Dynamic`, `AggregateFunction`, an interval, `Time`, `Time64` | not yet: select it as [a type Reylo reads](https://reylo.dev/docs/clickhouse#unread-types) |
 
 **SQL Server**
 
@@ -196,6 +217,20 @@ The Rust crate doesn't support ClickHouse yet, because sqlx has no ClickHouse dr
 
 **Rust**
 
-The Rust crate doesn't support SQL Server yet, because sqlx has no SQL Server driver.
+| SQL type | Rust |
+| --- | --- |
+| `tinyint`, `smallint`, `int`, `count(*)` | `u8`, `i16`, `i32`, `i32` |
+| `bigint`, `count_big(*)` | `i64` |
+| `bit` | `bool` |
+| `decimal`, `numeric`, `money`, `smallmoney` | `rust_decimal::Decimal` or `bigdecimal::BigDecimal` |
+| `real`, `float` | `f32`, `f64` |
+| `char`, `varchar`, `nchar`, `nvarchar`, `text`, `ntext`, `xml` | `String` |
+| `binary`, `varbinary`, `image`, `rowversion` | `Vec<u8>` |
+| `uniqueidentifier` | `uuid::Uuid` |
+| `date` | `jiff::civil::Date`, `chrono::NaiveDate`, or `time::Date` |
+| `time` | `jiff::civil::Time`, `chrono::NaiveTime`, or `time::Time` |
+| `datetime2`, `datetime`, `smalldatetime` | `jiff::civil::DateTime`, `chrono::NaiveDateTime`, or `time::PrimitiveDateTime` |
+| `datetimeoffset` | `jiff::ZonedDateTime`, `chrono::DateTime<FixedOffset>`, or `time::OffsetDateTime` |
+| A `for json` subquery | a struct the module holds, or a `Vec` of them |
 
 Each database's page has every rule and edge case: [Postgres](https://reylo.dev/docs/postgres#data-types), [MySQL](https://reylo.dev/docs/mysql#data-types), [SQLite](https://reylo.dev/docs/sqlite#data-types), [ClickHouse](https://reylo.dev/docs/clickhouse#data-types), and [SQL Server](https://reylo.dev/docs/sqlserver#data-types).

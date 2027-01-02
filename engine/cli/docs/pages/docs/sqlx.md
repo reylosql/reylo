@@ -19,7 +19,7 @@ Reylo runs on your existing sqlx pool, connections, and transactions. Both kinds
 
 1. **Add the `reylo` crate alongside `sqlx`.** Match your sqlx version and database driver in `Cargo.toml` ([Setup](https://reylo.dev/docs/sqlx#setup)).
 2. **Keep your pool, tests, and migrations untouched.** Existing pools and `#[sqlx::test]` databases work unchanged beside `sqlx::migrate!()`.
-3. **Convert queries incrementally.** Swap `sqlx::query!` for `reylo::sqlx::query!` or move reusable queries to `#[reylo::sqlx::sql]` ([Queries](https://reylo.dev/docs/sqlx#queries)).
+3. **Convert queries incrementally.** Swap `sqlx::query!` for `reylo::query!` or move reusable queries to `#[reylo::sql]` ([Queries](https://reylo.dev/docs/sqlx#queries)).
 4. **Remove `AS "col!"` overrides and adjust call sites.** Drop redundant overrides and update callers from `.fetch_*()` to `.run()` ([Nullability and overrides](https://reylo.dev/docs/sqlx#nullability-and-overrides)).
 5. **Update offline builds and CI.** Keep `cargo sqlx prepare` for remaining sqlx macros. Configure `SQLX_OFFLINE=true` for offline builds or `REYLO_REQUIRE_LIVE=1` for live CI checks ([Offline builds and CI](https://reylo.dev/docs/sqlx#offline-builds-and-ci)).
 6. **Move migrations when ready.** Stay on `sqlx::migrate!()` or baseline [Reylo Migrate](https://reylo.dev/docs/sqlx#migrations) with `reylo migrate init`.
@@ -30,7 +30,7 @@ Converted and legacy queries share the same sqlx transaction:
 let mut tx = pool.begin().await?;
 
 // Converted to Reylo: Option<Row> and non-null post_count inferred
-let user = reylo::sqlx::query!(
+let user = reylo::query!(
     "select u.id, u.email, count(p.id) as post_count
      from users u
      left join posts p on p.author_id = u.id
@@ -57,7 +57,7 @@ Add `reylo` beside `sqlx` in `Cargo.toml`:
 
 ```toml
 [dependencies]
-reylo = { version = "0.13", features = ["chrono", "uuid"] }
+reylo = { version = "0.14", features = ["chrono", "uuid"] }
 sqlx = { version = "0.9", features = ["runtime-tokio", "postgres", "chrono", "uuid"] }
 ```
 
@@ -71,7 +71,7 @@ Postgres and MySQL also work on sqlx 0.8. SQLite needs sqlx 0.9.1 or later. Reyl
 
 ## Queries
 
-Each sqlx macro call becomes an inline `reylo::sqlx::query!`, or a named module with `#[reylo::sqlx::sql]`.
+Each sqlx macro call becomes an inline `reylo::query!`, or a named module with `#[reylo::sql]`.
 
 ### Macros and execution
 
@@ -79,16 +79,16 @@ How sqlx macros and executors map to Reylo:
 
 | sqlx | Reylo |
 | --- | --- |
-| `sqlx::query!("… $1", id)` | `reylo::sqlx::query!("… $1", id)` or `reylo::sqlx::query!("… :id")` |
-| `sqlx::query_as!(User, "… $1", id)` | `#[reylo::sqlx::sql("… :id")] mod m { pub use super::User as Row; }` |
-| `sqlx::query_scalar!("select count(*) from users")` | `reylo::sqlx::query!("select count(*) as n from users").run(&pool).await?.n` |
+| `sqlx::query!("… $1", id)` | `reylo::query!("… $1", id)` or `reylo::query!("… :id")` |
+| `sqlx::query_as!(User, "… $1", id)` | `#[reylo::sql("… :id")] mod m { pub use super::User as Row; }` |
+| `sqlx::query_scalar!("select count(*) from users")` | `reylo::query!("select count(*) as n from users").run(&pool).await?.n` |
 | `.fetch_one(&pool)` | `.run(&pool)` (returns `Row` or `Option<Row>` by query) |
 | `.fetch_optional(&pool)` | `.run(&pool)` (returns `Option<Row>` or `Vec<Row>` by query) |
 | `.fetch_all(&pool)` | `.run(&pool)` (returns `Vec<Row>`) |
 | `.fetch(&pool)` | `.stream(&pool)` (multi-row queries) |
 | `.execute(&pool)` | `.run(&pool)` (returns `u64` affected rows) |
 
-An inline `reylo::sqlx::query!` takes positional `$1` placeholders. For most `sqlx::query!` calls, only the macro's name and `.run()` change:
+An inline `reylo::query!` takes positional `$1` placeholders. For most `sqlx::query!` calls, only the macro's name and `.run()` change:
 
 **sqlx**:
 
@@ -104,7 +104,7 @@ let count = sqlx::query_scalar!(
 **Reylo**:
 
 ```rust
-let count = reylo::sqlx::query!(
+let count = reylo::query!(
     "select count(*) as n from posts where author_id = $1",
     author_id
 )
@@ -113,7 +113,7 @@ let count = reylo::sqlx::query!(
 .n;
 ```
 
-Replace `sqlx::query_as!` with a `#[reylo::sqlx::sql]` module that re-exports your struct as `Row`. Each field converts from its column through `Into`, or into a `Uuid` from bytes or text. A mismatch fails to compile, and the error names the column:
+Replace `sqlx::query_as!` with a `#[reylo::sql]` module that re-exports your struct as `Row`. Each field converts from its column through `Into`, or into a `Uuid` from bytes or text. A mismatch fails to compile, and the error names the column:
 
 **sqlx**:
 
@@ -130,7 +130,7 @@ let user = sqlx::query_as!(
 **Reylo**:
 
 ```rust
-#[reylo::sqlx::sql("select id, email, active from users where id = :id")]
+#[reylo::sql("select id, email, active from users where id = :id")]
 mod get_user {
     pub use super::UserSummary as Row;
 }
@@ -172,7 +172,7 @@ let user = match sqlx::query!("select id, name from users where id = $1", id)
 **Reylo**:
 
 ```rust
-let user = reylo::sqlx::query!("select id, name from users where id = $1", id)
+let user = reylo::query!("select id, name from users where id = $1", id)
     .run(&pool)
     .await?;
 ```
@@ -205,7 +205,7 @@ let stats = sqlx::query!(
 **Reylo**:
 
 ```rust
-let stats = reylo::sqlx::query!(
+let stats = reylo::query!(
     "select count(*) as total, coalesce(max(title), 'none') as latest
      from posts
      where author_id = $1",
@@ -231,12 +231,12 @@ Pass `Some(val)` for a nullable column. Or cast with `:name::text`, which makes 
 
 ```rust
 // nickname is nullable, so the parameter is Option<&str>
-reylo::sqlx::query!("update users set nickname = $1 where id = $2", Some(nick), *id)
+reylo::query!("update users set nickname = $1 where id = $2", Some(nick), *id)
     .run(&pool)
     .await?;
 
 // Casting requires &str and infers returning nickname as String
-let row = reylo::sqlx::query!(
+let row = reylo::query!(
     "update users set nickname = :nick::text where id = :id returning nickname",
     nick = nick,
     id = *id
@@ -257,7 +257,7 @@ Three types get stricter when you move from sqlx:
 
 For text and text-array parameters, a declared `Params` binds the label of a reflected enum or a query's enum, unless the type already converts to `String`.
 
-An inline `reylo::sqlx::query!` can't name its own enum. Import `reylo::Enum`, then pass `.label()` for a text parameter or `.cast()` for an enum:
+An inline `reylo::query!` can't name its own enum. Import `reylo::Enum`, then pass `.label()` for a text parameter or `.cast()` for an enum:
 
 **Named module**:
 
@@ -265,7 +265,7 @@ An inline `reylo::sqlx::query!` can't name its own enum. Import `reylo::Enum`, t
 #[reylo::reflect("posts.status")]
 pub enum PostStatus {}
 
-#[reylo::sqlx::sql("select id, title from posts where status = :status")]
+#[reylo::sql("select id, title from posts where status = :status")]
 mod posts_by_status {
     pub struct Params { pub status: crate::PostStatus }
 }
@@ -278,7 +278,7 @@ let posts = posts_by_status::Query { status }.run(&pool).await?;
 ```rust
 use reylo::Enum;
 
-let posts = reylo::sqlx::query!(
+let posts = reylo::query!(
     "select id, title from posts where status = $1",
     status.label()
 )
@@ -350,7 +350,7 @@ These differences change types, or behavior at run time. Check converted code fo
 | Multi-row query on `.fetch_optional()` | Non-unique queries return `Vec<Row>` instead of discarding extra rows. Add `limit 1` if one row is intended |
 | Extra row on a single-row query | A second row where the cardinality allows one is `reylo::UnexpectedRow`, inside `sqlx::Error` |
 | Parameter references and nulls | Pass owned values (`*id` for `&Uuid`) and `&str` for text. Nullable writes take `Option<T>` unless cast like `:name::text` |
-| `CHECK` enum in `WHERE` | In `#[reylo::sqlx::sql]`, a declared `Params` binds the label of a reflected enum or a query's enum for `text` and `text[]`, unless the type already converts into `String`. An inline `reylo::sqlx::query!` needs `.label()` for text or `.cast()` for enums. Import `reylo::Enum` first |
+| `CHECK` enum in `WHERE` | In `#[reylo::sql]`, a declared `Params` binds the label of a reflected enum or a query's enum for `text` and `text[]`, unless the type already converts into `String`. An inline `reylo::query!` needs `.label()` for text or `.cast()` for enums. Import `reylo::Enum` first |
 | Unnamed columns | Expressions such as `select count(*)` require an alias (`as total`) in Rust |
 | `serde_json` map key order | On Cargo resolver 2 or 3, the default `migrate` feature no longer changes `serde_json`'s key order at run time. Resolver 1 can still unify host dependencies. If that affects you, set `default-features = false` |
 | Error matching | Calling `.run()` returns `sqlx::Result<T>`, so `sqlx::Error` and database error code checks work unchanged |

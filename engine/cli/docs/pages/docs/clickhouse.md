@@ -690,7 +690,7 @@ These writes are restricted, or only checked at run time:
 
 | Limit | Workaround |
 | --- | --- |
-| `INSERT … FORMAT` reading rows from the request body | Use parameterized `VALUES` or your client's `insert()` |
+| `INSERT … FORMAT`, or `VALUES` with no rows, reading them from the request body | Use parameterized `VALUES` or your client's `insert()` |
 | Quoted identifiers containing escapes or control characters, such as `` `a\x41` `` | Write the identifier without escapes |
 | `VALUES` rows past the 32nd, or rows using `DEFAULT` or braced map literals | Parameters are still checked against their columns. ClickHouse checks the other values at run time |
 | Parameters inside braced map literals in `VALUES`, like `{'k': {v:UInt8}}` | Write `map('k', {v:UInt8})` instead |
@@ -700,6 +700,7 @@ These writes are restricted, or only checked at run time:
 | `String` parameters to a `Dynamic` column with `cast_string_to_dynamic_use_inference` enabled | Turn off `cast_string_to_dynamic_use_inference` |
 | `String` parameters written to a multi-type `Variant` column | Cast through `Variant(String)`: `CAST(CAST({v:String} AS Variant(String)) AS Variant(String, UInt64))` |
 | Writes that only fail at run time, like updating a key column or an engine without `UPDATE` | None. The type check runs no writes |
+| `DateTime64` parameters before March 1973 in a `DELETE` or `UPDATE` on ClickHouse 26.9.23. It reads them as other dates, so a `DELETE` can remove every row | Upgrade to 26.9.59 or later |
 | `ALTER TABLE` statements with multiple commands | Split into one statement per command |
 
 ### Server and connection
@@ -712,6 +713,7 @@ These server settings, TLS setups, and versions aren't supported:
 | A `SETTINGS` clause that sets `limit` or `offset`, which ClickHouse drops from its query tree | Write `LIMIT` and `OFFSET` in the query instead |
 | `clickhouse+https://` servers with self-signed or private certificates | None. The type check verifies certificates against Mozilla's roots |
 | Servers before 25.11, or proxies stripping `X-ClickHouse-Exception-Tag` | None. The type check stops on older servers, and `.run()` refuses the response |
+| A time in the hour that repeats when clocks go back, sent to a remote table in a zone such as `America/New_York`. ClickHouse can match the other hour | Declare the parameter in UTC, as in `{at:DateTime64(3, 'UTC')}` |
 | A proxy that drops the `X-ClickHouse-Server-Display-Name` header, which tells replicas apart | None. The type check keeps no analysis in `reylo/.cache/` |
 
 ### Executable code

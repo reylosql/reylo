@@ -13,7 +13,7 @@ Each `.sql` file becomes an export named in camelCase:
 
 ```text
 src/
-  queries.ts          written by reylo generate
+  queries.ts          written by reylo generate:typescript
   queries/
     users/
       get_user.sql    getUser
@@ -24,12 +24,10 @@ src/
 Import the generated queries directly from that file:
 
 ```ts
-import postgres from "postgres";
-import { reylo } from "reylo/adapters/postgres";
+import { sql } from "reylo/postgres";
 import { getUser } from "./queries.ts";
 
-const db = reylo(postgres(process.env.DATABASE_URL!));
-const user = await db.run(getUser, { id: 1 });
+const user = await sql.run(getUser, { id: 1 });
 ```
 
 The generated file needs no TypeScript 7.1, content mapper, bundler plugin, or preload. Generate it again when you upgrade Reylo.
@@ -42,7 +40,7 @@ Each export's parameter and row types live on its namespace:
 import { getUser } from "./queries.ts";
 
 const params: getUser.Params = { id: 1 };
-const user: getUser.Row | null = await db.run(getUser, params);
+const user: getUser.Row | null = await sql.run(getUser, params);
 ```
 
 ## Names

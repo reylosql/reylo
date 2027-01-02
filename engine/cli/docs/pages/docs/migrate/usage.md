@@ -120,7 +120,7 @@ Rebuild your development database from your migrations, or empty it:
 $ reylo db reset
 
 # keep the schema, delete every row, and load your seed
-$ reylo db wipe && reylo run --file seed.sql
+$ reylo db wipe && reylo sql --file seed.sql
 ```
 
 ### Running migrations from code
@@ -152,7 +152,7 @@ let (mut client, connection) = tokio_postgres::connect(&url, NoTls).await?;
 tokio::spawn(connection);
 
 // reylo migrate deploy, on the client's database
-let ran = reylo::tokio_postgres::migrate!().run(&mut client).await?;
+let ran = reylo::migrate!().run(&mut client).await?;
 ```
 
 It resolves to the names of the migrations it ran, and rejects with the deploy's problems. Pass `url` for another database:
@@ -816,7 +816,7 @@ Delete `schema.sql`, and your migrations are your schema.
 Write migrations by hand, or change your development database and let `reylo migrate new` write the migration:
 
 ```terminal
-$ reylo run 'alter table users add column bio text'
+$ reylo sql 'alter table users add column bio text'
 ✓ alter table users add column bio text
 
 $ reylo migrate new add_bio

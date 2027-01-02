@@ -1,6 +1,6 @@
 # Configuration
 
-> "Configure Reylo in .reylo.yaml: the database URL, env files, type checks, custom codecs, code generators, and migration settings."
+> "Configure Reylo in .reylo.yaml: the database URL, env files, type checks, custom codecs, scripts, and migration settings."
 
 Configure Reylo with a `.reylo.yaml` (or `.reylo.yml`) file. All keys are optional:
 
@@ -32,7 +32,7 @@ Reylo finds your project root from each `.sql` file:
 - **Nearest config.** Otherwise, Reylo walks up from the file to the first folder with a `.reylo.yaml`. A package with a `reylo/` folder of migrations counts too.
 - **Fallback root.** Otherwise, Reylo uses the nearest `package.json`, `Cargo.toml`, or `go.mod` outside your home directory.
 - **Environment loading.** Reylo loads `.env.local` and `.env` from that root. Existing environment variables are never overridden.
-- **Inline SQL.** Queries from `--sql`, stdin, or `reylo run` use the current working directory.
+- **Inline SQL.** Queries from `--sql`, stdin, or `reylo sql` use the current working directory.
 
 **Upgrading a monorepo from env-based ownership**
 
@@ -103,12 +103,12 @@ for (const order of await source.run(orders)) {
 }
 ```
 
-Each folder has its own migrations and [generators](https://reylo.dev/docs/configuration#generators). Run their commands from inside it:
+Each folder has its own migrations and [scripts](https://reylo.dev/docs/configuration#scripts). Run their commands from inside it:
 
 ```sh
 cd src/source
 npx reylo migrate dev
-npx reylo generate
+npx reylo run zod
 ```
 
 ## `direct_url`
@@ -455,23 +455,31 @@ Each family covers these types:
 
 A library also needs its [feature](https://reylo.dev/docs/rust#install) in `Cargo.toml`. If the feature is off, a query that reads such a value fails to compile. Families you leave out use the library your crate turns on.
 
-## `generators` (preview)
+## `scripts` (preview)
 
-Third-party code generators, run by [`reylo generate`](https://reylo.dev/docs/codegen). Map each name to a command and its arguments:
+Your own scripts, run by name with [`reylo run`](https://reylo.dev/docs/reylo/cli#reylo-run). Map each name to a command and its arguments:
 
 `.reylo.yaml`:
 
 ```yaml
-generators:
-  zod: [node, scripts/gen-zod.ts, --out, src/zod.ts]
+scripts:
+  zod: [node, scripts/zod.ts, --out, src/zod.ts]
+  lint: [node, scripts/lint.ts]
 ```
 
-How `generators` behaves:
+Run one or more:
 
-- **Built-in generators.** You can also call [`reylo generate:typescript`](https://reylo.dev/docs/typescript/codegen) or [`reylo generate:rust-sqlx` and `reylo generate:rust-tokio-postgres`](https://reylo.dev/docs/rust#codegen), as in `queries: [reylo, generate:typescript, src/queries, --out, src/queries.ts]`. It runs from your project root, with the same `reylo` binary. No names are reserved.
-- **Command lists.** The list can't be empty. Arguments can use `${VAR}` and `${VAR:-fallback}`. An unset variable is an error only when that generator runs. Commands run from your project root, with the variables from your `.env` files.
-- **Execution order.** Generators run one at a time, in order of name. To run only some, name them with `-g`. Your schema and queries are analyzed once, when the first generator that isn't a built-in runs.
-- **Protocol.** Every other generator receives your database schema and analyzed queries over [JSON-RPC on stdio](https://reylo.dev/docs/codegen#custom-codegen). It writes its own files.
+```sh
+reylo run zod lint
+```
+
+How `scripts` behaves:
+
+- **Input.** Each script reads your database schema and analyzed queries from stdin, as [JSON](https://reylo.dev/docs/protocol#reylo-run-input).
+- **Command lists.** The list can't be empty. Arguments can use `${VAR}` and `${VAR:-fallback}`. An unset variable is an error only when that script runs.
+- **Environment.** Scripts run from your project root, with the variables from your `.env` files.
+- **Reylo commands.** A script can be one of Reylo's own, like [`reylo generate:typescript`](https://reylo.dev/docs/typescript/codegen) or [`reylo generate:rust-sqlx`](https://reylo.dev/docs/rust#codegen), as in `queries: [reylo, generate:typescript, src/queries, --out, src/queries.ts]`. It runs with the same `reylo` binary.
+- **Old name.** The `generators` key is deprecated. Its entries run with [`reylo generate`](https://reylo.dev/docs/codegen#reylo-generate), which is deprecated too.
 
 ## `shadow_url`
 

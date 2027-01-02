@@ -285,7 +285,7 @@ from orders
 where placed_at >= @since
 ```
 
-Pass a date or time in the same format. Comparisons keep up to seven fractional digits. SQL Server rounds a write to its column's precision. A `datetimeoffset` parameter takes its offset or `Z`, and works today. Reading `datetimeoffset` columns waits on tedious exposing the offset ([tediousjs/tedious#1840](https://github.com/tediousjs/tedious/pull/1840)). Until it ships, `.run()` throws on them.
+Pass a date or time in the same format. Comparisons keep up to seven fractional digits. A parameter that shares its type with a `datetime` column, as in `coalesce(@at, placed)`, keeps only the digits that type has. SQL Server rounds a write to its column's precision. A `datetimeoffset` parameter takes its offset or `Z`, and works today. Reading `datetimeoffset` columns waits on tedious exposing the offset ([tediousjs/tedious#1840](https://github.com/tediousjs/tedious/pull/1840)). Until it ships, `.run()` throws on them.
 
 ## Nullability
 
@@ -391,9 +391,17 @@ A parameter accepts the same values `.run()` returns for its type. It's bound as
 | `binary`, `varbinary` | `Uint8Array` |
 | `uniqueidentifier`, `date`, `time`, `datetime2`, `datetimeoffset` | `string` |
 
-A `varchar` parameter takes the characters in the database's code page. With any other, such as `李` in a Latin1 database, `.run()` throws. Keep such text in an `nvarchar` column. For a `_UTF8` column, cast the parameter, as in `cast(@name as nvarchar(max))`.
+A `varchar` parameter takes the characters in the database's code page. With any other, such as `李` in a Latin1 database, `.run()` throws. Keep such text in an `nvarchar` column. For a `_UTF8` column, cast the parameter, as in `cast(@name as nvarchar(max))`. Cast it too for a column with a collation of its own. SQL Server turns a character that column can't hold into another, such as `€` into `?`, and `=` then finds the wrong row.
 
 A decimal is compared as it is, so `9.994` doesn't match the `9.99` in a `decimal(12, 2)` column. When you write it, the column rounds it. A JavaScript number can't carry every digit of some values, such as `1.4000000000000001`. Until tedious releases `decimalAsString`, `=` still rounds such a value first, and a range throws.
+
+A decimal parameter that you multiply or divide by, as in `total * @rate`, is bound with its own digits. The result keeps them all, so its scale follows the value. For a fixed scale, cast it: `cast(total * @rate as decimal(12, 2))`. A `money` column times a parameter is a decimal too: `cast(cash * @rate as money)` makes it a `money` again.
+
+Some SQL needs those digits written down. In `isnull(case when vip = 1 then @rate end, rate) * total`, the `rate` column takes the parameter's type. In `concat('$', total * @rate)`, the text takes its length. Reylo refuses both until you cast the parameter, as in `@rate::decimal(9, 4)`. A whole number needs its cast there too, as in `isnull(case when vip = 1 then @count::int end, qty) * 2`, since SQL Server can take any parameter beside an `int` for one.
+
+A `sum` already has 38 digits, the most SQL Server keeps. So `sum(total) * @rate` is cut to 6 decimals. Multiply each row instead: `sum(total * @rate)`.
+
+Cast the parameter where `round` is around the sum: `round(sum(total * @rate::decimal(9, 4)), 2)`. SQL Server calls it a `float` there, which can round a cent wrong. The same goes for a product a `with` names and the query rounds, and for `round(fee * @rate, 2)` where `fee` is a `smallmoney`.
 
 ### Casts
 
@@ -495,7 +503,7 @@ How Reylo types a batch:
 
 - **Parameters** are the `@name`s the batch doesn't declare, as in `sp_executesql`. Here `@days` is one, and `@since` is a variable. An argument's name in an `exec`, as in `exec dbo.find_user @id = @id`, belongs to the procedure.
 - **The result** comes from the statement that returns rows: a `select`, or a write with `output`. SQL Server types it across every path through the batch. Reylo narrows its nullability and cardinality as for a single statement. A variable the batch declares counts as one value of its type, so `where id = @key` matches a key as a parameter does.
-- **A result in a branch** of an `if`, or after a `return`, may not come. One row becomes at most one. If each branch of an `if` returns rows, the types are SQL Server's alone.
+- **A result in a branch** of an `if`, in a `catch`, or after a `return`, may not come. One row becomes at most one. So does one in a `try`, unless its `catch` always raises: with `throw`, after a `;`, or with `raiserror` at severity 11 or higher. If each branch of an `if` returns rows, the types are SQL Server's alone.
 - **An `exec`** is typed by its procedure's first result set, and returns an array.
 - **A batch returns one result set.** A file whose batch may return two is an error. If a procedure returns a second, `.run()` throws.
 - **Session options** such as `set ansi_warnings off` turn off Reylo's extra rules. Statements after one keep SQL Server's types alone.
@@ -641,6 +649,7 @@ What Reylo can't type or run on SQL Server yet, and what to do instead:
 | A connection your app sets to `ansi_nulls off`. There, `kind not in ('draft', 'sent')` also keeps the rows whose `kind` is `NULL`, so a column read as non-null through that `where` can be `NULL` | Leave `ansi_nulls` on, its default |
 | A connection your app sets to `concat_null_yields_null off`. SQL Server computes a computed column again there. A unique key on one can then find two rows, and `.run()` throws | Leave `concat_null_yields_null` on, its default |
 | A key lookup that returns two rows because another transaction changes them during the read. Then `.run()` throws. A read can see one row twice as it moves, most often `with (nolock)` or under `read uncommitted`. Through a filtered unique index on a small table, it can also see a soft-deleted row and its replacement | Leave out `nolock` and turn on `read_committed_snapshot`, the default on Azure SQL Database. Or add `top 1` to the query |
+| An `isnull` whose first argument multiplies a small integer by a parameter, as in `isnull(tiny * @rate, price)`. It takes the product's type, so a large `price` is an overflow error | Use `coalesce(tiny * @rate, price)` |
 | A batch that returns several result sets | A file for each result set |
 | A temporary table. SQL Server describes one in no batch | A table variable: `declare @t table (id int)` |
 | A cursor | A `select`. If the batch reads the rows in steps, select into a table variable |
