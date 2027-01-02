@@ -55,12 +55,12 @@ export const readGeometry: Read = (v, name) => {
   throw new DecodeError(`Column "${name}" holds a GEOMETRY its driver parsed: its raw value is its bytes, which a driver gives with its conversions off (mysql2's typeCast returning field.buffer()).`);
 };
 
-/** A number, a decimal's or a double's, and any other value as it is: MySQL holds no NaN and no infinity. */
-export const writeValue: Write = (v, name) => (typeof v === "number" && !Number.isFinite(v) ? refuse(name, `is ${v}, which MySQL holds no value for.`) : v);
+/** A number, a decimal's or a double's, and any other value as it is: MySQL holds no NaN, no infinity and no invalid date. */
+export const writeValue: Write = (v, name) => ((typeof v === "number" && !Number.isFinite(v)) || (v instanceof Date && Number.isNaN(+v)) ? refuse(name, `is ${v}, which MySQL holds no value for.`) : v);
 
 /** A DECIMAL's text and a TIME's, each at a place a driver that writes values into the statement asks for, since MySQL reads neither in quotes as its type. */
 export const writeDecimal: Write = (v, name, bound) => ((bound.decimals ??= []).push(bound.values.length), writeValue(v, name, bound));
-export const writeTime: Write = (v, name, bound) => ((bound.times ??= []).push(bound.values.length), writeValue(v, name, bound));
+export const writeTime: Write = (v, name, bound) => ((bound.times ??= []).push(bound.values.length), writeText(v, name, bound));
 
 /**
  * A whole number of an integer parameter, as a BigInt: mysql2 binds a number as a DOUBLE, which
@@ -71,12 +71,24 @@ export const writeTime: Write = (v, name, bound) => ((bound.times ??= []).push(b
  */
 export const writeInteger: Write = (v, name, bound) => (/^-?\d+$/.test(v as string) ? BigInt(v as string) : writeValue(v, name, bound));
 
+/** A text parameter, which is sent as text whatever the app passes: a truth value as MySQL's own, 1 or 0. A Date is refused, since its text depends on a time zone. */
+export const writeText: Write = (v, name, bound) =>
+  v instanceof Date
+    ? refuse(name, "takes text, not a Date, whose time each driver writes in a zone of its own: pass the text it means, as date.toISOString() gives it.")
+    : typeof v === "boolean" ? (v ? "1" : "0") : typeof v === "number" || typeof v === "bigint" ? String(writeValue(v, name, bound)) : v;
+
+/** An ENUM's label, which is sent as text too. No number names the label MySQL would store for the text 0, which is none. */
+export const writeLabel: Write = (v, name, bound) => {
+  const text = writeText(v, name, bound);
+  return text === "0" && typeof v !== "string" ? refuse(name, `is an ENUM, which takes one of its labels; got ${v}.`) : text;
+};
+
 /** A JSON value as its text. One the statement takes no NULL for is given null here, which is JSON's null. */
 export const writeDocument: Write = (v, name) => (v === undefined ? refuse(name, "is missing, and the statement takes no null for it.") : (writeJson(v, "mysql", (why) => refuse(name, why)) ?? null));
 
 /** A SET as its members joined by commas, in the order its column declares them: MySQL compares one with a parameter's text as it is written. */
 export const setWriter = (labels: readonly string[] = []): Write => (v, name, bound) =>
-  Array.isArray(v) ? refuse(name, "is a SET, which takes a Set of its members, as `.run()` returns one; got an array. Pass new Set(array).") : v instanceof Set ? [...v].sort((a, b) => labels.indexOf(a) - labels.indexOf(b)).join(",") : writeValue(v, name, bound);
+  Array.isArray(v) ? refuse(name, "is a SET, which takes a Set of its members, as `.run()` returns one; got an array. Pass new Set(array).") : writeText(v instanceof Set ? [...v].sort((a, b) => labels.indexOf(a) - labels.indexOf(b)).join(",") : v, name, bound);
 
 /** A VECTOR as the text of its floats, `[1,2.5]`, which `to_vector(?)` reads. */
 export const writeVector: Write = (v, name) =>

@@ -4,6 +4,7 @@
 // text, a GEOMETRY as its bytes. The statement's own readers do the rest (src/mysql-values.ts).
 import { columnNames, refuseAt, rowBy, rowsOf, sent, take, type Bound, type Driver, type Read, type Statement } from "./statement.ts";
 import { describesColumns } from "./bun-version.ts";
+import { atEnd } from "./sqlcommenter.ts";
 import { going } from "./cancel.ts";
 import { DecodeError, utf8 } from "./values.ts";
 import { readBigInteger, readDocument, readTimestamp } from "./mysql-values.ts";
@@ -96,6 +97,42 @@ export const settings = (m: AnyClient): Record<string, any> | undefined => m.poo
 
 export const isMysql2 = (c: AnyClient) => typeof c.execute === "function" && typeof c.query === "function" && typeof c.batch !== "function";
 
+/** What a statement was prepared with, by its text: the type of the first value at each place, and each other mix of types. */
+const prepared = /* @__PURE__ */ new Map<string, { readonly first: string[]; readonly mixes: Set<string> }>();
+/** The characters of text it still has room for. */
+let room = 4_000_000;
+const typeOf = (v: unknown): string => (typeof v === "number" || typeof v === "bigint" || typeof v === "boolean" ? typeof v : v instanceof Date ? "date" : "text");
+
+/**
+ * The text to prepare for a statement with these values. A statement is prepared once for each mix of
+ * types its values have: the first has the text as it is, and another a comment that names the types
+ * it has instead. A null is of every type. Past 64 mixes the rest share one, since a server holds
+ * only so many statements.
+ */
+export function preparedText(sql: string, values: readonly unknown[], type = typeOf): string {
+  if (!values.length) return sql;
+  let seen = prepared.get(sql);
+  if (!seen && (room -= sql.length) > 0) prepared.set(sql, (seen = { first: [], mixes: new Set() }));
+  let mix = "";
+  values.forEach((v, i) => {
+    if (v == null) return;
+    const own = type(v);
+    if (!seen || (seen.first[i] ??= own) !== own) mix += `${mix && ", "}${i + 1} ${own}`;
+  });
+  if (!mix) return sql;
+  if (seen && !seen.mixes.has(mix)) seen.mixes.size < 64 ? seen.mixes.add(mix) : (mix = "mixed");
+  // With no space before it: MySQL names a column that has no name by the text up to it.
+  return atEnd(sql, `/* ${mix} */`);
+}
+
+/** Of a query's options: the statement as the app has it, where another text is sent. */
+export const WRITTEN: unique symbol = Symbol("reylo.written");
+/** A statement as it is prepared, which the log gives as it was written. */
+export const asPrepared = <T extends { sql: string }>(how: T, values: readonly unknown[]): T => {
+  const sql = preparedText(how.sql, values);
+  return sql === how.sql ? how : { ...how, sql, [WRITTEN]: { sql: how.sql, values } };
+};
+
 /** mysql2's pools and connections, from its promise and its callback API. */
 export const mysql2: Driver<"mysql"> = {
   dialect: "mysql",
@@ -113,13 +150,15 @@ async function onMysql2(m: AnyClient, q: Q, bound: Bound): Promise<unknown[]> {
   const current = config?.noBackslashEscapes !== undefined;
   const cast = !current || typeof config.typeCast === "function" || holds(q, GEOMETRY);
   const signal = take(q, bound, true);
+  const text = sent(q, bound.text), how = asPrepared(
+    { sql: text, ...MYSQL2, ...(current && { decimalNumbers: false, jsonStrings: true }), typeCast: cast ? castMysql2 : true, ...(columnNames(q).includes("__proto__") && { disableEval: true }), ...(signal && { signal }) },
+    bound.values,
+  );
   try {
-    const [rows, fields] = await m.execute(
-      { sql: sent(q, bound.text), ...MYSQL2, ...(current && { decimalNumbers: false, jsonStrings: true }), typeCast: cast ? castMysql2 : true, ...(columnNames(q).includes("__proto__") && { disableEval: true }), ...(signal && { signal }) },
-      bound.values,
-    );
+    const [rows, fields] = await m.execute(how, bound.values);
     return mysql2Rows(q, rows, fields, current);
-  } catch (error) {
+  } catch (error: any) {
+    if (error?.sql === how.sql) error.sql = text;
     throw refusesPrepares(error) ? new Error("This server takes no prepared statement, as Cloudflare Hyperdrive takes none: import reylo from reylo/adapters/mysql2-hyperdrive, which writes each value into the statement.", { cause: error }) : error;
   }
 }
@@ -167,6 +206,9 @@ const mariadbValue = (v: unknown): unknown => {
   return v instanceof Uint8Array && Buffer && !Buffer.isBuffer(v) ? Buffer.from(v.buffer, v.byteOffset, v.byteLength) : typeof v === "bigint" && v < -(2n ** 63n) ? String(v) : v;
 };
 
+/** The text mariadb prepares for a statement, where it binds a whole number of 32 bits as an INT, and any other number as a DOUBLE. */
+export const mariadbText = (q: Q, bound: Bound): string => preparedText(sent(q, bound.text), bound.values, (v) => (Number.isInteger(v) && (v as number) >= -(2 ** 31) && (v as number) < 2 ** 31 - 1 ? "integer" : typeOf(v)));
+
 /** mariadb's pools and connections, from its promise and its callback API. */
 export const mariadb: Driver<"mysql"> = {
   dialect: "mysql",
@@ -177,7 +219,7 @@ export const mariadb: Driver<"mysql"> = {
   },
   async run(c, q, bound) {
     try {
-      return mariadbRows(q, await answer((done) => c.execute(mariadbOptions(c, q, sent(q, bound.text)), bound.values.map(mariadbValue), done)), true);
+      return mariadbRows(q, await answer((done) => c.execute(mariadbOptions(c, q, mariadbText(q, bound)), bound.values.map(mariadbValue), done)), true);
     } catch (error) {
       throw refusesPrepares(error) ? new Error("This server takes no prepared statement, as Cloudflare Hyperdrive takes none: import reylo from reylo/adapters/mariadb-hyperdrive, which writes each value into the statement.", { cause: error }) : error;
     }

@@ -7,14 +7,14 @@ import type { RunArgs, Runner, RunOptions } from "./adapter-types.ts";
 import type { Pieces } from "./piece.ts";
 import type { Query } from "./query.ts";
 import type { AbortSignal, AnyClient, Marks } from "./definition.ts";
-import { castMysql2, MYSQL2, mysql2 as driver, refusesPrepares } from "./drivers-mysql.ts";
+import { asPrepared, castMysql2, MYSQL2, mysql2 as driver, refusesPrepares, WRITTEN } from "./drivers-mysql.ts";
 import { checkUrl, databaseUrl, held, openedWith, unreadable, IDLE_SECONDS, lazy } from "./lazy.ts";
 import { lost, patient, steady } from "./lost.ts";
 import { ownMethods } from "./own-methods.ts";
 import { checkedOut } from "./cancel.ts";
 import { givingBack, lendTurn, Scope, scopeOf, type Call, type Lend } from "./scope.ts";
 import { mysql2Kind } from "./mysql-kind.ts";
-import { mysql2Text, onMysql2Text, placeholders, WRITTEN } from "./mysql-text.ts";
+import { mysql2Text, onMysql2Text, placeholders } from "./mysql-text.ts";
 import { Choosing, replicated, WAIT_MS, type Progress } from "./replicas.ts";
 import { loggerOf, type Log, type Logger } from "./log.ts";
 import { streamMysql } from "./stream-mysql.ts";
@@ -168,8 +168,10 @@ async function answer(c: AnyClient, { text, values, marks }: Pick<Written, "text
   if (!values.length && (server.several || server.texts || plain.has(text))) return c["query"](how);
   if (!server.texts) {
     try {
-      return await c["execute"](how, values);
-    } catch (error) {
+      return await c["execute"](asPrepared(how, values), values);
+    } catch (error: any) {
+      // As it was written.
+      if (error?.sql) error.sql = text;
       // Refused before anything ran, but for a procedure, which may have run into it.
       if (refusesPrepares(error)) server.texts = true;
       else if (values.length || !unsupported(error) || /^\s*call\b/i.test(text)) throw error;
@@ -215,9 +217,9 @@ function listenTo(pool: AnyClient, log: Logger): void {
       const from = performance.now();
       const { onResult: prepared } = command;
       // A statement the server refuses to prepare never runs, so its refusal is all there is to tell, but for one that then runs unprepared.
-      if (typeof command.query === "string" && prepared) command.onResult = (error: unknown, ...rest: unknown[]) => (error && !unsupported(error) && !refusesPrepares(error) && log({ sql: command.query, values: [command.options?.values ?? []].flat(), ms: performance.now() - from, error }), prepared.call(command, error, ...rest));
+      if (typeof command.query === "string" && prepared) command.onResult = (error: unknown, ...rest: unknown[]) => (error && !unsupported(error) && !refusesPrepares(error) && log({ sql: command.options?.[WRITTEN]?.sql ?? command.query, values: [command.options?.values ?? []].flat(), ms: performance.now() - from, error }), prepared.call(command, error, ...rest));
       if (typeof command.sql === "string") {
-        const written = (command._queryOptions ?? command.options)?.[WRITTEN], { sql, values } = written ?? { sql: command.sql, values: [command.parameters ?? command.values ?? []].flat() };
+        const written = (command._queryOptions ?? command._executeOptions)?.[WRITTEN], { sql, values } = written ?? { sql: command.sql, values: [command.parameters ?? command.values ?? []].flat() };
         const settled = (error: any, rows?: any) => {
           // As the app will have it.
           if (written && error?.sql) error.sql = sql;
