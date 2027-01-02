@@ -326,12 +326,12 @@ test("MySQL: a date, a time or a year it has none of is refused wherever it stan
     }
     assert.deepEqual(await ids("born", "year(d) = :v", 1850), []);
     // In rows, where MySQL makes 2010-05-20 of the time 10:05:20 too.
-    const rows = (await built(root, own.url, "rows", "insert into t (id, d, at, span, y) select r.id, r.d, r.at, r.span, r.y from :rows::rows(id int, d date, at datetime, span time, y year) as r")).query;
-    const row = { id: 3, d: "2026-02-28", at: "2026-02-28T10:00:00", span: "-838:59:59", y: 2026 };
+    const rows = (await built(root, own.url, "rows", "insert into t (id, d, at, span, y, ts) select r.id, r.d, r.at, r.span, r.y, r.ts from :rows::rows(id int, d date, at datetime, span time, y year, ts timestamp(3)) as r")).query;
+    const row = { id: 3, d: "2026-02-28", at: "2026-02-28T10:00:00", span: "-838:59:59", y: 2026, ts: "2026-02-28T10:00:00.123Z" };
     const wrong: [Partial<Record<keyof typeof row, unknown>>, RegExp][] = [[{ d: "10:05:20" }, /none that is "10:05:20"/], [{ at: "10:05:20" }, /none that is "10:05:20"/], [{ at: "2026-02-30" }, /none that is "2026-02-30"/], [{ span: "2026-01-05" }, /none that is "2026-01-05"/], [{ span: "839:00:00" }, /none that is "839:00:00"/], [{ y: 26 }, /year, 0 or 1901 to 2155; got 26/]];
     for (const [value, error] of wrong) await assert.rejects(async () => on(client).run(rows, { rows: [{ ...row, ...value }] }), error);
     await on(client).run(rows, { rows: [row, { ...row, id: 4, span: "2026-01-05T10:05:20" }] });
-    assert.deepEqual(((await client.query("select cast(d as char) d, cast(at as char) at, cast(span as char) span, y from t where id > 2 order by id")) as any)[0], ["-838:59:59", "10:05:20"].map((span) => ({ d: "2026-02-28", at: "2026-02-28 10:00:00", span, y: 2026 })));
+    assert.deepEqual(((await client.query("select cast(d as char) d, cast(at as char) at, cast(span as char) span, y, cast(unix_timestamp(ts) as char) ts from t where id > 2 order by id")) as any)[0], ["-838:59:59", "10:05:20"].map((span) => ({ d: "2026-02-28", at: "2026-02-28 10:00:00", span, y: 2026, ts: "1772272800.123" })));
   } finally {
     await closeSessions();
     await own.drop();

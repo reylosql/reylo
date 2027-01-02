@@ -220,7 +220,7 @@ A value has as many fraction digits as its type. A `DATETIME(3)` always has thre
 
 </Pairs>
 
-- **A `TIMESTAMP`'s zone.** MySQL returns a `TIMESTAMP` in the session's `time_zone`. Reylo can't know it, so the text has no zone. To read UTC, run `set time_zone = '+00:00'` on the connection. Or store UTC in a `DATETIME` with `utc_timestamp()`, as in the schema above. A parameter for a `TIMESTAMP` takes `date.toISOString()` in any session.
+- **A `TIMESTAMP`'s zone.** MySQL returns a `TIMESTAMP` in the session's `time_zone`. Reylo can't know it, so the text has no zone. To read UTC, run `set time_zone = '+00:00'` on the connection. Or store UTC in a `DATETIME` with `utc_timestamp()`, as in the schema above. A parameter for a `TIMESTAMP` takes `date.toISOString()`. In a zone with daylight saving time, MySQL stores the repeated hour's two instants as one.
 - **Year 0000.** MySQL's default `sql_mode` refuses `0000-00-00`, but it stores other dates in year 0000. Date arithmetic reaches them too: `last_day('0000-02-01')` is `"0000-02-28"`. So the [type descriptors](/docs/typedefs) of `DATE` and `DATETIME` start at 0000-01-01.
 
 </Rules>

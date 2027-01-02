@@ -102,11 +102,9 @@ export const writeDateTime: Write = (v, name, bound) => {
   return writeWallClock(held(v, name, "a date", isDate), name, bound);
 };
 
-/** A TIMESTAMP, an instant: MySQL drops a `Z` and reads the rest in the session's time zone, where it takes `+00:00` at its word. */
-export const writeInstant: Write = (v, name, bound) => {
-  const text = writeDateTime(v, name, bound);
-  return typeof text === "string" ? text.replace("Z", "+00:00") : text;
-};
+/** A TIMESTAMP's text, an instant: MySQL drops a `Z` and reads the rest in the session's time zone, where it takes `+00:00` at its word. */
+export const instantText = (v: unknown): unknown => (typeof v === "string" ? v.replace("Z", "+00:00") : v);
+export const writeInstant: Write = (v, name, bound) => instantText(writeDateTime(v, name, bound));
 
 /** A value stored in a YEAR, which holds 0 and 1901 to 2155, as its number: MySQL stores 26 as 2026, and the text 0 as 2000. */
 export const writeYear: Write = (v, name) => {

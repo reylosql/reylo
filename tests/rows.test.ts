@@ -49,8 +49,8 @@ test("a value is checked against its column list, and written as the JSON the st
   const row = { id: 9007199254740993n, ts: "2026-10-20T10:00:00.000Z", status: "done", amount: "1.50", tags: ["a"], meta: { source: "x" } };
   // Postgres reads a 64-bit integer from its digits exactly, and the run time binds the JSON value.
   assert.deepEqual(prepareRows("events", events, [row], "postgres", true).value, [{ id: "9007199254740993", ts: "2026-10-20T10:00:00.000Z", status: "done", amount: "1.50", tags: ["a"], meta: { source: "x" } }]);
-  // MySQL and SQLite take the JSON text, with the integer a bare number.
-  assert.equal(prepareRows("events", events, [row], "mysql", true).value, `[{"id":9007199254740993,"ts":"2026-10-20T10:00:00.000Z","status":"done","amount":"1.50","tags":["a"],"meta":{"source":"x"}}]`);
+  // MySQL and SQLite take the JSON text, with the integer a bare number, and MySQL an instant's offset, since it drops a `Z`.
+  assert.equal(prepareRows("events", events, [row], "mysql", true).value, `[{"id":9007199254740993,"ts":"2026-10-20T10:00:00.000+00:00","status":"done","amount":"1.50","tags":["a"],"meta":{"source":"x"}}]`);
   const refused: [unknown, RegExp][] = [
     [{ ts: "2026-10-20T10:00:00Z" }, /row 1: "id" is int8 not null, and the row leaves it out/],
     [{ id: 1, ts: "2026-10-20T10:00:00Z", status: null }, /"status" is text not null, and the row gives null; leave the key out for the column's default/],

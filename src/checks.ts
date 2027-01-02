@@ -7,7 +7,7 @@
 import { asList, bareName, cutTime, holdsWholeArrays, isMysqlBits, isMysqlSet, namedFields, type EngineType, type JsonSchema } from "./engine-type.ts";
 import { formats } from "./json-formats.ts";
 import { validate, withDefaults, type Format } from "./json-schema.ts";
-import { isDate, isTime } from "./mysql-values.ts";
+import { instantText, isDate, isTime } from "./mysql-values.ts";
 import { bitsInteger, columnKind, delimiterOf, describe, EMPTY_LEVEL, geometric, given, hstoreText, isLevel, ParameterError, postgresInterval, postgresLiteral, postgresYear, RawJson as Raw, utf8Length, vectorText, wideInteger, writeJson, zoned } from "./values.ts";
 
 type Dialect = "postgres" | "mysql" | "sqlite" | "clickhouse" | "sqlserver";
@@ -194,7 +194,9 @@ export const checkDate: Check = (type, written, v, dialect, fail) => {
 export const checkClock: Check = (type, written, v, dialect, fail) => {
   const time = type.kind === "duration";
   if (typeof v === "string" && !(time ? isTime : isDate)(v)) fail(`is ${written}, and MySQL has none that is ${describe(v)}.`);
-  return time ? checkPlain(type, written, typeof v === "string" ? v.replace("T", " ") : v, dialect, fail) : checkDate(type, written, v, dialect, fail);
+  if (time) return checkPlain(type, written, typeof v === "string" ? v.replace("T", " ") : v, dialect, fail);
+  const text = checkDate(type, written, v, dialect, fail);
+  return type.kind === "instant" ? instantText(text) : text;
 };
 
 /** An interval: `-P1D`, as `.run()` returns a negative one, in the form Postgres reads. */
