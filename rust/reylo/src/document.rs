@@ -410,6 +410,18 @@ impl<DB> Text<DB> for String {
     }
 }
 
+/// The text a SQLite column declared a date or a time stores. It holds a text that reads as a number as that number,
+/// which is no date's.
+pub struct Stored;
+
+impl Text<Sqlite> for Stored {
+    type Value = String;
+    fn read(text: &str) -> Option<String> {
+        let number = text.bytes().all(|b| b"0123456789+-.eE".contains(&b)) && text.parse::<f64>().is_ok();
+        (!number).then(|| text.to_owned())
+    }
+}
+
 /// What a function that returns nothing gives, as `pg_notify` does, which Postgres writes as empty text.
 impl<DB> Text<DB> for () {
     type Value = Self;
@@ -666,7 +678,7 @@ mod postgres {
     }
 
     /// The C locale's form, as `-$1,234.50`: another's says nowhere which character is its point.
-    fn cents(text: &str) -> Option<i64> {
+    pub(crate) fn cents(text: &str) -> Option<i64> {
         let (minus, amount) = text.strip_prefix('-').map_or((false, text), |amount| (true, amount));
         let (whole, cents) = amount.strip_prefix('$')?.split_once('.')?;
         let digits: String = whole.split(',').chain([cents]).collect();
@@ -980,6 +992,8 @@ mod postgres {
 }
 #[cfg(feature = "postgres")]
 pub use postgres::{Hstore, Multirange, Range, Vector};
+#[cfg(feature = "postgres")]
+pub(crate) use postgres::cents;
 #[cfg(all(feature = "postgres", feature = "pgvector"))]
 pub use postgres::HalfVector;
 

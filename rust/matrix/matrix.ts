@@ -21,7 +21,7 @@ import { execFileSync, spawnSync } from "node:child_process";
 import { existsSync, mkdirSync, readFileSync, rmSync, writeFileSync } from "node:fs";
 import path from "node:path";
 import { DatabaseSync } from "node:sqlite";
-import { readDate, readInterval, readTimestamp, readTimestamptz } from "../../src/values.ts";
+import { money, readDate, readInterval, readTimestamp, readTimestamptz } from "../../src/values.ts";
 import { hasText, project } from "./texts.ts";
 import { mysql, postgres, postgresTypes, sqlite, type Case } from "./values.ts";
 
@@ -91,7 +91,7 @@ if (asText && dialect !== "sqlite") {
     return execFileSync(client[0]!, client.slice(1), { encoding: "utf8" }).trimEnd().split("\n");
   };
   const readers: [RegExp, (text: string) => unknown][] = dialect === "postgres"
-    ? [[/^(?:timestamptz|stamp)/, readTimestamptz], [/^timestamp/, readTimestamp], [/^date/, readDate], [/^(?:interval|span)/, readInterval], [/./, (text) => text]]
+    ? [[/^(?:timestamptz|stamp)/, readTimestamptz], [/^timestamp/, readTimestamp], [/^date/, readDate], [/^(?:interval|span)/, readInterval], [/^money/, money], [/./, (text) => text]]
     : [[/^timestamp/, (text) => `${text.replace(" ", "T")}Z`], [/^datetime/, (text) => text.replace(" ", "T")], [/./, (text) => text]];
   for (const [k, c] of Object.entries(cases)) {
     if (c.from || /range$/.test(c.type)) continue;

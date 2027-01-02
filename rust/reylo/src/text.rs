@@ -43,6 +43,8 @@ impl<K> PartialEq for InText<K> {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum What {
     Decimal,
+    /// Postgres's `money`, in cents.
+    Money,
     Date,
     Time,
     /// A time of day with its offset, Postgres's `timetz`.
@@ -77,12 +79,13 @@ macro_rules! kinds {
         })*
     };
 }
-kinds!(Decimal, Date, TimeTz, Interval; Time, DateTime, Instant, Zoned, Span);
+kinds!(Decimal, Money, Date, TimeTz, Interval; Time, DateTime, Instant, Zoned, Span);
 
 impl What {
     fn refuse(self, text: &str) -> BoxError {
         let like = match self {
             What::Decimal => "decimal, as 12.50 is",
+            What::Money => "amount of money in whole cents, as 12.50 is",
             What::Date => "date, as 2026-12-29 is",
             What::Time => "time of day, as 10:11:12.5 is",
             What::TimeTz => "time of day with its offset, as 10:11:12.5+02:00 is",
@@ -119,10 +122,15 @@ impl What {
             What::TimeTz => (false, true, true),
             What::DateTime => (true, true, false),
             What::Instant | What::Zoned => (true, true, true),
-            What::Decimal | What::Interval | What::Span => return None,
+            What::Decimal | What::Money | What::Interval | What::Span => return None,
         };
         let (parts, zero) = if self == What::Instant { (parts.utc(), "Z") } else { (parts, "+00:00") };
-        (has == held).then(|| parts.iso(zero, digits))
+        (has == held).then(|| {
+            let text = parts.iso(zero, digits);
+            // Postgres writes no minutes of an offset in whole hours.
+            let hours = self == What::TimeTz && parts.east.is_some_and(|east| east % 3600 == 0);
+            if hours { text.trim_end_matches(":00").to_owned() } else { text }
+        })
     }
 
     /// `text` with no more than `digits` digits of a second.
@@ -217,12 +225,29 @@ mod postgres {
         Ok(out)
     }
 
+    /// The text of an amount of `cents`, and the cents of a text.
+    fn money(cents: i64) -> String {
+        format!("{}{}.{:02}", if cents < 0 { "-" } else { "" }, cents.unsigned_abs() / 100, cents.unsigned_abs() % 100)
+    }
+
+    fn cents(text: &str) -> Result<i64, BoxError> {
+        let (negative, digits, scale) = number(text).ok_or_else(|| What::Money.refuse(text))?;
+        // To the cent, past which Postgres would round it.
+        let cents = match usize::try_from(scale - 2) {
+            Ok(past) => digits.split_at_checked(digits.len().saturating_sub(past)).filter(|(_, past)| past.bytes().all(|b| b == b'0')).map(|(cents, _)| cents.to_owned()),
+            Err(_) => Some(format!("{digits}{}", "0".repeat((2 - scale).min(40) as usize))),
+        };
+        let cents = cents.map(|cents| format!("{}{cents}", if negative { "-0" } else { "0" }));
+        cents.and_then(|cents| cents.parse().ok()).ok_or_else(|| What::Money.refuse(text))
+    }
+
     /// The text of a value of Postgres's in its binary form.
     fn read(is: What, digits: u8, bytes: &[u8]) -> Result<String, BoxError> {
         let long = |bytes: &[u8]| -> Result<i64, BoxError> { Ok(i64::from_be_bytes(bytes.try_into()?)) };
         let words = |most: bool, least: bool| if most { Some("infinity".to_owned()) } else { least.then(|| "-infinity".to_owned()) };
         let parts = match is {
             What::Decimal => return numeric(bytes),
+            What::Money => return Ok(money(long(bytes)?)),
             What::Interval => {
                 let (micros, rest) = bytes.split_at_checked(8).ok_or("an interval of fewer bytes than its 16")?;
                 let (days, months) = rest.split_at_checked(4).ok_or("an interval of fewer bytes than its 16")?;
@@ -257,6 +282,7 @@ mod postgres {
     fn read_text(is: What, digits: u8, text: &str) -> Option<String> {
         match is {
             What::Decimal => Some(text.to_owned()),
+            What::Money => crate::document::cents(text).map(money),
             What::Interval => interval(text).map(duration),
             _ if is_infinite(text) => Some(text.to_owned()),
             _ => is.write(iso(text)?, digits),
@@ -275,6 +301,7 @@ mod postgres {
                     write_numeric(negative, &digits, scale, out)?;
                 }
             },
+            What::Money => out.extend_from_slice(&cents(text)?.to_be_bytes()),
             What::Interval => {
                 let (months, days, micros) = interval(text).ok_or_else(|| is.refuse(text))?;
                 out.extend_from_slice(&micros.to_be_bytes());
@@ -306,6 +333,7 @@ mod postgres {
         Ok(match is {
             What::Decimal if special(text).is_some() || number(text).is_some() => text.to_owned(),
             What::Decimal => return Err(is.refuse(text)),
+            What::Money => money(cents(text)?),
             What::Interval => interval_text(interval(text).ok_or_else(|| is.refuse(text))?),
             What::Date | What::DateTime | What::Instant if is_infinite(text) => text.to_owned(),
             _ => is.parts(text, false)?.sql(),
@@ -329,6 +357,7 @@ mod postgres {
     const fn ids(is: What) -> (u32, u32) {
         match is {
             What::Decimal => (1700, 1231),
+            What::Money => (790, 791),
             What::Date => (1082, 1182),
             What::Time => (1083, 1183),
             What::TimeTz => (1266, 1270),
@@ -384,6 +413,17 @@ mod postgres {
         }
 
         #[test]
+        fn money_is_its_cents() {
+            for (text, written) in [("12.34", "12.34"), ("-0.05", "-0.05"), ("0", "0.00"), ("1e3", "1000.00"), ("1.500", "1.50"), ("-92233720368547758.08", "-92233720368547758.08"), (".5", "0.50")] {
+                assert_eq!((there_and_back::<Money>(text), sql(What::Money, text).unwrap()), (written.into(), written.into()));
+            }
+            for text in ["1.005", "92233720368547758.08", "$1", "NaN", "1e30", "1e-2000000000"] {
+                assert!(cents(text).is_err(), "{text}");
+            }
+            assert_eq!(read_text(What::Money, 0, "-$1,234.56").as_deref(), Some("-1234.56"));
+        }
+
+        #[test]
         fn a_date_or_a_time_is_iso_8601() {
             for text in ["2026-12-29", "-004712-01-01", "+5874897-12-31", "0000-01-01", "infinity", "-infinity"] {
                 assert_eq!(there_and_back::<Date>(text), text);
@@ -391,7 +431,7 @@ mod postgres {
             for text in ["00:00:00", "24:00:00", "12:34:56.000001", "10:00:00.5"] {
                 assert_eq!(there_and_back::<Time<AS_NEEDED>>(text), text);
             }
-            assert_eq!((there_and_back::<TimeTz>("10:00:00.5-03:30:15"), there_and_back::<TimeTz>("10:00Z")), ("10:00:00.5-03:30:15".into(), "10:00:00+00:00".into()));
+            assert_eq!((there_and_back::<TimeTz>("10:00:00.5-03:30:15"), there_and_back::<TimeTz>("10:00Z")), ("10:00:00.5-03:30:15".into(), "10:00:00+00".into()));
             for (text, written) in [("2026-12-29 10:11:12.5", "2026-12-29T10:11:12.500000"), ("1999-12-31T23:59:59.9999999", "1999-12-31T23:59:59.999999"), ("2026-12-29", "2026-12-29T00:00:00.000000"), ("infinity", "infinity")] {
                 assert_eq!(there_and_back::<DateTime<6>>(text), written);
             }

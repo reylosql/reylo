@@ -941,6 +941,7 @@ impl Types {
         let (asked, name) = match &t.kind {
             Kind::Enum(e) | Kind::Literal(e) => return self.text_kind(&e.ty),
             Kind::Decimal(_) => (codecs.decimal == Some(RustDecimal::String), "Decimal"),
+            Kind::Opaque if self.dialect == Dialect::Postgres && t.label.as_deref() == Some("money") => (codecs.decimal == Some(RustDecimal::String), "Money"),
             Kind::Date(_) => (codecs.date.is_some(), "Date"),
             Kind::Time(time) => (codecs.time.is_some(), if time.offset { "TimeTz" } else { "Time" }),
             Kind::DateTime(_) => (codecs.datetime.is_some(), "DateTime"),
@@ -950,7 +951,7 @@ impl Types {
             _ => return None,
         };
         let digits = match (name, self.dialect) {
-            ("Decimal" | "Date" | "TimeTz" | "Interval", _) => None,
+            ("Decimal" | "Money" | "Date" | "TimeTz" | "Interval", _) => None,
             ("Time", Dialect::Postgres) => Some(255),
             // Six, so that two of them sort as their texts do.
             (_, Dialect::Postgres) => Some(6),
@@ -3380,6 +3381,7 @@ mod tests {
             let asked = Features { codecs, jiff, ..Options::default().into() };
             for (dialect, t, of) in [
                 (Dialect::Postgres, kind(Kind::Decimal(Default::default()), "numeric"), "Decimal"),
+                (Dialect::Postgres, kind(Kind::Opaque, "money"), "Money"),
                 (Dialect::Postgres, kind(Kind::Date(Default::default()), "date"), "Date"),
                 (Dialect::Postgres, kind(Kind::Time(Default::default()), "time"), "Time<255>"),
                 (Dialect::Postgres, kind(Kind::Time(TimeType { offset: true, ..Default::default() }), "timetz"), "TimeTz"),

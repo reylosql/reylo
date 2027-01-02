@@ -163,6 +163,7 @@ impl Types {
             Leaf::Via(Codec::Vector) => quote!(#document::Vector<#ty>),
             Leaf::Via(Codec::HalfVector) => quote!(#document::HalfVector<#ty>),
             // The codecs whose value has another type's: jiff's, and a geography's bytes.
+            Leaf::Plain if self.dialect == Dialect::Sqlite && t.label.as_deref().and_then(sqlite_date_types).is_some() && ty.to_string().ends_with(":: String") => quote!(#document::Stored),
             Leaf::Codec { ty: codec, .. } if is_in_text(&codec) || matches!(t.kind, Kind::Date(_) | Kind::Time(_) | Kind::DateTime(_) | Kind::Instant(_) | Kind::ZonedDateTime(_) | Kind::Duration(_) | Kind::Geometry(_) | Kind::String(_) | Kind::Union(_)) => codec,
             _ => ty.clone(),
         };
