@@ -26,7 +26,7 @@ export default defineSite({
   ],
   editBase: `${githubUrl}/blob/main/site/content/docs`,
   variadic: true,
-  footer: '© 2026 Pullfrog, Inc. · MIT',
+  footer: '© 2027 Pullfrog, Inc. · MIT',
   /** The home-screen tile's background, the page's own (public/icon-*.png, written by brand/mark.ts). */
   color: '#0e0e0e',
   ogAlt,

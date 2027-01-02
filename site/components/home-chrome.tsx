@@ -273,7 +273,7 @@ export function Foot({ links = FOOT_LINKS }: { links?: [label: string, href: str
       </div>
       <div className="ml-foot-bottom">
         <div className="ml-foot-legal">
-          <span className="ml-foot-copy">© 2026 Pullfrog, Inc.</span>
+          <span className="ml-foot-copy">© 2027 Pullfrog, Inc.</span>
           <span className="ml-foot-sep" aria-hidden="true">·</span>
           <span className="ml-license">MIT License</span>
         </div>
