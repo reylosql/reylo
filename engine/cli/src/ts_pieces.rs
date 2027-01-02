@@ -372,7 +372,7 @@ fn mysql_writer(p: &mut Pieces<'_>, t: &Value, k: &str) -> String {
         // One compared with a YEAR, or with a date's, may be any year.
         "int" | "int8" if !t["max"].is_null() => p.name("mysqlWriteYear"),
         "date" => p.name("mysqlWriteDate"),
-        "timestamp" => p.name("mysqlWriteDateTime"),
+        "timestamp" => p.name(if kind(t) == "instant" { "mysqlWriteInstant" } else { "mysqlWriteDateTime" }),
         "bytes" => p.name("writeBytes"),
         "unknown" => p.name("mysqlWriteAny"),
         _ => p.name(match kind(t) {

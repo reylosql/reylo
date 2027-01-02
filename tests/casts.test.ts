@@ -274,14 +274,14 @@ test("MySQL: a cast is MySQL's own, LIMIT and a text cast take the bare placehol
 });
 
 test("MySQL: a date, a time or a year it has none of is refused wherever it stands, where MySQL would read NULL or another", { skip: mysqlLive }, async () => {
-  const own = await mysqlDatabase("reylo_casts_clock", "create table t (id int primary key, d date null, at datetime null, span time null, y year null); insert into t values (1, '2026-02-28', '2026-02-28 10:00:00', '10:00:00', 2026), (2, '2024-02-29', '2024-02-29 23:59:59', '-838:59:59', 1901);");
+  const own = await mysqlDatabase("reylo_casts_clock", "create table t (id int primary key, d date null, at datetime null, span time null, y year null, ts timestamp(3) null); insert into t (id, d, at, span, y) values (1, '2026-02-28', '2026-02-28 10:00:00', '10:00:00', 2026), (2, '2024-02-29', '2024-02-29 23:59:59', '-838:59:59', 1901);");
   const client = own.db;
   const root = project("mysql2");
   try {
     const ids = async (name: string, where: string, v: unknown) => (await on(client).run((await built(root, own.url, name, `select id from t where ${where} order by id`)).query, { v }) as { id: number }[]).map((r) => r.id);
     // What is taken is its own date or time to MySQL, and what isn't can be NULL or another.
-    const taken = { date: ["2026-02-28", "2026-2-8", "2024-02-29", "2026/01/05", "20260105", "2026-02-28T10:00:00.123456", "2026-02-28 10:00:00+05:30", "2026-02-28T10:00:00.000Z"], time: ["10:05:20", "-12:30:00", "838:59:59", "1 10:05:20", "100520", "-10:05:20.5"] };
-    const refused = { date: ["2026-02-30", "2025-02-29", "1900-02-29", "0000-02-29", "2026-13-01", "12026-01-01", "+012026-01-01", "", "soon", "20260230", "2026-02", "2026-02-28 10:00:00+05:60"], time: ["+10:05:20", "839:00:00", "8390000", "35 00:00:00", "10:60:00", "10:00:60", "126060", "10:xx", "", "noon", "2026-01-05", "20260105", "2026-01-05T10:05:20Z"] };
+    const taken = { date: ["2026-02-28", "2026-2-8", "2024-02-29", "2026/01/05", "20260105", "2026-02-28T10:00:00.123456", "2026-02-28 10:00:00+05:30", "2026-02-28T10:00:00.000Z"], time: ["10:05:20", "-12:30:00", "838:59:59", "838:59:59.000", "1 10:05:20", "100520", "-10:05:20.5"] };
+    const refused = { date: ["2026-02-30", "2025-02-29", "1900-02-29", "0000-02-29", "2026-13-01", "12026-01-01", "+012026-01-01", "", "soon", "20260230", "2026-02", "2026-02-28 10:00:00+05:60", "2026-02-28 01:30+05:30"], time: ["+10:05:20", "839:00:00", "838:59:59.1", "8390000", "35 00:00:00", "10:60:00", "10:00:60", "126060", "10:xx", "", "noon", "2026-01-05", "20260105", "2026-01-05T10:05:20Z"] };
     for (const [kind, written] of [["date", "cast(:v as date)"], ["time", "addtime(:v, '0')"]] as const) {
       const one = (await built(root, own.url, `${kind}_alone`, `select ${written} as v`)).query;
       for (const v of taken[kind]) {
@@ -312,6 +312,11 @@ test("MySQL: a date, a time or a year it has none of is refused wherever it stan
     await assert.rejects(ids("span", "span <= :v", "2026-01-05"), /Parameter "v" is a TIME, and MySQL has none that is "2026-01-05"/);
     assert.deepEqual(await ids("span", "span <= :v", "-838:59:59"), [2]);
     assert.deepEqual(await ids("late", "time_to_sec(:v) = time_to_sec(span)", "2026-01-05T10:00:00"), [1]);
+    // A TIMESTAMP's is an instant in a session of any zone, whose `Z` MySQL drops.
+    await client.query("set time_zone = '+02:00'");
+    await on(client).run((await built(root, own.url, "stamp", "update t set ts = :at where id = 1")).query, { at: "2026-02-28T10:00:00.000Z" });
+    assert.equal(Number(((await client.query("select unix_timestamp(ts) as v from t where id = 1")) as any)[0][0].v), Date.UTC(2026, 1, 28, 10) / 1000);
+    assert.deepEqual(await ids("stamped", "ts = :v", "2026-02-28T10:00:00.000Z"), [1]);
     // A year is one a YEAR holds where it is stored, and any where a date's is compared.
     const store = (await built(root, own.url, "store", "update t set y = :y where id = 1")).query;
     for (const y of [26, 1900, 2156, 2026.75, "26", ""]) await assert.rejects(async () => on(client).run(store, { y }), /Parameter "y" is a YEAR, 0 or 1901 to 2155; got/, String(y));

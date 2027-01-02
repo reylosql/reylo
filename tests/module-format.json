@@ -69,6 +69,7 @@
     "mysqlWriteDateTime",
     "mysqlWriteDecimal",
     "mysqlWriteDocument",
+    "mysqlWriteInstant",
     "mysqlWriteInteger",
     "mysqlWriteTime",
     "mysqlWriteValue",

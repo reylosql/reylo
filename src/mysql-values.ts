@@ -67,7 +67,7 @@ export const writeTime: Write = (v, name, bound) => {
 
 /** Whether text is a date, with a time or none, that MySQL has: its zero dates have a month or a day of 0, and it has no 0000-02-29. */
 export const isDate = (s: string): boolean => {
-  const m = /^\s*(\d{4,})([-/.])(\d\d?)\2(\d\d?)(?:(?:T|\s+)(\d\d?):(\d\d?)(?::(\d\d?)(?:\.\d*)?)?(?:Z|(?!-00:00)[-+](?:0\d|1[0-3]):[0-5]\d|\+14:00|)|\s*)$/.exec(s) ?? /^\s*(\d{4})()(\d\d)(\d\d)(?:(\d\d)(\d\d)(\d\d)(?:\.\d*)?)?$/.exec(s);
+  const m = /^\s*(\d{4,})([-/.])(\d\d?)\2(\d\d?)(?:(?:T|\s+)(\d\d?):(\d\d?)(?::(\d\d?)(?:\.\d*)?(?:Z|(?!-00:00)[-+](?:0\d|1[0-3]):[0-5]\d|\+14:00)?)?|\s*)$/.exec(s) ?? /^\s*(\d{4})()(\d\d)(\d\d)(?:(\d\d)(\d\d)(\d\d)(?:\.\d*)?)?$/.exec(s);
   if (!m) return false;
   const [year, , month, day, ...clock] = m.slice(1).map((part) => Number(part ?? 0)) as [number, number, number, number, ...number[]];
   const leap = year % 4 === 0 && (year % 100 !== 0 || (year % 400 === 0 && year !== 0));
@@ -79,10 +79,10 @@ export const isDate = (s: string): boolean => {
  * with its time has one too, but MySQL reads `2026-01-05`, or one that names a zone, as 00:20:26.
  */
 export const isTime = (s: string): boolean => {
-  const m = /^\s*-?(?:(\d\d?)\s+)?(\d{1,3}):(\d\d?)(?::(\d\d?)(?:\.\d*)?)?\s*$/.exec(s) ?? /^\s*-?()(\d{0,3}?)(\d{0,2}?)(\d\d?)(?:\.\d*)?\s*$/.exec(s);
+  const m = /^\s*-?(?:(\d\d?)\s+)?(\d{1,3}):(\d\d?)(?::(\d\d?(?:\.\d*)?))?\s*$/.exec(s) ?? /^\s*-?()(\d{0,3}?)(\d{0,2}?)(\d\d?(?:\.\d*)?)\s*$/.exec(s);
   if (!m) return /^\s*(?:\d{14}|\S+(?:T|\s+)[\d:]+)(?:\.\d*)?$/.test(s) && isDate(s);
   const [days, hours, minutes, seconds] = m.slice(1).map((part) => Number(part ?? 0)) as [number, number, number, number];
-  return days * 24 + hours <= 838 && minutes < 60 && seconds < 60;
+  return minutes < 60 && seconds < 60 && ((days * 24 + hours) * 60 + minutes) * 60 + seconds <= 3020399;
 };
 
 /**
@@ -100,6 +100,12 @@ export const writeDate: Write = (v, name, bound) => writeWallClock(held(v, name,
 export const writeDateTime: Write = (v, name, bound) => {
   if (typeof v === "string" && isTime(v) && !isDate(v)) refuse(name, `is a DATETIME, and MySQL can read the time ${describe(v)} as a date: write \`:${name}::time\` for a time.`);
   return writeWallClock(held(v, name, "a date", isDate), name, bound);
+};
+
+/** A TIMESTAMP, an instant: MySQL drops a `Z` and reads the rest in the session's time zone, where it takes `+00:00` at its word. */
+export const writeInstant: Write = (v, name, bound) => {
+  const text = writeDateTime(v, name, bound);
+  return typeof text === "string" ? text.replace("Z", "+00:00") : text;
 };
 
 /** A value stored in a YEAR, which holds 0 and 1901 to 2155, as its number: MySQL stores 26 as 2026, and the text 0 as 2000. */

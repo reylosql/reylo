@@ -3,7 +3,7 @@
 import { DATE, DATETIME, GEOMETRY, JSON_TYPE, LONGLONG } from "./drivers-mysql.ts";
 import type { Inputs, QueryDefinition } from "./definition.ts";
 import { bareName, isMysqlBits, isMysqlSet, membersOf } from "./engine-type.ts";
-import { bitWriter, readBigInteger, readBytes, readDocument, readFloats, readGeometry, readLabel, readSet, readTimestamp, readTruth, readWrittenBit, readWrittenBytes, readWrittenTime, readWrittenTimestamp, setWriter, writeAny, writeDate, writeDateTime, writeDocument, writeDecimal, writeInteger, writeTime, writeValue, writeVector, writeYear } from "./mysql-values.ts";
+import { bitWriter, readBigInteger, readBytes, readDocument, readFloats, readGeometry, readLabel, readSet, readTimestamp, readTruth, readWrittenBit, readWrittenBytes, readWrittenTime, readWrittenTimestamp, setWriter, writeAny, writeDate, writeDateTime, writeDocument, writeDecimal, writeInstant, writeInteger, writeTime, writeValue, writeVector, writeYear } from "./mysql-values.ts";
 import { readExactJson, type WrittenRead } from "./pieces.ts";
 import { resolved, wrapped } from "./resolve.ts";
 import type { Read, Statement, Write } from "./statement.ts";
@@ -33,7 +33,7 @@ function writerOf({ type, kind }: Inputs[string]): Write {
     case "date":
       return writeDate;
     case "timestamp":
-      return writeDateTime;
+      return type.kind === "instant" ? writeInstant : writeDateTime;
     case "bytes":
       return writeBytes;
     case "unknown":
