@@ -121,7 +121,7 @@ jobs:
           # oracle reads, the format's schema and examples the engine's tests and the oracle read, the validators'
           # measurements the engine's tests read, and this workflow and the scripts its jobs run reach every database.
           # The other workflows and their scripts run none of these jobs, so they reach none.
-          if grep -qE '^(\.cargo/|engine/(core|syntax|build-support|native|wasip2)/|engine/build\.sh$|oracle/src/|oracle/Cargo\.toml$|oracle/mutations\.json$|Cargo\.(toml|lock)$|rust-toolchain|src/error-codes-|spec/typedefs\.schema\.json$|spec/examples\.json$|wiki/json-schema-checks/|\.github/workflows/test\.yml$|\.github/actions/|\.github/scripts/(build-playground|json-schema-validators|oracle-shard|pgdg|postgres-19-extensions|rust-demos|rust-package-check|test-shard)\.sh$|\.github/scripts/rust-filter-errors\.ts$)' <<<"$files"; then
+          if grep -qE '^(\.cargo/|engine/(core|syntax|build-support|native|wasip2)/|engine/build\.sh$|oracle/src/|oracle/Cargo\.toml$|oracle/mutations\.json$|Cargo\.(toml|lock)$|rust-toolchain|src/error-codes-|spec/typedefs\.schema\.json$|spec/examples\.json$|wiki/json-schema-checks/|\.github/workflows/test\.yml$|\.github/actions/|\.github/scripts/(build-playground|json-schema-validators|oracle-shard|pgdg|postgres-19-extensions|rust-demos|rust-drivers-check|rust-package-check|test-shard)\.sh$|\.github/scripts/rust-filter-errors\.ts$)' <<<"$files"; then
             everything >> "$GITHUB_OUTPUT"
             exit 0
           fi
