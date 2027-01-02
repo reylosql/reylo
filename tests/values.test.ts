@@ -10,7 +10,8 @@ import { columnNumbersReader } from "../src/pieces.ts";
 import { textOf } from "../src/postgres-values.ts";
 import { columnKind, DecodeError, duration, hstore, hstoreText, instant, kindType, money, numbersInJson, parseRow, postgresInterval, postgresLiteral, postgresYear, RawJson, scalarKind, textDecoder, withinDimensions, utf8, writeJson } from "../src/values.ts";
 import type { EngineType } from "../src/engine-type.ts";
-import { array, field, lite, my, oneOf, pg, record } from "./descriptors.ts";
+import { defineQuery } from "../src/index.ts";
+import { array, enumOf, field, lite, my, oneOf, pg, record } from "./descriptors.ts";
 import type { Columns, JsonNumbers } from "../src/values.ts";
 import { bunSql, mariadbPool, mysql2Pool, pgPool } from "./stand-ins.ts";
 
@@ -150,6 +151,14 @@ test("a MySQL ENUM of known labels is refused the '' MySQL stores for any other 
   assert.equal(columnKind({ kind: "string", label: "enum" }, "mysql"), "text");
   // Postgres enforces an enum's labels itself.
   assert.equal(columnKind({ kind: "enum", type: { kind: "string" }, values: [{ value: "a" }], label: "public.mood" }, "postgres"), "text");
+});
+
+test("a MySQL ENUM's parameter takes one of its labels, and never 0 or false, whichever labels it lists", () => {
+  for (const type of [enumOf("enum", ["a", "b"]), enumOf("enum", ["", "b"]), { kind: "string", label: "enum" } as EngineType]) {
+    const { encode } = (defineQuery({ dialect: "mysql", source: "s.sql", sql: "insert into t (v) values (?)", params: ["v"], marks: [[27, 28]], inputs: { v: { type } } }) as any)["~standard"].query;
+    assert.deepEqual(encode({ v: "b" }), ["b"]);
+    for (const v of [0, false]) assert.throws(() => encode({ v }), /Parameter "v" is an ENUM, which takes one of its labels; got/, JSON.stringify(type));
+  }
 });
 
 test("a MySQL SET is a Set of its members, declared and decoded alike, and is its text inside JSON", () => {

@@ -373,8 +373,9 @@ fn mysql_writer(p: &mut Pieces<'_>, t: &Value, k: &str) -> String {
         "int" | "int8" if bare_name(t) != "year" => p.name("mysqlWriteInteger"),
         "date" | "timestamp" => p.name("writeWallClock"),
         "bytes" => p.name("writeBytes"),
-        "text" => p.name("mysqlWriteText"),
-        "enum" => p.name("mysqlWriteLabel"),
+        "text" if bare_name(t) != "enum" => p.name("mysqlWriteText"),
+        // An ENUM that lists '', or whose labels are not known, is text to JavaScript.
+        "text" | "enum" => p.name("mysqlWriteLabel"),
         "unknown" => p.name("mysqlWriteAny"),
         _ => p.name(if kind(t) == "decimal" { "mysqlWriteDecimal" } else { "mysqlWriteValue" }),
     }

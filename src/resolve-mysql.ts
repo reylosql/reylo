@@ -38,7 +38,8 @@ function writerOf({ type, kind }: Inputs[string]): Write {
     case "bytes":
       return writeBytes;
     case "text":
-      return writeText;
+      // An ENUM that lists '', or whose labels are not known, is text to JavaScript.
+      return bareName(type) === "enum" ? writeLabel : writeText;
     case "enum":
       return writeLabel;
     case "unknown":
