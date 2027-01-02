@@ -174,6 +174,15 @@ impl Shape {
         }
     }
 
+    /// What one value that may be null is decoded into, where the project file asks for its text.
+    pub fn nullable_text(&self) -> Option<&TokenStream2> {
+        let Shape::Option(one) = self else { return None };
+        match &**one {
+            Shape::Leaf { leaf: Leaf::Codec { ty, .. }, .. } if is_in_text(ty) => Some(ty),
+            _ => None,
+        }
+    }
+
     /// The type at the bottom of the shape, inside its `Option`s and `Vec`s, and how it is read and bound.
     pub fn innermost(&self) -> (&TokenStream2, &Leaf) {
         match self {
@@ -3392,6 +3401,7 @@ mod tests {
             ] {
                 let mut types = Types::with_features(dialect, asked, Span::call_site(), false);
                 let column = types.column(&t, false, "c").unwrap();
+                assert!(column.nullable_text().is_none() && types.column(&t, true, "c").unwrap().nullable_text().is_some());
                 assert_eq!((normal(column.ty()), normal(column.decode_ty())), ("::std::string::String".into(), format!("InText<{of}>")));
                 let (param, borrowed) = types.param(&t, true, "p").unwrap();
                 assert_eq!((normal(param.ty()), borrowed, param.is_text()), ("::core::option::Option<&'astr>".into(), true, true));

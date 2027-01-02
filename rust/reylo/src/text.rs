@@ -269,9 +269,19 @@ mod postgres {
         }
     }
 
+    fn past(text: &str) -> BoxError {
+        format!("{text:?} is past what Postgres holds").into()
+    }
+
+    /// An interval's parts, and not the last numbers of each, which stand for its infinities.
+    fn span_of(text: &str) -> Result<(i32, i32, i64), BoxError> {
+        let parts = interval(text).ok_or_else(|| What::Interval.refuse(text))?;
+        if is_infinite(&duration(parts)) && !is_infinite(text) { Err(past(text)) } else { Ok(parts) }
+    }
+
     /// The binary form of a text.
     fn write(is: What, text: &str, out: &mut Vec<u8>) -> Result<(), BoxError> {
-        let past = || BoxError::from(format!("{text:?} is past what Postgres holds"));
+        let past = || past(text);
         // The last numbers of each type stand for its infinities.
         let held = |last: bool| if last && !is_infinite(text) { Err(past()) } else { Ok(()) };
         match is {
@@ -284,8 +294,7 @@ mod postgres {
                 }
             },
             What::Interval => {
-                let parts @ (months, days, micros) = interval(text).ok_or_else(|| is.refuse(text))?;
-                held(duration(parts) == "infinity" || duration(parts) == "-infinity")?;
+                let (months, days, micros) = span_of(text)?;
                 out.extend_from_slice(&micros.to_be_bytes());
                 out.extend_from_slice(&days.to_be_bytes());
                 out.extend_from_slice(&months.to_be_bytes());
@@ -320,7 +329,7 @@ mod postgres {
         Ok(match is {
             What::Decimal if special(text).is_some() || number(text).is_some() => text.to_owned(),
             What::Decimal => return Err(is.refuse(text)),
-            What::Interval => interval_text(interval(text).ok_or_else(|| is.refuse(text))?),
+            What::Interval => interval_text(span_of(text)?),
             What::Date | What::DateTime | What::Instant if is_infinite(text) => text.to_owned(),
             _ => is.parts(text, false)?.sql(),
         })
@@ -441,7 +450,7 @@ mod postgres {
             assert_eq!(text(What::DateTime, "+010000-01-01"), "10000-01-01 00:00:00");
             assert_eq!(text(What::Interval, "-P1DT2H"), "+0 mons -1 days -2:00:00.000000");
             assert_eq!((text(What::Decimal, "1.50"), text(What::Date, "infinity")), ("1.50".into(), "infinity".into()));
-            assert!(sql(What::Decimal, "1; drop").is_err());
+            assert!(sql(What::Decimal, "1; drop").is_err() && sql(What::Interval, "P178956970Y7M2147483647DT2562047788H54.775807S").is_err());
         }
 
         #[test]
@@ -470,6 +479,10 @@ fn span(text: &str) -> Option<(bool, u32, u8, u8, u32)> {
 }
 
 #[cfg(feature = "mysql")]
+#[doc(hidden)]
+pub use mysql::nullable;
+
+#[cfg(feature = "mysql")]
 mod mysql {
     use super::*;
     use crate::moment::fraction;
@@ -477,8 +490,8 @@ mod mysql {
     use crate::document;
     use crate::sqlx::encode::IsNull;
     use crate::sqlx::mysql::types::{MySqlTime, MySqlTimeSign};
-    use crate::sqlx::mysql::{MySql, MySqlTypeInfo, MySqlValueRef};
-    use crate::sqlx::{Decode, Encode, Type, TypeInfo};
+    use crate::sqlx::mysql::{MySql, MySqlRow, MySqlTypeInfo, MySqlValueRef};
+    use crate::sqlx::{self, Decode, Encode, Row, Type, TypeInfo};
     use crate::structured::{MysqlWire, Wire};
     use serde::Serializer;
 
@@ -535,6 +548,16 @@ mod mysql {
     fn in_zone(is: What, parts: Parts, digits: u8) -> Option<String> {
         let clock = if is == What::Date { None } else { parts.clock.or(Some((0, 0, 0, 0))) };
         is.write(Parts { clock, east: (is == What::Instant).then_some(0), ..parts }, digits)
+    }
+
+    /// A column that may be null, whose zero date sqlx takes for a NULL too.
+    pub fn nullable<'r, T: Decode<'r, MySql> + Type<MySql>>(row: &'r MySqlRow, index: usize) -> sqlx::Result<Option<T>> {
+        let value = row.try_get::<Option<T>, _>(index)?;
+        // A NULL alone has no bytes.
+        if value.is_none() && <&[u8] as Decode<'r, MySql>>::decode(row.try_get_raw(index)?).is_ok() {
+            return T::decode(row.try_get_raw(index)?).map(Some).map_err(|source| sqlx::Error::ColumnDecode { index: index.to_string(), source });
+        }
+        Ok(value)
     }
 
     impl<K: Kind> Type<MySql> for InText<K> {

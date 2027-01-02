@@ -589,7 +589,10 @@ fn generate_items(dialect: Dialect, features: Features, analysis: &Value, span: 
         // A Postgres array is checked by its element, through its domains (`reylo::__private::array`).
         let get = match (dialect, shape.element_decode_ty()) {
             (Dialect::Postgres, Some(element)) => quote!(::reylo::__private::array::<#decode, #element>(row, #place)?),
-            _ => quote!(::reylo::sqlx::Row::try_get::<#decode, _>(row, #place)?),
+            _ => match shape.nullable_text().filter(|_| dialect == Dialect::Mysql) {
+                Some(text) => quote!(::reylo::__private::text::nullable::<#text>(row, #place)?),
+                None => quote!(::reylo::sqlx::Row::try_get::<#decode, _>(row, #place)?),
+            },
         };
         let mut read = quote!(let #local = #get;);
         if on_tokio {

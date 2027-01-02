@@ -143,6 +143,8 @@ for (const [k, c] of Object.entries(cases)) {
     if (!c.without?.includes("param")) add("param", `insert into w_${k} (v) values (:v)`);
     if (!c.without?.includes("member")) add("member", `insert into w_${k} (v) select v from :input::row(v ${c.type} not null)`);
     add("json", `select json_object('v', v) as doc from t_${k} where id = :id`);
+    // One that may be null, where sqlx takes a zero date for a NULL.
+    if (shownAs.has(k)) add("nullable", `select max(v) as v from t_${k} where id = :id`);
   }
 }
 for (const [statement, sql] of statements) writeFileSync(fileOf(statement), `${sql}\n`);
@@ -229,6 +231,7 @@ for (const [k, c] of Object.entries(cases)) {
     : "written.iter().find(|(_, result)| result.is_ok()).unwrap_or(&written[0]).1.clone()";
   reads.push(`match ${one(source, "id")} { Ok(row) => { let v = row.unwrap().v; let written: Vec<(&str, Result<(), String>)> = vec![${writes.map(([place, write]) => `(${literal(place)}, { let v = v.clone(); ${write} })`).join(", ")}]; say(${literal(source)}, ${read}); for (place, result) in written { say(place, result); } } ${errors(source, writes.map(([place]) => place))} }`);
   if (shownAs.has(k)) reads.push(`match ${one(source, "id")} { Ok(row) => { let (v, shown) = (row.unwrap().v, [${shownAs.get(k)!.map(literal).join(", ")}][id as usize - 1]); say("text", if v == shown { Ok(()) } else { Err(format!("wrong: {shown} was read as {v}")) }); } ${errors("text")} }`);
+  if (has("nullable")) reads.push(`match ${one("nullable", "id")} { Ok(row) => { let shown = [${shownAs.get(k)!.map(literal).join(", ")}][id as usize - 1]; say("nullable", if row.v.as_deref() == Some(shown) { Ok(()) } else { Err(format!("wrong: {shown} was read as {:?}", row.v)) }); } ${errors("nullable")} }`);
   // A row read through a filter is the row, and a value a filter takes is the one a statement does.
   if (has("list")) {
     // The filter's own enum takes one of another statement's as it is, and a SET's list of them.

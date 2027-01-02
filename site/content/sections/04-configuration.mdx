@@ -439,9 +439,11 @@ event.length;    // "PT1H30M"
 event.price;     // "12.50"
 ```
 
-A parameter takes the same text as a `&str`. Any other text is an error before the query is sent. In SQLite, the text is the one the column stores.
+A parameter takes the same text as a `&str`. Any other text is an error before the query is sent.
 
-A column still rounds a time finer than it keeps. On MySQL, write `:at::datetime` to cut it instead.
+- **SQLite.** The text is the one the column stores.
+- **MySQL.** A `TIMESTAMP` ends in `Z`, which TypeScript's text leaves out.
+- **Finer times.** A column still rounds a time finer than it keeps. On MySQL, write `:at::datetime(0)` to cut it instead.
 
 </Rust>
 
