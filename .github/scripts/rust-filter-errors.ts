@@ -61,7 +61,7 @@ const cases: Record<string, Case[]> = {
     ["let _ = sorted::query!();", "so leave that out and sort with sorted::order_by!", "sorted::query!()"],
     ["let _ = paged::query!();", "its statement ends with a page of its own", "paged::query!()"],
     ["let _ = hinted::query!();", "Reylo adds to a statement it reads as one select, with no `option` or `for` at its end", "hinted::query!()"],
-    ["let _ = took::query!();", "Reylo adds to a statement it reads as one select", "took::query!()"],
+    ["let _ = took::query!();", "it writes, so run it as took::Query", "took::query!()"],
   ],
   "demo-clickhouse": [...people("{term:String}", "{id:UInt64}"), ["let _ = sorted::query!();", "so leave that out and sort with sorted::order_by!", "sorted::query!()"], ["let _ = paged::query!();", "its statement ends with a page of its own", "paged::query!()"], ["let _ = latest::query!();", "since its `distinct on` or `limit by` keeps rows by that order", "latest::query!()"], ["let _ = numbered::query!(reylo_2 = 1);", "it names a parameter reylo_2, as Reylo names a filter's", "numbered::query!(reylo_2 = 1)"], ["let _ = kept::query!();", "it doesn't read this one so", "kept::query!()"]],
 };
