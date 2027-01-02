@@ -293,14 +293,14 @@ postgres default jsonb "null": null_row: v can't be JSON's null, which a row wou
 postgres default jsonb "null": rows: v can't be JSON's null, which a row would store as NULL
 postgres default numeric "-Infinity": document: doc.v can't hold -Infinity
 postgres default numeric "-Infinity": read: v can't hold -Infinity
-postgres default numeric "12345678901234567890.0123456789": document: doc.v can't hold 12345678901234567890.0123456789
-postgres default numeric "12345678901234567890.0123456789": read: v can't hold 12345678901234567890.0123456789
-postgres default numeric "1e-30": document: doc.v can't hold 0.000000000000000000000000000001
-postgres default numeric "1e-30": read: v can't hold 0.000000000000000000000000000001
-postgres default numeric "1e40": document: doc.v can't hold the 41 bytes it has
-postgres default numeric "1e40": read: v can't hold the 41 bytes it has
-postgres default numeric "79228162514264337593543950336": document: doc.v can't hold 79228162514264337593543950336
-postgres default numeric "79228162514264337593543950336": read: v can't hold 79228162514264337593543950336
+postgres default numeric "12345678901234567890.0123456789": document: doc.v can't hold 12345678901234567890.0123456789: decimal.Decimal holds 28 digits, so cast it to fewer or set `decimal: str`
+postgres default numeric "12345678901234567890.0123456789": read: v can't hold 12345678901234567890.0123456789: decimal.Decimal holds 28 digits, so cast it to fewer or set `decimal: str`
+postgres default numeric "1e-30": document: doc.v can't hold 0.000000000000000000000000000001: decimal.Decimal holds 28 digits, so cast it to fewer or set `decimal: str`
+postgres default numeric "1e-30": read: v can't hold 0.000000000000000000000000000001: decimal.Decimal holds 28 digits, so cast it to fewer or set `decimal: str`
+postgres default numeric "1e40": document: doc.v can't hold the 41 bytes it has: decimal.Decimal holds 28 digits, so cast it to fewer or set `decimal: str`
+postgres default numeric "1e40": read: v can't hold the 41 bytes it has: decimal.Decimal holds 28 digits, so cast it to fewer or set `decimal: str`
+postgres default numeric "79228162514264337593543950336": document: doc.v can't hold 79228162514264337593543950336: decimal.Decimal holds 28 digits, so cast it to fewer or set `decimal: str`
+postgres default numeric "79228162514264337593543950336": read: v can't hold 79228162514264337593543950336: decimal.Decimal holds 28 digits, so cast it to fewer or set `decimal: str`
 postgres default numeric "Infinity": document: doc.v can't hold Infinity
 postgres default numeric "Infinity": read: v can't hold Infinity
 postgres default numeric "NaN": document: doc.v can't hold NaN
@@ -362,14 +362,14 @@ postgres own jsonb "null": null_row: v can't be JSON's null, which a row would s
 postgres own jsonb "null": rows: v can't be JSON's null, which a row would store as NULL
 postgres own numeric "-Infinity": document: doc.v can't hold -Infinity
 postgres own numeric "-Infinity": read: v can't hold -Infinity
-postgres own numeric "12345678901234567890.0123456789": document: doc.v can't hold 12345678901234567890.0123456789
-postgres own numeric "12345678901234567890.0123456789": read: v can't hold 12345678901234567890.0123456789
-postgres own numeric "1e-30": document: doc.v can't hold 0.000000000000000000000000000001
-postgres own numeric "1e-30": read: v can't hold 0.000000000000000000000000000001
-postgres own numeric "1e40": document: doc.v can't hold the 41 bytes it has
-postgres own numeric "1e40": read: v can't hold the 41 bytes it has
-postgres own numeric "79228162514264337593543950336": document: doc.v can't hold 79228162514264337593543950336
-postgres own numeric "79228162514264337593543950336": read: v can't hold 79228162514264337593543950336
+postgres own numeric "12345678901234567890.0123456789": document: doc.v can't hold 12345678901234567890.0123456789: decimal.Decimal holds 28 digits, so cast it to fewer or set `decimal: str`
+postgres own numeric "12345678901234567890.0123456789": read: v can't hold 12345678901234567890.0123456789: decimal.Decimal holds 28 digits, so cast it to fewer or set `decimal: str`
+postgres own numeric "1e-30": document: doc.v can't hold 0.000000000000000000000000000001: decimal.Decimal holds 28 digits, so cast it to fewer or set `decimal: str`
+postgres own numeric "1e-30": read: v can't hold 0.000000000000000000000000000001: decimal.Decimal holds 28 digits, so cast it to fewer or set `decimal: str`
+postgres own numeric "1e40": document: doc.v can't hold the 41 bytes it has: decimal.Decimal holds 28 digits, so cast it to fewer or set `decimal: str`
+postgres own numeric "1e40": read: v can't hold the 41 bytes it has: decimal.Decimal holds 28 digits, so cast it to fewer or set `decimal: str`
+postgres own numeric "79228162514264337593543950336": document: doc.v can't hold 79228162514264337593543950336: decimal.Decimal holds 28 digits, so cast it to fewer or set `decimal: str`
+postgres own numeric "79228162514264337593543950336": read: v can't hold 79228162514264337593543950336: decimal.Decimal holds 28 digits, so cast it to fewer or set `decimal: str`
 postgres own numeric "Infinity": document: doc.v can't hold Infinity
 postgres own numeric "Infinity": read: v can't hold Infinity
 postgres own numeric "NaN": document: doc.v can't hold NaN

@@ -47,7 +47,8 @@ impl Migrator {
     }
 
     /// Runs `reylo migrate status` on the client's database: each migration with whether it ran, and what
-    /// the command checks beside them. It changes nothing and takes no lock.
+    /// the command checks beside them. It changes nothing and takes no lock, and refuses a client in a
+    /// transaction, as a run does.
     pub async fn status<S: Stream>(&self, client: &mut Client<S>) -> Result<Status, Error> {
         self.on(client, Command::Status).await.map(Status::of)
     }
@@ -55,12 +56,12 @@ impl Migrator {
     async fn on<S: Stream>(&self, client: &mut Client<S>, command: Command) -> Result<HostRun, Error> {
         let who = rows(client, "select original_login() as name, db_name() as [database], @@trancount as opened, @@options & 2 as implicit, @@lock_timeout as waits").await.map_err(|e| Error::of(failed(e)))?;
         let who = who.first().ok_or_else(|| Error::new("reylo::tiberius::migrate!(): the server didn't say which database this is".into()))?;
-        // A transaction the app began, or that a statement of the run's would: a migration's own rolls back with it.
-        if command == Command::Deploy && who.text("opened") != "0" {
+        // A transaction the app began, or that a statement of these would: a migration's own rolls back with it.
+        if who.text("opened") != "0" {
             return Err(Error::new("reylo::tiberius::migrate!(): the client is in a transaction, which a run would roll back: end it first, or pass another client".into()));
         }
-        if command == Command::Deploy && who.text("implicit") != "0" {
-            return Err(Error::new("reylo::tiberius::migrate!(): the client has implicit_transactions on, where every statement of a run begins a transaction: turn it off first, or pass another client".into()));
+        if who.text("implicit") != "0" {
+            return Err(Error::new("reylo::tiberius::migrate!(): the client has implicit_transactions on, where each statement sent begins a transaction: turn it off first, or pass another client".into()));
         }
         let options = self.0.options(format!("sqlserver://{}@/{}", who.text("name"), who.text("database")));
         let (db, mut asked) = asked::session(Dialect::Sqlserver);

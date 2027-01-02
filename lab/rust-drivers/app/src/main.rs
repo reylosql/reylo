@@ -2,7 +2,7 @@
 mod queries;
 use queries::*;
 #[cfg(feature = "on_sqlx")]
-use reylo::sql;
+use reylo::sqlx::sql;
 #[cfg(not(feature = "on_sqlx"))]
 use reylo::tokio_postgres::sql;
 

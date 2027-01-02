@@ -1,4 +1,4 @@
-import { SHOW_GO, SHOW_RUST } from './languages.ts';
+import { SHOW_BLOOD, SHOW_GO, SHOW_RUST } from './languages.ts';
 
 export type DocsProduct = 'reylo' | 'migrate';
 
@@ -113,12 +113,13 @@ const typescriptItems: PageListEntry[] = [
 const reyloItems: PageListItem[] = [
   { title: 'Intro', href: introUrl },
   {
-    title: SHOW_RUST || SHOW_GO ? 'Usage with TypeScript' : 'Usage',
+    title: SHOW_RUST || SHOW_GO || SHOW_BLOOD ? 'Usage with TypeScript' : 'Usage',
     href: '/docs/typescript',
     items: typescriptItems,
   },
   ...(SHOW_RUST ? [{ title: 'Usage with Rust', href: '/docs/rust' }] : []),
   ...(SHOW_GO ? [{ title: 'Usage with Go', href: '/docs/go', badge: 'Preview' }] : []),
+  ...(SHOW_BLOOD ? [{ title: 'Usage with Blood', href: '/docs/blood', badge: 'Preview' }] : []),
   { title: 'LSP', href: '/docs/lsp' },
   { title: 'Linting', href: '/docs/linting' },
   { title: 'Generators', href: '/docs/codegen' },

@@ -43,7 +43,8 @@ impl Migrator {
     }
 
     /// Runs `reylo migrate status` on the client's database: each migration with whether it ran, and what
-    /// the command checks beside them. It changes nothing and takes no lock.
+    /// the command checks beside them. It changes nothing and takes no lock, and refuses a client in a
+    /// transaction, as a run does.
     pub async fn status(&self, client: &mut Client) -> Result<Status, Error> {
         self.on(client, Command::Status).await.map(Status::of)
     }
@@ -54,9 +55,10 @@ impl Migrator {
         let client = &*client;
         let who = rows(client, &format!("select current_user as name, current_database() as database, now() <> statement_timestamp() as inside, {} as back", reylo_migrate::pg_settings())).await.map_err(|e| Error::of(failed(e)))?;
         let who = who.first().ok_or_else(|| Error::new("reylo::tokio_postgres::migrate!(): the server didn't say which database this is".into()))?;
-        // A transaction the app began: the run's own `begin` and `commit` would end it.
-        if command == Command::Deploy && who.text("inside") == "t" {
-            return Err(Error::new("reylo::tokio_postgres::migrate!(): the client is in a transaction, which a run would commit with its own: end it first, or pass another client".into()));
+        // A transaction the app began: a run's own `begin` and `commit` would end it, and a setting of its own,
+        // which a read of the catalog pins and puts back, would outlive it.
+        if who.text("inside") == "t" {
+            return Err(Error::new("reylo::tokio_postgres::migrate!(): the client is in a transaction, which this would end or change the settings of: end it first, or pass another client".into()));
         }
         let options = self.0.options(format!("postgres://{}@/{}", who.text("name"), who.text("database")));
         let (db, mut asked) = asked::session(Dialect::Postgres);

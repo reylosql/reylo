@@ -46,6 +46,7 @@
 /docs
 /docs/aurora-dsql
 /docs/better-auth
+/docs/blood
 /docs/cli
 /docs/clickhouse
 /docs/codegen

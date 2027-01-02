@@ -1,4 +1,4 @@
-sqlserver-jiff on tiberius 0.13: 411 exact, 17 refused, 0 wrong, 18 writes of a value whose read is refused
+sqlserver-jiff on tiberius 0.13: 421 exact, 17 refused, 0 wrong, 18 writes of a value whose read is refused
 
 refused | float | 1.7976931348623157e308 | column doc: the JSON at [0].v holds "1.797693134862316e+308", which f64 can't: write it as text (`cast(x as nvarchar(max))`) to keep it | json
 refused | decimal(38,10) | 9999999999999999999999999999.9999999999 | column v: the value is out of rust_decimal's range: read the column as text (`convert(varchar(40), x)`) to keep it | column

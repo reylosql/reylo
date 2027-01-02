@@ -6,7 +6,7 @@ on:
   push:
     branches:
       - main
-  # A pull request that changes only Markdown, the docs site or the examples runs none of this: Vercel's build of the site checks the site (its type check, links, headings and routes, and that the captured types are current), play.yml builds reylo play's page from it, and no job here reads an example but Rust's, which the crates' job builds and runs. The site's files that the loader's tests or the package build read otherwise still run it: its install, the published type descriptor schema and the CLI pages the CLI's help is held to, the notice the engine's packages carry, engine/syntax/NOTICE.md, and the bundled CLI docs snapshot under engine/cli/docs/.
+  # A pull request that changes only Markdown, the docs site or the examples runs none of this: Vercel's build of the site checks the site (its type check, links, headings and routes, and that the captured types are current), play.yml builds reylo play's page from it, and no job here reads an example but Rust's, which the crates' job builds and runs, and Blood's, which its own does. The site's files that the loader's tests or the package build read otherwise still run it: its install, the published type descriptor schema and the CLI pages the CLI's help is held to, the notice the engine's packages carry, engine/syntax/NOTICE.md, and the bundled CLI docs snapshot under engine/cli/docs/.
   pull_request:
     branches:
       - main
@@ -19,6 +19,7 @@ on:
       - engine/cli/docs/**
       - "!examples/**"
       - examples/rust/**
+      - examples/blood/**
       - "!site/**"
       - site/package.json
       - site/pnpm-lock.yaml
@@ -94,7 +95,7 @@ jobs:
           everything() {
             echo engine=true
             echo "tests=-p reylo-engine-core -p reylo-sql -p reylo-engine-postgres -p reylo-engine-sqlite -p reylo-engine-mysql -p reylo-engine-clickhouse -p reylo-engine-sqlserver -p reylo-engine -p reylo-cli -p reylo-oracle -p reylo-build -p reylo-macros -p reylo --features $REYLO_RUST_TEST_FEATURES"
-            echo 'engine_parts=["crates","migrate","scenarios-1","scenarios-2","diff-1","diff-2"]'
+            echo 'engine_parts=["crates","demos","migrate","scenarios-1","scenarios-2","diff-1","diff-2"]'
             echo "shards=[\"postgres-1\",\"postgres-2\",\"sqlite\",\"mysql-1\",\"mysql-2\",\"mysql-slow\",\"clickhouse\",\"sqlserver\"${1-}]"
             echo playground=true
             echo postgres19=true
@@ -144,7 +145,7 @@ jobs:
               lab/json-schema-suite/run.ts | .github/scripts/json-schema-suite.sh) rust=true ;;
               oracle/cases/* | oracle/overloads.txt) postgres=true ;;
               go/*) go=true ;;
-              lab/blood/*) blood=true ;;
+              lab/blood/* | examples/blood/*) blood=true ;;
             esac
           done <<<"$files"
           tests='' shards=''
@@ -155,8 +156,8 @@ jobs:
           $clickhouse && { tests="$tests -p reylo-engine-clickhouse"; shards="$shards,\"clickhouse\""; }
           # The binary's own crates, the migrations and the command line, which link every database; the
           # migrations' tests run in parts of their own.
-          parts='["crates"]'
-          $binary && { tests="$tests -p reylo-cli"; parts='["crates","migrate","scenarios-1","scenarios-2","diff-1","diff-2"]'; }
+          parts='["crates","demos"]'
+          $binary && { tests="$tests -p reylo-cli"; parts='["crates","demos","migrate","scenarios-1","scenarios-2","diff-1","diff-2"]'; }
           # The Rust crate on each of its databases, whose own tests (tests/migrate.rs) run on all three.
           $rust && tests="$tests -p reylo-build -p reylo-macros -p reylo --features $REYLO_RUST_TEST_FEATURES"
           if [ -z "$tests" ]; then
@@ -678,8 +679,8 @@ jobs:
     env:
       BLOG_SERVER: postgres://postgres@127.0.0.1:25432
       BLOG_POOLER: postgres://postgres@127.0.0.1:26432
-      BLOOD_VERSION: 0.0.28
-      BLOOD_SHA256: 6722f48ec0407017595c0539682077132385607710f1657e3766884a6483365b
+      BLOOD_VERSION: 0.0.30
+      BLOOD_SHA256: 634709a5df3dcea0b6922ad6d48c426cfe92987f1457c4a13e678ab4915cf1ab
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -715,6 +716,18 @@ jobs:
         run: lab/blood/run.sh --check
       - name: Read and write every type
         run: nub lab/blood/matrix.ts
+      - name: Run the example
+        env:
+          DATABASE_URL: postgres://postgres@127.0.0.1:25432/reylo_example
+        run: |
+          cd examples/blood
+          psql -q "$BLOG_SERVER/postgres" -c 'create database reylo_example'
+          psql -q -v ON_ERROR_STOP=1 "$DATABASE_URL" -f setup.sql
+          "$REYLO_ENGINE_PATH" generate:blood db --out db/queries.blood
+          "$BLOOD" pkg lock
+          git diff --exit-code -- package.lock
+          "$BLOOD" test
+          "$BLOOD" run
       - if: failure()
         run: cat "$RUNNER_TEMP/pgbouncer.log"
 
@@ -819,8 +832,8 @@ jobs:
   # with no warning, and the tests of the crates the change reaches run. sccache keeps each crate's and
   # each C file's object between runs, SQLite's included, which rust-cache does not keep, since they
   # are the workspace's own.
-  # In parts side by side, each on a runner of its own: the crates' tests, the build with no warning and the
-  # demos; and the migrations' tests (engine/migrate/tests), where a change reaches them, as their scenarios and
+  # In parts side by side, each on a runner of its own: the build with no warning and the crates' tests; the
+  # Rust demos; and the migrations' tests (engine/migrate/tests), where a change reaches them, as their scenarios and
   # their diff corpus, each in two halves, and the rest, since cargo runs a crate's test files one after another.
   engine:
     needs: scope
@@ -835,7 +848,7 @@ jobs:
     # The migrations' tests build schemas on these and skip each database whose URL is unset, and the Rust
     # demos read pgvector's vectors from the Postgres; their Turso scenarios start a libSQL server each, the
     # sqld that REYLO_TEST_SQLD names. The editor server's ClickHouse test (engine/cli/tests/lsp.rs) runs on
-    # the ClickHouse, which only the crates' part starts.
+    # the ClickHouse, which only the crates' part and the demos' start.
     services:
       postgres:
         image: pgvector/pgvector:pg18
@@ -889,7 +902,7 @@ jobs:
           --health-timeout 5s
           --health-retries 30
       clickhouse:
-        image: ${{ matrix.part == 'crates' && 'clickhouse/clickhouse-server:26.8' || '' }}
+        image: ${{ (matrix.part == 'crates' || matrix.part == 'demos') && 'clickhouse/clickhouse-server:26.8' || '' }}
         env:
           CLICKHOUSE_PASSWORD: reylo
         ports:
@@ -993,18 +1006,21 @@ jobs:
         run: .github/scripts/test-shard.sh reylo-migrate "${PART%-*}" "${PART##*-}" 2
       # The Node that runs the demos' TypeScript check (rust-filter-errors.ts).
       - uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
-        if: matrix.part == 'crates'
+        if: matrix.part == 'demos'
         with:
           node-version: "24"
       # Each demo's statements typed by the macro as it compiles, and the modules reylo generate and
       # reylo-build write, built and run, on these servers: the engine's every change reaches them.
       - name: Build and run the Rust crate's demos
-        if: matrix.part == 'crates'
+        if: matrix.part == 'demos'
         env:
           MYSQL_CONTAINER: ${{ job.services.mysql.id }}
           SQLSERVER_CONTAINER: ${{ job.services.sqlserver.id }}
           CLICKHOUSE_CONTAINER: ${{ job.services.clickhouse.id }}
-        run: .github/scripts/rust-demos.sh
+        # The script runs the workspace's own binary.
+        run: |
+          cargo build -q -p reylo-cli
+          .github/scripts/rust-demos.sh
       - if: always()
         run: sccache --show-stats
 

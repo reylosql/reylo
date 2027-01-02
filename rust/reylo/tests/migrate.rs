@@ -405,8 +405,12 @@ mod on_tokio_postgres {
 
         // A client in a transaction of the app's keeps it.
         client.batch_execute("begin; insert into users (id, name) values (9, 'the app''s own')").await.unwrap();
-        let inside = m.run(&mut client).await.unwrap_err();
-        assert!(inside.to_string().contains("the client is in a transaction"), "{inside}");
+        client.batch_execute("set local search_path = public, pg_temp").await.unwrap();
+        for inside in [m.run(&mut client).await.unwrap_err(), m.status(&mut client).await.unwrap_err()] {
+            assert!(inside.to_string().contains("the client is in a transaction"), "{inside}");
+        }
+        let kept = client.query_one("select count(*), current_setting('search_path') from users where id = 9", &[]).await.unwrap();
+        assert_eq!((kept.get::<_, i64>(0), kept.get::<_, String>(1)), (1, "public, pg_temp".into()));
         client.batch_execute("rollback").await.unwrap();
         assert_eq!(client.query_one("select count(*) from users where id = 9", &[]).await.unwrap().get::<_, i64>(0), 0);
 
@@ -509,8 +513,9 @@ mod on_tiberius {
 
         // A client in a transaction of the app's keeps it, and one that begins them by itself has none begun.
         exec(&mut client, "begin transaction; insert into users (id, name) values (9, 'the app''s own')").await;
-        let inside = m.run(&mut client).await.unwrap_err();
-        assert!(inside.to_string().contains("the client is in a transaction"), "{inside}");
+        for inside in [m.run(&mut client).await.unwrap_err(), m.status(&mut client).await.unwrap_err()] {
+            assert!(inside.to_string().contains("the client is in a transaction"), "{inside}");
+        }
         assert_eq!(state(&mut client).await[0], Some(1));
         exec(&mut client, "rollback; set implicit_transactions on").await;
         let implicit = m.run(&mut client).await.unwrap_err();

@@ -26,6 +26,8 @@ pub(crate) const USAGE: &str = "Usage: reylo generate:blood [<file.sql | directo
                      --out <file.blood> [--namespace <name>] [--url <url>]
                      [--check]
 
+A preview: what it writes may change in any release.
+
 Writes every .sql file's query into one Blood module, typed by the project's
 database or --url. Each is a function named after its file, get_user.sql as
 get_user, which runs on Blood's sql package. Reads Postgres and SQLite, the
@@ -151,7 +153,7 @@ async fn module(inputs: &[String], base: &Path, url: Option<String>, namespace: 
         Dialect::Postgres | Dialect::Sqlite => Ok(()),
         other => Err(format!("Blood's sql package has no {} driver: generate:blood reads Postgres and SQLite", other.title())),
     };
-    let mut module = Module::default();
+    let mut module = Module { names: named.keys().cloned().collect(), ..Default::default() };
     for (name, file) in &named {
         let shown = relative_posix(base, file);
         let read = generate::read(&mut runner, accepts, file, base, |project, dialect, sql, analysis| {
@@ -191,6 +193,8 @@ async fn module(inputs: &[String], base: &Path, url: Option<String>, namespace: 
 struct Module {
     shared: BTreeMap<String, String>,
     queries: String,
+    /// Every query's name.
+    names: BTreeSet<String>,
     /// Each type's definition, so that one name never means two types.
     defined: BTreeMap<String, String>,
     /// The types the query being written defines, in order.
@@ -215,7 +219,7 @@ struct Module {
 
 impl Module {
     fn define(&mut self, name: &str, definition: String) -> Result<(), String> {
-        if RESERVED_TYPES.contains(&name) {
+        if reserved(name) {
             return Err(format!("a type would be named {name}, which Blood has: rename the file"));
         }
         match self.defined.get(name) {
@@ -273,6 +277,7 @@ impl Module {
         };
         let reader = if read.is_none() { String::new() } else { self.row(dialect, &title, items(&analysis["columns"]))? };
 
+        let listed = body(dialect, analysis, text);
         let out = &mut self.queries;
         for definition in self.own.drain(..) {
             out.push_str(&definition);
@@ -287,11 +292,25 @@ impl Module {
             out.push_str("///\n");
         }
         out.push_str(&format!("/// `{source}`\npub fn {name}({takes}) -> {returns} needs {{ sql.Db }} fails {{ {} }} {{\n", if read.is_some() || sent.iter().any(|bind| bind.contains(")?")) { "sql.Error, Unreadable" } else { "sql.Error" }));
+        let values = sent.join(", ");
+        let values = if values.len() <= 100 { values } else { format!("\n        {},\n    ", sent.join(",\n        ")) };
+        if let Some(body) = listed {
+            let query = format!("{}_query", name.trim_start_matches("r#"));
+            if self.names.contains(&query) {
+                return Err(format!("{query} is the name of this list before it runs, and of another file's query: rename one of the two"));
+            }
+            let given = if takes.is_empty() { "" } else { "p" };
+            let tag = if self.commented { tag(source) } else { String::new() };
+            let (before, after) = if dialect == Dialect::Sqlite { (format!("{tag} "), String::new()) } else { (String::new(), format!(" {tag}")) };
+            let values = if sent.iter().any(|bind| bind.contains(")?")) { format!("try {{ [{values}] }}") } else { format!(".Ok([{values}])") };
+            let of = format!("({}, {}, {})", literal(before.trim_start()), literal(body), literal(after.trim_end()));
+            out.push_str(&format!("    {query}({given}).run()?\n}}\n\n/// `{source}` before it runs, to filter, sort and page.\npub fn {query}({takes}) -> List<{title}Row> {{\n"));
+            out.push_str(&format!("    reylo_unrun({}, .{}, {}, {of}, {values})\n}}\n\n", literal(source), if dialect == Dialect::Sqlite { "Sqlite" } else { "Postgres" }, literal(&format!("\"{}\"", name.trim_start_matches("r#")))));
+            return Ok(());
+        }
         // The statement as Reylo analyzed it, without the whitespace after it.
         let text = text.trim_end_matches(SPACE);
         let sql = literal(&if self.commented { commented(text, source, dialect) } else { text.to_string() });
-        let values = sent.join(", ");
-        let values = if values.len() <= 100 { values } else { format!("\n        {},\n    ", sent.join(",\n        ")) };
         out.push_str(&match read {
             None => format!("    sql.frag({sql}).prepare()?.exec([{values}])?\n}}\n\n"),
             Some(read) => format!("    {read}({}, reylo_rows({runner}, {sql}, [{values}])?)?\n}}\n\n", literal(source)),
@@ -332,6 +351,22 @@ impl Module {
     }
 }
 
+/// The text of a list's statement a query can go around, up to its last token: one that says nothing of its rows that the
+/// query around it would undo, whose columns that query can name.
+fn body<'a>(dialect: Dialect, analysis: &Value, text: &'a str) -> Option<&'a str> {
+    let outer = analysis.get("outer").filter(|outer| !outer.is_null() && analysis["cardinality"] == "many")?;
+    if ["order", "limit", "lock", "writes"].iter().any(|says| outer[says] == true) {
+        return None;
+    }
+    // SQLite reads two names as one whatever their case.
+    let named = |column: &Value| column["name"].as_str().map(|name| if dialect == Dialect::Sqlite { name.to_ascii_lowercase() } else { name.into() });
+    let names: Option<BTreeSet<String>> = items(&analysis["columns"]).iter().map(named).collect();
+    if names?.len() != items(&analysis["columns"]).len() {
+        return None;
+    }
+    Some(outer["end"].as_u64().map_or(text, |end| &text[..end as usize]).trim_end_matches(SPACE))
+}
+
 /// A comment's lines, where Blood ends one: at a carriage return too.
 fn lines(text: &str) -> impl Iterator<Item = &str> {
     text.lines().flat_map(|line| line.split('\r'))
@@ -350,13 +385,15 @@ fn helpers(body: &str) -> (String, String) {
         .split("\n\n")
         .map(|text| {
             let named = |kind: &str| text.find(kind).map(|at| &text[at + kind.len()..]);
-            let rest = ["priv fn ", "priv trait ", "priv struct ", "pub struct ", "pub enum ", "impl std.Show for "].into_iter().find_map(named).expect("each helper is one of these");
-            (rest.split(['(', '<', ' ']).next().unwrap_or_default(), text)
+            let rest = ["priv fn ", "priv trait ", "priv struct ", "pub struct ", "pub enum ", "impl std.Show for ", "pub fn "].into_iter().find_map(named).expect("each helper is one of these");
+            let name = rest.split(['(', '<', ' ', '.']).next().unwrap_or_default();
+            // `Nested` has a `List` of its own.
+            (if name == "List" { "List<" } else { name }, text)
         })
         .collect();
     let calls = |text: &str, name: &str| {
         let word = |c: char| c == '_' || c.is_ascii_alphanumeric();
-        text.match_indices(name).any(|(at, _)| !text[at + name.len()..].starts_with(word) && !text[..at].ends_with(word))
+        text.match_indices(name).any(|(at, _)| (name.ends_with('<') || !text[at + name.len()..].starts_with(word)) && !text[..at].ends_with(word))
     };
     let mut used: BTreeSet<usize> = (0..all.len()).filter(|&i| calls(body, all[i].0)).collect();
     loop {
@@ -380,7 +417,12 @@ const KEYWORDS: &[&str] = &[
 ];
 
 /// The types a module names bare, which one of its own would hide.
-const RESERVED_TYPES: &[&str] = &["Bound", "Eq", "Map", "Nested", "Option", "Range", "Result", "ReyloMisread", "ReyloRow", "Self", "Show", "String", "Substring", "Unreadable", "Vec"];
+const RESERVED_TYPES: &[&str] = &["Bound", "Eq", "List", "Map", "Nested", "Option", "Range", "Result", "Self", "Show", "String", "Substring", "Unreadable", "Vec"];
+
+/// Whether a type of this name would hide one the module names, its own helpers' among them.
+fn reserved(name: &str) -> bool {
+    RESERVED_TYPES.contains(&name) || name.starts_with("Reylo")
+}
 
 fn identifier(name: &str) -> bool {
     name.starts_with(|c: char| c == '_' || c.is_ascii_alphabetic()) && name != "_" && name.chars().all(|c| c == '_' || c.is_ascii_alphanumeric())
@@ -436,10 +478,8 @@ fn snake(stem: &str) -> Option<String> {
 /// The whitespace of a statement: a name can end in any other, as a no-break space.
 const SPACE: [char; 6] = [' ', '\t', '\n', '\r', '\x0c', '\x0b'];
 
-/// The statement with a sqlcommenter comment naming its file, as every language's has it
-/// (`src/sqlcommenter.ts`, all held to `tests/sqlcommenter-cases.json`): at its end, or on SQLite, which names a column
-/// after its text, and ClickHouse at its start.
-fn commented(text: &str, source: &str, dialect: Dialect) -> String {
+/// The sqlcommenter comment that names a file.
+fn tag(source: &str) -> String {
     let mut file = String::new();
     for b in source.bytes() {
         match b {
@@ -449,7 +489,14 @@ fn commented(text: &str, source: &str, dialect: Dialect) -> String {
             b => file.push_str(&format!("%{b:02X}")),
         }
     }
-    let tag = format!("/*file='{file}'*/");
+    format!("/*file='{file}'*/")
+}
+
+/// The statement with a sqlcommenter comment naming its file, as every language's has it
+/// (`src/sqlcommenter.ts`, all held to `tests/sqlcommenter-cases.json`): at its end, or on SQLite, which names a column
+/// after its text, and ClickHouse at its start.
+fn commented(text: &str, source: &str, dialect: Dialect) -> String {
+    let tag = tag(source);
     if matches!(dialect, Dialect::Sqlite | Dialect::Clickhouse) {
         return format!("{tag} {text}");
     }
@@ -537,6 +584,43 @@ mod tests {
             let dialect = [Dialect::Mysql, Dialect::Sqlite, Dialect::Sqlserver, Dialect::Clickhouse].into_iter().find(|d| d.name() == text("dialect")).unwrap_or(Dialect::Postgres);
             assert_eq!(commented(text("sql"), text("file"), dialect), text("sent"), "{}", text("why"));
         }
+    }
+
+    #[test]
+    fn each_helper_has_a_name_of_its_own() {
+        let mut seen = BTreeSet::new();
+        for text in HELPERS.trim().split("\n\n") {
+            let named = text.split("priv fn ").nth(1).map(|rest| rest.split(['(', '<']).next().unwrap_or_default());
+            assert!(named.is_none_or(|name| seen.insert(name)), "{named:?} twice");
+        }
+    }
+
+    #[test]
+    fn a_list_a_query_can_go_around_has_one_to_filter() {
+        let column = |name: &str| serde_json::json!({ "name": name, "type": { "kind": "integer", "bits": 64 } });
+        let analysis = |outer: Value, names: &[&str]| serde_json::json!({
+            "kind": "select", "cardinality": "many", "outer": outer, "params": [],
+            "rewritten": { "sql": "select id from posts; -- all", "order": [] }, "columns": names.iter().map(|name| column(name)).collect::<Vec<_>>(),
+        });
+        let text = "select id from posts; -- all";
+        let of = |dialect, outer, names: &[&str]| body(dialect, &analysis(outer, names), text).map(str::to_string);
+        assert_eq!(of(Dialect::Postgres, serde_json::json!({ "end": 20 }), &["id", "ID"]).as_deref(), Some("select id from posts"));
+        assert_eq!(of(Dialect::Sqlite, serde_json::json!({ "end": 20 }), &["id", "ID"]), None);
+        for says in ["order", "limit", "lock", "writes"] {
+            assert_eq!(of(Dialect::Postgres, serde_json::json!({ says: true }), &["id"]), None, "{says}");
+        }
+        assert_eq!(of(Dialect::Postgres, Value::Null, &["id"]), None);
+        let written = |commented, names: &[&str]| {
+            let mut module = Module { commented, names: names.iter().map(|name| name.to_string()).collect(), ..Default::default() };
+            module.query(Dialect::Postgres, "all_posts", "all_posts.sql", "", &analysis(serde_json::json!({ "end": 20 }), &["id"])).map(|()| module.queries)
+        };
+        let queries = written(true, &[]).unwrap();
+        assert!(queries.contains("    all_posts_query().run()?\n}\n\n/// `all_posts.sql` before it runs, to filter, sort and page.\npub fn all_posts_query() -> List<AllPostsRow> {\n"), "{queries}");
+        assert!(queries.contains("reylo_unrun(\"all_posts.sql\", .Postgres, r#\"\"all_posts\"\"#, (\"\", \"select id from posts\", \" /*file='all_posts.sql'*/\"), .Ok([]))"), "{queries}");
+        assert!(written(false, &[]).unwrap().contains("(\"\", \"select id from posts\", \"\")"));
+        assert!(written(true, &["all_posts_query"]).unwrap_err().contains("rename one of the two"));
+        // `Nested` has a `List` of its own.
+        assert!(!helpers("Nested<i64>").0.contains("struct List<") && helpers(&queries).0.contains("pub fn List.run<T: ReyloRow>("));
     }
 
     #[test]
