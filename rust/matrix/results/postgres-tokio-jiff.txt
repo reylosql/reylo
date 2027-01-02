@@ -1,4 +1,4 @@
-3234 exact, 401 refused, 0 wrong, 50 of JSON with no schema, 354 writes of a value whose read is refused
+3268 exact, 401 refused, 0 wrong, 50 of JSON with no schema, 354 writes of a value whose read is refused
 
 refused | numeric | 79228162514264337593543950336 | column v: the value is out of rust_decimal's range: read the column as text (`x::text`) to keep it | column, array, nested
 refused | numeric | 79228162514264337593543950336 | column pair: the value is out of rust_decimal's range: read the column as text (`x::text`) to keep it | record
